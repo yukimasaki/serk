@@ -14,8 +14,8 @@ use std::ffi::c_void;
 use std::io::{Read as _, Write as _};
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use windows::Security::Credentials::{KeyCredentialManager, KeyCredentialStatus};
@@ -57,8 +57,8 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONQUESTION, MB_YESNO, MESSAGE
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use super::util::{
-    OwnedHandle, current_user_sid, last_err, lookup_account_sid, program_data_dir, session_of,
-    token_user_sid, win_err, with_timeout,
+    INSTALL_DIR_LABEL, OwnedHandle, current_user_sid, last_err, lookup_account_sid,
+    program_data_dir, session_of, token_user_sid, verify_admin_only, win_err, with_timeout,
 };
 use super::{EXE_NAME, KEY_NAME, PIPE_NAME, SERVICE_ACCOUNT, SERVICE_NAME};
 use crate::report::{Report, Verdict};
@@ -216,8 +216,7 @@ pub fn install(r: &mut Report) {
             Verdict::Error,
             "準備",
             format!(
-                "{} が既にあります。前の確かめが残っているので、先に uninstall を流してください",
-                dir.display()
+                "{INSTALL_DIR_LABEL} が既にあります。前の確かめが残っているので、先に uninstall を流してください"
             ),
         );
     }
@@ -234,6 +233,13 @@ pub fn install(r: &mut Report) {
     if let Err(e) = unsafe { CreateDirectoryW(&HSTRING::from(dir.as_os_str()), Some(&sa)) } {
         return r.add(Verdict::Error, "準備", win_err("CreateDirectoryW", &e));
     }
+    if let Err(e) = verify_admin_only(&dir, true) {
+        return r.add(
+            Verdict::Error,
+            "準備",
+            format!("作った {INSTALL_DIR_LABEL} の所有者か DACL が想定と違う: {e}"),
+        );
+    }
     let target = dir.join(EXE_NAME);
     let copied = std::env::current_exe()
         .map_err(|e| e.to_string())
@@ -248,7 +254,7 @@ pub fn install(r: &mut Report) {
     r.add(
         Verdict::Info,
         "準備",
-        format!("実行ファイルを {} に写しました", target.display()),
+        format!("実行ファイルを {INSTALL_DIR_LABEL}\\{EXE_NAME} に写しました"),
     );
 
     let scm = match open_scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE) {
@@ -308,10 +314,13 @@ pub fn install(r: &mut Report) {
 
 /// サービスを止めて消し、フォルダと Windows Hello の鍵を消す。
 pub fn uninstall(r: &mut Report) {
+    // サービスが無いか止まったときだけ、実行ファイルのあるフォルダを消す
+    let mut stopped = false;
     match open_scm(SC_MANAGER_CONNECT) {
         Err(e) => r.add(Verdict::Error, "片付け", win_err("OpenSCManagerW", &e)),
         Ok(scm) => match open_service(&scm, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE) {
             Err(e) if super::util::is_win32(&e, ERROR_SERVICE_DOES_NOT_EXIST) => {
+                stopped = true;
                 r.add(Verdict::Info, "片付け", "サービスは登録されていません")
             }
             Err(e) => r.add(Verdict::Error, "片付け", win_err("OpenServiceW", &e)),
@@ -319,23 +328,47 @@ pub fn uninstall(r: &mut Report) {
                 let mut st = SERVICE_STATUS::default();
                 // SAFETY: svc は SERVICE_STOP で開いたサービス
                 match unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st) } {
-                    Ok(()) => {
-                        let _ = wait_state(&svc, SERVICE_STOPPED, 30);
-                    }
+                    Ok(()) => {}
                     Err(e) if super::util::is_win32(&e, ERROR_SERVICE_NOT_ACTIVE) => {}
                     Err(e) => r.add(Verdict::Error, "片付け", win_err("ControlService", &e)),
                 }
-                // SAFETY: svc は DELETE で開いたサービス
-                match unsafe { DeleteService(svc.0) } {
-                    Ok(()) => r.add(Verdict::Info, "片付け", "サービスを削除しました"),
-                    Err(e) => r.add(Verdict::Error, "片付け", win_err("DeleteService", &e)),
+                // 止まったことを確かめてから消す。止まらなければ消さずに止める
+                match wait_state(&svc, SERVICE_STOPPED, 30) {
+                    Ok(st) if st.dwCurrentState == SERVICE_STOPPED => {
+                        stopped = true;
+                        // SAFETY: svc は DELETE で開いたサービス
+                        match unsafe { DeleteService(svc.0) } {
+                            Ok(()) => r.add(Verdict::Info, "片付け", "サービスを止めて削除しました"),
+                            Err(e) => {
+                                r.add(Verdict::Error, "片付け", win_err("DeleteService", &e))
+                            }
+                        }
+                    }
+                    Ok(st) => r.add(
+                        Verdict::Error,
+                        "片付け",
+                        format!(
+                            "サービスが 30 秒で止まらない（状態 {}）。削除していない。開いている確認の画面を閉じてから、uninstall を流し直す",
+                            state_name(st.dwCurrentState)
+                        ),
+                    ),
+                    Err(e) => r.add(Verdict::Error, "片付け", e),
                 }
             }
         },
     }
     match program_data_dir() {
         Err(e) => r.add(Verdict::Error, "片付け", e),
-        Ok(dir) if !dir.exists() => r.add(Verdict::Info, "片付け", "フォルダはありません"),
+        Ok(dir) if !dir.exists() => r.add(
+            Verdict::Info,
+            "片付け",
+            format!("{INSTALL_DIR_LABEL} はありません"),
+        ),
+        Ok(_) if !stopped => r.add(
+            Verdict::Error,
+            "片付け",
+            format!("サービスが止まっていないので {INSTALL_DIR_LABEL} を消していない"),
+        ),
         Ok(dir) => remove_dir_retry(r, &dir),
     }
     super::hello::delete_key(r);
@@ -350,7 +383,7 @@ fn remove_dir_retry(r: &mut Report, dir: &Path) {
                 return r.add(
                     Verdict::Info,
                     "片付け",
-                    format!("{} を削除しました", dir.display()),
+                    format!("{INSTALL_DIR_LABEL} を削除しました"),
                 );
             }
             Err(e) => last = e.to_string(),
@@ -360,7 +393,7 @@ fn remove_dir_retry(r: &mut Report, dir: &Path) {
     r.add(
         Verdict::Error,
         "片付け",
-        format!("{} を削除できません: {last}", dir.display()),
+        format!("{INSTALL_DIR_LABEL} を削除できません: {last}"),
     );
 }
 
@@ -466,6 +499,8 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     set_status(SERVICE_START_PENDING, 0, 60_000);
     let _ = SELF_INFO.set(self_info());
     match serve() {
+        // 止める指示で処理中の接続を残して止まったときも、SERVICE_STOPPED を伝える。
+        // service_main が戻るとディスパッチャが戻り、プロセスが終わって残ったスレッドも終わる
         Ok(()) => set_status(SERVICE_STOPPED, 0, 0),
         // 失敗したら ERROR_GEN_FAILURE（31）で止める（install の報告に終了コードとして出る）
         Err(_) => set_status(SERVICE_STOPPED, 31, 0),
@@ -498,10 +533,20 @@ fn self_info() -> String {
         Ok(s) => out.push_str(&format!("service_session: {s}\n")),
         Err(e) => out.push_str(&format!("service_session: error {e}\n")),
     }
-    out.push_str(&format!(
-        "service_profile: {}\n",
-        std::env::var("USERPROFILE").unwrap_or_else(|_| "(なし)".into())
-    ));
+    // 実際のパスは出さず、サービス専用のプロファイルかどうかだけを書く
+    let profile = std::env::var("USERPROFILE").unwrap_or_default();
+    let expected_tail = format!("\\ServiceProfiles\\{SERVICE_NAME}");
+    let profile_label = if profile.is_empty() {
+        "(USERPROFILE なし)".to_string()
+    } else if profile
+        .to_ascii_lowercase()
+        .ends_with(&expected_tail.to_ascii_lowercase())
+    {
+        format!("%SystemRoot%{expected_tail}（サービス専用のプロファイル）")
+    } else {
+        "サービス専用のプロファイル（ServiceProfiles の下）ではない".to_string()
+    };
+    out.push_str(&format!("service_profile: {profile_label}\n"));
     out.push_str(&format!("dpapi: {}\n", dpapi_roundtrip()));
     let hello = with_timeout(20, || {
         let supported = KeyCredentialManager::IsSupportedAsync()
@@ -592,54 +637,71 @@ fn dpapi_roundtrip() -> String {
 }
 
 /// パイプで待ち受ける。止める指示が来るまで、1 接続ずつ処理する。
+///
+/// インスタンスは 1 つだけ作り、同じハンドルで接続と切断を繰り返す。切断のたびに閉じて作り直すと、
+/// そのあいだパイプの名前が消え、利用者が同じ名前のパイプを作れてしまう（項目 3-3 が誤って NG になる）。
+/// 接続の処理は別のスレッドで行い、止める指示が来たら処理の終わりを待たずに止まる
+/// （確認の画面が開いたままでも止められるように。プロセスが終わるとそのスレッドも終わる）。
 fn serve() -> Result<(), String> {
     let me = current_user_sid()?.to_sddl();
     let sd =
         SecurityDescriptor::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{me})(A;;0x12019b;;;AU)"))?;
     let sa = sd.attributes();
     let name = HSTRING::from(PIPE_NAME);
-    let mut first = true;
-    // パイプを作るまでは起動中。作ったら実行中にする（利用者がつなげるようになってから）
+    // SAFETY: name と sa は呼び出しのあいだ生きている
+    let h = unsafe {
+        CreateNamedPipeW(
+            &name,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            // 本番（ADR 0011）と同じく上限を付けない。インスタンスを足せるかは DACL だけで決まる
+            PIPE_UNLIMITED_INSTANCES,
+            4096,
+            4096,
+            0,
+            Some(&sa),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(last_err("CreateNamedPipeW"));
+    }
+    let pipe = Arc::new(OwnedHandle(h));
+    set_status(SERVICE_RUNNING, 0, 0);
     while !STOP.load(Ordering::SeqCst) {
-        let mut mode = PIPE_ACCESS_DUPLEX;
-        if first {
-            mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-        }
-        // SAFETY: name と sa は呼び出しのあいだ生きている
-        let h = unsafe {
-            CreateNamedPipeW(
-                &name,
-                mode,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                4096,
-                4096,
-                0,
-                Some(&sa),
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            return Err(last_err("CreateNamedPipeW"));
-        }
-        let h = OwnedHandle(h);
-        if first {
-            set_status(SERVICE_RUNNING, 0, 0);
-            first = false;
-        }
-        // SAFETY: h は作ったばかりのパイプ
-        match unsafe { ConnectNamedPipe(h.0, None) } {
+        // SAFETY: pipe は作ったパイプのインスタンス
+        match unsafe { ConnectNamedPipe(pipe.0, None) } {
             Ok(()) => {}
             Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
-            Err(_) => continue,
+            Err(_) => {
+                // SAFETY: 接続に失敗したインスタンスを、次の接続のために切り離す
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe.0);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
         }
         if STOP.load(Ordering::SeqCst) {
             break;
         }
-        handle_client(&h);
-        // SAFETY: h は接続済みのパイプ
+        let (tx, rx) = mpsc::channel();
+        let worker = Arc::clone(&pipe);
+        std::thread::spawn(move || {
+            handle_client(&worker);
+            let _ = tx.send(());
+        });
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if STOP.load(Ordering::SeqCst) => {
+                    return Ok(());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        // SAFETY: pipe は接続済みのインスタンス（読み終わりの待ちは handle_client の中で済んでいる）
         unsafe {
-            let _ = FlushFileBuffers(h.0);
-            let _ = DisconnectNamedPipe(h.0);
+            let _ = DisconnectNamedPipe(pipe.0);
         }
     }
     Ok(())
@@ -652,7 +714,7 @@ fn handle_client(h: &OwnedHandle) {
     let mut f = unsafe { std::fs::File::from_raw_handle(h.0.0) };
     let mut req = Vec::new();
     let mut byte = [0u8; 1];
-    while req.len() < 64 {
+    while req.len() < 64 && !STOP.load(Ordering::SeqCst) {
         match f.read(&mut byte) {
             Ok(1) if byte[0] == b'\n' => break,
             Ok(1) => req.push(byte[0]),
@@ -682,6 +744,12 @@ fn handle_client(h: &OwnedHandle) {
     let _ = f.write_all(out.as_bytes());
     let _ = f.flush();
     std::mem::forget(f);
+    // 相手が読み終わるまで待つ（切り離すと読み残しが捨てられるため）。相手が止まっていると戻らないが、
+    // このスレッドで待つので、止める指示は待ち受けのスレッドが受け取れる
+    // SAFETY: h は接続済みのパイプ
+    unsafe {
+        let _ = FlushFileBuffers(h.0);
+    }
 }
 
 /// 接続元を識別レベルで偽装し、そのトークンのユーザーの SID を読む。

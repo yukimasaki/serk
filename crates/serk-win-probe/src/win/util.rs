@@ -7,9 +7,13 @@ use std::thread;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
 use windows::Win32::Security::{
-    EqualSid, GetLengthSid, GetTokenInformation, LookupAccountNameW, PSID, SID_NAME_USE,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetLengthSid,
+    GetSecurityDescriptorControl, GetTokenInformation, LookupAccountNameW,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SID_NAME_USE,
     TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows::Win32::System::Registry::{
@@ -46,6 +50,11 @@ pub const ERROR_ACCESS_DENIED: u32 = 5;
 
 /// 閉じ忘れないためのハンドルの持ち手。
 pub struct OwnedHandle(pub HANDLE);
+
+// カーネルのハンドルはプロセスの中で共有でき、どのスレッドから使ってもよい。
+// パイプのハンドルを、待ち受けのスレッドと接続を処理するスレッドで共有するために要る
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -283,6 +292,94 @@ pub fn now_text() -> String {
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     )
+}
+
+/// 結果に書くときの `%ProgramData%\serk-probe` のラベル（実際のパスは書かない）。
+pub const INSTALL_DIR_LABEL: &str = r"%ProgramData%\serk-probe";
+
+const SID_SYSTEM: &str = "S-1-5-18";
+const SID_ADMINISTRATORS: &str = "S-1-5-32-544";
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+/// 書き込み・削除・DACL と所有者の書き換えに当たる権利（汎用の権利を含む）。
+const WRITE_LIKE: u32 =
+    0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x1000_0000 | 0x4000_0000;
+
+/// `path` が、管理者と SYSTEM だけが書ける状態かを確かめる（install が作ったフォルダと、その中のファイル）。
+///
+/// - リパースポイント（シンボリックリンク、ジャンクション）ではない
+/// - 所有者が Administrators（`BA`）
+/// - DACL があり、書き込みに当たる権利を許す ACE は `SY` と `BA` だけ。許可と拒否以外の ACE は無い
+/// - `protected` が真なら、DACL の継承を切っている（install が作ったフォルダ）
+pub fn verify_admin_only(path: &std::path::Path, protected: bool) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("属性を読めない: {e}"))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("リパースポイントになっている".into());
+    }
+    let wide = HSTRING::from(path.as_os_str());
+    // SAFETY: 返された記述子は LocalFree で解放する。owner と dacl は記述子の中を指す
+    unsafe {
+        let mut owner = PSID::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let rc = GetNamedSecurityInfoW(
+            &wide,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        );
+        if rc.is_err() {
+            return Err(format!("GetNamedSecurityInfoW: win32 error {}", rc.0));
+        }
+        let result = (|| {
+            let owner_sid = sid_to_string(owner);
+            if owner_sid != SID_ADMINISTRATORS {
+                return Err(format!("所有者が Administrators ではない（{owner_sid}）"));
+            }
+            if protected {
+                let mut control = 0u16;
+                let mut rev = 0u32;
+                GetSecurityDescriptorControl(sd, &mut control, &mut rev)
+                    .map_err(|e| win_err("GetSecurityDescriptorControl", &e))?;
+                if control & SE_DACL_PROTECTED.0 == 0 {
+                    return Err("DACL の継承を切っていない".into());
+                }
+            }
+            if dacl.is_null() {
+                return Err("DACL が無い（だれでも書ける）".into());
+            }
+            for i in 0..u32::from((*dacl).AceCount) {
+                let mut ace: *mut c_void = std::ptr::null_mut();
+                GetAce(dacl, i, &mut ace).map_err(|e| win_err("GetAce", &e))?;
+                let header = &*(ace as *const ACE_HEADER);
+                match header.AceType {
+                    ACCESS_DENIED_ACE_TYPE => {}
+                    ACCESS_ALLOWED_ACE_TYPE => {
+                        let allowed = &*(ace as *const ACCESS_ALLOWED_ACE);
+                        if allowed.Mask & WRITE_LIKE != 0 {
+                            let sid = PSID(&allowed.SidStart as *const u32 as *mut c_void);
+                            let who = sid_to_string(sid);
+                            if who != SID_SYSTEM && who != SID_ADMINISTRATORS {
+                                return Err(format!(
+                                    "SY と BA 以外（{who}）に書き込みを許す ACE がある"
+                                ));
+                            }
+                        }
+                    }
+                    t => return Err(format!("想定していない種類の ACE がある（{t}）")),
+                }
+            }
+            Ok(())
+        })();
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        result
+    }
 }
 
 /// `%ProgramData%\serk-probe`。

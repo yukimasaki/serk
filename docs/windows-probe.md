@@ -15,17 +15,18 @@ Windows の PC で、上から順にコピーして流す手順書です。2 つ
 
 前提：Windows 11、Windows Hello（PIN か顔・指紋）を設定済み、自分のアカウントで管理者に昇格できること（UAC の確認で［はい］を押せる）、WSL2 にこのリポジトリと、README の「試してみる」の前提（Rust、Bun、`wasm-bindgen-cli`）があること。
 
-本番と名前を分けているので、普段使いの serk のデータ（`%LOCALAPPDATA%\serk\agent`、`~/.config/serk`）には触りません。
+普段使いの serk のデータを壊さないことを最優先にしています。サービス・パイプ・Windows Hello の鍵・DB・データのフォルダは、すべて試用専用の名前と場所にします。普段使いの CLI と共有するブリッジ（`%LOCALAPPDATA%\serk\bin\serk-wsl-bridge.exe`）だけは #22 の確かめで書き換わるので、先に控えて、終わったら元に戻します。
 
-| 確かめで作るもの | 名前 | 消す段 |
+| 確かめで作る・変えるもの | 名前 | 片付ける段 |
 |---|---|---|
 | サービス（仮想アカウント `NT SERVICE\serk-probe`） | `serk-probe` | 2-5 |
 | フォルダ | `%ProgramData%\serk-probe` | 2-5 |
 | Windows Hello の鍵（#39） | `serk-probe-v1` | 2-5 |
-| Windows Hello の鍵（#22、エージェントが作る） | `serk-win-agent-unlock-v1` | 4-2 |
-| 道具と結果のファイル | `%USERPROFILE%\serk-probe` | 5 のあと |
+| Windows Hello の鍵（#22、試用のエージェントが作る） | `serk-win-agent-trial-v1`（普段使いの `serk-win-agent-unlock-v1` には触らない） | 4-2 |
+| 共有のブリッジ | `%LOCALAPPDATA%\serk\bin\serk-wsl-bridge.exe`（3-2 で控え、4-2 で元に戻す） | 4-2 |
+| 道具・結果のファイル・控え | `%USERPROFILE%\serk-probe` | 5 のあと |
 | CLI とエージェントの試用のデータ | WSL の一時フォルダ、`%USERPROFILE%\serk-probe\agent-data` | 4-1 |
-| 試用のサーバの DB | `~/.local/share/serk-dev/serk.db` | 4-1 |
+| 試用のサーバの DB | WSL の一時フォルダ（`SERK_DATABASE_URL` で指定。普段の `~/.local/share/serk-dev/serk.db` は使わない） | 4-1 |
 
 ---
 
@@ -37,8 +38,14 @@ WSL の端末で、リポジトリのフォルダに入って流します。
 cargo build --release -p serk-cli
 cargo build --release --target x86_64-pc-windows-gnu -p serk-win-agent -p serk-win-probe
 
-# 道具の置き場所（Windows の %USERPROFILE%\serk-probe）
-WINP="$(wslpath "$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')")/serk-probe"
+# 道具の置き場所（Windows の %USERPROFILE%\serk-probe）。
+# ユーザー名に日本語が入っても壊れないよう、PowerShell の出力を UTF-8 にして読む
+winprofile() {
+  powershell.exe -NoProfile -NonInteractive -Command \
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $env:USERPROFILE' |
+    tr -d '\r'
+}
+WINP="$(wslpath -u "$(winprofile)")/serk-probe"
 mkdir -p "$WINP"
 cp target/x86_64-pc-windows-gnu/release/serk-win-probe.exe "$WINP/"
 ls -la "$WINP"
@@ -59,7 +66,7 @@ PowerShell を 2 つ開きます。
 cd $env:USERPROFILE\serk-probe
 ```
 
-道具は、結果を同じフォルダの `serk-probe-results.txt` に追記します（画面にも同じものが出ます）。SmartScreen や Smart App Control が実行を止めたら、そのことを結果に書き添えて、［詳細情報］→［実行］で続けます。
+道具は、結果を同じフォルダの `serk-probe-results.txt` に追記します（画面にも同じものが出ます）。結果には実際のパスを書かず、`%ProgramData%\serk-probe` のようなラベルで書きます。SmartScreen や Smart App Control が実行を止めたら、そのことを結果に書き添えて、［詳細情報］→［実行］で続けます。
 
 ### 2-1. サービスを登録する（管理者の PowerShell）
 
@@ -67,7 +74,7 @@ cd $env:USERPROFILE\serk-probe
 .\serk-win-probe.exe install
 ```
 
-最後の行が「サービスが起動しました（PID …）」なら次へ進みます。「既にあります」と出たら、2-5 の `uninstall` を流してからやり直します。
+最後の行が「サービスが起動しました（PID …）」なら次へ進みます。「既にあります」と出たら、2-5 の `uninstall` を流してからやり直します。作ったフォルダの所有者と DACL が想定（Administrators が所有者で、書けるのは SYSTEM と Administrators だけ）と違えば、ここで止まります。
 
 ### 2-2. 項目 1〜4、7、8（普通の PowerShell）
 
@@ -101,21 +108,27 @@ Windows Hello のダイアログが 1 回出ます（署名）。
 
 ### 2-5. サービス・フォルダ・鍵を消す（管理者の PowerShell）
 
+確認の画面が開いたままなら、先に閉じます。
+
 ```powershell
 .\serk-win-probe.exe uninstall
 ```
 
-「サービスを削除しました」「…serk-probe を削除しました」「Windows Hello の鍵 serk-probe-v1 を削除しました」が出ることを確かめます。消えたことは 4-3 でまとめて確かめます。
+「サービスを止めて削除しました」「%ProgramData%\serk-probe を削除しました」「Windows Hello の鍵 serk-probe-v1 を削除しました」が出ることを確かめます。サービスが 30 秒で止まらないときは、削除せずに ERROR で止まるので、開いている画面を閉じてから流し直します。消えたことは 4-3 でまとめて確かめます。
 
 ## 3. #22：CLI から今のエージェントを使う
 
 ### 3-1. 試用のサーバを起動し、ブラウザで登録する
 
-WSL の端末 A で、README の「試してみる」の 2 と 3 を流します。
+WSL の端末 A で流します。DB は一時フォルダに作り、普段の試用の DB（`~/.local/share/serk-dev/serk.db`）は使いません。
 
 ```bash
-./scripts/dev-up.sh
+TRIAL_DB_DIR=$(mktemp -d)
+echo "$TRIAL_DB_DIR"     # 4-1 で消すので控える
+SERK_DATABASE_URL="sqlite://$TRIAL_DB_DIR/serk.db?mode=rwc" ./scripts/dev-up.sh
 ```
+
+起動のメッセージの `DB :` が、いま作った一時フォルダの下を指していることを確かめます。
 
 http://127.0.0.1:8080 を開いて、README の 3 の手順で登録します（メールアドレスは `dev@example.com`。Secret Key を控える）。続けて、Vault を 2 つ作ります。
 
@@ -128,18 +141,36 @@ WSL の端末 B で流します。以降の 3 の手順は、すべてこの端�
 
 ```bash
 R=target/x86_64-pc-windows-gnu/release
-WINP="$(wslpath "$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')")/serk-probe"
+winprofile() {
+  powershell.exe -NoProfile -NonInteractive -Command \
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $env:USERPROFILE' |
+    tr -d '\r'
+}
+WINP="$(wslpath -u "$(winprofile)")/serk-probe"
 B=$(mktemp -d)                                 # serk とブリッジを同じフォルダに置く
 cp target/release/serk "$R/serk-wsl-bridge.exe" "$B/"
 export PATH="$B:$PATH"
 export SERK_HOME="$B/cli"                      # 普段使いの CLI の状態と分ける
 export SERK_AGENT_PIPE='\\.\pipe\serk-agent-manual'   # 普段使いのエージェントと分ける
 AD="$WINP/agent-data"; mkdir -p "$AD"          # エージェントのデータも分ける
-start_agent() { "$R/serk-win-agent.exe" --pipe "$SERK_AGENT_PIPE" --data-dir "$(wslpath -w "$AD")" & }
+# Windows Hello の鍵も試用専用の名前にする（普段使いの serk-win-agent-unlock-v1 には触らない）
+start_agent() {
+  "$R/serk-win-agent.exe" --pipe "$SERK_AGENT_PIPE" --data-dir "$(wslpath -w "$AD")" \
+    --hello-key-name serk-win-agent-trial-v1 &
+}
 stop_agent() { printf '{"v":1,"cmd":"shutdown"}\n' | "$R/serk-wsl-bridge.exe" --pipe "$SERK_AGENT_PIPE"; wait; }
 start_agent
 serk agent ping
 ```
+
+続けて、普通の PowerShell で、共有のブリッジの有無と中身を控えます（(a) の `serk login` が書き換えるため）。
+
+```powershell
+cd $env:USERPROFILE\serk-probe
+.\serk-win-probe.exe save-state
+```
+
+最後の行が `[OK        ] 控え 確かめの前の状態を控えた` なら次へ進みます。「前の save-state の控えが残っている」と出たら、前の確かめの 4-2 が済んでいません。先に `restore-state` を流してから、もう一度 `save-state` を流します。
 
 ### 3-3. 確かめる
 
@@ -152,7 +183,7 @@ serk login --server http://127.0.0.1:8080 --email dev@example.com
 cmd.exe /c 'dir %LOCALAPPDATA%\serk\bin\serk-wsl-bridge.exe'
 ```
 
-期待：マスターパスワードと Secret Key を聞かれたあと、Windows Hello のダイアログが 2 回出る（初回は鍵の作成と署名）。ダイアログは前面に出る。`dir` で `serk-wsl-bridge.exe` が見つかる（`serk` と同じフォルダのブリッジが `%LOCALAPPDATA%\serk\bin` に写されている）。
+期待：マスターパスワードと Secret Key を聞かれたあと、Windows Hello のダイアログが 2 回出る（初回は試用の鍵 `serk-win-agent-trial-v1` の作成と署名）。ダイアログは前面に出る。`dir` で `serk-wsl-bridge.exe` が見つかる（`serk` と同じフォルダのブリッジが `%LOCALAPPDATA%\serk\bin` に写されている）。
 
 **(b) ポリシーの承認**
 
@@ -243,22 +274,20 @@ stop_agent
 rm -rf "$AD" "$B"
 ```
 
-端末 A のサーバを Ctrl+C で止め、README の「最初からやり直すとき」の 3 に従って、DB のファイル（`-wal`・`-shm` も）を消します。
+端末 A のサーバを Ctrl+C で止め、3-1 で作った一時フォルダだけを消します（DB の `-wal`・`-shm` も、このフォルダの中にあります）。
 
-普段使いのエージェントを使っていなければ（`%LOCALAPPDATA%\serk\agent` が無ければ）、(a) で写されたブリッジも消します。
-
-```powershell
-Remove-Item $env:LOCALAPPDATA\serk\bin\serk-wsl-bridge.exe
+```bash
+rm -rf "$TRIAL_DB_DIR"
 ```
 
-### 4-2. #22 で作られた Windows Hello の鍵（普通の PowerShell）
+### 4-2. 共有のブリッジを戻し、試用の鍵を消す（普通の PowerShell）
 
 ```powershell
 cd $env:USERPROFILE\serk-probe
-.\serk-win-probe.exe delete-agent-key
+.\serk-win-probe.exe restore-state
 ```
 
-普段使いのエージェントのアンロック鍵（`%LOCALAPPDATA%\serk\agent\unlock-key.dpapi`）があるときは、道具は消さずに止まります。普段使いのエージェントが同じ鍵を使っているので、そのときは消さずに残します。
+期待：`%LOCALAPPDATA%\serk\bin\serk-wsl-bridge.exe` が、3-2 で控えたときの状態に戻る（あったなら同じ中身に戻して SHA-256 を照合する。無かったなら消す）。試用の鍵 `serk-win-agent-trial-v1` が消える。すべて戻せたら控えも消える。普段使いの鍵 `serk-win-agent-unlock-v1` には触りません。
 
 ### 4-3. 消えたことを確かめる（普通の PowerShell）
 
@@ -266,13 +295,13 @@ cd $env:USERPROFILE\serk-probe
 .\serk-win-probe.exe verify-clean
 ```
 
-期待：サービス・フォルダ・鍵 `serk-probe-v1` が `OK` で「残っていない」。`serk-win-agent-unlock-v1` は、4-2 で消したなら `NotFound`。
+期待：サービス・`%ProgramData%\serk-probe`・鍵 `serk-probe-v1`・試用の鍵 `serk-win-agent-trial-v1`・#22 の控えが、すべて `OK` で「残っていない」。
 
 ## 5. 結果を Issue に貼る
 
 ### #39
 
-`%USERPROFILE%\serk-probe\serk-probe-results.txt` の中身を、そのまま #39 のコメントに貼り、続けて手で見た点を書きます。結果のファイルには、端末のアカウントの SID、ユーザー名の入ったパス、長い 16 進の値（鍵の指紋、証明書の名前に入る鍵の ID）を伏せた形で書いてあります。貼る前に、伏せ残しが無いかを目で確かめます。
+`%USERPROFILE%\serk-probe\serk-probe-results.txt` の中身を、そのまま #39 のコメントに貼り、続けて手で見た点を書きます。結果のファイルには実際のパスを書かず、端末のアカウントの SID と長い 16 進の値（鍵の指紋、証明書の名前に入る鍵の ID）も伏せてあります。貼る前に、伏せ残しが無いかを目で確かめます。
 
 ```markdown
 ## 実機の結果（serk-win-probe）
@@ -320,6 +349,7 @@ Remove-Item -Recurse $env:USERPROFILE\serk-probe
 | `OK` | ADR 0011 の前提どおり |
 | `NG` | 前提と違う。下の表の節を直す |
 | `ERROR` | 道具が失敗して確かめられなかった（メッセージを貼る） |
+| `UNVERIFIED` | 道具は動いたが、前提どおりかを確かめきれなかった（OK とは扱わない。例：サービスの画面を見分けられなかった、時間切れでボタンが押されていない） |
 | `MANUAL` | 人が見て書く |
 | `SKIP` | 確かめない |
 | `INFO` | 判断の材料 |
@@ -330,11 +360,11 @@ Remove-Item -Recurse $env:USERPROFILE\serk-probe
 | 2-1〜2-4 | 利用者がサービスのプロセスを `PROCESS_VM_READ`・`PROCESS_VM_WRITE`・`PROCESS_DUP_HANDLE`・`PROCESS_CREATE_THREAD` で開けない | 自動 | 背景の G1 と、案 A を選んだ理由 |
 | 3-1、3-3、3-4 | パイプの所有者がサービスの SID になる、利用者が同じ名前のインスタンスを足せない、サービスのトークンのユーザーがサービスの SID | 自動 | 決定の「パイプ」と G3 の照合 |
 | 4-1〜4-5 | `FILE_GENERIC_READ` と `FILE_WRITE_DATA` だけで開けて、所有者を取れて、送受信できる。`GENERIC_WRITE` では開けない | 自動 | 決定の「パイプの開き方」 |
-| 5-2〜5-6 | 昇格したプロセスから利用者の `KeyCredentialManager` の鍵を作れる、昇格していないプロセスが同じ鍵を開いて署名できる | 自動（Windows Hello に応答する） | 決定の「公開鍵の初回登録」（`serk-agent enroll`） |
+| 5-1〜5-6 | 昇格したプロセスから利用者の `KeyCredentialManager` の鍵を作れる、昇格していないプロセスが同じ鍵を開いて署名できる。作るのは、`OpenAsync` で鍵が無い（`NotFound`）と確かめたときだけ。公開鍵の照合は、`%ProgramData%\serk-probe` とその中の控えが、管理者だけ書ける状態のときだけ行う | 自動（Windows Hello に応答する） | 決定の「公開鍵の初回登録」（`serk-agent enroll`） |
 | 6-1〜6-4 | attestation を取れるか、証明書の並びが Windows の信頼する証明書につながるか | 自動（取得と証明書の並びまで） | 決定の「鍵の出所を確かめられないとき」 |
 | 6-5 | attestation の本体（TPM の構造）の署名と公開鍵の結び付き | 試していない | 同上（必要なら別の Issue） |
 | 7 | 標準ユーザーの端末で、SID と公開鍵の結び付きを管理者かサービスが確かめる手段 | 確かめない（管理者が別のアカウントの端末が要る） | 決定の「管理者が別のアカウントのとき」は今のまま |
-| 8-1〜8-3 | サービスから利用者のセッションに画面を出せるか、その画面と偽の画面の持ち主のプロセス | 自動 | 決定の「承認ダイアログの文面の偽装」と SECURITY.md |
+| 8-1〜8-3 | サービスから利用者のセッションに画面を出せるか、その画面と偽の画面の持ち主のプロセス。始める前からあった同じタイトルの画面は数えず、サービスの画面を見分けられ、かつボタンが押されたときだけ 8-2 が OK | 自動 | 決定の「承認ダイアログの文面の偽装」と SECURITY.md |
 | 8-4 | 利用者が 2 つの画面を見分けられるか | 手で見る | 同上 |
 | 参考 | サービスの中から `KeyCredentialManager` を呼べるか | 自動 | 決定の「サービスはセッション 0 で動くので…」 |
 

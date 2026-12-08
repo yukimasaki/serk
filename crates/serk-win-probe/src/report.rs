@@ -5,6 +5,9 @@
 //! - 端末のアカウントの SID（`S-1-5-21-…`）：ドメインの部分が端末ごとに決まり、端末を指せるため
 //! - 利用者のプロファイルのパス（`C:\Users\<名前>\…`）：Windows のユーザー名が入るため
 //!
+//! 道具は、結果に実際のパスを渡さず、`%ProgramData%\serk-probe` のような固定のラベルを書く。
+//! 下の伏せ字は、エラーの文などに紛れ込んだときの最後の守り。
+//!
 //! サービスの SID（`S-1-5-80-…`）はサービスの名前から決まる値なので、そのまま出す。
 
 // Windows 以外では、テストからしか使わない
@@ -23,6 +26,8 @@ pub enum Verdict {
     Ng,
     /// 道具が失敗して、前提を確かめられなかった。
     Error,
+    /// 道具は動いたが、前提どおりかを確かめきれなかった（OK とは扱わない）。
+    Unverified,
     /// 画面などを人が見て判断する。
     Manual,
     /// 確かめない。
@@ -34,12 +39,13 @@ pub enum Verdict {
 impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Verdict::Ok => "OK    ",
-            Verdict::Ng => "NG    ",
-            Verdict::Error => "ERROR ",
-            Verdict::Manual => "MANUAL",
-            Verdict::Skip => "SKIP  ",
-            Verdict::Info => "INFO  ",
+            Verdict::Ok => "OK        ",
+            Verdict::Ng => "NG        ",
+            Verdict::Error => "ERROR     ",
+            Verdict::Unverified => "UNVERIFIED",
+            Verdict::Manual => "MANUAL    ",
+            Verdict::Skip => "SKIP      ",
+            Verdict::Info => "INFO      ",
         })
     }
 }
@@ -56,7 +62,9 @@ impl Report {
     pub fn add(&mut self, verdict: Verdict, id: &str, text: impl AsRef<str>) {
         let text = redact(text.as_ref());
         self.lines.push(format!("[{verdict}] {id:<5} {text}"));
-        if matches!(verdict, Verdict::Ng | Verdict::Error) && self.worst != Some(Verdict::Ng) {
+        if matches!(verdict, Verdict::Ng | Verdict::Error | Verdict::Unverified)
+            && self.worst != Some(Verdict::Ng)
+        {
             self.worst = Some(verdict);
         }
     }
@@ -70,7 +78,7 @@ impl Report {
         &self.lines
     }
 
-    /// NG か ERROR があったか。
+    /// NG・ERROR・UNVERIFIED があったか。
     pub fn has_failure(&self) -> bool {
         self.worst.is_some()
     }
@@ -127,7 +135,8 @@ fn redact_account_sids(s: &str) -> String {
     out
 }
 
-/// `\Users\<名前>` の `<名前>` を伏せる（大文字と小文字を区別しない）。
+/// `\Users\<名前>` の `<名前>` を伏せる（大文字と小文字を区別しない）。名前に空白が入っても、
+/// 次の区切り（`\` `/` `"` 改行）まで伏せる。
 fn redact_user_paths(s: &str) -> String {
     const NEEDLE: &str = "\\users\\";
     let lower = s.to_ascii_lowercase();
@@ -137,7 +146,7 @@ fn redact_user_paths(s: &str) -> String {
         let start = i + off + NEEDLE.len();
         out.push_str(&s[i..start]);
         let len = s[start..]
-            .find(['\\', '/', ' ', '"', ';', ')'])
+            .find(['\\', '/', '"', '\n', '\r'])
             .unwrap_or(s.len() - start);
         out.push_str("<利用者>");
         i = start + len;
@@ -212,6 +221,10 @@ mod tests {
             r"C:\Users\<利用者>\serk-probe\x.exe と c:\USERS\<利用者>"
         );
         assert_eq!(
+            redact(r"C:\Users\Some User\serk-probe"),
+            r"C:\Users\<利用者>\serk-probe"
+        );
+        assert_eq!(
             redact(r"C:\Windows\ServiceProfiles\serk-probe"),
             r"C:\Windows\ServiceProfiles\serk-probe"
         );
@@ -234,7 +247,10 @@ mod tests {
         assert!(!r.has_failure());
         r.add(Verdict::Error, "2", "y");
         assert!(r.has_failure());
-        assert!(r.lines()[0].starts_with("[OK    ] 1"));
+        assert!(r.lines()[0].starts_with("[OK        ] 1"));
+        let mut u = Report::default();
+        u.add(Verdict::Unverified, "8-2", "z");
+        assert!(u.has_failure());
     }
 
     #[test]

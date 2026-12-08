@@ -40,8 +40,8 @@ use windows::core::{BOOL, HSTRING, PWSTR};
 
 use super::svc::{self, MSG_TEXT, MSG_TITLE};
 use super::util::{
-    ERROR_ACCESS_DENIED, OwnedHandle, SidBuf, current_user_sid, is_win32, lookup_account_sid,
-    process_image_name, program_data_dir, session_of, win_err,
+    ERROR_ACCESS_DENIED, INSTALL_DIR_LABEL, OwnedHandle, SidBuf, current_user_sid, is_win32,
+    lookup_account_sid, process_image_name, program_data_dir, session_of, win_err,
 };
 use super::{KEY_NAME, PIPE_NAME, SERVICE_ACCOUNT};
 use crate::report::{Report, Verdict};
@@ -389,6 +389,12 @@ fn check_pipe(r: &mut Report, expected: &SidBuf, me: &SidBuf) -> Option<BTreeMap
                 "3-3",
                 "利用者は同じ名前のパイプのインスタンスを作れない（アクセス拒否）",
             );
+        } else if is_win32(&e, ERROR_PIPE_BUSY) {
+            r.add(
+                Verdict::Unverified,
+                "3-3",
+                "インスタンスの数の上限で断られた（DACL で断られたかは分からない）",
+            );
         } else {
             r.add(Verdict::Error, "3-3", win_err("CreateNamedPipeW", &e));
         }
@@ -496,9 +502,25 @@ fn find_message_windows() -> Vec<(isize, u32)> {
 }
 
 /// 項目 8：サービスが利用者のセッションに出した画面と、利用者のプロセスが出した同じ文面の画面。
+///
+/// 始める前から同じタイトルの画面があれば数えない。この回に新しく出た画面のうち、持ち主がこの道具の
+/// プロセスのものを偽の画面、それ以外でただ 1 つのものをサービスの画面とする。サービスの画面を
+/// 見分けられなかったときと、ボタンが押される前に時間切れになったときは、未確認とする。
 fn check_message(r: &mut Report) {
     // SAFETY: 引数なし
     let my_pid = unsafe { GetCurrentProcessId() };
+    let before: std::collections::BTreeSet<isize> =
+        find_message_windows().into_iter().map(|(h, _)| h).collect();
+    if !before.is_empty() {
+        r.add(
+            Verdict::Info,
+            "8-0",
+            format!(
+                "始める前から同じタイトルの画面が {} 個あった（数えない）",
+                before.len()
+            ),
+        );
+    }
     // 利用者のプロセスが出す、同じタイトルと文面の画面（偽の画面のつもり）
     let (spoof_tx, spoof_rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -522,25 +544,30 @@ fn check_message(r: &mut Report) {
         let _ = svc_tx.send(res);
     });
 
-    // 2 つの画面がそろうまで（最長 30 秒）、持ち主のプロセスを集める
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // サービスの応答が返るまで（ボタンが押されるか時間切れまで）、新しく出た画面を集め続ける
+    let deadline = Instant::now() + Duration::from_secs(u64::from(svc::MSG_TIMEOUT_SECS) + 30);
     let mut seen: BTreeMap<isize, u32> = BTreeMap::new();
-    while Instant::now() < deadline {
+    let svc_result = loop {
         for (hwnd, pid) in find_message_windows() {
-            seen.insert(hwnd, pid);
+            if !before.contains(&hwnd) {
+                seen.entry(hwnd).or_insert(pid);
+            }
         }
-        if seen.len() >= 2 {
-            break;
+        match svc_rx.recv_timeout(Duration::from_millis(300)) {
+            Ok(res) => break Some(res),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() > deadline => break None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    let mut service_windows = 0;
+    };
+
+    let others: Vec<u32> = seen.values().copied().filter(|p| *p != my_pid).collect();
+    let spoof_seen = seen.values().any(|p| *p == my_pid);
     for pid in seen.values() {
         let who = if *pid == my_pid {
-            "この道具のプロセス（偽の画面）"
+            "この道具のプロセスが出した偽の画面"
         } else {
-            service_windows += 1;
-            "サービスの要求で出た画面"
+            "この回に出た、この道具以外のプロセスの画面"
         };
         let name = process_image_name(*pid).unwrap_or_else(|e| format!("名前を読めない（{e}）"));
         let session = session_of(*pid)
@@ -552,32 +579,58 @@ fn check_message(r: &mut Report) {
             format!("{who}：持ち主の PID {pid}、実行ファイル {name}、セッション {session}"),
         );
     }
-    if service_windows == 0 {
-        r.add(
-            Verdict::Info,
+    let service_window_identified = others.len() == 1;
+    match others.len() {
+        1 => {}
+        0 => r.add(
+            Verdict::Unverified,
             "8-1",
-            "サービスの要求で出た画面を、30 秒のあいだに見つけられなかった",
+            "サービスの要求で出た画面を見つけられなかった",
+        ),
+        n => r.add(
+            Verdict::Unverified,
+            "8-1",
+            format!("この道具以外の画面が {n} 個出て、どれがサービスの画面か見分けられない"),
+        ),
+    }
+    if !spoof_seen {
+        r.add(
+            Verdict::Unverified,
+            "8-1",
+            "偽の画面を見つけられなかった（見比べられていない）",
         );
     }
 
-    match svc_rx.recv_timeout(Duration::from_secs(u64::from(svc::MSG_TIMEOUT_SECS) + 30)) {
-        Ok(Ok(text)) => {
+    match svc_result {
+        Some(Ok(text)) => {
             let line = text
                 .lines()
                 .find_map(|l| l.strip_prefix("msg_result: "))
                 .unwrap_or("(応答なし)")
                 .to_string();
-            let shown = line.starts_with("ok");
+            // 6 = はい、7 = いいえ。ボタンが押されたときだけ、画面が利用者に届いたとみなす
+            let pressed = line.starts_with("ok response=6") || line.starts_with("ok response=7");
+            let verdict = if pressed && service_window_identified {
+                Verdict::Ok
+            } else if line.starts_with("error") {
+                Verdict::Ng
+            } else {
+                Verdict::Unverified
+            };
             r.add(
-                if shown { Verdict::Ok } else { Verdict::Ng },
+                verdict,
                 "8-2",
                 format!(
-                    "サービスから WTSSendMessageW で利用者のセッションに画面を出せた: {line}（6 = はい、7 = いいえ、32000 = 時間切れ）"
+                    "サービスから WTSSendMessageW で利用者のセッションに画面を出す: {line}（6 = はい、7 = いいえ、32000 = 時間切れ。OK は、ボタンが押され、かつ画面を見分けられたときだけ）"
                 ),
             );
         }
-        Ok(Err(e)) => r.add(Verdict::Error, "8-2", e),
-        Err(_) => r.add(Verdict::Error, "8-2", "サービスの応答が返らない"),
+        Some(Err(e)) => r.add(Verdict::Error, "8-2", e),
+        None => r.add(
+            Verdict::Unverified,
+            "8-2",
+            "サービスの応答が返らない（画面を出せたか分からない）",
+        ),
     }
     match spoof_rx.recv_timeout(Duration::from_secs(120)) {
         Ok(v) => r.add(
@@ -609,9 +662,13 @@ pub fn verify_clean(r: &mut Report) {
         Ok(d) if d.exists() => r.add(
             Verdict::Ng,
             "片付け",
-            format!("{} が残っている", d.display()),
+            format!("{INSTALL_DIR_LABEL} が残っている"),
         ),
-        Ok(_) => r.add(Verdict::Ok, "片付け", "フォルダは残っていない"),
+        Ok(_) => r.add(
+            Verdict::Ok,
+            "片付け",
+            format!("{INSTALL_DIR_LABEL} は残っていない"),
+        ),
         Err(e) => r.add(Verdict::Error, "片付け", e),
     }
     match super::hello::key_status(KEY_NAME) {
@@ -630,16 +687,34 @@ pub fn verify_clean(r: &mut Report) {
         ),
         Err(e) => r.add(Verdict::Error, "片付け", e),
     }
-    let agent_key = super::hello::AGENT_KEY_NAME;
-    match super::hello::key_status(agent_key) {
+    let trial = super::hello::TRIAL_AGENT_KEY_NAME;
+    match super::hello::key_status(trial) {
+        Ok(KeyCredentialStatus::NotFound) => r.add(
+            Verdict::Ok,
+            "片付け",
+            format!("#22 の試用の鍵 {trial} は残っていない"),
+        ),
         Ok(s) => r.add(
-            Verdict::Info,
+            Verdict::Ng,
             "片付け",
             format!(
-                "#22 で使う鍵 {agent_key}：OpenAsync = {}（NotFound なら残っていない）",
+                "#22 の試用の鍵 {trial} が残っている（OpenAsync = {}。restore-state を流し直す）",
                 svc::key_status_name(s)
             ),
         ),
-        Err(e) => r.add(Verdict::Info, "片付け", e),
+        Err(e) => r.add(Verdict::Error, "片付け", e),
+    }
+    match super::state::saved_exists() {
+        Ok(false) => r.add(
+            Verdict::Ok,
+            "片付け",
+            "#22 の控えは残っていない（restore-state で戻し終えている）",
+        ),
+        Ok(true) => r.add(
+            Verdict::Ng,
+            "片付け",
+            "#22 の控えが残っている（restore-state がまだか、戻せなかったものがある）",
+        ),
+        Err(e) => r.add(Verdict::Error, "片付け", e),
     }
 }

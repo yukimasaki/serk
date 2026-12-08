@@ -2,6 +2,7 @@
 
 mod check;
 mod hello;
+mod state;
 mod svc;
 mod util;
 
@@ -35,8 +36,8 @@ const USAGE: &str = "\
   hello-user    （利用者）項目 5：昇格していないプロセスから、その鍵を開いて署名する
   uninstall     （管理者）サービス・フォルダ・Windows Hello の鍵を消す
   verify-clean  （利用者）消えたことを確かめる
-  delete-agent-key （利用者）#22 の確かめで serk-win-agent が作った鍵 serk-win-agent-unlock-v1 を消す
-                   （普段使いのエージェントのデータがあれば消さない）
+  save-state    （利用者）#22 の前に、%LOCALAPPDATA%\\serk\\bin のブリッジの有無と中身を控える
+  restore-state （利用者）#22 のあとに、ブリッジを控えた状態に戻し、試用の鍵 serk-win-agent-trial-v1 を消す
 
 結果は、この実行ファイルと同じフォルダの serk-probe-results.txt に追記する。
 手順は docs/windows-probe.md を参照。";
@@ -68,7 +69,8 @@ pub fn main() -> ExitCode {
         "hello-user" => (Need::NotElevated, hello::hello_user),
         "uninstall" => (Need::Elevated, svc::uninstall),
         "verify-clean" => (Need::NotElevated, check::verify_clean),
-        "delete-agent-key" => (Need::NotElevated, hello::delete_agent_key),
+        "save-state" => (Need::NotElevated, state::save_state),
+        "restore-state" => (Need::NotElevated, state::restore_state),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -117,7 +119,7 @@ pub fn main() -> ExitCode {
 }
 
 /// 実行ファイルと同じフォルダ。
-fn exe_dir() -> Result<PathBuf, String> {
+pub(crate) fn exe_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     exe.parent()
         .map(PathBuf::from)
@@ -130,10 +132,10 @@ fn append_results(report: &Report) -> Result<PathBuf, String> {
         .create(true)
         .append(true)
         .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| format!("{RESULTS_FILE}: {e}"))?;
     let mut text = report.lines().join("\r\n");
     text.push_str("\r\n\r\n");
     f.write_all(text.as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| format!("{RESULTS_FILE}: {e}"))?;
     Ok(path)
 }

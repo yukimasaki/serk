@@ -23,14 +23,15 @@ use windows::core::{Array, HSTRING};
 
 use super::KEY_NAME;
 use super::svc::key_status_name;
-use super::util::{program_data_dir, win_err};
+use super::util::{INSTALL_DIR_LABEL, program_data_dir, verify_admin_only, win_err};
 use crate::report::{Report, Verdict, fingerprint, split_der_certificates};
 
 /// 昇格したプロセスが作った鍵の公開鍵の指紋を置くファイル（`%ProgramData%\serk-probe` の下）。
 /// 公開鍵の指紋なので秘密ではない。利用者は読めるだけで書けない。
 const ADMIN_FINGERPRINT_FILE: &str = "admin-key-fingerprint.txt";
-/// `serk-win-agent` が解錠に使う鍵の名前（`crates/serk-win-agent/src/win/hello.rs` の `KEY_NAME`）。
-pub const AGENT_KEY_NAME: &str = "serk-win-agent-unlock-v1";
+/// #22 の確かめで `serk-win-agent --hello-key-name` に渡す、試用専用の鍵の名前。
+/// 普段使いのエージェントの鍵（`serk-win-agent-unlock-v1`）とは別の名前にし、道具は普段使いの鍵を消さない。
+pub const TRIAL_AGENT_KEY_NAME: &str = "serk-win-agent-trial-v1";
 /// 署名させるチャレンジ。
 const CHALLENGE: &[u8] = b"serk-probe/challenge/v1";
 
@@ -99,38 +100,79 @@ pub fn hello_admin(r: &mut Report) {
     report_supported(r);
     let dir = match program_data_dir() {
         Ok(d) if d.exists() => d,
-        Ok(d) => {
+        Ok(_) => {
             return r.add(
                 Verdict::Error,
                 "準備",
-                format!(
-                    "{} がありません。先に install を流してください",
-                    d.display()
-                ),
+                format!("{INSTALL_DIR_LABEL} がありません。先に install を流してください"),
             );
         }
         Err(e) => return r.add(Verdict::Error, "準備", e),
     };
-    // 前の確かめの鍵が残っていれば消して、作るところから確かめる
+    // 利用者が書き換えられるフォルダに、管理者の記録として指紋を書かない
+    if let Err(e) = verify_admin_only(&dir, true) {
+        return r.add(
+            Verdict::Error,
+            "準備",
+            format!(
+                "{INSTALL_DIR_LABEL} の所有者か DACL が install のときと違う: {e}。uninstall のあと install からやり直す"
+            ),
+        );
+    }
+    // 前の確かめの鍵が残っていれば消す。鍵が無いこと（NotFound）を確かめられたときだけ作る
+    // （serk-win-agent と同じく、OpenAsync で無いと分かってから RequestCreateAsync を呼ぶ）
     match open_key() {
+        Ok((KeyCredentialStatus::NotFound, _)) => r.add(
+            Verdict::Info,
+            "5-1",
+            "作る前の OpenAsync = NotFound（鍵は無い）",
+        ),
         Ok((KeyCredentialStatus::Success, _)) => {
             let deleted = KeyCredentialManager::DeleteAsync(&HSTRING::from(KEY_NAME))
                 .and_then(|op| op.join());
-            r.add(
-                Verdict::Info,
+            if let Err(e) = deleted {
+                return r.add(
+                    Verdict::Error,
+                    "5-1",
+                    win_err("前の確かめの鍵 serk-probe-v1 を消せない: DeleteAsync", &e),
+                );
+            }
+            match open_key() {
+                Ok((KeyCredentialStatus::NotFound, _)) => r.add(
+                    Verdict::Info,
+                    "5-1",
+                    "前の確かめの鍵が残っていたので消し、NotFound になったことを確かめた",
+                ),
+                Ok((st, _)) => {
+                    return r.add(
+                        Verdict::Error,
+                        "5-1",
+                        format!(
+                            "前の確かめの鍵を消したあとも OpenAsync = {}。作らずに止める",
+                            key_status_name(st)
+                        ),
+                    );
+                }
+                Err(e) => return r.add(Verdict::Error, "5-1", e),
+            }
+        }
+        Ok((st, _)) => {
+            return r.add(
+                Verdict::Error,
                 "5-1",
-                match deleted {
-                    Ok(()) => "前の確かめの鍵が残っていたので消した".to_string(),
-                    Err(e) => win_err("前の鍵を消せない: DeleteAsync", &e),
-                },
+                format!(
+                    "作る前の OpenAsync = {}。鍵が無いことを確かめられないので、作らずに止める",
+                    key_status_name(st)
+                ),
             );
         }
-        Ok((st, _)) => r.add(
-            Verdict::Info,
-            "5-1",
-            format!("作る前の OpenAsync = {}", key_status_name(st)),
-        ),
-        Err(e) => r.add(Verdict::Error, "5-1", e),
+        Err(e) => {
+            return r.add(
+                Verdict::Error,
+                "5-1",
+                format!("{e}。鍵が無いことを確かめられないので、作らずに止める"),
+            );
+        }
     }
     let made = KeyCredentialManager::RequestCreateAsync(
         &HSTRING::from(KEY_NAME),
@@ -182,7 +224,9 @@ pub fn hello_admin(r: &mut Report) {
                 Err(e) => r.add(
                     Verdict::Error,
                     "5-2",
-                    format!("公開鍵の指紋を {} に書けない: {e}", path.display()),
+                    format!(
+                        "公開鍵の指紋を {INSTALL_DIR_LABEL}\\{ADMIN_FINGERPRINT_FILE} に書けない: {e}"
+                    ),
                 ),
             }
         }
@@ -210,16 +254,24 @@ pub fn hello_admin(r: &mut Report) {
 /// 昇格していないプロセスから、昇格したプロセスが作った鍵を開き、署名させる。
 pub fn hello_user(r: &mut Report) {
     report_supported(r);
+    // hello-admin が控えた公開鍵の指紋。フォルダとファイルが管理者だけ書ける状態のときだけ信じる
+    let admin_fp = read_admin_fingerprint();
     let (st, cred) = match open_key() {
         Ok(v) => v,
         Err(e) => return r.add(Verdict::Error, "5-4", e),
     };
     let Some(cred) = cred else {
+        // hello-admin が鍵を作れていたなら、開けないのは前提と違う。作れたか分からなければ未確認
+        let verdict = if admin_fp.is_ok() {
+            Verdict::Ng
+        } else {
+            Verdict::Unverified
+        };
         return r.add(
-            Verdict::Ng,
+            verdict,
             "5-4",
             format!(
-                "昇格していないプロセスから鍵を開けない: OpenAsync = {}（先に hello-admin を流したか確かめる）",
+                "昇格していないプロセスから鍵を開けない: OpenAsync = {}（hello-admin の 5-2 が OK だったか確かめる）",
                 key_status_name(st)
             ),
         );
@@ -229,9 +281,6 @@ pub fn hello_user(r: &mut Report) {
         "5-4",
         "昇格していないプロセスから、昇格したプロセスが作った鍵を OpenAsync で開けた",
     );
-    let admin_fp = program_data_dir()
-        .map(|d| d.join(ADMIN_FINGERPRINT_FILE))
-        .and_then(|p| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display())));
     match (public_key_fingerprint(&cred), admin_fp) {
         (Ok(mine), Ok(admin)) => r.add(
             if mine == admin.trim() {
@@ -246,7 +295,12 @@ pub fn hello_user(r: &mut Report) {
                 "公開鍵が、昇格したプロセスで作ったときの公開鍵と違う"
             },
         ),
-        (Err(e), _) | (_, Err(e)) => r.add(Verdict::Error, "5-5", e),
+        (Err(e), _) => r.add(Verdict::Error, "5-5", e),
+        (_, Err(e)) => r.add(
+            Verdict::Unverified,
+            "5-5",
+            format!("hello-admin の控えを信じられないので、公開鍵を照合していない: {e}"),
+        ),
     }
     match sign(&cred) {
         Ok((KeyCredentialStatus::Success, len)) => r.add(
@@ -266,6 +320,22 @@ pub fn hello_user(r: &mut Report) {
     }
 }
 
+/// hello-admin が控えた指紋を読む。フォルダとファイルが管理者だけ書ける状態でなければ読まない。
+fn read_admin_fingerprint() -> Result<String, String> {
+    let dir = program_data_dir()?;
+    verify_admin_only(&dir, true).map_err(|e| format!("{INSTALL_DIR_LABEL}: {e}"))?;
+    let file = dir.join(ADMIN_FINGERPRINT_FILE);
+    if !file.exists() {
+        return Err(format!(
+            "{ADMIN_FINGERPRINT_FILE} が無い（hello-admin が鍵を作れていない）"
+        ));
+    }
+    verify_admin_only(&file, false).map_err(|e| format!("{ADMIN_FINGERPRINT_FILE}: {e}"))?;
+    std::fs::read_to_string(&file)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("{ADMIN_FINGERPRINT_FILE} を読めない: {e}"))
+}
+
 /// 確かめ用の鍵を消す（uninstall から呼ぶ）。
 pub fn delete_key(r: &mut Report) {
     delete_named_key(r, KEY_NAME);
@@ -279,7 +349,15 @@ pub fn key_status(name: &str) -> Result<KeyCredentialStatus, String> {
         .map_err(|e| win_err("KeyCredentialManager::OpenAsync", &e))
 }
 
-fn delete_named_key(r: &mut Report, name: &str) {
+pub fn delete_named_key(r: &mut Report, name: &str) {
+    // 消してよいのは、道具が確かめのために使う 2 つの名前だけ（普段使いの鍵は消さない）
+    if name != KEY_NAME && name != TRIAL_AGENT_KEY_NAME {
+        return r.add(
+            Verdict::Error,
+            "片付け",
+            format!("{name} は道具が消してよい鍵ではない"),
+        );
+    }
     if let Ok(KeyCredentialStatus::NotFound) = key_status(name) {
         return r.add(
             Verdict::Info,
@@ -298,32 +376,6 @@ fn delete_named_key(r: &mut Report, name: &str) {
             "片付け",
             win_err(&format!("{name} を消せない: DeleteAsync"), &e),
         ),
-    }
-}
-
-/// #22 の確かめで `serk-win-agent` が作った解錠用の鍵（`serk-win-agent-unlock-v1`）を消す。
-///
-/// この鍵は、普段使いのエージェント（`%LOCALAPPDATA%\serk\agent`）のアンロック鍵も守っている。
-/// 消すと、そのフォルダの `unlock-key.dpapi` を取り出せなくなるので、そのフォルダにアンロック鍵が
-/// あるときは消さない。
-pub fn delete_agent_key(r: &mut Report) {
-    let real = std::env::var_os("LOCALAPPDATA").map(|base| {
-        std::path::PathBuf::from(base)
-            .join("serk")
-            .join("agent")
-            .join("unlock-key.dpapi")
-    });
-    match real {
-        None => r.add(Verdict::Error, "片付け", "環境変数 LOCALAPPDATA がありません"),
-        Some(p) if p.exists() => r.add(
-            Verdict::Error,
-            "片付け",
-            format!(
-                "普段使いのエージェントのアンロック鍵（{}）があるので、{AGENT_KEY_NAME} は消しません。普段使いのエージェントがこの鍵を使っています",
-                p.display()
-            ),
-        ),
-        Some(_) => delete_named_key(r, AGENT_KEY_NAME),
     }
 }
 
