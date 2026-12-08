@@ -18,13 +18,13 @@ use windows::Win32::Security::{
     RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_TYPE_PIPE, GetFileType,
+    PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeInfo,
+    ImpersonateNamedPipeClient, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_SERVER_END, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -126,8 +126,28 @@ pub fn client_is_user(pipe: &File, me: &TokenUserBuf) -> Result<bool, String> {
     Ok(client.same_user(me))
 }
 
+/// 開いたハンドルが Named Pipe のクライアント側か（普通のファイルや、サーバー側ではないか）。
+pub fn is_named_pipe_client(f: &File) -> bool {
+    let h = HANDLE(f.as_raw_handle());
+    let mut flags = NAMED_PIPE_MODE(0);
+    // SAFETY: h は開いているハンドル。flags は呼び出しのあいだ生きている
+    unsafe {
+        GetFileType(h) == FILE_TYPE_PIPE
+            && GetNamedPipeInfo(h, Some(&mut flags), None, None, None).is_ok()
+            && flags.0 & PIPE_SERVER_END.0 == 0
+    }
+}
+
 /// ブリッジ側：パイプを開く。エージェントが動いていなければ `Ok(None)`。
+///
+/// 名前がローカルの Named Pipe の形でなければ開かない。開いたあとも、ハンドルが Named Pipe の
+/// クライアント側であることを確かめ、違えば何も書かずに閉じる。
 pub fn connect(name: &str) -> Result<Option<File>, String> {
+    if !crate::pipe::is_local_pipe_name(name) {
+        return Err(
+            "ローカルの Named Pipe の名前（\\\\.\\pipe\\<名前>）ではないので開きません".to_string(),
+        );
+    }
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PIPE_BUSY: i32 = 231;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -140,7 +160,10 @@ pub fn connect(name: &str) -> Result<Option<File>, String> {
             .security_qos_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0)
             .open(name);
         match r {
-            Ok(f) => return Ok(Some(f)),
+            Ok(f) if is_named_pipe_client(&f) => return Ok(Some(f)),
+            Ok(_) => {
+                return Err("開いたものが Named Pipe ではないので、何も送らずに閉じます".into());
+            }
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline => {
                 // SAFETY: 名前の文字列は呼び出しのあいだ生きている
                 unsafe {

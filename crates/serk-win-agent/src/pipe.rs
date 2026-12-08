@@ -11,6 +11,27 @@ pub fn pipe_name_for_sid(sid: &str) -> String {
     format!("{PIPE_PREFIX}{sid}")
 }
 
+/// ローカルの Named Pipe の名前（`\\.\pipe\<名前>`）だけを受け付ける。
+///
+/// `--pipe` に普通のファイルのパスや、`..` でパイプの名前空間の外へ出る名前を渡されると、
+/// ブリッジがリクエスト（Vault 鍵を含み得る）をファイルに書いてしまうため。
+/// `<名前>` は英数字と `-` `_` `.` だけにし、`.` や `..` だけの名前は断る。
+pub fn is_local_pipe_name(name: &str) -> bool {
+    const PREFIX: &str = r"\\.\pipe\";
+    let Some(head) = name.get(..PREFIX.len()) else {
+        return false;
+    };
+    let rest = &name[PREFIX.len()..];
+    head.eq_ignore_ascii_case(PREFIX)
+        && !rest.is_empty()
+        && rest.len() <= 200
+        && rest != "."
+        && rest != ".."
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// SID 文字列として妥当な形か（`S-1-...` の数字とハイフンだけ）を確かめる。
 /// SDDL に埋め込む前に検査し、SDDL の注入を防ぐ。
 pub fn is_valid_sid_string(sid: &str) -> bool {
@@ -82,5 +103,24 @@ mod tests {
             key_provision_mutex_name(SID),
             format!(r"Local\serk-win-agent-key-provision-{SID}")
         );
+    }
+
+    #[test]
+    fn only_local_pipe_names_are_accepted() {
+        assert!(is_local_pipe_name(&pipe_name_for_sid(SID)));
+        assert!(is_local_pipe_name(r"\\.\PIPE\serk-agent-e2e-1_2.x"));
+        for bad in [
+            r"C:\Users\someone\keys.txt",
+            r"\\.\pipe\",
+            r"\\.\pipe\..",
+            r"\\.\pipe\..\C:\x",
+            r"\\.\pipe\a/b",
+            r"\\server\pipe\serk-agent",
+            r"\\?\pipe\serk-agent",
+            r"\\.\pip",
+            r"\\.\pipe\a b",
+        ] {
+            assert!(!is_local_pipe_name(bad), "{bad}");
+        }
     }
 }

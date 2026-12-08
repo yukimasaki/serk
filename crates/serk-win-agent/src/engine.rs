@@ -25,15 +25,16 @@ use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::policy::PolicyConfig;
-use crate::protocol::{DeclaredCaller, Operation, RecordKind};
+use crate::protocol::{DeclaredCaller, Operation, RecordKind, is_hidden_char};
 use crate::sealed::{
     POLICY_MAC_LEN, SealError, SealedEntry, SealedFile, UnlockKey, policy_mac, seal,
 };
 
 /// 承認ダイアログに出す 1 項目の上限（文字数）。
 pub const MAX_PROMPT_FIELD_CHARS: usize = 120;
-/// ポリシーの承認ダイアログに並べる Vault の数の上限。
-const MAX_POLICY_SUMMARY_VAULTS: usize = 10;
+/// ポリシーの承認画面に並べる Vault の数の上限。解錠中は承認を省く Vault がこれを超えるポリシーは、
+/// 全件を画面で確かめられないので承認させない（都度承認の Vault は省略して「ほか N 件」と出す）。
+pub const MAX_POLICY_SUMMARY_VAULTS: usize = 20;
 
 /// 預かった Vault 鍵。
 pub struct StoredKey {
@@ -621,8 +622,11 @@ impl AgentCore {
         Ok(())
     }
 
-    /// ポリシーの承認ダイアログの文面。ファイルから読んだポリシーの中身をそのまま要約する。
-    pub fn policy_summary(&self) -> String {
+    /// ポリシーの承認画面の文面。ファイルから読んだポリシーの中身を要約する。
+    ///
+    /// 解錠中は承認を省く Vault は、ID を省略せずに全件並べる。[`MAX_POLICY_SUMMARY_VAULTS`] を
+    /// 超えると全件を画面で確かめられないので、エラーにして承認させない。
+    pub fn policy_summary(&self) -> Result<String, String> {
         let c = &self.config;
         let mins = |d: Duration| {
             if d.is_zero() {
@@ -635,31 +639,36 @@ impl AgentCore {
             Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
             None => id.to_string(),
         };
-        let list = |prompt: bool| {
-            let names: Vec<String> = c
-                .vaults
+        let names = |prompt: bool| -> Vec<String> {
+            c.vaults
                 .iter()
                 .filter(|(_, p)| p.require_prompt_every_time == prompt)
                 .map(|(id, p)| name(id, p))
-                .collect();
-            if names.is_empty() {
-                return "なし".to_string();
-            }
-            let mut shown = names
-                .iter()
-                .take(MAX_POLICY_SUMMARY_VAULTS)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("、");
-            if names.len() > MAX_POLICY_SUMMARY_VAULTS {
-                shown.push_str(&format!(
-                    " ほか {} 件",
-                    names.len() - MAX_POLICY_SUMMARY_VAULTS
-                ));
-            }
-            shown
+                .collect()
         };
-        [
+        let skip = names(false);
+        if skip.len() > MAX_POLICY_SUMMARY_VAULTS {
+            return Err(format!(
+                "解錠中は承認を省く Vault が {} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）",
+                skip.len()
+            ));
+        }
+        let prompt = names(true);
+        let join = |v: &[String]| {
+            if v.is_empty() {
+                "なし".to_string()
+            } else {
+                v.join("、")
+            }
+        };
+        let mut prompt_list = join(&prompt[..prompt.len().min(MAX_POLICY_SUMMARY_VAULTS)]);
+        if prompt.len() > MAX_POLICY_SUMMARY_VAULTS {
+            prompt_list.push_str(&format!(
+                " ほか {} 件",
+                prompt.len() - MAX_POLICY_SUMMARY_VAULTS
+            ));
+        }
+        Ok([
             "serk: 承認ポリシー（policy.json）を有効にしますか".to_string(),
             format!("解錠の有効時間: {}", format_duration(c.unlock_timeout)),
             format!("時間付き許可の上限: {}", mins(c.max_grant)),
@@ -672,10 +681,14 @@ impl AgentCore {
                     "解錠中は承認なし"
                 }
             ),
-            format!("都度承認の Vault: {}", list(true)),
-            format!("解錠中は承認なしの Vault: {}", list(false)),
+            format!(
+                "解錠中は承認なしの Vault（全 {} 件）: {}",
+                skip.len(),
+                join(&skip)
+            ),
+            format!("都度承認の Vault: {prompt_list}"),
         ]
-        .join("\n")
+        .join("\n"))
     }
 }
 
@@ -687,20 +700,7 @@ impl AgentCore {
 pub fn sanitize_for_prompt(s: &str, max_chars: usize) -> String {
     let cleaned: String = s
         .chars()
-        .map(|c| {
-            let invisible = matches!(
-                c,
-                '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2069}'
-                    | '\u{FEFF}'
-            );
-            if c.is_control() || (c.is_whitespace() && c != ' ') || invisible {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_hidden_char(c) { ' ' } else { c })
         .collect();
     let trimmed = cleaned.trim();
     if trimmed.chars().count() > max_chars {
@@ -742,7 +742,9 @@ fn prompt_text(
     ];
     if let Some(item) = &req.item_id {
         let kind = req.record_kind.map_or("アイテム", RecordKind::label);
-        lines.push(format!("{kind}: {}", f(item)));
+        // item_id は受け付ける時点で見分けのつく文字だけに絞っているので、省略せずに全体を出す
+        // （先頭だけで切ると、共通の接頭辞を持つ別のアイテムと見分けがつかない）
+        lines.push(format!("{kind}: {item}"));
     }
     if let Some(key) = &req.key_id {
         lines.push(format!("鍵: {key}"));
@@ -946,6 +948,7 @@ mod tests {
         );
         assert!(
             core.policy_summary()
+                .unwrap()
                 .contains("都度承認の Vault: prod（本番）")
         );
     }
@@ -1311,5 +1314,47 @@ mod tests {
             sanitize_for_prompt(&"あ".repeat(200), 10).chars().count(),
             10
         );
+    }
+
+    #[test]
+    fn long_item_id_is_shown_in_full() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        let item = format!("{}-b", "a".repeat(250));
+        let mut r = req("prod", Operation::Read);
+        r.item_id = Some(item.clone());
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!()
+        };
+        assert!(p.text.message(false).contains(&format!("アイテム: {item}")));
+    }
+
+    #[test]
+    fn policy_summary_lists_every_skipped_vault_or_refuses() {
+        let mut cfg = config();
+        for i in 0..MAX_POLICY_SUMMARY_VAULTS {
+            cfg.vaults
+                .insert(format!("dev-{i:02}"), VaultPolicy::default());
+        }
+        for i in 0..30 {
+            cfg.vaults.insert(
+                format!("sec-{i:02}"),
+                VaultPolicy {
+                    require_prompt_every_time: true,
+                    display_name: None,
+                },
+            );
+        }
+        let s = AgentCore::new(cfg.clone()).policy_summary().unwrap();
+        for i in 0..MAX_POLICY_SUMMARY_VAULTS {
+            assert!(s.contains(&format!("dev-{i:02}")));
+        }
+        assert!(s.contains(&format!("全 {MAX_POLICY_SUMMARY_VAULTS} 件")));
+        // 都度承認の Vault は省略してよい（省略しても安全側）
+        // 都度承認は config() の prod と sec-00〜29 の 31 件
+        assert!(s.contains("ほか 11 件"));
+        cfg.vaults
+            .insert("dev-extra".into(), VaultPolicy::default());
+        assert!(AgentCore::new(cfg).policy_summary().is_err());
     }
 }

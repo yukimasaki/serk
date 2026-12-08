@@ -302,16 +302,34 @@ impl<P: Platform> Service<P> {
                 )
             })
         };
-        if let Some(r) = already(&mut self.core(), self.now()) {
-            return r;
-        }
+        // 要求を受けた時点の lock の世代を控える。ここから先で lock が来たら、
+        // 順番待ちのあいだでも、ダイアログの最中でも、この解錠は取りやめる
+        let epoch = {
+            let mut core = self.core();
+            if let Some(r) = already(&mut core, self.now()) {
+                return r;
+            }
+            core.lock_epoch()
+        };
+        let cancelled = || {
+            Response::err(
+                id,
+                ErrorCode::Locked,
+                "解錠のあいだにロックが要求されたので、解錠を取りやめました",
+            )
+        };
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
-        // ダイアログの順番を待つあいだに、別の接続が解錠したかもしれない
-        if let Some(r) = already(&mut self.core(), self.now()) {
-            return r;
+        {
+            let mut core = self.core();
+            // 順番を待つあいだに lock されたら、ダイアログを出さずに取りやめる
+            if core.lock_epoch() != epoch {
+                return cancelled();
+            }
+            // 順番を待つあいだに、別の接続が解錠したかもしれない
+            if let Some(r) = already(&mut core, self.now()) {
+                return r;
+            }
         }
-        // ここから先で lock が来たら、この解錠は捨てる
-        let epoch = self.core().lock_epoch();
         let unlock_key = match self.platform.obtain_unlock_key() {
             Ok(k) => k,
             Err(e) => return platform_err(id, e),
@@ -368,11 +386,7 @@ impl<P: Platform> Service<P> {
                     "unrestored_keys": skipped,
                 }),
             ),
-            Err(_) => Response::err(
-                id,
-                ErrorCode::Locked,
-                "解錠のあいだにロックが要求されたので、解錠を取りやめました",
-            ),
+            Err(_) => cancelled(),
         }
     }
 
@@ -388,7 +402,10 @@ impl<P: Platform> Service<P> {
             if core.policy_trusted(now) == Some(true) {
                 return Response::ok(id, json!({"policy_trusted": true, "already": true}));
             }
-            (g, core.policy_summary())
+            match core.policy_summary() {
+                Ok(summary) => (g, summary),
+                Err(m) => return Response::err(id, ErrorCode::BadRequest, m),
+            }
         };
         match self.platform.approve(&PromptText::plain(summary)) {
             Ok(Approval::Approved { .. }) => {}
@@ -705,6 +722,7 @@ mod tests {
     use crate::sealed::{generate_unlock_key, seal};
     use serk_core::{Aad, RecordKind as CoreKind};
     use std::sync::Arc;
+    use std::thread;
     use std::time::Duration;
 
     const POLICY: &[u8] = br#"{"vaults":{"prod":{"require_prompt_every_time":true}}}"#;
@@ -1209,5 +1227,57 @@ mod tests {
             read_bounded_line(&mut r, crate::protocol::MAX_LINE_BYTES, &mut buf).unwrap(),
             LineRead::Line
         );
+    }
+
+    #[test]
+    fn queued_unlock_is_cancelled_by_lock() {
+        use std::sync::mpsc;
+        let f = Fixture::new();
+        let svc = Arc::clone(&f.svc);
+        let (queued_tx, queued_rx) = mpsc::channel::<thread::JoinHandle<Value>>();
+        f.mock.st().on_unlock = Some(Box::new(move || {
+            // 1 つ目の解錠のダイアログのあいだに、2 つ目の接続が解錠を求めて順番を待つ
+            let svc2 = Arc::clone(&svc);
+            let h = thread::spawn(move || {
+                let (resp, _) = svc2.handle_line(
+                    br#"{"v":1,"id":2,"cmd":"unlock"}"#,
+                    &ConnectionInfo { pipe_client_pid: 2 },
+                );
+                serde_json::from_slice(&resp.to_line()).unwrap()
+            });
+            // 2 つ目が世代を控えて順番待ちに入るのを待ってから lock する
+            thread::sleep(Duration::from_millis(200));
+            svc.wipe();
+            let _ = queued_tx.send(h);
+        }));
+        let v = f.call(r#"{"v":1,"id":1,"cmd":"unlock"}"#);
+        assert_eq!(code(&v), "locked");
+        let queued = queued_rx.recv().unwrap().join().unwrap();
+        assert_eq!(code(&queued), "locked");
+        // 順番待ちの要求はダイアログ（obtain_unlock_key）を出していない
+        assert_eq!(f.mock.st().unlock_calls, 1);
+        assert_eq!(
+            f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["locked"],
+            true
+        );
+    }
+
+    #[test]
+    fn approve_policy_refuses_when_skipped_vaults_cannot_be_listed() {
+        let mut cfg = PolicyConfig::default();
+        for i in 0..=crate::engine::MAX_POLICY_SUMMARY_VAULTS {
+            cfg.vaults
+                .insert(format!("dev-{i}"), VaultPolicy::default());
+        }
+        let mock = Mock::new();
+        let svc = Service::new(cfg, Some(b"{}".to_vec()), mock.clone());
+        let conn = ConnectionInfo { pipe_client_pid: 1 };
+        svc.handle_line(br#"{"v":1,"cmd":"unlock"}"#, &conn);
+        mock.st().approvals.push(APPROVE_ONCE);
+        let (resp, _) = svc.handle_line(br#"{"v":1,"cmd":"approve_policy"}"#, &conn);
+        assert_eq!(resp.error_code(), Some(ErrorCode::BadRequest));
+        // 承認ダイアログは出していない
+        assert!(mock.st().prompts.is_empty());
+        assert!(mock.st().policy_mac.is_none());
     }
 }

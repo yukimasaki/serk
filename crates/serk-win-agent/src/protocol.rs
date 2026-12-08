@@ -24,7 +24,9 @@
 //!
 //! 秘密の値（`material`・`plaintext`）は base64 で受け取り、汎用の JSON ツリー
 //! （`serde_json::Value`）に置かずに、破棄時にゼロ化する [`SecretString`] に直接入れる。
-//! エラーの文に入力の中身を写さない。
+//! 秘密のフィールドは `RawValue` で展開前の表記のまま受け取り、エスケープ（`\`）を含む表記は断る。
+//! エスケープを展開すると、`serde_json` がゼロ化されない内部バッファに値を書くため。
+//! base64 の文字はエスケープを要しない。エラーの文に入力の中身を写さない。
 
 use std::fmt;
 
@@ -32,6 +34,7 @@ use serde::de::{Deserializer, IgnoredAny};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
 /// プロトコルの版。互換性の無い変更をしたら上げる。
@@ -135,10 +138,14 @@ impl fmt::Debug for SecretString {
     }
 }
 
-impl<'de> Deserialize<'de> for SecretString {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        String::deserialize(d).map(Self::new)
-    }
+/// 秘密のフィールドの展開前の表記（`"..."`）から、エスケープを含まない中身だけを取り出す。
+fn secret_from_raw(raw: &RawValue, field: &'static str) -> Result<SecretString, String> {
+    raw.get()
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .filter(|inner| !inner.contains('\\'))
+        .map(|inner| SecretString::new(inner.to_owned()))
+        .ok_or_else(|| format!("{field} must be a JSON string without escapes"))
 }
 
 /// 承認つきの操作に共通する、呼び出し元の申告と許可の求め方。
@@ -215,7 +222,7 @@ pub struct Request {
 /// 受け取る JSON の全フィールド。タグ付きの enum や `flatten` を使うと serde が中間表現に
 /// 文字列を写すので、平らな構造体に直接読む。知らないフィールドは読み飛ばす（文字列を作らない）。
 #[derive(Deserialize)]
-struct RawRequest {
+struct RawRequest<'a> {
     #[serde(default)]
     v: Option<IgnoredValue>,
     #[serde(default)]
@@ -234,9 +241,10 @@ struct RawRequest {
     #[serde(default)]
     envelope: Option<String>,
     #[serde(default)]
-    material: Option<SecretString>,
-    #[serde(default)]
-    plaintext: Option<SecretString>,
+    #[serde(borrow)]
+    material: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    plaintext: Option<&'a RawValue>,
     #[serde(default)]
     persist: Option<bool>,
     #[serde(default)]
@@ -563,7 +571,7 @@ fn required<T>(v: Option<T>, field: &'static str) -> Result<T, String> {
 }
 
 impl Command {
-    fn from_raw(r: RawRequest) -> Result<Self, String> {
+    fn from_raw(r: RawRequest<'_>) -> Result<Self, String> {
         let ctx = CallerContext {
             declared_caller: r.declared_caller,
             intent: r.intent,
@@ -585,7 +593,7 @@ impl Command {
             "store_key" => Command::StoreKey {
                 key_id: required(r.key_id, "key_id")?,
                 vault_id: required(r.vault_id, "vault_id")?,
-                material: required(r.material, "material")?,
+                material: secret_from_raw(required(r.material, "material")?, "material")?,
                 persist: r.persist.unwrap_or(false),
                 ctx,
             },
@@ -600,7 +608,7 @@ impl Command {
                 key_id: required(r.key_id, "key_id")?,
                 item_id: required(r.item_id, "item_id")?,
                 record_kind: r.record_kind.unwrap_or_default(),
-                plaintext: required(r.plaintext, "plaintext")?,
+                plaintext: secret_from_raw(required(r.plaintext, "plaintext")?, "plaintext")?,
                 ctx,
             },
             _ => return Err("unknown command".into()),
@@ -694,12 +702,28 @@ fn check_id(field: &'static str, s: &str) -> Result<(), String> {
     }
 }
 
-/// `item_id` は AAD に入り、承認ダイアログにも出るので、制御文字と改行に当たる文字を含めない。
+/// 画面に出すと見えない・空白に化ける文字か（制御文字、半角スペース以外の空白類、
+/// 双方向の書式文字、幅の無い文字）。
+pub fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+        )
+}
+
+/// 承認画面にそのまま全体を出しても、ほかの値と見分けがつく文字列か。
+/// 見えない文字を含まず、前後に空白が無い。
+pub fn is_display_safe(s: &str) -> bool {
+    !s.chars().any(is_hidden_char) && s.trim() == s
+}
+
+/// `item_id` は AAD に入り、承認画面に省略せずに出すので、見分けのつく文字だけを受け付ける。
 fn check_item_id(s: &str) -> Result<(), String> {
-    let bad_char = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-    if s.is_empty() || s.len() > MAX_ITEM_ID_LEN || s.chars().any(bad_char) {
+    if s.is_empty() || s.len() > MAX_ITEM_ID_LEN || !is_display_safe(s) {
         Err(format!(
-            "item_id must be 1-{MAX_ITEM_ID_LEN} bytes without control characters"
+            "item_id must be 1-{MAX_ITEM_ID_LEN} bytes without control, invisible or non-space whitespace characters, and without leading or trailing spaces"
         ))
     } else {
         Ok(())
@@ -870,6 +894,10 @@ mod tests {
             r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"a b","envelope":"x"}"#,
             r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","envelope":""}"#,
             r#"{"v":1,"cmd":"store_key","key_id":"k","vault_id":"v","material":"AQID"}"#,
+            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"a\u200bb","envelope":"x"}"#,
+            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"a\u00a0b","envelope":"x"}"#,
+            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":" a","envelope":"x"}"#,
+            r#"{"v":1,"cmd":"authorize","vault_id":"v","item_id":"a\tb","operation":"read"}"#,
         ] {
             let e = parse_request(bad.as_bytes()).unwrap_err();
             assert_eq!(e.error_code(), Some(ErrorCode::BadRequest), "{bad}");
@@ -959,5 +987,55 @@ mod tests {
         let resp = Response::ok(None, json!({"pad": "x".repeat(MAX_LINE_BYTES)}));
         let v = line_json(&resp);
         assert_eq!(v["error"]["code"], "internal");
+    }
+
+    #[test]
+    fn secret_fields_with_escapes_are_rejected() {
+        let plain = "A".repeat(44);
+        // \u0041 は "A"。展開すると同じ値になるが、展開させずに断る
+        let escaped = format!("\\u0041{}", "A".repeat(43));
+        for (cmd, field) in [("store_key", "material"), ("encrypt", "plaintext")] {
+            let mk = |v: &str| {
+                format!(
+                    r#"{{"v":1,"id":5,"cmd":"{cmd}","key_id":"k","vault_id":"v","item_id":"i","{field}":"{v}"}}"#
+                )
+            };
+            assert!(parse_request(mk(&plain).as_bytes()).is_ok(), "{cmd}");
+            let e = parse_request(mk(&escaped).as_bytes()).unwrap_err();
+            assert_eq!(e.error_code(), Some(ErrorCode::BadRequest));
+            assert_eq!(e.id, Some(5));
+            let out = String::from_utf8(e.to_line().to_vec()).unwrap();
+            assert!(!out.contains("AAAA"));
+            // 文字列以外も断る
+            let e = parse_request(
+                format!(r#"{{"v":1,"cmd":"{cmd}","key_id":"k","vault_id":"v","item_id":"i","{field}":123}}"#)
+                    .as_bytes(),
+            )
+            .unwrap_err();
+            assert_eq!(e.error_code(), Some(ErrorCode::BadRequest));
+        }
+        // 秘密でないフィールドのエスケープは受け付ける
+        assert!(
+            parse_request(
+                br#"{"v":1,"cmd":"authorize","vault_id":"v","operation":"read","intent":"\u30c7\u30d7\u30ed\u30a4"}"#
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn display_safe_item_ids() {
+        assert!(is_display_safe("db/password 1"));
+        assert!(is_display_safe("本番 DB"));
+        for bad in [
+            "a\u{200B}b",
+            "a\u{00A0}b",
+            "a\u{2028}b",
+            " a",
+            "a ",
+            "a\u{202E}b",
+        ] {
+            assert!(!is_display_safe(bad), "{bad:?}");
+        }
     }
 }

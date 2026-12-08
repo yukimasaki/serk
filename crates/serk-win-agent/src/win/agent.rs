@@ -96,6 +96,11 @@ fn run() -> Result<(), String> {
     let _data_lock = lock_data_dir(&data_dir)?;
     let (policy, policy_bytes) = load_policy(&data_dir)?;
     let name = args.pipe.unwrap_or_else(|| pipe_name_for_sid(&sid));
+    if !crate::pipe::is_local_pipe_name(&name) {
+        return Err(
+            "--pipe にはローカルの Named Pipe の名前（\\\\.\\pipe\\<名前>）を渡してください".into(),
+        );
+    }
     let sddl = pipe_sddl(&sid).ok_or("SID の形が想定と違います")?;
     let sd = SecurityDescriptor::from_sddl(&sddl)?;
 
