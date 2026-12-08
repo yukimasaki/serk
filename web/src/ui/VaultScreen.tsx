@@ -206,6 +206,9 @@ export function VaultScreen({
               }, "Vault の名前を変更しました。");
               return ok ? "ok" : conflict ? "conflict" : "error";
             }}
+            onRotate={async (onProgress) => {
+              await run(() => session.rotateVaultKey(vault.id, onProgress), "鍵をローテーションしました。");
+            }}
             onPrepareDelete={async () => {
               let target: VaultDeletionTarget | null = null;
               await run(async () => {

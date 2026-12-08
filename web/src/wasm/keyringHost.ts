@@ -16,6 +16,8 @@ export type KeyringResponse =
 
 export type ItemCiphertext = { vaultId: string; itemId: string; revision: number; envelope: string };
 export type RevisionCiphertext = { revision: number; envelope: string };
+/** 暗号化し直す暗号文。`history` なら履歴（`revision` は `revision_number`）。 */
+export type ReencryptRequest = { itemId: string; revision: number; history: boolean; envelope: string };
 
 /** 応答の値のうち、コピーせずに渡す（転送する）バッファ。 */
 export function transferables(value: unknown): Transferable[] {
@@ -86,10 +88,10 @@ export class KeyringHost {
         return keyring.take_auth_key();
       case "open_vault": {
         // 前の Vault Key を捨ててから開き直す。開けなければ `false`（その Vault は復号できない）。
-        const [vaultId, wrapped] = args as [string, string];
+        const [vaultId, keyEpoch, wrapped] = args as [string, number, string];
         keyring.forget_vault(vaultId);
         try {
-          keyring.unlock_vault(vaultId, wrapped);
+          keyring.unlock_vault(vaultId, BigInt(keyEpoch), wrapped);
           return true;
         } catch {
           return false;
@@ -138,6 +140,31 @@ export class KeyringHost {
             return null;
           }
         });
+      }
+      case "begin_rotation": {
+        const [vaultId, keyEpoch] = args as [string, number];
+        return keyring.begin_rotation(vaultId, BigInt(keyEpoch));
+      }
+      case "resume_rotation": {
+        const [vaultId, keyEpoch, wrapped] = args as [string, number, string];
+        keyring.resume_rotation(vaultId, BigInt(keyEpoch), wrapped);
+        return undefined;
+      }
+      case "forget_rotation":
+        keyring.forget_rotation(args[0] as string);
+        return undefined;
+      case "reencrypt_vault_metadata": {
+        const [vaultId, envelope] = args as [string, string];
+        return keyring.reencrypt_vault_metadata(vaultId, envelope);
+      }
+      case "reencrypt_items": {
+        // 今の鍵で復号して新しい鍵で暗号化し直す。平文は Worker の外に出さない。
+        const [vaultId, list] = args as [string, ReencryptRequest[]];
+        return list.map(({ itemId, revision, history, envelope }) =>
+          history
+            ? keyring.reencrypt_item_revision(vaultId, itemId, BigInt(revision), envelope)
+            : keyring.reencrypt_item(vaultId, itemId, BigInt(revision), envelope),
+        );
       }
       case "decrypt_item_revisions": {
         const [vaultId, itemId, list] = args as [string, string, RevisionCiphertext[]];

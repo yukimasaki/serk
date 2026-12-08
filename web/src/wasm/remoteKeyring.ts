@@ -15,6 +15,7 @@ import {
   type ItemCiphertext,
   type KeyringRequest,
   type KeyringResponse,
+  type ReencryptRequest,
   type RevisionCiphertext,
 } from "./keyringHost";
 
@@ -142,8 +143,32 @@ export class RemoteKeyring {
   }
 
   /** ラップ済みの Vault Key を取り出し直す（前の鍵は捨てる）。開けなければ `false`。 */
-  openVault(vaultId: string, wrappedKey: string): Promise<boolean> {
-    return this.call("open_vault", [vaultId, wrappedKey]);
+  openVault(vaultId: string, keyEpoch: number, wrappedKey: string): Promise<boolean> {
+    return this.call("open_vault", [vaultId, keyEpoch, wrappedKey]);
+  }
+
+  /** ローテーションの新しい鍵を作り、`keyEpoch` でラップしたものを返す。 */
+  beginRotation(vaultId: string, keyEpoch: number): Promise<string> {
+    return this.call("begin_rotation", [vaultId, keyEpoch]);
+  }
+
+  /** 途中で止まったローテーションの新しい鍵を取り出す。 */
+  resumeRotation(vaultId: string, keyEpoch: number, wrappedKey: string): Promise<void> {
+    return this.call("resume_rotation", [vaultId, keyEpoch, wrappedKey]);
+  }
+
+  forgetRotation(vaultId: string): Promise<void> {
+    return this.call("forget_rotation", [vaultId]);
+  }
+
+  reencryptVaultMetadata(vaultId: string, envelope: string): Promise<string> {
+    return this.call("reencrypt_vault_metadata", [vaultId, envelope]);
+  }
+
+  /** 今の鍵で復号して新しい鍵で暗号化し直す（平文は Worker の外に出さない）。 */
+  reencryptItems(vaultId: string, list: ReencryptRequest[]): Promise<string[]> {
+    if (list.length === 0) return Promise.resolve([]);
+    return this.call("reencrypt_items", [vaultId, list]);
   }
 
   forgetVault(vaultId: string): Promise<void> {

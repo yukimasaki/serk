@@ -306,6 +306,100 @@ describe("VaultSession", () => {
     expect(again.item(vaultId, itemId)!.payload).toBeNull();
   });
 
+  it("鍵をローテーションすると、アイテムと履歴が新しい鍵の暗号文になり、ほかの端末が追従する", async () => {
+    const { session, secretKey } = await signUp();
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    const { vaultId, itemId, key } = await twoRevisions(session);
+    const second = await session.createItem(vaultId, payload("second"));
+    await other.sync();
+    const before = { ...server.vaults.get(vaultId)! };
+    const oldPayload = server.items.get(key)!.encrypted_payload;
+    const progress: [number, number][] = [];
+
+    await session.rotateVaultKey(vaultId, (done, total) => progress.push([done, total]));
+    const after = server.vaults.get(vaultId)!;
+    expect(after.key_epoch).toBe(2);
+    expect(after.wrapped_key).not.toBe(before.wrapped_key);
+    expect(server.items.get(key)!.encrypted_payload).not.toBe(oldPayload);
+    expect(server.rotations.has(vaultId)).toBe(false);
+    expect(progress.at(-1)).toEqual([2, 2]);
+    expect(session.item(vaultId, itemId)!.payload?.title).toBe("v2");
+    expect(JSON.parse(localStorage.getItem(storageKey(EMAIL))!).vaults[vaultId][0]).toBe(2);
+
+    // ローテーションの前の状態を持つ端末が、差分同期で新しい鍵に切り替わる。履歴も読める。
+    await other.sync();
+    expect(other.item(vaultId, itemId)!.payload?.title).toBe("v2");
+    expect(other.item(vaultId, second)!.payload?.title).toBe("second");
+    expect((await other.revisions(vaultId, itemId)).map((r) => r.payload?.title)).toEqual(["v1"]);
+    // 古い鍵の世代で暗号化した書き込みは、ほかの端末でも断られる前に同期で鍵を替えている。
+    await other.updateItem(vaultId, itemId, payload("v3"));
+    expect(server.items.get(key)!.revision).toBe(3);
+  });
+
+  it("途中で止まった鍵のローテーションを、保留中の鍵で続きから行う", async () => {
+    const { session } = await signUp();
+    const { vaultId, itemId } = await twoRevisions(session);
+    server.failNext((_m, p) => p.endsWith("/rotation/items"), "network");
+    await expect(session.rotateVaultKey(vaultId)).rejects.toThrow();
+    const pending = server.rotations.get(vaultId)!;
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(1);
+
+    await session.rotateVaultKey(vaultId);
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(2);
+    expect(server.vaults.get(vaultId)!.wrapped_key).toBe(pending.wrapped_key);
+    expect(session.item(vaultId, itemId)!.payload?.title).toBe("v2");
+  });
+
+  it("巻き戻しとして拒否したアイテムがあれば、鍵をローテーションしない", async () => {
+    const { session } = await signUp();
+    const { vaultId, itemId, v1, stored } = await twoRevisions(session);
+    Object.assign(stored, { encrypted_payload: v1.encrypted_payload, revision: 1 });
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    await expect(session.rotateVaultKey(vaultId)).rejects.toThrow("復号できないアイテム");
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(1);
+  });
+
+  it("確認済みの世代より古いラップ済み鍵は、同期でも変更の API の応答でも開かない", async () => {
+    const { session } = await signUp();
+    const { vaultId, itemId } = await twoRevisions(session);
+    const before = { ...server.vaults.get(vaultId)! };
+    await session.rotateVaultKey(vaultId);
+
+    // 名前の変更の応答だけが、ローテーションの前のラップ済み鍵・メタデータ・世代を返す（prepareVault の経路）。
+    const handle = server.handle.bind(server);
+    server.handle = async (input: string, init?: RequestInit) => {
+      const res = await handle(input, init);
+      if (init?.method !== "PATCH") return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          ...body,
+          wrapped_key: before.wrapped_key,
+          encrypted_metadata: before.encrypted_metadata,
+          key_epoch: 1,
+        }),
+        { status: res.status, headers: { "Content-Type": "application/json" } },
+      );
+    };
+    server.failNext((_m, p) => p.endsWith("/sync"), "network");
+    await session.renameVault(vaultId, "renamed");
+    expect(session.getSnapshot().vaults.find((v) => v.id === vaultId)!.meta).toBeNull();
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+    server.handle = handle;
+
+    // 同期でサーバが古い鍵に戻しても開かない。
+    const vault = server.vaults.get(vaultId)!;
+    Object.assign(vault, {
+      wrapped_key: before.wrapped_key,
+      encrypted_metadata: before.encrypted_metadata,
+      key_epoch: 1,
+      sync_cursor: ++server.seq,
+    });
+    await session.sync();
+    expect(session.getSnapshot().vaults.find((v) => v.id === vaultId)!.meta).toBeNull();
+  });
+
   it("ほかの端末で変更されていたら 409 を受けて最新を取り直し、ConflictError にする", async () => {
     const { session } = await signUp();
     const vaultId = await session.createVault("v");

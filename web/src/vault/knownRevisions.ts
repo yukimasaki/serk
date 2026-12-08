@@ -6,7 +6,10 @@
  * - 410 の全件再同期・ロック・ページの読み込み直しでは消さない。アカウント（メールアドレス）ごとに
  *   localStorage に置き、ログインの初回の同期より前に読む
  *
- * 置くのは Vault とアイテムの ID、版番号、同期の変更番号だけ。平文や鍵は置かない。
+ * Vault の鍵の世代（ラップ済み鍵の AAD に入っている `key_epoch`、ADR 0013）も同じ決まりで持つ。
+ * 鍵を取り出せた（AAD の検証を通った）世代だけで進め、確かめた世代より古いラップ済み鍵は断る。
+ *
+ * 置くのは Vault とアイテムの ID、版番号・鍵の世代、同期の変更番号だけ。平文や鍵は置かない。
  */
 
 export type Known = {
@@ -16,7 +19,7 @@ export type Known = {
   seq: number;
 };
 
-type Stored = { v: 1; items: Record<string, [number, number]> };
+type Stored = { v: 1; items: Record<string, [number, number]>; vaults?: Record<string, [number, number]> };
 
 const PREFIX = "serk.knownRevisions.";
 
@@ -30,6 +33,8 @@ function vaultOf(key: string): string {
 
 export class KnownRevisions {
   private readonly map = new Map<string, Known>();
+  /** Vault の ID → 確認済みの鍵の世代（`revision` に鍵の世代を入れる）。 */
+  private readonly vaults = new Map<string, Known>();
   private readonly storageKey: string | null;
 
   /** `storageKey` が `null` なら保存しない。 */
@@ -62,9 +67,37 @@ export class KnownRevisions {
     }
   }
 
+  /** 確認済みの鍵の世代。 */
+  getVault(vaultId: string): Known | undefined {
+    return this.vaults.get(vaultId);
+  }
+
+  /** 鍵を取り出せた（AAD の検証を通った）鍵の世代を足す（下げない）。 */
+  noteVault(vaultId: string, keyEpoch: number, seq: number): void {
+    const prev = this.vaults.get(vaultId);
+    if (prev && prev.revision >= keyEpoch && prev.seq >= seq) return;
+    this.vaults.set(vaultId, {
+      revision: Math.max(prev?.revision ?? 0, keyEpoch),
+      seq: Math.max(prev?.seq ?? 0, seq),
+    });
+    this.save();
+  }
+
+  /** Vault の削除の記録を当てたあとの鍵の世代の基準。 */
+  vaultAfter(vaultId: string, deletedVault: number | undefined): Known | undefined {
+    const known = this.vaults.get(vaultId);
+    if (!known) return undefined;
+    return known.seq < (deletedVault ?? -1) ? undefined : known;
+  }
+
   /** Vault の削除の記録を当てる。 */
   forgetVault(vaultId: string, changeSeq: number): void {
     let changed = false;
+    const vault = this.vaults.get(vaultId);
+    if (vault && vault.seq < changeSeq) {
+      this.vaults.delete(vaultId);
+      changed = true;
+    }
     for (const [key, known] of this.map) {
       if (vaultOf(key) === vaultId && known.seq < changeSeq) {
         this.map.delete(key);
@@ -89,12 +122,18 @@ export class KnownRevisions {
       if (!raw) return;
       const parsed = JSON.parse(raw) as Stored;
       if (parsed.v !== 1 || typeof parsed.items !== "object" || parsed.items === null) return;
-      for (const [key, value] of Object.entries(parsed.items)) {
-        if (!Array.isArray(value) || value.length !== 2) continue;
-        const [revision, seq] = value;
-        if (Number.isSafeInteger(revision) && Number.isSafeInteger(seq) && key.includes("/")) {
-          this.map.set(key, { revision, seq });
+      const read = (entries: Record<string, unknown>, into: Map<string, Known>, isKey: (k: string) => boolean) => {
+        for (const [key, value] of Object.entries(entries)) {
+          if (!Array.isArray(value) || value.length !== 2) continue;
+          const [revision, seq] = value as unknown[];
+          if (Number.isSafeInteger(revision) && Number.isSafeInteger(seq) && isKey(key)) {
+            into.set(key, { revision: revision as number, seq: seq as number });
+          }
         }
+      };
+      read(parsed.items, this.map, (k) => k.includes("/"));
+      if (typeof parsed.vaults === "object" && parsed.vaults !== null) {
+        read(parsed.vaults, this.vaults, (k) => k.length > 0 && !k.includes("/"));
       }
     } catch {
       // 壊れていれば読まない（一度も同期していない端末と同じ扱い）。
@@ -105,8 +144,10 @@ export class KnownRevisions {
     if (!this.storageKey) return;
     const items: Stored["items"] = {};
     for (const [key, { revision, seq }] of this.map) items[key] = [revision, seq];
+    const vaults: NonNullable<Stored["vaults"]> = {};
+    for (const [key, { revision, seq }] of this.vaults) vaults[key] = [revision, seq];
     try {
-      globalThis.localStorage?.setItem(this.storageKey, JSON.stringify({ v: 1, items } satisfies Stored));
+      globalThis.localStorage?.setItem(this.storageKey, JSON.stringify({ v: 1, items, vaults } satisfies Stored));
     } catch {
       // 保存できない（プライベートブラウズなど）。このタブのあいだだけ使う。
     }

@@ -29,6 +29,8 @@ export type ServerVault = {
   encrypted_metadata: string;
   wrapped_key: string;
   generation: number;
+  /** 鍵の世代（ラップ済み鍵の AAD に入っている値。ADR 0013）。 */
+  key_epoch: number;
   version: number;
   sync_cursor: number;
   created_at: number;
@@ -62,6 +64,27 @@ export type SyncPage = {
   vaults: ServerVault[];
   items: ServerItem[];
   deleted: Deleted[];
+};
+
+/** 保留中の Vault Key のローテーション（ADR 0013）。 */
+export type ServerRotation = {
+  /** 切り替えたあとの鍵の世代。 */
+  key_epoch: number;
+  wrapped_key: string;
+  encrypted_metadata: string;
+  /** 始めたときの Vault の `version`。 */
+  base_version: number;
+  /** 新しい鍵で暗号化し直した暗号文が、まだそろっていないアイテムの ID。 */
+  missing: string[];
+};
+
+/** 新しい鍵で暗号化し直したかけら（現行のアイテムか、履歴の 1 つ）。 */
+export type RotationPiece = {
+  id: string;
+  /** 暗号化し直したときのアイテムの `version`。 */
+  version: number;
+  revision_number?: number;
+  encrypted_payload: string;
 };
 
 export type ServerRevision = {
@@ -265,7 +288,11 @@ export class ApiClient {
   }
 
   /** Vault のメタデータを書き換える（`If-Match` は Vault の `version`）。 */
-  updateVault(vaultId: string, version: number, body: { encrypted_metadata: string }): Promise<ServerVault> {
+  updateVault(
+    vaultId: string,
+    version: number,
+    body: { encrypted_metadata: string; key_epoch: number },
+  ): Promise<ServerVault> {
     return this.request("PATCH", `/vaults/${enc(vaultId)}`, { body, ifMatch: version });
   }
 
@@ -279,7 +306,7 @@ export class ApiClient {
 
   createItem(
     vaultId: string,
-    body: { id: string; encrypted_payload: string; revision: number; vault_generation: number },
+    body: { id: string; encrypted_payload: string; revision: number; vault_generation: number; key_epoch: number },
   ): Promise<ServerItem> {
     return this.request("POST", `/vaults/${enc(vaultId)}/items`, { body });
   }
@@ -288,7 +315,7 @@ export class ApiClient {
     vaultId: string,
     itemId: string,
     version: number,
-    body: { encrypted_payload: string; revision: number; encrypted_revision: string },
+    body: { encrypted_payload: string; revision: number; encrypted_revision: string; key_epoch: number },
   ): Promise<ServerItem> {
     return this.request("PUT", `/vaults/${enc(vaultId)}/items/${enc(itemId)}`, { body, ifMatch: version });
   }
@@ -300,6 +327,42 @@ export class ApiClient {
 
   restoreItem(vaultId: string, itemId: string, version: number): Promise<ServerItem> {
     return this.request("POST", `/vaults/${enc(vaultId)}/items/${enc(itemId)}/restore`, { ifMatch: version });
+  }
+
+  /** 保留中のローテーション。無ければ `null`。 */
+  async rotation(vaultId: string): Promise<ServerRotation | null> {
+    try {
+      return await this.request<ServerRotation>("GET", `/vaults/${enc(vaultId)}/rotation`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  /** ローテーションを始める（保留中のものがあれば置き換える）。`version` は Vault の `version`。 */
+  beginRotation(
+    vaultId: string,
+    version: number,
+    body: { key_epoch: number; wrapped_key: string; encrypted_metadata: string },
+  ): Promise<ServerRotation> {
+    return this.request("POST", `/vaults/${enc(vaultId)}/rotation`, { body, ifMatch: version });
+  }
+
+  /** 暗号化し直したかけらを送る。`version` が合わなかったアイテムの ID を返す。 */
+  async stageRotation(vaultId: string, pieces: RotationPiece[]): Promise<string[]> {
+    const res = await this.request<{ stale: string[] }>("PUT", `/vaults/${enc(vaultId)}/rotation/items`, {
+      body: { pieces },
+    });
+    return res.stale;
+  }
+
+  /** 新しい鍵に切り替える。そろっていなければ 409（`rotation_incomplete`）。 */
+  commitRotation(vaultId: string, version: number): Promise<ServerVault> {
+    return this.request("POST", `/vaults/${enc(vaultId)}/rotation/commit`, { ifMatch: version });
+  }
+
+  abortRotation(vaultId: string): Promise<void> {
+    return this.request("DELETE", `/vaults/${enc(vaultId)}/rotation`);
   }
 
   async revisions(vaultId: string, itemId: string): Promise<ServerRevision[]> {
