@@ -350,6 +350,9 @@ fn rand_hex() -> String {
 /// - `decrypt`：`pt-<item_id>` のファイル（base64）を平文として返す。無ければ `not_found`
 /// - `authorize`：`deny` のファイルがあれば `denied`
 /// - `encrypt`：エンベロープの代わりに `sealed` を返す
+/// - `forget_keys`：`key_prefix` をログに書き、2 件消したと返す。`old` のファイルがあれば、
+///   古いエージェントと同じく `unknown command` で断る
+/// - `down` のファイルがあれば、何も読まずに終了コード 3（エージェントが動いていない）で終わる
 /// - そのほか：`{"locked":false}`
 pub struct FakeAgent {
     pub dir: PathBuf,
@@ -367,12 +370,20 @@ impl FakeAgent {
             &script,
             format!(
                 r#"#!/bin/sh
+[ -f '{d}/down' ] && exit 3
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"v":1,"id":\([0-9]*\).*/\1/p')
   cmd=$(printf '%s' "$line" | sed -n 's/^{{"v":1,"id":[0-9]*,"cmd":"\([a-z_]*\)".*/\1/p')
   item=$(printf '%s' "$line" | sed -n 's/.*"item_id":"\([^"]*\)".*/\1/p')
-  echo "$cmd $item" >> '{d}/log'
+  prefix=$(printf '%s' "$line" | sed -n 's/.*"key_prefix":"\([^"]*\)".*/\1/p')
+  echo "$cmd $item$prefix" >> '{d}/log'
   case "$cmd" in
+    forget_keys)
+      if [ -f '{d}/old' ]; then
+        printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
+      else
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"forgotten":2,"forgotten_from_disk":2,"was_locked":true,"via":"locked"}}}}\n' "$id"
+      fi ;;
     authorize)
       if [ -f '{d}/deny' ]; then
         printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"denied","message":"denied"}}}}\n' "$id"
@@ -411,13 +422,18 @@ done
         self.set_plaintext(item_id, &serde_json::to_vec(payload).unwrap());
     }
 
-    pub fn deny(&self, deny: bool) {
-        let p = self.dir.join("deny");
-        if deny {
+    /// 印のファイル（`deny`・`old`・`down`）を置く・消す。
+    pub fn flag(&self, name: &str, on: bool) {
+        let p = self.dir.join(name);
+        if on {
             std::fs::write(p, "").unwrap();
         } else {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    pub fn deny(&self, deny: bool) {
+        self.flag("deny", deny);
     }
 
     /// 受けた要求（`cmd item_id`）。

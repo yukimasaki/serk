@@ -164,6 +164,66 @@ fn logout_blocks_unlock_and_decryption_until_login() {
     assert!(!f.home.account().unwrap().logged_out);
 }
 
+/// #25：`logout` は、エージェントに預けたこのアカウントの鍵（`<識別子>:` で始まるもの）を消させ、
+/// 端末鍵で暗号化した控えと預けた Vault の記録も消す。ログアウトの印も残す。
+#[test]
+fn logout_forgets_agent_keys_of_the_account() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    let fake = f.use_fake_agent();
+    fake.clear_log();
+    let ctx = f.ctx(Scripted::new(&[]));
+    session::logout(&ctx).unwrap();
+    let account = f.home.account().unwrap();
+    let log = fake.log();
+    assert_eq!(log[0], format!("forget_keys {}:", account.tag), "{log:?}");
+    // 消してからロックする
+    assert_eq!(log[1].trim(), "lock", "{log:?}");
+    assert!(account.logged_out);
+    let cfg = account.agent.unwrap();
+    assert!(cfg.sealed_secret_key.is_none());
+    assert!(cfg.sealed_vault_names.is_none());
+    assert!(cfg.stored.is_empty());
+}
+
+/// #25：エージェントが動いていない・古い・承認されないときは、消せなかった理由を返し、
+/// `logout` と `purge` は止まらない（ログアウトの印で解錠を止める）。
+#[test]
+fn agent_keys_that_cannot_be_forgotten_are_reported() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    let fake = f.use_fake_agent();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let account = f.home.account().unwrap();
+
+    fake.flag("down", true);
+    let e = session::forget_agent_keys(&ctx, &account).unwrap_err();
+    assert!(e.contains("動いていない") && e.contains("keys.json"), "{e}");
+    fake.flag("down", false);
+
+    fake.flag("old", true);
+    let e = session::forget_agent_keys(&ctx, &account).unwrap_err();
+    assert!(e.contains("古く"), "{e}");
+    fake.flag("old", false);
+
+    let got = session::forget_agent_keys(&ctx, &account).unwrap();
+    assert_eq!(got.forgotten, 2);
+    assert!(got.was_locked);
+
+    // 動いていなくても、logout は印を残して終わり、purge はファイルを消して終わる
+    fake.flag("down", true);
+    session::logout(&ctx).unwrap();
+    assert!(f.home.account().unwrap().logged_out);
+    session::purge(&ctx, true).unwrap();
+    assert!(f.home.load_account().unwrap().is_none());
+}
+
 /// P2：Secret Key は登録の前に制御端末だけに出し、表示できなかったり控えを確かめられなかったり
 /// したら登録しない。
 #[test]

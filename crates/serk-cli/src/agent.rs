@@ -24,10 +24,18 @@ use zeroize::Zeroizing;
 
 /// ブリッジの実行ファイルの名前。
 pub const BRIDGE_EXE: &str = "serk-wsl-bridge.exe";
-/// 1 行の上限（エージェントと同じ 64 KiB）。
-const MAX_LINE: usize = 64 * 1024;
-/// `encrypt` で送れる平文の上限（エージェントの上限）。
-pub const MAX_PLAINTEXT: usize = 32 * 1024;
+/// エンベロープの上限（サーバがアイテムの暗号文に受け付ける 1.5 MiB。エージェントも同じ）。
+pub const MAX_ENVELOPE: usize = 1536 * 1024;
+/// 1 行の上限（エージェントと同じ。エンベロープの上限 + 16 KiB）。
+const MAX_LINE: usize = MAX_ENVELOPE + 16 * 1024;
+/// `encrypt` で送れる平文の上限（エージェントの上限）。暗号化したエンベロープが
+/// [`MAX_ENVELOPE`] に収まる最大の大きさ。
+pub const MAX_PLAINTEXT: usize = 1_179_591;
+/// 以前のエージェント（1 行 64 KiB）が受け付けた平文の上限。これを超える要求を古いエージェントが
+/// 断ったときに、エージェントが古いことを知らせるのに使う。
+const OLD_MAX_PLAINTEXT: usize = 32 * 1024;
+/// 応答を読むときに、1 回に読む大きさ。
+const READ_CHUNK: usize = 64 * 1024;
 
 /// 承認画面に出る、要求の出どころ。
 #[derive(Debug, Clone, Default)]
@@ -88,6 +96,16 @@ pub enum AgentError {
     Malformed,
     #[error("暗号化する中身が大きすぎます（エージェント経由では {MAX_PLAINTEXT} バイトまで）")]
     TooLarge,
+    #[error(
+        "要求がエージェントの 1 行の上限を超えました。Windows のエージェント（serk-win-agent.exe）か\
+         ブリッジ（serk-wsl-bridge.exe）が古い可能性があります。serk と同じ版に入れ替えてください"
+    )]
+    LineTooLong,
+    #[error(
+        "Windows のエージェント（serk-win-agent.exe）が古く、この操作（{0}）に対応していません。\
+         serk と同じ版のエージェントに入れ替えてください"
+    )]
+    Unsupported(&'static str),
 }
 
 #[derive(Deserialize)]
@@ -135,6 +153,19 @@ pub struct Unlocked {
     pub unrestored_keys: u64,
 }
 
+/// `forget_keys` の結果。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Forgotten {
+    /// 消した鍵の数（メモリとファイルを合わせて）。
+    pub forgotten: u64,
+    /// そのうち、エージェントの保存ファイル（`keys.json`）から消した数。
+    #[serde(default)]
+    pub forgotten_from_disk: u64,
+    /// エージェントがロック中だったか（ロック中はファイルからだけ消す）。
+    #[serde(default)]
+    pub was_locked: bool,
+}
+
 /// `encrypt` / `decrypt` の種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -175,6 +206,8 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     plaintext: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    key_prefix: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     declared_caller: Option<DeclaredCaller>,
     #[serde(skip_serializing_if = "Option::is_none")]
     intent: Option<String>,
@@ -198,6 +231,7 @@ impl<'a> Req<'a> {
             persist: None,
             envelope: None,
             plaintext: None,
+            key_prefix: None,
             declared_caller: None,
             intent: None,
             grant_secs: None,
@@ -277,7 +311,8 @@ impl Link {
             child,
             stdin: Some(stdin),
             stdout,
-            buf: Zeroizing::new(Vec::with_capacity(2 * MAX_LINE)),
+            // 伸ばすときは古い領域をゼロ化して写す（extend_zeroizing）。上限ぶんは先に確保しない
+            buf: Zeroizing::new(Vec::new()),
         })
     }
 
@@ -370,23 +405,21 @@ impl Link {
                 proc.buf.truncate(rest);
                 return Ok(Some(line));
             }
-            if proc.buf.len() > MAX_LINE + 1024 {
+            if proc.buf.len() > MAX_LINE {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
-            let mut chunk = Zeroizing::new([0u8; 8192]);
+            let mut chunk = Zeroizing::new(vec![0u8; READ_CHUNK]);
             let n = proc.stdout.read(chunk.as_mut())?;
             if n == 0 {
                 return Ok(None);
             }
-            if proc.buf.len() + n > proc.buf.capacity() {
-                return Err(std::io::ErrorKind::InvalidData.into());
-            }
-            proc.buf.extend_from_slice(&chunk[..n]);
+            extend_zeroizing(&mut proc.buf, &chunk[..n]);
         }
     }
 
     fn typed<T: for<'de> Deserialize<'de>>(&mut self, req: Req<'_>) -> Result<T, AgentError> {
-        let raw = self.roundtrip(req)?;
+        let cmd = req.cmd;
+        let raw = self.roundtrip(req).map_err(|e| unsupported(e, cmd))?;
         serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
     }
 
@@ -444,6 +477,14 @@ impl Link {
         self.roundtrip(req).map(drop)
     }
 
+    /// `prefix`（`<識別子>:`）で始まる鍵を、エージェントのメモリと保存ファイル（`keys.json`）から
+    /// 消させる。解錠中で高機密の Vault の鍵を含むときは、エージェントが承認を求める。
+    pub fn forget_keys(&mut self, prefix: &str) -> Result<Forgotten, AgentError> {
+        let mut req = Req::new("forget_keys");
+        req.key_prefix = Some(prefix);
+        self.typed(req)
+    }
+
     /// 1 つのエンベロープを復号し、平文を返す。
     pub fn decrypt(
         &mut self,
@@ -489,7 +530,15 @@ impl Link {
         req.key_id = Some(key_id);
         req.item_id = Some(item_id);
         req.plaintext = Some(&b64);
-        let r: R = self.typed(req)?;
+        let r: R = self.typed(req).map_err(|e| match e {
+            // 古いエージェントは 32 KiB を超える平文を bad_request で断る（行の上限か、平文の上限で）
+            AgentError::Other { ref code, .. }
+                if code == "bad_request" && plaintext.len() > OLD_MAX_PLAINTEXT =>
+            {
+                AgentError::LineTooLong
+            }
+            e => e,
+        })?;
         Ok(r.envelope)
     }
 }
@@ -521,6 +570,35 @@ fn encode_line(req: &Req<'_>) -> Result<Zeroizing<Vec<u8>>, AgentError> {
     Ok(line)
 }
 
+/// `bytes` を `buf` の末尾に足す。容量が足りなければ、新しい領域に写してから古い領域を
+/// ゼロ化して捨てる（`Vec` に任せて伸ばすと、平文を含む古い領域がゼロ化されずに解放される）。
+fn extend_zeroizing(buf: &mut Vec<u8>, bytes: &[u8]) {
+    use zeroize::Zeroize as _;
+    let need = buf.len() + bytes.len();
+    if need > buf.capacity() {
+        let cap = buf.capacity().saturating_mul(2).max(READ_CHUNK).max(need);
+        let mut grown = Vec::with_capacity(cap);
+        grown.extend_from_slice(buf);
+        buf.zeroize();
+        *buf = grown;
+    }
+    buf.extend_from_slice(bytes);
+}
+
+/// 古いエージェントが知らないコマンドを断ったときの誤りを、分かる文にする。
+fn unsupported(e: AgentError, cmd: &str) -> AgentError {
+    match e {
+        AgentError::Other {
+            ref code,
+            ref message,
+        } if code == "bad_request" && message.contains("unknown command") => match cmd {
+            "forget_keys" => AgentError::Unsupported("預けた鍵の削除"),
+            _ => AgentError::Unsupported("この要求"),
+        },
+        e => e,
+    }
+}
+
 fn map_error(e: ErrorBody) -> AgentError {
     // エージェントのメッセージは秘密を含まない（値を写さない作り）が、長さは切り詰める。
     let message: String = e.message.chars().take(300).collect();
@@ -531,6 +609,7 @@ fn map_error(e: ErrorBody) -> AgentError {
         "crypto_failed" => AgentError::CryptoFailed,
         "hello_unavailable" => AgentError::HelloUnavailable(message),
         "unlock_key_unavailable" => AgentError::UnlockKeyUnavailable,
+        "bad_request" if message.contains("line too long") => AgentError::LineTooLong,
         _ => AgentError::Other {
             code: e.code.chars().take(64).collect(),
             message,
@@ -653,6 +732,58 @@ fn decode_windows_path(stdout: &[u8]) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_match_the_server_and_the_agent() {
+        assert_eq!(MAX_ENVELOPE, serk_server::api::items::MAX_ITEM_ENVELOPE_LEN);
+        let k = serk_core::SymmetricKey::from_bytes([3u8; 32]);
+        let aad = serk_core::Aad::new("v", "i", serk_core::RecordKind::Item);
+        let len = |n: usize| {
+            serk_core::encrypt(&k, &vec![0u8; n], &aad)
+                .unwrap()
+                .to_string()
+                .len()
+        };
+        // 平文の上限で暗号化したエンベロープはサーバの上限に収まり、1 バイト多いと収まらない
+        assert!(len(MAX_PLAINTEXT) <= MAX_ENVELOPE);
+        assert!(len(MAX_PLAINTEXT + 1) > MAX_ENVELOPE);
+    }
+
+    #[test]
+    fn extend_zeroizing_copies_into_a_larger_buffer() {
+        let mut buf = Vec::new();
+        extend_zeroizing(&mut buf, b"abc");
+        assert_eq!(buf.capacity(), READ_CHUNK);
+        let ptr = buf.as_ptr();
+        extend_zeroizing(&mut buf, &[1u8; 100]);
+        assert_eq!(buf.as_ptr(), ptr);
+        extend_zeroizing(&mut buf, &vec![2u8; 3 * READ_CHUNK]);
+        assert_eq!(buf.len(), 103 + 3 * READ_CHUNK);
+        assert_eq!(&buf[..3], b"abc");
+    }
+
+    #[test]
+    fn errors_of_old_agents_are_explained() {
+        let old = |m: &str| AgentError::Other {
+            code: "bad_request".into(),
+            message: m.into(),
+        };
+        assert!(matches!(
+            unsupported(old("invalid request: unknown command"), "forget_keys"),
+            AgentError::Unsupported(_)
+        ));
+        assert!(matches!(
+            unsupported(old("invalid request: syntax"), "forget_keys"),
+            AgentError::Other { .. }
+        ));
+        assert!(matches!(
+            map_error(ErrorBody {
+                code: "bad_request".into(),
+                message: "line too long".into()
+            }),
+            AgentError::LineTooLong
+        ));
+    }
 
     #[test]
     fn request_lines_have_caller_and_no_escapes_in_secrets() {

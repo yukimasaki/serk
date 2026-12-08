@@ -706,17 +706,26 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `serk logout`：サーバのセッションを失効させ、この端末をロックし、ログインし直すまで解錠
-/// できないようにする（キャッシュと設定は残す）。
+/// `serk logout`：サーバのセッションを失効させ、エージェントに預けた鍵を消し、この端末を
+/// ロックし、ログインし直すまで解錠できないようにする（キャッシュと設定は残す）。
 ///
-/// エージェントのプロトコルには預けた鍵を消すコマンドが無いので、エージェントの中の封印した鍵は
-/// 残る。`account.json` にログアウトの印を残し、`unlock` と復号はその印を見て断る。
+/// エージェントの鍵を消せなかったとき（エージェントが動いていない、承認されなかった、古い）の
+/// 備えとして、`account.json` にログアウトの印も残す。`unlock` と復号はその印を見て断る。
 pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
     let mut account = ctx.home.account()?;
     let server = with_api(&ctx.home, &account, |api| api.logout());
+    let forgot = (account.mode == Mode::Agent).then(|| forget_agent_keys(ctx, &account));
     account.logged_out = true;
+    clear_agent_state(&mut account);
     ctx.home.save_account(&account)?;
     ctx.home.remove_session()?;
+    match &forgot {
+        Some(Ok(f)) => println!("{}", forgotten_message(f)),
+        Some(Err(e)) => eprintln!(
+            "警告: {e}\n  ログアウトの印を残したので、この端末からは `serk login` するまで解錠しません。"
+        ),
+        None => {}
+    }
     for w in lock_all(ctx, &account) {
         eprintln!("警告: {w}");
     }
@@ -728,6 +737,50 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
         ),
     }
     Ok(())
+}
+
+/// エージェントに預けたこのアカウントの鍵（`<識別子>:` で始まる Vault Key と端末鍵）を、
+/// エージェントのメモリと保存ファイル（`keys.json`）から消す。消せなかったら、その理由の文を返す。
+pub(crate) fn forget_agent_keys(ctx: &Ctx, account: &Account) -> Result<agent::Forgotten, String> {
+    let prefix = format!("{}:", account.tag);
+    let mut link = link_for(ctx, account)
+        .map_err(|e| format!("エージェントに預けた鍵を消せませんでした（{e:#}）"))?;
+    link.forget_keys(&prefix).map_err(|e| match e {
+        AgentError::NotRunning => {
+            "Windows のエージェントが動いていないので、エージェントに預けた鍵を\
+             消せませんでした。エージェントを起動してから、もう一度 `serk logout` を実行してください。\
+             `serk purge` のあとなら、エージェントのデータのフォルダ（%LOCALAPPDATA%\\serk\\agent）の\
+             keys.json を消してください（keys.json には、この端末のほかのアカウントの鍵も入っています）"
+                .to_owned()
+        }
+        AgentError::Denied => {
+            "エージェントで鍵の削除が承認されなかったので、エージェントに預けた鍵は\
+             残っています。消すときは、もう一度 `serk logout` を実行して承認してください"
+                .to_owned()
+        }
+        e => format!("エージェントに預けた鍵を消せませんでした（{e}）"),
+    })
+}
+
+/// エージェントの端末鍵で暗号化した控えと、鍵を預けた Vault の記録を消す（ログインし直すと作り直す）。
+fn clear_agent_state(account: &mut Account) {
+    if let Some(cfg) = account.agent.as_mut() {
+        cfg.sealed_secret_key = None;
+        cfg.sealed_vault_names = None;
+        cfg.stored.clear();
+    }
+}
+
+fn forgotten_message(f: &agent::Forgotten) -> String {
+    format!(
+        "エージェントに預けた鍵を {} 件消しました{}。",
+        f.forgotten,
+        if f.was_locked {
+            "（エージェントはロック中だったので、保存ファイルから消しました）"
+        } else {
+            ""
+        }
+    )
 }
 
 /// 鍵束の鍵を消し、エージェントをロックする。できなかったことを返す。
@@ -756,7 +809,8 @@ pub fn purge(ctx: &Ctx, yes: bool) -> anyhow::Result<()> {
         Ok(a) => a,
         Err(e) => {
             problems.push(format!(
-                "account.json を読めないので、サーバのセッションの失効と鍵の後始末をしていません（{e:#}）"
+                "account.json を読めないので、サーバのセッションの失効と鍵の後始末をしていません（{e:#}）。\
+                 WSL2 で Windows のエージェントを使っていたなら、エージェントに預けた鍵も残っています"
             ));
             None
         }
@@ -787,6 +841,12 @@ pub fn purge(ctx: &Ctx, yes: bool) -> anyhow::Result<()> {
                 "session.json を読めないので、サーバのセッションを失効できませんでした（{e:#}）"
             )),
         }
+        if account.mode == Mode::Agent {
+            match forget_agent_keys(ctx, account) {
+                Ok(f) => println!("{}", forgotten_message(&f)),
+                Err(e) => problems.push(e),
+            }
+        }
         problems.extend(lock_all(ctx, account));
     }
     let (removed, failed) = ctx.home.purge();
@@ -798,12 +858,6 @@ pub fn purge(ctx: &Ctx, yes: bool) -> anyhow::Result<()> {
             removed.join("、")
         }
     );
-    if account.as_ref().is_some_and(|a| a.mode == Mode::Agent) {
-        println!(
-            "Windows のエージェントに預けた鍵（keys.json）は残っています。端末を手放すときは、\
-             エージェントのデータのフォルダ（%LOCALAPPDATA%\\serk\\agent）も消してください。"
-        );
-    }
     if !problems.is_empty() {
         eprintln!("次のことはできませんでした:");
         for p in &problems {
