@@ -3,6 +3,7 @@
 //! - [`envelope`]：XChaCha20-Poly1305 によるバージョン付き暗号エンベロープと AAD（ADR 0006）
 //! - [`kdf`]：Argon2id + HKDF-SHA256 による Master Key / Auth Key の分離（ADR 0003 / 0007）
 //! - [`keys`]：ドロップ時にゼロ化される鍵・平文の型
+//! - [`secret_key`]：Secret Key の生成と文字表記（base32、5 文字ずつ `-` で区切る）
 //! - [`vault`]：Vault Key の生成・Master Key によるラップと、Vault の暗号化メタデータ
 //! - [`item`]：汎用アイテムペイロード（ADR 0008）の暗号化・復号
 //! - [`json`]：ゼロ化できない一時コピーを作らない JSON の読み書き
@@ -16,6 +17,7 @@ pub mod item;
 pub mod json;
 pub mod kdf;
 pub mod keys;
+pub mod secret_key;
 pub mod test_vectors;
 pub mod vault;
 
