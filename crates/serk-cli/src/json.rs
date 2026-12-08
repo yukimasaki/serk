@@ -1,7 +1,7 @@
 //! 値がすべて文字列の JSON オブジェクトを読む。
 //!
 //! 汎用のパーサはエスケープの展開に内部バッファを使い、失敗時にそこへ平文が残る。
-//! ここでは入力の長さの容量を先に取った [`Zeroizing`] の文字列へ直接展開するので、
+//! ここでは元の表記の長さの容量を先に取った [`Zeroizing`] の文字列へ直接展開するので、
 //! 途中で失敗しても読み込んだ値はすべて消去される。
 
 use std::collections::BTreeMap;
@@ -47,10 +47,26 @@ fn expect(chars: &mut Chars<'_>, wanted: char) -> Option<()> {
     (token(chars)? == wanted).then_some(())
 }
 
+/// 開きの `"` の直後から、閉じの `"` の手前までのバイト数。閉じていなければ `None`。
+fn raw_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => return Some(at),
+            // エスケープされた文字は閉じの `"` ではない。
+            b'\\' => at += 2,
+            _ => at += 1,
+        }
+    }
+    None
+}
+
 /// 開きの `"` の直後から、閉じの `"` までを展開する。
 fn string(chars: &mut Chars<'_>) -> Option<Zeroizing<String>> {
-    // 展開後は元の表記より長くならないので、再確保は起きない。
-    let mut out = Zeroizing::new(String::with_capacity(chars.as_str().len()));
+    // 容量はこの文字列の元の表記の分だけ取る。展開後は元の表記より長くならないので、
+    // 再確保は起きない。
+    let mut out = Zeroizing::new(String::with_capacity(raw_len(chars.as_str())?));
     loop {
         let c = match chars.next()? {
             '"' => return Some(out),
@@ -112,6 +128,21 @@ mod tests {
     }
 
     #[test]
+    fn each_string_reserves_only_its_own_length() {
+        let long = "x".repeat(10_000);
+        let text = format!(r#"{{"a":"1","b":"\n\u00e9","c":"{long}"}}"#);
+        let map = parse_string_object(&text).unwrap();
+        assert!(map["a"].capacity() <= "1".len(), "{}", map["a"].capacity());
+        assert!(
+            map["b"].capacity() <= r"\n\u00e9".len(),
+            "{}",
+            map["b"].capacity()
+        );
+        assert_eq!(map["b"].as_str(), "\né");
+        assert_eq!(map["c"].as_str(), long);
+    }
+
+    #[test]
     fn rejects_everything_else() {
         for text in [
             "",
@@ -124,6 +155,8 @@ mod tests {
             r#"{"a":"1" "b":"2"}"#,
             r#"{"a":"1","a":"2"}"#,
             r#"{"a":"1"} x"#,
+            r#"{"a":"1\"#,
+            r#"{"a":"1\""#,
             r#"{"a":"\x"}"#,
             r#"{"a":"\ud800"}"#,
             r#"{"a":"\ud800A"}"#,
