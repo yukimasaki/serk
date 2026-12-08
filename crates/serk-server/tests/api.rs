@@ -2107,3 +2107,93 @@ async fn delta_sync_pages_include_the_vaults_their_items_need() {
     }
     let _ = vk;
 }
+
+/// Vault の一覧も、件数とバイト数の上限でページに分かれ、全件を一度だけたどれる。
+#[tokio::test]
+async fn vault_list_pages_by_count_and_bytes() {
+    for (max_changes, max_bytes) in [(2, usize::MAX), (500, 1)] {
+        let app = app_with(Settings {
+            page_max_changes: max_changes,
+            page_max_bytes: max_bytes,
+            ..Settings::for_tests()
+        })
+        .await;
+        let (c, token) = signup(&app, "uma@example.com").await;
+        for i in 0..5 {
+            create_vault(&app, &c, &token, &format!("v{i}")).await;
+        }
+        let mut after = 0;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let res = app
+                .call(
+                    Method::GET,
+                    &format!("/api/v1/vaults?after={after}"),
+                    Some(&token),
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+            pages += 1;
+            seen.extend(ids(&res.body, "vaults"));
+            after = res.body["cursor"].as_i64().unwrap();
+            if !res.body["has_more"].as_bool().unwrap() {
+                break;
+            }
+            assert!(pages < 50);
+        }
+        assert!(
+            pages > 2,
+            "ページに分かれるはず（{max_changes}, {max_bytes}）"
+        );
+        seen.sort();
+        let expected: Vec<String> = (0..5).map(|i| format!("v{i}")).collect();
+        assert_eq!(seen, expected);
+
+        let bad = app
+            .call(
+                Method::GET,
+                "/api/v1/vaults?after=-1",
+                Some(&token),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    }
+}
+
+/// 長さや末尾の文字がおかしい Auth Key は 400 で断り、正しい鍵ならログインでき、
+/// トークンの応答は JSON で返る。
+#[tokio::test]
+async fn malformed_auth_keys_are_rejected_and_tokens_come_back_as_json() {
+    let app = app().await;
+    let c = new_client("vera@example.com");
+    register(&app, &c).await;
+    let good = c.auth_key_b64.clone();
+    let mut bad_tail = good[..good.len() - 1].to_owned();
+    bad_tail.push('!');
+    for key in [
+        bad_tail,
+        format!("{good}AAAA"),
+        good[..good.len() - 4].to_owned(),
+        String::new(),
+    ] {
+        let res = app
+            .call(
+                Method::POST,
+                "/api/v1/auth/login",
+                None,
+                None,
+                Some(json!({ "email": c.email, "auth_key": key, "device_name": "t" })),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{key}: {}", res.raw);
+        assert_eq!(res.body["error"], "invalid_auth_key", "{}", res.raw);
+    }
+    let tokens = login(&app, &c).await;
+    assert!(tokens["access_token"].as_str().unwrap().len() > 40);
+    assert!(tokens["refresh_token"].as_str().unwrap().len() > 40);
+}

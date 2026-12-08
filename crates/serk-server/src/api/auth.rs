@@ -25,7 +25,7 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::api::{ApiJson, SecretJson};
+use crate::api::{ApiJson, SecretJson, SecretJsonResponse};
 use crate::config::Argon2Cost;
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -139,13 +139,21 @@ async fn compute_verifier(
     .map_err(ApiError::internal)?
 }
 
+/// base64url の Auth Key を、先に確保したゼロ化されるバッファへ直接デコードする。
+///
+/// 途中まで正しい表記でデコードに失敗しても、書きかけのバイト列はこのバッファごと消える。
+/// バッファは余裕を持たせて確保し（デコーダは出力の長さを多めに見積もる）、32 バイトでなければ断る。
 fn decode_auth_key(value: &str) -> ApiResult<Zeroizing<Vec<u8>>> {
-    let bytes = Zeroizing::new(decode_b64(value, "invalid_auth_key")?);
-    if bytes.len() == AUTH_KEY_LEN {
-        Ok(bytes)
-    } else {
-        Err(ApiError::BadRequest("invalid_auth_key"))
+    let mut bytes = Zeroizing::new(vec![0u8; AUTH_KEY_LEN + 3]);
+    let written = URL_SAFE_NO_PAD
+        .decode_slice(value, bytes.as_mut_slice())
+        .map_err(|_| ApiError::BadRequest("invalid_auth_key"))?;
+    if written != AUTH_KEY_LEN {
+        return Err(ApiError::BadRequest("invalid_auth_key"));
     }
+    // `truncate` は容量を手放さない。残りの領域もドロップ時にゼロ化される。
+    bytes.truncate(AUTH_KEY_LEN);
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -466,7 +474,7 @@ struct VerifierRow {
 pub async fn login(
     State(state): State<AppState>,
     SecretJson(req): SecretJson<LoginRequest>,
-) -> ApiResult<Json<TokenResponse>> {
+) -> ApiResult<SecretJsonResponse<TokenResponse>> {
     let email = normalize_email(&req.email)?;
     if let Some(left) = state.login_limiter.check(&email) {
         return Err(ApiError::TooManyRequests {
@@ -536,7 +544,7 @@ pub async fn login(
     .bind(now)
     .execute(&state.pool)
     .await?;
-    Ok(Json(tokens))
+    Ok(SecretJsonResponse(tokens))
 }
 
 fn ttl_ms(d: Duration) -> i64 {
@@ -571,7 +579,7 @@ pub struct RefreshRequest {
 pub async fn refresh(
     State(state): State<AppState>,
     SecretJson(req): SecretJson<RefreshRequest>,
-) -> ApiResult<Json<TokenResponse>> {
+) -> ApiResult<SecretJsonResponse<TokenResponse>> {
     let presented = token_hash(&req.refresh_token);
     let mut tx = db::begin_write(&state.pool).await?;
     // 書き込みロックを待つあいだに期限が切れることがあるので、時刻はロックを取ってから読む。
@@ -632,7 +640,7 @@ pub async fn refresh(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(tokens))
+    Ok(SecretJsonResponse(tokens))
 }
 
 // ---------------------------------------------------------------------------

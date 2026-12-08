@@ -168,6 +168,39 @@ where
     }
 }
 
+/// 秘密の値（アクセストークン・リフレッシュトークン）を含む JSON の応答。
+///
+/// axum の `Json` は、拡張しながら書くバッファに応答を作り、送ったあとゼロ化せずに解放する。
+/// こちらは [`serk_core::json::to_vec_zeroizing`] で大きさを数えてから一度で書き、そのバッファを
+/// 所有者にした `Bytes` を本文にする。hyper が本文を送り終えて最後の参照を手放すと、バッファは
+/// ゼロ化されてから解放される。
+pub struct SecretJsonResponse<T>(pub T);
+
+/// ドロップ時にゼロ化される、応答の本文のバッファ（`Bytes::from_owner` の所有者）。
+struct ZeroizingBody(zeroize::Zeroizing<Vec<u8>>);
+
+impl AsRef<[u8]> for ZeroizingBody {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl<T: Serialize> IntoResponse for SecretJsonResponse<T> {
+    fn into_response(self) -> Response {
+        match serk_core::json::to_vec_zeroizing(&self.0) {
+            Ok(buf) => (
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                axum::body::Body::from(axum::body::Bytes::from_owner(ZeroizingBody(buf))),
+            )
+                .into_response(),
+            Err(_) => ApiError::internal("応答の JSON を作れませんでした").into_response(),
+        }
+    }
+}
+
 /// `Content-Type` が JSON（`application/json` か `+json`）か。
 fn is_json(headers: &HeaderMap) -> bool {
     headers

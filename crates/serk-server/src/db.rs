@@ -28,7 +28,12 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
         // 無ければ作る（`mode=rwc`）ときだけ、先に 0600 で空のファイルを作る。
         restrict_permissions(path, *create).map_err(sqlx::Error::Io)?;
     }
-    let pool = SqlitePoolOptions::new().connect_with(options).await?;
+    let pool = match target {
+        DbTarget::Memory => memory_pool_options(),
+        DbTarget::File { .. } => SqlitePoolOptions::new(),
+    }
+    .connect_with(options)
+    .await?;
     if let Some(path) = &path {
         // WAL と共有メモリのファイルは開いたときに作られる。SQLite は DB ファイルと同じ権限で
         // 作るが、以前の権限のまま残っていたものも含めて揃える。
@@ -36,6 +41,19 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     }
     MIGRATOR.run(&pool).await?;
     Ok(pool)
+}
+
+/// インメモリ DB のプール設定。
+///
+/// インメモリ DB は、最後の接続が閉じると中身ごと消える（適用したマイグレーションも消える）。
+/// そこで接続を 1 本に固定し、アイドル時間と寿命による回収を止めて、サーバが動いているあいだ
+/// 同じ接続を使い続ける。
+fn memory_pool_options() -> SqlitePoolOptions {
+    SqlitePoolOptions::new()
+        .min_connections(1)
+        .max_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
 }
 
 /// 接続先。`SqliteConnectOptions` が URL を解析した結果から決める。
@@ -69,13 +87,27 @@ impl DbTarget {
             value.parse().map_err(|_| unreadable_options())
         };
         if flag("in_memory")? {
-            Ok(Self::Memory)
-        } else {
-            Ok(Self::File {
-                path: options.get_filename().to_path_buf(),
-                create: flag("create_if_missing")?,
-            })
+            return Ok(Self::Memory);
         }
+        // sqlx は `SQLITE_OPEN_URI` を付けて開くので、`file:` で始まる名前は SQLite が URI として
+        // 解釈し、別のパスを開く。`vfs` を指定したときも、実際に開くファイルが決まらない。
+        // `:memory:` という名前（パーセントエンコードした表記から来る）は、SQLite がインメモリ
+        // DB として開く。どれも 0600 にするファイルを確定できないので、起動を止める。
+        let path = options.get_filename();
+        let name = path.to_string_lossy();
+        let is_uri = name
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("file:"));
+        if name.is_empty() || name == ":memory:" || is_uri || !flags.contains("vfs: None") {
+            return Err(sqlx::Error::Configuration(
+                "DB の接続先には、ファイルのパス（`sqlite://<パス>`）かインメモリ DB を指定してください（`file:` の URI と `vfs` は使えません）"
+                    .into(),
+            ));
+        }
+        Ok(Self::File {
+            path: path.to_path_buf(),
+            create: flag("create_if_missing")?,
+        })
     }
 }
 
@@ -129,10 +161,7 @@ fn restrict_permissions(_path: &std::path::Path, _create: bool) -> std::io::Resu
 /// テスト用のインメモリ DB。接続ごとに別 DB にならないよう、接続数を 1 に固定する。
 pub async fn connect_in_memory() -> Result<SqlitePool, sqlx::Error> {
     let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await?;
+    let pool = memory_pool_options().connect_with(options).await?;
     MIGRATOR.run(&pool).await?;
     Ok(pool)
 }
@@ -226,6 +255,34 @@ mod tests {
                 create: true
             }
         );
+    }
+
+    #[test]
+    fn target_rejects_names_sqlite_reads_differently() {
+        for url in [
+            "sqlite://file:serk.db",
+            "sqlite:FILE:serk.db?mode=rwc",
+            "sqlite://file:serk.db%3Fmode=rwc",
+            "sqlite://%3Amemory%3A",
+            "sqlite://",
+            "sqlite://serk.db?vfs=unix-none",
+        ] {
+            let options = SqliteConnectOptions::from_str(url).unwrap();
+            assert!(
+                matches!(DbTarget::of(&options), Err(sqlx::Error::Configuration(_))),
+                "{url}"
+            );
+        }
+    }
+
+    /// インメモリ DB の接続は回収されない（回収されると中身とスキーマが消える）。
+    #[test]
+    fn memory_pool_keeps_its_only_connection() {
+        let options = memory_pool_options();
+        assert_eq!(options.get_max_connections(), 1);
+        assert_eq!(options.get_min_connections(), 1);
+        assert_eq!(options.get_idle_timeout(), None);
+        assert_eq!(options.get_max_lifetime(), None);
     }
 
     /// 名前付きのインメモリ DB は、同じ名前のファイルの権限を変えない。

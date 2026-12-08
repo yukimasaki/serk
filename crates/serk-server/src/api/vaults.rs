@@ -19,6 +19,7 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
 use crate::api::auth::AuthUser;
+use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page};
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -88,17 +89,73 @@ async fn fetch_vault(
     .ok_or(ApiError::NotFound)
 }
 
+#[derive(Deserialize)]
+pub struct ListQuery {
+    /// 前のページの `cursor`。この値より大きい `sync_cursor` の Vault を返す。
+    #[serde(default)]
+    pub after: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VaultPage {
+    /// `sync_cursor` の小さい順。
+    pub vaults: Vec<Vault>,
+    /// 次のページを取るときに `after` に渡す値。
+    pub cursor: i64,
+    /// 続きがある。
+    pub has_more: bool,
+}
+
+/// 一覧のページの境目を決めるクエリ（`ROW_OVERHEAD`・`user_id`・`after`・件数の上限）。
+fn list_boundary_query() -> &'static str {
+    "SELECT sync_cursor AS seq, data_bytes + ? AS size FROM vaults
+     WHERE user_id = ? AND sync_cursor > ? ORDER BY sync_cursor LIMIT ?"
+}
+
+/// Vault の一覧。アイテム一覧と同じく、件数とバイト数の上限でページに分ける。
+///
+/// `sync_cursor` の小さい順に返す。一覧を取っているあいだに Vault か中のアイテムが変わると
+/// `sync_cursor` が大きくなるので、後のページでもう一度返る（取りこぼしはしない）。
+/// 暗号文は、索引だけで決めたページの範囲だけを読む。
 pub async fn list(
     State(state): State<AppState>,
     user: AuthUser,
-) -> ApiResult<Json<serde_json::Value>> {
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Json<VaultPage>> {
+    if q.after < 0 {
+        return Err(ApiError::BadRequest("invalid_cursor"));
+    }
+    let max_changes = state.settings.page_max_changes.max(1);
+    let max_bytes = i64::try_from(state.settings.page_max_bytes).unwrap_or(i64::MAX);
+
+    let mut tx = state.pool.begin().await?;
+    // 索引（`vaults_user_cursor`）だけからページの終わりを決める。
+    let limit = i64::try_from(max_changes.saturating_add(1)).unwrap_or(i64::MAX);
+    let candidates: Vec<Candidate> = sqlx::query_as(list_boundary_query())
+        .bind(ROW_OVERHEAD)
+        .bind(user.user_id)
+        .bind(q.after)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+    let upto = plan_page(&candidates, false, max_changes, max_bytes);
+    let last = upto.or(candidates.last().map(|c| c.seq)).unwrap_or(q.after);
+
     let vaults: Vec<Vault> = sqlx::query_as(&format!(
-        "SELECT {VAULT_COLUMNS} FROM vaults WHERE user_id = ? ORDER BY created_at, id"
+        "SELECT {VAULT_COLUMNS} FROM vaults
+         WHERE user_id = ? AND sync_cursor > ? AND sync_cursor <= ? ORDER BY sync_cursor"
     ))
     .bind(user.user_id)
-    .fetch_all(&state.pool)
+    .bind(q.after)
+    .bind(last)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(Json(serde_json::json!({ "vaults": vaults })))
+    tx.commit().await?;
+    Ok(Json(VaultPage {
+        vaults,
+        cursor: last,
+        has_more: upto.is_some(),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -278,4 +335,35 @@ pub async fn delete(
     .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一覧の境目のクエリは、索引だけを番号順に読む。
+    #[tokio::test]
+    async fn list_boundary_query_reads_only_the_covering_index() {
+        let pool = crate::db::connect_in_memory().await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", list_boundary_query()))
+                .bind(ROW_OVERHEAD)
+                .bind(1)
+                .bind(0)
+                .bind(10)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
+        assert!(
+            detail
+                .iter()
+                .any(|d| d.contains("USING COVERING INDEX vaults_user_cursor")),
+            "{detail:?}"
+        );
+        assert!(
+            !detail.iter().any(|d| d.contains("TEMP B-TREE")),
+            "{detail:?}"
+        );
+    }
 }
