@@ -2250,12 +2250,6 @@ async fn expired_tombstones_are_purged_and_old_cursors_get_410() {
         .execute(&app.pool)
         .await
         .unwrap();
-    // 時刻を進める代わりに、それまでの出来事を過去へずらす（全件同期を始めた時刻も）。
-    sqlx::query("UPDATE sessions SET full_sync_started_at = full_sync_started_at - ?")
-        .bind(92 * day)
-        .execute(&app.pool)
-        .await
-        .unwrap();
     let latest: i64 = sqlx::query_scalar("SELECT sync_seq FROM users")
         .fetch_one(&app.pool)
         .await
@@ -2464,12 +2458,6 @@ async fn full_sync_spanning_the_tombstone_floor_completes() {
         .execute(&app.pool)
         .await
         .unwrap();
-    // 時刻を進める代わりに、それまでの出来事を過去へずらす（全件同期を始めた時刻も）。
-    sqlx::query("UPDATE sessions SET full_sync_started_at = full_sync_started_at - ?")
-        .bind(92 * day)
-        .execute(&app.pool)
-        .await
-        .unwrap();
     serk_server::run_maintenance(&state).await.unwrap();
     let floor: i64 = sqlx::query_scalar("SELECT tombstone_floor FROM users")
         .fetch_one(&app.pool)
@@ -2537,4 +2525,80 @@ fn changed_settings() -> Settings {
     let mut s = Settings::for_tests();
     s.default_client_kdf.iterations += 1;
     s
+}
+
+/// 同じセッションで 2 つの同期が並んでも、全件の取り直しの継続トークンは、古い差分のカーソルを
+/// 通さない。トークンは使ったら消え、期限を過ぎたものも使えない。
+#[tokio::test]
+async fn concurrent_full_sync_does_not_let_an_expired_cursor_through() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 1,
+            tombstone_retention: Some(std::time::Duration::from_secs(90 * 24 * 60 * 60)),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "twin@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for i in 0..6 {
+        create_item(&app, &token, &vk, "v", &format!("a{i}"), "x").await;
+    }
+    // 古いキャッシュを持つ同期（B）のカーソル。この先の削除をまだ受け取っていない。
+    let (stale, _, _) = sync_all(&app, &token, 0).await.unwrap();
+    create_item(&app, &token, &vk, "v", "z", "gone").await;
+    let v = item_version(&app, &token, "v", "z").await;
+    app.call(
+        Method::DELETE,
+        "/api/v1/vaults/v/items/z?purge=true",
+        Some(&token),
+        Some(v),
+        None,
+    )
+    .await;
+    let day = 24 * 60 * 60 * 1000_i64;
+    sqlx::query("UPDATE tombstones SET deleted_at = deleted_at - ?")
+        .bind(91 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+
+    // 同期 A が、同じセッションで全件の取り直しを始める（1 ページ目だけ取る）。
+    let first = sync(&app, &token, 0).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.body["has_more"], true);
+    let next = first.body["cursor"].as_i64().unwrap();
+    assert_ne!(next, stale);
+    // 同期 B の古いカーソルは、A が取り直しの途中でも 410。
+    let res = sync(&app, &token, stale).await;
+    assert_eq!(res.status, StatusCode::GONE, "{}", res.raw);
+    assert_eq!(res.body["error"], "cursor_expired");
+
+    // A は続けられ、最後まで進む。続きのカーソルに B の古いカーソルは出てこない。
+    let second = sync(&app, &token, next).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.raw);
+    let (_, _, cursors) = sync_all(&app, &token, second.body["cursor"].as_i64().unwrap())
+        .await
+        .unwrap();
+    assert!(!cursors.contains(&stale), "{cursors:?}");
+    // 使った継続トークンは、もう一度は使えない。
+    assert_eq!(sync(&app, &token, next).await.status, StatusCode::GONE);
+
+    // 期限（24 時間）を過ぎた継続トークンも使えない。
+    let first = sync(&app, &token, 0).await;
+    let next = first.body["cursor"].as_i64().unwrap();
+    sqlx::query("UPDATE sync_continuations SET created_at = created_at - ?")
+        .bind(day + 1)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(sync(&app, &token, next).await.status, StatusCode::GONE);
 }

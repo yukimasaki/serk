@@ -70,22 +70,28 @@ pub(crate) fn plan_page(
     if more_beyond { last_included } else { None }
 }
 
-/// ページの最後の番号 `upto` が `avoid` と同じなら、別の境目を選ぶ。
+/// ページの最後の番号 `upto` が `avoid` のどれかと同じなら、別の境目を選ぶ。
 ///
-/// 差分同期で 410 を返したカーソルを、全件の取り直しの続きのカーソルとして渡さないために使う
-/// （`api::sync`）。1 つ前のまとまりで切れればそこで切り、切れなければ（ページが 1 つの
-/// まとまりだけなら）次のまとまりまで入れる。次のまとまりまで入れると、件数とバイト数の上限を
-/// そのまとまりの分だけ超えることがある。
-pub(crate) fn avoid_cursor(rows: &[Candidate], since: i64, upto: i64, avoid: Option<i64>) -> i64 {
-    if avoid != Some(upto) {
+/// 差分同期で 410 を返したカーソルを、継続トークンとして渡さないために使う（`api::sync`）。
+/// `avoid` に無い番号で、1 つ前のまとまりで切れればそこで切り、切れなければ次のまとまりまで
+/// 入れる。次のまとまりまで入れると、件数とバイト数の上限をそのまとまりの分だけ超えることがある。
+/// どちらも無ければ `upto` のまま返す。
+pub(crate) fn avoid_cursor(rows: &[Candidate], since: i64, upto: i64, avoid: &[i64]) -> i64 {
+    if !avoid.contains(&upto) {
         return upto;
     }
+    let usable = |seq: &i64| !avoid.contains(seq);
     let previous = rows
         .iter()
         .map(|r| r.seq)
         .filter(|seq| *seq > since && *seq < upto)
+        .filter(usable)
         .max();
-    let next = rows.iter().map(|r| r.seq).find(|seq| *seq > upto);
+    let next = rows
+        .iter()
+        .map(|r| r.seq)
+        .filter(|seq| *seq > upto)
+        .find(usable);
     previous.or(next).unwrap_or(upto)
 }
 
@@ -250,14 +256,15 @@ mod tests {
 
     #[test]
     fn avoid_cursor_moves_the_boundary_off_the_given_value() {
-        let r = rows(&[(3, 1), (5, 1), (5, 1), (8, 1)]);
-        assert_eq!(avoid_cursor(&r, 0, 5, None), 5);
-        assert_eq!(avoid_cursor(&r, 0, 5, Some(4)), 5);
+        let r = rows(&[(3, 1), (5, 1), (5, 1), (8, 1), (9, 1)]);
+        assert_eq!(avoid_cursor(&r, 0, 5, &[]), 5);
+        assert_eq!(avoid_cursor(&r, 0, 5, &[4]), 5);
         // 1 つ前のまとまりで切る。
-        assert_eq!(avoid_cursor(&r, 0, 5, Some(5)), 3);
-        // 前のまとまりが無ければ、次のまとまりまで入れる。
-        assert_eq!(avoid_cursor(&r, 3, 5, Some(5)), 8);
-        assert_eq!(avoid_cursor(&r, 5, 8, Some(8)), 8);
+        assert_eq!(avoid_cursor(&r, 0, 5, &[5]), 3);
+        // 前のまとまりが使えなければ、次のまとまりまで入れる。
+        assert_eq!(avoid_cursor(&r, 3, 5, &[5]), 8);
+        assert_eq!(avoid_cursor(&r, 0, 5, &[3, 5, 8]), 9);
+        assert_eq!(avoid_cursor(&r, 8, 9, &[9]), 9);
     }
 
     #[test]

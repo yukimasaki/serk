@@ -50,7 +50,7 @@ impl AppState {
 }
 
 /// 定期処理を 1 回流す：保持期限を過ぎたゴミ箱のアイテムの完全削除、保持期間を過ぎた
-/// 差分同期の削除記録の削除、期限切れのセッション・使用済みリフレッシュトークンの記録の削除。
+/// 差分同期の削除記録の削除、期限切れの継続トークンの削除、期限切れのセッション・使用済みリフレッシュトークンの記録の削除。
 pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
     if let Some(retention) = state.settings.trash_retention {
         let purged = api::items::purge_expired_trash(&state.pool, retention)
@@ -68,6 +68,7 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
             tracing::info!(purged, "保持期間を過ぎた差分同期の削除記録を消しました");
         }
     }
+    api::sync::purge_sync_bookkeeping(&state.pool).await?;
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)

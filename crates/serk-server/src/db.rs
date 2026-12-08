@@ -186,17 +186,22 @@ fn config_error(message: &str) -> sqlx::Error {
     sqlx::Error::Configuration(message.to_owned().into())
 }
 
-/// `%XX` を解く。解いた結果が UTF-8 でなければ断る。
+/// `%XX`（`X` は 16 進の数字）を解く。それ以外の `%` はそのまま残す。解いた結果が UTF-8 で
+/// なければ断る。
 fn percent_decode(value: &str) -> Result<String, sqlx::Error> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let decoded = (bytes[i] == b'%')
-            .then(|| bytes.get(i + 1..i + 3))
-            .flatten()
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        // 16 進の数字が 2 桁そろったときだけ解く（`%+1` などはそのまま残す）。
+        let decoded = match bytes.get(i..i + 3) {
+            Some(&[b'%', hi, lo]) if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() => {
+                std::str::from_utf8(&[hi, lo])
+                    .ok()
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            }
+            _ => None,
+        };
         match decoded {
             Some(b) => {
                 out.push(b);
@@ -434,6 +439,10 @@ mod tests {
             file("data/x:memory:", true)
         );
         assert_eq!(target("sqlite://a%3Fb.db"), file("a?b.db", false));
+        // 16 進の数字が 2 桁そろわない `%` は、そのままのファイル名にする。
+        assert_eq!(target("sqlite://a%+1.db"), file("a%+1.db", false));
+        assert_eq!(target("sqlite://a%-f%zz%4.db"), file("a%-f%zz%4.db", false));
+        assert_eq!(target("sqlite://a%2.db%"), file("a%2.db%", false));
         assert_eq!(
             target("sqlite://serk.db?mode=ro&cache=shared&immutable=1"),
             DbTarget::File(FileDb {
