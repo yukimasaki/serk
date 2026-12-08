@@ -24,6 +24,7 @@
 - **WSL2 側の CLI（`serk`）からは、薄い Windows 側ブリッジ `.exe` を WSL interop で起動し、stdin / stdout 経由で Named Pipe へ中継する**
   - `npiperelay`（2023 年で更新停止）など外部ツールへの依存を無くし、`serk` 自身の単一パッケージで完結させる
   - WSL2 側には平文のマスター鍵や Secret Key を置かず、解錠・承認・復号の境界を Windows 側エージェントに閉じる
+  - ここで「置かない」は、WSL2 側のディスクに書かないことを指す。CLI が Vault の鍵をエージェントに預けるあいだ（ログイン、新しい Vault の鍵を預ける解錠）だけは、Master Key と Secret Key が CLI のプロセスのメモリに入り、預け終えたら捨てる
 - **Linux ネイティブ / macOS 環境**：同じ IPC プロトコルを Unix Domain Socket（`rbw-agent` 型）で提供する設計とし、OS 固有の認証レイヤー（Windows Hello / Touch ID / pinentry）だけを差し替えられるようにする
 
 ### 2. Vault・操作単位の段階承認ポリシー
