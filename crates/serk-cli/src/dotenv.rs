@@ -29,7 +29,8 @@ impl std::fmt::Display for Unsafe {
 
 /// `.env` に書き出して、どの読み手でも同じ値になるかを確かめる。
 pub fn check_value(value: &str) -> Result<(), Unsafe> {
-    if value.contains(['\n', '\r']) {
+    // 既存ファイルの解析（`scan`）と同じく、U+2028 / U+2029 も改行とみなす。
+    if value.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
         return Err(Unsafe::Newline);
     }
     if value.chars().any(|c| c.is_control() && c != '\t') {
@@ -239,6 +240,8 @@ mod tests {
         let cases = [
             ("a\nb", Unsafe::Newline),
             ("a\r", Unsafe::Newline),
+            ("a\u{2028}b", Unsafe::Newline),
+            ("a\u{2029}b", Unsafe::Newline),
             ("a\0b", Unsafe::ControlCharacter),
             ("a\"b", Unsafe::DoubleQuote),
             ("pre$HOME", Unsafe::Expansion),
@@ -281,6 +284,17 @@ mod tests {
         );
         assert_eq!(contains_key(existing, "A"), Ok(true));
         assert_eq!(contains_key(existing, "B"), Ok(false));
+    }
+
+    #[test]
+    fn rendered_files_can_be_merged_again() {
+        for value in ["a\u{2028}b", "a\u{2029}b"] {
+            assert!(render(&[("A", value)]).is_err(), "{value:?}");
+        }
+        for value in ["it's", "tab\there", "x\u{2027}y", "😀"] {
+            let out = render(&[("A", value)]).unwrap();
+            assert_eq!(contains_key(&out, "A"), Ok(true), "{value:?}");
+        }
     }
 
     #[test]

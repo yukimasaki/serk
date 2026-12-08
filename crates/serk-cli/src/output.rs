@@ -4,7 +4,8 @@
 //!
 //! ファイル出力は Linux だけに対応する。名前の無いファイル（`O_TMPFILE`）に書いてから確定するので、
 //! 書き込みの途中で強制終了しても平文のファイルは残らない。権限や `O_TMPFILE` を保証できない
-//! OS・ファイルシステムでは、平文を書く前に拒否する。
+//! OS・ファイルシステムでは、平文を書く前に拒否する。所有者以外に権限を与えるモードも、
+//! 呼び出し側の指定にかかわらず拒否する。
 
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -32,6 +33,10 @@ pub enum OutputError {
     Unsupported(PathBuf),
     #[error("{0} が処理中に変更されたため中止しました。計画からやり直してください")]
     Changed(PathBuf),
+    #[error(
+        "{path} には権限 {mode:04o} で書き出せません。所有者だけの権限（0700 の範囲）にしてください"
+    )]
+    InsecureMode { path: PathBuf, mode: u32 },
     #[error("コマンド `{program}` を実行できません")]
     Spawn {
         program: String,
@@ -61,16 +66,19 @@ pub enum Expect<'a> {
 
 /// ファイルの内容を返す。無ければ `None`。
 pub fn read_secret_file(path: &Path) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
+    match std::fs::File::open(path) {
+        Ok(file) => read_all(file).map(Some),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_all(mut file: std::fs::File) -> io::Result<Zeroizing<Vec<u8>>> {
     // 再確保で平文の写しがヒープに残らないよう、先に容量を取る。
     let capacity = usize::try_from(file.metadata()?.len()).unwrap_or(0) + 1;
     let mut content = Zeroizing::new(Vec::with_capacity(capacity));
     file.read_to_end(&mut content)?;
-    Ok(Some(content))
+    Ok(content)
 }
 
 #[cfg(target_os = "linux")]
@@ -83,14 +91,32 @@ mod file {
     use std::path::{Path, PathBuf};
 
     use rustix::fs::{
-        AtFlags, CWD, Dir, FlockOperation, Mode, OFlags, fchmod, flock, fstat, linkat, open,
-        openat, renameat, unlinkat,
+        AtFlags, CWD, Dir, FlockOperation, Mode, OFlags, Stat, fchmod, flock, fstat, linkat, open,
+        openat, renameat, statat, unlinkat,
     };
     use rustix::io::Errno;
+    use zeroize::Zeroizing;
 
-    use super::{Expect, OutputError, read_secret_file};
+    use super::{Expect, OutputError, read_all};
 
     const TEMP_MARK: &str = ".serk-tmp-";
+
+    /// 秘密のファイルに許す権限のビット。所有者以外へのビットと、setuid などの特殊なビットは許さない。
+    const ALLOWED_MODE: u32 = 0o700;
+
+    fn check_mode(path: &Path, mode: u32) -> Result<(), OutputError> {
+        if mode & !ALLOWED_MODE == 0 {
+            Ok(())
+        } else {
+            Err(OutputError::InsecureMode {
+                path: path.to_owned(),
+                mode,
+            })
+        }
+    }
+
+    /// 照合したときの出力先の内容と属性。
+    type Current = (Zeroizing<Vec<u8>>, Stat);
 
     /// 排他ロックを取った出力先。落とすとロックが外れる。
     ///
@@ -158,26 +184,54 @@ mod file {
             mode: u32,
             expect: Expect<'_>,
         ) -> Result<(), OutputError> {
+            self.replace_with(content, mode, expect, || {})
+        }
+
+        /// [`Self::replace`] の本体。`before_commit` は照合のあと、確定の前に呼ぶ（テスト用）。
+        pub(super) fn replace_with(
+            &self,
+            content: &[u8],
+            mode: u32,
+            expect: Expect<'_>,
+            before_commit: impl FnOnce(),
+        ) -> Result<(), OutputError> {
             let staged = self.stage(content, mode)?;
-            let current = match expect {
-                Expect::Any => None,
-                _ => Some(
-                    read_secret_file(&self.path).map_err(|source| OutputError::Read {
-                        path: self.path.clone(),
-                        source,
-                    })?,
-                ),
+            let target = match expect {
+                Expect::Any => Target::Any,
+                Expect::Absent => match self.read_current()? {
+                    None => Target::Absent,
+                    Some(_) => return Err(self.changed()),
+                },
+                Expect::Content(old) => match self.read_current()? {
+                    Some((now, stat)) if old == now.as_slice() => Target::Verified(stat),
+                    _ => return Err(self.changed()),
+                },
             };
-            let unchanged = match (expect, &current) {
-                (Expect::Any, _) => true,
-                (Expect::Absent, Some(None)) => true,
-                (Expect::Content(old), Some(Some(now))) => old == now.as_slice(),
-                _ => false,
+            before_commit();
+            self.commit(&staged, target)
+        }
+
+        fn changed(&self) -> OutputError {
+            OutputError::Changed(self.path.clone())
+        }
+
+        /// 出力先の今の内容と、照合に使った時点の属性を返す。無ければ `None`。
+        ///
+        /// 開いたファイルから読むので、属性と内容は同じファイルのもの。
+        fn read_current(&self) -> Result<Option<Current>, OutputError> {
+            let fail = |source: io::Error| OutputError::Read {
+                path: self.path.clone(),
+                source,
             };
-            if !unchanged {
-                return Err(OutputError::Changed(self.path.clone()));
-            }
-            self.commit(&staged, matches!(expect, Expect::Absent))
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+            let fd = match openat(&self.dir, &self.name, flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(errno) => return Err(fail(errno.into())),
+            };
+            let stat = fstat(&fd).map_err(|e| fail(e.into()))?;
+            let content = read_all(File::from(fd)).map_err(fail)?;
+            Ok(Some((content, stat)))
         }
 
         /// 名前の無いファイルを作り、権限を確かめてから内容を書く。
@@ -192,6 +246,8 @@ mod file {
                     }
                 }
             };
+            // 呼び出し側の検査に頼らず、平文を書く前にもう一度確かめる。
+            check_mode(&self.path, mode)?;
             let flags = OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC;
             let fd = openat(&self.dir, ".", flags, Mode::RUSR | Mode::WUSR).map_err(fail)?;
             let wanted = Mode::from_raw_mode(mode);
@@ -215,22 +271,39 @@ mod file {
             linkat(CWD, source, &self.dir, name, AtFlags::SYMLINK_FOLLOW)
         }
 
-        fn commit(&self, staged: &File, must_be_new: bool) -> Result<(), OutputError> {
+        fn commit(&self, staged: &File, target: Target) -> Result<(), OutputError> {
             let fail = |errno: Errno| OutputError::Write {
                 path: self.path.clone(),
                 source: errno.into(),
             };
-            // 出力先が無ければ、一時的な名前を使わずにそのまま確定できる。
-            match self.link(staged, &self.name) {
-                Ok(()) => return Ok(()),
-                Err(Errno::EXIST) if must_be_new => {
-                    return Err(OutputError::Changed(self.path.clone()));
+            let verified = match target {
+                // 出力先が無ければ、一時的な名前を使わずにそのまま確定できる。
+                // linkat は既存の名前を上書きしないので、照合のあとに作られたファイルも残る。
+                Target::Absent => {
+                    return self.link(staged, &self.name).map_err(|errno| match errno {
+                        Errno::EXIST => self.changed(),
+                        errno => fail(errno),
+                    });
                 }
-                Err(Errno::EXIST) => {}
-                Err(errno) => return Err(fail(errno)),
+                Target::Any => match self.link(staged, &self.name) {
+                    Ok(()) => return Ok(()),
+                    Err(Errno::EXIST) => None,
+                    Err(errno) => return Err(fail(errno)),
+                },
+                Target::Verified(stat) => Some(stat),
+            };
+            // 照合したときのファイルのままかを、置き換えの直前にもう一度確かめる。
+            // 消えていた場合も、利用者の変更（削除）を黙って上書きしないよう中止する。
+            if let Some(verified) = verified {
+                match statat(&self.dir, &self.name, AtFlags::empty()) {
+                    Ok(now) if same_file(&verified, &now) => {}
+                    Ok(_) | Err(Errno::NOENT) => return Err(self.changed()),
+                    Err(errno) => return Err(fail(errno)),
+                }
             }
             // 既存のファイルは rename でしか原子的に置き換えられない。内容を書き終えたあとの
-            // この 2 回のシステムコールの間だけ、一時的な名前が付く。
+            // この 2 回のシステムコールの間だけ、一時的な名前が付く。ここで強制終了したときの
+            // 残りは、次にロックを取ったときに消す（`remove_stale`）。
             let mut temp = self.temp_prefix();
             temp.extend_from_slice(std::process::id().to_string().as_bytes());
             let temp = OsString::from_vec(temp);
@@ -241,6 +314,29 @@ mod file {
                 fail(errno)
             })
         }
+    }
+
+    /// 確定の時点で、出力先がどうなっているはずか。
+    enum Target {
+        /// 何でもよい。
+        Any,
+        /// まだ無い。
+        Absent,
+        /// 照合したときの属性のまま。
+        Verified(Stat),
+    }
+
+    /// 同じファイルが、内容を変えられずに残っているか。
+    ///
+    /// 書き込みと権限の変更は ctime を、置き換えは inode を変える。
+    fn same_file(a: &Stat, b: &Stat) -> bool {
+        a.st_dev == b.st_dev
+            && a.st_ino == b.st_ino
+            && a.st_size == b.st_size
+            && a.st_mtime == b.st_mtime
+            && a.st_mtime_nsec == b.st_mtime_nsec
+            && a.st_ctime == b.st_ctime
+            && a.st_ctime_nsec == b.st_ctime_nsec
     }
 }
 
@@ -320,6 +416,84 @@ mod tests {
         file.replace(b"new", 0o600, Expect::Content(b"added by someone"))
             .unwrap();
         assert_eq!(dir.read(".env"), "new");
+        assert_eq!(dir.names(), [".env"]);
+    }
+
+    #[test]
+    fn refuses_modes_that_grant_others() {
+        let dir = TempDir::new();
+        let path = dir.path().join(".env");
+        for mode in [
+            0o644, 0o640, 0o604, 0o610, 0o601, 0o4600, 0o2600, 0o1600, 0o10600,
+        ] {
+            let err = write_secret_file(&path, b"SECRETVALUE", mode).unwrap_err();
+            assert!(
+                matches!(err, OutputError::InsecureMode { .. }),
+                "{mode:o}: {err}"
+            );
+        }
+        assert!(dir.names().is_empty());
+        for mode in [0o600, 0o400] {
+            write_secret_file(&path, b"ok", mode).unwrap();
+            let actual = std::fs::metadata(&path).unwrap().permissions();
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(&actual) & 0o7777,
+                mode
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn replace_refuses_changes_after_verification() {
+        let dir = TempDir::new();
+        let path = dir.path().join(".env");
+        let same_content_new_file = |path: &Path| {
+            let other = path.with_file_name("other");
+            std::fs::write(&other, "old").unwrap();
+            std::fs::rename(other, path).unwrap();
+        };
+        let touched = |path: &Path| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            file.set_modified(past).unwrap();
+        };
+        // 同じ大きさの書き換えは、時刻の粒度が粗いと検知できないことがある（大きさで見る）。
+        let rewritten_in_place = |path: &Path| std::fs::write(path, "older").unwrap();
+        let removed = |path: &Path| std::fs::remove_file(path).unwrap();
+        let changes: [&dyn Fn(&Path); 4] = [
+            &same_content_new_file,
+            &touched,
+            &rewritten_in_place,
+            &removed,
+        ];
+        for change in changes {
+            std::fs::write(&path, "old").unwrap();
+            let file = SecretFile::lock(&path).unwrap();
+            let err = file
+                .replace_with(b"new", 0o600, Expect::Content(b"old"), || change(&path))
+                .unwrap_err();
+            assert!(matches!(err, OutputError::Changed(_)), "{err}");
+            assert_ne!(std::fs::read(&path).ok().as_deref(), Some(&b"new"[..]));
+            let names = dir.names();
+            assert!(names.iter().all(|n| n == ".env"), "{names:?}");
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn replace_refuses_file_created_after_verification() {
+        let dir = TempDir::new();
+        let path = dir.path().join(".env");
+        let file = SecretFile::lock(&path).unwrap();
+        let err = file
+            .replace_with(b"new", 0o600, Expect::Absent, || {
+                std::fs::write(&path, "theirs").unwrap();
+            })
+            .unwrap_err();
+        assert!(matches!(err, OutputError::Changed(_)), "{err}");
+        assert_eq!(dir.read(".env"), "theirs");
         assert_eq!(dir.names(), [".env"]);
     }
 
