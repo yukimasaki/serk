@@ -178,7 +178,7 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 3. **承認ヘルパー**：`serk-approver.exe` と、承認の要求・署名の受け渡し（プロトコルの版を `"v":2` に上げる）。利用者が選んだ許可の範囲（`choice`）の署名と照合、ロックの世代番号の照合と保留中の要求の無効化
 4. **ブリッジと WSL 側の CLI**：サービスの登録（`HKLM` の `ImagePath`）でのモードの判定、`ImagePath` と同じフォルダのブリッジだけを使う選び方（`install_bridge` と `SERK_AGENT_BRIDGE` を user モードに限る）、個別のアクセス権でパイプを開くこと、所有者の照合、ブリッジ自身のパスの確かめ、同じフォルダのヘルパーの起動。サービスが登録されていれば、どの失敗でも user モードに切り替えない
 5. **ポリシーの変更**：`set_policy` と版番号
-\1`%ProgramData%\\serk\\` の作成（所有者と明示の DACL）と、既にあるパスの所有者・DACL・リパースポイントの確かめ、昇格した `serk-agent enroll`。配布の形（MSI か winget か、コード署名）は別の Issue で決める
+6. **インストーラー**：サービスの登録（`sc.exe create serk-agent obj= "NT SERVICE\serk-agent"` に当たる処理）、`Program Files` への配置、`%ProgramData%\serk\` の作成（所有者と明示の DACL）と、既にあるパスの所有者・DACL・リパースポイントの確かめ、昇格した `serk-agent enroll`。配布の形（MSI か winget か、コード署名）は別の Issue で決める
 7. **移行**：`serk agent migrate` と、エージェントどうしの鍵の受け渡し（移行元でもパイプの所有者を確かめ、失敗したら何も送らず、user モードのデータも消さない）
 8. **文書**：ADR 0004 の「守る範囲と既知の限界」と SECURITY.md の書き換え
 
