@@ -36,13 +36,13 @@ fn copy_in(bytes: &Uint8Array) -> Zeroizing<Vec<u8>> {
 
 /// 汎用の暗号化・復号に使う AAD。
 ///
-/// 履歴スナップショット（`history`）は版番号を AAD に含める必要があるので、ここでは断り、
+/// 履歴スナップショット（`item_revision`）は版番号を AAD に含める必要があるので、ここでは断り、
 /// [`encrypt_revision`] / [`decrypt_revision`] を使わせる（ネイティブと同じ AAD にそろえるため）。
 fn aad(vault_id: &str, item_id: &str, record_kind: &str) -> Result<Aad, serk_core::Error> {
     let kind = record_kind.parse::<RecordKind>()?;
-    if kind == RecordKind::HistorySnapshot {
+    if kind == RecordKind::ItemRevision {
         return Err(serk_core::Error::MalformedEnvelope(
-            "history は encrypt_revision / decrypt_revision を使ってください",
+            "item_revision は encrypt_revision / decrypt_revision を使ってください",
         ));
     }
     Ok(Aad::new(vault_id, item_id, kind))
@@ -115,7 +115,7 @@ pub fn decrypt(
 
 /// 更新前の中身を履歴スナップショットとして暗号化する（ADR 0008）。
 ///
-/// AAD に `record_kind = history` と `revision_number`（更新前の `version`。更新リクエストの
+/// AAD に `record_kind = item_revision` と `revision_number`（更新前の `version`。更新リクエストの
 /// `If-Match` に入れる値）を含める。ネイティブの `serk_core::encrypt_item_revision` と同じ AAD。
 #[wasm_bindgen]
 pub fn encrypt_revision(
@@ -185,8 +185,8 @@ mod tests {
         );
         assert!(decrypt_inner(&key, &env, "v", "i", "item").is_err());
         assert!(encrypt_inner(&key, b"hi", "v", "i", "unknown").is_err());
-        // 版番号の無い history は作らせない。
-        assert!(encrypt_inner(&key, b"hi", "v", "i", "history").is_err());
+        // 版番号の無い item_revision は作らせない。
+        assert!(encrypt_inner(&key, b"hi", "v", "i", "item_revision").is_err());
     }
 
     #[test]

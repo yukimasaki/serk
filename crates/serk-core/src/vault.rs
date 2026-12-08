@@ -9,7 +9,7 @@
 use core::fmt;
 
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::envelope::{Aad, Envelope, RecordKind, decrypt, encrypt};
 use crate::error::{Error, Result};
@@ -59,8 +59,9 @@ pub fn unwrap_vault_key(
 /// Vault の名前と説明。サーバには暗号文だけを渡す。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultMetadata {
+    #[serde(deserialize_with = "crate::json::secret_string")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::secret_string")]
     pub description: String,
 }
 
@@ -76,7 +77,7 @@ pub fn encrypt_vault_metadata(
     vault_id: &str,
     metadata: &VaultMetadata,
 ) -> Result<Envelope> {
-    let json = Zeroizing::new(serde_json::to_vec(metadata).map_err(|_| Error::MalformedPayload)?);
+    let json = crate::json::to_vec_zeroizing(metadata)?;
     encrypt(vault_key, &json, &metadata_aad(vault_id))
 }
 

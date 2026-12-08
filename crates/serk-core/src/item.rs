@@ -7,14 +7,14 @@
 //! ## 履歴スナップショットの AAD
 //!
 //! サーバはゼロ知識なので、更新前の暗号文を作り直せない。そこでクライアントは更新のときに、
-//! 更新前の中身を `record_kind = history` と版番号（更新前の `version`）を AAD に含めて
+//! 更新前の中身を `record_kind = item_revision` と版番号（更新前の `version`）を AAD に含めて
 //! 暗号化し直し、新しい中身と一緒に送る（[`encrypt_item_revision`]）。サーバが別の世代や
 //! 現行の暗号文を履歴として返しても、[`decrypt_item_revision`] が検知する。
 
 use core::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::envelope::{Aad, Envelope, RecordKind, decrypt, encrypt};
 use crate::error::{Error, Result};
@@ -77,7 +77,9 @@ impl<'de> Deserialize<'de> for FieldType {
 /// 1 つのフィールド。`value` が秘密の値。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Field {
+    #[serde(deserialize_with = "crate::json::secret_string")]
     pub name: String,
+    #[serde(deserialize_with = "crate::json::secret_string")]
     pub value: String,
     #[serde(rename = "type", default)]
     #[zeroize(skip)]
@@ -100,7 +102,7 @@ impl fmt::Debug for Field {
 /// フィールドのまとまり。名前の無い既定のセクションは `name` を空にする。
 #[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Section {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::secret_string")]
     pub name: String,
     #[serde(default)]
     pub fields: Vec<Field>,
@@ -120,11 +122,13 @@ impl fmt::Debug for Section {
 pub struct ItemPayload {
     pub schema_version: u32,
     /// アイテム種別（`secret_bundle`、`api_credential`、`ssh_key`、`recovery` など）。
+    #[serde(deserialize_with = "crate::json::secret_string")]
     pub kind: String,
+    #[serde(deserialize_with = "crate::json::secret_string")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::secret_strings")]
     pub tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::secret_string")]
     pub notes: String,
     #[serde(default)]
     pub sections: Vec<Section>,
@@ -188,7 +192,7 @@ fn check_schema(version: u32) -> Result<()> {
 
 fn encrypt_payload(vault_key: &SymmetricKey, payload: &ItemPayload, aad: &Aad) -> Result<Envelope> {
     check_schema(payload.schema_version)?;
-    let json = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| Error::MalformedPayload)?);
+    let json = crate::json::to_vec_zeroizing(payload)?;
     encrypt(vault_key, &json, aad)
 }
 
@@ -378,7 +382,7 @@ mod tests {
             Err(Error::Decryption)
         );
         // 版番号の無い履歴の AAD とも区別する。
-        let plain_history = Aad::new("v1", "i1", RecordKind::HistorySnapshot);
+        let plain_history = Aad::new("v1", "i1", RecordKind::ItemRevision);
         assert_eq!(
             decrypt(&vault_key(), &rev, &plain_history),
             Err(Error::Decryption)

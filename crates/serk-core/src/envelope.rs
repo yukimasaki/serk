@@ -60,7 +60,7 @@ pub enum RecordKind {
     /// 現行のアイテム本体。
     Item,
     /// アイテムの履歴スナップショット（ADR 0008）。
-    HistorySnapshot,
+    ItemRevision,
     /// ラップされた Vault Key。
     VaultKeyWrap,
     /// Vault の暗号化メタデータ（名前・説明）。
@@ -71,7 +71,7 @@ impl RecordKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Item => "item",
-            Self::HistorySnapshot => "history",
+            Self::ItemRevision => "item_revision",
             Self::VaultKeyWrap => "vault-key",
             Self::VaultMetadata => "vault-meta",
         }
@@ -84,7 +84,7 @@ impl FromStr for RecordKind {
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "item" => Ok(Self::Item),
-            "history" => Ok(Self::HistorySnapshot),
+            "item_revision" => Ok(Self::ItemRevision),
             "vault-key" => Ok(Self::VaultKeyWrap),
             "vault-meta" => Ok(Self::VaultMetadata),
             _ => Err(Error::MalformedEnvelope("record_kind が不明です")),
@@ -116,7 +116,7 @@ impl Aad {
         }
     }
 
-    /// 履歴スナップショット用の AAD（`record_kind = history` と版番号）。
+    /// 履歴スナップショット用の AAD（`record_kind = item_revision` と版番号）。
     pub fn revision(
         vault_id: impl Into<String>,
         item_id: impl Into<String>,
@@ -124,7 +124,7 @@ impl Aad {
     ) -> Self {
         Self {
             revision: Some(revision_number),
-            ..Self::new(vault_id, item_id, RecordKind::HistorySnapshot)
+            ..Self::new(vault_id, item_id, RecordKind::ItemRevision)
         }
     }
 
@@ -334,7 +334,7 @@ mod tests {
         let cases = [
             Aad::new("vault-2", "item-1", RecordKind::Item),
             Aad::new("vault-1", "item-2", RecordKind::Item),
-            Aad::new("vault-1", "item-1", RecordKind::HistorySnapshot),
+            Aad::new("vault-1", "item-1", RecordKind::ItemRevision),
             Aad::new("vault-1", "item-1", RecordKind::VaultKeyWrap),
             // 境界をずらした偽装（"vault-1" + "item-1" と "vault-1i" + "tem-1"）
             Aad::new("vault-1i", "tem-1", RecordKind::Item),

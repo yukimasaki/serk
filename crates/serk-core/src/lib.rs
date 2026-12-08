@@ -5,6 +5,7 @@
 //! - [`keys`]：ドロップ時にゼロ化される鍵・平文の型
 //! - [`vault`]：Vault Key の生成・Master Key によるラップと、Vault の暗号化メタデータ
 //! - [`item`]：汎用アイテムペイロード（ADR 0008）の暗号化・復号
+//! - [`json`]：ゼロ化できない一時コピーを作らない JSON の読み書き
 //!
 //! このクレートはネイティブ（CLI / Windows エージェント）と WASM（WebUI）の両方でビルドされる。
 //! [`test_vectors`] の golden vector を両環境のテストで共有する。
@@ -12,6 +13,7 @@
 pub mod envelope;
 pub mod error;
 pub mod item;
+pub mod json;
 pub mod kdf;
 pub mod keys;
 pub mod test_vectors;

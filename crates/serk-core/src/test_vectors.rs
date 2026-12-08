@@ -80,16 +80,16 @@ pub const ENVELOPE_VECTOR: EnvelopeVector = EnvelopeVector {
     envelope: "v1:xchacha20poly1305:QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZX:gmkBn3uXmzafdxnzgMv-IV01uWAnsP4Tm1AaCxGNVN_4dA",
 };
 
-/// 履歴スナップショット（`record_kind = history` と版番号を AAD に含める）の golden vector。
+/// 履歴スナップショット（`record_kind = item_revision` と版番号を AAD に含める）の golden vector。
 pub const REVISION_VECTOR: EnvelopeVector = EnvelopeVector {
     key_hex: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
     nonce_hex: "606162636465666768696a6b6c6d6e6f7071727374757677",
     plaintext: "serk revision vector",
     vault_id: "vault-0001",
     item_id: "item-0001",
-    record_kind: RecordKind::HistorySnapshot,
+    record_kind: RecordKind::ItemRevision,
     revision: Some(42),
-    envelope: "v1:xchacha20poly1305:YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3:omVgX5APKYyE6YrEO343l2lGfa2q5_RXo6IipApPx_dM3q0O",
+    envelope: "v1:xchacha20poly1305:YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3:omVgX5APKYyE6YrEO343l2lGfa3gUi7a3BFAy254HkyrqNxI",
 };
 
 /// 16 進文字列をバイト列にする（golden vector の定数専用。不正な入力は空のバイトとして扱う）。
