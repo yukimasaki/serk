@@ -31,6 +31,14 @@ pub enum Error {
     /// 乱数の取得に失敗した。
     #[error("乱数の取得に失敗しました")]
     Random,
+    /// 復号した平文が、期待するペイロードの形式（JSON）ではない。
+    ///
+    /// serde のエラーメッセージは入力の断片を含むことがあるので、中身は持たない。
+    #[error("ペイロードの形式が不正です")]
+    MalformedPayload,
+    /// 対応していないペイロードのスキーマバージョン。
+    #[error("対応していないペイロードのスキーマバージョンです（{0}）")]
+    UnsupportedSchema(u32),
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

@@ -1,0 +1,528 @@
+//! アイテムの API（ADR 0008 / 0009）。
+//!
+//! - `version`（`ETag`）は最終変更の同期カウンタ。同じ ID で作り直しても以前の値と重ならない
+//! - 更新・削除・復元は `If-Match`（期待する `version`）が必須。違えば 409
+//! - 更新のときは、クライアントが更新前の中身を履歴用（`record_kind = item_revision` と
+//!   `revision_number = If-Match の版`）に暗号化し直して一緒に送る。サーバはそれを
+//!   `item_revisions` に残し、設定した世代数を超えた古いものを消す
+//! - `DELETE` は既定でソフトデリート（`deleted_at` を付ける）。`?purge=true` で完全削除。
+//!   ゴミ箱に入れて保持期限を過ぎたものは [`purge_expired_trash`] が完全削除する
+//! - 作成では、クライアントが暗号化に使った Vault の世代（`vault_generation`）を照合する。
+//!   同じ ID で作り直した Vault（別の Vault Key）に、古い鍵で暗号化したアイテムを入れさせない
+//! - 暗号文は 1 つにつき [`MAX_ITEM_ENVELOPE_LEN`] まで。更新は暗号文を 2 つ送るので、
+//!   本文の上限を作成の倍にしてある（[`CREATE_BODY_LIMIT`] / [`UPDATE_BODY_LIMIT`]）
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use sqlx::{Sqlite, Transaction};
+
+use crate::AppState;
+use crate::api::auth::AuthUser;
+use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page};
+use crate::api::vaults::{byte_len, vault_pk, vault_pk_generation};
+use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
+use crate::db::{self, now_ms};
+use crate::error::{ApiError, ApiResult};
+
+/// アイテムの暗号文（エンベロープ文字列）1 つの上限（バイト）。作成・更新・履歴に共通。
+pub const MAX_ITEM_ENVELOPE_LEN: usize = 1536 * 1024;
+/// 暗号文以外の JSON（キー名・ID・区切り）に見込む余裕。
+const JSON_OVERHEAD: usize = 16 * 1024;
+/// アイテムの作成の本文の上限（暗号文 1 つ分）。
+pub const CREATE_BODY_LIMIT: usize = MAX_ITEM_ENVELOPE_LEN + JSON_OVERHEAD;
+/// アイテムの更新の本文の上限（新しい暗号文と履歴用の暗号文の 2 つ分）。
+pub const UPDATE_BODY_LIMIT: usize = 2 * MAX_ITEM_ENVELOPE_LEN + JSON_OVERHEAD;
+
+/// アイテムの暗号文の形と大きさを確かめる。上限を超えたら 413。
+fn validate_item_envelope(value: &str) -> ApiResult<()> {
+    if value.len() > MAX_ITEM_ENVELOPE_LEN {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    validate_envelope(value)
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Item {
+    pub id: String,
+    pub vault_id: String,
+    pub encrypted_payload: String,
+    pub version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// ゴミ箱に入っていれば、入れた時刻。
+    pub deleted_at: Option<i64>,
+}
+
+/// `items` を `i`、`vaults` を `v` として引くときの列。
+pub(crate) const ITEM_COLUMNS: &str = "i.id, v.id AS vault_id, i.encrypted_payload, i.version, \
+                                       i.created_at, i.updated_at, i.deleted_at";
+
+#[derive(sqlx::FromRow)]
+struct ItemState {
+    pk: i64,
+    version: i64,
+    deleted_at: Option<i64>,
+}
+
+async fn item_state(
+    tx: &mut Transaction<'_, Sqlite>,
+    vault_pk: i64,
+    item_id: &str,
+) -> ApiResult<ItemState> {
+    sqlx::query_as("SELECT pk, version, deleted_at FROM items WHERE vault_pk = ? AND id = ?")
+        .bind(vault_pk)
+        .bind(item_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ApiError::NotFound)
+}
+
+async fn fetch_item(tx: &mut Transaction<'_, Sqlite>, item_pk: i64) -> ApiResult<Item> {
+    sqlx::query_as(&format!(
+        "SELECT {ITEM_COLUMNS} FROM items i JOIN vaults v ON v.pk = i.vault_pk WHERE i.pk = ?"
+    ))
+    .bind(item_pk)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ApiError::NotFound)
+}
+
+fn check_version(state: &ItemState, expected: i64) -> ApiResult<()> {
+    if state.version == expected {
+        Ok(())
+    } else {
+        Err(ApiError::VersionConflict {
+            current_version: state.version,
+        })
+    }
+}
+
+/// アイテムの変更を差分同期のカウンタに反映する（アイテムと Vault の両方）。
+async fn touch(tx: &mut Transaction<'_, Sqlite>, user_id: i64, vault_pk: i64) -> ApiResult<i64> {
+    let seq = db::next_sync_seq(tx, user_id).await?;
+    sqlx::query("UPDATE vaults SET sync_cursor = ? WHERE pk = ?")
+        .bind(seq)
+        .bind(vault_pk)
+        .execute(&mut **tx)
+        .await?;
+    Ok(seq)
+}
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    pub include_deleted: bool,
+    /// 前のページの `cursor`。この値より大きい `version` のアイテムを返す。
+    #[serde(default)]
+    pub after: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ItemPage {
+    /// `version` の小さい順。
+    pub items: Vec<Item>,
+    /// 次のページを取るときに `after` に渡す値。
+    pub cursor: i64,
+    /// 続きがある。
+    pub has_more: bool,
+}
+
+/// 一覧のページの境目を決めるクエリ（`ROW_OVERHEAD`・`vault_pk`・`after`・件数の上限）。
+fn list_boundary_query(filter: &str) -> String {
+    format!(
+        "SELECT version AS seq, payload_bytes + ? AS size FROM items
+         WHERE vault_pk = ? AND version > ?{filter} ORDER BY version LIMIT ?"
+    )
+}
+
+/// Vault のアイテムの一覧。差分同期と同じく、件数とバイト数の上限でページに分ける。
+///
+/// `version` の小さい順に返す。一覧を取っているあいだに変わったアイテムは `version` が
+/// 大きくなるので、後のページでもう一度返る（取りこぼしはしない）。
+pub async fn list(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(vault_id): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Json<ItemPage>> {
+    if q.after < 0 {
+        return Err(ApiError::BadRequest("invalid_cursor"));
+    }
+    let max_changes = state.settings.page_max_changes.max(1);
+    let max_bytes = i64::try_from(state.settings.page_max_bytes).unwrap_or(i64::MAX);
+    let filter = if q.include_deleted {
+        ""
+    } else {
+        " AND deleted_at IS NULL"
+    };
+
+    let mut tx = state.pool.begin().await?;
+    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    // 索引（`items_vault_version`）だけからページの終わりを決める。
+    let limit = i64::try_from(max_changes.saturating_add(1)).unwrap_or(i64::MAX);
+    let candidates: Vec<Candidate> = sqlx::query_as(&list_boundary_query(filter))
+        .bind(ROW_OVERHEAD)
+        .bind(vpk)
+        .bind(q.after)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+    let upto = plan_page(&candidates, false, max_changes, max_bytes);
+    let last = upto.or(candidates.last().map(|c| c.seq)).unwrap_or(q.after);
+
+    let items: Vec<Item> = sqlx::query_as(&format!(
+        "SELECT {ITEM_COLUMNS} FROM items i JOIN vaults v ON v.pk = i.vault_pk
+         WHERE i.vault_pk = ? AND i.version > ? AND i.version <= ?{filter}
+         ORDER BY i.version"
+    ))
+    .bind(vpk)
+    .bind(q.after)
+    .bind(last)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(ItemPage {
+        items,
+        cursor: last,
+        has_more: upto.is_some(),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct CreateItem {
+    /// クライアントが決める ID（AAD に含めるため）。
+    pub id: String,
+    pub encrypted_payload: String,
+    /// 暗号化に使った Vault Key の Vault の世代（Vault の `generation`）。
+    pub vault_generation: i64,
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(vault_id): Path<String>,
+    ApiJson(req): ApiJson<CreateItem>,
+) -> ApiResult<Response> {
+    validate_id(&req.id)?;
+    validate_item_envelope(&req.encrypted_payload)?;
+
+    let mut tx = db::begin_write(&state.pool).await?;
+    let (vpk, generation) = vault_pk_generation(&mut tx, user.user_id, &vault_id).await?;
+    if generation != req.vault_generation {
+        // Vault が作り直されている。同期して新しい Vault Key で暗号化し直してもらう。
+        return Err(ApiError::Conflict("vault_generation_mismatch"));
+    }
+    let seq = touch(&mut tx, user.user_id, vpk).await?;
+    let now = now_ms();
+    let inserted = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO items (vault_pk, user_id, id, encrypted_payload, payload_bytes, version,
+                            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING pk",
+    )
+    .bind(vpk)
+    .bind(user.user_id)
+    .bind(&req.id)
+    .bind(&req.encrypted_payload)
+    .bind(byte_len(&req.encrypted_payload))
+    .bind(seq)
+    .bind(now)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await;
+    let pk = match inserted {
+        Ok(pk) => pk,
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            return Err(ApiError::Conflict("item_exists"));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let item = fetch_item(&mut tx, pk).await?;
+    tx.commit().await?;
+    Ok(with_etag(item.version, StatusCode::CREATED, item))
+}
+
+pub async fn get_one(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((vault_id, item_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let mut tx = state.pool.begin().await?;
+    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    let st = item_state(&mut tx, vpk, &item_id).await?;
+    let item = fetch_item(&mut tx, st.pk).await?;
+    tx.commit().await?;
+    Ok(with_etag(item.version, StatusCode::OK, item))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateItem {
+    pub encrypted_payload: String,
+    /// 更新前の中身を `serk_core::encrypt_item_revision`（版番号は `If-Match` の値）で
+    /// 暗号化したもの。
+    pub encrypted_revision: String,
+}
+
+pub async fn update(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((vault_id, item_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<UpdateItem>,
+) -> ApiResult<Response> {
+    let expected = if_match(&headers)?;
+    validate_item_envelope(&req.encrypted_payload)?;
+    validate_item_envelope(&req.encrypted_revision)?;
+
+    let mut tx = db::begin_write(&state.pool).await?;
+    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    let st = item_state(&mut tx, vpk, &item_id).await?;
+    check_version(&st, expected)?;
+    if st.deleted_at.is_some() {
+        return Err(ApiError::Conflict("item_deleted"));
+    }
+    let now = now_ms();
+
+    // 更新前の中身を履歴に残す（revision_number は更新前の version）。
+    sqlx::query(
+        "INSERT INTO item_revisions (item_pk, revision_number, encrypted_payload, created_at)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(st.pk)
+    .bind(st.version)
+    .bind(&req.encrypted_revision)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM item_revisions WHERE item_pk = ? AND pk NOT IN (
+             SELECT pk FROM item_revisions WHERE item_pk = ?
+             ORDER BY revision_number DESC LIMIT ?)",
+    )
+    .bind(st.pk)
+    .bind(st.pk)
+    .bind(i64::from(state.settings.item_revision_limit))
+    .execute(&mut *tx)
+    .await?;
+
+    let seq = touch(&mut tx, user.user_id, vpk).await?;
+    sqlx::query(
+        "UPDATE items SET encrypted_payload = ?, payload_bytes = ?, version = ?, updated_at = ?
+         WHERE pk = ?",
+    )
+    .bind(&req.encrypted_payload)
+    .bind(byte_len(&req.encrypted_payload))
+    .bind(seq)
+    .bind(now)
+    .bind(st.pk)
+    .execute(&mut *tx)
+    .await?;
+    let item = fetch_item(&mut tx, st.pk).await?;
+    tx.commit().await?;
+    Ok(with_etag(item.version, StatusCode::OK, item))
+}
+
+#[derive(Deserialize)]
+pub struct DeleteQuery {
+    #[serde(default)]
+    pub purge: bool,
+}
+
+/// 既定はソフトデリート（ゴミ箱へ）。`?purge=true` なら履歴ごと完全に削除する。
+pub async fn delete(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((vault_id, item_id)): Path<(String, String)>,
+    Query(q): Query<DeleteQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let expected = if_match(&headers)?;
+    let mut tx = db::begin_write(&state.pool).await?;
+    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    let st = item_state(&mut tx, vpk, &item_id).await?;
+    check_version(&st, expected)?;
+    let seq = touch(&mut tx, user.user_id, vpk).await?;
+    let now = now_ms();
+
+    if q.purge {
+        purge_item(&mut tx, user.user_id, &vault_id, &item_id, st.pk, seq).await?;
+        tx.commit().await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
+    if st.deleted_at.is_some() {
+        return Err(ApiError::Conflict("item_deleted"));
+    }
+    sqlx::query("UPDATE items SET deleted_at = ?, version = ?, updated_at = ? WHERE pk = ?")
+        .bind(now)
+        .bind(seq)
+        .bind(now)
+        .bind(st.pk)
+        .execute(&mut *tx)
+        .await?;
+    let item = fetch_item(&mut tx, st.pk).await?;
+    tx.commit().await?;
+    Ok(with_etag(item.version, StatusCode::OK, item))
+}
+
+/// ゴミ箱のアイテムを元に戻す。
+pub async fn restore(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((vault_id, item_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let expected = if_match(&headers)?;
+    let mut tx = db::begin_write(&state.pool).await?;
+    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    let st = item_state(&mut tx, vpk, &item_id).await?;
+    check_version(&st, expected)?;
+    if st.deleted_at.is_none() {
+        return Err(ApiError::Conflict("item_not_deleted"));
+    }
+    let seq = touch(&mut tx, user.user_id, vpk).await?;
+    sqlx::query("UPDATE items SET deleted_at = NULL, version = ?, updated_at = ? WHERE pk = ?")
+        .bind(seq)
+        .bind(now_ms())
+        .bind(st.pk)
+        .execute(&mut *tx)
+        .await?;
+    let item = fetch_item(&mut tx, st.pk).await?;
+    tx.commit().await?;
+    Ok(with_etag(item.version, StatusCode::OK, item))
+}
+
+/// アイテムを履歴ごと削除し、差分同期用の削除記録を残す。
+async fn purge_item(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    vault_id: &str,
+    item_id: &str,
+    item_pk: i64,
+    seq: i64,
+) -> ApiResult<()> {
+    sqlx::query("DELETE FROM items WHERE pk = ?")
+        .bind(item_pk)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO tombstones (user_id, vault_id, item_id, change_seq, deleted_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(vault_id)
+    .bind(item_id)
+    .bind(seq)
+    .bind(now_ms())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct ExpiredItem {
+    pk: i64,
+    id: String,
+    vault_pk: i64,
+    vault_id: String,
+    user_id: i64,
+}
+
+/// ゴミ箱に入れてから `retention` を過ぎたアイテムを完全削除する（ADR 0008）。
+///
+/// 明示的な完全削除と同じく、差分同期用の削除記録を残す。消した件数を返す。
+pub async fn purge_expired_trash(
+    pool: &sqlx::SqlitePool,
+    retention: std::time::Duration,
+) -> ApiResult<u64> {
+    let cutoff = now_ms().saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
+    let mut tx = db::begin_write(pool).await?;
+    let expired: Vec<ExpiredItem> = sqlx::query_as(
+        "SELECT i.pk, i.id, i.vault_pk, v.id AS vault_id, v.user_id
+         FROM items i JOIN vaults v ON v.pk = i.vault_pk
+         WHERE i.deleted_at IS NOT NULL AND i.deleted_at <= ?
+         ORDER BY i.deleted_at",
+    )
+    .bind(cutoff)
+    .fetch_all(&mut *tx)
+    .await?;
+    for item in &expired {
+        let seq = touch(&mut tx, item.user_id, item.vault_pk).await?;
+        purge_item(
+            &mut tx,
+            item.user_id,
+            &item.vault_id,
+            &item.id,
+            item.pk,
+            seq,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(expired.len() as u64)
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct Revision {
+    /// このスナップショットが現行だったときの `version`。
+    pub revision_number: i64,
+    pub encrypted_payload: String,
+    /// 上書きされて履歴になった時刻。
+    pub created_at: i64,
+}
+
+/// 暗号化された履歴の一覧（新しい順）。
+pub async fn revisions(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((vault_id, item_id)): Path<(String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let mut tx = state.pool.begin().await?;
+    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    let st = item_state(&mut tx, vpk, &item_id).await?;
+    let revisions: Vec<Revision> = sqlx::query_as(
+        "SELECT revision_number, encrypted_payload, created_at FROM item_revisions
+         WHERE item_pk = ? ORDER BY revision_number DESC",
+    )
+    .bind(st.pk)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({ "revisions": revisions })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一覧の境目のクエリも、索引だけを番号順に読む。
+    #[tokio::test]
+    async fn list_boundary_query_reads_only_the_covering_index() {
+        let pool = crate::db::connect_in_memory().await.unwrap();
+        for filter in ["", " AND deleted_at IS NULL"] {
+            let sql = list_boundary_query(filter);
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .bind(ROW_OVERHEAD)
+                    .bind(1)
+                    .bind(0)
+                    .bind(10)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
+            assert!(
+                detail
+                    .iter()
+                    .any(|d| d.contains("USING COVERING INDEX items_vault_version")),
+                "{detail:?}"
+            );
+            assert!(
+                !detail.iter().any(|d| d.contains("TEMP B-TREE")),
+                "{detail:?}"
+            );
+        }
+    }
+}

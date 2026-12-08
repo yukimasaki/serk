@@ -1,0 +1,2199 @@
+//! 認証・Vault・アイテム・差分同期 API の統合テスト。
+//!
+//! クライアント側の処理（鍵導出・Vault Key のラップ・アイテムの暗号化）は `serk-core` で実際に行い、
+//! サーバが暗号文だけを預かって往復できることを確かめる。
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http_body_util::BodyExt as _;
+use serde_json::{Value, json};
+use serk_core::test_vectors::KDF_VECTOR;
+use serk_core::{
+    Envelope, ItemPayload, KdfParams, MasterKey, SecretKey, SymmetricKey, VaultMetadata,
+    decrypt_item, decrypt_item_revision, decrypt_vault_metadata, derive_keys, encrypt_item,
+    encrypt_item_revision, encrypt_vault_metadata, generate_vault_key, unwrap_vault_key,
+    wrap_vault_key,
+};
+use serk_server::config::Settings;
+use serk_server::{AppState, db, router};
+use sqlx::SqlitePool;
+use tower::ServiceExt as _;
+
+struct TestApp {
+    router: Router,
+    pool: SqlitePool,
+}
+
+async fn app_with(settings: Settings) -> TestApp {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(pool.clone(), settings).await.unwrap();
+    TestApp {
+        router: router(state),
+        pool,
+    }
+}
+
+async fn app() -> TestApp {
+    app_with(Settings::for_tests()).await
+}
+
+struct Res {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Value,
+    raw: String,
+}
+
+impl TestApp {
+    async fn call(
+        &self,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        if_match: Option<i64>,
+        body: Option<Value>,
+    ) -> Res {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        if let Some(v) = if_match {
+            req = req.header(header::IF_MATCH, format!("\"{v}\""));
+        }
+        let req = match body {
+            Some(b) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        };
+        self.send(req).await
+    }
+
+    async fn send(&self, req: Request<Body>) -> Res {
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let raw = String::from_utf8(bytes.to_vec()).unwrap();
+        let body = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        Res {
+            status,
+            headers,
+            body,
+            raw,
+        }
+    }
+}
+
+/// テスト用のクライアント（鍵はクライアントの中だけにある）。
+struct Client {
+    email: String,
+    secret_key: SecretKey,
+    kdf: KdfParams,
+    master_key: MasterKey,
+    auth_key_b64: String,
+}
+
+const PASSWORD: &[u8] = b"correct horse battery staple";
+
+fn new_client(email: &str) -> Client {
+    let mut salt = vec![0u8; 16];
+    getrandom::getrandom(&mut salt).unwrap();
+    let kdf = KdfParams {
+        salt,
+        ..KDF_VECTOR.params()
+    };
+    let secret_key = SecretKey::generate().unwrap();
+    let keys = derive_keys(PASSWORD, &secret_key, &kdf).unwrap();
+    Client {
+        email: email.to_owned(),
+        secret_key,
+        kdf,
+        auth_key_b64: URL_SAFE_NO_PAD.encode(keys.auth_key.as_bytes()),
+        master_key: keys.master_key,
+    }
+}
+
+fn register_body(c: &Client) -> Value {
+    json!({
+        "email": c.email,
+        "kdf": {
+            "memory_kib": c.kdf.memory_kib,
+            "iterations": c.kdf.iterations,
+            "parallelism": c.kdf.parallelism,
+            "salt": URL_SAFE_NO_PAD.encode(&c.kdf.salt),
+        },
+        "auth_key": c.auth_key_b64,
+    })
+}
+
+async fn register(app: &TestApp, c: &Client) {
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_body(c)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+}
+
+async fn login(app: &TestApp, c: &Client) -> Value {
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({ "email": c.email, "auth_key": c.auth_key_b64, "device_name": "test" })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body
+}
+
+/// 登録してログインし、アクセストークンを返す。
+async fn signup(app: &TestApp, email: &str) -> (Client, String) {
+    let c = new_client(email);
+    register(app, &c).await;
+    let tokens = login(app, &c).await;
+    (c, tokens["access_token"].as_str().unwrap().to_owned())
+}
+
+/// Vault Key を作ってラップし、Vault を作る。
+async fn create_vault(app: &TestApp, c: &Client, token: &str, vault_id: &str) -> SymmetricKey {
+    let vk = generate_vault_key().unwrap();
+    let wrapped = wrap_vault_key(&c.master_key, vault_id, &vk).unwrap();
+    let meta = encrypt_vault_metadata(
+        &vk,
+        vault_id,
+        &VaultMetadata {
+            name: format!("{vault_id} name"),
+            description: String::new(),
+        },
+    )
+    .unwrap();
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults",
+            Some(token),
+            None,
+            Some(json!({
+                "id": vault_id,
+                "encrypted_metadata": meta.to_string(),
+                "wrapped_key": wrapped.to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    assert_eq!(
+        res.headers[header::ETAG],
+        format!("\"{}\"", res.body["version"]).as_str()
+    );
+    vk
+}
+
+/// アイテムの現在の版（ETag）。
+async fn item_version(app: &TestApp, token: &str, vault_id: &str, item_id: &str) -> i64 {
+    let res = app
+        .call(
+            Method::GET,
+            &format!("/api/v1/vaults/{vault_id}/items/{item_id}"),
+            Some(token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body["version"].as_i64().unwrap()
+}
+
+/// Vault の現在の状態。
+async fn vault_info(app: &TestApp, token: &str, vault_id: &str) -> Value {
+    let res = app
+        .call(
+            Method::GET,
+            &format!("/api/v1/vaults/{vault_id}"),
+            Some(token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body
+}
+
+fn payload(title: &str, secret: &str) -> ItemPayload {
+    let mut item = ItemPayload::new("api_credential", title);
+    item.sections.push(serk_core::Section {
+        name: String::new(),
+        fields: vec![serk_core::Field {
+            name: "TOKEN".into(),
+            value: secret.into(),
+            field_type: serk_core::FieldType::Hidden,
+            protected: false,
+        }],
+    });
+    item
+}
+
+async fn create_item(
+    app: &TestApp,
+    token: &str,
+    vk: &SymmetricKey,
+    vault_id: &str,
+    item_id: &str,
+    secret: &str,
+) -> Res {
+    let env = encrypt_item(vk, vault_id, item_id, &payload("t", secret)).unwrap();
+    let generation = vault_info(app, token, vault_id).await["generation"].clone();
+    app.call(
+        Method::POST,
+        &format!("/api/v1/vaults/{vault_id}/items"),
+        Some(token),
+        None,
+        Some(json!({
+            "id": item_id,
+            "encrypted_payload": env.to_string(),
+            "vault_generation": generation,
+        })),
+    )
+    .await
+}
+
+/// Vault を削除する（`If-Match` に `version`、`?sync_cursor=` に `sync_cursor`）。
+async fn delete_vault(
+    app: &TestApp,
+    token: &str,
+    vault_id: &str,
+    version: Option<i64>,
+    sync_cursor: Option<i64>,
+) -> Res {
+    let uri = match sync_cursor {
+        Some(c) => format!("/api/v1/vaults/{vault_id}?sync_cursor={c}"),
+        None => format!("/api/v1/vaults/{vault_id}"),
+    };
+    app.call(Method::DELETE, &uri, Some(token), version, None)
+        .await
+}
+
+async fn put_item(
+    app: &TestApp,
+    token: &str,
+    vk: &SymmetricKey,
+    vault_id: &str,
+    item_id: &str,
+    if_match: Option<i64>,
+    secret: &str,
+) -> Res {
+    // クライアントの手順：いまの中身を履歴用（版番号は If-Match の値）に暗号化し直して一緒に送る。
+    let uri = format!("/api/v1/vaults/{vault_id}/items/{item_id}");
+    let current = app.call(Method::GET, &uri, Some(token), None, None).await;
+    let previous = current.body["encrypted_payload"]
+        .as_str()
+        .and_then(|e| e.parse::<Envelope>().ok())
+        .and_then(|e| decrypt_item(vk, vault_id, item_id, &e).ok())
+        .unwrap_or_else(|| payload("t", "unknown"));
+    let revision_number = if_match.or(current.body["version"].as_i64()).unwrap_or(1);
+    let revision = encrypt_item_revision(
+        vk,
+        vault_id,
+        item_id,
+        u64::try_from(revision_number).unwrap(),
+        &previous,
+    )
+    .unwrap();
+    let env = encrypt_item(vk, vault_id, item_id, &payload("t", secret)).unwrap();
+    app.call(
+        Method::PUT,
+        &uri,
+        Some(token),
+        if_match,
+        Some(json!({
+            "encrypted_payload": env.to_string(),
+            "encrypted_revision": revision.to_string(),
+        })),
+    )
+    .await
+}
+
+fn secret_of(vk: &SymmetricKey, vault_id: &str, item_id: &str, envelope: &Value) -> String {
+    let env: Envelope = envelope.as_str().unwrap().parse().unwrap();
+    let item = decrypt_item(vk, vault_id, item_id, &env).unwrap();
+    item.field("", "TOKEN").unwrap().value.clone()
+}
+
+// ---------------------------------------------------------------------------
+// 認証
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn register_login_and_logout() {
+    let app = app().await;
+    let c = new_client("Alice@Example.com");
+    register(&app, &c).await;
+
+    // 同じメールアドレス（大文字小文字違い）は 409。
+    let mut dup = register_body(&c);
+    dup["email"] = json!("alice@example.com");
+    let res = app
+        .call(Method::POST, "/api/v1/auth/register", None, None, Some(dup))
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+
+    // ログイン前に KDF パラメータとソルトを受け取り、同じ鍵を導出できる。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/kdf-params",
+            None,
+            None,
+            Some(json!({ "email": "alice@example.com" })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    let salt = URL_SAFE_NO_PAD
+        .decode(res.body["salt"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(salt, c.kdf.salt);
+    let params = KdfParams {
+        memory_kib: u32::try_from(res.body["memory_kib"].as_u64().unwrap()).unwrap(),
+        iterations: u32::try_from(res.body["iterations"].as_u64().unwrap()).unwrap(),
+        parallelism: u32::try_from(res.body["parallelism"].as_u64().unwrap()).unwrap(),
+        salt,
+    };
+    let keys = derive_keys(PASSWORD, &c.secret_key, &params).unwrap();
+    assert_eq!(
+        URL_SAFE_NO_PAD.encode(keys.auth_key.as_bytes()),
+        c.auth_key_b64
+    );
+
+    // 違う Auth Key は 401。
+    let wrong = derive_keys(b"wrong password", &c.secret_key, &c.kdf).unwrap();
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({
+                "email": c.email,
+                "auth_key": URL_SAFE_NO_PAD.encode(wrong.auth_key.as_bytes()),
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+
+    let tokens = login(&app, &c).await;
+    let access = tokens["access_token"].as_str().unwrap();
+    assert!(access.starts_with("serk_at_"));
+    assert!(
+        tokens["refresh_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("serk_rt_")
+    );
+
+    let res = app
+        .call(Method::GET, "/api/v1/vaults", Some(access), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/logout",
+            Some(access),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let res = app
+        .call(Method::GET, "/api/v1/vaults", Some(access), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn server_stores_only_verifier_and_token_hashes() {
+    let app = app().await;
+    let c = new_client("bob@example.com");
+    register(&app, &c).await;
+    let tokens = login(&app, &c).await;
+
+    let auth_key = URL_SAFE_NO_PAD.decode(&c.auth_key_b64).unwrap();
+    let (verifier, verifier_salt): (Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT verifier, verifier_salt FROM users WHERE email = ?")
+            .bind("bob@example.com")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(verifier.len(), 32);
+    assert_ne!(verifier, auth_key);
+    assert_eq!(verifier_salt.len(), 16);
+
+    // DB のどこにも Auth Key・Master Key・トークンの生値が無い。
+    let dump: Vec<(Vec<u8>,)> = sqlx::query_as(
+        "SELECT CAST(email AS BLOB) || kdf_salt || verifier || verifier_salt FROM users
+         UNION ALL
+         SELECT access_token_hash || refresh_token_hash || CAST(id AS BLOB) FROM sessions",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    let all: Vec<u8> = dump.into_iter().flat_map(|(b,)| b).collect();
+    let contains = |needle: &[u8]| all.windows(needle.len()).any(|w| w == needle);
+    assert!(!contains(&auth_key));
+    assert!(!contains(c.master_key.as_bytes()));
+    for t in ["access_token", "refresh_token"] {
+        assert!(!contains(tokens[t].as_str().unwrap().as_bytes()), "{t}");
+    }
+}
+
+#[tokio::test]
+async fn kdf_params_do_not_reveal_unknown_accounts() {
+    let app = app().await;
+    register(&app, &new_client("real@example.com")).await;
+
+    let ask = |email: &'static str| {
+        let app = &app;
+        async move {
+            app.call(
+                Method::POST,
+                "/api/v1/auth/kdf-params",
+                None,
+                None,
+                Some(json!({ "email": email })),
+            )
+            .await
+        }
+    };
+    let real = ask("real@example.com").await;
+    let ghost1 = ask("ghost@example.com").await;
+    let ghost2 = ask("Ghost@Example.com").await;
+    let other = ask("other@example.com").await;
+    assert_eq!(real.status, StatusCode::OK);
+    assert_eq!(ghost1.status, StatusCode::OK);
+    // 同じメールアドレスには同じダミーを返し、形も実在アカウントと同じ。
+    assert_eq!(ghost1.body, ghost2.body);
+    assert_ne!(ghost1.body["salt"], other.body["salt"]);
+    let keys = |v: &Value| {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    assert_eq!(keys(&real.body), keys(&ghost1.body));
+    // コストもソルトの長さも、実在アカウントと同じ。
+    for k in ["memory_kib", "iterations", "parallelism"] {
+        assert_eq!(real.body[k], ghost1.body[k], "{k}");
+    }
+    let salt_len = |v: &Value| {
+        URL_SAFE_NO_PAD
+            .decode(v["salt"].as_str().unwrap())
+            .unwrap()
+            .len()
+    };
+    assert_eq!(salt_len(&real.body), salt_len(&ghost1.body));
+    assert_eq!(salt_len(&ghost1.body), 16);
+
+    // 既定と違うコストやソルトの長さでは登録できない（応答の値で見分けられないように）。
+    let c = new_client("custom@example.com");
+    let mut costly = register_body(&c);
+    costly["kdf"]["iterations"] = json!(c.kdf.iterations + 1);
+    let mut long_salt = register_body(&c);
+    long_salt["kdf"]["salt"] = json!(URL_SAFE_NO_PAD.encode([7u8; 32]));
+    for body in [costly, long_salt] {
+        let res = app
+            .call(
+                Method::POST,
+                "/api/v1/auth/register",
+                None,
+                None,
+                Some(body),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+        assert_eq!(res.body["error"], "invalid_kdf_params");
+    }
+
+    // 存在しないアカウントへのログインも、同じ 401 を返す。
+    let c = new_client("ghost@example.com");
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({ "email": c.email, "auth_key": c.auth_key_b64 })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(res.body, json!({ "error": "unauthorized" }));
+}
+
+#[tokio::test]
+async fn refresh_rotates_tokens_and_detects_reuse() {
+    let app = app().await;
+    let c = new_client("carol@example.com");
+    register(&app, &c).await;
+    let first = login(&app, &c).await;
+
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/refresh",
+            None,
+            None,
+            Some(json!({ "refresh_token": first["refresh_token"] })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    let second = res.body;
+    assert_ne!(second["access_token"], first["access_token"]);
+    assert_ne!(second["refresh_token"], first["refresh_token"]);
+    assert_eq!(second["session_id"], first["session_id"]);
+
+    // 古いアクセストークンはもう使えず、新しいほうは使える。
+    let old = first["access_token"].as_str().unwrap();
+    let new = second["access_token"].as_str().unwrap();
+    let res = app
+        .call(Method::GET, "/api/v1/vaults", Some(old), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    let res = app
+        .call(Method::GET, "/api/v1/vaults", Some(new), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    // 使用済みのリフレッシュトークンを再提示すると、盗用とみなしてセッションごと失効する。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/refresh",
+            None,
+            None,
+            Some(json!({ "refresh_token": first["refresh_token"] })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    let res = app
+        .call(Method::GET, "/api/v1/vaults", Some(new), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/refresh",
+            None,
+            None,
+            Some(json!({ "refresh_token": second["refresh_token"] })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sessions_can_be_listed_and_revoked_per_device() {
+    let app = app().await;
+    let c = new_client("dave@example.com");
+    register(&app, &c).await;
+    let laptop = login(&app, &c).await;
+    let phone = login(&app, &c).await;
+    let laptop_token = laptop["access_token"].as_str().unwrap();
+    let phone_token = phone["access_token"].as_str().unwrap();
+
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/auth/sessions",
+            Some(laptop_token),
+            None,
+            None,
+        )
+        .await;
+    let sessions = res.body["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions.iter().filter(|s| s["current"] == true).count(), 1);
+
+    // 端末を指定して失効させると、その端末だけが使えなくなる。
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!(
+                "/api/v1/auth/sessions/{}",
+                phone["session_id"].as_str().unwrap()
+            ),
+            Some(laptop_token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let res = app
+        .call(Method::GET, "/api/v1/vaults", Some(phone_token), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults",
+            Some(laptop_token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn login_is_rate_limited_per_email() {
+    let app = app_with(Settings {
+        login_max_failures: 3,
+        ..Settings::for_tests()
+    })
+    .await;
+    let c = new_client("erin@example.com");
+    register(&app, &c).await;
+    let wrong = new_client("erin@example.com");
+
+    for email in ["erin@example.com", "nobody@example.com"] {
+        for _ in 0..3 {
+            let res = app
+                .call(
+                    Method::POST,
+                    "/api/v1/auth/login",
+                    None,
+                    None,
+                    Some(json!({ "email": email, "auth_key": wrong.auth_key_b64 })),
+                )
+                .await;
+            assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+        }
+        let key = if email == c.email {
+            &c.auth_key_b64
+        } else {
+            &wrong.auth_key_b64
+        };
+        // ロック中は、正しい Auth Key でも 429。存在しないアカウントも同じ扱い。
+        let res = app
+            .call(
+                Method::POST,
+                "/api/v1/auth/login",
+                None,
+                None,
+                Some(json!({ "email": email, "auth_key": key })),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{email}");
+        assert!(res.headers.contains_key(header::RETRY_AFTER));
+    }
+}
+
+#[tokio::test]
+async fn endpoints_require_authentication() {
+    let app = app().await;
+    for (method, uri) in [
+        (Method::GET, "/api/v1/vaults"),
+        (Method::POST, "/api/v1/vaults"),
+        (Method::GET, "/api/v1/vaults/v1"),
+        (Method::GET, "/api/v1/vaults/v1/items"),
+        (Method::GET, "/api/v1/vaults/v1/items/i1/revisions"),
+        (Method::GET, "/api/v1/sync"),
+        (Method::POST, "/api/v1/auth/logout"),
+        (Method::GET, "/api/v1/auth/sessions"),
+    ] {
+        let res = app.call(method.clone(), uri, None, None, None).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        let res = app
+            .call(method.clone(), uri, Some("serk_at_bogus"), None, None)
+            .await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn rejects_malformed_input_without_echoing_it() {
+    let app = app().await;
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(json!({ "email": "x@example.com", "auth_key": "hunter2-secret" })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert!(!res.raw.contains("hunter2"));
+
+    let (_, token) = signup(&app, "frank@example.com").await;
+    // 暗号エンベロープでない値（平文の誤送信）は保存しない。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults",
+            Some(&token),
+            None,
+            Some(json!({
+                "id": "v1",
+                "encrypted_metadata": "API_TOKEN=hunter2",
+                "wrapped_key": "hunter2",
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_eq!(res.body["error"], "invalid_envelope");
+    assert!(!res.raw.contains("hunter2"));
+
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults",
+            Some(&token),
+            None,
+            Some(json!({ "id": "../x", "encrypted_metadata": "", "wrapped_key": "" })),
+        )
+        .await;
+    assert_eq!(res.body["error"], "invalid_id");
+}
+
+async fn refresh_with(app: &TestApp, refresh_token: &Value) -> Res {
+    app.call(
+        Method::POST,
+        "/api/v1/auth/refresh",
+        None,
+        None,
+        Some(json!({ "refresh_token": refresh_token })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn reuse_of_older_rotated_refresh_token_revokes_session() {
+    let app = app().await;
+    let c = new_client("olivia@example.com");
+    register(&app, &c).await;
+    let t1 = login(&app, &c).await;
+    let t2 = refresh_with(&app, &t1["refresh_token"]).await.body;
+    let t3 = refresh_with(&app, &t2["refresh_token"]).await.body;
+    let t4 = refresh_with(&app, &t3["refresh_token"]).await.body;
+    let current = t4["access_token"].as_str().unwrap();
+    let res = app
+        .call(Method::GET, "/api/v1/vaults", Some(current), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    // 3 世代前の使用済みトークンでも、再提示されたらセッションごと失効する。
+    let res = refresh_with(&app, &t1["refresh_token"]).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    let res = app
+        .call(Method::GET, "/api/v1/vaults", Some(current), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    let res = refresh_with(&app, &t4["refresh_token"]).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn key_verification_concurrency_is_capped() {
+    // 上限 0：計算を始める前に 503 で断る（登録もログインも）。
+    let app = app_with(Settings {
+        max_concurrent_kdf: 0,
+        ..Settings::for_tests()
+    })
+    .await;
+    let c = new_client("pat@example.com");
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_body(&c)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.body["error"], "busy");
+    assert!(res.headers.contains_key(header::RETRY_AFTER));
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({ "email": c.email, "auth_key": c.auth_key_b64 })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 上限 1 で同時に 8 本送る。どれが先に枠を取るかは決まらないが、少なくとも 1 本は通り、
+    // 通らなかったものは計算をせずに 503 で返る。
+    let app = app_with(Settings {
+        max_concurrent_kdf: 1,
+        ..Settings::for_tests()
+    })
+    .await;
+    let c = new_client("quinn@example.com");
+    register(&app, &c).await;
+    let body = json!({ "email": c.email, "auth_key": c.auth_key_b64 });
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let router = app.router.clone();
+        let body = body.clone();
+        tasks.push(tokio::spawn(async move {
+            let req = Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            router.oneshot(req).await.unwrap().status()
+        }));
+    }
+    let mut statuses = Vec::new();
+    for t in tasks {
+        statuses.push(t.await.unwrap());
+    }
+    assert!(statuses.contains(&StatusCode::OK), "{statuses:?}");
+    assert!(
+        statuses
+            .iter()
+            .all(|s| *s == StatusCode::OK || *s == StatusCode::SERVICE_UNAVAILABLE),
+        "{statuses:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Vault とアイテム
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn encrypted_round_trip_through_server() {
+    let app = app().await;
+    let (c, token) = signup(&app, "grace@example.com").await;
+    create_vault(&app, &c, &token, "vault-a").await;
+
+    // 別の端末を想定し、サーバから受け取ったラップ済み鍵だけで Vault Key を取り出す。
+    let body = vault_info(&app, &token, "vault-a").await;
+    let wrapped: Envelope = body["wrapped_key"].as_str().unwrap().parse().unwrap();
+    let vk = unwrap_vault_key(&c.master_key, "vault-a", &wrapped).unwrap();
+    let meta: Envelope = body["encrypted_metadata"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        decrypt_vault_metadata(&vk, "vault-a", &meta).unwrap().name,
+        "vault-a name"
+    );
+
+    let res = create_item(&app, &token, &vk, "vault-a", "item-1", "s3cr3t").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let version = res.body["version"].as_i64().unwrap();
+
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/vault-a/items/item-1",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.headers[header::ETAG], format!("\"{version}\"").as_str());
+    assert_eq!(
+        secret_of(&vk, "vault-a", "item-1", &res.body["encrypted_payload"]),
+        "s3cr3t"
+    );
+    assert!(!res.raw.contains("s3cr3t"));
+
+    // 同じ ID は 409。
+    let res = create_item(&app, &token, &vk, "vault-a", "item-1", "x").await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn updates_require_matching_if_match() {
+    let app = app().await;
+    let (c, token) = signup(&app, "heidi@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let v1 = create_item(&app, &token, &vk, "v", "i", "one").await.body["version"]
+        .as_i64()
+        .unwrap();
+
+    let res = put_item(&app, &token, &vk, "v", "i", None, "two").await;
+    assert_eq!(res.status, StatusCode::PRECONDITION_REQUIRED);
+
+    let res = put_item(&app, &token, &vk, "v", "i", Some(v1), "two").await;
+    assert_eq!(res.status, StatusCode::OK);
+    let v2 = res.body["version"].as_i64().unwrap();
+    assert!(v2 > v1);
+    assert_eq!(res.headers[header::ETAG], format!("\"{v2}\"").as_str());
+
+    // 別の端末が古い版のまま書こうとすると 409 で、現在の版を返す。
+    let res = put_item(&app, &token, &vk, "v", "i", Some(v1), "stale").await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "version_conflict");
+    assert_eq!(res.body["current_version"], v2);
+
+    // 履歴の暗号文が無い更新は受け付けない。
+    let env = encrypt_item(&vk, "v", "i", &payload("t", "x")).unwrap();
+    let res = app
+        .call(
+            Method::PUT,
+            "/api/v1/vaults/v/items/i",
+            Some(&token),
+            Some(v2),
+            Some(json!({ "encrypted_payload": env.to_string() })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    // 削除・復元・Vault の削除も If-Match が要る。
+    for (method, uri) in [
+        (Method::DELETE, "/api/v1/vaults/v/items/i"),
+        (Method::POST, "/api/v1/vaults/v/items/i/restore"),
+        (Method::DELETE, "/api/v1/vaults/v?sync_cursor=1"),
+    ] {
+        let res = app
+            .call(method.clone(), uri, Some(&token), None, None)
+            .await;
+        assert_eq!(
+            res.status,
+            StatusCode::PRECONDITION_REQUIRED,
+            "{method} {uri}"
+        );
+        let res = app
+            .call(method.clone(), uri, Some(&token), Some(999_999), None)
+            .await;
+        assert_eq!(res.status, StatusCode::CONFLICT, "{method} {uri}");
+    }
+
+    let vault = vault_info(&app, &token, "v").await;
+    let version = vault["version"].as_i64().unwrap();
+    let wrapped = wrap_vault_key(&c.master_key, "v", &vk).unwrap();
+    let patch = json!({ "wrapped_key": wrapped.to_string() });
+    let res = app
+        .call(
+            Method::PATCH,
+            "/api/v1/vaults/v",
+            Some(&token),
+            Some(version + 1000),
+            Some(patch.clone()),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    let res = app
+        .call(
+            Method::PATCH,
+            "/api/v1/vaults/v",
+            Some(&token),
+            Some(version),
+            Some(patch),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert!(res.body["version"].as_i64().unwrap() > version);
+}
+
+#[tokio::test]
+async fn recreated_item_and_vault_do_not_reuse_old_etags() {
+    let app = app().await;
+    let (c, token) = signup(&app, "mike@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let old = create_item(&app, &token, &vk, "v", "i", "old").await.body["version"]
+        .as_i64()
+        .unwrap();
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/v/items/i?purge=true",
+            Some(&token),
+            Some(old),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+
+    // 同じ ID で作り直しても、削除前の ETag は通らない。
+    let new = create_item(&app, &token, &vk, "v", "i", "new").await.body["version"]
+        .as_i64()
+        .unwrap();
+    assert_ne!(new, old);
+    let res = put_item(&app, &token, &vk, "v", "i", Some(old), "x").await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/v/items/i?purge=true",
+            Some(&token),
+            Some(old),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+
+    // Vault も同じ。
+    let before = vault_info(&app, &token, "v").await;
+    let res = delete_vault(
+        &app,
+        &token,
+        "v",
+        before["version"].as_i64(),
+        before["sync_cursor"].as_i64(),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    create_vault(&app, &c, &token, "v").await;
+    let after = vault_info(&app, &token, "v").await;
+    assert_ne!(after["version"], before["version"]);
+    assert_ne!(after["generation"], before["generation"]);
+    let res = app
+        .call(
+            Method::PATCH,
+            "/api/v1/vaults/v",
+            Some(&token),
+            before["version"].as_i64(),
+            Some(json!({ "wrapped_key": before["wrapped_key"] })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    let res = delete_vault(
+        &app,
+        &token,
+        "v",
+        before["version"].as_i64(),
+        before["sync_cursor"].as_i64(),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn item_create_rejects_stale_vault_generation() {
+    let app = app().await;
+    let (c, token) = signup(&app, "olga@example.com").await;
+    let old_vk = create_vault(&app, &c, &token, "v").await;
+    let old = vault_info(&app, &token, "v").await;
+
+    // 別の端末が Vault を消し、同じ ID・新しい Vault Key で作り直した。
+    let res = delete_vault(
+        &app,
+        &token,
+        "v",
+        old["version"].as_i64(),
+        old["sync_cursor"].as_i64(),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let new_vk = create_vault(&app, &c, &token, "v").await;
+    let new = vault_info(&app, &token, "v").await;
+
+    // 同期前の端末が古い鍵で暗号化したアイテムは 409 で断られ、保存されない。
+    let env = encrypt_item(&old_vk, "v", "i", &payload("t", "stale")).unwrap();
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/v/items",
+            Some(&token),
+            None,
+            Some(json!({
+                "id": "i",
+                "encrypted_payload": env.to_string(),
+                "vault_generation": old["generation"],
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "vault_generation_mismatch");
+    let list = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/v/items",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert!(ids(&list.body, "items").is_empty());
+
+    // 世代を書かない作成は受け付けない。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/v/items",
+            Some(&token),
+            None,
+            Some(json!({ "id": "i", "encrypted_payload": env.to_string() })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    // 同期して新しい鍵で暗号化し直せば作れる。
+    let res = create_item(&app, &token, &new_vk, "v", "i", "fresh").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    assert_eq!(
+        new["generation"],
+        vault_info(&app, &token, "v").await["generation"]
+    );
+}
+
+#[tokio::test]
+async fn vault_delete_detects_unseen_item_changes() {
+    let app = app().await;
+    let (c, token) = signup(&app, "nina@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let seen = vault_info(&app, &token, "v").await;
+    let cursor = seen["sync_cursor"].as_i64().unwrap();
+
+    // 別の端末がアイテムを足した。Vault 自身の版は変わらないが、sync_cursor は進む。
+    create_item(&app, &token, &vk, "v", "new-item", "x").await;
+    let now = vault_info(&app, &token, "v").await;
+    assert_eq!(now["version"], seen["version"]);
+    assert!(now["sync_cursor"].as_i64().unwrap() > cursor);
+
+    // 古い状態を見たまま削除しようとしても 409。現在の値を両方返す。
+    let res = delete_vault(&app, &token, "v", seen["version"].as_i64(), Some(cursor)).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["current_version"], now["version"]);
+    assert_eq!(res.body["current_sync_cursor"], now["sync_cursor"]);
+    assert!(item_version(&app, &token, "v", "new-item").await > 0);
+
+    // sync_cursor を書かない削除は受け付けない。
+    let res = delete_vault(&app, &token, "v", now["version"].as_i64(), None).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    // 取得し直した Vault の ETag と sync_cursor をそのまま渡せば、アイテムを変えたあとでも消せる。
+    let res = app
+        .call(Method::GET, "/api/v1/vaults/v", Some(&token), None, None)
+        .await;
+    let etag = res.headers[header::ETAG]
+        .to_str()
+        .unwrap()
+        .trim_matches('"');
+    assert_ne!(res.body["version"], res.body["sync_cursor"]);
+    let res = delete_vault(
+        &app,
+        &token,
+        "v",
+        Some(etag.parse().unwrap()),
+        res.body["sync_cursor"].as_i64(),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn keeps_latest_twenty_revisions() {
+    let app = app().await;
+    let (c, token) = signup(&app, "ivan@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let mut version = create_item(&app, &token, &vk, "v", "i", "secret-1")
+        .await
+        .body["version"]
+        .as_i64()
+        .unwrap();
+    // 版ごとの中身を覚えておく（version → secret）。
+    let mut history = vec![(version, "secret-1".to_owned())];
+    for n in 2..=26 {
+        let secret = format!("secret-{n}");
+        let res = put_item(&app, &token, &vk, "v", "i", Some(version), &secret).await;
+        assert_eq!(res.status, StatusCode::OK);
+        version = res.body["version"].as_i64().unwrap();
+        history.push((version, secret));
+    }
+
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/v/items/i/revisions",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    let revs = res.body["revisions"].as_array().unwrap();
+    assert_eq!(revs.len(), 20);
+    // 新しい順。現行（26 番目）を除いた直近 20 世代（25 番目〜6 番目）。
+    let expected: Vec<&(i64, String)> = history[5..25].iter().rev().collect();
+    for (rev, (number, secret)) in revs.iter().zip(expected) {
+        assert_eq!(rev["revision_number"], *number);
+        let env: Envelope = rev["encrypted_payload"].as_str().unwrap().parse().unwrap();
+        let n = u64::try_from(*number).unwrap();
+        let item = decrypt_item_revision(&vk, "v", "i", n, &env).unwrap();
+        assert_eq!(&item.field("", "TOKEN").unwrap().value, secret);
+        // 別の世代の番号では復号できない（サーバによる世代の差し替えを検知できる）。
+        assert!(decrypt_item_revision(&vk, "v", "i", n + 1, &env).is_err());
+        assert!(decrypt_item(&vk, "v", "i", &env).is_err());
+    }
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item_revisions")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 20);
+}
+
+#[tokio::test]
+async fn revision_limit_is_configurable() {
+    let app = app_with(Settings {
+        item_revision_limit: 3,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (c, token) = signup(&app, "judy@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let mut version = create_item(&app, &token, &vk, "v", "i", "s1").await.body["version"]
+        .as_i64()
+        .unwrap();
+    let mut versions = vec![version];
+    for _ in 2..=6 {
+        version = put_item(&app, &token, &vk, "v", "i", Some(version), "s")
+            .await
+            .body["version"]
+            .as_i64()
+            .unwrap();
+        versions.push(version);
+    }
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/v/items/i/revisions",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    let numbers: Vec<i64> = res.body["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["revision_number"].as_i64().unwrap())
+        .collect();
+    assert_eq!(numbers, vec![versions[4], versions[3], versions[2]]);
+}
+
+#[tokio::test]
+async fn trash_restore_and_purge() {
+    let app = app().await;
+    let (c, token) = signup(&app, "ken@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let v1 = create_item(&app, &token, &vk, "v", "i", "one").await.body["version"]
+        .as_i64()
+        .unwrap();
+    let v2 = put_item(&app, &token, &vk, "v", "i", Some(v1), "two")
+        .await
+        .body["version"]
+        .as_i64()
+        .unwrap();
+
+    // ソフトデリート：一覧から消え、ゴミ箱（include_deleted）には残る。
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/v/items/i",
+            Some(&token),
+            Some(v2),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert!(res.body["deleted_at"].is_i64());
+    let v3 = res.body["version"].as_i64().unwrap();
+    assert!(v3 > v2);
+
+    let list = |q: &'static str| {
+        let app = &app;
+        let token = token.clone();
+        async move {
+            app.call(
+                Method::GET,
+                &format!("/api/v1/vaults/v/items{q}"),
+                Some(&token),
+                None,
+                None,
+            )
+            .await
+            .body["items"]
+                .as_array()
+                .unwrap()
+                .len()
+        }
+    };
+    assert_eq!(list("").await, 0);
+    assert_eq!(list("?include_deleted=true").await, 1);
+
+    // ゴミ箱のアイテムは更新できない。
+    let res = put_item(&app, &token, &vk, "v", "i", Some(v3), "x").await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "item_deleted");
+
+    // 復元すると中身も履歴もそのまま戻る。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/v/items/i/restore",
+            Some(&token),
+            Some(v3),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert!(res.body["deleted_at"].is_null());
+    assert_eq!(
+        secret_of(&vk, "v", "i", &res.body["encrypted_payload"]),
+        "two"
+    );
+    let v4 = res.body["version"].as_i64().unwrap();
+    assert_eq!(list("").await, 1);
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/v/items/i/restore",
+            Some(&token),
+            Some(v4),
+            None,
+        )
+        .await;
+    assert_eq!(res.body["error"], "item_not_deleted");
+
+    // 完全削除すると、アイテムも履歴も消える。
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/v/items/i?purge=true",
+            Some(&token),
+            Some(v4),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/v/items/i",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item_revisions")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn expired_trash_is_purged_and_synced() {
+    let app = app().await;
+    let (c, token) = signup(&app, "oscar@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let old = create_item(&app, &token, &vk, "v", "old", "x").await.body["version"]
+        .as_i64()
+        .unwrap();
+    let fresh = create_item(&app, &token, &vk, "v", "fresh", "y").await.body["version"]
+        .as_i64()
+        .unwrap();
+    create_item(&app, &token, &vk, "v", "live", "z").await;
+    for (id, v) in [("old", old), ("fresh", fresh)] {
+        let res = app
+            .call(
+                Method::DELETE,
+                &format!("/api/v1/vaults/v/items/{id}"),
+                Some(&token),
+                Some(v),
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK);
+    }
+    // old だけを 31 日前にゴミ箱へ入れたことにする。
+    let day = 24 * 60 * 60 * 1000_i64;
+    sqlx::query("UPDATE items SET deleted_at = deleted_at - ? WHERE id = 'old'")
+        .bind(31 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let cursor = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+
+    let purged = serk_server::api::items::purge_expired_trash(
+        &app.pool,
+        std::time::Duration::from_secs(30 * 24 * 60 * 60),
+    )
+    .await
+    .unwrap();
+    assert_eq!(purged, 1);
+
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/v/items?include_deleted=true",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    let mut left = ids(&res.body, "items");
+    left.sort();
+    assert_eq!(left, vec!["fresh", "live"]);
+    // 明示的な完全削除と同じく、差分同期に削除記録が出る。
+    let delta = sync(&app, &token, cursor).await;
+    let deleted = delta.body["deleted"].as_array().unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0]["item_id"], "old");
+    assert_eq!(ids(&delta.body, "vaults"), vec!["v"]);
+}
+
+// ---------------------------------------------------------------------------
+// 差分同期
+// ---------------------------------------------------------------------------
+
+async fn sync(app: &TestApp, token: &str, since: i64) -> Res {
+    app.call(
+        Method::GET,
+        &format!("/api/v1/sync?since={since}"),
+        Some(token),
+        None,
+        None,
+    )
+    .await
+}
+
+fn ids(v: &Value, key: &str) -> Vec<String> {
+    v[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn delta_sync_returns_only_changes_since_cursor() {
+    let app = app().await;
+    let (c, token) = signup(&app, "liz@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &vk, "v", "a", "a1").await;
+    create_item(&app, &token, &vk, "v", "b", "b1").await;
+    create_item(&app, &token, &vk, "v", "c", "c1").await;
+
+    // 初回は全部。
+    let full = sync(&app, &token, 0).await;
+    assert_eq!(full.status, StatusCode::OK);
+    assert_eq!(ids(&full.body, "vaults"), vec!["v"]);
+    assert_eq!(ids(&full.body, "items"), vec!["a", "b", "c"]);
+    let cursor = full.body["cursor"].as_i64().unwrap();
+    assert_eq!(full.body["vaults"][0]["sync_cursor"], cursor);
+
+    // 変化が無ければ空。
+    let none = sync(&app, &token, cursor).await;
+    assert_eq!(none.body["cursor"], cursor);
+    assert!(ids(&none.body, "items").is_empty());
+    assert!(ids(&none.body, "vaults").is_empty());
+
+    // 更新・ソフトデリート・完全削除が差分に出る。
+    let va = item_version(&app, &token, "v", "a").await;
+    let vb = item_version(&app, &token, "v", "b").await;
+    let vc = item_version(&app, &token, "v", "c").await;
+    put_item(&app, &token, &vk, "v", "a", Some(va), "a2").await;
+    app.call(
+        Method::DELETE,
+        "/api/v1/vaults/v/items/b",
+        Some(&token),
+        Some(vb),
+        None,
+    )
+    .await;
+    app.call(
+        Method::DELETE,
+        "/api/v1/vaults/v/items/c?purge=true",
+        Some(&token),
+        Some(vc),
+        None,
+    )
+    .await;
+    let delta = sync(&app, &token, cursor).await;
+    assert_eq!(ids(&delta.body, "items"), vec!["a", "b"]);
+    let items = delta.body["items"].as_array().unwrap();
+    assert_eq!(
+        secret_of(&vk, "v", "a", &items[0]["encrypted_payload"]),
+        "a2"
+    );
+    assert!(items[1]["deleted_at"].is_i64());
+    let deleted = delta.body["deleted"].as_array().unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0]["vault_id"], "v");
+    assert_eq!(deleted[0]["item_id"], "c");
+    let cursor2 = delta.body["cursor"].as_i64().unwrap();
+    assert!(cursor2 > cursor);
+
+    // アイテムだけが変わった Vault も、最新の sync_cursor 付きで差分に出る。
+    assert_eq!(ids(&delta.body, "vaults"), vec!["v"]);
+    assert_eq!(delta.body["vaults"][0]["sync_cursor"], cursor2);
+
+    // Vault を削除すると、Vault ごとの削除記録だけが残る。
+    let res = delete_vault(
+        &app,
+        &token,
+        "v",
+        delta.body["vaults"][0]["version"].as_i64(),
+        Some(cursor2),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let delta = sync(&app, &token, cursor2).await;
+    let deleted = delta.body["deleted"].as_array().unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0]["vault_id"], "v");
+    assert!(deleted[0]["item_id"].is_null());
+    let full = sync(&app, &token, 0).await;
+    assert!(ids(&full.body, "items").is_empty());
+
+    // サーバより先のカーソルは 410（全件を取り直す）。
+    let res = sync(&app, &token, 1_000_000).await;
+    assert_eq!(res.status, StatusCode::GONE);
+}
+
+// ---------------------------------------------------------------------------
+// 認可（IDOR 防止）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn users_cannot_touch_each_others_data() {
+    let app = app().await;
+    let (alice, a_token) = signup(&app, "alice@example.com").await;
+    let (mallory, m_token) = signup(&app, "mallory@example.com").await;
+    let vk = create_vault(&app, &alice, &a_token, "shared-id").await;
+    let v1 = create_item(&app, &a_token, &vk, "shared-id", "item", "alice-secret")
+        .await
+        .body["version"]
+        .as_i64()
+        .unwrap();
+    let v2 = put_item(
+        &app,
+        &a_token,
+        &vk,
+        "shared-id",
+        "item",
+        Some(v1),
+        "alice-2",
+    )
+    .await
+    .body["version"]
+        .as_i64()
+        .unwrap();
+    let vault = vault_info(&app, &a_token, "shared-id").await;
+    let vault_version = vault["version"].as_i64();
+    let vault_cursor = vault["sync_cursor"].as_i64();
+
+    let mallory_vk = generate_vault_key().unwrap();
+    let foreign = encrypt_item(&mallory_vk, "shared-id", "item", &payload("t", "evil")).unwrap();
+    let body = json!({
+        "encrypted_payload": foreign.to_string(),
+        "encrypted_revision": foreign.to_string(),
+    });
+    let delete_uri = format!(
+        "/api/v1/vaults/shared-id?sync_cursor={}",
+        vault_cursor.unwrap()
+    );
+    let cases: Vec<(Method, &str, Option<i64>, Option<Value>)> = vec![
+        (Method::GET, "/api/v1/vaults/shared-id", None, None),
+        (
+            Method::PATCH,
+            "/api/v1/vaults/shared-id",
+            vault_version,
+            Some(json!({ "wrapped_key": foreign.to_string() })),
+        ),
+        (Method::DELETE, &delete_uri, vault_version, None),
+        (Method::GET, "/api/v1/vaults/shared-id/items", None, None),
+        (
+            Method::POST,
+            "/api/v1/vaults/shared-id/items",
+            None,
+            Some(json!({
+                "id": "new",
+                "encrypted_payload": foreign.to_string(),
+                "vault_generation": vault["generation"],
+            })),
+        ),
+        (
+            Method::GET,
+            "/api/v1/vaults/shared-id/items/item",
+            None,
+            None,
+        ),
+        (
+            Method::PUT,
+            "/api/v1/vaults/shared-id/items/item",
+            Some(v2),
+            Some(body),
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/vaults/shared-id/items/item",
+            Some(v2),
+            None,
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/vaults/shared-id/items/item?purge=true",
+            Some(v2),
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/v1/vaults/shared-id/items/item/restore",
+            Some(v2),
+            None,
+        ),
+        (
+            Method::GET,
+            "/api/v1/vaults/shared-id/items/item/revisions",
+            None,
+            None,
+        ),
+    ];
+    for (method, uri, if_match, body) in cases {
+        let res = app
+            .call(method.clone(), uri, Some(&m_token), if_match, body)
+            .await;
+        // 存在を明かさないよう、他人の Vault / Item は 404。
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{method} {uri}");
+        assert!(!res.raw.contains("alice"), "{method} {uri}");
+    }
+
+    // 他人の Vault は一覧にも同期にも出ない。
+    let res = app
+        .call(Method::GET, "/api/v1/vaults", Some(&m_token), None, None)
+        .await;
+    assert!(ids(&res.body, "vaults").is_empty());
+    let res = sync(&app, &m_token, 0).await;
+    assert!(ids(&res.body, "vaults").is_empty());
+    assert!(ids(&res.body, "items").is_empty());
+    assert_eq!(res.body["cursor"], 0);
+
+    // 同じ ID の Vault を作っても、別物として扱われる。
+    create_vault(&app, &mallory, &m_token, "shared-id").await;
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/shared-id/items/item",
+            Some(&m_token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+
+    // 他人のセッションは失効させられない。
+    let a_sessions = app
+        .call(
+            Method::GET,
+            "/api/v1/auth/sessions",
+            Some(&a_token),
+            None,
+            None,
+        )
+        .await;
+    let a_session = a_sessions.body["sessions"][0]["id"].as_str().unwrap();
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/auth/sessions/{a_session}"),
+            Some(&m_token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+
+    // Alice のデータは何も変わっていない。
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/shared-id/items/item",
+            Some(&a_token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.body["version"], v2);
+    assert!(res.body["deleted_at"].is_null());
+    assert_eq!(
+        secret_of(&vk, "shared-id", "item", &res.body["encrypted_payload"]),
+        "alice-2"
+    );
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/shared-id/items",
+            Some(&a_token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(ids(&res.body, "items"), vec!["item"]);
+}
+
+#[tokio::test]
+async fn maintenance_removes_revoked_sessions() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(pool.clone(), Settings::for_tests())
+        .await
+        .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let c = new_client("rita@example.com");
+    register(&app, &c).await;
+    let t1 = login(&app, &c).await;
+    let t2 = refresh_with(&app, &t1["refresh_token"]).await.body;
+    let access = t2["access_token"].as_str().unwrap();
+    app.call(
+        Method::POST,
+        "/api/v1/auth/logout",
+        Some(access),
+        None,
+        None,
+    )
+    .await;
+
+    serk_server::run_maintenance(&state).await.unwrap();
+    let count = |table: &'static str| {
+        let pool = app.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(count("sessions").await, 0);
+    assert_eq!(count("used_refresh_tokens").await, 0);
+}
+
+#[tokio::test]
+async fn large_items_can_be_updated_with_history() {
+    let app = app().await;
+    let (c, token) = signup(&app, "pia@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+
+    // 暗号化後に約 1.2 MiB のアイテム。更新では暗号文を 2 つ（約 2.4 MiB）送る。
+    let big = "x".repeat(900 * 1024);
+    let res = create_item(&app, &token, &vk, "v", "big", &big).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let len = res.body["encrypted_payload"].as_str().unwrap().len();
+    assert!(len > 1024 * 1024, "{len}");
+    let v1 = res.body["version"].as_i64();
+    let res = put_item(&app, &token, &vk, "v", "big", v1, &big).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    // 暗号文 1 つの上限を超えるものは、作成も更新も 413。
+    let huge = "x".repeat(1200 * 1024);
+    let res = create_item(&app, &token, &vk, "v", "huge", &huge).await;
+    assert_eq!(res.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", res.raw);
+    let v2 = item_version(&app, &token, "v", "big").await;
+    let res = put_item(&app, &token, &vk, "v", "big", Some(v2), &huge).await;
+    assert_eq!(res.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", res.raw);
+}
+
+#[tokio::test]
+async fn auth_bodies_are_checked_without_echoing_input() {
+    let app = app().await;
+    let raw = |uri: &str, content_type: &str, body: String| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let secret = "c2VjcmV0LWF1dGgta2V5LXNob3VsZC1ub3QtbGVhaw";
+    for uri in [
+        "/api/v1/auth/register",
+        "/api/v1/auth/login",
+        "/api/v1/auth/refresh",
+    ] {
+        // 壊れた JSON は 400。入力の断片を応答に含めない。
+        let res = app
+            .send(raw(
+                uri,
+                "application/json",
+                format!("{{\"auth_key\": \"{secret}"),
+            ))
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert!(!res.raw.contains(secret), "{uri}");
+
+        // JSON 以外の Content-Type は 415。
+        let res = app.send(raw(uri, "text/plain", "{}".into())).await;
+        assert_eq!(res.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{uri}");
+
+        // 上限を超える本文は 413。
+        let big = format!("{{\"pad\": \"{}\"}}", "x".repeat(70 * 1024));
+        let res = app.send(raw(uri, "application/json", big)).await;
+        assert_eq!(res.status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn delta_sync_pages_by_count_and_bytes() {
+    for (max_changes, max_bytes) in [(3, usize::MAX), (500, 4 * 1024)] {
+        let app = app_with(Settings {
+            page_max_changes: max_changes,
+            page_max_bytes: max_bytes,
+            ..Settings::for_tests()
+        })
+        .await;
+        let (c, token) = signup(&app, "quinn@example.com").await;
+        let vk = create_vault(&app, &c, &token, "v").await;
+        for i in 0..8 {
+            let res = create_item(&app, &token, &vk, "v", &format!("i{i}"), &"s".repeat(800)).await;
+            assert_eq!(res.status, StatusCode::CREATED);
+        }
+        let v = item_version(&app, &token, "v", "i0").await;
+        put_item(&app, &token, &vk, "v", "i0", Some(v), "changed").await;
+        let res = app
+            .call(
+                Method::DELETE,
+                "/api/v1/vaults/v/items/i1?purge=true",
+                Some(&token),
+                Some(item_version(&app, &token, "v", "i1").await),
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::NO_CONTENT);
+        let server_seq: i64 = sqlx::query_scalar("SELECT sync_seq FROM users")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+
+        // 続きがなくなるまでページを取り、全件を集める。
+        let mut since = 0;
+        let mut pages = 0;
+        let mut items = std::collections::BTreeMap::new();
+        let mut deleted = Vec::new();
+        loop {
+            let res = sync(&app, &token, since).await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+            pages += 1;
+            let cursor = res.body["cursor"].as_i64().unwrap();
+            assert!(cursor >= since);
+            for d in res.body["deleted"].as_array().unwrap() {
+                items.remove(d["item_id"].as_str().unwrap());
+                deleted.push(d["item_id"].as_str().unwrap().to_owned());
+            }
+            for it in res.body["items"].as_array().unwrap() {
+                let version = it["version"].as_i64().unwrap();
+                assert!(version > since && version <= cursor);
+                items.insert(it["id"].as_str().unwrap().to_owned(), version);
+            }
+            since = cursor;
+            if !res.body["has_more"].as_bool().unwrap() {
+                break;
+            }
+            assert!(pages < 50);
+        }
+        assert!(
+            pages > 1,
+            "ページに分かれるはず（{max_changes}, {max_bytes}）"
+        );
+        assert_eq!(since, server_seq);
+        assert_eq!(deleted, vec!["i1"]);
+        let expected: Vec<String> = (0..8)
+            .filter(|i| *i != 1)
+            .map(|i| format!("i{i}"))
+            .collect();
+        assert_eq!(items.keys().cloned().collect::<Vec<_>>(), expected);
+        assert!(items["i0"] > items["i2"]);
+
+        // 最後のカーソルからは何も返らない。
+        let res = sync(&app, &token, since).await;
+        assert_eq!(res.body["has_more"], false);
+        assert!(ids(&res.body, "items").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn escaped_secret_fields_are_read_correctly() {
+    let app = app().await;
+    let c = new_client("rita@example.com");
+    register(&app, &c).await;
+    // Auth Key の全文字を \uXXXX で書いても、同じ鍵として読める。
+    let escaped: String = c
+        .auth_key_b64
+        .chars()
+        .map(|ch| format!("\\u{:04x}", u32::from(ch)))
+        .collect();
+    let body = format!(r#"{{"email": "rita@example.com", "auth_key": "{escaped}"}}"#);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let res = app.send(req).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    // 文字列でない値は 400。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({ "email": "rita@example.com", "auth_key": 12 })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn item_list_pages_by_count_and_bytes() {
+    for (max_changes, max_bytes) in [(3, usize::MAX), (500, 4 * 1024)] {
+        let app = app_with(Settings {
+            page_max_changes: max_changes,
+            page_max_bytes: max_bytes,
+            ..Settings::for_tests()
+        })
+        .await;
+        let (c, token) = signup(&app, "sara@example.com").await;
+        let vk = create_vault(&app, &c, &token, "v").await;
+        for i in 0..7 {
+            create_item(&app, &token, &vk, "v", &format!("i{i}"), &"s".repeat(800)).await;
+        }
+        // 1 つをゴミ箱へ。
+        let v = item_version(&app, &token, "v", "i3").await;
+        app.call(
+            Method::DELETE,
+            "/api/v1/vaults/v/items/i3",
+            Some(&token),
+            Some(v),
+            None,
+        )
+        .await;
+
+        for include_deleted in [false, true] {
+            let mut after = 0;
+            let mut seen = Vec::new();
+            let mut pages = 0;
+            loop {
+                let res = app
+                    .call(
+                        Method::GET,
+                        &format!(
+                            "/api/v1/vaults/v/items?after={after}&include_deleted={include_deleted}"
+                        ),
+                        Some(&token),
+                        None,
+                        None,
+                    )
+                    .await;
+                assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+                pages += 1;
+                seen.extend(ids(&res.body, "items"));
+                after = res.body["cursor"].as_i64().unwrap();
+                if !res.body["has_more"].as_bool().unwrap() {
+                    break;
+                }
+                assert!(pages < 50);
+            }
+            assert!(
+                pages > 1,
+                "ページに分かれるはず（{max_changes}, {max_bytes}）"
+            );
+            seen.sort();
+            let mut expected: Vec<String> = (0..7)
+                .filter(|i| include_deleted || *i != 3)
+                .map(|i| format!("i{i}"))
+                .collect();
+            expected.sort();
+            assert_eq!(seen, expected, "include_deleted={include_deleted}");
+        }
+    }
+}
+
+/// どのページでも、アイテムの Vault は同じページか前のページで届いている。
+#[tokio::test]
+async fn delta_sync_pages_include_the_vaults_their_items_need() {
+    let app = app_with(Settings {
+        page_max_changes: 2,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (c, token) = signup(&app, "tina@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for i in 0..5 {
+        create_item(&app, &token, &vk, "v", &format!("a{i}"), "x").await;
+    }
+    // 途中まで同期した端末のカーソル。
+    let mid = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+
+    // 別の端末が Vault を消し、同じ ID で作り直してアイテムを足した。
+    let info = vault_info(&app, &token, "v").await;
+    delete_vault(
+        &app,
+        &token,
+        "v",
+        info["version"].as_i64(),
+        info["sync_cursor"].as_i64(),
+    )
+    .await;
+    let vk2 = create_vault(&app, &c, &token, "v").await;
+    let w = create_vault(&app, &c, &token, "w").await;
+    for i in 0..5 {
+        create_item(&app, &token, &vk2, "v", &format!("b{i}"), "y").await;
+        create_item(&app, &token, &w, "w", &format!("c{i}"), "z").await;
+    }
+
+    for start in [0, mid] {
+        // クライアントの手順：deleted → vaults → items の順に、ページごとに当てる。
+        let mut known: std::collections::BTreeMap<String, i64> = Default::default();
+        if start == mid {
+            known.insert("v".into(), info["generation"].as_i64().unwrap());
+        }
+        let mut since = start;
+        let mut pages = 0;
+        loop {
+            let res = sync(&app, &token, since).await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+            pages += 1;
+            for d in res.body["deleted"].as_array().unwrap() {
+                if d["item_id"].is_null() {
+                    known.remove(d["vault_id"].as_str().unwrap());
+                }
+            }
+            for v in res.body["vaults"].as_array().unwrap() {
+                known.insert(
+                    v["id"].as_str().unwrap().to_owned(),
+                    v["generation"].as_i64().unwrap(),
+                );
+            }
+            for it in res.body["items"].as_array().unwrap() {
+                let vault_id = it["vault_id"].as_str().unwrap();
+                let generation = known.get(vault_id).copied();
+                // アイテムの Vault を、いまの世代（新しい Vault Key）で持っている。
+                let current = vault_info(&app, &token, vault_id).await["generation"].as_i64();
+                assert_eq!(generation, current, "page {pages}: {vault_id}");
+                let key = if vault_id == "w" { &w } else { &vk2 };
+                secret_of(
+                    key,
+                    vault_id,
+                    it["id"].as_str().unwrap(),
+                    &it["encrypted_payload"],
+                );
+            }
+            since = res.body["cursor"].as_i64().unwrap();
+            if !res.body["has_more"].as_bool().unwrap() {
+                break;
+            }
+            assert!(pages < 100);
+        }
+        assert!(pages > 3);
+    }
+    let _ = vk;
+}
+
+/// Vault の一覧も、件数とバイト数の上限でページに分かれ、全件を一度だけたどれる。
+#[tokio::test]
+async fn vault_list_pages_by_count_and_bytes() {
+    for (max_changes, max_bytes) in [(2, usize::MAX), (500, 1)] {
+        let app = app_with(Settings {
+            page_max_changes: max_changes,
+            page_max_bytes: max_bytes,
+            ..Settings::for_tests()
+        })
+        .await;
+        let (c, token) = signup(&app, "uma@example.com").await;
+        for i in 0..5 {
+            create_vault(&app, &c, &token, &format!("v{i}")).await;
+        }
+        let mut after = 0;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let res = app
+                .call(
+                    Method::GET,
+                    &format!("/api/v1/vaults?after={after}"),
+                    Some(&token),
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+            pages += 1;
+            seen.extend(ids(&res.body, "vaults"));
+            after = res.body["cursor"].as_i64().unwrap();
+            if !res.body["has_more"].as_bool().unwrap() {
+                break;
+            }
+            assert!(pages < 50);
+        }
+        assert!(
+            pages > 2,
+            "ページに分かれるはず（{max_changes}, {max_bytes}）"
+        );
+        seen.sort();
+        let expected: Vec<String> = (0..5).map(|i| format!("v{i}")).collect();
+        assert_eq!(seen, expected);
+
+        let bad = app
+            .call(
+                Method::GET,
+                "/api/v1/vaults?after=-1",
+                Some(&token),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    }
+}
+
+/// 長さや末尾の文字がおかしい Auth Key は 400 で断り、正しい鍵ならログインでき、
+/// トークンの応答は JSON で返る。
+#[tokio::test]
+async fn malformed_auth_keys_are_rejected_and_tokens_come_back_as_json() {
+    let app = app().await;
+    let c = new_client("vera@example.com");
+    register(&app, &c).await;
+    let good = c.auth_key_b64.clone();
+    let mut bad_tail = good[..good.len() - 1].to_owned();
+    bad_tail.push('!');
+    for key in [
+        bad_tail,
+        format!("{good}AAAA"),
+        good[..good.len() - 4].to_owned(),
+        String::new(),
+    ] {
+        let res = app
+            .call(
+                Method::POST,
+                "/api/v1/auth/login",
+                None,
+                None,
+                Some(json!({ "email": c.email, "auth_key": key, "device_name": "t" })),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{key}: {}", res.raw);
+        assert_eq!(res.body["error"], "invalid_auth_key", "{}", res.raw);
+    }
+    let tokens = login(&app, &c).await;
+    assert!(tokens["access_token"].as_str().unwrap().len() > 40);
+    assert!(tokens["refresh_token"].as_str().unwrap().len() > 40);
+}

@@ -1,6 +1,7 @@
 //! 環境変数からの設定読み込み。
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::Context as _;
 
@@ -8,22 +9,213 @@ use anyhow::Context as _;
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 /// 既定の DB（カレントディレクトリの SQLite ファイル。無ければ作る）。
 pub const DEFAULT_DATABASE_URL: &str = "sqlite://serk.db?mode=rwc";
+/// アイテムごとに保持する履歴の既定の世代数（ADR 0008）。
+pub const DEFAULT_ITEM_REVISION_LIMIT: u32 = 20;
+
+/// ゴミ箱の既定の保持期間（ADR 0008）。
+pub const DEFAULT_TRASH_RETENTION_DAYS: u64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
     pub database_url: String,
+    /// TLS 終端プロキシの背後に置いているか（`SERK_BEHIND_TLS_PROXY`）。
+    pub behind_tls_proxy: bool,
+    pub settings: Settings,
 }
 
 impl Config {
-    /// `SERK_BIND` と `SERK_DATABASE_URL` から読む。未設定なら既定値。
+    /// 環境変数から読む。未設定なら既定値。
+    ///
+    /// - `SERK_BIND`・`SERK_DATABASE_URL`
+    /// - `SERK_BEHIND_TLS_PROXY`：`1` / `true` なら、ループバック以外での待ち受けを許す
+    /// - `SERK_ITEM_REVISION_LIMIT`：アイテムごとの履歴の世代数（既定 20）
+    /// - `SERK_TRASH_RETENTION_DAYS`：ゴミ箱の保持日数（既定 30、`0` で自動削除しない）
+    /// - `SERK_MAX_CONCURRENT_KDF`：登録・ログインの鍵検証を同時に計算する数（既定 4）
     pub fn from_env() -> anyhow::Result<Self> {
-        let bind = std::env::var("SERK_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned());
-        let bind = bind
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// 値の取り出し方を渡して読む（テスト用）。
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let bind = get("SERK_BIND").unwrap_or_else(|| DEFAULT_BIND.to_owned());
+        let bind: SocketAddr = bind
             .parse()
             .with_context(|| format!("SERK_BIND の値が不正です: {bind}"))?;
         let database_url =
-            std::env::var("SERK_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_owned());
-        Ok(Self { bind, database_url })
+            get("SERK_DATABASE_URL").unwrap_or_else(|| DEFAULT_DATABASE_URL.to_owned());
+        let behind_tls_proxy = get("SERK_BEHIND_TLS_PROXY").is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        });
+
+        // 登録・ログイン・トークン更新は Auth Key とトークンを本文で受け取る。平文の HTTP で
+        // 外へ公開しないよう、ループバック以外で待ち受けるのは TLS 終端プロキシの背後に限る。
+        if !bind.ip().is_loopback() && !behind_tls_proxy {
+            anyhow::bail!(
+                "SERK_BIND（{bind}）がループバック以外です。serk-server は TLS を終端しないので、\
+                 TLS 終端プロキシの背後に置き、SERK_BEHIND_TLS_PROXY=1 を設定してください"
+            );
+        }
+
+        let mut settings = Settings::default();
+        if let Some(limit) = get("SERK_ITEM_REVISION_LIMIT") {
+            settings.item_revision_limit = limit
+                .parse()
+                .with_context(|| format!("SERK_ITEM_REVISION_LIMIT の値が不正です: {limit}"))?;
+        }
+        if let Some(days) = get("SERK_TRASH_RETENTION_DAYS") {
+            let days: u64 = days
+                .parse()
+                .with_context(|| format!("SERK_TRASH_RETENTION_DAYS の値が不正です: {days}"))?;
+            settings.trash_retention =
+                (days > 0).then(|| Duration::from_secs(days.saturating_mul(24 * 60 * 60)));
+        }
+        if let Some(n) = get("SERK_MAX_CONCURRENT_KDF") {
+            settings.max_concurrent_kdf = n
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)
+                .with_context(|| format!("SERK_MAX_CONCURRENT_KDF の値が不正です: {n}"))?;
+        }
+        Ok(Self {
+            bind,
+            database_url,
+            behind_tls_proxy,
+            settings,
+        })
+    }
+}
+
+/// Argon2id のパラメータ（ソルトを除く）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Argon2Cost {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+}
+
+/// API の動作設定。
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// Auth Key から検証子を作るサーバ側 Argon2id のコスト。
+    pub verifier_cost: Argon2Cost,
+    /// クライアントの Argon2id のコスト。登録はこの値だけを受け付け、存在しないアカウントにも
+    /// `kdf-params` でこの値を返す（応答の値でアカウントの有無が分からないように）。
+    pub default_client_kdf: Argon2Cost,
+    /// アイテムごとに保持する履歴の世代数。
+    pub item_revision_limit: u32,
+    pub access_token_ttl: Duration,
+    pub refresh_token_ttl: Duration,
+    /// 連続でログインに失敗してよい回数。超えたら `login_lockout` のあいだ 429 を返す。
+    pub login_max_failures: u32,
+    pub login_lockout: Duration,
+    /// 登録・ログインで Argon2id を同時に計算する数の上限。超えたら計算の前に 503 を返す。
+    pub max_concurrent_kdf: usize,
+    /// ゴミ箱のアイテムを自動で完全削除するまでの期間。`None` なら自動では消さない。
+    pub trash_retention: Option<Duration>,
+    /// ゴミ箱の掃除などの定期処理の間隔。
+    pub maintenance_interval: Duration,
+    /// 差分同期とアイテム一覧の 1 回の応答に入れる変更（Vault・アイテム・削除記録）の件数の上限。
+    pub page_max_changes: usize,
+    /// 差分同期とアイテム一覧の 1 回の応答に入れる暗号文のバイト数の目安の上限。1 件だけで
+    /// 超えるときはその 1 件だけを返す（アイテムの暗号文は 1 つ 1.5 MiB まで）。
+    pub page_max_bytes: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            // OWASP の推奨（19 MiB・2 回・並列度 1）。
+            verifier_cost: Argon2Cost {
+                memory_kib: 19 * 1024,
+                iterations: 2,
+                parallelism: 1,
+            },
+            // serk-core の `KdfParams::recommended` と同じ値。
+            default_client_kdf: Argon2Cost {
+                memory_kib: 64 * 1024,
+                iterations: 3,
+                parallelism: 1,
+            },
+            item_revision_limit: DEFAULT_ITEM_REVISION_LIMIT,
+            access_token_ttl: Duration::from_secs(15 * 60),
+            refresh_token_ttl: Duration::from_secs(30 * 24 * 60 * 60),
+            login_max_failures: 5,
+            login_lockout: Duration::from_secs(60),
+            max_concurrent_kdf: 4,
+            trash_retention: Some(Duration::from_secs(
+                DEFAULT_TRASH_RETENTION_DAYS * 24 * 60 * 60,
+            )),
+            maintenance_interval: Duration::from_secs(60 * 60),
+            page_max_changes: 500,
+            page_max_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+impl Settings {
+    /// テスト用（Argon2id を最小コストにして速くする）。
+    pub fn for_tests() -> Self {
+        Self {
+            verifier_cost: Argon2Cost {
+                memory_kib: 64,
+                iterations: 1,
+                parallelism: 1,
+            },
+            default_client_kdf: Argon2Cost {
+                memory_kib: 64,
+                iterations: 1,
+                parallelism: 1,
+            },
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn loopback_bind_is_allowed_by_default() {
+        let config = Config::from_lookup(lookup(&[])).unwrap_or_else(|e| panic!("{e}"));
+        assert!(config.bind.ip().is_loopback());
+        assert_eq!(config.settings.item_revision_limit, 20);
+        assert!(config.settings.trash_retention.is_some());
+        let config = Config::from_lookup(lookup(&[("SERK_BIND", "[::1]:9000")]));
+        assert!(config.is_ok());
+    }
+
+    #[test]
+    fn public_bind_requires_tls_proxy() {
+        let err = Config::from_lookup(lookup(&[("SERK_BIND", "0.0.0.0:8080")]));
+        assert!(err.is_err());
+        let ok = Config::from_lookup(lookup(&[
+            ("SERK_BIND", "0.0.0.0:8080"),
+            ("SERK_BEHIND_TLS_PROXY", "1"),
+        ]));
+        assert!(ok.is_ok_and(|c| c.behind_tls_proxy));
+    }
+
+    #[test]
+    fn reads_tunables() {
+        let config = Config::from_lookup(lookup(&[
+            ("SERK_ITEM_REVISION_LIMIT", "5"),
+            ("SERK_TRASH_RETENTION_DAYS", "0"),
+            ("SERK_MAX_CONCURRENT_KDF", "2"),
+        ]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.settings.item_revision_limit, 5);
+        assert_eq!(config.settings.trash_retention, None);
+        assert_eq!(config.settings.max_concurrent_kdf, 2);
+        assert!(Config::from_lookup(lookup(&[("SERK_MAX_CONCURRENT_KDF", "0")])).is_err());
     }
 }
