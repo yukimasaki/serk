@@ -1,11 +1,27 @@
 //! `serk` CLI のコマンド定義（ADR 0005 / 0009 / 0010）。
 //!
-//! いまはコマンドの骨格だけを定義し、各コマンドの実処理は後続の Issue で実装する。
+//! テンプレート配布エンジン（[`manifest`] / [`engine`] / [`inject`]）は実装済み。
+//! シークレットストア（[`resolver::SecretResolver`] の実装）と、各コマンドの接続は後続の Issue で実装する。
 //! 秘密の値をコマンドライン引数で受け取らない（値は標準入力・生成・Vault から得る）。
 
+pub mod dotenv;
+pub mod engine;
+pub mod inject;
+pub mod manifest;
+pub mod output;
+pub mod resolver;
+pub mod uri;
+
+#[cfg(test)]
+mod testing;
+
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+
+use crate::manifest::Manifest;
+use crate::resolver::SecretResolver;
 
 /// 開発者向けのゼロ知識シークレットマネージャー。
 #[derive(Debug, Parser)]
@@ -91,7 +107,7 @@ pub struct InjectArgs {
 pub struct CheckArgs {
     /// マニフェストのパス。
     #[arg(long, default_value = "serk.toml")]
-    pub manifest: PathBuf,
+    pub config: PathBuf,
     /// 確かめるターゲット。
     #[arg(long)]
     pub target: Option<String>,
@@ -104,6 +120,19 @@ pub struct PurgeArgs {
     pub yes: bool,
 }
 
+/// `serk check` の本体。必須の参照が欠けていればエラー（終了コード 1）を返す。
+pub fn check_command(
+    args: &CheckArgs,
+    resolver: &dyn SecretResolver,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let manifest = Manifest::load(&args.config)?;
+    let report = engine::check(&manifest, args.target.as_deref(), resolver)?;
+    write!(out, "{report}")?;
+    anyhow::ensure!(report.is_ok(), "必須の参照が不足しています");
+    Ok(())
+}
+
 /// コマンドを実行する。
 pub fn run(cli: Cli) -> anyhow::Result<()> {
     let name = match cli.command {
@@ -111,7 +140,11 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Read(_) => "read",
         Command::Run(_) => "run",
         Command::Inject(_) => "inject",
-        Command::Check(_) => "check",
+        Command::Check(args) => {
+            // ストアが無くても、マニフェストの誤りは先に知らせる。
+            Manifest::load(&args.config)?;
+            "check"
+        }
         Command::Sync => "sync",
         Command::Purge(_) => "purge",
     };
@@ -173,5 +206,32 @@ mod tests {
     fn unimplemented_commands_return_error() {
         let cli = Cli::try_parse_from(["serk", "sync"]).unwrap();
         assert!(run(cli).is_err());
+    }
+
+    #[test]
+    fn check_command_fails_when_required_reference_is_missing() {
+        let dir = testing::TempDir::new();
+        let config = dir.path().join("serk.toml");
+        std::fs::write(
+            &config,
+            "schema = 1\n[targets.t]\nformat = \"dotenv\"\noutput = \".env\"\n\
+             [targets.t.vars]\nA = { ref = \"serk://v/i/a\" }\n",
+        )
+        .unwrap();
+        let config = config.to_str().unwrap();
+        let cli = Cli::try_parse_from(["serk", "check", "--config", config]).unwrap();
+        let Command::Check(args) = cli.command else {
+            panic!("check として解釈されていません");
+        };
+
+        let mut out = Vec::new();
+        let empty = testing::MockResolver::default();
+        assert!(check_command(&args, &empty, &mut out).is_err());
+        assert!(String::from_utf8(out).unwrap().contains("missing-required"));
+
+        let full = testing::MockResolver::new(&[("serk://v/i/a", "SECRETVALUE")]);
+        let mut out = Vec::new();
+        check_command(&args, &full, &mut out).unwrap();
+        assert!(!String::from_utf8(out).unwrap().contains("SECRETVALUE"));
     }
 }
