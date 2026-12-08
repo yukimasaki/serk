@@ -21,8 +21,8 @@ use crate::keys::{MasterKey, SymmetricKey};
 /// Vault Key とメタデータの AAD で `item_id` の位置に置く値（空文字列）。
 const NO_ITEM: &str = "";
 
-fn wrap_aad(vault_id: &str) -> Aad {
-    Aad::new(vault_id, NO_ITEM, RecordKind::VaultKeyWrap)
+fn wrap_aad(vault_id: &str, key_epoch: u64) -> Aad {
+    Aad::vault_key(vault_id, key_epoch)
 }
 
 fn metadata_aad(vault_id: &str) -> Aad {
@@ -35,27 +35,36 @@ pub fn generate_vault_key() -> Result<SymmetricKey> {
 }
 
 /// Vault Key を Master Key でラップする。
+///
+/// `key_epoch` は鍵の世代（Vault の作成で 1、ローテーションのたびに 1 増える。ADR 0013）。
 pub fn wrap_vault_key(
     master_key: &MasterKey,
     vault_id: &str,
+    key_epoch: u64,
     vault_key: &SymmetricKey,
 ) -> Result<Envelope> {
     encrypt(
         &master_key.as_symmetric_key(),
         vault_key.as_bytes(),
-        &wrap_aad(vault_id),
+        &wrap_aad(vault_id, key_epoch),
     )
 }
 
 /// ラップ済みの Vault Key を Master Key で取り出す。
 ///
-/// Master Key・`vault_id`・暗号文のいずれかが違えば [`Error::Decryption`] を返す。
+/// Master Key・`vault_id`・鍵の世代・暗号文のいずれかが違えば [`Error::Decryption`] を返す。
+/// 古い世代のラップ済み鍵を新しい世代として渡されたとき（鍵の巻き戻し）も取り出せない。
 pub fn unwrap_vault_key(
     master_key: &MasterKey,
     vault_id: &str,
+    key_epoch: u64,
     wrapped: &Envelope,
 ) -> Result<SymmetricKey> {
-    let plaintext = decrypt(&master_key.as_symmetric_key(), wrapped, &wrap_aad(vault_id))?;
+    let plaintext = decrypt(
+        &master_key.as_symmetric_key(),
+        wrapped,
+        &wrap_aad(vault_id, key_epoch),
+    )?;
     SymmetricKey::from_slice(plaintext.as_bytes())
 }
 
@@ -130,31 +139,48 @@ mod tests {
     #[test]
     fn wrap_and_unwrap_round_trip() {
         let vk = generate_vault_key().unwrap();
-        let wrapped = wrap_vault_key(&master(), "vault-a", &vk).unwrap();
-        let back = unwrap_vault_key(&master(), "vault-a", &wrapped).unwrap();
+        let wrapped = wrap_vault_key(&master(), "vault-a", 1, &vk).unwrap();
+        let back = unwrap_vault_key(&master(), "vault-a", 1, &wrapped).unwrap();
         assert_eq!(back, vk);
+    }
+
+    #[test]
+    fn unwrap_binds_the_key_epoch() {
+        // 世代 1 のラップ済み鍵を、世代 2 として渡されたら取り出せない（鍵の巻き戻しの検知）。
+        let old = generate_vault_key().unwrap();
+        let wrapped = wrap_vault_key(&master(), "vault-a", 1, &old).unwrap();
+        assert_eq!(
+            unwrap_vault_key(&master(), "vault-a", 2, &wrapped),
+            Err(Error::Decryption)
+        );
+        // 世代の無い AAD（以前の形式）とも区別する。
+        let unversioned = Aad::new("vault-a", "", RecordKind::VaultKeyWrap);
+        assert_eq!(
+            decrypt(&master().as_symmetric_key(), &wrapped, &unversioned),
+            Err(Error::Decryption)
+        );
     }
 
     #[test]
     fn unwrap_rejects_other_vault_wrong_key_and_tampering() {
         let vk = generate_vault_key().unwrap();
-        let wrapped = wrap_vault_key(&master(), "vault-a", &vk).unwrap();
+        let wrapped = wrap_vault_key(&master(), "vault-a", 1, &vk).unwrap();
 
         // 別の Vault へ移植したラップ済み鍵は取り出せない。
         assert_eq!(
-            unwrap_vault_key(&master(), "vault-b", &wrapped),
+            unwrap_vault_key(&master(), "vault-b", 1, &wrapped),
             Err(Error::Decryption)
         );
         // 別の Master Key では取り出せない。
         assert_eq!(
-            unwrap_vault_key(&MasterKey::from_bytes([4u8; 32]), "vault-a", &wrapped),
+            unwrap_vault_key(&MasterKey::from_bytes([4u8; 32]), "vault-a", 1, &wrapped),
             Err(Error::Decryption)
         );
         // 暗号文の改ざんを検知する。
         let mut tampered = wrapped.clone();
         tampered.ciphertext[0] ^= 1;
         assert_eq!(
-            unwrap_vault_key(&master(), "vault-a", &tampered),
+            unwrap_vault_key(&master(), "vault-a", 1, &tampered),
             Err(Error::Decryption)
         );
         // 同じ鍵・同じ ID でも、アイテム用の暗号文として読めない（種別の差し替えの検知）。

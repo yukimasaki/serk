@@ -13,6 +13,8 @@
 //!   ゴミ箱に入れて保持期限を過ぎたものは [`purge_expired_trash`] が完全削除する
 //! - 作成では、クライアントが暗号化に使った Vault の世代（`vault_generation`）を照合する。
 //!   同じ ID で作り直した Vault（別の Vault Key）に、古い鍵で暗号化したアイテムを入れさせない
+//! - 作成と更新では、暗号化に使った鍵の世代（`key_epoch`）も照合する。ローテーションで
+//!   替わる前の Vault Key で暗号化したアイテムを入れさせない（ADR 0013）
 //! - 暗号文は 1 つにつき [`MAX_ITEM_ENVELOPE_LEN`] まで。更新は暗号文を 2 つ送るので、
 //!   本文の上限を作成の倍にしてある（[`CREATE_BODY_LIMIT`] / [`UPDATE_BODY_LIMIT`]）
 
@@ -26,7 +28,7 @@ use sqlx::{Sqlite, Transaction};
 use crate::AppState;
 use crate::api::auth::AuthUser;
 use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
-use crate::api::vaults::{byte_len, vault_pk, vault_pk_generation};
+use crate::api::vaults::{byte_len, check_key_epoch, vault_key_state, vault_pk};
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -220,6 +222,8 @@ pub struct CreateItem {
     pub revision: i64,
     /// 暗号化に使った Vault Key の Vault の世代（Vault の `generation`）。
     pub vault_generation: i64,
+    /// 暗号化に使った Vault Key の鍵の世代（Vault の `key_epoch`）。
+    pub key_epoch: i64,
 }
 
 pub async fn create(
@@ -233,11 +237,13 @@ pub async fn create(
     check_revision(req.revision, 1)?;
 
     let mut tx = db::begin_write(&state.pool).await?;
-    let (vpk, generation) = vault_pk_generation(&mut tx, user.user_id, &vault_id).await?;
+    let (vpk, generation, key_epoch) = vault_key_state(&mut tx, user.user_id, &vault_id).await?;
     if generation != req.vault_generation {
         // Vault が作り直されている。同期して新しい Vault Key で暗号化し直してもらう。
         return Err(ApiError::Conflict("vault_generation_mismatch"));
     }
+    // 鍵がローテーションされている。同期して新しい Vault Key で暗号化し直してもらう。
+    check_key_epoch(req.key_epoch, key_epoch)?;
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     let now = now_ms();
     let inserted = sqlx::query_scalar::<_, i64>(
@@ -290,6 +296,8 @@ pub struct UpdateItem {
     /// 更新前の中身を `serk_core::encrypt_item_revision`（版番号は更新前の `revision`）で
     /// 暗号化したもの。
     pub encrypted_revision: String,
+    /// 2 つの暗号文の暗号化に使った Vault Key の鍵の世代（Vault の `key_epoch`）。
+    pub key_epoch: i64,
 }
 
 pub async fn update(
@@ -304,13 +312,14 @@ pub async fn update(
     validate_item_envelope(&req.encrypted_revision)?;
 
     let mut tx = db::begin_write(&state.pool).await?;
-    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    let (vpk, _, key_epoch) = vault_key_state(&mut tx, user.user_id, &vault_id).await?;
     let st = item_state(&mut tx, vpk, &item_id).await?;
     check_version(&st, expected)?;
     if st.deleted_at.is_some() {
         return Err(ApiError::Conflict("item_deleted"));
     }
     check_revision(req.revision, st.revision + 1)?;
+    check_key_epoch(req.key_epoch, key_epoch)?;
     let now = now_ms();
 
     // 更新前の中身を履歴に残す（revision_number は更新前の revision）。

@@ -84,7 +84,8 @@ pub fn unwrap_vault_key(master: &MasterKey, vault: &CachedVault) -> anyhow::Resu
         .wrapped_key
         .parse()
         .context("Vault のラップ済みの鍵の形式が不正です")?;
-    serk_core::unwrap_vault_key(master, &vault.id, &wrapped).map_err(|_| {
+    let epoch = u64::try_from(vault.key_epoch).unwrap_or(0);
+    serk_core::unwrap_vault_key(master, &vault.id, epoch, &wrapped).map_err(|_| {
         anyhow::anyhow!(
             "Vault {} の鍵を取り出せません（マスターパスワードか Secret Key が違うか、データが壊れています）",
             vault.id
@@ -235,7 +236,8 @@ impl Keys {
         }
     }
 
-    /// 新しい Vault をサーバに作る前に、その Vault への書き込みを承認させる（エージェントの方式だけ）。
+    /// Vault 全体への書き込み（新しい Vault の作成、鍵のローテーション）を、サーバへ送る前に
+    /// 承認させる（エージェントの方式だけ）。
     pub fn authorize_new_vault(&mut self, vault_id: &str) -> anyhow::Result<()> {
         match self {
             Keys::Local(_) => Ok(()),
@@ -266,6 +268,15 @@ impl Keys {
                     .map_err(|_| undecryptable())
             }
             Keys::Agent(a) => {
+                // ローテーションか作り直しで鍵が替わっていれば、預けた鍵では読めない。
+                if let Some(stored) = a.stored.get(&vault.id) {
+                    anyhow::ensure!(
+                        stored.same_key(vault),
+                        "Vault {} の鍵が替わりました（ローテーションか作り直し）。\
+                         `serk unlock` でエージェントに預け直してから、もう一度実行してください",
+                        vault.id
+                    );
+                }
                 let pt = a
                     .link
                     .decrypt(
@@ -379,7 +390,7 @@ mod tests {
 
     fn vault(master: &MasterKey, id: &str, name: &str) -> (CachedVault, SymmetricKey) {
         let vk = serk_core::generate_vault_key().unwrap();
-        let wrapped = serk_core::wrap_vault_key(master, id, &vk).unwrap();
+        let wrapped = serk_core::wrap_vault_key(master, id, 1, &vk).unwrap();
         let meta = serk_core::encrypt_vault_metadata(
             &vk,
             id,
@@ -395,6 +406,7 @@ mod tests {
                 encrypted_metadata: meta.to_string(),
                 wrapped_key: wrapped.to_string(),
                 generation: 1,
+                key_epoch: 1,
                 version: 1,
                 sync_cursor: 1,
             },
@@ -422,6 +434,7 @@ mod tests {
             "v1".into(),
             StoredVault {
                 generation: 1,
+                key_epoch: 1,
                 version: 1,
             },
         );
@@ -458,6 +471,7 @@ mod tests {
             "v1".into(),
             StoredVault {
                 generation: 1,
+                key_epoch: 1,
                 version: 1,
             },
         );

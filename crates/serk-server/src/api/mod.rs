@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod items;
 mod page;
+pub mod rotation;
 pub mod sync;
 pub mod vaults;
 
@@ -37,6 +38,18 @@ pub fn router() -> Router<AppState> {
                 .patch(vaults::update)
                 .delete(vaults::delete),
         )
+        .route(
+            "/vaults/{vault_id}/rotation",
+            get(rotation::get_one)
+                .post(rotation::begin)
+                .delete(rotation::abort),
+        )
+        .route(
+            "/vaults/{vault_id}/rotation/items",
+            axum::routing::put(rotation::stage)
+                .layer(DefaultBodyLimit::max(items::UPDATE_BODY_LIMIT)),
+        )
+        .route("/vaults/{vault_id}/rotation/commit", post(rotation::commit))
         .route(
             "/vaults/{vault_id}/items",
             get(items::list)

@@ -27,6 +27,8 @@ pub struct Keyring {
     master: Option<MasterKey>,
     auth: Option<AuthKey>,
     vaults: BTreeMap<String, SymmetricKey>,
+    /// ローテーション中の新しい Vault Key（Vault の ID ごと。ADR 0013）。
+    rotations: BTreeMap<String, SymmetricKey>,
 }
 
 fn locked() -> JsError {
@@ -78,6 +80,7 @@ impl Keyring {
             master: Some(master_key),
             auth: Some(auth_key),
             vaults: BTreeMap::new(),
+            rotations: BTreeMap::new(),
         }
     }
 
@@ -141,24 +144,121 @@ impl Keyring {
         self.master = None;
         self.auth = None;
         self.vaults.clear();
+        self.rotations.clear();
     }
 
     /// ラップ済みの Vault Key を Master Key で取り出し、鍵束に入れる。
-    pub fn unlock_vault(&mut self, vault_id: &str, wrapped_key: &str) -> Result<(), JsError> {
+    ///
+    /// `key_epoch` は Vault の鍵の世代（ラップ済み鍵の AAD に入っている。ADR 0013）。
+    pub fn unlock_vault(
+        &mut self,
+        vault_id: &str,
+        key_epoch: u64,
+        wrapped_key: &str,
+    ) -> Result<(), JsError> {
         let wrapped = parse_envelope(wrapped_key)?;
-        let key =
-            serk_core::unwrap_vault_key(self.master()?, vault_id, &wrapped).map_err(to_js_error)?;
+        let key = serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, &wrapped)
+            .map_err(to_js_error)?;
         self.vaults.insert(vault_id.to_owned(), key);
         Ok(())
     }
 
-    /// 新しい Vault Key を作って鍵束に入れ、Master Key でラップした暗号文を返す。
+    /// 新しい Vault Key を作って鍵束に入れ、Master Key でラップした暗号文を返す（鍵の世代は 1）。
     pub fn create_vault_key(&mut self, vault_id: &str) -> Result<String, JsError> {
         let key = serk_core::generate_vault_key().map_err(to_js_error)?;
         let wrapped =
-            serk_core::wrap_vault_key(self.master()?, vault_id, &key).map_err(to_js_error)?;
+            serk_core::wrap_vault_key(self.master()?, vault_id, 1, &key).map_err(to_js_error)?;
         self.vaults.insert(vault_id.to_owned(), key);
         Ok(wrapped.to_string())
+    }
+
+    /// ローテーションの新しい Vault Key を作り、`key_epoch` でラップした暗号文を返す。
+    pub fn begin_rotation(&mut self, vault_id: &str, key_epoch: u64) -> Result<String, JsError> {
+        self.vault_key(vault_id)?;
+        let key = serk_core::generate_vault_key().map_err(to_js_error)?;
+        let wrapped = serk_core::wrap_vault_key(self.master()?, vault_id, key_epoch, &key)
+            .map_err(to_js_error)?;
+        self.rotations.insert(vault_id.to_owned(), key);
+        Ok(wrapped.to_string())
+    }
+
+    /// 途中で止まったローテーションの新しい Vault Key を取り出す。
+    pub fn resume_rotation(
+        &mut self,
+        vault_id: &str,
+        key_epoch: u64,
+        wrapped_key: &str,
+    ) -> Result<(), JsError> {
+        self.vault_key(vault_id)?;
+        let wrapped = parse_envelope(wrapped_key)?;
+        let key = serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, &wrapped)
+            .map_err(to_js_error)?;
+        self.rotations.insert(vault_id.to_owned(), key);
+        Ok(())
+    }
+
+    /// ローテーションの新しい鍵を捨てる（切り替えたあと・取りやめたあと）。
+    pub fn forget_rotation(&mut self, vault_id: &str) {
+        self.rotations.remove(vault_id);
+    }
+
+    /// 今の鍵と、ローテーションの新しい鍵。
+    fn rotation_keys(&self, vault_id: &str) -> Result<(&SymmetricKey, &SymmetricKey), JsError> {
+        let old = self.vault_key(vault_id)?;
+        let new = self
+            .rotations
+            .get(vault_id)
+            .ok_or_else(|| JsError::new("ローテーションの新しい鍵がありません"))?;
+        Ok((old, new))
+    }
+
+    /// Vault のメタデータを、今の鍵で復号して新しい鍵で暗号化し直す（平文は外に出さない）。
+    pub fn reencrypt_vault_metadata(
+        &self,
+        vault_id: &str,
+        envelope: &str,
+    ) -> Result<String, JsError> {
+        let (old, new) = self.rotation_keys(vault_id)?;
+        let env = parse_envelope(envelope)?;
+        let meta = serk_core::decrypt_vault_metadata(old, vault_id, &env).map_err(to_js_error)?;
+        serk_core::encrypt_vault_metadata(new, vault_id, &meta)
+            .map(|e| e.to_string())
+            .map_err(to_js_error)
+    }
+
+    /// 現行のアイテムを、今の鍵で復号して新しい鍵で暗号化し直す（版番号はそのまま）。
+    pub fn reencrypt_item(
+        &self,
+        vault_id: &str,
+        item_id: &str,
+        revision: u64,
+        envelope: &str,
+    ) -> Result<String, JsError> {
+        let (old, new) = self.rotation_keys(vault_id)?;
+        let env = parse_envelope(envelope)?;
+        let payload =
+            serk_core::decrypt_item(old, vault_id, item_id, revision, &env).map_err(to_js_error)?;
+        serk_core::encrypt_item(new, vault_id, item_id, revision, &payload)
+            .map(|e| e.to_string())
+            .map_err(to_js_error)
+    }
+
+    /// 履歴を、今の鍵で復号して新しい鍵で暗号化し直す。
+    pub fn reencrypt_item_revision(
+        &self,
+        vault_id: &str,
+        item_id: &str,
+        revision_number: u64,
+        envelope: &str,
+    ) -> Result<String, JsError> {
+        let (old, new) = self.rotation_keys(vault_id)?;
+        let env = parse_envelope(envelope)?;
+        let payload =
+            serk_core::decrypt_item_revision(old, vault_id, item_id, revision_number, &env)
+                .map_err(to_js_error)?;
+        serk_core::encrypt_item_revision(new, vault_id, item_id, revision_number, &payload)
+            .map(|e| e.to_string())
+            .map_err(to_js_error)
     }
 
     /// Vault Key を持っている。
@@ -169,6 +269,7 @@ impl Keyring {
     /// Vault Key を捨てる（Vault が削除されたとき）。
     pub fn forget_vault(&mut self, vault_id: &str) {
         self.vaults.remove(vault_id);
+        self.rotations.remove(vault_id);
     }
 
     /// Vault のメタデータ（`{"name": ..., "description": ...}` の JSON）を暗号化する。
@@ -292,7 +393,7 @@ mod tests {
     fn vault_key_round_trip_and_clear() {
         let mut kr = keyring();
         let vk = serk_core::generate_vault_key().unwrap();
-        let wrapped = serk_core::wrap_vault_key(kr.master().ok().unwrap(), "v1", &vk).unwrap();
+        let wrapped = serk_core::wrap_vault_key(kr.master().ok().unwrap(), "v1", 1, &vk).unwrap();
         assert!(kr.unlock_vault_inner("v1", &wrapped.to_string()).is_ok());
         assert!(kr.has_vault("v1"));
         // 別の Vault の ID では取り出せない。
@@ -308,7 +409,7 @@ mod tests {
         fn unlock_vault_inner(&mut self, vault_id: &str, wrapped: &str) -> serk_core::Result<()> {
             let env: Envelope = wrapped.parse()?;
             let master = self.master.as_ref().ok_or(serk_core::Error::Decryption)?;
-            let key = serk_core::unwrap_vault_key(master, vault_id, &env)?;
+            let key = serk_core::unwrap_vault_key(master, vault_id, 1, &env)?;
             self.vaults.insert(vault_id.to_owned(), key);
             Ok(())
         }

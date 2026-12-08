@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::keys::Keys;
 use crate::resolver::{ResolveError, SecretResolver};
-use crate::state::{Cache, CachedItem, CachedVault, Home, Verified};
+use crate::state::{Cache, CachedItem, CachedVault, Home, Verified, VerifiedVault};
 use crate::uri::SecretRef;
 
 /// 名前の解決の失敗。
@@ -54,12 +54,14 @@ pub struct Store {
 struct VerifiedLog {
     home: Option<Home>,
     entries: RefCell<Vec<Verified>>,
+    /// 鍵を取り出せた（ラップ済み鍵の AAD の検証を通った）Vault の鍵の世代。
+    vaults: RefCell<Vec<VerifiedVault>>,
 }
 
 impl Drop for VerifiedLog {
     fn drop(&mut self) {
         let Some(home) = &self.home else { return };
-        if let Err(e) = home.note_verified(&self.entries.borrow()) {
+        if let Err(e) = home.note_verified_all(&self.entries.borrow(), &self.vaults.borrow()) {
             eprintln!(
                 "警告: 確認済みの版番号を保存できませんでした（{}）",
                 e.root_cause()
@@ -150,6 +152,12 @@ impl Store {
             item_id: item.id.clone(),
             revision: item.revision,
             seq: item.version,
+        });
+        // アイテムを復号できたので、その Vault の鍵（ラップ済み鍵の世代）も確かめられた。
+        self.verified.vaults.borrow_mut().push(VerifiedVault {
+            vault_id: vault.id.clone(),
+            key_epoch: vault.key_epoch,
+            seq: vault.version,
         });
         self.decrypted.borrow_mut().insert(key, payload.clone());
         Ok(payload)
@@ -287,10 +295,11 @@ mod tests {
                 CachedVault {
                     id: vid.into(),
                     encrypted_metadata: meta.to_string(),
-                    wrapped_key: serk_core::wrap_vault_key(&master, vid, &vk)
+                    wrapped_key: serk_core::wrap_vault_key(&master, vid, 1, &vk)
                         .unwrap()
                         .to_string(),
                     generation: 1,
+                    key_epoch: 1,
                     version: 1,
                     sync_cursor: 1,
                 },

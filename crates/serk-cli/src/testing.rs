@@ -268,7 +268,7 @@ impl Fixture {
     pub fn create_vault(&self, name: &str) -> String {
         let id = format!("v{}", rand_hex());
         let vk = serk_core::generate_vault_key().unwrap();
-        let wrapped = serk_core::wrap_vault_key(&self.master, &id, &vk).unwrap();
+        let wrapped = serk_core::wrap_vault_key(&self.master, &id, 1, &vk).unwrap();
         let meta = serk_core::encrypt_vault_metadata(
             &vk,
             &id,
@@ -304,7 +304,7 @@ impl Fixture {
         });
         let env = serk_core::encrypt_item(&vk, vault_id, &id, 1, &payload).unwrap();
         crate::session::with_api(&self.home, &self.account, |api| {
-            api.create_item(vault_id, &id, &env.to_string(), v.generation)
+            api.create_item(vault_id, &id, &env.to_string(), v.generation, v.key_epoch)
         })
         .unwrap();
         crate::session::sync_now(&self.home, &self.account).unwrap();

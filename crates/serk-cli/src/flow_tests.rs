@@ -659,3 +659,135 @@ fn shown_revisions_match_history_and_restore() {
     items::item_restore(&ctx, Some(&vid), &iid, Some(1)).unwrap();
     assert_eq!(f.server_state().item(&vid, &iid).unwrap().revision, 4);
 }
+
+/// #16：`vault rotate-key` で、現行と履歴が新しい鍵の暗号文だけになり、ほかの端末
+/// （ローテーションの前のキャッシュを持つ端末）が差分同期で追従する。
+#[test]
+fn rotate_key_reencrypts_items_and_other_devices_follow() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (a, _) = f.create_item(&vid, "a");
+    let (b, _) = f.create_item(&vid, "b");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let opts = EditOptions {
+        title: Some("b2".into()),
+        ..no_edit()
+    };
+    items::item_edit(&ctx, Some(&vid), &b, &opts).unwrap();
+    let before = f.server_state();
+    let old_vault = before.vaults[&vid].clone();
+    let old_key = crate::keys::unwrap_vault_key(&f.master, &old_vault).unwrap();
+
+    items::vault_rotate_key(&ctx, &vid, false).unwrap();
+    let after = f.server_state();
+    let v = &after.vaults[&vid];
+    assert_eq!(v.key_epoch, 2);
+    assert_ne!(v.wrapped_key, old_vault.wrapped_key);
+    // 古い鍵では、どのアイテムも読めない。
+    for id in [&a, &b] {
+        let item = after.item(&vid, id).unwrap();
+        let env: serk_core::Envelope = item.encrypted_payload.parse().unwrap();
+        let rev = u64::try_from(item.revision).unwrap();
+        assert!(serk_core::decrypt_item(&old_key, &vid, id, rev, &env).is_err());
+    }
+    // 確認済みの鍵の世代が進む。
+    assert_eq!(
+        f.home
+            .load_known()
+            .unwrap()
+            .vault_epoch(&vid)
+            .unwrap()
+            .revision,
+        2
+    );
+
+    // ローテーションの前のキャッシュを持つ端末が同期すると、新しい鍵で読める。履歴も読める。
+    f.home.save_cache(&before).unwrap();
+    session::sync_now(&f.home, &f.account).unwrap();
+    let mut out = Vec::new();
+    items::item_history_to(&mut out, &ctx, Some(&vid), &b).unwrap();
+    let history = String::from_utf8(out).unwrap();
+    assert!(history.contains("タイトル: b"), "{history}");
+    let mut out = Vec::new();
+    let get = items::GetOptions {
+        field: None,
+        reveal: false,
+        include_deleted: false,
+    };
+    items::item_get_to(&mut out, &ctx, Some(&vid), &a, &get).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("タイトル:  a"));
+}
+
+/// #16：途中で止まったローテーションを、保留中の鍵で続きから行う。`--abort` で取りやめる。
+#[test]
+fn rotate_key_resumes_with_the_pending_key_and_can_be_aborted() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.create_item(&vid, "a");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let v = f.server_state().vaults[&vid].clone();
+    // 別の実行が始めたまま止まった（新しい鍵をラップして始めただけ）。
+    let pending = serk_core::generate_vault_key().unwrap();
+    let wrapped = serk_core::wrap_vault_key(&f.master, &vid, 2, &pending).unwrap();
+    let old = crate::keys::unwrap_vault_key(&f.master, &v).unwrap();
+    let meta: serk_core::Envelope = v.encrypted_metadata.parse().unwrap();
+    let meta = serk_core::decrypt_vault_metadata(&old, &vid, &meta).unwrap();
+    let meta = serk_core::encrypt_vault_metadata(&pending, &vid, &meta).unwrap();
+    session::with_api(&f.home, &f.account, |api| {
+        api.begin_rotation(&vid, v.version, 2, &wrapped.to_string(), &meta.to_string())
+    })
+    .unwrap();
+
+    // 取りやめると、保留中のものは残らない。
+    items::vault_rotate_key(&ctx, &vid, true).unwrap();
+    let none = session::with_api(&f.home, &f.account, |api| api.rotation(&vid)).unwrap();
+    assert!(none.is_none());
+
+    // もう一度止まった状態を作り、続きから行う。新しい鍵は保留中のもの。
+    session::with_api(&f.home, &f.account, |api| {
+        api.begin_rotation(&vid, v.version, 2, &wrapped.to_string(), &meta.to_string())
+    })
+    .unwrap();
+    items::vault_rotate_key(&ctx, &vid, false).unwrap();
+    let after = f.server_state().vaults[&vid].clone();
+    assert_eq!(after.key_epoch, 2);
+    assert_eq!(
+        crate::keys::unwrap_vault_key(&f.master, &after).unwrap(),
+        pending
+    );
+}
+
+/// #16：ローテーションのあとで、サーバが古い世代のラップ済み鍵を返したら、同期を止める。
+#[test]
+fn rolled_back_vault_key_is_refused() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.create_item(&vid, "a");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let old = f.server_state().vaults[&vid].clone();
+    items::vault_rotate_key(&ctx, &vid, false).unwrap();
+
+    // サーバが、ローテーションの前のラップ済み鍵と世代に戻す。
+    f.server.exec(
+        "UPDATE vaults SET wrapped_key = ?, key_epoch = 1, \
+         version = (SELECT sync_seq + 1 FROM users), sync_cursor = (SELECT sync_seq + 1 FROM users) \
+         WHERE id = ?",
+        &[&old.wrapped_key, &vid],
+    );
+    f.server
+        .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+    let err = session::sync_now(&f.home, &f.account).unwrap_err();
+    assert!(format!("{err:#}").contains("鍵の巻き戻し"), "{err:#}");
+}
