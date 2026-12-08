@@ -25,7 +25,7 @@ use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::policy::PolicyConfig;
-use crate::protocol::{DeclaredCaller, Operation, RecordKind, is_hidden_char};
+use crate::protocol::{DeclaredCaller, KeySelector, Operation, RecordKind, is_hidden_char};
 use crate::sealed::{
     POLICY_MAC_LEN, SealError, SealedEntry, SealedFile, UnlockKey, policy_mac, seal,
 };
@@ -236,6 +236,36 @@ pub enum EngineError {
     Seal(#[from] SealError),
     #[error("鍵をディスクに保存できないため、預かりませんでした: {0}")]
     Persist(String),
+}
+
+/// 鍵を消す要求（`forget_keys`）。承認ダイアログの文面に使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgetRequest {
+    pub selector: KeySelector,
+    pub declared_caller: Option<DeclaredCaller>,
+    pub intent: Option<String>,
+    pub pipe_client_pid: u32,
+}
+
+/// 解錠中に鍵を消す前の見積もり（[`AgentCore::plan_forget`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgetPlan {
+    /// 見積もった時点の解錠の世代。消すときにこれと違えば消さない。
+    pub generation: u64,
+    /// 見積もった時点で対象だった鍵の ID（メモリの鍵と、復元できなかった封印の両方）。
+    /// 承認したあとは、この一覧の鍵だけを消す（承認のあいだに足された鍵は消さない）。
+    pub key_ids: Vec<String>,
+    /// 高機密 Vault の鍵を含むなら、承認ダイアログの中身。
+    pub prompt: Option<PendingPrompt>,
+}
+
+/// 消した結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Forgotten {
+    /// 消した鍵の数（メモリとファイルを合わせて、`key_id` で数える）。
+    pub removed: usize,
+    /// そのうち、封印した鍵のファイル（`keys.json`）から消した数。
+    pub removed_from_disk: usize,
 }
 
 /// 状態の要約（`status` の応答）。
@@ -566,6 +596,121 @@ impl AgentCore {
         Ok(k)
     }
 
+    /// 解錠中に鍵を消す前に、対象の数と、承認ダイアログが要るか（高機密 Vault の鍵を含み、
+    /// その Vault の書き込みのグラントが無い）を決める。ロック中なら `Locked`。
+    pub fn plan_forget(
+        &mut self,
+        now: Instant,
+        req: &ForgetRequest,
+    ) -> Result<ForgetPlan, EngineError> {
+        self.tick(now);
+        let session = self.session.as_ref().ok_or(EngineError::Locked)?;
+        let generation = session.generation;
+        let trusted = session.policy_trusted;
+        let targets: Vec<(&String, &str)> = session
+            .keys
+            .iter()
+            .filter(|(id, _)| req.selector.matches(id))
+            .map(|(id, k)| (id, k.vault_id.as_str()))
+            .chain(
+                session
+                    .unrestored
+                    .iter()
+                    .filter(|(id, _)| req.selector.matches(id))
+                    .map(|(id, e)| (id, e.vault_id.as_str())),
+            )
+            .collect();
+        let matched = targets.len();
+        let key_ids: Vec<String> = targets.iter().map(|(id, _)| (*id).clone()).collect();
+        let mut vaults: Vec<&str> = targets.iter().map(|(_, v)| *v).collect();
+        let policy = self.effective(trusted);
+        vaults.sort_unstable();
+        vaults.dedup();
+        let guarded: Vec<&str> = vaults
+            .into_iter()
+            .filter(|v| policy.vault(v).require_prompt_every_time)
+            .filter(|v| {
+                !session
+                    .grants
+                    .iter()
+                    .any(|g| g.vault_id == *v && g.operation == Operation::Write)
+            })
+            .collect();
+        let prompt = (!guarded.is_empty()).then(|| PendingPrompt {
+            generation,
+            text: forget_prompt_text(policy, trusted, req, matched, &guarded),
+        });
+        Ok(ForgetPlan {
+            generation,
+            key_ids,
+            prompt,
+        })
+    }
+
+    /// 対象の鍵を、メモリと封印した鍵のファイルから消す（承認は済んでいること）。
+    ///
+    /// ファイルにある鍵（`persist` の鍵か、復元できなかった封印）を含むなら、残す鍵だけで
+    /// ファイルを作り直して `save` に渡し、保存に成功したときだけメモリから消す（失敗したら
+    /// 何も変えない）。消した鍵は、破棄するときにゼロ化される。
+    pub fn forget(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        selector: &KeySelector,
+        save: &mut dyn FnMut(&SealedFile) -> Result<(), String>,
+    ) -> Result<Forgotten, EngineError> {
+        let session = self.session_for(now, generation)?;
+        let in_memory: Vec<String> = session
+            .keys
+            .keys()
+            .filter(|id| selector.matches(id))
+            .cloned()
+            .collect();
+        let lost: Vec<String> = session
+            .unrestored
+            .keys()
+            .filter(|id| selector.matches(id))
+            .cloned()
+            .collect();
+        let from_disk = in_memory
+            .iter()
+            .filter(|id| session.keys.get(*id).is_some_and(|k| k.persist))
+            .count()
+            + lost.len();
+        if from_disk > 0 {
+            let mut file = SealedFile::default();
+            for (id, k) in session
+                .keys
+                .iter()
+                .filter(|(id, k)| k.persist && !selector.matches(id))
+            {
+                file.keys.insert(
+                    id.clone(),
+                    seal(&session.unlock_key, id, &k.vault_id, k.key.as_bytes())?,
+                );
+            }
+            for (id, e) in session
+                .unrestored
+                .iter()
+                .filter(|(id, _)| !selector.matches(id))
+            {
+                file.keys.entry(id.clone()).or_insert_with(|| e.clone());
+            }
+            save(&file).map_err(EngineError::Persist)?;
+        }
+        for id in &in_memory {
+            // SymmetricKey は破棄時にゼロ化される
+            session.keys.remove(id);
+        }
+        for id in &lost {
+            session.unrestored.remove(id);
+        }
+        Ok(Forgotten {
+            removed: in_memory.len() + lost.len(),
+            removed_from_disk: from_disk,
+        })
+    }
+
     /// 預かった Vault 鍵で 1 つのエンベロープを復号する（承認は済んでいること）。
     #[allow(clippy::too_many_arguments)]
     pub fn decrypt(
@@ -723,6 +868,97 @@ fn format_duration(d: Duration) -> String {
     }
 }
 
+/// 承認ダイアログに並べる Vault の数の上限（超えた分は「ほか N 件」）。
+const MAX_FORGET_PROMPT_VAULTS: usize = 10;
+
+/// 鍵の削除の承認ダイアログの文面。高機密 Vault（`guarded`）を並べる。
+fn forget_prompt_text(
+    policy: &PolicyConfig,
+    trusted: bool,
+    req: &ForgetRequest,
+    matched: usize,
+    guarded: &[&str],
+) -> PromptText {
+    let f = |s: &str| sanitize_for_prompt(s, MAX_PROMPT_FIELD_CHARS);
+    let name = |id: &str| match &policy.vault(id).display_name {
+        Some(n) => format!("{}（{}）", f(n), f(id)),
+        None => f(id),
+    };
+    let mut list: Vec<String> = guarded
+        .iter()
+        .take(MAX_FORGET_PROMPT_VAULTS)
+        .map(|v| name(v))
+        .collect();
+    if guarded.len() > MAX_FORGET_PROMPT_VAULTS {
+        list.push(format!(
+            "ほか {} 件",
+            guarded.len() - MAX_FORGET_PROMPT_VAULTS
+        ));
+    }
+    let target = match &req.selector {
+        KeySelector::Ids(ids) if ids.len() == 1 => format!("鍵: {}", ids[0]),
+        KeySelector::Ids(ids) => format!("鍵: 指定した {} 件", ids.len()),
+        KeySelector::Prefix(p) => format!("鍵: {p} で始まるもの"),
+    };
+    let mut lines = vec![
+        "serk: 預けた鍵の削除を承認しますか".to_string(),
+        format!("高機密 Vault: {}", list.join("、")),
+        target,
+        format!("消す鍵の数: {matched}（メモリと keys.json から消します）"),
+        format!("操作: {}（鍵の削除）", Operation::Write.label()),
+    ];
+    lines.extend(caller_lines(
+        req.declared_caller.as_ref(),
+        req.intent.as_deref(),
+        req.pipe_client_pid,
+    ));
+    if !trusted {
+        lines.push("ポリシー: 未承認（すべての Vault で都度承認）".to_string());
+    }
+    PromptText {
+        base: lines.join("\n"),
+        scope_once: "許可の範囲: 今回のみ".to_string(),
+        timed: None,
+    }
+}
+
+/// 承認ダイアログの、呼び出し元（WSL 側の申告）・理由・接続元（Windows 側で確認）の 3 行。
+fn caller_lines(
+    declared: Option<&DeclaredCaller>,
+    intent: Option<&str>,
+    pipe_client_pid: u32,
+) -> [String; 3] {
+    let f = |s: &str| sanitize_for_prompt(s, MAX_PROMPT_FIELD_CHARS);
+    let caller = match declared {
+        Some(DeclaredCaller {
+            pid: None,
+            command: None,
+        })
+        | None => "不明（申告なし）".to_string(),
+        Some(c) => {
+            let mut parts = Vec::new();
+            if let Some(pid) = c.pid {
+                parts.push(format!("pid {pid}"));
+            }
+            if let Some(cmd) = &c.command {
+                parts.push(f(cmd));
+            }
+            parts.join(" / ")
+        }
+    };
+    [
+        format!("呼び出し元（WSL 側の申告・未確認）: {caller}"),
+        format!(
+            "理由（申告）: {}",
+            intent
+                .map(f)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "なし".to_string())
+        ),
+        format!("接続元（Windows 側で確認）: pid {pipe_client_pid}"),
+    ]
+}
+
 /// 承認ダイアログの文面を作る。
 ///
 /// WSL 側の申告（呼び出し元・理由）と、Windows 側で確かめた接続元（パイプの相手の PID）を
@@ -752,35 +988,10 @@ fn prompt_text(
         lines.push(format!("鍵: {key}"));
     }
     lines.push(format!("操作: {}", req.operation.label()));
-    let caller = match &req.declared_caller {
-        Some(DeclaredCaller {
-            pid: None,
-            command: None,
-        })
-        | None => "不明（申告なし）".to_string(),
-        Some(c) => {
-            let mut parts = Vec::new();
-            if let Some(pid) = c.pid {
-                parts.push(format!("pid {pid}"));
-            }
-            if let Some(cmd) = &c.command {
-                parts.push(f(cmd));
-            }
-            parts.join(" / ")
-        }
-    };
-    lines.push(format!("呼び出し元（WSL 側の申告・未確認）: {caller}"));
-    lines.push(format!(
-        "理由（申告）: {}",
-        req.intent
-            .as_deref()
-            .map(f)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "なし".to_string())
-    ));
-    lines.push(format!(
-        "接続元（Windows 側で確認）: pid {}",
-        req.pipe_client_pid
+    lines.extend(caller_lines(
+        req.declared_caller.as_ref(),
+        req.intent.as_deref(),
+        req.pipe_client_pid,
     ));
     if !trusted {
         lines.push("ポリシー: 未承認（すべての Vault で都度承認）".to_string());

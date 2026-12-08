@@ -39,7 +39,7 @@ pub fn read_bounded_line<R: BufRead>(
             *too_long = true;
             zero_and_clear(buf);
         } else {
-            buf.extend_from_slice(bytes);
+            extend_zeroizing(buf, bytes, max);
         }
     };
     loop {
@@ -87,10 +87,36 @@ pub fn read_bounded_line<R: BufRead>(
     }
 }
 
-/// 鍵を含み得るバッファをゼロ化して空にする（容量は残す）。
+/// 鍵を含み得るバッファを、容量の全体までゼロ化して空にする（容量は残す）。
 pub fn zero_and_clear(buf: &mut Vec<u8>) {
-    buf.as_mut_slice().zeroize();
-    buf.clear();
+    buf.zeroize();
+}
+
+/// 伸ばすときに最初に確保する大きさ。
+const INITIAL_LINE_CAPACITY: usize = 16 * 1024;
+
+/// `bytes` を `buf` の末尾に足す。容量が足りなければ、新しい領域に写してから古い領域を
+/// ゼロ化して捨てる（`Vec` に任せて伸ばすと、鍵や平文を含む古い領域がゼロ化されずに解放される）。
+///
+/// 1 行の上限が大きい（[`crate::protocol::MAX_LINE_BYTES`]）ので、上限ぶんを先に確保せずに、
+/// 必要になった分だけ倍々に伸ばす。`limit` は伸ばす大きさの上限（足した結果がこれを超えるときは、
+/// 超えた大きさをそのまま確保する）。
+pub fn extend_zeroizing(buf: &mut Vec<u8>, bytes: &[u8], limit: usize) {
+    let need = buf.len() + bytes.len();
+    if need > buf.capacity() {
+        let cap = buf
+            .capacity()
+            .saturating_mul(2)
+            .max(INITIAL_LINE_CAPACITY)
+            .min(limit)
+            .max(need);
+        let mut grown = Vec::with_capacity(cap);
+        grown.extend_from_slice(buf);
+        zero_and_clear(buf);
+        // 古い領域はゼロ化済みで、ここで解放される
+        *buf = grown;
+    }
+    buf.extend_from_slice(bytes);
 }
 
 /// 読み取りバッファの大きさ。
@@ -261,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn real_limit_accepts_64kib_and_rejects_one_more() {
+    fn real_limit_accepts_the_limit_and_rejects_one_more() {
         use crate::protocol::MAX_LINE_BYTES;
         let mut input = vec![b'a'; MAX_LINE_BYTES];
         input.push(b'\n');
@@ -274,6 +300,44 @@ mod tests {
         assert_eq!(got[0].1.len(), MAX_LINE_BYTES);
         assert_eq!(got[1], (LineRead::TooLong, vec![]));
         assert_eq!(got[2], (LineRead::Line, b"{}".to_vec()));
+    }
+
+    #[test]
+    fn extend_zeroizing_grows_by_copying_and_respects_limit() {
+        let mut buf = Vec::new();
+        extend_zeroizing(&mut buf, b"abc", 100);
+        assert_eq!(buf, b"abc");
+        // 上限より小さい最初の確保は、上限で切り詰める
+        assert_eq!(buf.capacity(), 100);
+        let mut buf = Vec::with_capacity(4);
+        buf.extend_from_slice(b"abcd");
+        extend_zeroizing(&mut buf, b"ef", 1 << 20);
+        assert_eq!(buf, b"abcdef");
+        assert_eq!(buf.capacity(), INITIAL_LINE_CAPACITY);
+        // 容量の中に収まるときは確保し直さない
+        let ptr = buf.as_ptr();
+        extend_zeroizing(&mut buf, &[b'x'; 100], 1 << 20);
+        assert_eq!(buf.as_ptr(), ptr);
+        // 倍に伸ばしても足りなければ、要る大きさを確保する
+        let big = vec![b'y'; 3 * INITIAL_LINE_CAPACITY];
+        extend_zeroizing(&mut buf, &big, 1 << 20);
+        assert_eq!(buf.len(), 106 + big.len());
+        assert!(buf.capacity() >= buf.len());
+    }
+
+    #[test]
+    fn long_line_is_read_without_preallocating_the_limit() {
+        use crate::protocol::MAX_LINE_BYTES;
+        let mut input = vec![b'a'; 200 * 1024];
+        input.push(b'\n');
+        let mut r = ZeroizingReader::new(&input[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut r, MAX_LINE_BYTES, &mut buf).unwrap(),
+            LineRead::Line
+        );
+        assert_eq!(buf.len(), 200 * 1024);
+        assert!(buf.capacity() < MAX_LINE_BYTES);
     }
 
     #[test]

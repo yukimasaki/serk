@@ -32,10 +32,10 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 use super::sys::{
     OwnedHandle, SecurityDescriptor, TokenUserBuf, current_user, token_user, win_err,
 };
-use crate::protocol::MAX_LINE_BYTES;
 
-/// パイプの送受信バッファの大きさ。1 行の上限に合わせる。
-const PIPE_BUFFER: u32 = MAX_LINE_BYTES as u32;
+/// パイプの送受信バッファの大きさ。バイト単位のパイプなので、これより長い行も、相手が読み進めるあいだに
+/// 分けて流れる（1 行の上限 `MAX_LINE_BYTES` に合わせて大きくしない）。
+const PIPE_BUFFER: u32 = 64 * 1024;
 
 /// Named Pipe の 1 インスタンスを作り、クライアントの接続を待つ。
 /// 接続したパイプと、パイプの相手の PID を返す。
