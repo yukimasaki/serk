@@ -1,59 +1,47 @@
-import { useEffect, useState } from "react";
-import { fetchHealth, type Health } from "./api";
-
-type State =
-  | { kind: "loading" }
-  | { kind: "ready"; health: Health }
-  | { kind: "error"; message: string };
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { ApiClient } from "./api/client";
+import { AuthScreen, UnlockScreen } from "./ui/AuthScreen";
+import { VaultScreen } from "./ui/VaultScreen";
+import type { VaultSession } from "./vault/session";
 
 export function App() {
-  const [state, setState] = useState<State>({ kind: "loading" });
+  const api = useMemo(() => new ApiClient(), []);
+  const [session, setSession] = useState<VaultSession | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    fetchHealth(controller.signal)
-      .then((health) => setState({ kind: "ready", health }))
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        setState({ kind: "error", message: err instanceof Error ? err.message : String(err) });
-      });
-    return () => controller.abort();
-  }, []);
-
-  return (
-    <main className="app">
-      <h1>serk</h1>
-      <section aria-labelledby="server-status">
-        <h2 id="server-status">サーバの状態</h2>
-        <StatusView state={state} />
-      </section>
-    </main>
+  useEffect(
+    () =>
+      api.setExpiredHandler(() => {
+        session?.lock();
+        setSession(null);
+        setNotice("セッションの有効期限が切れました。もう一度ログインしてください。");
+      }),
+    [api, session],
   );
+
+  if (!session) {
+    return (
+      <AuthScreen
+        api={api}
+        notice={notice}
+        onLogin={(s) => {
+          setNotice(null);
+          setSession(s);
+        }}
+      />
+    );
+  }
+  return <SignedIn session={session} onLogout={() => setSession(null)} />;
 }
 
-function StatusView({ state }: { state: State }) {
-  switch (state.kind) {
-    case "loading":
-      return <p role="status">確認中…</p>;
-    case "error":
-      return (
-        <p role="alert" className="status status-error">
-          接続できません：{state.message}
-        </p>
-      );
-    case "ready": {
-      const { health } = state;
-      const ok = health.status === "ok";
-      return (
-        <dl className={`status ${ok ? "status-ok" : "status-error"}`}>
-          <dt>状態</dt>
-          <dd>{ok ? "正常" : "一部停止"}</dd>
-          <dt>データベース</dt>
-          <dd>{health.database === "ok" ? "正常" : "接続できません"}</dd>
-          <dt>バージョン</dt>
-          <dd>{health.version}</dd>
-        </dl>
-      );
-    }
+function SignedIn({ session, onLogout }: { session: VaultSession; onLogout: () => void }) {
+  const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  const logout = async () => {
+    await session.logout();
+    onLogout();
+  };
+  if (snapshot.locked) {
+    return <UnlockScreen session={session} onLogout={logout} />;
   }
+  return <VaultScreen session={session} snapshot={snapshot} onLogout={logout} />;
 }

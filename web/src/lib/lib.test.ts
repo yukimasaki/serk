@@ -1,0 +1,68 @@
+import { describe, expect, it } from "vitest";
+import { matches, searchableText } from "../vault/search";
+import { emptyPayload, type ItemPayload } from "../vault/types";
+import { fromBase64Url, randomId, toBase64Url } from "./encoding";
+import { formatSecretKey, parseSecretKey } from "./secretKey";
+
+describe("base64url", () => {
+  it("パディングなしで往復する", () => {
+    for (const len of [0, 1, 2, 3, 16, 32]) {
+      const bytes = Uint8Array.from({ length: len }, (_, i) => (i * 37 + 250) & 0xff);
+      const text = toBase64Url(bytes);
+      expect(text).not.toMatch(/[+/=]/);
+      expect(fromBase64Url(text)).toEqual(bytes);
+    }
+  });
+
+  it("ID はサーバが受け付ける文字だけで作る", () => {
+    expect(randomId()).toMatch(/^[A-Za-z0-9_-]{1,128}$/);
+  });
+});
+
+describe("Secret Key の表記", () => {
+  it("5 文字ずつ区切った base32 で往復し、小文字や空白も読む", () => {
+    const bytes = Uint8Array.from({ length: 16 }, (_, i) => i * 17);
+    const text = formatSecretKey(bytes);
+    expect(text).toMatch(/^[A-Z2-7]{5}(-[A-Z2-7]{5}){4}-[A-Z2-7]$/);
+    expect(parseSecretKey(text)).toEqual(bytes);
+    expect(parseSecretKey(` ${text.toLowerCase().replace(/-/g, " ")} `)).toEqual(bytes);
+  });
+
+  it("長さ・文字・余りのビットが違えば読まない", () => {
+    const text = formatSecretKey(new Uint8Array(16));
+    expect(parseSecretKey(text.slice(0, -1))).toBeNull();
+    expect(parseSecretKey(`${text.slice(0, -1)}1`)).toBeNull();
+    // 最後の文字の下位 2 ビットは 0 でなければならない。
+    expect(parseSecretKey(`${text.slice(0, -1)}B`)).toBeNull();
+  });
+});
+
+describe("検索", () => {
+  const item: ItemPayload = {
+    ...emptyPayload(),
+    title: "本番 DB",
+    tags: ["infra"],
+    notes: "毎月ローテーション",
+    sections: [
+      {
+        name: "接続",
+        fields: [
+          { name: "host", value: "db.example.com", type: "url", protected: false },
+          { name: "password", value: "hunter2-secret", type: "hidden", protected: false },
+        ],
+      },
+    ],
+  };
+  const index = searchableText(item);
+
+  it("タイトル・タグ・メモ・フィールド名・秘密でない値で見つかる", () => {
+    for (const q of ["本番", "INFRA", "ローテーション", "password", "db.example", "本番 infra"]) {
+      expect(matches(index, q), q).toBe(true);
+    }
+  });
+
+  it("秘密の型の値では見つからない", () => {
+    expect(matches(index, "hunter2")).toBe(false);
+    expect(index).not.toContain("hunter2");
+  });
+});

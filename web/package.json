@@ -5,12 +5,13 @@
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "dev": "bun run wasm && vite",
+    "build": "bun run wasm && tsc --noEmit && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "bun run wasm && tsc --noEmit",
     "lint": "eslint .",
-    "test": "vitest run"
+    "test": "bun run wasm && vitest run",
+    "wasm": "bash scripts/build-wasm.sh"
   },
   "dependencies": {
     "react": "^19.3.1",
