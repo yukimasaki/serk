@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod items;
+mod page;
 pub mod sync;
 pub mod vaults;
 

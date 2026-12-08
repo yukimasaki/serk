@@ -1,4 +1,4 @@
-//! `web/dist` の中身が変わったら `serk-server` を再コンパイルさせる。
+//! `web/dist` の中身や `migrations/` が変わったら `serk-server` を再コンパイルさせる。
 //!
 //! `rust-embed` は埋め込んだファイルしか Cargo に依存先として知らせない。`web/dist` が無い状態で
 //! 一度ビルドすると、あとから WebUI をビルドしても再コンパイルされず、プレースホルダが残る。
@@ -13,6 +13,9 @@ use std::time::UNIX_EPOCH;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // `sqlx::migrate!` は stable Rust ではマイグレーションの追加を Cargo に知らせない。
+    // ディレクトリを見張らせ、SQL を足しただけでも再コンパイルして新しいマイグレーションを埋め込む。
+    println!("cargo:rerun-if-changed=migrations");
 
     // debug_assertions が有効なビルドでは、rust-embed はファイルを埋め込まず実行時にディスクから読む。
     // 再コンパイルは要らないので、見張らない（dist が無いあいだ毎回再コンパイルされるのを避ける）。

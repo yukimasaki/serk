@@ -70,17 +70,25 @@ CREATE TABLE vaults (
     version            INTEGER NOT NULL,
     -- Vault とその中のアイテムの最終変更の sync_seq（Vault の削除はこの値で照合する）
     sync_cursor        INTEGER NOT NULL,
+    -- encrypted_metadata と wrapped_key のバイト数の合計（差分同期のページ分けに使う）
+    data_bytes         INTEGER NOT NULL,
     created_at         INTEGER NOT NULL,
     updated_at         INTEGER NOT NULL,
     UNIQUE (user_id, id)
 );
-CREATE INDEX vaults_user_cursor ON vaults (user_id, sync_cursor);
+-- 差分同期のページ境界を、表を引かずに索引だけで決めるため、大きさも索引に含める。
+CREATE INDEX vaults_user_cursor ON vaults (user_id, sync_cursor, data_bytes);
+CREATE INDEX vaults_user_generation ON vaults (user_id, generation, data_bytes);
 
 CREATE TABLE items (
     pk                INTEGER PRIMARY KEY,
     vault_pk          INTEGER NOT NULL REFERENCES vaults (pk) ON DELETE CASCADE,
+    -- Vault の持ち主（vaults.user_id と同じ）。差分同期でユーザー単位に変更番号順で読むため
+    user_id           INTEGER NOT NULL,
     id                TEXT NOT NULL,
     encrypted_payload TEXT NOT NULL,
+    -- encrypted_payload のバイト数（ページ分けに使う）
+    payload_bytes     INTEGER NOT NULL,
     -- 最終変更の sync_seq
     version           INTEGER NOT NULL,
     created_at        INTEGER NOT NULL,
@@ -88,7 +96,9 @@ CREATE TABLE items (
     deleted_at        INTEGER,
     UNIQUE (vault_pk, id)
 );
-CREATE INDEX items_vault_version ON items (vault_pk, version);
+-- 一覧（Vault 単位）と差分同期（ユーザー単位）のページ境界を、索引だけで決めるための索引。
+CREATE INDEX items_vault_version ON items (vault_pk, version, deleted_at, payload_bytes);
+CREATE INDEX items_user_version ON items (user_id, version, payload_bytes);
 CREATE INDEX items_deleted_at ON items (deleted_at) WHERE deleted_at IS NOT NULL;
 
 -- 更新前の中身のスナップショット（ADR 0008）。revision_number は更新前の version。

@@ -3,8 +3,8 @@
 //! `GET /api/v1/sync?since=<cursor>` は、`cursor` より後に変わった Vault・アイテムと、
 //! 完全削除した Vault・アイテムの記録を返す。カーソルはユーザー単位の単調増加カウンタ。
 //!
-//! 応答はページに分ける。1 回に返すのは、変更の件数が `Settings::sync_page_max_changes`、
-//! 暗号文のバイト数が `Settings::sync_page_max_bytes` までで、カウンタの小さい順に返す。
+//! 応答はページに分ける。1 回に返すのは、変更の件数が `Settings::page_max_changes`、
+//! 暗号文のバイト数が `Settings::page_max_bytes` までで、カウンタの小さい順に返す。
 //! `cursor` は返した分の最後のカウンタまでしか進めない。`has_more` が `true` なら、返った
 //! `cursor` を `since` に渡して続きを取る。同じカウンタの変更（アイテムの変更と、それで進んだ
 //! Vault の `sync_cursor` など）は同じページにまとめ、ページの境目で分けない。
@@ -13,8 +13,17 @@
 //! 同じ ID で作り直されたものは、削除の記録より後のカウンタを持つので、この順で正しく残る。
 //! ソフトデリートしたアイテムは `items` に `deleted_at` 付きで入る。
 //!
-//! `vaults` には、Vault 自身が変わったものに加え、中のアイテムだけが変わったものも入る
-//! （`sync_cursor` で絞る）。クライアントは Vault ごとの `sync_cursor` も差分だけで更新できる。
+//! `vaults` に入るもの：
+//! - `sync_cursor` がページの範囲にある Vault（Vault 自身か、中のアイテムが変わった）
+//! - 作成（`generation`）がページの範囲にある Vault。クライアントがまだ持っていない Vault で、
+//!   このページのアイテムを復号するのに要る（ラップ済み鍵）。`sync_cursor` はページより先の
+//!   値のことがあるので、Vault ごとの `sync_cursor` は `has_more` が `false` になってから使う
+//!
+//! ページの範囲より前に作られた Vault は、前のページで届いている。
+//!
+//! ページの境目は、索引（`vaults_user_cursor`・`vaults_user_generation`・
+//! `items_user_version`・`tombstones_user_change`）を番号順に、上限 + 1 件まで読んで決める。
+//! 表の行や暗号文は、決めた範囲の分だけ読む。
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -23,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::AppState;
 use crate::api::auth::AuthUser;
 use crate::api::items::{ITEM_COLUMNS, Item};
+use crate::api::page::{Candidate, ROW_OVERHEAD, merge_sources, plan_page};
 use crate::api::vaults::{VAULT_COLUMNS, Vault};
 use crate::error::{ApiError, ApiResult};
 
@@ -52,15 +62,19 @@ pub struct SyncResponse {
     pub deleted: Vec<Deleted>,
 }
 
-/// 1 件の JSON に見込む、暗号文以外の大きさ（ID・時刻・キー名）。
-const ROW_OVERHEAD: i64 = 512;
-
-/// ページを決めるための、変更ごとのカウンタと大きさ。
-#[derive(sqlx::FromRow)]
-struct ChangeSize {
-    seq: i64,
-    size: i64,
-}
+/// ページの境目を決めるための、索引だけを番号順に読むクエリ。
+///
+/// どれも `ROW_OVERHEAD`・`user_id`・`since`・件数の上限を順に受け取る。
+const BOUNDARY_QUERIES: [&str; 4] = [
+    "SELECT sync_cursor AS seq, data_bytes + ? AS size FROM vaults
+         WHERE user_id = ? AND sync_cursor > ? ORDER BY sync_cursor LIMIT ?",
+    "SELECT generation AS seq, data_bytes + ? AS size FROM vaults
+         WHERE user_id = ? AND generation > ? ORDER BY generation LIMIT ?",
+    "SELECT version AS seq, payload_bytes + ? AS size FROM items
+         WHERE user_id = ? AND version > ? ORDER BY version LIMIT ?",
+    "SELECT change_seq AS seq, ? AS size FROM tombstones
+         WHERE user_id = ? AND change_seq > ? ORDER BY change_seq LIMIT ?",
+];
 
 pub async fn sync(
     State(state): State<AppState>,
@@ -70,8 +84,8 @@ pub async fn sync(
     if q.since < 0 {
         return Err(ApiError::BadRequest("invalid_cursor"));
     }
-    let max_changes = state.settings.sync_page_max_changes.max(1);
-    let max_bytes = i64::try_from(state.settings.sync_page_max_bytes).unwrap_or(i64::MAX);
+    let max_changes = state.settings.page_max_changes.max(1);
+    let max_bytes = i64::try_from(state.settings.page_max_bytes).unwrap_or(i64::MAX);
 
     // 一貫した断面を読むため、読み取りもトランザクションにまとめる。
     let mut tx = state.pool.begin().await?;
@@ -84,57 +98,42 @@ pub async fn sync(
         return Err(ApiError::Gone("cursor_ahead"));
     }
 
-    // 暗号文を読む前に、カウンタと大きさだけでページの終わりを決める。
-    // 同じカウンタの変更は最大 3 件（Vault・アイテム・削除記録）なので、3 件多く読めば、
-    // 最後のまとまりが途中で切れているかを判定できる。
-    let fetch_limit = i64::try_from(max_changes.saturating_add(3)).unwrap_or(i64::MAX);
-    let sizes: Vec<ChangeSize> = sqlx::query_as(
-        "SELECT seq, size FROM (
-             SELECT sync_cursor AS seq,
-                    length(encrypted_metadata) + length(wrapped_key) + ? AS size
-             FROM vaults WHERE user_id = ? AND sync_cursor > ?
-             UNION ALL
-             SELECT i.version AS seq, length(i.encrypted_payload) + ? AS size
-             FROM items i JOIN vaults v ON v.pk = i.vault_pk
-             WHERE v.user_id = ? AND i.version > ?
-             UNION ALL
-             SELECT change_seq AS seq, ? AS size
-             FROM tombstones WHERE user_id = ? AND change_seq > ?
-         ) ORDER BY seq LIMIT ?",
-    )
-    .bind(ROW_OVERHEAD)
-    .bind(user.user_id)
-    .bind(q.since)
-    .bind(ROW_OVERHEAD)
-    .bind(user.user_id)
-    .bind(q.since)
-    .bind(ROW_OVERHEAD)
-    .bind(user.user_id)
-    .bind(q.since)
-    .bind(fetch_limit)
-    .fetch_all(&mut *tx)
-    .await?;
-    let truncated = i64::try_from(sizes.len()).unwrap_or(i64::MAX) >= fetch_limit;
-    let page = plan_page(&sizes, truncated, max_changes, max_bytes);
-
-    let (upto, has_more) = match page {
+    // 暗号文を読む前に、索引だけからページの終わりを決める。
+    let limit = max_changes.saturating_add(1);
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut sources = Vec::with_capacity(4);
+    for sql in BOUNDARY_QUERIES {
+        let rows: Vec<Candidate> = sqlx::query_as(sql)
+            .bind(ROW_OVERHEAD)
+            .bind(user.user_id)
+            .bind(q.since)
+            .bind(limit_i64)
+            .fetch_all(&mut *tx)
+            .await?;
+        sources.push(rows);
+    }
+    let (candidates, more_beyond) = merge_sources(sources, limit);
+    let (upto, has_more) = match plan_page(&candidates, more_beyond, max_changes, max_bytes) {
         Some(upto) => (upto, true),
         None => (current, false),
     };
 
     let vaults: Vec<Vault> = sqlx::query_as(&format!(
         "SELECT {VAULT_COLUMNS} FROM vaults
-         WHERE user_id = ? AND sync_cursor > ? AND sync_cursor <= ?
-         ORDER BY sync_cursor"
+         WHERE user_id = ?
+           AND ((sync_cursor > ? AND sync_cursor <= ?) OR (generation > ? AND generation <= ?))
+         ORDER BY generation"
     ))
     .bind(user.user_id)
+    .bind(q.since)
+    .bind(upto)
     .bind(q.since)
     .bind(upto)
     .fetch_all(&mut *tx)
     .await?;
     let items: Vec<Item> = sqlx::query_as(&format!(
         "SELECT {ITEM_COLUMNS} FROM items i JOIN vaults v ON v.pk = i.vault_pk
-         WHERE v.user_id = ? AND i.version > ? AND i.version <= ? ORDER BY i.version"
+         WHERE i.user_id = ? AND i.version > ? AND i.version <= ? ORDER BY i.version"
     ))
     .bind(user.user_id)
     .bind(q.since)
@@ -161,77 +160,33 @@ pub async fn sync(
     }))
 }
 
-/// ページの最後のカウンタを決める。すべて返せるなら `None`。
-///
-/// `sizes` はカウンタの小さい順。`truncated` なら、`sizes` の後ろにも変更がある。
-/// 同じカウンタの変更はまとめて入れるか入れないかを決め、最初のまとまりは上限を超えても入れる
-/// （本体の取得はカウンタの範囲で絞るので、まとまりの一部だけを返すことはない）。
-fn plan_page(
-    sizes: &[ChangeSize],
-    truncated: bool,
-    max_changes: usize,
-    max_bytes: i64,
-) -> Option<i64> {
-    let mut count = 0usize;
-    let mut bytes = 0i64;
-    let mut last_included: Option<i64> = None;
-    let mut i = 0;
-    while i < sizes.len() {
-        let seq = sizes[i].seq;
-        let mut j = i;
-        let mut group_bytes = 0i64;
-        while j < sizes.len() && sizes[j].seq == seq {
-            group_bytes = group_bytes.saturating_add(sizes[j].size);
-            j += 1;
-        }
-        let group_count = j - i;
-        // 読んだ範囲の末尾で切れたまとまりは、完全かどうか分からないので入れない。
-        let maybe_partial = truncated && j == sizes.len();
-        let over =
-            count + group_count > max_changes || bytes.saturating_add(group_bytes) > max_bytes;
-        if last_included.is_some() && (over || maybe_partial) {
-            return last_included;
-        }
-        count += group_count;
-        bytes = bytes.saturating_add(group_bytes);
-        last_included = Some(seq);
-        i = j;
-    }
-    if truncated { last_included } else { None }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sizes(rows: &[(i64, i64)]) -> Vec<ChangeSize> {
-        rows.iter()
-            .map(|&(seq, size)| ChangeSize { seq, size })
-            .collect()
-    }
-
-    #[test]
-    fn returns_everything_when_under_limits() {
-        assert_eq!(plan_page(&sizes(&[(1, 10), (2, 10)]), false, 10, 100), None);
-    }
-
-    #[test]
-    fn stops_at_count_and_byte_limits_without_splitting_a_seq() {
-        // 件数：2 件まで。seq 2 は 2 件のまとまりなので分けない。
-        let rows = sizes(&[(1, 10), (2, 10), (2, 10), (3, 10)]);
-        assert_eq!(plan_page(&rows, false, 2, 1000), Some(1));
-        // バイト数：25 まで。
-        assert_eq!(plan_page(&rows, false, 10, 25), Some(1));
-        // 最初のまとまりは上限を超えても返す。
-        assert_eq!(
-            plan_page(&sizes(&[(5, 999), (6, 1)]), false, 10, 10),
-            Some(5)
-        );
-    }
-
-    #[test]
-    fn does_not_include_a_possibly_partial_last_group() {
-        let rows = sizes(&[(1, 10), (2, 10), (3, 10)]);
-        assert_eq!(plan_page(&rows, true, 10, 1000), Some(2));
+    /// 境目のクエリは、索引を番号順に読むだけで、表全体の並べ替え（一時 B-tree）をしない。
+    #[tokio::test]
+    async fn boundary_queries_read_only_covering_indexes() {
+        let pool = crate::db::connect_in_memory().await.unwrap();
+        for sql in BOUNDARY_QUERIES {
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .bind(ROW_OVERHEAD)
+                    .bind(1)
+                    .bind(0)
+                    .bind(10)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
+            assert!(
+                detail.iter().any(|d| d.contains("USING COVERING INDEX")),
+                "{sql}: {detail:?}"
+            );
+            assert!(
+                !detail.iter().any(|d| d.contains("TEMP B-TREE")),
+                "{sql}: {detail:?}"
+            );
+        }
     }
 }

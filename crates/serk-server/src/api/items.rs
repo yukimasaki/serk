@@ -21,7 +21,8 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
 use crate::api::auth::AuthUser;
-use crate::api::vaults::{vault_pk, vault_pk_generation};
+use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page};
+use crate::api::vaults::{byte_len, vault_pk, vault_pk_generation};
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -114,30 +115,80 @@ async fn touch(tx: &mut Transaction<'_, Sqlite>, user_id: i64, vault_pk: i64) ->
 pub struct ListQuery {
     #[serde(default)]
     pub include_deleted: bool,
+    /// 前のページの `cursor`。この値より大きい `version` のアイテムを返す。
+    #[serde(default)]
+    pub after: i64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ItemPage {
+    /// `version` の小さい順。
+    pub items: Vec<Item>,
+    /// 次のページを取るときに `after` に渡す値。
+    pub cursor: i64,
+    /// 続きがある。
+    pub has_more: bool,
+}
+
+/// 一覧のページの境目を決めるクエリ（`ROW_OVERHEAD`・`vault_pk`・`after`・件数の上限）。
+fn list_boundary_query(filter: &str) -> String {
+    format!(
+        "SELECT version AS seq, payload_bytes + ? AS size FROM items
+         WHERE vault_pk = ? AND version > ?{filter} ORDER BY version LIMIT ?"
+    )
+}
+
+/// Vault のアイテムの一覧。差分同期と同じく、件数とバイト数の上限でページに分ける。
+///
+/// `version` の小さい順に返す。一覧を取っているあいだに変わったアイテムは `version` が
+/// 大きくなるので、後のページでもう一度返る（取りこぼしはしない）。
 pub async fn list(
     State(state): State<AppState>,
     user: AuthUser,
     Path(vault_id): Path<String>,
     Query(q): Query<ListQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let mut tx = state.pool.begin().await?;
-    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+) -> ApiResult<Json<ItemPage>> {
+    if q.after < 0 {
+        return Err(ApiError::BadRequest("invalid_cursor"));
+    }
+    let max_changes = state.settings.page_max_changes.max(1);
+    let max_bytes = i64::try_from(state.settings.page_max_bytes).unwrap_or(i64::MAX);
     let filter = if q.include_deleted {
         ""
     } else {
-        " AND i.deleted_at IS NULL"
+        " AND deleted_at IS NULL"
     };
+
+    let mut tx = state.pool.begin().await?;
+    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    // 索引（`items_vault_version`）だけからページの終わりを決める。
+    let limit = i64::try_from(max_changes.saturating_add(1)).unwrap_or(i64::MAX);
+    let candidates: Vec<Candidate> = sqlx::query_as(&list_boundary_query(filter))
+        .bind(ROW_OVERHEAD)
+        .bind(vpk)
+        .bind(q.after)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+    let upto = plan_page(&candidates, false, max_changes, max_bytes);
+    let last = upto.or(candidates.last().map(|c| c.seq)).unwrap_or(q.after);
+
     let items: Vec<Item> = sqlx::query_as(&format!(
         "SELECT {ITEM_COLUMNS} FROM items i JOIN vaults v ON v.pk = i.vault_pk
-         WHERE i.vault_pk = ?{filter} ORDER BY i.created_at, i.id"
+         WHERE i.vault_pk = ? AND i.version > ? AND i.version <= ?{filter}
+         ORDER BY i.version"
     ))
     .bind(vpk)
+    .bind(q.after)
+    .bind(last)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(serde_json::json!({ "items": items })))
+    Ok(Json(ItemPage {
+        items,
+        cursor: last,
+        has_more: upto.is_some(),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -167,12 +218,15 @@ pub async fn create(
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     let now = now_ms();
     let inserted = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO items (vault_pk, id, encrypted_payload, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?) RETURNING pk",
+        "INSERT INTO items (vault_pk, user_id, id, encrypted_payload, payload_bytes, version,
+                            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING pk",
     )
     .bind(vpk)
+    .bind(user.user_id)
     .bind(&req.id)
     .bind(&req.encrypted_payload)
+    .bind(byte_len(&req.encrypted_payload))
     .bind(seq)
     .bind(now)
     .bind(now)
@@ -254,13 +308,17 @@ pub async fn update(
     .await?;
 
     let seq = touch(&mut tx, user.user_id, vpk).await?;
-    sqlx::query("UPDATE items SET encrypted_payload = ?, version = ?, updated_at = ? WHERE pk = ?")
-        .bind(&req.encrypted_payload)
-        .bind(seq)
-        .bind(now)
-        .bind(st.pk)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE items SET encrypted_payload = ?, payload_bytes = ?, version = ?, updated_at = ?
+         WHERE pk = ?",
+    )
+    .bind(&req.encrypted_payload)
+    .bind(byte_len(&req.encrypted_payload))
+    .bind(seq)
+    .bind(now)
+    .bind(st.pk)
+    .execute(&mut *tx)
+    .await?;
     let item = fetch_item(&mut tx, st.pk).await?;
     tx.commit().await?;
     Ok(with_etag(item.version, StatusCode::OK, item))
@@ -433,4 +491,38 @@ pub async fn revisions(
     .await?;
     tx.commit().await?;
     Ok(Json(serde_json::json!({ "revisions": revisions })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一覧の境目のクエリも、索引だけを番号順に読む。
+    #[tokio::test]
+    async fn list_boundary_query_reads_only_the_covering_index() {
+        let pool = crate::db::connect_in_memory().await.unwrap();
+        for filter in ["", " AND deleted_at IS NULL"] {
+            let sql = list_boundary_query(filter);
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .bind(ROW_OVERHEAD)
+                    .bind(1)
+                    .bind(0)
+                    .bind(10)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
+            assert!(
+                detail
+                    .iter()
+                    .any(|d| d.contains("USING COVERING INDEX items_vault_version")),
+                "{detail:?}"
+            );
+            assert!(
+                !detail.iter().any(|d| d.contains("TEMP B-TREE")),
+                "{detail:?}"
+            );
+        }
+    }
 }

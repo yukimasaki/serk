@@ -40,6 +40,11 @@ pub struct Vault {
 pub(crate) const VAULT_COLUMNS: &str =
     "id, encrypted_metadata, wrapped_key, generation, version, sync_cursor, created_at, updated_at";
 
+/// 文字列のバイト数（DB の `data_bytes`・`payload_bytes` に入れる）。
+pub(crate) fn byte_len(value: &str) -> i64 {
+    i64::try_from(value.len()).unwrap_or(i64::MAX)
+}
+
 /// 自分の Vault の内部キー（`vaults.pk`）と世代（`vaults.generation`）を引く。無ければ 404。
 pub(crate) async fn vault_pk_generation(
     tx: &mut Transaction<'_, Sqlite>,
@@ -118,8 +123,8 @@ pub async fn create(
     let now = now_ms();
     let inserted = sqlx::query(
         "INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, generation, version,
-                             sync_cursor, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             sync_cursor, data_bytes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(user.user_id)
     .bind(&req.id)
@@ -128,6 +133,7 @@ pub async fn create(
     .bind(seq)
     .bind(seq)
     .bind(seq)
+    .bind(byte_len(&req.encrypted_metadata) + byte_len(&req.wrapped_key))
     .bind(now)
     .bind(now)
     .execute(&mut *tx)
@@ -192,11 +198,19 @@ pub async fn update(
         "UPDATE vaults
          SET encrypted_metadata = COALESCE(?, encrypted_metadata),
              wrapped_key = COALESCE(?, wrapped_key),
+             data_bytes = ?,
              version = ?, sync_cursor = ?, updated_at = ?
          WHERE user_id = ? AND id = ?",
     )
     .bind(&req.encrypted_metadata)
     .bind(&req.wrapped_key)
+    .bind(
+        byte_len(
+            req.encrypted_metadata
+                .as_ref()
+                .unwrap_or(&current.encrypted_metadata),
+        ) + byte_len(req.wrapped_key.as_ref().unwrap_or(&current.wrapped_key)),
+    )
     .bind(seq)
     .bind(seq)
     .bind(now_ms())

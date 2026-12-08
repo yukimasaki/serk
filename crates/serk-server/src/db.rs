@@ -19,17 +19,14 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     let options = SqliteConnectOptions::from_str(database_url)?
         .journal_mode(SqliteJournalMode::Wal)
         .foreign_keys(true);
-    let path = if is_memory_url(database_url) {
-        None
-    } else {
-        db_file_path(&options)
+    let target = DbTarget::of(&options)?;
+    let path = match &target {
+        DbTarget::File { path, .. } => Some(path.clone()),
+        DbTarget::Memory => None,
     };
-    if let Some(path) = &path {
-        // `mode=rwc`（無ければ作る）のときだけ、先に 0600 で空のファイルを作る。
-        let may_create = database_url
-            .split_once('?')
-            .is_some_and(|(_, q)| q.split('&').any(|p| p.eq_ignore_ascii_case("mode=rwc")));
-        restrict_permissions(path, may_create).map_err(sqlx::Error::Io)?;
+    if let DbTarget::File { path, create } = &target {
+        // 無ければ作る（`mode=rwc`）ときだけ、先に 0600 で空のファイルを作る。
+        restrict_permissions(path, *create).map_err(sqlx::Error::Io)?;
     }
     let pool = SqlitePoolOptions::new().connect_with(options).await?;
     if let Some(path) = &path {
@@ -41,27 +38,51 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     Ok(pool)
 }
 
-/// 接続 URL がインメモリ DB（`sqlite::memory:` や `?mode=memory`）を指すか。
-///
-/// インメモリ DB でもファイル名を持つことがある（名前付きの共有メモリ）。そのときに同じ名前の
-/// ファイルの権限を変えないよう、URL の `mode` を見て判定する。
-fn is_memory_url(database_url: &str) -> bool {
-    let (path, query) = database_url.split_once('?').unwrap_or((database_url, ""));
-    path.ends_with(":memory:")
-        || query
-            .split('&')
-            .any(|pair| pair.eq_ignore_ascii_case("mode=memory"))
+/// 接続先。`SqliteConnectOptions` が URL を解析した結果から決める。
+#[derive(Debug, PartialEq, Eq)]
+enum DbTarget {
+    /// インメモリ DB（ファイルを開かない）。
+    Memory,
+    /// ファイル DB。`create` なら、無いときに作る（`mode=rwc`）。
+    File {
+        path: std::path::PathBuf,
+        create: bool,
+    },
 }
 
-/// ファイル DB ならそのパスを返す（インメモリなら `None`）。
-fn db_file_path(options: &SqliteConnectOptions) -> Option<std::path::PathBuf> {
-    let path = options.get_filename();
-    let name = path.to_string_lossy();
-    if name.is_empty() || name == ":memory:" || name.starts_with("file::memory:") {
-        None
-    } else {
-        Some(path.to_path_buf())
+impl DbTarget {
+    /// sqlx が URL を解析した結果（`in_memory`・`create_if_missing`）で判定する。
+    ///
+    /// sqlx はこの 2 つを読む API を公開していないので、ファイル名を空にした写しの `Debug`
+    /// 表記から読む。URL を自前で解釈しないので、sqlx がファイル DB として開くものは必ず
+    /// ファイルとして扱う。sqlx の更新で表記が変わって読めなければ、起動を止める。
+    fn of(options: &SqliteConnectOptions) -> Result<Self, sqlx::Error> {
+        let debug = format!("{:?}", options.clone().filename(""));
+        let flags = debug
+            .strip_prefix("SqliteConnectOptions { filename: \"\", ")
+            .ok_or_else(unreadable_options)?;
+        let flag = |name: &str| -> Result<bool, sqlx::Error> {
+            let value = flags
+                .split(", ")
+                .find_map(|part| part.strip_prefix(name)?.strip_prefix(": "))
+                .ok_or_else(unreadable_options)?;
+            value.parse().map_err(|_| unreadable_options())
+        };
+        if flag("in_memory")? {
+            Ok(Self::Memory)
+        } else {
+            Ok(Self::File {
+                path: options.get_filename().to_path_buf(),
+                create: flag("create_if_missing")?,
+            })
+        }
     }
+}
+
+fn unreadable_options() -> sqlx::Error {
+    sqlx::Error::Configuration(
+        "SQLite の接続設定を読めません（sqlx の版を確かめてください）".into(),
+    )
 }
 
 /// DB ファイルと付随ファイル（`-wal`・`-shm`・`-journal`）を所有者専用（`0600`）にする。
@@ -169,22 +190,42 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
+    fn target(url: &str) -> DbTarget {
+        DbTarget::of(&SqliteConnectOptions::from_str(url).unwrap()).unwrap()
+    }
+
     #[test]
-    fn memory_urls_are_not_treated_as_files() {
+    fn target_follows_sqlx_parsing() {
         for url in [
             "sqlite::memory:",
+            "sqlite://:memory:",
             "sqlite://serk.db?mode=memory",
             "sqlite://serk.db?cache=shared&mode=memory",
         ] {
-            assert!(is_memory_url(url), "{url}");
+            assert_eq!(target(url), DbTarget::Memory, "{url}");
         }
-        for url in [
-            "sqlite://serk.db?mode=rwc",
-            "sqlite://serk.db",
-            "sqlite://memory.db",
-        ] {
-            assert!(!is_memory_url(url), "{url}");
-        }
+        assert_eq!(
+            target("sqlite://serk.db?mode=rwc"),
+            DbTarget::File {
+                path: "serk.db".into(),
+                create: true
+            }
+        );
+        assert_eq!(
+            target("sqlite://serk.db"),
+            DbTarget::File {
+                path: "serk.db".into(),
+                create: false
+            }
+        );
+        // ファイル名が `:memory:` で終わっても、sqlx はファイルとして開く。
+        assert_eq!(
+            target("sqlite://data/x:memory:?mode=rwc"),
+            DbTarget::File {
+                path: "data/x:memory:".into(),
+                create: true
+            }
+        );
     }
 
     /// 名前付きのインメモリ DB は、同じ名前のファイルの権限を変えない。

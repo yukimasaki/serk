@@ -1854,8 +1854,8 @@ async fn auth_bodies_are_checked_without_echoing_input() {
 async fn delta_sync_pages_by_count_and_bytes() {
     for (max_changes, max_bytes) in [(3, usize::MAX), (500, 4 * 1024)] {
         let app = app_with(Settings {
-            sync_page_max_changes: max_changes,
-            sync_page_max_bytes: max_bytes,
+            page_max_changes: max_changes,
+            page_max_bytes: max_bytes,
             ..Settings::for_tests()
         })
         .await;
@@ -1960,4 +1960,150 @@ async fn escaped_secret_fields_are_read_correctly() {
         )
         .await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn item_list_pages_by_count_and_bytes() {
+    for (max_changes, max_bytes) in [(3, usize::MAX), (500, 4 * 1024)] {
+        let app = app_with(Settings {
+            page_max_changes: max_changes,
+            page_max_bytes: max_bytes,
+            ..Settings::for_tests()
+        })
+        .await;
+        let (c, token) = signup(&app, "sara@example.com").await;
+        let vk = create_vault(&app, &c, &token, "v").await;
+        for i in 0..7 {
+            create_item(&app, &token, &vk, "v", &format!("i{i}"), &"s".repeat(800)).await;
+        }
+        // 1 つをゴミ箱へ。
+        let v = item_version(&app, &token, "v", "i3").await;
+        app.call(
+            Method::DELETE,
+            "/api/v1/vaults/v/items/i3",
+            Some(&token),
+            Some(v),
+            None,
+        )
+        .await;
+
+        for include_deleted in [false, true] {
+            let mut after = 0;
+            let mut seen = Vec::new();
+            let mut pages = 0;
+            loop {
+                let res = app
+                    .call(
+                        Method::GET,
+                        &format!(
+                            "/api/v1/vaults/v/items?after={after}&include_deleted={include_deleted}"
+                        ),
+                        Some(&token),
+                        None,
+                        None,
+                    )
+                    .await;
+                assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+                pages += 1;
+                seen.extend(ids(&res.body, "items"));
+                after = res.body["cursor"].as_i64().unwrap();
+                if !res.body["has_more"].as_bool().unwrap() {
+                    break;
+                }
+                assert!(pages < 50);
+            }
+            assert!(
+                pages > 1,
+                "ページに分かれるはず（{max_changes}, {max_bytes}）"
+            );
+            seen.sort();
+            let mut expected: Vec<String> = (0..7)
+                .filter(|i| include_deleted || *i != 3)
+                .map(|i| format!("i{i}"))
+                .collect();
+            expected.sort();
+            assert_eq!(seen, expected, "include_deleted={include_deleted}");
+        }
+    }
+}
+
+/// どのページでも、アイテムの Vault は同じページか前のページで届いている。
+#[tokio::test]
+async fn delta_sync_pages_include_the_vaults_their_items_need() {
+    let app = app_with(Settings {
+        page_max_changes: 2,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (c, token) = signup(&app, "tina@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for i in 0..5 {
+        create_item(&app, &token, &vk, "v", &format!("a{i}"), "x").await;
+    }
+    // 途中まで同期した端末のカーソル。
+    let mid = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+
+    // 別の端末が Vault を消し、同じ ID で作り直してアイテムを足した。
+    let info = vault_info(&app, &token, "v").await;
+    delete_vault(
+        &app,
+        &token,
+        "v",
+        info["version"].as_i64(),
+        info["sync_cursor"].as_i64(),
+    )
+    .await;
+    let vk2 = create_vault(&app, &c, &token, "v").await;
+    let w = create_vault(&app, &c, &token, "w").await;
+    for i in 0..5 {
+        create_item(&app, &token, &vk2, "v", &format!("b{i}"), "y").await;
+        create_item(&app, &token, &w, "w", &format!("c{i}"), "z").await;
+    }
+
+    for start in [0, mid] {
+        // クライアントの手順：deleted → vaults → items の順に、ページごとに当てる。
+        let mut known: std::collections::BTreeMap<String, i64> = Default::default();
+        if start == mid {
+            known.insert("v".into(), info["generation"].as_i64().unwrap());
+        }
+        let mut since = start;
+        let mut pages = 0;
+        loop {
+            let res = sync(&app, &token, since).await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+            pages += 1;
+            for d in res.body["deleted"].as_array().unwrap() {
+                if d["item_id"].is_null() {
+                    known.remove(d["vault_id"].as_str().unwrap());
+                }
+            }
+            for v in res.body["vaults"].as_array().unwrap() {
+                known.insert(
+                    v["id"].as_str().unwrap().to_owned(),
+                    v["generation"].as_i64().unwrap(),
+                );
+            }
+            for it in res.body["items"].as_array().unwrap() {
+                let vault_id = it["vault_id"].as_str().unwrap();
+                let generation = known.get(vault_id).copied();
+                // アイテムの Vault を、いまの世代（新しい Vault Key）で持っている。
+                let current = vault_info(&app, &token, vault_id).await["generation"].as_i64();
+                assert_eq!(generation, current, "page {pages}: {vault_id}");
+                let key = if vault_id == "w" { &w } else { &vk2 };
+                secret_of(
+                    key,
+                    vault_id,
+                    it["id"].as_str().unwrap(),
+                    &it["encrypted_payload"],
+                );
+            }
+            since = res.body["cursor"].as_i64().unwrap();
+            if !res.body["has_more"].as_bool().unwrap() {
+                break;
+            }
+            assert!(pages < 100);
+        }
+        assert!(pages > 3);
+    }
+    let _ = vk;
 }

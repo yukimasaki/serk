@@ -115,11 +115,11 @@ pub struct Settings {
     pub trash_retention: Option<Duration>,
     /// ゴミ箱の掃除などの定期処理の間隔。
     pub maintenance_interval: Duration,
-    /// 差分同期の 1 回の応答に入れる変更（Vault・アイテム・削除記録）の件数の上限。
-    pub sync_page_max_changes: usize,
-    /// 差分同期の 1 回の応答に入れる暗号文のバイト数の目安の上限。1 件だけで超えるときは
-    /// その 1 件だけを返す（アイテムの暗号文は 1 つ 1.5 MiB まで）。
-    pub sync_page_max_bytes: usize,
+    /// 差分同期とアイテム一覧の 1 回の応答に入れる変更（Vault・アイテム・削除記録）の件数の上限。
+    pub page_max_changes: usize,
+    /// 差分同期とアイテム一覧の 1 回の応答に入れる暗号文のバイト数の目安の上限。1 件だけで
+    /// 超えるときはその 1 件だけを返す（アイテムの暗号文は 1 つ 1.5 MiB まで）。
+    pub page_max_bytes: usize,
 }
 
 impl Default for Settings {
@@ -147,8 +147,8 @@ impl Default for Settings {
                 DEFAULT_TRASH_RETENTION_DAYS * 24 * 60 * 60,
             )),
             maintenance_interval: Duration::from_secs(60 * 60),
-            sync_page_max_changes: 500,
-            sync_page_max_bytes: 8 * 1024 * 1024,
+            page_max_changes: 500,
+            page_max_bytes: 8 * 1024 * 1024,
         }
     }
 }
