@@ -21,7 +21,8 @@ use crate::policy::PolicyConfig;
 use crate::protocol::{MAX_LINE_BYTES, too_long_response};
 use crate::service::{ConnectionInfo, Control, Service};
 
-const USAGE: &str = "使い方: serk-win-agent.exe [--pipe <name>] [--data-dir <dir>]";
+const USAGE: &str =
+    "使い方: serk-win-agent.exe [--pipe <name>] [--data-dir <dir>] [--hello-key-name <name>]";
 
 /// 新しいパイプのインスタンスを作れないことが、これだけ続いたら終了する。
 const MAX_ACCEPT_FAILURES: u32 = 50;
@@ -39,12 +40,15 @@ pub fn main() -> ExitCode {
 struct Args {
     pipe: Option<String>,
     data_dir: Option<PathBuf>,
+    /// 解錠に使う Windows Hello の鍵の名前。実機の確かめで普段使いの鍵と分けるときだけ渡す。
+    hello_key_name: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         pipe: None,
         data_dir: None,
+        hello_key_name: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -54,6 +58,16 @@ fn parse_args() -> Result<Args, String> {
                 args.data_dir = Some(PathBuf::from(
                     it.next().ok_or("--data-dir には値が要ります")?,
                 ))
+            }
+            "--hello-key-name" => {
+                let name = it.next().ok_or("--hello-key-name には値が要ります")?;
+                if !crate::pipe::is_hello_key_name(&name) {
+                    return Err(
+                        "--hello-key-name は serk-win-agent- で始まり、英数字と - _ . だけの 64 文字以内にしてください"
+                            .into(),
+                    );
+                }
+                args.hello_key_name = Some(name);
             }
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("不明な引数です\n{USAGE}")),
@@ -117,7 +131,10 @@ fn run() -> Result<(), String> {
             "serk-win-agent: 承認ダイアログの親のウィンドウを作れませんでした（親なしで出します）"
         );
     }
-    let platform = WinPlatform::new(data_dir, policy.unlock_method, sid);
+    let key_name = args
+        .hello_key_name
+        .unwrap_or_else(|| super::hello::KEY_NAME.to_string());
+    let platform = WinPlatform::new(data_dir, policy.unlock_method, sid, key_name);
     let service = Arc::new(Service::new(policy, policy_bytes, platform));
     let me = Arc::new(me);
 

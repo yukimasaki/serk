@@ -139,6 +139,16 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 
 `keys.json` があるのに `unlock-key.dpapi` が無いときは、アンロック鍵を作り直さず `unlock_key_unavailable` を返す。
 
+## 起動の引数
+
+| 引数 | 既定 | 中身 |
+|---|---|---|
+| `--pipe <name>` | 利用者の SID から決めた名前 | 待ち受ける Named Pipe（`\\.\pipe\<英数字と - _ .>`） |
+| `--data-dir <dir>` | `%LOCALAPPDATA%\serk\agent` | データのフォルダ |
+| `--hello-key-name <name>` | `serk-win-agent-unlock-v1` | `key_credential` の解錠に使う Windows Hello の鍵の名前。実機の確かめ（`docs/windows-probe.md`）で、普段使いの鍵と分けるときだけ渡す。`serk-win-agent-` で始まり、英数字と `-` `_` `.` だけの 64 文字以内 |
+
+鍵の名前を変えると、前の名前の鍵で保護した `unlock-key.dpapi` は取り出せない。普段使いのデータのフォルダでは名前を変えない。
+
 ## ビルドと確認
 
 ```bash

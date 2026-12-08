@@ -166,9 +166,14 @@ fn key_status_error(api: &str, s: KeyCredentialStatus) -> PlatformError {
 ///    （24H2 / 25H2 で `0x80098044` になる）。直前に無いことを確かめているので既存の鍵を消さない
 /// 3. 1〜2 は名前付き mutex で直列化する
 ///
+/// `key_name` は鍵の名前（既定は [`KEY_NAME`]。`--hello-key-name` で変えられる）。
+///
 /// 戻り値は `(署名から作った値, 鍵を新しく作ったか)`。
-pub fn key_credential_secret(sid: &str) -> Result<(Zeroizing<[u8; 32]>, bool), PlatformError> {
-    let name = HSTRING::from(KEY_NAME);
+pub fn key_credential_secret(
+    sid: &str,
+    key_name: &str,
+) -> Result<(Zeroizing<[u8; 32]>, bool), PlatformError> {
+    let name = HSTRING::from(key_name);
     let provision = KeyProvisionGuard::acquire(sid)?;
     let opened = KeyCredentialManager::OpenAsync(&name)
         .and_then(|op| op.join())
