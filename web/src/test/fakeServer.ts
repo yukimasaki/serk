@@ -10,6 +10,8 @@
 import { vi } from "vitest";
 import type { Deleted, KdfParams, ServerItem, ServerRevision, ServerVault } from "../api/client";
 
+type Matcher = (method: string, path: string) => boolean;
+
 type User = { email: string; kdf: KdfParams; authKey: string };
 
 export class FakeServer {
@@ -27,6 +29,29 @@ export class FakeServer {
   refresh = new Map<string, boolean>();
   requests: { method: string; path: string; headers: Record<string, string>; body: unknown }[] = [];
   private tokenCounter = 0;
+  private holds: { match: Matcher; gate: Promise<void>; after: boolean }[] = [];
+  private failures: { match: Matcher; kind: "network" | "server" | "after" }[] = [];
+
+  /**
+   * 次に `match` に当たるリクエストを、返した関数を呼ぶまで止める（応答の遅れをまねる）。
+   * `after` が `true` なら、サーバで応答を作ってから止める（その時点の内容が遅れて届く）。
+   */
+  hold(match: Matcher, after = false): () => void {
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.holds.push({ match, gate, after });
+    return release;
+  }
+
+  /**
+   * 次に `match` に当たるリクエストを失敗させる。`network` は通信エラー（処理しない）、
+   * `server` は 500（処理しない）、`after` はサーバで処理してから通信エラーにする（応答が失われる）。
+   */
+  failNext(match: Matcher, kind: "network" | "server" | "after"): void {
+    this.failures.push({ match, kind });
+  }
 
   install(): void {
     vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => this.handle(input, init)));
@@ -64,6 +89,33 @@ export class FakeServer {
     const headers = (init.headers ?? {}) as Record<string, string>;
     const body: unknown = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
     this.requests.push({ method, path: url.pathname + url.search, headers, body });
+    const hold = this.holds.findIndex((h) => h.match(method, url.pathname));
+    if (hold >= 0) {
+      const { gate, after } = this.holds.splice(hold, 1)[0]!;
+      if (after) {
+        const res = await this.process(url, method, headers, body);
+        await gate;
+        return res;
+      }
+      await gate;
+    }
+    const fail = this.failures.findIndex((f) => f.match(method, url.pathname));
+    if (fail >= 0) {
+      const { kind } = this.failures.splice(fail, 1)[0]!;
+      if (kind === "network") throw new TypeError("Failed to fetch");
+      if (kind === "server") return new Response(JSON.stringify({ error: "internal" }), { status: 500 });
+      await this.process(url, method, headers, body);
+      throw new TypeError("Failed to fetch");
+    }
+    return this.process(url, method, headers, body);
+  }
+
+  private async process(
+    url: URL,
+    method: string,
+    headers: Record<string, string>,
+    body: unknown,
+  ): Promise<Response> {
     const path = url.pathname.replace(/^\/api\/v1/, "");
     const json = (status: number, value: unknown) =>
       new Response(value === undefined ? null : JSON.stringify(value), {
@@ -92,6 +144,7 @@ export class FakeServer {
       const token = String(b.refresh_token);
       if (this.refresh.get(token) !== true) return json(401, { error: "unauthorized" });
       this.refresh.set(token, false);
+      this.access.clear();
       return json(200, this.issueTokens());
     }
 

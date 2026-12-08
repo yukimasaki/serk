@@ -55,8 +55,14 @@ export function VaultScreen({
     [snapshot.items, inTrash, vaultId, query],
   );
 
-  /** 操作を実行し、エラーは画面の上に出す。競合したときは最新の内容を表示する。 */
-  const run = async (action: () => Promise<void>, done?: string): Promise<boolean> => {
+  /**
+   * 操作を始めた画面（`from`）がまだ表示されているときだけ、`next` に切り替える。
+   * 保存を待つあいだに利用者が別のアイテムを開いていたら、その画面はそのままにする。
+   */
+  const replacePanel = (from: Panel, next: Panel) => setPanel((p) => (p === from ? next : p));
+
+  /** 操作を実行し、エラーは画面の上に出す。競合したときは、操作を始めた画面を最新の内容の表示に戻す。 */
+  const run = async (action: () => Promise<void>, done?: string, from?: Panel): Promise<boolean> => {
     setNotice(null);
     try {
       await action();
@@ -64,8 +70,8 @@ export function VaultScreen({
       return true;
     } catch (err) {
       setNotice({ tone: "error", text: errorText(err) });
-      if (err instanceof ConflictError && (panel.kind === "edit" || panel.kind === "history")) {
-        setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId });
+      if (err instanceof ConflictError && from && (from.kind === "edit" || from.kind === "history")) {
+        replacePanel(from, { kind: "view", vaultId: from.vaultId, itemId: from.itemId });
       }
       return false;
     }
@@ -95,14 +101,24 @@ export function VaultScreen({
         </button>
       </header>
 
-      {notice && (
-        <p role={notice.tone === "error" ? "alert" : "status"} className={`notice notice-${notice.tone} banner`}>
-          {notice.text}
-          <button type="button" className="small" onClick={() => setNotice(null)} aria-label="閉じる">
-            ×
-          </button>
-        </p>
-      )}
+      <div className="banners">
+        {snapshot.syncFailed && (
+          <p role="alert" className="notice notice-error banner">
+            同期に失敗しました
+            <button type="button" className="small" onClick={syncNow} disabled={syncing}>
+              再試行
+            </button>
+          </p>
+        )}
+        {notice && (
+          <p role={notice.tone === "error" ? "alert" : "status"} className={`notice notice-${notice.tone} banner`}>
+            {notice.text}
+            <button type="button" className="small" onClick={() => setNotice(null)} aria-label="閉じる">
+              ×
+            </button>
+          </p>
+        )}
+      </div>
 
       <nav className="sidebar" aria-label="Vault">
         <h2 className="sidebar-title">Vault</h2>
@@ -181,43 +197,55 @@ export function VaultScreen({
       <section className="detail" aria-label="詳細">
         {panel.kind === "new" && (
           <ItemEditor
+            key={`new/${panel.vaultId}`}
             title="新規アイテム"
             initial={emptyPayload()}
             onCancel={() => setPanel({ kind: "none" })}
             onSave={async (payload: ItemPayload) => {
+              const from = panel;
               let id = "";
-              const ok = await run(async () => {
-                id = await session.createItem(panel.vaultId, payload);
-              }, "アイテムを作成しました。");
-              if (ok) setPanel({ kind: "view", vaultId: panel.vaultId, itemId: id });
+              const ok = await run(
+                async () => {
+                  id = await session.createItem(from.vaultId, payload);
+                },
+                "アイテムを作成しました。",
+                from,
+              );
+              if (ok) replacePanel(from, { kind: "view", vaultId: from.vaultId, itemId: id });
             }}
           />
         )}
         {panel.kind === "edit" && current?.payload && (
           <ItemEditor
+            key={`edit/${panel.vaultId}/${panel.itemId}/${panel.baseVersion}`}
             title="編集"
             initial={current.payload}
             onCancel={() => setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId })}
             onSave={async (payload) => {
+              const from = panel;
               const ok = await run(
-                () => session.updateItem(panel.vaultId, panel.itemId, payload, panel.baseVersion),
+                () => session.updateItem(from.vaultId, from.itemId, payload, from.baseVersion),
                 "保存しました。",
+                from,
               );
-              if (ok) setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId });
+              if (ok) replacePanel(from, { kind: "view", vaultId: from.vaultId, itemId: from.itemId });
             }}
           />
         )}
         {panel.kind === "history" && current?.payload && (
           <HistoryPanel
+            key={`history/${panel.vaultId}/${panel.itemId}`}
             session={session}
             item={current}
             onClose={() => setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId })}
-            onRestore={async (payload) => {
+            onRestore={async (payload, baseVersion) => {
+              const from = panel;
               const ok = await run(
-                () => session.updateItem(panel.vaultId, panel.itemId, payload, current.server.version),
+                () => session.updateItem(from.vaultId, from.itemId, payload, baseVersion),
                 "履歴から復元しました。",
+                from,
               );
-              if (ok) setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId });
+              if (ok) replacePanel(from, { kind: "view", vaultId: from.vaultId, itemId: from.itemId });
             }}
           />
         )}
@@ -233,8 +261,9 @@ export function VaultScreen({
             onRestore={() => run(() => session.restoreItem(current.vaultId, current.id), "復元しました。")}
             onPurge={async () => {
               if (!window.confirm("完全に削除しますか？履歴も削除され、元に戻せません。")) return;
+              const from = panel;
               const ok = await run(() => session.purgeItem(current.vaultId, current.id), "完全に削除しました。");
-              if (ok) setPanel({ kind: "none" });
+              if (ok) replacePanel(from, { kind: "none" });
             }}
           />
         )}

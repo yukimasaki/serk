@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent } from "react";
-import type { ApiClient } from "../api/client";
-import { VaultSession, describeAuthError, registerAccount } from "../vault/session";
+import { ApiError, type ApiClient } from "../api/client";
+import { loadWasm } from "../wasm";
+import { VaultSession, describeAuthError, newSecretKey, registerAccount } from "../vault/session";
 import { CopyButton } from "./CopyButton";
 
 type Mode = "login" | "register";
@@ -16,34 +17,37 @@ export function AuthScreen({
 }) {
   const [mode, setMode] = useState<Mode>("login");
   const [email, setEmail] = useState("");
-  const [registeredKey, setRegisteredKey] = useState<string | null>(null);
+  const [registered, setRegistered] = useState(false);
 
   return (
     <main className="auth">
       <h1 className="brand">serk</h1>
       {notice && <p role="alert" className="notice notice-error">{notice}</p>}
-      {registeredKey ? (
-        <SecretKeyNotice
-          secretKey={registeredKey}
-          onDone={() => {
-            setMode("login");
-            setRegisteredKey(null);
-          }}
-        />
-      ) : mode === "login" ? (
+      {registered && mode === "login" && (
+        <p role="status" className="notice notice-info">
+          登録しました。
+        </p>
+      )}
+      {mode === "login" ? (
         <LoginForm
           api={api}
           email={email}
           onEmailChange={setEmail}
           onLogin={onLogin}
-          onSwitch={() => setMode("register")}
+          onSwitch={() => {
+            setRegistered(false);
+            setMode("register");
+          }}
         />
       ) : (
-        <RegisterForm
+        <RegisterFlow
           api={api}
           email={email}
           onEmailChange={setEmail}
-          onRegistered={setRegisteredKey}
+          onRegistered={() => {
+            setRegistered(true);
+            setMode("login");
+          }}
           onSwitch={() => setMode("login")}
         />
       )}
@@ -74,10 +78,10 @@ function LoginForm({
     setBusy(true);
     setError(null);
     try {
+      // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
       const session = await VaultSession.login(api, email.trim(), password, secretKey);
       setPassword("");
       setSecretKey("");
-      await session.sync();
       onLogin(session);
     } catch (err) {
       setError(describeAuthError(err));
@@ -104,7 +108,11 @@ function LoginForm({
 
 const MIN_PASSWORD_LENGTH = 12;
 
-function RegisterForm({
+/**
+ * 新規登録。Secret Key は登録の API を呼ぶ前に作って表示し、利用者が保管したことを確かめてから登録する。
+ * 登録を一度送ったあとは、同じ Secret Key のまま（作り直さずに）やり直せるようにする。
+ */
+function RegisterFlow({
   api,
   email,
   onEmailChange,
@@ -114,15 +122,20 @@ function RegisterForm({
   api: ApiClient;
   email: string;
   onEmailChange: (email: string) => void;
-  onRegistered: (secretKey: string) => void;
+  onRegistered: () => void;
   onSwitch: () => void;
 }) {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [secretKey, setSecretKey] = useState<string | null>(null);
+  const [stored, setStored] = useState(false);
+  /** 登録を一度でも送った（結果が分からないことがあるので、Secret Key を作り直させない）。 */
+  const [attempted, setAttempted] = useState(false);
+  const [alreadyRegistered, setAlreadyRegistered] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const submit = async (e: FormEvent) => {
+  const next = async (e: FormEvent) => {
     e.preventDefault();
     if (password.length < MIN_PASSWORD_LENGTH) {
       setError(`マスターパスワードは ${MIN_PASSWORD_LENGTH} 文字以上にしてください。`);
@@ -132,49 +145,88 @@ function RegisterForm({
       setError("マスターパスワードが一致しません。");
       return;
     }
+    setError(null);
+    await loadWasm();
+    setSecretKey(newSecretKey());
+  };
+
+  const register = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!secretKey) return;
     setBusy(true);
     setError(null);
+    const retry = attempted;
+    setAttempted(true);
     try {
-      const secretKey = await registerAccount(api, email.trim(), password);
+      await registerAccount(api, email.trim(), password, secretKey);
       setPassword("");
       setConfirm("");
-      onRegistered(secretKey);
+      onRegistered();
     } catch (err) {
-      setError(describeAuthError(err));
+      if (retry && err instanceof ApiError && err.status === 409) {
+        // 前回の登録がサーバで完了していた可能性がある。その場合はこの Secret Key で入れる。
+        setAlreadyRegistered(true);
+        setError("このメールアドレスは登録済みです。前回の登録が完了していれば、この Secret Key でログインできます。");
+      } else {
+        setError(describeAuthError(err));
+      }
       setBusy(false);
     }
   };
 
+  if (secretKey) {
+    return (
+      <form className="card" onSubmit={register} aria-labelledby="secret-key-title">
+        <h2 id="secret-key-title">Secret Key</h2>
+        <p>ログインに必要です。再表示できないため、安全な場所に保管してください。</p>
+        <div className="secret-key-box">
+          <code data-testid="secret-key">{secretKey}</code>
+          <CopyButton value={secretKey} label="Secret Key をコピー" />
+        </div>
+        <label className="checkbox">
+          <input type="checkbox" checked={stored} onChange={(e) => setStored(e.target.checked)} />
+          Secret Key を保管しました
+        </label>
+        {error && <p role="alert" className="notice notice-error">{error}</p>}
+        {alreadyRegistered ? (
+          <button type="button" className="primary" onClick={onRegistered}>
+            ログイン
+          </button>
+        ) : (
+          <button type="submit" className="primary" disabled={!stored || busy}>
+            {busy ? "登録中…" : "登録"}
+          </button>
+        )}
+        {!attempted && (
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              setSecretKey(null);
+              setStored(false);
+            }}
+          >
+            戻る
+          </button>
+        )}
+      </form>
+    );
+  }
+
   return (
-    <form className="card" onSubmit={submit} aria-labelledby="register-title">
+    <form className="card" onSubmit={next} aria-labelledby="register-title">
       <h2 id="register-title">新規登録</h2>
       <EmailInput value={email} onChange={onEmailChange} />
       <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="new-password" />
       <PasswordInput label="マスターパスワード（確認）" value={confirm} onChange={setConfirm} autoComplete="new-password" />
       {error && <p role="alert" className="notice notice-error">{error}</p>}
-      <button type="submit" className="primary" disabled={busy}>
-        {busy ? "登録中…" : "登録"}
+      <button type="submit" className="primary">
+        次へ
       </button>
       <button type="button" className="link" onClick={onSwitch}>
         ログインに戻る
       </button>
     </form>
-  );
-}
-
-function SecretKeyNotice({ secretKey, onDone }: { secretKey: string; onDone: () => void }) {
-  return (
-    <section className="card" aria-labelledby="secret-key-title">
-      <h2 id="secret-key-title">Secret Key</h2>
-      <p>再表示できません。安全な場所に保管してください。</p>
-      <div className="secret-key-box">
-        <code data-testid="secret-key">{secretKey}</code>
-        <CopyButton value={secretKey} label="Secret Key をコピー" />
-      </div>
-      <button type="button" className="primary" onClick={onDone}>
-        保管しました
-      </button>
-    </section>
   );
 }
 

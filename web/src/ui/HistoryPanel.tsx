@@ -18,11 +18,13 @@ export function HistoryPanel({
   session: VaultSession;
   item: ItemEntry;
   onClose: () => void;
-  onRestore: (payload: ItemPayload) => Promise<void>;
+  /** `baseVersion` は履歴を開いた時点の版。復元はこの版のときだけ行う。 */
+  onRestore: (payload: ItemPayload, baseVersion: number) => Promise<void>;
 }) {
   const [state, setState] = useState<State>({ kind: "loading" });
   const [selected, setSelected] = useState<number | null>(null);
-  const version = item.server.version;
+  // 履歴を開いた時点の版。あとから同期で版が進んでも、利用者が見た内容のまま上書きしないように使う。
+  const [version] = useState(item.server.version);
 
   useEffect(() => {
     let cancelled = false;
@@ -57,7 +59,7 @@ export function HistoryPanel({
       )}
       {state.kind === "ready" && state.revisions.length === 0 && <p className="empty">履歴はありません</p>}
       {state.kind === "ready" && state.revisions.length > 0 && (
-        <ol className="revision-list">
+        <ol className="revision-list" aria-label="版の一覧">
           {state.revisions.map((r) => (
             <li key={r.revisionNumber}>
               <button
@@ -75,11 +77,11 @@ export function HistoryPanel({
       {chosen?.payload && (
         <section className="revision-preview" aria-label="選択した履歴">
           <div className="row">
-            <button type="button" className="primary" onClick={() => chosen.payload && onRestore(chosen.payload)}>
+            <button type="button" className="primary" onClick={() => chosen.payload && onRestore(chosen.payload, version)}>
               この版に復元
             </button>
           </div>
-          <PayloadView payload={chosen.payload} />
+          <PayloadView key={chosen.revisionNumber} payload={chosen.payload} />
         </section>
       )}
     </article>

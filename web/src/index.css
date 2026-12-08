@@ -262,8 +262,11 @@ button.link {
   font-size: 0.85rem;
 }
 
-.banner {
+.banners {
   grid-area: banner;
+}
+
+.banner {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -519,4 +522,24 @@ button.link {
       "detail";
     height: auto;
   }
+}
+
+.checkbox {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  font-size: 0.9rem;
+}
+
+.checkbox input {
+  width: auto;
+}
+
+.tag-remove {
+  margin-left: 0.25rem;
+  padding: 0 0.2rem;
+  border: none;
+  background: none;
+  font-size: 0.8rem;
+  line-height: 1;
 }

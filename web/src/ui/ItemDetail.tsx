@@ -68,7 +68,8 @@ export function ItemDetail({
       {deleted && item.server.deleted_at !== null && (
         <p className="notice notice-info">ゴミ箱 · {formatTime(item.server.deleted_at)}</p>
       )}
-      <PayloadView payload={item.payload} />
+      {/* アイテムや版が変わったら作り直し、表示中の秘密の値を伏せ字に戻す */}
+      <PayloadView key={`${item.vaultId}/${item.id}/${item.server.version}`} payload={item.payload} />
       <p className="muted meta">更新日時 {formatTime(item.server.updated_at)}</p>
     </article>
   );

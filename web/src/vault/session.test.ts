@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
-import { ConflictError, UserError, VaultSession, registerAccount } from "./session";
+import { ConflictError, UserError, VaultSession, newSecretKey, registerAccount } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
 
 const EMAIL = "user@example.com";
@@ -20,9 +20,9 @@ afterEach(() => {
 
 async function signUp(): Promise<{ session: VaultSession; secretKey: string; api: ApiClient }> {
   const api = new ApiClient();
-  const secretKey = await registerAccount(api, EMAIL, PASSWORD);
+  const secretKey = newSecretKey();
+  await registerAccount(api, EMAIL, PASSWORD, secretKey);
   const session = await VaultSession.login(api, EMAIL, PASSWORD, secretKey);
-  await session.sync();
   return { session, secretKey, api };
 }
 
@@ -50,8 +50,9 @@ describe("VaultSession", () => {
 
   it("Secret Key が違えばログインできない", async () => {
     const api = new ApiClient();
-    await registerAccount(api, EMAIL, PASSWORD);
-    const other = await registerAccount(new ApiClient(), "other@example.com", PASSWORD);
+    await registerAccount(api, EMAIL, PASSWORD, newSecretKey());
+    const other = newSecretKey();
+    await registerAccount(new ApiClient(), "other@example.com", PASSWORD, other);
     await expect(VaultSession.login(api, EMAIL, PASSWORD, other)).rejects.toMatchObject({ status: 401 });
     await expect(VaultSession.login(api, EMAIL, PASSWORD, "not-a-key")).rejects.toBeInstanceOf(UserError);
   });
@@ -80,7 +81,6 @@ describe("VaultSession", () => {
 
     server.pageSize = 1;
     const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
-    await other.sync();
     const titles = other.getSnapshot().items.map((i) => i.payload?.title);
     expect(titles).toEqual(["a", "b", "c"]);
     const syncCalls = server.requests.filter((r) => r.path.startsWith("/api/v1/sync")).length;
@@ -177,5 +177,108 @@ describe("VaultSession", () => {
     expect(session.locked).toBe(true);
     expect(api.signedIn).toBe(false);
     expect(server.requests.some((r) => r.path.endsWith("/auth/logout"))).toBe(true);
+  });
+
+  it("登録の応答が失われても、同じ Secret Key で登録をやり直し、ログインできる", async () => {
+    const api = new ApiClient();
+    const secretKey = newSecretKey();
+    server.failNext((_m, p) => p.endsWith("/auth/register"), "after");
+    await expect(registerAccount(api, EMAIL, PASSWORD, secretKey)).rejects.toBeInstanceOf(TypeError);
+    // 再試行は登録済み（409）になるが、手元の Secret Key でログインできる。
+    await expect(registerAccount(api, EMAIL, PASSWORD, secretKey)).rejects.toMatchObject({ status: 409 });
+    const session = await VaultSession.login(api, EMAIL, PASSWORD, secretKey);
+    expect(session.locked).toBe(false);
+  });
+
+  it("ロック前に送った同期の応答を捨て、ロック解除ではカーソル 0 から同期する", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("v");
+    await session.createItem(vaultId, payload("t"));
+
+    const release = server.hold((_m, p) => p.endsWith("/sync"), true);
+    const pending = session.sync();
+    await vi.waitFor(() => expect(server.requests.filter((r) => r.path.includes("/sync")).length).toBeGreaterThan(0));
+    session.lock();
+    const unlocking = session.unlock(PASSWORD, secretKey);
+    // ロック解除が鍵束を戻したあとに、ロック前の応答が届く。
+    await vi.waitFor(() => expect(session.locked).toBe(false));
+    release();
+    await pending.catch(() => undefined);
+    await unlocking;
+    expect(session.getSnapshot().vaults).toHaveLength(1);
+    expect(session.getSnapshot().items.map((i) => i.payload?.title)).toEqual(["t"]);
+  });
+
+  it("ロック解除の途中でログアウトしたら、ロック解除を取り消して鍵束を捨てる", async () => {
+    const { session, secretKey } = await signUp();
+    session.lock();
+    const unlocking = session.unlock(PASSWORD, secretKey);
+    const loggingOut = session.logout();
+    await expect(unlocking).rejects.toBeInstanceOf(UserError);
+    await loggingOut;
+    expect(session.locked).toBe(true);
+    expect(session.getSnapshot().locked).toBe(true);
+  });
+
+  it("保存に成功したら、後続の同期が失敗しても成功として結果を反映する", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    server.failNext((_m, p) => p.endsWith("/sync"), "network");
+    const itemId = await session.createItem(vaultId, payload("t"));
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("t");
+    expect(session.getSnapshot().syncFailed).toBe(true);
+    expect(server.items.size).toBe(1);
+    await session.sync();
+    expect(session.getSnapshot().syncFailed).toBe(false);
+  });
+
+  it("同期の途中で保存しても、保存した結果を表示し、保存より前に作られた同期の応答で戻さない", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("t"));
+    // ゴミ箱に入れたあとの同期が失敗し、手元のカーソルは進んでいない。
+    server.failNext((_m, p) => p.endsWith("/sync"), "network");
+    await session.trashItem(vaultId, itemId);
+    expect(session.item(vaultId, itemId)!.server.deleted_at).not.toBeNull();
+
+    // 同期の応答（ゴミ箱に入った状態）がサーバで作られてから、復元する。
+    const release = server.hold((_m, p) => p.endsWith("/sync"), true);
+    const before = server.requests.length;
+    const pending = session.sync();
+    await vi.waitFor(() => expect(server.requests.slice(before).some((r) => r.path.includes("/sync"))).toBe(true));
+    const restoring = session.restoreItem(vaultId, itemId);
+    // 保存の結果は、同期を待たずに表示される。
+    await vi.waitFor(() => expect(session.item(vaultId, itemId)!.server.deleted_at).toBeNull());
+    release();
+    await pending;
+    expect(session.item(vaultId, itemId)!.server.deleted_at).toBeNull();
+    await restoring;
+    expect(session.item(vaultId, itemId)!.server.deleted_at).toBeNull();
+  });
+
+  it("ログイン直後の初回同期に失敗したら、セッションを失効させて鍵束を捨てる", async () => {
+    const api = new ApiClient();
+    const secretKey = newSecretKey();
+    await registerAccount(api, EMAIL, PASSWORD, secretKey);
+    server.failNext((_m, p) => p.endsWith("/sync"), "server");
+    await expect(VaultSession.login(api, EMAIL, PASSWORD, secretKey)).rejects.toBeDefined();
+    expect(api.signedIn).toBe(false);
+    expect(server.requests.some((r) => r.path.endsWith("/auth/logout"))).toBe(true);
+  });
+
+  it("Vault Key が開けなくなったら、その Vault の復号済みの内容を捨てる", async () => {
+    const { session } = await signUp();
+    const a = await session.createVault("a");
+    const b = await session.createVault("b");
+    const itemId = await session.createItem(a, payload("secret item"));
+    // 別の端末が a の Vault Key を差し替えた（この端末の Master Key では開けない値にする）。
+    const vault = server.vaults.get(a)!;
+    vault.wrapped_key = server.vaults.get(b)!.wrapped_key;
+    vault.sync_cursor = ++server.seq;
+    await session.sync();
+    const item = session.item(a, itemId);
+    expect(item?.payload ?? null).toBeNull();
+    expect(item?.index ?? "").toBe("");
+    expect(session.getSnapshot().vaults.find((v) => v.id === a)?.meta ?? null).toBeNull();
   });
 });

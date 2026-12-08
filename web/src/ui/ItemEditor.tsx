@@ -5,6 +5,12 @@ function clone(payload: ItemPayload): ItemPayload {
   return structuredClone(payload);
 }
 
+/** 入力中のタグを足す（空や重複は足さない）。 */
+function withTag(tags: string[], input: string): string[] {
+  const tag = input.trim();
+  return tag === "" || tags.includes(tag) ? tags : [...tags, tag];
+}
+
 function newField(): Field {
   return { name: "", value: "", type: "text", protected: false };
 }
@@ -21,7 +27,8 @@ export function ItemEditor({
   onCancel: () => void;
 }) {
   const [draft, setDraft] = useState<ItemPayload>(() => clone(initial));
-  const [tags, setTags] = useState(initial.tags.join(", "));
+  // タグは 1 つずつ扱う（区切り文字で分割しないので、カンマを含むタグもそのまま残る）。
+  const [tagInput, setTagInput] = useState("");
   const [busy, setBusy] = useState(false);
   const titleId = useId();
   const kindId = useId();
@@ -44,7 +51,7 @@ export function ItemEditor({
     const payload: ItemPayload = {
       ...draft,
       title: draft.title.trim(),
-      tags: [...new Set(tags.split(/[,、]/).map((t) => t.trim()).filter(Boolean))],
+      tags: withTag(draft.tags, tagInput),
       sections: draft.sections
         .map((s) => ({ ...s, fields: s.fields.filter((f) => f.name.trim() !== "" || f.value !== "") }))
         .filter((s) => s.name.trim() !== "" || s.fields.length > 0),
@@ -169,7 +176,35 @@ export function ItemEditor({
 
       <div className="form-row">
         <label htmlFor={tagsId}>タグ</label>
-        <input id={tagsId} placeholder="カンマ区切り" value={tags} onChange={(e) => setTags(e.target.value)} />
+        {draft.tags.length > 0 && (
+          <ul className="tags" aria-label="タグの一覧">
+            {draft.tags.map((tag) => (
+              <li key={tag} className="tag">
+                {tag}
+                <button
+                  type="button"
+                  className="tag-remove"
+                  aria-label={`タグ ${tag} を削除`}
+                  onClick={() => setDraft((d) => ({ ...d, tags: d.tags.filter((t) => t !== tag) }))}
+                >
+                  ×
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <input
+          id={tagsId}
+          placeholder="Enter で追加"
+          value={tagInput}
+          onChange={(e) => setTagInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            setDraft((d) => ({ ...d, tags: withTag(d.tags, tagInput) }));
+            setTagInput("");
+          }}
+        />
       </div>
       <div className="form-row">
         <label htmlFor={notesId}>メモ</label>

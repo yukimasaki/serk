@@ -41,6 +41,8 @@ export type RevisionEntry = {
 
 export type Snapshot = {
   locked: boolean;
+  /** 直近の同期に失敗した（変更そのものは保存済み）。次の同期に成功すれば `false` に戻る。 */
+  syncFailed: boolean;
   vaults: VaultEntry[];
   items: ItemEntry[];
 };
@@ -62,6 +64,8 @@ export class ConflictError extends UserError {
 }
 
 const SALT_BYTES = 16;
+
+const CONFLICT_MESSAGE = "ほかの端末で変更されたため、最新の内容を読み込みました。";
 
 function itemKey(vaultId: string, itemId: string): string {
   return `${vaultId}/${itemId}`;
@@ -124,18 +128,32 @@ async function takeAuthKey(keyring: Keyring): Promise<{ encoded: string; digest:
   }
 }
 
+/** 新しい Secret Key を作り、表記した文字列で返す（登録の前に利用者に保管してもらう）。 */
+export function newSecretKey(): string {
+  const bytes = generate_secret_key();
+  try {
+    return formatSecretKey(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
 /**
- * 新しいアカウントを登録し、Secret Key（表記した文字列）を返す。
+ * 利用者が保管した Secret Key で、新しいアカウントを登録する。
  *
  * KDF のコストは、サーバが `kdf-params` で返す既定の値に合わせ、ソルトはここで新しく作る。
+ * 応答が失われたときも、同じ Secret Key で呼び直せる（登録済みなら 409 になり、その Secret Key で
+ * ログインできる）。
  */
-export async function registerAccount(api: ApiClient, email: string, password: string): Promise<string> {
+export async function registerAccount(
+  api: ApiClient,
+  email: string,
+  password: string,
+  secretKey: string,
+): Promise<void> {
   await loadWasm();
   const defaults = await api.kdfParams(email);
   const kdf: KdfParams = { ...defaults, salt: toBase64Url(randomBytes(SALT_BYTES)) };
-  const secretBytes = generate_secret_key();
-  const secretKey = formatSecretKey(secretBytes);
-  secretBytes.fill(0);
   const keyring = await deriveKeyring(password, secretKey, kdf);
   try {
     const { encoded } = await takeAuthKey(keyring);
@@ -144,7 +162,6 @@ export async function registerAccount(api: ApiClient, email: string, password: s
     keyring.clear();
     keyring.free();
   }
-  return secretKey;
 }
 
 export class VaultSession {
@@ -157,8 +174,12 @@ export class VaultSession {
   private items = new Map<string, ItemEntry>();
   private cursor = 0;
   private syncing: Promise<void> | null = null;
+  private syncFailed = false;
+  /** ロックとログアウトのたびに進める。進む前に始めた同期とロック解除の結果は捨てる。 */
+  private epoch = 0;
+  private loggedOut = false;
   private listeners = new Set<() => void>();
-  private snapshot: Snapshot = { locked: false, vaults: [], items: [] };
+  private snapshot: Snapshot = { locked: false, syncFailed: false, vaults: [], items: [] };
 
   private constructor(api: ApiClient, email: string, kdf: KdfParams, keyring: Keyring, authDigest: string) {
     this.api = api;
@@ -168,7 +189,10 @@ export class VaultSession {
     this.authDigest = authDigest;
   }
 
-  /** `kdf-params` → 鍵導出 → `login` の順にログインする。 */
+  /**
+   * `kdf-params` → 鍵導出 → `login` → 初回の同期までを 1 つの処理として行う。
+   * 途中で失敗したら、発行されたセッションを失効させ、鍵束を捨てる。
+   */
   static async login(
     api: ApiClient,
     email: string,
@@ -178,15 +202,23 @@ export class VaultSession {
   ): Promise<VaultSession> {
     const kdf = await api.kdfParams(email);
     const keyring = await deriveKeyring(password, secretKey, kdf);
+    let session: VaultSession;
     try {
       const { encoded, digest } = await takeAuthKey(keyring);
       await api.login(email, encoded, deviceName);
-      return new VaultSession(api, email, kdf, keyring, digest);
+      session = new VaultSession(api, email, kdf, keyring, digest);
     } catch (err) {
       keyring.clear();
       keyring.free();
       throw err;
     }
+    try {
+      await session.sync();
+    } catch (err) {
+      await session.logout();
+      throw err;
+    }
+    return session;
   }
 
   // ---- 状態の購読（`useSyncExternalStore` 用） ----
@@ -203,6 +235,7 @@ export class VaultSession {
       (a.payload?.title ?? "").localeCompare(b.payload?.title ?? "", "ja");
     this.snapshot = {
       locked: this.keyring === null,
+      syncFailed: this.syncFailed,
       vaults: [...this.vaults.values()].sort((a, b) =>
         (a.meta?.name ?? a.id).localeCompare(b.meta?.name ?? b.id, "ja"),
       ),
@@ -220,8 +253,12 @@ export class VaultSession {
     return this.keyring;
   }
 
-  /** 鍵と復号した内容を捨てる。トークンは残すので、ロック解除ではログインし直さない。 */
+  /**
+   * 鍵と復号した内容を捨てる。トークンは残すので、ロック解除ではログインし直さない。
+   * 進行中の同期の応答は捨て、ロック解除ではカーソル 0 から同期し直す。
+   */
   lock(): void {
+    this.epoch += 1;
     if (this.keyring) {
       this.keyring.clear();
       this.keyring.free();
@@ -230,13 +267,30 @@ export class VaultSession {
     this.vaults.clear();
     this.items.clear();
     this.cursor = 0;
+    this.syncing = null;
+    this.syncFailed = false;
     this.emit();
   }
 
   /** マスターパスワードと Secret Key で鍵を導出し直し、全件を同期し直す。 */
   async unlock(password: string, secretKey: string): Promise<void> {
+    if (this.loggedOut) throw new UserError("ログアウトしました。");
+    const epoch = this.epoch;
     const keyring = await deriveKeyring(password, secretKey, this.kdf);
-    const { digest } = await takeAuthKey(keyring);
+    let digest: string;
+    try {
+      digest = (await takeAuthKey(keyring)).digest;
+    } catch (err) {
+      keyring.clear();
+      keyring.free();
+      throw err;
+    }
+    // 待っているあいだにログアウト・ロック・別のロック解除があったら、この結果は使わない。
+    if (epoch !== this.epoch || this.loggedOut || this.keyring) {
+      keyring.clear();
+      keyring.free();
+      throw new UserError("ロック解除をキャンセルしました。");
+    }
     if (digest !== this.authDigest) {
       keyring.clear();
       keyring.free();
@@ -247,8 +301,9 @@ export class VaultSession {
     await this.sync();
   }
 
-  /** サーバのセッションを失効させ、鍵と内容を捨てる。 */
+  /** サーバのセッションを失効させ、鍵と内容を捨てる。進行中のロック解除は取り消す。 */
   async logout(): Promise<void> {
+    this.loggedOut = true;
     this.lock();
     await this.api.logout().catch(() => undefined);
   }
@@ -257,18 +312,46 @@ export class VaultSession {
 
   /** 前回の続きから差分を取り込む。同時に呼ばれたら 1 回にまとめる。 */
   sync(): Promise<void> {
-    this.syncing ??= this.runSync().finally(() => {
-      this.syncing = null;
-    });
+    if (!this.syncing) {
+      const epoch = this.epoch;
+      const run: Promise<void> = this.runSync(epoch)
+        .then(
+          () => this.setSyncFailed(epoch, false),
+          (err: unknown) => {
+            this.setSyncFailed(epoch, true);
+            throw err;
+          },
+        )
+        .finally(() => {
+          if (this.syncing === run) this.syncing = null;
+        });
+      this.syncing = run;
+    }
     return this.syncing;
   }
 
-  private async runSync(): Promise<void> {
+  private setSyncFailed(epoch: number, failed: boolean): void {
+    if (epoch !== this.epoch || this.syncFailed === failed) return;
+    this.syncFailed = failed;
+    this.emit();
+  }
+
+  /**
+   * 変更を保存したあとの同期。進行中の同期（保存より前に取った応答かもしれない）が終わってから
+   * 取り直す。失敗しても変更そのものは保存済みなので、例外にせず `syncFailed` で知らせる。
+   */
+  private async syncAfterChange(): Promise<void> {
+    await this.syncing?.catch(() => undefined);
+    await this.sync().catch(() => undefined);
+  }
+
+  private async runSync(epoch: number): Promise<void> {
     for (;;) {
       let page: SyncPage;
       try {
         page = await this.api.sync(this.cursor);
       } catch (err) {
+        if (epoch !== this.epoch) return;
         if (err instanceof ApiError && err.status === 410 && this.cursor !== 0) {
           // サーバの同期カウンタより先にいる（DB を戻したなど）。全件を取り直す。
           this.vaults.clear();
@@ -278,7 +361,8 @@ export class VaultSession {
         }
         throw err;
       }
-      if (!this.keyring) return; // 取っているあいだにロックされた
+      // 取っているあいだにロックされた（ロック解除のあとでも、ロック前の応答は当てない）。
+      if (epoch !== this.epoch || !this.keyring) return;
       this.applyPage(page);
       this.cursor = page.cursor;
       this.emit();
@@ -299,37 +383,53 @@ export class VaultSession {
         this.items.delete(itemKey(d.vault_id, d.item_id));
       }
     }
-    for (const v of page.vaults) {
-      const prev = this.vaults.get(v.id);
-      const keyChanged = !prev || prev.server.wrapped_key !== v.wrapped_key || !keyring.has_vault(v.id);
-      let meta = prev?.meta ?? null;
-      if (keyChanged) {
-        try {
-          keyring.unlock_vault(v.id, v.wrapped_key);
-        } catch {
-          keyring.forget_vault(v.id);
-        }
+    for (const v of page.vaults) this.upsertVault(v);
+    for (const i of page.items) this.upsertItem(i);
+  }
+
+  /**
+   * サーバの Vault を当てる。手元より古い（保存の結果を当てたあとに届いた、前の同期の応答）なら当てない。
+   * ラップ済みの Vault Key が変わったら、取り出し直し、その Vault の復号済みの内容を検証し直す。
+   */
+  private upsertVault(v: ServerVault): void {
+    const keyring = this.requireKeyring();
+    const prev = this.vaults.get(v.id);
+    if (prev && prev.server.sync_cursor > v.sync_cursor) return;
+    const keyChanged = !prev || prev.server.wrapped_key !== v.wrapped_key || !keyring.has_vault(v.id);
+    if (keyChanged) {
+      keyring.forget_vault(v.id);
+      try {
+        keyring.unlock_vault(v.id, v.wrapped_key);
+      } catch {
+        // 開けない鍵。この Vault の内容は復号できないものとして扱う。
       }
-      if (keyChanged || prev?.server.encrypted_metadata !== v.encrypted_metadata) {
-        meta = this.decryptMeta(v);
-      }
-      this.vaults.set(v.id, { id: v.id, server: v, meta });
     }
-    for (const i of page.items) {
-      const key = itemKey(i.vault_id, i.id);
-      const prev = this.items.get(key);
-      let payload = prev?.payload ?? null;
-      if (!prev || prev.server.encrypted_payload !== i.encrypted_payload || payload === null) {
-        payload = this.decryptItem(i);
-      }
-      this.items.set(key, {
-        id: i.id,
-        vaultId: i.vault_id,
-        server: i,
-        payload,
-        index: payload ? searchableText(payload) : "",
-      });
+    let meta = prev?.meta ?? null;
+    if (keyChanged || prev?.server.encrypted_metadata !== v.encrypted_metadata) {
+      meta = this.decryptMeta(v);
     }
+    this.vaults.set(v.id, { id: v.id, server: v, meta });
+    if (prev && keyChanged) {
+      for (const [key, item] of this.items) {
+        if (item.vaultId === v.id) this.items.set(key, this.entry(item.server, this.decryptItem(item.server)));
+      }
+    }
+  }
+
+  /** サーバのアイテムを当てる。手元より古い版なら当てない。 */
+  private upsertItem(i: ServerItem): void {
+    const key = itemKey(i.vault_id, i.id);
+    const prev = this.items.get(key);
+    if (prev && prev.server.version > i.version) return;
+    let payload = prev?.payload ?? null;
+    if (!prev || prev.server.encrypted_payload !== i.encrypted_payload || payload === null) {
+      payload = this.decryptItem(i);
+    }
+    this.items.set(key, this.entry(i, payload));
+  }
+
+  private entry(i: ServerItem, payload: ItemPayload | null): ItemEntry {
+    return { id: i.id, vaultId: i.vault_id, server: i, payload, index: payload ? searchableText(payload) : "" };
   }
 
   private decryptMeta(v: ServerVault): VaultMetadata | null {
@@ -359,15 +459,24 @@ export class VaultSession {
   }
 
   // ---- 変更 ----
+  //
+  // 変更の API が返した結果をその場で当て、そのあと同期する。同期に失敗しても、変更は成功として扱う。
+
+  /** 保存の結果を当てる。ロックされていたら当てない。 */
+  private applyResult(apply: () => void): void {
+    if (!this.keyring) return;
+    apply();
+    this.emit();
+  }
 
   /** 変更の API の 409 を扱う。最新の内容を取り直してから、利用者向けのエラーにする。 */
-  private async conflict(err: unknown, message: string): Promise<never> {
+  private async conflict(err: unknown): Promise<never> {
     if (err instanceof ApiError && err.status === 409) {
-      await this.sync().catch(() => undefined);
+      await this.syncAfterChange();
       if (err.code === "vault_generation_mismatch") {
-        throw new ConflictError("Vault がほかの端末で作り直されたため、ほかの端末で変更されたため、最新の内容を読み込みました。");
+        throw new ConflictError("Vault がほかの端末で作り直されたため、保存できませんでした。");
       }
-      throw new ConflictError(message);
+      throw new ConflictError(CONFLICT_MESSAGE);
     }
     if (err instanceof ApiError && err.status === 413) {
       throw new UserError("アイテムが大きすぎるため保存できません。");
@@ -388,6 +497,7 @@ export class VaultSession {
     const keyring = this.requireKeyring();
     const id = randomId();
     const wrapped = keyring.create_vault_key(id);
+    let vault: ServerVault;
     try {
       const metaBytes = jsonBytes({ name, description: "" } satisfies VaultMetadata);
       let encryptedMetadata: string;
@@ -396,12 +506,13 @@ export class VaultSession {
       } finally {
         metaBytes.fill(0);
       }
-      await this.api.createVault({ id, encrypted_metadata: encryptedMetadata, wrapped_key: wrapped });
+      vault = await this.api.createVault({ id, encrypted_metadata: encryptedMetadata, wrapped_key: wrapped });
     } catch (err) {
-      keyring.forget_vault(id);
+      if (this.keyring === keyring) keyring.forget_vault(id);
       throw err;
     }
-    await this.sync();
+    this.applyResult(() => this.upsertVault(vault));
+    await this.syncAfterChange();
     return id;
   }
 
@@ -410,29 +521,34 @@ export class VaultSession {
     if (!vault) throw new UserError("Vault が見つかりません。");
     const id = randomId();
     const encrypted = this.encryptItem(vaultId, id, payload);
+    let item: ServerItem;
     try {
-      await this.api.createItem(vaultId, {
+      item = await this.api.createItem(vaultId, {
         id,
         encrypted_payload: encrypted,
         vault_generation: vault.server.generation,
       });
     } catch (err) {
-      await this.conflict(err, "ほかの端末で変更されたため、最新の内容を読み込みました。");
+      return this.conflict(err);
     }
-    await this.sync();
+    this.applyResult(() => this.upsertItem(item));
+    await this.syncAfterChange();
     return id;
   }
 
   /**
    * アイテムを上書きする。更新前の中身は、版番号（更新前の `version`）を AAD に入れて
    * 履歴用に暗号化し直して一緒に送る（ADR 0008）。
+   *
+   * `baseVersion` は、利用者が編集や履歴を開いた時点の版。手元の版がそれより進んでいたら、
+   * 送らずに `ConflictError` にする（ほかの端末の変更を知らずに上書きしない）。
    */
   async updateItem(vaultId: string, itemId: string, payload: ItemPayload, baseVersion?: number): Promise<void> {
     const current = this.item(vaultId, itemId);
     if (!current?.payload) throw new UserError("アイテムが見つかりません。");
     const version = current.server.version;
     if (baseVersion !== undefined && baseVersion !== version) {
-      throw new ConflictError("ほかの端末で変更されたため、最新の内容を読み込みました。");
+      throw new ConflictError(CONFLICT_MESSAGE);
     }
     const keyring = this.requireKeyring();
     const encrypted = this.encryptItem(vaultId, itemId, payload);
@@ -443,40 +559,46 @@ export class VaultSession {
     } finally {
       before.fill(0);
     }
+    let item: ServerItem;
     try {
-      await this.api.updateItem(vaultId, itemId, version, {
+      item = await this.api.updateItem(vaultId, itemId, version, {
         encrypted_payload: encrypted,
         encrypted_revision: revision,
       });
     } catch (err) {
-      await this.conflict(
-        err,
-        "ほかの端末で変更されたため、最新の内容を読み込みました。",
-      );
+      return this.conflict(err);
     }
-    await this.sync();
+    this.applyResult(() => this.upsertItem(item));
+    await this.syncAfterChange();
   }
 
   async trashItem(vaultId: string, itemId: string): Promise<void> {
     const current = this.item(vaultId, itemId);
     if (!current) throw new UserError("アイテムが見つかりません。");
+    let item: ServerItem | undefined;
     try {
-      await this.api.deleteItem(vaultId, itemId, current.server.version);
+      item = await this.api.deleteItem(vaultId, itemId, current.server.version);
     } catch (err) {
-      await this.conflict(err, "ほかの端末で変更されたため、最新の内容を読み込みました。");
+      return this.conflict(err);
     }
-    await this.sync();
+    if (item) {
+      const result = item;
+      this.applyResult(() => this.upsertItem(result));
+    }
+    await this.syncAfterChange();
   }
 
   async restoreItem(vaultId: string, itemId: string): Promise<void> {
     const current = this.item(vaultId, itemId);
     if (!current) throw new UserError("アイテムが見つかりません。");
+    let item: ServerItem;
     try {
-      await this.api.restoreItem(vaultId, itemId, current.server.version);
+      item = await this.api.restoreItem(vaultId, itemId, current.server.version);
     } catch (err) {
-      await this.conflict(err, "ほかの端末で変更されたため、最新の内容を読み込みました。");
+      return this.conflict(err);
     }
-    await this.sync();
+    this.applyResult(() => this.upsertItem(item));
+    await this.syncAfterChange();
   }
 
   async purgeItem(vaultId: string, itemId: string): Promise<void> {
@@ -485,9 +607,10 @@ export class VaultSession {
     try {
       await this.api.deleteItem(vaultId, itemId, current.server.version, true);
     } catch (err) {
-      await this.conflict(err, "ほかの端末で変更されたため、最新の内容を読み込みました。");
+      return this.conflict(err);
     }
-    await this.sync();
+    this.applyResult(() => this.items.delete(itemKey(vaultId, itemId)));
+    await this.syncAfterChange();
   }
 
   /** 履歴を取り、版番号を AAD に入れて復号する（新しい順）。 */

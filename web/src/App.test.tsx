@@ -27,10 +27,12 @@ async function registerAndLogin(): Promise<string> {
   type("メールアドレス", "user@example.com");
   type("マスターパスワード", "correct horse battery");
   type("マスターパスワード（確認）", "correct horse battery");
-  fireEvent.click(screen.getByRole("button", { name: "登録" }));
+  fireEvent.click(screen.getByRole("button", { name: "次へ" }));
   const secretKey = (await screen.findByTestId("secret-key")).textContent ?? "";
   expect(secretKey).toMatch(/^[A-Z2-7]{5}-/);
-  fireEvent.click(screen.getByRole("button", { name: "保管しました" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
+  fireEvent.click(screen.getByRole("button", { name: "登録" }));
+  await screen.findByRole("heading", { name: "ログイン" });
 
   expect(screen.getByLabelText("メールアドレス")).toHaveValue("user@example.com");
   type("マスターパスワード", "correct horse battery");
@@ -126,5 +128,145 @@ describe("App", () => {
     type("Secret Key", "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A");
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("いずれかが正しくありません");
+  });
+
+  it("登録の前に Secret Key を表示し、応答が失われても同じ Secret Key で登録をやり直せる", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "新規登録" }));
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    const secretKey = (await screen.findByTestId("secret-key")).textContent ?? "";
+    expect(server.requests.some((r) => r.path.endsWith("/auth/register"))).toBe(false);
+    expect(screen.getByRole("button", { name: "登録" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
+
+    server.failNext((_m, p) => p.endsWith("/auth/register"), "after");
+    fireEvent.click(screen.getByRole("button", { name: "登録" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("サーバに接続できません");
+    expect(screen.getByTestId("secret-key")).toHaveTextContent(secretKey);
+    expect(screen.queryByRole("button", { name: "戻る" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "登録" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("この Secret Key でログインできます");
+    expect(screen.getByTestId("secret-key")).toHaveTextContent(secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    expect(await screen.findByRole("button", { name: "新規 Vault" })).toBeInTheDocument();
+  });
+
+  async function createVault(name: string) {
+    fireEvent.click(screen.getByRole("button", { name: "新規 Vault" }));
+    type("Vault 名", name);
+    fireEvent.click(screen.getByRole("button", { name: "作成" }));
+    await screen.findByRole("button", { name: "新規アイテム" });
+  }
+
+  async function createItem(title: string, secret: string) {
+    fireEvent.click(screen.getByRole("button", { name: "新規アイテム" }));
+    type("タイトル", title);
+    type("フィールド 1 の名前", "password");
+    type("フィールド 1 の値", secret);
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("heading", { name: title });
+  }
+
+  it("表示したパスワードは、別のアイテムや履歴の版に切り替えると伏せ字に戻る", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "secret-a");
+    await createItem("B", "secret-b");
+
+    fireEvent.click(screen.getByRole("button", { name: /^A/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "passwordを表示" }));
+    expect(screen.getByText("secret-a")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^B/ }));
+    await screen.findByRole("heading", { name: "B" });
+    expect(screen.queryByText("secret-b")).not.toBeInTheDocument();
+
+    // 履歴の版を切り替えたときも伏せ字に戻る。
+    for (const value of ["secret-b2", "secret-b3"]) {
+      fireEvent.click(screen.getByRole("button", { name: "編集" }));
+      type("フィールド 1 の値", value);
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await screen.findByRole("button", { name: "編集" });
+    }
+    fireEvent.click(screen.getByRole("button", { name: "履歴" }));
+    const historyButtons = within(await screen.findByRole("list", { name: "版の一覧" })).getAllByRole("button");
+    fireEvent.click(historyButtons[0]!);
+    fireEvent.click(await screen.findByRole("button", { name: "passwordを表示" }));
+    expect(screen.getByText("secret-b2")).toBeInTheDocument();
+    fireEvent.click(historyButtons[1]!);
+    await screen.findByRole("button", { name: "passwordを表示" });
+    expect(screen.queryByText("secret-b")).not.toBeInTheDocument();
+  });
+
+  it("履歴を開いたあとにほかの端末で更新されたら、復元せずに知らせる", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "s1");
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    type("タイトル", "A2");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("heading", { name: "A2" });
+
+    fireEvent.click(screen.getByRole("button", { name: "履歴" }));
+    const rev = within(await screen.findByRole("list", { name: "版の一覧" })).getAllByRole("button")[0]!;
+    fireEvent.click(rev);
+    const item = [...server.items.values()][0]!;
+    server.bumpItem(item.vault_id, item.id);
+    fireEvent.click(screen.getByRole("button", { name: "同期" }));
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "同期" })).toBeEnabled());
+    const puts = server.requests.filter((r) => r.method === "PUT").length;
+    fireEvent.click(screen.getByRole("button", { name: "この版に復元" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更");
+    expect(server.requests.filter((r) => r.method === "PUT")).toHaveLength(puts);
+  });
+
+  it("保存の完了で、あとから開いた別のアイテムの編集画面を閉じない", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "s1");
+    await createItem("B", "s2");
+
+    fireEvent.click(screen.getByRole("button", { name: /^A/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "編集" }));
+    type("タイトル", "A 更新");
+    const release = server.hold((m) => m === "PUT");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(server.requests.some((r) => r.method === "PUT")).toBe(true));
+
+    fireEvent.click(screen.getByRole("button", { name: /^B/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "編集" }));
+    type("タイトル", "B 編集中");
+    await act(async () => {
+      release();
+    });
+    await screen.findByText("保存しました。");
+    expect(screen.getByLabelText("タイトル")).toHaveValue("B 編集中");
+  });
+
+  it("タグは 1 つずつ扱い、カンマを含むタグも分割しない", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    fireEvent.click(screen.getByRole("button", { name: "新規アイテム" }));
+    type("タイトル", "T");
+    type("タグ", "a,b");
+    fireEvent.keyDown(screen.getByLabelText("タグ"), { key: "Enter" });
+    type("タグ", "c");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("heading", { name: "T" });
+    const tags = () => within(screen.getByRole("list", { name: "タグ" })).getAllByRole("listitem").map((li) => li.textContent);
+    expect(tags()).toEqual(["a,b", "c"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    type("タイトル", "T2");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("heading", { name: "T2" });
+    expect(tags()).toEqual(["a,b", "c"]);
   });
 });

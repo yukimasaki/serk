@@ -159,9 +159,13 @@ export class ApiClient {
   }
 
   async request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
+    const sentWith = this.accessToken;
     let res = await this.send(method, path, opts);
     if (res.status === 401 && !opts.anonymous) {
-      if (await this.refresh()) {
+      // 送ったあとにほかのリクエストがトークンを取り替えていたら、もう一度取り替えずに送り直す
+      // （取り替えるたびに、ひとつ前のアクセストークンは使えなくなる）。
+      const rotated = this.accessToken !== null && this.accessToken !== sentWith;
+      if (rotated || (await this.refresh())) {
         res = await this.send(method, path, opts);
       }
       if (res.status === 401) {
