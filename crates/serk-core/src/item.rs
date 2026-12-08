@@ -13,11 +13,14 @@
 
 use core::fmt;
 
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::envelope::{Aad, Envelope, RecordKind, decrypt, encrypt};
 use crate::error::{Error, Result};
+use crate::json::unescape;
 use crate::keys::SymmetricKey;
 
 /// 現在のペイロードのスキーマバージョン。
@@ -75,11 +78,9 @@ impl<'de> Deserialize<'de> for FieldType {
 }
 
 /// 1 つのフィールド。`value` が秘密の値。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Zeroize, ZeroizeOnDrop)]
 pub struct Field {
-    #[serde(deserialize_with = "crate::json::secret_string")]
     pub name: String,
-    #[serde(deserialize_with = "crate::json::secret_string")]
     pub value: String,
     #[serde(rename = "type", default)]
     #[zeroize(skip)]
@@ -100,11 +101,9 @@ impl fmt::Debug for Field {
 }
 
 /// フィールドのまとまり。名前の無い既定のセクションは `name` を空にする。
-#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Zeroize, ZeroizeOnDrop)]
 pub struct Section {
-    #[serde(default, deserialize_with = "crate::json::secret_string")]
     pub name: String,
-    #[serde(default)]
     pub fields: Vec<Field>,
 }
 
@@ -118,20 +117,113 @@ impl fmt::Debug for Section {
 }
 
 /// 暗号化されるアイテム本体。ドロップ時にゼロ化される。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+///
+/// JSON からは `serde_json::from_slice` / `from_str` で読む（文字列を入力から借用して展開する
+/// ため、`from_reader` や `from_value` では読めない）。読み方は [`crate::json`] を参照。
+#[derive(Clone, PartialEq, Eq, Serialize, Zeroize, ZeroizeOnDrop)]
 pub struct ItemPayload {
     pub schema_version: u32,
     /// アイテム種別（`secret_bundle`、`api_credential`、`ssh_key`、`recovery` など）。
-    #[serde(deserialize_with = "crate::json::secret_string")]
     pub kind: String,
-    #[serde(deserialize_with = "crate::json::secret_string")]
     pub title: String,
-    #[serde(default, deserialize_with = "crate::json::secret_strings")]
     pub tags: Vec<String>,
-    #[serde(default, deserialize_with = "crate::json::secret_string")]
     pub notes: String,
-    #[serde(default)]
     pub sections: Vec<Section>,
+}
+
+// ---------------------------------------------------------------------------
+// JSON からの読み込み（ゼロ化できない一時コピーを作らない）
+// ---------------------------------------------------------------------------
+
+/// `Field` の JSON の形。文字列は展開せずに入力から借用する。
+#[derive(Deserialize)]
+struct RawField<'a> {
+    #[serde(borrow)]
+    name: &'a RawValue,
+    #[serde(borrow)]
+    value: &'a RawValue,
+    #[serde(rename = "type", default)]
+    field_type: FieldType,
+    #[serde(default)]
+    protected: bool,
+}
+
+#[derive(Deserialize)]
+struct RawSection<'a> {
+    #[serde(borrow, default)]
+    name: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    fields: Vec<RawField<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawItemPayload<'a> {
+    schema_version: u32,
+    #[serde(borrow)]
+    kind: &'a RawValue,
+    #[serde(borrow)]
+    title: &'a RawValue,
+    #[serde(borrow, default)]
+    tags: Vec<&'a RawValue>,
+    #[serde(borrow, default)]
+    notes: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    sections: Vec<RawSection<'a>>,
+}
+
+fn unescape_opt(raw: Option<&RawValue>) -> Option<String> {
+    raw.map_or_else(|| Some(String::new()), unescape)
+}
+
+impl RawItemPayload<'_> {
+    /// 形がそろった JSON を、ゼロ化される構造体へ 1 つずつ展開する。
+    ///
+    /// 展開した値はすぐに `ZeroizeOnDrop` の構造体のフィールドへ入れるので、途中で失敗しても
+    /// 構造体ごとゼロ化される。`Vec` は先に必要な数だけ確保し、確保し直さない。
+    fn into_payload(self) -> Option<ItemPayload> {
+        let mut out = ItemPayload {
+            schema_version: self.schema_version,
+            kind: String::new(),
+            title: String::new(),
+            tags: Vec::with_capacity(self.tags.len()),
+            notes: String::new(),
+            sections: Vec::with_capacity(self.sections.len()),
+        };
+        out.kind = unescape(self.kind)?;
+        out.title = unescape(self.title)?;
+        for tag in &self.tags {
+            out.tags.push(unescape(tag)?);
+        }
+        out.notes = unescape_opt(self.notes)?;
+        for raw_section in self.sections {
+            let mut section = Section {
+                name: String::new(),
+                fields: Vec::with_capacity(raw_section.fields.len()),
+            };
+            section.name = unescape_opt(raw_section.name)?;
+            for raw_field in raw_section.fields {
+                let mut field = Field {
+                    name: String::new(),
+                    value: String::new(),
+                    field_type: raw_field.field_type,
+                    protected: raw_field.protected,
+                };
+                field.name = unescape(raw_field.name)?;
+                field.value = unescape(raw_field.value)?;
+                section.fields.push(field);
+            }
+            out.sections.push(section);
+        }
+        Some(out)
+    }
+}
+
+impl<'de> Deserialize<'de> for ItemPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        RawItemPayload::deserialize(deserializer)?
+            .into_payload()
+            .ok_or_else(|| D::Error::custom("アイテムの文字列が不正です"))
+    }
 }
 
 impl ItemPayload {
@@ -253,6 +345,37 @@ pub fn decrypt_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_with_escapes_round_trips_and_broken_shapes_fail() {
+        let mut item = ItemPayload::new("ssh_key", "deploy \"key\"");
+        item.tags.push("a\\b".into());
+        item.notes = "line1\nline2".into();
+        item.sections.push(Section {
+            name: "s".into(),
+            fields: vec![Field {
+                name: "PRIVATE".into(),
+                value: "-----BEGIN-----\nabc\n-----END-----\n".into(),
+                field_type: FieldType::SshKey,
+                protected: true,
+            }],
+        });
+        let json = crate::json::to_vec_zeroizing(&item).unwrap();
+        let back: ItemPayload = serde_json::from_slice(&json).unwrap();
+        assert!(back == item);
+
+        // 秘密の値を読んだあとで、別のフィールドの型がおかしい。
+        for broken in [
+            r#"{"schema_version":1,"kind":"k","title":"t","sections":[{"fields":[{"name":"n","value":"secret\n","protected":"yes"}]}]}"#,
+            r#"{"schema_version":1,"kind":"k","title":"t","sections":[{"fields":[{"name":"n","value":"secret"}]}],"tags":[1]}"#,
+            r#"{"schema_version":"x","kind":"k","title":"t"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ItemPayload>(broken).is_err(),
+                "{broken}"
+            );
+        }
+    }
 
     fn vault_key() -> SymmetricKey {
         SymmetricKey::from_bytes([9u8; 32])

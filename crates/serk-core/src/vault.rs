@@ -8,11 +8,14 @@
 
 use core::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::envelope::{Aad, Envelope, RecordKind, decrypt, encrypt};
 use crate::error::{Error, Result};
+use crate::json::unescape;
 use crate::keys::{MasterKey, SymmetricKey};
 
 /// Vault Key とメタデータの AAD で `item_id` の位置に置く値（空文字列）。
@@ -57,12 +60,37 @@ pub fn unwrap_vault_key(
 }
 
 /// Vault の名前と説明。サーバには暗号文だけを渡す。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultMetadata {
-    #[serde(deserialize_with = "crate::json::secret_string")]
     pub name: String,
-    #[serde(default, deserialize_with = "crate::json::secret_string")]
     pub description: String,
+}
+
+/// `VaultMetadata` の JSON の形。文字列は展開せずに入力から借用する（[`crate::json`]）。
+#[derive(Deserialize)]
+struct RawVaultMetadata<'a> {
+    #[serde(borrow)]
+    name: &'a RawValue,
+    #[serde(borrow, default)]
+    description: Option<&'a RawValue>,
+}
+
+impl<'de> Deserialize<'de> for VaultMetadata {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        let raw = RawVaultMetadata::deserialize(deserializer)?;
+        // 展開した値はすぐにゼロ化される構造体へ入れ、途中で失敗しても構造体ごと消す。
+        let mut out = Self {
+            name: String::new(),
+            description: String::new(),
+        };
+        let invalid = || D::Error::custom("Vault メタデータの文字列が不正です");
+        out.name = unescape(raw.name).ok_or_else(invalid)?;
+        out.description = match raw.description {
+            Some(d) => unescape(d).ok_or_else(invalid)?,
+            None => String::new(),
+        };
+        Ok(out)
+    }
 }
 
 impl fmt::Debug for VaultMetadata {

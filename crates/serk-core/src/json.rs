@@ -5,9 +5,11 @@
 //! バッファに展開し、そのバッファもゼロ化しない。このモジュールはどちらも避ける。
 //!
 //! - 書き出し：[`to_vec_zeroizing`] が先に大きさを数え、その大きさのバッファへ一度で書く
-//! - 読み込み：[`secret_string`] などを `#[serde(deserialize_with = ...)]` で使うと、文字列を
-//!   入力から借用した生の JSON（`RawValue`）のまま受け取り、ここで直接、確保し直さない
-//!   `String` に展開する。`serde_json` の作業用バッファは使われない
+//! - 読み込み：文字列を入力から借用した生の JSON（`RawValue`）のまま受け取り、ここで直接、
+//!   確保し直さない `String` に展開する。`serde_json` の作業用バッファは使われない。
+//!   アイテムと Vault メタデータは、まず全体を `RawValue` の形で解析し、形がそろってから
+//!   ゼロ化される構造体へ 1 つずつ展開する（途中で失敗しても、展開した値は構造体ごと消える）。
+//!   ほかの構造体の秘密のフィールドには [`secret_zeroizing_string`] を使う
 //!
 //! 入力（`&[u8]`）は呼び出し側がゼロ化できるバッファで持つこと（[`crate::Plaintext`] など）。
 //! 借用できる入力（`serde_json::from_slice` / `from_str`）からだけ読める。`from_reader` や
@@ -46,37 +48,28 @@ impl std::io::Write for ByteCounter {
     }
 }
 
-/// 秘密を含みうる文字列を読む（`#[serde(deserialize_with = "...")]` 用）。
-pub fn secret_string<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> core::result::Result<String, D::Error> {
-    let raw = <&'de RawValue>::deserialize(deserializer)?;
-    unescape(raw.get()).ok_or_else(|| D::Error::custom("文字列ではありません"))
-}
-
-/// [`secret_string`] の `Vec<String>` 版。
-pub fn secret_strings<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> core::result::Result<Vec<String>, D::Error> {
-    let raws = Vec::<&'de RawValue>::deserialize(deserializer)?;
-    raws.iter()
-        .map(|raw| unescape(raw.get()).ok_or_else(|| D::Error::custom("文字列ではありません")))
-        .collect()
-}
-
-/// [`secret_string`] の `Zeroizing<String>` 版。
+/// 秘密を含む文字列を、ドロップ時にゼロ化される型で読む（`#[serde(deserialize_with = "...")]` 用）。
+///
+/// 構造体のほかのフィールドで解析に失敗しても、読み終えた値は `Zeroizing` のまま捨てられる。
 pub fn secret_zeroizing_string<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> core::result::Result<Zeroizing<String>, D::Error> {
-    secret_string(deserializer).map(Zeroizing::new)
+    let raw = <&'de RawValue>::deserialize(deserializer)?;
+    unescape(raw)
+        .map(Zeroizing::new)
+        .ok_or_else(|| D::Error::custom("文字列ではありません"))
 }
 
-/// JSON の文字列リテラル（引用符を含む）を展開する。文字列でなければ `None`。
+/// 入力から借用した JSON の文字列リテラル（引用符を含む）を展開する。文字列でなければ `None`。
 ///
-/// 展開後は元の表記より長くならないので、元の長さぶんを先に確保し、確保し直さない。
-fn unescape(raw: &str) -> Option<String> {
-    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
-    let mut out = String::with_capacity(inner.len());
+/// 展開後は元の表記より長くならないので、元の長さぶんを先に確保し、確保し直さない。途中で
+/// 失敗したときは、書きかけのバッファをゼロ化してから捨てる。
+///
+/// 戻り値の `String` は、呼び出し側がすぐにゼロ化される場所（`ZeroizeOnDrop` の構造体の
+/// フィールドなど）へ移すこと。
+pub(crate) fn unescape(raw: &RawValue) -> Option<String> {
+    let inner = raw.get().strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = Zeroizing::new(String::with_capacity(inner.len()));
     let bytes = inner.as_bytes();
     let mut i = 0;
     let mut run_start = 0;
@@ -123,7 +116,7 @@ fn unescape(raw: &str) -> Option<String> {
         }
     }
     out.push_str(&inner[run_start..]);
-    Some(out)
+    Some(core::mem::take(&mut *out))
 }
 
 fn hex4(digits: &[u8]) -> Option<u32> {
@@ -137,11 +130,14 @@ mod tests {
     use super::*;
 
     #[derive(serde::Deserialize)]
-    struct Probe {
-        #[serde(deserialize_with = "secret_string")]
-        value: String,
-        #[serde(deserialize_with = "secret_strings", default)]
-        list: Vec<String>,
+    struct Probe<'a> {
+        #[serde(borrow)]
+        value: &'a RawValue,
+    }
+
+    fn read(json: &str) -> Option<String> {
+        let probe: Probe<'_> = serde_json::from_str(json).ok()?;
+        unescape(probe.value)
     }
 
     #[test]
@@ -155,15 +151,14 @@ mod tests {
             "",
         ];
         for s in samples {
-            let json =
-                serde_json::to_string(&serde_json::json!({ "value": s, "list": [s, s] })).unwrap();
-            let probe: Probe = serde_json::from_str(&json).unwrap();
-            assert_eq!(probe.value, s);
-            assert_eq!(probe.list, vec![s.to_owned(), s.to_owned()]);
+            let json = serde_json::to_string(&serde_json::json!({ "value": s })).unwrap();
+            assert_eq!(read(&json).as_deref(), Some(s));
         }
         // \u 表記（サロゲートペアを含む）。
-        let probe: Probe = serde_json::from_str(r#"{"value": "Aé🔑\/"}"#).unwrap();
-        assert_eq!(probe.value, "Aé🔑/");
+        assert_eq!(
+            read(r#"{"value": "\u0041\u00e9\ud83d\udd11\/"}"#).as_deref(),
+            Some("Aé🔑/")
+        );
     }
 
     #[test]
@@ -174,10 +169,22 @@ mod tests {
             r#"{"value": ["x"]}"#,
             r#"{"value": "\ud83d"}"#,
             r#"{"value": "\udd11"}"#,
-            r#"{"value": "\x"}"#,
         ] {
-            assert!(serde_json::from_str::<Probe>(json).is_err(), "{json}");
+            assert!(read(json).is_none(), "{json}");
         }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SecretProbe {
+        #[serde(deserialize_with = "secret_zeroizing_string")]
+        value: Zeroizing<String>,
+    }
+
+    #[test]
+    fn secret_zeroizing_string_reads_escapes() {
+        let probe: SecretProbe = serde_json::from_str(r#"{"value": "a\nb"}"#).unwrap();
+        assert_eq!(probe.value.as_str(), "a\nb");
+        assert!(serde_json::from_str::<SecretProbe>(r#"{"value": 1}"#).is_err());
     }
 
     #[test]
