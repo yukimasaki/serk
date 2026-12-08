@@ -29,6 +29,7 @@
 - [ADR 0008](docs/adr/0008-item-history-and-soft-delete.md)：アイテム履歴（暗号化スナップショット）とソフトデリート
 - [ADR 0009](docs/adr/0009-delta-sync-and-encrypted-local-cache.md)：差分同期プロトコル（revision / ETag）と暗号化ローカルキャッシュ
 - [ADR 0010](docs/adr/0010-template-manifest-toml-format.md)：テンプレート（マニフェスト）定義の TOML 書式（`serk.toml`）
+- [ADR 0011](docs/adr/0011-isolate-win-agent-from-same-user-code.md)：Windows 常駐エージェントを仮想アカウントの Windows サービスにし、同じユーザーの権限で動くコードから隔離する
 
 ## セキュリティ・暗号実装の原則
 
