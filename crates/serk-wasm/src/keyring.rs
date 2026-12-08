@@ -14,8 +14,7 @@ use std::collections::BTreeMap;
 
 use js_sys::Uint8Array;
 use serk_core::{
-    AuthKey, Envelope, ItemPayload, KdfCost, KdfParams, MasterKdfParams, MasterKey, SecretKey,
-    SymmetricKey, VaultMetadata,
+    AuthKey, Envelope, ItemPayload, KdfParams, MasterKey, SecretKey, SymmetricKey, VaultMetadata,
 };
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
@@ -81,6 +80,15 @@ impl Keyring {
             vaults: BTreeMap::new(),
         }
     }
+
+    /// Master Key だけを持つ鍵束を作る（Auth Key は [`crate::KdfFirstStage`] から取り出す）。
+    pub(crate) fn from_master_key(master_key: MasterKey) -> Self {
+        Self {
+            master: Some(master_key),
+            auth: None,
+            vaults: BTreeMap::new(),
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -109,50 +117,6 @@ impl Keyring {
             salt: salt.to_vec(),
         };
         let keys = serk_core::derive_keys(&password, &secret_key, &params).map_err(to_js_error)?;
-        Ok(Self::from_keys(keys))
-    }
-
-    /// v2（第 2 段あり、ADR 0012）で鍵を導出して、鍵束を作る。
-    ///
-    /// 第 1 段の引数は [`Keyring::derive`] と同じ。`master_*` は第 2 段のパラメータで、
-    /// `master_salt` は 16 バイト。Auth Key は [`Keyring::derive`] と同じ値になる。
-    /// コストの範囲は検査しないので、サーバから受け取った値は先に
-    /// [`crate::check_base_kdf_cost`] と [`crate::check_master_kdf_cost`] で検査すること。
-    #[allow(clippy::too_many_arguments)]
-    pub fn derive_v2(
-        password: &Uint8Array,
-        secret_key: &Uint8Array,
-        memory_kib: u32,
-        iterations: u32,
-        parallelism: u32,
-        salt: &Uint8Array,
-        master_memory_kib: u32,
-        master_iterations: u32,
-        master_parallelism: u32,
-        master_salt: &Uint8Array,
-    ) -> Result<Keyring, JsError> {
-        let password = copy_in(password);
-        let secret_key = {
-            let bytes = copy_in(secret_key);
-            SecretKey::from_slice(&bytes).map_err(to_js_error)?
-        };
-        let params = KdfParams {
-            memory_kib,
-            iterations,
-            parallelism,
-            salt: salt.to_vec(),
-        };
-        let master = MasterKdfParams::new(
-            KdfCost {
-                memory_kib: master_memory_kib,
-                iterations: master_iterations,
-                parallelism: master_parallelism,
-            },
-            &master_salt.to_vec(),
-        )
-        .map_err(to_js_error)?;
-        let keys = serk_core::derive_keys_v2(&password, &secret_key, &params, &master)
-            .map_err(to_js_error)?;
         Ok(Self::from_keys(keys))
     }
 

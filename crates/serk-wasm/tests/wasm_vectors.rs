@@ -60,53 +60,96 @@ fn kdf_v2_golden_vector() {
     );
 }
 
-/// WebUI が呼ぶ `Keyring::derive_v2` も、ネイティブと同じ v2 の Master Key と Auth Key を作る。
-#[wasm_bindgen_test]
-fn keyring_derive_v2_follows_golden_vector() {
+fn first_stage() -> serk_wasm::KdfFirstStage {
     let v1 = &KDF_VECTOR;
-    let v = &KDF_V2_VECTOR;
     let p = v1.params();
-    let m = v.master_params();
-    let mut kr = serk_wasm::Keyring::derive_v2(
+    serk_wasm::KdfFirstStage::derive(
         &Uint8Array::from(v1.password.as_bytes()),
         &Uint8Array::from(decode_hex(v1.secret_key_hex).as_slice()),
         p.memory_kib,
         p.iterations,
         p.parallelism,
         &Uint8Array::from(p.salt.as_slice()),
-        m.memory_kib,
-        m.iterations,
-        m.parallelism,
-        &Uint8Array::from(m.salt.as_slice()),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn master_key(hex: &str) -> serk_core::MasterKey {
+    serk_core::MasterKey::from_slice(&decode_hex(hex)).unwrap()
+}
+
+/// WebUI のログインの順：第 1 段 → Auth Key でログイン → 認証のあとに取った第 2 段のパラメータで鍵束。
+/// パスワードを渡すのは第 1 段の 1 回だけで、ネイティブと同じ v1・v2 の Master Key になる。
+#[wasm_bindgen_test]
+fn first_stage_builds_keyrings_without_password_like_native() {
+    let v1 = &KDF_VECTOR;
+    let v = &KDF_V2_VECTOR;
+    let m = v.master_params();
+    let mut stage = first_stage();
     assert_eq!(
-        kr.take_auth_key().unwrap().to_vec(),
+        stage.take_auth_key().unwrap().to_vec(),
         decode_hex(v1.auth_key_hex)
     );
+    assert!(stage.take_auth_key().is_err());
 
-    // WASM でラップした Vault Key を、ネイティブの v2 の Master Key で取り出せる。v1 の鍵では開けない。
-    let wrapped: Envelope = kr.create_vault_key("vault").unwrap().parse().unwrap();
-    let v2_master = serk_core::MasterKey::from_slice(&decode_hex(v.master_key_hex)).unwrap();
-    assert!(serk_core::unwrap_vault_key(&v2_master, "vault", &wrapped).is_ok());
-    let v1_master = serk_core::MasterKey::from_slice(&decode_hex(v1.master_key_hex)).unwrap();
-    assert!(serk_core::unwrap_vault_key(&v1_master, "vault", &wrapped).is_err());
-
-    // 第 2 段のソルトが 16 バイトでなければ断る。
-    assert!(
-        serk_wasm::Keyring::derive_v2(
-            &Uint8Array::from(v1.password.as_bytes()),
-            &Uint8Array::from(decode_hex(v1.secret_key_hex).as_slice()),
-            p.memory_kib,
-            p.iterations,
-            p.parallelism,
-            &Uint8Array::from(p.salt.as_slice()),
+    let keyring_v2 = |stage: &serk_wasm::KdfFirstStage, salt: &[u8]| {
+        stage.keyring_v2(
             m.memory_kib,
             m.iterations,
             m.parallelism,
-            &Uint8Array::from(&m.salt[..15]),
+            &Uint8Array::from(salt),
         )
-        .is_err()
+    };
+
+    // WASM でラップした Vault Key を、ネイティブの v2 の Master Key で取り出せる。v1 の鍵では開けない。
+    let mut kr = keyring_v2(&stage, &m.salt).unwrap();
+    let wrapped: Envelope = kr.create_vault_key("vault").unwrap().parse().unwrap();
+    assert!(serk_core::unwrap_vault_key(&master_key(v.master_key_hex), "vault", &wrapped).is_ok());
+    assert!(
+        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", &wrapped).is_err()
+    );
+    // 第 1 段から作った鍵束は Auth Key を持たない（第 1 段から一度だけ取り出す）。
+    assert!(kr.take_auth_key().is_err());
+
+    // 同じ第 1 段から、v1 の鍵束も、同じパラメータの v2 の鍵束も何度でも作れる。
+    let mut kr1 = stage.keyring_v1().unwrap();
+    let wrapped1: Envelope = kr1.create_vault_key("vault").unwrap().parse().unwrap();
+    assert!(
+        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", &wrapped1).is_ok()
+    );
+    let mut again = keyring_v2(&stage, &m.salt).unwrap();
+    assert!(again.unlock_vault("vault", &wrapped.to_string()).is_ok());
+
+    // 第 2 段のソルトが 16 バイトでなければ断る。
+    assert!(keyring_v2(&stage, &m.salt[..15]).is_err());
+
+    // 消したら、どの操作もできない。
+    stage.clear();
+    assert!(stage.keyring_v1().is_err());
+    assert!(keyring_v2(&stage, &m.salt).is_err());
+    assert!(stage.take_auth_key().is_err());
+}
+
+/// 作業領域を確保できないコストは、トラップせずにエラーを返す（wasm32 は 2 GiB の `Vec` を作れない）。
+/// エラーのあとも、第 1 段の結果はそのまま使える。
+#[wasm_bindgen_test]
+fn unallocatable_cost_is_an_error_not_a_trap() {
+    let stage = first_stage();
+    let err = stage
+        .keyring_v2(2 * 1024 * 1024, 1, 1, &Uint8Array::new_with_length(16))
+        .err()
+        .unwrap();
+    let message = String::from(js_sys::Error::from(wasm_bindgen::JsValue::from(err)).message());
+    assert_eq!(message, serk_core::Error::KeyDerivation.to_string());
+    assert!(stage.keyring_v1().is_ok());
+
+    let v = &KDF_V2_VECTOR;
+    let sk = SecretKey::from_slice(&decode_hex(KDF_VECTOR.secret_key_hex)).unwrap();
+    let mut m = v.master_params();
+    m.memory_kib = 2 * 1024 * 1024;
+    assert_eq!(
+        derive_keys_v2(b"pw", &sk, &KDF_VECTOR.params(), &m).unwrap_err(),
+        serk_core::Error::KeyDerivation
     );
 }
 

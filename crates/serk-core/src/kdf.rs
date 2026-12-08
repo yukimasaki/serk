@@ -123,7 +123,7 @@ pub const MASTER_COST_MIN: KdfCost = KdfCost {
 ///
 /// - メモリ 1 GiB：Argon2id の作業領域は WASM（wasm32）の線形メモリに 1 つの `Vec` で確保する。
 ///   wasm32 の `Vec` は `isize::MAX`（2 GiB 未満）までしか確保できないので、2 GiB は導出できない
-///   （Node.js の wasm32 で 2 GiB・3 回を流すと `RuntimeError: unreachable` で止まった）。
+///   （Node.js の wasm32 で 2 GiB・3 回を流すと、作業領域を予約できず [`Error::KeyDerivation`] になる）。
 ///   1 GiB・3 回は約 3.8 秒、線形メモリ約 1 GiB で導出できた（手順と値は `docs/kdf-benchmark.md`）。
 ///   確保した線形メモリはページを閉じるまで返らず、携帯端末のブラウザは 1 つのタブに使わせるメモリが
 ///   これより小さいことがあるので、サポートするブラウザで測ってから決め直す
@@ -241,10 +241,24 @@ fn argon2id_into(input: &[u8], salt: &[u8], cost: &KdfCost, out: &mut [u8; KEY_L
     )
     .map_err(|_| Error::InvalidKdfParams)?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
-    let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
+    let mut memory = alloc_blocks(params.block_count())?;
     argon2
         .hash_password_into_with_memory(input, salt, out, memory.as_mut_slice())
         .map_err(|_| Error::KeyDerivation)
+}
+
+/// Argon2id の作業領域を `count` ブロック確保する。
+///
+/// 範囲に収まるコストでも、WASM では空きメモリが足りず確保できないことがある。`vec![]` で確保すると
+/// 失敗したときにトラップして止まるので、`try_reserve_exact` で予約し、失敗を
+/// [`Error::KeyDerivation`] で返す。予約できなかったときは何も確保していないので、ゼロ化するものは無い。
+fn alloc_blocks(count: usize) -> Result<Zeroizing<Vec<Block>>> {
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(count)
+        .map_err(|_| Error::KeyDerivation)?;
+    blocks.resize(count, Block::default());
+    Ok(Zeroizing::new(blocks))
 }
 
 /// `HKDF-Extract(salt = Secret Key, IKM = ikm)` の PRK を返す。
@@ -557,6 +571,13 @@ mod tests {
         // golden vector のコストは、テストを速くするための値で、範囲の外。
         assert!(!BASE_COST_RANGE.contains(&params().cost()));
         assert!(!MASTER_COST_RANGE.contains(&master().cost()));
+    }
+
+    #[test]
+    fn alloc_failure_is_an_error_not_a_panic() {
+        // どの環境でも確保できない大きさ。以前の `vec![]` ではパニック（WASM ではトラップ）していた。
+        assert_eq!(alloc_blocks(usize::MAX).unwrap_err(), Error::KeyDerivation);
+        assert_eq!(alloc_blocks(8).unwrap().len(), 8);
     }
 
     #[test]
