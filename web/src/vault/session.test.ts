@@ -534,4 +534,17 @@ describe("VaultSession", () => {
     const itemId = await session.createItem(vaultId, payload("新しい Vault"));
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("新しい Vault");
   });
+  it("削除の確認に出す名前は、同期が追いついたあとの、件数・版と同じ時点の名前にする", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("古い名前");
+    server.failNext((m, p) => m === "GET" && p.endsWith("/sync"), "network");
+    await session.renameVault(vaultId, "この端末の名前");
+    // 同期が止まっているあいだに、ほかの端末が名前を変えた。
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    await other.renameVault(vaultId, "ほかの端末の名前");
+
+    const target = await session.vaultDeletionTarget(vaultId);
+    expect(target.name).toBe("ほかの端末の名前");
+    expect(target.version).toBe(server.vaults.get(vaultId)!.version);
+  });
 });

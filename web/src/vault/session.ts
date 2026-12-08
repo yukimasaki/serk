@@ -44,6 +44,8 @@ export type RevisionEntry = {
 /** Vault の削除で、利用者に確認する件数と、サーバで照合する版。 */
 export type VaultDeletionTarget = {
   vaultId: string;
+  /** 確認に出す Vault の名前（件数・版と同じ時点）。復号できなければ `null`。 */
+  name: string | null;
   /** 中のアイテムの件数（ゴミ箱の分も含む）。 */
   itemCount: number;
   version: number;
@@ -686,6 +688,7 @@ export class VaultSession {
       if (vault.server.sync_cursor <= this.cursor) {
         return {
           vaultId,
+          name: vault.meta?.name ?? null,
           itemCount: [...this.items.values()].filter((i) => i.vaultId === vaultId).length,
           version: vault.server.version,
           syncCursor: vault.server.sync_cursor,

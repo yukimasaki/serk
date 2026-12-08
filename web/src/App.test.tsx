@@ -513,4 +513,26 @@ describe("App", () => {
     expect(screen.queryByRole("button", { name: "クリップボードを消去" })).not.toBeInTheDocument();
     writeText.mockImplementation(async () => undefined);
   });
+  it("削除の確認には、同期が追いついたあとの名前を出す", async () => {
+    const secretKey = await registerAndLogin();
+    await createVault("古い名前");
+    const vaultId = [...server.vaults.keys()][0]!;
+    const other = await VaultSession.login(new ApiClient(), "user@example.com", "correct horse battery", secretKey);
+    await other.createItem(vaultId, { ...emptyPayload(), title: "足したアイテム" });
+    // この端末の名前の変更は通るが、その後の同期が失敗する。そのあいだにほかの端末が名前を変える。
+    server.failNext((m, p) => m === "GET" && p.endsWith("/sync"), "network");
+    fireEvent.click(screen.getByRole("button", { name: "名前を変更" }));
+    type("Vault 名", "この端末の名前");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("heading", { name: "この端末の名前" });
+    await other.sync();
+    await other.renameVault(vaultId, "ほかの端末の名前");
+
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
+    expect(confirm).toHaveBeenCalledWith(
+      "Vault「ほかの端末の名前」を削除しますか？アイテム 1 件と履歴も削除され、元に戻せません。",
+    );
+  });
 });

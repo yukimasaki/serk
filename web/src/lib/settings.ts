@@ -56,7 +56,7 @@ export function updateSettings(patch: Partial<Settings>): void {
   } catch {
     // 保存できない（プライベートブラウズなど）。このタブのあいだだけ使う。
   }
-  for (const l of listeners) l();
+  notify();
 }
 
 /** テスト用：保存した設定を読み直す。 */
@@ -64,9 +64,27 @@ export function resetSettingsForTest(): void {
   current = null;
 }
 
+function notify(): void {
+  for (const l of listeners) l();
+}
+
+/** ほかのタブで設定が変わったら（`storage` イベント）、読み直して知らせる。 */
+function onStorage(event: StorageEvent): void {
+  if (event.key !== STORAGE_KEY && event.key !== null) return;
+  const next = load();
+  const prev = getSettings();
+  if (next.autoLockMinutes === prev.autoLockMinutes && next.clipboardClearSeconds === prev.clipboardClearSeconds) return;
+  current = next;
+  notify();
+}
+
 function subscribe(listener: () => void): () => void {
+  if (listeners.size === 0) globalThis.addEventListener?.("storage", onStorage);
   listeners.add(listener);
-  return () => listeners.delete(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) globalThis.removeEventListener?.("storage", onStorage);
+  };
 }
 
 export function useSettings(): Settings {

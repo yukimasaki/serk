@@ -55,7 +55,8 @@ export function VaultHeader({
       // 同期が追いついたあとの件数で確認する（まだ取り込んでいないアイテムを数え漏らさない）。
       const target = await onPrepareDelete();
       if (!target) return;
-      const label = name ?? "（復号できません）";
+      // 名前も、件数・版と同じ時点のもの（同期のあいだに変わっていても、削除するものの名前を出す）。
+      const label = target.name ?? "（復号できません）";
       const message =
         target.itemCount > 0
           ? `Vault「${label}」を削除しますか？アイテム ${target.itemCount} 件と履歴も削除され、元に戻せません。`

@@ -31,8 +31,6 @@ type Pending = {
   value: string;
   deadline: number;
   copiedElsewhere: boolean;
-  /** クリップボードへの書き込みが終わった。 */
-  written: boolean;
   /** 書き込みが終わる前にロックなどで消すことになった。 */
   expireOnWrite: boolean;
 };
@@ -60,7 +58,10 @@ function browserDeps(): ClipboardDeps {
 }
 
 export class ClipboardGuard {
+  /** 書き込みが終わり、消す予定に入っているコピー。 */
   private pending: Pending | null = null;
+  /** 書き込みを待っているコピー。 */
+  private writing = new Set<Pending>();
   private timer: unknown = null;
   private waitingForFocus = false;
   private manual = false;
@@ -74,57 +75,57 @@ export class ClipboardGuard {
     this.deps = deps ?? browserDeps();
   }
 
-  /** 値をコピーし、`clearAfterMs` のあとに消す予定を入れる（前の予定は取り消す）。 */
+  /**
+   * 値をコピーし、`clearAfterMs` のあとに消す予定を入れる。
+   *
+   * 前の予定（と手で消してもらう帯）は、新しい書き込みが成功するまで残す。書き込みが断られたら、
+   * クリップボードには前の値が残っているので、前の予定のまま消す。
+   */
   async copy(value: string, clearAfterMs: number): Promise<void> {
     this.listen();
-    // 書き込みを始めた時点で予定に入れる。書き込みが終わる前のロックも消す対象にするため。
-    const pending: Pending = {
+    const copy: Pending = {
       value,
       deadline: this.deps.now() + clearAfterMs,
       copiedElsewhere: false,
-      written: false,
       expireOnWrite: false,
     };
-    this.pending = pending;
-    this.setManual(false);
+    // 書き込みを始めた時点で記録する。書き込みが終わる前のロックも消す対象にするため。
+    this.writing.add(copy);
     try {
       await this.deps.clipboard().writeText(value);
-    } catch (err) {
-      if (this.pending === pending) this.finish(pending);
-      throw err;
+    } finally {
+      this.writing.delete(copy);
     }
-    if (this.pending !== pending) return;
-    pending.written = true;
-    if (pending.expireOnWrite) {
-      pending.deadline = this.deps.now();
+    // クリップボードに残るのは、最後に書き込みが終わった値。その値を消す予定にする。
+    if (this.pending) this.finish(this.pending);
+    this.pending = copy;
+    this.setManual(false);
+    if (copy.expireOnWrite) {
+      copy.deadline = this.deps.now();
       await this.attempt();
       return;
     }
-    this.schedule(pending.deadline - this.deps.now());
+    this.schedule(copy.deadline - this.deps.now());
   }
 
-  /** 予定を早め、いますぐ消す（ロック・ログアウトのとき）。 */
+  /** 予定を早め、いますぐ消す（ロック・ログアウトのとき）。書き込み中のコピーは、書き込みが終わったらすぐ消す。 */
   expire(): Promise<void> {
+    for (const copy of this.writing) copy.expireOnWrite = true;
     const pending = this.pending;
     if (!pending) return Promise.resolve();
     pending.deadline = this.deps.now();
-    if (!pending.written) {
-      // 書き込みが終わったら、すぐに消す。
-      pending.expireOnWrite = true;
-      return Promise.resolve();
-    }
     return this.attempt();
   }
 
   /**
    * 利用者の操作（クリック）の中で呼び、クリップボードをいますぐ空にする。
-   * 自動で消せなかったブラウザ向け。
+   * 自動で消せなかったブラウザ向け。消し終えるまでに新しいコピーが入っていたら、その予定は残す。
    */
   async clearNow(): Promise<void> {
+    const target = this.pending;
     await this.deps.clipboard().writeText("");
-    const pending = this.pending;
-    if (pending) this.finish(pending);
-    this.setManual(false);
+    if (target && this.pending === target) this.finish(target);
+    else if (!this.pending) this.setManual(false);
   }
 
   /** 消す予定があるか（テスト用）。 */
@@ -181,7 +182,7 @@ export class ClipboardGuard {
 
   private async attempt(): Promise<void> {
     const pending = this.pending;
-    if (!pending || !pending.written) return;
+    if (!pending) return;
     const left = pending.deadline - this.deps.now();
     if (left > 0) {
       this.schedule(left);
@@ -205,7 +206,13 @@ export class ClipboardGuard {
         // 読めなかった。読めないときの扱い（消す）に進む。
       }
     }
+    // 権限の問い合わせや読み取りを待つあいだに、予定が替わったり、このページで別のコピーが
+    // 起きたりしていたら消さない。
     if (this.pending !== pending) return;
+    if (pending.copiedElsewhere) {
+      this.finish(pending);
+      return;
+    }
     try {
       await clipboard.writeText("");
       this.finish(pending);
