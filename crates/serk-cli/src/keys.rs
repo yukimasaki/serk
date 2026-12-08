@@ -340,8 +340,13 @@ mod tests {
             sealed_vault_names: Some("sealed".into()),
             ..AgentConfig::default()
         };
-        cfg.stored
-            .insert("v1".into(), StoredVault { generation: 1, version: 1 });
+        cfg.stored.insert(
+            "v1".into(),
+            StoredVault {
+                generation: 1,
+                version: 1,
+            },
+        );
         // 名前の一覧を引きに行けば、ブリッジが無いので起動に失敗する。
         let link = Link::new(
             std::path::PathBuf::from("/nonexistent/serk-wsl-bridge.exe"),

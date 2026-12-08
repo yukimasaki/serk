@@ -30,23 +30,50 @@ fn delete_and_restore_require_write_approval_from_the_agent() {
 
     fake.deny(true);
     let err = items::item_delete(&ctx, Some(&vid), &iid, false).unwrap_err();
-    assert!(format!("{err:#}").contains("承認されませんでした"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("承認されませんでした"),
+        "{err:#}"
+    );
     assert!(fake.log().iter().any(|l| l == &format!("authorize {iid}")));
-    assert!(f.server_state().item(&vid, &iid).unwrap().deleted_at.is_none());
+    assert!(
+        f.server_state()
+            .item(&vid, &iid)
+            .unwrap()
+            .deleted_at
+            .is_none()
+    );
 
     fake.deny(false);
     items::item_delete(&ctx, Some(&vid), &iid, false).unwrap();
-    assert!(f.server_state().item(&vid, &iid).unwrap().deleted_at.is_some());
+    assert!(
+        f.server_state()
+            .item(&vid, &iid)
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
 
     fake.deny(true);
     assert!(items::item_restore(&ctx, Some(&vid), &iid, None).is_err());
-    assert!(f.server_state().item(&vid, &iid).unwrap().deleted_at.is_some());
+    assert!(
+        f.server_state()
+            .item(&vid, &iid)
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
     assert!(items::item_delete(&ctx, Some(&vid), &iid, true).is_err());
     assert!(f.server_state().item(&vid, &iid).is_some());
 
     fake.deny(false);
     items::item_restore(&ctx, Some(&vid), &iid, None).unwrap();
-    assert!(f.server_state().item(&vid, &iid).unwrap().deleted_at.is_none());
+    assert!(
+        f.server_state()
+            .item(&vid, &iid)
+            .unwrap()
+            .deleted_at
+            .is_none()
+    );
 }
 
 /// P1：Vault が 1 つも無いアカウントで最初の Vault を作る前に、マスターパスワードを

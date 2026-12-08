@@ -120,7 +120,9 @@ impl TestServer {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             tokio::spawn(async move {
-                axum::serve(listener, serk_server::router(state)).await.unwrap();
+                axum::serve(listener, serk_server::router(state))
+                    .await
+                    .unwrap();
             });
             format!("http://{addr}")
         });
@@ -398,7 +400,11 @@ done
     }
 
     pub fn set_plaintext(&self, item_id: &str, plaintext: &[u8]) {
-        std::fs::write(self.dir.join(format!("pt-{item_id}")), STANDARD.encode(plaintext)).unwrap();
+        std::fs::write(
+            self.dir.join(format!("pt-{item_id}")),
+            STANDARD.encode(plaintext),
+        )
+        .unwrap();
     }
 
     pub fn set_item(&self, item_id: &str, payload: &ItemPayload) {

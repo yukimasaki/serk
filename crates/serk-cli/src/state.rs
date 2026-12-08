@@ -482,12 +482,23 @@ mod tests {
             sync_cursor: version,
         };
         let mut cache = Cache::default();
-        for x in [v("same", 1, 2), v("new", 3, 3), v("recreated", 9, 9), v("renamed", 4, 7)] {
+        for x in [
+            v("same", 1, 2),
+            v("new", 3, 3),
+            v("recreated", 9, 9),
+            v("renamed", 4, 7),
+        ] {
             cache.vaults.insert(x.id.clone(), x);
         }
         let mut cfg = AgentConfig::default();
         for (id, generation, version) in [("same", 1, 2), ("recreated", 4, 4), ("renamed", 4, 5)] {
-            cfg.stored.insert(id.into(), StoredVault { generation, version });
+            cfg.stored.insert(
+                id.into(),
+                StoredVault {
+                    generation,
+                    version,
+                },
+            );
         }
         let mut stale = cfg.stale_vaults(&cache);
         stale.sort_unstable();

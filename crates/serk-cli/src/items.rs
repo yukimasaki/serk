@@ -108,7 +108,10 @@ pub const MAX_STDIN: usize = 1024 * 1024;
 /// `limit` バイトまで読む。超えていれば、何も返さずにエラーにする（切り詰めて保存しないため）。
 ///
 /// 上限より 1 バイト多く読んで確かめる。バッファは先に `limit + 1` を確保し、確保し直さない。
-pub fn read_limited(mut input: impl std::io::Read, limit: usize) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+pub fn read_limited(
+    mut input: impl std::io::Read,
+    limit: usize,
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let mut all = Zeroizing::new(Vec::with_capacity(limit + 1));
     let cap = all.capacity();
     (&mut input)

@@ -457,9 +457,7 @@ impl<'a> Authed<'a> {
         }
         self.session = self.client.refresh(&self.session)?;
         self.refreshed = true;
-        store
-            .save_session(&self.session)
-            .map_err(ApiError::Local)
+        store.save_session(&self.session).map_err(ApiError::Local)
     }
 
     fn json<T: for<'de> Deserialize<'de>>(body: &[u8], what: &'static str) -> ApiResult<T> {
