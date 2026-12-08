@@ -36,8 +36,8 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | `approve_policy` | なし | 出る（`policy.json` の要約） |
 | `authorize` | `vault_id`、`item_id`?、`operation`（`read`／`write`）、共通の引数 | 高機密 Vault のときだけ出る |
 | `store_key` | `key_id`、`vault_id`、`material`（Vault 鍵、base64 で 32 バイト）、`persist`?、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
-| `decrypt` | `key_id`、`item_id`、`record_kind`?（`item`／`history`）、`revision`（`history` のときだけ必須。履歴の版番号）、`envelope`（`v1:xchacha20poly1305:…`）、共通の引数 | 高機密 Vault のときだけ出る（読み取りとして） |
-| `encrypt` | `key_id`、`item_id`、`record_kind`?、`revision`（`history` のときだけ必須）、`plaintext`（base64、平文で 1,179,591 バイトまで）、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
+| `decrypt` | `key_id`、`item_id`、`record_kind`?（`item`／`history`）、`revision`（必須。AAD に入る版番号。`item` はサーバのアイテムの `revision`、`history` は履歴の `revision_number`）、`envelope`（`v1:xchacha20poly1305:…`）、共通の引数 | 高機密 Vault のときだけ出る（読み取りとして） |
+| `encrypt` | `key_id`、`item_id`、`record_kind`?、`revision`（必須。`decrypt` と同じ）、`plaintext`（base64、平文で 1,179,591 バイトまで）、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
 | `forget_keys` | `key_ids`（`key_id` の配列、1〜1024 件）か `key_prefix`（`:` で終わる 2 文字以上）のどちらか一方、共通の引数 | 解錠中に高機密 Vault の鍵を含むときだけ出る（書き込みとして）。ロック中は出ない |
 | `shutdown` | なし | 出ない |
 

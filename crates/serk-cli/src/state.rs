@@ -394,6 +394,10 @@ pub struct CachedItem {
     pub vault_id: String,
     pub encrypted_payload: String,
     pub version: i64,
+    /// 中身の版番号（AAD に入っている番号）。版番号の無かったころのキャッシュは 0 になり、
+    /// 復号できない（古い形式は移行しない）。
+    #[serde(default)]
+    pub revision: i64,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -458,6 +462,7 @@ mod tests {
             vault_id: "v".into(),
             encrypted_payload: "v1:x".into(),
             version: 3,
+            revision: 2,
             created_at: 1,
             updated_at: 2,
             deleted_at: None,

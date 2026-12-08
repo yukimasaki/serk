@@ -14,7 +14,7 @@ export type KeyringResponse =
   | { id: number; ok: true; value: unknown }
   | { id: number; ok: false; name: string; message: string };
 
-export type ItemCiphertext = { vaultId: string; itemId: string; envelope: string };
+export type ItemCiphertext = { vaultId: string; itemId: string; revision: number; envelope: string };
 export type RevisionCiphertext = { revision: number; envelope: string };
 
 /** 応答の値のうち、コピーせずに渡す（転送する）バッファ。 */
@@ -113,9 +113,9 @@ export class KeyringHost {
         return keyring.decrypt_vault_metadata(vaultId, envelope);
       }
       case "encrypt_item": {
-        const [vaultId, itemId, json] = args as [string, string, Uint8Array];
+        const [vaultId, itemId, revision, json] = args as [string, string, number, Uint8Array];
         try {
-          return keyring.encrypt_item(vaultId, itemId, json);
+          return keyring.encrypt_item(vaultId, itemId, BigInt(revision), json);
         } finally {
           wipe(json);
         }
@@ -129,11 +129,11 @@ export class KeyringHost {
         }
       }
       case "decrypt_items": {
-        // まとめて復号する。開けない Vault や壊れた暗号文は `null`。
+        // まとめて復号する。開けない Vault や壊れた暗号文、版番号の合わない暗号文（巻き戻し）は `null`。
         const list = args[0] as ItemCiphertext[];
-        return list.map(({ vaultId, itemId, envelope }) => {
+        return list.map(({ vaultId, itemId, revision, envelope }) => {
           try {
-            return keyring.decrypt_item(vaultId, itemId, envelope);
+            return keyring.decrypt_item(vaultId, itemId, BigInt(revision), envelope);
           } catch {
             return null;
           }

@@ -36,6 +36,8 @@ linux-keyutils = { version = "0.2.6", features = ["std"] }
 serk-server = { path = "../serk-server" }
 tokio.workspace = true
 axum.workspace = true
+# サーバの DB を直接書き換えて、巻き戻しを起こすテストに使う。
+sqlx.workspace = true
 
 [lints]
 workspace = true

@@ -113,9 +113,10 @@ impl Store {
                 return Ok(p.clone());
             }
         }
-        let payload = self
-            .keys()
-            .decrypt_item(vault, &item.id, &item.encrypted_payload)?;
+        let revision = u64::try_from(item.revision).unwrap_or(0);
+        let payload =
+            self.keys()
+                .decrypt_item(vault, &item.id, revision, &item.encrypted_payload)?;
         self.decrypted.borrow_mut().insert(key, payload.clone());
         Ok(payload)
     }
@@ -289,12 +290,13 @@ mod tests {
                 }],
             });
             let v = cache.vaults[vid].clone();
-            let env = keys.encrypt_item(&v, iid, &p).unwrap();
+            let env = keys.encrypt_item(&v, iid, 1, &p).unwrap();
             cache.upsert_item(CachedItem {
                 id: iid.into(),
                 vault_id: vid.into(),
                 encrypted_payload: env,
                 version: 2,
+                revision: 1,
                 created_at: 0,
                 updated_at: 0,
                 deleted_at,

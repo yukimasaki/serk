@@ -99,19 +99,65 @@ describe("VaultSession", () => {
     const itemId = await session.createItem(vaultId, payload("v1"));
     const before = session.item(vaultId, itemId)!.server.version;
 
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(1);
+
     await session.updateItem(vaultId, itemId, payload("v2"));
     const put = server.requests.find((r) => r.method === "PUT")!;
     expect(put.headers["If-Match"]).toBe(`"${before}"`);
+    // 新しい中身は次の版番号（2）で暗号化して送る。
+    expect((put.body as { revision: number }).revision).toBe(2);
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(2);
+    expect(session.item(vaultId, itemId)!.payload?.title).toBe("v2");
 
     const revisions = await session.revisions(vaultId, itemId);
     expect(revisions).toHaveLength(1);
-    expect(revisions[0]!.revisionNumber).toBe(before);
+    // 履歴の番号は、更新前の版番号。
+    expect(revisions[0]!.revisionNumber).toBe(1);
     expect(revisions[0]!.payload?.title).toBe("v1");
 
     await session.updateItem(vaultId, itemId, revisions[0]!.payload!);
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("v1");
     const after = await session.revisions(vaultId, itemId);
     expect(after.map((r) => r.payload?.title)).toEqual(["v2", "v1"]);
+  });
+
+  it("サーバが古い版の暗号文を新しい版番号で返したら、復号できない扱いにする", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("v1", "old-secret"));
+    const key = `${vaultId}/${itemId}`;
+    const v1Envelope = server.items.get(key)!.encrypted_payload;
+    await session.updateItem(vaultId, itemId, payload("v2", "new-secret"));
+
+    // サーバが版番号 2 のまま、版番号 1 の暗号文を現行として返す。
+    server.items.get(key)!.encrypted_payload = v1Envelope;
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(2);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+
+    // 初めて同期する端末でも、AAD が合わないので読まない。
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    expect(other.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
+  it("手元で見た版番号より古い版を返されたら、復号できない扱いにする", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("v1", "old-secret"));
+    const key = `${vaultId}/${itemId}`;
+    const v1 = { ...server.items.get(key)! };
+    await session.updateItem(vaultId, itemId, payload("v2", "new-secret"));
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(2);
+
+    // サーバが版番号 1 の中身を、版番号 1 のまま（暗号文としては正しく）返す。
+    const stored = server.items.get(key)!;
+    stored.encrypted_payload = v1.encrypted_payload;
+    stored.revision = 1;
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(1);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
   });
 
   it("ほかの端末で変更されていたら 409 を受けて最新を取り直し、ConflictError にする", async () => {

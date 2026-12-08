@@ -87,6 +87,16 @@ function itemKey(vaultId: string, itemId: string): string {
   return `${vaultId}/${itemId}`;
 }
 
+/**
+ * 手元で見た版番号より古い中身が返ってきた（サーバによる巻き戻しの疑い）。
+ *
+ * 版番号はサーバの申告なので、古い暗号文を新しい版番号で返されたときは復号（AAD）で検知する。
+ * 古い暗号文を古い版番号のまま返されたときは、ここで検知する。
+ */
+function isRollback(prev: { server: ServerItem } | undefined, next: ServerItem): boolean {
+  return prev !== undefined && next.revision < prev.server.revision;
+}
+
 /** 認証まわりの API のエラーを、利用者に見せる文にする。 */
 export function describeAuthError(err: unknown): string {
   if (err instanceof UserError || err instanceof WasmLoadError) return err.message;
@@ -477,12 +487,22 @@ export class VaultSession {
         toDecrypt.push(item.server);
       }
     }
+    // 手元より古い版番号の中身（巻き戻し）は、復号せずに復号できない扱いにする。
+    const rolledBack = new Set<ServerItem>();
     for (const i of page.items) {
       const key = itemKey(i.vault_id, i.id);
       const prev = prevItem(key, i.vault_id);
       if (prev && prev.server.version > i.version) continue;
       itemUpdates.push(i);
-      if (!prev || prev.server.encrypted_payload !== i.encrypted_payload || prev.payload === null || redecrypt.has(i.vault_id)) {
+      if (isRollback(prev, i)) {
+        rolledBack.add(i);
+      } else if (
+        !prev ||
+        prev.server.encrypted_payload !== i.encrypted_payload ||
+        prev.server.revision !== i.revision ||
+        prev.payload === null ||
+        redecrypt.has(i.vault_id)
+      ) {
         toDecrypt.push(i);
       }
     }
@@ -506,7 +526,11 @@ export class VaultSession {
       }
       for (const i of itemUpdates) {
         const key = itemKey(i.vault_id, i.id);
-        const payload = decrypted.has(i) ? decrypted.get(i)! : (this.items.get(key)?.payload ?? null);
+        const payload = rolledBack.has(i)
+          ? null
+          : decrypted.has(i)
+            ? decrypted.get(i)!
+            : (this.items.get(key)?.payload ?? null);
         this.items.set(key, this.entry(i, payload));
       }
       this.cursor = page.cursor;
@@ -543,13 +567,23 @@ export class VaultSession {
     const key = itemKey(i.vault_id, i.id);
     const prev = this.items.get(key);
     if (prev && prev.server.version > i.version) return () => undefined;
-    const needs = !prev || prev.server.encrypted_payload !== i.encrypted_payload || prev.payload === null;
+    const rolledBack = isRollback(prev, i);
+    const needs =
+      !rolledBack &&
+      (!prev ||
+        prev.server.encrypted_payload !== i.encrypted_payload ||
+        prev.server.revision !== i.revision ||
+        prev.payload === null);
     const decrypted = needs ? await this.decryptItems(keyring, [i]) : null;
     return () => {
       // 復号を待つあいだに同期が新しい版を当てていたら戻さない。
       const current = this.items.get(key);
       if (current && current.server.version > i.version) return;
-      const payload = decrypted ? (decrypted.get(i) ?? null) : (current?.payload ?? prev?.payload ?? null);
+      const payload = rolledBack
+        ? null
+        : decrypted
+          ? (decrypted.get(i) ?? null)
+          : (current?.payload ?? prev?.payload ?? null);
       this.items.set(key, this.entry(i, payload));
     };
   }
@@ -580,7 +614,7 @@ export class VaultSession {
     const out = new Map<ServerItem, ItemPayload | null>();
     if (list.length === 0) return out;
     const results = await keyring.decryptItems(
-      list.map((i) => ({ vaultId: i.vault_id, itemId: i.id, envelope: i.encrypted_payload })),
+      list.map((i) => ({ vaultId: i.vault_id, itemId: i.id, revision: i.revision, envelope: i.encrypted_payload })),
     );
     list.forEach((i, n) => out.set(i, decodeItem(results[n])));
     return out;
@@ -740,12 +774,13 @@ export class VaultSession {
     const vault = this.vaults.get(vaultId);
     if (!vault) throw new UserError("Vault が見つかりません。");
     const id = randomId();
-    const encrypted = await this.requireKeyring().encryptItem(vaultId, id, jsonBytes(payload));
+    const encrypted = await this.requireKeyring().encryptItem(vaultId, id, 1, jsonBytes(payload));
     let item: ServerItem;
     try {
       item = await this.api.createItem(vaultId, {
         id,
         encrypted_payload: encrypted,
+        revision: 1,
         vault_generation: vault.server.generation,
       });
     } catch (err) {
@@ -757,8 +792,9 @@ export class VaultSession {
   }
 
   /**
-   * アイテムを上書きする。更新前の中身は、版番号（更新前の `version`）を AAD に入れて
-   * 履歴用に暗号化し直して一緒に送る（ADR 0008）。
+   * アイテムを上書きする。新しい中身は次の版番号（更新前の `revision` + 1）を AAD に入れて
+   * 暗号化し、更新前の中身は更新前の `revision` を AAD に入れて履歴用に暗号化し直して一緒に送る
+   * （ADR 0006 / 0008）。
    *
    * `baseVersion` は、利用者が編集や履歴を開いた時点の版。手元の版がそれより進んでいたら、
    * 送らずに `ConflictError` にする（ほかの端末の変更を知らずに上書きしない）。
@@ -771,14 +807,17 @@ export class VaultSession {
       throw new ConflictError(CONFLICT_MESSAGE);
     }
     const keyring = this.requireKeyring();
+    const previous = current.server.revision;
+    const next = previous + 1;
     const [encrypted, revision] = await Promise.all([
-      keyring.encryptItem(vaultId, itemId, jsonBytes(payload)),
-      keyring.encryptItemRevision(vaultId, itemId, version, jsonBytes(current.payload)),
+      keyring.encryptItem(vaultId, itemId, next, jsonBytes(payload)),
+      keyring.encryptItemRevision(vaultId, itemId, previous, jsonBytes(current.payload)),
     ]);
     let item: ServerItem;
     try {
       item = await this.api.updateItem(vaultId, itemId, version, {
         encrypted_payload: encrypted,
+        revision: next,
         encrypted_revision: revision,
       });
     } catch (err) {

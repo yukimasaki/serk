@@ -169,8 +169,9 @@ pub struct Forgotten {
 /// `encrypt` / `decrypt` の種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Item,
-    /// 履歴（版番号つき）。
+    /// 現行のアイテム（サーバのアイテムの `revision`）。
+    Item(u64),
+    /// 履歴（`revision_number`）。
     History(u64),
 }
 
@@ -239,13 +240,12 @@ impl<'a> Req<'a> {
     }
 
     fn kind(mut self, kind: Kind) -> Self {
-        match kind {
-            Kind::Item => self.record_kind = Some("item"),
-            Kind::History(rev) => {
-                self.record_kind = Some("history");
-                self.revision = Some(rev);
-            }
-        }
+        let (record_kind, revision) = match kind {
+            Kind::Item(rev) => ("item", rev),
+            Kind::History(rev) => ("history", rev),
+        };
+        self.record_kind = Some(record_kind);
+        self.revision = Some(revision);
         self
     }
 }
@@ -919,7 +919,7 @@ mod tests {
         );
         let mut link = Link::new(bridge, None, Caller::default());
         for _ in 0..3 {
-            let pt = link.decrypt("k", "i", Kind::Item, "env").unwrap();
+            let pt = link.decrypt("k", "i", Kind::Item(1), "env").unwrap();
             assert_eq!(pt.as_bytes(), b"hi");
         }
         assert!(!link.status().unwrap().locked);

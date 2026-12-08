@@ -1,9 +1,13 @@
 //! アイテムの API（ADR 0008 / 0009）。
 //!
 //! - `version`（`ETag`）は最終変更の同期カウンタ。同じ ID で作り直しても以前の値と重ならない
+//! - `revision` はアイテムの中身の版番号。作成で 1、更新のたびに 1 増える。ゴミ箱への移動と
+//!   復元では変わらない。クライアントはこの番号を AAD に入れて暗号化する（巻き戻しの検知、
+//!   ADR 0006 / 0008）。サーバは復号できないので、作成・更新のリクエストの `revision` が
+//!   次の版番号と合うことだけを確かめる
 //! - 更新・削除・復元は `If-Match`（期待する `version`）が必須。違えば 409
 //! - 更新のときは、クライアントが更新前の中身を履歴用（`record_kind = item_revision` と
-//!   `revision_number = If-Match の版`）に暗号化し直して一緒に送る。サーバはそれを
+//!   `revision_number = 更新前の revision`）に暗号化し直して一緒に送る。サーバはそれを
 //!   `item_revisions` に残し、設定した世代数を超えた古いものを消す
 //! - `DELETE` は既定でソフトデリート（`deleted_at` を付ける）。`?purge=true` で完全削除。
 //!   ゴミ箱に入れて保持期限を過ぎたものは [`purge_expired_trash`] が完全削除する
@@ -50,6 +54,8 @@ pub struct Item {
     pub vault_id: String,
     pub encrypted_payload: String,
     pub version: i64,
+    /// 中身の版番号（AAD に入っている番号）。
+    pub revision: i64,
     pub created_at: i64,
     pub updated_at: i64,
     /// ゴミ箱に入っていれば、入れた時刻。
@@ -58,12 +64,13 @@ pub struct Item {
 
 /// `items` を `i`、`vaults` を `v` として引くときの列。
 pub(crate) const ITEM_COLUMNS: &str = "i.id, v.id AS vault_id, i.encrypted_payload, i.version, \
-                                       i.created_at, i.updated_at, i.deleted_at";
+                                       i.revision, i.created_at, i.updated_at, i.deleted_at";
 
 #[derive(sqlx::FromRow)]
 struct ItemState {
     pk: i64,
     version: i64,
+    revision: i64,
     deleted_at: Option<i64>,
 }
 
@@ -72,12 +79,14 @@ async fn item_state(
     vault_pk: i64,
     item_id: &str,
 ) -> ApiResult<ItemState> {
-    sqlx::query_as("SELECT pk, version, deleted_at FROM items WHERE vault_pk = ? AND id = ?")
-        .bind(vault_pk)
-        .bind(item_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(ApiError::NotFound)
+    sqlx::query_as(
+        "SELECT pk, version, revision, deleted_at FROM items WHERE vault_pk = ? AND id = ?",
+    )
+    .bind(vault_pk)
+    .bind(item_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ApiError::NotFound)
 }
 
 async fn fetch_item(tx: &mut Transaction<'_, Sqlite>, item_pk: i64) -> ApiResult<Item> {
@@ -97,6 +106,17 @@ fn check_version(state: &ItemState, expected: i64) -> ApiResult<()> {
         Err(ApiError::VersionConflict {
             current_version: state.version,
         })
+    }
+}
+
+/// リクエストの版番号が、保存後の版番号と合うかを確かめる。
+///
+/// 合わない版番号で暗号化された暗号文は、あとで誰も復号できないので受け付けない。
+fn check_revision(requested: i64, next: i64) -> ApiResult<()> {
+    if requested == next {
+        Ok(())
+    } else {
+        Err(ApiError::Conflict("revision_mismatch"))
     }
 }
 
@@ -196,6 +216,8 @@ pub struct CreateItem {
     /// クライアントが決める ID（AAD に含めるため）。
     pub id: String,
     pub encrypted_payload: String,
+    /// 暗号化の AAD に入れた版番号。作成では 1。
+    pub revision: i64,
     /// 暗号化に使った Vault Key の Vault の世代（Vault の `generation`）。
     pub vault_generation: i64,
 }
@@ -208,6 +230,7 @@ pub async fn create(
 ) -> ApiResult<Response> {
     validate_id(&req.id)?;
     validate_item_envelope(&req.encrypted_payload)?;
+    check_revision(req.revision, 1)?;
 
     let mut tx = db::begin_write(&state.pool).await?;
     let (vpk, generation) = vault_pk_generation(&mut tx, user.user_id, &vault_id).await?;
@@ -219,8 +242,8 @@ pub async fn create(
     let now = now_ms();
     let inserted = sqlx::query_scalar::<_, i64>(
         "INSERT INTO items (vault_pk, user_id, id, encrypted_payload, payload_bytes, version,
-                            created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING pk",
+                            revision, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING pk",
     )
     .bind(vpk)
     .bind(user.user_id)
@@ -228,6 +251,7 @@ pub async fn create(
     .bind(&req.encrypted_payload)
     .bind(byte_len(&req.encrypted_payload))
     .bind(seq)
+    .bind(req.revision)
     .bind(now)
     .bind(now)
     .fetch_one(&mut *tx)
@@ -259,8 +283,11 @@ pub async fn get_one(
 
 #[derive(Deserialize)]
 pub struct UpdateItem {
+    /// 新しい中身。AAD の版番号は `revision`。
     pub encrypted_payload: String,
-    /// 更新前の中身を `serk_core::encrypt_item_revision`（版番号は `If-Match` の値）で
+    /// 新しい中身の版番号。更新前の `revision` + 1。
+    pub revision: i64,
+    /// 更新前の中身を `serk_core::encrypt_item_revision`（版番号は更新前の `revision`）で
     /// 暗号化したもの。
     pub encrypted_revision: String,
 }
@@ -283,15 +310,16 @@ pub async fn update(
     if st.deleted_at.is_some() {
         return Err(ApiError::Conflict("item_deleted"));
     }
+    check_revision(req.revision, st.revision + 1)?;
     let now = now_ms();
 
-    // 更新前の中身を履歴に残す（revision_number は更新前の version）。
+    // 更新前の中身を履歴に残す（revision_number は更新前の revision）。
     sqlx::query(
         "INSERT INTO item_revisions (item_pk, revision_number, encrypted_payload, created_at)
          VALUES (?, ?, ?, ?)",
     )
     .bind(st.pk)
-    .bind(st.version)
+    .bind(st.revision)
     .bind(&req.encrypted_revision)
     .bind(now)
     .execute(&mut *tx)
@@ -309,12 +337,14 @@ pub async fn update(
 
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     sqlx::query(
-        "UPDATE items SET encrypted_payload = ?, payload_bytes = ?, version = ?, updated_at = ?
+        "UPDATE items SET encrypted_payload = ?, payload_bytes = ?, version = ?, revision = ?,
+                          updated_at = ?
          WHERE pk = ?",
     )
     .bind(&req.encrypted_payload)
     .bind(byte_len(&req.encrypted_payload))
     .bind(seq)
+    .bind(req.revision)
     .bind(now)
     .bind(st.pk)
     .execute(&mut *tx)
@@ -466,7 +496,7 @@ pub async fn purge_expired_trash(
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct Revision {
-    /// このスナップショットが現行だったときの `version`。
+    /// このスナップショットが現行だったときの `revision`。
     pub revision_number: i64,
     pub encrypted_payload: String,
     /// 上書きされて履歴になった時刻。

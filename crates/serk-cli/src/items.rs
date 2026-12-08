@@ -451,7 +451,7 @@ pub fn item_create(
     }
     apply_fields(ctx, &mut payload, &opts.fields, &opts.generate)?;
     let id = new_id()?;
-    let env = store.keys().encrypt_item(&v, &id, &payload)?;
+    let env = store.keys().encrypt_item(&v, &id, 1, &payload)?;
     let created: ItemDto = session::with_api(&ctx.home, &account, |api| {
         api.create_item(&v.id, &id, &env, v.generation)
     })?;
@@ -468,10 +468,12 @@ fn update(
     found: &Found,
     new: &ItemPayload,
 ) -> anyhow::Result<ItemDto> {
-    let rev = u64::try_from(found.item.version).context("版の番号が不正です")?;
+    // 更新前の中身は更新前の版番号で履歴に、新しい中身は次の版番号で暗号化する。
+    let rev = u64::try_from(found.item.revision).context("版の番号が不正です")?;
+    let next = rev.checked_add(1).context("版の番号が不正です")?;
     let env = store
         .keys()
-        .encrypt_item(&found.vault, &found.item.id, new)?;
+        .encrypt_item(&found.vault, &found.item.id, next, new)?;
     let revision =
         store
             .keys()
@@ -481,6 +483,7 @@ fn update(
             &found.vault.id,
             &found.item.id,
             found.item.version,
+            next,
             &env,
             &revision,
         )

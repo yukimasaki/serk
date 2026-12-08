@@ -721,7 +721,7 @@ impl AgentCore {
         vault_id: &str,
         item_id: &str,
         kind: RecordKind,
-        revision: Option<u64>,
+        revision: u64,
         envelope: &Envelope,
     ) -> Result<Plaintext, EngineError> {
         let k = self.key_in(now, generation, key_id, vault_id)?;
@@ -739,7 +739,7 @@ impl AgentCore {
         vault_id: &str,
         item_id: &str,
         kind: RecordKind,
-        revision: Option<u64>,
+        revision: u64,
         plaintext: &[u8],
     ) -> Result<Envelope, EngineError> {
         let k = self.key_in(now, generation, key_id, vault_id)?;
@@ -1342,7 +1342,7 @@ mod tests {
                 "dev",
                 "i",
                 RecordKind::Item,
-                None,
+                1,
                 &dummy_envelope()
             )
             .err(),
@@ -1351,7 +1351,7 @@ mod tests {
         // 同じ世代でも、鍵の所属が承認した Vault と違えば使わない
         let g2 = core.generation(now).unwrap();
         assert_eq!(
-            core.encrypt(now, g2, "k", "dev", "i", RecordKind::Item, None, b"x")
+            core.encrypt(now, g2, "k", "dev", "i", RecordKind::Item, 1, b"x")
                 .err(),
             Some(EngineError::SessionChanged)
         );
@@ -1368,24 +1368,28 @@ mod tests {
         store(&mut core, now, "k", "dev", 9);
         let g = core.generation(now).unwrap();
         let env = core
-            .encrypt(now, g, "k", "dev", "db", RecordKind::Item, None, b"hello")
+            .encrypt(now, g, "k", "dev", "db", RecordKind::Item, 3, b"hello")
             .unwrap();
         let pt = core
-            .decrypt(now, g, "k", "dev", "db", RecordKind::Item, None, &env)
+            .decrypt(now, g, "k", "dev", "db", RecordKind::Item, 3, &env)
             .unwrap();
         assert_eq!(pt.as_bytes(), b"hello");
+        // 現行のアイテムも版番号つきの AAD で、serk-core の `Aad::item` と互換がある
+        assert_eq!(
+            serk_core::decrypt(&vkey(9), &env, &serk_core::Aad::item("dev", "db", 3))
+                .unwrap()
+                .as_bytes(),
+            b"hello"
+        );
+        // 古い版の暗号文を新しい版として渡されたら復号しない（巻き戻しの検知）
+        assert_eq!(
+            core.decrypt(now, g, "k", "dev", "db", RecordKind::Item, 4, &env)
+                .err(),
+            Some(EngineError::Crypto)
+        );
         // 履歴は版番号つきの AAD で、serk-core の `Aad::revision` と互換がある
         let hist = core
-            .encrypt(
-                now,
-                g,
-                "k",
-                "dev",
-                "db",
-                RecordKind::History,
-                Some(4),
-                b"old",
-            )
+            .encrypt(now, g, "k", "dev", "db", RecordKind::History, 4, b"old")
             .unwrap();
         let aad = serk_core::Aad::revision("dev", "db", 4);
         assert_eq!(
@@ -1395,23 +1399,14 @@ mod tests {
             b"old"
         );
         assert_eq!(
-            core.decrypt(
-                now,
-                g,
-                "k",
-                "dev",
-                "db",
-                RecordKind::History,
-                Some(5),
-                &hist
-            )
-            .err(),
+            core.decrypt(now, g, "k", "dev", "db", RecordKind::History, 5, &hist)
+                .err(),
             Some(EngineError::Crypto)
         );
         // 別のアイテム・種別には移せない
         for (item, kind, rev) in [
-            ("other", RecordKind::Item, None),
-            ("db", RecordKind::History, Some(1)),
+            ("other", RecordKind::Item, 3),
+            ("db", RecordKind::History, 3),
         ] {
             assert_eq!(
                 core.decrypt(now, g, "k", "dev", item, kind, rev, &env)
@@ -1420,7 +1415,7 @@ mod tests {
             );
         }
         assert_eq!(
-            core.decrypt(now, g, "none", "dev", "db", RecordKind::Item, None, &env)
+            core.decrypt(now, g, "none", "dev", "db", RecordKind::Item, 3, &env)
                 .err(),
             Some(EngineError::NotFound)
         );

@@ -37,6 +37,16 @@ pub enum ApiError {
     SessionExpired,
     #[error("この端末のセッションのファイルを更新できません: {0}")]
     Local(String),
+    #[error(
+        "サーバが、手元で見た版より古い版のアイテムを返しました（Vault {vault_id} のアイテム {item_id}、\
+         手元は版 {known}、受け取ったのは版 {received}）。巻き戻しの疑いがあるので、同期を止めました"
+    )]
+    RolledBack {
+        vault_id: String,
+        item_id: String,
+        known: i64,
+        received: i64,
+    },
 }
 
 /// セッションの保存先。トークンの更新を、同じ状態のフォルダを使うプロセスのあいだで直列にする。
@@ -98,6 +108,8 @@ pub struct ItemDto {
     pub vault_id: String,
     pub encrypted_payload: String,
     pub version: i64,
+    /// 中身の版番号（AAD に入っている番号）。
+    pub revision: i64,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -111,6 +123,7 @@ impl From<ItemDto> for CachedItem {
             vault_id: i.vault_id,
             encrypted_payload: i.encrypted_payload,
             version: i.version,
+            revision: i.revision,
             created_at: i.created_at,
             updated_at: i.updated_at,
             deleted_at: i.deleted_at,
@@ -500,9 +513,11 @@ impl<'a> Authed<'a> {
         encrypted_payload: &str,
         vault_generation: i64,
     ) -> ApiResult<ItemDto> {
+        // 作成の版番号は 1（`encrypted_payload` は版番号 1 で暗号化してあること）。
         let body = serde_json::to_vec(&serde_json::json!({
             "id": id,
             "encrypted_payload": encrypted_payload,
+            "revision": 1,
             "vault_generation": vault_generation,
         }))
         .map_err(|_| ApiError::Malformed("item"))?;
@@ -520,11 +535,13 @@ impl<'a> Authed<'a> {
         vault_id: &str,
         item_id: &str,
         version: i64,
+        revision: u64,
         encrypted_payload: &str,
         encrypted_revision: &str,
     ) -> ApiResult<ItemDto> {
         let body = serde_json::to_vec(&serde_json::json!({
             "encrypted_payload": encrypted_payload,
+            "revision": revision,
             "encrypted_revision": encrypted_revision,
         }))
         .map_err(|_| ApiError::Malformed("item"))?;

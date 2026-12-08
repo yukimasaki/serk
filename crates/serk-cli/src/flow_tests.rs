@@ -318,7 +318,12 @@ fn edit_refuses_a_title_used_by_another_item() {
     let mut keys = crate::keys::Keys::Local(crate::keys::LocalKeys::new(f.master.clone()));
     let item = state.item(&vid, &b).unwrap();
     let p = keys
-        .decrypt_item(&state.vaults[&vid], &b, &item.encrypted_payload)
+        .decrypt_item(
+            &state.vaults[&vid],
+            &b,
+            u64::try_from(item.revision).unwrap(),
+            &item.encrypted_payload,
+        )
         .unwrap();
     assert_eq!(p.title, "b");
 
@@ -440,4 +445,61 @@ fn restore_refuses_titles_that_are_now_taken() {
     let err = items::item_restore(&ctx, Some(&vid), &b, Some(rev)).unwrap_err();
     assert!(err.to_string().contains("同じタイトル"), "{err:#}");
     assert_eq!(f.server_state().item(&vid, &b).unwrap().version, before);
+}
+
+/// #14：サーバが現行のアイテムを古い版に戻したら、クライアントは受け取りを断る。
+#[test]
+fn rolled_back_items_are_refused() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "db");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let v1 = f.server_state().item(&vid, &iid).unwrap().clone();
+    assert_eq!(v1.revision, 1);
+    let opts = EditOptions {
+        title: Some("db2".into()),
+        ..no_edit()
+    };
+    items::item_edit(&ctx, Some(&vid), &iid, &opts).unwrap();
+    assert_eq!(f.server_state().item(&vid, &iid).unwrap().revision, 2);
+
+    // 同期で取り直させるため、変更の番号を進める。
+    let bump = "UPDATE items SET version = (SELECT sync_seq + 1 FROM users) WHERE id = ?";
+    let bump_user = "UPDATE users SET sync_seq = sync_seq + 1";
+
+    // 1. 版番号 1 の暗号文を、版番号 2 のまま現行として返す：復号（AAD）で断る。
+    f.server.exec(
+        "UPDATE items SET encrypted_payload = ? WHERE id = ?",
+        &[&v1.encrypted_payload, &iid],
+    );
+    f.server.exec(bump, &[&iid]);
+    f.server.exec(bump_user, &[]);
+    session::sync_now(&f.home, &f.account).unwrap();
+    let (_, store) = items::open_store(&ctx).unwrap();
+    let v = store.vault(Some(&vid)).unwrap();
+    let Err(err) = store.item(&v, &iid, false) else {
+        panic!("巻き戻した暗号文を復号した");
+    };
+    assert!(format!("{err:#}").contains("巻き戻し"), "{err:#}");
+
+    // 2. 版番号 1 の中身を、版番号 1 のまま返す：同期で断り、キャッシュは版番号 2 のまま。
+    f.server
+        .exec("UPDATE items SET revision = 1 WHERE id = ?", &[&iid]);
+    f.server.exec(bump, &[&iid]);
+    f.server.exec(bump_user, &[]);
+    let err = session::sync_now(&f.home, &f.account).unwrap_err();
+    assert!(format!("{err:#}").contains("巻き戻し"), "{err:#}");
+    assert_eq!(
+        f.home
+            .load_cache()
+            .unwrap()
+            .item(&vid, &iid)
+            .unwrap()
+            .revision,
+        2
+    );
 }

@@ -248,6 +248,7 @@ export class FakeServer {
       };
       if (!itemId && method === "POST") {
         if (b.vault_generation !== vault.generation) return json(409, { error: "vault_generation_mismatch" });
+        if (b.revision !== 1) return json(409, { error: "revision_mismatch" });
         const key = `${vaultId}/${String(b.id)}`;
         if (this.items.has(key)) return json(409, { error: "item_exists" });
         const seq = touch();
@@ -256,6 +257,7 @@ export class FakeServer {
           vault_id: vaultId,
           encrypted_payload: String(b.encrypted_payload),
           version: seq,
+          revision: 1,
           created_at: Date.now(),
           updated_at: Date.now(),
           deleted_at: null,
@@ -282,14 +284,16 @@ export class FakeServer {
       }
       if (method === "PUT") {
         if (item.deleted_at !== null) return json(409, { error: "item_deleted" });
+        if (b.revision !== item.revision + 1) return json(409, { error: "revision_mismatch" });
         const list = this.revisions.get(key) ?? [];
         list.push({
-          revision_number: item.version,
+          revision_number: item.revision,
           encrypted_payload: String(b.encrypted_revision),
           created_at: Date.now(),
         });
         this.revisions.set(key, list);
         item.encrypted_payload = String(b.encrypted_payload);
+        item.revision = item.revision + 1;
         item.version = touch();
         item.updated_at = Date.now();
         return json(200, item);
