@@ -21,6 +21,19 @@
 - サーバの暗号文 DB が丸ごと流出しても、Secret Key を知らない攻撃者はマスターパスワードに対するオフライン総当たり攻撃を実行できない
 - 初回アカウント作成時に Secret Key の控え（Emergency Kit 相当）を出力し、利用者が安全な別媒体で保管する導線を用意する
 
+### 2-1. Secret Key の文字表記
+
+利用者が控え、別の端末で入力する Secret Key（16 バイト）は、次の規則で文字列にする。規則は `serk-core` の `secret_key` モジュール（`SecretKey::to_text` / `SecretKey::parse`）にだけ実装し、CLI はそれを直接、WebUI は `serk-wasm` の `format_secret_key` / `parse_secret_key` 経由で使う。
+
+- **表記**：RFC 4648 の base32（アルファベット `A`〜`Z`・`2`〜`7`、大文字、パディング `=` なし）で 26 文字にし、5 文字ずつ `-` で区切る（`XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X`、31 文字）
+- **解釈**：
+  - `-` と空白（Unicode の White_Space と U+FEFF）を読み飛ばす。区切りの位置は問わない
+  - 英字の大文字・小文字を区別しない。あわせて、`serk-core` にまとめる前の WebUI が入力全体に `toUpperCase()` をかけて読んでいたので、それで base32 の文字になった 10 文字も読む：`ß`（U+00DF）→ `SS`、`ı`（U+0131）→ `I`、`ſ`（U+017F）→ `S`、合字 `ﬀ`〜`ﬆ`（U+FB00〜U+FB06）→ `FF`・`FI`・`FL`・`FFI`・`FFL`・`ST`・`ST`。この表は固定し（`serk_core::secret_key::SPECIAL_UPPERCASE`）、Unicode の版が上がっても増やさない。全角の英数字など、ほかの文字は読まない
+  - 区切りを除いて 26 文字ちょうどでなければ読まない
+  - 26 文字 × 5 ビット − 128 ビットの余り 2 ビット（最後の文字の下位 2 ビット）は 0 でなければ読まない。1 つの鍵の表記を 1 つにするため
+- **互換**：`serk-core` にまとめる前に WebUI（TypeScript）と CLI（Rust）がそれぞれ作った表記を、golden vector（`serk_core::test_vectors::SECRET_KEY_TEXT_VECTORS`）に入れ、ネイティブと WASM の両方のテストで読み書きを確かめる。規則を変えて、控え済みの Secret Key が読めなくなる変更はしない
+- 表記の文字列は秘密の値なので、エラーメッセージに入力を含めず、ネイティブでも WASM メモリでもゼロ化できる形で持つ
+
 ### 3. 鍵階層と暗号プリミティブ（基本方針）
 
 - AEAD には XChaCha20-Poly1305（または AES-256-GCM）を採用し、暗号エンベロープには将来の移行に備えてフォーマットバージョンを付与する

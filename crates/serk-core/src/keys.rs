@@ -63,6 +63,8 @@ key_type!(
 );
 key_type!(
     /// クライアントが生成する 128bit の Secret Key。
+    ///
+    /// 生成と文字表記（`generate` / `to_text` / `parse`）は [`crate::secret_key`] にある。
     SecretKey,
     SECRET_KEY_LEN
 );
@@ -71,15 +73,6 @@ impl SymmetricKey {
     /// CSPRNG で新しい鍵を作る。
     pub fn generate() -> Result<Self> {
         let mut bytes = [0u8; KEY_LEN];
-        getrandom::getrandom(&mut bytes).map_err(|_| Error::Random)?;
-        Ok(Self(bytes))
-    }
-}
-
-impl SecretKey {
-    /// CSPRNG で新しい Secret Key を作る。
-    pub fn generate() -> Result<Self> {
-        let mut bytes = [0u8; SECRET_KEY_LEN];
         getrandom::getrandom(&mut bytes).map_err(|_| Error::Random)?;
         Ok(Self(bytes))
     }

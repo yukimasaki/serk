@@ -256,13 +256,6 @@ impl Keyring {
     }
 }
 
-/// 新しい Secret Key（16 バイト）を作る。
-#[wasm_bindgen]
-pub fn generate_secret_key() -> Result<Uint8Array, JsError> {
-    let key = SecretKey::generate().map_err(to_js_error)?;
-    Ok(Uint8Array::from(key.as_bytes().as_slice()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
