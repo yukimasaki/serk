@@ -34,6 +34,14 @@ pub enum OutputError {
     #[error("{0} が処理中に変更されたため中止しました。計画からやり直してください")]
     Changed(PathBuf),
     #[error(
+        "{0} はシンボリックリンクなので書き出しません。リンク先のファイルのパスを出力先に指定してください"
+    )]
+    Symlink(PathBuf),
+    #[error(
+        "{0} はファイルの出力先として使えません。末尾が `/` や `.` で終わらないパスにしてください"
+    )]
+    InvalidPath(PathBuf),
+    #[error(
         "{path} には権限 {mode:04o} で書き出せません。所有者だけの権限（0700 の範囲）にしてください"
     )]
     InsecureMode { path: PathBuf, mode: u32 },
@@ -91,8 +99,8 @@ mod file {
     use std::path::{Path, PathBuf};
 
     use rustix::fs::{
-        AtFlags, CWD, Dir, FlockOperation, Mode, OFlags, Stat, fchmod, flock, fstat, linkat, open,
-        openat, renameat, statat, unlinkat,
+        AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, Stat, fchmod, flock, fstat,
+        linkat, open, openat, renameat, statat, unlinkat,
     };
     use rustix::io::Errno;
     use zeroize::Zeroizing;
@@ -137,10 +145,13 @@ mod file {
                 path: path.to_owned(),
                 source,
             };
-            let name = path
-                .file_name()
-                .ok_or_else(|| fail(io::ErrorKind::InvalidInput.into()))?
-                .to_owned();
+            let invalid = || OutputError::InvalidPath(path.to_owned());
+            let name = path.file_name().ok_or_else(invalid)?.to_owned();
+            // `file_name` は末尾の `/` や `/.` を読み飛ばすので、書いたパスがファイル名で終わるかを
+            // 確かめる（`a/.env/` を `a/.env` として扱わない）。
+            if !path.as_os_str().as_bytes().ends_with(name.as_bytes()) {
+                return Err(invalid());
+            }
             let parent = match path.parent() {
                 Some(parent) if !parent.as_os_str().is_empty() => parent,
                 _ => Path::new("."),
@@ -157,6 +168,7 @@ mod file {
                 dir_stat,
             };
             file.remove_stale().map_err(|e| fail(e.into()))?;
+            file.refuse_symlink()?;
             Ok(file)
         }
 
@@ -213,7 +225,7 @@ mod file {
                     Some(_) => return Err(self.changed()),
                 },
                 Expect::Content(old) => match self.read_current()? {
-                    Some((now, stat)) if old == now.as_slice() => Target::Verified(stat),
+                    Some((now, stat)) if old == now.as_slice() => Target::Verified(stat, old),
                     _ => return Err(self.changed()),
                 },
             };
@@ -223,6 +235,21 @@ mod file {
 
         fn changed(&self) -> OutputError {
             OutputError::Changed(self.path.clone())
+        }
+
+        /// 出力先がシンボリックリンクなら断る。rename はリンク自体を置き換えるので、
+        /// リンクをたどって照合した内容と、置き換えるものが食い違う。
+        fn refuse_symlink(&self) -> Result<(), OutputError> {
+            match statat(&self.dir, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                    Err(OutputError::Symlink(self.path.clone()))
+                }
+                Ok(_) | Err(Errno::NOENT) => Ok(()),
+                Err(errno) => Err(OutputError::Read {
+                    path: self.path.clone(),
+                    source: errno.into(),
+                }),
+            }
         }
 
         /// 設定されたパスの親が、今もロックを取ったディレクトリかを確かめる。
@@ -256,10 +283,12 @@ mod file {
                 path: self.path.clone(),
                 source,
             };
-            let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+            // リンクはたどらない（`refuse_symlink` のあとに差し替えられた場合も断る）。
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
             let fd = match openat(&self.dir, &self.name, flags, Mode::empty()) {
                 Ok(fd) => fd,
                 Err(Errno::NOENT) => return Ok(None),
+                Err(Errno::LOOP) => return Err(OutputError::Symlink(self.path.clone())),
                 Err(errno) => return Err(fail(errno.into())),
             };
             let stat = fstat(&fd).map_err(|e| fail(e.into()))?;
@@ -304,13 +333,13 @@ mod file {
             linkat(CWD, source, &self.dir, name, AtFlags::SYMLINK_FOLLOW)
         }
 
-        fn commit(&self, staged: &File, target: Target) -> Result<(), OutputError> {
+        fn commit(&self, staged: &File, target: Target<'_>) -> Result<(), OutputError> {
             let fail = |errno: Errno| OutputError::Write {
                 path: self.path.clone(),
                 source: errno.into(),
             };
             self.check_parent()?;
-            let verified = match target {
+            match target {
                 // 出力先が無ければ、一時的な名前を使わずにそのまま確定できる。
                 // linkat は既存の名前を上書きしないので、照合のあとに作られたファイルも残る。
                 Target::Absent => {
@@ -321,19 +350,16 @@ mod file {
                 }
                 Target::Any => match self.link(staged, &self.name) {
                     Ok(()) => return Ok(()),
-                    Err(Errno::EXIST) => None,
+                    Err(Errno::EXIST) => self.refuse_symlink()?,
                     Err(errno) => return Err(fail(errno)),
                 },
-                Target::Verified(stat) => Some(stat),
-            };
-            // 照合したときのファイルのままかを、置き換えの直前にもう一度確かめる。
-            // 消えていた場合も、利用者の変更（削除）を黙って上書きしないよう中止する。
-            if let Some(verified) = verified {
-                match statat(&self.dir, &self.name, AtFlags::empty()) {
-                    Ok(now) if same_file(&verified, &now) => {}
-                    Ok(_) | Err(Errno::NOENT) => return Err(self.changed()),
-                    Err(errno) => return Err(fail(errno)),
-                }
+                // 照合したときのファイルのままかを、置き換えの直前に属性と中身でもう一度確かめる
+                // （時刻の粒度が粗いと、同じ大きさの書き換えで属性が変わらないことがある）。
+                // 消えていた場合も、利用者の変更（削除）を黙って上書きしないよう中止する。
+                Target::Verified(verified, old) => match self.read_current()? {
+                    Some((now, stat)) if same_file(&verified, &stat) && old == now.as_slice() => {}
+                    _ => return Err(self.changed()),
+                },
             }
             // 既存のファイルは rename でしか原子的に置き換えられない。内容を書き終えたあとの
             // この 2 回のシステムコールの間だけ、一時的な名前が付く。ここで強制終了したときの
@@ -351,13 +377,13 @@ mod file {
     }
 
     /// 確定の時点で、出力先がどうなっているはずか。
-    enum Target {
+    enum Target<'a> {
         /// 何でもよい。
         Any,
         /// まだ無い。
         Absent,
-        /// 照合したときの属性のまま。
-        Verified(Stat),
+        /// 照合したときの属性と中身のまま。
+        Verified(Stat, &'a [u8]),
     }
 
     /// 同じファイルが、内容を変えられずに残っているか。
@@ -371,6 +397,31 @@ mod file {
             && a.st_mtime_nsec == b.st_mtime_nsec
             && a.st_ctime == b.st_ctime
             && a.st_ctime_nsec == b.st_ctime_nsec
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::testing::TempDir;
+
+        /// 時刻の粒度が粗く、同じ大きさの書き換えで属性が変わらなかった場合を、書き換えたあとの
+        /// 属性を照合時の属性として渡して再現する（ctime は利用者のプロセスから戻せない）。
+        #[test]
+        fn commit_compares_content_even_if_attributes_match() {
+            let dir = TempDir::new();
+            let path = dir.path().join(".env");
+            std::fs::write(&path, "old").unwrap();
+            let file = SecretFile::lock(&path).unwrap();
+            let staged = file.stage(b"new", 0o600).unwrap();
+            std::fs::write(&path, "OLD").unwrap();
+            let (_, stat) = file.read_current().unwrap().unwrap();
+            let err = file
+                .commit(&staged, Target::Verified(stat, b"old"))
+                .unwrap_err();
+            assert!(matches!(err, OutputError::Changed(_)), "{err}");
+            assert_eq!(dir.read(".env"), "OLD");
+            assert_eq!(dir.names(), [".env"]);
+        }
     }
 }
 
@@ -578,6 +629,81 @@ mod tests {
             .replace(b"new", 0o600, Expect::Content(b"old"))
             .unwrap_err();
         assert!(matches!(err, OutputError::Changed(_)), "{err}");
+    }
+
+    #[test]
+    fn replace_refuses_same_size_edit_with_restored_mtime() {
+        let dir = TempDir::new();
+        let path = dir.path().join(".env");
+        std::fs::write(&path, "old").unwrap();
+        let file = SecretFile::lock(&path).unwrap();
+        let err = file
+            .replace_with(b"new", 0o600, Expect::Content(b"old"), || {
+                let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+                std::fs::write(&path, "OLD").unwrap();
+                let edited = std::fs::File::options().write(true).open(&path).unwrap();
+                edited.set_modified(mtime).unwrap();
+            })
+            .unwrap_err();
+        assert!(matches!(err, OutputError::Changed(_)), "{err}");
+        assert_eq!(dir.read(".env"), "OLD");
+        assert_eq!(dir.names(), [".env"]);
+    }
+
+    #[test]
+    fn refuses_symlink_destinations() {
+        let dir = TempDir::new();
+        let path = dir.path().join(".env");
+        let real = dir.path().join("real.env");
+        std::fs::write(&real, "old").unwrap();
+        let make_link = || {
+            let _ = std::fs::remove_file(&path);
+            std::os::unix::fs::symlink("real.env", &path).unwrap();
+        };
+        // 初めからリンク。
+        make_link();
+        let err = SecretFile::lock(&path).err().unwrap();
+        assert!(matches!(err, OutputError::Symlink(_)), "{err}");
+        assert!(write_secret_file(&path, b"new", 0o600).is_err());
+        // ロックのあと、照合の前にリンクへ差し替わる。
+        for expect in [Expect::Content(b"old"), Expect::Any] {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, "old").unwrap();
+            let file = SecretFile::lock(&path).unwrap();
+            make_link();
+            let err = file.replace(b"new", 0o600, expect).unwrap_err();
+            assert!(matches!(err, OutputError::Symlink(_)), "{err}");
+        }
+        // 照合のあと、確定の前にリンクへ差し替わる。
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        let file = SecretFile::lock(&path).unwrap();
+        let err = file
+            .replace_with(b"new", 0o600, Expect::Content(b"old"), make_link)
+            .unwrap_err();
+        assert!(
+            matches!(err, OutputError::Symlink(_) | OutputError::Changed(_)),
+            "{err}"
+        );
+        drop(file);
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(dir.read("real.env"), "old");
+        assert_eq!(dir.names(), [".env", "real.env"]);
+    }
+
+    #[test]
+    fn refuses_paths_that_do_not_end_with_a_file_name() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join(".env"), "old").unwrap();
+        for suffix in [".env/", ".env/.", ".env//", "."] {
+            let path = PathBuf::from(format!("{}/{suffix}", dir.path().display()));
+            let err = SecretFile::lock(&path).err().unwrap();
+            assert!(
+                matches!(err, OutputError::InvalidPath(_)),
+                "{suffix}: {err}"
+            );
+        }
+        assert_eq!(dir.read(".env"), "old");
     }
 
     #[test]
