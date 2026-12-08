@@ -112,7 +112,7 @@ bun install --frozen-lockfile
 bun run typecheck && bun run lint && bun run test && bun run build
 ```
 
-`serk-server` は `web/dist` を release ビルドに埋め込みます。待ち受けアドレスと DB は環境変数 `SERK_BIND`（既定 `127.0.0.1:8080`）と `SERK_DATABASE_URL`（既定はカレントディレクトリの `sqlite://serk.db?mode=rwc`）で変えられます。WebUI の開発サーバ（`bun run dev`）は `/api` を `serk-server` へプロキシします。
+`serk-server` は `web/dist` を release ビルドに埋め込みます。待ち受けアドレスと DB は環境変数 `SERK_BIND`（既定 `127.0.0.1:8080`）と `SERK_DATABASE_URL`（既定はカレントディレクトリの `sqlite://serk.db?mode=rwc`）で変えられます。差分同期の削除記録は 90 日で消えます（`SERK_TOMBSTONE_RETENTION_DAYS` で日数を変えられます。`0` なら消しません。それより長く同期していなかった端末は、次の同期で全件を取り直します）。WebUI の開発サーバ（`bun run dev`）は `/api` を `serk-server` へプロキシします。
 
 ## ドキュメント
 

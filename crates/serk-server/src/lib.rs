@@ -32,8 +32,13 @@ pub struct AppState {
 
 impl AppState {
     /// DB からサーバ固有の秘密を読み（無ければ作り）、状態を組み立てる。
-    pub async fn new(pool: SqlitePool, settings: Settings) -> anyhow::Result<Self> {
+    ///
+    /// クライアントの KDF の既定（`Settings::default_client_kdf`）は、DB に記録した値を使う
+    /// （[`db::pinned_client_kdf`]）。
+    pub async fn new(pool: SqlitePool, mut settings: Settings) -> anyhow::Result<Self> {
         let secret = db::server_secret(&pool).await?;
+        settings.default_client_kdf =
+            db::pinned_client_kdf(&pool, settings.default_client_kdf).await?;
         Ok(Self {
             pool,
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent_kdf)),
@@ -44,8 +49,8 @@ impl AppState {
     }
 }
 
-/// 定期処理を 1 回流す：保持期限を過ぎたゴミ箱のアイテムの完全削除と、期限切れの
-/// セッション・使用済みリフレッシュトークンの記録の削除。
+/// 定期処理を 1 回流す：保持期限を過ぎたゴミ箱のアイテムの完全削除、保持期間を過ぎた
+/// 差分同期の削除記録の削除、期限切れの継続トークンの削除、期限切れのセッション・使用済みリフレッシュトークンの記録の削除。
 pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
     if let Some(retention) = state.settings.trash_retention {
         let purged = api::items::purge_expired_trash(&state.pool, retention)
@@ -55,6 +60,15 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
             tracing::info!(purged, "保持期限を過ぎたゴミ箱のアイテムを完全削除しました");
         }
     }
+    if let Some(retention) = state.settings.tombstone_retention {
+        let purged = api::sync::purge_expired_tombstones(&state.pool, retention)
+            .await
+            .map_err(|_| anyhow::anyhow!("削除記録の掃除に失敗しました"))?;
+        if purged > 0 {
+            tracing::info!(purged, "保持期間を過ぎた差分同期の削除記録を消しました");
+        }
+    }
+    api::sync::purge_sync_bookkeeping(&state.pool).await?;
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)

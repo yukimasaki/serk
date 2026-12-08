@@ -8,6 +8,8 @@ use std::str::FromStr as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+use crate::config::Argon2Cost;
+
 /// 起動時に適用するマイグレーション（`migrations/`）。
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -16,31 +18,30 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// DB には認証の検証子・アカウント情報・サーバ固有の秘密が入るので、Unix ではファイルを
 /// 所有者だけが読み書きできる権限（`0600`）にしてから開く（AGENTS.md の原則 5）。
 pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
-    let options = SqliteConnectOptions::from_str(database_url)?
-        .journal_mode(SqliteJournalMode::Wal)
-        .foreign_keys(true);
-    let target = DbTarget::of(&options)?;
-    let path = match &target {
-        DbTarget::File { path, .. } => Some(path.clone()),
-        DbTarget::Memory => None,
+    let target = DbTarget::parse(database_url)?;
+    let pool = match &target {
+        DbTarget::Memory => {
+            memory_pool_options()
+                .connect_with(memory_options()?)
+                .await?
+        }
+        DbTarget::File(file) => {
+            file.prepare().map_err(sqlx::Error::Io)?;
+            let pool = SqlitePoolOptions::new()
+                .connect_with(file.options())
+                .await?;
+            // 開いたときに作られた付随ファイルも揃える。
+            restrict_permissions(&file.path, false).map_err(sqlx::Error::Io)?;
+            pool
+        }
     };
-    if let DbTarget::File { path, create } = &target {
-        // 無ければ作る（`mode=rwc`）ときだけ、先に 0600 で空のファイルを作る。
-        restrict_permissions(path, *create).map_err(sqlx::Error::Io)?;
-    }
-    let pool = match target {
-        DbTarget::Memory => memory_pool_options(),
-        DbTarget::File { .. } => SqlitePoolOptions::new(),
-    }
-    .connect_with(options)
-    .await?;
-    if let Some(path) = &path {
-        // WAL と共有メモリのファイルは開いたときに作られる。SQLite は DB ファイルと同じ権限で
-        // 作るが、以前の権限のまま残っていたものも含めて揃える。
-        restrict_permissions(path, false).map_err(sqlx::Error::Io)?;
-    }
     MIGRATOR.run(&pool).await?;
     Ok(pool)
+}
+
+/// インメモリ DB の接続設定。
+fn memory_options() -> Result<SqliteConnectOptions, sqlx::Error> {
+    Ok(SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true))
 }
 
 /// インメモリ DB のプール設定。
@@ -56,65 +57,163 @@ fn memory_pool_options() -> SqlitePoolOptions {
         .max_lifetime(None)
 }
 
-/// 接続先。`SqliteConnectOptions` が URL を解析した結果から決める。
+/// 接続先。`SERK_DATABASE_URL` を自前で解釈して決める。
+///
+/// sqlx の URL の解析結果（インメモリか、無ければ作るか）を読む公開の API は無い。そこで URL は
+/// このモジュールで解釈し、ファイル DB の接続設定もその結果から組み立てる（sqlx に URL を渡さない）。
+/// 0600 にするファイルと実際に開くファイルが、必ず同じになる。
 #[derive(Debug, PartialEq, Eq)]
 enum DbTarget {
     /// インメモリ DB（ファイルを開かない）。
     Memory,
-    /// ファイル DB。`create` なら、無いときに作る（`mode=rwc`）。
-    File {
-        path: std::path::PathBuf,
-        create: bool,
-    },
+    File(FileDb),
 }
 
-impl DbTarget {
-    /// sqlx が URL を解析した結果（`in_memory`・`create_if_missing`）で判定する。
-    ///
-    /// sqlx はこの 2 つを読む API を公開していないので、ファイル名を空にした写しの `Debug`
-    /// 表記から読む。URL を自前で解釈しないので、sqlx がファイル DB として開くものは必ず
-    /// ファイルとして扱う。sqlx の更新で表記が変わって読めなければ、起動を止める。
-    fn of(options: &SqliteConnectOptions) -> Result<Self, sqlx::Error> {
-        let debug = format!("{:?}", options.clone().filename(""));
-        let flags = debug
-            .strip_prefix("SqliteConnectOptions { filename: \"\", ")
-            .ok_or_else(unreadable_options)?;
-        let flag = |name: &str| -> Result<bool, sqlx::Error> {
-            let value = flags
-                .split(", ")
-                .find_map(|part| part.strip_prefix(name)?.strip_prefix(": "))
-                .ok_or_else(unreadable_options)?;
-            value.parse().map_err(|_| unreadable_options())
-        };
-        if flag("in_memory")? {
-            return Ok(Self::Memory);
-        }
-        // sqlx は `SQLITE_OPEN_URI` を付けて開くので、`file:` で始まる名前は SQLite が URI として
-        // 解釈し、別のパスを開く。`vfs` を指定したときも、実際に開くファイルが決まらない。
-        // `:memory:` という名前（パーセントエンコードした表記から来る）は、SQLite がインメモリ
-        // DB として開く。どれも 0600 にするファイルを確定できないので、起動を止める。
-        let path = options.get_filename();
-        let name = path.to_string_lossy();
-        let is_uri = name
-            .get(..5)
-            .is_some_and(|head| head.eq_ignore_ascii_case("file:"));
-        if name.is_empty() || name == ":memory:" || is_uri || !flags.contains("vfs: None") {
-            return Err(sqlx::Error::Configuration(
-                "DB の接続先には、ファイルのパス（`sqlite://<パス>`）かインメモリ DB を指定してください（`file:` の URI と `vfs` は使えません）"
-                    .into(),
-            ));
-        }
-        Ok(Self::File {
-            path: path.to_path_buf(),
-            create: flag("create_if_missing")?,
-        })
+/// ファイル DB の接続先。
+#[derive(Debug, PartialEq, Eq)]
+struct FileDb {
+    path: std::path::PathBuf,
+    /// 無いときに作る（`mode=rwc`）。
+    create: bool,
+    /// 読み取り専用（`mode=ro`）。
+    read_only: bool,
+    /// 共有キャッシュ（`cache=shared`）。
+    shared_cache: bool,
+    /// 変更されないファイルとして開く（`immutable=true`）。
+    immutable: bool,
+}
+
+impl FileDb {
+    /// 開く前に、DB ファイルと付随ファイルを 0600 にする。SQLite は WAL と共有メモリのファイルを
+    /// DB ファイルと同じ権限で作るため。無ければ作る（`mode=rwc`）ときは、0600 で空のファイルを
+    /// 先に作る。
+    fn prepare(&self) -> std::io::Result<()> {
+        restrict_permissions(&self.path, self.create)
+    }
+
+    fn options(&self) -> SqliteConnectOptions {
+        SqliteConnectOptions::new()
+            .filename(&self.path)
+            .create_if_missing(self.create)
+            .read_only(self.read_only)
+            .shared_cache(self.shared_cache)
+            .immutable(self.immutable)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
     }
 }
 
-fn unreadable_options() -> sqlx::Error {
-    sqlx::Error::Configuration(
-        "SQLite の接続設定を読めません（sqlx の版を確かめてください）".into(),
-    )
+impl DbTarget {
+    /// `sqlite://<パス>[?<引数>]`・`sqlite:<パス>`・`sqlite::memory:` を解釈する。
+    ///
+    /// - パスはパーセントエンコードを解く（`?` や `#` を含む名前のため）
+    /// - 引数は `mode`（`ro`・`rw`・`rwc`・`memory`）・`cache`（`private`・`shared`）・
+    ///   `immutable`（`true`・`false`・`1`・`0`）だけを受け付ける。`vfs` など、実際に開く
+    ///   ファイルが決まらないものや知らない引数は断る
+    /// - sqlx は `SQLITE_OPEN_URI` を付けて開くので、`file:` で始まるパスは SQLite が URI として
+    ///   解釈し、別のパスを開く。`:memory:` という名前（パーセントエンコードした表記から来る）は
+    ///   インメモリ DB として開かれる。どれも 0600 にするファイルを確定できないので断る
+    fn parse(url: &str) -> Result<Self, sqlx::Error> {
+        let rest = url
+            .strip_prefix("sqlite://")
+            .or_else(|| url.strip_prefix("sqlite:"))
+            .ok_or_else(|| {
+                config_error("DB の接続先は `sqlite://<パス>` の形で指定してください")
+            })?;
+        let (raw_path, query) = match rest.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (rest, None),
+        };
+
+        let mut memory = raw_path == ":memory:";
+        let mut create = false;
+        let mut read_only = false;
+        let mut shared_cache = false;
+        let mut immutable = false;
+        for pair in query
+            .unwrap_or_default()
+            .split('&')
+            .filter(|p| !p.is_empty())
+        {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = percent_decode(key.replace('+', " ").as_str())?;
+            let value = percent_decode(value.replace('+', " ").as_str())?;
+            match (key.as_str(), value.as_str()) {
+                ("mode", "ro") => read_only = true,
+                ("mode", "rw") => {}
+                ("mode", "rwc") => create = true,
+                ("mode", "memory") => memory = true,
+                ("cache", "private") => shared_cache = false,
+                ("cache", "shared") => shared_cache = true,
+                ("immutable", "true" | "1") => immutable = true,
+                ("immutable", "false" | "0") => immutable = false,
+                ("vfs", _) => {
+                    return Err(config_error(
+                        "DB の接続先に `vfs` は指定できません（開くファイルが決まらないため）",
+                    ));
+                }
+                _ => {
+                    return Err(config_error(&format!(
+                        "DB の接続先の引数 `{key}` は使えません（mode・cache・immutable だけを受け付けます）"
+                    )));
+                }
+            }
+        }
+        if memory {
+            return Ok(Self::Memory);
+        }
+
+        let name = percent_decode(raw_path)?;
+        let is_uri = name
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("file:"));
+        if name.is_empty() || name == ":memory:" || is_uri {
+            return Err(config_error(
+                "DB の接続先には、ファイルのパス（`sqlite://<パス>`）かインメモリ DB を指定してください（`file:` の URI は使えません）",
+            ));
+        }
+        Ok(Self::File(FileDb {
+            path: name.into(),
+            create,
+            read_only,
+            shared_cache,
+            immutable,
+        }))
+    }
+}
+
+fn config_error(message: &str) -> sqlx::Error {
+    sqlx::Error::Configuration(message.to_owned().into())
+}
+
+/// `%XX`（`X` は 16 進の数字）を解く。それ以外の `%` はそのまま残す。解いた結果が UTF-8 で
+/// なければ断る。
+fn percent_decode(value: &str) -> Result<String, sqlx::Error> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // 16 進の数字が 2 桁そろったときだけ解く（`%+1` などはそのまま残す）。
+        let decoded = match bytes.get(i..i + 3) {
+            Some(&[b'%', hi, lo]) if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() => {
+                std::str::from_utf8(&[hi, lo])
+                    .ok()
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            }
+            _ => None,
+        };
+        match decoded {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| config_error("DB の接続先のパスが UTF-8 ではありません"))
 }
 
 /// DB ファイルと付随ファイル（`-wal`・`-shm`・`-journal`）を所有者専用（`0600`）にする。
@@ -160,8 +259,9 @@ fn restrict_permissions(_path: &std::path::Path, _create: bool) -> std::io::Resu
 
 /// テスト用のインメモリ DB。接続ごとに別 DB にならないよう、接続数を 1 に固定する。
 pub async fn connect_in_memory() -> Result<SqlitePool, sqlx::Error> {
-    let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
-    let pool = memory_pool_options().connect_with(options).await?;
+    let pool = memory_pool_options()
+        .connect_with(memory_options()?)
+        .await?;
     MIGRATOR.run(&pool).await?;
     Ok(pool)
 }
@@ -208,6 +308,89 @@ pub async fn server_secret(pool: &SqlitePool) -> anyhow::Result<[u8; 32]> {
         .map_err(|_| anyhow::anyhow!("server_secret の長さが不正です"))
 }
 
+/// この DB で使うクライアントの KDF の既定（`Settings::default_client_kdf`）を決める。
+///
+/// 最初の起動で `proposed`（登録済みのアカウントがあれば、そのコスト）を DB に記録し、以後は
+/// 記録した値を返す。登録済みのアカウントは
+/// 登録したときの既定のコストを持つので、コードの既定を後から変えて存在しないアカウントに
+/// 新しい値を返すと、`kdf-params` の応答のコストから登録済みかが分かってしまう。DB ごとに
+/// 既定を固定して、それを防ぐ。
+pub async fn pinned_client_kdf(
+    pool: &SqlitePool,
+    proposed: Argon2Cost,
+) -> anyhow::Result<Argon2Cost> {
+    const KEY: &str = "client_kdf_default";
+    let mut tx = begin_write(pool).await?;
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+            .bind(KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let stored = match stored {
+        Some(stored) => stored,
+        None => {
+            // 記録が無い DB（この仕組みより前に作った DB）では、登録済みのアカウントのコストを
+            // 引き継ぐ。コストが混ざっていれば、いちばん多いもの（同数なら最後に登録したもの）。
+            // アカウントが無ければ `proposed` を記録する。
+            let registered: Option<(u32, u32, u32)> = sqlx::query_as(
+                "SELECT kdf_memory_kib, kdf_iterations, kdf_parallelism FROM users
+                 GROUP BY kdf_memory_kib, kdf_iterations, kdf_parallelism
+                 ORDER BY count(*) DESC, max(id) DESC LIMIT 1",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            let encoded = encode_cost(registered.map_or(
+                proposed,
+                |(memory_kib, iterations, parallelism)| Argon2Cost {
+                    memory_kib,
+                    iterations,
+                    parallelism,
+                },
+            ));
+            sqlx::query("INSERT INTO server_settings (key, value) VALUES (?, ?)")
+                .bind(KEY)
+                .bind(&encoded)
+                .execute(&mut *tx)
+                .await?;
+            encoded
+        }
+    };
+    tx.commit().await?;
+    let mut fields = stored
+        .chunks_exact(4)
+        .filter_map(|b| b.try_into().ok().map(u32::from_le_bytes));
+    let (Some(memory_kib), Some(iterations), Some(parallelism), None, 12) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        stored.len(),
+    ) else {
+        anyhow::bail!("client_kdf_default の長さが不正です");
+    };
+    let pinned = Argon2Cost {
+        memory_kib,
+        iterations,
+        parallelism,
+    };
+    if pinned != proposed {
+        tracing::warn!(
+            ?pinned,
+            ?proposed,
+            "クライアントの KDF の既定は、この DB に記録した値を使います（既定を変えると登録済みかが分かるため）"
+        );
+    }
+    Ok(pinned)
+}
+
+/// KDF のコストを `server_settings` に入れる形（`u32` のリトルエンディアン 3 つ）にする。
+fn encode_cost(cost: Argon2Cost) -> Vec<u8> {
+    [cost.memory_kib, cost.iterations, cost.parallelism]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
+}
+
 /// 現在時刻（UNIX エポックからのミリ秒）。
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -220,11 +403,21 @@ mod tests {
     use super::*;
 
     fn target(url: &str) -> DbTarget {
-        DbTarget::of(&SqliteConnectOptions::from_str(url).unwrap()).unwrap()
+        DbTarget::parse(url).unwrap()
+    }
+
+    fn file(path: &str, create: bool) -> DbTarget {
+        DbTarget::File(FileDb {
+            path: path.into(),
+            create,
+            read_only: false,
+            shared_cache: false,
+            immutable: false,
+        })
     }
 
     #[test]
-    fn target_follows_sqlx_parsing() {
+    fn target_reads_memory_and_file_urls() {
         for url in [
             "sqlite::memory:",
             "sqlite://:memory:",
@@ -233,28 +426,43 @@ mod tests {
         ] {
             assert_eq!(target(url), DbTarget::Memory, "{url}");
         }
+        assert_eq!(target("sqlite://serk.db?mode=rwc"), file("serk.db", true));
+        assert_eq!(target("sqlite:serk.db?mode=rwc"), file("serk.db", true));
+        assert_eq!(target("sqlite://serk.db"), file("serk.db", false));
         assert_eq!(
-            target("sqlite://serk.db?mode=rwc"),
-            DbTarget::File {
-                path: "serk.db".into(),
-                create: true
-            }
+            target("sqlite:///var/lib/serk.db"),
+            file("/var/lib/serk.db", false)
         );
-        assert_eq!(
-            target("sqlite://serk.db"),
-            DbTarget::File {
-                path: "serk.db".into(),
-                create: false
-            }
-        );
-        // ファイル名が `:memory:` で終わっても、sqlx はファイルとして開く。
+        // ファイル名が `:memory:` で終わってもファイル。`?` はパーセントエンコードで書ける。
         assert_eq!(
             target("sqlite://data/x:memory:?mode=rwc"),
-            DbTarget::File {
-                path: "data/x:memory:".into(),
-                create: true
-            }
+            file("data/x:memory:", true)
         );
+        assert_eq!(target("sqlite://a%3Fb.db"), file("a?b.db", false));
+        // 16 進の数字が 2 桁そろわない `%` は、そのままのファイル名にする。
+        assert_eq!(target("sqlite://a%+1.db"), file("a%+1.db", false));
+        assert_eq!(target("sqlite://a%-f%zz%4.db"), file("a%-f%zz%4.db", false));
+        assert_eq!(target("sqlite://a%2.db%"), file("a%2.db%", false));
+        assert_eq!(
+            target("sqlite://serk.db?mode=ro&cache=shared&immutable=1"),
+            DbTarget::File(FileDb {
+                path: "serk.db".into(),
+                create: false,
+                read_only: true,
+                shared_cache: true,
+                immutable: true,
+            })
+        );
+    }
+
+    /// 開くファイルは、解釈したパスそのもの（sqlx に URL を解釈させない）。
+    #[test]
+    fn file_options_open_the_parsed_path() {
+        let DbTarget::File(db) = target("sqlite://dir/a%20b.db?mode=rwc") else {
+            panic!("ファイル DB のはず");
+        };
+        let options = db.options();
+        assert_eq!(options.get_filename(), std::path::Path::new("dir/a b.db"));
     }
 
     #[test]
@@ -266,10 +474,13 @@ mod tests {
             "sqlite://%3Amemory%3A",
             "sqlite://",
             "sqlite://serk.db?vfs=unix-none",
+            "sqlite://serk.db?mode=wat",
+            "sqlite://serk.db?journal=wal",
+            "postgres://localhost/serk",
+            "serk.db",
         ] {
-            let options = SqliteConnectOptions::from_str(url).unwrap();
             assert!(
-                matches!(DbTarget::of(&options), Err(sqlx::Error::Configuration(_))),
+                matches!(DbTarget::parse(url), Err(sqlx::Error::Configuration(_))),
                 "{url}"
             );
         }
@@ -283,6 +494,31 @@ mod tests {
         assert_eq!(options.get_min_connections(), 1);
         assert_eq!(options.get_idle_timeout(), None);
         assert_eq!(options.get_max_lifetime(), None);
+    }
+
+    /// 作らない（`mode=rw`）ときも、既にある DB ファイルと付随ファイルを開く前に 0600 にする。
+    #[cfg(unix)]
+    #[test]
+    fn existing_files_are_restricted_before_opening() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            std::env::temp_dir().join(format!("serk-db-perm-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("serk.db");
+        let wal = dir.join("serk.db-wal");
+        for f in [&path, &wal] {
+            std::fs::write(f, b"").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let DbTarget::File(db) = target(&format!("sqlite://{}?mode=rw", path.display())) else {
+            panic!("ファイル DB のはず");
+        };
+        db.prepare().unwrap();
+        for f in [&path, &wal] {
+            let mode = std::fs::metadata(f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", f.display());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 名前付きのインメモリ DB は、同じ名前のファイルの権限を変えない。

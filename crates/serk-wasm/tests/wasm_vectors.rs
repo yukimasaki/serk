@@ -6,8 +6,11 @@
 #![cfg(target_arch = "wasm32")]
 #![allow(clippy::unwrap_used)]
 
-use js_sys::Uint8Array;
-use serk_core::test_vectors::{ENVELOPE_VECTOR, KDF_VECTOR, REVISION_VECTOR, decode_hex};
+use js_sys::{JsString, Uint8Array};
+use serk_core::test_vectors::{
+    ENVELOPE_VECTOR, KDF_VECTOR, REVISION_VECTOR, SECRET_KEY_TEXT_ACCEPTED,
+    SECRET_KEY_TEXT_REJECTED, SECRET_KEY_TEXT_VECTORS, decode_hex,
+};
 use serk_core::{Envelope, SecretKey, SymmetricKey, decrypt, derive_keys};
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -24,6 +27,46 @@ fn kdf_golden_vector() {
         keys.auth_key.as_bytes().to_vec(),
         decode_hex(v.auth_key_hex)
     );
+}
+
+#[wasm_bindgen_test]
+fn secret_key_text_golden_vectors() {
+    for v in SECRET_KEY_TEXT_VECTORS {
+        let bytes = decode_hex(v.secret_key_hex);
+        let key = SecretKey::from_slice(&bytes).unwrap();
+        assert_eq!(key.to_text().as_str(), v.text);
+        assert_eq!(SecretKey::parse(v.text), Ok(key));
+    }
+    for (input, hex) in SECRET_KEY_TEXT_ACCEPTED {
+        let key = SecretKey::parse(input).unwrap();
+        assert_eq!(key.as_bytes().to_vec(), decode_hex(hex), "{input:?}");
+    }
+    for input in SECRET_KEY_TEXT_REJECTED {
+        assert!(SecretKey::parse(input).is_err(), "{input:?}");
+    }
+}
+
+/// WebUI が呼ぶ `format_secret_key` / `parse_secret_key`（`JsString` を 1 文字ずつ読む）も同じ結果になる。
+#[wasm_bindgen_test]
+fn exported_secret_key_text_follows_golden_vectors() {
+    for v in SECRET_KEY_TEXT_VECTORS {
+        let bytes = Uint8Array::from(decode_hex(v.secret_key_hex).as_slice());
+        let text = serk_wasm::format_secret_key(&bytes).unwrap();
+        assert_eq!(String::from(text), v.text);
+        let back = serk_wasm::parse_secret_key(&JsString::from(v.text)).unwrap();
+        assert_eq!(back.to_vec(), decode_hex(v.secret_key_hex));
+    }
+    for (input, hex) in SECRET_KEY_TEXT_ACCEPTED {
+        let back = serk_wasm::parse_secret_key(&JsString::from(*input)).unwrap();
+        assert_eq!(back.to_vec(), decode_hex(hex), "{input:?}");
+    }
+    for input in SECRET_KEY_TEXT_REJECTED {
+        assert!(
+            serk_wasm::parse_secret_key(&JsString::from(*input)).is_none(),
+            "{input:?}"
+        );
+    }
+    assert!(serk_wasm::format_secret_key(&Uint8Array::new_with_length(15)).is_err());
 }
 
 #[wasm_bindgen_test]

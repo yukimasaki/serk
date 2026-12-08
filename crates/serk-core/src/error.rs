@@ -36,6 +36,11 @@ pub enum Error {
     /// serde のエラーメッセージは入力の断片を含むことがあるので、中身は持たない。
     #[error("ペイロードの形式が不正です")]
     MalformedPayload,
+    /// Secret Key の表記が不正（長さ・文字・余りのビット）。
+    ///
+    /// 入力は秘密の値そのものなので、中身は持たない。
+    #[error("Secret Key の形式が正しくありません")]
+    MalformedSecretKey,
     /// 対応していないペイロードのスキーマバージョン。
     #[error("対応していないペイロードのスキーマバージョンです（{0}）")]
     UnsupportedSchema(u32),

@@ -92,6 +92,111 @@ pub const REVISION_VECTOR: EnvelopeVector = EnvelopeVector {
     envelope: "v1:xchacha20poly1305:YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3:omVgX5APKYyE6YrEO343l2lGfa3gUi7a3BFAy254HkyrqNxI",
 };
 
+/// Secret Key の表記の golden vector（ADR 0003）。
+pub struct SecretKeyTextVector {
+    pub secret_key_hex: &'static str,
+    /// 正規の表記（[`crate::SecretKey::to_text`] の出力）。
+    pub text: &'static str,
+}
+
+/// 正規の表記。どれも、serk-core にまとめる前の実装で作った表記をそのまま写している。
+/// 期待値を書き換えると、利用者が控えた Secret Key が読めなくなる。
+pub const SECRET_KEY_TEXT_VECTORS: &[SecretKeyTextVector] = &[
+    // 変更前の WebUI（`web/src/lib/secretKey.ts` の `formatSecretKey`）で作った表記。
+    SecretKeyTextVector {
+        secret_key_hex: "00000000000000000000000000000000",
+        text: "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A",
+    },
+    SecretKeyTextVector {
+        secret_key_hex: "ffffffffffffffffffffffffffffffff",
+        text: "77777-77777-77777-77777-77777-4",
+    },
+    SecretKeyTextVector {
+        secret_key_hex: "8f3a2c19d04e7b6510aa55c3e9f0127d",
+        text: "R45CY-GOQJZ-5WKEF-KKXB6-T4ASP-U",
+    },
+    SecretKeyTextVector {
+        secret_key_hex: "7a3fb074ceabbd6acf83e00043813da4",
+        text: "PI73A-5GOVO-6WVT4-D4AAE-HAJ5U-Q",
+    },
+    // 変更前の CLI（`serk-cli` の `secret_key::format`）で作った表記。
+    SecretKeyTextVector {
+        secret_key_hex: "000102030405060708090a0b0c0d0e0f",
+        text: "AAAQE-AYEAU-DAOCA-JBIFQ-YDIOB-4",
+    },
+    SecretKeyTextVector {
+        secret_key_hex: "0123456789abcdeffedcba9876543210",
+        text: "AERUK-Z4JVP-G677W-4XKMH-MVBSC-A",
+    },
+    SecretKeyTextVector {
+        secret_key_hex: "00e539d5141aab17e8042050714ca88f",
+        text: "ADSTT-VIUDK-VRP2A-EEBIH-CTFIR-4",
+    },
+];
+
+/// 正規の表記ではないが読める入力と、その鍵（16 進）。
+pub const SECRET_KEY_TEXT_ACCEPTED: &[(&str, &str)] = &[
+    // 小文字、区切りなし。
+    (
+        "aaaqeayeaudaocajbifqydiob4",
+        "000102030405060708090a0b0c0d0e0f",
+    ),
+    // 前後の空白、区切りの代わりの空白、改行。
+    (
+        " aaaqe-ayeau daoca-jbifq-ydiob-4\n",
+        "000102030405060708090a0b0c0d0e0f",
+    ),
+    // 大文字と小文字の混在、区切りの位置がずれている。
+    (
+        "r45c-ygoqjz5wKEF-KKXB6T4ASPu",
+        "8f3a2c19d04e7b6510aa55c3e9f0127d",
+    ),
+    // タブ、全角スペース（U+3000）、ノーブレークスペース（U+00A0）、BOM（U+FEFF）。
+    (
+        "\u{feff}PI73A\t5GOVO\u{3000}6WVT4\u{a0}D4AAE-HAJ5U-Q",
+        "7a3fb074ceabbd6acf83e00043813da4",
+    ),
+    // 変更前の WebUI は `toUpperCase()` で読んでいたので、大文字にすると base32 の文字になる文字も読む。
+    // ドットなしの i（U+0131）は I、長い s（U+017F）は S。
+    (
+        "r45cy-goqjz-5wkef-kkxb6-t4a\u{017f}p-u",
+        "8f3a2c19d04e7b6510aa55c3e9f0127d",
+    ),
+    (
+        "\u{0131}\u{0131}\u{0131}\u{0131}\u{0131}-\u{0131}\u{0131}\u{0131}\u{0131}\u{0131}-AAAAA-AAAAA-AAAAA-A",
+        "42108421084200000000000000000000",
+    ),
+    // ß（U+00DF）は SS、合字 ﬀ（U+FB00）は FF、ﬆ（U+FB06）は ST の 2 文字として読む。
+    (
+        "\u{00df}AAA-AAAAA-\u{fb00}AAA-AAAAA-\u{fb06}AAA-A",
+        "9480000000000a5000000000094c0000",
+    ),
+];
+
+/// 読まない入力。
+pub const SECRET_KEY_TEXT_REJECTED: &[&str] = &[
+    "",
+    "-----",
+    // 25 文字（1 文字足りない）。
+    "AAAQE-AYEAU-DAOCA-JBIFQ-YDIOB",
+    // 27 文字（1 文字多い）。
+    "AAAQE-AYEAU-DAOCA-JBIFQ-YDIOB-4A",
+    // base32 に無い文字（0・1・8・9 と記号）。
+    "AAAQE-AYEAU-DAOCA-JBIFQ-YDIOB-1",
+    "AAAQE-AYEAU-DAOCA-JBIFQ-YDIO0-4",
+    "AAAQE-AYEAU-DAOCA-JBIFQ-YDIOB=4",
+    "AAAQE_AYEAU_DAOCA_JBIFQ_YDIOB_4",
+    // 末尾の余り 2 ビットが 0 でない（4 は 11100、5 は 11101、B は 00001）。
+    "AAAQE-AYEAU-DAOCA-JBIFQ-YDIOB-5",
+    "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-B",
+    // 全角の英数字（大文字にしても全角のままなので読まない。変更前の WebUI も読まなかった）。
+    "ＡＡＡＡＡ-AAAAA-AAAAA-AAAAA-AAAAA-A",
+    // ß は 2 文字（SS）になるので、これは 27 文字になる。
+    "\u{00df}AAAA-AAAAA-AAAAA-AAAAA-AAAAA-A",
+    // ケルビン記号（U+212A）は大文字のままで K にならない（変更前の WebUI も読まなかった）。
+    "\u{212a}AAAA-AAAAA-AAAAA-AAAAA-AAAAA-A",
+];
+
 /// 16 進文字列をバイト列にする（golden vector の定数専用。不正な入力は空のバイトとして扱う）。
 pub fn decode_hex(s: &str) -> Vec<u8> {
     s.as_bytes()
@@ -177,6 +282,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hex::encode(out), expected);
+    }
+
+    #[test]
+    fn secret_key_text_golden_vectors() {
+        for v in SECRET_KEY_TEXT_VECTORS {
+            let key = SecretKey::from_slice(&decode_hex(v.secret_key_hex)).unwrap();
+            assert_eq!(key.to_text().as_str(), v.text);
+            assert_eq!(SecretKey::parse(v.text), Ok(key));
+        }
+        for (input, hex) in SECRET_KEY_TEXT_ACCEPTED {
+            let key = SecretKey::parse(input).unwrap_or_else(|_| panic!("{input:?}"));
+            assert_eq!(hex::encode(key.as_bytes()), *hex, "{input:?}");
+        }
+        for input in SECRET_KEY_TEXT_REJECTED {
+            assert_eq!(
+                SecretKey::parse(input),
+                Err(crate::Error::MalformedSecretKey),
+                "{input:?}"
+            );
+        }
     }
 
     #[test]

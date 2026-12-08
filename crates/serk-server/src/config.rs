@@ -15,6 +15,19 @@ pub const DEFAULT_ITEM_REVISION_LIMIT: u32 = 20;
 /// ゴミ箱の既定の保持期間（ADR 0008）。
 pub const DEFAULT_TRASH_RETENTION_DAYS: u64 = 30;
 
+/// 差分同期の削除記録の既定の保持期間（ADR 0009）。
+pub const DEFAULT_TOMBSTONE_RETENTION_DAYS: u64 = 90;
+
+const DAY_SECS: u64 = 24 * 60 * 60;
+
+/// 日数の環境変数を読む。`0` なら `None`（消さない）。
+fn days_or_never(name: &str, value: &str) -> anyhow::Result<Option<Duration>> {
+    let days: u64 = value
+        .parse()
+        .with_context(|| format!("{name} の値が不正です: {value}"))?;
+    Ok((days > 0).then(|| Duration::from_secs(days.saturating_mul(DAY_SECS))))
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
@@ -31,6 +44,7 @@ impl Config {
     /// - `SERK_BEHIND_TLS_PROXY`：`1` / `true` なら、ループバック以外での待ち受けを許す
     /// - `SERK_ITEM_REVISION_LIMIT`：アイテムごとの履歴の世代数（既定 20）
     /// - `SERK_TRASH_RETENTION_DAYS`：ゴミ箱の保持日数（既定 30、`0` で自動削除しない）
+    /// - `SERK_TOMBSTONE_RETENTION_DAYS`：差分同期の削除記録の保持日数（既定 90、`0` で消さない）
     /// - `SERK_MAX_CONCURRENT_KDF`：登録・ログインの鍵検証を同時に計算する数（既定 4）
     pub fn from_env() -> anyhow::Result<Self> {
         Self::from_lookup(|key| std::env::var(key).ok())
@@ -64,11 +78,10 @@ impl Config {
                 .with_context(|| format!("SERK_ITEM_REVISION_LIMIT の値が不正です: {limit}"))?;
         }
         if let Some(days) = get("SERK_TRASH_RETENTION_DAYS") {
-            let days: u64 = days
-                .parse()
-                .with_context(|| format!("SERK_TRASH_RETENTION_DAYS の値が不正です: {days}"))?;
-            settings.trash_retention =
-                (days > 0).then(|| Duration::from_secs(days.saturating_mul(24 * 60 * 60)));
+            settings.trash_retention = days_or_never("SERK_TRASH_RETENTION_DAYS", &days)?;
+        }
+        if let Some(days) = get("SERK_TOMBSTONE_RETENTION_DAYS") {
+            settings.tombstone_retention = days_or_never("SERK_TOMBSTONE_RETENTION_DAYS", &days)?;
         }
         if let Some(n) = get("SERK_MAX_CONCURRENT_KDF") {
             settings.max_concurrent_kdf = n
@@ -101,6 +114,9 @@ pub struct Settings {
     pub verifier_cost: Argon2Cost,
     /// クライアントの Argon2id のコスト。登録はこの値だけを受け付け、存在しないアカウントにも
     /// `kdf-params` でこの値を返す（応答の値でアカウントの有無が分からないように）。
+    ///
+    /// 新しい DB では、最初の起動でこの値を DB に記録し、以後は DB の値を使う（[`crate::AppState::new`]）。
+    /// コードの既定を後から変えても、既存の DB の応答は変わらない。
     pub default_client_kdf: Argon2Cost,
     /// アイテムごとに保持する履歴の世代数。
     pub item_revision_limit: u32,
@@ -113,12 +129,16 @@ pub struct Settings {
     pub max_concurrent_kdf: usize,
     /// ゴミ箱のアイテムを自動で完全削除するまでの期間。`None` なら自動では消さない。
     pub trash_retention: Option<Duration>,
+    /// 差分同期の削除記録を消すまでの期間。`None` なら消さない。消した範囲より前のカーソルの
+    /// 差分同期には 410 を返し、全件を取り直させる。
+    pub tombstone_retention: Option<Duration>,
     /// ゴミ箱の掃除などの定期処理の間隔。
     pub maintenance_interval: Duration,
     /// 差分同期とアイテム一覧の 1 回の応答に入れる変更（Vault・アイテム・削除記録）の件数の上限。
     pub page_max_changes: usize,
-    /// 差分同期とアイテム一覧の 1 回の応答に入れる暗号文のバイト数の目安の上限。1 件だけで
-    /// 超えるときはその 1 件だけを返す（アイテムの暗号文は 1 つ 1.5 MiB まで）。
+    /// 差分同期と一覧の 1 回の応答の本文のバイト数の上限。暗号文の大きさと、行と応答の外側に
+    /// 見込む上限（`api::page`）から決めるので超えない。1 件だけで超えるときはその 1 件だけを
+    /// 返す（アイテムの暗号文は 1 つ 1.5 MiB まで）。
     pub page_max_bytes: usize,
 }
 
@@ -143,8 +163,9 @@ impl Default for Settings {
             login_max_failures: 5,
             login_lockout: Duration::from_secs(60),
             max_concurrent_kdf: 4,
-            trash_retention: Some(Duration::from_secs(
-                DEFAULT_TRASH_RETENTION_DAYS * 24 * 60 * 60,
+            trash_retention: Some(Duration::from_secs(DEFAULT_TRASH_RETENTION_DAYS * DAY_SECS)),
+            tombstone_retention: Some(Duration::from_secs(
+                DEFAULT_TOMBSTONE_RETENTION_DAYS * DAY_SECS,
             )),
             maintenance_interval: Duration::from_secs(60 * 60),
             page_max_changes: 500,
@@ -190,6 +211,10 @@ mod tests {
         assert!(config.bind.ip().is_loopback());
         assert_eq!(config.settings.item_revision_limit, 20);
         assert!(config.settings.trash_retention.is_some());
+        assert_eq!(
+            config.settings.tombstone_retention,
+            Some(Duration::from_secs(90 * DAY_SECS))
+        );
         let config = Config::from_lookup(lookup(&[("SERK_BIND", "[::1]:9000")]));
         assert!(config.is_ok());
     }
@@ -211,8 +236,16 @@ mod tests {
             ("SERK_ITEM_REVISION_LIMIT", "5"),
             ("SERK_TRASH_RETENTION_DAYS", "0"),
             ("SERK_MAX_CONCURRENT_KDF", "2"),
+            ("SERK_TOMBSTONE_RETENTION_DAYS", "7"),
         ]))
         .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            config.settings.tombstone_retention,
+            Some(Duration::from_secs(7 * DAY_SECS))
+        );
+        let never = Config::from_lookup(lookup(&[("SERK_TOMBSTONE_RETENTION_DAYS", "0")]));
+        assert!(never.is_ok_and(|c| c.settings.tombstone_retention.is_none()));
+        assert!(Config::from_lookup(lookup(&[("SERK_TOMBSTONE_RETENTION_DAYS", "x")])).is_err());
         assert_eq!(config.settings.item_revision_limit, 5);
         assert_eq!(config.settings.trash_retention, None);
         assert_eq!(config.settings.max_concurrent_kdf, 2);
