@@ -125,6 +125,10 @@ export class FakeServer {
     const b = (body ?? {}) as Record<string, unknown>;
 
     // ---- 認証（トークン不要） ----
+    // 実物と同じく、254 文字を超えるメールアドレスは 400 で断る。
+    if ((path === "/auth/kdf-params" || path === "/auth/register") && String(b.email).length > 254) {
+      return json(400, { error: "invalid_email" });
+    }
     if (path === "/auth/kdf-params" && method === "POST") {
       const user = this.users.get(String(b.email));
       return json(200, user?.kdf ?? { ...this.kdf, salt: "AAAAAAAAAAAAAAAAAAAAAA" });
@@ -271,6 +275,18 @@ export class FakeServer {
       }
     }
     return json(404, { error: "not_found" });
+  }
+
+  /** ほかの端末がアイテムを完全削除したことにする（削除の記録を残す）。 */
+  purgeItem(vaultId: string, itemId: string): void {
+    const key = `${vaultId}/${itemId}`;
+    const vault = this.vaults.get(vaultId);
+    if (!vault || !this.items.has(key)) throw new Error("no item");
+    const seq = this.next();
+    vault.sync_cursor = seq;
+    this.items.delete(key);
+    this.revisions.delete(key);
+    this.tombstones.push({ vault_id: vaultId, item_id: itemId, change_seq: seq, deleted_at: Date.now() });
   }
 
   /** ほかの端末がアイテムを書き換えたことにする（暗号文はそのまま、版だけ進める）。 */

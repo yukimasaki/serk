@@ -59,4 +59,37 @@ describe("ApiClient", () => {
     expect(refreshCalls).toHaveLength(1);
     expect(api.signedIn).toBe(true);
   });
+
+  it("ログアウトして別のアカウントでログインしたあとに届いた古い 401 では、送り直し・更新・通知をしない", async () => {
+    const pending: Pending[] = [];
+    const fetchMock = vi.fn((path: string, init: RequestInit) => {
+      const auth = (init.headers as Record<string, string>).Authorization;
+      return new Promise<Response>((resolve) => pending.push({ auth, path, resolve }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const api = new ApiClient();
+    const expired = vi.fn();
+    api.setExpiredHandler(expired);
+    const tokens = (name: string) => ({
+      session_id: name,
+      token_type: "Bearer",
+      access_token: `access-${name}`,
+      access_expires_at: 0,
+      refresh_token: `refresh-${name}`,
+      refresh_expires_at: 0,
+    });
+    api.setTokens(tokens("a"));
+    const old = api.request("DELETE", "/vaults/v/items/i");
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+
+    // アカウント A からログアウトし、アカウント B でログインした。
+    api.clearTokens();
+    api.setTokens(tokens("b"));
+    pending.shift()!.resolve(json(401, { error: "unauthorized" }));
+
+    await expect(old).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(expired).not.toHaveBeenCalled();
+    expect(api.signedIn).toBe(true);
+  });
 });

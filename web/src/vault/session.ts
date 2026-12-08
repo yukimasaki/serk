@@ -13,7 +13,7 @@
 import { ApiClient, ApiError, type KdfParams, type ServerItem, type ServerVault, type SyncPage } from "../api/client";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBase64Url, utf8 } from "../lib/encoding";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
-import { Keyring, generate_secret_key, loadWasm } from "../wasm";
+import { Keyring, WasmLoadError, generate_secret_key, loadWasm } from "../wasm";
 import { searchableText } from "./search";
 import type { ItemPayload, VaultMetadata } from "./types";
 
@@ -73,7 +73,7 @@ function itemKey(vaultId: string, itemId: string): string {
 
 /** 認証まわりの API のエラーを、利用者に見せる文にする。 */
 export function describeAuthError(err: unknown): string {
-  if (err instanceof UserError) return err.message;
+  if (err instanceof UserError || err instanceof WasmLoadError) return err.message;
   if (err instanceof ApiError) {
     switch (err.status) {
       case 401:
@@ -469,6 +469,17 @@ export class VaultSession {
     this.emit();
   }
 
+  /**
+   * 保存の結果（アイテム）を当てる。結果の版が、当て終えた同期のカーソル以下なのに手元に無ければ、
+   * 同期がそのあとの削除（完全削除・Vault の削除）を当てたということなので、当てない。
+   */
+  private applyItemResult(i: ServerItem): void {
+    this.applyResult(() => {
+      if (!this.items.has(itemKey(i.vault_id, i.id)) && i.version <= this.cursor) return;
+      this.upsertItem(i);
+    });
+  }
+
   /** 変更の API の 409 を扱う。最新の内容を取り直してから、利用者向けのエラーにする。 */
   private async conflict(err: unknown): Promise<never> {
     if (err instanceof ApiError && err.status === 409) {
@@ -511,7 +522,11 @@ export class VaultSession {
       if (this.keyring === keyring) keyring.forget_vault(id);
       throw err;
     }
-    this.applyResult(() => this.upsertVault(vault));
+    this.applyResult(() => {
+      // 同期がすでにこの Vault の削除を当てていたら、作成の結果で戻さない。
+      if (!this.vaults.has(vault.id) && vault.sync_cursor <= this.cursor) return;
+      this.upsertVault(vault);
+    });
     await this.syncAfterChange();
     return id;
   }
@@ -531,7 +546,7 @@ export class VaultSession {
     } catch (err) {
       return this.conflict(err);
     }
-    this.applyResult(() => this.upsertItem(item));
+    this.applyItemResult(item);
     await this.syncAfterChange();
     return id;
   }
@@ -568,7 +583,7 @@ export class VaultSession {
     } catch (err) {
       return this.conflict(err);
     }
-    this.applyResult(() => this.upsertItem(item));
+    this.applyItemResult(item);
     await this.syncAfterChange();
   }
 
@@ -582,8 +597,7 @@ export class VaultSession {
       return this.conflict(err);
     }
     if (item) {
-      const result = item;
-      this.applyResult(() => this.upsertItem(result));
+      this.applyItemResult(item);
     }
     await this.syncAfterChange();
   }
@@ -597,7 +611,7 @@ export class VaultSession {
     } catch (err) {
       return this.conflict(err);
     }
-    this.applyResult(() => this.upsertItem(item));
+    this.applyItemResult(item);
     await this.syncAfterChange();
   }
 

@@ -7,10 +7,31 @@ import init, { Keyring, generate_secret_key } from "./pkg/serk_wasm.js";
 
 export { Keyring, generate_secret_key };
 
-let loading: Promise<void> | null = null;
-
-/** WASM を一度だけ読み込む。 */
-export function loadWasm(): Promise<void> {
-  loading ??= init().then(() => undefined);
-  return loading;
+/** WASM の読み込みに失敗した（通信の失敗など）。もう一度呼べば読み込み直す。 */
+export class WasmLoadError extends Error {
+  constructor() {
+    super("読み込みに失敗しました。もう一度お試しください。");
+    this.name = "WasmLoadError";
+  }
 }
+
+/**
+ * `load` を一度だけ呼ぶ関数を作る。成功した結果は使い回し、失敗したら覚えておかずに、
+ * 次の呼び出しで読み込み直す（一時的な通信の失敗のあと、同じタブで続けられるように）。
+ */
+export function cachedLoader(load: () => Promise<unknown>): () => Promise<void> {
+  let loading: Promise<void> | null = null;
+  return () => {
+    loading ??= load().then(
+      () => undefined,
+      () => {
+        loading = null;
+        throw new WasmLoadError();
+      },
+    );
+    return loading;
+  };
+}
+
+/** WASM を読み込む（成功したら一度だけ）。 */
+export const loadWasm = cachedLoader(() => init());

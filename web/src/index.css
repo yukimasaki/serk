@@ -543,3 +543,12 @@ button.link {
   font-size: 0.8rem;
   line-height: 1;
 }
+
+.editor-body {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}

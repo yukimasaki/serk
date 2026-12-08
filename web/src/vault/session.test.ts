@@ -281,4 +281,24 @@ describe("VaultSession", () => {
     expect(item?.index ?? "").toBe("");
     expect(session.getSnapshot().vaults.find((v) => v.id === a)?.meta ?? null).toBeNull();
   });
+
+  it("保存の応答が遅れているあいだに完全削除が同期されたら、遅れて届いた結果でアイテムを戻さない", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("t"));
+    // 更新はサーバで処理されるが、応答が遅れる。
+    const release = server.hold((m) => m === "PUT", true);
+    const saving = session.updateItem(vaultId, itemId, payload("t2"));
+    await vi.waitFor(() => expect(server.requests.some((r) => r.method === "PUT")).toBe(true));
+    // そのあいだに別の端末が完全削除し、この端末が同期で削除の記録を当てる。
+    server.purgeItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)).toBeUndefined();
+
+    release();
+    await saving;
+    expect(session.item(vaultId, itemId)).toBeUndefined();
+    await session.sync();
+    expect(session.item(vaultId, itemId)).toBeUndefined();
+  });
 });

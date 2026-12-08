@@ -129,8 +129,13 @@ function RegisterFlow({
   const [confirm, setConfirm] = useState("");
   const [secretKey, setSecretKey] = useState<string | null>(null);
   const [stored, setStored] = useState(false);
-  /** 登録を一度でも送った（結果が分からないことがあるので、Secret Key を作り直させない）。 */
+  /** 登録を一度でも送った。 */
   const [attempted, setAttempted] = useState(false);
+  /**
+   * 登録されたかどうかが分からない失敗（通信の失敗・サーバのエラー）があった。この Secret Key で
+   * 登録が済んでいるかもしれないので、入力画面に戻して Secret Key を作り直させない。
+   */
+  const [uncertain, setUncertain] = useState(false);
   const [alreadyRegistered, setAlreadyRegistered] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -146,8 +151,12 @@ function RegisterFlow({
       return;
     }
     setError(null);
-    await loadWasm();
-    setSecretKey(newSecretKey());
+    try {
+      await loadWasm();
+      setSecretKey(newSecretKey());
+    } catch (err) {
+      setError(describeAuthError(err));
+    }
   };
 
   const register = async (e: FormEvent) => {
@@ -168,6 +177,10 @@ function RegisterFlow({
         setAlreadyRegistered(true);
         setError("このメールアドレスは登録済みです。前回の登録が完了していれば、この Secret Key でログインできます。");
       } else {
+        // 4xx は、サーバが登録を断ったと確定している（初回の 409 は、ほかの登録が先にある）。
+        // 通信の失敗と 5xx は、登録されたかどうかが分からない。
+        const rejected = err instanceof ApiError && err.status >= 400 && err.status < 500;
+        if (!rejected) setUncertain(true);
         setError(describeAuthError(err));
       }
       setBusy(false);
@@ -197,13 +210,15 @@ function RegisterFlow({
             {busy ? "登録中…" : "登録"}
           </button>
         )}
-        {!attempted && (
+        {!uncertain && !alreadyRegistered && (
           <button
             type="button"
             className="link"
             onClick={() => {
               setSecretKey(null);
               setStored(false);
+              setAttempted(false);
+              setError(null);
             }}
           >
             戻る

@@ -269,4 +269,73 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "T2" });
     expect(tags()).toEqual(["a,b", "c"]);
   });
+
+  it("登録されなかったと確定した失敗（400）では、入力画面に戻ってメールアドレスを直せる", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "新規登録" }));
+    type("メールアドレス", `${"a".repeat(250)}@example.com`);
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    await screen.findByTestId("secret-key");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
+    fireEvent.click(screen.getByRole("button", { name: "登録" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("invalid_email");
+
+    fireEvent.click(screen.getByRole("button", { name: "戻る" }));
+    type("メールアドレス", "user@example.com");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    await screen.findByTestId("secret-key");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
+    fireEvent.click(screen.getByRole("button", { name: "登録" }));
+    expect(await screen.findByText("登録しました。")).toBeInTheDocument();
+  });
+
+  it("復号できないアイテムも、削除・ゴミ箱からの復元・完全削除ができる", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "s1");
+    await createItem("B", "s2");
+    // 別の端末が A の暗号文を壊した（B の暗号文は A の ID では復号できない）。
+    const items = [...server.items.values()];
+    const a = items[0]!;
+    a.encrypted_payload = items[1]!.encrypted_payload;
+    server.bumpItem(a.vault_id, a.id);
+    fireEvent.click(screen.getByRole("button", { name: "同期" }));
+    fireEvent.click(await screen.findByRole("button", { name: /復号できません/ }));
+    expect(screen.getByRole("heading", { name: "（復号できません）" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "編集" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "削除" }));
+    await screen.findByText("ゴミ箱に移動しました。", { exact: false });
+    fireEvent.click(screen.getByRole("button", { name: "ゴミ箱" }));
+    fireEvent.click(await screen.findByRole("button", { name: /復号できません/ }));
+    fireEvent.click(screen.getByRole("button", { name: "復元" }));
+    await screen.findByText("復元しました。", { exact: false });
+    expect(server.items.get(`${a.vault_id}/${a.id}`)!.deleted_at).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "削除" }));
+    await screen.findByText("ゴミ箱に移動しました。", { exact: false });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "完全に削除" }));
+    await screen.findByText("完全に削除しました。", { exact: false });
+    expect(server.items.has(`${a.vault_id}/${a.id}`)).toBe(false);
+  });
+
+  it("保存中は編集の操作を無効にする", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "s1");
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    type("タイトル", "A2");
+    const release = server.hold((m) => m === "PUT");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(screen.getByLabelText("タイトル")).toBeDisabled());
+    expect(screen.getByLabelText("フィールド 1 の値")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "フィールドを追加" })).toBeDisabled();
+    await act(async () => {
+      release();
+    });
+    await screen.findByRole("heading", { name: "A2" });
+  });
 });

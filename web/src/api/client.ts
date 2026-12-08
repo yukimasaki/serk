@@ -94,6 +94,8 @@ export class ApiClient {
   private accessToken: string | null = null;
   private refreshToken: string | null = null;
   private refreshing: Promise<boolean> | null = null;
+  /** ログインセッションの世代。ログインとログアウトのたびに進める（トークンの更新では進めない）。 */
+  private generation = 0;
   private expiredHandler: (() => void) | null = null;
 
   /** リフレッシュにも失敗して、ログインし直す必要があるときに呼ぶ関数を登録する。解除する関数を返す。 */
@@ -108,12 +110,21 @@ export class ApiClient {
     return this.accessToken !== null;
   }
 
+  /**
+   * ログインで受け取ったトークンを使い始める。ログインセッションの世代を進めるので、
+   * それより前に送ったリクエストの 401 では、送り直し・トークンの更新・期限切れの通知をしない。
+   */
   setTokens(tokens: TokenResponse): void {
+    this.generation += 1;
+    this.refreshing = null;
     this.accessToken = tokens.access_token;
     this.refreshToken = tokens.refresh_token;
   }
 
+  /** トークンを捨てる（ログアウト）。ログインセッションの世代を進める。 */
   clearTokens(): void {
+    this.generation += 1;
+    this.refreshing = null;
     this.accessToken = null;
     this.refreshToken = null;
   }
@@ -134,10 +145,14 @@ export class ApiClient {
     });
   }
 
-  /** リフレッシュトークンでトークンを取り替える。失敗したら `false`。 */
+  /**
+   * リフレッシュトークンでトークンを取り替える。失敗したら `false`。
+   * 取り替えのあいだにログアウトや別のログインがあったら、受け取ったトークンは使わない。
+   */
   private refresh(): Promise<boolean> {
     if (!this.refreshing) {
-      this.refreshing = (async () => {
+      const generation = this.generation;
+      const run: Promise<boolean> = (async () => {
         const token = this.refreshToken;
         if (!token) return false;
         try {
@@ -146,29 +161,36 @@ export class ApiClient {
             anonymous: true,
           });
           if (!res.ok) return false;
-          this.setTokens((await res.json()) as TokenResponse);
+          const tokens = (await res.json()) as TokenResponse;
+          if (generation !== this.generation) return false;
+          this.accessToken = tokens.access_token;
+          this.refreshToken = tokens.refresh_token;
           return true;
         } catch {
           return false;
         }
       })().finally(() => {
-        this.refreshing = null;
+        if (this.refreshing === run) this.refreshing = null;
       });
+      this.refreshing = run;
     }
     return this.refreshing;
   }
 
   async request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
     const sentWith = this.accessToken;
+    const generation = this.generation;
     let res = await this.send(method, path, opts);
-    if (res.status === 401 && !opts.anonymous) {
+    // 401 の扱い（送り直し・トークンの更新・期限切れの通知）は、送ったときのログインセッションの
+    // ままのときだけ行う。ログアウトや別のアカウントでのログインのあとに届いた 401 では何もしない。
+    if (res.status === 401 && !opts.anonymous && generation === this.generation) {
       // 送ったあとにほかのリクエストがトークンを取り替えていたら、もう一度取り替えずに送り直す
       // （取り替えるたびに、ひとつ前のアクセストークンは使えなくなる）。
       const rotated = this.accessToken !== null && this.accessToken !== sentWith;
       if (rotated || (await this.refresh())) {
-        res = await this.send(method, path, opts);
+        if (generation === this.generation) res = await this.send(method, path, opts);
       }
-      if (res.status === 401) {
+      if (res.status === 401 && generation === this.generation) {
         this.clearTokens();
         this.expiredHandler?.();
       }

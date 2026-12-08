@@ -24,20 +24,16 @@ export function ItemDetail({
   onPurge: () => void;
 }) {
   const deleted = item.server.deleted_at !== null;
-  if (!item.payload) {
-    return (
-      <article className="item-detail">
-        <p role="alert" className="notice notice-error">このアイテムは復号できません。</p>
-      </article>
-    );
-  }
+  const payload = item.payload;
+  // 復号できないアイテムも、削除・復元・完全削除は ID と版で行えるので、操作は出す。
   return (
     <article className="item-detail" aria-labelledby="item-title">
       <header className="detail-header">
         <div>
-          <h2 id="item-title">{item.payload.title || "（タイトルなし）"}</h2>
+          <h2 id="item-title">{payload ? payload.title || "（タイトルなし）" : "（復号できません）"}</h2>
           <p className="muted">
-            {kindLabel(item.payload.kind)} · {vaultName}
+            {payload ? `${kindLabel(payload.kind)} · ` : ""}
+            {vaultName}
           </p>
         </div>
         <div className="row">
@@ -52,12 +48,16 @@ export function ItemDetail({
             </>
           ) : (
             <>
-              <button type="button" className="primary" onClick={onEdit}>
-                編集
-              </button>
-              <button type="button" onClick={onHistory}>
-                履歴
-              </button>
+              {payload && (
+                <>
+                  <button type="button" className="primary" onClick={onEdit}>
+                    編集
+                  </button>
+                  <button type="button" onClick={onHistory}>
+                    履歴
+                  </button>
+                </>
+              )}
               <button type="button" className="danger" onClick={onTrash}>
                 削除
               </button>
@@ -69,7 +69,13 @@ export function ItemDetail({
         <p className="notice notice-info">ゴミ箱 · {formatTime(item.server.deleted_at)}</p>
       )}
       {/* アイテムや版が変わったら作り直し、表示中の秘密の値を伏せ字に戻す */}
-      <PayloadView key={`${item.vaultId}/${item.id}/${item.server.version}`} payload={item.payload} />
+      {payload ? (
+        <PayloadView key={`${item.vaultId}/${item.id}/${item.server.version}`} payload={payload} />
+      ) : (
+        <p role="alert" className="notice notice-error">
+          このアイテムは復号できません。
+        </p>
+      )}
       <p className="muted meta">更新日時 {formatTime(item.server.updated_at)}</p>
     </article>
   );
