@@ -9,9 +9,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+serk-core.workspace = true
 axum.workspace = true
 tokio.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["migrate"] }
+argon2.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+zeroize.workspace = true
+subtle = "2"
 rust-embed.workspace = true
 mime_guess.workspace = true
 serde.workspace = true

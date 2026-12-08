@@ -1,0 +1,647 @@
+//! 派生 Auth Key 方式の認証（ADR 0007）。
+//!
+//! - 登録：クライアントの KDF パラメータ・ソルトと Auth Key を受け、Auth Key にサーバ側
+//!   Argon2id（アカウント固有のソルト）を適用した検証子だけを保存する
+//! - ログイン：Auth Key を検証し、短命のアクセストークンとローテーションするリフレッシュトークンを
+//!   発行する。DB にはトークンの SHA-256 だけを保存する
+//! - 端末（セッション）単位で失効できる
+//!
+//! Auth Key の生値・Master Key・トークンの生値は、保存もログ出力もしない。
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{FromRef, FromRequestParts, Path, State};
+use axum::http::request::Parts;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
+use zeroize::Zeroizing;
+
+use crate::AppState;
+use crate::api::ApiJson;
+use crate::config::Argon2Cost;
+use crate::db::{self, now_ms};
+use crate::error::{ApiError, ApiResult};
+
+/// Auth Key の長さ（バイト）。
+const AUTH_KEY_LEN: usize = 32;
+/// 検証子の長さ（バイト）。
+const VERIFIER_LEN: usize = 32;
+/// サーバ側ソルトの長さ（バイト）。
+const VERIFIER_SALT_LEN: usize = 16;
+/// クライアントの KDF ソルトの許容範囲（バイト）。
+const CLIENT_SALT_MIN: usize = serk_core::kdf::MIN_SALT_LEN;
+const CLIENT_SALT_MAX: usize = 64;
+/// ダミーの KDF ソルトの長さ（実在アカウントの典型的な長さに合わせる）。
+const DUMMY_SALT_LEN: usize = 16;
+
+const ACCESS_TOKEN_PREFIX: &str = "serk_at_";
+const REFRESH_TOKEN_PREFIX: &str = "serk_rt_";
+
+// ---------------------------------------------------------------------------
+// 共通の部品
+// ---------------------------------------------------------------------------
+
+/// クライアントの Argon2id パラメータ（JSON 表現）。ソルトは base64url。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KdfParamsDto {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+    pub salt: String,
+}
+
+fn normalize_email(email: &str) -> ApiResult<String> {
+    let email = email.trim().to_lowercase();
+    let valid = email.len() <= 254
+        && email
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
+        && !email.chars().any(char::is_whitespace);
+    if valid {
+        Ok(email)
+    } else {
+        Err(ApiError::BadRequest("invalid_email"))
+    }
+}
+
+fn decode_b64(value: &str, what: &'static str) -> ApiResult<Vec<u8>> {
+    URL_SAFE_NO_PAD
+        .decode(value)
+        .map_err(|_| ApiError::BadRequest(what))
+}
+
+fn random_bytes<const N: usize>() -> ApiResult<[u8; N]> {
+    let mut out = [0u8; N];
+    getrandom::getrandom(&mut out).map_err(|_| ApiError::internal("乱数の取得に失敗しました"))?;
+    Ok(out)
+}
+
+fn new_token(prefix: &str) -> ApiResult<String> {
+    let bytes = Zeroizing::new(random_bytes::<32>()?);
+    Ok(format!(
+        "{prefix}{}",
+        URL_SAFE_NO_PAD.encode(bytes.as_slice())
+    ))
+}
+
+fn token_hash(token: &str) -> Vec<u8> {
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+
+fn argon2_params(cost: Argon2Cost, out_len: usize) -> Option<argon2::Params> {
+    argon2::Params::new(
+        cost.memory_kib,
+        cost.iterations,
+        cost.parallelism,
+        Some(out_len),
+    )
+    .ok()
+}
+
+/// Auth Key から検証子を作る（重いので blocking スレッドで動かす）。
+async fn compute_verifier(
+    auth_key: Zeroizing<Vec<u8>>,
+    salt: Vec<u8>,
+    cost: Argon2Cost,
+) -> ApiResult<Zeroizing<[u8; VERIFIER_LEN]>> {
+    tokio::task::spawn_blocking(move || {
+        let params = argon2_params(cost, VERIFIER_LEN)
+            .ok_or_else(|| ApiError::internal("検証子の Argon2id パラメータが不正です"))?;
+        let argon2 =
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        let mut out = Zeroizing::new([0u8; VERIFIER_LEN]);
+        argon2
+            .hash_password_into(&auth_key, &salt, out.as_mut())
+            .map_err(|_| ApiError::internal("検証子の計算に失敗しました"))?;
+        Ok(out)
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+
+fn decode_auth_key(value: &str) -> ApiResult<Zeroizing<Vec<u8>>> {
+    let bytes = Zeroizing::new(decode_b64(value, "invalid_auth_key")?);
+    if bytes.len() == AUTH_KEY_LEN {
+        Ok(bytes)
+    } else {
+        Err(ApiError::BadRequest("invalid_auth_key"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ログイン試行の制限
+// ---------------------------------------------------------------------------
+
+/// メールアドレスごとの連続失敗を数え、上限を超えたらしばらく 429 を返す。
+///
+/// 存在しないアカウントにも同じように働かせ、応答の差でアカウントの有無が分からないようにする。
+/// プロセス内のメモリだけで持つ（複数台構成にするときは共有ストアへ移す）。
+#[derive(Debug, Default)]
+pub struct LoginLimiter {
+    entries: Mutex<HashMap<String, Attempts>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Attempts {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+/// 覚えておくメールアドレスの上限。超えたらロックの切れた記録を捨てる。
+const LIMITER_MAX_ENTRIES: usize = 10_000;
+
+impl LoginLimiter {
+    /// ロック中なら残り時間を返す。
+    fn check(&self, email: &str) -> Option<Duration> {
+        let entries = self.entries.lock().ok()?;
+        let until = entries.get(email)?.locked_until?;
+        until.checked_duration_since(Instant::now())
+    }
+
+    fn record_failure(&self, email: &str, max_failures: u32, lockout: Duration) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if entries.len() >= LIMITER_MAX_ENTRIES {
+            entries.retain(|_, a| a.locked_until.is_some_and(|t| t > now));
+        }
+        let entry = entries.entry(email.to_owned()).or_insert(Attempts {
+            failures: 0,
+            locked_until: None,
+        });
+        if entry.locked_until.is_some_and(|t| t <= now) {
+            // ロックが切れたら数え直す。
+            *entry = Attempts {
+                failures: 0,
+                locked_until: None,
+            };
+        }
+        entry.failures += 1;
+        if entry.failures >= max_failures {
+            entry.locked_until = Some(now + lockout);
+        }
+    }
+
+    fn reset(&self, email: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.remove(email);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 認証済みユーザーの取り出し
+// ---------------------------------------------------------------------------
+
+/// `Authorization: Bearer <アクセストークン>` で認証したユーザー。
+#[derive(Debug, Clone)]
+pub struct AuthUser {
+    pub user_id: i64,
+    pub session_id: String,
+}
+
+impl<S> FromRequestParts<S> for AuthUser
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let state = AppState::from_ref(state);
+        let token = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|t| t.starts_with(ACCESS_TOKEN_PREFIX))
+            .ok_or(ApiError::Unauthorized)?;
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT id, user_id FROM sessions
+             WHERE access_token_hash = ? AND revoked_at IS NULL AND access_expires_at > ?",
+        )
+        .bind(token_hash(token))
+        .bind(now_ms())
+        .fetch_optional(&state.pool)
+        .await?;
+        let (session_id, user_id) = row.ok_or(ApiError::Unauthorized)?;
+        Ok(Self {
+            user_id,
+            session_id,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /auth/register
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct RegisterRequest {
+    pub email: String,
+    pub kdf: KdfParamsDto,
+    /// base64url の Auth Key（32 バイト）。
+    pub auth_key: String,
+}
+
+pub async fn register(
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<RegisterRequest>,
+) -> ApiResult<Response> {
+    let email = normalize_email(&req.email)?;
+    let salt = decode_b64(&req.kdf.salt, "invalid_kdf_params")?;
+    let client_cost = Argon2Cost {
+        memory_kib: req.kdf.memory_kib,
+        iterations: req.kdf.iterations,
+        parallelism: req.kdf.parallelism,
+    };
+    if !(CLIENT_SALT_MIN..=CLIENT_SALT_MAX).contains(&salt.len())
+        || argon2_params(client_cost, serk_core::keys::KEY_LEN).is_none()
+    {
+        return Err(ApiError::BadRequest("invalid_kdf_params"));
+    }
+    let auth_key = decode_auth_key(&req.auth_key)?;
+
+    let verifier_salt = random_bytes::<VERIFIER_SALT_LEN>()?.to_vec();
+    let cost = state.settings.verifier_cost;
+    let verifier = compute_verifier(auth_key, verifier_salt.clone(), cost).await?;
+
+    let result = sqlx::query(
+        "INSERT INTO users (email, kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt,
+                            verifier, verifier_salt, verifier_memory_kib, verifier_iterations,
+                            verifier_parallelism, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&email)
+    .bind(client_cost.memory_kib)
+    .bind(client_cost.iterations)
+    .bind(client_cost.parallelism)
+    .bind(&salt)
+    .bind(verifier.as_slice())
+    .bind(&verifier_salt)
+    .bind(cost.memory_kib)
+    .bind(cost.iterations)
+    .bind(cost.parallelism)
+    .bind(now_ms())
+    .execute(&state.pool)
+    .await;
+    match result {
+        Ok(_) => Ok((
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "status": "registered" })),
+        )
+            .into_response()),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            Err(ApiError::Conflict("email_taken"))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /auth/kdf-params
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct KdfParamsRequest {
+    pub email: String,
+}
+
+/// ログイン前に KDF パラメータとソルトを返す。
+///
+/// 存在しないアカウントにも、サーバの秘密とメールアドレスから決まるダミーのソルトと既定の
+/// パラメータを返す。同じメールアドレスには毎回同じ値を返すので、応答の違いでアカウントの
+/// 有無を調べにくい（どちらの経路も DB を 1 回引くだけで、処理時間もほぼ同じ）。
+pub async fn kdf_params(
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<KdfParamsRequest>,
+) -> ApiResult<Json<KdfParamsDto>> {
+    let email = normalize_email(&req.email)?;
+    let row: Option<(u32, u32, u32, Vec<u8>)> = sqlx::query_as(
+        "SELECT kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt
+         FROM users WHERE email = ?",
+    )
+    .bind(&email)
+    .fetch_optional(&state.pool)
+    .await?;
+    let dto = match row {
+        Some((memory_kib, iterations, parallelism, salt)) => KdfParamsDto {
+            memory_kib,
+            iterations,
+            parallelism,
+            salt: URL_SAFE_NO_PAD.encode(salt),
+        },
+        None => {
+            let cost = state.settings.default_client_kdf;
+            KdfParamsDto {
+                memory_kib: cost.memory_kib,
+                iterations: cost.iterations,
+                parallelism: cost.parallelism,
+                salt: URL_SAFE_NO_PAD.encode(dummy_salt(&state, &email)),
+            }
+        }
+    };
+    Ok(Json(dto))
+}
+
+fn dummy_salt(state: &AppState, email: &str) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"serk/v1/dummy-kdf-salt");
+    hasher.update(state.server_secret.as_slice());
+    hasher.update(email.as_bytes());
+    hasher.finalize()[..DUMMY_SALT_LEN].to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// POST /auth/login
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    pub email: String,
+    pub auth_key: String,
+    #[serde(default)]
+    pub device_name: String,
+}
+
+#[derive(Serialize)]
+pub struct TokenResponse {
+    pub session_id: String,
+    pub token_type: &'static str,
+    pub access_token: String,
+    pub access_expires_at: i64,
+    pub refresh_token: String,
+    pub refresh_expires_at: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct VerifierRow {
+    id: i64,
+    verifier: Vec<u8>,
+    verifier_salt: Vec<u8>,
+    verifier_memory_kib: u32,
+    verifier_iterations: u32,
+    verifier_parallelism: u32,
+}
+
+pub async fn login(
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<LoginRequest>,
+) -> ApiResult<Json<TokenResponse>> {
+    let email = normalize_email(&req.email)?;
+    if let Some(left) = state.login_limiter.check(&email) {
+        return Err(ApiError::TooManyRequests {
+            retry_after_secs: left.as_secs() + 1,
+        });
+    }
+    let auth_key = decode_auth_key(&req.auth_key)?;
+
+    let row: Option<VerifierRow> = sqlx::query_as(
+        "SELECT id, verifier, verifier_salt, verifier_memory_kib, verifier_iterations,
+                verifier_parallelism
+         FROM users WHERE email = ?",
+    )
+    .bind(&email)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    // アカウントが無くても同じコストの Argon2id を回し、処理時間で有無が分からないようにする。
+    let (user_id, expected, salt, cost) = match row {
+        Some(r) => (
+            Some(r.id),
+            r.verifier,
+            r.verifier_salt,
+            Argon2Cost {
+                memory_kib: r.verifier_memory_kib,
+                iterations: r.verifier_iterations,
+                parallelism: r.verifier_parallelism,
+            },
+        ),
+        None => (
+            None,
+            vec![0u8; VERIFIER_LEN],
+            dummy_salt(&state, &email),
+            state.settings.verifier_cost,
+        ),
+    };
+    let actual = compute_verifier(auth_key, salt, cost).await?;
+    let matches: bool = actual.as_slice().ct_eq(&expected).into();
+
+    let Some(user_id) = user_id.filter(|_| matches) else {
+        state.login_limiter.record_failure(
+            &email,
+            state.settings.login_max_failures,
+            state.settings.login_lockout,
+        );
+        return Err(ApiError::Unauthorized);
+    };
+    state.login_limiter.reset(&email);
+
+    let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
+    let tokens = issue_tokens(&state, session_id.clone())?;
+    let now = now_ms();
+    let device_name: String = req.device_name.chars().take(100).collect();
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, device_name, access_token_hash, access_expires_at,
+                               refresh_token_hash, refresh_expires_at, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&session_id)
+    .bind(user_id)
+    .bind(device_name)
+    .bind(token_hash(&tokens.access_token))
+    .bind(tokens.access_expires_at)
+    .bind(token_hash(&tokens.refresh_token))
+    .bind(tokens.refresh_expires_at)
+    .bind(now)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+    Ok(Json(tokens))
+}
+
+fn ttl_ms(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn issue_tokens(state: &AppState, session_id: String) -> ApiResult<TokenResponse> {
+    let now = now_ms();
+    Ok(TokenResponse {
+        session_id,
+        token_type: "Bearer",
+        access_token: new_token(ACCESS_TOKEN_PREFIX)?,
+        access_expires_at: now.saturating_add(ttl_ms(state.settings.access_token_ttl)),
+        refresh_token: new_token(REFRESH_TOKEN_PREFIX)?,
+        refresh_expires_at: now.saturating_add(ttl_ms(state.settings.refresh_token_ttl)),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// POST /auth/refresh
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct RefreshRequest {
+    pub refresh_token: String,
+}
+
+/// リフレッシュトークンを使って、アクセストークンとリフレッシュトークンを取り替える。
+///
+/// 取り替え済みの古いリフレッシュトークンが再び使われたら、盗用とみなしてセッションごと失効させる。
+pub async fn refresh(
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<RefreshRequest>,
+) -> ApiResult<Json<TokenResponse>> {
+    let presented = token_hash(&req.refresh_token);
+    let now = now_ms();
+    let mut tx = db::begin_write(&state.pool).await?;
+
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM sessions
+         WHERE refresh_token_hash = ? AND revoked_at IS NULL AND refresh_expires_at > ?",
+    )
+    .bind(&presented)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(session_id) = current else {
+        let reused = sqlx::query("UPDATE sessions SET revoked_at = ? WHERE prev_refresh_token_hash = ? AND revoked_at IS NULL")
+            .bind(now)
+            .bind(&presented)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        if reused.rows_affected() > 0 {
+            tracing::warn!(
+                "使用済みのリフレッシュトークンが提示されたため、セッションを失効させました"
+            );
+        }
+        return Err(ApiError::Unauthorized);
+    };
+
+    let tokens = issue_tokens(&state, session_id.clone())?;
+    sqlx::query(
+        "UPDATE sessions
+         SET access_token_hash = ?, access_expires_at = ?, refresh_token_hash = ?,
+             prev_refresh_token_hash = ?, refresh_expires_at = ?, last_used_at = ?
+         WHERE id = ?",
+    )
+    .bind(token_hash(&tokens.access_token))
+    .bind(tokens.access_expires_at)
+    .bind(token_hash(&tokens.refresh_token))
+    .bind(&presented)
+    .bind(tokens.refresh_expires_at)
+    .bind(now)
+    .bind(&session_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(tokens))
+}
+
+// ---------------------------------------------------------------------------
+// ログアウトと端末の失効
+// ---------------------------------------------------------------------------
+
+/// いま使っている端末のセッションを失効させる。
+pub async fn logout(State(state): State<AppState>, user: AuthUser) -> ApiResult<StatusCode> {
+    revoke(&state, user.user_id, &user.session_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct SessionInfo {
+    pub id: String,
+    pub device_name: String,
+    pub created_at: i64,
+    pub last_used_at: i64,
+    #[sqlx(skip)]
+    pub current: bool,
+}
+
+/// 有効なセッション（端末）の一覧。
+pub async fn list_sessions(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    let mut sessions: Vec<SessionInfo> = sqlx::query_as(
+        "SELECT id, device_name, created_at, last_used_at FROM sessions
+         WHERE user_id = ? AND revoked_at IS NULL AND refresh_expires_at > ?
+         ORDER BY created_at",
+    )
+    .bind(user.user_id)
+    .bind(now_ms())
+    .fetch_all(&state.pool)
+    .await?;
+    for s in &mut sessions {
+        s.current = s.id == user.session_id;
+    }
+    Ok(Json(serde_json::json!({ "sessions": sessions })))
+}
+
+/// 指定した端末のセッションを失効させる。他人のセッションは 404。
+pub async fn revoke_session(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(session_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    if revoke(&state, user.user_id, &session_id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+async fn revoke(state: &AppState, user_id: i64, session_id: &str) -> ApiResult<bool> {
+    let res = sqlx::query(
+        "UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+    )
+    .bind(now_ms())
+    .bind(session_id)
+    .bind(user_id)
+    .execute(&state.pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_email_lowercases_and_validates() {
+        assert_eq!(
+            normalize_email("  Alice@Example.COM ").ok().as_deref(),
+            Some("alice@example.com")
+        );
+        for bad in ["", "alice", "@example.com", "alice@", "a b@example.com"] {
+            assert!(normalize_email(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn limiter_locks_after_max_failures_and_resets() {
+        let limiter = LoginLimiter::default();
+        let lockout = Duration::from_secs(60);
+        for _ in 0..2 {
+            limiter.record_failure("a@example.com", 3, lockout);
+        }
+        assert!(limiter.check("a@example.com").is_none());
+        limiter.record_failure("a@example.com", 3, lockout);
+        assert!(limiter.check("a@example.com").is_some());
+        assert!(limiter.check("b@example.com").is_none());
+        limiter.reset("a@example.com");
+        assert!(limiter.check("a@example.com").is_none());
+    }
+}

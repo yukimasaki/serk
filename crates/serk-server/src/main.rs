@@ -22,7 +22,10 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("{} で待ち受けできません", config.bind))?;
     tracing::info!(addr = %config.bind, "serk-server を起動しました");
 
-    axum::serve(listener, router(AppState { pool }))
+    let state = AppState::new(pool, config.settings)
+        .await
+        .context("サーバの初期化に失敗しました")?;
+    axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("サーバが異常終了しました")

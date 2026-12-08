@@ -1,0 +1,96 @@
+//! API のエラー応答。
+//!
+//! 応答の本文は `{"error": "<コード>"}` の形にする。入力値や DB のエラー文はクライアントに返さない。
+
+use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+#[derive(Debug)]
+pub enum ApiError {
+    BadRequest(&'static str),
+    Unauthorized,
+    NotFound,
+    /// 一意制約の重複など。
+    Conflict(&'static str),
+    /// `If-Match` の版が現在の版と違う。
+    VersionConflict {
+        current_version: i64,
+    },
+    /// 差分同期のカーソルがサーバの値より先にある（全件を取り直す）。
+    Gone(&'static str),
+    /// `If-Match` が無い。
+    PreconditionRequired,
+    TooManyRequests {
+        retry_after_secs: u64,
+    },
+    Internal,
+}
+
+impl ApiError {
+    pub fn internal(err: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %err, "内部エラー");
+        Self::Internal
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::internal(err)
+    }
+}
+
+impl From<JsonRejection> for ApiError {
+    fn from(_: JsonRejection) -> Self {
+        // serde のエラー文は入力の断片（Auth Key など）を含むことがあるので返さない。
+        Self::BadRequest("invalid_json")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, body) = match self {
+            Self::BadRequest(code) => (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": code }),
+            ),
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "unauthorized" }),
+            ),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "not_found" }),
+            ),
+            Self::Conflict(code) => (StatusCode::CONFLICT, serde_json::json!({ "error": code })),
+            Self::VersionConflict { current_version } => (
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": "version_conflict", "current_version": current_version }),
+            ),
+            Self::Gone(code) => (StatusCode::GONE, serde_json::json!({ "error": code })),
+            Self::PreconditionRequired => (
+                StatusCode::PRECONDITION_REQUIRED,
+                serde_json::json!({ "error": "if_match_required" }),
+            ),
+            Self::TooManyRequests { retry_after_secs } => {
+                let mut res = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({ "error": "too_many_attempts" })),
+                )
+                    .into_response();
+                if let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+                    res.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+                return res;
+            }
+            Self::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "internal" }),
+            ),
+        };
+        (status, Json(body)).into_response()
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;

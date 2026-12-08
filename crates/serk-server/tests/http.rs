@@ -5,12 +5,13 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use serk_server::config::Settings;
 use serk_server::{AppState, db, router};
 use tower::ServiceExt as _;
 
 async fn app() -> axum::Router {
     let pool = db::connect_in_memory().await.unwrap();
-    router(AppState { pool })
+    router(AppState::new(pool, Settings::for_tests()).await.unwrap())
 }
 
 async fn get(app: axum::Router, uri: &str) -> (StatusCode, String) {
@@ -36,8 +37,11 @@ async fn health_returns_ok() {
 #[tokio::test]
 async fn health_reports_unavailable_database() {
     let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(pool.clone(), Settings::for_tests())
+        .await
+        .unwrap();
     pool.close().await;
-    let (status, body) = get(router(AppState { pool }), "/api/v1/health").await;
+    let (status, body) = get(router(state), "/api/v1/health").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["status"], "degraded");
@@ -57,4 +61,40 @@ async fn spa_fallback_serves_html() {
         assert_eq!(status, StatusCode::OK, "{path}");
         assert!(body.contains("<html"), "{path}");
     }
+}
+
+#[tokio::test]
+async fn file_database_uses_wal_and_migrations_are_idempotent() {
+    let dir = std::env::temp_dir().join(format!(
+        "serk-server-test-{}-{}",
+        std::process::id(),
+        db::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.join("serk.db").display());
+
+    let pool = db::connect(&url).await.unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let secret = db::server_secret(&pool).await.unwrap();
+    pool.close().await;
+
+    // 再起動を想定して開き直しても、マイグレーションとサーバの秘密がそのまま使える。
+    let pool = db::connect(&url).await.unwrap();
+    assert_eq!(db::server_secret(&pool).await.unwrap(), secret);
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_%' ESCAPE '\\'
+         ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for t in ["item_revisions", "items", "sessions", "users", "vaults"] {
+        assert!(tables.iter().any(|n| n == t), "{t}: {tables:?}");
+    }
+    pool.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
 }
