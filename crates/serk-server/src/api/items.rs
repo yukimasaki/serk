@@ -21,7 +21,7 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
 use crate::api::auth::AuthUser;
-use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page};
+use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
 use crate::api::vaults::{byte_len, vault_pk, vault_pk_generation};
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
@@ -152,7 +152,7 @@ pub async fn list(
         return Err(ApiError::BadRequest("invalid_cursor"));
     }
     let max_changes = state.settings.page_max_changes.max(1);
-    let max_bytes = i64::try_from(state.settings.page_max_bytes).unwrap_or(i64::MAX);
+    let max_bytes = row_budget(state.settings.page_max_bytes);
     let filter = if q.include_deleted {
         ""
     } else {

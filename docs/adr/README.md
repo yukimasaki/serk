@@ -15,3 +15,4 @@
 | [0009](0009-delta-sync-and-encrypted-local-cache.md) | 差分同期プロトコルと暗号化ローカルキャッシュ | 決定 | 2026-12-08 |
 | [0010](0010-template-manifest-toml-format.md) | テンプレート（マニフェスト）定義の TOML 書式（`serk.toml`） | 決定 | 2026-12-08 |
 | [0011](0011-isolate-win-agent-from-same-user-code.md) | Windows 常駐エージェントを、同じユーザーの権限で動くコードから隔離する | 決定 | 2026-12-09 |
+| [0012](0012-kdf-cost-upgrade-on-login.md) | 既存のアカウントの KDF のコストを、ログインのときに上げる（2 段の鍵導出） | 決定 | 2026-12-09 |
