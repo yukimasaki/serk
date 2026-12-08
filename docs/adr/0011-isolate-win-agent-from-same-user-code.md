@@ -114,14 +114,20 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
                                    └─起動─▶ serk-approver.exe（利用者）─▶ Windows Hello で署名
 ```
 
-- **`serk-agent` サービス**：今の `engine`・`policy`・`sealed`・`service` を動かす。データは `%ProgramData%\serk\agent\<利用者の SID>\`。DACL はサービスの SID・`SY`・`BA` だけ
+- **`serk-agent` サービス**：今の `engine`・`policy`・`sealed`・`service` を動かす。データは `%ProgramData%\serk\agent\<利用者の SID>\`
+- **データのフォルダの作り方と確かめ方**：`%ProgramData%` には標準ユーザーもフォルダを作れるので、同じユーザーのコードが `%ProgramData%\serk\` を先に作っておけば、所有者として DACL を書き換えられる。そこで次のようにする
+  - インストーラー（昇格）が `%ProgramData%\serk\` と `agent\` を作るとき、所有者を `BA` にし、継承を切った明示の DACL（サービスの SID・`SY`・`BA` だけ）を付ける。利用者の SID ごとのフォルダはサービスが作り、所有者をサービスの SID にする
+  - 既にあるパスを使うとき（インストーラーとサービスの起動のたび）は、`%ProgramData%\serk\` から利用者ごとのフォルダまでの各段について、所有者がサービスの SID・`SY`・`BA`・`TrustedInstaller` のどれかであること、DACL がそれ以外に書き込み・`WRITE_DAC`・`WRITE_OWNER`・削除を与えていないこと、リパースポイント（ジャンクション・シンボリックリンク）でないことを確かめる。どれかが違えば、インストーラーは止まり、サービスは起動しない（中身は消さず、管理者に知らせる）
+  - フォルダの中のファイルは `FILE_FLAG_OPEN_REPARSE_POINT` で開き、リパースポイントなら使わない
 - **パイプ**：名前は 1 つ（`\\.\pipe\serk-agent`）にし、接続ごとに `GetNamedPipeClientProcessId` と `ImpersonateNamedPipeClient` で相手のユーザーの SID を取り、SID ごとに状態を分ける（1 台を複数の Windows ユーザーで使う場合のため）。DACL は、サービスの SID に `GA`、`SY` に `GA`、`AU`（認証済みのユーザー）に `FILE_CREATE_PIPE_INSTANCE` を除いた読み書き（`ssh-agent` と同じ `0x12019b`）。`PIPE_REJECT_REMOTE_CLIENTS` と `FILE_FLAG_FIRST_PIPE_INSTANCE` は今のまま
 - **自動起動**：サービスは自動起動にし、利用者のログオンより前にパイプを作る。止まっているあいだに利用者がパイプの名前を先に取っても、ブリッジの照合で弾かれ、起きるのはサービスが起動できないこと（サービス拒否）だけになる
 - **配置**：サービス、ブリッジ、承認ヘルパーは `Program Files\serk\` に置く。利用者が書き換えられる場所に置くと、同じユーザーのコードがブリッジを差し替え、正規の CLI が送る鍵を受け取れる
 
 ### 2. ブリッジの照合（G3）
 
-- **起動するブリッジ**：WSL の CLI は、サービスが入っている（`%ProgramFiles%\serk\serk-wsl-bridge.exe` がある）ときは、そのパスのブリッジだけを起動する。`SERK_AGENT_BRIDGE` の指定と、`%LOCALAPPDATA%\serk\bin\` へ写したブリッジ（今の `install_bridge`）は、user モードでだけ使う。サービスがあるのに `SERK_AGENT_BRIDGE` が指定されていれば、指定を無視したことを知らせる。インストーラーは `%ProgramFiles%\serk\` の DACL を、利用者が書き込めない既定（`SY`・`BA`・`TrustedInstaller` が書け、`BU` は読み取りと実行だけ）のままにする。利用者が書き換えられる場所のブリッジを起動すると、同じユーザーのコードが差し替えたブリッジに、正規の CLI が鍵を渡してしまうため
+- **サービスモードかどうかの判定**：WSL の CLI は、管理者だけが書ける情報で判定する。具体的には、サービスの登録（`HKLM\SYSTEM\CurrentControlSet\Services\serk-agent` の `ImagePath`）を、Windows のシステムのフォルダの `reg.exe` で読む。`%ProgramFiles%` などの環境変数、`SERK_AGENT_BRIDGE`、ファイルの有無では判定しない（同じユーザーのコードが変えられるため）
+- **起動するブリッジ**：サービスが登録されていれば、`ImagePath` と同じフォルダの `serk-wsl-bridge.exe` だけを起動する。そのブリッジが無い、起動できない、パイプが無い、所有者の照合に失敗した、のどれでも断り、user モードには切り替えない。`SERK_AGENT_BRIDGE` の指定と、`%LOCALAPPDATA%\serk\bin\` へ写したブリッジ（今の `install_bridge`）は、サービスが登録されていないとき（user モード）だけ使う。サービスが登録されているのに `SERK_AGENT_BRIDGE` が指定されていれば、指定を無視したことを知らせる。インストーラーは `%ProgramFiles%\serk\` の DACL を、利用者が書き込めない既定（`SY`・`BA`・`TrustedInstaller` が書け、`BU` は読み取りと実行だけ）のままにする。利用者が書き換えられる場所のブリッジを起動すると、同じユーザーのコードが差し替えたブリッジに、正規の CLI が鍵を渡してしまうため
+- **ブリッジ自身の確かめ**：ブリッジは、自分の実行ファイルのパスが SCM（`QueryServiceConfigW`）から得たサービスのフォルダと同じであることを確かめてから接続する
 - **承認ヘルパー**：ブリッジは、自分と同じ `%ProgramFiles%\serk\` にある `serk-approver.exe` だけを起動する
 - **パイプの開き方**：サービスのパイプは、`FILE_GENERIC_READ`（所有者の取得に要る `READ_CONTROL` を含む）と `FILE_WRITE_DATA` だけを求めて開く。今の `connect` は読み書き（`GENERIC_WRITE`）で開くが、`GENERIC_WRITE` は `FILE_CREATE_PIPE_INSTANCE`（`FILE_APPEND_DATA` と同じ値）を含むので、1 の DACL では照合の前にアクセス拒否になる。`SECURITY_IDENTIFICATION` は今のまま付け、サービスには相手の識別だけを許す
 - 接続したら、何も送る前に、`GetSecurityInfo` でパイプの所有者を取り、`LookupAccountNameW("NT SERVICE\serk-agent")` で引いた SID と一致することを確かめる。一致しなければ、何も書かずに閉じる（今の `owner_is_current_user` を置き換える）
@@ -131,11 +137,13 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 
 - サービスはセッション 0 で動くので、Windows Hello のダイアログを出せず、利用者の `KeyCredentialManager` の鍵も使えない（サービスの中から呼べるかは確かめていない。呼べないものとして設計する）
 - 高機密の Vault の操作、解錠、ポリシーの変更では、サービスは承認の要求（利用者の SID、操作、Vault・アイテムの ID、`grant_secs`、ノンス、期限）を作り、その正規化した表現を応答で返す。ブリッジは `serk-approver.exe` を起動して要求を渡す。ヘルパーは内容をダイアログに出し、Windows Hello の鍵（`serk-approval-v1`）で要求の SHA-256 に署名させる。署名の対象は、サービスが実行する内容をすべて含む正規化した要求とし、サービスは署名を確かめたあと、署名の対象に書かれた値だけで実行する（署名と一緒に送られた、署名の対象に無い値は使わない）。ブリッジは署名を付けて要求を送り直し、サービスは登録済みの公開鍵で署名を確かめてから実行する
+- **利用者が選んだ許可の範囲**：要求に時間付きの許可を含めてよいときは、サービスは提示する選択肢（例：`once`、`grant:900`。秒数は `max_grant_secs` と解錠の期限で切り詰めた値）を要求に入れる。ヘルパーは選択肢をダイアログに出し、利用者が選んだもの（`choice`）を、要求の SHA-256 と一緒に署名させる（署名の対象は、正規化した要求と `choice` を合わせたもの）。サービスは、`choice` が提示した選択肢のどれかと完全に一致するときだけ受け付け、その範囲で許可を作る。選択肢に無い値、秒数の書き換えは断る。利用者が［キャンセル］を選んだら、ヘルパーは署名させずに `denied` を返す
+- **ロックとの競合**：サービスは承認の要求を出すとき、その利用者のロックの世代番号（今の `lock_epoch`）を要求に入れて控える。`lock` を受けたら、その利用者の保留中の要求（解錠と、鍵を使う操作の両方）をすべて無効にする。署名を受け取ったときも、控えた世代番号が今の世代番号と一致することを確かめ、違えば `locked` を返す。今の `unlock` が、ダイアログのあいだに `lock` が来たら取りやめる動き（`crates/serk-win-agent/src/service.rs` の `lock_epoch` の照合）を、新しいプロトコルでも保つ
 - ノンスは 1 回だけ使え、期限（例：2 分）を過ぎたら断る。同じ署名の使い回しはできない
 - **公開鍵の初回登録は、管理者が認可した SID と鍵に限る**：パイプの `AU` から届く登録の要求は受け付けない。同じユーザーのコードが、自分で作ったソフトウェアの鍵を先に登録すると、以後の承認を自分で出せてしまうため
   - **利用者が自分のアカウントで昇格できるとき（既定）**：`serk-agent enroll` を昇格して流す。昇格したプロセスが、その利用者の `KeyCredentialManager` で鍵 `serk-approval-v1` を自分で作り（既にあれば `OpenAsync` で開いて、作り直すかを聞く）、SID と公開鍵をサービスのフォルダの `enrollment.json` に書く。鍵の出所は「昇格したプロセスが自分で作った」ことで担保する。昇格には UAC の確認が要り、昇格していない同じユーザーのコードは、サービスのフォルダに書けない
-  - **管理者が別のアカウントのとき（標準ユーザーの端末）**：昇格したプロセスは利用者として Windows Hello の鍵を作れない。管理者が `serk-agent allow-enroll <SID> --within 10m` で、その SID の登録を 1 回だけ、期限付きで許し、利用者の承認ヘルパーが公開鍵と `KeyCredential::GetAttestationAsync` の attestation を送る。サービスは attestation で、鍵が TPM の中の Windows Hello の鍵であることを確かめられたときだけ登録する。確かめられない（TPM が無い、attestation が取れない・検証できない）ときは登録を断り、その利用者は user モードのまま使う
-  - **鍵の出所を確かめられないとき**：既定の経路でも、attestation が取れれば `enrollment.json` に結果を残し、`serk agent status` に出す。取れなくても、昇格したプロセスが自分で作った鍵なので登録は認める
+  - **管理者が別のアカウントのとき（標準ユーザーの端末）**：昇格したプロセスは管理者のアカウントで動くので、利用者の Windows Hello の鍵を作れず、利用者のセッションで作った鍵がその利用者のものだとも確かめられない（attestation が示すのは TPM の中の Windows Hello の鍵であることで、どの利用者の鍵かではない。利用者のセッションに出した鍵の指紋は、同じユーザーのコードが偽れる）。そこで、この端末の利用者は、サービスモードに登録しない。SID と公開鍵の結び付きを管理者かサービスが確かめる手段が、8 の 1 の調査で見つかったときに、この経路を足す。それまでは user モードで使い、`serk agent status` にその理由を出す
+  - **鍵の出所を確かめられないとき**：既定の経路では、昇格したプロセスが利用者自身（同じ SID）として鍵を作るので、SID と鍵の結び付きはそのプロセスが担保する。、attestation が取れれば `enrollment.json` に結果を残し、`serk agent status` に出す。取れなくても、昇格したプロセスが自分で作った鍵なので登録は認める
   - **登録し直す**：前の鍵の署名（Windows Hello の本人の操作）か、管理者による初期化（`serk-agent reset-user <SID>`、昇格が要る）を求める
 
 ### 4. ポリシー（G2）
@@ -158,19 +166,20 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 
 ### 7. 移行（今の同じユーザーで動くエージェントから）
 
-- **2 つの動き方を残す**：管理者権限の無い端末では、今の利用者のユーザーで動くエージェントを「user モード」として残す。どちらで動くかは、WSL の CLI が `%ProgramFiles%\serk\serk-wsl-bridge.exe` の有無で決める（2）。あればサービスモードで、そのブリッジがサービスのパイプを開き、所有者の照合が通ればそちらを使う。無ければ user モードで、今のブリッジの選び方のまま今のパイプ（`serk-agent-<利用者の SID>`）につなぎ、CLI は「同じユーザーのコードから守られていない」ことを `serk agent status` で出す。サービスモードでは、照合に失敗したとき（パイプはあるが所有者が違う）も、サービスが止まっていてパイプが無いときも、user モードに落とさずに断る（落とすと、同じユーザーのコードが user モードのパイプで待ち受けて鍵を受け取れるため）
+- **2 つの動き方を残す**：管理者権限の無い端末では、今の利用者のユーザーで動くエージェントを「user モード」として残す。どちらで動くかは、WSL の CLI がサービスの登録（2）で決める。登録されていればサービスモードで、`ImagePath` と同じフォルダのブリッジがサービスのパイプを開き、所有者の照合が通ればそちらを使う。照合の通ったサービスが「この SID は登録されていない」（3 の標準ユーザーの端末など）と応答したときだけ、CLI は user モードに切り替える。この応答は正規のサービスからのものなので、切り替えても偽のエージェントの経路は開かない。無ければ user モードで、今のブリッジの選び方のまま今のパイプ（`serk-agent-<利用者の SID>`）につなぎ、CLI は「同じユーザーのコードから守られていない」ことを `serk agent status` で出す。サービスモードでは、照合に失敗したとき（パイプはあるが所有者が違う）も、サービスが止まっていてパイプが無いときも、user モードに落とさずに断る（落とすと、同じユーザーのコードが user モードのパイプで待ち受けて鍵を受け取れるため）
 - **データの引っ越し**：インストーラーのあと、利用者が `serk agent migrate` を流す。CLI は今のエージェントを解錠させ、ポリシーの本文と封印した鍵の一覧を読み、サービスに `enroll`・`set_policy`・`store_key`（`persist: true`）で預け直す。Vault 鍵はエージェントの外に出さない決まり（ADR 0004）を守るため、user モードのエージェントに「サービスへ直接預ける」コマンドを足し、鍵を CLI に渡さずにエージェントどうしで移す。移し終えたら、user モードのエージェントの `keys.json`・`unlock-key.dpapi`・`policy.mac` を消す
+- **移行元の確かめ**：user モードのエージェントがサービスへ鍵を直接預けるときも、ブリッジと同じ確かめをする。サービスの登録を SCM から読み、2 と同じ個別のアクセス権でパイプを開き、所有者が `NT SERVICE\serk-agent` の SID であることを確かめてから、何かを送る。確かめに失敗したら（サービスが止まっていてパイプが無いときを含む）、鍵を 1 つも送らず、user モードのデータ（`keys.json`・`unlock-key.dpapi`・`policy.json`・`policy.mac`）も消さずに止まる。user モードのデータは、サービスがすべての鍵とポリシーを受け取ったと応答し、CLI がサービスの `status` で鍵の数を確かめたあとにだけ消す
 - **ロールバック**：サービスをアンインストールすると、ブリッジは user モードに戻る。サービスのフォルダの鍵は戻さないので、利用者はログインし直して鍵を預け直す
 
 ### 8. 実装の段取り（Issue の分け方）
 
-1. **調査**：仮想アカウントのサービスで `CryptProtectData` が使えること、サービスのプロセスを利用者が `PROCESS_VM_READ` で開けないこと、サービスのパイプの所有者がサービスの SID になること、`FILE_GENERIC_READ` と `FILE_WRITE_DATA` だけで開いたパイプで送受信と所有者の取得ができること、昇格したプロセスから利用者の `KeyCredentialManager` の鍵を作れること、`KeyCredential` の attestation を検証できるか、サービス側から承認の文面を出して偽装を防げるか（`WTSSendMessage` など）を確かめる（Windows の実機）
+1. **調査**：仮想アカウントのサービスで `CryptProtectData` が使えること、サービスのプロセスを利用者が `PROCESS_VM_READ` で開けないこと、サービスのパイプの所有者がサービスの SID になること、`FILE_GENERIC_READ` と `FILE_WRITE_DATA` だけで開いたパイプで送受信と所有者の取得ができること、昇格したプロセスから利用者の `KeyCredentialManager` の鍵を作れること、`KeyCredential` の attestation を検証できるか、標準ユーザーの端末で SID と公開鍵の結び付きを管理者かサービスが確かめる手段があるか、サービス側から承認の文面を出して偽装を防げるか（`WTSSendMessage` など）を確かめる（Windows の実機）
 2. **サービスの本体**：`serk-win-agent` にサービスとして動く入口（`service_main`）を足し、データのフォルダと SID ごとの状態の分け方を入れる。`Platform` トレイトの Windows Hello の呼び出しを、署名の検証に置き換える
-3. **承認ヘルパー**：`serk-approver.exe` と、承認の要求・署名の受け渡し（プロトコルの版を `"v":2` に上げる）
-4. **ブリッジと WSL 側の CLI**：個別のアクセス権でパイプを開くこと、所有者の照合、`Program Files` のヘルパーの起動、サービスモードでは `Program Files` のブリッジだけを使う選び方（`install_bridge` と `SERK_AGENT_BRIDGE` を user モードに限る）、user モードへの切り替え
+3. **承認ヘルパー**：`serk-approver.exe` と、承認の要求・署名の受け渡し（プロトコルの版を `"v":2` に上げる）。利用者が選んだ許可の範囲（`choice`）の署名と照合、ロックの世代番号の照合と保留中の要求の無効化
+4. **ブリッジと WSL 側の CLI**：サービスの登録（`HKLM` の `ImagePath`）でのモードの判定、`ImagePath` と同じフォルダのブリッジだけを使う選び方（`install_bridge` と `SERK_AGENT_BRIDGE` を user モードに限る）、個別のアクセス権でパイプを開くこと、所有者の照合、ブリッジ自身のパスの確かめ、同じフォルダのヘルパーの起動。サービスが登録されていれば、どの失敗でも user モードに切り替えない
 5. **ポリシーの変更**：`set_policy` と版番号
-6. **インストーラー**：サービスの登録（`sc.exe create serk-agent obj= "NT SERVICE\serk-agent"` に当たる処理）、`Program Files` への配置、昇格した `serk-agent enroll` と `allow-enroll`。配布の形（MSI か winget か、コード署名）は別の Issue で決める
-7. **移行**：`serk agent migrate` と、エージェントどうしの鍵の受け渡し
+\1`%ProgramData%\\serk\\` の作成（所有者と明示の DACL）と、既にあるパスの所有者・DACL・リパースポイントの確かめ、昇格した `serk-agent enroll`。配布の形（MSI か winget か、コード署名）は別の Issue で決める
+7. **移行**：`serk agent migrate` と、エージェントどうしの鍵の受け渡し（移行元でもパイプの所有者を確かめ、失敗したら何も送らず、user モードのデータも消さない）
 8. **文書**：ADR 0004 の「守る範囲と既知の限界」と SECURITY.md の書き換え
 
 ## 却下した案
