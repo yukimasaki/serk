@@ -1027,17 +1027,20 @@ mod tests {
             r#"{"v":1,"cmd":"authorize","vault_id":"","operation":"read"}"#,
             r#"{"v":1,"cmd":"authorize","vault_id":"a b","operation":"read"}"#,
             r#"{"v":1,"cmd":"authorize","vault_id":"v"}"#,
-            r#"{"v":1,"cmd":"decrypt","key_id":"k\n","item_id":"i","envelope":"x"}"#,
-            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"a b","envelope":"x"}"#,
-            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","envelope":""}"#,
+            r#"{"v":1,"cmd":"decrypt","key_id":"k\n","item_id":"i","revision":1,"envelope":"x"}"#,
+            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"a b","revision":1,"envelope":"x"}"#,
+            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","revision":1,"envelope":""}"#,
             r#"{"v":1,"cmd":"store_key","key_id":"k","vault_id":"v","material":"AQID"}"#,
-            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"a\u200bb","envelope":"x"}"#,
-            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"a\u00a0b","envelope":"x"}"#,
-            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":" a","envelope":"x"}"#,
+            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"a\u200bb","revision":1,"envelope":"x"}"#,
+            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"a\u00a0b","revision":1,"envelope":"x"}"#,
+            r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":" a","revision":1,"envelope":"x"}"#,
             r#"{"v":1,"cmd":"authorize","vault_id":"v","item_id":"a\tb","operation":"read"}"#,
         ] {
             let e = parse_request(bad.as_bytes()).unwrap_err();
             assert_eq!(e.error_code(), Some(ErrorCode::BadRequest), "{bad}");
+            // 必須の版番号は満たしてあり、検証したいフィールドで断っている。
+            let out = String::from_utf8(e.to_line().to_vec()).unwrap();
+            assert!(!out.contains("revision"), "{bad}: {out}");
         }
         let long_intent = format!(
             r#"{{"v":1,"cmd":"authorize","vault_id":"v","operation":"read","intent":"{}"}}"#,
@@ -1194,10 +1197,12 @@ mod tests {
         assert_eq!(line_json(&resp)["ok"], true);
         // 平文の上限を 1 バイトでも超えれば断る
         let over = format!(
-            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"i","plaintext":"{}"}}"#,
+            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"i","revision":1,"plaintext":"{}"}}"#,
             "A".repeat(base64_len(MAX_PLAINTEXT_LEN + 1))
         );
-        assert!(parse_request(over.as_bytes()).is_err());
+        let e = parse_request(over.as_bytes()).unwrap_err();
+        let out = String::from_utf8(e.to_line().to_vec()).unwrap();
+        assert!(out.contains("plaintext"), "{out}");
     }
 
     #[test]

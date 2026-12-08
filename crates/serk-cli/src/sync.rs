@@ -35,17 +35,7 @@ pub fn apply_page(
     outcome: &mut SyncOutcome,
 ) -> Result<(), ApiError> {
     for d in page.deleted {
-        match d.item_id {
-            None => {
-                cache.vaults.remove(&d.vault_id);
-                cache.items.remove(&d.vault_id);
-            }
-            Some(item_id) => {
-                if let Some(items) = cache.items.get_mut(&d.vault_id) {
-                    items.remove(&item_id);
-                }
-            }
-        }
+        cache.remove(&d.vault_id, d.item_id.as_deref());
         outcome.deleted += 1;
     }
     for v in page.vaults {
@@ -53,12 +43,12 @@ pub fn apply_page(
         outcome.changed_vaults += 1;
     }
     for i in page.items {
-        if let Some(known) = cache.item(&i.vault_id, &i.id) {
-            if i.revision < known.revision {
+        if let Some(known) = cache.known_revision(&i.vault_id, &i.id) {
+            if i.revision < known {
                 return Err(ApiError::RolledBack {
                     vault_id: i.vault_id,
                     item_id: i.id,
-                    known: known.revision,
+                    known,
                     received: i.revision,
                 });
             }
@@ -77,7 +67,9 @@ pub fn sync(api: &mut Authed<'_>, cache: &mut Cache) -> Result<SyncOutcome, ApiE
     loop {
         let page = match api.sync(work.cursor) {
             Err(ApiError::Status { status: 410, .. }) if !outcome.full_resync => {
-                work = Cache::default();
+                // キャッシュは空にするが、確認済みの版番号は比較の基準として引き継ぐ。
+                // サーバの DB を古いバックアップに戻した場合も、巻き戻しを検知するため。
+                work = cache.emptied();
                 outcome = SyncOutcome {
                     full_resync: true,
                     ..SyncOutcome::default()
@@ -159,6 +151,38 @@ mod tests {
         p.items.push(recreated);
         apply_page(&mut cache, p, &mut out).unwrap();
         assert_eq!(cache.item("v", "a").unwrap().revision, 1);
+    }
+
+    #[test]
+    fn full_resync_keeps_known_revisions() {
+        let mut cache = Cache::default();
+        let mut out = SyncOutcome::default();
+        let mut p = page(3);
+        p.vaults.push(vault("v", 1));
+        let mut a = item("v", "a", 3);
+        a.revision = 2;
+        p.items.push(a);
+        apply_page(&mut cache, p, &mut out).unwrap();
+
+        // 410 で空にしても、版番号の基準は残る。古い版は全件再同期でも断る。
+        let mut work = cache.emptied();
+        assert!(work.item("v", "a").is_none());
+        let mut p = page(2);
+        p.vaults.push(vault("v", 1));
+        let mut old = item("v", "a", 2);
+        old.revision = 1;
+        p.items.push(old);
+        let err = apply_page(&mut work, p, &mut out).unwrap_err();
+        assert!(matches!(err, ApiError::RolledBack { known: 2, .. }));
+
+        // 削除の記録を当てたあとは基準も消える（Vault ごとの削除も同じ）。
+        let mut p = page(4);
+        p.deleted.push(DeletedDto {
+            vault_id: "v".into(),
+            item_id: None,
+        });
+        apply_page(&mut cache, p, &mut out).unwrap();
+        assert_eq!(cache.known_revision("v", "a"), None);
     }
 
     fn item(vault: &str, id: &str, seq: i64) -> ItemDto {

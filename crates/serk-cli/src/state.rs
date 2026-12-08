@@ -415,6 +415,12 @@ pub struct Cache {
     pub vaults: BTreeMap<String, CachedVault>,
     /// Vault の ID ごとのアイテム。
     pub items: BTreeMap<String, BTreeMap<String, CachedItem>>,
+    /// これまでに受け取ったアイテムの版番号（`revision`）の最大値。Vault の ID → アイテムの ID。
+    ///
+    /// 巻き戻しを比べる基準。410 の全件再同期でキャッシュを空にしても引き継ぎ、削除の記録を
+    /// 当てたときだけ消す（ADR 0006 の 2.1）。
+    #[serde(default)]
+    pub known_revisions: BTreeMap<String, BTreeMap<String, i64>>,
 }
 
 impl Cache {
@@ -435,7 +441,46 @@ impl Cache {
             .filter(move |i| include_deleted || i.deleted_at.is_none())
     }
 
+    /// 手元で確認済みの、アイテムの版番号の最大値。
+    pub fn known_revision(&self, vault_id: &str, item_id: &str) -> Option<i64> {
+        self.known_revisions.get(vault_id)?.get(item_id).copied()
+    }
+
+    /// キャッシュを空にした新しいキャッシュ（版番号の基準だけ引き継ぐ）。
+    pub fn emptied(&self) -> Self {
+        Self {
+            known_revisions: self.known_revisions.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// 削除の記録を当てる（`item_id` が無ければ Vault ごと）。版番号の基準も消す。
+    pub fn remove(&mut self, vault_id: &str, item_id: Option<&str>) {
+        match item_id {
+            None => {
+                self.vaults.remove(vault_id);
+                self.items.remove(vault_id);
+                self.known_revisions.remove(vault_id);
+            }
+            Some(item_id) => {
+                if let Some(items) = self.items.get_mut(vault_id) {
+                    items.remove(item_id);
+                }
+                if let Some(known) = self.known_revisions.get_mut(vault_id) {
+                    known.remove(item_id);
+                }
+            }
+        }
+    }
+
     pub fn upsert_item(&mut self, item: CachedItem) {
+        let known = self
+            .known_revisions
+            .entry(item.vault_id.clone())
+            .or_default()
+            .entry(item.id.clone())
+            .or_insert(item.revision);
+        *known = (*known).max(item.revision);
         self.items
             .entry(item.vault_id.clone())
             .or_default()

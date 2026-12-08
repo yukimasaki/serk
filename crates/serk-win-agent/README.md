@@ -167,14 +167,14 @@ send '{"v":1,"id":2,"cmd":"approve_policy"}' '{"v":1,"id":3,"cmd":"status"}'
 # 3. Vault 鍵を預け、通常の Vault はダイアログなしで暗号化・復号できる
 K=$(head -c 32 /dev/urandom | base64)
 send "{\"v\":1,\"id\":4,\"cmd\":\"store_key\",\"key_id\":\"dev-key\",\"vault_id\":\"dev\",\"material\":\"$K\",\"persist\":true}" \
-     '{"v":1,"id":5,"cmd":"encrypt","key_id":"dev-key","item_id":"db","plaintext":"aGVsbG8="}'
+     '{"v":1,"id":5,"cmd":"encrypt","key_id":"dev-key","item_id":"db","revision":1,"plaintext":"aGVsbG8="}'
 #    id 5 の envelope を ENV に入れて復号する
-send "{\"v\":1,\"id\":6,\"cmd\":\"decrypt\",\"key_id\":\"dev-key\",\"item_id\":\"db\",\"envelope\":\"$ENV\"}"
+send "{\"v\":1,\"id\":6,\"cmd\":\"decrypt\",\"key_id\":\"dev-key\",\"item_id\":\"db\",\"revision\":1,\"envelope\":\"$ENV\"}"
 # 4. 高機密の Vault は毎回ダイアログ。grant_secs を付けると、先に選択画面が出る
 send "{\"v\":1,\"id\":7,\"cmd\":\"store_key\",\"key_id\":\"prod-key\",\"vault_id\":\"prod\",\"material\":\"$K\",\"intent\":\"初期設定\"}"
-send '{"v":1,"id":8,"cmd":"encrypt","key_id":"prod-key","item_id":"db","plaintext":"aGk=","declared_caller":{"pid":1,"command":"serk write"},"intent":"deploy","grant_secs":120}' \
+send '{"v":1,"id":8,"cmd":"encrypt","key_id":"prod-key","item_id":"db","revision":1,"plaintext":"aGk=","declared_caller":{"pid":1,"command":"serk write"},"intent":"deploy","grant_secs":120}' \
      '{"v":1,"id":9,"cmd":"status"}' \
-     '{"v":1,"id":10,"cmd":"encrypt","key_id":"prod-key","item_id":"db","plaintext":"aGk="}'
+     '{"v":1,"id":10,"cmd":"encrypt","key_id":"prod-key","item_id":"db","revision":1,"plaintext":"aGk="}'
 # 5. ロックしてから解錠し直すと、persist した鍵が戻る
 send '{"v":1,"cmd":"lock"}' '{"v":1,"cmd":"unlock"}' '{"v":1,"cmd":"status"}'
 # 6. 鍵を消す。prod-key は 5 で戻らない（persist していない）ので、先に預け直す（承認ダイアログが出る）。

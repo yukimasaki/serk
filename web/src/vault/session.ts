@@ -88,13 +88,13 @@ function itemKey(vaultId: string, itemId: string): string {
 }
 
 /**
- * 手元で見た版番号より古い中身が返ってきた（サーバによる巻き戻しの疑い）。
+ * 手元で確認済みの版番号より古い中身が返ってきた（サーバによる巻き戻しの疑い）。
  *
  * 版番号はサーバの申告なので、古い暗号文を新しい版番号で返されたときは復号（AAD）で検知する。
  * 古い暗号文を古い版番号のまま返されたときは、ここで検知する。
  */
-function isRollback(prev: { server: ServerItem } | undefined, next: ServerItem): boolean {
-  return prev !== undefined && next.revision < prev.server.revision;
+function isRollback(known: number | undefined, next: ServerItem): boolean {
+  return known !== undefined && next.revision < known;
 }
 
 /** 認証まわりの API のエラーを、利用者に見せる文にする。 */
@@ -213,6 +213,13 @@ export class VaultSession {
   private readonly authDigest: string;
   private vaults = new Map<string, VaultEntry>();
   private items = new Map<string, ItemEntry>();
+  /**
+   * 受け取って受け入れたアイテムの版番号の最大値（`itemKey` ごと）。巻き戻しを比べる基準。
+   *
+   * アイテムの一覧とは別に持ち、巻き戻しとして拒否した応答では下げない。410 の全件再同期と
+   * ロックでも消さず、削除の記録を当てたときだけ消す（ADR 0006 の 2.1）。
+   */
+  private knownRevisions = new Map<string, number>();
   /** Vault Key を開けた Vault（Worker の鍵束の中身と同じになるように保つ）。 */
   private openVaults = new Set<string>();
   private cursor = 0;
@@ -494,7 +501,9 @@ export class VaultSession {
       const prev = prevItem(key, i.vault_id);
       if (prev && prev.server.version > i.version) continue;
       itemUpdates.push(i);
-      if (isRollback(prev, i)) {
+      const known =
+        deletedVaults.has(i.vault_id) || deletedItems.has(key) ? undefined : this.knownRevisions.get(key);
+      if (isRollback(known, i)) {
         rolledBack.add(i);
       } else if (
         !prev ||
@@ -510,7 +519,10 @@ export class VaultSession {
 
     return () => {
       for (const id of deletedVaults) this.removeVault(id);
-      for (const key of deletedItems) this.items.delete(key);
+      for (const key of deletedItems) {
+        this.items.delete(key);
+        this.knownRevisions.delete(key);
+      }
       for (const { v, opened, meta } of vaultUpdates) {
         if (opened) this.openVaults.add(v.id);
         else this.openVaults.delete(v.id);
@@ -526,6 +538,7 @@ export class VaultSession {
       }
       for (const i of itemUpdates) {
         const key = itemKey(i.vault_id, i.id);
+        if (!rolledBack.has(i)) this.noteRevision(key, i.revision);
         const payload = rolledBack.has(i)
           ? null
           : decrypted.has(i)
@@ -567,7 +580,7 @@ export class VaultSession {
     const key = itemKey(i.vault_id, i.id);
     const prev = this.items.get(key);
     if (prev && prev.server.version > i.version) return () => undefined;
-    const rolledBack = isRollback(prev, i);
+    const rolledBack = isRollback(this.knownRevisions.get(key), i);
     const needs =
       !rolledBack &&
       (!prev ||
@@ -579,7 +592,10 @@ export class VaultSession {
       // 復号を待つあいだに同期が新しい版を当てていたら戻さない。
       const current = this.items.get(key);
       if (current && current.server.version > i.version) return;
-      const payload = rolledBack
+      // 復号を待つあいだに基準が上がっていたら、それと比べ直す。
+      const rejected = rolledBack || isRollback(this.knownRevisions.get(key), i);
+      if (!rejected) this.noteRevision(key, i.revision);
+      const payload = rejected
         ? null
         : decrypted
           ? (decrypted.get(i) ?? null)
@@ -595,6 +611,14 @@ export class VaultSession {
     for (const [key, item] of this.items) {
       if (item.vaultId === vaultId) this.items.delete(key);
     }
+    for (const key of this.knownRevisions.keys()) {
+      if (key.startsWith(`${vaultId}/`)) this.knownRevisions.delete(key);
+    }
+  }
+
+  /** 受け入れたアイテムの版番号で、巻き戻しの基準を上げる（下げない）。 */
+  private noteRevision(key: string, revision: number): void {
+    this.knownRevisions.set(key, Math.max(this.knownRevisions.get(key) ?? 0, revision));
   }
 
   private entry(i: ServerItem, payload: ItemPayload | null): ItemEntry {
@@ -861,7 +885,10 @@ export class VaultSession {
     } catch (err) {
       return this.conflict(err);
     }
-    await this.exclusive(this.epoch, async () => () => this.items.delete(itemKey(vaultId, itemId)));
+    await this.exclusive(this.epoch, async () => () => {
+      this.items.delete(itemKey(vaultId, itemId));
+      this.knownRevisions.delete(itemKey(vaultId, itemId));
+    });
     await this.syncAfterChange();
   }
 

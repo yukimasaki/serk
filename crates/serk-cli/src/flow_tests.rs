@@ -503,3 +503,40 @@ fn rolled_back_items_are_refused() {
         2
     );
 }
+
+/// #14（Codex レビュー P1）：サーバの DB を更新前のバックアップに戻して 410 になっても、
+/// 全件再同期で確認済みの版番号より古い版を受け取らない。
+#[test]
+fn full_resync_after_410_still_refuses_rolled_back_items() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "db");
+    let v1 = f.server_state().item(&vid, &iid).unwrap().clone();
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let opts = EditOptions {
+        title: Some("db2".into()),
+        ..no_edit()
+    };
+    items::item_edit(&ctx, Some(&vid), &iid, &opts).unwrap();
+    let latest = f.server_state();
+    assert_eq!(latest.item(&vid, &iid).unwrap().revision, 2);
+
+    // 版番号 1 のころのバックアップに戻したことにする：中身と版番号を戻し、同期カウンタを
+    // 手元のカーソルより小さくする（サーバは 410 を返す）。
+    f.server.exec(
+        "UPDATE items SET encrypted_payload = ?, revision = 1, version = 1 WHERE id = ?",
+        &[&v1.encrypted_payload, &iid],
+    );
+    f.server.exec("UPDATE vaults SET sync_cursor = 1", &[]);
+    f.server.exec("UPDATE users SET sync_seq = 1", &[]);
+    let err = session::sync_now(&f.home, &f.account).unwrap_err();
+    assert!(format!("{err:#}").contains("巻き戻し"), "{err:#}");
+    // キャッシュは前の同期の状態（版番号 2）のまま。
+    let cache = f.home.load_cache().unwrap();
+    assert_eq!(cache.item(&vid, &iid).unwrap().revision, 2);
+    assert_eq!(cache.known_revision(&vid, &iid), Some(2));
+}

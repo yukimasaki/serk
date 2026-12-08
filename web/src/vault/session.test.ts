@@ -160,6 +160,58 @@ describe("VaultSession", () => {
     expect(session.item(vaultId, itemId)!.payload).toBeNull();
   });
 
+  it("巻き戻しを一度拒否したあとも基準を下げず、次の同期と変更の API の応答でも拒否する", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("v1"));
+    const key = `${vaultId}/${itemId}`;
+    const v1 = { ...server.items.get(key)! };
+    await session.updateItem(vaultId, itemId, payload("v2"));
+
+    const stored = server.items.get(key)!;
+    stored.encrypted_payload = v1.encrypted_payload;
+    stored.revision = 1;
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+
+    // 同じ版番号 1 をもう一度返されても、確認済みの版番号 2 と比べて拒否する。
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(1);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+
+    // 変更の API（ゴミ箱へ移す）の応答に入った版番号 1 も拒否する（そのあとの同期は失敗させ、
+    // 応答だけを当てた状態を見る）。
+    server.failNext((_m, p) => p.endsWith("/sync"), "network");
+    await session.trashItem(vaultId, itemId);
+    expect(session.item(vaultId, itemId)!.server.deleted_at).not.toBeNull();
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
+  it("410 の全件再同期でも、確認済みの版番号より古い版を受け入れない", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("v1"));
+    const key = `${vaultId}/${itemId}`;
+    const v1 = { ...server.items.get(key)! };
+    await session.updateItem(vaultId, itemId, payload("v2"));
+
+    const fullSyncs = () => server.requests.filter((r) => r.path === "/api/v1/sync?since=0").length;
+    const before = fullSyncs();
+    // サーバの DB を版番号 1 のころのバックアップに戻したことにする（カーソルが先に行き 410 になる）。
+    server.seq = 0;
+    for (const v of server.vaults.values()) Object.assign(v, { generation: 0, sync_cursor: 0 });
+    const stored = server.items.get(key)!;
+    Object.assign(stored, { encrypted_payload: v1.encrypted_payload, revision: 1, version: 0 });
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    // 410 のあと、カーソル 0 から取り直した。
+    expect(fullSyncs()).toBe(before + 1);
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(1);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
   it("ほかの端末で変更されていたら 409 を受けて最新を取り直し、ConflictError にする", async () => {
     const { session } = await signUp();
     const vaultId = await session.createVault("v");

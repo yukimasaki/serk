@@ -389,10 +389,16 @@ fn finish_login(
         agent: agent.as_ref().map(|(cfg, _)| cfg.clone()),
         logged_out: false,
     };
+    // 前のキャッシュは使わない（同じアカウントでも取り直す）。ただし同じアカウントなら、
+    // 確認済みの版番号（巻き戻しを比べる基準）は引き継ぐ（ADR 0006 の 2.1）。
+    let same_account = matches!(ctx.home.load_account(), Ok(Some(old)) if old.tag == account.tag);
+    let fresh = match ctx.home.load_cache() {
+        Ok(old) if same_account => old.emptied(),
+        _ => Cache::default(),
+    };
     ctx.home.save_account(&account)?;
     ctx.home.save_session(&session)?;
-    // 前のアカウントのキャッシュは使わない（同じアカウントでも取り直す）。
-    ctx.home.save_cache(&Cache::default())?;
+    ctx.home.save_cache(&fresh)?;
     let (cache, outcome) = sync_now(&ctx.home, &account)?;
     let master = derived.master_key;
     verify_master(&master, &cache)?;
