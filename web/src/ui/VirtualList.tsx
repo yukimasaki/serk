@@ -1,0 +1,67 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+
+/**
+ * 行の高さが一定の一覧を、見えている範囲（と前後の数行）だけ描く。数千件でも DOM の行は数十に収まる。
+ */
+export function VirtualList<T>({
+  items,
+  rowHeight,
+  getKey,
+  renderRow,
+  label,
+  overscan = 8,
+}: {
+  items: readonly T[];
+  rowHeight: number;
+  getKey: (item: T) => string;
+  renderRow: (item: T) => ReactNode;
+  label: string;
+  overscan?: number;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [height, setHeight] = useState(0);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => setHeight(el.clientHeight);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // 件数が減ってスクロール位置が末尾を越えたら、ブラウザが戻す位置に合わせる。
+  const total = items.length * rowHeight;
+  const top = Math.min(scrollTop, Math.max(0, total - height));
+  // 高さを測れない環境（テストの jsdom など）では、画面の高さぶんを描く。
+  const viewport = height > 0 ? height : globalThis.innerHeight || 800;
+  const first = Math.max(0, Math.floor(top / rowHeight) - overscan);
+  const last = Math.min(items.length, Math.ceil((top + viewport) / rowHeight) + overscan);
+
+  return (
+    <div
+      ref={ref}
+      role="list"
+      className="item-list"
+      aria-label={label}
+      onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+    >
+      <div aria-hidden="true" className="virtual-spacer" style={{ height: total }} />
+      {items.slice(first, last).map((item, i) => (
+        <div
+          key={getKey(item)}
+          role="listitem"
+          className="virtual-row"
+          style={{ transform: `translateY(${(first + i) * rowHeight}px)`, height: rowHeight }}
+          aria-setsize={items.length}
+          aria-posinset={first + i + 1}
+        >
+          {renderRow(item)}
+        </div>
+      ))}
+    </div>
+  );
+}

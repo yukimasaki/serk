@@ -301,4 +301,100 @@ describe("VaultSession", () => {
     await session.sync();
     expect(session.item(vaultId, itemId)).toBeUndefined();
   });
+  it("Vault の名前を変えると、メタデータを暗号化し直して If-Match つきで送り、ほかの端末にも届く", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("開発");
+    const before = server.vaults.get(vaultId)!.version;
+
+    await session.renameVault(vaultId, "本番");
+    const patch = server.requests.find((r) => r.method === "PATCH")!;
+    expect(patch.headers["If-Match"]).toBe(`"${before}"`);
+    expect(JSON.stringify(patch.body)).not.toContain("本番");
+    expect(session.getSnapshot().vaults.map((v) => v.meta?.name)).toEqual(["本番"]);
+
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    expect(other.getSnapshot().vaults.map((v) => v.meta?.name)).toEqual(["本番"]);
+  });
+
+  it("名前の変更を始めたあとにほかの端末で Vault が変わっていたら、送らずに ConflictError にする", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("開発");
+    const base = session.getSnapshot().vaults[0]!.server.version;
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    await other.renameVault(vaultId, "ほかの端末");
+    await session.sync();
+
+    await expect(session.renameVault(vaultId, "本番", base)).rejects.toBeInstanceOf(ConflictError);
+    expect(server.requests.filter((r) => r.method === "PATCH")).toHaveLength(1);
+    expect(session.getSnapshot().vaults[0]!.meta?.name).toBe("ほかの端末");
+  });
+
+  it("名前の変更が 409 になったら、最新の内容を取り直して ConflictError にする", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("開発");
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    await other.renameVault(vaultId, "ほかの端末");
+
+    await expect(session.renameVault(vaultId, "本番")).rejects.toBeInstanceOf(ConflictError);
+    expect(session.getSnapshot().vaults[0]!.meta?.name).toBe("ほかの端末");
+  });
+
+  it("Vault を削除すると、中のアイテムと Vault Key も手元から消え、ほかの端末にも削除が届く", async () => {
+    const { session, secretKey } = await signUp();
+    const keep = await session.createVault("残す");
+    const vaultId = await session.createVault("消す");
+    await session.createItem(vaultId, payload("a"));
+    const trashed = await session.createItem(vaultId, payload("b"));
+    await session.trashItem(vaultId, trashed);
+    await session.createItem(keep, payload("c"));
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    const vault = server.vaults.get(vaultId)!;
+
+    await session.deleteVault(vaultId);
+    const del = server.requests.find((r) => r.method === "DELETE" && !r.path.includes("/items"))!;
+    expect(del.path).toBe(`/api/v1/vaults/${vaultId}?sync_cursor=${vault.sync_cursor}`);
+    expect(del.headers["If-Match"]).toBe(`"${vault.version}"`);
+    expect(session.getSnapshot().vaults.map((v) => v.meta?.name)).toEqual(["残す"]);
+    expect(session.getSnapshot().items.map((i) => i.payload?.title)).toEqual(["c"]);
+    expect(server.vaults.has(vaultId)).toBe(false);
+
+    await other.sync();
+    expect(other.getSnapshot().vaults.map((v) => v.meta?.name)).toEqual(["残す"]);
+    expect(other.getSnapshot().items.map((i) => i.payload?.title)).toEqual(["c"]);
+  });
+
+  it("まだ同期していないアイテムがほかの端末で足されていたら、Vault を消さずに取り直して ConflictError にする", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("v");
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    await other.createItem(vaultId, payload("ほかの端末で足した"));
+
+    await expect(session.deleteVault(vaultId)).rejects.toBeInstanceOf(ConflictError);
+    expect(server.vaults.has(vaultId)).toBe(true);
+    expect(session.getSnapshot().items.map((i) => i.payload?.title)).toEqual(["ほかの端末で足した"]);
+
+    // 取り直したあとなら消せる。
+    await session.deleteVault(vaultId);
+    expect(server.vaults.has(vaultId)).toBe(false);
+  });
+
+  it("ほかの端末ですでに消されていた Vault の削除は、同期で削除を取り込んで終える", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    server.removeVault(vaultId);
+
+    await session.deleteVault(vaultId);
+    expect(session.getSnapshot().vaults).toEqual([]);
+  });
+  it("Vault の削除に成功したら、後続の同期が失敗しても手元から消す", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    await session.createItem(vaultId, payload("a"));
+    server.failNext((m, p) => m === "GET" && p.endsWith("/sync"), "network");
+
+    await session.deleteVault(vaultId);
+    expect(session.getSnapshot().vaults).toEqual([]);
+    expect(session.getSnapshot().items).toEqual([]);
+    expect(session.getSnapshot().syncFailed).toBe(true);
+  });
 });

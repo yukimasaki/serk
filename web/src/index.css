@@ -340,6 +340,43 @@ button.link {
   min-height: 0;
 }
 
+.vault-header {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.8rem 0.8rem 0;
+}
+
+.vault-header input {
+  flex: 1;
+  min-width: 0;
+}
+
+.vault-name {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 1rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings {
+  display: grid;
+  gap: 1rem;
+  max-width: 44rem;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-bottom: 0.8rem;
+  border-bottom: 1px solid var(--border);
+}
+
 .list-toolbar {
   display: flex;
   gap: 0.5rem;
@@ -348,7 +385,26 @@ button.link {
 }
 
 .item-list {
+  position: relative;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+}
+
+.virtual-spacer {
+  width: 1px;
+}
+
+.virtual-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
+.virtual-row .item-row {
+  height: 100%;
+  align-content: center;
 }
 
 .item-row {
@@ -360,6 +416,11 @@ button.link {
   border-radius: 0;
   background: none;
   padding: 0.6rem 0.9rem;
+}
+
+.item-title,
+.item-sub {
+  white-space: nowrap;
 }
 
 .item-title {

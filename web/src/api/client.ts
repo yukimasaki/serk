@@ -250,6 +250,19 @@ export class ApiClient {
     return this.request("POST", "/vaults", { body });
   }
 
+  /** Vault のメタデータを書き換える（`If-Match` は Vault の `version`）。 */
+  updateVault(vaultId: string, version: number, body: { encrypted_metadata: string }): Promise<ServerVault> {
+    return this.request("PATCH", `/vaults/${enc(vaultId)}`, { body, ifMatch: version });
+  }
+
+  /**
+   * Vault を中のアイテムと履歴ごと消す。`version`（`If-Match`）と `syncCursor` は、利用者が削除を
+   * 決めたときに見ていた値。どちらかが進んでいれば 409 になる。
+   */
+  deleteVault(vaultId: string, version: number, syncCursor: number): Promise<void> {
+    return this.request("DELETE", `/vaults/${enc(vaultId)}?sync_cursor=${syncCursor}`, { ifMatch: version });
+  }
+
   createItem(
     vaultId: string,
     body: { id: string; encrypted_payload: string; vault_generation: number },

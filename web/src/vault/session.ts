@@ -65,6 +65,8 @@ export class ConflictError extends UserError {
 
 const SALT_BYTES = 16;
 
+const COLLATOR = new Intl.Collator("ja");
+
 const CONFLICT_MESSAGE = "ほかの端末で変更されたため、最新の内容を読み込みました。";
 
 function itemKey(vaultId: string, itemId: string): string {
@@ -231,15 +233,13 @@ export class VaultSession {
   getSnapshot = (): Snapshot => this.snapshot;
 
   private emit(): void {
-    const byTitle = (a: ItemEntry, b: ItemEntry) =>
-      (a.payload?.title ?? "").localeCompare(b.payload?.title ?? "", "ja");
+    // `localeCompare(…, "ja")` は呼ぶたびに照合の表を作るので、数千件を並べると遅い。1 つを使い回す。
+    const compare = COLLATOR.compare;
     this.snapshot = {
       locked: this.keyring === null,
       syncFailed: this.syncFailed,
-      vaults: [...this.vaults.values()].sort((a, b) =>
-        (a.meta?.name ?? a.id).localeCompare(b.meta?.name ?? b.id, "ja"),
-      ),
-      items: [...this.items.values()].sort(byTitle),
+      vaults: [...this.vaults.values()].sort((a, b) => compare(a.meta?.name ?? a.id, b.meta?.name ?? b.id)),
+      items: [...this.items.values()].sort((a, b) => compare(a.payload?.title ?? "", b.payload?.title ?? "")),
     };
     for (const l of this.listeners) l();
   }
@@ -371,14 +371,10 @@ export class VaultSession {
   }
 
   private applyPage(page: SyncPage): void {
-    const keyring = this.requireKeyring();
+    this.requireKeyring();
     for (const d of page.deleted) {
       if (d.item_id === null) {
-        this.vaults.delete(d.vault_id);
-        keyring.forget_vault(d.vault_id);
-        for (const [key, item] of this.items) {
-          if (item.vaultId === d.vault_id) this.items.delete(key);
-        }
+        this.removeVault(d.vault_id);
       } else {
         this.items.delete(itemKey(d.vault_id, d.item_id));
       }
@@ -529,6 +525,72 @@ export class VaultSession {
     });
     await this.syncAfterChange();
     return id;
+  }
+
+  /**
+   * Vault の名前を変える。説明などほかのメタデータは変えない。
+   * `baseVersion` は利用者が名前の変更を始めた時点の Vault の `version`。
+   */
+  async renameVault(vaultId: string, name: string, baseVersion?: number): Promise<void> {
+    const vault = this.vaults.get(vaultId);
+    if (!vault) throw new UserError("Vault が見つかりません。");
+    if (!vault.meta) throw new UserError("この Vault は復号できません。");
+    const version = vault.server.version;
+    if (baseVersion !== undefined && baseVersion !== version) {
+      throw new ConflictError(CONFLICT_MESSAGE);
+    }
+    const metaBytes = jsonBytes({ ...vault.meta, name } satisfies VaultMetadata);
+    let encryptedMetadata: string;
+    try {
+      encryptedMetadata = this.requireKeyring().encrypt_vault_metadata(vaultId, metaBytes);
+    } finally {
+      metaBytes.fill(0);
+    }
+    let updated: ServerVault;
+    try {
+      updated = await this.api.updateVault(vaultId, version, { encrypted_metadata: encryptedMetadata });
+    } catch (err) {
+      return this.conflict(err);
+    }
+    this.applyResult(() => {
+      // 同期がすでにこの Vault の削除を当てていたら、名前の変更の結果で戻さない。
+      if (!this.vaults.has(updated.id)) return;
+      this.upsertVault(updated);
+    });
+    await this.syncAfterChange();
+  }
+
+  /**
+   * Vault を中のアイテムと履歴ごと消す。
+   *
+   * サーバは、利用者が見ていた Vault の `version` と `sync_cursor` を照合する。ほかの端末で
+   * Vault か中のアイテムが変わっていれば 409 になり、最新の内容を取り直して `ConflictError` にする
+   * （利用者がまだ見ていないアイテムを消さない）。
+   */
+  async deleteVault(vaultId: string): Promise<void> {
+    const vault = this.vaults.get(vaultId);
+    if (!vault) throw new UserError("Vault が見つかりません。");
+    try {
+      await this.api.deleteVault(vaultId, vault.server.version, vault.server.sync_cursor);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        // ほかの端末ですでに消されていた。同期で削除を取り込む。
+        await this.syncAfterChange();
+        return;
+      }
+      return this.conflict(err);
+    }
+    this.applyResult(() => this.removeVault(vaultId));
+    await this.syncAfterChange();
+  }
+
+  /** 手元から Vault と中のアイテムを外し、Vault Key を捨てる。 */
+  private removeVault(vaultId: string): void {
+    this.vaults.delete(vaultId);
+    this.keyring?.forget_vault(vaultId);
+    for (const [key, item] of this.items) {
+      if (item.vaultId === vaultId) this.items.delete(key);
+    }
   }
 
   async createItem(vaultId: string, payload: ItemPayload): Promise<string> {
