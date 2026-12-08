@@ -12,31 +12,75 @@ pub const DEFAULT_DATABASE_URL: &str = "sqlite://serk.db?mode=rwc";
 /// アイテムごとに保持する履歴の既定の世代数（ADR 0008）。
 pub const DEFAULT_ITEM_REVISION_LIMIT: u32 = 20;
 
+/// ゴミ箱の既定の保持期間（ADR 0008）。
+pub const DEFAULT_TRASH_RETENTION_DAYS: u64 = 30;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
     pub database_url: String,
+    /// TLS 終端プロキシの背後に置いているか（`SERK_BEHIND_TLS_PROXY`）。
+    pub behind_tls_proxy: bool,
     pub settings: Settings,
 }
 
 impl Config {
-    /// `SERK_BIND`・`SERK_DATABASE_URL`・`SERK_ITEM_REVISION_LIMIT` から読む。未設定なら既定値。
+    /// 環境変数から読む。未設定なら既定値。
+    ///
+    /// - `SERK_BIND`・`SERK_DATABASE_URL`
+    /// - `SERK_BEHIND_TLS_PROXY`：`1` / `true` なら、ループバック以外での待ち受けを許す
+    /// - `SERK_ITEM_REVISION_LIMIT`：アイテムごとの履歴の世代数（既定 20）
+    /// - `SERK_TRASH_RETENTION_DAYS`：ゴミ箱の保持日数（既定 30、`0` で自動削除しない）
+    /// - `SERK_MAX_CONCURRENT_KDF`：登録・ログインの鍵検証を同時に計算する数（既定 4）
     pub fn from_env() -> anyhow::Result<Self> {
-        let bind = std::env::var("SERK_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned());
-        let bind = bind
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// 値の取り出し方を渡して読む（テスト用）。
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let bind = get("SERK_BIND").unwrap_or_else(|| DEFAULT_BIND.to_owned());
+        let bind: SocketAddr = bind
             .parse()
             .with_context(|| format!("SERK_BIND の値が不正です: {bind}"))?;
         let database_url =
-            std::env::var("SERK_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_owned());
+            get("SERK_DATABASE_URL").unwrap_or_else(|| DEFAULT_DATABASE_URL.to_owned());
+        let behind_tls_proxy = get("SERK_BEHIND_TLS_PROXY").is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        });
+
+        // 登録・ログイン・トークン更新は Auth Key とトークンを本文で受け取る。平文の HTTP で
+        // 外へ公開しないよう、ループバック以外で待ち受けるのは TLS 終端プロキシの背後に限る。
+        if !bind.ip().is_loopback() && !behind_tls_proxy {
+            anyhow::bail!(
+                "SERK_BIND（{bind}）がループバック以外です。serk-server は TLS を終端しないので、\
+                 TLS 終端プロキシの背後に置き、SERK_BEHIND_TLS_PROXY=1 を設定してください"
+            );
+        }
+
         let mut settings = Settings::default();
-        if let Ok(limit) = std::env::var("SERK_ITEM_REVISION_LIMIT") {
+        if let Some(limit) = get("SERK_ITEM_REVISION_LIMIT") {
             settings.item_revision_limit = limit
                 .parse()
                 .with_context(|| format!("SERK_ITEM_REVISION_LIMIT の値が不正です: {limit}"))?;
         }
+        if let Some(days) = get("SERK_TRASH_RETENTION_DAYS") {
+            let days: u64 = days
+                .parse()
+                .with_context(|| format!("SERK_TRASH_RETENTION_DAYS の値が不正です: {days}"))?;
+            settings.trash_retention =
+                (days > 0).then(|| Duration::from_secs(days.saturating_mul(24 * 60 * 60)));
+        }
+        if let Some(n) = get("SERK_MAX_CONCURRENT_KDF") {
+            settings.max_concurrent_kdf = n
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)
+                .with_context(|| format!("SERK_MAX_CONCURRENT_KDF の値が不正です: {n}"))?;
+        }
         Ok(Self {
             bind,
             database_url,
+            behind_tls_proxy,
             settings,
         })
     }
@@ -64,6 +108,12 @@ pub struct Settings {
     /// 連続でログインに失敗してよい回数。超えたら `login_lockout` のあいだ 429 を返す。
     pub login_max_failures: u32,
     pub login_lockout: Duration,
+    /// 登録・ログインで Argon2id を同時に計算する数の上限。超えたら計算の前に 503 を返す。
+    pub max_concurrent_kdf: usize,
+    /// ゴミ箱のアイテムを自動で完全削除するまでの期間。`None` なら自動では消さない。
+    pub trash_retention: Option<Duration>,
+    /// ゴミ箱の掃除などの定期処理の間隔。
+    pub maintenance_interval: Duration,
 }
 
 impl Default for Settings {
@@ -86,6 +136,11 @@ impl Default for Settings {
             refresh_token_ttl: Duration::from_secs(30 * 24 * 60 * 60),
             login_max_failures: 5,
             login_lockout: Duration::from_secs(60),
+            max_concurrent_kdf: 4,
+            trash_retention: Some(Duration::from_secs(
+                DEFAULT_TRASH_RETENTION_DAYS * 24 * 60 * 60,
+            )),
+            maintenance_interval: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -101,5 +156,53 @@ impl Settings {
             },
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn loopback_bind_is_allowed_by_default() {
+        let config = Config::from_lookup(lookup(&[])).unwrap_or_else(|e| panic!("{e}"));
+        assert!(config.bind.ip().is_loopback());
+        assert_eq!(config.settings.item_revision_limit, 20);
+        assert!(config.settings.trash_retention.is_some());
+        let config = Config::from_lookup(lookup(&[("SERK_BIND", "[::1]:9000")]));
+        assert!(config.is_ok());
+    }
+
+    #[test]
+    fn public_bind_requires_tls_proxy() {
+        let err = Config::from_lookup(lookup(&[("SERK_BIND", "0.0.0.0:8080")]));
+        assert!(err.is_err());
+        let ok = Config::from_lookup(lookup(&[
+            ("SERK_BIND", "0.0.0.0:8080"),
+            ("SERK_BEHIND_TLS_PROXY", "1"),
+        ]));
+        assert!(ok.is_ok_and(|c| c.behind_tls_proxy));
+    }
+
+    #[test]
+    fn reads_tunables() {
+        let config = Config::from_lookup(lookup(&[
+            ("SERK_ITEM_REVISION_LIMIT", "5"),
+            ("SERK_TRASH_RETENTION_DAYS", "0"),
+            ("SERK_MAX_CONCURRENT_KDF", "2"),
+        ]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.settings.item_revision_limit, 5);
+        assert_eq!(config.settings.trash_retention, None);
+        assert_eq!(config.settings.max_concurrent_kdf, 2);
+        assert!(Config::from_lookup(lookup(&[("SERK_MAX_CONCURRENT_KDF", "0")])).is_err());
     }
 }

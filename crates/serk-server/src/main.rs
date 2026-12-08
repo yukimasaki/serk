@@ -25,6 +25,16 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState::new(pool, config.settings)
         .await
         .context("サーバの初期化に失敗しました")?;
+    let maintenance = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(maintenance.settings.maintenance_interval);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = serk_server::run_maintenance(&maintenance).await {
+                tracing::warn!(error = %err, "定期処理に失敗しました");
+            }
+        }
+    });
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await

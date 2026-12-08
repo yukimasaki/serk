@@ -2,6 +2,10 @@
 --
 -- サーバは暗号文と同期メタデータだけを持つ。平文・Master Key・Auth Key の生値は保存しない。
 -- 時刻はすべて UNIX エポックからのミリ秒（INTEGER）。
+--
+-- Vault とアイテムの `version`（ETag）には、変更したときのユーザー単位の同期カウンタ
+-- （`users.sync_seq`）の値を入れる。カウンタは減らないので、同じ ID で作り直しても
+-- 以前の ETag と重ならない。
 
 -- サーバ固有の設定（存在しないアカウント向けのダミー KDF ソルトを作る秘密など）。
 CREATE TABLE server_settings (
@@ -36,14 +40,21 @@ CREATE TABLE sessions (
     access_token_hash       BLOB NOT NULL UNIQUE,
     access_expires_at       INTEGER NOT NULL,
     refresh_token_hash      BLOB NOT NULL UNIQUE,
-    -- ローテーション済みのリフレッシュトークン。再提示されたら盗用とみなしてセッションを失効させる
-    prev_refresh_token_hash BLOB UNIQUE,
     refresh_expires_at      INTEGER NOT NULL,
     created_at              INTEGER NOT NULL,
     last_used_at            INTEGER NOT NULL,
     revoked_at              INTEGER
 );
 CREATE INDEX sessions_user_id ON sessions (user_id);
+
+-- ローテーション済みのリフレッシュトークン。有効期限までのあいだに再提示されたら、
+-- 盗用とみなしてセッションを失効させる。
+CREATE TABLE used_refresh_tokens (
+    token_hash BLOB PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX used_refresh_tokens_expires ON used_refresh_tokens (expires_at);
 
 -- Vault の ID はクライアントが決める（AAD に含めるため）。ユーザーごとに一意。
 CREATE TABLE vaults (
@@ -52,32 +63,33 @@ CREATE TABLE vaults (
     id                 TEXT NOT NULL,
     encrypted_metadata TEXT NOT NULL,
     wrapped_key        TEXT NOT NULL,
+    -- Vault 自身（メタデータ・ラップ済み鍵）の最終変更の sync_seq
     version            INTEGER NOT NULL,
-    -- Vault 自身の最終変更の sync_seq
-    change_seq         INTEGER NOT NULL,
-    -- Vault とその中のアイテムの最終変更の sync_seq
+    -- Vault とその中のアイテムの最終変更の sync_seq（Vault の削除はこの値で照合する）
     sync_cursor        INTEGER NOT NULL,
     created_at         INTEGER NOT NULL,
     updated_at         INTEGER NOT NULL,
     UNIQUE (user_id, id)
 );
-CREATE INDEX vaults_user_change ON vaults (user_id, change_seq);
+CREATE INDEX vaults_user_cursor ON vaults (user_id, sync_cursor);
 
 CREATE TABLE items (
     pk                INTEGER PRIMARY KEY,
     vault_pk          INTEGER NOT NULL REFERENCES vaults (pk) ON DELETE CASCADE,
     id                TEXT NOT NULL,
     encrypted_payload TEXT NOT NULL,
+    -- 最終変更の sync_seq
     version           INTEGER NOT NULL,
-    change_seq        INTEGER NOT NULL,
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL,
     deleted_at        INTEGER,
     UNIQUE (vault_pk, id)
 );
-CREATE INDEX items_vault_change ON items (vault_pk, change_seq);
+CREATE INDEX items_vault_version ON items (vault_pk, version);
+CREATE INDEX items_deleted_at ON items (deleted_at) WHERE deleted_at IS NOT NULL;
 
--- 更新前の暗号文のスナップショット（ADR 0008）。revision_number は更新前の version。
+-- 更新前の中身のスナップショット（ADR 0008）。revision_number は更新前の version。
+-- 暗号文はクライアントが record_kind = history と revision_number を AAD に含めて作る。
 CREATE TABLE item_revisions (
     pk                INTEGER PRIMARY KEY,
     item_pk           INTEGER NOT NULL REFERENCES items (pk) ON DELETE CASCADE,

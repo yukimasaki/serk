@@ -1,8 +1,12 @@
 //! アイテムの API（ADR 0008 / 0009）。
 //!
+//! - `version`（`ETag`）は最終変更の同期カウンタ。同じ ID で作り直しても以前の値と重ならない
 //! - 更新・削除・復元は `If-Match`（期待する `version`）が必須。違えば 409
-//! - 更新のたびに更新前の暗号文を `item_revisions` に残し、設定した世代数を超えた古いものを消す
-//! - `DELETE` は既定でソフトデリート（`deleted_at` を付ける）。`?purge=true` で完全削除
+//! - 更新のときは、クライアントが更新前の中身を履歴用（`record_kind = history` と
+//!   `revision_number = If-Match の版`）に暗号化し直して一緒に送る。サーバはそれを
+//!   `item_revisions` に残し、設定した世代数を超えた古いものを消す
+//! - `DELETE` は既定でソフトデリート（`deleted_at` を付ける）。`?purge=true` で完全削除。
+//!   ゴミ箱に入れて保持期限を過ぎたものは [`purge_expired_trash`] が完全削除する
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -136,9 +140,8 @@ pub async fn create(
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     let now = now_ms();
     let inserted = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO items (vault_pk, id, encrypted_payload, version, change_seq, created_at,
-                            updated_at)
-         VALUES (?, ?, ?, 1, ?, ?, ?) RETURNING pk",
+        "INSERT INTO items (vault_pk, id, encrypted_payload, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING pk",
     )
     .bind(vpk)
     .bind(&req.id)
@@ -176,6 +179,9 @@ pub async fn get_one(
 #[derive(Deserialize)]
 pub struct UpdateItem {
     pub encrypted_payload: String,
+    /// 更新前の中身を `serk_core::encrypt_item_revision`（版番号は `If-Match` の値）で
+    /// 暗号化したもの。
+    pub encrypted_revision: String,
 }
 
 pub async fn update(
@@ -187,6 +193,7 @@ pub async fn update(
 ) -> ApiResult<Response> {
     let expected = if_match(&headers)?;
     validate_envelope(&req.encrypted_payload)?;
+    validate_envelope(&req.encrypted_revision)?;
 
     let mut tx = db::begin_write(&state.pool).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
@@ -197,13 +204,15 @@ pub async fn update(
     }
     let now = now_ms();
 
-    // 更新前の暗号文を履歴に残す（revision_number は更新前の version）。
+    // 更新前の中身を履歴に残す（revision_number は更新前の version）。
     sqlx::query(
         "INSERT INTO item_revisions (item_pk, revision_number, encrypted_payload, created_at)
-         SELECT pk, version, encrypted_payload, ? FROM items WHERE pk = ?",
+         VALUES (?, ?, ?, ?)",
     )
-    .bind(now)
     .bind(st.pk)
+    .bind(st.version)
+    .bind(&req.encrypted_revision)
+    .bind(now)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -218,17 +227,13 @@ pub async fn update(
     .await?;
 
     let seq = touch(&mut tx, user.user_id, vpk).await?;
-    sqlx::query(
-        "UPDATE items SET encrypted_payload = ?, version = version + 1, change_seq = ?,
-                          updated_at = ?
-         WHERE pk = ?",
-    )
-    .bind(&req.encrypted_payload)
-    .bind(seq)
-    .bind(now)
-    .bind(st.pk)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE items SET encrypted_payload = ?, version = ?, updated_at = ? WHERE pk = ?")
+        .bind(&req.encrypted_payload)
+        .bind(seq)
+        .bind(now)
+        .bind(st.pk)
+        .execute(&mut *tx)
+        .await?;
     let item = fetch_item(&mut tx, st.pk).await?;
     tx.commit().await?;
     Ok(with_etag(item.version, StatusCode::OK, item))
@@ -257,21 +262,7 @@ pub async fn delete(
     let now = now_ms();
 
     if q.purge {
-        sqlx::query("DELETE FROM items WHERE pk = ?")
-            .bind(st.pk)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "INSERT INTO tombstones (user_id, vault_id, item_id, change_seq, deleted_at)
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(user.user_id)
-        .bind(&vault_id)
-        .bind(&item_id)
-        .bind(seq)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        purge_item(&mut tx, user.user_id, &vault_id, &item_id, st.pk, seq).await?;
         tx.commit().await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
@@ -279,16 +270,13 @@ pub async fn delete(
     if st.deleted_at.is_some() {
         return Err(ApiError::Conflict("item_deleted"));
     }
-    sqlx::query(
-        "UPDATE items SET deleted_at = ?, version = version + 1, change_seq = ?, updated_at = ?
-         WHERE pk = ?",
-    )
-    .bind(now)
-    .bind(seq)
-    .bind(now)
-    .bind(st.pk)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE items SET deleted_at = ?, version = ?, updated_at = ? WHERE pk = ?")
+        .bind(now)
+        .bind(seq)
+        .bind(now)
+        .bind(st.pk)
+        .execute(&mut *tx)
+        .await?;
     let item = fetch_item(&mut tx, st.pk).await?;
     tx.commit().await?;
     Ok(with_etag(item.version, StatusCode::OK, item))
@@ -310,18 +298,85 @@ pub async fn restore(
         return Err(ApiError::Conflict("item_not_deleted"));
     }
     let seq = touch(&mut tx, user.user_id, vpk).await?;
-    sqlx::query(
-        "UPDATE items SET deleted_at = NULL, version = version + 1, change_seq = ?, updated_at = ?
-         WHERE pk = ?",
-    )
-    .bind(seq)
-    .bind(now_ms())
-    .bind(st.pk)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE items SET deleted_at = NULL, version = ?, updated_at = ? WHERE pk = ?")
+        .bind(seq)
+        .bind(now_ms())
+        .bind(st.pk)
+        .execute(&mut *tx)
+        .await?;
     let item = fetch_item(&mut tx, st.pk).await?;
     tx.commit().await?;
     Ok(with_etag(item.version, StatusCode::OK, item))
+}
+
+/// アイテムを履歴ごと削除し、差分同期用の削除記録を残す。
+async fn purge_item(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    vault_id: &str,
+    item_id: &str,
+    item_pk: i64,
+    seq: i64,
+) -> ApiResult<()> {
+    sqlx::query("DELETE FROM items WHERE pk = ?")
+        .bind(item_pk)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO tombstones (user_id, vault_id, item_id, change_seq, deleted_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(vault_id)
+    .bind(item_id)
+    .bind(seq)
+    .bind(now_ms())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct ExpiredItem {
+    pk: i64,
+    id: String,
+    vault_pk: i64,
+    vault_id: String,
+    user_id: i64,
+}
+
+/// ゴミ箱に入れてから `retention` を過ぎたアイテムを完全削除する（ADR 0008）。
+///
+/// 明示的な完全削除と同じく、差分同期用の削除記録を残す。消した件数を返す。
+pub async fn purge_expired_trash(
+    pool: &sqlx::SqlitePool,
+    retention: std::time::Duration,
+) -> ApiResult<u64> {
+    let cutoff = now_ms().saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
+    let mut tx = db::begin_write(pool).await?;
+    let expired: Vec<ExpiredItem> = sqlx::query_as(
+        "SELECT i.pk, i.id, i.vault_pk, v.id AS vault_id, v.user_id
+         FROM items i JOIN vaults v ON v.pk = i.vault_pk
+         WHERE i.deleted_at IS NOT NULL AND i.deleted_at <= ?
+         ORDER BY i.deleted_at",
+    )
+    .bind(cutoff)
+    .fetch_all(&mut *tx)
+    .await?;
+    for item in &expired {
+        let seq = touch(&mut tx, item.user_id, item.vault_pk).await?;
+        purge_item(
+            &mut tx,
+            item.user_id,
+            &item.vault_id,
+            &item.id,
+            item.pk,
+            seq,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(expired.len() as u64)
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]

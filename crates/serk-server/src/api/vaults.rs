@@ -1,6 +1,11 @@
 //! Vault の API（暗号化メタデータ・ラップ済み Vault Key・`sync_cursor`）。
 //!
 //! どのクエリも `user_id` で絞り、他のユーザーの Vault は存在しないものとして 404 を返す。
+//!
+//! - `version`（`ETag`）：Vault 自身（メタデータ・ラップ済み鍵）の最終変更の同期カウンタ。
+//!   `PATCH` の `If-Match` はこの値で照合する
+//! - `sync_cursor`：Vault と中のアイテムの最終変更の同期カウンタ。中身ごと消す `DELETE` の
+//!   `If-Match` はこの値で照合し、まだ見ていないアイテムの変更があれば 409 を返す
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -93,9 +98,9 @@ pub async fn create(
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     let now = now_ms();
     let inserted = sqlx::query(
-        "INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, version, change_seq,
+        "INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, version,
                              sync_cursor, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(user.user_id)
     .bind(&req.id)
@@ -167,7 +172,7 @@ pub async fn update(
         "UPDATE vaults
          SET encrypted_metadata = COALESCE(?, encrypted_metadata),
              wrapped_key = COALESCE(?, wrapped_key),
-             version = version + 1, change_seq = ?, sync_cursor = ?, updated_at = ?
+             version = ?, sync_cursor = ?, updated_at = ?
          WHERE user_id = ? AND id = ?",
     )
     .bind(&req.encrypted_metadata)
@@ -185,6 +190,9 @@ pub async fn update(
 }
 
 /// Vault を中のアイテムと履歴ごと完全に削除し、差分同期用の削除記録を残す。
+///
+/// `If-Match` には `sync_cursor` を入れる。違えば 409 で、`current_version` に現在の
+/// `sync_cursor` を返す。
 pub async fn delete(
     State(state): State<AppState>,
     user: AuthUser,
@@ -194,9 +202,9 @@ pub async fn delete(
     let expected = if_match(&headers)?;
     let mut tx = db::begin_write(&state.pool).await?;
     let current = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
-    if current.version != expected {
+    if current.sync_cursor != expected {
         return Err(ApiError::VersionConflict {
-            current_version: current.version,
+            current_version: current.sync_cursor,
         });
     }
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;

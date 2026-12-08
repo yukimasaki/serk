@@ -84,12 +84,12 @@ fn random_bytes<const N: usize>() -> ApiResult<[u8; N]> {
     Ok(out)
 }
 
-fn new_token(prefix: &str) -> ApiResult<String> {
+fn new_token(prefix: &str) -> ApiResult<Zeroizing<String>> {
     let bytes = Zeroizing::new(random_bytes::<32>()?);
-    Ok(format!(
-        "{prefix}{}",
-        URL_SAFE_NO_PAD.encode(bytes.as_slice())
-    ))
+    let mut token = Zeroizing::new(String::with_capacity(prefix.len() + 43));
+    token.push_str(prefix);
+    URL_SAFE_NO_PAD.encode_string(bytes.as_slice(), &mut token);
+    Ok(token)
 }
 
 fn token_hash(token: &str) -> Vec<u8> {
@@ -107,19 +107,32 @@ fn argon2_params(cost: Argon2Cost, out_len: usize) -> Option<argon2::Params> {
 }
 
 /// Auth Key から検証子を作る（重いので blocking スレッドで動かす）。
+///
+/// 同時に計算する数を `Settings::max_concurrent_kdf` で抑える。空きが無ければ、計算の前に
+/// 503 で断る（未認証のリクエストが集中してもメモリを使い切らないようにする）。
+/// Argon2id の作業領域は自前で確保し、終わったらゼロ化する。
 async fn compute_verifier(
+    state: &AppState,
     auth_key: Zeroizing<Vec<u8>>,
     salt: Vec<u8>,
     cost: Argon2Cost,
 ) -> ApiResult<Zeroizing<[u8; VERIFIER_LEN]>> {
+    let permit = state
+        .kdf_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::Busy)?;
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let params = argon2_params(cost, VERIFIER_LEN)
             .ok_or_else(|| ApiError::internal("検証子の Argon2id パラメータが不正です"))?;
+        let block_count = params.block_count();
         let argon2 =
             argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        let mut memory = Zeroizing::new(vec![argon2::Block::default(); block_count]);
         let mut out = Zeroizing::new([0u8; VERIFIER_LEN]);
         argon2
-            .hash_password_into(&auth_key, &salt, out.as_mut())
+            .hash_password_into_with_memory(&auth_key, &salt, out.as_mut(), memory.as_mut_slice())
             .map_err(|_| ApiError::internal("検証子の計算に失敗しました"))?;
         Ok(out)
     })
@@ -251,7 +264,7 @@ pub struct RegisterRequest {
     pub email: String,
     pub kdf: KdfParamsDto,
     /// base64url の Auth Key（32 バイト）。
-    pub auth_key: String,
+    pub auth_key: Zeroizing<String>,
 }
 
 pub async fn register(
@@ -274,7 +287,7 @@ pub async fn register(
 
     let verifier_salt = random_bytes::<VERIFIER_SALT_LEN>()?.to_vec();
     let cost = state.settings.verifier_cost;
-    let verifier = compute_verifier(auth_key, verifier_salt.clone(), cost).await?;
+    let verifier = compute_verifier(&state, auth_key, verifier_salt.clone(), cost).await?;
 
     let result = sqlx::query(
         "INSERT INTO users (email, kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt,
@@ -369,7 +382,7 @@ fn dummy_salt(state: &AppState, email: &str) -> Vec<u8> {
 #[derive(Deserialize)]
 pub struct LoginRequest {
     pub email: String,
-    pub auth_key: String,
+    pub auth_key: Zeroizing<String>,
     #[serde(default)]
     pub device_name: String,
 }
@@ -378,9 +391,9 @@ pub struct LoginRequest {
 pub struct TokenResponse {
     pub session_id: String,
     pub token_type: &'static str,
-    pub access_token: String,
+    pub access_token: Zeroizing<String>,
     pub access_expires_at: i64,
-    pub refresh_token: String,
+    pub refresh_token: Zeroizing<String>,
     pub refresh_expires_at: i64,
 }
 
@@ -434,7 +447,7 @@ pub async fn login(
             state.settings.verifier_cost,
         ),
     };
-    let actual = compute_verifier(auth_key, salt, cost).await?;
+    let actual = compute_verifier(&state, auth_key, salt, cost).await?;
     let matches: bool = actual.as_slice().ct_eq(&expected).into();
 
     let Some(user_id) = user_id.filter(|_| matches) else {
@@ -492,7 +505,7 @@ fn issue_tokens(state: &AppState, session_id: String) -> ApiResult<TokenResponse
 
 #[derive(Deserialize)]
 pub struct RefreshRequest {
-    pub refresh_token: String,
+    pub refresh_token: Zeroizing<String>,
 }
 
 /// リフレッシュトークンを使って、アクセストークンとリフレッシュトークンを取り替える。
@@ -506,8 +519,8 @@ pub async fn refresh(
     let now = now_ms();
     let mut tx = db::begin_write(&state.pool).await?;
 
-    let current: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM sessions
+    let current: Option<(String, i64)> = sqlx::query_as(
+        "SELECT id, refresh_expires_at FROM sessions
          WHERE refresh_token_hash = ? AND revoked_at IS NULL AND refresh_expires_at > ?",
     )
     .bind(&presented)
@@ -515,12 +528,19 @@ pub async fn refresh(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some(session_id) = current else {
-        let reused = sqlx::query("UPDATE sessions SET revoked_at = ? WHERE prev_refresh_token_hash = ? AND revoked_at IS NULL")
-            .bind(now)
-            .bind(&presented)
-            .execute(&mut *tx)
-            .await?;
+    let Some((session_id, presented_expires_at)) = current else {
+        // ローテーション済みのトークン（何世代前でも、有効期限内なら記録がある）。
+        let reused = sqlx::query(
+            "UPDATE sessions SET revoked_at = ?
+             WHERE revoked_at IS NULL AND id = (
+                 SELECT session_id FROM used_refresh_tokens
+                 WHERE token_hash = ? AND expires_at > ?)",
+        )
+        .bind(now)
+        .bind(&presented)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         if reused.rows_affected() > 0 {
             tracing::warn!(
@@ -532,15 +552,22 @@ pub async fn refresh(
 
     let tokens = issue_tokens(&state, session_id.clone())?;
     sqlx::query(
+        "INSERT INTO used_refresh_tokens (token_hash, session_id, expires_at) VALUES (?, ?, ?)",
+    )
+    .bind(&presented)
+    .bind(&session_id)
+    .bind(presented_expires_at)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
         "UPDATE sessions
          SET access_token_hash = ?, access_expires_at = ?, refresh_token_hash = ?,
-             prev_refresh_token_hash = ?, refresh_expires_at = ?, last_used_at = ?
+             refresh_expires_at = ?, last_used_at = ?
          WHERE id = ?",
     )
     .bind(token_hash(&tokens.access_token))
     .bind(tokens.access_expires_at)
     .bind(token_hash(&tokens.refresh_token))
-    .bind(&presented)
     .bind(tokens.refresh_expires_at)
     .bind(now)
     .bind(&session_id)

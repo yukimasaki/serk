@@ -25,6 +25,8 @@ pub enum ApiError {
     TooManyRequests {
         retry_after_secs: u64,
     },
+    /// 鍵の検証などの重い処理の同時実行数が上限に達した。
+    Busy,
     Internal,
 }
 
@@ -82,6 +84,16 @@ impl IntoResponse for ApiError {
                 if let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
                     res.headers_mut().insert(header::RETRY_AFTER, v);
                 }
+                return res;
+            }
+            Self::Busy => {
+                let mut res = (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "busy" })),
+                )
+                    .into_response();
+                res.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
                 return res;
             }
             Self::Internal => (
