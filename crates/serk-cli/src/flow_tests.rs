@@ -128,6 +128,9 @@ fn concurrent_token_refresh_does_not_revoke_the_session() {
 /// P2：WSL2 の `logout` のあと、ログインし直すまで `unlock` で鍵を戻せない。
 #[test]
 fn logout_blocks_unlock_and_decryption_until_login() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
     let mut f = Fixture::new(Mode::Keyring);
     let vid = f.create_vault("dev");
     let (iid, payload) = f.create_item(&vid, "api");
@@ -213,6 +216,9 @@ fn register_shows_and_confirms_the_secret_key_before_registering() {
 /// P2：`item edit` で、同じ Vault の別のアイテムのタイトルには変えられない。
 #[test]
 fn edit_refuses_a_title_used_by_another_item() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
     let f = Fixture::new(Mode::Keyring);
     let vid = f.create_vault("dev");
     f.create_item(&vid, "a");
@@ -315,6 +321,9 @@ fn refresh_does_not_resurrect_a_removed_session() {
 /// 2 回目のレビューの P2：ゴミ箱からの復元と、改名前の版への復元でも、タイトルの重なりを断る。
 #[test]
 fn restore_refuses_titles_that_are_now_taken() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
     let f = Fixture::new(Mode::Keyring);
     let vid = f.create_vault("dev");
     let (old, _) = f.create_item(&vid, "api");

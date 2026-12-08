@@ -61,7 +61,25 @@ mod imp {
     use super::KeyringError;
 
     fn err(e: KeyError) -> KeyringError {
-        KeyringError(format!("{e:?}"))
+        let hint = match e {
+            KeyError::AccessDenied => {
+                "利用者の鍵束に届きません。`keyctl show @u` で確かめ、届かないときは、ログインのセッション\
+                 （SSH や端末）から実行してください"
+            }
+            // ENOSYS（38）はカーネルに鍵束が無いとき。EPERM は seccomp で禁止されているとき。
+            KeyError::OperationNotSupported
+            | KeyError::PermissionDenied
+            | KeyError::Unknown(38) => {
+                "この環境ではカーネルの鍵束を使えません。コンテナでは keyctl のシステムコールが禁止されている\
+                 ことがあります（Docker の既定の seccomp など）。鍵束を使えるホストで実行してください"
+            }
+            _ => "",
+        };
+        if hint.is_empty() {
+            KeyringError(format!("{e:?}"))
+        } else {
+            KeyringError(format!("{e:?}。{hint}"))
+        }
     }
 
     fn ring() -> Result<KeyRing, KeyringError> {
@@ -98,13 +116,25 @@ mod imp {
 
     /// 鍵を置き、`configure` で権限と期限を付ける。付けられなければ、置いた鍵を無効にする
     /// （期限の付かない鍵を残すと、ロックしないまま解錠済みとみなされるため）。
+    ///
+    /// 鍵は、まずこのプロセスの鍵束（`@p`。このプロセスが必ず「持っている」）に作って権限と
+    /// 期限を付け、そのあと利用者の鍵束（`@u`）につなぎ替える。セッションの鍵束が利用者の鍵束に
+    /// つながっていない環境（CI のランナー、`keyctl new_session` のあと、systemd の外で起動した
+    /// サービスなど）では、`@u` に直接作った鍵をこのプロセスが持っていないことになり、作った
+    /// 直後の既定の権限（利用者には表示だけ）のままでは、権限を付け直すことも読むこともできない。
     pub(super) fn put_with(
         name: &str,
         secret: &[u8],
         configure: impl FnOnce(&Key) -> Result<(), KeyringError>,
     ) -> Result<(), KeyringError> {
-        let key = ring()?.add_key(name, secret).map_err(err)?;
-        if let Err(e) = configure(&key) {
+        let staging = KeyRing::from_special_id(KeyRingIdentifier::Process, true).map_err(err)?;
+        let key = staging.add_key(name, secret).map_err(err)?;
+        let moved = configure(&key).and_then(|()| {
+            ring()?.link_key(key).map_err(err)?;
+            let _ = staging.unlink_key(key);
+            Ok(())
+        });
+        if let Err(e) = moved {
             let _ = key.invalidate();
             return Err(e);
         }
@@ -167,17 +197,37 @@ mod imp {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+/// 鍵束のシステムコールそのものが使えない環境（コンテナの seccomp など）か。
+/// そこでは鍵束の方式は動かないので、鍵束のテストは理由を出して飛ばす。
+/// CI のランナー（セッションの鍵束が利用者の鍵束につながっていない）は、これに当たらない。
+pub(crate) fn keyring_unavailable() -> bool {
+    match put("serk:probe:available", b"x", Some(5)) {
+        Ok(()) => {
+            let _ = remove("serk:probe:available");
+            false
+        }
+        Err(e) => {
+            let unavailable = e.0.contains("この環境ではカーネルの鍵束を使えません");
+            if !unavailable {
+                panic!("鍵束に置けません: {e}");
+            }
+            eprintln!("鍵束のシステムコールが使えないので飛ばします: {e}");
+            true
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
     #[test]
     fn put_get_remove_round_trip() {
-        let n = name(&format!("test{}", std::process::id()), "probe");
-        // 鍵束を使えない環境（コンテナなど）では確かめようがないので飛ばす。
-        if put(&n, b"value-1", Some(60)).is_err() {
-            eprintln!("鍵束を使えないので飛ばします");
+        if super::keyring_unavailable() {
             return;
         }
+        let n = name(&format!("test{}", std::process::id()), "probe");
+        put(&n, b"value-1", Some(60)).unwrap();
         assert_eq!(
             get(&n).unwrap().as_deref().map(Vec::as_slice),
             Some(&b"value-1"[..])
