@@ -89,10 +89,21 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
-    pub fn to_core(self) -> serk_core::RecordKind {
-        match self {
-            RecordKind::Item => serk_core::RecordKind::Item,
-            RecordKind::History => serk_core::RecordKind::HistorySnapshot,
+    /// 暗号化と復号に使う AAD。履歴は版番号を含める（ADR 0008、serk-core の `Aad::revision`）。
+    /// 種別と版番号の組は [`Request::validate`] で確かめてあること。
+    pub fn aad(self, vault_id: &str, item_id: &str, revision: Option<u64>) -> serk_core::Aad {
+        match (self, revision) {
+            (RecordKind::History, Some(n)) => serk_core::Aad::revision(vault_id, item_id, n),
+            _ => serk_core::Aad::new(vault_id, item_id, serk_core::RecordKind::Item),
+        }
+    }
+
+    /// 種別と版番号の組を確かめる。履歴には版番号が要り、現行のアイテムには付けない。
+    fn check_revision(self, revision: Option<u64>) -> Result<(), String> {
+        match (self, revision) {
+            (RecordKind::Item, None) | (RecordKind::History, Some(_)) => Ok(()),
+            (RecordKind::Item, Some(_)) => Err("revision is only for record_kind history".into()),
+            (RecordKind::History, None) => Err("record_kind history requires revision".into()),
         }
     }
 
@@ -195,6 +206,8 @@ pub enum Command {
         key_id: String,
         item_id: String,
         record_kind: RecordKind,
+        /// 履歴の版番号（`record_kind` が `history` のときだけ）。
+        revision: Option<u64>,
         envelope: String,
         ctx: CallerContext,
     },
@@ -203,6 +216,8 @@ pub enum Command {
         key_id: String,
         item_id: String,
         record_kind: RecordKind,
+        /// 履歴の版番号（`record_kind` が `history` のときだけ）。
+        revision: Option<u64>,
         /// 平文（base64）。
         plaintext: SecretString,
         ctx: CallerContext,
@@ -238,6 +253,8 @@ struct RawRequest<'a> {
     operation: Option<Operation>,
     #[serde(default)]
     record_kind: Option<RecordKind>,
+    #[serde(default)]
+    revision: Option<u64>,
     #[serde(default)]
     envelope: Option<String>,
     #[serde(default)]
@@ -601,6 +618,7 @@ impl Command {
                 key_id: required(r.key_id, "key_id")?,
                 item_id: required(r.item_id, "item_id")?,
                 record_kind: r.record_kind.unwrap_or_default(),
+                revision: r.revision,
                 envelope: required(r.envelope, "envelope")?,
                 ctx,
             },
@@ -608,6 +626,7 @@ impl Command {
                 key_id: required(r.key_id, "key_id")?,
                 item_id: required(r.item_id, "item_id")?,
                 record_kind: r.record_kind.unwrap_or_default(),
+                revision: r.revision,
                 plaintext: secret_from_raw(required(r.plaintext, "plaintext")?, "plaintext")?,
                 ctx,
             },
@@ -653,12 +672,14 @@ impl Command {
             Command::Decrypt {
                 key_id,
                 item_id,
+                record_kind,
+                revision,
                 envelope,
                 ctx,
-                ..
             } => {
                 check_id("key_id", key_id)?;
                 check_item_id(item_id)?;
+                record_kind.check_revision(*revision)?;
                 if envelope.is_empty() || envelope.len() > MAX_ENVELOPE_LEN {
                     return Err(format!("envelope must be 1-{MAX_ENVELOPE_LEN} bytes"));
                 }
@@ -667,12 +688,14 @@ impl Command {
             Command::Encrypt {
                 key_id,
                 item_id,
+                record_kind,
+                revision,
                 plaintext,
                 ctx,
-                ..
             } => {
                 check_id("key_id", key_id)?;
                 check_item_id(item_id)?;
+                record_kind.check_revision(*revision)?;
                 if plaintext.expose().len() > base64_len(MAX_PLAINTEXT_LEN) {
                     return Err(format!(
                         "plaintext must be base64 of at most {MAX_PLAINTEXT_LEN} bytes"
@@ -825,16 +848,23 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         let r = parse_request(
-            br#"{"v":1,"cmd":"decrypt","key_id":"k1","item_id":"db","record_kind":"history","envelope":"v1:x:y:z"}"#,
+            br#"{"v":1,"cmd":"decrypt","key_id":"k1","item_id":"db","record_kind":"history","revision":7,"envelope":"v1:x:y:z"}"#,
         )
         .unwrap();
         assert!(matches!(
             r.command,
             Command::Decrypt {
                 record_kind: RecordKind::History,
+                revision: Some(7),
                 ..
             }
         ));
+        for bad in [
+            br#"{"v":1,"cmd":"decrypt","key_id":"k1","item_id":"db","record_kind":"history","envelope":"v1:x:y:z"}"#.as_slice(),
+            br#"{"v":1,"cmd":"encrypt","key_id":"k1","item_id":"db","revision":3,"plaintext":"AQID"}"#.as_slice(),
+        ] {
+            assert!(parse_request(bad).is_err());
+        }
         let r = parse_request(
             br#"{"v":1,"cmd":"encrypt","key_id":"k1","item_id":"db","plaintext":"AQID"}"#,
         )
