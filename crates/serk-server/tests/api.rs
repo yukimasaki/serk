@@ -2250,7 +2250,16 @@ async fn expired_tombstones_are_purged_and_old_cursors_get_410() {
         .execute(&app.pool)
         .await
         .unwrap();
-    let latest = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+    // 時刻を進める代わりに、それまでの出来事を過去へずらす（全件同期を始めた時刻も）。
+    sqlx::query("UPDATE sessions SET full_sync_started_at = full_sync_started_at - ?")
+        .bind(92 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let latest: i64 = sqlx::query_scalar("SELECT sync_seq FROM users")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
 
     serk_server::run_maintenance(&state).await.unwrap();
     let left: Vec<String> = sqlx::query_scalar("SELECT item_id FROM tombstones")
@@ -2375,4 +2384,157 @@ async fn changing_the_kdf_default_does_not_reveal_registered_accounts() {
         )
         .await;
     assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+}
+
+/// `has_more` が `false` になるまで差分同期を続ける。途中で 200 以外が返ればその状態を返す。
+/// 成功したら、最後のカーソル・集めたアイテムの ID・各ページのカーソルを返す。
+async fn sync_all(
+    app: &TestApp,
+    token: &str,
+    since: i64,
+) -> Result<(i64, std::collections::BTreeSet<String>, Vec<i64>), StatusCode> {
+    let mut since = since;
+    let mut items = std::collections::BTreeSet::new();
+    let mut cursors = Vec::new();
+    for _ in 0..200 {
+        let res = sync(app, token, since).await;
+        if res.status != StatusCode::OK {
+            return Err(res.status);
+        }
+        for d in res.body["deleted"].as_array().unwrap() {
+            if let Some(id) = d["item_id"].as_str() {
+                items.remove(id);
+            }
+        }
+        for it in res.body["items"].as_array().unwrap() {
+            items.insert(it["id"].as_str().unwrap().to_owned());
+        }
+        since = res.body["cursor"].as_i64().unwrap();
+        cursors.push(since);
+        if !res.body["has_more"].as_bool().unwrap() {
+            return Ok((since, items, cursors));
+        }
+    }
+    panic!("同期が終わらない");
+}
+
+/// 削除記録の下限より前に、何ページ分も現存するデータがあっても、全件の取り直しは最後まで
+/// 続けられる。古い差分のカーソルと、取り直しのあとに送り直された古いカーソルは 410。
+#[tokio::test]
+async fn full_sync_spanning_the_tombstone_floor_completes() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 1,
+            tombstone_retention: Some(std::time::Duration::from_secs(90 * 24 * 60 * 60)),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "floor@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let expected: std::collections::BTreeSet<String> = (0..6).map(|i| format!("a{i}")).collect();
+    for id in &expected {
+        create_item(&app, &token, &vk, "v", id, "x").await;
+    }
+    // この端末は、ここまで同期した（このカーソルは、どのページ分けでもページの境目になる）。
+    let (stale, _, _) = sync_all(&app, &token, 0).await.unwrap();
+
+    create_item(&app, &token, &vk, "v", "z", "gone").await;
+    let v = item_version(&app, &token, "v", "z").await;
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/v/items/z?purge=true",
+            Some(&token),
+            Some(v),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let day = 24 * 60 * 60 * 1000_i64;
+    sqlx::query("UPDATE tombstones SET deleted_at = deleted_at - ?")
+        .bind(91 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    // 時刻を進める代わりに、それまでの出来事を過去へずらす（全件同期を始めた時刻も）。
+    sqlx::query("UPDATE sessions SET full_sync_started_at = full_sync_started_at - ?")
+        .bind(92 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+    let floor: i64 = sqlx::query_scalar("SELECT tombstone_floor FROM users")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(floor > stale);
+
+    // 古いカーソルは 410。全件の取り直しは、下限より前のカーソルのページを通って最後まで進む。
+    assert_eq!(sync(&app, &token, stale).await.status, StatusCode::GONE);
+    let (cursor, items, cursors) = sync_all(&app, &token, 0).await.unwrap();
+    assert_eq!(items, expected);
+    assert!(
+        cursors.iter().filter(|c| **c < floor).count() > 2,
+        "{cursors:?}"
+    );
+    assert!(!cursors.contains(&stale), "{cursors:?}");
+    assert!(cursor >= floor);
+    // 取り直しが途中で失敗して、保存してあった古いカーソルを送り直しても 410。
+    assert_eq!(sync(&app, &token, stale).await.status, StatusCode::GONE);
+
+    // 別の端末（別のセッション）は、取り直しを始めていなければ下限より前のカーソルで続けられない。
+    let other = login(&app, &c).await;
+    let other = other["access_token"].as_str().unwrap();
+    assert_eq!(sync(&app, other, cursors[1]).await.status, StatusCode::GONE);
+    // 取り直しを始めれば、最後まで続けられる。
+    let (_, items, _) = sync_all(&app, other, 0).await.unwrap();
+    assert_eq!(items, expected);
+}
+
+/// 既定の記録が無い DB（この仕組みより前に作った DB）では、登録済みのアカウントのコストを引き継ぐ。
+#[tokio::test]
+async fn kdf_default_of_an_existing_db_follows_registered_accounts() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let first = AppState::new(pool.clone(), Settings::for_tests())
+        .await
+        .unwrap();
+    let app = TestApp {
+        router: router(first),
+        pool: pool.clone(),
+    };
+    register(&app, &new_client("before@example.com")).await;
+    sqlx::query("DELETE FROM server_settings WHERE key = 'client_kdf_default'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut changed = Settings::for_tests();
+    changed.default_client_kdf.iterations += 1;
+    let second = AppState::new(pool.clone(), changed).await.unwrap();
+    assert_eq!(
+        second.settings.default_client_kdf,
+        Settings::for_tests().default_client_kdf
+    );
+
+    // アカウントの無い DB は、起動時の設定を記録する。
+    let empty = db::connect_in_memory().await.unwrap();
+    let third = AppState::new(empty, changed_settings()).await.unwrap();
+    assert_eq!(
+        third.settings.default_client_kdf,
+        changed_settings().default_client_kdf
+    );
+}
+
+fn changed_settings() -> Settings {
+    let mut s = Settings::for_tests();
+    s.default_client_kdf.iterations += 1;
+    s
 }

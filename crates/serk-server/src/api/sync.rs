@@ -22,9 +22,20 @@
 //! ページの範囲より前に作られた Vault は、前のページで届いている。
 //!
 //! 削除記録は、保持期間（`Settings::tombstone_retention`）を過ぎると定期処理
-//! （[`purge_expired_tombstones`]）が消す。消した記録の番号の最大値は `users.tombstone_floor`
-//! に残し、`0 < since < tombstone_floor` の問い合わせには 410（`cursor_expired`）を返す。
-//! そのクライアントは消えた削除記録を受け取れないので、全件（`since=0`）を取り直す。
+//! （[`purge_expired_tombstones`]）が消す。消した記録の番号の最大値は `users.tombstone_floor`、
+//! 削除時刻の最大値は `users.tombstone_floor_at` に残す。`0 < since < tombstone_floor` の
+//! 問い合わせには、原則として 410（`cursor_expired`）を返す。そのクライアントは消えた削除記録を
+//! 受け取れないので、全件（`since=0`）を取り直す。
+//!
+//! 全件の取り直しは、ページに分かれると `tombstone_floor` より前のカーソルで続きを取る。数値の
+//! カーソルだけでは、これと古い差分のカーソルを見分けられないので、セッションごとに次を残す。
+//!
+//! - `sessions.full_sync_started_at`：`since=0` を受けた時刻。これが `tombstone_floor_at` より
+//!   後なら、消した削除記録はどれも取り直しを始める前の削除で、そのクライアントは消えたものを
+//!   持っていない。続きのカーソルを受け付ける
+//! - `sessions.expired_cursor`：410 で断ったカーソル。クライアントは取り直しが途中で失敗すると、
+//!   保存してある古いカーソルでもう一度問い合わせてくる（CLI）。この値は取り直しを始めた
+//!   あとでも断り、取り直しのページの境目にも使わない（[`page::avoid_cursor`]）
 //!
 //! ページの境目は、索引（`vaults_user_cursor`・`vaults_user_generation`・
 //! `items_user_version`・`tombstones_user_change`）を番号順に、上限 + 1 件まで読んで決める。
@@ -37,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::AppState;
 use crate::api::auth::AuthUser;
 use crate::api::items::{ITEM_COLUMNS, Item};
-use crate::api::page::{Candidate, ROW_OVERHEAD, merge_sources, plan_page, row_budget};
+use crate::api::page::{self, Candidate, ROW_OVERHEAD, merge_sources, plan_page, row_budget};
 use crate::api::vaults::{VAULT_COLUMNS, Vault};
 use crate::db;
 use crate::error::{ApiError, ApiResult};
@@ -93,19 +104,43 @@ pub async fn sync(
     let max_changes = state.settings.page_max_changes.max(1);
     let max_bytes = row_budget(state.settings.page_max_bytes);
 
+    if q.since == 0 {
+        // 全件の取り直しを始めた（クライアントは何も持っていない）。
+        sqlx::query("UPDATE sessions SET full_sync_started_at = ? WHERE id = ?")
+            .bind(db::now_ms())
+            .bind(&user.session_id)
+            .execute(&state.pool)
+            .await?;
+    }
+
     // 一貫した断面を読むため、読み取りもトランザクションにまとめる。
     let mut tx = state.pool.begin().await?;
-    let (current, floor): (i64, i64) =
-        sqlx::query_as("SELECT sync_seq, tombstone_floor FROM users WHERE id = ?")
-            .bind(user.user_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (current, floor, floor_at): (i64, i64, i64) = sqlx::query_as(
+        "SELECT sync_seq, tombstone_floor, tombstone_floor_at FROM users WHERE id = ?",
+    )
+    .bind(user.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (full_sync_started_at, expired_cursor): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT full_sync_started_at, expired_cursor FROM sessions WHERE id = ?")
+            .bind(&user.session_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or((None, None));
     if q.since > current {
         // 別のサーバや作り直した DB のカーソル。全件を取り直してもらう。
         return Err(ApiError::Gone("cursor_ahead"));
     }
-    if q.since > 0 && q.since < floor {
+    let continues_full_sync =
+        full_sync_started_at.is_some_and(|t| t > floor_at) && expired_cursor != Some(q.since);
+    if q.since > 0 && q.since < floor && !continues_full_sync {
         // このカーソルより後の削除記録を、保持期間を過ぎたので消している。全件を取り直してもらう。
+        drop(tx);
+        sqlx::query("UPDATE sessions SET expired_cursor = ? WHERE id = ?")
+            .bind(q.since)
+            .bind(&user.session_id)
+            .execute(&state.pool)
+            .await?;
         return Err(ApiError::Gone("cursor_expired"));
     }
 
@@ -125,7 +160,11 @@ pub async fn sync(
     }
     let (candidates, more_beyond) = merge_sources(sources, limit);
     let (upto, has_more) = match plan_page(&candidates, more_beyond, max_changes, max_bytes) {
-        Some(upto) => (upto, true),
+        // 410 で断ったカーソルを、続きのカーソルとして渡さない。
+        Some(upto) => (
+            page::avoid_cursor(&candidates, q.since, upto, expired_cursor),
+            true,
+        ),
         None => (current, false),
     };
 
@@ -173,8 +212,8 @@ pub async fn sync(
 
 /// 保持期間を過ぎた削除記録を消し、消した件数を返す。
 ///
-/// ユーザーごとに、消した記録の番号の最大値を `users.tombstone_floor` に残す（差分同期は、
-/// それより前のカーソルに 410 を返す）。記録の更新と削除は 1 つのトランザクションで行う。
+/// ユーザーごとに、消した記録の番号の最大値を `users.tombstone_floor`、削除時刻の最大値を
+/// `users.tombstone_floor_at` に残す（差分同期は、それより前のカーソルに 410 を返す）。記録の更新と削除は 1 つのトランザクションで行う。
 pub async fn purge_expired_tombstones(
     pool: &sqlx::SqlitePool,
     retention: std::time::Duration,
@@ -185,10 +224,14 @@ pub async fn purge_expired_tombstones(
     sqlx::query(
         "UPDATE users
          SET tombstone_floor = max(tombstone_floor,
-             (SELECT max(change_seq) FROM tombstones t
-              WHERE t.user_id = users.id AND t.deleted_at <= ?))
+                 (SELECT max(change_seq) FROM tombstones t
+                  WHERE t.user_id = users.id AND t.deleted_at <= ?)),
+             tombstone_floor_at = max(tombstone_floor_at,
+                 (SELECT max(deleted_at) FROM tombstones t
+                  WHERE t.user_id = users.id AND t.deleted_at <= ?))
          WHERE id IN (SELECT user_id FROM tombstones WHERE deleted_at <= ?)",
     )
+    .bind(cutoff)
     .bind(cutoff)
     .bind(cutoff)
     .execute(&mut *tx)

@@ -70,6 +70,25 @@ pub(crate) fn plan_page(
     if more_beyond { last_included } else { None }
 }
 
+/// ページの最後の番号 `upto` が `avoid` と同じなら、別の境目を選ぶ。
+///
+/// 差分同期で 410 を返したカーソルを、全件の取り直しの続きのカーソルとして渡さないために使う
+/// （`api::sync`）。1 つ前のまとまりで切れればそこで切り、切れなければ（ページが 1 つの
+/// まとまりだけなら）次のまとまりまで入れる。次のまとまりまで入れると、件数とバイト数の上限を
+/// そのまとまりの分だけ超えることがある。
+pub(crate) fn avoid_cursor(rows: &[Candidate], since: i64, upto: i64, avoid: Option<i64>) -> i64 {
+    if avoid != Some(upto) {
+        return upto;
+    }
+    let previous = rows
+        .iter()
+        .map(|r| r.seq)
+        .filter(|seq| *seq > since && *seq < upto)
+        .max();
+    let next = rows.iter().map(|r| r.seq).find(|seq| *seq > upto);
+    previous.or(next).unwrap_or(upto)
+}
+
 /// 番号順に読んだ候補のまとまり（1 つの索引から `limit` 件まで読んだもの）を合わせる。
 ///
 /// 上限まで読んだ（続きがあるかもしれない）まとまりのうち、最後の番号がいちばん小さいものを
@@ -227,6 +246,18 @@ mod tests {
             plan_page(&rows(&[(5, 999), (6, 1)]), false, 10, 10),
             Some(5)
         );
+    }
+
+    #[test]
+    fn avoid_cursor_moves_the_boundary_off_the_given_value() {
+        let r = rows(&[(3, 1), (5, 1), (5, 1), (8, 1)]);
+        assert_eq!(avoid_cursor(&r, 0, 5, None), 5);
+        assert_eq!(avoid_cursor(&r, 0, 5, Some(4)), 5);
+        // 1 つ前のまとまりで切る。
+        assert_eq!(avoid_cursor(&r, 0, 5, Some(5)), 3);
+        // 前のまとまりが無ければ、次のまとまりまで入れる。
+        assert_eq!(avoid_cursor(&r, 3, 5, Some(5)), 8);
+        assert_eq!(avoid_cursor(&r, 5, 8, Some(8)), 8);
     }
 
     #[test]

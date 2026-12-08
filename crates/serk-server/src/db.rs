@@ -26,15 +26,11 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
                 .await?
         }
         DbTarget::File(file) => {
-            if file.create {
-                // 無ければ作る（`mode=rwc`）ときだけ、先に 0600 で空のファイルを作る。
-                restrict_permissions(&file.path, true).map_err(sqlx::Error::Io)?;
-            }
+            file.prepare().map_err(sqlx::Error::Io)?;
             let pool = SqlitePoolOptions::new()
                 .connect_with(file.options())
                 .await?;
-            // WAL と共有メモリのファイルは開いたときに作られる。SQLite は DB ファイルと同じ権限で
-            // 作るが、以前の権限のまま残っていたものも含めて揃える。
+            // 開いたときに作られた付随ファイルも揃える。
             restrict_permissions(&file.path, false).map_err(sqlx::Error::Io)?;
             pool
         }
@@ -88,6 +84,13 @@ struct FileDb {
 }
 
 impl FileDb {
+    /// 開く前に、DB ファイルと付随ファイルを 0600 にする。SQLite は WAL と共有メモリのファイルを
+    /// DB ファイルと同じ権限で作るため。無ければ作る（`mode=rwc`）ときは、0600 で空のファイルを
+    /// 先に作る。
+    fn prepare(&self) -> std::io::Result<()> {
+        restrict_permissions(&self.path, self.create)
+    }
+
     fn options(&self) -> SqliteConnectOptions {
         SqliteConnectOptions::new()
             .filename(&self.path)
@@ -302,7 +305,8 @@ pub async fn server_secret(pool: &SqlitePool) -> anyhow::Result<[u8; 32]> {
 
 /// この DB で使うクライアントの KDF の既定（`Settings::default_client_kdf`）を決める。
 ///
-/// 最初の起動で `proposed` を DB に記録し、以後は記録した値を返す。登録済みのアカウントは
+/// 最初の起動で `proposed`（登録済みのアカウントがあれば、そのコスト）を DB に記録し、以後は
+/// 記録した値を返す。登録済みのアカウントは
 /// 登録したときの既定のコストを持つので、コードの既定を後から変えて存在しないアカウントに
 /// 新しい値を返すと、`kdf-params` の応答のコストから登録済みかが分かってしまう。DB ごとに
 /// 既定を固定して、それを防ぐ。
@@ -311,23 +315,42 @@ pub async fn pinned_client_kdf(
     proposed: Argon2Cost,
 ) -> anyhow::Result<Argon2Cost> {
     const KEY: &str = "client_kdf_default";
-    let mut encoded = Vec::with_capacity(12);
-    for v in [
-        proposed.memory_kib,
-        proposed.iterations,
-        proposed.parallelism,
-    ] {
-        encoded.extend_from_slice(&v.to_le_bytes());
-    }
-    sqlx::query("INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, ?)")
-        .bind(KEY)
-        .bind(encoded)
-        .execute(pool)
-        .await?;
-    let stored: Vec<u8> = sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
-        .bind(KEY)
-        .fetch_one(pool)
-        .await?;
+    let mut tx = begin_write(pool).await?;
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+            .bind(KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let stored = match stored {
+        Some(stored) => stored,
+        None => {
+            // 記録が無い DB（この仕組みより前に作った DB）では、登録済みのアカウントのコストを
+            // 引き継ぐ。コストが混ざっていれば、いちばん多いもの（同数なら最後に登録したもの）。
+            // アカウントが無ければ `proposed` を記録する。
+            let registered: Option<(u32, u32, u32)> = sqlx::query_as(
+                "SELECT kdf_memory_kib, kdf_iterations, kdf_parallelism FROM users
+                 GROUP BY kdf_memory_kib, kdf_iterations, kdf_parallelism
+                 ORDER BY count(*) DESC, max(id) DESC LIMIT 1",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            let encoded = encode_cost(registered.map_or(
+                proposed,
+                |(memory_kib, iterations, parallelism)| Argon2Cost {
+                    memory_kib,
+                    iterations,
+                    parallelism,
+                },
+            ));
+            sqlx::query("INSERT INTO server_settings (key, value) VALUES (?, ?)")
+                .bind(KEY)
+                .bind(&encoded)
+                .execute(&mut *tx)
+                .await?;
+            encoded
+        }
+    };
+    tx.commit().await?;
     let mut fields = stored
         .chunks_exact(4)
         .filter_map(|b| b.try_into().ok().map(u32::from_le_bytes));
@@ -353,6 +376,14 @@ pub async fn pinned_client_kdf(
         );
     }
     Ok(pinned)
+}
+
+/// KDF のコストを `server_settings` に入れる形（`u32` のリトルエンディアン 3 つ）にする。
+fn encode_cost(cost: Argon2Cost) -> Vec<u8> {
+    [cost.memory_kib, cost.iterations, cost.parallelism]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
 }
 
 /// 現在時刻（UNIX エポックからのミリ秒）。
@@ -454,6 +485,31 @@ mod tests {
         assert_eq!(options.get_min_connections(), 1);
         assert_eq!(options.get_idle_timeout(), None);
         assert_eq!(options.get_max_lifetime(), None);
+    }
+
+    /// 作らない（`mode=rw`）ときも、既にある DB ファイルと付随ファイルを開く前に 0600 にする。
+    #[cfg(unix)]
+    #[test]
+    fn existing_files_are_restricted_before_opening() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            std::env::temp_dir().join(format!("serk-db-perm-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("serk.db");
+        let wal = dir.join("serk.db-wal");
+        for f in [&path, &wal] {
+            std::fs::write(f, b"").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let DbTarget::File(db) = target(&format!("sqlite://{}?mode=rw", path.display())) else {
+            panic!("ファイル DB のはず");
+        };
+        db.prepare().unwrap();
+        for f in [&path, &wal] {
+            let mode = std::fs::metadata(f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", f.display());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 名前付きのインメモリ DB は、同じ名前のファイルの権限を変えない。
