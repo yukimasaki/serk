@@ -12,6 +12,10 @@ use rust_embed::RustEmbed;
 #[allow_missing = true]
 struct Assets;
 
+/// `build.rs` が作る `web/dist` の指紋。値は使わないが、参照することで
+/// `web/dist` が変わったときにこのクレートが再コンパイルされる。
+const _WEB_DIST_FINGERPRINT: &str = env!("SERK_WEB_DIST_FINGERPRINT");
+
 const PLACEHOLDER_HTML: &str = r#"<!doctype html>
 <html lang="ja">
 <head><meta charset="utf-8"><title>serk</title></head>
@@ -26,9 +30,8 @@ const PLACEHOLDER_HTML: &str = r#"<!doctype html>
 pub async fn serve(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
 
-    if !path.is_empty()
-        && let Some(file) = Assets::get(path)
-    {
+    // `if let ... && let` は Rust 1.88 以降の構文なので、rust-version（1.85）に合わせて入れ子にする。
+    if let Some(file) = Assets::get(path).filter(|_| !path.is_empty()) {
         let mime = mime_guess::from_path(path).first_or_octet_stream();
         let cache = if path.starts_with("assets/") {
             // Vite がハッシュ付きの名前で出力するので、長くキャッシュしてよい。

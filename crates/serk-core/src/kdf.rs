@@ -8,7 +8,7 @@
 //!
 //! Secret Key を知らない攻撃者は、サーバの DB が流出してもパスワードの総当たりを始められない。
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -48,7 +48,7 @@ impl KdfParams {
         }
     }
 
-    fn argon2(&self) -> Result<Argon2<'static>> {
+    fn argon2(&self) -> Result<(Argon2<'static>, usize)> {
         if self.salt.len() < MIN_SALT_LEN {
             return Err(Error::InvalidKdfParams);
         }
@@ -59,7 +59,11 @@ impl KdfParams {
             Some(KEY_LEN),
         )
         .map_err(|_| Error::InvalidKdfParams)?;
-        Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+        let block_count = params.block_count();
+        Ok((
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, params),
+            block_count,
+        ))
     }
 }
 
@@ -76,11 +80,20 @@ pub fn derive_keys(
     secret_key: &SecretKey,
     params: &KdfParams,
 ) -> Result<DerivedKeys> {
-    let argon2 = params.argon2()?;
+    let (argon2, block_count) = params.argon2()?;
+    // Argon2 の作業領域（既定で 64 MiB）にはパスワード由来の中間状態が残る。
+    // 自前で確保して渡し、成功時もエラー時もドロップ時にゼロ化する。
+    let mut memory = Zeroizing::new(vec![Block::default(); block_count]);
     let mut stretched = Zeroizing::new([0u8; KEY_LEN]);
     argon2
-        .hash_password_into(password, &params.salt, stretched.as_mut())
+        .hash_password_into_with_memory(
+            password,
+            &params.salt,
+            stretched.as_mut(),
+            memory.as_mut_slice(),
+        )
         .map_err(|_| Error::KeyDerivation)?;
+    drop(memory);
 
     let hk = Hkdf::<Sha256>::new(Some(secret_key.as_bytes()), stretched.as_ref());
 

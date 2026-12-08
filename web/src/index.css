@@ -28,3 +28,10 @@ body {
 .status-error {
   color: #c62828;
 }
+
+@media (prefers-color-scheme: dark) {
+  .status-error {
+    /* 暗い背景でも 4.5:1 以上のコントラストを保つ明るい赤 */
+    color: #ff8a80;
+  }
+}

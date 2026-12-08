@@ -15,8 +15,10 @@ pub enum Error {
     #[error("暗号エンベロープの書式が不正です: {0}")]
     MalformedEnvelope(&'static str),
     /// 対応していないエンベロープのバージョンまたはアルゴリズム。
-    #[error("対応していない暗号エンベロープです: {0}")]
-    UnsupportedEnvelope(String),
+    ///
+    /// 中身は未対応だった要素の名前（`version` / `algorithm`）だけで、入力値は含めない。
+    #[error("対応していない暗号エンベロープです（未対応の要素: {0}）")]
+    UnsupportedEnvelope(&'static str),
     /// 鍵や nonce の長さが不正。
     #[error("{what} の長さが不正です（期待値 {expected} バイト）")]
     InvalidLength { what: &'static str, expected: usize },

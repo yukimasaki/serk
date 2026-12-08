@@ -181,11 +181,11 @@ impl FromStr for Envelope {
 
         let version = match version {
             "v1" => Version::V1,
-            other => return Err(Error::UnsupportedEnvelope(format!("version={other}"))),
+            _ => return Err(Error::UnsupportedEnvelope("version")),
         };
         let algorithm = match algorithm {
             "xchacha20poly1305" => Algorithm::XChaCha20Poly1305,
-            other => return Err(Error::UnsupportedEnvelope(format!("algorithm={other}"))),
+            _ => return Err(Error::UnsupportedEnvelope("algorithm")),
         };
         let nonce: [u8; NONCE_LEN] = URL_SAFE_NO_PAD
             .decode(nonce)
@@ -338,18 +338,34 @@ mod tests {
             "v1:xchacha20poly1305:AAAA".parse::<Envelope>(),
             Err(Error::MalformedEnvelope(_))
         ));
-        assert!(matches!(
+        assert_eq!(
             "v9:xchacha20poly1305:AAAA:AAAA".parse::<Envelope>(),
-            Err(Error::UnsupportedEnvelope(_))
-        ));
-        assert!(matches!(
+            Err(Error::UnsupportedEnvelope("version"))
+        );
+        assert_eq!(
             "v1:aes256gcm:AAAA:AAAA".parse::<Envelope>(),
-            Err(Error::UnsupportedEnvelope(_))
-        ));
+            Err(Error::UnsupportedEnvelope("algorithm"))
+        );
         assert!(matches!(
             "v1:xchacha20poly1305:AAAA:AAAAAAAAAAAAAAAAAAAAAAAAAA".parse::<Envelope>(),
             Err(Error::InvalidLength { what: "nonce", .. })
         ));
+    }
+
+    #[test]
+    fn parse_errors_do_not_echo_input() {
+        // 暗号文の代わりに同じ形の平文を誤って渡しても、エラーに入力が残らない。
+        for input in [
+            "API_TOKEN:hunter2:AAAA:AAAA",
+            "v1:hunter2:AAAA:AAAA",
+            "v1:xchacha20poly1305:hunter2!:AAAA",
+            "hunter2",
+        ] {
+            let err = input.parse::<Envelope>().unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(!shown.contains("API_TOKEN"), "{shown}");
+        }
     }
 
     #[test]

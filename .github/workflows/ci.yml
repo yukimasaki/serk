@@ -35,6 +35,32 @@ jobs:
         run: cargo test --workspace
       - name: cargo check（wasm32）
         run: cargo check -p serk-wasm --target wasm32-unknown-unknown
+      - name: Cargo.lock の wasm-bindgen のバージョンを読む
+        id: wasm-bindgen
+        run: |
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
+      - name: cargo test（wasm32、Node.js 上で golden vector を実行）
+        run: cargo test -p serk-wasm --target wasm32-unknown-unknown
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+
+  msrv:
+    name: 最低 Rust バージョン（rust-version = 1.85）でのビルド
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Cargo.toml の workspace.package.rust-version と合わせる
+          toolchain: "1.85"
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check --workspace --all-targets
+        run: cargo +1.85 check --workspace --all-targets
 
   web:
     name: WebUI（typecheck・lint・test・build）
