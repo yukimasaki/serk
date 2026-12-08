@@ -13,7 +13,7 @@
 - **Windows Hello × WSL2 連携**：Windows 常駐エージェント + WSL2 interop ブリッジ経由の IPC、Vault 単位の段階承認
 - **CLI 体験**：1Password CLI（`op`）型の汎用読み書き（`item` / `read` / `run` / `inject`）＋ テンプレート展開・検証エンジン（テンプレート定義は各利用側リポジトリに同梱）
 - **ストレージ**：SQLite 既定（単一バイナリ＋単一ファイル運用）、将来 PostgreSQL へ拡張可能
-- **ライセンス**：`MIT OR Apache-2.0`
+- **ライセンス**：`Apache-2.0`
 
 ## ドキュメント
 
