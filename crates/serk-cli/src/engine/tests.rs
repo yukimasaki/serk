@@ -37,7 +37,7 @@ fn statuses(plan: &Plan) -> Vec<(&str, VarStatus)> {
 fn run(manifest: &Manifest, only: Option<&str>, resolver: &MockResolver) -> Vec<String> {
     let only = only.map(|o| parse_only(o).unwrap());
     let plan = plan(manifest, "t", only.as_deref(), resolver, &FileInspector).unwrap();
-    execute(&plan, resolver).unwrap()
+    execute(&plan, resolver, &FileInspector).unwrap()
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn missing_required_stops_before_writing() {
     )
     .unwrap();
     assert!(plan.has_missing_required());
-    let err = execute(&plan, &resolver).unwrap_err();
+    let err = execute(&plan, &resolver, &FileInspector).unwrap_err();
     assert!(matches!(&err, EngineError::MissingRequired(v) if v == &["DB"]));
     assert!(dir.names().is_empty());
 }
@@ -137,7 +137,7 @@ fn protect_overwrite_keeps_existing_value() {
     let resolver = resolver();
     let plan = plan(&manifest, "t", None, &resolver, &FileInspector).unwrap();
     assert_eq!(plan.entries()[1].status, VarStatus::ProtectedExisting);
-    assert_eq!(execute(&plan, &resolver).unwrap(), ["DB"]);
+    assert_eq!(execute(&plan, &resolver, &FileInspector).unwrap(), ["DB"]);
     assert_eq!(
         dir.read(".env"),
         "KEY='keep-me'\nMANUAL=1\nDB='SECRETVALUE-db'\n"
@@ -186,7 +186,7 @@ fn unsafe_dotenv_values_stop_without_leaking() {
         let manifest = file_manifest(dir.path());
         for only in [None, Some(vec!["DB".to_owned()])] {
             let plan = plan(&manifest, "t", only.as_deref(), &resolver, &FileInspector).unwrap();
-            let err = execute(&plan, &resolver).unwrap_err();
+            let err = execute(&plan, &resolver, &FileInspector).unwrap_err();
             let shown = format!("{err} {err:?}");
             assert!(shown.contains("DB"), "{shown}");
             assert!(!shown.contains("SECRETVALUE"), "{shown}");
@@ -220,7 +220,7 @@ fn unparseable_destination_protects_and_refuses_merge() {
     let plan = plan(&manifest, "t", None, &resolver, &FileInspector).unwrap();
     assert_eq!(plan.entries()[1].status, VarStatus::ProtectedExisting);
     assert!(matches!(
-        execute(&plan, &resolver),
+        execute(&plan, &resolver, &FileInspector),
         Err(EngineError::Unparseable(_))
     ));
     assert_eq!(dir.read("s.json"), "not json");
@@ -254,11 +254,22 @@ mod pipe {
             let manifest = manifest(dir.path(), RECORD, format, VARS);
             let resolver = resolver();
             let plan = plan(&manifest, "t", None, &resolver, &Absent).unwrap();
-            execute(&plan, &resolver).unwrap();
+            execute(&plan, &resolver, &Absent).unwrap();
             assert_eq!(dir.read("stdin.txt"), expected);
             assert_eq!(dir.read("args.txt"), "arg0\narg1\n");
             assert_eq!(dir.names(), ["args.txt", "stdin.txt"]);
         }
+    }
+
+    #[test]
+    fn protected_var_that_appears_after_planning_is_not_piped() {
+        let dir = TempDir::new();
+        let manifest = manifest(dir.path(), RECORD, "json", VARS);
+        let resolver = resolver();
+        let plan = plan(&manifest, "t", None, &resolver, &Absent).unwrap();
+        let err = execute(&plan, &resolver, &FileInspector).unwrap_err();
+        assert!(matches!(err, EngineError::ProtectedChanged(v) if v == ["KEY"]));
+        assert!(dir.names().is_empty());
     }
 
     #[test]
@@ -279,10 +290,46 @@ mod pipe {
             let manifest = manifest(dir.path(), command, "json", VARS);
             let resolver = resolver();
             let plan = plan(&manifest, "t", None, &resolver, &Absent).unwrap();
-            let err = execute(&plan, &resolver).unwrap_err();
+            let err = execute(&plan, &resolver, &Absent).unwrap_err();
             assert!(!format!("{err} {err:?}").contains("SECRETVALUE"));
         }
     }
+}
+
+#[test]
+fn protected_var_added_after_planning_is_not_overwritten() {
+    for only in [None, Some(vec!["KEY".to_owned(), "DB".to_owned()])] {
+        let dir = TempDir::new();
+        let manifest = file_manifest(dir.path());
+        let resolver = resolver();
+        let plan = plan(&manifest, "t", only.as_deref(), &resolver, &FileInspector).unwrap();
+        std::fs::write(dir.path().join(".env"), "KEY='added-later'\n").unwrap();
+        let err = execute(&plan, &resolver, &FileInspector).unwrap_err();
+        assert!(matches!(err, EngineError::ProtectedChanged(v) if v == ["KEY"]));
+        assert_eq!(dir.read(".env"), "KEY='added-later'\n");
+    }
+}
+
+#[test]
+fn ambiguous_dotenv_is_not_merged() {
+    let dir = TempDir::new();
+    let original = "A=\"x\\\"\nKEY=\"keep\"\n";
+    std::fs::write(dir.path().join(".env"), original).unwrap();
+    let resolver = resolver();
+    let plan = plan(
+        &file_manifest(dir.path()),
+        "t",
+        None,
+        &resolver,
+        &FileInspector,
+    )
+    .unwrap();
+    assert_eq!(plan.entries()[1].status, VarStatus::ProtectedExisting);
+    assert!(matches!(
+        execute(&plan, &resolver, &FileInspector),
+        Err(EngineError::Unparseable(_))
+    ));
+    assert_eq!(dir.read(".env"), original);
 }
 
 #[test]

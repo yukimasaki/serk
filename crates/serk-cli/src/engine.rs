@@ -4,14 +4,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
 use crate::dotenv::{self, MergeError, Rejected};
+use crate::json;
 use crate::manifest::{Destination, Format, Manifest, Target};
-use crate::output::{self, OutputError};
+use crate::output::{self, Expect, OutputError, SecretFile};
 use crate::resolver::{ResolveError, SecretResolver};
 use crate::uri::SecretRef;
 
@@ -27,6 +28,11 @@ pub enum EngineError {
     MissingRequired(Vec<String>),
     #[error("計画のあとで参照先が無くなりました: {0}")]
     Vanished(String),
+    #[error(
+        "計画のあとで、上書き禁止の変数が配布先に現れたか確かめられなくなりました。計画からやり直してください: {}",
+        .0.join(", ")
+    )]
+    ProtectedChanged(Vec<String>),
     #[error("`.env` に安全に書き出せない値があります: {}", describe(.0))]
     UnsafeDotenv(Rejected),
     #[error("既存の {0} を解釈できないため、一部だけを書き換えられません")]
@@ -100,19 +106,28 @@ impl DestinationInspector for FileInspector {
         let Destination::File { path, .. } = destination else {
             return Presence::Unknown;
         };
-        let found = match read_existing(path) {
-            Ok(None) => Some(false),
-            Ok(Some(text)) => match format {
-                Format::Dotenv => dotenv::contains_key(&text, var).ok(),
-                Format::Json => parse_json(&text).map(|map| map.contains_key(var)),
-            },
-            Err(_) => None,
-        };
-        match found {
-            Some(true) => Presence::Present,
-            Some(false) => Presence::Absent,
-            None => Presence::Unknown,
+        match output::read_secret_file(path) {
+            Ok(content) => presence_in(content.as_deref().map(Vec::as_slice), format, var),
+            Err(_) => Presence::Unknown,
         }
+    }
+}
+
+/// ファイルの内容（無ければ `None`）に変数があるかを返す。
+fn presence_in(content: Option<&[u8]>, format: Format, var: &str) -> Presence {
+    let Some(content) = content else {
+        return Presence::Absent;
+    };
+    let found = std::str::from_utf8(content)
+        .ok()
+        .and_then(|text| match format {
+            Format::Dotenv => dotenv::contains_key(text, var).ok(),
+            Format::Json => json::parse_string_object(text).map(|map| map.contains_key(var)),
+        });
+    match found {
+        Some(true) => Presence::Present,
+        Some(false) => Presence::Absent,
+        None => Presence::Unknown,
     }
 }
 
@@ -121,6 +136,7 @@ pub struct PlanEntry {
     pub name: String,
     pub reference: SecretRef,
     pub status: VarStatus,
+    pub protect_overwrite: bool,
 }
 
 /// 1 つのターゲットの配布計画。
@@ -240,6 +256,7 @@ pub fn plan(
             name: name.clone(),
             reference: spec.reference.clone(),
             status,
+            protect_overwrite: spec.protect_overwrite,
         });
     }
     Ok(Plan {
@@ -333,7 +350,13 @@ pub fn check(
 /// - 送る変数が 1 つも無ければ、ファイルもコマンドも触らない。
 /// - ファイルは原則として全体を作り直す。`--only` を使った場合と、上書き禁止で送らない変数が
 ///   ある場合は、送る変数の行だけを差し替えて、ほかは残す。
-pub fn execute(plan: &Plan, resolver: &dyn SecretResolver) -> Result<Vec<String>, EngineError> {
+/// - 上書き禁止の変数は、書き込む直前にもう一度確かめる。ファイルは、確かめた内容のまま
+///   変わっていない場合にだけ置き換える。
+pub fn execute(
+    plan: &Plan,
+    resolver: &dyn SecretResolver,
+    inspector: &dyn DestinationInspector,
+) -> Result<Vec<String>, EngineError> {
     let missing: Vec<String> = plan
         .names_with(VarStatus::MissingRequired)
         .map(|e| e.name.clone())
@@ -354,27 +377,49 @@ pub fn execute(plan: &Plan, resolver: &dyn SecretResolver) -> Result<Vec<String>
     }
     let vars: Vec<(&str, &str)> = values.iter().map(|(n, v)| (*n, v.as_str())).collect();
 
+    // 計画で「送らない」と決めたもの以外の上書き禁止の変数は、配布先に無いはずのもの。
+    let unprotected = |presence: &dyn Fn(&str) -> Presence| {
+        let changed: Vec<String> = plan
+            .entries
+            .iter()
+            .filter(|e| e.protect_overwrite && e.status != VarStatus::ProtectedExisting)
+            .filter(|e| presence(&e.name) != Presence::Absent)
+            .map(|e| e.name.clone())
+            .collect();
+        if changed.is_empty() {
+            Ok(())
+        } else {
+            Err(EngineError::ProtectedChanged(changed))
+        }
+    };
+
     match &plan.destination {
         Destination::Command { argv, cwd } => {
             let content = render(plan.format, &vars)?;
+            unprotected(&|var| inspector.presence(&plan.destination, plan.format, var))?;
             output::pipe_to_command(argv, cwd, &content)?;
         }
         Destination::File { path, mode } => {
-            let keep_others =
-                plan.partial || plan.names_with(VarStatus::ProtectedExisting).count() > 0;
-            let existing = if keep_others {
-                read_existing(path).map_err(|source| EngineError::ReadExisting {
+            let file = SecretFile::lock(path)?;
+            // 判定、マージ、置き換え前の照合に、同じ内容を使う。
+            let snapshot =
+                output::read_secret_file(path).map_err(|source| EngineError::ReadExisting {
                     path: path.clone(),
                     source,
-                })?
-            } else {
-                None
-            };
-            let content = match existing {
-                Some(existing) => merge(plan.format, path, &existing, &vars)?,
+                })?;
+            let current = snapshot.as_deref().map(Vec::as_slice);
+            unprotected(&|var| presence_in(current, plan.format, var))?;
+            let keep_others =
+                plan.partial || plan.names_with(VarStatus::ProtectedExisting).count() > 0;
+            let content = match current.filter(|_| keep_others) {
+                Some(existing) => merge(plan.format, path, existing, &vars)?,
                 None => render(plan.format, &vars)?,
             };
-            output::write_secret_file(path, &content, *mode)?;
+            file.replace(
+                &content,
+                *mode,
+                current.map_or(Expect::Absent, Expect::Content),
+            )?;
         }
     }
     Ok(values.iter().map(|(n, _)| (*n).to_owned()).collect())
@@ -393,10 +438,11 @@ fn render(format: Format, vars: &[(&str, &str)]) -> Result<Zeroizing<Vec<u8>>, E
 fn merge(
     format: Format,
     path: &Path,
-    existing: &str,
+    existing: &[u8],
     vars: &[(&str, &str)],
 ) -> Result<Zeroizing<Vec<u8>>, EngineError> {
     let unparseable = || EngineError::Unparseable(path.to_owned());
+    let existing = std::str::from_utf8(existing).map_err(|_| unparseable())?;
     match format {
         Format::Dotenv => {
             let text = dotenv::merge(existing, vars).map_err(|err| match err {
@@ -406,7 +452,7 @@ fn merge(
             Ok(Zeroizing::new(text.as_bytes().to_vec()))
         }
         Format::Json => {
-            let old = parse_json(existing).ok_or_else(unparseable)?;
+            let old = json::parse_string_object(existing).ok_or_else(unparseable)?;
             let mut map: BTreeMap<&str, &str> =
                 old.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             map.extend(vars.iter().copied());
@@ -425,28 +471,6 @@ fn to_json(map: &BTreeMap<&str, &str>) -> Result<Zeroizing<Vec<u8>>, EngineError
     serde_json::to_writer_pretty(&mut *out, map).map_err(|_| EngineError::Json)?;
     out.push(b'\n');
     Ok(out)
-}
-
-/// 値がすべて文字列の JSON オブジェクトだけを受け付ける。
-fn parse_json(text: &str) -> Option<BTreeMap<String, Zeroizing<String>>> {
-    let map: BTreeMap<String, String> = serde_json::from_str(text).ok()?;
-    Some(
-        map.into_iter()
-            .map(|(k, v)| (k, Zeroizing::new(v)))
-            .collect(),
-    )
-}
-
-fn read_existing(path: &Path) -> io::Result<Option<Zeroizing<String>>> {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let capacity = usize::try_from(file.metadata()?.len()).unwrap_or(0) + 1;
-    let mut text = Zeroizing::new(String::with_capacity(capacity));
-    file.read_to_string(&mut text)?;
-    Ok(Some(text))
 }
 
 #[cfg(test)]

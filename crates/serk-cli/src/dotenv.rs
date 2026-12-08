@@ -97,7 +97,7 @@ pub fn render(vars: &[(&str, &str)]) -> Result<Zeroizing<String>, Rejected> {
     Ok(out)
 }
 
-/// 既存ファイルを解釈できない（引用符が閉じていない）。
+/// 既存ファイルを、どの読み手でも同じに解釈できるとは言えない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unparseable;
 
@@ -123,39 +123,58 @@ fn parse_assignment(line: &str) -> Option<(&str, &str)> {
     (!key.is_empty()).then(|| (key, value.trim_start_matches([' ', '\t'])))
 }
 
-fn closes(text: &str, quote: char) -> bool {
-    let mut escaped = false;
-    for c in text.chars() {
-        if c == quote && !escaped {
-            return true;
-        }
-        escaped = c == '\\' && !escaped;
+/// 閉じの引用符を探す。見つかれば、その後ろの文字列を返す。
+///
+/// 直前がバックスラッシュの引用符は、そこで閉じる読み手と閉じない読み手があるので判定しない。
+fn after_close(text: &str, quote: char) -> Result<Option<&str>, Unparseable> {
+    match text.find(quote) {
+        None => Ok(None),
+        Some(at) if text[..at].ends_with('\\') => Err(Unparseable),
+        Some(at) => Ok(Some(&text[at + 1..])),
     }
-    false
 }
 
-/// 値が引用符で始まり、同じ行で閉じていなければ、その引用符を返す。
-fn open_quote(value: &str) -> Option<char> {
-    let quote = value
-        .chars()
-        .next()
-        .filter(|c| matches!(c, '"' | '\'' | '`'))?;
-    (!closes(&value[1..], quote)).then_some(quote)
+/// 閉じの引用符の後ろに置けるのは、空白とコメントだけ。
+fn require_end(rest: &str) -> Result<(), Unparseable> {
+    let rest = rest.trim_start();
+    if rest.is_empty() || rest.starts_with('#') {
+        Ok(())
+    } else {
+        Err(Unparseable)
+    }
 }
 
+/// 行をコメント・空行・代入に分ける。どれでもない行があるファイルは判定しない
+/// （読み手によって、前後の行とつなげて代入とみなすことがある）。
 fn scan(text: &str) -> Result<Vec<Entry<'_>>, Unparseable> {
+    // 単独の CR や U+2028 / U+2029 を改行とみなす読み手がある。
+    let lone_cr = text
+        .match_indices('\r')
+        .any(|(at, _)| !text[at + 1..].starts_with('\n'));
+    if lone_cr || text.contains(['\u{2028}', '\u{2029}']) {
+        return Err(Unparseable);
+    }
     let mut entries = Vec::new();
     let mut lines = text.split_inclusive('\n');
     let mut start = 0;
     while let Some(line) = lines.next() {
         let mut end = start + line.len();
         let assignment = parse_assignment(line);
-        if let Some(quote) = assignment.and_then(|(_, value)| open_quote(value)) {
-            loop {
-                let next = lines.next().ok_or(Unparseable)?;
-                end += next.len();
-                if closes(next, quote) {
-                    break;
+        match assignment {
+            None => require_end(line.trim_start_matches('\u{feff}'))?,
+            Some((_, value)) => {
+                let quote = value
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, '"' | '\'' | '`'));
+                if let Some(quote) = quote {
+                    let mut rest = after_close(&value[1..], quote)?;
+                    while rest.is_none() {
+                        let next = lines.next().ok_or(Unparseable)?;
+                        end += next.len();
+                        rest = after_close(next, quote)?;
+                    }
+                    require_end(rest.unwrap_or_default())?;
                 }
             }
         }
@@ -262,6 +281,26 @@ mod tests {
         );
         assert_eq!(contains_key(existing, "A"), Ok(true));
         assert_eq!(contains_key(existing, "B"), Ok(false));
+    }
+
+    #[test]
+    fn ambiguous_files_are_unparseable() {
+        let cases = [
+            // Node.js は `\"` で閉じ、ほかの読み手は次の行まで値とみなしうる。
+            "A=\"x\\\"\nKEY=\"keep\"\n",
+            "A='x\\'\nKEY='keep'\n",
+            "A=\"x\nB=1\" junk\nKEY=1\n",
+            "A=\"a\"b\"\n",
+            "A=\n\"x\nKEY=1\"\n",
+            "KEY\n=1\n",
+            "A=1\rKEY=2\n",
+            "A=1\u{2028}KEY=2\n",
+        ];
+        for text in cases {
+            assert_eq!(contains_key(text, "KEY"), Err(Unparseable), "{text:?}");
+        }
+        let fine = "\u{feff}# c\r\n\r\nA=\"x\" # c\r\nB=a\\\nKEY=1\r\n";
+        assert_eq!(contains_key(fine, "KEY"), Ok(true));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 pub mod dotenv;
 pub mod engine;
 pub mod inject;
+pub mod json;
 pub mod manifest;
 pub mod output;
 pub mod resolver;
