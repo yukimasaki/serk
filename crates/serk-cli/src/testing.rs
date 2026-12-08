@@ -79,3 +79,351 @@ impl Drop for TempDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 通しのテストの土台：実際のサーバ、台本どおりに答える端末、エージェントの代わりのブリッジ
+// ---------------------------------------------------------------------------
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use serk_core::{ItemPayload, MasterKey, SecretKey};
+
+use crate::agent::Caller;
+use crate::api::Client;
+use crate::prompt::{PromptError, Prompter};
+use crate::session::Ctx;
+use crate::state::{Account, AgentConfig, Home, KdfDto, Mode};
+
+/// テストの中で動かす `serk-server`（インメモリ DB、Argon2id は最小のコスト）。
+pub struct TestServer {
+    pub url: String,
+    _rt: tokio::runtime::Runtime,
+}
+
+impl TestServer {
+    pub fn start() -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let url = rt.block_on(async {
+            let pool = serk_server::db::connect_in_memory().await.unwrap();
+            let state =
+                serk_server::AppState::new(pool, serk_server::config::Settings::for_tests())
+                    .await
+                    .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, serk_server::router(state)).await.unwrap();
+            });
+            format!("http://{addr}")
+        });
+        Self { url, _rt: rt }
+    }
+}
+
+/// 台本どおりに答える端末。
+#[derive(Default)]
+pub struct Scripted {
+    answers: RefCell<VecDeque<String>>,
+    pub asked: RefCell<Vec<String>>,
+    pub shown: RefCell<Vec<String>>,
+    pub fail_show: bool,
+}
+
+impl Scripted {
+    pub fn new(answers: &[&str]) -> Rc<Self> {
+        Rc::new(Self {
+            answers: RefCell::new(answers.iter().map(|a| (*a).to_owned()).collect()),
+            ..Self::default()
+        })
+    }
+}
+
+impl Prompter for Rc<Scripted> {
+    fn hidden(&self, prompt: &str) -> Result<zeroize::Zeroizing<String>, PromptError> {
+        self.asked.borrow_mut().push(prompt.to_owned());
+        self.answers
+            .borrow_mut()
+            .pop_front()
+            .map(zeroize::Zeroizing::new)
+            .ok_or(PromptError::Cancelled)
+    }
+
+    fn visible(&self, prompt: &str) -> Result<String, PromptError> {
+        self.asked.borrow_mut().push(prompt.to_owned());
+        self.answers
+            .borrow_mut()
+            .pop_front()
+            .ok_or(PromptError::Cancelled)
+    }
+
+    fn show_secret(&self, text: &str) -> Result<(), PromptError> {
+        if self.fail_show {
+            return Err(PromptError::NoTty);
+        }
+        self.shown.borrow_mut().push(text.to_owned());
+        Ok(())
+    }
+}
+
+pub const PASSWORD: &str = "correct horse battery";
+pub const EMAIL: &str = "dev@example.com";
+
+/// サーバに登録してログインした状態の端末。KDF はテスト用の最小のコスト。
+pub struct Fixture {
+    pub server: TestServer,
+    pub dir: TempDir,
+    pub home: Home,
+    pub sk: SecretKey,
+    pub master: MasterKey,
+    pub account: Account,
+}
+
+impl Fixture {
+    pub fn new(mode: Mode) -> Self {
+        let server = TestServer::start();
+        let dir = TempDir::new();
+        let home = Home::new(dir.path().join("home"));
+        home.ensure_dir().unwrap();
+        let sk = SecretKey::generate().unwrap();
+        let mut salt = vec![0u8; 16];
+        getrandom::getrandom(&mut salt).unwrap();
+        let params = serk_core::KdfParams {
+            memory_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+            salt,
+        };
+        let kdf = KdfDto {
+            memory_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+            salt: URL_SAFE_NO_PAD.encode(&params.salt),
+        };
+        let derived = serk_core::derive_keys(PASSWORD.as_bytes(), &sk, &params).unwrap();
+        let auth = URL_SAFE_NO_PAD.encode(derived.auth_key.as_bytes());
+        let client = Client::new(&server.url);
+        client.register(EMAIL, &kdf, &auth).unwrap();
+        let session = client.login(EMAIL, &auth, "test").unwrap();
+        let account = Account {
+            tag: Account::tag_for(&server.url, EMAIL, home.dir()),
+            server: server.url.clone(),
+            email: EMAIL.into(),
+            kdf,
+            device_name: "test".into(),
+            mode,
+            agent: None,
+            logged_out: false,
+        };
+        home.save_account(&account).unwrap();
+        home.save_session(&session).unwrap();
+        home.save_cache(&crate::state::Cache::default()).unwrap();
+        Self {
+            server,
+            dir,
+            home,
+            sk,
+            master: derived.master_key,
+            account,
+        }
+    }
+
+    pub fn ctx(&self, prompter: Rc<Scripted>) -> Ctx {
+        Ctx {
+            home: self.home.clone(),
+            caller: Caller::default(),
+            no_sync: false,
+            prompter: Box::new(prompter),
+        }
+    }
+
+    pub fn reload(&mut self) {
+        self.account = self.home.account().unwrap();
+    }
+
+    /// Master Key で Vault を作る（サーバに直接）。ID を返す。
+    pub fn create_vault(&self, name: &str) -> String {
+        let id = format!("v{}", rand_hex());
+        let vk = serk_core::generate_vault_key().unwrap();
+        let wrapped = serk_core::wrap_vault_key(&self.master, &id, &vk).unwrap();
+        let meta = serk_core::encrypt_vault_metadata(
+            &vk,
+            &id,
+            &serk_core::VaultMetadata {
+                name: name.into(),
+                description: String::new(),
+            },
+        )
+        .unwrap();
+        crate::session::with_api(&self.home, &self.account, |api| {
+            api.create_vault(&id, &meta.to_string(), &wrapped.to_string())
+        })
+        .unwrap();
+        crate::session::sync_now(&self.home, &self.account).unwrap();
+        id
+    }
+
+    /// Master Key でアイテムを作る（サーバに直接）。ID と中身を返す。
+    pub fn create_item(&self, vault_id: &str, title: &str) -> (String, ItemPayload) {
+        let cache = self.home.load_cache().unwrap();
+        let v = cache.vaults[vault_id].clone();
+        let vk = crate::keys::unwrap_vault_key(&self.master, &v).unwrap();
+        let id = format!("i{}", rand_hex());
+        let mut payload = ItemPayload::new("secret_bundle", title);
+        payload.sections.push(serk_core::Section {
+            name: String::new(),
+            fields: vec![serk_core::Field {
+                name: "token".into(),
+                value: format!("{title}-token"),
+                field_type: serk_core::FieldType::Hidden,
+                protected: false,
+            }],
+        });
+        let env = serk_core::encrypt_item(&vk, vault_id, &id, &payload).unwrap();
+        crate::session::with_api(&self.home, &self.account, |api| {
+            api.create_item(vault_id, &id, &env.to_string(), v.generation)
+        })
+        .unwrap();
+        crate::session::sync_now(&self.home, &self.account).unwrap();
+        (id, payload)
+    }
+
+    /// Linux の鍵束に Master Key と Secret Key を置く（解錠した状態）。
+    pub fn unlock_keyring(&self) {
+        crate::session::keyring_unlock(&self.account, &self.master, &self.sk, 300).unwrap();
+    }
+
+    /// 方式をエージェントに変え、代わりのブリッジを使う。
+    pub fn use_fake_agent(&mut self) -> FakeAgent {
+        let fake = FakeAgent::new(self.dir.path());
+        self.account.mode = Mode::Agent;
+        let cache = self.home.load_cache().unwrap();
+        self.account.agent = Some(AgentConfig {
+            bridge: fake.script.clone(),
+            pipe: None,
+            sealed_secret_key: Some("sealed".into()),
+            sealed_vault_names: None,
+            stored: cache
+                .vaults
+                .values()
+                .map(|v| (v.id.clone(), crate::state::StoredVault::of(v)))
+                .collect(),
+        });
+        self.home.save_account(&self.account).unwrap();
+        fake.set_plaintext(crate::keys::SEALED_SECRET_KEY, self.sk.as_bytes());
+        fake
+    }
+
+    /// サーバの今の状態（同期したキャッシュ）。
+    pub fn server_state(&self) -> crate::state::Cache {
+        crate::session::sync_now(&self.home, &self.home.account().unwrap())
+            .unwrap()
+            .0
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for what in ["master-key", "secret-key"] {
+            let _ = crate::keyring::remove(&crate::keyring::name(&self.account.tag, what));
+        }
+    }
+}
+
+fn rand_hex() -> String {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b).unwrap();
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// エージェントの代わりのブリッジ。要求の `cmd` を `log` に書き、決まった応答を返す。
+///
+/// - `decrypt`：`pt-<item_id>` のファイル（base64）を平文として返す。無ければ `not_found`
+/// - `authorize`：`deny` のファイルがあれば `denied`
+/// - `encrypt`：エンベロープの代わりに `sealed` を返す
+/// - そのほか：`{"locked":false}`
+pub struct FakeAgent {
+    pub dir: PathBuf,
+    pub script: PathBuf,
+}
+
+impl FakeAgent {
+    fn new(base: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = base.join("fake-agent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("bridge.sh");
+        let d = dir.display();
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"v":1,"id":\([0-9]*\).*/\1/p')
+  cmd=$(printf '%s' "$line" | sed -n 's/^{{"v":1,"id":[0-9]*,"cmd":"\([a-z_]*\)".*/\1/p')
+  item=$(printf '%s' "$line" | sed -n 's/.*"item_id":"\([^"]*\)".*/\1/p')
+  echo "$cmd $item" >> '{d}/log'
+  case "$cmd" in
+    authorize)
+      if [ -f '{d}/deny' ]; then
+        printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"denied","message":"denied"}}}}\n' "$id"
+      else
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"allowed":true}}}}\n' "$id"
+      fi ;;
+    decrypt)
+      if [ -f "{d}/pt-$item" ]; then
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"plaintext":"%s"}}}}\n' "$id" "$(cat "{d}/pt-$item")"
+      else
+        printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"not_found","message":"x"}}}}\n' "$id"
+      fi ;;
+    encrypt)
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"envelope":"sealed"}}}}\n' "$id" ;;
+    *)
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id" ;;
+  esac
+done
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self { dir, script }
+    }
+
+    pub fn set_plaintext(&self, item_id: &str, plaintext: &[u8]) {
+        std::fs::write(self.dir.join(format!("pt-{item_id}")), STANDARD.encode(plaintext)).unwrap();
+    }
+
+    pub fn set_item(&self, item_id: &str, payload: &ItemPayload) {
+        self.set_plaintext(item_id, &serde_json::to_vec(payload).unwrap());
+    }
+
+    pub fn deny(&self, deny: bool) {
+        let p = self.dir.join("deny");
+        if deny {
+            std::fs::write(p, "").unwrap();
+        } else {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// 受けた要求（`cmd item_id`）。
+    pub fn log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn clear_log(&self) {
+        let _ = std::fs::remove_file(self.dir.join("log"));
+    }
+}

@@ -17,7 +17,7 @@ use serk_core::{Envelope, ItemPayload, MasterKey, SymmetricKey};
 use zeroize::Zeroizing;
 
 use crate::agent::{Kind, Link};
-use crate::state::CachedVault;
+use crate::state::{AgentConfig, CachedVault, StoredVault};
 
 /// エージェントの端末鍵の `key_id`。
 pub fn device_key_id(tag: &str) -> String {
@@ -98,16 +98,27 @@ pub struct AgentKeys {
     tag: String,
     sealed_names: Option<String>,
     names: Option<BTreeMap<String, String>>,
+    /// 名前の一覧を作ったときの Vault の世代・版。今のキャッシュと違う Vault の名前は使わない。
+    stored: BTreeMap<String, StoredVault>,
 }
 
 impl AgentKeys {
-    pub fn new(link: Link, tag: String, sealed_names: Option<String>) -> Self {
+    pub fn new(link: Link, tag: String, config: &AgentConfig) -> Self {
         Self {
             link,
             tag,
-            sealed_names,
+            sealed_names: config.sealed_vault_names.clone(),
             names: None,
+            stored: config.stored.clone(),
         }
+    }
+
+    /// 預けたときから世代・版が変わっていない Vault の名前。
+    fn current_name(&mut self, vault: &CachedVault) -> anyhow::Result<Option<String>> {
+        if self.stored.get(&vault.id) != Some(&StoredVault::of(vault)) {
+            return Ok(None);
+        }
+        Ok(self.names()?.get(&vault.id).cloned())
     }
 
     fn names(&mut self) -> anyhow::Result<&BTreeMap<String, String>> {
@@ -176,7 +187,16 @@ impl Keys {
                 let key = k.vault_key(vault)?.clone();
                 decrypt_vault_name(&key, vault).map(Some)
             }
-            Keys::Agent(a) => Ok(a.names()?.get(&vault.id).cloned()),
+            Keys::Agent(a) => a.current_name(vault),
+        }
+    }
+
+    /// サーバの状態だけを変える操作（削除・完全削除・ゴミ箱からの復元）の前に、書き込みを
+    /// 承認させる。エージェントの方式だけ。Linux の鍵束の方式では、解錠していれば通る。
+    pub fn authorize_write(&mut self, vault: &CachedVault, item_id: &str) -> anyhow::Result<()> {
+        match self {
+            Keys::Local(_) => Ok(()),
+            Keys::Agent(a) => Ok(a.link.authorize(&vault.id, item_id, "write")?),
         }
     }
 
@@ -310,6 +330,34 @@ mod tests {
             },
             vk,
         )
+    }
+
+    #[test]
+    fn agent_names_of_changed_vaults_are_not_used() {
+        let master = MasterKey::from_bytes([5u8; 32]);
+        let (mut v, _) = vault(&master, "v1", "dev");
+        let mut cfg = AgentConfig {
+            sealed_vault_names: Some("sealed".into()),
+            ..AgentConfig::default()
+        };
+        cfg.stored
+            .insert("v1".into(), StoredVault { generation: 1, version: 1 });
+        // 名前の一覧を引きに行けば、ブリッジが無いので起動に失敗する。
+        let link = Link::new(
+            std::path::PathBuf::from("/nonexistent/serk-wsl-bridge.exe"),
+            None,
+            crate::agent::Caller::default(),
+        );
+        let mut keys = Keys::Agent(Box::new(AgentKeys::new(link, "t".into(), &cfg)));
+        // 名前を変えた（版が進んだ）・作り直した（世代が変わった）Vault の古い名前は使わない。
+        v.version = 2;
+        assert_eq!(keys.vault_name(&v).unwrap(), None);
+        v.version = 1;
+        v.generation = 5;
+        assert_eq!(keys.vault_name(&v).unwrap(), None);
+        // 変わっていなければ一覧を引きに行く（ここではブリッジが無いので失敗する）。
+        v.generation = 1;
+        assert!(keys.vault_name(&v).is_err());
     }
 
     #[test]

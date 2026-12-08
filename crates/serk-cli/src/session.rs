@@ -22,9 +22,9 @@ use crate::agent::{self, AgentError, Caller, Link};
 use crate::api::{ApiError, Authed, Client, normalize_server};
 use crate::keyring;
 use crate::keys::{self, Keys, LocalKeys};
-use crate::prompt;
+use crate::prompt::Prompter;
 use crate::secret_key;
-use crate::state::{Account, AgentConfig, Cache, Home, KdfDto, Mode};
+use crate::state::{Account, AgentConfig, Cache, Home, KdfDto, Mode, StoredVault};
 use crate::sync::{SyncOutcome, sync};
 
 /// 解錠の既定の有効時間（秒）。
@@ -38,6 +38,8 @@ pub struct Ctx {
     pub caller: Caller,
     /// 読み取りの前に同期しない（`--no-sync`）。
     pub no_sync: bool,
+    /// 利用者との対話（既定は制御端末）。
+    pub prompter: Box<dyn Prompter>,
 }
 
 const MASTER: &str = "master-key";
@@ -78,11 +80,9 @@ pub fn with_api<T>(
         .load_session()?
         .context("サーバのセッションがありません。`serk login` でログインしてください")?;
     let client = Client::new(&account.server);
-    let mut authed = Authed::new(&client, session);
+    // トークンの取り替えは、状態のフォルダのロックの中で行い、そこで保存される。
+    let mut authed = Authed::with_store(&client, session, home);
     let result = f(&mut authed);
-    if authed.refreshed {
-        home.save_session(&authed.session)?;
-    }
     if matches!(result, Err(ApiError::SessionExpired)) {
         home.remove_session()?;
     }
@@ -131,6 +131,7 @@ fn link_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
 
 /// 復号に使う鍵を用意する。ロック中ならエラー。
 pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
+    account.ensure_logged_in()?;
     match account.mode {
         Mode::Keyring => {
             let master = keyring::get(&keyring::name(&account.tag, MASTER))?
@@ -143,31 +144,28 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
             Ok(Keys::Local(LocalKeys::new(master)))
         }
         Mode::Agent => {
-            let sealed = account
-                .agent
-                .as_ref()
-                .and_then(|a| a.sealed_vault_names.clone());
+            let cfg = account.agent.clone().unwrap_or_default();
             Ok(Keys::Agent(Box::new(keys::AgentKeys::new(
                 link_for(ctx, account)?,
                 account.tag.clone(),
-                sealed,
+                &cfg,
             ))))
         }
     }
 }
 
-fn read_password(confirm: bool) -> anyhow::Result<Zeroizing<String>> {
-    let pw = prompt::hidden("マスターパスワード: ")?;
+fn read_password(ctx: &Ctx, confirm: bool) -> anyhow::Result<Zeroizing<String>> {
+    let pw = ctx.prompter.hidden("マスターパスワード: ")?;
     anyhow::ensure!(!pw.is_empty(), "マスターパスワードが空です");
     if confirm {
-        let again = prompt::hidden("マスターパスワード（確認）: ")?;
+        let again = ctx.prompter.hidden("マスターパスワード（確認）: ")?;
         anyhow::ensure!(*pw == *again, "確認のマスターパスワードが一致しません");
     }
     Ok(pw)
 }
 
-fn read_secret_key() -> anyhow::Result<SecretKey> {
-    let text = prompt::hidden("Secret Key: ")?;
+fn read_secret_key(ctx: &Ctx) -> anyhow::Result<SecretKey> {
+    let text = ctx.prompter.hidden("Secret Key: ")?;
     secret_key::parse(&text).context(
         "Secret Key の形が違います（`XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X` の 26 文字。区切りと小文字は省いてもよい）",
     )
@@ -263,25 +261,27 @@ fn check_other_account(home: &Home, server: &str, email: &str) -> anyhow::Result
     Ok(())
 }
 
-fn read_email(given: Option<String>) -> anyhow::Result<String> {
+fn read_email(ctx: &Ctx, given: Option<String>) -> anyhow::Result<String> {
     let email = match given {
         Some(e) => e,
-        None => prompt::visible("メールアドレス: ")?,
+        None => ctx.prompter.visible("メールアドレス: ")?,
     };
     let email = email.trim().to_lowercase();
     anyhow::ensure!(email.contains('@'), "メールアドレスの形式が違います");
     Ok(email)
 }
 
-/// `serk register`：アカウントを作り、Secret Key を表示してからログインする。
+/// `serk register`：Secret Key を作って端末に出し、利用者が控えたことを確かめてから
+/// アカウントを登録し、そのままログインする（WebUI と同じく、登録の API を呼ぶ前に表示する）。
 pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     let server = normalize_server(&args.server)?;
-    let email = read_email(args.email.clone())?;
+    let email = read_email(ctx, args.email.clone())?;
     check_other_account(&ctx.home, &server, &email)?;
     let mode = choose_mode(args.no_agent);
     let agent = prepare_agent(ctx, mode)?;
-    let password = read_password(true)?;
+    let password = read_password(ctx, true)?;
     let sk = SecretKey::generate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    show_and_confirm_secret_key(ctx, &sk)?;
     let mut salt = vec![0u8; 16];
     getrandom::getrandom(&mut salt).map_err(|_| anyhow::anyhow!("乱数を取れません"))?;
     let params = serk_core::KdfParams::recommended(salt);
@@ -293,31 +293,56 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     };
     let derived = derive(&params, &password, &sk)?;
     let client = Client::new(&server);
-    client
-        .register(&email, &dto, &auth_key_b64(&derived))
-        .map_err(api_error)?;
-    let shown = secret_key::format(&sk);
-    prompt::say(&format!(
-        "\nアカウントを作りました。次の Secret Key を、パスワードとは別の安全な場所に控えてください。\n\
+    if let Err(e) = client.register(&email, &dto, &auth_key_b64(&derived)) {
+        let unknown = !matches!(e, ApiError::Status { status, .. } if status < 500);
+        let err = api_error(e);
+        return Err(if unknown {
+            err.context(
+                "登録が済んだかどうか分かりません。済んでいれば、控えた Secret Key で `serk login` できます",
+            )
+        } else {
+            err
+        });
+    }
+    finish_login(ctx, &client, server, email, dto, derived, sk, agent, &args)
+}
+
+/// Secret Key を制御端末だけに出し、打ち直してもらって控えたことを確かめる。
+fn show_and_confirm_secret_key(ctx: &Ctx, sk: &SecretKey) -> anyhow::Result<()> {
+    let shown = secret_key::format(sk);
+    let text = Zeroizing::new(format!(
+        "\n次の Secret Key を、パスワードとは別の安全な場所に控えてください。\n\
          ほかの端末でログインするときに要ります。serk もサーバも、この値をあとから表示できません。\n\n    {}\n",
         shown.as_str()
     ));
+    ctx.prompter
+        .show_secret(&text)
+        .context("Secret Key を表示できなかったので、登録を止めました")?;
+    drop(text);
     drop(shown);
-    finish_login(ctx, &client, server, email, dto, derived, sk, agent, &args)
+    let typed = ctx
+        .prompter
+        .hidden("控えた Secret Key を入力してください（確認のため）: ")?;
+    let ok = secret_key::parse(&typed).is_some_and(|k| k == *sk);
+    anyhow::ensure!(
+        ok,
+        "入力した Secret Key が表示したものと違うので、登録を止めました。もう一度 `serk register` を実行してください"
+    );
+    Ok(())
 }
 
 /// `serk login`。
 pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     let server = normalize_server(&args.server)?;
-    let email = read_email(args.email.clone())?;
+    let email = read_email(ctx, args.email.clone())?;
     check_other_account(&ctx.home, &server, &email)?;
     let mode = choose_mode(args.no_agent);
     let agent = prepare_agent(ctx, mode)?;
     let client = Client::new(&server);
     let dto = client.kdf_params(&email).map_err(api_error)?;
     let params = kdf_from(&dto)?;
-    let password = read_password(false)?;
-    let sk = read_secret_key()?;
+    let password = read_password(ctx, false)?;
+    let sk = read_secret_key(ctx)?;
     let derived = derive(&params, &password, &sk)?;
     drop(password);
     finish_login(ctx, &client, server, email, dto, derived, sk, agent, &args)
@@ -356,6 +381,7 @@ fn finish_login(
         device_name: device,
         mode,
         agent: agent.as_ref().map(|(cfg, _)| cfg.clone()),
+        logged_out: false,
     };
     ctx.home.save_account(&account)?;
     ctx.home.save_session(&session)?;
@@ -386,6 +412,22 @@ fn finish_login(
     Ok(())
 }
 
+/// 導出した鍵が正しいかを確かめる。Vault があればその鍵を取り出して確かめ、1 つも無ければ
+/// サーバにログインして確かめる（照らし合わせるものが無いまま、誤った鍵で最初の Vault を
+/// 作らないため）。
+fn verify_derived(
+    ctx: &Ctx,
+    account: &Account,
+    derived: &DerivedKeys,
+    cache: &Cache,
+) -> anyhow::Result<()> {
+    if cache.vaults.is_empty() {
+        relogin(ctx, account, derived)
+    } else {
+        verify_master(&derived.master_key, cache)
+    }
+}
+
 /// キャッシュの Vault の鍵を 1 つ取り出して、Master Key が正しいかを確かめる。
 fn verify_master(master: &MasterKey, cache: &Cache) -> anyhow::Result<()> {
     if let Some(v) = cache.vaults.values().next() {
@@ -395,7 +437,7 @@ fn verify_master(master: &MasterKey, cache: &Cache) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn keyring_unlock(
+pub(crate) fn keyring_unlock(
     account: &Account,
     master: &MasterKey,
     sk: &SecretKey,
@@ -454,12 +496,12 @@ fn deposit_keys(
     };
 
     let mut names = BTreeMap::new();
-    let mut stored = Vec::new();
+    let mut stored = BTreeMap::new();
     for v in cache.vaults.values() {
         let vk = keys::unwrap_vault_key(master, v)?;
         names.insert(v.id.clone(), keys::decrypt_vault_name(&vk, v)?);
         link.store_key(&keys::vault_key_id(&tag, &v.id), &v.id, &vk, true)?;
-        stored.push(v.id.clone());
+        stored.insert(v.id.clone(), StoredVault::of(v));
     }
     let names_json = serk_core::json::to_vec_zeroizing(&names)
         .map_err(|_| anyhow::anyhow!("Vault の名前の一覧を書き出せません"))?;
@@ -469,18 +511,19 @@ fn deposit_keys(
         cfg.sealed_secret_key = sealed_sk;
     }
     cfg.sealed_vault_names = Some(sealed_names);
-    cfg.stored_vaults = stored;
+    cfg.stored = stored;
     Ok(())
 }
 
 /// エージェントの方式で Master Key を作る（マスターパスワードを聞き、Secret Key は端末鍵で戻す）。
 fn agent_master(
+    ctx: &Ctx,
     link: &mut Link,
     account: &Account,
     cache: &Cache,
     ask_secret_key: bool,
 ) -> anyhow::Result<(MasterKey, SecretKey)> {
-    let password = read_password(false)?;
+    let password = read_password(ctx, false)?;
     let sealed = account
         .agent
         .as_ref()
@@ -489,13 +532,13 @@ fn agent_master(
         Some(sealed) => match keys::unseal(link, &account.tag, keys::SEALED_SECRET_KEY, &sealed) {
             Ok(pt) => SecretKey::from_slice(pt.as_bytes())
                 .map_err(|_| anyhow::anyhow!("保存した Secret Key の形式が不正です"))?,
-            Err(e) if is_missing_key(&e) => read_secret_key()?,
+            Err(e) if is_missing_key(&e) => read_secret_key(ctx)?,
             Err(e) => return Err(e),
         },
-        None => read_secret_key()?,
+        None => read_secret_key(ctx)?,
     };
     let derived = derive(&account.kdf_params()?, &password, &sk)?;
-    verify_master(&derived.master_key, cache)?;
+    verify_derived(ctx, account, &derived, cache)?;
     Ok((derived.master_key, sk))
 }
 
@@ -509,6 +552,7 @@ fn is_missing_key(e: &anyhow::Error) -> bool {
 /// Master Key を返す（Vault の作成など、Master Key が要る操作のため）。エージェントの方式では
 /// マスターパスワードを聞いて作る。
 pub fn master_key(ctx: &Ctx, account: &mut Account, cache: &Cache) -> anyhow::Result<MasterKey> {
+    account.ensure_logged_in()?;
     match account.mode {
         Mode::Keyring => {
             let master = keyring::get(&keyring::name(&account.tag, MASTER))?
@@ -518,7 +562,7 @@ pub fn master_key(ctx: &Ctx, account: &mut Account, cache: &Cache) -> anyhow::Re
         }
         Mode::Agent => {
             let mut link = link_for(ctx, account)?;
-            Ok(agent_master(&mut link, account, cache, false)?.0)
+            Ok(agent_master(ctx, &mut link, account, cache, false)?.0)
         }
     }
 }
@@ -542,23 +586,19 @@ pub fn deposit_vault_keys(
 /// `serk unlock`。
 pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     let mut account = ctx.home.account()?;
+    account.ensure_logged_in()?;
     let cache = cache_for_read(ctx, &account)?;
     match account.mode {
         Mode::Keyring => {
-            let password = read_password(false)?;
+            let password = read_password(ctx, false)?;
             let sk = match keyring::get(&keyring::name(&account.tag, SECRET))? {
                 Some(bytes) if !rekey => SecretKey::from_slice(&bytes)
                     .map_err(|_| anyhow::anyhow!("鍵束の Secret Key が不正です"))?,
-                _ => read_secret_key()?,
+                _ => read_secret_key(ctx)?,
             };
             let derived = derive(&account.kdf_params()?, &password, &sk)?;
             drop(password);
-            if cache.vaults.is_empty() {
-                // 照らし合わせる Vault が無いので、サーバにログインして確かめる。
-                relogin(ctx, &account, &derived)?;
-            } else {
-                verify_master(&derived.master_key, &cache)?;
-            }
+            verify_derived(ctx, &account, &derived, &cache)?;
             keyring_unlock(&account, &derived.master_key, &sk, timeout)?;
             println!(
                 "解錠しました（{} 分で自動的にロックします）。",
@@ -570,19 +610,16 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             let un = link.unlock()?;
             policy_notice(un.policy_trusted);
             let cfg = account.agent.clone().unwrap_or_default();
-            let missing: Vec<&String> = cache
-                .vaults
-                .keys()
-                .filter(|id| !cfg.stored_vaults.contains(id))
-                .collect();
-            if rekey || !missing.is_empty() || cfg.sealed_secret_key.is_none() {
-                if !missing.is_empty() && !rekey {
+            let stale = cfg.stale_vaults(&cache);
+            if rekey || !stale.is_empty() || cfg.sealed_secret_key.is_none() {
+                if !stale.is_empty() && !rekey {
                     eprintln!(
-                        "エージェントに鍵を預けていない Vault が {} 個あります。マスターパスワードを入力してください。",
-                        missing.len()
+                        "エージェントの鍵か名前が古い Vault（新しい・作り直された・鍵か名前が変わった）が {} 個あります。\
+                         マスターパスワードを入力してください。",
+                        stale.len()
                     );
                 }
-                let (master, sk) = agent_master(&mut link, &account, &cache, rekey)?;
+                let (master, sk) = agent_master(ctx, &mut link, &account, &cache, rekey)?;
                 deposit_keys(&mut link, &mut account, &master, Some(&sk), &cache)?;
                 ctx.home.save_account(&account)?;
                 println!("解錠し、エージェントに Vault の鍵を預けました。");
@@ -644,31 +681,34 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
         cache.items.values().map(|m| m.len()).sum::<usize>()
     );
     if account.mode == Mode::Agent {
-        let stored = account
+        let stale = account
             .agent
             .as_ref()
-            .map(|a| a.stored_vaults.clone())
-            .unwrap_or_default();
-        let missing = cache
-            .vaults
-            .keys()
-            .filter(|id| !stored.contains(id))
-            .count();
-        if missing > 0 {
+            .map_or(cache.vaults.len(), |a| a.stale_vaults(&cache).len());
+        if stale > 0 {
             eprintln!(
-                "新しい Vault が {missing} 個あります。`serk unlock` で、その鍵をエージェントに預けてください。"
+                "エージェントの鍵か名前が古い Vault が {stale} 個あります（新しい・作り直された・鍵か名前が変わった）。\
+                 `serk unlock` で預け直してください。"
             );
         }
     }
     Ok(())
 }
 
-/// `serk logout`：サーバのセッションを失効させ、鍵を消す（キャッシュと設定は残す）。
+/// `serk logout`：サーバのセッションを失効させ、この端末をロックし、ログインし直すまで解錠
+/// できないようにする（キャッシュと設定は残す）。
+///
+/// エージェントのプロトコルには預けた鍵を消すコマンドが無いので、エージェントの中の封印した鍵は
+/// 残る。`account.json` にログアウトの印を残し、`unlock` と復号はその印を見て断る。
 pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
-    let account = ctx.home.account()?;
+    let mut account = ctx.home.account()?;
     let server = with_api(&ctx.home, &account, |api| api.logout());
+    account.logged_out = true;
+    ctx.home.save_account(&account)?;
     ctx.home.remove_session()?;
-    lock_all(ctx, &account);
+    for w in lock_all(ctx, &account) {
+        eprintln!("警告: {w}");
+    }
     match server {
         Ok(()) => println!("ログアウトしました。"),
         Err(e) => println!(
@@ -679,48 +719,66 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 鍵束の鍵を消し、エージェントをロックする（失敗は警告だけ）。
-fn lock_all(ctx: &Ctx, account: &Account) {
+/// 鍵束の鍵を消し、エージェントをロックする。できなかったことを返す。
+fn lock_all(ctx: &Ctx, account: &Account) -> Vec<String> {
+    let mut problems = Vec::new();
     for what in [MASTER, SECRET] {
         if let Err(e) = keyring::remove(&keyring::name(&account.tag, what)) {
             if account.mode == Mode::Keyring {
-                eprintln!("警告: {e}");
+                problems.push(format!("鍵束の鍵を消せませんでした: {e}"));
             }
         }
     }
     if account.mode == Mode::Agent {
         if let Err(e) = link_for(ctx, account).and_then(|mut l| Ok(l.lock()?)) {
-            eprintln!("警告: エージェントをロックできませんでした: {e:#}");
+            problems.push(format!("エージェントをロックできませんでした: {e:#}"));
         }
     }
+    problems
 }
 
-/// `serk purge`。
+/// `serk purge`。設定やセッションのファイルが壊れていても、消せるものは消す。できなかった
+/// こと（サーバのセッションの失効、鍵の後始末、ファイルの削除）は最後にまとめて知らせる。
 pub fn purge(ctx: &Ctx, yes: bool) -> anyhow::Result<()> {
-    let account = ctx.home.load_account()?;
+    let mut problems: Vec<String> = Vec::new();
+    let account = match ctx.home.load_account() {
+        Ok(a) => a,
+        Err(e) => {
+            problems.push(format!(
+                "account.json を読めないので、サーバのセッションの失効と鍵の後始末をしていません（{e:#}）"
+            ));
+            None
+        }
+    };
     if !yes {
         anyhow::ensure!(
             std::io::stdin().is_terminal(),
             "確認できないので止めました。消してよければ --yes を付けてください"
         );
-        let answer = prompt::visible(&format!(
+        let answer = ctx.prompter.visible(&format!(
             "{} のキャッシュ・設定・セッションと、鍵束の鍵を消します。よろしいですか [y/N]: ",
             ctx.home.dir().display()
         ))?;
         anyhow::ensure!(matches!(answer.trim(), "y" | "Y" | "yes"), "取りやめました");
     }
     if let Some(account) = &account {
-        if ctx.home.load_session()?.is_some() {
-            if let Err(e) = with_api(&ctx.home, account, |api| api.logout()) {
-                eprintln!(
-                    "警告: サーバのセッションを失効できませんでした: {}",
-                    e.root_cause()
-                );
+        match ctx.home.load_session() {
+            Ok(Some(_)) => {
+                if let Err(e) = with_api(&ctx.home, account, |api| api.logout()) {
+                    problems.push(format!(
+                        "サーバのセッションを失効できませんでした（{}）",
+                        e.root_cause()
+                    ));
+                }
             }
+            Ok(None) => {}
+            Err(e) => problems.push(format!(
+                "session.json を読めないので、サーバのセッションを失効できませんでした（{e:#}）"
+            )),
         }
-        lock_all(ctx, account);
+        problems.extend(lock_all(ctx, account));
     }
-    let removed = ctx.home.purge()?;
+    let (removed, failed) = ctx.home.purge();
     println!(
         "消去しました（{}）。",
         if removed.is_empty() {
@@ -729,12 +787,24 @@ pub fn purge(ctx: &Ctx, yes: bool) -> anyhow::Result<()> {
             removed.join("、")
         }
     );
-    if account.is_some_and(|a| a.mode == Mode::Agent) {
+    if account.as_ref().is_some_and(|a| a.mode == Mode::Agent) {
         println!(
             "Windows のエージェントに預けた鍵（keys.json）は残っています。端末を手放すときは、\
              エージェントのデータのフォルダ（%LOCALAPPDATA%\\serk\\agent）も消してください。"
         );
     }
+    if !problems.is_empty() {
+        eprintln!("次のことはできませんでした:");
+        for p in &problems {
+            eprintln!("  - {p}");
+        }
+        eprintln!("  サーバのセッションは、ほかの端末か WebUI から失効できます。");
+    }
+    anyhow::ensure!(
+        failed.is_empty(),
+        "消せなかったファイルがあります: {}",
+        failed.join("; ")
+    );
     Ok(())
 }
 

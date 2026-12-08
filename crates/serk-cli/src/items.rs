@@ -14,7 +14,6 @@ use serk_core::{Field, FieldType, ItemPayload, Section};
 use zeroize::Zeroizing;
 
 use crate::api::ItemDto;
-use crate::prompt;
 use crate::session::{self, Ctx};
 use crate::state::{Account, CachedVault};
 use crate::store::{Found, Store, find_field};
@@ -103,22 +102,39 @@ pub fn random_value(len: usize) -> anyhow::Result<Zeroizing<String>> {
     Ok(out)
 }
 
+/// 標準入力から読む値の合計の上限（バイト）。
+pub const MAX_STDIN: usize = 1024 * 1024;
+
+/// `limit` バイトまで読む。超えていれば、何も返さずにエラーにする（切り詰めて保存しないため）。
+///
+/// 上限より 1 バイト多く読んで確かめる。バッファは先に `limit + 1` を確保し、確保し直さない。
+pub fn read_limited(mut input: impl std::io::Read, limit: usize) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let mut all = Zeroizing::new(Vec::with_capacity(limit + 1));
+    let cap = all.capacity();
+    (&mut input)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut all)
+        .context("標準入力を読めません")?;
+    debug_assert_eq!(all.capacity(), cap);
+    anyhow::ensure!(
+        all.len() <= limit,
+        "標準入力の値が大きすぎます（{limit} バイトまで）。何も保存していません"
+    );
+    Ok(all)
+}
+
 /// `--field` の値を読む。
-fn read_values(specs: &[FieldSpec]) -> anyhow::Result<Vec<Zeroizing<String>>> {
+fn read_values(ctx: &Ctx, specs: &[FieldSpec]) -> anyhow::Result<Vec<Zeroizing<String>>> {
     if specs.is_empty() {
         return Ok(Vec::new());
     }
     if std::io::stdin().is_terminal() {
         return specs
             .iter()
-            .map(|s| Ok(prompt::hidden(&format!("{} の値: ", s.name))?))
+            .map(|s| Ok(ctx.prompter.hidden(&format!("{} の値: ", s.name))?))
             .collect();
     }
-    let mut all = Zeroizing::new(Vec::with_capacity(64 * 1024));
-    std::io::stdin()
-        .take(1024 * 1024)
-        .read_to_end(&mut all)
-        .context("標準入力を読めません")?;
+    let all = read_limited(std::io::stdin().lock(), MAX_STDIN)?;
     let text = std::str::from_utf8(&all)
         .map_err(|_| anyhow::anyhow!("標準入力が UTF-8 ではありません"))?;
     if specs.len() == 1 {
@@ -185,11 +201,12 @@ fn remove_field(payload: &mut ItemPayload, name: &str) -> bool {
 
 /// 指定どおりにフィールドを書き換える。
 fn apply_fields(
+    ctx: &Ctx,
     payload: &mut ItemPayload,
     fields: &[FieldSpec],
     generate: &[GenerateSpec],
 ) -> anyhow::Result<()> {
-    let values = read_values(fields)?;
+    let values = read_values(ctx, fields)?;
     for (spec, value) in fields.iter().zip(values.iter()) {
         set_field(payload, &spec.name, value, Some(spec.field_type.clone()));
     }
@@ -414,9 +431,7 @@ pub fn item_create(
         .map_err(|e| anyhow::anyhow!("アイテムのタイトル: {e}"))?;
     let (account, store) = open_for_write(ctx)?;
     let v = store.vault(vault)?;
-    if store.item(&v, title, false).is_ok() {
-        anyhow::bail!("同じタイトルのアイテムが Vault にあります");
-    }
+    ensure_title_free(&store, &v, title, None)?;
     let mut payload = ItemPayload::new(
         opts.kind
             .clone()
@@ -426,7 +441,7 @@ pub fn item_create(
     if let Some(tags) = &opts.tags {
         payload.tags = tags.clone();
     }
-    apply_fields(&mut payload, &opts.fields, &opts.generate)?;
+    apply_fields(ctx, &mut payload, &opts.fields, &opts.generate)?;
     let id = new_id()?;
     let env = store.keys().encrypt_item(&v, &id, &payload)?;
     let created: ItemDto = session::with_api(&ctx.home, &account, |api| {
@@ -464,6 +479,25 @@ fn update(
     })
 }
 
+/// 同じ Vault に、同じタイトルのアイテム（`except` を除く）が無いことを確かめる。
+/// 重なると、そのタイトルを使う `serk://` の参照が曖昧になって読めなくなる。
+fn ensure_title_free(
+    store: &Store,
+    vault: &CachedVault,
+    title: &str,
+    except: Option<&str>,
+) -> anyhow::Result<()> {
+    for (item, payload) in store.items(vault, false)? {
+        if payload.title == title && Some(item.id.as_str()) != except {
+            anyhow::bail!(
+                "同じタイトルのアイテムが Vault にあります（{}）。別のタイトルにしてください",
+                item.id
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn item_edit(
     ctx: &Ctx,
     vault: Option<&str>,
@@ -477,6 +511,9 @@ pub fn item_edit(
     if let Some(t) = &opts.title {
         crate::uri::validate_segment(crate::uri::Segment::Item, t)
             .map_err(|e| anyhow::anyhow!("アイテムのタイトル: {e}"))?;
+        if *t != found.payload.title {
+            ensure_title_free(&store, &v, t, Some(&found.item.id))?;
+        }
         new.title = t.clone();
     }
     if let Some(k) = &opts.kind {
@@ -497,7 +534,7 @@ pub fn item_edit(
             anyhow::bail!("フィールド {} は上書き禁止です", f.name);
         }
     }
-    apply_fields(&mut new, &opts.fields, &opts.generate)?;
+    apply_fields(ctx, &mut new, &opts.fields, &opts.generate)?;
     anyhow::ensure!(new != found.payload, "変更がありません");
     let updated = update(ctx, &account, &store, &found, &new)?;
     after_write(ctx, &account);
@@ -512,6 +549,8 @@ pub fn item_delete(ctx: &Ctx, vault: Option<&str>, name: &str, purge: bool) -> a
     let (account, store) = open_for_write(ctx)?;
     let v = store.vault(vault)?;
     let found = store.item(&v, name, purge)?;
+    // 復号（読み取り）の承認だけで消させない。サーバへ送る前に書き込みを承認させる。
+    store.keys().authorize_write(&v, &found.item.id)?;
     session::with_api(&ctx.home, &account, |api| {
         api.delete_item(&v.id, &found.item.id, found.item.version, purge)
     })?;
@@ -584,6 +623,7 @@ pub fn item_restore(
                 found.item.deleted_at.is_some(),
                 "このアイテムはゴミ箱にありません（過去の版に戻すときは --revision を付けてください）"
             );
+            store.keys().authorize_write(&v, &found.item.id)?;
             session::with_api(&ctx.home, &account, |api| {
                 api.restore_item(&v.id, &found.item.id, found.item.version)
             })?;
@@ -662,6 +702,14 @@ mod tests {
         assert!(remove_field(&mut p, "a"));
         assert!(!remove_field(&mut p, "a"));
         assert!(p.field("", "a").is_none());
+    }
+
+    #[test]
+    fn stdin_over_the_limit_is_an_error_not_a_truncation() {
+        assert_eq!(read_limited(&b"abcd"[..], 4).unwrap().as_slice(), b"abcd");
+        let err = read_limited(&b"abcde"[..], 4).unwrap_err();
+        assert!(err.to_string().contains("大きすぎます"), "{err}");
+        assert!(!err.to_string().contains("abcd"));
     }
 
     #[test]

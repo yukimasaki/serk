@@ -1601,6 +1601,7 @@ name = "serk-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.22.1",
  "clap",
  "getrandom",
@@ -1610,8 +1611,10 @@ dependencies = [
  "serde",
  "serde_json",
  "serk-core",
+ "serk-server",
  "sha2 0.10.9",
  "thiserror",
+ "tokio",
  "toml",
  "ureq",
  "zeroize",

@@ -30,6 +30,8 @@ pub mod sync;
 pub mod uri;
 
 #[cfg(test)]
+mod flow_tests;
+#[cfg(test)]
 mod testing;
 
 use std::io::Write;
@@ -68,7 +70,7 @@ pub enum Command {
     Register(LoginOpts),
     /// サーバにログインし、この端末で解錠する。
     Login(LoginOpts),
-    /// サーバのセッションを失効させ、この端末の鍵を消す。
+    /// サーバのセッションを失効させ、この端末をロックする。ログインし直すまで解錠できない。
     Logout,
     /// 解錠する（Linux は鍵束に期限付きで鍵を置く、WSL2 は Windows のエージェントで解錠する）。
     Unlock(UnlockArgs),
@@ -377,6 +379,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             grant_secs: cli.grant,
         },
         no_sync: cli.no_sync,
+        prompter: Box::new(prompt::Tty),
     };
     let login = |o: LoginOpts| LoginArgs {
         server: o.server,

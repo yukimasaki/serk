@@ -24,19 +24,33 @@ pub enum PromptError {
     Io(#[from] std::io::Error),
 }
 
-/// 画面に出さずに 1 行読む。
-pub fn hidden(prompt: &str) -> Result<Zeroizing<String>, PromptError> {
-    imp::hidden(prompt)
+/// 利用者との対話。既定は制御端末（[`Tty`]）。テストでは差し替える。
+pub trait Prompter {
+    /// 画面に出さずに 1 行読む。
+    fn hidden(&self, prompt: &str) -> Result<Zeroizing<String>, PromptError>;
+    /// 画面に出して 1 行読む（メールアドレスなど秘密でない値）。
+    fn visible(&self, prompt: &str) -> Result<String, PromptError>;
+    /// 秘密の値（Secret Key）を制御端末だけに出す。標準出力・標準エラーには書かない。
+    /// 書けなかったらエラーを返す（利用者が控えられないまま先へ進まないため）。
+    fn show_secret(&self, text: &str) -> Result<(), PromptError>;
 }
 
-/// 画面に出して 1 行読む（メールアドレスなど秘密でない値）。
-pub fn visible(prompt: &str) -> Result<String, PromptError> {
-    imp::visible(prompt)
-}
+/// 制御端末（`/dev/tty`）との対話。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Tty;
 
-/// 端末に 1 行書く（確認の文など）。端末が無ければ標準エラーに書く。
-pub fn say(text: &str) {
-    imp::say(text);
+impl Prompter for Tty {
+    fn hidden(&self, prompt: &str) -> Result<Zeroizing<String>, PromptError> {
+        imp::hidden(prompt)
+    }
+
+    fn visible(&self, prompt: &str) -> Result<String, PromptError> {
+        imp::visible(prompt)
+    }
+
+    fn show_secret(&self, text: &str) -> Result<(), PromptError> {
+        imp::show_secret(text)
+    }
 }
 
 /// 入力を行の文字列にする。末尾の改行は含めない。
@@ -65,13 +79,11 @@ mod imp {
             .map_err(|_| PromptError::NoTty)
     }
 
-    pub fn say(text: &str) {
-        match tty() {
-            Ok(mut t) => {
-                let _ = writeln!(t, "{text}");
-            }
-            Err(_) => eprintln!("{text}"),
-        }
+    pub fn show_secret(text: &str) -> Result<(), PromptError> {
+        let mut t = tty()?;
+        writeln!(t, "{text}")?;
+        t.flush()?;
+        Ok(())
     }
 
     pub fn visible(prompt: &str) -> Result<String, PromptError> {
@@ -170,8 +182,8 @@ mod imp {
 
     use super::PromptError;
 
-    pub fn say(text: &str) {
-        eprintln!("{text}");
+    pub fn show_secret(_text: &str) -> Result<(), PromptError> {
+        Err(PromptError::NoTty)
     }
 
     pub fn visible(_prompt: &str) -> Result<String, PromptError> {

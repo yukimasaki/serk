@@ -163,6 +163,8 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     record_kind: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     material: Option<&'a str>,
@@ -190,6 +192,7 @@ impl<'a> Req<'a> {
             vault_id: None,
             item_id: None,
             record_kind: None,
+            operation: None,
             revision: None,
             material: None,
             persist: None,
@@ -320,11 +323,8 @@ impl Link {
         if req.grant_secs.is_none() {
             req.grant_secs = self.caller.grant_secs;
         }
-        let mut line =
-            serk_core::json::to_vec_zeroizing(&req).map_err(|_| AgentError::Malformed)?;
+        let line = encode_line(&req)?;
         drop(req);
-        line.reserve_exact(1);
-        line.push(b'\n');
         let written = {
             let proc = self.proc.as_mut().ok_or(AgentError::Malformed)?;
             match proc.stdin.as_mut() {
@@ -406,6 +406,21 @@ impl Link {
         self.roundtrip(Req::new("lock")).map(drop)
     }
 
+    /// アイテムへの操作を承認させる（`operation` は `read`／`write`）。高機密の Vault では
+    /// ダイアログが出る。サーバの状態だけを変える操作（削除・ゴミ箱からの復元）の前に使う。
+    pub fn authorize(
+        &mut self,
+        vault_id: &str,
+        item_id: &str,
+        operation: &str,
+    ) -> Result<(), AgentError> {
+        let mut req = Req::new("authorize");
+        req.vault_id = Some(vault_id);
+        req.item_id = Some(item_id);
+        req.operation = Some(operation);
+        self.roundtrip(req).map(drop)
+    }
+
     /// ポリシー（`policy.json`）の承認を求める（エージェントが要約のダイアログを出す）。
     pub fn approve_policy(&mut self) -> Result<(), AgentError> {
         self.roundtrip(Req::new("approve_policy")).map(drop)
@@ -477,6 +492,33 @@ impl Link {
         let r: R = self.typed(req)?;
         Ok(r.envelope)
     }
+}
+
+/// 要求を 1 行（末尾の改行を含む）にする。
+///
+/// 先に大きさを数え、改行の分まで含めた容量を一度で確保してから書く。秘密（Vault Key・平文）を
+/// 書いたあとに確保し直すと、ゼロ化されない古い領域が解放されるため。
+fn encode_line(req: &Req<'_>) -> Result<Zeroizing<Vec<u8>>, AgentError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, req).map_err(|_| AgentError::Malformed)?;
+    let mut line = Zeroizing::new(Vec::with_capacity(count.0 + 1));
+    serde_json::to_writer(&mut *line, req).map_err(|_| AgentError::Malformed)?;
+    if line.len() + 1 > line.capacity() {
+        // 数えた大きさと違う（起こらないはず）。確保し直さずに止める。
+        return Err(AgentError::Malformed);
+    }
+    line.push(b'\n');
+    Ok(line)
 }
 
 fn map_error(e: ErrorBody) -> AgentError {
@@ -603,6 +645,24 @@ mod tests {
         // base64 の文字は JSON のエスケープを要さない。
         let text = serde_json::to_string(&req).unwrap();
         assert!(!text.contains('\\'));
+    }
+
+    #[test]
+    fn request_line_is_written_without_reallocation() {
+        let mut req = Req::new("store_key");
+        req.key_id = Some("t:v");
+        req.vault_id = Some("v");
+        req.material = Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        req.declared_caller = Some(DeclaredCaller {
+            pid: 1,
+            command: "serk unlock".into(),
+        });
+        let line = encode_line(&req).unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
+        // 改行まで含めた大きさで一度だけ確保している（あとから確保し直していない）。
+        assert_eq!(line.len(), line.capacity());
+        let json: serde_json::Value = serde_json::from_slice(&line[..line.len() - 1]).unwrap();
+        assert_eq!(json["cmd"], "store_key");
     }
 
     #[test]

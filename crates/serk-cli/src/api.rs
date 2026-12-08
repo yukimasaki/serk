@@ -35,6 +35,20 @@ pub enum ApiError {
     Malformed(&'static str),
     #[error("セッションが切れました。`serk login` でログインし直してください")]
     SessionExpired,
+    #[error("この端末のセッションのファイルを更新できません: {0}")]
+    Local(String),
+}
+
+/// セッションの保存先。トークンの更新を、同じ状態のフォルダを使うプロセスのあいだで直列にする。
+///
+/// リフレッシュトークンは 1 回ごとに取り替えられ、使用済みのものを出すとサーバはセッションごと
+/// 失効させる。2 つのプロセスが同じトークンで同時に更新すると、後のほうが正しいセッションまで
+/// 失効させてしまうので、ロックの中でセッションを読み直し、ほかのプロセスが更新済みならそれを使う。
+pub trait SessionStore {
+    /// プロセス間のロックを取る。戻り値を捨てると外れる。
+    fn lock_session(&self) -> Result<Box<dyn std::any::Any>, String>;
+    fn load_session(&self) -> Result<Option<Session>, String>;
+    fn save_session(&self, session: &Session) -> Result<(), String>;
 }
 
 impl ApiError {
@@ -334,7 +348,9 @@ enum Method {
 pub struct Authed<'a> {
     client: &'a Client,
     pub session: Session,
+    /// トークンを取り替えた（`store` があるときは、取り替えたものを保存済み）。
     pub refreshed: bool,
+    store: Option<&'a dyn SessionStore>,
 }
 
 impl<'a> Authed<'a> {
@@ -343,6 +359,15 @@ impl<'a> Authed<'a> {
             client,
             session,
             refreshed: false,
+            store: None,
+        }
+    }
+
+    /// トークンを取り替えるときに `store` のロックを取り、取り替えたものを保存する。
+    pub fn with_store(client: &'a Client, session: Session, store: &'a dyn SessionStore) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::new(client, session)
         }
     }
 
@@ -416,9 +441,25 @@ impl<'a> Authed<'a> {
         if self.session.refresh_expires_at <= now_ms() {
             return Err(ApiError::SessionExpired);
         }
+        let Some(store) = self.store else {
+            self.session = self.client.refresh(&self.session)?;
+            self.refreshed = true;
+            return Ok(());
+        };
+        let _guard = store.lock_session().map_err(ApiError::Local)?;
+        // ロックを待つあいだに、ほかのプロセスが取り替えていれば、それを使う。
+        if let Some(disk) = store.load_session().map_err(ApiError::Local)? {
+            if *disk.refresh_token != *self.session.refresh_token {
+                self.session = disk;
+                self.refreshed = true;
+                return Ok(());
+            }
+        }
         self.session = self.client.refresh(&self.session)?;
         self.refreshed = true;
-        Ok(())
+        store
+            .save_session(&self.session)
+            .map_err(ApiError::Local)
     }
 
     fn json<T: for<'de> Deserialize<'de>>(body: &[u8], what: &'static str) -> ApiResult<T> {

@@ -137,23 +137,71 @@ impl Home {
         self.write(CACHE, cache)
     }
 
-    /// この端末の状態をすべて消す。消したファイルの名前を返す。
-    pub fn purge(&self) -> anyhow::Result<Vec<&'static str>> {
+    /// この端末の状態をすべて消す。中身が壊れていても消す。消したファイルの名前と、消せなかった
+    /// ファイルの理由を返す（1 つ消せなくても、残りは消す）。
+    pub fn purge(&self) -> (Vec<&'static str>, Vec<String>) {
         let mut removed = Vec::new();
-        for name in [CACHE, SESSION, ACCOUNT] {
-            if self.remove(name)? {
-                removed.push(name);
+        let mut failed = Vec::new();
+        for name in [CACHE, SESSION, ACCOUNT, SESSION_LOCK] {
+            match self.remove(name) {
+                Ok(true) => removed.push(name),
+                Ok(false) => {}
+                Err(e) => failed.push(format!("{e:#}")),
             }
         }
         // 空になったフォルダは消す（ほかのファイルを利用者が置いていれば残す）。
         let _ = std::fs::remove_dir(&self.0);
-        Ok(removed)
+        (removed, failed)
+    }
+
+    /// セッションのファイルのプロセス間のロック（`flock`）。
+    #[cfg(target_os = "linux")]
+    fn lock_file(&self) -> anyhow::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        self.ensure_dir()?;
+        let path = self.path(SESSION_LOCK);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+            .with_context(|| format!("{} を開けません", path.display()))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+            .with_context(|| format!("{} をロックできません", path.display()))?;
+        Ok(file)
+    }
+}
+
+impl crate::api::SessionStore for Home {
+    fn lock_session(&self) -> Result<Box<dyn std::any::Any>, String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.lock_file()
+                .map(|f| Box::new(f) as Box<dyn std::any::Any>)
+                .map_err(|e| format!("{e:#}"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Box::new(()))
+        }
+    }
+
+    fn load_session(&self) -> Result<Option<Session>, String> {
+        Home::load_session(self).map_err(|e| format!("{e:#}"))
+    }
+
+    fn save_session(&self, session: &Session) -> Result<(), String> {
+        Home::save_session(self, session).map_err(|e| format!("{e:#}"))
     }
 }
 
 const ACCOUNT: &str = "account.json";
 const SESSION: &str = "session.json";
 const CACHE: &str = "cache.json";
+const SESSION_LOCK: &str = "session.lock";
 
 /// 解錠の方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,9 +236,37 @@ pub struct AgentConfig {
     /// エージェントの端末鍵で暗号化した Vault の名前の一覧（エンベロープ）。
     #[serde(default)]
     pub sealed_vault_names: Option<String>,
-    /// エージェントに Vault Key を預けた Vault の ID。
+    /// エージェントに Vault Key を預けた Vault と、預けたときの世代・版。
     #[serde(default)]
-    pub stored_vaults: Vec<String>,
+    pub stored: BTreeMap<String, StoredVault>,
+}
+
+/// エージェントに鍵を預けたときの Vault の世代（作り直すと変わる）と版（鍵や名前を変えると変わる）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredVault {
+    pub generation: i64,
+    pub version: i64,
+}
+
+impl StoredVault {
+    pub fn of(v: &CachedVault) -> Self {
+        Self {
+            generation: v.generation,
+            version: v.version,
+        }
+    }
+}
+
+impl AgentConfig {
+    /// エージェントに預けた鍵か名前が古い（まだ預けていない、作り直された、鍵や名前が変わった）Vault。
+    pub fn stale_vaults<'a>(&self, cache: &'a Cache) -> Vec<&'a str> {
+        cache
+            .vaults
+            .values()
+            .filter(|v| self.stored.get(&v.id) != Some(&StoredVault::of(v)))
+            .map(|v| v.id.as_str())
+            .collect()
+    }
 }
 
 /// `account.json`。
@@ -205,9 +281,22 @@ pub struct Account {
     pub tag: String,
     #[serde(default)]
     pub agent: Option<AgentConfig>,
+    /// `serk logout` した。ログインし直すまで解錠しない（エージェントには鍵を消すコマンドが
+    /// 無く、預けた鍵が残るため、この印で止める）。
+    #[serde(default)]
+    pub logged_out: bool,
 }
 
 impl Account {
+    /// ログアウトしていれば、解錠や復号の前に止める。
+    pub fn ensure_logged_in(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.logged_out,
+            "ログアウトしています。`serk login` でログインし直してください"
+        );
+        Ok(())
+    }
+
     /// 鍵束の鍵やエージェントの鍵の名前に使う識別子。サーバ・メールアドレスと、状態のフォルダから
     /// 決める（同じアカウントで別の `SERK_HOME` を使っても、片方の `lock` や `logout` がもう片方の
     /// 鍵を消さないように）。
@@ -363,8 +452,46 @@ mod tests {
         assert_eq!(mode(home.dir()), 0o700);
         assert_eq!(mode(&home.dir().join("cache.json")), 0o600);
 
-        assert_eq!(home.purge().unwrap(), vec!["cache.json"]);
+        assert_eq!(home.purge(), (vec!["cache.json"], vec![]));
         assert!(!home.dir().exists());
+    }
+
+    #[test]
+    fn purge_removes_corrupt_files_too() {
+        let tmp = TempDir::new();
+        let home = Home::new(tmp.path().join("serk"));
+        home.ensure_dir().unwrap();
+        for name in ["account.json", "session.json", "cache.json"] {
+            std::fs::write(home.dir().join(name), "{broken").unwrap();
+        }
+        assert!(home.load_account().is_err());
+        assert!(home.load_session().is_err());
+        let (removed, failed) = home.purge();
+        assert_eq!(removed.len(), 3, "{failed:?}");
+        assert!(!home.dir().exists());
+    }
+
+    #[test]
+    fn stale_vaults_detects_new_recreated_and_changed() {
+        let v = |id: &str, generation, version| CachedVault {
+            id: id.into(),
+            encrypted_metadata: String::new(),
+            wrapped_key: String::new(),
+            generation,
+            version,
+            sync_cursor: version,
+        };
+        let mut cache = Cache::default();
+        for x in [v("same", 1, 2), v("new", 3, 3), v("recreated", 9, 9), v("renamed", 4, 7)] {
+            cache.vaults.insert(x.id.clone(), x);
+        }
+        let mut cfg = AgentConfig::default();
+        for (id, generation, version) in [("same", 1, 2), ("recreated", 4, 4), ("renamed", 4, 5)] {
+            cfg.stored.insert(id.into(), StoredVault { generation, version });
+        }
+        let mut stale = cfg.stale_vaults(&cache);
+        stale.sort_unstable();
+        assert_eq!(stale, ["new", "recreated", "renamed"]);
     }
 
     #[test]
