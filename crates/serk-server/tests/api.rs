@@ -2197,3 +2197,408 @@ async fn malformed_auth_keys_are_rejected_and_tokens_come_back_as_json() {
     assert!(tokens["access_token"].as_str().unwrap().len() > 40);
     assert!(tokens["refresh_token"].as_str().unwrap().len() > 40);
 }
+
+// ---------------------------------------------------------------------------
+// 削除記録の保持期間（#15）と KDF の既定の固定（#17）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn expired_tombstones_are_purged_and_old_cursors_get_410() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            tombstone_retention: Some(std::time::Duration::from_secs(90 * 24 * 60 * 60)),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "tomb@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &vk, "v", "old", "x").await;
+    create_item(&app, &token, &vk, "v", "new", "y").await;
+    create_item(&app, &token, &vk, "v", "live", "z").await;
+    // 削除の前に同期した端末のカーソル。
+    let before = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+    for id in ["old", "new"] {
+        let v = item_version(&app, &token, "v", id).await;
+        let res = app
+            .call(
+                Method::DELETE,
+                &format!("/api/v1/vaults/v/items/{id}?purge=true"),
+                Some(&token),
+                Some(v),
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::NO_CONTENT);
+    }
+    let old_seq: i64 =
+        sqlx::query_scalar("SELECT change_seq FROM tombstones WHERE item_id = 'old'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    // old の削除記録だけを 91 日前のものにする。
+    let day = 24 * 60 * 60 * 1000_i64;
+    sqlx::query("UPDATE tombstones SET deleted_at = deleted_at - ? WHERE item_id = 'old'")
+        .bind(91 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let latest: i64 = sqlx::query_scalar("SELECT sync_seq FROM users")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+
+    serk_server::run_maintenance(&state).await.unwrap();
+    let left: Vec<String> = sqlx::query_scalar("SELECT item_id FROM tombstones")
+        .fetch_all(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, vec!["new"]);
+
+    // 消した記録より前のカーソルは 410。全件の取り直し（since=0）は通る。
+    let res = sync(&app, &token, before).await;
+    assert_eq!(res.status, StatusCode::GONE, "{}", res.raw);
+    assert_eq!(res.body["error"], "cursor_expired");
+    let full = sync(&app, &token, 0).await;
+    assert_eq!(full.status, StatusCode::OK);
+    assert_eq!(ids(&full.body, "items"), vec!["live"]);
+    // 消した記録の番号ちょうどからは、残っている削除記録を受け取れる。
+    let res = sync(&app, &token, old_seq).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let deleted: Vec<&str> = res.body["deleted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["item_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(deleted, vec!["new"]);
+    assert_eq!(sync(&app, &token, latest).await.status, StatusCode::OK);
+
+    // 掃除をもう一度流しても、下限は下がらない。
+    serk_server::run_maintenance(&state).await.unwrap();
+    assert_eq!(sync(&app, &token, before).await.status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn tombstones_are_kept_when_retention_is_off() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            tombstone_retention: None,
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "keep@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &vk, "v", "a", "x").await;
+    let before = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+    let v = item_version(&app, &token, "v", "a").await;
+    app.call(
+        Method::DELETE,
+        "/api/v1/vaults/v/items/a?purge=true",
+        Some(&token),
+        Some(v),
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE tombstones SET deleted_at = 0")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+    let res = sync(&app, &token, before).await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.body["deleted"].as_array().unwrap().len(), 1);
+}
+
+/// KDF の既定を後から変えても、存在しないアカウントへの `kdf-params` の応答は登録済みの
+/// アカウントと同じコストのまま（DB に記録した既定を使う）。
+#[tokio::test]
+async fn changing_the_kdf_default_does_not_reveal_registered_accounts() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let first = AppState::new(pool.clone(), Settings::for_tests())
+        .await
+        .unwrap();
+    let app = TestApp {
+        router: router(first),
+        pool: pool.clone(),
+    };
+    register(&app, &new_client("early@example.com")).await;
+
+    // 既定を変えて起動し直す。
+    let mut changed = Settings::for_tests();
+    changed.default_client_kdf.iterations += 1;
+    let second = AppState::new(pool.clone(), changed).await.unwrap();
+    let app = TestApp {
+        router: router(second),
+        pool,
+    };
+    let ask = |email: &'static str| {
+        let app = &app;
+        async move {
+            app.call(
+                Method::POST,
+                "/api/v1/auth/kdf-params",
+                None,
+                None,
+                Some(json!({ "email": email })),
+            )
+            .await
+            .body
+        }
+    };
+    let real = ask("early@example.com").await;
+    let ghost = ask("ghost@example.com").await;
+    for k in ["memory_kib", "iterations", "parallelism"] {
+        assert_eq!(real[k], ghost[k], "{k}");
+    }
+    // 登録も、記録した既定のコストで受け付ける。
+    let c = new_client("late@example.com");
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_body(&c)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+}
+
+/// `has_more` が `false` になるまで差分同期を続ける。途中で 200 以外が返ればその状態を返す。
+/// 成功したら、最後のカーソル・集めたアイテムの ID・各ページのカーソルを返す。
+async fn sync_all(
+    app: &TestApp,
+    token: &str,
+    since: i64,
+) -> Result<(i64, std::collections::BTreeSet<String>, Vec<i64>), StatusCode> {
+    let mut since = since;
+    let mut items = std::collections::BTreeSet::new();
+    let mut cursors = Vec::new();
+    for _ in 0..200 {
+        let res = sync(app, token, since).await;
+        if res.status != StatusCode::OK {
+            return Err(res.status);
+        }
+        for d in res.body["deleted"].as_array().unwrap() {
+            if let Some(id) = d["item_id"].as_str() {
+                items.remove(id);
+            }
+        }
+        for it in res.body["items"].as_array().unwrap() {
+            items.insert(it["id"].as_str().unwrap().to_owned());
+        }
+        since = res.body["cursor"].as_i64().unwrap();
+        cursors.push(since);
+        if !res.body["has_more"].as_bool().unwrap() {
+            return Ok((since, items, cursors));
+        }
+    }
+    panic!("同期が終わらない");
+}
+
+/// 削除記録の下限より前に、何ページ分も現存するデータがあっても、全件の取り直しは最後まで
+/// 続けられる。古い差分のカーソルと、取り直しのあとに送り直された古いカーソルは 410。
+#[tokio::test]
+async fn full_sync_spanning_the_tombstone_floor_completes() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 1,
+            tombstone_retention: Some(std::time::Duration::from_secs(90 * 24 * 60 * 60)),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "floor@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let expected: std::collections::BTreeSet<String> = (0..6).map(|i| format!("a{i}")).collect();
+    for id in &expected {
+        create_item(&app, &token, &vk, "v", id, "x").await;
+    }
+    // この端末は、ここまで同期した（このカーソルは、どのページ分けでもページの境目になる）。
+    let (stale, _, _) = sync_all(&app, &token, 0).await.unwrap();
+
+    create_item(&app, &token, &vk, "v", "z", "gone").await;
+    let v = item_version(&app, &token, "v", "z").await;
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/v/items/z?purge=true",
+            Some(&token),
+            Some(v),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let day = 24 * 60 * 60 * 1000_i64;
+    sqlx::query("UPDATE tombstones SET deleted_at = deleted_at - ?")
+        .bind(91 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+    let floor: i64 = sqlx::query_scalar("SELECT tombstone_floor FROM users")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(floor > stale);
+
+    // 古いカーソルは 410。全件の取り直しは、下限より前のカーソルのページを通って最後まで進む。
+    assert_eq!(sync(&app, &token, stale).await.status, StatusCode::GONE);
+    let (cursor, items, cursors) = sync_all(&app, &token, 0).await.unwrap();
+    assert_eq!(items, expected);
+    assert!(
+        cursors.iter().filter(|c| **c < floor).count() > 2,
+        "{cursors:?}"
+    );
+    assert!(!cursors.contains(&stale), "{cursors:?}");
+    assert!(cursor >= floor);
+    // 取り直しが途中で失敗して、保存してあった古いカーソルを送り直しても 410。
+    assert_eq!(sync(&app, &token, stale).await.status, StatusCode::GONE);
+
+    // 別の端末（別のセッション）は、取り直しを始めていなければ下限より前のカーソルで続けられない。
+    let other = login(&app, &c).await;
+    let other = other["access_token"].as_str().unwrap();
+    assert_eq!(sync(&app, other, cursors[1]).await.status, StatusCode::GONE);
+    // 取り直しを始めれば、最後まで続けられる。
+    let (_, items, _) = sync_all(&app, other, 0).await.unwrap();
+    assert_eq!(items, expected);
+}
+
+/// 既定の記録が無い DB（この仕組みより前に作った DB）では、登録済みのアカウントのコストを引き継ぐ。
+#[tokio::test]
+async fn kdf_default_of_an_existing_db_follows_registered_accounts() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let first = AppState::new(pool.clone(), Settings::for_tests())
+        .await
+        .unwrap();
+    let app = TestApp {
+        router: router(first),
+        pool: pool.clone(),
+    };
+    register(&app, &new_client("before@example.com")).await;
+    sqlx::query("DELETE FROM server_settings WHERE key = 'client_kdf_default'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut changed = Settings::for_tests();
+    changed.default_client_kdf.iterations += 1;
+    let second = AppState::new(pool.clone(), changed).await.unwrap();
+    assert_eq!(
+        second.settings.default_client_kdf,
+        Settings::for_tests().default_client_kdf
+    );
+
+    // アカウントの無い DB は、起動時の設定を記録する。
+    let empty = db::connect_in_memory().await.unwrap();
+    let third = AppState::new(empty, changed_settings()).await.unwrap();
+    assert_eq!(
+        third.settings.default_client_kdf,
+        changed_settings().default_client_kdf
+    );
+}
+
+fn changed_settings() -> Settings {
+    let mut s = Settings::for_tests();
+    s.default_client_kdf.iterations += 1;
+    s
+}
+
+/// 同じセッションで 2 つの同期が並んでも、全件の取り直しの継続トークンは、古い差分のカーソルを
+/// 通さない。トークンは使ったら消え、期限を過ぎたものも使えない。
+#[tokio::test]
+async fn concurrent_full_sync_does_not_let_an_expired_cursor_through() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 1,
+            tombstone_retention: Some(std::time::Duration::from_secs(90 * 24 * 60 * 60)),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "twin@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for i in 0..6 {
+        create_item(&app, &token, &vk, "v", &format!("a{i}"), "x").await;
+    }
+    // 古いキャッシュを持つ同期（B）のカーソル。この先の削除をまだ受け取っていない。
+    let (stale, _, _) = sync_all(&app, &token, 0).await.unwrap();
+    create_item(&app, &token, &vk, "v", "z", "gone").await;
+    let v = item_version(&app, &token, "v", "z").await;
+    app.call(
+        Method::DELETE,
+        "/api/v1/vaults/v/items/z?purge=true",
+        Some(&token),
+        Some(v),
+        None,
+    )
+    .await;
+    let day = 24 * 60 * 60 * 1000_i64;
+    sqlx::query("UPDATE tombstones SET deleted_at = deleted_at - ?")
+        .bind(91 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+
+    // 同期 A が、同じセッションで全件の取り直しを始める（1 ページ目だけ取る）。
+    let first = sync(&app, &token, 0).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.body["has_more"], true);
+    let next = first.body["cursor"].as_i64().unwrap();
+    assert_ne!(next, stale);
+    // 同期 B の古いカーソルは、A が取り直しの途中でも 410。
+    let res = sync(&app, &token, stale).await;
+    assert_eq!(res.status, StatusCode::GONE, "{}", res.raw);
+    assert_eq!(res.body["error"], "cursor_expired");
+
+    // A は続けられ、最後まで進む。続きのカーソルに B の古いカーソルは出てこない。
+    let second = sync(&app, &token, next).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.raw);
+    let (_, _, cursors) = sync_all(&app, &token, second.body["cursor"].as_i64().unwrap())
+        .await
+        .unwrap();
+    assert!(!cursors.contains(&stale), "{cursors:?}");
+    // 使った継続トークンは、もう一度は使えない。
+    assert_eq!(sync(&app, &token, next).await.status, StatusCode::GONE);
+
+    // 期限（24 時間）を過ぎた継続トークンも使えない。
+    let first = sync(&app, &token, 0).await;
+    let next = first.body["cursor"].as_i64().unwrap();
+    sqlx::query("UPDATE sync_continuations SET created_at = created_at - ?")
+        .bind(day + 1)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(sync(&app, &token, next).await.status, StatusCode::GONE);
+}
