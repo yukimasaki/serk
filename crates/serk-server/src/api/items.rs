@@ -7,6 +7,10 @@
 //!   `item_revisions` に残し、設定した世代数を超えた古いものを消す
 //! - `DELETE` は既定でソフトデリート（`deleted_at` を付ける）。`?purge=true` で完全削除。
 //!   ゴミ箱に入れて保持期限を過ぎたものは [`purge_expired_trash`] が完全削除する
+//! - 作成では、クライアントが暗号化に使った Vault の世代（`vault_generation`）を照合する。
+//!   同じ ID で作り直した Vault（別の Vault Key）に、古い鍵で暗号化したアイテムを入れさせない
+//! - 暗号文は 1 つにつき [`MAX_ITEM_ENVELOPE_LEN`] まで。更新は暗号文を 2 つ送るので、
+//!   本文の上限を作成の倍にしてある（[`CREATE_BODY_LIMIT`] / [`UPDATE_BODY_LIMIT`]）
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -17,10 +21,27 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
 use crate::api::auth::AuthUser;
-use crate::api::vaults::vault_pk;
+use crate::api::vaults::{vault_pk, vault_pk_generation};
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
+
+/// アイテムの暗号文（エンベロープ文字列）1 つの上限（バイト）。作成・更新・履歴に共通。
+pub const MAX_ITEM_ENVELOPE_LEN: usize = 1536 * 1024;
+/// 暗号文以外の JSON（キー名・ID・区切り）に見込む余裕。
+const JSON_OVERHEAD: usize = 16 * 1024;
+/// アイテムの作成の本文の上限（暗号文 1 つ分）。
+pub const CREATE_BODY_LIMIT: usize = MAX_ITEM_ENVELOPE_LEN + JSON_OVERHEAD;
+/// アイテムの更新の本文の上限（新しい暗号文と履歴用の暗号文の 2 つ分）。
+pub const UPDATE_BODY_LIMIT: usize = 2 * MAX_ITEM_ENVELOPE_LEN + JSON_OVERHEAD;
+
+/// アイテムの暗号文の形と大きさを確かめる。上限を超えたら 413。
+fn validate_item_envelope(value: &str) -> ApiResult<()> {
+    if value.len() > MAX_ITEM_ENVELOPE_LEN {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    validate_envelope(value)
+}
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Item {
@@ -124,6 +145,8 @@ pub struct CreateItem {
     /// クライアントが決める ID（AAD に含めるため）。
     pub id: String,
     pub encrypted_payload: String,
+    /// 暗号化に使った Vault Key の Vault の世代（Vault の `generation`）。
+    pub vault_generation: i64,
 }
 
 pub async fn create(
@@ -133,10 +156,14 @@ pub async fn create(
     ApiJson(req): ApiJson<CreateItem>,
 ) -> ApiResult<Response> {
     validate_id(&req.id)?;
-    validate_envelope(&req.encrypted_payload)?;
+    validate_item_envelope(&req.encrypted_payload)?;
 
     let mut tx = db::begin_write(&state.pool).await?;
-    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    let (vpk, generation) = vault_pk_generation(&mut tx, user.user_id, &vault_id).await?;
+    if generation != req.vault_generation {
+        // Vault が作り直されている。同期して新しい Vault Key で暗号化し直してもらう。
+        return Err(ApiError::Conflict("vault_generation_mismatch"));
+    }
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     let now = now_ms();
     let inserted = sqlx::query_scalar::<_, i64>(
@@ -192,8 +219,8 @@ pub async fn update(
     ApiJson(req): ApiJson<UpdateItem>,
 ) -> ApiResult<Response> {
     let expected = if_match(&headers)?;
-    validate_envelope(&req.encrypted_payload)?;
-    validate_envelope(&req.encrypted_revision)?;
+    validate_item_envelope(&req.encrypted_payload)?;
+    validate_item_envelope(&req.encrypted_revision)?;
 
     let mut tx = db::begin_write(&state.pool).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;

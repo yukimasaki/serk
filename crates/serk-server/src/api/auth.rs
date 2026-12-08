@@ -25,7 +25,7 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::api::ApiJson;
+use crate::api::{ApiJson, SecretJson};
 use crate::config::Argon2Cost;
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -157,56 +157,110 @@ fn decode_auth_key(value: &str) -> ApiResult<Zeroizing<Vec<u8>>> {
 ///
 /// 存在しないアカウントにも同じように働かせ、応答の差でアカウントの有無が分からないようにする。
 /// プロセス内のメモリだけで持つ（複数台構成にするときは共有ストアへ移す）。
+///
+/// 覚えておくメールアドレスは [`LIMITER_MAX_ENTRIES`] 件まで。上限に達したら期限切れの記録
+/// （ロックが切れたもの、最後の失敗からロック時間を過ぎたもの）だけを捨てる。それでも空きが
+/// 無ければ、記録の無いメールアドレスのログインをロック時間のあいだまとめて 429 にする。
+/// 数えている途中の記録は消さないので、別のアカウントへの試行で回数が戻ることはない。
 #[derive(Debug, Default)]
 pub struct LoginLimiter {
-    entries: Mutex<HashMap<String, Attempts>>,
+    state: Mutex<LimiterState>,
+}
+
+#[derive(Debug, Default)]
+struct LimiterState {
+    entries: HashMap<String, Attempts>,
+    /// 記録が満杯のあいだ、記録の無いメールアドレスを断る期限。
+    saturated_until: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Attempts {
     failures: u32,
+    last_failure: Instant,
     locked_until: Option<Instant>,
 }
 
-/// 覚えておくメールアドレスの上限。超えたらロックの切れた記録を捨てる。
+impl Attempts {
+    /// ロックが切れたか、ロックされずに最後の失敗からロック時間が過ぎた。
+    fn expired(&self, now: Instant, lockout: Duration) -> bool {
+        match self.locked_until {
+            Some(until) => until <= now,
+            None => self.last_failure + lockout <= now,
+        }
+    }
+}
+
+/// 覚えておくメールアドレスの上限。
 const LIMITER_MAX_ENTRIES: usize = 10_000;
 
 impl LoginLimiter {
     /// ロック中なら残り時間を返す。
     fn check(&self, email: &str) -> Option<Duration> {
-        let entries = self.entries.lock().ok()?;
-        let until = entries.get(email)?.locked_until?;
-        until.checked_duration_since(Instant::now())
+        let state = self.state.lock().ok()?;
+        let now = Instant::now();
+        if let Some(attempts) = state.entries.get(email) {
+            return attempts
+                .locked_until
+                .and_then(|until| until.checked_duration_since(now));
+        }
+        state
+            .saturated_until
+            .and_then(|until| until.checked_duration_since(now))
     }
 
     fn record_failure(&self, email: &str, max_failures: u32, lockout: Duration) {
-        let Ok(mut entries) = self.entries.lock() else {
+        self.record_failure_with_capacity(email, max_failures, lockout, LIMITER_MAX_ENTRIES);
+    }
+
+    fn record_failure_with_capacity(
+        &self,
+        email: &str,
+        max_failures: u32,
+        lockout: Duration,
+        capacity: usize,
+    ) {
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
         let now = Instant::now();
-        if entries.len() >= LIMITER_MAX_ENTRIES {
-            entries.retain(|_, a| a.locked_until.is_some_and(|t| t > now));
+        if !state.entries.contains_key(email) && state.entries.len() >= capacity {
+            state.entries.retain(|_, a| !a.expired(now, lockout));
+            if state.entries.len() >= capacity {
+                // 数えている記録は消さず、記録の無いメールアドレスをまとめて止める。
+                state.saturated_until = Some(now + lockout);
+                tracing::warn!(
+                    "ログイン失敗の記録が上限に達したため、新しい試行を一時的に断ります"
+                );
+                return;
+            }
         }
-        let entry = entries.entry(email.to_owned()).or_insert(Attempts {
+        if state.saturated_until.is_some_and(|t| t <= now) {
+            state.saturated_until = None;
+        }
+        let entry = state.entries.entry(email.to_owned()).or_insert(Attempts {
             failures: 0,
+            last_failure: now,
             locked_until: None,
         });
-        if entry.locked_until.is_some_and(|t| t <= now) {
-            // ロックが切れたら数え直す。
+        if entry.expired(now, lockout) {
+            // ロックが切れた・しばらく失敗が無かったら数え直す。
             *entry = Attempts {
                 failures: 0,
+                last_failure: now,
                 locked_until: None,
             };
         }
         entry.failures += 1;
+        entry.last_failure = now;
         if entry.failures >= max_failures {
             entry.locked_until = Some(now + lockout);
         }
     }
 
     fn reset(&self, email: &str) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(email);
+        if let Ok(mut state) = self.state.lock() {
+            state.entries.remove(email);
         }
     }
 }
@@ -269,7 +323,7 @@ pub struct RegisterRequest {
 
 pub async fn register(
     State(state): State<AppState>,
-    ApiJson(req): ApiJson<RegisterRequest>,
+    SecretJson(req): SecretJson<RegisterRequest>,
 ) -> ApiResult<Response> {
     let email = normalize_email(&req.email)?;
     let salt = decode_b64(&req.kdf.salt, "invalid_kdf_params")?;
@@ -409,7 +463,7 @@ struct VerifierRow {
 
 pub async fn login(
     State(state): State<AppState>,
-    ApiJson(req): ApiJson<LoginRequest>,
+    SecretJson(req): SecretJson<LoginRequest>,
 ) -> ApiResult<Json<TokenResponse>> {
     let email = normalize_email(&req.email)?;
     if let Some(left) = state.login_limiter.check(&email) {
@@ -513,7 +567,7 @@ pub struct RefreshRequest {
 /// 取り替え済みの古いリフレッシュトークンが再び使われたら、盗用とみなしてセッションごと失効させる。
 pub async fn refresh(
     State(state): State<AppState>,
-    ApiJson(req): ApiJson<RefreshRequest>,
+    SecretJson(req): SecretJson<RefreshRequest>,
 ) -> ApiResult<Json<TokenResponse>> {
     let presented = token_hash(&req.refresh_token);
     let now = now_ms();
@@ -670,5 +724,40 @@ mod tests {
         assert!(limiter.check("b@example.com").is_none());
         limiter.reset("a@example.com");
         assert!(limiter.check("a@example.com").is_none());
+    }
+
+    #[test]
+    fn limiter_keeps_counts_when_full_and_stays_bounded() {
+        let limiter = LoginLimiter::default();
+        let lockout = Duration::from_secs(60);
+        let cap = 3;
+        // ロック直前の記録。
+        limiter.record_failure_with_capacity("victim@example.com", 3, lockout, cap);
+        limiter.record_failure_with_capacity("victim@example.com", 3, lockout, cap);
+        // 別のメールアドレスで記録を満杯にし、さらに新しいメールアドレスで試す。
+        for i in 0..10 {
+            limiter.record_failure_with_capacity(&format!("x{i}@example.com"), 3, lockout, cap);
+        }
+        let entries = limiter.state.lock().unwrap().entries.len();
+        assert!(entries <= cap, "{entries}");
+        // 記録の無いメールアドレスは、満杯のあいだ止まる。
+        assert!(limiter.check("new@example.com").is_some());
+        // 数えている途中の記録は消えておらず、次の失敗でロックされる。
+        assert!(limiter.check("victim@example.com").is_none());
+        limiter.record_failure_with_capacity("victim@example.com", 3, lockout, cap);
+        assert!(limiter.check("victim@example.com").is_some());
+    }
+
+    #[test]
+    fn limiter_drops_expired_records_first() {
+        let limiter = LoginLimiter::default();
+        let lockout = Duration::from_millis(1);
+        limiter.record_failure_with_capacity("old@example.com", 3, lockout, 1);
+        std::thread::sleep(Duration::from_millis(5));
+        limiter.record_failure_with_capacity("new@example.com", 3, lockout, 1);
+        let state = limiter.state.lock().unwrap();
+        assert!(state.entries.contains_key("new@example.com"));
+        assert!(!state.entries.contains_key("old@example.com"));
+        assert!(state.saturated_until.is_none());
     }
 }

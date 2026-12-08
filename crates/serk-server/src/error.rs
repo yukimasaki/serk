@@ -18,6 +18,15 @@ pub enum ApiError {
     VersionConflict {
         current_version: i64,
     },
+    /// Vault の削除で、`version` か `sync_cursor` が現在の値と違う。
+    VaultConflict {
+        current_version: i64,
+        current_sync_cursor: i64,
+    },
+    /// 本文が大きすぎる。
+    PayloadTooLarge,
+    /// 本文が JSON ではない（`Content-Type`）。
+    UnsupportedMediaType,
     /// 差分同期のカーソルがサーバの値より先にある（全件を取り直す）。
     Gone(&'static str),
     /// `If-Match` が無い。
@@ -44,9 +53,13 @@ impl From<sqlx::Error> for ApiError {
 }
 
 impl From<JsonRejection> for ApiError {
-    fn from(_: JsonRejection) -> Self {
+    fn from(rejection: JsonRejection) -> Self {
         // serde のエラー文は入力の断片（Auth Key など）を含むことがあるので返さない。
-        Self::BadRequest("invalid_json")
+        match rejection.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Self::PayloadTooLarge,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => Self::UnsupportedMediaType,
+            _ => Self::BadRequest("invalid_json"),
+        }
     }
 }
 
@@ -69,6 +82,25 @@ impl IntoResponse for ApiError {
             Self::VersionConflict { current_version } => (
                 StatusCode::CONFLICT,
                 serde_json::json!({ "error": "version_conflict", "current_version": current_version }),
+            ),
+            Self::VaultConflict {
+                current_version,
+                current_sync_cursor,
+            } => (
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "version_conflict",
+                    "current_version": current_version,
+                    "current_sync_cursor": current_sync_cursor,
+                }),
+            ),
+            Self::PayloadTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "error": "payload_too_large" }),
+            ),
+            Self::UnsupportedMediaType => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                serde_json::json!({ "error": "unsupported_media_type" }),
             ),
             Self::Gone(code) => (StatusCode::GONE, serde_json::json!({ "error": code })),
             Self::PreconditionRequired => (

@@ -3,12 +3,15 @@
 //! どのクエリも `user_id` で絞り、他のユーザーの Vault は存在しないものとして 404 を返す。
 //!
 //! - `version`（`ETag`）：Vault 自身（メタデータ・ラップ済み鍵）の最終変更の同期カウンタ。
-//!   `PATCH` の `If-Match` はこの値で照合する
-//! - `sync_cursor`：Vault と中のアイテムの最終変更の同期カウンタ。中身ごと消す `DELETE` の
-//!   `If-Match` はこの値で照合し、まだ見ていないアイテムの変更があれば 409 を返す
+//!   `PATCH` と `DELETE` の `If-Match` はこの値で照合する（ADR 0009）
+//! - `sync_cursor`：Vault と中のアイテムの最終変更の同期カウンタ。中身ごと消す `DELETE` では
+//!   `If-Match` に加えて `?sync_cursor=` でこの値も照合し、まだ見ていないアイテムの変更が
+//!   あれば 409 を返す
+//! - `generation`：作成したときの同期カウンタ。変わらない。同じ ID で作り直した Vault
+//!   （別の Vault Key）と見分けるため、アイテムの作成で照合する
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
@@ -25,6 +28,8 @@ pub struct Vault {
     pub id: String,
     pub encrypted_metadata: String,
     pub wrapped_key: String,
+    /// 作成したときの同期カウンタ（Vault Key の世代）。
+    pub generation: i64,
     pub version: i64,
     /// Vault とその中のアイテムの最終変更の同期カウンタ。
     pub sync_cursor: i64,
@@ -33,7 +38,21 @@ pub struct Vault {
 }
 
 pub(crate) const VAULT_COLUMNS: &str =
-    "id, encrypted_metadata, wrapped_key, version, sync_cursor, created_at, updated_at";
+    "id, encrypted_metadata, wrapped_key, generation, version, sync_cursor, created_at, updated_at";
+
+/// 自分の Vault の内部キー（`vaults.pk`）と世代（`vaults.generation`）を引く。無ければ 404。
+pub(crate) async fn vault_pk_generation(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    vault_id: &str,
+) -> ApiResult<(i64, i64)> {
+    sqlx::query_as("SELECT pk, generation FROM vaults WHERE user_id = ? AND id = ?")
+        .bind(user_id)
+        .bind(vault_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ApiError::NotFound)
+}
 
 /// 自分の Vault の内部キー（`vaults.pk`）を引く。無ければ 404。
 pub(crate) async fn vault_pk(
@@ -98,14 +117,15 @@ pub async fn create(
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     let now = now_ms();
     let inserted = sqlx::query(
-        "INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, version,
+        "INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, generation, version,
                              sync_cursor, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(user.user_id)
     .bind(&req.id)
     .bind(&req.encrypted_metadata)
     .bind(&req.wrapped_key)
+    .bind(seq)
     .bind(seq)
     .bind(seq)
     .bind(now)
@@ -189,22 +209,34 @@ pub async fn update(
     Ok(with_etag(vault.version, StatusCode::OK, vault))
 }
 
+#[derive(Deserialize)]
+pub struct DeleteVaultQuery {
+    /// 削除を決めたときに見ていた Vault の `sync_cursor`。
+    pub sync_cursor: Option<i64>,
+}
+
 /// Vault を中のアイテムと履歴ごと完全に削除し、差分同期用の削除記録を残す。
 ///
-/// `If-Match` には `sync_cursor` を入れる。違えば 409 で、`current_version` に現在の
-/// `sync_cursor` を返す。
+/// 事前条件は 2 つ。`If-Match` は取得時の `ETag`（`version`）で、`?sync_cursor=` は取得時の
+/// `sync_cursor`。どちらかが違えば 409 で、現在の値を返す（`current_version` と
+/// `current_sync_cursor`）。`sync_cursor` が無ければ 400。
 pub async fn delete(
     State(state): State<AppState>,
     user: AuthUser,
     Path(vault_id): Path<String>,
+    Query(q): Query<DeleteVaultQuery>,
     headers: HeaderMap,
 ) -> ApiResult<StatusCode> {
     let expected = if_match(&headers)?;
+    let expected_cursor = q
+        .sync_cursor
+        .ok_or(ApiError::BadRequest("sync_cursor_required"))?;
     let mut tx = db::begin_write(&state.pool).await?;
     let current = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
-    if current.sync_cursor != expected {
-        return Err(ApiError::VersionConflict {
-            current_version: current.sync_cursor,
+    if current.version != expected || current.sync_cursor != expected_cursor {
+        return Err(ApiError::VaultConflict {
+            current_version: current.version,
+            current_sync_cursor: current.sync_cursor,
         });
     }
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;

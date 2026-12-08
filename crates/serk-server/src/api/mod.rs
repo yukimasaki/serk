@@ -5,7 +5,7 @@ pub mod items;
 pub mod sync;
 pub mod vaults;
 
-use axum::extract::{FromRequest, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -38,11 +38,16 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/vaults/{vault_id}/items",
-            get(items::list).post(items::create),
+            get(items::list)
+                .post(items::create)
+                .layer(DefaultBodyLimit::max(items::CREATE_BODY_LIMIT)),
         )
         .route(
             "/vaults/{vault_id}/items/{item_id}",
-            get(items::get_one).put(items::update).delete(items::delete),
+            get(items::get_one)
+                .put(items::update)
+                .delete(items::delete)
+                .layer(DefaultBodyLimit::max(items::UPDATE_BODY_LIMIT)),
         )
         .route(
             "/vaults/{vault_id}/items/{item_id}/restore",
@@ -105,6 +110,70 @@ where
         let Json(value) = Json::<T>::from_request(req, state).await?;
         Ok(Self(value))
     }
+}
+
+/// 秘密の値（Auth Key・リフレッシュトークン）を含む認証リクエストの本文の上限。
+const SECRET_BODY_LIMIT: usize = 64 * 1024;
+
+/// 秘密の値を含む JSON の本文（登録・ログイン・トークン更新）。
+///
+/// [`ApiJson`]（axum の `Json`）は本文を通常のバッファに集めてから解析し、そのまま解放する。
+/// こちらは本文を最初から上限ぶん確保したゼロ化バッファ（再確保しないので途中のコピーも
+/// 残らない）に読み込み、解析に成功しても失敗してもドロップ時に消す。受け取ったフレームの
+/// バッファも、ほかから参照されていなければその場でゼロ化する（hyper の受信バッファと共有
+/// されているものは消せない）。
+pub struct SecretJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for SecretJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        use http_body_util::BodyExt as _;
+        use zeroize::{Zeroize as _, Zeroizing};
+
+        if !is_json(req.headers()) {
+            return Err(ApiError::UnsupportedMediaType);
+        }
+        let mut body = req.into_body();
+        let mut buf = Zeroizing::new(Vec::with_capacity(SECRET_BODY_LIMIT));
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| ApiError::BadRequest("invalid_body"))?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let fits = buf.len() + data.len() <= SECRET_BODY_LIMIT;
+            if fits {
+                buf.extend_from_slice(&data);
+            }
+            if let Ok(mut owned) = data.try_into_mut() {
+                owned.as_mut().zeroize();
+            }
+            if !fits {
+                return Err(ApiError::PayloadTooLarge);
+            }
+        }
+        // serde のエラー文は入力の断片を含みうるので返さない。
+        let value =
+            serde_json::from_slice(&buf).map_err(|_| ApiError::BadRequest("invalid_json"))?;
+        Ok(Self(value))
+    }
+}
+
+/// `Content-Type` が JSON（`application/json` か `+json`）か。
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|mime| {
+            mime == "application/json"
+                || (mime.starts_with("application/") && mime.ends_with("+json"))
+        })
 }
 
 /// `If-Match` の期待する版を読む。無ければ 428、読めなければ 400。

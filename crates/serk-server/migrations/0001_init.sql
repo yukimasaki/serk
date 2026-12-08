@@ -63,6 +63,9 @@ CREATE TABLE vaults (
     id                 TEXT NOT NULL,
     encrypted_metadata TEXT NOT NULL,
     wrapped_key        TEXT NOT NULL,
+    -- 作成したときの sync_seq。変わらない。同じ ID で作り直した Vault（別の Vault Key）と
+    -- 見分けるため、アイテムの作成で照合する
+    generation         INTEGER NOT NULL,
     -- Vault 自身（メタデータ・ラップ済み鍵）の最終変更の sync_seq
     version            INTEGER NOT NULL,
     -- Vault とその中のアイテムの最終変更の sync_seq（Vault の削除はこの値で照合する）

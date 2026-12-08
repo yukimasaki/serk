@@ -80,7 +80,17 @@ async fn file_database_uses_wal_and_migrations_are_idempotent() {
         .unwrap();
     assert_eq!(mode, "wal");
     let secret = db::server_secret(&pool).await.unwrap();
+    #[cfg(unix)]
+    assert_owner_only(&dir);
     pool.close().await;
+
+    // 以前の権限（0644）で残っていたファイルも、開き直すと 0600 に揃える。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir.join("serk.db"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+    }
 
     // 再起動を想定して開き直しても、マイグレーションとサーバの秘密がそのまま使える。
     let pool = db::connect(&url).await.unwrap();
@@ -95,6 +105,22 @@ async fn file_database_uses_wal_and_migrations_are_idempotent() {
     for t in ["item_revisions", "items", "sessions", "users", "vaults"] {
         assert!(tables.iter().any(|n| n == t), "{t}: {tables:?}");
     }
+    #[cfg(unix)]
+    assert_owner_only(&dir);
     pool.close().await;
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// DB ファイルと付随ファイルが所有者だけの権限（0600）になっている。
+#[cfg(unix)]
+fn assert_owner_only(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut seen = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let mode = entry.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{:?}", entry.file_name());
+        seen += 1;
+    }
+    assert!(seen >= 2, "DB と WAL があるはず");
 }
