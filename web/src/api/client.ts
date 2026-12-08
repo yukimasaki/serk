@@ -1,0 +1,263 @@
+/**
+ * `serk-server` の `/api/v1` を呼ぶクライアント。
+ *
+ * - アクセストークンとリフレッシュトークンはメモリにだけ持つ（Web Storage に置かない）
+ * - 401 が返ったら、リフレッシュトークンで一度だけ取り替えて（毎回ローテーション）やり直す。
+ *   同時に複数のリクエストが 401 になっても、取り替えは 1 回にまとめる
+ * - エラーは `{"error": "<コード>"}` のコードを `ApiError.code` に入れる
+ */
+
+export type KdfParams = {
+  memory_kib: number;
+  iterations: number;
+  parallelism: number;
+  /** base64url */
+  salt: string;
+};
+
+export type TokenResponse = {
+  session_id: string;
+  token_type: string;
+  access_token: string;
+  access_expires_at: number;
+  refresh_token: string;
+  refresh_expires_at: number;
+};
+
+export type ServerVault = {
+  id: string;
+  encrypted_metadata: string;
+  wrapped_key: string;
+  generation: number;
+  version: number;
+  sync_cursor: number;
+  created_at: number;
+  updated_at: number;
+};
+
+export type ServerItem = {
+  id: string;
+  vault_id: string;
+  encrypted_payload: string;
+  version: number;
+  created_at: number;
+  updated_at: number;
+  deleted_at: number | null;
+};
+
+export type Deleted = {
+  vault_id: string;
+  item_id: string | null;
+  change_seq: number;
+  deleted_at: number;
+};
+
+export type SyncPage = {
+  cursor: number;
+  has_more: boolean;
+  vaults: ServerVault[];
+  items: ServerItem[];
+  deleted: Deleted[];
+};
+
+export type ServerRevision = {
+  revision_number: number;
+  encrypted_payload: string;
+  created_at: number;
+};
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly body: Record<string, unknown>;
+
+  constructor(status: number, body: Record<string, unknown>) {
+    const code = typeof body.error === "string" ? body.error : `http_${status}`;
+    super(`API エラー（HTTP ${status}、${code}）`);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.body = body;
+  }
+}
+
+type RequestOptions = {
+  body?: unknown;
+  ifMatch?: number;
+  /** 認証が要らない API（登録・ログインなど）。 */
+  anonymous?: boolean;
+};
+
+const API = "/api/v1";
+
+export class ApiClient {
+  private accessToken: string | null = null;
+  private refreshToken: string | null = null;
+  private refreshing: Promise<boolean> | null = null;
+  private expiredHandler: (() => void) | null = null;
+
+  /** リフレッシュにも失敗して、ログインし直す必要があるときに呼ぶ関数を登録する。解除する関数を返す。 */
+  setExpiredHandler(handler: () => void): () => void {
+    this.expiredHandler = handler;
+    return () => {
+      if (this.expiredHandler === handler) this.expiredHandler = null;
+    };
+  }
+
+  get signedIn(): boolean {
+    return this.accessToken !== null;
+  }
+
+  setTokens(tokens: TokenResponse): void {
+    this.accessToken = tokens.access_token;
+    this.refreshToken = tokens.refresh_token;
+  }
+
+  clearTokens(): void {
+    this.accessToken = null;
+    this.refreshToken = null;
+  }
+
+  private async send(method: string, path: string, opts: RequestOptions): Promise<Response> {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    if (opts.ifMatch !== undefined) headers["If-Match"] = `"${opts.ifMatch}"`;
+    if (!opts.anonymous && this.accessToken) {
+      headers.Authorization = `Bearer ${this.accessToken}`;
+    }
+    return fetch(`${API}${path}`, {
+      method,
+      headers,
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+  }
+
+  /** リフレッシュトークンでトークンを取り替える。失敗したら `false`。 */
+  private refresh(): Promise<boolean> {
+    if (!this.refreshing) {
+      this.refreshing = (async () => {
+        const token = this.refreshToken;
+        if (!token) return false;
+        try {
+          const res = await this.send("POST", "/auth/refresh", {
+            body: { refresh_token: token },
+            anonymous: true,
+          });
+          if (!res.ok) return false;
+          this.setTokens((await res.json()) as TokenResponse);
+          return true;
+        } catch {
+          return false;
+        }
+      })().finally(() => {
+        this.refreshing = null;
+      });
+    }
+    return this.refreshing;
+  }
+
+  async request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
+    let res = await this.send(method, path, opts);
+    if (res.status === 401 && !opts.anonymous) {
+      if (await this.refresh()) {
+        res = await this.send(method, path, opts);
+      }
+      if (res.status === 401) {
+        this.clearTokens();
+        this.expiredHandler?.();
+      }
+    }
+    if (res.status === 204) return undefined as T;
+    const text = await res.text();
+    let body: unknown = {};
+    if (text) {
+      try {
+        body = JSON.parse(text);
+      } catch {
+        body = {};
+      }
+    }
+    if (!res.ok) {
+      throw new ApiError(res.status, (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>);
+    }
+    return body as T;
+  }
+
+  // ---- 認証 ----
+
+  kdfParams(email: string): Promise<KdfParams> {
+    return this.request("POST", "/auth/kdf-params", { body: { email }, anonymous: true });
+  }
+
+  register(email: string, kdf: KdfParams, authKey: string): Promise<unknown> {
+    return this.request("POST", "/auth/register", {
+      body: { email, kdf, auth_key: authKey },
+      anonymous: true,
+    });
+  }
+
+  async login(email: string, authKey: string, deviceName: string): Promise<void> {
+    const tokens = await this.request<TokenResponse>("POST", "/auth/login", {
+      body: { email, auth_key: authKey, device_name: deviceName },
+      anonymous: true,
+    });
+    this.setTokens(tokens);
+  }
+
+  async logout(): Promise<void> {
+    try {
+      if (this.accessToken) await this.request("POST", "/auth/logout");
+    } finally {
+      this.clearTokens();
+    }
+  }
+
+  // ---- 同期・Vault・アイテム ----
+
+  sync(since: number): Promise<SyncPage> {
+    return this.request("GET", `/sync?since=${since}`);
+  }
+
+  createVault(body: { id: string; encrypted_metadata: string; wrapped_key: string }): Promise<ServerVault> {
+    return this.request("POST", "/vaults", { body });
+  }
+
+  createItem(
+    vaultId: string,
+    body: { id: string; encrypted_payload: string; vault_generation: number },
+  ): Promise<ServerItem> {
+    return this.request("POST", `/vaults/${enc(vaultId)}/items`, { body });
+  }
+
+  updateItem(
+    vaultId: string,
+    itemId: string,
+    version: number,
+    body: { encrypted_payload: string; encrypted_revision: string },
+  ): Promise<ServerItem> {
+    return this.request("PUT", `/vaults/${enc(vaultId)}/items/${enc(itemId)}`, { body, ifMatch: version });
+  }
+
+  deleteItem(vaultId: string, itemId: string, version: number, purge = false): Promise<ServerItem | undefined> {
+    const q = purge ? "?purge=true" : "";
+    return this.request("DELETE", `/vaults/${enc(vaultId)}/items/${enc(itemId)}${q}`, { ifMatch: version });
+  }
+
+  restoreItem(vaultId: string, itemId: string, version: number): Promise<ServerItem> {
+    return this.request("POST", `/vaults/${enc(vaultId)}/items/${enc(itemId)}/restore`, { ifMatch: version });
+  }
+
+  async revisions(vaultId: string, itemId: string): Promise<ServerRevision[]> {
+    const res = await this.request<{ revisions: ServerRevision[] }>(
+      "GET",
+      `/vaults/${enc(vaultId)}/items/${enc(itemId)}/revisions`,
+    );
+    return res.revisions;
+  }
+}
+
+function enc(id: string): string {
+  return encodeURIComponent(id);
+}

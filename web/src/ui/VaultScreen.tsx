@@ -1,0 +1,306 @@
+import { useMemo, useState, type FormEvent } from "react";
+import { matches } from "../vault/search";
+import { ConflictError, UserError, type ItemEntry, type Snapshot, type VaultSession } from "../vault/session";
+import { emptyPayload, kindLabel, type ItemPayload } from "../vault/types";
+import { HistoryPanel } from "./HistoryPanel";
+import { ItemDetail } from "./ItemDetail";
+import { ItemEditor } from "./ItemEditor";
+
+const TRASH = "__trash__";
+
+type Panel =
+  | { kind: "none" }
+  | { kind: "view"; vaultId: string; itemId: string }
+  | { kind: "edit"; vaultId: string; itemId: string; baseVersion: number }
+  | { kind: "new"; vaultId: string }
+  | { kind: "history"; vaultId: string; itemId: string };
+
+type Notice = { tone: "info" | "error"; text: string } | null;
+
+function errorText(err: unknown): string {
+  if (err instanceof UserError) return err.message;
+  if (err instanceof TypeError) return "サーバに接続できません。";
+  return "エラーが発生しました。もう一度やり直してください。";
+}
+
+export function VaultScreen({
+  session,
+  snapshot,
+  onLogout,
+}: {
+  session: VaultSession;
+  snapshot: Snapshot;
+  onLogout: () => void;
+}) {
+  const [selected, setSelected] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [panel, setPanel] = useState<Panel>({ kind: "none" });
+  const [notice, setNotice] = useState<Notice>(null);
+  const [syncing, setSyncing] = useState(false);
+
+  const vaultId = selected ?? snapshot.vaults[0]?.id ?? null;
+  const inTrash = vaultId === TRASH;
+  const vaultNames = useMemo(
+    () => new Map(snapshot.vaults.map((v) => [v.id, v.meta?.name ?? "（復号できません）"])),
+    [snapshot.vaults],
+  );
+
+  const visible = useMemo(
+    () =>
+      snapshot.items.filter((item) => {
+        const deleted = item.server.deleted_at !== null;
+        if (inTrash ? !deleted : deleted || item.vaultId !== vaultId) return false;
+        return query.trim() === "" || matches(item.index, query);
+      }),
+    [snapshot.items, inTrash, vaultId, query],
+  );
+
+  /** 操作を実行し、エラーは画面の上に出す。競合したときは最新の内容を表示する。 */
+  const run = async (action: () => Promise<void>, done?: string): Promise<boolean> => {
+    setNotice(null);
+    try {
+      await action();
+      if (done) setNotice({ tone: "info", text: done });
+      return true;
+    } catch (err) {
+      setNotice({ tone: "error", text: errorText(err) });
+      if (err instanceof ConflictError && (panel.kind === "edit" || panel.kind === "history")) {
+        setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId });
+      }
+      return false;
+    }
+  };
+
+  const syncNow = async () => {
+    setSyncing(true);
+    await run(() => session.sync());
+    setSyncing(false);
+  };
+
+  const current = panel.kind === "none" || panel.kind === "new" ? undefined : session.item(panel.vaultId, panel.itemId);
+
+  return (
+    <div className="shell">
+      <header className="topbar">
+        <span className="brand">serk</span>
+        <span className="muted topbar-user">{session.email}</span>
+        <button type="button" onClick={syncNow} disabled={syncing}>
+          {syncing ? "同期中…" : "同期"}
+        </button>
+        <button type="button" onClick={() => session.lock()}>
+          ロック
+        </button>
+        <button type="button" onClick={onLogout}>
+          ログアウト
+        </button>
+      </header>
+
+      {notice && (
+        <p role={notice.tone === "error" ? "alert" : "status"} className={`notice notice-${notice.tone} banner`}>
+          {notice.text}
+          <button type="button" className="small" onClick={() => setNotice(null)} aria-label="閉じる">
+            ×
+          </button>
+        </p>
+      )}
+
+      <nav className="sidebar" aria-label="Vault">
+        <h2 className="sidebar-title">Vault</h2>
+        <ul className="vault-list">
+          {snapshot.vaults.map((v) => (
+            <li key={v.id}>
+              <button
+                type="button"
+                className={v.id === vaultId ? "nav-item active" : "nav-item"}
+                aria-current={v.id === vaultId ? "page" : undefined}
+                onClick={() => {
+                  setSelected(v.id);
+                  setPanel({ kind: "none" });
+                }}
+              >
+                {vaultNames.get(v.id)}
+              </button>
+            </li>
+          ))}
+          <li>
+            <button
+              type="button"
+              className={inTrash ? "nav-item active" : "nav-item"}
+              aria-current={inTrash ? "page" : undefined}
+              onClick={() => {
+                setSelected(TRASH);
+                setPanel({ kind: "none" });
+              }}
+            >
+              ゴミ箱
+            </button>
+          </li>
+        </ul>
+        <NewVaultForm
+          onCreate={(name) =>
+            run(async () => {
+              const id = await session.createVault(name);
+              setSelected(id);
+            }, "Vault を作成しました。")
+          }
+        />
+      </nav>
+
+      <section className="list" aria-label="アイテム">
+        <div className="list-toolbar">
+          <input
+            type="search"
+            placeholder="検索"
+            aria-label="検索"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {!inTrash && vaultId && (
+            <button type="button" className="primary" onClick={() => setPanel({ kind: "new", vaultId })}>
+              新規アイテム
+            </button>
+          )}
+        </div>
+        {visible.length === 0 ? (
+          query.trim() !== "" && <p className="empty">一致するアイテムがありません</p>
+        ) : (
+          <ul className="item-list">
+            {visible.map((item) => (
+              <ItemRow
+                key={`${item.vaultId}/${item.id}`}
+                item={item}
+                vaultName={inTrash ? vaultNames.get(item.vaultId) : undefined}
+                active={current?.id === item.id && current.vaultId === item.vaultId}
+                onSelect={() => setPanel({ kind: "view", vaultId: item.vaultId, itemId: item.id })}
+              />
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="detail" aria-label="詳細">
+        {panel.kind === "new" && (
+          <ItemEditor
+            title="新規アイテム"
+            initial={emptyPayload()}
+            onCancel={() => setPanel({ kind: "none" })}
+            onSave={async (payload: ItemPayload) => {
+              let id = "";
+              const ok = await run(async () => {
+                id = await session.createItem(panel.vaultId, payload);
+              }, "アイテムを作成しました。");
+              if (ok) setPanel({ kind: "view", vaultId: panel.vaultId, itemId: id });
+            }}
+          />
+        )}
+        {panel.kind === "edit" && current?.payload && (
+          <ItemEditor
+            title="編集"
+            initial={current.payload}
+            onCancel={() => setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId })}
+            onSave={async (payload) => {
+              const ok = await run(
+                () => session.updateItem(panel.vaultId, panel.itemId, payload, panel.baseVersion),
+                "保存しました。",
+              );
+              if (ok) setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId });
+            }}
+          />
+        )}
+        {panel.kind === "history" && current?.payload && (
+          <HistoryPanel
+            session={session}
+            item={current}
+            onClose={() => setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId })}
+            onRestore={async (payload) => {
+              const ok = await run(
+                () => session.updateItem(panel.vaultId, panel.itemId, payload, current.server.version),
+                "履歴から復元しました。",
+              );
+              if (ok) setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId });
+            }}
+          />
+        )}
+        {panel.kind === "view" && current && (
+          <ItemDetail
+            item={current}
+            vaultName={vaultNames.get(current.vaultId) ?? ""}
+            onEdit={() =>
+              setPanel({ kind: "edit", vaultId: current.vaultId, itemId: current.id, baseVersion: current.server.version })
+            }
+            onHistory={() => setPanel({ kind: "history", vaultId: current.vaultId, itemId: current.id })}
+            onTrash={() => run(() => session.trashItem(current.vaultId, current.id), "ゴミ箱に移動しました。")}
+            onRestore={() => run(() => session.restoreItem(current.vaultId, current.id), "復元しました。")}
+            onPurge={async () => {
+              if (!window.confirm("完全に削除しますか？履歴も削除され、元に戻せません。")) return;
+              const ok = await run(() => session.purgeItem(current.vaultId, current.id), "完全に削除しました。");
+              if (ok) setPanel({ kind: "none" });
+            }}
+          />
+        )}
+      </section>
+    </div>
+  );
+}
+
+function ItemRow({
+  item,
+  vaultName,
+  active,
+  onSelect,
+}: {
+  item: ItemEntry;
+  vaultName?: string;
+  active: boolean;
+  onSelect: () => void;
+}) {
+  const title = item.payload?.title || "（タイトルなし）";
+  return (
+    <li>
+      <button type="button" className={active ? "item-row active" : "item-row"} onClick={onSelect}>
+        <span className="item-title">{item.payload ? title : "（復号できません）"}</span>
+        <span className="item-sub muted">
+          {item.payload ? kindLabel(item.payload.kind) : ""}
+          {vaultName ? ` · ${vaultName}` : ""}
+        </span>
+      </button>
+    </li>
+  );
+}
+
+function NewVaultForm({ onCreate }: { onCreate: (name: string) => Promise<boolean> }) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  if (!open) {
+    return (
+      <button type="button" className="small new-vault" onClick={() => setOpen(true)}>
+        新規 Vault
+      </button>
+    );
+  }
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    const ok = await onCreate(name.trim());
+    setBusy(false);
+    if (ok) {
+      setName("");
+      setOpen(false);
+    }
+  };
+  return (
+    <form className="new-vault-form" onSubmit={submit}>
+      <input aria-label="Vault 名" placeholder="Vault 名" required value={name} onChange={(e) => setName(e.target.value)} />
+      <div className="row">
+        <button type="submit" className="primary small" disabled={busy || name.trim() === ""}>
+          作成
+        </button>
+        <button type="button" className="small" onClick={() => setOpen(false)}>
+          キャンセル
+        </button>
+      </div>
+    </form>
+  );
+}

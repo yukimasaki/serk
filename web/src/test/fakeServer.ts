@@ -1,0 +1,232 @@
+/**
+ * テスト用の `serk-server` のモック。`fetch` を差し替えて、`/api/v1` の主な振る舞いをまねる。
+ *
+ * - 同期カウンタ（ユーザーごと）で `version`・`sync_cursor`・削除の記録を付ける
+ * - 差分同期は `pageSize` 件ずつに分け、`deleted` → `vaults` → `items` の順に入れる
+ * - `If-Match` の 428 / 409、`vault_generation` の 409、履歴、トークンのローテーション
+ *
+ * 暗号文は読めない（実物と同じく、エンベロープ文字列として保存するだけ）。
+ */
+import { vi } from "vitest";
+import type { Deleted, KdfParams, ServerItem, ServerRevision, ServerVault } from "../api/client";
+
+type User = { email: string; kdf: KdfParams; authKey: string };
+
+export class FakeServer {
+  /** テストでは軽い Argon2id のコストを返す。 */
+  kdf = { memory_kib: 64, iterations: 1, parallelism: 1 };
+  pageSize = 100;
+  users = new Map<string, User>();
+  vaults = new Map<string, ServerVault>();
+  items = new Map<string, ServerItem>();
+  revisions = new Map<string, ServerRevision[]>();
+  tombstones: Deleted[] = [];
+  seq = 0;
+  /** 有効なアクセストークンと、リフレッシュトークン（使用済みは false）。 */
+  access = new Set<string>();
+  refresh = new Map<string, boolean>();
+  requests: { method: string; path: string; headers: Record<string, string>; body: unknown }[] = [];
+  private tokenCounter = 0;
+
+  install(): void {
+    vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => this.handle(input, init)));
+  }
+
+  /** アクセストークンをすべて失効させる（期限切れをまねる）。 */
+  expireAccessTokens(): void {
+    this.access.clear();
+  }
+
+  private next(): number {
+    this.seq += 1;
+    return this.seq;
+  }
+
+  private issueTokens() {
+    this.tokenCounter += 1;
+    const access = `access-${this.tokenCounter}`;
+    const refresh = `refresh-${this.tokenCounter}`;
+    this.access.add(access);
+    this.refresh.set(refresh, true);
+    return {
+      session_id: "s1",
+      token_type: "Bearer",
+      access_token: access,
+      access_expires_at: Date.now() + 900_000,
+      refresh_token: refresh,
+      refresh_expires_at: Date.now() + 86_400_000,
+    };
+  }
+
+  private async handle(input: string, init: RequestInit = {}): Promise<Response> {
+    const url = new URL(input, "http://localhost");
+    const method = init.method ?? "GET";
+    const headers = (init.headers ?? {}) as Record<string, string>;
+    const body: unknown = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+    this.requests.push({ method, path: url.pathname + url.search, headers, body });
+    const path = url.pathname.replace(/^\/api\/v1/, "");
+    const json = (status: number, value: unknown) =>
+      new Response(value === undefined ? null : JSON.stringify(value), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    const b = (body ?? {}) as Record<string, unknown>;
+
+    // ---- 認証（トークン不要） ----
+    if (path === "/auth/kdf-params" && method === "POST") {
+      const user = this.users.get(String(b.email));
+      return json(200, user?.kdf ?? { ...this.kdf, salt: "AAAAAAAAAAAAAAAAAAAAAA" });
+    }
+    if (path === "/auth/register" && method === "POST") {
+      const email = String(b.email);
+      if (this.users.has(email)) return json(409, { error: "email_taken" });
+      this.users.set(email, { email, kdf: b.kdf as KdfParams, authKey: String(b.auth_key) });
+      return json(201, { status: "registered" });
+    }
+    if (path === "/auth/login" && method === "POST") {
+      const user = this.users.get(String(b.email));
+      if (!user || user.authKey !== b.auth_key) return json(401, { error: "unauthorized" });
+      return json(200, this.issueTokens());
+    }
+    if (path === "/auth/refresh" && method === "POST") {
+      const token = String(b.refresh_token);
+      if (this.refresh.get(token) !== true) return json(401, { error: "unauthorized" });
+      this.refresh.set(token, false);
+      return json(200, this.issueTokens());
+    }
+
+    const auth = headers.Authorization?.replace(/^Bearer /, "");
+    if (!auth || !this.access.has(auth)) return json(401, { error: "unauthorized" });
+
+    if (path === "/auth/logout" && method === "POST") {
+      this.access.delete(auth);
+      return new Response(null, { status: 204 });
+    }
+
+    // ---- 同期 ----
+    if (path === "/sync" && method === "GET") {
+      const since = Number(url.searchParams.get("since") ?? 0);
+      if (since > this.seq) return json(410, { error: "cursor_ahead" });
+      const seqs = [
+        ...[...this.vaults.values()].flatMap((v) => [v.sync_cursor, v.generation]),
+        ...[...this.items.values()].map((i) => i.version),
+        ...this.tombstones.map((t) => t.change_seq),
+      ]
+        .filter((s) => s > since)
+        .sort((a, b) => a - b);
+      const unique = [...new Set(seqs)];
+      const hasMore = unique.length > this.pageSize;
+      const upto = unique.length === 0 ? since : unique[Math.min(this.pageSize, unique.length) - 1]!;
+      const inRange = (s: number) => s > since && s <= upto;
+      return json(200, {
+        cursor: upto,
+        has_more: hasMore,
+        deleted: this.tombstones.filter((t) => inRange(t.change_seq)),
+        vaults: [...this.vaults.values()].filter((v) => inRange(v.sync_cursor) || inRange(v.generation)),
+        items: [...this.items.values()].filter((i) => inRange(i.version)),
+      });
+    }
+
+    // ---- Vault ----
+    if (path === "/vaults" && method === "POST") {
+      const seq = this.next();
+      const vault: ServerVault = {
+        id: String(b.id),
+        encrypted_metadata: String(b.encrypted_metadata),
+        wrapped_key: String(b.wrapped_key),
+        generation: seq,
+        version: seq,
+        sync_cursor: seq,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      };
+      this.vaults.set(vault.id, vault);
+      return json(201, vault);
+    }
+
+    // ---- アイテム ----
+    const m = path.match(/^\/vaults\/([^/]+)\/items(?:\/([^/]+))?(\/restore|\/revisions)?$/);
+    if (m) {
+      const vaultId = decodeURIComponent(m[1]!);
+      const itemId = m[2] ? decodeURIComponent(m[2]) : undefined;
+      const vault = this.vaults.get(vaultId);
+      if (!vault) return json(404, { error: "not_found" });
+      const touch = () => {
+        const seq = this.next();
+        vault.sync_cursor = seq;
+        return seq;
+      };
+      if (!itemId && method === "POST") {
+        if (b.vault_generation !== vault.generation) return json(409, { error: "vault_generation_mismatch" });
+        const key = `${vaultId}/${String(b.id)}`;
+        if (this.items.has(key)) return json(409, { error: "item_exists" });
+        const seq = touch();
+        const item: ServerItem = {
+          id: String(b.id),
+          vault_id: vaultId,
+          encrypted_payload: String(b.encrypted_payload),
+          version: seq,
+          created_at: Date.now(),
+          updated_at: Date.now(),
+          deleted_at: null,
+        };
+        this.items.set(key, item);
+        return json(201, item);
+      }
+      const key = `${vaultId}/${itemId}`;
+      const item = this.items.get(key);
+      if (!item) return json(404, { error: "not_found" });
+      if (m[3] === "/revisions" && method === "GET") {
+        return json(200, { revisions: [...(this.revisions.get(key) ?? [])].reverse() });
+      }
+      const ifMatch = headers["If-Match"];
+      if (!ifMatch) return json(428, { error: "if_match_required" });
+      if (Number(ifMatch.replace(/"/g, "")) !== item.version) {
+        return json(409, { error: "version_conflict", current_version: item.version });
+      }
+      if (m[3] === "/restore" && method === "POST") {
+        if (item.deleted_at === null) return json(409, { error: "item_not_deleted" });
+        item.deleted_at = null;
+        item.version = touch();
+        return json(200, item);
+      }
+      if (method === "PUT") {
+        if (item.deleted_at !== null) return json(409, { error: "item_deleted" });
+        const list = this.revisions.get(key) ?? [];
+        list.push({
+          revision_number: item.version,
+          encrypted_payload: String(b.encrypted_revision),
+          created_at: Date.now(),
+        });
+        this.revisions.set(key, list);
+        item.encrypted_payload = String(b.encrypted_payload);
+        item.version = touch();
+        item.updated_at = Date.now();
+        return json(200, item);
+      }
+      if (method === "DELETE") {
+        const seq = touch();
+        if (url.searchParams.get("purge") === "true") {
+          this.items.delete(key);
+          this.revisions.delete(key);
+          this.tombstones.push({ vault_id: vaultId, item_id: itemId!, change_seq: seq, deleted_at: Date.now() });
+          return new Response(null, { status: 204 });
+        }
+        item.deleted_at = Date.now();
+        item.version = seq;
+        return json(200, item);
+      }
+    }
+    return json(404, { error: "not_found" });
+  }
+
+  /** ほかの端末がアイテムを書き換えたことにする（暗号文はそのまま、版だけ進める）。 */
+  bumpItem(vaultId: string, itemId: string): void {
+    const item = this.items.get(`${vaultId}/${itemId}`);
+    const vault = this.vaults.get(vaultId);
+    if (!item || !vault) throw new Error("no item");
+    const seq = this.next();
+    vault.sync_cursor = seq;
+    item.version = seq;
+  }
+}

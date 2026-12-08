@@ -24,3 +24,4 @@ web/.vite/
 Thumbs.db
 .vscode/
 .idea/
+web/src/wasm/pkg/
