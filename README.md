@@ -30,7 +30,9 @@ Self-hostable, zero-knowledge secret manager with a fast Rust CLI, Windows Hello
 
 ## 開発
 
-必要なもの：Rust（stable、`rust-toolchain.toml` で `wasm32-unknown-unknown` も入る）、Bun。
+必要なもの：Rust（stable、`rust-toolchain.toml` で `wasm32-unknown-unknown` も入る）、Bun、`wasm-bindgen-cli`（`Cargo.lock` の `wasm-bindgen` と同じバージョン。例：`cargo install wasm-bindgen-cli --version <バージョン>`）。
+
+WebUI の `bun run typecheck` / `test` / `build` / `dev` は、先に `serk-wasm` をビルドして `web/src/wasm/pkg` に JS のバインディングを出す（`bun run wasm`）。
 
 ```sh
 # Rust

@@ -70,6 +70,21 @@ jobs:
         working-directory: web
     steps:
       - uses: actions/checkout@v4
+      # WebUI は serk-wasm をビルドして使う（web/scripts/build-wasm.sh）
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo.lock の wasm-bindgen のバージョンを読む
+        id: wasm-bindgen
+        working-directory: .
+        run: |
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
       - uses: oven-sh/setup-bun@v2
       - name: bun install
         run: bun install --frozen-lockfile

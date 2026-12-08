@@ -1592,6 +1592,7 @@ name = "serk-wasm"
 version = "0.1.0"
 dependencies = [
  "js-sys",
+ "serde_json",
  "serk-core",
  "wasm-bindgen",
  "wasm-bindgen-test",
