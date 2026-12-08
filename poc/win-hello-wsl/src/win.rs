@@ -13,7 +13,8 @@ use windows::Security::Credentials::{
 };
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
@@ -31,7 +32,9 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, INFINITE, OpenProcessToken, ReleaseMutex, WaitForSingleObject,
+};
 use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{HSTRING, PCWSTR, PWSTR, factory};
@@ -143,7 +146,7 @@ pub fn accept_pipe(
     if first {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
-    unsafe {
+    let create = |open_mode: FILE_FLAGS_AND_ATTRIBUTES| unsafe {
         let h = CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
             open_mode,
@@ -155,18 +158,39 @@ pub fn accept_pipe(
             Some(&sa),
         );
         if h == INVALID_HANDLE_VALUE {
-            return Err(win_err(
+            Err(win_err(
                 "CreateNamedPipeW",
                 &windows::core::Error::from_thread(),
-            ));
+            ))
+        } else {
+            Ok(h)
         }
-        if let Err(e) = ConnectNamedPipe(h, None) {
+    };
+    let mut h = create(open_mode)?;
+    loop {
+        match unsafe { ConnectNamedPipe(h, None) } {
+            Ok(()) => break,
             // クライアントが CreateNamedPipe と ConnectNamedPipe の間に繋いだ場合は成功扱い
-            if e.code() != ERROR_PIPE_CONNECTED.to_hresult() {
-                let _ = CloseHandle(h);
+            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => break,
+            // クライアントが繋いですぐ切った場合は、このインスタンスだけを捨てて次を待つ。
+            // 先に代わりのインスタンスを作ってから閉じ、パイプ名が一瞬でも消えないようにする
+            // （消えると、別プロセスが同名のパイプを先に作れてしまう）
+            Err(e) if e.code() == ERROR_NO_DATA.to_hresult() => {
+                let next = create(PIPE_ACCESS_DUPLEX);
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                h = next?;
+            }
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
                 return Err(win_err("ConnectNamedPipe", &e));
             }
         }
+    }
+    unsafe {
         let mut client_pid = 0u32;
         let _ = GetNamedPipeClientProcessId(h, &mut client_pid);
         Ok((File::from_raw_handle(h.0 as RawHandle), client_pid))
@@ -285,6 +309,46 @@ pub fn hello_check() -> Value {
     })
 }
 
+/// 既存の鍵の確認（`OpenAsync`）から作成（`RequestCreateAsync`）の完了までを直列化する名前付き mutex。
+///
+/// 接続ごとにスレッドがあり、確認スクリプトはエージェントを別プロセスで起動することもあるので、
+/// 直列化しないと 2 つの要求がともに `NotFound` を受け取り、後から走った
+/// `RequestCreateAsync(ReplaceExisting)` が先に作られた鍵を上書きする。
+/// 名前付き mutex は同じセッションの別プロセスとも共有され、所有者はスレッドなので、
+/// 同じプロセスの別スレッドどうしも直列化できる。
+struct KeyProvisionGuard(HANDLE);
+
+impl KeyProvisionGuard {
+    fn acquire() -> Result<Self, (String, String)> {
+        let sid = current_user_sid_string().map_err(|e| ("internal".to_string(), e))?;
+        let name = HSTRING::from(format!(r"Local\serk-poc-key-provision-{sid}"));
+        unsafe {
+            let h = CreateMutexW(None, false, &name)
+                .map_err(|e| ("internal".to_string(), win_err("CreateMutexW", &e)))?;
+            let w = WaitForSingleObject(h, INFINITE);
+            // WAIT_ABANDONED は、前の持ち主が解放せずに終わった場合。所有権は得ている
+            if w == WAIT_OBJECT_0 || w == WAIT_ABANDONED {
+                Ok(Self(h))
+            } else {
+                let _ = CloseHandle(h);
+                Err((
+                    "internal".to_string(),
+                    format!("WaitForSingleObject: {:#x}", w.0),
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for KeyProvisionGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// KeyCredentialManager に作る PoC 用の鍵の名前。
 pub const KEY_NAME: &str = "serk-poc";
 
@@ -339,6 +403,8 @@ fn key_verify() -> Result<Value, (String, String)> {
     let name = HSTRING::from(KEY_NAME);
     let winrt = |api: &str, e: windows::core::Error| ("winrt_error".to_string(), win_err(api, &e));
 
+    // 確認から作成の完了までロックを持つ。署名（RequestSignAsync）はロックの外で行う
+    let provision = KeyProvisionGuard::acquire()?;
     let opened = KeyCredentialManager::OpenAsync(&name)
         .and_then(|op| op.join())
         .map_err(|e| winrt("KeyCredentialManager::OpenAsync", e))?;
@@ -372,6 +438,7 @@ fn key_verify() -> Result<Value, (String, String)> {
             ));
         }
     };
+    drop(provision);
 
     let challenge =
         CryptographicBuffer::GenerateRandom(32).map_err(|e| winrt("GenerateRandom", e))?;
@@ -395,6 +462,8 @@ fn key_verify() -> Result<Value, (String, String)> {
 /// `key_delete`：PoC 用の鍵を消す。鍵が無ければ `deleted: false` を返す。
 pub fn key_delete() -> Result<Value, (String, String)> {
     let name = HSTRING::from(KEY_NAME);
+    // 作成の途中で消さないよう、同じロックを取る
+    let _provision = KeyProvisionGuard::acquire()?;
     match KeyCredentialManager::DeleteAsync(&name).and_then(|op| op.join()) {
         Ok(()) => Ok(json!({"key_name": KEY_NAME, "deleted": true})),
         // NTE_NO_KEY・NTE_BAD_KEYSET・ERROR_NOT_FOUND は「元から無い」とみなす

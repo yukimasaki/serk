@@ -3,6 +3,8 @@
 //! リクエスト例：`{"id":1,"cmd":"ping"}`、
 //! `{"id":2,"cmd":"hello_verify","mode":"consent","message":"serk: unlock"}`
 
+use std::io::{self, BufRead};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -136,10 +138,158 @@ impl ClassifyName for serde_json::Error {
     }
 }
 
+/// [`read_bounded_line`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineRead {
+    /// 相手が閉じた（何も読めなかった）
+    Eof,
+    /// 上限以内の 1 行を `buf` に読んだ（改行は含まない）
+    Line,
+    /// 上限を超えた行を、改行（または EOF）まで読み捨てた。`buf` は空
+    TooLong,
+}
+
+/// 改行で区切られた 1 行を、`max` バイトまで読む。
+///
+/// 上限を超えた行は、改行まで読み捨てて [`LineRead::TooLong`] を返す。
+/// 途中で打ち切ると、行の残りが次のリクエストとして解釈され、応答の対応がずれるため。
+/// 読み捨てるあいだもメモリは `max` バイトを超えて使わない。
+pub fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max: usize,
+    buf: &mut Vec<u8>,
+) -> io::Result<LineRead> {
+    buf.clear();
+    let mut too_long = false;
+    let mut read_any = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            // EOF。改行の無い最後の行も 1 行として扱う
+            return Ok(match (read_any, too_long) {
+                (false, _) => LineRead::Eof,
+                (true, true) => LineRead::TooLong,
+                (true, false) => LineRead::Line,
+            });
+        }
+        read_any = true;
+        let (used, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        let data = &chunk[..if done { used - 1 } else { used }];
+        if !too_long {
+            if buf.len() + data.len() > max {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(data);
+            }
+        }
+        reader.consume(used);
+        if done {
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(if too_long {
+                LineRead::TooLong
+            } else {
+                LineRead::Line
+            });
+        }
+    }
+}
+
+/// 上限を超えた行に返すエラーレスポンス。
+pub fn too_long_response() -> Response {
+    Response::err(None, "bad_request", "line too long")
+}
+
+/// バイト列の 1 行を解釈する。UTF-8 でなければ `bad_request`。
+pub fn parse_request_bytes(line: &[u8]) -> Result<Request, Response> {
+    match std::str::from_utf8(line) {
+        Ok(s) => parse_request(s),
+        Err(_) => Err(Response::err(
+            None,
+            "bad_request",
+            "invalid request: not utf-8",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::BufReader;
+
+    fn read_all(input: &[u8], max: usize, cap: usize) -> Vec<(LineRead, Vec<u8>)> {
+        // cap で BufReader の内部バッファを小さくし、行が複数回の fill_buf にまたがる場合も試す
+        let mut r = BufReader::with_capacity(cap, input);
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        loop {
+            let k = read_bounded_line(&mut r, max, &mut buf).unwrap();
+            if k == LineRead::Eof {
+                return out;
+            }
+            out.push((k, buf.clone()));
+        }
+    }
+
+    #[test]
+    fn bounded_line_splits_lines_and_strips_crlf() {
+        for cap in [1, 3, 64] {
+            let got = read_all(b"ab\r\ncd\nlast", 10, cap);
+            assert_eq!(
+                got,
+                vec![
+                    (LineRead::Line, b"ab".to_vec()),
+                    (LineRead::Line, b"cd".to_vec()),
+                    (LineRead::Line, b"last".to_vec()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_line_is_discarded_up_to_newline_once() {
+        for cap in [1, 4, 8192] {
+            let mut input = vec![b'x'; 50];
+            input.extend_from_slice(b"\n{\"cmd\":\"ping\"}\n");
+            let got = read_all(&input, 16, cap);
+            assert_eq!(
+                got,
+                vec![
+                    (LineRead::TooLong, vec![]),
+                    (LineRead::Line, br#"{"cmd":"ping"}"#.to_vec()),
+                ],
+                "cap={cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_exactly_at_limit_is_accepted() {
+        let got = read_all(b"abcd\nabcde\n", 4, 2);
+        assert_eq!(
+            got,
+            vec![
+                (LineRead::Line, b"abcd".to_vec()),
+                (LineRead::TooLong, vec![])
+            ]
+        );
+    }
+
+    #[test]
+    fn non_utf8_is_bad_request() {
+        let e = parse_request_bytes(&[0xff, 0xfe]).unwrap_err();
+        assert_eq!(e.error.unwrap().code, "bad_request");
+    }
 
     #[test]
     fn parses_ping_with_id() {

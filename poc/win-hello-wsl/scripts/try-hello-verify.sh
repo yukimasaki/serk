@@ -26,22 +26,26 @@ case "$mode" in
   *) echo "usage: $0 [consent|key|key-delete]" >&2; exit 2 ;;
 esac
 
-# 既にエージェントが動いていれば使い回し、自分で起動したときだけ終了させる
-started=0
-if ! echo '{"cmd":"ping"}' | "$bridge" >/dev/null 2>&1; then
-  "$agent" &
-  started=1
-  for _ in $(seq 1 50); do
-    echo '{"cmd":"ping"}' | "$bridge" >/dev/null 2>&1 && break
-    sleep 0.1
-  done
-fi
+# 常駐のエージェントとは別に、この実行専用のパイプ名でエージェントを起動する。
+# 終了要求（shutdown）はこのパイプにしか送らないので、同時に動いている別のスクリプトや
+# 常駐のエージェントを止めない。
+pipe="\\\\.\\pipe\\serk-poc-try-$$-$RANDOM$RANDOM"
+"$agent" --pipe "$pipe" &
+agent_job=$!
 cleanup() {
-  if [[ $started == 1 ]]; then
-    echo '{"cmd":"shutdown"}' | "$bridge" >/dev/null 2>&1 || true
-    wait 2>/dev/null || true
-  fi
+  echo '{"cmd":"shutdown"}' | "$bridge" --pipe "$pipe" >/dev/null 2>&1 || true
+  wait "$agent_job" 2>/dev/null || true
 }
 trap cleanup EXIT
 
-echo "$req" | "$bridge"
+ready=0
+for _ in $(seq 1 50); do
+  if echo '{"cmd":"ping"}' | "$bridge" --pipe "$pipe" >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 0.1
+done
+[[ $ready == 1 ]] || { echo "agent did not start on $pipe" >&2; exit 1; }
+
+echo "$req" | "$bridge" --pipe "$pipe"

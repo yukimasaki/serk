@@ -52,11 +52,13 @@ WSL2 のシェル ──stdin/stdout──▶ serk-poc-bridge.exe ──Named Pi
 
 - パイプ名は `\\.\pipe\serk-poc-<現在ユーザーの SID>`。ユーザー名ではなく SID にしたのは、ユーザー名が空白や非 ASCII を含み得るうえ、改名やドメインの違いで同じ名前が別人を指すことがあるため
 - やりとりは NDJSON（1 行 1 JSON）。ブリッジは stdin の 1 行を送り、応答の 1 行を stdout に返す。stdin が閉じたら終了するので、1 リクエストでも複数行のストリームでも使える
-- 1 行の上限は 64 KiB。超えた行と、解釈できない行は `bad_request` で返す。エラーの文には入力の中身を写さない（秘密が混ざってもログに残さないため）
+- 1 行の上限は 64 KiB で、エージェントとブリッジの両方が守る。上限を超えた行は改行まで読み捨て、その行に `bad_request` を 1 回だけ返す（途中で打ち切ると、行の残りが次のリクエストとして解釈され、ブリッジを使い回したときに応答の対応がずれるため）。ブリッジは、上限を超えた stdin の行をエージェントに送らず、自分で `bad_request` を返す。解釈できない行と UTF-8 でない行も `bad_request` で返す
+- エラーの文には入力の中身を写さない（秘密が混ざってもログに残さないため）
+- `pipe_client_pid` は、パイプの相手の PID。WSL から使うときは Windows 側のブリッジの PID で、WSL 側で要求を出したプロセスの PID ではない（8 章の 4）
 
 | `cmd` | 中身 | Windows Hello のダイアログ |
 |---|---|---|
-| `ping` | エージェントの PID、クライアントの PID（`GetNamedPipeClientProcessId`）、時刻 | 出ない |
+| `ping` | エージェントの PID、パイプの相手の PID（`pipe_client_pid`、`GetNamedPipeClientProcessId`）、時刻 | 出ない |
 | `hello_check` | `KeyCredentialManager::IsSupportedAsync` と `UserConsentVerifier::CheckAvailabilityAsync` | 出ない |
 | `hello_verify` | `mode` が `consent`（既定）か `key` | 出る |
 | `key_delete` | `key` 方式で作った鍵 `serk-poc` を消す | 出ない |
@@ -109,6 +111,7 @@ O:<ユーザーSID>D:P(A;;GA;;;<ユーザーSID>)(A;;GA;;;SY)
 |---|---|---|
 | `PIPE_REJECT_REMOTE_CLIENTS` | エージェント | ネットワーク越しの接続（SMB）を断る |
 | `FILE_FLAG_FIRST_PIPE_INSTANCE`（最初のインスタンスだけ） | エージェント | 同名のパイプが既にあれば起動に失敗させ、別プロセスの先回り（パイプの乗っ取り）に気づく |
+| `ERROR_NO_DATA` の扱い | エージェント | クライアントが接続してすぐ切断すると、`ConnectNamedPipe` が `ERROR_NO_DATA` を返す。そのインスタンスだけを閉じて次の接続を待つ。閉じる前に代わりのインスタンスを作り、パイプ名が一瞬でも消えないようにする（消えると別プロセスが同名のパイプを先に作れる） |
 | 所有者 SID の照合（`GetSecurityInfo` + `EqualSid`） | ブリッジ | 接続したパイプの所有者が自分でなければ、何も送らずに終了する（終了コード 4） |
 | `SECURITY_SQOS_PRESENT \| SECURITY_IDENTIFICATION` | ブリッジ | サーバーにクライアントの識別だけを許し、なりすまし（impersonation）をさせない |
 
@@ -118,6 +121,9 @@ O:<ユーザーSID>D:P(A;;GA;;;<ユーザーSID>)(A;;GA;;;SY)
 - エージェントを 2 つ起動すると、2 つ目は `CreateNamedPipeW: 0x80070005`（アクセス拒否）で終了した。`FILE_FLAG_FIRST_PIPE_INSTANCE` が効いている
 - エージェントが動いていないときのブリッジは、`agent is not running` を出して終了コード 3 で終わる
 - 不明なコマンドと JSON として読めない行は `bad_request` で返り、同じ接続の後続のリクエストはそのまま処理された
+- 70000 バイトの行のあとに `ping` を送ると、ブリッジ経由でも、ブリッジを通さずパイプに直接書いても、`bad_request`（`line too long`）が 1 回だけ返り、続く `ping` に正しく応答した
+- パイプに接続してすぐ切断するクライアントを 300 回続けても、エージェントは終了せず、続く `ping` に応答した。`ERROR_NO_DATA` は接続のタイミング次第で起きるので、この 300 回でその分岐を通ったかは確かめられていない
+- 常駐のエージェントを動かしたまま `scripts/try-hello-verify.sh key-delete` を 2 本同時に流すと、どちらも自分専用のパイプのエージェントから応答を受け取り、常駐のエージェントは止まらなかった
 - 別のユーザーから接続を断られることは、検証機にほかのユーザーがいないため確かめていない
 
 ## 6. Windows Hello の呼び出し
@@ -146,6 +152,7 @@ WSL interop から起動したエージェントの中で、WinRT（`RoInitializ
 1. `KeyCredentialManager::OpenAsync("serk-poc")` で既存の鍵を探す
 2. `Success` なら、その鍵を使う（作らない）
 3. `NotFound` のときだけ `RequestCreateAsync("serk-poc", ReplaceExisting)` で作る。`FailIfExists` は渡さない。直前に無いことを確かめているので、`ReplaceExisting` でも既存の鍵を消さない
+   - 1 から 3 の作成の完了までは、名前付き mutex（`Local\serk-poc-key-provision-<ユーザーSID>`）で直列化する。直列化しないと、別々の接続（同じエージェントの別スレッドや、別プロセスのエージェント）がともに `NotFound` を受け取り、後から走った `ReplaceExisting` が先に作られた鍵を上書きする。`key_delete` も同じ mutex を取る
 4. それ以外の状態（`SecurityDeviceLocked` など）は、作らずにエラーで返す
 5. `CryptographicBuffer::GenerateRandom(32)` のチャレンジに `RequestSignAsync` で署名させ、状態と署名の長さを返す（署名そのものは返さない）
 
@@ -153,7 +160,7 @@ WSL interop から起動したエージェントの中で、WinRT（`RoInitializ
 
 ### `hello_verify` を手元で試す
 
-`cargo build --release --target x86_64-pc-windows-gnu` のあと、`poc/win-hello-wsl` で次を 1 つ流す。スクリプトがエージェントを起動し、本人確認を 1 回頼み、エージェントを終了させる。Windows の画面に Windows Hello のダイアログが出るので、顔・指紋・PIN で応答する。
+`cargo build --release --target x86_64-pc-windows-gnu` のあと、`poc/win-hello-wsl` で次を 1 つ流す。スクリプトは、この実行専用のパイプ名（`serk-poc-try-<PID>-<乱数>`）でエージェントを起動し、本人確認を 1 回頼み、そのパイプにだけ終了要求を送る。常駐のエージェントや、同時に動いている別のスクリプトのエージェントは止めない。Windows の画面に Windows Hello のダイアログが出るので、顔・指紋・PIN で応答する。
 
 ```bash
 scripts/try-hello-verify.sh            # consent 方式
@@ -172,10 +179,12 @@ scripts/try-hello-verify.sh key-delete # key 方式で作った鍵を消す
 1. **ブリッジは CLI の 1 回の実行で 1 本だけ起動し、複数のリクエストを流す。** 1 リクエストごとに起動すると 1 往復が 90 ms 前後になり、`serk run` のように複数のアイテムを読む操作で積み上がる。シェルを越えて使い回すなら、WSL 側に Unix Domain Socket を持つ軽い中継（`rbw-agent` 型）を置き、その裏でブリッジを 1 本だけ保つ形が考えられる
 2. **ブリッジの `.exe` は NTFS 上（`%LOCALAPPDATA%\serk\bin` など）に置く。** WSL のファイルシステム上から起動すると 40 ms ほど遅い。インストーラか初回起動時に写す
 3. **パイプの DACL は、ユーザー SID ではなくログオン SID（`S-1-5-5-X-Y`）で絞ることも検討する。** ユーザー SID だと、同じユーザーの別のログオンセッション（サービスとして動くプロセス、`runas /netonly` など）からも開ける
-4. **エージェントは接続の相手を確かめる。** PoC は `GetNamedPipeClientProcessId` で PID を取るだけ。本番は `ImpersonateNamedPipeClient` でクライアントのトークンを取り、ユーザー SID と整合性レベルを照合する。PID は承認ダイアログに出す呼び出し元の情報（ADR 0004 の決定 2）にも使う
+4. **エージェントは接続の相手を確かめる。ただし、パイプの相手（ブリッジ）と WSL 側の要求元を取り違えない。** PoC は `GetNamedPipeClientProcessId` で PID を取るだけ。本番は `ImpersonateNamedPipeClient` でクライアントのトークンを取り、ユーザー SID と整合性レベルを照合する。
+   - WSL から中継する構成では、`GetNamedPipeClientProcessId` が返すのは Windows 側のブリッジの PID で、WSL 側で要求を出したプロセス（`serk` CLI やそれを呼んだ AI エージェント）の PID ではない。ブリッジを使い回すと、別々の要求元でも同じ PID になる。この PID を承認ダイアログ（ADR 0004 の決定 2）の呼び出し元として出してはいけない
+   - WSL 側の要求元（PID、コマンド、`--intent`）は、CLI がリクエストに書いて送るしかない。エージェントからは確かめられない自己申告なので、承認画面では「申告」と明示して出し、書かれていないときは「不明」と出す。確かめられた情報として扱うのは、ブリッジの PID とトークン（Windows 側のユーザー）だけにする
 5. **ブリッジはパイプの所有者を照合し続ける。** 照合しないと、先に同名のパイプを作ったプロセスに、承認の要求やアイテムの名前を送ってしまう
 6. **プロトコルに版と要求の上限を入れる。** PoC の NDJSON に、版の番号、要求の大きさの上限（PoC は 64 KiB）、要求ごとのタイムアウトを足す。`hello_verify` のように人の応答を待つ要求は長く待つので、同じ接続の後続の要求を止めない作り（要求ごとのスレッドか非同期）にする
-7. **`0x80098044` の回避は、24H2 / 25H2 の実機で確かめてから本番に入れる。** `OpenAsync` → `RequestCreateAsync(ReplaceExisting)` の順は、`OpenAsync` と作成のあいだに別のプロセスが同名の鍵を作ると上書きする。エージェントを 1 つに限る（`FILE_FLAG_FIRST_PIPE_INSTANCE`）ことで、エージェントどうしの競合は避けられる。鍵の名前は serk 専用の接頭辞にして、ほかのアプリと重ならないようにする
+7. **`0x80098044` の回避は、24H2 / 25H2 の実機で確かめてから本番に入れる。** `OpenAsync` → `RequestCreateAsync(ReplaceExisting)` の順は、`OpenAsync` と作成のあいだに別の要求が同名の鍵を作ると上書きする。PoC は名前付き mutex で確認から作成までを直列化した。本番でも、接続ごとのスレッドとプロセスの両方をまたいで直列化する。鍵の名前は serk 専用の接頭辞にして、ほかのアプリと重ならないようにする
 8. **ダイアログの親ウィンドウを決める。** `GetForegroundWindow` は、エージェントが常駐で前面のウィンドウが別のアプリのときに、そのアプリを親にしてしまう。本番は、エージェントが自分の非表示ウィンドウを持って親にするか、承認画面を自前で出してから Windows Hello を呼ぶ
 9. **WSL2 のメモリ断片化による interop の失敗を、利用者が分かる文で返す。** `UtilAcceptVsock` の失敗はブリッジの起動の失敗として現れる。`serk` は起動に失敗したときに、原因の候補と再試行を案内する
 

@@ -46,9 +46,11 @@ scripts/try-hello-verify.sh key        # KeyCredentialManager 方式（鍵 serk-
 scripts/try-hello-verify.sh key-delete # key 方式で作った鍵を消す
 ```
 
+スクリプトは、実行ごとに専用のパイプ名でエージェントを起動し、そのパイプにだけ終了要求を送る。
+
 | `cmd` | 中身 | ダイアログ |
 |---|---|---|
-| `ping` | エージェントの PID、クライアントの PID、時刻を返す | 出ない |
+| `ping` | エージェントの PID、パイプの相手の PID（`pipe_client_pid`。WSL から使うときはブリッジの PID で、WSL 側の要求元ではない）、時刻を返す | 出ない |
 | `hello_check` | `KeyCredentialManager::IsSupportedAsync` と `UserConsentVerifier::CheckAvailabilityAsync` の結果 | 出ない |
 | `hello_verify` | `mode` が `consent`（既定）か `key`。本人確認の結果を返す | 出る |
 | `key_delete` | `key` 方式で作った鍵 `serk-poc` を消す | 出ない |

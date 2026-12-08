@@ -22,13 +22,15 @@ fn main() {
 #[cfg(windows)]
 mod bridge {
     use std::fs::{File, OpenOptions};
-    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::io::{self, BufReader, Write};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::time::{Duration, Instant};
 
     use serk_poc_win_hello_wsl::pipe::pipe_name_for_sid;
-    use serk_poc_win_hello_wsl::protocol::MAX_LINE_BYTES;
+    use serk_poc_win_hello_wsl::protocol::{
+        LineRead, MAX_LINE_BYTES, read_bounded_line, too_long_response,
+    };
     use serk_poc_win_hello_wsl::stats::summarize;
     use serk_poc_win_hello_wsl::win;
     use windows::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
@@ -106,46 +108,59 @@ mod bridge {
         }
     }
 
-    fn read_reply(reader: &mut BufReader<File>, buf: &mut String) -> Result<(), (i32, String)> {
-        buf.clear();
-        let n = reader
-            .take(MAX_LINE_BYTES as u64 + 1)
-            .read_line(buf)
-            .map_err(|e| (1, format!("read from pipe: {e}")))?;
-        if n == 0 {
-            return Err((1, "agent closed the connection".into()));
+    /// エージェントの応答を 1 行読む。上限を超える応答は対応がずれるので、接続ごと諦める。
+    fn read_reply(reader: &mut BufReader<File>, buf: &mut Vec<u8>) -> Result<(), (i32, String)> {
+        match read_bounded_line(reader, MAX_LINE_BYTES, buf)
+            .map_err(|e| (1, format!("read from pipe: {e}")))?
+        {
+            LineRead::Line => Ok(()),
+            LineRead::Eof => Err((1, "agent closed the connection".into())),
+            LineRead::TooLong => Err((1, "reply from agent is too long".into())),
         }
-        Ok(())
     }
 
     fn relay(pipe: File) -> Result<(), (i32, String)> {
         let mut writer = pipe.try_clone().map_err(|e| (1, e.to_string()))?;
         let mut reader = BufReader::new(pipe);
-        let stdin = io::stdin();
+        let mut stdin = io::stdin().lock();
         let mut stdout = io::stdout().lock();
-        let mut reply = String::new();
-        for line in stdin.lock().lines() {
-            let line = line.map_err(|e| (1, format!("read stdin: {e}")))?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            writer
-                .write_all(format!("{}\n", line.trim_end()).as_bytes())
-                .and_then(|_| writer.flush())
-                .map_err(|e| (1, format!("write to pipe: {e}")))?;
-            read_reply(&mut reader, &mut reply)?;
+        let mut line = Vec::new();
+        let mut reply = Vec::new();
+        loop {
+            // stdin も上限つきで読む。超えた行はエージェントに送らず、ここで bad_request を返す
+            let kind = read_bounded_line(&mut stdin, MAX_LINE_BYTES, &mut line)
+                .map_err(|e| (1, format!("read stdin: {e}")))?;
+            let out: &[u8] = match kind {
+                LineRead::Eof => return Ok(()),
+                LineRead::TooLong => {
+                    reply = too_long_response().to_line().into_bytes();
+                    &reply
+                }
+                LineRead::Line => {
+                    if line.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    line.push(b'\n');
+                    writer
+                        .write_all(&line)
+                        .and_then(|_| writer.flush())
+                        .map_err(|e| (1, format!("write to pipe: {e}")))?;
+                    read_reply(&mut reader, &mut reply)?;
+                    reply.push(b'\n');
+                    &reply
+                }
+            };
             stdout
-                .write_all(reply.as_bytes())
+                .write_all(out)
                 .and_then(|_| stdout.flush())
                 .map_err(|e| (1, format!("write stdout: {e}")))?;
         }
-        Ok(())
     }
 
     fn bench(pipe: File, n: usize) -> Result<(), (i32, String)> {
         let mut writer = pipe.try_clone().map_err(|e| (1, e.to_string()))?;
         let mut reader = BufReader::new(pipe);
-        let mut reply = String::new();
+        let mut reply = Vec::new();
         let mut samples = Vec::with_capacity(n);
         for i in 0..n {
             let t = Instant::now();

@@ -20,12 +20,15 @@ fn main() {
 
 #[cfg(windows)]
 mod agent {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufReader, Write};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use serde_json::json;
     use serk_poc_win_hello_wsl::pipe::{pipe_name_for_sid, pipe_sddl};
-    use serk_poc_win_hello_wsl::protocol::{Command, MAX_LINE_BYTES, Response, parse_request};
+    use serk_poc_win_hello_wsl::protocol::{
+        Command, LineRead, MAX_LINE_BYTES, Response, parse_request_bytes, read_bounded_line,
+        too_long_response,
+    };
     use serk_poc_win_hello_wsl::win;
 
     pub fn run() -> Result<(), String> {
@@ -76,16 +79,15 @@ mod agent {
         }
         let mut writer = pipe.try_clone()?;
         let mut reader = BufReader::new(pipe);
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
-            line.clear();
-            let n = (&mut reader)
-                .take(MAX_LINE_BYTES as u64 + 1)
-                .read_line(&mut line)?;
-            if n == 0 {
-                return Ok(());
-            }
-            let (resp, shutdown) = handle(&line, client_pid);
+            // 上限を超えた行は改行まで読み捨て、その行には bad_request を 1 回だけ返す
+            let (resp, shutdown) = match read_bounded_line(&mut reader, MAX_LINE_BYTES, &mut line)?
+            {
+                LineRead::Eof => return Ok(()),
+                LineRead::TooLong => (too_long_response(), false),
+                LineRead::Line => handle(&line, client_pid),
+            };
             writer.write_all(resp.to_line().as_bytes())?;
             writer.flush()?;
             if shutdown {
@@ -102,8 +104,8 @@ mod agent {
             .unwrap_or(0)
     }
 
-    fn handle(line: &str, client_pid: u32) -> (Response, bool) {
-        let req = match parse_request(line) {
+    fn handle(line: &[u8], client_pid: u32) -> (Response, bool) {
+        let req = match parse_request_bytes(line) {
             Ok(r) => r,
             Err(resp) => return (resp, false),
         };
@@ -115,7 +117,9 @@ mod agent {
                     json!({
                         "pong": true,
                         "agent_pid": std::process::id(),
-                        "client_pid": client_pid,
+                        // パイプの相手（WSL から使うときは Windows 側のブリッジ）の PID。
+                        // WSL 側で要求を出したプロセスの PID ではない
+                        "pipe_client_pid": client_pid,
                         "time_unix_ms": now_ms(),
                     }),
                 ),
