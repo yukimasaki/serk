@@ -190,32 +190,44 @@ impl Keyring {
     }
 
     /// アイテム（`ItemPayload` の JSON）を暗号化する。
+    ///
+    /// `revision` は保存したあとのアイテムの版番号（作成なら 1、更新なら更新前の `revision` + 1）。
     pub fn encrypt_item(
         &self,
         vault_id: &str,
         item_id: &str,
+        revision: u64,
         json: &Uint8Array,
     ) -> Result<String, JsError> {
         let payload = parse_item(json)?;
-        serk_core::encrypt_item(self.vault_key(vault_id)?, vault_id, item_id, &payload)
-            .map(|env| env.to_string())
-            .map_err(to_js_error)
+        serk_core::encrypt_item(
+            self.vault_key(vault_id)?,
+            vault_id,
+            item_id,
+            revision,
+            &payload,
+        )
+        .map(|env| env.to_string())
+        .map_err(to_js_error)
     }
 
-    /// アイテムを復号し、`ItemPayload` の JSON のバイト列で返す。
+    /// アイテムを、サーバが返した版番号（`revision`）で復号し、`ItemPayload` の JSON のバイト列で
+    /// 返す。暗号文が別の版のもの（サーバによる巻き戻し）なら失敗する。
     pub fn decrypt_item(
         &self,
         vault_id: &str,
         item_id: &str,
+        revision: u64,
         envelope: &str,
     ) -> Result<Uint8Array, JsError> {
         let env = parse_envelope(envelope)?;
-        let payload = serk_core::decrypt_item(self.vault_key(vault_id)?, vault_id, item_id, &env)
-            .map_err(to_js_error)?;
+        let payload =
+            serk_core::decrypt_item(self.vault_key(vault_id)?, vault_id, item_id, revision, &env)
+                .map_err(to_js_error)?;
         item_json(&payload)
     }
 
-    /// 更新前の中身を、履歴スナップショットとして暗号化する（版番号は更新前の `version`）。
+    /// 更新前の中身を、履歴スナップショットとして暗号化する（版番号は更新前の `revision`）。
     pub fn encrypt_item_revision(
         &self,
         vault_id: &str,

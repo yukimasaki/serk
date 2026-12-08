@@ -40,6 +40,8 @@ export type ServerItem = {
   vault_id: string;
   encrypted_payload: string;
   version: number;
+  /** 中身の版番号（AAD に入っている番号）。作成で 1、中身の更新のたびに 1 増える。 */
+  revision: number;
   created_at: number;
   updated_at: number;
   deleted_at: number | null;
@@ -265,7 +267,7 @@ export class ApiClient {
 
   createItem(
     vaultId: string,
-    body: { id: string; encrypted_payload: string; vault_generation: number },
+    body: { id: string; encrypted_payload: string; revision: number; vault_generation: number },
   ): Promise<ServerItem> {
     return this.request("POST", `/vaults/${enc(vaultId)}/items`, { body });
   }
@@ -274,7 +276,7 @@ export class ApiClient {
     vaultId: string,
     itemId: string,
     version: number,
-    body: { encrypted_payload: string; encrypted_revision: string },
+    body: { encrypted_payload: string; revision: number; encrypted_revision: string },
   ): Promise<ServerItem> {
     return this.request("PUT", `/vaults/${enc(vaultId)}/items/${enc(itemId)}`, { body, ifMatch: version });
   }

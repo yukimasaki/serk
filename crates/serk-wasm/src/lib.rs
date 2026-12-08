@@ -42,16 +42,19 @@ fn copy_in(bytes: &Uint8Array) -> Zeroizing<Vec<u8>> {
 
 /// 汎用の暗号化・復号に使う AAD。
 ///
-/// 履歴スナップショット（`item_revision`）は版番号を AAD に含める必要があるので、ここでは断り、
-/// [`encrypt_revision`] / [`decrypt_revision`] を使わせる（ネイティブと同じ AAD にそろえるため）。
+/// 現行のアイテム（`item`）と履歴スナップショット（`item_revision`）は版番号を AAD に含める
+/// 必要があるので、ここでは断る。現行のアイテムは `Keyring` の `encrypt_item` / `decrypt_item`、
+/// 履歴は [`encrypt_revision`] / [`decrypt_revision`] を使わせる（ネイティブと同じ AAD にそろえるため）。
 fn aad(vault_id: &str, item_id: &str, record_kind: &str) -> Result<Aad, serk_core::Error> {
-    let kind = record_kind.parse::<RecordKind>()?;
-    if kind == RecordKind::ItemRevision {
-        return Err(serk_core::Error::MalformedEnvelope(
+    match record_kind.parse::<RecordKind>()? {
+        RecordKind::Item => Err(serk_core::Error::MalformedEnvelope(
+            "item は版番号つきの Keyring.encrypt_item / decrypt_item を使ってください",
+        )),
+        RecordKind::ItemRevision => Err(serk_core::Error::MalformedEnvelope(
             "item_revision は encrypt_revision / decrypt_revision を使ってください",
-        ));
+        )),
+        kind => Ok(Aad::new(vault_id, item_id, kind)),
     }
-    Ok(Aad::new(vault_id, item_id, kind))
 }
 
 fn encrypt_with_aad(key: &[u8], plaintext: &[u8], aad: &Aad) -> Result<String, serk_core::Error> {
@@ -87,8 +90,8 @@ fn decrypt_inner(
 
 /// 平文を暗号化し、`v1:xchacha20poly1305:...` 形式の文字列を返す。
 ///
-/// `record_kind` は `item` / `vault-key` / `vault-meta` のいずれか。履歴スナップショットは
-/// [`encrypt_revision`] を使う。
+/// `record_kind` は `vault-key` / `vault-meta` のいずれか。現行のアイテムは `Keyring` の
+/// `encrypt_item`、履歴スナップショットは [`encrypt_revision`] を使う。
 #[wasm_bindgen]
 pub fn encrypt(
     key: &Uint8Array,
@@ -121,8 +124,8 @@ pub fn decrypt(
 
 /// 更新前の中身を履歴スナップショットとして暗号化する（ADR 0008）。
 ///
-/// AAD に `record_kind = item_revision` と `revision_number`（更新前の `version`。更新リクエストの
-/// `If-Match` に入れる値）を含める。ネイティブの `serk_core::encrypt_item_revision` と同じ AAD。
+/// AAD に `record_kind = item_revision` と `revision_number`（更新前のアイテムの `revision`）を
+/// 含める。ネイティブの `serk_core::encrypt_item_revision` と同じ AAD。
 #[wasm_bindgen]
 pub fn encrypt_revision(
     key: &Uint8Array,
@@ -163,20 +166,36 @@ pub fn decrypt_revision(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serk_core::test_vectors::{ENVELOPE_VECTOR, REVISION_VECTOR, decode_hex};
+    use serk_core::test_vectors::{ENVELOPE_VECTOR, ITEM_VECTOR, REVISION_VECTOR, decode_hex};
 
     #[test]
     fn decrypts_golden_vector() {
         let v = &ENVELOPE_VECTOR;
-        let pt = decrypt_inner(
-            &decode_hex(v.key_hex),
+        let key = decode_hex(v.key_hex);
+        let pt = decrypt_with_aad(&key, v.envelope, &v.aad()).unwrap();
+        assert_eq!(pt.as_bytes(), v.plaintext.as_bytes());
+        // 汎用の API では、版番号の無い現行のアイテムを扱わない。
+        assert!(decrypt_inner(&key, v.envelope, v.vault_id, v.item_id, "item").is_err());
+        assert!(encrypt_inner(&key, b"x", v.vault_id, v.item_id, "item").is_err());
+    }
+
+    #[test]
+    fn decrypts_item_golden_vector_like_native() {
+        let v = &ITEM_VECTOR;
+        let key = decode_hex(v.key_hex);
+        let revision = v.revision.unwrap();
+        let pt = decrypt_with_aad(
+            &key,
             v.envelope,
-            v.vault_id,
-            v.item_id,
-            v.record_kind.as_str(),
+            &Aad::item(v.vault_id, v.item_id, revision),
         )
         .unwrap();
         assert_eq!(pt.as_bytes(), v.plaintext.as_bytes());
+        // 前の版・次の版としては読めない（巻き戻しの検知）。
+        for other in [revision - 1, revision + 1] {
+            let aad = Aad::item(v.vault_id, v.item_id, other);
+            assert!(decrypt_with_aad(&key, v.envelope, &aad).is_err());
+        }
     }
 
     #[test]

@@ -771,7 +771,7 @@ impl<P: Platform> Service<P> {
         key_id: String,
         item_id: String,
         kind: RecordKind,
-        revision: Option<u64>,
+        revision: u64,
         envelope: &str,
         ctx: CallerContext,
     ) -> Response {
@@ -829,7 +829,7 @@ impl<P: Platform> Service<P> {
         key_id: String,
         item_id: String,
         kind: RecordKind,
-        revision: Option<u64>,
+        revision: u64,
         plaintext: SecretString,
         ctx: CallerContext,
     ) -> Response {
@@ -908,7 +908,7 @@ mod tests {
     use crate::policy::VaultPolicy;
     use crate::protocol::{Payload, too_long_response};
     use crate::sealed::{generate_unlock_key, seal};
-    use serk_core::{Aad, RecordKind as CoreKind};
+    use serk_core::Aad;
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
@@ -1075,7 +1075,7 @@ mod tests {
 
         fn envelope(&self, vault: &str, item: &str, pt: &[u8]) -> String {
             let k = SymmetricKey::from_bytes([1u8; 32]);
-            serk_core::encrypt(&k, pt, &Aad::new(vault, item, CoreKind::Item))
+            serk_core::encrypt(&k, pt, &Aad::item(vault, item, 1))
                 .unwrap()
                 .to_string()
         }
@@ -1119,12 +1119,15 @@ mod tests {
             "locked"
         );
         assert_eq!(
-            code(&f.call(r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","envelope":"x"}"#)),
+            code(&f.call(
+                r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","revision":1,"envelope":"x"}"#
+            )),
             "bad_request"
         );
         let env = f.envelope("dev", "i", b"x");
-        let line =
-            format!(r#"{{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","envelope":"{env}"}}"#);
+        let line = format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","revision":1,"envelope":"{env}"}}"#
+        );
         assert_eq!(code(&f.call(&line)), "locked");
         let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
         assert_eq!(v["result"]["already_unlocked"], false);
@@ -1228,24 +1231,24 @@ mod tests {
         assert_eq!(f.store("dev-key", "dev", false)["ok"], true);
         let env = f.envelope("dev", "db", b"s3cret");
         let v = f.call(&format!(
-            r#"{{"v":1,"id":9,"cmd":"decrypt","key_id":"dev-key","item_id":"db","envelope":"{env}"}}"#
+            r#"{{"v":1,"id":9,"cmd":"decrypt","key_id":"dev-key","item_id":"db","revision":1,"envelope":"{env}"}}"#
         ));
         assert_eq!(v["id"], 9);
         assert_eq!(v["result"]["plaintext"], B64.encode(b"s3cret"));
         assert!(!v.to_string().contains(KEY_B64));
         // 別のアイテムとして復号させようとしても失敗する
         let v = f.call(&format!(
-            r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"other","envelope":"{env}"}}"#
+            r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"other","revision":1,"envelope":"{env}"}}"#
         ));
         assert_eq!(code(&v), "crypto_failed");
         // 暗号化した結果は、同じアイテムとして復号できる
         let v = f.call(
-            r#"{"v":1,"cmd":"encrypt","key_id":"dev-key","item_id":"db","plaintext":"aGVsbG8="}"#,
+            r#"{"v":1,"cmd":"encrypt","key_id":"dev-key","item_id":"db","revision":1,"plaintext":"aGVsbG8="}"#,
         );
         let env2 = v["result"]["envelope"].as_str().unwrap().to_string();
         assert!(env2.starts_with("v1:xchacha20poly1305:"));
         let v = f.call(&format!(
-            r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"db","envelope":"{env2}"}}"#
+            r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"db","revision":1,"envelope":"{env2}"}}"#
         ));
         assert_eq!(v["result"]["plaintext"], "aGVsbG8=");
         // 鍵そのものを取り出すコマンドは無い
@@ -1269,7 +1272,7 @@ mod tests {
         assert_eq!(v["result"]["restored_keys"], 1);
         let env = f.envelope("dev", "db", b"x");
         let v = f.call(&format!(
-            r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"db","envelope":"{env}"}}"#
+            r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"db","revision":1,"envelope":"{env}"}}"#
         ));
         assert_eq!(v["ok"], true);
     }
@@ -1317,7 +1320,7 @@ mod tests {
         );
         let env = f.envelope("prod", "db", b"x");
         let line = format!(
-            r#"{{"v":1,"cmd":"decrypt","key_id":"prod-key","item_id":"db","envelope":"{env}","declared_caller":{{"pid":31,"command":"serk read"}},"intent":"deploy"}}"#
+            r#"{{"v":1,"cmd":"decrypt","key_id":"prod-key","item_id":"db","revision":1,"envelope":"{env}","declared_caller":{{"pid":31,"command":"serk read"}},"intent":"deploy"}}"#
         );
         // 取り消されたら denied
         assert_eq!(code(&f.call(&line)), "denied");
@@ -1388,7 +1391,7 @@ mod tests {
         assert!(f.prompts().is_empty());
         let env = f.envelope("dev", "i", b"x");
         let line = format!(
-            r#"{{"v":1,"cmd":"decrypt","key_id":"none","item_id":"i","envelope":"{env}"}}"#
+            r#"{{"v":1,"cmd":"decrypt","key_id":"none","item_id":"i","revision":1,"envelope":"{env}"}}"#
         );
         assert_eq!(code(&f.call(&line)), "not_found");
     }
@@ -1412,8 +1415,9 @@ mod tests {
         f.call(r#"{"v":1,"cmd":"unlock"}"#);
         f.store("k", "dev", false);
         let env = f.envelope("dev", "i", b"x");
-        let line =
-            format!(r#"{{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","envelope":"{env}"}}"#);
+        let line = format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","revision":1,"envelope":"{env}"}}"#
+        );
         let (resp, _) = f
             .svc
             .handle_line(line.as_bytes(), &ConnectionInfo { pipe_client_pid: 1 });
@@ -1471,7 +1475,9 @@ mod tests {
 
     fn decrypt_line(f: &Fixture, key_id: &str, vault: &str) -> String {
         let env = f.envelope(vault, "i", b"x");
-        format!(r#"{{"v":1,"cmd":"decrypt","key_id":"{key_id}","item_id":"i","envelope":"{env}"}}"#)
+        format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"{key_id}","item_id":"i","revision":1,"envelope":"{env}"}}"#
+        )
     }
 
     #[test]
@@ -1734,15 +1740,16 @@ mod tests {
         f.store("k", "dev", false);
         let pt: Vec<u8> = (0..MAX_PLAINTEXT_LEN).map(|i| (i % 251) as u8).collect();
         let line = format!(
-            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","plaintext":"{}"}}"#,
+            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","revision":1,"plaintext":"{}"}}"#,
             B64.encode(&pt)
         );
         assert!(line.len() <= MAX_LINE_BYTES);
         let v = f.call(&line);
         let env = v["result"]["envelope"].as_str().unwrap().to_string();
         assert!(env.len() <= crate::protocol::MAX_ENVELOPE_LEN);
-        let line =
-            format!(r#"{{"v":1,"cmd":"decrypt","key_id":"k","item_id":"big","envelope":"{env}"}}"#);
+        let line = format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"k","item_id":"big","revision":1,"envelope":"{env}"}}"#
+        );
         let (resp, _) = f
             .svc
             .handle_line(line.as_bytes(), &ConnectionInfo { pipe_client_pid: 1 });
@@ -1764,7 +1771,7 @@ mod tests {
         let mut big = pt.clone();
         big.push(0);
         let line = format!(
-            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","plaintext":"{}"}}"#,
+            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","revision":1,"plaintext":"{}"}}"#,
             B64.encode(&big)
         );
         assert_eq!(code(&f.call(&line)), "bad_request");

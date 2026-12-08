@@ -1,13 +1,14 @@
 //! 汎用アイテムペイロード（ADR 0008）とその暗号化・復号。
 //!
 //! ペイロードはクライアント側で JSON にしてから Vault Key で暗号化する。AAD は
-//! `record_kind = item`・`vault_id`・`item_id` で、別のアイテムや別の Vault の暗号文と
-//! 差し替えられたら復号に失敗する。
+//! `record_kind = item`・`vault_id`・`item_id` と、アイテムの版番号（サーバの `revision`）で、
+//! 別のアイテムや別の Vault の暗号文と差し替えられたら復号に失敗する。古い版の暗号文を
+//! 新しい版番号で返されたとき（巻き戻し）も復号に失敗する（ADR 0006 / 0008）。
 //!
 //! ## 履歴スナップショットの AAD
 //!
 //! サーバはゼロ知識なので、更新前の暗号文を作り直せない。そこでクライアントは更新のときに、
-//! 更新前の中身を `record_kind = item_revision` と版番号（更新前の `version`）を AAD に含めて
+//! 更新前の中身を `record_kind = item_revision` と版番号（更新前の `revision`）を AAD に含めて
 //! 暗号化し直し、新しい中身と一緒に送る（[`encrypt_item_revision`]）。サーバが別の世代や
 //! 現行の暗号文を履歴として返しても、[`decrypt_item_revision`] が検知する。
 
@@ -18,7 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::envelope::{Aad, Envelope, RecordKind, decrypt, encrypt};
+use crate::envelope::{Aad, Envelope, decrypt, encrypt};
 use crate::error::{Error, Result};
 use crate::json::unescape;
 use crate::keys::SymmetricKey;
@@ -292,18 +293,18 @@ impl fmt::Debug for ItemPayload {
     }
 }
 
-fn item_aad(vault_id: &str, item_id: &str) -> Aad {
-    Aad::new(vault_id, item_id, RecordKind::Item)
-}
-
 /// アイテムを Vault Key で暗号化する。
+///
+/// `revision` は、この中身を保存したあとのアイテムの版番号（作成なら 1、更新なら
+/// 更新前の版番号 + 1）。サーバが返す `revision` と一致しないと、あとで復号できない。
 pub fn encrypt_item(
     vault_key: &SymmetricKey,
     vault_id: &str,
     item_id: &str,
+    revision: u64,
     payload: &ItemPayload,
 ) -> Result<Envelope> {
-    encrypt_payload(vault_key, payload, &item_aad(vault_id, item_id))
+    encrypt_payload(vault_key, payload, &Aad::item(vault_id, item_id, revision))
 }
 
 /// 暗号化と復号で同じ範囲のスキーマバージョンだけを受け付ける。
@@ -335,7 +336,9 @@ fn decrypt_payload(
 
 /// 更新前の中身を、履歴スナップショットとして暗号化する。
 ///
-/// `revision_number` は更新前の `version`（更新リクエストの `If-Match` に入れる値）。
+/// `revision_number` は更新前のアイテムの版番号（`revision`）。履歴の版番号 N の中身は、
+/// 版番号 N の現行のアイテムと同じになる。`record_kind` が違うので、現行と履歴の暗号文は
+/// 取り違えられない。
 pub fn encrypt_item_revision(
     vault_key: &SymmetricKey,
     vault_id: &str,
@@ -366,18 +369,23 @@ pub fn decrypt_item_revision(
 }
 
 /// アイテムを復号する。
+///
+/// `revision` はサーバが返したアイテムの版番号。暗号文が別の版のもの（巻き戻し）や
+/// 別のアイテムのものなら [`Error::Decryption`] になる。
 pub fn decrypt_item(
     vault_key: &SymmetricKey,
     vault_id: &str,
     item_id: &str,
+    revision: u64,
     envelope: &Envelope,
 ) -> Result<ItemPayload> {
-    decrypt_payload(vault_key, envelope, &item_aad(vault_id, item_id))
+    decrypt_payload(vault_key, envelope, &Aad::item(vault_id, item_id, revision))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::RecordKind;
 
     #[test]
     fn json_with_escapes_round_trips_and_broken_shapes_fail() {
@@ -459,8 +467,8 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let env = encrypt_item(&vault_key(), "v1", "i1", &sample()).unwrap();
-        let back = decrypt_item(&vault_key(), "v1", "i1", &env).unwrap();
+        let env = encrypt_item(&vault_key(), "v1", "i1", 1, &sample()).unwrap();
+        let back = decrypt_item(&vault_key(), "v1", "i1", 1, &env).unwrap();
         assert_eq!(back, sample());
         let token = back.field("", "API_TOKEN").unwrap();
         assert_eq!(token.value, "hunter2");
@@ -486,24 +494,51 @@ mod tests {
 
     #[test]
     fn detects_tampering_and_transplant() {
-        let env = encrypt_item(&vault_key(), "v1", "i1", &sample()).unwrap();
+        let env = encrypt_item(&vault_key(), "v1", "i1", 1, &sample()).unwrap();
         assert_eq!(
-            decrypt_item(&vault_key(), "v1", "i2", &env),
+            decrypt_item(&vault_key(), "v1", "i2", 1, &env),
             Err(Error::Decryption)
         );
         assert_eq!(
-            decrypt_item(&vault_key(), "v2", "i1", &env),
+            decrypt_item(&vault_key(), "v2", "i1", 1, &env),
             Err(Error::Decryption)
         );
         assert_eq!(
-            decrypt_item(&SymmetricKey::from_bytes([1u8; 32]), "v1", "i1", &env),
+            decrypt_item(&SymmetricKey::from_bytes([1u8; 32]), "v1", "i1", 1, &env),
             Err(Error::Decryption)
         );
         let mut tampered = env.clone();
         let last = tampered.ciphertext.len() - 1;
         tampered.ciphertext[last] ^= 0x80;
         assert_eq!(
-            decrypt_item(&vault_key(), "v1", "i1", &tampered),
+            decrypt_item(&vault_key(), "v1", "i1", 1, &tampered),
+            Err(Error::Decryption)
+        );
+    }
+
+    #[test]
+    fn detects_rollback_to_an_older_revision() {
+        // 版番号 3 の中身を、サーバが版番号 5 の現行のアイテムとして返した。
+        let mut old = sample();
+        old.notes = "old".into();
+        let old_env = encrypt_item(&vault_key(), "v1", "i1", 3, &old).unwrap();
+        assert_eq!(
+            decrypt_item(&vault_key(), "v1", "i1", 5, &old_env),
+            Err(Error::Decryption)
+        );
+        // 版番号を 1 つずらしただけでも読めない。
+        assert_eq!(
+            decrypt_item(&vault_key(), "v1", "i1", 4, &old_env),
+            Err(Error::Decryption)
+        );
+        assert_eq!(
+            decrypt_item(&vault_key(), "v1", "i1", 3, &old_env).unwrap(),
+            old
+        );
+        // 版番号の無い現行の AAD（以前の形式）とも区別する。
+        let unversioned = Aad::new("v1", "i1", RecordKind::Item);
+        assert_eq!(
+            decrypt(&vault_key(), &old_env, &unversioned),
             Err(Error::Decryption)
         );
     }
@@ -515,7 +550,7 @@ mod tests {
             let mut item = sample();
             item.schema_version = version;
             assert_eq!(
-                encrypt_item(&vault_key(), "v1", "i1", &item).unwrap_err(),
+                encrypt_item(&vault_key(), "v1", "i1", 1, &item).unwrap_err(),
                 Error::UnsupportedSchema(version)
             );
             assert_eq!(
@@ -524,8 +559,8 @@ mod tests {
             );
         }
 
-        let env = encrypt(&vault_key(), b"not json hunter2", &item_aad("v1", "i1")).unwrap();
-        let err = decrypt_item(&vault_key(), "v1", "i1", &env).unwrap_err();
+        let env = encrypt(&vault_key(), b"not json hunter2", &Aad::item("v1", "i1", 1)).unwrap();
+        let err = decrypt_item(&vault_key(), "v1", "i1", 1, &env).unwrap_err();
         assert_eq!(err, Error::MalformedPayload);
         assert!(!format!("{err} {err:?}").contains("hunter2"));
     }
@@ -548,10 +583,10 @@ mod tests {
         );
         // 履歴を現行として、現行を履歴として差し替えても検知する。
         assert_eq!(
-            decrypt_item(&vault_key(), "v1", "i1", &rev),
+            decrypt_item(&vault_key(), "v1", "i1", 7, &rev),
             Err(Error::Decryption)
         );
-        let current = encrypt_item(&vault_key(), "v1", "i1", &sample()).unwrap();
+        let current = encrypt_item(&vault_key(), "v1", "i1", 1, &sample()).unwrap();
         assert_eq!(
             decrypt_item_revision(&vault_key(), "v1", "i1", 7, &current),
             Err(Error::Decryption)

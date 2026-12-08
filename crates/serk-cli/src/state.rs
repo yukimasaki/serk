@@ -133,12 +133,34 @@ impl Home {
         self.write(CACHE, cache)
     }
 
+    /// 確認済みの版番号（巻き戻しを比べる基準）。読み書きは [`Home::lock_cache`] の中で行う。
+    pub fn load_known(&self) -> anyhow::Result<KnownRevisions> {
+        Ok(self.read(KNOWN)?.unwrap_or_default())
+    }
+
+    pub fn save_known(&self, known: &KnownRevisions) -> anyhow::Result<()> {
+        self.write(KNOWN, known)
+    }
+
+    /// AAD の検証を通った版番号を、確認済みの版番号に足して保存する（同期とは別に）。
+    pub fn note_verified(&self, verified: &[Verified]) -> anyhow::Result<()> {
+        if verified.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.lock_cache()?;
+        let mut known = self.load_known()?;
+        for v in verified {
+            known.note(v);
+        }
+        self.save_known(&known)
+    }
+
     /// この端末の状態をすべて消す。中身が壊れていても消す。消したファイルの名前と、消せなかった
     /// ファイルの理由を返す（1 つ消せなくても、残りは消す）。
     pub fn purge(&self) -> (Vec<&'static str>, Vec<String>) {
         let mut removed = Vec::new();
         let mut failed = Vec::new();
-        for name in [CACHE, SESSION, ACCOUNT, SESSION_LOCK, CACHE_LOCK] {
+        for name in [CACHE, KNOWN, SESSION, ACCOUNT, SESSION_LOCK, CACHE_LOCK] {
             match self.remove(name) {
                 Ok(true) => removed.push(name),
                 Ok(false) => {}
@@ -216,6 +238,7 @@ impl crate::api::SessionStore for Home {
 const ACCOUNT: &str = "account.json";
 const SESSION: &str = "session.json";
 const CACHE: &str = "cache.json";
+const KNOWN: &str = "known-revisions.json";
 const SESSION_LOCK: &str = "session.lock";
 const CACHE_LOCK: &str = "cache.lock";
 
@@ -394,6 +417,10 @@ pub struct CachedItem {
     pub vault_id: String,
     pub encrypted_payload: String,
     pub version: i64,
+    /// 中身の版番号（AAD に入っている番号）。版番号の無かったころのキャッシュは 0 になり、
+    /// 復号できない（古い形式は移行しない）。
+    #[serde(default)]
+    pub revision: i64,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -413,6 +440,77 @@ pub struct Cache {
     pub items: BTreeMap<String, BTreeMap<String, CachedItem>>,
 }
 
+/// AAD の検証を通ったアイテムの版番号（復号できた、または自分が書いた）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub vault_id: String,
+    pub item_id: String,
+    /// 中身の版番号（`revision`）。
+    pub revision: i64,
+    /// そのときのアイテムの `version`（同期の変更番号）。
+    pub seq: i64,
+}
+
+/// 確認済みの版番号の 1 件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Known {
+    /// AAD の検証を通った版番号の最大値。
+    pub revision: i64,
+    /// その版番号を確認したときの `version`（同期の変更番号）の最大値。これより前の削除の記録では
+    /// 基準を消さない（完全削除して作り直したあとの版番号を、作り直す前の削除の記録で消さないため）。
+    pub seq: i64,
+}
+
+/// `known-revisions.json`：巻き戻しを比べる基準（ADR 0006 の 2.1）。
+///
+/// キャッシュ（`cache.json`）とは別に持つ。410 の全件再同期とログインし直しでは消さない。
+/// AAD の検証を通った版番号（復号できたもの・自分が書いたもの）だけで進め、サーバが申告した
+/// だけの版番号では進めない。消すのは、確認したあとの削除の記録を当てたときだけ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownRevisions {
+    /// Vault の ID → アイテムの ID。
+    pub items: BTreeMap<String, BTreeMap<String, Known>>,
+}
+
+impl KnownRevisions {
+    pub fn get(&self, vault_id: &str, item_id: &str) -> Option<Known> {
+        self.items.get(vault_id)?.get(item_id).copied()
+    }
+
+    pub fn note(&mut self, v: &Verified) {
+        let known = self
+            .items
+            .entry(v.vault_id.clone())
+            .or_default()
+            .entry(v.item_id.clone())
+            .or_insert(Known {
+                revision: v.revision,
+                seq: v.seq,
+            });
+        known.revision = known.revision.max(v.revision);
+        known.seq = known.seq.max(v.seq);
+    }
+
+    /// 削除の記録（`change_seq`）を当てる。`item_id` が無ければ Vault ごと。確認したのが
+    /// 削除より前のものだけを消す。
+    pub fn forget(&mut self, vault_id: &str, item_id: Option<&str>, change_seq: i64) {
+        let Some(items) = self.items.get_mut(vault_id) else {
+            return;
+        };
+        match item_id {
+            None => items.retain(|_, k| k.seq >= change_seq),
+            Some(id) => {
+                if items.get(id).is_some_and(|k| k.seq < change_seq) {
+                    items.remove(id);
+                }
+            }
+        }
+        if items.is_empty() {
+            self.items.remove(vault_id);
+        }
+    }
+}
+
 impl Cache {
     pub fn item(&self, vault_id: &str, item_id: &str) -> Option<&CachedItem> {
         self.items.get(vault_id)?.get(item_id)
@@ -429,6 +527,21 @@ impl Cache {
             .into_iter()
             .flat_map(|m| m.values())
             .filter(move |i| include_deleted || i.deleted_at.is_none())
+    }
+
+    /// 削除の記録を当てる（`item_id` が無ければ Vault ごと）。
+    pub fn remove(&mut self, vault_id: &str, item_id: Option<&str>) {
+        match item_id {
+            None => {
+                self.vaults.remove(vault_id);
+                self.items.remove(vault_id);
+            }
+            Some(item_id) => {
+                if let Some(items) = self.items.get_mut(vault_id) {
+                    items.remove(item_id);
+                }
+            }
+        }
     }
 
     pub fn upsert_item(&mut self, item: CachedItem) {
@@ -458,6 +571,7 @@ mod tests {
             vault_id: "v".into(),
             encrypted_payload: "v1:x".into(),
             version: 3,
+            revision: 2,
             created_at: 1,
             updated_at: 2,
             deleted_at: None,

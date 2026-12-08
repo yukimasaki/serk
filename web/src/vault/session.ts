@@ -16,6 +16,7 @@ import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBas
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
 import { WasmLoadError, generate_secret_key, loadWasm } from "../wasm";
 import { keyringClient, type KeyringClient, type RemoteKeyring } from "../wasm/remoteKeyring";
+import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
 import { searchableText } from "./search";
 import type { ItemPayload, VaultMetadata } from "./types";
 
@@ -85,6 +86,16 @@ const CONFLICT_MESSAGE = "ほかの端末で変更されたため、最新の内
 
 function itemKey(vaultId: string, itemId: string): string {
   return `${vaultId}/${itemId}`;
+}
+
+/**
+ * 手元で確認済みの版番号より古い中身が返ってきた（サーバによる巻き戻しの疑い）。
+ *
+ * 版番号はサーバの申告なので、古い暗号文を新しい版番号で返されたときは復号（AAD）で検知する。
+ * 古い暗号文を古い版番号のまま返されたときは、ここで検知する。
+ */
+function isRollback(known: Known | undefined, next: ServerItem): boolean {
+  return known !== undefined && next.revision < known.revision;
 }
 
 /** 認証まわりの API のエラーを、利用者に見せる文にする。 */
@@ -203,6 +214,12 @@ export class VaultSession {
   private readonly authDigest: string;
   private vaults = new Map<string, VaultEntry>();
   private items = new Map<string, ItemEntry>();
+  /**
+   * 確認済みの版番号（巻き戻しを比べる基準）。アイテムの一覧とは別に持ち、AAD の検証を通った
+   * 版番号だけで進める。410 の全件再同期・ロックでも消さず、アカウントごとに保存する
+   * （`knownRevisions.ts`、ADR 0006 の 2.1）。
+   */
+  private readonly knownRevisions: KnownRevisions;
   /** Vault Key を開けた Vault（Worker の鍵束の中身と同じになるように保つ）。 */
   private openVaults = new Set<string>();
   private cursor = 0;
@@ -233,6 +250,8 @@ export class VaultSession {
     this.client = client;
     this.keyring = keyring;
     this.authDigest = authDigest;
+    // 初回の同期より前に、前回までに確認した版番号を読む。
+    this.knownRevisions = new KnownRevisions(storageKey(email));
   }
 
   /**
@@ -445,6 +464,15 @@ export class VaultSession {
     const deletedItems = new Set(
       page.deleted.filter((d) => d.item_id !== null).map((d) => itemKey(d.vault_id, d.item_id!)),
     );
+    // 削除の記録の同期の変更番号（確認済みの版番号は、確認したあとの削除でだけ消す）。
+    const deletedItemSeq = new Map<string, number>();
+    const deletedVaultSeq = new Map<string, number>();
+    for (const d of page.deleted) {
+      const [map, key] = d.item_id === null ? [deletedVaultSeq, d.vault_id] : [deletedItemSeq, itemKey(d.vault_id, d.item_id)];
+      map.set(key, Math.max(map.get(key) ?? -1, d.change_seq));
+    }
+    const knownAt = (key: string, vaultId: string) =>
+      this.knownRevisions.after(key, deletedItemSeq.get(key), deletedVaultSeq.get(vaultId));
     const prevVault = (id: string) => (deletedVaults.has(id) ? undefined : this.vaults.get(id));
     const prevItem = (key: string, vaultId: string) =>
       deletedVaults.has(vaultId) || deletedItems.has(key) ? undefined : this.items.get(key);
@@ -472,9 +500,13 @@ export class VaultSession {
     const itemUpdates: ServerItem[] = [];
     const toDecrypt: ServerItem[] = [];
     const inPage = new Set(page.items.map((i) => itemKey(i.vault_id, i.id)));
+    // 確認済みより古い版番号の中身（巻き戻し）は、復号せずに復号できない扱いにする。
+    // Vault Key を開き直して手元の暗号文から復号し直すときも同じ。
+    const rolledBack = new Set<ServerItem>();
     for (const [key, item] of this.items) {
       if (redecrypt.has(item.vaultId) && !inPage.has(key) && prevItem(key, item.vaultId)) {
-        toDecrypt.push(item.server);
+        if (isRollback(knownAt(key, item.vaultId), item.server)) rolledBack.add(item.server);
+        else toDecrypt.push(item.server);
       }
     }
     for (const i of page.items) {
@@ -482,7 +514,15 @@ export class VaultSession {
       const prev = prevItem(key, i.vault_id);
       if (prev && prev.server.version > i.version) continue;
       itemUpdates.push(i);
-      if (!prev || prev.server.encrypted_payload !== i.encrypted_payload || prev.payload === null || redecrypt.has(i.vault_id)) {
+      if (isRollback(knownAt(key, i.vault_id), i)) {
+        rolledBack.add(i);
+      } else if (
+        !prev ||
+        prev.server.encrypted_payload !== i.encrypted_payload ||
+        prev.server.revision !== i.revision ||
+        prev.payload === null ||
+        redecrypt.has(i.vault_id)
+      ) {
         toDecrypt.push(i);
       }
     }
@@ -491,6 +531,8 @@ export class VaultSession {
     return () => {
       for (const id of deletedVaults) this.removeVault(id);
       for (const key of deletedItems) this.items.delete(key);
+      for (const [key, seq] of deletedItemSeq) this.knownRevisions.forget(key, seq);
+      for (const [id, seq] of deletedVaultSeq) this.knownRevisions.forgetVault(id, seq);
       for (const { v, opened, meta } of vaultUpdates) {
         if (opened) this.openVaults.add(v.id);
         else this.openVaults.delete(v.id);
@@ -500,13 +542,21 @@ export class VaultSession {
         if (!reopened) continue;
         for (const [key, item] of this.items) {
           if (item.vaultId === v.id && !inPage.has(key)) {
-            this.items.set(key, this.entry(item.server, decrypted.get(item.server) ?? null));
+            const payload = rolledBack.has(item.server) ? null : (decrypted.get(item.server) ?? null);
+            if (payload) this.knownRevisions.note(key, item.server.revision, item.server.version);
+            this.items.set(key, this.entry(item.server, payload));
           }
         }
       }
       for (const i of itemUpdates) {
         const key = itemKey(i.vault_id, i.id);
-        const payload = decrypted.has(i) ? decrypted.get(i)! : (this.items.get(key)?.payload ?? null);
+        const payload = rolledBack.has(i)
+          ? null
+          : decrypted.has(i)
+            ? decrypted.get(i)!
+            : (this.items.get(key)?.payload ?? null);
+        // 復号できた（AAD の検証を通った）版番号だけで基準を進める。
+        if (payload) this.knownRevisions.note(key, i.revision, i.version);
         this.items.set(key, this.entry(i, payload));
       }
       this.cursor = page.cursor;
@@ -524,16 +574,23 @@ export class VaultSession {
       meta = opened ? await this.decryptMeta(keyring, v) : null;
     }
     const redecrypt = prev && keyChanged ? [...this.items.values()].filter((i) => i.vaultId === v.id) : [];
+    // 確認済みより古い版番号のもの（巻き戻しとして拒否したもの）は、開き直した鍵でも復号しない。
+    const rolledBack = new Set(
+      redecrypt.filter((i) => isRollback(this.knownRevisions.get(itemKey(i.vaultId, i.id)), i.server)),
+    );
     const decrypted = await this.decryptItems(
       keyring,
-      redecrypt.map((i) => i.server),
+      redecrypt.filter((i) => !rolledBack.has(i)).map((i) => i.server),
     );
     return () => {
       if (opened) this.openVaults.add(v.id);
       else this.openVaults.delete(v.id);
       this.vaults.set(v.id, { id: v.id, server: v, meta });
       for (const item of redecrypt) {
-        this.items.set(itemKey(item.vaultId, item.id), this.entry(item.server, decrypted.get(item.server) ?? null));
+        const key = itemKey(item.vaultId, item.id);
+        const payload = rolledBack.has(item) ? null : (decrypted.get(item.server) ?? null);
+        if (payload) this.knownRevisions.note(key, item.server.revision, item.server.version);
+        this.items.set(key, this.entry(item.server, payload));
       }
     };
   }
@@ -543,13 +600,27 @@ export class VaultSession {
     const key = itemKey(i.vault_id, i.id);
     const prev = this.items.get(key);
     if (prev && prev.server.version > i.version) return () => undefined;
-    const needs = !prev || prev.server.encrypted_payload !== i.encrypted_payload || prev.payload === null;
+    const rolledBack = isRollback(this.knownRevisions.get(key), i);
+    const needs =
+      !rolledBack &&
+      (!prev ||
+        prev.server.encrypted_payload !== i.encrypted_payload ||
+        prev.server.revision !== i.revision ||
+        prev.payload === null);
     const decrypted = needs ? await this.decryptItems(keyring, [i]) : null;
     return () => {
       // 復号を待つあいだに同期が新しい版を当てていたら戻さない。
       const current = this.items.get(key);
       if (current && current.server.version > i.version) return;
-      const payload = decrypted ? (decrypted.get(i) ?? null) : (current?.payload ?? prev?.payload ?? null);
+      // 復号を待つあいだに基準が上がっていたら、それと比べ直す。
+      const rejected = rolledBack || isRollback(this.knownRevisions.get(key), i);
+      const payload = rejected
+        ? null
+        : decrypted
+          ? (decrypted.get(i) ?? null)
+          : (current?.payload ?? prev?.payload ?? null);
+      // 復号できた（AAD の検証を通った）版番号だけで基準を進める。
+      if (payload) this.knownRevisions.note(key, i.revision, i.version);
       this.items.set(key, this.entry(i, payload));
     };
   }
@@ -580,7 +651,7 @@ export class VaultSession {
     const out = new Map<ServerItem, ItemPayload | null>();
     if (list.length === 0) return out;
     const results = await keyring.decryptItems(
-      list.map((i) => ({ vaultId: i.vault_id, itemId: i.id, envelope: i.encrypted_payload })),
+      list.map((i) => ({ vaultId: i.vault_id, itemId: i.id, revision: i.revision, envelope: i.encrypted_payload })),
     );
     list.forEach((i, n) => out.set(i, decodeItem(results[n])));
     return out;
@@ -740,12 +811,13 @@ export class VaultSession {
     const vault = this.vaults.get(vaultId);
     if (!vault) throw new UserError("Vault が見つかりません。");
     const id = randomId();
-    const encrypted = await this.requireKeyring().encryptItem(vaultId, id, jsonBytes(payload));
+    const encrypted = await this.requireKeyring().encryptItem(vaultId, id, 1, jsonBytes(payload));
     let item: ServerItem;
     try {
       item = await this.api.createItem(vaultId, {
         id,
         encrypted_payload: encrypted,
+        revision: 1,
         vault_generation: vault.server.generation,
       });
     } catch (err) {
@@ -757,8 +829,9 @@ export class VaultSession {
   }
 
   /**
-   * アイテムを上書きする。更新前の中身は、版番号（更新前の `version`）を AAD に入れて
-   * 履歴用に暗号化し直して一緒に送る（ADR 0008）。
+   * アイテムを上書きする。新しい中身は次の版番号（更新前の `revision` + 1）を AAD に入れて
+   * 暗号化し、更新前の中身は更新前の `revision` を AAD に入れて履歴用に暗号化し直して一緒に送る
+   * （ADR 0006 / 0008）。
    *
    * `baseVersion` は、利用者が編集や履歴を開いた時点の版。手元の版がそれより進んでいたら、
    * 送らずに `ConflictError` にする（ほかの端末の変更を知らずに上書きしない）。
@@ -771,14 +844,17 @@ export class VaultSession {
       throw new ConflictError(CONFLICT_MESSAGE);
     }
     const keyring = this.requireKeyring();
+    const previous = current.server.revision;
+    const next = previous + 1;
     const [encrypted, revision] = await Promise.all([
-      keyring.encryptItem(vaultId, itemId, jsonBytes(payload)),
-      keyring.encryptItemRevision(vaultId, itemId, version, jsonBytes(current.payload)),
+      keyring.encryptItem(vaultId, itemId, next, jsonBytes(payload)),
+      keyring.encryptItemRevision(vaultId, itemId, previous, jsonBytes(current.payload)),
     ]);
     let item: ServerItem;
     try {
       item = await this.api.updateItem(vaultId, itemId, version, {
         encrypted_payload: encrypted,
+        revision: next,
         encrypted_revision: revision,
       });
     } catch (err) {
@@ -822,7 +898,11 @@ export class VaultSession {
     } catch (err) {
       return this.conflict(err);
     }
-    await this.exclusive(this.epoch, async () => () => this.items.delete(itemKey(vaultId, itemId)));
+    await this.exclusive(this.epoch, async () => () => {
+      this.items.delete(itemKey(vaultId, itemId));
+      // 自分で完全削除した。同じ ID で作り直すと版番号は 1 から数え直す。
+      this.knownRevisions.forget(itemKey(vaultId, itemId), Number.MAX_SAFE_INTEGER);
+    });
     await this.syncAfterChange();
   }
 

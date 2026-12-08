@@ -8,7 +8,7 @@
 
 use js_sys::{JsString, Uint8Array};
 use serk_core::test_vectors::{
-    ENVELOPE_VECTOR, KDF_VECTOR, REVISION_VECTOR, SECRET_KEY_TEXT_ACCEPTED,
+    ENVELOPE_VECTOR, ITEM_VECTOR, KDF_VECTOR, REVISION_VECTOR, SECRET_KEY_TEXT_ACCEPTED,
     SECRET_KEY_TEXT_REJECTED, SECRET_KEY_TEXT_VECTORS, decode_hex,
 };
 use serk_core::{Envelope, SecretKey, SymmetricKey, decrypt, derive_keys};
@@ -84,24 +84,45 @@ fn envelope_golden_vector() {
 }
 
 #[wasm_bindgen_test]
-fn exported_api_decrypts_golden_vector_and_round_trips() {
+fn exported_api_round_trips_and_refuses_unversioned_items() {
     let v = &ENVELOPE_VECTOR;
     let key = Uint8Array::from(decode_hex(v.key_hex).as_slice());
-    let pt = serk_wasm::decrypt(
-        &key,
-        v.envelope,
-        v.vault_id,
-        v.item_id,
-        v.record_kind.as_str(),
-    )
-    .unwrap();
-    assert_eq!(pt.to_vec(), v.plaintext.as_bytes());
+    // 現行のアイテムは版番号が要るので、汎用の API では扱わない。
+    assert!(
+        serk_wasm::decrypt(
+            &key,
+            v.envelope,
+            v.vault_id,
+            v.item_id,
+            v.record_kind.as_str(),
+        )
+        .is_err()
+    );
 
     let input = Uint8Array::from(&b"round trip"[..]);
     let env = serk_wasm::encrypt(&key, &input, "vault", "item", "vault-meta").unwrap();
     let back = serk_wasm::decrypt(&key, &env, "vault", "item", "vault-meta").unwrap();
     assert_eq!(back.to_vec(), b"round trip");
     assert!(serk_wasm::decrypt(&key, &env, "vault", "item", "item").is_err());
+}
+
+#[wasm_bindgen_test]
+fn item_golden_vector() {
+    let v = &ITEM_VECTOR;
+    let key = SymmetricKey::from_slice(&decode_hex(v.key_hex)).unwrap();
+    let env =
+        serk_core::envelope::encrypt_with_nonce(&key, &v.nonce(), v.plaintext.as_bytes(), &v.aad())
+            .unwrap();
+    assert_eq!(env.to_string(), v.envelope);
+
+    let parsed: Envelope = v.envelope.parse().unwrap();
+    let revision = v.revision.unwrap();
+    let pt = decrypt(&key, &parsed, &v.aad()).unwrap();
+    assert_eq!(pt.as_bytes(), v.plaintext.as_bytes());
+    for other in [revision - 1, revision + 1] {
+        let aad = serk_core::Aad::item(v.vault_id, v.item_id, other);
+        assert!(decrypt(&key, &parsed, &aad).is_err());
+    }
 }
 
 #[wasm_bindgen_test]
@@ -164,20 +185,45 @@ fn keyring_derives_golden_auth_key_and_round_trips_items() {
 
     let item = br#"{"schema_version":1,"kind":"login","title":"t","tags":["a"],"notes":"","sections":[{"name":"","fields":[{"name":"password","value":"p","type":"hidden","protected":false}]}]}"#;
     let item_env = kr
-        .encrypt_item("vault", "item", &Uint8Array::from(&item[..]))
+        .encrypt_item("vault", "item", 2, &Uint8Array::from(&item[..]))
         .unwrap();
     assert_eq!(
-        kr.decrypt_item("vault", "item", &item_env)
+        kr.decrypt_item("vault", "item", 2, &item_env)
             .unwrap()
             .to_vec(),
         item.to_vec()
     );
-    assert!(kr.decrypt_item("vault", "other", &item_env).is_err());
+    assert!(kr.decrypt_item("vault", "other", 2, &item_env).is_err());
+    // 版番号 2 の暗号文を、版番号 3 の現行のアイテムとして返されたら読まない（巻き戻しの検知）。
+    assert!(kr.decrypt_item("vault", "item", 3, &item_env).is_err());
     // 形の違う JSON は暗号化しない。
     assert!(
-        kr.encrypt_item("vault", "item", &Uint8Array::from(&b"{}"[..]))
+        kr.encrypt_item("vault", "item", 1, &Uint8Array::from(&b"{}"[..]))
             .is_err()
     );
+
+    // CLI（ネイティブの serk-core）と WebUI（この鍵束）で、互いのアイテムを読める。
+    let vk = serk_core::unwrap_vault_key(&master, "vault", &env).unwrap();
+    let payload: serk_core::ItemPayload = serde_json::from_slice(item).unwrap();
+    let from_cli = serk_core::encrypt_item(&vk, "vault", "cli", 4, &payload).unwrap();
+    let read = kr
+        .decrypt_item("vault", "cli", 4, &from_cli.to_string())
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        serde_json::from_slice::<serk_core::ItemPayload>(&read).unwrap(),
+        payload
+    );
+    assert!(
+        kr.decrypt_item("vault", "cli", 5, &from_cli.to_string())
+            .is_err()
+    );
+    let from_web: Envelope = item_env.parse().unwrap();
+    assert_eq!(
+        serk_core::decrypt_item(&vk, "vault", "item", 2, &from_web).unwrap(),
+        payload
+    );
+    assert!(serk_core::decrypt_item(&vk, "vault", "item", 1, &from_web).is_err());
 
     let rev = kr
         .encrypt_item_revision("vault", "item", 3, &Uint8Array::from(&item[..]))
@@ -188,6 +234,6 @@ fn keyring_derives_golden_auth_key_and_round_trips_items() {
     // ロックしたら、どの操作もできない。
     kr.clear();
     assert!(!kr.is_unlocked());
-    assert!(kr.decrypt_item("vault", "item", &item_env).is_err());
+    assert!(kr.decrypt_item("vault", "item", 2, &item_env).is_err());
     assert!(kr.unlock_vault("vault", &wrapped).is_err());
 }

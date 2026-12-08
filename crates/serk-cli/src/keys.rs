@@ -16,7 +16,7 @@ use anyhow::Context as _;
 use serk_core::{Envelope, ItemPayload, MasterKey, SymmetricKey};
 use zeroize::Zeroizing;
 
-use crate::agent::{Kind, Link};
+use crate::agent::{AgentError, Kind, Link};
 use crate::state::{AgentConfig, CachedVault, StoredVault};
 
 /// エージェントの端末鍵の `key_id`。
@@ -150,7 +150,7 @@ impl AgentKeys {
                     let pt = self.link.decrypt(
                         &device_key_id(&self.tag),
                         SEALED_VAULT_NAMES,
-                        Kind::Item,
+                        Kind::Item(DEVICE_SEALED_REVISION),
                         sealed,
                     )?;
                     serde_json::from_slice(pt.as_bytes())
@@ -166,9 +166,17 @@ impl AgentKeys {
     }
 }
 
+/// 端末鍵で封印する値の版番号。端末の中だけで使う値で、サーバの版を持たないので固定する。
+const DEVICE_SEALED_REVISION: u64 = 0;
+
 /// 端末鍵で暗号化する（エージェントの方式）。
 pub fn seal(link: &mut Link, tag: &str, item_id: &str, plaintext: &[u8]) -> anyhow::Result<String> {
-    Ok(link.encrypt(&device_key_id(tag), item_id, Kind::Item, plaintext)?)
+    Ok(link.encrypt(
+        &device_key_id(tag),
+        item_id,
+        Kind::Item(DEVICE_SEALED_REVISION),
+        plaintext,
+    )?)
 }
 
 /// 端末鍵で復号する（エージェントの方式）。
@@ -178,7 +186,12 @@ pub fn unseal(
     item_id: &str,
     envelope: &str,
 ) -> anyhow::Result<serk_core::Plaintext> {
-    Ok(link.decrypt(&device_key_id(tag), item_id, Kind::Item, envelope)?)
+    Ok(link.decrypt(
+        &device_key_id(tag),
+        item_id,
+        Kind::Item(DEVICE_SEALED_REVISION),
+        envelope,
+    )?)
 }
 
 fn parse_env(s: &str) -> anyhow::Result<Envelope> {
@@ -230,49 +243,70 @@ impl Keys {
         }
     }
 
+    /// 現行のアイテムを、サーバが返した版番号（`revision`）で復号する。
+    ///
+    /// 暗号文が別の版のもの（サーバによる巻き戻し）なら、AAD が合わずに失敗する。
     pub fn decrypt_item(
         &mut self,
         vault: &CachedVault,
         item_id: &str,
+        revision: u64,
         envelope: &str,
     ) -> anyhow::Result<ItemPayload> {
+        let undecryptable = || {
+            anyhow::anyhow!(
+                "アイテム {item_id}（版 {revision}）を復号できません。\
+                 サーバが古い版を現行として返した（巻き戻し）か、暗号文が改ざんされた疑いがあります"
+            )
+        };
         match self {
             Keys::Local(k) => {
                 let key = k.vault_key(vault)?;
-                serk_core::decrypt_item(key, &vault.id, item_id, &parse_env(envelope)?)
-                    .map_err(|_| anyhow::anyhow!("アイテム {item_id} を復号できません"))
+                serk_core::decrypt_item(key, &vault.id, item_id, revision, &parse_env(envelope)?)
+                    .map_err(|_| undecryptable())
             }
             Keys::Agent(a) => {
-                let pt = a.link.decrypt(
-                    &vault_key_id(&a.tag, &vault.id),
-                    item_id,
-                    Kind::Item,
-                    envelope,
-                )?;
+                let pt = a
+                    .link
+                    .decrypt(
+                        &vault_key_id(&a.tag, &vault.id),
+                        item_id,
+                        Kind::Item(revision),
+                        envelope,
+                    )
+                    .map_err(|e| match e {
+                        AgentError::CryptoFailed => undecryptable(),
+                        e => e.into(),
+                    })?;
                 parse_payload(&pt)
             }
         }
     }
 
+    /// アイテムを、保存したあとの版番号（作成なら 1、更新なら更新前の `revision` + 1）で
+    /// 暗号化する。
     pub fn encrypt_item(
         &mut self,
         vault: &CachedVault,
         item_id: &str,
+        revision: u64,
         payload: &ItemPayload,
     ) -> anyhow::Result<String> {
         match self {
             Keys::Local(k) => {
                 let key = k.vault_key(vault)?;
-                Ok(serk_core::encrypt_item(key, &vault.id, item_id, payload)
-                    .map_err(|e| anyhow::anyhow!("アイテムを暗号化できません: {e}"))?
-                    .to_string())
+                Ok(
+                    serk_core::encrypt_item(key, &vault.id, item_id, revision, payload)
+                        .map_err(|e| anyhow::anyhow!("アイテムを暗号化できません: {e}"))?
+                        .to_string(),
+                )
             }
             Keys::Agent(a) => {
                 a.ensure_current_key(vault)?;
                 Ok(a.link.encrypt(
                     &vault_key_id(&a.tag, &vault.id),
                     item_id,
-                    Kind::Item,
+                    Kind::Item(revision),
                     &payload_json(payload)?,
                 )?)
             }
@@ -401,14 +435,14 @@ mod tests {
         // 作り直された（世代が変わった）Vault には、エージェントに呼びに行く前に断る。
         v.generation = 2;
         for err in [
-            keys.encrypt_item(&v, "i", &payload).unwrap_err(),
+            keys.encrypt_item(&v, "i", 1, &payload).unwrap_err(),
             keys.encrypt_revision(&v, "i", 3, &payload).unwrap_err(),
         ] {
             assert!(err.to_string().contains("serk unlock"), "{err:#}");
         }
         // 変わっていなければエージェントを呼ぶ（ここではブリッジが無いので起動に失敗する）。
         v.generation = 1;
-        let err = keys.encrypt_item(&v, "i", &payload).unwrap_err();
+        let err = keys.encrypt_item(&v, "i", 1, &payload).unwrap_err();
         assert!(!err.to_string().contains("serk unlock"), "{err:#}");
     }
 
@@ -462,17 +496,20 @@ mod tests {
                 protected: false,
             }],
         });
-        let env = keys.encrypt_item(&v, "i1", &payload).unwrap();
-        assert_eq!(keys.decrypt_item(&v, "i1", &env).unwrap(), payload);
-        assert!(keys.decrypt_item(&v, "i2", &env).is_err());
+        let env = keys.encrypt_item(&v, "i1", 2, &payload).unwrap();
+        assert_eq!(keys.decrypt_item(&v, "i1", 2, &env).unwrap(), payload);
+        assert!(keys.decrypt_item(&v, "i2", 2, &env).is_err());
+        // 版番号 2 の暗号文を版番号 3 として渡されたら、巻き戻しの疑いとして断る。
+        let err = keys.decrypt_item(&v, "i1", 3, &env).unwrap_err();
+        assert!(err.to_string().contains("巻き戻し"), "{err:#}");
 
         let rev = keys.encrypt_revision(&v, "i1", 4, &payload).unwrap();
         assert_eq!(keys.decrypt_revision(&v, "i1", 4, &rev).unwrap(), payload);
         assert!(keys.decrypt_revision(&v, "i1", 5, &rev).is_err());
-        assert!(keys.decrypt_item(&v, "i1", &rev).is_err());
+        assert!(keys.decrypt_item(&v, "i1", 4, &rev).is_err());
 
         // 別の Master Key では Vault Key を取り出せない。
         let mut other = Keys::Local(LocalKeys::new(MasterKey::from_bytes([6u8; 32])));
-        assert!(other.decrypt_item(&v, "i1", &env).is_err());
+        assert!(other.decrypt_item(&v, "i1", 2, &env).is_err());
     }
 }

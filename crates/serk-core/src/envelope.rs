@@ -6,6 +6,8 @@
 //!
 //! AAD には、エンベロープのバージョン・アルゴリズム・`record_kind`・`vault_id`・`item_id` を
 //! 長さ付きで連結したバイト列を使う。暗号文を別のアイテムや別の種別へ移植すると復号に失敗する。
+//! 現行のアイテム（`item`）と履歴スナップショット（`item_revision`）は、さらに版番号を足す。
+//! 古い版の暗号文を新しい版として返されると復号に失敗する（巻き戻しの検知、ADR 0006・0008）。
 
 use core::fmt;
 use core::str::FromStr;
@@ -98,7 +100,8 @@ pub struct Aad {
     pub vault_id: String,
     pub item_id: String,
     pub record_kind: RecordKind,
-    /// 履歴スナップショットの版番号（ADR 0008）。`None` なら AAD に含めない。
+    /// アイテムの版番号（現行は [`Aad::item`]、履歴は [`Aad::revision`]。ADR 0006・0008）。
+    /// `None` なら AAD に含めない（Vault Key のラップと Vault メタデータ）。
     pub revision: Option<u64>,
 }
 
@@ -113,6 +116,17 @@ impl Aad {
             item_id: item_id.into(),
             record_kind,
             revision: None,
+        }
+    }
+
+    /// 現行のアイテム用の AAD（`record_kind = item` と、そのアイテムの版番号）。
+    ///
+    /// 版番号はアイテムの中身を保存するたびに 1 ずつ増える（作成で 1）。サーバが古い版の
+    /// 暗号文を新しい版番号で返しても、AAD が合わずに復号に失敗する。
+    pub fn item(vault_id: impl Into<String>, item_id: impl Into<String>, revision: u64) -> Self {
+        Self {
+            revision: Some(revision),
+            ..Self::new(vault_id, item_id, RecordKind::Item)
         }
     }
 

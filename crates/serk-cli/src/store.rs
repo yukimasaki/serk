@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::keys::Keys;
 use crate::resolver::{ResolveError, SecretResolver};
-use crate::state::{Cache, CachedItem, CachedVault};
+use crate::state::{Cache, CachedItem, CachedVault, Home, Verified};
 use crate::uri::SecretRef;
 
 /// 名前の解決の失敗。
@@ -45,6 +45,27 @@ pub struct Store {
     pub cache: Cache,
     keys: RefCell<Keys>,
     decrypted: RefCell<HashMap<(String, String), ItemPayload>>,
+    verified: VerifiedLog,
+}
+
+/// 復号できた（AAD の検証を通った）アイテムの版番号。ドロップのときに、確認済みの版番号
+/// （`known-revisions.json`）へまとめて書き足す。
+#[derive(Default)]
+struct VerifiedLog {
+    home: Option<Home>,
+    entries: RefCell<Vec<Verified>>,
+}
+
+impl Drop for VerifiedLog {
+    fn drop(&mut self) {
+        let Some(home) = &self.home else { return };
+        if let Err(e) = home.note_verified(&self.entries.borrow()) {
+            eprintln!(
+                "警告: 確認済みの版番号を保存できませんでした（{}）",
+                e.root_cause()
+            );
+        }
+    }
 }
 
 impl Store {
@@ -53,7 +74,14 @@ impl Store {
             cache,
             keys: RefCell::new(keys),
             decrypted: RefCell::new(HashMap::new()),
+            verified: VerifiedLog::default(),
         }
+    }
+
+    /// 復号できた版番号を、この状態のフォルダの確認済みの版番号に残す。
+    pub fn with_home(mut self, home: Home) -> Self {
+        self.verified.home = Some(home);
+        self
     }
 
     pub fn keys(&self) -> std::cell::RefMut<'_, Keys> {
@@ -113,9 +141,16 @@ impl Store {
                 return Ok(p.clone());
             }
         }
-        let payload = self
-            .keys()
-            .decrypt_item(vault, &item.id, &item.encrypted_payload)?;
+        let revision = u64::try_from(item.revision).unwrap_or(0);
+        let payload =
+            self.keys()
+                .decrypt_item(vault, &item.id, revision, &item.encrypted_payload)?;
+        self.verified.entries.borrow_mut().push(Verified {
+            vault_id: vault.id.clone(),
+            item_id: item.id.clone(),
+            revision: item.revision,
+            seq: item.version,
+        });
         self.decrypted.borrow_mut().insert(key, payload.clone());
         Ok(payload)
     }
@@ -289,12 +324,13 @@ mod tests {
                 }],
             });
             let v = cache.vaults[vid].clone();
-            let env = keys.encrypt_item(&v, iid, &p).unwrap();
+            let env = keys.encrypt_item(&v, iid, 1, &p).unwrap();
             cache.upsert_item(CachedItem {
                 id: iid.into(),
                 vault_id: vid.into(),
                 encrypted_payload: env,
                 version: 2,
+                revision: 1,
                 created_at: 0,
                 updated_at: 0,
                 deleted_at,
