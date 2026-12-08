@@ -3,9 +3,9 @@
  *
  * 鍵は `Keyring` の中（WASM メモリ）にだけ置き、JavaScript には渡さない。
  */
-import init, { Keyring, generate_secret_key } from "./pkg/serk_wasm.js";
+import init, { Keyring, format_secret_key, generate_secret_key, parse_secret_key } from "./pkg/serk_wasm.js";
 
-export { Keyring, generate_secret_key };
+export { Keyring, format_secret_key, generate_secret_key, parse_secret_key };
 
 /** WASM の読み込みに失敗した（通信の失敗など）。もう一度呼べば読み込み直す。 */
 export class WasmLoadError extends Error {

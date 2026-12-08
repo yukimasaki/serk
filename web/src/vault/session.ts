@@ -14,7 +14,7 @@
 import { ApiClient, ApiError, type KdfParams, type ServerItem, type ServerVault, type SyncPage } from "../api/client";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBase64Url, utf8 } from "../lib/encoding";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
-import { WasmLoadError, generate_secret_key } from "../wasm";
+import { WasmLoadError, generate_secret_key, loadWasm } from "../wasm";
 import { keyringClient, type KeyringClient, type RemoteKeyring } from "../wasm/remoteKeyring";
 import { searchableText } from "./search";
 import type { ItemPayload, VaultMetadata } from "./types";
@@ -123,6 +123,8 @@ async function deriveKeyring(
   secretKeyText: string,
   kdf: KdfParams,
 ): Promise<RemoteKeyring> {
+  // Secret Key の解釈は serk-wasm（serk-core）が行う。読み込み済みならすぐ返る。
+  await loadWasm();
   const secretKey = parseSecretKey(secretKeyText);
   if (!secretKey) throw new UserError("Secret Key の形式が正しくありません。");
   const passwordBytes = utf8(password);

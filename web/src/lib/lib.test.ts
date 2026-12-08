@@ -28,6 +28,35 @@ describe("Secret Key の表記", () => {
     expect(parseSecretKey(` ${text.toLowerCase().replace(/-/g, " ")} `)).toEqual(bytes);
   });
 
+  // serk-core の golden vector（`SECRET_KEY_TEXT_VECTORS`）の一部。serk-core にまとめる前の
+  // WebUI（TypeScript の実装）と CLI で作った表記が、WebUI からもそのまま読めることを確かめる。
+  it.each([
+    ["8f3a2c19d04e7b6510aa55c3e9f0127d", "R45CY-GOQJZ-5WKEF-KKXB6-T4ASP-U"], // 前の WebUI
+    ["7a3fb074ceabbd6acf83e00043813da4", "PI73A-5GOVO-6WVT4-D4AAE-HAJ5U-Q"], // 前の WebUI
+    ["000102030405060708090a0b0c0d0e0f", "AAAQE-AYEAU-DAOCA-JBIFQ-YDIOB-4"], // 前の CLI
+    ["0123456789abcdeffedcba9876543210", "AERUK-Z4JVP-G677W-4XKMH-MVBSC-A"], // 前の CLI
+  ])("前の実装で作った表記を読み書きできる（%s）", (hex, text) => {
+    const bytes = Uint8Array.from(hex.match(/../g)!.map((h) => parseInt(h, 16)));
+    expect(formatSecretKey(bytes)).toBe(text);
+    expect(parseSecretKey(text)).toEqual(bytes);
+    expect(parseSecretKey(`\uFEFF${text.toLowerCase().replace(/-/g, "\u3000")}\n`)).toEqual(bytes);
+  });
+
+  it("前の WebUI が toUpperCase() で読めた文字（ı・ſ・ß・合字）も読む", () => {
+    const hex = (b: Uint8Array | null) => (b ? [...b].map((x) => x.toString(16).padStart(2, "0")).join("") : null);
+    expect(hex(parseSecretKey("r45cy-goqjz-5wkef-kkxb6-t4a\u017fp-u"))).toBe("8f3a2c19d04e7b6510aa55c3e9f0127d");
+    expect(hex(parseSecretKey("\u0131".repeat(5) + "-" + "\u0131".repeat(5) + "-AAAAA-AAAAA-AAAAA-A"))).toBe(
+      "42108421084200000000000000000000",
+    );
+    expect(hex(parseSecretKey("\u00dfAAA-AAAAA-\ufb00AAA-AAAAA-\ufb06AAA-A"))).toBe("9480000000000a5000000000094c0000");
+    // ß は 2 文字（SS）になるので、27 文字になって読まない。
+    expect(parseSecretKey("\u00dfAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A")).toBeNull();
+  });
+
+  it("16 バイトでなければ表記しない", () => {
+    expect(() => formatSecretKey(new Uint8Array(15))).toThrow();
+  });
+
   it("長さ・文字・余りのビットが違えば読まない", () => {
     const text = formatSecretKey(new Uint8Array(16));
     expect(parseSecretKey(text.slice(0, -1))).toBeNull();
