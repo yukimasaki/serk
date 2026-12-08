@@ -84,3 +84,67 @@ fn revision_golden_vector() {
     let back = serk_wasm::decrypt_revision(&key, &env, "vault", "item", 9).unwrap();
     assert_eq!(back.to_vec(), b"snapshot");
 }
+
+#[wasm_bindgen_test]
+fn keyring_derives_golden_auth_key_and_round_trips_items() {
+    let v = &KDF_VECTOR;
+    let p = v.params();
+    let password = Uint8Array::from(v.password.as_bytes());
+    let secret = Uint8Array::from(decode_hex(v.secret_key_hex).as_slice());
+    let salt = Uint8Array::from(p.salt.as_slice());
+    let mut kr = serk_wasm::Keyring::derive(
+        &password,
+        &secret,
+        p.memory_kib,
+        p.iterations,
+        p.parallelism,
+        &salt,
+    )
+    .unwrap();
+    // Auth Key はネイティブと同じ値で、一度だけ取り出せる。
+    assert_eq!(
+        kr.take_auth_key().unwrap().to_vec(),
+        decode_hex(v.auth_key_hex)
+    );
+    assert!(kr.take_auth_key().is_err());
+
+    let wrapped = kr.create_vault_key("vault").unwrap();
+    // ネイティブの Master Key で取り出せる（CLI と互換）。
+    let master = serk_core::MasterKey::from_slice(&decode_hex(v.master_key_hex)).unwrap();
+    let env: Envelope = wrapped.parse().unwrap();
+    assert!(serk_core::unwrap_vault_key(&master, "vault", &env).is_ok());
+
+    let meta = Uint8Array::from(&br#"{"name":"dev","description":""}"#[..]);
+    let meta_env = kr.encrypt_vault_metadata("vault", &meta).unwrap();
+    let back = kr.decrypt_vault_metadata("vault", &meta_env).unwrap();
+    assert_eq!(back.to_vec(), br#"{"name":"dev","description":""}"#);
+
+    let item = br#"{"schema_version":1,"kind":"login","title":"t","tags":["a"],"notes":"","sections":[{"name":"","fields":[{"name":"password","value":"p","type":"hidden","protected":false}]}]}"#;
+    let item_env = kr
+        .encrypt_item("vault", "item", &Uint8Array::from(&item[..]))
+        .unwrap();
+    assert_eq!(
+        kr.decrypt_item("vault", "item", &item_env)
+            .unwrap()
+            .to_vec(),
+        item.to_vec()
+    );
+    assert!(kr.decrypt_item("vault", "other", &item_env).is_err());
+    // 形の違う JSON は暗号化しない。
+    assert!(
+        kr.encrypt_item("vault", "item", &Uint8Array::from(&b"{}"[..]))
+            .is_err()
+    );
+
+    let rev = kr
+        .encrypt_item_revision("vault", "item", 3, &Uint8Array::from(&item[..]))
+        .unwrap();
+    assert!(kr.decrypt_item_revision("vault", "item", 3, &rev).is_ok());
+    assert!(kr.decrypt_item_revision("vault", "item", 4, &rev).is_err());
+
+    // ロックしたら、どの操作もできない。
+    kr.clear();
+    assert!(!kr.is_unlocked());
+    assert!(kr.decrypt_item("vault", "item", &item_env).is_err());
+    assert!(kr.unlock_vault("vault", &wrapped).is_err());
+}
