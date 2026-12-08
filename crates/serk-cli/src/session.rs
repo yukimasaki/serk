@@ -147,11 +147,11 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
                 .agent
                 .as_ref()
                 .and_then(|a| a.sealed_vault_names.clone());
-            Ok(Keys::Agent(keys::AgentKeys::new(
+            Ok(Keys::Agent(Box::new(keys::AgentKeys::new(
                 link_for(ctx, account)?,
                 account.tag.clone(),
                 sealed,
-            )))
+            ))))
         }
     }
 }
@@ -349,7 +349,7 @@ fn finish_login(
         Mode::Keyring
     };
     let mut account = Account {
-        tag: Account::tag_for(&server, &email),
+        tag: Account::tag_for(&server, &email, ctx.home.dir()),
         server,
         email,
         kdf,

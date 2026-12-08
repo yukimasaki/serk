@@ -41,7 +41,7 @@ pub const SEALED_VAULT_NAMES: &str = "vault-names";
 /// 鍵の持ち方。
 pub enum Keys {
     Local(LocalKeys),
-    Agent(AgentKeys),
+    Agent(Box<AgentKeys>),
 }
 
 pub struct LocalKeys {

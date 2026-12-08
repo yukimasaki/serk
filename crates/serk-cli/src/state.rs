@@ -201,20 +201,26 @@ pub struct Account {
     pub kdf: KdfDto,
     pub device_name: String,
     pub mode: Mode,
-    /// サーバとメールアドレスから決めた短い識別子（鍵束やエージェントの鍵の名前に使う）。
+    /// 短い識別子（鍵束やエージェントの鍵の名前に使う。[`Account::tag_for`]）。
     pub tag: String,
     #[serde(default)]
     pub agent: Option<AgentConfig>,
 }
 
 impl Account {
-    pub fn tag_for(server: &str, email: &str) -> String {
+    /// 鍵束の鍵やエージェントの鍵の名前に使う識別子。サーバ・メールアドレスと、状態のフォルダから
+    /// 決める（同じアカウントで別の `SERK_HOME` を使っても、片方の `lock` や `logout` がもう片方の
+    /// 鍵を消さないように）。
+    pub fn tag_for(server: &str, email: &str, home: &Path) -> String {
         use sha2::Digest as _;
+        let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
         let mut h = sha2::Sha256::new();
         h.update(b"serk/v1/account-tag");
         h.update(server.as_bytes());
         h.update([0]);
         h.update(email.as_bytes());
+        h.update([0]);
+        h.update(home.as_os_str().as_encoded_bytes());
         h.finalize()[..6]
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -359,6 +365,14 @@ mod tests {
 
         assert_eq!(home.purge().unwrap(), vec!["cache.json"]);
         assert!(!home.dir().exists());
+    }
+
+    #[test]
+    fn tag_differs_per_home() {
+        let a = Account::tag_for("https://s.example.com", "a@example.com", Path::new("/x/1"));
+        let b = Account::tag_for("https://s.example.com", "a@example.com", Path::new("/x/2"));
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 12);
     }
 
     #[test]

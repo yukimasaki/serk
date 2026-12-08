@@ -40,6 +40,7 @@ pub fn say(text: &str) {
 }
 
 /// 入力を行の文字列にする。末尾の改行は含めない。
+#[cfg(target_os = "linux")]
 fn finish(buf: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, PromptError> {
     let mut out = Zeroizing::new(String::with_capacity(buf.len()));
     out.push_str(std::str::from_utf8(&buf).map_err(|_| PromptError::NotUtf8)?);
