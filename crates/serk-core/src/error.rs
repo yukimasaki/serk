@@ -1,0 +1,36 @@
+use thiserror::Error;
+
+/// `serk-core` のエラー。
+///
+/// 秘密の値（鍵・平文・パスワード）をメッセージに含めない。
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum Error {
+    /// 認証タグの検証に失敗した（鍵・AAD・暗号文のいずれかが一致しない）。
+    #[error("復号に失敗しました（鍵・AAD・暗号文のいずれかが一致しません）")]
+    Decryption,
+    /// 暗号化に失敗した。
+    #[error("暗号化に失敗しました")]
+    Encryption,
+    /// エンベロープの書式が不正。
+    #[error("暗号エンベロープの書式が不正です: {0}")]
+    MalformedEnvelope(&'static str),
+    /// 対応していないエンベロープのバージョンまたはアルゴリズム。
+    ///
+    /// 中身は未対応だった要素の名前（`version` / `algorithm`）だけで、入力値は含めない。
+    #[error("対応していない暗号エンベロープです（未対応の要素: {0}）")]
+    UnsupportedEnvelope(&'static str),
+    /// 鍵や nonce の長さが不正。
+    #[error("{what} の長さが不正です（期待値 {expected} バイト）")]
+    InvalidLength { what: &'static str, expected: usize },
+    /// KDF のパラメータが不正。
+    #[error("鍵導出のパラメータが不正です")]
+    InvalidKdfParams,
+    /// 鍵導出に失敗した。
+    #[error("鍵導出に失敗しました")]
+    KeyDerivation,
+    /// 乱数の取得に失敗した。
+    #[error("乱数の取得に失敗しました")]
+    Random,
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
