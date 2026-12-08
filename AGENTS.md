@@ -24,6 +24,11 @@
 - [ADR 0003](docs/adr/0003-zero-knowledge-crypto-and-key-derivation.md)：クライアント側復号（ゼロ知識 / E2EE）と二要素鍵導出（マスターパスワード + 128bit Secret Key）
 - [ADR 0004](docs/adr/0004-windows-hello-wsl-ipc-and-approval.md)：Windows 常駐エージェント + WSL2 interop ブリッジによる IPC と Vault 単位の段階承認
 - [ADR 0005](docs/adr/0005-cli-design-and-template-engine.md)：`op` 型汎用読み書き＋テンプレート配布エンジンの責務分離
+- [ADR 0006](docs/adr/0006-aead-cipher-xchacha20-poly1305.md)：AEAD 暗号プリミティブ（XChaCha20-Poly1305）と暗号エンベロープ・AAD
+- [ADR 0007](docs/adr/0007-server-auth-derived-auth-key.md)：サーバ認証方式（HKDF 派生 Auth Key 方式）
+- [ADR 0008](docs/adr/0008-item-history-and-soft-delete.md)：アイテム履歴（暗号化スナップショット）とソフトデリート
+- [ADR 0009](docs/adr/0009-delta-sync-and-encrypted-local-cache.md)：差分同期プロトコル（revision / ETag）と暗号化ローカルキャッシュ
+- [ADR 0010](docs/adr/0010-template-manifest-toml-format.md)：テンプレート（マニフェスト）定義の TOML 書式（`serk.toml`）
 
 ## セキュリティ・暗号実装の原則
 

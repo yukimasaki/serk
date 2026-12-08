@@ -9,3 +9,8 @@
 | [0003](0003-zero-knowledge-crypto-and-key-derivation.md) | ゼロ知識暗号化モデルと二要素鍵導出（マスターパスワード + Secret Key） | 決定 | 2026-12-08 |
 | [0004](0004-windows-hello-wsl-ipc-and-approval.md) | Windows Hello × WSL2 IPC 連携と段階承認ポリシー | 決定 | 2026-12-08 |
 | [0005](0005-cli-design-and-template-engine.md) | CLI 体験とテンプレート配布エンジンの責務分離 | 決定 | 2026-12-08 |
+| [0006](0006-aead-cipher-xchacha20-poly1305.md) | AEAD 暗号プリミティブ（XChaCha20-Poly1305）と暗号エンベロープ | 決定 | 2026-12-08 |
+| [0007](0007-server-auth-derived-auth-key.md) | サーバ認証方式（派生 Auth Key 方式） | 決定 | 2026-12-08 |
+| [0008](0008-item-history-and-soft-delete.md) | アイテム履歴（暗号化スナップショット）とソフトデリート | 決定 | 2026-12-08 |
+| [0009](0009-delta-sync-and-encrypted-local-cache.md) | 差分同期プロトコルと暗号化ローカルキャッシュ | 決定 | 2026-12-08 |
+| [0010](0010-template-manifest-toml-format.md) | テンプレート（マニフェスト）定義の TOML 書式（`serk.toml`） | 決定 | 2026-12-08 |
