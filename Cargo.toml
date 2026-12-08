@@ -6,6 +6,7 @@ members = [
     "crates/serk-server",
     "crates/serk-cli",
     "crates/serk-win-agent",
+    "crates/serk-win-probe",
 ]
 
 [workspace.package]
