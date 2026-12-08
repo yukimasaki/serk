@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
+import { KeyringClient, inProcessTransport } from "../wasm/remoteKeyring";
 import { ConflictError, UserError, VaultSession, newSecretKey, registerAccount } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
 
@@ -271,14 +272,19 @@ describe("VaultSession", () => {
     const a = await session.createVault("a");
     const b = await session.createVault("b");
     const itemId = await session.createItem(a, payload("secret item"));
+    const touched = await session.createItem(a, payload("touched item"));
     // 別の端末が a の Vault Key を差し替えた（この端末の Master Key では開けない値にする）。
     const vault = server.vaults.get(a)!;
     vault.wrapped_key = server.vaults.get(b)!.wrapped_key;
     vault.sync_cursor = ++server.seq;
+    // 同じ同期で、暗号文はそのままで版だけ進んだアイテムも届く。
+    server.bumpItem(a, touched);
     await session.sync();
-    const item = session.item(a, itemId);
-    expect(item?.payload ?? null).toBeNull();
-    expect(item?.index ?? "").toBe("");
+    for (const id of [itemId, touched]) {
+      const item = session.item(a, id);
+      expect(item?.payload ?? null).toBeNull();
+      expect(item?.index ?? "").toBe("");
+    }
     expect(session.getSnapshot().vaults.find((v) => v.id === a)?.meta ?? null).toBeNull();
   });
 
@@ -396,5 +402,66 @@ describe("VaultSession", () => {
     expect(session.getSnapshot().vaults).toEqual([]);
     expect(session.getSnapshot().items).toEqual([]);
     expect(session.getSnapshot().syncFailed).toBe(true);
+  });
+  it("Worker での復号を待つあいだにロックしたら、復号の結果を当てない", async () => {
+    const { secretKey } = await signUp();
+    // 復号の応答を止められる Worker のかわり（Worker は復号を終えているが、応答が届かない）。
+    const inner = inProcessTransport();
+    let gate: Promise<void> | null = null;
+    const held = new Set<number>();
+    let decryptRequested = () => undefined as void;
+    const requested = new Promise<void>((r) => (decryptRequested = r));
+    const client = new KeyringClient({
+      post: (req, transfer) => {
+        if (req.op === "decrypt_items" && gate) {
+          held.add(req.id);
+          decryptRequested();
+        }
+        inner.post(req, transfer);
+      },
+      onResponse: (h) =>
+        inner.onResponse((res) => {
+          if (held.has(res.id) && gate) void gate.then(() => h(res));
+          else h(res);
+        }),
+      onFailure: () => undefined,
+    });
+    const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, "WebUI", client);
+    const vaultId = await session.createVault("v");
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    await other.sync();
+    await other.createItem(vaultId, payload("ほかの端末"));
+
+    let release = () => undefined as void;
+    gate = new Promise<void>((r) => (release = r));
+    const syncing = session.sync();
+    await requested;
+    session.lock();
+    release();
+    await syncing;
+    expect(session.getSnapshot()).toMatchObject({ locked: true, vaults: [], items: [] });
+
+    gate = null;
+    await session.unlock(PASSWORD, secretKey);
+    expect(session.getSnapshot().items.map((i) => i.payload?.title)).toEqual(["ほかの端末"]);
+  });
+  it("ほかの端末で Vault が削除されたら、Worker の鍵束からも Vault Key を捨てる", async () => {
+    const { secretKey } = await signUp();
+    const inner = inProcessTransport();
+    const ops: string[] = [];
+    const client = new KeyringClient({
+      post: (req, transfer) => {
+        ops.push(`${req.op}:${String(req.args[0])}`);
+        inner.post(req, transfer);
+      },
+      onResponse: (h) => inner.onResponse(h),
+      onFailure: () => undefined,
+    });
+    const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, "WebUI", client);
+    const vaultId = await session.createVault("v");
+    server.removeVault(vaultId);
+    await session.sync();
+    expect(session.getSnapshot().vaults).toEqual([]);
+    expect(ops).toContain(`forget_vault:${vaultId}`);
   });
 });
