@@ -14,3 +14,4 @@
 | [0008](0008-item-history-and-soft-delete.md) | アイテム履歴（暗号化スナップショット）とソフトデリート | 決定 | 2026-12-08 |
 | [0009](0009-delta-sync-and-encrypted-local-cache.md) | 差分同期プロトコルと暗号化ローカルキャッシュ | 決定 | 2026-12-08 |
 | [0010](0010-template-manifest-toml-format.md) | テンプレート（マニフェスト）定義の TOML 書式（`serk.toml`） | 決定 | 2026-12-08 |
+| [0012](0012-kdf-cost-upgrade-on-login.md) | 既存のアカウントの KDF のコストを、ログインのときに上げる（2 段の鍵導出） | 提案 | 2026-12-09 |
