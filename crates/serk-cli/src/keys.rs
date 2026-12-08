@@ -1,0 +1,345 @@
+//! 暗号化と復号を、解錠の方式ごとに切り替える。
+//!
+//! - [`Keys::Local`]（Linux ネイティブ）：カーネルの鍵束から読んだ Master Key で Vault Key を
+//!   取り出し、このプロセスの中で暗号化・復号する
+//! - [`Keys::Agent`]（WSL2）：Vault Key は Windows のエージェントに預けてあり、このプロセスは
+//!   鍵を持たない。1 つずつのエンベロープの暗号化・復号をエージェントに頼む（承認はエージェントが出す）
+//!
+//! エージェントの方式では、Vault の名前（`vault-meta`）をエージェントで復号できない（受け付ける
+//! 種別がアイテムと履歴だけのため）。そこで、解錠のときに Master Key で名前を復号し、その一覧を
+//! エージェントの端末鍵（[`device_key_id`]）で暗号化して `account.json` に置く。Secret Key も
+//! 同じ端末鍵で暗号化して置く（新しい Vault の鍵を預けるときに、マスターパスワードだけで済むように）。
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::Context as _;
+use serk_core::{Envelope, ItemPayload, MasterKey, SymmetricKey};
+use zeroize::Zeroizing;
+
+use crate::agent::{Kind, Link};
+use crate::state::CachedVault;
+
+/// エージェントの端末鍵の `key_id`。
+pub fn device_key_id(tag: &str) -> String {
+    format!("{tag}:local")
+}
+
+/// エージェントの端末鍵を結び付ける `vault_id`（サーバの Vault の ID には `:` が使えないので重ならない）。
+pub fn device_vault_id(tag: &str) -> String {
+    format!("serk:{tag}")
+}
+
+/// エージェントに預ける Vault Key の `key_id`。
+pub fn vault_key_id(tag: &str, vault_id: &str) -> String {
+    format!("{tag}:{vault_id}")
+}
+
+/// 端末鍵で暗号化するものの `item_id`。
+pub const SEALED_SECRET_KEY: &str = "secret-key";
+pub const SEALED_VAULT_NAMES: &str = "vault-names";
+
+/// 鍵の持ち方。
+pub enum Keys {
+    Local(LocalKeys),
+    Agent(AgentKeys),
+}
+
+pub struct LocalKeys {
+    master: MasterKey,
+    vault_keys: HashMap<String, SymmetricKey>,
+}
+
+impl LocalKeys {
+    pub fn new(master: MasterKey) -> Self {
+        Self {
+            master,
+            vault_keys: HashMap::new(),
+        }
+    }
+
+    fn vault_key(&mut self, vault: &CachedVault) -> anyhow::Result<&SymmetricKey> {
+        if !self.vault_keys.contains_key(&vault.id) {
+            let key = unwrap_vault_key(&self.master, vault)?;
+            self.vault_keys.insert(vault.id.clone(), key);
+        }
+        self.vault_keys
+            .get(&vault.id)
+            .context("Vault Key を取り出せません")
+    }
+}
+
+/// Master Key で Vault Key を取り出す。
+pub fn unwrap_vault_key(master: &MasterKey, vault: &CachedVault) -> anyhow::Result<SymmetricKey> {
+    let wrapped: Envelope = vault
+        .wrapped_key
+        .parse()
+        .context("Vault のラップ済みの鍵の形式が不正です")?;
+    serk_core::unwrap_vault_key(master, &vault.id, &wrapped).map_err(|_| {
+        anyhow::anyhow!(
+            "Vault {} の鍵を取り出せません（マスターパスワードか Secret Key が違うか、データが壊れています）",
+            vault.id
+        )
+    })
+}
+
+/// Vault の名前を Vault Key で復号する。
+pub fn decrypt_vault_name(key: &SymmetricKey, vault: &CachedVault) -> anyhow::Result<String> {
+    let env: Envelope = vault
+        .encrypted_metadata
+        .parse()
+        .context("Vault のメタデータの形式が不正です")?;
+    let meta = serk_core::decrypt_vault_metadata(key, &vault.id, &env)
+        .map_err(|_| anyhow::anyhow!("Vault {} の名前を復号できません", vault.id))?;
+    Ok(meta.name.clone())
+}
+
+pub struct AgentKeys {
+    pub link: Link,
+    tag: String,
+    sealed_names: Option<String>,
+    names: Option<BTreeMap<String, String>>,
+}
+
+impl AgentKeys {
+    pub fn new(link: Link, tag: String, sealed_names: Option<String>) -> Self {
+        Self {
+            link,
+            tag,
+            sealed_names,
+            names: None,
+        }
+    }
+
+    fn names(&mut self) -> anyhow::Result<&BTreeMap<String, String>> {
+        if self.names.is_none() {
+            let names = match &self.sealed_names {
+                Some(sealed) => {
+                    let pt = self.link.decrypt(
+                        &device_key_id(&self.tag),
+                        SEALED_VAULT_NAMES,
+                        Kind::Item,
+                        sealed,
+                    )?;
+                    serde_json::from_slice(pt.as_bytes())
+                        .map_err(|_| anyhow::anyhow!("Vault の名前の一覧の形式が不正です"))?
+                }
+                None => BTreeMap::new(),
+            };
+            self.names = Some(names);
+        }
+        self.names
+            .as_ref()
+            .context("Vault の名前の一覧を読めません")
+    }
+}
+
+/// 端末鍵で暗号化する（エージェントの方式）。
+pub fn seal(link: &mut Link, tag: &str, item_id: &str, plaintext: &[u8]) -> anyhow::Result<String> {
+    Ok(link.encrypt(&device_key_id(tag), item_id, Kind::Item, plaintext)?)
+}
+
+/// 端末鍵で復号する（エージェントの方式）。
+pub fn unseal(
+    link: &mut Link,
+    tag: &str,
+    item_id: &str,
+    envelope: &str,
+) -> anyhow::Result<serk_core::Plaintext> {
+    Ok(link.decrypt(&device_key_id(tag), item_id, Kind::Item, envelope)?)
+}
+
+fn parse_env(s: &str) -> anyhow::Result<Envelope> {
+    s.parse().context("暗号文の形式が不正です")
+}
+
+fn parse_payload(plaintext: &serk_core::Plaintext) -> anyhow::Result<ItemPayload> {
+    let payload: ItemPayload = serde_json::from_slice(plaintext.as_bytes())
+        .map_err(|_| anyhow::anyhow!("アイテムの形式が不正です"))?;
+    anyhow::ensure!(
+        payload.schema_version >= 1 && payload.schema_version <= serk_core::ITEM_SCHEMA_VERSION,
+        "対応していないアイテムのスキーマバージョンです（{}）",
+        payload.schema_version
+    );
+    Ok(payload)
+}
+
+fn payload_json(payload: &ItemPayload) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    serk_core::json::to_vec_zeroizing(payload)
+        .map_err(|_| anyhow::anyhow!("アイテムを書き出せません"))
+}
+
+impl Keys {
+    /// Vault の名前。分からなければ `None`（エージェントの方式で、まだ名前を控えていない）。
+    pub fn vault_name(&mut self, vault: &CachedVault) -> anyhow::Result<Option<String>> {
+        match self {
+            Keys::Local(k) => {
+                let key = k.vault_key(vault)?.clone();
+                decrypt_vault_name(&key, vault).map(Some)
+            }
+            Keys::Agent(a) => Ok(a.names()?.get(&vault.id).cloned()),
+        }
+    }
+
+    pub fn decrypt_item(
+        &mut self,
+        vault: &CachedVault,
+        item_id: &str,
+        envelope: &str,
+    ) -> anyhow::Result<ItemPayload> {
+        match self {
+            Keys::Local(k) => {
+                let key = k.vault_key(vault)?;
+                serk_core::decrypt_item(key, &vault.id, item_id, &parse_env(envelope)?)
+                    .map_err(|_| anyhow::anyhow!("アイテム {item_id} を復号できません"))
+            }
+            Keys::Agent(a) => {
+                let pt = a.link.decrypt(
+                    &vault_key_id(&a.tag, &vault.id),
+                    item_id,
+                    Kind::Item,
+                    envelope,
+                )?;
+                parse_payload(&pt)
+            }
+        }
+    }
+
+    pub fn encrypt_item(
+        &mut self,
+        vault: &CachedVault,
+        item_id: &str,
+        payload: &ItemPayload,
+    ) -> anyhow::Result<String> {
+        match self {
+            Keys::Local(k) => {
+                let key = k.vault_key(vault)?;
+                Ok(serk_core::encrypt_item(key, &vault.id, item_id, payload)
+                    .map_err(|e| anyhow::anyhow!("アイテムを暗号化できません: {e}"))?
+                    .to_string())
+            }
+            Keys::Agent(a) => Ok(a.link.encrypt(
+                &vault_key_id(&a.tag, &vault.id),
+                item_id,
+                Kind::Item,
+                &payload_json(payload)?,
+            )?),
+        }
+    }
+
+    pub fn encrypt_revision(
+        &mut self,
+        vault: &CachedVault,
+        item_id: &str,
+        revision: u64,
+        payload: &ItemPayload,
+    ) -> anyhow::Result<String> {
+        match self {
+            Keys::Local(k) => {
+                let key = k.vault_key(vault)?;
+                Ok(
+                    serk_core::encrypt_item_revision(key, &vault.id, item_id, revision, payload)
+                        .map_err(|e| anyhow::anyhow!("履歴を暗号化できません: {e}"))?
+                        .to_string(),
+                )
+            }
+            Keys::Agent(a) => Ok(a.link.encrypt(
+                &vault_key_id(&a.tag, &vault.id),
+                item_id,
+                Kind::History(revision),
+                &payload_json(payload)?,
+            )?),
+        }
+    }
+
+    pub fn decrypt_revision(
+        &mut self,
+        vault: &CachedVault,
+        item_id: &str,
+        revision: u64,
+        envelope: &str,
+    ) -> anyhow::Result<ItemPayload> {
+        match self {
+            Keys::Local(k) => {
+                let key = k.vault_key(vault)?;
+                serk_core::decrypt_item_revision(
+                    key,
+                    &vault.id,
+                    item_id,
+                    revision,
+                    &parse_env(envelope)?,
+                )
+                .map_err(|_| anyhow::anyhow!("履歴（版 {revision}）を復号できません"))
+            }
+            Keys::Agent(a) => {
+                let pt = a.link.decrypt(
+                    &vault_key_id(&a.tag, &vault.id),
+                    item_id,
+                    Kind::History(revision),
+                    envelope,
+                )?;
+                parse_payload(&pt)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vault(master: &MasterKey, id: &str, name: &str) -> (CachedVault, SymmetricKey) {
+        let vk = serk_core::generate_vault_key().unwrap();
+        let wrapped = serk_core::wrap_vault_key(master, id, &vk).unwrap();
+        let meta = serk_core::encrypt_vault_metadata(
+            &vk,
+            id,
+            &serk_core::VaultMetadata {
+                name: name.into(),
+                description: String::new(),
+            },
+        )
+        .unwrap();
+        (
+            CachedVault {
+                id: id.into(),
+                encrypted_metadata: meta.to_string(),
+                wrapped_key: wrapped.to_string(),
+                generation: 1,
+                version: 1,
+                sync_cursor: 1,
+            },
+            vk,
+        )
+    }
+
+    #[test]
+    fn local_keys_round_trip_items_and_revisions() {
+        let master = MasterKey::from_bytes([5u8; 32]);
+        let (v, _) = vault(&master, "v1", "dev");
+        let mut keys = Keys::Local(LocalKeys::new(master.clone()));
+        assert_eq!(keys.vault_name(&v).unwrap().as_deref(), Some("dev"));
+
+        let mut payload = ItemPayload::new("secret_bundle", "api");
+        payload.sections.push(serk_core::Section {
+            name: String::new(),
+            fields: vec![serk_core::Field {
+                name: "token".into(),
+                value: "s3cret".into(),
+                field_type: serk_core::FieldType::Hidden,
+                protected: false,
+            }],
+        });
+        let env = keys.encrypt_item(&v, "i1", &payload).unwrap();
+        assert_eq!(keys.decrypt_item(&v, "i1", &env).unwrap(), payload);
+        assert!(keys.decrypt_item(&v, "i2", &env).is_err());
+
+        let rev = keys.encrypt_revision(&v, "i1", 4, &payload).unwrap();
+        assert_eq!(keys.decrypt_revision(&v, "i1", 4, &rev).unwrap(), payload);
+        assert!(keys.decrypt_revision(&v, "i1", 5, &rev).is_err());
+        assert!(keys.decrypt_item(&v, "i1", &rev).is_err());
+
+        // 別の Master Key では Vault Key を取り出せない。
+        let mut other = Keys::Local(LocalKeys::new(MasterKey::from_bytes([6u8; 32])));
+        assert!(other.decrypt_item(&v, "i1", &env).is_err());
+    }
+}
