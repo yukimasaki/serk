@@ -200,6 +200,10 @@ mod tests {
             assert!(get(&n).unwrap_or(None).is_none(), "{secs}");
         }
         assert!(check_timeout(Some(u64::from(u32::MAX))).is_ok());
+        // 鍵束に置く前に断る（置いてから失敗させない）。
+        for secs in [0, u64::from(u32::MAX) + 1, u64::MAX] {
+            assert!(check_timeout(Some(secs)).is_err(), "{secs}");
+        }
     }
 
     #[test]
