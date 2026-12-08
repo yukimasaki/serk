@@ -19,6 +19,19 @@ use crate::state::{CachedItem, CachedVault, KdfDto, Session};
 /// 応答の本文の上限（暗号文の上限 1.5 MiB を何件も含む同期のページのため、大きめに取る）。
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// クエリ文字列の値をパーセントエンコードする（英数字と `-._~` 以外）。
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// API の失敗。
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -47,6 +60,10 @@ pub enum ApiError {
         known: i64,
         received: i64,
     },
+    #[error(
+        "サーバが全件の取り直しを {0} 回続けて断ったので、同期を止めました。しばらくしてから `serk sync` をやり直してください"
+    )]
+    ResyncLimit(usize),
 }
 
 /// セッションの保存先。トークンの更新を、同じ状態のフォルダを使うプロセスのあいだで直列にする。
@@ -144,6 +161,9 @@ pub struct DeletedDto {
 pub struct SyncPage {
     pub cursor: i64,
     pub has_more: bool,
+    /// 全件の取り直しの続きのトークン。続きのページで `cursor` とともに送る。
+    #[serde(default)]
+    pub continuation: Option<String>,
     #[serde(default)]
     pub vaults: Vec<VaultDto>,
     #[serde(default)]
@@ -487,8 +507,14 @@ impl<'a> Authed<'a> {
         Ok(())
     }
 
-    pub fn sync(&mut self, since: i64) -> ApiResult<SyncPage> {
-        let (_, body, _) = self.send(Method::Get, &format!("/sync?since={since}"), None, None)?;
+    /// 差分同期の 1 ページを取る。`continuation` は、全件の取り直しの続きのとき、前のページの
+    /// 応答のトークンを渡す。
+    pub fn sync(&mut self, since: i64, continuation: Option<&str>) -> ApiResult<SyncPage> {
+        let path = match continuation {
+            Some(token) => format!("/sync?since={since}&continuation={}", encode(token)),
+            None => format!("/sync?since={since}"),
+        };
+        let (_, body, _) = self.send(Method::Get, &path, None, None)?;
         Self::json(&body, "sync")
     }
 

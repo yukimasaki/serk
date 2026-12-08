@@ -1,8 +1,13 @@
 //! 差分同期（ADR 0009）。
 //!
 //! `GET /sync?since=<cursor>` を `has_more` が `false` になるまで呼び、各ページで
-//! `deleted` → `vaults` → `items` の順に当てる。サーバが 410（`cursor_ahead`、キャッシュの
-//! カーソルがサーバより先）を返したら、キャッシュを空にして全件を取り直す。
+//! `deleted` → `vaults` → `items` の順に当てる。応答に継続トークン（`continuation`）があれば、
+//! 続きのページで `since` とともに送る（全件の取り直しの続き）。
+//!
+//! サーバが 410（`cursor_ahead`：キャッシュのカーソルがサーバより先、`cursor_expired`：
+//! カーソルより後の削除記録を消した）を返したら、キャッシュを空にして全件を取り直す。全件の
+//! 取り直しの途中で削除記録の掃除が走ると、続きのページも 410 になるので、取り直しを最初から
+//! やり直す。410 が続く異常なときは、[`MAX_FULL_RESYNCS`] 回で止めてエラーにする。
 //!
 //! キャッシュの保存は、最後のページまで取り終えてから 1 回だけ行う。途中で失敗したら、
 //! 前回の同期の状態のまま残る。
@@ -15,6 +20,9 @@
 
 use crate::api::{ApiError, Authed, SyncPage};
 use crate::state::{Cache, CachedVault, KnownRevisions};
+
+/// 1 回の同期で、410 を受けて全件の取り直しを始める回数の上限。
+pub const MAX_FULL_RESYNCS: usize = 3;
 
 /// 同期の結果。
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -73,12 +81,19 @@ pub fn sync(
     let mut outcome = SyncOutcome::default();
     let mut work = cache.clone();
     let mut work_known = known.clone();
+    let mut continuation: Option<String> = None;
+    let mut resyncs = 0;
     loop {
-        let page = match api.sync(work.cursor) {
-            Err(ApiError::Status { status: 410, .. }) if !outcome.full_resync => {
+        let mut page = match api.sync(work.cursor, continuation.as_deref()) {
+            Err(ApiError::Status { status: 410, .. }) => {
+                if resyncs >= MAX_FULL_RESYNCS {
+                    return Err(ApiError::ResyncLimit(resyncs));
+                }
+                resyncs += 1;
                 // キャッシュは空にするが、確認済みの版番号は比較の基準として引き継ぐ。
                 // サーバの DB を古いバックアップに戻した場合も、巻き戻しを検知するため。
                 work = Cache::default();
+                continuation = None;
                 outcome = SyncOutcome {
                     full_resync: true,
                     ..SyncOutcome::default()
@@ -87,6 +102,7 @@ pub fn sync(
             }
             other => other?,
         };
+        continuation = page.continuation.take();
         let more = page.has_more;
         apply_page(&mut work, &mut work_known, page, &mut outcome)?;
         outcome.pages += 1;
@@ -240,6 +256,7 @@ mod tests {
         SyncPage {
             cursor,
             has_more: false,
+            continuation: None,
             vaults: vec![],
             items: vec![],
             deleted: vec![],
@@ -291,5 +308,183 @@ mod tests {
         assert_eq!((a.version, a.deleted_at), (3, Some(10)));
         assert_eq!(cache.items_in("v", false).count(), 0);
         assert_eq!(cache.items_in("v", true).count(), 1);
+    }
+
+    /// 台本どおりに `GET /api/v1/sync` へ答えるサーバ。受けた問い合わせ（クエリ文字列）を残す。
+    /// 台本が尽きたら 500 を返す。
+    struct StubSync {
+        url: String,
+        queries: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl StubSync {
+        fn start(script: Vec<(u16, serde_json::Value)>) -> Self {
+            use axum::extract::RawQuery;
+            use axum::http::StatusCode;
+            use std::sync::{Arc, Mutex};
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let queries = Arc::new(Mutex::new(Vec::new()));
+            let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
+            let seen = queries.clone();
+            let url = rt.block_on(async move {
+                let app = axum::Router::new().route(
+                    "/api/v1/sync",
+                    axum::routing::get(move |RawQuery(q): RawQuery| {
+                        let seen = seen.clone();
+                        let script = script.clone();
+                        async move {
+                            seen.lock().unwrap().push(q.unwrap_or_default());
+                            let (status, body) = script.lock().unwrap().pop_front().unwrap_or((
+                                500,
+                                serde_json::json!({ "error": "script_exhausted" }),
+                            ));
+                            (StatusCode::from_u16(status).unwrap(), axum::Json(body))
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                format!("http://{addr}")
+            });
+            Self {
+                url,
+                queries,
+                _rt: rt,
+            }
+        }
+
+        fn queries(&self) -> Vec<String> {
+            self.queries.lock().unwrap().clone()
+        }
+    }
+
+    fn session() -> crate::state::Session {
+        crate::state::Session {
+            session_id: "s".into(),
+            access_token: zeroize::Zeroizing::new("access".into()),
+            access_expires_at: i64::MAX,
+            refresh_token: zeroize::Zeroizing::new("refresh".into()),
+            refresh_expires_at: i64::MAX,
+        }
+    }
+
+    fn gone() -> (u16, serde_json::Value) {
+        (410, serde_json::json!({ "error": "cursor_expired" }))
+    }
+
+    fn ok_page(
+        cursor: i64,
+        has_more: bool,
+        continuation: Option<&str>,
+        items: &[(&str, i64)],
+    ) -> (u16, serde_json::Value) {
+        let vaults: Vec<serde_json::Value> = if items.is_empty() {
+            vec![]
+        } else {
+            vec![serde_json::json!({
+                "id": "v", "encrypted_metadata": "m", "wrapped_key": "w",
+                "generation": 1, "version": 1, "sync_cursor": 1,
+            })]
+        };
+        let items: Vec<serde_json::Value> = items
+            .iter()
+            .map(|(id, v)| {
+                serde_json::json!({
+                    "id": id, "vault_id": "v", "encrypted_payload": "p", "version": v, "revision": 1,
+                    "created_at": 0, "updated_at": 0, "deleted_at": null,
+                })
+            })
+            .collect();
+        (
+            200,
+            serde_json::json!({
+                "cursor": cursor, "has_more": has_more, "continuation": continuation,
+                "vaults": vaults, "items": items, "deleted": [],
+            }),
+        )
+    }
+
+    /// 全件の取り直しの続きのページで 410 が来ても（掃除が走った）、取り直しを最初からやり直して
+    /// 1 回の同期で終わる（#35）。続きのページでは継続トークンを送る（#50）。
+    #[test]
+    fn second_410_during_full_resync_restarts_and_completes() {
+        let stub = StubSync::start(vec![
+            gone(),
+            ok_page(2, true, Some("tok-1"), &[("a", 2)]),
+            gone(),
+            ok_page(2, true, Some("tok-2"), &[("a", 2)]),
+            ok_page(4, false, None, &[("b", 4)]),
+        ]);
+        let client = crate::api::Client::new(&stub.url);
+        let mut api = Authed::new(&client, session());
+        let mut cache = Cache::default();
+        let mut p = page(5);
+        p.vaults.push(vault("v", 1));
+        p.items.push(item("v", "gone", 3));
+        apply_page(
+            &mut cache,
+            &mut KnownRevisions::default(),
+            p,
+            &mut SyncOutcome::default(),
+        )
+        .unwrap();
+
+        let out = sync(&mut api, &mut cache, &mut KnownRevisions::default()).unwrap();
+        assert!(out.full_resync);
+        assert_eq!(out.pages, 2);
+        assert_eq!(cache.cursor, 4);
+        assert!(cache.item("v", "gone").is_none());
+        assert!(cache.item("v", "a").is_some());
+        assert!(cache.item("v", "b").is_some());
+        assert_eq!(
+            stub.queries(),
+            vec![
+                "since=5",
+                "since=0",
+                "since=2&continuation=tok-1",
+                "since=0",
+                "since=2&continuation=tok-2",
+            ]
+        );
+    }
+
+    /// 410 が続く異常なときは、全件の取り直しを上限の回数で止め、キャッシュを変えずにエラーにする。
+    #[test]
+    fn repeated_410_stops_at_the_limit() {
+        let stub = StubSync::start(
+            std::iter::repeat_with(gone)
+                .take(MAX_FULL_RESYNCS + 5)
+                .collect(),
+        );
+        let client = crate::api::Client::new(&stub.url);
+        let mut api = Authed::new(&client, session());
+        let mut cache = Cache::default();
+        let mut p = page(5);
+        p.vaults.push(vault("v", 1));
+        p.items.push(item("v", "kept", 3));
+        apply_page(
+            &mut cache,
+            &mut KnownRevisions::default(),
+            p,
+            &mut SyncOutcome::default(),
+        )
+        .unwrap();
+
+        let err = sync(&mut api, &mut cache, &mut KnownRevisions::default()).unwrap_err();
+        assert!(
+            matches!(err, ApiError::ResyncLimit(n) if n == MAX_FULL_RESYNCS),
+            "{err}"
+        );
+        assert!(err.to_string().contains("serk sync"), "{err}");
+        assert_eq!(stub.queries().len(), MAX_FULL_RESYNCS + 1);
+        assert_eq!(cache.cursor, 5);
+        assert!(cache.item("v", "kept").is_some());
     }
 }
