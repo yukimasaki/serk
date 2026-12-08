@@ -1,6 +1,13 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { matches } from "../vault/search";
-import { ConflictError, UserError, type ItemEntry, type Snapshot, type VaultSession } from "../vault/session";
+import {
+  ConflictError,
+  UserError,
+  type ItemEntry,
+  type Snapshot,
+  type VaultDeletionTarget,
+  type VaultSession,
+} from "../vault/session";
 import { emptyPayload, kindLabel, type ItemPayload } from "../vault/types";
 import { HistoryPanel } from "./HistoryPanel";
 import { ItemDetail } from "./ItemDetail";
@@ -187,12 +194,27 @@ export function VaultScreen({
           <VaultHeader
             key={vault.id}
             vault={vault}
-            itemCount={snapshot.items.filter((i) => i.vaultId === vault.id).length}
-            onRename={(name, baseVersion) =>
-              run(() => session.renameVault(vault.id, name, baseVersion), "Vault の名前を変更しました。")
-            }
-            onDelete={async () => {
-              const ok = await run(() => session.deleteVault(vault.id), "Vault を削除しました。");
+            onRename={async (name, baseVersion) => {
+              let conflict = false;
+              const ok = await run(async () => {
+                try {
+                  await session.renameVault(vault.id, name, baseVersion);
+                } catch (err) {
+                  conflict = err instanceof ConflictError;
+                  throw err;
+                }
+              }, "Vault の名前を変更しました。");
+              return ok ? "ok" : conflict ? "conflict" : "error";
+            }}
+            onPrepareDelete={async () => {
+              let target: VaultDeletionTarget | null = null;
+              await run(async () => {
+                target = await session.vaultDeletionTarget(vault.id);
+              });
+              return target;
+            }}
+            onDelete={async (target) => {
+              const ok = await run(() => session.deleteVault(target), "Vault を削除しました。");
               if (ok) {
                 setSelected(null);
                 setPanel((p) => ("vaultId" in p && p.vaultId === vault.id ? { kind: "none" } : p));

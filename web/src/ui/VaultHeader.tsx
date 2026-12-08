@@ -1,17 +1,21 @@
 import { useState, type FormEvent } from "react";
-import type { VaultEntry } from "../vault/session";
+import type { VaultDeletionTarget, VaultEntry } from "../vault/session";
+
+/** 名前の変更の結果。`conflict` はほかの端末で変更されていた（最新の名前は取り直してある）。 */
+export type RenameResult = "ok" | "conflict" | "error";
 
 /** 選んでいる Vault の名前と、名前の変更・削除。 */
 export function VaultHeader({
   vault,
-  itemCount,
   onRename,
+  onPrepareDelete,
   onDelete,
 }: {
   vault: VaultEntry;
-  itemCount: number;
-  onRename: (name: string, baseVersion: number) => Promise<boolean>;
-  onDelete: () => Promise<void>;
+  onRename: (name: string, baseVersion: number) => Promise<RenameResult>;
+  /** 削除の確認に出す件数と照合する版を取る（同期が追いつくのを待つ）。取れなければ `null`。 */
+  onPrepareDelete: () => Promise<VaultDeletionTarget | null>;
+  onDelete: (target: VaultDeletionTarget) => Promise<void>;
 }) {
   const [editing, setEditing] = useState<{ name: string; baseVersion: number } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -21,10 +25,10 @@ export function VaultHeader({
     const submit = async (e: FormEvent) => {
       e.preventDefault();
       setBusy(true);
-      const ok = await onRename(editing.name.trim(), editing.baseVersion);
+      const result = await onRename(editing.name.trim(), editing.baseVersion);
       setBusy(false);
-      // 競合したとき（ほかの端末で変更された）も閉じて、最新の名前を見せる。
-      if (ok || vault.server.version !== editing.baseVersion) setEditing(null);
+      // 競合したとき（ほかの端末で変更された）も再送させずに閉じ、最新の名前を見せる。
+      if (result !== "error") setEditing(null);
     };
     return (
       <form className="vault-header" onSubmit={submit}>
@@ -46,15 +50,21 @@ export function VaultHeader({
   }
 
   const remove = async () => {
-    const label = name ?? "（復号できません）";
-    const message =
-      itemCount > 0
-        ? `Vault「${label}」を削除しますか？アイテム ${itemCount} 件と履歴も削除され、元に戻せません。`
-        : `Vault「${label}」を削除しますか？元に戻せません。`;
-    if (!window.confirm(message)) return;
     setBusy(true);
-    await onDelete();
-    setBusy(false);
+    try {
+      // 同期が追いついたあとの件数で確認する（まだ取り込んでいないアイテムを数え漏らさない）。
+      const target = await onPrepareDelete();
+      if (!target) return;
+      const label = name ?? "（復号できません）";
+      const message =
+        target.itemCount > 0
+          ? `Vault「${label}」を削除しますか？アイテム ${target.itemCount} 件と履歴も削除され、元に戻せません。`
+          : `Vault「${label}」を削除しますか？元に戻せません。`;
+      if (!window.confirm(message)) return;
+      await onDelete(target);
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (

@@ -41,6 +41,16 @@ export type RevisionEntry = {
   payload: ItemPayload | null;
 };
 
+/** Vault の削除で、利用者に確認する件数と、サーバで照合する版。 */
+export type VaultDeletionTarget = {
+  vaultId: string;
+  /** 中のアイテムの件数（ゴミ箱の分も含む）。 */
+  itemCount: number;
+  version: number;
+  syncCursor: number;
+  generation: number;
+};
+
 export type Snapshot = {
   locked: boolean;
   /** 直近の同期に失敗した（変更そのものは保存済み）。次の同期に成功すれば `false` に戻る。 */
@@ -663,17 +673,46 @@ export class VaultSession {
   }
 
   /**
-   * Vault を中のアイテムと履歴ごと消す。
+   * Vault の削除を確認する前に呼び、確認に出す件数と、削除で照合する版を返す。
    *
-   * サーバは、利用者が見ていた Vault の `version` と `sync_cursor` を照合する。ほかの端末で
+   * Vault の `sync_cursor`（Vault と中のアイテムの最終変更）は、名前の変更などの結果を当てると、
+   * アイテムの同期より先に進むことがある。そのまま削除すると、まだ取り込んでいないアイテムまで
+   * 消してしまう。アイテムに当て終えた同期のカーソルが追いつくまで同期し、追いつけなければ断る。
+   */
+  async vaultDeletionTarget(vaultId: string): Promise<VaultDeletionTarget> {
+    for (let attempt = 0; ; attempt++) {
+      const vault = this.vaults.get(vaultId);
+      if (!vault) throw new UserError("Vault が見つかりません。");
+      if (vault.server.sync_cursor <= this.cursor) {
+        return {
+          vaultId,
+          itemCount: [...this.items.values()].filter((i) => i.vaultId === vaultId).length,
+          version: vault.server.version,
+          syncCursor: vault.server.sync_cursor,
+          generation: vault.server.generation,
+        };
+      }
+      // 進行中の同期は、Vault の変更より前のページを取っていることがあるので、もう一度取り直す。
+      if (attempt >= 2) throw new UserError("同期に失敗したため、削除できませんでした。もう一度お試しください。");
+      await this.syncing?.catch(() => undefined);
+      await this.sync().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Vault を中のアイテムと履歴ごと消す。`target` は `vaultDeletionTarget` が返し、利用者が確認したもの。
+   *
+   * サーバは、利用者が確認した Vault の `version` と `sync_cursor` を照合する。ほかの端末で
    * Vault か中のアイテムが変わっていれば 409 になり、最新の内容を取り直して `ConflictError` にする
    * （利用者がまだ見ていないアイテムを消さない）。
    */
-  async deleteVault(vaultId: string): Promise<void> {
-    const vault = this.vaults.get(vaultId);
-    if (!vault) throw new UserError("Vault が見つかりません。");
+  async deleteVault(target: VaultDeletionTarget): Promise<void> {
+    const { vaultId } = target;
+    if (target.syncCursor > this.cursor) {
+      throw new UserError("同期に失敗したため、削除できませんでした。もう一度お試しください。");
+    }
     try {
-      await this.api.deleteVault(vaultId, vault.server.version, vault.server.sync_cursor);
+      await this.api.deleteVault(vaultId, target.version, target.syncCursor);
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         // ほかの端末ですでに消されていた。同期で削除を取り込む。
@@ -683,6 +722,9 @@ export class VaultSession {
       return this.conflict(err);
     }
     await this.exclusive(this.epoch, async (keyring) => {
+      // 応答を待つあいだに、ほかの端末が同じ ID で Vault を作り直し、同期で取り込んでいたら、
+      // その新しい Vault と鍵は消さない。
+      if (this.vaults.get(vaultId)?.server.generation !== target.generation) return () => undefined;
       await keyring.forgetVault(vaultId);
       return () => this.removeVault(vaultId);
     });

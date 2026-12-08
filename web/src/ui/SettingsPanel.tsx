@@ -1,5 +1,5 @@
-import { useEffect, useId, useState } from "react";
-import { clipboardReadPermission } from "../lib/clipboard";
+import { useEffect, useId, useState, useSyncExternalStore } from "react";
+import { clipboardGuard, clipboardReadPermission } from "../lib/clipboard";
 import { AUTO_LOCK_CHOICES, CLIPBOARD_CLEAR_CHOICES, updateSettings, useSettings } from "../lib/settings";
 
 function minutesLabel(m: number): string {
@@ -14,6 +14,8 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
   const settings = useSettings();
   const lockId = useId();
   const clipId = useId();
+  const clipNoteId = useId();
+  const autoClearBlocked = useSyncExternalStore(clipboardGuard.subscribe, clipboardGuard.getAutoClearBlocked);
 
   return (
     <section className="settings" aria-labelledby="settings-title">
@@ -39,8 +41,14 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
       </div>
       <div className="settings-row">
         <label htmlFor={clipId}>クリップボードの消去</label>
+        {autoClearBlocked && (
+          <span id={clipNoteId} className="settings-note">
+            このブラウザでは自動で消去できません
+          </span>
+        )}
         <select
           id={clipId}
+          aria-describedby={autoClearBlocked ? clipNoteId : undefined}
           value={settings.clipboardClearSeconds}
           onChange={(e) => updateSettings({ clipboardClearSeconds: Number(e.target.value) })}
         >

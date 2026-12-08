@@ -8,7 +8,7 @@ import { VaultSession } from "./vault/session";
 import { emptyPayload } from "./vault/types";
 
 let server: FakeServer;
-const writeText = vi.fn(async () => undefined);
+const writeText = vi.fn<(text: string) => Promise<void>>(async () => undefined);
 
 beforeEach(() => {
   server = new FakeServer();
@@ -425,7 +425,10 @@ describe("App", () => {
 
     const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
     fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("アイテム 2 件と履歴も削除され"));
+    await vi.waitFor(() =>
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("アイテム 2 件と履歴も削除され")),
+    );
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Vault を削除" })).toBeEnabled());
     expect(server.requests.some((r) => r.method === "DELETE")).toBe(false);
 
     confirm.mockReturnValueOnce(true);
@@ -463,5 +466,51 @@ describe("App", () => {
     expect(await screen.findByRole("button", { name: "A" })).toHaveAttribute("aria-current", "page");
     expect(screen.queryByRole("button", { name: "B" })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "A" })).toBeInTheDocument();
+  });
+  it("名前の変更が 409 になったら、再送させずにフォームを閉じ、最新の名前を出す", async () => {
+    const secretKey = await registerAndLogin();
+    await createVault("開発");
+    const vaultId = [...server.vaults.keys()][0]!;
+    const other = await VaultSession.login(new ApiClient(), "user@example.com", "correct horse battery", secretKey);
+    await other.renameVault(vaultId, "ほかの端末の名前");
+
+    fireEvent.click(screen.getByRole("button", { name: "名前を変更" }));
+    type("Vault 名", "本番");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、最新の内容を読み込みました。");
+    expect(screen.queryByLabelText("Vault 名")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "ほかの端末の名前" })).toBeInTheDocument();
+    expect(server.requests.filter((r) => r.method === "PATCH")).toHaveLength(2);
+  });
+
+  it("クリップボードを時間で消せないブラウザでは知らせ、［クリップボードを消去］で消せる", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "secret-a");
+    // 利用者の操作の外での書き込みを断るブラウザのかわり（空文字の書き込みは、ボタンを押すまで断る）。
+    let allowClear = false;
+    writeText.mockImplementation(async (text: string) => {
+      if (text === "" && !allowClear) throw new DOMException("not allowed", "NotAllowedError");
+    });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "passwordをコピー" }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("クリップボードを自動で消去できませんでした");
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    expect(screen.getByText("このブラウザでは自動で消去できません")).toBeInTheDocument();
+
+    allowClear = true;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "クリップボードを消去" }));
+    });
+    expect(writeText).toHaveBeenLastCalledWith("");
+    expect(screen.queryByRole("button", { name: "クリップボードを消去" })).not.toBeInTheDocument();
+    writeText.mockImplementation(async () => undefined);
   });
 });

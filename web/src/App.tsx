@@ -4,6 +4,7 @@ import { clipboardGuard } from "./lib/clipboard";
 import { watchIdle } from "./lib/idle";
 import { useSettings } from "./lib/settings";
 import { AuthScreen, UnlockScreen } from "./ui/AuthScreen";
+import { ClipboardNotice } from "./ui/ClipboardNotice";
 import { VaultScreen } from "./ui/VaultScreen";
 import type { VaultSession } from "./vault/session";
 
@@ -23,19 +24,23 @@ export function App() {
     [api, session],
   );
 
-  if (!session) {
-    return (
-      <AuthScreen
-        api={api}
-        notice={notice}
-        onLogin={(s) => {
-          setNotice(null);
-          setSession(s);
-        }}
-      />
-    );
-  }
-  return <SignedIn session={session} onLogout={() => setSession(null)} />;
+  return (
+    <>
+      {session ? (
+        <SignedIn session={session} onLogout={() => setSession(null)} />
+      ) : (
+        <AuthScreen
+          api={api}
+          notice={notice}
+          onLogin={(s) => {
+            setNotice(null);
+            setSession(s);
+          }}
+        />
+      )}
+      <ClipboardNotice />
+    </>
+  );
 }
 
 function SignedIn({ session, onLogout }: { session: VaultSession; onLogout: () => void }) {
