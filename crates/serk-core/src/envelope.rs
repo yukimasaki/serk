@@ -98,6 +98,8 @@ pub struct Aad {
     pub vault_id: String,
     pub item_id: String,
     pub record_kind: RecordKind,
+    /// 履歴スナップショットの版番号（ADR 0008）。`None` なら AAD に含めない。
+    pub revision: Option<u64>,
 }
 
 impl Aad {
@@ -110,6 +112,19 @@ impl Aad {
             vault_id: vault_id.into(),
             item_id: item_id.into(),
             record_kind,
+            revision: None,
+        }
+    }
+
+    /// 履歴スナップショット用の AAD（`record_kind = history` と版番号）。
+    pub fn revision(
+        vault_id: impl Into<String>,
+        item_id: impl Into<String>,
+        revision_number: u64,
+    ) -> Self {
+        Self {
+            revision: Some(revision_number),
+            ..Self::new(vault_id, item_id, RecordKind::HistorySnapshot)
         }
     }
 
@@ -117,6 +132,8 @@ impl Aad {
     ///
     /// 各フィールドを「8 バイトのビッグエンディアン長（u64）+ 中身」で連結する。
     /// 区切り文字に頼らないので、フィールドの境界をずらした偽装ができない。
+    /// 版番号があれば、7 番目のフィールド（8 バイトのビッグエンディアン）として足す。
+    /// 版番号の無い AAD のバイト列は以前と変わらない（golden vector を保つ）。
     pub fn to_bytes(&self, version: Version, algorithm: Algorithm) -> Vec<u8> {
         let fields: [&[u8]; 6] = [
             AAD_DOMAIN,
@@ -130,6 +147,11 @@ impl Aad {
         for field in fields {
             out.extend_from_slice(&(field.len() as u64).to_be_bytes());
             out.extend_from_slice(field);
+        }
+        if let Some(revision) = self.revision {
+            let bytes = revision.to_be_bytes();
+            out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            out.extend_from_slice(&bytes);
         }
         out
     }

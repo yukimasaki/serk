@@ -6,11 +6,10 @@
 //!
 //! ## 履歴スナップショットの AAD
 //!
-//! サーバはゼロ知識なので、更新前の暗号文を作り直せない。`item_revisions` には更新前の
-//! アイテム本体の暗号文がそのまま入るので、履歴も [`decrypt_item`] で復号する
-//! （AAD は `record_kind = item`）。ADR 0008 が書く `record_kind = item_revision` と
-//! `revision_number` を AAD に含める形は、クライアントが更新時に履歴用の暗号文を
-//! 作り直して送る方式に変えるときに入れる。
+//! サーバはゼロ知識なので、更新前の暗号文を作り直せない。そこでクライアントは更新のときに、
+//! 更新前の中身を `record_kind = history` と版番号（更新前の `version`）を AAD に含めて
+//! 暗号化し直し、新しい中身と一緒に送る（[`encrypt_item_revision`]）。サーバが別の世代や
+//! 現行の暗号文を履歴として返しても、[`decrypt_item_revision`] が検知する。
 
 use core::fmt;
 
@@ -175,27 +174,76 @@ pub fn encrypt_item(
     item_id: &str,
     payload: &ItemPayload,
 ) -> Result<Envelope> {
-    if payload.schema_version > ITEM_SCHEMA_VERSION {
-        return Err(Error::UnsupportedSchema(payload.schema_version));
-    }
-    let json = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| Error::MalformedPayload)?);
-    encrypt(vault_key, &json, &item_aad(vault_id, item_id))
+    encrypt_payload(vault_key, payload, &item_aad(vault_id, item_id))
 }
 
-/// アイテム（または履歴スナップショット）を復号する。
+/// 暗号化と復号で同じ範囲のスキーマバージョンだけを受け付ける。
+fn check_schema(version: u32) -> Result<()> {
+    if version == 0 || version > ITEM_SCHEMA_VERSION {
+        Err(Error::UnsupportedSchema(version))
+    } else {
+        Ok(())
+    }
+}
+
+fn encrypt_payload(vault_key: &SymmetricKey, payload: &ItemPayload, aad: &Aad) -> Result<Envelope> {
+    check_schema(payload.schema_version)?;
+    let json = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| Error::MalformedPayload)?);
+    encrypt(vault_key, &json, aad)
+}
+
+fn decrypt_payload(
+    vault_key: &SymmetricKey,
+    envelope: &Envelope,
+    aad: &Aad,
+) -> Result<ItemPayload> {
+    let plaintext = decrypt(vault_key, envelope, aad)?;
+    let payload: ItemPayload =
+        serde_json::from_slice(plaintext.as_bytes()).map_err(|_| Error::MalformedPayload)?;
+    check_schema(payload.schema_version)?;
+    Ok(payload)
+}
+
+/// 更新前の中身を、履歴スナップショットとして暗号化する。
+///
+/// `revision_number` は更新前の `version`（更新リクエストの `If-Match` に入れる値）。
+pub fn encrypt_item_revision(
+    vault_key: &SymmetricKey,
+    vault_id: &str,
+    item_id: &str,
+    revision_number: u64,
+    payload: &ItemPayload,
+) -> Result<Envelope> {
+    encrypt_payload(
+        vault_key,
+        payload,
+        &Aad::revision(vault_id, item_id, revision_number),
+    )
+}
+
+/// 履歴スナップショットを復号する。版番号や種別が違えば [`Error::Decryption`]。
+pub fn decrypt_item_revision(
+    vault_key: &SymmetricKey,
+    vault_id: &str,
+    item_id: &str,
+    revision_number: u64,
+    envelope: &Envelope,
+) -> Result<ItemPayload> {
+    decrypt_payload(
+        vault_key,
+        envelope,
+        &Aad::revision(vault_id, item_id, revision_number),
+    )
+}
+
+/// アイテムを復号する。
 pub fn decrypt_item(
     vault_key: &SymmetricKey,
     vault_id: &str,
     item_id: &str,
     envelope: &Envelope,
 ) -> Result<ItemPayload> {
-    let plaintext = decrypt(vault_key, envelope, &item_aad(vault_id, item_id))?;
-    let payload: ItemPayload =
-        serde_json::from_slice(plaintext.as_bytes()).map_err(|_| Error::MalformedPayload)?;
-    if payload.schema_version == 0 || payload.schema_version > ITEM_SCHEMA_VERSION {
-        return Err(Error::UnsupportedSchema(payload.schema_version));
-    }
-    Ok(payload)
+    decrypt_payload(vault_key, envelope, &item_aad(vault_id, item_id))
 }
 
 #[cfg(test)]
@@ -282,18 +330,59 @@ mod tests {
     }
 
     #[test]
-    fn rejects_future_schema_and_non_json() {
-        let mut item = sample();
-        item.schema_version = ITEM_SCHEMA_VERSION + 1;
-        assert_eq!(
-            encrypt_item(&vault_key(), "v1", "i1", &item).unwrap_err(),
-            Error::UnsupportedSchema(ITEM_SCHEMA_VERSION + 1)
-        );
+    fn rejects_unsupported_schema_and_non_json() {
+        // 復号で拒む値（0 と未来の版）は、暗号化の時点でも拒む。
+        for version in [0, ITEM_SCHEMA_VERSION + 1] {
+            let mut item = sample();
+            item.schema_version = version;
+            assert_eq!(
+                encrypt_item(&vault_key(), "v1", "i1", &item).unwrap_err(),
+                Error::UnsupportedSchema(version)
+            );
+            assert_eq!(
+                encrypt_item_revision(&vault_key(), "v1", "i1", 1, &item).unwrap_err(),
+                Error::UnsupportedSchema(version)
+            );
+        }
 
         let env = encrypt(&vault_key(), b"not json hunter2", &item_aad("v1", "i1")).unwrap();
         let err = decrypt_item(&vault_key(), "v1", "i1", &env).unwrap_err();
         assert_eq!(err, Error::MalformedPayload);
         assert!(!format!("{err} {err:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn revision_binds_kind_and_number() {
+        let rev = encrypt_item_revision(&vault_key(), "v1", "i1", 7, &sample()).unwrap();
+        assert_eq!(
+            decrypt_item_revision(&vault_key(), "v1", "i1", 7, &rev).unwrap(),
+            sample()
+        );
+        // 別の版番号・別のアイテムとしては読めない。
+        assert_eq!(
+            decrypt_item_revision(&vault_key(), "v1", "i1", 8, &rev),
+            Err(Error::Decryption)
+        );
+        assert_eq!(
+            decrypt_item_revision(&vault_key(), "v1", "i2", 7, &rev),
+            Err(Error::Decryption)
+        );
+        // 履歴を現行として、現行を履歴として差し替えても検知する。
+        assert_eq!(
+            decrypt_item(&vault_key(), "v1", "i1", &rev),
+            Err(Error::Decryption)
+        );
+        let current = encrypt_item(&vault_key(), "v1", "i1", &sample()).unwrap();
+        assert_eq!(
+            decrypt_item_revision(&vault_key(), "v1", "i1", 7, &current),
+            Err(Error::Decryption)
+        );
+        // 版番号の無い履歴の AAD とも区別する。
+        let plain_history = Aad::new("v1", "i1", RecordKind::HistorySnapshot);
+        assert_eq!(
+            decrypt(&vault_key(), &rev, &plain_history),
+            Err(Error::Decryption)
+        );
     }
 
     #[test]

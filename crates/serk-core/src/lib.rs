@@ -20,7 +20,8 @@ pub mod vault;
 pub use envelope::{Aad, Algorithm, Envelope, RecordKind, decrypt, encrypt};
 pub use error::{Error, Result};
 pub use item::{
-    Field, FieldType, ITEM_SCHEMA_VERSION, ItemPayload, Section, decrypt_item, encrypt_item,
+    Field, FieldType, ITEM_SCHEMA_VERSION, ItemPayload, Section, decrypt_item,
+    decrypt_item_revision, encrypt_item, encrypt_item_revision,
 };
 pub use kdf::{DerivedKeys, KdfParams, derive_keys};
 pub use keys::{AuthKey, MasterKey, Plaintext, SecretKey, SymmetricKey};
