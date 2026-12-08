@@ -12,7 +12,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -24,6 +26,12 @@ pub const NONCE_LEN: usize = 24;
 pub const SEALED_FILE_VERSION: u32 = 1;
 
 const AAD_LABEL: &[u8] = b"serk-win-agent/v1/sealed-key";
+/// ポリシーの MAC の鍵をアンロック鍵から導くときの info。
+const POLICY_MAC_INFO: &[u8] = b"serk-win-agent/v1/policy-mac-key";
+/// ポリシーの MAC の対象の先頭に置く区切り。
+const POLICY_MAC_LABEL: &[u8] = b"serk-win-agent/v1/policy";
+/// ポリシーの MAC の長さ。
+pub const POLICY_MAC_LEN: usize = 32;
 
 /// メモリ上のアンロック鍵。破棄時にゼロ化する。
 pub type UnlockKey = Zeroizing<[u8; UNLOCK_KEY_LEN]>;
@@ -156,6 +164,49 @@ pub fn unseal(
         .map_err(|_| SealError::Decrypt)
 }
 
+/// ポリシー（`policy.json` の中身。無ければ `None`）の MAC を作る。
+///
+/// 鍵はアンロック鍵から HKDF-SHA256 で導き、MAC は HMAC-SHA256（HKDF-Extract の
+/// `HMAC(salt = 鍵, ikm = 対象)` を使う）。アンロック鍵は解錠（Windows Hello）でしか取り出せないので、
+/// WSL 側のプロセスがポリシーを書き換えても、合う MAC を作れない。
+pub fn policy_mac(unlock_key: &UnlockKey, policy: Option<&[u8]>) -> [u8; POLICY_MAC_LEN] {
+    let mut key = Zeroizing::new([0u8; 32]);
+    // 32 バイトの expand は失敗しない
+    let _ = Hkdf::<Sha256>::new(None, unlock_key.as_ref()).expand(POLICY_MAC_INFO, key.as_mut());
+    let body = policy.unwrap_or_default();
+    let mut msg = Vec::with_capacity(POLICY_MAC_LABEL.len() + 2 + body.len());
+    msg.extend_from_slice(POLICY_MAC_LABEL);
+    msg.push(0);
+    msg.push(u8::from(policy.is_some()));
+    msg.extend_from_slice(body);
+    let (prk, _) = Hkdf::<Sha256>::extract(Some(key.as_ref()), &msg);
+    let mut out = [0u8; POLICY_MAC_LEN];
+    out.copy_from_slice(&prk);
+    out
+}
+
+/// ポリシーの MAC を、定数時間で照合する。
+pub fn verify_policy_mac(unlock_key: &UnlockKey, policy: Option<&[u8]>, mac: &[u8]) -> bool {
+    let want = policy_mac(unlock_key, policy);
+    mac.len() == want.len()
+        && mac
+            .iter()
+            .zip(want.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+/// ポリシーの MAC のファイル（`policy.mac`）の中身（base64）。
+pub fn encode_policy_mac(mac: &[u8; POLICY_MAC_LEN]) -> Vec<u8> {
+    B64.encode(mac).into_bytes()
+}
+
+/// `policy.mac` の中身を解く。形が違えば `None`（未承認として扱う）。
+pub fn decode_policy_mac(file: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(file).ok()?.trim();
+    B64.decode(text).ok().filter(|m| m.len() == POLICY_MAC_LEN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +268,24 @@ mod tests {
             unlock_key_from_slice(&[0u8; 31]).unwrap_err(),
             SealError::Format
         );
+    }
+
+    #[test]
+    fn policy_mac_detects_tampering_and_key_change() {
+        let k = generate_unlock_key().unwrap();
+        let p = br#"{"vaults":{"prod":{"require_prompt_every_time":true}}}"#;
+        let mac = policy_mac(&k, Some(p));
+        assert!(verify_policy_mac(&k, Some(p), &mac));
+        let tampered = br#"{"vaults":{"prod":{"require_prompt_every_time":false}}}"#;
+        assert!(!verify_policy_mac(&k, Some(tampered), &mac));
+        // ファイルを消して既定値に戻すのも改ざんとして扱う
+        assert!(!verify_policy_mac(&k, None, &mac));
+        assert!(!verify_policy_mac(&k, Some(b""), &policy_mac(&k, None)));
+        let other = generate_unlock_key().unwrap();
+        assert!(!verify_policy_mac(&other, Some(p), &mac));
+        assert!(!verify_policy_mac(&k, Some(p), &mac[..31]));
+        let file = encode_policy_mac(&mac);
+        assert_eq!(decode_policy_mac(&file).unwrap(), mac.to_vec());
+        assert_eq!(decode_policy_mac(b"not base64!"), None);
     }
 }

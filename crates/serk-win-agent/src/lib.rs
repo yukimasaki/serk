@@ -2,7 +2,8 @@
 //!
 //! OS に依存しない層（Linux ホストでも `cargo test` で検証できる）：
 //!
-//! - [`protocol`]：版付き NDJSON のリクエストとレスポンス、1 行 64 KiB の上限つきの読み取り
+//! - [`protocol`]：版付き NDJSON のリクエストとレスポンス
+//! - [`framing`]：1 行 64 KiB の上限つきの読み取りと、消費済みの領域をゼロ化する読み取りバッファ
 //! - [`policy`]：Vault 単位の段階承認ポリシーの設定
 //! - [`engine`]：解錠状態・タイムアウトでの自動ロック・グラント・承認ダイアログの文面
 //! - [`sealed`]：アンロック鍵と、それで封印した鍵のファイル
@@ -14,6 +15,7 @@
 //! （WSL2 interop から起動し、stdin / stdout を Named Pipe に中継する）。
 
 pub mod engine;
+pub mod framing;
 pub mod pipe;
 pub mod policy;
 pub mod protocol;

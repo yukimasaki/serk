@@ -15,12 +15,12 @@ use windows::Win32::System::Threading::{
     CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{Array, HSTRING, factory};
 use windows_future::IAsyncOperation;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::sys::{OwnedHandle, win_err};
+use super::ui;
 use crate::pipe::key_provision_mutex_name;
 use crate::protocol::ErrorCode;
 use crate::service::{Approval, PlatformError};
@@ -39,35 +39,35 @@ fn unavailable(api: &str, e: &windows::core::Error) -> PlatformError {
 
 /// `UserConsentVerifier` で本人確認する。
 ///
-/// デスクトップアプリから素の `RequestVerificationAsync` を呼ぶとダイアログが前面に出ないことが
-/// あるので、前面のウィンドウを親にできるなら interop の ForWindow 版を使う。
+/// ダイアログの親は、エージェント自身の非表示ウィンドウ（[`ui::owner`]）にする。前面のアプリを
+/// 親にすると、利用者が操作していないアプリの上で本人確認を求めてしまうため。
+/// 親のウィンドウを作れなかったときだけ、親なしの `RequestVerificationAsync` を使う。
 pub fn consent(message: &str) -> Result<Approval, PlatformError> {
     let msg = HSTRING::from(message);
-    // SAFETY: 引数を取らない呼び出し
-    let hwnd = unsafe { GetForegroundWindow() };
     let (op, api): (
         Result<IAsyncOperation<UserConsentVerificationResult>, _>,
         &str,
-    ) = if hwnd.is_invalid() {
-        (
+    ) = match ui::owner() {
+        Some(hwnd) => {
+            let r = factory::<UserConsentVerifier, IUserConsentVerifierInterop>().and_then(
+                // SAFETY: hwnd はエージェントが作り、専用のスレッドで生きているウィンドウ
+                |interop| unsafe { interop.RequestVerificationForWindowAsync(hwnd, &msg) },
+            );
+            (
+                r,
+                "IUserConsentVerifierInterop::RequestVerificationForWindowAsync",
+            )
+        }
+        None => (
             UserConsentVerifier::RequestVerificationAsync(&msg),
             "UserConsentVerifier::RequestVerificationAsync",
-        )
-    } else {
-        let r = factory::<UserConsentVerifier, IUserConsentVerifierInterop>().and_then(
-            // SAFETY: hwnd は GetForegroundWindow が返した有効なウィンドウ
-            |interop| unsafe { interop.RequestVerificationForWindowAsync(hwnd, &msg) },
-        );
-        (
-            r,
-            "IUserConsentVerifierInterop::RequestVerificationForWindowAsync",
-        )
+        ),
     };
     let result = op
         .and_then(|op| op.join())
         .map_err(|e| unavailable(api, &e))?;
     match result {
-        UserConsentVerificationResult::Verified => Ok(Approval::Approved),
+        UserConsentVerificationResult::Verified => Ok(Approval::Approved { timed: false }),
         UserConsentVerificationResult::Canceled => Ok(Approval::Denied("canceled".into())),
         UserConsentVerificationResult::RetriesExhausted => {
             Ok(Approval::Denied("retries_exhausted".into()))

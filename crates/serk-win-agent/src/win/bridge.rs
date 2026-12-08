@@ -1,18 +1,24 @@
 //! `serk-wsl-bridge.exe` の本体：stdin の各行をエージェントの Named Pipe に送り、応答の 1 行を stdout に返す。
 //!
 //! stdin が閉じるまで、1 本の接続で何行でも流せる（1 回の CLI の実行で 1 本だけ起動して使い回す）。
+//!
+//! 行には鍵や平文が載るので、`std::io::stdin()`／`stdout()` の内部バッファ（読み終えたデータを
+//! 残す）を通さず、標準入出力のハンドルを直接読み書きする。読み取りは、読み進めた領域を
+//! ゼロ化するバッファ（[`ZeroizingReader`]）で行い、行のバッファも使い終えたらゼロ化する。
 
 use std::fs::File;
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
+use std::mem::ManuallyDrop;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::process::ExitCode;
+
+use zeroize::Zeroizing;
 
 use super::pipe::{connect, owner_is_current_user, security_sddl};
 use super::sys::current_user_sid_string;
+use crate::framing::{LineRead, ZeroizingReader, read_bounded_line, zero_and_clear};
 use crate::pipe::pipe_name_for_sid;
-use crate::protocol::{
-    ErrorCode, LineRead, MAX_LINE_BYTES, Response, read_bounded_line, too_long_response,
-    zero_and_clear,
-};
+use crate::protocol::{ErrorCode, MAX_LINE_BYTES, Response, too_long_response};
 
 const USAGE: &str = "使い方: serk-wsl-bridge.exe [--pipe <name>] [--show-sddl]";
 
@@ -71,15 +77,23 @@ fn run() -> Result<(), (u8, String)> {
     relay(pipe)
 }
 
+/// 標準入出力のハンドルを、閉じずに `File` として使う（バッファを通さずに読み書きするため）。
+fn std_handle<T: AsRawHandle>(h: &T) -> ManuallyDrop<File> {
+    // SAFETY: プロセスの標準入出力のハンドルで、このプロセスが終わるまで生きている。
+    // ManuallyDrop なので、ここでは閉じない
+    ManuallyDrop::new(unsafe { File::from_raw_handle(h.as_raw_handle()) })
+}
+
 fn relay(pipe: File) -> Result<(), (u8, String)> {
     let mut writer = pipe.try_clone().map_err(|e| (1, e.to_string()))?;
-    let mut reader = BufReader::new(pipe);
-    let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
-    // 鍵を含み得るので、再確保しないよう上限ぶんを先に確保し、使ったらゼロ化する
-    let mut line = Vec::with_capacity(MAX_LINE_BYTES + 1);
-    let mut reply = Vec::with_capacity(MAX_LINE_BYTES + 1);
-    let result = (|| loop {
+    let mut reader = ZeroizingReader::new(pipe);
+    let stdin_file = std_handle(&io::stdin());
+    let mut stdin = ZeroizingReader::new(&*stdin_file);
+    let mut stdout = std_handle(&io::stdout());
+    // 再確保で古いバッファが残らないよう上限ぶんを先に確保し、破棄時にもゼロ化する
+    let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE_BYTES + 1));
+    let mut reply = Zeroizing::new(Vec::with_capacity(MAX_LINE_BYTES + 1));
+    loop {
         // stdin も上限つきで読む。超えた行はエージェントに送らず、ここで bad_request を返す
         let kind = read_bounded_line(&mut stdin, MAX_LINE_BYTES, &mut line)
             .map_err(|e| (1, format!("stdin を読めません: {e}")))?;
@@ -94,18 +108,17 @@ fn relay(pipe: File) -> Result<(), (u8, String)> {
                     continue;
                 }
                 line.push(b'\n');
-                writer
-                    .write_all(&line)
-                    .and_then(|_| writer.flush())
-                    .map_err(|e| (1, format!("パイプに書けません: {e}")))?;
+                let sent = writer.write_all(&line).and_then(|_| writer.flush());
                 zero_and_clear(&mut line);
+                sent.map_err(|e| (1, format!("パイプに書けません: {e}")))?;
                 match read_bounded_line(&mut reader, MAX_LINE_BYTES, &mut reply)
                     .map_err(|e| (1, format!("パイプを読めません: {e}")))?
                 {
                     LineRead::Line => {
                         reply.push(b'\n');
-                        write_out(&mut stdout, &reply)?;
+                        let written = write_out(&mut stdout, &reply);
                         zero_and_clear(&mut reply);
+                        written?;
                     }
                     LineRead::Eof => {
                         return Err((1, "エージェントが接続を閉じました".to_string()));
@@ -124,13 +137,10 @@ fn relay(pipe: File) -> Result<(), (u8, String)> {
                 }
             }
         }
-    })();
-    zero_and_clear(&mut line);
-    zero_and_clear(&mut reply);
-    result
+    }
 }
 
-fn write_out(stdout: &mut io::StdoutLock<'_>, bytes: &[u8]) -> Result<(), (u8, String)> {
+fn write_out(stdout: &mut File, bytes: &[u8]) -> Result<(), (u8, String)> {
     stdout
         .write_all(bytes)
         .and_then(|_| stdout.flush())

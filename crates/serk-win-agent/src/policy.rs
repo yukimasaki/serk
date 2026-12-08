@@ -169,6 +169,24 @@ impl PolicyConfig {
         })
     }
 
+    /// ポリシーの MAC が無い・合わないときに使う、安全側のポリシー。
+    ///
+    /// 全 Vault を都度承認にし、時間付き許可を認めず、解錠の時間は既定値を超えない。
+    /// ファイルの `display_name` は信用できないので使わない。`unlock_method` だけはファイルに従う
+    /// （解錠の前に要るため。変えられると、アンロック鍵を取り出せず解錠に失敗する）。
+    pub fn safe_fallback(&self) -> Self {
+        Self {
+            unlock_timeout: self.unlock_timeout.min(DEFAULT_UNLOCK_TIMEOUT),
+            max_grant: Duration::ZERO,
+            unlock_method: self.unlock_method,
+            default_vault: VaultPolicy {
+                require_prompt_every_time: true,
+                display_name: None,
+            },
+            vaults: BTreeMap::new(),
+        }
+    }
+
     /// Vault のポリシー。設定に無ければ `default_vault`。
     pub fn vault(&self, vault_id: &str) -> &VaultPolicy {
         self.vaults.get(vault_id).unwrap_or(&self.default_vault)
@@ -248,5 +266,18 @@ mod tests {
             PolicyConfig::from_json(br#"{"vaults":{"p":{"require_prompt":true}}}"#),
             Err(PolicyError::Json(_))
         ));
+    }
+
+    #[test]
+    fn safe_fallback_requires_prompt_everywhere() {
+        let p = PolicyConfig::from_json(
+            br#"{"unlock_timeout_secs":86400,"max_grant_secs":600,"vaults":{"dev":{}}}"#,
+        )
+        .unwrap();
+        let s = p.safe_fallback();
+        assert!(s.vault("dev").require_prompt_every_time);
+        assert!(s.vault("other").require_prompt_every_time);
+        assert_eq!(s.max_grant, Duration::ZERO);
+        assert_eq!(s.unlock_timeout, DEFAULT_UNLOCK_TIMEOUT);
     }
 }

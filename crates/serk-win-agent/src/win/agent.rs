@@ -1,7 +1,7 @@
 //! `serk-win-agent.exe` の本体：Named Pipe で待ち受け、接続ごとのスレッドでリクエストを処理する。
 
 use std::fs::File;
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,15 +9,16 @@ use std::thread;
 use std::time::Duration;
 
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use zeroize::Zeroizing;
 
 use super::pipe::{accept, client_is_user};
-use super::platform::{POLICY_FILE, WinPlatform, default_data_dir};
+use super::platform::{POLICY_FILE, WinPlatform, default_data_dir, lock_data_dir};
 use super::sys::{SecurityDescriptor, TokenUserBuf, current_user, hresult_hex};
+use super::ui;
+use crate::framing::{LineRead, ZeroizingReader, read_bounded_line, zero_and_clear};
 use crate::pipe::{pipe_name_for_sid, pipe_sddl};
 use crate::policy::PolicyConfig;
-use crate::protocol::{
-    LineRead, MAX_LINE_BYTES, read_bounded_line, too_long_response, zero_and_clear,
-};
+use crate::protocol::{MAX_LINE_BYTES, too_long_response};
 use crate::service::{ConnectionInfo, Control, Service};
 
 const USAGE: &str = "使い方: serk-win-agent.exe [--pipe <name>] [--data-dir <dir>]";
@@ -68,12 +69,16 @@ fn init_winrt() -> Result<(), String> {
         .map_err(|e| format!("RoInitialize: {}", hresult_hex(&e)))
 }
 
-/// ポリシーを読む。ファイルが無ければ既定値。解釈できなければ起動しない（緩いポリシーで動かさない）。
-fn load_policy(data_dir: &std::path::Path) -> Result<PolicyConfig, String> {
+/// ポリシーを読み、解釈した値と、MAC の対象にするファイルの中身（無ければ `None`）を返す。
+/// ファイルが無ければ既定値。解釈できなければ起動しない（緩いポリシーで動かさない）。
+/// MAC が合うかは解錠のときに確かめ、合わなければ安全側（全 Vault を都度承認）で動く。
+fn load_policy(data_dir: &std::path::Path) -> Result<(PolicyConfig, Option<Vec<u8>>), String> {
     let path = data_dir.join(POLICY_FILE);
     match std::fs::read(&path) {
-        Ok(bytes) => PolicyConfig::from_json(&bytes).map_err(|e| format!("{POLICY_FILE}: {e}")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PolicyConfig::default()),
+        Ok(bytes) => PolicyConfig::from_json(&bytes)
+            .map(|p| (p, Some(bytes)))
+            .map_err(|e| format!("{POLICY_FILE}: {e}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((PolicyConfig::default(), None)),
         Err(e) => Err(format!("read {POLICY_FILE}: {e}")),
     }
 }
@@ -87,7 +92,9 @@ fn run() -> Result<(), String> {
         Some(d) => d,
         None => default_data_dir()?,
     };
-    let policy = load_policy(&data_dir)?;
+    // 同じデータのフォルダで 2 つ目のエージェントを動かさない（プロセスが終わるまで持つ）
+    let _data_lock = lock_data_dir(&data_dir)?;
+    let (policy, policy_bytes) = load_policy(&data_dir)?;
     let name = args.pipe.unwrap_or_else(|| pipe_name_for_sid(&sid));
     let sddl = pipe_sddl(&sid).ok_or("SID の形が想定と違います")?;
     let sd = SecurityDescriptor::from_sddl(&sddl)?;
@@ -99,8 +106,14 @@ fn run() -> Result<(), String> {
         policy.unlock_method.as_str(),
         policy.unlock_timeout.as_secs(),
     );
+    // 承認ダイアログの親にする、エージェント自身のウィンドウ
+    if !ui::start_owner_window() {
+        eprintln!(
+            "serk-win-agent: 承認ダイアログの親のウィンドウを作れませんでした（親なしで出します）"
+        );
+    }
     let platform = WinPlatform::new(data_dir, policy.unlock_method, sid);
-    let service = Arc::new(Service::new(policy, platform));
+    let service = Arc::new(Service::new(policy, policy_bytes, platform));
     let me = Arc::new(me);
 
     // 解錠の期限を過ぎたら、リクエストが来なくてもロックしてゼロ化する
@@ -158,9 +171,11 @@ fn serve(
     me: &TokenUserBuf,
 ) -> io::Result<()> {
     let mut writer = pipe.try_clone()?;
-    let mut reader = BufReader::new(pipe);
-    // 再確保で鍵を含み得る古いバッファが残らないよう、上限ぶんを先に確保する
-    let mut line = Vec::with_capacity(MAX_LINE_BYTES);
+    // 読み進めた領域と破棄時にゼロ化する読み取りバッファ（BufReader は読んだ鍵を残す）
+    let mut reader = ZeroizingReader::new(pipe);
+    // 再確保で鍵を含み得る古いバッファが残らないよう上限ぶんを先に確保し、
+    // 途中の読み書きのエラーで抜けたときも破棄時にゼロ化する
+    let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE_BYTES));
     let conn = ConnectionInfo {
         pipe_client_pid: client_pid,
     };
