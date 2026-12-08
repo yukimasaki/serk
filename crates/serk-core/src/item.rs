@@ -52,18 +52,44 @@ impl FieldType {
         }
     }
 
+    /// 展開した型名から作る。既知の型なら、型名の文字列はゼロ化してから捨てる。
     fn parse(s: String) -> Self {
-        match s.as_str() {
-            "text" => Self::Text,
-            "hidden" => Self::Hidden,
-            "url" => Self::Url,
-            "totp" => Self::Totp,
-            "multiline" => Self::Multiline,
-            "ssh_key" => Self::SshKey,
-            _ => Self::Other(s),
+        let known = match s.as_str() {
+            "text" => Some(Self::Text),
+            "hidden" => Some(Self::Hidden),
+            "url" => Some(Self::Url),
+            "totp" => Some(Self::Totp),
+            "multiline" => Some(Self::Multiline),
+            "ssh_key" => Some(Self::SshKey),
+            _ => None,
+        };
+        match known {
+            Some(t) => {
+                let mut s = s;
+                s.zeroize();
+                t
+            }
+            None => Self::Other(s),
         }
     }
 }
+
+/// 未知の型名（[`FieldType::Other`]）も、復号したペイロードの一部としてゼロ化する。
+impl Zeroize for FieldType {
+    fn zeroize(&mut self) {
+        if let Self::Other(s) = self {
+            s.zeroize();
+        }
+    }
+}
+
+impl Drop for FieldType {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for FieldType {}
 
 impl Serialize for FieldType {
     fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
@@ -71,9 +97,14 @@ impl Serialize for FieldType {
     }
 }
 
+/// `serde_json` の `from_slice` / `from_str` で読む（[`crate::json`] と同じく、型名を入力から
+/// 借用して展開し、ゼロ化されない作業用バッファを使わない）。
 impl<'de> Deserialize<'de> for FieldType {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self::parse)
+        let raw = <&'de RawValue>::deserialize(deserializer)?;
+        unescape(raw)
+            .map(Self::parse)
+            .ok_or_else(|| D::Error::custom("フィールドの型が文字列ではありません"))
     }
 }
 
@@ -83,7 +114,6 @@ pub struct Field {
     pub name: String,
     pub value: String,
     #[serde(rename = "type", default)]
-    #[zeroize(skip)]
     pub field_type: FieldType,
     /// 上書き禁止のフラグ（テンプレート展開などで値を書き換えない）。
     #[serde(default)]
@@ -142,8 +172,8 @@ struct RawField<'a> {
     name: &'a RawValue,
     #[serde(borrow)]
     value: &'a RawValue,
-    #[serde(rename = "type", default)]
-    field_type: FieldType,
+    #[serde(rename = "type", borrow, default)]
+    field_type: Option<&'a RawValue>,
     #[serde(default)]
     protected: bool,
 }
@@ -205,9 +235,12 @@ impl RawItemPayload<'_> {
                 let mut field = Field {
                     name: String::new(),
                     value: String::new(),
-                    field_type: raw_field.field_type,
+                    field_type: FieldType::Text,
                     protected: raw_field.protected,
                 };
+                if let Some(raw_type) = raw_field.field_type {
+                    field.field_type = FieldType::parse(unescape(raw_type)?);
+                }
                 field.name = unescape(raw_field.name)?;
                 field.value = unescape(raw_field.value)?;
                 section.fields.push(field);
@@ -375,6 +408,25 @@ mod tests {
                 "{broken}"
             );
         }
+    }
+
+    /// 未知の型名も、エスケープを含めて読め、ゼロ化の対象になる。
+    #[test]
+    fn unknown_field_type_round_trips_and_is_zeroized() {
+        let json = r#"{"schema_version":1,"kind":"k","title":"t","sections":[{"fields":[{"name":"n","value":"v","type":"x\u0041\ny"}]}]}"#;
+        let item: ItemPayload = serde_json::from_str(json).unwrap();
+        let field = item.field("", "n").unwrap();
+        assert_eq!(field.field_type, FieldType::Other("xA\ny".into()));
+        let again: ItemPayload =
+            serde_json::from_slice(&crate::json::to_vec_zeroizing(&item).unwrap()).unwrap();
+        assert!(again == item);
+
+        let mut ty = field.field_type.clone();
+        ty.zeroize();
+        assert_eq!(ty, FieldType::Other(String::new()));
+        // 既知の型名は既知の型になる。
+        let known: FieldType = serde_json::from_str(r#""h\u0069dden""#).unwrap();
+        assert_eq!(known, FieldType::Hidden);
     }
 
     fn vault_key() -> SymmetricKey {
