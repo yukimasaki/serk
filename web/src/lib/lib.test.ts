@@ -42,6 +42,17 @@ describe("Secret Key の表記", () => {
     expect(parseSecretKey(`\uFEFF${text.toLowerCase().replace(/-/g, "\u3000")}\n`)).toEqual(bytes);
   });
 
+  it("前の WebUI が toUpperCase() で読めた文字（ı・ſ・ß・合字）も読む", () => {
+    const hex = (b: Uint8Array | null) => (b ? [...b].map((x) => x.toString(16).padStart(2, "0")).join("") : null);
+    expect(hex(parseSecretKey("r45cy-goqjz-5wkef-kkxb6-t4a\u017fp-u"))).toBe("8f3a2c19d04e7b6510aa55c3e9f0127d");
+    expect(hex(parseSecretKey("\u0131".repeat(5) + "-" + "\u0131".repeat(5) + "-AAAAA-AAAAA-AAAAA-A"))).toBe(
+      "42108421084200000000000000000000",
+    );
+    expect(hex(parseSecretKey("\u00dfAAA-AAAAA-\ufb00AAA-AAAAA-\ufb06AAA-A"))).toBe("9480000000000a5000000000094c0000");
+    // ß は 2 文字（SS）になるので、27 文字になって読まない。
+    expect(parseSecretKey("\u00dfAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A")).toBeNull();
+  });
+
   it("16 バイトでなければ表記しない", () => {
     expect(() => formatSecretKey(new Uint8Array(15))).toThrow();
   });

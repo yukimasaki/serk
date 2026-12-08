@@ -156,6 +156,21 @@ pub const SECRET_KEY_TEXT_ACCEPTED: &[(&str, &str)] = &[
         "\u{feff}PI73A\t5GOVO\u{3000}6WVT4\u{a0}D4AAE-HAJ5U-Q",
         "7a3fb074ceabbd6acf83e00043813da4",
     ),
+    // 変更前の WebUI は `toUpperCase()` で読んでいたので、大文字にすると base32 の文字になる文字も読む。
+    // ドットなしの i（U+0131）は I、長い s（U+017F）は S。
+    (
+        "r45cy-goqjz-5wkef-kkxb6-t4a\u{017f}p-u",
+        "8f3a2c19d04e7b6510aa55c3e9f0127d",
+    ),
+    (
+        "\u{0131}\u{0131}\u{0131}\u{0131}\u{0131}-\u{0131}\u{0131}\u{0131}\u{0131}\u{0131}-AAAAA-AAAAA-AAAAA-A",
+        "42108421084200000000000000000000",
+    ),
+    // ß（U+00DF）は SS、合字 ﬀ（U+FB00）は FF、ﬆ（U+FB06）は ST の 2 文字として読む。
+    (
+        "\u{00df}AAA-AAAAA-\u{fb00}AAA-AAAAA-\u{fb06}AAA-A",
+        "9480000000000a5000000000094c0000",
+    ),
 ];
 
 /// 読まない入力。
@@ -174,8 +189,12 @@ pub const SECRET_KEY_TEXT_REJECTED: &[&str] = &[
     // 末尾の余り 2 ビットが 0 でない（4 は 11100、5 は 11101、B は 00001）。
     "AAAQE-AYEAU-DAOCA-JBIFQ-YDIOB-5",
     "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-B",
-    // 全角の英数字（ASCII の大文字・小文字の区別をなくすだけで、全角は読まない）。
+    // 全角の英数字（大文字にしても全角のままなので読まない。変更前の WebUI も読まなかった）。
     "ＡＡＡＡＡ-AAAAA-AAAAA-AAAAA-AAAAA-A",
+    // ß は 2 文字（SS）になるので、これは 27 文字になる。
+    "\u{00df}AAAA-AAAAA-AAAAA-AAAAA-AAAAA-A",
+    // ケルビン記号（U+212A）は大文字のままで K にならない（変更前の WebUI も読まなかった）。
+    "\u{212a}AAAA-AAAAA-AAAAA-AAAAA-AAAAA-A",
 ];
 
 /// 16 進文字列をバイト列にする（golden vector の定数専用。不正な入力は空のバイトとして扱う）。

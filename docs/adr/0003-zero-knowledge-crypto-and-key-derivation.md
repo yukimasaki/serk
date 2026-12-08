@@ -28,7 +28,7 @@
 - **表記**：RFC 4648 の base32（アルファベット `A`〜`Z`・`2`〜`7`、大文字、パディング `=` なし）で 26 文字にし、5 文字ずつ `-` で区切る（`XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X`、31 文字）
 - **解釈**：
   - `-` と空白（Unicode の White_Space と U+FEFF）を読み飛ばす。区切りの位置は問わない
-  - 英字の大文字・小文字を区別しない（ASCII の範囲だけ。全角の英数字は読まない）
+  - 英字の大文字・小文字を区別しない。あわせて、`serk-core` にまとめる前の WebUI が入力全体に `toUpperCase()` をかけて読んでいたので、それで base32 の文字になった 10 文字も読む：`ß`（U+00DF）→ `SS`、`ı`（U+0131）→ `I`、`ſ`（U+017F）→ `S`、合字 `ﬀ`〜`ﬆ`（U+FB00〜U+FB06）→ `FF`・`FI`・`FL`・`FFI`・`FFL`・`ST`・`ST`。この表は固定し（`serk_core::secret_key::SPECIAL_UPPERCASE`）、Unicode の版が上がっても増やさない。全角の英数字など、ほかの文字は読まない
   - 区切りを除いて 26 文字ちょうどでなければ読まない
   - 26 文字 × 5 ビット − 128 ビットの余り 2 ビット（最後の文字の下位 2 ビット）は 0 でなければ読まない。1 つの鍵の表記を 1 つにするため
 - **互換**：`serk-core` にまとめる前に WebUI（TypeScript）と CLI（Rust）がそれぞれ作った表記を、golden vector（`serk_core::test_vectors::SECRET_KEY_TEXT_VECTORS`）に入れ、ネイティブと WASM の両方のテストで読み書きを確かめる。規則を変えて、控え済みの Secret Key が読めなくなる変更はしない

@@ -5,7 +5,8 @@
 //! - 表記：RFC 4648 の base32（大文字、パディングなし）で 26 文字にし、5 文字ずつ `-` で区切る
 //!   （`XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X`）
 //! - 解釈：`-` と空白（Unicode の White_Space と U+FEFF）を読み飛ばし、英字の大文字・小文字を区別しない。
-//!   26 文字 × 5 ビット − 128 ビットの余り 2 ビットは 0 でなければならない（1 つの鍵の表記を 1 つにするため）
+//!   変更前の WebUI（`toUpperCase()`）で base32 の文字になった 10 文字（[`SPECIAL_UPPERCASE`]。`ı`（U+0131）は
+//!   `I`、`ß`（U+00DF）は `SS`）も読む。26 文字 × 5 ビット − 128 ビットの余り 2 ビットは 0 でなければならない（1 つの鍵の表記を 1 つにするため）
 //!
 //! エラーには入力を含めない（入力は秘密の値そのもの）。
 
@@ -30,9 +31,36 @@ fn is_separator(c: char) -> bool {
     c == '-' || c.is_whitespace() || c == '\u{feff}'
 }
 
-/// base32 の 1 文字を 5 ビットの値にする。英字は大文字・小文字を区別しない。
-fn decode_char(c: char) -> Option<u32> {
-    match c.to_ascii_uppercase() {
+/// ASCII の英数字以外で、変更前の WebUI の `toUpperCase()` が base32 の文字だけにした文字と、その結果。
+///
+/// Bun（JavaScriptCore）で U+0000〜U+10FFFF のすべてに `toUpperCase()` をかけて洗い出した。
+/// `char::to_uppercase` を使わずに表で持つのは、結果がツールチェーンの Unicode の版で変わらないようにするため
+/// （新しい Unicode では U+1DF95 も `SS` になる）。読める入力を変えるときは ADR 0003 も直す。
+pub const SPECIAL_UPPERCASE: &[(char, &str)] = &[
+    ('\u{00df}', "SS"),
+    ('\u{0131}', "I"),
+    ('\u{017f}', "S"),
+    ('\u{fb00}', "FF"),
+    ('\u{fb01}', "FI"),
+    ('\u{fb02}', "FL"),
+    ('\u{fb03}', "FFI"),
+    ('\u{fb04}', "FFL"),
+    ('\u{fb05}', "ST"),
+    ('\u{fb06}', "ST"),
+];
+
+/// 1 文字を大文字にする。ASCII の英字は大文字に、[`SPECIAL_UPPERCASE`] の文字は表の文字列にし、
+/// ほかの文字はそのまま返す（base32 の文字ではないので、読むときに断られる）。
+fn uppercase(c: char, buf: &mut [u8; 4]) -> &str {
+    match SPECIAL_UPPERCASE.iter().find(|(from, _)| *from == c) {
+        Some((_, upper)) => upper,
+        None => c.to_ascii_uppercase().encode_utf8(buf),
+    }
+}
+
+/// 大文字化した base32 の 1 文字を 5 ビットの値にする。
+fn decode_upper(c: char) -> Option<u32> {
+    match c {
         u @ 'A'..='Z' => Some(u32::from(u) - u32::from('A')),
         d @ '2'..='7' => Some(u32::from(d) - u32::from('2') + 26),
         _ => None,
@@ -97,20 +125,25 @@ impl SecretKey {
                 if is_separator(c) {
                     continue;
                 }
-                let v = decode_char(c).ok_or(Error::MalformedSecretKey)?;
-                count += 1;
-                if count > SECRET_KEY_CHARS {
-                    return Err(Error::MalformedSecretKey);
+                // 変更前の WebUI は入力全体に `toUpperCase()` をかけてから読んでいたので、同じ大文字化を
+                // してから読む（`ß` は 2 文字の `SS` になる）。
+                let mut buf = [0u8; 4];
+                for upper in uppercase(c, &mut buf).chars() {
+                    let v = decode_upper(upper).ok_or(Error::MalformedSecretKey)?;
+                    count += 1;
+                    if count > SECRET_KEY_CHARS {
+                        return Err(Error::MalformedSecretKey);
+                    }
+                    value = (value << 5) | v;
+                    bits += 5;
+                    if bits >= 8 {
+                        // 26 文字なら 16 バイトちょうどで止まるので、index は範囲を超えない。
+                        out[index] = ((value >> (bits - 8)) & 0xff) as u8;
+                        index += 1;
+                        bits -= 8;
+                    }
+                    value &= (1 << bits) - 1;
                 }
-                value = (value << 5) | v;
-                bits += 5;
-                if bits >= 8 {
-                    // 26 文字なら 16 バイトちょうどで止まるので、index は範囲を超えない。
-                    out[index] = ((value >> (bits - 8)) & 0xff) as u8;
-                    index += 1;
-                    bits -= 8;
-                }
-                value &= (1 << bits) - 1;
             }
             // 余りのビットは 0 でなければならない。
             if count != SECRET_KEY_CHARS || index != SECRET_KEY_LEN || value != 0 {
@@ -156,6 +189,32 @@ mod tests {
         let err = SecretKey::parse("AAAQE-AYEAU-DAOCA-JBIFQ-YDIOB-5").unwrap_err();
         assert_eq!(err, Error::MalformedSecretKey);
         assert!(!err.to_string().contains("AAAQE"));
+    }
+
+    /// 表の文字は、Rust の Unicode の大文字化でも同じ文字列になる（表の写し間違いを見つける）。
+    #[test]
+    fn special_uppercase_matches_unicode() {
+        for (c, upper) in SPECIAL_UPPERCASE {
+            assert_eq!(c.to_uppercase().collect::<String>(), *upper, "{c:?}");
+            assert!(upper.chars().all(|u| decode_upper(u).is_some()), "{c:?}");
+        }
+    }
+
+    /// ASCII の英数字と表の文字のほかに、base32 として読める文字は無い。
+    #[test]
+    fn only_ascii_and_the_table_are_read() {
+        let mut buf = [0u8; 4];
+        let read: Vec<char> = (0..=0x10_ffffu32)
+            .filter_map(char::from_u32)
+            .filter(|c| !c.is_ascii_alphanumeric())
+            .filter(|&c| {
+                uppercase(c, &mut buf)
+                    .chars()
+                    .all(|u| decode_upper(u).is_some())
+            })
+            .collect();
+        let table: Vec<char> = SPECIAL_UPPERCASE.iter().map(|(c, _)| *c).collect();
+        assert_eq!(read, table);
     }
 
     #[test]
