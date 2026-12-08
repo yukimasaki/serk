@@ -2197,3 +2197,182 @@ async fn malformed_auth_keys_are_rejected_and_tokens_come_back_as_json() {
     assert!(tokens["access_token"].as_str().unwrap().len() > 40);
     assert!(tokens["refresh_token"].as_str().unwrap().len() > 40);
 }
+
+// ---------------------------------------------------------------------------
+// 削除記録の保持期間（#15）と KDF の既定の固定（#17）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn expired_tombstones_are_purged_and_old_cursors_get_410() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            tombstone_retention: Some(std::time::Duration::from_secs(90 * 24 * 60 * 60)),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "tomb@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &vk, "v", "old", "x").await;
+    create_item(&app, &token, &vk, "v", "new", "y").await;
+    create_item(&app, &token, &vk, "v", "live", "z").await;
+    // 削除の前に同期した端末のカーソル。
+    let before = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+    for id in ["old", "new"] {
+        let v = item_version(&app, &token, "v", id).await;
+        let res = app
+            .call(
+                Method::DELETE,
+                &format!("/api/v1/vaults/v/items/{id}?purge=true"),
+                Some(&token),
+                Some(v),
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::NO_CONTENT);
+    }
+    let old_seq: i64 =
+        sqlx::query_scalar("SELECT change_seq FROM tombstones WHERE item_id = 'old'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    // old の削除記録だけを 91 日前のものにする。
+    let day = 24 * 60 * 60 * 1000_i64;
+    sqlx::query("UPDATE tombstones SET deleted_at = deleted_at - ? WHERE item_id = 'old'")
+        .bind(91 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let latest = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+
+    serk_server::run_maintenance(&state).await.unwrap();
+    let left: Vec<String> = sqlx::query_scalar("SELECT item_id FROM tombstones")
+        .fetch_all(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, vec!["new"]);
+
+    // 消した記録より前のカーソルは 410。全件の取り直し（since=0）は通る。
+    let res = sync(&app, &token, before).await;
+    assert_eq!(res.status, StatusCode::GONE, "{}", res.raw);
+    assert_eq!(res.body["error"], "cursor_expired");
+    let full = sync(&app, &token, 0).await;
+    assert_eq!(full.status, StatusCode::OK);
+    assert_eq!(ids(&full.body, "items"), vec!["live"]);
+    // 消した記録の番号ちょうどからは、残っている削除記録を受け取れる。
+    let res = sync(&app, &token, old_seq).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let deleted: Vec<&str> = res.body["deleted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["item_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(deleted, vec!["new"]);
+    assert_eq!(sync(&app, &token, latest).await.status, StatusCode::OK);
+
+    // 掃除をもう一度流しても、下限は下がらない。
+    serk_server::run_maintenance(&state).await.unwrap();
+    assert_eq!(sync(&app, &token, before).await.status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn tombstones_are_kept_when_retention_is_off() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            tombstone_retention: None,
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "keep@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &vk, "v", "a", "x").await;
+    let before = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+    let v = item_version(&app, &token, "v", "a").await;
+    app.call(
+        Method::DELETE,
+        "/api/v1/vaults/v/items/a?purge=true",
+        Some(&token),
+        Some(v),
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE tombstones SET deleted_at = 0")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+    let res = sync(&app, &token, before).await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.body["deleted"].as_array().unwrap().len(), 1);
+}
+
+/// KDF の既定を後から変えても、存在しないアカウントへの `kdf-params` の応答は登録済みの
+/// アカウントと同じコストのまま（DB に記録した既定を使う）。
+#[tokio::test]
+async fn changing_the_kdf_default_does_not_reveal_registered_accounts() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let first = AppState::new(pool.clone(), Settings::for_tests())
+        .await
+        .unwrap();
+    let app = TestApp {
+        router: router(first),
+        pool: pool.clone(),
+    };
+    register(&app, &new_client("early@example.com")).await;
+
+    // 既定を変えて起動し直す。
+    let mut changed = Settings::for_tests();
+    changed.default_client_kdf.iterations += 1;
+    let second = AppState::new(pool.clone(), changed).await.unwrap();
+    let app = TestApp {
+        router: router(second),
+        pool,
+    };
+    let ask = |email: &'static str| {
+        let app = &app;
+        async move {
+            app.call(
+                Method::POST,
+                "/api/v1/auth/kdf-params",
+                None,
+                None,
+                Some(json!({ "email": email })),
+            )
+            .await
+            .body
+        }
+    };
+    let real = ask("early@example.com").await;
+    let ghost = ask("ghost@example.com").await;
+    for k in ["memory_kib", "iterations", "parallelism"] {
+        assert_eq!(real[k], ghost[k], "{k}");
+    }
+    // 登録も、記録した既定のコストで受け付ける。
+    let c = new_client("late@example.com");
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_body(&c)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+}

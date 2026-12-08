@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-08
-- 関連: [ADR 0002](0002-architecture-and-tech-stack.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[#1](https://github.com/yukimasaki/serk/issues/1)
+- 関連: [ADR 0002](0002-architecture-and-tech-stack.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[#1](https://github.com/yukimasaki/serk/issues/1)、[#15](https://github.com/yukimasaki/serk/issues/15)
 
 ## 背景
 
@@ -26,6 +26,22 @@
 ### 3. 端末手放し時の消去（`serk purge`）
 
 - 端末を手放す際やセッション破棄時に、ローカルの暗号化キャッシュ・設定・セッション情報を一括消去してエージェントをロックする `serk purge` コマンドを提供する
+
+### 4. 削除記録の保持期間と 410（2026-12-09 追記、#15）
+
+完全削除した Vault とアイテムは、削除記録（`tombstones` テーブル）として差分同期でクライアントに伝える。削除記録は増え続けないよう、保持期間を過ぎたら消す。
+
+- 保持期間は既定 90 日で、環境変数 `SERK_TOMBSTONE_RETENTION_DAYS` で変える（`0` なら消さない）。定期処理（1 時間ごと）が、`deleted_at` が保持期間より前の削除記録を消す
+- 消した削除記録の `change_seq` の最大値を、ユーザーごとに `users.tombstone_floor` に残す。この値は減らない
+- `GET /api/v1/sync?since=<cursor>` は、`0 < since < tombstone_floor` のとき `410 Gone`（`{"error": "cursor_expired"}`）を返す。そのクライアントは、消した削除記録を受け取れないため、手元のデータから消すべきものが分からない
+- 410 を受けたクライアントは、手元のキャッシュを捨てて `since=0` から全件を取り直す。サーバの同期カウンタより先のカーソル（`cursor_ahead`）と同じ扱いで、エラーのコードで分けない
+- `since=0` と `since >= tombstone_floor` は、これまでどおり差分を返す
+- 保持期間より長く同期していなかった端末だけが全件を取り直す。保持期間は、リフレッシュトークンの有効期間（30 日）より長くしておく。トークンが切れずに同期を続けている端末では、全件の取り直しが起きない
+
+却下した案：
+
+- **全端末が受け取ったら消す**：端末ごとの最後のカーソルをサーバが持つ必要があり、使われなくなった端末（手放した、`serk purge` せずに消えた）がいると、いつまでも消せない
+- **消した範囲を 410 で知らせずに差分を返す**：消した削除記録の分だけ、クライアントに消したはずの Vault やアイテムが残り続ける
 
 ## 却下した案
 

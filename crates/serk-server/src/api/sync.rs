@@ -21,6 +21,11 @@
 //!
 //! ページの範囲より前に作られた Vault は、前のページで届いている。
 //!
+//! 削除記録は、保持期間（`Settings::tombstone_retention`）を過ぎると定期処理
+//! （[`purge_expired_tombstones`]）が消す。消した記録の番号の最大値は `users.tombstone_floor`
+//! に残し、`0 < since < tombstone_floor` の問い合わせには 410（`cursor_expired`）を返す。
+//! そのクライアントは消えた削除記録を受け取れないので、全件（`since=0`）を取り直す。
+//!
 //! ページの境目は、索引（`vaults_user_cursor`・`vaults_user_generation`・
 //! `items_user_version`・`tombstones_user_change`）を番号順に、上限 + 1 件まで読んで決める。
 //! 表の行や暗号文は、決めた範囲の分だけ読む。
@@ -32,8 +37,9 @@ use serde::{Deserialize, Serialize};
 use crate::AppState;
 use crate::api::auth::AuthUser;
 use crate::api::items::{ITEM_COLUMNS, Item};
-use crate::api::page::{Candidate, ROW_OVERHEAD, merge_sources, plan_page};
+use crate::api::page::{Candidate, ROW_OVERHEAD, merge_sources, plan_page, row_budget};
 use crate::api::vaults::{VAULT_COLUMNS, Vault};
+use crate::db;
 use crate::error::{ApiError, ApiResult};
 
 #[derive(Deserialize)]
@@ -85,17 +91,22 @@ pub async fn sync(
         return Err(ApiError::BadRequest("invalid_cursor"));
     }
     let max_changes = state.settings.page_max_changes.max(1);
-    let max_bytes = i64::try_from(state.settings.page_max_bytes).unwrap_or(i64::MAX);
+    let max_bytes = row_budget(state.settings.page_max_bytes);
 
     // 一貫した断面を読むため、読み取りもトランザクションにまとめる。
     let mut tx = state.pool.begin().await?;
-    let current: i64 = sqlx::query_scalar("SELECT sync_seq FROM users WHERE id = ?")
-        .bind(user.user_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (current, floor): (i64, i64) =
+        sqlx::query_as("SELECT sync_seq, tombstone_floor FROM users WHERE id = ?")
+            .bind(user.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
     if q.since > current {
         // 別のサーバや作り直した DB のカーソル。全件を取り直してもらう。
         return Err(ApiError::Gone("cursor_ahead"));
+    }
+    if q.since > 0 && q.since < floor {
+        // このカーソルより後の削除記録を、保持期間を過ぎたので消している。全件を取り直してもらう。
+        return Err(ApiError::Gone("cursor_expired"));
     }
 
     // 暗号文を読む前に、索引だけからページの終わりを決める。
@@ -158,6 +169,37 @@ pub async fn sync(
         items,
         deleted,
     }))
+}
+
+/// 保持期間を過ぎた削除記録を消し、消した件数を返す。
+///
+/// ユーザーごとに、消した記録の番号の最大値を `users.tombstone_floor` に残す（差分同期は、
+/// それより前のカーソルに 410 を返す）。記録の更新と削除は 1 つのトランザクションで行う。
+pub async fn purge_expired_tombstones(
+    pool: &sqlx::SqlitePool,
+    retention: std::time::Duration,
+) -> Result<u64, sqlx::Error> {
+    let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+    let cutoff = db::now_ms().saturating_sub(retention_ms);
+    let mut tx = db::begin_write(pool).await?;
+    sqlx::query(
+        "UPDATE users
+         SET tombstone_floor = max(tombstone_floor,
+             (SELECT max(change_seq) FROM tombstones t
+              WHERE t.user_id = users.id AND t.deleted_at <= ?))
+         WHERE id IN (SELECT user_id FROM tombstones WHERE deleted_at <= ?)",
+    )
+    .bind(cutoff)
+    .bind(cutoff)
+    .execute(&mut *tx)
+    .await?;
+    let purged = sqlx::query("DELETE FROM tombstones WHERE deleted_at <= ?")
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(purged)
 }
 
 #[cfg(test)]
