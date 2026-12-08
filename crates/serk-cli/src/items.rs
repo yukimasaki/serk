@@ -11,7 +11,7 @@ use std::io::{IsTerminal as _, Read as _, Write as _};
 use anyhow::Context as _;
 use base64::Engine as _;
 use serk_core::{Field, FieldType, ItemPayload, Section};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::api::ItemDto;
 use crate::session::{self, Ctx};
@@ -163,8 +163,10 @@ fn read_values(ctx: &Ctx, specs: &[FieldSpec]) -> anyhow::Result<Vec<Zeroizing<S
 fn set_field(payload: &mut ItemPayload, name: &str, value: &str, ty: Option<FieldType>) {
     for section in &mut payload.sections {
         if let Some(f) = section.fields.iter_mut().find(|f| f.name == name) {
-            f.value.clear();
-            f.value.push_str(value);
+            // 古い値は、容量の全体をゼロ化してから捨てる（`clear` は中身を消さず、
+            // 長い値を足すと古い領域がそのまま解放されるため）。
+            f.value.zeroize();
+            f.value = value.to_owned();
             if let Some(ty) = ty {
                 f.field_type = ty;
             }
@@ -299,10 +301,13 @@ pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<
             v.id
         );
     }
+    let id = new_id()?;
+    // エージェントの方式では、サーバに作る前に、新しい Vault への書き込みを承認させる
+    // （拒否されたら作らない）。
+    store.keys().authorize_new_vault(&id)?;
     let cache = store.cache.clone();
     drop(store);
     let master = session::master_key(ctx, &mut account, &cache)?;
-    let id = new_id()?;
     let vk = serk_core::generate_vault_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let wrapped =
         serk_core::wrap_vault_key(&master, &id, &vk).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -626,6 +631,8 @@ pub fn item_restore(
                 found.item.deleted_at.is_some(),
                 "このアイテムはゴミ箱にありません（過去の版に戻すときは --revision を付けてください）"
             );
+            // ゴミ箱に入れたあとに、同じタイトルのアイテムが作られていることがある。
+            ensure_title_free(&store, &v, &found.payload.title, Some(&found.item.id))?;
             store.keys().authorize_write(&v, &found.item.id)?;
             session::with_api(&ctx.home, &account, |api| {
                 api.restore_item(&v.id, &found.item.id, found.item.version)
@@ -657,6 +664,10 @@ pub fn item_restore(
                 store
                     .keys()
                     .decrypt_revision(&v, &found.item.id, rev, &r.encrypted_payload)?;
+            // 改名する前の版に戻すと、ほかのアイテムとタイトルが重なることがある。
+            if old.title != found.payload.title {
+                ensure_title_free(&store, &v, &old.title, Some(&found.item.id))?;
+            }
             let updated = update(ctx, &account, &store, &found, &old)?;
             after_write(ctx, &account);
             println!(

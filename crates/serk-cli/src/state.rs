@@ -125,10 +125,6 @@ impl Home {
         self.write(SESSION, session)
     }
 
-    pub fn remove_session(&self) -> anyhow::Result<bool> {
-        self.remove(SESSION)
-    }
-
     pub fn load_cache(&self) -> anyhow::Result<Cache> {
         Ok(self.read(CACHE)?.unwrap_or_default())
     }
@@ -142,7 +138,7 @@ impl Home {
     pub fn purge(&self) -> (Vec<&'static str>, Vec<String>) {
         let mut removed = Vec::new();
         let mut failed = Vec::new();
-        for name in [CACHE, SESSION, ACCOUNT, SESSION_LOCK] {
+        for name in [CACHE, SESSION, ACCOUNT, SESSION_LOCK, CACHE_LOCK] {
             match self.remove(name) {
                 Ok(true) => removed.push(name),
                 Ok(false) => {}
@@ -154,12 +150,18 @@ impl Home {
         (removed, failed)
     }
 
-    /// セッションのファイルのプロセス間のロック（`flock`）。
+    /// プロセス間のロック（`flock`）を取る。戻り値を捨てると外れる。
+    ///
+    /// - `session.lock`：トークンの取り替えと、`session.json` の削除
+    /// - `cache.lock`：キャッシュの読み込みから同期・保存まで
+    ///
+    /// 同じプロセスでも、別に開いたファイルの `flock` は互いに待つ。両方を取るときは、
+    /// いつも `cache.lock` を先に取る（逆の順で取る処理は無い）。
     #[cfg(target_os = "linux")]
-    fn lock_file(&self) -> anyhow::Result<std::fs::File> {
+    fn lock(&self, name: &str) -> anyhow::Result<DirLock> {
         use std::os::unix::fs::OpenOptionsExt as _;
         self.ensure_dir()?;
-        let path = self.path(SESSION_LOCK);
+        let path = self.path(name);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -171,22 +173,35 @@ impl Home {
             .with_context(|| format!("{} を開けません", path.display()))?;
         rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
             .with_context(|| format!("{} をロックできません", path.display()))?;
-        Ok(file)
+        Ok(DirLock(Some(file)))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn lock(&self, _name: &str) -> anyhow::Result<DirLock> {
+        Ok(DirLock(None))
+    }
+
+    /// キャッシュの読み込みから保存までを、ほかのプロセスと直列にするロック。
+    pub fn lock_cache(&self) -> anyhow::Result<DirLock> {
+        self.lock(CACHE_LOCK)
+    }
+
+    /// セッションのロックを取ってから `session.json` を消す（ほかのプロセスのトークンの
+    /// 取り替えと重ならないように）。
+    pub fn remove_session(&self) -> anyhow::Result<bool> {
+        let _guard = self.lock(SESSION_LOCK)?;
+        self.remove(SESSION)
     }
 }
 
+/// [`Home::lock_cache`] などのロック。ドロップで外れる。
+pub struct DirLock(#[allow(dead_code)] Option<std::fs::File>);
+
 impl crate::api::SessionStore for Home {
     fn lock_session(&self) -> Result<Box<dyn std::any::Any>, String> {
-        #[cfg(target_os = "linux")]
-        {
-            self.lock_file()
-                .map(|f| Box::new(f) as Box<dyn std::any::Any>)
-                .map_err(|e| format!("{e:#}"))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok(Box::new(()))
-        }
+        self.lock(SESSION_LOCK)
+            .map(|l| Box::new(l) as Box<dyn std::any::Any>)
+            .map_err(|e| format!("{e:#}"))
     }
 
     fn load_session(&self) -> Result<Option<Session>, String> {
@@ -202,6 +217,7 @@ const ACCOUNT: &str = "account.json";
 const SESSION: &str = "session.json";
 const CACHE: &str = "cache.json";
 const SESSION_LOCK: &str = "session.lock";
+const CACHE_LOCK: &str = "cache.lock";
 
 /// 解錠の方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

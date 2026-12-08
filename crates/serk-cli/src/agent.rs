@@ -411,12 +411,12 @@ impl Link {
     pub fn authorize(
         &mut self,
         vault_id: &str,
-        item_id: &str,
+        item_id: Option<&str>,
         operation: &str,
     ) -> Result<(), AgentError> {
         let mut req = Req::new("authorize");
         req.vault_id = Some(vault_id);
-        req.item_id = Some(item_id);
+        req.item_id = item_id;
         req.operation = Some(operation);
         self.roundtrip(req).map(drop)
     }
@@ -591,31 +591,63 @@ pub fn install_bridge() -> anyhow::Result<PathBuf> {
 }
 
 /// Windows の `%LOCALAPPDATA%` を、WSL から見たパスで返す。
-fn windows_local_appdata() -> anyhow::Result<PathBuf> {
-    let out = Command::new("cmd.exe")
-        .args(["/d", "/c", "echo %LOCALAPPDATA%"])
+///
+/// `cmd.exe` の出力は Windows のコードページ（日本語の環境では Shift_JIS など）で、利用者の
+/// フォルダ名に日本語があると UTF-8 として読めない。PowerShell に出力のエンコーディングを
+/// UTF-8 に決めさせてから、既知のフォルダのパスを出させる。
+pub fn windows_local_appdata() -> anyhow::Result<PathBuf> {
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+             [Environment]::GetFolderPath('LocalApplicationData')",
+        ])
         .current_dir("/")
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .map_err(|e| AgentError::Spawn {
-            exe: "cmd.exe".into(),
+            exe: "powershell.exe".into(),
             reason: e.to_string(),
         })?;
-    let win = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     anyhow::ensure!(
-        out.status.success() && !win.is_empty() && !win.contains('%'),
+        out.status.success(),
         "Windows の %LOCALAPPDATA% を調べられません"
     );
+    let win = decode_windows_path(&out.stdout)?;
     let out = Command::new("wslpath")
         .args(["-u", &win])
         .output()
         .context("wslpath を実行できません")?;
-    let unix = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     anyhow::ensure!(
-        out.status.success() && !unix.is_empty(),
+        out.status.success(),
+        "%LOCALAPPDATA% を WSL のパスに変えられません"
+    );
+    let unix = String::from_utf8(out.stdout)
+        .map_err(|_| anyhow::anyhow!("wslpath の出力が UTF-8 ではありません"))?;
+    let unix = unix.trim_end_matches(['\r', '\n']);
+    anyhow::ensure!(
+        !unix.is_empty(),
         "%LOCALAPPDATA% を WSL のパスに変えられません"
     );
     Ok(PathBuf::from(unix))
+}
+
+/// PowerShell が UTF-8 で出したパスを読む。BOM と末尾の改行を除く。UTF-8 でなければ、
+/// 文字化けしたパスを使わずにエラーにする。
+fn decode_windows_path(stdout: &[u8]) -> anyhow::Result<String> {
+    let bytes = stdout.strip_prefix(b"\xef\xbb\xbf").unwrap_or(stdout);
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("Windows の %LOCALAPPDATA% を UTF-8 で読めません"))?;
+    let path = text.trim_end_matches(['\r', '\n']).trim();
+    // `C:\...` の形（ドライブ名とコロン、続けて区切り）だけを受け付ける。
+    let ok = path.len() >= 3
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && &path.as_bytes()[1..3] == b":\\";
+    anyhow::ensure!(ok, "Windows の %LOCALAPPDATA% の形が想定と違います");
+    Ok(path.to_owned())
 }
 
 #[cfg(test)]
@@ -663,6 +695,33 @@ mod tests {
         assert_eq!(line.len(), line.capacity());
         let json: serde_json::Value = serde_json::from_slice(&line[..line.len() - 1]).unwrap();
         assert_eq!(json["cmd"], "store_key");
+    }
+
+    #[test]
+    fn windows_paths_are_decoded_as_utf8_without_mojibake() {
+        let jp = "C:\\Users\\山田\\AppData\\Local";
+        let mut out = b"\xef\xbb\xbf".to_vec();
+        out.extend_from_slice(jp.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        assert_eq!(decode_windows_path(&out).unwrap(), jp);
+        assert_eq!(
+            decode_windows_path(b"C:\\Users\\dev\\AppData\\Local\r\n").unwrap(),
+            "C:\\Users\\dev\\AppData\\Local"
+        );
+        // Shift_JIS で書かれた「山田」（UTF-8 ではない）は、化けたまま使わずに断る。
+        let sjis = b"C:\\Users\\\x8eR\x93c\\AppData\\Local\r\n";
+        assert!(decode_windows_path(sjis).is_err());
+        assert!(decode_windows_path(b"%LOCALAPPDATA%\r\n").is_err());
+        assert!(decode_windows_path(b"").is_err());
+    }
+
+    /// WSL2 の実機でだけ流す（`cargo test -- --ignored`）。
+    #[test]
+    #[ignore = "WSL2 の実機で、PowerShell を起動して確かめる"]
+    fn local_appdata_resolves_on_wsl() {
+        let p = windows_local_appdata().unwrap();
+        assert!(p.is_dir(), "{}", p.display());
+        assert!(p.to_string_lossy().starts_with("/mnt/"), "{}", p.display());
     }
 
     #[test]

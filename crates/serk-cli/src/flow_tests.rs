@@ -252,3 +252,100 @@ fn purge_removes_files_even_when_they_are_corrupt() {
     session::purge(&ctx, true).unwrap();
     assert!(!f.home.dir().exists());
 }
+
+/// 2 回目のレビューの P2：Vault は、エージェントの書き込みの承認を得てからサーバに作る。
+#[test]
+fn vault_is_created_only_after_the_agent_approves_the_write() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let fake = f.use_fake_agent();
+    fake.deny(true);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    let err = items::vault_create(&ctx, "prod", "").unwrap_err();
+    assert!(
+        format!("{err:#}").contains("承認されませんでした"),
+        "{err:#}"
+    );
+    assert!(f.server_state().vaults.is_empty());
+    assert!(fake.log().iter().any(|l| l.starts_with("authorize")));
+    // 承認より先にパスワードを聞いていない。
+    fake.deny(false);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    items::vault_create(&ctx, "prod", "").unwrap();
+    assert_eq!(f.server_state().vaults.len(), 1);
+}
+
+/// 2 回目のレビューの P2：キャッシュの読み込みから保存までを、状態のフォルダのロックで直列にする。
+#[test]
+fn sync_waits_for_the_cache_lock() {
+    let f = Fixture::new(Mode::Keyring);
+    let guard = f.home.lock_cache().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let home = f.home.clone();
+    let account = f.account.clone();
+    let t = std::thread::spawn(move || {
+        let r = session::sync_now(&home, &account).map(|_| ());
+        tx.send(()).unwrap();
+        r
+    });
+    // ほかの処理がロックを持つあいだは、読み込みも保存もしない。
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .is_err()
+    );
+    drop(guard);
+    rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    t.join().unwrap().unwrap();
+}
+
+/// 2 回目のレビューの P2：ほかのプロセスが `session.json` を消したあと、手元に読み込んであった
+/// セッションのトークンを取り替えて、ファイルを作り直さない。
+#[test]
+fn refresh_does_not_resurrect_a_removed_session() {
+    let f = Fixture::new(Mode::Keyring);
+    let mut session = f.home.load_session().unwrap().unwrap();
+    session.access_expires_at = 0;
+    assert!(f.home.remove_session().unwrap());
+    let client = crate::api::Client::new(&f.account.server);
+    let mut api = crate::api::Authed::with_store(&client, session, &f.home);
+    let err = api.sync(0).err().unwrap();
+    assert!(matches!(err, crate::api::ApiError::SessionExpired), "{err}");
+    assert!(f.home.load_session().unwrap().is_none());
+}
+
+/// 2 回目のレビューの P2：ゴミ箱からの復元と、改名前の版への復元でも、タイトルの重なりを断る。
+#[test]
+fn restore_refuses_titles_that_are_now_taken() {
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (old, _) = f.create_item(&vid, "api");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    items::item_delete(&ctx, Some(&vid), &old, false).unwrap();
+    f.create_item(&vid, "api");
+    let err = items::item_restore(&ctx, Some(&vid), &old, None).unwrap_err();
+    assert!(err.to_string().contains("同じタイトル"), "{err:#}");
+    assert!(
+        f.server_state()
+            .item(&vid, &old)
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+
+    // 改名する前の版に戻すと、別のアイテムと重なる。
+    let (b, _) = f.create_item(&vid, "db");
+    let rename = EditOptions {
+        title: Some("db2".into()),
+        ..no_edit()
+    };
+    items::item_edit(&ctx, Some(&vid), &b, &rename).unwrap();
+    f.create_item(&vid, "db");
+    let before = f.server_state().item(&vid, &b).unwrap().version;
+    let rev = {
+        let r = session::with_api(&f.home, &f.account, |api| api.revisions(&vid, &b)).unwrap();
+        r[0].revision_number
+    };
+    let err = items::item_restore(&ctx, Some(&vid), &b, Some(rev)).unwrap_err();
+    assert!(err.to_string().contains("同じタイトル"), "{err:#}");
+    assert_eq!(f.server_state().item(&vid, &b).unwrap().version, before);
+}

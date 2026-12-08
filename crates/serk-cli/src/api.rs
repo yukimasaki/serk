@@ -448,12 +448,15 @@ impl<'a> Authed<'a> {
         };
         let _guard = store.lock_session().map_err(ApiError::Local)?;
         // ロックを待つあいだに、ほかのプロセスが取り替えていれば、それを使う。
-        if let Some(disk) = store.load_session().map_err(ApiError::Local)? {
-            if *disk.refresh_token != *self.session.refresh_token {
-                self.session = disk;
-                self.refreshed = true;
-                return Ok(());
-            }
+        // `session.json` の削除も同じロックの中で行われる（`Home::remove_session`）。
+        // `session.json` が消えていれば（ほかのプロセスがログアウトした）、取り替えて作り直さない。
+        let Some(disk) = store.load_session().map_err(ApiError::Local)? else {
+            return Err(ApiError::SessionExpired);
+        };
+        if *disk.refresh_token != *self.session.refresh_token {
+            self.session = disk;
+            self.refreshed = true;
+            return Ok(());
         }
         self.session = self.client.refresh(&self.session)?;
         self.refreshed = true;

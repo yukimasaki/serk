@@ -90,7 +90,11 @@ pub fn with_api<T>(
 }
 
 /// サーバと同期してキャッシュを保存する。
+///
+/// 読み込みから保存までを `cache.lock` で直列にする。並んで同期したとき、先に古い応答を
+/// 受けた処理が、あとから新しいキャッシュを古いもので上書きしないように。
 pub fn sync_now(home: &Home, account: &Account) -> anyhow::Result<(Cache, SyncOutcome)> {
+    let _guard = home.lock_cache()?;
     let mut cache = home.load_cache()?;
     let outcome = with_api(home, account, |api| sync(api, &mut cache))?;
     home.save_cache(&cache)?;
@@ -275,6 +279,7 @@ fn read_email(ctx: &Ctx, given: Option<String>) -> anyhow::Result<String> {
 /// アカウントを登録し、そのままログインする（WebUI と同じく、登録の API を呼ぶ前に表示する）。
 pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     let server = normalize_server(&args.server)?;
+    keyring::check_timeout(Some(args.timeout))?;
     let email = read_email(ctx, args.email.clone())?;
     check_other_account(&ctx.home, &server, &email)?;
     let mode = choose_mode(args.no_agent);
@@ -334,6 +339,7 @@ fn show_and_confirm_secret_key(ctx: &Ctx, sk: &SecretKey) -> anyhow::Result<()> 
 /// `serk login`。
 pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     let server = normalize_server(&args.server)?;
+    keyring::check_timeout(Some(args.timeout))?;
     let email = read_email(ctx, args.email.clone())?;
     check_other_account(&ctx.home, &server, &email)?;
     let mode = choose_mode(args.no_agent);
@@ -443,11 +449,12 @@ pub(crate) fn keyring_unlock(
     sk: &SecretKey,
     timeout: u64,
 ) -> anyhow::Result<()> {
+    keyring::check_timeout(Some(timeout))?;
     keyring::put(&keyring::name(&account.tag, SECRET), sk.as_bytes(), None)?;
     keyring::put(
         &keyring::name(&account.tag, MASTER),
         master.as_bytes(),
-        Some(timeout.max(1)),
+        Some(timeout),
     )?;
     Ok(())
 }
@@ -587,6 +594,10 @@ pub fn deposit_vault_keys(
 pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     let mut account = ctx.home.account()?;
     account.ensure_logged_in()?;
+    if account.mode == Mode::Keyring {
+        // パスワードを聞く前に、解錠の時間を確かめる。
+        keyring::check_timeout(Some(timeout))?;
+    }
     let cache = cache_for_read(ctx, &account)?;
     match account.mode {
         Mode::Keyring => {

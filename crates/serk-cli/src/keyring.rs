@@ -27,6 +27,20 @@ pub fn put(name: &str, secret: &[u8], timeout_secs: Option<u64>) -> Result<(), K
     imp::put(name, secret, timeout_secs)
 }
 
+/// 期限の秒数を確かめる。カーネルの期限は 32 ビットの秒数なので、0 と `u32::MAX` を超える値は断る。
+pub fn check_timeout(timeout: Option<u64>) -> Result<Option<usize>, KeyringError> {
+    match timeout {
+        None => Ok(None),
+        Some(secs) if (1..=u64::from(u32::MAX)).contains(&secs) => usize::try_from(secs)
+            .map(Some)
+            .map_err(|_| KeyringError("解錠の時間が大きすぎます".into())),
+        Some(_) => Err(KeyringError(format!(
+            "解錠の時間は 1〜{} 秒で指定してください",
+            u32::MAX
+        ))),
+    }
+}
+
 /// 鍵を読む。無い・期限切れなら `None`。
 pub fn get(name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError> {
     imp::get(name)
@@ -39,7 +53,9 @@ pub fn remove(name: &str) -> Result<bool, KeyringError> {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use linux_keyutils::{KeyError, KeyPermissionsBuilder, KeyRing, KeyRingIdentifier, Permission};
+    use linux_keyutils::{
+        Key, KeyError, KeyPermissionsBuilder, KeyRing, KeyRingIdentifier, Permission,
+    };
     use zeroize::Zeroizing;
 
     use super::KeyringError;
@@ -60,21 +76,37 @@ mod imp {
     }
 
     pub fn put(name: &str, secret: &[u8], timeout: Option<u64>) -> Result<(), KeyringError> {
+        let secs = super::check_timeout(timeout)?;
+        put_with(name, secret, |key| {
+            let perms = KeyPermissionsBuilder::builder()
+                .posessor(Permission::ALL)
+                .user(
+                    Permission::VIEW
+                        | Permission::READ
+                        | Permission::WRITE
+                        | Permission::SEARCH
+                        | Permission::SETATTR,
+                )
+                .build();
+            key.set_perms(perms).map_err(err)?;
+            if let Some(secs) = secs {
+                key.set_timeout(secs).map_err(err)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// 鍵を置き、`configure` で権限と期限を付ける。付けられなければ、置いた鍵を無効にする
+    /// （期限の付かない鍵を残すと、ロックしないまま解錠済みとみなされるため）。
+    pub(super) fn put_with(
+        name: &str,
+        secret: &[u8],
+        configure: impl FnOnce(&Key) -> Result<(), KeyringError>,
+    ) -> Result<(), KeyringError> {
         let key = ring()?.add_key(name, secret).map_err(err)?;
-        let perms = KeyPermissionsBuilder::builder()
-            .posessor(Permission::ALL)
-            .user(
-                Permission::VIEW
-                    | Permission::READ
-                    | Permission::WRITE
-                    | Permission::SEARCH
-                    | Permission::SETATTR,
-            )
-            .build();
-        key.set_perms(perms).map_err(err)?;
-        if let Some(secs) = timeout {
-            key.set_timeout(usize::try_from(secs).unwrap_or(usize::MAX))
-                .map_err(err)?;
+        if let Err(e) = configure(&key) {
+            let _ = key.invalidate();
+            return Err(e);
         }
         Ok(())
     }
@@ -158,5 +190,26 @@ mod tests {
         assert!(remove(&n).unwrap());
         assert!(get(&n).unwrap().is_none());
         assert!(!remove(&n).unwrap());
+    }
+
+    #[test]
+    fn out_of_range_timeouts_are_rejected_before_storing() {
+        let n = name(&format!("test{}", std::process::id()), "timeout");
+        for secs in [0, u64::from(u32::MAX) + 1, u64::MAX] {
+            assert!(put(&n, b"v", Some(secs)).is_err(), "{secs}");
+            assert!(get(&n).unwrap_or(None).is_none(), "{secs}");
+        }
+        assert!(check_timeout(Some(u64::from(u32::MAX))).is_ok());
+    }
+
+    #[test]
+    fn a_key_whose_attributes_cannot_be_set_is_invalidated() {
+        let n = name(&format!("test{}", std::process::id()), "attrs");
+        let r = imp::put_with(&n, b"v", |_| Err(KeyringError("失敗".into())));
+        if r.is_ok() {
+            panic!("設定の失敗が返っていません");
+        }
+        // 鍵束が使えない環境では add_key の時点で失敗する。どちらでも鍵は残らない。
+        assert!(get(&n).unwrap_or(None).is_none());
     }
 }

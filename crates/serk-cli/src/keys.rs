@@ -30,8 +30,18 @@ pub fn device_vault_id(tag: &str) -> String {
 }
 
 /// エージェントに預ける Vault Key の `key_id`。
+///
+/// Vault の ID（128 バイトまで）をそのまま足すとエージェントの上限（128 バイト）を超えうるので、
+/// ID の SHA-256 の先頭 16 バイトを 16 進で書いた固定長（`<識別子>:v:<32 桁>`、47 文字）にする。
+/// 端末鍵（`<識別子>:local`）とは形が違うので重ならない。
 pub fn vault_key_id(tag: &str, vault_id: &str) -> String {
-    format!("{tag}:{vault_id}")
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::new()
+        .chain_update(b"serk/v1/agent-vault-key-id")
+        .chain_update(vault_id.as_bytes())
+        .finalize();
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{tag}:v:{hex}")
 }
 
 /// 端末鍵で暗号化するものの `item_id`。
@@ -111,6 +121,18 @@ impl AgentKeys {
             names: None,
             stored: config.stored.clone(),
         }
+    }
+
+    /// 預けたときから世代・版が変わっていないか。変わっていれば、エージェントの鍵は古い
+    /// （作り直された Vault の鍵ではない）ので、その鍵で暗号化しない。
+    fn ensure_current_key(&self, vault: &CachedVault) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.stored.get(&vault.id) == Some(&StoredVault::of(vault)),
+            "エージェントに預けた Vault {} の鍵が古いか、まだ預けていません（作り直されたか、鍵が変わりました）。\
+             `serk unlock` で預け直してから、もう一度実行してください",
+            vault.id
+        );
+        Ok(())
     }
 
     /// 預けたときから世代・版が変わっていない Vault の名前。
@@ -196,7 +218,15 @@ impl Keys {
     pub fn authorize_write(&mut self, vault: &CachedVault, item_id: &str) -> anyhow::Result<()> {
         match self {
             Keys::Local(_) => Ok(()),
-            Keys::Agent(a) => Ok(a.link.authorize(&vault.id, item_id, "write")?),
+            Keys::Agent(a) => Ok(a.link.authorize(&vault.id, Some(item_id), "write")?),
+        }
+    }
+
+    /// 新しい Vault をサーバに作る前に、その Vault への書き込みを承認させる（エージェントの方式だけ）。
+    pub fn authorize_new_vault(&mut self, vault_id: &str) -> anyhow::Result<()> {
+        match self {
+            Keys::Local(_) => Ok(()),
+            Keys::Agent(a) => Ok(a.link.authorize(vault_id, None, "write")?),
         }
     }
 
@@ -237,12 +267,15 @@ impl Keys {
                     .map_err(|e| anyhow::anyhow!("アイテムを暗号化できません: {e}"))?
                     .to_string())
             }
-            Keys::Agent(a) => Ok(a.link.encrypt(
-                &vault_key_id(&a.tag, &vault.id),
-                item_id,
-                Kind::Item,
-                &payload_json(payload)?,
-            )?),
+            Keys::Agent(a) => {
+                a.ensure_current_key(vault)?;
+                Ok(a.link.encrypt(
+                    &vault_key_id(&a.tag, &vault.id),
+                    item_id,
+                    Kind::Item,
+                    &payload_json(payload)?,
+                )?)
+            }
         }
     }
 
@@ -262,12 +295,15 @@ impl Keys {
                         .to_string(),
                 )
             }
-            Keys::Agent(a) => Ok(a.link.encrypt(
-                &vault_key_id(&a.tag, &vault.id),
-                item_id,
-                Kind::History(revision),
-                &payload_json(payload)?,
-            )?),
+            Keys::Agent(a) => {
+                a.ensure_current_key(vault)?;
+                Ok(a.link.encrypt(
+                    &vault_key_id(&a.tag, &vault.id),
+                    item_id,
+                    Kind::History(revision),
+                    &payload_json(payload)?,
+                )?)
+            }
         }
     }
 
@@ -330,6 +366,50 @@ mod tests {
             },
             vk,
         )
+    }
+
+    #[test]
+    fn vault_key_ids_are_fixed_length_and_distinct() {
+        let long = "x".repeat(128);
+        let a = vault_key_id("0123456789ab", &long);
+        assert!(a.len() <= 128, "{}", a.len());
+        assert_eq!(a.len(), vault_key_id("0123456789ab", "v").len());
+        assert_ne!(a, vault_key_id("0123456789ab", &"x".repeat(127)));
+        assert_ne!(vault_key_id("t", "local"), device_key_id("t"));
+        assert!(a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':'));
+    }
+
+    #[test]
+    fn agent_does_not_encrypt_with_the_key_of_a_recreated_vault() {
+        let master = MasterKey::from_bytes([5u8; 32]);
+        let (mut v, _) = vault(&master, "v1", "dev");
+        let mut cfg = AgentConfig::default();
+        cfg.stored.insert(
+            "v1".into(),
+            StoredVault {
+                generation: 1,
+                version: 1,
+            },
+        );
+        let link = Link::new(
+            std::path::PathBuf::from("/nonexistent/serk-wsl-bridge.exe"),
+            None,
+            crate::agent::Caller::default(),
+        );
+        let mut keys = Keys::Agent(Box::new(AgentKeys::new(link, "t".into(), &cfg)));
+        let payload = ItemPayload::new("secret_bundle", "x");
+        // 作り直された（世代が変わった）Vault には、エージェントに呼びに行く前に断る。
+        v.generation = 2;
+        for err in [
+            keys.encrypt_item(&v, "i", &payload).unwrap_err(),
+            keys.encrypt_revision(&v, "i", 3, &payload).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("serk unlock"), "{err:#}");
+        }
+        // 変わっていなければエージェントを呼ぶ（ここではブリッジが無いので起動に失敗する）。
+        v.generation = 1;
+        let err = keys.encrypt_item(&v, "i", &payload).unwrap_err();
+        assert!(!err.to_string().contains("serk unlock"), "{err:#}");
     }
 
     #[test]
