@@ -92,6 +92,9 @@ pub fn sync(
                 resyncs += 1;
                 // キャッシュは空にするが、確認済みの版番号は比較の基準として引き継ぐ。
                 // サーバの DB を古いバックアップに戻した場合も、巻き戻しを検知するため。
+                // 引き継ぐのは同期を始めたときの値で、中断した試行で当てた削除記録の分は捨てる
+                // （その試行の削除記録で基準を消したまま、次の試行の古い版を通さないため）。
+                work_known = known.clone();
                 work = Cache::default();
                 continuation = None;
                 outcome = SyncOutcome {
@@ -310,11 +313,14 @@ mod tests {
         assert_eq!(cache.items_in("v", true).count(), 1);
     }
 
-    /// 台本どおりに `GET /api/v1/sync` へ答えるサーバ。受けた問い合わせ（クエリ文字列）を残す。
-    /// 台本が尽きたら 500 を返す。
+    /// 台本どおりに `GET /api/v1/sync` へ答えるサーバ。受けた問い合わせ（クエリ文字列と、
+    /// 継続トークンのヘッダー）を残す。台本が尽きたら 500 を返す。
+    /// 受けた問い合わせ（クエリ文字列と、継続トークンのヘッダー）。
+    type Seen = (String, Option<String>);
+
     struct StubSync {
         url: String,
-        queries: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        queries: std::sync::Arc<std::sync::Mutex<Vec<Seen>>>,
         _rt: tokio::runtime::Runtime,
     }
 
@@ -335,18 +341,22 @@ mod tests {
             let url = rt.block_on(async move {
                 let app = axum::Router::new().route(
                     "/api/v1/sync",
-                    axum::routing::get(move |RawQuery(q): RawQuery| {
-                        let seen = seen.clone();
-                        let script = script.clone();
-                        async move {
-                            seen.lock().unwrap().push(q.unwrap_or_default());
-                            let (status, body) = script.lock().unwrap().pop_front().unwrap_or((
-                                500,
-                                serde_json::json!({ "error": "script_exhausted" }),
-                            ));
-                            (StatusCode::from_u16(status).unwrap(), axum::Json(body))
-                        }
-                    }),
+                    axum::routing::get(
+                        move |headers: axum::http::HeaderMap, RawQuery(q): RawQuery| {
+                            let seen = seen.clone();
+                            let script = script.clone();
+                            async move {
+                                let cont = headers
+                                    .get(crate::api::CONTINUATION_HEADER)
+                                    .map(|v| v.to_str().unwrap().to_owned());
+                                seen.lock().unwrap().push((q.unwrap_or_default(), cont));
+                                let (status, body) = script.lock().unwrap().pop_front().unwrap_or(
+                                    (500, serde_json::json!({ "error": "script_exhausted" })),
+                                );
+                                (StatusCode::from_u16(status).unwrap(), axum::Json(body))
+                            }
+                        },
+                    ),
                 );
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
@@ -360,7 +370,7 @@ mod tests {
             }
         }
 
-        fn queries(&self) -> Vec<String> {
+        fn queries(&self) -> Vec<Seen> {
             self.queries.lock().unwrap().clone()
         }
     }
@@ -443,14 +453,16 @@ mod tests {
         assert!(cache.item("v", "gone").is_none());
         assert!(cache.item("v", "a").is_some());
         assert!(cache.item("v", "b").is_some());
+        // 継続トークンは URL ではなくヘッダーで送る。
+        let q = |since: &str, cont: Option<&str>| (since.to_owned(), cont.map(str::to_owned));
         assert_eq!(
             stub.queries(),
             vec![
-                "since=5",
-                "since=0",
-                "since=2&continuation=tok-1",
-                "since=0",
-                "since=2&continuation=tok-2",
+                q("since=5", None),
+                q("since=0", None),
+                q("since=2", Some("tok-1")),
+                q("since=0", None),
+                q("since=2", Some("tok-2")),
             ]
         );
     }
@@ -486,5 +498,43 @@ mod tests {
         assert_eq!(stub.queries().len(), MAX_FULL_RESYNCS + 1);
         assert_eq!(cache.cursor, 5);
         assert!(cache.item("v", "kept").is_some());
+    }
+
+    /// 全件の取り直しをやり直すときは、中断した試行で当てた削除記録の分を捨て、同期を始めたときの
+    /// 確認済みの版番号から比べ直す。1 回目の試行で消えた基準のまま、2 回目の試行の古い版
+    /// （サーバを古いバックアップに戻した）を通さない。
+    #[test]
+    fn restarted_full_resync_compares_against_the_known_revisions_at_the_start() {
+        let mut deleted_page = ok_page(2, true, Some("tok-1"), &[]);
+        deleted_page.1["deleted"] =
+            serde_json::json!([{ "vault_id": "v", "item_id": "a", "change_seq": 10 }]);
+        let mut old_page = ok_page(4, false, None, &[("a", 4)]);
+        old_page.1["items"][0]["revision"] = serde_json::json!(3);
+        let stub = StubSync::start(vec![gone(), deleted_page, gone(), old_page]);
+        let client = crate::api::Client::new(&stub.url);
+        let mut api = Authed::new(&client, session());
+        let mut cache = Cache {
+            cursor: 5,
+            ..Cache::default()
+        };
+        // 版番号 5 を、復号して確かめた（seq 2）。
+        let mut known = KnownRevisions::default();
+        known.note(&verified("v", "a", 5, 2));
+        let before = known.clone();
+
+        let err = sync(&mut api, &mut cache, &mut known).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApiError::RolledBack {
+                    known: 5,
+                    received: 3,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert_eq!(known, before);
+        assert_eq!(cache.cursor, 5);
     }
 }

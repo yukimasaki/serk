@@ -10,7 +10,7 @@
  * 暗号文は読めない（実物と同じく、エンベロープ文字列として保存するだけ）。
  */
 import { vi } from "vitest";
-import type { Deleted, KdfParams, ServerItem, ServerRevision, ServerVault } from "../api/client";
+import { CONTINUATION_HEADER, type Deleted, type KdfParams, type ServerItem, type ServerRevision, type ServerVault } from "../api/client";
 
 type Matcher = (method: string, path: string) => boolean;
 
@@ -174,7 +174,8 @@ export class FakeServer {
       const since = Number(url.searchParams.get("since") ?? 0);
       this.beforeSync?.(since);
       if (since > this.seq) return json(410, { error: "cursor_ahead" });
-      const presented = url.searchParams.get("continuation");
+      // 実物と同じく、継続トークンはヘッダーでだけ受け付ける。
+      const presented = headers[CONTINUATION_HEADER] ?? null;
       const fullSync = since === 0 || (since < this.tombstoneFloor && presented !== null && this.continuations.get(presented) === since);
       if (since > 0 && since < this.tombstoneFloor && !fullSync) return json(410, { error: "cursor_expired" });
       if (since > 0 && fullSync && presented !== null) this.continuations.delete(presented);

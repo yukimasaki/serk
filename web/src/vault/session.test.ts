@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiClient } from "../api/client";
+import { ApiClient, CONTINUATION_HEADER } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
 import { KeyringClient, inProcessTransport } from "../wasm/remoteKeyring";
 import { storageKey } from "./knownRevisions";
@@ -376,13 +376,14 @@ describe("VaultSession", () => {
     server.continuations.clear();
   }
 
-  /** 同期の問い合わせ（`since` と `continuation`）。 */
+  /** 同期の問い合わせ（`since` と、ヘッダーで送った継続トークン）。URL には `since` しか入れない。 */
   function syncQueries(): { since: number; continuation: string | null }[] {
     return server.requests
       .filter((r) => r.method === "GET" && r.path.startsWith("/api/v1/sync"))
       .map((r) => {
         const q = new URL(r.path, "http://localhost").searchParams;
-        return { since: Number(q.get("since")), continuation: q.get("continuation") };
+        expect([...q.keys()]).toEqual(["since"]);
+        return { since: Number(q.get("since")), continuation: r.headers[CONTINUATION_HEADER] ?? null };
       });
   }
 
