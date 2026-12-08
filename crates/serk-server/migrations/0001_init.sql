@@ -92,7 +92,7 @@ CREATE INDEX items_vault_version ON items (vault_pk, version);
 CREATE INDEX items_deleted_at ON items (deleted_at) WHERE deleted_at IS NOT NULL;
 
 -- 更新前の中身のスナップショット（ADR 0008）。revision_number は更新前の version。
--- 暗号文はクライアントが record_kind = history と revision_number を AAD に含めて作る。
+-- 暗号文はクライアントが record_kind = item_revision と revision_number を AAD に含めて作る。
 CREATE TABLE item_revisions (
     pk                INTEGER PRIMARY KEY,
     item_pk           INTEGER NOT NULL REFERENCES items (pk) ON DELETE CASCADE,

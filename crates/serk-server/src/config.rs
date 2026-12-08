@@ -99,7 +99,8 @@ pub struct Argon2Cost {
 pub struct Settings {
     /// Auth Key から検証子を作るサーバ側 Argon2id のコスト。
     pub verifier_cost: Argon2Cost,
-    /// 存在しないアカウントに `kdf-params` で返すダミーのコスト（実在アカウントの既定値に合わせる）。
+    /// クライアントの Argon2id のコスト。登録はこの値だけを受け付け、存在しないアカウントにも
+    /// `kdf-params` でこの値を返す（応答の値でアカウントの有無が分からないように）。
     pub default_client_kdf: Argon2Cost,
     /// アイテムごとに保持する履歴の世代数。
     pub item_revision_limit: u32,
@@ -114,6 +115,11 @@ pub struct Settings {
     pub trash_retention: Option<Duration>,
     /// ゴミ箱の掃除などの定期処理の間隔。
     pub maintenance_interval: Duration,
+    /// 差分同期の 1 回の応答に入れる変更（Vault・アイテム・削除記録）の件数の上限。
+    pub sync_page_max_changes: usize,
+    /// 差分同期の 1 回の応答に入れる暗号文のバイト数の目安の上限。1 件だけで超えるときは
+    /// その 1 件だけを返す（アイテムの暗号文は 1 つ 1.5 MiB まで）。
+    pub sync_page_max_bytes: usize,
 }
 
 impl Default for Settings {
@@ -141,6 +147,8 @@ impl Default for Settings {
                 DEFAULT_TRASH_RETENTION_DAYS * 24 * 60 * 60,
             )),
             maintenance_interval: Duration::from_secs(60 * 60),
+            sync_page_max_changes: 500,
+            sync_page_max_bytes: 8 * 1024 * 1024,
         }
     }
 }
@@ -150,6 +158,11 @@ impl Settings {
     pub fn for_tests() -> Self {
         Self {
             verifier_cost: Argon2Cost {
+                memory_kib: 64,
+                iterations: 1,
+                parallelism: 1,
+            },
+            default_client_kdf: Argon2Cost {
                 memory_kib: 64,
                 iterations: 1,
                 parallelism: 1,

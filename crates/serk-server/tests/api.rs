@@ -493,13 +493,38 @@ async fn kdf_params_do_not_reveal_unknown_accounts() {
         k
     };
     assert_eq!(keys(&real.body), keys(&ghost1.body));
-    assert_eq!(
+    // コストもソルトの長さも、実在アカウントと同じ。
+    for k in ["memory_kib", "iterations", "parallelism"] {
+        assert_eq!(real.body[k], ghost1.body[k], "{k}");
+    }
+    let salt_len = |v: &Value| {
         URL_SAFE_NO_PAD
-            .decode(ghost1.body["salt"].as_str().unwrap())
+            .decode(v["salt"].as_str().unwrap())
             .unwrap()
-            .len(),
-        16
-    );
+            .len()
+    };
+    assert_eq!(salt_len(&real.body), salt_len(&ghost1.body));
+    assert_eq!(salt_len(&ghost1.body), 16);
+
+    // 既定と違うコストやソルトの長さでは登録できない（応答の値で見分けられないように）。
+    let c = new_client("custom@example.com");
+    let mut costly = register_body(&c);
+    costly["kdf"]["iterations"] = json!(c.kdf.iterations + 1);
+    let mut long_salt = register_body(&c);
+    long_salt["kdf"]["salt"] = json!(URL_SAFE_NO_PAD.encode([7u8; 32]));
+    for body in [costly, long_salt] {
+        let res = app
+            .call(
+                Method::POST,
+                "/api/v1/auth/register",
+                None,
+                None,
+                Some(body),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+        assert_eq!(res.body["error"], "invalid_kdf_params");
+    }
 
     // 存在しないアカウントへのログインも、同じ 401 を返す。
     let c = new_client("ghost@example.com");
@@ -1823,4 +1848,116 @@ async fn auth_bodies_are_checked_without_echoing_input() {
         let res = app.send(raw(uri, "application/json", big)).await;
         assert_eq!(res.status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
     }
+}
+
+#[tokio::test]
+async fn delta_sync_pages_by_count_and_bytes() {
+    for (max_changes, max_bytes) in [(3, usize::MAX), (500, 4 * 1024)] {
+        let app = app_with(Settings {
+            sync_page_max_changes: max_changes,
+            sync_page_max_bytes: max_bytes,
+            ..Settings::for_tests()
+        })
+        .await;
+        let (c, token) = signup(&app, "quinn@example.com").await;
+        let vk = create_vault(&app, &c, &token, "v").await;
+        for i in 0..8 {
+            let res = create_item(&app, &token, &vk, "v", &format!("i{i}"), &"s".repeat(800)).await;
+            assert_eq!(res.status, StatusCode::CREATED);
+        }
+        let v = item_version(&app, &token, "v", "i0").await;
+        put_item(&app, &token, &vk, "v", "i0", Some(v), "changed").await;
+        let res = app
+            .call(
+                Method::DELETE,
+                "/api/v1/vaults/v/items/i1?purge=true",
+                Some(&token),
+                Some(item_version(&app, &token, "v", "i1").await),
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::NO_CONTENT);
+        let server_seq: i64 = sqlx::query_scalar("SELECT sync_seq FROM users")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+
+        // 続きがなくなるまでページを取り、全件を集める。
+        let mut since = 0;
+        let mut pages = 0;
+        let mut items = std::collections::BTreeMap::new();
+        let mut deleted = Vec::new();
+        loop {
+            let res = sync(&app, &token, since).await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+            pages += 1;
+            let cursor = res.body["cursor"].as_i64().unwrap();
+            assert!(cursor >= since);
+            for d in res.body["deleted"].as_array().unwrap() {
+                items.remove(d["item_id"].as_str().unwrap());
+                deleted.push(d["item_id"].as_str().unwrap().to_owned());
+            }
+            for it in res.body["items"].as_array().unwrap() {
+                let version = it["version"].as_i64().unwrap();
+                assert!(version > since && version <= cursor);
+                items.insert(it["id"].as_str().unwrap().to_owned(), version);
+            }
+            since = cursor;
+            if !res.body["has_more"].as_bool().unwrap() {
+                break;
+            }
+            assert!(pages < 50);
+        }
+        assert!(
+            pages > 1,
+            "ページに分かれるはず（{max_changes}, {max_bytes}）"
+        );
+        assert_eq!(since, server_seq);
+        assert_eq!(deleted, vec!["i1"]);
+        let expected: Vec<String> = (0..8)
+            .filter(|i| *i != 1)
+            .map(|i| format!("i{i}"))
+            .collect();
+        assert_eq!(items.keys().cloned().collect::<Vec<_>>(), expected);
+        assert!(items["i0"] > items["i2"]);
+
+        // 最後のカーソルからは何も返らない。
+        let res = sync(&app, &token, since).await;
+        assert_eq!(res.body["has_more"], false);
+        assert!(ids(&res.body, "items").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn escaped_secret_fields_are_read_correctly() {
+    let app = app().await;
+    let c = new_client("rita@example.com");
+    register(&app, &c).await;
+    // Auth Key の全文字を \uXXXX で書いても、同じ鍵として読める。
+    let escaped: String = c
+        .auth_key_b64
+        .chars()
+        .map(|ch| format!("\\u{:04x}", u32::from(ch)))
+        .collect();
+    let body = format!(r#"{{"email": "rita@example.com", "auth_key": "{escaped}"}}"#);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let res = app.send(req).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    // 文字列でない値は 400。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({ "email": "rita@example.com", "auth_key": 12 })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
 }

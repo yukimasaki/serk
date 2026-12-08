@@ -36,11 +36,10 @@ const AUTH_KEY_LEN: usize = 32;
 const VERIFIER_LEN: usize = 32;
 /// サーバ側ソルトの長さ（バイト）。
 const VERIFIER_SALT_LEN: usize = 16;
-/// クライアントの KDF ソルトの許容範囲（バイト）。
-const CLIENT_SALT_MIN: usize = serk_core::kdf::MIN_SALT_LEN;
-const CLIENT_SALT_MAX: usize = 64;
-/// ダミーの KDF ソルトの長さ（実在アカウントの典型的な長さに合わせる）。
-const DUMMY_SALT_LEN: usize = 16;
+/// クライアントの KDF ソルトの長さ（バイト）。登録はこの長さだけを受け付け、存在しない
+/// アカウントに返すダミーのソルトも同じ長さにする（長さでアカウントの有無が分からないように）。
+const CLIENT_SALT_LEN: usize = 16;
+const _: () = assert!(CLIENT_SALT_LEN >= serk_core::kdf::MIN_SALT_LEN);
 
 const ACCESS_TOKEN_PREFIX: &str = "serk_at_";
 const REFRESH_TOKEN_PREFIX: &str = "serk_rt_";
@@ -318,6 +317,7 @@ pub struct RegisterRequest {
     pub email: String,
     pub kdf: KdfParamsDto,
     /// base64url の Auth Key（32 バイト）。
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
     pub auth_key: Zeroizing<String>,
 }
 
@@ -332,9 +332,10 @@ pub async fn register(
         iterations: req.kdf.iterations,
         parallelism: req.kdf.parallelism,
     };
-    if !(CLIENT_SALT_MIN..=CLIENT_SALT_MAX).contains(&salt.len())
-        || argon2_params(client_cost, serk_core::keys::KEY_LEN).is_none()
-    {
+    // KDF のコストとソルトの長さは、サーバの既定（`Settings::default_client_kdf`）と同じものだけを
+    // 受け付ける。`kdf-params` が存在しないアカウントに返す値と同じになり、応答の値から
+    // アカウントの有無が分からない。
+    if salt.len() != CLIENT_SALT_LEN || client_cost != state.settings.default_client_kdf {
         return Err(ApiError::BadRequest("invalid_kdf_params"));
     }
     let auth_key = decode_auth_key(&req.auth_key)?;
@@ -426,7 +427,7 @@ fn dummy_salt(state: &AppState, email: &str) -> Vec<u8> {
     hasher.update(b"serk/v1/dummy-kdf-salt");
     hasher.update(state.server_secret.as_slice());
     hasher.update(email.as_bytes());
-    hasher.finalize()[..DUMMY_SALT_LEN].to_vec()
+    hasher.finalize()[..CLIENT_SALT_LEN].to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +437,7 @@ fn dummy_salt(state: &AppState, email: &str) -> Vec<u8> {
 #[derive(Deserialize)]
 pub struct LoginRequest {
     pub email: String,
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
     pub auth_key: Zeroizing<String>,
     #[serde(default)]
     pub device_name: String,
@@ -559,6 +561,7 @@ fn issue_tokens(state: &AppState, session_id: String) -> ApiResult<TokenResponse
 
 #[derive(Deserialize)]
 pub struct RefreshRequest {
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
     pub refresh_token: Zeroizing<String>,
 }
 
@@ -570,8 +573,9 @@ pub async fn refresh(
     SecretJson(req): SecretJson<RefreshRequest>,
 ) -> ApiResult<Json<TokenResponse>> {
     let presented = token_hash(&req.refresh_token);
-    let now = now_ms();
     let mut tx = db::begin_write(&state.pool).await?;
+    // 書き込みロックを待つあいだに期限が切れることがあるので、時刻はロックを取ってから読む。
+    let now = now_ms();
 
     let current: Option<(String, i64)> = sqlx::query_as(
         "SELECT id, refresh_expires_at FROM sessions

@@ -19,10 +19,16 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     let options = SqliteConnectOptions::from_str(database_url)?
         .journal_mode(SqliteJournalMode::Wal)
         .foreign_keys(true);
-    let path = db_file_path(&options);
+    let path = if is_memory_url(database_url) {
+        None
+    } else {
+        db_file_path(&options)
+    };
     if let Some(path) = &path {
         // `mode=rwc`（無ければ作る）のときだけ、先に 0600 で空のファイルを作る。
-        let may_create = database_url.contains("mode=rwc");
+        let may_create = database_url
+            .split_once('?')
+            .is_some_and(|(_, q)| q.split('&').any(|p| p.eq_ignore_ascii_case("mode=rwc")));
         restrict_permissions(path, may_create).map_err(sqlx::Error::Io)?;
     }
     let pool = SqlitePoolOptions::new().connect_with(options).await?;
@@ -33,6 +39,18 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     }
     MIGRATOR.run(&pool).await?;
     Ok(pool)
+}
+
+/// 接続 URL がインメモリ DB（`sqlite::memory:` や `?mode=memory`）を指すか。
+///
+/// インメモリ DB でもファイル名を持つことがある（名前付きの共有メモリ）。そのときに同じ名前の
+/// ファイルの権限を変えないよう、URL の `mode` を見て判定する。
+fn is_memory_url(database_url: &str) -> bool {
+    let (path, query) = database_url.split_once('?').unwrap_or((database_url, ""));
+    path.ends_with(":memory:")
+        || query
+            .split('&')
+            .any(|pair| pair.eq_ignore_ascii_case("mode=memory"))
 }
 
 /// ファイル DB ならそのパスを返す（インメモリなら `None`）。
@@ -145,4 +163,47 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_urls_are_not_treated_as_files() {
+        for url in [
+            "sqlite::memory:",
+            "sqlite://serk.db?mode=memory",
+            "sqlite://serk.db?cache=shared&mode=memory",
+        ] {
+            assert!(is_memory_url(url), "{url}");
+        }
+        for url in [
+            "sqlite://serk.db?mode=rwc",
+            "sqlite://serk.db",
+            "sqlite://memory.db",
+        ] {
+            assert!(!is_memory_url(url), "{url}");
+        }
+    }
+
+    /// 名前付きのインメモリ DB は、同じ名前のファイルの権限を変えない。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn named_memory_db_leaves_same_named_file_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            std::env::temp_dir().join(format!("serk-db-mem-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("serk.db");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let pool = connect(&format!("sqlite://{}?mode=memory", file.display()))
+            .await
+            .unwrap();
+        pool.close().await;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

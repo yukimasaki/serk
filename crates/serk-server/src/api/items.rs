@@ -2,7 +2,7 @@
 //!
 //! - `version`（`ETag`）は最終変更の同期カウンタ。同じ ID で作り直しても以前の値と重ならない
 //! - 更新・削除・復元は `If-Match`（期待する `version`）が必須。違えば 409
-//! - 更新のときは、クライアントが更新前の中身を履歴用（`record_kind = history` と
+//! - 更新のときは、クライアントが更新前の中身を履歴用（`record_kind = item_revision` と
 //!   `revision_number = If-Match の版`）に暗号化し直して一緒に送る。サーバはそれを
 //!   `item_revisions` に残し、設定した世代数を超えた古いものを消す
 //! - `DELETE` は既定でソフトデリート（`deleted_at` を付ける）。`?purge=true` で完全削除。

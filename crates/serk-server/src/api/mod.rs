@@ -122,6 +122,10 @@ const SECRET_BODY_LIMIT: usize = 64 * 1024;
 /// 残らない）に読み込み、解析に成功しても失敗してもドロップ時に消す。受け取ったフレームの
 /// バッファも、ほかから参照されていなければその場でゼロ化する（hyper の受信バッファと共有
 /// されているものは消せない）。
+///
+/// 秘密のフィールド（Auth Key・リフレッシュトークン）は `serk_core::json::secret_zeroizing_string`
+/// で読む。`serde_json` の作業用バッファを使わずに本文から借用して展開するので、エスケープを
+/// 含む表記でも、ゼロ化されないコピーは残らない。
 pub struct SecretJson<T>(pub T);
 
 impl<S, T> FromRequest<S> for SecretJson<T>
