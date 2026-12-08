@@ -201,6 +201,39 @@ export class FakeServer {
       return json(201, vault);
     }
 
+    const vm = path.match(/^\/vaults\/([^/]+)$/);
+    if (vm && (method === "PATCH" || method === "DELETE")) {
+      const vaultId = decodeURIComponent(vm[1]!);
+      const vault = this.vaults.get(vaultId);
+      if (!vault) return json(404, { error: "not_found" });
+      const ifMatch = headers["If-Match"];
+      if (!ifMatch) return json(428, { error: "if_match_required" });
+      const expected = Number(ifMatch.replace(/"/g, ""));
+      if (method === "PATCH") {
+        if (expected !== vault.version) {
+          return json(409, { error: "version_conflict", current_version: vault.version });
+        }
+        const seq = this.next();
+        if (typeof b.encrypted_metadata === "string") vault.encrypted_metadata = b.encrypted_metadata;
+        if (typeof b.wrapped_key === "string") vault.wrapped_key = b.wrapped_key;
+        vault.version = seq;
+        vault.sync_cursor = seq;
+        vault.updated_at = Date.now();
+        return json(200, vault);
+      }
+      const cursor = url.searchParams.get("sync_cursor");
+      if (cursor === null) return json(400, { error: "sync_cursor_required" });
+      if (expected !== vault.version || Number(cursor) !== vault.sync_cursor) {
+        return json(409, {
+          error: "version_conflict",
+          current_version: vault.version,
+          current_sync_cursor: vault.sync_cursor,
+        });
+      }
+      this.removeVault(vaultId);
+      return new Response(null, { status: 204 });
+    }
+
     // ---- アイテム ----
     const m = path.match(/^\/vaults\/([^/]+)\/items(?:\/([^/]+))?(\/restore|\/revisions)?$/);
     if (m) {
@@ -275,6 +308,20 @@ export class FakeServer {
       }
     }
     return json(404, { error: "not_found" });
+  }
+
+  /** Vault を中のアイテムと履歴ごと消し、Vault の削除の記録だけを残す（実物の `DELETE /vaults/{id}` と同じ）。 */
+  removeVault(vaultId: string): void {
+    const seq = this.next();
+    this.vaults.delete(vaultId);
+    for (const key of [...this.items.keys()]) {
+      if (key.startsWith(`${vaultId}/`)) {
+        this.items.delete(key);
+        this.revisions.delete(key);
+      }
+    }
+    this.tombstones = this.tombstones.filter((t) => t.vault_id !== vaultId);
+    this.tombstones.push({ vault_id: vaultId, item_id: null, change_seq: seq, deleted_at: Date.now() });
   }
 
   /** ほかの端末がアイテムを完全削除したことにする（削除の記録を残す）。 */

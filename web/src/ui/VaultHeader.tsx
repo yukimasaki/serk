@@ -1,0 +1,89 @@
+import { useState, type FormEvent } from "react";
+import type { VaultDeletionTarget, VaultEntry } from "../vault/session";
+
+/** 名前の変更の結果。`conflict` はほかの端末で変更されていた（最新の名前は取り直してある）。 */
+export type RenameResult = "ok" | "conflict" | "error";
+
+/** 選んでいる Vault の名前と、名前の変更・削除。 */
+export function VaultHeader({
+  vault,
+  onRename,
+  onPrepareDelete,
+  onDelete,
+}: {
+  vault: VaultEntry;
+  onRename: (name: string, baseVersion: number) => Promise<RenameResult>;
+  /** 削除の確認に出す件数と照合する版を取る（同期が追いつくのを待つ）。取れなければ `null`。 */
+  onPrepareDelete: () => Promise<VaultDeletionTarget | null>;
+  onDelete: (target: VaultDeletionTarget) => Promise<void>;
+}) {
+  const [editing, setEditing] = useState<{ name: string; baseVersion: number } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const name = vault.meta?.name ?? null;
+
+  if (editing) {
+    const submit = async (e: FormEvent) => {
+      e.preventDefault();
+      setBusy(true);
+      const result = await onRename(editing.name.trim(), editing.baseVersion);
+      setBusy(false);
+      // 競合したとき（ほかの端末で変更された）も再送させずに閉じ、最新の名前を見せる。
+      if (result !== "error") setEditing(null);
+    };
+    return (
+      <form className="vault-header" onSubmit={submit}>
+        <input
+          aria-label="Vault 名"
+          required
+          autoFocus
+          value={editing.name}
+          onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+        />
+        <button type="submit" className="primary small" disabled={busy || editing.name.trim() === ""}>
+          保存
+        </button>
+        <button type="button" className="small" disabled={busy} onClick={() => setEditing(null)}>
+          キャンセル
+        </button>
+      </form>
+    );
+  }
+
+  const remove = async () => {
+    setBusy(true);
+    try {
+      // 同期が追いついたあとの件数で確認する（まだ取り込んでいないアイテムを数え漏らさない）。
+      const target = await onPrepareDelete();
+      if (!target) return;
+      // 名前も、件数・版と同じ時点のもの（同期のあいだに変わっていても、削除するものの名前を出す）。
+      const label = target.name ?? "（復号できません）";
+      const message =
+        target.itemCount > 0
+          ? `Vault「${label}」を削除しますか？アイテム ${target.itemCount} 件と履歴も削除され、元に戻せません。`
+          : `Vault「${label}」を削除しますか？元に戻せません。`;
+      if (!window.confirm(message)) return;
+      await onDelete(target);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="vault-header">
+      <h2 className="vault-name">{name ?? "（復号できません）"}</h2>
+      {name !== null && (
+        <button
+          type="button"
+          className="small"
+          disabled={busy}
+          onClick={() => setEditing({ name, baseVersion: vault.server.version })}
+        >
+          名前を変更
+        </button>
+      )}
+      <button type="button" className="small danger" disabled={busy} onClick={remove}>
+        Vault を削除
+      </button>
+    </div>
+  );
+}
