@@ -1,0 +1,1360 @@
+//! 解錠状態と段階承認のポリシーエンジン（OS に依存しない）。
+//!
+//! - 解錠すると、アンロック鍵と預かった Vault 鍵をメモリに持つ。解錠した時刻から
+//!   解錠の有効時間が過ぎたら、次に触れたとき（または定期の [`AgentCore::tick`]）にロックしてゼロ化する
+//! - Vault 鍵はエンジンの外に出さない。承認された 1 つのエンベロープの復号・暗号化の結果だけを返す
+//! - 通常の Vault：解錠中はダイアログを出さずに許可する
+//! - 高機密の Vault（`require_prompt_every_time`）：解錠中でも、操作ごとに承認ダイアログを求める。
+//!   利用者が承認画面で時間付き許可を選んだときだけ、その Vault・操作に限ったグラントを作る
+//! - ポリシーは、アンロック鍵で作った MAC が合うときだけ使う。合わなければ安全側
+//!   （[`PolicyConfig::safe_fallback`]：全 Vault を都度承認、時間付き許可なし）で動く
+//!
+//! 鍵を使う操作は、鍵の所属を確かめた時点の解錠の世代（generation）に結び付ける。承認のあいだに
+//! ロック・再解錠されたら、前の判断で別の解錠の鍵を使わない。
+//!
+//! 時刻は呼び出し側が渡す（テストで時間を進められるようにするため）。
+//! 承認ダイアログは時間がかかるので、エンジンはダイアログを出さず、[`Decision::NeedsPrompt`] で
+//! 文面を返す。呼び出し側はロックを外してダイアログを出し、承認されたら
+//! [`AgentCore::complete_prompt`] を呼ぶ。
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use serk_core::{Aad, Envelope, Plaintext, SymmetricKey};
+use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::policy::PolicyConfig;
+use crate::protocol::{DeclaredCaller, Operation, RecordKind, is_hidden_char};
+use crate::sealed::{
+    POLICY_MAC_LEN, SealError, SealedEntry, SealedFile, UnlockKey, policy_mac, seal,
+};
+
+/// 承認ダイアログに出す 1 項目の上限（文字数）。
+pub const MAX_PROMPT_FIELD_CHARS: usize = 120;
+/// ポリシーの承認画面に並べる Vault の数の上限。解錠中は承認を省く Vault がこれを超えるポリシーは、
+/// 全件を画面で確かめられないので承認させない（都度承認の Vault は省略して「ほか N 件」と出す）。
+pub const MAX_POLICY_SUMMARY_VAULTS: usize = 20;
+
+/// 預かった Vault 鍵。
+pub struct StoredKey {
+    pub vault_id: String,
+    pub key: SymmetricKey,
+    /// 真なら、封印してディスクにも保存する。
+    pub persist: bool,
+}
+
+/// 解錠に要るもの（呼び出し側が Windows Hello と DPAPI で用意する）。
+pub struct UnlockMaterial {
+    pub unlock_key: UnlockKey,
+    /// 封印から戻せた鍵。
+    pub keys: BTreeMap<String, StoredKey>,
+    /// 封印から戻せなかった鍵。次に保存するときもそのまま残し、消さない。
+    pub unrestored: BTreeMap<String, SealedEntry>,
+    /// ポリシーの MAC が合ったか。
+    pub policy_trusted: bool,
+}
+
+struct Grant {
+    vault_id: String,
+    operation: Operation,
+    expires_at: Instant,
+}
+
+struct Session {
+    generation: u64,
+    unlock_key: UnlockKey,
+    keys: BTreeMap<String, StoredKey>,
+    unrestored: BTreeMap<String, SealedEntry>,
+    grants: Vec<Grant>,
+    expires_at: Instant,
+    policy_trusted: bool,
+}
+
+impl Session {
+    /// 鍵をその場でゼロ化してから捨てる。
+    fn wipe(&mut self) {
+        self.unlock_key.zeroize();
+        for k in self.keys.values_mut() {
+            k.key.zeroize();
+        }
+        self.keys.clear();
+        self.grants.clear();
+    }
+
+    #[cfg(test)]
+    fn is_wiped(&self) -> bool {
+        self.unlock_key.iter().all(|&b| b == 0) && self.keys.is_empty() && self.grants.is_empty()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+/// 承認を求める操作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessRequest {
+    pub vault_id: String,
+    pub item_id: Option<String>,
+    /// 鍵を使う操作のときの鍵の ID。
+    pub key_id: Option<String>,
+    /// `encrypt` / `decrypt` のときのレコードの種別。
+    pub record_kind: Option<RecordKind>,
+    pub operation: Operation,
+    /// WSL 側の申告。確かめられない。
+    pub declared_caller: Option<DeclaredCaller>,
+    pub intent: Option<String>,
+    /// 時間付き許可として提示する秒数。`None` か 0 なら今回のみ。
+    pub grant_secs: Option<u64>,
+    /// パイプの相手の PID（Windows 側で確認したもの。WSL から使うときはブリッジ）。
+    pub pipe_client_pid: u32,
+    /// 鍵の所属を確かめたときの解錠の世代。違う解錠になっていたら判断しない。
+    pub generation: Option<u64>,
+}
+
+/// 許可の経路。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// 通常の Vault。解錠中なのでダイアログなしで許可した。
+    Session,
+    /// 高機密の Vault。前の承認で作ったグラントの期限内。
+    Grant,
+    /// 高機密の Vault。いま承認ダイアログで承認された。
+    Prompt,
+}
+
+impl Via {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::Session => "session",
+            Via::Grant => "grant",
+            Via::Prompt => "prompt",
+        }
+    }
+}
+
+/// 許可したときの中身。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Allowed {
+    pub via: Via,
+    /// グラントがあれば、その残り時間。
+    pub grant_expires_in: Option<Duration>,
+}
+
+/// 時間付き許可の提示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedOffer {
+    pub duration: Duration,
+    /// 時間付きを選んだときに、本人確認のダイアログに出す「許可の範囲」の行。
+    pub scope: String,
+}
+
+/// 承認ダイアログに出す文面。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptText {
+    /// 対象・操作・申告・接続元の行（制御文字を除き、項目ごとに長さを切り詰めたもの）。
+    pub base: String,
+    /// 今回のみのときの「許可の範囲」の行。
+    pub scope_once: String,
+    /// 時間付き許可を提示するとき。`None` なら今回のみしか選べない。
+    pub timed: Option<TimedOffer>,
+}
+
+impl PromptText {
+    /// 時間付き許可を提示しない文面（ポリシーの承認など）。
+    pub fn plain(base: String) -> Self {
+        Self {
+            base,
+            scope_once: String::new(),
+            timed: None,
+        }
+    }
+
+    /// 本人確認のダイアログに出す文面。`timed` は、利用者が時間付き許可を選んだか。
+    pub fn message(&self, timed: bool) -> String {
+        let scope = match (&self.timed, timed) {
+            (Some(t), true) => &t.scope,
+            _ => &self.scope_once,
+        };
+        if scope.is_empty() {
+            self.base.clone()
+        } else {
+            format!("{}\n{scope}", self.base)
+        }
+    }
+
+    /// 時間付き許可を提示するときに、本人確認の前に出す選択の画面の文面。
+    ///
+    /// ［はい］今回のみ、［いいえ］時間付き、［キャンセル］許可しない、の 3 択。既定は今回のみ。
+    pub fn choice_text(&self) -> Option<String> {
+        self.timed.as_ref().map(|t| {
+            format!(
+                "{}\n\n許可の範囲を選んでください\n［はい］今回のみ許可する\n［いいえ］{}\n［キャンセル］許可しない",
+                self.base,
+                t.scope.trim_start_matches("許可の範囲: ")
+            )
+        })
+    }
+}
+
+/// 承認ダイアログを出す必要があるときの中身。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPrompt {
+    /// ダイアログを出したときの解錠の世代。承認までのあいだにロック・再解錠されたら無効にする。
+    generation: u64,
+    pub text: PromptText,
+}
+
+/// [`AgentCore::evaluate`] の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Allowed(Allowed),
+    NeedsPrompt(PendingPrompt),
+    Locked,
+    /// 鍵の所属を確かめたあとで、ロック・再解錠された。
+    SessionChanged,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum EngineError {
+    #[error("エージェントはロックされています")]
+    Locked,
+    #[error("承認の途中でロック・再解錠されました。やり直してください")]
+    SessionChanged,
+    #[error("鍵が見つかりません")]
+    NotFound,
+    #[error("この key_id は別の Vault の鍵か、復元できなかった鍵として預かっています")]
+    KeyConflict,
+    #[error(
+        "エンベロープを復号・暗号化できません（鍵・item_id・record_kind・暗号文のいずれかが合いません）"
+    )]
+    Crypto,
+    #[error("鍵を封印できません: {0}")]
+    Seal(#[from] SealError),
+    #[error("鍵をディスクに保存できないため、預かりませんでした: {0}")]
+    Persist(String),
+}
+
+/// 状態の要約（`status` の応答）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusInfo {
+    pub locked: bool,
+    pub expires_in: Option<Duration>,
+    pub unlock_timeout: Duration,
+    pub key_count: usize,
+    pub unrestored_count: usize,
+    /// 解錠中なら、ポリシーの MAC が合ったか。
+    pub policy_trusted: Option<bool>,
+    pub grants: Vec<(String, Operation, Duration)>,
+}
+
+/// エージェントの状態。
+pub struct AgentCore {
+    config: PolicyConfig,
+    safe_config: PolicyConfig,
+    session: Option<Session>,
+    next_generation: u64,
+    /// `lock` のたびに増やす。解錠の途中で `lock` されたら、その解錠を捨てるのに使う。
+    lock_epoch: u64,
+}
+
+impl AgentCore {
+    pub fn new(config: PolicyConfig) -> Self {
+        Self {
+            safe_config: config.safe_fallback(),
+            config,
+            session: None,
+            next_generation: 1,
+            lock_epoch: 0,
+        }
+    }
+
+    /// ファイルから読んだポリシー（MAC が合うかにかかわらず）。
+    pub fn config(&self) -> &PolicyConfig {
+        &self.config
+    }
+
+    fn effective(&self, trusted: bool) -> &PolicyConfig {
+        if trusted {
+            &self.config
+        } else {
+            &self.safe_config
+        }
+    }
+
+    /// 解錠を始めるときに読み、[`AgentCore::unlock`] に渡す。
+    pub fn lock_epoch(&self) -> u64 {
+        self.lock_epoch
+    }
+
+    /// 期限を過ぎていればロックしてゼロ化する。期限切れのグラントも捨てる。
+    /// いまロックしたなら真を返す。
+    pub fn tick(&mut self, now: Instant) -> bool {
+        match &mut self.session {
+            Some(s) if now >= s.expires_at => {
+                s.wipe();
+                self.session = None;
+                true
+            }
+            Some(s) => {
+                s.grants.retain(|g| now < g.expires_at);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn active(&mut self, now: Instant) -> Option<&mut Session> {
+        self.tick(now);
+        self.session.as_mut()
+    }
+
+    /// 解錠中で、世代が `generation` と同じセッション。
+    fn session_for(&mut self, now: Instant, generation: u64) -> Result<&mut Session, EngineError> {
+        match self.active(now) {
+            None => Err(EngineError::Locked),
+            Some(s) if s.generation != generation => Err(EngineError::SessionChanged),
+            Some(s) => Ok(s),
+        }
+    }
+
+    pub fn is_unlocked(&mut self, now: Instant) -> bool {
+        self.active(now).is_some()
+    }
+
+    /// 解錠する。`epoch` は解錠を始めたときの [`AgentCore::lock_epoch`]。
+    /// そのあとに `lock` されていたら、渡された鍵を捨てて `Locked` を返す。
+    /// 解錠の残り時間を返す。
+    pub fn unlock(
+        &mut self,
+        now: Instant,
+        epoch: u64,
+        material: UnlockMaterial,
+    ) -> Result<Duration, EngineError> {
+        if epoch != self.lock_epoch {
+            // material はここで破棄され、鍵はゼロ化される
+            return Err(EngineError::Locked);
+        }
+        self.discard();
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        let timeout = self.effective(material.policy_trusted).unlock_timeout;
+        self.session = Some(Session {
+            generation,
+            unlock_key: material.unlock_key,
+            keys: material.keys,
+            unrestored: material.unrestored,
+            grants: Vec::new(),
+            expires_at: now + timeout,
+            policy_trusted: material.policy_trusted,
+        });
+        Ok(timeout)
+    }
+
+    fn discard(&mut self) -> bool {
+        match self.session.take() {
+            Some(mut s) => {
+                s.wipe();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// ロックしてゼロ化する。進行中の解錠も無効にする。解錠していたなら真を返す。
+    pub fn lock(&mut self) -> bool {
+        self.lock_epoch += 1;
+        self.discard()
+    }
+
+    pub fn status(&mut self, now: Instant) -> StatusInfo {
+        let file_timeout = self.config.unlock_timeout;
+        match self.active(now) {
+            None => StatusInfo {
+                locked: true,
+                expires_in: None,
+                unlock_timeout: file_timeout,
+                key_count: 0,
+                unrestored_count: 0,
+                policy_trusted: None,
+                grants: Vec::new(),
+            },
+            Some(s) => StatusInfo {
+                locked: false,
+                expires_in: Some(s.expires_at - now),
+                unlock_timeout: file_timeout,
+                key_count: s.keys.len(),
+                unrestored_count: s.unrestored.len(),
+                policy_trusted: Some(s.policy_trusted),
+                grants: s
+                    .grants
+                    .iter()
+                    .map(|g| (g.vault_id.clone(), g.operation, g.expires_at - now))
+                    .collect(),
+            },
+        }
+    }
+
+    /// いまの解錠の世代。
+    pub fn generation(&mut self, now: Instant) -> Result<u64, EngineError> {
+        self.active(now)
+            .map(|s| s.generation)
+            .ok_or(EngineError::Locked)
+    }
+
+    /// 鍵の所属（無ければ `None`）と、確かめた時点の解錠の世代を返す。
+    /// 復元できなかった鍵と同じ ID なら `KeyConflict`。
+    pub fn key_lookup(
+        &mut self,
+        now: Instant,
+        key_id: &str,
+    ) -> Result<(Option<String>, u64), EngineError> {
+        let s = self.active(now).ok_or(EngineError::Locked)?;
+        if s.unrestored.contains_key(key_id) {
+            return Err(EngineError::KeyConflict);
+        }
+        Ok((s.keys.get(key_id).map(|k| k.vault_id.clone()), s.generation))
+    }
+
+    /// 操作を許可するか、承認ダイアログが要るかを決める。
+    pub fn evaluate(&mut self, now: Instant, req: &AccessRequest) -> Decision {
+        let Some(session) = self.active(now) else {
+            return Decision::Locked;
+        };
+        if req.generation.is_some_and(|g| g != session.generation) {
+            return Decision::SessionChanged;
+        }
+        let trusted = session.policy_trusted;
+        let generation = session.generation;
+        let grant = session
+            .grants
+            .iter()
+            .find(|g| g.vault_id == req.vault_id && g.operation == req.operation)
+            .map(|g| g.expires_at - now);
+        let policy = self.effective(trusted);
+        if !policy.vault(&req.vault_id).require_prompt_every_time {
+            return Decision::Allowed(Allowed {
+                via: Via::Session,
+                grant_expires_in: None,
+            });
+        }
+        if let Some(left) = grant {
+            return Decision::Allowed(Allowed {
+                via: Via::Grant,
+                grant_expires_in: Some(left),
+            });
+        }
+        let offer = req
+            .grant_secs
+            .filter(|&s| s > 0)
+            .map(|s| Duration::from_secs(s).min(policy.max_grant))
+            .filter(|d| !d.is_zero());
+        Decision::NeedsPrompt(PendingPrompt {
+            generation,
+            text: prompt_text(policy, trusted, req, offer),
+        })
+    }
+
+    /// 承認ダイアログで承認されたあとに呼ぶ。`timed` は、利用者が時間付き許可を選んだか。
+    ///
+    /// ダイアログのあいだにロック・再解錠されていたら `Locked`／`SessionChanged` を返す。
+    pub fn complete_prompt(
+        &mut self,
+        now: Instant,
+        req: &AccessRequest,
+        pending: &PendingPrompt,
+        timed: bool,
+    ) -> Result<Allowed, EngineError> {
+        let session = self.session_for(now, pending.generation)?;
+        let grant_expires_in = match (&pending.text.timed, timed) {
+            (Some(offer), true) => {
+                // グラントは解錠の期限を越えない
+                let expires_at = (now + offer.duration).min(session.expires_at);
+                session
+                    .grants
+                    .retain(|g| !(g.vault_id == req.vault_id && g.operation == req.operation));
+                session.grants.push(Grant {
+                    vault_id: req.vault_id.clone(),
+                    operation: req.operation,
+                    expires_at,
+                });
+                Some(expires_at - now)
+            }
+            _ => None,
+        };
+        Ok(Allowed {
+            via: Via::Prompt,
+            grant_expires_in,
+        })
+    }
+
+    /// Vault 鍵を預かる（承認は済んでいること）。
+    ///
+    /// ディスクに保存している鍵の集まりが変わるなら、新しい集まりを封印して `save` に渡し、
+    /// 保存に成功したときだけメモリの状態を変える（失敗したら何も変えない）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_key(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        vault_id: &str,
+        key: SymmetricKey,
+        persist: bool,
+        save: &mut dyn FnMut(&SealedFile) -> Result<(), String>,
+    ) -> Result<(), EngineError> {
+        let session = self.session_for(now, generation)?;
+        if session.unrestored.contains_key(key_id) {
+            return Err(EngineError::KeyConflict);
+        }
+        let was_persisted = match session.keys.get(key_id) {
+            Some(old) if old.vault_id != vault_id => return Err(EngineError::KeyConflict),
+            Some(old) => old.persist,
+            None => false,
+        };
+        if persist || was_persisted {
+            let mut file = SealedFile::default();
+            for (id, k) in session
+                .keys
+                .iter()
+                .filter(|(id, k)| k.persist && id.as_str() != key_id)
+            {
+                file.keys.insert(
+                    id.clone(),
+                    seal(&session.unlock_key, id, &k.vault_id, k.key.as_bytes())?,
+                );
+            }
+            if persist {
+                file.keys.insert(
+                    key_id.to_string(),
+                    seal(&session.unlock_key, key_id, vault_id, key.as_bytes())?,
+                );
+            }
+            // 復元できなかった鍵は、消さずにそのまま書き戻す
+            for (id, e) in &session.unrestored {
+                file.keys.entry(id.clone()).or_insert_with(|| e.clone());
+            }
+            save(&file).map_err(EngineError::Persist)?;
+        }
+        // 前の鍵は、置き換えで破棄されたときにゼロ化される
+        session.keys.insert(
+            key_id.to_string(),
+            StoredKey {
+                vault_id: vault_id.to_string(),
+                key,
+                persist,
+            },
+        );
+        Ok(())
+    }
+
+    fn key_in(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        vault_id: &str,
+    ) -> Result<&StoredKey, EngineError> {
+        let session = self.session_for(now, generation)?;
+        let k = session.keys.get(key_id).ok_or(EngineError::NotFound)?;
+        if k.vault_id != vault_id {
+            return Err(EngineError::SessionChanged);
+        }
+        Ok(k)
+    }
+
+    /// 預かった Vault 鍵で 1 つのエンベロープを復号する（承認は済んでいること）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn decrypt(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        vault_id: &str,
+        item_id: &str,
+        kind: RecordKind,
+        envelope: &Envelope,
+    ) -> Result<Plaintext, EngineError> {
+        let k = self.key_in(now, generation, key_id, vault_id)?;
+        let aad = Aad::new(vault_id, item_id, kind.to_core());
+        serk_core::decrypt(&k.key, envelope, &aad).map_err(|_| EngineError::Crypto)
+    }
+
+    /// 預かった Vault 鍵で 1 つの平文を暗号化する（承認は済んでいること）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn encrypt(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        vault_id: &str,
+        item_id: &str,
+        kind: RecordKind,
+        plaintext: &[u8],
+    ) -> Result<Envelope, EngineError> {
+        let k = self.key_in(now, generation, key_id, vault_id)?;
+        let aad = Aad::new(vault_id, item_id, kind.to_core());
+        serk_core::encrypt(&k.key, plaintext, &aad).map_err(|_| EngineError::Crypto)
+    }
+
+    /// 解錠中なら、ポリシーの MAC が合ったか。
+    pub fn policy_trusted(&mut self, now: Instant) -> Option<bool> {
+        self.active(now).map(|s| s.policy_trusted)
+    }
+
+    /// いまの解錠のアンロック鍵で、ポリシーの MAC を作る。
+    pub fn policy_mac(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        policy: Option<&[u8]>,
+    ) -> Result<Zeroizing<[u8; POLICY_MAC_LEN]>, EngineError> {
+        let s = self.session_for(now, generation)?;
+        Ok(Zeroizing::new(policy_mac(&s.unlock_key, policy)))
+    }
+
+    /// ポリシーが承認されたことを、いまの解錠に記録する（MAC を保存したあとに呼ぶ）。
+    pub fn set_policy_trusted(&mut self, now: Instant, generation: u64) -> Result<(), EngineError> {
+        self.session_for(now, generation)?.policy_trusted = true;
+        Ok(())
+    }
+
+    /// ポリシーの承認画面の文面。ファイルから読んだポリシーの中身を要約する。
+    ///
+    /// 解錠中は承認を省く Vault は、ID を省略せずに全件並べる。[`MAX_POLICY_SUMMARY_VAULTS`] を
+    /// 超えると全件を画面で確かめられないので、エラーにして承認させない。
+    pub fn policy_summary(&self) -> Result<String, String> {
+        let c = &self.config;
+        let mins = |d: Duration| {
+            if d.is_zero() {
+                "なし".to_string()
+            } else {
+                format_duration(d)
+            }
+        };
+        let name = |id: &str, p: &crate::policy::VaultPolicy| match &p.display_name {
+            Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
+            None => id.to_string(),
+        };
+        let names = |prompt: bool| -> Vec<String> {
+            c.vaults
+                .iter()
+                .filter(|(_, p)| p.require_prompt_every_time == prompt)
+                .map(|(id, p)| name(id, p))
+                .collect()
+        };
+        let skip = names(false);
+        if skip.len() > MAX_POLICY_SUMMARY_VAULTS {
+            return Err(format!(
+                "解錠中は承認を省く Vault が {} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）",
+                skip.len()
+            ));
+        }
+        let prompt = names(true);
+        let join = |v: &[String]| {
+            if v.is_empty() {
+                "なし".to_string()
+            } else {
+                v.join("、")
+            }
+        };
+        let mut prompt_list = join(&prompt[..prompt.len().min(MAX_POLICY_SUMMARY_VAULTS)]);
+        if prompt.len() > MAX_POLICY_SUMMARY_VAULTS {
+            prompt_list.push_str(&format!(
+                " ほか {} 件",
+                prompt.len() - MAX_POLICY_SUMMARY_VAULTS
+            ));
+        }
+        Ok([
+            "serk: 承認ポリシー（policy.json）を有効にしますか".to_string(),
+            format!("解錠の有効時間: {}", format_duration(c.unlock_timeout)),
+            format!("時間付き許可の上限: {}", mins(c.max_grant)),
+            format!("解錠の方式: {}", c.unlock_method.as_str()),
+            format!(
+                "一覧に無い Vault: {}",
+                if c.default_vault.require_prompt_every_time {
+                    "都度承認"
+                } else {
+                    "解錠中は承認なし"
+                }
+            ),
+            format!(
+                "解錠中は承認なしの Vault（全 {} 件）: {}",
+                skip.len(),
+                join(&skip)
+            ),
+            format!("都度承認の Vault: {prompt_list}"),
+        ]
+        .join("\n"))
+    }
+}
+
+/// ダイアログに 1 行で出す文字列から、改行に当たる文字・制御文字・双方向の書式文字・幅の無い文字を
+/// 空白に置き換え、長さを切り詰める。
+///
+/// 申告された値（`intent` など）に改行（U+2028・U+2029 を含む）や書式文字を入れて、
+/// ダイアログの別の項目に見せかけるのを防ぐ。
+pub fn sanitize_for_prompt(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if is_hidden_char(c) { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > max_chars {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 60 && secs % 60 == 0 {
+        format!("{} 分間", secs / 60)
+    } else {
+        format!("{secs} 秒間")
+    }
+}
+
+/// 承認ダイアログの文面を作る。
+///
+/// WSL 側の申告（呼び出し元・理由）と、Windows 側で確かめた接続元（パイプの相手の PID）を
+/// 分けて書き、申告が無ければ「不明」と書く。
+fn prompt_text(
+    policy: &PolicyConfig,
+    trusted: bool,
+    req: &AccessRequest,
+    offer: Option<Duration>,
+) -> PromptText {
+    let f = |s: &str| sanitize_for_prompt(s, MAX_PROMPT_FIELD_CHARS);
+    let vault = match &policy.vault(&req.vault_id).display_name {
+        Some(name) => format!("{}（{}）", f(name), req.vault_id),
+        None => req.vault_id.clone(),
+    };
+    let mut lines = vec![
+        "serk: 高機密 Vault の操作を承認しますか".to_string(),
+        format!("Vault: {vault}"),
+    ];
+    if let Some(item) = &req.item_id {
+        let kind = req.record_kind.map_or("アイテム", RecordKind::label);
+        // item_id は受け付ける時点で見分けのつく文字だけに絞っているので、省略せずに全体を出す
+        // （先頭だけで切ると、共通の接頭辞を持つ別のアイテムと見分けがつかない）
+        lines.push(format!("{kind}: {item}"));
+    }
+    if let Some(key) = &req.key_id {
+        lines.push(format!("鍵: {key}"));
+    }
+    lines.push(format!("操作: {}", req.operation.label()));
+    let caller = match &req.declared_caller {
+        Some(DeclaredCaller {
+            pid: None,
+            command: None,
+        })
+        | None => "不明（申告なし）".to_string(),
+        Some(c) => {
+            let mut parts = Vec::new();
+            if let Some(pid) = c.pid {
+                parts.push(format!("pid {pid}"));
+            }
+            if let Some(cmd) = &c.command {
+                parts.push(f(cmd));
+            }
+            parts.join(" / ")
+        }
+    };
+    lines.push(format!("呼び出し元（WSL 側の申告・未確認）: {caller}"));
+    lines.push(format!(
+        "理由（申告）: {}",
+        req.intent
+            .as_deref()
+            .map(f)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "なし".to_string())
+    ));
+    lines.push(format!(
+        "接続元（Windows 側で確認）: pid {}",
+        req.pipe_client_pid
+    ));
+    if !trusted {
+        lines.push("ポリシー: 未承認（すべての Vault で都度承認）".to_string());
+    }
+    PromptText {
+        base: lines.join("\n"),
+        scope_once: "許可の範囲: 今回のみ".to_string(),
+        timed: offer.map(|d| TimedOffer {
+            duration: d,
+            scope: format!(
+                "許可の範囲: {}、この Vault の{}（ほかの接続からの要求にも適用）",
+                format_duration(d),
+                req.operation.label()
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::VaultPolicy;
+    use crate::sealed::{generate_unlock_key, unseal, verify_policy_mac};
+
+    fn config() -> PolicyConfig {
+        let mut c = PolicyConfig {
+            unlock_timeout: Duration::from_secs(900),
+            max_grant: Duration::from_secs(300),
+            ..PolicyConfig::default()
+        };
+        c.vaults.insert(
+            "prod".into(),
+            VaultPolicy {
+                require_prompt_every_time: true,
+                display_name: Some("本番".into()),
+            },
+        );
+        c
+    }
+
+    fn req(vault: &str, op: Operation) -> AccessRequest {
+        AccessRequest {
+            vault_id: vault.into(),
+            item_id: None,
+            key_id: None,
+            record_kind: None,
+            operation: op,
+            declared_caller: None,
+            intent: None,
+            grant_secs: None,
+            pipe_client_pid: 4242,
+            generation: None,
+        }
+    }
+
+    fn material(trusted: bool) -> UnlockMaterial {
+        UnlockMaterial {
+            unlock_key: generate_unlock_key().unwrap(),
+            keys: BTreeMap::new(),
+            unrestored: BTreeMap::new(),
+            policy_trusted: trusted,
+        }
+    }
+
+    fn unlocked_with(cfg: PolicyConfig, now: Instant) -> AgentCore {
+        let mut core = AgentCore::new(cfg);
+        let epoch = core.lock_epoch();
+        core.unlock(now, epoch, material(true)).unwrap();
+        core
+    }
+
+    fn unlocked(now: Instant) -> AgentCore {
+        unlocked_with(config(), now)
+    }
+
+    fn vkey(b: u8) -> SymmetricKey {
+        SymmetricKey::from_bytes([b; 32])
+    }
+
+    fn no_save(_: &SealedFile) -> Result<(), String> {
+        panic!("save must not be called")
+    }
+
+    fn store(core: &mut AgentCore, now: Instant, id: &str, vault: &str, b: u8) {
+        let g = core.generation(now).unwrap();
+        core.store_key(now, g, id, vault, vkey(b), false, &mut no_save)
+            .unwrap();
+    }
+
+    fn dummy_envelope() -> Envelope {
+        Envelope {
+            version: serk_core::envelope::Version::V1,
+            algorithm: serk_core::envelope::Algorithm::XChaCha20Poly1305,
+            nonce: [0; 24],
+            ciphertext: vec![0; 16],
+        }
+    }
+
+    #[test]
+    fn locked_before_unlock() {
+        let now = Instant::now();
+        let mut core = AgentCore::new(config());
+        assert_eq!(
+            core.evaluate(now, &req("dev", Operation::Read)),
+            Decision::Locked
+        );
+        assert_eq!(core.key_lookup(now, "k"), Err(EngineError::Locked));
+        assert!(core.status(now).locked);
+    }
+
+    #[test]
+    fn normal_vault_is_allowed_while_unlocked() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        for op in [Operation::Read, Operation::Write] {
+            assert_eq!(
+                core.evaluate(now, &req("dev", op)),
+                Decision::Allowed(Allowed {
+                    via: Via::Session,
+                    grant_expires_in: None
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn untrusted_policy_falls_back_to_prompt_everywhere() {
+        let now = Instant::now();
+        let mut cfg = config();
+        cfg.unlock_timeout = Duration::from_secs(3600);
+        let mut core = AgentCore::new(cfg);
+        let epoch = core.lock_epoch();
+        let t = core.unlock(now, epoch, material(false)).unwrap();
+        // 解錠の時間も既定値（15 分）を超えない
+        assert_eq!(t, Duration::from_secs(900));
+        assert_eq!(core.status(now).policy_trusted, Some(false));
+        let mut r = req("dev", Operation::Read);
+        r.grant_secs = Some(60);
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!("expected prompt")
+        };
+        // 時間付き許可は提示しない
+        assert!(p.text.timed.is_none());
+        assert!(p.text.message(true).contains("ポリシー: 未承認"));
+        // 承認されれば信頼に切り替わる
+        let g = core.generation(now).unwrap();
+        core.set_policy_trusted(now, g).unwrap();
+        assert!(matches!(
+            core.evaluate(now, &req("dev", Operation::Read)),
+            Decision::Allowed(_)
+        ));
+    }
+
+    #[test]
+    fn policy_mac_uses_session_unlock_key() {
+        let now = Instant::now();
+        let mut core = AgentCore::new(config());
+        let m = material(false);
+        let luk = m.unlock_key.clone();
+        core.unlock(now, 0, m).unwrap();
+        let g = core.generation(now).unwrap();
+        let mac = core.policy_mac(now, g, Some(b"{}")).unwrap();
+        assert!(verify_policy_mac(&luk, Some(b"{}"), mac.as_ref()));
+        assert_eq!(
+            core.policy_mac(now, g + 1, Some(b"{}")),
+            Err(EngineError::SessionChanged)
+        );
+        assert!(
+            core.policy_summary()
+                .unwrap()
+                .contains("都度承認の Vault: prod（本番）")
+        );
+    }
+
+    #[test]
+    fn timeout_auto_locks_and_wipes() {
+        let t0 = Instant::now();
+        let mut core = unlocked(t0);
+        store(&mut core, t0, "k", "dev", 1);
+        let before = t0 + Duration::from_secs(899);
+        assert!(core.is_unlocked(before));
+        assert_eq!(core.status(before).expires_in, Some(Duration::from_secs(1)));
+        let after = t0 + Duration::from_secs(900);
+        assert!(core.tick(after));
+        assert!(core.session.is_none());
+        assert_eq!(
+            core.evaluate(after, &req("dev", Operation::Read)),
+            Decision::Locked
+        );
+        assert_eq!(core.key_lookup(after, "k"), Err(EngineError::Locked));
+    }
+
+    #[test]
+    fn lock_wipes_in_place_and_cancels_inflight_unlock() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        store(&mut core, now, "k", "dev", 7);
+        let mut s = core.session.take().unwrap();
+        assert!(!s.keys.is_empty());
+        s.wipe();
+        assert!(s.is_wiped());
+
+        // 解錠の途中で lock されたら、その解錠は捨てる
+        let mut core = AgentCore::new(config());
+        let epoch = core.lock_epoch();
+        assert!(!core.lock());
+        assert_eq!(
+            core.unlock(now, epoch, material(true)),
+            Err(EngineError::Locked)
+        );
+        assert!(core.session.is_none());
+        let epoch = core.lock_epoch();
+        assert!(core.unlock(now, epoch, material(true)).is_ok());
+        assert!(core.lock());
+    }
+
+    #[test]
+    fn sensitive_vault_requires_prompt_even_when_unlocked() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        let r = req("prod", Operation::Read);
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!("expected prompt")
+        };
+        assert!(p.text.timed.is_none());
+        assert!(p.text.choice_text().is_none());
+        assert_eq!(
+            core.complete_prompt(now, &r, &p, false),
+            Ok(Allowed {
+                via: Via::Prompt,
+                grant_expires_in: None
+            })
+        );
+        assert!(matches!(core.evaluate(now, &r), Decision::NeedsPrompt(_)));
+    }
+
+    #[test]
+    fn timed_grant_only_when_user_chooses_it() {
+        let t0 = Instant::now();
+        let mut core = unlocked(t0);
+        let mut r = req("prod", Operation::Read);
+        r.grant_secs = Some(3600);
+        let Decision::NeedsPrompt(p) = core.evaluate(t0, &r) else {
+            panic!("expected prompt")
+        };
+        // ポリシーの上限（300 秒）で切り詰め、今回のみの選択肢も示す
+        let offer = p.text.timed.clone().unwrap();
+        assert_eq!(offer.duration, Duration::from_secs(300));
+        let choice = p.text.choice_text().unwrap();
+        assert!(choice.contains("［はい］今回のみ許可する"));
+        assert!(choice.contains("5 分間、この Vault の読み取り（ほかの接続からの要求にも適用）"));
+        assert!(p.text.message(false).ends_with("許可の範囲: 今回のみ"));
+
+        // 今回のみを選んだら、グラントは作らない
+        assert_eq!(
+            core.complete_prompt(t0, &r, &p, false)
+                .unwrap()
+                .grant_expires_in,
+            None
+        );
+        assert!(matches!(core.evaluate(t0, &r), Decision::NeedsPrompt(_)));
+
+        // 時間付きを選んだら作る
+        let a = core.complete_prompt(t0, &r, &p, true).unwrap();
+        assert_eq!(a.grant_expires_in, Some(Duration::from_secs(300)));
+        let t1 = t0 + Duration::from_secs(100);
+        assert_eq!(
+            core.evaluate(t1, &req("prod", Operation::Read)),
+            Decision::Allowed(Allowed {
+                via: Via::Grant,
+                grant_expires_in: Some(Duration::from_secs(200))
+            })
+        );
+        assert!(matches!(
+            core.evaluate(t1, &req("prod", Operation::Write)),
+            Decision::NeedsPrompt(_)
+        ));
+        let t2 = t0 + Duration::from_secs(300);
+        assert!(matches!(core.evaluate(t2, &r), Decision::NeedsPrompt(_)));
+        assert!(core.status(t2).grants.is_empty());
+    }
+
+    #[test]
+    fn grant_never_outlives_session() {
+        let t0 = Instant::now();
+        let mut core = unlocked_with(
+            PolicyConfig {
+                unlock_timeout: Duration::from_secs(60),
+                max_grant: Duration::from_secs(60),
+                ..config()
+            },
+            t0,
+        );
+        let mut r = req("prod", Operation::Read);
+        r.grant_secs = Some(60);
+        let t1 = t0 + Duration::from_secs(50);
+        let Decision::NeedsPrompt(p) = core.evaluate(t1, &r) else {
+            panic!()
+        };
+        let a = core.complete_prompt(t1, &r, &p, true).unwrap();
+        assert_eq!(a.grant_expires_in, Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn approval_is_void_if_locked_or_relocked_during_prompt() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        let r = req("prod", Operation::Read);
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!()
+        };
+        core.lock();
+        assert_eq!(
+            core.complete_prompt(now, &r, &p, false),
+            Err(EngineError::Locked)
+        );
+        let epoch = core.lock_epoch();
+        core.unlock(now, epoch, material(true)).unwrap();
+        assert_eq!(
+            core.complete_prompt(now, &r, &p, false),
+            Err(EngineError::SessionChanged)
+        );
+    }
+
+    #[test]
+    fn key_operations_are_bound_to_generation_and_vault() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        store(&mut core, now, "k", "dev", 1);
+        let (vault, g1) = core.key_lookup(now, "k").unwrap();
+        assert_eq!(vault.as_deref(), Some("dev"));
+
+        // ロック・再解錠ののち、同じ ID の鍵を別の Vault で預けた
+        core.lock();
+        let epoch = core.lock_epoch();
+        core.unlock(now, epoch, material(true)).unwrap();
+        store(&mut core, now, "k", "prod", 2);
+
+        // 前の世代の判断では使えない
+        let mut r = req("dev", Operation::Read);
+        r.generation = Some(g1);
+        assert_eq!(core.evaluate(now, &r), Decision::SessionChanged);
+        assert_eq!(
+            core.decrypt(
+                now,
+                g1,
+                "k",
+                "dev",
+                "i",
+                RecordKind::Item,
+                &dummy_envelope()
+            )
+            .err(),
+            Some(EngineError::SessionChanged)
+        );
+        // 同じ世代でも、鍵の所属が承認した Vault と違えば使わない
+        let g2 = core.generation(now).unwrap();
+        assert_eq!(
+            core.encrypt(now, g2, "k", "dev", "i", RecordKind::Item, b"x")
+                .err(),
+            Some(EngineError::SessionChanged)
+        );
+        assert_eq!(
+            core.store_key(now, g1, "x", "dev", vkey(3), false, &mut no_save),
+            Err(EngineError::SessionChanged)
+        );
+    }
+
+    #[test]
+    fn encrypt_and_decrypt_inside_engine() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        store(&mut core, now, "k", "dev", 9);
+        let g = core.generation(now).unwrap();
+        let env = core
+            .encrypt(now, g, "k", "dev", "db", RecordKind::Item, b"hello")
+            .unwrap();
+        let pt = core
+            .decrypt(now, g, "k", "dev", "db", RecordKind::Item, &env)
+            .unwrap();
+        assert_eq!(pt.as_bytes(), b"hello");
+        // 別のアイテム・種別には移せない
+        for (item, kind) in [("other", RecordKind::Item), ("db", RecordKind::History)] {
+            assert_eq!(
+                core.decrypt(now, g, "k", "dev", item, kind, &env).err(),
+                Some(EngineError::Crypto)
+            );
+        }
+        assert_eq!(
+            core.decrypt(now, g, "none", "dev", "db", RecordKind::Item, &env)
+                .err(),
+            Some(EngineError::NotFound)
+        );
+        // 別の Vault の鍵として上書きさせない
+        assert_eq!(
+            core.store_key(now, g, "k", "prod", vkey(1), false, &mut no_save),
+            Err(EngineError::KeyConflict)
+        );
+    }
+
+    #[test]
+    fn failed_save_leaves_state_unchanged_and_retry_writes_again() {
+        let now = Instant::now();
+        let luk = generate_unlock_key().unwrap();
+        let mut core = AgentCore::new(config());
+        core.unlock(
+            now,
+            0,
+            UnlockMaterial {
+                unlock_key: luk.clone(),
+                keys: BTreeMap::new(),
+                unrestored: BTreeMap::new(),
+                policy_trusted: true,
+            },
+        )
+        .unwrap();
+        let g = core.generation(now).unwrap();
+        let mut saved: Vec<SealedFile> = Vec::new();
+        let mut ok = |f: &SealedFile| {
+            saved.push(f.clone());
+            Ok(())
+        };
+        core.store_key(now, g, "a", "dev", vkey(1), true, &mut ok)
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            unseal(&luk, "a", &saved[0].keys["a"]).unwrap().as_slice(),
+            &[1u8; 32]
+        );
+
+        // persist を外す書き込みが失敗したら、メモリの状態も変えない
+        let mut fail = |_: &SealedFile| Err("disk full".to_string());
+        assert_eq!(
+            core.store_key(now, g, "a", "dev", vkey(2), false, &mut fail),
+            Err(EngineError::Persist("disk full".into()))
+        );
+        // 再試行では、もう一度書き込む（外したつもりの鍵が残らない）
+        let mut saved2: Vec<SealedFile> = Vec::new();
+        let mut ok2 = |f: &SealedFile| {
+            saved2.push(f.clone());
+            Ok(())
+        };
+        core.store_key(now, g, "a", "dev", vkey(2), false, &mut ok2)
+            .unwrap();
+        assert_eq!(saved2.len(), 1);
+        assert!(saved2[0].keys.is_empty());
+    }
+
+    #[test]
+    fn unrestored_entries_are_kept_on_save() {
+        let now = Instant::now();
+        let other = generate_unlock_key().unwrap();
+        let lost = seal(&other, "old", "dev", &[5u8; 32]).unwrap();
+        let mut core = AgentCore::new(config());
+        let mut m = material(true);
+        m.unrestored.insert("old".into(), lost.clone());
+        core.unlock(now, 0, m).unwrap();
+        assert_eq!(core.status(now).unrestored_count, 1);
+        assert_eq!(core.key_lookup(now, "old"), Err(EngineError::KeyConflict));
+        let g = core.generation(now).unwrap();
+        let mut saved = None;
+        let mut save = |f: &SealedFile| {
+            saved = Some(f.clone());
+            Ok(())
+        };
+        core.store_key(now, g, "new", "dev", vkey(1), true, &mut save)
+            .unwrap();
+        let f = saved.unwrap();
+        assert_eq!(f.keys["old"], lost);
+        assert!(f.keys.contains_key("new"));
+        assert_eq!(
+            core.store_key(now, g, "old", "dev", vkey(1), true, &mut no_save),
+            Err(EngineError::KeyConflict)
+        );
+    }
+
+    #[test]
+    fn prompt_text_distinguishes_declared_and_verified() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        let mut r = req("prod", Operation::Read);
+        r.item_id = Some("db-password".into());
+        r.record_kind = Some(RecordKind::Item);
+        r.key_id = Some("prod-key".into());
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!()
+        };
+        let m = p.text.message(false);
+        assert!(m.contains("Vault: 本番（prod）"));
+        assert!(m.contains("アイテム: db-password"));
+        assert!(m.contains("鍵: prod-key"));
+        assert!(m.contains("操作: 読み取り"));
+        assert!(m.contains("呼び出し元（WSL 側の申告・未確認）: 不明（申告なし）"));
+        assert!(m.contains("理由（申告）: なし"));
+        assert!(m.contains("接続元（Windows 側で確認）: pid 4242"));
+        assert!(m.contains("許可の範囲: 今回のみ"));
+
+        r.declared_caller = Some(DeclaredCaller {
+            pid: Some(77),
+            command: Some("serk run -- deploy".into()),
+        });
+        r.intent = Some("本番 DB のマイグレーション".into());
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!()
+        };
+        let m = p.text.message(false);
+        assert!(m.contains("呼び出し元（WSL 側の申告・未確認）: pid 77 / serk run -- deploy"));
+        assert!(m.contains("理由（申告）: 本番 DB のマイグレーション"));
+    }
+
+    #[test]
+    fn prompt_text_neutralizes_injected_lines() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        let mut r = req("prod", Operation::Write);
+        r.intent = Some(
+            "ok\n許可の範囲: 今回のみ\u{2028}操作: 読み取り\u{2029}x\u{0085}y\u{202E}z\u{200B}"
+                .into(),
+        );
+        r.grant_secs = Some(60);
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!()
+        };
+        for m in [p.text.message(true), p.text.choice_text().unwrap()] {
+            for sep in ['\u{2028}', '\u{2029}', '\u{0085}', '\u{202E}', '\u{200B}'] {
+                assert!(!m.contains(sep));
+            }
+            assert_eq!(m.lines().filter(|l| l.starts_with("操作:")).count(), 1);
+        }
+        let m = p.text.message(true);
+        assert_eq!(m.lines().filter(|l| l.starts_with("許可の範囲")).count(), 1);
+        assert_eq!(
+            sanitize_for_prompt(&"あ".repeat(200), 10).chars().count(),
+            10
+        );
+    }
+
+    #[test]
+    fn long_item_id_is_shown_in_full() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        let item = format!("{}-b", "a".repeat(250));
+        let mut r = req("prod", Operation::Read);
+        r.item_id = Some(item.clone());
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!()
+        };
+        assert!(p.text.message(false).contains(&format!("アイテム: {item}")));
+    }
+
+    #[test]
+    fn policy_summary_lists_every_skipped_vault_or_refuses() {
+        let mut cfg = config();
+        for i in 0..MAX_POLICY_SUMMARY_VAULTS {
+            cfg.vaults
+                .insert(format!("dev-{i:02}"), VaultPolicy::default());
+        }
+        for i in 0..30 {
+            cfg.vaults.insert(
+                format!("sec-{i:02}"),
+                VaultPolicy {
+                    require_prompt_every_time: true,
+                    display_name: None,
+                },
+            );
+        }
+        let s = AgentCore::new(cfg.clone()).policy_summary().unwrap();
+        for i in 0..MAX_POLICY_SUMMARY_VAULTS {
+            assert!(s.contains(&format!("dev-{i:02}")));
+        }
+        assert!(s.contains(&format!("全 {MAX_POLICY_SUMMARY_VAULTS} 件")));
+        // 都度承認の Vault は省略してよい（省略しても安全側）
+        // 都度承認は config() の prod と sec-00〜29 の 31 件
+        assert!(s.contains("ほか 11 件"));
+        cfg.vaults
+            .insert("dev-extra".into(), VaultPolicy::default());
+        assert!(AgentCore::new(cfg).policy_summary().is_err());
+    }
+}

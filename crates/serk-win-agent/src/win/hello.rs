@@ -1,0 +1,240 @@
+//! Windows Hello（WinRT）の呼び出し。
+//!
+//! - [`consent`]：`UserConsentVerifier` で本人確認する（承認ダイアログに文面を出す）
+//! - [`key_credential_secret`]：`KeyCredentialManager` の鍵で固定のチャレンジに署名させ、
+//!   署名から 32 バイトの値を作る（解錠に使う）。署名のたびに Windows Hello が出る
+
+use sha2::{Digest, Sha256};
+use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
+use windows::Security::Credentials::{
+    KeyCredentialCreationOption, KeyCredentialManager, KeyCredentialStatus,
+};
+use windows::Security::Cryptography::CryptographicBuffer;
+use windows::Win32::Foundation::{HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
+};
+use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+use windows::core::{Array, HSTRING, factory};
+use windows_future::IAsyncOperation;
+use zeroize::{Zeroize, Zeroizing};
+
+use super::sys::{OwnedHandle, win_err};
+use super::ui;
+use crate::pipe::key_provision_mutex_name;
+use crate::protocol::ErrorCode;
+use crate::service::{Approval, PlatformError};
+
+/// `KeyCredentialManager` に作る鍵の名前（serk 専用の接頭辞にして、ほかのアプリと重ねない）。
+pub const KEY_NAME: &str = "serk-win-agent-unlock-v1";
+/// 解錠のときに署名させる固定のチャレンジ。RSA PKCS#1 v1.5 の署名は決定的なので、
+/// 同じ鍵なら毎回同じ署名になる。
+const UNLOCK_CHALLENGE: &[u8] = b"serk-win-agent/unlock-challenge/v1";
+/// 署名から DPAPI のエントロピーを作るときの区切り。
+const ENTROPY_LABEL: &[u8] = b"serk-win-agent/dpapi-entropy/v1";
+
+fn unavailable(api: &str, e: &windows::core::Error) -> PlatformError {
+    PlatformError::new(ErrorCode::HelloUnavailable, win_err(api, e))
+}
+
+/// `UserConsentVerifier` で本人確認する。
+///
+/// ダイアログの親は、エージェント自身の非表示ウィンドウ（[`ui::owner`]）にする。前面のアプリを
+/// 親にすると、利用者が操作していないアプリの上で本人確認を求めてしまうため。
+/// 親のウィンドウを作れなかったときだけ、親なしの `RequestVerificationAsync` を使う。
+pub fn consent(message: &str) -> Result<Approval, PlatformError> {
+    let msg = HSTRING::from(message);
+    let (op, api): (
+        Result<IAsyncOperation<UserConsentVerificationResult>, _>,
+        &str,
+    ) = match ui::owner() {
+        Some(hwnd) => {
+            let r = factory::<UserConsentVerifier, IUserConsentVerifierInterop>().and_then(
+                // SAFETY: hwnd はエージェントが作り、専用のスレッドで生きているウィンドウ
+                |interop| unsafe { interop.RequestVerificationForWindowAsync(hwnd, &msg) },
+            );
+            (
+                r,
+                "IUserConsentVerifierInterop::RequestVerificationForWindowAsync",
+            )
+        }
+        None => (
+            UserConsentVerifier::RequestVerificationAsync(&msg),
+            "UserConsentVerifier::RequestVerificationAsync",
+        ),
+    };
+    let result = op
+        .and_then(|op| op.join())
+        .map_err(|e| unavailable(api, &e))?;
+    match result {
+        UserConsentVerificationResult::Verified => Ok(Approval::Approved { timed: false }),
+        UserConsentVerificationResult::Canceled => Ok(Approval::Denied("canceled".into())),
+        UserConsentVerificationResult::RetriesExhausted => {
+            Ok(Approval::Denied("retries_exhausted".into()))
+        }
+        UserConsentVerificationResult::DeviceNotPresent => Err(PlatformError::new(
+            ErrorCode::HelloUnavailable,
+            "Windows Hello のデバイスがありません",
+        )),
+        UserConsentVerificationResult::NotConfiguredForUser => Err(PlatformError::new(
+            ErrorCode::HelloUnavailable,
+            "Windows Hello が設定されていません",
+        )),
+        UserConsentVerificationResult::DisabledByPolicy => Err(PlatformError::new(
+            ErrorCode::HelloUnavailable,
+            "Windows Hello がポリシーで無効になっています",
+        )),
+        UserConsentVerificationResult::DeviceBusy => Err(PlatformError::new(
+            ErrorCode::HelloUnavailable,
+            "Windows Hello のデバイスが使用中です",
+        )),
+        _ => Err(PlatformError::new(
+            ErrorCode::HelloUnavailable,
+            "Windows Hello の結果を解釈できません",
+        )),
+    }
+}
+
+/// 既存の鍵の確認（`OpenAsync`）から作成（`RequestCreateAsync`）の完了までを直列化する名前付き mutex。
+///
+/// 接続ごとのスレッドがあり、エージェントが別プロセスで動くこともあるので、直列化しないと
+/// 2 つの要求がともに `NotFound` を受け取り、後から走った `RequestCreateAsync(ReplaceExisting)` が
+/// 先に作られた鍵を上書きする。mutex の所有者はスレッドなので、同じプロセスの別スレッドどうしも
+/// 直列化できる。
+struct KeyProvisionGuard(OwnedHandle);
+
+impl KeyProvisionGuard {
+    fn acquire(sid: &str) -> Result<Self, PlatformError> {
+        let name = HSTRING::from(key_provision_mutex_name(sid));
+        let internal = |m: String| PlatformError::new(ErrorCode::Internal, m);
+        // SAFETY: name は呼び出しのあいだ生きている。ハンドルは OwnedHandle が閉じる
+        unsafe {
+            let h = CreateMutexW(None, false, &name)
+                .map_err(|e| internal(win_err("CreateMutexW", &e)))?;
+            let h = OwnedHandle(h);
+            let w = WaitForSingleObject(h.0, INFINITE);
+            // WAIT_ABANDONED は、前の持ち主が解放せずに終わった場合。所有権は得ている
+            if w == WAIT_OBJECT_0 || w == WAIT_ABANDONED {
+                Ok(Self(h))
+            } else {
+                Err(internal(format!("WaitForSingleObject: {:#x}", w.0)))
+            }
+        }
+    }
+}
+
+impl Drop for KeyProvisionGuard {
+    fn drop(&mut self) {
+        let h: HANDLE = self.0.0;
+        // SAFETY: acquire で所有権を得た mutex
+        unsafe {
+            let _ = ReleaseMutex(h);
+        }
+    }
+}
+
+fn key_status_error(api: &str, s: KeyCredentialStatus) -> PlatformError {
+    match s {
+        KeyCredentialStatus::UserCanceled => {
+            PlatformError::new(ErrorCode::Denied, "Windows Hello が取り消されました")
+        }
+        KeyCredentialStatus::UserPrefersPassword => PlatformError::new(
+            ErrorCode::Denied,
+            "Windows Hello の代わりにパスワードが選ばれました",
+        ),
+        KeyCredentialStatus::SecurityDeviceLocked => PlatformError::new(
+            ErrorCode::HelloUnavailable,
+            format!("{api}: セキュリティデバイスがロックされています"),
+        ),
+        KeyCredentialStatus::NotFound => PlatformError::new(
+            ErrorCode::HelloUnavailable,
+            format!("{api}: 鍵がありません"),
+        ),
+        _ => PlatformError::new(
+            ErrorCode::HelloUnavailable,
+            format!("{api}: 失敗しました（status {}）", s.0),
+        ),
+    }
+}
+
+/// 解錠用の鍵で固定のチャレンジに署名させ、署名から 32 バイトの値を作る。
+///
+/// Windows 11 24H2 / 25H2 の `0x80098044` を避けるため、鍵は次の順で用意する。
+///
+/// 1. `OpenAsync` で既存の鍵を探す
+/// 2. `NotFound` のときだけ `RequestCreateAsync(ReplaceExisting)` で作る。`FailIfExists` は渡さない
+///    （24H2 / 25H2 で `0x80098044` になる）。直前に無いことを確かめているので既存の鍵を消さない
+/// 3. 1〜2 は名前付き mutex で直列化する
+///
+/// 戻り値は `(署名から作った値, 鍵を新しく作ったか)`。
+pub fn key_credential_secret(sid: &str) -> Result<(Zeroizing<[u8; 32]>, bool), PlatformError> {
+    let name = HSTRING::from(KEY_NAME);
+    let provision = KeyProvisionGuard::acquire(sid)?;
+    let opened = KeyCredentialManager::OpenAsync(&name)
+        .and_then(|op| op.join())
+        .map_err(|e| unavailable("KeyCredentialManager::OpenAsync", &e))?;
+    let open_status = opened
+        .Status()
+        .map_err(|e| unavailable("KeyCredentialRetrievalResult::Status", &e))?;
+    let (credential, created) = match open_status {
+        KeyCredentialStatus::Success => (
+            opened
+                .Credential()
+                .map_err(|e| unavailable("Credential", &e))?,
+            false,
+        ),
+        KeyCredentialStatus::NotFound => {
+            let made = KeyCredentialManager::RequestCreateAsync(
+                &name,
+                KeyCredentialCreationOption::ReplaceExisting,
+            )
+            .and_then(|op| op.join())
+            .map_err(|e| unavailable("KeyCredentialManager::RequestCreateAsync", &e))?;
+            let st = made
+                .Status()
+                .map_err(|e| unavailable("KeyCredentialRetrievalResult::Status", &e))?;
+            if st != KeyCredentialStatus::Success {
+                return Err(key_status_error("RequestCreateAsync", st));
+            }
+            (
+                made.Credential()
+                    .map_err(|e| unavailable("Credential", &e))?,
+                true,
+            )
+        }
+        other => return Err(key_status_error("OpenAsync", other)),
+    };
+    drop(provision);
+
+    let challenge = CryptographicBuffer::CreateFromByteArray(UNLOCK_CHALLENGE)
+        .map_err(|e| unavailable("CryptographicBuffer::CreateFromByteArray", &e))?;
+    let signed = credential
+        .RequestSignAsync(&challenge)
+        .and_then(|op| op.join())
+        .map_err(|e| unavailable("KeyCredential::RequestSignAsync", &e))?;
+    let st = signed
+        .Status()
+        .map_err(|e| unavailable("KeyCredentialOperationResult::Status", &e))?;
+    if st != KeyCredentialStatus::Success {
+        return Err(key_status_error("RequestSignAsync", st));
+    }
+    let buffer = signed
+        .Result()
+        .map_err(|e| unavailable("KeyCredentialOperationResult::Result", &e))?;
+    let mut sig = Array::<u8>::new();
+    CryptographicBuffer::CopyToByteArray(&buffer, &mut sig)
+        .map_err(|e| unavailable("CryptographicBuffer::CopyToByteArray", &e))?;
+    if sig.is_empty() {
+        return Err(PlatformError::new(
+            ErrorCode::HelloUnavailable,
+            "RequestSignAsync: 署名が空です",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(ENTROPY_LABEL);
+    hasher.update(&sig[..]);
+    sig[..].zeroize();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&hasher.finalize());
+    Ok((out, created))
+}

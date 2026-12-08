@@ -1,10 +1,28 @@
-//! serk の Windows 常駐エージェントと、WSL2 側 CLI との IPC プロトコル（ADR 0004）。
+//! serk の Windows 常駐エージェントと、WSL2 側 CLI との IPC（ADR 0004）。
 //!
-//! いまはプロトコルの型とフレーミングだけを定義する。Windows Hello（WinRT）と
-//! Named Pipe の実装は、`cfg(windows)` の下に後続の Issue で足す。
-//! Linux / macOS では、同じプロトコルを Unix Domain Socket で提供する予定。
+//! OS に依存しない層（Linux ホストでも `cargo test` で検証できる）：
+//!
+//! - [`protocol`]：版付き NDJSON のリクエストとレスポンス
+//! - [`framing`]：1 行 64 KiB の上限つきの読み取りと、消費済みの領域をゼロ化する読み取りバッファ
+//! - [`policy`]：Vault 単位の段階承認ポリシーの設定
+//! - [`engine`]：解錠状態・タイムアウトでの自動ロック・グラント・承認ダイアログの文面
+//! - [`sealed`]：アンロック鍵と、それで封印した鍵のファイル
+//! - [`service`]：1 行のリクエストを処理する層（OS ごとの処理は [`service::Platform`] の向こう）
+//! - [`pipe`]：Named Pipe の名前と DACL（SDDL）
+//!
+//! Windows だけの層は `win`（Named Pipe・Windows Hello・DPAPI）。
+//! 実行ファイルは `serk-win-agent.exe`（常駐エージェント）と `serk-wsl-bridge.exe`
+//! （WSL2 interop から起動し、stdin / stdout を Named Pipe に中継する）。
 
+pub mod engine;
+pub mod framing;
+pub mod pipe;
+pub mod policy;
 pub mod protocol;
+pub mod sealed;
+pub mod service;
 
-/// Windows のエージェントが待ち受ける Named Pipe の名前。
-pub const PIPE_NAME: &str = r"\\.\pipe\serk-agent";
+// Win32 / WinRT の呼び出しには unsafe が要る。unsafe はこのモジュールの中だけに閉じる。
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod win;

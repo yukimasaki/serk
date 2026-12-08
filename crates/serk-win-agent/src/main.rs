@@ -1,16 +1,14 @@
-//! `serk-win-agent` の起動。いまは骨格だけ。
+//! `serk-win-agent`：Windows の常駐エージェント。
+//!
+//! 使い方：`serk-win-agent.exe [--pipe <name>] [--data-dir <dir>]`
 
-use std::process::ExitCode;
+#[cfg(not(windows))]
+fn main() -> std::process::ExitCode {
+    eprintln!("serk-win-agent は Windows 専用です（x86_64-pc-windows-gnu でビルドしてください）");
+    std::process::ExitCode::from(2)
+}
 
-fn main() -> ExitCode {
-    if cfg!(windows) {
-        eprintln!(
-            "serk-win-agent {}: Named Pipe（{}）の待ち受けはまだ実装されていません",
-            env!("CARGO_PKG_VERSION"),
-            serk_win_agent::PIPE_NAME
-        );
-    } else {
-        eprintln!("serk-win-agent は Windows 専用です");
-    }
-    ExitCode::FAILURE
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    serk_win_agent::win::agent::main()
 }

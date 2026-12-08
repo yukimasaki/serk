@@ -1,0 +1,1283 @@
+//! 1 行のリクエストを処理する層（OS に依存しない）。
+//!
+//! Windows Hello・DPAPI・ディスクへの読み書きは [`Platform`] の向こうに置く。
+//! Windows では `win::WinPlatform` を、テストではモックを渡す。
+//!
+//! 承認ダイアログは時間がかかるので、状態（[`AgentCore`]）のロックを外してから出す。
+//! ダイアログは同時に 1 つだけにする（解錠とポリシーの承認も同じ）。ほかの接続の `ping`・`status`・
+//! `lock` はダイアログのあいだも止まらない。
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use serde_json::{Value, json};
+use serk_core::{Envelope, SymmetricKey};
+use zeroize::Zeroizing;
+
+use crate::engine::{
+    AccessRequest, AgentCore, Allowed, Decision, EngineError, PromptText, StoredKey, UnlockMaterial,
+};
+use crate::policy::PolicyConfig;
+use crate::protocol::{
+    CallerContext, Command, DecryptedPayload, ErrorCode, MAX_PLAINTEXT_LEN, Operation,
+    PROTOCOL_VERSION, RecordKind, Request, Response, SecretString, VAULT_KEY_LEN, base64_len,
+    is_valid_id, parse_request,
+};
+use crate::sealed::{
+    SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
+};
+
+/// OS ごとの処理の失敗。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl PlatformError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// 承認ダイアログの結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+    /// 承認された。`timed` は、利用者が時間付き許可を選んだか（提示したときだけ真になり得る）。
+    Approved { timed: bool },
+    /// 取り消された・本人確認に失敗した。理由は短い分類（`canceled` など）。
+    Denied(String),
+}
+
+/// OS ごとの処理。
+pub trait Platform: Send + Sync {
+    /// Windows Hello で本人確認し、ローカルのアンロック鍵を取り出す（初回は作って保護する）。
+    fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError>;
+    /// 承認ダイアログを出す。時間付き許可を提示するとき（`prompt.timed` がある）は、
+    /// 本人確認の前に、今回のみ・時間付き・拒否を利用者に選ばせる。
+    fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError>;
+    /// 封印した鍵のファイルを読む。無ければ `None`。
+    fn load_sealed(&self) -> Result<Option<SealedFile>, PlatformError>;
+    /// 封印した鍵のファイルを書く（置き換える）。
+    fn save_sealed(&self, file: &SealedFile) -> Result<(), PlatformError>;
+    /// ポリシーの MAC のファイルを読む。無ければ `None`。
+    fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError>;
+    /// ポリシーの MAC のファイルを書く（置き換える）。
+    fn save_policy_mac(&self, file: &[u8]) -> Result<(), PlatformError>;
+}
+
+/// 接続の情報（Windows 側で確かめたもの）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionInfo {
+    /// パイプの相手の PID。WSL から使うときはブリッジの PID で、WSL 側の要求元ではない。
+    pub pipe_client_pid: u32,
+}
+
+/// 応答を返したあとにすること。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Continue,
+    /// 応答を書いたらエージェントを終了する。
+    Shutdown,
+}
+
+type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
+
+/// リクエストの処理。接続ごとのスレッドから共有して使う。
+pub struct Service<P> {
+    core: Mutex<AgentCore>,
+    prompt_lock: Mutex<()>,
+    /// 起動時に読んだ `policy.json` の中身（無ければ `None`）。MAC の対象。
+    policy_bytes: Option<Vec<u8>>,
+    platform: P,
+    clock: Clock,
+    agent_pid: u32,
+}
+
+fn lock_ignoring_poison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn engine_err(id: Option<u64>, e: &EngineError) -> Response {
+    let code = match e {
+        EngineError::Locked | EngineError::SessionChanged => ErrorCode::Locked,
+        EngineError::NotFound => ErrorCode::NotFound,
+        EngineError::KeyConflict => ErrorCode::BadRequest,
+        EngineError::Crypto => ErrorCode::CryptoFailed,
+        EngineError::Seal(_) | EngineError::Persist(_) => ErrorCode::Internal,
+    };
+    Response::err(id, code, e.to_string())
+}
+
+fn platform_err(id: Option<u64>, e: PlatformError) -> Response {
+    Response::err(id, e.code, e.message)
+}
+
+fn bad(id: Option<u64>, m: &str) -> Response {
+    Response::err(id, ErrorCode::BadRequest, format!("invalid request: {m}"))
+}
+
+fn allowed_fields(a: &Allowed) -> (Value, Value) {
+    (
+        json!(a.via.as_str()),
+        json!(a.grant_expires_in.map(|d| d.as_secs())),
+    )
+}
+
+/// base64 を、再確保しないバッファに解く。
+fn decode_secret(b64: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(b64.len()));
+    B64.decode_vec(b64, &mut out).ok()?;
+    Some(out)
+}
+
+impl<P: Platform> Service<P> {
+    pub fn new(config: PolicyConfig, policy_bytes: Option<Vec<u8>>, platform: P) -> Self {
+        Self::with_clock(config, policy_bytes, platform, Box::new(Instant::now))
+    }
+
+    /// 時刻の取り方を差し替える（テスト用）。
+    pub fn with_clock(
+        config: PolicyConfig,
+        policy_bytes: Option<Vec<u8>>,
+        platform: P,
+        clock: Clock,
+    ) -> Self {
+        Self {
+            core: Mutex::new(AgentCore::new(config)),
+            prompt_lock: Mutex::new(()),
+            policy_bytes,
+            platform,
+            clock,
+            agent_pid: std::process::id(),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        (self.clock)()
+    }
+
+    fn core(&self) -> MutexGuard<'_, AgentCore> {
+        lock_ignoring_poison(&self.core)
+    }
+
+    /// 期限を過ぎていればロックしてゼロ化する。定期的に呼ぶ。いまロックしたなら真。
+    pub fn tick(&self) -> bool {
+        let now = self.now();
+        self.core().tick(now)
+    }
+
+    /// ロックしてゼロ化する（終了時など）。
+    pub fn wipe(&self) {
+        self.core().lock();
+    }
+
+    /// 1 行（改行を含まない）を解釈して処理する。
+    pub fn handle_line(&self, line: &[u8], conn: &ConnectionInfo) -> (Response, Control) {
+        match parse_request(line) {
+            Ok(req) => self.handle(req, conn),
+            Err(resp) => (resp, Control::Continue),
+        }
+    }
+
+    /// 解釈済みのリクエストを処理する。
+    pub fn handle(&self, req: Request, conn: &ConnectionInfo) -> (Response, Control) {
+        let id = req.id;
+        let resp = match req.command {
+            Command::Ping => Response::ok(
+                id,
+                json!({
+                    "pong": true,
+                    "protocol_version": PROTOCOL_VERSION,
+                    "agent_version": env!("CARGO_PKG_VERSION"),
+                    "agent_pid": self.agent_pid,
+                    // パイプの相手（WSL から使うときは Windows 側のブリッジ）の PID。
+                    // WSL 側で要求を出したプロセスの PID ではない
+                    "pipe_client_pid": conn.pipe_client_pid,
+                }),
+            ),
+            Command::Status => self.status(id),
+            Command::Unlock => self.unlock(id),
+            Command::Lock => {
+                let was = self.core().lock();
+                Response::ok(id, json!({"locked": true, "was_unlocked": was}))
+            }
+            Command::ApprovePolicy => self.approve_policy(id),
+            Command::Authorize {
+                vault_id,
+                item_id,
+                operation,
+                ctx,
+            } => {
+                let req = access(vault_id, item_id, None, None, operation, ctx, conn, None);
+                match self.authorize(id, &req) {
+                    Ok(a) => {
+                        let (via, grant) = allowed_fields(&a);
+                        Response::ok(
+                            id,
+                            json!({"allowed": true, "via": via, "grant_expires_in_secs": grant}),
+                        )
+                    }
+                    Err(resp) => resp,
+                }
+            }
+            Command::StoreKey {
+                key_id,
+                vault_id,
+                material,
+                persist,
+                ctx,
+            } => self.store_key(id, conn, key_id, vault_id, material, persist, ctx),
+            Command::Decrypt {
+                key_id,
+                item_id,
+                record_kind,
+                envelope,
+                ctx,
+            } => self.decrypt(id, conn, key_id, item_id, record_kind, &envelope, ctx),
+            Command::Encrypt {
+                key_id,
+                item_id,
+                record_kind,
+                plaintext,
+                ctx,
+            } => self.encrypt(id, conn, key_id, item_id, record_kind, plaintext, ctx),
+            Command::Shutdown => {
+                self.wipe();
+                return (
+                    Response::ok(
+                        id,
+                        json!({"shutting_down": true, "agent_pid": self.agent_pid}),
+                    ),
+                    Control::Shutdown,
+                );
+            }
+        };
+        (resp, Control::Continue)
+    }
+
+    fn status(&self, id: Option<u64>) -> Response {
+        let now = self.now();
+        let mut core = self.core();
+        let method = core.config().unlock_method.as_str();
+        let s = core.status(now);
+        Response::ok(
+            id,
+            json!({
+                "locked": s.locked,
+                "expires_in_secs": s.expires_in.map(|d| d.as_secs()),
+                "unlock_timeout_secs": s.unlock_timeout.as_secs(),
+                "unlock_method": method,
+                "policy_trusted": s.policy_trusted,
+                "key_count": s.key_count,
+                "unrestored_keys": s.unrestored_count,
+                "grants": s.grants.iter().map(|(v, op, d)| json!({
+                    "vault_id": v,
+                    "operation": op,
+                    "expires_in_secs": d.as_secs(),
+                })).collect::<Vec<_>>(),
+            }),
+        )
+    }
+
+    fn unlock(&self, id: Option<u64>) -> Response {
+        let already = |core: &mut AgentCore, now| {
+            let trusted = core.policy_trusted(now);
+            core.status(now).expires_in.map(|d| {
+                Response::ok(
+                    id,
+                    json!({
+                        "unlocked": true,
+                        "already_unlocked": true,
+                        "expires_in_secs": d.as_secs(),
+                        "policy_trusted": trusted,
+                    }),
+                )
+            })
+        };
+        // 要求を受けた時点の lock の世代を控える。ここから先で lock が来たら、
+        // 順番待ちのあいだでも、ダイアログの最中でも、この解錠は取りやめる
+        let epoch = {
+            let mut core = self.core();
+            if let Some(r) = already(&mut core, self.now()) {
+                return r;
+            }
+            core.lock_epoch()
+        };
+        let cancelled = || {
+            Response::err(
+                id,
+                ErrorCode::Locked,
+                "解錠のあいだにロックが要求されたので、解錠を取りやめました",
+            )
+        };
+        let _prompt = lock_ignoring_poison(&self.prompt_lock);
+        {
+            let mut core = self.core();
+            // 順番を待つあいだに lock されたら、ダイアログを出さずに取りやめる
+            if core.lock_epoch() != epoch {
+                return cancelled();
+            }
+            // 順番を待つあいだに、別の接続が解錠したかもしれない
+            if let Some(r) = already(&mut core, self.now()) {
+                return r;
+            }
+        }
+        let unlock_key = match self.platform.obtain_unlock_key() {
+            Ok(k) => k,
+            Err(e) => return platform_err(id, e),
+        };
+        let sealed = match self.platform.load_sealed() {
+            Ok(f) => f.unwrap_or_default(),
+            Err(e) => return platform_err(id, e),
+        };
+        let mac = match self.platform.load_policy_mac() {
+            Ok(m) => m.and_then(|f| decode_policy_mac(&f)),
+            Err(e) => return platform_err(id, e),
+        };
+        let policy_trusted =
+            mac.is_some_and(|m| verify_policy_mac(&unlock_key, self.policy_bytes.as_deref(), &m));
+        let mut keys = BTreeMap::new();
+        let mut unrestored = BTreeMap::new();
+        for (key_id, entry) in sealed.keys {
+            let restored = (is_valid_id(&key_id) && is_valid_id(&entry.vault_id))
+                .then(|| unseal(&unlock_key, &key_id, &entry).ok())
+                .flatten()
+                .and_then(|m| SymmetricKey::from_slice(&m).ok());
+            match restored {
+                Some(key) => {
+                    keys.insert(
+                        key_id,
+                        StoredKey {
+                            vault_id: entry.vault_id,
+                            key,
+                            persist: true,
+                        },
+                    );
+                }
+                None => {
+                    unrestored.insert(key_id, entry);
+                }
+            }
+        }
+        let (restored, skipped) = (keys.len(), unrestored.len());
+        let material = UnlockMaterial {
+            unlock_key,
+            keys,
+            unrestored,
+            policy_trusted,
+        };
+        match self.core().unlock(self.now(), epoch, material) {
+            Ok(expires_in) => Response::ok(
+                id,
+                json!({
+                    "unlocked": true,
+                    "already_unlocked": false,
+                    "expires_in_secs": expires_in.as_secs(),
+                    "policy_trusted": policy_trusted,
+                    "restored_keys": restored,
+                    "unrestored_keys": skipped,
+                }),
+            ),
+            Err(_) => cancelled(),
+        }
+    }
+
+    fn approve_policy(&self, id: Option<u64>) -> Response {
+        let _prompt = lock_ignoring_poison(&self.prompt_lock);
+        let (generation, summary) = {
+            let now = self.now();
+            let mut core = self.core();
+            let g = match core.generation(now) {
+                Ok(g) => g,
+                Err(e) => return engine_err(id, &e),
+            };
+            if core.policy_trusted(now) == Some(true) {
+                return Response::ok(id, json!({"policy_trusted": true, "already": true}));
+            }
+            match core.policy_summary() {
+                Ok(summary) => (g, summary),
+                Err(m) => return Response::err(id, ErrorCode::BadRequest, m),
+            }
+        };
+        match self.platform.approve(&PromptText::plain(summary)) {
+            Ok(Approval::Approved { .. }) => {}
+            Ok(Approval::Denied(reason)) => {
+                return Response::err(
+                    id,
+                    ErrorCode::Denied,
+                    format!("承認されませんでした（{reason}）"),
+                );
+            }
+            Err(e) => return platform_err(id, e),
+        }
+        let now = self.now();
+        let mut core = self.core();
+        let mac = match core.policy_mac(now, generation, self.policy_bytes.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return engine_err(id, &e),
+        };
+        if let Err(e) = self.platform.save_policy_mac(&encode_policy_mac(&mac)) {
+            return platform_err(id, e);
+        }
+        match core.set_policy_trusted(now, generation) {
+            Ok(()) => Response::ok(id, json!({"policy_trusted": true, "already": false})),
+            Err(e) => engine_err(id, &e),
+        }
+    }
+
+    /// ポリシーに従って許可を決める。必要なら承認ダイアログを出す。
+    fn authorize(&self, id: Option<u64>, req: &AccessRequest) -> Result<Allowed, Response> {
+        let decide = || self.core().evaluate(self.now(), req);
+        let to_err = |d: &Decision| match d {
+            Decision::SessionChanged => Some(engine_err(id, &EngineError::SessionChanged)),
+            Decision::Locked => Some(engine_err(id, &EngineError::Locked)),
+            _ => None,
+        };
+        match decide() {
+            Decision::Allowed(a) => return Ok(a),
+            Decision::NeedsPrompt(_) => {}
+            d => return Err(to_err(&d).unwrap_or_else(|| engine_err(id, &EngineError::Locked))),
+        }
+        let _prompt = lock_ignoring_poison(&self.prompt_lock);
+        // ダイアログの順番を待つあいだに、別の承認でグラントができたかもしれないので、決め直す
+        let pending = match decide() {
+            Decision::Allowed(a) => return Ok(a),
+            Decision::NeedsPrompt(p) => p,
+            d => return Err(to_err(&d).unwrap_or_else(|| engine_err(id, &EngineError::Locked))),
+        };
+        match self.platform.approve(&pending.text) {
+            Ok(Approval::Approved { timed }) => self
+                .core()
+                .complete_prompt(self.now(), req, &pending, timed)
+                .map_err(|e| engine_err(id, &e)),
+            Ok(Approval::Denied(reason)) => Err(Response::err(
+                id,
+                ErrorCode::Denied,
+                format!("承認されませんでした（{reason}）"),
+            )),
+            Err(e) => Err(platform_err(id, e)),
+        }
+    }
+
+    /// 鍵の所属（無ければ `None`）と、確かめた時点の解錠の世代。
+    fn lookup(&self, id: Option<u64>, key_id: &str) -> Result<(Option<String>, u64), Response> {
+        self.core()
+            .key_lookup(self.now(), key_id)
+            .map_err(|e| engine_err(id, &e))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_key(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        key_id: String,
+        vault_id: String,
+        material: SecretString,
+        persist: bool,
+        ctx: CallerContext,
+    ) -> Response {
+        let key = match decode_secret(material.expose())
+            .filter(|m| m.len() == VAULT_KEY_LEN)
+            .and_then(|m| SymmetricKey::from_slice(&m).ok())
+        {
+            Some(k) => k,
+            None => {
+                return bad(
+                    id,
+                    &format!("material must be base64 of {VAULT_KEY_LEN} bytes"),
+                );
+            }
+        };
+        drop(material);
+        // 別の Vault の鍵を上書きさせない（承認を求める前に断る）
+        let generation = match self.lookup(id, &key_id) {
+            Ok((Some(v), _)) if v != vault_id => {
+                return engine_err(id, &EngineError::KeyConflict);
+            }
+            Ok((_, g)) => g,
+            Err(resp) => return resp,
+        };
+        let req = access(
+            vault_id,
+            None,
+            Some(key_id),
+            None,
+            Operation::Write,
+            ctx,
+            conn,
+            Some(generation),
+        );
+        let allowed = match self.authorize(id, &req) {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        };
+        let key_id = req.key_id.clone().unwrap_or_default();
+        let now = self.now();
+        let platform = &self.platform;
+        let mut save = |f: &SealedFile| platform.save_sealed(f).map_err(|e| e.message);
+        if let Err(e) = self.core().store_key(
+            now,
+            generation,
+            &key_id,
+            &req.vault_id,
+            key,
+            persist,
+            &mut save,
+        ) {
+            return engine_err(id, &e);
+        }
+        let (via, grant) = allowed_fields(&allowed);
+        Response::ok(
+            id,
+            json!({
+                "stored": true,
+                "key_id": key_id,
+                "vault_id": req.vault_id,
+                "persisted": persist,
+                "via": via,
+                "grant_expires_in_secs": grant,
+            }),
+        )
+    }
+
+    /// 鍵を使う操作の承認を取り、鍵の所属と世代を返す。
+    #[allow(clippy::too_many_arguments)]
+    fn authorize_key_use(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        key_id: String,
+        item_id: String,
+        kind: RecordKind,
+        operation: Operation,
+        ctx: CallerContext,
+    ) -> Result<(AccessRequest, u64, Allowed), Response> {
+        let (vault_id, generation) = match self.lookup(id, &key_id)? {
+            (Some(v), g) => (v, g),
+            (None, _) => return Err(engine_err(id, &EngineError::NotFound)),
+        };
+        let req = access(
+            vault_id,
+            Some(item_id),
+            Some(key_id),
+            Some(kind),
+            operation,
+            ctx,
+            conn,
+            Some(generation),
+        );
+        let allowed = self.authorize(id, &req)?;
+        Ok((req, generation, allowed))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decrypt(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        key_id: String,
+        item_id: String,
+        kind: RecordKind,
+        envelope: &str,
+        ctx: CallerContext,
+    ) -> Response {
+        let Ok(env) = Envelope::from_str(envelope) else {
+            return bad(id, "envelope is not a valid serk envelope");
+        };
+        let (req, generation, _) =
+            match self.authorize_key_use(id, conn, key_id, item_id, kind, Operation::Read, ctx) {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+        let key_id = req.key_id.clone().unwrap_or_default();
+        let item_id = req.item_id.clone().unwrap_or_default();
+        let plaintext = match self.core().decrypt(
+            self.now(),
+            generation,
+            &key_id,
+            &req.vault_id,
+            &item_id,
+            kind,
+            &env,
+        ) {
+            Ok(p) => p,
+            Err(e) => return engine_err(id, &e),
+        };
+        if plaintext.as_bytes().len() > MAX_PLAINTEXT_LEN {
+            return Response::err(
+                id,
+                ErrorCode::BadRequest,
+                format!("平文が {MAX_PLAINTEXT_LEN} バイトを超えるので返せません"),
+            );
+        }
+        let mut b64 = Zeroizing::new(String::with_capacity(base64_len(
+            plaintext.as_bytes().len(),
+        )));
+        B64.encode_string(plaintext.as_bytes(), &mut b64);
+        drop(plaintext);
+        Response::decrypted(
+            id,
+            DecryptedPayload {
+                key_id,
+                vault_id: req.vault_id,
+                item_id,
+                plaintext_b64: b64,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encrypt(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        key_id: String,
+        item_id: String,
+        kind: RecordKind,
+        plaintext: SecretString,
+        ctx: CallerContext,
+    ) -> Response {
+        let Some(pt) = decode_secret(plaintext.expose()).filter(|p| p.len() <= MAX_PLAINTEXT_LEN)
+        else {
+            return bad(
+                id,
+                &format!("plaintext must be base64 of at most {MAX_PLAINTEXT_LEN} bytes"),
+            );
+        };
+        drop(plaintext);
+        let (req, generation, allowed) =
+            match self.authorize_key_use(id, conn, key_id, item_id, kind, Operation::Write, ctx) {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+        let key_id = req.key_id.clone().unwrap_or_default();
+        let item_id = req.item_id.clone().unwrap_or_default();
+        let env = match self.core().encrypt(
+            self.now(),
+            generation,
+            &key_id,
+            &req.vault_id,
+            &item_id,
+            kind,
+            &pt,
+        ) {
+            Ok(e) => e,
+            Err(e) => return engine_err(id, &e),
+        };
+        let (via, grant) = allowed_fields(&allowed);
+        Response::ok(
+            id,
+            json!({
+                "key_id": key_id,
+                "vault_id": req.vault_id,
+                "item_id": item_id,
+                "envelope": env.to_string(),
+                "via": via,
+                "grant_expires_in_secs": grant,
+            }),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn access(
+    vault_id: String,
+    item_id: Option<String>,
+    key_id: Option<String>,
+    record_kind: Option<RecordKind>,
+    operation: Operation,
+    ctx: CallerContext,
+    conn: &ConnectionInfo,
+    generation: Option<u64>,
+) -> AccessRequest {
+    AccessRequest {
+        vault_id,
+        item_id,
+        key_id,
+        record_kind,
+        operation,
+        declared_caller: ctx.declared_caller,
+        intent: ctx.intent,
+        grant_secs: ctx.grant_secs,
+        pipe_client_pid: conn.pipe_client_pid,
+        generation,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framing::{LineRead, ZeroizingReader, read_bounded_line};
+    use crate::policy::VaultPolicy;
+    use crate::protocol::{Payload, too_long_response};
+    use crate::sealed::{generate_unlock_key, seal};
+    use serk_core::{Aad, RecordKind as CoreKind};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    const POLICY: &[u8] = br#"{"vaults":{"prod":{"require_prompt_every_time":true}}}"#;
+    const KEY_B64: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    #[derive(Default)]
+    struct MockState {
+        approvals: Vec<Approval>,
+        prompts: Vec<PromptText>,
+        unlock_calls: usize,
+        sealed: Option<SealedFile>,
+        policy_mac: Option<Vec<u8>>,
+        saves: usize,
+        fail_save: bool,
+        on_unlock: Option<Hook>,
+    }
+
+    #[derive(Clone)]
+    struct Mock {
+        luk: UnlockKey,
+        state: Arc<Mutex<MockState>>,
+    }
+
+    impl Mock {
+        fn new() -> Self {
+            Self {
+                luk: generate_unlock_key().unwrap(),
+                state: Arc::new(Mutex::new(MockState::default())),
+            }
+        }
+        fn st(&self) -> MutexGuard<'_, MockState> {
+            self.state.lock().unwrap()
+        }
+    }
+
+    impl Platform for Mock {
+        fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError> {
+            let hook = {
+                let mut st = self.st();
+                st.unlock_calls += 1;
+                st.on_unlock.take()
+            };
+            if let Some(h) = hook {
+                h();
+            }
+            Ok(self.luk.clone())
+        }
+        fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
+            let mut st = self.st();
+            st.prompts.push(prompt.clone());
+            if st.approvals.is_empty() {
+                Ok(Approval::Denied("canceled".into()))
+            } else {
+                Ok(st.approvals.remove(0))
+            }
+        }
+        fn load_sealed(&self) -> Result<Option<SealedFile>, PlatformError> {
+            Ok(self.st().sealed.clone())
+        }
+        fn save_sealed(&self, file: &SealedFile) -> Result<(), PlatformError> {
+            let mut st = self.st();
+            if st.fail_save {
+                return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+            }
+            st.sealed = Some(file.clone());
+            st.saves += 1;
+            Ok(())
+        }
+        fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError> {
+            Ok(self.st().policy_mac.clone())
+        }
+        fn save_policy_mac(&self, file: &[u8]) -> Result<(), PlatformError> {
+            self.st().policy_mac = Some(file.to_vec());
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        svc: Arc<Service<Mock>>,
+        mock: Mock,
+        now: Arc<Mutex<Instant>>,
+    }
+
+    impl Fixture {
+        /// ポリシー（prod が高機密、時間付き許可は 300 秒まで）を MAC 付きで用意する。
+        fn new() -> Self {
+            Self::with_policy_mac(true)
+        }
+
+        fn with_policy_mac(signed: bool) -> Self {
+            let mut cfg = PolicyConfig {
+                unlock_timeout: Duration::from_secs(900),
+                max_grant: Duration::from_secs(300),
+                ..PolicyConfig::default()
+            };
+            cfg.vaults.insert(
+                "prod".into(),
+                VaultPolicy {
+                    require_prompt_every_time: true,
+                    display_name: Some("本番".into()),
+                },
+            );
+            let mock = Mock::new();
+            if signed {
+                let mac = crate::sealed::policy_mac(&mock.luk, Some(POLICY));
+                mock.st().policy_mac = Some(encode_policy_mac(&mac));
+            }
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let n = now.clone();
+            let svc = Arc::new(Service::with_clock(
+                cfg,
+                Some(POLICY.to_vec()),
+                mock.clone(),
+                Box::new(move || *n.lock().unwrap()),
+            ));
+            Self { svc, mock, now }
+        }
+
+        fn advance(&self, secs: u64) {
+            *self.now.lock().unwrap() += Duration::from_secs(secs);
+        }
+
+        fn send(&self, line: &str) -> (Value, Control) {
+            let (resp, ctl) = self.svc.handle_line(
+                line.as_bytes(),
+                &ConnectionInfo {
+                    pipe_client_pid: 555,
+                },
+            );
+            (serde_json::from_slice(&resp.to_line()).unwrap(), ctl)
+        }
+
+        fn call(&self, line: &str) -> Value {
+            self.send(line).0
+        }
+
+        fn approve(&self, a: Approval) {
+            self.mock.st().approvals.push(a);
+        }
+
+        fn prompts(&self) -> Vec<PromptText> {
+            self.mock.st().prompts.clone()
+        }
+
+        fn store(&self, key_id: &str, vault: &str, persist: bool) -> Value {
+            self.call(&format!(
+                r#"{{"v":1,"cmd":"store_key","key_id":"{key_id}","vault_id":"{vault}","material":"{KEY_B64}","persist":{persist}}}"#
+            ))
+        }
+
+        fn envelope(&self, vault: &str, item: &str, pt: &[u8]) -> String {
+            let k = SymmetricKey::from_bytes([1u8; 32]);
+            serk_core::encrypt(&k, pt, &Aad::new(vault, item, CoreKind::Item))
+                .unwrap()
+                .to_string()
+        }
+    }
+
+    fn code(v: &Value) -> &str {
+        v["error"]["code"].as_str().unwrap_or("")
+    }
+
+    const APPROVE_ONCE: Approval = Approval::Approved { timed: false };
+
+    #[test]
+    fn ping_reports_pipe_client_pid() {
+        let f = Fixture::new();
+        let v = f.call(r#"{"v":1,"id":1,"cmd":"ping"}"#);
+        assert_eq!(v["id"], 1);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["result"]["pipe_client_pid"], 555);
+        assert_eq!(v["result"]["protocol_version"], 1);
+    }
+
+    #[test]
+    fn bad_lines_get_errors_and_service_continues() {
+        let f = Fixture::new();
+        assert_eq!(code(&f.call("{")), "bad_request");
+        assert_eq!(code(&f.call(r#"{"cmd":"ping"}"#)), "unsupported_version");
+        let too_long: Value = serde_json::from_slice(&too_long_response().to_line()).unwrap();
+        assert_eq!(code(&too_long), "bad_request");
+        assert_eq!(f.call(r#"{"v":1,"cmd":"ping"}"#)["ok"], true);
+    }
+
+    #[test]
+    fn locked_until_unlock_then_unlock_is_idempotent() {
+        let f = Fixture::new();
+        assert_eq!(
+            f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["locked"],
+            true
+        );
+        assert_eq!(
+            code(&f.call(r#"{"v":1,"cmd":"authorize","vault_id":"dev","operation":"read"}"#)),
+            "locked"
+        );
+        assert_eq!(
+            code(&f.call(r#"{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","envelope":"x"}"#)),
+            "bad_request"
+        );
+        let env = f.envelope("dev", "i", b"x");
+        let line =
+            format!(r#"{{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","envelope":"{env}"}}"#);
+        assert_eq!(code(&f.call(&line)), "locked");
+        let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(v["result"]["already_unlocked"], false);
+        assert_eq!(v["result"]["policy_trusted"], true);
+        assert_eq!(v["result"]["expires_in_secs"], 900);
+        let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(v["result"]["already_unlocked"], true);
+        assert_eq!(f.mock.st().unlock_calls, 1);
+        let v = f.call(r#"{"v":1,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
+        assert_eq!(v["result"]["via"], "session");
+    }
+
+    #[test]
+    fn tampered_or_unsigned_policy_falls_back_to_prompt_everywhere() {
+        for tamper in [false, true] {
+            let f = Fixture::with_policy_mac(false);
+            if tamper {
+                // 別の鍵で作った MAC（WSL 側で書き換えた場合に相当）
+                let other = generate_unlock_key().unwrap();
+                f.mock.st().policy_mac = Some(encode_policy_mac(&crate::sealed::policy_mac(
+                    &other,
+                    Some(POLICY),
+                )));
+            }
+            let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+            assert_eq!(v["result"]["policy_trusted"], false);
+            assert_eq!(
+                f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["policy_trusted"],
+                false
+            );
+            // 通常 Vault でも都度承認になる
+            let v = f.call(
+                r#"{"v":1,"cmd":"authorize","vault_id":"dev","operation":"read","grant_secs":60}"#,
+            );
+            assert_eq!(code(&v), "denied");
+            assert!(f.prompts()[0].timed.is_none());
+
+            // ポリシーを承認すれば、MAC を書いて通常どおりになる
+            f.approve(APPROVE_ONCE);
+            let v = f.call(r#"{"v":1,"cmd":"approve_policy"}"#);
+            assert_eq!(v["result"]["policy_trusted"], true);
+            assert!(
+                f.prompts()[1]
+                    .base
+                    .contains("都度承認の Vault: prod（本番）")
+            );
+            let v = f.call(r#"{"v":1,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
+            assert_eq!(v["result"]["via"], "session");
+            // 次の解錠でも MAC が合う
+            f.call(r#"{"v":1,"cmd":"lock"}"#);
+            let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+            assert_eq!(v["result"]["policy_trusted"], true);
+        }
+    }
+
+    #[test]
+    fn approve_policy_requires_unlock_and_approval() {
+        let f = Fixture::with_policy_mac(false);
+        assert_eq!(code(&f.call(r#"{"v":1,"cmd":"approve_policy"}"#)), "locked");
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(code(&f.call(r#"{"v":1,"cmd":"approve_policy"}"#)), "denied");
+        assert!(f.mock.st().policy_mac.is_none());
+    }
+
+    #[test]
+    fn lock_during_unlock_cancels_it() {
+        let f = Fixture::new();
+        let svc = Arc::clone(&f.svc);
+        f.mock.st().on_unlock = Some(Box::new(move || {
+            // Windows Hello のダイアログのあいだに、別の接続が lock した
+            svc.wipe();
+        }));
+        let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(code(&v), "locked");
+        assert_eq!(
+            f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["locked"],
+            true
+        );
+        // 次の解錠は通る
+        assert_eq!(f.call(r#"{"v":1,"cmd":"unlock"}"#)["ok"], true);
+    }
+
+    #[test]
+    fn timeout_locks_via_tick() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.store("k", "dev", false);
+        f.advance(899);
+        assert!(!f.svc.tick());
+        f.advance(1);
+        assert!(f.svc.tick());
+        let s = f.call(r#"{"v":1,"cmd":"status"}"#);
+        assert_eq!(s["result"]["locked"], true);
+        assert_eq!(s["result"]["key_count"], 0);
+    }
+
+    #[test]
+    fn vault_key_never_leaves_agent_and_decrypt_is_per_item() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(f.store("dev-key", "dev", false)["ok"], true);
+        let env = f.envelope("dev", "db", b"s3cret");
+        let v = f.call(&format!(
+            r#"{{"v":1,"id":9,"cmd":"decrypt","key_id":"dev-key","item_id":"db","envelope":"{env}"}}"#
+        ));
+        assert_eq!(v["id"], 9);
+        assert_eq!(v["result"]["plaintext"], B64.encode(b"s3cret"));
+        assert!(!v.to_string().contains(KEY_B64));
+        // 別のアイテムとして復号させようとしても失敗する
+        let v = f.call(&format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"other","envelope":"{env}"}}"#
+        ));
+        assert_eq!(code(&v), "crypto_failed");
+        // 暗号化した結果は、同じアイテムとして復号できる
+        let v = f.call(
+            r#"{"v":1,"cmd":"encrypt","key_id":"dev-key","item_id":"db","plaintext":"aGVsbG8="}"#,
+        );
+        let env2 = v["result"]["envelope"].as_str().unwrap().to_string();
+        assert!(env2.starts_with("v1:xchacha20poly1305:"));
+        let v = f.call(&format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"db","envelope":"{env2}"}}"#
+        ));
+        assert_eq!(v["result"]["plaintext"], "aGVsbG8=");
+        // 鍵そのものを取り出すコマンドは無い
+        assert_eq!(
+            code(&f.call(r#"{"v":1,"cmd":"get_key","key_id":"dev-key"}"#)),
+            "bad_request"
+        );
+        assert!(f.prompts().is_empty());
+    }
+
+    #[test]
+    fn persisted_keys_survive_lock_and_unlock() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(f.store("dev-key", "dev", true)["result"]["persisted"], true);
+        assert_eq!(f.mock.st().saves, 1);
+        let on_disk = serde_json::to_string(&f.mock.st().sealed).unwrap();
+        assert!(!on_disk.contains(KEY_B64));
+        f.call(r#"{"v":1,"cmd":"lock"}"#);
+        let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(v["result"]["restored_keys"], 1);
+        let env = f.envelope("dev", "db", b"x");
+        let v = f.call(&format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"db","envelope":"{env}"}}"#
+        ));
+        assert_eq!(v["ok"], true);
+    }
+
+    #[test]
+    fn failed_save_can_be_retried() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.store("k", "dev", true);
+        f.mock.st().fail_save = true;
+        let v = f.store("k", "dev", false);
+        assert_eq!(code(&v), "internal");
+        f.mock.st().fail_save = false;
+        assert_eq!(f.store("k", "dev", false)["ok"], true);
+        assert_eq!(f.mock.st().saves, 2);
+        assert!(f.mock.st().sealed.as_ref().unwrap().keys.is_empty());
+    }
+
+    #[test]
+    fn unrestored_keys_are_kept() {
+        let f = Fixture::new();
+        let other = generate_unlock_key().unwrap();
+        let mut file = SealedFile::default();
+        file.keys.insert(
+            "lost".into(),
+            seal(&other, "lost", "dev", &[1u8; 32]).unwrap(),
+        );
+        f.mock.st().sealed = Some(file);
+        let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(v["result"]["unrestored_keys"], 1);
+        f.store("new", "dev", true);
+        let st = f.mock.st();
+        let keys = &st.sealed.as_ref().unwrap().keys;
+        assert!(keys.contains_key("lost") && keys.contains_key("new"));
+    }
+
+    #[test]
+    fn sensitive_vault_prompts_each_time_with_context() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        assert_eq!(
+            f.store("prod-key", "prod", false)["result"]["via"],
+            "prompt"
+        );
+        let env = f.envelope("prod", "db", b"x");
+        let line = format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"prod-key","item_id":"db","envelope":"{env}","declared_caller":{{"pid":31,"command":"serk read"}},"intent":"deploy"}}"#
+        );
+        // 取り消されたら denied
+        assert_eq!(code(&f.call(&line)), "denied");
+        let p = f.prompts();
+        assert!(p[0].message(false).contains("操作: 書き込み"));
+        assert!(p[0].message(false).contains("不明（申告なし）"));
+        let m = p[1].message(false);
+        assert!(m.contains("Vault: 本番（prod）"));
+        assert!(m.contains("アイテム: db"));
+        assert!(m.contains("鍵: prod-key"));
+        assert!(m.contains("pid 31 / serk read"));
+        assert!(m.contains("理由（申告）: deploy"));
+        assert!(m.contains("接続元（Windows 側で確認）: pid 555"));
+        // 承認されたら復号できるが、今回のみなので次はまた聞く
+        f.approve(APPROVE_ONCE);
+        assert_eq!(f.call(&line)["ok"], true);
+        assert_eq!(code(&f.call(&line)), "denied");
+        assert_eq!(f.prompts().len(), 4);
+    }
+
+    #[test]
+    fn user_chooses_between_once_and_timed() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        let req =
+            r#"{"v":1,"cmd":"authorize","vault_id":"prod","operation":"read","grant_secs":120}"#;
+        // grant_secs を求められても、利用者が今回のみを選べばグラントは作らない
+        f.approve(APPROVE_ONCE);
+        let v = f.call(req);
+        assert_eq!(v["result"]["grant_expires_in_secs"], Value::Null);
+        let offer = f.prompts()[0].timed.clone().unwrap();
+        assert_eq!(offer.duration, Duration::from_secs(120));
+        assert!(f.prompts()[0].choice_text().unwrap().contains("今回のみ"));
+        assert_eq!(
+            code(&f.call(r#"{"v":1,"cmd":"authorize","vault_id":"prod","operation":"read"}"#)),
+            "denied"
+        );
+        // 時間付きを選べば作る
+        f.approve(Approval::Approved { timed: true });
+        let v = f.call(req);
+        assert_eq!(v["result"]["grant_expires_in_secs"], 120);
+        f.advance(60);
+        let v = f.call(r#"{"v":1,"cmd":"authorize","vault_id":"prod","operation":"read"}"#);
+        assert_eq!(v["result"]["via"], "grant");
+        assert_eq!(
+            f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["grants"][0]["vault_id"],
+            "prod"
+        );
+        f.advance(60);
+        assert_eq!(
+            code(&f.call(r#"{"v":1,"cmd":"authorize","vault_id":"prod","operation":"read"}"#)),
+            "denied"
+        );
+    }
+
+    #[test]
+    fn store_key_validation() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        let bad_b64 = "!".repeat(44);
+        let line = format!(
+            r#"{{"v":1,"cmd":"store_key","key_id":"k","vault_id":"dev","material":"{bad_b64}"}}"#
+        );
+        assert_eq!(code(&f.call(&line)), "bad_request");
+        f.store("k", "dev", false);
+        // 別の Vault の鍵として上書きさせない（承認ダイアログも出さない）
+        assert_eq!(code(&f.store("k", "prod", false)), "bad_request");
+        assert!(f.prompts().is_empty());
+        let env = f.envelope("dev", "i", b"x");
+        let line = format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"none","item_id":"i","envelope":"{env}"}}"#
+        );
+        assert_eq!(code(&f.call(&line)), "not_found");
+    }
+
+    #[test]
+    fn shutdown_wipes_and_stops() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        let (v, ctl) = f.send(r#"{"v":1,"cmd":"shutdown"}"#);
+        assert_eq!(v["result"]["shutting_down"], true);
+        assert_eq!(ctl, Control::Shutdown);
+        assert_eq!(
+            f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["locked"],
+            true
+        );
+    }
+
+    #[test]
+    fn decrypt_response_is_secret_payload_and_round_trips_framing() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.store("k", "dev", false);
+        let env = f.envelope("dev", "i", b"x");
+        let line =
+            format!(r#"{{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","envelope":"{env}"}}"#);
+        let (resp, _) = f
+            .svc
+            .handle_line(line.as_bytes(), &ConnectionInfo { pipe_client_pid: 1 });
+        assert!(matches!(resp.body, Ok(Payload::Decrypted(_))));
+        let out = resp.to_line();
+        let mut r = ZeroizingReader::new(&out[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut r, crate::protocol::MAX_LINE_BYTES, &mut buf).unwrap(),
+            LineRead::Line
+        );
+    }
+
+    #[test]
+    fn queued_unlock_is_cancelled_by_lock() {
+        use std::sync::mpsc;
+        let f = Fixture::new();
+        let svc = Arc::clone(&f.svc);
+        let (queued_tx, queued_rx) = mpsc::channel::<thread::JoinHandle<Value>>();
+        f.mock.st().on_unlock = Some(Box::new(move || {
+            // 1 つ目の解錠のダイアログのあいだに、2 つ目の接続が解錠を求めて順番を待つ
+            let svc2 = Arc::clone(&svc);
+            let h = thread::spawn(move || {
+                let (resp, _) = svc2.handle_line(
+                    br#"{"v":1,"id":2,"cmd":"unlock"}"#,
+                    &ConnectionInfo { pipe_client_pid: 2 },
+                );
+                serde_json::from_slice(&resp.to_line()).unwrap()
+            });
+            // 2 つ目が世代を控えて順番待ちに入るのを待ってから lock する
+            thread::sleep(Duration::from_millis(200));
+            svc.wipe();
+            let _ = queued_tx.send(h);
+        }));
+        let v = f.call(r#"{"v":1,"id":1,"cmd":"unlock"}"#);
+        assert_eq!(code(&v), "locked");
+        let queued = queued_rx.recv().unwrap().join().unwrap();
+        assert_eq!(code(&queued), "locked");
+        // 順番待ちの要求はダイアログ（obtain_unlock_key）を出していない
+        assert_eq!(f.mock.st().unlock_calls, 1);
+        assert_eq!(
+            f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["locked"],
+            true
+        );
+    }
+
+    #[test]
+    fn approve_policy_refuses_when_skipped_vaults_cannot_be_listed() {
+        let mut cfg = PolicyConfig::default();
+        for i in 0..=crate::engine::MAX_POLICY_SUMMARY_VAULTS {
+            cfg.vaults
+                .insert(format!("dev-{i}"), VaultPolicy::default());
+        }
+        let mock = Mock::new();
+        let svc = Service::new(cfg, Some(b"{}".to_vec()), mock.clone());
+        let conn = ConnectionInfo { pipe_client_pid: 1 };
+        svc.handle_line(br#"{"v":1,"cmd":"unlock"}"#, &conn);
+        mock.st().approvals.push(APPROVE_ONCE);
+        let (resp, _) = svc.handle_line(br#"{"v":1,"cmd":"approve_policy"}"#, &conn);
+        assert_eq!(resp.error_code(), Some(ErrorCode::BadRequest));
+        // 承認ダイアログは出していない
+        assert!(mock.st().prompts.is_empty());
+        assert!(mock.st().policy_mac.is_none());
+    }
+}
