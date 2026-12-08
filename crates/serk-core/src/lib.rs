@@ -1,7 +1,7 @@
 //! serk の暗号コア。
 //!
 //! - [`envelope`]：XChaCha20-Poly1305 によるバージョン付き暗号エンベロープと AAD（ADR 0006）
-//! - [`kdf`]：Argon2id + HKDF-SHA256 による Master Key / Auth Key の分離（ADR 0003 / 0007）
+//! - [`kdf`]：Argon2id + HKDF-SHA256 による Master Key / Auth Key の分離と、2 段の鍵導出（ADR 0003 / 0007 / 0012）
 //! - [`keys`]：ドロップ時にゼロ化される鍵・平文の型
 //! - [`secret_key`]：Secret Key の生成と文字表記（base32、5 文字ずつ `-` で区切る）
 //! - [`vault`]：Vault Key の生成・Master Key によるラップと、Vault の暗号化メタデータ
@@ -27,7 +27,10 @@ pub use item::{
     Field, FieldType, ITEM_SCHEMA_VERSION, ItemPayload, Section, decrypt_item,
     decrypt_item_revision, encrypt_item, encrypt_item_revision,
 };
-pub use kdf::{DerivedKeys, KdfParams, derive_keys};
+pub use kdf::{
+    BASE_COST_RANGE, DerivedKeys, FirstStage, KdfCost, KdfCostRange, KdfParams, MASTER_COST_RANGE,
+    MasterKdfParams, derive_first_stage, derive_keys, derive_keys_v2,
+};
 pub use keys::{AuthKey, MasterKey, Plaintext, SecretKey, SymmetricKey};
 pub use vault::{
     VaultMetadata, decrypt_vault_metadata, encrypt_vault_metadata, generate_vault_key,

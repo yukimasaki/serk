@@ -12,9 +12,11 @@
 //! 成功時もエラー時もドロップ時にゼロ化する。
 //! JavaScript 側に返した平文の `Uint8Array` は、使い終わったら呼び出し側で `fill(0)` すること。
 
+mod kdf;
 mod keyring;
 mod secret_key;
 
+pub use kdf::{check_base_kdf_cost, check_master_kdf_cost, generate_master_kdf_salt};
 pub use keyring::Keyring;
 pub use secret_key::{format_secret_key, generate_secret_key, parse_secret_key};
 
