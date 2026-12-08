@@ -30,7 +30,7 @@ cargo install wasm-bindgen-cli --version "$version" --locked
 ./scripts/dev-up.sh
 ```
 
-必要なものをビルドしてから `serk-server` を起動し、開く URL と CLI のパスを表示します。初回のビルドは数分かかります。止めるには Ctrl+C を押します。
+必要なものをビルドしてから `serk-server` を起動し、開く URL、DB のファイル、CLI を試すためのコマンドを表示します。初回のビルドは数分かかります。止めるには Ctrl+C を押します。
 
 - DB は `~/.local/share/serk-dev/serk.db` です（`SERK_DATABASE_URL` で変えられます）
 - 待ち受けは `127.0.0.1:8080` です（`SERK_BIND=127.0.0.1:8081 ./scripts/dev-up.sh` のように変えられます。以下の URL も読み替えてください）
@@ -46,11 +46,16 @@ cargo install wasm-bindgen-cli --version "$version" --locked
 
 ### 4. CLI で読む
 
-別の端末を開き、リポジトリのディレクトリで実行します。マスターパスワードと Secret Key は端末で聞かれます。
+別の端末を開き、まず起動用スクリプトが表示した 2 つの `export` の行を実行します。次のような行です。
 
 ```sh
-export PATH="$PWD/target/release:$PATH"
+export SERK_HOME='<データのディレクトリ>/serk-dev/cli'
+export PATH='<CLI をビルドしたディレクトリ>':"$PATH"
+```
 
+`SERK_HOME` は、試用の CLI の状態を普段使いの状態（`~/.config/serk`）と分けるための指定です。以下のコマンドは、この 2 行を実行した端末で流してください。マスターパスワードと Secret Key は端末で聞かれます。
+
+```sh
 serk login --server http://127.0.0.1:8080 --email dev@example.com --no-agent
 serk read serk://dev/api/token
 
@@ -64,7 +69,11 @@ serk item create db --vault dev --generate password
 - `--no-agent` は、Windows の常駐エージェントを使わず、Linux カーネルの鍵束で解錠する指定です。WSL2 では必ず付けてください
 - 解錠は 15 分で切れます。切れたら `serk unlock` を実行してください
 
-最初からやり直すときは、`serk purge` でこの端末の CLI の状態を消し、サーバを止めてから `~/.local/share/serk-dev/` を削除します。
+最初からやり直すときは、次の順に消します。
+
+1. `export` の 2 行を実行した端末で `serk purge` を実行する。確認に表示されるディレクトリが `serk-dev/cli` であることを確かめてから `y` を入力する（`SERK_HOME` を指定していない端末で実行すると、普段使いの CLI の状態が消えます）
+2. サーバを止める
+3. 起動用スクリプトが `DB :` に表示したファイルを、同じ名前の `-wal`・`-shm` のファイルと一緒に削除する
 
 ## 目指す特徴
 

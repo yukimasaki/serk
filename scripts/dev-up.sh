@@ -63,6 +63,20 @@ web_fingerprint() {
     LC_ALL=C sort | sha256sum)
 }
 
+# ビルドの記録：元になるファイルの指紋と、web/dist に出力されたファイルの一覧。
+# 生成物が欠けたり変わったりしていれば一覧が合わなくなり、ビルドし直す。
+web_build_record() {
+  printf '%s\n' "$1"
+  if [ -d "$web_dir/dist" ]; then
+    (cd "$web_dir/dist" && find . -type f -printf '%p %s\n' | LC_ALL=C sort)
+  fi
+}
+
+# 利用者が貼り付けて実行できるように、シングルクォートで囲む。
+quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 # 待ち受けアドレスがすでに使われていれば、ビルドする前に止まる。
 check_port() {
   local host="${bind%:*}" port="${bind##*:}"
@@ -87,13 +101,14 @@ target_dir="$(cd "$root_dir" && cargo metadata --format-version 1 --no-deps |
 stamp="$target_dir/serk-dev-web.stamp"
 
 fingerprint="$(web_fingerprint)"
-if [ -f "$web_dir/dist/index.html" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$fingerprint" ]; then
+if [ -f "$web_dir/dist/index.html" ] && [ -f "$stamp" ] &&
+  [ "$(cat "$stamp")" = "$(web_build_record "$fingerprint")" ]; then
   step "WebUI は変わっていないので、ビルドを飛ばします"
 else
   step "WASM と WebUI をビルドします"
   (cd "$web_dir" && bun install --frozen-lockfile && bun run build)
   mkdir -p "$target_dir"
-  printf '%s\n' "$fingerprint" >"$stamp"
+  web_build_record "$fingerprint" >"$stamp"
 fi
 
 step "serk-server をビルドします（初回は数分かかります）"
@@ -104,15 +119,27 @@ step "serk CLI をビルドします"
 
 # DB には暗号文しか入らないが、ほかの利用者から読めないようにする。
 umask 077
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/serk-dev"
+# 試用の CLI の状態は、普段使いの状態（~/.config/serk）と混ざらない場所に置く。
+cli_home="$data_dir/cli"
 if [ -z "${SERK_DATABASE_URL:-}" ]; then
-  data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/serk-dev"
   mkdir -p "$data_dir"
   SERK_DATABASE_URL="sqlite://$data_dir/serk.db?mode=rwc"
-  db_label="$data_dir/serk.db"
-else
-  # 接続文字列にはパスワードが入ることがあるので、表示しない。
-  db_label="SERK_DATABASE_URL の指定先"
 fi
+case "$SERK_DATABASE_URL" in
+  sqlite:*)
+    db_label="${SERK_DATABASE_URL#sqlite:}"
+    db_label="${db_label#//}"
+    db_label="${db_label%%\?*}"
+    # 相対パスは、このスクリプトを実行したディレクトリが基準になる。
+    case "$db_label" in
+      /* | :memory:) ;;
+      *) db_label="$PWD/$db_label" ;;
+    esac
+    ;;
+  # 接続文字列にはパスワードが入ることがあるので、表示しない。
+  *) db_label="SERK_DATABASE_URL の指定先" ;;
+esac
 export SERK_DATABASE_URL
 export SERK_BIND="$bind"
 
@@ -127,8 +154,10 @@ serk を起動します。止めるには Ctrl+C を押します。
   CLI   : $target_dir/release/serk
   DB    : $db_label
 
-別の端末で CLI を試すとき：
-  $target_dir/release/serk login --server http://$bind --no-agent
+別の端末で CLI を試すとき（次の行を順に実行します）：
+  export SERK_HOME=$(quote "$cli_home")
+  export PATH=$(quote "$target_dir/release"):"\$PATH"
+  serk login --server http://$bind --no-agent
 EOF
 if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
   cat <<'EOF'
