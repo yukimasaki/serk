@@ -350,7 +350,8 @@ fn rand_hex() -> String {
 /// - `decrypt`：`pt-<item_id>` のファイル（base64）を平文として返す。無ければ `not_found`
 /// - `authorize`：`deny` のファイルがあれば `denied`
 /// - `encrypt`：エンベロープの代わりに `sealed` を返す
-/// - `forget_keys`：`key_prefix` をログに書き、2 件消したと返す。`old` のファイルがあれば、
+/// - `forget_keys`：`key_prefix` をログに書き、その時点の `account.json` を `account-at-forget.json` に写し、
+///   2 件消したと返す。`old` のファイルがあれば、
 ///   古いエージェントと同じく `unknown command` で断る
 /// - `down` のファイルがあれば、何も読まずに終了コード 3（エージェントが動いていない）で終わる
 /// - そのほか：`{"locked":false}`
@@ -379,6 +380,7 @@ while IFS= read -r line; do
   echo "$cmd $item$prefix" >> '{d}/log'
   case "$cmd" in
     forget_keys)
+      cp '{d}/../home/account.json' '{d}/account-at-forget.json' 2>/dev/null
       if [ -f '{d}/old' ]; then
         printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
       else

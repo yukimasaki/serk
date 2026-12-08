@@ -154,6 +154,11 @@ pub enum AgentCommand {
     Status,
     /// エージェントのポリシー（policy.json）の承認を求める（承認のダイアログが出る）。
     ApprovePolicy,
+    /// 指定した識別子のアカウントの鍵を、エージェントから消す（`serk purge` で消せなかったとき）。
+    Forget {
+        /// `serk purge` が表示したアカウントの識別子。
+        tag: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -411,12 +416,14 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         )?,
         Command::Check(a) => exec::check(&ctx, &a)?,
         Command::Apply(a) => exec::apply(&ctx, &a.config, &a.target, a.only.as_deref(), a.dry_run)?,
+        Command::Agent(AgentCommand::Forget { tag }) => session::agent_forget(&ctx, &tag)?,
         Command::Agent(a) => session::agent_command(
             &ctx,
             match a {
                 AgentCommand::Ping => "ping",
                 AgentCommand::Status => "status",
                 AgentCommand::ApprovePolicy => "approve-policy",
+                AgentCommand::Forget { .. } => "forget",
             },
         )?,
         Command::Purge(a) => session::purge(&ctx, a.yes)?,

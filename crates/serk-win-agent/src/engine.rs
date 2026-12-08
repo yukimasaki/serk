@@ -252,8 +252,9 @@ pub struct ForgetRequest {
 pub struct ForgetPlan {
     /// 見積もった時点の解錠の世代。消すときにこれと違えば消さない。
     pub generation: u64,
-    /// 対象の鍵の数（メモリの鍵と、復元できなかった封印の両方）。
-    pub matched: usize,
+    /// 見積もった時点で対象だった鍵の ID（メモリの鍵と、復元できなかった封印の両方）。
+    /// 承認したあとは、この一覧の鍵だけを消す（承認のあいだに足された鍵は消さない）。
+    pub key_ids: Vec<String>,
     /// 高機密 Vault の鍵を含むなら、承認ダイアログの中身。
     pub prompt: Option<PendingPrompt>,
 }
@@ -606,20 +607,22 @@ impl AgentCore {
         let session = self.session.as_ref().ok_or(EngineError::Locked)?;
         let generation = session.generation;
         let trusted = session.policy_trusted;
-        let mut vaults: Vec<&str> = session
+        let targets: Vec<(&String, &str)> = session
             .keys
             .iter()
             .filter(|(id, _)| req.selector.matches(id))
-            .map(|(_, k)| k.vault_id.as_str())
+            .map(|(id, k)| (id, k.vault_id.as_str()))
             .chain(
                 session
                     .unrestored
                     .iter()
                     .filter(|(id, _)| req.selector.matches(id))
-                    .map(|(_, e)| e.vault_id.as_str()),
+                    .map(|(id, e)| (id, e.vault_id.as_str())),
             )
             .collect();
-        let matched = vaults.len();
+        let matched = targets.len();
+        let key_ids: Vec<String> = targets.iter().map(|(id, _)| (*id).clone()).collect();
+        let mut vaults: Vec<&str> = targets.iter().map(|(_, v)| *v).collect();
         let policy = self.effective(trusted);
         vaults.sort_unstable();
         vaults.dedup();
@@ -639,7 +642,7 @@ impl AgentCore {
         });
         Ok(ForgetPlan {
             generation,
-            matched,
+            key_ids,
             prompt,
         })
     }

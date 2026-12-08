@@ -709,25 +709,30 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
 /// `serk logout`：サーバのセッションを失効させ、エージェントに預けた鍵を消し、この端末を
 /// ロックし、ログインし直すまで解錠できないようにする（キャッシュと設定は残す）。
 ///
-/// エージェントの鍵を消せなかったとき（エージェントが動いていない、承認されなかった、古い）の
-/// 備えとして、`account.json` にログアウトの印も残す。`unlock` と復号はその印を見て断る。
+/// エージェントの鍵を消せなかったとき（エージェントが動いていない、古い）の備えとして、
+/// `account.json` にログアウトの印も残す。`unlock` と復号はその印を見て断る。
+///
+/// 鍵を消す前に、ログアウトの印を保存し、エージェントをロックする。鍵の削除の途中で CLI が
+/// 止められても、解錠中のエージェントで別の CLI がキャッシュを復号できる状態を残さないため。
+/// ロックしたエージェントは、承認を求めずに保存ファイルから鍵を消す。
 pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
     let mut account = ctx.home.account()?;
     let server = with_api(&ctx.home, &account, |api| api.logout());
-    let forgot = (account.mode == Mode::Agent).then(|| forget_agent_keys(ctx, &account));
     account.logged_out = true;
     clear_agent_state(&mut account);
     ctx.home.save_account(&account)?;
     ctx.home.remove_session()?;
-    match &forgot {
-        Some(Ok(f)) => println!("{}", forgotten_message(f)),
-        Some(Err(e)) => eprintln!(
-            "警告: {e}\n  ログアウトの印を残したので、この端末からは `serk login` するまで解錠しません。"
-        ),
-        None => {}
-    }
     for w in lock_all(ctx, &account) {
         eprintln!("警告: {w}");
+    }
+    if account.mode == Mode::Agent {
+        match forget_agent_keys(ctx, &account) {
+            Ok(f) => println!("{}", forgotten_message(&f)),
+            Err(e) => eprintln!(
+                "警告: {e}。エージェントを起動してから、もう一度 `serk logout` を実行してください。\n  \
+                 ログアウトの印を残したので、この端末からは `serk login` するまで解錠しません。"
+            ),
+        }
     }
     match server {
         Ok(()) => println!("ログアウトしました。"),
@@ -742,24 +747,62 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
 /// エージェントに預けたこのアカウントの鍵（`<識別子>:` で始まる Vault Key と端末鍵）を、
 /// エージェントのメモリと保存ファイル（`keys.json`）から消す。消せなかったら、その理由の文を返す。
 pub(crate) fn forget_agent_keys(ctx: &Ctx, account: &Account) -> Result<agent::Forgotten, String> {
-    let prefix = format!("{}:", account.tag);
     let mut link = link_for(ctx, account)
         .map_err(|e| format!("エージェントに預けた鍵を消せませんでした（{e:#}）"))?;
-    link.forget_keys(&prefix).map_err(|e| match e {
+    forget_tag_keys(&mut link, &account.tag)
+}
+
+/// アカウントの識別子（`tag`）で始まる鍵を、エージェントに消させる。消せなかったら理由の文を返す
+/// （末尾に句点を付けない。呼び出し側が、次にすることを続けて書く）。
+pub(crate) fn forget_tag_keys(link: &mut Link, tag: &str) -> Result<agent::Forgotten, String> {
+    link.forget_keys(&format!("{tag}:")).map_err(|e| match e {
         AgentError::NotRunning => {
-            "Windows のエージェントが動いていないので、エージェントに預けた鍵を\
-             消せませんでした。エージェントを起動してから、もう一度 `serk logout` を実行してください。\
-             `serk purge` のあとなら、エージェントのデータのフォルダ（%LOCALAPPDATA%\\serk\\agent）の\
-             keys.json を消してください（keys.json には、この端末のほかのアカウントの鍵も入っています）"
+            "Windows のエージェントが動いていないので、エージェントに預けた鍵を消せませんでした"
                 .to_owned()
         }
         AgentError::Denied => {
-            "エージェントで鍵の削除が承認されなかったので、エージェントに預けた鍵は\
-             残っています。消すときは、もう一度 `serk logout` を実行して承認してください"
+            "エージェントで鍵の削除が承認されなかったので、エージェントに預けた鍵は残っています"
                 .to_owned()
         }
         e => format!("エージェントに預けた鍵を消せませんでした（{e}）"),
     })
+}
+
+/// アカウントの識別子として受け付ける形か（`Account::tag_for` が作る 16 進の文字列）。
+fn is_tag(tag: &str) -> bool {
+    !tag.is_empty() && tag.len() <= 64 && tag.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `purge` で鍵を消せなかったときの、あとから消す案内。`account.json` を消したあとでも、
+/// 識別子を指定すればそのアカウントの鍵だけを消せる（`serk agent forget`）。
+fn purge_forget_hint(tag: &str) -> String {
+    format!(
+        "エージェントを起動して、`serk agent forget {tag}` を実行すると、このアカウントの鍵だけを消せます"
+    )
+}
+
+/// `serk agent forget <識別子>`：識別子で始まる鍵をエージェントに消させる。`purge` で消せなかった
+/// 鍵を、`account.json` を消したあとに消すのに使う。
+pub fn agent_forget(ctx: &Ctx, tag: &str) -> anyhow::Result<()> {
+    let tag = tag.trim_end_matches(':');
+    anyhow::ensure!(
+        is_tag(tag),
+        "識別子の形が違います（`serk purge` が表示した 16 進の文字列を指定してください）"
+    );
+    let mut link = match ctx.home.load_account().ok().flatten() {
+        Some(a) if a.mode == Mode::Agent => link_for(ctx, &a)?,
+        _ => {
+            let bridge =
+                agent::install_bridge().context("エージェントのブリッジを用意できません")?;
+            let pipe = std::env::var("SERK_AGENT_PIPE")
+                .ok()
+                .filter(|p| !p.is_empty());
+            Link::new(bridge, pipe, ctx.caller.clone())
+        }
+    };
+    let f = forget_tag_keys(&mut link, tag).map_err(anyhow::Error::msg)?;
+    println!("{}", forgotten_message(&f));
+    Ok(())
 }
 
 /// エージェントの端末鍵で暗号化した控えと、鍵を預けた Vault の記録を消す（ログインし直すと作り直す）。
@@ -804,6 +847,36 @@ fn lock_all(ctx: &Ctx, account: &Account) -> Vec<String> {
 /// `serk purge`。設定やセッションのファイルが壊れていても、消せるものは消す。できなかった
 /// こと（サーバのセッションの失効、鍵の後始末、ファイルの削除）は最後にまとめて知らせる。
 pub fn purge(ctx: &Ctx, yes: bool) -> anyhow::Result<()> {
+    let (removed, failed, problems) = purge_steps(ctx, yes)?;
+    println!(
+        "消去しました（{}）。",
+        if removed.is_empty() {
+            "消すものはありませんでした".to_owned()
+        } else {
+            removed.join("、")
+        }
+    );
+    if !problems.is_empty() {
+        eprintln!("次のことはできませんでした:");
+        for p in &problems {
+            eprintln!("  - {p}");
+        }
+        eprintln!("  サーバのセッションは、ほかの端末か WebUI から失効できます。");
+    }
+    anyhow::ensure!(
+        failed.is_empty(),
+        "消せなかったファイルがあります: {}",
+        failed.join("; ")
+    );
+    Ok(())
+}
+
+/// `purge` の本体。消したファイル、消せなかったファイル、できなかったことを返す。
+#[allow(clippy::type_complexity)]
+pub(crate) fn purge_steps(
+    ctx: &Ctx,
+    yes: bool,
+) -> anyhow::Result<(Vec<String>, Vec<String>, Vec<String>)> {
     let mut problems: Vec<String> = Vec::new();
     let account = match ctx.home.load_account() {
         Ok(a) => a,
@@ -841,36 +914,18 @@ pub fn purge(ctx: &Ctx, yes: bool) -> anyhow::Result<()> {
                 "session.json を読めないので、サーバのセッションを失効できませんでした（{e:#}）"
             )),
         }
+        // 先にロックする（ロックしたエージェントは、承認を求めずに保存ファイルから消す）
+        problems.extend(lock_all(ctx, account));
         if account.mode == Mode::Agent {
             match forget_agent_keys(ctx, account) {
                 Ok(f) => println!("{}", forgotten_message(&f)),
-                Err(e) => problems.push(e),
+                Err(e) => problems.push(format!("{e}。{}", purge_forget_hint(&account.tag))),
             }
         }
-        problems.extend(lock_all(ctx, account));
     }
     let (removed, failed) = ctx.home.purge();
-    println!(
-        "消去しました（{}）。",
-        if removed.is_empty() {
-            "消すものはありませんでした".to_owned()
-        } else {
-            removed.join("、")
-        }
-    );
-    if !problems.is_empty() {
-        eprintln!("次のことはできませんでした:");
-        for p in &problems {
-            eprintln!("  - {p}");
-        }
-        eprintln!("  サーバのセッションは、ほかの端末か WebUI から失効できます。");
-    }
-    anyhow::ensure!(
-        failed.is_empty(),
-        "消せなかったファイルがあります: {}",
-        failed.join("; ")
-    );
-    Ok(())
+    let removed = removed.into_iter().map(str::to_owned).collect();
+    Ok((removed, failed, problems))
 }
 
 /// `serk status`。

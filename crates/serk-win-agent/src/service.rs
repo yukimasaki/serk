@@ -556,9 +556,10 @@ impl<P: Platform> Service<P> {
         let mut save =
             |f: &crate::sealed::SealedFile| platform.save_sealed(f).map_err(|e| e.message);
         if plan.prompt.is_none() {
+            let fixed = KeySelector::Ids(plan.key_ids);
             return self
                 .core()
-                .forget(self.now(), plan.generation, &req.selector, &mut save)
+                .forget(self.now(), plan.generation, &fixed, &mut save)
                 .map(|f| (f, false, "session"))
                 .map_err(|e| engine_err(id, &e));
         }
@@ -579,10 +580,13 @@ impl<P: Platform> Service<P> {
             Err(e) => return Err(engine_err(id, &e)),
         };
         let generation = pending.generation;
+        // 承認画面に出した時点の対象に固定する。承認のあいだに同じ前置きの鍵が足されても、
+        // 画面の件数に入っていない鍵は消さない
+        let fixed = KeySelector::Ids(pending.key_ids);
         let Some(prompt) = pending.prompt else {
             return self
                 .core()
-                .forget(self.now(), generation, &req.selector, &mut save)
+                .forget(self.now(), generation, &fixed, &mut save)
                 .map(|f| (f, false, "session"))
                 .map_err(|e| engine_err(id, &e));
         };
@@ -599,13 +603,13 @@ impl<P: Platform> Service<P> {
         }
         let forgotten = self
             .core()
-            .forget(self.now(), generation, &req.selector, &mut save);
+            .forget(self.now(), generation, &fixed, &mut save);
         match forgotten {
             Ok(f) => Ok((f, false, "prompt")),
             Err(EngineError::Locked) => {
-                // 承認のあいだにロックされた。承認は済んでいるので、ファイルからだけ消す
+                // 承認のあいだにロックされた。承認は済んでいるので、承認した鍵だけをファイルから消す
                 drop(_prompt);
-                match self.forget_locked(id, &req.selector) {
+                match self.forget_locked(id, &fixed) {
                     Some(r) => r.map(|f| (f, true, "locked")),
                     None => Err(engine_err(id, &EngineError::SessionChanged)),
                 }
@@ -631,7 +635,7 @@ impl<P: Platform> Service<P> {
         let mut file = match self.platform.load_sealed() {
             Ok(Some(f)) => f,
             Ok(None) => return Some(Ok(Forgotten::default())),
-            Err(e) => return Some(Err(platform_err(None, e))),
+            Err(e) => return Some(Err(platform_err(id, e))),
         };
         let before = file.keys.len();
         file.keys.retain(|key_id, _| !selector.matches(key_id));
@@ -923,6 +927,7 @@ mod tests {
         policy_mac: Option<Vec<u8>>,
         saves: usize,
         fail_save: bool,
+        fail_load: bool,
         on_unlock: Option<Hook>,
         on_approve: Option<Hook>,
     }
@@ -971,7 +976,11 @@ mod tests {
             }
         }
         fn load_sealed(&self) -> Result<Option<SealedFile>, PlatformError> {
-            Ok(self.st().sealed.clone())
+            let st = self.st();
+            if st.fail_load {
+                return Err(PlatformError::new(ErrorCode::Internal, "keys.json: broken"));
+            }
+            Ok(st.sealed.clone())
         }
         fn save_sealed(&self, file: &SealedFile) -> Result<(), PlatformError> {
             let mut st = self.st();
@@ -1625,6 +1634,62 @@ mod tests {
         assert_eq!(code(&v), "internal");
         assert_eq!(v["id"], 8);
         assert_eq!(sealed_ids(&f).len(), 1);
+    }
+
+    #[test]
+    fn unreadable_file_on_locked_forget_keeps_request_id() {
+        let f = Fixture::new();
+        f.mock.st().fail_load = true;
+        let v = f.call(r#"{"v":1,"id":21,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(code(&v), "internal");
+        assert_eq!(v["id"], 21);
+    }
+
+    #[test]
+    fn keys_added_during_forget_approval_are_kept() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:2", "prod", true);
+        // 承認ダイアログのあいだに、別の接続が同じ前置きの通常 Vault の鍵を預ける
+        let svc = Arc::clone(&f.svc);
+        f.mock.st().on_approve = Some(Box::new(move || {
+            let line = format!(
+                r#"{{"v":1,"cmd":"store_key","key_id":"acc:v:9","vault_id":"dev","material":"{KEY_B64}","persist":true}}"#
+            );
+            let (resp, _) =
+                svc.handle_line(line.as_bytes(), &ConnectionInfo { pipe_client_pid: 2 });
+            assert!(resp.error_code().is_none());
+        }));
+        f.approve(APPROVE_ONCE);
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["result"]["forgotten"], 1, "{v}");
+        assert!(f.prompts().last().unwrap().base.contains("消す鍵の数: 1"));
+        // 画面に出ていなかった鍵は、メモリにもファイルにも残る
+        assert_eq!(sealed_ids(&f), vec!["acc:v:9".to_string()]);
+        assert_eq!(f.call(&decrypt_line(&f, "acc:v:9", "dev"))["ok"], true);
+    }
+
+    #[test]
+    fn lock_during_forget_approval_removes_only_approved_keys() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:2", "prod", true);
+        // ダイアログのあいだに鍵が足され、そのあとロックされる
+        let svc = Arc::clone(&f.svc);
+        f.mock.st().on_approve = Some(Box::new(move || {
+            let line = format!(
+                r#"{{"v":1,"cmd":"store_key","key_id":"acc:v:9","vault_id":"dev","material":"{KEY_B64}","persist":true}}"#
+            );
+            svc.handle_line(line.as_bytes(), &ConnectionInfo { pipe_client_pid: 2 });
+            svc.wipe();
+        }));
+        f.approve(APPROVE_ONCE);
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["result"]["was_locked"], true);
+        assert_eq!(v["result"]["forgotten"], 1);
+        assert_eq!(sealed_ids(&f), vec!["acc:v:9".to_string()]);
     }
 
     #[test]

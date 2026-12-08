@@ -61,14 +61,17 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 
 ## 預けた鍵の削除（`forget_keys`）
 
-CLI の `serk logout` と `serk purge` は、アカウントの識別子で始まる鍵（`key_prefix` に `<識別子>:`）を消させる。
+CLI の `serk logout` と `serk purge` は、ログアウトの印を保存してエージェントをロックしてから、アカウントの識別子で
+始まる鍵（`key_prefix` に `<識別子>:`）を消させる（ロック中なので承認は求めない）。`purge` で消せなかったときは、
+`account.json` を消したあとでも `serk agent forget <識別子>` で、そのアカウントの鍵だけを消せる。
 
 ```text
 → {"v":1,"id":1,"cmd":"forget_keys","key_prefix":"0a1b2c3d4e5f:","declared_caller":{...}}
 ← {"v":1,"id":1,"ok":true,"result":{"forgotten":3,"forgotten_from_disk":3,"was_locked":true,"via":"locked"}}
 ```
 
-- **解錠中**：メモリの鍵と、`keys.json` の封印（復元できなかったものも含む）を消す。消す鍵に高機密 Vault の鍵が
+- **解錠中**：メモリの鍵と、`keys.json` の封印（復元できなかったものも含む）を消す。消すのは、承認画面を作った時点で
+  対象だった鍵だけ（承認のあいだに同じ前置きの鍵が預けられても、それは消さない）。消す鍵に高機密 Vault の鍵が
   含まれ、その Vault の書き込みの時間付き許可が無いときは、承認ダイアログを 1 回出す（文面に高機密 Vault・消す鍵の数・
   申告・接続元が出る。時間付き許可は提示しない）。`via` は `session`（承認なし）か `prompt`。拒否されたら `denied` で、何も消さない
 - **ロック中**：`keys.json` から対象のエントリを消すだけで、承認は求めない（`via` は `locked`）。メモリには鍵が無く、
@@ -174,7 +177,9 @@ send '{"v":1,"id":8,"cmd":"encrypt","key_id":"prod-key","item_id":"db","plaintex
      '{"v":1,"id":10,"cmd":"encrypt","key_id":"prod-key","item_id":"db","plaintext":"aGk="}'
 # 5. ロックしてから解錠し直すと、persist した鍵が戻る
 send '{"v":1,"cmd":"lock"}' '{"v":1,"cmd":"unlock"}' '{"v":1,"cmd":"status"}'
-# 6. 鍵を消す。prod-key を含むので承認ダイアログが出る。消したあとの status の key_count は 0
+# 6. 鍵を消す。prod-key は 5 で戻らない（persist していない）ので、先に預け直す（承認ダイアログが出る）。
+#    消すときは prod-key を含むので承認ダイアログが出る。消したあとの status の key_count は 0
+send "{\"v\":1,\"id\":13,\"cmd\":\"store_key\",\"key_id\":\"prod-key\",\"vault_id\":\"prod\",\"material\":\"$K\"}"
 send '{"v":1,"id":11,"cmd":"forget_keys","key_ids":["dev-key","prod-key"],"intent":"logout"}' '{"v":1,"id":12,"cmd":"status"}'
 # 後片付け
 send '{"v":1,"cmd":"shutdown"}'
@@ -190,7 +195,7 @@ rm -rf "$D"
   - ［いいえ］（時間付き）を選ぶと、id 9 の `grants` に `prod` の `write` が載り、id 10 はダイアログなしで通り、応答の `via` が `grant` になる
   - ［キャンセル］かダイアログの取り消しで `denied`
 - 5 の `unlock` で `restored_keys` が 1（persist したのは dev-key だけ）
-- 6 の id 11 でダイアログが出る（文面に「預けた鍵の削除」と本番（prod）が出る）。承認すると `forgotten` が 2、取り消すと `denied` で何も消えない
+- 6 の id 13 と id 11 でダイアログが出る（id 11 の文面に「預けた鍵の削除」と本番（prod）が出る）。承認すると `forgotten` が 2、取り消すと `denied` で何も消えない
 
 `key_credential` で作った鍵 `serk-win-agent-unlock-v1` は、Windows の「設定」の Windows Hello からは消せない。
 消すときは PoC の `key_delete` と同じく `KeyCredentialManager::DeleteAsync` を呼ぶ（いまはコマンドを用意していない）。
