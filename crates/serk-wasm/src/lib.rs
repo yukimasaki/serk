@@ -13,8 +13,10 @@
 //! JavaScript 側に返した平文の `Uint8Array` は、使い終わったら呼び出し側で `fill(0)` すること。
 
 mod keyring;
+mod secret_key;
 
-pub use keyring::{Keyring, generate_secret_key};
+pub use keyring::Keyring;
+pub use secret_key::{format_secret_key, generate_secret_key, parse_secret_key};
 
 use js_sys::Uint8Array;
 use serk_core::{Aad, Envelope, Plaintext, RecordKind, SymmetricKey};
