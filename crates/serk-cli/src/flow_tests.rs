@@ -1,0 +1,360 @@
+//! 実際のサーバ（インメモリ DB）を相手にした通しのテスト。Codex レビューの指摘ごとに、
+//! 直した部分を外すと落ちることを確かめている。
+
+use crate::items::{self, EditOptions};
+use crate::session::{self, LoginArgs};
+use crate::state::Mode;
+use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted};
+
+fn no_edit() -> EditOptions {
+    EditOptions {
+        fields: vec![],
+        generate: vec![],
+        remove: vec![],
+        title: None,
+        kind: None,
+        tags: None,
+    }
+}
+
+/// P1：削除・完全削除・ゴミ箱からの復元は、復号（読み取り）の承認だけでは進まず、
+/// エージェントの書き込みの承認を求める。
+#[test]
+fn delete_and_restore_require_write_approval_from_the_agent() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("prod");
+    let (iid, payload) = f.create_item(&vid, "db");
+    let fake = f.use_fake_agent();
+    fake.set_item(&iid, &payload);
+    let ctx = f.ctx(Scripted::new(&[]));
+
+    fake.deny(true);
+    let err = items::item_delete(&ctx, Some(&vid), &iid, false).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("承認されませんでした"),
+        "{err:#}"
+    );
+    assert!(fake.log().iter().any(|l| l == &format!("authorize {iid}")));
+    assert!(
+        f.server_state()
+            .item(&vid, &iid)
+            .unwrap()
+            .deleted_at
+            .is_none()
+    );
+
+    fake.deny(false);
+    items::item_delete(&ctx, Some(&vid), &iid, false).unwrap();
+    assert!(
+        f.server_state()
+            .item(&vid, &iid)
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+
+    fake.deny(true);
+    assert!(items::item_restore(&ctx, Some(&vid), &iid, None).is_err());
+    assert!(
+        f.server_state()
+            .item(&vid, &iid)
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+    assert!(items::item_delete(&ctx, Some(&vid), &iid, true).is_err());
+    assert!(f.server_state().item(&vid, &iid).is_some());
+
+    fake.deny(false);
+    items::item_restore(&ctx, Some(&vid), &iid, None).unwrap();
+    assert!(
+        f.server_state()
+            .item(&vid, &iid)
+            .unwrap()
+            .deleted_at
+            .is_none()
+    );
+}
+
+/// P1：Vault が 1 つも無いアカウントで最初の Vault を作る前に、マスターパスワードを
+/// サーバの認証で確かめる（誤った鍵でラップした Vault を作らない）。
+#[test]
+fn first_vault_is_not_created_with_a_wrong_password() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let fake = f.use_fake_agent();
+    let ctx = f.ctx(Scripted::new(&["wrong password"]));
+    let err = items::vault_create(&ctx, "dev", "").unwrap_err();
+    assert!(format!("{err:#}").contains("401"), "{err:#}");
+    assert!(f.server_state().vaults.is_empty());
+
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    items::vault_create(&ctx, "dev", "").unwrap();
+    f.reload();
+    let state = f.server_state();
+    assert_eq!(state.vaults.len(), 1);
+    // 正しい鍵でラップされている（別の端末でも取り出せる）。
+    let v = state.vaults.values().next().unwrap();
+    crate::keys::unwrap_vault_key(&f.master, v).unwrap();
+    // エージェントに鍵を預け、世代・版を控えた。
+    let cfg = f.account.agent.clone().unwrap();
+    assert!(cfg.stale_vaults(&state).is_empty());
+    assert!(fake.log().iter().any(|l| l.starts_with("store_key")));
+}
+
+/// P1：同じ状態のフォルダの複数のプロセスが、期限の切れたアクセストークンで同時に API を
+/// 呼んでも、リフレッシュトークンの再利用でセッションが失効しない。
+#[test]
+fn concurrent_token_refresh_does_not_revoke_the_session() {
+    let f = Fixture::new(Mode::Keyring);
+    let mut s = f.home.load_session().unwrap().unwrap();
+    s.access_expires_at = 0;
+    f.home.save_session(&s).unwrap();
+    let threads: Vec<_> = (0..6)
+        .map(|_| {
+            let home = f.home.clone();
+            let account = f.account.clone();
+            std::thread::spawn(move || {
+                session::with_api(&home, &account, |api| api.sync(0)).map(|_| ())
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap().unwrap();
+    }
+    // 保存されたセッションで、まだ API を呼べる。
+    session::with_api(&f.home, &f.account, |api| api.sync(0)).unwrap();
+}
+
+/// P2：WSL2 の `logout` のあと、ログインし直すまで `unlock` で鍵を戻せない。
+#[test]
+fn logout_blocks_unlock_and_decryption_until_login() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, payload) = f.create_item(&vid, "api");
+    let fake = f.use_fake_agent();
+    fake.set_item(&iid, &payload);
+    let ctx = f.ctx(Scripted::new(&[]));
+    session::logout(&ctx).unwrap();
+    fake.clear_log();
+
+    let err = session::unlock(&ctx, 60, false).unwrap_err();
+    assert!(err.to_string().contains("serk login"), "{err:#}");
+    let account = f.home.account().unwrap();
+    assert!(session::open_keys(&ctx, &account).is_err());
+    // エージェントには解錠も復号も頼んでいない。
+    assert!(fake.log().is_empty(), "{:?}", fake.log());
+
+    // ログインし直すと印が消える。
+    let sk = crate::secret_key::format(&f.sk);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, &sk]));
+    session::login(
+        &ctx,
+        LoginArgs {
+            server: f.server.url.clone(),
+            email: Some(EMAIL.into()),
+            device_name: None,
+            no_agent: true,
+            timeout: 60,
+        },
+    )
+    .unwrap();
+    assert!(!f.home.account().unwrap().logged_out);
+}
+
+/// P2：Secret Key は登録の前に制御端末だけに出し、表示できなかったり控えを確かめられなかったり
+/// したら登録しない。
+#[test]
+fn register_shows_and_confirms_the_secret_key_before_registering() {
+    let server = crate::testing::TestServer::start();
+    let dir = crate::testing::TempDir::new();
+    let args = || LoginArgs {
+        server: server.url.clone(),
+        email: Some(EMAIL.into()),
+        device_name: None,
+        no_agent: true,
+        timeout: 60,
+    };
+    let ctx_with = |p: std::rc::Rc<Scripted>| session::Ctx {
+        home: crate::state::Home::new(dir.path().join("home")),
+        caller: Default::default(),
+        no_sync: false,
+        prompter: Box::new(p),
+    };
+
+    // 表示できない（端末が無い）なら、登録しない。
+    let mut p = Scripted::new(&[PASSWORD, PASSWORD, "unused"]);
+    std::rc::Rc::get_mut(&mut p).unwrap().fail_show = true;
+    let err = session::register(&ctx_with(p), args()).unwrap_err();
+    assert!(format!("{err:#}").contains("表示できなかった"), "{err:#}");
+
+    // 控えた Secret Key が表示したものと違えば、登録しない。
+    let p = Scripted::new(&[PASSWORD, PASSWORD, "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A"]);
+    let err = session::register(&ctx_with(p.clone()), args()).unwrap_err();
+    assert!(err.to_string().contains("違う"), "{err:#}");
+    assert_eq!(p.shown.borrow().len(), 1);
+
+    // どちらの場合もサーバには登録されていない（同じメールアドレスで登録できる）。
+    let mut salt = vec![0u8; 16];
+    getrandom::getrandom(&mut salt).unwrap();
+    let kdf = crate::state::KdfDto {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+        salt: {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&salt)
+        },
+    };
+    crate::api::Client::new(&server.url)
+        .register(EMAIL, &kdf, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        .unwrap();
+}
+
+/// P2：`item edit` で、同じ Vault の別のアイテムのタイトルには変えられない。
+#[test]
+fn edit_refuses_a_title_used_by_another_item() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.create_item(&vid, "a");
+    let (b, _) = f.create_item(&vid, "b");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let opts = EditOptions {
+        title: Some("a".into()),
+        ..no_edit()
+    };
+    let err = items::item_edit(&ctx, Some(&vid), &b, &opts).unwrap_err();
+    assert!(err.to_string().contains("同じタイトル"), "{err:#}");
+    let state = f.server_state();
+    let mut keys = crate::keys::Keys::Local(crate::keys::LocalKeys::new(f.master.clone()));
+    let item = state.item(&vid, &b).unwrap();
+    let p = keys
+        .decrypt_item(&state.vaults[&vid], &b, &item.encrypted_payload)
+        .unwrap();
+    assert_eq!(p.title, "b");
+
+    // 自分と同じタイトル以外への変更は通る。
+    let opts = EditOptions {
+        title: Some("c".into()),
+        ..no_edit()
+    };
+    items::item_edit(&ctx, Some(&vid), &b, &opts).unwrap();
+}
+
+/// P2：`purge` は、`session.json` と `account.json` が壊れていても、ファイルを消す。
+#[test]
+fn purge_removes_files_even_when_they_are_corrupt() {
+    let f = Fixture::new(Mode::Keyring);
+    for name in ["account.json", "session.json"] {
+        std::fs::write(f.home.dir().join(name), "{broken").unwrap();
+    }
+    let ctx = f.ctx(Scripted::new(&[]));
+    session::purge(&ctx, true).unwrap();
+    assert!(!f.home.dir().exists());
+}
+
+/// 2 回目のレビューの P2：Vault は、エージェントの書き込みの承認を得てからサーバに作る。
+#[test]
+fn vault_is_created_only_after_the_agent_approves_the_write() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let fake = f.use_fake_agent();
+    fake.deny(true);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    let err = items::vault_create(&ctx, "prod", "").unwrap_err();
+    assert!(
+        format!("{err:#}").contains("承認されませんでした"),
+        "{err:#}"
+    );
+    assert!(f.server_state().vaults.is_empty());
+    assert!(fake.log().iter().any(|l| l.starts_with("authorize")));
+    // 承認より先にパスワードを聞いていない。
+    fake.deny(false);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    items::vault_create(&ctx, "prod", "").unwrap();
+    assert_eq!(f.server_state().vaults.len(), 1);
+}
+
+/// 2 回目のレビューの P2：キャッシュの読み込みから保存までを、状態のフォルダのロックで直列にする。
+#[test]
+fn sync_waits_for_the_cache_lock() {
+    let f = Fixture::new(Mode::Keyring);
+    let guard = f.home.lock_cache().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let home = f.home.clone();
+    let account = f.account.clone();
+    let t = std::thread::spawn(move || {
+        let r = session::sync_now(&home, &account).map(|_| ());
+        tx.send(()).unwrap();
+        r
+    });
+    // ほかの処理がロックを持つあいだは、読み込みも保存もしない。
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .is_err()
+    );
+    drop(guard);
+    rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    t.join().unwrap().unwrap();
+}
+
+/// 2 回目のレビューの P2：ほかのプロセスが `session.json` を消したあと、手元に読み込んであった
+/// セッションのトークンを取り替えて、ファイルを作り直さない。
+#[test]
+fn refresh_does_not_resurrect_a_removed_session() {
+    let f = Fixture::new(Mode::Keyring);
+    let mut session = f.home.load_session().unwrap().unwrap();
+    session.access_expires_at = 0;
+    assert!(f.home.remove_session().unwrap());
+    let client = crate::api::Client::new(&f.account.server);
+    let mut api = crate::api::Authed::with_store(&client, session, &f.home);
+    let err = api.sync(0).err().unwrap();
+    assert!(matches!(err, crate::api::ApiError::SessionExpired), "{err}");
+    assert!(f.home.load_session().unwrap().is_none());
+}
+
+/// 2 回目のレビューの P2：ゴミ箱からの復元と、改名前の版への復元でも、タイトルの重なりを断る。
+#[test]
+fn restore_refuses_titles_that_are_now_taken() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (old, _) = f.create_item(&vid, "api");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    items::item_delete(&ctx, Some(&vid), &old, false).unwrap();
+    f.create_item(&vid, "api");
+    let err = items::item_restore(&ctx, Some(&vid), &old, None).unwrap_err();
+    assert!(err.to_string().contains("同じタイトル"), "{err:#}");
+    assert!(
+        f.server_state()
+            .item(&vid, &old)
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+
+    // 改名する前の版に戻すと、別のアイテムと重なる。
+    let (b, _) = f.create_item(&vid, "db");
+    let rename = EditOptions {
+        title: Some("db2".into()),
+        ..no_edit()
+    };
+    items::item_edit(&ctx, Some(&vid), &b, &rename).unwrap();
+    f.create_item(&vid, "db");
+    let before = f.server_state().item(&vid, &b).unwrap().version;
+    let rev = {
+        let r = session::with_api(&f.home, &f.account, |api| api.revisions(&vid, &b)).unwrap();
+        r[0].revision_number
+    };
+    let err = items::item_restore(&ctx, Some(&vid), &b, Some(rev)).unwrap_err();
+    assert!(err.to_string().contains("同じタイトル"), "{err:#}");
+    assert_eq!(f.server_state().item(&vid, &b).unwrap().version, before);
+}

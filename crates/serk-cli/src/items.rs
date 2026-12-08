@@ -1,0 +1,734 @@
+//! `serk vault` と `serk item` の各操作。
+//!
+//! 読み取りはローカルのキャッシュから行う。書き込みはオンラインのときだけで、先に同期して
+//! 最新の版（`If-Match`）を得てから送り、終わったらもう一度同期してキャッシュを合わせる。
+//!
+//! 秘密の値は引数で受け取らない。フィールドの値は、端末なら画面に出さずに聞き、
+//! 端末でなければ標準入力から読む（値が 1 つなら全体、2 つ以上なら 1 行ずつ）。
+
+use std::io::{IsTerminal as _, Read as _, Write as _};
+
+use anyhow::Context as _;
+use base64::Engine as _;
+use serk_core::{Field, FieldType, ItemPayload, Section};
+use zeroize::{Zeroize as _, Zeroizing};
+
+use crate::api::ItemDto;
+use crate::session::{self, Ctx};
+use crate::state::{Account, CachedVault};
+use crate::store::{Found, Store, find_field};
+
+/// フィールドの指定（`NAME[:TYPE]`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldSpec {
+    pub name: String,
+    pub field_type: FieldType,
+}
+
+impl std::str::FromStr for FieldSpec {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (name, ty) = match s.rsplit_once(':') {
+            Some((n, t)) => (n, Some(t)),
+            None => (s, None),
+        };
+        crate::uri::validate_segment(crate::uri::Segment::Field, name)
+            .map_err(|e| e.to_string())?;
+        let field_type = match ty {
+            None | Some("hidden") => FieldType::Hidden,
+            Some("text") => FieldType::Text,
+            Some("url") => FieldType::Url,
+            Some("totp") => FieldType::Totp,
+            Some("multiline") => FieldType::Multiline,
+            Some("ssh_key") => FieldType::SshKey,
+            Some(_) => {
+                return Err(
+                    "型は hidden・text・url・totp・multiline・ssh_key のどれかです".to_owned(),
+                );
+            }
+        };
+        Ok(Self {
+            name: name.to_owned(),
+            field_type,
+        })
+    }
+}
+
+/// ランダム値の指定（`NAME[:LEN]`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerateSpec {
+    pub name: String,
+    pub len: usize,
+}
+
+impl std::str::FromStr for GenerateSpec {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (name, len) = match s.rsplit_once(':') {
+            Some((n, l)) => (
+                n,
+                l.parse::<usize>()
+                    .ok()
+                    .filter(|l| (8..=256).contains(l))
+                    .ok_or("長さは 8〜256 の数で書いてください")?,
+            ),
+            None => (s, 32),
+        };
+        crate::uri::validate_segment(crate::uri::Segment::Field, name)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            name: name.to_owned(),
+            len,
+        })
+    }
+}
+
+/// 英大文字・小文字・数字のランダムな文字列（偏りが出ないよう、棄却法で選ぶ）。
+pub fn random_value(len: usize) -> anyhow::Result<Zeroizing<String>> {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = Zeroizing::new(String::with_capacity(len));
+    let mut buf = Zeroizing::new([0u8; 64]);
+    while out.len() < len {
+        getrandom::getrandom(buf.as_mut()).map_err(|_| anyhow::anyhow!("乱数を取れません"))?;
+        for &b in buf.iter() {
+            // 62 × 4 = 248 未満だけを使う。
+            if b < 248 && out.len() < len {
+                out.push(char::from(CHARS[usize::from(b % 62)]));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 標準入力から読む値の合計の上限（バイト）。
+pub const MAX_STDIN: usize = 1024 * 1024;
+
+/// `limit` バイトまで読む。超えていれば、何も返さずにエラーにする（切り詰めて保存しないため）。
+///
+/// 上限より 1 バイト多く読んで確かめる。バッファは先に `limit + 1` を確保し、確保し直さない。
+pub fn read_limited(
+    mut input: impl std::io::Read,
+    limit: usize,
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let mut all = Zeroizing::new(Vec::with_capacity(limit + 1));
+    let cap = all.capacity();
+    (&mut input)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut all)
+        .context("標準入力を読めません")?;
+    debug_assert_eq!(all.capacity(), cap);
+    anyhow::ensure!(
+        all.len() <= limit,
+        "標準入力の値が大きすぎます（{limit} バイトまで）。何も保存していません"
+    );
+    Ok(all)
+}
+
+/// `--field` の値を読む。
+fn read_values(ctx: &Ctx, specs: &[FieldSpec]) -> anyhow::Result<Vec<Zeroizing<String>>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if std::io::stdin().is_terminal() {
+        return specs
+            .iter()
+            .map(|s| Ok(ctx.prompter.hidden(&format!("{} の値: ", s.name))?))
+            .collect();
+    }
+    let all = read_limited(std::io::stdin().lock(), MAX_STDIN)?;
+    let text = std::str::from_utf8(&all)
+        .map_err(|_| anyhow::anyhow!("標準入力が UTF-8 ではありません"))?;
+    if specs.len() == 1 {
+        let v = text.strip_suffix('\n').unwrap_or(text);
+        let v = v.strip_suffix('\r').unwrap_or(v);
+        return Ok(vec![Zeroizing::new(v.to_owned())]);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    anyhow::ensure!(
+        lines.len() >= specs.len(),
+        "標準入力の行が足りません（--field が {} 個、行が {} 行）",
+        specs.len(),
+        lines.len()
+    );
+    Ok(lines
+        .iter()
+        .take(specs.len())
+        .map(|l| Zeroizing::new((*l).to_owned()))
+        .collect())
+}
+
+/// 既定のセクション（名前が空）のフィールドを置き換えるか足す。
+fn set_field(payload: &mut ItemPayload, name: &str, value: &str, ty: Option<FieldType>) {
+    for section in &mut payload.sections {
+        if let Some(f) = section.fields.iter_mut().find(|f| f.name == name) {
+            // 古い値は、容量の全体をゼロ化してから捨てる（`clear` は中身を消さず、
+            // 長い値を足すと古い領域がそのまま解放されるため）。
+            f.value.zeroize();
+            f.value = value.to_owned();
+            if let Some(ty) = ty {
+                f.field_type = ty;
+            }
+            return;
+        }
+    }
+    let field = Field {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        field_type: ty.unwrap_or(FieldType::Hidden),
+        protected: false,
+    };
+    match payload.sections.iter_mut().find(|s| s.name.is_empty()) {
+        Some(s) => s.fields.push(field),
+        None => payload.sections.insert(
+            0,
+            Section {
+                name: String::new(),
+                fields: vec![field],
+            },
+        ),
+    }
+}
+
+fn remove_field(payload: &mut ItemPayload, name: &str) -> bool {
+    let mut removed = false;
+    for s in &mut payload.sections {
+        let before = s.fields.len();
+        s.fields.retain(|f| f.name != name);
+        removed |= s.fields.len() != before;
+    }
+    payload
+        .sections
+        .retain(|s| !s.fields.is_empty() || !s.name.is_empty());
+    removed
+}
+
+/// 指定どおりにフィールドを書き換える。
+fn apply_fields(
+    ctx: &Ctx,
+    payload: &mut ItemPayload,
+    fields: &[FieldSpec],
+    generate: &[GenerateSpec],
+) -> anyhow::Result<()> {
+    let values = read_values(ctx, fields)?;
+    for (spec, value) in fields.iter().zip(values.iter()) {
+        set_field(payload, &spec.name, value, Some(spec.field_type.clone()));
+    }
+    for g in generate {
+        let value = random_value(g.len)?;
+        set_field(payload, &g.name, &value, Some(FieldType::Hidden));
+    }
+    Ok(())
+}
+
+/// 読み取り用の Store を開く。
+pub fn open_store(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
+    let account = ctx.home.account()?;
+    let cache = session::cache_for_read(ctx, &account)?;
+    let keys = session::open_keys(ctx, &account)?;
+    Ok((account, Store::new(cache, keys)))
+}
+
+/// 書き込み用：先に同期してから Store を開く。
+fn open_for_write(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
+    let account = ctx.home.account()?;
+    let (cache, _) = session::sync_now(&ctx.home, &account)?;
+    let keys = session::open_keys(ctx, &account)?;
+    Ok((account, Store::new(cache, keys)))
+}
+
+fn new_id() -> anyhow::Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::getrandom(&mut b).map_err(|_| anyhow::anyhow!("乱数を取れません"))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
+}
+
+fn after_write(ctx: &Ctx, account: &Account) {
+    if let Err(e) = session::sync_now(&ctx.home, account) {
+        eprintln!(
+            "警告: 書き込みのあとの同期に失敗しました（{}）。`serk sync` を実行してください",
+            e.root_cause()
+        );
+    }
+}
+
+fn format_time(ms: i64) -> String {
+    // 外部のクレートを使わずに UTC の日時を書く。
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // 1970-01-01 からの日数を暦日に直す（Howard Hinnant の civil_from_days）。
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+// ---------------------------------------------------------------------------
+// vault
+// ---------------------------------------------------------------------------
+
+pub fn vault_list(ctx: &Ctx) -> anyhow::Result<()> {
+    let (_, store) = open_store(ctx)?;
+    for v in store.cache.vaults.values() {
+        let count = store.cache.items_in(&v.id, false).count();
+        println!("{}\t{}\t{count} 件", v.id, store.vault_label(v)?);
+    }
+    Ok(())
+}
+
+pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<()> {
+    crate::uri::validate_segment(crate::uri::Segment::Vault, name)
+        .map_err(|e| anyhow::anyhow!("Vault の名前: {e}"))?;
+    let (mut account, store) = open_for_write(ctx)?;
+    for v in store.cache.vaults.values() {
+        anyhow::ensure!(
+            store.keys().vault_name(v)?.as_deref() != Some(name),
+            "同じ名前の Vault があります（{}）",
+            v.id
+        );
+    }
+    let id = new_id()?;
+    // エージェントの方式では、サーバに作る前に、新しい Vault への書き込みを承認させる
+    // （拒否されたら作らない）。
+    store.keys().authorize_new_vault(&id)?;
+    let cache = store.cache.clone();
+    drop(store);
+    let master = session::master_key(ctx, &mut account, &cache)?;
+    let vk = serk_core::generate_vault_key().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let wrapped =
+        serk_core::wrap_vault_key(&master, &id, &vk).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let meta = serk_core::encrypt_vault_metadata(
+        &vk,
+        &id,
+        &serk_core::VaultMetadata {
+            name: name.to_owned(),
+            description: description.to_owned(),
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    session::with_api(&ctx.home, &account, |api| {
+        api.create_vault(&id, &meta.to_string(), &wrapped.to_string())
+    })?;
+    after_write(ctx, &account);
+    // エージェントの方式では、新しい Vault の鍵を預ける。
+    let cache = ctx.home.load_cache()?;
+    session::deposit_vault_keys(ctx, &mut account, &master, &cache)?;
+    println!("Vault を作りました: {name}（{id}）");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// item
+// ---------------------------------------------------------------------------
+
+pub struct GetOptions {
+    pub field: Option<String>,
+    pub reveal: bool,
+    pub include_deleted: bool,
+}
+
+pub fn item_get(
+    ctx: &Ctx,
+    vault: Option<&str>,
+    name: &str,
+    opts: &GetOptions,
+) -> anyhow::Result<()> {
+    let (_, store) = open_store(ctx)?;
+    let v = store.vault(vault)?;
+    let found = store.item(&v, name, opts.include_deleted)?;
+    let mut out = std::io::stdout().lock();
+    if let Some(field) = &opts.field {
+        let f = find_field(&found.payload, field)
+            .with_context(|| format!("フィールド {field} がありません"))?;
+        out.write_all(f.value.as_bytes())?;
+        out.write_all(b"\n")?;
+        return Ok(());
+    }
+    let p = &found.payload;
+    writeln!(out, "ID:        {}", found.item.id)?;
+    writeln!(out, "Vault:     {}（{}）", store.vault_label(&v)?, v.id)?;
+    writeln!(out, "タイトル:  {}", p.title)?;
+    writeln!(out, "種別:      {}", p.kind)?;
+    writeln!(out, "版:        {}", found.item.version)?;
+    writeln!(out, "更新:      {}", format_time(found.item.updated_at))?;
+    if let Some(d) = found.item.deleted_at {
+        writeln!(out, "ゴミ箱:    {}", format_time(d))?;
+    }
+    if !p.tags.is_empty() {
+        writeln!(out, "タグ:      {}", p.tags.join(", "))?;
+    }
+    writeln!(out, "フィールド:")?;
+    for s in &p.sections {
+        for f in &s.fields {
+            let label = if s.name.is_empty() {
+                f.name.clone()
+            } else {
+                format!("{}.{}", s.name, f.name)
+            };
+            let concealed = !matches!(f.field_type, FieldType::Text | FieldType::Url);
+            let value: &str = if concealed && !opts.reveal {
+                "********"
+            } else {
+                &f.value
+            };
+            writeln!(out, "  {label} ({}): {value}", f.field_type.as_str())?;
+        }
+    }
+    if !opts.reveal
+        && p.sections
+            .iter()
+            .flat_map(|s| &s.fields)
+            .any(|f| !matches!(f.field_type, FieldType::Text | FieldType::Url))
+    {
+        writeln!(
+            out,
+            "（隠したフィールドの値は --reveal か --field で表示します）"
+        )?;
+    }
+    Ok(())
+}
+
+pub fn item_list(ctx: &Ctx, vault: Option<&str>, trash: bool) -> anyhow::Result<()> {
+    let (_, store) = open_store(ctx)?;
+    let vaults: Vec<CachedVault> = match vault {
+        Some(v) => vec![store.vault(Some(v))?],
+        None => store.cache.vaults.values().cloned().collect(),
+    };
+    for v in vaults {
+        let label = store.vault_label(&v)?;
+        for (item, payload) in store.items(&v, trash)? {
+            if trash != item.deleted_at.is_some() {
+                continue;
+            }
+            println!("{}\t{label}\t{}", item.id, payload.title);
+        }
+    }
+    Ok(())
+}
+
+pub struct EditOptions {
+    pub fields: Vec<FieldSpec>,
+    pub generate: Vec<GenerateSpec>,
+    pub remove: Vec<String>,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+pub fn item_create(
+    ctx: &Ctx,
+    vault: Option<&str>,
+    title: &str,
+    opts: &EditOptions,
+) -> anyhow::Result<()> {
+    crate::uri::validate_segment(crate::uri::Segment::Item, title)
+        .map_err(|e| anyhow::anyhow!("アイテムのタイトル: {e}"))?;
+    let (account, store) = open_for_write(ctx)?;
+    let v = store.vault(vault)?;
+    ensure_title_free(&store, &v, title, None)?;
+    let mut payload = ItemPayload::new(
+        opts.kind
+            .clone()
+            .unwrap_or_else(|| "secret_bundle".to_owned()),
+        title,
+    );
+    if let Some(tags) = &opts.tags {
+        payload.tags = tags.clone();
+    }
+    apply_fields(ctx, &mut payload, &opts.fields, &opts.generate)?;
+    let id = new_id()?;
+    let env = store.keys().encrypt_item(&v, &id, &payload)?;
+    let created: ItemDto = session::with_api(&ctx.home, &account, |api| {
+        api.create_item(&v.id, &id, &env, v.generation)
+    })?;
+    after_write(ctx, &account);
+    println!("アイテムを作りました: {title}（{}）", created.id);
+    Ok(())
+}
+
+/// 中身を新しくして送る（更新前の中身は履歴として暗号化し直して一緒に送る）。
+fn update(
+    ctx: &Ctx,
+    account: &Account,
+    store: &Store,
+    found: &Found,
+    new: &ItemPayload,
+) -> anyhow::Result<ItemDto> {
+    let rev = u64::try_from(found.item.version).context("版の番号が不正です")?;
+    let env = store
+        .keys()
+        .encrypt_item(&found.vault, &found.item.id, new)?;
+    let revision =
+        store
+            .keys()
+            .encrypt_revision(&found.vault, &found.item.id, rev, &found.payload)?;
+    session::with_api(&ctx.home, account, |api| {
+        api.update_item(
+            &found.vault.id,
+            &found.item.id,
+            found.item.version,
+            &env,
+            &revision,
+        )
+    })
+}
+
+/// 同じ Vault に、同じタイトルのアイテム（`except` を除く）が無いことを確かめる。
+/// 重なると、そのタイトルを使う `serk://` の参照が曖昧になって読めなくなる。
+fn ensure_title_free(
+    store: &Store,
+    vault: &CachedVault,
+    title: &str,
+    except: Option<&str>,
+) -> anyhow::Result<()> {
+    for (item, payload) in store.items(vault, false)? {
+        if payload.title == title && Some(item.id.as_str()) != except {
+            anyhow::bail!(
+                "同じタイトルのアイテムが Vault にあります（{}）。別のタイトルにしてください",
+                item.id
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn item_edit(
+    ctx: &Ctx,
+    vault: Option<&str>,
+    name: &str,
+    opts: &EditOptions,
+) -> anyhow::Result<()> {
+    let (account, store) = open_for_write(ctx)?;
+    let v = store.vault(vault)?;
+    let found = store.item(&v, name, false)?;
+    let mut new = found.payload.clone();
+    if let Some(t) = &opts.title {
+        crate::uri::validate_segment(crate::uri::Segment::Item, t)
+            .map_err(|e| anyhow::anyhow!("アイテムのタイトル: {e}"))?;
+        if *t != found.payload.title {
+            ensure_title_free(&store, &v, t, Some(&found.item.id))?;
+        }
+        new.title = t.clone();
+    }
+    if let Some(k) = &opts.kind {
+        new.kind = k.clone();
+    }
+    if let Some(tags) = &opts.tags {
+        new.tags = tags.clone();
+    }
+    for r in &opts.remove {
+        anyhow::ensure!(remove_field(&mut new, r), "フィールド {r} がありません");
+    }
+    for f in found.payload.sections.iter().flat_map(|s| &s.fields) {
+        if f.protected
+            && (opts.fields.iter().any(|s| s.name == f.name)
+                || opts.generate.iter().any(|g| g.name == f.name)
+                || opts.remove.contains(&f.name))
+        {
+            anyhow::bail!("フィールド {} は上書き禁止です", f.name);
+        }
+    }
+    apply_fields(ctx, &mut new, &opts.fields, &opts.generate)?;
+    anyhow::ensure!(new != found.payload, "変更がありません");
+    let updated = update(ctx, &account, &store, &found, &new)?;
+    after_write(ctx, &account);
+    println!(
+        "更新しました: {}（版 {} → {}）",
+        new.title, found.item.version, updated.version
+    );
+    Ok(())
+}
+
+pub fn item_delete(ctx: &Ctx, vault: Option<&str>, name: &str, purge: bool) -> anyhow::Result<()> {
+    let (account, store) = open_for_write(ctx)?;
+    let v = store.vault(vault)?;
+    let found = store.item(&v, name, purge)?;
+    // 復号（読み取り）の承認だけで消させない。サーバへ送る前に書き込みを承認させる。
+    store.keys().authorize_write(&v, &found.item.id)?;
+    session::with_api(&ctx.home, &account, |api| {
+        api.delete_item(&v.id, &found.item.id, found.item.version, purge)
+    })?;
+    after_write(ctx, &account);
+    if purge {
+        println!(
+            "完全に削除しました: {}（{}）",
+            found.payload.title, found.item.id
+        );
+    } else {
+        println!(
+            "ゴミ箱へ移しました: {}（{}）。`serk item restore` で戻せます",
+            found.payload.title, found.item.id
+        );
+    }
+    Ok(())
+}
+
+pub fn item_history(ctx: &Ctx, vault: Option<&str>, name: &str) -> anyhow::Result<()> {
+    let (account, store) = open_store(ctx)?;
+    let v = store.vault(vault)?;
+    let found = store.item(&v, name, true)?;
+    let revisions = session::with_api(&ctx.home, &account, |api| {
+        api.revisions(&v.id, &found.item.id)
+    })?;
+    println!(
+        "現在\t版 {}\t{}\t{}",
+        found.item.version,
+        format_time(found.item.updated_at),
+        field_names(&found.payload)
+    );
+    for r in revisions {
+        let rev = u64::try_from(r.revision_number).context("版の番号が不正です")?;
+        let p = store
+            .keys()
+            .decrypt_revision(&v, &found.item.id, rev, &r.encrypted_payload)?;
+        println!(
+            "履歴\t版 {}\t{}\t{}（タイトル: {}）",
+            r.revision_number,
+            format_time(r.created_at),
+            field_names(&p),
+            p.title
+        );
+    }
+    Ok(())
+}
+
+fn field_names(p: &ItemPayload) -> String {
+    let names: Vec<&str> = p
+        .sections
+        .iter()
+        .flat_map(|s| &s.fields)
+        .map(|f| f.name.as_str())
+        .collect();
+    format!("フィールド: {}", names.join(", "))
+}
+
+pub fn item_restore(
+    ctx: &Ctx,
+    vault: Option<&str>,
+    name: &str,
+    revision: Option<i64>,
+) -> anyhow::Result<()> {
+    let (account, store) = open_for_write(ctx)?;
+    let v = store.vault(vault)?;
+    let found = store.item(&v, name, true)?;
+    match revision {
+        None => {
+            anyhow::ensure!(
+                found.item.deleted_at.is_some(),
+                "このアイテムはゴミ箱にありません（過去の版に戻すときは --revision を付けてください）"
+            );
+            // ゴミ箱に入れたあとに、同じタイトルのアイテムが作られていることがある。
+            ensure_title_free(&store, &v, &found.payload.title, Some(&found.item.id))?;
+            store.keys().authorize_write(&v, &found.item.id)?;
+            session::with_api(&ctx.home, &account, |api| {
+                api.restore_item(&v.id, &found.item.id, found.item.version)
+            })?;
+            after_write(ctx, &account);
+            println!(
+                "ゴミ箱から戻しました: {}（{}）",
+                found.payload.title, found.item.id
+            );
+        }
+        Some(rev_no) => {
+            anyhow::ensure!(
+                found.item.deleted_at.is_none(),
+                "ゴミ箱のアイテムです。先に `serk item restore` で戻してください"
+            );
+            let revisions = session::with_api(&ctx.home, &account, |api| {
+                api.revisions(&v.id, &found.item.id)
+            })?;
+            let r = revisions
+                .iter()
+                .find(|r| r.revision_number == rev_no)
+                .with_context(|| {
+                    format!(
+                        "版 {rev_no} の履歴がありません（`serk item history` で確かめてください）"
+                    )
+                })?;
+            let rev = u64::try_from(rev_no).context("版の番号が不正です")?;
+            let old =
+                store
+                    .keys()
+                    .decrypt_revision(&v, &found.item.id, rev, &r.encrypted_payload)?;
+            // 改名する前の版に戻すと、ほかのアイテムとタイトルが重なることがある。
+            if old.title != found.payload.title {
+                ensure_title_free(&store, &v, &old.title, Some(&found.item.id))?;
+            }
+            let updated = update(ctx, &account, &store, &found, &old)?;
+            after_write(ctx, &account);
+            println!(
+                "版 {rev_no} の中身に戻しました: {}（新しい版 {}）",
+                old.title, updated.version
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_specs_parse_types() {
+        let f: FieldSpec = "token".parse().unwrap();
+        assert_eq!(f.field_type, FieldType::Hidden);
+        let f: FieldSpec = "url:url".parse().unwrap();
+        assert_eq!((f.name.as_str(), f.field_type), ("url", FieldType::Url));
+        assert!("token:secret".parse::<FieldSpec>().is_err());
+        assert!("a b".parse::<FieldSpec>().is_err());
+        let g: GenerateSpec = "pw:48".parse().unwrap();
+        assert_eq!(g.len, 48);
+        assert!("pw:4".parse::<GenerateSpec>().is_err());
+    }
+
+    #[test]
+    fn random_values_have_requested_length_and_alphabet() {
+        let a = random_value(40).unwrap();
+        let b = random_value(40).unwrap();
+        assert_eq!(a.len(), 40);
+        assert_ne!(*a, *b);
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn set_and_remove_fields() {
+        let mut p = ItemPayload::new("secret_bundle", "t");
+        set_field(&mut p, "a", "1", None);
+        set_field(&mut p, "b", "2", Some(FieldType::Text));
+        set_field(&mut p, "a", "3", None);
+        assert_eq!(p.field("", "a").unwrap().value, "3");
+        assert_eq!(p.field("", "b").unwrap().field_type, FieldType::Text);
+        assert!(remove_field(&mut p, "a"));
+        assert!(!remove_field(&mut p, "a"));
+        assert!(p.field("", "a").is_none());
+    }
+
+    #[test]
+    fn stdin_over_the_limit_is_an_error_not_a_truncation() {
+        assert_eq!(read_limited(&b"abcd"[..], 4).unwrap().as_slice(), b"abcd");
+        let err = read_limited(&b"abcde"[..], 4).unwrap_err();
+        assert!(err.to_string().contains("大きすぎます"), "{err}");
+        assert!(!err.to_string().contains("abcd"));
+    }
+
+    #[test]
+    fn formats_utc_time() {
+        assert_eq!(format_time(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_time(1_796_733_876_000), "2026-12-08 12:44:36 UTC");
+    }
+}

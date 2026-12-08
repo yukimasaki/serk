@@ -1,0 +1,798 @@
+//! WSL2 から Windows の常駐エージェント（`serk-win-agent.exe`）を使う（ADR 0004）。
+//!
+//! ```text
+//! serk ──stdin/stdout（NDJSON）──▶ serk-wsl-bridge.exe ──Named Pipe──▶ serk-win-agent.exe
+//! ```
+//!
+//! - ブリッジは 1 回の実行で 1 本だけ起動し、要求を何行も流す（起動は 1 回 90 ms 前後かかる）
+//! - ブリッジの `.exe` は NTFS 上に置いたものを起動する（[`install_bridge`]）
+//! - 要求には `declared_caller`（WSL 側の PID とコマンド）と `intent`（`--intent`）を付ける。
+//!   エージェントの承認画面に「申告・未確認」として出る
+//! - 秘密のフィールド（`material`・`plaintext`）は base64 で送る（JSON のエスケープを含まない）
+//! - 行の読み書きには、ドロップ時にゼロ化するバッファを使う
+
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use anyhow::Context as _;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use zeroize::Zeroizing;
+
+/// ブリッジの実行ファイルの名前。
+pub const BRIDGE_EXE: &str = "serk-wsl-bridge.exe";
+/// 1 行の上限（エージェントと同じ 64 KiB）。
+const MAX_LINE: usize = 64 * 1024;
+/// `encrypt` で送れる平文の上限（エージェントの上限）。
+pub const MAX_PLAINTEXT: usize = 32 * 1024;
+
+/// 承認画面に出る、要求の出どころ。
+#[derive(Debug, Clone, Default)]
+pub struct Caller {
+    /// WSL 側のコマンド（例：`serk read serk://dev/api/token`）。秘密の値は入れない。
+    pub command: String,
+    /// `--intent` の理由。
+    pub intent: Option<String>,
+    /// 承認の選択画面で「時間付き」を選べるようにする秒数（`--grant`）。
+    pub grant_secs: Option<u64>,
+}
+
+/// エージェントとの連携の失敗。
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error(
+        "Windows の常駐エージェント（serk-win-agent.exe）が動いていません。\
+         Windows 側でエージェントを起動してから、もう一度実行してください"
+    )]
+    NotRunning,
+    #[error(
+        "エージェントのパイプの所有者が、いまの Windows のユーザーではありません。\
+         別のユーザーか別のプログラムが同じ名前のパイプを作っている可能性があるので、何も送らずに止めました。\
+         Windows を再起動するか、正しいエージェントを起動してから実行してください"
+    )]
+    OwnerMismatch,
+    #[error(
+        "ブリッジ（{exe}）を起動できません（{reason}）。WSL から Windows の実行ファイルを起動できない状態です。\
+         WSL の interop が無効になっていないか、Smart App Control がブロックしていないかを確かめてください。\
+         一時的な失敗（WSL のメモリの断片化など）なら、少し待ってからやり直すと通ることがあります"
+    )]
+    Spawn { exe: String, reason: String },
+    #[error("ブリッジが終了しました（終了コード {code:?}）: {message}")]
+    Bridge { code: Option<i32>, message: String },
+    #[error("エージェントがロックされています。`serk unlock` を実行してください")]
+    Locked,
+    #[error("エージェントで承認されませんでした（取り消されたか、拒否されました）")]
+    Denied,
+    #[error(
+        "エージェントにこの Vault の鍵がありません。`serk unlock --rekey` で鍵を預け直してください"
+    )]
+    KeyNotFound,
+    #[error(
+        "エージェントのアンロック鍵を取り出せません。エージェントのデータのフォルダ\
+         （%LOCALAPPDATA%\\serk\\agent）の unlock-key.dpapi と keys.json を消してエージェントを起動し直し、\
+         `serk unlock --rekey` で鍵を預け直してください"
+    )]
+    UnlockKeyUnavailable,
+    #[error("Windows Hello を使えません: {0}")]
+    HelloUnavailable(String),
+    #[error(
+        "エージェントで暗号化・復号できませんでした（鍵・アイテム・暗号文のいずれかが合いません）"
+    )]
+    CryptoFailed,
+    #[error("エージェントがエラーを返しました（{code}）: {message}")]
+    Other { code: String, message: String },
+    #[error("エージェントの応答の形式が不正です")]
+    Malformed,
+    #[error("暗号化する中身が大きすぎます（エージェント経由では {MAX_PLAINTEXT} バイトまで）")]
+    TooLarge,
+}
+
+#[derive(Deserialize)]
+struct ResponseLine<'a> {
+    #[serde(default)]
+    id: Option<u64>,
+    ok: bool,
+    #[serde(borrow, default)]
+    result: Option<&'a RawValue>,
+    #[serde(default)]
+    error: Option<ErrorBody>,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// `status` の結果。
+#[derive(Debug, Clone, Deserialize)]
+pub struct Status {
+    pub locked: bool,
+    #[serde(default)]
+    pub policy_trusted: Option<bool>,
+    #[serde(default)]
+    pub key_count: u64,
+    #[serde(default)]
+    pub unrestored_keys: u64,
+    #[serde(default)]
+    pub expires_in_secs: Option<u64>,
+}
+
+/// `unlock` の結果。
+#[derive(Debug, Clone, Deserialize)]
+pub struct Unlocked {
+    #[serde(default)]
+    pub already_unlocked: bool,
+    #[serde(default)]
+    pub policy_trusted: Option<bool>,
+    #[serde(default)]
+    pub restored_keys: u64,
+    #[serde(default)]
+    pub unrestored_keys: u64,
+}
+
+/// `encrypt` / `decrypt` の種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Item,
+    /// 履歴（版番号つき）。
+    History(u64),
+}
+
+#[derive(Serialize)]
+struct DeclaredCaller {
+    pid: u32,
+    command: String,
+}
+
+#[derive(Serialize)]
+struct Req<'a> {
+    v: u32,
+    id: u64,
+    cmd: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vault_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_kind: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    material: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    persist: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    envelope: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plaintext: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declared_caller: Option<DeclaredCaller>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grant_secs: Option<u64>,
+}
+
+impl<'a> Req<'a> {
+    fn new(cmd: &'a str) -> Self {
+        Self {
+            v: 1,
+            id: 0,
+            cmd,
+            key_id: None,
+            vault_id: None,
+            item_id: None,
+            record_kind: None,
+            operation: None,
+            revision: None,
+            material: None,
+            persist: None,
+            envelope: None,
+            plaintext: None,
+            declared_caller: None,
+            intent: None,
+            grant_secs: None,
+        }
+    }
+
+    fn kind(mut self, kind: Kind) -> Self {
+        match kind {
+            Kind::Item => self.record_kind = Some("item"),
+            Kind::History(rev) => {
+                self.record_kind = Some("history");
+                self.revision = Some(rev);
+            }
+        }
+        self
+    }
+}
+
+/// ブリッジとの接続。最初の要求のときに起動する。
+pub struct Link {
+    bridge: PathBuf,
+    pipe: Option<String>,
+    caller: Caller,
+    proc: Option<Proc>,
+    next_id: u64,
+}
+
+struct Proc {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    /// 読み終えていない応答のバイト。使い終えた領域はゼロ化する。
+    buf: Zeroizing<Vec<u8>>,
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        // stdin を閉じるとブリッジは終わる。
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+impl Link {
+    pub fn new(bridge: PathBuf, pipe: Option<String>, caller: Caller) -> Self {
+        Self {
+            bridge,
+            pipe,
+            caller,
+            proc: None,
+            next_id: 1,
+        }
+    }
+
+    fn spawn(&self) -> Result<Proc, AgentError> {
+        let mut cmd = Command::new(&self.bridge);
+        if let Some(pipe) = &self.pipe {
+            cmd.arg("--pipe").arg(pipe);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| AgentError::Spawn {
+                exe: self.bridge.display().to_string(),
+                reason: e.to_string(),
+            })?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            return Err(AgentError::Spawn {
+                exe: self.bridge.display().to_string(),
+                reason: "標準入出力をつなげません".into(),
+            });
+        };
+        Ok(Proc {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            buf: Zeroizing::new(Vec::with_capacity(2 * MAX_LINE)),
+        })
+    }
+
+    /// ブリッジが終わっていれば、終了コードから理由を作る。
+    fn bridge_failure(&mut self) -> AgentError {
+        let Some(mut proc) = self.proc.take() else {
+            return AgentError::Malformed;
+        };
+        drop(proc.stdin.take());
+        let status = proc.child.wait().ok();
+        let mut stderr = String::new();
+        if let Some(mut e) = proc.child.stderr.take() {
+            let _ = e.read_to_string(&mut stderr);
+        }
+        match status.and_then(|s| s.code()) {
+            Some(3) => AgentError::NotRunning,
+            Some(4) => AgentError::OwnerMismatch,
+            code => AgentError::Bridge {
+                code,
+                message: stderr
+                    .lines()
+                    .next()
+                    .unwrap_or("応答がありません")
+                    .chars()
+                    .take(300)
+                    .collect(),
+            },
+        }
+    }
+
+    fn roundtrip(&mut self, mut req: Req<'_>) -> Result<Zeroizing<Vec<u8>>, AgentError> {
+        if self.proc.is_none() {
+            self.proc = Some(self.spawn()?);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        req.id = id;
+        req.declared_caller = Some(DeclaredCaller {
+            pid: std::process::id(),
+            command: self.caller.command.clone(),
+        });
+        req.intent = self.caller.intent.clone();
+        if req.grant_secs.is_none() {
+            req.grant_secs = self.caller.grant_secs;
+        }
+        let line = encode_line(&req)?;
+        drop(req);
+        let written = {
+            let proc = self.proc.as_mut().ok_or(AgentError::Malformed)?;
+            match proc.stdin.as_mut() {
+                Some(stdin) => stdin.write_all(&line).and_then(|()| stdin.flush()),
+                None => Err(std::io::ErrorKind::BrokenPipe.into()),
+            }
+        };
+        if written.is_err() {
+            return Err(self.bridge_failure());
+        }
+        match self.read_line() {
+            Ok(Some(resp)) => {
+                let parsed: ResponseLine<'_> =
+                    serde_json::from_slice(&resp).map_err(|_| AgentError::Malformed)?;
+                if parsed.id.is_some_and(|got| got != id) {
+                    return Err(AgentError::Malformed);
+                }
+                if !parsed.ok {
+                    let e = parsed.error.ok_or(AgentError::Malformed)?;
+                    return Err(map_error(e));
+                }
+                let result = parsed.result.map(RawValue::get).unwrap_or("null");
+                let mut out = Zeroizing::new(Vec::with_capacity(result.len()));
+                out.extend_from_slice(result.as_bytes());
+                Ok(out)
+            }
+            Ok(None) | Err(_) => Err(self.bridge_failure()),
+        }
+    }
+
+    /// 応答の 1 行（改行を除く）を読む。ブリッジが閉じたら `None`。
+    fn read_line(&mut self) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+        let proc = self.proc.as_mut().ok_or(std::io::ErrorKind::NotConnected)?;
+        loop {
+            if let Some(pos) = proc.buf.iter().position(|&b| b == b'\n') {
+                let mut line = Zeroizing::new(Vec::with_capacity(pos));
+                line.extend_from_slice(&proc.buf[..pos]);
+                // 読んだ分を前へ詰め、空いた末尾をゼロ化する。
+                let len = proc.buf.len();
+                proc.buf.copy_within(pos + 1.., 0);
+                let rest = len - pos - 1;
+                proc.buf[rest..].iter_mut().for_each(|b| *b = 0);
+                proc.buf.truncate(rest);
+                return Ok(Some(line));
+            }
+            if proc.buf.len() > MAX_LINE + 1024 {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let mut chunk = Zeroizing::new([0u8; 8192]);
+            let n = proc.stdout.read(chunk.as_mut())?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if proc.buf.len() + n > proc.buf.capacity() {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            proc.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn typed<T: for<'de> Deserialize<'de>>(&mut self, req: Req<'_>) -> Result<T, AgentError> {
+        let raw = self.roundtrip(req)?;
+        serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
+    }
+
+    pub fn ping(&mut self) -> Result<(), AgentError> {
+        self.roundtrip(Req::new("ping")).map(drop)
+    }
+
+    pub fn status(&mut self) -> Result<Status, AgentError> {
+        self.typed(Req::new("status"))
+    }
+
+    pub fn unlock(&mut self) -> Result<Unlocked, AgentError> {
+        self.typed(Req::new("unlock"))
+    }
+
+    pub fn lock(&mut self) -> Result<(), AgentError> {
+        self.roundtrip(Req::new("lock")).map(drop)
+    }
+
+    /// アイテムへの操作を承認させる（`operation` は `read`／`write`）。高機密の Vault では
+    /// ダイアログが出る。サーバの状態だけを変える操作（削除・ゴミ箱からの復元）の前に使う。
+    pub fn authorize(
+        &mut self,
+        vault_id: &str,
+        item_id: Option<&str>,
+        operation: &str,
+    ) -> Result<(), AgentError> {
+        let mut req = Req::new("authorize");
+        req.vault_id = Some(vault_id);
+        req.item_id = item_id;
+        req.operation = Some(operation);
+        self.roundtrip(req).map(drop)
+    }
+
+    /// ポリシー（`policy.json`）の承認を求める（エージェントが要約のダイアログを出す）。
+    pub fn approve_policy(&mut self) -> Result<(), AgentError> {
+        self.roundtrip(Req::new("approve_policy")).map(drop)
+    }
+
+    /// Vault Key を預ける。`persist` なら、エージェントのアンロック鍵で封印して保存させる。
+    pub fn store_key(
+        &mut self,
+        key_id: &str,
+        vault_id: &str,
+        key: &serk_core::SymmetricKey,
+        persist: bool,
+    ) -> Result<(), AgentError> {
+        let mut material = Zeroizing::new(String::with_capacity(44));
+        B64.encode_string(key.as_bytes(), &mut material);
+        let mut req = Req::new("store_key");
+        req.key_id = Some(key_id);
+        req.vault_id = Some(vault_id);
+        req.material = Some(&material);
+        req.persist = Some(persist);
+        self.roundtrip(req).map(drop)
+    }
+
+    /// 1 つのエンベロープを復号し、平文を返す。
+    pub fn decrypt(
+        &mut self,
+        key_id: &str,
+        item_id: &str,
+        kind: Kind,
+        envelope: &str,
+    ) -> Result<serk_core::Plaintext, AgentError> {
+        #[derive(Deserialize)]
+        struct R {
+            #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+            plaintext: Zeroizing<String>,
+        }
+        let mut req = Req::new("decrypt").kind(kind);
+        req.key_id = Some(key_id);
+        req.item_id = Some(item_id);
+        req.envelope = Some(envelope);
+        let r: R = self.typed(req)?;
+        let mut out = Zeroizing::new(Vec::with_capacity(r.plaintext.len()));
+        B64.decode_vec(r.plaintext.as_bytes(), &mut out)
+            .map_err(|_| AgentError::Malformed)?;
+        Ok(serk_core::Plaintext::new(core::mem::take(&mut *out)))
+    }
+
+    /// 1 つの平文を暗号化し、エンベロープの文字列を返す。
+    pub fn encrypt(
+        &mut self,
+        key_id: &str,
+        item_id: &str,
+        kind: Kind,
+        plaintext: &[u8],
+    ) -> Result<String, AgentError> {
+        #[derive(Deserialize)]
+        struct R {
+            envelope: String,
+        }
+        if plaintext.len() > MAX_PLAINTEXT {
+            return Err(AgentError::TooLarge);
+        }
+        let mut b64 = Zeroizing::new(String::with_capacity(plaintext.len().div_ceil(3) * 4));
+        B64.encode_string(plaintext, &mut b64);
+        let mut req = Req::new("encrypt").kind(kind);
+        req.key_id = Some(key_id);
+        req.item_id = Some(item_id);
+        req.plaintext = Some(&b64);
+        let r: R = self.typed(req)?;
+        Ok(r.envelope)
+    }
+}
+
+/// 要求を 1 行（末尾の改行を含む）にする。
+///
+/// 先に大きさを数え、改行の分まで含めた容量を一度で確保してから書く。秘密（Vault Key・平文）を
+/// 書いたあとに確保し直すと、ゼロ化されない古い領域が解放されるため。
+fn encode_line(req: &Req<'_>) -> Result<Zeroizing<Vec<u8>>, AgentError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, req).map_err(|_| AgentError::Malformed)?;
+    let mut line = Zeroizing::new(Vec::with_capacity(count.0 + 1));
+    serde_json::to_writer(&mut *line, req).map_err(|_| AgentError::Malformed)?;
+    if line.len() + 1 > line.capacity() {
+        // 数えた大きさと違う（起こらないはず）。確保し直さずに止める。
+        return Err(AgentError::Malformed);
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn map_error(e: ErrorBody) -> AgentError {
+    // エージェントのメッセージは秘密を含まない（値を写さない作り）が、長さは切り詰める。
+    let message: String = e.message.chars().take(300).collect();
+    match e.code.as_str() {
+        "locked" => AgentError::Locked,
+        "denied" => AgentError::Denied,
+        "not_found" => AgentError::KeyNotFound,
+        "crypto_failed" => AgentError::CryptoFailed,
+        "hello_unavailable" => AgentError::HelloUnavailable(message),
+        "unlock_key_unavailable" => AgentError::UnlockKeyUnavailable,
+        _ => AgentError::Other {
+            code: e.code.chars().take(64).collect(),
+            message,
+        },
+    }
+}
+
+/// WSL2 の上で動いているか。
+pub fn is_wsl() -> bool {
+    std::env::var_os("WSL_INTEROP").is_some()
+        || std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
+}
+
+/// ブリッジを NTFS 上に置き、そのパス（WSL から見たもの）を返す。
+///
+/// - `SERK_AGENT_BRIDGE` があれば、そのパスをそのまま使う（既に NTFS 上に置いたもの）
+/// - 無ければ、`serk` と同じフォルダの `serk-wsl-bridge.exe` を
+///   `%LOCALAPPDATA%\serk\bin\serk-wsl-bridge.exe` に写す（同じ中身なら写さない）
+pub fn install_bridge() -> anyhow::Result<PathBuf> {
+    if let Some(p) = std::env::var_os("SERK_AGENT_BRIDGE").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(p);
+        anyhow::ensure!(
+            p.is_file(),
+            "SERK_AGENT_BRIDGE のブリッジが見つかりません（{}）",
+            p.display()
+        );
+        return Ok(p);
+    }
+    let local = windows_local_appdata()?;
+    let dest_dir = local.join("serk").join("bin");
+    let dest = dest_dir.join(BRIDGE_EXE);
+    let source = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join(BRIDGE_EXE)))
+        .filter(|p| p.is_file());
+    let Some(source) = source else {
+        anyhow::ensure!(
+            dest.is_file(),
+            "ブリッジ（{BRIDGE_EXE}）が見つかりません。serk と同じフォルダに置くか、\
+             NTFS 上に置いたパスを SERK_AGENT_BRIDGE で指定してください"
+        );
+        return Ok(dest);
+    };
+    let new =
+        std::fs::read(&source).with_context(|| format!("{} を読めません", source.display()))?;
+    if std::fs::read(&dest).ok().as_deref() != Some(new.as_slice()) {
+        std::fs::create_dir_all(&dest_dir)
+            .with_context(|| format!("{} を作れません", dest_dir.display()))?;
+        let tmp = dest_dir.join(format!(".{BRIDGE_EXE}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &new).with_context(|| format!("{} に書けません", tmp.display()))?;
+        std::fs::rename(&tmp, &dest).with_context(|| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{} を置き換えられません", dest.display())
+        })?;
+    }
+    Ok(dest)
+}
+
+/// Windows の `%LOCALAPPDATA%` を、WSL から見たパスで返す。
+///
+/// `cmd.exe` の出力は Windows のコードページ（日本語の環境では Shift_JIS など）で、利用者の
+/// フォルダ名に日本語があると UTF-8 として読めない。PowerShell に出力のエンコーディングを
+/// UTF-8 に決めさせてから、既知のフォルダのパスを出させる。
+pub fn windows_local_appdata() -> anyhow::Result<PathBuf> {
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+             [Environment]::GetFolderPath('LocalApplicationData')",
+        ])
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| AgentError::Spawn {
+            exe: "powershell.exe".into(),
+            reason: e.to_string(),
+        })?;
+    anyhow::ensure!(
+        out.status.success(),
+        "Windows の %LOCALAPPDATA% を調べられません"
+    );
+    let win = decode_windows_path(&out.stdout)?;
+    let out = Command::new("wslpath")
+        .args(["-u", &win])
+        .output()
+        .context("wslpath を実行できません")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "%LOCALAPPDATA% を WSL のパスに変えられません"
+    );
+    let unix = String::from_utf8(out.stdout)
+        .map_err(|_| anyhow::anyhow!("wslpath の出力が UTF-8 ではありません"))?;
+    let unix = unix.trim_end_matches(['\r', '\n']);
+    anyhow::ensure!(
+        !unix.is_empty(),
+        "%LOCALAPPDATA% を WSL のパスに変えられません"
+    );
+    Ok(PathBuf::from(unix))
+}
+
+/// PowerShell が UTF-8 で出したパスを読む。BOM と末尾の改行を除く。UTF-8 でなければ、
+/// 文字化けしたパスを使わずにエラーにする。
+fn decode_windows_path(stdout: &[u8]) -> anyhow::Result<String> {
+    let bytes = stdout.strip_prefix(b"\xef\xbb\xbf").unwrap_or(stdout);
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("Windows の %LOCALAPPDATA% を UTF-8 で読めません"))?;
+    let path = text.trim_end_matches(['\r', '\n']).trim();
+    // `C:\...` の形（ドライブ名とコロン、続けて区切り）だけを受け付ける。
+    let ok = path.len() >= 3
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && &path.as_bytes()[1..3] == b":\\";
+    anyhow::ensure!(ok, "Windows の %LOCALAPPDATA% の形が想定と違います");
+    Ok(path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_lines_have_caller_and_no_escapes_in_secrets() {
+        let mut req = Req::new("encrypt").kind(Kind::History(7));
+        req.key_id = Some("abc:v");
+        req.item_id = Some("i");
+        req.plaintext = Some("aGk+Lw==");
+        req.declared_caller = Some(DeclaredCaller {
+            pid: 42,
+            command: "serk item edit".into(),
+        });
+        req.intent = Some("deploy".into());
+        let line = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            line,
+            serde_json::json!({
+                "v": 1, "id": 0, "cmd": "encrypt", "key_id": "abc:v", "item_id": "i",
+                "record_kind": "history", "revision": 7, "plaintext": "aGk+Lw==",
+                "declared_caller": {"pid": 42, "command": "serk item edit"}, "intent": "deploy"
+            })
+        );
+        // base64 の文字は JSON のエスケープを要さない。
+        let text = serde_json::to_string(&req).unwrap();
+        assert!(!text.contains('\\'));
+    }
+
+    #[test]
+    fn request_line_is_written_without_reallocation() {
+        let mut req = Req::new("store_key");
+        req.key_id = Some("t:v");
+        req.vault_id = Some("v");
+        req.material = Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        req.declared_caller = Some(DeclaredCaller {
+            pid: 1,
+            command: "serk unlock".into(),
+        });
+        let line = encode_line(&req).unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
+        // 改行まで含めた大きさで一度だけ確保している（あとから確保し直していない）。
+        assert_eq!(line.len(), line.capacity());
+        let json: serde_json::Value = serde_json::from_slice(&line[..line.len() - 1]).unwrap();
+        assert_eq!(json["cmd"], "store_key");
+    }
+
+    #[test]
+    fn windows_paths_are_decoded_as_utf8_without_mojibake() {
+        let jp = "C:\\Users\\山田\\AppData\\Local";
+        let mut out = b"\xef\xbb\xbf".to_vec();
+        out.extend_from_slice(jp.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        assert_eq!(decode_windows_path(&out).unwrap(), jp);
+        assert_eq!(
+            decode_windows_path(b"C:\\Users\\dev\\AppData\\Local\r\n").unwrap(),
+            "C:\\Users\\dev\\AppData\\Local"
+        );
+        // Shift_JIS で書かれた「山田」（UTF-8 ではない）は、化けたまま使わずに断る。
+        let sjis = b"C:\\Users\\\x8eR\x93c\\AppData\\Local\r\n";
+        assert!(decode_windows_path(sjis).is_err());
+        assert!(decode_windows_path(b"%LOCALAPPDATA%\r\n").is_err());
+        assert!(decode_windows_path(b"").is_err());
+    }
+
+    /// WSL2 の実機でだけ流す（`cargo test -- --ignored`）。
+    #[test]
+    #[ignore = "WSL2 の実機で、PowerShell を起動して確かめる"]
+    fn local_appdata_resolves_on_wsl() {
+        let p = windows_local_appdata().unwrap();
+        assert!(p.is_dir(), "{}", p.display());
+        assert!(p.to_string_lossy().starts_with("/mnt/"), "{}", p.display());
+    }
+
+    #[test]
+    fn errors_map_to_actionable_messages() {
+        let e = |code: &str| {
+            map_error(ErrorBody {
+                code: code.into(),
+                message: "m".into(),
+            })
+        };
+        assert!(matches!(e("locked"), AgentError::Locked));
+        assert!(matches!(e("denied"), AgentError::Denied));
+        assert!(matches!(e("not_found"), AgentError::KeyNotFound));
+        assert!(matches!(
+            e("unlock_key_unavailable"),
+            AgentError::UnlockKeyUnavailable
+        ));
+        assert!(e("locked").to_string().contains("serk unlock"));
+    }
+
+    /// ブリッジの代わりに、決まった応答を返すシェルスクリプトを使う。
+    #[cfg(target_os = "linux")]
+    fn fake_bridge(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("fake-bridge.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_codes_3_and_4_become_guidance() {
+        let dir = crate::testing::TempDir::new();
+        for (code, check) in [
+            (
+                3,
+                (|e: &AgentError| matches!(e, AgentError::NotRunning)) as fn(&AgentError) -> bool,
+            ),
+            (4, |e| matches!(e, AgentError::OwnerMismatch)),
+            (1, |e| matches!(e, AgentError::Bridge { code: Some(1), .. })),
+        ] {
+            let bridge = fake_bridge(dir.path(), &format!("echo 'msg' >&2; exit {code}"));
+            let mut link = Link::new(bridge, None, Caller::default());
+            let err = link.ping().unwrap_err();
+            assert!(check(&err), "{code}: {err}");
+        }
+        let mut link = Link::new(dir.path().join("missing.exe"), None, Caller::default());
+        assert!(matches!(link.ping().unwrap_err(), AgentError::Spawn { .. }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_bridge_process_serves_many_requests() {
+        let dir = crate::testing::TempDir::new();
+        // 起動の回数を数え、各行に id を写した応答を返す。
+        let count = dir.path().join("count");
+        let bridge = fake_bridge(
+            dir.path(),
+            &format!(
+                "echo x >> '{}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n  printf '{{\"v\":1,\"id\":%s,\"ok\":true,\"result\":{{\"plaintext\":\"aGk=\",\"locked\":false}}}}\\n' \"$id\"\ndone",
+                count.display()
+            ),
+        );
+        let mut link = Link::new(bridge, None, Caller::default());
+        for _ in 0..3 {
+            let pt = link.decrypt("k", "i", Kind::Item, "env").unwrap();
+            assert_eq!(pt.as_bytes(), b"hi");
+        }
+        assert!(!link.status().unwrap().locked);
+        drop(link);
+        assert_eq!(std::fs::read_to_string(count).unwrap().lines().count(), 1);
+    }
+}

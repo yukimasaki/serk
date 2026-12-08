@@ -1,0 +1,614 @@
+//! `serk-server` の HTTP API（`/api/v1`）のクライアント。
+//!
+//! - 認証：`kdf-params` → `login`（Auth Key を base64url で送る）→ アクセストークン
+//! - アクセストークンが切れていたら（401）、リフレッシュトークンで取り替えてから 1 回だけやり直す。
+//!   リフレッシュトークンは毎回ローテーションされるので、新しいほうだけを保存する
+//! - 秘密を含む本文（Auth Key、トークン）は、ドロップ時にゼロ化するバッファで作る。HTTP の
+//!   ライブラリ（ureq）の内部のバッファまではゼロ化できない（best-effort）
+//! - エラーの文には、サーバの応答の `error` のコードと状態コードだけを入れる
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::state::{CachedItem, CachedVault, KdfDto, Session};
+
+/// 応答の本文の上限（暗号文の上限 1.5 MiB を何件も含む同期のページのため、大きめに取る）。
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// API の失敗。
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("サーバに接続できません（{server}）: {reason}")]
+    Connect { server: String, reason: String },
+    #[error("サーバがエラーを返しました（HTTP {status}、{code}）")]
+    Status {
+        status: u16,
+        code: String,
+        /// 409 の `current_version`。
+        current_version: Option<i64>,
+    },
+    #[error("サーバの応答の形式が不正です（{0}）")]
+    Malformed(&'static str),
+    #[error("セッションが切れました。`serk login` でログインし直してください")]
+    SessionExpired,
+    #[error("この端末のセッションのファイルを更新できません: {0}")]
+    Local(String),
+}
+
+/// セッションの保存先。トークンの更新を、同じ状態のフォルダを使うプロセスのあいだで直列にする。
+///
+/// リフレッシュトークンは 1 回ごとに取り替えられ、使用済みのものを出すとサーバはセッションごと
+/// 失効させる。2 つのプロセスが同じトークンで同時に更新すると、後のほうが正しいセッションまで
+/// 失効させてしまうので、ロックの中でセッションを読み直し、ほかのプロセスが更新済みならそれを使う。
+pub trait SessionStore {
+    /// プロセス間のロックを取る。戻り値を捨てると外れる。
+    fn lock_session(&self) -> Result<Box<dyn std::any::Any>, String>;
+    fn load_session(&self) -> Result<Option<Session>, String>;
+    fn save_session(&self, session: &Session) -> Result<(), String>;
+}
+
+impl ApiError {
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Status { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Status { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VaultDto {
+    pub id: String,
+    pub encrypted_metadata: String,
+    pub wrapped_key: String,
+    pub generation: i64,
+    pub version: i64,
+    pub sync_cursor: i64,
+}
+
+impl From<VaultDto> for CachedVault {
+    fn from(v: VaultDto) -> Self {
+        Self {
+            id: v.id,
+            encrypted_metadata: v.encrypted_metadata,
+            wrapped_key: v.wrapped_key,
+            generation: v.generation,
+            version: v.version,
+            sync_cursor: v.sync_cursor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ItemDto {
+    pub id: String,
+    pub vault_id: String,
+    pub encrypted_payload: String,
+    pub version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+impl From<ItemDto> for CachedItem {
+    fn from(i: ItemDto) -> Self {
+        Self {
+            id: i.id,
+            vault_id: i.vault_id,
+            encrypted_payload: i.encrypted_payload,
+            version: i.version,
+            created_at: i.created_at,
+            updated_at: i.updated_at,
+            deleted_at: i.deleted_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeletedDto {
+    pub vault_id: String,
+    #[serde(default)]
+    pub item_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SyncPage {
+    pub cursor: i64,
+    pub has_more: bool,
+    #[serde(default)]
+    pub vaults: Vec<VaultDto>,
+    #[serde(default)]
+    pub items: Vec<ItemDto>,
+    #[serde(default)]
+    pub deleted: Vec<DeletedDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RevisionDto {
+    pub revision_number: i64,
+    pub encrypted_payload: String,
+    pub created_at: i64,
+}
+
+#[derive(Deserialize)]
+struct RevisionList {
+    revisions: Vec<RevisionDto>,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    current_version: Option<i64>,
+}
+
+/// サーバのアドレスを確かめ、末尾の `/` を落とす。
+///
+/// TLS を使わない `http://` は、ループバック（`localhost`・`127.0.0.1`・`[::1]`）だけに許す。
+/// Auth Key とトークンを平文の通信路に流さないため。
+pub fn normalize_server(url: &str) -> anyhow::Result<String> {
+    let url = url.trim().trim_end_matches('/');
+    let (scheme, rest) = url
+        .split_once("://")
+        .context("サーバの URL は https:// で始めてください")?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    anyhow::ensure!(!host.is_empty(), "サーバの URL にホスト名がありません");
+    anyhow::ensure!(
+        !rest.contains(['?', '#']) && !host.contains('@'),
+        "サーバの URL にクエリや認証情報を含めないでください"
+    );
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" => {}
+        "http" => {
+            let name = host
+                .rsplit_once(':')
+                .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+                .map_or(host, |(name, _)| name);
+            let loopback = matches!(name, "localhost" | "127.0.0.1" | "[::1]");
+            anyhow::ensure!(
+                loopback,
+                "http:// はループバック（localhost）のサーバにだけ使えます。https:// を使ってください"
+            );
+        }
+        _ => anyhow::bail!("サーバの URL は https:// で始めてください"),
+    }
+    Ok(format!("{}://{rest}", scheme.to_ascii_lowercase()))
+}
+
+/// API のクライアント。
+pub struct Client {
+    server: String,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    pub fn new(server: &str) -> Self {
+        // aws-lc-rs は Windows 向けのクロスビルドに cmake と nasm を要するので、ring を使う。
+        // rustls 0.23.48 は ring の provider を「耐量子の鍵交換が無い」として非推奨にしたが、
+        // 代わりの ring の provider は無い。
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(provider)
+            .build();
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .tls_config(tls)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .user_agent(concat!("serk-cli/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .new_agent();
+        Self {
+            server: server.to_owned(),
+            agent,
+        }
+    }
+
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/api/v1{path}", self.server)
+    }
+
+    fn connect_error(&self, err: ureq::Error) -> ApiError {
+        // ureq のエラー文には URL（秘密を含まない）とエラーの種類だけが入る。
+        ApiError::Connect {
+            server: self.server.clone(),
+            reason: err.to_string(),
+        }
+    }
+
+    /// 応答を読み、2xx でなければ [`ApiError::Status`] にする。
+    fn finish(
+        &self,
+        res: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> ApiResult<(u16, Zeroizing<Vec<u8>>)> {
+        let res = res.map_err(|e| self.connect_error(e))?;
+        let status = res.status().as_u16();
+        let body = Zeroizing::new(
+            res.into_body()
+                .with_config()
+                .limit(MAX_RESPONSE_BYTES)
+                .read_to_vec()
+                .map_err(|e| self.connect_error(e))?,
+        );
+        if (200..300).contains(&status) {
+            return Ok((status, body));
+        }
+        let parsed: Option<ErrorBody> = serde_json::from_slice(&body).ok();
+        Err(ApiError::Status {
+            status,
+            code: parsed
+                .as_ref()
+                .and_then(|b| b.error.clone())
+                .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_graphic()))
+                .unwrap_or_else(|| "unknown".to_owned()),
+            current_version: parsed.and_then(|b| b.current_version),
+        })
+    }
+
+    fn post_json(&self, path: &str, body: &[u8]) -> ApiResult<(u16, Zeroizing<Vec<u8>>)> {
+        let res = self
+            .agent
+            .post(self.url(path))
+            .content_type("application/json")
+            .send(body);
+        self.finish(res)
+    }
+
+    pub fn kdf_params(&self, email: &str) -> ApiResult<KdfDto> {
+        let body = serde_json::to_vec(&serde_json::json!({ "email": email }))
+            .map_err(|_| ApiError::Malformed("kdf-params"))?;
+        let (_, res) = self.post_json("/auth/kdf-params", &body)?;
+        serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("kdf-params"))
+    }
+
+    pub fn register(&self, email: &str, kdf: &KdfDto, auth_key: &str) -> ApiResult<()> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            email: &'a str,
+            kdf: &'a KdfDto,
+            auth_key: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            email,
+            kdf,
+            auth_key,
+        })
+        .map_err(|_| ApiError::Malformed("register"))?;
+        self.post_json("/auth/register", &body)?;
+        Ok(())
+    }
+
+    pub fn login(&self, email: &str, auth_key: &str, device_name: &str) -> ApiResult<Session> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            email: &'a str,
+            auth_key: &'a str,
+            device_name: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            email,
+            auth_key,
+            device_name,
+        })
+        .map_err(|_| ApiError::Malformed("login"))?;
+        let (_, res) = self.post_json("/auth/login", &body)?;
+        serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("login"))
+    }
+
+    fn refresh(&self, session: &Session) -> ApiResult<Session> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            refresh_token: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            refresh_token: &session.refresh_token,
+        })
+        .map_err(|_| ApiError::Malformed("refresh"))?;
+        match self.post_json("/auth/refresh", &body) {
+            Ok((_, res)) => {
+                serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("refresh"))
+            }
+            Err(ApiError::Status { status: 401, .. }) => Err(ApiError::SessionExpired),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// HTTP のメソッド。
+#[derive(Debug, Clone, Copy)]
+enum Method {
+    Get,
+    Post,
+    Put,
+    Delete,
+}
+
+/// ログイン済みのセッションで API を呼ぶ。トークンを取り替えたら `refreshed` が真になる。
+pub struct Authed<'a> {
+    client: &'a Client,
+    pub session: Session,
+    /// トークンを取り替えた（`store` があるときは、取り替えたものを保存済み）。
+    pub refreshed: bool,
+    store: Option<&'a dyn SessionStore>,
+}
+
+impl<'a> Authed<'a> {
+    pub fn new(client: &'a Client, session: Session) -> Self {
+        Self {
+            client,
+            session,
+            refreshed: false,
+            store: None,
+        }
+    }
+
+    /// トークンを取り替えるときに `store` のロックを取り、取り替えたものを保存する。
+    pub fn with_store(client: &'a Client, session: Session, store: &'a dyn SessionStore) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::new(client, session)
+        }
+    }
+
+    fn send_once(
+        &self,
+        method: Method,
+        path: &str,
+        if_match: Option<i64>,
+        body: Option<&[u8]>,
+    ) -> ApiResult<(u16, Zeroizing<Vec<u8>>, Option<i64>)> {
+        let url = self.client.url(path);
+        let auth = Zeroizing::new(format!("Bearer {}", self.session.access_token.as_str()));
+        let etag = if_match.map(|v| format!("\"{v}\""));
+        let res = match method {
+            Method::Get | Method::Delete => {
+                let mut req = match method {
+                    Method::Get => self.client.agent.get(&url),
+                    _ => self.client.agent.delete(&url),
+                }
+                .header("Authorization", auth.as_str());
+                if let Some(etag) = &etag {
+                    req = req.header("If-Match", etag.as_str());
+                }
+                req.call()
+            }
+            Method::Post | Method::Put => {
+                let mut req = match method {
+                    Method::Post => self.client.agent.post(&url),
+                    _ => self.client.agent.put(&url),
+                }
+                .header("Authorization", auth.as_str())
+                .content_type("application/json");
+                if let Some(etag) = &etag {
+                    req = req.header("If-Match", etag.as_str());
+                }
+                req.send(body.unwrap_or(b"{}"))
+            }
+        };
+        let res = res.map_err(|e| self.client.connect_error(e))?;
+        let etag = res
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim_matches('"').parse().ok());
+        let (status, body) = self.client.finish(Ok(res))?;
+        Ok((status, body, etag))
+    }
+
+    fn send(
+        &mut self,
+        method: Method,
+        path: &str,
+        if_match: Option<i64>,
+        body: Option<&[u8]>,
+    ) -> ApiResult<(u16, Zeroizing<Vec<u8>>, Option<i64>)> {
+        let now = now_ms();
+        if self.session.access_expires_at <= now + 5_000 {
+            self.refresh()?;
+        }
+        match self.send_once(method, path, if_match, body) {
+            Err(ApiError::Status { status: 401, .. }) if !self.refreshed => {
+                self.refresh()?;
+                self.send_once(method, path, if_match, body)
+            }
+            Err(ApiError::Status { status: 401, .. }) => Err(ApiError::SessionExpired),
+            other => other,
+        }
+    }
+
+    fn refresh(&mut self) -> ApiResult<()> {
+        if self.session.refresh_expires_at <= now_ms() {
+            return Err(ApiError::SessionExpired);
+        }
+        let Some(store) = self.store else {
+            self.session = self.client.refresh(&self.session)?;
+            self.refreshed = true;
+            return Ok(());
+        };
+        let _guard = store.lock_session().map_err(ApiError::Local)?;
+        // ロックを待つあいだに、ほかのプロセスが取り替えていれば、それを使う。
+        // `session.json` の削除も同じロックの中で行われる（`Home::remove_session`）。
+        // `session.json` が消えていれば（ほかのプロセスがログアウトした）、取り替えて作り直さない。
+        let Some(disk) = store.load_session().map_err(ApiError::Local)? else {
+            return Err(ApiError::SessionExpired);
+        };
+        if *disk.refresh_token != *self.session.refresh_token {
+            self.session = disk;
+            self.refreshed = true;
+            return Ok(());
+        }
+        self.session = self.client.refresh(&self.session)?;
+        self.refreshed = true;
+        store.save_session(&self.session).map_err(ApiError::Local)
+    }
+
+    fn json<T: for<'de> Deserialize<'de>>(body: &[u8], what: &'static str) -> ApiResult<T> {
+        serde_json::from_slice(body).map_err(|_| ApiError::Malformed(what))
+    }
+
+    pub fn logout(&mut self) -> ApiResult<()> {
+        self.send(Method::Post, "/auth/logout", None, None)?;
+        Ok(())
+    }
+
+    pub fn sync(&mut self, since: i64) -> ApiResult<SyncPage> {
+        let (_, body, _) = self.send(Method::Get, &format!("/sync?since={since}"), None, None)?;
+        Self::json(&body, "sync")
+    }
+
+    pub fn create_vault(
+        &mut self,
+        id: &str,
+        encrypted_metadata: &str,
+        wrapped_key: &str,
+    ) -> ApiResult<VaultDto> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "encrypted_metadata": encrypted_metadata,
+            "wrapped_key": wrapped_key,
+        }))
+        .map_err(|_| ApiError::Malformed("vault"))?;
+        let (_, res, _) = self.send(Method::Post, "/vaults", None, Some(&body))?;
+        Self::json(&res, "vault")
+    }
+
+    pub fn create_item(
+        &mut self,
+        vault_id: &str,
+        id: &str,
+        encrypted_payload: &str,
+        vault_generation: i64,
+    ) -> ApiResult<ItemDto> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "encrypted_payload": encrypted_payload,
+            "vault_generation": vault_generation,
+        }))
+        .map_err(|_| ApiError::Malformed("item"))?;
+        let (_, res, _) = self.send(
+            Method::Post,
+            &format!("/vaults/{vault_id}/items"),
+            None,
+            Some(&body),
+        )?;
+        Self::json(&res, "item")
+    }
+
+    pub fn update_item(
+        &mut self,
+        vault_id: &str,
+        item_id: &str,
+        version: i64,
+        encrypted_payload: &str,
+        encrypted_revision: &str,
+    ) -> ApiResult<ItemDto> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "encrypted_payload": encrypted_payload,
+            "encrypted_revision": encrypted_revision,
+        }))
+        .map_err(|_| ApiError::Malformed("item"))?;
+        let (_, res, _) = self.send(
+            Method::Put,
+            &format!("/vaults/{vault_id}/items/{item_id}"),
+            Some(version),
+            Some(&body),
+        )?;
+        Self::json(&res, "item")
+    }
+
+    /// ゴミ箱へ移す（`purge` なら履歴ごと完全に削除する）。
+    pub fn delete_item(
+        &mut self,
+        vault_id: &str,
+        item_id: &str,
+        version: i64,
+        purge: bool,
+    ) -> ApiResult<()> {
+        let q = if purge { "?purge=true" } else { "" };
+        self.send(
+            Method::Delete,
+            &format!("/vaults/{vault_id}/items/{item_id}{q}"),
+            Some(version),
+            None,
+        )?;
+        Ok(())
+    }
+
+    pub fn restore_item(&mut self, vault_id: &str, item_id: &str, version: i64) -> ApiResult<()> {
+        self.send(
+            Method::Post,
+            &format!("/vaults/{vault_id}/items/{item_id}/restore"),
+            Some(version),
+            None,
+        )?;
+        Ok(())
+    }
+
+    pub fn revisions(&mut self, vault_id: &str, item_id: &str) -> ApiResult<Vec<RevisionDto>> {
+        let (_, body, _) = self.send(
+            Method::Get,
+            &format!("/vaults/{vault_id}/items/{item_id}/revisions"),
+            None,
+            None,
+        )?;
+        Ok(Self::json::<RevisionList>(&body, "revisions")?.revisions)
+    }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_url_requires_tls_except_loopback() {
+        assert_eq!(
+            normalize_server("https://serk.example.com/").unwrap(),
+            "https://serk.example.com"
+        );
+        assert_eq!(
+            normalize_server("http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert!(normalize_server("http://localhost").is_ok());
+        assert!(normalize_server("http://[::1]:9000/").is_ok());
+        for bad in [
+            "http://serk.example.com",
+            "http://127.0.0.1.example.com",
+            "ftp://serk.example.com",
+            "serk.example.com",
+            "https://user:pw@serk.example.com",
+            "https://serk.example.com/?x=1",
+            "https://",
+        ] {
+            assert!(normalize_server(bad).is_err(), "{bad}");
+        }
+    }
+}

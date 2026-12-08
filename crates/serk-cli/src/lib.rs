@@ -1,39 +1,88 @@
-//! `serk` CLI のコマンド定義（ADR 0005 / 0009 / 0010）。
+//! `serk` CLI（ADR 0004 / 0005 / 0009 / 0010）。
 //!
-//! テンプレート配布エンジン（[`manifest`] / [`engine`] / [`inject`]）は実装済み。
-//! シークレットストア（[`resolver::SecretResolver`] の実装）と、各コマンドの接続は後続の Issue で実装する。
-//! 秘密の値をコマンドライン引数で受け取らない（値は標準入力・生成・Vault から得る）。
+//! - [`session`]：ログイン・解錠・ロック・同期・ログアウト・端末の消去
+//! - [`items`]：Vault とアイテムの読み書き（汎用の読み書き、ADR 0005 の 1）
+//! - [`exec`]：`read`・`run`・`inject`・`check`・`apply`（テンプレート配布エンジン、ADR 0010）
+//! - [`state`]・[`sync`]：暗号化ローカルキャッシュと差分同期（ADR 0009）
+//! - [`agent`]・[`keyring`]・[`keys`]：鍵の持ち方（WSL2 は Windows のエージェント、Linux は鍵束）
+//!
+//! 秘密の値をコマンドライン引数で受け取らない（値は端末・標準入力・生成・Vault から得る）。
 
+pub mod agent;
+pub mod api;
 pub mod dotenv;
 pub mod engine;
+pub mod exec;
 pub mod inject;
+pub mod items;
 pub mod json;
+pub mod keyring;
+pub mod keys;
 pub mod manifest;
 pub mod output;
+pub mod prompt;
 pub mod resolver;
+pub mod secret_key;
+pub mod session;
+pub mod state;
+pub mod store;
+pub mod sync;
 pub mod uri;
 
+#[cfg(test)]
+mod flow_tests;
 #[cfg(test)]
 mod testing;
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::agent::Caller;
+use crate::items::{EditOptions, FieldSpec, GenerateSpec, GetOptions};
 use crate::manifest::Manifest;
 use crate::resolver::SecretResolver;
+use crate::session::{Ctx, DEFAULT_UNLOCK_SECS, LoginArgs};
+use crate::state::Home;
 
 /// 開発者向けのゼロ知識シークレットマネージャー。
 #[derive(Debug, Parser)]
 #[command(name = "serk", version, about, long_about = None)]
 pub struct Cli {
+    /// 承認画面に出す、この操作の理由（Windows のエージェントを使うとき）。
+    #[arg(long, global = true, value_name = "TEXT")]
+    pub intent: Option<String>,
+    /// 承認画面で「時間付きで許可」を選べるようにする秒数（Windows のエージェントを使うとき）。
+    #[arg(long, global = true, value_name = "SECS")]
+    pub grant: Option<u64>,
+    /// 読み取りの前に同期しない（ローカルのキャッシュだけを使う）。
+    #[arg(long, global = true)]
+    pub no_sync: bool,
     #[command(subcommand)]
     pub command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// アカウントを作り、Secret Key を表示してログインする。
+    Register(LoginOpts),
+    /// サーバにログインし、この端末で解錠する。
+    Login(LoginOpts),
+    /// サーバのセッションを失効させ、この端末をロックする。ログインし直すまで解錠できない。
+    Logout,
+    /// 解錠する（Linux は鍵束に期限付きで鍵を置く、WSL2 は Windows のエージェントで解錠する）。
+    Unlock(UnlockArgs),
+    /// ロックする。
+    Lock,
+    /// サーバとローカルの暗号化キャッシュを同期する。
+    Sync,
+    /// ログイン・解錠・キャッシュの状態を表示する。
+    Status,
+    /// Vault を一覧・作成する。
+    #[command(subcommand)]
+    Vault(VaultCommand),
     /// アイテムを取得・一覧・作成・編集・削除する。
     #[command(subcommand)]
     Item(ItemCommand),
@@ -45,48 +94,170 @@ pub enum Command {
     Inject(InjectArgs),
     /// マニフェスト（`serk.toml`）の必須キーがそろっているかを、値を出さずに確かめる。
     Check(CheckArgs),
-    /// サーバとローカルの暗号化キャッシュを同期する。
-    Sync,
-    /// この端末のローカルキャッシュ・設定・セッションを消去する。
+    /// マニフェスト（`serk.toml`）のターゲットへ配布する。
+    Apply(ApplyArgs),
+    /// Windows のエージェントの状態を見る・ポリシーを承認する。
+    #[command(subcommand)]
+    Agent(AgentCommand),
+    /// この端末のローカルキャッシュ・設定・セッションと、保存した鍵を消去する。
     Purge(PurgeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LoginOpts {
+    /// サーバの URL（https://。ループバックだけ http:// も可）。
+    #[arg(long)]
+    pub server: String,
+    /// メールアドレス（省略時は端末で聞く）。
+    #[arg(long)]
+    pub email: Option<String>,
+    /// サーバに登録する端末の名前。
+    #[arg(long)]
+    pub device_name: Option<String>,
+    /// WSL2 でも Windows のエージェントを使わず、この端末の鍵束で解錠する。
+    #[arg(long)]
+    pub no_agent: bool,
+    /// 鍵束で解錠したときの有効時間（秒）。
+    #[arg(long, default_value_t = DEFAULT_UNLOCK_SECS)]
+    pub timeout: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct UnlockArgs {
+    /// 鍵束で解錠したときの有効時間（秒）。
+    #[arg(long, default_value_t = DEFAULT_UNLOCK_SECS)]
+    pub timeout: u64,
+    /// Secret Key も聞き直し、エージェントにすべての Vault の鍵を預け直す。
+    #[arg(long)]
+    pub rekey: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VaultCommand {
+    /// Vault を一覧する。
+    List,
+    /// Vault を作成する。
+    Create {
+        /// Vault の名前。
+        name: String,
+        /// 説明。
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCommand {
+    /// エージェントが動いているかを確かめる。
+    Ping,
+    /// エージェントの状態を表示する。
+    Status,
+    /// エージェントのポリシー（policy.json）の承認を求める（承認のダイアログが出る）。
+    ApprovePolicy,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ItemCommand {
-    /// アイテムを 1 件取得する。
-    Get(ItemRef),
+    /// アイテムを 1 件取得する（隠したフィールドの値は --reveal か --field で表示する）。
+    Get {
+        #[command(flatten)]
+        target: ItemRef,
+        /// このフィールドの値だけを出力する。
+        #[arg(long)]
+        field: Option<String>,
+        /// 隠したフィールドの値も表示する。
+        #[arg(long)]
+        reveal: bool,
+        /// ゴミ箱のアイテムも対象にする。
+        #[arg(long)]
+        include_deleted: bool,
+    },
     /// アイテムを一覧する。
     List {
         /// 対象の Vault。
         #[arg(long)]
         vault: Option<String>,
+        /// ゴミ箱のアイテムを一覧する。
+        #[arg(long)]
+        trash: bool,
     },
-    /// アイテムを作成する。
-    Create(ItemRef),
+    /// アイテムを作成する（値は端末で聞くか、標準入力から読む）。
+    Create {
+        #[command(flatten)]
+        target: ItemRef,
+        #[command(flatten)]
+        edit: EditArgs,
+    },
     /// アイテムを編集する。
-    Edit(ItemRef),
-    /// アイテムをゴミ箱へ移す。
-    Delete(ItemRef),
+    Edit {
+        #[command(flatten)]
+        target: ItemRef,
+        #[command(flatten)]
+        edit: EditArgs,
+        /// フィールドを消す。
+        #[arg(long, value_name = "NAME")]
+        remove: Vec<String>,
+        /// タイトルを変える。
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// アイテムをゴミ箱へ移す（--purge で完全に削除する）。
+    Delete {
+        #[command(flatten)]
+        target: ItemRef,
+        /// 履歴ごと完全に削除する（元に戻せない）。
+        #[arg(long)]
+        purge: bool,
+    },
+    /// アイテムの履歴（過去の版）を一覧する。値は表示しない。
+    History(ItemRef),
+    /// ゴミ箱から戻す。--revision を付けると、その版の中身に戻す。
+    Restore {
+        #[command(flatten)]
+        target: ItemRef,
+        /// 戻す版の番号（`serk item history` で確かめる）。
+        #[arg(long)]
+        revision: Option<i64>,
+    },
 }
 
 #[derive(Debug, Args)]
 pub struct ItemRef {
-    /// アイテムの名前または ID。
+    /// アイテムのタイトルまたは ID。
     pub item: String,
-    /// 対象の Vault。
+    /// 対象の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
     #[arg(long)]
     pub vault: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct EditArgs {
+    /// 値を入力するフィールド（`NAME` か `NAME:TYPE`。型の既定は hidden）。値は端末で聞くか、標準入力から読む。
+    #[arg(long = "field", value_name = "NAME[:TYPE]")]
+    pub fields: Vec<FieldSpec>,
+    /// ランダムな値を生成して保存するフィールド（`NAME` か `NAME:LEN`。既定 32 文字）。
+    #[arg(long, value_name = "NAME[:LEN]")]
+    pub generate: Vec<GenerateSpec>,
+    /// アイテムの種別（既定 secret_bundle）。
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// タグ（カンマ区切り）。
+    #[arg(long, value_delimiter = ',')]
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Args)]
 pub struct ReadArgs {
     /// 参照（例：`serk://dev/api/token`）。
     pub reference: String,
+    /// 末尾に改行を付けない。
+    #[arg(short = 'n', long)]
+    pub no_newline: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// 環境変数の参照を書いたファイル。
+    /// 環境変数の参照を書いたファイル（`KEY=serk://...`）。
     #[arg(long)]
     pub env_file: Option<PathBuf>,
     /// 実行するコマンド（`--` のあとに書く）。
@@ -99,9 +270,16 @@ pub struct InjectArgs {
     /// 入力のテンプレート（省略時は標準入力）。
     #[arg(long = "in-file", short = 'i')]
     pub in_file: Option<PathBuf>,
-    /// 出力先（省略時は標準出力）。
+    /// 出力先（省略時は標準出力）。所有者だけが読める権限で書く。
     #[arg(long = "out-file", short = 'o')]
     pub out_file: Option<PathBuf>,
+    /// 出力先のファイルの権限（8 進数。グループとその他には与えられない）。
+    #[arg(long, default_value = "0600", value_parser = parse_mode)]
+    pub file_mode: u32,
+}
+
+fn parse_mode(s: &str) -> Result<u32, String> {
+    u32::from_str_radix(s, 8).map_err(|_| "権限は 8 進数で書いてください（例：0600）".to_owned())
 }
 
 #[derive(Debug, Args)]
@@ -112,6 +290,21 @@ pub struct CheckArgs {
     /// 確かめるターゲット。
     #[arg(long)]
     pub target: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// 配布するターゲット。
+    pub target: String,
+    /// マニフェストのパス。
+    #[arg(long, default_value = "serk.toml")]
+    pub config: PathBuf,
+    /// 配布せず、出力先・変数名・参照・状態だけを表示する（値は出さない）。
+    #[arg(long)]
+    pub dry_run: bool,
+    /// 配布する変数を絞る（`A,B`）。
+    #[arg(long)]
+    pub only: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -134,22 +327,154 @@ pub fn check_command(
     Ok(())
 }
 
-/// コマンドを実行する。
-pub fn run(cli: Cli) -> anyhow::Result<()> {
-    let name = match cli.command {
-        Command::Item(_) => "item",
-        Command::Read(_) => "read",
-        Command::Run(_) => "run",
-        Command::Inject(_) => "inject",
-        Command::Check(args) => {
-            // ストアが無くても、マニフェストの誤りは先に知らせる。
-            Manifest::load(&args.config)?;
-            "check"
+/// 承認画面に出すコマンドの説明（秘密の値は入らない。参照と名前だけ）。
+fn describe(cmd: &Command) -> String {
+    let s = match cmd {
+        Command::Register(_) => "register".to_owned(),
+        Command::Login(_) => "login".to_owned(),
+        Command::Logout => "logout".to_owned(),
+        Command::Unlock(_) => "unlock".to_owned(),
+        Command::Lock => "lock".to_owned(),
+        Command::Sync => "sync".to_owned(),
+        Command::Status => "status".to_owned(),
+        Command::Vault(VaultCommand::List) => "vault list".to_owned(),
+        Command::Vault(VaultCommand::Create { name, .. }) => format!("vault create {name}"),
+        Command::Item(c) => match c {
+            ItemCommand::Get { target, .. } => format!("item get {}", target.item),
+            ItemCommand::List { .. } => "item list".to_owned(),
+            ItemCommand::Create { target, .. } => format!("item create {}", target.item),
+            ItemCommand::Edit { target, .. } => format!("item edit {}", target.item),
+            ItemCommand::Delete { target, .. } => format!("item delete {}", target.item),
+            ItemCommand::History(t) => format!("item history {}", t.item),
+            ItemCommand::Restore { target, .. } => format!("item restore {}", target.item),
+        },
+        Command::Read(a) => format!("read {}", a.reference),
+        Command::Run(a) => {
+            // 子のコマンドの引数には何が入るか分からないので、プログラム名だけを出す。
+            let program = a
+                .command
+                .first()
+                .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())
+                .unwrap_or_default();
+            format!("run -- {program}")
         }
-        Command::Sync => "sync",
-        Command::Purge(_) => "purge",
+        Command::Inject(_) => "inject".to_owned(),
+        Command::Check(_) => "check".to_owned(),
+        Command::Apply(a) => format!("apply {}", a.target),
+        Command::Agent(_) => "agent".to_owned(),
+        Command::Purge(_) => "purge".to_owned(),
     };
-    anyhow::bail!("`serk {name}` はまだ実装されていません")
+    let s = format!("serk {s}");
+    // 承認画面の 1 行に収まる長さにし、制御文字を除く。
+    s.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// コマンドを実行する。
+pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    let ctx = Ctx {
+        home: Home::from_env()?,
+        caller: Caller {
+            command: describe(&cli.command),
+            intent: cli.intent.clone(),
+            grant_secs: cli.grant,
+        },
+        no_sync: cli.no_sync,
+        prompter: Box::new(prompt::Tty),
+    };
+    let login = |o: LoginOpts| LoginArgs {
+        server: o.server,
+        email: o.email,
+        device_name: o.device_name,
+        no_agent: o.no_agent,
+        timeout: o.timeout,
+    };
+    match cli.command {
+        Command::Register(o) => session::register(&ctx, login(o))?,
+        Command::Login(o) => session::login(&ctx, login(o))?,
+        Command::Logout => session::logout(&ctx)?,
+        Command::Unlock(a) => session::unlock(&ctx, a.timeout, a.rekey)?,
+        Command::Lock => session::lock(&ctx)?,
+        Command::Sync => session::sync_command(&ctx)?,
+        Command::Status => session::status(&ctx)?,
+        Command::Vault(VaultCommand::List) => items::vault_list(&ctx)?,
+        Command::Vault(VaultCommand::Create { name, description }) => {
+            items::vault_create(&ctx, &name, &description)?;
+        }
+        Command::Item(c) => item(&ctx, c)?,
+        Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
+        Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
+        Command::Inject(a) => exec::inject(
+            &ctx,
+            a.in_file.as_deref(),
+            a.out_file.as_deref(),
+            a.file_mode,
+        )?,
+        Command::Check(a) => exec::check(&ctx, &a)?,
+        Command::Apply(a) => exec::apply(&ctx, &a.config, &a.target, a.only.as_deref(), a.dry_run)?,
+        Command::Agent(a) => session::agent_command(
+            &ctx,
+            match a {
+                AgentCommand::Ping => "ping",
+                AgentCommand::Status => "status",
+                AgentCommand::ApprovePolicy => "approve-policy",
+            },
+        )?,
+        Command::Purge(a) => session::purge(&ctx, a.yes)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
+    let edit = |e: EditArgs, remove: Vec<String>, title: Option<String>| EditOptions {
+        fields: e.fields,
+        generate: e.generate,
+        remove,
+        title,
+        kind: e.kind,
+        tags: e.tags,
+    };
+    match c {
+        ItemCommand::Get {
+            target,
+            field,
+            reveal,
+            include_deleted,
+        } => items::item_get(
+            ctx,
+            target.vault.as_deref(),
+            &target.item,
+            &GetOptions {
+                field,
+                reveal,
+                include_deleted,
+            },
+        ),
+        ItemCommand::List { vault, trash } => items::item_list(ctx, vault.as_deref(), trash),
+        ItemCommand::Create { target, edit: e } => items::item_create(
+            ctx,
+            target.vault.as_deref(),
+            &target.item,
+            &edit(e, vec![], None),
+        ),
+        ItemCommand::Edit {
+            target,
+            edit: e,
+            remove,
+            title,
+        } => items::item_edit(
+            ctx,
+            target.vault.as_deref(),
+            &target.item,
+            &edit(e, remove, title),
+        ),
+        ItemCommand::Delete { target, purge } => {
+            items::item_delete(ctx, target.vault.as_deref(), &target.item, purge)
+        }
+        ItemCommand::History(t) => items::item_history(ctx, t.vault.as_deref(), &t.item),
+        ItemCommand::Restore { target, revision } => {
+            items::item_restore(ctx, target.vault.as_deref(), &target.item, revision)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -166,7 +491,10 @@ mod tests {
     fn help_lists_all_subcommands() {
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("Usage: serk"));
-        for sub in ["item", "read", "run", "inject", "check", "sync", "purge"] {
+        for sub in [
+            "register", "login", "logout", "unlock", "lock", "sync", "status", "vault", "item",
+            "read", "run", "inject", "check", "apply", "agent", "purge",
+        ] {
             assert!(help.contains(sub), "--help に {sub} がありません:\n{help}");
         }
     }
@@ -189,7 +517,9 @@ mod tests {
             .unwrap()
             .render_help()
             .to_string();
-        for op in ["get", "list", "create", "edit", "delete"] {
+        for op in [
+            "get", "list", "create", "edit", "delete", "history", "restore",
+        ] {
             assert!(help.contains(op), "{op}");
         }
     }
@@ -204,9 +534,45 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_commands_return_error() {
-        let cli = Cli::try_parse_from(["serk", "sync"]).unwrap();
-        assert!(run(cli).is_err());
+    fn caller_description_has_no_child_arguments() {
+        let cli = Cli::try_parse_from(["serk", "run", "--", "/usr/bin/env", "TOKEN=SECRETVALUE"])
+            .unwrap();
+        assert_eq!(describe(&cli.command), "serk run -- env");
+        let cli = Cli::try_parse_from(["serk", "read", "serk://dev/api/token"]).unwrap();
+        assert_eq!(describe(&cli.command), "serk read serk://dev/api/token");
+    }
+
+    #[test]
+    fn global_options_and_field_specs_parse() {
+        let cli = Cli::try_parse_from([
+            "serk",
+            "item",
+            "create",
+            "api",
+            "--vault",
+            "dev",
+            "--field",
+            "token",
+            "--field",
+            "url:url",
+            "--generate",
+            "pw:40",
+            "--intent",
+            "setup",
+            "--grant",
+            "60",
+        ])
+        .unwrap();
+        assert_eq!(cli.intent.as_deref(), Some("setup"));
+        assert_eq!(cli.grant, Some(60));
+        let Command::Item(ItemCommand::Create { edit, .. }) = cli.command else {
+            panic!("item create として解釈されていません");
+        };
+        assert_eq!(edit.fields.len(), 2);
+        assert_eq!(edit.generate[0].len, 40);
+        assert!(
+            Cli::try_parse_from(["serk", "item", "create", "api", "--field", "a:bad"]).is_err()
+        );
     }
 
     #[test]
