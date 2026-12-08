@@ -124,7 +124,11 @@ mod file {
     pub struct SecretFile {
         path: PathBuf,
         name: OsString,
+        /// 設定されたパスの親。照合と確定の前に開き直し、`dir` と同じかを確かめる。
+        parent: PathBuf,
         dir: OwnedFd,
+        /// ロックを取ったディレクトリの属性。
+        dir_stat: Stat,
     }
 
     impl SecretFile {
@@ -144,10 +148,13 @@ mod file {
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
             let dir = open(parent, flags, Mode::empty()).map_err(|e| fail(e.into()))?;
             flock(&dir, FlockOperation::LockExclusive).map_err(|e| fail(e.into()))?;
+            let dir_stat = fstat(&dir).map_err(|e| fail(e.into()))?;
             let file = Self {
                 path: path.to_owned(),
                 name,
+                parent: parent.to_owned(),
                 dir,
+                dir_stat,
             };
             file.remove_stale().map_err(|e| fail(e.into()))?;
             Ok(file)
@@ -196,6 +203,9 @@ mod file {
             before_commit: impl FnOnce(),
         ) -> Result<(), OutputError> {
             let staged = self.stage(content, mode)?;
+            if !matches!(expect, Expect::Any) {
+                self.check_parent()?;
+            }
             let target = match expect {
                 Expect::Any => Target::Any,
                 Expect::Absent => match self.read_current()? {
@@ -213,6 +223,29 @@ mod file {
 
         fn changed(&self) -> OutputError {
             OutputError::Changed(self.path.clone())
+        }
+
+        /// 設定されたパスの親が、今もロックを取ったディレクトリかを確かめる。
+        ///
+        /// 親が差し替わっていると、照合も確定も古いディレクトリに対して行われ、
+        /// 設定されたパスを更新しないまま成功を返してしまう。
+        fn check_parent(&self) -> Result<(), OutputError> {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            let now = match open(&self.parent, flags, Mode::empty()).and_then(|fd| fstat(&fd)) {
+                Ok(now) => now,
+                Err(Errno::NOENT | Errno::NOTDIR) => return Err(self.changed()),
+                Err(errno) => {
+                    return Err(OutputError::Write {
+                        path: self.path.clone(),
+                        source: errno.into(),
+                    });
+                }
+            };
+            if now.st_dev == self.dir_stat.st_dev && now.st_ino == self.dir_stat.st_ino {
+                Ok(())
+            } else {
+                Err(self.changed())
+            }
         }
 
         /// 出力先の今の内容と、照合に使った時点の属性を返す。無ければ `None`。
@@ -276,6 +309,7 @@ mod file {
                 path: self.path.clone(),
                 source: errno.into(),
             };
+            self.check_parent()?;
             let verified = match target {
                 // 出力先が無ければ、一時的な名前を使わずにそのまま確定できる。
                 // linkat は既存の名前を上書きしないので、照合のあとに作られたファイルも残る。
@@ -495,6 +529,55 @@ mod tests {
         assert!(matches!(err, OutputError::Changed(_)), "{err}");
         assert_eq!(dir.read(".env"), "theirs");
         assert_eq!(dir.names(), [".env"]);
+    }
+
+    #[test]
+    fn replace_refuses_when_parent_directory_is_swapped() {
+        let dir = TempDir::new();
+        let sub = dir.path().join("app");
+        let path = sub.join(".env");
+        let swap = |theirs: &str| {
+            std::fs::rename(&sub, dir.path().join("app-old")).unwrap();
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(&path, theirs).unwrap();
+        };
+        let reset = || {
+            let _ = std::fs::remove_dir_all(&sub);
+            let _ = std::fs::remove_dir_all(dir.path().join("app-old"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(&path, "old").unwrap();
+        };
+        // 照合の前に差し替わる（新しい親の `.env` は中身が違う）。
+        reset();
+        let file = SecretFile::lock(&path).unwrap();
+        swap("theirs");
+        let err = file
+            .replace(b"new", 0o600, Expect::Content(b"old"))
+            .unwrap_err();
+        assert!(matches!(err, OutputError::Changed(_)), "{err}");
+        drop(file);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+        assert_eq!(dir.read("app-old/.env"), "old");
+        // 照合のあと、確定の前に差し替わる（新しい親の `.env` も同じ中身）。
+        for expect in [Expect::Content(b"old"), Expect::Any] {
+            reset();
+            let file = SecretFile::lock(&path).unwrap();
+            let err = file
+                .replace_with(b"new", 0o600, expect, || swap("old"))
+                .unwrap_err();
+            assert!(matches!(err, OutputError::Changed(_)), "{err}");
+            drop(file);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+            assert_eq!(dir.read("app-old/.env"), "old");
+        }
+        // 親が消えた。
+        reset();
+        let file = SecretFile::lock(&path).unwrap();
+        std::fs::rename(&sub, dir.path().join("app-old")).unwrap();
+        let err = file
+            .replace(b"new", 0o600, Expect::Content(b"old"))
+            .unwrap_err();
+        assert!(matches!(err, OutputError::Changed(_)), "{err}");
     }
 
     #[test]
