@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used)]
 
 use js_sys::Uint8Array;
-use serk_core::test_vectors::{ENVELOPE_VECTOR, KDF_VECTOR, decode_hex};
+use serk_core::test_vectors::{ENVELOPE_VECTOR, KDF_VECTOR, REVISION_VECTOR, decode_hex};
 use serk_core::{Envelope, SecretKey, SymmetricKey, decrypt, derive_keys};
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -55,8 +55,32 @@ fn exported_api_decrypts_golden_vector_and_round_trips() {
     assert_eq!(pt.to_vec(), v.plaintext.as_bytes());
 
     let input = Uint8Array::from(&b"round trip"[..]);
-    let env = serk_wasm::encrypt(&key, &input, "vault", "item", "history").unwrap();
-    let back = serk_wasm::decrypt(&key, &env, "vault", "item", "history").unwrap();
+    let env = serk_wasm::encrypt(&key, &input, "vault", "item", "vault-meta").unwrap();
+    let back = serk_wasm::decrypt(&key, &env, "vault", "item", "vault-meta").unwrap();
     assert_eq!(back.to_vec(), b"round trip");
     assert!(serk_wasm::decrypt(&key, &env, "vault", "item", "item").is_err());
+}
+
+#[wasm_bindgen_test]
+fn revision_golden_vector() {
+    let v = &REVISION_VECTOR;
+    let sym = SymmetricKey::from_slice(&decode_hex(v.key_hex)).unwrap();
+    let env =
+        serk_core::envelope::encrypt_with_nonce(&sym, &v.nonce(), v.plaintext.as_bytes(), &v.aad())
+            .unwrap();
+    assert_eq!(env.to_string(), v.envelope);
+
+    let key = Uint8Array::from(decode_hex(v.key_hex).as_slice());
+    let revision = v.revision.unwrap();
+    let pt =
+        serk_wasm::decrypt_revision(&key, v.envelope, v.vault_id, v.item_id, revision).unwrap();
+    assert_eq!(pt.to_vec(), v.plaintext.as_bytes());
+    assert!(
+        serk_wasm::decrypt_revision(&key, v.envelope, v.vault_id, v.item_id, revision + 1).is_err()
+    );
+
+    let input = Uint8Array::from(&b"snapshot"[..]);
+    let env = serk_wasm::encrypt_revision(&key, &input, "vault", "item", 9).unwrap();
+    let back = serk_wasm::decrypt_revision(&key, &env, "vault", "item", 9).unwrap();
+    assert_eq!(back.to_vec(), b"snapshot");
 }

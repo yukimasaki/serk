@@ -49,12 +49,17 @@ pub struct EnvelopeVector {
     pub vault_id: &'static str,
     pub item_id: &'static str,
     pub record_kind: RecordKind,
+    /// 履歴スナップショットの版番号（ADR 0008）。`None` なら AAD に含めない。
+    pub revision: Option<u64>,
     pub envelope: &'static str,
 }
 
 impl EnvelopeVector {
     pub fn aad(&self) -> Aad {
-        Aad::new(self.vault_id, self.item_id, self.record_kind)
+        Aad {
+            revision: self.revision,
+            ..Aad::new(self.vault_id, self.item_id, self.record_kind)
+        }
     }
 
     pub fn nonce(&self) -> [u8; NONCE_LEN] {
@@ -71,7 +76,20 @@ pub const ENVELOPE_VECTOR: EnvelopeVector = EnvelopeVector {
     vault_id: "vault-0001",
     item_id: "item-0001",
     record_kind: RecordKind::Item,
+    revision: None,
     envelope: "v1:xchacha20poly1305:QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZX:gmkBn3uXmzafdxnzgMv-IV01uWAnsP4Tm1AaCxGNVN_4dA",
+};
+
+/// 履歴スナップショット（`record_kind = history` と版番号を AAD に含める）の golden vector。
+pub const REVISION_VECTOR: EnvelopeVector = EnvelopeVector {
+    key_hex: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+    nonce_hex: "606162636465666768696a6b6c6d6e6f7071727374757677",
+    plaintext: "serk revision vector",
+    vault_id: "vault-0001",
+    item_id: "item-0001",
+    record_kind: RecordKind::HistorySnapshot,
+    revision: Some(42),
+    envelope: "v1:xchacha20poly1305:YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3:omVgX5APKYyE6YrEO343l2lGfa2q5_RXo6IipApPx_dM3q0O",
 };
 
 /// 16 進文字列をバイト列にする（golden vector の定数専用。不正な入力は空のバイトとして扱う）。
@@ -115,6 +133,21 @@ mod tests {
         let parsed: Envelope = v.envelope.parse().unwrap();
         let pt = decrypt(&key, &parsed, &v.aad()).unwrap();
         assert_eq!(pt.as_bytes(), v.plaintext.as_bytes());
+    }
+
+    #[test]
+    fn revision_golden_vector() {
+        let v = &REVISION_VECTOR;
+        let key = SymmetricKey::from_slice(&decode_hex(v.key_hex)).unwrap();
+        let env = encrypt_with_nonce(&key, &v.nonce(), v.plaintext.as_bytes(), &v.aad()).unwrap();
+        assert_eq!(env.to_string(), v.envelope);
+        assert_eq!(v.aad(), Aad::revision(v.vault_id, v.item_id, 42));
+
+        let parsed: Envelope = v.envelope.parse().unwrap();
+        let pt = decrypt(&key, &parsed, &v.aad()).unwrap();
+        assert_eq!(pt.as_bytes(), v.plaintext.as_bytes());
+        // 版番号が違えば、同じ種別でも復号できない。
+        assert!(decrypt(&key, &parsed, &Aad::revision(v.vault_id, v.item_id, 41)).is_err());
     }
 
     /// IETF draft-irtf-cfrg-xchacha（A.3.1）の公開テストベクタで、AEAD 本体が標準どおりか確かめる。

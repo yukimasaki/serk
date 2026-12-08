@@ -34,12 +34,29 @@ fn copy_in(bytes: &Uint8Array) -> Zeroizing<Vec<u8>> {
     buf
 }
 
+/// 汎用の暗号化・復号に使う AAD。
+///
+/// 履歴スナップショット（`history`）は版番号を AAD に含める必要があるので、ここでは断り、
+/// [`encrypt_revision`] / [`decrypt_revision`] を使わせる（ネイティブと同じ AAD にそろえるため）。
 fn aad(vault_id: &str, item_id: &str, record_kind: &str) -> Result<Aad, serk_core::Error> {
-    Ok(Aad::new(
-        vault_id,
-        item_id,
-        record_kind.parse::<RecordKind>()?,
-    ))
+    let kind = record_kind.parse::<RecordKind>()?;
+    if kind == RecordKind::HistorySnapshot {
+        return Err(serk_core::Error::MalformedEnvelope(
+            "history は encrypt_revision / decrypt_revision を使ってください",
+        ));
+    }
+    Ok(Aad::new(vault_id, item_id, kind))
+}
+
+fn encrypt_with_aad(key: &[u8], plaintext: &[u8], aad: &Aad) -> Result<String, serk_core::Error> {
+    let key = SymmetricKey::from_slice(key)?;
+    Ok(serk_core::encrypt(&key, plaintext, aad)?.to_string())
+}
+
+fn decrypt_with_aad(key: &[u8], envelope: &str, aad: &Aad) -> Result<Plaintext, serk_core::Error> {
+    let key = SymmetricKey::from_slice(key)?;
+    let env: Envelope = envelope.parse()?;
+    serk_core::decrypt(&key, &env, aad)
 }
 
 fn encrypt_inner(
@@ -49,9 +66,7 @@ fn encrypt_inner(
     item_id: &str,
     record_kind: &str,
 ) -> Result<String, serk_core::Error> {
-    let key = SymmetricKey::from_slice(key)?;
-    let env = serk_core::encrypt(&key, plaintext, &aad(vault_id, item_id, record_kind)?)?;
-    Ok(env.to_string())
+    encrypt_with_aad(key, plaintext, &aad(vault_id, item_id, record_kind)?)
 }
 
 fn decrypt_inner(
@@ -61,14 +76,13 @@ fn decrypt_inner(
     item_id: &str,
     record_kind: &str,
 ) -> Result<Plaintext, serk_core::Error> {
-    let key = SymmetricKey::from_slice(key)?;
-    let env: Envelope = envelope.parse()?;
-    serk_core::decrypt(&key, &env, &aad(vault_id, item_id, record_kind)?)
+    decrypt_with_aad(key, envelope, &aad(vault_id, item_id, record_kind)?)
 }
 
 /// 平文を暗号化し、`v1:xchacha20poly1305:...` 形式の文字列を返す。
 ///
-/// `record_kind` は `item` / `history` / `vault-key` のいずれか。
+/// `record_kind` は `item` / `vault-key` / `vault-meta` のいずれか。履歴スナップショットは
+/// [`encrypt_revision`] を使う。
 #[wasm_bindgen]
 pub fn encrypt(
     key: &Uint8Array,
@@ -99,10 +113,51 @@ pub fn decrypt(
     Ok(Uint8Array::from(plaintext.as_bytes()))
 }
 
+/// 更新前の中身を履歴スナップショットとして暗号化する（ADR 0008）。
+///
+/// AAD に `record_kind = history` と `revision_number`（更新前の `version`。更新リクエストの
+/// `If-Match` に入れる値）を含める。ネイティブの `serk_core::encrypt_item_revision` と同じ AAD。
+#[wasm_bindgen]
+pub fn encrypt_revision(
+    key: &Uint8Array,
+    plaintext: &Uint8Array,
+    vault_id: &str,
+    item_id: &str,
+    revision_number: u64,
+) -> Result<String, JsError> {
+    let key = copy_in(key);
+    let plaintext = copy_in(plaintext);
+    encrypt_with_aad(
+        &key,
+        &plaintext,
+        &Aad::revision(vault_id, item_id, revision_number),
+    )
+    .map_err(to_js_error)
+}
+
+/// 履歴スナップショットを復号する。版番号が違えば失敗する。
+#[wasm_bindgen]
+pub fn decrypt_revision(
+    key: &Uint8Array,
+    envelope: &str,
+    vault_id: &str,
+    item_id: &str,
+    revision_number: u64,
+) -> Result<Uint8Array, JsError> {
+    let key = copy_in(key);
+    let plaintext = decrypt_with_aad(
+        &key,
+        envelope,
+        &Aad::revision(vault_id, item_id, revision_number),
+    )
+    .map_err(to_js_error)?;
+    Ok(Uint8Array::from(plaintext.as_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serk_core::test_vectors::{ENVELOPE_VECTOR, decode_hex};
+    use serk_core::test_vectors::{ENVELOPE_VECTOR, REVISION_VECTOR, decode_hex};
 
     #[test]
     fn decrypts_golden_vector() {
@@ -121,14 +176,33 @@ mod tests {
     #[test]
     fn round_trip_and_rejects_unknown_record_kind() {
         let key = [3u8; 32];
-        let env = encrypt_inner(&key, b"hi", "v", "i", "history").unwrap();
+        let env = encrypt_inner(&key, b"hi", "v", "i", "vault-meta").unwrap();
         assert_eq!(
-            decrypt_inner(&key, &env, "v", "i", "history")
+            decrypt_inner(&key, &env, "v", "i", "vault-meta")
                 .unwrap()
                 .as_bytes(),
             b"hi"
         );
         assert!(decrypt_inner(&key, &env, "v", "i", "item").is_err());
         assert!(encrypt_inner(&key, b"hi", "v", "i", "unknown").is_err());
+        // 版番号の無い history は作らせない。
+        assert!(encrypt_inner(&key, b"hi", "v", "i", "history").is_err());
+    }
+
+    #[test]
+    fn decrypts_revision_golden_vector_like_native() {
+        let v = &REVISION_VECTOR;
+        let key = decode_hex(v.key_hex);
+        let aad = Aad::revision(v.vault_id, v.item_id, v.revision.unwrap());
+        let pt = decrypt_with_aad(&key, v.envelope, &aad).unwrap();
+        assert_eq!(pt.as_bytes(), v.plaintext.as_bytes());
+
+        // ネイティブの履歴 API で作った暗号文を、同じ AAD で読める。
+        let payload = serk_core::ItemPayload::new("login", "t");
+        let sk = SymmetricKey::from_slice(&key).unwrap();
+        let env = serk_core::encrypt_item_revision(&sk, "v", "i", 7, &payload).unwrap();
+        let bytes = decrypt_with_aad(&key, &env.to_string(), &Aad::revision("v", "i", 7)).unwrap();
+        assert!(!bytes.as_bytes().is_empty());
+        assert!(decrypt_with_aad(&key, &env.to_string(), &Aad::revision("v", "i", 8)).is_err());
     }
 }
