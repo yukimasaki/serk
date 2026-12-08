@@ -63,6 +63,8 @@ pub enum RecordKind {
     HistorySnapshot,
     /// ラップされた Vault Key。
     VaultKeyWrap,
+    /// Vault の暗号化メタデータ（名前・説明）。
+    VaultMetadata,
 }
 
 impl RecordKind {
@@ -71,6 +73,7 @@ impl RecordKind {
             Self::Item => "item",
             Self::HistorySnapshot => "history",
             Self::VaultKeyWrap => "vault-key",
+            Self::VaultMetadata => "vault-meta",
         }
     }
 }
@@ -83,6 +86,7 @@ impl FromStr for RecordKind {
             "item" => Ok(Self::Item),
             "history" => Ok(Self::HistorySnapshot),
             "vault-key" => Ok(Self::VaultKeyWrap),
+            "vault-meta" => Ok(Self::VaultMetadata),
             _ => Err(Error::MalformedEnvelope("record_kind が不明です")),
         }
     }

@@ -3,17 +3,28 @@
 //! - [`envelope`]：XChaCha20-Poly1305 によるバージョン付き暗号エンベロープと AAD（ADR 0006）
 //! - [`kdf`]：Argon2id + HKDF-SHA256 による Master Key / Auth Key の分離（ADR 0003 / 0007）
 //! - [`keys`]：ドロップ時にゼロ化される鍵・平文の型
+//! - [`vault`]：Vault Key の生成・Master Key によるラップと、Vault の暗号化メタデータ
+//! - [`item`]：汎用アイテムペイロード（ADR 0008）の暗号化・復号
 //!
 //! このクレートはネイティブ（CLI / Windows エージェント）と WASM（WebUI）の両方でビルドされる。
 //! [`test_vectors`] の golden vector を両環境のテストで共有する。
 
 pub mod envelope;
 pub mod error;
+pub mod item;
 pub mod kdf;
 pub mod keys;
 pub mod test_vectors;
+pub mod vault;
 
 pub use envelope::{Aad, Algorithm, Envelope, RecordKind, decrypt, encrypt};
 pub use error::{Error, Result};
+pub use item::{
+    Field, FieldType, ITEM_SCHEMA_VERSION, ItemPayload, Section, decrypt_item, encrypt_item,
+};
 pub use kdf::{DerivedKeys, KdfParams, derive_keys};
 pub use keys::{AuthKey, MasterKey, Plaintext, SecretKey, SymmetricKey};
+pub use vault::{
+    VaultMetadata, decrypt_vault_metadata, encrypt_vault_metadata, generate_vault_key,
+    unwrap_vault_key, wrap_vault_key,
+};
