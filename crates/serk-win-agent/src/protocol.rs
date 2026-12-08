@@ -2,7 +2,7 @@
 //!
 //! # フレーミング
 //!
-//! NDJSON（1 行 = 1 つの JSON）。1 行の上限は [`MAX_LINE_BYTES`]（64 KiB）。上限を超えた行は
+//! NDJSON（1 行 = 1 つの JSON）。1 行の上限は [`MAX_LINE_BYTES`]（1.5 MiB + 16 KiB）。上限を超えた行は
 //! 改行まで読み捨て、その行にだけ `bad_request` を 1 回返す（[`crate::framing`]）。
 //!
 //! # 版
@@ -37,10 +37,20 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
-/// プロトコルの版。互換性の無い変更をしたら上げる。
+/// プロトコルの版。互換性の無い変更をしたら上げる（コマンドやフィールドを足すだけなら上げない）。
 pub const PROTOCOL_VERSION: u32 = 1;
+/// エンベロープ（暗号文の文字列）の上限（バイト）。サーバがアイテムの暗号文に受け付ける上限
+/// （`serk-server` の `MAX_ITEM_ENVELOPE_LEN`、1.5 MiB）と同じにする。
+pub const MAX_ENVELOPE_LEN: usize = 1536 * 1024;
+/// 1 行のうち、エンベロープか平文（base64）以外の部分（キー名・ID・申告・理由）に見込む余裕。
+/// ID と申告の上限（`MAX_ID_LEN`・`MAX_ITEM_ID_LEN`・`MAX_TEXT_LEN`）を、すべて `\uXXXX` で
+/// 書いた（6 倍に膨らんだ）ときでも収まる大きさにする。
+pub const LINE_OVERHEAD: usize = 16 * 1024;
 /// 1 行（リクエスト・レスポンスとも）の上限。改行を含まない。
-pub const MAX_LINE_BYTES: usize = 64 * 1024;
+///
+/// 最大のエンベロープ（`decrypt` の要求と `encrypt` の応答）と、最大の平文の base64
+/// （`encrypt` の要求と `decrypt` の応答。エンベロープより短い）が 1 行に収まる大きさ。
+pub const MAX_LINE_BYTES: usize = MAX_ENVELOPE_LEN + LINE_OVERHEAD;
 /// `vault_id`・`key_id` の上限（バイト）。
 pub const MAX_ID_LEN: usize = 128;
 /// `item_id` の上限（バイト）。
@@ -49,14 +59,30 @@ pub const MAX_ITEM_ID_LEN: usize = 256;
 pub const MAX_TEXT_LEN: usize = 512;
 /// Vault 鍵の長さ（`store_key` の `material` を base64 から解いたあとのバイト数）。
 pub const VAULT_KEY_LEN: usize = 32;
-/// `encrypt` の平文と `decrypt` の結果の上限（バイト）。base64 にしても 1 行に収まる大きさにする。
-pub const MAX_PLAINTEXT_LEN: usize = 32 * 1024;
-/// `decrypt` に渡すエンベロープの文字列の上限（バイト）。
-pub const MAX_ENVELOPE_LEN: usize = 48 * 1024;
+/// `encrypt` の平文と `decrypt` の結果の上限（バイト）。暗号化したエンベロープが
+/// [`MAX_ENVELOPE_LEN`] に収まる最大の大きさ（1,179,591 バイト、約 1.12 MiB）。
+pub const MAX_PLAINTEXT_LEN: usize = max_plaintext_for_envelope(MAX_ENVELOPE_LEN);
+/// `forget_keys` の `key_ids` の数の上限。
+pub const MAX_FORGET_KEY_IDS: usize = 1024;
 
 /// base64（パディングあり）にしたときの長さ。
 pub const fn base64_len(n: usize) -> usize {
     n.div_ceil(3) * 4
+}
+
+/// エンベロープの、暗号文以外の部分の長さ（`v1:xchacha20poly1305:` と nonce の base64 と `:`）。
+const ENVELOPE_FIXED_LEN: usize = "v1:xchacha20poly1305:".len() + (24usize * 4).div_ceil(3) + 1;
+/// Poly1305 の認証タグの長さ。
+const TAG_LEN: usize = 16;
+
+/// 平文 `n` バイトを暗号化したエンベロープの長さ（暗号文は URL セーフ・パディングなしの base64）。
+pub const fn envelope_len(n: usize) -> usize {
+    ENVELOPE_FIXED_LEN + ((n + TAG_LEN) * 4).div_ceil(3)
+}
+
+/// エンベロープが `max` バイトに収まる、最大の平文の長さ。
+pub const fn max_plaintext_for_envelope(max: usize) -> usize {
+    (max - ENVELOPE_FIXED_LEN) * 3 / 4 - TAG_LEN
 }
 
 /// 承認を求める操作の種別。承認ダイアログに表示する。
@@ -159,6 +185,26 @@ fn secret_from_raw(raw: &RawValue, field: &'static str) -> Result<SecretString, 
         .ok_or_else(|| format!("{field} must be a JSON string without escapes"))
 }
 
+/// `forget_keys` で消す鍵の指定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySelector {
+    /// `key_id` の一覧。
+    Ids(Vec<String>),
+    /// この前置き（`:` で終わる）で始まる `key_id` のすべて。CLI はアカウントの識別子
+    /// （`<識別子>:`）を渡し、そのアカウントの鍵をまとめて消す。
+    Prefix(String),
+}
+
+impl KeySelector {
+    /// `key_id` が対象か。
+    pub fn matches(&self, key_id: &str) -> bool {
+        match self {
+            KeySelector::Ids(ids) => ids.iter().any(|i| i == key_id),
+            KeySelector::Prefix(p) => key_id.starts_with(p.as_str()),
+        }
+    }
+}
+
 /// 承認つきの操作に共通する、呼び出し元の申告と許可の求め方。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallerContext {
@@ -222,6 +268,13 @@ pub enum Command {
         plaintext: SecretString,
         ctx: CallerContext,
     },
+    /// 預けた鍵を、メモリと封印した鍵のファイル（`keys.json`）の両方から消す。
+    /// 解錠中に高機密 Vault の鍵を含むときは、書き込みとして承認を求める。
+    /// ロック中は、ファイルからだけ消す（承認は求めない）。
+    ForgetKeys {
+        selector: KeySelector,
+        ctx: CallerContext,
+    },
     /// メモリ上の鍵をゼロ化してエージェントを終了する。
     Shutdown,
 }
@@ -264,6 +317,10 @@ struct RawRequest<'a> {
     plaintext: Option<&'a RawValue>,
     #[serde(default)]
     persist: Option<bool>,
+    #[serde(default)]
+    key_ids: Option<Vec<String>>,
+    #[serde(default)]
+    key_prefix: Option<String>,
     #[serde(default)]
     declared_caller: Option<DeclaredCaller>,
     #[serde(default)]
@@ -456,12 +513,21 @@ impl Response {
     ///
     /// 直列化に失敗したときと、上限（[`MAX_LINE_BYTES`]）を超えたときは、固定の `internal` エラーを返す。
     pub fn to_line(&self) -> Zeroizing<Vec<u8>> {
-        // 再確保で古いバッファ（平文を含み得る）がゼロ化されずに残らないよう、上限ぶんを先に確保する
-        let mut buf = Zeroizing::new(Vec::with_capacity(MAX_LINE_BYTES + 1));
-        let ok = serde_json::to_writer(&mut *buf, self).is_ok() && buf.len() <= MAX_LINE_BYTES;
-        if !ok {
+        // 再確保で古いバッファ（平文を含み得る）がゼロ化されずに残らないよう、先に長さを数え、
+        // 改行まで含めた大きさを一度で確保する（上限ぶんを毎回確保すると、1 行の上限が大きいので無駄が多い）
+        let mut count = ByteCount(0);
+        let len = serde_json::to_writer(&mut count, self)
+            .ok()
+            .map(|()| count.0)
+            .filter(|&n| n <= MAX_LINE_BYTES);
+        let Some(len) = len else {
+            return internal_error_line();
+        };
+        let mut buf = Zeroizing::new(Vec::with_capacity(len + 1));
+        if serde_json::to_writer(&mut *buf, self).is_err() || buf.len() != len {
+            // 数えた長さと違う（起こらないはず）。確保し直さずに捨てる
             crate::framing::zero_and_clear(&mut buf);
-            buf.extend_from_slice(INTERNAL_ERROR_LINE.as_bytes());
+            return internal_error_line();
         }
         buf.push(b'\n');
         buf
@@ -470,6 +536,26 @@ impl Response {
 
 const INTERNAL_ERROR_LINE: &str =
     r#"{"v":1,"ok":false,"error":{"code":"internal","message":"failed to encode response"}}"#;
+
+fn internal_error_line() -> Zeroizing<Vec<u8>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(INTERNAL_ERROR_LINE.len() + 1));
+    buf.extend_from_slice(INTERNAL_ERROR_LINE.as_bytes());
+    buf.push(b'\n');
+    buf
+}
+
+/// 書かれたバイト数だけを数える（中身は捨てる）。
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 impl Serialize for Response {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -630,6 +716,14 @@ impl Command {
                 plaintext: secret_from_raw(required(r.plaintext, "plaintext")?, "plaintext")?,
                 ctx,
             },
+            "forget_keys" => Command::ForgetKeys {
+                selector: match (r.key_ids, r.key_prefix) {
+                    (Some(ids), None) => KeySelector::Ids(ids),
+                    (None, Some(prefix)) => KeySelector::Prefix(prefix),
+                    _ => return Err("exactly one of key_ids or key_prefix is required".into()),
+                },
+                ctx,
+            },
             _ => return Err("unknown command".into()),
         })
     }
@@ -643,6 +737,29 @@ impl Command {
             | Command::Lock
             | Command::ApprovePolicy
             | Command::Shutdown => Ok(()),
+            Command::ForgetKeys { selector, ctx } => {
+                match selector {
+                    KeySelector::Ids(ids) => {
+                        if ids.is_empty() || ids.len() > MAX_FORGET_KEY_IDS {
+                            return Err(format!(
+                                "key_ids must have 1-{MAX_FORGET_KEY_IDS} entries"
+                            ));
+                        }
+                        for id in ids {
+                            check_id("key_ids", id)?;
+                        }
+                    }
+                    KeySelector::Prefix(p) => {
+                        // 1 文字や空の前置きで、ほかのアカウントの鍵までまとめて消させない
+                        if !is_valid_id(p) || p.len() < 2 || !p.ends_with(':') {
+                            return Err(format!(
+                                "key_prefix must be 2-{MAX_ID_LEN} bytes of [A-Za-z0-9._:-] ending with ':'"
+                            ));
+                        }
+                    }
+                }
+                check_ctx(ctx)
+            }
             Command::Authorize {
                 vault_id,
                 item_id,
@@ -1010,6 +1127,149 @@ mod tests {
         };
         let v = line_json(&Response::decrypted(Some(u64::MAX), p));
         assert_eq!(v["ok"], true);
+    }
+
+    #[test]
+    fn max_plaintext_matches_the_server_envelope_limit() {
+        // 実際に暗号化したエンベロープの長さと、計算した長さが合う
+        let k = serk_core::SymmetricKey::from_bytes([7u8; 32]);
+        let aad = serk_core::Aad::new("v", "i", serk_core::RecordKind::Item);
+        for n in [0usize, 1, 2, 3, 4, 100, 4096, 65_537] {
+            let env = serk_core::encrypt(&k, &vec![0u8; n], &aad)
+                .unwrap()
+                .to_string();
+            assert_eq!(env.len(), envelope_len(n), "n={n}");
+        }
+        assert_eq!(MAX_ENVELOPE_LEN, 1_572_864);
+        assert_eq!(MAX_PLAINTEXT_LEN, 1_179_591);
+        assert!(envelope_len(MAX_PLAINTEXT_LEN) <= MAX_ENVELOPE_LEN);
+        assert!(envelope_len(MAX_PLAINTEXT_LEN + 1) > MAX_ENVELOPE_LEN);
+        let env = serk_core::encrypt(&k, &vec![0u8; MAX_PLAINTEXT_LEN], &aad)
+            .unwrap()
+            .to_string();
+        assert!(env.len() <= MAX_ENVELOPE_LEN);
+        // 平文の base64 はエンベロープより短い
+        assert!(base64_len(MAX_PLAINTEXT_LEN) < MAX_ENVELOPE_LEN);
+    }
+
+    /// 最大のエンベロープと平文の要求を、ID と申告をすべて `\uXXXX` で書いて膨らませても 1 行に収まる。
+    #[test]
+    fn worst_case_requests_fit_in_one_line() {
+        let esc = |n: usize| "\\u0061".repeat(n);
+        let ctl = |n: usize| "\\u0001".repeat(n);
+        let common = format!(
+            r#""v":1,"id":{},"key_id":"{}","item_id":"{}","record_kind":"history","revision":{},"declared_caller":{{"pid":{},"command":"{}"}},"intent":"{}","grant_secs":{}"#,
+            u64::MAX,
+            "k".repeat(MAX_ID_LEN),
+            esc(MAX_ITEM_ID_LEN),
+            u64::MAX,
+            u32::MAX,
+            ctl(MAX_TEXT_LEN),
+            ctl(MAX_TEXT_LEN),
+            u64::MAX,
+        );
+        let env = format!(
+            "v1:xchacha20poly1305:{}:{}",
+            "A".repeat(32),
+            "A".repeat(MAX_ENVELOPE_LEN - 54)
+        );
+        assert_eq!(env.len(), MAX_ENVELOPE_LEN);
+        let decrypt = format!(r#"{{{common},"cmd":"decrypt","envelope":"{env}"}}"#);
+        let encrypt = format!(
+            r#"{{{common},"cmd":"encrypt","plaintext":"{}"}}"#,
+            "A".repeat(base64_len(MAX_PLAINTEXT_LEN))
+        );
+        // エンベロープ以外の部分は 9 KiB 未満（README の説明）
+        assert!(
+            decrypt.len() - MAX_ENVELOPE_LEN < 9 * 1024,
+            "{}",
+            decrypt.len()
+        );
+        for line in [decrypt, encrypt] {
+            assert!(line.len() <= MAX_LINE_BYTES, "{}", line.len());
+            parse_request(line.as_bytes()).unwrap();
+        }
+        // 応答（encrypt の結果のエンベロープ）も収まる
+        let resp = Response::ok(
+            Some(u64::MAX),
+            json!({
+                "key_id": "k".repeat(MAX_ID_LEN),
+                "vault_id": "v".repeat(MAX_ID_LEN),
+                "item_id": "\u{1}".repeat(MAX_ITEM_ID_LEN),
+                "envelope": env,
+                "via": "session",
+                "grant_expires_in_secs": u64::MAX,
+            }),
+        );
+        assert_eq!(line_json(&resp)["ok"], true);
+        // 平文の上限を 1 バイトでも超えれば断る
+        let over = format!(
+            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"i","plaintext":"{}"}}"#,
+            "A".repeat(base64_len(MAX_PLAINTEXT_LEN + 1))
+        );
+        assert!(parse_request(over.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn response_line_is_allocated_once_with_exact_capacity() {
+        let p = DecryptedPayload {
+            key_id: "k".into(),
+            vault_id: "v".into(),
+            item_id: "i".into(),
+            plaintext_b64: Zeroizing::new("A".repeat(base64_len(MAX_PLAINTEXT_LEN))),
+        };
+        let line = Response::decrypted(Some(1), p).to_line();
+        assert_eq!(line.len(), line.capacity());
+        assert!(line.len() < MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn parses_forget_keys() {
+        let r = parse_request(
+            br#"{"v":1,"id":4,"cmd":"forget_keys","key_prefix":"abc123:","intent":"logout"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r.command,
+            Command::ForgetKeys {
+                selector: KeySelector::Prefix("abc123:".into()),
+                ctx: CallerContext {
+                    intent: Some("logout".into()),
+                    ..CallerContext::default()
+                },
+            }
+        );
+        let r = parse_request(br#"{"v":1,"cmd":"forget_keys","key_ids":["a:1","a:2"]}"#).unwrap();
+        assert!(matches!(
+            r.command,
+            Command::ForgetKeys {
+                selector: KeySelector::Ids(ref ids),
+                ..
+            } if ids.len() == 2
+        ));
+        let sel = KeySelector::Prefix("abc:".into());
+        assert!(sel.matches("abc:v:1") && sel.matches("abc:local"));
+        assert!(!sel.matches("abcd:local") && !sel.matches("xabc:local"));
+        let sel = KeySelector::Ids(vec!["a".into()]);
+        assert!(sel.matches("a") && !sel.matches("ab"));
+        let too_many = format!(
+            r#"{{"v":1,"cmd":"forget_keys","key_ids":[{}]}}"#,
+            vec![r#""k""#; MAX_FORGET_KEY_IDS + 1].join(",")
+        );
+        for bad in [
+            r#"{"v":1,"cmd":"forget_keys"}"#,
+            r#"{"v":1,"cmd":"forget_keys","key_ids":["a"],"key_prefix":"a:"}"#,
+            r#"{"v":1,"cmd":"forget_keys","key_ids":[]}"#,
+            r#"{"v":1,"cmd":"forget_keys","key_ids":["a b"]}"#,
+            r#"{"v":1,"cmd":"forget_keys","key_prefix":"abc"}"#,
+            r#"{"v":1,"cmd":"forget_keys","key_prefix":":"}"#,
+            r#"{"v":1,"cmd":"forget_keys","key_prefix":""}"#,
+            r#"{"v":1,"cmd":"forget_keys","key_prefix":"a b:"}"#,
+            too_many.as_str(),
+        ] {
+            let e = parse_request(bad.as_bytes()).unwrap_err();
+            assert_eq!(e.error_code(), Some(ErrorCode::BadRequest), "{bad}");
+        }
     }
 
     #[test]

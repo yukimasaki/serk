@@ -90,9 +90,10 @@ fn relay(pipe: File) -> Result<(), (u8, String)> {
     let stdin_file = std_handle(&io::stdin());
     let mut stdin = ZeroizingReader::new(&*stdin_file);
     let mut stdout = std_handle(&io::stdout());
-    // 再確保で古いバッファが残らないよう上限ぶんを先に確保し、破棄時にもゼロ化する
-    let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE_BYTES + 1));
-    let mut reply = Zeroizing::new(Vec::with_capacity(MAX_LINE_BYTES + 1));
+    // 行のバッファは、伸ばすときに古い領域をゼロ化する（`read_bounded_line`）。破棄時にもゼロ化する。
+    // 改行は、確保し直さないよう行に足さずに別に書く
+    let mut line = Zeroizing::new(Vec::new());
+    let mut reply = Zeroizing::new(Vec::new());
     loop {
         // stdin も上限つきで読む。超えた行はエージェントに送らず、ここで bad_request を返す
         let kind = read_bounded_line(&mut stdin, MAX_LINE_BYTES, &mut line)
@@ -101,22 +102,23 @@ fn relay(pipe: File) -> Result<(), (u8, String)> {
             LineRead::Eof => return Ok(()),
             LineRead::TooLong => {
                 let out = too_long_response().to_line();
-                write_out(&mut stdout, &out)?;
+                write_out(&mut stdout, &out, false)?;
             }
             LineRead::Line => {
                 if line.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
-                line.push(b'\n');
-                let sent = writer.write_all(&line).and_then(|_| writer.flush());
+                let sent = writer
+                    .write_all(&line)
+                    .and_then(|_| writer.write_all(b"\n"))
+                    .and_then(|_| writer.flush());
                 zero_and_clear(&mut line);
                 sent.map_err(|e| (1, format!("パイプに書けません: {e}")))?;
                 match read_bounded_line(&mut reader, MAX_LINE_BYTES, &mut reply)
                     .map_err(|e| (1, format!("パイプを読めません: {e}")))?
                 {
                     LineRead::Line => {
-                        reply.push(b'\n');
-                        let written = write_out(&mut stdout, &reply);
+                        let written = write_out(&mut stdout, &reply, true);
                         zero_and_clear(&mut reply);
                         written?;
                     }
@@ -131,7 +133,7 @@ fn relay(pipe: File) -> Result<(), (u8, String)> {
                             "reply from agent is too long",
                         )
                         .to_line();
-                        write_out(&mut stdout, &out)?;
+                        write_out(&mut stdout, &out, false)?;
                         return Err((1, "エージェントの応答が上限を超えました".to_string()));
                     }
                 }
@@ -140,9 +142,17 @@ fn relay(pipe: File) -> Result<(), (u8, String)> {
     }
 }
 
-fn write_out(stdout: &mut File, bytes: &[u8]) -> Result<(), (u8, String)> {
+/// `newline` なら、`bytes` のあとに改行を書く。
+fn write_out(stdout: &mut File, bytes: &[u8], newline: bool) -> Result<(), (u8, String)> {
     stdout
         .write_all(bytes)
+        .and_then(|_| {
+            if newline {
+                stdout.write_all(b"\n")
+            } else {
+                Ok(())
+            }
+        })
         .and_then(|_| stdout.flush())
         .map_err(|e| (1, format!("stdout に書けません: {e}")))
 }

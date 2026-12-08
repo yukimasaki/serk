@@ -1,19 +1,33 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { matches } from "../vault/search";
-import { ConflictError, UserError, type ItemEntry, type Snapshot, type VaultSession } from "../vault/session";
+import {
+  ConflictError,
+  UserError,
+  type ItemEntry,
+  type Snapshot,
+  type VaultDeletionTarget,
+  type VaultSession,
+} from "../vault/session";
 import { emptyPayload, kindLabel, type ItemPayload } from "../vault/types";
 import { HistoryPanel } from "./HistoryPanel";
 import { ItemDetail } from "./ItemDetail";
 import { ItemEditor } from "./ItemEditor";
+import { SettingsPanel } from "./SettingsPanel";
+import { VaultHeader } from "./VaultHeader";
+import { VirtualList } from "./VirtualList";
 
 const TRASH = "__trash__";
+
+/** 一覧の 1 行の高さ（px）。`.item-row` の 2 行ぶんの文字と余白に合わせる。 */
+const ROW_HEIGHT = 64;
 
 type Panel =
   | { kind: "none" }
   | { kind: "view"; vaultId: string; itemId: string }
   | { kind: "edit"; vaultId: string; itemId: string; baseVersion: number }
   | { kind: "new"; vaultId: string }
-  | { kind: "history"; vaultId: string; itemId: string };
+  | { kind: "history"; vaultId: string; itemId: string }
+  | { kind: "settings" };
 
 type Notice = { tone: "info" | "error"; text: string } | null;
 
@@ -38,8 +52,11 @@ export function VaultScreen({
   const [notice, setNotice] = useState<Notice>(null);
   const [syncing, setSyncing] = useState(false);
 
-  const vaultId = selected ?? snapshot.vaults[0]?.id ?? null;
+  // 選んでいた Vault が削除されたら、先頭の Vault に戻す。
+  const selectedExists = selected === TRASH || snapshot.vaults.some((v) => v.id === selected);
+  const vaultId = (selectedExists ? selected : null) ?? snapshot.vaults[0]?.id ?? null;
   const inTrash = vaultId === TRASH;
+  const vault = inTrash ? undefined : snapshot.vaults.find((v) => v.id === vaultId);
   const vaultNames = useMemo(
     () => new Map(snapshot.vaults.map((v) => [v.id, v.meta?.name ?? "（復号できません）"])),
     [snapshot.vaults],
@@ -83,7 +100,10 @@ export function VaultScreen({
     setSyncing(false);
   };
 
-  const current = panel.kind === "none" || panel.kind === "new" ? undefined : session.item(panel.vaultId, panel.itemId);
+  const current =
+    panel.kind === "none" || panel.kind === "new" || panel.kind === "settings"
+      ? undefined
+      : session.item(panel.vaultId, panel.itemId);
 
   return (
     <div className="shell">
@@ -92,6 +112,13 @@ export function VaultScreen({
         <span className="muted topbar-user">{session.email}</span>
         <button type="button" onClick={syncNow} disabled={syncing}>
           {syncing ? "同期中…" : "同期"}
+        </button>
+        <button
+          type="button"
+          aria-pressed={panel.kind === "settings"}
+          onClick={() => setPanel(panel.kind === "settings" ? { kind: "none" } : { kind: "settings" })}
+        >
+          設定
         </button>
         <button type="button" onClick={() => session.lock()}>
           ロック
@@ -163,6 +190,38 @@ export function VaultScreen({
       </nav>
 
       <section className="list" aria-label="アイテム">
+        {vault && (
+          <VaultHeader
+            key={vault.id}
+            vault={vault}
+            onRename={async (name, baseVersion) => {
+              let conflict = false;
+              const ok = await run(async () => {
+                try {
+                  await session.renameVault(vault.id, name, baseVersion);
+                } catch (err) {
+                  conflict = err instanceof ConflictError;
+                  throw err;
+                }
+              }, "Vault の名前を変更しました。");
+              return ok ? "ok" : conflict ? "conflict" : "error";
+            }}
+            onPrepareDelete={async () => {
+              let target: VaultDeletionTarget | null = null;
+              await run(async () => {
+                target = await session.vaultDeletionTarget(vault.id);
+              });
+              return target;
+            }}
+            onDelete={async (target) => {
+              const ok = await run(() => session.deleteVault(target), "Vault を削除しました。");
+              if (ok) {
+                setSelected(null);
+                setPanel((p) => ("vaultId" in p && p.vaultId === vault.id ? { kind: "none" } : p));
+              }
+            }}
+          />
+        )}
         <div className="list-toolbar">
           <input
             type="search"
@@ -180,21 +239,25 @@ export function VaultScreen({
         {visible.length === 0 ? (
           query.trim() !== "" && <p className="empty">一致するアイテムがありません</p>
         ) : (
-          <ul className="item-list">
-            {visible.map((item) => (
+          <VirtualList
+            label="アイテムの一覧"
+            items={visible}
+            rowHeight={ROW_HEIGHT}
+            getKey={(item) => `${item.vaultId}/${item.id}`}
+            renderRow={(item) => (
               <ItemRow
-                key={`${item.vaultId}/${item.id}`}
                 item={item}
                 vaultName={inTrash ? vaultNames.get(item.vaultId) : undefined}
                 active={current?.id === item.id && current.vaultId === item.vaultId}
                 onSelect={() => setPanel({ kind: "view", vaultId: item.vaultId, itemId: item.id })}
               />
-            ))}
-          </ul>
+            )}
+          />
         )}
       </section>
 
       <section className="detail" aria-label="詳細">
+        {panel.kind === "settings" && <SettingsPanel onClose={() => setPanel({ kind: "none" })} />}
         {panel.kind === "new" && (
           <ItemEditor
             key={`new/${panel.vaultId}`}
@@ -285,15 +348,13 @@ function ItemRow({
 }) {
   const title = item.payload?.title || "（タイトルなし）";
   return (
-    <li>
-      <button type="button" className={active ? "item-row active" : "item-row"} onClick={onSelect}>
-        <span className="item-title">{item.payload ? title : "（復号できません）"}</span>
-        <span className="item-sub muted">
-          {item.payload ? kindLabel(item.payload.kind) : ""}
-          {vaultName ? ` · ${vaultName}` : ""}
-        </span>
-      </button>
-    </li>
+    <button type="button" className={active ? "item-row active" : "item-row"} onClick={onSelect}>
+      <span className="item-title">{item.payload ? title : "（復号できません）"}</span>
+      <span className="item-sub muted">
+        {item.payload ? kindLabel(item.payload.kind) : ""}
+        {vaultName ? ` · ${vaultName}` : ""}
+      </span>
+    </button>
   );
 }
 

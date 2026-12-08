@@ -340,6 +340,62 @@ button.link {
   min-height: 0;
 }
 
+.vault-header {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.8rem 0.8rem 0;
+}
+
+.vault-header input {
+  flex: 1;
+  min-width: 0;
+}
+
+.vault-name {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 1rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings {
+  display: grid;
+  gap: 1rem;
+  max-width: 44rem;
+}
+
+.settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding-bottom: 0.8rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-row > :first-child {
+  white-space: nowrap;
+}
+
+/* 注記は選択欄の下の行に置く（狭い画面で選択欄を押し出さない）。 */
+.settings-note {
+  order: 3;
+  flex-basis: 100%;
+  color: var(--danger);
+  font-size: 0.85rem;
+}
+
+.settings-row select {
+  width: auto;
+  min-width: min(8rem, 100%);
+  max-width: 100%;
+}
+
 .list-toolbar {
   display: flex;
   gap: 0.5rem;
@@ -348,7 +404,26 @@ button.link {
 }
 
 .item-list {
+  position: relative;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+}
+
+.virtual-spacer {
+  width: 1px;
+}
+
+.virtual-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
+.virtual-row .item-row {
+  height: 100%;
+  align-content: center;
 }
 
 .item-row {
@@ -360,6 +435,11 @@ button.link {
   border-radius: 0;
   background: none;
   padding: 0.6rem 0.9rem;
+}
+
+.item-title,
+.item-sub {
+  white-space: nowrap;
 }
 
 .item-title {
@@ -512,7 +592,8 @@ button.link {
 
 @media (max-width: 720px) {
   .shell {
-    grid-template-columns: 1fr;
+    /* 中身の最小幅で列が広がらないように（幅 320px でも画面に収める）。 */
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto auto auto auto 1fr;
     grid-template-areas:
       "top"
@@ -522,6 +603,34 @@ button.link {
       "detail";
     height: auto;
   }
+
+  .topbar {
+    flex-wrap: wrap;
+  }
+
+  .topbar-user {
+    flex-basis: 100%;
+    order: -1;
+    margin: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 画面全体は伸びるので、一覧には高さの上限を付けて中でスクロールさせる（仮想スクロールのため）。 */
+  .list {
+    height: 60vh;
+  }
+}
+
+.clipboard-notice {
+  position: fixed;
+  left: 1rem;
+  right: 1rem;
+  bottom: 1rem;
+  z-index: 10;
+  border-radius: var(--radius);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.15);
 }
 
 .checkbox {

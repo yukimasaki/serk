@@ -6,6 +6,11 @@
 //! 承認ダイアログは時間がかかるので、状態（[`AgentCore`]）のロックを外してから出す。
 //! ダイアログは同時に 1 つだけにする（解錠とポリシーの承認も同じ）。ほかの接続の `ping`・`status`・
 //! `lock` はダイアログのあいだも止まらない。
+//!
+//! 封印した鍵のファイル（`keys.json`）を、ロック中に書き換えるのは `forget_keys` だけ。解錠が
+//! ファイルを読んでからメモリに載せ終えるまでと、ロック中の `forget_keys` がファイルを読み書きする
+//! あいだは、[`Service`] の `sealed_lock` で互いを待たせる（消した鍵が、並んで進んだ解錠で
+//! メモリに戻り、次の保存でファイルにも書き戻されるのを防ぐ）。
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -19,13 +24,14 @@ use serk_core::{Envelope, SymmetricKey};
 use zeroize::Zeroizing;
 
 use crate::engine::{
-    AccessRequest, AgentCore, Allowed, Decision, EngineError, PromptText, StoredKey, UnlockMaterial,
+    AccessRequest, AgentCore, Allowed, Decision, EngineError, ForgetRequest, Forgotten, PromptText,
+    StoredKey, UnlockMaterial,
 };
 use crate::policy::PolicyConfig;
 use crate::protocol::{
-    CallerContext, Command, DecryptedPayload, ErrorCode, MAX_PLAINTEXT_LEN, Operation,
-    PROTOCOL_VERSION, RecordKind, Request, Response, SecretString, VAULT_KEY_LEN, base64_len,
-    is_valid_id, parse_request,
+    CallerContext, Command, DecryptedPayload, ErrorCode, KeySelector, MAX_LINE_BYTES,
+    MAX_PLAINTEXT_LEN, Operation, PROTOCOL_VERSION, RecordKind, Request, Response, SecretString,
+    VAULT_KEY_LEN, base64_len, is_valid_id, parse_request,
 };
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
@@ -94,6 +100,9 @@ type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
 pub struct Service<P> {
     core: Mutex<AgentCore>,
     prompt_lock: Mutex<()>,
+    /// ロック中に `keys.json` を書き換えるあいだと、解錠が `keys.json` を読んでから
+    /// メモリに載せ終えるまでを排他にする。`prompt_lock` を持ったまま取ってよいが、逆はしない。
+    sealed_lock: Mutex<()>,
     /// 起動時に読んだ `policy.json` の中身（無ければ `None`）。MAC の対象。
     policy_bytes: Option<Vec<u8>>,
     platform: P,
@@ -153,6 +162,7 @@ impl<P: Platform> Service<P> {
         Self {
             core: Mutex::new(AgentCore::new(config)),
             prompt_lock: Mutex::new(()),
+            sealed_lock: Mutex::new(()),
             policy_bytes,
             platform,
             clock,
@@ -197,6 +207,9 @@ impl<P: Platform> Service<P> {
                     "pong": true,
                     "protocol_version": PROTOCOL_VERSION,
                     "agent_version": env!("CARGO_PKG_VERSION"),
+                    // 受け付ける平文と 1 行の上限（古いエージェントには無い）
+                    "max_plaintext_bytes": MAX_PLAINTEXT_LEN,
+                    "max_line_bytes": MAX_LINE_BYTES,
                     "agent_pid": self.agent_pid,
                     // パイプの相手（WSL から使うときは Windows 側のブリッジ）の PID。
                     // WSL 側で要求を出したプロセスの PID ではない
@@ -269,6 +282,7 @@ impl<P: Platform> Service<P> {
                 plaintext,
                 ctx,
             ),
+            Command::ForgetKeys { selector, ctx } => self.forget_keys(id, conn, selector, ctx),
             Command::Shutdown => {
                 self.wipe();
                 return (
@@ -354,6 +368,8 @@ impl<P: Platform> Service<P> {
             Ok(k) => k,
             Err(e) => return platform_err(id, e),
         };
+        // keys.json を読んでからメモリに載せ終えるまで、ロック中の forget_keys を待たせる
+        let _sealed = lock_ignoring_poison(&self.sealed_lock);
         let sealed = match self.platform.load_sealed() {
             Ok(f) => f.unwrap_or_default(),
             Err(e) => return platform_err(id, e),
@@ -485,6 +501,154 @@ impl<P: Platform> Service<P> {
             )),
             Err(e) => Err(platform_err(id, e)),
         }
+    }
+
+    /// 預けた鍵を消す。解錠中ならメモリとファイルから（高機密 Vault の鍵を含めば承認を求める）、
+    /// ロック中ならファイルからだけ消す。
+    fn forget_keys(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        selector: KeySelector,
+        ctx: CallerContext,
+    ) -> Response {
+        let req = ForgetRequest {
+            selector,
+            declared_caller: ctx.declared_caller,
+            intent: ctx.intent,
+            pipe_client_pid: conn.pipe_client_pid,
+        };
+        // ロック中の削除と解錠が行き違ったら、解錠中の削除としてやり直す（1 回だけ）
+        for _ in 0..2 {
+            let plan = self.core().plan_forget(self.now(), &req);
+            let outcome = match plan {
+                Err(EngineError::Locked) => match self.forget_locked(id, &req.selector) {
+                    Some(r) => r.map(|f| (f, true, "locked")),
+                    None => continue,
+                },
+                Err(e) => return engine_err(id, &e),
+                Ok(plan) => self.forget_unlocked(id, &req, plan),
+            };
+            return match outcome {
+                Ok((f, was_locked, via)) => Response::ok(
+                    id,
+                    json!({
+                        "forgotten": f.removed,
+                        "forgotten_from_disk": f.removed_from_disk,
+                        "was_locked": was_locked,
+                        "via": via,
+                    }),
+                ),
+                Err(resp) => resp,
+            };
+        }
+        engine_err(id, &EngineError::SessionChanged)
+    }
+
+    /// 解錠中の削除。承認が要れば求め、承認のあいだにロックされたらファイルからだけ消す。
+    fn forget_unlocked(
+        &self,
+        id: Option<u64>,
+        req: &ForgetRequest,
+        plan: crate::engine::ForgetPlan,
+    ) -> Result<(Forgotten, bool, &'static str), Response> {
+        let platform = &self.platform;
+        let mut save =
+            |f: &crate::sealed::SealedFile| platform.save_sealed(f).map_err(|e| e.message);
+        if plan.prompt.is_none() {
+            let fixed = KeySelector::Ids(plan.key_ids);
+            return self
+                .core()
+                .forget(self.now(), plan.generation, &fixed, &mut save)
+                .map(|f| (f, false, "session"))
+                .map_err(|e| engine_err(id, &e));
+        }
+        let _prompt = lock_ignoring_poison(&self.prompt_lock);
+        // ダイアログの順番を待つあいだに、ロック・グラントの作成・鍵の出し入れがあったかもしれない
+        // core のロックを match の中まで持ち越さない（分岐の中で forget_locked が取り直す）
+        let replanned = self.core().plan_forget(self.now(), req);
+        let pending = match replanned {
+            Ok(p) => p,
+            Err(EngineError::Locked) => {
+                // ロックされたので、承認の要らないロック中の削除に回す
+                drop(_prompt);
+                return match self.forget_locked(id, &req.selector) {
+                    Some(r) => r.map(|f| (f, true, "locked")),
+                    None => Err(engine_err(id, &EngineError::SessionChanged)),
+                };
+            }
+            Err(e) => return Err(engine_err(id, &e)),
+        };
+        let generation = pending.generation;
+        // 承認画面に出した時点の対象に固定する。承認のあいだに同じ前置きの鍵が足されても、
+        // 画面の件数に入っていない鍵は消さない
+        let fixed = KeySelector::Ids(pending.key_ids);
+        let Some(prompt) = pending.prompt else {
+            return self
+                .core()
+                .forget(self.now(), generation, &fixed, &mut save)
+                .map(|f| (f, false, "session"))
+                .map_err(|e| engine_err(id, &e));
+        };
+        match self.platform.approve(&prompt.text) {
+            Ok(Approval::Approved { .. }) => {}
+            Ok(Approval::Denied(reason)) => {
+                return Err(Response::err(
+                    id,
+                    ErrorCode::Denied,
+                    format!("承認されませんでした（{reason}）"),
+                ));
+            }
+            Err(e) => return Err(platform_err(id, e)),
+        }
+        let forgotten = self
+            .core()
+            .forget(self.now(), generation, &fixed, &mut save);
+        match forgotten {
+            Ok(f) => Ok((f, false, "prompt")),
+            Err(EngineError::Locked) => {
+                // 承認のあいだにロックされた。承認は済んでいるので、承認した鍵だけをファイルから消す
+                drop(_prompt);
+                match self.forget_locked(id, &fixed) {
+                    Some(r) => r.map(|f| (f, true, "locked")),
+                    None => Err(engine_err(id, &EngineError::SessionChanged)),
+                }
+            }
+            Err(e) => Err(engine_err(id, &e)),
+        }
+    }
+
+    /// ロック中の削除：`keys.json` から対象を消す。メモリには鍵が無いので、承認は求めない
+    /// （ファイルのエントリを消すだけで、鍵の中身は読まない）。
+    ///
+    /// 解錠されていたら `None`（呼び出し側が解錠中の削除としてやり直す）。
+    fn forget_locked(
+        &self,
+        id: Option<u64>,
+        selector: &KeySelector,
+    ) -> Option<Result<Forgotten, Response>> {
+        let _sealed = lock_ignoring_poison(&self.sealed_lock);
+        // sealed_lock を持っているあいだは、解錠がメモリに鍵を載せ終えられない
+        if self.core().is_unlocked(self.now()) {
+            return None;
+        }
+        let mut file = match self.platform.load_sealed() {
+            Ok(Some(f)) => f,
+            Ok(None) => return Some(Ok(Forgotten::default())),
+            Err(e) => return Some(Err(platform_err(id, e))),
+        };
+        let before = file.keys.len();
+        file.keys.retain(|key_id, _| !selector.matches(key_id));
+        let removed = before - file.keys.len();
+        if removed > 0 {
+            if let Err(e) = self.platform.save_sealed(&file) {
+                return Some(Err(platform_err(id, e)));
+            }
+        }
+        Some(Ok(Forgotten {
+            removed,
+            removed_from_disk: removed,
+        }))
     }
 
     /// 鍵の所属（無ければ `None`）と、確かめた時点の解錠の世代。
@@ -763,7 +927,9 @@ mod tests {
         policy_mac: Option<Vec<u8>>,
         saves: usize,
         fail_save: bool,
+        fail_load: bool,
         on_unlock: Option<Hook>,
+        on_approve: Option<Hook>,
     }
 
     #[derive(Clone)]
@@ -797,6 +963,10 @@ mod tests {
             Ok(self.luk.clone())
         }
         fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
+            let hook = self.st().on_approve.take();
+            if let Some(h) = hook {
+                h();
+            }
             let mut st = self.st();
             st.prompts.push(prompt.clone());
             if st.approvals.is_empty() {
@@ -806,7 +976,11 @@ mod tests {
             }
         }
         fn load_sealed(&self) -> Result<Option<SealedFile>, PlatformError> {
-            Ok(self.st().sealed.clone())
+            let st = self.st();
+            if st.fail_load {
+                return Err(PlatformError::new(ErrorCode::Internal, "keys.json: broken"));
+            }
+            Ok(st.sealed.clone())
         }
         fn save_sealed(&self, file: &SealedFile) -> Result<(), PlatformError> {
             let mut st = self.st();
@@ -1284,6 +1458,324 @@ mod tests {
             f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["locked"],
             true
         );
+    }
+
+    fn sealed_ids(f: &Fixture) -> Vec<String> {
+        f.mock
+            .st()
+            .sealed
+            .as_ref()
+            .map(|s| s.keys.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn decrypt_line(f: &Fixture, key_id: &str, vault: &str) -> String {
+        let env = f.envelope(vault, "i", b"x");
+        format!(r#"{{"v":1,"cmd":"decrypt","key_id":"{key_id}","item_id":"i","envelope":"{env}"}}"#)
+    }
+
+    #[test]
+    fn forget_while_locked_edits_the_file_without_prompt() {
+        let f = Fixture::new();
+        // keys.json が無ければ 0 件
+        let v = f.call(r#"{"v":1,"id":3,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["id"], 3);
+        assert_eq!(v["result"]["forgotten"], 0);
+        assert_eq!(v["result"]["was_locked"], true);
+        assert_eq!(f.mock.st().saves, 0);
+        // 預けてからロックする
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.store("acc:local", "serk:acc", true);
+        f.store("acc:v:1", "dev", true);
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:2", "prod", true);
+        f.store("other:v:1", "dev", true);
+        f.call(r#"{"v":1,"cmd":"lock"}"#);
+        let prompts = f.prompts().len();
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["result"]["forgotten"], 3);
+        assert_eq!(v["result"]["forgotten_from_disk"], 3);
+        assert_eq!(v["result"]["via"], "locked");
+        // 高機密の Vault の鍵を含んでも、ロック中はダイアログを出さず、解錠もしない
+        assert_eq!(f.prompts().len(), prompts);
+        assert_eq!(f.mock.st().unlock_calls, 1);
+        assert_eq!(sealed_ids(&f), vec!["other:v:1".to_string()]);
+        // 解錠し直しても、消した鍵は戻らない
+        let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(v["result"]["restored_keys"], 1);
+        assert_eq!(
+            code(&f.call(&decrypt_line(&f, "acc:v:1", "dev"))),
+            "not_found"
+        );
+        assert_eq!(f.call(&decrypt_line(&f, "other:v:1", "dev"))["ok"], true);
+    }
+
+    #[test]
+    fn forget_while_unlocked_removes_memory_and_file() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.store("acc:local", "serk:acc", true);
+        f.store("acc:v:1", "dev", false);
+        f.store("other:v:1", "dev", true);
+        let v =
+            f.call(r#"{"v":1,"cmd":"forget_keys","key_ids":["acc:local","acc:v:1","acc:none"]}"#);
+        assert_eq!(v["result"]["forgotten"], 2);
+        assert_eq!(v["result"]["forgotten_from_disk"], 1);
+        assert_eq!(v["result"]["was_locked"], false);
+        assert_eq!(v["result"]["via"], "session");
+        assert!(f.prompts().is_empty());
+        assert_eq!(sealed_ids(&f), vec!["other:v:1".to_string()]);
+        assert_eq!(
+            code(&f.call(&decrypt_line(&f, "acc:v:1", "dev"))),
+            "not_found"
+        );
+        assert_eq!(
+            f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["key_count"],
+            1
+        );
+        // メモリだけの鍵しか対象に無ければ、ファイルは書かない
+        f.store("acc:v:9", "dev", false);
+        let saves = f.mock.st().saves;
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["result"]["forgotten"], 1);
+        assert_eq!(f.mock.st().saves, saves);
+    }
+
+    #[test]
+    fn forgetting_sensitive_keys_needs_approval() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.store("acc:v:1", "dev", true);
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:2", "prod", true);
+        let line = r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:","declared_caller":{"pid":9,"command":"serk logout"},"intent":"logout"}"#;
+        // 取り消されたら何も消さない
+        assert_eq!(code(&f.call(line)), "denied");
+        assert_eq!(sealed_ids(&f).len(), 2);
+        let p = f.prompts().last().unwrap().clone();
+        let m = p.message(false);
+        assert!(m.contains("預けた鍵の削除"), "{m}");
+        assert!(m.contains("高機密 Vault: 本番（prod）"), "{m}");
+        assert!(m.contains("消す鍵の数: 2"), "{m}");
+        assert!(m.contains("pid 9 / serk logout"), "{m}");
+        assert!(m.contains("接続元（Windows 側で確認）: pid 555"), "{m}");
+        assert!(p.timed.is_none());
+        // 承認されたら消す
+        f.approve(APPROVE_ONCE);
+        let v = f.call(line);
+        assert_eq!(v["result"]["forgotten"], 2);
+        assert_eq!(v["result"]["via"], "prompt");
+        assert!(sealed_ids(&f).is_empty());
+        // 通常の Vault だけなら承認は要らない
+        f.store("acc:v:3", "dev", false);
+        let n = f.prompts().len();
+        assert_eq!(f.call(line)["result"]["via"], "session");
+        assert_eq!(f.prompts().len(), n);
+    }
+
+    #[test]
+    fn forget_with_untrusted_policy_asks_even_for_normal_vaults() {
+        let f = Fixture::with_policy_mac(false);
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:1", "dev", true);
+        assert_eq!(
+            code(&f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#)),
+            "denied"
+        );
+        assert!(
+            f.prompts()
+                .last()
+                .unwrap()
+                .base
+                .contains("ポリシー: 未承認")
+        );
+        assert_eq!(sealed_ids(&f).len(), 1);
+    }
+
+    #[test]
+    fn forget_removes_unrestored_entries_while_unlocked() {
+        let f = Fixture::new();
+        let other = generate_unlock_key().unwrap();
+        let mut file = SealedFile::default();
+        file.keys.insert(
+            "acc:lost".into(),
+            seal(&other, "acc:lost", "dev", &[1u8; 32]).unwrap(),
+        );
+        file.keys.insert(
+            "zz:lost".into(),
+            seal(&other, "zz:lost", "dev", &[1u8; 32]).unwrap(),
+        );
+        f.mock.st().sealed = Some(file);
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["result"]["forgotten"], 1);
+        assert_eq!(sealed_ids(&f), vec!["zz:lost".to_string()]);
+        assert_eq!(
+            f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["unrestored_keys"],
+            1
+        );
+        // 消した ID には、また預けられる
+        assert_eq!(f.store("acc:lost", "dev", true)["ok"], true);
+    }
+
+    #[test]
+    fn failed_save_keeps_keys_when_forgetting() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.store("acc:v:1", "dev", true);
+        f.mock.st().fail_save = true;
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(code(&v), "internal");
+        assert_eq!(f.call(&decrypt_line(&f, "acc:v:1", "dev"))["ok"], true);
+        // ロック中も同じ
+        f.call(r#"{"v":1,"cmd":"lock"}"#);
+        let v = f.call(r#"{"v":1,"id":8,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(code(&v), "internal");
+        assert_eq!(v["id"], 8);
+        assert_eq!(sealed_ids(&f).len(), 1);
+    }
+
+    #[test]
+    fn unreadable_file_on_locked_forget_keeps_request_id() {
+        let f = Fixture::new();
+        f.mock.st().fail_load = true;
+        let v = f.call(r#"{"v":1,"id":21,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(code(&v), "internal");
+        assert_eq!(v["id"], 21);
+    }
+
+    #[test]
+    fn keys_added_during_forget_approval_are_kept() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:2", "prod", true);
+        // 承認ダイアログのあいだに、別の接続が同じ前置きの通常 Vault の鍵を預ける
+        let svc = Arc::clone(&f.svc);
+        f.mock.st().on_approve = Some(Box::new(move || {
+            let line = format!(
+                r#"{{"v":1,"cmd":"store_key","key_id":"acc:v:9","vault_id":"dev","material":"{KEY_B64}","persist":true}}"#
+            );
+            let (resp, _) =
+                svc.handle_line(line.as_bytes(), &ConnectionInfo { pipe_client_pid: 2 });
+            assert!(resp.error_code().is_none());
+        }));
+        f.approve(APPROVE_ONCE);
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["result"]["forgotten"], 1, "{v}");
+        assert!(f.prompts().last().unwrap().base.contains("消す鍵の数: 1"));
+        // 画面に出ていなかった鍵は、メモリにもファイルにも残る
+        assert_eq!(sealed_ids(&f), vec!["acc:v:9".to_string()]);
+        assert_eq!(f.call(&decrypt_line(&f, "acc:v:9", "dev"))["ok"], true);
+    }
+
+    #[test]
+    fn lock_during_forget_approval_removes_only_approved_keys() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:2", "prod", true);
+        // ダイアログのあいだに鍵が足され、そのあとロックされる
+        let svc = Arc::clone(&f.svc);
+        f.mock.st().on_approve = Some(Box::new(move || {
+            let line = format!(
+                r#"{{"v":1,"cmd":"store_key","key_id":"acc:v:9","vault_id":"dev","material":"{KEY_B64}","persist":true}}"#
+            );
+            svc.handle_line(line.as_bytes(), &ConnectionInfo { pipe_client_pid: 2 });
+            svc.wipe();
+        }));
+        f.approve(APPROVE_ONCE);
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["result"]["was_locked"], true);
+        assert_eq!(v["result"]["forgotten"], 1);
+        assert_eq!(sealed_ids(&f), vec!["acc:v:9".to_string()]);
+    }
+
+    #[test]
+    fn lock_during_forget_approval_still_removes_from_file() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:2", "prod", true);
+        let svc = Arc::clone(&f.svc);
+        f.mock.st().on_approve = Some(Box::new(move || svc.wipe()));
+        f.approve(APPROVE_ONCE);
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["result"]["forgotten"], 1);
+        assert_eq!(v["result"]["was_locked"], true);
+        assert!(sealed_ids(&f).is_empty());
+    }
+
+    #[test]
+    fn unlock_racing_with_locked_forget_does_not_restore_forgotten_keys() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.store("acc:v:1", "dev", true);
+        f.call(r#"{"v":1,"cmd":"lock"}"#);
+        // 解錠のダイアログのあいだに、別の接続がロック中の削除をする
+        let svc = Arc::clone(&f.svc);
+        f.mock.st().on_unlock = Some(Box::new(move || {
+            let (resp, _) = svc.handle_line(
+                br#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#,
+                &ConnectionInfo { pipe_client_pid: 2 },
+            );
+            assert!(resp.error_code().is_none());
+        }));
+        let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(v["result"]["restored_keys"], 0);
+        assert!(sealed_ids(&f).is_empty());
+    }
+
+    #[test]
+    fn largest_plaintext_round_trips_and_one_more_byte_is_refused() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.store("k", "dev", false);
+        let pt: Vec<u8> = (0..MAX_PLAINTEXT_LEN).map(|i| (i % 251) as u8).collect();
+        let line = format!(
+            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","plaintext":"{}"}}"#,
+            B64.encode(&pt)
+        );
+        assert!(line.len() <= MAX_LINE_BYTES);
+        let v = f.call(&line);
+        let env = v["result"]["envelope"].as_str().unwrap().to_string();
+        assert!(env.len() <= crate::protocol::MAX_ENVELOPE_LEN);
+        let line =
+            format!(r#"{{"v":1,"cmd":"decrypt","key_id":"k","item_id":"big","envelope":"{env}"}}"#);
+        let (resp, _) = f
+            .svc
+            .handle_line(line.as_bytes(), &ConnectionInfo { pipe_client_pid: 1 });
+        let out = resp.to_line();
+        // 応答の 1 行を、上限つきの読み取りで読み戻せる
+        let mut r = ZeroizingReader::new(&out[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut r, MAX_LINE_BYTES, &mut buf).unwrap(),
+            LineRead::Line
+        );
+        let v: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(
+            B64.decode(v["result"]["plaintext"].as_str().unwrap())
+                .unwrap(),
+            pt
+        );
+        // 1 バイト多い平文は断る
+        let mut big = pt.clone();
+        big.push(0);
+        let line = format!(
+            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","plaintext":"{}"}}"#,
+            B64.encode(&big)
+        );
+        assert_eq!(code(&f.call(&line)), "bad_request");
+    }
+
+    #[test]
+    fn ping_reports_limits() {
+        let f = Fixture::new();
+        let v = f.call(r#"{"v":1,"cmd":"ping"}"#);
+        assert_eq!(v["result"]["max_plaintext_bytes"], MAX_PLAINTEXT_LEN);
+        assert_eq!(v["result"]["max_line_bytes"], MAX_LINE_BYTES);
     }
 
     #[test]

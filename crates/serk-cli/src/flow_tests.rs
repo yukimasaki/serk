@@ -164,6 +164,89 @@ fn logout_blocks_unlock_and_decryption_until_login() {
     assert!(!f.home.account().unwrap().logged_out);
 }
 
+/// #25：`logout` は、エージェントに預けたこのアカウントの鍵（`<識別子>:` で始まるもの）を消させ、
+/// 端末鍵で暗号化した控えと預けた Vault の記録も消す。ログアウトの印も残す。
+#[test]
+fn logout_forgets_agent_keys_of_the_account() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    let fake = f.use_fake_agent();
+    fake.clear_log();
+    let ctx = f.ctx(Scripted::new(&[]));
+    session::logout(&ctx).unwrap();
+    let account = f.home.account().unwrap();
+    let log = fake.log();
+    // 先にロックしてから消す（ロックしたエージェントは承認を待たずに消す）
+    assert_eq!(log[0].trim(), "lock", "{log:?}");
+    assert_eq!(log[1], format!("forget_keys {}:", account.tag), "{log:?}");
+    // 鍵を消すときには、ログアウトの印と控えの消去がもう保存されている
+    let at_forget: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fake.dir.join("account-at-forget.json")).unwrap())
+            .unwrap();
+    assert_eq!(at_forget["logged_out"], true, "{at_forget}");
+    assert!(
+        at_forget["agent"]["sealed_secret_key"].is_null(),
+        "{at_forget}"
+    );
+    assert!(account.logged_out);
+    let cfg = account.agent.unwrap();
+    assert!(cfg.sealed_secret_key.is_none());
+    assert!(cfg.sealed_vault_names.is_none());
+    assert!(cfg.stored.is_empty());
+}
+
+/// #25：エージェントが動いていない・古い・承認されないときは、消せなかった理由を返し、
+/// `logout` と `purge` は止まらない（ログアウトの印で解錠を止める）。
+#[test]
+fn agent_keys_that_cannot_be_forgotten_are_reported() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    let fake = f.use_fake_agent();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let account = f.home.account().unwrap();
+
+    fake.flag("down", true);
+    let e = session::forget_agent_keys(&ctx, &account).unwrap_err();
+    assert!(e.contains("動いていない"), "{e}");
+    fake.flag("down", false);
+
+    fake.flag("old", true);
+    let e = session::forget_agent_keys(&ctx, &account).unwrap_err();
+    assert!(e.contains("古く"), "{e}");
+    fake.flag("old", false);
+
+    let got = session::forget_agent_keys(&ctx, &account).unwrap();
+    assert_eq!(got.forgotten, 2);
+    assert!(got.was_locked);
+
+    // 動いていなくても、logout は印を残して終わり、purge はファイルを消して終わる
+    fake.flag("down", true);
+    session::logout(&ctx).unwrap();
+    assert!(f.home.account().unwrap().logged_out);
+    let (_, failed, problems) = session::purge_steps(&ctx, true).unwrap();
+    assert!(failed.is_empty());
+    assert!(f.home.load_account().unwrap().is_none());
+    // account.json を消したあとでも、案内の識別子でこのアカウントの鍵だけを消せる
+    let hint = format!("`serk agent forget {}`", account.tag);
+    assert!(problems.iter().any(|p| p.contains(&hint)), "{problems:?}");
+    fake.flag("down", false);
+    fake.clear_log();
+    let mut link = crate::agent::Link::new(fake.script.clone(), None, Default::default());
+    let got = session::forget_tag_keys(&mut link, &account.tag).unwrap();
+    assert_eq!(got.forgotten, 2);
+    assert_eq!(fake.log(), vec![format!("forget_keys {}:", account.tag)]);
+    // 識別子でないものは断る（ほかのアカウントの鍵までまとめて消させない）
+    for bad in ["", "zz", "a:b"] {
+        assert!(session::agent_forget(&ctx, bad).is_err(), "{bad}");
+    }
+}
+
 /// P2：Secret Key は登録の前に制御端末だけに出し、表示できなかったり控えを確かめられなかったり
 /// したら登録しない。
 #[test]

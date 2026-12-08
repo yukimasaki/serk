@@ -1,19 +1,27 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { ApiClient } from "./api/client";
+import { resetSettingsForTest } from "./lib/settings";
 import { FakeServer } from "./test/fakeServer";
+import { VaultSession } from "./vault/session";
+import { emptyPayload } from "./vault/types";
 
 let server: FakeServer;
-const writeText = vi.fn(async () => undefined);
+const writeText = vi.fn<(text: string) => Promise<void>>(async () => undefined);
 
 beforeEach(() => {
   server = new FakeServer();
   server.install();
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
   writeText.mockClear();
+  localStorage.clear();
+  resetSettingsForTest();
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -337,5 +345,194 @@ describe("App", () => {
       release();
     });
     await screen.findByRole("heading", { name: "A2" });
+  });
+  it("操作が無いまま設定の時間（既定 15 分）がたつと自動でロックし、操作があれば延びる", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "s1");
+
+    act(() => vi.advanceTimersByTime(14 * 60_000));
+    fireEvent.keyDown(document.body, { key: "a" });
+    act(() => vi.advanceTimersByTime(14 * 60_000));
+    expect(screen.queryByRole("heading", { name: "ロック中" })).not.toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(60_000 + 1_000));
+    expect(screen.getByRole("heading", { name: "ロック中" })).toBeInTheDocument();
+    expect(screen.queryByText("A")).not.toBeInTheDocument();
+  });
+
+  it("自動ロックの時間を設定で変えられ、タブが隠れていたあいだも数える", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    fireEvent.change(screen.getByLabelText("自動ロック"), { target: { value: "1" } });
+    expect(JSON.parse(localStorage.getItem("serk.settings")!)).toMatchObject({ autoLockMinutes: 1 });
+
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    // 隠れたタブではタイマーが止められるので、時計だけを進める。
+    vi.setSystemTime(Date.now() + 61_000);
+    expect(screen.queryByRole("heading", { name: "ロック中" })).not.toBeInTheDocument();
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(screen.getByRole("heading", { name: "ロック中" })).toBeInTheDocument();
+  });
+
+  it("コピーした値を設定の時間のあとにクリップボードから消し、ロックしたらその場で消す", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "secret-a");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "passwordをコピー" }));
+    });
+    expect(writeText).toHaveBeenLastCalledWith("secret-a");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29_000);
+    });
+    expect(writeText).toHaveBeenLastCalledWith("secret-a");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(writeText).toHaveBeenLastCalledWith("");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "passwordをコピー" }));
+    });
+    expect(writeText).toHaveBeenLastCalledWith("secret-a");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "ロック" }));
+    });
+    expect(writeText).toHaveBeenLastCalledWith("");
+  });
+
+  it("Vault の名前を変え、確認のうえで中のアイテムごと削除できる", async () => {
+    await registerAndLogin();
+    await createVault("開発");
+    await createItem("A", "s1");
+    await createItem("B", "s2");
+    await createVault("残す");
+
+    fireEvent.click(screen.getByRole("button", { name: "開発" }));
+    fireEvent.click(await screen.findByRole("button", { name: "名前を変更" }));
+    type("Vault 名", "本番");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(await screen.findByRole("button", { name: "本番" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("status")).toHaveTextContent("Vault の名前を変更しました。");
+
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
+    fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
+    await vi.waitFor(() =>
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("アイテム 2 件と履歴も削除され")),
+    );
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Vault を削除" })).toBeEnabled());
+    expect(server.requests.some((r) => r.method === "DELETE")).toBe(false);
+
+    confirm.mockReturnValueOnce(true);
+    fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
+    await screen.findByText("Vault を削除しました。", { exact: false });
+    expect(screen.queryByRole("button", { name: "本番" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "残す" })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByText("A")).not.toBeInTheDocument();
+    expect(server.vaults.size).toBe(1);
+  });
+
+  it("Vault の削除が 409 になったら、同期し直して知らせ、Vault は残す", async () => {
+    const secretKey = await registerAndLogin();
+    await createVault("v");
+    const vaultId = [...server.vaults.keys()][0]!;
+    const other = await VaultSession.login(new ApiClient(), "user@example.com", "correct horse battery", secretKey);
+    await other.createItem(vaultId, { ...emptyPayload(), title: "ほかの端末で足した" });
+
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、最新の内容を読み込みました。");
+    expect(screen.getByRole("button", { name: /ほかの端末で足した/ })).toBeInTheDocument();
+    expect(server.vaults.has(vaultId)).toBe(true);
+  });
+  it("選んでいた Vault がほかの端末で削除されたら、残っている Vault を表示する", async () => {
+    await registerAndLogin();
+    await createVault("A");
+    await createVault("B");
+    // 後から作った Vault が B。
+    const b = [...server.vaults.values()].sort((x, y) => y.generation - x.generation)[0]!;
+    expect(screen.getByRole("button", { name: "B" })).toHaveAttribute("aria-current", "page");
+    server.removeVault(b.id);
+
+    fireEvent.click(screen.getByRole("button", { name: "同期" }));
+    expect(await screen.findByRole("button", { name: "A" })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("button", { name: "B" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "A" })).toBeInTheDocument();
+  });
+  it("名前の変更が 409 になったら、再送させずにフォームを閉じ、最新の名前を出す", async () => {
+    const secretKey = await registerAndLogin();
+    await createVault("開発");
+    const vaultId = [...server.vaults.keys()][0]!;
+    const other = await VaultSession.login(new ApiClient(), "user@example.com", "correct horse battery", secretKey);
+    await other.renameVault(vaultId, "ほかの端末の名前");
+
+    fireEvent.click(screen.getByRole("button", { name: "名前を変更" }));
+    type("Vault 名", "本番");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、最新の内容を読み込みました。");
+    expect(screen.queryByLabelText("Vault 名")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "ほかの端末の名前" })).toBeInTheDocument();
+    expect(server.requests.filter((r) => r.method === "PATCH")).toHaveLength(2);
+  });
+
+  it("クリップボードを時間で消せないブラウザでは知らせ、［クリップボードを消去］で消せる", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "secret-a");
+    // 利用者の操作の外での書き込みを断るブラウザのかわり（空文字の書き込みは、ボタンを押すまで断る）。
+    let allowClear = false;
+    writeText.mockImplementation(async (text: string) => {
+      if (text === "" && !allowClear) throw new DOMException("not allowed", "NotAllowedError");
+    });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "passwordをコピー" }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("クリップボードを自動で消去できませんでした");
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    expect(screen.getByText("このブラウザでは自動で消去できません")).toBeInTheDocument();
+
+    allowClear = true;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "クリップボードを消去" }));
+    });
+    expect(writeText).toHaveBeenLastCalledWith("");
+    expect(screen.queryByRole("button", { name: "クリップボードを消去" })).not.toBeInTheDocument();
+    writeText.mockImplementation(async () => undefined);
+  });
+  it("削除の確認には、同期が追いついたあとの名前を出す", async () => {
+    const secretKey = await registerAndLogin();
+    await createVault("古い名前");
+    const vaultId = [...server.vaults.keys()][0]!;
+    const other = await VaultSession.login(new ApiClient(), "user@example.com", "correct horse battery", secretKey);
+    await other.createItem(vaultId, { ...emptyPayload(), title: "足したアイテム" });
+    // この端末の名前の変更は通るが、その後の同期が失敗する。そのあいだにほかの端末が名前を変える。
+    server.failNext((m, p) => m === "GET" && p.endsWith("/sync"), "network");
+    fireEvent.click(screen.getByRole("button", { name: "名前を変更" }));
+    type("Vault 名", "この端末の名前");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("heading", { name: "この端末の名前" });
+    await other.sync();
+    await other.renameVault(vaultId, "ほかの端末の名前");
+
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
+    expect(confirm).toHaveBeenCalledWith(
+      "Vault「ほかの端末の名前」を削除しますか？アイテム 1 件と履歴も削除され、元に戻せません。",
+    );
   });
 });

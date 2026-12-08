@@ -13,7 +13,7 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | モジュール | 中身 | OS |
 |---|---|---|
 | `protocol` | 版付き NDJSON のリクエストとレスポンス、値の検査 | 共通 |
-| `framing` | 1 行 64 KiB の上限つきの読み取り、消費済みの領域をゼロ化する読み取りバッファ | 共通 |
+| `framing` | 1 行の上限つきの読み取り（伸ばすときに古い領域をゼロ化する）、消費済みの領域をゼロ化する読み取りバッファ | 共通 |
 | `policy` | Vault 単位の段階承認ポリシー（`policy.json`）と、安全側のポリシー | 共通 |
 | `engine` | 解錠状態、自動ロックとゼロ化、グラント、Vault 鍵での暗号化・復号、承認ダイアログの文面 | 共通 |
 | `sealed` | アンロック鍵、それで封印した鍵のファイル、ポリシーの MAC | 共通 |
@@ -24,7 +24,8 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 ## プロトコル（v1）
 
 1 行 1 つの JSON（NDJSON）。リクエストには必ず `"v":1` を入れ、`"id"`（任意の整数）は応答に写す。
-1 行の上限は 64 KiB で、超えた行は改行まで読み捨てて `bad_request` を 1 回だけ返す。
+1 行の上限は 1.5 MiB + 16 KiB（下の「大きさの上限」）で、超えた行は改行まで読み捨てて `bad_request`
+（`line too long`）を 1 回だけ返す。
 
 | `cmd` | 引数 | ダイアログ |
 |---|---|---|
@@ -36,7 +37,8 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | `authorize` | `vault_id`、`item_id`?、`operation`（`read`／`write`）、共通の引数 | 高機密 Vault のときだけ出る |
 | `store_key` | `key_id`、`vault_id`、`material`（Vault 鍵、base64 で 32 バイト）、`persist`?、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
 | `decrypt` | `key_id`、`item_id`、`record_kind`?（`item`／`history`）、`revision`（`history` のときだけ必須。履歴の版番号）、`envelope`（`v1:xchacha20poly1305:…`）、共通の引数 | 高機密 Vault のときだけ出る（読み取りとして） |
-| `encrypt` | `key_id`、`item_id`、`record_kind`?、`revision`（`history` のときだけ必須）、`plaintext`（base64、32 KiB まで）、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
+| `encrypt` | `key_id`、`item_id`、`record_kind`?、`revision`（`history` のときだけ必須）、`plaintext`（base64、平文で 1,179,591 バイトまで）、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
+| `forget_keys` | `key_ids`（`key_id` の配列、1〜1024 件）か `key_prefix`（`:` で終わる 2 文字以上）のどちらか一方、共通の引数 | 解錠中に高機密 Vault の鍵を含むときだけ出る（書き込みとして）。ロック中は出ない |
 | `shutdown` | なし | 出ない |
 
 共通の引数は `declared_caller`?（`pid`?、`command`?）、`intent`?、`grant_secs`?。
@@ -53,8 +55,59 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 - 承認ダイアログと選択画面の親は、エージェント自身の非表示ウィンドウにする（前面にある無関係のアプリを親にしない）
 - 秘密のフィールド（`material`・`plaintext`）は、エスケープ（`\`）を含まない JSON の文字列で送る。エスケープを含む表記は `bad_request`（展開すると、ゼロ化できない内部バッファに値が書かれるため。base64 はエスケープを要しない）
 - `item_id` は承認画面に省略せずに出す。見えない文字（制御文字、半角スペース以外の空白類、双方向・幅の無い書式文字）と前後の空白を含む `item_id` は `bad_request`
+- `ping` の結果には、受け付ける平文と 1 行の上限（`max_plaintext_bytes`・`max_line_bytes`）が入る（古いエージェントには無い）
 - `unlock` は、要求を受けた時点より後に `lock` が来たら、順番待ちのあいだでもダイアログの最中でも取りやめる
 - ブリッジとエージェントの `--pipe` は、ローカルの Named Pipe の名前（`\\.\pipe\<英数字と - _ .>`）だけを受け付ける。ブリッジは開いたハンドルが Named Pipe のクライアント側であることも確かめ、違えば何も書かずに閉じる
+
+## 預けた鍵の削除（`forget_keys`）
+
+CLI の `serk logout` と `serk purge` は、ログアウトの印を保存してエージェントをロックしてから、アカウントの識別子で
+始まる鍵（`key_prefix` に `<識別子>:`）を消させる（ロック中なので承認は求めない）。`purge` で消せなかったときは、
+`account.json` を消したあとでも `serk agent forget <識別子>` で、そのアカウントの鍵だけを消せる。
+
+```text
+→ {"v":1,"id":1,"cmd":"forget_keys","key_prefix":"0a1b2c3d4e5f:","declared_caller":{...}}
+← {"v":1,"id":1,"ok":true,"result":{"forgotten":3,"forgotten_from_disk":3,"was_locked":true,"via":"locked"}}
+```
+
+- **解錠中**：メモリの鍵と、`keys.json` の封印（復元できなかったものも含む）を消す。消すのは、承認画面を作った時点で
+  対象だった鍵だけ（承認のあいだに同じ前置きの鍵が預けられても、それは消さない）。消す鍵に高機密 Vault の鍵が
+  含まれ、その Vault の書き込みの時間付き許可が無いときは、承認ダイアログを 1 回出す（文面に高機密 Vault・消す鍵の数・
+  申告・接続元が出る。時間付き許可は提示しない）。`via` は `session`（承認なし）か `prompt`。拒否されたら `denied` で、何も消さない
+- **ロック中**：`keys.json` から対象のエントリを消すだけで、承認は求めない（`via` は `locked`）。メモリには鍵が無く、
+  ポリシーの MAC も確かめられない。消すことは鍵を明かさず、同じ Windows ユーザーなら `keys.json` を直接消せるので、
+  削除の承認は守りの境界ではなく、解錠中に高機密 Vault の鍵を誤って失わないための確認として置いている
+- ファイルを書けなかったら `internal` で、メモリの鍵も消さない。承認のあいだにロックされたら、ファイルからだけ消す
+- ロック中の削除と解錠は互いを待つ（解錠が `keys.json` を読んでからメモリに載せ終えるまで）。消した鍵が、並んで進んだ解錠で
+  戻ることはない
+- 対象が無ければ `forgotten` が 0 で成功する。`key_prefix` は `:` で終わらなければ断る（1 文字の前置きでほかのアカウントの
+  鍵までまとめて消させないため）
+
+## 大きさの上限
+
+| 値 | 上限 | 理由 |
+|---|---|---|
+| エンベロープ（`decrypt` の要求・`encrypt` の応答） | 1,572,864 バイト（1.5 MiB） | サーバがアイテムの暗号文に受け付ける上限（`serk-server` の `MAX_ITEM_ENVELOPE_LEN`）と同じ |
+| 平文（`encrypt` の要求・`decrypt` の応答） | 1,179,591 バイト | 暗号化したエンベロープ（`v1:xchacha20poly1305:` + nonce + 暗号文とタグの base64）が 1.5 MiB に収まる最大 |
+| 1 行 | 1,589,248 バイト（1.5 MiB + 16 KiB） | 最大のエンベロープと、エンベロープ以外の部分（ID と申告を `\uXXXX` で書いて 6 倍に膨らませても 9 KiB 未満）が収まる |
+
+上限を上げても、メモリとゼロ化の扱いは変えていない。
+
+- 読み取りの行のバッファは、上限ぶんを先に確保せず、16 KiB から倍々に伸ばす。伸ばすときは新しい領域に写してから古い領域を
+  容量の全体までゼロ化して捨てる（`framing::extend_zeroizing`）。`Vec` に任せて伸ばすと、平文を含む古い領域がゼロ化されずに解放される
+- 応答の 1 行は、先に長さを数えてから、改行まで含めた大きさを一度で確保して書く（上限ぶんを毎回確保しない）
+- ブリッジは、行に改行を足さずに別に書く（足すと確保し直しが起きる）
+- Named Pipe の送受信バッファは 64 KiB のまま（バイト単位のパイプなので、長い行も分けて流れる）
+- Linux の CLI の標準入力の上限（1 MiB）より、エージェントの平文の上限のほうが大きい
+
+## 古い CLI・ブリッジとの組み合わせ
+
+プロトコルの版（`"v":1`）は変えていない。コマンドとフィールドを足し、上限を上げただけなので、古い CLI の要求はそのまま通る。
+
+| CLI とブリッジ | エージェント | ふるまい |
+|---|---|---|
+| 古い | 新しい | これまでどおり動く（`forget_keys` は送らない）。32 KiB を超える平文のアイテムを復号すると、応答が古いブリッジの 1 行の上限（64 KiB）を超え、ブリッジが `internal` を 1 行返して終わる。今も Linux の CLI・WebUI で作った大きなアイテムでは同じ |
+| 新しい | 古い | `forget_keys` は `bad_request`（`unknown command`）で断られ、CLI は「エージェントが古い」と知らせる（`logout` はログアウトの印で解錠を止める）。32 KiB を超える平文の `encrypt` は `bad_request`（1 行の上限か平文の上限）になり、CLI は「エージェントかブリッジが古い」と知らせる |
 
 ## ポリシー（`%LOCALAPPDATA%\serk\agent\policy.json`）
 
@@ -124,6 +177,10 @@ send '{"v":1,"id":8,"cmd":"encrypt","key_id":"prod-key","item_id":"db","plaintex
      '{"v":1,"id":10,"cmd":"encrypt","key_id":"prod-key","item_id":"db","plaintext":"aGk="}'
 # 5. ロックしてから解錠し直すと、persist した鍵が戻る
 send '{"v":1,"cmd":"lock"}' '{"v":1,"cmd":"unlock"}' '{"v":1,"cmd":"status"}'
+# 6. 鍵を消す。prod-key は 5 で戻らない（persist していない）ので、先に預け直す（承認ダイアログが出る）。
+#    消すときは prod-key を含むので承認ダイアログが出る。消したあとの status の key_count は 0
+send "{\"v\":1,\"id\":13,\"cmd\":\"store_key\",\"key_id\":\"prod-key\",\"vault_id\":\"prod\",\"material\":\"$K\"}"
+send '{"v":1,"id":11,"cmd":"forget_keys","key_ids":["dev-key","prod-key"],"intent":"logout"}' '{"v":1,"id":12,"cmd":"status"}'
 # 後片付け
 send '{"v":1,"cmd":"shutdown"}'
 rm -rf "$D"
@@ -138,6 +195,7 @@ rm -rf "$D"
   - ［いいえ］（時間付き）を選ぶと、id 9 の `grants` に `prod` の `write` が載り、id 10 はダイアログなしで通り、応答の `via` が `grant` になる
   - ［キャンセル］かダイアログの取り消しで `denied`
 - 5 の `unlock` で `restored_keys` が 1（persist したのは dev-key だけ）
+- 6 の id 13 と id 11 でダイアログが出る（id 11 の文面に「預けた鍵の削除」と本番（prod）が出る）。承認すると `forgotten` が 2、取り消すと `denied` で何も消えない
 
 `key_credential` で作った鍵 `serk-win-agent-unlock-v1` は、Windows の「設定」の Windows Hello からは消せない。
 消すときは PoC の `key_delete` と同じく `KeyCredentialManager::DeleteAsync` を呼ぶ（いまはコマンドを用意していない）。

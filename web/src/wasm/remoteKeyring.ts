@@ -1,0 +1,194 @@
+/**
+ * 鍵束（`Keyring`）を Web Worker の中に置き、画面のスレッドからは呼び出しを送るだけにする。
+ *
+ * 鍵は Worker の WASM メモリの中にだけあり、JavaScript には出てこない。画面のスレッドに届くのは、
+ * 暗号文、復号した平文、Auth Key（サーバへ送る値）だけ。Argon2id の鍵導出も Worker で回るので、
+ * ログインとロック解除のあいだ画面が止まらない。
+ *
+ * Worker を作れない環境（テストの jsdom など）では、同じ処理（`KeyringHost`）を画面のスレッドで動かす。
+ * そのときも、やりとりは構造化複製で行い、Worker と同じ形にする。
+ */
+import { WasmLoadError } from "./index";
+import {
+  KeyringHost,
+  transferables,
+  type ItemCiphertext,
+  type KeyringRequest,
+  type KeyringResponse,
+  type RevisionCiphertext,
+} from "./keyringHost";
+
+type Transport = {
+  post: (req: KeyringRequest, transfer: Transferable[]) => void;
+  onResponse: (handler: (res: KeyringResponse) => void) => void;
+  /** Worker が落ちたときに呼ぶ関数を登録する。 */
+  onFailure: (handler: (err: Error) => void) => void;
+};
+
+/** 同じスレッドで `KeyringHost` を動かす。 */
+export function inProcessTransport(host = new KeyringHost()): Transport {
+  let handler: (res: KeyringResponse) => void = () => undefined;
+  return {
+    post: (req, transfer) => {
+      const copy = structuredClone(req, { transfer });
+      void host.handle(copy).then((res) => {
+        handler(structuredClone(res, { transfer: res.ok ? transferables(res.value) : [] }));
+      });
+    },
+    onResponse: (h) => {
+      handler = h;
+    },
+    onFailure: () => undefined,
+  };
+}
+
+function workerTransport(): Transport | null {
+  if (typeof Worker === "undefined") return null;
+  let worker: Worker;
+  try {
+    worker = new Worker(new URL("./keyring.worker.ts", import.meta.url), { type: "module" });
+  } catch {
+    return null;
+  }
+  return {
+    post: (req, transfer) => worker.postMessage(req, transfer),
+    onResponse: (h) => {
+      worker.onmessage = (e: MessageEvent<KeyringResponse>) => h(e.data);
+    },
+    onFailure: (h) => {
+      worker.onerror = () => h(new WasmLoadError());
+    },
+  };
+}
+
+export class KeyringClient {
+  /** Worker が落ちた。このあとの呼び出しはすぐに失敗させ、`keyringClient()` は作り直す。 */
+  broken = false;
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private readonly transport: Transport;
+
+  constructor(transport: Transport) {
+    this.transport = transport;
+    transport.onResponse((res) => {
+      const p = this.pending.get(res.id);
+      if (!p) return;
+      this.pending.delete(res.id);
+      if (res.ok) p.resolve(res.value);
+      else p.reject(res.name === "WasmLoadError" ? new WasmLoadError() : new Error(res.message));
+    });
+    transport.onFailure((err) => {
+      this.broken = true;
+      for (const p of this.pending.values()) p.reject(err);
+      this.pending.clear();
+    });
+  }
+
+  call<T>(op: string, handle: number | undefined, args: unknown[], transfer: Transferable[] = []): Promise<T> {
+    if (this.broken) return Promise.reject(new WasmLoadError());
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      this.transport.post({ id, op, handle, args }, transfer);
+    });
+  }
+
+  /**
+   * マスターパスワードと Secret Key から鍵束を作る。`password` と `secretKey` のバッファは Worker へ
+   * 移すので、呼び出し側からは読めなくなる（Worker が使い終わったらゼロで埋める）。
+   */
+  async derive(
+    password: Uint8Array,
+    secretKey: Uint8Array,
+    kdf: { memory_kib: number; iterations: number; parallelism: number },
+    salt: Uint8Array,
+  ): Promise<RemoteKeyring> {
+    const handle = await this.call<number>(
+      "derive",
+      undefined,
+      [password, secretKey, kdf.memory_kib, kdf.iterations, kdf.parallelism, salt],
+      [password.buffer, secretKey.buffer],
+    );
+    return new RemoteKeyring(this, handle);
+  }
+}
+
+/** Worker の中の鍵束を指す。操作はすべて Worker で順に処理される。 */
+export class RemoteKeyring {
+  private readonly client: KeyringClient;
+  private readonly handle: number;
+  private freed = false;
+
+  constructor(client: KeyringClient, handle: number) {
+    this.client = client;
+    this.handle = handle;
+  }
+
+  private call<T>(op: string, args: unknown[] = [], transfer: Transferable[] = []): Promise<T> {
+    if (this.freed) return Promise.reject(new Error("鍵束は破棄済みです"));
+    return this.client.call<T>(op, this.handle, args, transfer);
+  }
+
+  /** 鍵をゼロ化して捨てる。返事は待たない（このあとの操作は Worker で失敗する）。 */
+  free(): void {
+    if (this.freed) return;
+    this.freed = true;
+    void this.client.call("free", this.handle, []).catch(() => undefined);
+  }
+
+  /** Auth Key を一度だけ取り出す。 */
+  takeAuthKey(): Promise<Uint8Array> {
+    return this.call("take_auth_key");
+  }
+
+  /** ラップ済みの Vault Key を取り出し直す（前の鍵は捨てる）。開けなければ `false`。 */
+  openVault(vaultId: string, wrappedKey: string): Promise<boolean> {
+    return this.call("open_vault", [vaultId, wrappedKey]);
+  }
+
+  forgetVault(vaultId: string): Promise<void> {
+    return this.call("forget_vault", [vaultId]);
+  }
+
+  createVaultKey(vaultId: string): Promise<string> {
+    return this.call("create_vault_key", [vaultId]);
+  }
+
+  /** `json` のバッファは Worker へ移す。 */
+  encryptVaultMetadata(vaultId: string, json: Uint8Array): Promise<string> {
+    return this.call("encrypt_vault_metadata", [vaultId, json], [json.buffer]);
+  }
+
+  decryptVaultMetadata(vaultId: string, envelope: string): Promise<Uint8Array> {
+    return this.call("decrypt_vault_metadata", [vaultId, envelope]);
+  }
+
+  /** `json` のバッファは Worker へ移す。 */
+  encryptItem(vaultId: string, itemId: string, json: Uint8Array): Promise<string> {
+    return this.call("encrypt_item", [vaultId, itemId, json], [json.buffer]);
+  }
+
+  /** `json` のバッファは Worker へ移す。 */
+  encryptItemRevision(vaultId: string, itemId: string, revision: number, json: Uint8Array): Promise<string> {
+    return this.call("encrypt_item_revision", [vaultId, itemId, revision, json], [json.buffer]);
+  }
+
+  /** まとめて復号する。復号できないものは `null`。 */
+  decryptItems(list: ItemCiphertext[]): Promise<(Uint8Array | null)[]> {
+    if (list.length === 0) return Promise.resolve([]);
+    return this.call("decrypt_items", [list]);
+  }
+
+  decryptItemRevisions(vaultId: string, itemId: string, list: RevisionCiphertext[]): Promise<(Uint8Array | null)[]> {
+    if (list.length === 0) return Promise.resolve([]);
+    return this.call("decrypt_item_revisions", [vaultId, itemId, list]);
+  }
+}
+
+let shared: KeyringClient | null = null;
+
+/** 画面全体で 1 つの Worker を使う。 */
+export function keyringClient(): KeyringClient {
+  if (!shared || shared.broken) shared = new KeyringClient(workerTransport() ?? inProcessTransport());
+  return shared;
+}

@@ -178,9 +178,9 @@ fn serve(
     let mut writer = pipe.try_clone()?;
     // 読み進めた領域と破棄時にゼロ化する読み取りバッファ（BufReader は読んだ鍵を残す）
     let mut reader = ZeroizingReader::new(pipe);
-    // 再確保で鍵を含み得る古いバッファが残らないよう上限ぶんを先に確保し、
-    // 途中の読み書きのエラーで抜けたときも破棄時にゼロ化する
-    let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE_BYTES));
+    // 行のバッファは、伸ばすときに古い領域をゼロ化する（`read_bounded_line`）。
+    // 途中の読み書きのエラーで抜けたときも、破棄時にゼロ化する
+    let mut line = Zeroizing::new(Vec::new());
     let conn = ConnectionInfo {
         pipe_client_pid: client_pid,
     };
