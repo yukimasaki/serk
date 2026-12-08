@@ -136,6 +136,8 @@ pub struct DeletedDto {
     pub vault_id: String,
     #[serde(default)]
     pub item_id: Option<String>,
+    /// 削除したときの同期の変更番号。
+    pub change_seq: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -561,25 +563,35 @@ impl<'a> Authed<'a> {
         item_id: &str,
         version: i64,
         purge: bool,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<Option<ItemDto>> {
         let q = if purge { "?purge=true" } else { "" };
-        self.send(
+        let (_, res, _) = self.send(
             Method::Delete,
             &format!("/vaults/{vault_id}/items/{item_id}{q}"),
             Some(version),
             None,
         )?;
-        Ok(())
+        // 完全削除は 204（本文なし）、ゴミ箱へ移したときはアイテムを返す。
+        if purge {
+            Ok(None)
+        } else {
+            Self::json(&res, "item").map(Some)
+        }
     }
 
-    pub fn restore_item(&mut self, vault_id: &str, item_id: &str, version: i64) -> ApiResult<()> {
-        self.send(
+    pub fn restore_item(
+        &mut self,
+        vault_id: &str,
+        item_id: &str,
+        version: i64,
+    ) -> ApiResult<ItemDto> {
+        let (_, res, _) = self.send(
             Method::Post,
             &format!("/vaults/{vault_id}/items/{item_id}/restore"),
             Some(version),
             None,
         )?;
-        Ok(())
+        Self::json(&res, "item")
     }
 
     pub fn revisions(&mut self, vault_id: &str, item_id: &str) -> ApiResult<Vec<RevisionDto>> {

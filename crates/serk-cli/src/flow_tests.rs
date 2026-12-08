@@ -538,5 +538,124 @@ fn full_resync_after_410_still_refuses_rolled_back_items() {
     // キャッシュは前の同期の状態（版番号 2）のまま。
     let cache = f.home.load_cache().unwrap();
     assert_eq!(cache.item(&vid, &iid).unwrap().revision, 2);
-    assert_eq!(cache.known_revision(&vid, &iid), Some(2));
+    assert_eq!(
+        f.home
+            .load_known()
+            .unwrap()
+            .get(&vid, &iid)
+            .unwrap()
+            .revision,
+        2
+    );
+}
+
+/// #14（2 回目のレビュー P1）：更新の応答で確認済みの版番号を進め、同期とは別に保存する。
+/// 更新のあとの同期に失敗しても、そのあとサーバが更新前に戻れば断る。
+#[test]
+fn update_response_raises_the_known_revision_without_sync() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "db");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    session::sync_now(&f.home, &f.account).unwrap();
+    let before = f.home.load_cache().unwrap();
+    let v1 = before.item(&vid, &iid).unwrap().clone();
+    let opts = EditOptions {
+        title: Some("db2".into()),
+        ..no_edit()
+    };
+    items::item_edit(&ctx, Some(&vid), &iid, &opts).unwrap();
+    assert_eq!(
+        f.home
+            .load_known()
+            .unwrap()
+            .get(&vid, &iid)
+            .unwrap()
+            .revision,
+        2
+    );
+
+    // 更新のあとの同期が届かなかったことにする（キャッシュは更新前のまま）。
+    f.home.save_cache(&before).unwrap();
+    // サーバが更新前（版番号 1）に戻る。
+    f.server.exec(
+        "UPDATE items SET encrypted_payload = ?, revision = 1, \
+         version = (SELECT sync_seq + 1 FROM users) WHERE id = ?",
+        &[&v1.encrypted_payload, &iid],
+    );
+    f.server
+        .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+    let err = session::sync_now(&f.home, &f.account).unwrap_err();
+    assert!(format!("{err:#}").contains("巻き戻し"), "{err:#}");
+}
+
+/// #14（2 回目のレビュー P1）：ゴミ箱への移動の応答の版番号も、確かめた版番号と照らし合わせる。
+#[test]
+fn trash_response_with_another_revision_is_refused() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "db");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    // 同期のあとで、サーバの版番号だけを書き換える（同期の変更番号は進めない）。
+    session::sync_now(&f.home, &f.account).unwrap();
+    f.server
+        .exec("UPDATE items SET revision = 0 WHERE id = ?", &[&iid]);
+    let err = items::item_delete(&ctx, Some(&vid), &iid, false).unwrap_err();
+    assert!(format!("{err:#}").contains("巻き戻し"), "{err:#}");
+}
+
+/// #14（2 回目のレビュー P2）：表示する版は中身の版番号で、履歴と `--revision` の番号と同じ。
+#[test]
+fn shown_revisions_match_history_and_restore() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "db");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    for t in ["db2", "db3"] {
+        let opts = EditOptions {
+            title: Some(t.into()),
+            ..no_edit()
+        };
+        items::item_edit(&ctx, Some(&vid), &iid, &opts).unwrap();
+    }
+    let state = f.server_state();
+    let item = state.item(&vid, &iid).unwrap();
+    // 同期の変更番号（version）と中身の版番号（revision）は違う値になっている。
+    assert_eq!(item.revision, 3);
+    assert_ne!(item.version, item.revision);
+
+    let mut out = Vec::new();
+    let opts = items::GetOptions {
+        field: None,
+        reveal: false,
+        include_deleted: false,
+    };
+    items::item_get_to(&mut out, &ctx, Some(&vid), &iid, &opts).unwrap();
+    let shown = String::from_utf8(out).unwrap();
+    assert!(shown.contains("版:        3\n"), "{shown}");
+
+    let mut out = Vec::new();
+    items::item_history_to(&mut out, &ctx, Some(&vid), &iid).unwrap();
+    let history = String::from_utf8(out).unwrap();
+    let numbers: Vec<&str> = history
+        .lines()
+        .map(|l| l.split('\t').nth(1).unwrap())
+        .collect();
+    assert_eq!(numbers, ["版 3", "版 2", "版 1"], "{history}");
+
+    // 履歴に出た番号を、そのまま --revision に渡せる。
+    items::item_restore(&ctx, Some(&vid), &iid, Some(1)).unwrap();
+    assert_eq!(f.server_state().item(&vid, &iid).unwrap().revision, 4);
 }

@@ -96,7 +96,9 @@ pub fn with_api<T>(
 pub fn sync_now(home: &Home, account: &Account) -> anyhow::Result<(Cache, SyncOutcome)> {
     let _guard = home.lock_cache()?;
     let mut cache = home.load_cache()?;
-    let outcome = with_api(home, account, |api| sync(api, &mut cache))?;
+    let mut known = home.load_known()?;
+    let outcome = with_api(home, account, |api| sync(api, &mut cache, &mut known))?;
+    home.save_known(&known)?;
     home.save_cache(&cache)?;
     Ok((cache, outcome))
 }
@@ -389,16 +391,12 @@ fn finish_login(
         agent: agent.as_ref().map(|(cfg, _)| cfg.clone()),
         logged_out: false,
     };
-    // 前のキャッシュは使わない（同じアカウントでも取り直す）。ただし同じアカウントなら、
-    // 確認済みの版番号（巻き戻しを比べる基準）は引き継ぐ（ADR 0006 の 2.1）。
-    let same_account = matches!(ctx.home.load_account(), Ok(Some(old)) if old.tag == account.tag);
-    let fresh = match ctx.home.load_cache() {
-        Ok(old) if same_account => old.emptied(),
-        _ => Cache::default(),
-    };
     ctx.home.save_account(&account)?;
     ctx.home.save_session(&session)?;
-    ctx.home.save_cache(&fresh)?;
+    // 前のアカウントのキャッシュは使わない（同じアカウントでも取り直す）。確認済みの版番号
+    // （`known-revisions.json`、巻き戻しを比べる基準）は残す。別のアカウントでログインするには
+    // `serk purge` が要り、そのときに消える（ADR 0006 の 2.1）。
+    ctx.home.save_cache(&Cache::default())?;
     let (cache, outcome) = sync_now(&ctx.home, &account)?;
     let master = derived.master_key;
     verify_master(&master, &cache)?;
