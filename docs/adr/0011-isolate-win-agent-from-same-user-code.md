@@ -1,6 +1,6 @@
 # 0011. Windows 常駐エージェントを、同じユーザーの権限で動くコードから隔離する
 
-- 状態: 提案（下書き）
+- 状態: 決定
 - 日付: 2026-12-09
 - 関連: [ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[#12](https://github.com/yukimasaki/serk/issues/12)、[#7](https://github.com/yukimasaki/serk/issues/7)
 
@@ -94,9 +94,17 @@ Virtualization-based Security の enclave に Vault 鍵と復号を閉じ込め�
   - KeePassXC の Quick Unlock は Windows Hello で資格情報を守り、次からの解錠に使う（[KeePassXC のユーザーガイドの原文](https://github.com/keepassxreboot/keepassxc/blob/develop/docs/topics/DatabaseOperations.adoc)）
   - Bitwarden と KeePassXC が同じユーザーの攻撃コードをどう扱うかの公式の記述は、確かめていない
 
-## 決定（案）
+## 決定
 
-**A（仮想アカウントの Windows サービス＋利用者のセッションの承認ヘルパー）を推す。** G1〜G3 を OS が修正の対象にしている boundary（user boundary、process boundary、Windows Resource Access Control）だけで満たし、WSL2 からのつなぎ方を変えずに済む。管理者権限はインストールの 1 回だけで、Win32-OpenSSH の `ssh-agent` と同じ負担に収まる。B より権限が小さく、C よりパスワードの管理が要らない。
+**A（仮想アカウントの Windows サービス＋利用者のセッションの承認ヘルパー）を採る。** G1〜G3 を OS が修正の対象にしている boundary（user boundary、process boundary、Windows Resource Access Control）だけで満たし、WSL2 からのつなぎ方を変えずに済む。管理者権限はインストールの 1 回だけで、Win32-OpenSSH の `ssh-agent` と同じ負担に収まる。B より権限が小さく、C よりパスワードの管理が要らない。
+
+利用者に影響する点は、次のとおり決めた。
+
+- インストールに管理者権限を求める（インストールの 1 回だけ）
+- 管理者権限の無い端末のために、今の利用者のユーザーで動くエージェントを user モードとして残す（7）
+- 解錠は、新しいノンスへの Windows Hello の署名をサービスが確かめる形に変え、既存の利用者は `serk agent migrate` で移す（5、7）
+- 承認ダイアログの文面の偽装は、SECURITY.md の「守らないもの」に書く（6）
+- 配布の形（MSI か winget か、コード署名）は別の Issue で決める
 
 ### 1. 構成
 
@@ -137,7 +145,7 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 
 ### 6. 残る弱みと、利用者への説明
 
-- **承認ダイアログの文面の偽装**：承認ヘルパーは利用者のユーザーで動くので、同じユーザーのコードは、ヘルパーを差し替えて「開発の Vault の読み取り」と見せながら本番の Vault の要求に署名させられる。本人の操作は要るので、何も操作しないまま読まれることは無い。文面をサービス側から出す手段（`WTSSendMessage` など）で偽装を防げるかは、確かめていない。SECURITY.md の「守らないもの」に、この経路を書く
+- **承認ダイアログの文面の偽装**：承認ヘルパーは利用者のユーザーで動くので、同じユーザーのコードは、ヘルパーを差し替えて「開発の Vault の読み取り」と見せながら本番の Vault の要求に署名させられる。本人の操作は要るので、何も操作しないまま読まれることは無い。この経路は SECURITY.md の「守らないもの」に書く。文面をサービス側から出す手段（`WTSSendMessage` など）で偽装を防げるかは、8 の 1 の調査で確かめ、防げると分かれば SECURITY.md から外す
 - **WSL 側**：WSL の中の CLI は利用者のユーザーで動く。ログインと新しい Vault の鍵を預けるあいだ、Master Key と Secret Key が CLI のプロセスのメモリに入ることは ADR 0004 と変わらない
 - **管理者**：管理者はサービスのメモリもフォルダも読める。範囲の外とする
 
@@ -147,14 +155,14 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 - **データの引っ越し**：インストーラーのあと、利用者が `serk agent migrate` を流す。CLI は今のエージェントを解錠させ、ポリシーの本文と封印した鍵の一覧を読み、サービスに `enroll`・`set_policy`・`store_key`（`persist: true`）で預け直す。Vault 鍵はエージェントの外に出さない決まり（ADR 0004）を守るため、user モードのエージェントに「サービスへ直接預ける」コマンドを足し、鍵を CLI に渡さずにエージェントどうしで移す。移し終えたら、user モードのエージェントの `keys.json`・`unlock-key.dpapi`・`policy.mac` を消す
 - **ロールバック**：サービスをアンインストールすると、ブリッジは user モードに戻る。サービスのフォルダの鍵は戻さないので、利用者はログインし直して鍵を預け直す
 
-### 8. 実装の段取り（Issue の分け方の案）
+### 8. 実装の段取り（Issue の分け方）
 
-1. **調査**：仮想アカウントのサービスで `CryptProtectData` が使えること、サービスのプロセスを利用者が `PROCESS_VM_READ` で開けないこと、サービスのパイプの所有者がサービスの SID になること、`KeyCredential` の attestation を確かめる（Windows の実機）
+1. **調査**：仮想アカウントのサービスで `CryptProtectData` が使えること、サービスのプロセスを利用者が `PROCESS_VM_READ` で開けないこと、サービスのパイプの所有者がサービスの SID になること、`KeyCredential` の attestation、サービス側から承認の文面を出して偽装を防げるか（`WTSSendMessage` など）を確かめる（Windows の実機）
 2. **サービスの本体**：`serk-win-agent` にサービスとして動く入口（`service_main`）を足し、データのフォルダと SID ごとの状態の分け方を入れる。`Platform` トレイトの Windows Hello の呼び出しを、署名の検証に置き換える
 3. **承認ヘルパー**：`serk-approver.exe` と、承認の要求・署名の受け渡し（プロトコルの版を `"v":2` に上げる）
 4. **ブリッジ**：所有者の照合、ヘルパーの起動、user モードへの切り替え
 5. **ポリシーの変更**：`set_policy` と版番号
-6. **インストーラー**：サービスの登録（`sc.exe create serk-agent obj= "NT SERVICE\serk-agent"` に当たる処理）、`Program Files` への配置、`enroll`。配布の形（MSI か winget か）は別に決める
+6. **インストーラー**：サービスの登録（`sc.exe create serk-agent obj= "NT SERVICE\serk-agent"` に当たる処理）、`Program Files` への配置、`enroll`。配布の形（MSI か winget か、コード署名）は別の Issue で決める
 7. **移行**：`serk agent migrate` と、エージェントどうしの鍵の受け渡し
 8. **文書**：ADR 0004 の「守る範囲と既知の限界」と SECURITY.md の書き換え
 
