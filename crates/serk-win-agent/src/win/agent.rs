@@ -1,0 +1,210 @@
+//! `serk-win-agent.exe` の本体：Named Pipe で待ち受け、接続ごとのスレッドでリクエストを処理する。
+
+use std::fs::File;
+use std::io::{self, BufReader, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+
+use super::pipe::{accept, client_is_user};
+use super::platform::{POLICY_FILE, WinPlatform, default_data_dir};
+use super::sys::{SecurityDescriptor, TokenUserBuf, current_user, hresult_hex};
+use crate::pipe::{pipe_name_for_sid, pipe_sddl};
+use crate::policy::PolicyConfig;
+use crate::protocol::{
+    LineRead, MAX_LINE_BYTES, read_bounded_line, too_long_response, zero_and_clear,
+};
+use crate::service::{ConnectionInfo, Control, Service};
+
+const USAGE: &str = "使い方: serk-win-agent.exe [--pipe <name>] [--data-dir <dir>]";
+
+/// 新しいパイプのインスタンスを作れないことが、これだけ続いたら終了する。
+const MAX_ACCEPT_FAILURES: u32 = 50;
+
+pub fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("serk-win-agent: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct Args {
+    pipe: Option<String>,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        pipe: None,
+        data_dir: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--pipe" => args.pipe = Some(it.next().ok_or("--pipe には値が要ります")?),
+            "--data-dir" => {
+                args.data_dir = Some(PathBuf::from(
+                    it.next().ok_or("--data-dir には値が要ります")?,
+                ))
+            }
+            "-h" | "--help" => return Err(USAGE.into()),
+            _ => return Err(format!("不明な引数です\n{USAGE}")),
+        }
+    }
+    Ok(args)
+}
+
+/// WinRT をマルチスレッドアパートメントで初期化する（接続ごとのスレッドでも呼ぶ）。
+fn init_winrt() -> Result<(), String> {
+    // SAFETY: スレッドごとに 1 回呼ぶ。既に初期化済みならエラーを返すだけ
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+        .map_err(|e| format!("RoInitialize: {}", hresult_hex(&e)))
+}
+
+/// ポリシーを読む。ファイルが無ければ既定値。解釈できなければ起動しない（緩いポリシーで動かさない）。
+fn load_policy(data_dir: &std::path::Path) -> Result<PolicyConfig, String> {
+    let path = data_dir.join(POLICY_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => PolicyConfig::from_json(&bytes).map_err(|e| format!("{POLICY_FILE}: {e}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PolicyConfig::default()),
+        Err(e) => Err(format!("read {POLICY_FILE}: {e}")),
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    init_winrt()?;
+    let me = current_user()?;
+    let sid = me.sid_string()?;
+    let data_dir = match args.data_dir {
+        Some(d) => d,
+        None => default_data_dir()?,
+    };
+    let policy = load_policy(&data_dir)?;
+    let name = args.pipe.unwrap_or_else(|| pipe_name_for_sid(&sid));
+    let sddl = pipe_sddl(&sid).ok_or("SID の形が想定と違います")?;
+    let sd = SecurityDescriptor::from_sddl(&sddl)?;
+
+    eprintln!(
+        "serk-win-agent {}: pid={} pipe={name} unlock_method={} unlock_timeout={}s",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        policy.unlock_method.as_str(),
+        policy.unlock_timeout.as_secs(),
+    );
+    let platform = WinPlatform::new(data_dir, policy.unlock_method, sid);
+    let service = Arc::new(Service::new(policy, platform));
+    let me = Arc::new(me);
+
+    // 解錠の期限を過ぎたら、リクエストが来なくてもロックしてゼロ化する
+    {
+        let service = Arc::clone(&service);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                if service.tick() {
+                    eprintln!("serk-win-agent: 解錠の期限を過ぎたのでロックしました");
+                }
+            }
+        });
+    }
+
+    let mut first = true;
+    let mut failures = 0u32;
+    loop {
+        let (pipe, client_pid) = match accept(&name, &sd, first) {
+            Ok(c) => c,
+            Err(e) if first => {
+                return Err(format!(
+                    "{e}（同名のパイプが既にあります。別のエージェントが動いている可能性があります）"
+                ));
+            }
+            Err(e) => {
+                failures += 1;
+                eprintln!("serk-win-agent: {e}");
+                if failures >= MAX_ACCEPT_FAILURES {
+                    service.wipe();
+                    return Err("パイプのインスタンスを作れない状態が続いたので終了します".into());
+                }
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        first = false;
+        failures = 0;
+        let service = Arc::clone(&service);
+        let me = Arc::clone(&me);
+        thread::spawn(move || {
+            let _ = init_winrt();
+            if let Err(e) = serve(pipe, client_pid, &service, &me) {
+                eprintln!("serk-win-agent: 接続（pid {client_pid}）: {e}");
+            }
+        });
+    }
+}
+
+/// 1 本の接続を処理する。行ごとにリクエストを読み、応答を 1 行返す。
+fn serve(
+    pipe: File,
+    client_pid: u32,
+    service: &Service<WinPlatform>,
+    me: &TokenUserBuf,
+) -> io::Result<()> {
+    let mut writer = pipe.try_clone()?;
+    let mut reader = BufReader::new(pipe);
+    // 再確保で鍵を含み得る古いバッファが残らないよう、上限ぶんを先に確保する
+    let mut line = Vec::with_capacity(MAX_LINE_BYTES);
+    let conn = ConnectionInfo {
+        pipe_client_pid: client_pid,
+    };
+    let mut verified = false;
+    loop {
+        let kind = read_bounded_line(&mut reader, MAX_LINE_BYTES, &mut line)?;
+        if kind == LineRead::Eof {
+            return Ok(());
+        }
+        // パイプの相手のトークンのユーザーを確かめる（偽装は 1 度読んだあとでないとできない）
+        if !verified {
+            match client_is_user(reader.get_ref(), me) {
+                Ok(true) => verified = true,
+                Ok(false) => {
+                    eprintln!(
+                        "serk-win-agent: 別のユーザーからの接続（pid {client_pid}）を断りました"
+                    );
+                    zero_and_clear(&mut line);
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!(
+                        "serk-win-agent: 接続（pid {client_pid}）の相手を確かめられません: {e}"
+                    );
+                    zero_and_clear(&mut line);
+                    return Ok(());
+                }
+            }
+        }
+        let (resp, control) = if kind == LineRead::TooLong {
+            (too_long_response(), Control::Continue)
+        } else {
+            service.handle_line(&line, &conn)
+        };
+        zero_and_clear(&mut line);
+        let out = resp.to_line();
+        drop(resp);
+        writer.write_all(&out)?;
+        writer.flush()?;
+        drop(out);
+        if control == Control::Shutdown {
+            eprintln!("serk-win-agent: 終了の要求（pid {client_pid}）を受けたので終了します");
+            service.wipe();
+            std::process::exit(0);
+        }
+    }
+}
