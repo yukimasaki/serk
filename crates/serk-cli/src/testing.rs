@@ -101,7 +101,8 @@ use crate::state::{Account, AgentConfig, Home, KdfDto, Mode};
 /// テストの中で動かす `serk-server`（インメモリ DB、Argon2id は最小のコスト）。
 pub struct TestServer {
     pub url: String,
-    _rt: tokio::runtime::Runtime,
+    pool: sqlx::SqlitePool,
+    rt: tokio::runtime::Runtime,
 }
 
 impl TestServer {
@@ -111,12 +112,14 @@ impl TestServer {
             .enable_all()
             .build()
             .unwrap();
-        let url = rt.block_on(async {
+        let (url, pool) = rt.block_on(async {
             let pool = serk_server::db::connect_in_memory().await.unwrap();
-            let state =
-                serk_server::AppState::new(pool, serk_server::config::Settings::for_tests())
-                    .await
-                    .unwrap();
+            let state = serk_server::AppState::new(
+                pool.clone(),
+                serk_server::config::Settings::for_tests(),
+            )
+            .await
+            .unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             tokio::spawn(async move {
@@ -124,9 +127,20 @@ impl TestServer {
                     .await
                     .unwrap();
             });
-            format!("http://{addr}")
+            (format!("http://{addr}"), pool)
         });
-        Self { url, _rt: rt }
+        Self { url, pool, rt }
+    }
+
+    /// サーバの DB に SQL を直接流す（悪意のあるサーバを真似るテスト用）。
+    pub fn exec(&self, sql: &str, binds: &[&str]) {
+        self.rt.block_on(async {
+            let mut q = sqlx::query(sql);
+            for b in binds {
+                q = q.bind(*b);
+            }
+            q.execute(&self.pool).await.unwrap();
+        });
     }
 }
 
@@ -288,7 +302,7 @@ impl Fixture {
                 protected: false,
             }],
         });
-        let env = serk_core::encrypt_item(&vk, vault_id, &id, &payload).unwrap();
+        let env = serk_core::encrypt_item(&vk, vault_id, &id, 1, &payload).unwrap();
         crate::session::with_api(&self.home, &self.account, |api| {
             api.create_item(vault_id, &id, &env.to_string(), v.generation)
         })

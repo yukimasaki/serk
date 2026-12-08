@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
 import { KeyringClient, inProcessTransport } from "../wasm/remoteKeyring";
+import { storageKey } from "./knownRevisions";
 import { ConflictError, UserError, VaultSession, newSecretKey, registerAccount } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
 
@@ -11,6 +12,7 @@ const PASSWORD = "correct horse battery staple";
 let server: FakeServer;
 
 beforeEach(() => {
+  localStorage.clear();
   server = new FakeServer();
   server.install();
 });
@@ -99,19 +101,209 @@ describe("VaultSession", () => {
     const itemId = await session.createItem(vaultId, payload("v1"));
     const before = session.item(vaultId, itemId)!.server.version;
 
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(1);
+
     await session.updateItem(vaultId, itemId, payload("v2"));
     const put = server.requests.find((r) => r.method === "PUT")!;
     expect(put.headers["If-Match"]).toBe(`"${before}"`);
+    // 新しい中身は次の版番号（2）で暗号化して送る。
+    expect((put.body as { revision: number }).revision).toBe(2);
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(2);
+    expect(session.item(vaultId, itemId)!.payload?.title).toBe("v2");
 
     const revisions = await session.revisions(vaultId, itemId);
     expect(revisions).toHaveLength(1);
-    expect(revisions[0]!.revisionNumber).toBe(before);
+    // 履歴の番号は、更新前の版番号。
+    expect(revisions[0]!.revisionNumber).toBe(1);
     expect(revisions[0]!.payload?.title).toBe("v1");
 
     await session.updateItem(vaultId, itemId, revisions[0]!.payload!);
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("v1");
     const after = await session.revisions(vaultId, itemId);
     expect(after.map((r) => r.payload?.title)).toEqual(["v2", "v1"]);
+  });
+
+  it("サーバが古い版の暗号文を新しい版番号で返したら、復号できない扱いにする", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("v1", "old-secret"));
+    const key = `${vaultId}/${itemId}`;
+    const v1Envelope = server.items.get(key)!.encrypted_payload;
+    await session.updateItem(vaultId, itemId, payload("v2", "new-secret"));
+
+    // サーバが版番号 2 のまま、版番号 1 の暗号文を現行として返す。
+    server.items.get(key)!.encrypted_payload = v1Envelope;
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(2);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+
+    // 初めて同期する端末でも、AAD が合わないので読まない。
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    expect(other.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
+  it("手元で見た版番号より古い版を返されたら、復号できない扱いにする", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("v1", "old-secret"));
+    const key = `${vaultId}/${itemId}`;
+    const v1 = { ...server.items.get(key)! };
+    await session.updateItem(vaultId, itemId, payload("v2", "new-secret"));
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(2);
+
+    // サーバが版番号 1 の中身を、版番号 1 のまま（暗号文としては正しく）返す。
+    const stored = server.items.get(key)!;
+    stored.encrypted_payload = v1.encrypted_payload;
+    stored.revision = 1;
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(1);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
+  it("巻き戻しを一度拒否したあとも基準を下げず、次の同期と変更の API の応答でも拒否する", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("v1"));
+    const key = `${vaultId}/${itemId}`;
+    const v1 = { ...server.items.get(key)! };
+    await session.updateItem(vaultId, itemId, payload("v2"));
+
+    const stored = server.items.get(key)!;
+    stored.encrypted_payload = v1.encrypted_payload;
+    stored.revision = 1;
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+
+    // 同じ版番号 1 をもう一度返されても、確認済みの版番号 2 と比べて拒否する。
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(1);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+
+    // 変更の API（ゴミ箱へ移す）の応答に入った版番号 1 も拒否する（そのあとの同期は失敗させ、
+    // 応答だけを当てた状態を見る）。
+    server.failNext((_m, p) => p.endsWith("/sync"), "network");
+    await session.trashItem(vaultId, itemId);
+    expect(session.item(vaultId, itemId)!.server.deleted_at).not.toBeNull();
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
+  it("410 の全件再同期でも、確認済みの版番号より古い版を受け入れない", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("v1"));
+    const key = `${vaultId}/${itemId}`;
+    const v1 = { ...server.items.get(key)! };
+    await session.updateItem(vaultId, itemId, payload("v2"));
+
+    const fullSyncs = () => server.requests.filter((r) => r.path === "/api/v1/sync?since=0").length;
+    const before = fullSyncs();
+    // サーバの DB を版番号 1 のころのバックアップに戻したことにする（カーソルが先に行き 410 になる）。
+    server.seq = 0;
+    for (const v of server.vaults.values()) Object.assign(v, { generation: 0, sync_cursor: 0 });
+    const stored = server.items.get(key)!;
+    Object.assign(stored, { encrypted_payload: v1.encrypted_payload, revision: 1, version: 0 });
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    // 410 のあと、カーソル 0 から取り直した。
+    expect(fullSyncs()).toBe(before + 1);
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(1);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
+  /** 版番号 1・2 の 2 つの版を作り、版番号 1 のころのサーバのアイテムの写しを返す。 */
+  async function twoRevisions(session: VaultSession) {
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("v1", "old-secret"));
+    const key = `${vaultId}/${itemId}`;
+    const v1 = { ...server.items.get(key)! };
+    await session.updateItem(vaultId, itemId, payload("v2", "new-secret"));
+    return { vaultId, itemId, key, v1, stored: server.items.get(key)! };
+  }
+
+  it("巻き戻しとして拒否したアイテムは、Vault Key を開き直しても復号しない", async () => {
+    const { session } = await signUp();
+    const { vaultId, itemId, v1, stored } = await twoRevisions(session);
+    Object.assign(stored, { encrypted_payload: v1.encrypted_payload, revision: 1 });
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+
+    // Vault Key をいったん開けなくし、元に戻して開き直させる（アイテムは同期のページに入らない）。
+    const vault = server.vaults.get(vaultId)!;
+    const wrapped = vault.wrapped_key;
+    vault.wrapped_key = "v1:xchacha20poly1305:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA";
+    vault.sync_cursor = ++server.seq;
+    await session.sync();
+    vault.wrapped_key = wrapped;
+    vault.sync_cursor = ++server.seq;
+    await session.sync();
+    expect(session.getSnapshot().vaults[0]?.meta?.name).toBe("v");
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
+  it("復号できなかった版番号では基準を進めない", async () => {
+    const { session } = await signUp();
+    const { vaultId, itemId, stored } = await twoRevisions(session);
+    // 版番号 2 の暗号文を版番号 9 と申告する（AAD が合わず復号できない）。
+    stored.revision = 9;
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+
+    // 正しい応答に戻れば読める（9 を基準にしていない）。
+    stored.revision = 2;
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.payload?.title).toBe("v2");
+  });
+
+  it("変更の API の応答でも、復号できなかった版番号では基準を進めない", async () => {
+    const { session } = await signUp();
+    const { vaultId, itemId, stored } = await twoRevisions(session);
+    // ゴミ箱へ移す API の応答だけが、版番号 2 の暗号文を版番号 9 と申告する。
+    stored.revision = 9;
+    server.failNext((_m, p) => p.endsWith("/sync"), "network");
+    await session.trashItem(vaultId, itemId);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+
+    stored.revision = 2;
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.payload?.title).toBe("v2");
+  });
+
+  it("確認したより前の削除の記録では、確認済みの版番号を消さない", async () => {
+    const { session } = await signUp();
+    const { vaultId, itemId, v1, stored } = await twoRevisions(session);
+    // バックアップに戻したサーバが、全件再同期（410）で、確認より前の削除の記録と版番号 1 を返す。
+    server.seq = 0;
+    for (const v of server.vaults.values()) Object.assign(v, { generation: 0, sync_cursor: 0 });
+    Object.assign(stored, { encrypted_payload: v1.encrypted_payload, revision: 1, version: 0 });
+    server.tombstones.push({ vault_id: vaultId, item_id: itemId, change_seq: ++server.seq, deleted_at: Date.now() });
+    server.bumpItem(vaultId, itemId);
+    await session.sync();
+    expect(session.item(vaultId, itemId)!.server.revision).toBe(1);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
+  it("確認済みの版番号をアカウントごとに保存し、ログインし直しても使う（平文や鍵は保存しない）", async () => {
+    const { session, secretKey } = await signUp();
+    const { vaultId, itemId, v1, stored } = await twoRevisions(session);
+    const saved = localStorage.getItem(storageKey(EMAIL));
+    expect(saved).not.toBeNull();
+    for (const secret of ["old-secret", "new-secret", "v1:xchacha20poly1305", PASSWORD, secretKey]) {
+      expect(saved).not.toContain(secret);
+    }
+
+    // ページを読み込み直してログインし直す前に、サーバが版番号 1 に戻る。
+    Object.assign(stored, { encrypted_payload: v1.encrypted_payload, revision: 1 });
+    server.bumpItem(vaultId, itemId);
+    const again = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    expect(again.item(vaultId, itemId)!.payload).toBeNull();
   });
 
   it("ほかの端末で変更されていたら 409 を受けて最新を取り直し、ConflictError にする", async () => {

@@ -142,6 +142,7 @@ mod tests {
             vault_id: long_id(),
             encrypted_payload: String::new(),
             version: n,
+            revision: n,
             created_at: n,
             updated_at: n,
             deleted_at: Some(n),

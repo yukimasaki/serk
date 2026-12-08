@@ -6,7 +6,7 @@
 //! 秘密の値は引数で受け取らない。フィールドの値は、端末なら画面に出さずに聞き、
 //! 端末でなければ標準入力から読む（値が 1 つなら全体、2 つ以上なら 1 行ずつ）。
 
-use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write};
 
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -15,7 +15,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::api::ItemDto;
 use crate::session::{self, Ctx};
-use crate::state::{Account, CachedVault};
+use crate::state::{Account, CachedVault, Verified};
 use crate::store::{Found, Store, find_field};
 
 /// フィールドの指定（`NAME[:TYPE]`）。
@@ -227,7 +227,7 @@ pub fn open_store(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
     let account = ctx.home.account()?;
     let cache = session::cache_for_read(ctx, &account)?;
     let keys = session::open_keys(ctx, &account)?;
-    Ok((account, Store::new(cache, keys)))
+    Ok((account, Store::new(cache, keys).with_home(ctx.home.clone())))
 }
 
 /// 書き込み用：先に同期してから Store を開く。
@@ -235,7 +235,29 @@ fn open_for_write(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
     let account = ctx.home.account()?;
     let (cache, _) = session::sync_now(&ctx.home, &account)?;
     let keys = session::open_keys(ctx, &account)?;
-    Ok((account, Store::new(cache, keys)))
+    Ok((account, Store::new(cache, keys).with_home(ctx.home.clone())))
+}
+
+/// 変更の API の応答の版番号を、期待した版番号と照らし合わせ、確認済みの版番号に残す。
+///
+/// 期待した版番号は、自分が暗号化に使った番号（作成・更新）か、復号して確かめた番号
+/// （ゴミ箱への移動・復元。中身は変わらない）なので、AAD の検証を通った番号として扱える。
+/// 応答の版番号が違えば、サーバが巻き戻した疑いがあるのでエラーにする。保存は同期とは別に
+/// 行うので、このあとの同期に失敗しても基準は進む（ADR 0006 の 2.1）。
+fn check_response(ctx: &Ctx, expected: i64, item: &ItemDto) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        item.revision == expected,
+        "サーバの応答のアイテム {} の版番号が {} でした（期待したのは {expected}）。\
+         巻き戻しの疑いがあるので、`serk sync` で確かめてください",
+        item.id,
+        item.revision
+    );
+    ctx.home.note_verified(&[Verified {
+        vault_id: item.vault_id.clone(),
+        item_id: item.id.clone(),
+        revision: item.revision,
+        seq: item.version,
+    }])
 }
 
 fn new_id() -> anyhow::Result<String> {
@@ -347,10 +369,20 @@ pub fn item_get(
     name: &str,
     opts: &GetOptions,
 ) -> anyhow::Result<()> {
+    item_get_to(&mut std::io::stdout().lock(), ctx, vault, name, opts)
+}
+
+/// `item get` の出力を `out` に書く。
+pub(crate) fn item_get_to(
+    out: &mut impl Write,
+    ctx: &Ctx,
+    vault: Option<&str>,
+    name: &str,
+    opts: &GetOptions,
+) -> anyhow::Result<()> {
     let (_, store) = open_store(ctx)?;
     let v = store.vault(vault)?;
     let found = store.item(&v, name, opts.include_deleted)?;
-    let mut out = std::io::stdout().lock();
     if let Some(field) = &opts.field {
         let f = find_field(&found.payload, field)
             .with_context(|| format!("フィールド {field} がありません"))?;
@@ -363,7 +395,7 @@ pub fn item_get(
     writeln!(out, "Vault:     {}（{}）", store.vault_label(&v)?, v.id)?;
     writeln!(out, "タイトル:  {}", p.title)?;
     writeln!(out, "種別:      {}", p.kind)?;
-    writeln!(out, "版:        {}", found.item.version)?;
+    writeln!(out, "版:        {}", found.item.revision)?;
     writeln!(out, "更新:      {}", format_time(found.item.updated_at))?;
     if let Some(d) = found.item.deleted_at {
         writeln!(out, "ゴミ箱:    {}", format_time(d))?;
@@ -451,10 +483,11 @@ pub fn item_create(
     }
     apply_fields(ctx, &mut payload, &opts.fields, &opts.generate)?;
     let id = new_id()?;
-    let env = store.keys().encrypt_item(&v, &id, &payload)?;
+    let env = store.keys().encrypt_item(&v, &id, 1, &payload)?;
     let created: ItemDto = session::with_api(&ctx.home, &account, |api| {
         api.create_item(&v.id, &id, &env, v.generation)
     })?;
+    check_response(ctx, 1, &created)?;
     after_write(ctx, &account);
     println!("アイテムを作りました: {title}（{}）", created.id);
     Ok(())
@@ -468,23 +501,28 @@ fn update(
     found: &Found,
     new: &ItemPayload,
 ) -> anyhow::Result<ItemDto> {
-    let rev = u64::try_from(found.item.version).context("版の番号が不正です")?;
+    // 更新前の中身は更新前の版番号で履歴に、新しい中身は次の版番号で暗号化する。
+    let rev = u64::try_from(found.item.revision).context("版の番号が不正です")?;
+    let next = rev.checked_add(1).context("版の番号が不正です")?;
     let env = store
         .keys()
-        .encrypt_item(&found.vault, &found.item.id, new)?;
+        .encrypt_item(&found.vault, &found.item.id, next, new)?;
     let revision =
         store
             .keys()
             .encrypt_revision(&found.vault, &found.item.id, rev, &found.payload)?;
-    session::with_api(&ctx.home, account, |api| {
+    let updated = session::with_api(&ctx.home, account, |api| {
         api.update_item(
             &found.vault.id,
             &found.item.id,
             found.item.version,
+            next,
             &env,
             &revision,
         )
-    })
+    })?;
+    check_response(ctx, found.item.revision + 1, &updated)?;
+    Ok(updated)
 }
 
 /// 同じ Vault に、同じタイトルのアイテム（`except` を除く）が無いことを確かめる。
@@ -548,7 +586,7 @@ pub fn item_edit(
     after_write(ctx, &account);
     println!(
         "更新しました: {}（版 {} → {}）",
-        new.title, found.item.version, updated.version
+        new.title, found.item.revision, updated.revision
     );
     Ok(())
 }
@@ -559,9 +597,12 @@ pub fn item_delete(ctx: &Ctx, vault: Option<&str>, name: &str, purge: bool) -> a
     let found = store.item(&v, name, purge)?;
     // 復号（読み取り）の承認だけで消させない。サーバへ送る前に書き込みを承認させる。
     store.keys().authorize_write(&v, &found.item.id)?;
-    session::with_api(&ctx.home, &account, |api| {
+    let trashed = session::with_api(&ctx.home, &account, |api| {
         api.delete_item(&v.id, &found.item.id, found.item.version, purge)
     })?;
+    if let Some(item) = &trashed {
+        check_response(ctx, found.item.revision, item)?;
+    }
     after_write(ctx, &account);
     if purge {
         println!(
@@ -578,30 +619,42 @@ pub fn item_delete(ctx: &Ctx, vault: Option<&str>, name: &str, purge: bool) -> a
 }
 
 pub fn item_history(ctx: &Ctx, vault: Option<&str>, name: &str) -> anyhow::Result<()> {
+    item_history_to(&mut std::io::stdout().lock(), ctx, vault, name)
+}
+
+/// `item history` の出力を `out` に書く。版は中身の版番号（`revision`。`--revision` に渡す番号）。
+pub(crate) fn item_history_to(
+    out: &mut impl Write,
+    ctx: &Ctx,
+    vault: Option<&str>,
+    name: &str,
+) -> anyhow::Result<()> {
     let (account, store) = open_store(ctx)?;
     let v = store.vault(vault)?;
     let found = store.item(&v, name, true)?;
     let revisions = session::with_api(&ctx.home, &account, |api| {
         api.revisions(&v.id, &found.item.id)
     })?;
-    println!(
+    writeln!(
+        out,
         "現在\t版 {}\t{}\t{}",
-        found.item.version,
+        found.item.revision,
         format_time(found.item.updated_at),
         field_names(&found.payload)
-    );
+    )?;
     for r in revisions {
         let rev = u64::try_from(r.revision_number).context("版の番号が不正です")?;
         let p = store
             .keys()
             .decrypt_revision(&v, &found.item.id, rev, &r.encrypted_payload)?;
-        println!(
+        writeln!(
+            out,
             "履歴\t版 {}\t{}\t{}（タイトル: {}）",
             r.revision_number,
             format_time(r.created_at),
             field_names(&p),
             p.title
-        );
+        )?;
     }
     Ok(())
 }
@@ -634,9 +687,10 @@ pub fn item_restore(
             // ゴミ箱に入れたあとに、同じタイトルのアイテムが作られていることがある。
             ensure_title_free(&store, &v, &found.payload.title, Some(&found.item.id))?;
             store.keys().authorize_write(&v, &found.item.id)?;
-            session::with_api(&ctx.home, &account, |api| {
+            let restored = session::with_api(&ctx.home, &account, |api| {
                 api.restore_item(&v.id, &found.item.id, found.item.version)
             })?;
+            check_response(ctx, found.item.revision, &restored)?;
             after_write(ctx, &account);
             println!(
                 "ゴミ箱から戻しました: {}（{}）",
@@ -672,7 +726,7 @@ pub fn item_restore(
             after_write(ctx, &account);
             println!(
                 "版 {rev_no} の中身に戻しました: {}（新しい版 {}）",
-                old.title, updated.version
+                old.title, updated.revision
             );
         }
     }

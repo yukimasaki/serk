@@ -163,9 +163,12 @@ export class RemoteKeyring {
     return this.call("decrypt_vault_metadata", [vaultId, envelope]);
   }
 
-  /** `json` のバッファは Worker へ移す。 */
-  encryptItem(vaultId: string, itemId: string, json: Uint8Array): Promise<string> {
-    return this.call("encrypt_item", [vaultId, itemId, json], [json.buffer]);
+  /**
+   * `revision` は保存したあとの版番号（作成なら 1、更新なら更新前の `revision` + 1）。
+   * `json` のバッファは Worker へ移す。
+   */
+  encryptItem(vaultId: string, itemId: string, revision: number, json: Uint8Array): Promise<string> {
+    return this.call("encrypt_item", [vaultId, itemId, revision, json], [json.buffer]);
   }
 
   /** `json` のバッファは Worker へ移す。 */
@@ -173,7 +176,7 @@ export class RemoteKeyring {
     return this.call("encrypt_item_revision", [vaultId, itemId, revision, json], [json.buffer]);
   }
 
-  /** まとめて復号する。復号できないものは `null`。 */
+  /** まとめて復号する（版番号はサーバの `revision`）。復号できないものは `null`。 */
   decryptItems(list: ItemCiphertext[]): Promise<(Uint8Array | null)[]> {
     if (list.length === 0) return Promise.resolve([]);
     return this.call("decrypt_items", [list]);
