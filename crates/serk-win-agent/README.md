@@ -35,8 +35,8 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | `approve_policy` | なし | 出る（`policy.json` の要約） |
 | `authorize` | `vault_id`、`item_id`?、`operation`（`read`／`write`）、共通の引数 | 高機密 Vault のときだけ出る |
 | `store_key` | `key_id`、`vault_id`、`material`（Vault 鍵、base64 で 32 バイト）、`persist`?、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
-| `decrypt` | `key_id`、`item_id`、`record_kind`?（`item`／`history`）、`envelope`（`v1:xchacha20poly1305:…`）、共通の引数 | 高機密 Vault のときだけ出る（読み取りとして） |
-| `encrypt` | `key_id`、`item_id`、`record_kind`?、`plaintext`（base64、32 KiB まで）、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
+| `decrypt` | `key_id`、`item_id`、`record_kind`?（`item`／`history`）、`revision`（`history` のときだけ必須。履歴の版番号）、`envelope`（`v1:xchacha20poly1305:…`）、共通の引数 | 高機密 Vault のときだけ出る（読み取りとして） |
+| `encrypt` | `key_id`、`item_id`、`record_kind`?、`revision`（`history` のときだけ必須）、`plaintext`（base64、32 KiB まで）、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
 | `shutdown` | なし | 出ない |
 
 共通の引数は `declared_caller`?（`pid`?、`command`?）、`intent`?、`grant_secs`?。
@@ -45,7 +45,7 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 `code` は `bad_request`・`unsupported_version`・`locked`・`denied`・`not_found`・`crypto_failed`・
 `hello_unavailable`・`unlock_key_unavailable`・`internal`。
 
-- **Vault 鍵はエージェントの外に出さない。** `store_key` で預けた鍵は、承認された 1 つのエンベロープの `decrypt`（平文を返す）と `encrypt`（エンベロープを返す）にだけ使う。AAD は `serk-core` と同じ（`vault_id`・`item_id`・`record_kind`）なので、承認画面に出たアイテム以外の暗号文は復号できない。Vault 鍵のラップ（`vault-key`）は受け付けない
+- **Vault 鍵はエージェントの外に出さない。** `store_key` で預けた鍵は、承認された 1 つのエンベロープの `decrypt`（平文を返す）と `encrypt`（エンベロープを返す）にだけ使う。AAD は `serk-core` と同じ（`vault_id`・`item_id`・`record_kind`、履歴は版番号も。ADR 0008）なので、承認画面に出たアイテム以外の暗号文は復号できない。Vault 鍵のラップ（`vault-key`）は受け付けない
 - 鍵を使う操作は、鍵の所属を確かめた時点の解錠に結び付く。承認のあいだにロック・再解錠されたら `locked` を返し、前の判断で別の解錠の鍵を使わない
 - `declared_caller` と `intent` は WSL 側の**自己申告**で、エージェントは確かめられない。承認ダイアログには「申告・未確認」と書き、無ければ「不明」と出す。改行に当たる文字（U+2028・U+2029 など）と書式文字は空白に置き換えて 1 行に収める
 - エージェントが確かめるのは、パイプの相手（ブリッジ）の PID と、そのトークンのユーザーが自分と同じこと

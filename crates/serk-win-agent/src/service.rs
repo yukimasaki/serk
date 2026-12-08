@@ -239,16 +239,36 @@ impl<P: Platform> Service<P> {
                 key_id,
                 item_id,
                 record_kind,
+                revision,
                 envelope,
                 ctx,
-            } => self.decrypt(id, conn, key_id, item_id, record_kind, &envelope, ctx),
+            } => self.decrypt(
+                id,
+                conn,
+                key_id,
+                item_id,
+                record_kind,
+                revision,
+                &envelope,
+                ctx,
+            ),
             Command::Encrypt {
                 key_id,
                 item_id,
                 record_kind,
+                revision,
                 plaintext,
                 ctx,
-            } => self.encrypt(id, conn, key_id, item_id, record_kind, plaintext, ctx),
+            } => self.encrypt(
+                id,
+                conn,
+                key_id,
+                item_id,
+                record_kind,
+                revision,
+                plaintext,
+                ctx,
+            ),
             Command::Shutdown => {
                 self.wipe();
                 return (
@@ -587,6 +607,7 @@ impl<P: Platform> Service<P> {
         key_id: String,
         item_id: String,
         kind: RecordKind,
+        revision: Option<u64>,
         envelope: &str,
         ctx: CallerContext,
     ) -> Response {
@@ -607,6 +628,7 @@ impl<P: Platform> Service<P> {
             &req.vault_id,
             &item_id,
             kind,
+            revision,
             &env,
         ) {
             Ok(p) => p,
@@ -643,6 +665,7 @@ impl<P: Platform> Service<P> {
         key_id: String,
         item_id: String,
         kind: RecordKind,
+        revision: Option<u64>,
         plaintext: SecretString,
         ctx: CallerContext,
     ) -> Response {
@@ -668,6 +691,7 @@ impl<P: Platform> Service<P> {
             &req.vault_id,
             &item_id,
             kind,
+            revision,
             &pt,
         ) {
             Ok(e) => e,

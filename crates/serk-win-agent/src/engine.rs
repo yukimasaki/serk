@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use serk_core::{Aad, Envelope, Plaintext, SymmetricKey};
+use serk_core::{Envelope, Plaintext, SymmetricKey};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -576,10 +576,11 @@ impl AgentCore {
         vault_id: &str,
         item_id: &str,
         kind: RecordKind,
+        revision: Option<u64>,
         envelope: &Envelope,
     ) -> Result<Plaintext, EngineError> {
         let k = self.key_in(now, generation, key_id, vault_id)?;
-        let aad = Aad::new(vault_id, item_id, kind.to_core());
+        let aad = kind.aad(vault_id, item_id, revision);
         serk_core::decrypt(&k.key, envelope, &aad).map_err(|_| EngineError::Crypto)
     }
 
@@ -593,10 +594,11 @@ impl AgentCore {
         vault_id: &str,
         item_id: &str,
         kind: RecordKind,
+        revision: Option<u64>,
         plaintext: &[u8],
     ) -> Result<Envelope, EngineError> {
         let k = self.key_in(now, generation, key_id, vault_id)?;
-        let aad = Aad::new(vault_id, item_id, kind.to_core());
+        let aad = kind.aad(vault_id, item_id, revision);
         serk_core::encrypt(&k.key, plaintext, &aad).map_err(|_| EngineError::Crypto)
     }
 
@@ -1129,6 +1131,7 @@ mod tests {
                 "dev",
                 "i",
                 RecordKind::Item,
+                None,
                 &dummy_envelope()
             )
             .err(),
@@ -1137,7 +1140,7 @@ mod tests {
         // 同じ世代でも、鍵の所属が承認した Vault と違えば使わない
         let g2 = core.generation(now).unwrap();
         assert_eq!(
-            core.encrypt(now, g2, "k", "dev", "i", RecordKind::Item, b"x")
+            core.encrypt(now, g2, "k", "dev", "i", RecordKind::Item, None, b"x")
                 .err(),
             Some(EngineError::SessionChanged)
         );
@@ -1154,21 +1157,59 @@ mod tests {
         store(&mut core, now, "k", "dev", 9);
         let g = core.generation(now).unwrap();
         let env = core
-            .encrypt(now, g, "k", "dev", "db", RecordKind::Item, b"hello")
+            .encrypt(now, g, "k", "dev", "db", RecordKind::Item, None, b"hello")
             .unwrap();
         let pt = core
-            .decrypt(now, g, "k", "dev", "db", RecordKind::Item, &env)
+            .decrypt(now, g, "k", "dev", "db", RecordKind::Item, None, &env)
             .unwrap();
         assert_eq!(pt.as_bytes(), b"hello");
+        // 履歴は版番号つきの AAD で、serk-core の `Aad::revision` と互換がある
+        let hist = core
+            .encrypt(
+                now,
+                g,
+                "k",
+                "dev",
+                "db",
+                RecordKind::History,
+                Some(4),
+                b"old",
+            )
+            .unwrap();
+        let aad = serk_core::Aad::revision("dev", "db", 4);
+        assert_eq!(
+            serk_core::decrypt(&vkey(9), &hist, &aad)
+                .unwrap()
+                .as_bytes(),
+            b"old"
+        );
+        assert_eq!(
+            core.decrypt(
+                now,
+                g,
+                "k",
+                "dev",
+                "db",
+                RecordKind::History,
+                Some(5),
+                &hist
+            )
+            .err(),
+            Some(EngineError::Crypto)
+        );
         // 別のアイテム・種別には移せない
-        for (item, kind) in [("other", RecordKind::Item), ("db", RecordKind::History)] {
+        for (item, kind, rev) in [
+            ("other", RecordKind::Item, None),
+            ("db", RecordKind::History, Some(1)),
+        ] {
             assert_eq!(
-                core.decrypt(now, g, "k", "dev", item, kind, &env).err(),
+                core.decrypt(now, g, "k", "dev", item, kind, rev, &env)
+                    .err(),
                 Some(EngineError::Crypto)
             );
         }
         assert_eq!(
-            core.decrypt(now, g, "none", "dev", "db", RecordKind::Item, &env)
+            core.decrypt(now, g, "none", "dev", "db", RecordKind::Item, None, &env)
                 .err(),
             Some(EngineError::NotFound)
         );
