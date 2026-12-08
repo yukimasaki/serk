@@ -1,0 +1,20 @@
+[package]
+name = "serk-cli"
+description = "serk の CLI（汎用読み書きとテンプレート配布エンジン）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "serk"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

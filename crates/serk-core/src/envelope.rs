@@ -1,0 +1,362 @@
+//! XChaCha20-Poly1305 によるバージョン付き暗号エンベロープ（ADR 0006）。
+//!
+//! 文字列表現は `v1:xchacha20poly1305:<nonce>:<ciphertext>` とする。
+//! `<nonce>`（24 バイト）と `<ciphertext>`（暗号文 + 16 バイトの認証タグ）は
+//! パディングなしの base64url で書く。
+//!
+//! AAD には、エンベロープのバージョン・アルゴリズム・`record_kind`・`vault_id`・`item_id` を
+//! 長さ付きで連結したバイト列を使う。暗号文を別のアイテムや別の種別へ移植すると復号に失敗する。
+
+use core::fmt;
+use core::str::FromStr;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+
+use crate::error::{Error, Result};
+use crate::keys::{Plaintext, SymmetricKey};
+
+/// XChaCha20-Poly1305 の nonce 長（バイト、192bit）。
+pub const NONCE_LEN: usize = 24;
+/// Poly1305 の認証タグ長（バイト）。
+pub const TAG_LEN: usize = 16;
+
+/// AAD の先頭に置くドメイン分離ラベル。
+const AAD_DOMAIN: &[u8] = b"serk/aad";
+
+/// エンベロープのフォーマットバージョン。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    V1,
+}
+
+impl Version {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+        }
+    }
+}
+
+/// AEAD アルゴリズムの識別子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Algorithm {
+    XChaCha20Poly1305,
+}
+
+impl Algorithm {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::XChaCha20Poly1305 => "xchacha20poly1305",
+        }
+    }
+}
+
+/// 暗号文が何を包んでいるか。AAD に含めて、種別をまたいだ差し替えを検知する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    /// 現行のアイテム本体。
+    Item,
+    /// アイテムの履歴スナップショット（ADR 0008）。
+    HistorySnapshot,
+    /// ラップされた Vault Key。
+    VaultKeyWrap,
+}
+
+impl RecordKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Item => "item",
+            Self::HistorySnapshot => "history",
+            Self::VaultKeyWrap => "vault-key",
+        }
+    }
+}
+
+impl FromStr for RecordKind {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "item" => Ok(Self::Item),
+            "history" => Ok(Self::HistorySnapshot),
+            "vault-key" => Ok(Self::VaultKeyWrap),
+            _ => Err(Error::MalformedEnvelope("record_kind が不明です")),
+        }
+    }
+}
+
+/// 暗号文に結び付ける関連データ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aad {
+    pub vault_id: String,
+    pub item_id: String,
+    pub record_kind: RecordKind,
+}
+
+impl Aad {
+    pub fn new(
+        vault_id: impl Into<String>,
+        item_id: impl Into<String>,
+        record_kind: RecordKind,
+    ) -> Self {
+        Self {
+            vault_id: vault_id.into(),
+            item_id: item_id.into(),
+            record_kind,
+        }
+    }
+
+    /// AEAD に渡す正規化済みのバイト列を作る。
+    ///
+    /// 各フィールドを「8 バイトのビッグエンディアン長（u64）+ 中身」で連結する。
+    /// 区切り文字に頼らないので、フィールドの境界をずらした偽装ができない。
+    pub fn to_bytes(&self, version: Version, algorithm: Algorithm) -> Vec<u8> {
+        let fields: [&[u8]; 6] = [
+            AAD_DOMAIN,
+            version.as_str().as_bytes(),
+            algorithm.as_str().as_bytes(),
+            self.record_kind.as_str().as_bytes(),
+            self.vault_id.as_bytes(),
+            self.item_id.as_bytes(),
+        ];
+        let mut out = Vec::with_capacity(fields.iter().map(|f| 8 + f.len()).sum());
+        for field in fields {
+            out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out
+    }
+}
+
+/// バージョン付きの暗号エンベロープ。
+#[derive(Clone, PartialEq, Eq)]
+pub struct Envelope {
+    pub version: Version,
+    pub algorithm: Algorithm,
+    pub nonce: [u8; NONCE_LEN],
+    /// 暗号文 + 認証タグ。
+    pub ciphertext: Vec<u8>,
+}
+
+impl fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Envelope")
+            .field("version", &self.version)
+            .field("algorithm", &self.algorithm)
+            .field("ciphertext_len", &self.ciphertext.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for Envelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}:{}",
+            self.version.as_str(),
+            self.algorithm.as_str(),
+            URL_SAFE_NO_PAD.encode(self.nonce),
+            URL_SAFE_NO_PAD.encode(&self.ciphertext),
+        )
+    }
+}
+
+impl FromStr for Envelope {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let mut parts = s.split(':');
+        let (Some(version), Some(algorithm), Some(nonce), Some(ciphertext), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(Error::MalformedEnvelope("区切りの数が違います"));
+        };
+
+        let version = match version {
+            "v1" => Version::V1,
+            other => return Err(Error::UnsupportedEnvelope(format!("version={other}"))),
+        };
+        let algorithm = match algorithm {
+            "xchacha20poly1305" => Algorithm::XChaCha20Poly1305,
+            other => return Err(Error::UnsupportedEnvelope(format!("algorithm={other}"))),
+        };
+        let nonce: [u8; NONCE_LEN] = URL_SAFE_NO_PAD
+            .decode(nonce)
+            .map_err(|_| Error::MalformedEnvelope("nonce が base64url ではありません"))?
+            .try_into()
+            .map_err(|_| Error::InvalidLength {
+                what: "nonce",
+                expected: NONCE_LEN,
+            })?;
+        let ciphertext = URL_SAFE_NO_PAD
+            .decode(ciphertext)
+            .map_err(|_| Error::MalformedEnvelope("暗号文が base64url ではありません"))?;
+        if ciphertext.len() < TAG_LEN {
+            return Err(Error::MalformedEnvelope("暗号文が認証タグより短いです"));
+        }
+
+        Ok(Self {
+            version,
+            algorithm,
+            nonce,
+            ciphertext,
+        })
+    }
+}
+
+/// 新しいランダム nonce で暗号化する。
+pub fn encrypt(key: &SymmetricKey, plaintext: &[u8], aad: &Aad) -> Result<Envelope> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::getrandom(&mut nonce).map_err(|_| Error::Random)?;
+    encrypt_with_nonce(key, &nonce, plaintext, aad)
+}
+
+/// nonce を指定して暗号化する。
+///
+/// **golden vector の検証専用。** 同じ鍵で nonce を使い回すと機密性が失われるので、
+/// 通常の暗号化では必ず [`encrypt`] を使う。
+pub fn encrypt_with_nonce(
+    key: &SymmetricKey,
+    nonce: &[u8; NONCE_LEN],
+    plaintext: &[u8],
+    aad: &Aad,
+) -> Result<Envelope> {
+    let version = Version::V1;
+    let algorithm = Algorithm::XChaCha20Poly1305;
+    let aad_bytes = aad.to_bytes(version, algorithm);
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad_bytes,
+            },
+        )
+        .map_err(|_| Error::Encryption)?;
+    Ok(Envelope {
+        version,
+        algorithm,
+        nonce: *nonce,
+        ciphertext,
+    })
+}
+
+/// エンベロープを復号する。AAD が暗号化時と一致しなければ失敗する。
+pub fn decrypt(key: &SymmetricKey, envelope: &Envelope, aad: &Aad) -> Result<Plaintext> {
+    let aad_bytes = aad.to_bytes(envelope.version, envelope.algorithm);
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
+    let plaintext = cipher
+        .decrypt(
+            XNonce::from_slice(&envelope.nonce),
+            Payload {
+                msg: &envelope.ciphertext,
+                aad: &aad_bytes,
+            },
+        )
+        .map_err(|_| Error::Decryption)?;
+    Ok(Plaintext::new(plaintext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> SymmetricKey {
+        SymmetricKey::from_bytes([7u8; 32])
+    }
+
+    fn aad() -> Aad {
+        Aad::new("vault-1", "item-1", RecordKind::Item)
+    }
+
+    #[test]
+    fn round_trip() {
+        let env = encrypt(&key(), b"hello serk", &aad()).unwrap();
+        let pt = decrypt(&key(), &env, &aad()).unwrap();
+        assert_eq!(pt.as_bytes(), b"hello serk");
+    }
+
+    #[test]
+    fn round_trip_through_string() {
+        let env = encrypt(&key(), b"", &aad()).unwrap();
+        let s = env.to_string();
+        assert!(s.starts_with("v1:xchacha20poly1305:"));
+        let parsed: Envelope = s.parse().unwrap();
+        assert_eq!(parsed, env);
+        assert_eq!(decrypt(&key(), &parsed, &aad()).unwrap().as_bytes(), b"");
+    }
+
+    #[test]
+    fn random_nonce_differs_each_time() {
+        let a = encrypt(&key(), b"same", &aad()).unwrap();
+        let b = encrypt(&key(), b"same", &aad()).unwrap();
+        assert_ne!(a.nonce, b.nonce);
+        assert_ne!(a.ciphertext, b.ciphertext);
+    }
+
+    #[test]
+    fn detects_tampered_aad() {
+        let env = encrypt(&key(), b"secret", &aad()).unwrap();
+        let cases = [
+            Aad::new("vault-2", "item-1", RecordKind::Item),
+            Aad::new("vault-1", "item-2", RecordKind::Item),
+            Aad::new("vault-1", "item-1", RecordKind::HistorySnapshot),
+            Aad::new("vault-1", "item-1", RecordKind::VaultKeyWrap),
+            // 境界をずらした偽装（"vault-1" + "item-1" と "vault-1i" + "tem-1"）
+            Aad::new("vault-1i", "tem-1", RecordKind::Item),
+        ];
+        for tampered in cases {
+            assert_eq!(
+                decrypt(&key(), &env, &tampered),
+                Err(Error::Decryption),
+                "{tampered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_tampered_ciphertext_and_wrong_key() {
+        let mut env = encrypt(&key(), b"secret", &aad()).unwrap();
+        let wrong = SymmetricKey::from_bytes([8u8; 32]);
+        assert_eq!(decrypt(&wrong, &env, &aad()), Err(Error::Decryption));
+
+        env.ciphertext[0] ^= 1;
+        assert_eq!(decrypt(&key(), &env, &aad()), Err(Error::Decryption));
+    }
+
+    #[test]
+    fn rejects_malformed_or_unsupported_strings() {
+        assert!(matches!(
+            "v1:xchacha20poly1305:AAAA".parse::<Envelope>(),
+            Err(Error::MalformedEnvelope(_))
+        ));
+        assert!(matches!(
+            "v9:xchacha20poly1305:AAAA:AAAA".parse::<Envelope>(),
+            Err(Error::UnsupportedEnvelope(_))
+        ));
+        assert!(matches!(
+            "v1:aes256gcm:AAAA:AAAA".parse::<Envelope>(),
+            Err(Error::UnsupportedEnvelope(_))
+        ));
+        assert!(matches!(
+            "v1:xchacha20poly1305:AAAA:AAAAAAAAAAAAAAAAAAAAAAAAAA".parse::<Envelope>(),
+            Err(Error::InvalidLength { what: "nonce", .. })
+        ));
+    }
+
+    #[test]
+    fn debug_does_not_print_ciphertext_bytes() {
+        let env = encrypt(&key(), b"secret", &aad()).unwrap();
+        let shown = format!("{env:?}");
+        assert!(shown.contains("ciphertext_len"));
+        assert!(!shown.contains("nonce"));
+    }
+}

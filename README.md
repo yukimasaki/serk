@@ -19,7 +19,7 @@ Self-hostable, zero-knowledge secret manager with a fast Rust CLI, Windows Hello
   - 宣言的なテンプレートを解釈して `.env` 生成・必須チェック・`--dry-run`・外部コマンドへの標準入力渡しを行う汎用エンジン（テンプレート定義自体は利用側リポジトリに同梱）
 - **汎用データモデル**：初期スコープは開発・運用用シークレットに絞りつつ、データモデルは将来のログイン・TOTP 等へ広げられる汎用構造
 
-## 予定しているワークスペース構成
+## ワークスペース構成
 
 - `crates/serk-core`：暗号処理、鍵導出、データモデル、シリアライズ（ネイティブ / WASM 共通）
 - `crates/serk-wasm`：`serk-core` の `wasm-bindgen` ラッパー
@@ -27,6 +27,28 @@ Self-hostable, zero-knowledge secret manager with a fast Rust CLI, Windows Hello
 - `crates/serk-cli`：CLI 本体（汎用読み書き＋テンプレート配布エンジン）
 - `crates/serk-win-agent`：Windows 常駐エージェント（Windows Hello + Named Pipe IPC）および WSL2 interop ブリッジ
 - `web/`：React + TypeScript + Vite の純 SPA WebUI
+
+## 開発
+
+必要なもの：Rust（stable、`rust-toolchain.toml` で `wasm32-unknown-unknown` も入る）、Bun。
+
+```sh
+# Rust
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+cargo check -p serk-wasm --target wasm32-unknown-unknown
+
+# WebUI
+cd web
+bun install --frozen-lockfile
+bun run typecheck && bun run lint && bun run test && bun run build
+
+# WebUI を埋め込んだサーバ（web/dist をビルドしてから）
+cargo run --release -p serk-server   # http://127.0.0.1:8080
+```
+
+`serk-server` の待ち受けアドレスと DB は環境変数 `SERK_BIND`（既定 `127.0.0.1:8080`）と `SERK_DATABASE_URL`（既定 `sqlite://serk.db?mode=rwc`）で変えられます。WebUI の開発サーバ（`bun run dev`）は `/api` を `serk-server` へプロキシします。
 
 ## ドキュメント
 
