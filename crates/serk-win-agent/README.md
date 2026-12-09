@@ -151,6 +151,17 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - `approve_policy` は `unsupported`。ポリシーは利用者が書けないフォルダから読み、MAC を使わずに信頼する
 - `shutdown` はサービスを止めず、その利用者をロックするだけ（`"shutting_down":false`）
 
+### 登録と自己テスト（開発用）
+
+配布の形とインストールの流れは #44。それまでは、次のコマンドで登録して確かめる。
+
+| コマンド | 誰が | 中身 |
+|---|---|---|
+| `serk-win-agent.exe service install` | 管理者 | `%ProgramFiles%\serk\` を管理者だけが書けるフォルダとして作り、同じフォルダの `serk-win-agent.exe`・`serk-wsl-bridge.exe`・`serk-approver.exe` を写す。サービス `serk-agent` を `NT SERVICE\serk-agent`・自動起動で登録し、`%ProgramData%\serk\agent\` を作って起動する |
+| `serk-win-agent.exe service uninstall` | 管理者 | `ImagePath` とアカウントが `install` の登録と同じサービスだけを止めて消し、写した実行ファイルを消す。`%ProgramData%\serk\` は消さない |
+| `serk-win-agent.exe enroll [--recreate] [--policy <path>]` | 利用者が自分のアカウントで昇格して | Windows Hello の承認の鍵 `serk-approval-v1` を作り、SID と公開鍵を `enrollment.json` に書く。鍵が既にあれば `--recreate` のときだけ作り直す。`--policy` で利用者のフォルダに `policy.json` を置く（`set_policy` は #43） |
+| `serk-win-agent.exe selftest [unlock \| status \| delete-keys]` | 利用者（昇格しない） | cargo の feature `dev-tools` のときだけ。承認ヘルパーとブリッジの代わりに、サービスのパイプにつないで確認のウィンドウを出さずに署名し、解錠・送り直しの拒否・ロック・高機密の Vault（`res/selftest-policy.json`）の承認を確かめる。配布物には入れない |
+
 ### 承認の往復
 
 解錠と、高機密の Vault の操作（`authorize`・`store_key`・`decrypt`・`encrypt`・`forget_keys`）は、2 回の往復になる。

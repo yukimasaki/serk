@@ -34,6 +34,10 @@ hkdf.workspace = true
 serk-core.workspace = true
 rsa.workspace = true
 
+[features]
+# 実機の自己テスト（serk-win-agent.exe selftest）。配布物には入れない
+dev-tools = []
+
 [dev-dependencies]
 rand_core = { version = "0.6", features = ["getrandom"] }
 

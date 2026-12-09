@@ -5,9 +5,12 @@ pub mod approver;
 pub mod bridge;
 mod confirm;
 mod dpapi;
+pub mod enroll;
 mod hello;
 pub mod pipe;
 mod platform;
+#[cfg(feature = "dev-tools")]
+pub mod selftest;
 pub mod service_admin;
 pub mod service_host;
 mod service_platform;

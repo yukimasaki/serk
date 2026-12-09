@@ -1,0 +1,312 @@
+//! `serk-win-agent.exe selftest`：サービスモードの実機の自己テスト（cargo の feature `dev-tools` のときだけ）。
+//!
+//! 利用者のセッションで、昇格せずに流す。承認ヘルパー（#41）とブリッジの照合（#42）の代わりに、自分で
+//! サービスのパイプにつなぎ、確認のウィンドウを出さずに承認の鍵で署名して、流れを確かめる。
+//! ヘルパーを通さずに承認の鍵へ署名を頼む経路は、ADR 0011 の 6 で「残る弱み」として認めているので、
+//! この道具があっても守りは弱くならない。それでも配布物には入れない。
+//!
+//! 確かめること（各段に `[OK]`・`[NG]` を出す。Windows Hello は 6 回出る）：
+//!
+//! 1. パイプを個別のアクセス権（`FILE_GENERIC_READ | FILE_WRITE_DATA`）で開き、所有者がサービスの SID
+//! 2. `ping` が `mode: service`・`enrolled: true`
+//! 3. 署名で解錠できる（Windows Hello 1 回目）
+//! 4. 同じ署名の送り直しは断られる（`denied`）
+//! 5. 承認の要求のあとに `lock` すると、その署名は断られる（`locked`。Windows Hello 2 回目）
+//! 6. もう一度解錠し（3 回目）、高機密の Vault（[`SELFTEST_VAULT`]）に鍵を預け（4 回目）、その鍵で作った
+//!    エンベロープを復号して元の平文に戻る（5 回目）。高機密の Vault にするには、`enroll --policy` で
+//!    `res/selftest-policy.json` を置いておく
+//! 7. 預けた鍵を消し（6 回目）、ロックする
+//!
+//! ほかの使い方（実機の手順で使う）：
+//!
+//! - `selftest unlock`：署名で解錠し、ロックせずに終わる（ログオフでロックされるかの確かめ）
+//! - `selftest status`：`status` の応答のうち、ロックの状態を出す
+//! - `selftest delete-keys`：承認の鍵（`serk-approval-v1`）と、承認ヘルパーの `--self-check` の鍵を消す（後片付け）
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::process::ExitCode;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use serde_json::{Value, json};
+use serk_core::{Aad, SymmetricKey};
+use windows::Security::Credentials::KeyCredential;
+use windows::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+
+use super::hello;
+use super::pipe::{is_named_pipe_client, owner_is_service};
+use super::sys::lookup_account_sid;
+use crate::approval::{APPROVAL_KEY_NAME, CHOICE_ONCE, signed_message};
+use crate::pipe::{SERVICE_ACCOUNT, SERVICE_PIPE_NAME};
+
+/// 自己テストで高機密として扱う Vault（`res/selftest-policy.json`）。
+pub const SELFTEST_VAULT: &str = "serk-selftest-prod";
+const KEY_ID: &str = "serk-selftest:1";
+const ITEM_ID: &str = "selftest-item";
+
+/// `FILE_GENERIC_READ | FILE_WRITE_DATA`（ADR 0011 の 2 の、パイプの開き方）。
+const PIPE_ACCESS: u32 = 0x0012_0089 | 0x0000_0002;
+
+struct Client {
+    reader: BufReader<File>,
+    writer: File,
+    key: KeyCredential,
+    failed: usize,
+}
+
+fn check(c: &mut Client, label: &str, ok: bool, detail: impl std::fmt::Display) {
+    if ok {
+        println!("[OK] {label}");
+    } else {
+        c.failed += 1;
+        println!("[NG] {label}: {detail}");
+    }
+}
+
+impl Client {
+    fn call(&mut self, req: &Value) -> Result<Value, String> {
+        let mut line = req.to_string();
+        line.push('\n');
+        self.writer
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("送れません: {e}"))?;
+        let mut out = String::new();
+        self.reader
+            .read_line(&mut out)
+            .map_err(|e| format!("受け取れません: {e}"))?;
+        serde_json::from_str(&out).map_err(|e| format!("応答を解釈できません: {e}"))
+    }
+
+    /// 承認の要求に署名する（Windows Hello が出る）。送り直す要求を返す。
+    fn sign(&mut self, req: &Value, resp: &Value) -> Result<Value, String> {
+        let a = &resp["error"]["approval"];
+        let request = a["request"].as_str().ok_or("承認の要求がありません")?;
+        let nonce = a["nonce"].as_str().ok_or("ノンスがありません")?;
+        let shown: Value = serde_json::from_str(request).map_err(|e| e.to_string())?;
+        println!(
+            "  承認の要求: {} / {}",
+            shown["prompt"]["heading"].as_str().unwrap_or(""),
+            shown["prompt"]["body"]
+                .as_str()
+                .unwrap_or("")
+                .replace('\n', " / ")
+        );
+        println!("  Windows Hello で本人確認してください");
+        let sig = hello::sign(
+            &self.key,
+            None,
+            &signed_message(request.as_bytes(), CHOICE_ONCE),
+        )
+        .map_err(|e| e.message)?;
+        let mut resend = req.clone();
+        resend["approval"] = json!({
+            "nonce": nonce,
+            "choice": CHOICE_ONCE,
+            "signature": B64.encode(&*sig),
+        });
+        Ok(resend)
+    }
+
+    /// 承認が要れば署名して送り直す。最後の応答と、承認が要ったかを返す。
+    fn approved(&mut self, req: &Value) -> Result<(Value, bool), String> {
+        let resp = self.call(req)?;
+        if resp["error"]["code"] != "approval_required" {
+            return Ok((resp, false));
+        }
+        let resend = self.sign(req, &resp)?;
+        Ok((self.call(&resend)?, true))
+    }
+}
+
+const KEYS_TO_DELETE: &[&str] = &[APPROVAL_KEY_NAME, "serk-approval-selfcheck-v1"];
+
+pub fn main(args: &[String]) -> ExitCode {
+    let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => run(),
+        ["unlock"] => unlock_only(),
+        ["status"] => status_only(),
+        ["delete-keys"] => delete_keys(),
+        _ => Err("使い方: serk-win-agent.exe selftest [unlock | status | delete-keys]".into()),
+    };
+    match r {
+        Ok(0) => {
+            println!("すべて OK");
+            ExitCode::SUCCESS
+        }
+        Ok(n) => {
+            println!("NG が {n} 件あります");
+            ExitCode::from(3)
+        }
+        Err(e) => {
+            eprintln!("serk-win-agent selftest: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// サービスのパイプにつなぎ、所有者を確かめる。
+fn connect() -> Result<Client, String> {
+    let pipe = OpenOptions::new()
+        .access_mode(PIPE_ACCESS)
+        .security_qos_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0)
+        .open(SERVICE_PIPE_NAME)
+        .map_err(|e| format!("サービスのパイプを開けません（サービスは動いていますか）: {e}"))?;
+    if !is_named_pipe_client(&pipe) {
+        return Err("開いたものが Named Pipe ではありません".into());
+    }
+    let service = lookup_account_sid(SERVICE_ACCOUNT)?;
+    if !owner_is_service(&pipe, &service)? {
+        return Err("パイプの所有者がサービスの SID ではないので、何も送りません".into());
+    }
+    let key = hello::open_existing(APPROVAL_KEY_NAME).map_err(|e| e.message)?;
+    Ok(Client {
+        reader: BufReader::new(pipe.try_clone().map_err(|e| e.to_string())?),
+        writer: pipe,
+        key,
+        failed: 0,
+    })
+}
+
+fn unlock_only() -> Result<usize, String> {
+    let mut c = connect()?;
+    let (v, _) = c.approved(&json!({"v": 2, "cmd": "unlock"}))?;
+    check(&mut c, "解錠できる", v["result"]["unlocked"] == true, &v);
+    Ok(c.failed)
+}
+
+fn status_only() -> Result<usize, String> {
+    let mut c = connect()?;
+    let v = c.call(&json!({"v": 2, "cmd": "status"}))?;
+    let locked = v["result"]["locked"]
+        .as_bool()
+        .ok_or_else(|| format!("status の応答が想定と違います: {v}"))?;
+    println!("{}", if locked { "ロック中" } else { "解錠中" });
+    Ok(0)
+}
+
+fn delete_keys() -> Result<usize, String> {
+    use windows::Security::Credentials::KeyCredentialManager;
+    for name in KEYS_TO_DELETE {
+        match KeyCredentialManager::DeleteAsync(&windows::core::HSTRING::from(*name))
+            .and_then(|op| op.join())
+        {
+            Ok(()) => println!("Windows Hello の鍵 {name} を消しました"),
+            Err(e) => println!("Windows Hello の鍵 {name} は消せません（無いかもしれません）: {e}"),
+        }
+    }
+    Ok(0)
+}
+
+fn run() -> Result<usize, String> {
+    // 1. パイプ（所有者がサービスの SID でなければ、connect が何も送らずに止まる）
+    let mut c = connect()?;
+    check(&mut c, "1 パイプの所有者がサービスの SID", true, "");
+
+    // 2. ping
+    let v = c.call(&json!({"v": 2, "cmd": "ping"}))?;
+    let ok = v["result"]["mode"] == "service" && v["result"]["enrolled"] == true;
+    check(&mut c, "2 ping が mode: service・enrolled: true", ok, &v);
+    if !ok {
+        return Ok(c.failed);
+    }
+
+    // 3〜4. 解錠と、同じ署名の送り直し
+    c.call(&json!({"v": 2, "cmd": "lock"}))?;
+    let unlock = json!({"v": 2, "cmd": "unlock"});
+    let first = c.call(&unlock)?;
+    check(
+        &mut c,
+        "3a 解錠に承認の要求が返る",
+        first["error"]["code"] == "approval_required",
+        &first,
+    );
+    let signed = c.sign(&unlock, &first)?;
+    let v = c.call(&signed)?;
+    check(
+        &mut c,
+        "3b 署名で解錠できる",
+        v["result"]["unlocked"] == true,
+        &v,
+    );
+    let v = c.call(&signed)?;
+    check(
+        &mut c,
+        "4 同じ署名の送り直しは断られる",
+        v["error"]["code"] == "denied",
+        &v,
+    );
+
+    // 5. 承認の要求のあとに lock
+    c.call(&json!({"v": 2, "cmd": "lock"}))?;
+    let pending = c.call(&unlock)?;
+    let signed = c.sign(&unlock, &pending)?;
+    c.call(&json!({"v": 2, "cmd": "lock"}))?;
+    let v = c.call(&signed)?;
+    check(
+        &mut c,
+        "5 承認の要求のあとに lock すると、その署名は断られる",
+        v["error"]["code"] == "locked",
+        &v,
+    );
+
+    // 6. 解錠し直し、高機密の Vault に鍵を預けて復号する
+    let (v, _) = c.approved(&unlock)?;
+    check(
+        &mut c,
+        "6a もう一度解錠できる",
+        v["result"]["unlocked"] == true,
+        &v,
+    );
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw).map_err(|_| "乱数を取れません".to_string())?;
+    let vault_key = SymmetricKey::from_bytes(raw);
+    let store = json!({
+        "v": 2, "cmd": "store_key", "key_id": KEY_ID, "vault_id": SELFTEST_VAULT,
+        "material": B64.encode(raw), "persist": false,
+    });
+    let (v, prompted) = c.approved(&store)?;
+    check(
+        &mut c,
+        "6b 鍵を預けられる",
+        v["result"]["stored"] == true,
+        &v,
+    );
+    check(
+        &mut c,
+        "6c 高機密の Vault なので承認が要った（要らなければ enroll --policy を確かめる）",
+        prompted && v["result"]["via"] == "prompt",
+        &v,
+    );
+    let plaintext = b"serk selftest";
+    let env = serk_core::encrypt(
+        &vault_key,
+        plaintext,
+        &Aad::item(SELFTEST_VAULT, ITEM_ID, 1),
+    )
+    .map_err(|e| e.to_string())?;
+    let decrypt = json!({
+        "v": 2, "cmd": "decrypt", "key_id": KEY_ID, "item_id": ITEM_ID,
+        "revision": 1, "envelope": env.to_string(),
+    });
+    let (v, _) = c.approved(&decrypt)?;
+    check(
+        &mut c,
+        "6d 預けた鍵で復号して、元の平文に戻る",
+        v["result"]["plaintext"] == B64.encode(plaintext),
+        &v,
+    );
+
+    // 7. 片付け
+    let (v, _) = c.approved(&json!({"v": 2, "cmd": "forget_keys", "key_ids": [KEY_ID]}))?;
+    check(
+        &mut c,
+        "7a 預けた鍵を消せる",
+        v["result"]["forgotten"] == 1,
+        &v,
+    );
+    let v = c.call(&json!({"v": 2, "cmd": "lock"}))?;
+    check(&mut c, "7b ロックできる", v["result"]["locked"] == true, &v);
+    Ok(c.failed)
+}
