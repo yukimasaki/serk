@@ -15,6 +15,38 @@ export type KdfParams = {
   salt: string;
 };
 
+/** Argon2id のコスト（ソルトなし）。 */
+export type KdfCost = {
+  memory_kib: number;
+  iterations: number;
+  parallelism: number;
+};
+
+/** 鍵導出の第 2 段のパラメータ（ADR 0012）。ソルトは base64url の 16 バイト。 */
+export type MasterKdf = KdfCost & {
+  /** base64url */
+  salt: string;
+};
+
+/** `GET /account/master-kdf` の応答。 */
+export type MasterKdfState = {
+  /** Master Key の世代。0 は v1（第 2 段なし）。 */
+  master_key_generation: number;
+  /** 今の第 2 段のパラメータ。v1 なら `null`。 */
+  master_kdf: MasterKdf | null;
+  /** サーバの目標。設定が無ければ `null`。 */
+  master_kdf_target: KdfCost | null;
+};
+
+/** 第 2 段の切り替えで送る、1 つの Vault の新しいラップ。 */
+export type VaultRewrap = {
+  vault_id: string;
+  generation: number;
+  version: number;
+  key_epoch: number;
+  wrapped_key: string;
+};
+
 export type TokenResponse = {
   session_id: string;
   token_type: string;
@@ -64,6 +96,8 @@ export type SyncPage = {
   vaults: ServerVault[];
   items: ServerItem[];
   deleted: Deleted[];
+  /** 応答を作ったときの Master Key の世代（ADR 0012）。ほかの端末が第 2 段を切り替えたら進む。 */
+  master_key_generation?: number;
 };
 
 /** 保留中の Vault Key のローテーション（ADR 0013）。 */
@@ -252,9 +286,21 @@ export class ApiClient {
     return this.request("POST", "/auth/kdf-params", { body: { email }, anonymous: true });
   }
 
-  register(email: string, kdf: KdfParams, authKey: string): Promise<unknown> {
+  /** 新しく登録するときの第 2 段の目標（設定が無ければ `null`）。 */
+  async registrationParams(): Promise<KdfCost | null> {
+    const res = await this.request<{ master_kdf_target: KdfCost | null }>("GET", "/auth/registration-params", {
+      anonymous: true,
+    });
+    return res.master_kdf_target ?? null;
+  }
+
+  /** `masterKdf` はサーバに目標があるときだけ付ける（無ければ v1 で作る）。 */
+  register(email: string, kdf: KdfParams, authKey: string, masterKdf: MasterKdf | null = null): Promise<unknown> {
     return this.request("POST", "/auth/register", {
-      body: { email, kdf, auth_key: authKey },
+      body:
+        masterKdf === null
+          ? { email, kdf, auth_key: authKey }
+          : { email, kdf, master_kdf: masterKdf, auth_key: authKey },
       anonymous: true,
     });
   }
@@ -275,6 +321,28 @@ export class ApiClient {
     }
   }
 
+  // ---- 鍵導出の第 2 段（ADR 0012） ----
+
+  masterKdf(): Promise<MasterKdfState> {
+    return this.request("GET", "/account/master-kdf");
+  }
+
+  /** 第 2 段を切り替える。`vaults` は預けたラップとあわせて全 Vault。成功したら新しい世代を返す。 */
+  async switchMasterKdf(expectedGeneration: number, masterKdf: MasterKdf, vaults: VaultRewrap[]): Promise<number> {
+    const res = await this.request<{ master_key_generation: number }>("POST", "/account/master-kdf", {
+      body: { expected_generation: expectedGeneration, master_kdf: masterKdf, vaults },
+    });
+    return res.master_key_generation;
+  }
+
+  /** 切り替えで送るラップの一部を預ける（全 Vault が 1 つの本文に収まらないとき）。 */
+  async stageMasterKdfVaults(expectedGeneration: number, masterKdf: MasterKdf, vaults: VaultRewrap[]): Promise<number> {
+    const res = await this.request<{ staged: number }>("POST", "/account/master-kdf/staged-vaults", {
+      body: { expected_generation: expectedGeneration, master_kdf: masterKdf, vaults },
+    });
+    return res.staged;
+  }
+
   // ---- 同期・Vault・アイテム ----
 
   /**
@@ -285,7 +353,13 @@ export class ApiClient {
     return this.request("GET", `/sync?since=${since}`, continuation === null ? {} : { continuation });
   }
 
-  createVault(body: { id: string; encrypted_metadata: string; wrapped_key: string }): Promise<ServerVault> {
+  /** `master_key_generation` は、ラップに使った Master Key の世代（ADR 0012 の 5-1）。 */
+  createVault(body: {
+    id: string;
+    encrypted_metadata: string;
+    wrapped_key: string;
+    master_key_generation: number;
+  }): Promise<ServerVault> {
     return this.request("POST", "/vaults", { body });
   }
 
@@ -345,7 +419,7 @@ export class ApiClient {
   beginRotation(
     vaultId: string,
     version: number,
-    body: { key_epoch: number; wrapped_key: string; encrypted_metadata: string },
+    body: { key_epoch: number; wrapped_key: string; encrypted_metadata: string; master_key_generation: number },
   ): Promise<ServerRotation> {
     return this.request("POST", `/vaults/${enc(vaultId)}/rotation`, { body, ifMatch: version });
   }

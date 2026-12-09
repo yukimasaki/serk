@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from "react";
+import { useId, useState, useSyncExternalStore, type FormEvent } from "react";
 import { ApiError, type ApiClient } from "../api/client";
 import { loadWasm } from "../wasm";
 import { VaultSession, describeAuthError, newSecretKey, registerAccount } from "../vault/session";
@@ -246,6 +246,7 @@ function RegisterFlow({
 }
 
 export function UnlockScreen({ session, onLogout }: { session: VaultSession; onLogout: () => void }) {
+  const { lockReason } = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -269,6 +270,7 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
       <form className="card" onSubmit={submit} aria-labelledby="unlock-title">
         <h2 id="unlock-title">ロック中</h2>
         <p className="muted">{session.email}</p>
+        {lockReason && <p role="status" className="notice notice-info">{lockReason}</p>}
         <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
         <SecretKeyInput value={secretKey} onChange={setSecretKey} />
         {error && <p role="alert" className="notice notice-error">{error}</p>}

@@ -3,15 +3,44 @@
  *
  * 鍵は `Keyring` の中（WASM メモリ）にだけ置き、JavaScript には渡さない。
  */
-import init, { Keyring, format_secret_key, generate_secret_key, parse_secret_key } from "./pkg/serk_wasm.js";
+import init, {
+  KdfFirstStage,
+  Keyring,
+  check_base_kdf_cost,
+  check_master_kdf_cost,
+  format_secret_key,
+  generate_master_kdf_salt,
+  generate_secret_key,
+  parse_secret_key,
+} from "./pkg/serk_wasm.js";
 
-export { Keyring, format_secret_key, generate_secret_key, parse_secret_key };
+export {
+  KdfFirstStage,
+  Keyring,
+  check_base_kdf_cost,
+  check_master_kdf_cost,
+  format_secret_key,
+  generate_master_kdf_salt,
+  generate_secret_key,
+  parse_secret_key,
+};
 
 /** WASM の読み込みに失敗した（通信の失敗など）。もう一度呼べば読み込み直す。 */
 export class WasmLoadError extends Error {
   constructor() {
     super("読み込みに失敗しました。もう一度お試しください。");
     this.name = "WasmLoadError";
+  }
+}
+
+/**
+ * 鍵導出（Argon2id）の作業領域を、この端末のブラウザで確保できなかった（WASM のメモリが足りない、
+ * Worker がメモリ不足で止まった）。アカウントのコストが、この端末で開ける範囲を超えている。
+ */
+export class KdfUnavailableError extends Error {
+  constructor() {
+    super("この端末のブラウザでは、このアカウントの鍵導出に必要なメモリを確保できないため、開けません。");
+    this.name = "KdfUnavailableError";
   }
 }
 

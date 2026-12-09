@@ -6,9 +6,21 @@
  * Vault Key を開けたかどうかだけ。受け取ったパスワード・Secret Key・平文のバイト列は、使い終わったら
  * ゼロで埋める。
  */
-import { Keyring, WasmLoadError, loadWasm } from "./index";
+import { KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, loadWasm } from "./index";
 
 export type KeyringRequest = { id: number; op: string; handle?: number; args: unknown[] };
+
+/** Worker が読み込めたことを知らせる応答の `id`（呼び出しの `id` は 1 から振る）。 */
+export const READY_ID = 0;
+
+/** 第 2 段のパラメータ（ソルトは 16 バイト）。`null` は v1（第 2 段なし）。 */
+export type MasterKdfArgs = { memoryKib: number; iterations: number; parallelism: number; salt: Uint8Array } | null;
+
+/** 鍵導出（Argon2id）の操作。作業領域を確保できなければ `KdfUnavailableError` にする。 */
+export const DERIVE_OPS = new Set(["derive", "derive_first_stage", "stage_keyring"]);
+
+/** `serk-core` の `Error::KeyDerivation` の文（作業領域を確保できなかったとき）。 */
+const KEY_DERIVATION_FAILED = "鍵導出に失敗しました";
 
 export type KeyringResponse =
   | { id: number; ok: true; value: unknown }
@@ -32,15 +44,29 @@ function wipe(...values: unknown[]): void {
 
 export class KeyringHost {
   private keyrings = new Map<number, Keyring>();
+  /** 鍵導出の第 1 段の結果（パスワードは持たない。ADR 0012）。ハンドルは鍵束と同じ数の並び。 */
+  private stages = new Map<number, KdfFirstStage>();
   private nextHandle = 1;
 
   async handle(req: KeyringRequest): Promise<KeyringResponse> {
     try {
       return { id: req.id, ok: true, value: await this.run(req) };
     } catch (err) {
-      const name = err instanceof WasmLoadError ? "WasmLoadError" : "KeyringError";
       const message = err instanceof Error ? err.message : String(err);
-      return { id: req.id, ok: false, name, message };
+      // コストは呼び出し側が `serk-core` の範囲で検査してから渡すので、鍵導出の失敗は作業領域
+      // （WASM のメモリ）を確保できなかったことを指す。
+      const name =
+        err instanceof WasmLoadError
+          ? "WasmLoadError"
+          : DERIVE_OPS.has(req.op) && message === KEY_DERIVATION_FAILED
+            ? "KdfUnavailableError"
+            : "KeyringError";
+      return {
+        id: req.id,
+        ok: false,
+        name,
+        message: name === "KdfUnavailableError" ? new KdfUnavailableError().message : message,
+      };
     }
   }
 
@@ -50,8 +76,60 @@ export class KeyringHost {
     return keyring;
   }
 
+  private stage(handle: number | undefined): KdfFirstStage {
+    const stage = handle === undefined ? undefined : this.stages.get(handle);
+    if (!stage) throw new Error("鍵導出の結果は消去済みです");
+    return stage;
+  }
+
+  private add(keyring: Keyring): number {
+    const h = this.nextHandle++;
+    this.keyrings.set(h, keyring);
+    return h;
+  }
+
   private async run({ op, handle, args }: KeyringRequest): Promise<unknown> {
     switch (op) {
+      case "derive_first_stage": {
+        const [password, secretKey, memoryKib, iterations, parallelism, salt] = args as [
+          Uint8Array,
+          Uint8Array,
+          number,
+          number,
+          number,
+          Uint8Array,
+        ];
+        try {
+          await loadWasm();
+          const stage = KdfFirstStage.derive(password, secretKey, memoryKib, iterations, parallelism, salt);
+          const h = this.nextHandle++;
+          this.stages.set(h, stage);
+          return h;
+        } finally {
+          wipe(password, secretKey);
+        }
+      }
+      case "stage_take_auth_key":
+        return this.stage(handle).take_auth_key();
+      case "stage_keyring": {
+        // 認証のあとに取った第 2 段のパラメータで鍵束を作る（同じ第 1 段から何度でも作れる）。
+        const stage = this.stage(handle);
+        const master = args[0] as MasterKdfArgs;
+        return this.add(
+          master === null
+            ? stage.keyring_v1()
+            : stage.keyring_v2(master.memoryKib, master.iterations, master.parallelism, master.salt),
+        );
+      }
+      case "stage_free": {
+        const stage = handle === undefined ? undefined : this.stages.get(handle);
+        if (stage) {
+          this.stages.delete(handle!);
+          stage.clear();
+          stage.free();
+        }
+        return undefined;
+      }
       case "derive": {
         const [password, secretKey, memoryKib, iterations, parallelism, salt] = args as [
           Uint8Array,
@@ -63,10 +141,7 @@ export class KeyringHost {
         ];
         try {
           await loadWasm();
-          const keyring = Keyring.derive(password, secretKey, memoryKib, iterations, parallelism, salt);
-          const h = this.nextHandle++;
-          this.keyrings.set(h, keyring);
-          return h;
+          return this.add(Keyring.derive(password, secretKey, memoryKib, iterations, parallelism, salt));
         } finally {
           wipe(password, secretKey);
         }
@@ -101,6 +176,22 @@ export class KeyringHost {
       case "close_vault":
         keyring.close_vault(args[0] as string);
         return undefined;
+      case "rewrap_vaults": {
+        // 開いてある Vault Key を、別の鍵束（第 2 段の切り替えの候補）の Master Key でラップし直す。
+        // 候補の Master Key で取り出して元の鍵と一致することを、Rust の側で確かめてある。
+        const [target, list] = args as [number, { vaultId: string; keyEpoch: number }[]];
+        const candidate = this.keyring(target);
+        return list.map(({ vaultId, keyEpoch }) => keyring.rewrap_vault_for(candidate, vaultId, BigInt(keyEpoch)));
+      }
+      case "adopt_master": {
+        // 別の鍵束の Master Key をこの鍵束に移し、移し終えた鍵束は捨てる。
+        const source = args[0] as number;
+        const from = this.keyring(source);
+        keyring.adopt_master(from);
+        this.keyrings.delete(source);
+        from.free();
+        return undefined;
+      }
       case "forget_vault":
         keyring.forget_vault(args[0] as string);
         return undefined;

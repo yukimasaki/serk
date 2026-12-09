@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { utf8 } from "../lib/encoding";
-import { generate_secret_key } from "./index";
-import { KeyringHost, type KeyringRequest, type KeyringResponse } from "./keyringHost";
-import { KeyringClient, inProcessTransport, keyringClient } from "./remoteKeyring";
+import { KdfUnavailableError, generate_secret_key } from "./index";
+import { KeyringHost, READY_ID, type KeyringRequest, type KeyringResponse } from "./keyringHost";
+import { KeyringClient, inProcessTransport, keyringClient, resetKeyringClientForTests } from "./remoteKeyring";
 
 const KDF = { memory_kib: 8192, iterations: 1, parallelism: 1 };
 
@@ -10,6 +10,8 @@ const KDF = { memory_kib: 8192, iterations: 1, parallelism: 1 };
 class FakeWorker {
   static created: FakeWorker[] = [];
   static failToLoad = false;
+  /** 読み込めたあと、次の鍵導出の途中で止まる（ブラウザがメモリ不足で Worker を止めたことにする）。 */
+  static crashOnDerive = false;
   onmessage: ((e: MessageEvent<KeyringResponse>) => void) | null = null;
   onerror: ((e: Event) => void) | null = null;
   readonly url: string;
@@ -21,12 +23,16 @@ class FakeWorker {
     this.url = String(url);
     this.options = options;
     FakeWorker.created.push(this);
+    // 実物の Worker と同じく、読み込めたら知らせる。
+    if (!FakeWorker.failToLoad) {
+      setTimeout(() => this.onmessage?.(new MessageEvent("message", { data: { id: READY_ID, ok: true, value: null } })), 0);
+    }
   }
 
   postMessage(data: KeyringRequest, transfer: Transferable[] = []) {
     const copy = structuredClone(data, { transfer });
     this.received.push(copy);
-    if (FakeWorker.failToLoad) {
+    if (FakeWorker.failToLoad || (FakeWorker.crashOnDerive && copy.op === "derive_first_stage")) {
       setTimeout(() => this.onerror?.(new Event("error")), 0);
       return;
     }
@@ -38,6 +44,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
   FakeWorker.created = [];
   FakeWorker.failToLoad = false;
+  FakeWorker.crashOnDerive = false;
+  resetKeyringClientForTests();
 });
 
 describe("KeyringClient", () => {
@@ -97,5 +105,51 @@ describe("KeyringClient", () => {
     const second = keyringClient();
     expect(second).not.toBe(first);
     await expect(second.derive(utf8("pw"), generate_secret_key(), KDF, new Uint8Array(16))).resolves.toBeDefined();
+  });
+
+  it("読み込めたあと、鍵導出の途中で Worker が止まったら KdfUnavailableError にする", async () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    FakeWorker.crashOnDerive = true;
+    const client = keyringClient();
+    // 読み込めたことの知らせを受け取ってから導出する。
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await expect(
+      client.deriveFirstStage(utf8("pw"), generate_secret_key(), KDF, new Uint8Array(16)),
+    ).rejects.toBeInstanceOf(KdfUnavailableError);
+    // 止まった Worker は作り直す。
+    FakeWorker.crashOnDerive = false;
+    expect(keyringClient()).not.toBe(client);
+  });
+
+  it("第 1 段から鍵束を作り、ほかの鍵束の Master Key でラップし直して入れ替える", async () => {
+    const client = new KeyringClient(inProcessTransport());
+    const password = utf8("pw");
+    const stage = await client.deriveFirstStage(password, generate_secret_key(), KDF, new Uint8Array(16));
+    expect(password.byteLength).toBe(0);
+    expect(await stage.takeAuthKey()).toHaveLength(32);
+    await expect(stage.takeAuthKey()).rejects.toThrow();
+
+    const current = await stage.keyring(null);
+    const wrappedV1 = await current.createVaultKey("v1");
+    const salt = new Uint8Array(16).fill(7);
+    const candidate = await stage.keyring({ memoryKib: 16, iterations: 1, parallelism: 1, salt });
+    const [rewrapped] = await current.rewrapVaults(candidate, [{ vaultId: "v1", keyEpoch: 1 }]);
+    expect(rewrapped).not.toBe(wrappedV1);
+    // 開いていない Vault はラップし直せない。
+    await expect(current.rewrapVaults(candidate, [{ vaultId: "v2", keyEpoch: 1 }])).rejects.toThrow();
+
+    await current.adoptMaster(candidate);
+    await expect(candidate.openVault("v1", 1, rewrapped!)).rejects.toThrow();
+    expect(await current.openVault("v1", 1, rewrapped!)).toBe(true);
+    expect(await current.openVault("v1", 1, wrappedV1)).toBe(false);
+
+    // 作業領域を確保できないコストは、Worker を止めずに KdfUnavailableError になる。
+    await expect(
+      stage.keyring({ memoryKib: 2 * 1024 * 1024, iterations: 1, parallelism: 1, salt }),
+    ).rejects.toBeInstanceOf(KdfUnavailableError);
+    expect(await (await stage.keyring(null)).openVault("v1", 1, wrappedV1)).toBe(true);
+
+    stage.free();
+    await expect(stage.keyring(null)).rejects.toThrow();
   });
 });
