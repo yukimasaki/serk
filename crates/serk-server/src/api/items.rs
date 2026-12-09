@@ -608,6 +608,30 @@ mod tests {
         );
     }
 
+    /// アイテムの完全削除（外部キーの連鎖で `item_pk` から一時保存を消す）は、一時保存の
+    /// 両方のテーブルを索引で探す（全件を読まない）。
+    #[tokio::test]
+    async fn staged_rotation_rows_are_found_by_item() {
+        let pool = crate::db::connect_in_memory().await.unwrap();
+        for table in ["vault_rotation_items", "vault_rotation_revisions"] {
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE item_pk = ?"
+            ))
+            .bind(1)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
+            assert!(
+                detail
+                    .iter()
+                    .any(|d| d.starts_with(&format!("SEARCH {table} USING"))
+                        && d.contains("item_pk=?")),
+                "{detail:?}"
+            );
+        }
+    }
+
     /// 一覧の境目のクエリも、索引だけを番号順に読む。
     #[tokio::test]
     async fn list_boundary_query_reads_only_the_covering_index() {

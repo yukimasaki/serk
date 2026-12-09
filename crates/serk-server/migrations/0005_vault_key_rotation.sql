@@ -41,3 +41,8 @@ CREATE TABLE vault_rotation_revisions (
     encrypted_payload TEXT NOT NULL,
     PRIMARY KEY (vault_pk, item_pk, revision_number)
 );
+
+-- アイテムの完全削除（外部キーの連鎖）と履歴の削除は `item_pk` で一時保存を探す。主キーの先頭は
+-- `vault_pk` なので、`item_pk` を先頭にした索引が無いと、ほかの Vault の分まで全件を読む。
+CREATE INDEX vault_rotation_items_item ON vault_rotation_items (item_pk);
+CREATE INDEX vault_rotation_revisions_item ON vault_rotation_revisions (item_pk, revision_number);
