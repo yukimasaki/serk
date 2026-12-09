@@ -251,8 +251,9 @@ export class Autofill {
       throw new UserError(PAGE_CHANGED);
     }
     if (!dest || !dest.found) throw new UserError(FIELD_MISSING);
-    // フォームに属さない入力欄は、送り先をページ（入力欄のフレーム）の URL とみなし、入れるだけにする。
-    const destinationUrl = dest.destination ?? chain[chain.length - 1]!.url;
+    // フォームに属さない入力欄と、送り先を別の文書として書いていないフォーム（`action` が無い・`#`・`javascript:` など）は、
+    // 送り先をページ（入力欄のフレーム）の URL とみなして照合し、入れるだけにする。
+    const destinationUrl = dest.destination !== null && dest.explicit ? dest.destination : chain[chain.length - 1]!.url;
     // 別 origin のフレームを挟むときは、フレームと同じく送り先もホストの完全一致で照合する。
     const hostOnly = item.hostOnly || crossOrigin(chain);
     if (!this.match(item.login.urls, hostOnly, [destinationUrl])) throw new UserError(DESTINATION_MISMATCH);

@@ -35,6 +35,8 @@ const formMethod = getter<string>(HTMLFormElement.prototype, "method");
 const formEnctype = getter<string>(HTMLFormElement.prototype, "enctype");
 const formElements = getter<HTMLFormControlsCollection>(HTMLFormElement.prototype, "elements");
 const nodeIsConnected = getter<boolean>(Node.prototype, "isConnected");
+const nodeOwnerDocument = getter<Document>(Node.prototype, "ownerDocument");
+const documentUrl = getter<string>(Document.prototype, "URL");
 const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
 const textAreaValueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
 const removeChild = Node.prototype.removeChild;
@@ -122,11 +124,30 @@ export function destinationOf(form: HTMLFormElement): string {
   return formAction(form);
 }
 
-/** 送り先を属性で書いているか（送るボタンの `formaction`、無ければフォームの `action` が空でない）。 */
+function withoutFragment(url: string): string {
+  const i = url.indexOf("#");
+  return i < 0 ? url : url.slice(0, i);
+}
+
+/**
+ * 送り先を、ページと別の文書として属性で書いているか（送るボタンの `formaction`、無ければフォームの `action`）。
+ * 次のときは書いていないとみなす（JavaScript で送るサイトに多い。ADR 0014 の 4）：属性が無い・空、`#` で始まる、
+ * 解決した送り先が `javascript:`、解決した送り先がページの URL と fragment だけ違う（同じ文書を指す）。
+ */
 export function hasExplicitDestination(form: HTMLFormElement): boolean {
   const s = findSubmitter(form);
-  if (s && hasAttribute.call(s, "formaction")) return (getAttribute.call(s, "formaction") ?? "").trim() !== "";
-  return (getAttribute.call(form, "action") ?? "").trim() !== "";
+  const raw = s && hasAttribute.call(s, "formaction") ? getAttribute.call(s, "formaction") : getAttribute.call(form, "action");
+  const value = (raw ?? "").trim();
+  if (value === "" || value.startsWith("#")) return false;
+  const resolved = destinationOf(form);
+  let protocol: string;
+  try {
+    protocol = new URL(resolved).protocol;
+  } catch {
+    return false;
+  }
+  if (protocol === "javascript:") return false;
+  return withoutFragment(resolved) !== withoutFragment(documentUrl(nodeOwnerDocument(form)));
 }
 
 function methodOf(form: HTMLFormElement): string {

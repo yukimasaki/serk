@@ -214,17 +214,19 @@ test("候補が出る・入る・送られる、合わないページでは入�
       });
     }
 
-    await test.step("action の属性が無いフォームは、入れるだけにして、サイトのボタンで送るよう知らせる", async () => {
-      await page.goto(site.url(HOST, "/no-action"));
-      const popup = await openPopupFor(b, page);
-      const before = site.posted.length;
-      await popup.getByRole("button", { name: "Example を入力", exact: true }).click();
-      await expect(popup.getByRole("status")).toContainText("入力しました。サイトのボタンで送信してください。");
-      await popup.close();
-      expect(await page.inputValue("[name=username]")).toBe("alice");
-      expect(await page.inputValue("[name=password]")).toBe(SITE_PASSWORD);
-      await expectNothingPosted(site, before);
-    });
+    for (const path of ["/no-action", "/hash-action", "/js-action"]) {
+      await test.step(`${path}：送り先を別の文書として書いていないフォームは、入れるだけにして、サイトのボタンで送るよう知らせる`, async () => {
+        await page.goto(site.url(HOST, path));
+        const popup = await openPopupFor(b, page);
+        const before = site.posted.length;
+        await popup.getByRole("button", { name: "Example を入力", exact: true }).click();
+        await expect(popup.getByRole("status")).toContainText("入力しました。サイトのボタンで送信してください。");
+        await popup.close();
+        expect(await page.inputValue("[name=username]")).toBe("alice");
+        expect(await page.inputValue("[name=password]")).toBe(SITE_PASSWORD);
+        await expectNothingPosted(site, before);
+      });
+    }
 
     await test.step("アイテムで「入力のみ」を選ぶと、入れるだけで送らない", async () => {
       await page.goto(site.url(HOST, "/login"));

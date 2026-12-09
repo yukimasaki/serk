@@ -273,6 +273,15 @@ describe("Autofill.fill", () => {
     expect(pages.fills()[0]?.submit).toBe(false);
   });
 
+  it("javascript: の送り先のフォームは、ページの URL で照合して入れるだけにする", async () => {
+    const { autofill, pages } = setup();
+    pages.docs.set("doc-0", { field: { token: "t0", destination: "javascript:void(0)", explicit: false } });
+    const [m] = await autofill.candidates(7, source([item()]));
+    expect(m?.submit).toBe(false);
+    expect(await autofill.fill(m!.id, source([item()]))).toEqual({ done: false, message: NOT_SUBMITTED.noAction });
+    expect(pages.fills()[0]).toMatchObject({ destination: "javascript:void(0)", submit: false });
+  });
+
   it("候補のあとに送り先が http に変わったら、送らない", async () => {
     const { autofill, pages } = setup();
     pages.frames[0]!.url = "http://login.example.com/signin";

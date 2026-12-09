@@ -222,6 +222,31 @@ describe("PageAgent.fill", () => {
     expect(a.fill(fillMsg(field!.token, field!.destination))).toEqual({ result: "filledNotSubmitted", reason: "noAction" });
   });
 
+  it.each([
+    ["空", ""],
+    ["# で始まる", "#login"],
+    ["ページの URL と fragment だけ違う", `${PAGE}#x`],
+    ["ページの URL と同じ", PAGE],
+    ["javascript:", "javascript:void(0)"],
+  ])("action が %s のフォームは、属性が無いのと同じく入れるだけにする", (_label, action) => {
+    // jsdom の文書の URL を、送り先と比べるページの URL にする。
+    window.history.replaceState(null, "", "/");
+    load(form("/session").replace(`action="/session"`, `action="${action}"`));
+    const page = action.startsWith("http") ? action.replace(PAGE, document.URL) : action;
+    (document.getElementById("f") as HTMLFormElement).setAttribute("action", page);
+    const a = agent();
+    const { field } = a.scan();
+    expect(field?.explicit).toBe(false);
+    expect(a.fill(fillMsg(field!.token, field!.destination))).toEqual({ result: "filledNotSubmitted", reason: "noAction" });
+    expect(submitted).toEqual([]);
+  });
+
+  it("別の文書を指す action（同じ origin の別のパス）は送る", () => {
+    load(form("/session"));
+    const { field } = agent().scan();
+    expect(field?.explicit).toBe(true);
+  });
+
   it("「入れるだけ」では送らない", () => {
     load(form());
     const a = agent();
