@@ -5,6 +5,7 @@
 # Node / WebUI
 node_modules/
 web/dist/
+web/dist-approval/
 web/.vite/
 *.local
 
