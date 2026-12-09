@@ -104,7 +104,7 @@ Virtualization-based Security の enclave に Vault 鍵と復号を閉じ込め�
 - 管理者権限の無い端末のために、今の利用者のユーザーで動くエージェントを user モードとして残す（7）
 - 解錠は、新しいノンスへの Windows Hello の署名をサービスが確かめる形に変え、既存の利用者は `serk agent migrate` で移す（5、7）
 - 承認ダイアログの文面の偽装は、SECURITY.md の「守らないもの」に書く（6）
-- 配布の形は、WiX v6 の MSI を正本にし、1 回の昇格で MSI と `serk-agent enroll --setup` を続けて流す `serk-setup.exe`（MSI を埋め込む）を入口にする（[#47](https://github.com/yukimasaki/serk/issues/47)、#44）。コード署名は、公開して最初のリリースを出したあとに申し込む（#51）。winget は、署名つきの最初のリリースのあとにする
+- 配布の形は、WiX v6 の MSI を正本にし、1 回の昇格で MSI と `serk-win-agent.exe enroll --setup`（`%ProgramFiles%\serk` に置いたもの）を続けて流す `serk-setup.exe`（MSI を埋め込む）を入口にする（[#47](https://github.com/yukimasaki/serk/issues/47)、#44）。コード署名は、公開して最初のリリースを出したあとに申し込む（#51）。winget は、署名つきの最初のリリースのあとにする
 
 ### 1. 構成
 
@@ -266,10 +266,10 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 
 インストーラー（段取り 6）を作るときに、「決定」の配布の形と、1 のフォルダの所有者の文を改め、本文に書いていない次のことを決めた。
 
-- **配布の形**：#47 で、WiX v6 の MSI を正本にすると決めた。MSI の必須の段に `enroll` は置けない（winget は MSI を silent で流す）ので、1 回の昇格で `msiexec` と `serk-agent enroll --setup` を続けて流し、置いたブリッジでサービスにつないで確かめる `serk-setup.exe`（MSI を埋め込む）を入口にする。MSI だけを入れた利用者は、あとで昇格した `enroll` を流す
+- **配布の形**：#47 で、WiX v6 の MSI を正本にすると決めた。MSI の必須の段に `enroll` は置けない（winget は MSI を silent で流す）ので、1 回の昇格で `msiexec` と `serk-win-agent.exe enroll --setup` を続けて流し、置いたブリッジでサービスにつないで確かめる `serk-setup.exe`（MSI を埋め込む）を入口にする。MSI だけを入れた利用者は、あとで昇格した `serk-win-agent.exe enroll` を流す（この ADR のほかの節の `serk-agent enroll` は、このコマンドを指す）
 - **フォルダの DACL は MSI の `LockPermissions`・`MsiLockPermissionsEx` で付けない**：どちらも既にあるフォルダにも DACL を当てるので、同じユーザーのコードが先に作ったフォルダを「直して使う」ことになり、1 の「止まる」と食い違う。代わりに、MSI の SYSTEM のカスタムアクションで 2 つの確かめを流す。ファイルを置く前に `installer prepare` が `%ProgramFiles%\serk` と `%ProgramData%\serk\agent` を作るか確かめ（知らないファイルがある、所有者・DACL・リパースポイントが規則に合わない、MSI の置き場所が `%ProgramFiles%\serk` でない、のどれかなら止まる）、置いたあとサービスを登録して起動する前に `installer verify` が置き場所とファイルの DACL を確かめる（段取り 6 の「置いたあとの DACL の確かめ」）。止まれば MSI は巻き戻す
-- **サービスの SID を名前から計算する**：`installer prepare` はサービスを登録する前に流れるので、`LookupAccountName` で仮想アカウントの SID を引けない。仮想アカウントの SID は名前から決まる（`S-1-5-80-` ＋ 大文字にした名前の UTF-16LE の SHA-1）ので、計算で出す。登録されていれば（アップグレード）、引いた SID と同じかも確かめる
-- **サービスが登録されているかは SCM（`OpenServiceW`）で確かめる**：仮想アカウントの名前は、サービスを消したあとも引けることがある（#44 の実機の片付けで、`sc query` が 1060 を返し、レジストリのキーも無いのに引けた）。名前を引けるかで決めると、消したサービスを登録されているものとして扱う
+- **サービスの SID を名前から計算する**：`installer prepare` はサービスを登録する前に流れるので、`LookupAccountName` で仮想アカウントの SID を引けない。仮想アカウントの SID は名前から決まるので、計算で出す（`sc.exe showsid` と同じ値。`serk-win-agent` の `installer::virtual_account_sid`）。ハッシュするのはサービスの名前（`serk-agent`。`NT SERVICE\` は付けない）を大文字にして UTF-16LE にしたもので、その SHA-1 の 20 バイトをリトルエンディアンの 32 ビットの符号なし整数 5 つに分け、10 進で `S-1-5-80-` のあとにハイフンでつなぐ。`installer prepare` は、`LookupAccountName` で名前を引けたとき（アップグレードのときなど）だけ、引いた SID が計算と同じかも確かめる。サービスが登録されているかは判定しない
+- **サービスが登録されているかは SCM（`OpenServiceW`）で確かめる**（`serk-win-agent.exe enroll` と、開発用の `selftest delete-keys`）：仮想アカウントの名前は、サービスを消したあとも引けることがある（#44 の実機の片付けで、`sc query` が 1060 を返し、レジストリのキーも無いのに引けた）。名前を引けるかで決めると、消したサービスを登録されているものとして扱う。`enroll` は、登録されていなければ止まる
 - **アップグレードは、新しい版を入れてから古い版を外す**（MSI の `afterInstallExecute`）：古い版を先に外すと、そのあいだサービスの登録が無くなり、CLI が「サービスが無い」と見て user モードに切り替える（7）ため。新しい版を入れるあいだは、サービスは止まっているがパイプが無いだけなので、CLI は断るだけで user モードに落ちない
 - **#45 の記録の最後の行を改める**：アンインストールは、user モードのデータ（`%LOCALAPPDATA%\serk`）に触らない。MSI は SYSTEM で動き、利用者ごとのフォルダに届かない。フォルダには同じ Windows ユーザーで使うすべての serk のアカウントの鍵があり、移していないアカウントの鍵も消すことになる。消すときは、README の手順で利用者が消す（アカウントごとに `serk agent migrate` してから）
 - **1 のフォルダの所有者**：MSI のカスタムアクションは SYSTEM で動くので、`installer prepare` が作るフォルダの所有者は `BA` か `SY` になる。確かめの規則（所有者はサービスの SID・`SY`・`BA`・`TrustedInstaller` のどれか）には合うので、守りは変わらない
