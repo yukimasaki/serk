@@ -222,9 +222,22 @@ fn keys_deposited_before_the_service_are_also_forgotten_in_user_mode() {
 
     // サービスモードでログインしたアカウントなら、user モードには送らない
     let mut account = account;
-    account.agent.as_mut().unwrap().service_mode = true;
+    account.agent.as_mut().unwrap().user_mode_keys = false;
     session::forget_agent_keys(&ctx, &account).unwrap();
     assert_eq!(forgets(&fake.log()), 3);
+
+    // serk lock も、user モードのエージェントをロックする
+    let locks = |log: &[String]| log.iter().filter(|l| l.starts_with("lock")).count();
+    session::lock(&ctx).unwrap();
+    assert_eq!(locks(&fake.log()), 2);
+
+    // logout で両方から鍵を消せたら、user モードの記録を消し、次からは送らない
+    session::logout(&ctx).unwrap();
+    let account = f.home.account().unwrap();
+    assert!(!account.agent.as_ref().unwrap().user_mode_keys);
+    let before = forgets(&fake.log());
+    session::forget_agent_keys(&ctx, &account).unwrap();
+    assert_eq!(forgets(&fake.log()), before + 1);
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
 

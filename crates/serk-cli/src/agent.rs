@@ -919,6 +919,14 @@ fn detect_mode_with_sc() -> anyhow::Result<AgentMode> {
     let mounts = std::fs::read_to_string("/proc/mounts").context("/proc/mounts を読めません")?;
     let out = run_system_tool(&mounts, "sc.exe", &["qc", SERVICE_NAME])?;
     let Some(image) = sc_qc_image_path(out.status.code(), &out.stdout)? else {
+        // sc.exe の「サービスが無い」を、レジストリにサービスのキーが無いことでも確かめる
+        // （どちらも表示の言語によらない終了コードで見る）
+        let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{SERVICE_NAME}");
+        let out = run_system_tool(&mounts, "reg.exe", &["query", &key])?;
+        anyhow::ensure!(
+            out.status.code() == Some(1) && out.stdout.trim_ascii().is_empty(),
+            "サービス（{SERVICE_NAME}）の登録を確かめられません（sc.exe と reg.exe の結果が合いません）"
+        );
         return Ok(AgentMode::User);
     };
     let dir = image_dir(&image)?;
@@ -1063,10 +1071,11 @@ fn unescape_mount(s: &str) -> String {
 
 /// `sc.exe qc serk-agent` の結果から `ImagePath`（`BINARY_PATH_NAME`）を読む。サービスが無ければ `None`。
 ///
-/// 欄の名前と `[SC] ... FAILED <番号>:` の行は、表示の言語によらず英語で出る。WSL の interop は
-/// 終了コードを 8 ビットに切り詰める（1060 は 36）ので、行の番号と合わせて判定する。
+/// 「サービスが無い」は終了コード（`ERROR_SERVICE_DOES_NOT_EXIST` の 1060。WSL の interop は 8 ビットに
+/// 切り詰めるので 36）で見る（失敗の行の文は、表示の言語によって訳されることがある）。終了コードが
+/// 8 ビットに切り詰められて別のエラーと重なる見込みに備え、呼び出し側が `reg.exe` でも確かめる。
+/// `BINARY_PATH_NAME` の欄の名前は英語で出る。
 fn sc_qc_image_path(code: Option<i32>, stdout: &[u8]) -> anyhow::Result<Option<String>> {
-    const NOT_FOUND: &[u8] = b"[SC] OpenService FAILED 1060:";
     if code == Some(0) {
         // 欄の行だけを UTF-8 で読む（表示名などほかの欄は、表示の言語の文字コードのことがある）。
         // BINARY_PATH_NAME の行が UTF-8 で読めなければ、読めないとして断る
@@ -1087,8 +1096,7 @@ fn sc_qc_image_path(code: Option<i32>, stdout: &[u8]) -> anyhow::Result<Option<S
             .map(Some)
             .ok_or_else(|| anyhow::anyhow!("サービス（{SERVICE_NAME}）の ImagePath を読めません"));
     }
-    let not_found = matches!(code, Some(36) | Some(1060))
-        && stdout.windows(NOT_FOUND.len()).any(|w| w == NOT_FOUND);
+    let not_found = matches!(code, Some(36) | Some(1060));
     anyhow::ensure!(
         not_found,
         "サービス（{SERVICE_NAME}）の登録を確かめられません（sc.exe の終了コード {code:?}）"
@@ -1744,7 +1752,8 @@ mod tests {
         // ほかの失敗は、どれもエラー（user モードにしない）
         let denied = b"[SC] OpenService FAILED 5:\r\n\r\n";
         assert!(sc_qc_image_path(Some(5), denied).is_err());
-        assert!(sc_qc_image_path(Some(36), b"").is_err());
+        // 失敗の行が訳されていても、終了コードで見る（reg.exe での確かめは呼び出し側）
+        assert_eq!(sc_qc_image_path(Some(36), b"").unwrap(), None);
         assert!(sc_qc_image_path(Some(1), missing).is_err());
         assert!(sc_qc_image_path(None, missing).is_err());
         // 登録はあるのに ImagePath を読めない

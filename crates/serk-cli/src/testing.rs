@@ -381,7 +381,7 @@ impl Fixture {
         self.account.agent = Some(AgentConfig {
             bridge: fake.script.clone(),
             pipe: None,
-            service_mode: false,
+            user_mode_keys: true,
             sealed_secret_key: Some("sealed".into()),
             sealed_vault_names: None,
             stored: cache
