@@ -314,17 +314,6 @@ pub fn sign(
     sign_watching(credential, owner, watch, data)
 }
 
-/// [`sign`] の、確認のウィンドウを出さない版（`selftest` から呼ぶ）。開いた Windows Hello の
-/// ダイアログが 1 つに決まれば、前面のウィンドウを問わずに前面に出す。前面に出せるのは、
-/// このプロセスが前面に出る権利を持つとき（前面のプロセスから起動されたなど）だけ。
-#[cfg(feature = "dev-tools")]
-pub fn sign_unowned(
-    credential: &KeyCredential,
-    data: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
-    sign_watching(credential, None, Some(Watch::Any), data)
-}
-
 fn sign_watching(
     credential: &KeyCredential,
     owner: Option<HWND>,
@@ -426,8 +415,7 @@ const RETRY_POLL: Duration = Duration::from_millis(500);
 /// - 親を指定する API の経路では、ダイアログのオーナーが確認のウィンドウのときだけ（[`Watch::Owned`]）
 /// - 親を指定できない経路では、初めて見つけた時点で、前面のウィンドウが確認のウィンドウ（利用者がいま承認のボタンを押した
 ///   もの）か、そのダイアログ自身である。利用者がほかのアプリに移っていたら、そのアプリが開いた
-///   ダイアログかもしれないので何もしない（確認のウィンドウを出さない開発用の `selftest` だけは、
-///   [`Watch::Any`] でこの条件を外す）
+///   ダイアログかもしれないので何もしない
 /// - いったん決めたダイアログだけを前面に出し続ける（あとから開いたほかのダイアログは出さない）
 ///
 /// 弱点：ウィンドウクラスの名前は公開の仕様ではないので、OS の更新で変わると何もしなくなる。
@@ -447,9 +435,6 @@ enum Watch {
     /// ダイアログのオーナーがこの確認のウィンドウのとき（親を指定する API の経路。ほかのアプリの
     /// ダイアログを前面に出さないよう、前面のウィンドウでは決めない）。
     Owned(isize),
-    /// 前面のウィンドウを問わない（確認のウィンドウを出さない `selftest` だけ）。
-    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
-    Any,
 }
 
 impl Watch {
@@ -524,7 +509,7 @@ fn foreground_loop(stop: &AtomicBool, before: &[isize], watch: Watch) {
                 .filter(|&h| match watch {
                     // オーナーが確認のウィンドウのものだけを候補にする（ほかのアプリのものは数えない）
                     Watch::Owned(owner) => owned_by(h, owner),
-                    Watch::Owner(_) | Watch::Any => true,
+                    Watch::Owner(_) => true,
                 })
                 .collect();
             if let [only] = new[..] {
@@ -534,7 +519,7 @@ fn foreground_loop(stop: &AtomicBool, before: &[isize], watch: Watch) {
                         let front = unsafe { GetForegroundWindow() }.0 as isize;
                         front == owner || front == only
                     }
-                    Watch::Owned(_) | Watch::Any => true,
+                    Watch::Owned(_) => true,
                 };
                 if ours {
                     target = Some(only);

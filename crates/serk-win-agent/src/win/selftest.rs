@@ -1,11 +1,17 @@
 //! `serk-win-agent.exe selftest`：サービスモードの実機の自己テスト（cargo の feature `dev-tools` のときだけ）。
 //!
 //! 利用者のセッションで、昇格せずに流す。承認ヘルパー（#41）とブリッジの照合（#42）の代わりに、自分で
-//! サービスのパイプにつなぎ、確認のウィンドウを出さずに承認の鍵で署名して、流れを確かめる。
+//! サービスのパイプにつなぎ、承認の鍵で署名して、流れを確かめる。
+//!
+//! 署名のたびに、承認ヘルパーと同じ確認のウィンドウ（[`super::confirm`]）を出し、［今回のみ承認］が
+//! 押されてから、そのウィンドウを親にして Windows Hello を開く（#100）。WSL から起動された selftest は、
+//! 前面に出る権利を起動したときにしか持たず、1 回目の Windows Hello に入力した時点でその権利を失う。
+//! ウィンドウを出さずに Windows Hello を開くと、2 回目以降はほかのウィンドウの後ろに出ていた。
+//! ボタンのクリックで前面の権利を得てから開けば、毎回前に出せる。
 //! ヘルパーを通さずに承認の鍵へ署名を頼む経路は、ADR 0011 の 6 で「残る弱み」として認めているので、
 //! この道具があっても守りは弱くならない。それでも配布物には入れない。
 //!
-//! 確かめること（各段に `[OK]`・`[NG]` を出す。Windows Hello は 6 回出る）：
+//! 確かめること（各段に `[OK]`・`[NG]` を出す。確認のウィンドウと Windows Hello は 6 回出る）：
 //!
 //! 1. パイプを個別のアクセス権（`FILE_GENERIC_READ | FILE_WRITE_DATA`）で開き、所有者がサービスの SID
 //! 2. `ping` が `mode: service`・`enrolled: true`
@@ -32,14 +38,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 use serk_core::{Aad, SymmetricKey};
-use windows::Security::Credentials::KeyCredential;
 use windows::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::confirm::{self, Outcome};
 use super::hello;
 use super::pipe::{is_named_pipe_client, owner_is_service};
 use super::sys::lookup_account_sid;
 use crate::approval::{APPROVAL_KEY_NAME, CHOICE_ONCE, signed_message};
+use crate::engine::ConfirmText;
 use crate::pipe::{SERVICE_ACCOUNT, SERVICE_PIPE_NAME};
 
 /// 自己テストで高機密として扱う Vault（`res/selftest-policy.json`）。
@@ -53,7 +60,6 @@ const PIPE_ACCESS: u32 = 0x0012_0089 | 0x0000_0002;
 struct Client {
     reader: BufReader<File>,
     writer: File,
-    key: KeyCredential,
     failed: usize,
 }
 
@@ -81,25 +87,23 @@ impl Client {
         serde_json::from_str(&out).map_err(|e| format!("応答を解釈できません: {e}"))
     }
 
-    /// 承認の要求に署名する（Windows Hello が出る）。送り直す要求を返す。
+    /// 承認の要求に署名する（確認のウィンドウのあとに Windows Hello が出る）。送り直す要求を返す。
     fn sign(&mut self, req: &Value, resp: &Value) -> Result<Value, String> {
         let a = &resp["error"]["approval"];
         let request = a["request"].as_str().ok_or("承認の要求がありません")?;
         let nonce = a["nonce"].as_str().ok_or("ノンスがありません")?;
         let shown: Value = serde_json::from_str(request).map_err(|e| e.to_string())?;
+        let text = confirm_text(&shown);
         println!(
             "  承認の要求: {} / {}",
-            shown["prompt"]["heading"].as_str().unwrap_or(""),
-            shown["prompt"]["body"]
-                .as_str()
-                .unwrap_or("")
-                .replace('\n', " / ")
+            text.heading,
+            text.body.replace('\n', " / ")
         );
-        println!("  Windows Hello で本人確認してください");
-        // 確認のウィンドウを出さないので、開いた Windows Hello を前面に出す（#88。このプロセスが
-        // 前面に出る権利を持つときだけ効く）
-        let sig = hello::sign_unowned(&self.key, &signed_message(request.as_bytes(), CHOICE_ONCE))
-            .map_err(|e| e.message)?;
+        println!(
+            "  確認のウィンドウで［今回のみ承認］を押し、Windows Hello で本人確認してください"
+        );
+        let message = signed_message(request.as_bytes(), CHOICE_ONCE);
+        let sig = sign_confirmed(&text, message)?;
         let mut resend = req.clone();
         resend["approval"] = json!({
             "nonce": nonce,
@@ -119,6 +123,34 @@ impl Client {
         let r = self.call(&resend);
         scrub(&mut resend);
         Ok((r?, true))
+    }
+}
+
+/// 承認の要求の `prompt` から、確認のウィンドウの文面を作る（時間付きの許可は出さない）。
+fn confirm_text(shown: &Value) -> ConfirmText {
+    ConfirmText {
+        heading: format!(
+            "selftest: {}",
+            shown["prompt"]["heading"].as_str().unwrap_or("")
+        ),
+        body: shown["prompt"]["body"].as_str().unwrap_or("").to_string(),
+        approve_label: "今回のみ承認".into(),
+        timed_label: None,
+    }
+}
+
+/// 確認のウィンドウを出し、［今回のみ承認］が押されたら、そのウィンドウを親にして承認の鍵で
+/// `message` に署名させる。ボタンのクリックで前面の権利を得てから Windows Hello を開くので、
+/// 何回目でも前に出せる（#100）。
+fn sign_confirmed(text: &ConfirmText, message: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, String> {
+    let shown = confirm::confirm(text, move |hwnd, _timed| {
+        let key = hello::open_existing(APPROVAL_KEY_NAME)?;
+        hello::sign(&key, Some(hwnd), &message)
+    })
+    .map_err(|m| format!("確認のウィンドウを出せません: {m}"))?;
+    match shown {
+        Outcome::Approved { result } => result.map_err(|e| e.message),
+        Outcome::Denied(why) => Err(format!("確認のウィンドウで承認されませんでした（{why}）")),
     }
 }
 
@@ -170,11 +202,11 @@ fn connect() -> Result<Client, String> {
     if !owner_is_service(&pipe, &service)? {
         return Err("パイプの所有者がサービスの SID ではないので、何も送りません".into());
     }
-    let key = hello::open_existing(APPROVAL_KEY_NAME).map_err(|e| e.message)?;
+    // 鍵が無いことを、何も送らないうちに知らせる
+    hello::open_existing(APPROVAL_KEY_NAME).map_err(|e| e.message)?;
     Ok(Client {
         reader: BufReader::new(pipe.try_clone().map_err(|e| e.to_string())?),
         writer: pipe,
-        key,
         failed: 0,
     })
 }
