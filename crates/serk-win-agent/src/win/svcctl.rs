@@ -126,6 +126,16 @@ pub fn stop_and_delete(svc: &ScHandle) -> Result<(), String> {
     unsafe { DeleteService(svc.0) }.map_err(|e| win_err("DeleteService", &e))
 }
 
+/// サービスが SCM に登録されているか（`OpenServiceW`）。
+///
+/// `NT SERVICE\serk-agent` の名前を引けるか（`LookupAccountName`）では決めない。サービスを消したあとも、
+/// 仮想アカウントの名前は引けることがある（#44 の実機の片付けで、`sc query` が 1060 を返し、レジストリの
+/// キーも無いのに引けた）。
+pub fn is_registered() -> Result<bool, String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    Ok(open_service(&scm, SERVICE_QUERY_STATUS)?.is_some())
+}
+
 /// サービスを起動し直す（覚えている利用者の状態を、ファイルから読み直させる）。登録されていなければ何もしない。
 ///
 /// 止まっているときは、`start_if_stopped` なら起動し、そうでなければ何もしない（管理者が止めていた

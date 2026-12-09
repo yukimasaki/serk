@@ -67,7 +67,10 @@ fn run(args: &[String]) -> Result<(), String> {
     if !is_elevated()? {
         return Err("自分のアカウントのまま、管理者として（昇格して）流してください".into());
     }
-    // サービスが登録されていなければ、仮想アカウントの SID を引けない
+    // 登録されているかは SCM で確かめる（仮想アカウントの名前は、サービスを消したあとも引けることがある）
+    if !svcctl::is_registered()? {
+        return Err("サービスが登録されていません（先にインストールしてください）".into());
+    }
     let service_sid = lookup_account_sid(SERVICE_ACCOUNT)
         .map_err(|e| format!("サービスが登録されていません（先にインストールしてください）: {e}"))?
         .to_string_sid()?;

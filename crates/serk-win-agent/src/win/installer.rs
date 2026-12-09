@@ -1,10 +1,16 @@
-//! `serk-win-agent.exe installer prepare`：インストーラー（MSI）が、ファイルを置く前に流す（#44）。
+//! `serk-win-agent.exe installer prepare`・`verify`：インストーラー（MSI）が、ファイルを置く前と置いたあとに流す（#44）。
+//!
+//! `verify` は、`InstallFiles` のあと・`StartServices` の前に流し、置いたフォルダとファイルの DACL を確かめる
+//! （[`verify`]）。以下は `prepare`。
 //!
 //! MSI の deferred のカスタムアクション（`Impersonate="no"`、SYSTEM）から、`InstallFiles` と
 //! `CreateFolders` より前に呼ぶ。MSI の `LockPermissions`・`MsiLockPermissionsEx` は既にあるフォルダにも
 //! DACL を当てて「直して使う」ことになるので使わず、ここで #40 の規則で作るか確かめ、通らなければ止まる
 //! （止まると MSI は何も置かずに終わる。中身は消さない）。
 //!
+//! 0. MSI が解決した置き場所（`--install-dir "[INSTALLFOLDER]"`）が `%ProgramFiles%\serk` であることを確かめる
+//!    （`INSTALLFOLDER` を上書きして別の場所に置くと、確かめていないフォルダにサービスを登録することになり、
+//!    ブリッジもそこを使わないため）
 //! 1. `%ProgramFiles%\serk` を作る（既にあれば所有者・DACL・リパースポイントを確かめる）。中に
 //!    インストーラーが置くもの以外があれば止まる
 //! 2. `%ProgramData%\serk` と `agent` を作る（既にあれば確かめる）。サービスはまだ登録されていないので、
@@ -15,16 +21,20 @@ use std::process::ExitCode;
 
 use super::svcdir;
 use super::sys::{current_user_sid_string, is_elevated, lookup_account_sid};
-use crate::installer::{check_install_entries, virtual_account_sid};
+use crate::installer::{
+    check_install_entries, check_installed_entries, check_msi_install_dir, virtual_account_sid,
+};
 use crate::pipe::{SERVICE_ACCOUNT, SERVICE_NAME};
 use crate::svcdata::SID_SYSTEM;
 
-const USAGE: &str =
-    "使い方: serk-win-agent.exe installer prepare（インストーラーが SYSTEM で流します）";
+const USAGE: &str = "使い方: serk-win-agent.exe installer (prepare | verify) [--install-dir <MSI の置き場所>]（インストーラーが SYSTEM で流します）";
 
 pub fn main(args: &[String]) -> ExitCode {
     let r = match args {
-        [cmd] if cmd == "prepare" => prepare(),
+        [cmd] if cmd == "prepare" => prepare(None),
+        [cmd, flag, dir] if cmd == "prepare" && flag == "--install-dir" => prepare(Some(dir)),
+        [cmd] if cmd == "verify" => verify(None),
+        [cmd, flag, dir] if cmd == "verify" && flag == "--install-dir" => verify(Some(dir)),
         _ => Err(USAGE.into()),
     };
     match r {
@@ -36,19 +46,58 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
-fn prepare() -> Result<(), String> {
+fn require_admin_or_system() -> Result<(), String> {
     if !is_elevated()? && current_user_sid_string()? != SID_SYSTEM {
         return Err("管理者として（昇格して）か、SYSTEM で流してください".into());
     }
+    Ok(())
+}
 
-    // 1. 実行ファイルを置くフォルダ
-    let dir = svcdir::install_dir()?;
-    svcdir::create_install_dir(&dir)?;
+/// `%ProgramFiles%\serk` の中の名前。
+fn entries(dir: &std::path::Path) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
         names.push(entry.file_name().to_string_lossy().into_owned());
     }
+    Ok(names)
+}
+
+/// `installer verify`：MSI がファイルを置いたあと、サービスを登録して起動する前に流す（ADR 0011 の段取り 6 の
+/// 「`Program Files` に置いたあとの DACL の確かめ」）。`%ProgramFiles%\serk` とその中のファイルが、管理者だけが
+/// 書ける規則（`verify_install`）を満たし、置くものがちょうどそろっていることを確かめる。通らなければ止まり、
+/// MSI は 1603 で巻き戻す。
+fn verify(msi_dir: Option<&str>) -> Result<(), String> {
+    require_admin_or_system()?;
+    let dir = svcdir::install_dir()?;
+    if let Some(msi_dir) = msi_dir {
+        check_msi_install_dir(msi_dir, &dir.display().to_string())?;
+    }
+    if !svcdir::verify_install(&dir, true)? {
+        return Err(format!("{} がありません", dir.display()));
+    }
+    let names = entries(&dir)?;
+    check_installed_entries(names.iter().map(String::as_str))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    for name in &names {
+        if !svcdir::verify_install(&dir.join(name), false)? {
+            return Err(format!("{} がありません", dir.join(name).display()));
+        }
+    }
+    println!("{} と、置いたファイルを確かめました", dir.display());
+    Ok(())
+}
+
+fn prepare(msi_dir: Option<&str>) -> Result<(), String> {
+    require_admin_or_system()?;
+
+    // 1. 実行ファイルを置くフォルダ
+    let dir = svcdir::install_dir()?;
+    if let Some(msi_dir) = msi_dir {
+        check_msi_install_dir(msi_dir, &dir.display().to_string())?;
+    }
+    svcdir::create_install_dir(&dir)?;
+    let names = entries(&dir)?;
     check_install_entries(names.iter().map(String::as_str))
         .map_err(|e| format!("{}: {e}", dir.display()))?;
     // 置いてあるもの（アップグレード）も、管理者だけが書けることを確かめる

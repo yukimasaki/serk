@@ -1,0 +1,40 @@
+[package]
+name = "serk-win-setup"
+description = "serk の Windows 常駐エージェントを入れる serk-setup.exe（MSI を埋め込み、1 回の昇格で MSI と enroll を流す）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "serk-setup"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+serk-win-agent = { path = "../serk-win-agent" }
+
+[target.'cfg(windows)'.dependencies]
+sha2.workspace = true
+windows = { version = "0.101", features = [
+    "Security_Credentials",
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+] }
+windows-future = "0.101"
+
+[build-dependencies]
+sha2.workspace = true
+
+# serk-win-agent と同じく、unsafe は Windows の層（`win`）にだけ許す
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
