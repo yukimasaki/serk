@@ -14,12 +14,15 @@ use std::fs;
 use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use windows::Win32::Foundation::HWND;
 
 use zeroize::Zeroizing;
 
-use super::ui::{self, ScopeChoice};
+use super::confirm::{self, Outcome};
 use super::{dpapi, hello};
-use crate::engine::PromptText;
+use crate::engine::{ConfirmText, PromptText};
 use crate::policy::UnlockMethod;
 use crate::protocol::ErrorCode;
 use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_slice};
@@ -96,6 +99,60 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
     Ok(PathBuf::from(base).join("serk").join("agent"))
 }
 
+/// 解錠の本人確認（`consent` 方式）のダイアログに出す文面。
+const UNLOCK_MESSAGE: &str = "serk: エージェントを解錠します";
+
+fn unlock_denied(reason: impl std::fmt::Display) -> PlatformError {
+    PlatformError::new(
+        ErrorCode::Denied,
+        format!("解錠が承認されませんでした（{reason}）"),
+    )
+}
+
+/// 確認のウィンドウを出し、承認のボタンが押されたら `verify`（本人確認）を呼ぶ。
+///
+/// 戻り値の外側の `Err` は本人確認の失敗、内側の `Err` は確認のウィンドウで拒否された・時間切れ
+/// （理由）。確認のウィンドウを出せなかったときは、範囲を選ぶ必要が無い（`text.timed_label` が無い）
+/// ときだけ親なしで本人確認する（今回のみの許可として）。時間付きを提示するときは、利用者が範囲を
+/// 選べないので拒否する（前のメッセージボックスの選択画面を出せなかったときと同じ）。
+fn confirm_then<T, F>(
+    text: &ConfirmText,
+    verify: F,
+) -> Result<Result<T, &'static str>, PlatformError>
+where
+    T: Send + 'static,
+    F: FnOnce(Option<HWND>, bool) -> Result<T, PlatformError> + Send + 'static,
+{
+    // 確認のウィンドウを出せなかったときのために、本人確認の関数を取り戻せるようにしておく
+    let slot = Arc::new(Mutex::new(Some(verify)));
+    let in_window = Arc::clone(&slot);
+    let shown = confirm::confirm(text, move |hwnd, timed| {
+        let verify = in_window.lock().ok().and_then(|mut v| v.take());
+        match verify {
+            Some(verify) => verify(Some(hwnd), timed),
+            None => Err(internal("本人確認の関数がありません")),
+        }
+    });
+    match shown {
+        Ok(Outcome::Approved { result, .. }) => result.map(Ok),
+        Ok(Outcome::Denied(reason)) => Ok(Err(reason)),
+        Err(e) if text.timed_label.is_some() => {
+            eprintln!("serk-win-agent: 確認のウィンドウを出せないので、承認しません: {e}");
+            Ok(Err("canceled"))
+        }
+        Err(e) => {
+            eprintln!(
+                "serk-win-agent: 確認のウィンドウを出せません（親なしで本人確認します）: {e}"
+            );
+            let verify = slot.lock().ok().and_then(|mut v| v.take());
+            match verify {
+                Some(verify) => verify(None, false).map(Ok),
+                None => Err(internal("本人確認の関数がありません")),
+            }
+        }
+    }
+}
+
 pub struct WinPlatform {
     data_dir: PathBuf,
     method: UnlockMethod,
@@ -121,21 +178,25 @@ impl WinPlatform {
 
 impl Platform for WinPlatform {
     fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError> {
-        // 1. Windows Hello で本人確認する
-        let entropy: Option<Zeroizing<[u8; 32]>> = match self.method {
-            UnlockMethod::KeyCredential => {
-                Some(hello::key_credential_secret(&self.sid, &self.key_name)?.0)
-            }
-            UnlockMethod::Consent => match hello::consent("serk: エージェントを解錠します")?
-            {
-                Approval::Approved { .. } => None,
-                Approval::Denied(r) => {
-                    return Err(PlatformError::new(
-                        ErrorCode::Denied,
-                        format!("解錠が承認されませんでした（{r}）"),
-                    ));
+        // 1. 確認のウィンドウを出し、利用者が［解錠］を押したら Windows Hello で本人確認する
+        let method = self.method;
+        let sid = self.sid.clone();
+        let key_name = self.key_name.clone();
+        let verify =
+            move |owner: Option<HWND>| -> Result<Option<Zeroizing<[u8; 32]>>, PlatformError> {
+                match method {
+                    UnlockMethod::KeyCredential => Ok(Some(
+                        hello::key_credential_secret(&sid, &key_name, owner)?.0,
+                    )),
+                    UnlockMethod::Consent => match hello::consent(owner, UNLOCK_MESSAGE)? {
+                        Approval::Approved { .. } => Ok(None),
+                        Approval::Denied(r) => Err(unlock_denied(r)),
+                    },
                 }
-            },
+            };
+        let entropy = match confirm_then(&ConfirmText::unlock(), move |hwnd, _| verify(hwnd))? {
+            Ok(entropy) => entropy,
+            Err(reason) => return Err(unlock_denied(reason)),
         };
         let entropy = entropy.as_ref().map(|e| e.as_slice());
 
@@ -196,18 +257,15 @@ impl Platform for WinPlatform {
     }
 
     fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
-        // 時間付き許可を提示するときは、本人確認の前に範囲を選ばせる（既定は今回のみ）
-        let timed = match prompt.choice_text() {
-            None => false,
-            Some(text) => match ui::choose_scope(&text) {
-                ScopeChoice::Once => false,
-                ScopeChoice::Timed => true,
-                ScopeChoice::Cancel => return Ok(Approval::Denied("canceled".into())),
-            },
-        };
-        match hello::consent(&prompt.message(timed))? {
-            Approval::Approved { .. } => Ok(Approval::Approved { timed }),
-            denied => Ok(denied),
+        // 確認のウィンドウで中身を出して範囲を選ばせ（既定のボタンは拒否）、承認のボタンが
+        // 押されたら、そのウィンドウを親にして本人確認する
+        let text = prompt.clone();
+        match confirm_then(&prompt.confirm_text(), move |owner, timed| {
+            hello::consent(owner, &text.message(timed)).map(|a| (a, timed))
+        })? {
+            Ok((Approval::Approved { .. }, timed)) => Ok(Approval::Approved { timed }),
+            Ok((denied, _)) => Ok(denied),
+            Err(reason) => Ok(Approval::Denied(reason.into())),
         }
     }
 
