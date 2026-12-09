@@ -30,6 +30,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
       - id: v
         run: |
           # workflow_dispatch でタグを選んだときも、タグの版は使わない（配らない実行と区別する）
@@ -39,6 +40,15 @@ jobs:
             version="0.0.${GITHUB_RUN_NUMBER}"
           fi
           echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+          # 配るときは、タグとワークスペースの版を一致させる（serk --version と ping の agent_version は
+          # ワークスペースの版を返すので、食い違うと、利用者が動いている版を確かめられない）
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+            if [ "$workspace" != "$version" ]; then
+              echo "タグの版（$version）と Cargo.toml の workspace.package.version（$workspace）が違います" >&2
+              exit 1
+            fi
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   windows-exe:

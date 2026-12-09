@@ -90,7 +90,7 @@ WSL2 から使うとき、鍵を預ける Windows の常駐エージェントを
 2. `serk-setup-<版>.exe` を開く。配布物にまだ署名が無いので、SmartScreen が「Windows によって PC が保護されました」を出します。［詳細情報］→［実行］で進めてください（Smart App Control を有効にしている端末では、署名が入るまで実行できません）
 3. ユーザー アカウント制御（UAC）で［はい］を押す。管理者の確認はこの 1 回だけです
 4. Windows Hello の確認に応じる。承認の鍵が作られ、サービスに登録されます。最後に「サービスモードで登録済み」と出れば終わりです
-5. WSL では、Releases の `serk-<版>-x86_64-linux.tar.gz` を展開し、`serk` を `PATH` の通ったディレクトリに置く。`serk agent status` で、サービスモードになっていることが分かります。今まで user モードで使っていたなら、`serk agent migrate` で鍵とポリシーをサービスへ移します
+5. WSL では、Releases の `serk-<版>-x86_64-linux.tar.gz` を展開し、`serk` を `PATH` の通ったディレクトリに置く（GitHub Actions の `ubuntu-latest` でビルドしているので、それより古い glibc のディストリビューションでは動きません。そのときは、このリポジトリを手元でビルドしてください）。`serk agent status` で、サービスモードになっていることが分かります。今まで user モードで使っていたなら、`serk agent migrate` で鍵とポリシーをサービスへ移します
 
 `serk-setup.exe` は、もう一度流しても問題ありません。入っている版が同じなら MSI を飛ばし、登録が済んでいれば何もしません。同じ端末のほかの Windows ユーザーも、それぞれ `serk-setup.exe` を流して登録します。
 
@@ -111,11 +111,11 @@ WSL2 から使うとき、鍵を預ける Windows の常駐エージェントを
 
 同じ端末の別の Windows ユーザーの登録だけを消すときは、管理者の PowerShell で `Stop-Service serk-agent`、`Remove-Item -Recurse -Force C:\ProgramData\serk\agent\<その利用者の SID>`、`Start-Service serk-agent` の順に流します（その利用者が預けた鍵も消えます）。
 
-user モードのエージェントのデータ（`%LOCALAPPDATA%\serk`）は、インストーラーもアンインストールも触りません。サービスモードへ移したあとで消すときは、次の順に行います。
+user モードのエージェントのデータ（`%LOCALAPPDATA%\serk`）は、インストーラーもアンインストールも触りません。このフォルダには、同じ Windows ユーザーで使っているすべての serk のアカウントの鍵が入っています。`serk agent migrate` と `serk agent forget --user-mode` が扱うのは、ログインしているアカウントの鍵だけです。サービスモードへ移したあとで消すときは、次の順に行います。
 
-1. WSL で `serk agent forget --user-mode` を流し、user モードのエージェントに残っている鍵を消す（`serk agent migrate` が消し終えていれば要りません）
+1. user モードで使っていた serk のアカウントごとに、WSL でそのアカウントにログインして `serk agent migrate` を流す（移し終えたアカウントの鍵は、migrate が消します。消し損ねたと出たら `serk agent forget --user-mode` を流します）
 2. Windows からサインアウトしてサインインし直す（user モードのエージェントは、サインアウトで終わります）
-3. PowerShell（管理者でなくてよい）で `Remove-Item -Recurse -Force "$env:LOCALAPPDATA\serk"` を流す
+3. すべてのアカウントを移し終えたか、移していないアカウントの鍵は捨ててよい（ログインし直して預け直す）と確かめてから、PowerShell（管理者でなくてよい）で `Remove-Item -Recurse -Force "$env:LOCALAPPDATA\serk"` を流す
 
 ## 目指す特徴
 

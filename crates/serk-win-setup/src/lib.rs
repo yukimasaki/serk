@@ -8,6 +8,7 @@
 //! - 入っている版と埋め込んだ版から、MSI を流すか（[`install_plan`]）
 //! - `msiexec` の終了コードの読み方（[`msiexec_outcome`]）
 //! - 自己確認の `ping` の応答の読み方（[`check_ping`]）
+//! - 再起動で置き換える予定の実行ファイルが残っているか（[`has_pending_replacement`]）
 //!
 //! Windows の層は `win`。
 
@@ -81,6 +82,23 @@ pub fn msiexec_outcome(code: i32) -> Result<bool, String> {
         1638 => Err("同じ製品の別の版が入っています。「アプリと機能」から serk を外してから流し直してください".into()),
         other => Err(format!("MSI が失敗しました（終了コード {other}）")),
     }
+}
+
+/// 再起動のときに置き換える予定のファイル（`PendingFileRenameOperations` の各項目）に、置き場所
+/// （`install_dir`。`C:\Program Files\serk` の形）の中のものがあるか。
+///
+/// MSI が 3010（再起動が要る）を返したあと、再起動せずに流し直すと、MSI の版は新しくても、実行ファイルは
+/// 古いまま。そのまま登録と確かめに進まないように見る。項目は `\??\C:\…` の形で、大文字と小文字を区別しない。
+pub fn has_pending_replacement<'a>(
+    entries: impl IntoIterator<Item = &'a str>,
+    install_dir: &str,
+) -> bool {
+    let dir = format!("{}\\", install_dir.trim_end_matches('\\').to_lowercase());
+    entries.into_iter().any(|e| {
+        let e = e.trim_start_matches('!').to_lowercase();
+        let e = e.strip_prefix(r"\??\").unwrap_or(&e);
+        e.starts_with(&dir)
+    })
 }
 
 /// 自己確認の `ping` の応答（1 行）を読む。サービスモードで、この利用者が登録済みなら `Ok`。
@@ -176,6 +194,32 @@ mod tests {
         let req: serde_json::Value = serde_json::from_str(PING_REQUEST.trim()).unwrap();
         assert_eq!(req["v"], 2);
         assert_eq!(req["cmd"], "ping");
+    }
+
+    #[test]
+    fn pending_replacements_in_the_install_dir() {
+        let dir = r"C:\Program Files\serk";
+        assert!(has_pending_replacement(
+            [r"\??\C:\Program Files\serk\serk-win-agent.exe", ""],
+            dir
+        ));
+        assert!(has_pending_replacement(
+            [r"\??\c:\program files\SERK\serk-wsl-bridge.exe"],
+            dir
+        ));
+        assert!(has_pending_replacement(
+            [
+                r"\??\C:\Program Files\serk\x.tmp",
+                r"!\??\C:\Program Files\serk\serk-approver.exe"
+            ],
+            dir
+        ));
+        assert!(!has_pending_replacement(
+            [r"\??\C:\Program Files\serk-other\a.exe"],
+            dir
+        ));
+        assert!(!has_pending_replacement([r"\??\C:\Windows\Temp\x"], dir));
+        assert!(!has_pending_replacement([], dir));
     }
 
     /// WiX のソースが、エージェントの決まり（置き場所・実行ファイル・サービスの名前とアカウント）と合っているか。

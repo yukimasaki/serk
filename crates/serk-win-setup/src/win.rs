@@ -3,6 +3,8 @@
 //! 1. DLL を System32 からだけ読むようにする。昇格していること、Windows Hello が使えることを、MSI より前に確かめる
 //! 2. 入っている版を UpgradeCode で調べ（`msi.dll` は System32 から明示して読み込む）、無いか古ければ、
 //!    埋め込んだ MSI を管理者だけが使える新しい一時フォルダに書き、SHA-256 を照らしてから `msiexec` で流す
+//!    MSI が 3010（再起動が要る）を返したとき、または置き場所の実行ファイルの置き換えが再起動待ちのときは、
+//!    古い実行ファイルで登録しないよう、ここで止めて再起動を頼む
 //! 3. `%ProgramFiles%\serk\serk-win-agent.exe enroll --setup` を流す（昇格したトークンをそのまま引き継ぐ。
 //!    利用者の SID は同じ）
 //! 4. 置いたブリッジ（`serk-wsl-bridge.exe --service`）に `ping` を送り、サービスモードで登録済みと返ることを確かめる
@@ -19,6 +21,7 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories,
 };
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 use windows::core::{HSTRING, PCWSTR, PWSTR, s};
 
@@ -121,6 +124,13 @@ fn run() -> Result<Done, String> {
 
     // 3. 登録
     let dir = svcdir::install_dir()?;
+    // MSI を飛ばしたときも、前の 3010 のあとで再起動していなければ、実行ファイルは古いまま
+    if crate::has_pending_replacement(
+        pending_renames()?.iter().map(String::as_str),
+        &dir.display().to_string(),
+    ) {
+        return Ok(Done::RebootFirst);
+    }
     if !svcdir::verify_install(&dir, true)? {
         return Err(format!("{} がありません", dir.display()));
     }
@@ -307,6 +317,53 @@ fn installed_version() -> Result<Option<String>, String> {
             }
         }
         Ok(best)
+    }
+}
+
+/// 再起動のときに置き換える予定のファイル（`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager` の
+/// `PendingFileRenameOperations`）。無ければ空。
+fn pending_renames() -> Result<Vec<String>, String> {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let key = HSTRING::from(r"SYSTEM\CurrentControlSet\Control\Session Manager");
+    let value = HSTRING::from("PendingFileRenameOperations");
+    let mut len = 0u32;
+    // SAFETY: 1 回目は大きさを得る。2 回目は得た大きさのバッファを渡す
+    unsafe {
+        let r = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            &value,
+            RRF_RT_REG_MULTI_SZ,
+            None,
+            None,
+            Some(&mut len),
+        );
+        if r.0 == ERROR_FILE_NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        r.ok()
+            .map_err(|e| format!("PendingFileRenameOperations を読めません: {e}"))?;
+        let mut buf = vec![0u16; (len as usize).div_ceil(2) + 1];
+        let mut len = (buf.len() * 2) as u32;
+        let r = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            &value,
+            RRF_RT_REG_MULTI_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        );
+        if r.0 == ERROR_FILE_NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        r.ok()
+            .map_err(|e| format!("PendingFileRenameOperations を読めません: {e}"))?;
+        let words = &buf[..(len as usize / 2).min(buf.len())];
+        Ok(words
+            .split(|&c| c == 0)
+            .map(String::from_utf16_lossy)
+            .collect())
     }
 }
 
