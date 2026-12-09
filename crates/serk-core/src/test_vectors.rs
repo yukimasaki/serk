@@ -157,6 +157,53 @@ pub const REVISION_VECTOR: EnvelopeVector = EnvelopeVector {
     envelope: "v1:xchacha20poly1305:YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3:omVgX5APKYyE6YrEO343l2lGfa3gUi7a3BFAy254HkyrqNxI",
 };
 
+/// Vault メタデータ（`record_kind = vault-meta`、版番号の無い AAD）の golden vector（#125）。
+///
+/// 平文は `serk-core` が書き出す正規の形（[`crate::VaultMetadata`] を JSON にしたもの）。
+pub struct VaultMetadataVector {
+    pub key_hex: &'static str,
+    pub nonce_hex: &'static str,
+    pub vault_id: &'static str,
+    pub plaintext: &'static str,
+    pub name: &'static str,
+    pub sensitive: bool,
+    pub envelope: &'static str,
+}
+
+impl VaultMetadataVector {
+    pub fn aad(&self) -> Aad {
+        Aad::new(self.vault_id, "", RecordKind::VaultMetadata)
+    }
+
+    pub fn nonce(&self) -> [u8; NONCE_LEN] {
+        let mut out = [0u8; NONCE_LEN];
+        out.copy_from_slice(&decode_hex(self.nonce_hex));
+        out
+    }
+}
+
+/// 印の無い Vault（印を足す前と同じ平文。偽として読む）と、高機密の印を付けた Vault。
+pub const VAULT_METADATA_VECTORS: &[VaultMetadataVector] = &[
+    VaultMetadataVector {
+        key_hex: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        nonce_hex: "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7",
+        vault_id: "vault-0001",
+        plaintext: r#"{"name":"dev","description":""}"#,
+        name: "dev",
+        sensitive: false,
+        envelope: "v1:xchacha20poly1305:sLGys7S1tre4ubq7vL2-v8DBwsPExcbH:QdfRE5sTec3ucbswuANDMiKAul7GAgZ-VojVfa947gJ1nK7gIbUecVEwYoLKZEQ",
+    },
+    VaultMetadataVector {
+        key_hex: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        nonce_hex: "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7",
+        vault_id: "vault-0002",
+        plaintext: r#"{"name":"本番","description":"","sensitive":true}"#,
+        name: "本番",
+        sensitive: true,
+        envelope: "v1:xchacha20poly1305:0NHS09TV1tfY2drb3N3e3-Dh4uPk5ebn:rjkNWGUbfq6Pu7jCo_klVU8qpi9w2Y-olTcYFima6f4bpoyr_TNVgOi0Q7tRdtpXES-A-QjmlnyAez-4RZpLkamLsQ",
+    },
+];
+
 /// Secret Key の表記の golden vector（ADR 0003）。
 pub struct SecretKeyTextVector {
     pub secret_key_hex: &'static str,
@@ -1330,6 +1377,25 @@ mod tests {
             Aad::new(v.vault_id, "", RecordKind::VaultKeyWrap),
         ] {
             assert!(decrypt(&key, &parsed, &aad).is_err(), "{aad:?}");
+        }
+    }
+
+    #[test]
+    fn vault_metadata_golden_vectors() {
+        for v in VAULT_METADATA_VECTORS {
+            let key = SymmetricKey::from_slice(&decode_hex(v.key_hex)).unwrap();
+            let env =
+                encrypt_with_nonce(&key, &v.nonce(), v.plaintext.as_bytes(), &v.aad()).unwrap();
+            assert_eq!(env.to_string(), v.envelope, "{}", v.vault_id);
+
+            let parsed: Envelope = v.envelope.parse().unwrap();
+            let meta = crate::decrypt_vault_metadata(&key, v.vault_id, &parsed).unwrap();
+            assert_eq!(meta.name, v.name);
+            assert_eq!(meta.sensitive, v.sensitive);
+            // 書き出す平文は vector の平文と同じ（印の無い Vault は、印を足す前と同じバイト列）。
+            assert_eq!(serde_json::to_string(&meta).unwrap(), v.plaintext);
+            // 別の Vault のメタデータとしては読めない。
+            assert!(crate::decrypt_vault_metadata(&key, "vault-other", &parsed).is_err());
         }
     }
 

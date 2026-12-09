@@ -509,11 +509,11 @@ describe("App", () => {
     await createVault("残す");
 
     fireEvent.click(screen.getByRole("button", { name: "開発" }));
-    fireEvent.click(await screen.findByRole("button", { name: "名前を変更" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Vault を編集" }));
     type("Vault 名", "本番");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(await screen.findByRole("button", { name: "本番" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("status")).toHaveTextContent("Vault の名前を変更しました。");
+    expect(screen.getByRole("status")).toHaveTextContent("Vault を更新しました。");
 
     const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
     fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
@@ -530,6 +530,41 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "残す" })).toHaveAttribute("aria-current", "page");
     expect(screen.queryByText("A")).not.toBeInTheDocument();
     expect(server.vaults.size).toBe(1);
+  });
+
+  it("高機密の印を作成と編集で付け外しでき、nav・見出し・一覧に印が出る。サーバには平文で渡さない", async () => {
+    await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "新規 Vault" }));
+    type("Vault 名", "本番");
+    fireEvent.click(screen.getByRole("checkbox", { name: "高機密" }));
+    fireEvent.click(screen.getByRole("button", { name: "作成" }));
+    await screen.findByRole("button", { name: "新規アイテム" });
+    await createItem("DB", "s1");
+    await createVault("開発");
+
+    // nav の Vault の名前に「高機密」が入る（印のある Vault だけ）
+    expect(screen.getByRole("button", { name: "本番（高機密）" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "開発" })).toBeInTheDocument();
+    // すべてのアイテムの一覧で、行の説明に印を添える
+    fireEvent.click(screen.getByRole("button", { name: "すべてのアイテム" }));
+    expect(await screen.findByRole("button", { name: /DB/, description: /本番（高機密）/ })).toBeInTheDocument();
+    // 見出しに印を出す
+    fireEvent.click(screen.getByRole("button", { name: "本番（高機密）" }));
+    const heading = await screen.findByRole("heading", { name: "本番" });
+    expect(heading.parentElement).toHaveTextContent("高機密");
+
+    // 編集で外す
+    fireEvent.click(screen.getByRole("button", { name: "Vault を編集" }));
+    const box = screen.getByRole("checkbox", { name: "高機密" });
+    expect(box).toBeChecked();
+    fireEvent.click(box);
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(await screen.findByRole("button", { name: "本番" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("status")).toHaveTextContent("Vault を更新しました。");
+    expect(screen.getByRole("heading", { name: "本番" }).parentElement).not.toHaveTextContent("高機密");
+
+    // 印はメタデータの暗号文の中にだけあり、サーバへの要求には平文で出ない
+    expect(server.requests.some((r) => JSON.stringify(r).includes("sensitive"))).toBe(false);
   });
 
   it("Vault の削除が 409 になったら、同期し直して知らせ、Vault は残す", async () => {
@@ -566,7 +601,7 @@ describe("App", () => {
     const other = await VaultSession.login(new ApiClient(), "user@example.com", "correct horse battery", secretKey);
     await other.renameVault(vaultId, "ほかの端末の名前");
 
-    fireEvent.click(screen.getByRole("button", { name: "名前を変更" }));
+    fireEvent.click(screen.getByRole("button", { name: "Vault を編集" }));
     type("Vault 名", "本番");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、最新の内容を読み込みました。");
@@ -613,7 +648,7 @@ describe("App", () => {
     await other.createItem(vaultId, { ...emptyPayload(), title: "足したアイテム" });
     // この端末の名前の変更は通るが、その後の同期が失敗する。そのあいだにほかの端末が名前を変える。
     server.failNext((m, p) => m === "GET" && p.endsWith("/sync"), "network");
-    fireEvent.click(screen.getByRole("button", { name: "名前を変更" }));
+    fireEvent.click(screen.getByRole("button", { name: "Vault を編集" }));
     type("Vault 名", "この端末の名前");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await screen.findByRole("heading", { name: "この端末の名前" });

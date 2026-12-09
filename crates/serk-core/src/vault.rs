@@ -4,7 +4,8 @@
 //! - Vault Key は Master Key でラップしてサーバへ預ける。AAD は
 //!   `record_kind = vault-key`・`vault_id`・`item_id = ""` とし、別の Vault のラップ済み鍵と
 //!   差し替えられたら復号に失敗する
-//! - Vault の名前・説明も Vault Key で暗号化する（`record_kind = vault-meta`）
+//! - Vault の名前・説明・高機密の印も Vault Key で暗号化する（`record_kind = vault-meta`）。
+//!   サーバは高機密かどうかを平文で知らない（#125）
 
 use core::fmt;
 
@@ -68,11 +69,24 @@ pub fn unwrap_vault_key(
     SymmetricKey::from_slice(plaintext.as_bytes())
 }
 
-/// Vault の名前と説明。サーバには暗号文だけを渡す。
+/// Vault の名前・説明・高機密の印。サーバには暗号文だけを渡す。
 #[derive(Clone, PartialEq, Eq, Serialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultMetadata {
     pub name: String,
     pub description: String,
+    /// 高機密の Vault の印（#125）。画面の表示と、常駐エージェントのポリシー（ADR 0004 の
+    /// `require_prompt_every_time`）を作る元にだけ使い、守りの判定には使わない。
+    ///
+    /// 偽のときは JSON に書かない（印の無い Vault の平文は、印を足す前と同じバイト列のまま）。
+    /// 印の無い暗号文は偽として読む。
+    #[serde(skip_serializing_if = "is_false")]
+    pub sensitive: bool,
+}
+
+// serde の `skip_serializing_if` は参照を受け取る関数を求める。
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// `VaultMetadata` の JSON の形。文字列は展開せずに入力から借用する（[`crate::json`]）。
@@ -82,6 +96,8 @@ struct RawVaultMetadata<'a> {
     name: &'a RawValue,
     #[serde(borrow, default)]
     description: Option<&'a RawValue>,
+    #[serde(default)]
+    sensitive: bool,
 }
 
 impl<'de> Deserialize<'de> for VaultMetadata {
@@ -91,6 +107,7 @@ impl<'de> Deserialize<'de> for VaultMetadata {
         let mut out = Self {
             name: String::new(),
             description: String::new(),
+            sensitive: raw.sensitive,
         };
         let invalid = || D::Error::custom("Vault メタデータの文字列が不正です");
         out.name = unescape(raw.name).ok_or_else(invalid)?;
@@ -197,6 +214,7 @@ mod tests {
         let meta = VaultMetadata {
             name: "dev".into(),
             description: "開発用".into(),
+            sensitive: true,
         };
         let env = encrypt_vault_metadata(&vk, "vault-a", &meta).unwrap();
         assert_eq!(decrypt_vault_metadata(&vk, "vault-a", &env).unwrap(), meta);
@@ -205,5 +223,33 @@ mod tests {
             Err(Error::Decryption)
         );
         assert!(!format!("{meta:?}").contains("dev"));
+    }
+
+    #[test]
+    fn sensitive_mark_defaults_to_false_and_is_written_only_when_set() {
+        // 印を足す前の平文（印が無い）は、偽として読む。
+        let old: VaultMetadata =
+            serde_json::from_str(r#"{"name":"dev","description":""}"#).unwrap();
+        assert!(!old.sensitive);
+        // 偽のときは書かない（印の無い Vault の平文は、足す前と同じ）。
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"name":"dev","description":""}"#
+        );
+        let marked: VaultMetadata =
+            serde_json::from_str(r#"{"name":"prod","description":"","sensitive":true}"#).unwrap();
+        assert!(marked.sensitive);
+        assert_eq!(
+            serde_json::to_string(&marked).unwrap(),
+            r#"{"name":"prod","description":"","sensitive":true}"#
+        );
+        // 真偽値でない印は読まない。
+        for bad in [
+            r#"{"name":"a","sensitive":1}"#,
+            r#"{"name":"a","sensitive":"true"}"#,
+            r#"{"name":"a","sensitive":null}"#,
+        ] {
+            assert!(serde_json::from_str::<VaultMetadata>(bad).is_err(), "{bad}");
+        }
     }
 }

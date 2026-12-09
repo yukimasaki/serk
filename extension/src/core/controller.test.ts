@@ -39,7 +39,7 @@ beforeEach(async () => {
   server.install();
   seeded = await seedAccount(BASE, EMAIL, PASSWORD, [
     { name: "ログイン情報", items: [{ title: "Example", username: "alice", password: "site-password-1" }] },
-    { name: "本番の API キー", items: [{ title: "Prod key", username: "ops", password: "prod-secret-1" }] },
+    { name: "本番の API キー", sensitive: true, items: [{ title: "Prod key", username: "ops", password: "prod-secret-1" }] },
   ]);
   platform = fakePlatform();
 });
@@ -90,13 +90,18 @@ describe("ログインと Vault の選択", () => {
     expect(login.ok).toBe(true);
     expect(login.view.status).toBe("selecting");
     expect(login.view.candidates.map((v) => v.name).sort()).toEqual(["ログイン情報", "本番の API キー"]);
+    // 高機密の印（#125）は、選ぶ画面に出す
+    expect(Object.fromEntries(login.view.candidates.map((v) => [v.name, v.sensitive]))).toEqual({
+      ログイン情報: false,
+      "本番の API キー": true,
+    });
     // 選ぶ前は、鍵を保存場所に置かない。
     expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
 
     const res = await call(c, { type: "select", vaultIds: [loginVault().id] });
     expect(res.ok).toBe(true);
     expect(res.view.status).toBe("unlocked");
-    expect(res.view.vaults).toEqual([{ id: loginVault().id, name: "ログイン情報", itemCount: 1, state: "ok" }]);
+    expect(res.view.vaults).toEqual([{ id: loginVault().id, name: "ログイン情報", sensitive: false, itemCount: 1, state: "ok" }]);
     expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
     expect(res.view.candidates).toEqual([]);
 
@@ -193,6 +198,8 @@ describe("ログインと Vault の選択", () => {
     expect(re.view.candidates.find((v) => v.id === loginVault().id)?.selected).toBe(true);
     const res = await call(c, { type: "select", vaultIds: [secretVault().id] });
     expect(res.view.items.map((i) => i.title)).toEqual(["Prod key"]);
+    // 開いた Vault の画面にも高機密の印を出す（#125）
+    expect(res.view.vaults.map((v) => v.sensitive)).toEqual([true]);
     expect(server.sessions.get(oldId)!.revoked).toBe(true);
     const { account, unlock } = stored();
     expect(account.vaultIds).toEqual([secretVault().id]);
@@ -547,7 +554,7 @@ describe("ロックとの競合・ログアウト・アカウントの切り替�
     const c = new Controller(platform);
     await call(c, loginRequest());
     const res = await call(c, { type: "select", vaultIds: [v.id] });
-    expect(res.view.vaults).toEqual([{ id: v.id, name: "作り直した Vault", itemCount: 0, state: "ok" }]);
+    expect(res.view.vaults).toEqual([{ id: v.id, name: "作り直した Vault", sensitive: false, itemCount: 0, state: "ok" }]);
     expect(c.holdsVaultKey(v.id)).toBe(true);
     // 全件の同期をやり直しても（解錠し直し）、捨てない。
     await call(c, { type: "lock" });
@@ -811,7 +818,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     const res = await call(c, { type: "unlockAgent" });
     expect(res.ok).toBe(true);
     expect(res.view.status).toBe("unlocked");
-    expect(res.view.vaults).toEqual([{ id: loginVault().id, name: "ログイン情報", itemCount: 1, state: "ok" }]);
+    expect(res.view.vaults).toEqual([{ id: loginVault().id, name: "ログイン情報", sensitive: false, itemCount: 1, state: "ok" }]);
     expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
     expect(c.holdsVaultKey(secretVault().id)).toBe(false);
     // 受け取った鍵は保存場所に置かない

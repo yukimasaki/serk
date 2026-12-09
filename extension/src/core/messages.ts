@@ -44,6 +44,8 @@ export type VaultView = {
   id: string;
   /** 復号できなければ `null`。 */
   name: string | null;
+  /** 高機密の印（#125）。復号できなければ偽。 */
+  sensitive: boolean;
   itemCount: number;
   /** `needsUnlock`：鍵が替わった（ローテーション）ので解錠し直す。`rollback`：サーバが古い鍵を返した。 */
   state: "ok" | "needsUnlock" | "rollback" | "missing";
@@ -75,6 +77,8 @@ export type MatchView = {
 export type CandidateView = {
   id: string;
   name: string | null;
+  /** 高機密の印（#125）。復号できなければ偽。 */
+  sensitive: boolean;
   selected: boolean;
 };
 

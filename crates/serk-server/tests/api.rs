@@ -178,6 +178,7 @@ async fn create_vault(app: &TestApp, c: &Client, token: &str, vault_id: &str) ->
         &VaultMetadata {
             name: format!("{vault_id} name"),
             description: String::new(),
+            sensitive: false,
         },
     )
     .unwrap();
@@ -2861,6 +2862,7 @@ async fn begin_rotation(
         &VaultMetadata {
             name: format!("{vault_id} name"),
             description: String::new(),
+            sensitive: false,
         },
     )
     .unwrap();

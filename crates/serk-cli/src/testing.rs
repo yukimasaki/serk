@@ -304,6 +304,7 @@ impl Fixture {
             &serk_core::VaultMetadata {
                 name: name.into(),
                 description: String::new(),
+                sensitive: false,
             },
         )
         .unwrap();

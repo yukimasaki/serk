@@ -1438,6 +1438,7 @@ fn unlock_syncs_even_with_a_fresh_cache_and_deposits_new_vaults() {
         &serk_core::VaultMetadata {
             name: "prod".into(),
             description: String::new(),
+            sensitive: false,
         },
     )
     .unwrap();

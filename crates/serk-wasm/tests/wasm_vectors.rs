@@ -291,6 +291,30 @@ fn envelope_golden_vector() {
 }
 
 #[wasm_bindgen_test]
+fn vault_metadata_golden_vectors() {
+    use serk_core::test_vectors::VAULT_METADATA_VECTORS;
+    for v in VAULT_METADATA_VECTORS {
+        let key = SymmetricKey::from_slice(&decode_hex(v.key_hex)).unwrap();
+        let env = serk_core::envelope::encrypt_with_nonce(
+            &key,
+            &v.nonce(),
+            v.plaintext.as_bytes(),
+            &v.aad(),
+        )
+        .unwrap();
+        assert_eq!(env.to_string(), v.envelope, "{}", v.vault_id);
+        let parsed: Envelope = v.envelope.parse().unwrap();
+        let meta = serk_core::decrypt_vault_metadata(&key, v.vault_id, &parsed).unwrap();
+        assert_eq!(meta.name, v.name);
+        assert_eq!(meta.sensitive, v.sensitive);
+        assert_eq!(
+            serk_core::json::to_vec_zeroizing(&meta).unwrap().as_slice(),
+            v.plaintext.as_bytes()
+        );
+    }
+}
+
+#[wasm_bindgen_test]
 fn exported_api_round_trips_and_refuses_unversioned_items() {
     let v = &ENVELOPE_VECTOR;
     let key = Uint8Array::from(decode_hex(v.key_hex).as_slice());
@@ -406,6 +430,19 @@ fn keyring_derives_golden_auth_key_and_round_trips_items() {
     let meta = Uint8Array::from(&br#"{"name":"dev","description":""}"#[..]);
     let meta_env = kr.encrypt_vault_metadata("vault", &meta).unwrap();
     let back = kr.decrypt_vault_metadata("vault", &meta_env).unwrap();
+    assert_eq!(back.to_vec(), br#"{"name":"dev","description":""}"#);
+    // 高機密の印（#125）も、鍵束を通して書いて読める。偽の印は書かない。
+    let marked = br#"{"name":"prod","description":"","sensitive":true}"#;
+    let marked_env = kr
+        .encrypt_vault_metadata("vault", &Uint8Array::from(&marked[..]))
+        .unwrap();
+    let back = kr.decrypt_vault_metadata("vault", &marked_env).unwrap();
+    assert_eq!(back.to_vec(), marked);
+    let unmarked = br#"{"name":"dev","description":"","sensitive":false}"#;
+    let unmarked_env = kr
+        .encrypt_vault_metadata("vault", &Uint8Array::from(&unmarked[..]))
+        .unwrap();
+    let back = kr.decrypt_vault_metadata("vault", &unmarked_env).unwrap();
     assert_eq!(back.to_vec(), br#"{"name":"dev","description":""}"#);
 
     let item = br#"{"schema_version":1,"kind":"login","title":"t","tags":["a"],"notes":"","sections":[{"name":"","fields":[{"name":"password","value":"p","type":"hidden","protected":false}]}]}"#;

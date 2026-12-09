@@ -374,6 +374,7 @@ pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<
         &serk_core::VaultMetadata {
             name: name.to_owned(),
             description: description.to_owned(),
+            sensitive: false,
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

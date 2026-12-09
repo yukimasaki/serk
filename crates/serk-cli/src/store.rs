@@ -282,6 +282,7 @@ mod tests {
                 &serk_core::VaultMetadata {
                     name: vname.into(),
                     description: String::new(),
+                    sensitive: false,
                 },
             )
             .unwrap();

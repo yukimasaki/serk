@@ -44,7 +44,7 @@ export { UserError, type MasterState };
 import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
 import { RotationBatcher } from "./rotationBatch";
 import { searchableText } from "./search";
-import type { ItemPayload, VaultMetadata } from "./types";
+import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "./types";
 
 export type VaultEntry = {
   id: string;
@@ -1099,7 +1099,7 @@ export class VaultSession {
    * （ADR 0012 の 5-1）。ほかの端末が第 2 段を切り替えていて断られたら（409 `master_key_changed`）、
    * 同期で気づいてロックし、パスワードを聞き直す。
    */
-  async createVault(name: string): Promise<string> {
+  async createVault(name: string, options: { sensitive?: boolean } = {}): Promise<string> {
     const keyring = this.requireKeyring();
     const id = randomId();
     let vault: ServerVault;
@@ -1109,7 +1109,7 @@ export class VaultSession {
       const wrapped = await keyring.createVaultKey(id);
       const encryptedMetadata = await keyring.encryptVaultMetadata(
         id,
-        jsonBytes({ name, description: "" } satisfies VaultMetadata),
+        jsonBytes({ name, description: "", sensitive: options.sensitive === true } satisfies VaultMetadata),
       );
       vault = await this.api.createVault({
         id,
@@ -1134,10 +1134,22 @@ export class VaultSession {
   }
 
   /**
-   * Vault の名前を変える。説明などほかのメタデータは変えない。
+   * Vault の名前を変える。説明・高機密の印などほかのメタデータは変えない。
    * `baseVersion` は利用者が名前の変更を始めた時点の Vault の `version`。
    */
   async renameVault(vaultId: string, name: string, baseVersion?: number): Promise<void> {
+    return this.updateVault(vaultId, { name }, baseVersion);
+  }
+
+  /**
+   * Vault の名前と高機密の印（#125）を変える。渡さなかったものと説明は変えない。
+   * `baseVersion` は利用者が編集を始めた時点の Vault の `version`。
+   */
+  async updateVault(
+    vaultId: string,
+    changes: { name?: string; sensitive?: boolean },
+    baseVersion?: number,
+  ): Promise<void> {
     const vault = this.vaults.get(vaultId);
     if (!vault) throw new UserError("Vault が見つかりません。");
     if (!vault.meta) throw new UserError("この Vault は復号できません。");
@@ -1145,10 +1157,12 @@ export class VaultSession {
     if (baseVersion !== undefined && baseVersion !== version) {
       throw new ConflictError(CONFLICT_MESSAGE);
     }
-    const encryptedMetadata = await (await this.useVault(vaultId)).encryptVaultMetadata(
-      vaultId,
-      jsonBytes({ ...vault.meta, name } satisfies VaultMetadata),
-    );
+    const meta: VaultMetadata = {
+      ...vault.meta,
+      name: changes.name ?? vault.meta.name,
+      sensitive: changes.sensitive ?? isSensitiveVault(vault.meta),
+    };
+    const encryptedMetadata = await (await this.useVault(vaultId)).encryptVaultMetadata(vaultId, jsonBytes(meta));
     let updated: ServerVault;
     try {
       updated = await this.api.updateVault(vaultId, version, {

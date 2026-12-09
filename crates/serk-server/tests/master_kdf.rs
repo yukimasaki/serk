@@ -217,6 +217,7 @@ async fn create_vault(
         &VaultMetadata {
             name: vault_id.to_owned(),
             description: String::new(),
+            sensitive: false,
         },
     )
     .unwrap();
@@ -548,6 +549,7 @@ async fn switch_from_v1_to_v2_and_follow_on_another_device() {
         &VaultMetadata {
             name: "x".into(),
             description: String::new(),
+            sensitive: false,
         },
     )
     .unwrap();
@@ -1782,7 +1784,7 @@ async fn switch_and_vault_key_rotation_do_not_overlap() {
             "encrypted_metadata": encrypt_vault_metadata(
                 &new_key,
                 "a",
-                &VaultMetadata { name: "a".into(), description: String::new() },
+                &VaultMetadata { name: "a".into(), description: String::new(), sensitive: false },
             )
             .unwrap()
             .to_string(),

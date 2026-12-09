@@ -103,6 +103,13 @@ export const VaultIcon = (p: P) => (
   </Icon>
 );
 
+/** 高機密の Vault の印（承認の画面の印と同じ形。#133） */
+export const ShieldIcon = (p: P) => (
+  <Icon {...p}>
+    <path d="M12 3 5 6v5.5c0 4.2 2.9 7.9 7 9.5 4.1-1.6 7-5.3 7-9.5V6l-7-3zM12 8.5v4M12 15.8v.1" />
+  </Icon>
+);
+
 export const TrashIcon = (p: P) => (
   <Icon {...p}>
     <path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" />

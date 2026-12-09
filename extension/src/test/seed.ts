@@ -9,7 +9,7 @@ import { fromBase64Url, jsonBytes, randomBytes, randomId, toBase64Url, utf8 } fr
 import type { ItemPayload } from "@web/vault/types";
 import { KdfFirstStage, format_secret_key, generate_master_kdf_salt, generate_secret_key, type Keyring } from "@web/wasm";
 
-export type SeedVault = { name: string; items: { title: string; username: string; password: string; urls?: string[] }[] };
+export type SeedVault = { name: string; sensitive?: boolean; items: { title: string; username: string; password: string; urls?: string[] }[] };
 
 export type Seeded = {
   email: string;
@@ -187,7 +187,7 @@ export async function seedAccount(baseUrl: string, email: string, password: stri
     const id = randomId();
     const wrapped = keyring.create_vault_key(id);
     exporter.unlock_vault(id, 1n, wrapped);
-    const meta = jsonBytes({ name: spec.name, description: "" });
+    const meta = jsonBytes({ name: spec.name, description: "", ...(spec.sensitive ? { sensitive: true } : {}) });
     const vault = await api.createVault({
       id,
       encrypted_metadata: keyring.encrypt_vault_metadata(id, meta),
