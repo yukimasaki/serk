@@ -11,10 +11,12 @@
     当てて「直して使う」ことになるため。ファイルを置く前に、カスタムアクション SerkPrepare
     （serk-win-agent.exe installer prepare、SYSTEM）が作るか確かめ、規則に合わなければ止まる
   - %ProgramFiles%\serk は SerkPrepare が CreateFolders より前に作るので、MSI は自分で作ったフォルダとして扱わず、
-    アンインストールで消さない。アンインストールの RemoveFiles のあとに SerkCleanup（installer cleanup、SYSTEM）が、
-    空なら消す（#102）。RemoveFolder は使わない（INSTALLFOLDER をアンインストールのときに上書きされると、確かめずに
-    別の空のフォルダを消すため。SerkCleanup は置き場所を既知のフォルダから求める）。アップグレードで古い版を外すとき
-    （UPGRADINGPRODUCTCODE）は流さない。巻き戻し（1603）では消さない（ADR 0011）
+    アンインストールで消さない。アンインストールが確定したあとに、commit のカスタムアクション SerkCleanup
+    （installer cleanup、SYSTEM）が空なら消す（#102）。巻き戻しが無効（DisableRollback のポリシーなど）だと
+    commit のカスタムアクションは流れず、空のフォルダが残る。RemoveFolder は使わない（INSTALLFOLDER を
+    アンインストールのときに上書きされると、確かめずに別の空のフォルダを消すため。SerkCleanup は置き場所を
+    既知のフォルダから求める）。アップグレードで古い版を外すとき（UPGRADINGPRODUCTCODE）は流さない。
+    巻き戻し（1603）では消さない（ADR 0011）
   - %ProgramData%\serk（預けた鍵・登録・ポリシー）は MSI の持ち物にしない。アンインストールでも残る
   - 文字列は英語にする（MSI のコードページで日本語が化けないように）
 -->
@@ -90,12 +92,14 @@
                   Execute="deferred"
                   Impersonate="no"
                   Return="check" />
-    <!-- アンインストールでファイルを消したあと、installer prepare が作った %ProgramFiles%\serk を空なら消す（#102）。
+    <!-- アンインストールが確定したあと（commit）、installer prepare が作った %ProgramFiles%\serk を空なら消す（#102）。
+         確定する前に消すと、途中で巻き戻ったときに MSI がフォルダを継いだ DACL で作り直すため。巻き戻しが無効
+         （DisableRollback のポリシーなど）だと commit のカスタムアクションは流れず、空のフォルダが残る。
          消せなくてもアンインストールは止めない -->
     <CustomAction Id="SerkCleanup"
                   BinaryRef="PrepareExe"
                   ExeCommand="installer cleanup"
-                  Execute="deferred"
+                  Execute="commit"
                   Impersonate="no"
                   Return="ignore" />
     <InstallExecuteSequence>

@@ -1,9 +1,9 @@
 //! `serk-win-agent.exe installer prepare`・`verify`・`cleanup`：インストーラー（MSI）が、ファイルを置く前と
-//! 置いたあと、アンインストールでファイルを消したあとに流す（#44、#102）。
+//! 置いたあと、アンインストールが確定したあとに流す（#44、#102）。
 //!
 //! `verify` は、`InstallFiles` のあと・`StartServices` の前に流し、置いたフォルダとファイルの DACL を確かめる
-//! （[`verify`]）。`cleanup` は、アンインストールの `RemoveFiles` のあとに流し、空になった `%ProgramFiles%\serk` を
-//! 消す（[`cleanup`]）。以下は `prepare`。
+//! （[`verify`]）。`cleanup` は、アンインストールが確定したあと（commit のカスタムアクション）に流し、空になった
+//! `%ProgramFiles%\serk` を消す（[`cleanup`]）。以下は `prepare`。
 //!
 //! MSI の deferred のカスタムアクション（`Impersonate="no"`、SYSTEM）から、`InstallFiles` と
 //! `CreateFolders` より前に呼ぶ。MSI の `LockPermissions`・`MsiLockPermissionsEx` は既にあるフォルダにも
@@ -67,7 +67,8 @@ fn entries(dir: &std::path::Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// `installer cleanup`：アンインストールで MSI がファイルを消したあとに流し、`%ProgramFiles%\serk` が空なら消す（#102）。
+/// `installer cleanup`：アンインストールが確定したあと（commit のカスタムアクション）に流し、`%ProgramFiles%\serk` が
+/// 空なら消す（#102）。確定の前に消すと、途中で巻き戻ったときに MSI がフォルダを継いだ DACL で作り直すため。
 ///
 /// フォルダは `prepare` が `CreateFolders` より前に作るので、MSI は自分で作ったフォルダとして扱わず、
 /// アンインストールで消さない。MSI の `RemoveFolder` は `INSTALLFOLDER` を消す先にするので、アンインストールの

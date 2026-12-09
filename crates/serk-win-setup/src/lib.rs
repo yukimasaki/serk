@@ -277,5 +277,10 @@ mod tests {
             "<Custom Action=\"SerkCleanup\" After=\"RemoveFiles\" Condition=\"REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE\" />"
         ));
         assert_eq!(wxs.matches("Return=\"ignore\"").count(), 1);
+        // アンインストールが確定したあとにだけ消す（途中で巻き戻ったときに、フォルダが無い状態で戻さない）
+        let cleanup = &wxs[wxs.find("<CustomAction Id=\"SerkCleanup\"").unwrap()..];
+        let cleanup = &cleanup[..cleanup.find("/>").unwrap()];
+        assert!(cleanup.contains("Execute=\"commit\""));
+        assert!(cleanup.contains("Impersonate=\"no\""));
     }
 }
