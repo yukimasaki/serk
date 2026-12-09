@@ -32,6 +32,13 @@ pub const REQUEST_FORMAT: &str = "serk-approval-request/v1";
 pub const APPROVAL_KEY_NAME: &str = "serk-approval-v1";
 /// 署名の対象の先頭に置く区切り。ほかの用途の署名と取り違えないため。
 pub const SIGNATURE_DOMAIN: &[u8] = b"serk-approval/v1\n";
+/// ブラウザ拡張の解錠（ADR 0014 の 6）の、正規化した要求の形の名前。
+///
+/// 拡張の解錠の署名は、ほかの承認（[`REQUEST_FORMAT`]）と形の名前も署名の区切りも分ける。鍵を外へ
+/// 渡す承認なので、ほかの承認の署名を流用されないようにし、承認ヘルパーも形の名前で見分ける。
+pub const EXTENSION_REQUEST_FORMAT: &str = "serk-extension-unlock-request/v1";
+/// ブラウザ拡張の解錠の署名の区切り。
+pub const EXTENSION_SIGNATURE_DOMAIN: &[u8] = b"serk-extension-unlock/v1\n";
 /// 承認の要求の期限。
 pub const APPROVAL_TTL: Duration = Duration::from_secs(120);
 /// 利用者ごとに保留できる承認の要求の数。超えたら古いものから捨てる。
@@ -99,6 +106,34 @@ pub enum ApprovalKind {
     Forget,
     /// ポリシーの変更（`set_policy`）。
     Policy,
+    /// ブラウザ拡張への鍵の受け渡し（`extension_unlock`。ADR 0014 の 6）。
+    ExtensionUnlock,
+}
+
+impl ApprovalKind {
+    /// 正規化した要求の形の名前。
+    pub fn format(self) -> &'static str {
+        match self {
+            ApprovalKind::ExtensionUnlock => EXTENSION_REQUEST_FORMAT,
+            _ => REQUEST_FORMAT,
+        }
+    }
+}
+
+/// 形の名前に当たる署名の区切り。知らない形なら `None`。
+pub fn signature_domain(format: &str) -> Option<&'static [u8]> {
+    match format {
+        REQUEST_FORMAT => Some(SIGNATURE_DOMAIN),
+        EXTENSION_REQUEST_FORMAT => Some(EXTENSION_SIGNATURE_DOMAIN),
+        _ => None,
+    }
+}
+
+/// 正規化した要求（`{"format":"…",…}` で始まる）の形の名前を読む。知らない形なら `None`。
+pub fn request_format(canonical: &[u8]) -> Option<&'static str> {
+    [REQUEST_FORMAT, EXTENSION_REQUEST_FORMAT]
+        .into_iter()
+        .find(|f| canonical.starts_with(format!("{{\"format\":\"{f}\"").as_bytes()))
 }
 
 /// 消す鍵の指定（`forget_keys`）。
@@ -141,6 +176,19 @@ pub struct Subject {
     /// `set_policy` で適用する版番号。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u64>,
+    /// `extension_unlock` の受取先（拡張の使い捨ての X25519 の公開鍵、base64）。署名を確かめたあと、
+    /// この公開鍵でだけ包む。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    /// `extension_unlock` の要求のノンス（拡張が作る。包んだ鍵の AAD に入る）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_nonce: Option<String>,
+    /// `extension_unlock` で鍵を渡す Vault（ID・作成世代・鍵の世代）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_vaults: Option<Vec<crate::protocol::ExtensionVaultRef>>,
+    /// `extension_unlock` で、ロック中の常駐エージェントも解錠するか。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlock_agent: Option<bool>,
 }
 
 impl Subject {
@@ -163,6 +211,28 @@ impl Subject {
             grant_secs: None,
             policy_sha256: None,
             policy_version: None,
+            recipient: None,
+            request_nonce: None,
+            extension_vaults: None,
+            unlock_agent: None,
+        }
+    }
+
+    /// ブラウザ拡張への鍵の受け渡し（ADR 0014 の 6）。受取先の公開鍵・要求のノンス・Vault の一覧・
+    /// 常駐エージェントも解錠するかに署名させる。
+    pub fn extension_unlock(
+        recipient: &[u8],
+        request_nonce: &str,
+        vaults: &[crate::protocol::ExtensionVaultRef],
+        unlock_agent: bool,
+    ) -> Self {
+        use base64::Engine;
+        Self {
+            recipient: Some(base64::engine::general_purpose::STANDARD.encode(recipient)),
+            request_nonce: Some(request_nonce.to_string()),
+            extension_vaults: Some(vaults.to_vec()),
+            unlock_agent: Some(unlock_agent),
+            ..Self::empty(ApprovalKind::ExtensionUnlock)
         }
     }
 
@@ -241,10 +311,20 @@ pub fn choices_for(timed: Option<Duration>) -> Vec<String> {
 /// 署名の対象（`RequestSignAsync` に渡すバイト列）。
 ///
 /// `SIGNATURE_DOMAIN || SHA-256(正規化した要求) || "\n" || choice`。Windows Hello は、これを
-/// SHA-256 で要約して RSASSA-PKCS1-v1_5 で署名する。
+/// SHA-256 で要約して RSASSA-PKCS1-v1_5 で署名する。ブラウザ拡張の解錠は
+/// [`signed_message_for`] で、区切りを [`EXTENSION_SIGNATURE_DOMAIN`] にする。
 pub fn signed_message(canonical: &[u8], choice: &str) -> Vec<u8> {
-    let mut m = Vec::with_capacity(SIGNATURE_DOMAIN.len() + 32 + 1 + choice.len());
-    m.extend_from_slice(SIGNATURE_DOMAIN);
+    message_with(SIGNATURE_DOMAIN, canonical, choice)
+}
+
+/// 形の名前に当たる区切りで、署名の対象を作る。知らない形なら `None`。
+pub fn signed_message_for(format: &str, canonical: &[u8], choice: &str) -> Option<Vec<u8>> {
+    signature_domain(format).map(|d| message_with(d, canonical, choice))
+}
+
+fn message_with(domain: &[u8], canonical: &[u8], choice: &str) -> Vec<u8> {
+    let mut m = Vec::with_capacity(domain.len() + 32 + 1 + choice.len());
+    m.extend_from_slice(domain);
     m.extend_from_slice(&Sha256::digest(canonical));
     m.push(b'\n');
     m.extend_from_slice(choice.as_bytes());
@@ -458,7 +538,7 @@ impl PendingTable {
         let nonce = new_nonce()?;
         let issued_at = unix_secs();
         let canonical = serde_json::to_vec(&Canonical {
-            format: REQUEST_FORMAT,
+            format: issue.subject.kind.format(),
             user_sid: issue.user_sid,
             service_instance: issue.service_instance,
             nonce: &nonce,
@@ -541,10 +621,14 @@ pub fn verify(
     if !pending.choices.iter().any(|c| c == &proof.choice) {
         return Err(ApprovalError::BadChoice);
     }
-    if !key.verify(
-        &signed_message(&pending.canonical, &proof.choice),
-        &proof.signature,
-    ) {
+    let Some(message) = signed_message_for(
+        pending.subject.kind.format(),
+        &pending.canonical,
+        &proof.choice,
+    ) else {
+        return Err(ApprovalError::BadSignature);
+    };
+    if !key.verify(&message, &proof.signature) {
         return Err(ApprovalError::BadSignature);
     }
     Ok(proof.choice != CHOICE_ONCE)
@@ -561,7 +645,9 @@ pub mod testing {
     use rsa::signature::{SignatureEncoding, Signer};
     use sha2::Sha256;
 
-    use super::{ApprovalChallenge, ApprovalKey, ApprovalProof, signed_message};
+    use super::{
+        ApprovalChallenge, ApprovalKey, ApprovalProof, request_format, signed_message_for,
+    };
 
     /// テストの中で作る鍵。秘密鍵はリポジトリに置かない。
     pub struct TestKey {
@@ -618,7 +704,14 @@ pub mod testing {
             ApprovalProof {
                 nonce: c.nonce.clone(),
                 choice: choice.to_string(),
-                signature: self.sign(&signed_message(c.request.as_bytes(), choice)),
+                signature: self.sign(
+                    &signed_message_for(
+                        request_format(c.request.as_bytes()).unwrap(),
+                        c.request.as_bytes(),
+                        choice,
+                    )
+                    .unwrap(),
+                ),
             }
         }
     }

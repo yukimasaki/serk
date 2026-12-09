@@ -16,6 +16,7 @@
 //! - [`installer`]：インストーラーの規則（仮想アカウントの SID の計算、配置先の中身、`enroll` の状態の扱い）
 //! - [`approver`]：承認ヘルパー（`serk-approver.exe`）とブリッジのあいだの受け渡し（ADR 0011）
 //! - [`webview`]：承認と解錠の画面を WebView2 で出すときの規則（オリジン・CSP・要求とナビゲーションの判定。#67）
+//! - [`native_host`]：ブラウザ拡張のネイティブメッセージングのホスト（`serk-native-host.exe`）の枠・要求・状態の知らせ（ADR 0014 の 6）
 //! - [`svcpath`]：サービスモードのブリッジとヘルパーの置き場所の規則（`ImagePath` のフォルダ、`%ProgramFiles%\serk`）
 //!
 //! Windows だけの層は `win`（Named Pipe・Windows Hello・DPAPI）。
@@ -29,6 +30,7 @@ pub mod connwatch;
 pub mod engine;
 pub mod framing;
 pub mod installer;
+pub mod native_host;
 pub mod pipe;
 pub mod policy;
 pub mod protocol;

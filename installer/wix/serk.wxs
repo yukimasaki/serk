@@ -67,6 +67,19 @@
         <Component Id="Approver">
           <File Id="ApproverExe" Source="$(var.BinDir)\serk-approver.exe" KeyPath="yes" />
         </Component>
+        <!-- ブラウザ拡張のネイティブメッセージングのホスト（ADR 0014 の 6）。マニフェストの path は相対
+             （マニフェストのフォルダから解決される）。HKLM にだけ登録し、allowed_origins は serk の拡張だけ。
+             user モード（HKCU）の登録は作らない -->
+        <Component Id="NativeHost">
+          <File Id="NativeHostExe" Source="$(var.BinDir)\serk-native-host.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="NativeHostManifest">
+          <File Id="NativeHostJson" Source="$(var.BinDir)\serk-native-host.json" KeyPath="yes" />
+          <RegistryValue Root="HKLM"
+                         Key="SOFTWARE\Google\Chrome\NativeMessagingHosts\serk.agent"
+                         Type="string"
+                         Value="[#NativeHostJson]" />
+        </Component>
         <!-- WebView2 のローダー（承認と解錠の画面。#67）。エージェントと承認ヘルパーが、画面を出すときだけ
              このフォルダから読み込む。無ければ TaskDialog に戻る -->
         <Component Id="WebView2Loader">
@@ -83,6 +96,8 @@
       <ComponentRef Id="AgentService" />
       <ComponentRef Id="Bridge" />
       <ComponentRef Id="Approver" />
+      <ComponentRef Id="NativeHost" />
+      <ComponentRef Id="NativeHostManifest" />
       <ComponentRef Id="WebView2Loader" />
       <ComponentRef Id="ThirdPartyNotices" />
     </Feature>

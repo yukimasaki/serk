@@ -1,0 +1,46 @@
+//! 常駐エージェントから Vault Key を受け取る使い捨ての鍵の組（ブラウザ拡張。ADR 0014 の 6）。
+//!
+//! 拡張は解錠を求めるたびに [`TransferKeypair`] を作り、公開鍵だけを要求に入れる。常駐エージェントが
+//! この公開鍵で包んだ Vault Key は、[`crate::Keyring::import_transferred`] で鍵束の中で開き、
+//! JavaScript には渡さない。秘密鍵は WASM メモリの中だけにあり、`clear` かドロップでゼロ化される。
+
+use js_sys::Uint8Array;
+use serk_core::transfer::TransferSecret;
+use wasm_bindgen::prelude::*;
+
+use crate::to_js_error;
+
+/// 受取先の使い捨ての鍵の組。
+#[wasm_bindgen]
+pub struct TransferKeypair {
+    secret: Option<TransferSecret>,
+}
+
+#[wasm_bindgen]
+impl TransferKeypair {
+    /// 新しい鍵の組を作る。
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Result<TransferKeypair, JsError> {
+        Ok(Self {
+            secret: Some(TransferSecret::generate().map_err(to_js_error)?),
+        })
+    }
+
+    /// 公開鍵（32 バイト）。
+    pub fn public_key(&self) -> Result<Uint8Array, JsError> {
+        Ok(Uint8Array::from(self.secret()?.public_key().as_slice()))
+    }
+
+    /// 秘密鍵を捨てる（ゼロ化する）。以後は鍵を開けない。
+    pub fn clear(&mut self) {
+        self.secret = None;
+    }
+}
+
+impl TransferKeypair {
+    pub(crate) fn secret(&self) -> Result<&TransferSecret, JsError> {
+        self.secret
+            .as_ref()
+            .ok_or_else(|| JsError::new("受け取りの鍵はもう捨てられています"))
+    }
+}
