@@ -629,6 +629,74 @@ describe("VaultSession", () => {
     expect(history.every((r) => r.payload !== null)).toBe(true);
   });
 
+  /** ほかのタブ（localStorage を共有する）が、Vault の鍵の世代を確かめたことにする。 */
+  function otherTabVerifies(vaultId: string, keyEpoch: number): void {
+    new KnownRevisions(storageKey(EMAIL)).noteVault(vaultId, keyEpoch, server.seq + 1000);
+  }
+
+  it("古い鍵を捨てても、ローテーション中の新しい鍵は残し、切り替えの応答を確かめられる", async () => {
+    const { session } = await signUp();
+    const { vaultId } = await twoRevisions(session);
+    const elsewhere = await session.createVault("w");
+    // サーバが切り替えたあと、応答が届く前に、ほかのタブが新しい世代を確かめ、このタブは
+    // 別の Vault への保存の応答を当てるときに古い鍵を捨てる。
+    const unhook = hook((orig) => async (input, init) => {
+      const res = await orig(input, init);
+      if (String(input).endsWith("/rotation/commit") && res.status === 200) {
+        otherTabVerifies(vaultId, 2);
+        server.failNext((_m, p) => p.endsWith("/sync"), "network");
+        await session.createItem(elsewhere, payload("other"));
+        expect(session.getSnapshot().vaults.find((v) => v.id === vaultId)!.meta).toBeNull();
+      }
+      return res;
+    });
+    await session.rotateVaultKey(vaultId);
+    unhook();
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(2);
+  });
+
+  it("古い鍵を捨てた Vault のアイテムの平文を、操作の応答で前の平文から戻さない", async () => {
+    const { session } = await signUp();
+    const { vaultId, itemId } = await twoRevisions(session);
+    otherTabVerifies(vaultId, 2);
+    // ゴミ箱への移動（暗号文は変わらない）の応答を当てる。そのあとの同期は失敗する。
+    server.failNext((_m, p) => p.endsWith("/sync"), "network");
+    await session.trashItem(vaultId, itemId);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
+  it("ローテーションで履歴のページを待つあいだに、ほかのタブが新しい世代を確かめたら、古い鍵で暗号化し直さない", async () => {
+    const { session } = await signUp();
+    const { vaultId, itemId } = await twoRevisions(session);
+    const unhook = hook((orig) => async (input, init) => {
+      if (String(input).includes(`/items/${itemId}/revisions`)) otherTabVerifies(vaultId, 2);
+      return orig(input, init);
+    });
+    await expect(session.rotateVaultKey(vaultId)).rejects.toBeInstanceOf(ConflictError);
+    unhook();
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(1);
+    expect(server.rotations.get(vaultId)!.items.size).toBe(0);
+    expect(session.item(vaultId, itemId)!.payload).toBeNull();
+  });
+
+  it("ローテーションのあとの同期では、確認済みの版番号の保存をまとめる", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("v");
+    for (let n = 0; n < 12; n++) await session.createItem(vaultId, payload(`t${n}`));
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    await session.rotateVaultKey(vaultId);
+    // ローテーションした端末が残した版番号を、この端末が読み込んでいない状態にする（別の端末）。
+    localStorage.removeItem(storageKey(EMAIL));
+    // 保存のたびに、ほかのタブの分を読んで合わせる（`mergeStored`）。その回数を数える。
+    const merges = vi.spyOn(KnownRevisions.prototype as unknown as { mergeStored: () => void }, "mergeStored");
+    await other.sync();
+    const saves = merges.mock.calls.length;
+    merges.mockRestore();
+    expect(other.getSnapshot().items.every((i) => i.payload !== null)).toBe(true);
+    // 1 件ごとではなく、ページを当てるたびに 1 回（と鍵を開いたときなど数回）。
+    expect(saves).toBeLessThanOrEqual(4);
+  });
+
   it("ほかの端末で変更されていたら 409 を受けて最新を取り直し、ConflictError にする", async () => {
     const { session } = await signUp();
     const vaultId = await session.createVault("v");

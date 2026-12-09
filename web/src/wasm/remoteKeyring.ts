@@ -179,6 +179,12 @@ export class RemoteKeyring {
     return this.call("reencrypt_items", [handle, list]);
   }
 
+  /** 今の Vault Key だけを捨てる。ローテーション中の新しい鍵は残す（切り替えの応答の確かめに要る）。 */
+  closeVault(vaultId: string): Promise<void> {
+    return this.call("close_vault", [vaultId]);
+  }
+
+  /** Vault Key と、その Vault のローテーション中の鍵を捨てる（Vault が削除されたとき）。 */
   forgetVault(vaultId: string): Promise<void> {
     return this.call("forget_vault", [vaultId]);
   }

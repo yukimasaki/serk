@@ -373,7 +373,9 @@ export class VaultSession {
         throw err;
       }
       if (epoch !== this.epoch || this.keyring !== keyring) return false;
-      apply();
+      // 当てるあいだの確認済みの版番号の保存は 1 回にまとめる（ローテーションのあとの同期では、
+      // ページのアイテムすべての版番号を残すので、1 件ごとに保存すると画面が止まる）。
+      this.knownRevisions.batch(apply);
       this.emit();
       return true;
     });
@@ -685,8 +687,9 @@ export class VaultSession {
       // 復号を待つあいだに同期が新しい版を当てていたら戻さない。
       const current = this.items.get(key);
       if (current && current.server.version > i.version) return;
-      // 復号を待つあいだに基準が上がっていたら、それと比べ直す。
-      const rejected = rolledBack || isRollback(this.knownRevisions.get(key), i);
+      // 復号を待つあいだに基準が上がっていたら、それと比べ直す。Vault の鍵を捨てた（照合に
+      // 通らなかった）なら、前の平文を使い回さない。
+      const rejected = rolledBack || isRollback(this.knownRevisions.get(key), i) || !this.openVaults.has(i.vault_id);
       const payload = rejected
         ? null
         : decrypted
@@ -715,7 +718,9 @@ export class VaultSession {
     const known = this.knownRevisions.getVault(v.id);
     if (known && v.key_epoch < known.revision) {
       if (this.openedAs.has(v.id)) {
-        await keyring.forgetVault(v.id);
+        // 古い鍵だけを捨てる。Vault の削除ではないので、ローテーション中の新しい鍵は残す
+        // （ほかのタブが新しい世代を確かめたあとに、このタブの切り替えの応答が届くことがある）。
+        await keyring.closeVault(v.id);
         this.openedAs.delete(v.id);
       }
       return false;
@@ -1080,7 +1085,7 @@ export class VaultSession {
         if (status.rotation_id !== rotationId) {
           throw new ConflictError("ほかの端末がこの Vault の鍵のローテーションを始め直しました。もう一度実行してください。");
         }
-        await this.stageRotation(keyring, handle, vaultId, rotationId, status.missing, onProgress);
+        await this.stageRotation(keyring, handle, base, rotationId, status.missing, onProgress);
         try {
           done = await this.api.commitRotation(vaultId, base.version, rotationId);
         } catch (err) {
@@ -1108,6 +1113,23 @@ export class VaultSession {
     await this.syncAfterChange();
   }
 
+  /**
+   * ローテーションで暗号化し直す前に、今の鍵が始めたときの鍵（`base`）のままで、`gateVault` の
+   * 照合に通ることを確かめる。通らなければ、その Vault を復号できない扱いにして止める。
+   */
+  private async ensureRotationBase(keyring: RemoteKeyring, base: ServerVault): Promise<void> {
+    const current = this.vaults.get(base.id)?.server;
+    const same =
+      current !== undefined &&
+      current.version === base.version &&
+      current.key_epoch === base.key_epoch &&
+      current.wrapped_key === base.wrapped_key &&
+      this.openVaults.has(base.id);
+    if (same && (await this.gateVault(keyring, current, "use"))) return;
+    await this.exclusive(this.epoch, (k) => this.revokeStale(k, new Set()));
+    throw new ConflictError("鍵のローテーションのあいだに Vault の鍵が変わりました。もう一度実行してください。");
+  }
+
   /** 途中で止まった鍵のローテーションを取りやめる。 */
   async abortVaultKeyRotation(vaultId: string): Promise<void> {
     await this.api.abortRotation(vaultId);
@@ -1117,11 +1139,12 @@ export class VaultSession {
   private async stageRotation(
     keyring: RemoteKeyring,
     handle: string,
-    vaultId: string,
+    base: ServerVault,
     rotationId: string,
     missing: string[],
     onProgress?: (done: number, total: number) => void,
   ): Promise<void> {
+    const vaultId = base.id;
     // 送るまとまりは、JSON 本文のバイト数で分ける。
     const batcher = new RotationBatcher(rotationId, async (pieces) => {
       await this.api.stageRotation(vaultId, rotationId, pieces);
@@ -1148,6 +1171,9 @@ export class VaultSession {
           if (err instanceof ApiError && err.status === 404) break;
           throw err;
         }
+        // Worker に渡す直前に、今の鍵が始めたときの鍵のままで、確認済みの世代（ほかのタブの分を
+        // 含む）より古くないことを照らす。履歴のページを待つあいだに変わっていることがある。
+        await this.ensureRotationBase(keyring, base);
         const out = await keyring.reencryptItems(handle, [
           ...(first
             ? [{ itemId: id, revision: entry.server.revision, history: false, envelope: entry.server.encrypted_payload }]

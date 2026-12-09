@@ -98,6 +98,9 @@ export class KeyringHost {
           return false;
         }
       }
+      case "close_vault":
+        keyring.close_vault(args[0] as string);
+        return undefined;
       case "forget_vault":
         keyring.forget_vault(args[0] as string);
         return undefined;
