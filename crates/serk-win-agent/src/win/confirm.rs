@@ -37,7 +37,7 @@ use windows::core::{HRESULT, HSTRING, PCWSTR};
 use crate::engine::ConfirmText;
 
 /// ボタンが押されないまま、拒否として閉じるまでの時間。承認の要求が溜まらないようにする。
-pub const TIMEOUT: Duration = Duration::from_secs(120);
+pub const TIMEOUT: Duration = Duration::from_secs(crate::protocol::CONFIRM_TIMEOUT_SECS);
 
 const ID_APPROVE: i32 = 100;
 const ID_TIMED: i32 = 101;
@@ -55,7 +55,8 @@ pub enum Outcome<T> {
     /// 承認のボタンが押され、本人確認の関数が `result` を返した（時間付きを選んだかは、
     /// 本人確認の関数が受け取る）。
     Approved { result: T },
-    /// 拒否・閉じた（`"canceled"`）か、時間切れ（`"timeout"`）。
+    /// 拒否・閉じた（`"canceled"`）か、時間切れ（`"timeout"`）か、本人確認のスレッドを
+    /// 起動できなかった（`"worker_failed"`）。
     Denied(&'static str),
 }
 
@@ -309,7 +310,8 @@ unsafe extern "system" fn callback<T: Send + 'static>(
                     S_FALSE
                 }
                 Err(_) => {
-                    s.denied = Some("canceled");
+                    // 利用者の拒否ではないので、呼び出し側が内部エラーにする
+                    s.denied = Some("worker_failed");
                     S_OK
                 }
             }
