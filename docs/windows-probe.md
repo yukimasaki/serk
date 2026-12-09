@@ -200,7 +200,7 @@ serk login --server http://127.0.0.1:8080 --email dev@example.com
 cmd.exe /c 'dir %LOCALAPPDATA%\serk\bin\serk-wsl-bridge.exe'
 ```
 
-期待：マスターパスワードと Secret Key を聞かれたあと、Windows Hello のダイアログが 2 回出る（初回は試用の鍵 `serk-win-agent-trial-v1` の作成と署名）。続けて、**Windows Hello（承認の文面つき）が Vault ごとに 1 回ずつ出る**（ここでは `dev` と `prod` で 2 回。合わせて 4 回）。ポリシーをまだ承認していないので、エージェントは安全側（すべての Vault で毎回承認）で動き、`serk login` が Vault の鍵を預けるたびに承認を求めるためです。4 回とも応答すると「ログインしました」と出る。どのダイアログも後ろに出ることがある（上の「出るダイアログと、見つけ方」）。`dir` で `serk-wsl-bridge.exe` が見つかる（`serk` と同じフォルダのブリッジが `%LOCALAPPDATA%\serk\bin` に写されている）。
+期待：マスターパスワードと Secret Key を聞かれたあと、Windows Hello のダイアログが 2 回出る（初回は試用の鍵 `serk-win-agent-trial-v1` の作成と署名）。続けて、**Windows Hello（承認の文面つき）が 5 回出る**。ポリシーをまだ承認していないので、エージェントは安全側（すべての鍵の操作で毎回承認、時間付きの許可なし）で動き、`serk login` がエージェントに鍵を預けて暗号化を頼むたびに承認を求めるためです。出る順は、端末鍵の保存、Secret Key の暗号化（端末鍵で封印する）、Vault の鍵の保存（`dev` と `prod` で 1 回ずつ）、Vault の名前の一覧の暗号化。Windows Hello は合わせて 7 回で、7 回とも応答すると「ログインしました」と出る。どのダイアログも後ろに出ることがある（上の「出るダイアログと、見つけ方」）。`dir` で `serk-wsl-bridge.exe` が見つかる（`serk` と同じフォルダのブリッジが `%LOCALAPPDATA%\serk\bin` に写されている）。
 
 **(b) ポリシーの承認**
 
@@ -352,7 +352,7 @@ Remove-Item -Recurse $env:USERPROFILE\serk-probe
 ```markdown
 ## 実機の結果（CLI から）
 
-- [ ] (a) login：Windows Hello 2 回と、Windows Hello（承認の文面つき）が Vault ごとに 1 回。それぞれ前面に出たか、後ろに出たか。ブリッジが %LOCALAPPDATA%\serk\bin に写された
+- [ ] (a) login：Windows Hello 2 回と、Windows Hello（承認の文面つき）5 回（端末鍵の保存、Secret Key の暗号化、Vault ごとの鍵の保存、Vault の名前の一覧の暗号化）。それぞれ前面に出たか、後ろに出たか。ブリッジが %LOCALAPPDATA%\serk\bin に写された
 - [ ] (b) approve-policy：要約に承認を省く Vault が全件、status で policy_trusted=true
 - [ ] (c) dev の read でダイアログが出ない
 - [ ] (d) lock → unlock が Windows Hello だけ
