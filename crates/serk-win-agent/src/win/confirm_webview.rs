@@ -32,13 +32,15 @@ use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 use webview2_com::WebMessageReceivedEventHandler;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     HWND_NOTOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, WA_ACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
+    RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, WA_ACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use windows_wv::core::PCWSTR as WvPcwstr;
@@ -217,8 +219,14 @@ fn run(text: ConfirmText, verify: Verify, deadline: Instant) -> WebOutcome {
     match attached {
         Ok(()) => pump(),
         Err(reason) => {
-            with_state(|st| st.phase = Phase::FallingBack);
-            with_state(|st| st.end = Some(End::Fallback(reason)));
+            // 環境やコントローラーを待つあいだに、利用者が閉じた・時間切れになった（窓が壊れて待ちが
+            // 終わった）ときは、決まった結果をそのまま返す。決まっていなければ TaskDialog に戻す
+            with_state(|st| {
+                if st.end.is_none() {
+                    st.phase = Phase::FallingBack;
+                    st.end = Some(End::Fallback(reason));
+                }
+            });
             close_controller();
             // SAFETY: hwnd はこのスレッドの窓
             let _ = unsafe { DestroyWindow(hwnd) };
@@ -278,11 +286,9 @@ fn create_window() -> Result<HWND, String> {
     };
     // SAFETY: class は呼び出しのあいだ生きている。2 回目の登録の失敗は、作る窓に影響しない
     unsafe { RegisterClassExW(&class) };
-    // SAFETY: 引数を取らない
-    let dpi = unsafe { GetDpiForSystem() }.max(96) as i32;
     let title = HSTRING::from(TITLE);
     // SAFETY: クラスは上で登録した。title は呼び出しのあいだ生きている
-    unsafe {
+    let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_APPWINDOW,
             CLASS,
@@ -291,15 +297,32 @@ fn create_window() -> Result<HWND, String> {
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            WIDTH * dpi / 96,
-            HEIGHT * dpi / 96,
+            WIDTH,
+            HEIGHT,
             None,
             None,
             Some(instance.into()),
             None,
         )
     }
-    .map_err(|e| super::sys::win_err("CreateWindowExW", &e))
+    .map_err(|e| super::sys::win_err("CreateWindowExW", &e))?;
+    // 表示先のモニターの DPI に合わせる（作った時点の大きさは 96 dpi のときのもの）。モニターをまたいだ
+    // ときは WM_DPICHANGED で合わせ直す
+    // SAFETY: hwnd は今作った窓
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+    // SAFETY: 同上
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            WIDTH * dpi / 96,
+            HEIGHT * dpi / 96,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    Ok(hwnd)
 }
 
 /// 環境とコントローラーを作り、設定とハンドラーを付けて、承認の画面を開く。
@@ -607,11 +630,15 @@ fn pump() {
 
 /// ガードを始め直し、画面に `guard` を送る（キーボードや切り替えで前面になった。K5）。
 fn rearm(raw: isize) {
-    let r = with_state(|st| {
-        if st.phase != Phase::Shown {
-            return None;
+    let r = with_state(|st| match st.phase {
+        Phase::Shown => Some((restart_guard(st), st.webview.clone())),
+        // 読み込みのあいだも、窓の側のガード（×・Alt+F4・Esc）は始め直す。画面にはまだ送らない
+        // （`ready` のときにガードを始め直して送る）
+        Phase::Loading => {
+            restart_guard(st);
+            None
         }
-        Some((restart_guard(st), st.webview.clone()))
+        _ => None,
     })
     .flatten();
     if let Some((guard, Some(webview))) = r {
@@ -670,6 +697,39 @@ unsafe extern "system" fn window_proc(
     match msg {
         WM_SIZE => {
             fit_controller(hwnd);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // Windows が勧める位置と大きさにし、WebView2 の表示領域を合わせる
+            // SAFETY: WM_DPICHANGED の lparam は、勧める矩形（RECT）を指す
+            let rect = unsafe { &*(lparam.0 as *const windows::Win32::Foundation::RECT) };
+            // SAFETY: hwnd はこの窓
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            fit_controller(hwnd);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == usize::from(VK_ESCAPE.0) => {
+            // 読み込みのあいだは画面がまだ Esc を受けないので、窓で受ける。リピート（ほかのアプリで押し
+            // 続けていたキー）と、ガードのあいだの押下は捨てる（K5・K6）
+            let repeat = lparam.0 & (1 << 30) != 0;
+            let ok = !repeat
+                && with_state(|st| {
+                    st.phase == Phase::Loading && st.guard_since.elapsed() >= INPUT_GUARD
+                })
+                .unwrap_or(false);
+            if ok {
+                decide(raw, End::Denied("canceled"));
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TICK_TIMER => {

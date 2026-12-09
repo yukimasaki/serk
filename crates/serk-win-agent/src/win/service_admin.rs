@@ -269,11 +269,10 @@ fn running_from(dir: &Path) -> Result<bool, String> {
         .eq_ignore_ascii_case(&dir.as_os_str().to_string_lossy()))
 }
 
-/// 開発用の `install` が置きうるファイル（feature `webview-ui` のときは WebView2 のローダーも）。
+/// 開発用の `install` が置きうるファイル。WebView2 のローダーは、`uninstall` するビルドの feature に
+/// かかわらず消す（`webview-ui` 付きで入れて、無しのビルドで外したときに残さないように）。
 fn dev_install_files() -> Vec<&'static str> {
-    #[allow(unused_mut)]
     let mut files = INSTALL_FILES.to_vec();
-    #[cfg(feature = "webview-ui")]
     files.push(crate::webview::LOADER_DLL);
     files
 }
