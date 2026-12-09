@@ -227,9 +227,22 @@ fn run() -> Result<usize, String> {
     let mut c = connect()?;
     check(&mut c, "1 パイプの所有者がサービスの SID", true, "");
     let r = steps(&mut c);
-    // 途中で失敗しても（Windows Hello を取り消したなど）、解錠したままにしない
-    let _ = c.call(&json!({"v": 2, "cmd": "lock"}));
+    // 途中で失敗しても（Windows Hello を取り消したなど）、解錠したままにしない。接続がアイドルの期限で
+    // 切れていたら、所有者を確かめた新しい接続でロックし直す
+    let locked = lock(&mut c) || connect().map(|mut n| lock(&mut n)).unwrap_or(false);
+    if !locked {
+        println!(
+            "[NG] ロックできませんでした（serk-win-agent.exe selftest status で確かめてください）"
+        );
+        c.failed += 1;
+    }
     r.map(|()| c.failed)
+}
+
+/// ロックを送り、ロックしたと応答されたら真。
+fn lock(c: &mut Client) -> bool {
+    c.call(&json!({"v": 2, "cmd": "lock"}))
+        .is_ok_and(|v| v["result"]["locked"] == true)
 }
 
 fn steps(c: &mut Client) -> Result<(), String> {

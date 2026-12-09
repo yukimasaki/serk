@@ -272,6 +272,14 @@ fn prepare_and_start(svc: &ScHandle) -> Result<(), String> {
 fn run_uninstall() -> Result<(), String> {
     require_elevated()?;
     let dir = svcdir::install_dir()?;
+    // 配置先の exe から流すと、サービスを消したあとで自分自身を消せずに止まり、ブリッジと承認ヘルパーも
+    // 残る。サービスを止める前に断る
+    if running_from(&dir)? {
+        return Err(format!(
+            "{} の中の exe からは流せません。ビルドしたフォルダなど、別のコピーの serk-win-agent.exe から流してください",
+            dir.display()
+        ));
+    }
     let scm = open_scm(SC_MANAGER_CONNECT)?;
     match open_service(
         &scm,
@@ -301,6 +309,21 @@ fn run_uninstall() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// この実行ファイルが `dir` の中にあるか（大文字と小文字、リンクの違いを除いて比べる）。
+fn running_from(dir: &Path) -> Result<bool, String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("この実行ファイルの場所を取れません: {e}"))?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let Some(parent) = exe.parent() else {
+        return Ok(false);
+    };
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    Ok(parent
+        .as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&dir.as_os_str().to_string_lossy()))
 }
 
 fn stop_and_delete(svc: &ScHandle) -> Result<(), String> {
