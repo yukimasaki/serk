@@ -327,18 +327,25 @@ mod tests {
             wrap_for_recipient(&[0u8; 32], &k, &binding()).unwrap_err(),
             Error::Encryption
         );
-        // 包む側の公開鍵を 0 に差し替えた表記は開かない
+        // 包む側の公開鍵を 0 にすると鍵共有の値が 0 になり、受取先の秘密鍵を知らなくても包める。
+        // そうして作った表記は開かない
         let r = TransferSecret::from_bytes(tv::RECIPIENT_SECRET);
-        let parts: Vec<&str> = tv::WRAPPED
-            .strip_prefix(PREFIX)
-            .unwrap()
-            .split(':')
-            .collect();
+        let zero = [0u8; 32];
+        let k0 = derive_key(&zero, &zero, &r.public_key()).unwrap();
+        let ct = XChaCha20Poly1305::new(k0.as_ref().into())
+            .encrypt(
+                XNonce::from_slice(&tv::NONCE),
+                Payload {
+                    msg: &[0x55; 32],
+                    aad: &binding().aad(&zero, &r.public_key()),
+                },
+            )
+            .unwrap();
         let forged = format!(
             "{PREFIX}{}:{}:{}",
-            URL_SAFE_NO_PAD.encode([0u8; 32]),
-            parts[1],
-            parts[2]
+            URL_SAFE_NO_PAD.encode(zero),
+            URL_SAFE_NO_PAD.encode(tv::NONCE),
+            URL_SAFE_NO_PAD.encode(ct)
         );
         assert_eq!(
             unwrap(&r, &forged, &binding()).unwrap_err(),

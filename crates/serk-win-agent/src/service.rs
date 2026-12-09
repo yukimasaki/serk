@@ -3865,6 +3865,21 @@ mod tests {
         assert!(v["result"]["vaults"].is_null(), "{v}");
     }
 
+    /// ロック中に作った拡張の承認の要求は、ポリシーを変えたら（拡張に出す Vault が残っていても）捨てる。
+    /// ロック中は解錠の世代が無く、世代の照合では古いポリシーの承認を断れないため。
+    #[test]
+    fn extension_challenge_made_while_locked_is_dropped_by_a_policy_change() {
+        let f = ext_service();
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let line = ext_line(&r.public_key(), WEB_REF);
+        let c = f.challenge(&line);
+        f.set_policy(r#"{"vaults":{"web":{"expose_to_extension":true},"web3":{"expose_to_extension":true}}}"#);
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "denied", "{v}");
+        assert!(v["result"].is_null(), "{v}");
+    }
+
     #[test]
     fn policy_summary_lists_every_extension_vault() {
         let f = Signed::new();

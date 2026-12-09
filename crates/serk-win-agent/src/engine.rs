@@ -738,7 +738,8 @@ impl AgentCore {
     ///
     /// 鍵は、CLI が預けた鍵のうち、Vault の ID と、`key_id` に入った作成世代・鍵の世代
     /// （[`extension_key_suffix`]）が求めたものと一致するものを使う。見つからなければ、その Vault は
-    /// `None`（鍵の世代が古い・まだ預けていない。CLI で預け直しが要る）。端末鍵は渡さない。
+    /// `None`（鍵の世代が古い・まだ預けていない。CLI で預け直しが要る）。端末鍵（`<識別子>:local`）は
+    /// 末尾の形が違うので渡らない。
     /// 解錠の世代が `generation` と違えば `SessionChanged`。
     pub fn wrap_for_extension(
         &mut self,
@@ -752,9 +753,6 @@ impl AgentCore {
         vaults
             .iter()
             .map(|v| {
-                if is_device_vault(&v.vault_id) {
-                    return Ok(None);
-                }
                 let suffix = extension_key_suffix(&v.vault_id, v.generation, v.key_epoch);
                 let Some(k) = session
                     .keys
