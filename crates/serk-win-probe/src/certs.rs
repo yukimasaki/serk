@@ -148,31 +148,49 @@ fn signed_data_certificates<'a>(parts: &[Element<'a>]) -> Result<Vec<&'a [u8]>, 
     Ok(list.iter().map(|e| e.whole).collect())
 }
 
-/// 証明書の並びの形を見分け、証明書（DER）に分ける。先頭は末端の証明書にする
-/// （[`leaf_first`]）。読めなければ、理由の文を返す。
-pub fn parse_chain(buf: &[u8]) -> Result<(ChainFormat, Vec<&[u8]>), String> {
+/// 読んだ証明書の並び。
+#[derive(Debug)]
+pub struct ParsedChain<'a> {
+    pub format: ChainFormat,
+    /// 証明書（DER）。`leaf_known` なら先頭が末端の証明書。
+    pub certs: Vec<&'a [u8]>,
+    /// 末端の証明書を 1 つに決められたか。決められなければ、並びは元の順のまま。
+    pub leaf_known: bool,
+}
+
+/// 証明書の並びの形を見分け、証明書（DER）に分ける。末端の証明書を 1 つに決められたら先頭に
+/// 移す（[`leaf_first`]）。読めなければ、理由の文を返す。
+pub fn parse_chain(buf: &[u8]) -> Result<ParsedChain<'_>, String> {
     if buf.is_empty() {
         return Err("証明書の並びが空".into());
     }
-    if let Some(res) = pkcs7_certificates(buf) {
-        return res.map(|c| (ChainFormat::Pkcs7, leaf_first(c)));
-    }
-    let list = children(buf).ok_or_else(|| {
-        format!(
-            "DER の要素の並びとして読めない（先頭のバイト 0x{:02x}）",
-            buf[0]
-        )
-    })?;
-    if !list.iter().all(looks_like_certificate) {
-        return Err(format!(
-            "PKCS#7 でも、証明書をつないだものでもない（先頭のバイト 0x{:02x}）",
-            buf[0]
-        ));
-    }
-    Ok((
-        ChainFormat::Concatenated,
-        leaf_first(list.iter().map(|e| e.whole).collect()),
-    ))
+    let (format, certs) = match pkcs7_certificates(buf) {
+        Some(res) => (ChainFormat::Pkcs7, res?),
+        None => {
+            let list = children(buf).ok_or_else(|| {
+                format!(
+                    "DER の要素の並びとして読めない（先頭のバイト 0x{:02x}）",
+                    buf[0]
+                )
+            })?;
+            if !list.iter().all(looks_like_certificate) {
+                return Err(format!(
+                    "PKCS#7 でも、証明書をつないだものでもない（先頭のバイト 0x{:02x}）",
+                    buf[0]
+                ));
+            }
+            (
+                ChainFormat::Concatenated,
+                list.iter().map(|e| e.whole).collect(),
+            )
+        }
+    };
+    let (certs, leaf_known) = leaf_first(certs);
+    Ok(ParsedChain {
+        format,
+        certs,
+        leaf_known,
+    })
 }
 
 /// 証明書の issuer と subject（Name の DER）。読めなければ `None`。
@@ -188,13 +206,13 @@ fn issuer_and_subject(cert: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((issuer.whole, subject.whole))
 }
 
-/// 末端の証明書（ほかのどの証明書の issuer にもなっていない subject を持つもの）を先頭に移す。
-/// PKCS#7 の `certificates` は順序を決めていないため。見つからない・1 つに決まらないときは、
-/// 並びを変えない。
-pub fn leaf_first(mut certs: Vec<&[u8]>) -> Vec<&[u8]> {
+/// 末端の証明書（ほかのどの証明書の issuer にもなっていない subject を持つもの）を先頭に移し、
+/// 末端を 1 つに決められたかを返す。PKCS#7 の `certificates` は順序を決めていないため。
+/// issuer と subject を読めない、末端の候補が無い・2 つ以上あるときは、並びを変えずに偽を返す。
+pub fn leaf_first(mut certs: Vec<&[u8]>) -> (Vec<&[u8]>, bool) {
     let names: Option<Vec<(&[u8], &[u8])>> = certs.iter().map(|c| issuer_and_subject(c)).collect();
     let Some(names) = names else {
-        return certs;
+        return (certs, false);
     };
     let leaves: Vec<usize> = (0..names.len())
         .filter(|&i| {
@@ -205,11 +223,12 @@ pub fn leaf_first(mut certs: Vec<&[u8]>) -> Vec<&[u8]> {
                 .any(|(j, (issuer, s))| j != i && *issuer == subject && *s != subject)
         })
         .collect();
-    if let [leaf] = leaves[..] {
-        let c = certs.remove(leaf);
-        certs.insert(0, c);
-    }
-    certs
+    let [leaf] = leaves[..] else {
+        return (certs, false);
+    };
+    let c = certs.remove(leaf);
+    certs.insert(0, c);
+    (certs, true)
 }
 
 #[cfg(test)]
@@ -272,6 +291,13 @@ mod tests {
         tlv(TAG_SEQUENCE, &info)
     }
 
+    fn parsed(buf: &[u8]) -> ParsedChain<'_> {
+        match parse_chain(buf) {
+            Ok(p) => p,
+            Err(e) => panic!("読めるはずの並びを読めない: {e}"),
+        }
+    }
+
     #[test]
     fn reads_pkcs7_and_puts_the_leaf_first() {
         let root = cert("root", "root");
@@ -279,10 +305,11 @@ mod tests {
         let leaf = cert("mid", "leaf");
         // PKCS#7 の certificates は順序が決まっていない
         let buf = pkcs7(&[root.clone(), leaf.clone(), mid.clone()]);
-        let (format, certs) = parse_chain(&buf).unwrap_or((ChainFormat::Concatenated, vec![]));
-        assert_eq!(format, ChainFormat::Pkcs7);
-        assert_eq!(certs.len(), 3);
-        assert_eq!(certs[0], leaf.as_slice());
+        let p = parsed(&buf);
+        assert_eq!(p.format, ChainFormat::Pkcs7);
+        assert!(p.leaf_known);
+        assert_eq!(p.certs.len(), 3);
+        assert_eq!(p.certs[0], leaf.as_slice());
     }
 
     #[test]
@@ -290,26 +317,43 @@ mod tests {
         let leaf = cert("mid", "leaf");
         let mid = cert("root", "mid");
         let buf = [mid.clone(), leaf.clone()].concat();
-        let (format, certs) = parse_chain(&buf).unwrap_or((ChainFormat::Pkcs7, vec![]));
-        assert_eq!(format, ChainFormat::Concatenated);
-        assert_eq!(certs, vec![leaf.as_slice(), mid.as_slice()]);
+        let p = parsed(&buf);
+        assert_eq!(p.format, ChainFormat::Concatenated);
+        assert!(p.leaf_known);
+        assert_eq!(p.certs, vec![leaf.as_slice(), mid.as_slice()]);
     }
 
     #[test]
     fn a_single_certificate_is_concatenated_with_one_entry() {
         let only = cert("ca", "leaf");
-        let (format, certs) = parse_chain(&only).unwrap_or((ChainFormat::Pkcs7, vec![]));
-        assert_eq!(format, ChainFormat::Concatenated);
-        assert_eq!(certs, vec![only.as_slice()]);
+        let p = parsed(&only);
+        assert_eq!(p.format, ChainFormat::Concatenated);
+        assert!(p.leaf_known);
+        assert_eq!(p.certs, vec![only.as_slice()]);
     }
 
     #[test]
-    fn keeps_the_order_when_the_leaf_is_ambiguous() {
-        let a = cert("ca", "a");
-        let b = cert("ca", "b");
-        let buf = [a.clone(), b.clone()].concat();
-        let (_, certs) = parse_chain(&buf).unwrap_or((ChainFormat::Pkcs7, vec![]));
-        assert_eq!(certs, vec![a.as_slice(), b.as_slice()]);
+    fn reports_an_ambiguous_leaf_and_keeps_the_order() {
+        // 末端の候補が 2 つ（a と b）。PKCS#7 で信頼済みのルートが先頭に来ても、末端とはみなさない
+        let root = cert("root", "root");
+        let a = cert("root", "a");
+        let b = cert("root", "b");
+        let buf = pkcs7(&[root.clone(), a.clone(), b.clone()]);
+        let p = parsed(&buf);
+        assert!(!p.leaf_known);
+        assert_eq!(p.certs, vec![root.as_slice(), a.as_slice(), b.as_slice()]);
+    }
+
+    #[test]
+    fn reports_an_unknown_leaf_when_names_cannot_be_read() {
+        // tbsCertificate の中身が短く、issuer と subject を読めない
+        let odd = tlv(
+            TAG_SEQUENCE,
+            &[tlv(TAG_SEQUENCE, &tlv(TAG_INTEGER, &[1])), tlv(0x03, &[0])].concat(),
+        );
+        let p = parsed(&odd);
+        assert!(!p.leaf_known);
+        assert_eq!(p.certs, vec![odd.as_slice()]);
     }
 
     #[test]
