@@ -2041,4 +2041,32 @@ mod tests {
             "bad_request"
         );
     }
+
+    #[test]
+    fn timed_write_grant_does_not_cover_forgetting_keys() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:2", "prod", true);
+        // prod の書き込みを時間付きで許可する
+        f.approve(Approval::Approved { timed: true });
+        let v = f.call(
+            r#"{"v":1,"cmd":"authorize","vault_id":"prod","operation":"write","grant_secs":120}"#,
+        );
+        assert!(
+            v["result"]["grant_expires_in_secs"].as_u64().is_some(),
+            "{v}"
+        );
+        let scope = f.prompts().last().unwrap().timed.clone().unwrap().scope;
+        assert!(scope.contains("鍵の削除は含まない"), "{scope}");
+        // 許可の期限内でも、鍵の削除は毎回承認を求める（承認しなければ消さない）
+        let n = f.prompts().len();
+        let line = r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#;
+        assert_eq!(code(&f.call(line)), "denied");
+        assert_eq!(f.prompts().len(), n + 1);
+        assert_eq!(sealed_ids(&f).len(), 1);
+        f.approve(APPROVE_ONCE);
+        assert_eq!(f.call(line)["result"]["via"], "prompt");
+        assert_eq!(f.prompts().len(), n + 2);
+    }
 }
