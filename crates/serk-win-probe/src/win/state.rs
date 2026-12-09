@@ -75,9 +75,18 @@ pub fn save_state(r: &mut Report) {
         p.bridge.exists()
     );
     if p.bridge.exists() {
-        let copied = std::fs::copy(&p.bridge, p.saved.join(SAVED_BRIDGE))
+        let copy = p.saved.join(SAVED_BRIDGE);
+        let copied = std::fs::copy(&p.bridge, &copy)
             .map_err(|e| format!("写せない: {e}"))
-            .and_then(|_| sha256_file(&p.bridge));
+            .and_then(|_| {
+                let original = sha256_file(&p.bridge)?;
+                let saved = sha256_file(&copy)?;
+                if original == saved {
+                    Ok(original)
+                } else {
+                    Err("写しの中身が元と一致しない".into())
+                }
+            });
         match copied {
             Ok(hash) => {
                 state.push_str(&format!("bridge_sha256={hash}\n"));
@@ -131,26 +140,76 @@ fn read_state(p: &Paths) -> Result<std::collections::BTreeMap<String, String>, S
         .collect())
 }
 
-/// 控えた状態に戻し、試用の鍵を消す。すべて戻せたら控えを消す。
+/// 控えの中身を、共有のブリッジに触る前に確かめる。
+struct Saved {
+    serk_existed: bool,
+    bin_existed: bool,
+    /// 確かめの前にブリッジがあったなら、控えのブリッジの SHA-256。
+    bridge_sha256: Option<String>,
+}
+
+fn validate_state(p: &Paths) -> Result<Saved, String> {
+    let state = read_state(p)?;
+    let flag = |k: &str| match state.get(k).map(String::as_str) {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(format!("控えに {k} が無いか、値が true / false ではない")),
+    };
+    let serk_existed = flag("serk_existed")?;
+    let bin_existed = flag("bin_existed")?;
+    let bridge_existed = flag("bridge_existed")?;
+    let bridge_sha256 = if bridge_existed {
+        let want = state
+            .get("bridge_sha256")
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("控えに bridge_sha256（64 文字の 16 進）が無い")?
+            .to_ascii_lowercase();
+        let saved = p.saved.join(SAVED_BRIDGE);
+        let got = sha256_file(&saved).map_err(|e| format!("控えのブリッジ: {e}"))?;
+        if got != want {
+            return Err(
+                "控えのブリッジの SHA-256 が、控えたときの値と違う（控えが壊れている）".into(),
+            );
+        }
+        Some(want)
+    } else {
+        None
+    };
+    Ok(Saved {
+        serk_existed,
+        bin_existed,
+        bridge_sha256,
+    })
+}
+
+/// 控えた状態に戻し、試用の鍵を消す。
+///
+/// 控えの必須の項目と、控えのブリッジの SHA-256 を先に確かめ、だめなら共有のブリッジに触らずに止まる。
+/// ブリッジを戻し、試用の鍵を消せたときだけ控えを消す。何かが残ったら控えを残すので、
+/// `restore-state` を流し直せる（ブリッジを同じ中身に戻すことと、無い鍵を消すことは、繰り返しても同じ結果）。
 pub fn restore_state(r: &mut Report) {
     let p = match paths() {
         Ok(p) => p,
         Err(e) => return r.add(Verdict::Error, "戻す", e),
     };
-    let state = match read_state(&p) {
+    let saved = match validate_state(&p) {
         Ok(s) => s,
-        Err(e) => return r.add(Verdict::Error, "戻す", e),
+        Err(e) => {
+            return r.add(
+                Verdict::Error,
+                "戻す",
+                format!("{e}。{BRIDGE_LABEL} には触らずに止めた"),
+            );
+        }
     };
-    let flag = |k: &str| state.get(k).map(String::as_str) == Some("true");
     let mut ok = true;
-    if flag("bridge_existed") {
-        let want = state.get("bridge_sha256").cloned().unwrap_or_default();
+    if let Some(want) = &saved.bridge_sha256 {
         let restored = std::fs::create_dir_all(&p.bin)
             .and_then(|_| std::fs::copy(p.saved.join(SAVED_BRIDGE), &p.bridge))
             .map_err(|e| format!("写し戻せない: {e}"))
             .and_then(|_| sha256_file(&p.bridge));
         match restored {
-            Ok(hash) if !want.is_empty() && hash == want => r.add(
+            Ok(hash) if hash == *want => r.add(
                 Verdict::Ok,
                 "戻す",
                 format!("{BRIDGE_LABEL} を確かめの前の中身に戻した（SHA-256 が一致）"),
@@ -192,11 +251,11 @@ pub fn restore_state(r: &mut Report) {
         );
     }
     // 確かめの前に無かったフォルダは、空なら消す（中身があれば、ほかで使っているので残す）
-    for (dir, key, label) in [
-        (&p.bin, "bin_existed", r"%LOCALAPPDATA%\serk\bin"),
-        (&p.serk, "serk_existed", r"%LOCALAPPDATA%\serk"),
+    for (dir, existed, label) in [
+        (&p.bin, saved.bin_existed, r"%LOCALAPPDATA%\serk\bin"),
+        (&p.serk, saved.serk_existed, r"%LOCALAPPDATA%\serk"),
     ] {
-        if !flag(key) && dir.exists() {
+        if !existed && dir.exists() {
             let empty = std::fs::read_dir(dir)
                 .map(|mut it| it.next().is_none())
                 .unwrap_or(false);
@@ -215,7 +274,9 @@ pub fn restore_state(r: &mut Report) {
             }
         }
     }
-    delete_named_key(r, TRIAL_AGENT_KEY_NAME);
+    if !delete_named_key(r, TRIAL_AGENT_KEY_NAME) {
+        ok = false;
+    }
     if ok {
         match std::fs::remove_dir_all(&p.saved) {
             Ok(()) => r.add(Verdict::Info, "戻す", "控えを消した"),
@@ -225,7 +286,7 @@ pub fn restore_state(r: &mut Report) {
         r.add(
             Verdict::Error,
             "戻す",
-            "戻せなかったものがあるので、控え（道具のフォルダの saved）を残した",
+            "戻せなかったものがあるので、控え（道具のフォルダの saved）を残した。原因を直してから restore-state を流し直す",
         );
     }
 }

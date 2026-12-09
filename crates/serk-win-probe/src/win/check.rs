@@ -288,8 +288,12 @@ fn check_pipe(r: &mut Report, expected: &SidBuf, me: &SidBuf) -> Option<BTreeMap
         "4-1",
         format!("FILE_GENERIC_READ | FILE_WRITE_DATA（0x{access:x}）だけでパイプを開けた"),
     );
+    // 所有者がサービスの SID だと照合できたときだけ、要求を送る（ADR 0011 の、何も送る前に所有者を
+    // 照合する設計と同じ）。照合できなければ、応答に頼る項目は確かめない
+    let mut owner_ok = false;
     match pipe_owner(&h, expected) {
         Ok((same, owner, sddl)) => {
+            owner_ok = same;
             r.add(
                 if same { Verdict::Ok } else { Verdict::Ng },
                 "3-1",
@@ -309,28 +313,50 @@ fn check_pipe(r: &mut Report, expected: &SidBuf, me: &SidBuf) -> Option<BTreeMap
             );
             r.add(Verdict::Info, "3-2", format!("パイプの SDDL：{sddl}"));
         }
-        Err(e) => r.add(
-            Verdict::Ng,
-            "4-2",
-            format!("そのハンドルで所有者を取れない: {e}"),
-        ),
-    }
-    let info = match request(h, "info") {
-        Ok(text) if text.contains("service_token_user:") => {
-            r.add(Verdict::Ok, "4-3", "そのハンドルで要求を送り、応答を読めた");
-            Some(parse_info(&text))
-        }
-        Ok(text) => {
+        Err(e) => {
             r.add(
                 Verdict::Ng,
-                "4-3",
-                format!("応答が想定と違う: {}", text.trim()),
+                "4-2",
+                format!("そのハンドルで所有者を取れない: {e}"),
             );
-            None
+            r.add(
+                Verdict::Unverified,
+                "3-1",
+                "所有者を取れないので、パイプの所有者を確かめていない",
+            );
         }
-        Err(e) => {
-            r.add(Verdict::Ng, "4-3", format!("送受信できない: {e}"));
-            None
+    }
+    let info = if !owner_ok {
+        drop(h);
+        r.add(
+            Verdict::Unverified,
+            "4-3",
+            "パイプの所有者をサービスの SID と照合できないので、要求を送らずに閉じた",
+        );
+        r.add(
+            Verdict::Unverified,
+            "4-4",
+            "要求を送っていないので、サービスから見た接続元を確かめていない",
+        );
+        None
+    } else {
+        match request(h, "info") {
+            Ok(text) if text.contains("service_token_user:") => {
+                r.add(Verdict::Ok, "4-3", "そのハンドルで要求を送り、応答を読めた");
+                Some(parse_info(&text))
+            }
+            Ok(text) => {
+                r.add(
+                    Verdict::Ng,
+                    "4-3",
+                    format!("応答が想定と違う: {}", text.trim()),
+                );
+                None
+            }
+            Err(e) => {
+                r.add(Verdict::Ng, "4-3", format!("送受信できない: {e}"));
+                None
+            }
         }
     };
     if let Some(client) = info.as_ref().and_then(|m| m.get("client_sid")) {
@@ -412,10 +438,15 @@ fn check_pipe(r: &mut Report, expected: &SidBuf, me: &SidBuf) -> Option<BTreeMap
 /// 項目 1 と、サービスの中で確かめた参考の値。
 fn report_service_info(r: &mut Report, info: Option<&BTreeMap<String, String>>, me: &SidBuf) {
     let Some(info) = info else {
-        return r.add(
-            Verdict::Error,
+        r.add(
+            Verdict::Unverified,
             "1",
-            "サービスの応答を読めないので、DPAPI の結果が分からない",
+            "照合できたサービスの応答が無いので、DPAPI の結果を確かめていない",
+        );
+        return r.add(
+            Verdict::Unverified,
+            "3-4",
+            "照合できたサービスの応答が無いので、サービスのトークンのユーザーを確かめていない",
         );
     };
     let get = |k: &str| info.get(k).map(String::as_str).unwrap_or("(なし)");
@@ -540,7 +571,19 @@ fn check_message(r: &mut Report) {
     std::thread::spawn(move || {
         let res = open_pipe(FILE_GENERIC_READ.0 | FILE_WRITE_DATA.0)
             .map_err(|e| win_err("CreateFileW", &e))
-            .and_then(|h| request(h, "msg"));
+            .and_then(|h| {
+                // 開き直した接続でも、送る前に所有者をサービスの SID と照合する
+                let expected = lookup_account_sid(SERVICE_ACCOUNT)?;
+                match pipe_owner(&h, &expected) {
+                    Ok((true, _, _)) => request(h, "msg"),
+                    Ok((false, owner, _)) => Err(format!(
+                        "パイプの所有者 {owner} がサービスの SID と違うので、要求を送らずに閉じた"
+                    )),
+                    Err(e) => Err(format!(
+                        "パイプの所有者を取れないので、要求を送らずに閉じた: {e}"
+                    )),
+                }
+            });
         let _ = svc_tx.send(res);
     });
 
@@ -625,7 +668,7 @@ fn check_message(r: &mut Report) {
                 ),
             );
         }
-        Some(Err(e)) => r.add(Verdict::Error, "8-2", e),
+        Some(Err(e)) => r.add(Verdict::Unverified, "8-2", e),
         None => r.add(
             Verdict::Unverified,
             "8-2",

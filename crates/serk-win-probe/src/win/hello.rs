@@ -28,7 +28,7 @@ use crate::report::{Report, Verdict, fingerprint, split_der_certificates};
 
 /// 昇格したプロセスが作った鍵の公開鍵の指紋を置くファイル（`%ProgramData%\serk-probe` の下）。
 /// 公開鍵の指紋なので秘密ではない。利用者は読めるだけで書けない。
-const ADMIN_FINGERPRINT_FILE: &str = "admin-key-fingerprint.txt";
+pub(super) const ADMIN_FINGERPRINT_FILE: &str = "admin-key-fingerprint.txt";
 /// #22 の確かめで `serk-win-agent --hello-key-name` に渡す、試用専用の鍵の名前。
 /// 普段使いのエージェントの鍵（`serk-win-agent-unlock-v1`）とは別の名前にし、道具は普段使いの鍵を消さない。
 pub const TRIAL_AGENT_KEY_NAME: &str = "serk-win-agent-trial-v1";
@@ -338,7 +338,7 @@ fn read_admin_fingerprint() -> Result<String, String> {
 
 /// 確かめ用の鍵を消す（uninstall から呼ぶ）。
 pub fn delete_key(r: &mut Report) {
-    delete_named_key(r, KEY_NAME);
+    let _ = delete_named_key(r, KEY_NAME);
 }
 
 /// `name` の鍵の状態（`OpenAsync` の結果）。
@@ -349,33 +349,42 @@ pub fn key_status(name: &str) -> Result<KeyCredentialStatus, String> {
         .map_err(|e| win_err("KeyCredentialManager::OpenAsync", &e))
 }
 
-pub fn delete_named_key(r: &mut Report, name: &str) {
+/// 鍵を消す。消せたか、もともと無かったら真。
+pub fn delete_named_key(r: &mut Report, name: &str) -> bool {
     // 消してよいのは、道具が確かめのために使う 2 つの名前だけ（普段使いの鍵は消さない）
     if name != KEY_NAME && name != TRIAL_AGENT_KEY_NAME {
-        return r.add(
+        r.add(
             Verdict::Error,
             "片付け",
             format!("{name} は道具が消してよい鍵ではない"),
         );
+        return false;
     }
     if let Ok(KeyCredentialStatus::NotFound) = key_status(name) {
-        return r.add(
+        r.add(
             Verdict::Info,
             "片付け",
             format!("Windows Hello の鍵 {name} はありません"),
         );
+        return true;
     }
     match KeyCredentialManager::DeleteAsync(&HSTRING::from(name)).and_then(|op| op.join()) {
-        Ok(()) => r.add(
-            Verdict::Info,
-            "片付け",
-            format!("Windows Hello の鍵 {name} を削除しました"),
-        ),
-        Err(e) => r.add(
-            Verdict::Error,
-            "片付け",
-            win_err(&format!("{name} を消せない: DeleteAsync"), &e),
-        ),
+        Ok(()) => {
+            r.add(
+                Verdict::Info,
+                "片付け",
+                format!("Windows Hello の鍵 {name} を削除しました"),
+            );
+            true
+        }
+        Err(e) => {
+            r.add(
+                Verdict::Error,
+                "片付け",
+                win_err(&format!("{name} を消せない: DeleteAsync"), &e),
+            );
+            false
+        }
     }
 }
 

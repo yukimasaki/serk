@@ -13,7 +13,7 @@
 use std::ffi::c_void;
 use std::io::{Read as _, Write as _};
 use std::os::windows::io::FromRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -73,6 +73,7 @@ pub const MSG_TIMEOUT_SECS: u32 = 120;
 const DELETE: u32 = 0x0001_0000;
 const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
 const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
+const ERROR_SERVICE_EXISTS: u32 = 1073;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 
 // ---------------------------------------------------------------------------
@@ -114,8 +115,8 @@ pub fn query_status(svc: &ScHandle) -> Result<SERVICE_STATUS_PROCESS, String> {
     }
 }
 
-/// サービスを動かすアカウントの名前（`QueryServiceConfigW` の `lpServiceStartName`）。
-pub fn query_start_name(svc: &ScHandle) -> Result<String, String> {
+/// サービスの `ImagePath` と、動かすアカウントの名前（`QueryServiceConfigW`）。
+pub fn query_config(svc: &ScHandle) -> Result<(String, String), String> {
     let mut needed = 0u32;
     // SAFETY: 1 回目は大きさを得る。2 回目は得た大きさのバッファを渡し、構造体の中のポインタは
     // 同じバッファの中を指す
@@ -128,12 +129,27 @@ pub fn query_start_name(svc: &ScHandle) -> Result<String, String> {
         let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
         QueryServiceConfigW(svc.0, Some(cfg), needed, &mut needed)
             .map_err(|e| win_err("QueryServiceConfigW", &e))?;
-        (*cfg)
+        let image = (*cfg)
+            .lpBinaryPathName
+            .to_string()
+            .map_err(|e| e.to_string())?;
+        let account = (*cfg)
             .lpServiceStartName
             .to_string()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok((image, account))
     }
 }
+
+/// install が登録する `ImagePath`。
+fn expected_image(dir: &Path) -> String {
+    format!("\"{}\" service", dir.join(EXE_NAME).display())
+}
+
+/// install がフォルダに置く目印のファイルと、その中身。uninstall は、これがあり、
+/// フォルダが管理者だけ書ける状態のときだけ、フォルダを消す。
+const MARKER_FILE: &str = "serk-probe.marker";
+const MARKER_TEXT: &str = "serk-win-probe install marker v1\n";
 
 pub fn state_name(s: SERVICE_STATUS_CURRENT_STATE) -> &'static str {
     match s {
@@ -216,7 +232,7 @@ pub fn install(r: &mut Report) {
             Verdict::Error,
             "準備",
             format!(
-                "{INSTALL_DIR_LABEL} が既にあります。前の確かめが残っているので、先に uninstall を流してください"
+                "{INSTALL_DIR_LABEL} が既にあります。前の確かめの残りなら uninstall で消えます（プローブが作ったと確かめられたものだけを消し、ほかは残します）"
             ),
         );
     }
@@ -240,6 +256,13 @@ pub fn install(r: &mut Report) {
             format!("作った {INSTALL_DIR_LABEL} の所有者か DACL が想定と違う: {e}"),
         );
     }
+    if let Err(e) = std::fs::write(dir.join(MARKER_FILE), MARKER_TEXT) {
+        return r.add(
+            Verdict::Error,
+            "準備",
+            format!("目印のファイルを書けない: {e}"),
+        );
+    }
     let target = dir.join(EXE_NAME);
     let copied = std::env::current_exe()
         .map_err(|e| e.to_string())
@@ -261,7 +284,7 @@ pub fn install(r: &mut Report) {
         Ok(s) => s,
         Err(e) => return r.add(Verdict::Error, "準備", win_err("OpenSCManagerW", &e)),
     };
-    let image = format!("\"{}\" service", target.display());
+    let image = expected_image(&dir);
     // SAFETY: 文字列は呼び出しのあいだ生きている。仮想アカウントなのでパスワードは渡さない
     let created = unsafe {
         CreateServiceW(
@@ -282,6 +305,15 @@ pub fn install(r: &mut Report) {
     };
     let svc = match created {
         Ok(h) => ScHandle(h),
+        Err(e) if super::util::is_win32(&e, ERROR_SERVICE_EXISTS) => {
+            return r.add(
+                Verdict::Error,
+                "準備",
+                format!(
+                    "サービス {SERVICE_NAME} が既にあります。前の確かめの残りなら uninstall で消えます（プローブが登録したと確かめられたときだけ消します）"
+                ),
+            );
+        }
         Err(e) => return r.add(Verdict::Error, "準備", win_err("CreateServiceW", &e)),
     };
     r.add(
@@ -313,80 +345,180 @@ pub fn install(r: &mut Report) {
 }
 
 /// サービスを止めて消し、フォルダと Windows Hello の鍵を消す。
+///
+/// 消すのは、プローブが作ったと確かめられたものだけ（ADR 0011 の、既にあるパスが確かめに通らなければ
+/// 中身を消さない方針と同じ）。
+///
+/// - サービス：`ImagePath` が install の登録した値と一致し、アカウントが `NT SERVICE\serk-probe`
+/// - フォルダ：管理者だけが書ける状態で、目印のファイルがあり、中身がプローブの置くファイルだけ
 pub fn uninstall(r: &mut Report) {
-    // サービスが無いか止まったときだけ、実行ファイルのあるフォルダを消す
-    let mut stopped = false;
+    let dir = match program_data_dir() {
+        Ok(d) => d,
+        Err(e) => return r.add(Verdict::Error, "片付け", e),
+    };
+    // サービスが無いか、プローブのサービスを止めて消したか、残したサービスがプローブのフォルダを
+    // 使っていないときだけ、フォルダを消す
+    let mut service_gone = false;
     match open_scm(SC_MANAGER_CONNECT) {
         Err(e) => r.add(Verdict::Error, "片付け", win_err("OpenSCManagerW", &e)),
-        Ok(scm) => match open_service(&scm, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE) {
+        Ok(scm) => match open_service(
+            &scm,
+            SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | DELETE,
+        ) {
             Err(e) if super::util::is_win32(&e, ERROR_SERVICE_DOES_NOT_EXIST) => {
-                stopped = true;
+                service_gone = true;
                 r.add(Verdict::Info, "片付け", "サービスは登録されていません")
             }
             Err(e) => r.add(Verdict::Error, "片付け", win_err("OpenServiceW", &e)),
-            Ok(svc) => {
-                let mut st = SERVICE_STATUS::default();
-                // SAFETY: svc は SERVICE_STOP で開いたサービス
-                match unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st) } {
-                    Ok(()) => {}
-                    Err(e) if super::util::is_win32(&e, ERROR_SERVICE_NOT_ACTIVE) => {}
-                    Err(e) => r.add(Verdict::Error, "片付け", win_err("ControlService", &e)),
-                }
-                // 止まったことを確かめてから消す。止まらなければ消さずに止める
-                match wait_state(&svc, SERVICE_STOPPED, 30) {
-                    Ok(st) if st.dwCurrentState == SERVICE_STOPPED => {
-                        stopped = true;
-                        // SAFETY: svc は DELETE で開いたサービス
-                        match unsafe { DeleteService(svc.0) } {
-                            Ok(()) => r.add(Verdict::Info, "片付け", "サービスを止めて削除しました"),
-                            Err(e) => {
-                                r.add(Verdict::Error, "片付け", win_err("DeleteService", &e))
-                            }
-                        }
-                    }
-                    Ok(st) => r.add(
+            Ok(svc) => match query_config(&svc) {
+                Err(e) => r.add(
+                    Verdict::Error,
+                    "片付け",
+                    format!("サービスの登録を読めないので、消さずに残す: {e}"),
+                ),
+                Ok((image, account))
+                    if !image.eq_ignore_ascii_case(&expected_image(&dir))
+                        || !account.eq_ignore_ascii_case(SERVICE_ACCOUNT) =>
+                {
+                    r.add(
                         Verdict::Error,
                         "片付け",
                         format!(
-                            "サービスが 30 秒で止まらない（状態 {}）。削除していない。開いている確認の画面を閉じてから、uninstall を流し直す",
-                            state_name(st.dwCurrentState)
+                            "サービス {SERVICE_NAME} は、ImagePath かアカウントが install の登録と違う。プローブが作ったと確かめられないので、止めも消しもせずに残す"
                         ),
-                    ),
-                    Err(e) => r.add(Verdict::Error, "片付け", e),
+                    );
+                    // そのサービスがプローブのフォルダを使っていなければ、フォルダは消してよい
+                    let ours = dir.display().to_string().to_ascii_lowercase();
+                    service_gone = !image.to_ascii_lowercase().contains(&ours);
                 }
-            }
+                Ok(_) => service_gone = stop_and_delete(r, &svc),
+            },
         },
     }
-    match program_data_dir() {
-        Err(e) => r.add(Verdict::Error, "片付け", e),
-        Ok(dir) if !dir.exists() => r.add(
+    if !dir.exists() {
+        r.add(
             Verdict::Info,
             "片付け",
             format!("{INSTALL_DIR_LABEL} はありません"),
-        ),
-        Ok(_) if !stopped => r.add(
+        );
+    } else if !service_gone {
+        r.add(
             Verdict::Error,
             "片付け",
-            format!("サービスが止まっていないので {INSTALL_DIR_LABEL} を消していない"),
-        ),
-        Ok(dir) => remove_dir_retry(r, &dir),
+            format!(
+                "{INSTALL_DIR_LABEL} を使うサービスが残っているので、{INSTALL_DIR_LABEL} を消していない"
+            ),
+        );
+    } else {
+        match probe_owned_files(&dir) {
+            Ok(files) => remove_probe_dir(r, &dir, &files),
+            Err(e) => r.add(
+                Verdict::Error,
+                "片付け",
+                format!(
+                    "{INSTALL_DIR_LABEL} はプローブが作ったと確かめられないので、消さずに残す: {e}"
+                ),
+            ),
+        }
     }
     super::hello::delete_key(r);
 }
 
-/// サービスのプロセスが終わるまで実行ファイルを消せないことがあるので、何度か試す。
-fn remove_dir_retry(r: &mut Report, dir: &Path) {
+/// プローブのサービスを止め、止まったことを確かめてから消す。消せたら真。
+fn stop_and_delete(r: &mut Report, svc: &ScHandle) -> bool {
+    let mut st = SERVICE_STATUS::default();
+    // SAFETY: svc は SERVICE_STOP で開いたサービス
+    match unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st) } {
+        Ok(()) => {}
+        Err(e) if super::util::is_win32(&e, ERROR_SERVICE_NOT_ACTIVE) => {}
+        Err(e) => r.add(Verdict::Error, "片付け", win_err("ControlService", &e)),
+    }
+    match wait_state(svc, SERVICE_STOPPED, 30) {
+        Ok(st) if st.dwCurrentState == SERVICE_STOPPED => {
+            // SAFETY: svc は DELETE で開いたサービス
+            match unsafe { DeleteService(svc.0) } {
+                Ok(()) => {
+                    r.add(Verdict::Info, "片付け", "サービスを止めて削除しました");
+                    true
+                }
+                Err(e) => {
+                    r.add(Verdict::Error, "片付け", win_err("DeleteService", &e));
+                    false
+                }
+            }
+        }
+        Ok(st) => {
+            r.add(
+                Verdict::Error,
+                "片付け",
+                format!(
+                    "サービスが 30 秒で止まらない（状態 {}）。削除していない。開いている確認の画面を閉じてから、uninstall を流し直す",
+                    state_name(st.dwCurrentState)
+                ),
+            );
+            false
+        }
+        Err(e) => {
+            r.add(Verdict::Error, "片付け", e);
+            false
+        }
+    }
+}
+
+/// フォルダがプローブの作ったものか確かめ、消してよいファイルの一覧を返す。
+fn probe_owned_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    verify_admin_only(dir, true)?;
+    let marker = dir.join(MARKER_FILE);
+    verify_admin_only(&marker, false).map_err(|e| format!("{MARKER_FILE}: {e}"))?;
+    let text = std::fs::read_to_string(&marker).map_err(|e| format!("{MARKER_FILE}: {e}"))?;
+    if text != MARKER_TEXT {
+        return Err(format!("{MARKER_FILE} の中身が違う"));
+    }
+    let allowed = [EXE_NAME, MARKER_FILE, super::hello::ADMIN_FINGERPRINT_FILE];
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("中身を読めない: {e}"))? {
+        let entry = entry.map_err(|e| format!("中身を読めない: {e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !allowed.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
+            return Err(format!("プローブが置かないもの（{name}）がある"));
+        }
+        let ty = entry.file_type().map_err(|e| format!("{name}: {e}"))?;
+        if !ty.is_file() {
+            return Err(format!("{name} が普通のファイルではない"));
+        }
+        files.push(entry.path());
+    }
+    // 目印は最後に消す（途中で止まっても、次の uninstall でまた確かめられるように）
+    files.sort_by_key(|p| p.file_name().is_some_and(|n| n == MARKER_FILE));
+    Ok(files)
+}
+
+/// 確かめたファイルを 1 つずつ消し、空になったフォルダを消す。サービスのプロセスが終わるまで
+/// 実行ファイルを消せないことがあるので、何度か試す。
+fn remove_probe_dir(r: &mut Report, dir: &Path, files: &[PathBuf]) {
     let mut last = String::new();
     for _ in 0..20 {
-        match std::fs::remove_dir_all(dir) {
-            Ok(()) => {
-                return r.add(
-                    Verdict::Info,
-                    "片付け",
-                    format!("{INSTALL_DIR_LABEL} を削除しました"),
-                );
+        let mut all = true;
+        for f in files {
+            if f.exists()
+                && let Err(e) = std::fs::remove_file(f)
+            {
+                all = false;
+                last = e.to_string();
+                break;
             }
-            Err(e) => last = e.to_string(),
+        }
+        if all {
+            match std::fs::remove_dir(dir) {
+                Ok(()) => {
+                    return r.add(
+                        Verdict::Info,
+                        "片付け",
+                        format!("{INSTALL_DIR_LABEL} を削除しました"),
+                    );
+                }
+                Err(e) => last = e.to_string(),
+            }
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -809,7 +941,9 @@ pub fn query_service_for_user() -> Result<(SERVICE_STATUS_PROCESS, String), Stri
     let svc = open_service(&scm, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)
         .map_err(|e| win_err("OpenServiceW", &e))?;
     let st = query_status(&svc)?;
-    let account = query_start_name(&svc).unwrap_or_else(|e| format!("error {e}"));
+    let account = query_config(&svc)
+        .map(|(_, a)| a)
+        .unwrap_or_else(|e| format!("error {e}"));
     Ok((st, account))
 }
 
