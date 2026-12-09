@@ -100,14 +100,17 @@ pub struct WinPlatform {
     data_dir: PathBuf,
     method: UnlockMethod,
     sid: String,
+    /// 解錠に使う Windows Hello の鍵の名前（既定は [`hello::KEY_NAME`]）。
+    key_name: String,
 }
 
 impl WinPlatform {
-    pub fn new(data_dir: PathBuf, method: UnlockMethod, sid: String) -> Self {
+    pub fn new(data_dir: PathBuf, method: UnlockMethod, sid: String, key_name: String) -> Self {
         Self {
             data_dir,
             method,
             sid,
+            key_name,
         }
     }
 
@@ -120,7 +123,9 @@ impl Platform for WinPlatform {
     fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError> {
         // 1. Windows Hello で本人確認する
         let entropy: Option<Zeroizing<[u8; 32]>> = match self.method {
-            UnlockMethod::KeyCredential => Some(hello::key_credential_secret(&self.sid)?.0),
+            UnlockMethod::KeyCredential => {
+                Some(hello::key_credential_secret(&self.sid, &self.key_name)?.0)
+            }
             UnlockMethod::Consent => match hello::consent("serk: エージェントを解錠します")?
             {
                 Approval::Approved { .. } => None,

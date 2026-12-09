@@ -63,6 +63,20 @@ pub fn key_provision_mutex_name(sid: &str) -> String {
     format!(r"Local\serk-win-agent-key-provision-{sid}")
 }
 
+/// 解錠に使う Windows Hello の鍵の名前（既定は `serk-win-agent-unlock-v1`）として受け付ける形か。
+///
+/// `--hello-key-name` は、実機の確かめで普段使いの鍵と分けるための指定。ほかのアプリの鍵を
+/// 使ったり作ったりしないよう、`serk-win-agent-` で始まり、英数字と `-` `_` `.` だけの 64 文字以内に限る。
+pub fn is_hello_key_name(name: &str) -> bool {
+    const PREFIX: &str = "serk-win-agent-";
+    name.len() > PREFIX.len()
+        && name.len() <= 64
+        && name.starts_with(PREFIX)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +136,19 @@ mod tests {
         ] {
             assert!(!is_local_pipe_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn hello_key_names() {
+        assert!(is_hello_key_name("serk-win-agent-unlock-v1"));
+        assert!(is_hello_key_name("serk-win-agent-trial-v1"));
+        assert!(!is_hello_key_name("serk-win-agent-"));
+        assert!(!is_hello_key_name("other-app-key"));
+        assert!(!is_hello_key_name("serk-win-agent-a b"));
+        assert!(!is_hello_key_name("serk-win-agent-\\x"));
+        assert!(!is_hello_key_name(&format!(
+            "serk-win-agent-{}",
+            "a".repeat(50)
+        )));
     }
 }

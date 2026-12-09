@@ -1,6 +1,6 @@
 //! `serk-win-agent`：Windows の常駐エージェント。
 //!
-//! 使い方：`serk-win-agent.exe [--pipe <name>] [--data-dir <dir>]`
+//! 使い方：`serk-win-agent.exe [--pipe <name>] [--data-dir <dir>] [--hello-key-name <name>]`
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
