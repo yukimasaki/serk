@@ -8,7 +8,8 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     EqualSid, GetTokenInformation, LookupAccountNameW, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser,
+    SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+    TokenSessionId, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -90,6 +91,33 @@ pub fn current_user() -> Result<TokenUserBuf, String> {
         let token = OwnedHandle(token);
         token_user(token.0)
     }
+}
+
+/// 現在のプロセスが昇格しているか。
+pub fn is_elevated() -> Result<bool, String> {
+    let mut e = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    // SAFETY: 自プロセスのトークンを開き、読み終えたら閉じる。e は TOKEN_ELEVATION の大きさ
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| win_err("OpenProcessToken", &e))?;
+        let token = OwnedHandle(token);
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some(&mut e as *mut _ as *mut c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .map_err(|e| win_err("GetTokenInformation(TokenElevation)", &e))?;
+    }
+    Ok(e.TokenIsElevated != 0)
+}
+
+/// Win32 のエラーコードか。
+pub fn is_win32(e: &windows::core::Error, code: u32) -> bool {
+    e.code() == windows::Win32::Foundation::WIN32_ERROR(code).to_hresult()
 }
 
 /// 現在のユーザーの SID 文字列。

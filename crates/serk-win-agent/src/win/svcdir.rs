@@ -25,8 +25,8 @@ use windows::core::HSTRING;
 
 use super::sys::{SecurityDescriptor, sid_to_string, win_err};
 use crate::svcdata::{
-    AGENT_DIR, Ace, AceKind, Protection, ROOT_DIR, check_protected, check_protected_dir,
-    check_secret, is_secret_file, protected_dir_sddl,
+    AGENT_DIR, Ace, AceKind, INSTALL_DIR, Protection, ROOT_DIR, check_install, check_protected,
+    check_protected_dir, check_secret, install_dir_sddl, is_secret_file, protected_dir_sddl,
 };
 
 const READ_CONTROL: u32 = 0x0002_0000;
@@ -152,16 +152,63 @@ pub fn user_dir(
 /// 所有者は作ったプロセスのトークンの既定の所有者になる（インストーラーと `enroll` は BA）。
 pub fn create_protected_dir(path: &Path, service_sid: &str) -> Result<(), String> {
     let sddl = protected_dir_sddl(service_sid).ok_or("サービスの SID の形が想定と違います")?;
-    let sd = SecurityDescriptor::from_sddl(&sddl)?;
+    create_dir_with(path, &sddl)?;
+    if verify(path, service_sid)? {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: 作ったフォルダが見つかりません",
+            path.display()
+        ))
+    }
+}
+
+/// `sddl` でフォルダを作る。既にあれば何もしない（確かめは呼び出し側）。
+fn create_dir_with(path: &Path, sddl: &str) -> Result<(), String> {
+    let sd = SecurityDescriptor::from_sddl(sddl)?;
     let sa = sd.attributes();
     // SAFETY: 名前と sa は呼び出しのあいだ生きている
     let created = unsafe { CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&sa)) };
     match created {
-        Ok(()) => {}
-        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
-        Err(e) => return Err(win_err("CreateDirectoryW", &e)),
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => Ok(()),
+        Err(e) => Err(win_err("CreateDirectoryW", &e)),
     }
-    if verify(path, service_sid)? {
+}
+
+/// `%ProgramFiles%\serk`。
+pub fn install_dir() -> Result<PathBuf, String> {
+    let base = std::env::var_os("ProgramFiles").ok_or("環境変数 ProgramFiles がありません")?;
+    Ok(PathBuf::from(base).join(INSTALL_DIR))
+}
+
+/// 実行ファイルを置くフォルダかファイルを、[`check_install`] の規則で確かめる。無ければ `Ok(false)`。
+/// `directory` なら、フォルダであることも求める。
+pub fn verify_install(path: &Path, directory: bool) -> Result<bool, String> {
+    let f = match open_no_follow(
+        path,
+        OpenOptions::new().access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES),
+    ) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: 開けない: {e}", path.display())),
+    };
+    let p = protection_of(&f)?;
+    if directory && !p.directory {
+        return Err(format!("{}: フォルダではない", path.display()));
+    }
+    if !directory && p.directory {
+        return Err(format!("{}: ファイルではない", path.display()));
+    }
+    check_install(&p)
+        .map(|()| true)
+        .map_err(|m| format!("{}: {m}", path.display()))
+}
+
+/// 実行ファイルを置くフォルダを作る（[`install_dir_sddl`]）。既にあれば確かめるだけ。
+pub fn create_install_dir(path: &Path) -> Result<(), String> {
+    create_dir_with(path, &install_dir_sddl())?;
+    if verify_install(path, true)? {
         Ok(())
     } else {
         Err(format!(

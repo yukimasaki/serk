@@ -7,6 +7,7 @@ mod dpapi;
 mod hello;
 pub mod pipe;
 mod platform;
+pub mod service_admin;
 pub mod service_host;
 mod service_platform;
 pub mod svcdir;
