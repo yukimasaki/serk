@@ -167,10 +167,9 @@ fn approval_err(id: Option<u64>, e: ApprovalError) -> Response {
     let code = match e {
         ApprovalError::Locked | ApprovalError::SessionChanged => ErrorCode::Locked,
         ApprovalError::Mismatch | ApprovalError::BadChoice => ErrorCode::BadRequest,
-        ApprovalError::UnknownNonce
-        | ApprovalError::Expired
-        | ApprovalError::BadSignature
-        | ApprovalError::PolicyChanged => ErrorCode::Denied,
+        ApprovalError::UnknownNonce | ApprovalError::Expired | ApprovalError::BadSignature => {
+            ErrorCode::Denied
+        }
     };
     Response::err(id, code, e.message())
 }
@@ -329,7 +328,6 @@ impl<P: Platform> Service<P> {
         proof: Option<&ApprovalProof>,
     ) -> Result<bool, Response> {
         let now = self.now();
-        let policy_epoch = self.core().policy_epoch();
         match proof {
             None => {
                 let challenge = lock_ignoring_poison(&s.pending)
@@ -343,7 +341,6 @@ impl<P: Platform> Service<P> {
                             choices: choices_for(timed),
                             lock_epoch: epoch,
                             generation,
-                            policy_epoch,
                         },
                     )
                     .map_err(|m| Response::err(id, ErrorCode::Internal, m))?;
@@ -363,9 +360,6 @@ impl<P: Platform> Service<P> {
                 let pending = lock_ignoring_poison(&s.pending)
                     .take(&p.nonce, now)
                     .map_err(|e| approval_err(id, e))?;
-                if pending.policy_epoch() != policy_epoch {
-                    return Err(approval_err(id, ApprovalError::PolicyChanged));
-                }
                 crate::approval::verify(&pending, &s.key, p, &subject, epoch, generation)
                     .map_err(|e| approval_err(id, e))
             }
@@ -386,16 +380,10 @@ impl<P: Platform> Service<P> {
                 "approval is only accepted by the service (protocol v2)",
             ));
         };
-        let (epoch, policy_epoch) = {
-            let core = self.core();
-            (core.lock_epoch(), core.policy_epoch())
-        };
+        let epoch = self.core().lock_epoch();
         let pending = lock_ignoring_poison(&s.pending)
             .take(&proof.nonce, self.now())
             .map_err(|e| approval_err(id, e))?;
-        if pending.policy_epoch() != policy_epoch {
-            return Err(approval_err(id, ApprovalError::PolicyChanged));
-        }
         crate::approval::verify(&pending, &s.key, proof, &subject, epoch, Some(generation))
             .map_err(|e| approval_err(id, e))
     }
@@ -950,13 +938,7 @@ impl<P: Platform> Service<P> {
         bind: Bind,
         proof: Option<&ApprovalProof>,
     ) -> Result<Allowed, Response> {
-        // 判定と同じロックの中で、ポリシーの世代を控える（承認のあいだに set_policy で変わったら使わない）
-        let decide_with_epoch = || {
-            let mut core = self.core();
-            let epoch = core.policy_epoch();
-            (core.evaluate(self.now(), req), epoch)
-        };
-        let decide = || decide_with_epoch().0;
+        let decide = || self.core().evaluate(self.now(), req);
         let to_err = |d: &Decision| match d {
             Decision::SessionChanged => Some(engine_err(id, &EngineError::SessionChanged)),
             Decision::Locked => Some(engine_err(id, &EngineError::Locked)),
@@ -992,12 +974,10 @@ impl<P: Platform> Service<P> {
         }
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
         // ダイアログの順番を待つあいだに、別の承認でグラントができたかもしれないので、決め直す
-        let (pending, policy_epoch) = match decide_with_epoch() {
-            (Decision::Allowed(a), _) => return without_prompt(a),
-            (Decision::NeedsPrompt(p), e) => (p, e),
-            (d, _) => {
-                return Err(to_err(&d).unwrap_or_else(|| engine_err(id, &EngineError::Locked)));
-            }
+        let pending = match decide() {
+            Decision::Allowed(a) => return without_prompt(a),
+            Decision::NeedsPrompt(p) => p,
+            d => return Err(to_err(&d).unwrap_or_else(|| engine_err(id, &EngineError::Locked))),
         };
         let timed = self.approve(
             id,
@@ -1007,18 +987,10 @@ impl<P: Platform> Service<P> {
             pending.generation(),
             proof,
         )?;
-        let mut core = self.core();
-        // 判定のあとに set_policy でポリシーが変わっていたら、前のポリシーで決めた承認（時間付きの許可の
-        // 有無と秒数）を使わない。グラントを作るのと同じロックの中で確かめる（set_policy はポリシーを
-        // 差し替えるときにグラントを捨てるので、ここで作らなければ前のポリシーのグラントは残らない）
-        if core.policy_epoch() != policy_epoch {
-            return Err(Response::err(
-                id,
-                ErrorCode::Denied,
-                "承認のあいだにポリシーが変わったので、取りやめました。やり直してください",
-            ));
-        }
-        core.complete_prompt(self.now(), req, &pending, timed)
+        // 判定のあとに set_policy でポリシーが変わっていたら、解錠の世代が進んでいるので、
+        // complete_prompt が SessionChanged で断る（前のポリシーで決めた許可を作らない）
+        self.core()
+            .complete_prompt(self.now(), req, &pending, timed)
             .map_err(|e| engine_err(id, &e))
     }
 
@@ -3388,13 +3360,27 @@ mod tests {
                 .unwrap(),
         );
         let v = f.send(&with_proof(STORE_PROD, &c, key(), "grant:300"));
-        assert_eq!(code(&v), "denied", "{v}");
+        assert_eq!(code(&v), "locked", "{v}");
         assert!(
             f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["grants"]
                 .as_array()
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn unlock_challenge_survives_a_policy_change() {
+        let f = Signed::new();
+        let unlock = r#"{"v":2,"cmd":"unlock"}"#;
+        let c = f.challenge(unlock);
+        // 解錠の承認画面を出しているあいだに、ロック中のままポリシーを変えた
+        f.set_policy(OPEN_PROD);
+        let v = f.send(&with_proof(unlock, &c, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["unlocked"], true, "{v}");
+        // 新しいポリシーで動く
+        let v = f.send(r#"{"v":2,"cmd":"authorize","vault_id":"prod","operation":"read"}"#);
+        assert_eq!(v["result"]["via"], "session", "{v}");
     }
 
     #[test]

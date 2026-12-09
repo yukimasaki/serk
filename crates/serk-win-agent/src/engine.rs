@@ -332,7 +332,7 @@ pub enum Decision {
     Allowed(Allowed),
     NeedsPrompt(PendingPrompt),
     Locked,
-    /// 鍵の所属を確かめたあとで、ロック・再解錠された。
+    /// 鍵の所属を確かめたあとで、ロック・再解錠されたか、ポリシーが変わった。
     SessionChanged,
 }
 
@@ -340,7 +340,7 @@ pub enum Decision {
 pub enum EngineError {
     #[error("エージェントはロックされています")]
     Locked,
-    #[error("承認の途中でロック・再解錠されました。やり直してください")]
+    #[error("承認の途中でロック・再解錠されたか、ポリシーが変わりました。やり直してください")]
     SessionChanged,
     #[error("鍵が見つかりません")]
     NotFound,
@@ -409,8 +409,6 @@ pub struct AgentCore {
     next_generation: u64,
     /// `lock` のたびに増やす。解錠の途中で `lock` されたら、その解錠を捨てるのに使う。
     lock_epoch: u64,
-    /// `replace_config` のたびに増やす。承認のあいだにポリシーが変わったら、その承認を使わないのに使う。
-    policy_epoch: u64,
 }
 
 impl AgentCore {
@@ -421,7 +419,6 @@ impl AgentCore {
             session: None,
             next_generation: 1,
             lock_epoch: 0,
-            policy_epoch: 0,
         }
     }
 
@@ -436,11 +433,6 @@ impl AgentCore {
         } else {
             &self.safe_config
         }
-    }
-
-    /// ポリシーの世代（[`AgentCore::replace_config`] のたびに増える）。
-    pub fn policy_epoch(&self) -> u64 {
-        self.policy_epoch
     }
 
     /// 解錠を始めるときに読み、[`AgentCore::unlock`] に渡す。
@@ -981,15 +973,28 @@ impl AgentCore {
     ///
     /// 解錠中なら、前のポリシーで作った時間付きの許可を捨て（新しいポリシーで許さない Vault に
     /// 残さないため）、解錠の期限を、いまから新しい解錠の有効時間までに縮める（延ばさない）。
+    ///
+    /// あわせて解錠の世代を進める。前のポリシーで判定した承認と許可（保留中の承認の要求、判定してから
+    /// 実行するまでの復号・暗号化・鍵の保存・削除）は、解錠の世代を照合するところで `SessionChanged` に
+    /// なる。前のポリシーの判定を新しいポリシーのもとで使わせない照合を、ここ 1 か所に集める。解錠の承認は
+    /// 世代を持たないので、影響を受けない。
     pub fn replace_config(&mut self, now: Instant, config: PolicyConfig) {
         let cap = now + config.unlock_timeout;
-        if let Some(s) = self.active(now) {
-            s.grants.clear();
-            s.expires_at = s.expires_at.min(cap);
+        let generation = self.next_generation;
+        let renewed = match self.active(now) {
+            Some(s) => {
+                s.grants.clear();
+                s.expires_at = s.expires_at.min(cap);
+                s.generation = generation;
+                true
+            }
+            None => false,
+        };
+        if renewed {
+            self.next_generation += 1;
         }
         self.safe_config = config.safe_fallback();
         self.config = config;
-        self.policy_epoch += 1;
     }
 
     /// ポリシーの要約の行。`c` を要約し、預かっている鍵の Vault（一覧に無いもの）も既定の扱いで数える。
@@ -1798,6 +1803,49 @@ mod tests {
             core.complete_prompt(now, &r, &p, false),
             Err(EngineError::SessionChanged)
         );
+    }
+
+    #[test]
+    fn replacing_the_policy_voids_decisions_made_under_the_old_one() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        store(&mut core, now, "k", "dev", 1);
+        let (_, g1) = core.key_lookup(now, "k").unwrap();
+        core.replace_config(now, PolicyConfig::default());
+        // 判定してから実行するまでに、ポリシーが変わった
+        assert_eq!(
+            core.decrypt(
+                now,
+                g1,
+                "k",
+                "dev",
+                "i",
+                RecordKind::Item,
+                1,
+                &dummy_envelope()
+            )
+            .err(),
+            Some(EngineError::SessionChanged)
+        );
+        assert_eq!(
+            core.encrypt(now, g1, "k", "dev", "i", RecordKind::Item, 1, b"x")
+                .err(),
+            Some(EngineError::SessionChanged)
+        );
+        assert_eq!(
+            core.store_key(now, g1, "x", "dev", vkey(3), false, &mut no_save),
+            Err(EngineError::SessionChanged)
+        );
+        // 解錠は続き、鍵も残る。新しい世代では使える
+        let (vault, g2) = core.key_lookup(now, "k").unwrap();
+        assert_eq!(vault.as_deref(), Some("dev"));
+        assert_ne!(g1, g2);
+        // ロック中に差し替えても、次の解錠の世代とぶつからない
+        core.lock();
+        core.replace_config(now, PolicyConfig::default());
+        let epoch = core.lock_epoch();
+        core.unlock(now, epoch, material(true)).unwrap();
+        assert!(core.generation(now).unwrap() > g2);
     }
 
     #[test]

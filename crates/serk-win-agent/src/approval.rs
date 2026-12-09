@@ -341,7 +341,6 @@ pub struct PendingApproval {
     choices: Vec<String>,
     lock_epoch: u64,
     generation: Option<u64>,
-    policy_epoch: u64,
     expires: Instant,
 }
 
@@ -349,10 +348,7 @@ impl PendingApproval {
     pub fn lock_epoch(&self) -> u64 {
         self.lock_epoch
     }
-    /// 要求を作ったときのポリシーの世代（サービスの中だけで使い、正規化した要求には入れない）。
-    pub fn policy_epoch(&self) -> u64 {
-        self.policy_epoch
-    }
+
     pub fn generation(&self) -> Option<u64> {
         self.generation
     }
@@ -367,8 +363,6 @@ pub struct Issue<'a> {
     pub choices: Vec<String>,
     pub lock_epoch: u64,
     pub generation: Option<u64>,
-    /// 要求を作ったときのポリシーの世代。送り直しまでにポリシーが変わったら使わない。
-    pub policy_epoch: u64,
 }
 
 /// 署名を確かめられなかった理由。
@@ -380,7 +374,7 @@ pub enum ApprovalError {
     Expired,
     /// 要求を作ったあとにロックされた。
     Locked,
-    /// 要求を作ったあとに解錠し直された。
+    /// 要求を作ったあとに解錠し直されたか、ポリシーが変わった（`set_policy`）。
     SessionChanged,
     /// 送り直された要求の中身が、承認の要求と違う。
     Mismatch,
@@ -388,8 +382,6 @@ pub enum ApprovalError {
     BadChoice,
     /// 署名が合わない。
     BadSignature,
-    /// 要求を作ったあとにポリシーが変わった（`set_policy`）。
-    PolicyChanged,
 }
 
 impl ApprovalError {
@@ -403,14 +395,11 @@ impl ApprovalError {
                 "承認のあいだにロックされたので、取りやめました。解錠してからやり直してください"
             }
             ApprovalError::SessionChanged => {
-                "承認のあいだにロック・再解錠されたので、取りやめました。やり直してください"
+                "承認のあいだにロック・再解錠されたか、ポリシーが変わったので、取りやめました。やり直してください"
             }
             ApprovalError::Mismatch => "承認した要求と、送り直された要求の中身が違います",
             ApprovalError::BadChoice => "選ばれた許可の範囲が、提示した選択肢にありません",
             ApprovalError::BadSignature => "承認の署名を確かめられません",
-            ApprovalError::PolicyChanged => {
-                "承認のあいだにポリシーが変わったので、取りやめました。やり直してください"
-            }
         }
     }
 }
@@ -505,7 +494,6 @@ impl PendingTable {
             choices: issue.choices,
             lock_epoch: issue.lock_epoch,
             generation: issue.generation,
-            policy_epoch: issue.policy_epoch,
             expires: now + APPROVAL_TTL,
         });
         Ok(challenge)
@@ -658,7 +646,6 @@ mod tests {
                     choices: choices_for(Some(Duration::from_secs(300))),
                     lock_epoch: 3,
                     generation: Some(7),
-                    policy_epoch: 0,
                 },
             )
             .unwrap()
