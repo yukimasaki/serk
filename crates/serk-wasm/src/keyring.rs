@@ -307,6 +307,46 @@ impl Keyring {
             .map_err(to_js_error)
     }
 
+    /// 開いてある Vault Key を、`target` の Master Key でラップし直した暗号文を返す（ADR 0012 の
+    /// 4 節の手順 4）。
+    ///
+    /// AAD は今と同じ（`record_kind = vault-key`、`vault_id`、`key_epoch`）。ラップしたものを
+    /// `target` の Master Key で取り出し、元の Vault Key と一致することを確かめてから返す
+    /// （サーバは送られたラップが正しいかを確かめられないため）。`target` の鍵束には何も入れない。
+    pub fn rewrap_vault_for(
+        &self,
+        target: &Keyring,
+        vault_id: &str,
+        key_epoch: u64,
+    ) -> Result<String, JsError> {
+        let key = self.vault_key(vault_id)?;
+        let new_master = target.master()?;
+        let wrapped =
+            serk_core::wrap_vault_key(new_master, vault_id, key_epoch, key).map_err(to_js_error)?;
+        let reopened = serk_core::unwrap_vault_key(new_master, vault_id, key_epoch, &wrapped)
+            .map_err(to_js_error)?;
+        if reopened != *key {
+            return Err(JsError::new(
+                "ラップし直した Vault Key を確かめられませんでした",
+            ));
+        }
+        Ok(wrapped.to_string())
+    }
+
+    /// `source` の Master Key をこの鍵束に移し、`source` はロックする（第 2 段を切り替えた・
+    /// ほかの端末が切り替えた世代に追従するとき。ADR 0012 の 6 節）。
+    ///
+    /// Vault Key とローテーション中の鍵はそのまま残す（第 2 段の切り替えでは Vault Key は変わらない）。
+    pub fn adopt_master(&mut self, source: &mut Keyring) -> Result<(), JsError> {
+        if self.master.is_none() {
+            return Err(locked());
+        }
+        let master = source.master.take().ok_or_else(locked)?;
+        source.clear();
+        self.master = Some(master);
+        Ok(())
+    }
+
     /// Vault Key を持っている。
     pub fn has_vault(&self, vault_id: &str) -> bool {
         self.master.is_some() && self.vaults.contains_key(vault_id)

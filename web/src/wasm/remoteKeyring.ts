@@ -8,13 +8,16 @@
  * Worker を作れない環境（テストの jsdom など）では、同じ処理（`KeyringHost`）を画面のスレッドで動かす。
  * そのときも、やりとりは構造化複製で行い、Worker と同じ形にする。
  */
-import { WasmLoadError } from "./index";
+import { KdfUnavailableError, WasmLoadError } from "./index";
 import {
+  DERIVE_OPS,
   KeyringHost,
+  READY_ID,
   transferables,
   type ItemCiphertext,
   type KeyringRequest,
   type KeyringResponse,
+  type MasterKdfArgs,
   type ReencryptRequest,
   type RevisionCiphertext,
 } from "./keyringHost";
@@ -65,22 +68,34 @@ function workerTransport(): Transport | null {
 export class KeyringClient {
   /** Worker が落ちた。このあとの呼び出しはすぐに失敗させ、`keyringClient()` は作り直す。 */
   broken = false;
+  /** Worker が読み込めた（`READY_ID` の応答が届いた）。 */
+  private started = false;
   private nextId = 1;
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private pending = new Map<number, { op: string; resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private readonly transport: Transport;
 
   constructor(transport: Transport) {
     this.transport = transport;
     transport.onResponse((res) => {
+      if (res.id === READY_ID) {
+        this.started = true;
+        return;
+      }
       const p = this.pending.get(res.id);
       if (!p) return;
       this.pending.delete(res.id);
       if (res.ok) p.resolve(res.value);
-      else p.reject(res.name === "WasmLoadError" ? new WasmLoadError() : new Error(res.message));
+      else if (res.name === "WasmLoadError") p.reject(new WasmLoadError());
+      else if (res.name === "KdfUnavailableError") p.reject(new KdfUnavailableError());
+      else p.reject(new Error(res.message));
     });
     transport.onFailure((err) => {
       this.broken = true;
-      for (const p of this.pending.values()) p.reject(err);
+      // 読み込めたあと、鍵導出のあいだに Worker が止まったなら、作業領域を確保できなかったと
+      // みなす（ブラウザがメモリ不足で Worker を止めた）。読み込めなかったときは `err` のまま。
+      for (const p of this.pending.values()) {
+        p.reject(this.started && DERIVE_OPS.has(p.op) ? new KdfUnavailableError() : err);
+      }
       this.pending.clear();
     });
   }
@@ -89,7 +104,7 @@ export class KeyringClient {
     if (this.broken) return Promise.reject(new WasmLoadError());
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      this.pending.set(id, { op, resolve: resolve as (v: unknown) => void, reject });
       this.transport.post({ id, op, handle, args }, transfer);
     });
   }
@@ -111,6 +126,59 @@ export class KeyringClient {
       [password.buffer, secretKey.buffer],
     );
     return new RemoteKeyring(this, handle);
+  }
+
+  /**
+   * 鍵導出の第 1 段を計算する（ADR 0012）。結果はパスワードを持たず、Worker の中にだけある。
+   * `password` と `secretKey` のバッファは Worker へ移す（Worker が使い終わったらゼロで埋める）。
+   */
+  async deriveFirstStage(
+    password: Uint8Array,
+    secretKey: Uint8Array,
+    kdf: { memory_kib: number; iterations: number; parallelism: number },
+    salt: Uint8Array,
+  ): Promise<RemoteFirstStage> {
+    const handle = await this.call<number>(
+      "derive_first_stage",
+      undefined,
+      [password, secretKey, kdf.memory_kib, kdf.iterations, kdf.parallelism, salt],
+      [password.buffer, secretKey.buffer],
+    );
+    return new RemoteFirstStage(this, handle);
+  }
+}
+
+/** Worker の中の、鍵導出の第 1 段の結果を指す。 */
+export class RemoteFirstStage {
+  private readonly client: KeyringClient;
+  private readonly handle: number;
+  private freed = false;
+
+  constructor(client: KeyringClient, handle: number) {
+    this.client = client;
+    this.handle = handle;
+  }
+
+  private call<T>(op: string, args: unknown[] = []): Promise<T> {
+    if (this.freed) return Promise.reject(new Error("鍵導出の結果は消去済みです"));
+    return this.client.call<T>(op, this.handle, args);
+  }
+
+  /** Auth Key を一度だけ取り出す。 */
+  takeAuthKey(): Promise<Uint8Array> {
+    return this.call("stage_take_auth_key");
+  }
+
+  /** 第 2 段のパラメータ（`null` は v1）で鍵束を作る。同じ第 1 段から何度でも作れる。 */
+  async keyring(master: MasterKdfArgs): Promise<RemoteKeyring> {
+    return new RemoteKeyring(this.client, await this.call<number>("stage_keyring", [master]));
+  }
+
+  /** ゼロ化して捨てる。返事は待たない。 */
+  free(): void {
+    if (this.freed) return;
+    this.freed = true;
+    void this.client.call("stage_free", this.handle, []).catch(() => undefined);
   }
 }
 
@@ -140,6 +208,34 @@ export class RemoteKeyring {
   /** Auth Key を一度だけ取り出す。 */
   takeAuthKey(): Promise<Uint8Array> {
     return this.call("take_auth_key");
+  }
+
+  /**
+   * 開いてある Vault Key を、`target`（第 2 段の切り替えの候補）の Master Key でラップし直す。
+   * 候補の Master Key で取り出し、元の鍵と一致することを確かめたものだけを返す。
+   */
+  rewrapVaults(target: RemoteKeyring, list: { vaultId: string; keyEpoch: number }[]): Promise<string[]> {
+    if (list.length === 0) return Promise.resolve([]);
+    return this.call("rewrap_vaults", [target.handleForWorker(), list]);
+  }
+
+  /** `source` の Master Key をこの鍵束に移す（`source` は Worker で捨てる）。Vault Key はそのまま。 */
+  async adoptMaster(source: RemoteKeyring): Promise<void> {
+    const handle = source.handleForWorker();
+    source.freed = true;
+    try {
+      await this.call("adopt_master", [handle]);
+    } catch (err) {
+      // 移せなかった鍵束は Worker に残っているので捨てる。
+      void this.client.call("free", handle, []).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  /** Worker の中の鍵束の番号（同じ Worker の別の鍵束の操作に渡す）。 */
+  handleForWorker(): number {
+    if (this.freed) throw new Error("鍵束は破棄済みです");
+    return this.handle;
   }
 
   /** ラップ済みの Vault Key を取り出し直す（前の鍵は捨てる）。開けなければ `false`。 */
@@ -228,6 +324,11 @@ export class RemoteKeyring {
 }
 
 let shared: KeyringClient | null = null;
+
+/** テストだけで使う。次の `keyringClient()` で Worker を作り直す。 */
+export function resetKeyringClientForTests(): void {
+  shared = null;
+}
 
 /** 画面全体で 1 つの Worker を使う。 */
 export function keyringClient(): KeyringClient {
