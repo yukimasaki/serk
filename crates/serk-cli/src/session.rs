@@ -89,10 +89,18 @@ pub fn with_api<T>(
     account: &Account,
     f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
 ) -> anyhow::Result<T> {
+    with_api_on(home, Client::new(&account.server), f)
+}
+
+/// [`with_api`] を、渡したクライアント（時間の上限などを変えたもの）で行う。
+fn with_api_on<T>(
+    home: &Home,
+    client: Client,
+    f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
+) -> anyhow::Result<T> {
     let session = home
         .load_session()?
         .context("サーバのセッションがありません。`serk login` でログインしてください")?;
-    let client = Client::new(&account.server);
     // トークンの取り替えは、状態のフォルダのロックの中で行い、そこで保存される。
     let mut authed = Authed::with_store(&client, session, home);
     let result = f(&mut authed);
@@ -107,11 +115,31 @@ pub fn with_api<T>(
 /// 読み込みから保存までを `cache.lock` で直列にする。並んで同期したとき、先に古い応答を
 /// 受けた処理が、あとから新しいキャッシュを古いもので上書きしないように。
 pub fn sync_now(home: &Home, account: &Account) -> anyhow::Result<(Cache, SyncOutcome)> {
-    let _guard = home.lock_cache()?;
+    let guard = home.lock_cache()?;
+    sync_locked(home, account, guard, None)
+}
+
+/// [`sync_now`] の本体（`cache.lock` を取ったあと）。
+///
+/// `budget` を渡すと、同期の全体をその時間で打ち切る（1 回の要求の上限もその時間にする）。
+fn sync_locked(
+    home: &Home,
+    account: &Account,
+    _guard: crate::state::DirLock,
+    budget: Option<std::time::Duration>,
+) -> anyhow::Result<(Cache, SyncOutcome)> {
     let mut cache = home.load_cache()?;
     let mut known = home.load_known()?;
     note_legacy_agent_digests(home, &cache);
-    let outcome = with_api(home, account, |api| sync(api, &mut cache, &mut known))?;
+    let outcome = match budget {
+        None => with_api(home, account, |api| sync(api, &mut cache, &mut known))?,
+        Some(budget) => {
+            let deadline = std::time::Instant::now() + budget;
+            with_api_on(home, Client::with_timeout(&account.server, budget), |api| {
+                crate::sync::sync_until(api, &mut cache, &mut known, Some(deadline))
+            })?
+        }
+    };
     // 新しい世代のラップを含むキャッシュは、その世代のパラメータを `account.json` に残してから
     // 保存する（取れなければ前のキャッシュのまま残し、開けなくならないようにする）。
     if let Some(generation) = outcome.master_key_generation {
@@ -215,6 +243,47 @@ fn prune_generations(home: &Home, account: &Account, generation: i64) {
             "警告: 旧い鍵導出のパラメータを片付けられませんでした（{}）",
             e.root_cause()
         );
+    }
+}
+
+/// 解錠の前に、ほかのプロセスの同期（`cache.lock`）を待つ時間の上限。
+/// 解錠の前の同期の全体の時間の上限。過ぎたら、ローカルのキャッシュで解錠する。
+#[cfg(not(test))]
+const UNLOCK_SYNC_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(test)]
+const UNLOCK_SYNC_BUDGET: std::time::Duration = std::time::Duration::from_millis(800);
+#[cfg(not(test))]
+const UNLOCK_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+const UNLOCK_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// 解錠の前のキャッシュ。読み取りと違い、キャッシュが新しくても同期する（ほかの端末で足した Vault に
+/// 気づき、エージェントに鍵を預け直すため。#70）。同期できなければ、今までどおりキャッシュで解錠し、
+/// 同期できなかったことを案内する。2 つ目は同期できたか。
+fn cache_for_unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<(Cache, bool)> {
+    let hint = "ほかの端末で足した Vault や変更は、まだ取り込んでいません。オンラインで `serk sync` のあと `serk unlock` してください";
+    if ctx.no_sync {
+        eprintln!("注意: 同期せずに（--no-sync）、ローカルのキャッシュで解錠します。{hint}");
+        return Ok((ctx.home.load_cache()?, false));
+    }
+    // ほかのプロセスの同期を待つのは、決まった時間まで（手元のキャッシュで開ける状態で、
+    // パスワードの入力を長く待たせない）。
+    let synced = match ctx.home.lock_cache_within(UNLOCK_LOCK_WAIT)? {
+        Some(guard) => sync_locked(&ctx.home, account, guard, Some(UNLOCK_SYNC_BUDGET)),
+        None => Err(anyhow::anyhow!(
+            "ほかの serk の同期が {} 秒で終わりませんでした",
+            UNLOCK_LOCK_WAIT.as_secs()
+        )),
+    };
+    match synced {
+        Ok((cache, _)) => Ok((cache, true)),
+        Err(e) => {
+            eprintln!(
+                "警告: 同期できなかったので、ローカルのキャッシュで解錠します（{}）。{hint}",
+                e.root_cause()
+            );
+            Ok((ctx.home.load_cache()?, false))
+        }
     }
 }
 
@@ -1100,8 +1169,11 @@ pub(crate) fn verify_derived_fresh(
     let Err(e) = verify_derived(ctx, account, first, &masters, &cache) else {
         return Ok((masters, cache));
     };
+    // ほかのプロセスの同期を、決まった時間より長くは待たない（待てなければ元のエラーを返す）。
     let (disk_cache, disk_account) = {
-        let _guard = ctx.home.lock_cache()?;
+        let Some(_guard) = ctx.home.lock_cache_within(UNLOCK_LOCK_WAIT)? else {
+            return Err(e);
+        };
         (ctx.home.load_cache()?, ctx.home.account()?)
     };
     if disk_cache == cache && masters.derived_from(&disk_account) {
@@ -1188,8 +1260,10 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     }
     // 範囲の外のコストなら、パスワードを聞く前に止める。
     masterkdf::check_base(&account.kdf_params()?)?;
-    let cache = cache_for_read(ctx, &account)?;
-    // 第 2 段の今の値（オフラインなら、控えた値のまま開く）。
+    // キャッシュの古さにかかわらず同期する（ほかの端末で足した Vault に気づき、その鍵を預けるため）。
+    let (cache, synced) = cache_for_unlock(ctx, &account)?;
+    // 第 2 段の今の値（オフラインなら、控えた値のまま開く）。同期だけが失敗しても取りに行く
+    // （候補を確かめて片付けるため。ADR 0012 の 6 節）。
     let state = if ctx.no_sync {
         None
     } else {
@@ -1200,10 +1274,13 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             }
             Ok(None) => None,
             Err(e) => {
-                eprintln!(
-                    "警告: サーバの鍵導出のパラメータを取れなかったので、手元に控えた値で解錠します（{}）",
-                    e.root_cause()
-                );
+                // 同期もできなかったときは、同期の警告で足りる。
+                if synced {
+                    eprintln!(
+                        "警告: サーバの鍵導出のパラメータを取れなかったので、手元に控えた値で解錠します（{}）",
+                        e.root_cause()
+                    );
+                }
                 None
             }
         }

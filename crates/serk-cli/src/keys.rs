@@ -256,11 +256,29 @@ pub fn accept_committed_key(
         key == *expected,
         "切り替えの応答の鍵が、今回作った鍵と違います"
     );
-    note_vault_epoch(home, vault);
+    // 切り替えの応答で確かめた世代は、あとの同期に頼らず必ず残す（ADR 0013）。ほかのプロセスの
+    // 同期を待ってでも保存し、保存できなければエラーにする。
+    if let Some(home) = home {
+        home.note_verified_all(
+            &[],
+            &[crate::state::VerifiedVault {
+                vault_id: vault.id.clone(),
+                key_epoch: vault.key_epoch,
+                seq: vault.version,
+            }],
+        )
+        .context("確認した鍵の世代を保存できませんでした")?;
+    }
     Ok(())
 }
 
 /// ラップ済み鍵を取り出せた Vault の鍵の世代を、確認済みとして残す（失敗は警告だけ）。
+/// 鍵の世代を記録するときに、`cache.lock` を待つ時間の上限。
+#[cfg(not(test))]
+const NOTE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+const NOTE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
 fn note_vault_epoch(home: Option<&Home>, vault: &CachedVault) {
     let Some(home) = home else { return };
     let verified = crate::state::VerifiedVault {
@@ -268,7 +286,9 @@ fn note_vault_epoch(home: Option<&Home>, vault: &CachedVault) {
         key_epoch: vault.key_epoch,
         seq: vault.version,
     };
-    if let Err(e) = home.note_verified_all(&[], &[verified]) {
+    // 解錠のときは、ほかのプロセスの同期が `cache.lock` を持っていることがある。決まった時間だけ待ち、
+    // 取れなければ記録を見送る（記録は、次に鍵を取り出したときにやり直す）。
+    if let Err(e) = home.note_verified_all_within(&[], &[verified], NOTE_LOCK_WAIT) {
         eprintln!(
             "警告: 確認済みの鍵の世代を保存できませんでした（{}）",
             e.root_cause()

@@ -1313,3 +1313,197 @@ fn decrypting_an_item_alone_does_not_record_the_key_epoch() {
     assert!(known.get(&vid, &iid).is_some());
     assert_eq!(known.vault_epoch(&vid), None);
 }
+
+/// #70：キャッシュが新しく（5 分以内に同期した）ても、`serk unlock` は同期し、ほかの端末で足した
+/// Vault に気づいて、その鍵をエージェントに預ける。
+#[test]
+fn unlock_syncs_even_with_a_fresh_cache_and_deposits_new_vaults() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let first = f.create_vault("dev");
+    let _fake = f.use_fake_agent();
+    // ほかの端末が Vault を足した（この端末のキャッシュには無い）。
+    let id = "v-other-device";
+    let vk = serk_core::generate_vault_key().unwrap();
+    let wrapped = serk_core::wrap_vault_key(&f.master, id, 1, &vk).unwrap();
+    let meta = serk_core::encrypt_vault_metadata(
+        &vk,
+        id,
+        &serk_core::VaultMetadata {
+            name: "prod".into(),
+            description: String::new(),
+        },
+    )
+    .unwrap();
+    session::with_api(&f.home, &f.account, |api| {
+        api.create_vault(id, &meta.to_string(), &wrapped.to_string(), 0)
+    })
+    .unwrap();
+    // 直前に同期した（キャッシュは新しい）。
+    let mut cache = f.home.load_cache().unwrap();
+    cache.synced_at = Some(crate::api::now_ms());
+    f.home.save_cache(&cache).unwrap();
+    assert!(!cache.vaults.contains_key(id));
+
+    let p = Scripted::new(&[PASSWORD]);
+    session::unlock(&f.ctx(p.clone()), 300, false).unwrap();
+    assert_eq!(
+        p.asked.borrow().len(),
+        1,
+        "新しい Vault の鍵を預けるためにパスワードを聞く"
+    );
+    let stored = f.home.account().unwrap().agent.unwrap().stored;
+    assert!(stored.contains_key(id), "{stored:?}");
+    assert!(stored.contains_key(&first));
+}
+
+/// #70：同期できない（オフライン）ときは、今までどおりキャッシュで解錠する。
+#[test]
+fn unlock_falls_back_to_the_cache_when_offline() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "api");
+    f.unlock_keyring();
+    // サーバに届かない（空いているポートを取って閉じ、すぐ断られるアドレスにする）。
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut account = f.home.account().unwrap();
+    account.server = format!("http://127.0.0.1:{port}");
+    f.home.save_account(&account).unwrap();
+    f.reload();
+    // ロックした状態から（鍵束の Master Key だけを消す。Secret Key は残す）。
+    crate::keyring::remove(&crate::keyring::name(&f.account.tag, "master-key")).unwrap();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    let mut offline = f.ctx(Scripted::new(&[]));
+    offline.no_sync = true;
+    let (_, store) = items::open_store(&offline).unwrap();
+    let v = store.vault(Some("dev")).unwrap();
+    assert_eq!(store.item(&v, &iid, false).unwrap().payload.title, "api");
+}
+
+/// #70（Codex レビュー 1 回目 P2）：ほかのプロセスの同期が終わらなければ、決まった時間で待つのを
+/// やめてキャッシュで解錠する。同期だけができなくても、鍵導出のパラメータは取りに行き、候補を
+/// 片付ける。
+#[test]
+fn unlock_does_not_wait_long_for_another_sync_and_still_checks_the_candidate() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    f.unlock_keyring();
+    let params = serk_core::MasterKdfParams::generate(serk_core::KdfCost {
+        memory_kib: 128,
+        iterations: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    f.home
+        .update_master_kdf(|a| {
+            a.kdf_candidate = Some(crate::state::KdfCandidate {
+                expected_generation: 0,
+                master_kdf: crate::masterkdf::dto_of(&params),
+            });
+            Ok(())
+        })
+        .unwrap();
+    f.reload();
+    // ほかのプロセスが同期している（`cache.lock` を持ったまま）。
+    let held = f.home.lock_cache().unwrap();
+    let started = std::time::Instant::now();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    drop(held);
+    assert_eq!(f.home.account().unwrap().kdf_candidate, None);
+}
+
+/// #70（Codex レビュー 2 回目 P2）：同期の API が応答しなくても、決まった時間でキャッシュの解錠に
+/// 切り替える。
+#[test]
+fn unlock_gives_up_a_hanging_sync_within_the_budget() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "api");
+    f.unlock_keyring();
+    // 同期だけが応答しないサーバ（ほかは 404）。
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let url = rt.block_on(async {
+        let app = axum::Router::new().route(
+            "/api/v1/sync",
+            axum::routing::get(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                ""
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+    let mut account = f.home.account().unwrap();
+    account.server = url;
+    f.home.save_account(&account).unwrap();
+    f.reload();
+    crate::keyring::remove(&crate::keyring::name(&f.account.tag, "master-key")).unwrap();
+
+    let started = std::time::Instant::now();
+    session::unlock(&f.ctx(Scripted::new(&[PASSWORD])), 300, false).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let mut offline = f.ctx(Scripted::new(&[]));
+    offline.no_sync = true;
+    let (_, store) = items::open_store(&offline).unwrap();
+    let v = store.vault(Some("dev")).unwrap();
+    assert_eq!(store.item(&v, &iid, false).unwrap().payload.title, "api");
+}
+
+/// #70（Codex レビュー 2 回目 P1）：ローテーションの切り替えの応答で確かめた鍵の世代は、ほかの
+/// プロセスが `cache.lock` を持っていても、待って必ず保存する。
+#[test]
+fn committed_key_epoch_is_saved_even_while_another_sync_holds_the_lock() {
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let mut v = f.home.load_cache().unwrap().vaults[&vid].clone();
+    let new = serk_core::generate_vault_key().unwrap();
+    v.key_epoch = 2;
+    v.wrapped_key = serk_core::wrap_vault_key(&f.master, &vid, 2, &new)
+        .unwrap()
+        .to_string();
+    // ほかのプロセスが、しばらく `cache.lock` を持っている。
+    let (tx, rx) = std::sync::mpsc::channel();
+    let home = f.home.clone();
+    let holder = std::thread::spawn(move || {
+        let _held = home.lock_cache().unwrap();
+        tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    });
+    rx.recv().unwrap();
+    crate::keys::accept_committed_key(Some(&f.home), &f.master, &v, &new).unwrap();
+    holder.join().unwrap();
+    assert_eq!(
+        f.home
+            .load_known()
+            .unwrap()
+            .vault_epoch(&vid)
+            .unwrap()
+            .revision,
+        2
+    );
+}
