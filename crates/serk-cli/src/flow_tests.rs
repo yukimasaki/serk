@@ -237,6 +237,8 @@ fn set_policy_checks_the_file_and_the_mode_before_sending() {
 
     session::agent_set_policy(&ctx, &path, Some(2)).unwrap();
     assert_eq!(sent(), 1);
+    // ping を挟まずに set_policy だけを送る
+    assert!(!fake.log().iter().any(|l| l.starts_with("ping")));
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
 

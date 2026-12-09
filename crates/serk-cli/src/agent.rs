@@ -883,23 +883,26 @@ pub fn check_policy_body(bytes: &[u8]) -> anyhow::Result<&str> {
     let obj = value.as_object().ok_or_else(|| {
         anyhow::anyhow!("ポリシーは JSON のオブジェクト（{{ … }}）にしてください")
     })?;
-    let unknown: Vec<&str> = obj
+    // 知らないキーの名前は出さない（別の JSON のファイルを取り違えて渡したとき、キーに秘密が入っていることがある）
+    let unknown = obj
         .keys()
-        .map(String::as_str)
-        .filter(|k| !POLICY_KEYS.contains(k))
-        .collect();
+        .filter(|k| !POLICY_KEYS.contains(&k.as_str()))
+        .count();
     anyhow::ensure!(
-        unknown.is_empty(),
-        "ポリシーに知らないキーがあります（{}）。使えるのは {} です",
-        unknown.join("、"),
+        unknown == 0,
+        "ポリシーに知らないキーが {unknown} 個あります。一番上に置けるのは {} です",
         POLICY_KEYS.join("・")
     );
-    for key in ["vaults", "default_vault"] {
-        anyhow::ensure!(
-            obj.get(key).is_none_or(serde_json::Value::is_object),
-            "ポリシーの {key} は JSON のオブジェクトにしてください"
-        );
-    }
+    anyhow::ensure!(
+        obj.get("vaults").is_none_or(serde_json::Value::is_object),
+        "ポリシーの vaults は JSON のオブジェクトにしてください"
+    );
+    // default_vault は、サービスと同じく null（省略と同じ）も受け付ける
+    anyhow::ensure!(
+        obj.get("default_vault")
+            .is_none_or(|v| v.is_object() || v.is_null()),
+        "ポリシーの default_vault は JSON のオブジェクトにしてください"
+    );
     Ok(text)
 }
 
@@ -1892,6 +1895,13 @@ mod tests {
     fn policy_bodies_are_checked_before_sending() {
         assert!(check_policy_body(br#"{"vaults":{"v1":{}},"unlock_timeout_secs":600}"#).is_ok());
         assert!(check_policy_body(b"{}").is_ok());
+        assert!(check_policy_body(br#"{"default_vault":null,"vaults":{}}"#).is_ok());
+        // 知らないキーの名前は、エラーの文に出さない
+        let e = check_policy_body(br#"{"sk-secret-token":1}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("知らないキーが 1 個"), "{e}");
+        assert!(!e.contains("sk-secret-token"), "{e}");
         assert!(check_policy_body(&vec![b' '; MAX_POLICY_LEN]).is_err());
         let mut big = br#"{"vaults":{}}"#.to_vec();
         big.resize(MAX_POLICY_LEN, b' ');
@@ -1906,6 +1916,7 @@ mod tests {
             (b"[]", "オブジェクト"),
             (br#"{"vault":{}}"#, "知らないキー"),
             (br#"{"vaults":[]}"#, "vaults"),
+            (br#"{"vaults":null}"#, "vaults"),
             (br#"{"default_vault":true}"#, "default_vault"),
         ] {
             let e = check_policy_body(bad).unwrap_err().to_string();

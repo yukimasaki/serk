@@ -1907,9 +1907,10 @@ pub fn agent_set_policy(
         .read_to_end(&mut bytes)
         .with_context(|| format!("{} を読めません", path.display()))?;
     let body = agent::check_policy_body(&bytes)?;
+    // ping を挟まない（挟むと、サービスに登録されていない利用者では user モードに切り替わり、
+    // 関係のない user モードのエージェントの失敗を返すため）。set_policy が、サービスモードでなければ
+    // 送らずに断り、登録されていなければ not_enrolled の案内を返す
     let mut link = link_for(ctx, &account)?;
-    // サービスに登録されていなければ、ここで user モードに切り替わる
-    link.ping()?;
     let applied = link.set_policy(body, version)?;
     println!("ポリシーを適用しました（版 {applied}）。");
     Ok(())
