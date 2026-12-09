@@ -5,6 +5,7 @@ pub mod auth;
 pub mod items;
 mod page;
 pub mod rotation;
+pub mod scope;
 pub mod sync;
 pub mod vaults;
 
@@ -41,6 +42,10 @@ pub fn router() -> Router<AppState> {
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/sessions", get(auth::list_sessions))
+        .route(
+            "/auth/extension-sessions",
+            post(auth::issue_extension_session),
+        )
         .route(
             "/auth/sessions/{session_id}",
             axum::routing::delete(auth::revoke_session),

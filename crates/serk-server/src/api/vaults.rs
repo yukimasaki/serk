@@ -249,6 +249,16 @@ pub async fn get_one(
     let mut tx = state.pool.begin().await?;
     let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     tx.commit().await?;
+    // 拡張用のセッションには、範囲を記録したときと同じ `generation` の Vault だけを返す
+    // （範囲の照合のあとに、消して同じ ID で作り直された Vault を返さない）。
+    if let Some(scope) = &user.scope {
+        if !scope
+            .iter()
+            .any(|s| s.vault_id == vault.id && s.generation == vault.generation)
+        {
+            return Err(ApiError::NotFound);
+        }
+    }
     Ok(with_etag(vault.version, StatusCode::OK, vault))
 }
 
