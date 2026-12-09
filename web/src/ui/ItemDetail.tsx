@@ -104,7 +104,9 @@ export function ItemDetail({
   const titleId = useId();
   // 削除・復元・完全に削除を送っているあいだは、上のバーの操作を押せなくする（二度押しで同じ版を基に 2 回送らない）
   const [busy, setBusy] = useState(false);
+  // disabled にするとフォーカスが落ちるので、aria-disabled にして、送っているあいだの押下は何もしない
   const act = (action: () => Promise<unknown> | void) => async () => {
+    if (busy) return;
     setBusy(true);
     try {
       await action();
@@ -120,11 +122,11 @@ export function ItemDetail({
       <PaneTopBar onBack={onClose} onClose={onClose}>
         {deleted ? (
           <>
-            <Button variant="tonal" data-detail-primary disabled={busy} onClick={act(onRestore)}>
+            <Button variant="tonal" data-detail-primary aria-disabled={busy || undefined} onClick={act(onRestore)}>
               <RestoreIcon data-icon="inline-start" />
               復元
             </Button>
-            <Button variant="text" className="text-error" disabled={busy} onClick={act(onPurge)}>
+            <Button variant="text" className="text-error" aria-disabled={busy || undefined} onClick={act(onPurge)}>
               完全に削除
             </Button>
           </>
@@ -141,7 +143,7 @@ export function ItemDetail({
                 </Button>
               </>
             )}
-            <Button variant="ghost" size="icon" aria-label="削除" disabled={busy} onClick={act(onTrash)}>
+            <Button variant="ghost" size="icon" aria-label="削除" aria-disabled={busy || undefined} onClick={act(onTrash)}>
               <TrashIcon />
             </Button>
           </>

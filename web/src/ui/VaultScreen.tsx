@@ -90,6 +90,11 @@ export function VaultScreen({
     [snapshot.vaults],
   );
 
+  /** 作成先に選べる Vault（復号できるものだけ。復号できない Vault には作れない） */
+  const writableVaults = useMemo(
+    () => snapshot.vaults.filter((v) => v.meta !== null).map((v) => ({ id: v.id, name: v.meta?.name ?? "" })),
+    [snapshot.vaults],
+  );
   const live = useMemo(() => snapshot.items.filter((i) => i.server.deleted_at === null), [snapshot.items]);
   const tags = useMemo(() => tagCounts(live.map((i) => i.payload)), [live]);
   const vaultCounts = useMemo(() => {
@@ -316,8 +321,12 @@ export function VaultScreen({
           onSync={syncNow}
           onNew={
             // 作成先の Vault はフォームで選べるので、すべて・タグの表示からも作れる（ゴミ箱を除く）
-            !inTrash && snapshot.vaults.length > 0
-              ? () => setPanel({ kind: "new", vaultId: vault?.id ?? snapshot.vaults[0]!.id })
+            !inTrash && writableVaults.length > 0
+              ? () =>
+                  setPanel({
+                    kind: "new",
+                    vaultId: vault?.meta ? vault.id : writableVaults[0]!.id,
+                  })
               : undefined
           }
           onOpen={(item) => setPanel({ kind: "view", vaultId: item.vaultId, itemId: item.id })}
@@ -333,7 +342,7 @@ export function VaultScreen({
               mode="create"
               title="新規アイテム"
               initial={emptyPayload()}
-              vaults={snapshot.vaults.map((v) => ({ id: v.id, name: vaultNames.get(v.id) ?? "" }))}
+              vaults={writableVaults}
               vaultId={panel.vaultId}
               onCancel={closeDetail}
               onSave={async (payload: ItemPayload, target) => {
@@ -349,7 +358,8 @@ export function VaultScreen({
                 if (!ok) return;
                 replacePanel(from, { kind: "view", vaultId: target, itemId: id });
                 // 選んでいる Vault と作成先が違えば、作ったアイテムが一覧に見えるよう作成先の Vault に切り替える
-                if (vault && vault.id !== target) select(target, false);
+                // 保存を待つあいだに別の画面へ移っていたら、切り替えない
+                if (vault && vault.id !== target && panelRef.current === from) select(target, false);
               }}
             />
           )}
@@ -399,6 +409,7 @@ export function VaultScreen({
           )}
           {panel.kind === "view" && current && (
             <ItemDetail
+              key={`${current.vaultId}/${current.id}`}
               item={current}
               vaultName={vaultNames.get(current.vaultId) ?? ""}
               onClose={closeDetail}

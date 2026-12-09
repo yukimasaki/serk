@@ -174,7 +174,7 @@ export function ItemEditor({
                 placeholder="セクション名（任意）"
                 data-slot="section-name"
                 autoComplete="off"
-                className="min-w-0 flex-1 border-b border-transparent bg-transparent px-1 py-1 text-title-small text-on-surface-variant outline-none placeholder:text-on-surface-variant/70 hover:border-outline-variant focus-visible:border-primary"
+                className="min-w-0 flex-1 border-b border-transparent bg-transparent px-1 py-1 text-title-small text-on-surface-variant outline-none placeholder:text-on-surface-variant/70 hover:border-outline-variant focus-visible:border-b-2 focus-visible:border-primary"
                 {...register(`sections.${si}.name`)}
               />
               {sections.fields.length > 1 && (
@@ -255,7 +255,7 @@ function LabeledSelect({
   label: string;
   required?: boolean;
   error?: string;
-  children: ReactElement<{ id?: string }>;
+  children: ReactElement<{ id?: string; required?: boolean; "aria-describedby"?: string }>;
 }) {
   const id = useId();
   return (
@@ -263,10 +263,15 @@ function LabeledSelect({
       <label htmlFor={id} className="px-1 text-body-small text-on-surface-variant">
         {label}
       </label>
-      {/* select に id を渡すため、子の NativeSelect をそのまま包み直さずに、label の htmlFor と合わせる */}
-      <SelectId id={id}>{children}</SelectId>
+      {/* select に id・必須・説明（「必須」とエラー）を渡し、label の htmlFor と合わせる */}
+      <SelectId id={id} required={required} describedBy={required || error ? `${id}-support` : undefined}>
+        {children}
+      </SelectId>
       {(required || error) && (
-        <p className={error ? "px-4 text-body-small text-error" : "px-4 text-body-small text-on-surface-variant"}>
+        <p
+          id={`${id}-support`}
+          className={error ? "px-4 text-body-small text-error" : "px-4 text-body-small text-on-surface-variant"}
+        >
           {error ?? "必須"}
         </p>
       )}
@@ -274,8 +279,18 @@ function LabeledSelect({
   );
 }
 
-function SelectId({ id, children }: { id: string; children: ReactElement<{ id?: string }> }) {
-  return cloneElement(children, { id });
+function SelectId({
+  id,
+  required,
+  describedBy,
+  children,
+}: {
+  id: string;
+  required: boolean;
+  describedBy?: string;
+  children: ReactElement<{ id?: string; required?: boolean; "aria-describedby"?: string }>;
+}) {
+  return cloneElement(children, { id, required: required || undefined, "aria-describedby": describedBy });
 }
 
 /** 1 つのセクションのフィールド（名前・種類・値・削除）。 */
