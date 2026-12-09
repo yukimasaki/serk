@@ -14,7 +14,7 @@ use serk_core::{FirstStage, KdfCost, KdfCostRange, MasterKdfParams, MasterKey};
 use zeroize::Zeroizing;
 
 use crate::api::MasterKdfState;
-use crate::state::{Account, Home, KnownMasterKdf, MasterKdfDto};
+use crate::state::{Account, Home, KdfCandidate, KnownMasterKdf, MasterKdfDto};
 
 /// テストだけで使う下限（テストのサーバと同じく、Argon2id を最小のコストにして速くする）。
 #[cfg(test)]
@@ -118,10 +118,16 @@ pub fn master_for(
     .map_err(|e| anyhow::anyhow!("鍵を導出できません: {e}"))
 }
 
+fn source_of(account: &Account) -> (Vec<KnownMasterKdf>, Option<KdfCandidate>) {
+    (account.known_generations(), account.kdf_candidate.clone())
+}
+
 /// 世代ごとの Master Key（新しい世代から順に。最後に候補）。
 pub struct Masters {
     /// 世代（候補なら `None`）と鍵。
     keys: Vec<(Option<i64>, MasterKey)>,
+    /// 導出に使った `kdf_known` と候補（[`Masters::derive`] で作ったときだけ）。
+    source: Option<Box<(Vec<KnownMasterKdf>, Option<KdfCandidate>)>>,
 }
 
 /// 鍵束に置く形の先頭の印（古い版は Master Key の 32 バイトだけを置いていた）。
@@ -132,6 +138,7 @@ impl Masters {
     pub fn single(generation: i64, key: MasterKey) -> Self {
         Self {
             keys: vec![(Some(generation), key)],
+            source: None,
         }
     }
 
@@ -147,7 +154,15 @@ impl Masters {
         if let Some(c) = &account.kdf_candidate {
             keys.push((None, master_for(first, Some(&c.master_kdf))?));
         }
-        Ok(Self { keys })
+        Ok(Self {
+            keys,
+            source: Some(Box::new(source_of(account))),
+        })
+    }
+
+    /// `account` の `kdf_known` と候補から導出したものか（同じなら導出し直さなくてよい）。
+    pub fn derived_from(&self, account: &Account) -> bool {
+        self.source.as_deref() == Some(&source_of(account))
     }
 
     /// 試す順の Master Key。
@@ -206,7 +221,7 @@ impl Masters {
                 MasterKey::from_slice(&chunk[9..]).map_err(|_| bad())?,
             ));
         }
-        Ok(Self { keys })
+        Ok(Self { keys, source: None })
     }
 }
 
@@ -311,6 +326,7 @@ mod tests {
                 (Some(2), MasterKey::from_bytes([2u8; 32])),
                 (None, MasterKey::from_bytes([9u8; 32])),
             ],
+            source: None,
         };
         let back = Masters::decode(&m.encode()).unwrap();
         assert_eq!(back.keys.len(), 3);

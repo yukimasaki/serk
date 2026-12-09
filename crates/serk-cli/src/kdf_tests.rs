@@ -782,3 +782,153 @@ fn legacy_agent_records_do_not_ask_to_redeposit_after_a_switch() {
     assert!(cfg.stored[&vid].metadata.is_some());
     assert!(cfg.stale_vaults(&cache).is_empty());
 }
+
+/// Codex レビュー 2 回目 P2：同期したページの世代のパラメータが手元に無ければ（サーバを古い
+/// バックアップに戻した）、開けないキャッシュを保存しない。
+#[test]
+fn cache_of_an_unknown_older_generation_is_not_saved() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.raise_target(TARGET);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, &f.sk_text()]));
+    session::login(&ctx, args(&f.server.url)).unwrap();
+    f.reload();
+    let before = f.home.load_cache().unwrap();
+    f.server
+        .exec("UPDATE users SET master_key_generation = 0", &[]);
+    let err = session::sync_now(&f.home, &f.account).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("キャッシュを更新しませんでした"),
+        "{err:#}"
+    );
+    assert_eq!(
+        f.home.load_cache().unwrap().vaults[&vid].wrapped_key,
+        before.vaults[&vid].wrapped_key
+    );
+}
+
+/// Codex レビュー 2 回目 P2：切り替えの同期のあとに、ほかの端末が新しい版からローテーションを
+/// 始めても、古いキャッシュを根拠に取りやめず、最新の Vault と照らして終える。
+#[test]
+fn rotation_begun_after_the_sync_is_not_aborted() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.raise_target(TARGET);
+    // 送る直前に、ほかの端末が Vault の版を進め、その版からローテーションを始めた。
+    let server = f.server.handle();
+    let (home, account, master) = (f.home.clone(), f.account.clone(), f.master.clone());
+    let v2 = vid.clone();
+    session::BEFORE_SWITCH.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            server.exec(
+                "UPDATE vaults SET version = (SELECT sync_seq + 1 FROM users), \
+                 sync_cursor = (SELECT sync_seq + 1 FROM users) WHERE id = ?",
+                &[&v2],
+            );
+            server.exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+            let mut cache = crate::state::Cache::default();
+            let mut known = crate::state::KnownRevisions::default();
+            session::with_api(&home, &account, |api| {
+                crate::sync::sync(api, &mut cache, &mut known)
+            })
+            .unwrap();
+            let v = cache.vaults[&v2].clone();
+            let vk = crate::keys::unwrap_vault_key_unchecked(&master, &v).unwrap();
+            let pending = serk_core::generate_vault_key().unwrap();
+            let wrapped = serk_core::wrap_vault_key(&master, &v2, 2, &pending).unwrap();
+            let meta: serk_core::Envelope = v.encrypted_metadata.parse().unwrap();
+            let meta = serk_core::decrypt_vault_metadata(&vk, &v2, &meta).unwrap();
+            let meta = serk_core::encrypt_vault_metadata(&pending, &v2, &meta).unwrap();
+            session::with_api(&home, &account, |api| {
+                api.begin_rotation(
+                    &v2,
+                    v.version,
+                    2,
+                    &wrapped.to_string(),
+                    &meta.to_string(),
+                    0,
+                )
+            })
+            .unwrap();
+        }));
+    });
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, &f.sk_text()]));
+    session::login(&ctx, args(&f.server.url)).unwrap();
+    assert_eq!(
+        f.server.scalar("SELECT master_key_generation FROM users"),
+        1
+    );
+    assert_eq!(
+        f.home.load_cache().unwrap().vaults[&vid].key_epoch,
+        2,
+        "取りやめずに終えた"
+    );
+}
+
+/// Codex レビュー 2 回目 P2：鍵を導出したあとに、ほかのプロセスが新しい世代を同期していたら、
+/// 導出し直して、キャッシュと同じ世代の鍵を返す。
+#[test]
+fn keys_are_rederived_when_another_process_took_a_new_generation() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.raise_target(TARGET);
+    let first = first_stage(&f);
+    let masters = Masters::derive(&first, &f.home.account().unwrap()).unwrap();
+    let b = device(&f, "b", &[PASSWORD, &f.sk_text()]);
+    session::login(&b, args(&f.server.url)).unwrap();
+    // ほかのプロセスが同期して、世代 1 を取り込み、新しいキャッシュを保存した。
+    let (cache, _) = session::sync_now(&f.home, &f.account).unwrap();
+    let state = session::fetch_master_kdf(&f.home, &f.account)
+        .unwrap()
+        .unwrap();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let (masters, cache) =
+        session::upgrade_after_password(&ctx, &first, None, Some(state), cache, masters);
+    crate::keys::open_vault_key_any(None, &masters, &cache.vaults[&vid]).unwrap();
+}
+
+/// Codex レビュー 2 回目 P3：同期で補ったエージェントの記録を、同じコマンドで使う。
+#[test]
+fn agent_keys_use_the_records_updated_by_the_sync() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let fake = f.use_fake_agent();
+    fake.set_plaintext(
+        crate::keys::SEALED_VAULT_NAMES,
+        &serde_json::to_vec(&serde_json::json!({ vid.clone(): "dev" })).unwrap(),
+    );
+    let mut account = f.home.account().unwrap();
+    {
+        let cfg = account.agent.as_mut().unwrap();
+        cfg.sealed_vault_names = Some("sealed".into());
+        for s in cfg.stored.values_mut() {
+            s.metadata = None;
+        }
+    }
+    f.home.save_account(&account).unwrap();
+    f.raise_target(TARGET);
+    let b = device(&f, "b", &[PASSWORD, &f.sk_text()]);
+    session::login(&b, args(&f.server.url)).unwrap();
+
+    // 同期の前に読んだ `account` のまま、鍵を開く。
+    let stale = f.home.account().unwrap();
+    let (cache, _) = session::sync_now(&f.home, &stale).unwrap();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let mut keys = session::open_keys(&ctx, &stale).unwrap();
+    assert_eq!(
+        keys.vault_name(&cache.vaults[&vid]).unwrap().as_deref(),
+        Some("dev")
+    );
+}

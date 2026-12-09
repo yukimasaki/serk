@@ -169,17 +169,32 @@ fn newest_generation(home: &Home, account: &Account) -> i64 {
 /// サーバのパラメータを取って `kdf_known` に足す（旧い世代は残す。ADR 0012 の 6・6-1）。
 /// 取れなければエラーにし、呼び出し側はキャッシュを保存しない（前のキャッシュは開けるまま残る）。
 fn take_new_generation(home: &Home, account: &Account, generation: i64) -> anyhow::Result<()> {
-    if generation <= newest_generation(home, account) {
+    let has = |home: &Home| -> bool {
+        home.load_account()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| account.clone())
+            .known_generations()
+            .iter()
+            .any(|k| k.generation == generation)
+    };
+    if has(home) {
         return Ok(());
     }
-    with_api(home, account, |api| api.master_kdf())
-        .and_then(|state| masterkdf::reconcile(home, &state))
-        .context(
-            "ほかの端末で切り替わった鍵導出のパラメータを取り込めなかったので、キャッシュを更新しませんでした",
-        )?;
+    // 手元に無い世代：新しい世代ならサーバから取り込む。古い世代（サーバを古いバックアップに戻した、
+    // 消したあとの世代）なら、そのキャッシュは開けないので保存しない。
+    if generation > newest_generation(home, account) {
+        with_api(home, account, |api| api.master_kdf())
+            .and_then(|state| masterkdf::reconcile(home, &state))
+            .context(
+                "ほかの端末で切り替わった鍵導出のパラメータを取り込めなかったので、キャッシュを更新しませんでした",
+            )?;
+    }
+    // 同期したページの世代そのもののパラメータが手元に無ければ（取り込むあいだにさらに切り替わった
+    // など）、開けないキャッシュを保存しない。
     anyhow::ensure!(
-        newest_generation(home, account) >= generation,
-        "サーバの鍵導出の世代が同期のあいだに食い違ったので、キャッシュを更新しませんでした。もう一度実行してください"
+        has(home),
+        "同期したキャッシュの鍵導出の世代（{generation}）のパラメータが手元に無いので、キャッシュを更新しませんでした。もう一度実行してください"
     );
     Ok(())
 }
@@ -254,7 +269,14 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
             ))
         }
         Mode::Agent => {
-            let cfg = account.agent.clone().unwrap_or_default();
+            // 同期で補った記録（名前の暗号文のダイジェスト）を使う（ディスクを読み直す）。
+            let disk = ctx.home.load_account()?;
+            let cfg = disk
+                .as_ref()
+                .filter(|d| d.tag == account.tag)
+                .and_then(|d| d.agent.clone())
+                .or_else(|| account.agent.clone())
+                .unwrap_or_default();
             Ok(Keys::Agent(Box::new(
                 keys::AgentKeys::new(link_for(ctx, account)?, account.tag.clone(), &cfg)
                     .with_home(ctx.home.clone()),
@@ -639,8 +661,6 @@ pub(crate) fn upgrade_after_password(
     let Some(state) = state else {
         return (masters, cache);
     };
-    let kdf_of = |a: &Account| (a.known_generations(), a.kdf_candidate.clone());
-    let before = ctx.home.account().ok().map(|a| kdf_of(&a));
     if let Err(e) = upgrade_master_kdf(ctx, first, state, link, SWITCH_BODY_LIMIT) {
         eprintln!(
             "警告: 鍵導出のコストを上げられませんでした（{e:#}）。今のパラメータのまま使います。次にマスターパスワードを入力したときにやり直します"
@@ -655,7 +675,7 @@ pub(crate) fn upgrade_after_password(
     // ほかの端末の切り替えに追従した・自分で切り替えた世代を含めて導出し直す（変わっていなければ
     // 導出し直さない。第 2 段の Argon2id は重い）。
     match ctx.home.account().and_then(|a| {
-        if before.as_ref() == Some(&kdf_of(&a)) {
+        if masters.derived_from(&a) {
             Ok(None)
         } else {
             Masters::derive(first, &a).map(Some)
@@ -793,14 +813,7 @@ pub(crate) fn upgrade_master_kdf(
                         let gen_master = masters
                             .get(expected)
                             .context("今の世代の Master Key がありません")?;
-                        settle_rotations(
-                            ctx,
-                            &account,
-                            gen_master,
-                            &masters,
-                            &cache,
-                            link.as_deref_mut(),
-                        )?;
+                        settle_rotations(ctx, &account, gen_master, &masters, link.as_deref_mut())?;
                     }
                     _ => {
                         // 結果が分からない。候補は残し、サーバの値で確かめられれば片付ける。
@@ -917,9 +930,11 @@ fn settle_rotations(
     account: &Account,
     master: &MasterKey,
     masters: &Masters,
-    cache: &Cache,
     mut link: Option<&mut Link>,
 ) -> anyhow::Result<()> {
+    // 最新の Vault と照らす（古いキャッシュで、ほかの端末が新しい版から始めたローテーションを
+    // 続けられないと取り違えない）。
+    let (cache, _) = sync_now(&ctx.home, account)?;
     for v in cache.vaults.values() {
         let Some(p) = with_api(&ctx.home, account, |api| api.rotation(&v.id))? else {
             continue;
@@ -928,6 +943,10 @@ fn settle_rotations(
             link.authorize(&v.id, None, "write")?;
         }
         let next_epoch = v.key_epoch.checked_add(1).context("鍵の世代が不正です")?;
+        if p.base_version > v.version {
+            // 手元のキャッシュより新しい版から始まった（同期のあとに始まった）。取りやめない。
+            continue;
+        }
         let resumable = p.key_epoch == next_epoch && p.base_version == v.version;
         let new = resumable
             .then(|| {
