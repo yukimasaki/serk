@@ -315,6 +315,21 @@ fn vault_metadata_golden_vectors() {
 }
 
 #[wasm_bindgen_test]
+fn round_trip_vectors_keep_unknown_fields() {
+    use serk_core::test_vectors::ROUND_TRIP_VECTORS;
+    for v in ROUND_TRIP_VECTORS {
+        let out = if v.kind == "vault-meta" {
+            let m: serk_core::VaultMetadata = serde_json::from_str(v.plaintext).unwrap();
+            serk_core::json::to_vec_zeroizing(&m).unwrap()
+        } else {
+            let p: serk_core::ItemPayload = serde_json::from_str(v.plaintext).unwrap();
+            serk_core::json::to_vec_zeroizing(&p).unwrap()
+        };
+        assert_eq!(out.as_slice(), v.plaintext.as_bytes());
+    }
+}
+
+#[wasm_bindgen_test]
 fn exported_api_round_trips_and_refuses_unversioned_items() {
     let v = &ENVELOPE_VECTOR;
     let key = Uint8Array::from(decode_hex(v.key_hex).as_slice());

@@ -696,6 +696,7 @@ mod tests {
                 name: name.into(),
                 description: String::new(),
                 sensitive: false,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -829,7 +830,9 @@ mod tests {
                 value: "s3cret".into(),
                 field_type: serk_core::FieldType::Hidden,
                 protected: false,
+                extra: Default::default(),
             }],
+            extra: Default::default(),
         });
         let env = keys.encrypt_item(&v, "i1", 2, &payload).unwrap();
         assert_eq!(keys.decrypt_item(&v, "i1", 2, &env).unwrap(), payload);

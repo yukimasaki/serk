@@ -15,10 +15,13 @@
 //! 借用できる入力（`serde_json::from_slice` / `from_str`）からだけ読める。`from_reader` や
 //! `from_value` では、文字列を借用できないのでエラーになる。
 
+use std::borrow::Cow;
+
 use serde::Serialize;
-use serde::de::{Deserialize, Deserializer, Error as _};
+use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
+use serde::ser::{Error as _, SerializeMap};
 use serde_json::value::RawValue;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{Error, Result};
 
@@ -123,6 +126,175 @@ fn hex4(digits: &[u8]) -> Option<u32> {
     digits
         .iter()
         .try_fold(0u32, |acc, &d| Some(acc * 16 + char::from(d).to_digit(16)?))
+}
+
+// ---------------------------------------------------------------------------
+// クライアントが知らない欄（#143）
+// ---------------------------------------------------------------------------
+
+/// JSON のオブジェクトのうち、このクライアントが知らない欄（#143）。
+///
+/// 新しい版のクライアントが Vault のメタデータやアイテムに足した欄を、前の版のクライアントが
+/// 復号して暗号化し直すときに落とさないよう、元の JSON の表記のまま控え、書き出すときに知っている
+/// 欄のあとへそのまま戻す。値は秘密の値でありうるものとして扱う（ドロップ時にゼロ化し、`Debug` には
+/// 件数だけを出す）。
+#[derive(Clone, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct UnknownFields(Vec<UnknownField>);
+
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+struct UnknownField {
+    key: String,
+    /// 値の JSON の表記（入力のまま）。
+    raw: String,
+}
+
+impl UnknownFields {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// 控えた欄を、知っている欄のあとに書き出す。
+    pub(crate) fn serialize_into<M: SerializeMap>(
+        &self,
+        map: &mut M,
+    ) -> core::result::Result<(), M::Error> {
+        for f in &self.0 {
+            // 控えた表記を借用したまま書き出す（`RawValue` を作り直さず、コピーを残さない）
+            let raw: &RawValue = serde_json::from_str(&f.raw).map_err(M::Error::custom)?;
+            map.serialize_entry(&f.key, raw)?;
+        }
+        Ok(())
+    }
+}
+
+impl core::fmt::Debug for UnknownFields {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "UnknownFields({})", self.0.len())
+    }
+}
+
+/// 入力から借用したまま読んだ JSON のオブジェクト（欄の名前と値の表記を、入力の順に持つ）。
+///
+/// - 同じ名前の欄が 2 つ以上あれば、後の値を採り、位置は最初の欄のままにする（JS の `JSON.parse` と同じ）。
+///   重複は名前の索引で確かめ、欄の数に比例する時間で読む
+/// - オブジェクトでない JSON（構造体の欄を順に並べた配列の形）は読まない。`derive(Deserialize)` の
+///   構造体だったころは読めたが、serk のどの版も書かない形なので、意図して読まなくした
+/// - エスケープを含む欄の名前は、展開した名前（`Cow::Owned`）を、捨てるときにゼロ化する
+pub(crate) struct RawObject<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
+
+impl Drop for RawObject<'_> {
+    fn drop(&mut self) {
+        for (k, _) in &mut self.0 {
+            if let Cow::Owned(k) = k {
+                k.zeroize();
+            }
+        }
+    }
+}
+
+impl<'a> RawObject<'a> {
+    /// 知っている欄を取り出す（取り出した欄は、知らない欄に数えない）。
+    pub(crate) fn take(&mut self, key: &str) -> Option<&'a RawValue> {
+        let i = self.0.iter().position(|(k, _)| k == key)?;
+        let (k, v) = self.0.remove(i);
+        if let Cow::Owned(mut k) = k {
+            k.zeroize();
+        }
+        Some(v)
+    }
+
+    /// 値が `null` なら無いものとして取り出す（`Option<T>` の欄と同じ扱い）。
+    pub(crate) fn take_opt(&mut self, key: &str) -> Option<&'a RawValue> {
+        self.take(key).filter(|v| v.get() != "null")
+    }
+
+    /// 残った（知らない）欄を控える。
+    pub(crate) fn into_unknown(mut self) -> UnknownFields {
+        let mut out = UnknownFields(Vec::with_capacity(self.0.len()));
+        for (key, raw) in self.0.drain(..) {
+            out.0.push(UnknownField {
+                key: key.into_owned(),
+                raw: raw.get().to_owned(),
+            });
+        }
+        out
+    }
+}
+
+thread_local! {
+    /// 欄の名前の索引に使うハッシュ（`HashMap` の既定と同じく、プロセスごとに乱数で鍵を決める）。
+    static BUILD_HASHER: std::collections::hash_map::RandomState = std::collections::hash_map::RandomState::new();
+}
+
+impl<'de> Deserialize<'de> for RawObject<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        struct Key<'a>(Cow<'a, str>);
+        impl<'de> Deserialize<'de> for Key<'de> {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = Key<'de>;
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str("欄の名前")
+                    }
+                    fn visit_borrowed_str<E>(
+                        self,
+                        v: &'de str,
+                    ) -> core::result::Result<Key<'de>, E> {
+                        Ok(Key(Cow::Borrowed(v)))
+                    }
+                    fn visit_str<E>(self, v: &str) -> core::result::Result<Key<'de>, E> {
+                        Ok(Key(Cow::Owned(v.to_owned())))
+                    }
+                }
+                d.deserialize_str(V)
+            }
+        }
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawObject<'de>;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("JSON のオブジェクト")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> core::result::Result<RawObject<'de>, A::Error> {
+                let mut out = RawObject(Vec::new());
+                // 名前から位置への索引（名前は秘密でありうるので、`out` の名前を借りずに位置だけを持つ）
+                let mut index: std::collections::HashMap<u64, Vec<usize>> =
+                    std::collections::HashMap::new();
+                while let Some(Key(k)) = map.next_key::<Key<'de>>()? {
+                    let v = map.next_value::<&'de RawValue>()?;
+                    let h = {
+                        use std::hash::{BuildHasher as _, Hasher as _};
+                        let mut h = BUILD_HASHER.with(|b| b.build_hasher());
+                        h.write(k.as_bytes());
+                        h.finish()
+                    };
+                    let slot = index.entry(h).or_default();
+                    match slot.iter().copied().find(|&i| out.0[i].0 == k) {
+                        Some(i) => {
+                            out.0[i].1 = v;
+                            if let Cow::Owned(mut k) = k {
+                                k.zeroize();
+                            }
+                        }
+                        None => {
+                            slot.push(out.0.len());
+                            out.0.push((k, v));
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
 }
 
 #[cfg(test)]

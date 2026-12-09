@@ -29,6 +29,10 @@ function newField(): Field {
 /**
  * フォームの値の決まり（zod）。必須はタイトルと、作るときの Vault だけ。フィールドとセクション名は任意。
  * 秘密の値は検査のメッセージに入れない（メッセージは欄の名前だけを言う）。
+ *
+ * 検査は形を確かめるだけにし、検査を通した値（zod が知らない欄を捨てたもの）ではなく、フォームの値を
+ * そのまま使う（`raw`）。セクションとフィールドの、このクライアントが知らない欄（新しい版が足した欄）を
+ * 保存するときにそのまま戻すため（#143）。
  */
 const schema = z.object({
   vaultId: z.string().check(z.minLength(1, "Vault を選んでください")),
@@ -44,6 +48,9 @@ const schema = z.object({
   ),
 });
 type FormValues = z.infer<typeof schema>;
+
+/** アイテムの、このクライアントが知っている欄（ほかの欄は知らない欄として引き継ぐ。#143） */
+const KNOWN_ITEM_KEYS = new Set(["schema_version", "kind", "title", "notes", "tags", "sections"]);
 
 /** 必須の欄の名前（保存できなかったときに、どの欄かを並べて知らせる） */
 const REQUIRED_LABELS: Record<"title" | "vaultId", string> = { title: "タイトル", vaultId: "Vault" };
@@ -77,7 +84,7 @@ export function ItemEditor({
     setFocus,
     formState: { errors, isSubmitting, submitCount },
   } = useForm<FormValues>({
-    resolver: zodResolver(schema),
+    resolver: zodResolver(schema, undefined, { raw: true }),
     defaultValues: { ...structuredClone(initial), vaultId },
     shouldFocusError: true,
   });
@@ -111,7 +118,10 @@ export function ItemEditor({
   const missing = (Object.keys(REQUIRED_LABELS) as (keyof typeof REQUIRED_LABELS)[]).filter((k) => errors[k]);
 
   const submit = handleSubmit(async (values) => {
+    // 知らない欄（#143）は元のアイテムから引き継ぐ。知っている欄はフォームの値で上書きする
+    const unknown = Object.fromEntries(Object.entries(initial).filter(([k]) => !KNOWN_ITEM_KEYS.has(k)));
     const payload: ItemPayload = {
+      ...unknown,
       schema_version: initial.schema_version,
       kind: values.kind,
       title: values.title.trim(),
