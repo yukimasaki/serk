@@ -168,28 +168,36 @@ fn run_install() -> Result<(), String> {
         ));
     }
 
-    // 1. 実行ファイル
+    // 1. 実行ファイル。どれかが無ければ、何も変えずに止まる（ブリッジが無いままサービスを登録すると、
+    // WSL からつなげなくなり、user モードにも戻らないため。ADR 0011 の 2）
     let dir = svcdir::install_dir()?;
-    svcdir::create_install_dir(&dir)?;
     let src_dir = std::env::current_exe()
         .map_err(|e| format!("この実行ファイルの場所を取れません: {e}"))?
         .parent()
         .ok_or("この実行ファイルのフォルダを取れません")?
         .to_path_buf();
+    if src_dir == dir {
+        return Err(format!(
+            "{} の中からではなく、ビルドした exe のあるフォルダから流してください",
+            dir.display()
+        ));
+    }
+    let missing: Vec<&str> = INSTALL_FILES
+        .iter()
+        .copied()
+        .filter(|n| !src_dir.join(n).is_file())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} に {} がありません",
+            src_dir.display(),
+            missing.join("・")
+        ));
+    }
+    svcdir::create_install_dir(&dir)?;
     for name in INSTALL_FILES {
-        let src = src_dir.join(name);
-        if !src.exists() {
-            println!("{name} が {} に無いので、写しません", src_dir.display());
-            continue;
-        }
-        let dst = dir.join(name);
-        if src != dst {
-            std::fs::copy(&src, &dst).map_err(|e| format!("{name} を写せません: {e}"))?;
-        }
-        if !svcdir::verify_install(&dst, false)? {
-            return Err(format!("写した {} が見つかりません", dst.display()));
-        }
-        println!("{} を置きました", dst.display());
+        svcdir::install_file(&dir, name, &src_dir.join(name))?;
+        println!("{} を置きました", dir.join(name).display());
     }
 
     // 2. サービスの登録
@@ -221,22 +229,36 @@ fn run_install() -> Result<(), String> {
     };
     println!("サービス {SERVICE_NAME} を {SERVICE_ACCOUNT} で、自動起動として登録しました");
 
+    // 3〜4 で失敗したら、この実行で作ったサービスの登録を取り消す（データのフォルダは残す）
+    let finished = prepare_and_start(&svc);
+    if let Err(e) = &finished {
+        match stop_and_delete(&svc) {
+            Ok(()) => println!("失敗したので、サービス {SERVICE_NAME} の登録を取り消しました"),
+            Err(d) => println!(
+                "サービス {SERVICE_NAME} の登録を取り消せません（{d}）。service uninstall を流してください"
+            ),
+        }
+        return Err(e.clone());
+    }
+    finished
+}
+
+/// データのフォルダを用意してサービスを起動する（`install` の 3〜4）。
+fn prepare_and_start(svc: &ScHandle) -> Result<(), String> {
     // 3. データのフォルダ（サービスの SID は、登録したあとで引ける）
     let service_sid = lookup_account_sid(SERVICE_ACCOUNT)?.to_string_sid()?;
     let agent = svcdir::agent_dir()?;
     let root = agent.parent().ok_or("agent のフォルダの親がありません")?;
-    svcdir::create_protected_dir(root, &service_sid).map_err(|e| {
-        format!("{e}（中身は消していません。確かめてから service uninstall を流してください）")
-    })?;
-    svcdir::create_protected_dir(&agent, &service_sid).map_err(|e| {
-        format!("{e}（中身は消していません。確かめてから service uninstall を流してください）")
-    })?;
+    svcdir::create_protected_dir(root, &service_sid)
+        .map_err(|e| format!("{e}（中身は消していません）"))?;
+    svcdir::create_protected_dir(&agent, &service_sid)
+        .map_err(|e| format!("{e}（中身は消していません）"))?;
     println!("{} を用意しました", agent.display());
 
     // 4. 起動
     // SAFETY: svc は SERVICE_ALL_ACCESS で開いたサービス
     unsafe { StartServiceW(svc.0, None) }.map_err(|e| win_err("StartServiceW", &e))?;
-    let st = wait_state(&svc, SERVICE_RUNNING, Duration::from_secs(60))?;
+    let st = wait_state(svc, SERVICE_RUNNING, Duration::from_secs(60))?;
     if st.dwCurrentState != SERVICE_RUNNING {
         return Err(format!(
             "サービスが起動しません（終了コード {}。理由はイベントログのアプリケーション、ソース {SERVICE_NAME}）",

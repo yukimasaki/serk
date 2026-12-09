@@ -10,7 +10,7 @@
 //! 1. パイプを個別のアクセス権（`FILE_GENERIC_READ | FILE_WRITE_DATA`）で開き、所有者がサービスの SID
 //! 2. `ping` が `mode: service`・`enrolled: true`
 //! 3. 署名で解錠できる（Windows Hello 1 回目）
-//! 4. 同じ署名の送り直しは断られる（`denied`）
+//! 4. ロックしてから、使った署名を送り直すと断られる（`denied`）
 //! 5. 承認の要求のあとに `lock` すると、その署名は断られる（`locked`。Windows Hello 2 回目）
 //! 6. もう一度解錠し（3 回目）、高機密の Vault（[`SELFTEST_VAULT`]）に鍵を預け（4 回目）、その鍵で作った
 //!    エンベロープを復号して元の平文に戻る（5 回目）。高機密の Vault にするには、`enroll --policy` で
@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use serk_core::{Aad, SymmetricKey};
 use windows::Security::Credentials::KeyCredential;
 use windows::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::hello;
 use super::pipe::{is_named_pipe_client, owner_is_service};
@@ -67,12 +68,13 @@ fn check(c: &mut Client, label: &str, ok: bool, detail: impl std::fmt::Display) 
 
 impl Client {
     fn call(&mut self, req: &Value) -> Result<Value, String> {
-        let mut line = req.to_string();
+        // 要求と応答の行には鍵や平文が載るので、使い終えたらゼロ化する
+        let mut line = Zeroizing::new(req.to_string());
         line.push('\n');
         self.writer
             .write_all(line.as_bytes())
             .map_err(|e| format!("送れません: {e}"))?;
-        let mut out = String::new();
+        let mut out = Zeroizing::new(String::new());
         self.reader
             .read_line(&mut out)
             .map_err(|e| format!("受け取れません: {e}"))?;
@@ -115,12 +117,22 @@ impl Client {
         if resp["error"]["code"] != "approval_required" {
             return Ok((resp, false));
         }
-        let resend = self.sign(req, &resp)?;
-        Ok((self.call(&resend)?, true))
+        let mut resend = self.sign(req, &resp)?;
+        let r = self.call(&resend);
+        scrub(&mut resend);
+        Ok((r?, true))
     }
 }
 
-const KEYS_TO_DELETE: &[&str] = &[APPROVAL_KEY_NAME, "serk-approval-selfcheck-v1"];
+/// 要求の中の Vault 鍵（`material`）をゼロ化する（`serde_json::Value` は破棄時にゼロ化しないため）。
+fn scrub(req: &mut Value) {
+    if let Some(Value::String(s)) = req.get_mut("material") {
+        s.zeroize();
+    }
+}
+
+/// 承認ヘルパーの `--self-check` の鍵。
+const SELF_CHECK_KEY_NAME: &str = "serk-approval-selfcheck-v1";
 
 pub fn main(args: &[String]) -> ExitCode {
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -186,10 +198,21 @@ fn status_only() -> Result<usize, String> {
     Ok(0)
 }
 
+/// 後片付け：`--self-check` の鍵を消す。承認の鍵（`serk-approval-v1`）は、サービスが登録されていない
+/// （`service uninstall` のあと）ときだけ消す。登録したままの鍵を消すと、次の解錠ができなくなり、
+/// 登録し直し（#44）も無いため。
 fn delete_keys() -> Result<usize, String> {
     use windows::Security::Credentials::KeyCredentialManager;
-    for name in KEYS_TO_DELETE {
-        match KeyCredentialManager::DeleteAsync(&windows::core::HSTRING::from(*name))
+    let mut names = vec![SELF_CHECK_KEY_NAME];
+    if lookup_account_sid(SERVICE_ACCOUNT).is_ok() {
+        println!(
+            "サービスが登録されているので、承認の鍵 {APPROVAL_KEY_NAME} は消しません（先に service uninstall）"
+        );
+    } else {
+        names.push(APPROVAL_KEY_NAME);
+    }
+    for name in names {
+        match KeyCredentialManager::DeleteAsync(&windows::core::HSTRING::from(name))
             .and_then(|op| op.join())
         {
             Ok(()) => println!("Windows Hello の鍵 {name} を消しました"),
@@ -203,13 +226,19 @@ fn run() -> Result<usize, String> {
     // 1. パイプ（所有者がサービスの SID でなければ、connect が何も送らずに止まる）
     let mut c = connect()?;
     check(&mut c, "1 パイプの所有者がサービスの SID", true, "");
+    let r = steps(&mut c);
+    // 途中で失敗しても（Windows Hello を取り消したなど）、解錠したままにしない
+    let _ = c.call(&json!({"v": 2, "cmd": "lock"}));
+    r.map(|()| c.failed)
+}
 
+fn steps(c: &mut Client) -> Result<(), String> {
     // 2. ping
     let v = c.call(&json!({"v": 2, "cmd": "ping"}))?;
     let ok = v["result"]["mode"] == "service" && v["result"]["enrolled"] == true;
-    check(&mut c, "2 ping が mode: service・enrolled: true", ok, &v);
+    check(c, "2 ping が mode: service・enrolled: true", ok, &v);
     if !ok {
-        return Ok(c.failed);
+        return Ok(());
     }
 
     // 3〜4. 解錠と、同じ署名の送り直し
@@ -217,7 +246,7 @@ fn run() -> Result<usize, String> {
     let unlock = json!({"v": 2, "cmd": "unlock"});
     let first = c.call(&unlock)?;
     check(
-        &mut c,
+        c,
         "3a 解錠に承認の要求が返る",
         first["error"]["code"] == "approval_required",
         &first,
@@ -225,15 +254,17 @@ fn run() -> Result<usize, String> {
     let signed = c.sign(&unlock, &first)?;
     let v = c.call(&signed)?;
     check(
-        &mut c,
+        c,
         "3b 署名で解錠できる",
         v["result"]["unlocked"] == true,
         &v,
     );
+    // 解錠中の unlock は署名を確かめずに already_unlocked を返すので、ロックしてから送り直す
+    c.call(&json!({"v": 2, "cmd": "lock"}))?;
     let v = c.call(&signed)?;
     check(
-        &mut c,
-        "4 同じ署名の送り直しは断られる",
+        c,
+        "4 使った署名の送り直しは断られる",
         v["error"]["code"] == "denied",
         &v,
     );
@@ -245,7 +276,7 @@ fn run() -> Result<usize, String> {
     c.call(&json!({"v": 2, "cmd": "lock"}))?;
     let v = c.call(&signed)?;
     check(
-        &mut c,
+        c,
         "5 承認の要求のあとに lock すると、その署名は断られる",
         v["error"]["code"] == "locked",
         &v,
@@ -254,27 +285,24 @@ fn run() -> Result<usize, String> {
     // 6. 解錠し直し、高機密の Vault に鍵を預けて復号する
     let (v, _) = c.approved(&unlock)?;
     check(
-        &mut c,
+        c,
         "6a もう一度解錠できる",
         v["result"]["unlocked"] == true,
         &v,
     );
-    let mut raw = [0u8; 32];
-    getrandom::getrandom(&mut raw).map_err(|_| "乱数を取れません".to_string())?;
-    let vault_key = SymmetricKey::from_bytes(raw);
-    let store = json!({
+    let mut raw = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *raw).map_err(|_| "乱数を取れません".to_string())?;
+    let vault_key = SymmetricKey::from_bytes(*raw);
+    let mut store = json!({
         "v": 2, "cmd": "store_key", "key_id": KEY_ID, "vault_id": SELFTEST_VAULT,
-        "material": B64.encode(raw), "persist": false,
+        "material": B64.encode(*raw), "persist": false,
     });
-    let (v, prompted) = c.approved(&store)?;
+    let stored = c.approved(&store);
+    scrub(&mut store);
+    let (v, prompted) = stored?;
+    check(c, "6b 鍵を預けられる", v["result"]["stored"] == true, &v);
     check(
-        &mut c,
-        "6b 鍵を預けられる",
-        v["result"]["stored"] == true,
-        &v,
-    );
-    check(
-        &mut c,
+        c,
         "6c 高機密の Vault なので承認が要った（要らなければ enroll --policy を確かめる）",
         prompted && v["result"]["via"] == "prompt",
         &v,
@@ -290,23 +318,23 @@ fn run() -> Result<usize, String> {
         "v": 2, "cmd": "decrypt", "key_id": KEY_ID, "item_id": ITEM_ID,
         "revision": 1, "envelope": env.to_string(),
     });
-    let (v, _) = c.approved(&decrypt)?;
+    let (v, prompted) = c.approved(&decrypt)?;
     check(
-        &mut c,
-        "6d 預けた鍵で復号して、元の平文に戻る",
-        v["result"]["plaintext"] == B64.encode(plaintext),
+        c,
+        "6d 高機密の Vault の復号に承認が要り、預けた鍵で元の平文に戻る",
+        prompted && v["result"]["plaintext"] == B64.encode(plaintext),
         &v,
     );
 
     // 7. 片付け
-    let (v, _) = c.approved(&json!({"v": 2, "cmd": "forget_keys", "key_ids": [KEY_ID]}))?;
+    let (v, prompted) = c.approved(&json!({"v": 2, "cmd": "forget_keys", "key_ids": [KEY_ID]}))?;
     check(
-        &mut c,
-        "7a 預けた鍵を消せる",
-        v["result"]["forgotten"] == 1,
+        c,
+        "7a 高機密の Vault の鍵を消すのに承認が要り、消せる",
+        prompted && v["result"]["forgotten"] == 1 && v["result"]["via"] == "prompt",
         &v,
     );
     let v = c.call(&json!({"v": 2, "cmd": "lock"}))?;
-    check(&mut c, "7b ロックできる", v["result"]["locked"] == true, &v);
-    Ok(c.failed)
+    check(c, "7b ロックできる", v["result"]["locked"] == true, &v);
+    Ok(())
 }

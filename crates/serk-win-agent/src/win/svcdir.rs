@@ -21,6 +21,10 @@ use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+};
 use windows::core::HSTRING;
 
 use super::sys::{SecurityDescriptor, sid_to_string, win_err};
@@ -34,8 +38,22 @@ const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 
 /// `%ProgramData%\serk\agent`。
 pub fn agent_dir() -> Result<PathBuf, String> {
-    let base = std::env::var_os("ProgramData").ok_or("環境変数 ProgramData がありません")?;
-    Ok(PathBuf::from(base).join(ROOT_DIR).join(AGENT_DIR))
+    Ok(known_folder(&FOLDERID_ProgramData)?
+        .join(ROOT_DIR)
+        .join(AGENT_DIR))
+}
+
+/// Windows が管理するフォルダの場所（`SHGetKnownFolderPath`）。環境変数は使わない（昇格したプロセスでも、
+/// 環境変数は呼び出し元が書き換えられるため）。
+fn known_folder(id: &windows::core::GUID) -> Result<PathBuf, String> {
+    // SAFETY: 返された文字列は CoTaskMemFree で解放する
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)
+            .map_err(|e| win_err("SHGetKnownFolderPath", &e))?;
+        let s = p.to_string();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s.map(PathBuf::from).map_err(|e| e.to_string())
+    }
 }
 
 /// リンクをたどらずに開く（フォルダも開けるよう `FILE_FLAG_BACKUP_SEMANTICS` を付ける）。
@@ -178,8 +196,35 @@ fn create_dir_with(path: &Path, sddl: &str) -> Result<(), String> {
 
 /// `%ProgramFiles%\serk`。
 pub fn install_dir() -> Result<PathBuf, String> {
-    let base = std::env::var_os("ProgramFiles").ok_or("環境変数 ProgramFiles がありません")?;
-    Ok(PathBuf::from(base).join(INSTALL_DIR))
+    Ok(known_folder(&FOLDERID_ProgramFiles)?.join(INSTALL_DIR))
+}
+
+/// 実行ファイルを、確かめたフォルダに置く（`service install`）。
+///
+/// 置き先に既にあるもの（リンクかもしれない）には書かない。同じフォルダに新しい一時ファイルを
+/// `create_new` で作って中身を書き、[`check_install`] の規則で確かめてから、名前を置き換える
+/// （置き換え先がリンクなら、リンクそのものを置き換える）。
+pub fn install_file(dir: &Path, name: &str, src: &Path) -> Result<(), String> {
+    let data = std::fs::read(src).map_err(|e| format!("{} を読めません: {e}", src.display()))?;
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut f = open_no_follow(
+            &tmp,
+            OpenOptions::new().read(true).write(true).create_new(true),
+        )
+        .map_err(|e| e.to_string())?;
+        f.write_all(&data).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        if !verify_install(&tmp, false)? {
+            return Err("一時ファイルが見つかりません".to_string());
+        }
+        fs::rename(&tmp, dir.join(name)).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("{name} を置けません: {e}"))
 }
 
 /// 実行ファイルを置くフォルダかファイルを、[`check_install`] の規則で確かめる。無ければ `Ok(false)`。
