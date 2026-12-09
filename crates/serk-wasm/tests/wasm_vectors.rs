@@ -105,9 +105,11 @@ fn first_stage_builds_keyrings_without_password_like_native() {
     // WASM でラップした Vault Key を、ネイティブの v2 の Master Key で取り出せる。v1 の鍵では開けない。
     let mut kr = keyring_v2(&stage, &m.salt).unwrap();
     let wrapped: Envelope = kr.create_vault_key("vault").unwrap().parse().unwrap();
-    assert!(serk_core::unwrap_vault_key(&master_key(v.master_key_hex), "vault", &wrapped).is_ok());
     assert!(
-        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", &wrapped).is_err()
+        serk_core::unwrap_vault_key(&master_key(v.master_key_hex), "vault", 1, &wrapped).is_ok()
+    );
+    assert!(
+        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", 1, &wrapped).is_err()
     );
     // 第 1 段から作った鍵束は Auth Key を持たない（第 1 段から一度だけ取り出す）。
     assert!(kr.take_auth_key().is_err());
@@ -116,10 +118,10 @@ fn first_stage_builds_keyrings_without_password_like_native() {
     let mut kr1 = stage.keyring_v1().unwrap();
     let wrapped1: Envelope = kr1.create_vault_key("vault").unwrap().parse().unwrap();
     assert!(
-        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", &wrapped1).is_ok()
+        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", 1, &wrapped1).is_ok()
     );
     let mut again = keyring_v2(&stage, &m.salt).unwrap();
-    assert!(again.unlock_vault("vault", &wrapped.to_string()).is_ok());
+    assert!(again.unlock_vault("vault", 1, &wrapped.to_string()).is_ok());
 
     // 第 2 段のソルトが 16 バイトでなければ断る。
     assert!(keyring_v2(&stage, &m.salt[..15]).is_err());

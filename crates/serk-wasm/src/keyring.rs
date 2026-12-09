@@ -90,6 +90,7 @@ impl Keyring {
             master: Some(master_key),
             auth: None,
             vaults: BTreeMap::new(),
+            rotations: BTreeMap::new(),
         }
     }
 }
