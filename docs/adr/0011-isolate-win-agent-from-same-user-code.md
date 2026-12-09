@@ -104,7 +104,7 @@ Virtualization-based Security の enclave に Vault 鍵と復号を閉じ込め�
 - 管理者権限の無い端末のために、今の利用者のユーザーで動くエージェントを user モードとして残す（7）
 - 解錠は、新しいノンスへの Windows Hello の署名をサービスが確かめる形に変え、既存の利用者は `serk agent migrate` で移す（5、7）
 - 承認ダイアログの文面の偽装は、SECURITY.md の「守らないもの」に書く（6）
-- 配布の形（MSI か winget か、コード署名）は別の Issue で決める
+- 配布の形は、WiX v6 の MSI を正本にし、1 回の昇格で MSI と `serk-agent enroll --setup` を続けて流す `serk-setup.exe`（MSI を埋め込む）を入口にする（[#47](https://github.com/yukimasaki/serk/issues/47)、#44）。コード署名は、公開して最初のリリースを出したあとに申し込む（#51）。winget は、署名つきの最初のリリースのあとにする
 
 ### 1. 構成
 
@@ -116,7 +116,7 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 
 - **`serk-agent` サービス**：今の `engine`・`policy`・`sealed`・`service` を動かす。データは `%ProgramData%\serk\agent\<利用者の SID>\`
 - **データのフォルダの作り方と確かめ方**：`%ProgramData%` には標準ユーザーもフォルダを作れるので、同じユーザーのコードが `%ProgramData%\serk\` を先に作っておけば、所有者として DACL を書き換えられる。そこで次のようにする
-  - インストーラー（昇格）が `%ProgramData%\serk\` と `agent\` を作るとき、所有者を `BA` にし、継承を切った明示の DACL（サービスの SID・`SY`・`BA` だけ）を付ける。利用者の SID ごとのフォルダはサービスが作り、所有者をサービスの SID にする
+  - インストーラー（昇格）が `%ProgramData%\serk\` と `agent\` を作るとき、所有者を `BA` か `SY`（作るプロセスのトークンの既定の所有者。MSI のカスタムアクションは SYSTEM で動く）にし、継承を切った明示の DACL（サービスの SID・`SY`・`BA` だけ）を付ける。利用者の SID ごとのフォルダはサービスが作り、所有者をサービスの SID にする
   - 既にあるパスを使うとき（インストーラーとサービスの起動のたび）は、`%ProgramData%\serk\` から利用者ごとのフォルダまでの各段について、所有者がサービスの SID・`SY`・`BA`・`TrustedInstaller` のどれかであること、DACL がそれ以外に書き込み・`WRITE_DAC`・`WRITE_OWNER`・削除を与えていないこと、リパースポイント（ジャンクション・シンボリックリンク）でないことを確かめる。どれかが違えば、インストーラーは止まり、サービスは起動しない（中身は消さず、管理者に知らせる）
   - フォルダの中のファイルは `FILE_FLAG_OPEN_REPARSE_POINT` で開き、リパースポイントなら使わない
 - **パイプ**：名前は 1 つ（`\\.\pipe\serk-agent`）にし、接続ごとに `GetNamedPipeClientProcessId` と `ImpersonateNamedPipeClient` で相手のユーザーの SID を取り、SID ごとに状態を分ける（1 台を複数の Windows ユーザーで使う場合のため）。DACL は、サービスの SID に `GA`、`SY` に `GA`、`AU`（認証済みのユーザー）に `FILE_CREATE_PIPE_INSTANCE` を除いた読み書き（`ssh-agent` と同じ `0x12019b`）。`PIPE_REJECT_REMOTE_CLIENTS` と `FILE_FLAG_FIRST_PIPE_INSTANCE` は今のまま
@@ -262,3 +262,14 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 | Vault 鍵はエージェントの外に出さない | 変えていない。user モードのエージェントから鍵を取り出す API は作らない。CLI は鍵をサーバの暗号文から作り直す。Secret Key は、今までの解錠と同じく端末鍵の `decrypt` で戻す |
 | user モードの `keys.json`・`unlock-key.dpapi`・`policy.mac` を消す | 消すのは、移したアカウントの鍵（`forget_keys`）だけにした。user モードのエージェントは Windows ユーザーごとで、ほかの serk のアカウントの鍵とアンロック鍵を持っていることがあるため。フォルダごとの片付けは、段取り 6 のアンインストールの片付けで扱う |
 
+### 2026-12-09：インストーラーの形と流れを決める（#44）
+
+インストーラー（段取り 6）を作るときに、「決定」の配布の形と、1 のフォルダの所有者の文を改め、本文に書いていない次のことを決めた。
+
+- **配布の形**：#47 で、WiX v6 の MSI を正本にすると決めた。MSI の必須の段に `enroll` は置けない（winget は MSI を silent で流す）ので、1 回の昇格で `msiexec` と `serk-agent enroll --setup` を続けて流し、置いたブリッジでサービスにつないで確かめる `serk-setup.exe`（MSI を埋め込む）を入口にする。MSI だけを入れた利用者は、あとで昇格した `enroll` を流す
+- **フォルダの DACL は MSI の `LockPermissions`・`MsiLockPermissionsEx` で付けない**：どちらも既にあるフォルダにも DACL を当てるので、同じユーザーのコードが先に作ったフォルダを「直して使う」ことになり、1 の「止まる」と食い違う。代わりに、MSI の SYSTEM のカスタムアクションで 2 つの確かめを流す。ファイルを置く前に `installer prepare` が `%ProgramFiles%\serk` と `%ProgramData%\serk\agent` を作るか確かめ（知らないファイルがある、所有者・DACL・リパースポイントが規則に合わない、MSI の置き場所が `%ProgramFiles%\serk` でない、のどれかなら止まる）、置いたあとサービスを登録して起動する前に `installer verify` が置き場所とファイルの DACL を確かめる（段取り 6 の「置いたあとの DACL の確かめ」）。止まれば MSI は巻き戻す
+- **サービスの SID を名前から計算する**：`installer prepare` はサービスを登録する前に流れるので、`LookupAccountName` で仮想アカウントの SID を引けない。仮想アカウントの SID は名前から決まる（`S-1-5-80-` ＋ 大文字にした名前の UTF-16LE の SHA-1）ので、計算で出す。登録されていれば（アップグレード）、引いた SID と同じかも確かめる
+- **サービスが登録されているかは SCM（`OpenServiceW`）で確かめる**：仮想アカウントの名前は、サービスを消したあとも引けることがある（#44 の実機の片付けで、`sc query` が 1060 を返し、レジストリのキーも無いのに引けた）。名前を引けるかで決めると、消したサービスを登録されているものとして扱う
+- **アップグレードは、新しい版を入れてから古い版を外す**（MSI の `afterInstallExecute`）：古い版を先に外すと、そのあいだサービスの登録が無くなり、CLI が「サービスが無い」と見て user モードに切り替える（7）ため。新しい版を入れるあいだは、サービスは止まっているがパイプが無いだけなので、CLI は断るだけで user モードに落ちない
+- **#45 の記録の最後の行を改める**：アンインストールは、user モードのデータ（`%LOCALAPPDATA%\serk`）に触らない。MSI は SYSTEM で動き、利用者ごとのフォルダに届かない。フォルダには同じ Windows ユーザーで使うすべての serk のアカウントの鍵があり、移していないアカウントの鍵も消すことになる。消すときは、README の手順で利用者が消す（アカウントごとに `serk agent migrate` してから）
+- **1 のフォルダの所有者**：MSI のカスタムアクションは SYSTEM で動くので、`installer prepare` が作るフォルダの所有者は `BA` か `SY` になる。確かめの規則（所有者はサービスの SID・`SY`・`BA`・`TrustedInstaller` のどれか）には合うので、守りは変わらない
