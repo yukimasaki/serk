@@ -13,7 +13,8 @@ use crate::protocol::ErrorCode;
 use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_slice};
 use crate::service::{Approval, Platform, PlatformError};
 use crate::svcdata::{
-    SEALED_FILE, UNLOCK_KEY_FILE, decode_service_unlock_key, encode_service_unlock_key,
+    POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE, decode_service_unlock_key,
+    encode_policy_version, encode_service_unlock_key,
 };
 
 fn internal(m: impl Into<String>) -> PlatformError {
@@ -102,5 +103,11 @@ impl Platform for ServicePlatform {
 
     fn save_policy_mac(&self, _file: &[u8]) -> Result<(), PlatformError> {
         Err(internal("サービスモードではポリシーの MAC を書きません"))
+    }
+
+    /// 版番号を先に書き、そのあとに本文を書く（間で止まっても、版番号は戻らない）。
+    fn save_policy(&self, version: u64, body: &[u8]) -> Result<(), PlatformError> {
+        self.write(POLICY_VERSION_FILE, &encode_policy_version(version))?;
+        self.write(POLICY_FILE, body)
     }
 }

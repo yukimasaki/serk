@@ -47,7 +47,9 @@ use crate::pipe::{SERVICE_ACCOUNT, SERVICE_NAME, SERVICE_PIPE_NAME, service_pipe
 use crate::policy::PolicyConfig;
 use crate::protocol::{MAX_LINE_BYTES, SERVICE_PROTOCOL_VERSION, too_long_response};
 use crate::service::{ConnectionInfo, Service};
-use crate::svcdata::{ENROLLMENT_FILE, POLICY_FILE, parse_enrollment};
+use crate::svcdata::{
+    ENROLLMENT_FILE, POLICY_FILE, POLICY_VERSION_FILE, parse_enrollment, parse_policy_version,
+};
 use crate::users::{Opener, UserTable};
 
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
@@ -251,8 +253,12 @@ fn opener(agent: PathBuf, service_sid: String) -> Opener<ServicePlatform> {
             }
             None => PolicyConfig::default(),
         };
+        // 版番号を読めなければ使わない（0 とみなすと、版番号が戻る）
+        let version = parse_policy_version(
+            svcdir::read_file(&dir, POLICY_VERSION_FILE, &service_sid)?.as_deref(),
+        )?;
         Service::new(policy, None, ServicePlatform::new(dir, service_sid.clone()))
-            .into_signed(key, sid.to_string())
+            .into_signed(key, sid.to_string(), version)
             .map(Some)
     })
 }

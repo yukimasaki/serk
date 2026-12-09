@@ -44,6 +44,7 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | `encrypt` | `key_id`、`item_id`、`record_kind`?、`revision`（必須。`decrypt` と同じ）、`plaintext`（base64、平文で 1,179,591 バイトまで）、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
 | `forget_keys` | `key_ids`（`key_id` の配列、1〜1024 件）か `key_prefix`（`:` で終わる 2 文字以上）のどちらか一方、共通の引数 | 解錠中に高機密 Vault の鍵を含むときだけ出る。時間付きの書き込みの許可があっても毎回出る（許可の範囲に鍵の削除は含まない）。ロック中は出ない |
 | `shutdown` | なし | 出ない |
+| `set_policy` | `policy`（`policy.json` の本文の文字列）、`policy_version`? | サービスモードだけ（user モードは `unsupported`） |
 
 共通の引数は `declared_caller`?（`pid`?、`command`?）、`intent`?、`grant_secs`?。
 
@@ -148,7 +149,8 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - 要求には `"v":2` を入れる。v1 の要求は `unsupported_version`。v1（user モード）の要求に `approval` があれば `bad_request`
 - 承認の鍵を登録していない利用者には、`ping`（`"enrolled":false`）以外のすべてに `not_enrolled` を返す
 - `ping` の結果に `mode`（`service`／`user`）が入る。`status` の `unlock_method` は `signed`
-- `approve_policy` は `unsupported`。ポリシーは利用者が書けないフォルダから読み、MAC を使わずに信頼する
+- `approve_policy` は `unsupported`。ポリシーは利用者が書けないフォルダから読み、MAC を使わずに信頼する。
+  ポリシーを変えるのは `set_policy`（下の「ポリシーの変更」）。`status` の `policy_version` に今の版番号が出る
 - `shutdown` はサービスを止めず、その利用者をロックするだけ（`"shutting_down":false`）
 
 ### 登録と自己テスト（開発用）
@@ -191,8 +193,37 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - 署名（`approval`）が付いた要求は、承認なしで通る判定になっても、署名と対象を確かめてから実行する
 - ロック中の `forget_keys` は、user モードと同じく署名なしで封印した鍵を消す（ADR 0011 の 6）
 - ノンスは 1 回だけ使える（確かめに失敗しても消す）。期限は 120 秒。保留は利用者ごとに 16 件まで
-- 高機密の Vault には、`grant_secs` を付けても `once` だけを提示する（Vault ごとに時間付きの許可を許す
-  `allow_timed_grant` は #43）
+- 高機密の Vault には、既定では `grant_secs` を付けても `once` だけを提示する。ポリシーでその Vault に
+  `allow_timed_grant: true` を書いたときだけ、`grant:<秒>` も提示する（秒数は `max_grant_secs` と解錠の期限で切り詰める）。
+  `default_vault` に書けば、一覧に無い高機密の Vault にも当たる
+
+### ポリシーの変更（`set_policy`）
+
+ポリシーは `%ProgramData%\serk\agent\<利用者の SID>\policy.json` にあり、利用者は直接書けない。変えるときは
+`set_policy` に本文（`policy.json` の中身を 1 つの文字列にしたもの、64 KiB まで）を送り、承認の往復を通す（ADR 0011 の 4）。
+
+```text
+→ {"v":2,"id":1,"cmd":"set_policy","policy":"{\"vaults\":{…}}"}
+← approval_required（subject は kind が policy、policy_sha256 が本文の SHA-256、policy_version が新しい版番号）
+→ {"v":2,"id":2,"cmd":"set_policy","policy":"<同じ本文>","approval":{…}}
+← {"v":2,"id":2,"ok":true,"result":{"applied":true,"policy_version":1}}
+```
+
+- 版番号は `policy.version`（10 進の数字と改行）にあり、無ければ 0。`policy_version` を省略すると今の版 + 1 を使う。
+  付けるときは今の版より大きい値（2^53 - 1 まで）にする。今の版以下なら、承認の要求を作らずに `bad_request`
+- 送り直された本文の SHA-256 か版番号が、署名した承認の要求と違えば `bad_request`。署名と版番号を確かめたあと、
+  `policy.version`、`policy.json` の順に書いてから、メモリのポリシーを差し替える。書けなければポリシーは差し替えず、
+  版番号だけを進めたものとして扱う（`policy.version` だけを書けたときに、それより小さい版を受け付けないため）。
+  ほかの `set_policy` が先に適用されたら、前の版で作った承認の要求は通らない
+- 解錠中でもロック中でも使える（解錠は要らない）。承認の要求のあとに `lock` されたら `locked`
+- 適用すると、前のポリシーで作った時間付きの許可と、解錠以外の保留中の承認の要求を捨てる。あわせて解錠の世代を進めるので、
+  前のポリシーで判定した承認の要求への署名や、判定してから実行するまでの復号・暗号化・鍵の保存・削除は `locked` になる
+  （やり直すと新しいポリシーで判定する）。解錠の承認の要求は世代を持たないので、ポリシーを変えても通る。解錠の期限は、いまから新しい
+  `unlock_timeout_secs` までに縮める（延ばさない）
+- 承認の画面には、`approve_policy` と同じ規則の要約に、版番号（今の版 → 新しい版）と、時間付きの許可を許した高機密の
+  Vault（`require_prompt_every_time` と `allow_timed_grant` の両方が真）を全件足す。20 件を超えると全件を出せないので
+  `bad_request`。承認の要求が 32 KiB（承認ヘルパーの上限）を超えても `bad_request`
+- user モードの `set_policy` は `unsupported`。user モードは `allow_timed_grant` を見ない
 
 ### 承認ヘルパー（`serk-approver.exe`）
 
@@ -257,6 +288,8 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
   "vaults": { "prod": { "require_prompt_every_time": true, "display_name": "本番" } }
 }
 ```
+
+Vault ごとの `allow_timed_grant`（既定は `false`）は、サービスモードだけが見る（上の「サービスモード」）。
 
 - 起動時に 1 回だけ読む。IPC からは変えられない。解釈できなければ起動しない
 - **ポリシーは、アンロック鍵で作った MAC（`policy.mac`）が合うときだけ使う。** MAC が無い・合わない（WSL 側から書き換えた、消した）ときは安全側で動く：全 Vault を都度承認、時間付き許可なし、解錠の有効時間は 15 分まで。`status` と `unlock` の `policy_trusted` で分かる

@@ -7,7 +7,8 @@
 //!       enrollment.json              SID と、承認の鍵の公開鍵（SubjectPublicKeyInfo の DER を base64）
 //!       unlock-key.dpapi             マジック SERKLUK2 ＋ DPAPI の出力（サービスのアカウント、エントロピーなし）
 //!       keys.json                    user モードと同じ形式（アンロック鍵で封印した鍵）
-//!       policy.json                  user モードと同じ形式。#43 まではだれも書かない
+//!       policy.json                  user モードと同じ形式。`set_policy` で署名を確かめてから書く
+//!       policy.version               policy.json の版番号（10 進の数字と改行）。無ければ 0
 //! ```
 //!
 //! `%ProgramData%` には標準ユーザーもフォルダを作れるので、同じユーザーのコードが先に作ったフォルダを
@@ -28,6 +29,11 @@ pub const ENROLLMENT_FILE: &str = "enrollment.json";
 pub const UNLOCK_KEY_FILE: &str = "unlock-key.dpapi";
 pub const SEALED_FILE: &str = "keys.json";
 pub const POLICY_FILE: &str = "policy.json";
+/// `policy.json` の版番号（ADR 0011 の 4）。`set_policy` は今の版より大きい版番号だけを受け付ける。
+///
+/// `set_policy` は、この版番号を先に書いてから `policy.json` を書く。間で止まっても、版番号が本文より
+/// 先に進むだけで、版番号は戻らない。
+pub const POLICY_VERSION_FILE: &str = "policy.version";
 
 /// サービスモードのアンロック鍵のファイルの先頭。user モードの `SERKLUK1` と取り違えない。
 pub const SERVICE_UNLOCK_KEY_MAGIC: &[u8; 8] = b"SERKLUK2";
@@ -255,6 +261,27 @@ pub fn parse_enrollment(bytes: &[u8], expected_sid: &str) -> Result<ApprovalKey,
         .decode(&e.public_key_spki)
         .map_err(|_| format!("{ENROLLMENT_FILE} の公開鍵が base64 ではありません"))?;
     ApprovalKey::from_spki_der(&der)
+}
+
+/// `policy.version` の中身を作る。
+pub fn encode_policy_version(version: u64) -> Vec<u8> {
+    format!("{version}\n").into_bytes()
+}
+
+/// `policy.version` を読む。無ければ（`None`）0。10 進の数字（末尾の改行は 1 つまで）でなければ断る
+/// （読めない版番号を 0 とみなすと、版番号が戻るため）。
+pub fn parse_policy_version(file: Option<&[u8]>) -> Result<u64, String> {
+    let Some(bytes) = file else {
+        return Ok(0);
+    };
+    let digits = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    if digits.is_empty() || digits.len() > 20 || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(format!("{POLICY_VERSION_FILE} の形が違います"));
+    }
+    std::str::from_utf8(digits)
+        .ok()
+        .and_then(|d| d.parse().ok())
+        .ok_or_else(|| format!("{POLICY_VERSION_FILE} の形が違います"))
 }
 
 /// サービスモードのアンロック鍵のファイルを作る（先頭にマジックを付ける）。
@@ -492,6 +519,27 @@ mod tests {
         let weak = Enrollment::new(USER, &weak_key().spki_der(), 0).to_json();
         assert!(parse_enrollment(&weak, USER).is_err());
         assert!(parse_enrollment(b"{", USER).is_err());
+    }
+
+    #[test]
+    fn policy_version_file_round_trips_and_refuses_anything_else() {
+        assert_eq!(parse_policy_version(None), Ok(0));
+        for v in [0, 1, 42, u64::MAX] {
+            assert_eq!(parse_policy_version(Some(&encode_policy_version(v))), Ok(v));
+        }
+        assert_eq!(parse_policy_version(Some(b"7")), Ok(7));
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"-1\n",
+            b" 1\n",
+            b"1\n\n",
+            b"1.0\n",
+            b"18446744073709551616\n",
+            b"\xef\xbc\x91\n",
+        ] {
+            assert!(parse_policy_version(Some(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

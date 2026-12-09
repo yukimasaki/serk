@@ -57,6 +57,11 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// バイト列の SHA-256（16 進）。ポリシーの本文に使う（`sha256sum` と同じ値になる）。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
 /// 承認の要求に入れる、秘密の値や大きな値の SHA-256（16 進）。
 ///
 /// `label` で値の種類を分ける（同じバイト列でも、平文とエンベロープで別の値になる）。
@@ -92,6 +97,8 @@ pub enum ApprovalKind {
     Access,
     /// 預けた鍵の削除（`forget_keys`）。
     Forget,
+    /// ポリシーの変更（`set_policy`）。
+    Policy,
 }
 
 /// 消す鍵の指定（`forget_keys`）。
@@ -127,6 +134,13 @@ pub struct Subject {
     pub declared_caller: Option<DeclaredCaller>,
     pub intent: Option<String>,
     pub grant_secs: Option<u64>,
+    /// `set_policy` の本文の SHA-256（16 進。[`sha256_hex`]）。ほかの承認では書かない
+    /// （前からある承認の要求の形を変えないため）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_sha256: Option<String>,
+    /// `set_policy` で適用する版番号。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u64>,
 }
 
 impl Subject {
@@ -147,6 +161,8 @@ impl Subject {
             declared_caller: None,
             intent: None,
             grant_secs: None,
+            policy_sha256: None,
+            policy_version: None,
         }
     }
 
@@ -175,6 +191,15 @@ impl Subject {
             intent: req.intent.clone(),
             grant_secs: req.grant_secs,
             ..Self::empty(ApprovalKind::Access)
+        }
+    }
+
+    /// ポリシーの変更。本文の SHA-256 と、適用する版番号に署名させる（ADR 0011 の 4）。
+    pub fn policy(body: &[u8], version: u64) -> Self {
+        Self {
+            policy_sha256: Some(sha256_hex(body)),
+            policy_version: Some(version),
+            ..Self::empty(ApprovalKind::Policy)
         }
     }
 
@@ -323,6 +348,7 @@ impl PendingApproval {
     pub fn lock_epoch(&self) -> u64 {
         self.lock_epoch
     }
+
     pub fn generation(&self) -> Option<u64> {
         self.generation
     }
@@ -348,7 +374,7 @@ pub enum ApprovalError {
     Expired,
     /// 要求を作ったあとにロックされた。
     Locked,
-    /// 要求を作ったあとに解錠し直された。
+    /// 要求を作ったあとに解錠し直されたか、ポリシーが変わった（`set_policy`）。
     SessionChanged,
     /// 送り直された要求の中身が、承認の要求と違う。
     Mismatch,
@@ -369,7 +395,7 @@ impl ApprovalError {
                 "承認のあいだにロックされたので、取りやめました。解錠してからやり直してください"
             }
             ApprovalError::SessionChanged => {
-                "承認のあいだにロック・再解錠されたので、取りやめました。やり直してください"
+                "承認のあいだにロック・再解錠されたか、ポリシーが変わったので、取りやめました。やり直してください"
             }
             ApprovalError::Mismatch => "承認した要求と、送り直された要求の中身が違います",
             ApprovalError::BadChoice => "選ばれた許可の範囲が、提示した選択肢にありません",
@@ -791,6 +817,25 @@ mod tests {
             signed_message(b"{}", "once"),
             signed_message(b"{ }", "once")
         );
+    }
+
+    #[test]
+    fn policy_subject_binds_body_and_version_and_other_subjects_keep_their_form() {
+        let a = Subject::policy(b"{}", 2);
+        assert_eq!(a.kind, ApprovalKind::Policy);
+        assert_eq!(
+            a.policy_sha256.as_deref(),
+            Some("44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a")
+        );
+        assert_ne!(a, Subject::policy(b"{ }", 2));
+        assert_ne!(a, Subject::policy(b"{}", 3));
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["kind"], "policy");
+        assert_eq!(v["policy_version"], 2);
+        // ほかの承認の要求には、ポリシーのフィールドを書かない
+        let v = serde_json::to_value(Subject::unlock()).unwrap();
+        assert!(v.get("policy_sha256").is_none());
+        assert!(v.get("policy_version").is_none());
     }
 
     #[test]
