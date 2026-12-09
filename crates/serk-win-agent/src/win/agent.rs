@@ -23,17 +23,33 @@ use crate::service::{ConnectionInfo, Control, Service};
 const USAGE: &str =
     "使い方: serk-win-agent.exe [--pipe <name>] [--data-dir <dir>] [--hello-key-name <name>]";
 
+const SERVICE_USAGE: &str = "使い方:
+  serk-win-agent.exe service install     サービスを登録して起動する（管理者として）
+  serk-win-agent.exe service uninstall   サービスを止めて削除する（管理者として）
+  serk-win-agent.exe service run         サービスの本体（SCM が起動します）
+  serk-win-agent.exe enroll [--recreate] [--policy <path>]
+                                         承認の鍵を作って登録する（自分のアカウントで、管理者として）";
+
 /// 新しいパイプのインスタンスを作れないことが、これだけ続いたら終了する。
 const MAX_ACCEPT_FAILURES: u32 = 50;
 
 pub fn main() -> ExitCode {
     // サービスモード（ADR 0011）：SCM が `serk-win-agent.exe service run` で起動する
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    match all.first().map(String::as_str) {
+        Some("enroll") => return super::enroll::main(&all[1..]),
+        #[cfg(feature = "dev-tools")]
+        Some("selftest") => return super::selftest::main(&all[1..]),
+        _ => {}
+    }
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("service") {
         return match (args.next().as_deref(), args.next()) {
             (Some("run"), None) => super::service_host::run(),
+            (Some("install"), None) => super::service_admin::install(),
+            (Some("uninstall"), None) => super::service_admin::uninstall(),
             _ => {
-                eprintln!("使い方: serk-win-agent.exe service run（SCM が起動します）");
+                eprintln!("{SERVICE_USAGE}");
                 ExitCode::from(2)
             }
         };

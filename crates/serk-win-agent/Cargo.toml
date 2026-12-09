@@ -34,6 +34,10 @@ hkdf.workspace = true
 serk-core.workspace = true
 rsa.workspace = true
 
+[features]
+# 実機の自己テスト（serk-win-agent.exe selftest）。配布物には入れない
+dev-tools = []
+
 [dev-dependencies]
 rand_core = { version = "0.6", features = ["getrandom"] }
 
@@ -49,6 +53,7 @@ windows = { version = "0.101", features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_EventLog",
     "Win32_System_Pipes",
     "Win32_System_Services",
@@ -58,6 +63,7 @@ windows = { version = "0.101", features = [
     "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_UI_Controls",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "UI",
 ] }

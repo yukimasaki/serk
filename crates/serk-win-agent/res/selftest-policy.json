@@ -1,0 +1,8 @@
+{
+  "vaults": {
+    "serk-selftest-prod": {
+      "require_prompt_every_time": true,
+      "display_name": "selftest"
+    }
+  }
+}

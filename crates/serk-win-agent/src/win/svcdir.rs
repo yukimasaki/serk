@@ -21,12 +21,16 @@ use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+};
 use windows::core::HSTRING;
 
 use super::sys::{SecurityDescriptor, sid_to_string, win_err};
 use crate::svcdata::{
-    AGENT_DIR, Ace, AceKind, Protection, ROOT_DIR, check_protected, check_protected_dir,
-    check_secret, is_secret_file, protected_dir_sddl,
+    AGENT_DIR, Ace, AceKind, INSTALL_DIR, Protection, ROOT_DIR, check_install, check_protected,
+    check_protected_dir, check_secret, install_dir_sddl, is_secret_file, protected_dir_sddl,
 };
 
 const READ_CONTROL: u32 = 0x0002_0000;
@@ -34,8 +38,22 @@ const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 
 /// `%ProgramData%\serk\agent`。
 pub fn agent_dir() -> Result<PathBuf, String> {
-    let base = std::env::var_os("ProgramData").ok_or("環境変数 ProgramData がありません")?;
-    Ok(PathBuf::from(base).join(ROOT_DIR).join(AGENT_DIR))
+    Ok(known_folder(&FOLDERID_ProgramData)?
+        .join(ROOT_DIR)
+        .join(AGENT_DIR))
+}
+
+/// Windows が管理するフォルダの場所（`SHGetKnownFolderPath`）。環境変数は使わない（昇格したプロセスでも、
+/// 環境変数は呼び出し元が書き換えられるため）。
+fn known_folder(id: &windows::core::GUID) -> Result<PathBuf, String> {
+    // SAFETY: 返された文字列は CoTaskMemFree で解放する
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)
+            .map_err(|e| win_err("SHGetKnownFolderPath", &e))?;
+        let s = p.to_string();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s.map(PathBuf::from).map_err(|e| e.to_string())
+    }
 }
 
 /// リンクをたどらずに開く（フォルダも開けるよう `FILE_FLAG_BACKUP_SEMANTICS` を付ける）。
@@ -152,16 +170,90 @@ pub fn user_dir(
 /// 所有者は作ったプロセスのトークンの既定の所有者になる（インストーラーと `enroll` は BA）。
 pub fn create_protected_dir(path: &Path, service_sid: &str) -> Result<(), String> {
     let sddl = protected_dir_sddl(service_sid).ok_or("サービスの SID の形が想定と違います")?;
-    let sd = SecurityDescriptor::from_sddl(&sddl)?;
+    create_dir_with(path, &sddl)?;
+    if verify(path, service_sid)? {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: 作ったフォルダが見つかりません",
+            path.display()
+        ))
+    }
+}
+
+/// `sddl` でフォルダを作る。既にあれば何もしない（確かめは呼び出し側）。
+fn create_dir_with(path: &Path, sddl: &str) -> Result<(), String> {
+    let sd = SecurityDescriptor::from_sddl(sddl)?;
     let sa = sd.attributes();
     // SAFETY: 名前と sa は呼び出しのあいだ生きている
     let created = unsafe { CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&sa)) };
     match created {
-        Ok(()) => {}
-        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
-        Err(e) => return Err(win_err("CreateDirectoryW", &e)),
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => Ok(()),
+        Err(e) => Err(win_err("CreateDirectoryW", &e)),
     }
-    if verify(path, service_sid)? {
+}
+
+/// `%ProgramFiles%\serk`。
+pub fn install_dir() -> Result<PathBuf, String> {
+    Ok(known_folder(&FOLDERID_ProgramFiles)?.join(INSTALL_DIR))
+}
+
+/// 実行ファイルを、確かめたフォルダに置く（`service install`）。
+///
+/// 置き先に既にあるもの（リンクかもしれない）には書かない。同じフォルダに新しい一時ファイルを
+/// `create_new` で作って中身を書き、[`check_install`] の規則で確かめてから、名前を置き換える
+/// （置き換え先がリンクなら、リンクそのものを置き換える）。
+pub fn install_file(dir: &Path, name: &str, src: &Path) -> Result<(), String> {
+    let data = std::fs::read(src).map_err(|e| format!("{} を読めません: {e}", src.display()))?;
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut f = open_no_follow(
+            &tmp,
+            OpenOptions::new().read(true).write(true).create_new(true),
+        )
+        .map_err(|e| e.to_string())?;
+        f.write_all(&data).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        if !verify_install(&tmp, false)? {
+            return Err("一時ファイルが見つかりません".to_string());
+        }
+        fs::rename(&tmp, dir.join(name)).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("{name} を置けません: {e}"))
+}
+
+/// 実行ファイルを置くフォルダかファイルを、[`check_install`] の規則で確かめる。無ければ `Ok(false)`。
+/// `directory` なら、フォルダであることも求める。
+pub fn verify_install(path: &Path, directory: bool) -> Result<bool, String> {
+    let f = match open_no_follow(
+        path,
+        OpenOptions::new().access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES),
+    ) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: 開けない: {e}", path.display())),
+    };
+    let p = protection_of(&f)?;
+    if directory && !p.directory {
+        return Err(format!("{}: フォルダではない", path.display()));
+    }
+    if !directory && p.directory {
+        return Err(format!("{}: ファイルではない", path.display()));
+    }
+    check_install(&p)
+        .map(|()| true)
+        .map_err(|m| format!("{}: {m}", path.display()))
+}
+
+/// 実行ファイルを置くフォルダを作る（[`install_dir_sddl`]）。既にあれば確かめるだけ。
+pub fn create_install_dir(path: &Path) -> Result<(), String> {
+    create_dir_with(path, &install_dir_sddl())?;
+    if verify_install(path, true)? {
         Ok(())
     } else {
         Err(format!(
