@@ -119,7 +119,11 @@ export function ItemListPane({
   useEffect(() => {
     if (signalSeen.current === focusSignal) return;
     signalSeen.current = focusSignal;
-    requestAnimationFrame(() => moveTo(current));
+    requestAnimationFrame(() => {
+      // 一覧が空なら、検索欄に戻す（フォーカスを落とさない）
+      if (items.length === 0) searchRef.current?.focus();
+      else moveTo(current);
+    });
   });
 
   const onRowKey = (e: KeyboardEvent<HTMLElement>, index: number, item: ItemEntry) => {
@@ -235,6 +239,7 @@ export function ItemListPane({
             rowHeight={pitch}
             getKey={keyOf}
             scrollRequest={scrollRequest}
+            pinIndex={current}
             renderRow={(item, index) => (
               <ItemRow
                 item={item}

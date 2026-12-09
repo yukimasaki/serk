@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { clipboardGuard } from "../lib/clipboard";
 import { isEditable } from "../lib/dom";
 import { getSettings } from "../lib/settings";
@@ -51,10 +51,33 @@ export function VaultScreen({
   const [tag, setTag] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [panel, setPanel] = useState<Panel>({ kind: "none" });
+  /** 非同期の操作のあとで、いま表示している画面を見るための参照 */
+  const panelRef = useRef(panel);
+  useEffect(() => {
+    panelRef.current = panel;
+  }, [panel]);
   const [notice, setNotice] = useState<Notice>(null);
   const [syncing, setSyncing] = useState(false);
   /** 詳細を閉じたときに、一覧の起点の行へフォーカスを戻す合図 */
   const [focusSignal, setFocusSignal] = useState(0);
+  /**
+   * 押したボタンが消える切り替え（履歴から戻る・復元・削除）のあとで、詳細の上のバーへフォーカスを移す合図。
+   * 描画が済んでから移す。操作を待つあいだに利用者がほかへフォーカスを移していたら、何もしない。
+   */
+  const [detailFocus, setDetailFocus] = useState(0);
+  useEffect(() => {
+    if (detailFocus === 0) return;
+    const detail = document.querySelector('[data-slot="app-shell-detail"]');
+    const active = document.activeElement;
+    if (active && active !== document.body && !detail?.contains(active)) return;
+    const visible = (el: HTMLElement | null | undefined) => (el && getComputedStyle(el).display !== "none" ? el : null);
+    (
+      detail?.querySelector<HTMLElement>("[data-detail-history]") ??
+      detail?.querySelector<HTMLElement>("[data-detail-primary]") ??
+      visible(detail?.querySelector<HTMLElement>("[data-detail-back]")) ??
+      detail?.querySelector<HTMLElement>("[data-detail-close]")
+    )?.focus();
+  }, [detailFocus]);
 
   // 選んでいた Vault が削除されたら、先頭の Vault（無ければ、すべてのアイテム）に戻す。
   const selectedExists = selected === TRASH || selected === ALL || snapshot.vaults.some((v) => v.id === selected);
@@ -128,11 +151,16 @@ export function VaultScreen({
   // Esc で詳細（表示・履歴・設定）を閉じ、一覧の行に戻る。入力中と、編集・作成の画面では閉じない（入力を失わない）。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isEditable(document.activeElement)) return;
+      // IME の変換の取り消しの Esc では閉じない
+      if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
+      // 検索欄の Esc は、検索語を消したあと（空のとき）だけここに届く。そのときは詳細を閉じ、フォーカスは検索欄に残す
+      const inSearch =
+        document.activeElement instanceof HTMLElement && document.activeElement.dataset.slot === "search-input";
+      if (isEditable(document.activeElement) && !inSearch) return;
       if (panel.kind !== "view" && panel.kind !== "history" && panel.kind !== "settings") return;
       e.preventDefault();
       setPanel({ kind: "none" });
-      setFocusSignal((n) => n + 1);
+      if (!inSearch) setFocusSignal((n) => n + 1);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -143,6 +171,12 @@ export function VaultScreen({
       ? undefined
       : session.item(panel.vaultId, panel.itemId);
   const activeKey = "itemId" in panel ? `${panel.vaultId}/${panel.itemId}` : null;
+
+  /** 詳細を閉じて、一覧の起点の行へフォーカスを戻す（閉じるボタンが消えて、フォーカスが落ちないように） */
+  const closeDetail = () => {
+    setPanel({ kind: "none" });
+    setFocusSignal((n) => n + 1);
+  };
 
   const select = (id: string) => {
     setSelected(id);
@@ -155,10 +189,8 @@ export function VaultScreen({
   return (
     <AppShell
       detailOpen={panel.kind !== "none"}
-      onBack={() => {
-        setPanel({ kind: "none" });
-        setFocusSignal((n) => n + 1);
-      }}
+      detailHasBack={(panel.kind === "view" && !!current) || (panel.kind === "history" && !!current?.payload)}
+      onBack={closeDetail}
       banner={
         <>
           {snapshot.syncFailed && (
@@ -172,7 +204,7 @@ export function VaultScreen({
           {snapshot.kdfNotice && (
             <p role="status" className="notice notice-info banner">
               {snapshot.kdfNotice}
-              <button type="button" className="small" onClick={() => session.dismissKdfNotice()} aria-label="閉じる">
+              <button type="button" className="small" onClick={() => session.dismissKdfNotice()} aria-label="通知を閉じる">
                 ×
               </button>
             </p>
@@ -180,7 +212,7 @@ export function VaultScreen({
           {notice && (
             <p role={notice.tone === "error" ? "alert" : "status"} className={`notice notice-${notice.tone} banner`}>
               {notice.text}
-              <button type="button" className="small" onClick={() => setNotice(null)} aria-label="閉じる">
+              <button type="button" className="small" onClick={() => setNotice(null)} aria-label="通知を閉じる">
                 ×
               </button>
             </p>
@@ -284,15 +316,18 @@ export function VaultScreen({
         />
       }
       detail={
-        <section className="detail" aria-label="詳細">
-          {panel.kind === "settings" && <SettingsPanel onClose={() => setPanel({ kind: "none" })} />}
+        <section
+          className={panel.kind === "view" || panel.kind === "history" ? "h-full overflow-y-auto" : "detail"}
+          aria-label="詳細"
+        >
+          {panel.kind === "settings" && <SettingsPanel onClose={closeDetail} />}
           {panel.kind === "new" && (
             <ItemEditor
               key={`new/${panel.vaultId}`}
               mode="create"
               title="新規アイテム"
               initial={emptyPayload()}
-              onCancel={() => setPanel({ kind: "none" })}
+              onCancel={closeDetail}
               onSave={async (payload: ItemPayload) => {
                 const from = panel;
                 let id = "";
@@ -330,7 +365,11 @@ export function VaultScreen({
               key={`history/${panel.vaultId}/${panel.itemId}`}
               session={session}
               item={current}
-              onClose={() => setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId })}
+              onClose={() => {
+                setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId });
+                // 詳細に戻ったら、開いたボタン（履歴）にフォーカスを戻す
+                setDetailFocus((n) => n + 1);
+              }}
               onRestore={async (payload, baseVersion) => {
                 const from = panel;
                 const ok = await run(
@@ -338,7 +377,11 @@ export function VaultScreen({
                   "履歴から復元しました。",
                   from,
                 );
-                if (ok) replacePanel(from, { kind: "view", vaultId: from.vaultId, itemId: from.itemId });
+                if (ok) {
+                  replacePanel(from, { kind: "view", vaultId: from.vaultId, itemId: from.itemId });
+                  // 押した［この版に復元］は消えるので、詳細の［履歴］へフォーカスを移す
+                  setDetailFocus((n) => n + 1);
+                }
               }}
             />
           )}
@@ -346,17 +389,26 @@ export function VaultScreen({
             <ItemDetail
               item={current}
               vaultName={vaultNames.get(current.vaultId) ?? ""}
+              onClose={closeDetail}
               onEdit={() =>
                 setPanel({ kind: "edit", vaultId: current.vaultId, itemId: current.id, baseVersion: current.server.version })
               }
               onHistory={() => setPanel({ kind: "history", vaultId: current.vaultId, itemId: current.id })}
-              onTrash={() => run(() => session.trashItem(current.vaultId, current.id), "ゴミ箱に移動しました。")}
-              onRestore={() => run(() => session.restoreItem(current.vaultId, current.id), "復元しました。")}
+              onTrash={async () => {
+                // 上のバーのボタンが入れ替わるので、入れ替わったあとの主な操作（復元）へフォーカスを移す
+                if (await run(() => session.trashItem(current.vaultId, current.id), "ゴミ箱に移動しました。"))
+                  setDetailFocus((n) => n + 1);
+              }}
+              onRestore={async () => {
+                if (await run(() => session.restoreItem(current.vaultId, current.id), "復元しました。"))
+                  setDetailFocus((n) => n + 1);
+              }}
               onPurge={async () => {
                 if (!window.confirm("完全に削除しますか？履歴も削除され、元に戻せません。")) return;
                 const from = panel;
                 const ok = await run(() => session.purgeItem(current.vaultId, current.id), "完全に削除しました。");
-                if (ok) replacePanel(from, { kind: "none" });
+                // 削除を待つあいだに別の画面を開いていたら、そのままにする
+                if (ok && panelRef.current === from) closeDetail();
               }}
             />
           )}

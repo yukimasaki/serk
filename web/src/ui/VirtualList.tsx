@@ -12,6 +12,7 @@ export function VirtualList<T>({
   overscan = 8,
   className = "item-list",
   scrollRequest,
+  pinIndex,
 }: {
   items: readonly T[];
   rowHeight: number;
@@ -25,6 +26,11 @@ export function VirtualList<T>({
    * 同じ行への依頼でも毎回動くよう、`seq` を変えて渡す。
    */
   scrollRequest?: { index: number; seq: number } | null;
+  /**
+   * 見えている範囲の外でも描いておく行（キーボードの起点の行）。ホイールでスクロールしても、フォーカスしている行を
+   * DOM から外さない（外すとフォーカスが body に落ちる）。
+   */
+  pinIndex?: number | null;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -67,6 +73,10 @@ export function VirtualList<T>({
   const viewport = height > 0 ? height : globalThis.innerHeight || 800;
   const first = Math.max(0, Math.floor(top / rowHeight) - overscan);
   const last = Math.min(items.length, Math.ceil((top + viewport) / rowHeight) + overscan);
+  const rows: number[] = [];
+  if (pinIndex != null && pinIndex >= 0 && pinIndex < first && pinIndex < items.length) rows.push(pinIndex);
+  for (let i = first; i < last; i++) rows.push(i);
+  if (pinIndex != null && pinIndex >= last && pinIndex < items.length) rows.push(pinIndex);
 
   return (
     <div
@@ -77,18 +87,21 @@ export function VirtualList<T>({
       onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
     >
       <div aria-hidden="true" className="virtual-spacer" style={{ height: total }} />
-      {items.slice(first, last).map((item, i) => (
-        <div
-          key={getKey(item)}
-          role="listitem"
-          className="virtual-row"
-          style={{ transform: `translateY(${(first + i) * rowHeight}px)`, height: rowHeight }}
-          aria-setsize={items.length}
-          aria-posinset={first + i + 1}
-        >
-          {renderRow(item, first + i)}
-        </div>
-      ))}
+      {rows.map((index) => {
+        const item = items[index]!;
+        return (
+          <div
+            key={getKey(item)}
+            role="listitem"
+            className="virtual-row"
+            style={{ transform: `translateY(${index * rowHeight}px)`, height: rowHeight }}
+            aria-setsize={items.length}
+            aria-posinset={index + 1}
+          >
+            {renderRow(item, index)}
+          </div>
+        );
+      })}
     </div>
   );
 }
