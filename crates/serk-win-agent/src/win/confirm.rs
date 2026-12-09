@@ -132,6 +132,51 @@ fn use_webview() -> bool {
     true
 }
 
+/// TaskDialog に戻したログのファイル（`%LOCALAPPDATA%\serk\` の下）と、入れ替える大きさ。
+#[cfg(feature = "webview-ui")]
+const FALLBACK_LOG: &str = "confirm-fallback.log";
+#[cfg(feature = "webview-ui")]
+const FALLBACK_LOG_MAX: u64 = 64 * 1024;
+
+/// TaskDialog に戻した理由を、`%LOCALAPPDATA%\serk\confirm-fallback.log` に 1 行足す（UNIX 秒・実行ファイルの
+/// 名前・理由）。理由は WebView2 の呼び出しの失敗などで、確認の文面は含まない。64 KiB を超えたら、前の
+/// ファイルを `.old` にして書き直す。書けなくても、確認には影響させない。
+#[cfg(feature = "webview-ui")]
+fn log_fallback(reason: &str) {
+    use std::io::Write as _;
+    let Some(base) = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+    else {
+        return;
+    };
+    let dir = base.join("serk");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(FALLBACK_LOG);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > FALLBACK_LOG_MAX) {
+        let _ = std::fs::rename(&path, dir.join(format!("{FALLBACK_LOG}.old")));
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let line = format!(
+        "{secs} {exe} WebView2 から TaskDialog に戻しました: {}\n",
+        reason.replace(['\r', '\n'], " ")
+    );
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+}
+
 fn confirm_erased(
     text: &ConfirmText,
     verify: Erased,
@@ -145,11 +190,12 @@ fn confirm_erased(
             WebOutcome::Denied(reason) => return Ok(Outcome::Denied(reason)),
             WebOutcome::Failed(message) => return Err(message),
             WebOutcome::Fallback { verify, reason } => {
-                // 承認ヘルパーの標準出力はブリッジとのやりとりに使うので、標準エラーに書く。文面（Vault などの
-                // 名前）は書かない
+                // 承認ヘルパーの標準出力はブリッジとのやりとりに使い、標準エラーはブリッジが捨てるので、
+                // 利用者のフォルダのログにも 1 行書く。文面（Vault などの名前）は書かない
                 eprintln!(
                     "serk: 承認の画面を WebView2 で出せないので、標準の確認のウィンドウに戻します（{reason}）"
                 );
+                log_fallback(&reason);
                 verify
             }
         }

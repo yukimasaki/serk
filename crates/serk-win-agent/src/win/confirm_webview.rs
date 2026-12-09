@@ -30,17 +30,20 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 use webview2_com::WebMessageReceivedEventHandler;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HWND_NOTOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, WA_ACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-    WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
+    GetWindowRect, HWND_NOTOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WA_ACTIVE, WA_CLICKACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_SETFOCUS, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use windows_wv::core::PCWSTR as WvPcwstr;
@@ -310,18 +313,18 @@ fn create_window() -> Result<HWND, String> {
     // ときは WM_DPICHANGED で合わせ直す
     // SAFETY: hwnd は今作った窓
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
-    // SAFETY: 同上
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            WIDTH * dpi / 96,
-            HEIGHT * dpi / 96,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    };
+    let mut now = RECT::default();
+    // SAFETY: 同上。now は呼び出しのあいだ生きている
+    let _ = unsafe { GetWindowRect(hwnd, &mut now) };
+    place_in_work_area(
+        hwnd,
+        RECT {
+            left: now.left,
+            top: now.top,
+            right: now.left + WIDTH * dpi / 96,
+            bottom: now.top + HEIGHT * dpi / 96,
+        },
+    );
     Ok(hwnd)
 }
 
@@ -354,6 +357,38 @@ fn attach(hwnd: HWND, dump_folder: &mut Option<String>) -> Result<(), String> {
     // SAFETY: ENTRY_URL は固定の文字列
     unsafe { webview.Navigate(&windows_wv::core::HSTRING::from(ENTRY_URL)) }
         .map_err(|e| wv_err("ICoreWebView2::Navigate", &e))
+}
+
+/// 文面を出したあと（`Shown`・`Verifying`）なら、WebView2 にフォーカスを移す知らせを送る。
+fn focus_if_shown(raw: isize) {
+    let shown =
+        with_state(|st| matches!(st.phase, Phase::Shown | Phase::Verifying)).unwrap_or(false);
+    if shown {
+        post(raw, WM_FOCUS, 0);
+    }
+}
+
+/// 窓を、窓のあるモニターの作業領域に収まる位置と大きさにする（高 DPI の小さいモニターで、下端の
+/// ボタンが画面の外に出ないように）。`rect` は置きたい位置と大きさ。
+fn place_in_work_area(hwnd: HWND, rect: RECT) {
+    let (mut x, mut y) = (rect.left, rect.top);
+    let (mut w, mut h) = (rect.right - rect.left, rect.bottom - rect.top);
+    // SAFETY: hwnd はこのスレッドの窓
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: info は呼び出しのあいだ生きている
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        let work = info.rcWork;
+        w = w.min(work.right - work.left);
+        h = h.min(work.bottom - work.top);
+        x = x.clamp(work.left, work.right - w);
+        y = y.clamp(work.top, work.bottom - h);
+    }
+    // SAFETY: hwnd はこのスレッドの窓
+    let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 /// 窓に知らせを送る（窓が既に無ければ失敗するだけ）。
@@ -702,19 +737,9 @@ unsafe extern "system" fn window_proc(
         WM_DPICHANGED => {
             // Windows が勧める位置と大きさにし、WebView2 の表示領域を合わせる
             // SAFETY: WM_DPICHANGED の lparam は、勧める矩形（RECT）を指す
-            let rect = unsafe { &*(lparam.0 as *const windows::Win32::Foundation::RECT) };
-            // SAFETY: hwnd はこの窓
-            let _ = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
+            let rect = unsafe { *(lparam.0 as *const RECT) };
+            // 移った先のモニターの作業領域にも収める
+            place_in_work_area(hwnd, rect);
             fit_controller(hwnd);
             LRESULT(0)
         }
@@ -739,11 +764,22 @@ unsafe extern "system" fn window_proc(
         WM_ACTIVATE => {
             // キーボード（Alt+Tab など）やプログラムで前面になった。マウスのクリック（WA_CLICKACTIVE）では
             // 始め直さない（そのクリックでボタンを押せるように）
-            if (wparam.0 & 0xffff) as u32 == WA_ACTIVE {
+            let state = (wparam.0 & 0xffff) as u32;
+            if state == WA_ACTIVE {
                 rearm(raw);
             }
             // SAFETY: 既定の処理に渡す（キーボードのフォーカスの扱いなど）
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            let r = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            // 既定の処理は親の窓にフォーカスを置くので、文面を出したあとなら WebView2 に戻す（ガードは保つ）
+            if state == WA_ACTIVE || state == WA_CLICKACTIVE {
+                focus_if_shown(raw);
+            }
+            r
+        }
+        WM_SETFOCUS => {
+            // 親の窓がフォーカスを受けたら、文面を出したあとなら WebView2 に渡す
+            focus_if_shown(raw);
+            LRESULT(0)
         }
         WM_FOCUS => {
             // 親の窓がフォーカスを持ったままだと、キー入力が WebView2 に届かない（設計書の 4-1）

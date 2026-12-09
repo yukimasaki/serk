@@ -31,6 +31,11 @@ body {
   color: var(--text);
 }
 
+/* 窓が作業領域に収まるよう小さくされたときも、下端のボタンまでスクロールで届くように（#67） */
+html {
+  overflow-y: auto;
+}
+
 .approval {
   box-sizing: border-box;
   display: flex;
