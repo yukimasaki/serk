@@ -63,7 +63,7 @@ ADR 0001 は、ブラウザ拡張による自動入力を初期スコープの�
 - ただし、解錠の操作のあいだは Master Key が拡張のメモリに入る。そのあいだに拡張のメモリを読める攻撃者は、選んでいない Vault の鍵も開ける。拡張だけで解錠する形では、Vault の絞りは「ふだん拡張のメモリにある鍵」を減らす守りで、乗っ取られた拡張から高機密の Vault を守る境界ではない（7）
 - **選ぶ画面**：Vault の名前（メタデータ）は、その Vault の Vault Key で暗号化してある。選ぶ画面に名前を出すときに限り、Master Key で全 Vault の Vault Key を一時的に開いて名前を復号する。選び終えたら、選ばなかった Vault の Vault Key と、復号した名前を捨てる（鍵はゼロ化する）。選ぶ画面は、拡張だけで動く形で、拡張でマスターパスワードと Secret Key を入れたときにだけ出す（最初のログインと、選び直すとき）
 - 常駐エージェントにつなぐとき（6）は、拡張は Vault Key を Master Key から開かない。常駐エージェントが Windows Hello で解錠し、拡張に出してよい Vault の Vault Key だけを渡す
-- **サーバのセッション**：Vault Key だけではサーバに認証できない。サーバのセッションを始めるには、マスターパスワードと Secret Key から導く Auth Key が要る（ADR 0007）。そこで、常駐エージェントにつなぐ形でも、拡張を入れて最初のログインと、セッションのリフレッシュトークンが失効したあとのログインは、拡張でマスターパスワードと Secret Key を聞いて行う。このときだけ、拡張だけで解錠するときと同じく Master Key と Auth Key が拡張のメモリに入る（Vault Key は開かずに捨てる）。セッションが生きているあいだの解錠（ブラウザを開き直したあと、ロックのあと）は、Windows Hello だけで行う。リフレッシュトークンは `chrome.storage.local` に置く。常駐エージェントに Auth Key やセッションを持たせ、拡張でのログインを無くすかは未決（末尾の「未決」の 2）
+- **サーバのセッション**：Vault Key だけではサーバに認証できない。サーバのセッションを始めるには、マスターパスワードと Secret Key から導く Auth Key が要る（ADR 0007）。そこで、常駐エージェントにつなぐ形でも、拡張を入れて最初のログインと、セッションのリフレッシュトークンが失効したあとのログインは、拡張でマスターパスワードと Secret Key を聞いて行う。このときだけ、拡張だけで解錠するときと同じく Master Key と Auth Key が拡張のメモリに入る（Vault Key は開かずに捨てる）。セッションが生きているあいだの解錠（ブラウザを開き直したあと、ロックのあと）は、Windows Hello だけで行う。リフレッシュトークンは `chrome.storage.local` に置く。常駐エージェントに Auth Key やセッションを持たせ、拡張でのログインを無くすかは未決（末尾の「未決」の 1）
 - **拡張用のセッションの範囲（サーバの要件）**：今のセッションは、アカウントのすべての操作に使える。たとえば Vault の削除（`DELETE /api/v1/vaults/{vault_id}`）は、セッションと同期の情報があれば復号鍵なしで通るので、拡張のリフレッシュトークンが漏れると、選んでいない Vault も消せる。そこで、サーバに「拡張用のセッション」を足す。拡張は、ログインで得た普通のセッションで、選んだ Vault の ID の一覧を範囲にした拡張用のセッションを発行してもらい、普通のセッションはすぐにログアウトして捨てる。`chrome.storage.local` に置くのは、拡張用のセッションのリフレッシュトークンだけ
   - 拡張用のセッションで通すのは、範囲の Vault の読み取り（その Vault の行とラップ済み鍵、範囲の Vault に絞った差分同期）、Master Key の第 2 段の鍵導出のパラメータの読み取り（`GET /api/v1/account/master-kdf`。ADR 0012 の 3。ほかの端末が KDF のコストを上げたあとも、拡張だけで解錠し直せるようにするため。パラメータは秘密ではない）、そのセッション自身のリフレッシュとログアウトだけ。書き込み、削除、ほかの Vault の読み取り、アカウントとセッションの操作は、サーバが断る
   - 範囲はセッションの発行のときにサーバが記録し、リフレッシュで発行し直したトークンも同じ範囲を引き継ぐ。リフレッシュの要求で範囲を広げることはできない。選ぶ Vault を変えるときは、マスターパスワードと Secret Key でログインし直し、拡張用のセッションを発行し直す
@@ -123,11 +123,11 @@ ADR 0001 は、ブラウザ拡張による自動入力を初期スコープの�
 
 - **鍵（拡張だけで解錠する形）**：選んだ Vault の Vault Key と、アクセストークンと、ロックの期限（最後に操作した時刻と、決めた時間）は、`chrome.storage.session` に置く。service worker が止められても、ブラウザを閉じるか期限が来るまで解錠したままにするため。`chrome.storage.session` はメモリの中にだけあり、ディスクに書かれず、ブラウザの再起動、拡張の無効化・更新・再読み込みで消える。既定で拡張のページと service worker からしか読めない（`TRUSTED_CONTEXTS`）ので、`setAccessLevel` で content script に開かない（[chrome.storage](https://developer.chrome.com/docs/extensions/reference/api/storage)）。service worker が起きるたびに、まずロックの期限を確かめ、過ぎていればロックする（下の「ロック」と同じ処理）。過ぎていなければ、`chrome.storage.session` の鍵を WASM の鍵束に読み込む。`chrome.storage.session` の鍵はロックするまで消さない（読み込んだあとに消すと、service worker が次に止められたときに鍵が無くなり、ロックの期限の前に解錠し直すことになる）。service worker が JavaScript に読み出した鍵の値（`Uint8Array`）は、鍵束に入れたらすぐに `fill(0)` する
 - **鍵（常駐エージェントにつなぐ形）**：常駐エージェントから受け取った Vault Key は、`chrome.storage.session` にも、ほかのどの保存場所にも置かず、service worker の WASM の鍵束にだけ持つ。service worker が止められたり異常終了したりすると、鍵は失われ、Port の `onDisconnect` が走らなくても、次に起きたときに鍵は戻らない。そこで、つなぐ形では、起きたときに鍵を復元せず、常駐エージェントにもう一度鍵を求めて Windows Hello の承認を通す（6）。アクセストークンとロックの期限は、拡張だけの形と同じく `chrome.storage.session` に置いてよい（鍵ではないため）。どちらの形で解錠したかを `chrome.storage.session` に記録し、起きたときにつなぐ形の記録があれば、`chrome.storage.session` に鍵が残っていても使わずに消す
-  - `chrome.storage.session` の変更の知らせ（`onChanged`）が、アクセスの設定によらず content script に届くという 2022 年の報告がある。実装の段で、今の Chrome で content script に鍵の値が届かないことを確かめる。届くなら、鍵を `chrome.storage.session` に置かず、service worker が止まるたびに解錠し直す形にする
+  - `chrome.storage.session` の変更の知らせ（`onChanged`）が、アクセスの設定によらず content script に届くという 2022 年の報告がある。2026-12-09 に #110 の e2e で、今の Chrome（Chrome for Testing 159）では届かないことを確かめた（下の「`chrome.storage.local` を絞る」と同じ確かめ）
 - **Master Key・Secret Key・マスターパスワード**：拡張のどの保存場所にも置かない（Secret Key は下の例外がある）
-- **`chrome.storage.local` を絞る**：`chrome.storage.local` は、既定で content script からも読める。拡張は、Secret Key、拡張用のセッションのリフレッシュトークン、巻き戻しの基準を置く前に、`chrome.storage.local.setAccessLevel` で `TRUSTED_CONTEXTS` に絞る。content script に値も `onChanged` の知らせも届かないことは、実装の段で確かめる（末尾の「未決」の 1 と並べて確かめる）。届くなら、これらを `chrome.storage.local` に置かない形に変える
+- **`chrome.storage.local` を絞る**：`chrome.storage.local` は、既定で content script からも読める。拡張は、Secret Key、拡張用のセッションのリフレッシュトークン、巻き戻しの基準を置く前に、`chrome.storage.local.setAccessLevel` で `TRUSTED_CONTEXTS` に絞る。2026-12-09 に #110 の e2e（`extension/e2e/extension.spec.ts`）で、テストだけで読み込ませた content script から確かめた。Chrome for Testing 159 で、`chrome.storage.local.get` と `chrome.storage.session.get` はどちらも「Access to storage is not allowed from this context.」で断られ、ログイン・Vault の選択・ロック・解錠のあいだに書いた値の `onChanged` の知らせは 1 件も届かなかった。拡張のページと service worker は、何かを書く前に両方の保存場所を絞る（service worker が起きるたびに絞り、絞れなければ何も書かない）。ただし、拡張を入れた直後に service worker が絞る前に開いたページの content script は、`chrome.storage.local` を読めた（中身はまだ空）。ブラウザを開き直した直後（ポップアップを開く前）のページからは読めなかったが、絞った設定がブラウザをまたいで残るのか、service worker が先に起きて絞ったのかは見分けていない。service worker は `runtime.onStartup` でブラウザの起動のたびに起き、最初に絞る。content script を足す #111 で、起動の直後に読めないことを確かめ直す
 - **Secret Key**：拡張だけで解錠する形では、最初の解錠のときに `chrome.storage.local` に置き、以後の解錠ではマスターパスワードだけを聞く。利用者は「置かない」を選べ、選んだときは解錠のたびに Secret Key も聞く。Secret Key の役目はサーバが漏れたときのオフラインの総当たりを防ぐこと（ADR 0003 の 2）で、端末に置いても、端末とサーバの両方が漏れないかぎりその役目は保たれる。ブラウザのプロファイルを読める同じ OS ユーザーのコードは Secret Key を得る（7）。常駐エージェントにつなぐ形では、Secret Key を拡張に置かない（常駐エージェントが鍵を渡し、最初のログインのときだけ聞く）（2026-12-09 に決めた。#96）
-- **平文**：復号したアイテムは service worker のメモリにだけ置き、保存場所に書かない。暗号文の手元のキャッシュ（ADR 0009 の 2 と同じ形）を `chrome.storage.local` か IndexedDB に置くかは、実装の段で決める。置くのは暗号文だけにする
+- **平文**：復号したアイテムは service worker のメモリにだけ置き、保存場所に書かない。暗号文の手元のキャッシュ（ADR 0009 の 2 と同じ形）は、#110 では置かない。service worker が起きるたびと解錠のたびに、範囲の Vault を全件同期し直す（拡張に出すのはログイン情報の Vault だけで、件数が少ないため）。件数が増えて同期が遅くなったら、暗号文だけを置く形を決め直す
 - **ロック**：次のどれかで、鍵束をゼロ化し、`chrome.storage.session` の鍵を消し（拡張だけの形）、復号した平文を捨てる
   - 操作しないまま決めた時間が経ったとき（既定 15 分。WebUI の自動ロックと同じ選択肢）。`chrome.alarms` で数える
   - 端末がロックされたとき（`chrome.idle` の `locked`）
@@ -196,10 +196,9 @@ Windows で常駐エージェントが入っていれば、拡張はネイティ
 
 ## 未決
 
-2026-12-09 に、ここにあった 4 件（「拡張に出す」の選択の置き場所、Secret Key の保存、入れて送るかの既定、ページの中の部品の既定）を決め、2・4・5 に移した（#96）。残るのは次の 2 件で、実装の段で確かめる・決める。
+2026-12-09 に、ここにあった 4 件（「拡張に出す」の選択の置き場所、Secret Key の保存、入れて送るかの既定、ページの中の部品の既定）を決め、2・4・5 に移した（#96）。同じ日に、`chrome.storage.session` と `chrome.storage.local` の値と `onChanged` が content script に届くかを #110 の e2e で確かめ（届かなかった）、5 に移した。残るのは次の 1 件で、つなぐ部分の段で決める。
 
-1. **`chrome.storage.session` と `chrome.storage.local` の値と `onChanged` が content script に届くか**：5 のとおり、`TRUSTED_CONTEXTS` に絞ったうえで届かないことを確かめる。`chrome.storage.session` に届くなら鍵の置き場を、`chrome.storage.local` に届くなら Secret Key・リフレッシュトークン・基準の置き場を変える
-2. **常駐エージェントにつなぐ形で、拡張でのログイン（マスターパスワードと Secret Key）を無くすか**：2 では、最初のログインとリフレッシュトークンの失効のあとは、拡張でマスターパスワードと Secret Key を聞くとした。無くす案は、(a) 常駐エージェントが Auth Key を封印して持ち、拡張のためにサーバにログインする（常駐エージェントがサーバと通信するようになり、ADR 0004・0011 の常駐エージェントの役目を広げる）、(b) CLI のログインで得たセッションとは別に、拡張用のセッションを CLI が発行して常駐エージェント経由で渡す。どちらも常駐エージェントの API を増やすので、つなぐ部分の段で決める
+1. **常駐エージェントにつなぐ形で、拡張でのログイン（マスターパスワードと Secret Key）を無くすか**：2 では、最初のログインとリフレッシュトークンの失効のあとは、拡張でマスターパスワードと Secret Key を聞くとした。無くす案は、(a) 常駐エージェントが Auth Key を封印して持ち、拡張のためにサーバにログインする（常駐エージェントがサーバと通信するようになり、ADR 0004・0011 の常駐エージェントの役目を広げる）、(b) CLI のログインで得たセッションとは別に、拡張用のセッションを CLI が発行して常駐エージェント経由で渡す。どちらも常駐エージェントの API を増やすので、つなぐ部分の段で決める
 
 ## 参考
 

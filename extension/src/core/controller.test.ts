@@ -1,0 +1,704 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FakeServer } from "@web/test/fakeServer";
+import { FakeArea, fakePlatform, type FakePlatform } from "../test/fakeChrome";
+import { loginPayload, seedAccount, type Seeded } from "../test/seed";
+import { jsonBytes } from "@web/lib/encoding";
+import {
+  Controller,
+  KEY_ROTATED,
+  LOCKED_DEVICE,
+  LOCKED_IDLE,
+  NO_VAULT,
+  REVOCATION_MAX_AGE_MS,
+  ROLLBACK,
+  SELECTING_TIMEOUT_MS,
+  SESSION_EXPIRED,
+  WRONG_PASSWORD,
+} from "./controller";
+import type { Request, Response } from "./messages";
+import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_UNLOCK, parseAccount, parseUnlock } from "./storage";
+
+const BASE = "http://127.0.0.1:8080";
+const EMAIL = "user@example.com";
+const PASSWORD = "correct horse battery staple";
+
+let server: FakeServer;
+let seeded: Seeded;
+let platform: FakePlatform;
+
+beforeEach(async () => {
+  server = new FakeServer();
+  server.install();
+  seeded = await seedAccount(BASE, EMAIL, PASSWORD, [
+    { name: "ログイン情報", items: [{ title: "Example", username: "alice", password: "site-password-1" }] },
+    { name: "本番の API キー", items: [{ title: "Prod key", username: "ops", password: "prod-secret-1" }] },
+  ]);
+  platform = fakePlatform();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+const loginVault = () => seeded.vaults[0]!;
+const secretVault = () => seeded.vaults[1]!;
+
+async function call(c: Controller, req: Request): Promise<Response> {
+  return c.handle(req);
+}
+
+function loginRequest(extra: Partial<Extract<Request, { type: "login" }>> = {}): Request {
+  return {
+    type: "login",
+    serverUrl: BASE,
+    email: EMAIL,
+    password: PASSWORD,
+    secretKey: seeded.secretKey,
+    storeSecretKey: true,
+    reselect: true,
+    ...extra,
+  };
+}
+
+/** ログインして、ログイン情報の Vault だけを選ぶ。 */
+async function signIn(c: Controller): Promise<Response> {
+  const res = await call(c, loginRequest());
+  expect(res.ok).toBe(true);
+  return call(c, { type: "select", vaultIds: [loginVault().id] });
+}
+
+function stored() {
+  return {
+    account: parseAccount(platform.local.read(LOCAL_ACCOUNT))!,
+    unlock: parseUnlock(platform.session.read(SESSION_UNLOCK)),
+  };
+}
+
+describe("ログインと Vault の選択", () => {
+  it("選ぶ画面のあいだだけ全 Vault の名前を出し、選んだ Vault に絞った拡張用のセッションに切り替える", async () => {
+    const c = new Controller(platform);
+    const login = await call(c, loginRequest());
+    expect(login.ok).toBe(true);
+    expect(login.view.status).toBe("selecting");
+    expect(login.view.candidates.map((v) => v.name).sort()).toEqual(["ログイン情報", "本番の API キー"]);
+    // 選ぶ前は、鍵を保存場所に置かない。
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+
+    const res = await call(c, { type: "select", vaultIds: [loginVault().id] });
+    expect(res.ok).toBe(true);
+    expect(res.view.status).toBe("unlocked");
+    expect(res.view.vaults).toEqual([{ id: loginVault().id, name: "ログイン情報", itemCount: 1, state: "ok" }]);
+    expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
+    expect(res.view.candidates).toEqual([]);
+
+    // 拡張用のセッションは、選んだ Vault だけを範囲にする。普通のセッションはログアウトした。
+    const sessions = [...server.sessions.values()].filter((s) => s.email === EMAIL);
+    const ext = sessions.filter((s) => s.scope !== null);
+    expect(ext).toHaveLength(1);
+    expect(ext[0]!.scope).toEqual([loginVault().id]);
+    expect(sessions.filter((s) => s.scope === null && !s.revoked)).toHaveLength(1); // seed の「別の端末」だけ
+
+    // 鍵束に残すのは選んだ Vault の鍵だけ。
+    expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+    expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+    // 置いたもの：選んだ Vault の鍵だけ。ID だけを local に置き、名前は置かない。
+    const { account, unlock } = stored();
+    expect(Object.keys(unlock!.vaultKeys)).toEqual([loginVault().id]);
+    expect(account.vaultIds).toEqual([loginVault().id]);
+    expect(JSON.stringify(account)).not.toContain("ログイン情報");
+    expect(account.refreshToken).not.toBeNull();
+    expect(platform.session.read(SESSION_ACCESS_TOKEN)).toEqual(expect.any(String));
+
+    // 拡張の同期は、すべて範囲の Vault に絞る。
+    // （このテストでは、seed の「別の端末」は同期していない。）
+    const syncs = server.requests.filter((r) => r.path.startsWith("/api/v1/sync"));
+    expect(syncs.length).toBeGreaterThan(0);
+    expect(syncs.every((r) => r.path.includes(`vault_ids=${encodeURIComponent(loginVault().id)}`))).toBe(true);
+  });
+
+  it("保存場所は、何かを書く前に TRUSTED_CONTEXTS に絞る", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    expect(platform.local.accessLevel).toBe("TRUSTED_CONTEXTS");
+    expect(platform.session.accessLevel).toBe("TRUSTED_CONTEXTS");
+    expect(platform.local.log[0]).toBe("<TRUSTED_CONTEXTS>");
+    expect(platform.session.log[0]).toBe("<TRUSTED_CONTEXTS>");
+  });
+
+  it("絞れなければ起動せず、何も書かない", async () => {
+    platform.local.failAccessLevel = true;
+    const c = new Controller(platform);
+    const res = await call(c, loginRequest());
+    expect(res.ok).toBe(false);
+    expect(platform.local.values.size).toBe(0);
+    expect(platform.session.values.size).toBe(0);
+  });
+
+  it("応答と保存場所に、マスターパスワード・Master Key・アイテムの値を出さない", async () => {
+    const c = new Controller(platform);
+    const res = await signIn(c);
+    const everything = JSON.stringify(res) + JSON.stringify([...platform.local.values]) + JSON.stringify([...platform.session.values]);
+    expect(everything).not.toContain(PASSWORD);
+    expect(everything).not.toContain("site-password-1");
+    expect(everything).not.toContain("prod-secret-1");
+  });
+
+  it("「Secret Key を保存しない」を選ぶと置かず、ロックの解除のたびに聞く", async () => {
+    const c = new Controller(platform);
+    await call(c, loginRequest({ storeSecretKey: false }));
+    await call(c, { type: "select", vaultIds: [loginVault().id] });
+    expect(stored().account.secretKey).toBeNull();
+    await call(c, { type: "lock" });
+    const missing = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(missing.ok).toBe(false);
+    expect(missing.view.secretKeyStored).toBe(false);
+    const ok = await call(c, { type: "unlock", password: PASSWORD, secretKey: seeded.secretKey });
+    expect(ok.view.status).toBe("unlocked");
+  });
+
+  it("選ぶ画面をキャンセルすると、開いた鍵を捨て、普通のセッションをログアウトする", async () => {
+    const c = new Controller(platform);
+    await call(c, loginRequest());
+    const res = await call(c, { type: "cancelSelect" });
+    expect(res.view.status).toBe("signedOut");
+    const full = [...server.sessions.values()].filter((s) => s.scope === null);
+    expect(full.filter((s) => !s.revoked)).toHaveLength(1); // seed の「別の端末」だけ
+  });
+
+  it("選ぶ画面は時間が経つと閉じる", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const c = new Controller(platform);
+    await call(c, loginRequest());
+    expect(c.status()).toBe("selecting");
+    await vi.advanceTimersByTimeAsync(SELECTING_TIMEOUT_MS + 1);
+    expect(c.status()).toBe("signedOut");
+  });
+
+  it("選び直すと、古い拡張用のセッションを失効させ、外した Vault の鍵と平文を捨てる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const oldId = stored().account.sessionId!;
+    const re = await call(c, loginRequest({ secretKey: null }));
+    expect(re.view.status).toBe("selecting");
+    // 今選んでいる Vault に印を付けて出す。
+    expect(re.view.candidates.find((v) => v.id === loginVault().id)?.selected).toBe(true);
+    const res = await call(c, { type: "select", vaultIds: [secretVault().id] });
+    expect(res.view.items.map((i) => i.title)).toEqual(["Prod key"]);
+    expect(server.sessions.get(oldId)!.revoked).toBe(true);
+    const { account, unlock } = stored();
+    expect(account.vaultIds).toEqual([secretVault().id]);
+    expect(Object.keys(unlock!.vaultKeys)).toEqual([secretVault().id]);
+    // 外した Vault の確認済みの基準は残す。
+    const known = JSON.parse(String(platform.local.read(`known:${BASE}|${EMAIL}`)));
+    expect(Object.keys(known.vaults)).toContain(loginVault().id);
+  });
+
+  it("開けない Vault・空の選択は断る", async () => {
+    const c = new Controller(platform);
+    await call(c, loginRequest());
+    expect((await call(c, { type: "select", vaultIds: [] })).ok).toBe(false);
+    expect((await call(c, { type: "select", vaultIds: ["unknown"] })).ok).toBe(false);
+    expect(c.status()).toBe("selecting");
+  });
+
+  it("サーバの URL は https（http は localhost）だけを受け付ける", async () => {
+    const c = new Controller(platform);
+    const before = server.requests.length;
+    const res = await call(c, loginRequest({ serverUrl: "http://serk.example.com" }));
+    expect(res.ok).toBe(false);
+    expect(server.requests).toHaveLength(before);
+  });
+});
+
+describe("鍵の置き場と、service worker の再起動", () => {
+  it("止められたあと起きると、chrome.storage.session の鍵で解錠したまま戻る", async () => {
+    await signIn(new Controller(platform));
+    const restarted = new Controller(platform);
+    const res = await call(restarted, { type: "getState" });
+    expect(res.view.status).toBe("unlocked");
+    await vi.waitFor(async () => expect((await call(restarted, { type: "getState" })).view.items.map((i) => i.title)).toEqual(["Example"]));
+  });
+
+  it("起きたときにロックの期限が過ぎていれば、鍵を戻さずにロックする", async () => {
+    await signIn(new Controller(platform));
+    platform.clock.now += 15 * 60 * 1000;
+    const restarted = new Controller(platform);
+    // 起きたときの処理だけで、鍵を戻さずにロックする。
+    await restarted.start();
+    expect(restarted.status()).toBe("locked");
+    expect(restarted.holdsVaultKey(loginVault().id)).toBe(false);
+    const res = await call(restarted, { type: "getState" });
+    expect(res.view.status).toBe("locked");
+    expect(res.view.notices).toEqual([LOCKED_IDLE]);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+  });
+
+  it("ブラウザを閉じると（session が消える）、次はロックの解除からになる", async () => {
+    await signIn(new Controller(platform));
+    platform.session.closeBrowser();
+    const restarted = new Controller(platform);
+    const res = await call(restarted, { type: "getState" });
+    expect(res.view.status).toBe("locked");
+    const unlocked = await call(restarted, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(unlocked.view.status).toBe("unlocked");
+    expect(unlocked.view.items.map((i) => i.title)).toEqual(["Example"]);
+  });
+});
+
+describe("ロック", () => {
+  it("手動でロックすると、鍵と平文を捨て、session の鍵を消す。マスターパスワードで解除できる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const locked = await call(c, { type: "lock" });
+    expect(locked.view.status).toBe("locked");
+    expect(locked.view.items).toEqual([]);
+    expect(locked.view.vaults).toEqual([]);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+    expect(platform.session.read(SESSION_LAST_ACTIVE)).toBeUndefined();
+
+    const wrong = await call(c, { type: "unlock", password: "wrong", secretKey: null });
+    expect(wrong).toMatchObject({ ok: false, error: WRONG_PASSWORD });
+    const ok = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(ok.view.status).toBe("unlocked");
+    expect(ok.view.items.map((i) => i.title)).toEqual(["Example"]);
+  });
+
+  it("操作が無いまま 15 分経つと、定期の確認でロックする。操作すると期限が延びる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    platform.clock.now += 10 * 60 * 1000;
+    await call(c, { type: "getState" });
+    expect(platform.lockAt).toBe(platform.clock.now + 15 * 60 * 1000);
+    platform.clock.now += 10 * 60 * 1000;
+    await c.onAlarm();
+    expect(c.status()).toBe("unlocked");
+    platform.clock.now += 5 * 60 * 1000;
+    await c.onAlarm();
+    expect(c.status()).toBe("locked");
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+  });
+
+  it("自動ロックの時間を変えられる（WebUI と同じ選択肢だけ）", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    expect((await call(c, { type: "setAutoLock", minutes: 7 })).ok).toBe(false);
+    const res = await call(c, { type: "setAutoLock", minutes: 1 });
+    expect(res.view.autoLockMinutes).toBe(1);
+    platform.clock.now += 61 * 1000;
+    await c.onAlarm();
+    expect(c.status()).toBe("locked");
+  });
+
+  it("端末がロックされたらロックする", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await c.onDeviceLocked();
+    expect(c.status()).toBe("locked");
+    expect(c.view().notices).toEqual([LOCKED_DEVICE]);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+  });
+
+  it("解錠のあいだにロックされたら、鍵を保存場所に残さない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    const release = server.hold((m, p) => m === "GET" && p.startsWith("/api/v1/vaults/"));
+    const unlocking = call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    await vi.waitFor(() => expect(server.requests.some((r) => r.path.startsWith(`/api/v1/vaults/${loginVault().id}`))).toBe(true));
+    await call(c, { type: "lock" });
+    release();
+    const res = await unlocking;
+    expect(res.ok).toBe(false);
+    expect(c.status()).toBe("locked");
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+  });
+
+  it("鍵を session に書いているあいだにロックされたら、書いた鍵を消す", async () => {
+    const c = new Controller(platform);
+    await call(c, loginRequest());
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered = false;
+    platform.session.beforeSet = async (key) => {
+      if (key !== SESSION_UNLOCK) return;
+      entered = true;
+      await gate;
+    };
+    const selecting = call(c, { type: "select", vaultIds: [loginVault().id] });
+    await vi.waitFor(() => expect(entered).toBe(true));
+    const lock = c.lock(null);
+    platform.session.beforeSet = null;
+    release();
+    await Promise.all([selecting, lock]);
+    expect(c.status()).toBe("locked");
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+  });
+
+  it("ログアウトすると、拡張用のセッションを失効させてアカウントを消す（基準は残す）", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const sessionId = stored().account.sessionId!;
+    const res = await call(c, { type: "logout" });
+    expect(res.view.status).toBe("signedOut");
+    expect(server.sessions.get(sessionId)!.revoked).toBe(true);
+    expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
+    expect(platform.local.read(`known:${BASE}|${EMAIL}`)).toBeDefined();
+  });
+});
+
+describe("同期・鍵の世代・巻き戻し", () => {
+  it("別の端末が鍵をローテーションしたら、古い鍵と平文を捨て、解錠し直すと新しい鍵で読める", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const epoch = await seeded.other.rotate(loginVault().id);
+    expect(epoch).toBe(2);
+
+    const synced = await call(c, { type: "sync" });
+    expect(synced.view.vaults[0]!.state).toBe("needsUnlock");
+    expect(synced.view.items).toEqual([]);
+    expect(synced.view.notices).toContain(KEY_ROTATED);
+    // 古い鍵は session からも消した。
+    expect(stored().unlock!.vaultKeys[loginVault().id]).toBeUndefined();
+
+    const res = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(res.view.vaults[0]!.state).toBe("ok");
+    expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
+    expect(stored().unlock!.vaultKeys[loginVault().id]!.keyEpoch).toBe(2);
+  });
+
+  it("確かめた鍵の世代より古いラップ済み鍵をサーバが返したら、使わずに知らせる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const before = structuredClone(server.vaults.get(loginVault().id)!);
+    await seeded.other.rotate(loginVault().id);
+    await call(c, { type: "sync" });
+    await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    // サーバが、ローテーションの前の Vault の行（鍵の世代 1）に戻した。
+    const seq = ++server.seq;
+    server.vaults.set(loginVault().id, { ...before, version: seq, sync_cursor: seq });
+    const res = await call(c, { type: "sync" });
+    expect(res.view.vaults[0]!.state).toBe("rollback");
+    expect(res.view.items).toEqual([]);
+    expect(res.view.notices).toContain(ROLLBACK);
+    // ロックを解除し直しても、古い鍵は開かない。
+    const again = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(again.view.vaults[0]!.state).toBe("rollback");
+  });
+
+  it("選ぶ画面でも、確かめた鍵の世代より古い Vault は開かずに出さない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const before = structuredClone(server.vaults.get(loginVault().id)!);
+    await seeded.other.rotate(loginVault().id);
+    await call(c, { type: "sync" });
+    await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    const seq = ++server.seq;
+    server.vaults.set(loginVault().id, { ...before, version: seq, sync_cursor: seq });
+    const res = await call(c, loginRequest({ secretKey: null }));
+    expect(res.view.candidates.map((v) => v.id)).toEqual([secretVault().id]);
+  });
+
+  it("確かめた版番号より古いアイテムをサーバが返したら、候補から外して知らせる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const itemId = loginVault().items[0]!.id;
+    const key = `${loginVault().id}/${itemId}`;
+    const old = structuredClone(server.items.get(key)!);
+    await seeded.other.updateItem(loginVault().id, itemId, loginPayload("Example（新）", "alice", "site-password-2"));
+    expect((await call(c, { type: "sync" })).view.items.map((i) => i.title)).toEqual(["Example（新）"]);
+    const seq = ++server.seq;
+    server.items.set(key, { ...old, version: seq });
+    const res = await call(c, { type: "sync" });
+    expect(res.view.items).toEqual([]);
+    expect(res.view.notices).toContain(ROLLBACK);
+  });
+
+  it("基準はロックとログインし直しをまたいで残る", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const itemId = loginVault().items[0]!.id;
+    const key = `${loginVault().id}/${itemId}`;
+    const old = structuredClone(server.items.get(key)!);
+    await seeded.other.updateItem(loginVault().id, itemId, loginPayload("Example（新）", "alice", "site-password-2"));
+    await call(c, { type: "sync" });
+    await call(c, { type: "logout" });
+    // 別の service worker（ブラウザを開き直した）で、ログインし直す。
+    const seq = ++server.seq;
+    server.items.set(key, { ...old, version: seq });
+    const fresh = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    await call(fresh, loginRequest());
+    const res = await call(fresh, { type: "select", vaultIds: [loginVault().id] });
+    expect(res.view.items).toEqual([]);
+    expect(res.view.notices).toContain(ROLLBACK);
+  });
+
+  it("410 を受けたら全件を取り直す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await seeded.other.updateItem(loginVault().id, loginVault().items[0]!.id, loginPayload("Example（新）", "alice", "x"));
+    server.tombstoneFloor = server.seq + 1;
+    const res = await call(c, { type: "sync" });
+    expect(res.ok).toBe(true);
+    expect(res.view.items.map((i) => i.title)).toEqual(["Example（新）"]);
+  });
+
+  it("範囲の Vault が削除されたら、鍵と平文を捨てる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const v = server.vaults.get(loginVault().id)!;
+    await seeded.other.api.deleteVault(v.id, v.version, v.sync_cursor);
+    const res = await call(c, { type: "sync" });
+    expect(res.view.vaults[0]!.state).toBe("missing");
+    expect(res.view.items).toEqual([]);
+    expect(stored().unlock!.vaultKeys[loginVault().id]).toBeUndefined();
+  });
+});
+
+describe("セッションの期限切れ", () => {
+  it("拡張用のセッションが失効したらロックし、ログインし直すと選んである Vault で発行し直す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const oldId = stored().account.sessionId!;
+    server.sessions.get(oldId)!.revoked = true;
+    const res = await call(c, { type: "sync" });
+    expect(res.ok).toBe(false);
+    expect(c.status()).toBe("needsLogin");
+    expect(c.view().notices).toEqual([SESSION_EXPIRED]);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+
+    const again = await call(c, loginRequest({ secretKey: null, reselect: false }));
+    expect(again.view.status).toBe("unlocked");
+    expect(again.view.items.map((i) => i.title)).toEqual(["Example"]);
+    expect(stored().account.sessionId).not.toBe(oldId);
+  });
+});
+
+describe("ロックとの競合・ログアウト・アカウントの切り替え（レビューの指摘）", () => {
+  it("拡張用のセッションの発行を待つあいだにロックされたら、鍵を戻さずにロックのまま、新しいトークンだけを置く", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const oldId = stored().account.sessionId!;
+    await call(c, loginRequest({ secretKey: null }));
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/auth/extension-sessions", true);
+    const selecting = call(c, { type: "select", vaultIds: [loginVault().id] });
+    await vi.waitFor(() => expect(server.requests.some((r) => r.path === "/api/v1/auth/extension-sessions" && r.body !== undefined && (r.body as { replaces?: string }).replaces === oldId)).toBe(true));
+    await c.onDeviceLocked();
+    release();
+    await selecting;
+    expect(c.status()).toBe("locked");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+    // 古いセッションは失効し、新しいセッションのトークンで解錠できる。
+    expect(server.sessions.get(oldId)!.revoked).toBe(true);
+    expect(stored().account.sessionId).not.toBe(oldId);
+    const res = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
+  });
+
+  it("service worker が起き直したあと、ロック中にログアウトしても、サーバのセッションを失効させる", async () => {
+    await signIn(new Controller(platform));
+    const sessionId = stored().account.sessionId!;
+    platform.session.closeBrowser();
+    const restarted = new Controller(platform);
+    expect((await call(restarted, { type: "getState" })).view.status).toBe("locked");
+    await call(restarted, { type: "logout" });
+    expect(server.sessions.get(sessionId)!.revoked).toBe(true);
+    expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
+  });
+
+  it("別のアカウントでログインして選ぶ画面を閉じても、今のアカウントの基準で巻き戻しを検知する", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const itemId = loginVault().items[0]!.id;
+    const key = `${loginVault().id}/${itemId}`;
+    const old = structuredClone(server.items.get(key)!);
+    await seeded.other.updateItem(loginVault().id, itemId, loginPayload("Example（新）", "alice", "x"));
+    await call(c, { type: "sync" });
+    const b = await seedAccount(BASE, "other@example.com", PASSWORD, [{ name: "B", items: [] }]);
+    await call(c, loginRequest({ email: "other@example.com", secretKey: b.secretKey }));
+    await call(c, { type: "cancelSelect" });
+    const seq = ++server.seq;
+    server.items.set(key, { ...old, version: seq });
+    const res = await call(c, { type: "sync" });
+    expect(res.view.items).toEqual([]);
+    expect(res.view.notices).toContain(ROLLBACK);
+  });
+
+  it("消して同じ ID で作り直した Vault は、古い削除の記録で捨てない", async () => {
+    const v = server.vaults.get(loginVault().id)!;
+    await seeded.other.api.deleteVault(v.id, v.version, v.sync_cursor);
+    const kr = seeded.other.keyring;
+    kr.forget_vault(v.id);
+    const wrapped = kr.create_vault_key(v.id);
+    const meta = jsonBytes({ name: "作り直した Vault", description: "" });
+    const gen = (await seeded.other.api.masterKdf()).master_key_generation;
+    await seeded.other.api.createVault({ id: v.id, encrypted_metadata: kr.encrypt_vault_metadata(v.id, meta), wrapped_key: wrapped, master_key_generation: gen });
+    const c = new Controller(platform);
+    await call(c, loginRequest());
+    const res = await call(c, { type: "select", vaultIds: [v.id] });
+    expect(res.view.vaults).toEqual([{ id: v.id, name: "作り直した Vault", itemCount: 0, state: "ok" }]);
+    expect(c.holdsVaultKey(v.id)).toBe(true);
+    // 全件の同期をやり直しても（解錠し直し）、捨てない。
+    await call(c, { type: "lock" });
+    const again = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(again.view.vaults[0]!.state).toBe("ok");
+  });
+
+  it("解錠の途中で端末がロックされたら、その解錠を使わない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    const release = server.hold((m, p) => m === "GET" && p.startsWith("/api/v1/vaults/"));
+    const unlocking = call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    await vi.waitFor(() => expect(server.requests.some((r) => r.path.startsWith(`/api/v1/vaults/${loginVault().id}`))).toBe(true));
+    await c.onDeviceLocked();
+    release();
+    expect((await unlocking).ok).toBe(false);
+    expect(c.status()).toBe("locked");
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+  });
+
+  it("開ける Vault が 1 つも無ければ、解錠にしない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    const v = server.vaults.get(loginVault().id)!;
+    await seeded.other.api.deleteVault(v.id, v.version, v.sync_cursor);
+    const res = await call(c, { type: "unlock", password: "wrong", secretKey: null });
+    expect(res).toMatchObject({ ok: false, error: NO_VAULT });
+    expect(c.status()).toBe("locked");
+  });
+
+  it("解錠中に選び直し、発行を待つあいだに選ぶ画面を閉じたら、古い範囲の鍵と平文を捨ててロックにする", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, loginRequest({ secretKey: null }));
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/auth/extension-sessions", true);
+    const selecting = call(c, { type: "select", vaultIds: [secretVault().id] });
+    await vi.waitFor(() => expect(server.requests.some((r) => r.path === "/api/v1/auth/extension-sessions")).toBe(true));
+    await call(c, { type: "cancelSelect" });
+    release();
+    await selecting;
+    expect(c.status()).toBe("locked");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(c.view().items).toEqual([]);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+    expect(stored().account.vaultIds).toEqual([secretVault().id]);
+    const res = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(res.view.items.map((i) => i.title)).toEqual(["Prod key"]);
+  });
+});
+
+describe("起動の失敗と、届かなかった失効（lead の判断依頼 2）", () => {
+  it("起動に失敗していても、端末のロックで chrome.storage.session の鍵を消す", async () => {
+    await signIn(new Controller(platform));
+    expect(platform.session.read(SESSION_UNLOCK)).toBeDefined();
+    const broken = new Controller({ ...platform, loadWasm: () => Promise.reject(new Error("load failed")) });
+    expect((await call(broken, { type: "getState" })).ok).toBe(false);
+    await broken.onDeviceLocked();
+    expect(platform.session.values.size).toBe(0);
+    // 次に起きても、鍵は戻らない。
+    const restarted = new Controller(platform);
+    expect((await call(restarted, { type: "getState" })).view.status).toBe("locked");
+  });
+
+  it("ログアウトの失効が届かなければ local に残し、次に起きたときに送り直して消す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const sessionId = stored().account.sessionId!;
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
+    await call(c, { type: "logout" });
+    expect(server.sessions.get(sessionId)!.revoked).toBe(false);
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toEqual([{ serverUrl: BASE, refreshToken: expect.any(String), addedAt: expect.any(Number) }]);
+    expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
+
+    const restarted = new Controller(platform);
+    await call(restarted, { type: "getState" });
+    await vi.waitFor(() => expect(server.sessions.get(sessionId)!.revoked).toBe(true));
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+  });
+
+  it("選んだあとの普通のセッションのログアウトが届かなければ、次の同期の前に送り直す", async () => {
+    const c = new Controller(platform);
+    await call(c, loginRequest());
+    const full = [...server.sessions.entries()].filter(([, v]) => v.scope === null && !v.revoked).map(([k]) => k);
+    // 選んだ直後の送信と、そのあとの同期の前の送り直しの両方を落とす。
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
+    await call(c, { type: "select", vaultIds: [loginVault().id] });
+    // 普通のセッションのトークンはディスクに置かない（メモリの中だけで送り直す）。
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined();
+    const ext = stored().account.sessionId!;
+    const unrevokedFull = full.filter((id) => !server.sessions.get(id)!.revoked && id !== ext);
+    // seed の「別の端末」と、ログアウトが届かなかった拡張の普通のセッション。
+    expect(unrevokedFull).toHaveLength(2);
+    await call(c, { type: "sync" });
+    await vi.waitFor(() => expect(full.filter((id) => !server.sessions.get(id)!.revoked)).toHaveLength(1));
+  });
+
+  it("失効させるセッションがもう使えなければ（リフレッシュも 401）、送り直しをやめて消す", async () => {
+    await platform.local.set({ [LOCAL_REVOCATIONS]: [{ serverUrl: BASE, refreshToken: "refresh-unknown", addedAt: platform.clock.now }] });
+    const c = new Controller(platform);
+    await call(c, { type: "getState" });
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+  });
+
+  it("リフレッシュが一時的に失敗（5xx・通信）したら、失効済みとみなさずに残す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const sessionId = stored().account.sessionId!;
+    await platform.session.remove([SESSION_ACCESS_TOKEN]);
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/refresh", "server");
+    await call(c, { type: "logout" });
+    expect(server.sessions.get(sessionId)!.revoked).toBe(false);
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toHaveLength(1);
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/refresh", "network");
+    const second = new Controller(platform);
+    await call(second, { type: "getState" });
+    await vi.waitFor(() => expect(server.requests.filter((r) => r.path === "/api/v1/auth/refresh").length).toBeGreaterThanOrEqual(2));
+    expect(server.sessions.get(sessionId)!.revoked).toBe(false);
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toHaveLength(1);
+    const third = new Controller(platform);
+    await call(third, { type: "getState" });
+    await vi.waitFor(() => expect(server.sessions.get(sessionId)!.revoked).toBe(true));
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+  });
+
+  it("リフレッシュだけが通り失効が届かなかったら、送り直し（使用済みのトークン）でセッションが失効する", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const sessionId = stored().account.sessionId!;
+    await platform.session.remove([SESSION_ACCESS_TOKEN]);
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
+    await call(c, { type: "logout" });
+    expect(server.sessions.get(sessionId)!.revoked).toBe(false);
+    const restarted = new Controller(platform);
+    await call(restarted, { type: "getState" });
+    await vi.waitFor(() => expect(server.sessions.get(sessionId)!.revoked).toBe(true));
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+  });
+
+  it("置いてから 30 日を過ぎた失効のセッションは、送らずに消す", async () => {
+    await platform.local.set({ [LOCAL_REVOCATIONS]: [{ serverUrl: BASE, refreshToken: "refresh-old", addedAt: platform.clock.now - REVOCATION_MAX_AGE_MS - 1 }] });
+    const c = new Controller(platform);
+    await call(c, { type: "getState" });
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+    expect(server.requests.some((r) => r.path === "/api/v1/auth/refresh")).toBe(false);
+  });
+
+  it("同じセッションの失効を、送っている最中に 2 か所から送らない", async () => {
+    const c = new Controller(platform);
+    await call(c, loginRequest());
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/auth/logout");
+    await call(c, { type: "select", vaultIds: [loginVault().id] });
+    await call(c, { type: "sync" });
+    // 選んだ直後の送信（普通のセッションのアクセストークンでの失効）が止まっているあいだ、同期の前の
+    // 送り直しは同じトークンを送らない（送れば、リフレッシュトークンでの取り替えが走る）。
+    expect(server.requests.filter((r) => r.path === "/api/v1/auth/logout")).toHaveLength(1);
+    expect(server.requests.some((r) => r.path === "/api/v1/auth/refresh")).toBe(false);
+    release();
+  });
+});

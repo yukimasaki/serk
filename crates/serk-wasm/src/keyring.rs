@@ -30,6 +30,8 @@ pub struct Keyring {
     /// ローテーション中の新しい Vault Key（ローテーションの `handle` ごとに、Vault の ID・
     /// 鍵の世代と一緒に持つ。ADR 0013）。
     rotations: BTreeMap<String, (String, u64, SymmetricKey)>,
+    /// Master Key を捨て、Vault Key だけで動く鍵束（ブラウザ拡張。ADR 0014 の 2・5）。
+    vault_only: bool,
 }
 
 fn locked() -> JsError {
@@ -66,7 +68,7 @@ impl Keyring {
     }
 
     fn vault_key(&self, vault_id: &str) -> Result<&SymmetricKey, JsError> {
-        if self.master.is_none() {
+        if self.master.is_none() && !self.vault_only {
             return Err(locked());
         }
         self.vaults.get(vault_id).ok_or_else(unknown_vault)
@@ -82,6 +84,7 @@ impl Keyring {
             auth: Some(auth_key),
             vaults: BTreeMap::new(),
             rotations: BTreeMap::new(),
+            vault_only: false,
         }
     }
 
@@ -92,6 +95,7 @@ impl Keyring {
             auth: None,
             vaults: BTreeMap::new(),
             rotations: BTreeMap::new(),
+            vault_only: false,
         }
     }
 }
@@ -147,6 +151,64 @@ impl Keyring {
         self.auth = None;
         self.vaults.clear();
         self.rotations.clear();
+        self.vault_only = false;
+    }
+
+    /// 開いた Vault Key だけを残し、Master Key・Auth Key・ローテーション中の鍵をゼロ化して捨てる
+    /// （ブラウザ拡張。選んだ Vault の鍵を開いたあと。ADR 0014 の 2）。
+    ///
+    /// このあとは Vault Key での暗号化・復号だけができ、Vault Key を開く・作る操作はエラーになる。
+    pub fn drop_master(&mut self) -> Result<(), JsError> {
+        if self.master.is_none() {
+            return Err(locked());
+        }
+        self.master = None;
+        self.auth = None;
+        self.rotations.clear();
+        self.vault_only = true;
+        Ok(())
+    }
+
+    /// Vault Key だけを持つ、空の鍵束を作る（ブラウザ拡張の service worker が起きたとき、
+    /// `chrome.storage.session` の鍵を [`Keyring::import_vault_key`] で戻すため。ADR 0014 の 5）。
+    pub fn vault_only() -> Keyring {
+        Self {
+            master: None,
+            auth: None,
+            vaults: BTreeMap::new(),
+            rotations: BTreeMap::new(),
+            vault_only: true,
+        }
+    }
+
+    /// Master Key を持たない鍵束（[`Keyring::drop_master`] のあと、[`Keyring::vault_only`]）。
+    pub fn is_vault_only(&self) -> bool {
+        self.vault_only
+    }
+
+    /// Vault Key のバイト列を返す（ブラウザ拡張が `chrome.storage.session` に置くため。ADR 0014 の 5）。
+    ///
+    /// Master Key を持たない鍵束でだけ使える（WebUI の鍵束からは取り出せない）。受け取った側は、
+    /// 置いたらすぐに `fill(0)` すること。
+    pub fn export_vault_key(&self, vault_id: &str) -> Result<Uint8Array, JsError> {
+        if !self.vault_only {
+            return Err(JsError::new("この鍵束からは Vault Key を取り出せません"));
+        }
+        let key = self.vaults.get(vault_id).ok_or_else(unknown_vault)?;
+        Ok(Uint8Array::from(key.as_bytes().as_slice()))
+    }
+
+    /// [`Keyring::export_vault_key`] で取り出した Vault Key を鍵束に戻す。`key` は 32 バイト。
+    ///
+    /// Master Key を持たない鍵束でだけ使える。`key` は呼び出し側で `fill(0)` すること。
+    pub fn import_vault_key(&mut self, vault_id: &str, key: &Uint8Array) -> Result<(), JsError> {
+        if !self.vault_only {
+            return Err(JsError::new("この鍵束には Vault Key を戻せません"));
+        }
+        let bytes = copy_in(key);
+        let key = SymmetricKey::from_slice(&bytes).map_err(to_js_error)?;
+        self.vaults.insert(vault_id.to_owned(), key);
+        Ok(())
     }
 
     /// ラップ済みの Vault Key を Master Key で取り出し、鍵束に入れる。
@@ -349,7 +411,7 @@ impl Keyring {
 
     /// Vault Key を持っている。
     pub fn has_vault(&self, vault_id: &str) -> bool {
-        self.master.is_some() && self.vaults.contains_key(vault_id)
+        (self.master.is_some() || self.vault_only) && self.vaults.contains_key(vault_id)
     }
 
     /// 今の Vault Key だけを捨てる（同期で開き直す前）。ローテーション中の新しい鍵は残す。
@@ -497,6 +559,35 @@ mod tests {
         assert!(!kr.is_unlocked());
         assert!(!kr.has_vault("v1"));
         assert!(kr.vaults.is_empty());
+    }
+
+    #[test]
+    fn drop_master_keeps_only_vault_keys() {
+        let mut kr = keyring();
+        let vk = serk_core::generate_vault_key().unwrap();
+        let wrapped = serk_core::wrap_vault_key(kr.master().ok().unwrap(), "v1", 1, &vk).unwrap();
+        kr.unlock_vault_inner("v1", &wrapped.to_string()).unwrap();
+        assert!(!kr.is_vault_only());
+
+        kr.drop_master().ok().unwrap();
+        assert!(kr.master.is_none());
+        assert!(kr.auth.is_none());
+        assert!(kr.is_vault_only());
+        assert!(kr.has_vault("v1"));
+        assert!(kr.vault_key("v1").is_ok());
+
+        kr.clear();
+        assert!(!kr.is_vault_only());
+        assert!(!kr.has_vault("v1"));
+        assert!(kr.vaults.is_empty());
+    }
+
+    #[test]
+    fn vault_only_keyring_has_no_master() {
+        let kr = Keyring::vault_only();
+        assert!(kr.is_vault_only());
+        assert!(!kr.is_unlocked());
+        assert!(!kr.has_vault("v1"));
     }
 
     impl Keyring {

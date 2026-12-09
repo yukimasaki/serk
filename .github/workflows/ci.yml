@@ -110,6 +110,78 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  extension:
+    name: Chrome 拡張（typecheck・lint・test・build・e2e）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # e2e を走らせるかを、変わったファイルで決めるため
+          fetch-depth: 0
+      # 拡張は serk-wasm（web/scripts/build-wasm.sh）と、WebUI の共有コード（web/src）を使う
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo.lock の wasm-bindgen のバージョンを読む
+        id: wasm-bindgen
+        working-directory: .
+        run: |
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
+      - uses: oven-sh/setup-bun@v2
+      - name: bun install
+        run: bun install --frozen-lockfile
+      - name: tsc --noEmit
+        run: bun run typecheck
+      - name: lint
+        run: bun run lint
+      - name: test
+        run: bun run test
+      - name: build
+        run: bun run build
+      # e2e：ビルドした拡張を Chromium に読み込ませ、手元の serk-server に対して通す。
+      # 拡張・共有する WebUI のコード・serk-wasm・serk-core・serk-server を変えたときだけ走らせる
+      # （それらのビルドに効く Cargo.lock・Cargo.toml・rust-toolchain.toml・WASM のビルドのスクリプトと、
+      # このワークフローを変えたときも走らせる）。決められなければ走らせる。
+      - name: e2e が要るかを決める
+        id: e2e
+        working-directory: .
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            base=$(git merge-base "origin/$BASE_REF" HEAD) || { echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          elif [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base="$BEFORE"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$base" HEAD | grep -qE '^(extension/|web/src/|crates/serk-wasm/|crates/serk-core/|crates/serk-server/|Cargo\.lock$|Cargo\.toml$|rust-toolchain\.toml$|web/scripts/build-wasm\.sh$|\.github/workflows/ci\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: cargo build -p serk-server
+        if: steps.e2e.outputs.run == 'true'
+        working-directory: .
+        run: cargo build -p serk-server
+      - name: Playwright の Chromium を入れる
+        if: steps.e2e.outputs.run == 'true'
+        run: bunx playwright install --with-deps chromium
+      - name: e2e
+        if: steps.e2e.outputs.run == 'true'
+        run: bun run e2e
+
   server-with-web:
     name: 統合確認（WebUI を埋め込んだ serk-server のビルド）
     runs-on: ubuntu-latest

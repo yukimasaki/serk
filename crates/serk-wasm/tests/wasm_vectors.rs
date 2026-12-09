@@ -579,3 +579,89 @@ fn registrable_domain_golden_vectors() {
         serk_core::public_suffix_list_version()
     );
 }
+
+/// ブラウザ拡張の鍵束（ADR 0014 の 2・5）：Master Key を捨てたあとも選んだ Vault の鍵で読め、
+/// 取り出した鍵を別の鍵束に戻しても同じ暗号文を読める。Master Key を持つ鍵束からは取り出せない。
+#[wasm_bindgen_test]
+fn vault_only_keyring_exports_and_imports_vault_keys() {
+    let master = serk_core::MasterKey::from_bytes([7u8; 32]);
+    let vk = serk_core::generate_vault_key().unwrap();
+    let wrapped = serk_core::wrap_vault_key(&master, "vault", 3, &vk).unwrap();
+    let payload: serk_core::ItemPayload = serde_json::from_slice(
+        br#"{"schema_version":1,"kind":"login","title":"t","tags":[],"notes":"","sections":[]}"#,
+    )
+    .unwrap();
+    let item_env = serk_core::encrypt_item(&vk, "vault", "item", 2, &payload)
+        .unwrap()
+        .to_string();
+
+    let v = &KDF_VECTOR;
+    let p = v.params();
+    let mut kr = serk_wasm::Keyring::derive(
+        &Uint8Array::from(v.password.as_bytes()),
+        &Uint8Array::from(decode_hex(v.secret_key_hex).as_slice()),
+        p.memory_kib,
+        p.iterations,
+        p.parallelism,
+        &Uint8Array::from(p.salt.as_slice()),
+    )
+    .unwrap();
+    // 導出した鍵束の Master Key ではこの Vault の鍵を開けないので、ネイティブで包み直す。
+    let own_master = serk_core::MasterKey::from_slice(&decode_hex(v.master_key_hex)).unwrap();
+    let own_wrapped = serk_core::wrap_vault_key(&own_master, "vault", 3, &vk).unwrap();
+    assert!(kr.unlock_vault("vault", 3, &wrapped.to_string()).is_err());
+    kr.unlock_vault("vault", 3, &own_wrapped.to_string())
+        .unwrap();
+
+    // Master Key を持つあいだは取り出せない（WebUI の鍵束からは取り出せない）。
+    assert!(kr.export_vault_key("vault").is_err());
+    assert!(
+        kr.import_vault_key("other", &Uint8Array::new_with_length(32))
+            .is_err()
+    );
+
+    kr.drop_master().unwrap();
+    assert!(kr.is_vault_only());
+    assert!(!kr.is_unlocked());
+    assert!(kr.take_auth_key().is_err());
+    // Master Key が無いので、Vault Key を開く・作ることはできない。
+    assert!(
+        kr.unlock_vault("vault", 3, &own_wrapped.to_string())
+            .is_err()
+    );
+    assert!(kr.create_vault_key("new").is_err());
+    assert!(kr.drop_master().is_err());
+    // 開いてある鍵での復号はできる。
+    assert!(kr.decrypt_item("vault", "item", 2, &item_env).is_ok());
+    assert!(kr.export_vault_key("missing").is_err());
+
+    let exported = kr.export_vault_key("vault").unwrap();
+    assert_eq!(exported.to_vec(), vk.as_bytes().to_vec());
+
+    let mut restored = serk_wasm::Keyring::vault_only();
+    assert!(
+        restored
+            .decrypt_item("vault", "item", 2, &item_env)
+            .is_err()
+    );
+    assert!(
+        restored
+            .import_vault_key("vault", &Uint8Array::new_with_length(31))
+            .is_err()
+    );
+    restored.import_vault_key("vault", &exported).unwrap();
+    assert!(restored.has_vault("vault"));
+    assert!(restored.decrypt_item("vault", "item", 2, &item_env).is_ok());
+    // 版番号の違う暗号文（巻き戻し）は、戻した鍵でも読まない。
+    assert!(
+        restored
+            .decrypt_item("vault", "item", 1, &item_env)
+            .is_err()
+    );
+
+    restored.forget_vault("vault");
+    assert!(!restored.has_vault("vault"));
+    restored.clear();
+    assert!(!restored.is_vault_only());
+    assert!(restored.import_vault_key("vault", &exported).is_err());
+}

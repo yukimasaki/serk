@@ -1,0 +1,206 @@
+/**
+ * テストのアカウントを、CLI・WebUI と同じ暗号（serk-wasm）で作る。モックサーバ（単体テスト）と、
+ * 手元の `serk-server`（e2e）の両方に使う。WASM は呼ぶ前に読み込んでおくこと。
+ *
+ * 「別の端末」の操作（アイテムの更新、Vault Key のローテーション）も、ここから普通のセッションで行う。
+ */
+import { ApiClient, type ServerItem, type ServerVault } from "@web/api/client";
+import { fromBase64Url, jsonBytes, randomBytes, randomId, toBase64Url, utf8 } from "@web/lib/encoding";
+import type { ItemPayload } from "@web/vault/types";
+import { KdfFirstStage, format_secret_key, generate_master_kdf_salt, generate_secret_key, type Keyring } from "@web/wasm";
+
+export type SeedVault = { name: string; items: { title: string; username: string; password: string }[] };
+
+export type Seeded = {
+  email: string;
+  password: string;
+  /** 表記した Secret Key（`XXXXX-...`）。 */
+  secretKey: string;
+  vaults: { id: string; name: string; items: { id: string; title: string; password: string }[] }[];
+  /** 普通のセッションでログインした「別の端末」。 */
+  other: OtherDevice;
+};
+
+export function loginPayload(title: string, username: string, password: string): ItemPayload {
+  return {
+    schema_version: 1,
+    kind: "login",
+    title,
+    tags: [],
+    notes: "",
+    sections: [
+      {
+        name: "",
+        fields: [
+          { name: "username", value: username, type: "text", protected: false },
+          { name: "password", value: password, type: "hidden", protected: true },
+          { name: "url", value: "https://example.com/login", type: "url", protected: false },
+        ],
+      },
+    ],
+  };
+}
+
+/** 普通のセッションでログインし、Master Key を持つ別の端末（CLI・WebUI の代わり）。 */
+export class OtherDevice {
+  constructor(
+    readonly api: ApiClient,
+    readonly keyring: Keyring,
+    private readonly masterGeneration: number,
+  ) {}
+
+  async vault(id: string): Promise<ServerVault> {
+    return this.api.vault(id);
+  }
+
+  /** 全件の同期で、Vault のアイテムの今の暗号文を取る。 */
+  async items(vaultId: string): Promise<ServerItem[]> {
+    const out = new Map<string, ServerItem>();
+    let since = 0;
+    let continuation: string | null = null;
+    for (;;) {
+      const page = await this.api.sync(since, continuation);
+      for (const i of page.items) if (i.vault_id === vaultId) out.set(i.id, i);
+      since = page.cursor;
+      continuation = page.continuation ?? null;
+      if (!page.has_more) break;
+    }
+    return [...out.values()];
+  }
+
+  /** アイテムの中身を書き換える（版番号を 1 進める）。 */
+  async updateItem(vaultId: string, itemId: string, payload: ItemPayload): Promise<ServerItem> {
+    const current = (await this.items(vaultId)).find((i) => i.id === itemId)!;
+    const v = await this.vault(vaultId);
+    const old = this.keyring.decrypt_item(vaultId, itemId, BigInt(current.revision), current.encrypted_payload);
+    const encryptedRevision = this.keyring.encrypt_item_revision(vaultId, itemId, BigInt(current.revision), old);
+    old.fill(0);
+    const bytes = jsonBytes(payload);
+    const encrypted = this.keyring.encrypt_item(vaultId, itemId, BigInt(current.revision + 1), bytes);
+    bytes.fill(0);
+    return this.api.updateItem(vaultId, itemId, current.version, {
+      encrypted_payload: encrypted,
+      revision: current.revision + 1,
+      encrypted_revision: encryptedRevision,
+      key_epoch: v.key_epoch,
+    });
+  }
+
+  /** Vault Key をローテーションする（ADR 0013）。新しい鍵の世代を返す。 */
+  async rotate(vaultId: string): Promise<number> {
+    const v = await this.vault(vaultId);
+    const next = v.key_epoch + 1;
+    const handle = `rotate-${vaultId}-${next}`;
+    const wrapped = this.keyring.begin_rotation(handle, vaultId, BigInt(next));
+    const metadata = this.keyring.reencrypt_vault_metadata(handle, v.encrypted_metadata);
+    const begun = await this.api.beginRotation(vaultId, v.version, {
+      key_epoch: next,
+      wrapped_key: wrapped,
+      encrypted_metadata: metadata,
+      master_key_generation: this.masterGeneration,
+    });
+    const items = new Map((await this.items(vaultId)).map((i) => [i.id, i]));
+    const pieces = begun.missing.map((id) => {
+      const item = items.get(id)!;
+      return {
+        id,
+        version: item.version,
+        encrypted_payload: this.keyring.reencrypt_item(handle, id, BigInt(item.revision), item.encrypted_payload),
+      };
+    });
+    if (pieces.length > 0) await this.api.stageRotation(vaultId, begun.rotation_id, pieces);
+    // 履歴（アイテムを更新したときのもの）も、足りなければ暗号化し直して送る。
+    for (let round = 0; round < 3; round++) {
+      const status = await this.api.rotation(vaultId);
+      if (!status || status.missing.length === 0) break;
+      await this.stageRevisions(handle, vaultId, begun.rotation_id, status.missing, items);
+    }
+    await this.api.commitRotation(vaultId, v.version, begun.rotation_id);
+    // 自分の鍵束も新しい鍵に切り替える。
+    this.keyring.close_vault(vaultId);
+    const after = await this.vault(vaultId);
+    this.keyring.unlock_vault(vaultId, BigInt(after.key_epoch), after.wrapped_key);
+    this.keyring.forget_rotation(handle);
+    return next;
+  }
+
+  private async stageRevisions(
+    handle: string,
+    vaultId: string,
+    rotationId: string,
+    missing: string[],
+    items: Map<string, ServerItem>,
+  ): Promise<void> {
+    const pieces = [];
+    for (const id of missing) {
+      const item = items.get(id);
+      if (!item) continue;
+      for (const r of await this.api.revisions(vaultId, id)) {
+        pieces.push({
+          id,
+          version: item.version,
+          revision_number: r.revision_number,
+          encrypted_payload: this.keyring.reencrypt_item_revision(handle, id, BigInt(r.revision_number), r.encrypted_payload),
+        });
+      }
+    }
+    if (pieces.length > 0) await this.api.stageRotation(vaultId, rotationId, pieces);
+  }
+}
+
+/**
+ * アカウントを登録し、Vault とアイテムを作る。サーバに第 2 段の目標があれば、第 2 段を持つ
+ * アカウントにする（WebUI の登録と同じ）。
+ */
+export async function seedAccount(baseUrl: string, email: string, password: string, vaults: SeedVault[]): Promise<Seeded> {
+  const api = new ApiClient({ baseUrl, credentials: "omit" });
+  const cost = await api.kdfParams(email);
+  const kdf = { memory_kib: cost.memory_kib, iterations: cost.iterations, parallelism: cost.parallelism, salt: toBase64Url(randomBytes(16)) };
+  const target = await api.registrationParams();
+  const masterKdf = target === null ? null : { ...target, salt: toBase64Url(generate_master_kdf_salt()) };
+
+  const secretBytes = generate_secret_key();
+  const secretKey = format_secret_key(secretBytes);
+  const pw = utf8(password);
+  const stage = KdfFirstStage.derive(pw, secretBytes, kdf.memory_kib, kdf.iterations, kdf.parallelism, fromBase64Url(kdf.salt));
+  pw.fill(0);
+  secretBytes.fill(0);
+  const auth = toBase64Url(stage.take_auth_key());
+  const keyring =
+    masterKdf === null
+      ? stage.keyring_v1()
+      : stage.keyring_v2(masterKdf.memory_kib, masterKdf.iterations, masterKdf.parallelism, fromBase64Url(masterKdf.salt));
+  stage.free();
+  await api.register(email, kdf, auth, masterKdf);
+  await api.login(email, auth, "seed");
+  const generation = (await api.masterKdf()).master_key_generation;
+
+  const created: Seeded["vaults"] = [];
+  for (const spec of vaults) {
+    const id = randomId();
+    const wrapped = keyring.create_vault_key(id);
+    const meta = jsonBytes({ name: spec.name, description: "" });
+    const vault = await api.createVault({
+      id,
+      encrypted_metadata: keyring.encrypt_vault_metadata(id, meta),
+      wrapped_key: wrapped,
+      master_key_generation: generation,
+    });
+    const items = [];
+    for (const item of spec.items) {
+      const itemId = randomId();
+      const bytes = jsonBytes(loginPayload(item.title, item.username, item.password));
+      await api.createItem(id, {
+        id: itemId,
+        encrypted_payload: keyring.encrypt_item(id, itemId, 1n, bytes),
+        revision: 1,
+        vault_generation: vault.generation,
+        key_epoch: 1,
+      });
+      bytes.fill(0);
+      items.push({ id: itemId, title: item.title, password: item.password });
+    }
+    created.push({ id, name: spec.name, items });
+  }
+  return { email, password, secretKey, vaults: created, other: new OtherDevice(api, keyring, generation) };
+}
