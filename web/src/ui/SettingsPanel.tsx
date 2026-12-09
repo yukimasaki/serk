@@ -91,6 +91,17 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
           </NativeSelect>
         </SettingsRow>
         <ClipboardReadRow />
+        <SettingsRow label="ライセンス">
+          {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
+          <a
+            href="/THIRD-PARTY-NOTICES.txt"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-body-medium text-primary underline"
+          >
+            第三者ライセンス
+          </a>
+        </SettingsRow>
       </div>
     </section>
   );

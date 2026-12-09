@@ -8,6 +8,7 @@
     "wasm": "bash ../web/scripts/build-wasm.sh",
     "dev": "bun run wasm && wxt",
     "build": "bun run wasm && tsc --noEmit && wxt build",
+    "postbuild": "test -s .output/chrome-mv3/THIRD-PARTY-NOTICES.txt || (echo '第三者ライセンスの一覧がありません。docs/release.md の「第三者ライセンスの一覧」で作ってください' >&2; exit 1)",
     "typecheck": "bun run wasm && tsc --noEmit",
     "lint": "eslint .",
     "test": "bun run wasm && vitest run",

@@ -73,7 +73,7 @@ pub const INSTALL_EXES: &[&str] = &[
     "serk-approver.exe",
     crate::native_host::HOST_EXE,
 ];
-/// 第三者ライセンスの一覧（`installer/THIRD-PARTY-NOTICES.txt`）。MSI が実行ファイルと一緒に置く。
+/// 第三者ライセンスの一覧。リリースのビルドが `third-party/generate.mjs` で作り（#120）、MSI が実行ファイルと一緒に置く。
 pub const THIRD_PARTY_NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
 /// MSI が `%ProgramFiles%\serk\` に置くもの：実行ファイル、WebView2 のローダー（承認の画面。#67）、
 /// 第三者ライセンスの一覧、ブラウザ拡張のホストのマニフェスト（ADR 0014 の 6）。`installer prepare`・`verify` は、
