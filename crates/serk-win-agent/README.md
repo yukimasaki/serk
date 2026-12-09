@@ -165,7 +165,7 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 | `serk-win-agent.exe service install` | 管理者 | `dev-tools` のときだけ。`%ProgramFiles%\serk\` を管理者だけが書けるフォルダとして作り、同じフォルダの `serk-win-agent.exe`・`serk-wsl-bridge.exe`・`serk-approver.exe` を写す（写す元のフォルダを管理者以外も書けるときは、警告を出して続ける）。サービス `serk-agent` を `NT SERVICE\serk-agent`・自動起動で登録し、`%ProgramData%\serk\agent\` を作り、イベントログのソース `serk-agent` を登録して起動する |
 | `serk-win-agent.exe service uninstall` | 管理者 | `dev-tools` のときだけ。`ImagePath` とアカウントが `install` の登録と同じサービスだけを止めて消し、写した実行ファイルとイベントログのソースの登録を消す。`%ProgramData%\serk\` は消さない |
 | `serk-win-agent.exe installer prepare` | MSI（SYSTEM） | ファイルを置く前に、`%ProgramFiles%\serk\` と `%ProgramData%\serk\agent\` を作るか確かめる。中に MSI が置くもの以外があるか、既にあるフォルダの所有者・DACL・リパースポイントが規則に合わなければ止まる（直さない。中身も消さない）。サービスの SID は、登録の前なので名前から計算する |
-| `serk-win-agent.exe enroll [--recreate] [--setup] [--policy <path>]` | 利用者が自分のアカウントで昇格して | Windows Hello の承認の鍵 `serk-approval-v1` を作り、SID と公開鍵を `enrollment.json` に書く。下の表のとおり、登録と鍵の状態で動きが変わる。同じ利用者の `enroll` は、名前付き mutex（`Global\serk-enroll-<SID>`）で 1 つずつ流れ、ほかに流れていれば止まる。`--policy` で利用者のフォルダに `policy.json` を置く（新しく登録するときだけ） |
+| `serk-win-agent.exe enroll [--recreate] [--setup] [--policy <path>]` | 利用者が自分のアカウントで昇格して | Windows Hello の承認の鍵 `serk-approval-v1` を作り、SID と公開鍵を `enrollment.json` に書く。下の表のとおり、登録と鍵の状態で動きが変わる。同じ利用者の `enroll` は、`%ProgramData%\serk\agent\.enroll-<SID>.lock` を共有なしで開いて 1 つずつ流れ、ほかに流れていれば止まる（名前付き mutex は、昇格していない利用者も `Global\` に先に作れるので使わない）。`--policy` で利用者のフォルダに `policy.json` を置く（新しく登録するときだけ） |
 | `serk-win-agent.exe selftest [unlock \| status \| delete-keys]` | 利用者（昇格しない） | `dev-tools` のときだけ。承認ヘルパーとブリッジの代わりに、サービスのパイプにつないで確認のウィンドウを出さずに署名し、解錠・送り直しの拒否・ロック・高機密の Vault（`res/selftest-policy.json`）の承認を確かめる。配布物には入れない |
 
 `enroll` の動き（`crate::installer::enroll_action`）：
@@ -177,7 +177,9 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 | ある | 登録と同じ公開鍵 | 止まる（登録済み） | 作り直して登録し直す | 何もせず成功 |
 | ある | 無い・登録と違う | 止まる | 作り直して登録し直す | 作り直して登録し直す |
 
-- 登録し直しても、封印した鍵とポリシーは残す。登録し直したら、動いているサービスを起動し直し、覚えている利用者の状態を読み直させる
+- 作り直すときは、同じ名前の鍵を置き換える形で作る（先に消すと、Windows Hello を取り消したときに登録した鍵が無くなるため）
+- 登録し直しても、封印した鍵とポリシーは残す。登録し直したら、動いているサービスを起動し直し、覚えている利用者の状態を読み直させる。
+  起動し直しが済むまで、利用者のフォルダに `restart.pending` を置き、起動し直しに失敗したときは、次の `enroll`（`--setup` を含む）が起動し直す
 - 読めない `enrollment.json` は書き直さずに止まる
 - アンインストールしても、`%ProgramData%\serk\` と利用者の承認の鍵は残る。入れ直したときに鍵を消していれば、`--setup` が作り直して登録し直す
 - 別の Windows ユーザーの登録を消すには、管理者がサービス `serk-agent` を止め、`%ProgramData%\serk\agent\<その利用者の SID>\` を消してから起動し直す（預けた鍵も消える）

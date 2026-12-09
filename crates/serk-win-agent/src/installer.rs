@@ -5,11 +5,11 @@
 //!   では引けない
 //! - [`check_install_entries`]：`%ProgramFiles%\serk` に、インストーラーが置くもの以外が無いか
 //! - [`enroll_action`]：`enroll` が、登録と Windows Hello の鍵の状態から何をするか
-//! - [`enroll_mutex_name`]：同じ利用者の `enroll` を直列にする名前付き mutex の名前
+//! - [`enroll_lock_file_name`]：同じ利用者の `enroll` を直列にするロックのファイルの名前
 
 use sha1::{Digest, Sha1};
 
-use crate::svcdata::{INSTALL_FILES, SID_ADMINISTRATORS, SID_SYSTEM};
+use crate::svcdata::INSTALL_FILES;
 
 /// サービスの仮想アカウント（`NT SERVICE\<service>`）の SID。
 ///
@@ -128,18 +128,19 @@ pub fn enroll_action(enrolled: Option<&[u8]>, key: &KeyState, mode: EnrollMode) 
     }
 }
 
-/// 同じ利用者の `enroll` を直列にする名前付き mutex の名前（`Global\` の名前空間）。
+/// 同じ利用者の `enroll` を直列にするロックのファイルの名前（`%ProgramData%\serk\agent\` に置く）。
 ///
-/// `Global\` に作るには `SeCreateGlobalPrivilege` が要り、昇格していない利用者のトークンには無いので、
-/// 同じユーザーのコードが先に作って塞ぐことはできない。
-pub fn enroll_mutex_name(user_sid: &str) -> String {
-    format!(r"Global\serk-enroll-{user_sid}")
+/// 名前付き mutex は、`Global\` でも昇格していない利用者が先に作れる（`SeCreateGlobalPrivilege` が要るのは
+/// ファイルマッピングだけ）ので使わない。管理者しか書けないフォルダのファイルを、共有なしで開いて排他にする。
+pub fn enroll_lock_file_name(user_sid: &str) -> String {
+    format!(".enroll-{user_sid}.lock")
 }
 
-/// 名前付き mutex の DACL（SYSTEM と Administrators だけ）。
-pub fn enroll_mutex_sddl() -> String {
-    format!("D:P(A;;GA;;;{SID_SYSTEM})(A;;GA;;;{SID_ADMINISTRATORS})")
-}
+/// 登録を書き直したあと、サービスの起動し直しが済んでいないことの印（利用者のフォルダに置く）。
+///
+/// 起動し直しに失敗すると、サービスは前の公開鍵を覚えたままになる。次の `enroll` は、登録と鍵が同じでも、
+/// この印があれば起動し直してから成功を返す。
+pub const RESTART_PENDING_FILE: &str = "restart.pending";
 
 #[cfg(test)]
 mod tests {
@@ -258,17 +259,18 @@ mod tests {
     }
 
     #[test]
-    fn enroll_mutex_is_per_user_and_global() {
+    fn enroll_lock_is_per_user() {
         assert_eq!(
-            enroll_mutex_name("S-1-5-21-1-2-3-1001"),
-            r"Global\serk-enroll-S-1-5-21-1-2-3-1001"
+            enroll_lock_file_name("S-1-5-21-1-2-3-1001"),
+            ".enroll-S-1-5-21-1-2-3-1001.lock"
         );
         assert_ne!(
-            enroll_mutex_name("S-1-5-21-1"),
-            enroll_mutex_name("S-1-5-21-2")
+            enroll_lock_file_name("S-1-5-21-1"),
+            enroll_lock_file_name("S-1-5-21-2")
         );
-        let sddl = enroll_mutex_sddl();
-        assert!(sddl.starts_with("D:P"));
-        assert!(!sddl.contains("AU") && !sddl.contains("WD"));
+        // 利用者のフォルダの名前（SID）と重ならない
+        assert!(!crate::pipe::is_valid_sid_string(&enroll_lock_file_name(
+            "S-1-5-21-1"
+        )));
     }
 }

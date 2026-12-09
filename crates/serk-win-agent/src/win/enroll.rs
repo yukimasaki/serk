@@ -26,23 +26,14 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
-use windows::Security::Credentials::KeyCredentialManager;
-use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
-use windows::core::HSTRING;
 
 use super::hello;
 use super::svcctl;
 use super::svcdir;
-use super::sys::{
-    OwnedHandle, SecurityDescriptor, current_user_sid_string, is_elevated, lookup_account_sid,
-    win_err,
-};
+use super::sys::{current_user_sid_string, is_elevated, lookup_account_sid};
 use crate::approval::{APPROVAL_KEY_NAME, ApprovalKey};
 use crate::installer::{
-    EnrollAction, EnrollMode, KeyState, enroll_action, enroll_mutex_name, enroll_mutex_sddl,
+    EnrollAction, EnrollMode, KeyState, RESTART_PENDING_FILE, enroll_action, enroll_lock_file_name,
 };
 use crate::pipe::SERVICE_ACCOUNT;
 use crate::policy::PolicyConfig;
@@ -57,51 +48,6 @@ pub fn main(args: &[String]) -> ExitCode {
         Err(e) => {
             eprintln!("serk-win-agent: {e}");
             ExitCode::FAILURE
-        }
-    }
-}
-
-/// 同じ利用者の `enroll` を直列にする名前付き mutex の所有権。
-struct EnrollLock(OwnedHandle);
-
-impl EnrollLock {
-    /// 取れなければ（ほかの `enroll` が流れている、だれかが別の DACL で先に作った）止まる。待たない
-    /// （Windows Hello の確認を待っている `enroll` の後ろで、黙って待ち続けないため）。
-    fn acquire(user_sid: &str) -> Result<Self, String> {
-        let sd = SecurityDescriptor::from_sddl(&enroll_mutex_sddl())?;
-        let sa = sd.attributes();
-        let name = HSTRING::from(enroll_mutex_name(user_sid));
-        // SAFETY: name と sa は呼び出しのあいだ生きている。ハンドルは OwnedHandle が閉じる
-        unsafe {
-            let h = match CreateMutexW(Some(&sa), false, &name) {
-                Ok(h) => OwnedHandle(h),
-                Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
-                    return Err(format!(
-                        "登録の排他（{}）を開けません。ほかのプログラムが別の権限で作っています",
-                        enroll_mutex_name(user_sid)
-                    ));
-                }
-                Err(e) => return Err(win_err("CreateMutexW", &e)),
-            };
-            let w = WaitForSingleObject(h.0, 0);
-            // WAIT_ABANDONED は、前の持ち主が解放せずに終わった場合。所有権は得ている
-            if w == WAIT_OBJECT_0 || w == WAIT_ABANDONED {
-                Ok(Self(h))
-            } else if w == WAIT_TIMEOUT {
-                Err("この Windows ユーザーの enroll が、ほかにも流れています。終わってから流し直してください".into())
-            } else {
-                Err(format!("WaitForSingleObject: {:#x}", w.0))
-            }
-        }
-    }
-}
-
-impl Drop for EnrollLock {
-    fn drop(&mut self) {
-        let h: HANDLE = self.0.0;
-        // SAFETY: acquire で所有権を得た mutex
-        unsafe {
-            let _ = ReleaseMutex(h);
         }
     }
 }
@@ -141,7 +87,14 @@ fn run(args: &[String]) -> Result<(), String> {
         None => None,
     };
     let sid = current_user_sid_string()?;
-    let _lock = EnrollLock::acquire(&sid)?;
+    // 確かめから enrollment.json を書くまでを、利用者ごとに 1 つずつにする（並べて流すと、片方の登録の
+    // あとに、もう片方が鍵を作り直せるため）。待たずに止まる（Windows Hello を待っている enroll の後ろで、
+    // 黙って待ち続けないため）
+    let Some(_lock) = svcdir::lock_file(&agent, &enroll_lock_file_name(&sid))? else {
+        return Err(
+            "この Windows ユーザーの enroll が、ほかにも流れています。終わってから流し直してください".into(),
+        );
+    };
 
     // 今の登録と鍵の状態
     let dir = agent.join(&sid);
@@ -164,6 +117,14 @@ fn run(args: &[String]) -> Result<(), String> {
         None => KeyState::Absent,
     };
 
+    // 前の登録し直しで、サービスの起動し直しが済んでいなければ、ここで済ませる（登録と鍵がそろっていれば、
+    // ほかに何もしない --setup も、成功を返す前にサービスに新しい鍵を読ませる）
+    if matches!((&enrolled, &key), (Some(e), KeyState::Present(k)) if e == k)
+        && svcdir::read_file(&dir, RESTART_PENDING_FILE, &service_sid)?.is_some()
+    {
+        restart_service(&dir)?;
+    }
+
     let replaces_enrollment = match enroll_action(enrolled.as_deref(), &key, mode) {
         EnrollAction::AlreadyEnrolled => {
             println!("この Windows ユーザー（{sid}）は登録済みです");
@@ -175,28 +136,28 @@ fn run(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         EnrollAction::Refuse(m) => return Err(format!("{m}（{sid}）")),
-        EnrollAction::Create => false,
+        EnrollAction::Create => None,
         EnrollAction::Recreate {
             replaces_enrollment,
-        } => {
-            if key != KeyState::Absent {
-                KeyCredentialManager::DeleteAsync(&HSTRING::from(APPROVAL_KEY_NAME))
-                    .and_then(|op| op.join())
-                    .map_err(|e| format!("鍵 {APPROVAL_KEY_NAME} を消せません: {e}"))?;
-                println!("Windows Hello の鍵 {APPROVAL_KEY_NAME} を消しました");
-            }
-            replaces_enrollment
-        }
+        } => Some(replaces_enrollment),
     };
+    let recreate = replaces_enrollment.is_some();
+    let replaces_enrollment = replaces_enrollment.unwrap_or(false);
 
     println!("Windows Hello で、承認の鍵 {APPROVAL_KEY_NAME} を作ります");
-    let (credential, created) =
-        hello::open_or_create(&sid, APPROVAL_KEY_NAME, None).map_err(|e| e.message)?;
-    if !created {
-        return Err(format!(
-            "鍵 {APPROVAL_KEY_NAME} を作る前に、ほかのプログラムが作りました。もう一度 --recreate を付けて流してください"
-        ));
-    }
+    let credential = if recreate {
+        // 消してから作ると、取り消したときに登録した鍵が無くなるので、置き換えで作る
+        hello::create_replacing(&sid, APPROVAL_KEY_NAME).map_err(|e| e.message)?
+    } else {
+        let (credential, created) =
+            hello::open_or_create(&sid, APPROVAL_KEY_NAME, None).map_err(|e| e.message)?;
+        if !created {
+            return Err(format!(
+                "鍵 {APPROVAL_KEY_NAME} を作る前に、ほかのプログラムが作りました。もう一度 --recreate を付けて流してください"
+            ));
+        }
+        credential
+    };
     let spki = hello::public_key_spki(&credential).map_err(|e| e.message)?;
     ApprovalKey::from_spki_der(&spki)?;
 
@@ -210,6 +171,10 @@ fn run(args: &[String]) -> Result<(), String> {
             svcdir::write_file(&dir, POLICY_FILE, &bytes, &service_sid)?;
             println!("{} を置きました", dir.join(POLICY_FILE).display());
         }
+    }
+    if replaces_enrollment {
+        // 起動し直しが済むまでの印。失敗しても、次の enroll（--setup を含む）が起動し直す
+        svcdir::write_file(&dir, RESTART_PENDING_FILE, b"", &service_sid)?;
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -235,16 +200,23 @@ fn run(args: &[String]) -> Result<(), String> {
         dir.join(ENROLLMENT_FILE).display()
     );
     if replaces_enrollment {
-        // サービスは利用者の状態を最初の接続のときに作って持ち続けるので、起動し直して読み直させる
-        match svcctl::restart_if_running() {
-            Ok(true) => println!("サービスを起動し直しました"),
-            Ok(false) => {}
-            Err(e) => {
-                return Err(format!(
-                    "登録は書き直しましたが、サービスを起動し直せません（{e}）。サービス serk-agent を再起動してください"
-                ));
-            }
-        }
+        restart_service(&dir)?;
     }
     Ok(())
+}
+
+/// サービスを起動し直し、覚えている利用者の状態を読み直させてから、起動し直しの印を消す。
+/// サービスは利用者の状態を最初の接続のときに `enrollment.json` から作り、持ち続けるため。
+/// 動いていなければ、次の起動で読むので、印を消すだけにする。
+fn restart_service(dir: &std::path::Path) -> Result<(), String> {
+    match svcctl::restart_if_running() {
+        Ok(true) => println!("サービスを起動し直しました"),
+        Ok(false) => {}
+        Err(e) => {
+            return Err(format!(
+                "登録は書き直しましたが、サービスを起動し直せません（{e}）。もう一度 enroll を流すか、サービス serk-agent を再起動してください"
+            ));
+        }
+    }
+    svcdir::remove_file(dir, RESTART_PENDING_FILE)
 }
