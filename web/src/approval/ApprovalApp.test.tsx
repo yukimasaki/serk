@@ -96,7 +96,11 @@ describe("ApprovalApp", () => {
     render(<ApprovalApp bridge={bridge} />);
     send(SHOW);
     const dialog = screen.getByRole("alertdialog", { name: SHOW.heading });
-    expect(dialog).toHaveAccessibleDescription(/読み取り/);
+    // 説明の要素には aria-label を付けない（付けると、ブラウザは本文ではなく aria-label を説明にする）
+    const id = dialog.getAttribute("aria-describedby") ?? "";
+    const description = document.getElementById(id);
+    expect(description).not.toHaveAttribute("aria-label");
+    expect(description).toHaveTextContent("読み取り");
   });
 
   it("時間付きを出さないときは、そのボタンを出さない", () => {

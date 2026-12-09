@@ -153,7 +153,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   return (
     // 見出しとボタンは常に見せ、本文だけをスクロールする（窓が小さいときも、最初のフォーカスの［拒否］で
     // 見出しが隠れない）。さらに小さい窓では、ページ全体をスクロールしてボタンに届く（approval.css）
-    <main
+    <div
       role="alertdialog"
       aria-labelledby="approval-heading"
       aria-describedby={groups.length > 0 ? "approval-body" : undefined}
@@ -193,7 +193,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
           {DENY_LABEL}
         </M3Button>
       </div>
-    </main>
+    </div>
   );
 }
 
@@ -248,21 +248,25 @@ function Body({
   ));
   if (!framed) {
     return (
-      <section id="approval-body" aria-label="詳細" className="flex min-h-0 flex-col gap-2 overflow-y-auto">
-        {content}
+      <section aria-label="詳細" className="flex min-h-0 flex-col overflow-y-auto">
+        {/* 説明（aria-describedby）が「詳細」にならないよう、名前の無い要素を指す */}
+        <div id="approval-body" className="flex flex-col gap-2">
+          {content}
+        </div>
       </section>
     );
   }
   return (
     <Card
-      id="approval-body"
       role="region"
       aria-label="詳細"
       variant="filled"
       size="sm"
-      className="min-h-0 shrink gap-3 overflow-y-auto px-4"
+      className="min-h-0 shrink overflow-y-auto px-4"
     >
-      {content}
+      <div id="approval-body" className="flex flex-col gap-3">
+        {content}
+      </div>
     </Card>
   );
 }
