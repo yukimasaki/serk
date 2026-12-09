@@ -332,15 +332,38 @@ function SelectForm(props: { view: View; busy: boolean; onSubmit: (ids: string[]
       </p>
       {props.view.candidates.length === 0 && <p className="mb-2 text-sm">Vault がありません。</p>}
       <ul className="mb-3">
-        {props.view.candidates.map((c) => (
-          <li key={c.id}>
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={selected.has(c.id)} onChange={() => toggle(c.id)} />
-              {c.name ?? "（名前を復号できません）"}
-              {c.sensitive && <SensitiveMark />}
-            </label>
-          </li>
-        ))}
+        {props.view.candidates.map((c) => {
+          // 高機密の印のある Vault を選んだら、その行の下に注意を出す（選べるままにする。ADR 0014 の 2、#142）
+          const warn = c.sensitive && selected.has(c.id);
+          const warnId = `sensitive-warning-${c.id}`;
+          return (
+            <li key={c.id}>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={selected.has(c.id)}
+                  onChange={() => toggle(c.id)}
+                  aria-describedby={warn ? warnId : undefined}
+                />
+                {c.name ?? "（名前を復号できません）"}
+                {c.sensitive && <SensitiveMark />}
+              </label>
+              {c.sensitive && (
+                // 入れ物は常に置き、文だけを出し入れする（チェックを入れたときに読み上げられるように）
+                <div aria-live="polite">
+                  {warn && (
+                    <p
+                      id={warnId}
+                      className="mt-1 mb-2 ml-6 rounded-sm bg-sensitive-container px-2 py-1 text-xs text-on-sensitive-container"
+                    >
+                      {SENSITIVE_WARNING}
+                    </p>
+                  )}
+                </div>
+              )}
+            </li>
+          );
+        })}
       </ul>
       <div className="flex gap-2">
         <button className={button} type="submit" disabled={props.busy || selected.size === 0}>
@@ -538,6 +561,9 @@ function Unlocked(props: {
     </>
   );
 }
+
+/** 高機密の Vault を拡張で使うと選んだときの注意（#142。ADR 0014 の 2（選べるまま）・5（拡張の中の鍵））。 */
+const SENSITIVE_WARNING = "拡張で使うと、拡張が乗っ取られたときにこの Vault のアイテムも読まれます。";
 
 /**
  * 高機密の Vault の印（#125）。WebUI と承認の画面（#133）と同じ琥珀の色（`sensitive` のトークン、#93）。
