@@ -3510,3 +3510,710 @@ async fn revisions_can_be_paged() {
         StatusCode::BAD_REQUEST
     );
 }
+
+// ---------------------------------------------------------------------------
+// 拡張用のセッション（ADR 0014 の 2、#109）
+// ---------------------------------------------------------------------------
+
+/// 拡張用のセッションを発行する。
+async fn issue_extension(
+    app: &TestApp,
+    token: &str,
+    vault_ids: &[&str],
+    replaces: Option<&str>,
+) -> Res {
+    let mut body = json!({ "vault_ids": vault_ids, "device_name": "chrome" });
+    if let Some(old) = replaces {
+        body["replaces"] = json!(old);
+    }
+    app.call(
+        Method::POST,
+        "/api/v1/auth/extension-sessions",
+        Some(token),
+        None,
+        Some(body),
+    )
+    .await
+}
+
+/// Vault で絞った差分同期を、`has_more` が `false` になるまで呼ぶ。
+/// 戻り値は、届いた Vault・アイテム・削除の記録の ID（削除の記録は `vault/item`）。
+async fn sync_filtered_all(
+    app: &TestApp,
+    token: &str,
+    filter: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut vaults, mut items, mut deleted) = (Vec::new(), Vec::new(), Vec::new());
+    let mut since = 0;
+    let mut continuation: Option<String> = None;
+    loop {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/v1/sync?since={since}&vault_ids={filter}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(c) = &continuation {
+            req = req.header("x-serk-sync-continuation", c);
+        }
+        let res = app.send(req.body(Body::empty()).unwrap()).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        vaults.extend(ids(&res.body, "vaults"));
+        items.extend(ids(&res.body, "items"));
+        for d in res.body["deleted"].as_array().unwrap() {
+            deleted.push(format!(
+                "{}/{}",
+                d["vault_id"].as_str().unwrap(),
+                d["item_id"].as_str().unwrap_or("")
+            ));
+        }
+        since = res.body["cursor"].as_i64().unwrap();
+        continuation = continuation_of(&res);
+        if !res.body["has_more"].as_bool().unwrap() {
+            break;
+        }
+    }
+    vaults.sort();
+    vaults.dedup();
+    items.sort();
+    deleted.sort();
+    (vaults, items, deleted)
+}
+
+/// 拡張用のセッションは、範囲の Vault の読み取り・絞った差分同期・`master-kdf` の読み取り・
+/// ログアウトだけに使える。ほかの route は 403。リフレッシュしても範囲は変わらない。
+#[tokio::test]
+async fn extension_session_is_limited_to_its_vaults_and_read_routes() {
+    let app = app().await;
+    let (c, token) = signup(&app, "ext@example.com").await;
+    let vk_a = create_vault(&app, &c, &token, "a").await;
+    let vk_b = create_vault(&app, &c, &token, "b").await;
+    create_item(&app, &token, &vk_a, "a", "ia", "x").await;
+    create_item(&app, &token, &vk_b, "b", "ib", "y").await;
+
+    let issued = issue_extension(&app, &token, &["a"], None).await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.raw);
+    let ext = issued.body["access_token"].as_str().unwrap().to_owned();
+    let ext_refresh = issued.body["refresh_token"].as_str().unwrap().to_owned();
+
+    let check = |token: String| {
+        let app = &app;
+        async move {
+            let get = |uri: &'static str| {
+                let token = token.clone();
+                async move {
+                    app.call(Method::GET, uri, Some(&token), None, None)
+                        .await
+                        .status
+                }
+            };
+            assert_eq!(get("/api/v1/vaults/a").await, StatusCode::OK);
+            assert_eq!(get("/api/v1/account/master-kdf").await, StatusCode::OK);
+            assert_eq!(get("/api/v1/sync?vault_ids=a").await, StatusCode::OK);
+            for uri in [
+                "/api/v1/vaults/b",
+                "/api/v1/vaults",
+                "/api/v1/vaults/a/items",
+                "/api/v1/vaults/a/items/ia",
+                "/api/v1/vaults/a/items/ia/revisions",
+                "/api/v1/vaults/a/rotation",
+                "/api/v1/sync",
+                "/api/v1/sync?vault_ids=a,b",
+                "/api/v1/sync?vault_ids=b",
+                "/api/v1/auth/sessions",
+            ] {
+                assert_eq!(get(uri).await, StatusCode::FORBIDDEN, "{uri}");
+            }
+            for (method, uri) in [
+                (Method::DELETE, "/api/v1/vaults/a"),
+                (Method::PATCH, "/api/v1/vaults/a"),
+                (Method::POST, "/api/v1/vaults"),
+                (Method::POST, "/api/v1/vaults/a/items"),
+                (Method::PUT, "/api/v1/vaults/a/items/ia"),
+                (Method::DELETE, "/api/v1/vaults/a/items/ia"),
+                (Method::POST, "/api/v1/vaults/a/items/ia/restore"),
+                (Method::POST, "/api/v1/vaults/a/rotation"),
+                (Method::POST, "/api/v1/account/master-kdf"),
+                (Method::DELETE, "/api/v1/account/master-kdf/staged-vaults"),
+                (Method::POST, "/api/v1/auth/extension-sessions"),
+                (Method::DELETE, "/api/v1/auth/sessions/whatever"),
+            ] {
+                let res = app
+                    .call(method.clone(), uri, Some(&token), Some(1), Some(json!({})))
+                    .await;
+                assert_eq!(res.status, StatusCode::FORBIDDEN, "{method} {uri}");
+            }
+        }
+    };
+    check(ext.clone()).await;
+
+    // 範囲の Vault に絞った差分同期には、範囲の Vault とアイテムだけが入る。
+    let (vaults, items, _) = sync_filtered_all(&app, &ext, "a").await;
+    assert_eq!(vaults, ["a"]);
+    assert_eq!(items, ["ia"]);
+    // 範囲の外の操作は、断られて何も変わっていない。
+    assert_eq!(vault_info(&app, &token, "b").await["id"], "b");
+
+    // リフレッシュで発行し直したトークンも、同じ範囲だけに使える。
+    let refreshed = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/refresh",
+            None,
+            None,
+            Some(json!({ "refresh_token": ext_refresh })),
+        )
+        .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.raw);
+    let ext2 = refreshed.body["access_token"].as_str().unwrap().to_owned();
+    check(ext2.clone()).await;
+
+    // セッションの一覧に、拡張用のセッションとして出る。
+    let list = app
+        .call(
+            Method::GET,
+            "/api/v1/auth/sessions",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    let kinds: Vec<&str> = list.body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["full", "extension"]);
+
+    // 自分のログアウトはできる。
+    let res = app
+        .call(Method::POST, "/api/v1/auth/logout", Some(&ext2), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let res = app
+        .call(Method::GET, "/api/v1/vaults/a", Some(&ext2), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+}
+
+/// 発行し直すときに `replaces` を付けると、古い拡張用のセッションは同じ要求で失効する。
+/// 普通のセッションや、無い Vault を指すと何も発行しない。
+#[tokio::test]
+async fn reissuing_an_extension_session_revokes_the_old_one() {
+    let app = app().await;
+    let (c, token) = signup(&app, "reissue@example.com").await;
+    create_vault(&app, &c, &token, "a").await;
+    create_vault(&app, &c, &token, "b").await;
+    let count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM sessions WHERE kind = 'extension' AND revoked_at IS NULL",
+        )
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
+    };
+
+    let old = issue_extension(&app, &token, &["a"], None).await;
+    assert_eq!(old.status, StatusCode::CREATED, "{}", old.raw);
+    let old_id = old.body["session_id"].as_str().unwrap();
+    let old_access = old.body["access_token"].as_str().unwrap();
+    let old_refresh = old.body["refresh_token"].as_str().unwrap();
+
+    // 無い Vault、空の範囲、普通のセッションの置き換えは断り、古いセッションも残る。
+    let res = issue_extension(&app, &token, &["a", "nope"], Some(old_id)).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.raw);
+    let res = issue_extension(&app, &token, &[], Some(old_id)).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    let full_id: String = sqlx::query_scalar("SELECT id FROM sessions WHERE kind = 'full'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let res = issue_extension(&app, &token, &["b"], Some(&full_id)).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    assert_eq!(count().await, 1);
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/a",
+            Some(old_access),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    // 範囲を変えて発行し直すと、古いセッションはアクセストークンもリフレッシュトークンも使えない。
+    let new = issue_extension(&app, &token, &["b"], Some(old_id)).await;
+    assert_eq!(new.status, StatusCode::CREATED, "{}", new.raw);
+    assert_eq!(count().await, 1);
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/a",
+            Some(old_access),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/refresh",
+            None,
+            None,
+            Some(json!({ "refresh_token": old_refresh })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    let new_access = new.body["access_token"].as_str().unwrap();
+    for (uri, status) in [
+        ("/api/v1/vaults/b", StatusCode::OK),
+        ("/api/v1/vaults/a", StatusCode::FORBIDDEN),
+    ] {
+        let res = app
+            .call(Method::GET, uri, Some(new_access), None, None)
+            .await;
+        assert_eq!(res.status, status, "{uri}");
+    }
+
+    // 拡張用のセッションは、ほかの端末（普通のセッション）から失効できる。
+    let new_id = new.body["session_id"].as_str().unwrap();
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/auth/sessions/{new_id}"),
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    assert_eq!(count().await, 0);
+}
+
+/// 差分同期を Vault で絞ると、その Vault の行・アイテム・削除の記録だけが届く。絞らない同期は
+/// 今までどおり全 Vault を返す。
+#[tokio::test]
+async fn sync_can_be_filtered_by_vault() {
+    let app = app().await;
+    let (c, token) = signup(&app, "filter@example.com").await;
+    let vk_a = create_vault(&app, &c, &token, "a").await;
+    let vk_b = create_vault(&app, &c, &token, "b").await;
+    create_vault(&app, &c, &token, "gone").await;
+    for (vk, vault, item) in [
+        (&vk_a, "a", "a1"),
+        (&vk_a, "a", "a2"),
+        (&vk_b, "b", "b1"),
+        (&vk_b, "b", "b2"),
+    ] {
+        create_item(&app, &token, vk, vault, item, "x").await;
+    }
+    for (vault, item) in [("a", "a2"), ("b", "b1")] {
+        let v = item_version(&app, &token, vault, item).await;
+        let res = app
+            .call(
+                Method::DELETE,
+                &format!("/api/v1/vaults/{vault}/items/{item}?purge=true"),
+                Some(&token),
+                Some(v),
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    }
+    let gone = vault_info(&app, &token, "gone").await;
+    let res = delete_vault(
+        &app,
+        &token,
+        "gone",
+        gone["version"].as_i64(),
+        gone["sync_cursor"].as_i64(),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+
+    let (vaults, items, deleted) = sync_filtered_all(&app, &token, "a,gone").await;
+    assert_eq!(vaults, ["a"]);
+    assert_eq!(items, ["a1"]);
+    assert_eq!(deleted, ["a/a2", "gone/"]);
+
+    // 絞らない同期は、全 Vault を返す。
+    let all = sync(&app, &token, 0).await;
+    let mut vaults = ids(&all.body, "vaults");
+    vaults.sort();
+    assert_eq!(vaults, ["a", "b"]);
+    let mut items = ids(&all.body, "items");
+    items.sort();
+    assert_eq!(items, ["a1", "b2"]);
+    assert_eq!(all.body["deleted"].as_array().unwrap().len(), 3);
+
+    // 重なりは 1 件にまとめてから上限と照らす。
+    let dup = vec!["a"; 150].join(",");
+    let res = app
+        .call(
+            Method::GET,
+            &format!("/api/v1/sync?vault_ids={dup}"),
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let many: Vec<String> = (0..101).map(|i| format!("v{i}")).collect();
+    for bad in ["", "a,", "a/b", &many.join(",")] {
+        let res = app
+            .call(
+                Method::GET,
+                &format!("/api/v1/sync?vault_ids={bad}"),
+                Some(&token),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+/// 範囲の Vault を消して同じ ID で作り直した Vault は、拡張用のセッションの範囲に入らない。
+/// 消したことは、絞った差分同期の削除の記録で届く。
+#[tokio::test]
+async fn recreated_vault_is_outside_the_extension_scope() {
+    let app = app().await;
+    let (c, token) = signup(&app, "recreate@example.com").await;
+    create_vault(&app, &c, &token, "a").await;
+    let issued = issue_extension(&app, &token, &["a"], None).await;
+    let ext = issued.body["access_token"].as_str().unwrap().to_owned();
+
+    let a = vault_info(&app, &token, "a").await;
+    let res = delete_vault(
+        &app,
+        &token,
+        "a",
+        a["version"].as_i64(),
+        a["sync_cursor"].as_i64(),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    let vk = create_vault(&app, &c, &token, "a").await;
+    create_item(&app, &token, &vk, "a", "new", "z").await;
+
+    let res = app
+        .call(Method::GET, "/api/v1/vaults/a", Some(&ext), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.raw);
+    let (vaults, items, deleted) = sync_filtered_all(&app, &ext, "a").await;
+    assert!(vaults.is_empty(), "{vaults:?}");
+    assert!(items.is_empty(), "{items:?}");
+    assert_eq!(deleted, ["a/"]);
+}
+
+/// 全件の取り直しの継続トークンは、取り直しを始めたときの絞りでだけ使える。
+#[tokio::test]
+async fn continuation_is_bound_to_the_vault_filter() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 1,
+            tombstone_retention: Some(std::time::Duration::from_secs(90 * 24 * 60 * 60)),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "contfilter@example.com").await;
+    let vk = create_vault(&app, &c, &token, "a").await;
+    create_vault(&app, &c, &token, "b").await;
+    for id in ["a1", "a2", "a3"] {
+        create_item(&app, &token, &vk, "a", id, "x").await;
+    }
+    create_item(&app, &token, &vk, "a", "z", "gone").await;
+    let v = item_version(&app, &token, "a", "z").await;
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/a/items/z?purge=true",
+            Some(&token),
+            Some(v),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let day = 24 * 60 * 60 * 1000_i64;
+    sqlx::query("UPDATE tombstones SET deleted_at = deleted_at - ?")
+        .bind(91 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+
+    let first = app
+        .call(
+            Method::GET,
+            "/api/v1/sync?since=0&vault_ids=a",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.raw);
+    let cont = continuation_of(&first).expect("継続トークン");
+    let next = first.body["cursor"].as_i64().unwrap();
+    let send = |uri: String, cont: String| {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-serk-sync-continuation", cont)
+            .body(Body::empty())
+            .unwrap();
+        app.send(req)
+    };
+    // 絞らない同期と、別の絞りには使えない。
+    for uri in [
+        format!("/api/v1/sync?since={next}"),
+        format!("/api/v1/sync?since={next}&vault_ids=a,b"),
+    ] {
+        assert_eq!(
+            send(uri.clone(), cont.clone()).await.status,
+            StatusCode::GONE,
+            "{uri}"
+        );
+    }
+    // 同じ絞りなら続けられる。
+    let res = send(format!("/api/v1/sync?since={next}&vault_ids=a"), cont).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+}
+
+/// 他人の拡張用のセッションの ID を `replaces` に入れても、そのセッションは失効しない。
+#[tokio::test]
+async fn replaces_does_not_touch_other_users_sessions() {
+    let app = app().await;
+    let (c1, t1) = signup(&app, "one@example.com").await;
+    let (c2, t2) = signup(&app, "two@example.com").await;
+    create_vault(&app, &c1, &t1, "a").await;
+    create_vault(&app, &c2, &t2, "b").await;
+    let theirs = issue_extension(&app, &t2, &["b"], None).await;
+    let their_id = theirs.body["session_id"].as_str().unwrap();
+    let their_access = theirs.body["access_token"].as_str().unwrap();
+    let mine = issue_extension(&app, &t1, &["a"], Some(their_id)).await;
+    assert_eq!(mine.status, StatusCode::CREATED, "{}", mine.raw);
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/b",
+            Some(their_access),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    // 自分の範囲に入れたつもりでも、他人の Vault の ID は無いものとして断る。
+    let res = issue_extension(&app, &t1, &["b"], None).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.raw);
+}
+
+/// HEAD は GET の route に回るが、拡張用のセッションの一覧には無いので断る。
+#[tokio::test]
+async fn extension_session_rejects_head() {
+    let app = app().await;
+    let (c, token) = signup(&app, "head@example.com").await;
+    create_vault(&app, &c, &token, "a").await;
+    let ext = issue_extension(&app, &token, &["a"], None).await;
+    let ext = ext.body["access_token"].as_str().unwrap();
+    let res = app
+        .call(Method::HEAD, "/api/v1/vaults/a", Some(ext), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+}
+
+/// Vault で絞った差分同期を 1 件ずつのページで取っても、絞りの Vault の変更を取りこぼさず、
+/// ほかの Vault の変更は入らない（2 つの Vault の変更が交互に並ぶとき）。
+#[tokio::test]
+async fn filtered_sync_pages_do_not_skip_changes() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 1,
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state),
+        pool,
+    };
+    let (c, token) = signup(&app, "pages@example.com").await;
+    let vk_a = create_vault(&app, &c, &token, "a").await;
+    let vk_b = create_vault(&app, &c, &token, "b").await;
+    let vk_c = create_vault(&app, &c, &token, "c").await;
+    let mut expected = Vec::new();
+    for i in 0..4 {
+        create_item(&app, &token, &vk_a, "a", &format!("a{i}"), "x").await;
+        create_item(&app, &token, &vk_b, "b", &format!("b{i}"), "x").await;
+        create_item(&app, &token, &vk_c, "c", &format!("c{i}"), "x").await;
+        expected.push(format!("a{i}"));
+        expected.push(format!("c{i}"));
+    }
+    expected.sort();
+    let mut since = 0;
+    let mut items = Vec::new();
+    let mut pages = 0;
+    loop {
+        let res = app
+            .call(
+                Method::GET,
+                &format!("/api/v1/sync?since={since}&vault_ids=a,c"),
+                Some(&token),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        let cursor = res.body["cursor"].as_i64().unwrap();
+        assert!(cursor > since || !res.body["has_more"].as_bool().unwrap());
+        items.extend(ids(&res.body, "items"));
+        for v in ids(&res.body, "vaults") {
+            assert!(v == "a" || v == "c", "{v}");
+        }
+        since = cursor;
+        pages += 1;
+        if !res.body["has_more"].as_bool().unwrap() {
+            break;
+        }
+    }
+    items.sort();
+    items.dedup();
+    assert_eq!(items, expected);
+    assert!(pages > 4, "{pages}");
+}
+
+/// 絞るときは索引ごとの読み取りの上限を下げるが、ページを重ねれば、絞りの Vault の
+/// アイテムと削除の記録をすべて受け取れる。
+#[tokio::test]
+async fn filtered_sync_with_reduced_source_limit_is_complete() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 20,
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state),
+        pool,
+    };
+    let (c, token) = signup(&app, "limit@example.com").await;
+    let vk_a = create_vault(&app, &c, &token, "a").await;
+    let vk_b = create_vault(&app, &c, &token, "b").await;
+    let vk_c = create_vault(&app, &c, &token, "c").await;
+    for i in 0..40 {
+        create_item(&app, &token, &vk_a, "a", &format!("a{i:02}"), "x").await;
+        if i % 4 == 0 {
+            create_item(&app, &token, &vk_b, "b", &format!("b{i:02}"), "x").await;
+            create_item(&app, &token, &vk_c, "c", &format!("c{i:02}"), "x").await;
+        }
+    }
+    let mut expected_deleted = Vec::new();
+    for i in (0..40).step_by(8) {
+        for (vault, item) in [("c", format!("c{i:02}")), ("b", format!("b{i:02}"))] {
+            let v = item_version(&app, &token, vault, &item).await;
+            let res = app
+                .call(
+                    Method::DELETE,
+                    &format!("/api/v1/vaults/{vault}/items/{item}?purge=true"),
+                    Some(&token),
+                    Some(v),
+                    None,
+                )
+                .await;
+            assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+            if vault == "c" {
+                expected_deleted.push(format!("c/{item}"));
+            }
+        }
+    }
+    expected_deleted.sort();
+    let mut expected_items: Vec<String> = (0..40).map(|i| format!("a{i:02}")).collect();
+    expected_items.extend((4..40).step_by(8).map(|i| format!("c{i:02}")));
+    expected_items.sort();
+
+    let (vaults, mut items, deleted) = sync_filtered_all(&app, &token, "a,c").await;
+    items.dedup();
+    assert_eq!(vaults, ["a", "c"]);
+    assert_eq!(items, expected_items);
+    assert_eq!(deleted, expected_deleted);
+}
+
+/// Vault Key をローテーションしたあと、範囲の Vault に絞った差分同期で、新しい鍵の世代
+/// （`key_epoch`）とラップ済み鍵が届く。拡張はそれで鍵が替わったことに気づく（ADR 0014 の 2）。
+#[tokio::test]
+async fn filtered_sync_delivers_the_rotated_key() {
+    let app = app().await;
+    let (c, token) = signup(&app, "extrotate@example.com").await;
+    let old_a = create_vault(&app, &c, &token, "a").await;
+    let old_b = create_vault(&app, &c, &token, "b").await;
+    create_item(&app, &token, &old_a, "a", "ia", "secret-a").await;
+    create_item(&app, &token, &old_b, "b", "ib", "secret-b").await;
+    let issued = issue_extension(&app, &token, &["a"], None).await;
+    let ext = issued.body["access_token"].as_str().unwrap().to_owned();
+
+    // 拡張が、範囲の Vault を最後まで同期した。
+    let first = app
+        .call(
+            Method::GET,
+            "/api/v1/sync?since=0&vault_ids=a",
+            Some(&ext),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.raw);
+    assert_eq!(first.body["vaults"][0]["key_epoch"], 1);
+    let cursor = first.body["cursor"].as_i64().unwrap();
+
+    // ほかの端末が、a と b の Vault Key をローテーションした。
+    let mut new_a = None;
+    for (vault, item, old) in [("a", "ia", &old_a), ("b", "ib", &old_b)] {
+        let (new, res) = begin_rotation(&app, &c, &token, vault, 2).await;
+        assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+        let res = stage_item(&app, &token, old, &new, vault, item).await;
+        assert!(res.status.is_success(), "{}", res.raw);
+        let res = commit_rotation(&app, &token, vault).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        if vault == "a" {
+            new_a = Some(new);
+        }
+    }
+    let new_a = new_a.unwrap();
+
+    // 続きの差分同期で、a の新しい鍵の世代とラップ済み鍵、暗号化し直したアイテムが届く。
+    // b は届かない。
+    let res = app
+        .call(
+            Method::GET,
+            &format!("/api/v1/sync?since={cursor}&vault_ids=a"),
+            Some(&ext),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(ids(&res.body, "vaults"), ["a"]);
+    let vault = &res.body["vaults"][0];
+    assert_eq!(vault["key_epoch"], 2);
+    let wrapped: Envelope = vault["wrapped_key"].as_str().unwrap().parse().unwrap();
+    let unwrapped = unwrap_vault_key(&c.master_key, "a", 2, &wrapped).unwrap();
+    assert_eq!(unwrapped.as_bytes(), new_a.as_bytes());
+    assert_eq!(ids(&res.body, "items"), ["ia"]);
+    assert_eq!(secret_of_item(&new_a, &res.body["items"][0]), "secret-a");
+}

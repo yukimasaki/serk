@@ -25,7 +25,8 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::api::{ApiJson, SecretJson, SecretJsonResponse};
+use crate::api::scope::{self, MAX_SCOPE_VAULTS, ScopedVault};
+use crate::api::{ApiJson, SecretJson, SecretJsonResponse, validate_id};
 use crate::config::Argon2Cost;
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -357,11 +358,20 @@ impl LoginLimiter {
 // ---------------------------------------------------------------------------
 
 /// `Authorization: Bearer <アクセストークン>` で認証したユーザー。
+///
+/// 拡張用のセッション（ADR 0014 の 2）なら、取り出すときに [`scope::authorize`] で route と
+/// 範囲を照らし、許していない要求は 403 で断る。
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub user_id: i64,
     pub session_id: String,
+    /// 拡張用のセッションの範囲。普通のセッションなら `None`。
+    pub scope: Option<Vec<ScopedVault>>,
 }
+
+/// セッションの種類（`sessions.kind`）。
+pub(crate) const KIND_FULL: &str = "full";
+pub(crate) const KIND_EXTENSION: &str = "extension";
 
 impl<S> FromRequestParts<S> for AuthUser
 where
@@ -380,18 +390,35 @@ where
             .map(str::trim)
             .filter(|t| t.starts_with(ACCESS_TOKEN_PREFIX))
             .ok_or(ApiError::Unauthorized)?;
-        let row: Option<(String, i64)> = sqlx::query_as(
-            "SELECT id, user_id FROM sessions
+        let row: Option<(String, i64, String)> = sqlx::query_as(
+            "SELECT id, user_id, kind FROM sessions
              WHERE access_token_hash = ? AND revoked_at IS NULL AND access_expires_at > ?",
         )
         .bind(token_hash(token))
         .bind(now_ms())
         .fetch_optional(&state.pool)
         .await?;
-        let (session_id, user_id) = row.ok_or(ApiError::Unauthorized)?;
+        let (session_id, user_id, kind) = row.ok_or(ApiError::Unauthorized)?;
+        let scope = match kind.as_str() {
+            KIND_FULL => None,
+            KIND_EXTENSION => {
+                let scope: Vec<ScopedVault> = sqlx::query_as(
+                    "SELECT vault_id, generation FROM session_vault_scopes
+                     WHERE session_id = ? ORDER BY vault_id",
+                )
+                .bind(&session_id)
+                .fetch_all(&state.pool)
+                .await?;
+                scope::authorize(parts, &state.pool, user_id, &scope).await?;
+                Some(scope)
+            }
+            // 知らない種類のセッションは、何にも使わせない。
+            _ => return Err(ApiError::Unauthorized),
+        };
         Ok(Self {
             user_id,
             session_id,
+            scope,
         })
     }
 }
@@ -776,6 +803,125 @@ pub async fn refresh(
 }
 
 // ---------------------------------------------------------------------------
+// POST /auth/extension-sessions
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct ExtensionSessionRequest {
+    /// 範囲にする Vault の ID（1 件以上、[`MAX_SCOPE_VAULTS`] 件まで。重なりは 1 件にまとめる）。
+    pub vault_ids: Vec<String>,
+    #[serde(default)]
+    pub device_name: String,
+    /// 置き換える古い拡張用のセッションの ID。指定すると、発行と同じトランザクションで失効させる。
+    #[serde(default)]
+    pub replaces: Option<String>,
+}
+
+/// 拡張用のセッションを発行する（ADR 0014 の 2）。
+///
+/// 普通のセッションのアクセストークンで呼ぶ（拡張用のセッションからは、範囲の照合で 403）。
+/// 範囲は、いまある自分の Vault の ID と、その `generation` で記録する。どれかが無ければ 404 で、
+/// 何も発行しない。
+///
+/// `replaces` を付けると、そのセッションを同じトランザクションで失効させる。応答が 201 なら、
+/// `replaces` のセッションはもう使えない（既に失効していた・定期処理で消えていた場合も同じ）。
+/// 自分の普通のセッションを指していれば 400 `not_extension_session` で、何も変えない。
+/// 他人のセッションの ID は、無いものと同じに扱う（何も変えない）。
+pub async fn issue_extension_session(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiJson(req): ApiJson<ExtensionSessionRequest>,
+) -> ApiResult<(StatusCode, SecretJsonResponse<TokenResponse>)> {
+    if user.scope.is_some() {
+        return Err(ApiError::Forbidden("out_of_scope"));
+    }
+    let mut vault_ids = req.vault_ids;
+    for id in &vault_ids {
+        validate_id(id)?;
+    }
+    vault_ids.sort();
+    vault_ids.dedup();
+    if vault_ids.is_empty() || vault_ids.len() > MAX_SCOPE_VAULTS {
+        return Err(ApiError::BadRequest("invalid_vault_ids"));
+    }
+    if let Some(old) = &req.replaces {
+        if old.is_empty() || old.len() > 128 {
+            return Err(ApiError::BadRequest("invalid_session_id"));
+        }
+    }
+
+    let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
+    let tokens = issue_tokens(&state, session_id.clone())?;
+    let device_name: String = req.device_name.chars().take(100).collect();
+
+    let mut tx = db::begin_write(&state.pool).await?;
+    let now = now_ms();
+    let mut scope = Vec::with_capacity(vault_ids.len());
+    for id in vault_ids {
+        let generation: i64 =
+            sqlx::query_scalar("SELECT generation FROM vaults WHERE user_id = ? AND id = ?")
+                .bind(user.user_id)
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(ApiError::NotFound)?;
+        scope.push((id, generation));
+    }
+    if let Some(old) = &req.replaces {
+        let kind: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM sessions WHERE id = ? AND user_id = ?")
+                .bind(old)
+                .bind(user.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match kind.as_deref() {
+            Some(KIND_EXTENSION) => {
+                sqlx::query(
+                    "UPDATE sessions SET revoked_at = ?
+                     WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+                )
+                .bind(now)
+                .bind(old)
+                .bind(user.user_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            Some(_) => return Err(ApiError::BadRequest("not_extension_session")),
+            None => {}
+        }
+    }
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, device_name, kind, access_token_hash, access_expires_at,
+                               refresh_token_hash, refresh_expires_at, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&session_id)
+    .bind(user.user_id)
+    .bind(device_name)
+    .bind(KIND_EXTENSION)
+    .bind(token_hash(&tokens.access_token))
+    .bind(tokens.access_expires_at)
+    .bind(token_hash(&tokens.refresh_token))
+    .bind(tokens.refresh_expires_at)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    for (vault_id, generation) in &scope {
+        sqlx::query(
+            "INSERT INTO session_vault_scopes (session_id, vault_id, generation) VALUES (?, ?, ?)",
+        )
+        .bind(&session_id)
+        .bind(vault_id)
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, SecretJsonResponse(tokens)))
+}
+
+// ---------------------------------------------------------------------------
 // ログアウトと端末の失効
 // ---------------------------------------------------------------------------
 
@@ -789,6 +935,8 @@ pub async fn logout(State(state): State<AppState>, user: AuthUser) -> ApiResult<
 pub struct SessionInfo {
     pub id: String,
     pub device_name: String,
+    /// `full`（普通のセッション）か `extension`（拡張用のセッション）。
+    pub kind: String,
     pub created_at: i64,
     pub last_used_at: i64,
     #[sqlx(skip)]
@@ -801,7 +949,7 @@ pub async fn list_sessions(
     user: AuthUser,
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut sessions: Vec<SessionInfo> = sqlx::query_as(
-        "SELECT id, device_name, created_at, last_used_at FROM sessions
+        "SELECT id, device_name, kind, created_at, last_used_at FROM sessions
          WHERE user_id = ? AND revoked_at IS NULL AND refresh_expires_at > ?
          ORDER BY created_at",
     )

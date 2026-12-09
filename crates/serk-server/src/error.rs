@@ -11,6 +11,8 @@ use axum::response::{IntoResponse, Response};
 pub enum ApiError {
     BadRequest(&'static str),
     Unauthorized,
+    /// 認証はできたが、このセッションには許していない操作（拡張用のセッションの範囲の外など）。
+    Forbidden(&'static str),
     NotFound,
     /// 一意制約の重複など。
     Conflict(&'static str),
@@ -81,6 +83,7 @@ impl IntoResponse for ApiError {
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({ "error": "unauthorized" }),
             ),
+            Self::Forbidden(code) => (StatusCode::FORBIDDEN, serde_json::json!({ "error": code })),
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
                 serde_json::json!({ "error": "not_found" }),
