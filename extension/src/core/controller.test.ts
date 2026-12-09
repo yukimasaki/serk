@@ -702,3 +702,66 @@ describe("起動の失敗と、届かなかった失効（lead の判断依頼 2
     release();
   });
 });
+
+describe("候補と入力（ADR 0014 の 4）", () => {
+  type Sent = { documentId: string; message: { serk: string; password?: string; submit?: boolean } };
+  function withPages(): Sent[] {
+    const sent: Sent[] = [];
+    platform.pages = {
+      getAllFrames: async () => [{ frameId: 0, parentFrameId: -1, url: "https://example.com/login", documentId: "d0", documentLifecycle: "active" }],
+      send: async (_tab, _frame, documentId, message) => {
+        sent.push({ documentId, message: { ...message } });
+        if (message.serk === "scan") return { origin: "https://example.com", field: { token: "t", destination: "https://example.com/session" } };
+        if (message.serk === "destination") return { found: true, destination: "https://example.com/session" };
+        return { result: message.submit ? "submitted" : "filled" };
+      },
+    };
+    return sent;
+  }
+
+  it("選んだ Vault のログイン情報だけを候補にし、選ぶと値を content script に渡す。応答には値を入れない", async () => {
+    const sent = withPages();
+    const c = new Controller(platform);
+    await signIn(c);
+    const res = await call(c, { type: "candidates", tabId: 1 });
+    expect(res.view.matches.map((m) => m.title)).toEqual(["Example"]);
+    expect(JSON.stringify(res)).not.toContain("site-password-1");
+    const filled = await call(c, { type: "fill", candidateId: res.view.matches[0]!.id });
+    expect(filled).toMatchObject({ ok: true, done: true });
+    expect(JSON.stringify(filled)).not.toContain("site-password-1");
+    const fill = sent.find((s) => s.message.serk === "fill")!;
+    expect(fill).toMatchObject({ documentId: "d0", message: { password: "site-password-1", submit: true } });
+  });
+
+  it("ロックすると候補を捨て、ロック中は候補を出さず、前の候補でも入れない", async () => {
+    const sent = withPages();
+    const c = new Controller(platform);
+    await signIn(c);
+    const res = await call(c, { type: "candidates", tabId: 1 });
+    const id = res.view.matches[0]!.id;
+    await call(c, { type: "lock" });
+    expect((await call(c, { type: "candidates", tabId: 1 })).view.matches).toEqual([]);
+    expect(await call(c, { type: "fill", candidateId: id })).toMatchObject({ ok: false });
+    await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(await call(c, { type: "fill", candidateId: id })).toMatchObject({ ok: false });
+    expect(sent.filter((s) => s.message.serk === "fill")).toEqual([]);
+  });
+
+  it("アイテムの「入力のみ」をこの端末に置き、ログアウトで消す", async () => {
+    const sent = withPages();
+    const c = new Controller(platform);
+    await signIn(c);
+    const item = loginVault().items[0]!;
+    const res = await call(c, { type: "setItemOptions", vaultId: loginVault().id, itemId: item.id, fillOnly: true, hostOnly: false });
+    expect(res.view.items.find((i) => i.id === item.id)).toMatchObject({ fillOnly: true, hostOnly: false });
+    expect(platform.local.read("itemOptions")).toEqual({ [`${loginVault().id}/${item.id}`]: { fillOnly: true, hostOnly: false } });
+    const m = (await call(c, { type: "candidates", tabId: 1 })).view.matches[0]!;
+    expect(m.submit).toBe(false);
+    await call(c, { type: "fill", candidateId: m.id });
+    expect(sent.find((s) => s.message.serk === "fill")?.message.submit).toBe(false);
+    // 知らないアイテムには置かない。
+    expect(await call(c, { type: "setItemOptions", vaultId: loginVault().id, itemId: "nope", fillOnly: true, hostOnly: true })).toMatchObject({ ok: false });
+    await call(c, { type: "logout" });
+    expect(platform.local.read("itemOptions")).toBeUndefined();
+  });
+});

@@ -2,8 +2,9 @@
  * ポップアップと service worker のあいだのメッセージ。
  *
  * service worker は、拡張のページ（ポップアップ）からのメッセージだけを受け付ける。ページの
- * JavaScript や content script（#111 で足す）からのメッセージは、この経路では受けない。
- * 応答には鍵も、アイテムの値（パスワードなど）も入れない。
+ * JavaScript や content script からのメッセージは、この経路では受けない。
+ * 応答には鍵も、アイテムの値（パスワードなど）も入れない。値は、選ばれた候補のドキュメントの
+ * content script にだけ渡す（`core/autofill`）。
  */
 
 export type LoginRequest = {
@@ -28,7 +29,12 @@ export type Request =
   | { type: "lock" }
   | { type: "sync" }
   | { type: "logout" }
-  | { type: "setAutoLock"; minutes: number };
+  | { type: "setAutoLock"; minutes: number }
+  /** タブの候補を求める（ポップアップを開いたとき）。 */
+  | { type: "candidates"; tabId: number }
+  /** 選んだ候補の値を入れる（アイテムの設定によって、送る）。 */
+  | { type: "fill"; candidateId: string }
+  | { type: "setItemOptions"; vaultId: string; itemId: string; fillOnly: boolean; hostOnly: boolean };
 
 export type Status = "signedOut" | "needsLogin" | "locked" | "selecting" | "unlocked";
 
@@ -46,6 +52,22 @@ export type ItemView = {
   id: string;
   title: string;
   kind: string;
+  /** 「入力のみ」（送信しない）。 */
+  fillOnly: boolean;
+  /** 「ホストが一致したときだけ」候補にする。 */
+  hostOnly: boolean;
+};
+
+/** タブの候補（ログイン情報）。値は入れない。 */
+export type MatchView = {
+  id: string;
+  title: string;
+  /** 入力欄のあるフレームのホスト（ASCII。国際化ドメイン名は `xn--` のまま）。 */
+  host: string;
+  /** フレームの列か送り先に http がある。 */
+  insecure: boolean;
+  /** 入れて送る（`false` なら入れるだけ）。 */
+  submit: boolean;
 };
 
 export type CandidateView = {
@@ -66,9 +88,13 @@ export type View = {
   items: ItemView[];
   notices: string[];
   syncing: boolean;
+  /** 最後に求めたタブの候補。 */
+  matches: MatchView[];
 };
 
-export type Response = { ok: true; view: View } | { ok: false; error: string; view: View };
+export type Response =
+  | { ok: true; view: View; message?: string; done?: boolean }
+  | { ok: false; error: string; view: View };
 
 /** メッセージの送り手が、この拡張のページ（ポップアップ）か。 */
 export function isTrustedSender(
@@ -108,6 +134,15 @@ export function parseRequest(value: unknown): Request | null {
     case "setAutoLock":
       if (typeof r.minutes !== "number") return null;
       return { type: "setAutoLock", minutes: r.minutes };
+    case "candidates":
+      if (!Number.isSafeInteger(r.tabId)) return null;
+      return { type: "candidates", tabId: r.tabId as number };
+    case "fill":
+      if (!str(r.candidateId)) return null;
+      return { type: "fill", candidateId: r.candidateId as string };
+    case "setItemOptions":
+      if (!str(r.vaultId) || !str(r.itemId) || typeof r.fillOnly !== "boolean" || typeof r.hostOnly !== "boolean") return null;
+      return { type: "setItemOptions", vaultId: r.vaultId as string, itemId: r.itemId as string, fillOnly: r.fillOnly, hostOnly: r.hostOnly };
     default:
       return null;
   }

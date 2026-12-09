@@ -56,6 +56,30 @@ export type StoredSettings = {
 
 export const LOCAL_ACCOUNT = "account";
 export const LOCAL_SETTINGS = "settings";
+/**
+ * アイテムごとの入力の設定（`<Vault の ID>/<アイテムの ID>` → 設定）。この端末の拡張だけの設定で、
+ * サーバには送らない（アイテムの中身は変えない）。
+ */
+export const LOCAL_ITEM_OPTIONS = "itemOptions";
+
+export type ItemOptions = {
+  /** 入れるだけにする（送らない）。 */
+  fillOnly: boolean;
+  /** ホストが完全に一致したときだけ候補にする。 */
+  hostOnly: boolean;
+};
+
+export function parseItemOptions(value: unknown): Map<string, ItemOptions> {
+  const out = new Map<string, ItemOptions>();
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return out;
+  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v !== "object" || v === null) continue;
+    const o = v as Record<string, unknown>;
+    if (typeof o.fillOnly !== "boolean" || typeof o.hostOnly !== "boolean") continue;
+    out.set(key, { fillOnly: o.fillOnly, hostOnly: o.hostOnly });
+  }
+  return out;
+}
 /** 失効させるセッション（失効の要求がまだ届いていないもの）。 */
 export const LOCAL_REVOCATIONS = "revocations";
 

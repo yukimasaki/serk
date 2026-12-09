@@ -9,6 +9,10 @@ export type Bridge = {
   send(req: Request): Promise<Response>;
   /** サーバの origin へのアクセスを求める（ボタンを押したときに呼ぶ）。許可されたら `true`。 */
   requestHost(origin: string): Promise<boolean>;
+  /** 候補を出すタブ（最後に使った通常のウィンドウの、選ばれているタブ）。無ければ `null`。 */
+  activeTab(): Promise<number | null>;
+  /** ポップアップを閉じる。 */
+  close(): void;
 };
 
 export const chromeBridge: Bridge = {
@@ -21,5 +25,15 @@ export const chromeBridge: Bridge = {
     const origins = [hostPermission(origin)];
     if (await chrome.permissions.contains({ origins })) return true;
     return chrome.permissions.request({ origins });
+  },
+  async activeTab() {
+    // ポップアップ自身のウィンドウではなく、最後に使った通常のウィンドウのタブ（ショートカットで開いたときも同じ）。
+    const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+    if (win.id === undefined) return null;
+    const [tab] = await chrome.tabs.query({ active: true, windowId: win.id });
+    return tab?.id ?? null;
+  },
+  close() {
+    window.close();
   },
 };
