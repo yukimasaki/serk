@@ -1,7 +1,9 @@
-//! `serk-win-agent.exe installer prepare`・`verify`：インストーラー（MSI）が、ファイルを置く前と置いたあとに流す（#44）。
+//! `serk-win-agent.exe installer prepare`・`verify`・`cleanup`：インストーラー（MSI）が、ファイルを置く前と
+//! 置いたあと、アンインストールが確定したあとに流す（#44、#102）。
 //!
 //! `verify` は、`InstallFiles` のあと・`StartServices` の前に流し、置いたフォルダとファイルの DACL を確かめる
-//! （[`verify`]）。以下は `prepare`。
+//! （[`verify`]）。`cleanup` は、アンインストールが確定したあと（commit のカスタムアクション）に流し、空になった
+//! `%ProgramFiles%\serk` を消す（[`cleanup`]）。以下は `prepare`。
 //!
 //! MSI の deferred のカスタムアクション（`Impersonate="no"`、SYSTEM）から、`InstallFiles` と
 //! `CreateFolders` より前に呼ぶ。MSI の `LockPermissions`・`MsiLockPermissionsEx` は既にあるフォルダにも
@@ -17,6 +19,7 @@
 //!    サービスの SID は名前から計算する（[`crate::installer::virtual_account_sid`]）。登録されていれば
 //!    （アップグレード）、引いた SID と同じかも確かめる
 
+use std::os::windows::fs::MetadataExt;
 use std::process::ExitCode;
 
 use super::svcdir;
@@ -27,7 +30,7 @@ use crate::installer::{
 use crate::pipe::{SERVICE_ACCOUNT, SERVICE_NAME};
 use crate::svcdata::SID_SYSTEM;
 
-const USAGE: &str = "使い方: serk-win-agent.exe installer (prepare | verify) [--install-dir <MSI の置き場所>]（インストーラーが SYSTEM で流します）";
+const USAGE: &str = "使い方: serk-win-agent.exe installer (prepare | verify) [--install-dir <MSI の置き場所>] | installer cleanup（インストーラーが SYSTEM で流します）";
 
 pub fn main(args: &[String]) -> ExitCode {
     let r = match args {
@@ -35,6 +38,7 @@ pub fn main(args: &[String]) -> ExitCode {
         [cmd, flag, dir] if cmd == "prepare" && flag == "--install-dir" => prepare(Some(dir)),
         [cmd] if cmd == "verify" => verify(None),
         [cmd, flag, dir] if cmd == "verify" && flag == "--install-dir" => verify(Some(dir)),
+        [cmd] if cmd == "cleanup" => cleanup(),
         _ => Err(USAGE.into()),
     };
     match r {
@@ -61,6 +65,35 @@ fn entries(dir: &std::path::Path) -> Result<Vec<String>, String> {
         names.push(entry.file_name().to_string_lossy().into_owned());
     }
     Ok(names)
+}
+
+/// `installer cleanup`：アンインストールが確定したあと（commit のカスタムアクション）に流し、`%ProgramFiles%\serk` が
+/// 空なら消す（#102）。確定の前に消すと、途中で巻き戻ったときに MSI がフォルダを継いだ DACL で作り直すため。
+///
+/// フォルダは `prepare` が `CreateFolders` より前に作るので、MSI は自分で作ったフォルダとして扱わず、
+/// アンインストールで消さない。MSI の `RemoveFolder` は `INSTALLFOLDER` を消す先にするので、アンインストールの
+/// ときに上書きされると、確かめずに別の空のフォルダを消す。ここでは `prepare`・`verify` と同じく、置き場所を
+/// 既知のフォルダから求める（[`svcdir::install_dir`]）。中に何か残っていれば（再起動待ちのファイル、
+/// 利用者が置いたものなど）、消さずに残す。リパースポイントなら、たどらずに残す。
+fn cleanup() -> Result<(), String> {
+    require_admin_or_system()?;
+    let dir = svcdir::install_dir()?;
+    let meta = match std::fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    // FILE_ATTRIBUTE_REPARSE_POINT
+    let reparse = meta.file_attributes() & 0x400 != 0;
+    if !meta.is_dir() || reparse {
+        println!("{} はフォルダではないので、残します", dir.display());
+        return Ok(());
+    }
+    if !entries(&dir)?.is_empty() {
+        println!("{} は空でないので、残します", dir.display());
+        return Ok(());
+    }
+    std::fs::remove_dir(&dir).map_err(|e| format!("{} を消せません: {e}", dir.display()))
 }
 
 /// `installer verify`：MSI がファイルを置いたあと、サービスを登録して起動する前に流す（ADR 0011 の段取り 6 の
