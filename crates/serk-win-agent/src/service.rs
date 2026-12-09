@@ -314,6 +314,28 @@ impl<P: Platform> Service<P> {
         }
     }
 
+    /// サービスモードで、承認が要らなくなった要求に付いた署名を確かめる（承認の要求は作らない）。
+    fn verify_signed(
+        &self,
+        id: Option<u64>,
+        subject: Subject,
+        generation: u64,
+        proof: &ApprovalProof,
+    ) -> Result<bool, Response> {
+        let Some(s) = self.signed() else {
+            return Err(bad(
+                id,
+                "approval is only accepted by the service (protocol v2)",
+            ));
+        };
+        let epoch = self.core().lock_epoch();
+        let pending = lock_ignoring_poison(&s.pending)
+            .take(&proof.nonce, self.now())
+            .map_err(|e| approval_err(id, e))?;
+        crate::approval::verify(&pending, &s.key, proof, &subject, epoch, Some(generation))
+            .map_err(|e| approval_err(id, e))
+    }
+
     /// 承認ダイアログ（user モード）か、署名の確かめ（サービスモード）で承認を取る。
     /// 承認されたら、時間付きの許可が選ばれたかを返す。
     fn approve(
@@ -807,11 +829,17 @@ impl<P: Platform> Service<P> {
         let platform = &self.platform;
         let mut save =
             |f: &crate::sealed::SealedFile| platform.save_sealed(f).map_err(|e| e.message);
-        if plan.prompt.is_none() {
-            let fixed = KeySelector::Ids(plan.key_ids);
+        // 署名つきの送り直しは、承認が要らなくなっていても、下で署名と対象を確かめる
+        if plan.prompt.is_none() && proof.is_none() {
             return self
                 .core()
-                .forget(self.now(), plan.generation, &fixed, &mut save)
+                .forget_targets(
+                    self.now(),
+                    plan.generation,
+                    &plan.key_ids,
+                    &plan.key_vaults,
+                    &mut save,
+                )
                 .map(|f| (f, false, "session"))
                 .map_err(|e| engine_err(id, &e));
         }
@@ -838,24 +866,32 @@ impl<P: Platform> Service<P> {
         // 承認の対象に、承認画面に出した時点の対象の一覧を入れる（サービスモードで、送り直しまでの
         // あいだに対象が変わったら実行しない）
         let subject = || Subject::forget(req, &pending.key_ids, &pending.key_vaults);
-        let targets = pending.key_ids.clone();
-        // 承認画面に出した時点の対象に固定する。承認のあいだに同じ前置きの鍵が足されても、
-        // 画面の件数に入っていない鍵は消さない
+        // 承認画面に出した時点の対象（ID と Vault）に固定する。承認のあいだに同じ前置きの鍵が
+        // 足されても、画面の件数に入っていない鍵は消さない
+        let (targets, vaults) = (&pending.key_ids, &pending.key_vaults);
         let Some(prompt) = &pending.prompt else {
-            let fixed = KeySelector::Ids(targets);
+            if let Some(p) = proof {
+                // 承認の要求のあとに、高機密の Vault の鍵が対象から外れても、署名と対象を確かめる
+                self.verify_signed(id, subject(), generation, p)?;
+            }
             return self
                 .core()
-                .forget(self.now(), generation, &fixed, &mut save)
+                .forget_targets(self.now(), generation, targets, vaults, &mut save)
                 .map(|f| (f, false, "session"))
                 .map_err(|e| engine_err(id, &e));
         };
         self.approve(id, &prompt.text, subject, prompt.generation(), proof)?;
-        let fixed = KeySelector::Ids(targets);
-        let forgotten = self
-            .core()
-            .forget(self.now(), generation, &fixed, &mut save);
+        let forgotten =
+            self.core()
+                .forget_targets(self.now(), generation, targets, vaults, &mut save);
+        let fixed = KeySelector::Ids(targets.clone());
         match forgotten {
             Ok(f) => Ok((f, false, "prompt")),
+            // サービスモード：署名を確かめたあとにロックされたら、ロック中の削除に切り替えない
+            // （ロックを境に、保留中の承認は無効にする）
+            Err(EngineError::Locked) if proof.is_some() => {
+                Err(engine_err(id, &EngineError::Locked))
+            }
             Err(EngineError::Locked) => {
                 // 承認のあいだにロックされた。承認は済んでいるので、承認した鍵だけをファイルから消す
                 drop(_prompt);
@@ -2713,5 +2749,39 @@ mod tests {
         let v = f.send(&with_proof(line, &second, key(), CHOICE_ONCE));
         assert_eq!(code(&v), "denied", "{v}");
         assert_eq!(f.mock.st().unlock_calls, 1);
+    }
+
+    #[test]
+    fn signed_forget_is_checked_even_when_no_approval_is_needed_any_more() {
+        let f = Signed::new();
+        f.unlock();
+        let store = |id: &str, vault: &str| {
+            STORE_PROD
+                .replace(r#""key_id":"p""#, &format!(r#""key_id":"{id}""#))
+                .replace(r#""vault_id":"prod""#, &format!(r#""vault_id":"{vault}""#))
+        };
+        assert_eq!(
+            f.approved(&store("p:1", "prod"), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        assert_eq!(f.send(&store("p:dev", "dev"))["ok"], true);
+        let forget = r#"{"v":2,"cmd":"forget_keys","key_prefix":"p:"}"#;
+        let c = f.challenge(forget);
+        // 承認の要求のあとに、高機密の Vault の鍵が対象から外れる
+        let one = r#"{"v":2,"cmd":"forget_keys","key_ids":["p:1"]}"#;
+        assert_eq!(
+            f.approved(one, key(), CHOICE_ONCE)["result"]["forgotten"],
+            1
+        );
+        assert_eq!(f.send(&store("p:dev2", "dev"))["ok"], true);
+        // 承認が要らなくなっても、署名つきの送り直しは対象を確かめる（p:dev2 は承認画面に出ていない）
+        let v = f.send(&with_proof(forget, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["key_count"],
+            2
+        );
+        // 署名の無い要求は、今までどおり承認なしで消す
+        assert_eq!(f.send(forget)["result"]["forgotten"], 2);
     }
 }
