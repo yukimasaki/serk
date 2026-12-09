@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "serk-wsl-bridge"
 path = "src/bin/serk-wsl-bridge.rs"
 
+[[bin]]
+name = "serk-approver"
+path = "src/bin/serk-approver.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -49,6 +53,7 @@ windows = { version = "0.101", features = [
     "Win32_System_Pipes",
     "Win32_System_Services",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_WinRT",

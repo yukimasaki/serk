@@ -10,6 +10,9 @@
 //!   エージェントの承認画面に「申告・未確認」として出る
 //! - 秘密のフィールド（`material`・`plaintext`）は base64 で送る（JSON のエスケープを含まない）
 //! - 行の読み書きには、ドロップ時にゼロ化するバッファを使う
+//! - サービスモード（プロトコル v2、ADR 0011）では、承認が要る要求にサービスが `approval_required` を返す。
+//!   ブリッジが承認ヘルパー（`serk-approver.exe`）で署名させ、署名（`error.approval.proof`）を応答に添える。
+//!   [`Link`] は、その署名を `approval` に入れて同じ要求を 1 回だけ送り直す
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -21,6 +24,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
+
+/// サービスモードのプロトコルの版（ADR 0011）。
+pub const SERVICE_PROTOCOL_VERSION: u32 = 2;
 
 /// ブリッジの実行ファイルの名前。
 pub const BRIDGE_EXE: &str = "serk-wsl-bridge.exe";
@@ -107,10 +113,39 @@ pub enum AgentError {
          serk と同じ版のエージェントに入れ替えてください"
     )]
     Unsupported(&'static str),
+    /// サービスが承認を求めたが、送り直せる署名が無い（ブリッジが承認ヘルパーを使えない・古い）か、
+    /// 送り直したあとにも承認を求められた。
+    #[error(
+        "サービスが承認を求めましたが、承認ヘルパー（serk-approver.exe）の署名を得られませんでした。\
+         serk-wsl-bridge.exe と serk-approver.exe が、サービスと同じフォルダの同じ版か確かめてください"
+    )]
+    ApprovalRequired(Option<ApprovalProof>),
+    #[error(
+        "サービスに、この Windows ユーザーの承認の鍵が登録されていません。\
+         昇格したターミナルで承認の鍵を登録（enroll）してください"
+    )]
+    NotEnrolled,
+}
+
+/// 承認ヘルパーの署名（ブリッジが `error.approval.proof` に添える）。送り直す要求の `approval` に入れる。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalProof {
+    nonce: String,
+    choice: String,
+    /// 署名（base64）。秘密ではない。
+    signature: String,
+}
+
+#[derive(Deserialize)]
+struct ApprovalBody {
+    #[serde(default)]
+    proof: Option<ApprovalProof>,
 }
 
 #[derive(Deserialize)]
 struct ResponseLine<'a> {
+    #[serde(default)]
+    v: Option<u32>,
     #[serde(default)]
     id: Option<u64>,
     ok: bool,
@@ -125,6 +160,9 @@ struct ErrorBody {
     code: String,
     #[serde(default)]
     message: String,
+    /// `approval_required` のときの承認の要求（CLI が使うのは `proof` だけ）。
+    #[serde(default)]
+    approval: Option<ApprovalBody>,
     /// `denied` のときの理由（`rejected`・`timeout` など）。古いエージェントは送らない。
     #[serde(default)]
     reason: Option<String>,
@@ -153,6 +191,9 @@ pub struct Unlocked {
     pub policy_trusted: Option<bool>,
     #[serde(default)]
     pub restored_keys: u64,
+    /// `approve_policy` の要約に、このあと預ける Vault（`upcoming_vaults`）を出せるエージェントか（#64）。
+    #[serde(default)]
+    pub policy_summary_upcoming: bool,
     #[serde(default)]
     pub unrestored_keys: u64,
 }
@@ -218,6 +259,32 @@ struct Req<'a> {
     intent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     grant_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<ApprovalProof>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upcoming_vaults: Option<&'a [UpcomingVault]>,
+}
+
+/// `approve_policy` に添える、このあと預ける Vault（エージェントは申告として要約に出す。#64）。
+#[derive(Debug, Clone, Serialize)]
+pub struct UpcomingVault {
+    pub id: String,
+    /// 復号済みの名前なので、破棄するときにゼロ化する。
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_secret"
+    )]
+    pub name: Option<Zeroizing<String>>,
+}
+
+fn serialize_secret<S: serde::Serializer>(
+    v: &Option<Zeroizing<String>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(v) => s.serialize_some(v.as_str()),
+        None => s.serialize_none(),
+    }
 }
 
 impl<'a> Req<'a> {
@@ -240,6 +307,8 @@ impl<'a> Req<'a> {
             declared_caller: None,
             intent: None,
             grant_secs: None,
+            approval: None,
+            upcoming_vaults: None,
         }
     }
 
@@ -261,6 +330,8 @@ pub struct Link {
     caller: Caller,
     proc: Option<Proc>,
     next_id: u64,
+    /// 要求に入れるプロトコルの版（user モードは 1、サービスモードは 2）。
+    version: u32,
 }
 
 struct Proc {
@@ -287,7 +358,15 @@ impl Link {
             caller,
             proc: None,
             next_id: 1,
+            version: 1,
         }
+    }
+
+    /// 要求に入れるプロトコルの版を変える（サービスモードは [`SERVICE_PROTOCOL_VERSION`]）。
+    /// どちらのモードで動かすかは、呼び出し側がサービスの登録から決める（ADR 0011 の 7）。
+    pub fn with_protocol_version(mut self, version: u32) -> Self {
+        self.version = version;
+        self
     }
 
     fn spawn(&self) -> Result<Proc, AgentError> {
@@ -347,13 +426,10 @@ impl Link {
         }
     }
 
+    /// 要求を送って応答を受け取る。サービスが承認を求め、ブリッジが署名を添えてきたら、
+    /// その署名を `approval` に入れて同じ要求を 1 回だけ送り直す（ADR 0011 の 3）。
     fn roundtrip(&mut self, mut req: Req<'_>) -> Result<Zeroizing<Vec<u8>>, AgentError> {
-        if self.proc.is_none() {
-            self.proc = Some(self.spawn()?);
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        req.id = id;
+        req.v = self.version;
         req.declared_caller = Some(DeclaredCaller {
             pid: std::process::id(),
             command: self.caller.command.clone(),
@@ -362,8 +438,28 @@ impl Link {
         if req.grant_secs.is_none() {
             req.grant_secs = self.caller.grant_secs;
         }
-        let line = encode_line(&req)?;
-        drop(req);
+        match self.exchange(&mut req) {
+            Err(AgentError::ApprovalRequired(Some(proof))) if req.approval.is_none() => {
+                req.approval = Some(proof);
+                // 送り直したあとに、また承認を求められたら止める（署名の付いた要求を繰り返さない）
+                self.exchange(&mut req).map_err(|e| match e {
+                    AgentError::ApprovalRequired(_) => AgentError::ApprovalRequired(None),
+                    e => e,
+                })
+            }
+            r => r,
+        }
+    }
+
+    /// 1 往復。
+    fn exchange(&mut self, req: &mut Req<'_>) -> Result<Zeroizing<Vec<u8>>, AgentError> {
+        if self.proc.is_none() {
+            self.proc = Some(self.spawn()?);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        req.id = id;
+        let line = encode_line(req)?;
         let written = {
             let proc = self.proc.as_mut().ok_or(AgentError::Malformed)?;
             match proc.stdin.as_mut() {
@@ -383,7 +479,18 @@ impl Link {
                 }
                 if !parsed.ok {
                     let e = parsed.error.ok_or(AgentError::Malformed)?;
-                    return Err(map_error(e));
+                    return Err(match map_error(e) {
+                        // 署名つきの送り直しは、サービスモード（v2）の要求に対する、同じ相関 ID の
+                        // v2 の応答に添えられた署名でだけ行う
+                        AgentError::ApprovalRequired(Some(_))
+                            if !(self.version == SERVICE_PROTOCOL_VERSION
+                                && parsed.v == Some(SERVICE_PROTOCOL_VERSION)
+                                && parsed.id == Some(id)) =>
+                        {
+                            AgentError::ApprovalRequired(None)
+                        }
+                        e => e,
+                    });
                 }
                 let result = parsed.result.map(RawValue::get).unwrap_or("null");
                 let mut out = Zeroizing::new(Vec::with_capacity(result.len()));
@@ -462,11 +569,21 @@ impl Link {
     ///
     /// `names` は、端末鍵の `key_id` と、端末鍵で暗号化した Vault の名前の一覧。エージェントが
     /// 中で復号して、一覧に無い Vault の名前として要約に出す（申告として扱われる）。
-    pub fn approve_policy(&mut self, names: Option<(&str, &str)>) -> Result<(), AgentError> {
+    ///
+    /// `upcoming` は、このあと預ける Vault（初めてのログインで、鍵を預ける前に承認を求めるとき）。
+    /// 空なら送らない。
+    pub fn approve_policy(
+        &mut self,
+        names: Option<(&str, &str)>,
+        upcoming: &[UpcomingVault],
+    ) -> Result<(), AgentError> {
         let mut req = Req::new("approve_policy");
         if let Some((key_id, envelope)) = names {
             req.key_id = Some(key_id);
             req.envelope = Some(envelope);
+        }
+        if !upcoming.is_empty() {
+            req.upcoming_vaults = Some(upcoming);
         }
         self.roundtrip(req).map(drop)
     }
@@ -623,6 +740,8 @@ fn map_error(e: ErrorBody) -> AgentError {
     // エージェントのメッセージは秘密を含まない（値を写さない作り）が、長さは切り詰める。
     let message: String = e.message.chars().take(300).collect();
     match e.code.as_str() {
+        "approval_required" => AgentError::ApprovalRequired(e.approval.and_then(|a| a.proof)),
+        "not_enrolled" => AgentError::NotEnrolled,
         "locked" => AgentError::Locked,
         // 理由が付いていれば、エージェントの文（承認の画面が時間切れになった、など）を出す
         "denied" => AgentError::Denied {
@@ -807,6 +926,7 @@ mod tests {
             map_error(ErrorBody {
                 code: "bad_request".into(),
                 message: "line too long".into(),
+                approval: None,
                 reason: None,
             }),
             AgentError::LineTooLong
@@ -889,6 +1009,7 @@ mod tests {
             map_error(ErrorBody {
                 code: code.into(),
                 message: "m".into(),
+                approval: None,
                 reason: None,
             })
         };
@@ -903,6 +1024,7 @@ mod tests {
             code: "denied".into(),
             message: "承認の画面が 2 分で時間切れになりました\x1b[2J".into(),
             reason: Some("timeout".into()),
+            approval: None,
         });
         assert_eq!(
             d.to_string(),
@@ -914,6 +1036,11 @@ mod tests {
             AgentError::UnlockKeyUnavailable
         ));
         assert!(e("locked").to_string().contains("serk unlock"));
+        assert!(matches!(e("not_enrolled"), AgentError::NotEnrolled));
+        assert!(matches!(
+            e("approval_required"),
+            AgentError::ApprovalRequired(None)
+        ));
     }
 
     /// ブリッジの代わりに、決まった応答を返すシェルスクリプトを使う。
@@ -921,8 +1048,24 @@ mod tests {
     fn fake_bridge(dir: &Path, script: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("fake-bridge.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ -n \"$FAKE_BRIDGE_PROBE\" ] && exit 0\n{script}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // 並列のほかのテストが fork したとき、書き込み中のファイルの fd が子に一瞬残り、
+        // 実行が ETXTBSY（Text file busy）になることがある。1 回実行できれば残りは無いので、
+        // 実行できるまで試してから返す
+        for _ in 0..200 {
+            match Command::new(&path).env("FAKE_BRIDGE_PROBE", "1").status() {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
         path
     }
 
@@ -968,5 +1111,135 @@ mod tests {
         assert!(!link.status().unwrap().locked);
         drop(link);
         assert_eq!(std::fs::read_to_string(count).unwrap().lines().count(), 1);
+    }
+
+    /// 承認を求める応答（`proof` があれば、ブリッジが署名を添えた形）。
+    #[cfg(target_os = "linux")]
+    fn approval_reply(with_proof: bool) -> String {
+        let proof = if with_proof {
+            r#","proof":{"nonce":"00112233445566778899aabbccddeeff","choice":"once","signature":"c2ln"}"#
+        } else {
+            ""
+        };
+        format!(
+            r#"{{"v":2,"id":%s,"ok":false,"error":{{"code":"approval_required","message":"m","approval":{{"request":"{{}}","nonce":"00112233445566778899aabbccddeeff","choices":["once"],"expires_in_secs":120{proof}}}}}}}"#
+        )
+    }
+
+    /// 1 行目に `first`、2 行目以降に `rest` を返すブリッジ。受けた行を `log` に書く。
+    #[cfg(target_os = "linux")]
+    fn scripted_bridge(dir: &Path, log: &Path, first: &str, rest: &str) -> PathBuf {
+        fake_bridge(
+            dir,
+            &format!(
+                "n=0\nwhile IFS= read -r line; do\n  n=$((n+1))\n  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n  if [ $n -eq 1 ]; then printf '{}\\n' \"$id\"; else printf '{}\\n' \"$id\"; fi\ndone",
+                log.display(),
+                first.replace('%', "%%").replace("%%s", "%s"),
+                rest.replace('%', "%%").replace("%%s", "%s"),
+            ),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sent(log: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn approval_required_with_a_proof_is_resent_once_with_the_signature() {
+        let dir = crate::testing::TempDir::new();
+        let log = dir.path().join("log");
+        let ok = r#"{"v":2,"id":%s,"ok":true,"result":{"unlocked":true}}"#;
+        let bridge = scripted_bridge(dir.path(), &log, &approval_reply(true), ok);
+        let mut link = Link::new(bridge, None, Caller::default())
+            .with_protocol_version(SERVICE_PROTOCOL_VERSION);
+        link.unlock().unwrap();
+        let lines = sent(&log);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["v"], 2);
+        assert!(lines[0].get("approval").is_none());
+        // 送り直しは同じ要求に、ブリッジが添えた署名を付けたもの（id だけが変わる）
+        assert_eq!(lines[1]["cmd"], "unlock");
+        assert_eq!(
+            lines[1]["approval"],
+            serde_json::json!({"nonce":"00112233445566778899aabbccddeeff","choice":"once","signature":"c2ln"})
+        );
+        assert_ne!(lines[0]["id"], lines[1]["id"]);
+        let mut a = lines[0].clone();
+        let mut b = lines[1].clone();
+        for v in [&mut a, &mut b] {
+            let o = v.as_object_mut().unwrap();
+            o.remove("id");
+            o.remove("approval");
+        }
+        assert_eq!(a, b);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn approval_required_without_a_proof_or_twice_is_not_resent_again() {
+        let dir = crate::testing::TempDir::new();
+        // 署名が無い（ブリッジが古い・ヘルパーが無い）：送り直さない
+        let log = dir.path().join("log1");
+        let bridge = scripted_bridge(dir.path(), &log, &approval_reply(false), "unused");
+        let mut link = Link::new(bridge, None, Caller::default())
+            .with_protocol_version(SERVICE_PROTOCOL_VERSION);
+        let e = link.unlock().unwrap_err();
+        assert!(matches!(e, AgentError::ApprovalRequired(None)), "{e}");
+        drop(link);
+        assert_eq!(sent(&log).len(), 1);
+        // 送り直しにも承認を求められた：3 回目は送らない
+        let log = dir.path().join("log2");
+        let bridge = scripted_bridge(
+            dir.path(),
+            &log,
+            &approval_reply(true),
+            &approval_reply(true),
+        );
+        let mut link = Link::new(bridge, None, Caller::default())
+            .with_protocol_version(SERVICE_PROTOCOL_VERSION);
+        let e = link.unlock().unwrap_err();
+        assert!(matches!(e, AgentError::ApprovalRequired(None)), "{e}");
+        drop(link);
+        assert_eq!(sent(&log).len(), 2);
+        // v1 の要求（user モード）・v1 の応答・相関 ID の無い応答に添えられた署名では送り直さない
+        for (version, reply) in [
+            (1, approval_reply(true)),
+            (2, approval_reply(true).replace(r#""v":2"#, r#""v":1"#)),
+            (2, approval_reply(true).replace(r#""id":%s,"#, "")),
+        ] {
+            let log = dir.path().join(format!("log-v{version}"));
+            let _ = std::fs::remove_file(&log);
+            let bridge = scripted_bridge(dir.path(), &log, &reply, "unused");
+            let mut link =
+                Link::new(bridge, None, Caller::default()).with_protocol_version(version);
+            let e = link.unlock().unwrap_err();
+            assert!(matches!(e, AgentError::ApprovalRequired(None)), "{e}");
+            drop(link);
+            assert_eq!(sent(&log).len(), 1, "{reply}");
+        }
+        // ほかのエラーは送り直さない
+        let log = dir.path().join("log3");
+        let bridge = scripted_bridge(
+            dir.path(),
+            &log,
+            r#"{"v":2,"id":%s,"ok":false,"error":{"code":"denied","message":"m"}}"#,
+            "unused",
+        );
+        let mut link = Link::new(bridge, None, Caller::default());
+        assert!(matches!(
+            link.unlock().unwrap_err(),
+            AgentError::Denied { .. }
+        ));
+        drop(link);
+        let lines = sent(&log);
+        assert_eq!(lines.len(), 1);
+        // 既定は v1（user モード）
+        assert_eq!(lines[0]["v"], 1);
     }
 }

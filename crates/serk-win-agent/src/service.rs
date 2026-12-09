@@ -470,7 +470,7 @@ impl<P: Platform> Service<P> {
                 ErrorCode::Unsupported,
                 "サービスモードでは approve_policy を使いません（ポリシーは利用者が書けないフォルダに置きます）",
             ),
-            Command::ApprovePolicy { names } => self.approve_policy(id, names),
+            Command::ApprovePolicy { names, upcoming } => self.approve_policy(id, names, &upcoming),
             Command::Authorize {
                 vault_id,
                 item_id,
@@ -596,6 +596,10 @@ impl<P: Platform> Service<P> {
     }
 
     fn unlock(&self, id: Option<u64>, proof: Option<&ApprovalProof>) -> Response {
+        // approve_policy の要約に、CLI がこのあと預ける Vault（upcoming_vaults）を出せる（#64）。
+        // CLI はこれを見てから、鍵を預ける前にポリシーの承認を求める。サービスモードは approve_policy を
+        // 使わない
+        let upcoming_supported = self.signed().is_none();
         let already = |core: &mut AgentCore, now| {
             let trusted = core.policy_trusted(now);
             core.status(now).expires_in.map(|d| {
@@ -606,6 +610,7 @@ impl<P: Platform> Service<P> {
                         "already_unlocked": true,
                         "expires_in_secs": d.as_secs(),
                         "policy_trusted": trusted,
+                        "policy_summary_upcoming": upcoming_supported,
                     }),
                 )
             })
@@ -719,6 +724,7 @@ impl<P: Platform> Service<P> {
                     "already_unlocked": false,
                     "expires_in_secs": expires_in.as_secs(),
                     "policy_trusted": policy_trusted,
+                    "policy_summary_upcoming": upcoming_supported,
                     "restored_keys": restored,
                     "unrestored_keys": skipped,
                 }),
@@ -727,7 +733,12 @@ impl<P: Platform> Service<P> {
         }
     }
 
-    fn approve_policy(&self, id: Option<u64>, names: Option<SealedNames>) -> Response {
+    fn approve_policy(
+        &self,
+        id: Option<u64>,
+        names: Option<SealedNames>,
+        upcoming: &[crate::protocol::DeclaredVault],
+    ) -> Response {
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
         let (generation, summary) = {
             let now = self.now();
@@ -744,7 +755,7 @@ impl<P: Platform> Service<P> {
                     .map(|n| declared_vault_names(&mut core, now, g, &n))
                     .unwrap_or_default(),
             );
-            match core.policy_summary(&names.0) {
+            match core.policy_summary_with(&names.0, upcoming) {
                 Ok(summary) => (g, summary),
                 Err(m) => return Response::err(id, ErrorCode::BadRequest, m),
             }
@@ -1636,6 +1647,26 @@ mod tests {
             let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
             assert_eq!(v["result"]["policy_trusted"], true);
         }
+    }
+
+    /// #64：初めてのログインで CLI がこのあと預ける Vault を添えたら、承認の要約に申告として出す。
+    /// サービスモードでは、今までどおり使わない。
+    #[test]
+    fn approve_policy_shows_upcoming_vaults_as_declared() {
+        let f = Fixture::with_policy_mac(false);
+        // 要約にこのあと預ける Vault を出せることを、解錠の応答で知らせる（古い CLI は読まない）。
+        let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(v["result"]["policy_summary_upcoming"], true, "{v}");
+        f.approve(APPROVE_ONCE);
+        let v = f
+            .call(r#"{"v":1,"cmd":"approve_policy","upcoming_vaults":[{"id":"v1","name":"dev"}]}"#);
+        assert_eq!(v["result"]["policy_trusted"], true, "{v}");
+        let p = f.prompts().last().unwrap().base.clone();
+        assert!(
+            p.contains("解錠中は承認なしの Vault（全 1 件）: v1（申告: dev）"),
+            "{p}"
+        );
+        assert!(p.contains("うちこのあと預ける Vault: 1 件"), "{p}");
     }
 
     #[test]
