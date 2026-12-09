@@ -405,6 +405,11 @@ pub struct KdfDto {
 pub struct AgentConfig {
     /// NTFS 上に置いたブリッジ（`serk-wsl-bridge.exe`）の、WSL から見たパス。
     pub bridge: PathBuf,
+    /// ログインのとき、Windows のサービス（サービスモード）に鍵を預けたか。`false` なら、利用者の
+    /// ユーザーで動くエージェント（user モード）に預けた（#42 より前のアカウントはすべて `false`）。
+    /// あとからサービスが登録された端末で、user モードのエージェントに残った鍵を後始末するのに使う。
+    #[serde(default)]
+    pub service_mode: bool,
     /// 既定と違うパイプ名（`\\.\pipe\<名前>`）。無ければブリッジの既定。
     #[serde(default)]
     pub pipe: Option<String>,

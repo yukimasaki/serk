@@ -464,6 +464,7 @@ fn prepare_agent(ctx: &Ctx, mode: Mode) -> anyhow::Result<Option<(AgentConfig, L
     Ok(Some((
         AgentConfig {
             bridge: link.bridge().to_path_buf(),
+            service_mode: link.is_service(),
             pipe,
             ..AgentConfig::default()
         },
@@ -1558,7 +1559,24 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
 pub(crate) fn forget_agent_keys(ctx: &Ctx, account: &Account) -> Result<agent::Forgotten, String> {
     let mut link = link_for(ctx, account)
         .map_err(|e| format!("エージェントに預けた鍵を消せませんでした（{e:#}）"))?;
-    forget_tag_keys(&mut link, &account.tag)
+    let mut f = forget_tag_keys(&mut link, &account.tag)?;
+    if let Some(mut old) = legacy_user_link(account, &link) {
+        let g = forget_tag_keys(&mut old, &account.tag).map_err(|e| {
+            format!(
+                "サービスモードに移る前に user モードのエージェントへ預けた鍵が残っている可能性があります（{e}）"
+            )
+        })?;
+        f.forgotten += g.forgotten;
+        f.forgotten_from_disk += g.forgotten_from_disk;
+    }
+    Ok(f)
+}
+
+/// ログインのときは user モードのエージェントに鍵を預け、いまはサービスモードで話しているなら、
+/// user モードのエージェントに残った鍵を消す・ロックするための接続（鍵や平文を送る要求には使わない）。
+fn legacy_user_link(account: &Account, link: &Link) -> Option<Link> {
+    let deposited_in_user_mode = account.agent.as_ref().is_some_and(|a| !a.service_mode);
+    (link.is_service() && deposited_in_user_mode).then(|| link.user_mode_twin())
 }
 
 /// アカウントの識別子（`tag`）で始まる鍵を、エージェントに消させる。消せなかったら理由の文を返す
@@ -1646,8 +1664,22 @@ fn lock_all(ctx: &Ctx, account: &Account) -> Vec<String> {
         }
     }
     if account.mode == Mode::Agent {
-        if let Err(e) = link_for(ctx, account).and_then(|mut l| Ok(l.lock()?)) {
-            problems.push(format!("エージェントをロックできませんでした: {e:#}"));
+        match link_for(ctx, account) {
+            Ok(mut link) => {
+                if let Err(e) = link.lock() {
+                    problems.push(format!("エージェントをロックできませんでした: {e}"));
+                }
+                // user モードのエージェントが動いていなければ、解錠中の鍵も無い
+                if let Some(mut old) = legacy_user_link(account, &link) {
+                    match old.lock() {
+                        Ok(()) | Err(AgentError::NotRunning) => {}
+                        Err(e) => problems.push(format!(
+                            "サービスモードに移る前の user モードのエージェントをロックできませんでした: {e}"
+                        )),
+                    }
+                }
+            }
+            Err(e) => problems.push(format!("エージェントをロックできませんでした: {e:#}")),
         }
     }
     problems

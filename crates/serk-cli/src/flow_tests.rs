@@ -198,6 +198,36 @@ fn logout_forgets_agent_keys_of_the_account() {
     assert!(cfg.stored.is_empty());
 }
 
+/// #42：user モードのエージェントに鍵を預けたあとでサービスが登録された端末では、logout の後始末が
+/// サービスだけでなく、user モードのエージェントにも鍵の削除とロックを送る。サービスモードで
+/// ログインしたアカウントでは、user モードには送らない。
+#[test]
+fn keys_deposited_before_the_service_are_also_forgotten_in_user_mode() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    let fake = f.use_fake_agent();
+    let ctx = f.ctx(Scripted::new(&[]));
+    // 代わりのブリッジは --service を見ないので、同じブリッジがサービスと user モードの両方を務める
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    let account = f.home.account().unwrap();
+    let got = session::forget_agent_keys(&ctx, &account).unwrap();
+    assert_eq!(got.forgotten, 4, "サービスと user モードで 2 件ずつ");
+    let forgets = |log: &[String]| log.iter().filter(|l| l.starts_with("forget_keys")).count();
+    assert_eq!(forgets(&fake.log()), 2);
+
+    // サービスモードでログインしたアカウントなら、user モードには送らない
+    let mut account = account;
+    account.agent.as_mut().unwrap().service_mode = true;
+    session::forget_agent_keys(&ctx, &account).unwrap();
+    assert_eq!(forgets(&fake.log()), 3);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
 /// #25：エージェントが動いていない・古い・承認されないときは、消せなかった理由を返し、
 /// `logout` と `purge` は止まらない（ログアウトの印で解錠を止める）。
 #[test]

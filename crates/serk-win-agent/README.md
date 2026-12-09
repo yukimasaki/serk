@@ -225,6 +225,10 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
 - CLI は、サービス（`serk-agent`）が登録されているかを、Windows のシステムのフォルダの `sc.exe qc serk-agent` で読む
   （SCM の登録は管理者だけが書ける）。環境変数・`SERK_AGENT_BRIDGE`・ファイルの有無では決めない。`sc.exe` が
   「サービスが無い」（エラー 1060）と答えたときだけ user モードにし、ほかの失敗はエラーにする
+- 登録されていれば、CLI は起動の前に、`ImagePath` のフォルダが `<ProgramFilesDir>\serk`（`HKLM` の `ProgramFilesDir` を
+  システムのフォルダの `reg.exe` で読む）であることを確かめる。違えば、ブリッジを起動せずに断る（利用者が書けるフォルダに
+  登録されたサービスのブリッジに、鍵を含む要求を渡さないため）。Windows のパスは、利用者の `PATH` の `wslpath` を使わずに、
+  `/proc/mounts` の drvfs のマウント（ドライブの根）から WSL のパスにする
 - 登録されていれば、`ImagePath` と同じフォルダの `serk-wsl-bridge.exe` を `--service` で起動し、v2 で話す。
   `SERK_AGENT_BRIDGE`（指定があれば無視したと知らせる）、`%LOCALAPPDATA%\serk\bin` に写したブリッジ、
   `account.json` に記録したブリッジは使わない。`ImagePath` は、ドライブ名から始まる絶対パスの `.exe` だけを受け付ける
@@ -238,6 +242,9 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
   user モードに切り替えない。切り替えるのは、確かめの通ったサービスが「この利用者は登録されていない」
   （`not_enrolled`、`ping` の `enrolled: false`）と答えたときだけで、同じブリッジを `--service` を付けずに起動し直し、
   同じ要求を v1 で 1 回だけ送り直す。`serk agent status`・`serk agent ping` は、どちらのモードかを `mode=` の行に出す
+- user モードのエージェントに鍵を預けてログインしたあとでサービスが登録された端末では、`serk logout`・`serk purge` は、
+  サービスに加えて user モードのエージェントにも、ロックと鍵の削除（鍵や平文を含まない要求）を送る。user モードの
+  エージェントが動いていなければ、鍵が残っている可能性があると知らせる（`account.json` の `agent.service_mode` で見分ける）
 
 実機での確かめ（管理者権限は要らない）：
 

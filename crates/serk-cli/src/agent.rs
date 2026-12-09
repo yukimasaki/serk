@@ -404,6 +404,12 @@ impl Link {
         self.service
     }
 
+    /// 同じブリッジを user モードで使う接続（サービスモードに移る前に user モードのエージェントへ
+    /// 預けた鍵を、消す・ロックするためだけに使う。鍵や平文を送らない要求に限る）。
+    pub fn user_mode_twin(&self) -> Link {
+        Link::new(self.bridge.clone(), self.pipe.clone(), self.caller.clone())
+    }
+
     /// 起動するブリッジのパス（WSL から見たもの）。
     pub fn bridge(&self) -> &Path {
         &self.bridge
@@ -909,29 +915,150 @@ pub fn detect_mode() -> anyhow::Result<AgentMode> {
 
 #[cfg_attr(test, allow(dead_code))]
 fn detect_mode_with_sc() -> anyhow::Result<AgentMode> {
-    let sc = wsl_path(r"C:\Windows\System32\sc.exe")?;
+    // パスの変換は、利用者の PATH の wslpath を使わずに、/proc/mounts の drvfs のマウントから行う
+    let mounts = std::fs::read_to_string("/proc/mounts").context("/proc/mounts を読めません")?;
+    let out = run_system_tool(&mounts, "sc.exe", &["qc", SERVICE_NAME])?;
+    let Some(image) = sc_qc_image_path(out.status.code(), &out.stdout)? else {
+        return Ok(AgentMode::User);
+    };
+    let dir = image_dir(&image)?;
+    // ブリッジを起動する前に、サービスが管理者の保護したフォルダ（%ProgramFiles%\serk）に登録されている
+    // ことを確かめる。利用者が書けるフォルダのブリッジに、鍵を含む要求を渡さないため
+    let key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion";
+    let out = run_system_tool(&mounts, "reg.exe", &["query", key, "/v", "ProgramFilesDir"])?;
     anyhow::ensure!(
-        sc.is_file(),
-        "Windows のシステムのフォルダに sc.exe が見つからないので、サービスの登録を確かめられません"
+        out.status.success(),
+        "%ProgramFiles% の場所（ProgramFilesDir）を読めないので、サービスのフォルダを確かめられません"
     );
-    let out = Command::new(&sc)
-        .args(["qc", SERVICE_NAME])
+    let pf = reg_sz_value(&out.stdout, "ProgramFilesDir")?;
+    check_service_dir(&dir, &pf)?;
+    let bridge = drvfs_path(&mounts, &format!("{dir}\\{BRIDGE_EXE}"))?;
+    Ok(AgentMode::Service { bridge })
+}
+
+/// Windows のシステムのフォルダ（`C:\Windows\System32`）の道具を起動する。
+#[cfg_attr(test, allow(dead_code))]
+fn run_system_tool(mounts: &str, exe: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    let path = drvfs_path(mounts, &format!(r"C:\Windows\System32\{exe}"))?;
+    anyhow::ensure!(
+        path.is_file(),
+        "Windows のシステムのフォルダに {exe} が見つからないので、サービスの登録を確かめられません"
+    );
+    Command::new(&path)
+        .args(args)
         .current_dir("/")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map_err(|e| AgentError::Spawn {
-            exe: sc.display().to_string(),
-            reason: e.to_string(),
-        })?;
-    match sc_qc_image_path(out.status.code(), &out.stdout)? {
-        None => Ok(AgentMode::User),
-        Some(image) => {
-            let dir = image_dir(&image)?;
-            let bridge = wsl_path(&format!("{dir}\\{BRIDGE_EXE}"))?;
-            Ok(AgentMode::Service { bridge })
+        .map_err(|e| {
+            AgentError::Spawn {
+                exe: path.display().to_string(),
+                reason: e.to_string(),
+            }
+            .into()
+        })
+}
+
+/// `reg.exe query <キー> /v <名前>` の出力から、REG_SZ の値を読む。値の行だけを UTF-8 で読む
+/// （ほかの行は表示の言語の文字コードのことがある）。
+fn reg_sz_value(stdout: &[u8], name: &str) -> anyhow::Result<String> {
+    for line in stdout.split(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let mut parts = line.trim().splitn(3, "    ");
+        if parts.next().map(str::trim) == Some(name)
+            && parts.next().map(str::trim) == Some("REG_SZ")
+        {
+            if let Some(v) = parts.next().map(str::trim).filter(|v| !v.is_empty()) {
+                return Ok(v.to_string());
+            }
         }
     }
+    anyhow::bail!("{name} を読めません")
+}
+
+/// サービスのフォルダ（`ImagePath` のフォルダ）が `<ProgramFilesDir>\serk` かを確かめる。
+fn check_service_dir(dir: &str, program_files: &str) -> anyhow::Result<()> {
+    let expected = format!("{}\\serk", program_files.trim_end_matches('\\'));
+    anyhow::ensure!(
+        same_windows_path(dir, &expected),
+        "サービスが、管理者の保護したフォルダ（{expected}）の外（{dir}）に登録されているので、\
+         そのフォルダのブリッジを起動しません"
+    );
+    Ok(())
+}
+
+/// 2 つの Windows のパスが同じか（大文字と小文字を区別せず、末尾の `\` を無視する）。
+/// `serk-win-agent` の `svcpath::same_windows_path` と同じ。
+fn same_windows_path(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('\\');
+    let b = b.trim_end_matches('\\');
+    a.chars().count() == b.chars().count()
+        && a.chars()
+            .zip(b.chars())
+            .all(|(x, y)| x == y || x.to_lowercase().eq(y.to_lowercase()))
+}
+
+/// Windows の絶対パス（`C:\…`）を、`/proc/mounts` の drvfs のマウントから WSL のパスにする。
+///
+/// 利用者の PATH にある `wslpath` は使わない（PATH に利用者が書けるフォルダがあると、変換の結果を
+/// 差し替えられるため）。ドライブの根のマウント（`path=C:\`）だけを使う。
+fn drvfs_path(mounts: &str, win: &str) -> anyhow::Result<PathBuf> {
+    let b = win.as_bytes();
+    anyhow::ensure!(
+        b.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\",
+        "{win} がドライブ名から始まる絶対パスではありません"
+    );
+    let rest = &win[3..];
+    anyhow::ensure!(
+        !rest.contains('/')
+            && !rest
+                .split('\\')
+                .any(|seg| seg.is_empty() || seg == "." || seg == ".."),
+        "{win} の形が想定と違います"
+    );
+    let drive = b[0].to_ascii_uppercase() as char;
+    let root = mounts
+        .lines()
+        .find_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 4 || !matches!(f[2], "9p" | "drvfs") {
+                return None;
+            }
+            let drvfs = f[3].split([',', ';']).any(|o| o == "aname=drvfs") || f[2] == "drvfs";
+            let root = f[3].split([',', ';']).any(|o| {
+                o.strip_prefix("path=")
+                    .is_some_and(|p| p.len() == 3 && p.eq_ignore_ascii_case(&format!("{drive}:\\")))
+            });
+            (drvfs && root).then(|| unescape_mount(f[1]))
+        })
+        .ok_or_else(|| anyhow::anyhow!("{drive}: ドライブのマウントが見つかりません"))?;
+    let mut p = PathBuf::from(root);
+    for seg in rest.split('\\') {
+        p.push(seg);
+    }
+    Ok(p)
+}
+
+/// `/proc/mounts` のマウント先の 8 進のエスケープ（`\040` など）を戻す。
+fn unescape_mount(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `sc.exe qc serk-agent` の結果から `ImagePath`（`BINARY_PATH_NAME`）を読む。サービスが無ければ `None`。
@@ -941,13 +1068,19 @@ fn detect_mode_with_sc() -> anyhow::Result<AgentMode> {
 fn sc_qc_image_path(code: Option<i32>, stdout: &[u8]) -> anyhow::Result<Option<String>> {
     const NOT_FOUND: &[u8] = b"[SC] OpenService FAILED 1060:";
     if code == Some(0) {
-        let text = std::str::from_utf8(stdout).map_err(|_| {
-            anyhow::anyhow!("サービスの登録（sc.exe qc）の出力を UTF-8 で読めません")
-        })?;
+        // 欄の行だけを UTF-8 で読む（表示名などほかの欄は、表示の言語の文字コードのことがある）。
+        // BINARY_PATH_NAME の行が UTF-8 で読めなければ、読めないとして断る
+        let line = stdout
+            .split(|&b| b == b'\n')
+            .find(|l| l.trim_ascii_start().starts_with(b"BINARY_PATH_NAME"))
+            .ok_or_else(|| {
+                anyhow::anyhow!("サービス（{SERVICE_NAME}）の ImagePath を読めません")
+            })?;
+        let text = std::str::from_utf8(line)
+            .map_err(|_| anyhow::anyhow!("サービスの ImagePath を UTF-8 で読めません"))?;
         let image = text
-            .lines()
-            .filter_map(|l| l.split_once(':'))
-            .find(|(name, _)| name.trim() == "BINARY_PATH_NAME")
+            .split_once(':')
+            .filter(|(name, _)| name.trim() == "BINARY_PATH_NAME")
             .map(|(_, v)| v.trim().to_string())
             .filter(|v| !v.is_empty());
         return image
@@ -1618,6 +1751,60 @@ mod tests {
         assert!(sc_qc_image_path(Some(0), b"[SC] QueryServiceConfig SUCCESS\r\n").is_err());
         assert!(sc_qc_image_path(Some(0), b"        BINARY_PATH_NAME   : \r\n").is_err());
         assert!(sc_qc_image_path(Some(0), b"BINARY_PATH_NAME : C:\\\x8e\x52.exe\r\n").is_err());
+        // 表示名などほかの欄が UTF-8 でなくても、ImagePath の行が読めれば読む
+        let sjis_name = b"[SC] QueryServiceConfig SUCCESS\r\n        BINARY_PATH_NAME   : C:\\serk\\a.exe\r\n        DISPLAY_NAME       : \x83T\x81[\x83r\x83X\r\n";
+        assert_eq!(
+            sc_qc_image_path(Some(0), sjis_name).unwrap().as_deref(),
+            Some(r"C:\serk\a.exe")
+        );
+    }
+
+    #[test]
+    fn windows_paths_map_to_drvfs_mounts_without_wslpath() {
+        let mounts = "none /usr/lib/wsl/drivers 9p ro,dirsync,aname=drivers;fmask=222 0 0\n\
+            C:\\134Program\\040Files\\134Docker /Docker/host 9p rw,aname=drvfs;path=C:\\Program Files\\Docker;uid=1000 0 0\n\
+            C:\\134 /mnt/my\\040c 9p rw,noatime,aname=drvfs;path=C:\\;uid=1000;gid=1000 0 0\n\
+            D:\\134 /mnt/d 9p rw,aname=drvfs;path=D:\\;uid=1000 0 0\n";
+        assert_eq!(
+            drvfs_path(mounts, r"C:\Windows\System32\sc.exe").unwrap(),
+            Path::new("/mnt/my c/Windows/System32/sc.exe")
+        );
+        assert_eq!(
+            drvfs_path(mounts, r"c:\Program Files\serk\serk-wsl-bridge.exe").unwrap(),
+            Path::new("/mnt/my c/Program Files/serk/serk-wsl-bridge.exe")
+        );
+        assert_eq!(
+            drvfs_path(mounts, r"D:\x.exe").unwrap(),
+            Path::new("/mnt/d/x.exe")
+        );
+        // ドライブの根のマウントが無い・形の違うパス
+        assert!(drvfs_path(mounts, r"E:\x.exe").is_err());
+        for bad in [
+            r"C:\a\..\x.exe",
+            r"C:\a\\x.exe",
+            r"C:/x.exe",
+            r"\\srv\x.exe",
+            "C:",
+        ] {
+            assert!(drvfs_path(mounts, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_service_must_be_registered_in_program_files_serk() {
+        let out = b"\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\r\n    ProgramFilesDir    REG_SZ    C:\\Program Files\r\n\r\n";
+        let pf = reg_sz_value(out, "ProgramFilesDir").unwrap();
+        assert_eq!(pf, r"C:\Program Files");
+        assert!(reg_sz_value(b"\x8ew\x92\xe8\r\n", "ProgramFilesDir").is_err());
+        assert!(check_service_dir(r"C:\Program Files\serk", &pf).is_ok());
+        assert!(check_service_dir(r"c:\program files\SERK", r"C:\Program Files\").is_ok());
+        for bad in [
+            r"C:\Users\u\serk",
+            r"C:\Program Files\serk\bin",
+            r"C:\Program Files",
+        ] {
+            assert!(check_service_dir(bad, &pf).is_err(), "{bad}");
+        }
     }
 
     #[test]
