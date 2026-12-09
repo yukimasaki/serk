@@ -1,96 +1,42 @@
-/* 承認と解錠の画面の最小の見た目（#67）。ブランドの見た目と部品は PR 6 で入れる。
-   フォントは同梱せず、Windows の UI のフォントを使う（設計書の 5-1）。 */
+/*
+ * 承認と解錠の画面の CSS（#67）。WebUI（#93）と同じ M3E の色・形・動きのトークンと部品を使う。
+ *
+ * - 書体のファイルは読み込まない（設計書の 5-1、5-3 の CSP で外の書体は読めない）。書体は下の
+ *   `--serk-approval-font` の 1 か所で決める
+ * - クラスを探すのは、承認の画面と、使う M3E の部品だけ（WebUI の画面のクラスを出さない）
+ * - インラインのスタイル・data: の埋め込みを出さない（CSP の style-src 'self'・img-src）
+ */
+@layer theme, base, components, utilities;
+
+@import "tailwindcss" source(none);
+@source "./";
+@source "../components/m3e";
+@source not "./**/*.test.{ts,tsx}";
+@import "../styles/m3e.css";
+
 :root {
-  color-scheme: light dark;
-  font-family: "Segoe UI Variable", "Segoe UI", "Yu Gothic UI", sans-serif;
-  line-height: 1.5;
-  --bg: #f3f3f3;
-  --text: #1a1a1a;
-  --muted: #5f5f5f;
-  --border: #d1d1d1;
-  --accent: #005fb8;
-  --accent-text: #ffffff;
-  --radius: 6px;
+  /* 承認の画面の書体。Windows の UI の書体（設計書の 5-1）。差し替えるときはここだけを変える */
+  --serk-approval-font: "Segoe UI Variable", "Segoe UI", "Yu Gothic UI", system-ui, sans-serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #202020;
-    --text: #ffffff;
-    --muted: #c5c5c5;
-    --border: #3d3d3d;
-    --accent: #60cdff;
-    --accent-text: #000000;
+@theme inline {
+  --font-sans: var(--serk-approval-font);
+  --font-heading: var(--serk-approval-font);
+  --font-mono: var(--serk-approval-font);
+}
+
+@layer base {
+  html {
+    color-scheme: light dark;
+    font-family: var(--serk-approval-font);
+    -webkit-font-smoothing: antialiased;
+    /* 窓が作業領域に収まるよう小さくされたときも、下端のボタンまでスクロールで届くように */
+    overflow-y: auto;
   }
-}
 
-html,
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-}
-
-/* 窓が作業領域に収まるよう小さくされたときも、下端のボタンまでスクロールで届くように（#67） */
-html {
-  overflow-y: auto;
-}
-
-.approval {
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  min-height: 100vh;
-  padding: 24px;
-}
-
-.approval h1 {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-}
-
-.lines {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  overflow-wrap: anywhere;
-}
-
-.lines .spacer {
-  height: 0.75em;
-}
-
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: auto;
-}
-
-.actions button {
-  min-width: 96px;
-  padding: 6px 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: transparent;
-  color: inherit;
-  font: inherit;
-}
-
-.actions button[data-button="approve"] {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--accent-text);
-}
-
-.actions button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.actions button:disabled {
-  opacity: 0.5;
+  body {
+    margin: 0;
+    background-color: var(--md-sys-color-surface-container-low);
+    color: var(--md-sys-color-on-surface);
+  }
 }
