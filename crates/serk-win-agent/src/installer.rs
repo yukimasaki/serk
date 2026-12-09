@@ -53,6 +53,21 @@ pub fn check_install_entries<'a>(names: impl IntoIterator<Item = &'a str>) -> Re
     }
 }
 
+/// MSI が解決した置き場所（`[INSTALLFOLDER]`）が、`%ProgramFiles%\serk`（`expected`）と同じか。
+///
+/// 違えば、`installer prepare` が確かめていないフォルダに MSI がファイルを置き、サービスを登録することになる。
+/// ブリッジと CLI もその場所を使わない（ADR 0011 の 2）ので、置く前に止める。
+pub fn check_msi_install_dir(msi_dir: &str, expected: &str) -> Result<(), String> {
+    if crate::svcpath::same_windows_path(msi_dir.trim(), expected) && !msi_dir.contains('"') {
+        Ok(())
+    } else {
+        Err(format!(
+            "置き場所（{}）が {expected} ではありません。INSTALLFOLDER は変えられません",
+            msi_dir.trim()
+        ))
+    }
+}
+
 /// 利用者の Windows Hello の承認の鍵の状態。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyState {
@@ -176,6 +191,18 @@ mod tests {
         assert!(e.contains("version.dll"));
         assert!(!e.contains("serk-win-agent.exe"));
         assert!(check_install_entries([".serk-win-agent.exe.tmp-1"]).is_err());
+    }
+
+    #[test]
+    fn msi_install_dir_must_be_program_files_serk() {
+        let expected = r"C:\Program Files\serk";
+        assert!(check_msi_install_dir(r"C:\Program Files\serk\", expected).is_ok());
+        assert!(check_msi_install_dir(r"c:\program files\SERK", expected).is_ok());
+        assert!(check_msi_install_dir(r"C:\serk\", expected).is_err());
+        assert!(check_msi_install_dir(r"C:\Program Files\serk\bin\", expected).is_err());
+        assert!(check_msi_install_dir("", expected).is_err());
+        // 引用符の前の \ が 1 つだと、引用符が文字として残る
+        assert!(check_msi_install_dir(r#"C:\Program Files\serk""#, expected).is_err());
     }
 
     const MANUAL: EnrollMode = EnrollMode {

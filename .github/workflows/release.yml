@@ -32,7 +32,8 @@ jobs:
     steps:
       - id: v
         run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+          # workflow_dispatch でタグを選んだときも、タグの版は使わない（配らない実行と区別する）
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             version="${GITHUB_REF_NAME#v}"
           else
             version="0.0.${GITHUB_RUN_NUMBER}"
@@ -43,6 +44,7 @@ jobs:
   windows-exe:
     name: Windows の実行ファイル（MinGW-w64 でクロスビルド）
     runs-on: ubuntu-latest
+    needs: [version]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,6 +54,10 @@ jobs:
       - name: MinGW-w64 を入れる
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
       - name: cargo build --release（serk-win-agent）
+        # 実行ファイルの版（VERSIONINFO）を MSI の版にそろえる。版の無いファイルは、更新日時しだいで
+        # MSI が上書きしないことがあるため
+        env:
+          SERK_FILE_VERSION: ${{ needs.version.outputs.version }}
         run: cargo build --release --locked -p serk-win-agent --target "$WIN_TARGET"
       - uses: actions/upload-artifact@v4
         with:
@@ -111,7 +117,7 @@ jobs:
       - name: cargo build --release（serk-win-setup）
         run: |
           version="${{ needs.version.outputs.version }}"
-          SERK_SETUP_MSI="$PWD/dist/serk-$version-x64.msi" SERK_SETUP_VERSION="$version" \
+          SERK_SETUP_MSI="$PWD/dist/serk-$version-x64.msi" SERK_SETUP_VERSION="$version" SERK_FILE_VERSION="$version" \
             cargo build --release --locked -p serk-win-setup --target "$WIN_TARGET"
           cp target/x86_64-pc-windows-gnu/release/serk-setup.exe "dist/serk-setup-$version.exe"
       - name: import が KnownDLLs と API セットだけか
@@ -175,7 +181,7 @@ jobs:
           path: dist/SHA256SUMS
           retention-days: 7
       - name: draft の Release を作る
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

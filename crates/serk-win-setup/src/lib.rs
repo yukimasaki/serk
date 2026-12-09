@@ -205,7 +205,9 @@ mod tests {
         )));
         assert!(wxs.contains(&format!("Name=\"{}\"", serk_win_agent::pipe::SERVICE_NAME)));
         assert!(wxs.contains("Arguments=\"service run\""));
-        assert!(wxs.contains("ExeCommand=\"installer prepare\""));
+        assert!(wxs.contains(
+            r#"ExeCommand="installer prepare --install-dir &quot;[INSTALLFOLDER]\&quot;""#
+        ));
         assert!(wxs.contains("Impersonate=\"no\""));
         assert!(wxs.contains("Before=\"CreateFolders\""));
         assert!(wxs.contains("Schedule=\"afterInstallExecute\""));

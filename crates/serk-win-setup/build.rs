@@ -21,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WINDRES");
     println!("cargo:rerun-if-env-changed=SERK_SETUP_MSI");
     println!("cargo:rerun-if-env-changed=SERK_SETUP_VERSION");
+    println!("cargo:rerun-if-env-changed=SERK_FILE_VERSION");
     let out = PathBuf::from(var("OUT_DIR"));
     embed_msi(&out);
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -37,6 +38,7 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:level='requireAdministrator'");
         }
         _ => {
+            write_version_rc(&out, "serk setup");
             let obj = out.join("serk-setup-res.o");
             let windres = env::var("WINDRES").unwrap_or_else(|_| {
                 let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -54,6 +56,8 @@ fn main() {
                 .arg(&obj)
                 .arg("--include-dir")
                 .arg(&res)
+                .arg("--include-dir")
+                .arg(&out)
                 .status()
                 .unwrap_or_else(|e| {
                     panic!("{windres} を起動できません（MinGW-w64 が要ります）: {e}")
@@ -86,6 +90,39 @@ fn embed_msi(out: &std::path::Path) {
     };
     let file = out.join("embedded.rs");
     std::fs::write(&file, code).unwrap_or_else(|e| panic!("{} を書けません: {e}", file.display()));
+}
+
+/// 実行ファイルの版（VERSIONINFO）を書いた `serk-version.rc` を `dir` に作る。版は環境変数
+/// `SERK_FILE_VERSION`（リリースのジョブが MSI の版を渡す）か、無ければ crate の版。MSI は、版の無い
+/// ファイルを更新日時しだいで上書きしないことがあるので、版を入れて置き換えを確かにする（#44）。
+fn write_version_rc(dir: &std::path::Path, description: &str) {
+    let version = env::var("SERK_FILE_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| var("CARGO_PKG_VERSION"));
+    let parts: Vec<u16> = version
+        .split('.')
+        .map(|p| {
+            p.parse()
+                .unwrap_or_else(|_| panic!("版（{version}）は X.Y.Z の数で書いてください"))
+        })
+        .collect();
+    assert!(
+        parts.len() == 3,
+        "版（{version}）は X.Y.Z の形で書いてください"
+    );
+    let (a, b, c) = (parts[0], parts[1], parts[2]);
+    let rc = format!(
+        "1 VERSIONINFO\nFILEVERSION {a},{b},{c},0\nPRODUCTVERSION {a},{b},{c},0\nFILEOS 0x40004\nFILETYPE 0x1\n\
+         BEGIN\n  BLOCK \"StringFileInfo\"\n  BEGIN\n    BLOCK \"040904b0\"\n    BEGIN\n\
+         \x20     VALUE \"FileDescription\", \"{description}\"\n\
+         \x20     VALUE \"FileVersion\", \"{a}.{b}.{c}\"\n\
+         \x20     VALUE \"ProductName\", \"serk\"\n\
+         \x20     VALUE \"ProductVersion\", \"{a}.{b}.{c}\"\n\
+         \x20   END\n  END\n  BLOCK \"VarFileInfo\"\n  BEGIN\n    VALUE \"Translation\", 0x409, 1200\n  END\nEND\n"
+    );
+    let file = dir.join("serk-version.rc");
+    std::fs::write(&file, rc).unwrap_or_else(|e| panic!("{} を書けません: {e}", file.display()));
 }
 
 /// Cargo が必ず渡す環境変数を読む。

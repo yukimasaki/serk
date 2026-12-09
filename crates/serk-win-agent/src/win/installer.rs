@@ -5,6 +5,9 @@
 //! DACL を当てて「直して使う」ことになるので使わず、ここで #40 の規則で作るか確かめ、通らなければ止まる
 //! （止まると MSI は何も置かずに終わる。中身は消さない）。
 //!
+//! 0. MSI が解決した置き場所（`--install-dir "[INSTALLFOLDER]"`）が `%ProgramFiles%\serk` であることを確かめる
+//!    （`INSTALLFOLDER` を上書きして別の場所に置くと、確かめていないフォルダにサービスを登録することになり、
+//!    ブリッジもそこを使わないため）
 //! 1. `%ProgramFiles%\serk` を作る（既にあれば所有者・DACL・リパースポイントを確かめる）。中に
 //!    インストーラーが置くもの以外があれば止まる
 //! 2. `%ProgramData%\serk` と `agent` を作る（既にあれば確かめる）。サービスはまだ登録されていないので、
@@ -15,16 +18,16 @@ use std::process::ExitCode;
 
 use super::svcdir;
 use super::sys::{current_user_sid_string, is_elevated, lookup_account_sid};
-use crate::installer::{check_install_entries, virtual_account_sid};
+use crate::installer::{check_install_entries, check_msi_install_dir, virtual_account_sid};
 use crate::pipe::{SERVICE_ACCOUNT, SERVICE_NAME};
 use crate::svcdata::SID_SYSTEM;
 
-const USAGE: &str =
-    "使い方: serk-win-agent.exe installer prepare（インストーラーが SYSTEM で流します）";
+const USAGE: &str = "使い方: serk-win-agent.exe installer prepare [--install-dir <MSI の置き場所>]（インストーラーが SYSTEM で流します）";
 
 pub fn main(args: &[String]) -> ExitCode {
     let r = match args {
-        [cmd] if cmd == "prepare" => prepare(),
+        [cmd] if cmd == "prepare" => prepare(None),
+        [cmd, flag, dir] if cmd == "prepare" && flag == "--install-dir" => prepare(Some(dir)),
         _ => Err(USAGE.into()),
     };
     match r {
@@ -36,13 +39,16 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
-fn prepare() -> Result<(), String> {
+fn prepare(msi_dir: Option<&str>) -> Result<(), String> {
     if !is_elevated()? && current_user_sid_string()? != SID_SYSTEM {
         return Err("管理者として（昇格して）か、SYSTEM で流してください".into());
     }
 
     // 1. 実行ファイルを置くフォルダ
     let dir = svcdir::install_dir()?;
+    if let Some(msi_dir) = msi_dir {
+        check_msi_install_dir(msi_dir, &dir.display().to_string())?;
+    }
     svcdir::create_install_dir(&dir)?;
     let mut names = Vec::new();
     for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {

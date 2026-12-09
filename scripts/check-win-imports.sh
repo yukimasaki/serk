@@ -14,6 +14,14 @@ objdump="${OBJDUMP:-x86_64-w64-mingw32-objdump}"
 known="advapi32 clbcatq combase comdlg32 coml2 difxapi gdi32 gdiplus imagehlp imm32 kernel32 msctf msvcrt
 normaliz nsi ole32 oleaut32 psapi rpcrt4 sechost setupapi shcore shell32 shlwapi user32 wldap32 ws2_32 ntdll"
 
+# 解析の失敗と、一覧が空のときは、どちらも検査の失敗にする（プロセス置換では objdump の失敗が伝わらない）
+dump="$("$objdump" -p "$exe")"
+dlls="$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*DLL Name: //p' | sort -fu)"
+if [ -z "$dlls" ]; then
+  echo "$exe: import の一覧を読めません" >&2
+  exit 1
+fi
+
 bad=0
 while read -r dll; do
   name="$(printf '%s' "$dll" | tr 'A-Z' 'a-z')"
@@ -25,7 +33,7 @@ while read -r dll; do
     echo "KnownDLLs に無い DLL を import しています: $dll" >&2
     bad=1
   fi
-done < <("$objdump" -p "$exe" | sed -n 's/^[[:space:]]*DLL Name: //p' | sort -fu)
+done <<< "$dlls"
 
 if [ "$bad" -ne 0 ]; then
   exit 1

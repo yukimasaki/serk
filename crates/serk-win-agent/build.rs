@@ -2,6 +2,7 @@
 //!
 //! - アプリケーション マニフェスト（comctl32 v6 など）：3 つの実行ファイルすべて。確認のウィンドウ
 //!   （`TaskDialogIndirect`）は comctl32 v6 にしか無いので、マニフェストが無いと実行ファイルが起動できない
+//! - 版（VERSIONINFO）：3 つの実行ファイルすべて（[`write_version_rc`]）
 //! - message table（`res/serk-agent-messages.mc`。ID 1 の本文は `%1`）：`serk-win-agent.exe` だけ。
 //!   イベントログのソース `serk-agent` の `EventMessageFile` にこの exe を登録する（#44）。無いと、
 //!   イベント ビューアーと `Get-WinEvent` の `Message` が空になる
@@ -28,6 +29,7 @@ fn main() {
     println!("cargo:rerun-if-changed=res/serk-agent-messages.mc");
     println!("cargo:rerun-if-env-changed=WINDRES");
     println!("cargo:rerun-if-env-changed=WINDMC");
+    println!("cargo:rerun-if-env-changed=SERK_FILE_VERSION");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -41,8 +43,9 @@ fn main() {
         _ => {
             let out = PathBuf::from(var("OUT_DIR"));
             // マニフェストだけ（ブリッジ・承認ヘルパー）
+            write_version_rc(&out, "serk Windows agent");
             let base = out.join("serk-win-agent-res.o");
-            windres(&res.join("serk-win-agent.rc"), &base, &[&res]);
+            windres(&res.join("serk-win-agent.rc"), &base, &[&res, &out]);
             for bin in OTHER_BINS {
                 println!("cargo:rustc-link-arg-bin={bin}={}", base.display());
             }
@@ -75,14 +78,47 @@ fn main() {
             let agent_rc = out.join("serk-win-agent-full.rc");
             std::fs::write(
                 &agent_rc,
-                "1 24 \"serk-win-agent.manifest\"\n#include \"serk-agent-messages.rc\"\n",
+                "1 24 \"serk-win-agent.manifest\"\n#include \"serk-agent-messages.rc\"\n#include \"serk-version.rc\"\n",
             )
             .unwrap_or_else(|e| panic!("{} を書けません: {e}", agent_rc.display()));
             let agent = out.join("serk-win-agent-full-res.o");
-            windres(&agent_rc, &agent, &[&res, &mc_dir]);
+            windres(&agent_rc, &agent, &[&res, &mc_dir, &out]);
             println!("cargo:rustc-link-arg-bin={AGENT_BIN}={}", agent.display());
         }
     }
+}
+
+/// 実行ファイルの版（VERSIONINFO）を書いた `serk-version.rc` を `dir` に作る。版は環境変数
+/// `SERK_FILE_VERSION`（リリースのジョブが MSI の版を渡す）か、無ければ crate の版。MSI は、版の無い
+/// ファイルを更新日時しだいで上書きしないことがあるので、版を入れて置き換えを確かにする（#44）。
+fn write_version_rc(dir: &std::path::Path, description: &str) {
+    let version = env::var("SERK_FILE_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| var("CARGO_PKG_VERSION"));
+    let parts: Vec<u16> = version
+        .split('.')
+        .map(|p| {
+            p.parse()
+                .unwrap_or_else(|_| panic!("版（{version}）は X.Y.Z の数で書いてください"))
+        })
+        .collect();
+    assert!(
+        parts.len() == 3,
+        "版（{version}）は X.Y.Z の形で書いてください"
+    );
+    let (a, b, c) = (parts[0], parts[1], parts[2]);
+    let rc = format!(
+        "1 VERSIONINFO\nFILEVERSION {a},{b},{c},0\nPRODUCTVERSION {a},{b},{c},0\nFILEOS 0x40004\nFILETYPE 0x1\n\
+         BEGIN\n  BLOCK \"StringFileInfo\"\n  BEGIN\n    BLOCK \"040904b0\"\n    BEGIN\n\
+         \x20     VALUE \"FileDescription\", \"{description}\"\n\
+         \x20     VALUE \"FileVersion\", \"{a}.{b}.{c}\"\n\
+         \x20     VALUE \"ProductName\", \"serk\"\n\
+         \x20     VALUE \"ProductVersion\", \"{a}.{b}.{c}\"\n\
+         \x20   END\n  END\n  BLOCK \"VarFileInfo\"\n  BEGIN\n    VALUE \"Translation\", 0x409, 1200\n  END\nEND\n"
+    );
+    let file = dir.join("serk-version.rc");
+    std::fs::write(&file, rc).unwrap_or_else(|e| panic!("{} を書けません: {e}", file.display()));
 }
 
 /// `rc` をリソースのオブジェクト（COFF）にする。

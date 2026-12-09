@@ -31,17 +31,29 @@ use crate::{EMBEDDED, Embedded, InstallPlan, PING_REQUEST, UPGRADE_CODE};
 const BRIDGE_EXE: &str = "serk-wsl-bridge.exe";
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 
+/// 終わり方。
+enum Done {
+    /// 入れて登録し、確かめた。
+    Ready,
+    /// MSI は入ったが、ファイルの置き換えが再起動まで保留された。登録はまだ。
+    RebootFirst,
+}
+
 pub fn main() -> ExitCode {
     let no_pause = std::env::args().skip(1).any(|a| a == "--no-pause");
     let code = match run() {
-        Ok(reboot) => {
+        Ok(Done::Ready) => {
             println!();
             println!(
                 "serk のサービスモードを使い始められます。WSL で `serk agent status` を流すと、サービスモードになっていることが分かります。"
             );
-            if reboot {
-                println!("ファイルの置き換えを済ませるため、Windows を再起動してください。");
-            }
+            ExitCode::SUCCESS
+        }
+        Ok(Done::RebootFirst) => {
+            println!();
+            println!(
+                "ファイルの置き換えを済ませるため、Windows を再起動してから、もう一度 serk-setup.exe を流してください（MSI は飛ばして、登録から続けます）。"
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -58,8 +70,7 @@ pub fn main() -> ExitCode {
     code
 }
 
-/// 成功なら、再起動が要るか。
-fn run() -> Result<bool, String> {
+fn run() -> Result<Done, String> {
     // SAFETY: 引数は定数。このあと読む DLL を System32 からだけにする（同じフォルダに置かれた DLL を、
     // 昇格したこのプロセスが読まないように）
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }
@@ -83,7 +94,6 @@ fn run() -> Result<bool, String> {
 
     // 2. MSI
     let installed = installed_version()?;
-    let mut reboot = false;
     match crate::install_plan(installed.as_deref(), embedded.version)? {
         InstallPlan::AlreadyInstalled => {
             println!("serk {} は入っています。登録から続けます", embedded.version);
@@ -96,11 +106,16 @@ fn run() -> Result<bool, String> {
         }
         InstallPlan::Install => {
             println!("serk {} を入れます", embedded.version);
-            reboot = install_msi(&embedded)?;
+            if install_msi(&embedded)? {
+                return Ok(Done::RebootFirst);
+            }
         }
         InstallPlan::Upgrade(v) => {
             println!("serk {v} を {} に上げます", embedded.version);
-            reboot = install_msi(&embedded)?;
+            // 置き換えが再起動まで保留されたら、古い実行ファイルで登録や確かめをしない
+            if install_msi(&embedded)? {
+                return Ok(Done::RebootFirst);
+            }
         }
     }
 
@@ -129,7 +144,7 @@ fn run() -> Result<bool, String> {
     // 4. 自己確認
     self_check(&dir)?;
     println!("ブリッジからサービスにつなぎ、サービスモードで登録済みであることを確かめました");
-    Ok(reboot)
+    Ok(Done::Ready)
 }
 
 /// 埋め込んだ MSI を一時フォルダに書いて流す。成功なら、再起動が要るか。

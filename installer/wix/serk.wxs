@@ -4,7 +4,9 @@
 
   wix build -arch x64 -ext WixToolset.Util.wixext -d Version=<X.Y.Z> -d BinDir=<exe のフォルダ> serk.wxs -o serk.msi
 
-  - 置き場所は %ProgramFiles%\serk に固定する（WSL の CLI とブリッジは、この場所と完全に一致することを求める）
+  - 置き場所は %ProgramFiles%\serk に固定する（WSL の CLI とブリッジは、この場所と完全に一致することを求める）。
+    INSTALLFOLDER を上書きされたら、SerkPrepare が止める。INSTALLFOLDER は末尾が \ なので、閉じる引用符の前に
+    \ をもう 1 つ足す（\" だと、コマンドラインの解釈で引用符が文字として読まれる）
   - フォルダの DACL は MSI の LockPermissions / MsiLockPermissionsEx では付けない。既にあるフォルダにも
     当てて「直して使う」ことになるため。ファイルを置く前に、カスタムアクション SerkPrepare
     （serk-win-agent.exe installer prepare、SYSTEM）が作るか確かめ、規則に合わなければ止まる
@@ -71,7 +73,7 @@
     <Binary Id="PrepareExe" SourceFile="$(var.BinDir)\serk-win-agent.exe" />
     <CustomAction Id="SerkPrepare"
                   BinaryRef="PrepareExe"
-                  ExeCommand="installer prepare"
+                  ExeCommand="installer prepare --install-dir &quot;[INSTALLFOLDER]\&quot;"
                   Execute="deferred"
                   Impersonate="no"
                   Return="check" />
