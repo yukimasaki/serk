@@ -249,6 +249,11 @@ export class VaultSession {
   private readonly rotating = new Set<string>();
   /** Vault Key を開けた Vault（Worker の鍵束の中身と同じになるように保つ）。 */
   private openVaults = new Set<string>();
+  /**
+   * Worker の鍵束が今持っている Vault Key の、ラップ済み鍵と鍵の世代（`gateVault` だけが書き換える）。
+   * 開いてある鍵を使い回すのは、これと同じラップ済み鍵・世代のときだけ。
+   */
+  private openedAs = new Map<string, { keyEpoch: number; wrappedKey: string }>();
   private cursor = 0;
   /** 全件の取り直しの続きのトークン（直近のページの応答のもの）。 */
   private continuation: string | null = null;
@@ -383,6 +388,7 @@ export class VaultSession {
     this.vaults.clear();
     this.items.clear();
     this.openVaults.clear();
+    this.openedAs.clear();
     this.cursor = 0;
     this.continuation = null;
     this.syncing = null;
@@ -518,18 +524,29 @@ export class VaultSession {
       deletedVaults.has(vaultId) || deletedItems.has(key) ? undefined : this.items.get(key);
 
     // 削除された Vault の鍵を捨てる（同じページで作り直された Vault は、このあと開き直す）。
-    for (const id of deletedVaults) await keyring.forgetVault(id);
+    for (const id of deletedVaults) {
+      await keyring.forgetVault(id);
+      this.openedAs.delete(id);
+    }
+    // 削除の記録は、鍵の世代を照らす前に当てる（作り直された Vault を、削除より前の世代と比べない）。
+    // 当てるのはサーバの削除の記録なので、このページを当てずに終わっても（ロック）正しい。
+    this.knownRevisions.batch(() => {
+      for (const [key, seq] of deletedItemSeq) this.knownRevisions.forget(key, seq);
+      for (const [id, seq] of deletedVaultSeq) this.knownRevisions.forgetVault(id, seq);
+    });
 
     const vaultUpdates: { v: ServerVault; opened: boolean; meta: VaultMetadata | null; reopened: boolean }[] = [];
     // Vault Key を開き直したので、手元の暗号文から復号し直すアイテム。
     const redecrypt = new Set<string>();
+    // このページで照らす Vault と、削除された Vault（鍵は上で捨てた）は、あとの `revokeStale` で照らさない。
+    const inPageVaults = new Set([...page.vaults.map((v) => v.id), ...deletedVaults]);
     for (const v of page.vaults) {
       const prev = prevVault(v.id);
       if (prev && prev.server.sync_cursor > v.sync_cursor) continue;
-      const keyChanged = keyChangedFrom(prev, v) || !this.openVaults.has(v.id);
-      const opened = keyChanged
-        ? await this.openVault(keyring, v, this.knownRevisions.vaultAfter(v.id, deletedVaultSeq.get(v.id)))
-        : true;
+      // 鍵が変わっていなくても照らす（ほかのタブが確かめた世代が上がっているかもしれない）。
+      const reused = !!prev && !keyChangedFrom(prev, v) && this.openVaults.has(v.id);
+      const opened = await this.gateVault(keyring, v, "open");
+      const keyChanged = !reused || !opened;
       let meta = prev?.meta ?? null;
       if (keyChanged || prev?.server.encrypted_metadata !== v.encrypted_metadata) {
         meta = opened ? await this.decryptMeta(keyring, v) : null;
@@ -537,6 +554,8 @@ export class VaultSession {
       vaultUpdates.push({ v, opened, meta, reopened: prev !== undefined && keyChanged });
       if (prev && keyChanged) redecrypt.add(v.id);
     }
+    // このページに無い Vault の、開いてある鍵も照らす（ほかのタブが進めた世代より古ければ捨てる）。
+    const revoked = await this.revokeStale(keyring, inPageVaults);
 
     // 復号するアイテムを集め、Worker でまとめて復号する。
     const itemUpdates: ServerItem[] = [];
@@ -573,13 +592,10 @@ export class VaultSession {
     return () => {
       for (const id of deletedVaults) this.removeVault(id);
       for (const key of deletedItems) this.items.delete(key);
-      for (const [key, seq] of deletedItemSeq) this.knownRevisions.forget(key, seq);
-      for (const [id, seq] of deletedVaultSeq) this.knownRevisions.forgetVault(id, seq);
+      revoked();
       for (const { v, opened, meta } of vaultUpdates) {
-        if (opened) {
-          this.openVaults.add(v.id);
-          this.knownRevisions.noteVault(v.id, v.key_epoch, v.version);
-        } else this.openVaults.delete(v.id);
+        if (opened) this.openVaults.add(v.id);
+        else this.openVaults.delete(v.id);
         this.vaults.set(v.id, { id: v.id, server: v, meta });
       }
       for (const { v, reopened } of vaultUpdates) {
@@ -612,8 +628,10 @@ export class VaultSession {
   private async prepareVault(keyring: RemoteKeyring, v: ServerVault): Promise<Prepared> {
     const prev = this.vaults.get(v.id);
     if (prev && prev.server.sync_cursor > v.sync_cursor) return () => undefined;
-    const keyChanged = keyChangedFrom(prev, v) || !this.openVaults.has(v.id);
-    const opened = keyChanged ? await this.openVault(keyring, v, this.knownRevisions.getVault(v.id)) : true;
+    const reused = !!prev && !keyChangedFrom(prev, v) && this.openVaults.has(v.id);
+    const opened = await this.gateVault(keyring, v, "open");
+    const keyChanged = !reused || !opened;
+    const revoked = await this.revokeStale(keyring, new Set([v.id]));
     let meta = prev?.meta ?? null;
     if (keyChanged || prev?.server.encrypted_metadata !== v.encrypted_metadata) {
       meta = opened ? await this.decryptMeta(keyring, v) : null;
@@ -628,10 +646,9 @@ export class VaultSession {
       redecrypt.filter((i) => !rolledBack.has(i)).map((i) => i.server),
     );
     return () => {
-      if (opened) {
-        this.openVaults.add(v.id);
-        this.knownRevisions.noteVault(v.id, v.key_epoch, v.version);
-      } else this.openVaults.delete(v.id);
+      revoked();
+      if (opened) this.openVaults.add(v.id);
+      else this.openVaults.delete(v.id);
       this.vaults.set(v.id, { id: v.id, server: v, meta });
       for (const item of redecrypt) {
         const key = itemKey(item.vaultId, item.id);
@@ -647,6 +664,8 @@ export class VaultSession {
     const key = itemKey(i.vault_id, i.id);
     const prev = this.items.get(key);
     if (prev && prev.server.version > i.version) return () => undefined;
+    // 開いてある鍵を使う前に、ほかのタブが進めた鍵の世代と照らす。
+    const revoked = await this.revokeStale(keyring, new Set());
     const rolledBack = isRollback(this.knownRevisions.get(key), i);
     const needs =
       !rolledBack &&
@@ -656,6 +675,7 @@ export class VaultSession {
         prev.payload === null);
     const decrypted = needs ? await this.decryptItems(keyring, [i]) : null;
     return () => {
+      revoked();
       // 復号を待つあいだに同期が新しい版を当てていたら戻さない。
       const current = this.items.get(key);
       if (current && current.server.version > i.version) return;
@@ -673,18 +693,82 @@ export class VaultSession {
   }
 
   /**
-   * ラップ済みの Vault Key を開く。確認済みの鍵の世代より古ければ（鍵の巻き戻し、ADR 0013）、
-   * 開かずに前の鍵も捨てる（その Vault は復号できない扱いになる）。
+   * Vault Key を開く・使う前に必ず通す（ADR 0013）。
+   *
+   * 1. ほかのタブが保存した確認済みの鍵の世代を読み直し、`v` の鍵の世代がそれより古ければ
+   *    （鍵の巻き戻し）、開かず、開いてある鍵も捨てて `false` を返す
+   * 2. Worker がすでに `v` と同じラップ済み鍵・世代の鍵を持っていれば、それを使う
+   * 3. `mode` が `"open"` なら、ラップ済み鍵を開く（AAD に入っている鍵の世代を確かめる）。
+   *    開けたら、確認済みの鍵の世代としてすぐ残す。`"use"` なら開かずに `false` を返す
+   *
+   * 同期・変更の API の応答・暗号化と復号・ローテーションのどの経路も、Vault Key を使う前に
+   * これを通す。経路ごとに照合を書くと、照合の漏れる経路が出るため。
    */
-  private async openVault(keyring: RemoteKeyring, v: ServerVault, known: Known | undefined): Promise<boolean> {
+  private async gateVault(keyring: RemoteKeyring, v: ServerVault, mode: "open" | "use"): Promise<boolean> {
+    this.knownRevisions.refresh();
+    const known = this.knownRevisions.getVault(v.id);
     if (known && v.key_epoch < known.revision) {
-      await keyring.forgetVault(v.id);
+      if (this.openedAs.has(v.id)) {
+        await keyring.forgetVault(v.id);
+        this.openedAs.delete(v.id);
+      }
       return false;
     }
-    return keyring.openVault(v.id, v.key_epoch, v.wrapped_key);
+    const held = this.openedAs.get(v.id);
+    if (held && held.keyEpoch === v.key_epoch && held.wrappedKey === v.wrapped_key) return true;
+    if (mode === "use") return false;
+    this.openedAs.delete(v.id);
+    const opened = await keyring.openVault(v.id, v.key_epoch, v.wrapped_key);
+    // 開くのを待つあいだにロックされた（鍵束を捨てた）。
+    if (this.keyring !== keyring) return false;
+    if (opened) {
+      this.openedAs.set(v.id, { keyEpoch: v.key_epoch, wrappedKey: v.wrapped_key });
+      this.knownRevisions.noteVault(v.id, v.key_epoch, v.version);
+    }
+    return opened;
   }
 
-  /** 手元から Vault と中のアイテムを外す（Vault Key は呼び出し側で捨てる）。 */
+  /**
+   * 開いてある鍵のうち、ほかのタブが進めた鍵の世代より古いものを `gateVault` で捨て、その Vault を
+   * 復号できない扱いにする関数を返す（`skip` の Vault は呼び出し側で照らす）。状態の列の中で呼ぶ。
+   */
+  private async revokeStale(keyring: RemoteKeyring, skip: Set<string>): Promise<Prepared> {
+    const revoked: string[] = [];
+    // 開けたことになっている Vault を照らす（状態の列の中では、`openedAs` と同じ鍵を指している）。
+    for (const id of [...this.openVaults]) {
+      const v = this.vaults.get(id)?.server;
+      if (skip.has(id) || !v) continue;
+      if (!(await this.gateVault(keyring, v, "use"))) revoked.push(id);
+    }
+    return () => {
+      for (const id of revoked) {
+        this.openVaults.delete(id);
+        const entry = this.vaults.get(id);
+        if (entry) this.vaults.set(id, { ...entry, meta: null });
+        for (const [key, item] of this.items) {
+          if (item.vaultId === id) this.items.set(key, this.entry(item.server, null));
+        }
+      }
+    };
+  }
+
+  /**
+   * 開いてある Vault Key を、暗号化・復号に使う前に照らす（`gateVault` の `"use"`）。使えなければ、
+   * その Vault を復号できない扱いにしてから `UserError` にする。
+   */
+  private async useVault(vaultId: string): Promise<RemoteKeyring> {
+    const keyring = this.requireKeyring();
+    const v = this.vaults.get(vaultId)?.server;
+    if (!v) throw new UserError("Vault が見つかりません。");
+    if (this.openVaults.has(vaultId) && (await this.gateVault(keyring, v, "use"))) return keyring;
+    await this.exclusive(this.epoch, (k) => this.revokeStale(k, new Set()));
+    throw new UserError("この Vault は復号できません。");
+  }
+
+  /**
+   * 手元から Vault と中のアイテムを外す（Vault Key と `openedAs` は呼び出し側が、鍵束を
+   * 書き換えるときに一緒に直す。同じページで作り直された Vault の鍵を消さないため）。
+   */
   private removeVault(vaultId: string): void {
     this.vaults.delete(vaultId);
     this.openVaults.delete(vaultId);
@@ -768,6 +852,7 @@ export class VaultSession {
       vault = await this.api.createVault({ id, encrypted_metadata: encryptedMetadata, wrapped_key: wrapped });
     } catch (err) {
       if (this.keyring === keyring) await keyring.forgetVault(id).catch(() => undefined);
+      this.openedAs.delete(id);
       throw err;
     }
     await this.exclusive(this.epoch, async (k) => {
@@ -791,7 +876,7 @@ export class VaultSession {
     if (baseVersion !== undefined && baseVersion !== version) {
       throw new ConflictError(CONFLICT_MESSAGE);
     }
-    const encryptedMetadata = await this.requireKeyring().encryptVaultMetadata(
+    const encryptedMetadata = await (await this.useVault(vaultId)).encryptVaultMetadata(
       vaultId,
       jsonBytes({ ...vault.meta, name } satisfies VaultMetadata),
     );
@@ -867,6 +952,7 @@ export class VaultSession {
       // その新しい Vault と鍵は消さない。
       if (this.vaults.get(vaultId)?.server.generation !== target.generation) return () => undefined;
       await keyring.forgetVault(vaultId);
+      this.openedAs.delete(vaultId);
       return () => this.removeVault(vaultId);
     });
     await this.syncAfterChange();
@@ -876,7 +962,7 @@ export class VaultSession {
     const vault = this.vaults.get(vaultId);
     if (!vault) throw new UserError("Vault が見つかりません。");
     const id = randomId();
-    const encrypted = await this.requireKeyring().encryptItem(vaultId, id, 1, jsonBytes(payload));
+    const encrypted = await (await this.useVault(vaultId)).encryptItem(vaultId, id, 1, jsonBytes(payload));
     let item: ServerItem;
     try {
       item = await this.api.createItem(vaultId, {
@@ -909,9 +995,8 @@ export class VaultSession {
     if (baseVersion !== undefined && baseVersion !== version) {
       throw new ConflictError(CONFLICT_MESSAGE);
     }
-    const keyring = this.requireKeyring();
-    const keyEpoch = this.vaults.get(vaultId)?.server.key_epoch;
-    if (keyEpoch === undefined) throw new UserError("Vault が見つかりません。");
+    const keyring = await this.useVault(vaultId);
+    const keyEpoch = this.vaults.get(vaultId)!.server.key_epoch;
     const previous = current.server.revision;
     const next = previous + 1;
     const [encrypted, revision] = await Promise.all([
@@ -955,8 +1040,8 @@ export class VaultSession {
     await this.sync();
     const vault = this.vaults.get(vaultId);
     if (!vault) throw new UserError("Vault が見つかりません。");
-    if (!this.openVaults.has(vaultId) || !vault.meta) throw new UserError("この Vault は復号できません。");
-    const keyring = this.requireKeyring();
+    if (!vault.meta) throw new UserError("この Vault は復号できません。");
+    const keyring = await this.useVault(vaultId);
     const base = vault.server;
     const nextEpoch = base.key_epoch + 1;
     // 新しい鍵は、このローテーションだけのハンドルで Worker に持つ。
@@ -1113,7 +1198,7 @@ export class VaultSession {
     await this.exclusive(this.epoch, async () => () => {
       this.items.delete(itemKey(vaultId, itemId));
       // 自分で完全削除した。同じ ID で作り直すと版番号は 1 から数え直す。
-      this.knownRevisions.forget(itemKey(vaultId, itemId), Number.MAX_SAFE_INTEGER);
+      this.knownRevisions.dropLocal(itemKey(vaultId, itemId));
     });
     await this.syncAfterChange();
   }
@@ -1121,7 +1206,7 @@ export class VaultSession {
   /** 履歴を取り、版番号を AAD に入れて復号する（新しい順）。 */
   async revisions(vaultId: string, itemId: string): Promise<RevisionEntry[]> {
     const list = await this.api.revisions(vaultId, itemId);
-    const results = await this.requireKeyring().decryptItemRevisions(
+    const results = await (await this.useVault(vaultId)).decryptItemRevisions(
       vaultId,
       itemId,
       list.map((r) => ({ revision: r.revision_number, envelope: r.encrypted_payload })),

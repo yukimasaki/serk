@@ -312,7 +312,15 @@ impl Keyring {
         self.master.is_some() && self.vaults.contains_key(vault_id)
     }
 
-    /// Vault Key を捨てる（Vault が削除されたとき）。
+    /// 今の Vault Key だけを捨てる（同期で開き直す前）。ローテーション中の新しい鍵は残す。
+    ///
+    /// サーバが切り替えたあと、その応答が届く前に同期で新しいラップ済み鍵を開き直しても、
+    /// 切り替えの応答の確かめ（[`Keyring::rotation_matches`]）に新しい鍵が要るため（ADR 0013）。
+    pub fn close_vault(&mut self, vault_id: &str) {
+        self.vaults.remove(vault_id);
+    }
+
+    /// Vault Key と、その Vault のローテーション中の鍵を捨てる（Vault が削除されたとき）。
     pub fn forget_vault(&mut self, vault_id: &str) {
         self.vaults.remove(vault_id);
         self.rotations.retain(|_, (v, _, _)| v != vault_id);

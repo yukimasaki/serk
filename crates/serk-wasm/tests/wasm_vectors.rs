@@ -459,6 +459,16 @@ fn keyring_derives_golden_auth_key_and_round_trips_items() {
     // 違う世代としては続けられない。
     assert!(kr.resume_rotation("r4", "vault", 3, &new_wrapped).is_err());
 
+    // 切り替えの応答が届く前に、同期で新しいラップ済み鍵を開き直しても（今の鍵だけを
+    // 置き換える）、ローテーションの鍵は残り、切り替えの応答を確かめられる。
+    kr.close_vault("vault");
+    kr.unlock_vault("vault", 2, &new_wrapped).unwrap();
+    assert!(kr.rotation_matches("r3", "vault", 2, &new_wrapped).unwrap());
+    // Vault の削除では、ローテーションの鍵も捨てる。
+    kr.forget_vault("vault");
+    assert!(kr.rotation_matches("r3", "vault", 2, &new_wrapped).is_err());
+    kr.unlock_vault("vault", 1, &wrapped).unwrap();
+
     // ロックしたら、どの操作もできない。
     kr.clear();
     assert!(!kr.is_unlocked());

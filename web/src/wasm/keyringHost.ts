@@ -88,8 +88,9 @@ export class KeyringHost {
         return keyring.take_auth_key();
       case "open_vault": {
         // 前の Vault Key を捨ててから開き直す。開けなければ `false`（その Vault は復号できない）。
+        // ローテーション中の新しい鍵は残す（切り替えの応答の確かめに要る。ADR 0013）。
         const [vaultId, keyEpoch, wrapped] = args as [string, number, string];
-        keyring.forget_vault(vaultId);
+        keyring.close_vault(vaultId);
         try {
           keyring.unlock_vault(vaultId, BigInt(keyEpoch), wrapped);
           return true;

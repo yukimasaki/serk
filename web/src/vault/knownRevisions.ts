@@ -49,6 +49,11 @@ export class KnownRevisions {
   /** 当てた削除の記録（キー → 削除の変更番号）。このタブのものと、ほかのタブが保存したもの。 */
   private readonly removedItems = new Map<string, number>();
   private readonly removedVaults = new Map<string, number>();
+  /** 最後に読んだか書いた localStorage の値（変わっていなければ読み直さない）。 */
+  private lastRaw: string | null = null;
+  /** `batch` の中では保存を後にまとめる。 */
+  private batching = 0;
+  private dirty = false;
 
   /** `storageKey` が `null` なら保存しない。 */
   constructor(storageKey: string | null) {
@@ -58,6 +63,39 @@ export class KnownRevisions {
 
   get(key: string): Known | undefined {
     return this.map.get(key);
+  }
+
+  /**
+   * ほかのタブが保存したものを取り込む（保存はしない）。照合の前に呼ぶ。
+   *
+   * 保存するときだけ取り込むと、ほかのタブが進めた鍵の世代を、このタブは次に保存するまで
+   * 見ないので、そのあいだ古い鍵を開けてしまう（ADR 0013）。
+   */
+  refresh(): void {
+    if (!this.storageKey) return;
+    let raw: string | null;
+    try {
+      raw = globalThis.localStorage?.getItem(this.storageKey) ?? null;
+    } catch {
+      return;
+    }
+    if (raw === this.lastRaw) return;
+    this.mergeStored();
+    this.lastRaw = raw;
+  }
+
+  /** `fn` のあいだの保存を 1 回にまとめる（同期の 1 ページの削除の記録など）。 */
+  batch(fn: () => void): void {
+    this.batching += 1;
+    try {
+      fn();
+    } finally {
+      this.batching -= 1;
+      if (this.batching === 0 && this.dirty) {
+        this.dirty = false;
+        this.save();
+      }
+    }
   }
 
   /** 復号できた版番号を足す（下げない）。 */
@@ -71,14 +109,25 @@ export class KnownRevisions {
     this.save();
   }
 
-  /** アイテムの削除の記録を当てる。確認したのが削除より前なら消す。 */
+  /**
+   * アイテムの削除の記録を当てる。確認したのが削除より前なら消す。
+   *
+   * このタブに確認結果が無くても、削除の記録は残してほかのタブと共有する。ほかのタブが削除より
+   * 前に確かめたものを、あとで合わせたときに戻さないため。
+   */
   forget(key: string, changeSeq: number): void {
     const known = this.map.get(key);
-    if (known && known.seq < changeSeq) {
-      this.map.delete(key);
-      this.removedItems.set(key, Math.max(this.removedItems.get(key) ?? -1, changeSeq));
-      this.save();
-    }
+    if (known && known.seq < changeSeq) this.map.delete(key);
+    if ((this.removedItems.get(key) ?? -1) < changeSeq) this.removedItems.set(key, changeSeq);
+    this.save();
+  }
+
+  /**
+   * このタブで完全削除したアイテムの基準を、このタブの中だけで消す（削除の変更番号はまだ
+   * 分からない）。削除の記録はこのあとの同期で届き、`forget` でほかのタブと共有する。
+   */
+  dropLocal(key: string): void {
+    if (this.map.delete(key)) this.save();
   }
 
   /** 確認済みの鍵の世代。 */
@@ -97,30 +146,14 @@ export class KnownRevisions {
     this.save();
   }
 
-  /** Vault の削除の記録を当てたあとの鍵の世代の基準。 */
-  vaultAfter(vaultId: string, deletedVault: number | undefined): Known | undefined {
-    const known = this.vaults.get(vaultId);
-    if (!known) return undefined;
-    return known.seq < (deletedVault ?? -1) ? undefined : known;
-  }
-
-  /** Vault の削除の記録を当てる。 */
+  /**
+   * Vault の削除の記録を当てる（中のアイテムにも当たる）。このタブに確認結果が無くても、
+   * 削除の記録は残してほかのタブと共有する（`forget` と同じ理由）。
+   */
   forgetVault(vaultId: string, changeSeq: number): void {
-    let changed = false;
-    const vault = this.vaults.get(vaultId);
-    if (vault && vault.seq < changeSeq) {
-      this.vaults.delete(vaultId);
-      this.removedVaults.set(vaultId, Math.max(this.removedVaults.get(vaultId) ?? -1, changeSeq));
-      changed = true;
-    }
-    for (const [key, known] of this.map) {
-      if (vaultOf(key) === vaultId && known.seq < changeSeq) {
-        this.map.delete(key);
-        this.removedItems.set(key, Math.max(this.removedItems.get(key) ?? -1, changeSeq));
-        changed = true;
-      }
-    }
-    if (changed) this.save();
+    if ((this.removedVaults.get(vaultId) ?? -1) < changeSeq) this.removedVaults.set(vaultId, changeSeq);
+    this.applyRemoved();
+    this.save();
   }
 
   /** 削除の記録を当てたあとの基準（`deleted` はアイテム・Vault の `change_seq`）。 */
@@ -136,6 +169,7 @@ export class KnownRevisions {
     try {
       const raw = globalThis.localStorage?.getItem(this.storageKey);
       if (!raw) return;
+      this.lastRaw = raw;
       const parsed = JSON.parse(raw) as Stored;
       if (parsed.v !== 1 || typeof parsed.items !== "object" || parsed.items === null) return;
       const read = (entries: Record<string, unknown>, into: Map<string, Known>, isKey: (k: string) => boolean) => {
@@ -215,6 +249,10 @@ export class KnownRevisions {
 
   private save(): void {
     if (!this.storageKey) return;
+    if (this.batching > 0) {
+      this.dirty = true;
+      return;
+    }
     this.mergeStored();
     const items: Stored["items"] = {};
     for (const [key, { revision, seq }] of this.map) items[key] = [revision, seq];
@@ -225,10 +263,9 @@ export class KnownRevisions {
         items: KnownRevisions.trimmed(this.removedItems),
         vaults: KnownRevisions.trimmed(this.removedVaults),
       };
-      globalThis.localStorage?.setItem(
-        this.storageKey,
-        JSON.stringify({ v: 1, items, vaults, removed } satisfies Stored),
-      );
+      const raw = JSON.stringify({ v: 1, items, vaults, removed } satisfies Stored);
+      globalThis.localStorage?.setItem(this.storageKey, raw);
+      this.lastRaw = raw;
     } catch {
       // 保存できない（プライベートブラウズなど）。このタブのあいだだけ使う。
     }

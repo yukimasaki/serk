@@ -56,4 +56,36 @@ describe("KnownRevisions", () => {
     // B も、マージで削除の記録を受け取り、削除より前の世代 2 を基準にしない。
     expect(tabB.getVault("v")).toEqual({ revision: 1, seq: 12 });
   });
+
+  it("照合の前に、ほかのタブが保存した鍵の世代を読み直す（保存するときに限らない）", () => {
+    const tabA = new KnownRevisions(KEY);
+    tabA.noteVault("v", 1, 3);
+    const tabB = new KnownRevisions(KEY);
+    // A がローテーションした世代 2 を確かめる。B は何も保存しない。
+    tabA.noteVault("v", 2, 10);
+    expect(tabB.getVault("v")?.revision).toBe(1);
+    tabB.refresh();
+    expect(tabB.getVault("v")).toEqual({ revision: 2, seq: 10 });
+  });
+
+  it("このタブで確かめていない Vault の削除の記録も共有し、ほかのタブの削除より前の世代を戻さない", () => {
+    // タブ A がまだ確かめていない Vault を、タブ B が世代 2・変更番号 10 で確かめる。
+    const tabA = new KnownRevisions(KEY);
+    const tabB = new KnownRevisions(KEY);
+    tabB.noteVault("v", 2, 10);
+    tabB.note("v/a", 3, 10);
+    // A がその Vault の削除（変更番号 11）を同期し、同じ ID で作り直した世代 1・変更番号 12 を確かめる。
+    tabA.forgetVault("v", 11);
+    tabA.noteVault("v", 1, 12);
+    expect(new KnownRevisions(KEY).getVault("v")).toEqual({ revision: 1, seq: 12 });
+    expect(new KnownRevisions(KEY).get("v/a")).toBeUndefined();
+    // B も読み直すと、削除より前の世代 2 を基準にしない。
+    tabB.refresh();
+    expect(tabB.getVault("v")).toEqual({ revision: 1, seq: 12 });
+    // アイテムの削除の記録も同じ（A は確かめていないアイテム）。
+    tabB.note("v/b", 4, 13);
+    tabA.forget("v/b", 14);
+    tabA.note("v/b", 1, 15);
+    expect(new KnownRevisions(KEY).get("v/b")).toEqual({ revision: 1, seq: 15 });
+  });
 });
