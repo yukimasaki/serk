@@ -554,6 +554,7 @@ enum Method {
     Get,
     Post,
     Put,
+    Patch,
     Delete,
 }
 
@@ -610,9 +611,10 @@ impl<'a> Authed<'a> {
                 }
                 req.call()
             }
-            Method::Post | Method::Put => {
+            Method::Post | Method::Put | Method::Patch => {
                 let mut req = match method {
                     Method::Post => self.client.agent.post(&url),
+                    Method::Patch => self.client.agent.patch(&url),
                     _ => self.client.agent.put(&url),
                 }
                 .header("Authorization", auth.as_str())
@@ -731,6 +733,29 @@ impl<'a> Authed<'a> {
         }))
         .map_err(|_| ApiError::Malformed("vault"))?;
         let (_, res, _) = self.send(Method::Post, "/vaults", None, Some(&body))?;
+        Self::json(&res, "vault")
+    }
+
+    /// Vault のメタデータ（名前・説明・高機密の印の暗号文）を差し替える。`version` は変更を始めた
+    /// 時点の Vault の版（`If-Match`。進んでいれば 409）、`key_epoch` は暗号化に使った鍵の世代。
+    pub fn update_vault(
+        &mut self,
+        id: &str,
+        version: i64,
+        encrypted_metadata: &str,
+        key_epoch: i64,
+    ) -> ApiResult<VaultDto> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "encrypted_metadata": encrypted_metadata,
+            "key_epoch": key_epoch,
+        }))
+        .map_err(|_| ApiError::Malformed("vault"))?;
+        let (_, res, _) = self.send(
+            Method::Patch,
+            &format!("/vaults/{id}"),
+            Some(version),
+            Some(&body),
+        )?;
         Self::json(&res, "vault")
     }
 

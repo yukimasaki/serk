@@ -266,6 +266,7 @@ impl Fixture {
             logged_out: false,
             kdf_known: Vec::new(),
             kdf_candidate: None,
+            policy_marks: None,
         };
         home.save_account(&account).unwrap();
         home.save_session(&session).unwrap();

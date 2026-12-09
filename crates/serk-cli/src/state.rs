@@ -12,7 +12,7 @@
 //!
 //! 平文のシークレット、Master Key、Vault Key、Secret Key はディスクに書かない。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -540,6 +540,27 @@ pub struct Account {
     /// 自分が送った（送ろうとしている）、まだコミットを確かめていない切り替えの候補。
     #[serde(default)]
     pub kdf_candidate: Option<KdfCandidate>,
+    /// `serk agent set-policy --from-marks` で、高機密の印から作って適用したポリシーの控え（#125）。
+    /// 印とポリシーのずれを `serk agent status` で知らせるのに使う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_marks: Option<PolicyMarks>,
+}
+
+/// 高機密の印から作って適用したポリシーの控え（[`Account::policy_marks`]）。
+///
+/// サービスのポリシーは利用者から読めない（ADR 0011 の 2）ので、適用した版番号と、そのポリシーで
+/// 毎回の承認になる、このアカウントの Vault を控えておき、サービスの版番号と今の印に照らす。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyMarks {
+    /// サービスが適用した版番号。
+    pub version: u64,
+    /// このアカウントの Vault のうち、ポリシーの `vaults` で毎回の承認（`require_prompt_every_time: true`）に
+    /// したもの。
+    pub prompt: BTreeSet<String>,
+    /// このアカウントの Vault のうち、ポリシーの `vaults` で毎回の承認にしないとしたもの。
+    pub no_prompt: BTreeSet<String>,
+    /// `default_vault` が毎回の承認か（`vaults` に無い Vault に当たる）。
+    pub default_prompt: bool,
 }
 
 /// 第 2 段のパラメータ（`/account/master-kdf` の応答と同じ形。ソルトは base64url の 16 バイト）。

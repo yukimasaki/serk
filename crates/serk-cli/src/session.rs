@@ -659,6 +659,7 @@ pub(crate) fn finish_login(
         logged_out: false,
         kdf_known: Vec::new(),
         kdf_candidate: None,
+        policy_marks: None,
     };
     // 第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、同じアカウントなら前の値を残す。
     ctx.home.save_account(&account)?;
@@ -1182,8 +1183,8 @@ fn deposit_keys(
         // 確認済みの鍵の世代と照らしてから取り出し、取り出せた世代を残す（アイテムが空の
         // Vault でも、このあとの同期で古い世代の鍵を断れるように）。古い鍵は預けない。
         let vk = keys::open_vault_key_any(Some(home), masters, v)?;
-        let name = keys::decrypt_vault_name(&vk, v)?;
-        opened.push((v, vk, name));
+        let meta = keys::decrypt_vault_meta(&vk, v)?;
+        opened.push((v, vk, meta.name.clone(), meta.sensitive));
     }
     let sealed_sk = match sk {
         Some(sk) => {
@@ -1206,12 +1207,18 @@ fn deposit_keys(
     };
 
     let mut names = BTreeMap::new();
+    let mut sensitive = std::collections::BTreeSet::new();
     let mut stored = BTreeMap::new();
-    for (v, vk, name) in opened {
+    for (v, vk, name, marked) in opened {
         names.insert(v.id.clone(), name);
+        if marked {
+            sensitive.insert(v.id.clone());
+        }
         link.store_key(&keys::vault_key_id(&tag, v), &v.id, &vk, true)?;
         stored.insert(v.id.clone(), StoredVault::of(v));
     }
+    // 高機密の印も同じ一覧に入れる（端末鍵での復号を増やさない。#125）
+    keys::add_marks_to_names(&mut names, &sensitive);
     let names_json = serk_core::json::to_vec_zeroizing(&names)
         .map_err(|_| anyhow::anyhow!("Vault の名前の一覧を書き出せません"))?;
     let sealed_names = keys::seal(link, &tag, keys::SEALED_VAULT_NAMES, &names_json)?;
@@ -2223,7 +2230,8 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
         }
         Mode::Agent => {
             println!("解錠の方式:   Windows のエージェント");
-            match link_for(ctx, &account)?.status() {
+            let mut link = link_for(ctx, &account)?;
+            match link.status() {
                 Ok(s) => {
                     println!(
                         "状態:         {}",
@@ -2241,6 +2249,7 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
                             None => "不明（ロック中）",
                         }
                     );
+                    print_policy_drift(ctx, &link, &s);
                 }
                 Err(e) => println!("状態:         エージェントにつながりません（{e}）"),
             }
@@ -2276,7 +2285,15 @@ pub fn agent_set_policy(
     path: &std::path::Path,
     version: Option<u64>,
 ) -> anyhow::Result<()> {
-    use std::io::Read as _;
+    check_policy_version_arg(version)?;
+    let bytes = read_policy_arg(path)?;
+    let body = agent::check_policy_body(&bytes)?;
+    let applied = send_policy_to_service(ctx, body, version)?;
+    println!("ポリシーを適用しました（版 {applied}）。");
+    Ok(())
+}
+
+fn check_policy_version_arg(version: Option<u64>) -> anyhow::Result<()> {
     if let Some(v) = version {
         anyhow::ensure!(
             (1..=agent::MAX_POLICY_VERSION).contains(&v),
@@ -2284,14 +2301,23 @@ pub fn agent_set_policy(
             agent::MAX_POLICY_VERSION
         );
     }
-    // 上限を 1 バイト超えるところまでしか読まない
+    Ok(())
+}
+
+/// `set-policy` に渡されたファイルを、上限を 1 バイト超えるところまでだけ読む。
+fn read_policy_arg(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .with_context(|| format!("{} を開けません", path.display()))?
         .take(agent::MAX_POLICY_LEN as u64 + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("{} を読めません", path.display()))?;
-    let body = agent::check_policy_body(&bytes)?;
+    Ok(bytes)
+}
+
+/// ポリシーの本文をサービスに送り、適用した版番号を返す。
+fn send_policy_to_service(ctx: &Ctx, body: &str, version: Option<u64>) -> anyhow::Result<u64> {
     // サービスが登録されていなければ、ブリッジを用意せずに断る
     let mut link = agent::open_link(ctx.caller.clone(), None, || {
         Err(AgentError::ServiceModeOnly("ポリシーの変更（set-policy）").into())
@@ -2299,9 +2325,172 @@ pub fn agent_set_policy(
     // ping を挟まない（挟むと、サービスに登録されていない利用者では user モードに切り替わり、
     // 関係のない user モードのエージェントの失敗を返すため）。サービスに登録されていなければ、
     // set_policy が not_enrolled の案内を返す
-    let applied = link.set_policy(body, version)?;
-    println!("ポリシーを適用しました（版 {applied}）。");
+    Ok(link.set_policy(body, version)?)
+}
+
+/// Vault の ID・名前・高機密の印（分からなければ `None`）。
+pub(crate) type VaultMark = (String, String, Option<bool>);
+
+/// このアカウントの Vault の ID・名前・高機密の印。
+fn account_marks(ctx: &Ctx) -> anyhow::Result<(Account, Vec<VaultMark>)> {
+    let (account, store) = crate::items::open_store(ctx)?;
+    let mut out = Vec::with_capacity(store.cache.vaults.len());
+    for v in store.cache.vaults.values() {
+        let mark = store.keys().vault_sensitive(v)?;
+        out.push((v.id.clone(), store.vault_label(v)?, mark));
+    }
+    Ok((account, out))
+}
+
+/// `serk agent set-policy --from-marks <path> [--version <n>] [--dry-run]`：`path` の policy.json を元に、
+/// このアカウントの Vault の毎回の承認を高機密の印から作って送る（#125、ADR 0004）。
+///
+/// 送る前に、変わる Vault を出す。適用したら、適用した版番号と Vault の扱いをアカウントに控え、
+/// `serk agent status` でずれを知らせられるようにする。元のファイルは書き換えない。
+pub fn agent_set_policy_from_marks(
+    ctx: &Ctx,
+    path: &std::path::Path,
+    version: Option<u64>,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    check_policy_version_arg(version)?;
+    let bytes = read_policy_arg(path)?;
+    let base = agent::check_policy_body(&bytes)?;
+    let (mut account, vaults) = account_marks(ctx)?;
+    let unknown = vaults.iter().filter(|(_, _, m)| m.is_none()).count();
+    anyhow::ensure!(
+        unknown == 0,
+        "高機密の印が分からない Vault が {unknown} 個あります。`serk unlock` で読み直してから、もう一度実行してください"
+    );
+    let marks: Vec<(String, bool)> = vaults
+        .iter()
+        .map(|(id, _, m)| (id.clone(), m.unwrap_or(false)))
+        .collect();
+    let plan = crate::policy_marks::apply_marks(base, &marks)?;
+    let body = agent::check_policy_body(plan.body.as_bytes())?;
+    let label = |id: &str| {
+        vaults
+            .iter()
+            .find(|(v, _, _)| v == id)
+            .map_or_else(|| id.to_owned(), |(_, l, _)| format!("{l}（{id}）"))
+    };
+    if plan.changes.is_empty() {
+        eprintln!("元のファイルから変える Vault はありません（印と毎回の承認はそろっています）。");
+    }
+    for c in &plan.changes {
+        eprintln!(
+            "{}: {}",
+            if c.prompt {
+                "毎回の承認にする"
+            } else {
+                "毎回の承認をやめる"
+            },
+            label(&c.vault_id)
+        );
+    }
+    if plan.record.default_prompt {
+        eprintln!(
+            "default_vault が毎回の承認なので、印の無い Vault でも、ポリシーの vaults に無いものは毎回の承認のままです。"
+        );
+    }
+    if dry_run {
+        println!("{body}");
+        eprintln!("送っていません（--dry-run）。");
+        return Ok(());
+    }
+    let applied = send_policy_to_service(ctx, body, version)?;
+    account.policy_marks = Some(crate::state::PolicyMarks {
+        version: applied,
+        ..plan.record
+    });
+    ctx.home.save_account(&account)?;
+    println!(
+        "高機密の印からポリシーを作って適用しました（版 {applied}）。{} は書き換えていません。",
+        path.display()
+    );
     Ok(())
+}
+
+/// 印とポリシーのずれを、利用者に出す文にする（[`crate::policy_marks::drift`]）。
+fn policy_drift_lines(
+    record: Option<&crate::state::PolicyMarks>,
+    current_version: u64,
+    vaults: &[VaultMark],
+) -> Vec<String> {
+    use crate::policy_marks::Drift;
+    let marks: Vec<(String, Option<bool>)> =
+        vaults.iter().map(|(id, _, m)| (id.clone(), *m)).collect();
+    let names = |ids: &[String]| {
+        ids.iter()
+            .map(|id| {
+                vaults
+                    .iter()
+                    .find(|(v, _, _)| v == id)
+                    .map_or_else(|| id.clone(), |(_, l, _)| l.clone())
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    const FIX: &str = "`serk agent set-policy --from-marks <policy.json>` でそろえてください";
+    crate::policy_marks::drift(record, current_version, &marks)
+        .into_iter()
+        .map(|d| match d {
+            Drift::NotApplied { marked } => format!(
+                "注意: 高機密の印が付いた Vault が {marked} 個ありますが、印からポリシーを作っていません。{FIX}"
+            ),
+            Drift::PolicyChanged { recorded, current } => format!(
+                "注意: 印からポリシーを作った版 {recorded} のあとに、ポリシーが変わりました（今は版 {current}）。\
+                 印とそろっているかは確かめられません。{FIX}"
+            ),
+            Drift::MarkedButNotPrompted(ids) => format!(
+                "注意: 高機密の印があるのに、ポリシーで毎回の承認になっていない Vault があります: {}。{FIX}",
+                names(&ids)
+            ),
+            Drift::PromptedButNotMarked(ids) => format!(
+                "注意: 高機密の印が無いのに、ポリシーで毎回の承認にしている Vault があります: {}。{FIX}",
+                names(&ids)
+            ),
+            Drift::Unknown(n) => format!(
+                "注意: 高機密の印が分からない Vault が {n} 個あります（`serk unlock` で読み直してください）"
+            ),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn account_marks_for_tests(ctx: &Ctx) -> anyhow::Result<(Account, Vec<VaultMark>)> {
+    account_marks(ctx)
+}
+
+#[cfg(test)]
+pub(crate) fn policy_drift_lines_for_tests(
+    record: Option<&crate::state::PolicyMarks>,
+    current_version: u64,
+    vaults: &[VaultMark],
+) -> Vec<String> {
+    policy_drift_lines(record, current_version, vaults)
+}
+
+/// サービスモードで解錠中なら、印とポリシーのずれを出す（`serk status`・`serk agent status`）。
+/// 確かめられなければ、その旨だけを出して続ける（状態の表示は止めない）。
+fn print_policy_drift(ctx: &Ctx, link: &Link, status: &agent::Status) {
+    let Some(current) = status.policy_version else {
+        return;
+    };
+    if !link.is_service() || status.locked {
+        return;
+    }
+    match account_marks(ctx) {
+        Ok((account, vaults)) => {
+            for line in policy_drift_lines(account.policy_marks.as_ref(), current, &vaults) {
+                println!("{line}");
+            }
+        }
+        Err(e) => println!(
+            "注意: 高機密の印を読めないので、ポリシーとのずれを確かめていません（{}）",
+            e.root_cause()
+        ),
+    }
 }
 
 /// `serk agent status` / `ping` / `approve-policy`。
@@ -2331,6 +2520,7 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
             );
             println!("{}", mode_line(&link));
             policy_notice(s.policy_trusted);
+            print_policy_drift(ctx, &link, &s);
         }
         "approve-policy" => {
             // 一覧に無い Vault を名前で出せるよう、端末鍵で暗号化した名前の一覧を添える
