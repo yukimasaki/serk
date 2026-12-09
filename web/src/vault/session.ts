@@ -16,7 +16,6 @@
 import {
   ApiClient,
   ApiError,
-  type KdfCost,
   type KdfParams,
   type MasterKdf,
   type RotationPiece,
@@ -31,6 +30,17 @@ import { KdfUnavailableError, WasmLoadError, generate_master_kdf_salt, generate_
 import type { MasterKdfArgs } from "../wasm/keyringHost";
 import { keyringClient, type KeyringClient, type RemoteFirstStage, type RemoteKeyring } from "../wasm/remoteKeyring";
 import { atLeast, costChecks, sameCost } from "./kdfPolicy";
+import {
+  COST_LOWERED,
+  COST_OUT_OF_RANGE,
+  SALT_BYTES,
+  UserError,
+  isCost,
+  readMasterState,
+  type MasterState,
+} from "./kdfState";
+
+export { UserError, type MasterState };
 import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
 import { RotationBatcher } from "./rotationBatch";
 import { searchableText } from "./search";
@@ -92,12 +102,6 @@ export const ROTATION_PENDING_NOTICE = "Vault の鍵のローテーションが�
 /** 1 回の同期で、410 を受けて全件の取り直しを始める回数の上限。 */
 export const MAX_FULL_RESYNCS = 3;
 
-export class UserError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "UserError";
-  }
-}
 
 /** 保存しようとした版が古かった（ほかの端末で変更された）。最新の内容は取り直してある。 */
 export class ConflictError extends UserError {
@@ -107,7 +111,6 @@ export class ConflictError extends UserError {
   }
 }
 
-const SALT_BYTES = 16;
 
 const COLLATOR = new Intl.Collator("ja");
 
@@ -182,11 +185,8 @@ async function sha256(bytes: Uint8Array): Promise<string> {
 }
 
 /** Master Key の世代と、その世代の第 2 段のパラメータ（`null` は v1）。 */
-export type MasterState = { generation: number; kdf: MasterKdf | null };
 
-const COST_LOWERED = "サーバが返した鍵導出のコストが、今の値より低くなっています。";
 
-const COST_OUT_OF_RANGE = "サーバが返した鍵導出のコストが、この WebUI が対応する範囲の外です。";
 
 /**
  * マスターパスワードと Secret Key から、鍵導出の第 1 段を計算する（Worker で導出する。ADR 0012）。
@@ -225,40 +225,8 @@ async function takeAuthKey(stage: RemoteFirstStage): Promise<{ encoded: string; 
   }
 }
 
-function isCost(value: unknown): value is KdfCost {
-  if (typeof value !== "object" || value === null) return false;
-  const c = value as Record<string, unknown>;
-  return [c.memory_kib, c.iterations, c.parallelism].every((v) => Number.isInteger(v));
-}
 
-/** 第 2 段のパラメータの形と範囲を確かめる（ソルトは 16 バイト）。 */
-function validMasterKdf(value: unknown): value is MasterKdf {
-  if (!isCost(value) || !costChecks().master(value)) return false;
-  const salt = (value as { salt?: unknown }).salt;
-  if (typeof salt !== "string") return false;
-  try {
-    return fromBase64Url(salt).byteLength === SALT_BYTES;
-  } catch {
-    return false;
-  }
-}
 
-/**
- * `GET /account/master-kdf` を取り、第 2 段のパラメータを `serk-core` の範囲で検査する。範囲の外なら
- * 導出しない。目標が範囲の外なら、目標が無いものとして扱う（切り替えずに今の値のまま使う）。
- */
-async function readMasterState(api: ApiClient): Promise<MasterState & { target: KdfCost | null }> {
-  const res = await api.masterKdf();
-  const generation = res.master_key_generation;
-  if (!Number.isInteger(generation) || generation < 0) throw new UserError(COST_OUT_OF_RANGE);
-  // 世代 0 は v1（第 2 段なし）だけ、第 2 段を持つアカウントは世代 1 以上（ADR 0012 の 3 節）。
-  if (generation === 0 ? res.master_kdf !== null : !validMasterKdf(res.master_kdf)) {
-    throw new UserError(COST_OUT_OF_RANGE);
-  }
-  const target =
-    isCost(res.master_kdf_target) && costChecks().master(res.master_kdf_target) ? res.master_kdf_target : null;
-  return { generation, kdf: res.master_kdf, target };
-}
 
 function masterArgs(kdf: MasterKdf | null): MasterKdfArgs {
   if (kdf === null) return null;
