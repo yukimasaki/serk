@@ -11,7 +11,7 @@
 //!   ホストが完全に一致する候補は、登録可能ドメインだけが一致する候補より上（[`UrlMatch::Host`]）
 //! - IP アドレス、`localhost`・`*.localhost`・`*.local`、一覧で登録可能ドメインが求まらないホストは、ホストが完全に一致するときだけ
 //! - アイテムの URL にポートを書いたときは、ページの実際のポートと一致するときだけ（書いた `:443` も区別する）
-//! - 別の origin の iframe は、フレームとトップのそれぞれにホストが完全に一致する URL が、同じアイテムにあるときだけ
+//! - トップと別の origin のフレームがある入力欄は、トップから入力欄までのすべてのフレームに、ホストが完全に一致する URL が、同じアイテムにあるときだけ
 //!
 //! ## 公開サフィックス一覧
 //!
@@ -170,44 +170,38 @@ fn match_parsed(item: &Parsed, host_only: bool, page: &Parsed) -> Option<UrlMatc
     (page.host.registrable()? == item_domain).then_some(UrlMatch::Domain)
 }
 
-/// アイテム（URL を複数持てる）を、ページの URL と照合する。
+/// アイテム（URL を複数持てる）を、フレームの列と照合する。
 ///
-/// `frame_url` は、入力欄があるフレームの URL。トップのページと同じ origin のフレーム（`None` を含む）は、
-/// ページの URL として [`match_url`] と同じ規則で照合する。別の origin のフレームは、登録可能ドメインでの
-/// 照合を使わず、フレームとトップのそれぞれに、ホストが完全に一致する URL が同じアイテムにあるときだけ
-/// [`UrlMatch::Host`] を返す。
-pub fn match_item(
-    item_urls: &[&str],
-    host_only: bool,
-    top_url: &str,
-    frame_url: Option<&str>,
-) -> Option<UrlMatch> {
+/// `chain` は、トップのページから入力欄があるフレームまでの URL の列（トップ → … → 入力欄のフレーム）。
+/// 要素が 1 つなら、トップのページだけを [`match_url`] と同じ規則で照合する。
+/// すべてのフレームがトップと同じ origin のときも、入力欄のフレームをページとして同じ規則で照合する。
+/// トップと別の origin のフレームが 1 つでもあるときは、登録可能ドメインでの照合を使わず、
+/// 列のすべてのフレーム（トップを含む）に、ホストが完全に一致する URL が同じアイテムにあるときだけ
+/// [`UrlMatch::Host`] を返す。祖先のフレームが 1 つでも合わなければ出さない。
+/// 空の列、`http`・`https` 以外のフレームを含む列は、候補にしない。
+pub fn match_item(item_urls: &[&str], host_only: bool, chain: &[&str]) -> Option<UrlMatch> {
     let items: Vec<Parsed> = item_urls
         .iter()
         .filter_map(|u| Parsed::parse(u).ok())
         .collect();
-    let top = Parsed::parse(top_url).ok()?;
-    let frame = match frame_url {
-        None => None,
-        Some(f) => Some(Parsed::parse(f).ok()?),
-    };
-    match frame {
-        Some(frame) if !frame.same_origin(&top) => {
-            let exact = |page: &Parsed| {
-                items
-                    .iter()
-                    .any(|i| match_parsed(i, true, page) == Some(UrlMatch::Host))
-            };
-            (exact(&frame) && exact(&top)).then_some(UrlMatch::Host)
-        }
-        _ => {
-            let page = frame.as_ref().unwrap_or(&top);
-            items
-                .iter()
-                .filter_map(|i| match_parsed(i, host_only, page))
-                .max()
-        }
+    let frames: Vec<Parsed> = chain
+        .iter()
+        .map(|u| Parsed::parse(u).ok())
+        .collect::<Option<_>>()?;
+    let top = frames.first()?;
+    let page = frames.last()?;
+    if frames.iter().all(|f| f.same_origin(top)) {
+        return items
+            .iter()
+            .filter_map(|i| match_parsed(i, host_only, page))
+            .max();
     }
+    let exact = |f: &Parsed| {
+        items
+            .iter()
+            .any(|i| match_parsed(i, true, f) == Some(UrlMatch::Host))
+    };
+    frames.iter().all(exact).then_some(UrlMatch::Host)
 }
 
 /// ホストの登録可能ドメイン（eTLD+1）。
@@ -307,12 +301,11 @@ mod tests {
     fn frame_match_vectors() {
         for v in FRAME_MATCH_VECTORS {
             assert_eq!(
-                match_item(v.items, v.host_only, v.top, v.frame).map(UrlMatch::as_str),
+                match_item(v.items, v.host_only, v.chain).map(UrlMatch::as_str),
                 v.expected,
-                "{:?} / top={} / frame={:?}",
+                "{:?} / {:?}",
                 v.items,
-                v.top,
-                v.frame
+                v.chain
             );
         }
     }

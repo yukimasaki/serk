@@ -552,13 +552,13 @@ fn frame_match_golden_vectors() {
     use serk_core::test_vectors::FRAME_MATCH_VECTORS;
     for v in FRAME_MATCH_VECTORS {
         let items = v.items.iter().map(|s| (*s).to_owned()).collect();
+        let chain = v.chain.iter().map(|s| (*s).to_owned()).collect();
         assert_eq!(
-            serk_wasm::match_item(items, v.host_only, v.top, v.frame.map(str::to_owned)).as_deref(),
+            serk_wasm::match_item(items, v.host_only, chain).as_deref(),
             v.expected,
-            "{:?} / top={} / frame={:?}",
+            "{:?} / {:?}",
             v.items,
-            v.top,
-            v.frame
+            v.chain
         );
     }
 }

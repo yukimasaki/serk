@@ -653,12 +653,12 @@ pub const URL_MATCH_VECTORS: &[UrlMatchVector] = &[
 
 /// iframe の照合の golden vector。アイテムは URL を複数持てる。
 ///
-/// `frame` が `None` のときはトップのページだけを照合する。
+/// `chain` は、トップのページから入力欄があるフレームまでの URL の列（トップ → … → 入力欄のフレーム）。
+/// 要素が 1 つなら、フレームの無いトップのページだけを照合する。
 pub struct FrameMatchVector {
     pub items: &'static [&'static str],
     pub host_only: bool,
-    pub top: &'static str,
-    pub frame: Option<&'static str>,
+    pub chain: &'static [&'static str],
     pub expected: Option<&'static str>,
 }
 
@@ -667,112 +667,145 @@ pub const FRAME_MATCH_VECTORS: &[FrameMatchVector] = &[
     FrameMatchVector {
         items: &["https://login.example.com"],
         host_only: false,
-        top: "https://www.example.com/a",
-        frame: None,
+        chain: &["https://www.example.com/a"],
         expected: Some("domain"),
     },
     FrameMatchVector {
         items: &["https://login.example.com"],
         host_only: false,
-        top: "https://www.example.com/a",
-        frame: Some("https://www.example.com/b"),
+        chain: &["https://www.example.com/a", "https://www.example.com/b"],
         expected: Some("domain"),
     },
     // 別の origin のフレームは、トップとフレームの両方にホストが完全に一致する URL が要る
     FrameMatchVector {
         items: &["https://login.example.com"],
         host_only: false,
-        top: "https://www.example.com",
-        frame: Some("https://login.example.com"),
+        chain: &["https://www.example.com", "https://login.example.com"],
         expected: None,
     },
     FrameMatchVector {
         items: &["https://login.example.com", "https://www.example.com"],
         host_only: false,
-        top: "https://www.example.com",
-        frame: Some("https://login.example.com"),
+        chain: &["https://www.example.com", "https://login.example.com"],
         expected: Some("host"),
     },
     FrameMatchVector {
         items: &["https://login.example.com", "https://www.example.com"],
         host_only: true,
-        top: "https://www.example.com",
-        frame: Some("https://login.example.com"),
+        chain: &["https://www.example.com", "https://login.example.com"],
         expected: Some("host"),
     },
     FrameMatchVector {
         items: &["https://login.example.com", "https://www.example.com"],
         host_only: false,
-        top: "https://evil.example.com",
-        frame: Some("https://login.example.com"),
+        chain: &["https://evil.example.com", "https://login.example.com"],
         expected: None,
     },
     FrameMatchVector {
         items: &["https://login.example.com", "https://www.example.com"],
         host_only: false,
-        top: "https://www.example.com",
-        frame: Some("https://evil.example.com"),
+        chain: &["https://www.example.com", "https://evil.example.com"],
         expected: None,
     },
     // 別の origin でも、ホストが同じでポートだけ違うフレームは、ポートを書いた URL が両方に合うときだけ
     FrameMatchVector {
         items: &["https://example.com:8443", "https://example.com"],
         host_only: false,
-        top: "https://example.com",
-        frame: Some("https://example.com:8443"),
+        chain: &["https://example.com", "https://example.com:8443"],
         expected: Some("host"),
     },
     FrameMatchVector {
         items: &["https://example.com:8443"],
         host_only: false,
-        top: "https://example.com",
-        frame: Some("https://example.com:8443"),
+        chain: &["https://example.com", "https://example.com:8443"],
         expected: None,
     },
     // トップがダウングレードされた http なら、https の URL だけのアイテムは出さない
     FrameMatchVector {
         items: &["https://login.example.com", "https://www.example.com"],
         host_only: false,
-        top: "http://www.example.com",
-        frame: Some("https://login.example.com"),
+        chain: &["http://www.example.com", "https://login.example.com"],
         expected: None,
     },
     FrameMatchVector {
         items: &["http://www.example.com", "https://login.example.com"],
         host_only: false,
-        top: "http://www.example.com",
-        frame: Some("https://login.example.com"),
+        chain: &["http://www.example.com", "https://login.example.com"],
         expected: Some("host"),
     },
     // 同じ登録可能ドメインでも、公開サフィックスの下で別の人が持つ origin には出さない
     FrameMatchVector {
         items: &["https://alice.github.io", "https://bob.example.com"],
         host_only: false,
-        top: "https://alice.github.io",
-        frame: Some("https://bob.github.io"),
+        chain: &["https://alice.github.io", "https://bob.github.io"],
         expected: None,
     },
     // フレームやトップが http・https 以外なら出さない
     FrameMatchVector {
         items: &["https://example.com"],
         host_only: false,
-        top: "https://example.com",
-        frame: Some("about:blank"),
+        chain: &["https://example.com", "about:blank"],
         expected: None,
     },
     FrameMatchVector {
         items: &["https://example.com"],
         host_only: false,
-        top: "file:///x.html",
-        frame: None,
+        chain: &["file:///x.html"],
+        expected: None,
+    },
+    // 祖先のフレームもすべて照合する：bank → evil の iframe → bank の iframe
+    FrameMatchVector {
+        items: &["https://bank.example.com"],
+        host_only: false,
+        chain: &[
+            "https://bank.example.com",
+            "https://evil.test",
+            "https://bank.example.com",
+        ],
+        expected: None,
+    },
+    FrameMatchVector {
+        items: &["https://bank.example.com", "https://evil.test"],
+        host_only: false,
+        chain: &[
+            "https://bank.example.com",
+            "https://evil.test",
+            "https://bank.example.com",
+        ],
+        expected: Some("host"),
+    },
+    FrameMatchVector {
+        items: &["https://bank.example.com", "https://widget.example.com"],
+        host_only: false,
+        chain: &[
+            "https://bank.example.com",
+            "https://widget.example.com",
+            "https://widget.example.com/inner",
+        ],
+        expected: Some("host"),
+    },
+    FrameMatchVector {
+        items: &["https://bank.example.com", "https://widget.example.com"],
+        host_only: false,
+        chain: &[
+            "https://bank.example.com",
+            "https://evil.test",
+            "https://widget.example.com",
+        ],
+        expected: None,
+    },
+    // 空の列は候補にしない
+    FrameMatchVector {
+        items: &["https://example.com"],
+        host_only: false,
+        chain: &[],
         expected: None,
     },
     // 解釈できないアイテムの URL は無視する
     FrameMatchVector {
         items: &["???", "https://example.com"],
         host_only: false,
-        top: "https://example.com",
-        frame: None,
+        chain: &["https://example.com"],
         expected: Some("host"),
     },
 ];
