@@ -9,7 +9,16 @@ import { KeyringHost, READY_ID, transferables, type KeyringRequest, type Keyring
 import { KeyringClient } from "../wasm/remoteKeyring";
 import { KnownRevisions, storageKey } from "./knownRevisions";
 import { WASM_COST_CHECKS, setCostChecksForTests } from "./kdfPolicy";
-import { UserError, VaultSession, describeAuthError, newSecretKey, registerAccount } from "./session";
+import {
+  ConflictError,
+  KEY_SETTINGS_CHANGED,
+  ROTATION_PENDING_NOTICE,
+  UserError,
+  VaultSession,
+  describeAuthError,
+  newSecretKey,
+  registerAccount,
+} from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
 
 const EMAIL = "user@example.com";
@@ -93,9 +102,6 @@ function crashingClient(crash: (req: KeyringRequest) => boolean) {
 /** 目標のコストで鍵束を作る呼び出し。 */
 const derivesTarget = (req: KeyringRequest) =>
   req.op === "stage_keyring" && (req.args[0] as { memoryKib?: number } | null)?.memoryKib === TARGET.memory_kib;
-
-/** 保留中のローテーションを確かめた回数。 */
-const rotationChecks = () => server.requests.filter((r) => r.method === "GET" && r.path.endsWith("/rotation")).length;
 
 const switches = () => server.requests.filter((r) => r.method === "POST" && r.path === "/api/v1/account/master-kdf");
 
@@ -204,17 +210,21 @@ describe("鍵導出の第 2 段", () => {
     expect(switches()).toHaveLength(1);
   });
 
-  it("ほかの端末が先に切り替えたら、同期で新しい世代の Master Key に入れ替え、止まらずに読み書きを続ける", async () => {
+  it("ログインのあとでほかの端末が先に切り替えたら、同期で気づいてロックし、パスワードを聞き直して開く", async () => {
     const { session, secretKey, vaultId, itemId } = await v1Account();
     server.kdfTarget = TARGET;
     // ほかの端末がログインして切り替える。
     await login(secretKey);
     expect(server.user(EMAIL).masterGeneration).toBe(1);
 
+    // 第 1 段は持っていないので、ロックしてパスワードを聞き直す（平文も捨てる）。
     await session.sync();
-    expect(session.getSnapshot().syncFailed).toBe(false);
+    expect(session.locked).toBe(true);
+    expect(session.getSnapshot().lockReason).toBe(KEY_SETTINGS_CHANGED);
+    expect(session.item(vaultId, itemId)).toBeUndefined();
+    await session.unlock(PASSWORD, secretKey);
+    expect(session.getSnapshot().lockReason).toBeNull();
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
-    expect(session.getSnapshot().vaults[0]?.meta?.name).toBe("開発");
     // 新しい世代で Vault を作れる。ほかの端末からも開ける。
     const created = await session.createVault("後から");
     await session.createItem(created, payload("b"));
@@ -222,7 +232,6 @@ describe("鍵導出の第 2 段", () => {
     expect(other.getSnapshot().items.map((i) => i.payload?.title).sort()).toEqual(["GitHub", "b"]);
     expect(switches()).toHaveLength(1);
   });
-
   it("ロックのあいだにほかの端末が切り替えても、ロックを解除できる", async () => {
     const { session, secretKey, vaultId, itemId } = await v1Account();
     session.lock();
@@ -233,21 +242,21 @@ describe("鍵導出の第 2 段", () => {
     expect(switches()).toHaveLength(1);
   });
 
-  it("切り替えに追従する前に Vault を作ろうとして断られたら、追従してから作り直す", async () => {
+  it("切り替えに気づく前に Vault を作ろうとして断られたら、ロックしてパスワードを聞き直す", async () => {
     const { session, secretKey } = await v1Account();
     server.kdfTarget = TARGET;
     await login(secretKey);
-    // このセッションはまだ同期していない（世代 0 のまま）。
+    // このセッションはまだ同期していない（世代 0 のまま）。旧い Master Key でラップした Vault は作られない。
+    const vaults = server.vaults.size;
+    await expect(session.createVault("w")).rejects.toBeInstanceOf(ConflictError);
+    expect(server.vaults.size).toBe(vaults);
+    expect(session.locked).toBe(true);
+    await session.unlock(PASSWORD, secretKey);
     const id = await session.createVault("w");
-    const creates = server.requests.filter((r) => r.method === "POST" && r.path === "/api/v1/vaults");
-    expect(creates.slice(-2).map((r) => (r.body as { master_key_generation: number }).master_key_generation)).toEqual([
-      0, 1,
-    ]);
     const other = await login(secretKey);
     expect(other.getSnapshot().vaults.find((v) => v.id === id)?.meta?.name).toBe("w");
   });
-
-  it("2 つの端末が同時に切り替えたら、後から送ったほうは追従する", async () => {
+  it("2 つの端末が同時に切り替えたら、後から送ったほうは追従し、新しいラップと版も取り込む", async () => {
     const { secretKey, vaultId, itemId } = await v1Account();
     server.kdfTarget = TARGET;
     // 1 つ目の切り替えを止めておき、そのあいだに 2 つ目が先に切り替える。
@@ -260,25 +269,29 @@ describe("鍵導出の第 2 段", () => {
     const late = await first;
     // 後から届いた切り替えは 409（世代が違う）で、もう切り替えない。
     expect(server.user(EMAIL).masterGeneration).toBe(1);
+    expect(late.locked).toBe(false);
     expect(late.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
     expect(second.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    // 切り替えで進んだ Vault の版を取り込んであるので、名前を変えても衝突しない。
+    expect(late.getSnapshot().vaults[0]?.server.version).toBe(server.vaults.get(vaultId)!.version);
+    await late.renameVault(vaultId, "改名");
     await late.createVault("w");
     await expect(login(secretKey)).resolves.toBeDefined();
   });
-
-  it("切り替えの応答が失われても、次の同期で新しい世代に追従し、次のログインでも開ける", async () => {
+  it("切り替えの応答が失われても、次の同期で気づいてパスワードを聞き直し、次のログインでも開ける", async () => {
     const { secretKey, vaultId, itemId } = await v1Account();
     server.kdfTarget = TARGET;
     server.failNext((m, p) => m === "POST" && p === "/api/v1/account/master-kdf", "after");
     const session = await login(secretKey);
     expect(server.user(EMAIL).masterGeneration).toBe(1);
     await session.sync();
+    expect(session.locked).toBe(true);
+    await session.unlock(PASSWORD, secretKey);
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
     await session.createVault("w");
     const again = await login(secretKey);
     expect(again.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
-
   it("切り替えがサーバで失敗しても、今の Master Key のまま開け、次のログインで切り替える", async () => {
     const { secretKey, vaultId, itemId } = await v1Account();
     server.kdfTarget = TARGET;
@@ -292,7 +305,7 @@ describe("鍵導出の第 2 段", () => {
     expect(again.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
 
-  it("保留中の Vault Key のローテーションを確定してから切り替える", async () => {
+  it("保留中の Vault Key のローテーションがあれば、終えも取りやめもせず、切り替えを見送って案内する", async () => {
     const { session, secretKey, vaultId, itemId } = await v1Account();
     // ローテーションを始めたが、確定の前に止まった。
     server.failNext((m, p) => m === "POST" && p.endsWith("/rotation/commit"), "server");
@@ -300,16 +313,27 @@ describe("鍵導出の第 2 段", () => {
     expect(server.rotations.has(vaultId)).toBe(true);
     const begin = server.requests.find((r) => r.method === "POST" && r.path.endsWith("/rotation"))!;
     expect(begin.body).toMatchObject({ master_key_generation: 0 });
+    const rotation = server.rotations.get(vaultId)!.rotation_id;
 
     server.kdfTarget = TARGET;
     const other = await login(secretKey);
-    expect(server.rotations.size).toBe(0);
-    expect(server.vaults.get(vaultId)!.key_epoch).toBe(2);
-    expect(server.user(EMAIL).masterGeneration).toBe(1);
+    expect(other.getSnapshot().kdfNotice).toBe(ROTATION_PENDING_NOTICE);
+    expect(server.rotations.get(vaultId)?.rotation_id).toBe(rotation);
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(1);
+    expect(server.user(EMAIL).masterGeneration).toBe(0);
+    expect(server.requests.some((r) => r.method === "DELETE" && r.path.endsWith("/rotation"))).toBe(false);
     expect(other.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
-    await expect(login(secretKey)).resolves.toBeDefined();
-  });
+    other.dismissKdfNotice();
+    expect(other.getSnapshot().kdfNotice).toBeNull();
 
+    // 利用者がローテーションを終えたら、次のロック解除で切り替える。
+    await other.rotateVaultKey(vaultId);
+    other.lock();
+    await other.unlock(PASSWORD, secretKey);
+    expect(server.user(EMAIL).masterGeneration).toBe(1);
+    expect(other.getSnapshot().kdfNotice).toBeNull();
+    expect(other.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
   it("Vault が多ければ、ラップを分けて預けてから確定する", async () => {
     const { session, secretKey } = await v1Account();
     await session.createVault("b");
@@ -443,95 +467,59 @@ describe("鍵導出の第 2 段", () => {
     expect(log.some((e) => e.req.op === "adopt_master")).toBe(false);
   });
 
-  it("初回の同期のあとにほかの端末が Vault を変えて始めたローテーションも、最新の Vault と比べて確定する", async () => {
-    const { session, secretKey, vaultId, itemId } = await v1Account();
-    // ほかの端末が名前を変えてからローテーションを始め、確定の前に止まった。
-    const other = await login(secretKey);
-    await other.renameVault(vaultId, "改名");
-    server.failNext((m, p) => m === "POST" && p.endsWith("/rotation/commit"), "server");
-    await expect(other.rotateVaultKey(vaultId)).rejects.toBeDefined();
-    expect(server.rotations.has(vaultId)).toBe(true);
-
-    // このセッションは名前の変更をまだ同期していない。
-    server.kdfTarget = TARGET;
-    await session.upgradeMasterKdf();
-    expect(server.vaults.get(vaultId)!.key_epoch).toBe(2);
-    expect(server.user(EMAIL).masterGeneration).toBe(1);
-    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
-  });
-
-  it("ページを取ったあとにさらに次の世代へ切り替わったら、そのページを当てずに取り直す", async () => {
-    const { session, secretKey, vaultId, itemId } = await v1Account();
+  it("ログインの同期でページを取ったあとにさらに次の世代へ切り替わったら、そのページを当てずに取り直す", async () => {
+    const { secretKey, vaultId, itemId } = await v1Account();
+    // ログインの初回の同期を、ページを作る前に止める。
+    const syncs = () => server.requests.filter((r) => r.path.startsWith("/api/v1/sync")).length;
+    const before = syncs();
+    const releaseSync = server.hold((m, p) => m === "GET" && p === "/api/v1/sync");
+    const loggingIn = login(secretKey);
+    await vi.waitFor(() => expect(syncs()).toBeGreaterThan(before));
+    // そのあいだに、ほかの端末が世代 1 に切り替える。
     server.kdfTarget = TARGET;
     await login(secretKey);
-    expect(server.user(EMAIL).masterGeneration).toBe(1);
-    // 世代 1 のページを作ってから止め、そのあいだにほかの端末が世代 2 に切り替える。
-    const release = server.hold((m, p) => m === "GET" && p === "/api/v1/sync", true);
-    const syncing = session.sync();
-    await vi.waitFor(() => expect(server.requests.at(-1)?.path.startsWith("/api/v1/sync")).toBe(true));
+    // 世代 1 のページを作らせ、追従で取る第 2 段を止めて、そのあいだにほかの端末が世代 2 に切り替える。
+    const reads = () => server.requests.filter((r) => r.method === "GET" && r.path === "/api/v1/account/master-kdf").length;
+    const seen = reads();
+    const releaseRead = server.hold((m, p) => m === "GET" && p === "/api/v1/account/master-kdf");
+    releaseSync();
+    await vi.waitFor(() => expect(reads()).toBeGreaterThan(seen));
     server.kdfTarget = { memory_kib: 256, iterations: 1, parallelism: 1 };
     await login(secretKey);
     expect(server.user(EMAIL).masterGeneration).toBe(2);
-    release();
-    await syncing;
+    releaseRead();
+    const session = await loggingIn;
+    expect(session.locked).toBe(false);
     expect(session.getSnapshot().syncFailed).toBe(false);
     expect(session.getSnapshot().vaults[0]?.meta?.name).toBe("開発");
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
-
-  it("ローテーションを片付けるあいだにロックされたら、何も取りやめない", async () => {
-    const { session, secretKey, vaultId } = await v1Account();
-    server.failNext((m, p) => m === "POST" && p.endsWith("/rotation/commit"), "server");
-    await expect(session.rotateVaultKey(vaultId)).rejects.toBeDefined();
-    const other = await login(secretKey);
-    server.kdfTarget = TARGET;
-    // 片付けで保留中のローテーションを確かめるところで止め、そのあいだにロックする。
-    const checked = rotationChecks();
-    const release = server.hold((m, p) => m === "GET" && p.endsWith("/rotation"), true);
-    const upgrading = other.upgradeMasterKdf();
-    await vi.waitFor(() => expect(rotationChecks()).toBeGreaterThan(checked));
-    other.lock();
-    release();
-    await upgrading;
-    expect(server.rotations.has(vaultId)).toBe(true);
-    expect(server.requests.some((r) => r.method === "DELETE" && r.path.includes("/rotation"))).toBe(false);
-  });
-
-  it("確かめたローテーションがほかの端末で片付いていたら、新しく始めない", async () => {
-    const { session, secretKey, vaultId, itemId } = await v1Account();
-    server.failNext((m, p) => m === "POST" && p.endsWith("/rotation/commit"), "server");
-    await expect(session.rotateVaultKey(vaultId)).rejects.toBeDefined();
-    const other = await login(secretKey);
-    server.kdfTarget = TARGET;
-    const begins = () => server.requests.filter((r) => r.method === "POST" && /\/rotation$/.test(r.path)).length;
-    const before = begins();
-    // 片付けが保留中のローテーションを確かめた直後に、ほかの端末が取りやめる。
-    const checked = rotationChecks();
-    const release = server.hold((m, p) => m === "GET" && p.endsWith("/rotation"), true);
-    const upgrading = other.upgradeMasterKdf();
-    await vi.waitFor(() => expect(rotationChecks()).toBeGreaterThan(checked));
-    server.rotations.delete(vaultId);
-    release();
-    await upgrading;
-    expect(begins()).toBe(before);
-    expect(server.vaults.get(vaultId)!.key_epoch).toBe(1);
-    // ローテーションが無くなったので、第 2 段は切り替えた。
-    expect(server.user(EMAIL).masterGeneration).toBe(1);
-    expect(other.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
-  });
-
-  it("ほかの端末の切り替えに追従する導出で Worker が止まったら、ロックし、次のロック解除で作り直す", async () => {
+  it("ロック解除の導出で Worker が止まったら、この端末では開けないと伝え、次のロック解除で作り直す", async () => {
     const { secretKey, vaultId, itemId } = await v1Account();
     const { client } = crashingClient(derivesTarget);
     const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, "WebUI", client);
     server.kdfTarget = TARGET;
     await login(secretKey);
-    await expect(session.sync()).rejects.toBeDefined();
+    await session.sync();
     expect(session.locked).toBe(true);
+    await expect(session.unlock(PASSWORD, secretKey)).rejects.toBeInstanceOf(KdfUnavailableError);
+    expect(client.broken).toBe(true);
     await session.unlock(PASSWORD, secretKey);
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
 
+  it("ロック解除で、ロックの前に確かめたコストより低い第 2 段は受け付けない", async () => {
+    server.kdfTarget = TARGET;
+    const secretKey = newSecretKey();
+    await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    const session = await login(secretKey);
+    session.lock();
+    // サーバが、新しい世代として低いコストを返した。
+    server.user(EMAIL).masterKdf = { memory_kib: 64, iterations: 1, parallelism: 1, salt: "AAAAAAAAAAAAAAAAAAAAAA" };
+    server.user(EMAIL).masterGeneration = 2;
+    await expect(session.unlock(PASSWORD, secretKey)).rejects.toBeInstanceOf(UserError);
+    expect(session.locked).toBe(true);
+  });
   it("切り替えのあいだに認証が切れたら、ログインを失敗にして鍵と平文を捨てる", async () => {
     const { secretKey } = await v1Account();
     server.kdfTarget = TARGET;
@@ -548,12 +536,35 @@ describe("鍵導出の第 2 段", () => {
     expect(server.user(EMAIL).masterGeneration).toBe(0);
   });
 
-  it("ラップし直す前にほかのタブが鍵の世代を進めていたら、切り替えずに、その Vault の平文を外す", async () => {
-    const { session, vaultId, itemId } = await v1Account();
+  it("切り替えを確定した直後に認証が切れても（あとの同期で気づく）、ログインを失敗にする", async () => {
+    const { secretKey } = await v1Account();
     server.kdfTarget = TARGET;
-    // ほかのタブが、この Vault の鍵の世代 2 を確かめた。
+    // 切り替えはサーバで確定させ、応答を返す前に止める。
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/account/master-kdf", true);
+    const api = new ApiClient();
+    const loggingIn = VaultSession.login(api, EMAIL, PASSWORD, secretKey);
+    await vi.waitFor(() => expect(switches()).toHaveLength(1));
+    server.expireAccessTokens();
+    server.refresh.clear();
+    release();
+    await expect(loggingIn).rejects.toMatchObject({ status: 401 });
+    expect(api.signedIn).toBe(false);
+    expect(server.user(EMAIL).masterGeneration).toBe(1);
+  });
+  it("ラップし直す前にほかのタブが鍵の世代を進めていたら、切り替えずに、その Vault の平文を外す", async () => {
+    const { session, secretKey, vaultId, itemId } = await v1Account();
+    session.lock();
+    server.kdfTarget = TARGET;
+    // ロック解除の初回の同期のあと、切り替えが目標を取るところで止める（ロック解除で 2 回目の取得）。
+    let reads = 0;
+    const release = server.hold((m, p) => m === "GET" && p === "/api/v1/account/master-kdf" && ++reads === 2);
+    const unlocking = session.unlock(PASSWORD, secretKey);
+    await vi.waitFor(() => expect(reads).toBe(2));
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    // そのあいだに、ほかのタブがこの Vault の鍵の世代 2 を確かめた。
     new KnownRevisions(storageKey(EMAIL)).noteVault(vaultId, 2, server.seq + 100);
-    await session.upgradeMasterKdf();
+    release();
+    await unlocking;
     expect(switches()).toHaveLength(0);
     expect(session.item(vaultId, itemId)?.payload).toBeNull();
     expect(session.getSnapshot().vaults.find((v) => v.id === vaultId)?.meta).toBeNull();

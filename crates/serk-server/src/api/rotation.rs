@@ -25,7 +25,7 @@
 //! 中身は変わらないので、アイテムの `revision` は変えず、履歴も増やさない。
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
@@ -191,41 +191,18 @@ pub async fn get_one(
     Ok(Json(out))
 }
 
-#[derive(Debug, Deserialize)]
-pub struct AbortQuery {
-    /// 付けたら、保留中のローテーションの ID がこれと同じときだけ取りやめる（違えば 409
-    /// `rotation_changed`）。確かめたローテーションのあとに、ほかの端末が始め直したものを消さないため。
-    #[serde(default)]
-    pub rotation_id: Option<String>,
-}
-
 /// 保留中のローテーションを取りやめる（送り済みの暗号文も消す）。
 pub async fn abort(
     State(state): State<AppState>,
     user: AuthUser,
     Path(vault_id): Path<String>,
-    Query(q): Query<AbortQuery>,
 ) -> ApiResult<StatusCode> {
     let mut tx = db::begin_write(&state.pool).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
-    let deleted = sqlx::query(
-        "DELETE FROM vault_rotations WHERE vault_pk = ? AND (? IS NULL OR rotation_id = ?)",
-    )
-    .bind(vpk)
-    .bind(q.rotation_id.as_deref())
-    .bind(q.rotation_id.as_deref())
-    .execute(&mut *tx)
-    .await?;
-    if q.rotation_id.is_some() && deleted.rows_affected() == 0 {
-        let pending: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM vault_rotations WHERE vault_pk = ?)")
-                .bind(vpk)
-                .fetch_one(&mut *tx)
-                .await?;
-        if pending {
-            return Err(ApiError::Conflict("rotation_changed"));
-        }
-    }
+    sqlx::query("DELETE FROM vault_rotations WHERE vault_pk = ?")
+        .bind(vpk)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
