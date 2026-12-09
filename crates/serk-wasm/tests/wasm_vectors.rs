@@ -690,6 +690,10 @@ fn key_transfer_golden_vector() {
         unwrap(&r, tv::WRAPPED, &b).unwrap().as_bytes(),
         &tv::VAULT_KEY
     );
+    assert_eq!(
+        serk_core::transfer::recipient_fingerprint(&r.public_key()),
+        tv::RECIPIENT_FINGERPRINT
+    );
 }
 
 #[wasm_bindgen_test]
@@ -705,6 +709,10 @@ fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
         .to_string();
     let mut pair = serk_wasm::TransferKeypair::new().unwrap();
     let public: [u8; 32] = pair.public_key().unwrap().to_vec().try_into().unwrap();
+    assert_eq!(
+        pair.fingerprint().unwrap(),
+        serk_core::transfer::recipient_fingerprint(&public)
+    );
     let b = TransferBinding {
         vault_id: "vault",
         generation: 1,

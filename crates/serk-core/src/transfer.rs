@@ -162,6 +162,20 @@ fn derive_key(
     Ok(okm)
 }
 
+/// 受取先の公開鍵の指紋（承認の画面と拡張の画面に出し、利用者が見比べる。#135）。
+///
+/// 公開鍵の SHA-256 の先頭 8 バイトを小文字の 16 進にし、4 文字ずつ半角の空白で区切る
+/// （例：`1a2b 3c4d 5e6f 7a8b`）。表示のためだけの値で、署名の対象には公開鍵そのものが入っている。
+pub fn recipient_fingerprint(recipient: &[u8; PUBLIC_KEY_LEN]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(recipient);
+    digest[..8]
+        .chunks(2)
+        .map(|c| format!("{:02x}{:02x}", c[0], c[1]))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `recipient` が、鍵共有の値が 0 にならない（包める）公開鍵か。承認を求める前に確かめるため。
 pub fn is_usable_recipient(recipient: &[u8; PUBLIC_KEY_LEN]) -> bool {
     random_secret()
@@ -311,6 +325,19 @@ mod tests {
         assert_eq!(wrapped, tv::WRAPPED);
         let key = unwrap(&recipient, tv::WRAPPED, &binding()).unwrap();
         assert_eq!(key.as_bytes(), &tv::VAULT_KEY);
+    }
+
+    #[test]
+    fn fingerprint_is_four_groups_of_the_public_key_digest() {
+        let r = TransferSecret::from_bytes(tv::RECIPIENT_SECRET);
+        assert_eq!(
+            recipient_fingerprint(&r.public_key()),
+            tv::RECIPIENT_FINGERPRINT
+        );
+        assert_ne!(
+            recipient_fingerprint(&TransferSecret::generate().unwrap().public_key()),
+            tv::RECIPIENT_FINGERPRINT
+        );
     }
 
     #[test]
