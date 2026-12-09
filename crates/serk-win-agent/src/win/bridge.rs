@@ -2,7 +2,9 @@
 //!
 //! stdin が閉じるまで、1 本の接続で何行でも流せる（1 回の CLI の実行で 1 本だけ起動して使い回す）。
 //!
-//! サービスモード（v2）の応答が `approval_required` なら、同じフォルダの承認ヘルパー
+//! `--service`（サービスモード、ADR 0011 の 2）では、自分の置き場所がサービスの `ImagePath` のフォルダで
+//! `%ProgramFiles%\serk` であることを確かめ、サービスのパイプを個別の権利で開き、所有者がサービスの SID で
+//! あることを確かめてから中継する。応答が `approval_required` なら、同じフォルダの承認ヘルパー
 //! （`serk-approver.exe`）を起動して承認の要求を渡し、ヘルパーの署名を応答に添えて返す
 //! （[`crate::approver`]）。署名を付けて送り直すのは CLI。
 //!
@@ -15,6 +17,7 @@ use std::io::{self, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -31,17 +34,23 @@ use windows::Win32::System::Threading::{CREATE_NO_WINDOW, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use zeroize::Zeroizing;
 
-use super::pipe::{connect, owner_is_current_user, security_sddl};
-use super::sys::{OwnedHandle, current_user_sid_string};
+use super::pipe::{
+    connect, connect_service, owner_is_current_user, owner_is_service, security_sddl,
+};
+use super::scm::verify_bridge_location;
+use super::sys::{OwnedHandle, current_user_sid_string, lookup_account_sid};
 use crate::approver::{
     APPROVER_EXE, HelperOutcome, HelperReply, MAX_HELPER_LINE, PipeOwner, ReplyChallenge,
     approver_wait_limit, challenge_in_reply, reply_with_outcome,
 };
 use crate::framing::{LineRead, ZeroizingReader, read_bounded_line, zero_and_clear};
-use crate::pipe::pipe_name_for_sid;
+use crate::pipe::{SERVICE_ACCOUNT, SERVICE_NAME, SERVICE_PIPE_NAME, pipe_name_for_sid};
 use crate::protocol::{ErrorCode, MAX_LINE_BYTES, Response, too_long_response};
 
-const USAGE: &str = "使い方: serk-wsl-bridge.exe [--pipe <name>] [--show-sddl]";
+const USAGE: &str = "使い方: serk-wsl-bridge.exe [--service | --pipe <name>] [--show-sddl]";
+
+/// サービスモードで、ブリッジの置き場所（またはサービスの登録）を確かめられなかったときの終了コード。
+const EXIT_LOCATION: u8 = 5;
 
 pub fn main() -> ExitCode {
     match run() {
@@ -55,6 +64,7 @@ pub fn main() -> ExitCode {
 
 fn run() -> Result<(), (u8, String)> {
     let mut pipe_name = None;
+    let mut service = false;
     let mut show_sddl = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -65,10 +75,20 @@ fn run() -> Result<(), (u8, String)> {
                         .ok_or((2, "--pipe には値が要ります".to_string()))?,
                 )
             }
+            "--service" => service = true,
             "--show-sddl" => show_sddl = true,
             "-h" | "--help" => return Err((2, USAGE.into())),
             _ => return Err((2, format!("不明な引数です\n{USAGE}"))),
         }
+    }
+    if service {
+        if pipe_name.is_some() {
+            return Err((
+                2,
+                format!("--service と --pipe は一緒に使えません\n{USAGE}"),
+            ));
+        }
+        return run_service(show_sddl);
     }
     let name = match pipe_name {
         Some(n) => n,
@@ -96,9 +116,46 @@ fn run() -> Result<(), (u8, String)> {
         return Ok(());
     }
     allow_agent_foreground(&pipe);
-    // 所有者をサービスの SID と照合する接続（サービスモード）は #42 で足す。それまでは、
-    // 承認ヘルパーを起動しない
-    relay(pipe, PipeOwner::CurrentUser)
+    // 所有者がいまの利用者のパイプ（user モード）の応答では、承認ヘルパーを起動しない
+    relay(pipe, PipeOwner::CurrentUser, None)
+}
+
+/// サービスモード（ADR 0011 の 2）：置き場所を確かめ、サービスのパイプを個別の権利で開き、所有者が
+/// サービスの SID だと確かめてから中継する。どれかが通らなければ、何も送らずに終わる。
+///
+/// user モードのパイプには切り替えない（切り替えるかを決めるのは CLI で、サービスが `not_enrolled` を
+/// 返したときだけ）。
+fn run_service(show_sddl: bool) -> Result<(), (u8, String)> {
+    let dir = verify_bridge_location().map_err(|e| (EXIT_LOCATION, e))?;
+    let service_sid = lookup_account_sid(SERVICE_ACCOUNT).map_err(|e| {
+        (
+            EXIT_LOCATION,
+            format!("サービスのアカウントを引けません: {e}"),
+        )
+    })?;
+    let pipe = connect_service().map_err(|e| (1, e))?.ok_or_else(|| {
+        (
+            3,
+            format!("サービス（{SERVICE_NAME}）が動いていません（{SERVICE_PIPE_NAME}）"),
+        )
+    })?;
+    match owner_is_service(&pipe, &service_sid) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err((
+                4,
+                "パイプの所有者がサービス（NT SERVICE\\serk-agent）ではないので、何も送らずに終了します"
+                    .into(),
+            ));
+        }
+        Err(e) => return Err((4, format!("パイプの所有者を確かめられません: {e}"))),
+    }
+    if show_sddl {
+        println!("{}", security_sddl(&pipe).map_err(|e| (1, e))?);
+        return Ok(());
+    }
+    // 所有者をサービスの SID と照合した接続だけ、確かめたフォルダの承認ヘルパーを起動する
+    relay(pipe, PipeOwner::Service, Some(dir))
 }
 
 /// エージェント（パイプのサーバー）が、確認のウィンドウを前面に出せるようにする。
@@ -125,7 +182,8 @@ fn std_handle<T: AsRawHandle>(h: &T) -> ManuallyDrop<File> {
     ManuallyDrop::new(unsafe { File::from_raw_handle(h.as_raw_handle()) })
 }
 
-fn relay(pipe: File, owner: PipeOwner) -> Result<(), (u8, String)> {
+/// `approver_dir` は、承認ヘルパーを起動するフォルダ（サービスモードで確かめたもの）。
+fn relay(pipe: File, owner: PipeOwner, approver_dir: Option<PathBuf>) -> Result<(), (u8, String)> {
     let mut writer = pipe.try_clone().map_err(|e| (1, e.to_string()))?;
     let mut reader = ZeroizingReader::new(pipe);
     let stdin_file = std_handle(&io::stdin());
@@ -160,14 +218,15 @@ fn relay(pipe: File, owner: PipeOwner) -> Result<(), (u8, String)> {
                 {
                     LineRead::Line => {
                         // サービスが承認を求めたら、承認ヘルパーの署名を添えた応答に差し替える
-                        let challenge = owner
-                            .may_run_approver()
-                            .then(|| challenge_in_reply(&reply))
-                            .flatten();
+                        let approver = approver_dir.as_deref().filter(|_| owner.may_run_approver());
+                        let challenge = approver.and_then(|dir| {
+                            challenge_in_reply(&reply).map(|challenge| (dir, challenge))
+                        });
                         let written = match challenge {
-                            Some(challenge) => {
+                            Some((dir, challenge)) => {
                                 zero_and_clear(&mut reply);
-                                let out = reply_with_outcome(&challenge, run_approver(&challenge));
+                                let out =
+                                    reply_with_outcome(&challenge, run_approver(dir, &challenge));
                                 write_out(&mut stdout, &out, false)
                             }
                             None => write_out(&mut stdout, &reply, true),
@@ -198,15 +257,14 @@ fn relay(pipe: File, owner: PipeOwner) -> Result<(), (u8, String)> {
 /// 承認ヘルパーが応答しないときに止めるまでの、要求の期限に足す余裕。
 const APPROVER_GRACE: Duration = Duration::from_secs(30);
 
-/// 同じフォルダの承認ヘルパーを起動し、承認の要求を渡して結果を受け取る。
+/// `dir`（サービスモードで確かめたブリッジのフォルダ）の承認ヘルパーを起動し、承認の要求を渡して
+/// 結果を受け取る。
 ///
 /// ヘルパーは確認のウィンドウを出すので、前面に出る権利を分ける（このブリッジが持っていれば）。
 /// 要求の期限（120 秒で切り詰める）に [`APPROVER_GRACE`] を足しても終わらなければ、ヘルパーを止める。
 /// 見張りを始められなければ、ヘルパーを止めて断る。
-fn run_approver(challenge: &ReplyChallenge) -> Result<HelperOutcome, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("ブリッジのパスを得られません: {e}"))?
-        .with_file_name(APPROVER_EXE);
+fn run_approver(dir: &Path, challenge: &ReplyChallenge) -> Result<HelperOutcome, String> {
+    let exe = dir.join(APPROVER_EXE);
     let line = challenge.request.to_line()?;
     let mut child = Command::new(&exe)
         .stdin(Stdio::piped())

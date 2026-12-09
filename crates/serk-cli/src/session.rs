@@ -316,7 +316,16 @@ fn link_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
         .ok()
         .filter(|p| !p.is_empty())
         .or_else(|| cfg.pipe.clone());
-    Ok(Link::new(cfg.bridge.clone(), pipe, ctx.caller.clone()))
+    // サービスが登録されていれば、account.json のブリッジは使わない（ADR 0011 の 2）。
+    // サービスを外した（ロールバックした）端末では、ログインのときに記録したサービスのフォルダの
+    // ブリッジが無くなっているので、user モードのブリッジを置き直す
+    agent::open_link(ctx.caller.clone(), pipe, || {
+        if cfg.bridge.is_file() {
+            Ok(cfg.bridge.clone())
+        } else {
+            agent::install_bridge().context("エージェントのブリッジを用意できません")
+        }
+    })
 }
 
 /// 復号に使う鍵を用意する。ロック中ならエラー。
@@ -443,17 +452,27 @@ fn prepare_agent(ctx: &Ctx, mode: Mode) -> anyhow::Result<Option<(AgentConfig, L
     if mode != Mode::Agent {
         return Ok(None);
     }
-    let bridge = agent::install_bridge().context(
-        "エージェントのブリッジを用意できません（エージェントを使わないときは --no-agent を付けてください）",
-    )?;
     let pipe = std::env::var("SERK_AGENT_PIPE")
         .ok()
         .filter(|p| !p.is_empty());
-    let mut link = Link::new(bridge.clone(), pipe.clone(), ctx.caller.clone());
+    let mut link = agent::open_link(ctx.caller.clone(), pipe.clone(), || {
+        agent::install_bridge().context(
+            "エージェントのブリッジを用意できません（エージェントを使わないときは --no-agent を付けてください）",
+        )
+    })?;
     link.ping()?;
     Ok(Some((
         AgentConfig {
-            bridge,
+            bridge: link.bridge().to_path_buf(),
+            // 前のログインで user モードに預けた鍵が残っているかもしれなければ、記録を引き継ぐ
+            user_mode_keys: !link.is_service()
+                || ctx
+                    .home
+                    .load_account()
+                    .ok()
+                    .flatten()
+                    .and_then(|a| a.agent)
+                    .is_some_and(|a| a.user_mode_keys),
             pipe,
             ..AgentConfig::default()
         },
@@ -1467,7 +1486,10 @@ pub fn lock(ctx: &Ctx) -> anyhow::Result<()> {
         Mode::Keyring => {
             keyring::remove(&keyring::name(&account.tag, MASTER))?;
         }
-        Mode::Agent => link_for(ctx, &account)?.lock()?,
+        Mode::Agent => {
+            let problems = lock_agents(ctx, &account);
+            anyhow::ensure!(problems.is_empty(), "{}", problems.join("。"));
+        }
     }
     println!("ロックしました。");
     Ok(())
@@ -1526,7 +1548,16 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
     }
     if account.mode == Mode::Agent {
         match forget_agent_keys(ctx, &account) {
-            Ok(f) => println!("{}", forgotten_message(&f)),
+            Ok(f) => {
+                println!("{}", forgotten_message(&f));
+                // どのエージェントにも、このアカウントの鍵は残っていない
+                if let Some(a) = account.agent.as_mut().filter(|a| a.user_mode_keys) {
+                    a.user_mode_keys = false;
+                    if let Err(e) = ctx.home.save_account(&account) {
+                        eprintln!("警告: account.json を保存できませんでした（{e:#}）");
+                    }
+                }
+            }
             Err(e) => eprintln!(
                 "警告: {e}。エージェントを起動してから、もう一度 `serk logout` を実行してください。\n  \
                  ログアウトの印を残したので、この端末からは `serk login` するまで解錠しません。"
@@ -1548,14 +1579,62 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
 pub(crate) fn forget_agent_keys(ctx: &Ctx, account: &Account) -> Result<agent::Forgotten, String> {
     let mut link = link_for(ctx, account)
         .map_err(|e| format!("エージェントに預けた鍵を消せませんでした（{e:#}）"))?;
-    forget_tag_keys(&mut link, &account.tag)
+    // サービスと、移る前の user モードのエージェントの両方を、片方の失敗にかかわらず試す
+    let primary = forget_tag_keys(&mut link, &account.tag);
+    let legacy = legacy_user_link(account, &link).map(|mut old| {
+        forget_tag_keys(&mut old, &account.tag).map_err(|e| {
+            format!(
+                "サービスモードに移る前に user モードのエージェントへ預けた鍵が残っている可能性があります（{e}）"
+            )
+        })
+    });
+    match (primary, legacy) {
+        (r, None) => r,
+        (Ok(mut f), Some(Ok(g))) => {
+            f.forgotten += g.forgotten;
+            f.forgotten_from_disk += g.forgotten_from_disk;
+            f.was_locked &= g.was_locked;
+            Ok(f)
+        }
+        (Ok(_), Some(Err(e))) | (Err(e), Some(Ok(_))) => Err(e),
+        (Err(a), Some(Err(b))) => Err(format!("{a}。{b}")),
+    }
+}
+
+/// ログインのときは user モードのエージェントに鍵を預け、いまはサービスモードで話しているなら、
+/// user モードのエージェントに残った鍵を消す・ロックするための接続（鍵や平文を送る要求には使わない）。
+fn legacy_user_link(account: &Account, link: &Link) -> Option<Link> {
+    let deposited_in_user_mode = account.agent.as_ref().is_some_and(|a| a.user_mode_keys);
+    (link.is_service() && deposited_in_user_mode).then(|| link.user_mode_twin())
+}
+
+/// エージェントをロックする。サービスモードに移る前に user モードのエージェントへ鍵を預けていれば、
+/// そちらもロックする（動いていなければ、解錠中の鍵も無い）。できなかったことを返す。
+fn lock_agents(ctx: &Ctx, account: &Account) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut link = match link_for(ctx, account) {
+        Ok(link) => link,
+        Err(e) => return vec![format!("エージェントをロックできませんでした: {e:#}")],
+    };
+    if let Err(e) = link.lock() {
+        problems.push(format!("エージェントをロックできませんでした: {e}"));
+    }
+    if let Some(mut old) = legacy_user_link(account, &link) {
+        match old.lock() {
+            Ok(()) | Err(AgentError::NotRunning) => {}
+            Err(e) => problems.push(format!(
+                "サービスモードに移る前の user モードのエージェントをロックできませんでした: {e}"
+            )),
+        }
+    }
+    problems
 }
 
 /// アカウントの識別子（`tag`）で始まる鍵を、エージェントに消させる。消せなかったら理由の文を返す
 /// （末尾に句点を付けない。呼び出し側が、次にすることを続けて書く）。
 pub(crate) fn forget_tag_keys(link: &mut Link, tag: &str) -> Result<agent::Forgotten, String> {
     link.forget_keys(&format!("{tag}:")).map_err(|e| match e {
-        AgentError::NotRunning => {
+        AgentError::NotRunning | AgentError::ServiceNotRunning => {
             "Windows のエージェントが動いていないので、エージェントに預けた鍵を消せませんでした"
                 .to_owned()
         }
@@ -1591,12 +1670,12 @@ pub fn agent_forget(ctx: &Ctx, tag: &str) -> anyhow::Result<()> {
     let mut link = match ctx.home.load_account().ok().flatten() {
         Some(a) if a.mode == Mode::Agent => link_for(ctx, &a)?,
         _ => {
-            let bridge =
-                agent::install_bridge().context("エージェントのブリッジを用意できません")?;
             let pipe = std::env::var("SERK_AGENT_PIPE")
                 .ok()
                 .filter(|p| !p.is_empty());
-            Link::new(bridge, pipe, ctx.caller.clone())
+            agent::open_link(ctx.caller.clone(), pipe, || {
+                agent::install_bridge().context("エージェントのブリッジを用意できません")
+            })?
         }
     };
     let f = forget_tag_keys(&mut link, tag).map_err(anyhow::Error::msg)?;
@@ -1636,9 +1715,7 @@ fn lock_all(ctx: &Ctx, account: &Account) -> Vec<String> {
         }
     }
     if account.mode == Mode::Agent {
-        if let Err(e) = link_for(ctx, account).and_then(|mut l| Ok(l.lock()?)) {
-            problems.push(format!("エージェントをロックできませんでした: {e:#}"));
-        }
+        problems.extend(lock_agents(ctx, account));
     }
     problems
 }
@@ -1791,6 +1868,15 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// エージェントの動き方の 1 行（ADR 0011 の 7）。
+fn mode_line(link: &Link) -> &'static str {
+    if link.is_service() {
+        "mode=service（Windows のサービス。同じユーザーのコードから隔離されています）"
+    } else {
+        "mode=user（利用者のユーザーで動くエージェント。同じユーザーのコードからは守られていません）"
+    }
+}
+
 /// `serk agent status` / `ping` / `approve-policy`。
 pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
@@ -1803,6 +1889,7 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
         "ping" => {
             link.ping()?;
             println!("エージェントは動いています。");
+            println!("{}", mode_line(&link));
         }
         "status" => {
             let s = link.status()?;
@@ -1814,6 +1901,7 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
                 s.unrestored_keys,
                 s.expires_in_secs.map_or("null".into(), |n| n.to_string())
             );
+            println!("{}", mode_line(&link));
             policy_notice(s.policy_trusted);
         }
         "approve-policy" => {

@@ -125,7 +125,7 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 
 ### 2. ブリッジの照合（G3）
 
-- **サービスモードかどうかの判定**：WSL の CLI は、管理者だけが書ける情報で判定する。具体的には、サービスの登録（`HKLM\SYSTEM\CurrentControlSet\Services\serk-agent` の `ImagePath`）を、Windows のシステムのフォルダの `reg.exe` で読む。`%ProgramFiles%` などの環境変数、`SERK_AGENT_BRIDGE`、ファイルの有無では判定しない（同じユーザーのコードが変えられるため）
+- **サービスモードかどうかの判定**：WSL の CLI は、管理者だけが書ける情報で判定する。具体的には、サービスの登録（`HKLM\SYSTEM\CurrentControlSet\Services\serk-agent` の `ImagePath`）を、Windows のシステムのフォルダの `sc.exe`（`sc.exe qc serk-agent`）で SCM から読む。`sc.exe` が「サービスが無い」（エラー 1060）と答え、`reg.exe` でもサービスのキーが無いときだけ登録されていないとみなし、ほかの失敗では判定できないとして断る。`%ProgramFiles%` などの環境変数、`SERK_AGENT_BRIDGE`、ファイルの有無では判定しない（同じユーザーのコードが変えられるため）
 - **起動するブリッジ**：サービスが登録されていれば、`ImagePath` と同じフォルダの `serk-wsl-bridge.exe` だけを起動する。そのブリッジが無い、起動できない、パイプが無い、所有者の照合に失敗した、のどれでも断り、user モードには切り替えない。`SERK_AGENT_BRIDGE` の指定と、`%LOCALAPPDATA%\serk\bin\` へ写したブリッジ（今の `install_bridge`）は、サービスが登録されていないとき（user モード）だけ使う。サービスが登録されているのに `SERK_AGENT_BRIDGE` が指定されていれば、指定を無視したことを知らせる。インストーラーは `%ProgramFiles%\serk\` の DACL を、利用者が書き込めない既定（`SY`・`BA`・`TrustedInstaller` が書け、`BU` は読み取りと実行だけ）のままにする。利用者が書き換えられる場所のブリッジを起動すると、同じユーザーのコードが差し替えたブリッジに、正規の CLI が鍵を渡してしまうため
 - **ブリッジ自身の確かめ**：ブリッジは、自分の実行ファイルのパスが SCM（`QueryServiceConfigW`）から得たサービスのフォルダと同じであることを確かめてから接続する
 - **承認ヘルパー**：ブリッジは、自分と同じ `%ProgramFiles%\serk\` にある `serk-approver.exe` だけを起動する
@@ -229,6 +229,10 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 ### 2026-12-09：送り直すのは CLI（#41）
 
 3 の本文は「ブリッジが署名を付けて要求を送り直す」、8 の 3 は「CLI が署名を付けて送り直す」と書いていた。#41 で 8 の 3 に合わせ、3 の本文を直した。ブリッジは要求の行（Vault 鍵や平文が載る）を書き換えずに中継するだけにし、ヘルパーの署名は `approval_required` の応答に添えて CLI に返す。
+
+### 2026-12-09：登録を読む道具を `sc.exe` にする（#42）
+
+2 の「サービスモードかどうかの判定」は `reg.exe` で読むとしていた。`reg.exe query` は、キーが無いときも、ほかの理由で読めないときも終了コード 1 を返し、理由の文は表示の言語に合わせて訳される（日本語の Windows では Shift_JIS の日本語）。キーが無いことだけを確かに見分けられないので、同じ登録を SCM から読む `sc.exe qc` に変えた。`sc.exe` は、サービスが無いときに終了コード 1060（`ERROR_SERVICE_DOES_NOT_EXIST`）を返し、`ImagePath` を `BINARY_PATH_NAME` の欄（言語によらず英語）に出す。WSL の interop は終了コードを 8 ビットに切り詰める（1060 は 36）ので、ほかのエラーと重なる見込みに備えて、`reg.exe query` でサービスのキーが無いこと（終了コード 1、出力なし）も確かめ、両方が合うときだけ登録されていないとみなす。管理者だけが書ける登録から読むこと、システムのフォルダの実行ファイルを使うことは変えていない。
 
 ### 2026-12-09：ポリシーの変更を実装する（#43）
 

@@ -400,11 +400,21 @@ pub struct KdfDto {
     pub salt: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// エージェント連携の設定。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentConfig {
     /// NTFS 上に置いたブリッジ（`serk-wsl-bridge.exe`）の、WSL から見たパス。
     pub bridge: PathBuf,
+    /// 利用者のユーザーで動くエージェント（user モード）に、このアカウントの鍵を預けたことがあり、
+    /// まだ消したと確かめていないか（#42 より前のアカウントは、記録が無いので `true`）。サービスモードで
+    /// 話していても、これが `true` なら、ロックと鍵の削除を user モードのエージェントにも送る。
+    /// ログアウトで鍵を消せたら `false` にする。
+    #[serde(default = "default_true")]
+    pub user_mode_keys: bool,
     /// 既定と違うパイプ名（`\\.\pipe\<名前>`）。無ければブリッジの既定。
     #[serde(default)]
     pub pipe: Option<String>,

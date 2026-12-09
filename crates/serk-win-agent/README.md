@@ -124,8 +124,9 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 
 [ADR 0011](../../docs/adr/0011-isolate-win-agent-from-same-user-code.md) のサービスモードでは、エージェントを仮想アカウント
 `NT SERVICE\serk-agent` の Windows サービスとして動かす。SCM が `serk-win-agent.exe service run` で起動する
-（`win::service_host`）。承認ヘルパー（`serk-approver.exe`）と、ブリッジ・CLI での承認の受け渡し（#41）もできている。
-サービスの登録・`enroll`・実機の自己テスト（#40 の続き）と、ブリッジと CLI のモードの判定（#42）はまだ無い。
+（`win::service_host`）。承認ヘルパー（`serk-approver.exe`）と、ブリッジ・CLI での承認の受け渡し（#41）、
+ブリッジと CLI のモードの判定（#42。下の「ブリッジと CLI のモード」）もできている。サービスの登録・`enroll`・
+実機の自己テスト（#40 の続き）はまだ無い。
 
 - データのフォルダは `%ProgramData%\serk\agent\<利用者の SID>\`（`svcdata` に形式と規則）。サービスは起動のたびに
   `%ProgramData%\serk\` と `agent\` を、初めて接続してきた利用者のフォルダをそのときに確かめる。リパースポイントでないこと、
@@ -239,8 +240,8 @@ CLI ◀─ ブリッジ              approval_required に error.approval.proof�
 CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","approval":{"nonce":"…","choice":"once","signature":"…"}}
 ```
 
-- ブリッジは、パイプの所有者をサービスの SID と照合した接続（#42 で足す）で v2 の `approval_required` の応答を受けたときだけ、
-  自分と同じフォルダの `serk-approver.exe` を起動する。所有者がいまの利用者のパイプ（user モード）の応答では起動しない
+- ブリッジは、パイプの所有者をサービスの SID と照合した接続（`--service`）で v2 の `approval_required` の応答を受けたときだけ、
+  置き場所を確かめた自分のフォルダ（`%ProgramFiles%\serk`）の `serk-approver.exe` を起動する。所有者がいまの利用者のパイプ（user モード）の応答では起動しない
   （正規のサービスか分からない相手の文面で、承認と Windows Hello を求めないため）。ヘルパーに前面に出る権利を分ける
   （`AllowSetForegroundWindow`）。要求の期限（120 秒で切り詰める）に 30 秒を足しても終わらなければ止める。見張りを
   始められなければ、ヘルパーを止めて断る。ヘルパーは「閉じたら中のプロセスを止める」Job に入れ、ブリッジが強制終了されても
@@ -260,6 +261,38 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
   違う署名は、CLI に送り直させない
 - CLI（`serk-cli` の `Link`）は、`proof` が付いた `approval_required` を受けたら、`proof` を `approval` に入れて同じ要求を
   1 回だけ送り直す。要求も応答も v2 で、応答の相関 ID が要求と同じときだけ送り直す。`proof` が無いとき（ブリッジが古い・ヘルパーが無い）と、送り直しにも承認を求められたときは送り直さない
+
+### ブリッジと CLI のモード（ADR 0011 の 2・7、#42）
+
+- CLI は、サービス（`serk-agent`）が登録されているかを、Windows のシステムのフォルダの `sc.exe qc serk-agent` で読む
+  （SCM の登録は管理者だけが書ける）。環境変数・`SERK_AGENT_BRIDGE`・ファイルの有無では決めない。`sc.exe` が
+  「サービスが無い」（エラー 1060）と答え、`reg.exe` でもサービスのキーが無いときだけ user モードにし、ほかの失敗はエラーにする
+- 登録されていれば、CLI は起動の前に、`ImagePath` のフォルダが `<ProgramFilesDir>\serk`（`HKLM` の `ProgramFilesDir` を
+  システムのフォルダの `reg.exe` で読む）であることを確かめる。違えば、ブリッジを起動せずに断る（利用者が書けるフォルダに
+  登録されたサービスのブリッジに、鍵を含む要求を渡さないため）。Windows のパスは、利用者の `PATH` の `wslpath` を使わずに、
+  `/proc/mounts` の drvfs のマウント（ドライブの根）から WSL のパスにする
+- 登録されていれば、`ImagePath` と同じフォルダの `serk-wsl-bridge.exe` を `--service` で起動し、v2 で話す。
+  `SERK_AGENT_BRIDGE`（指定があれば無視したと知らせる）、`%LOCALAPPDATA%\serk\bin` に写したブリッジ、
+  `account.json` に記録したブリッジは使わない。`ImagePath` は、ドライブ名から始まる絶対パスの `.exe` だけを受け付ける
+  （環境変数・UNC・`..` を断る）
+- `--service` のブリッジは、何も送る前に次を確かめる。どれかが通らなければ、何も送らずに終わる
+  1. 自分のフォルダが、SCM（`QueryServiceConfigW`）から読んだ `ImagePath` のフォルダとも、`%ProgramFiles%\serk` とも同じ
+     （リンクをたどった実際のパスで比べる。`%ProgramFiles%\serk` は `service install` と同じく `SHGetKnownFolderPath` で得る）。
+     フォルダと、ブリッジ・承認ヘルパーの実行ファイルが、`service install` と同じ規則（管理者だけが書ける）を満たす。終了コード 5
+  2. サービスのパイプ（`\\.\pipe\serk-agent`）が開ける。`FILE_GENERIC_READ` と `FILE_WRITE_DATA` だけを求めて開く。終了コード 3
+  3. パイプの所有者が `NT SERVICE\serk-agent` の SID（`owner_is_service`）。終了コード 4
+- サービスが登録されていれば、どの失敗（ブリッジの置き場所、サービスが止まっている、所有者が違う、サービスのエラーの応答）でも
+  user モードに切り替えない。切り替えるのは、確かめの通ったサービスが「この利用者は登録されていない」
+  （`not_enrolled`、`ping` の `enrolled: false`）と答えたときだけで、同じブリッジを `--service` を付けずに起動し直し、
+  同じ要求を v1 で 1 回だけ送り直す。`serk agent status`・`serk agent ping` は、どちらのモードかを `mode=` の行に出す
+- user モードのエージェントに鍵を預けたことのあるアカウントでは（`account.json` の `agent.user_mode_keys`。#42 より前の
+  アカウントと、サービスモードで再ログインしたアカウントも含む）、サービスモードで話していても、`serk lock`・`serk logout`・
+  `serk purge` は user モードのエージェントにもロックと鍵の削除（鍵や平文を含まない要求）を送る。サービスと user モードの
+  削除は、片方が失敗しても両方を試し、失敗したほうを知らせる。`serk logout` で両方から消せたら記録を消す
+- 制限：CLI は、サービスの登録を確かめる `sc.exe` と `reg.exe` を `C:\Windows\System32` から起動する（利用者が変えられる
+  環境変数や `PATH` からシステムのフォルダを探さないため）。Windows を `C:` 以外のドライブに入れた端末では、サービスの有無を
+  確かめられず、エージェントの操作（`serk login`・`unlock`・`read` など）が失敗する。サービスを入れていない user モードの
+  端末でも同じ
 
 実機での確かめ（管理者権限は要らない）：
 

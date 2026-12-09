@@ -9,6 +9,7 @@ pub mod enroll;
 mod hello;
 pub mod pipe;
 mod platform;
+pub mod scm;
 #[cfg(feature = "dev-tools")]
 pub mod selftest;
 pub mod service_admin;

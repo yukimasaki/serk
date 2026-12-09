@@ -381,6 +381,7 @@ impl Fixture {
         self.account.agent = Some(AgentConfig {
             bridge: fake.script.clone(),
             pipe: None,
+            user_mode_keys: true,
             sealed_secret_key: Some("sealed".into()),
             sealed_vault_names: None,
             stored: cache
@@ -444,8 +445,8 @@ impl FakeAgent {
                 r#"#!/bin/sh
 [ -f '{d}/down' ] && exit 3
 while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/^{{"v":1,"id":\([0-9]*\).*/\1/p')
-  cmd=$(printf '%s' "$line" | sed -n 's/^{{"v":1,"id":[0-9]*,"cmd":"\([a-z_]*\)".*/\1/p')
+  id=$(printf '%s' "$line" | sed -n 's/^{{"v":[12],"id":\([0-9]*\).*/\1/p')
+  cmd=$(printf '%s' "$line" | sed -n 's/^{{"v":[12],"id":[0-9]*,"cmd":"\([a-z_]*\)".*/\1/p')
   item=$(printf '%s' "$line" | sed -n 's/.*"item_id":"\([^"]*\)".*/\1/p')
   prefix=$(printf '%s' "$line" | sed -n 's/.*"key_prefix":"\([^"]*\)".*/\1/p')
   echo "$cmd $item$prefix" >> '{d}/log'
