@@ -1,10 +1,10 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { emptyPayload, type ItemPayload } from "../vault/types";
+import { emptyPayload, sectionsForKind, type ItemPayload } from "../vault/types";
 import { ItemEditor } from "./ItemEditor";
 
-function renderEditor(onSave: (p: ItemPayload) => Promise<void>) {
-  render(<ItemEditor title="新規アイテム" initial={emptyPayload()} onSave={onSave} onCancel={() => {}} />);
+function renderEditor(onSave: (p: ItemPayload) => Promise<void>, mode: "create" | "edit" = "create", initial = emptyPayload()) {
+  render(<ItemEditor mode={mode} title="新規アイテム" initial={initial} onSave={onSave} onCancel={() => {}} />);
 }
 
 describe("ItemEditor の「ログイン」の種類", () => {
@@ -52,5 +52,13 @@ describe("ItemEditor の「ログイン」の種類", () => {
     fireEvent.change(screen.getByLabelText("種類"), { target: { value: "login" } });
     expect(screen.getByLabelText("フィールド 1 の名前")).toHaveValue("token");
     expect(screen.queryByLabelText("フィールド 2 の名前")).toBeNull();
+  });
+
+  it("編集では、既定の並びのまま空欄で保存したアイテムも、種類を変えてフィールドを消さない", () => {
+    const login = { ...emptyPayload(), kind: "login", sections: sectionsForKind("login") };
+    renderEditor(vi.fn(), "edit", login);
+    fireEvent.change(screen.getByLabelText("種類"), { target: { value: "secret_bundle" } });
+    expect(screen.getByLabelText("種類")).toHaveValue("secret_bundle");
+    expect(screen.getByLabelText("フィールド 3 の名前")).toHaveValue("url");
   });
 });
