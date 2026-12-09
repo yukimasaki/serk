@@ -21,4 +21,6 @@ mod service_platform;
 pub mod svcctl;
 pub mod svcdir;
 pub mod sys;
+#[cfg(feature = "webview-ui")]
+pub mod webview;
 mod window_api;
