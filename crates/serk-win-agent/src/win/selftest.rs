@@ -28,6 +28,8 @@
 //! - `selftest unlock`：署名で解錠し、ロックせずに終わる（ログオフでロックされるかの確かめ）
 //! - `selftest status`：`status` の応答のうち、ロックの状態を出す
 //! - `selftest delete-keys`：承認の鍵（`serk-approval-v1`）と、承認ヘルパーの `--self-check` の鍵を消す（後片付け）
+//! - `selftest webview`：WebView2 の仮の画面を出す（cargo の feature `webview-ui` のときだけ。#67 の PR 1）。
+//!   承認も Windows Hello も出さない。窓を閉じると、返した要求・断った要求などの数を出す
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -202,7 +204,11 @@ pub fn main(args: &[String]) -> ExitCode {
         ["unlock"] => unlock_only(),
         ["status"] => status_only(),
         ["delete-keys"] => delete_keys(),
-        _ => Err("使い方: serk-win-agent.exe selftest [unlock | status | delete-keys]".into()),
+        #[cfg(feature = "webview-ui")]
+        ["webview"] => webview_preview(),
+        _ => Err(
+            "使い方: serk-win-agent.exe selftest [unlock | status | delete-keys | webview]".into(),
+        ),
     };
     match r {
         Ok(0) => {
@@ -412,4 +418,56 @@ fn steps(c: &mut Client) -> Result<(), String> {
     let v = c.call(&json!({"v": 2, "cmd": "lock"}))?;
     check(c, "7b ロックできる", v["result"]["locked"] == true, &v);
     Ok(())
+}
+
+/// WebView2 の仮の画面を出し、窓が閉じたら数を出す（#67 の PR 1）。
+#[cfg(feature = "webview-ui")]
+fn webview_preview() -> Result<usize, String> {
+    println!("WebView2 の仮の画面を出します。画面の指示どおりに確かめてから、窓を閉じてください");
+    let r = super::webview::preview()?;
+    println!("[OK] WebView2 の実行環境: {}", r.runtime_version);
+    println!("  返した要求: {}", r.served);
+    println!("  断った要求: {}", r.denied);
+    println!("  取り消したナビゲーション: {}", r.navigations_canceled);
+    println!("  開かせなかった新しい窓: {}", r.new_windows_blocked);
+    println!("  取り消したダウンロード: {}", r.downloads_canceled);
+    println!("  断った権限の要求: {}", r.permissions_denied);
+    match &r.failure_report_folder {
+        Some(f) => println!("  クラッシュダンプのフォルダ: {f}"),
+        None => println!("  クラッシュダンプのフォルダ: 取れません（実行環境が古い）"),
+    }
+    // 画面を出せなかった・落ちた・応答を設定できなかったことは、失敗として数える
+    let mut failed = 0;
+    match r.entry_loaded {
+        Some(true) => println!("[OK] 仮の画面を読み込めた"),
+        Some(false) => {
+            failed += 1;
+            println!("[NG] 仮の画面を読み込めませんでした");
+        }
+        None => {
+            failed += 1;
+            println!("[NG] 仮の画面の読み込みが終わる前に窓が閉じました");
+        }
+    }
+    if r.process_failures == 0 {
+        println!("[OK] 実行環境のプロセスの異常は無かった");
+    } else {
+        failed += 1;
+        println!("[NG] 実行環境のプロセスの異常: {} 回", r.process_failures);
+    }
+    if r.response_failures == 0 {
+        println!("[OK] すべての要求に応答を設定できた");
+    } else {
+        failed += 1;
+        println!(
+            "[NG] 応答を設定できなかった要求: {} 件",
+            r.response_failures
+        );
+    }
+    // 仮の画面には、同じオリジンの埋め込んでいないパスの画像があるので、403 を返したはず
+    if r.denied == 0 {
+        failed += 1;
+        println!("[NG] 埋め込んでいないパスへの要求を 1 件も断っていません");
+    }
+    Ok(failed)
 }
