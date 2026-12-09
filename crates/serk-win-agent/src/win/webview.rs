@@ -27,11 +27,13 @@ use std::sync::mpsc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
-    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, ICoreWebView2,
-    ICoreWebView2_4, ICoreWebView2Controller, ICoreWebView2Deferral, ICoreWebView2Environment,
-    ICoreWebView2Environment10, ICoreWebView2Environment11, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2Settings, ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5,
-    ICoreWebView2Settings6, ICoreWebView2Settings8,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, COREWEBVIEW2_WEB_ERROR_STATUS,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, ICoreWebView2, ICoreWebView2_4, ICoreWebView2Controller,
+    ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2Environment10,
+    ICoreWebView2Environment11, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings,
+    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+    ICoreWebView2Settings8,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -76,12 +78,12 @@ struct Loader {
     browser_version: GetVersionFn,
 }
 
-fn wv_err(context: &str, e: &windows_wv::core::Error) -> String {
+pub(super) fn wv_err(context: &str, e: &windows_wv::core::Error) -> String {
     format!("{context}（0x{:08X}）: {}", e.code().0 as u32, e.message())
 }
 
 /// `map_err` に渡す、文脈つきのエラーの文字列への変換。
-fn e(context: &'static str) -> impl Fn(windows_wv::core::Error) -> String {
+pub(super) fn e(context: &'static str) -> impl Fn(windows_wv::core::Error) -> String {
     move |err| wv_err(context, &err)
 }
 
@@ -224,10 +226,10 @@ const PREVIEW_CLASS: PCWSTR = w!("serk-webview-preview");
 
 thread_local! {
     /// 窓の大きさに合わせるコントローラー（窓のスレッドだけが触る）。
-    static CONTROLLER: std::cell::RefCell<Option<ICoreWebView2Controller>> =
+    pub(super) static CONTROLLER: std::cell::RefCell<Option<ICoreWebView2Controller>> =
         const { std::cell::RefCell::new(None) };
     /// 応答を設定できなかった要求の保留（完了させずに持ち、コントローラーを閉じるまで既定の取得に進ませない）。
-    static DEFERRED: std::cell::RefCell<Vec<ICoreWebView2Deferral>> =
+    pub(super) static DEFERRED: std::cell::RefCell<Vec<ICoreWebView2Deferral>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// 見本のやりとりの失敗の数（窓のスレッドだけが触る）。
     static SAMPLE_FAILURES: Cell<u32> = const { Cell::new(0) };
@@ -265,10 +267,10 @@ fn sample_failed(what: &str) {
 /// このスレッドの STA。落とすときに `CoUninitialize` を呼ぶ。
 ///
 /// 関数の最初に作り、最後に落ちるようにする（COM の参照をすべて落としてから解除する）。
-struct Apartment;
+pub(super) struct Apartment;
 
 impl Apartment {
-    fn enter() -> Result<Self, String> {
+    pub(super) fn enter() -> Result<Self, String> {
         // SAFETY: このスレッドを STA にする（WebView2 は STA の UI スレッドで使う）。このスレッドは
         // この関数のために立てたもので、ほかの COM の使い手はいない
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
@@ -312,7 +314,7 @@ fn run_preview(runtime_version: String, ui: PreviewUi) -> Result<PreviewReport, 
 }
 
 /// コントローラーを閉じて、参照を落とす（窓を壊す前に呼ぶ）。
-fn close_controller() {
+pub(super) fn close_controller() {
     let controller = CONTROLLER.with(|c| c.borrow_mut().take());
     if let Some(controller) = controller {
         // SAFETY: このスレッドで作ったコントローラーを閉じる
@@ -418,7 +420,7 @@ unsafe extern "system" fn window_proc(
 }
 
 /// コントローラーの大きさを、窓の中の大きさに合わせる。
-fn fit_controller(hwnd: HWND) {
+pub(super) fn fit_controller(hwnd: HWND) {
     let mut rect = RECT::default();
     // SAFETY: hwnd はこのスレッドの窓。rect は呼び出しのあいだ生きている
     if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
@@ -452,7 +454,7 @@ fn pump() {
 
 /// 数えたもの（ハンドラーは窓のスレッドで呼ばれるので、`Rc<Cell<_>>` で分け合う）。
 #[derive(Default)]
-struct Counters {
+pub(super) struct Counters {
     runtime_version: String,
     failure_report_folder: Option<String>,
     served: Rc<Cell<u32>>,
@@ -505,7 +507,12 @@ fn attach_webview(hwnd: HWND, runtime_version: String, ui: PreviewUi) -> Result<
         failure_report_folder: failure_report_folder(&environment),
         ..Default::default()
     };
-    add_handlers(&webview, &environment, &counters, hwnd, ui.assets())?;
+    let raw = hwnd.0 as isize;
+    let hooks = Hooks {
+        on_fatal: Rc::new(move |_| close_later(raw)),
+        verbose: true,
+    };
+    add_handlers(&webview, &environment, &counters, &hooks, ui.assets())?;
     if ui == PreviewUi::Approval {
         add_sample_messages(&webview, &counters, hwnd)?;
         WEBVIEW.with(|w| *w.borrow_mut() = Some(webview.clone()));
@@ -519,14 +526,14 @@ fn attach_webview(hwnd: HWND, runtime_version: String, ui: PreviewUi) -> Result<
 }
 
 /// クラッシュダンプが書かれるフォルダ。ICoreWebView2Environment11 が無ければ `None`。
-fn failure_report_folder(environment: &ICoreWebView2Environment) -> Option<String> {
+pub(super) fn failure_report_folder(environment: &ICoreWebView2Environment) -> Option<String> {
     let environment11: ICoreWebView2Environment11 = environment.cast().ok()?;
     // SAFETY: このスレッドで作った環境。文字列は CoTaskMemAlloc で返る
     let path = uri_of(|p| unsafe { environment11.FailureReportFolderPath(p) });
     (!path.is_empty()).then_some(path)
 }
 
-fn create_environment() -> Result<ICoreWebView2Environment, String> {
+pub(super) fn create_environment() -> Result<ICoreWebView2Environment, String> {
     let loader = loader()?;
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let folder = user_data_folder(&local)
@@ -572,7 +579,7 @@ fn create_environment() -> Result<ICoreWebView2Environment, String> {
         .ok_or_else(|| "WebView2 の環境が返りませんでした".to_string())
 }
 
-fn create_controller(
+pub(super) fn create_controller(
     environment: &ICoreWebView2Environment,
     hwnd: HWND,
 ) -> Result<ICoreWebView2Controller, String> {
@@ -605,7 +612,7 @@ fn create_controller(
 }
 
 /// 設定（設計書の 5-3）。どれか 1 つでも入れられなければ `Err`（古い実行環境では画面を出さない）。
-fn apply_settings(webview: &ICoreWebView2) -> Result<(), String> {
+pub(super) fn apply_settings(webview: &ICoreWebView2) -> Result<(), String> {
     // SAFETY: このスレッドで作った WebView の設定を書き換える
     unsafe {
         let settings: ICoreWebView2Settings =
@@ -686,7 +693,7 @@ fn response(
 }
 
 /// `get_Uri` などの、CoTaskMemAlloc で返る文字列を受け取る。
-fn uri_of(f: impl FnOnce(*mut WvPwstr) -> windows_wv::core::Result<()>) -> String {
+pub(super) fn uri_of(f: impl FnOnce(*mut WvPwstr) -> windows_wv::core::Result<()>) -> String {
     let mut p = WvPwstr::null();
     match f(&mut p) {
         Ok(()) => take_pwstr(p),
@@ -826,14 +833,26 @@ fn close_later(raw: isize) {
     };
 }
 
+/// ハンドラーから呼び出し側へ知らせること。
+pub(super) struct Hooks {
+    /// 画面を続けられないこと（応答を設定できない要求、最初のページを読めない、ブラウザや描画のプロセスが
+    /// 落ちた）が起きた。WebView2 のコールバックの中で呼ばれるので、窓やコントローラーを壊さずに、
+    /// 窓に知らせを送るだけにする（設計書の 10）。
+    pub on_fatal: Rc<dyn Fn(&str)>,
+    /// 断った要求などを標準出力に出すか（`selftest webview` だけ）。承認ヘルパーは標準出力をブリッジとの
+    /// やりとりに使うので、確認の窓では出さない。
+    pub verbose: bool,
+}
+
 /// ハンドラーを付ける（設計書の 5-3）。
-fn add_handlers(
+pub(super) fn add_handlers(
     webview: &ICoreWebView2,
     environment: &ICoreWebView2Environment,
     counters: &Counters,
-    hwnd: HWND,
+    hooks: &Hooks,
     assets: &'static [Asset],
 ) -> Result<(), String> {
+    let verbose = hooks.verbose;
     let mut token = 0i64;
 
     // すべての要求を受け、埋め込んだファイルだけを返す。ほかは 403（ネットワークに出さない）
@@ -842,14 +861,16 @@ fn add_handlers(
         let served = Rc::clone(&counters.served);
         let denied = Rc::clone(&counters.denied);
         let failures = Rc::clone(&counters.response_failures);
-        let raw = hwnd.0 as isize;
+        let on_fatal = Rc::clone(&hooks.on_fatal);
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
             match answer_request(assets, &environment, &args) {
                 // 数えるのは、応答を設定できたあとだけ
                 Ok(Some(uri)) => {
                     bump(&denied);
-                    println!("  断った要求: {uri}");
+                    if verbose {
+                        println!("  断った要求: {uri}");
+                    }
                 }
                 Ok(None) => bump(&served),
                 Err(_) => {
@@ -860,10 +881,10 @@ fn add_handlers(
                         .and_then(|r| unsafe { args.SetResponse(&r) });
                     bump(&failures);
                     if fallback.is_err() {
-                        // それも設定できなければ、要求を保留したまま（完了させずに）持ち、窓を閉じる知らせを
-                        // 送る。コントローラーを閉じるまで、この要求は取得に進まない。コールバックの中では
-                        // コントローラーも窓も壊さない（設計書の 10）
-                        close_later(raw);
+                        // それも設定できなければ、要求を保留したまま（完了させずに）持ち、呼び出し側に
+                        // 知らせる（窓を閉じる・TaskDialog に戻す）。コントローラーを閉じるまで、この要求は
+                        // 取得に進まない。コールバックの中ではコントローラーも窓も壊さない（設計書の 10）
+                        on_fatal("要求に応答を設定できません");
                         // SAFETY: 同上
                         match unsafe { args.GetDeferral() } {
                             Ok(deferral) => DEFERRED.with(|d| d.borrow_mut().push(deferral)),
@@ -902,7 +923,9 @@ fn add_handlers(
                 return Ok(());
             }
             bump(&canceled);
-            println!("  取り消したナビゲーション: {uri}");
+            if verbose {
+                println!("  取り消したナビゲーション: {uri}");
+            }
             // SAFETY: 同上
             unsafe { args.SetCancel(true) }
         }));
@@ -927,6 +950,7 @@ fn add_handlers(
     // 最初のページ（ENTRY_URL）を読み込めたか
     {
         let loaded = Rc::clone(&counters.entry_loaded);
+        let on_fatal = Rc::clone(&hooks.on_fatal);
         let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
             let mut ok = windows_wv::core::BOOL::default();
@@ -939,10 +963,13 @@ fn add_handlers(
                     let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                     // SAFETY: 同上
                     let _ = unsafe { args.WebErrorStatus(&mut status) };
-                    println!(
-                        "  最初のページを読み込めません: WebErrorStatus {}",
-                        status.0
-                    );
+                    if verbose {
+                        println!(
+                            "  最初のページを読み込めません: WebErrorStatus {}",
+                            status.0
+                        );
+                    }
+                    on_fatal("最初のページを読み込めません");
                 }
             }
             Ok(())
@@ -998,17 +1025,26 @@ fn add_handlers(
     // 実行環境のプロセスの異常。ブラウザのプロセスが終わったら、窓を閉じる（PR 3 では TaskDialog に戻す）
     {
         let failures = Rc::clone(&counters.process_failures);
-        let raw = hwnd.0 as isize;
+        let on_fatal = Rc::clone(&hooks.on_fatal);
         let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
             bump(&failures);
             let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
             // SAFETY: 窓のスレッドで呼ばれるイベントの引数
             unsafe { args.ProcessFailedKind(&mut kind)? };
-            println!("  実行環境のプロセスの異常: 種類 {}", kind.0);
-            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
-                // コールバックの中では窓を壊さず、閉じる知らせを送るだけにする（設計書の 10）
-                close_later(raw);
+            if verbose {
+                println!("  実行環境のプロセスの異常: 種類 {}", kind.0);
+            }
+            // ブラウザのプロセスか、メインフレームの描画のプロセスが落ちた・応答しない。コールバックの中では
+            // 窓を壊さず、呼び出し側に知らせるだけにする（設計書の 10）
+            if [
+                COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+            ]
+            .contains(&kind)
+            {
+                on_fatal("WebView2 のプロセスが落ちました");
             }
             Ok(())
         }));
