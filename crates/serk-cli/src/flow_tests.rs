@@ -343,7 +343,10 @@ fn agent_keys_that_cannot_be_forgotten_are_reported() {
     assert_eq!(fake.log(), vec![format!("forget_keys {}:", account.tag)]);
     // 識別子でないものは断る（ほかのアカウントの鍵までまとめて消させない）
     for bad in ["", "zz", "a:b"] {
-        assert!(session::agent_forget(&ctx, bad).is_err(), "{bad}");
+        assert!(
+            session::agent_forget(&ctx, Some(bad), false).is_err(),
+            "{bad}"
+        );
     }
 }
 
@@ -1733,4 +1736,390 @@ fn upcoming_vault_names_are_truncated_on_char_boundaries() {
     assert_eq!(t.chars().count(), 64);
     assert!(t.len() <= 1024);
     assert_eq!(session::truncate_name("dev").as_str(), "dev");
+}
+
+/// #45 の移行のテストの準備：Vault を 2 つ作り、user モードに鍵を預けた（`user_mode_keys: true`）アカウントで、
+/// サービスが登録された端末にする。
+fn migrate_fixture() -> (Fixture, crate::testing::FakeAgent) {
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    f.create_vault("prod");
+    let fake = f.use_fake_agent();
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    (f, fake)
+}
+
+fn agent_json(f: &Fixture) -> serde_json::Value {
+    serde_json::to_value(f.home.account().unwrap().agent).unwrap()
+}
+
+fn count(log: &[String], line: &str) -> usize {
+    log.iter().filter(|l| l.starts_with(line)).count()
+}
+
+fn first(log: &[String], line: &str) -> usize {
+    log.iter()
+        .position(|l| l.starts_with(line))
+        .unwrap_or_else(|| panic!("{line} がありません: {log:?}"))
+}
+
+/// #45：`serk agent migrate` は、サービスにポリシーと鍵を送り、サービスが持っていることを確かめてから、
+/// user モードのエージェントの鍵を消し、`user_mode_keys` を `false` にする。Secret Key は user モードの
+/// エージェントの端末鍵で戻し（今までの `decrypt`）、鍵はサービスにだけ預ける。
+#[test]
+fn migrate_moves_keys_and_policy_to_the_service_then_forgets_user_mode() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let (f, fake) = migrate_fixture();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    let path = f.dir.path().join("policy.json");
+    std::fs::write(&path, br#"{"vaults":{}}"#).unwrap();
+
+    session::agent_migrate_from(&ctx, session::PolicySource::Given(path)).unwrap();
+
+    let log = fake.mode_log();
+    assert_eq!(log[0], "svc ping", "{log:?}");
+    // サービスに送る前に、user モードで Secret Key を戻す
+    assert!(
+        first(&log, "user decrypt") < first(&log, "svc set_policy"),
+        "{log:?}"
+    );
+    // 解錠した user モードのエージェントは、Secret Key を戻したらすぐロックに戻す
+    assert!(
+        first(&log, "user unlock") < first(&log, "user decrypt"),
+        "{log:?}"
+    );
+    assert!(
+        first(&log, "user lock") < first(&log, "svc set_policy"),
+        "{log:?}"
+    );
+    assert!(
+        first(&log, "svc set_policy") < first(&log, "svc unlock"),
+        "{log:?}"
+    );
+    assert!(
+        first(&log, "svc unlock") < first(&log, "svc store_key"),
+        "{log:?}"
+    );
+    // 端末鍵と Vault 2 つ
+    assert_eq!(count(&log, "svc store_key"), 3, "{log:?}");
+    assert_eq!(count(&log, "user store_key"), 0, "{log:?}");
+    // 確かめてから消す
+    assert!(
+        first(&log, "svc decrypt") < first(&log, "user forget_keys"),
+        "{log:?}"
+    );
+    assert!(
+        first(&log, "svc status") < first(&log, "user forget_keys"),
+        "{log:?}"
+    );
+    assert!(
+        first(&log, "user lock") < first(&log, "user forget_keys"),
+        "{log:?}"
+    );
+    let account = f.home.account().unwrap();
+    let cfg = account.agent.unwrap();
+    assert!(!cfg.user_mode_keys);
+    assert_eq!(cfg.stored.len(), 2);
+    // 消す前に、サービスで封印した控えを account.json に書いている
+    let at_forget = std::fs::read_to_string(fake.dir.join("account-at-forget.json")).unwrap();
+    assert!(at_forget.contains("sealed_vault_names"), "{at_forget}");
+
+    // もう一度実行しても、何も送らない
+    fake.clear_log();
+    let _ = std::fs::remove_file(fake.dir.join("modelog"));
+    session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap();
+    assert!(fake.mode_log().is_empty());
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #45：サービスが登録されていない・この利用者が登録されていないときは、user モードに切り替えずに止め、
+/// 鍵もポリシーも送らない。
+#[test]
+fn migrate_stops_without_sending_unless_the_service_takes_this_user() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let (f, fake) = migrate_fixture();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    let before = agent_json(&f);
+
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+    let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
+    assert!(format!("{e:#}").contains("登録されていない"), "{e:#}");
+    assert!(fake.mode_log().is_empty());
+
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    fake.flag("not-enrolled", true);
+    let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
+    assert!(format!("{e:#}").contains("enroll"), "{e:#}");
+    assert_eq!(fake.mode_log(), vec!["svc ping"]);
+    assert_eq!(agent_json(&f), before);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #45：ポリシーが承認されない・鍵を預けられない・預けた鍵を確かめられないときは、user モードの鍵を消さず、
+/// `account.json` も変えない。サービスが途中で `not_enrolled` を返しても、user モードに鍵を送らない。
+#[test]
+fn migrate_keeps_user_mode_when_the_service_side_fails() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let (f, fake) = migrate_fixture();
+    let path = f.dir.path().join("policy.json");
+    std::fs::write(&path, br#"{"vaults":{}}"#).unwrap();
+    let before = agent_json(&f);
+    let reset = || {
+        let _ = std::fs::remove_file(fake.dir.join("modelog"));
+    };
+
+    // ポリシーが承認されない：鍵を送らない
+    fake.fail("svc", "set_policy", Some("denied"));
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    let e =
+        session::agent_migrate_from(&ctx, session::PolicySource::Given(path.clone())).unwrap_err();
+    assert!(format!("{e:#}").contains("--no-policy"), "{e:#}");
+    let log = fake.mode_log();
+    assert_eq!(
+        count(&log, "svc unlock") + count(&log, "svc store_key"),
+        0,
+        "{log:?}"
+    );
+    assert_eq!(count(&log, "user forget_keys"), 0, "{log:?}");
+    fake.fail("svc", "set_policy", None);
+
+    // 鍵を預けられない（途中で登録が外れた）：user モードに切り替えて送らない
+    for code in ["denied", "not_enrolled"] {
+        reset();
+        fake.fail("svc", "store_key", Some(code));
+        let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+        let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
+        assert!(format!("{e:#}").contains("消していません"), "{e:#}");
+        let log = fake.mode_log();
+        assert_eq!(count(&log, "user store_key"), 0, "{code}: {log:?}");
+        assert_eq!(count(&log, "user forget_keys"), 0, "{code}: {log:?}");
+        assert_eq!(agent_json(&f), before, "{code}");
+    }
+    fake.fail("svc", "store_key", None);
+
+    // 預けたあと、サービスで Secret Key を戻せない：消さない
+    reset();
+    fake.fail("svc", "decrypt", Some("not_found"));
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
+    assert!(format!("{e:#}").contains("確かめられませんでした"), "{e:#}");
+    let log = fake.mode_log();
+    assert_eq!(count(&log, "svc store_key"), 3, "{log:?}");
+    assert_eq!(count(&log, "user forget_keys"), 0, "{log:?}");
+    assert_eq!(agent_json(&f), before);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #45：user モードのエージェントが動いていなければ Secret Key を聞き、鍵はサービスに移す。user モードの
+/// 鍵を消せなかったら `user_mode_keys` を `true` のまま残して案内し、`serk agent forget --user-mode` で
+/// 消せたら `false` にする。
+#[test]
+fn migrate_asks_the_secret_key_and_leaves_forget_user_mode_for_later() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let (f, fake) = migrate_fixture();
+    fake.flag("down-user", true);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, &f.sk_text()]));
+    let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("serk agent forget --user-mode"),
+        "{e:#}"
+    );
+    let log = fake.mode_log();
+    assert_eq!(count(&log, "svc store_key"), 3, "{log:?}");
+    let cfg = f.home.account().unwrap().agent.unwrap();
+    assert!(cfg.user_mode_keys);
+    assert_eq!(cfg.stored.len(), 2);
+
+    // user モードのエージェントが動いたら、--user-mode で消す（サービスには送らない）
+    fake.flag("down-user", false);
+    let _ = std::fs::remove_file(fake.dir.join("modelog"));
+    let ctx = f.ctx(Scripted::new(&[]));
+    session::agent_forget(&ctx, None, true).unwrap();
+    let tag = f.home.account().unwrap().tag;
+    assert_eq!(fake.mode_log(), vec!["user forget_keys"]);
+    assert_eq!(fake.log().last().unwrap(), &format!("forget_keys {tag}:"));
+    assert!(!f.home.account().unwrap().agent.unwrap().user_mode_keys);
+
+    // --user-mode を付けなければ、サービスに送る
+    let _ = std::fs::remove_file(fake.dir.join("modelog"));
+    session::agent_forget(&ctx, Some(&tag), false).unwrap();
+    assert_eq!(fake.mode_log(), vec!["svc forget_keys"]);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #45：user モードのポリシーは、ファイルがあり、サービスにまだポリシーが無い（`policy_present: false`）ときだけ移す。
+#[test]
+fn migrate_moves_the_user_mode_policy_only_to_a_service_without_one() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let (f, fake) = migrate_fixture();
+    let path = f.dir.path().join("user-policy.json");
+    let migrate = |answers: &[&str]| {
+        let _ = std::fs::remove_file(fake.dir.join("modelog"));
+        let mut account = f.home.account().unwrap();
+        let cfg = account.agent.as_mut().unwrap();
+        cfg.user_mode_keys = true;
+        cfg.sealed_by_service = false;
+        f.home.save_account(&account).unwrap();
+        let ctx = f.ctx(Scripted::new(answers));
+        session::agent_migrate_from(&ctx, session::PolicySource::UserAgent(path.clone())).unwrap();
+        count(&fake.mode_log(), "svc set_policy")
+    };
+    // ファイルが無い
+    assert_eq!(migrate(&[PASSWORD]), 0);
+    // サービスにポリシーがある（enroll --policy で置いたものは版 0 のまま）・あるかを確かめられない（古いサービス）
+    std::fs::write(&path, br#"{"vaults":{}}"#).unwrap();
+    for present in ["true", "null"] {
+        std::fs::write(fake.dir.join("policy-present"), present).unwrap();
+        assert_eq!(migrate(&[PASSWORD]), 0, "{present}");
+    }
+    // サービスにポリシーが無い：移す（本文はファイルのまま）
+    fake.flag("policy-present", false);
+    assert_eq!(migrate(&[PASSWORD]), 1);
+    let req = std::fs::read_to_string(fake.dir.join("set-policy-req")).unwrap();
+    assert!(req.contains(r#""policy":"{\"vaults\":{}}""#), "{req}");
+    // そのときの版 + 1 を付けて送る（あいだに入ったポリシーを上書きしない）
+    assert!(req.contains(r#""policy_version":1"#), "{req}");
+    // 形の違うファイルは、何も送らずに止める
+    std::fs::write(&path, br#"{"valuts":{}}"#).unwrap();
+    let _ = std::fs::remove_file(fake.dir.join("modelog"));
+    let mut account = f.home.account().unwrap();
+    let cfg = account.agent.as_mut().unwrap();
+    cfg.user_mode_keys = true;
+    cfg.sealed_by_service = false;
+    f.home.save_account(&account).unwrap();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    assert!(
+        session::agent_migrate_from(&ctx, session::PolicySource::UserAgent(path.clone())).is_err()
+    );
+    assert_eq!(fake.mode_log(), vec!["svc ping"]);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #45：鍵を預け終えて user モードの削除だけが失敗したあとのやり直しでは、サービスの控えを戻せることを
+/// 確かめて削除から続け、鍵を預け直さない（サービスの端末鍵を作り直さない）。控えを戻せなければ預け直す。
+#[test]
+fn migrate_retry_resumes_from_forgetting_without_redepositing() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let (f, fake) = migrate_fixture();
+    fake.flag("down-user", true);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, &f.sk_text()]));
+    assert!(session::agent_migrate_from(&ctx, session::PolicySource::None).is_err());
+    let cfg = f.home.account().unwrap().agent.unwrap();
+    assert!(cfg.sealed_by_service && cfg.user_mode_keys);
+
+    // 控えを戻せないと、預け直す
+    fake.flag("down-user", false);
+    let _ = std::fs::remove_file(fake.dir.join("modelog"));
+    fake.fail("svc", "decrypt", Some("crypto_failed"));
+    fake.fail("user", "forget_keys", Some("denied"));
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    assert!(session::agent_migrate_from(&ctx, session::PolicySource::None).is_err());
+    let log = fake.mode_log();
+    assert_eq!(count(&log, "svc store_key"), 3, "{log:?}");
+    assert_eq!(count(&log, "user forget_keys"), 0, "{log:?}");
+    assert!(f.home.account().unwrap().agent.unwrap().user_mode_keys);
+    fake.fail("svc", "decrypt", None);
+    fake.fail("user", "forget_keys", None);
+
+    // サービスの鍵が足りなければ（サービスが一部の鍵を復元できなかった）、消さずに預け直す
+    let _ = std::fs::remove_file(fake.dir.join("modelog"));
+    std::fs::write(fake.dir.join("stored-svc"), "one\n").unwrap();
+    fake.fail("user", "forget_keys", Some("denied"));
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    assert!(session::agent_migrate_from(&ctx, session::PolicySource::None).is_err());
+    let log = fake.mode_log();
+    assert_eq!(count(&log, "svc store_key"), 3, "{log:?}");
+    fake.fail("user", "forget_keys", None);
+
+    // 控えを戻せれば、パスワードを聞かず、鍵を預けずに削除から続ける。ポリシーは送る
+    let _ = std::fs::remove_file(fake.dir.join("modelog"));
+    let ctx = f.ctx(Scripted::new(&[]));
+    let path = f.dir.path().join("policy.json");
+    std::fs::write(&path, br#"{"vaults":{}}"#).unwrap();
+    session::agent_migrate_from(&ctx, session::PolicySource::Given(path)).unwrap();
+    let log = fake.mode_log();
+    assert_eq!(count(&log, "svc store_key"), 0, "{log:?}");
+    assert_eq!(count(&log, "svc set_policy"), 1, "{log:?}");
+    assert_eq!(count(&log, "svc decrypt"), 1, "{log:?}");
+    assert_eq!(count(&log, "user forget_keys"), 1, "{log:?}");
+    assert!(!f.home.account().unwrap().agent.unwrap().user_mode_keys);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #45：移行のあいだにほかのプロセスがログアウトしていたら、移行の結果を account.json に書き戻さない
+/// （ログアウトの印を消さない）。user モードの鍵も消さない。
+#[test]
+fn migrate_does_not_undo_a_logout_made_meanwhile() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let (f, fake) = migrate_fixture();
+    // サービスへの store_key で、ほかのプロセスがログアウトした account.json に差し替える
+    let mut account = f.home.account().unwrap();
+    account.logged_out = true;
+    let logged_out = fake.dir.join("logged-out.json");
+    std::fs::write(&logged_out, serde_json::to_string(&account).unwrap()).unwrap();
+    let hook = format!(
+        "  [ \"$mode $cmd\" = 'svc store_key' ] && cp '{}' '{}'\n  case \"$cmd\" in\n",
+        logged_out.display(),
+        f.home.dir().join("account.json").display()
+    );
+    let script =
+        std::fs::read_to_string(&fake.script)
+            .unwrap()
+            .replacen("  case \"$cmd\" in\n", &hook, 1);
+    std::fs::write(&fake.script, script).unwrap();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
+    assert!(format!("{e:#}").contains("ログアウト"), "{e:#}");
+    assert!(f.home.account().unwrap().logged_out);
+    assert_eq!(count(&fake.mode_log(), "user forget_keys"), 0);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #45：移行のあいだに別のアカウントでログインし直されていたら、そのアカウントの設定も user モードの鍵も変えない。
+#[test]
+fn migrate_does_not_touch_another_account_logged_in_meanwhile() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let (f, fake) = migrate_fixture();
+    // サービスへの store_key で、ほかのプロセスがログアウトした account.json に差し替える
+    let mut account = f.home.account().unwrap();
+    account.tag = "ffff0000".into();
+    let logged_out = fake.dir.join("logged-out.json");
+    std::fs::write(&logged_out, serde_json::to_string(&account).unwrap()).unwrap();
+    let hook = format!(
+        "  [ \"$mode $cmd\" = 'svc store_key' ] && cp '{}' '{}'\n  case \"$cmd\" in\n",
+        logged_out.display(),
+        f.home.dir().join("account.json").display()
+    );
+    let script =
+        std::fs::read_to_string(&fake.script)
+            .unwrap()
+            .replacen("  case \"$cmd\" in\n", &hook, 1);
+    std::fs::write(&fake.script, script).unwrap();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
+    assert!(format!("{e:#}").contains("別のアカウント"), "{e:#}");
+    assert_eq!(f.home.account().unwrap().tag, "ffff0000");
+    assert!(f.home.account().unwrap().agent.unwrap().user_mode_keys);
+    assert_eq!(count(&fake.mode_log(), "user forget_keys"), 0);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
