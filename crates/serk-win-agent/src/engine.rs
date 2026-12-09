@@ -252,6 +252,13 @@ pub struct PendingPrompt {
     pub text: PromptText,
 }
 
+impl PendingPrompt {
+    /// ダイアログを出したときの解錠の世代。
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 /// [`AgentCore::evaluate`] の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {

@@ -9,11 +9,14 @@
 //! - [`sealed`]：アンロック鍵と、それで封印した鍵のファイル
 //! - [`service`]：1 行のリクエストを処理する層（OS ごとの処理は [`service::Platform`] の向こう）
 //! - [`pipe`]：Named Pipe の名前と DACL（SDDL）
+//! - [`approval`]：サービスモードの承認の要求・保留・署名の検証（ADR 0011）
+//! - [`users`]：サービスモードで、Windows の利用者（SID）ごとに状態を分ける表
 //!
 //! Windows だけの層は `win`（Named Pipe・Windows Hello・DPAPI）。
 //! 実行ファイルは `serk-win-agent.exe`（常駐エージェント）と `serk-wsl-bridge.exe`
 //! （WSL2 interop から起動し、stdin / stdout を Named Pipe に中継する）。
 
+pub mod approval;
 pub mod engine;
 pub mod framing;
 pub mod pipe;
@@ -21,6 +24,7 @@ pub mod policy;
 pub mod protocol;
 pub mod sealed;
 pub mod service;
+pub mod users;
 
 // Win32 / WinRT の呼び出しには unsafe が要る。unsafe はこのモジュールの中だけに閉じる。
 #[cfg(windows)]

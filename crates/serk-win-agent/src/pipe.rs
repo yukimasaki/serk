@@ -58,6 +58,27 @@ pub fn pipe_sddl(sid: &str) -> Option<String> {
     is_valid_sid_string(sid).then(|| format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)"))
 }
 
+/// サービスモード（ADR 0011）のサービスの名前。
+pub const SERVICE_NAME: &str = "serk-agent";
+/// サービスを動かす仮想アカウント。
+pub const SERVICE_ACCOUNT: &str = r"NT SERVICE\serk-agent";
+/// サービスモードのパイプの名前（1 つ。接続ごとに相手の SID で状態を分ける）。
+pub const SERVICE_PIPE_NAME: &str = r"\\.\pipe\serk-agent";
+
+/// サービスのパイプに付ける SDDL（ADR 0011 の 1）。`service_sid` は `NT SERVICE\serk-agent` の SID。
+///
+/// - 所有者（`O:`）は書かず、サービスのトークンの既定の所有者（サービスの SID）に任せる。
+///   ブリッジは、所有者がサービスの SID であることを照合する
+/// - `D:P`：保護された DACL（親からの継承を受けない）
+/// - `(A;;GA;;;<サービスの SID>)`・`(A;;GA;;;SY)`：サービスと SYSTEM
+/// - `(A;;0x12019b;;;AU)`：認証済みのユーザーに、`FILE_CREATE_PIPE_INSTANCE` を除いた読み書き
+///   （`FILE_GENERIC_READ | FILE_GENERIC_WRITE` から `FILE_CREATE_PIPE_INSTANCE` を外した値。
+///   Win32-OpenSSH の `ssh-agent` のパイプと同じ）。利用者は同じ名前のインスタンスを作れない
+pub fn service_pipe_sddl(service_sid: &str) -> Option<String> {
+    is_valid_sid_string(service_sid)
+        .then(|| format!("D:P(A;;GA;;;{service_sid})(A;;GA;;;SY)(A;;0x12019b;;;AU)"))
+}
+
 /// 鍵の作成を直列化する名前付き mutex の名前（同じログオンセッションの中で共有する）。
 pub fn key_provision_mutex_name(sid: &str) -> String {
     format!(r"Local\serk-win-agent-key-provision-{sid}")
@@ -109,6 +130,28 @@ mod tests {
         assert!(pipe_sddl("S-1").is_none());
         assert!(pipe_sddl("S-1-5--1").is_none());
         assert!(pipe_sddl("S-1-5-18").is_some());
+    }
+
+    #[test]
+    fn service_pipe_denies_instance_creation_to_users() {
+        const SVC: &str = "S-1-5-80-2735047600-3948717911-204598915-3658855189-2808498730";
+        let sddl = service_pipe_sddl(SVC).unwrap();
+        assert_eq!(
+            sddl,
+            format!("D:P(A;;GA;;;{SVC})(A;;GA;;;SY)(A;;0x12019b;;;AU)")
+        );
+        // 所有者はサービスのトークンに任せる
+        assert!(!sddl.contains("O:"));
+        // AU の権利に FILE_CREATE_PIPE_INSTANCE（0x4）が入っていない
+        assert_eq!(0x0012_019b_u32 & 0x4, 0);
+        for broad in [";;;WD)", ";;;AN)", ";;;BU)"] {
+            assert!(!sddl.contains(broad), "{broad} must not be granted");
+        }
+        assert!(service_pipe_sddl("S-1-5-80)(A;;GA;;;WD").is_none());
+        assert!(is_local_pipe_name(SERVICE_PIPE_NAME));
+        // user モードのパイプ（serk-agent-<SID>）とは別の名前
+        assert!(!pipe_name_for_sid(SVC).eq_ignore_ascii_case(SERVICE_PIPE_NAME));
+        assert_eq!(SERVICE_ACCOUNT, format!(r"NT SERVICE\{SERVICE_NAME}"));
     }
 
     #[test]
