@@ -31,8 +31,8 @@ serk はゼロ知識（E2EE）の設計で、サーバは暗号文と同期の�
 | 確かめられない（Windows を `C:` 以外のドライブに入れた端末） | — | どちらも使えない。CLI がサービスの有無を確かめられず、エージェントの操作が失敗する | — |
 
 - 標準ユーザーの端末（管理者が別のアカウント）では、利用者が承認の鍵を登録できません（#48、未対応）
-- user モードからサービスモードへ移った端末では、`serk agent migrate` を流すまで、user モードのエージェントに預けた鍵が守られないまま残ります。`serk agent migrate` と `serk agent forget --user-mode` は、ログインしている serk のアカウントの鍵だけを扱うので、アカウントごとにログインして流してください。手順は [README](README.md) の「Windows の常駐エージェント（サービスモード）を入れる・消す」の「消す」にあります
-- サービスに既にポリシーがあれば、`serk agent migrate` は既定では user モードのポリシーを移しません（移すときは `--policy`）。移したあとは、`serk agent status` の `policy_version` と移行の出力で適用中のポリシーを確かめ、意図と違えば `serk agent set-policy` で送り直してください
+- user モードからサービスモードへ移った端末では、アカウントごとに user モードの側の鍵の削除が済むまで、user モードのエージェントに預けた鍵が守られないまま残ります。`serk agent migrate` が鍵を移したあとの削除に失敗したときは、`serk agent forget --user-mode` で消し直してください。`serk agent migrate` と `serk agent forget --user-mode` は、ログインしている serk のアカウントの鍵だけを扱うので、アカウントごとにログインして流してください。手順は [README](README.md) の「Windows の常駐エージェント（サービスモード）を入れる・消す」の「消す」にあります
+- サービスに既にポリシーがあれば、`serk agent migrate` は既定では user モードのポリシーを移しません（移すときは `--policy`）。移行の出力と `serk agent status` の `policy_version` で分かるのは、移したかどうかと版番号だけで、ポリシーの中身は分かりません。中身が分からなければ、中身を確かめたポリシーのファイルを `serk agent set-policy` で適用してください
 
 経路ごとの扱いと、実機で確かめたこと・確かめていないことは、[ADR 0004](docs/adr/0004-windows-hello-wsl-ipc-and-approval.md) の「守る範囲と既知の限界」に書いています。
 
