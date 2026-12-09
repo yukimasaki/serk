@@ -99,6 +99,11 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
         }
     }
     api::sync::purge_sync_bookkeeping(&state.pool).await?;
+    // 層の足りない検証子（目標を上げたあとに、層を知らない旧い版のプロセスが登録したもの）に、
+    // 層を重ねる。旧い値を WAL に残していれば切り詰め直す（ADR 0012 の 2-1・8 節）。
+    db::apply_verifier_layers(&state.pool, &state.verifier_layers).await?;
+    // 切り替えのあとに切り詰められなかった WAL も、ここで切り詰め直す。
+    db::checkpoint_or_warn(&state.pool, "定期処理").await;
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)

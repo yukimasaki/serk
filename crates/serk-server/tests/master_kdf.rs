@@ -53,11 +53,16 @@ struct TestApp {
 
 /// 同じ DB で、設定を変えてサーバを起動し直す。
 async fn start(pool: &SqlitePool, target: Option<Argon2Cost>) -> TestApp {
+    start_with_state(pool, target).await.0
+}
+
+async fn start_with_state(pool: &SqlitePool, target: Option<Argon2Cost>) -> (TestApp, AppState) {
     let state = AppState::new(pool.clone(), settings(target)).await.unwrap();
-    TestApp {
-        router: router(state),
+    let app = TestApp {
+        router: router(state.clone()),
         pool: pool.clone(),
-    }
+    };
+    (app, state)
 }
 
 struct Res {
@@ -446,19 +451,22 @@ async fn switch_from_v1_to_v2_and_follow_on_another_device() {
     let res = switch(&app, &token, rewrap_body(&sync, &v1, &v2, 0, &params)).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
     assert_eq!(res.body["master_key_generation"], 1);
-    // Vault ごとに別の変更番号。
-    let mut versions: Vec<i64> = res.body["vaults"]
+    // 応答は世代だけ（暗号文は返さない。新しいラップは差分同期で取る）。
+    assert_eq!(res.body, json!({ "master_key_generation": 1 }));
+
+    // ほかの端末は、差分同期で世代が変わったことと、新しいラップを受け取る。Vault Key は変わらない。
+    let sync = sync_all(&app, &other_device).await;
+    assert_eq!(sync["master_key_generation"], 1);
+    // Vault ごとに別の変更番号（同じ番号だと、差分同期のページで分けられない）。
+    let mut versions: Vec<i64> = sync["vaults"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v["version"].as_i64().unwrap())
         .collect();
+    versions.sort_unstable();
     versions.dedup();
     assert_eq!(versions.len(), 3);
-
-    // ほかの端末は、差分同期で世代が変わったことと、新しいラップを受け取る。Vault Key は変わらない。
-    let sync = sync_all(&app, &other_device).await;
-    assert_eq!(sync["master_key_generation"], 1);
     for (id, vk) in &keys {
         let v = sync["vaults"]
             .as_array()
@@ -745,7 +753,7 @@ async fn secure_delete_is_on() {
         .await
         .unwrap();
     assert_eq!(on, 1);
-    db::checkpoint(&file).await.unwrap();
+    assert!(db::checkpoint(&file, 1).await.unwrap());
     file.close().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -770,4 +778,180 @@ async fn master_kdf_requires_login() {
         .await;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
     assert!(app.pool.acquire().await.is_ok());
+}
+
+/// 同じ DB を使う別のプロセスが目標を上げたら、古いプロセスは登録とログインを 503 で断る。
+/// 存在しないアカウントにも同じ応答を返す。新しいプロセスはそのまま使える。
+#[tokio::test]
+async fn stale_process_refuses_after_another_raises_target() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let old = start(&pool, None).await;
+    let c = Client::new("stale@example.com");
+    assert_eq!(register(&old, &c, None).await.status, StatusCode::CREATED);
+    login(&old, &c).await;
+
+    let new = start(&pool, Some(TARGET)).await;
+    for (email, key) in [
+        (c.email.as_str(), c.auth_key_b64.as_str()),
+        ("nobody@example.com", c.auth_key_b64.as_str()),
+    ] {
+        let res = login_status(&old, email, key).await;
+        assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.raw);
+        assert_eq!(res.body["error"], "server_outdated");
+    }
+    let d = Client::new("late@example.com");
+    let res = register(&old, &d, None).await;
+    assert_eq!(res.body["error"], "server_outdated");
+    // 古いプロセスは、層の足りない検証子を作らなかった。
+    let none: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(&d.email)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+    assert_eq!(none, None);
+
+    login(&new, &c).await;
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    assert_eq!(
+        register(&new, &d, Some(&params)).await.status,
+        StatusCode::CREATED
+    );
+    login(&new, &d).await;
+}
+
+/// 層を知らない旧い版のプロセスが書いた、層の足りない検証子は、定期処理が層を重ねて直す。
+#[tokio::test]
+async fn maintenance_layers_rows_written_without_layers() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let plain = start(&pool, None).await;
+    let c = Client::new("legacy@example.com");
+    assert_eq!(register(&plain, &c, None).await.status, StatusCode::CREATED);
+    let (v0, _, _) = user_row(&pool, &c.email).await;
+
+    let (app, state) = start_with_state(&pool, Some(TARGET)).await;
+    login(&app, &c).await;
+    // 旧い版のプロセスが、層を重ねたあとに 1 層目だけの検証子を書いた状態にする。
+    sqlx::query("UPDATE users SET verifier = ?, verifier_layers = 0 WHERE email = ?")
+        .bind(&v0)
+        .bind(&c.email)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = login_status(&app, &c.email, &c.auth_key_b64).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.raw);
+
+    serk_server::run_maintenance(&state).await.unwrap();
+    assert_eq!(user_row(&pool, &c.email).await.1, 1);
+    login(&app, &c).await;
+}
+
+/// 読み取り中の接続が WAL を使っていると、チェックポイントは切り詰めを終えられない。そのときは
+/// 成功と扱わずに `false` を返し、読み取りが終われば切り詰められる。
+#[tokio::test]
+async fn checkpoint_reports_when_wal_is_not_truncated() {
+    let dir = std::env::temp_dir().join(format!(
+        "serk-checkpoint-{}-{}",
+        std::process::id(),
+        db::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pool = db::connect(&format!("sqlite://{}?mode=rwc", dir.join("c.db").display()))
+        .await
+        .unwrap();
+    let write = |n: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("INSERT INTO server_settings (key, value) VALUES (?, x'00')")
+                .bind(format!("k{n}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    write(1).await;
+    // 読み取りのトランザクションを開いたまま（WAL の今の断面を使ったまま）、さらに書き込む。
+    let mut reader = pool.begin().await.unwrap();
+    let _: i64 = sqlx::query_scalar("SELECT count(*) FROM server_settings")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    write(2).await;
+    assert!(!db::checkpoint(&pool, 1).await.unwrap());
+    reader.rollback().await.unwrap();
+    assert!(db::checkpoint(&pool, 1).await.unwrap());
+    let wal = std::fs::metadata(dir.join("c.db-wal")).map_or(0, |m| m.len());
+    assert_eq!(wal, 0);
+    pool.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// アカウントの Vault は上限まで。上限の数の Vault のラップは、切り替えの本文の上限に収まる。
+#[tokio::test]
+async fn vault_limit_keeps_switch_within_body_limit() {
+    use serk_server::api::vaults::MAX_VAULTS_PER_ACCOUNT;
+
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("many@example.com");
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    assert_eq!(
+        register(&app, &c, Some(&params)).await.status,
+        StatusCode::CREATED
+    );
+    let token = login(&app, &c).await;
+    let master = c.master_v2(&params);
+
+    // 上限の数の Vault を DB に直接入れる（API で 1 万回作ると遅いため）。
+    let user_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(&c.email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?)
+         INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, generation, version,
+                             sync_cursor, data_bytes, created_at, updated_at)
+         SELECT ?, printf('%0128d', i), 'm', 'w', 1, 1, 1, 2, 0, 0 FROM n",
+    )
+    .bind(i64::try_from(MAX_VAULTS_PER_ACCOUNT).unwrap())
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (res, _) = create_vault(&app, &token, &master, "one-more", Some(1)).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "too_many_vaults");
+
+    // 最長の ID と最長のラップを上限の数だけ並べても 413 にならず、中身を見て判断する
+    // （ここでは版が合わないので 409）。
+    let long_key = "v1:xchacha20poly1305:".to_owned() + &"A".repeat(32) + ":" + &"A".repeat(202);
+    assert_eq!(long_key.len(), 256);
+    let vaults: Vec<Value> = (0..MAX_VAULTS_PER_ACCOUNT)
+        .map(|i| {
+            json!({
+                "vault_id": format!("{i:0>128}"),
+                "generation": i64::MAX,
+                "version": i64::MAX,
+                "wrapped_key": long_key,
+            })
+        })
+        .collect();
+    let body = json!({
+        "expected_generation": 1,
+        "master_kdf": master_json(&MasterKdfParams::generate(core(TARGET)).unwrap()),
+        "vaults": vaults,
+    });
+    let res = switch(&app, &token, body).await;
+    assert_ne!(res.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+
+    // ラップが長すぎるものは断る（暗号文としては正しい形でも、上限を超えれば 400）。
+    let mut too_long = json!({
+        "expected_generation": 1,
+        "master_kdf": master_json(&params),
+        "vaults": [{ "vault_id": "a", "generation": 1, "version": 1, "wrapped_key": long_key + "AAAA" }],
+    });
+    too_long["vaults"][0]["vault_id"] = json!("a");
+    let res = switch(&app, &token, too_long).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
 }

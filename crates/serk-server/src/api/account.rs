@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::api::auth::{AuthUser, CostDto, MasterKdfDto};
-use crate::api::vaults::{VAULT_COLUMNS, Vault, byte_len};
+use crate::api::vaults::byte_len;
 use crate::api::{ApiJson, validate_envelope, validate_id};
 use crate::config::Argon2Cost;
 use crate::db::{self, now_ms};
@@ -111,12 +111,20 @@ pub struct SwitchMasterKdf {
     pub vaults: Vec<VaultRewrap>,
 }
 
+/// 切り替えの応答。新しいラップは、差分同期（ページに分かれる）で取る。
 #[derive(Debug, Serialize)]
 pub struct SwitchedMasterKdf {
     pub master_key_generation: i64,
-    /// ラップを置き換えた Vault（新しい `version` と `sync_cursor`）。`id` の順。
-    pub vaults: Vec<Vault>,
 }
+
+/// 切り替えで送る 1 つのラップの長さの上限（バイト）。32 バイトの Vault Key をラップした
+/// エンベロープは約 120 バイトなので、余裕を持たせる。
+pub const MAX_REWRAPPED_KEY_LEN: usize = 256;
+
+/// `POST /account/master-kdf` の本文の上限。アカウントあたりの Vault の上限
+/// （[`crate::api::vaults::MAX_VAULTS_PER_ACCOUNT`]）の数だけ、最長の ID と最長のラップを並べても
+/// 収まる大きさにする（1 件あたり、ID 128・ラップ 256・数値 2 つと JSON の外側で 512 バイトと見込む）。
+pub const SWITCH_BODY_LIMIT: usize = crate::api::vaults::MAX_VAULTS_PER_ACCOUNT * 512 + 4096;
 
 /// `POST /account/master-kdf`：第 2 段を切り替え、全 Vault のラップを 1 つのトランザクションで
 /// 置き換える（ADR 0012 の 5 節）。
@@ -138,6 +146,9 @@ pub async fn switch_master_kdf(
     let mut seen = HashSet::with_capacity(req.vaults.len());
     for v in &req.vaults {
         validate_id(&v.vault_id)?;
+        if v.wrapped_key.len() > MAX_REWRAPPED_KEY_LEN {
+            return Err(ApiError::BadRequest("invalid_envelope"));
+        }
         validate_envelope(&v.wrapped_key)?;
         if !seen.insert(v.vault_id.as_str()) {
             return Err(ApiError::BadRequest("duplicate_vault"));
@@ -212,22 +223,17 @@ pub async fn switch_master_kdf(
     .bind(user.user_id)
     .fetch_one(&mut *tx)
     .await?;
-    let vaults: Vec<Vault> = sqlx::query_as(&format!(
-        "SELECT {VAULT_COLUMNS} FROM vaults WHERE user_id = ? ORDER BY id"
-    ))
-    .bind(user.user_id)
-    .fetch_all(&mut *tx)
-    .await?;
     tx.commit().await?;
 
-    // 旧いラップを WAL のファイルに残さない（ADR 0012 の 8 節）。切り替えはもうコミットしたので、
-    // 失敗しても応答は成功にし、ログに残す。
-    if let Err(err) = db::checkpoint(&state.pool).await {
-        tracing::warn!(error = %err, "切り替えのあとの WAL のチェックポイントに失敗しました");
-    }
+    // 旧いラップを WAL のファイルに残さない（ADR 0012 の 8 節）。読み取り中の接続があると待つので、
+    // 応答を待たせないよう裏で流す。切り替えはもうコミットしたので、切り詰められなくても応答は
+    // 成功にし、ログに残す（定期処理が切り詰め直す）。
+    let pool = state.pool.clone();
+    tokio::spawn(async move {
+        db::checkpoint_or_warn(&pool, "第 2 段の切り替え").await;
+    });
     Ok(Json(SwitchedMasterKdf {
         master_key_generation: generation,
-        vaults,
     }))
 }
 

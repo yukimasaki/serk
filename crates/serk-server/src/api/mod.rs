@@ -26,7 +26,9 @@ pub fn router() -> Router<AppState> {
         .route("/auth/registration-params", get(auth::registration_params))
         .route(
             "/account/master-kdf",
-            get(account::get_master_kdf).post(account::switch_master_kdf),
+            get(account::get_master_kdf)
+                .post(account::switch_master_kdf)
+                .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
         )
         .route("/auth/login", post(auth::login))
         .route("/auth/refresh", post(auth::refresh))

@@ -538,12 +538,15 @@ pub async fn recorded_kdf_target(pool: &SqlitePool) -> anyhow::Result<Option<Arg
 pub async fn apply_verifier_layers(pool: &SqlitePool, layers: &[Argon2Cost]) -> anyhow::Result<()> {
     let full = i64::try_from(layers.len().saturating_sub(1))?;
     let pending: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT id, verifier_layers FROM users WHERE verifier_layers <> ? ORDER BY id",
+        // 並びより多く重ねた行は、同じ DB を使う別のプロセスが目標を上げたもの。ここでは触らない。
+        "SELECT id, verifier_layers FROM users WHERE verifier_layers < ? ORDER BY id",
     )
     .bind(full)
     .fetch_all(pool)
     .await?;
     if pending.is_empty() {
+        // 前の起動が、層を重ねたあとチェックポイントの前に止まっていても、旧い検証子を WAL に残さない。
+        checkpoint_or_warn(pool, "検証子の層").await;
         return Ok(());
     }
     let total = pending.len();
@@ -552,7 +555,7 @@ pub async fn apply_verifier_layers(pool: &SqlitePool, layers: &[Argon2Cost]) -> 
         "検証子に層を重ねます（終わるまで要求を受け付けません）"
     );
     for (done, (user_id, have)) in pending.into_iter().enumerate() {
-        if have > full || have < 0 {
+        if have < 0 {
             anyhow::bail!(
                 "アカウントの検証子の層の数（{have}）が、記録した並び（{full}）と合いません"
             );
@@ -588,16 +591,61 @@ pub async fn apply_verifier_layers(pool: &SqlitePool, layers: &[Argon2Cost]) -> 
             tracing::info!(done, total, "検証子に層を重ねています");
         }
     }
-    checkpoint(pool).await?;
+    checkpoint_or_warn(pool, "検証子の層").await;
     Ok(())
 }
 
 /// WAL をチェックポイントして切り詰め、旧い値を WAL のファイルに残さない（ADR 0012 の 8 節）。
-pub async fn checkpoint(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(pool)
-        .await
-        .map(|_| ())
+///
+/// ほかの接続の読み取りが WAL を使っていると、SQLite は接続の busy_timeout まで待ったあと、エラーでは
+/// なく結果の行の先頭（`busy`）に 1 を返して切り詰めを諦める。そのときは少し待って `attempts` 回まで
+/// 試し直す。切り詰めが終われば `true`、試し直しても終わらなければ `false`（呼び出し側がログに残す）。
+/// 1 回ごとに busy_timeout まで待つので、要求の応答を待たせる場所では呼ばない。
+pub async fn checkpoint(pool: &SqlitePool, attempts: u32) -> Result<bool, sqlx::Error> {
+    for attempt in 1..=attempts.max(1) {
+        let (busy, _log, _checkpointed): (i64, i64, i64) =
+            sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+                .fetch_one(pool)
+                .await?;
+        if busy == 0 {
+            return Ok(true);
+        }
+        if attempt < attempts {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    Ok(false)
+}
+
+/// [`checkpoint_or_warn`] が試す回数。
+pub const CHECKPOINT_ATTEMPTS: u32 = 3;
+
+/// [`checkpoint`] を流し、終わらなければ警告を残す。`what` は何のあとのチェックポイントか。
+pub async fn checkpoint_or_warn(pool: &SqlitePool, what: &str) {
+    match checkpoint(pool, CHECKPOINT_ATTEMPTS).await {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            what,
+            "WAL を切り詰められませんでした（読み取り中の接続があります）。旧い値が WAL に残っている可能性があるので、定期処理で切り詰め直します"
+        ),
+        Err(err) => tracing::warn!(what, error = %err, "WAL のチェックポイントに失敗しました"),
+    }
+}
+
+/// DB に記録した検証子の層の数（コストの並びの長さ）。記録が無ければ `None`。
+///
+/// 同じ DB を使う別のプロセスが目標を上げると、ここが起動のときに読んだ数より大きくなる
+/// （ADR 0012 の 2-1）。登録とログインはこれを比べ、古いプロセスでは断る。
+pub async fn recorded_verifier_layer_count<'e, E>(executor: E) -> Result<Option<usize>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+            .bind(VERIFIER_LAYERS_KEY)
+            .fetch_optional(executor)
+            .await?;
+    Ok(stored.map(|v| v.len() / 12))
 }
 
 /// 現在時刻（UNIX エポックからのミリ秒）。

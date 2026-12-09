@@ -194,6 +194,26 @@ async fn compute_verifier(
     .map_err(ApiError::internal)?
 }
 
+/// このプロセスが起動のときに読んだ検証子の層の並びが、DB の記録と同じことを確かめる。
+///
+/// 同じ DB を使う別のプロセスが目標を上げて層を足すと、このプロセスの並びは古くなる。古い並びで
+/// ログインを確かめると正しい Auth Key を断り、登録すると層の足りない検証子を作るので、
+/// 503 `server_outdated` で断る（ADR 0012 の 2-1）。アカウントの有無を見る前に確かめるので、
+/// 応答からアカウントの有無は分からない。
+async fn ensure_layers_current<'e, E>(state: &AppState, executor: E) -> ApiResult<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    if db::recorded_verifier_layer_count(executor).await? == Some(state.verifier_layers.len()) {
+        Ok(())
+    } else {
+        tracing::error!(
+            "同じ DB を使う別のプロセスが鍵導出の目標を上げました。このプロセスを起動し直すまで、登録とログインを断ります"
+        );
+        Err(ApiError::ServerOutdated)
+    }
+}
+
 /// base64url の Auth Key を、先に確保したゼロ化されるバッファへ直接デコードする。
 ///
 /// 途中まで正しい表記でデコードに失敗しても、書きかけのバイト列はこのバッファごと消える。
@@ -424,6 +444,10 @@ pub async fn register(
     };
     let verifier = compute_verifier(&state, auth_key, verifier_salt.clone()).await?;
 
+    // 層の並びを確かめるのと挿入を、同じ書き込みのトランザクションで行う。目標を上げて層を足す
+    // 処理（`db::pinned_verifier_layers`）と直列になり、古い並びの検証子を挿入しない。
+    let mut tx = db::begin_write(&state.pool).await?;
+    ensure_layers_current(&state, &mut *tx).await?;
     let result = sqlx::query(
         "INSERT INTO users (email, kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt,
                             verifier, verifier_salt, verifier_memory_kib, verifier_iterations,
@@ -449,14 +473,17 @@ pub async fn register(
     .bind(master.as_ref().map(|(_, salt)| salt.clone()))
     .bind(i64::from(master.is_some()))
     .bind(now_ms())
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await;
     match result {
-        Ok(_) => Ok((
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "status": "registered" })),
-        )
-            .into_response()),
+        Ok(_) => {
+            tx.commit().await?;
+            Ok((
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "status": "registered" })),
+            )
+                .into_response())
+        }
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
             Err(ApiError::Conflict("email_taken"))
         }
@@ -565,6 +592,7 @@ struct VerifierRow {
     id: i64,
     verifier: Vec<u8>,
     verifier_salt: Vec<u8>,
+    verifier_layers: i64,
 }
 
 pub async fn login(
@@ -578,18 +606,29 @@ pub async fn login(
         });
     }
     let auth_key = decode_auth_key(&req.auth_key)?;
+    ensure_layers_current(&state, &state.pool).await?;
 
-    let row: Option<VerifierRow> =
-        sqlx::query_as("SELECT id, verifier, verifier_salt FROM users WHERE email = ?")
-            .bind(&email)
-            .fetch_optional(&state.pool)
-            .await?;
+    let row: Option<VerifierRow> = sqlx::query_as(
+        "SELECT id, verifier, verifier_salt, verifier_layers FROM users WHERE email = ?",
+    )
+    .bind(&email)
+    .fetch_optional(&state.pool)
+    .await?;
 
     // アカウントが無くても、記録した層の並びをすべて計算する。同じコストの Argon2id を同じ回数
     // 回すので、処理時間からアカウントの有無が分からない（ADR 0012 の 2-1）。全アカウントの層の数は
     // 起動のときにそろえてある。
     let (user_id, expected, salt) = match row {
-        Some(r) => (Some(r.id), r.verifier, r.verifier_salt),
+        Some(r) => {
+            if usize::try_from(r.verifier_layers).ok() != Some(state.verifier_layers.len() - 1) {
+                // 層を知らない旧い版のプロセスが、目標を上げたあとに登録した行。定期処理が層を
+                // 重ねるまで、正しい Auth Key でも一致しない（ほかの失敗と同じ 401 にする）。
+                tracing::warn!(
+                    "検証子の層が足りないアカウントがあります（定期処理で層を重ねます）"
+                );
+            }
+            (Some(r.id), r.verifier, r.verifier_salt)
+        }
         None => (None, vec![0u8; VERIFIER_LEN], dummy_salt(&state, &email)),
     };
     let actual = compute_verifier(&state, auth_key, salt).await?;

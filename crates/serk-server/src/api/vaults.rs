@@ -42,6 +42,10 @@ pub struct Vault {
 pub(crate) const VAULT_COLUMNS: &str =
     "id, encrypted_metadata, wrapped_key, generation, version, sync_cursor, created_at, updated_at";
 
+/// アカウントあたりの Vault の数の上限。第 2 段の切り替え（ADR 0012 の 5 節）は全 Vault のラップを
+/// 1 つの要求で送るので、その本文の大きさ（`account::SWITCH_BODY_LIMIT`）を決めるために置く。
+pub const MAX_VAULTS_PER_ACCOUNT: usize = 10_000;
+
 /// 文字列のバイト数（DB の `data_bytes`・`payload_bytes` に入れる）。
 pub(crate) fn byte_len(value: &str) -> i64 {
     i64::try_from(value.len()).unwrap_or(i64::MAX)
@@ -183,6 +187,13 @@ pub async fn create(
     // 世代の照合は、書き込みと同じトランザクションの中で行う（切り替えと直列にする。ADR 0012 の 5-1）。
     let mut tx = db::begin_write(&state.pool).await?;
     check_master_key_generation(&mut tx, user.user_id, req.master_key_generation).await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM vaults WHERE user_id = ?")
+        .bind(user.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_VAULTS_PER_ACCOUNT {
+        return Err(ApiError::Conflict("too_many_vaults"));
+    }
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     let now = now_ms();
     let inserted = sqlx::query(
