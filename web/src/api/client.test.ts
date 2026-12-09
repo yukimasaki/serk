@@ -93,3 +93,80 @@ describe("ApiClient", () => {
     expect(api.signedIn).toBe(true);
   });
 });
+
+describe("ApiClient（ブラウザ拡張の形）", () => {
+  const tokens = (n: number) => ({
+    session_id: "s",
+    token_type: "Bearer",
+    access_token: `a${n}`,
+    access_expires_at: 0,
+    refresh_token: `r${n}`,
+    refresh_expires_at: 0,
+  });
+
+  it("サーバの URL と credentials を使い、トークンが変わるたびに onTokens に渡す", async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({ url, init });
+        if (url.endsWith("/auth/refresh")) return json(200, tokens(2));
+        const auth = (init.headers as Record<string, string>).Authorization;
+        return auth === "Bearer a2" ? json(200, { cursor: 0, has_more: false, vaults: [], items: [], deleted: [] }) : json(401, {});
+      }),
+    );
+    const seen: unknown[] = [];
+    const api = new ApiClient({ baseUrl: "https://serk.example.com", credentials: "omit", onTokens: (t) => seen.push(t) });
+    api.restoreTokens({ accessToken: "a1", refreshToken: "r1" });
+    await api.sync(0, null, ["v1", "v2"]);
+
+    expect(calls[0]!.url).toBe("https://serk.example.com/api/v1/sync?since=0&vault_ids=v1%2Cv2");
+    expect(calls.every((c) => c.init.credentials === "omit")).toBe(true);
+    expect(seen).toEqual([
+      { accessToken: "a1", refreshToken: "r1" },
+      { accessToken: "a2", refreshToken: "r2" },
+    ]);
+    await api.logout();
+    expect(seen.at(-1)).toBeNull();
+  });
+
+  it("絞らない同期と既定の形（WebUI）は、今までどおり同じ origin に送る", async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({ url, init });
+        return json(200, { cursor: 0, has_more: false, vaults: [], items: [], deleted: [] });
+      }),
+    );
+    const api = new ApiClient();
+    api.setTokens(tokens(1));
+    await api.sync(5);
+    expect(calls[0]!.url).toBe("/api/v1/sync?since=5");
+    expect(calls[0]!.init.credentials).toBe("same-origin");
+  });
+
+  it("拡張用のセッションの発行は、受け取ったトークンをこのクライアントに入れない", async () => {
+    const bodies: unknown[] = [];
+    const auths: (string | undefined)[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        auths.push((init.headers as Record<string, string>).Authorization);
+        if (init.body === undefined) return json(200, {});
+        bodies.push(JSON.parse(init.body as string));
+        return json(201, tokens(9));
+      }),
+    );
+    const api = new ApiClient();
+    api.setTokens(tokens(1));
+    const issued = await api.issueExtensionSession(["v1"], "Chrome", "old");
+    expect(issued.access_token).toBe("a9");
+    expect(bodies[0]).toEqual({ vault_ids: ["v1"], device_name: "Chrome", replaces: "old" });
+    await api.issueExtensionSession(["v1"], "Chrome", null);
+    expect(bodies[1]).toEqual({ vault_ids: ["v1"], device_name: "Chrome" });
+    // 普通のセッションのトークンのまま。
+    await api.vault("v1");
+    expect(auths.at(-1)).toBe("Bearer a1");
+  });
+});

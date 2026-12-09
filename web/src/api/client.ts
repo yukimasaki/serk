@@ -5,6 +5,9 @@
  * - 401 が返ったら、リフレッシュトークンで一度だけ取り替えて（毎回ローテーション）やり直す。
  *   同時に複数のリクエストが 401 になっても、取り替えは 1 回にまとめる
  * - エラーは `{"error": "<コード>"}` のコードを `ApiError.code` に入れる
+ *
+ * ブラウザ拡張（`extension/`）も同じクライアントを使う。拡張はサーバの URL（`baseUrl`）を渡し、
+ * トークンが変わるたびに `onTokens` で受け取って `chrome.storage` に置く（ADR 0014 の 5）。
  */
 
 export type KdfParams = {
@@ -129,6 +132,31 @@ export type ServerRevision = {
   created_at: number;
 };
 
+/** `GET /vaults` の 1 ページ。 */
+export type VaultPage = {
+  vaults: ServerVault[];
+  cursor: number;
+  has_more: boolean;
+};
+
+/** 今のトークン（`onTokens` に渡す）。 */
+export type SessionTokens = {
+  accessToken: string;
+  refreshToken: string;
+};
+
+export type ApiClientOptions = {
+  /** サーバの origin（`https://serk.example.com`）。省くと同じ origin（WebUI）。 */
+  baseUrl?: string;
+  /** `fetch` の `credentials`。既定は `same-origin`（WebUI）。拡張は Cookie を使わないので `omit`。 */
+  credentials?: RequestCredentials;
+  /**
+   * トークンが変わるたびに呼ぶ（ログイン、リフレッシュでのローテーション、ログアウトで `null`）。
+   * WebUI はトークンをメモリにだけ持つので使わない。
+   */
+  onTokens?: (tokens: SessionTokens | null) => void;
+};
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -159,12 +187,30 @@ const API = "/api/v1";
 export const CONTINUATION_HEADER = "X-Serk-Sync-Continuation";
 
 export class ApiClient {
+  private readonly baseUrl: string;
+  private readonly credentials: RequestCredentials;
+  private readonly onTokens: ((tokens: SessionTokens | null) => void) | null;
   private accessToken: string | null = null;
   private refreshToken: string | null = null;
   private refreshing: Promise<boolean> | null = null;
   /** ログインセッションの世代。ログインとログアウトのたびに進める（トークンの更新では進めない）。 */
   private generation = 0;
   private expiredHandler: (() => void) | null = null;
+
+  constructor(options: ApiClientOptions = {}) {
+    this.baseUrl = options.baseUrl ?? "";
+    this.credentials = options.credentials ?? "same-origin";
+    this.onTokens = options.onTokens ?? null;
+  }
+
+  private notifyTokens(): void {
+    if (!this.onTokens) return;
+    this.onTokens(
+      this.accessToken !== null && this.refreshToken !== null
+        ? { accessToken: this.accessToken, refreshToken: this.refreshToken }
+        : null,
+    );
+  }
 
   /** リフレッシュにも失敗して、ログインし直す必要があるときに呼ぶ関数を登録する。解除する関数を返す。 */
   setExpiredHandler(handler: () => void): () => void {
@@ -183,10 +229,19 @@ export class ApiClient {
    * それより前に送ったリクエストの 401 では、送り直し・トークンの更新・期限切れの通知をしない。
    */
   setTokens(tokens: TokenResponse): void {
+    this.restoreTokens({ accessToken: tokens.access_token, refreshToken: tokens.refresh_token });
+  }
+
+  /**
+   * 保存しておいたトークンを使い始める（拡張の service worker が起きたとき）。`setTokens` と同じく
+   * ログインセッションの世代を進める。
+   */
+  restoreTokens(tokens: SessionTokens): void {
     this.generation += 1;
     this.refreshing = null;
-    this.accessToken = tokens.access_token;
-    this.refreshToken = tokens.refresh_token;
+    this.accessToken = tokens.accessToken;
+    this.refreshToken = tokens.refreshToken;
+    this.notifyTokens();
   }
 
   /** トークンを捨てる（ログアウト）。ログインセッションの世代を進める。 */
@@ -195,6 +250,7 @@ export class ApiClient {
     this.refreshing = null;
     this.accessToken = null;
     this.refreshToken = null;
+    this.notifyTokens();
   }
 
   private async send(method: string, path: string, opts: RequestOptions): Promise<Response> {
@@ -205,12 +261,12 @@ export class ApiClient {
     if (!opts.anonymous && this.accessToken) {
       headers.Authorization = `Bearer ${this.accessToken}`;
     }
-    return fetch(`${API}${path}`, {
+    return fetch(`${this.baseUrl}${API}${path}`, {
       method,
       headers,
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
       cache: "no-store",
-      credentials: "same-origin",
+      credentials: this.credentials,
     });
   }
 
@@ -234,6 +290,7 @@ export class ApiClient {
           if (generation !== this.generation) return false;
           this.accessToken = tokens.access_token;
           this.refreshToken = tokens.refresh_token;
+          this.notifyTokens();
           return true;
         } catch {
           return false;
@@ -349,8 +406,35 @@ export class ApiClient {
    * 差分同期の 1 ページを取る。全件の取り直しの続きでは、前のページの継続トークンを渡す。
    * トークンは URL ではなく `CONTINUATION_HEADER` ヘッダーで送る。
    */
-  sync(since: number, continuation: string | null = null): Promise<SyncPage> {
-    return this.request("GET", `/sync?since=${since}`, continuation === null ? {} : { continuation });
+  sync(since: number, continuation: string | null = null, vaultIds: readonly string[] | null = null): Promise<SyncPage> {
+    const query = new URLSearchParams({ since: String(since) });
+    // 拡張用のセッションは、範囲の Vault に絞って取る（ADR 0014 の 2）。
+    if (vaultIds !== null) query.set("vault_ids", vaultIds.join(","));
+    return this.request("GET", `/sync?${query}`, continuation === null ? {} : { continuation });
+  }
+
+  /** Vault の一覧の 1 ページ（`after` は前のページの `cursor`）。 */
+  vaultsPage(after = 0): Promise<VaultPage> {
+    return this.request("GET", `/vaults?after=${after}`);
+  }
+
+  /** Vault を 1 つ取る（拡張用のセッションでは、範囲の Vault だけ）。 */
+  vault(vaultId: string): Promise<ServerVault> {
+    return this.request("GET", `/vaults/${enc(vaultId)}`);
+  }
+
+  /**
+   * 拡張用のセッションを発行してもらう（ADR 0014 の 2）。普通のセッションで呼ぶ。受け取った
+   * トークンは、このクライアントには入れずに返す（呼び出し側が普通のセッションをログアウトしてから使う）。
+   * `replaces` を付けると、サーバが同じトランザクションで古い拡張用のセッションを失効させる。
+   */
+  issueExtensionSession(vaultIds: readonly string[], deviceName: string, replaces: string | null): Promise<TokenResponse> {
+    return this.request("POST", "/auth/extension-sessions", {
+      body:
+        replaces === null
+          ? { vault_ids: vaultIds, device_name: deviceName }
+          : { vault_ids: vaultIds, device_name: deviceName, replaces },
+    });
   }
 
   /** `master_key_generation` は、ラップに使った Master Key の世代（ADR 0012 の 5-1）。 */
