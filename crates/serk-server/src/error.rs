@@ -40,6 +40,9 @@ pub enum ApiError {
     },
     /// 鍵の検証などの重い処理の同時実行数が上限に達した。
     Busy,
+    /// 同じ DB を使う別のプロセスが鍵導出の目標を上げ、このプロセスの検証子の層の並びが古い
+    /// （ADR 0012 の 2-1）。このプロセスを起動し直すまで、登録とログインを断る。
+    ServerOutdated,
     Internal,
 }
 
@@ -136,6 +139,10 @@ impl IntoResponse for ApiError {
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
                 return res;
             }
+            Self::ServerOutdated => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "error": "server_outdated" }),
+            ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "error": "internal" }),

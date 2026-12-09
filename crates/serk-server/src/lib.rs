@@ -7,6 +7,7 @@ pub mod api;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod verifier;
 pub mod web;
 
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use sqlx::SqlitePool;
 use zeroize::Zeroizing;
 
 use crate::api::auth::LoginLimiter;
-use crate::config::Settings;
+use crate::config::{Argon2Cost, Settings};
 
 /// ハンドラから参照する共有状態。
 #[derive(Clone)]
@@ -28,6 +29,8 @@ pub struct AppState {
     pub login_limiter: Arc<LoginLimiter>,
     /// 登録・ログインの Argon2id を同時に計算できる数。
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
+    /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
+    pub verifier_layers: Arc<Vec<Argon2Cost>>,
 }
 
 impl AppState {
@@ -35,18 +38,87 @@ impl AppState {
     ///
     /// クライアントの KDF の既定（`Settings::default_client_kdf`）は、DB に記録した値を使う
     /// （[`db::pinned_client_kdf`]）。
+    ///
+    /// 鍵導出の目標（`Settings::kdf_target`、ADR 0012）について、次を確かめてから返す。
+    /// - 第 1 段の既定と目標が、`serk-core` のコストの範囲に収まる（収まらなければ起動しない）
+    /// - 目標が、この DB で使った最も高い目標より低くない（[`db::pinned_verifier_layers`]）
+    /// - 全アカウントの検証子に、記録した層をすべて重ねた（[`db::apply_verifier_layers`]）。
+    ///   終わるまで返らないので、そのあいだ要求を受け付けない
     pub async fn new(pool: SqlitePool, mut settings: Settings) -> anyhow::Result<Self> {
         let secret = db::server_secret(&pool).await?;
         settings.default_client_kdf =
             db::pinned_client_kdf(&pool, settings.default_client_kdf).await?;
+        if !settings
+            .base_cost_range
+            .contains(&settings.default_client_kdf.to_core())
+        {
+            anyhow::bail!(
+                "この DB の第 1 段の KDF のコスト（{:?}）が、クライアントが受け付ける範囲の外です",
+                settings.default_client_kdf
+            );
+        }
+        if let Some(target) = settings.kdf_target {
+            if !settings.master_cost_range.contains(&target.to_core()) {
+                anyhow::bail!(
+                    "SERK_KDF_TARGET（{target:?}）が、すべてのクライアントが導出できるコストの範囲（{:?}）の外です",
+                    settings.master_cost_range
+                );
+            }
+        }
+        // 目標を記録する前に、メモリの予算に収まるかを確かめる（記録すると下げられないため）。
+        let budget = settings.kdf_memory_budget_kib;
+        if let Some(target) = settings.kdf_target.filter(|t| t.memory_kib > budget) {
+            anyhow::bail!(
+                "SERK_KDF_TARGET のメモリ（{} KiB）が、鍵の検証に使うメモリの予算（SERK_KDF_MEMORY_BUDGET_MIB、{budget} KiB）を超えています",
+                target.memory_kib
+            );
+        }
+        let layers =
+            db::pinned_verifier_layers(&pool, settings.verifier_cost, settings.kdf_target).await?;
+        let kdf_slots = kdf_concurrency(&settings, &layers)?;
+        db::apply_verifier_layers(&pool, &layers, None).await?;
+        db::vacuum_if_needed(&pool).await?;
+        // 前のプロセスが、旧い値を置き換えたあと切り詰める前に止まっていれば、ここで切り詰める。
+        db::checkpoint_if_pending(&pool, "起動", db::CheckpointMode::Startup, false).await?;
         Ok(Self {
             pool,
-            kdf_slots: Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent_kdf)),
+            kdf_slots: Arc::new(tokio::sync::Semaphore::new(kdf_slots)),
             settings: Arc::new(settings),
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
+            verifier_layers: Arc::new(layers),
         })
     }
+}
+
+/// 登録・ログインで検証子を同時に計算してよい数（ADR 0012 の 2-1）。
+///
+/// 1 回の計算は層を順に当てるので、作業領域の大きさは層のうち最もメモリの大きいもの。
+/// 同時に計算する数 × その大きさが、メモリの予算（`Settings::kdf_memory_budget_kib`）に収まるよう、
+/// `Settings::max_concurrent_kdf` から下げる。1 つでも予算を超えるなら起動しない。
+pub fn kdf_concurrency(settings: &Settings, layers: &[Argon2Cost]) -> anyhow::Result<usize> {
+    let largest = layers
+        .iter()
+        .map(|c| c.memory_kib)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let budget = settings.kdf_memory_budget_kib;
+    let fits = usize::try_from(budget / largest).unwrap_or(usize::MAX);
+    if fits == 0 {
+        anyhow::bail!(
+            "検証子の層のメモリ（{largest} KiB）が、鍵の検証に使うメモリの予算（SERK_KDF_MEMORY_BUDGET_MIB、{budget} KiB）を超えています"
+        );
+    }
+    let slots = settings.max_concurrent_kdf.min(fits);
+    if slots < settings.max_concurrent_kdf {
+        tracing::warn!(
+            slots,
+            configured = settings.max_concurrent_kdf,
+            "メモリの予算に収めるため、鍵の検証を同時に計算する数を下げます"
+        );
+    }
+    Ok(slots)
 }
 
 /// 定期処理を 1 回流す：保持期限を過ぎたゴミ箱のアイテムの完全削除、保持期間を過ぎた
@@ -69,6 +141,22 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
         }
     }
     api::sync::purge_sync_bookkeeping(&state.pool).await?;
+    api::account::purge_stale_staged_vaults(&state.pool).await?;
+    // 層の足りない検証子（目標を上げたあとに、層を知らない旧い版のプロセスが登録したもの）に、
+    // 層を重ねる。登録・ログインと同じ同時実行の枠を取って計算する（ADR 0012 の 2-1）。
+    // 旧い検証子を DB ファイルから消す作り直しは、次の起動で行う。
+    let layered =
+        db::apply_verifier_layers(&state.pool, &state.verifier_layers, Some(&state.kdf_slots))
+            .await?;
+    // 旧い値が WAL に残っているかもしれないとき（印があるか、いま層を重ねたとき）だけ、1 回だけ
+    // 切り詰める（ADR 0012 の 8 節）。
+    db::checkpoint_if_pending(
+        &state.pool,
+        "定期処理",
+        db::CheckpointMode::Running,
+        layered > 0,
+    )
+    .await?;
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)

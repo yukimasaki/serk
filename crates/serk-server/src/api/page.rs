@@ -151,6 +151,7 @@ mod tests {
         let sync = SyncResponse {
             cursor: n,
             has_more: false,
+            master_key_generation: n,
             // 継続トークン（32 バイトの乱数の base64url）。
             continuation: Some("A".repeat(43)),
             vaults: Vec::new(),
