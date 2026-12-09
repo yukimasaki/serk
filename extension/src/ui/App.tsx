@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { MatchView, Request, Response, View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
@@ -8,6 +8,9 @@ const input = "w-full rounded border border-gray-300 px-2 py-1 text-sm";
 const button = "rounded bg-gray-900 px-3 py-1 text-sm text-white disabled:opacity-50";
 const subtle = "rounded border border-gray-300 px-3 py-1 text-sm disabled:opacity-50";
 
+/** 承認を待つあいだに状態を読み直す間隔。 */
+const AGENT_POLL_MS = 500;
+
 export function App({ bridge }: { bridge: Bridge }) {
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -15,6 +18,9 @@ export function App({ bridge }: { bridge: Bridge }) {
   const [reselect, setReselect] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
+  // 承認を待つあいだの読み直しを続けてよいか。応答が返ったら、表示を変える前に同じ処理の中で偽にし、
+  // あとから届いた読み直しの古い応答（ロック中・指紋あり）で上書きしない（#135）
+  const pollingAgent = useRef(false);
   const sendFull = useCallback(
     async (req: Request): Promise<Response | null> => {
       setBusy(true);
@@ -22,6 +28,7 @@ export function App({ bridge }: { bridge: Bridge }) {
       setMessage(null);
       try {
         const res = await bridge.send(req);
+        if (req.type === "unlockAgent") pollingAgent.current = false;
         setView(res.view);
         if (!res.ok) setError(res.error);
         else if (res.message) setMessage(res.message);
@@ -36,6 +43,41 @@ export function App({ bridge }: { bridge: Bridge }) {
     [bridge],
   );
   const send = useCallback(async (req: Request): Promise<boolean> => (await sendFull(req))?.ok ?? false, [sendFull]);
+
+  // 常駐エージェントに鍵を求めているあいだ（承認の画面を出しているあいだ）は、状態を読み直して受取先の指紋を出す（#135）。
+  // ［解錠］を押したポップアップのほか、待つあいだに開き直したポップアップ（指紋が出ている）でも読み直す。
+  const [waitingAgent, setWaitingAgent] = useState(false);
+  const showsFingerprint = view?.agentFingerprint != null;
+  const polling = waitingAgent || showsFingerprint;
+  useEffect(() => {
+    if (!polling) return;
+    let active = true;
+    const read = () => {
+      void bridge.send({ type: "getState" }).then(
+        (res) => {
+          // 押したポップアップでは、解錠の応答が返ったあとの読み直しを使わない
+          if (active && (pollingAgent.current || !waitingAgent)) setView(res.view);
+        },
+        () => undefined,
+      );
+    };
+    read();
+    const timer = setInterval(read, AGENT_POLL_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [bridge, polling, waitingAgent]);
+  const unlockAgent = useCallback(async () => {
+    pollingAgent.current = true;
+    setWaitingAgent(true);
+    try {
+      await send({ type: "unlockAgent" });
+    } finally {
+      pollingAgent.current = false;
+      setWaitingAgent(false);
+    }
+  }, [send]);
 
   // 解錠しているあいだ、開いているタブの候補を求める（ポップアップを開いたとき・解錠したとき）。
   const unlocked = view?.status === "unlocked";
@@ -128,11 +170,17 @@ export function App({ bridge }: { bridge: Bridge }) {
   } else if (view.status === "locked") {
     body = (
       <>
-        <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
+        {view.agent !== null ? (
+          <AgentUnlock view={view} busy={busy} onUnlock={() => void unlockAgent()} />
+        ) : (
+          <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
+        )}
         <div className="mt-3 flex gap-2">
-          <button type="button" className={subtle} disabled={busy} onClick={() => setReselect(true)}>
-            Vault を選び直す
-          </button>
+          {view.agent === null && (
+            <button type="button" className={subtle} disabled={busy} onClick={() => setReselect(true)}>
+              Vault を選び直す
+            </button>
+          )}
           <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "logout" })}>
             ログアウト
           </button>
@@ -148,6 +196,7 @@ export function App({ bridge }: { bridge: Bridge }) {
           busy={busy}
           send={send}
           onReselect={() => setReselect(true)}
+          onUnlockAgent={() => void unlockAgent()}
           onOptions={(req) => void send(req).then(() => setRefresh((n) => n + 1))}
         />
       </>
@@ -304,6 +353,29 @@ function SelectForm(props: { view: View; busy: boolean; onSubmit: (ids: string[]
   );
 }
 
+/** 常駐エージェント（Windows Hello）でのロックの解除（ADR 0014 の 6）。 */
+function AgentUnlock(props: { view: View; busy: boolean; onUnlock: () => void }) {
+  const connected = props.view.agent === "connected";
+  const fingerprint = props.view.agentFingerprint;
+  return (
+    <div aria-label="ロックを解除">
+      <p className="mb-2 text-sm">{props.view.email}</p>
+      <p className="mb-2 text-sm">{connected ? "Windows の常駐エージェント：接続中" : "Windows の常駐エージェント：未接続"}</p>
+      {fingerprint && (
+        <div className="mb-2 text-sm" role="status">
+          <p>
+            受取先の指紋: <span className="font-mono">{fingerprint}</span>
+          </p>
+          <p>承認の画面の「受取先の指紋」と同じときだけ、［解錠］を押してください。</p>
+        </div>
+      )}
+      <button className={button} type="button" disabled={props.busy} onClick={props.onUnlock}>
+        Windows Hello でロックを解除
+      </button>
+    </div>
+  );
+}
+
 function UnlockForm(props: { view: View; busy: boolean; onSubmit: (password: string, secretKey: string | null) => void }) {
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
@@ -374,6 +446,7 @@ function Unlocked(props: {
   view: View;
   busy: boolean;
   send: (req: Request) => Promise<boolean>;
+  onUnlockAgent: () => void;
   onReselect: () => void;
   onOptions: (req: Extract<Request, { type: "setItemOptions" }>) => void;
 }) {
@@ -391,7 +464,11 @@ function Unlocked(props: {
       </ul>
       {needsUnlock && (
         <div className="mb-3">
-          <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
+          {view.agent !== null ? (
+            <AgentUnlock view={view} busy={busy} onUnlock={props.onUnlockAgent} />
+          ) : (
+            <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
+          )}
         </div>
       )}
       <ul className="mb-3 max-h-60 overflow-auto border-t border-gray-200" aria-label="アイテム">
@@ -432,9 +509,11 @@ function Unlocked(props: {
         <button type="button" className={subtle} disabled={busy || view.syncing} onClick={() => void send({ type: "sync" })}>
           同期
         </button>
-        <button type="button" className={subtle} disabled={busy} onClick={props.onReselect}>
-          Vault を選び直す
-        </button>
+        {view.agent === null && (
+          <button type="button" className={subtle} disabled={busy} onClick={props.onReselect}>
+            Vault を選び直す
+          </button>
+        )}
         <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "logout" })}>
           ログアウト
         </button>

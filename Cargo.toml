@@ -37,6 +37,11 @@ hex = "0.4"
 # サービスモードの承認の署名（Windows Hello の RSA 鍵）の検証。公開鍵の操作だけに使う
 rsa = { version = "0.9", default-features = false, features = ["std", "u64_digit"] }
 
+# 拡張への鍵の受け渡し（ADR 0014 の 6）。使い捨ての X25519 の鍵共有にだけ使う
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+# x25519-dalek の秘密鍵を、写しを作らずにその場で乱数から作るための RNG の trait（`StaticSecret::random_from_rng`）
+rand_core = { version = "0.10", default-features = false }
+
 # URL の照合（WHATWG URL の解釈と IDNA。ADR 0014 の 3）
 url = { version = "2.5", default-features = false, features = ["std"] }
 

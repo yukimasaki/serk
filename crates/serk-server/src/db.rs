@@ -698,6 +698,12 @@ pub async fn checkpoint_if_pending(
     // 先に切り詰め、そのあとで印を書き換える（書き込みのトランザクションを開いたまま切り詰めると、
     // 自分のロックで切り詰めが進まない）。
     let truncated = checkpoint_or_warn(pool, what, mode).await;
+    if !truncated && pending.is_some() {
+        // 印はすでにある。書き直さない。書き直すと、そのあいだに別のプロセスや起動が切り詰めを終えて
+        // 消した印を、遅れて書き戻してしまう（印が消えたのは、旧い値を置き換えたあとに切り詰めが
+        // 終わったからなので、書き戻す必要が無い）。
+        return Ok(());
+    }
     let mut tx = begin_write(pool).await?;
     if truncated {
         // 切り詰める前に読んだ印だけを消す（あいだに書かれた印は、その分がまだ WAL にあるかも
@@ -706,6 +712,7 @@ pub async fn checkpoint_if_pending(
             clear_wal_pending(&mut tx, read).await?;
         }
     } else {
+        // 印が無いまま（`force`）切り詰められなかったときだけ、印を書く。
         mark_wal_pending(&mut tx).await?;
     }
     tx.commit().await

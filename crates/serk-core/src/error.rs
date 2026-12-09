@@ -22,6 +22,13 @@ pub enum Error {
     /// 鍵や nonce の長さが不正。
     #[error("{what} の長さが不正です（期待値 {expected} バイト）")]
     InvalidLength { what: &'static str, expected: usize },
+    /// 長さが、許す範囲の外（長さに幅のある値。空も含む）。
+    #[error("{what} の長さが不正です（{min}〜{max} バイト）")]
+    LengthOutOfRange {
+        what: &'static str,
+        min: usize,
+        max: usize,
+    },
     /// KDF のパラメータが不正。
     #[error("鍵導出のパラメータが不正です")]
     InvalidKdfParams,

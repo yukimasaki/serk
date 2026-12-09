@@ -1,0 +1,410 @@
+//! ブラウザ拡張のネイティブメッセージングのホスト（`serk-native-host.exe`）の、OS に依存しない層
+//! （ADR 0014 の 6）。
+//!
+//! ```text
+//! 拡張 ─chrome.runtime.connectNative─▶ serk-native-host.exe（利用者）─Named Pipe─▶ serk-agent サービス
+//!                                         └─起動─▶ serk-approver.exe（利用者）─▶ Windows Hello で署名
+//! ```
+//!
+//! - ホストは中継にとどめ、鍵の判断はサービスがする。拡張から受け付けるのは [`ExtensionRequest`] の
+//!   3 つ（状態・解錠・ロック）だけで、ほかのコマンド（`decrypt` など）はサービスに送らない
+//! - 拡張とのあいだは、ネイティブメッセージングの枠（4 バイトのリトルエンディアンの長さ + UTF-8 の
+//!   JSON。[`encode_message`]・[`decode_length`]）
+//! - 解錠では、サービスが返した承認の要求を承認ヘルパーに渡し、署名を付けて送り直す
+//!   （[`resend_with_proof`]）。サービスの応答には、包んだ鍵しか載らない
+//! - ホストは状態（`extension_status`）を定期的に照会し、変わったら拡張に知らせる（[`StatusTracker`]）。
+//!   拡張は、ロックした・ロックや解錠の世代が変わった・ポリシーの版が変わった、のどれでもロックする
+//!   （確かめずにロックする。ロックは安全側の操作のため）
+//! - 拡張が送る `id` は、応答に写す相関 ID で、サービスへの要求の `id` とは別
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::protocol::{EXTENSION_NONCE_HEX_LEN, ExtensionVaultRef, SERVICE_PROTOCOL_VERSION};
+
+/// ホストの名前（拡張の `chrome.runtime.connectNative` に渡す名前と、レジストリのキーの名前）。
+pub const HOST_NAME: &str = "serk.agent";
+/// ホストの実行ファイルの名前。`%ProgramFiles%\serk` に置く。
+pub const HOST_EXE: &str = "serk-native-host.exe";
+/// ホストのマニフェスト（JSON）のファイルの名前。`%ProgramFiles%\serk` に置き、MSI が `HKLM` に登録する。
+pub const HOST_MANIFEST: &str = "serk-native-host.json";
+/// serk の拡張の ID（`extension/wxt.config.ts` の `key` の公開鍵から決まる）。マニフェストの
+/// `allowed_origins` に書く唯一の拡張。
+pub const EXTENSION_ID: &str = "hnfmbjiopnedcjldcldgicgjefldoilo";
+/// 拡張から受け付ける 1 つのメッセージの上限（バイト）。鍵を求める要求は数 KiB に収まる。
+pub const MAX_INCOMING: u32 = 64 * 1024;
+/// 拡張へ送る 1 つのメッセージの上限（Chrome の上限は 1 MiB）。
+pub const MAX_OUTGOING: usize = 1024 * 1024;
+/// 状態を照会する間隔（秒）。
+pub const POLL_SECS: u64 = 1;
+
+/// メッセージの長さ（4 バイトのリトルエンディアン）を読む。上限を超えれば `Err`。
+pub fn decode_length(prefix: [u8; 4]) -> Result<usize, String> {
+    let n = u32::from_le_bytes(prefix);
+    if n == 0 || n > MAX_INCOMING {
+        return Err(format!(
+            "拡張からのメッセージの長さが 1〜{MAX_INCOMING} バイトではありません"
+        ));
+    }
+    Ok(n as usize)
+}
+
+/// 拡張へ送るメッセージを、長さを付けた枠にする。上限を超えれば `Err`。
+pub fn encode_message(v: &Value) -> Result<Vec<u8>, String> {
+    let body = serde_json::to_vec(v).map_err(|e| format!("メッセージを作れません: {e}"))?;
+    if body.len() > MAX_OUTGOING {
+        return Err("拡張へのメッセージが上限を超えました".into());
+    }
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// 拡張からの要求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionRequest {
+    /// いまの状態を返す。
+    Status,
+    /// 鍵を求める（`extension_unlock`）。
+    Unlock {
+        recipient: String,
+        request_nonce: String,
+        vaults: Vec<ExtensionVaultRef>,
+    },
+    /// 常駐エージェントをロックする（拡張の利用者がロックしたとき）。
+    Lock,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRequest {
+    id: u64,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    recipient: Option<String>,
+    #[serde(default)]
+    request_nonce: Option<String>,
+    #[serde(default)]
+    vaults: Option<Vec<ExtensionVaultRef>>,
+}
+
+/// 拡張からのメッセージを解釈する。`id` と要求を返す。知らない種類・余計なフィールドは断る。
+pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
+    let r: RawRequest =
+        serde_json::from_slice(body).map_err(|_| "拡張からのメッセージを解釈できません")?;
+    let none_extra = r.recipient.is_none() && r.request_nonce.is_none() && r.vaults.is_none();
+    let req = match r.kind.as_str() {
+        "status" if none_extra => ExtensionRequest::Status,
+        "lock" if none_extra => ExtensionRequest::Lock,
+        "unlock" => ExtensionRequest::Unlock {
+            recipient: r.recipient.ok_or("recipient がありません")?,
+            request_nonce: r
+                .request_nonce
+                .filter(|n| n.len() == EXTENSION_NONCE_HEX_LEN)
+                .ok_or("request_nonce の形が違います")?,
+            vaults: r.vaults.ok_or("vaults がありません")?,
+        },
+        _ => return Err("知らない種類の要求です".into()),
+    };
+    Ok((r.id, req))
+}
+
+/// 解釈できなかったメッセージの `id`（応答を拡張の要求に対応づけるため）。読めなければ 0。
+pub fn request_id(body: &[u8]) -> u64 {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("id")?.as_u64())
+        .unwrap_or(0)
+}
+
+/// サービスに送る 1 行（改行を含まない）。値の検査はサービスがする。
+pub fn agent_line(req: &ExtensionRequest, id: u64) -> Vec<u8> {
+    let v = SERVICE_PROTOCOL_VERSION;
+    let body = match req {
+        ExtensionRequest::Status => json!({"v": v, "id": id, "cmd": "extension_status"}),
+        ExtensionRequest::Lock => json!({"v": v, "id": id, "cmd": "lock"}),
+        ExtensionRequest::Unlock {
+            recipient,
+            request_nonce,
+            vaults,
+        } => json!({
+            "v": v,
+            "id": id,
+            "cmd": "extension_unlock",
+            "recipient": recipient,
+            "request_nonce": request_nonce,
+            "vaults": vaults,
+        }),
+    };
+    body.to_string().into_bytes()
+}
+
+/// ブリッジと同じく承認ヘルパーの署名を添えた `approval_required` の応答（[`crate::approver::reply_with_outcome`]）
+/// から、同じ要求に `approval` を付けた送り直しの行を作る。署名が無い応答（拒否・失敗）なら `None`。
+pub fn resend_with_proof(request: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
+    let r: Value = serde_json::from_slice(reply).ok()?;
+    let proof = r.get("error")?.get("approval")?.get("proof")?;
+    let approval = json!({
+        "nonce": proof.get("nonce")?.as_str()?,
+        "choice": proof.get("choice")?.as_str()?,
+        "signature": proof.get("signature")?.as_str()?,
+    });
+    let mut req: Value = serde_json::from_slice(request).ok()?;
+    req.as_object_mut()?.insert("approval".into(), approval);
+    Some(req.to_string().into_bytes())
+}
+
+/// サービスの応答を、拡張への応答にする。`result` か `error`（`code`・`message`・`reason`）だけを写す。
+pub fn to_extension(id: u64, reply: &[u8]) -> Value {
+    let Ok(r) = serde_json::from_slice::<Value>(reply) else {
+        return error_message(id, "internal", "常駐エージェントの応答を解釈できません");
+    };
+    if r.get("ok").and_then(Value::as_bool) == Some(true) {
+        return json!({"type": "result", "id": id, "ok": true, "result": r.get("result").cloned().unwrap_or(Value::Null)});
+    }
+    let e = r.get("error").cloned().unwrap_or(Value::Null);
+    let pick = |k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
+    json!({
+        "type": "result",
+        "id": id,
+        "ok": false,
+        "error": {
+            "code": pick("code").unwrap_or_else(|| "internal".into()),
+            "message": pick("message").unwrap_or_default(),
+            "reason": pick("reason"),
+        },
+    })
+}
+
+/// ホスト自身のエラーを、拡張への応答にする。
+pub fn error_message(id: u64, code: &str, message: &str) -> Value {
+    json!({"type": "result", "id": id, "ok": false, "error": {"code": code, "message": message, "reason": null}})
+}
+
+/// 拡張に知らせる状態（`extension_status` の結果のうち、拡張がロックを判断する値）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AgentStatus {
+    pub locked: bool,
+    pub lock_epoch: u64,
+    pub unlock_generation: Option<u64>,
+    pub policy_version: u64,
+    pub extension_vaults: Vec<String>,
+}
+
+impl AgentStatus {
+    /// `extension_status` の応答の 1 行から読む。
+    pub fn from_reply(reply: &[u8]) -> Option<Self> {
+        let r: Value = serde_json::from_slice(reply).ok()?;
+        if r.get("ok").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        serde_json::from_value(r.get("result")?.clone()).ok()
+    }
+
+    /// 拡張への知らせ。
+    pub fn event(&self) -> Value {
+        json!({
+            "type": "status",
+            "locked": self.locked,
+            "lock_epoch": self.lock_epoch,
+            "unlock_generation": self.unlock_generation,
+            "policy_version": self.policy_version,
+            "extension_vaults": self.extension_vaults,
+        })
+    }
+}
+
+/// 照会した状態が前と変わったかを見る。
+#[derive(Debug, Default)]
+pub struct StatusTracker {
+    last: Option<AgentStatus>,
+}
+
+impl StatusTracker {
+    /// `status` が前に知らせたものと違えば（初めてのときを含む）、知らせる内容を返す。
+    pub fn observe(&mut self, status: AgentStatus) -> Option<Value> {
+        if self.last.as_ref() == Some(&status) {
+            return None;
+        }
+        let ev = status.event();
+        self.last = Some(status);
+        Some(ev)
+    }
+}
+
+/// 拡張の origin（Chrome がホストを起動するときに最初の引数で渡す）か。`allowed` は登録した拡張の ID。
+///
+/// 同じユーザーのプロセスは同じ引数でホストを起動できるので、守りではない（ADR 0014 の 6）。
+/// マニフェストの `allowed_origins` と食い違う起動を、早めに断るためだけに見る。
+pub fn origin_allowed(arg: &str, allowed: &str) -> bool {
+    arg.strip_prefix("chrome-extension://")
+        .and_then(|r| r.strip_suffix('/'))
+        .is_some_and(|id| id == allowed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_little_endian_and_bounded() {
+        let out = encode_message(&json!({"a": 1})).unwrap();
+        assert_eq!(&out[..4], &7u32.to_le_bytes());
+        assert_eq!(&out[4..], br#"{"a":1}"#);
+        assert_eq!(decode_length(7u32.to_le_bytes()), Ok(7));
+        assert!(decode_length(0u32.to_le_bytes()).is_err());
+        assert!(decode_length((MAX_INCOMING + 1).to_le_bytes()).is_err());
+        assert_eq!(
+            decode_length(MAX_INCOMING.to_le_bytes()),
+            Ok(MAX_INCOMING as usize)
+        );
+        let big = json!("x".repeat(MAX_OUTGOING));
+        assert!(encode_message(&big).is_err());
+    }
+
+    #[test]
+    fn only_three_requests_are_accepted() {
+        assert_eq!(
+            parse_request(br#"{"id":1,"type":"status"}"#),
+            Ok((1, ExtensionRequest::Status))
+        );
+        assert_eq!(
+            parse_request(br#"{"id":2,"type":"lock"}"#),
+            Ok((2, ExtensionRequest::Lock))
+        );
+        let (id, req) = parse_request(
+            br#"{"id":3,"type":"unlock","recipient":"AA==","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{"vault_id":"w","generation":1,"key_epoch":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(id, 3);
+        assert!(matches!(req, ExtensionRequest::Unlock { .. }));
+        for bad in [
+            br#"{"id":1,"type":"decrypt"}"#.as_slice(),
+            br#"{"id":1,"type":"status","cmd":"decrypt"}"#,
+            br#"{"id":1,"type":"status","vaults":[]}"#,
+            br#"{"type":"status"}"#,
+            br#"{"id":1,"type":"unlock","recipient":"AA==","request_nonce":"00","vaults":[]}"#,
+            br#"{"id":1,"type":"unlock","request_nonce":"00112233445566778899aabbccddeeff","vaults":[]}"#,
+            b"not json",
+        ] {
+            assert!(parse_request(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn unparsable_requests_keep_their_id_when_possible() {
+        assert_eq!(request_id(br#"{"id":5,"type":"decrypt"}"#), 5);
+        assert_eq!(request_id(b"?"), 0);
+    }
+
+    #[test]
+    fn agent_lines_use_the_service_protocol() {
+        let l: Value = serde_json::from_slice(&agent_line(&ExtensionRequest::Status, 4)).unwrap();
+        assert_eq!(l, json!({"v": 2, "id": 4, "cmd": "extension_status"}));
+        let l: Value = serde_json::from_slice(&agent_line(&ExtensionRequest::Lock, 5)).unwrap();
+        assert_eq!(l["cmd"], "lock");
+        let req = ExtensionRequest::Unlock {
+            recipient: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into(),
+            request_nonce: "00112233445566778899aabbccddeeff".into(),
+            vaults: vec![ExtensionVaultRef {
+                vault_id: "w".into(),
+                generation: 1,
+                key_epoch: 2,
+            }],
+        };
+        let line = agent_line(&req, 6);
+        // サービスがそのまま解釈できる
+        let parsed = crate::protocol::parse_request_version(&line, 2).unwrap();
+        assert!(matches!(
+            parsed.command,
+            crate::protocol::Command::ExtensionUnlock { .. }
+        ));
+    }
+
+    #[test]
+    fn resend_adds_only_the_helper_proof() {
+        let request = br#"{"v":2,"id":6,"cmd":"extension_unlock","recipient":"AA=="}"#;
+        let reply = br#"{"v":2,"id":6,"ok":false,"error":{"code":"approval_required","approval":{"request":"{}","nonce":"ab","choices":["once"],"expires_in_secs":120,"proof":{"nonce":"ab","choice":"once","signature":"c2ln"}}}}"#;
+        let line = resend_with_proof(request, reply).unwrap();
+        let v: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(
+            v["approval"],
+            json!({"nonce":"ab","choice":"once","signature":"c2ln"})
+        );
+        assert_eq!(v["recipient"], "AA==");
+        // 拒否・失敗（署名なし）では送り直さない
+        let denied = br#"{"v":2,"id":6,"ok":false,"error":{"code":"denied","reason":"rejected","message":"x"}}"#;
+        assert!(resend_with_proof(request, denied).is_none());
+        let unsigned = br#"{"v":2,"id":6,"ok":false,"error":{"code":"approval_required","approval":{"request":"{}","nonce":"ab","choices":["once"],"expires_in_secs":120}}}"#;
+        assert!(resend_with_proof(request, unsigned).is_none());
+    }
+
+    #[test]
+    fn replies_are_reduced_to_result_or_error() {
+        let ok = to_extension(9, br#"{"v":2,"id":1,"ok":true,"result":{"x":1}}"#);
+        assert_eq!(
+            ok,
+            json!({"type":"result","id":9,"ok":true,"result":{"x":1}})
+        );
+        let err = to_extension(
+            9,
+            br#"{"v":2,"id":1,"ok":false,"error":{"code":"denied","reason":"hello_canceled","message":"m","approval":{"request":"secret"}}}"#,
+        );
+        assert_eq!(err["error"]["code"], "denied");
+        assert_eq!(err["error"]["reason"], "hello_canceled");
+        assert!(!err.to_string().contains("secret"));
+        assert_eq!(to_extension(9, b"?")["error"]["code"], "internal");
+    }
+
+    #[test]
+    fn status_is_told_once_per_change() {
+        let reply = |locked: bool, epoch: u64, generation: Option<u64>, version: u64| {
+            json!({"v":2,"id":1,"ok":true,"result":{
+                "locked": locked, "lock_epoch": epoch, "unlock_generation": generation,
+                "policy_version": version, "extension_vaults": ["w"]}})
+            .to_string()
+        };
+        let mut t = StatusTracker::default();
+        let s = |b: String| AgentStatus::from_reply(b.as_bytes()).unwrap();
+        let first = t.observe(s(reply(false, 1, Some(4), 2))).unwrap();
+        assert_eq!(first["type"], "status");
+        assert_eq!(first["unlock_generation"], 4);
+        assert!(t.observe(s(reply(false, 1, Some(4), 2))).is_none());
+        // ロック、解錠し直し（世代が変わる）、ポリシーの変更は、それぞれ知らせる
+        assert!(t.observe(s(reply(true, 2, None, 2))).is_some());
+        assert!(t.observe(s(reply(false, 2, Some(5), 2))).is_some());
+        assert!(t.observe(s(reply(false, 2, Some(5), 3))).is_some());
+        // 失敗の応答は状態として読まない
+        assert!(
+            AgentStatus::from_reply(br#"{"v":2,"ok":false,"error":{"code":"not_enrolled"}}"#)
+                .is_none()
+        );
+    }
+
+    /// MSI が置くマニフェスト（`installer/native-messaging/serk-native-host.json`）が、ホストの名前・
+    /// 実行ファイル・拡張の ID とそろっている。`path` は相対で、マニフェストのフォルダから解決される。
+    #[test]
+    fn installed_manifest_matches_the_host() {
+        let m: Value = serde_json::from_str(include_str!(
+            "../../../installer/native-messaging/serk-native-host.json"
+        ))
+        .unwrap();
+        assert_eq!(m["name"], HOST_NAME);
+        assert_eq!(m["path"], HOST_EXE);
+        assert_eq!(m["type"], "stdio");
+        assert_eq!(
+            m["allowed_origins"],
+            json!([format!("chrome-extension://{EXTENSION_ID}/")])
+        );
+    }
+
+    #[test]
+    fn origin_must_be_the_registered_extension() {
+        assert!(origin_allowed("chrome-extension://abc/", "abc"));
+        assert!(!origin_allowed("chrome-extension://abcd/", "abc"));
+        assert!(!origin_allowed("chrome-extension://abc", "abc"));
+        assert!(!origin_allowed("--parent-window=0", "abc"));
+    }
+}

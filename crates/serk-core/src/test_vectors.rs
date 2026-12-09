@@ -1154,6 +1154,26 @@ pub const TOTP_REJECTED: &[(&str, &str)] = &[
     ),
 ];
 
+/// 常駐エージェントから拡張へ Vault Key を渡すときの包み方（[`crate::transfer`]。ADR 0014 の 6）。
+/// ネイティブ（常駐エージェント）と WASM（拡張）で同じ値になることを確かめる。
+pub mod key_transfer {
+    /// 受取先（拡張）の使い捨ての秘密鍵。
+    pub const RECIPIENT_SECRET: [u8; 32] = [0x11; 32];
+    pub const RECIPIENT_PUBLIC_HEX: &str =
+        "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13";
+    /// 包む側（常駐エージェント）の使い捨ての秘密鍵。
+    pub const SENDER_SECRET: [u8; 32] = [0x22; 32];
+    pub const NONCE: [u8; 24] = [0x33; 24];
+    pub const VAULT_KEY: [u8; 32] = [0x44; 32];
+    pub const VAULT_ID: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
+    pub const GENERATION: u64 = 2;
+    pub const KEY_EPOCH: u64 = 3;
+    pub const REQUEST_NONCE: &str = "00112233445566778899aabbccddeeff";
+    /// 受取先の公開鍵の指紋（`transfer::recipient_fingerprint`）。
+    pub const RECIPIENT_FINGERPRINT: &str = "d19b f3f0 8278 2c87";
+    pub const WRAPPED: &str = "v1:x25519-xchacha20poly1305:D6poTtKIZ7l_Smot7l34zpdOdrcBjj8iocTPJnhXDyA:MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz:7Uu6eh2jIliiXgmfnOKctTrusasPRsiZvfAmdMQpei3iHHdgKY4Nj6dC2JodGtZs";
+}
+
 /// 16 進文字列をバイト列にする（golden vector の定数専用。不正な入力は空のバイトとして扱う）。
 pub fn decode_hex(s: &str) -> Vec<u8> {
     s.as_bytes()

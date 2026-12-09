@@ -254,6 +254,20 @@ message table（`res/serk-agent-messages.mc`。ID 1 の本文は `%1`）を埋�
   Vault（`require_prompt_every_time` と `allow_timed_grant` の両方が真）を全件足す。20 件を超えると全件を出せないので
   `bad_request`。承認の要求が 32 KiB（承認ヘルパーの上限）を超えても `bad_request`
 - user モードの `set_policy` は `unsupported`。user モードは `allow_timed_grant` を見ない
+
+### ブラウザ拡張（サービスモードだけ。ADR 0014 の 6、#112）
+
+- ポリシーの Vault ごとの `expose_to_extension: true`（既定は `false`）で、その Vault の鍵をブラウザ拡張に渡してよいことにする。
+  高機密の Vault（`require_prompt_every_time`）は真でも渡さない。`default_vault` には書けない。`set_policy` の承認の
+  画面に、拡張に出す Vault を全件出すので、`set_policy` で設定できるのは 20 件まで（超えると `bad_request`。ポリシーの形の上限は
+  拡張用のセッションの範囲と同じ 100 件）
+- `extension_status`：`locked`・`lock_epoch`・`unlock_generation`・`policy_version`・`extension_vaults`（承認なし）
+- `extension_unlock`：`recipient`（拡張の使い捨ての X25519 の公開鍵、base64）・`request_nonce`（小文字の 16 進 32 桁）・`vaults`
+  （`vault_id`・`generation`・`key_epoch` の一覧、1〜100 件）。拡張に出さない Vault を含めば `denied`。承認の要求の形は
+  `serk-extension-unlock-request/v1`（署名の区切りもほかの承認と別）。署名つきの送り直しで、署名の対象の公開鍵で鍵を包み、
+  `vaults[].wrapped` に返す（鍵が無い世代は `null`）。ロック中なら、同じ承認で常駐エージェントも解錠する（`agent_unlocked`）
+- ホストは `serk-native-host.exe`。MSI が `%ProgramFiles%\serk\serk-native-host.json` を置き、
+  `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\serk.agent` に登録する。user モード（`HKCU`）の登録は作らない
 - WSL の CLI からは `serk agent set-policy <policy.json のパス> [--version <n>]` で送る（#84）。CLI は、送る前に
   ファイルが 64 KiB 以下の UTF-8 の JSON のオブジェクトで、一番上のキーがポリシーのもの（`unlock_timeout_secs`・
   `max_grant_secs`・`unlock_method`・`default_vault`・`vaults`）であることを確かめる。ポリシーは Windows ユーザーごとなので、

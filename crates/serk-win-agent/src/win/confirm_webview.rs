@@ -85,9 +85,11 @@ const WM_END: u32 = WM_APP + 0x61;
 const WM_VERIFIED: u32 = WM_APP + 0x62;
 const WM_FOCUS: u32 = WM_APP + 0x63;
 
-/// 窓の大きさ（96 dpi のとき）。
+/// 窓の大きさ（96 dpi のとき。枠とタイトルバーを含む）。高さは、高機密の Vault の時間付きの承認（本文の
+/// 6 行と、時間付きを選んだときの範囲の行）が、スクロールせずに収まる見込みの大きさ（#67 の見た目の
+/// 仕上げ。Linux の Chromium で 544×441 の表示域で確かめた。収まらないときは本文だけがスクロールする）。
 const WIDTH: i32 = 560;
-const HEIGHT: i32 = 420;
+const HEIGHT: i32 = 480;
 
 /// 窓のクラス名とタイトル（TaskDialog の確認のウィンドウと同じタイトル）。
 const CLASS: PCWSTR = w!("serk-confirm-webview");

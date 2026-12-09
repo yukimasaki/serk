@@ -23,7 +23,8 @@ import { COST_LOWERED, COST_OUT_OF_RANGE, UserError, readMasterState } from "@we
 import { KnownRevisions } from "@web/vault/knownRevisions";
 import type { ItemPayload, VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
-import { match_item } from "@web/wasm/pkg/serk_wasm.js";
+import { TransferKeypair, match_item } from "@web/wasm/pkg/serk_wasm.js";
+import { AgentError, AgentLink, type AgentStatus, type AgentVaultRef, type NativePort } from "./agentLink";
 import { Autofill, type FillableItem, type ItemSource, type Pages } from "./autofill/autofill";
 import { loginValues } from "./autofill/match";
 import { ChromeKnownStorage } from "./knownStore";
@@ -69,6 +70,8 @@ export type Platform = {
   pages?: Pages;
   /** 候補の ID を作る（テストでは差し替える）。 */
   newId?: () => string;
+  /** 常駐エージェントのホストにつなぐ（`chrome.runtime.connectNative`。ADR 0014 の 6）。無ければつながない。 */
+  connectNative?: () => NativePort;
 };
 
 const NO_PAGES: Pages = {
@@ -103,6 +106,14 @@ export const VAULT_MISSING = "選んだ Vault が見つかりません。削除�
 export const UNDECRYPTABLE = "復号できないアイテムがあります。";
 export const NO_VAULT = "開ける Vault がありません。Vault を選び直してください。";
 export const ITEM_NOT_FOUND = "アイテムが見つかりません。";
+export const LOCKED_AGENT = "常駐エージェントがロックされたため、ロックしました。";
+export const AGENT_DISCONNECTED = "常駐エージェントとのつなぎが切れたため、ロックしました。";
+export const AGENT_POLICY_CHANGED = "常駐エージェントのポリシーで、拡張に出す Vault が変わりました。ログインし直してください。";
+export const AGENT_UNAVAILABLE = "常駐エージェントにつながりません。Windows の serk のサービスが動いているかを確かめてください。";
+export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault があります。WSL で serk unlock を流して、鍵を預け直してください。";
+export const AGENT_HELLO_ONLY = "常駐エージェントにつないでいるので、Windows Hello でロックを解除してください。";
+export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
+export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
 
 type Selecting = {
   api: ApiClient;
@@ -200,6 +211,12 @@ export class Controller {
   private sending = new Set<string>();
   /** アイテムごとの入力の設定（`chrome.storage.local`）。 */
   private itemOptions = new Map<string, ItemOptions>();
+  /** 常駐エージェントとのつなぎ（つなぐ形のアカウントと、ログインのときだけ開く）。 */
+  private link: AgentLink | null = null;
+  /** 常駐エージェントに鍵を求めているあいだの、受取先の指紋（表示だけ）。 */
+  private agentFingerprint: string | null = null;
+  /** 常駐エージェントから鍵を受け取ったときの、常駐エージェントの状態。変わったらロックする。 */
+  private agentSession: { lockEpoch: number; unlockGeneration: number; policyVersion: number } | null = null;
   private readonly autofill: Autofill;
   private readonly itemSource: ItemSource = {
     fillable: () => this.fillable(),
@@ -239,6 +256,8 @@ export class Controller {
     this.settings = parseSettings(got[LOCAL_SETTINGS]);
     this.itemOptions = parseItemOptions(got[LOCAL_ITEM_OPTIONS]);
     this.account = parseAccount(got[LOCAL_ACCOUNT]);
+    // つなぐ形なら、ホストを起こしておく（Port を開いておくと、service worker が止められない。状態は後で届く）
+    if (this.account?.agent) void this.agentLink()?.open();
     if (this.account) {
       await this.openKnown(this.account);
       this.api = this.makeApi(this.account);
@@ -247,7 +266,8 @@ export class Controller {
     const unlock = parseUnlock(s[SESSION_UNLOCK]);
     const lastActiveAt = typeof s[SESSION_LAST_ACTIVE] === "number" ? s[SESSION_LAST_ACTIVE] : 0;
     const account = this.account;
-    if (!unlock || !account || account.refreshToken === null || !this.api) {
+    // つなぐ形では、起きたときに鍵を戻さない（保存場所に鍵を置かない。置いてあっても使わずに消す。ADR 0014 の 5）
+    if (!unlock || !account || account.agent || account.refreshToken === null || !this.api) {
       if (s[SESSION_UNLOCK] !== undefined) await session.remove([SESSION_UNLOCK]);
       wipeUnlock(unlock);
       return;
@@ -321,8 +341,13 @@ export class Controller {
         case "unlock":
           await this.enqueue(() => this.unlock(req.password, req.secretKey));
           break;
+        case "unlockAgent":
+          await this.enqueue(() => this.unlockAgent());
+          break;
         case "lock":
           await this.lock(null);
+          // つなぐ形では、利用者のロックを常駐エージェントにも送る（ADR 0014 の 5・6）
+          if (this.account?.agent) await this.link?.lock();
           break;
         case "sync":
           if (!this.keyring) throw new UserError("ロックされています。");
@@ -375,7 +400,239 @@ export class Controller {
     }
     // 解錠やログインの途中（鍵導出・応答の待ち）でも、その結果を使わせない。
     await this.lock(this.keyring || this.selecting ? LOCKED_DEVICE : null);
+    if (this.account?.agent) await this.link?.lock();
   }
+
+  // ---- 常駐エージェント（ADR 0014 の 6） ----
+
+  private agentLink(): AgentLink | null {
+    const connect = this.platform.connectNative;
+    if (!connect) return null;
+    this.link ??= new AgentLink(connect, {
+      onStatus: (status) => void this.onAgentStatus(status),
+      onDisconnect: () => void this.onAgentDisconnect(),
+    });
+    return this.link;
+  }
+
+  /**
+   * 常駐エージェントの状態が変わった。鍵を受け取ったあとに、ロックされた・ロックか解錠の世代が変わった・
+   * ポリシーの版が変わった、のどれかなら、確かめずにロックする（ロックは安全側の操作）。
+   */
+  private async onAgentStatus(status: AgentStatus): Promise<void> {
+    const s = this.agentSession;
+    if (!this.account?.agent || !this.keyring || !s) return;
+    // ロックしていれば解錠の世代は null なので（`parseStatus` が確かめる）、世代の照合でロックも分かる
+    if (status.lockEpoch !== s.lockEpoch || status.unlockGeneration !== s.unlockGeneration) {
+      await this.lock(LOCKED_AGENT);
+    } else if (status.policyVersion !== s.policyVersion) {
+      await this.lock(sameIds(status.extensionVaults, agentScopeOf(this.account)) ? LOCKED_AGENT : AGENT_POLICY_CHANGED);
+    }
+  }
+
+  /** つなぎが切れた。つなぐ形で解錠していたらロックする。つなぎ直しただけでは解錠しない。 */
+  private async onAgentDisconnect(): Promise<void> {
+    if (this.account?.agent && this.keyring) await this.lock(AGENT_DISCONNECTED);
+  }
+
+  /** ログインのときに、つなぐ形にするか。常駐エージェントがあり、拡張に出す Vault をポリシーで決めていれば状態を返す。 */
+  private async agentForLogin(): Promise<AgentStatus | null> {
+    const link = this.agentLink();
+    if (!link) return null;
+    const status = await link.open();
+    if (status && status.extensionVaults.length > 0) return status;
+    // ホストはあるが応答が遅い：黙って拡張だけの形に落とさず、やり直してもらう
+    if (!status && link.timedOut) throw new UserError(AGENT_SLOW);
+    // 常駐エージェントが無いか、拡張に出す Vault を決めていない：拡張だけで解錠する形にする。
+    // つなぐ形の鍵を持っていたら、ロックの知らせが届かなくなる前にロックする
+    if (this.account?.agent && this.keyring) await this.lock(AGENT_DISCONNECTED);
+    link.close();
+    return null;
+  }
+
+  /**
+   * つなぐ形のログインの続き（普通のセッションでログインしたあと）。選ぶ画面は出さず、常駐エージェントの
+   * ポリシーで拡張に出す Vault（このアカウントにあるもの）で拡張用のセッションを発行し、普通のセッションを
+   * ログアウトする。Vault の鍵は開かない（Master Key で開かず、常駐エージェントから受け取る）。Secret Key は置かない。
+   */
+  private async loginWithAgent(args: {
+    api: ApiClient;
+    fullTokens: Selecting["fullTokens"];
+    base: Pick<StoredAccount, "serverUrl" | "email" | "kdf" | "masterKdf">;
+    status: AgentStatus;
+    epoch: number;
+  }): Promise<void> {
+    const { api, fullTokens, base, status, epoch } = args;
+    const prev = this.account;
+    const prevApi = this.api;
+    const same = !!prev && prev.serverUrl === base.serverUrl && prev.email.toLowerCase() === base.email.toLowerCase();
+    const onServer = new Set((await listVaults(api)).map((v) => v.id));
+    this.check(epoch);
+    const ids = status.extensionVaults.filter((id) => onServer.has(id)).slice(0, MAX_SCOPE_VAULTS);
+    if (ids.length === 0) throw new UserError(AGENT_NO_VAULT);
+    const issued = await api.issueExtensionSession(ids, this.platform.deviceName, same ? prev.sessionId : null);
+    void this.discardSession(base.serverUrl, api, fullTokens.current, false);
+    const account: StoredAccount = {
+      ...base,
+      secretKey: null,
+      refreshToken: issued.refresh_token,
+      sessionId: issued.session_id,
+      vaultIds: ids,
+      agent: true,
+      agentScope: [...status.extensionVaults],
+    };
+    const known = await this.knownOf(account);
+    this.epoch += 1;
+    this.resetUnlocked();
+    this.platform.clearLockSchedule();
+    await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
+    this.notices = [];
+    this.adoptAccount(account, known, { accessToken: issued.access_token, refreshToken: issued.refresh_token });
+    if (!same && prev !== null) {
+      await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
+    }
+    await this.saveAccount();
+  }
+
+  /**
+   * 常駐エージェントから範囲の Vault の鍵を受け取って解錠する（Windows Hello の承認が出る）。
+   *
+   * 使い捨ての X25519 の鍵の組を WASM の中で作り、公開鍵・要求のノンス・Vault の ID と世代を送る。包んだ鍵は
+   * 鍵束の中で開き、保存場所には置かない。受け取った鍵は、確認済みの基準と照らし、Vault の名前を復号できた
+   * （その Vault の鍵だと確かめられた）ものだけを使う。
+   */
+  private async unlockAgent(): Promise<void> {
+    const account = this.account;
+    const api = this.api;
+    if (!account || !api || account.refreshToken === null) throw new UserError("ログインし直してください。");
+    if (!account.agent) throw new UserError("常駐エージェントにつないでいません。");
+    // つなぐのを待つあいだのロックも見落とさない
+    const epoch = this.epoch;
+    const link = this.agentLink();
+    const status = link ? await link.open() : null;
+    if (!link || !status) throw new UserError(AGENT_UNAVAILABLE);
+    this.check(epoch);
+    if (!sameIds(status.extensionVaults, agentScopeOf(account))) {
+      // 範囲が変わった：拡張用のセッションを発行し直す（マスターパスワードと Secret Key でのログインが要る）
+      await this.expireForRelogin(AGENT_POLICY_CHANGED);
+      throw new UserError(AGENT_POLICY_CHANGED);
+    }
+    if (!api.signedIn) {
+      const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
+      const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
+      api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
+    }
+    const known = await this.openKnown(account);
+    const states = new Map<string, VaultView["state"]>();
+    const servers = new Map<string, ServerVault>();
+    const refs: AgentVaultRef[] = [];
+    for (const id of account.vaultIds) {
+      let v: ServerVault;
+      try {
+        v = await api.vault(id);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          states.set(id, "missing");
+          continue;
+        }
+        throw err;
+      }
+      this.check(epoch);
+      if (isKeyRollback(known, v)) {
+        states.set(id, "rollback");
+        continue;
+      }
+      servers.set(id, v);
+      refs.push({ vaultId: id, generation: v.generation, keyEpoch: v.key_epoch });
+    }
+    if (refs.length === 0) throw new UserError(NO_VAULT);
+    const pair = new TransferKeypair();
+    let temp: Keyring | null = Keyring.vault_only();
+    try {
+      // 承認の画面の「受取先の指紋」と見比べられるよう、求めているあいだポップアップに出す
+      this.agentFingerprint = pair.fingerprint();
+      const nonce = randomHex(16);
+      const recipient = pair.public_key();
+      let result;
+      try {
+        result = await link.unlock(recipient, nonce, refs);
+      } catch (err) {
+        throw err instanceof AgentError ? new UserError(describeAgentError(err)) : err;
+      } finally {
+        recipient.fill(0);
+      }
+      this.check(epoch);
+      const epochs = new Map<string, number>();
+      const names = new Map<string, string | null>();
+      let stale = false;
+      for (const r of result.vaults) {
+        const v = servers.get(r.vaultId)!;
+        if (r.wrapped === null) {
+          stale = true;
+          states.set(r.vaultId, "needsUnlock");
+          continue;
+        }
+        let name: string | null = null;
+        try {
+          temp.import_transferred(pair, r.vaultId, BigInt(r.generation), BigInt(r.keyEpoch), nonce, r.wrapped);
+          name = decryptName(temp, v);
+        } catch {
+          name = null;
+        }
+        if (name === null) {
+          // 開けない・その Vault の鍵ではない（名前を復号できない）
+          temp.forget_vault(r.vaultId);
+          states.set(r.vaultId, "needsUnlock");
+          continue;
+        }
+        known.noteVault(v.id, v.key_epoch, v.version);
+        states.set(r.vaultId, "ok");
+        epochs.set(r.vaultId, r.keyEpoch);
+        names.set(r.vaultId, name);
+      }
+      if (epochs.size === 0) throw new UserError(stale ? AGENT_KEY_STALE : NO_VAULT);
+
+      this.resetUnlocked();
+      this.epoch += 1;
+      this.keyring = temp;
+      temp = null;
+      this.keyEpochs = epochs;
+      this.vaultStates = states;
+      this.vaultNames = names;
+      this.agentSession = {
+        lockEpoch: result.lockEpoch,
+        unlockGeneration: result.unlockGeneration,
+        policyVersion: result.policyVersion,
+      };
+      this.notices = noticesFor(states);
+      if (stale) this.notices.push(AGENT_KEY_STALE);
+      await this.touch();
+    } finally {
+      this.agentFingerprint = null;
+      pair.clear();
+      pair.free();
+      temp?.clear();
+      temp?.free();
+    }
+    await this.syncNow(this.epoch);
+  }
+
+  /** 拡張用のセッションを失効させ、ログインし直してもらう（アカウントの設定は残す）。 */
+  private async expireForRelogin(reason: string): Promise<void> {
+    const account = this.account;
+    if (!account) return;
+    const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
+    const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
+    const pending = account.refreshToken
+      ? await this.addRevocation(account.serverUrl, { accessToken: access, refreshToken: account.refreshToken }, true)
+      : null;
+    this.api?.clearTokens();
+    this.account = { ...account, refreshToken: null };
+    await this.saveAccount();
+    await this.lock(reason);
+    if (pending) void this.sendOne(pending);
+  }
+
 
   /** 鍵束がその Vault の Vault Key を持っているか（テストで、選ばなかった Vault の鍵を捨てたことを確かめる）。 */
   holdsVaultKey(vaultId: string): boolean {
@@ -428,6 +685,8 @@ export class Controller {
       notices: [...this.notices],
       syncing: this.pendingSyncs > 0,
       matches: this.keyring ? this.autofill.matches() : [],
+      agent: account?.agent ? (this.link?.connected ? "connected" : "disconnected") : null,
+      agentFingerprint: this.agentFingerprint,
     };
   }
 
@@ -506,6 +765,19 @@ export class Controller {
       const master = await readMasterState(api);
       if (same && prev.masterKdf !== null && (master.kdf === null || !atLeast(master.kdf, prev.masterKdf))) {
         throw new UserError(COST_LOWERED);
+      }
+      // Windows の常駐エージェントがあり、拡張に出す Vault をポリシーで決めていれば、つなぐ形にする（ADR 0014 の 2・6）
+      const agentStatus = await this.agentForLogin();
+      this.check(epoch);
+      if (agentStatus) {
+        await this.loginWithAgent({
+          api,
+          fullTokens,
+          base: { serverUrl, email, kdf, masterKdf: master.kdf },
+          status: agentStatus,
+          epoch,
+        });
+        return;
       }
       keyring = buildKeyring(stage, master.kdf);
       const account: StoredAccount = {
@@ -664,6 +936,8 @@ export class Controller {
     const account = this.account;
     const api = this.api;
     if (!account || !api || account.refreshToken === null) throw new UserError("ログインし直してください。");
+    // つなぐ形のロックの解除は Windows Hello だけで行う（鍵を保存場所に置かない形を崩さない。ADR 0014 の 2・5）
+    if (account.agent) throw new UserError(AGENT_HELLO_ONLY);
     if (password === "") throw new UserError("マスターパスワードを入力してください。");
     const secretKey = this.secretKeyFrom(secretKeyText, account);
     const epoch = this.epoch;
@@ -897,6 +1171,7 @@ export class Controller {
       this.keyring.free();
       this.keyring = null;
     }
+    this.agentSession = null;
     this.keyEpochs = new Map();
     this.vaultStates = new Map();
     this.vaultNames = new Map();
@@ -922,6 +1197,7 @@ export class Controller {
       ? await this.addRevocation(account.serverUrl, { accessToken: access, refreshToken: account.refreshToken }, true)
       : null;
     this.itemOptions = new Map();
+    this.link?.close();
     await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS]);
     await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
     if (pending) await this.sendOne(pending);
@@ -1020,6 +1296,8 @@ export class Controller {
   private async persistKeys(epoch: number): Promise<void> {
     const keyring = this.keyring;
     if (!keyring || epoch !== this.epoch) return;
+    // つなぐ形では、受け取った鍵を保存場所に置かない（同期で鍵の世代が替わったときも。ADR 0014 の 5）
+    if (this.account?.agent) return;
     const record: StoredUnlock = { mode: "standalone", vaultKeys: {} };
     for (const [id, keyEpoch] of this.keyEpochs) {
       const key = keyring.export_vault_key(id);
@@ -1270,4 +1548,40 @@ function noticesFor(states: Map<string, VaultView["state"]>): string[] {
   if (values.includes("rollback")) out.push(ROLLBACK);
   if (values.includes("needsUnlock")) out.push("開けない Vault があります。");
   return out;
+}
+
+/** ログインのときにポリシーが拡張に出すとしていた Vault（前の版のアカウントは範囲そのもの）。 */
+function agentScopeOf(account: StoredAccount): string[] {
+  return account.agentScope ?? account.vaultIds;
+}
+
+function sameIds(a: string[], b: string[]): boolean {
+  const x = new Set(a);
+  return x.size === new Set(b).size && b.every((id) => x.has(id));
+}
+
+function randomHex(bytes: number): string {
+  const b = crypto.getRandomValues(new Uint8Array(bytes));
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** 常駐エージェントが断った理由を、利用者に見せる文にする。 */
+function describeAgentError(err: AgentError): string {
+  switch (err.code) {
+    case "denied":
+      if (err.reason === "rejected" || err.reason === "hello_canceled") return "承認されませんでした。";
+      if (err.reason === "timeout") return "承認の画面が時間切れになりました。";
+      return "承認されませんでした。";
+    case "locked":
+      return "承認のあいだに常駐エージェントがロックされました。もう一度試してください。";
+    case "not_enrolled":
+      return "この Windows ユーザーは常駐エージェントに登録されていません。";
+    case "hello_unavailable":
+      return "Windows Hello を使えません。";
+    case "disconnected":
+    case "timeout":
+      return AGENT_UNAVAILABLE;
+    default:
+      return "常駐エージェントで解錠できませんでした。";
+  }
 }

@@ -41,6 +41,16 @@ export type StoredAccount = {
   sessionId: string | null;
   /** 拡張に出す Vault の ID（名前は置かない）。 */
   vaultIds: string[];
+  /**
+   * 常駐エージェントにつなぐ形か（ADR 0014 の 6）。真なら、範囲は常駐エージェントのポリシーで決まり、鍵は
+   * 常駐エージェントから受け取って保存場所に置かない。Secret Key も置かない。無ければ偽（拡張だけで解錠する形）。
+   */
+  agent?: boolean;
+  /**
+   * つなぐ形で、ログインのときに常駐エージェントのポリシーが拡張に出すとしていた Vault の ID（このアカウントに無いものを含む）。
+   * ロックの解除のときにポリシーの一覧と比べ、変わっていればログインし直してもらう。
+   */
+  agentScope?: string[];
 };
 
 /** `chrome.storage.session` の `unlock`（拡張だけで解錠した形）。 */
@@ -137,6 +147,12 @@ export function parseAccount(value: unknown): StoredAccount | null {
   if (a.sessionId !== null && typeof a.sessionId !== "string") return null;
   if (!Array.isArray(a.vaultIds) || !a.vaultIds.every((id) => typeof id === "string")) return null;
   if (a.masterKdf !== null && !isObject(a.masterKdf)) return null;
+  if (a.agent !== undefined && typeof a.agent !== "boolean") return null;
+  // つなぐ形では Secret Key を置かない。置いてあれば読まない（書き換えられた値を使わない）
+  if (a.agent === true && a.secretKey !== null) return null;
+  if (a.agentScope !== undefined && (!Array.isArray(a.agentScope) || !a.agentScope.every((id) => typeof id === "string"))) {
+    return null;
+  }
   return a as unknown as StoredAccount;
 }
 

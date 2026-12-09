@@ -32,6 +32,8 @@ pub const DEFAULT_MAX_GRANT: Duration = Duration::from_secs(15 * 60);
 pub const MAX_UNLOCK_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// `display_name` の上限（文字数）。
 pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
+/// 拡張に出せる Vault の数の上限。サーバの拡張用のセッションの範囲の上限（1〜100 件）と同じ。
+pub const MAX_EXTENSION_VAULTS: usize = 100;
 
 /// 解錠のときに Windows Hello をどう使うか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -72,6 +74,12 @@ pub struct VaultPolicy {
     /// 見ない（`max_grant_secs` の範囲で、高機密の Vault にも時間付きの許可を提示する）。
     #[serde(default)]
     pub allow_timed_grant: bool,
+    /// サービスモードで、この Vault の鍵をブラウザ拡張に渡してよいか（ADR 0014 の 6）。
+    ///
+    /// 既定は偽。高機密の Vault（`require_prompt_every_time`）では、真でも渡さない。`default_vault` には
+    /// 書けない（拡張に出す Vault は、ID で 1 つずつ書く）。user モードは見ない（拡張につながない）。
+    #[serde(default)]
+    pub expose_to_extension: bool,
 }
 
 /// エージェント全体のポリシー。
@@ -111,6 +119,12 @@ pub enum PolicyError {
     VaultId,
     #[error("display_name は 1〜{MAX_DISPLAY_NAME_CHARS} 文字で、制御文字を含めないでください")]
     DisplayName,
+    #[error(
+        "default_vault に expose_to_extension は書けません（拡張に出す Vault は vaults に ID で書いてください）"
+    )]
+    DefaultExtension,
+    #[error("拡張に出す Vault（expose_to_extension）は {MAX_EXTENSION_VAULTS} 件までです")]
+    TooManyExtensionVaults,
 }
 
 #[derive(Deserialize)]
@@ -160,19 +174,36 @@ impl PolicyConfig {
         }
         let default_vault = f.default_vault.unwrap_or_default();
         check_display_name(&default_vault)?;
+        if default_vault.expose_to_extension {
+            return Err(PolicyError::DefaultExtension);
+        }
         for (id, p) in &f.vaults {
             if !is_valid_id(id) {
                 return Err(PolicyError::VaultId);
             }
             check_display_name(p)?;
         }
-        Ok(Self {
+        let config = Self {
             unlock_timeout,
             max_grant,
             unlock_method: f.unlock_method.unwrap_or_default(),
             default_vault,
             vaults: f.vaults,
-        })
+        };
+        if config.extension_vaults().len() > MAX_EXTENSION_VAULTS {
+            return Err(PolicyError::TooManyExtensionVaults);
+        }
+        Ok(config)
+    }
+
+    /// ブラウザ拡張に鍵を渡してよい Vault の ID（`expose_to_extension` が真で、高機密でないもの）。
+    /// ID の順に並ぶ。
+    pub fn extension_vaults(&self) -> Vec<&str> {
+        self.vaults
+            .iter()
+            .filter(|(_, p)| p.expose_to_extension && !p.require_prompt_every_time)
+            .map(|(id, _)| id.as_str())
+            .collect()
     }
 
     /// ポリシーの MAC が無い・合わないときに使う、安全側のポリシー。
@@ -189,6 +220,7 @@ impl PolicyConfig {
                 require_prompt_every_time: true,
                 display_name: None,
                 allow_timed_grant: false,
+                expose_to_extension: false,
             },
             vaults: BTreeMap::new(),
         }
@@ -203,6 +235,42 @@ impl PolicyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_vaults_are_listed_by_id_and_never_sensitive() {
+        let p = PolicyConfig::from_json(
+            br#"{"vaults":{
+                "web":{"expose_to_extension":true},
+                "prod":{"require_prompt_every_time":true,"expose_to_extension":true},
+                "dev":{}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(p.extension_vaults(), vec!["web"]);
+        assert!(
+            PolicyConfig::from_json(b"{}")
+                .unwrap()
+                .extension_vaults()
+                .is_empty()
+        );
+        assert_eq!(
+            PolicyConfig::from_json(br#"{"default_vault":{"expose_to_extension":true}}"#),
+            Err(PolicyError::DefaultExtension)
+        );
+        let many: BTreeMap<String, serde_json::Value> = (0..=MAX_EXTENSION_VAULTS)
+            .map(|i| {
+                (
+                    format!("v{i}"),
+                    serde_json::json!({"expose_to_extension": true}),
+                )
+            })
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({ "vaults": many })).unwrap();
+        assert_eq!(
+            PolicyConfig::from_json(&body),
+            Err(PolicyError::TooManyExtensionVaults)
+        );
+    }
 
     #[test]
     fn empty_object_gives_defaults() {

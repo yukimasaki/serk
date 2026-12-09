@@ -300,12 +300,15 @@ impl core::fmt::Debug for FirstStage {
 impl FirstStage {
     /// Auth Key（`serk/v1/auth-key`）。第 2 段の有無に関係なく同じ値。
     pub fn auth_key(&self) -> Result<AuthKey> {
-        Ok(AuthKey::from_bytes(*expand(&self.prk, AUTH_KEY_LABEL)?))
+        Ok(AuthKey::from_array(&*expand(&self.prk, AUTH_KEY_LABEL)?))
     }
 
     /// v1 の Master Key（第 2 段なし。`serk/v1/master-key`）。
     pub fn master_key_v1(&self) -> Result<MasterKey> {
-        Ok(MasterKey::from_bytes(*expand(&self.prk, MASTER_KEY_LABEL)?))
+        Ok(MasterKey::from_array(&*expand(
+            &self.prk,
+            MASTER_KEY_LABEL,
+        )?))
     }
 
     /// v2 の Master Key（第 2 段を `params` で計算する）。
@@ -317,7 +320,7 @@ impl FirstStage {
         let mut s2 = Zeroizing::new([0u8; KEY_LEN]);
         argon2id_into(seed.as_ref(), &params.salt, &params.cost(), &mut s2)?;
         let prk2 = extract(&self.secret_key, &s2);
-        Ok(MasterKey::from_bytes(*expand(&prk2, MASTER_KEY_V2_LABEL)?))
+        Ok(MasterKey::from_array(&*expand(&prk2, MASTER_KEY_V2_LABEL)?))
     }
 }
 
