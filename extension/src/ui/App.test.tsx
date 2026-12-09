@@ -19,6 +19,7 @@ function view(patch: Partial<View>): View {
     syncing: false,
     matches: [],
     agent: null,
+    agentFingerprint: null,
     ...patch,
   };
 }
@@ -138,5 +139,30 @@ describe("App", () => {
       await waitFor(() => expect(b.sent.filter((r) => r.type === "candidates")).toHaveLength(2));
       expect(b.sent).toContainEqual({ type: "setItemOptions", vaultId: "v1", itemId: "i1", fillOnly: true, hostOnly: false });
     });
+  });
+
+  it("常駐エージェントの承認を待つあいだ、受取先の指紋を出す（#135）", async () => {
+    let release: (r: Response) => void = () => undefined;
+    const locked = view({ status: "locked", email: "user@example.com", agent: "connected" });
+    const sent: Request[] = [];
+    const b: Bridge = {
+      send: vi.fn(async (req: Request): Promise<Response> => {
+        sent.push(req);
+        if (req.type === "unlockAgent") return new Promise<Response>((r) => (release = r));
+        if (req.type === "getState" && sent.some((x) => x.type === "unlockAgent")) {
+          return { ok: true as const, view: { ...locked, agentFingerprint: "d19b f3f0 8278 2c87" } };
+        }
+        return { ok: true as const, view: locked };
+      }),
+      requestHost: vi.fn(async () => true),
+      activeTab: vi.fn(async () => 7),
+      close: vi.fn(),
+    };
+    render(<App bridge={b} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Windows Hello でロックを解除" }));
+    expect(await screen.findByText("d19b f3f0 8278 2c87", {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(screen.getByText(/承認の画面の「受取先の指紋」と同じときだけ/)).toBeInTheDocument();
+    release({ ok: true, view: view({ status: "unlocked", agent: "connected" }) });
+    await waitFor(() => expect(screen.queryByText("d19b f3f0 8278 2c87")).toBeNull());
   });
 });

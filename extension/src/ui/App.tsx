@@ -8,6 +8,9 @@ const input = "w-full rounded border border-gray-300 px-2 py-1 text-sm";
 const button = "rounded bg-gray-900 px-3 py-1 text-sm text-white disabled:opacity-50";
 const subtle = "rounded border border-gray-300 px-3 py-1 text-sm disabled:opacity-50";
 
+/** 承認を待つあいだに状態を読み直す間隔。 */
+const AGENT_POLL_MS = 500;
+
 export function App({ bridge }: { bridge: Bridge }) {
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -36,6 +39,33 @@ export function App({ bridge }: { bridge: Bridge }) {
     [bridge],
   );
   const send = useCallback(async (req: Request): Promise<boolean> => (await sendFull(req))?.ok ?? false, [sendFull]);
+
+  // 常駐エージェントに鍵を求めているあいだ（承認の画面を出しているあいだ）は、状態を読み直して受取先の指紋を出す（#135）。
+  const [waitingAgent, setWaitingAgent] = useState(false);
+  useEffect(() => {
+    if (!waitingAgent) return;
+    let active = true;
+    const timer = setInterval(() => {
+      void bridge.send({ type: "getState" }).then(
+        (res) => {
+          if (active) setView(res.view);
+        },
+        () => undefined,
+      );
+    }, AGENT_POLL_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [bridge, waitingAgent]);
+  const unlockAgent = useCallback(async () => {
+    setWaitingAgent(true);
+    try {
+      await send({ type: "unlockAgent" });
+    } finally {
+      setWaitingAgent(false);
+    }
+  }, [send]);
 
   // 解錠しているあいだ、開いているタブの候補を求める（ポップアップを開いたとき・解錠したとき）。
   const unlocked = view?.status === "unlocked";
@@ -129,7 +159,7 @@ export function App({ bridge }: { bridge: Bridge }) {
     body = (
       <>
         {view.agent !== null ? (
-          <AgentUnlock view={view} busy={busy} onUnlock={() => void send({ type: "unlockAgent" })} />
+          <AgentUnlock view={view} busy={busy} onUnlock={() => void unlockAgent()} />
         ) : (
           <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
         )}
@@ -154,6 +184,7 @@ export function App({ bridge }: { bridge: Bridge }) {
           busy={busy}
           send={send}
           onReselect={() => setReselect(true)}
+          onUnlockAgent={() => void unlockAgent()}
           onOptions={(req) => void send(req).then(() => setRefresh((n) => n + 1))}
         />
       </>
@@ -313,10 +344,19 @@ function SelectForm(props: { view: View; busy: boolean; onSubmit: (ids: string[]
 /** 常駐エージェント（Windows Hello）でのロックの解除（ADR 0014 の 6）。 */
 function AgentUnlock(props: { view: View; busy: boolean; onUnlock: () => void }) {
   const connected = props.view.agent === "connected";
+  const fingerprint = props.view.agentFingerprint;
   return (
     <div aria-label="ロックを解除">
       <p className="mb-2 text-sm">{props.view.email}</p>
       <p className="mb-2 text-sm">{connected ? "Windows の常駐エージェント：接続中" : "Windows の常駐エージェント：未接続"}</p>
+      {fingerprint && (
+        <div className="mb-2 text-sm" role="status">
+          <p>
+            受取先の指紋: <span className="font-mono">{fingerprint}</span>
+          </p>
+          <p>承認の画面の「受取先の指紋」と同じときだけ、［解錠］を押してください。</p>
+        </div>
+      )}
       <button className={button} type="button" disabled={props.busy} onClick={props.onUnlock}>
         Windows Hello でロックを解除
       </button>
@@ -394,6 +434,7 @@ function Unlocked(props: {
   view: View;
   busy: boolean;
   send: (req: Request) => Promise<boolean>;
+  onUnlockAgent: () => void;
   onReselect: () => void;
   onOptions: (req: Extract<Request, { type: "setItemOptions" }>) => void;
 }) {
@@ -412,7 +453,7 @@ function Unlocked(props: {
       {needsUnlock && (
         <div className="mb-3">
           {view.agent !== null ? (
-            <AgentUnlock view={view} busy={busy} onUnlock={() => void send({ type: "unlockAgent" })} />
+            <AgentUnlock view={view} busy={busy} onUnlock={props.onUnlockAgent} />
           ) : (
             <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
           )}

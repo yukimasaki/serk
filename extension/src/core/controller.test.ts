@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeServer } from "@web/test/fakeServer";
 import { FakeArea, fakePlatform, type FakePlatform } from "../test/fakeChrome";
@@ -935,6 +936,23 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(res.ok).toBe(false);
     expect(res.view.status).toBe("locked");
     expect(agent.received.filter((m) => m.type === "unlock")).toEqual([]);
+  });
+
+  it("承認を待つあいだ、送った公開鍵の指紋を表示に出し、終わったら消す（#135）", async () => {
+    const agent = agentFor([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    agent.hold();
+    const pending = call(c, { type: "unlockAgent" });
+    await vi.waitFor(() => expect(agent.received.some((m) => m.type === "unlock")).toBe(true));
+    const sent = agent.received.find((m) => m.type === "unlock")!;
+    const digest = createHash("sha256").update(Buffer.from(sent.recipient as string, "base64")).digest("hex").slice(0, 16);
+    const want = digest.match(/.{4}/g)!.join(" ");
+    expect((await call(c, { type: "getState" })).view.agentFingerprint).toBe(want);
+    agent.release();
+    const res = await pending;
+    expect(res.view.status).toBe("unlocked");
+    expect(res.view.agentFingerprint).toBeNull();
   });
 
   it("同期で鍵の世代が替わっても、受け取った鍵を保存場所に置かない", async () => {

@@ -214,6 +214,8 @@ export class Controller {
   /** 常駐エージェントとのつなぎ（つなぐ形のアカウントと、ログインのときだけ開く）。 */
   private link: AgentLink | null = null;
   /** 常駐エージェントから鍵を受け取ったときの、常駐エージェントの状態。変わったらロックする。 */
+  /** 常駐エージェントに鍵を求めているあいだの、受取先の指紋（表示だけ）。 */
+  private agentFingerprint: string | null = null;
   private agentSession: { lockEpoch: number; unlockGeneration: number; policyVersion: number } | null = null;
   private readonly autofill: Autofill;
   private readonly itemSource: ItemSource = {
@@ -547,6 +549,8 @@ export class Controller {
     const pair = new TransferKeypair();
     let temp: Keyring | null = Keyring.vault_only();
     try {
+      // 承認の画面の「受取先の指紋」と見比べられるよう、求めているあいだポップアップに出す
+      this.agentFingerprint = pair.fingerprint();
       const nonce = randomHex(16);
       const recipient = pair.public_key();
       let result;
@@ -604,6 +608,7 @@ export class Controller {
       if (stale) this.notices.push(AGENT_KEY_STALE);
       await this.touch();
     } finally {
+      this.agentFingerprint = null;
       pair.clear();
       pair.free();
       temp?.clear();
@@ -681,6 +686,7 @@ export class Controller {
       syncing: this.pendingSyncs > 0,
       matches: this.keyring ? this.autofill.matches() : [],
       agent: account?.agent ? (this.link?.connected ? "connected" : "disconnected") : null,
+      agentFingerprint: this.agentFingerprint,
     };
   }
 
