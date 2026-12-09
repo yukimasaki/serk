@@ -24,7 +24,9 @@ use windows::Win32::System::Threading::{
     CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, SetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetForegroundWindow, IsWindow, SetForegroundWindow,
+};
 use windows::core::{Array, HSTRING, factory, w};
 use windows_future::IAsyncOperation;
 use zeroize::{Zeroize, Zeroizing};
@@ -210,7 +212,7 @@ pub fn key_credential_secret(
                     unavailable("KeyCredentialManager::RequestCreateForWindowAsync", &e)
                 })?,
                 None => {
-                    let _front = HelloForegrounder::start(owner.is_some());
+                    let _front = HelloForegrounder::start(owner);
                     KeyCredentialManager::RequestCreateAsync(&name, option)
                         .and_then(|op| op.join())
                         .map_err(|e| unavailable("KeyCredentialManager::RequestCreateAsync", &e))?
@@ -241,7 +243,7 @@ pub fn key_credential_secret(
             .and_then(|op| op.join())
             .map_err(|e| unavailable("KeyCredential::RequestSignForWindowAsync", &e))?,
         None => {
-            let _front = HelloForegrounder::start(owner.is_some());
+            let _front = HelloForegrounder::start(owner);
             credential
                 .RequestSignAsync(&challenge)
                 .and_then(|op| op.join())
@@ -291,32 +293,36 @@ const RETRY_POLL: Duration = Duration::from_millis(500);
 /// エージェントは前面のプロセスなので、`SetForegroundWindow` でほかのプロセスのウィンドウを
 /// 前面に出せる。
 ///
-/// ほかのアプリの Windows Hello を前面に出さないよう、呼び出しの前から開いていたダイアログは除き、
-/// 新しく開いたダイアログが 1 つに決まるときだけ前面に出す（2 つ以上なら、どれが serk のものか
-/// 分からないので何もしない）。
+/// ほかのアプリの Windows Hello を前面に出さないよう、次のときだけ前面に出す。
+///
+/// - 呼び出しの前から開いていたダイアログは除き、新しく開いたダイアログが 1 つに決まる
+///   （2 つ以上なら、どれが serk のものか分からないので何もしない）
+/// - 初めて見つけた時点で、前面のウィンドウが確認のウィンドウ（利用者がいま承認のボタンを押した
+///   もの）か、そのダイアログ自身である。利用者がほかのアプリに移っていたら、そのアプリが開いた
+///   ダイアログかもしれないので何もしない
+/// - いったん決めたダイアログだけを前面に出し続ける（あとから開いたほかのダイアログは出さない）
 ///
 /// 弱点：ウィンドウクラスの名前は公開の仕様ではないので、OS の更新で変わると何もしなくなる。
-/// 呼び出しのあいだに、ほかのアプリが同時に Windows Hello を開いたときも何もしない。
+/// 確認のウィンドウが前面にあるあいだに、ほかのアプリが裏で Windows Hello を開いたときは
+/// 見分けられない（そのときは serk の要求は応答されずに時間切れか取り消しになり、承認されない）。
 struct HelloForegrounder {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl HelloForegrounder {
-    /// `enabled` が偽（確認のウィンドウが無い）なら何もしない。
-    fn start(enabled: bool) -> Self {
+    /// `owner`（確認のウィンドウ）が無いなら何もしない。
+    fn start(owner: Option<HWND>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = enabled
-            .then(|| {
-                let stop = Arc::clone(&stop);
-                // 呼び出しの前から開いているダイアログ（ほかのアプリのもの）
-                let before = hello_dialogs();
-                thread::Builder::new()
-                    .name("serk-hello-foreground".into())
-                    .spawn(move || foreground_loop(&stop, &before))
-                    .ok()
-            })
-            .flatten();
+        let thread = owner.map(|owner| owner.0 as isize).and_then(|owner| {
+            let stop = Arc::clone(&stop);
+            // 呼び出しの前から開いているダイアログ（ほかのアプリのもの）
+            let before = hello_dialogs();
+            thread::Builder::new()
+                .name("serk-hello-foreground".into())
+                .spawn(move || foreground_loop(&stop, &before, owner))
+                .ok()
+        });
         Self { stop, thread }
     }
 }
@@ -345,20 +351,35 @@ fn hello_dialogs() -> Vec<isize> {
     found
 }
 
-fn foreground_loop(stop: &AtomicBool, before: &[isize]) {
+fn foreground_loop(stop: &AtomicBool, before: &[isize], owner: isize) {
     let started = Instant::now();
-    let mut found = false;
+    // 前面に出すと決めたダイアログ
+    let mut target: Option<isize> = None;
     while !stop.load(Ordering::Acquire) {
-        let new: Vec<isize> = hello_dialogs()
-            .into_iter()
-            .filter(|h| !before.contains(h))
-            .collect();
-        if let [only] = new[..] {
-            found = true;
-            // SAFETY: 見つけたウィンドウが閉じていれば失敗するだけ
-            let _ = unsafe { SetForegroundWindow(HWND(only as *mut core::ffi::c_void)) };
+        if target.is_none() {
+            let new: Vec<isize> = hello_dialogs()
+                .into_iter()
+                .filter(|h| !before.contains(h))
+                .collect();
+            if let [only] = new[..] {
+                // SAFETY: 前面のウィンドウを読むだけ
+                let front = unsafe { GetForegroundWindow() }.0 as isize;
+                if front == owner || front == only {
+                    target = Some(only);
+                }
+            }
         }
-        let wait = if found || started.elapsed() >= FIRST_POLL_FOR {
+        if let Some(h) = target {
+            let hwnd = HWND(h as *mut core::ffi::c_void);
+            // SAFETY: 決めたダイアログが閉じていれば失敗するだけ
+            unsafe {
+                if !IsWindow(Some(hwnd)).as_bool() {
+                    break;
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        let wait = if target.is_some() || started.elapsed() >= FIRST_POLL_FOR {
             RETRY_POLL
         } else {
             FIRST_POLL

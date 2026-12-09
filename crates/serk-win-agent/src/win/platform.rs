@@ -112,7 +112,9 @@ fn unlock_denied(reason: impl std::fmt::Display) -> PlatformError {
 /// 確認のウィンドウを出し、承認のボタンが押されたら `verify`（本人確認）を呼ぶ。
 ///
 /// 戻り値の外側の `Err` は本人確認の失敗、内側の `Err` は確認のウィンドウで拒否された・時間切れ
-/// （理由）。確認のウィンドウを出せなかったときは、親なしで本人確認する（今回のみの許可として）。
+/// （理由）。確認のウィンドウを出せなかったときは、範囲を選ぶ必要が無い（`text.timed_label` が無い）
+/// ときだけ親なしで本人確認する（今回のみの許可として）。時間付きを提示するときは、利用者が範囲を
+/// 選べないので拒否する（前のメッセージボックスの選択画面を出せなかったときと同じ）。
 fn confirm_then<T, F>(
     text: &ConfirmText,
     verify: F,
@@ -134,6 +136,10 @@ where
     match shown {
         Ok(Outcome::Approved { result, .. }) => result.map(Ok),
         Ok(Outcome::Denied(reason)) => Ok(Err(reason)),
+        Err(e) if text.timed_label.is_some() => {
+            eprintln!("serk-win-agent: 確認のウィンドウを出せないので、承認しません: {e}");
+            Ok(Err("canceled"))
+        }
         Err(e) => {
             eprintln!(
                 "serk-win-agent: 確認のウィンドウを出せません（親なしで本人確認します）: {e}"

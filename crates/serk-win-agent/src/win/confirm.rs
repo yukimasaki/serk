@@ -204,6 +204,19 @@ fn show_verifying(hwnd: HWND, verifying: &HSTRING) {
     }
 }
 
+/// 本人確認のスレッドが終わる（戻る・パニックする）ときに、終わった印を立ててウィンドウを閉じる。
+struct Finished {
+    flag: Arc<AtomicBool>,
+    hwnd: HWND,
+}
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::Release);
+        post_close(self.hwnd);
+    }
+}
+
 /// ウィンドウを閉じる（キャンセルのボタンを押したことにする）。
 fn post_close(hwnd: HWND) {
     // SAFETY: hwnd が既に無ければ PostMessageW が失敗するだけ
@@ -280,10 +293,13 @@ unsafe extern "system" fn callback<T: Send + 'static>(
                 .name("serk-confirm-verify".into())
                 .spawn(move || {
                     let hwnd = HWND(raw as *mut core::ffi::c_void);
-                    let result = verify(hwnd, timed);
-                    finished.store(true, Ordering::Release);
-                    post_close(hwnd);
-                    result
+                    // 本人確認の関数がパニックしても、終わった印を立ててウィンドウを閉じる
+                    // （閉じないと承認の順番待ちが止まる）。パニックは join で Err になる
+                    let _done = Finished {
+                        flag: finished,
+                        hwnd,
+                    };
+                    verify(hwnd, timed)
                 });
             match spawned {
                 Ok(worker) => {
