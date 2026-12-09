@@ -38,6 +38,9 @@ rsa.workspace = true
 [features]
 # 実機の自己テスト（serk-win-agent.exe selftest）。配布物には入れない
 dev-tools = []
+# 承認と解錠の画面を WebView2 で出す（#67。docs/design/67-webview2-approval.md）。
+# PR 1 では土台だけで、確認のウィンドウはまだ TaskDialog のまま。既定は off
+webview-ui = ["dep:webview2-com", "dep:windows-wv"]
 
 [dev-dependencies]
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -50,6 +53,7 @@ windows = { version = "0.101", features = [
     "Security_Cryptography",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
@@ -70,6 +74,16 @@ windows = { version = "0.101", features = [
     "UI",
 ] }
 windows-future = "0.101"
+# WebView2 の COM の型とハンドラー（#67）。ローダー（WebView2Loader.dll）は import せず、
+# 画面を出すときだけ実行ファイルと同じフォルダから読み込む（win/webview.rs）
+webview2-com = { version = "0.39", optional = true }
+# webview2-com が使う windows の版。WebView2 の呼び出しの境目（win/webview.rs）だけで使い、
+# ほかは 0.101 のまま。HWND などは生のポインタで渡す
+windows-wv = { package = "windows", version = "0.62", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
 
 # ワークスペースの lint（unsafe_code = "forbid"）をこのクレートだけ deny にゆるめ、
 # Win32 / WinRT を呼ぶ `win` モジュールにだけ unsafe を許す。forbid のままだと
