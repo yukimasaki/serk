@@ -133,6 +133,9 @@ where
     });
     match shown {
         Ok(Outcome::Approved { result, .. }) => result.map(Ok),
+        Ok(Outcome::Denied("worker_failed")) => {
+            Err(internal("本人確認のスレッドを起動できませんでした"))
+        }
         Ok(Outcome::Denied(closed)) => Ok(Err(deny_reason(closed))),
         Err(e) if text.timed_label.is_some() => {
             eprintln!("serk-win-agent: 確認のウィンドウを出せないので、承認しません: {e}");

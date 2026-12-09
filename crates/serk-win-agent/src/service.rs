@@ -1426,7 +1426,7 @@ mod tests {
                 .contains("操作: エージェントに Vault の鍵を保存")
         );
         assert!(p[0].message(false).contains("不明（申告なし）"));
-        let m = p[1].message(false);
+        let m = p[1].message(false).to_string();
         assert!(m.starts_with("serk: 高機密 Vault のアイテムの読み取りを承認しますか"));
         assert!(m.contains("Vault: 本番（prod）"));
         assert!(m.contains("アイテム: db"));
@@ -1659,7 +1659,7 @@ mod tests {
         assert_eq!(code(&f.call(line)), "denied");
         assert_eq!(sealed_ids(&f).len(), 2);
         let p = f.prompts().last().unwrap().clone();
-        let m = p.message(false);
+        let m = p.message(false).to_string();
         assert!(m.contains("預けた鍵の削除"), "{m}");
         assert!(m.contains("承認が要る Vault: 本番（prod）"), "{m}");
         assert!(m.contains("消す鍵の数: 2"), "{m}");
@@ -1976,12 +1976,12 @@ mod tests {
         }
         // 端末鍵の操作は、Vault の操作として出さない
         let p = f.prompts();
-        let m = p[0].message(false);
+        let m = p[0].message(false).to_string();
         assert!(m.starts_with("serk: 端末鍵の保存を承認しますか"), "{m}");
         assert!(!m.contains("Vault: serk:"), "{m}");
         assert!(!m.contains("高機密"), "{m}");
         let env = sealed_names(&f, r#"{"dev":"開発","prod":"偽の名前"}"#);
-        let m = f.prompts().last().unwrap().message(false);
+        let m = f.prompts().last().unwrap().message(false).to_string();
         assert!(m.starts_with("serk: 端末鍵での暗号化を承認しますか"), "{m}");
         assert!(m.contains("対象: Vault の名前の一覧（vault-names）"), "{m}");
 
@@ -2005,7 +2005,7 @@ mod tests {
         assert!(m.contains("うち一覧に無い Vault: 1 件"), "{m}");
         assert!(
             m.contains(
-                "端末鍵（Secret Key と Vault の名前の一覧の暗号化）: serk:acc は解錠中は承認なし"
+                "解錠中は承認なしの端末鍵（Secret Key と Vault の名前の一覧の暗号化。全 1 件）: serk:acc\n"
             ),
             "{m}"
         );

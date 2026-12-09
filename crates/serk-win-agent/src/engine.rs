@@ -224,16 +224,20 @@ impl PromptText {
     }
 
     /// 本人確認のダイアログに出す文面。`timed` は、利用者が時間付き許可を選んだか。
-    pub fn message(&self, timed: bool) -> String {
+    ///
+    /// 申告の名前（復号した平文）を含み得るので、破棄するときにゼロ化する文字列で返す。
+    pub fn message(&self, timed: bool) -> Zeroizing<String> {
         let scope = match (&self.timed, timed) {
             (Some(t), true) => &t.scope,
             _ => &self.scope_once,
         };
-        if scope.is_empty() {
-            self.base.clone()
-        } else {
-            format!("{}\n{scope}", self.base)
+        let mut out = Zeroizing::new(String::with_capacity(self.base.len() + 1 + scope.len()));
+        out.push_str(&self.base);
+        if !scope.is_empty() {
+            out.push('\n');
+            out.push_str(scope);
         }
+        out
     }
 
     /// 確認のウィンドウ（本人確認の前に出す、serk 自身のウィンドウ）に出す文面とボタン。
@@ -241,19 +245,16 @@ impl PromptText {
     /// `base` の 1 行目（「serk: …しますか」）を見出しに、残りを本文にする。時間付き許可を
     /// 提示するときは、時間付きを選んだときの範囲を本文の末尾に書き、ボタンを 2 つにする。
     pub fn confirm_text(&self) -> ConfirmText {
-        let mut lines = self.base.lines();
-        let heading = lines
-            .next()
-            .map(|l| l.trim_start_matches("serk: ").to_string())
-            .unwrap_or_default();
-        let mut body: Vec<String> = lines.map(str::to_string).collect();
+        // 本文は申告の名前（復号した平文）を含み得るので、行ごとの写しを作らずに組み立てる
+        let (first, rest) = self.base.split_once('\n').unwrap_or((&self.base, ""));
+        let heading = first.trim_start_matches("serk: ").to_string();
+        let mut body = Zeroizing::new(rest.to_string());
         let (approve_label, timed_label) = match &self.timed {
             None => ("承認".to_string(), None),
             Some(t) => {
                 let label = format!("{}承認", format_duration(t.duration));
-                body.push(String::new());
-                body.push(format!(
-                    "［{label}］を選ぶと: {}",
+                body.push_str(&format!(
+                    "\n\n［{label}］を選ぶと: {}",
                     t.scope.trim_start_matches("許可の範囲: ")
                 ));
                 ("今回のみ承認".to_string(), Some(label))
@@ -261,7 +262,7 @@ impl PromptText {
         };
         ConfirmText {
             heading,
-            body: body.join("\n"),
+            body: std::mem::take(&mut *body),
             approve_label,
             timed_label,
         }
@@ -973,6 +974,23 @@ impl AgentCore {
                 "解錠中は承認なし"
             }
         };
+        // 承認なしの端末鍵は、Vault と同じく全件出す（出せないなら承認させない）。都度承認は省略してよい
+        let devices: std::collections::BTreeSet<&str> = c
+            .vaults
+            .keys()
+            .map(String::as_str)
+            .chain(held.iter().copied())
+            .filter(|id| is_device_vault(id))
+            .collect();
+        let (device_prompt, device_skip): (Vec<&str>, Vec<&str>) = devices
+            .iter()
+            .partition(|id| c.vault(id).require_prompt_every_time);
+        if device_skip.len() > MAX_POLICY_SUMMARY_VAULTS {
+            return Err(format!(
+                "解錠中は承認なしになる端末鍵が {} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）",
+                device_skip.len()
+            ));
+        }
         let mut lines = Zeroizing::new(vec![
             "serk: 承認ポリシー（policy.json）を有効にしますか".to_string(),
             format!("解錠の有効時間: {}", format_duration(c.unlock_timeout)),
@@ -1004,28 +1022,28 @@ impl AgentCore {
             "一覧に無い端末鍵（あとから預ける端末鍵を含む）: {}",
             rule(c.default_vault.require_prompt_every_time)
         ));
-        let devices: std::collections::BTreeSet<&str> = c
-            .vaults
-            .keys()
-            .map(String::as_str)
-            .chain(held.iter().copied())
-            .filter(|id| is_device_vault(id))
-            .collect();
         if !devices.is_empty() {
-            let mut list: Vec<String> = devices
-                .iter()
-                .take(MAX_POLICY_SUMMARY_VAULTS)
-                .map(|id| format!("{id} は{}", rule(c.vault(id).require_prompt_every_time)))
-                .collect();
-            if devices.len() > MAX_POLICY_SUMMARY_VAULTS {
-                list.push(format!(
-                    "ほか {} 件",
-                    devices.len() - MAX_POLICY_SUMMARY_VAULTS
+            let mut prompt_devices =
+                device_prompt[..device_prompt.len().min(MAX_POLICY_SUMMARY_VAULTS)].join("、");
+            if device_prompt.len() > MAX_POLICY_SUMMARY_VAULTS {
+                prompt_devices.push_str(&format!(
+                    " ほか {} 件",
+                    device_prompt.len() - MAX_POLICY_SUMMARY_VAULTS
                 ));
             }
             lines.push(format!(
-                "端末鍵（Secret Key と Vault の名前の一覧の暗号化）: {}",
-                list.join("、")
+                "解錠中は承認なしの端末鍵（Secret Key と Vault の名前の一覧の暗号化。全 {} 件）: {}",
+                device_skip.len(),
+                join(&device_skip)
+            ));
+            lines.push(format!(
+                "都度承認の端末鍵（全 {} 件）: {}",
+                device_prompt.len(),
+                if prompt_devices.is_empty() {
+                    "なし"
+                } else {
+                    &prompt_devices
+                }
             ));
         }
         if declared_shown {
@@ -1817,7 +1835,10 @@ mod tests {
         let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
             panic!()
         };
-        for m in [p.text.message(true), p.text.confirm_text().body.clone()] {
+        for m in [
+            p.text.message(true).to_string(),
+            p.text.confirm_text().body.clone(),
+        ] {
             for sep in ['\u{2028}', '\u{2029}', '\u{0085}', '\u{202E}', '\u{200B}'] {
                 assert!(!m.contains(sep));
             }
@@ -2071,8 +2092,8 @@ mod tests {
         let s = core.policy_summary(&BTreeMap::new()).unwrap();
         assert!(
             s.contains(
-                "端末鍵（Secret Key と Vault の名前の一覧の暗号化）: serk:acc は都度承認、serk:b は都度承認、serk:other は解錠中は承認なし"
-            ),
+                "解錠中は承認なしの端末鍵（Secret Key と Vault の名前の一覧の暗号化。全 1 件）: serk:other\n"
+            ) && s.contains("都度承認の端末鍵（全 2 件）: serk:acc、serk:b"),
             "{s}"
         );
         assert!(s.contains("一覧に無い端末鍵（あとから預ける端末鍵を含む）: 都度承認"));
@@ -2081,5 +2102,26 @@ mod tests {
             s.contains("都度承認の Vault（全 1 件）: prod（本番）"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn policy_summary_refuses_when_skipped_device_keys_cannot_be_listed() {
+        let now = Instant::now();
+        let mut cfg = config();
+        for i in 0..=MAX_POLICY_SUMMARY_VAULTS {
+            cfg.vaults
+                .insert(format!("serk:d{i:02}"), VaultPolicy::default());
+        }
+        let core = unlocked_with(cfg.clone(), now);
+        assert!(core.policy_summary(&BTreeMap::new()).is_err());
+        // 都度承認の端末鍵なら、多くても省略して出せる
+        for p in cfg.vaults.values_mut() {
+            p.require_prompt_every_time = true;
+        }
+        let s = unlocked_with(cfg, now)
+            .policy_summary(&BTreeMap::new())
+            .unwrap();
+        assert!(s.contains("都度承認の端末鍵（全 21 件）"), "{s}");
+        assert!(s.contains(" ほか 1 件"), "{s}");
     }
 }
