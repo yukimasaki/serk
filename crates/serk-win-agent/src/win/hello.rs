@@ -254,6 +254,25 @@ pub fn open_existing(key_name: &str) -> Result<KeyCredential, PlatformError> {
     }
 }
 
+/// 既存の鍵を `OpenAsync` で探す。無いときだけ `Ok(None)`。ほかの失敗（Windows Hello が使えないなど）は
+/// `Err` にし、「無い」と取り違えない（`enroll` が、無いとみなして作り直さないため）。
+pub fn find_existing(key_name: &str) -> Result<Option<KeyCredential>, PlatformError> {
+    let opened = KeyCredentialManager::OpenAsync(&HSTRING::from(key_name))
+        .and_then(|op| op.join())
+        .map_err(|e| unavailable("KeyCredentialManager::OpenAsync", &e))?;
+    match opened
+        .Status()
+        .map_err(|e| unavailable("KeyCredentialRetrievalResult::Status", &e))?
+    {
+        KeyCredentialStatus::Success => opened
+            .Credential()
+            .map(Some)
+            .map_err(|e| unavailable("Credential", &e)),
+        KeyCredentialStatus::NotFound => Ok(None),
+        other => Err(key_status_error("OpenAsync", other)),
+    }
+}
+
 /// 鍵で `data` に署名させる（Windows Hello が出る）。`owner` は Windows Hello のダイアログの親にする
 /// 確認のウィンドウ。署名は RSASSA-PKCS1-v1_5・SHA-256（`data` を SHA-256 で要約したもの）。
 pub fn sign(

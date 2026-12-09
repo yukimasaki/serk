@@ -13,6 +13,7 @@
 //! - [`approval`]：サービスモードの承認の要求・保留・署名の検証（ADR 0011）
 //! - [`users`]：サービスモードで、Windows の利用者（SID）ごとに状態を分ける表
 //! - [`svcdata`]：サービスモードのデータのフォルダの規則（所有者・DACL）と、そこに置くファイルの形式
+//! - [`installer`]：インストーラーの規則（仮想アカウントの SID の計算、配置先の中身、`enroll` の状態の扱い）
 //! - [`approver`]：承認ヘルパー（`serk-approver.exe`）とブリッジのあいだの受け渡し（ADR 0011）
 //! - [`svcpath`]：サービスモードのブリッジとヘルパーの置き場所の規則（`ImagePath` のフォルダ、`%ProgramFiles%\serk`）
 //!
@@ -26,6 +27,7 @@ pub mod approver;
 pub mod connwatch;
 pub mod engine;
 pub mod framing;
+pub mod installer;
 pub mod pipe;
 pub mod policy;
 pub mod protocol;

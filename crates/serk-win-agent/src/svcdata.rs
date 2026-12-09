@@ -84,6 +84,11 @@ pub fn check_install(p: &Protection) -> Result<(), String> {
     check_with(p, SID_SYSTEM, WRITE_LIKE)
 }
 
+/// イベントログのソース（Application、`serk-agent`）の登録のキー（`HKEY_LOCAL_MACHINE` の下）。
+/// `EventMessageFile` に、message table を埋め込んだサービスの exe を書く。
+pub const EVENT_SOURCE_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\EventLog\Application\serk-agent";
+
 /// `service install` が登録する `ImagePath`。
 pub fn service_image_path(install_dir: &str) -> String {
     format!("\"{install_dir}\\{AGENT_EXE}\" service run")
@@ -244,6 +249,12 @@ impl Enrollment {
 ///
 /// 形が違う、別の利用者の SID が書かれている、公開鍵を読めないときは断る（`Err` の理由）。
 pub fn parse_enrollment(bytes: &[u8], expected_sid: &str) -> Result<ApprovalKey, String> {
+    ApprovalKey::from_spki_der(&parse_enrollment_spki(bytes, expected_sid)?)
+}
+
+/// `enrollment.json` を読み、`expected_sid` の利用者の承認の鍵の公開鍵（SubjectPublicKeyInfo の DER）を返す
+/// （`enroll` が、今の Windows Hello の鍵と同じかを比べる）。確かめは [`parse_enrollment`] と同じ。
+pub fn parse_enrollment_spki(bytes: &[u8], expected_sid: &str) -> Result<Vec<u8>, String> {
     let e: Enrollment =
         serde_json::from_slice(bytes).map_err(|_| format!("{ENROLLMENT_FILE} を解釈できません"))?;
     if e.version != ENROLLMENT_VERSION {
@@ -260,7 +271,8 @@ pub fn parse_enrollment(bytes: &[u8], expected_sid: &str) -> Result<ApprovalKey,
     let der = B64
         .decode(&e.public_key_spki)
         .map_err(|_| format!("{ENROLLMENT_FILE} の公開鍵が base64 ではありません"))?;
-    ApprovalKey::from_spki_der(&der)
+    ApprovalKey::from_spki_der(&der)?;
+    Ok(der)
 }
 
 /// `policy.version` の中身を作る。
@@ -504,6 +516,11 @@ mod tests {
         let e = Enrollment::new(USER, &key().spki_der(), 1_800_000_000);
         let json = e.to_json();
         assert!(parse_enrollment(&json, USER).is_ok());
+        assert_eq!(
+            parse_enrollment_spki(&json, USER).as_deref(),
+            Ok(key().spki_der().as_slice())
+        );
+        assert!(parse_enrollment_spki(&json, "S-1-5-21-9").is_err());
         // 別の利用者のフォルダに写されたもの
         assert!(parse_enrollment(&json, "S-1-5-21-1-2-3-1002").is_err());
         // 版が違う・知らないフィールド・壊れた公開鍵・短い鍵

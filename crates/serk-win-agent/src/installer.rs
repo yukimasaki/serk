@@ -1,0 +1,274 @@
+//! インストーラー（#44）の規則（OS に依存しない）。
+//!
+//! - [`virtual_account_sid`]：サービスの仮想アカウント（`NT SERVICE\<名前>`）の SID を、名前から計算する。
+//!   MSI の `installer prepare` は、サービスを登録する前にデータのフォルダを作るので、`LookupAccountName`
+//!   では引けない
+//! - [`check_install_entries`]：`%ProgramFiles%\serk` に、インストーラーが置くもの以外が無いか
+//! - [`enroll_action`]：`enroll` が、登録と Windows Hello の鍵の状態から何をするか
+//! - [`enroll_mutex_name`]：同じ利用者の `enroll` を直列にする名前付き mutex の名前
+
+use sha1::{Digest, Sha1};
+
+use crate::svcdata::{INSTALL_FILES, SID_ADMINISTRATORS, SID_SYSTEM};
+
+/// サービスの仮想アカウント（`NT SERVICE\<service>`）の SID。
+///
+/// `S-1-5-80-` に、大文字にしたサービスの名前の UTF-16LE の SHA-1（20 バイト）を、リトルエンディアンの
+/// 32 ビットの数 5 つに分けて並べたもの（`sc.exe showsid` が出す値）。名前は ASCII だけを受け付ける
+/// （大文字にする規則を Windows と合わせられる範囲に限る）。
+pub fn virtual_account_sid(service: &str) -> Result<String, String> {
+    if service.is_empty() || !service.is_ascii() {
+        return Err(format!(
+            "サービスの名前が空か、ASCII 以外を含みます（{service}）"
+        ));
+    }
+    let mut h = Sha1::new();
+    for u in service.to_ascii_uppercase().encode_utf16() {
+        h.update(u.to_le_bytes());
+    }
+    let digest = h.finalize();
+    let parts: Vec<String> = digest
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]).to_string())
+        .collect();
+    Ok(format!("S-1-5-80-{}", parts.join("-")))
+}
+
+/// `%ProgramFiles%\serk` の中にあるものの名前が、インストーラーの置くもの（[`INSTALL_FILES`]）だけか。
+///
+/// ほかのファイル（DLL など）があると、サービスや昇格したプロセスがそれを読み込むおそれがある。
+/// 管理者しか置けないフォルダだが、だれが置いたかは分からないので、使わずに止まる。
+pub fn check_install_entries<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let unknown: Vec<&str> = names
+        .into_iter()
+        .filter(|n| !INSTALL_FILES.iter().any(|f| f.eq_ignore_ascii_case(n)))
+        .collect();
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "インストーラーが置くもの以外があります（{}）。中身を確かめて、要らなければ管理者が消してください",
+            unknown.join("・")
+        ))
+    }
+}
+
+/// 利用者の Windows Hello の承認の鍵の状態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyState {
+    Absent,
+    /// 鍵がある。公開鍵（SubjectPublicKeyInfo の DER）。
+    Present(Vec<u8>),
+}
+
+/// `enroll` のオプション。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnrollMode {
+    /// `--recreate`：鍵を消して作り直してよい。
+    pub recreate: bool,
+    /// `--setup`：インストーラーから流す。登録済みなら何もせず成功し、登録をそろえるために鍵を作り直してよい
+    /// （インストーラーの昇格が、利用者の同意に当たる）。
+    pub setup: bool,
+}
+
+/// `enroll` がすること。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnrollAction {
+    /// 鍵を作って登録する（鍵も登録も無い）。
+    Create,
+    /// 鍵を消して作り直し、登録する。`replaces_enrollment` なら、既にある登録を書き直す
+    /// （サービスを起動し直して、覚えている状態を読み直させる）。
+    Recreate { replaces_enrollment: bool },
+    /// 登録済みで、鍵も登録と同じ。何もしない。
+    AlreadyEnrolled,
+    /// 止まる（理由）。
+    Refuse(String),
+}
+
+/// 登録（`enrolled`：`enrollment.json` の公開鍵。無ければ `None`）と鍵の状態から、`enroll` がすることを決める。
+///
+/// 既にある鍵は、昇格していないコードが作った可能性があるので、登録と同じ公開鍵でなければそのまま登録しない。
+pub fn enroll_action(enrolled: Option<&[u8]>, key: &KeyState, mode: EnrollMode) -> EnrollAction {
+    let may_recreate = mode.recreate || mode.setup;
+    match (enrolled, key) {
+        (None, KeyState::Absent) => EnrollAction::Create,
+        (None, KeyState::Present(_)) if may_recreate => EnrollAction::Recreate {
+            replaces_enrollment: false,
+        },
+        (None, KeyState::Present(_)) => EnrollAction::Refuse(
+            "Windows Hello の承認の鍵が既にあります。作り直すなら --recreate を付けてください\
+             （昇格していないプログラムが作った鍵かもしれないので、そのままは登録しません）"
+                .into(),
+        ),
+        (Some(spki), KeyState::Present(current)) if spki == current.as_slice() => {
+            if mode.recreate {
+                EnrollAction::Recreate {
+                    replaces_enrollment: true,
+                }
+            } else if mode.setup {
+                EnrollAction::AlreadyEnrolled
+            } else {
+                EnrollAction::Refuse(
+                    "この Windows ユーザーは既に登録してあります。鍵を作り直すなら --recreate を付けてください"
+                        .into(),
+                )
+            }
+        }
+        (Some(_), _) if may_recreate => EnrollAction::Recreate {
+            replaces_enrollment: true,
+        },
+        (Some(_), KeyState::Absent) => EnrollAction::Refuse(
+            "登録はありますが、Windows Hello の承認の鍵がありません。作り直して登録し直すなら --recreate を付けてください"
+                .into(),
+        ),
+        (Some(_), KeyState::Present(_)) => EnrollAction::Refuse(
+            "Windows Hello の承認の鍵が、登録した鍵と違います。作り直して登録し直すなら --recreate を付けてください"
+                .into(),
+        ),
+    }
+}
+
+/// 同じ利用者の `enroll` を直列にする名前付き mutex の名前（`Global\` の名前空間）。
+///
+/// `Global\` に作るには `SeCreateGlobalPrivilege` が要り、昇格していない利用者のトークンには無いので、
+/// 同じユーザーのコードが先に作って塞ぐことはできない。
+pub fn enroll_mutex_name(user_sid: &str) -> String {
+    format!(r"Global\serk-enroll-{user_sid}")
+}
+
+/// 名前付き mutex の DACL（SYSTEM と Administrators だけ）。
+pub fn enroll_mutex_sddl() -> String {
+    format!("D:P(A;;GA;;;{SID_SYSTEM})(A;;GA;;;{SID_ADMINISTRATORS})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::svcdata::SID_TRUSTED_INSTALLER;
+
+    #[test]
+    fn virtual_account_sid_matches_known_values() {
+        // TrustedInstaller は、仮想アカウントの SID の既知の値
+        assert_eq!(
+            virtual_account_sid("TrustedInstaller").as_deref(),
+            Ok(SID_TRUSTED_INSTALLER)
+        );
+        // 大文字と小文字は区別しない
+        assert_eq!(
+            virtual_account_sid("trustedinstaller"),
+            virtual_account_sid("TRUSTEDINSTALLER")
+        );
+        let sid = virtual_account_sid("serk-agent").unwrap();
+        assert!(sid.starts_with("S-1-5-80-"));
+        assert_eq!(sid.split('-').count(), 3 + 1 + 5);
+        assert_ne!(sid, SID_TRUSTED_INSTALLER);
+        assert!(virtual_account_sid("").is_err());
+        assert!(virtual_account_sid("サービス").is_err());
+    }
+
+    #[test]
+    fn install_entries_accept_only_installed_files() {
+        assert!(check_install_entries([]).is_ok());
+        assert!(check_install_entries(INSTALL_FILES.iter().copied()).is_ok());
+        assert!(check_install_entries(["SERK-WIN-AGENT.EXE"]).is_ok());
+        let e = check_install_entries(["serk-win-agent.exe", "version.dll"]).unwrap_err();
+        assert!(e.contains("version.dll"));
+        assert!(!e.contains("serk-win-agent.exe"));
+        assert!(check_install_entries([".serk-win-agent.exe.tmp-1"]).is_err());
+    }
+
+    const MANUAL: EnrollMode = EnrollMode {
+        recreate: false,
+        setup: false,
+    };
+    const RECREATE: EnrollMode = EnrollMode {
+        recreate: true,
+        setup: false,
+    };
+    const SETUP: EnrollMode = EnrollMode {
+        recreate: false,
+        setup: true,
+    };
+
+    fn refused(a: EnrollAction) -> bool {
+        matches!(a, EnrollAction::Refuse(_))
+    }
+
+    #[test]
+    fn enroll_without_enrollment() {
+        for mode in [MANUAL, RECREATE, SETUP] {
+            assert_eq!(
+                enroll_action(None, &KeyState::Absent, mode),
+                EnrollAction::Create
+            );
+        }
+        let key = KeyState::Present(vec![1, 2, 3]);
+        assert!(refused(enroll_action(None, &key, MANUAL)));
+        for mode in [RECREATE, SETUP] {
+            assert_eq!(
+                enroll_action(None, &key, mode),
+                EnrollAction::Recreate {
+                    replaces_enrollment: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn enroll_with_matching_key() {
+        let spki = [1u8, 2, 3];
+        let key = KeyState::Present(spki.to_vec());
+        assert!(refused(enroll_action(Some(&spki), &key, MANUAL)));
+        assert_eq!(
+            enroll_action(Some(&spki), &key, SETUP),
+            EnrollAction::AlreadyEnrolled
+        );
+        assert_eq!(
+            enroll_action(Some(&spki), &key, RECREATE),
+            EnrollAction::Recreate {
+                replaces_enrollment: true
+            }
+        );
+    }
+
+    #[test]
+    fn enroll_with_missing_or_different_key() {
+        let spki = [1u8, 2, 3];
+        for key in [KeyState::Absent, KeyState::Present(vec![9, 9])] {
+            assert!(refused(enroll_action(Some(&spki), &key, MANUAL)));
+            for mode in [RECREATE, SETUP] {
+                assert_eq!(
+                    enroll_action(Some(&spki), &key, mode),
+                    EnrollAction::Recreate {
+                        replaces_enrollment: true
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn event_source_key_names_the_service() {
+        use crate::pipe::SERVICE_NAME;
+        use crate::svcdata::EVENT_SOURCE_KEY;
+        assert_eq!(
+            EVENT_SOURCE_KEY,
+            format!(r"SYSTEM\CurrentControlSet\Services\EventLog\Application\{SERVICE_NAME}")
+        );
+    }
+
+    #[test]
+    fn enroll_mutex_is_per_user_and_global() {
+        assert_eq!(
+            enroll_mutex_name("S-1-5-21-1-2-3-1001"),
+            r"Global\serk-enroll-S-1-5-21-1-2-3-1001"
+        );
+        assert_ne!(
+            enroll_mutex_name("S-1-5-21-1"),
+            enroll_mutex_name("S-1-5-21-2")
+        );
+        let sddl = enroll_mutex_sddl();
+        assert!(sddl.starts_with("D:P"));
+        assert!(!sddl.contains("AU") && !sddl.contains("WD"));
+    }
+}
