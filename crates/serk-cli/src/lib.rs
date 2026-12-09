@@ -21,6 +21,7 @@ pub mod keys;
 pub mod manifest;
 pub mod masterkdf;
 pub mod output;
+pub mod policy_marks;
 pub mod prompt;
 pub mod resolver;
 pub mod secret_key;
@@ -146,6 +147,23 @@ pub enum VaultCommand {
         /// 説明。
         #[arg(long, default_value = "")]
         description: String,
+        /// 高機密の印を付ける（表示と、`serk agent set-policy --from-marks` でポリシーを作る元）。
+        #[arg(long)]
+        sensitive: bool,
+    },
+    /// Vault の名前と高機密の印を変える。
+    Edit {
+        /// Vault の ID か名前。
+        vault: String,
+        /// 新しい名前。
+        #[arg(long)]
+        name: Option<String>,
+        /// 高機密の印を付ける。
+        #[arg(long, conflicts_with = "no_sensitive")]
+        sensitive: bool,
+        /// 高機密の印を外す。
+        #[arg(long)]
+        no_sensitive: bool,
     },
     /// Vault Key を新しい鍵に替え、中のアイテムと履歴を暗号化し直す。
     ///
@@ -169,12 +187,24 @@ pub enum AgentCommand {
     ApprovePolicy,
     /// サービスモードのエージェントのポリシーを、指定した policy.json に変える（承認の画面で要約を確かめ、
     /// Windows Hello で承認する）。
+    ///
+    /// `--from-marks` を付けると、指定したファイルを元に、このアカウントの Vault の毎回の承認
+    /// （`require_prompt_every_time`）を高機密の印から作って送る。ファイルは書き換えない。
     SetPolicy {
-        /// 新しいポリシー（policy.json）のパス。64 KiB まで。
+        /// 新しいポリシー（policy.json）のパス。64 KiB まで。`--from-marks` では元にするファイル。
         path: std::path::PathBuf,
         /// 新しい版番号。省略すると、いまの版 + 1。
         #[arg(long)]
         version: Option<u64>,
+        /// このアカウントの Vault の毎回の承認を、高機密の印から作る。
+        #[arg(long)]
+        from_marks: bool,
+        /// `--from-marks` で作ったポリシーを標準出力に出すだけで、送らない。
+        #[arg(long, requires = "from_marks")]
+        dry_run: bool,
+        /// `--from-marks` で、印の無い Vault の毎回の承認を外す変更も送る（付けなければ、外す変更があれば送らない）。
+        #[arg(long, requires = "from_marks")]
+        allow_downgrade: bool,
     },
     /// 指定した識別子のアカウントの鍵を、エージェントから消す（`serk purge` で消せなかったとき）。
     Forget {
@@ -385,6 +415,7 @@ fn describe(cmd: &Command) -> String {
         Command::Status => "status".to_owned(),
         Command::Vault(VaultCommand::List) => "vault list".to_owned(),
         Command::Vault(VaultCommand::Create { name, .. }) => format!("vault create {name}"),
+        Command::Vault(VaultCommand::Edit { vault, .. }) => format!("vault edit {vault}"),
         Command::Vault(VaultCommand::RotateKey { vault, .. }) => {
             format!("vault rotate-key {vault}")
         }
@@ -447,8 +478,25 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Sync => session::sync_command(&ctx)?,
         Command::Status => session::status(&ctx)?,
         Command::Vault(VaultCommand::List) => items::vault_list(&ctx)?,
-        Command::Vault(VaultCommand::Create { name, description }) => {
-            items::vault_create(&ctx, &name, &description)?;
+        Command::Vault(VaultCommand::Create {
+            name,
+            description,
+            sensitive,
+        }) => {
+            items::vault_create(&ctx, &name, &description, sensitive)?;
+        }
+        Command::Vault(VaultCommand::Edit {
+            vault,
+            name,
+            sensitive,
+            no_sensitive,
+        }) => {
+            let mark = match (sensitive, no_sensitive) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            items::vault_edit(&ctx, &vault, name.as_deref(), mark)?;
         }
         Command::Vault(VaultCommand::RotateKey { vault, abort }) => {
             items::vault_rotate_key(&ctx, &vault, abort)?;
@@ -470,9 +518,19 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Agent(AgentCommand::Migrate { policy, no_policy }) => {
             session::agent_migrate(&ctx, policy.as_deref(), no_policy)?
         }
-        Command::Agent(AgentCommand::SetPolicy { path, version }) => {
-            session::agent_set_policy(&ctx, &path, version)?
-        }
+        Command::Agent(AgentCommand::SetPolicy {
+            path,
+            version,
+            from_marks: false,
+            ..
+        }) => session::agent_set_policy(&ctx, &path, version)?,
+        Command::Agent(AgentCommand::SetPolicy {
+            path,
+            version,
+            from_marks: true,
+            dry_run,
+            allow_downgrade,
+        }) => session::agent_set_policy_from_marks(&ctx, &path, version, dry_run, allow_downgrade)?,
         Command::Agent(a) => session::agent_command(
             &ctx,
             match a {

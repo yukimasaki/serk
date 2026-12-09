@@ -266,6 +266,7 @@ impl Fixture {
             logged_out: false,
             kdf_known: Vec::new(),
             kdf_candidate: None,
+            policy_marks: None,
         };
         home.save_account(&account).unwrap();
         home.save_session(&session).unwrap();
@@ -400,6 +401,7 @@ impl Fixture {
             sealed_secret_key: Some("sealed".into()),
             sealed_vault_names: None,
             sealed_by_service: false,
+            sealed_marks: true,
             stored: cache
                 .vaults
                 .values()

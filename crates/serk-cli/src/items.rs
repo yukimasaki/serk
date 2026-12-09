@@ -337,26 +337,58 @@ fn format_time(ms: i64) -> String {
 // vault
 // ---------------------------------------------------------------------------
 
+/// `serk vault list`：ID・名前・件数と、高機密の印（#125）を、タブ区切りで 1 行ずつ出す。
+///
+/// 印の列は、印があれば `高機密`、無ければ空、分からなければ（エージェントの方式で、名前を控えた
+/// あとに Vault が変わった）`?`。
 pub fn vault_list(ctx: &Ctx) -> anyhow::Result<()> {
     let (_, store) = open_store(ctx)?;
+    let mut unknown = 0;
     for v in store.cache.vaults.values() {
         let count = store.cache.items_in(&v.id, false).count();
-        println!("{}\t{}\t{count} 件", v.id, store.vault_label(v)?);
+        let mark = match store.keys().vault_sensitive(v)? {
+            Some(true) => "高機密",
+            Some(false) => "",
+            None => {
+                unknown += 1;
+                "?"
+            }
+        };
+        println!("{}\t{}\t{count} 件\t{mark}", v.id, store.vault_label(v)?);
+    }
+    if unknown > 0 {
+        eprintln!(
+            "高機密の印が分からない Vault が {unknown} 個あります（? の行）。`serk unlock` で読み直してください"
+        );
     }
     Ok(())
 }
 
-pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<()> {
-    crate::uri::validate_segment(crate::uri::Segment::Vault, name)
-        .map_err(|e| anyhow::anyhow!("Vault の名前: {e}"))?;
-    let (mut account, store) = open_for_write(ctx)?;
+/// Vault の名前が、ほかの Vault（`except` を除く）と重ならないか。
+fn ensure_vault_name_free(store: &Store, name: &str, except: Option<&str>) -> anyhow::Result<()> {
     for v in store.cache.vaults.values() {
+        if Some(v.id.as_str()) == except {
+            continue;
+        }
         anyhow::ensure!(
             store.keys().vault_name(v)?.as_deref() != Some(name),
             "同じ名前の Vault があります（{}）",
             v.id
         );
     }
+    Ok(())
+}
+
+pub fn vault_create(
+    ctx: &Ctx,
+    name: &str,
+    description: &str,
+    sensitive: bool,
+) -> anyhow::Result<()> {
+    crate::uri::validate_segment(crate::uri::Segment::Vault, name)
+        .map_err(|e| anyhow::anyhow!("Vault の名前: {e}"))?;
+    let (mut account, store) = open_for_write(ctx)?;
+    ensure_vault_name_free(&store, name, None)?;
     let id = new_id()?;
     // エージェントの方式では、サーバに作る前に、新しい Vault への書き込みを承認させる
     // （拒否されたら作らない）。
@@ -374,7 +406,7 @@ pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<
         &serk_core::VaultMetadata {
             name: name.to_owned(),
             description: description.to_owned(),
-            sensitive: false,
+            sensitive,
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -390,7 +422,86 @@ pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<
     // エージェントの方式では、新しい Vault の鍵を預ける。
     let cache = ctx.home.load_cache()?;
     session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)?;
-    println!("Vault を作りました: {name}（{id}）");
+    println!(
+        "Vault を作りました: {name}（{id}）{}",
+        if sensitive { "。高機密" } else { "" }
+    );
+    if sensitive {
+        policy_hint();
+    }
+    Ok(())
+}
+
+/// 高機密の印を変えたあとの案内（守りはポリシーで行う。ADR 0004）。
+fn policy_hint() {
+    eprintln!(
+        "高機密の印は表示と、エージェントのポリシーを作る元です。毎回の承認にするには \
+         `serk agent set-policy --from-marks <policy.json>` でポリシーに入れてください"
+    );
+}
+
+/// `serk vault edit <vault> [--name <名前>] [--sensitive | --no-sensitive]`：Vault の名前と
+/// 高機密の印を変える（#125）。説明は変えない。
+///
+/// メタデータは Vault Key で暗号化し直して送る（サーバには暗号文だけを渡す）。編集を始めたときの
+/// Vault の版を `If-Match` で送り、ほかの端末が先に変えていれば 409 で断られる。
+pub fn vault_edit(
+    ctx: &Ctx,
+    vault: &str,
+    new_name: Option<&str>,
+    sensitive: Option<bool>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        new_name.is_some() || sensitive.is_some(),
+        "変える内容を指定してください（--name・--sensitive・--no-sensitive）"
+    );
+    if let Some(n) = new_name {
+        crate::uri::validate_segment(crate::uri::Segment::Vault, n)
+            .map_err(|e| anyhow::anyhow!("Vault の名前: {e}"))?;
+    }
+    let (mut account, store) = open_for_write(ctx)?;
+    let v = store.vault(Some(vault))?;
+    if let Some(n) = new_name {
+        ensure_vault_name_free(&store, n, Some(&v.id))?;
+    }
+    // エージェントの方式では、Vault への書き込みとして承認させる（拒否されたら送らない）。
+    store.keys().authorize_new_vault(&v.id)?;
+    let cache = store.cache.clone();
+    drop(store);
+    let current = session::master_key(ctx, &mut account, &cache)?;
+    let master = current.key()?.clone();
+    let key = crate::keys::open_vault_key(Some(&ctx.home), &master, &v)?;
+    let mut meta = crate::keys::decrypt_vault_meta(&key, &v)?;
+    let mark_changed = sensitive.is_some_and(|s| s != meta.sensitive);
+    if new_name.is_none_or(|n| n == meta.name) && !mark_changed {
+        println!("変更はありません。");
+        return Ok(());
+    }
+    if let Some(n) = new_name {
+        n.clone_into(&mut meta.name);
+    }
+    if let Some(s) = sensitive {
+        meta.sensitive = s;
+    }
+    let env = serk_core::encrypt_vault_metadata(&key, &v.id, &meta)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    session::with_api(&ctx.home, &account, |api| {
+        api.update_vault(&v.id, v.version, &env.to_string(), v.key_epoch)
+    })
+    .context("Vault を更新できません（ほかの端末で変更されていれば、`serk sync` のあとにやり直してください）")?;
+    after_write(ctx, &account);
+    // エージェントの方式では、名前の一覧と印を控え直す（変えた Vault の名前と印を出せるように）。
+    let cache = ctx.home.load_cache()?;
+    session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)?;
+    println!(
+        "Vault を更新しました: {}（{}）{}",
+        meta.name,
+        v.id,
+        if meta.sensitive { "。高機密" } else { "" }
+    );
+    if mark_changed {
+        policy_hint();
+    }
     Ok(())
 }
 

@@ -10,7 +10,7 @@
 //! エージェントの端末鍵（[`device_key_id`]）で暗号化して `account.json` に置く。Secret Key も
 //! 同じ端末鍵で暗号化して置く（新しい Vault の鍵を預けるときに、マスターパスワードだけで済むように）。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Context as _;
 use serk_core::{Envelope, ItemPayload, MasterKey, SymmetricKey};
@@ -56,6 +56,14 @@ pub fn vault_key_id(tag: &str, vault: &CachedVault) -> String {
 /// 版番号（[`DEVICE_SEALED_REVISION`]）を使うので、変えるときはエージェントの側もそろえる。
 pub const SEALED_SECRET_KEY: &str = "secret-key";
 pub const SEALED_VAULT_NAMES: &str = "vault-names";
+
+/// Vault の名前の一覧の中で、高機密の印を付けた Vault の ID（`,` 区切り）を置くキー（#125）。
+///
+/// サーバの Vault の ID には `:` が使えないので、Vault の ID と重ならない。エージェントは名前の一覧を
+/// ポリシーの承認画面の Vault 名にだけ使い、預かっている Vault の ID で引くだけなので、このキーは画面に出ない。印を
+/// 名前と同じ封印に入れるのは、端末鍵での復号（承認が要ることがある）を増やさないため。このキーが
+/// 無い一覧（印を足す前の CLI が封印したもの）では、印は分からないものとして扱う。
+pub const SEALED_MARKS_KEY: &str = "serk:sensitive";
 
 /// 鍵の持ち方。
 pub enum Keys {
@@ -320,15 +328,28 @@ pub(crate) fn unwrap_vault_key_unchecked(
     unwrap_vault_key(master, vault)
 }
 
-/// Vault の名前を Vault Key で復号する。
-pub fn decrypt_vault_name(key: &SymmetricKey, vault: &CachedVault) -> anyhow::Result<String> {
+/// Vault のメタデータ（名前・説明・高機密の印）を Vault Key で復号する。
+pub fn decrypt_vault_meta(
+    key: &SymmetricKey,
+    vault: &CachedVault,
+) -> anyhow::Result<serk_core::VaultMetadata> {
     let env: Envelope = vault
         .encrypted_metadata
         .parse()
         .context("Vault のメタデータの形式が不正です")?;
-    let meta = serk_core::decrypt_vault_metadata(key, &vault.id, &env)
-        .map_err(|_| anyhow::anyhow!("Vault {} の名前を復号できません", vault.id))?;
-    Ok(meta.name.clone())
+    serk_core::decrypt_vault_metadata(key, &vault.id, &env)
+        .map_err(|_| anyhow::anyhow!("Vault {} の名前を復号できません", vault.id))
+}
+
+/// Vault の名前を Vault Key で復号する。
+pub fn decrypt_vault_name(key: &SymmetricKey, vault: &CachedVault) -> anyhow::Result<String> {
+    Ok(decrypt_vault_meta(key, vault)?.name.clone())
+}
+
+/// 封印する Vault の名前の一覧に、高機密の印を付けた Vault の ID を足す（[`SEALED_MARKS_KEY`]）。
+pub fn add_marks_to_names(names: &mut BTreeMap<String, String>, sensitive: &BTreeSet<String>) {
+    let ids: Vec<&str> = sensitive.iter().map(String::as_str).collect();
+    names.insert(SEALED_MARKS_KEY.to_owned(), ids.join(","));
 }
 
 pub struct AgentKeys {
@@ -402,6 +423,18 @@ impl AgentKeys {
             return Ok(None);
         }
         Ok(self.names()?.get(&vault.id).cloned())
+    }
+
+    /// 預けたときから世代・版が変わっていない Vault の高機密の印。分からなければ `None`
+    /// （名前を控えたあとに Vault が変わった、印を足す前の CLI が控えた）。
+    fn current_sensitive(&mut self, vault: &CachedVault) -> anyhow::Result<Option<bool>> {
+        if !self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)) {
+            return Ok(None);
+        }
+        Ok(self
+            .names()?
+            .get(SEALED_MARKS_KEY)
+            .map(|ids| ids.split(',').any(|id| id == vault.id)))
     }
 
     fn names(&mut self) -> anyhow::Result<&BTreeMap<String, String>> {
@@ -484,6 +517,17 @@ impl Keys {
                 decrypt_vault_name(&key, vault).map(Some)
             }
             Keys::Agent(a) => a.current_name(vault),
+        }
+    }
+
+    /// Vault の高機密の印（#125）。分からなければ `None`（エージェントの方式で、まだ控えていない）。
+    pub fn vault_sensitive(&mut self, vault: &CachedVault) -> anyhow::Result<Option<bool>> {
+        match self {
+            Keys::Local(k) => {
+                let key = k.vault_key(vault)?.clone();
+                decrypt_vault_meta(&key, vault).map(|m| Some(m.sensitive))
+            }
+            Keys::Agent(a) => a.current_sensitive(vault),
         }
     }
 
