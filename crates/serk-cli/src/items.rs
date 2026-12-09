@@ -1251,7 +1251,7 @@ mod tests {
         assert!(format!("{err:#}").contains("--field"));
         assert_eq!(otp_code(&two, Some("b"), 59).unwrap().code(), "287082");
 
-        // 読めないシードは、値を含めない文で断る。
+        // 読めないセットアップキーは、値を含めない文で断る。
         let bad = otp_payload(&[("otp", "not-a-seed-0189", FieldType::Totp)]);
         let err = otp_code(&bad, None, 59).unwrap_err();
         let shown = format!("{err:#} {err:?}");

@@ -40,7 +40,7 @@ describe("FieldRow の秘密の値", () => {
 });
 
 describe("FieldRow のワンタイムパスワード", () => {
-  // RFC 6238 の付録 B の SHA-1 のシード（ASCII の 12345678901234567890 を Base32 にしたもの）
+  // RFC 6238 の付録 B の SHA-1 のセットアップキー（ASCII の 12345678901234567890 を Base32 にしたもの）
   const seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
   const otp = (value: string) => ({ name: "otp", value, type: "totp", protected: false });
   const inAttributes = (root: Element, value: string) =>
@@ -56,7 +56,7 @@ describe("FieldRow のワンタイムパスワード", () => {
     vi.restoreAllMocks();
   });
 
-  it("今のコードと残りの秒数を出し、秒が替わると更新する。シードは出さない", () => {
+  it("今のコードと残りの秒数を出し、秒が替わると更新する。セットアップキーは出さない", () => {
     const { container } = render(<FieldRow field={otp(seed)} otp />);
     expect(screen.getByText("287 082")).toBeInTheDocument();
     expect(screen.getByText("残り 1 秒")).toBeInTheDocument();
@@ -85,27 +85,40 @@ describe("FieldRow のワンタイムパスワード", () => {
     expect(copy).toHaveBeenCalledWith("287082", expect.any(Number));
   });
 
-  it("［シードを表示］でシードと［シードをコピー］を出し、［シードを非表示］で戻す", async () => {
+  it("セットアップキーは伏せたままコピーでき、［表示］で出して［非表示］で戻す", async () => {
     const copy = vi.spyOn(clipboardGuard, "copy").mockResolvedValue(undefined);
     const { container } = render(<FieldRow field={otp(seed)} otp />);
-    expect(screen.queryByRole("button", { name: "otpのシードをコピー" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "otpのシードを表示" }));
-    expect(screen.getByText(seed)).toBeInTheDocument();
-    expect(inAttributes(container, seed)).toBe(false);
+    expect(screen.getByText("••••••••")).toBeInTheDocument();
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "otpのシードをコピー" }));
+      fireEvent.click(screen.getByRole("button", { name: "otpのセットアップキーをコピー" }));
     });
     expect(copy).toHaveBeenCalledWith(seed, expect.any(Number));
-    fireEvent.click(screen.getByRole("button", { name: "otpのシードを非表示" }));
+    expect(container.textContent).not.toContain(seed);
+
+    fireEvent.click(screen.getByRole("button", { name: "otpのセットアップキーを表示" }));
+    expect(screen.getByText(seed)).toBeInTheDocument();
+    expect(inAttributes(container, seed)).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "otpのセットアップキーを非表示" }));
     expect(screen.queryByText(seed)).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "otpのシードをコピー" })).not.toBeInTheDocument();
+    expect(screen.getByText("••••••••")).toBeInTheDocument();
   });
 
-  it("読めないシードは、値を出さずに知らせ、コピーを出さない", () => {
-    const { container } = render(<FieldRow field={otp("not-a-seed-0189")} otp />);
-    expect(screen.getByText("シードを読み取れません")).toBeInTheDocument();
-    expect(container.textContent).not.toContain("not-a-seed");
+  it("読めない値は、値を含まない理由の文を出し、コードのコピーを出さない", () => {
+    const value = "not-a-key-0189";
+    const { container } = render(<FieldRow field={otp(value)} otp />);
+    expect(
+      screen.getByText("ワンタイムパスワードのセットアップキーを読めません（Base32 ではない文字があります）"),
+    ).toBeInTheDocument();
+    expect(container.textContent).not.toContain("not-a-key");
+    expect(inAttributes(container, "not-a-key")).toBe(false);
     expect(screen.queryByRole("button", { name: "otpをコピー" })).not.toBeInTheDocument();
+  });
+
+  it("理由の文は値ごとに替わる（短すぎる値）", () => {
+    render(<FieldRow field={otp("JBSWY3DP")} otp />);
+    expect(
+      screen.getByText("ワンタイムパスワードのセットアップキーを読めません（セットアップキーが Base32 で 16 文字より短いです）"),
+    ).toBeInTheDocument();
   });
 
   it("履歴の版（otp なし）では、今までどおり伏せ字で出す", () => {

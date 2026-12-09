@@ -2129,7 +2129,7 @@ fn migrate_does_not_touch_another_account_logged_in_meanwhile() {
 }
 
 /// #127：`item get --otp` は、ワンタイムパスワードのフィールドの今のコードだけを出力する。
-/// シードは出さない。フィールドが 2 つあれば `--field` で選ぶ。
+/// セットアップキーは出さない。フィールドが 2 つあれば `--field` で選ぶ。
 #[test]
 fn item_get_otp_prints_only_the_current_code() {
     if crate::keyring::keyring_unavailable() {
@@ -2177,7 +2177,7 @@ fn item_get_otp_prints_only_the_current_code() {
     let err = get(&two, None).unwrap_err();
     assert!(format!("{err:#}").contains("--field"), "{err:#}");
 
-    // 表示では、コードの出し方を案内する。シードは伏せたまま。
+    // 表示では、コードの出し方を案内する。セットアップキーは伏せたまま。
     let mut out = Vec::new();
     let opts = items::GetOptions {
         field: None,

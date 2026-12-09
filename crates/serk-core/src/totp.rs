@@ -2,21 +2,21 @@
 //!
 //! アイテムのフィールド（型 `totp`）の値から、今のコードと残りの秒数を作る。ネイティブ（CLI）と
 //! WASM（WebUI）は、この 1 か所の実装を使う。コードはクライアントの中だけで作り、サーバには
-//! シードもコードも送らない。
+//! セットアップキーもコードも送らない。
 //!
 //! ## 読める値
 //!
 //! - `otpauth://totp/<ラベル>?secret=<Base32>&algorithm=SHA1&digits=6&period=30` の URI。
 //!   `algorithm`（`SHA1`・`SHA256`・`SHA512`）・`digits`（6〜8）・`period`（1〜3600 秒）を読み、
 //!   無ければ既定（SHA-1・6 桁・30 秒）にする。ラベルと `issuer` などほかのパラメータは読まない
-//! - Base32（RFC 4648）のシードだけの値。英字の大文字・小文字を区別せず、空白と `-`、末尾の `=` を読み飛ばす
+//! - Base32（RFC 4648）のセットアップキーだけの値。英字の大文字・小文字を区別せず、空白と `-`、末尾の `=` を読み飛ばす
 //!
-//! シードは 10 バイト（Base32 で 16 文字）以上にする。それより短い値は、シードではない値
+//! セットアップキーは 10 バイト（Base32 で 16 文字）以上にする。それより短い値は、セットアップキーではない値
 //! （パスワードなど）を入れ間違えたものとして断る。
 //!
 //! ## 秘密の値の扱い
 //!
-//! シードと作ったコードは、ドロップ時にゼロ化される型で持つ。エラーには入力の値を含めず、
+//! セットアップキーと作ったコードは、ドロップ時にゼロ化される型で持つ。エラーには入力の値を含めず、
 //! どこが読めなかったかだけを返す。HMAC の内部状態（`hmac` crate）はゼロ化されない。
 
 use core::fmt;
@@ -30,7 +30,7 @@ use crate::error::{Error, Result};
 
 /// 読む値の長さの上限（UTF-8 のバイト数）。
 pub const TOTP_INPUT_MAX_LEN: usize = 2048;
-/// シードの長さの下限（バイト、Base32 で 16 文字）。
+/// セットアップキーの長さの下限（バイト、Base32 で 16 文字）。
 pub const TOTP_SECRET_MIN_LEN: usize = 10;
 /// 既定の桁数。
 pub const TOTP_DEFAULT_DIGITS: u32 = 6;
@@ -65,7 +65,7 @@ impl TotpAlgorithm {
     }
 }
 
-/// 読んだシードとパラメータ。シードはドロップ時にゼロ化される。
+/// 読んだセットアップキーとパラメータ。セットアップキーはドロップ時にゼロ化される。
 #[derive(Clone)]
 pub struct Totp {
     secret: Zeroizing<Vec<u8>>,
@@ -124,7 +124,7 @@ fn malformed(reason: &'static str) -> Error {
 }
 
 impl Totp {
-    /// フィールドの値（`otpauth://` の URI か、Base32 のシード）を読む。
+    /// フィールドの値（`otpauth://` の URI か、Base32 のセットアップキー）を読む。
     pub fn parse(input: &str) -> Result<Self> {
         if input.len() > TOTP_INPUT_MAX_LEN {
             return Err(malformed("値が長すぎます"));
@@ -278,7 +278,8 @@ fn hmac_into<M: Mac + hmac::digest::KeyInit>(
     out: &mut [u8; 64],
 ) -> Result<usize> {
     // HMAC はどの長さの鍵も受けるので、ここで失敗することはない。
-    let mut mac = <M as Mac>::new_from_slice(key).map_err(|_| malformed("シードを使えません"))?;
+    let mut mac =
+        <M as Mac>::new_from_slice(key).map_err(|_| malformed("セットアップキーを使えません"))?;
     mac.update(msg);
     let mut tag = mac.finalize().into_bytes();
     let len = tag.len();
@@ -342,11 +343,11 @@ fn hex_value(c: u8) -> Option<u8> {
     }
 }
 
-/// Base32（RFC 4648）のシードを読む。
+/// Base32（RFC 4648）のセットアップキーを読む。
 ///
 /// 空白と `-` を読み飛ばし、英字の大文字・小文字を区別しない。`=` は末尾にだけ置ける。
 /// 文字数が Base32 としてありえない長さ（8 で割った余りが 1・3・6）なら断る。最後の文字の
-/// 余りのビットは読まない（シードを発行するサービスによって 0 でないことがある）。
+/// 余りのビットは読まない（セットアップキーを発行するサービスによって 0 でないことがある）。
 fn decode_base32(input: impl Iterator<Item = u8>) -> Result<Zeroizing<Vec<u8>>> {
     let (_, upper) = input.size_hint();
     let mut out = Zeroizing::new(Vec::with_capacity(
@@ -389,7 +390,9 @@ fn decode_base32(input: impl Iterator<Item = u8>) -> Result<Zeroizing<Vec<u8>>> 
             return Err(malformed("Base32 として長さが正しくありません"));
         }
         if out.len() < TOTP_SECRET_MIN_LEN {
-            return Err(malformed("シードが短すぎます（Base32 で 16 文字以上）"));
+            return Err(malformed(
+                "セットアップキーが Base32 で 16 文字より短いです",
+            ));
         }
         Ok(())
     })();
@@ -451,7 +454,7 @@ mod tests {
             (t.algorithm(), t.digits(), t.period()),
             (TotpAlgorithm::Sha256, 8, 60)
         );
-        // URI でも Base32 だけでも、同じシードなら同じコード。
+        // URI でも Base32 だけでも、同じセットアップキーなら同じコード。
         let a = Totp::parse(seed).unwrap().code_at(1_700_000_000).unwrap();
         let b = Totp::parse(&format!("otpauth://totp/x?secret={seed}"))
             .unwrap()
@@ -515,7 +518,7 @@ mod tests {
         let code = t.code_at(59).unwrap();
         let shown = format!("{t:?} {code:?}");
         assert!(!shown.contains(code.code()), "{shown}");
-        assert!(!shown.contains("49"), "{shown}"); // シードのバイト 0x31 / 0x32
+        assert!(!shown.contains("49"), "{shown}"); // セットアップキーのバイト 0x31 / 0x32
     }
 
     #[test]

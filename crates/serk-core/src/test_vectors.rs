@@ -923,7 +923,7 @@ pub const REGISTRABLE_DOMAIN_VECTORS: &[RegistrableVector] = &[
 
 /// ワンタイムパスワード（TOTP）の golden vector。
 pub struct TotpVector {
-    /// フィールドの値（`otpauth://` の URI か、Base32 のシード）。
+    /// フィールドの値（`otpauth://` の URI か、Base32 のセットアップキー）。
     pub input: &'static str,
     pub unix_secs: u64,
     pub code: &'static str,
@@ -931,8 +931,8 @@ pub struct TotpVector {
     pub remaining: u64,
 }
 
-/// RFC 6238 の付録 B のテストベクタ（シードは ASCII の `1234567890…` を Base32 にしたもの、8 桁・30 秒）と、
-/// 同じ SHA-1 のシードを Base32 だけで渡した既定（6 桁）の値。期待値は、Rust の実装とは別に、
+/// RFC 6238 の付録 B のテストベクタ（セットアップキーは ASCII の `1234567890…` を Base32 にしたもの、8 桁・30 秒）、
+/// 同じ SHA-1 のセットアップキーを Base32 だけで渡した既定（6 桁）の値、7 桁の値、ラベルの無い URI。期待値は、Rust の実装とは別に、
 /// Python の `hmac` で計算して付録の値と一致することを確かめた。
 pub const TOTP_VECTORS: &[TotpVector] = &[
     TotpVector {
@@ -1079,17 +1079,46 @@ pub const TOTP_VECTORS: &[TotpVector] = &[
         code: "353130",
         remaining: 10,
     },
+    // 7 桁（RFC の 8 桁の値の下 7 桁）。
+    TotpVector {
+        input: "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=7",
+        unix_secs: 59,
+        code: "4287082",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=7",
+        unix_secs: 1111111109,
+        code: "7081804",
+        remaining: 1,
+    },
+    // ラベルの無い URI（`totp` のすぐ後ろが `?` か `/?`）。
+    TotpVector {
+        input: "otpauth://totp?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 59,
+        code: "287082",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 1111111109,
+        code: "081804",
+        remaining: 1,
+    },
 ];
 
 /// 読まない値と、断る理由（[`crate::Error::MalformedTotp`] の中身）。
 pub const TOTP_REJECTED: &[(&str, &str)] = &[
-    ("", "シードが短すぎます（Base32 で 16 文字以上）"),
-    ("   ", "シードが短すぎます（Base32 で 16 文字以上）"),
-    // シードではない値（パスワードなど）。
+    ("", "セットアップキーが Base32 で 16 文字より短いです"),
+    ("   ", "セットアップキーが Base32 で 16 文字より短いです"),
+    // セットアップキーではない値（パスワードなど）。
     ("hunter2-password!", "Base32 ではない文字があります"),
     ("JBSWY3DPEHPK3PX0", "Base32 ではない文字があります"),
     // 8 文字（5 バイト）。
-    ("JBSWY3DP", "シードが短すぎます（Base32 で 16 文字以上）"),
+    (
+        "JBSWY3DP",
+        "セットアップキーが Base32 で 16 文字より短いです",
+    ),
     // 17 文字（Base32 としてありえない長さ）。
     ("JBSWY3DPEHPK3PXPA", "Base32 として長さが正しくありません"),
     ("JBSWY3DP=EHPK3PXP", "Base32 の「=」は末尾にだけ置けます"),

@@ -346,9 +346,9 @@ function PlainFieldRow({ field }: { field: Field }) {
 }
 
 /**
- * ワンタイムパスワードのフィールド：今のコードと残りの秒数を出し、［コピー］でコードをコピーする。
- * シードは伏せたままにし、［シードを表示］を押したときだけコードの下に出し、［シードをコピー］を出す。
- * シードとコードは属性に入れない。
+ * ワンタイムパスワードのフィールド：今のコードと残りの秒数を出し、右の［コピー］でコードをコピーする。
+ * コードの下にセットアップキーを伏せ字で出す。表示とコピーは別のボタンで、伏せたままでもコピーできる。
+ * 値を読めなければ、理由の文（値を含まない）を出す。セットアップキーとコードは属性に入れない。
  */
 function TotpFieldRow({ field }: { field: Field }) {
   const [revealed, setRevealed] = useState(false);
@@ -361,33 +361,36 @@ function TotpFieldRow({ field }: { field: Field }) {
         {name}
       </dt>
       <dd className="flex min-w-0 flex-col gap-0.5">
-        {totp ? (
+        {totp.ok ? (
           <span className="flex items-center gap-3">
             <span className="font-mono text-title-medium tracking-[0.08em] tabular-nums">{groupCode(totp.code)}</span>
             <Countdown remaining={totp.remaining} period={totp.period} />
           </span>
         ) : (
-          <span className="text-body-medium text-error">シードを読み取れません</span>
+          <span className="text-body-medium text-error">{totp.reason}</span>
         )}
-        {revealed && (
-          <span className="flex items-center gap-1">
+        <span className="flex min-w-0 items-center gap-1">
+          <span className="shrink-0 text-body-small text-on-surface-variant">セットアップキー</span>
+          {revealed ? (
             <span className="min-w-0 font-mono text-body-small text-on-surface-variant [overflow-wrap:anywhere]">
               {field.value}
             </span>
-            <CopyButton icon value={field.value} label={`${name}のシードをコピー`} />
-          </span>
-        )}
+          ) : (
+            <span className="font-mono text-body-small tracking-[0.12em] text-on-surface-variant">{MASK}</span>
+          )}
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={revealed ? `${name}のセットアップキーを非表示` : `${name}のセットアップキーを表示`}
+            onClick={() => setRevealed((r) => !r)}
+          >
+            {revealed ? <EyeOffIcon /> : <EyeIcon />}
+          </Button>
+          <CopyButton icon value={field.value} label={`${name}のセットアップキーをコピー`} />
+        </span>
       </dd>
       <dd className="flex items-center gap-0.5">
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label={revealed ? `${name}のシードを非表示` : `${name}のシードを表示`}
-          onClick={() => setRevealed((r) => !r)}
-        >
-          {revealed ? <EyeOffIcon /> : <EyeIcon />}
-        </Button>
-        {totp && <CopyButton icon value={totp.code} label={`${name}をコピー`} />}
+        {totp.ok && <CopyButton icon value={totp.code} label={`${name}をコピー`} />}
       </dd>
     </div>
   );

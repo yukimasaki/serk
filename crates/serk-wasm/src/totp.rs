@@ -1,6 +1,6 @@
 //! ワンタイムパスワード（TOTP）の今のコードを WebUI に出す（規則は `serk-core` の `totp` にだけある）。
 //!
-//! フィールドの値（シード）は `JsString` で受けて 1 文字ずつ読み、WASM メモリのコピーはゼロ化される
+//! フィールドの値（セットアップキー）は `JsString` で受けて 1 文字ずつ読み、WASM メモリのコピーはゼロ化される
 //! バッファにだけ置く（`&str` で受けると、`wasm-bindgen` が転送用のコピーをゼロ化せずに解放するため）。
 //! コードは JavaScript の文字列にして返す（画面に出す値なので、JavaScript 側にも残る）。
 
@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::to_js_error;
 
 /// UTF-16 のコード単位の並びを、ゼロ化されるバッファの文字列にする。対になっていないサロゲートは
-/// U+FFFD にする（シードとして読めない文字なので、読むときに断られる）。
+/// U+FFFD にする（セットアップキーとして読めない文字なので、読むときに断られる）。
 ///
 /// 1 つのコード単位は UTF-8 で 3 バイト以内なので、容量を先に確保して再確保（ゼロ化されないコピー）を起こさない。
 /// 長すぎる値は読まずに断る。
@@ -39,7 +39,7 @@ fn unix_secs(seconds: f64) -> Option<u64> {
     (seconds.is_finite() && seconds >= 0.0).then(|| seconds.floor() as u64)
 }
 
-/// フィールドの値（`otpauth://` の URI か、Base32 のシード）から、`unix_seconds`（秒）の時点のコードを作る。
+/// フィールドの値（`otpauth://` の URI か、Base32 のセットアップキー）から、`unix_seconds`（秒）の時点のコードを作る。
 ///
 /// 戻り値は `{ code: string, remaining: number, period: number }`。`remaining` は次のコードに替わるまでの秒数。
 /// 値を読めなければ、理由だけを書いたエラーを投げる（値は含めない）。
