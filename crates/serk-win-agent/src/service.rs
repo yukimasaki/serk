@@ -751,19 +751,41 @@ impl<P: Platform> Service<P> {
             Decision::Locked => Some(engine_err(id, &EngineError::Locked)),
             _ => None,
         };
+        let subject = || {
+            Subject::access(
+                req,
+                bind.revision,
+                bind.persist,
+                bind.payload_sha256.clone(),
+            )
+        };
+        // 承認なしで通る判定でも、署名つきの送り直し（サービスモード）は、署名と対象を確かめてから
+        // 実行する。承認の要求と違う Vault・鍵に差し替えた送り直しを、そのまま通さないため
+        let without_prompt = |a: Allowed| -> Result<Allowed, Response> {
+            if let Some(p) = proof {
+                let generation = match req.generation {
+                    Some(g) => g,
+                    None => self
+                        .core()
+                        .generation(self.now())
+                        .map_err(|e| engine_err(id, &e))?,
+                };
+                self.verify_signed(id, subject(), generation, p)?;
+            }
+            Ok(a)
+        };
         match decide() {
-            Decision::Allowed(a) => return Ok(a),
+            Decision::Allowed(a) => return without_prompt(a),
             Decision::NeedsPrompt(_) => {}
             d => return Err(to_err(&d).unwrap_or_else(|| engine_err(id, &EngineError::Locked))),
         }
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
         // ダイアログの順番を待つあいだに、別の承認でグラントができたかもしれないので、決め直す
         let pending = match decide() {
-            Decision::Allowed(a) => return Ok(a),
+            Decision::Allowed(a) => return without_prompt(a),
             Decision::NeedsPrompt(p) => p,
             d => return Err(to_err(&d).unwrap_or_else(|| engine_err(id, &EngineError::Locked))),
         };
-        let subject = || Subject::access(req, bind.revision, bind.persist, bind.payload_sha256);
         let timed = self.approve(id, &pending.text, subject, pending.generation(), proof)?;
         self.core()
             .complete_prompt(self.now(), req, &pending, timed)
@@ -2783,5 +2805,36 @@ mod tests {
         );
         // 署名の無い要求は、今までどおり承認なしで消す
         assert_eq!(f.send(forget)["result"]["forgotten"], 2);
+    }
+
+    #[test]
+    fn signed_resend_switched_to_a_vault_without_approval_is_refused() {
+        let f = Signed::new();
+        f.unlock();
+        let c = f.challenge(STORE_PROD);
+        // 承認の要求のあとに、承認の要らない Vault・別の key_id に差し替えて送り直す
+        let switched = STORE_PROD
+            .replace(r#""vault_id":"prod""#, r#""vault_id":"dev""#)
+            .replace(r#""key_id":"p""#, r#""key_id":"d""#);
+        let v = f.send(&with_proof(&switched, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["key_count"],
+            0
+        );
+        // ノンスは使い切った
+        assert_eq!(
+            code(&f.send(&with_proof(STORE_PROD, &c, key(), CHOICE_ONCE))),
+            "denied"
+        );
+        // 合っている署名なら通る。承認の要らない Vault への署名の無い要求は今までどおり
+        let c = f.challenge(STORE_PROD);
+        let v = f.send(&with_proof(STORE_PROD, &c, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["stored"], true, "{v}");
+        let v = f.send(r#"{"v":2,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
+        assert_eq!(v["result"]["via"], "session");
+        // 偽の署名を付けた、承認の要らない要求は断る
+        let fake = r#"{"v":2,"cmd":"authorize","vault_id":"dev","operation":"read","approval":{"nonce":"00000000000000000000000000000000","choice":"once","signature":"AAAA"}}"#;
+        assert_eq!(code(&f.send(fake)), "denied");
     }
 }
