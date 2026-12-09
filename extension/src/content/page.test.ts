@@ -209,6 +209,19 @@ describe("PageAgent.fill", () => {
     expect(submitted).toEqual([]);
   });
 
+  it("送るボタンの formaction があれば、フォームに action が無くても送り、formaction が空なら送らない", () => {
+    load(form("/session").replace(` action="/session"`, "").replace(`<button type="submit">`, `<button type="submit" formaction="/session">`));
+    let a = agent();
+    let { field } = a.scan();
+    expect(field?.explicit).toBe(true);
+    expect(a.fill(fillMsg(field!.token, field!.destination))).toEqual({ result: "submitted" });
+    load(form("/session").replace(`<button type="submit">`, `<button type="submit" formaction="">`));
+    a = agent();
+    ({ field } = a.scan());
+    expect(field?.explicit).toBe(false);
+    expect(a.fill(fillMsg(field!.token, field!.destination))).toEqual({ result: "filledNotSubmitted", reason: "noAction" });
+  });
+
   it("「入れるだけ」では送らない", () => {
     load(form());
     const a = agent();

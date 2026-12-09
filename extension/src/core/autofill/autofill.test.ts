@@ -281,7 +281,7 @@ describe("Autofill.fill", () => {
     const [m] = await autofill.candidates(7, source([it1]));
     expect(m?.submit).toBe(true);
     pages.docs.get("doc-0")!.destination = { found: true, destination: "http://login.example.com/session" };
-    expect(await autofill.fill(m!.id, source([it1]))).toEqual({ done: false, message: NOT_SUBMITTED.insecure });
+    expect(await autofill.fill(m!.id, source([it1]))).toEqual({ done: false, message: NOT_SUBMITTED.insecureChanged });
     expect(pages.fills()[0]?.submit).toBe(false);
   });
 
@@ -290,11 +290,26 @@ describe("Autofill.fill", () => {
     pages.docs.set("doc-0", { field: { token: "t0", destination: "http://login.example.com/session" } });
     const it1 = item({}, ["http://example.com/"]);
     let [m] = await autofill.candidates(7, source([it1]));
+    expect(m?.submit).toBe(false);
     expect(await autofill.fill(m!.id, source([it1]))).toEqual({ done: false, message: NOT_SUBMITTED.insecure });
     pages.frames[0]!.url = "http://login.example.com/signin";
     [m] = await autofill.candidates(7, source([it1]));
+    expect(m?.submit).toBe(true);
     expect(await autofill.fill(m!.id, source([it1]))).toEqual({ done: true, message: null });
     expect(pages.fills().map((f) => f.submit)).toEqual([false, true]);
+  });
+
+  it("iframe の中の http の送り先は、トップのページが http かで決める", async () => {
+    const { autofill, pages } = setup();
+    pages.frames[0]!.url = "https://login.example.com/top";
+    pages.frames.push({ frameId: 1, parentFrameId: 0, url: "http://login.example.com/frame", documentId: "doc-1", documentLifecycle: "active" });
+    pages.docs.set("doc-0", { field: null });
+    pages.docs.set("doc-1", { field: { token: "t1", destination: "http://login.example.com/session" } });
+    // トップ（https）とフレーム（http）は別 origin なので、ホストが完全に一致する URL を入れる。
+    const it1 = item({}, ["http://login.example.com/"]);
+    const [m] = await autofill.candidates(7, source([it1]));
+    expect(m?.submit).toBe(false);
+    expect(await autofill.fill(m!.id, source([it1]))).toEqual({ done: false, message: NOT_SUBMITTED.insecure });
   });
 
   it("content script が入れたが送らなかったときは、その理由を返す", async () => {

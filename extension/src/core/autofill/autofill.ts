@@ -73,7 +73,8 @@ export const ITEM_MISSING = "ログイン情報が見つかりません。";
 export const NOT_SUBMITTED: Record<string, string> = {
   noForm: "入力しました。サイトのボタンで送信してください。",
   noAction: "入力しました。サイトのボタンで送信してください。",
-  insecure: "入力しました。送信先が暗号化されていない接続（http）に変わったため、送信していません。",
+  insecure: "入力しました。送信先が暗号化されていない接続（http）のため、送信していません。",
+  insecureChanged: "入力しました。送信先が暗号化されていない接続（http）に変わったため、送信していません。",
   method: "入力しました。POST 以外のフォームのため、送信していません。",
   destinationChanged: "入力しました。送信先が変わったため、送信していません。",
   unsupported: "入力しました。このフォームは拡張から送信できないため、送信していません。",
@@ -203,7 +204,12 @@ export class Autofill {
           title: item.title,
           host: top === host ? host : `${top} › ${host}`,
           insecure: isInsecure([...urls, field.destination]),
-          submit: !item.fillOnly && field.destination !== null && field.explicit,
+          // https のページから http の送り先へは送らない（入れる直前の判定と同じ）。
+          submit:
+            !item.fillOnly &&
+            field.destination !== null &&
+            field.explicit &&
+            !(isInsecure([field.destination]) && !isInsecure([chain[0]!.url])),
           rank: m === "host" ? 0 : 1,
         });
       }
@@ -255,10 +261,11 @@ export class Autofill {
 
     // 送るかどうか。http の送り先に送るのは、トップのページが http で、候補を出したときから送り先が http だった
     // ときだけ（https のページから http への送信と、候補のあとに http に変えられた送り先には送らない）。
-    let notSubmitted: "noAction" | "insecure" | "noForm" | null = null;
+    let notSubmitted: "noAction" | "insecure" | "insecureChanged" | "noForm" | null = null;
     if (dest.destination === null) notSubmitted = "noForm";
     else if (!dest.explicit) notSubmitted = "noAction";
-    else if (isInsecure([dest.destination]) && !(b.httpDestination && isInsecure([chain[0]!.url]))) notSubmitted = "insecure";
+    else if (isInsecure([dest.destination]) && !isInsecure([chain[0]!.url])) notSubmitted = "insecure";
+    else if (isInsecure([dest.destination]) && !b.httpDestination) notSubmitted = "insecureChanged";
     const submit = !item.fillOnly && notSubmitted === null;
 
     let result: FillResult | null;
