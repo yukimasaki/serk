@@ -19,6 +19,9 @@ use crate::state::{CachedItem, CachedVault, KdfDto, Session};
 /// 応答の本文の上限（暗号文の上限 1.5 MiB を何件も含む同期のページのため、大きめに取る）。
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// 全件の取り直しの続きのトークンを送るヘッダー。
+pub const CONTINUATION_HEADER: &str = "X-Serk-Sync-Continuation";
+
 /// API の失敗。
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -47,6 +50,10 @@ pub enum ApiError {
         known: i64,
         received: i64,
     },
+    #[error(
+        "サーバが全件の取り直しを {0} 回続けて断ったので、同期を止めました。しばらくしてから `serk sync` をやり直してください"
+    )]
+    ResyncLimit(usize),
 }
 
 /// セッションの保存先。トークンの更新を、同じ状態のフォルダを使うプロセスのあいだで直列にする。
@@ -144,6 +151,9 @@ pub struct DeletedDto {
 pub struct SyncPage {
     pub cursor: i64,
     pub has_more: bool,
+    /// 全件の取り直しの続きのトークン。続きのページで `cursor` とともに送る。
+    #[serde(default)]
+    pub continuation: Option<String>,
     #[serde(default)]
     pub vaults: Vec<VaultDto>,
     #[serde(default)]
@@ -392,6 +402,7 @@ impl<'a> Authed<'a> {
         path: &str,
         if_match: Option<i64>,
         body: Option<&[u8]>,
+        extra: Option<(&str, &str)>,
     ) -> ApiResult<(u16, Zeroizing<Vec<u8>>, Option<i64>)> {
         let url = self.client.url(path);
         let auth = Zeroizing::new(format!("Bearer {}", self.session.access_token.as_str()));
@@ -406,6 +417,9 @@ impl<'a> Authed<'a> {
                 if let Some(etag) = &etag {
                     req = req.header("If-Match", etag.as_str());
                 }
+                if let Some((name, value)) = extra {
+                    req = req.header(name, value);
+                }
                 req.call()
             }
             Method::Post | Method::Put => {
@@ -417,6 +431,9 @@ impl<'a> Authed<'a> {
                 .content_type("application/json");
                 if let Some(etag) = &etag {
                     req = req.header("If-Match", etag.as_str());
+                }
+                if let Some((name, value)) = extra {
+                    req = req.header(name, value);
                 }
                 req.send(body.unwrap_or(b"{}"))
             }
@@ -438,14 +455,26 @@ impl<'a> Authed<'a> {
         if_match: Option<i64>,
         body: Option<&[u8]>,
     ) -> ApiResult<(u16, Zeroizing<Vec<u8>>, Option<i64>)> {
+        self.send_with(method, path, if_match, body, None)
+    }
+
+    /// `send` に、ヘッダーを 1 つ足して送る。
+    fn send_with(
+        &mut self,
+        method: Method,
+        path: &str,
+        if_match: Option<i64>,
+        body: Option<&[u8]>,
+        extra: Option<(&str, &str)>,
+    ) -> ApiResult<(u16, Zeroizing<Vec<u8>>, Option<i64>)> {
         let now = now_ms();
         if self.session.access_expires_at <= now + 5_000 {
             self.refresh()?;
         }
-        match self.send_once(method, path, if_match, body) {
+        match self.send_once(method, path, if_match, body, extra) {
             Err(ApiError::Status { status: 401, .. }) if !self.refreshed => {
                 self.refresh()?;
-                self.send_once(method, path, if_match, body)
+                self.send_once(method, path, if_match, body, extra)
             }
             Err(ApiError::Status { status: 401, .. }) => Err(ApiError::SessionExpired),
             other => other,
@@ -487,8 +516,13 @@ impl<'a> Authed<'a> {
         Ok(())
     }
 
-    pub fn sync(&mut self, since: i64) -> ApiResult<SyncPage> {
-        let (_, body, _) = self.send(Method::Get, &format!("/sync?since={since}"), None, None)?;
+    /// 差分同期の 1 ページを取る。`continuation` は、全件の取り直しの続きのとき、前のページの
+    /// 応答のトークンを渡す。トークンは URL ではなく [`CONTINUATION_HEADER`] ヘッダーで送る
+    /// （プロキシのアクセスログに残さないため）。
+    pub fn sync(&mut self, since: i64, continuation: Option<&str>) -> ApiResult<SyncPage> {
+        let extra = continuation.map(|token| (CONTINUATION_HEADER, token));
+        let path = format!("/sync?since={since}");
+        let (_, body, _) = self.send_with(Method::Get, &path, None, None, extra)?;
         Self::json(&body, "sync")
     }
 

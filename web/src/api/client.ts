@@ -57,6 +57,8 @@ export type Deleted = {
 export type SyncPage = {
   cursor: number;
   has_more: boolean;
+  /** 全件の取り直しの続きのトークン。`null` でなければ、続きのページで `cursor` とともに送る。 */
+  continuation?: string | null;
   vaults: ServerVault[];
   items: ServerItem[];
   deleted: Deleted[];
@@ -86,11 +88,16 @@ export class ApiError extends Error {
 type RequestOptions = {
   body?: unknown;
   ifMatch?: number;
+  /** 全件の取り直しの続きのトークン（`CONTINUATION_HEADER` で送る）。 */
+  continuation?: string;
   /** 認証が要らない API（登録・ログインなど）。 */
   anonymous?: boolean;
 };
 
 const API = "/api/v1";
+
+/** 全件の取り直しの続きのトークンを送るヘッダー。URL に入れるとプロキシのアクセスログに残るため。 */
+export const CONTINUATION_HEADER = "X-Serk-Sync-Continuation";
 
 export class ApiClient {
   private accessToken: string | null = null;
@@ -135,6 +142,7 @@ export class ApiClient {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (opts.body !== undefined) headers["Content-Type"] = "application/json";
     if (opts.ifMatch !== undefined) headers["If-Match"] = `"${opts.ifMatch}"`;
+    if (opts.continuation !== undefined) headers[CONTINUATION_HEADER] = opts.continuation;
     if (!opts.anonymous && this.accessToken) {
       headers.Authorization = `Bearer ${this.accessToken}`;
     }
@@ -244,8 +252,12 @@ export class ApiClient {
 
   // ---- 同期・Vault・アイテム ----
 
-  sync(since: number): Promise<SyncPage> {
-    return this.request("GET", `/sync?since=${since}`);
+  /**
+   * 差分同期の 1 ページを取る。全件の取り直しの続きでは、前のページの継続トークンを渡す。
+   * トークンは URL ではなく `CONTINUATION_HEADER` ヘッダーで送る。
+   */
+  sync(since: number, continuation: string | null = null): Promise<SyncPage> {
+    return this.request("GET", `/sync?since=${since}`, continuation === null ? {} : { continuation });
   }
 
   createVault(body: { id: string; encrypted_metadata: string; wrapped_key: string }): Promise<ServerVault> {

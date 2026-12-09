@@ -6,7 +6,9 @@
  *   鍵束をゼロ化して捨て、復号した平文（Vault の名前、アイテム）もメモリから外す
  * - 平文や鍵を Web Storage・IndexedDB に置かない。リロードすればログインからやり直しになる
  * - 同期は `GET /api/v1/sync` を `has_more` が `false` になるまで呼び、各ページで
- *   `deleted` → `vaults` → `items` の順に当てる
+ *   `deleted` → `vaults` → `items` の順に当てる。応答に継続トークン（`continuation`）があれば、
+ *   続きのページで送る。410 を受けたら全件を取り直し、取り直しの途中の 410 では最初から
+ *   やり直す。410 が続くときは `MAX_FULL_RESYNCS` 回で止める
  *
  * JavaScript の文字列はゼロ化できないので、画面に出すために復号した値は、参照を外したあと
  * ガベージコレクションに任せる。WASM から受け取った平文の `Uint8Array` はすぐに `fill(0)` する。
@@ -63,6 +65,9 @@ export type Snapshot = {
 };
 
 /** 利用者に見せるエラー。`message` をそのまま画面に出す。 */
+/** 1 回の同期で、410 を受けて全件の取り直しを始める回数の上限。 */
+export const MAX_FULL_RESYNCS = 3;
+
 export class UserError extends Error {
   constructor(message: string) {
     super(message);
@@ -223,6 +228,8 @@ export class VaultSession {
   /** Vault Key を開けた Vault（Worker の鍵束の中身と同じになるように保つ）。 */
   private openVaults = new Set<string>();
   private cursor = 0;
+  /** 全件の取り直しの続きのトークン（直近のページの応答のもの）。 */
+  private continuation: string | null = null;
   private syncing: Promise<void> | null = null;
   private syncFailed = false;
   /** ロックとログアウトのたびに進める。進む前に始めた同期とロック解除の結果は捨てる。 */
@@ -355,6 +362,7 @@ export class VaultSession {
     this.items.clear();
     this.openVaults.clear();
     this.cursor = 0;
+    this.continuation = null;
     this.syncing = null;
     this.syncFailed = false;
     this.emit();
@@ -431,18 +439,28 @@ export class VaultSession {
   }
 
   private async runSync(epoch: number): Promise<void> {
+    let resyncs = 0;
     for (;;) {
       let page: SyncPage;
       try {
-        page = await this.api.sync(this.cursor);
+        page = await this.api.sync(this.cursor, this.continuation);
       } catch (err) {
         if (epoch !== this.epoch) return;
         if (err instanceof ApiError && err.status === 410 && this.cursor !== 0) {
-          // サーバの同期カウンタより先にいる（DB を戻したなど）。全件を取り直す。
+          // サーバの同期カウンタより先にいる（DB を戻したなど）か、カーソルより後の削除記録が
+          // 消えている。全件を取り直す。取り直しの途中で削除記録の掃除が走ると、続きも 410 に
+          // なるので、最初からやり直す。
+          if (resyncs >= MAX_FULL_RESYNCS) {
+            throw new UserError(
+              `サーバが全件の取り直しを ${resyncs} 回続けて断ったので、同期を止めました。しばらくしてから同期し直してください。`,
+            );
+          }
+          resyncs += 1;
           const reset = await this.exclusive(epoch, async () => () => {
             this.vaults.clear();
             this.items.clear();
             this.cursor = 0;
+            this.continuation = null;
           });
           if (!reset) return;
           continue;
@@ -560,6 +578,7 @@ export class VaultSession {
         this.items.set(key, this.entry(i, payload));
       }
       this.cursor = page.cursor;
+      this.continuation = page.continuation ?? null;
     };
   }
 

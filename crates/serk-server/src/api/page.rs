@@ -6,7 +6,7 @@
 
 //!
 //! 見積もりは上限を超えない。1 件の JSON のうち暗号文以外の部分（キー名・ID・数値・区切り）は
-//! [`ROW_OVERHEAD`] 以下、応答の外側（`cursor`・`has_more`・配列の括弧）は [`PAGE_OVERHEAD`]
+//! [`ROW_OVERHEAD`] 以下、応答の外側（`cursor`・`has_more`・`continuation`・配列の括弧）は [`PAGE_OVERHEAD`]
 //! 以下で、暗号文（base64url と `:` だけ）は JSON で書き換わらない。どれもテストで確かめている。
 //! 上限を超えるのは、最初の 1 件（同じ番号のまとまり）だけで上限を超えるときに限る。
 
@@ -16,7 +16,7 @@
 /// 台に収まる（`tests::row_overhead_bounds_every_row`）。
 pub(crate) const ROW_OVERHEAD: i64 = 512;
 
-/// 応答の外側（`cursor`・`has_more`・配列のキー名と括弧）に見込む大きさの上限。
+/// 応答の外側（`cursor`・`has_more`・`continuation`・配列のキー名と括弧）に見込む大きさの上限。
 pub(crate) const PAGE_OVERHEAD: i64 = 256;
 
 /// `Settings::page_max_bytes` から、行に使える大きさを出す（応答の外側の分を引く）。
@@ -68,31 +68,6 @@ pub(crate) fn plan_page(
         i = j;
     }
     if more_beyond { last_included } else { None }
-}
-
-/// ページの最後の番号 `upto` が `avoid` のどれかと同じなら、別の境目を選ぶ。
-///
-/// 差分同期で 410 を返したカーソルを、継続トークンとして渡さないために使う（`api::sync`）。
-/// `avoid` に無い番号で、1 つ前のまとまりで切れればそこで切り、切れなければ次のまとまりまで
-/// 入れる。次のまとまりまで入れると、件数とバイト数の上限をそのまとまりの分だけ超えることがある。
-/// どちらも無ければ `upto` のまま返す。
-pub(crate) fn avoid_cursor(rows: &[Candidate], since: i64, upto: i64, avoid: &[i64]) -> i64 {
-    if !avoid.contains(&upto) {
-        return upto;
-    }
-    let usable = |seq: &i64| !avoid.contains(seq);
-    let previous = rows
-        .iter()
-        .map(|r| r.seq)
-        .filter(|seq| *seq > since && *seq < upto)
-        .filter(usable)
-        .max();
-    let next = rows
-        .iter()
-        .map(|r| r.seq)
-        .filter(|seq| *seq > upto)
-        .find(usable);
-    previous.or(next).unwrap_or(upto)
 }
 
 /// 番号順に読んだ候補のまとまり（1 つの索引から `limit` 件まで読んだもの）を合わせる。
@@ -175,6 +150,8 @@ mod tests {
         let sync = SyncResponse {
             cursor: n,
             has_more: false,
+            // 継続トークン（32 バイトの乱数の base64url）。
+            continuation: Some("A".repeat(43)),
             vaults: Vec::new(),
             items: Vec::new(),
             deleted: Vec::new(),
@@ -253,19 +230,6 @@ mod tests {
             plan_page(&rows(&[(5, 999), (6, 1)]), false, 10, 10),
             Some(5)
         );
-    }
-
-    #[test]
-    fn avoid_cursor_moves_the_boundary_off_the_given_value() {
-        let r = rows(&[(3, 1), (5, 1), (5, 1), (8, 1), (9, 1)]);
-        assert_eq!(avoid_cursor(&r, 0, 5, &[]), 5);
-        assert_eq!(avoid_cursor(&r, 0, 5, &[4]), 5);
-        // 1 つ前のまとまりで切る。
-        assert_eq!(avoid_cursor(&r, 0, 5, &[5]), 3);
-        // 前のまとまりが使えなければ、次のまとまりまで入れる。
-        assert_eq!(avoid_cursor(&r, 3, 5, &[5]), 8);
-        assert_eq!(avoid_cursor(&r, 0, 5, &[3, 5, 8]), 9);
-        assert_eq!(avoid_cursor(&r, 8, 9, &[9]), 9);
     }
 
     #[test]

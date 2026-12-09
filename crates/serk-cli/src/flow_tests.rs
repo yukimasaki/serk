@@ -114,7 +114,7 @@ fn concurrent_token_refresh_does_not_revoke_the_session() {
             let home = f.home.clone();
             let account = f.account.clone();
             std::thread::spawn(move || {
-                session::with_api(&home, &account, |api| api.sync(0)).map(|_| ())
+                session::with_api(&home, &account, |api| api.sync(0, None)).map(|_| ())
             })
         })
         .collect();
@@ -122,7 +122,7 @@ fn concurrent_token_refresh_does_not_revoke_the_session() {
         t.join().unwrap().unwrap();
     }
     // 保存されたセッションで、まだ API を呼べる。
-    session::with_api(&f.home, &f.account, |api| api.sync(0)).unwrap();
+    session::with_api(&f.home, &f.account, |api| api.sync(0, None)).unwrap();
 }
 
 /// P2：WSL2 の `logout` のあと、ログインし直すまで `unlock` で鍵を戻せない。
@@ -401,7 +401,7 @@ fn refresh_does_not_resurrect_a_removed_session() {
     assert!(f.home.remove_session().unwrap());
     let client = crate::api::Client::new(&f.account.server);
     let mut api = crate::api::Authed::with_store(&client, session, &f.home);
-    let err = api.sync(0).err().unwrap();
+    let err = api.sync(0, None).err().unwrap();
     assert!(matches!(err, crate::api::ApiError::SessionExpired), "{err}");
     assert!(f.home.load_session().unwrap().is_none());
 }

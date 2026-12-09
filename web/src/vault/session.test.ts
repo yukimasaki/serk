@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiClient } from "../api/client";
+import { ApiClient, CONTINUATION_HEADER } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
 import { KeyringClient, inProcessTransport } from "../wasm/remoteKeyring";
 import { storageKey } from "./knownRevisions";
-import { ConflictError, UserError, VaultSession, newSecretKey, registerAccount } from "./session";
+import { ConflictError, MAX_FULL_RESYNCS, UserError, VaultSession, newSecretKey, registerAccount } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
 
 const EMAIL = "user@example.com";
@@ -367,6 +367,69 @@ describe("VaultSession", () => {
     server.bumpItem(vaultId, [...server.items.values()][0]!.id);
     await session.sync();
     expect(session.getSnapshot().items).toHaveLength(1);
+  });
+
+  /** 掃除が走ったことにする：削除記録を消して下限を上げ、発行済みの継続トークンを無効にする。 */
+  function purgeTombstones(): void {
+    server.tombstoneFloor = Math.max(server.tombstoneFloor, ...server.tombstones.map((t) => t.change_seq));
+    server.tombstones = [];
+    server.continuations.clear();
+  }
+
+  /** 同期の問い合わせ（`since` と、ヘッダーで送った継続トークン）。URL には `since` しか入れない。 */
+  function syncQueries(): { since: number; continuation: string | null }[] {
+    return server.requests
+      .filter((r) => r.method === "GET" && r.path.startsWith("/api/v1/sync"))
+      .map((r) => {
+        const q = new URL(r.path, "http://localhost").searchParams;
+        expect([...q.keys()]).toEqual(["since"]);
+        return { since: Number(q.get("since")), continuation: r.headers[CONTINUATION_HEADER] ?? null };
+      });
+  }
+
+  /** ほかの端末で完全削除され、その削除記録が保持期間を過ぎて消えた状態にする。 */
+  async function expireDeletion(): Promise<VaultSession> {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("v");
+    for (const t of ["a", "b", "c"]) await session.createItem(vaultId, payload(t));
+    const gone = await session.createItem(vaultId, payload("gone"));
+    server.purgeItem(vaultId, gone);
+    purgeTombstones();
+    server.pageSize = 1;
+    server.requests = [];
+    return session;
+  }
+
+  it("全件の取り直しの途中で 410 が来ても、最初から取り直して 1 回の同期で終え、続きは継続トークンで取る", async () => {
+    const session = await expireDeletion();
+    let fullSyncs = 0;
+    let purged = false;
+    server.beforeSync = (since) => {
+      if (since === 0) fullSyncs += 1;
+      else if (fullSyncs === 1 && !purged) {
+        // 取り直しの 2 ページ目の前に、また掃除が走った。
+        purged = true;
+        purgeTombstones();
+      }
+    };
+    await session.sync();
+    expect(session.getSnapshot().items.map((i) => i.payload?.title).sort()).toEqual(["a", "b", "c"]);
+    expect(session.getSnapshot().syncFailed).toBe(false);
+    const queries = syncQueries();
+    expect(queries.filter((q) => q.since === 0)).toHaveLength(2);
+    // 続きのページは、位置とともに継続トークンを送る。
+    const continued = queries.filter((q) => q.since > 0 && q.continuation !== null);
+    expect(continued.length).toBeGreaterThan(1);
+  });
+
+  it("410 が続くときは、全件の取り直しを上限の回数で止め、エラーにする", async () => {
+    const session = await expireDeletion();
+    server.beforeSync = (since) => {
+      if (since > 0) purgeTombstones();
+    };
+    await expect(session.sync()).rejects.toBeInstanceOf(UserError);
+    expect(session.getSnapshot().syncFailed).toBe(true);
+    expect(syncQueries().filter((q) => q.since === 0)).toHaveLength(MAX_FULL_RESYNCS);
   });
 
   it("ログアウトでサーバのセッションを失効させ、鍵を捨てる", async () => {
