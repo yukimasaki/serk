@@ -126,26 +126,33 @@ pub fn stop_and_delete(svc: &ScHandle) -> Result<(), String> {
     unsafe { DeleteService(svc.0) }.map_err(|e| win_err("DeleteService", &e))
 }
 
-/// サービスが動いていれば、止めて起動し直す（覚えている利用者の状態を、ファイルから読み直させる）。
-/// 登録されていない・止まっているときは何もしない。起動し直したら `Ok(true)`。
-pub fn restart_if_running() -> Result<bool, String> {
+/// サービスを起動し直す（覚えている利用者の状態を、ファイルから読み直させる）。登録されていなければ何もしない。
+///
+/// 止まっているときは、`start_if_stopped` なら起動し、そうでなければ何もしない（管理者が止めていた
+/// サービスを、登録し直しのついでに起動しない。前の起動し直しが途中で止まったときだけ起動する）。
+/// 起動し直したか起動したら `Ok(true)`。
+pub fn restart(start_if_stopped: bool) -> Result<bool, String> {
     let scm = open_scm(SC_MANAGER_CONNECT)?;
     let Some(svc) = open_service(&scm, SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS)? else {
         return Ok(false);
     };
-    if query_status(&svc)?.dwCurrentState != SERVICE_RUNNING {
+    let stopped = query_status(&svc)?.dwCurrentState == SERVICE_STOPPED;
+    if stopped && !start_if_stopped {
         return Ok(false);
     }
-    let mut st = SERVICE_STATUS::default();
-    // SAFETY: svc は SERVICE_STOP で開いたサービス
-    match unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st) } {
-        Ok(()) => {}
-        Err(e) if is_win32(&e, ERROR_SERVICE_NOT_ACTIVE) => {}
-        Err(e) => return Err(win_err("ControlService", &e)),
-    }
-    if wait_state(&svc, SERVICE_STOPPED, Duration::from_secs(30))?.dwCurrentState != SERVICE_STOPPED
-    {
-        return Err("サービスが 30 秒で止まりません".into());
+    if !stopped {
+        let mut st = SERVICE_STATUS::default();
+        // SAFETY: svc は SERVICE_STOP で開いたサービス
+        match unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st) } {
+            Ok(()) => {}
+            Err(e) if is_win32(&e, ERROR_SERVICE_NOT_ACTIVE) => {}
+            Err(e) => return Err(win_err("ControlService", &e)),
+        }
+        if wait_state(&svc, SERVICE_STOPPED, Duration::from_secs(30))?.dwCurrentState
+            != SERVICE_STOPPED
+        {
+            return Err("サービスが 30 秒で止まりません".into());
+        }
     }
     // SAFETY: svc は SERVICE_START で開いたサービス
     unsafe { StartServiceW(svc.0, None) }.map_err(|e| win_err("StartServiceW", &e))?;

@@ -122,7 +122,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if matches!((&enrolled, &key), (Some(e), KeyState::Present(k)) if e == k)
         && svcdir::read_file(&dir, RESTART_PENDING_FILE, &service_sid)?.is_some()
     {
-        restart_service(&dir)?;
+        restart_service(&dir, true)?;
     }
 
     let replaces_enrollment = match enroll_action(enrolled.as_deref(), &key, mode) {
@@ -200,16 +200,19 @@ fn run(args: &[String]) -> Result<(), String> {
         dir.join(ENROLLMENT_FILE).display()
     );
     if replaces_enrollment {
-        restart_service(&dir)?;
+        restart_service(&dir, false)?;
     }
     Ok(())
 }
 
 /// サービスを起動し直し、覚えている利用者の状態を読み直させてから、起動し直しの印を消す。
 /// サービスは利用者の状態を最初の接続のときに `enrollment.json` から作り、持ち続けるため。
-/// 動いていなければ、次の起動で読むので、印を消すだけにする。
-fn restart_service(dir: &std::path::Path) -> Result<(), String> {
-    match svcctl::restart_if_running() {
+///
+/// `pending`：前の起動し直しが済んでいない（印が残っていた）。止まっていれば、起動し直しの途中で
+/// 止まったままになったものとみなして起動する。そうでなければ、止まっているサービスは次の起動で読むので、
+/// 印を消すだけにする（管理者が止めていたサービスを起動しない）。
+fn restart_service(dir: &std::path::Path, pending: bool) -> Result<(), String> {
+    match svcctl::restart(pending) {
         Ok(true) => println!("サービスを起動し直しました"),
         Ok(false) => {}
         Err(e) => {
