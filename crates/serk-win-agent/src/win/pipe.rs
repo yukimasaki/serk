@@ -292,11 +292,32 @@ pub fn is_named_pipe_client(f: &File) -> bool {
     }
 }
 
-/// ブリッジ側：パイプを開く。エージェントが動いていなければ `Ok(None)`。
+/// ブリッジ側：パイプを読み書き（`GENERIC_READ | GENERIC_WRITE`）で開く（user モード）。
+/// エージェントが動いていなければ `Ok(None)`。
 ///
 /// 名前がローカルの Named Pipe の形でなければ開かない。開いたあとも、ハンドルが Named Pipe の
 /// クライアント側であることを確かめ、違えば何も書かずに閉じる。
 pub fn connect(name: &str) -> Result<Option<File>, String> {
+    connect_with(name, None)
+}
+
+/// `FILE_GENERIC_READ`（所有者の取得に要る `READ_CONTROL` を含む）。
+const FILE_GENERIC_READ: u32 = 0x0012_0089;
+/// `FILE_WRITE_DATA`。
+const FILE_WRITE_DATA: u32 = 0x0000_0002;
+
+/// ブリッジ側：サービスのパイプ（[`crate::pipe::SERVICE_PIPE_NAME`]）を、`FILE_GENERIC_READ` と
+/// `FILE_WRITE_DATA` だけを求めて開く（ADR 0011 の 2「パイプの開き方」）。サービスが動いていなければ
+/// `Ok(None)`。ほかは [`connect`] と同じ。
+pub fn connect_service() -> Result<Option<File>, String> {
+    connect_with(
+        crate::pipe::SERVICE_PIPE_NAME,
+        Some(FILE_GENERIC_READ | FILE_WRITE_DATA),
+    )
+}
+
+/// `access` が `Some` なら、その権利だけを求めて開く。`None` なら読み書き。
+fn connect_with(name: &str, access: Option<u32>) -> Result<Option<File>, String> {
     if !crate::pipe::is_local_pipe_name(name) {
         return Err(
             "ローカルの Named Pipe の名前（\\\\.\\pipe\\<名前>）ではないので開きません".to_string(),
@@ -308,9 +329,12 @@ pub fn connect(name: &str) -> Result<Option<File>, String> {
     loop {
         // SECURITY_IDENTIFICATION：サーバーにはクライアントの識別だけを許し、
         // なりすまし（偽装してほかの資源を使うこと）はさせない
-        let r = OpenOptions::new()
-            .read(true)
-            .write(true)
+        let mut opts = OpenOptions::new();
+        match access {
+            Some(mask) => opts.access_mode(mask),
+            None => opts.read(true).write(true),
+        };
+        let r = opts
             .security_qos_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0)
             .open(name);
         match r {

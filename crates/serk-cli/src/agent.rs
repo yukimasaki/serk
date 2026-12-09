@@ -13,6 +13,11 @@
 //! - サービスモード（プロトコル v2、ADR 0011）では、承認が要る要求にサービスが `approval_required` を返す。
 //!   ブリッジが承認ヘルパー（`serk-approver.exe`）で署名させ、署名（`error.approval.proof`）を応答に添える。
 //!   [`Link`] は、その署名を `approval` に入れて同じ要求を 1 回だけ送り直す
+//! - どちらのモードで動かすかは、サービスの登録（SCM の `ImagePath`）で決める（[`detect_mode`]・
+//!   [`open_link`]。ADR 0011 の 2・7）。登録されていれば、`ImagePath` と同じフォルダのブリッジを
+//!   `--service` で起動し、v2 で話す。ブリッジは置き場所とパイプの所有者を確かめてから中継する。
+//!   どの失敗でも user モードに切り替えない。切り替えるのは、所有者を確かめたサービスが
+//!   「この利用者は登録されていない」（`not_enrolled`、`ping` の `enrolled: false`）と答えたときだけ
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -30,6 +35,8 @@ pub const SERVICE_PROTOCOL_VERSION: u32 = 2;
 
 /// ブリッジの実行ファイルの名前。
 pub const BRIDGE_EXE: &str = "serk-wsl-bridge.exe";
+/// サービスモードのサービスの名前（`serk-win-agent` の `pipe::SERVICE_NAME` と同じ）。
+pub const SERVICE_NAME: &str = "serk-agent";
 /// エンベロープの上限（サーバがアイテムの暗号文に受け付ける 1.5 MiB。エージェントも同じ）。
 pub const MAX_ENVELOPE: usize = 1536 * 1024;
 /// 1 行の上限（エージェントと同じ。エンベロープの上限 + 16 KiB）。
@@ -125,6 +132,23 @@ pub enum AgentError {
          昇格したターミナルで承認の鍵を登録（enroll）してください"
     )]
     NotEnrolled,
+    #[error(
+        "Windows のサービス（serk-agent）が動いていません。サービスが登録された端末では、\
+         user モードのエージェントには切り替えません。サービスを起動してから、もう一度実行してください"
+    )]
+    ServiceNotRunning,
+    #[error(
+        "サービスのパイプ（\\\\.\\pipe\\serk-agent）の所有者が、サービス（NT SERVICE\\serk-agent）ではありません。\
+         別のプログラムが同じ名前のパイプを作っている可能性があるので、何も送らずに止めました。\
+         Windows を再起動してから実行してください"
+    )]
+    ServiceOwnerMismatch,
+    /// サービスモードのブリッジが、自分の置き場所かサービスの登録を確かめられなかった。
+    #[error(
+        "サービスモードのブリッジを使えません（{0}）。serk-wsl-bridge.exe が、サービスと同じ \
+         %ProgramFiles%\\serk のフォルダにあるか確かめてください"
+    )]
+    ServiceBridge(String),
 }
 
 /// 承認ヘルパーの署名（ブリッジが `error.approval.proof` に添える）。送り直す要求の `approval` に入れる。
@@ -332,6 +356,9 @@ pub struct Link {
     next_id: u64,
     /// 要求に入れるプロトコルの版（user モードは 1、サービスモードは 2）。
     version: u32,
+    /// サービスモードか（ブリッジを `--service` で起動する）。`pipe` は、サービスが `not_enrolled` を
+    /// 返して user モードに切り替えたあとにだけ使う。
+    service: bool,
 }
 
 struct Proc {
@@ -359,7 +386,39 @@ impl Link {
             proc: None,
             next_id: 1,
             version: 1,
+            service: false,
         }
+    }
+
+    /// サービスモードの接続（ADR 0011 の 2）。`bridge` は、サービスの `ImagePath` と同じフォルダの
+    /// ブリッジ。`--service` で起動し、v2 で話す。`pipe` は user モードに切り替えたあとにだけ使う。
+    pub fn service(bridge: PathBuf, pipe: Option<String>, caller: Caller) -> Self {
+        let mut link =
+            Self::new(bridge, pipe, caller).with_protocol_version(SERVICE_PROTOCOL_VERSION);
+        link.service = true;
+        link
+    }
+
+    /// いまサービスモードで話しているか（`not_enrolled` で user モードに切り替えたら `false`）。
+    pub fn is_service(&self) -> bool {
+        self.service
+    }
+
+    /// 起動するブリッジのパス（WSL から見たもの）。
+    pub fn bridge(&self) -> &Path {
+        &self.bridge
+    }
+
+    /// 所有者を確かめたサービスが、この利用者は登録されていないと答えたので、user モードに切り替える
+    /// （ADR 0011 の 7）。ブリッジは同じもの（サービスのフォルダのもの）を、`--service` を付けずに起動し直す。
+    fn leave_service_mode(&mut self) {
+        self.proc = None;
+        self.service = false;
+        self.version = 1;
+        eprintln!(
+            "注意: Windows のサービス（serk-agent）に、この Windows ユーザーの承認の鍵が登録されていないので、\
+             user モードのエージェント（同じユーザーのコードからは守られていません）を使います"
+        );
     }
 
     /// 要求に入れるプロトコルの版を変える（サービスモードは [`SERVICE_PROTOCOL_VERSION`]）。
@@ -371,7 +430,9 @@ impl Link {
 
     fn spawn(&self) -> Result<Proc, AgentError> {
         let mut cmd = Command::new(&self.bridge);
-        if let Some(pipe) = &self.pipe {
+        if self.service {
+            cmd.arg("--service");
+        } else if let Some(pipe) = &self.pipe {
             cmd.arg("--pipe").arg(pipe);
         }
         let mut child = cmd
@@ -410,25 +471,44 @@ impl Link {
         if let Some(mut e) = proc.child.stderr.take() {
             let _ = e.read_to_string(&mut stderr);
         }
-        match status.and_then(|s| s.code()) {
-            Some(3) => AgentError::NotRunning,
-            Some(4) => AgentError::OwnerMismatch,
-            code => AgentError::Bridge {
+        let first_line = || -> String {
+            stderr
+                .lines()
+                .next()
+                .unwrap_or("応答がありません")
+                .chars()
+                .take(300)
+                .collect()
+        };
+        match (self.service, status.and_then(|s| s.code())) {
+            (false, Some(3)) => AgentError::NotRunning,
+            (false, Some(4)) => AgentError::OwnerMismatch,
+            (true, Some(3)) => AgentError::ServiceNotRunning,
+            (true, Some(4)) => AgentError::ServiceOwnerMismatch,
+            (true, Some(5)) => AgentError::ServiceBridge(first_line()),
+            (_, code) => AgentError::Bridge {
                 code,
-                message: stderr
-                    .lines()
-                    .next()
-                    .unwrap_or("応答がありません")
-                    .chars()
-                    .take(300)
-                    .collect(),
+                message: first_line(),
             },
+        }
+    }
+
+    /// 要求を送って応答を受け取る。サービスモードで、サービスが `not_enrolled` を返したら、user モードに
+    /// 切り替えて同じ要求を 1 回だけ送り直す（ADR 0011 の 7）。ほかの失敗では切り替えない。
+    fn roundtrip(&mut self, mut req: Req<'_>) -> Result<Zeroizing<Vec<u8>>, AgentError> {
+        match self.roundtrip_once(&mut req) {
+            Err(AgentError::NotEnrolled) if self.service => {
+                self.leave_service_mode();
+                req.approval = None;
+                self.roundtrip_once(&mut req)
+            }
+            r => r,
         }
     }
 
     /// 要求を送って応答を受け取る。サービスが承認を求め、ブリッジが署名を添えてきたら、
     /// その署名を `approval` に入れて同じ要求を 1 回だけ送り直す（ADR 0011 の 3）。
-    fn roundtrip(&mut self, mut req: Req<'_>) -> Result<Zeroizing<Vec<u8>>, AgentError> {
+    fn roundtrip_once(&mut self, req: &mut Req<'_>) -> Result<Zeroizing<Vec<u8>>, AgentError> {
         req.v = self.version;
         req.declared_caller = Some(DeclaredCaller {
             pid: std::process::id(),
@@ -438,11 +518,11 @@ impl Link {
         if req.grant_secs.is_none() {
             req.grant_secs = self.caller.grant_secs;
         }
-        match self.exchange(&mut req) {
+        match self.exchange(req) {
             Err(AgentError::ApprovalRequired(Some(proof))) if req.approval.is_none() => {
                 req.approval = Some(proof);
                 // 送り直したあとに、また承認を求められたら止める（署名の付いた要求を繰り返さない）
-                self.exchange(&mut req).map_err(|e| match e {
+                self.exchange(req).map_err(|e| match e {
                     AgentError::ApprovalRequired(_) => AgentError::ApprovalRequired(None),
                     e => e,
                 })
@@ -534,8 +614,15 @@ impl Link {
         serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
     }
 
+    /// 疎通を確かめる。サービスモードで、サービスが `enrolled: false`（この利用者は登録されていない）と
+    /// 答えたら、user モードに切り替えて確かめ直す（ADR 0011 の 7）。
     pub fn ping(&mut self) -> Result<(), AgentError> {
-        self.roundtrip(Req::new("ping")).map(drop)
+        let pong = self.roundtrip(Req::new("ping"))?;
+        if self.service && not_enrolled_pong(&pong) {
+            self.leave_service_mode();
+            self.roundtrip(Req::new("ping"))?;
+        }
+        Ok(())
     }
 
     pub fn status(&mut self) -> Result<Status, AgentError> {
@@ -714,6 +801,16 @@ fn extend_zeroizing(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
+/// `ping` の結果が、サービスの「この利用者は登録されていない」（`enrolled: false`）か。
+fn not_enrolled_pong(result: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Pong {
+        #[serde(default)]
+        enrolled: Option<bool>,
+    }
+    serde_json::from_slice::<Pong>(result).is_ok_and(|p| p.enrolled == Some(false))
+}
+
 /// 承認されなかったときの、エラーの文の続き。
 fn denied_detail(detail: &Option<String>) -> String {
     match detail {
@@ -760,6 +857,196 @@ fn map_error(e: ErrorBody) -> AgentError {
             code: e.code.chars().take(64).collect(),
             message,
         },
+    }
+}
+
+/// エージェントの動き方（ADR 0011 の 7）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentMode {
+    /// サービスが登録されていない。利用者のユーザーで動くエージェントを使う。
+    User,
+    /// サービスが登録されている。`bridge` は `ImagePath` と同じフォルダのブリッジ（WSL から見たパス）。
+    Service { bridge: PathBuf },
+}
+
+/// エージェントにつなぐ [`Link`] を作る。
+///
+/// サービスが登録されていれば（[`detect_mode`]）、`ImagePath` と同じフォルダのブリッジでサービスモードに
+/// する。`SERK_AGENT_BRIDGE` と `user_bridge`（`%LOCALAPPDATA%` に写したブリッジ、`account.json` の
+/// ブリッジ）は使わない。登録されていなければ、`user_bridge` で user モードにする。登録を確かめられ
+/// なければ、user モードにせずにエラーを返す。
+pub fn open_link(
+    caller: Caller,
+    pipe: Option<String>,
+    user_bridge: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<Link> {
+    match detect_mode()? {
+        AgentMode::User => Ok(Link::new(user_bridge()?, pipe, caller)),
+        AgentMode::Service { bridge } => {
+            if std::env::var_os("SERK_AGENT_BRIDGE").is_some_and(|v| !v.is_empty()) {
+                eprintln!(
+                    "注意: Windows のサービス（serk-agent）が登録されているので、SERK_AGENT_BRIDGE の指定を使わず、\
+                     サービスのフォルダのブリッジ（{}）を使います",
+                    bridge.display()
+                );
+            }
+            Ok(Link::service(bridge, pipe, caller))
+        }
+    }
+}
+
+/// サービス（`serk-agent`）が登録されているかを、管理者だけが書ける登録（SCM）から読む（ADR 0011 の 2）。
+///
+/// Windows のシステムのフォルダの `sc.exe` で `ImagePath` を読む。環境変数・`SERK_AGENT_BRIDGE`・
+/// ファイルの有無では決めない。`sc.exe` が「サービスが無い」（エラー 1060）と答えたときだけ
+/// [`AgentMode::User`] にし、ほかの失敗はエラーにする。
+pub fn detect_mode() -> anyhow::Result<AgentMode> {
+    #[cfg(test)]
+    return Ok(test_mode::get());
+    #[cfg(not(test))]
+    detect_mode_with_sc()
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn detect_mode_with_sc() -> anyhow::Result<AgentMode> {
+    let sc = wsl_path(r"C:\Windows\System32\sc.exe")?;
+    anyhow::ensure!(
+        sc.is_file(),
+        "Windows のシステムのフォルダに sc.exe が見つからないので、サービスの登録を確かめられません"
+    );
+    let out = Command::new(&sc)
+        .args(["qc", SERVICE_NAME])
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| AgentError::Spawn {
+            exe: sc.display().to_string(),
+            reason: e.to_string(),
+        })?;
+    match sc_qc_image_path(out.status.code(), &out.stdout)? {
+        None => Ok(AgentMode::User),
+        Some(image) => {
+            let dir = image_dir(&image)?;
+            let bridge = wsl_path(&format!("{dir}\\{BRIDGE_EXE}"))?;
+            Ok(AgentMode::Service { bridge })
+        }
+    }
+}
+
+/// `sc.exe qc serk-agent` の結果から `ImagePath`（`BINARY_PATH_NAME`）を読む。サービスが無ければ `None`。
+///
+/// 欄の名前と `[SC] ... FAILED <番号>:` の行は、表示の言語によらず英語で出る。WSL の interop は
+/// 終了コードを 8 ビットに切り詰める（1060 は 36）ので、行の番号と合わせて判定する。
+fn sc_qc_image_path(code: Option<i32>, stdout: &[u8]) -> anyhow::Result<Option<String>> {
+    const NOT_FOUND: &[u8] = b"[SC] OpenService FAILED 1060:";
+    if code == Some(0) {
+        let text = std::str::from_utf8(stdout).map_err(|_| {
+            anyhow::anyhow!("サービスの登録（sc.exe qc）の出力を UTF-8 で読めません")
+        })?;
+        let image = text
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(name, _)| name.trim() == "BINARY_PATH_NAME")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        return image
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("サービス（{SERVICE_NAME}）の ImagePath を読めません"));
+    }
+    let not_found = matches!(code, Some(36) | Some(1060))
+        && stdout.windows(NOT_FOUND.len()).any(|w| w == NOT_FOUND);
+    anyhow::ensure!(
+        not_found,
+        "サービス（{SERVICE_NAME}）の登録を確かめられません（sc.exe の終了コード {code:?}）"
+    );
+    Ok(None)
+}
+
+/// サービスの `ImagePath` から、実行ファイルのフォルダを取り出す（`serk-win-agent` の
+/// `svcpath::image_dir` と同じ規則。ブリッジも同じ規則で自分の置き場所を確かめる）。
+///
+/// ドライブ名から始まる絶対パスの `.exe` だけを受け付け、環境変数（`%`）・UNC・`\\?\`・`/`・
+/// `.`・`..` の段は断る。
+fn image_dir(image_path: &str) -> anyhow::Result<String> {
+    let s = image_path.trim();
+    let exe = if let Some(rest) = s.strip_prefix('"') {
+        let end = rest
+            .find('"')
+            .ok_or_else(|| anyhow::anyhow!("サービスの ImagePath の引用符が閉じていません"))?;
+        &rest[..end]
+    } else {
+        let end = s
+            .to_ascii_lowercase()
+            .find(".exe")
+            .ok_or_else(|| anyhow::anyhow!("サービスの ImagePath に .exe がありません"))?
+            + 4;
+        anyhow::ensure!(
+            s[end..].chars().next().is_none_or(|c| c == ' '),
+            "サービスの ImagePath の形が想定と違います"
+        );
+        &s[..end]
+    };
+    let b = exe.as_bytes();
+    anyhow::ensure!(
+        b.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\",
+        "サービスの ImagePath が、ドライブ名から始まる絶対パスではありません"
+    );
+    anyhow::ensure!(
+        !exe.contains(['%', '/', '"']) && !exe.contains("\\\\"),
+        "サービスの ImagePath に、使えない文字があります"
+    );
+    anyhow::ensure!(
+        !exe[3..]
+            .split('\\')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".."),
+        "サービスの ImagePath に、空・.・.. の段があります"
+    );
+    anyhow::ensure!(
+        exe.to_ascii_lowercase().ends_with(".exe"),
+        "サービスの ImagePath が .exe ではありません"
+    );
+    let (dir, _) = exe
+        .rsplit_once('\\')
+        .ok_or_else(|| anyhow::anyhow!("サービスの ImagePath にフォルダがありません"))?;
+    anyhow::ensure!(
+        dir.len() >= 3,
+        "サービスの実行ファイルがドライブの直下にあります"
+    );
+    Ok(dir.to_string())
+}
+
+/// Windows のパスを、WSL から見たパスにする（`wslpath -u`）。
+fn wsl_path(win: &str) -> anyhow::Result<PathBuf> {
+    let out = Command::new("wslpath")
+        .args(["-u", win])
+        .output()
+        .context("wslpath を実行できません")?;
+    anyhow::ensure!(out.status.success(), "{win} を WSL のパスに変えられません");
+    let unix = String::from_utf8(out.stdout)
+        .map_err(|_| anyhow::anyhow!("wslpath の出力が UTF-8 ではありません"))?;
+    let unix = unix.trim_end_matches(['\r', '\n']);
+    anyhow::ensure!(!unix.is_empty(), "{win} を WSL のパスに変えられません");
+    Ok(PathBuf::from(unix))
+}
+
+/// テストでの [`detect_mode`] の結果（スレッドごと。既定は user モード）。
+#[cfg(test)]
+pub(crate) mod test_mode {
+    use super::AgentMode;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static MODE: RefCell<AgentMode> = const { RefCell::new(AgentMode::User) };
+    }
+
+    pub(crate) fn get() -> AgentMode {
+        MODE.with(|m| m.borrow().clone())
+    }
+
+    /// このスレッドの [`super::detect_mode`] が返す動き方を決める。
+    pub(crate) fn set(mode: AgentMode) {
+        MODE.with(|m| *m.borrow_mut() = mode);
     }
 }
 
@@ -842,22 +1129,7 @@ pub fn windows_local_appdata() -> anyhow::Result<PathBuf> {
         "Windows の %LOCALAPPDATA% を調べられません"
     );
     let win = decode_windows_path(&out.stdout)?;
-    let out = Command::new("wslpath")
-        .args(["-u", &win])
-        .output()
-        .context("wslpath を実行できません")?;
-    anyhow::ensure!(
-        out.status.success(),
-        "%LOCALAPPDATA% を WSL のパスに変えられません"
-    );
-    let unix = String::from_utf8(out.stdout)
-        .map_err(|_| anyhow::anyhow!("wslpath の出力が UTF-8 ではありません"))?;
-    let unix = unix.trim_end_matches(['\r', '\n']);
-    anyhow::ensure!(
-        !unix.is_empty(),
-        "%LOCALAPPDATA% を WSL のパスに変えられません"
-    );
-    Ok(PathBuf::from(unix))
+    wsl_path(&win)
 }
 
 /// PowerShell が UTF-8 で出したパスを読む。BOM と末尾の改行を除く。UTF-8 でなければ、
@@ -1138,6 +1410,238 @@ mod tests {
                 rest.replace('%', "%%").replace("%%s", "%s"),
             ),
         )
+    }
+
+    /// 引数で動きを変えるブリッジ：`--service` で起動されたら各行に `service`、そうでなければ `user` を
+    /// 返す（`%s` に id が入る）。起動の引数を `args` に、受けた行を `log` に書く。
+    #[cfg(target_os = "linux")]
+    fn mode_bridge(dir: &Path, log: &Path, args: &Path, service: &str, user: &str) -> PathBuf {
+        let esc = |r: &str| r.replace('%', "%%").replace("%%s", "%s");
+        fake_bridge(
+            dir,
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"--service\" ]; then reply='{}'; else reply='{}'; fi\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n  printf \"$reply\\n\" \"$id\"\ndone",
+                args.display(),
+                esc(service),
+                esc(user),
+                log.display(),
+            ),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lines_of(p: &Path) -> Vec<String> {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_link_starts_the_bridge_with_service_and_speaks_v2() {
+        let dir = crate::testing::TempDir::new();
+        let (log, args) = (dir.path().join("log"), dir.path().join("args"));
+        let ok = r#"{"v":2,"id":%s,"ok":true,"result":{"locked":false}}"#;
+        let bridge = mode_bridge(dir.path(), &log, &args, ok, "unused");
+        // user モードに切り替えたあとに使うパイプの名前は、サービスモードのブリッジには渡さない
+        let mut link = Link::service(bridge, Some(r"\\.\pipe\x".into()), Caller::default());
+        assert!(link.is_service());
+        assert!(!link.status().unwrap().locked);
+        assert_eq!(lines_of(&args), ["--service"]);
+        assert_eq!(sent(&log)[0]["v"], 2);
+        assert!(link.is_service());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn not_enrolled_from_the_service_switches_to_user_mode_once() {
+        let dir = crate::testing::TempDir::new();
+        let (log, args) = (dir.path().join("log"), dir.path().join("args"));
+        let not_enrolled =
+            r#"{"v":2,"id":%s,"ok":false,"error":{"code":"not_enrolled","message":"m"}}"#;
+        let ok = r#"{"v":1,"id":%s,"ok":true,"result":{"locked":true}}"#;
+        let bridge = mode_bridge(dir.path(), &log, &args, not_enrolled, ok);
+        let mut link = Link::service(bridge, Some(r"\\.\pipe\x".into()), Caller::default());
+        assert!(link.status().unwrap().locked);
+        assert!(!link.is_service());
+        // サービスモードで 1 回、user モードのブリッジ（同じ実行ファイル、--service なし）で 1 回
+        assert_eq!(lines_of(&args), ["--service", r"--pipe \\.\pipe\x"]);
+        let lines = sent(&log);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            (lines[0]["v"].clone(), lines[1]["v"].clone()),
+            (2.into(), 1.into())
+        );
+        assert_eq!(lines[1]["cmd"], "status");
+        // 切り替えたあとの要求は、そのまま user モードで送る
+        link.lock().unwrap();
+        assert_eq!(lines_of(&args).len(), 2);
+        assert_eq!(sent(&log).len(), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ping_switches_to_user_mode_only_when_the_service_says_not_enrolled() {
+        let dir = crate::testing::TempDir::new();
+        let (log, args) = (dir.path().join("log"), dir.path().join("args"));
+        let pong = |enrolled: &str| {
+            format!(
+                r#"{{"v":2,"id":%s,"ok":true,"result":{{"pong":true,"mode":"service"{enrolled}}}}}"#
+            )
+        };
+        let user = r#"{"v":1,"id":%s,"ok":true,"result":{"pong":true}}"#;
+        let bridge = mode_bridge(dir.path(), &log, &args, &pong(r#","enrolled":false"#), user);
+        let mut link = Link::service(bridge, None, Caller::default());
+        link.ping().unwrap();
+        assert!(!link.is_service());
+        assert_eq!(lines_of(&args), ["--service", ""]);
+
+        // 登録されていれば（enrolled が true か無い）、サービスモードのまま
+        for enrolled in [r#","enrolled":true"#, ""] {
+            let dir = crate::testing::TempDir::new();
+            let (log, args) = (dir.path().join("log"), dir.path().join("args"));
+            let bridge = mode_bridge(dir.path(), &log, &args, &pong(enrolled), "unused");
+            let mut link = Link::service(bridge, None, Caller::default());
+            link.ping().unwrap();
+            assert!(link.is_service(), "{enrolled}");
+            assert_eq!(lines_of(&args), ["--service"]);
+        }
+        // user モードの接続は、enrolled: false を見ても切り替えない（切り替える先が無い）
+        let dir = crate::testing::TempDir::new();
+        let (log, args) = (dir.path().join("log"), dir.path().join("args"));
+        let bridge = mode_bridge(
+            dir.path(),
+            &log,
+            &args,
+            "unused",
+            &pong(r#","enrolled":false"#),
+        );
+        let mut link = Link::new(bridge, None, Caller::default());
+        link.ping().unwrap();
+        assert_eq!(lines_of(&args), [""]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_mode_never_falls_back_to_user_mode_on_other_failures() {
+        let dir = crate::testing::TempDir::new();
+        // ブリッジの失敗（サービスが動いていない・所有者が違う・置き場所を確かめられない・ほか）
+        for (code, check) in [
+            (
+                3,
+                (|e: &AgentError| matches!(e, AgentError::ServiceNotRunning))
+                    as fn(&AgentError) -> bool,
+            ),
+            (4, |e| matches!(e, AgentError::ServiceOwnerMismatch)),
+            (
+                5,
+                |e| matches!(e, AgentError::ServiceBridge(m) if m == "msg"),
+            ),
+            (1, |e| matches!(e, AgentError::Bridge { code: Some(1), .. })),
+        ] {
+            let args = dir.path().join(format!("args{code}"));
+            let bridge = fake_bridge(
+                dir.path(),
+                &format!(
+                    "printf '%s\\n' \"$*\" >> '{}'; echo 'msg' >&2; exit {code}",
+                    args.display()
+                ),
+            );
+            let mut link = Link::service(bridge, None, Caller::default());
+            let err = link.ping().unwrap_err();
+            assert!(check(&err), "{code}: {err}");
+            assert!(link.is_service());
+            assert_eq!(lines_of(&args), ["--service"], "{code}");
+        }
+        // サービスのエラーの応答（not_enrolled 以外）でも切り替えない
+        for code in [
+            "locked",
+            "denied",
+            "internal",
+            "bad_request",
+            "unsupported_version",
+        ] {
+            let (log, args) = (dir.path().join("log"), dir.path().join(format!("a-{code}")));
+            let reply = format!(
+                r#"{{"v":2,"id":%s,"ok":false,"error":{{"code":"{code}","message":"m"}}}}"#
+            );
+            let bridge = mode_bridge(dir.path(), &log, &args, &reply, "unused");
+            let mut link = Link::service(bridge, None, Caller::default());
+            assert!(link.status().is_err());
+            assert!(link.is_service(), "{code}");
+            assert_eq!(lines_of(&args), ["--service"], "{code}");
+        }
+    }
+
+    #[test]
+    fn open_link_uses_only_the_service_bridge_when_the_service_is_registered() {
+        let service = PathBuf::from("/mnt/c/Program Files/serk/serk-wsl-bridge.exe");
+        test_mode::set(AgentMode::Service {
+            bridge: service.clone(),
+        });
+        let link = open_link(Caller::default(), None, || -> anyhow::Result<PathBuf> {
+            panic!("サービスモードでは user モードのブリッジを用意しない")
+        })
+        .unwrap();
+        assert!(link.is_service());
+        assert_eq!(link.bridge(), service);
+        test_mode::set(AgentMode::User);
+        let link = open_link(Caller::default(), None, || {
+            Ok(PathBuf::from("/user/bridge.exe"))
+        })
+        .unwrap();
+        assert!(!link.is_service());
+        assert_eq!(link.bridge(), Path::new("/user/bridge.exe"));
+    }
+
+    #[test]
+    fn sc_qc_output_decides_the_mode() {
+        let ok = b"[SC] QueryServiceConfig SUCCESS\r\n\r\nSERVICE_NAME: serk-agent\r\n        TYPE               : 10  WIN32_OWN_PROCESS \r\n        BINARY_PATH_NAME   : \"C:\\Program Files\\serk\\serk-win-agent.exe\" service run\r\n        SERVICE_START_NAME : NT SERVICE\\serk-agent\r\n";
+        assert_eq!(
+            sc_qc_image_path(Some(0), ok).unwrap().as_deref(),
+            Some(r#""C:\Program Files\serk\serk-win-agent.exe" service run"#)
+        );
+        // 「サービスが無い」（1060。interop は 8 ビットに切り詰めて 36）だけが user モード
+        let missing =
+            b"[SC] OpenService FAILED 1060:\r\n\r\n\x8ew\x92\xe8\x82\xb3\x82\xea\x82\xbd\r\n";
+        assert_eq!(sc_qc_image_path(Some(36), missing).unwrap(), None);
+        assert_eq!(sc_qc_image_path(Some(1060), missing).unwrap(), None);
+        // ほかの失敗は、どれもエラー（user モードにしない）
+        let denied = b"[SC] OpenService FAILED 5:\r\n\r\n";
+        assert!(sc_qc_image_path(Some(5), denied).is_err());
+        assert!(sc_qc_image_path(Some(36), b"").is_err());
+        assert!(sc_qc_image_path(Some(1), missing).is_err());
+        assert!(sc_qc_image_path(None, missing).is_err());
+        // 登録はあるのに ImagePath を読めない
+        assert!(sc_qc_image_path(Some(0), b"[SC] QueryServiceConfig SUCCESS\r\n").is_err());
+        assert!(sc_qc_image_path(Some(0), b"        BINARY_PATH_NAME   : \r\n").is_err());
+        assert!(sc_qc_image_path(Some(0), b"BINARY_PATH_NAME : C:\\\x8e\x52.exe\r\n").is_err());
+    }
+
+    #[test]
+    fn image_dir_accepts_only_unambiguous_absolute_exe_paths() {
+        assert_eq!(
+            image_dir(r#""C:\Program Files\serk\serk-win-agent.exe" service run"#).unwrap(),
+            r"C:\Program Files\serk"
+        );
+        assert_eq!(
+            image_dir(r"C:\serk\serk-win-agent.exe service run").unwrap(),
+            r"C:\serk"
+        );
+        for bad in [
+            r"%ProgramFiles%\serk\serk-win-agent.exe",
+            r"\\server\share\serk-win-agent.exe",
+            r"\\?\C:\serk\serk-win-agent.exe",
+            r"C:\serk-win-agent.exe",
+            r"C:\a\..\serk-win-agent.exe",
+            r"C:/serk/serk-win-agent.exe",
+            r#""C:\serk\serk-win-agent.exe"#,
+            r"C:\serk\serk-win-agent.exex",
+        ] {
+            assert!(image_dir(bad).is_err(), "{bad}");
+        }
     }
 
     #[cfg(target_os = "linux")]

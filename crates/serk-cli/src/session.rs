@@ -316,7 +316,16 @@ fn link_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
         .ok()
         .filter(|p| !p.is_empty())
         .or_else(|| cfg.pipe.clone());
-    Ok(Link::new(cfg.bridge.clone(), pipe, ctx.caller.clone()))
+    // サービスが登録されていれば、account.json のブリッジは使わない（ADR 0011 の 2）。
+    // サービスを外した（ロールバックした）端末では、ログインのときに記録したサービスのフォルダの
+    // ブリッジが無くなっているので、user モードのブリッジを置き直す
+    agent::open_link(ctx.caller.clone(), pipe, || {
+        if cfg.bridge.is_file() {
+            Ok(cfg.bridge.clone())
+        } else {
+            agent::install_bridge().context("エージェントのブリッジを用意できません")
+        }
+    })
 }
 
 /// 復号に使う鍵を用意する。ロック中ならエラー。
@@ -443,17 +452,18 @@ fn prepare_agent(ctx: &Ctx, mode: Mode) -> anyhow::Result<Option<(AgentConfig, L
     if mode != Mode::Agent {
         return Ok(None);
     }
-    let bridge = agent::install_bridge().context(
-        "エージェントのブリッジを用意できません（エージェントを使わないときは --no-agent を付けてください）",
-    )?;
     let pipe = std::env::var("SERK_AGENT_PIPE")
         .ok()
         .filter(|p| !p.is_empty());
-    let mut link = Link::new(bridge.clone(), pipe.clone(), ctx.caller.clone());
+    let mut link = agent::open_link(ctx.caller.clone(), pipe.clone(), || {
+        agent::install_bridge().context(
+            "エージェントのブリッジを用意できません（エージェントを使わないときは --no-agent を付けてください）",
+        )
+    })?;
     link.ping()?;
     Ok(Some((
         AgentConfig {
-            bridge,
+            bridge: link.bridge().to_path_buf(),
             pipe,
             ..AgentConfig::default()
         },
@@ -1555,7 +1565,7 @@ pub(crate) fn forget_agent_keys(ctx: &Ctx, account: &Account) -> Result<agent::F
 /// （末尾に句点を付けない。呼び出し側が、次にすることを続けて書く）。
 pub(crate) fn forget_tag_keys(link: &mut Link, tag: &str) -> Result<agent::Forgotten, String> {
     link.forget_keys(&format!("{tag}:")).map_err(|e| match e {
-        AgentError::NotRunning => {
+        AgentError::NotRunning | AgentError::ServiceNotRunning => {
             "Windows のエージェントが動いていないので、エージェントに預けた鍵を消せませんでした"
                 .to_owned()
         }
@@ -1591,12 +1601,12 @@ pub fn agent_forget(ctx: &Ctx, tag: &str) -> anyhow::Result<()> {
     let mut link = match ctx.home.load_account().ok().flatten() {
         Some(a) if a.mode == Mode::Agent => link_for(ctx, &a)?,
         _ => {
-            let bridge =
-                agent::install_bridge().context("エージェントのブリッジを用意できません")?;
             let pipe = std::env::var("SERK_AGENT_PIPE")
                 .ok()
                 .filter(|p| !p.is_empty());
-            Link::new(bridge, pipe, ctx.caller.clone())
+            agent::open_link(ctx.caller.clone(), pipe, || {
+                agent::install_bridge().context("エージェントのブリッジを用意できません")
+            })?
         }
     };
     let f = forget_tag_keys(&mut link, tag).map_err(anyhow::Error::msg)?;
@@ -1791,6 +1801,15 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// エージェントの動き方の 1 行（ADR 0011 の 7）。
+fn mode_line(link: &Link) -> &'static str {
+    if link.is_service() {
+        "mode=service（Windows のサービス。同じユーザーのコードから隔離されています）"
+    } else {
+        "mode=user（利用者のユーザーで動くエージェント。同じユーザーのコードからは守られていません）"
+    }
+}
+
 /// `serk agent status` / `ping` / `approve-policy`。
 pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
@@ -1803,6 +1822,7 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
         "ping" => {
             link.ping()?;
             println!("エージェントは動いています。");
+            println!("{}", mode_line(&link));
         }
         "status" => {
             let s = link.status()?;
@@ -1814,6 +1834,7 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
                 s.unrestored_keys,
                 s.expires_in_secs.map_or("null".into(), |n| n.to_string())
             );
+            println!("{}", mode_line(&link));
             policy_notice(s.policy_trusted);
         }
         "approve-policy" => {

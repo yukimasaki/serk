@@ -14,6 +14,7 @@
 //! - [`users`]：サービスモードで、Windows の利用者（SID）ごとに状態を分ける表
 //! - [`svcdata`]：サービスモードのデータのフォルダの規則（所有者・DACL）と、そこに置くファイルの形式
 //! - [`approver`]：承認ヘルパー（`serk-approver.exe`）とブリッジのあいだの受け渡し（ADR 0011）
+//! - [`svcpath`]：サービスモードのブリッジとヘルパーの置き場所の規則（`ImagePath` のフォルダ、`%ProgramFiles%\serk`）
 //!
 //! Windows だけの層は `win`（Named Pipe・Windows Hello・DPAPI）。
 //! 実行ファイルは `serk-win-agent.exe`（常駐エージェント）、`serk-wsl-bridge.exe`
@@ -31,6 +32,7 @@ pub mod protocol;
 pub mod sealed;
 pub mod service;
 pub mod svcdata;
+pub mod svcpath;
 pub mod users;
 
 // Win32 / WinRT の呼び出しには unsafe が要る。unsafe はこのモジュールの中だけに閉じる。
