@@ -149,6 +149,13 @@ pub enum AgentError {
          %ProgramFiles%\\serk のフォルダにあるか確かめてください"
     )]
     ServiceBridge(String),
+    /// サービスモードでしか使えない操作を、user モードで頼んだ。
+    #[error(
+        "{0}は、Windows のサービス（サービスモード）でしか使えません。いまは利用者のユーザーで動くエージェント\
+         （user モード）につながっています。user モードのポリシーは、エージェントのフォルダの policy.json を書き換え、\
+         `serk agent approve-policy` で承認します"
+    )]
+    ServiceModeOnly(&'static str),
 }
 
 /// 承認ヘルパーの署名（ブリッジが `error.approval.proof` に添える）。送り直す要求の `approval` に入れる。
@@ -204,6 +211,9 @@ pub struct Status {
     pub unrestored_keys: u64,
     #[serde(default)]
     pub expires_in_secs: Option<u64>,
+    /// サービスモードのポリシーの版番号（`set_policy` で上がる）。user モードと古いサービスは返さない。
+    #[serde(default)]
+    pub policy_version: Option<u64>,
 }
 
 /// `unlock` の結果。
@@ -287,6 +297,11 @@ struct Req<'a> {
     approval: Option<ApprovalProof>,
     #[serde(skip_serializing_if = "Option::is_none")]
     upcoming_vaults: Option<&'a [UpcomingVault]>,
+    /// `set_policy` の本文（policy.json の中身）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_version: Option<u64>,
 }
 
 /// `approve_policy` に添える、このあと預ける Vault（エージェントは申告として要約に出す。#64）。
@@ -333,6 +348,8 @@ impl<'a> Req<'a> {
             grant_secs: None,
             approval: None,
             upcoming_vaults: None,
+            policy: None,
+            policy_version: None,
         }
     }
 
@@ -681,6 +698,28 @@ impl Link {
         self.roundtrip(req).map(drop)
     }
 
+    /// サービスモードのポリシーを `body`（[`check_policy_body`] で確かめた policy.json の中身）に変える
+    /// （`set_policy`、ADR 0011 の 4）。適用した版番号を返す。
+    ///
+    /// サービスが承認を求め、承認ヘルパーの署名が添えられたら、同じ本文に署名を付けて 1 回だけ送り直す。
+    /// `version` を省略すると、サービスが今の版 + 1 を使う。user モードでは送らずに断る。サービスが
+    /// `not_enrolled` を返しても、user モードに切り替えて送り直さない（user モードには `set_policy` が無い）。
+    pub fn set_policy(&mut self, body: &str, version: Option<u64>) -> Result<u64, AgentError> {
+        #[derive(Deserialize)]
+        struct R {
+            policy_version: u64,
+        }
+        if !self.service {
+            return Err(AgentError::ServiceModeOnly("ポリシーの変更（set-policy）"));
+        }
+        let mut req = Req::new("set_policy");
+        req.policy = Some(body);
+        req.policy_version = version;
+        let raw = self.roundtrip_once(&mut req)?;
+        let r: R = serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)?;
+        Ok(r.policy_version)
+    }
+
     /// Vault Key を預ける。`persist` なら、エージェントのアンロック鍵で封印して保存させる。
     pub fn store_key(
         &mut self,
@@ -805,6 +844,63 @@ fn extend_zeroizing(buf: &mut Vec<u8>, bytes: &[u8]) {
         *buf = grown;
     }
     buf.extend_from_slice(bytes);
+}
+
+/// `set_policy` の本文の上限（バイト。サービスと同じ）。
+pub const MAX_POLICY_LEN: usize = 64 * 1024;
+/// `set_policy` の版番号の上限（サービスと同じ。JSON の数として、どの実装でも正確に読める範囲）。
+pub const MAX_POLICY_VERSION: u64 = (1 << 53) - 1;
+/// policy.json の一番上に置けるキー（サービスの `policy::PolicyFile` と同じ）。
+const POLICY_KEYS: &[&str] = &[
+    "unlock_timeout_secs",
+    "max_grant_secs",
+    "unlock_method",
+    "default_vault",
+    "vaults",
+];
+
+/// `set_policy` で送る前に、policy.json の中身の形を確かめる（ADR 0011 の 4）。
+///
+/// 1〜64 KiB の UTF-8 の JSON のオブジェクトで、一番上のキーがポリシーのもの（打ち間違いを、Windows Hello の
+/// 前に知らせるため）、`vaults` と `default_vault` がオブジェクトであること。値の範囲などの細かい規則は
+/// サービスが確かめる。
+pub fn check_policy_body(bytes: &[u8]) -> anyhow::Result<&str> {
+    anyhow::ensure!(!bytes.is_empty(), "ポリシーのファイルが空です");
+    anyhow::ensure!(
+        bytes.len() <= MAX_POLICY_LEN,
+        "ポリシーのファイルが大きすぎます（{} バイト。{MAX_POLICY_LEN} バイトまで）",
+        bytes.len()
+    );
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("ポリシーのファイルが UTF-8 ではありません"))?;
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        anyhow::anyhow!(
+            "ポリシーの JSON を解釈できません（{} 行 {} 列）",
+            e.line(),
+            e.column()
+        )
+    })?;
+    let obj = value.as_object().ok_or_else(|| {
+        anyhow::anyhow!("ポリシーは JSON のオブジェクト（{{ … }}）にしてください")
+    })?;
+    let unknown: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !POLICY_KEYS.contains(k))
+        .collect();
+    anyhow::ensure!(
+        unknown.is_empty(),
+        "ポリシーに知らないキーがあります（{}）。使えるのは {} です",
+        unknown.join("、"),
+        POLICY_KEYS.join("・")
+    );
+    for key in ["vaults", "default_vault"] {
+        anyhow::ensure!(
+            obj.get(key).is_none_or(serde_json::Value::is_object),
+            "ポリシーの {key} は JSON のオブジェクトにしてください"
+        );
+    }
+    Ok(text)
 }
 
 /// `ping` の結果が、サービスの「この利用者は登録されていない」（`enrolled: false`）か。
@@ -1713,6 +1809,107 @@ mod tests {
             assert!(link.status().is_err());
             assert!(link.is_service(), "{code}");
             assert_eq!(lines_of(&args), ["--service"], "{code}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_policy_is_resent_once_with_the_same_body_and_the_signature() {
+        let dir = crate::testing::TempDir::new();
+        let log = dir.path().join("log");
+        let ok = r#"{"v":2,"id":%s,"ok":true,"result":{"applied":true,"policy_version":3}}"#;
+        let bridge = scripted_bridge(dir.path(), &log, &approval_reply(true), ok);
+        let mut link = Link::service(bridge, None, Caller::default());
+        let body = r#"{"vaults":{"v1":{"require_prompt_every_time":true}}}"#;
+        assert_eq!(link.set_policy(body, Some(3)).unwrap(), 3);
+        let lines = sent(&log);
+        assert_eq!(lines.len(), 2);
+        for l in &lines {
+            assert_eq!(
+                (l["v"].clone(), l["cmd"].clone()),
+                (2.into(), "set_policy".into())
+            );
+            // 送り直しにも同じ本文と版番号を付ける
+            assert_eq!(l["policy"], body);
+            assert_eq!(l["policy_version"], 3);
+        }
+        assert!(lines[0].get("approval").is_none());
+        assert_eq!(lines[1]["approval"]["choice"], "once");
+
+        // 版番号を省略すれば送らない（サービスが今の版 + 1 を使う）
+        let dir = crate::testing::TempDir::new();
+        let log = dir.path().join("log");
+        let bridge = scripted_bridge(dir.path(), &log, &approval_reply(true), ok);
+        let mut link = Link::service(bridge, None, Caller::default());
+        link.set_policy("{}", None).unwrap();
+        assert!(sent(&log).iter().all(|l| l.get("policy_version").is_none()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_policy_is_refused_in_user_mode_and_never_falls_back() {
+        // user モードの接続では、ブリッジを起動せずに断る
+        let dir = crate::testing::TempDir::new();
+        let mut link = Link::new(dir.path().join("missing.exe"), None, Caller::default());
+        assert!(matches!(
+            link.set_policy("{}", None).unwrap_err(),
+            AgentError::ServiceModeOnly(_)
+        ));
+        // サービスが not_enrolled を返しても、user モードに切り替えて送り直さない
+        let (log, args) = (dir.path().join("log"), dir.path().join("args"));
+        let not_enrolled =
+            r#"{"v":2,"id":%s,"ok":false,"error":{"code":"not_enrolled","message":"m"}}"#;
+        let bridge = mode_bridge(dir.path(), &log, &args, not_enrolled, "unused");
+        let mut link = Link::service(bridge, None, Caller::default());
+        assert!(matches!(
+            link.set_policy("{}", None).unwrap_err(),
+            AgentError::NotEnrolled
+        ));
+        assert_eq!(lines_of(&args), ["--service"]);
+        // 承認されなかった・古い版は、サービスの答えのまま返す（送り直さない）
+        for (reply, check) in [
+            (
+                r#"{"v":2,"id":%s,"ok":false,"error":{"code":"denied","reason":"rejected","message":"m"}}"#,
+                (|e: &AgentError| matches!(e, AgentError::Denied { .. }))
+                    as fn(&AgentError) -> bool,
+            ),
+            (
+                r#"{"v":2,"id":%s,"ok":false,"error":{"code":"bad_request","message":"版番号 1 は今のポリシーの版（2）以下なので、適用しません"}}"#,
+                |e| matches!(e, AgentError::Other { code, message } if code == "bad_request" && message.contains("以下")),
+            ),
+        ] {
+            let dir = crate::testing::TempDir::new();
+            let log = dir.path().join("log");
+            let bridge = scripted_bridge(dir.path(), &log, reply, "unused");
+            let mut link = Link::service(bridge, None, Caller::default());
+            let e = link.set_policy("{}", Some(1)).unwrap_err();
+            assert!(check(&e), "{e}");
+            assert_eq!(sent(&log).len(), 1);
+        }
+    }
+
+    #[test]
+    fn policy_bodies_are_checked_before_sending() {
+        assert!(check_policy_body(br#"{"vaults":{"v1":{}},"unlock_timeout_secs":600}"#).is_ok());
+        assert!(check_policy_body(b"{}").is_ok());
+        assert!(check_policy_body(&vec![b' '; MAX_POLICY_LEN]).is_err());
+        let mut big = br#"{"vaults":{}}"#.to_vec();
+        big.resize(MAX_POLICY_LEN, b' ');
+        assert!(check_policy_body(&big).is_ok());
+        big.push(b' ');
+        let e = check_policy_body(&big).unwrap_err().to_string();
+        assert!(e.contains("大きすぎます"), "{e}");
+        for (bad, want) in [
+            (&b""[..], "空"),
+            (b"\xff", "UTF-8"),
+            (b"{", "解釈できません"),
+            (b"[]", "オブジェクト"),
+            (br#"{"vault":{}}"#, "知らないキー"),
+            (br#"{"vaults":[]}"#, "vaults"),
+            (br#"{"default_vault":true}"#, "default_vault"),
+        ] {
+            let e = check_policy_body(bad).unwrap_err().to_string();
+            assert!(e.contains(want), "{e}");
         }
     }
 

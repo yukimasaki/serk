@@ -225,6 +225,12 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
   Vault（`require_prompt_every_time` と `allow_timed_grant` の両方が真）を全件足す。20 件を超えると全件を出せないので
   `bad_request`。承認の要求が 32 KiB（承認ヘルパーの上限）を超えても `bad_request`
 - user モードの `set_policy` は `unsupported`。user モードは `allow_timed_grant` を見ない
+- WSL の CLI からは `serk agent set-policy <policy.json のパス> [--version <n>]` で送る（#84）。CLI は、送る前に
+  ファイルが 64 KiB 以下の UTF-8 の JSON のオブジェクトで、一番上のキーがポリシーのもの（`unlock_timeout_secs`・
+  `max_grant_secs`・`unlock_method`・`default_vault`・`vaults`）であることを確かめる。user モードにつながっているとき
+  （サービスが無い、この利用者が登録されていない）は送らずに断る。`set_policy` の途中でサービスが `not_enrolled` を返しても、
+  user モードに切り替えて送り直さない。承認の往復は、ほかの要求と同じく承認ヘルパーの署名を付けて 1 回だけ送り直す。
+  `serk agent status` は `policy_version=` に今の版番号を出す
 
 ### 承認ヘルパー（`serk-approver.exe`）
 
