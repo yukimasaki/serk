@@ -261,7 +261,7 @@ mod tests {
         assert!(wxs.contains(
             r#"<Custom Action="SerkVerify" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />"#
         ));
-        assert_eq!(wxs.matches("Impersonate=\"no\"").count(), 2);
+        assert_eq!(wxs.matches("Impersonate=\"no\"").count(), 3);
         assert_eq!(wxs.matches("Return=\"check\"").count(), 2);
         assert!(wxs.contains("Schedule=\"afterInstallExecute\""));
         // フォルダの DACL を MSI で当てない（既にあるフォルダを直して使わない）
@@ -269,13 +269,13 @@ mod tests {
         assert!(!wxs.contains("<Permission"));
         // %ProgramData% を MSI の持ち物にしない
         assert!(!wxs.contains("CommonAppDataFolder"));
-        // installer prepare が作った %ProgramFiles%\serk を、アンインストールでだけ消す（#102）。
-        // RemoveFolder は INSTALLFOLDER の中のコンポーネントに置き、Directory を指定しない
-        let install_dir = &wxs[wxs.find("<Directory Id=\"INSTALLFOLDER\"").unwrap()..];
-        let install_dir = &install_dir[..install_dir.find("</Directory>").unwrap()];
-        assert_eq!(wxs.matches("<RemoveFolder ").count(), 1);
-        assert!(
-            install_dir.contains("<RemoveFolder Id=\"RemoveInstallFolder\" On=\"uninstall\" />")
-        );
+        // installer prepare が作った %ProgramFiles%\serk を、アンインストールでだけ、置き場所を既知のフォルダから
+        // 求める installer cleanup で消す（#102）。INSTALLFOLDER を消す先にする RemoveFolder は使わない
+        assert!(!wxs.contains("<RemoveFolder"));
+        assert!(wxs.contains("ExeCommand=\"installer cleanup\""));
+        assert!(wxs.contains(
+            "<Custom Action=\"SerkCleanup\" After=\"RemoveFiles\" Condition=\"REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE\" />"
+        ));
+        assert_eq!(wxs.matches("Return=\"ignore\"").count(), 1);
     }
 }
