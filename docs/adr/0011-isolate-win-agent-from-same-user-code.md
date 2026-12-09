@@ -1,7 +1,7 @@
 # 0011. Windows 常駐エージェントを、同じユーザーの権限で動くコードから隔離する
 
 - 状態: 決定
-- 日付: 2026-12-09
+- 日付: 2026-12-09（同日、[#39](https://github.com/yukimasaki/serk/issues/39) の実機の結果に合わせて改訂。[#68](https://github.com/yukimasaki/serk/issues/68)。末尾の「改訂の記録」）
 - 関連: [ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[#12](https://github.com/yukimasaki/serk/issues/12)、[#7](https://github.com/yukimasaki/serk/issues/7)
 
 ## 背景
@@ -38,15 +38,15 @@ AI エージェントが自分でコードを書いて動かす使い方では�
 
 鍵・解錠状態・ポリシーを持つ本体を、仮想アカウント `NT SERVICE\serk-agent` で動く Windows サービスにする。Windows Hello のダイアログは利用者のセッションでしか出せないので、承認だけを利用者のセッションで動くヘルパーに任せ、サービスはヘルパーが返した署名を公開鍵で確かめる。
 
-- **G1**：利用者のプロセスとサービスのプロセスは別のアカウントなので、利用者は `PROCESS_VM_READ` でサービスのプロセスを開けない。Microsoft は process boundary と user boundary を security boundary として扱い、破られたら修正する対象にしている（[Security Servicing Criteria](https://www.microsoft.com/en-us/msrc/windows-security-servicing-criteria)）。サービスのプロセスの既定の DACL が利用者に読み取りを与えないことは、実装の最初に実機で確かめる
+- **G1**：利用者のプロセスとサービスのプロセスは別のアカウントなので、利用者は `PROCESS_VM_READ` でサービスのプロセスを開けない。Microsoft は process boundary と user boundary を security boundary として扱い、破られたら修正する対象にしている（[Security Servicing Criteria](https://www.microsoft.com/en-us/msrc/windows-security-servicing-criteria)）。サービスのプロセスの既定の DACL が利用者に読み取りを与えないことは、#39 の実機（Windows 11 26H2）で確かめた。利用者は `PROCESS_VM_READ`・`PROCESS_VM_WRITE | PROCESS_VM_OPERATION`・`PROCESS_DUP_HANDLE`・`PROCESS_CREATE_THREAD` のどれでも、`PROCESS_QUERY_LIMITED_INFORMATION` でも、サービスのプロセスを開けなかった（アクセス拒否）
 - **G2**：ポリシーと封印した鍵は `%ProgramData%\serk\agent\<利用者の SID>\` に置き、DACL はサービスの SID と `SY`（と、アンインストールのための `BA`）だけにする。利用者はファイルを読むことも戻すこともできない。ポリシーの変更は IPC の `set_policy` で受け、Windows Hello の署名と単調に増える版番号を求める（下の「決定」の 4）
-- **G3**：サービスが作るパイプの所有者はサービスの SID になる。利用者は、自分のトークンに無い SID を所有者にしたオブジェクトを作れないので、ブリッジは「所有者が `NT SERVICE\serk-agent` の SID であること」を照合すれば偽のエージェントを見分けられる。パイプの DACL から利用者の `FILE_CREATE_PIPE_INSTANCE` を外すと、サービスが動いているあいだに同じ名前のインスタンスを足すこともできない（[Named Pipe Security and Access Rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights) に「`FILE_GENERIC_WRITE` はパイプの作成も許すので、個別の権利を使う」とある）
+- **G3**：サービスが作るパイプの所有者はサービスの SID になる。利用者は、自分のトークンに無い SID を所有者にしたオブジェクトを作れないので、ブリッジは「所有者が `NT SERVICE\serk-agent` の SID であること」を照合すれば偽のエージェントを見分けられる。パイプの DACL から利用者の `FILE_CREATE_PIPE_INSTANCE` を外すと、サービスが動いているあいだに同じ名前のインスタンスを足すこともできない（[Named Pipe Security and Access Rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights) に「`FILE_GENERIC_WRITE` はパイプの作成も許すので、個別の権利を使う」とある）。#39 の実機で、パイプの所有者がサービスの SID になること、利用者が同じ名前のインスタンスを作れないこと（アクセス拒否）を確かめた
 - **手間と権限**：サービスの登録と `Program Files` への配置に、インストールの 1 回だけ管理者権限が要る。仮想アカウントは、サービスの実行アカウントを `NT SERVICE\<サービス名>` にするだけで使え、パスワードの管理が要らない（[Service Accounts in Windows Server: Virtual accounts](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/understand-service-accounts#virtual-accounts)）。サービスの SID はプロセスのトークンに `SE_GROUP_OWNER` 付きで入る（[SERVICE_SID_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_sid_info)）
 - **WSL2 から**：今と同じく、WSL の `serk` が interop で `serk-wsl-bridge.exe` を起動し、ブリッジが Named Pipe へ中継する。WSL 側の CLI は、サービスがあるときは `Program Files` に置いたブリッジだけを起動するように変える（決定の 2）。あわせて、承認ヘルパーを起動するための応答を扱う
 - **実例**
   - Win32-OpenSSH の `ssh-agent` は Windows サービスとして動く（既定は無効で、管理者の PowerShell で `Set-Service ssh-agent -StartupType Automatic` を流す。[Key-based authentication in OpenSSH for Windows](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement)）。パイプ `\\.\pipe\openssh-ssh-agent` の SDDL は `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;AU)` で、コメントに「`FILE_GENERIC_READ/WRITE` から `FILE_CREATE_PIPE_INSTANCE` を除く」とある。鍵は利用者のレジストリの下に置くが、キーの SDDL は `D:P(A;; GA;;; SY)(A;; GA;;; BA)` で、中身は接続してきた利用者に成りすまして DPAPI で暗号化する（[agent.c](https://github.com/PowerShell/openssh-portable/blob/latestw_all/contrib/win32/win32compat/ssh-agent/agent.c)、[keyagent-request.c](https://github.com/PowerShell/openssh-portable/blob/latestw_all/contrib/win32/win32compat/ssh-agent/keyagent-request.c)、[install-sshd.ps1](https://github.com/PowerShell/openssh-portable/blob/latestw_all/contrib/win32/openssh/install-sshd.ps1)。実行アカウントは `New-Service` の既定の LocalSystem）
   - Chrome の App-Bound Encryption（Chrome 127）は、同じユーザーで動く infostealer から cookie を守るために、system 権限で動くサービスに呼び出し元のアプリの確認を任せる。ブログは「DPAPI は、ログオン中のユーザーとしてコードを動かせる悪意のあるアプリからは守らない」「マルウェアは system 権限を得るか Chrome にコードを注入する必要がある」と書いている（[Improving the security of Chrome cookies on Windows](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html)）
-- **残る弱み**：承認ヘルパーは利用者のユーザーで動くので、同じユーザーのコードはヘルパーを差し替えたり、ダイアログの文面を偽ったりできる。それでも承認を出すときには Windows Hello の本人の操作が要る。ただし時間付きの許可（`grant_secs`）を出したあいだは、同じ Vault・操作の要求が、別の接続からも本人の操作なしで通る（ADR 0004 の 2 と同じ）。文面の偽装は「決定」の 6 で扱う
+- **残る弱み**：承認ヘルパーは利用者のユーザーで動くので、同じユーザーのコードはヘルパーを差し替えたり、ダイアログの文面を偽ったりできる。ヘルパーを通さずに、承認の鍵（`serk-approval-v1`）へ直接署名を頼むこともできる（#39 で、昇格していないプロセスが、昇格したプロセスの作った鍵を開いて署名できると確かめた）。それでも承認を出すときには Windows Hello の本人の操作が要る。ただし時間付きの許可（`grant_secs`）を出したあいだは、同じ Vault・操作の要求が、別の接続からも本人の操作なしで通る（ADR 0004 の 2 と同じ）。文面の偽装は「決定」の 6 で扱う
 
 ### B. Windows サービス（LocalSystem）
 
@@ -129,38 +129,49 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 - **起動するブリッジ**：サービスが登録されていれば、`ImagePath` と同じフォルダの `serk-wsl-bridge.exe` だけを起動する。そのブリッジが無い、起動できない、パイプが無い、所有者の照合に失敗した、のどれでも断り、user モードには切り替えない。`SERK_AGENT_BRIDGE` の指定と、`%LOCALAPPDATA%\serk\bin\` へ写したブリッジ（今の `install_bridge`）は、サービスが登録されていないとき（user モード）だけ使う。サービスが登録されているのに `SERK_AGENT_BRIDGE` が指定されていれば、指定を無視したことを知らせる。インストーラーは `%ProgramFiles%\serk\` の DACL を、利用者が書き込めない既定（`SY`・`BA`・`TrustedInstaller` が書け、`BU` は読み取りと実行だけ）のままにする。利用者が書き換えられる場所のブリッジを起動すると、同じユーザーのコードが差し替えたブリッジに、正規の CLI が鍵を渡してしまうため
 - **ブリッジ自身の確かめ**：ブリッジは、自分の実行ファイルのパスが SCM（`QueryServiceConfigW`）から得たサービスのフォルダと同じであることを確かめてから接続する
 - **承認ヘルパー**：ブリッジは、自分と同じ `%ProgramFiles%\serk\` にある `serk-approver.exe` だけを起動する
-- **パイプの開き方**：サービスのパイプは、`FILE_GENERIC_READ`（所有者の取得に要る `READ_CONTROL` を含む）と `FILE_WRITE_DATA` だけを求めて開く。今の `connect` は読み書き（`GENERIC_WRITE`）で開くが、`GENERIC_WRITE` は `FILE_CREATE_PIPE_INSTANCE`（`FILE_APPEND_DATA` と同じ値）を含むので、1 の DACL では照合の前にアクセス拒否になる。`SECURITY_IDENTIFICATION` は今のまま付け、サービスには相手の識別だけを許す
+- **パイプの開き方**：サービスのパイプは、`FILE_GENERIC_READ`（所有者の取得に要る `READ_CONTROL` を含む）と `FILE_WRITE_DATA` だけを求めて開く。`SECURITY_IDENTIFICATION` は今のまま付け、サービスには相手の識別だけを許す
+  - 今の `connect` の読み書き（`GENERIC_READ | GENERIC_WRITE`）でも、1 の DACL で開ける（#39 の 4-5）。クライアントの側から既にあるパイプを開くときは、名前付きパイプのファイルシステムが、求めた権利から `FILE_CREATE_PIPE_INSTANCE`（`FILE_APPEND_DATA` と同じ値 `0x4`）を外して照合するため。Microsoft の文書はこの扱いを書いていない（[Named Pipe Security and Access Rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights) は、サーバーの側でインスタンスを作るときに `FILE_CREATE_PIPE_INSTANCE` を求めることだけを書く）。根拠は、#39 の実機の結果、NPFS を作り直した ReactOS のソース（`drivers/filesystems/npfs/create.c` の、クライアントの側の `SeAccessCheck` が `DesiredAccess & ~4`、サーバーの側が `DesiredAccess | 4`）、Win32-OpenSSH のクライアントが同じ DACL（`0x12019b`）の `ssh-agent` のパイプを `GENERIC_READ | GENERIC_WRITE` で開いていること（[fileio.c](https://github.com/PowerShell/openssh-portable/blob/latestw_all/contrib/win32/win32compat/fileio.c) の `fileio_connect`）
+  - それでも個別の権利で開くのは、要らない権利を求めないため（`FILE_WRITE_ATTRIBUTES`・`FILE_WRITE_EA` は使わない）と、文書に無い扱いに頼らないため。`GENERIC_WRITE` で開いても、利用者が同じ名前のインスタンスを作れないこと（3-3）は変わらない。インスタンスを作る側の照合は `FILE_CREATE_PIPE_INSTANCE` を求め、1 の DACL は `AU` にこれを与えないため
 - 接続したら、何も送る前に、`GetSecurityInfo` でパイプの所有者を取り、`LookupAccountNameW("NT SERVICE\serk-agent")` で引いた SID と一致することを確かめる。一致しなければ、何も書かずに閉じる（今の `owner_is_current_user` を置き換える）
 - 応答の `ping` に、サービスの版と、どちらの動き方（サービスか利用者のユーザーか。下の 7）かを入れ、CLI が表示できるようにする
 
 ### 3. 承認（Windows Hello）
 
-- サービスはセッション 0 で動くので、Windows Hello のダイアログを出せず、利用者の `KeyCredentialManager` の鍵も使えない（サービスの中から呼べるかは確かめていない。呼べないものとして設計する）
+- サービスはセッション 0 で動くので、Windows Hello のダイアログを出せず、利用者の `KeyCredentialManager` の鍵も使えない。#39 の実機で、サービスの中の `KeyCredentialManager::IsSupportedAsync` は `false` を返した
+- **承認の画面は、承認ヘルパーだけが出す。** 仮想アカウントのサービスは、利用者のセッションに画面を出せない（#39 の 8-2。サービスからの `WTSSendMessageW` は `0x80070005`、アクセス拒否）。サービスの側から画面を出す経路は設けない。ヘルパーは、#61 で作った確認のウィンドウ（`crates/serk-win-agent/src/win/confirm.rs`。何の承認か・対象・操作・申告・接続元と、許可の範囲のボタンを出し、ボタンを押したあとにそのウィンドウを親にして Windows Hello を開く）をそのまま使う。利用者がヘルパーの画面を偽の画面と見分けられることには頼らない（6）
 - 高機密の Vault の操作、解錠、ポリシーの変更では、サービスは承認の要求（利用者の SID、操作、Vault・アイテムの ID、`grant_secs`、ノンス、期限）を作り、その正規化した表現を応答で返す。ブリッジは `serk-approver.exe` を起動して要求を渡す。ヘルパーは内容をダイアログに出し、Windows Hello の鍵（`serk-approval-v1`）で要求の SHA-256 に署名させる。署名の対象は、サービスが実行する内容をすべて含む正規化した要求とし、サービスは署名を確かめたあと、署名の対象に書かれた値だけで実行する（署名と一緒に送られた、署名の対象に無い値は使わない）。ブリッジは署名を付けて要求を送り直し、サービスは登録済みの公開鍵で署名を確かめてから実行する
 - **利用者が選んだ許可の範囲**：要求に時間付きの許可を含めてよいときは、サービスは提示する選択肢（例：`once`、`grant:900`。秒数は `max_grant_secs` と解錠の期限で切り詰めた値）を要求に入れる。ヘルパーは選択肢をダイアログに出し、利用者が選んだもの（`choice`）を、要求の SHA-256 と一緒に署名させる（署名の対象は、正規化した要求と `choice` を合わせたもの）。サービスは、`choice` が提示した選択肢のどれかと完全に一致するときだけ受け付け、その範囲で許可を作る。選択肢に無い値、秒数の書き換えは断る。利用者が［キャンセル］を選んだら、ヘルパーは署名させずに `denied` を返す
+- **高機密の Vault の選択肢（サービスモード）**：高機密の Vault（`require_prompt_every_time: true`）の要求では、サービスは既定で `once` だけを提示し、確認のウィンドウには［今回のみ承認］［拒否］だけが出る。ポリシーでその Vault に時間付きの許可を許したとき（Vault ごとの設定 `allow_timed_grant: true`）だけ、`grant:<秒数>` も提示し、［N 分間承認］が出る。秒数の上限は、ほかの Vault と同じく `max_grant_secs` と解錠の期限で切り詰めた値。許す設定はポリシーの一部なので、変えるには 4 のポリシーの承認（Windows Hello の署名）を通る。高機密でない Vault の選択肢は今のまま。user モードも今のまま（`allow_timed_grant` は見ず、`max_grant_secs` の範囲で高機密の Vault にも時間付きの許可を出す）。理由は 6 の「時間付きの許可の範囲」
 - **ロックとの競合**：サービスは承認の要求を出すとき、その利用者のロックの世代番号（今の `lock_epoch`）を要求に入れて控える。`lock` を受けたら、その利用者の保留中の要求（解錠と、鍵を使う操作の両方）をすべて無効にする。署名を受け取ったときも、控えた世代番号が今の世代番号と一致することを確かめ、違えば `locked` を返す。今の `unlock` が、ダイアログのあいだに `lock` が来たら取りやめる動き（`crates/serk-win-agent/src/service.rs` の `lock_epoch` の照合）を、新しいプロトコルでも保つ
 - ノンスは 1 回だけ使え、期限（例：2 分）を過ぎたら断る。同じ署名の使い回しはできない
 - **公開鍵の初回登録は、管理者が認可した SID と鍵に限る**：パイプの `AU` から届く登録の要求は受け付けない。同じユーザーのコードが、自分で作ったソフトウェアの鍵を先に登録すると、以後の承認を自分で出せてしまうため
   - **利用者が自分のアカウントで昇格できるとき（既定）**：`serk-agent enroll` を昇格して流す。昇格したプロセスが、その利用者の `KeyCredentialManager` で鍵 `serk-approval-v1` を自分で作り（既にあれば `OpenAsync` で開いて、作り直すかを聞く）、SID と公開鍵をサービスのフォルダの `enrollment.json` に書く。鍵の出所は「昇格したプロセスが自分で作った」ことで担保する。昇格には UAC の確認が要り、昇格していない同じユーザーのコードは、サービスのフォルダに書けない
-  - **管理者が別のアカウントのとき（標準ユーザーの端末）**：昇格したプロセスは管理者のアカウントで動くので、利用者の Windows Hello の鍵を作れず、利用者のセッションで作った鍵がその利用者のものだとも確かめられない（attestation が示すのは TPM の中の Windows Hello の鍵であることで、どの利用者の鍵かではない。利用者のセッションに出した鍵の指紋は、同じユーザーのコードが偽れる）。そこで、この端末の利用者は、サービスモードに登録しない。SID と公開鍵の結び付きを管理者かサービスが確かめる手段が、8 の 1 の調査で見つかったときに、この経路を足す。それまでは user モードで使い、`serk agent status` にその理由を出す
-  - **鍵の出所を確かめられないとき**：既定の経路では、昇格したプロセスが利用者自身（同じ SID）として鍵を作るので、SID と鍵の結び付きはそのプロセスが担保する。attestation が取れれば `enrollment.json` に結果を残し、`serk agent status` に出す。取れなくても、昇格したプロセスが自分で作った鍵なので登録は認める
+  - **管理者が別のアカウントのとき（標準ユーザーの端末）**：昇格したプロセスは管理者のアカウントで動くので、利用者の Windows Hello の鍵を作れず、利用者のセッションで作った鍵がその利用者のものだとも確かめられない（attestation が示すのは TPM の中の Windows Hello の鍵であることで、どの利用者の鍵かではない。利用者のセッションに出した鍵の指紋は、同じユーザーのコードが偽れる）。そこで、この端末の利用者は、サービスモードに登録しない。SID と公開鍵の結び付きを管理者かサービスが確かめる手段が見つかったときに、この経路を足す（#39 では、管理者が別のアカウントの端末が無く、確かめていない）。それまでは user モードで使い、`serk agent status` にその理由を出す
+  - **attestation は確かめない**：既定の経路では、昇格したプロセスが利用者自身（同じ SID）として鍵を作るので、SID と鍵の結び付きはそのプロセスが担保する。鍵が TPM の中にあることは、登録を認めるかどうかに使わない。そこで、attestation は取らず、`enrollment.json` にも `serk agent status` にも出さない。#39 の実機で、attestation の証明書の並び（末端 → TPM の製造元の中間 → Microsoft TPM Root Certificate Authority 2014）は、Windows の信頼する証明書につながらなかった（`CERT_TRUST_IS_UNTRUSTED_ROOT`）。確かめるには、serk がこのルートの証明書を持って照合し、さらに TPM の構造（`TPMS_ATTEST`）の署名と、その中の鍵の名前が登録する公開鍵と一致することを確かめる処理を書く必要がある。それでも分かるのは「この TPM の中の鍵」であって、どの Windows ユーザーの鍵かではない（標準ユーザーの端末の経路の助けにならない）。確かめずに結果だけを出すと、利用者が確かめた結果と読み違えるので、出さない。鍵の出所を判断に使う経路を足すときに、照合の方法とあわせて決め直す
   - **登録し直す**：前の鍵の署名（Windows Hello の本人の操作）か、管理者による初期化（`serk-agent reset-user <SID>`、昇格が要る）を求める
 
 ### 4. ポリシー（G2）
 
 - ポリシーはサービスのフォルダに置き、利用者は直接書けない。変更は 2 回の往復で行う。1 回目の `set_policy` でポリシーの本文を送ると、サービスは本文を解釈して要約を作り、ノンスに結び付けて本文を保持したうえで、承認の要求（利用者の SID、本文の SHA-256、新しい版番号（今の版 + 1）、要約、ノンス、期限）を返す。2 回目に署名を送ると、サービスは署名を確かめ、保持していた本文の SHA-256 と版番号が署名の対象と一致するときだけ適用する。2 回目に本文が送られてきても使わない。版番号は、今の版より大きいときだけ受け付ける。前に承認した `set_policy` の要求をそのまま送り直しても、ノンスと版番号で断る
 - 今の `policy.mac`（アンロック鍵で作る MAC）は、ファイルを利用者が書けなくなるので要らなくなる。多層防御として残すかは実装の段で決める
-- 承認ダイアログには、ポリシーの要約を今と同じ規則（承認を省く Vault を全件、20 件まで）で出す
+- 承認ダイアログには、ポリシーの要約を今と同じ規則（承認を省く Vault を全件、20 件まで）で出す。あわせて、時間付きの許可を許した高機密の Vault（`allow_timed_grant: true`）を全件出す。利用者が、偽の画面に応じたときに漏れる範囲を広げる設定であることを、承認の画面で確かめられるようにするため
 
 ### 5. 鍵の保管（G1・G2）
 
-- アンロック鍵は、サービスのアカウントの DPAPI（`CryptProtectData`、`CRYPTPROTECT_LOCAL_MACHINE` を付けない）で守り、サービスのフォルダに置く。`CRYPTPROTECT_LOCAL_MACHINE` を付けると同じ端末のどのユーザーでも復号できるので使わない。仮想アカウントで `CryptProtectData` が使えることは、実装の最初に確かめる
+- アンロック鍵は、サービスのアカウントの DPAPI（`CryptProtectData`、`CRYPTPROTECT_LOCAL_MACHINE` を付けない）で守り、サービスのフォルダに置く。`CRYPTPROTECT_LOCAL_MACHINE` を付けると同じ端末のどのユーザーでも復号できるので使わない。仮想アカウントで `CryptProtectData` と `CryptUnprotectData` が使えることは、#39 の実機で確かめた（サービスのプロファイルは `%SystemRoot%\ServiceProfiles\<サービス名>`）
 - 解錠は、3 の承認で新しいノンスへの署名を確かめてから、アンロック鍵を DPAPI で取り出す。今の「固定のチャレンジへの署名を DPAPI のエントロピーにする」作りはやめる（署名が決まった値になるので、1 回の本人の操作で得た署名を攻撃コードが取っておけば、後から何度でも使えるため。サービスの形では、DPAPI の暗号文に利用者が触れられないことが守りになる）
 - サービスのクラッシュダンプ（Windows Error Reporting）が、利用者の読める場所に出ないことを確かめる
 
 ### 6. 残る弱みと、利用者への説明
 
-- **承認ダイアログの文面の偽装**：承認ヘルパーは利用者のユーザーで動くので、同じユーザーのコードは、ヘルパーを差し替えて「開発の Vault の読み取り」と見せながら本番の Vault の要求に署名させられる。承認を出すときには本人の操作が要る。ただし時間付きの許可（`grant_secs`）を出したあいだは、同じ Vault・操作の要求が、別の接続からも本人の操作なしで通る（ADR 0004 の 2 と同じ）。この経路と、時間付きの許可のあいだの例外は SECURITY.md に書く。文面をサービス側から出す手段（`WTSSendMessage` など）で偽装を防げるかは、8 の 1 の調査で確かめ、防げると分かれば SECURITY.md から外す
+- **承認ダイアログの文面の偽装**：同じユーザーのコードは、「開発の Vault の読み取り」と見せながら、本番の Vault の要求に署名させられる。経路は 2 つある
+  - ヘルパーを差し替えるか、確認のウィンドウに似せた画面を出す
+  - ヘルパーを通さずに、承認の鍵（`serk-approval-v1`）へ直接署名を頼む。`KeyCredentialManager` の鍵は、同じユーザーのどのプロセスからも開いて署名を頼める（#39 の 5-4〜5-6）。Windows Hello のダイアログには署名の対象が出ず、`RequestSignAsync` には文面を渡す引数も無いので、利用者は Windows Hello の画面でも見分けられない
+- **利用者が serk の画面だと見分けられることには頼らない。** ヘルパーも偽の画面も、同じユーザー・同じデスクトップで動くので、タイトル・アイコン・前面に出ること・タスクバーのボタンは真似られる（#39 の 8-1 で、道具が出した偽の画面は前に出て、［はい］が押された）。利用者のユーザーで作る別のデスクトップ（`CreateDesktop`・`SwitchDesktop`）も、同じユーザーのコードが作って切り替えられる
+- **サービスの側から画面を出す形は採らない。** 仮想アカウントのサービスは画面を出せない（3）。出せる権限（LocalSystem で利用者のセッションにプロセスを作る、`WTSSendMessageW` を呼ぶ）を足しても、上の 2 つ目の経路があるので、承認に「サービスの画面での操作」を必須にしないかぎり偽装は防げない。必須にしても、見た目を真似た画面や、本物の画面の上に重ねた画面は防げない。そのために B で避けた SYSTEM の権限を持ち込むことはしない
+- **守りは、署名の対象と範囲で置く。** 署名は、正規化した 1 つの要求（利用者の SID、操作、Vault・アイテムの ID、`choice`、ノンス、期限、ロックの世代番号）にしか効かない（3）。偽の画面に 1 回応じても、漏れるのはその要求の範囲に限られる。ただし時間付きの許可（`grant_secs`）を選ばされたときは、その Vault・操作の要求が、その秒数のあいだ別の接続からも本人の操作なしで通る（ADR 0004 の 2 と同じ）。WSL の `serk` はコマンドごとにブリッジを起動して新しい接続になるので、許可を接続ごとに限ることはできない
+- **時間付きの許可の範囲（#68 の判断）**：サービスモードでは、高機密の Vault に既定で時間付きの許可を出さず、ポリシーで Vault ごとに許したときだけ出す（3 の「高機密の Vault の選択肢」）。偽の画面に 1 回応じたときに漏れる範囲を、ふだんは 1 件の要求に絞り、本番の Vault をまとめて読む日だけ、利用者がポリシーの承認を通して広げられるようにするため。高機密の Vault に時間付きの許可を一律に出さない案は、AI エージェントが本番の Vault を続けて読む作業で 1 回ごとに Windows Hello が要るので採らなかった。一律に出す（今の user モードと同じ）案は、偽の画面で 1 回選ばされると本番の Vault が N 分間読めるので採らなかった
+- この経路と、時間付きの許可のあいだの例外は、SECURITY.md の「守らないもの」に書いたまま残す（#39 で、サービスの側から防ぐ手段は無いと分かったため、外さない）
 - **WSL 側**：WSL の中の CLI は利用者のユーザーで動く。ログインと新しい Vault の鍵を預けるあいだ、Master Key と Secret Key が CLI のプロセスのメモリに入ることは ADR 0004 と変わらない
 - **管理者**：管理者はサービスのメモリもフォルダも読める。範囲の外とする
 
@@ -173,11 +184,11 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 
 ### 8. 実装の段取り（Issue の分け方）
 
-1. **調査**：仮想アカウントのサービスで `CryptProtectData` が使えること、サービスのプロセスを利用者が `PROCESS_VM_READ` で開けないこと、サービスのパイプの所有者がサービスの SID になること、`FILE_GENERIC_READ` と `FILE_WRITE_DATA` だけで開いたパイプで送受信と所有者の取得ができること、昇格したプロセスから利用者の `KeyCredentialManager` の鍵を作れること、`KeyCredential` の attestation を検証できるか、標準ユーザーの端末で SID と公開鍵の結び付きを管理者かサービスが確かめる手段があるか、サービス側から承認の文面を出して偽装を防げるか（`WTSSendMessage` など）を確かめる（Windows の実機）
+1. **調査（#39、済み）**：Windows 11 26H2 の実機で確かめた。前提どおりだったのは、仮想アカウントのサービスで `CryptProtectData` が使えること、サービスのプロセスを利用者が `PROCESS_VM_READ` などで開けないこと、サービスのパイプの所有者がサービスの SID になること、利用者が同じ名前のインスタンスを作れないこと、`FILE_GENERIC_READ` と `FILE_WRITE_DATA` だけで開いたパイプで送受信と所有者の取得ができること、昇格したプロセスから利用者の `KeyCredentialManager` の鍵を作れ、昇格していないプロセスがその鍵で署名できること。前提と違ったのは 3 つで、この ADR を改訂した（末尾の「改訂の記録」）。標準ユーザーの端末で SID と公開鍵の結び付きを確かめる手段は、確かめていない（3）
 2. **サービスの本体**：`serk-win-agent` にサービスとして動く入口（`service_main`）を足し、データのフォルダと SID ごとの状態の分け方を入れる。`Platform` トレイトの Windows Hello の呼び出しを、署名の検証に置き換える
-3. **承認ヘルパー**：`serk-approver.exe` と、承認の要求・署名の受け渡し（プロトコルの版を `"v":2` に上げる）。利用者が選んだ許可の範囲（`choice`）の署名と照合、ロックの世代番号の照合と保留中の要求の無効化
+3. **承認ヘルパー**：`serk-approver.exe` と、承認の要求・署名の受け渡し（プロトコルの版を `"v":2` に上げる）。画面は #61 の確認のウィンドウ（`win/confirm.rs`）を使う。利用者が選んだ許可の範囲（`choice`）の署名と照合、高機密の Vault には `allow_timed_grant` を許したときだけ時間付きの選択肢を提示すること、ロックの世代番号の照合と保留中の要求の無効化
 4. **ブリッジと WSL 側の CLI**：サービスの登録（`HKLM` の `ImagePath`）でのモードの判定、`ImagePath` と同じフォルダのブリッジだけを使う選び方（`install_bridge` と `SERK_AGENT_BRIDGE` を user モードに限る）、個別のアクセス権でパイプを開くこと、所有者の照合、ブリッジ自身のパスの確かめ、同じフォルダのヘルパーの起動。サービスが登録されていれば、どの失敗でも user モードに切り替えない
-5. **ポリシーの変更**：`set_policy` と版番号
+5. **ポリシーの変更**：`set_policy` と版番号。Vault ごとの `allow_timed_grant` と、その要約の表示
 6. **インストーラー**：サービスの登録（`sc.exe create serk-agent obj= "NT SERVICE\serk-agent"` に当たる処理）、`Program Files` への配置、`%ProgramData%\serk\` の作成（所有者と明示の DACL）と、既にあるパスの所有者・DACL・リパースポイントの確かめ、昇格した `serk-agent enroll`。配布の形（MSI か winget か、コード署名）は別の Issue で決める
 7. **移行**：`serk agent migrate` と、エージェントどうしの鍵の受け渡し（移行元でもパイプの所有者を確かめ、失敗したら何も送らず、user モードのデータも消さない）
 8. **文書**：ADR 0004 の「守る範囲と既知の限界」と SECURITY.md の書き換え
@@ -189,3 +200,17 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 - **D. 同じユーザーで昇格**：UAC は security boundary ではなく、利用者が管理者であることも前提になるため却下
 - **E. VBS enclave だけ**：G2・G3 を満たさず、本番の署名に Trusted Signing が要るため、単独では却下。A の上に重ねる候補として残す
 - **F. Windows Hello の鍵の性質だけ**：G1〜G3 のどれも満たさないため却下
+
+## 改訂の記録
+
+### 2026-12-09：#39 の実機の結果に合わせる（#68）
+
+| 崩れた前提 | #39 の結果 | 変えた決定 |
+|---|---|---|
+| サービスの側から承認の文面を出せば、偽の画面と見分けられるかもしれない | 8-2：仮想アカウントのサービスからの `WTSSendMessageW` はアクセス拒否 | 3 に「承認の画面はヘルパーだけが出す」を足した。6 を、見分けに頼らず、署名の対象と範囲で守る形に書き直した。サービスに画面を出す権限を足しても、同じユーザーのコードが承認の鍵へ直接署名を頼めるので防げないと書いた |
+| 1 のパイプの DACL では、`GENERIC_WRITE` で開くとアクセス拒否になる | 4-5：`GENERIC_READ \| GENERIC_WRITE` でも開けた | 2 の「パイプの開き方」の理由を直した。クライアントの側の照合は `FILE_CREATE_PIPE_INSTANCE` を外して行われる。個別の権利で開く決定は変えない |
+| attestation が取れれば、確かめた結果として残せる | 6-4：証明書の並びのルート（Microsoft TPM Root Certificate Authority 2014）が Windows の信頼する証明書に無い | 3 の「鍵の出所を確かめられないとき」を「attestation は確かめない」に変えた。登録の判断に使わないので、取らず、出さない |
+
+あわせて、#68 の判断で、サービスモードの高機密の Vault に時間付きの許可を出すのは、ポリシーで Vault ごとに許したときだけにした（3 の「高機密の Vault の選択肢」、4、6 の「時間付きの許可の範囲」）。
+
+前提どおりだった項目は、該当する箇所に #39 で確かめたことを書き足した（A の G1・G3、3 のサービスの中の `KeyCredentialManager`、5 の DPAPI、8 の 1）。

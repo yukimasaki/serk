@@ -6,7 +6,7 @@
 //!
 //! | ファイル | 中身 |
 //! |---|---|
-//! | `account.json` | サーバの URL、メールアドレス、KDF のパラメータ、解錠の方式、エージェントの設定 |
+//! | `account.json` | サーバの URL、メールアドレス、KDF のパラメータ（第 1 段と、第 2 段の世代ごとの値と候補）、解錠の方式、エージェントの設定 |
 //! | `session.json` | アクセストークンとリフレッシュトークン（暗号文を取りに行くためだけの資格） |
 //! | `cache.json` | サーバから受け取った暗号文（AEAD エンベロープ）そのままと、同期のカーソル |
 //!
@@ -113,8 +113,34 @@ impl Home {
             .context("ログインしていません。`serk login` を実行してください")
     }
 
+    /// `account.json` を保存する。第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、
+    /// ディスクにある同じアカウントの値を残す（変えるのは [`Home::update_master_kdf`] だけ）。
+    ///
+    /// 読み込んでから保存するまでのあいだに、ほかのプロセスが世代を足していることがある。
+    /// 手元の古い写しで上書きすると、キャッシュを開くのに要る世代が消えるため（ADR 0012 の 6-1）。
     pub fn save_account(&self, account: &Account) -> anyhow::Result<()> {
-        self.write(ACCOUNT, account)
+        let _guard = self.lock(ACCOUNT_LOCK)?;
+        let mut account = account.clone();
+        if let Some(disk) = self.load_account()? {
+            if disk.server == account.server && disk.email == account.email {
+                account.kdf_known = disk.kdf_known;
+                account.kdf_candidate = disk.kdf_candidate;
+            }
+        }
+        self.write(ACCOUNT, &account)
+    }
+
+    /// `account.json` の第 2 段のパラメータを、ロックの中で読み直してから変えて保存する。
+    /// 変えたあとのアカウントを返す。
+    pub fn update_master_kdf<T>(
+        &self,
+        f: impl FnOnce(&mut Account) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(Account, T)> {
+        let _guard = self.lock(ACCOUNT_LOCK)?;
+        let mut account = self.account()?;
+        let out = f(&mut account)?;
+        self.write(ACCOUNT, &account)?;
+        Ok((account, out))
     }
 
     pub fn load_session(&self) -> anyhow::Result<Option<Session>> {
@@ -187,7 +213,15 @@ impl Home {
     pub fn purge(&self) -> (Vec<&'static str>, Vec<String>) {
         let mut removed = Vec::new();
         let mut failed = Vec::new();
-        for name in [CACHE, KNOWN, SESSION, ACCOUNT, SESSION_LOCK, CACHE_LOCK] {
+        for name in [
+            CACHE,
+            KNOWN,
+            SESSION,
+            ACCOUNT,
+            SESSION_LOCK,
+            CACHE_LOCK,
+            ACCOUNT_LOCK,
+        ] {
             match self.remove(name) {
                 Ok(true) => removed.push(name),
                 Ok(false) => {}
@@ -268,6 +302,7 @@ const CACHE: &str = "cache.json";
 const KNOWN: &str = "known-revisions.json";
 const SESSION_LOCK: &str = "session.lock";
 const CACHE_LOCK: &str = "cache.lock";
+const ACCOUNT_LOCK: &str = "account.lock";
 
 /// 解錠の方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,13 +343,29 @@ pub struct AgentConfig {
 }
 
 /// エージェントに鍵を預けたときの Vault の世代（作り直すと変わる）・鍵の世代（ローテーションで
-/// 変わる）・版（鍵や名前を変えると変わる）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// 変わる）・版・名前の暗号文のダイジェスト（名前を変えると変わる）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredVault {
     pub generation: i64,
     #[serde(default)]
     pub key_epoch: i64,
     pub version: i64,
+    /// 預けたときの `encrypted_metadata` の SHA-256（先頭 16 バイトの 16 進）。無ければ（古い設定）
+    /// `version` で比べる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+}
+
+/// `encrypted_metadata` のダイジェスト（[`StoredVault::metadata`]）。
+fn metadata_digest(encrypted_metadata: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::new()
+        .chain_update(b"serk/v1/agent-vault-metadata")
+        .chain_update(encrypted_metadata.as_bytes())
+        .finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 impl StoredVault {
@@ -323,12 +374,26 @@ impl StoredVault {
             generation: v.generation,
             key_epoch: v.key_epoch,
             version: v.version,
+            metadata: Some(metadata_digest(&v.encrypted_metadata)),
         }
     }
 
     /// 預けた鍵が、この Vault の今の鍵か（作り直されておらず、ローテーションもされていない）。
     pub fn same_key(&self, v: &CachedVault) -> bool {
         self.generation == v.generation && self.key_epoch == v.key_epoch
+    }
+
+    /// 預けた鍵と名前が、この Vault の今のものか（作り直されておらず、鍵も名前も変わっていない）。
+    ///
+    /// `version` だけが進んだ Vault（第 2 段の切り替えでラップだけを置き換えた。ADR 0012 の 6 節）は、
+    /// 鍵も名前も変わらないので、預け直しを求めない。名前の暗号文で比べ、ダイジェストの無い
+    /// 古い設定だけは `version` で比べる。
+    pub fn matches(&self, v: &CachedVault) -> bool {
+        self.same_key(v)
+            && match &self.metadata {
+                Some(d) => *d == metadata_digest(&v.encrypted_metadata),
+                None => self.version == v.version,
+            }
     }
 }
 
@@ -338,7 +403,7 @@ impl AgentConfig {
         cache
             .vaults
             .values()
-            .filter(|v| self.stored.get(&v.id) != Some(&StoredVault::of(v)))
+            .filter(|v| !self.stored.get(&v.id).is_some_and(|s| s.matches(v)))
             .map(|v| v.id.as_str())
             .collect()
     }
@@ -360,9 +425,73 @@ pub struct Account {
     /// 無く、預けた鍵が残るため、この印で止める）。
     #[serde(default)]
     pub logged_out: bool,
+    /// サーバがコミットした、世代ごとの第 2 段のパラメータ（ADR 0012 の 6-1）。ディスクのキャッシュを
+    /// 開くのに要る世代と、サーバの今の世代を含む。空なら、v1（世代 0、第 2 段なし）だけとみなす
+    /// （第 2 段を知らない版が書いた `account.json`）。
+    #[serde(default)]
+    pub kdf_known: Vec<KnownMasterKdf>,
+    /// 自分が送った（送ろうとしている）、まだコミットを確かめていない切り替えの候補。
+    #[serde(default)]
+    pub kdf_candidate: Option<KdfCandidate>,
+}
+
+/// 第 2 段のパラメータ（`/account/master-kdf` の応答と同じ形。ソルトは base64url の 16 バイト）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MasterKdfDto {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+    pub salt: String,
+}
+
+impl MasterKdfDto {
+    pub fn cost(&self) -> serk_core::KdfCost {
+        serk_core::KdfCost {
+            memory_kib: self.memory_kib,
+            iterations: self.iterations,
+            parallelism: self.parallelism,
+        }
+    }
+}
+
+/// 1 つの世代の、サーバがコミットした第 2 段のパラメータ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownMasterKdf {
+    /// Master Key の世代（`users.master_key_generation`）。
+    pub generation: i64,
+    /// 第 2 段のパラメータ。`None` なら v1（第 2 段なし）。
+    #[serde(default)]
+    pub master_kdf: Option<MasterKdfDto>,
+}
+
+/// 切り替えの候補。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KdfCandidate {
+    /// 切り替えを送ったときの世代（コミットされれば、新しい世代はこれに 1 を足したもの）。
+    pub expected_generation: i64,
+    pub master_kdf: MasterKdfDto,
 }
 
 impl Account {
+    /// 第 2 段の世代を、新しい順に返す。`kdf_known` が空なら v1（世代 0）だけ。
+    pub fn known_generations(&self) -> Vec<KnownMasterKdf> {
+        let mut known = self.kdf_known.clone();
+        if known.is_empty() {
+            known.push(KnownMasterKdf {
+                generation: 0,
+                master_kdf: None,
+            });
+        }
+        known.sort_by_key(|a| std::cmp::Reverse(a.generation));
+        known.dedup_by_key(|k| k.generation);
+        known
+    }
+
+    /// 最も新しい、サーバがコミットした世代。
+    pub fn newest_known(&self) -> KnownMasterKdf {
+        self.known_generations().swap_remove(0)
+    }
+
     /// ログアウトしていれば、解錠や復号の前に止める。
     pub fn ensure_logged_in(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -702,6 +831,7 @@ mod tests {
                     generation,
                     key_epoch: 1,
                     version,
+                    metadata: None,
                 },
             );
         }

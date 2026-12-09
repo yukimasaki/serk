@@ -133,6 +133,62 @@ fn first_stage_builds_keyrings_without_password_like_native() {
     assert!(stage.take_auth_key().is_err());
 }
 
+/// 第 2 段の切り替え（ADR 0012 の 4 節）：開いてある Vault Key を新しい Master Key でラップし直し、
+/// 新しい Master Key を今の鍵束に移す。Vault Key は変わらない。
+#[wasm_bindgen_test]
+fn rewrap_into_new_master_and_adopt_it() {
+    let v1 = &KDF_VECTOR;
+    let v = &KDF_V2_VECTOR;
+    let m = v.master_params();
+    let stage = first_stage();
+    let mut current = stage.keyring_v1().unwrap();
+    let wrapped_v1 = current.create_vault_key("vault").unwrap();
+    let item = current
+        .encrypt_item(
+            "vault",
+            "item",
+            1,
+            &Uint8Array::from(
+                br#"{"schema_version":1,"kind":"login","title":"t","tags":[],"notes":"","sections":[]}"#
+                    .as_slice(),
+            ),
+        )
+        .unwrap();
+    let mut candidate = stage
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+
+    // 鍵の世代は AAD に入れたまま、新しい（v2 の）Master Key でラップし直す。
+    let rewrapped = current.rewrap_vault_for(&candidate, "vault", 1).unwrap();
+    let env: Envelope = rewrapped.parse().unwrap();
+    let native =
+        serk_core::unwrap_vault_key(&master_key(v.master_key_hex), "vault", 1, &env).unwrap();
+    let original: Envelope = wrapped_v1.parse().unwrap();
+    assert!(
+        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", 1, &original).unwrap()
+            == native
+    );
+    assert!(serk_core::unwrap_vault_key(&master_key(v.master_key_hex), "vault", 2, &env).is_err());
+    // 開いていない Vault はラップし直せない。
+    assert!(current.rewrap_vault_for(&candidate, "other", 1).is_err());
+
+    // 新しい Master Key を今の鍵束に移す。開いてある Vault Key はそのまま使え、新しいラップを開ける。
+    current.adopt_master(&mut candidate).unwrap();
+    assert!(!candidate.is_unlocked());
+    assert!(current.decrypt_item("vault", "item", 1, &item).is_ok());
+    current.close_vault("vault");
+    assert!(current.unlock_vault("vault", 1, &rewrapped).is_ok());
+    assert!(current.unlock_vault("vault", 1, &wrapped_v1).is_err());
+    assert!(current.decrypt_item("vault", "item", 1, &item).is_ok());
+    // 移し終えた（ロックされた）鍵束からは移せない。
+    assert!(current.adopt_master(&mut candidate).is_err());
+}
+
 /// 作業領域を確保できないコストは、トラップせずにエラーを返す（wasm32 は 2 GiB の `Vec` を作れない）。
 /// エラーのあとも、第 1 段の結果はそのまま使える。
 #[wasm_bindgen_test]
