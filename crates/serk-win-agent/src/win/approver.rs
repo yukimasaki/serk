@@ -38,7 +38,7 @@ use crate::approver::{
     check_request,
 };
 use crate::engine::ConfirmText;
-use crate::protocol::{ErrorCode, Response, SERVICE_PROTOCOL_VERSION};
+use crate::protocol::{DenyReason, ErrorCode, Response, SERVICE_PROTOCOL_VERSION};
 use crate::service::PlatformError;
 
 /// `--self-check` で使う、確かめ専用の Windows Hello の鍵の名前。
@@ -69,6 +69,12 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(u64::MAX)
+}
+
+fn denied(reason: DenyReason) -> HelperOutcome {
+    HelperOutcome::Denied {
+        reason: reason.as_str().to_string(),
+    }
 }
 
 fn failed(code: ErrorCode, message: impl Into<String>) -> HelperOutcome {
@@ -138,18 +144,17 @@ fn approve(req: &HelperRequest, key_name: &str, create: bool) -> HelperOutcome {
         },
         Ok(Outcome::Approved {
             result: Ok(Signed::Expired),
-        }) => HelperOutcome::Denied {
-            reason: "timeout".into(),
-        },
+        }) => denied(DenyReason::Timeout),
         Ok(Outcome::Approved { result: Err(e) }) if e.code == ErrorCode::Denied => {
-            HelperOutcome::Denied {
-                reason: "canceled".into(),
-            }
+            denied(e.reason.unwrap_or(DenyReason::HelloCanceled))
         }
         Ok(Outcome::Approved { result: Err(e) }) => failed(e.code, e.message),
-        Ok(Outcome::Denied(reason)) => HelperOutcome::Denied {
-            reason: reason.into(),
-        },
+        Ok(Outcome::Denied("worker_failed")) => failed(
+            ErrorCode::Internal,
+            "本人確認のスレッドを起動できませんでした",
+        ),
+        Ok(Outcome::Denied("timeout")) => denied(DenyReason::Timeout),
+        Ok(Outcome::Denied(_)) => denied(DenyReason::Rejected),
         Err(m) => failed(
             ErrorCode::Internal,
             format!("確認のウィンドウを出せません: {m}"),

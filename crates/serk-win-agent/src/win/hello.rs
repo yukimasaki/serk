@@ -36,7 +36,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::sys::{OwnedHandle, win_err};
 use super::window_api;
 use crate::pipe::key_provision_mutex_name;
-use crate::protocol::ErrorCode;
+use crate::protocol::{DenyReason, ErrorCode};
 use crate::service::{Approval, PlatformError};
 
 /// `KeyCredentialManager` に作る鍵の名前（serk 専用の接頭辞にして、ほかのアプリと重ねない）。
@@ -82,9 +82,9 @@ pub fn consent(owner: Option<HWND>, message: &str) -> Result<Approval, PlatformE
         .map_err(|e| unavailable(api, &e))?;
     match result {
         UserConsentVerificationResult::Verified => Ok(Approval::Approved { timed: false }),
-        UserConsentVerificationResult::Canceled => Ok(Approval::Denied("canceled".into())),
+        UserConsentVerificationResult::Canceled => Ok(Approval::Denied(DenyReason::HelloCanceled)),
         UserConsentVerificationResult::RetriesExhausted => {
-            Ok(Approval::Denied("retries_exhausted".into()))
+            Ok(Approval::Denied(DenyReason::HelloFailed))
         }
         UserConsentVerificationResult::DeviceNotPresent => Err(PlatformError::new(
             ErrorCode::HelloUnavailable,
@@ -149,13 +149,11 @@ impl Drop for KeyProvisionGuard {
 
 fn key_status_error(api: &str, s: KeyCredentialStatus) -> PlatformError {
     match s {
-        KeyCredentialStatus::UserCanceled => {
-            PlatformError::new(ErrorCode::Denied, "Windows Hello が取り消されました")
-        }
-        KeyCredentialStatus::UserPrefersPassword => PlatformError::new(
-            ErrorCode::Denied,
-            "Windows Hello の代わりにパスワードが選ばれました",
-        ),
+        KeyCredentialStatus::UserCanceled => PlatformError::denied(DenyReason::HelloCanceled),
+        KeyCredentialStatus::UserPrefersPassword => PlatformError {
+            message: "Windows Hello の代わりにパスワードが選ばれました".to_string(),
+            ..PlatformError::denied(DenyReason::HelloCanceled)
+        },
         KeyCredentialStatus::SecurityDeviceLocked => PlatformError::new(
             ErrorCode::HelloUnavailable,
             format!("{api}: セキュリティデバイスがロックされています"),

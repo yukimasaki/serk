@@ -30,7 +30,7 @@ use crate::approval::{
     APPROVAL_TTL, CHOICE_ONCE, MAX_SIGNATURE_LEN, REQUEST_FORMAT, signed_message,
 };
 use crate::engine::ConfirmText;
-use crate::protocol::{ErrorCode, Response, SERVICE_PROTOCOL_VERSION};
+use crate::protocol::{DenyReason, ErrorCode, Response, SERVICE_PROTOCOL_VERSION};
 
 /// 承認ヘルパーの実行ファイルの名前（ブリッジと同じフォルダに置く）。
 pub const APPROVER_EXE: &str = "serk-approver.exe";
@@ -62,7 +62,8 @@ pub struct HelperRequest {
 pub enum HelperOutcome {
     /// 利用者が承認し、Windows Hello で署名した。`signature` は base64。
     Approved { choice: String, signature: String },
-    /// 利用者が拒否した・閉じた（`canceled`）か、時間切れ（`timeout`）。署名していない。
+    /// 承認されなかった。署名していない。`reason` は [`DenyReason`] の表記（`rejected`・`timeout`・
+    /// `hello_canceled`・`hello_failed`・`no_window`）。
     Denied { reason: String },
     /// 署名できなかった。`code` はプロトコルのエラーの種別（`hello_unavailable`・`bad_request`・`internal`）。
     Failed { code: String, message: String },
@@ -344,6 +345,20 @@ pub fn challenge_in_reply(line: &[u8]) -> Option<ReplyChallenge> {
     })
 }
 
+/// ヘルパーの拒否の理由を [`DenyReason`] にする。知らない値は［拒否］として扱う。
+pub fn deny_reason_of(reason: &str) -> DenyReason {
+    [
+        DenyReason::Rejected,
+        DenyReason::Timeout,
+        DenyReason::NoWindow,
+        DenyReason::HelloCanceled,
+        DenyReason::HelloFailed,
+    ]
+    .into_iter()
+    .find(|r| r.as_str() == reason)
+    .unwrap_or(DenyReason::Rejected)
+}
+
 fn clip(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -369,10 +384,10 @@ pub fn reply_with_outcome(
             ErrorCode::HelloUnavailable,
             format!("承認ヘルパーを使えません: {}", clip(&m)),
         ),
-        Ok(HelperOutcome::Denied { reason }) => err(
-            ErrorCode::Denied,
-            format!("承認されませんでした（{}）", clip(&reason)),
-        ),
+        Ok(HelperOutcome::Denied { reason }) => {
+            let r = deny_reason_of(&reason);
+            Response::denied(id, r, r.message()).to_line_version(v)
+        }
         Ok(HelperOutcome::Failed { code, message }) => {
             let code = if code == ErrorCode::HelloUnavailable.as_str() {
                 ErrorCode::HelloUnavailable
@@ -663,10 +678,26 @@ mod tests {
         };
         assert_eq!(
             code(Ok(HelperOutcome::Denied {
-                reason: "canceled".into()
+                reason: "rejected".into()
             })),
             "denied"
         );
+        // 拒否の理由は、サービスと同じ reason に写す（知らない値は rejected）
+        for (given, want) in [
+            ("timeout", "timeout"),
+            ("hello_canceled", "hello_canceled"),
+            ("whatever", "rejected"),
+        ] {
+            let line = reply_with_outcome(
+                &found,
+                Ok(HelperOutcome::Denied {
+                    reason: given.into(),
+                }),
+            );
+            let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(v["error"]["code"], "denied");
+            assert_eq!(v["error"]["reason"], want);
+        }
         assert_eq!(
             code(Ok(HelperOutcome::Failed {
                 code: "hello_unavailable".into(),

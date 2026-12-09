@@ -11,7 +11,7 @@ use std::time::Duration;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use zeroize::Zeroizing;
 
-use super::pipe::{accept, client_is_user};
+use super::pipe::{accept, client_is_user, hold_name};
 use super::platform::{POLICY_FILE, WinPlatform, default_data_dir, lock_data_dir};
 use super::sys::{SecurityDescriptor, TokenUserBuf, current_user, hresult_hex};
 use crate::framing::{LineRead, ZeroizingReader, read_bounded_line, zero_and_clear};
@@ -27,6 +27,17 @@ const USAGE: &str =
 const MAX_ACCEPT_FAILURES: u32 = 50;
 
 pub fn main() -> ExitCode {
+    // サービスモード（ADR 0011）：SCM が `serk-win-agent.exe service run` で起動する
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("service") {
+        return match (args.next().as_deref(), args.next()) {
+            (Some("run"), None) => super::service_host::run(),
+            _ => {
+                eprintln!("使い方: serk-win-agent.exe service run（SCM が起動します）");
+                ExitCode::from(2)
+            }
+        };
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -144,16 +155,21 @@ fn run() -> Result<(), String> {
         });
     }
 
-    let mut first = true;
+    // パイプの名前を、エージェントが終わるまで自分の接続で押さえる（接続を渡してから次のインスタンスを
+    // 作るまでのあいだに名前が空き、別のプロセスに取られないため）。同名のパイプが既にあれば、ここで止まる
+    // 押さえるまでに先につながったクライアント（再起動を待っていたブリッジなど）は、そのまま処理する
+    let (_holder, early) = hold_name(&name, &sd).map_err(|e| {
+        format!("{e}（同名のパイプが既にあるなら、別のエージェントが動いている可能性があります）")
+    })?;
+    let mut early = early.into_iter();
     let mut failures = 0u32;
     loop {
-        let (pipe, client_pid) = match accept(&name, &sd, first) {
+        let accepted = match early.next() {
+            Some(c) => Ok(c),
+            None => accept(&name, &sd, false),
+        };
+        let (pipe, client_pid) = match accepted {
             Ok(c) => c,
-            Err(e) if first => {
-                return Err(format!(
-                    "{e}（同名のパイプが既にあります。別のエージェントが動いている可能性があります）"
-                ));
-            }
             Err(e) => {
                 failures += 1;
                 eprintln!("serk-win-agent: {e}");
@@ -165,7 +181,6 @@ fn run() -> Result<(), String> {
                 continue;
             }
         };
-        first = false;
         failures = 0;
         let service = Arc::clone(&service);
         let me = Arc::clone(&me);

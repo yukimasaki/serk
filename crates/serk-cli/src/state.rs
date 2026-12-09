@@ -197,7 +197,33 @@ impl Home {
         if items.is_empty() && vaults.is_empty() {
             return Ok(());
         }
-        let _guard = self.lock_cache()?;
+        let guard = self.lock_cache()?;
+        self.note_verified_locked(items, vaults, guard)
+    }
+
+    /// [`Home::note_verified_all`] を、`cache.lock` を `wait` まで待って行う。ほかのプロセスが
+    /// 同期で持ったままなら、保存せずにエラーを返す（解錠を、ほかの同期の終わりまで待たせないため）。
+    pub fn note_verified_all_within(
+        &self,
+        items: &[Verified],
+        vaults: &[VerifiedVault],
+        wait: std::time::Duration,
+    ) -> anyhow::Result<()> {
+        if items.is_empty() && vaults.is_empty() {
+            return Ok(());
+        }
+        let guard = self
+            .lock_cache_within(wait)?
+            .context("ほかの serk の同期が終わらないので、保存できませんでした")?;
+        self.note_verified_locked(items, vaults, guard)
+    }
+
+    fn note_verified_locked(
+        &self,
+        items: &[Verified],
+        vaults: &[VerifiedVault],
+        _guard: DirLock,
+    ) -> anyhow::Result<()> {
         let mut known = self.load_known()?;
         for v in items {
             known.note(v);
@@ -262,6 +288,57 @@ impl Home {
     #[cfg(not(target_os = "linux"))]
     fn lock(&self, _name: &str) -> anyhow::Result<DirLock> {
         Ok(DirLock(None))
+    }
+
+    /// [`Home::lock`] を、`wait` まで待って取る。取れなければ `None`（ほかのプロセスが持ったまま）。
+    #[cfg(target_os = "linux")]
+    fn lock_within(
+        &self,
+        name: &str,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Option<DirLock>> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        self.ensure_dir()?;
+        let path = self.path(name);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+            .with_context(|| format!("{} を開けません", path.display()))?;
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(Some(DirLock(Some(file)))),
+                Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e))
+                        .with_context(|| format!("{} をロックできません", path.display()));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn lock_within(
+        &self,
+        _name: &str,
+        _wait: std::time::Duration,
+    ) -> anyhow::Result<Option<DirLock>> {
+        Ok(Some(DirLock(None)))
+    }
+
+    /// [`Home::lock_cache`] を `wait` まで待って取る。
+    pub fn lock_cache_within(&self, wait: std::time::Duration) -> anyhow::Result<Option<DirLock>> {
+        self.lock_within(CACHE_LOCK, wait)
     }
 
     /// キャッシュの読み込みから保存までを、ほかのプロセスと直列にするロック。

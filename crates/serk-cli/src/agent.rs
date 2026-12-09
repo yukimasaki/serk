@@ -78,8 +78,9 @@ pub enum AgentError {
     Bridge { code: Option<i32>, message: String },
     #[error("エージェントがロックされています。`serk unlock` を実行してください")]
     Locked,
-    #[error("エージェントで承認されませんでした（取り消されたか、拒否されました）")]
-    Denied,
+    /// `detail` は、エージェントが理由（`reason`）を添えたときの文（古いエージェントは添えない）。
+    #[error("エージェントで承認されませんでした{}", denied_detail(.detail))]
+    Denied { detail: Option<String> },
     #[error(
         "エージェントにこの Vault の鍵がありません。`serk unlock --rekey` で鍵を預け直してください"
     )]
@@ -162,6 +163,9 @@ struct ErrorBody {
     /// `approval_required` のときの承認の要求（CLI が使うのは `proof` だけ）。
     #[serde(default)]
     approval: Option<ApprovalBody>,
+    /// `denied` のときの理由（`rejected`・`timeout` など）。古いエージェントは送らない。
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// `status` の結果。
@@ -534,8 +538,16 @@ impl Link {
     }
 
     /// ポリシー（`policy.json`）の承認を求める（エージェントが要約のダイアログを出す）。
-    pub fn approve_policy(&mut self) -> Result<(), AgentError> {
-        self.roundtrip(Req::new("approve_policy")).map(drop)
+    ///
+    /// `names` は、端末鍵の `key_id` と、端末鍵で暗号化した Vault の名前の一覧。エージェントが
+    /// 中で復号して、一覧に無い Vault の名前として要約に出す（申告として扱われる）。
+    pub fn approve_policy(&mut self, names: Option<(&str, &str)>) -> Result<(), AgentError> {
+        let mut req = Req::new("approve_policy");
+        if let Some((key_id, envelope)) = names {
+            req.key_id = Some(key_id);
+            req.envelope = Some(envelope);
+        }
+        self.roundtrip(req).map(drop)
     }
 
     /// Vault Key を預ける。`persist` なら、エージェントのアンロック鍵で封印して保存させる。
@@ -664,6 +676,14 @@ fn extend_zeroizing(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
+/// 承認されなかったときの、エラーの文の続き。
+fn denied_detail(detail: &Option<String>) -> String {
+    match detail {
+        Some(d) => format!(": {d}"),
+        None => "（取り消されたか、拒否されました）".to_string(),
+    }
+}
+
 /// 古いエージェントが知らないコマンドを断ったときの誤りを、分かる文にする。
 fn unsupported(e: AgentError, cmd: &str) -> AgentError {
     match e {
@@ -685,7 +705,14 @@ fn map_error(e: ErrorBody) -> AgentError {
         "approval_required" => AgentError::ApprovalRequired(e.approval.and_then(|a| a.proof)),
         "not_enrolled" => AgentError::NotEnrolled,
         "locked" => AgentError::Locked,
-        "denied" => AgentError::Denied,
+        // 理由が付いていれば、エージェントの文（承認の画面が時間切れになった、など）を出す
+        "denied" => AgentError::Denied {
+            detail: e
+                .reason
+                .is_some()
+                .then(|| message.chars().filter(|c| !c.is_control()).collect())
+                .filter(|m: &String| !m.trim().is_empty()),
+        },
         "not_found" => AgentError::KeyNotFound,
         "crypto_failed" => AgentError::CryptoFailed,
         "hello_unavailable" => AgentError::HelloUnavailable(message),
@@ -862,6 +889,7 @@ mod tests {
                 code: "bad_request".into(),
                 message: "line too long".into(),
                 approval: None,
+                reason: None,
             }),
             AgentError::LineTooLong
         ));
@@ -944,10 +972,26 @@ mod tests {
                 code: code.into(),
                 message: "m".into(),
                 approval: None,
+                reason: None,
             })
         };
         assert!(matches!(e("locked"), AgentError::Locked));
-        assert!(matches!(e("denied"), AgentError::Denied));
+        assert!(matches!(e("denied"), AgentError::Denied { detail: None }));
+        assert_eq!(
+            e("denied").to_string(),
+            "エージェントで承認されませんでした（取り消されたか、拒否されました）"
+        );
+        // 理由が付いていれば、エージェントの文を出す（制御文字は除く）
+        let d = map_error(ErrorBody {
+            code: "denied".into(),
+            message: "承認の画面が 2 分で時間切れになりました\x1b[2J".into(),
+            reason: Some("timeout".into()),
+            approval: None,
+        });
+        assert_eq!(
+            d.to_string(),
+            "エージェントで承認されませんでした: 承認の画面が 2 分で時間切れになりました[2J"
+        );
         assert!(matches!(e("not_found"), AgentError::KeyNotFound));
         assert!(matches!(
             e("unlock_key_unavailable"),
@@ -1150,7 +1194,10 @@ mod tests {
             "unused",
         );
         let mut link = Link::new(bridge, None, Caller::default());
-        assert!(matches!(link.unlock().unwrap_err(), AgentError::Denied));
+        assert!(matches!(
+            link.unlock().unwrap_err(),
+            AgentError::Denied { .. }
+        ));
         drop(link);
         let lines = sent(&log);
         assert_eq!(lines.len(), 1);
