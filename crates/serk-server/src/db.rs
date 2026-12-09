@@ -535,11 +535,17 @@ pub async fn recorded_kdf_target(pool: &SqlitePool) -> anyhow::Result<Option<Arg
 ///
 /// 保存してある検証子に Argon2id をもう一度当てるだけで、Auth Key は要らない。アカウントごとに
 /// トランザクションで書くので、途中で止まっても次の起動で残りを重ねる。全アカウントが同じ層の
-/// 数になるまで返らない（呼び出し側は、そのあとで要求を受け付ける）。重ねたら、旧い検証子を
-/// WAL に残さないようチェックポイントする。
+/// 数になるまで返らない（呼び出し側は、そのあとで要求を受け付ける）。
+///
+/// 重ねた行と同じトランザクションで「VACUUM が要る」印を書く。旧い検証子を DB ファイルから消すのは
+/// 次の起動の [`vacuum_if_needed`]（印は VACUUM が済んでから消すので、途中で止まってもやり直す）。
+///
+/// `slots` を渡すと、1 つのアカウントを計算するたびに、登録・ログインと同じ同時実行の枠を取る
+/// （要求を受け付けたあとの定期処理で、鍵の検証のメモリの予算を超えないように）。
 pub async fn apply_verifier_layers(
     pool: &SqlitePool,
     layers: &[Argon2Cost],
+    slots: Option<&tokio::sync::Semaphore>,
 ) -> anyhow::Result<usize> {
     let full = i64::try_from(layers.len().saturating_sub(1))?;
     let pending: Vec<(i64, i64)> = sqlx::query_as(
@@ -550,8 +556,6 @@ pub async fn apply_verifier_layers(
     .fetch_all(pool)
     .await?;
     if pending.is_empty() {
-        // 前の起動が、層を重ねたあとチェックポイントの前に止まっていても、旧い検証子を WAL に残さない。
-        checkpoint_or_warn(pool, "検証子の層").await;
         return Ok(0);
     }
     let total = pending.len();
@@ -561,6 +565,10 @@ pub async fn apply_verifier_layers(
         "検証子に層を重ねます（終わるまで要求を受け付けません）"
     );
     for (done, (user_id, _)) in pending.into_iter().enumerate() {
+        let _permit = match slots {
+            Some(slots) => Some(slots.acquire().await?),
+            None => None,
+        };
         // 書き込みのロックを取ってから、今の層の数を読み直す。同じ DB を使う別のプロセスが同時に
         // 起動して先に重ねていれば、そのアカウントは飛ばす（消されていても飛ばす）。
         let mut tx = begin_write(pool).await?;
@@ -595,6 +603,7 @@ pub async fn apply_verifier_layers(
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
+        write_setting(&mut tx, VACUUM_PENDING_KEY, &[1]).await?;
         tx.commit().await?;
         layered_rows += 1;
         let done = done + 1;
@@ -602,36 +611,48 @@ pub async fn apply_verifier_layers(
             tracing::info!(done, total, "検証子に層を重ねています");
         }
     }
-    checkpoint_or_warn(pool, "検証子の層").await;
     Ok(layered_rows)
 }
 
 const VACUUMED_KEY: &str = "vacuumed_with_secure_delete";
+const VACUUM_PENDING_KEY: &str = "vacuum_pending";
 
 /// DB を作り直し（`VACUUM`）、空きページに残った旧い値を消す（ADR 0012 の 8 節）。
 ///
 /// `secure_delete` は、有効にしたあとに消したり置き換えたりした値しかゼロで上書きしない。
 /// 有効にする前の版が残した旧い値（旧い検証子やラップ）は、DB ファイルの空きページに残りうる。
 /// そこで次のときに作り直し、そのあと WAL を切り詰める。
-/// - この版で最初に起動したとき（`server_settings` に印が無いとき。1 回だけ）
-/// - `force`：起動のときに検証子へ層を重ねたとき
+/// - この版で最初に起動したとき（`server_settings` に済みの印が無いとき）
+/// - 検証子に層を重ねたあと（[`apply_verifier_layers`] が書いた印があるとき）
+///
+/// WAL モードの `VACUUM` は作り直したページを WAL に書くので、チェックポイントで DB ファイルへ
+/// 写し終えてから印を片付ける。どこで止まっても、次の起動でやり直す。
 ///
 /// 要求を受け付ける前（起動のとき）にだけ呼ぶ。`VACUUM` は DB の大きさに比例して時間がかかる。
-pub async fn vacuum_if_needed(pool: &SqlitePool, force: bool) -> anyhow::Result<bool> {
-    let done: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
-            .bind(VACUUMED_KEY)
-            .fetch_optional(pool)
-            .await?;
-    if done.is_some() && !force {
+pub async fn vacuum_if_needed(pool: &SqlitePool) -> anyhow::Result<bool> {
+    let mut tx = begin_write(pool).await?;
+    let done = read_setting(&mut tx, VACUUMED_KEY).await?.is_some();
+    let pending = read_setting(&mut tx, VACUUM_PENDING_KEY).await?.is_some();
+    tx.commit().await?;
+    if done && !pending {
         return Ok(false);
     }
     tracing::info!("DB を作り直し（VACUUM）、空きページに残った旧い値を消します");
     sqlx::query("VACUUM").execute(pool).await?;
+    if !checkpoint(pool, CHECKPOINT_ATTEMPTS).await? {
+        tracing::warn!(
+            "VACUUM のあとに WAL を切り詰められませんでした。次の起動で作り直しをやり直します"
+        );
+        return Ok(false);
+    }
     let mut tx = begin_write(pool).await?;
     write_setting(&mut tx, VACUUMED_KEY, &[1]).await?;
+    sqlx::query("DELETE FROM server_settings WHERE key = ?")
+        .bind(VACUUM_PENDING_KEY)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
-    checkpoint_or_warn(pool, "VACUUM").await;
+    checkpoint_or_warn(pool, "VACUUM", CHECKPOINT_ATTEMPTS).await;
     Ok(true)
 }
 
@@ -657,18 +678,26 @@ pub async fn checkpoint(pool: &SqlitePool, attempts: u32) -> Result<bool, sqlx::
     Ok(false)
 }
 
-/// [`checkpoint_or_warn`] が試す回数。
+/// 起動のとき（要求を受け付ける前）に [`checkpoint`] を試す回数。要求を受け付けたあとは、書き込みを
+/// 待たせないよう 1 回だけ試す。
 pub const CHECKPOINT_ATTEMPTS: u32 = 3;
 
 /// [`checkpoint`] を流し、終わらなければ警告を残す。`what` は何のあとのチェックポイントか。
-pub async fn checkpoint_or_warn(pool: &SqlitePool, what: &str) {
-    match checkpoint(pool, CHECKPOINT_ATTEMPTS).await {
-        Ok(true) => {}
-        Ok(false) => tracing::warn!(
-            what,
-            "WAL を切り詰められませんでした（読み取り中の接続があります）。旧い値が WAL に残っている可能性があるので、定期処理で切り詰め直します"
-        ),
-        Err(err) => tracing::warn!(what, error = %err, "WAL のチェックポイントに失敗しました"),
+/// 切り詰め終えたら `true`。
+pub async fn checkpoint_or_warn(pool: &SqlitePool, what: &str, attempts: u32) -> bool {
+    match checkpoint(pool, attempts).await {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::warn!(
+                what,
+                "WAL を切り詰められませんでした（読み取り中の接続があります）。旧い値が WAL に残っている可能性があるので、定期処理で切り詰め直します"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(what, error = %err, "WAL のチェックポイントに失敗しました");
+            false
+        }
     }
 }
 

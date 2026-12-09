@@ -11,6 +11,7 @@ pub mod verifier;
 pub mod web;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
 use sqlx::SqlitePool;
@@ -31,6 +32,9 @@ pub struct AppState {
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
     /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
     pub verifier_layers: Arc<Vec<Argon2Cost>>,
+    /// 旧い値が WAL に残っているかもしれない（切り詰めに失敗した・定期処理で層を重ねた）。
+    /// 定期処理が見て、切り詰め直す（ADR 0012 の 8 節）。
+    pub wal_dirty: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -76,8 +80,8 @@ impl AppState {
         let layers =
             db::pinned_verifier_layers(&pool, settings.verifier_cost, settings.kdf_target).await?;
         let kdf_slots = kdf_concurrency(&settings, &layers)?;
-        let layered = db::apply_verifier_layers(&pool, &layers).await?;
-        db::vacuum_if_needed(&pool, layered > 0).await?;
+        db::apply_verifier_layers(&pool, &layers, None).await?;
+        db::vacuum_if_needed(&pool).await?;
         Ok(Self {
             pool,
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(kdf_slots)),
@@ -85,6 +89,7 @@ impl AppState {
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
             verifier_layers: Arc::new(layers),
+            wal_dirty: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -140,10 +145,17 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
     }
     api::sync::purge_sync_bookkeeping(&state.pool).await?;
     // 層の足りない検証子（目標を上げたあとに、層を知らない旧い版のプロセスが登録したもの）に、
-    // 層を重ねる。旧い値を WAL に残していれば切り詰め直す（ADR 0012 の 2-1・8 節）。
-    db::apply_verifier_layers(&state.pool, &state.verifier_layers).await?;
-    // 切り替えのあとに切り詰められなかった WAL も、ここで切り詰め直す。
-    db::checkpoint_or_warn(&state.pool, "定期処理").await;
+    // 層を重ねる。登録・ログインと同じ同時実行の枠を取って計算する（ADR 0012 の 2-1）。
+    // 旧い検証子を DB ファイルから消す作り直しは、次の起動で行う。
+    let layered =
+        db::apply_verifier_layers(&state.pool, &state.verifier_layers, Some(&state.kdf_slots))
+            .await?;
+    // 旧い値が WAL に残っているかもしれないときだけ、1 回だけ切り詰める（ADR 0012 の 8 節）。
+    if (state.wal_dirty.swap(false, Ordering::SeqCst) || layered > 0)
+        && !db::checkpoint_or_warn(&state.pool, "定期処理", 1).await
+    {
+        state.wal_dirty.store(true, Ordering::SeqCst);
+    }
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)

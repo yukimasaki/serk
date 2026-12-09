@@ -235,8 +235,11 @@ pub async fn switch_master_kdf(
     // 応答を待たせないよう裏で流す。切り替えはもうコミットしたので、切り詰められなくても応答は
     // 成功にし、ログに残す（定期処理が切り詰め直す）。
     let pool = state.pool.clone();
+    let dirty = state.wal_dirty.clone();
     tokio::spawn(async move {
-        db::checkpoint_or_warn(&pool, "第 2 段の切り替え").await;
+        if !db::checkpoint_or_warn(&pool, "第 2 段の切り替え", 1).await {
+            dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     });
     Ok(Json(SwitchedMasterKdf {
         master_key_generation: generation,

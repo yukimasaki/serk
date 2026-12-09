@@ -811,6 +811,11 @@ async fn stale_process_refuses_after_another_raises_target() {
     let d = Client::new("late@example.com");
     let res = register(&old, &d, None).await;
     assert_eq!(res.body["error"], "server_outdated");
+    // 新しいプロセスから取った目標で古いプロセスに登録しても、409（取り直し）ではなく 503。
+    let fresh = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let res = register(&old, &d, Some(&fresh)).await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.raw);
+    assert_eq!(res.body["error"], "server_outdated");
     // 古いプロセスは、層の足りない検証子を作らなかった。
     let none: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
         .bind(&d.email)
@@ -859,8 +864,8 @@ async fn concurrent_layering_skips_rows_already_layered() {
             .await
             .unwrap();
     let (a, b) = tokio::join!(
-        db::apply_verifier_layers(&pool, &layers),
-        db::apply_verifier_layers(&pool, &layers)
+        db::apply_verifier_layers(&pool, &layers, None),
+        db::apply_verifier_layers(&pool, &layers, None)
     );
     a.unwrap();
     b.unwrap();
@@ -1102,4 +1107,75 @@ async fn startup_vacuums_values_left_before_secure_delete() {
     pool.close().await;
     assert!(!contains(&marker));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+async fn setting(pool: &SqlitePool, key: &str) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM server_settings WHERE key = ?")
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        > 0
+}
+
+/// 層を重ねたら「VACUUM が要る」印を残し、起動のときの作り直しが済んでから消す。作り直しの前に
+/// 止まっても（印が残っていれば）、次の起動でやり直す。
+#[tokio::test]
+async fn vacuum_after_layering_is_retried_until_done() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let plain = start(&pool, None).await;
+    assert!(setting(&pool, "vacuumed_with_secure_delete").await);
+    let c = Client::new("vac@example.com");
+    assert_eq!(register(&plain, &c, None).await.status, StatusCode::CREATED);
+
+    // 目標を上げて起動すると、層を重ね、作り直して印を片付ける。
+    start(&pool, Some(TARGET)).await;
+    assert!(!setting(&pool, "vacuum_pending").await);
+
+    // 層を重ねたあと、作り直しの前に止まった状態（印が残っている）。
+    let layers =
+        db::pinned_verifier_layers(&pool, Settings::for_tests().verifier_cost, Some(HIGHER))
+            .await
+            .unwrap();
+    assert_eq!(
+        db::apply_verifier_layers(&pool, &layers, None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(setting(&pool, "vacuum_pending").await);
+    // 次の起動は、層を重ねるものが無くても作り直す。
+    start(&pool, Some(HIGHER)).await;
+    assert!(!setting(&pool, "vacuum_pending").await);
+}
+
+/// 定期処理で層を重ねるときも、登録・ログインと同じ同時実行の枠を取る（メモリの予算を超えない）。
+#[tokio::test]
+async fn maintenance_layering_waits_for_kdf_slot() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let plain = start(&pool, None).await;
+    let c = Client::new("slot@example.com");
+    assert_eq!(register(&plain, &c, None).await.status, StatusCode::CREATED);
+    let (v0, _, _) = user_row(&pool, &c.email).await;
+    let (_app, state) = start_with_state(&pool, Some(TARGET)).await;
+    sqlx::query("UPDATE users SET verifier = ?, verifier_layers = 0 WHERE email = ?")
+        .bind(&v0)
+        .bind(&c.email)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 枠をすべて取っているあいだ、定期処理は計算を始めない。
+    let all = u32::try_from(state.kdf_slots.available_permits()).unwrap();
+    let held = state.kdf_slots.acquire_many(all).await.unwrap();
+    let waiting = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        serk_server::run_maintenance(&state),
+    )
+    .await;
+    assert!(waiting.is_err(), "枠が空くまで待つはず");
+    assert_eq!(user_row(&pool, &c.email).await.1, 0);
+    drop(held);
+    serk_server::run_maintenance(&state).await.unwrap();
+    assert_eq!(user_row(&pool, &c.email).await.1, 1);
 }

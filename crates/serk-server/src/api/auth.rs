@@ -425,6 +425,10 @@ pub async fn register(
     if salt.len() != CLIENT_SALT_LEN || client_cost != state.settings.default_client_kdf {
         return Err(ApiError::BadRequest("invalid_kdf_params"));
     }
+    // 別のプロセスが目標を上げていれば、このプロセスの目標は古い。目標と比べる前に確かめ、
+    // 409（パラメータの取り直し）ではなく 503 `server_outdated` を返す。挿入のトランザクションでも
+    // もう一度確かめる。
+    ensure_layers_current(&state, &state.pool).await?;
     // 目標があれば最初から v2（世代 1）で作り、無ければ v1（世代 0）で作る（ADR 0012 の 7 節）。
     let master = match (&req.master_kdf, state.settings.kdf_target) {
         (None, None) => None,
