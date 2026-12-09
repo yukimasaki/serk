@@ -1414,3 +1414,91 @@ async fn legacy_account_over_the_limit_switches_in_chunks() {
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
     assert_eq!(res.body["master_key_generation"], 1);
 }
+
+/// 層を重ねたら、VACUUM の印と一緒に WAL を切り詰める印も書く（起動のときに切り詰められなくても、
+/// 定期処理でやり直す）。
+#[tokio::test]
+async fn layering_marks_wal_pending() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let plain = start(&pool, None).await;
+    let c = Client::new("walmark@example.com");
+    assert_eq!(register(&plain, &c, None).await.status, StatusCode::CREATED);
+    assert_eq!(db::wal_pending(&pool).await.unwrap(), None);
+    let layers =
+        db::pinned_verifier_layers(&pool, Settings::for_tests().verifier_cost, Some(TARGET))
+            .await
+            .unwrap();
+    assert_eq!(
+        db::apply_verifier_layers(&pool, &layers, None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(db::wal_pending(&pool).await.unwrap().is_some());
+    // 起動か定期処理で切り詰め、印を消す。
+    let (_app, state) = start_with_state(&pool, Some(TARGET)).await;
+    serk_server::run_maintenance(&state).await.unwrap();
+    assert_eq!(db::wal_pending(&pool).await.unwrap(), None);
+}
+
+/// ラップを預けたあとに別の端末が Vault を消しても、預けたラップは一緒に消え、残りの Vault で切り替えられる。
+#[tokio::test]
+async fn deleting_a_vault_drops_its_staged_wrap() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let plain = start(&pool, None).await;
+    let c = Client::new("staged-del@example.com");
+    assert_eq!(register(&plain, &c, None).await.status, StatusCode::CREATED);
+    let app = start(&pool, Some(TARGET)).await;
+    let token = login(&app, &c).await;
+    let v1 = c.master_v1();
+    for id in ["a", "b"] {
+        assert_eq!(
+            create_vault(&app, &token, &v1, id, None).await.0.status,
+            StatusCode::CREATED
+        );
+    }
+    let sync = sync_all(&app, &token).await;
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let v2 = c.master_v2(&params);
+    let body = rewrap_body(&sync, &v1, &v2, 0, &params);
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/account/master-kdf/staged-vaults",
+            Some(&token),
+            None,
+            Some(json!({
+                "master_kdf_salt": URL_SAFE_NO_PAD.encode(params.salt),
+                "vaults": body["vaults"],
+            })),
+        )
+        .await;
+    assert_eq!(res.body["staged"], 2);
+
+    // 別の端末が Vault「b」を消す。
+    let b = sync["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == "b")
+        .unwrap();
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/vaults/b?sync_cursor={}", b["sync_cursor"]),
+            Some(&token),
+            Some(b["version"].as_i64().unwrap()),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+
+    // 預けた「a」だけで確定できる。
+    let res = switch(
+        &app,
+        &token,
+        json!({ "expected_generation": 0, "master_kdf": master_json(&params) }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+}

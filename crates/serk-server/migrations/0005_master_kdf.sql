@@ -19,6 +19,7 @@ ALTER TABLE users ADD COLUMN verifier_layers INTEGER NOT NULL DEFAULT 0;
 -- 1 つの要求の本文に収まらないアカウントのため。確定（`POST /account/master-kdf`）で、本文のラップと
 -- あわせて全 Vault と照らし、同じトランザクションで消す。`master_kdf_salt` は預けたときの新しい
 -- 第 2 段のソルトで、確定のソルトと同じものだけを使う（違うソルトの Master Key のラップを混ぜない）。
+-- 預けたあとに Vault を消したら、そのラップも消す（残ると、全 Vault との照合が合わなくなる）。
 CREATE TABLE master_kdf_staged_vaults (
     user_id         INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     vault_id        TEXT NOT NULL,
@@ -27,6 +28,7 @@ CREATE TABLE master_kdf_staged_vaults (
     version         INTEGER NOT NULL,
     wrapped_key     TEXT NOT NULL,
     created_at      INTEGER NOT NULL,
-    PRIMARY KEY (user_id, vault_id)
+    PRIMARY KEY (user_id, vault_id),
+    FOREIGN KEY (user_id, vault_id) REFERENCES vaults (user_id, id) ON DELETE CASCADE
 );
 CREATE INDEX master_kdf_staged_vaults_created_at ON master_kdf_staged_vaults (created_at);

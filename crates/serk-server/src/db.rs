@@ -615,7 +615,10 @@ pub async fn apply_verifier_layers(
         if updated.rows_affected() == 0 {
             continue;
         }
+        // 旧い検証子は、DB ファイルの空きページ（VACUUM で消す）と WAL（切り詰めで消す）に残りうる。
+        // どちらの印も、置き換えたのと同じトランザクションで書く。
         write_setting(&mut tx, VACUUM_PENDING_KEY, &[1]).await?;
+        mark_wal_pending(&mut tx).await?;
         tx.commit().await?;
         layered_rows += 1;
         let done = done + 1;
