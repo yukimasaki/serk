@@ -12,6 +12,7 @@ import init, {
   generate_master_kdf_salt,
   generate_secret_key,
   parse_secret_key,
+  totp_code,
 } from "./pkg/serk_wasm.js";
 
 export {
@@ -23,6 +24,7 @@ export {
   generate_master_kdf_salt,
   generate_secret_key,
   parse_secret_key,
+  totp_code,
 };
 
 /** WASM の読み込みに失敗した（通信の失敗など）。もう一度呼べば読み込み直す。 */

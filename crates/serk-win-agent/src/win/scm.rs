@@ -104,5 +104,14 @@ pub fn verify_bridge_location() -> Result<PathBuf, String> {
             return Err(format!("{name} が {} にありません", dir.display()));
         }
     }
+    // 起動している実行ファイル自身（ブリッジのほか、ブラウザ拡張のホスト。ADR 0014 の 6）
+    let own_name = exe.file_name().ok_or("実行ファイルの名前を得られません")?;
+    if !verify_install(&dir.join(own_name), false)? {
+        return Err(format!(
+            "{} が {} にありません",
+            own_name.to_string_lossy(),
+            dir.display()
+        ));
+    }
     Ok(dir)
 }

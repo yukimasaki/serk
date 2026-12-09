@@ -1,6 +1,7 @@
 /**
  * service worker の入口の中身（`chrome` の API と `Controller` をつなぐ）。WXT の入口から呼ぶ。
  */
+import { NATIVE_HOST } from "./agentLink";
 import { Controller } from "./controller";
 import { isTrustedSender, parseRequest, type Response } from "./messages";
 import { hostPermission } from "./serverUrl";
@@ -22,6 +23,21 @@ export function startBackground(): void {
     clearLockSchedule: () => void chrome.alarms.clear(LOCK_ALARM),
     hasHostPermission: (origin) => chrome.permissions.contains({ origins: [hostPermission(origin)] }),
     deviceName: "Chrome 拡張",
+    // Windows の常駐エージェントのホスト（ADR 0014 の 6）。登録されていなければ、すぐにつなぎが切れる
+    connectNative: () => {
+      const port = chrome.runtime.connectNative(NATIVE_HOST);
+      return {
+        postMessage: (m) => port.postMessage(m),
+        onMessage: (listener) => port.onMessage.addListener(listener),
+        onDisconnect: (listener) =>
+          port.onDisconnect.addListener(() => {
+            // 登録が無いときの lastError を読んで、未処理のエラーとして出さない
+            void chrome.runtime.lastError;
+            listener();
+          }),
+        disconnect: () => port.disconnect(),
+      };
+    },
     pages: {
       async getAllFrames(tabId) {
         try {

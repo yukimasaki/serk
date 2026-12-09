@@ -211,6 +211,38 @@ impl Keyring {
         Ok(())
     }
 
+    /// 常駐エージェントが `recipient` の公開鍵で包んだ Vault Key を開き、鍵束に入れる（ADR 0014 の 6）。
+    ///
+    /// Master Key を持たない鍵束でだけ使える。`generation`・`key_epoch`・`request_nonce` は、包んだときの
+    /// 値と 1 つでも違えば開けない（別の Vault・世代・要求の鍵を取り違えない）。開いた鍵は JavaScript に
+    /// 渡さない。
+    pub fn import_transferred(
+        &mut self,
+        recipient: &crate::TransferKeypair,
+        vault_id: &str,
+        generation: u64,
+        key_epoch: u64,
+        request_nonce: &str,
+        wrapped: &str,
+    ) -> Result<(), JsError> {
+        if !self.vault_only {
+            return Err(JsError::new("この鍵束には Vault Key を戻せません"));
+        }
+        let key = serk_core::transfer::unwrap(
+            recipient.secret()?,
+            wrapped,
+            &serk_core::transfer::TransferBinding {
+                vault_id,
+                generation,
+                key_epoch,
+                request_nonce,
+            },
+        )
+        .map_err(to_js_error)?;
+        self.vaults.insert(vault_id.to_owned(), key);
+        Ok(())
+    }
+
     /// ラップ済みの Vault Key を Master Key で取り出し、鍵束に入れる。
     ///
     /// `key_epoch` は Vault の鍵の世代（ラップ済み鍵の AAD に入っている。ADR 0013）。

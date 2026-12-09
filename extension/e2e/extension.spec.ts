@@ -76,6 +76,9 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
     const profile = `${tmp.path}/profile`;
     browser = await launch(extensionDir, profile);
     const { context, extensionId } = browser;
+    // 拡張の ID は wxt.config.ts の key で固定してある。常駐エージェントのホストのマニフェストの
+    // allowed_origins（installer/native-messaging/serk-native-host.json）と同じ（ADR 0014 の 6）
+    expect(extensionId).toBe("hnfmbjiopnedcjldcldgicgjefldoilo");
 
     // service worker が保存場所を絞り終えるのを待つ（ポップアップを 1 回開く）。
     const first = await openPopup(context, extensionId);

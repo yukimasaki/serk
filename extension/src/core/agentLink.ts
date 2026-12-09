@@ -1,0 +1,275 @@
+/**
+ * Windows の常駐エージェントとのつなぎ（ネイティブメッセージング。ADR 0014 の 6）。
+ *
+ * `chrome.runtime.connectNative("serk.agent")` でホスト（`serk-native-host.exe`）を起動し、Port を開いたままにする
+ * （Chrome は、ネイティブメッセージングの Port を開いている service worker を止めない）。
+ *
+ * - ホストは、常駐エージェントの状態（ロックしているか・ロックと解錠の世代・ポリシーの版・拡張に出す Vault）が
+ *   変わるたびに `status` を送ってくる。最初の `status` が届いたら、つながったとみなす
+ * - 拡張から送るのは、解錠（受取先の公開鍵・要求のノンス・Vault の一覧）とロックだけ。マスターパスワード・
+ *   Secret Key・鍵・アイテムの値は送らない
+ * - 届いたメッセージの形を確かめ、合わないものは捨てる（ホストは同じユーザーのコードに差し替えられうる）
+ */
+
+/** ホストの名前（`installer/native-messaging/serk-native-host.json` の `name`）。 */
+export const NATIVE_HOST = "serk.agent";
+/** つないでから最初の状態を待つ時間。 */
+export const OPEN_TIMEOUT_MS = 3000;
+/** 解錠の応答を待つ時間（承認の画面と Windows Hello のあいだを含む。承認の要求の期限 120 秒に余裕を足す）。 */
+export const UNLOCK_TIMEOUT_MS = 180 * 1000;
+/** ロックの応答を待つ時間。 */
+const LOCK_TIMEOUT_MS = 10 * 1000;
+
+/** `chrome.runtime.Port` のうち、使うところ（テストでは差し替える）。 */
+export type NativePort = {
+  postMessage(message: unknown): void;
+  onMessage(listener: (message: unknown) => void): void;
+  onDisconnect(listener: () => void): void;
+  disconnect(): void;
+};
+
+export type AgentStatus = {
+  locked: boolean;
+  lockEpoch: number;
+  unlockGeneration: number | null;
+  policyVersion: number;
+  extensionVaults: string[];
+};
+
+export type AgentVaultRef = { vaultId: string; generation: number; keyEpoch: number };
+
+export type AgentVaultResult = AgentVaultRef & { wrapped: string | null };
+
+export type AgentUnlockResult = {
+  agentUnlocked: boolean;
+  lockEpoch: number;
+  unlockGeneration: number;
+  policyVersion: number;
+  vaults: AgentVaultResult[];
+};
+
+/** 常駐エージェント（またはホスト）が断った。`code` はエージェントのエラーの種別、`reason` は拒否の理由。 */
+export class AgentError extends Error {
+  readonly code: string;
+  readonly reason: string | null;
+  constructor(code: string, message: string, reason: string | null = null) {
+    super(message);
+    this.name = "AgentError";
+    this.code = code;
+    this.reason = reason;
+  }
+}
+
+type Pending = { resolve(v: unknown): void; reject(e: unknown): void; timer: ReturnType<typeof setTimeout> };
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isCount(v: unknown): v is number {
+  return Number.isSafeInteger(v) && (v as number) >= 0;
+}
+
+export function parseStatus(m: Record<string, unknown>): AgentStatus | null {
+  const { locked, lock_epoch, unlock_generation, policy_version, extension_vaults } = m;
+  if (typeof locked !== "boolean" || !isCount(lock_epoch) || !isCount(policy_version)) return null;
+  if (unlock_generation !== null && !isCount(unlock_generation)) return null;
+  if (locked !== (unlock_generation === null)) return null;
+  if (!Array.isArray(extension_vaults) || !extension_vaults.every((v) => typeof v === "string")) return null;
+  return {
+    locked,
+    lockEpoch: lock_epoch,
+    unlockGeneration: unlock_generation,
+    policyVersion: policy_version,
+    extensionVaults: [...extension_vaults],
+  };
+}
+
+export function parseUnlockResult(r: unknown, asked: AgentVaultRef[]): AgentUnlockResult | null {
+  if (!isObject(r)) return null;
+  const { agent_unlocked, lock_epoch, unlock_generation, policy_version, vaults } = r;
+  if (typeof agent_unlocked !== "boolean" || !isCount(lock_epoch) || !isCount(unlock_generation) || !isCount(policy_version)) {
+    return null;
+  }
+  // 求めた Vault と同じ順・同じ値で返ってくること（別の Vault・世代の鍵を取り違えない）
+  if (!Array.isArray(vaults) || vaults.length !== asked.length) return null;
+  const out: AgentVaultResult[] = [];
+  for (const [i, v] of vaults.entries()) {
+    const a = asked[i]!;
+    if (!isObject(v) || v.vault_id !== a.vaultId || v.generation !== a.generation || v.key_epoch !== a.keyEpoch) return null;
+    if (v.wrapped !== null && typeof v.wrapped !== "string") return null;
+    out.push({ ...a, wrapped: v.wrapped });
+  }
+  return { agentUnlocked: agent_unlocked, lockEpoch: lock_epoch, unlockGeneration: unlock_generation, policyVersion: policy_version, vaults: out };
+}
+
+export type AgentLinkHandlers = {
+  /** 状態が届いた（変わったときだけ届く）。 */
+  onStatus(status: AgentStatus): void;
+  /** つなぎが切れた（ホストが終わった、つなげなかった）。 */
+  onDisconnect(): void;
+};
+
+export class AgentLink {
+  private readonly connect: () => NativePort;
+  private readonly handlers: AgentLinkHandlers;
+  private port: NativePort | null = null;
+  private opening: Promise<AgentStatus | null> | null = null;
+  private pending = new Map<number, Pending>();
+  private nextId = 0;
+  /** 最後に届いた状態。つながっていなければ `null`。 */
+  status: AgentStatus | null = null;
+  /** 最後の `open` が、切れたのではなく時間切れで終わった（ホストはあるが応答が遅い）。 */
+  timedOut = false;
+
+  constructor(connect: () => NativePort, handlers: AgentLinkHandlers) {
+    this.connect = connect;
+    this.handlers = handlers;
+  }
+
+  get connected(): boolean {
+    return this.port !== null && this.status !== null;
+  }
+
+  /** つなぐ（つないでいなければ）。最初の状態が届けばそれを、つなげなければ `null` を返す。 */
+  open(timeoutMs = OPEN_TIMEOUT_MS): Promise<AgentStatus | null> {
+    if (this.port && this.status) return Promise.resolve(this.status);
+    if (this.opening) return this.opening;
+    let port: NativePort;
+    try {
+      port = this.connect();
+    } catch {
+      return Promise.resolve(null);
+    }
+    this.port = port;
+    this.timedOut = false;
+    this.opening = new Promise<AgentStatus | null>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.port === port && !this.status) {
+          this.timedOut = true;
+          this.drop(port);
+          // 遅れて起きたホストを残さない（開いた Port は service worker を止めさせない）
+          try {
+            port.disconnect();
+          } catch {
+            // 既に切れている
+          }
+        }
+        resolve(this.status);
+      }, timeoutMs);
+      port.onMessage((m) => {
+        if (this.port !== port) return;
+        this.receive(m);
+        if (this.status) {
+          clearTimeout(timer);
+          resolve(this.status);
+        }
+      });
+      port.onDisconnect(() => {
+        clearTimeout(timer);
+        if (this.port === port) this.drop(port);
+        resolve(null);
+      });
+    }).finally(() => {
+      this.opening = null;
+    });
+    return this.opening;
+  }
+
+  /** 拡張に出す Vault の鍵を求める。承認の画面と Windows Hello が出る。 */
+  async unlock(recipient: Uint8Array, requestNonce: string, vaults: AgentVaultRef[]): Promise<AgentUnlockResult> {
+    const result = await this.request(
+      {
+        type: "unlock",
+        recipient: btoa(String.fromCharCode(...recipient)),
+        request_nonce: requestNonce,
+        vaults: vaults.map((v) => ({ vault_id: v.vaultId, generation: v.generation, key_epoch: v.keyEpoch })),
+      },
+      UNLOCK_TIMEOUT_MS,
+    );
+    const parsed = parseUnlockResult(result, vaults);
+    if (!parsed) throw new AgentError("internal", "常駐エージェントの応答の形が違います。");
+    return parsed;
+  }
+
+  /** 常駐エージェントをロックする。届かなくてもよい（拡張は先にロックしている）。 */
+  async lock(): Promise<void> {
+    if (!this.connected) return;
+    await this.request({ type: "lock" }, LOCK_TIMEOUT_MS).catch(() => undefined);
+  }
+
+  /** つなぎを閉じる。 */
+  close(): void {
+    if (this.port) {
+      const port = this.port;
+      this.drop(port, false);
+      try {
+        port.disconnect();
+      } catch {
+        // 既に切れている
+      }
+    }
+  }
+
+  private request(message: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
+    const port = this.port;
+    if (!port || !this.status) return Promise.reject(new AgentError("disconnected", "常駐エージェントにつながっていません。"));
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new AgentError("timeout", "常駐エージェントが応答しません。"));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        port.postMessage({ id, ...message });
+      } catch {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new AgentError("disconnected", "常駐エージェントにつながっていません。"));
+      }
+    });
+  }
+
+  private receive(m: unknown): void {
+    if (!isObject(m)) return;
+    if (m.type === "status") {
+      const status = parseStatus(m);
+      if (!status) return;
+      this.status = status;
+      this.handlers.onStatus(status);
+      return;
+    }
+    if (m.type !== "result" || !isCount(m.id)) return;
+    const p = this.pending.get(m.id);
+    if (!p) return;
+    this.pending.delete(m.id);
+    clearTimeout(p.timer);
+    if (m.ok === true) {
+      p.resolve(m.result);
+      return;
+    }
+    const e = isObject(m.error) ? m.error : {};
+    p.reject(
+      new AgentError(
+        typeof e.code === "string" ? e.code : "internal",
+        typeof e.message === "string" ? e.message : "",
+        typeof e.reason === "string" ? e.reason : null,
+      ),
+    );
+  }
+
+  /** つなぎを捨て、待っている要求を断る。`notify` なら `onDisconnect` を呼ぶ。 */
+  private drop(port: NativePort, notify = true): void {
+    if (this.port !== port) return;
+    const wasConnected = this.status !== null;
+    this.port = null;
+    this.status = null;
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new AgentError("disconnected", "常駐エージェントとのつなぎが切れました。"));
+    }
+    this.pending.clear();
+    if (notify && wasConnected) this.handlers.onDisconnect();
+  }
+}

@@ -1,4 +1,11 @@
 @import "tailwindcss";
+/* 高機密の Vault の印の色（#93 の琥珀）。WebUI の色の役割をそのまま読む（色の変数だけで、画面の形は変えない） */
+@import "../../../web/src/styles/m3e.generated.css";
+
+@theme inline {
+  --color-sensitive-container: var(--serk-color-sensitive-container);
+  --color-on-sensitive-container: var(--serk-color-on-sensitive-container);
+}
 
 /* 見た目は #93 で決める。ここでは読めるだけの最小の形にする。 */
 body {

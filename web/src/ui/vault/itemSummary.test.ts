@@ -30,7 +30,7 @@ describe("一覧の行の要約", () => {
     expect(primaryCopyField(p)?.name).toBe("password");
     expect(primaryCopyField(payload([{ name: "user", value: "dev", type: "text" }]))?.name).toBe("user");
     expect(primaryCopyField(payload([{ name: "user", value: "", type: "text" }]))).toBeNull();
-    // シードや秘密鍵は選ばない
+    // セットアップキーや秘密鍵は選ばない
     expect(primaryCopyField(payload([{ name: "otp", value: "JBSWY3DP", type: "totp" }]))).toBeNull();
     expect(primaryCopyField(payload([{ name: "key", value: "-----BEGIN", type: "ssh_key" }]))).toBeNull();
   });

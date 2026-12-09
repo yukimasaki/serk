@@ -18,6 +18,8 @@ function view(patch: Partial<View>): View {
     notices: [],
     syncing: false,
     matches: [],
+    agent: null,
+    agentFingerprint: null,
     ...patch,
   };
 }
@@ -43,7 +45,7 @@ function bridge(responses: (req: Request) => Response): Bridge & { sent: Request
 
 describe("App", () => {
   it("ログインの前に、サーバの origin へのアクセスを求める", async () => {
-    const b = bridge((req) => ({ ok: true, view: view(req.type === "login" ? { status: "selecting", candidates: [{ id: "v1", name: "ログイン情報", selected: false }] } : {}) }));
+    const b = bridge((req) => ({ ok: true, view: view(req.type === "login" ? { status: "selecting", candidates: [{ id: "v1", name: "ログイン情報", sensitive: false, selected: false }] } : {}) }));
     render(<App bridge={b} />);
     fireEvent.change(await screen.findByLabelText("サーバの URL"), { target: { value: "https://serk.example.com/x" } });
     fireEvent.change(screen.getByLabelText("メールアドレス"), { target: { value: "user@example.com" } });
@@ -60,13 +62,16 @@ describe("App", () => {
   it("選ぶ画面で、選んだ Vault の ID を送る", async () => {
     const b = bridge((req) =>
       req.type === "select"
-        ? { ok: true, view: view({ status: "unlocked", vaults: [{ id: "v1", name: "ログイン情報", itemCount: 0, state: "ok" }] }) }
-        : { ok: true, view: view({ status: "selecting", candidates: [{ id: "v1", name: "ログイン情報", selected: false }, { id: "v2", name: "本番", selected: false }] }) },
+        ? { ok: true, view: view({ status: "unlocked", vaults: [{ id: "v1", name: "ログイン情報", sensitive: false, itemCount: 0, state: "ok" }] }) }
+        : { ok: true, view: view({ status: "selecting", candidates: [{ id: "v1", name: "ログイン情報", sensitive: false, selected: false }, { id: "v2", name: "本番", sensitive: true, selected: false }] }) },
     );
     render(<App bridge={b} />);
     fireEvent.click(await screen.findByLabelText("ログイン情報"));
+    // 高機密の Vault には印を出す（#125）
+    expect(screen.getByLabelText("本番（高機密）")).not.toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(b.sent.at(-1)).toEqual({ type: "select", vaultIds: ["v1"] }));
+    expect(await screen.findByRole("list", { name: "Vault" })).not.toHaveTextContent("高機密");
   });
 
   it("ロック中は、Secret Key を置いていればマスターパスワードだけを聞く", async () => {
@@ -138,4 +143,83 @@ describe("App", () => {
       expect(b.sent).toContainEqual({ type: "setItemOptions", vaultId: "v1", itemId: "i1", fillOnly: true, hostOnly: false });
     });
   });
+
+  it("常駐エージェントの承認を待つあいだ、受取先の指紋を出す（#135）", async () => {
+    let release: (r: Response) => void = () => undefined;
+    const locked = view({ status: "locked", email: "user@example.com", agent: "connected" });
+    const sent: Request[] = [];
+    const b: Bridge = {
+      send: vi.fn(async (req: Request): Promise<Response> => {
+        sent.push(req);
+        if (req.type === "unlockAgent") return new Promise<Response>((r) => (release = r));
+        if (req.type === "getState" && sent.some((x) => x.type === "unlockAgent")) {
+          return { ok: true as const, view: { ...locked, agentFingerprint: "d19b f3f0 8278 2c87" } };
+        }
+        return { ok: true as const, view: locked };
+      }),
+      requestHost: vi.fn(async () => true),
+      activeTab: vi.fn(async () => 7),
+      close: vi.fn(),
+    };
+    render(<App bridge={b} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Windows Hello でロックを解除" }));
+    expect(await screen.findByText("d19b f3f0 8278 2c87", {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(screen.getByText(/承認の画面の「受取先の指紋」と同じときだけ/)).toBeInTheDocument();
+    release({ ok: true, view: view({ status: "unlocked", agent: "connected" }) });
+    await waitFor(() => expect(screen.queryByText("d19b f3f0 8278 2c87")).toBeNull());
+  });
+
+  it("解錠の応答のあとに届いた古い読み直しで、ロック中の表示に戻さない（#135）", async () => {
+    let release: (r: Response) => void = () => undefined;
+    const stale: ((r: Response) => void)[] = [];
+    const locked = view({ status: "locked", email: "user@example.com", agent: "connected" });
+    let unlocking = false;
+    const b: Bridge = {
+      send: vi.fn(async (req: Request): Promise<Response> => {
+        if (req.type === "unlockAgent") {
+          unlocking = true;
+          return new Promise<Response>((r) => (release = r));
+        }
+        if (req.type === "getState" && unlocking) {
+          // 承認を待っていた時点の値を、遅れて返す
+          return new Promise<Response>((r) => stale.push(r));
+        }
+        // 解錠のあと（候補を求める要求など）は、解錠した表示を返す
+        return { ok: true as const, view: unlocking ? view({ status: "unlocked", agent: "connected" }) : locked };
+      }),
+      requestHost: vi.fn(async () => true),
+      activeTab: vi.fn(async () => 7),
+      close: vi.fn(),
+    };
+    render(<App bridge={b} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Windows Hello でロックを解除" }));
+    await waitFor(() => expect(stale.length).toBeGreaterThan(0));
+    // 解錠の応答と、待っていた時点の読み直しの応答を、続けて返す（描き直しの前に届く）
+    release({ ok: true, view: view({ status: "unlocked", agent: "connected" }) });
+    for (const r of stale) r({ ok: true, view: { ...locked, agentFingerprint: "d19b f3f0 8278 2c87" } });
+    await screen.findByRole("button", { name: "ロック" });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole("button", { name: "Windows Hello でロックを解除" })).toBeNull();
+    expect(screen.queryByText("d19b f3f0 8278 2c87")).toBeNull();
+  });
+
+  it("承認を待つあいだに開き直したポップアップも、指紋が消えるまで読み直す（#135）", async () => {
+    const locked = view({ status: "locked", email: "user@example.com", agent: "connected" });
+    let calls = 0;
+    const b: Bridge = {
+      send: vi.fn(async (): Promise<Response> => {
+        calls += 1;
+        return calls < 3
+          ? { ok: true as const, view: { ...locked, agentFingerprint: "d19b f3f0 8278 2c87" } }
+          : { ok: true as const, view: view({ status: "unlocked", agent: "connected" }) };
+      }),
+      requestHost: vi.fn(async () => true),
+      activeTab: vi.fn(async () => 7),
+      close: vi.fn(),
+    };
+    render(<App bridge={b} />);
+    expect(await screen.findByText("d19b f3f0 8278 2c87")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("d19b f3f0 8278 2c87")).toBeNull(), { timeout: 3000 });
+  });
 });
+

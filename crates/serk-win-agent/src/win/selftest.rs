@@ -378,7 +378,7 @@ fn steps(c: &mut Client) -> Result<(), String> {
     );
     let mut raw = Zeroizing::new([0u8; 32]);
     getrandom::getrandom(&mut *raw).map_err(|_| "乱数を取れません".to_string())?;
-    let vault_key = SymmetricKey::from_bytes(*raw);
+    let vault_key = SymmetricKey::from_array(&raw);
     let mut store = json!({
         "v": 2, "cmd": "store_key", "key_id": KEY_ID, "vault_id": SELFTEST_VAULT,
         "material": B64.encode(*raw), "persist": false,

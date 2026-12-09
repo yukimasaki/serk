@@ -1,6 +1,13 @@
-import { cloneElement, useId, useState, type ReactElement } from "react";
+import { cloneElement, useEffect, useId, useRef, useState, type ReactElement } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useFieldArray, useForm, useWatch, type Control, type UseFormRegister } from "react-hook-form";
+import {
+  useFieldArray,
+  useForm,
+  useWatch,
+  type Control,
+  type UseFormRegister,
+  type UseFormSetFocus,
+} from "react-hook-form";
 import * as z from "zod/mini";
 import { Alert } from "@/components/m3e/alert";
 import { Button } from "@/components/m3e/button";
@@ -22,6 +29,10 @@ function newField(): Field {
 /**
  * フォームの値の決まり（zod）。必須はタイトルと、作るときの Vault だけ。フィールドとセクション名は任意。
  * 秘密の値は検査のメッセージに入れない（メッセージは欄の名前だけを言う）。
+ *
+ * 検査は形を確かめるだけにし、検査を通した値（zod が知らない欄を捨てたもの）ではなく、フォームの値を
+ * そのまま使う（`raw`）。セクションとフィールドの、このクライアントが知らない欄（新しい版が足した欄）を
+ * 保存するときにそのまま戻すため（#143）。
  */
 const schema = z.object({
   vaultId: z.string().check(z.minLength(1, "Vault を選んでください")),
@@ -37,6 +48,9 @@ const schema = z.object({
   ),
 });
 type FormValues = z.infer<typeof schema>;
+
+/** アイテムの、このクライアントが知っている欄（ほかの欄は知らない欄として引き継ぐ。#143） */
+const KNOWN_ITEM_KEYS = new Set(["schema_version", "kind", "title", "notes", "tags", "sections"]);
 
 /** 必須の欄の名前（保存できなかったときに、どの欄かを並べて知らせる） */
 const REQUIRED_LABELS: Record<"title" | "vaultId", string> = { title: "タイトル", vaultId: "Vault" };
@@ -67,9 +81,10 @@ export function ItemEditor({
     handleSubmit,
     getValues,
     setValue,
+    setFocus,
     formState: { errors, isSubmitting, submitCount },
   } = useForm<FormValues>({
-    resolver: zodResolver(schema),
+    resolver: zodResolver(schema, undefined, { raw: true }),
     defaultValues: { ...structuredClone(initial), vaultId },
     shouldFocusError: true,
   });
@@ -80,12 +95,33 @@ export function ItemEditor({
   const tagsId = useId();
   const tags = useWatch({ control, name: "tags" });
   const kind = useWatch({ control, name: "kind" });
+  const selectedVault = useWatch({ control, name: "vaultId" });
+
+  // 作成中に、選んでいた作成先の Vault が同期で消えたら、選択を空にして選び直してもらう。
+  // 黙って別の Vault に替えると、利用者が気づかずに意図と違う（共有の）Vault へ秘密の値を保存してしまう
+  const vaultMissing = mode === "create" && !!vaults && selectedVault !== "" && !vaults.some((v) => v.id === selectedVault);
+  useEffect(() => {
+    if (vaultMissing) setValue("vaultId", "", { shouldValidate: true });
+  }, [vaultMissing, setValue]);
+
+  // セクションを削除したら、描画のあとで隣のセクションの名前の欄へフォーカスを移す
+  // （［セクションを削除］は 2 つ以上あるときだけ出すので、隣は必ずある）
+  const focusSection = useRef<number | null>(null);
+  useEffect(() => {
+    const index = focusSection.current;
+    if (index === null) return;
+    focusSection.current = null;
+    setFocus(`sections.${index}.name`);
+  }, [sections.fields, setFocus]);
 
   const kinds = ITEM_KINDS.some((k) => k.value === kind) ? ITEM_KINDS : [...ITEM_KINDS, { value: kind, label: kind }];
   const missing = (Object.keys(REQUIRED_LABELS) as (keyof typeof REQUIRED_LABELS)[]).filter((k) => errors[k]);
 
   const submit = handleSubmit(async (values) => {
+    // 知らない欄（#143）は元のアイテムから引き継ぐ。知っている欄はフォームの値で上書きする
+    const unknown = Object.fromEntries(Object.entries(initial).filter(([k]) => !KNOWN_ITEM_KEYS.has(k)));
     const payload: ItemPayload = {
+      ...unknown,
       schema_version: initial.schema_version,
       kind: values.kind,
       title: values.title.trim(),
@@ -134,6 +170,10 @@ export function ItemEditor({
           {mode === "create" && vaults && (
             <LabeledSelect label="Vault" required error={errors.vaultId?.message}>
               <NativeSelect aria-invalid={!!errors.vaultId || undefined} className="w-full" {...register("vaultId")}>
+                {/* 選んでいた Vault が消えたときの空の選択。値を空にする前から置いておく（無いと select が先頭を選ぶ） */}
+                <NativeSelectOption value="" disabled hidden>
+                  選択してください
+                </NativeSelectOption>
                 {vaults.map((v) => (
                   <NativeSelectOption key={v.id} value={v.id}>
                     {v.name}
@@ -178,12 +218,20 @@ export function ItemEditor({
                 {...register(`sections.${si}.name`)}
               />
               {sections.fields.length > 1 && (
-                <Button type="button" variant="text" size="sm" onClick={() => sections.remove(si)}>
+                <Button
+                  type="button"
+                  variant="text"
+                  size="sm"
+                  onClick={() => {
+                    sections.remove(si);
+                    focusSection.current = Math.min(si, sections.fields.length - 2);
+                  }}
+                >
                   セクションを削除
                 </Button>
               )}
             </div>
-            <FieldsEditor control={control} register={register} sectionIndex={si} />
+            <FieldsEditor control={control} register={register} setFocus={setFocus} sectionIndex={si} />
           </fieldset>
         ))}
         <Button
@@ -297,13 +345,25 @@ function SelectId({
 function FieldsEditor({
   control,
   register,
+  setFocus,
   sectionIndex: si,
 }: {
   control: Control<FormValues>;
   register: UseFormRegister<FormValues>;
+  setFocus: UseFormSetFocus<FormValues>;
   sectionIndex: number;
 }) {
   const fields = useFieldArray({ control, name: `sections.${si}.fields` });
+  // フィールドを削除したら、描画のあとで隣の行の名前の欄（無ければ［フィールドを追加］）へフォーカスを移す
+  const addRef = useRef<HTMLButtonElement>(null);
+  const focusField = useRef<number | null>(null);
+  useEffect(() => {
+    const index = focusField.current;
+    if (index === null) return;
+    focusField.current = null;
+    if (index >= 0) setFocus(`sections.${si}.fields.${index}.name`);
+    else addRef.current?.focus();
+  }, [fields.fields, setFocus, si]);
   const values = useWatchFields(control, si);
   return (
     <div className="flex flex-col gap-3">
@@ -343,7 +403,10 @@ function FieldsEditor({
               size="icon"
               className="self-center"
               aria-label={`フィールド ${fi + 1} を削除`}
-              onClick={() => fields.remove(fi)}
+              onClick={() => {
+                fields.remove(fi);
+                focusField.current = Math.min(fi, fields.fields.length - 2);
+              }}
             >
               <TrashIcon />
             </Button>
@@ -363,7 +426,14 @@ function FieldsEditor({
           </div>
         );
       })}
-      <Button type="button" variant="text" size="sm" className="self-start" onClick={() => fields.append(newField())}>
+      <Button
+        type="button"
+        variant="text"
+        size="sm"
+        className="self-start"
+        ref={addRef}
+        onClick={() => fields.append(newField())}
+      >
         <PlusIcon data-icon="inline-start" />
         フィールドを追加
       </Button>

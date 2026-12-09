@@ -70,9 +70,7 @@ fn decode_upper(c: char) -> Option<u32> {
 impl SecretKey {
     /// CSPRNG で新しい Secret Key を作る。
     pub fn generate() -> Result<Self> {
-        let mut bytes = Zeroizing::new([0u8; SECRET_KEY_LEN]);
-        getrandom::getrandom(bytes.as_mut_slice()).map_err(|_| Error::Random)?;
-        Ok(Self::from_bytes(*bytes))
+        Self::random()
     }
 
     /// `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X` の形にする。
@@ -152,7 +150,7 @@ impl SecretKey {
             Ok(())
         })();
         value.zeroize();
-        result.map(|()| Self::from_bytes(*out))
+        result.map(|()| Self::from_array(&out))
     }
 }
 

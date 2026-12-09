@@ -158,6 +158,14 @@ enum ApprovalMode {
     Signed(Box<Signed>),
 }
 
+/// 解錠の本体（[`Service::open_session`]）の結果。
+struct Opened {
+    expires_in: std::time::Duration,
+    policy_trusted: bool,
+    restored: usize,
+    skipped: usize,
+}
+
 /// 承認の対象に、コマンドから足す値（[`Subject::access`]）。
 #[derive(Default)]
 struct Bind {
@@ -518,6 +526,26 @@ impl<P: Platform> Service<P> {
                 "サービスモードでは approve_policy を使いません（ポリシーは利用者が書けないフォルダに置きます）",
             ),
             Command::ApprovePolicy { names, upcoming } => self.approve_policy(id, names, &upcoming),
+            Command::ExtensionStatus => match self.signed() {
+                Some(s) => self.extension_status(s, id),
+                None => Response::err(
+                    id,
+                    ErrorCode::Unsupported,
+                    "user モードではブラウザ拡張につなげません（サービスモードだけ）",
+                ),
+            },
+            Command::ExtensionUnlock {
+                recipient,
+                request_nonce,
+                vaults,
+            } => match self.signed() {
+                Some(s) => self.extension_unlock(s, id, &recipient, &request_nonce, &vaults, proof),
+                None => Response::err(
+                    id,
+                    ErrorCode::Unsupported,
+                    "user モードではブラウザ拡張につなげません（サービスモードだけ）",
+                ),
+            },
             Command::SetPolicy { policy, version } => match self.signed() {
                 Some(s) => self.set_policy(s, id, &policy, version, proof),
                 None => Response::err(
@@ -724,24 +752,53 @@ impl<P: Platform> Service<P> {
                 return resp;
             }
         }
-        let unlock_key = match self.platform.obtain_unlock_key() {
-            Ok(k) => k,
-            Err(e) => return platform_err_as(id, "解錠", e),
+        match self.open_session(id, epoch) {
+            Ok(o) => Response::ok(
+                id,
+                json!({
+                    "unlocked": true,
+                    "already_unlocked": false,
+                    "expires_in_secs": o.expires_in.as_secs(),
+                    "policy_trusted": o.policy_trusted,
+                    "policy_summary_upcoming": upcoming_supported,
+                    "restored_keys": o.restored,
+                    "unrestored_keys": o.skipped,
+                }),
+            ),
+            Err(resp) => resp,
+        }
+    }
+
+    /// 承認を通したあとの解錠の本体：アンロック鍵を取り出し、封印した鍵を戻して解錠する。
+    /// `epoch` は要求を受けた時点のロックの世代で、そのあとにロックされていれば取りやめる。
+    fn open_session(&self, id: Option<u64>, epoch: u64) -> Result<Opened, Response> {
+        let cancelled = || {
+            Response::err(
+                id,
+                ErrorCode::Locked,
+                "解錠のあいだにロックが要求されたので、解錠を取りやめました",
+            )
         };
+        let unlock_key = self
+            .platform
+            .obtain_unlock_key()
+            .map_err(|e| platform_err_as(id, "解錠", e))?;
         // keys.json を読んでからメモリに載せ終えるまで、ロック中の forget_keys を待たせる
         let _sealed = lock_ignoring_poison(&self.sealed_lock);
-        let sealed = match self.platform.load_sealed() {
-            Ok(f) => f.unwrap_or_default(),
-            Err(e) => return platform_err(id, e),
-        };
+        let sealed = self
+            .platform
+            .load_sealed()
+            .map_err(|e| platform_err(id, e))?
+            .unwrap_or_default();
         let policy_trusted = if self.signed().is_some() {
             // 利用者が書けないフォルダのポリシーなので、MAC を使わずに信頼する
             true
         } else {
-            let mac = match self.platform.load_policy_mac() {
-                Ok(m) => m.and_then(|f| decode_policy_mac(&f)),
-                Err(e) => return platform_err(id, e),
-            };
+            let mac = self
+                .platform
+                .load_policy_mac()
+                .map_err(|e| platform_err(id, e))?
+                .and_then(|f| decode_policy_mac(&f));
             mac.is_some_and(|m| verify_policy_mac(&unlock_key, self.policy_bytes.as_deref(), &m))
         };
         let mut keys = BTreeMap::new();
@@ -778,25 +835,159 @@ impl<P: Platform> Service<P> {
         if unlocked.is_ok() {
             if let Some(s) = self.signed() {
                 // 残りの解錠の要求を捨てる。期限でのロックはロックの世代番号を変えないので、
-                // 残すと、この解錠が期限で切れたあとに古い署名で解錠し直せてしまう
-                lock_ignoring_poison(&s.pending).discard_kind(ApprovalKind::Unlock);
+                // 残すと、この解錠が期限で切れたあとに古い署名で解錠し直せてしまう。ロック中に作った
+                // 拡張の解錠の要求（同じ承認で解錠もする）も同じ理由で捨てる。解錠中に作ったものは
+                // 解錠の世代の照合で通らないので、まとめて捨ててよい
+                let mut pending = lock_ignoring_poison(&s.pending);
+                pending.discard_kind(ApprovalKind::Unlock);
+                pending.discard_kind(ApprovalKind::ExtensionUnlock);
             }
         }
         match unlocked {
-            Ok(expires_in) => Response::ok(
-                id,
-                json!({
-                    "unlocked": true,
-                    "already_unlocked": false,
-                    "expires_in_secs": expires_in.as_secs(),
-                    "policy_trusted": policy_trusted,
-                    "policy_summary_upcoming": upcoming_supported,
-                    "restored_keys": restored,
-                    "unrestored_keys": skipped,
-                }),
-            ),
-            Err(_) => cancelled(),
+            Ok(expires_in) => Ok(Opened {
+                expires_in,
+                policy_trusted,
+                restored,
+                skipped,
+            }),
+            Err(_) => Err(cancelled()),
         }
+    }
+
+    /// ブラウザ拡張のための状態（ADR 0014 の 6）。ホストが定期的に照会し、変わったら拡張に知らせる。
+    fn extension_status(&self, s: &Signed, id: Option<u64>) -> Response {
+        // core を取る前に読む（set_policy は版番号を持ったまま core を取る）
+        let policy_version = *lock_ignoring_poison(&s.policy_version);
+        let now = self.now();
+        let mut core = self.core();
+        let generation = core.generation(now).ok();
+        Response::ok(
+            id,
+            json!({
+                "locked": generation.is_none(),
+                "lock_epoch": core.lock_epoch(),
+                "unlock_generation": generation,
+                "policy_version": policy_version,
+                "extension_vaults": core.config().extension_vaults(),
+            }),
+        )
+    }
+
+    /// ブラウザ拡張に Vault の鍵を渡す（ADR 0014 の 6）。
+    ///
+    /// 1 回目は、受取先の公開鍵・要求のノンス・Vault の一覧・常駐エージェントも解錠するかを対象にした
+    /// 承認の要求（[`crate::approval::EXTENSION_REQUEST_FORMAT`]）を返す。署名つきの送り直しでは、署名を
+    /// 確かめ、ロック中なら解錠してから、署名の対象に書かれた公開鍵で、ポリシーで拡張に出す Vault の鍵
+    /// だけを包んで返す。拡張に出さない Vault を 1 つでも含む要求は断る（承認の画面も出さない）。
+    fn extension_unlock(
+        &self,
+        s: &Signed,
+        id: Option<u64>,
+        recipient: &[u8; crate::protocol::EXTENSION_RECIPIENT_LEN],
+        request_nonce: &str,
+        vaults: &[crate::protocol::ExtensionVaultRef],
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        let refuse = |core: &AgentCore| -> Option<Response> {
+            let allowed = core.config().extension_vaults();
+            vaults
+                .iter()
+                .any(|v| !allowed.contains(&v.vault_id.as_str()))
+                .then(|| {
+                    Response::err(
+                        id,
+                        ErrorCode::Denied,
+                        "ポリシーでブラウザ拡張に出さない Vault が含まれているので、鍵を渡しません",
+                    )
+                })
+        };
+        // 鍵共有の値が 0 になる受取先には包めない。承認の画面を出す前に断る
+        if !serk_core::transfer::is_usable_recipient(recipient) {
+            return bad(id, "recipient is not a usable X25519 public key");
+        }
+        let names: Vec<String> = {
+            let core = self.core();
+            if let Some(r) = refuse(&core) {
+                return r;
+            }
+            vaults
+                .iter()
+                .map(|v| match &core.config().vault(&v.vault_id).display_name {
+                    Some(n) => format!(
+                        "{}（{}）",
+                        v.vault_id,
+                        crate::engine::sanitize_for_prompt(n, 32)
+                    ),
+                    None => v.vault_id.clone(),
+                })
+                .collect()
+        };
+        // 解錠の要求と同じく、承認と解錠のあいだはほかの解錠と並ばせない
+        let _prompt = lock_ignoring_poison(&self.prompt_lock);
+        let (epoch, generation) = {
+            let mut core = self.core();
+            (core.lock_epoch(), core.generation(self.now()).ok())
+        };
+        let unlock_agent = generation.is_none();
+        let text = ConfirmText::extension_unlock(
+            &names,
+            unlock_agent,
+            &serk_core::transfer::recipient_fingerprint(recipient),
+        );
+        if let Err(resp) = self.signed_gate(
+            s,
+            id,
+            Subject::extension_unlock(recipient, request_nonce, vaults, unlock_agent),
+            &text,
+            None,
+            epoch,
+            generation,
+            proof,
+        ) {
+            return resp;
+        }
+        let mut agent_unlocked = false;
+        let generation = match generation {
+            Some(g) => g,
+            None => {
+                if let Err(resp) = self.open_session(id, epoch) {
+                    return resp;
+                }
+                agent_unlocked = true;
+                match self.core().generation(self.now()) {
+                    Ok(g) => g,
+                    Err(e) => return engine_err(id, &e),
+                }
+            }
+        };
+        let policy_version = *lock_ignoring_poison(&s.policy_version);
+        let mut core = self.core();
+        // 承認のあいだにポリシーが変わっていれば、解錠の世代が変わって下で断られる。念のため、
+        // 包む直前にも範囲を確かめる
+        if let Some(r) = refuse(&core) {
+            return r;
+        }
+        let wrapped =
+            match core.wrap_for_extension(self.now(), generation, recipient, request_nonce, vaults)
+            {
+                Ok(w) => w,
+                Err(e) => return engine_err(id, &e),
+            };
+        Response::ok(
+            id,
+            json!({
+                "agent_unlocked": agent_unlocked,
+                "lock_epoch": core.lock_epoch(),
+                "unlock_generation": generation,
+                "policy_version": policy_version,
+                "vaults": vaults.iter().zip(wrapped).map(|(v, w)| json!({
+                    "vault_id": v.vault_id,
+                    "generation": v.generation,
+                    "key_epoch": v.key_epoch,
+                    "wrapped": w,
+                })).collect::<Vec<_>>(),
+            }),
+        )
     }
 
     fn approve_policy(
@@ -935,6 +1126,7 @@ impl<P: Platform> Service<P> {
                 ApprovalKind::Access,
                 ApprovalKind::Forget,
                 ApprovalKind::Policy,
+                ApprovalKind::ExtensionUnlock,
             ] {
                 pending.discard_kind(kind);
             }
@@ -1663,6 +1855,7 @@ mod tests {
                     require_prompt_every_time: true,
                     display_name: Some("本番".into()),
                     allow_timed_grant: false,
+                    expose_to_extension: false,
                 },
             );
             let mock = Mock::new();
@@ -2634,6 +2827,7 @@ mod tests {
                     require_prompt_every_time: true,
                     display_name: Some(name.into()),
                     allow_timed_grant: false,
+                    expose_to_extension: false,
                 },
             );
         }
@@ -3446,6 +3640,336 @@ mod tests {
             body.contains("一覧に無い高機密の Vault の時間付きの許可: 許す"),
             "{body}"
         );
+    }
+
+    // ブラウザ拡張（ADR 0014 の 6）
+    const EXT_POLICY: &str = r#"{"vaults":{"web":{"expose_to_extension":true,"display_name":"ウェブ"},"web2":{"expose_to_extension":true},"prod":{"require_prompt_every_time":true,"expose_to_extension":true},"dev":{}}}"#;
+    const WEB_KEY: [u8; 32] = [9u8; 32];
+
+    fn b64(b: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(b)
+    }
+
+    /// 拡張の鍵を預けたサービス（web の作成世代 1・鍵の世代 2 の鍵を、CLI と同じ形の key_id で）。
+    fn ext_service() -> Signed {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_POLICY);
+        let key_id = format!("acc{}", crate::engine::extension_key_suffix("web", 1, 2));
+        let line = format!(
+            r#"{{"v":2,"cmd":"store_key","key_id":"{key_id}","vault_id":"web","material":"{}","persist":true}}"#,
+            b64(&WEB_KEY)
+        );
+        let mut v = f.send(&line);
+        if code(&v) == "approval_required" {
+            v = f.approved(&line, key(), CHOICE_ONCE);
+        }
+        assert_eq!(v["ok"], true, "{v}");
+        f
+    }
+
+    fn ext_line(recipient: &[u8; 32], vaults: &str) -> String {
+        format!(
+            r#"{{"v":2,"cmd":"extension_unlock","recipient":"{}","request_nonce":"00112233445566778899aabbccddeeff","vaults":{vaults}}}"#,
+            b64(recipient)
+        )
+    }
+
+    const WEB_REF: &str = r#"[{"vault_id":"web","generation":1,"key_epoch":2}]"#;
+
+    fn open_web(secret: &serk_core::transfer::TransferSecret, wrapped: &str) -> [u8; 32] {
+        *serk_core::transfer::unwrap(
+            secret,
+            wrapped,
+            &serk_core::transfer::TransferBinding {
+                vault_id: "web",
+                generation: 1,
+                key_epoch: 2,
+                request_nonce: "00112233445566778899aabbccddeeff",
+            },
+        )
+        .unwrap()
+        .as_bytes()
+    }
+
+    #[test]
+    fn extension_status_reports_lock_generation_policy_and_vaults() {
+        let f = ext_service();
+        let st = || f.send(r#"{"v":2,"cmd":"extension_status"}"#)["result"].clone();
+        let a = st();
+        assert_eq!(a["locked"], false, "{a}");
+        assert_eq!(a["policy_version"], 1);
+        // 高機密の prod は、expose_to_extension でも出さない
+        assert_eq!(a["extension_vaults"], json!(["web", "web2"]));
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let b = st();
+        assert_eq!(b["locked"], true);
+        assert!(b["unlock_generation"].is_null());
+        assert_ne!(a["lock_epoch"], b["lock_epoch"]);
+        f.unlock();
+        let c = st();
+        assert_ne!(a["unlock_generation"], c["unlock_generation"]);
+        // user モードには無い
+        let u = Fixture::new();
+        let (v, _) = u.send(r#"{"v":1,"cmd":"extension_status"}"#);
+        assert_eq!(code(&v), "unsupported", "{v}");
+    }
+
+    #[test]
+    fn extension_unlock_wraps_only_for_the_signed_recipient() {
+        let f = ext_service();
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let line = ext_line(&r.public_key(), WEB_REF);
+        let c = f.challenge(&line);
+        assert_eq!(c.choices, vec![CHOICE_ONCE.to_string()]);
+        let req = request_of(&c);
+        assert_eq!(req["format"], crate::approval::EXTENSION_REQUEST_FORMAT);
+        assert_eq!(req["subject"]["kind"], "extension_unlock");
+        assert_eq!(req["subject"]["recipient"], b64(&r.public_key()));
+        assert_eq!(req["subject"]["unlock_agent"], false);
+        let body = req["prompt"]["body"].as_str().unwrap();
+        assert!(body.contains("web（ウェブ）"), "{body}");
+        // 受取先の指紋を出す（拡張のポップアップと見比べる。#135）
+        assert!(
+            body.contains(&format!(
+                "受取先の指紋: {}",
+                serk_core::transfer::recipient_fingerprint(&r.public_key())
+            )),
+            "{body}"
+        );
+        assert!(!body.contains("常駐エージェントも解錠"), "{body}");
+
+        // 署名のあとに受取先を差し替えた送り直しは断る
+        let other = serk_core::transfer::TransferSecret::generate().unwrap();
+        let v = f.send(&with_proof(
+            &ext_line(&other.public_key(), WEB_REF),
+            &c,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&v), "bad_request", "{v}");
+
+        let c = f.challenge(&line);
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["result"]["agent_unlocked"], false);
+        let wrapped = v["result"]["vaults"][0]["wrapped"].as_str().unwrap();
+        // 応答に平文の鍵は無い
+        assert!(!v.to_string().contains(&b64(&WEB_KEY)), "{v}");
+        assert_eq!(open_web(&r, wrapped), WEB_KEY);
+        // 受取先でない鍵では開けない
+        assert!(
+            serk_core::transfer::unwrap(
+                &other,
+                wrapped,
+                &serk_core::transfer::TransferBinding {
+                    vault_id: "web",
+                    generation: 1,
+                    key_epoch: 2,
+                    request_nonce: "00112233445566778899aabbccddeeff",
+                }
+            )
+            .is_err()
+        );
+        // 使った署名は送り直せない
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "denied", "{v}");
+    }
+
+    #[test]
+    fn extension_unlock_signature_is_not_interchangeable_with_other_approvals() {
+        let f = ext_service();
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let line = ext_line(&r.public_key(), WEB_REF);
+        // 拡張の要求に、ほかの承認の区切りで署名しても通らない
+        let c = f.challenge(&line);
+        let proof = crate::approval::ApprovalProof {
+            nonce: c.nonce.clone(),
+            choice: CHOICE_ONCE.to_string(),
+            signature: key().sign(&crate::approval::signed_message(
+                c.request.as_bytes(),
+                CHOICE_ONCE,
+            )),
+        };
+        let mut req: Value = serde_json::from_str(&line).unwrap();
+        req["approval"] = json!({"nonce": proof.nonce, "choice": proof.choice, "signature": b64(&proof.signature)});
+        let v = f.send(&req.to_string());
+        assert_eq!(code(&v), "denied", "{v}");
+        // 逆に、解錠の要求に拡張の区切りで署名しても通らない
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let unlock = r#"{"v":2,"cmd":"unlock"}"#;
+        let c = f.challenge(unlock);
+        let sig = key().sign(
+            &crate::approval::signed_message_for(
+                crate::approval::EXTENSION_REQUEST_FORMAT,
+                c.request.as_bytes(),
+                CHOICE_ONCE,
+            )
+            .unwrap(),
+        );
+        let mut req: Value = serde_json::from_str(unlock).unwrap();
+        req["approval"] = json!({"nonce": c.nonce, "choice": CHOICE_ONCE, "signature": b64(&sig)});
+        let v = f.send(&req.to_string());
+        assert_eq!(code(&v), "denied", "{v}");
+    }
+
+    #[test]
+    fn extension_unlock_refuses_vaults_the_policy_does_not_expose() {
+        let f = ext_service();
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        for vaults in [
+            r#"[{"vault_id":"prod","generation":1,"key_epoch":1}]"#,
+            r#"[{"vault_id":"dev","generation":1,"key_epoch":1}]"#,
+            r#"[{"vault_id":"web","generation":1,"key_epoch":2},{"vault_id":"other","generation":1,"key_epoch":1}]"#,
+        ] {
+            // 承認の画面も出さない
+            let v = f.send(&ext_line(&r.public_key(), vaults));
+            assert_eq!(code(&v), "denied", "{vaults}: {v}");
+        }
+        // 預けていない鍵の世代は、包まずに null で返す
+        let line = ext_line(
+            &r.public_key(),
+            r#"[{"vault_id":"web","generation":1,"key_epoch":3},{"vault_id":"web2","generation":1,"key_epoch":1}]"#,
+        );
+        let v = f.approved(&line, key(), CHOICE_ONCE);
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["result"]["vaults"][0]["wrapped"].is_null(), "{v}");
+        assert!(v["result"]["vaults"][1]["wrapped"].is_null(), "{v}");
+        // user モードには無い
+        let u = Fixture::new();
+        let (v, _) = u.send(&ext_line(&r.public_key(), WEB_REF).replace(r#""v":2"#, r#""v":1"#));
+        assert_eq!(code(&v), "unsupported", "{v}");
+    }
+
+    #[test]
+    fn extension_unlock_also_unlocks_a_locked_agent() {
+        let f = ext_service();
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let line = ext_line(&r.public_key(), WEB_REF);
+        let c = f.challenge(&line);
+        let req = request_of(&c);
+        assert_eq!(req["subject"]["unlock_agent"], true);
+        assert!(
+            req["prompt"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("常駐エージェントも解錠")
+        );
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["agent_unlocked"], true, "{v}");
+        // 封印して預けた鍵が戻り、包まれている
+        let wrapped = v["result"]["vaults"][0]["wrapped"].as_str().unwrap();
+        assert_eq!(open_web(&r, wrapped), WEB_KEY);
+        let st = f.send(r#"{"v":2,"cmd":"status"}"#);
+        assert_eq!(st["result"]["locked"], false, "{st}");
+    }
+
+    #[test]
+    fn extension_unlock_is_voided_by_lock_and_policy_change() {
+        let f = ext_service();
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let line = ext_line(&r.public_key(), WEB_REF);
+        // 承認のあいだにロックされたら通らない
+        let c = f.challenge(&line);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "locked", "{v}");
+        f.unlock();
+        // 承認のあいだにポリシーが変わったら通らない（web を拡張に出さなくしたとき）
+        let c = f.challenge(&line);
+        f.set_policy(r#"{"vaults":{"web":{}}}"#);
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_ne!(v["ok"], true, "{v}");
+        assert!(v["result"]["vaults"].is_null(), "{v}");
+    }
+
+    /// ロック中に作った拡張の承認の要求は、ポリシーを変えたら（拡張に出す Vault が残っていても）捨てる。
+    /// ロック中は解錠の世代が無く、世代の照合では古いポリシーの承認を断れないため。
+    #[test]
+    fn extension_challenge_made_while_locked_is_dropped_by_a_policy_change() {
+        let f = ext_service();
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let line = ext_line(&r.public_key(), WEB_REF);
+        let c = f.challenge(&line);
+        f.set_policy(r#"{"vaults":{"web":{"expose_to_extension":true},"web3":{"expose_to_extension":true}}}"#);
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "denied", "{v}");
+        assert!(v["result"].is_null(), "{v}");
+    }
+
+    /// ロック中に作った拡張の承認の要求は、ほかの接続が解錠したら捨てる（期限でロックに戻っても使わせない）。
+    #[test]
+    fn extension_challenge_made_while_locked_is_dropped_when_the_agent_unlocks() {
+        let f = ext_service();
+        f.set_policy(&EXT_POLICY.replacen(
+            '{',
+            r#"{"unlock_timeout_secs":60,"max_grant_secs":60,"#,
+            1,
+        ));
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let line = ext_line(&r.public_key(), WEB_REF);
+        let c = f.challenge(&line);
+        f.unlock();
+        // 期限でロックに戻る（ロックの世代は変わらない）
+        f.advance(61);
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["locked"],
+            true
+        );
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "denied", "{v}");
+    }
+
+    /// 同じ Vault・世代の鍵が、別のアカウントの識別子で 2 つ預けてあれば、どちらも渡さない。
+    #[test]
+    fn extension_unlock_does_not_pick_between_two_keys_for_the_same_vault() {
+        let f = ext_service();
+        let key_id = format!("zz{}", crate::engine::extension_key_suffix("web", 1, 2));
+        let line = format!(
+            r#"{{"v":2,"cmd":"store_key","key_id":"{key_id}","vault_id":"web","material":"{}","persist":false}}"#,
+            b64(&[7u8; 32])
+        );
+        let mut v = f.send(&line);
+        if code(&v) == "approval_required" {
+            v = f.approved(&line, key(), CHOICE_ONCE);
+        }
+        assert_eq!(v["ok"], true, "{v}");
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
+        assert!(v["result"]["vaults"][0]["wrapped"].is_null(), "{v}");
+    }
+
+    #[test]
+    fn extension_unlock_refuses_a_low_order_recipient_before_asking() {
+        let f = ext_service();
+        let v = f.send(&ext_line(&[0u8; 32], WEB_REF));
+        assert_eq!(code(&v), "bad_request", "{v}");
+    }
+
+    #[test]
+    fn policy_summary_lists_every_extension_vault() {
+        let f = Signed::new();
+        let c = f.challenge(&set_policy_line(EXT_POLICY, None));
+        let body = request_of(&c)["prompt"]["body"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            body.contains("ブラウザ拡張に出す Vault（全 2 件）: web（ウェブ）、web2"),
+            "{body}"
+        );
+        let vaults: serde_json::Map<String, Value> = (0..21)
+            .map(|i| (format!("w{i}"), json!({"expose_to_extension": true})))
+            .collect();
+        let v = f.send(&set_policy_line(
+            &json!({ "vaults": vaults }).to_string(),
+            None,
+        ));
+        assert_eq!(code(&v), "bad_request", "{v}");
     }
 
     #[test]

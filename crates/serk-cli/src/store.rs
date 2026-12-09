@@ -282,6 +282,8 @@ mod tests {
                 &serk_core::VaultMetadata {
                     name: vname.into(),
                     description: String::new(),
+                    sensitive: false,
+                    extra: Default::default(),
                 },
             )
             .unwrap();
@@ -316,7 +318,9 @@ mod tests {
                     value: format!("{iid}-token"),
                     field_type: FieldType::Hidden,
                     protected: false,
+                    extra: Default::default(),
                 }],
+                extra: Default::default(),
             });
             p.sections.push(Section {
                 name: "extra".into(),
@@ -325,7 +329,9 @@ mod tests {
                     value: format!("{iid}-user"),
                     field_type: FieldType::Text,
                     protected: false,
+                    extra: Default::default(),
                 }],
+                extra: Default::default(),
             });
             let v = cache.vaults[vid].clone();
             let env = keys.encrypt_item(&v, iid, 1, &p).unwrap();

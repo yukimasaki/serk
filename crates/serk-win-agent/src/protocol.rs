@@ -302,6 +302,37 @@ pub enum Command {
         policy: String,
         version: Option<u64>,
     },
+    /// ブラウザ拡張のための状態（サービスモードだけ。ADR 0014 の 6）：ロックしているか、ロックと解錠の
+    /// 世代、ポリシーの版、拡張に出す Vault の ID。承認は求めない（秘密の値を含まない）。
+    ExtensionStatus,
+    /// ブラウザ拡張に Vault の鍵を渡す（サービスモードだけ。ADR 0014 の 6）。`recipient`（拡張の使い捨ての
+    /// X25519 の公開鍵）・`request_nonce`・`vaults` を含む要求全体に Windows Hello で署名させ、署名の対象に
+    /// 書かれた公開鍵で、ポリシーで拡張に出す Vault の鍵だけを包んで返す。ロック中なら、同じ承認で
+    /// 常駐エージェントも解錠する。
+    ExtensionUnlock {
+        recipient: [u8; EXTENSION_RECIPIENT_LEN],
+        request_nonce: String,
+        vaults: Vec<ExtensionVaultRef>,
+    },
+}
+
+/// 拡張の受取先の公開鍵（X25519）の長さ。
+pub const EXTENSION_RECIPIENT_LEN: usize = 32;
+/// 拡張の要求のノンスの長さ（16 進の文字数）。
+pub const EXTENSION_NONCE_HEX_LEN: usize = 32;
+/// `extension_unlock` で一度に求められる Vault の数の上限（ポリシーの上限と同じ）。
+pub const MAX_EXTENSION_UNLOCK_VAULTS: usize = crate::policy::MAX_EXTENSION_VAULTS;
+
+/// 拡張が鍵を求める Vault：ID と、拡張が同期で確かめた作成世代・鍵の世代。
+///
+/// 常駐エージェントは、この 3 つで CLI が預けた鍵（`key_id` に作成世代と鍵の世代が入っている）を探し、
+/// 包むときの AAD にも入れる。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionVaultRef {
+    pub vault_id: String,
+    pub generation: u64,
+    pub key_epoch: u64,
 }
 
 /// `set_policy` の本文の上限（バイト）。
@@ -450,6 +481,12 @@ struct RawRequest<'a> {
     policy: Option<String>,
     #[serde(default)]
     policy_version: Option<u64>,
+    #[serde(default)]
+    recipient: Option<String>,
+    #[serde(default)]
+    request_nonce: Option<String>,
+    #[serde(default)]
+    vaults: Option<Vec<ExtensionVaultRef>>,
 }
 
 /// `v` と `id` を、型を問わずに受ける（符号なし整数だけを使う）。文字列なら中身を持たない。
@@ -962,6 +999,22 @@ impl Command {
                 upcoming: r.upcoming_vaults.unwrap_or_default(),
             },
             "shutdown" => Command::Shutdown,
+            "extension_status" => Command::ExtensionStatus,
+            "extension_unlock" => Command::ExtensionUnlock {
+                recipient: {
+                    use base64::Engine;
+                    let text = required(r.recipient, "recipient")?;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(text)
+                        .ok()
+                        .and_then(|b| <[u8; EXTENSION_RECIPIENT_LEN]>::try_from(b).ok())
+                        .ok_or_else(|| {
+                            format!("recipient must be base64 of {EXTENSION_RECIPIENT_LEN} bytes")
+                        })?
+                },
+                request_nonce: required(r.request_nonce, "request_nonce")?,
+                vaults: required(r.vaults, "vaults")?,
+            },
             "set_policy" => Command::SetPolicy {
                 policy: required(r.policy, "policy")?,
                 version: r.policy_version,
@@ -1014,7 +1067,46 @@ impl Command {
             | Command::Status
             | Command::Unlock
             | Command::Lock
-            | Command::Shutdown => Ok(()),
+            | Command::Shutdown
+            | Command::ExtensionStatus => Ok(()),
+            Command::ExtensionUnlock {
+                request_nonce,
+                vaults,
+                ..
+            } => {
+                if request_nonce.len() != EXTENSION_NONCE_HEX_LEN
+                    || !request_nonce
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(format!(
+                        "request_nonce must be {EXTENSION_NONCE_HEX_LEN} lowercase hex digits"
+                    ));
+                }
+                if vaults.is_empty() || vaults.len() > MAX_EXTENSION_UNLOCK_VAULTS {
+                    return Err(format!(
+                        "vaults must have 1-{MAX_EXTENSION_UNLOCK_VAULTS} entries"
+                    ));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for v in vaults {
+                    check_id("vaults.vault_id", &v.vault_id)?;
+                    if v.generation == 0 || v.key_epoch == 0 {
+                        return Err(
+                            "vaults.generation and vaults.key_epoch must be 1 or more".into()
+                        );
+                    }
+                    if v.generation > MAX_POLICY_VERSION || v.key_epoch > MAX_POLICY_VERSION {
+                        return Err(format!(
+                            "vaults.generation and vaults.key_epoch must be at most {MAX_POLICY_VERSION}"
+                        ));
+                    }
+                    if !seen.insert(v.vault_id.as_str()) {
+                        return Err("vaults must not repeat a vault_id".into());
+                    }
+                }
+                Ok(())
+            }
             Command::SetPolicy { policy, version } => {
                 if policy.is_empty() || policy.len() > MAX_POLICY_LEN {
                     return Err(format!("policy must be 1-{MAX_POLICY_LEN} bytes"));

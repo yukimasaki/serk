@@ -607,7 +607,7 @@ fn register_uses_the_target_from_the_start() {
     let newest = account.newest_known();
     assert_eq!(newest.generation, 1);
     assert_eq!(newest.master_kdf.unwrap().cost(), target_cost());
-    items::vault_create(&ctx, "dev", "").unwrap();
+    items::vault_create(&ctx, "dev", "", false).unwrap();
     assert_eq!(server.scalar("SELECT master_key_generation FROM users"), 1);
     assert_eq!(server.scalar("SELECT count(*) FROM vaults"), 1);
 }

@@ -1,37 +1,46 @@
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { Button } from "@/components/m3e/button";
 import { TextField } from "@/components/m3e/text-field";
 import type { VaultDeletionTarget, VaultEntry } from "../vault/session";
+import { isSensitiveVault } from "../vault/types";
+import { SensitiveCheckbox, SensitiveMark } from "./SensitiveMark";
 
-/** 名前の変更の結果。`conflict` はほかの端末で変更されていた（最新の名前は取り直してある）。 */
+/** 編集の結果。`conflict` はほかの端末で変更されていた（最新の名前と印は取り直してある）。 */
 export type RenameResult = "ok" | "conflict" | "error";
 
-/** 選んでいる Vault の名前と、名前の変更・鍵のローテーション・削除。 */
+/** 選んでいる Vault の名前と高機密の印と、編集（名前・高機密の印）・鍵のローテーション・削除。 */
 export function VaultHeader({
   vault,
-  onRename,
+  onEdit,
   onRotate,
   onPrepareDelete,
   onDelete,
 }: {
   vault: VaultEntry;
-  onRename: (name: string, baseVersion: number) => Promise<RenameResult>;
+  onEdit: (changes: { name: string; sensitive: boolean }, baseVersion: number) => Promise<RenameResult>;
   /** Vault Key をローテーションする。`onProgress` に暗号化し直したアイテムの数と全体の数を渡す。 */
   onRotate: (onProgress: (done: number, total: number) => void) => Promise<void>;
   /** 削除の確認に出す件数と照合する版を取る（同期が追いつくのを待つ）。取れなければ `null`。 */
   onPrepareDelete: () => Promise<VaultDeletionTarget | null>;
   onDelete: (target: VaultDeletionTarget) => Promise<void>;
 }) {
-  const [editing, setEditing] = useState<{ name: string; baseVersion: number } | null>(null);
+  const [editing, setEditing] = useState<{ name: string; sensitive: boolean; baseVersion: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const sensitiveId = useId();
   const name = vault.meta?.name ?? null;
+  const sensitive = isSensitiveVault(vault.meta);
 
   if (editing) {
     const submit = async (e: FormEvent) => {
       e.preventDefault();
+      // 何も変えていなければ送らない（Vault の版を上げて、ほかの端末の編集と競合させない）
+      if (editing.name.trim() === name && editing.sensitive === sensitive) {
+        setEditing(null);
+        return;
+      }
       setBusy(true);
-      const result = await onRename(editing.name.trim(), editing.baseVersion);
+      const result = await onEdit({ name: editing.name.trim(), sensitive: editing.sensitive }, editing.baseVersion);
       setBusy(false);
       // 競合したとき（ほかの端末で変更された）も再送させずに閉じ、最新の名前を見せる。
       if (result !== "error") setEditing(null);
@@ -45,6 +54,11 @@ export function VaultHeader({
           containerClassName="w-auto min-w-0 flex-1"
           value={editing.name}
           onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+        />
+        <SensitiveCheckbox
+          id={sensitiveId}
+          checked={editing.sensitive}
+          onChange={(checked) => setEditing({ ...editing, sensitive: checked })}
         />
         <Button type="submit" disabled={busy || editing.name.trim() === ""}>
           保存
@@ -89,15 +103,18 @@ export function VaultHeader({
 
   return (
     <div className="flex flex-wrap items-center gap-1 px-3 pb-2 min-[1100px]:px-5">
-      <h2 className="mr-auto min-w-0 truncate px-1 text-title-large">{name ?? "（復号できません）"}</h2>
+      <div className="mr-auto flex min-w-0 items-center gap-2">
+        <h2 className="min-w-0 truncate px-1 text-title-large">{name ?? "（復号できません）"}</h2>
+        {sensitive && <SensitiveMark />}
+      </div>
       {name !== null && (
         <Button
           variant="text"
           size="sm"
           disabled={busy}
-          onClick={() => setEditing({ name, baseVersion: vault.server.version })}
+          onClick={() => setEditing({ name, sensitive, baseVersion: vault.server.version })}
         >
-          名前を変更
+          Vault を編集
         </Button>
       )}
       {name !== null && (

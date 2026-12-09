@@ -26,6 +26,8 @@ export type Request =
   | { type: "select"; vaultIds: string[] }
   | { type: "cancelSelect" }
   | { type: "unlock"; password: string; secretKey: string | null }
+  /** 常駐エージェント（Windows Hello）でロックを解除する（ADR 0014 の 6）。 */
+  | { type: "unlockAgent" }
   | { type: "lock" }
   | { type: "sync" }
   | { type: "logout" }
@@ -42,6 +44,8 @@ export type VaultView = {
   id: string;
   /** 復号できなければ `null`。 */
   name: string | null;
+  /** 高機密の印（#125）。復号できなければ偽。 */
+  sensitive: boolean;
   itemCount: number;
   /** `needsUnlock`：鍵が替わった（ローテーション）ので解錠し直す。`rollback`：サーバが古い鍵を返した。 */
   state: "ok" | "needsUnlock" | "rollback" | "missing";
@@ -73,6 +77,8 @@ export type MatchView = {
 export type CandidateView = {
   id: string;
   name: string | null;
+  /** 高機密の印（#125）。復号できなければ偽。 */
+  sensitive: boolean;
   selected: boolean;
 };
 
@@ -90,6 +96,15 @@ export type View = {
   syncing: boolean;
   /** 最後に求めたタブの候補。 */
   matches: MatchView[];
+  /**
+   * 常駐エージェントにつなぐ形のアカウントなら、つながっているか（ADR 0014 の 6）。拡張だけで解錠する形なら `null`。
+   */
+  agent: "connected" | "disconnected" | null;
+  /**
+   * 常駐エージェントに鍵を求めているあいだの、受取先（使い捨ての公開鍵）の指紋。承認の画面の「受取先の指紋」と
+   * 見比べてもらう（#135）。求めていなければ `null`。
+   */
+  agentFingerprint: string | null;
 };
 
 export type Response =
@@ -117,6 +132,7 @@ export function parseRequest(value: unknown): Request | null {
   switch (r.type) {
     case "getState":
     case "cancelSelect":
+    case "unlockAgent":
     case "lock":
     case "sync":
     case "logout":

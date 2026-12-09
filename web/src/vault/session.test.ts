@@ -973,6 +973,36 @@ describe("VaultSession", () => {
     expect(other.getSnapshot().vaults.map((v) => v.meta?.name)).toEqual(["本番"]);
   });
 
+  it("高機密の印は作成と編集で付け外しでき、名前の変更では残り、ほかの端末にも届く", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("本番", { sensitive: true });
+    const plain = await session.createVault("開発");
+    const sensitive = () => new Map(session.getSnapshot().vaults.map((v) => [v.id, v.meta?.sensitive === true]));
+    expect(sensitive()).toEqual(new Map([[vaultId, true], [plain, false]]));
+
+    // 名前だけを変えても、印は残る
+    await session.renameVault(vaultId, "本番 DB");
+    expect(sensitive().get(vaultId)).toBe(true);
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    expect(other.getSnapshot().vaults.find((v) => v.id === vaultId)?.meta).toEqual({
+      name: "本番 DB",
+      description: "",
+      sensitive: true,
+    });
+
+    // 鍵のローテーションでメタデータを暗号化し直しても、印は残る
+    await session.rotateVaultKey(vaultId);
+    await other.sync();
+    expect(other.getSnapshot().vaults.find((v) => v.id === vaultId)?.meta?.sensitive).toBe(true);
+
+    // 印を外すと、メタデータに印を書かない（印を足す前の Vault と同じ形）
+    await session.updateVault(vaultId, { sensitive: false });
+    await other.sync();
+    expect(other.getSnapshot().vaults.find((v) => v.id === vaultId)?.meta).toEqual({ name: "本番 DB", description: "" });
+    // 印はサーバへの要求に平文で出ない
+    expect(server.requests.some((r) => JSON.stringify(r.body ?? null).includes("sensitive"))).toBe(false);
+  });
+
   it("名前の変更を始めたあとにほかの端末で Vault が変わっていたら、送らずに ConflictError にする", async () => {
     const { session, secretKey } = await signUp();
     const vaultId = await session.createVault("開発");

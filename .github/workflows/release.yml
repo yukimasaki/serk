@@ -92,7 +92,11 @@ jobs:
       - name: 配るファイルを集める（WebView2 のローダーと第三者ライセンスの一覧を含む）
         run: |
           out=target/x86_64-pc-windows-gnu/release
-          cp "$out"/serk-win-agent.exe "$out"/serk-wsl-bridge.exe "$out"/serk-approver.exe dist-win/
+          mkdir -p dist-win
+          cp "$out"/serk-win-agent.exe "$out"/serk-wsl-bridge.exe "$out"/serk-approver.exe \
+            "$out"/serk-native-host.exe dist-win/
+          # ブラウザ拡張のホストのマニフェスト（ADR 0014 の 6）。MSI が HKLM に登録する
+          cp installer/native-messaging/serk-native-host.json dist-win/
           # 今回のビルドで webview2-com-sys のビルドスクリプトが写したローダー（その OUT_DIR の x64）だけを使う。
           # キャッシュに前の版のフォルダが残っていても見ない。決めた版（SHA-256）であることを確かめる
           mapfile -t out_dirs < <(jq -r 'select(.reason == "build-script-executed"
@@ -117,6 +121,8 @@ jobs:
             dist-win/serk-win-agent.exe
             dist-win/serk-wsl-bridge.exe
             dist-win/serk-approver.exe
+            dist-win/serk-native-host.exe
+            dist-win/serk-native-host.json
             dist-win/WebView2Loader.dll
             dist-win/THIRD-PARTY-NOTICES.txt
           if-no-files-found: error

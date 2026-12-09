@@ -248,6 +248,13 @@ mod tests {
             serk_win_agent::pipe::SERVICE_ACCOUNT
         )));
         assert!(wxs.contains(&format!("Name=\"{}\"", serk_win_agent::pipe::SERVICE_NAME)));
+        // ブラウザ拡張のホストは HKLM にだけ登録する（ADR 0014 の 6）
+        assert!(wxs.contains(&format!(
+            "Key=\"SOFTWARE\\Google\\Chrome\\NativeMessagingHosts\\{}\"",
+            serk_win_agent::native_host::HOST_NAME
+        )));
+        assert!(wxs.contains("Value=\"[#NativeHostJson]\""));
+        assert!(!wxs.contains("Root=\"HKCU\""));
         assert!(wxs.contains("Arguments=\"service run\""));
         assert!(wxs.contains(
             r#"ExeCommand="installer prepare --install-dir &quot;[INSTALLFOLDER]\&quot;""#

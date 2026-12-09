@@ -83,12 +83,12 @@ fn first_vault_is_not_created_with_a_wrong_password() {
     let mut f = Fixture::new(Mode::Keyring);
     let fake = f.use_fake_agent();
     let ctx = f.ctx(Scripted::new(&["wrong password"]));
-    let err = items::vault_create(&ctx, "dev", "").unwrap_err();
+    let err = items::vault_create(&ctx, "dev", "", false).unwrap_err();
     assert!(format!("{err:#}").contains("401"), "{err:#}");
     assert!(f.server_state().vaults.is_empty());
 
     let ctx = f.ctx(Scripted::new(&[PASSWORD]));
-    items::vault_create(&ctx, "dev", "").unwrap();
+    items::vault_create(&ctx, "dev", "", false).unwrap();
     f.reload();
     let state = f.server_state();
     assert_eq!(state.vaults.len(), 1);
@@ -98,6 +98,8 @@ fn first_vault_is_not_created_with_a_wrong_password() {
     // エージェントに鍵を預け、世代・版を控えた。
     let cfg = f.account.agent.clone().unwrap();
     assert!(cfg.stale_vaults(&state).is_empty());
+    // 名前の一覧に高機密の印も入れた（#125）
+    assert!(cfg.sealed_marks);
     assert!(fake.log().iter().any(|l| l.starts_with("store_key")));
 }
 
@@ -462,7 +464,7 @@ fn vault_is_created_only_after_the_agent_approves_the_write() {
     let fake = f.use_fake_agent();
     fake.deny(true);
     let ctx = f.ctx(Scripted::new(&[PASSWORD]));
-    let err = items::vault_create(&ctx, "prod", "").unwrap_err();
+    let err = items::vault_create(&ctx, "prod", "", false).unwrap_err();
     assert!(
         format!("{err:#}").contains("承認されませんでした"),
         "{err:#}"
@@ -472,7 +474,7 @@ fn vault_is_created_only_after_the_agent_approves_the_write() {
     // 承認より先にパスワードを聞いていない。
     fake.deny(false);
     let ctx = f.ctx(Scripted::new(&[PASSWORD]));
-    items::vault_create(&ctx, "prod", "").unwrap();
+    items::vault_create(&ctx, "prod", "", false).unwrap();
     assert_eq!(f.server_state().vaults.len(), 1);
 }
 
@@ -749,6 +751,7 @@ fn shown_revisions_match_history_and_restore() {
         field: None,
         reveal: false,
         include_deleted: false,
+        otp: false,
     };
     items::item_get_to(&mut out, &ctx, Some(&vid), &iid, &opts).unwrap();
     let shown = String::from_utf8(out).unwrap();
@@ -825,6 +828,7 @@ fn rotate_key_reencrypts_items_and_other_devices_follow() {
         field: None,
         reveal: false,
         include_deleted: false,
+        otp: false,
     };
     items::item_get_to(&mut out, &ctx, Some(&vid), &a, &get).unwrap();
     assert!(String::from_utf8(out).unwrap().contains("タイトル:  a"));
@@ -1232,6 +1236,7 @@ fn cached_vault_key_older_than_the_verified_epoch_is_not_used() {
         field: None,
         reveal: true,
         include_deleted: false,
+        otp: false,
     };
     let stale_msg = "古いので使いません";
 
@@ -1409,6 +1414,7 @@ fn decrypting_an_item_alone_does_not_record_the_key_epoch() {
         field: None,
         reveal: true,
         include_deleted: false,
+        otp: false,
     };
     items::item_get_to(&mut Vec::new(), &ctx, Some(&vid), &iid, &opts).unwrap();
     let known = f.home.load_known().unwrap();
@@ -1434,6 +1440,8 @@ fn unlock_syncs_even_with_a_fresh_cache_and_deposits_new_vaults() {
         &serk_core::VaultMetadata {
             name: "prod".into(),
             description: String::new(),
+            sensitive: false,
+            extra: Default::default(),
         },
     )
     .unwrap();
@@ -2122,4 +2130,262 @@ fn migrate_does_not_touch_another_account_logged_in_meanwhile() {
     assert!(f.home.account().unwrap().agent.unwrap().user_mode_keys);
     assert_eq!(count(&fake.mode_log(), "user forget_keys"), 0);
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #127：`item get --otp` は、ワンタイムパスワードのフィールドの今のコードだけを出力する。
+/// セットアップキーは出さない。フィールドが 2 つあれば `--field` で選ぶ。
+#[test]
+fn item_get_otp_prints_only_the_current_code() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let seed = "JBSWY3DPEHPK3PXP";
+    let uri = "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8";
+    let field = |name: &str, value: &str| serk_core::Field {
+        name: name.into(),
+        value: value.into(),
+        field_type: serk_core::FieldType::Totp,
+        protected: false,
+        extra: Default::default(),
+    };
+    let (iid, _) = f.create_item_with_fields(&vid, "site", vec![field("otp", seed)]);
+    let (two, _) =
+        f.create_item_with_fields(&vid, "two", vec![field("otp", seed), field("backup", uri)]);
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let get = |item: &str, field: Option<&str>| {
+        let opts = items::GetOptions {
+            field: field.map(str::to_owned),
+            reveal: false,
+            include_deleted: false,
+            otp: true,
+        };
+        let mut out = Vec::new();
+        let now =
+            |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let before = now(std::time::SystemTime::now());
+        let r = items::item_get_to(&mut out, &ctx, Some(&vid), item, &opts);
+        let after = now(std::time::SystemTime::now());
+        r.map(|()| (String::from_utf8(out).unwrap(), before, after))
+    };
+    // 境目をまたいでも落ちないよう、呼ぶ前と後の時刻のコードのどちらかと一致すればよい。
+    let expect = |value: &str, (out, before, after): (String, u64, u64)| {
+        let totp = serk_core::Totp::parse(value).unwrap();
+        let codes = [before, after].map(|t| format!("{}\n", totp.code_at(t).unwrap().code()));
+        assert!(codes.contains(&out), "{out:?}");
+        assert!(!out.contains(seed));
+    };
+    expect(seed, get(&iid, None).unwrap());
+    expect(uri, get(&two, Some("backup")).unwrap());
+    let err = get(&two, None).unwrap_err();
+    assert!(format!("{err:#}").contains("--field"), "{err:#}");
+
+    // 表示では、コードの出し方を案内する。セットアップキーは伏せたまま。
+    let mut out = Vec::new();
+    let opts = items::GetOptions {
+        field: None,
+        reveal: false,
+        include_deleted: false,
+        otp: false,
+    };
+    items::item_get_to(&mut out, &ctx, Some(&vid), &iid, &opts).unwrap();
+    let shown = String::from_utf8(out).unwrap();
+    assert!(shown.contains("--otp"), "{shown}");
+    assert!(!shown.contains(seed), "{shown}");
+}
+
+/// #125：`vault create --sensitive` と `vault edit` で高機密の印を付け外しし、印はメタデータの暗号文の
+/// 中にだけある（サーバには平文で渡さない）。名前だけを変えても印は残る。
+#[test]
+fn vault_marks_are_set_and_cleared_through_the_metadata() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let dev = f.create_vault("dev");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    items::vault_create(&ctx, "prod", "", true).unwrap();
+    let state = f.server_state();
+    let meta = |state: &crate::state::Cache, id: &str| {
+        let v = &state.vaults[id];
+        let key = crate::keys::unwrap_vault_key_unchecked(&f.master, v).unwrap();
+        crate::keys::decrypt_vault_meta(&key, v).unwrap()
+    };
+    let prod = state.vaults.keys().find(|id| **id != dev).unwrap().clone();
+    assert!(meta(&state, &prod).sensitive);
+    assert!(!meta(&state, &dev).sensitive);
+    assert!(!state.vaults[&prod].encrypted_metadata.contains("sensitive"));
+    let (_, store) = items::open_store(&ctx).unwrap();
+    assert_eq!(
+        store.keys().vault_sensitive(&state.vaults[&prod]).unwrap(),
+        Some(true)
+    );
+    drop(store);
+
+    // 名前だけを変えても印は残り、印を外すと偽になる
+    items::vault_edit(&ctx, "prod", Some("production"), None).unwrap();
+    let state = f.server_state();
+    assert_eq!(meta(&state, &prod).name, "production");
+    assert!(meta(&state, &prod).sensitive);
+    items::vault_edit(&ctx, "production", None, Some(false)).unwrap();
+    assert!(!meta(&f.server_state(), &prod).sensitive);
+    items::vault_edit(&ctx, "dev", None, Some(true)).unwrap();
+    assert!(meta(&f.server_state(), &dev).sensitive);
+    // 変える内容が無い・ほかの Vault と同じ名前は断る
+    assert!(items::vault_edit(&ctx, "dev", None, None).is_err());
+    assert!(items::vault_edit(&ctx, "dev", Some("production"), None).is_err());
+}
+
+/// #125：エージェントの方式では、印を Vault の名前の一覧と同じ封印から読む。印のキーの無い一覧
+/// （印を足す前の CLI が封印したもの）と、控えたあとに変わった Vault では、印は分からない。
+#[test]
+fn agent_keys_read_marks_from_the_sealed_names() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let prod = f.create_vault("prod");
+    let dev = f.create_vault("dev");
+    let fake = f.use_fake_agent();
+    let mut account = f.home.account().unwrap();
+    account.agent.as_mut().unwrap().sealed_vault_names = Some("sealed".into());
+    f.home.save_account(&account).unwrap();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let state = f.server_state();
+    let read = |names: serde_json::Value| {
+        fake.set_plaintext(
+            crate::keys::SEALED_VAULT_NAMES,
+            &serde_json::to_vec(&names).unwrap(),
+        );
+        let mut keys = session::open_keys(&ctx, &f.home.account().unwrap()).unwrap();
+        (
+            keys.vault_sensitive(&state.vaults[&prod]).unwrap(),
+            keys.vault_sensitive(&state.vaults[&dev]).unwrap(),
+        )
+    };
+    let mut names = std::collections::BTreeMap::from([
+        (prod.clone(), "prod".to_owned()),
+        (dev.clone(), "dev".to_owned()),
+    ]);
+    assert_eq!(read(serde_json::json!(names)), (None, None));
+    crate::keys::add_marks_to_names(
+        &mut names,
+        &std::collections::BTreeSet::from([prod.clone()]),
+    );
+    assert_eq!(read(serde_json::json!(names)), (Some(true), Some(false)));
+    crate::keys::add_marks_to_names(&mut names, &std::collections::BTreeSet::new());
+    assert_eq!(read(serde_json::json!(names)), (Some(false), Some(false)));
+}
+
+/// #125：`serk agent set-policy --from-marks` は、元のファイルのこのアカウントの Vault の毎回の承認だけを
+/// 印から作って送り、適用した版を控える。`--dry-run` では送らない。控えとサービスの版と印を照らして、
+/// ずれを知らせる。
+#[test]
+fn set_policy_from_marks_sends_the_marked_policy_and_records_it() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let prod = f.create_vault("prod");
+    let dev = f.create_vault("dev");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    items::vault_edit(&ctx, "prod", None, Some(true)).unwrap();
+    let fake = f.use_fake_agent();
+    // 鍵束の方式のまま読む（印は Vault Key で復号して読む）
+    let mut account = f.home.account().unwrap();
+    account.mode = Mode::Keyring;
+    f.home.save_account(&account).unwrap();
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    let path = f.dir.path().join("policy.json");
+    let base = serde_json::json!({
+        "max_grant_secs": 60,
+        "vaults": {
+            dev.clone(): { "require_prompt_every_time": true, "display_name": "開発" },
+            "other": { "require_prompt_every_time": true }
+        }
+    });
+    std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
+    let sent = || {
+        fake.log()
+            .iter()
+            .filter(|l| l.starts_with("set_policy"))
+            .count()
+    };
+
+    session::agent_set_policy_from_marks(&ctx, &path, None, true, false).unwrap();
+    assert_eq!(sent(), 0);
+    assert!(f.home.account().unwrap().policy_marks.is_none());
+
+    // 印の無い dev の毎回の承認を外す変更があるので、--allow-downgrade が無ければ送らない
+    let e = session::agent_set_policy_from_marks(&ctx, &path, None, false, false).unwrap_err();
+    assert!(format!("{e:#}").contains("--allow-downgrade"), "{e:#}");
+    assert_eq!(sent(), 0);
+    session::agent_set_policy_from_marks(&ctx, &path, None, false, true).unwrap();
+    assert_eq!(sent(), 1);
+    let req: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fake.dir.join("set-policy-req")).unwrap())
+            .unwrap();
+    let body: serde_json::Value = serde_json::from_str(req["policy"].as_str().unwrap()).unwrap();
+    assert_eq!(body["max_grant_secs"], 60);
+    assert_eq!(body["vaults"][&prod]["require_prompt_every_time"], true);
+    assert_eq!(body["vaults"][&dev]["require_prompt_every_time"], false);
+    assert_eq!(body["vaults"][&dev]["display_name"], "開発");
+    assert_eq!(body["vaults"]["other"]["require_prompt_every_time"], true);
+    // 元のファイルは書き換えない
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        base
+    );
+    let record = f.home.account().unwrap().policy_marks.unwrap();
+    assert_eq!(record.version, 2);
+    assert_eq!(
+        record.prompt,
+        std::collections::BTreeSet::from([prod.clone()])
+    );
+
+    // 控えとそろっていれば、ずれは無い。印を変える・ポリシーが変わると知らせる
+    let (_, vaults) = session::account_marks_for_tests(&ctx).unwrap();
+    assert!(session::policy_drift_lines_for_tests(Some(&record), 2, &vaults).is_empty());
+    let changed = session::policy_drift_lines_for_tests(Some(&record), 3, &vaults);
+    assert!(changed[0].contains("ポリシーが変わりました"), "{changed:?}");
+    items::vault_edit(&ctx, "dev", None, Some(true)).unwrap();
+    let (_, vaults) = session::account_marks_for_tests(&ctx).unwrap();
+    let weak = session::policy_drift_lines_for_tests(Some(&record), 2, &vaults);
+    assert_eq!(weak.len(), 1, "{weak:?}");
+    assert!(
+        weak[0].contains("毎回の承認になっていない") && weak[0].contains("dev"),
+        "{weak:?}"
+    );
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #125（レビュー 2 回目 P2）：印を足す前の CLI が封印した名前の一覧（`sealed_marks` が偽）なら、Vault が
+/// 変わっていなくても `serk unlock` で預け直し、印を封印に入れる。入れたあとは聞かない。
+#[test]
+fn unlock_reseals_names_without_marks_once() {
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    let _fake = f.use_fake_agent();
+    let mut account = f.home.account().unwrap();
+    account.agent.as_mut().unwrap().sealed_marks = false;
+    f.home.save_account(&account).unwrap();
+
+    let p = Scripted::new(&[PASSWORD]);
+    session::unlock(&f.ctx(p.clone()), 300, false).unwrap();
+    assert_eq!(
+        p.asked.borrow().len(),
+        1,
+        "印を控えるためにパスワードを聞く"
+    );
+    assert!(f.home.account().unwrap().agent.unwrap().sealed_marks);
+
+    let p = Scripted::new(&[]);
+    session::unlock(&f.ctx(p.clone()), 300, false).unwrap();
+    assert!(p.asked.borrow().is_empty());
 }

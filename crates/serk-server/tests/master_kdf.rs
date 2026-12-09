@@ -217,6 +217,8 @@ async fn create_vault(
         &VaultMetadata {
             name: vault_id.to_owned(),
             description: String::new(),
+            sensitive: false,
+            extra: Default::default(),
         },
     )
     .unwrap();
@@ -548,6 +550,8 @@ async fn switch_from_v1_to_v2_and_follow_on_another_device() {
         &VaultMetadata {
             name: "x".into(),
             description: String::new(),
+            sensitive: false,
+            extra: Default::default(),
         },
     )
     .unwrap();
@@ -1280,6 +1284,39 @@ async fn wal_pending_mark_is_cleared_only_for_the_value_read() {
     assert_eq!(db::wal_pending(&pool).await.unwrap(), None);
 }
 
+/// 切り詰められなかったとき、すでにある印は書き直さない。書き直すと、遅れて走った切り詰めの失敗が、
+/// そのあいだに別の起動が切り詰めて消した印を書き戻す（CI でたまに落ちた原因）。
+#[tokio::test]
+async fn failed_truncation_keeps_the_existing_mark_unchanged() {
+    let dir = std::env::temp_dir().join(format!(
+        "serk-wal-keep-{}-{}",
+        std::process::id(),
+        db::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pool = db::connect(&format!("sqlite://{}?mode=rwc", dir.join("k.db").display()))
+        .await
+        .unwrap();
+    let mut tx = db::begin_write(&pool).await.unwrap();
+    db::mark_wal_pending(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let before = db::wal_pending(&pool).await.unwrap().unwrap();
+
+    // 読み取りを開いたままにして、切り詰めを失敗させる。
+    let mut reader = pool.begin().await.unwrap();
+    let _: i64 = sqlx::query_scalar("SELECT count(*) FROM server_settings")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    db::checkpoint_if_pending(&pool, "テスト", db::CheckpointMode::Running, false)
+        .await
+        .unwrap();
+    assert_eq!(db::wal_pending(&pool).await.unwrap().unwrap(), before);
+    reader.rollback().await.unwrap();
+    pool.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// 預けたラップと本文のラップをあわせて、全 Vault を 1 つのトランザクションで切り替える。
 #[tokio::test]
 async fn switch_with_staged_vaults() {
@@ -1749,7 +1786,7 @@ async fn switch_and_vault_key_rotation_do_not_overlap() {
             "encrypted_metadata": encrypt_vault_metadata(
                 &new_key,
                 "a",
-                &VaultMetadata { name: "a".into(), description: String::new() },
+                &VaultMetadata { name: "a".into(), description: String::new(), sensitive: false, extra: Default::default() },
             )
             .unwrap()
             .to_string(),

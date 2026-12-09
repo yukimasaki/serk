@@ -157,6 +157,97 @@ pub const REVISION_VECTOR: EnvelopeVector = EnvelopeVector {
     envelope: "v1:xchacha20poly1305:YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3:omVgX5APKYyE6YrEO343l2lGfa3gUi7a3BFAy254HkyrqNxI",
 };
 
+/// Vault メタデータ（`record_kind = vault-meta`、版番号の無い AAD）の golden vector（#125）。
+///
+/// 平文は `serk-core` が書き出す正規の形（[`crate::VaultMetadata`] を JSON にしたもの）。
+pub struct VaultMetadataVector {
+    pub key_hex: &'static str,
+    pub nonce_hex: &'static str,
+    pub vault_id: &'static str,
+    pub plaintext: &'static str,
+    pub name: &'static str,
+    pub sensitive: bool,
+    pub envelope: &'static str,
+}
+
+impl VaultMetadataVector {
+    pub fn aad(&self) -> Aad {
+        Aad::new(self.vault_id, "", RecordKind::VaultMetadata)
+    }
+
+    pub fn nonce(&self) -> [u8; NONCE_LEN] {
+        let mut out = [0u8; NONCE_LEN];
+        out.copy_from_slice(&decode_hex(self.nonce_hex));
+        out
+    }
+}
+
+/// 印の無い Vault（印を足す前と同じ平文。偽として読む）と、高機密の印を付けた Vault。
+pub const VAULT_METADATA_VECTORS: &[VaultMetadataVector] = &[
+    VaultMetadataVector {
+        key_hex: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        nonce_hex: "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7",
+        vault_id: "vault-0001",
+        plaintext: r#"{"name":"dev","description":""}"#,
+        name: "dev",
+        sensitive: false,
+        envelope: "v1:xchacha20poly1305:sLGys7S1tre4ubq7vL2-v8DBwsPExcbH:QdfRE5sTec3ucbswuANDMiKAul7GAgZ-VojVfa947gJ1nK7gIbUecVEwYoLKZEQ",
+    },
+    VaultMetadataVector {
+        key_hex: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        nonce_hex: "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7",
+        vault_id: "vault-0002",
+        plaintext: r#"{"name":"本番","description":"","sensitive":true}"#,
+        name: "本番",
+        sensitive: true,
+        envelope: "v1:xchacha20poly1305:0NHS09TV1tfY2drb3N3e3-Dh4uPk5ebn:rjkNWGUbfq6Pu7jCo_klVU8qpi9w2Y-olTcYFima6f4bpoyr_TNVgOi0Q7tRdtpXES-A-QjmlnyAez-4RZpLkamLsQ",
+    },
+    // このクライアントが知らない欄（新しい版のクライアントが足した欄）を持つメタデータ（#143）。
+    // 暗号化し直しても、知らない欄は表記のまま残る。
+    VaultMetadataVector {
+        key_hex: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        nonce_hex: "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7",
+        vault_id: "vault-0003",
+        plaintext: r#"{"name":"ops","description":"","future_level":{"tier":2,"tags":["a","\u00e9"]},"future_flag":false}"#,
+        name: "ops",
+        sensitive: false,
+        envelope: "v1:xchacha20poly1305:4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3:m5BWgaCjcJ6vgOYaksFQE-fMIB-LE-mD0nPMpGQU8My4BEXuTt9wUjbl8EIxoKQqaT89gEMQxiISw98P8-4500f4tQ4Glljwb1Z219Emj-UClKDKUdvJz4hBtTTd2EBAW7zWr2YDgn8LiqRFFD52Q2K1tw",
+    },
+];
+
+/// 読んで書き直しても同じバイト列になる平文（#143）。知らない欄の無いもの（今の形）と、
+/// Vault のメタデータ・アイテム・セクション・フィールドの各階層に知らない欄があるもの。
+pub struct RoundTripVector {
+    /// `vault-meta` か `item`。
+    pub kind: &'static str,
+    pub plaintext: &'static str,
+    /// 知らない欄の数（一番上の階層）。
+    pub unknown: usize,
+}
+
+pub const ROUND_TRIP_VECTORS: &[RoundTripVector] = &[
+    RoundTripVector {
+        kind: "vault-meta",
+        plaintext: r#"{"name":"dev","description":"開発用"}"#,
+        unknown: 0,
+    },
+    RoundTripVector {
+        kind: "vault-meta",
+        plaintext: r#"{"name":"prod","description":"","sensitive":true,"retention_days":30}"#,
+        unknown: 1,
+    },
+    RoundTripVector {
+        kind: "item",
+        plaintext: r#"{"schema_version":1,"kind":"login","title":"t","tags":["a"],"notes":"","sections":[{"name":"","fields":[{"name":"password","value":"p","type":"hidden","protected":false}]}]}"#,
+        unknown: 0,
+    },
+    RoundTripVector {
+        kind: "item",
+        plaintext: r##"{"schema_version":1,"kind":"login","title":"t","tags":[],"notes":"n","sections":[{"name":"s","fields":[{"name":"password","value":"p","type":"hidden","protected":true,"expires_at":"2027-01-01"}],"collapsed":true}],"favorite":true,"icon":{"color":"#E89C00"}}"##,
+        unknown: 2,
+    },
+];
+
 /// Secret Key の表記の golden vector（ADR 0003）。
 pub struct SecretKeyTextVector {
     pub secret_key_hex: &'static str,
@@ -921,6 +1012,288 @@ pub const REGISTRABLE_DOMAIN_VECTORS: &[RegistrableVector] = &[
     },
 ];
 
+/// ワンタイムパスワード（TOTP）の golden vector。
+pub struct TotpVector {
+    /// フィールドの値（`otpauth://` の URI か、Base32 のセットアップキー）。
+    pub input: &'static str,
+    pub unix_secs: u64,
+    pub code: &'static str,
+    /// 次のコードに替わるまでの秒数。
+    pub remaining: u64,
+}
+
+/// RFC 6238 の付録 B のテストベクタ（セットアップキーは ASCII の `1234567890…` を Base32 にしたもの、8 桁・30 秒）、
+/// 同じ SHA-1 のセットアップキーを Base32 だけで渡した既定（6 桁）の値、7 桁の値、ラベルの無い URI。期待値は、Rust の実装とは別に、
+/// Python の `hmac` で計算して付録の値と一致することを確かめた。
+pub const TOTP_VECTORS: &[TotpVector] = &[
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 59,
+        code: "94287082",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 59,
+        code: "46119246",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 59,
+        code: "90693936",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 59,
+        code: "287082",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 1111111109,
+        code: "07081804",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 1111111109,
+        code: "68084774",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 1111111109,
+        code: "25091201",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 1111111109,
+        code: "081804",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 1111111111,
+        code: "14050471",
+        remaining: 29,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 1111111111,
+        code: "67062674",
+        remaining: 29,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 1111111111,
+        code: "99943326",
+        remaining: 29,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 1111111111,
+        code: "050471",
+        remaining: 29,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 1234567890,
+        code: "89005924",
+        remaining: 30,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 1234567890,
+        code: "91819424",
+        remaining: 30,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 1234567890,
+        code: "93441116",
+        remaining: 30,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 1234567890,
+        code: "005924",
+        remaining: 30,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 2000000000,
+        code: "69279037",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 2000000000,
+        code: "90698825",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 2000000000,
+        code: "38618901",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 2000000000,
+        code: "279037",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 20000000000,
+        code: "65353130",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 20000000000,
+        code: "77737706",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 20000000000,
+        code: "47863826",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 20000000000,
+        code: "353130",
+        remaining: 10,
+    },
+    // 7 桁（RFC の 8 桁の値の下 7 桁）。
+    TotpVector {
+        input: "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=7",
+        unix_secs: 59,
+        code: "4287082",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=7",
+        unix_secs: 1111111109,
+        code: "7081804",
+        remaining: 1,
+    },
+    // ラベルの無い URI（`totp` のすぐ後ろが `?` か `/?`）。
+    TotpVector {
+        input: "otpauth://totp?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 59,
+        code: "287082",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 1111111109,
+        code: "081804",
+        remaining: 1,
+    },
+];
+
+/// 読まない値と、断る理由（[`crate::Error::MalformedTotp`] の中身）。
+pub const TOTP_REJECTED: &[(&str, &str)] = &[
+    ("", "セットアップキーが Base32 で 16 文字より短いです"),
+    ("   ", "セットアップキーが Base32 で 16 文字より短いです"),
+    // セットアップキーではない値（パスワードなど）。
+    ("hunter2-password!", "Base32 ではない文字があります"),
+    ("JBSWY3DPEHPK3PX0", "Base32 ではない文字があります"),
+    // 8 文字（5 バイト）。
+    (
+        "JBSWY3DP",
+        "セットアップキーが Base32 で 16 文字より短いです",
+    ),
+    // 17 文字（Base32 としてありえない長さ）。
+    ("JBSWY3DPEHPK3PXPA", "Base32 として長さが正しくありません"),
+    ("JBSWY3DP=EHPK3PXP", "Base32 の「=」は末尾にだけ置けます"),
+    (
+        "otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP&counter=1",
+        "TOTP（otpauth://totp/）ではない URI です",
+    ),
+    (
+        "otpauth:totp/x?secret=JBSWY3DPEHPK3PXP",
+        "URI の形式が正しくありません",
+    ),
+    ("otpauth://totp", "URI の形式が正しくありません"),
+    ("otpauth://totpx", "URI の形式が正しくありません"),
+    ("otpauth://totp/x", "URI に secret がありません"),
+    (
+        "otpauth://totp/x?issuer=Example",
+        "URI に secret がありません",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DP%ZZEHPK3PXP",
+        "URI の形式が正しくありません",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&secret=GEZDGNBVGY3TQOJQ",
+        "URI に secret が複数あります",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&algorithm=MD5",
+        "対応していないアルゴリズムです",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=5",
+        "桁数（digits）は 6〜8 です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=10",
+        "桁数（digits）は 6〜8 です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=0",
+        "間隔（period）は 1〜3600 秒です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=+8",
+        "桁数（digits）は 6〜8 です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&encoder=steam",
+        "対応していないコードの形式（encoder）です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=abc",
+        "間隔（period）は 1〜3600 秒です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=6&digits=8",
+        "URI に同じパラメータが複数あります",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PX1",
+        "Base32 ではない文字があります",
+    ),
+];
+
+/// 常駐エージェントから拡張へ Vault Key を渡すときの包み方（[`crate::transfer`]。ADR 0014 の 6）。
+/// ネイティブ（常駐エージェント）と WASM（拡張）で同じ値になることを確かめる。
+pub mod key_transfer {
+    /// 受取先（拡張）の使い捨ての秘密鍵。
+    pub const RECIPIENT_SECRET: [u8; 32] = [0x11; 32];
+    pub const RECIPIENT_PUBLIC_HEX: &str =
+        "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13";
+    /// 包む側（常駐エージェント）の使い捨ての秘密鍵。
+    pub const SENDER_SECRET: [u8; 32] = [0x22; 32];
+    pub const NONCE: [u8; 24] = [0x33; 24];
+    pub const VAULT_KEY: [u8; 32] = [0x44; 32];
+    pub const VAULT_ID: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
+    pub const GENERATION: u64 = 2;
+    pub const KEY_EPOCH: u64 = 3;
+    pub const REQUEST_NONCE: &str = "00112233445566778899aabbccddeeff";
+    /// 受取先の公開鍵の指紋（`transfer::recipient_fingerprint`）。
+    pub const RECIPIENT_FINGERPRINT: &str = "d19b f3f0 8278 2c87";
+    pub const WRAPPED: &str = "v1:x25519-xchacha20poly1305:D6poTtKIZ7l_Smot7l34zpdOdrcBjj8iocTPJnhXDyA:MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz:7Uu6eh2jIliiXgmfnOKctTrusasPRsiZvfAmdMQpei3iHHdgKY4Nj6dC2JodGtZs";
+}
+
 /// 16 進文字列をバイト列にする（golden vector の定数専用。不正な入力は空のバイトとして扱う）。
 pub fn decode_hex(s: &str) -> Vec<u8> {
     s.as_bytes()
@@ -1048,6 +1421,44 @@ mod tests {
             Aad::new(v.vault_id, "", RecordKind::VaultKeyWrap),
         ] {
             assert!(decrypt(&key, &parsed, &aad).is_err(), "{aad:?}");
+        }
+    }
+
+    #[test]
+    fn vault_metadata_golden_vectors() {
+        for v in VAULT_METADATA_VECTORS {
+            let key = SymmetricKey::from_slice(&decode_hex(v.key_hex)).unwrap();
+            let env =
+                encrypt_with_nonce(&key, &v.nonce(), v.plaintext.as_bytes(), &v.aad()).unwrap();
+            assert_eq!(env.to_string(), v.envelope, "{}", v.vault_id);
+
+            let parsed: Envelope = v.envelope.parse().unwrap();
+            let meta = crate::decrypt_vault_metadata(&key, v.vault_id, &parsed).unwrap();
+            assert_eq!(meta.name, v.name);
+            assert_eq!(meta.sensitive, v.sensitive);
+            // 書き出す平文は vector の平文と同じ（印の無い Vault は、印を足す前と同じバイト列）。
+            assert_eq!(serde_json::to_string(&meta).unwrap(), v.plaintext);
+            // 別の Vault のメタデータとしては読めない。
+            assert!(crate::decrypt_vault_metadata(&key, "vault-other", &parsed).is_err());
+        }
+    }
+
+    #[test]
+    fn round_trip_vectors_keep_unknown_fields() {
+        for v in ROUND_TRIP_VECTORS {
+            let out = match v.kind {
+                "vault-meta" => {
+                    let m: crate::VaultMetadata = serde_json::from_str(v.plaintext).unwrap();
+                    assert_eq!(m.extra.len(), v.unknown, "{}", v.plaintext);
+                    crate::json::to_vec_zeroizing(&m).unwrap()
+                }
+                _ => {
+                    let p: crate::ItemPayload = serde_json::from_str(v.plaintext).unwrap();
+                    assert_eq!(p.extra.len(), v.unknown, "{}", v.plaintext);
+                    crate::json::to_vec_zeroizing(&p).unwrap()
+                }
+            };
+            assert_eq!(std::str::from_utf8(&out).unwrap(), v.plaintext);
         }
     }
 
