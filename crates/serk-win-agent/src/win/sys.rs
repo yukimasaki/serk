@@ -14,6 +14,18 @@ use windows::Win32::Security::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
+/// COM のマルチスレッド アパートメント（MTA）を、プロセスが終わるまで保つ（`CoIncrementMTAUsage`）。
+///
+/// WinRT のファクトリー（`KeyCredentialManager` など）は、windows-rs がプロセス全体でキャッシュする。
+/// ファクトリーを取ったスレッドが、ほかの部品（Text Services Framework など）が一時的に作った MTA に
+/// 暗黙に入っていると、その部品が MTA を手放したときに MTA が解体され、実装の DLL が外れて、
+/// キャッシュしたファクトリーを呼ぶとアクセス違反になる（承認ヘルパーの `--self-check` で起きた）。
+/// 実行ファイルの入口で 1 回呼び、MTA を自分でも押さえておく。
+pub fn keep_mta() {
+    // 失敗しても止まらない（そのときは、windows-rs が最初のファクトリーで同じことを試みる）
+    let _ = windows::core::init_mta();
+}
+
 /// HRESULT を `0x80098044` の形にする。
 pub fn hresult_hex(e: &windows::core::Error) -> String {
     format!("0x{:08X}", e.code().0 as u32)
