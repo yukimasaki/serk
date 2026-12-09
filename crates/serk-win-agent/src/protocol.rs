@@ -17,6 +17,9 @@
 //!   付けて送り直す。v1 の要求に `approval` があれば `bad_request`
 //! - 承認の鍵を登録していない利用者には、`ping` 以外のすべてに `not_enrolled` を返す
 //! - サービスモードで使えないコマンド（`approve_policy`）には `unsupported` を返す
+//! - ポリシーは `set_policy` で変える（サービスモードだけ。user モードは `unsupported`）。本文
+//!   （`policy`、`policy.json` の中身の文字列）を送ると、本文の SHA-256 と新しい版番号を対象にした承認の
+//!   要求が返る。署名を付けて同じ要求を送り直すと、今の版より大きい版番号のときだけ適用する
 //!
 //! ```text
 //! → {"v":1,"id":1,"cmd":"ping"}
@@ -291,7 +294,20 @@ pub enum Command {
     },
     /// メモリ上の鍵をゼロ化してエージェントを終了する。
     Shutdown,
+    /// ポリシーを変える（サービスモードだけ。ADR 0011 の 4）。1 回目は承認の要求を返し、署名つきの
+    /// 送り直しで、署名した本文と同じ本文・今の版より大きい版番号のときだけ適用する。
+    ///
+    /// `version` は適用する版番号。省略すると今の版 + 1。
+    SetPolicy {
+        policy: String,
+        version: Option<u64>,
+    },
 }
+
+/// `set_policy` の本文の上限（バイト）。
+pub const MAX_POLICY_LEN: usize = 64 * 1024;
+/// `set_policy` の版番号の上限（JSON の数として、どの実装でも正確に読める範囲）。
+pub const MAX_POLICY_VERSION: u64 = (1 << 53) - 1;
 
 /// `approve_policy` に添える、これから預ける Vault（CLI の申告）。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -430,6 +446,10 @@ struct RawRequest<'a> {
     approval: Option<RawApproval>,
     #[serde(default)]
     upcoming_vaults: Option<Vec<DeclaredVault>>,
+    #[serde(default)]
+    policy: Option<String>,
+    #[serde(default)]
+    policy_version: Option<u64>,
 }
 
 /// `v` と `id` を、型を問わずに受ける（符号なし整数だけを使う）。文字列なら中身を持たない。
@@ -942,6 +962,10 @@ impl Command {
                 upcoming: r.upcoming_vaults.unwrap_or_default(),
             },
             "shutdown" => Command::Shutdown,
+            "set_policy" => Command::SetPolicy {
+                policy: required(r.policy, "policy")?,
+                version: r.policy_version,
+            },
             "authorize" => Command::Authorize {
                 vault_id: required(r.vault_id, "vault_id")?,
                 item_id: r.item_id,
@@ -991,6 +1015,15 @@ impl Command {
             | Command::Unlock
             | Command::Lock
             | Command::Shutdown => Ok(()),
+            Command::SetPolicy { policy, version } => {
+                if policy.is_empty() || policy.len() > MAX_POLICY_LEN {
+                    return Err(format!("policy must be 1-{MAX_POLICY_LEN} bytes"));
+                }
+                if version.is_some_and(|v| v == 0 || v > MAX_POLICY_VERSION) {
+                    return Err(format!("policy_version must be 1-{MAX_POLICY_VERSION}"));
+                }
+                Ok(())
+            }
             Command::ApprovePolicy { names, upcoming } => {
                 if let Some(SealedNames { key_id, envelope }) = names {
                     check_id("key_id", key_id)?;
@@ -1290,6 +1323,49 @@ mod tests {
         ] {
             let line = format!(r#"{{"v":1,"cmd":"{cmd}"}}"#);
             assert_eq!(parse_request(line.as_bytes()).unwrap().command, want);
+        }
+    }
+
+    #[test]
+    fn parses_set_policy_and_checks_body_and_version() {
+        let r = parse_request_version(
+            br#"{"v":2,"cmd":"set_policy","policy":"{\"vaults\":{}}","policy_version":4}"#,
+            SERVICE_PROTOCOL_VERSION,
+        )
+        .unwrap();
+        assert_eq!(
+            r.command,
+            Command::SetPolicy {
+                policy: r#"{"vaults":{}}"#.into(),
+                version: Some(4),
+            }
+        );
+        let r = parse_request(br#"{"v":1,"cmd":"set_policy","policy":"{}"}"#).unwrap();
+        assert_eq!(
+            r.command,
+            Command::SetPolicy {
+                policy: "{}".into(),
+                version: None,
+            }
+        );
+        let big = format!(
+            r#"{{"v":1,"cmd":"set_policy","policy":"{}"}}"#,
+            "a".repeat(MAX_POLICY_LEN + 1)
+        );
+        for line in [
+            &br#"{"v":1,"cmd":"set_policy"}"#[..],
+            br#"{"v":1,"cmd":"set_policy","policy":""}"#,
+            br#"{"v":1,"cmd":"set_policy","policy":"{}","policy_version":0}"#,
+            br#"{"v":1,"cmd":"set_policy","policy":"{}","policy_version":9007199254740992}"#,
+            br#"{"v":1,"cmd":"set_policy","policy":"{}","policy_version":-1}"#,
+            big.as_bytes(),
+        ] {
+            assert_eq!(
+                parse_request(line).unwrap_err().error_code(),
+                Some(ErrorCode::BadRequest),
+                "{}",
+                String::from_utf8_lossy(&line[..line.len().min(80)])
+            );
         }
     }
 
