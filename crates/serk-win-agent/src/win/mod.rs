@@ -11,6 +11,7 @@ mod dpapi;
 pub mod enroll;
 mod hello;
 pub mod installer;
+pub mod native_host;
 pub mod pipe;
 mod platform;
 pub mod scm;

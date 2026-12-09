@@ -67,15 +67,23 @@ pub const INSTALL_DIR: &str = "serk";
 /// サービスとして登録する実行ファイル。
 pub const AGENT_EXE: &str = "serk-win-agent.exe";
 /// `%ProgramFiles%\serk\` に置く実行ファイル（承認ヘルパーは #41）。開発用の `service install` は、これを必ず写す。
-pub const INSTALL_EXES: &[&str] = &[AGENT_EXE, "serk-wsl-bridge.exe", "serk-approver.exe"];
+pub const INSTALL_EXES: &[&str] = &[
+    AGENT_EXE,
+    "serk-wsl-bridge.exe",
+    "serk-approver.exe",
+    crate::native_host::HOST_EXE,
+];
 /// 第三者ライセンスの一覧（`installer/THIRD-PARTY-NOTICES.txt`）。MSI が実行ファイルと一緒に置く。
 pub const THIRD_PARTY_NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
 /// MSI が `%ProgramFiles%\serk\` に置くもの：実行ファイル、WebView2 のローダー（承認の画面。#67）、
-/// 第三者ライセンスの一覧。`installer prepare`・`verify` は、ここに無いものを断る。
+/// 第三者ライセンスの一覧、ブラウザ拡張のホストのマニフェスト（ADR 0014 の 6）。`installer prepare`・`verify` は、
+/// ここに無いものを断る。
 pub const INSTALL_FILES: &[&str] = &[
     AGENT_EXE,
     "serk-wsl-bridge.exe",
     "serk-approver.exe",
+    crate::native_host::HOST_EXE,
+    crate::native_host::HOST_MANIFEST,
     crate::webview::LOADER_DLL,
     THIRD_PARTY_NOTICES,
 ];
