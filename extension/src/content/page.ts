@@ -36,6 +36,8 @@ const formEnctype = getter<string>(HTMLFormElement.prototype, "enctype");
 const formElements = getter<HTMLFormControlsCollection>(HTMLFormElement.prototype, "elements");
 const nodeIsConnected = getter<boolean>(Node.prototype, "isConnected");
 const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+const textAreaValueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+const removeChild = Node.prototype.removeChild;
 const querySelectorAll = Document.prototype.querySelectorAll;
 const hasAttribute = Element.prototype.hasAttribute;
 const getAttribute = Element.prototype.getAttribute;
@@ -64,9 +66,14 @@ function inputs(doc: Document): HTMLInputElement[] {
   return Array.from(querySelectorAll.call(doc, "input") as NodeListOf<HTMLInputElement>);
 }
 
+/** `autocomplete` が新しいパスワードか（`section-x new-password` のような書き方も含め、最後の語で見る）。 */
+function isNewPassword(input: HTMLInputElement): boolean {
+  return inputAutocomplete(input).trim().split(/\s+/).at(-1)?.toLowerCase() === "new-password";
+}
+
 /** 見えている最初のパスワードの入力欄（新しいパスワードの入力欄は除く。登録・変更の画面に今の値を入れないため）。 */
 export function findPasswordField(doc: Document): HTMLInputElement | null {
-  return inputs(doc).find((i) => inputType(i) === "password" && inputAutocomplete(i) !== "new-password" && isUsable(i)) ?? null;
+  return inputs(doc).find((i) => inputType(i) === "password" && !isNewPassword(i) && isUsable(i)) ?? null;
 }
 
 const USERNAME_TYPES = new Set(["text", "email", "tel"]);
@@ -145,24 +152,39 @@ function pinnedSubmit(doc: Document, destination: string, entries: [string, stri
   const host = createElement.call(doc, "div") as HTMLDivElement;
   setAttribute.call(host, "hidden", "");
   const root = attachShadow.call(host, { mode: "closed" });
+  // ページの CSS が `[hidden]` を表示に変えても、写しは見せない。
+  const style = createElement.call(doc, "style") as HTMLStyleElement;
+  style.textContent = ":host { display: none !important; }";
+  appendChild.call(root, style);
   const form = createElement.call(doc, "form") as HTMLFormElement;
   setAttribute.call(form, "action", destination);
   setAttribute.call(form, "method", "post");
   setAttribute.call(form, "enctype", enctype);
   setAttribute.call(form, "target", "_self");
   if (acceptCharset !== null) setAttribute.call(form, "accept-charset", acceptCharset);
+  // 値は textarea に入れる（hidden の入力欄の値は `value` 属性に書かれ、DOM に残るため。textarea の値は属性に出ず、
+  // 改行もそのまま送られる）。
+  const fields: HTMLTextAreaElement[] = [];
   for (const [name, value] of entries) {
-    const input = createElement.call(doc, "input") as HTMLInputElement;
-    setAttribute.call(input, "type", "hidden");
-    setAttribute.call(input, "name", name);
-    valueSetter.call(input, value);
-    appendChild.call(form, input);
+    const field = createElement.call(doc, "textarea") as HTMLTextAreaElement;
+    setAttribute.call(field, "name", name);
+    textAreaValueSetter.call(field, value);
+    appendChild.call(form, field);
+    fields.push(field);
   }
   appendChild.call(root, form);
   const parent = documentElement(doc);
   if (!parent) throw new Error("no document element");
   appendChild.call(parent, host);
-  submitForm.call(form);
+  try {
+    submitForm.call(form);
+  } finally {
+    // 送る中身は `submit()` の中で作られている。次のタスクで値を消して写しを外す（送れなかったときに残さない）。
+    setTimeout(() => {
+      for (const f of fields) textAreaValueSetter.call(f, "");
+      if (host.parentNode) removeChild.call(host.parentNode, host);
+    }, 0);
+  }
 }
 
 /** 入力欄を探した結果と、使い捨ての値から入力欄を引く表。 */
@@ -204,7 +226,8 @@ export class PageAgent {
 
   private fillInner(msg: FillMessage): FillResult {
     const field = this.fields.get(msg.token);
-    if (!field || !isUsable(field)) return { result: "missing" };
+    // 候補のあとに種類を変えられた入力欄（パスワードが画面に出る）には入れない。
+    if (!field || !isUsable(field) || inputType(field) !== "password") return { result: "missing" };
     const form = inputForm(field);
     const before = form ? destinationOf(form) : null;
     // 入れる前に、送り先が照合したものと同じかを確かめる（違えば入れない）。
@@ -238,7 +261,11 @@ export class PageAgent {
     // 送る直前に照合し直す。入れたときの `input`・`change` の処理や、`FormData` を作るときの `formdata` の処理で、
     // ページが送り先を変えていれば送らない（送るのは照合した送り先に固定した写しなので、変えられた先には送られない）。
     if (destinationOf(form) !== msg.destination) return { result: "filledNotSubmitted", reason: "destinationChanged" };
-    pinnedSubmit(this.doc, msg.destination, entries, enctype, acceptCharset);
+    try {
+      pinnedSubmit(this.doc, msg.destination, entries, enctype, acceptCharset);
+    } catch {
+      return { result: "filledNotSubmitted", reason: "unsupported" };
+    }
     return { result: "submitted" };
   }
 }

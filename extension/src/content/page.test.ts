@@ -6,7 +6,7 @@ import type { FillMessage } from "../core/autofill/protocol";
 const rect = (el: Element) =>
   ({ width: el.hasAttribute("data-hidden") ? 0 : 100, height: el.hasAttribute("data-hidden") ? 0 : 20 }) as DOMRect;
 
-const submitted: { action: string; method: string; entries: [string, string][]; inShadow: boolean }[] = [];
+const submitted: { action: string; method: string; entries: [string, string][]; inShadow: boolean; html: string }[] = [];
 
 let mod: typeof import("./page");
 
@@ -38,6 +38,7 @@ beforeAll(async () => {
       method: this.getAttribute("method") ?? "",
       entries: [...new FormData(this)].map(([k, v]) => [k, String(v)]),
       inShadow: root instanceof ShadowRoot,
+      html: this.outerHTML,
     });
   };
   mod = await import("./page");
@@ -90,6 +91,8 @@ describe("PageAgent.scan", () => {
   it("新しいパスワードの入力欄（登録・変更の画面）は使わない", () => {
     load(`<input type="password" autocomplete="new-password">`);
     expect(agent().scan().field).toBeNull();
+    load(`<input type="password" autocomplete="section-signup new-password">`);
+    expect(agent().scan().field).toBeNull();
   });
 
   it("隠したパスワードの入力欄は使わない", () => {
@@ -124,7 +127,7 @@ describe("PageAgent.fill", () => {
     expect(a.fill(msg)).toEqual({ result: "submitted" });
     expect(value("username")).toBe("alice");
     expect(value("password")).toBe("pw-1");
-    expect(submitted).toEqual([
+    expect(submitted).toMatchObject([
       {
         action: "https://login.example.com/session",
         method: "post",
@@ -136,8 +139,30 @@ describe("PageAgent.fill", () => {
         inShadow: true,
       },
     ]);
+    // 写しの DOM（属性）に値を出さない。
+    expect(submitted[0]!.html).not.toContain("pw-1");
     // 渡された値の参照を外す。
     expect(msg.password).toBe("");
+  });
+
+  it("送ったあと、写しの値を消して外す", async () => {
+    load(form());
+    const a = agent();
+    const { field } = a.scan();
+    const before = document.documentElement.childElementCount;
+    a.fill(fillMsg(field!.token, field!.destination));
+    expect(document.documentElement.childElementCount).toBe(before + 1);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.documentElement.childElementCount).toBe(before);
+  });
+
+  it("候補のあとに種類を変えられた入力欄には入れない", () => {
+    load(form());
+    const a = agent();
+    const { field } = a.scan();
+    document.querySelector("[name=password]")!.setAttribute("type", "text");
+    expect(a.fill(fillMsg(field!.token, field!.destination))).toEqual({ result: "missing" });
+    expect(value("password")).toBe("");
   });
 
   it("送り先が照合したものと違えば、入れない", () => {
