@@ -51,6 +51,16 @@ pub fn apply_page(
         outcome.deleted += 1;
     }
     for v in page.vaults {
+        // 確かめた世代より古いラップ済み鍵（鍵の巻き戻し）は受け取らない（ADR 0013）。
+        if let Some(k) = known.vault_epoch(&v.id) {
+            if v.key_epoch < k.revision {
+                return Err(ApiError::KeyRolledBack {
+                    vault_id: v.id,
+                    known: k.revision,
+                    received: v.key_epoch,
+                });
+            }
+        }
         cache.vaults.insert(v.id.clone(), CachedVault::from(v));
         outcome.changed_vaults += 1;
     }
@@ -148,6 +158,7 @@ mod tests {
             encrypted_metadata: format!("meta-{seq}"),
             wrapped_key: "wrapped".into(),
             generation: seq,
+            key_epoch: 1,
             version: seq,
             sync_cursor: seq,
         }
@@ -400,7 +411,7 @@ mod tests {
         } else {
             vec![serde_json::json!({
                 "id": "v", "encrypted_metadata": "m", "wrapped_key": "w",
-                "generation": 1, "version": 1, "sync_cursor": 1,
+                "generation": 1, "key_epoch": 1, "version": 1, "sync_cursor": 1,
             })]
         };
         let items: Vec<serde_json::Value> = items

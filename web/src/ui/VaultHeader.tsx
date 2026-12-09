@@ -4,21 +4,25 @@ import type { VaultDeletionTarget, VaultEntry } from "../vault/session";
 /** 名前の変更の結果。`conflict` はほかの端末で変更されていた（最新の名前は取り直してある）。 */
 export type RenameResult = "ok" | "conflict" | "error";
 
-/** 選んでいる Vault の名前と、名前の変更・削除。 */
+/** 選んでいる Vault の名前と、名前の変更・鍵のローテーション・削除。 */
 export function VaultHeader({
   vault,
   onRename,
+  onRotate,
   onPrepareDelete,
   onDelete,
 }: {
   vault: VaultEntry;
   onRename: (name: string, baseVersion: number) => Promise<RenameResult>;
+  /** Vault Key をローテーションする。`onProgress` に暗号化し直したアイテムの数と全体の数を渡す。 */
+  onRotate: (onProgress: (done: number, total: number) => void) => Promise<void>;
   /** 削除の確認に出す件数と照合する版を取る（同期が追いつくのを待つ）。取れなければ `null`。 */
   onPrepareDelete: () => Promise<VaultDeletionTarget | null>;
   onDelete: (target: VaultDeletionTarget) => Promise<void>;
 }) {
   const [editing, setEditing] = useState<{ name: string; baseVersion: number } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const name = vault.meta?.name ?? null;
 
   if (editing) {
@@ -68,6 +72,18 @@ export function VaultHeader({
     }
   };
 
+  const rotate = async () => {
+    if (!window.confirm(`Vault「${name ?? ""}」の鍵をローテーションしますか？`)) return;
+    setBusy(true);
+    setProgress({ done: 0, total: 0 });
+    try {
+      await onRotate((done, total) => setProgress({ done, total }));
+    } finally {
+      setProgress(null);
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="vault-header">
       <h2 className="vault-name">{name ?? "（復号できません）"}</h2>
@@ -79,6 +95,15 @@ export function VaultHeader({
           onClick={() => setEditing({ name, baseVersion: vault.server.version })}
         >
           名前を変更
+        </button>
+      )}
+      {name !== null && (
+        <button type="button" className="small" disabled={busy} onClick={rotate}>
+          {progress
+            ? progress.total > 0
+              ? `ローテーション中（${progress.done}/${progress.total}）`
+              : "ローテーション中"
+            : "鍵をローテーション"}
         </button>
       )}
       <button type="button" className="small danger" disabled={busy} onClick={remove}>

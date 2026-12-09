@@ -25,6 +25,20 @@ export class FakeServer {
   items = new Map<string, ServerItem>();
   revisions = new Map<string, ServerRevision[]>();
   tombstones: Deleted[] = [];
+  /** 保留中の Vault Key のローテーション（Vault の ID ごと）。 */
+  private rotationCounter = 0;
+  rotations = new Map<
+    string,
+    {
+      rotation_id: string;
+      key_epoch: number;
+      wrapped_key: string;
+      encrypted_metadata: string;
+      base_version: number;
+      items: Map<string, { version: number; payload: string }>;
+      revisions: Map<string, { version: number; payload: string }>;
+    }
+  >();
   seq = 0;
   /** 保持期間を過ぎて消した削除記録の番号の最大値。これより前のカーソルは継続トークンが要る。 */
   tombstoneFloor = 0;
@@ -92,7 +106,7 @@ export class FakeServer {
     };
   }
 
-  private async handle(input: string, init: RequestInit = {}): Promise<Response> {
+  async handle(input: string, init: RequestInit = {}): Promise<Response> {
     const url = new URL(input, "http://localhost");
     const method = init.method ?? "GET";
     const headers = (init.headers ?? {}) as Record<string, string>;
@@ -213,6 +227,7 @@ export class FakeServer {
         encrypted_metadata: String(b.encrypted_metadata),
         wrapped_key: String(b.wrapped_key),
         generation: seq,
+        key_epoch: 1,
         version: seq,
         sync_cursor: seq,
         created_at: Date.now(),
@@ -234,6 +249,7 @@ export class FakeServer {
         if (expected !== vault.version) {
           return json(409, { error: "version_conflict", current_version: vault.version });
         }
+        if (b.key_epoch !== vault.key_epoch) return json(409, { error: "vault_key_changed" });
         const seq = this.next();
         if (typeof b.encrypted_metadata === "string") vault.encrypted_metadata = b.encrypted_metadata;
         if (typeof b.wrapped_key === "string") vault.wrapped_key = b.wrapped_key;
@@ -255,6 +271,95 @@ export class FakeServer {
       return new Response(null, { status: 204 });
     }
 
+    // ---- Vault Key のローテーション（ADR 0013） ----
+    const rm = path.match(/^\/vaults\/([^/]+)\/rotation(\/items|\/commit)?$/);
+    if (rm) {
+      const vaultId = decodeURIComponent(rm[1]!);
+      const vault = this.vaults.get(vaultId);
+      if (!vault) return json(404, { error: "not_found" });
+      const status = () => {
+        const r = this.rotations.get(vaultId)!;
+        return {
+          rotation_id: r.rotation_id,
+          key_epoch: r.key_epoch,
+          wrapped_key: r.wrapped_key,
+          encrypted_metadata: r.encrypted_metadata,
+          base_version: r.base_version,
+          missing: this.rotationMissing(vaultId),
+        };
+      };
+      if (!rm[2] && method === "GET") {
+        return this.rotations.has(vaultId) ? json(200, status()) : json(404, { error: "not_found" });
+      }
+      if (!rm[2] && method === "DELETE") {
+        this.rotations.delete(vaultId);
+        return new Response(null, { status: 204 });
+      }
+      if (!rm[2] && method === "POST") {
+        if (Number(headers["If-Match"]?.replace(/"/g, "")) !== vault.version) {
+          return json(409, { error: "version_conflict", current_version: vault.version });
+        }
+        if (b.key_epoch !== vault.key_epoch + 1) return json(409, { error: "vault_key_changed" });
+        this.rotations.set(vaultId, {
+          rotation_id: `rot_${++this.rotationCounter}`,
+          key_epoch: Number(b.key_epoch),
+          wrapped_key: String(b.wrapped_key),
+          encrypted_metadata: String(b.encrypted_metadata),
+          base_version: vault.version,
+          items: new Map(),
+          revisions: new Map(),
+        });
+        return json(201, status());
+      }
+      const r = this.rotations.get(vaultId);
+      if (!r) return json(409, { error: "no_rotation" });
+      if (b.rotation_id !== r.rotation_id) return json(409, { error: "rotation_changed" });
+      if (rm[2] === "/items" && method === "PUT") {
+        const stale: string[] = [];
+        for (const p of b.pieces as { id: string; version: number; revision_number?: number; encrypted_payload: string }[]) {
+          const item = this.items.get(`${vaultId}/${p.id}`);
+          const revisionMissing =
+            p.revision_number !== undefined &&
+            !(this.revisions.get(`${vaultId}/${p.id}`) ?? []).some((r) => r.revision_number === p.revision_number);
+          if (!item || item.version !== p.version || revisionMissing) {
+            if (!stale.includes(p.id)) stale.push(p.id);
+            continue;
+          }
+          if (p.revision_number === undefined) r.items.set(p.id, { version: p.version, payload: p.encrypted_payload });
+          else r.revisions.set(`${p.id}/${p.revision_number}`, { version: p.version, payload: p.encrypted_payload });
+        }
+        return json(200, { stale });
+      }
+      if (rm[2] === "/commit" && method === "POST") {
+        if (Number(headers["If-Match"]?.replace(/"/g, "")) !== vault.version) {
+          return json(409, { error: "version_conflict", current_version: vault.version });
+        }
+        if (r.base_version !== vault.version || r.key_epoch !== vault.key_epoch + 1) {
+          return json(409, { error: "rotation_stale" });
+        }
+        const missing = this.rotationMissing(vaultId);
+        if (missing.length > 0) return json(409, { error: "rotation_incomplete", missing });
+        for (const [key, item] of this.items) {
+          if (!key.startsWith(`${vaultId}/`)) continue;
+          item.encrypted_payload = r.items.get(item.id)!.payload;
+          item.version = this.next();
+          for (const rev of this.revisions.get(key) ?? []) {
+            rev.encrypted_payload = r.revisions.get(`${item.id}/${rev.revision_number}`)!.payload;
+          }
+        }
+        const seq = this.next();
+        Object.assign(vault, {
+          wrapped_key: r.wrapped_key,
+          encrypted_metadata: r.encrypted_metadata,
+          key_epoch: r.key_epoch,
+          version: seq,
+          sync_cursor: seq,
+        });
+        this.rotations.delete(vaultId);
+        return json(200, vault);
+      }
+    }
+
     // ---- アイテム ----
     const m = path.match(/^\/vaults\/([^/]+)\/items(?:\/([^/]+))?(\/restore|\/revisions)?$/);
     if (m) {
@@ -269,6 +374,7 @@ export class FakeServer {
       };
       if (!itemId && method === "POST") {
         if (b.vault_generation !== vault.generation) return json(409, { error: "vault_generation_mismatch" });
+        if (b.key_epoch !== vault.key_epoch) return json(409, { error: "vault_key_changed" });
         if (b.revision !== 1) return json(409, { error: "revision_mismatch" });
         const key = `${vaultId}/${String(b.id)}`;
         if (this.items.has(key)) return json(409, { error: "item_exists" });
@@ -290,7 +396,13 @@ export class FakeServer {
       const item = this.items.get(key);
       if (!item) return json(404, { error: "not_found" });
       if (m[3] === "/revisions" && method === "GET") {
-        return json(200, { revisions: [...(this.revisions.get(key) ?? [])].reverse() });
+        const all = [...(this.revisions.get(key) ?? [])].reverse();
+        const limit = url.searchParams.get("limit");
+        if (limit === null) return json(200, { revisions: all, has_more: false });
+        const before = Number(url.searchParams.get("before") ?? Number.MAX_SAFE_INTEGER);
+        const rest = all.filter((r) => r.revision_number < before);
+        const page = rest.slice(0, Number(limit));
+        return json(200, { revisions: page, has_more: rest.length > page.length });
       }
       const ifMatch = headers["If-Match"];
       if (!ifMatch) return json(428, { error: "if_match_required" });
@@ -306,6 +418,7 @@ export class FakeServer {
       if (method === "PUT") {
         if (item.deleted_at !== null) return json(409, { error: "item_deleted" });
         if (b.revision !== item.revision + 1) return json(409, { error: "revision_mismatch" });
+        if (b.key_epoch !== vault.key_epoch) return json(409, { error: "vault_key_changed" });
         const list = this.revisions.get(key) ?? [];
         list.push({
           revision_number: item.revision,
@@ -335,10 +448,26 @@ export class FakeServer {
     return json(404, { error: "not_found" });
   }
 
+  /** 今の `version` で暗号化し直した現行か履歴がそろっていないアイテム（実物と同じ判定）。 */
+  rotationMissing(vaultId: string): string[] {
+    const r = this.rotations.get(vaultId);
+    const out: string[] = [];
+    for (const [key, item] of this.items) {
+      if (!key.startsWith(`${vaultId}/`)) continue;
+      const staged = r?.items.get(item.id);
+      const revisionsOk = (this.revisions.get(key) ?? []).every(
+        (rev) => r?.revisions.get(`${item.id}/${rev.revision_number}`)?.version === item.version,
+      );
+      if (staged?.version !== item.version || !revisionsOk) out.push(item.id);
+    }
+    return out;
+  }
+
   /** Vault を中のアイテムと履歴ごと消し、Vault の削除の記録だけを残す（実物の `DELETE /vaults/{id}` と同じ）。 */
   removeVault(vaultId: string): void {
     const seq = this.next();
     this.vaults.delete(vaultId);
+    this.rotations.delete(vaultId);
     for (const key of [...this.items.keys()]) {
       if (key.startsWith(`${vaultId}/`)) {
         this.items.delete(key);

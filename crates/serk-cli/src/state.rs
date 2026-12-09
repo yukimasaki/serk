@@ -138,19 +138,46 @@ impl Home {
         Ok(self.read(KNOWN)?.unwrap_or_default())
     }
 
+    /// `known-revisions.json` の中身（バイト列）。無ければ `None`。前回と同じかを比べるため。
+    pub fn load_known_raw(&self) -> anyhow::Result<Option<Zeroizing<Vec<u8>>>> {
+        let path = self.path(KNOWN);
+        output::read_secret_file(&path).with_context(|| format!("{} を読めません", path.display()))
+    }
+
+    /// [`Home::load_known_raw`] のバイト列を読む。
+    pub fn parse_known(&self, raw: Option<&[u8]>) -> anyhow::Result<KnownRevisions> {
+        match raw {
+            None => Ok(KnownRevisions::default()),
+            Some(bytes) => serde_json::from_slice(bytes)
+                .map_err(|_| anyhow::anyhow!("{} の形式が不正です", self.path(KNOWN).display())),
+        }
+    }
+
     pub fn save_known(&self, known: &KnownRevisions) -> anyhow::Result<()> {
         self.write(KNOWN, known)
     }
 
     /// AAD の検証を通った版番号を、確認済みの版番号に足して保存する（同期とは別に）。
     pub fn note_verified(&self, verified: &[Verified]) -> anyhow::Result<()> {
-        if verified.is_empty() {
+        self.note_verified_all(verified, &[])
+    }
+
+    /// アイテムの版番号と Vault の鍵の世代を、確認済みのものに足して保存する。
+    pub fn note_verified_all(
+        &self,
+        items: &[Verified],
+        vaults: &[VerifiedVault],
+    ) -> anyhow::Result<()> {
+        if items.is_empty() && vaults.is_empty() {
             return Ok(());
         }
         let _guard = self.lock_cache()?;
         let mut known = self.load_known()?;
-        for v in verified {
+        for v in items {
             known.note(v);
+        }
+        for v in vaults {
+            known.note_vault(v);
         }
         self.save_known(&known)
     }
@@ -280,10 +307,13 @@ pub struct AgentConfig {
     pub stored: BTreeMap<String, StoredVault>,
 }
 
-/// エージェントに鍵を預けたときの Vault の世代（作り直すと変わる）と版（鍵や名前を変えると変わる）。
+/// エージェントに鍵を預けたときの Vault の世代（作り直すと変わる）・鍵の世代（ローテーションで
+/// 変わる）・版（鍵や名前を変えると変わる）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredVault {
     pub generation: i64,
+    #[serde(default)]
+    pub key_epoch: i64,
     pub version: i64,
 }
 
@@ -291,8 +321,14 @@ impl StoredVault {
     pub fn of(v: &CachedVault) -> Self {
         Self {
             generation: v.generation,
+            key_epoch: v.key_epoch,
             version: v.version,
         }
+    }
+
+    /// 預けた鍵が、この Vault の今の鍵か（作り直されておらず、ローテーションもされていない）。
+    pub fn same_key(&self, v: &CachedVault) -> bool {
+        self.generation == v.generation && self.key_epoch == v.key_epoch
     }
 }
 
@@ -406,6 +442,10 @@ pub struct CachedVault {
     pub encrypted_metadata: String,
     pub wrapped_key: String,
     pub generation: i64,
+    /// 鍵の世代（ADR 0013）。世代の無かったころのキャッシュは 0 になり、鍵を取り出せない
+    /// （古い形式は移行しない）。
+    #[serde(default)]
+    pub key_epoch: i64,
     pub version: i64,
     pub sync_cursor: i64,
 }
@@ -461,6 +501,15 @@ pub struct Known {
     pub seq: i64,
 }
 
+/// AAD の検証を通った Vault の鍵の世代（ラップ済み鍵を取り出せた）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedVault {
+    pub vault_id: String,
+    pub key_epoch: i64,
+    /// そのときの Vault の `version`。
+    pub seq: i64,
+}
+
 /// `known-revisions.json`：巻き戻しを比べる基準（ADR 0006 の 2.1）。
 ///
 /// キャッシュ（`cache.json`）とは別に持つ。410 の全件再同期とログインし直しでは消さない。
@@ -470,6 +519,9 @@ pub struct Known {
 pub struct KnownRevisions {
     /// Vault の ID → アイテムの ID。
     pub items: BTreeMap<String, BTreeMap<String, Known>>,
+    /// Vault の ID → 確認済みの鍵の世代（`revision` に鍵の世代を入れる。ADR 0013）。
+    #[serde(default)]
+    pub vaults: BTreeMap<String, Known>,
 }
 
 impl KnownRevisions {
@@ -491,9 +543,30 @@ impl KnownRevisions {
         known.seq = known.seq.max(v.seq);
     }
 
+    pub fn vault_epoch(&self, vault_id: &str) -> Option<Known> {
+        self.vaults.get(vault_id).copied()
+    }
+
+    pub fn note_vault(&mut self, v: &VerifiedVault) {
+        let known = self.vaults.entry(v.vault_id.clone()).or_insert(Known {
+            revision: v.key_epoch,
+            seq: v.seq,
+        });
+        known.revision = known.revision.max(v.key_epoch);
+        known.seq = known.seq.max(v.seq);
+    }
+
     /// 削除の記録（`change_seq`）を当てる。`item_id` が無ければ Vault ごと。確認したのが
     /// 削除より前のものだけを消す。
     pub fn forget(&mut self, vault_id: &str, item_id: Option<&str>, change_seq: i64) {
+        if item_id.is_none()
+            && self
+                .vaults
+                .get(vault_id)
+                .is_some_and(|k| k.seq < change_seq)
+        {
+            self.vaults.remove(vault_id);
+        }
         let Some(items) = self.items.get_mut(vault_id) else {
             return;
         };
@@ -608,6 +681,7 @@ mod tests {
             encrypted_metadata: String::new(),
             wrapped_key: String::new(),
             generation,
+            key_epoch: 1,
             version,
             sync_cursor: version,
         };
@@ -626,6 +700,7 @@ mod tests {
                 id.into(),
                 StoredVault {
                     generation,
+                    key_epoch: 1,
                     version,
                 },
             );

@@ -16,6 +16,8 @@ export type KeyringResponse =
 
 export type ItemCiphertext = { vaultId: string; itemId: string; revision: number; envelope: string };
 export type RevisionCiphertext = { revision: number; envelope: string };
+/** 暗号化し直す暗号文。`history` なら履歴（`revision` は `revision_number`）。 */
+export type ReencryptRequest = { itemId: string; revision: number; history: boolean; envelope: string };
 
 /** 応答の値のうち、コピーせずに渡す（転送する）バッファ。 */
 export function transferables(value: unknown): Transferable[] {
@@ -86,15 +88,19 @@ export class KeyringHost {
         return keyring.take_auth_key();
       case "open_vault": {
         // 前の Vault Key を捨ててから開き直す。開けなければ `false`（その Vault は復号できない）。
-        const [vaultId, wrapped] = args as [string, string];
-        keyring.forget_vault(vaultId);
+        // ローテーション中の新しい鍵は残す（切り替えの応答の確かめに要る。ADR 0013）。
+        const [vaultId, keyEpoch, wrapped] = args as [string, number, string];
+        keyring.close_vault(vaultId);
         try {
-          keyring.unlock_vault(vaultId, wrapped);
+          keyring.unlock_vault(vaultId, BigInt(keyEpoch), wrapped);
           return true;
         } catch {
           return false;
         }
       }
+      case "close_vault":
+        keyring.close_vault(args[0] as string);
+        return undefined;
       case "forget_vault":
         keyring.forget_vault(args[0] as string);
         return undefined;
@@ -138,6 +144,35 @@ export class KeyringHost {
             return null;
           }
         });
+      }
+      case "begin_rotation": {
+        const [handle, vaultId, keyEpoch] = args as [string, string, number];
+        return keyring.begin_rotation(handle, vaultId, BigInt(keyEpoch));
+      }
+      case "resume_rotation": {
+        const [handle, vaultId, keyEpoch, wrapped] = args as [string, string, number, string];
+        keyring.resume_rotation(handle, vaultId, BigInt(keyEpoch), wrapped);
+        return undefined;
+      }
+      case "forget_rotation":
+        keyring.forget_rotation(args[0] as string);
+        return undefined;
+      case "rotation_matches": {
+        const [handle, vaultId, keyEpoch, wrapped] = args as [string, string, number, string];
+        return keyring.rotation_matches(handle, vaultId, BigInt(keyEpoch), wrapped);
+      }
+      case "reencrypt_vault_metadata": {
+        const [handle, envelope] = args as [string, string];
+        return keyring.reencrypt_vault_metadata(handle, envelope);
+      }
+      case "reencrypt_items": {
+        // 今の鍵で復号して新しい鍵で暗号化し直す。平文は Worker の外に出さない。
+        const [handle, list] = args as [string, ReencryptRequest[]];
+        return list.map(({ itemId, revision, history, envelope }) =>
+          history
+            ? keyring.reencrypt_item_revision(handle, itemId, BigInt(revision), envelope)
+            : keyring.reencrypt_item(handle, itemId, BigInt(revision), envelope),
+        );
       }
       case "decrypt_item_revisions": {
         const [vaultId, itemId, list] = args as [string, string, RevisionCiphertext[]];

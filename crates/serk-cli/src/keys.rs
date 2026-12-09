@@ -17,7 +17,7 @@ use serk_core::{Envelope, ItemPayload, MasterKey, SymmetricKey};
 use zeroize::Zeroizing;
 
 use crate::agent::{AgentError, Kind, Link};
-use crate::state::{AgentConfig, CachedVault, StoredVault};
+use crate::state::{AgentConfig, CachedVault, Home, StoredVault};
 
 /// エージェントの端末鍵の `key_id`。
 pub fn device_key_id(tag: &str) -> String {
@@ -34,11 +34,18 @@ pub fn device_vault_id(tag: &str) -> String {
 /// Vault の ID（128 バイトまで）をそのまま足すとエージェントの上限（128 バイト）を超えうるので、
 /// ID の SHA-256 の先頭 16 バイトを 16 進で書いた固定長（`<識別子>:v:<32 桁>`、47 文字）にする。
 /// 端末鍵（`<識別子>:local`）とは形が違うので重ならない。
-pub fn vault_key_id(tag: &str, vault_id: &str) -> String {
+///
+/// Vault の作成世代（`generation`）と鍵の世代（`key_epoch`）も入れる（ADR 0013）。世代ごとに別の
+/// ID にするので、照合した Vault の世代と、エージェントが実際に使う鍵がずれない（解錠と
+/// ローテーションが重なって、古い鍵が新しい世代の ID を上書きすることがない）。
+pub fn vault_key_id(tag: &str, vault: &CachedVault) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::new()
-        .chain_update(b"serk/v1/agent-vault-key-id")
-        .chain_update(vault_id.as_bytes())
+        .chain_update(b"serk/v2/agent-vault-key-id")
+        .chain_update((vault.id.len() as u64).to_be_bytes())
+        .chain_update(vault.id.as_bytes())
+        .chain_update(vault.generation.to_be_bytes())
+        .chain_update(vault.key_epoch.to_be_bytes())
         .finalize();
     let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!("{tag}:v:{hex}")
@@ -56,7 +63,63 @@ pub enum Keys {
 
 pub struct LocalKeys {
     master: MasterKey,
-    vault_keys: HashMap<String, SymmetricKey>,
+    /// [`open_vault_key`] を通して取り出した鍵と、そのときのラップ済み鍵（同じものにだけ使い回す）。
+    vault_keys: HashMap<String, (OpenedAs, SymmetricKey)>,
+    /// 確認済みの鍵の世代を読み書きする状態のフォルダ（[`open_vault_key`] に渡す）。
+    home: Option<Home>,
+    /// 使う前の照合のたびに読む確認済みの鍵の世代。
+    known: KnownEpochs,
+}
+
+/// 確認済みの鍵の世代を、使う前に毎回読む（ほかのプロセスが上げた世代も反映する）。
+///
+/// `known-revisions.json` を毎回読み、中身が前回と同じなら解析し直さない（アイテムごとに
+/// 解析すると、アイテムが多いと遅いため）。
+#[derive(Default)]
+pub struct KnownEpochs {
+    raw: Option<Zeroizing<Vec<u8>>>,
+    known: crate::state::KnownRevisions,
+}
+
+impl KnownEpochs {
+    /// `vault` の鍵の世代が、確認済みの世代より古ければ断る。
+    pub fn check(&mut self, home: Option<&Home>, vault: &CachedVault) -> anyhow::Result<()> {
+        let Some(home) = home else { return Ok(()) };
+        let raw = home.load_known_raw()?;
+        if raw.as_deref() != self.raw.as_deref() {
+            self.known = home.parse_known(raw.as_deref().map(Vec::as_slice))?;
+            self.raw = raw;
+        }
+        if let Some(k) = self.known.vault_epoch(&vault.id) {
+            anyhow::ensure!(
+                vault.key_epoch >= k.revision,
+                "Vault {} の鍵（世代 {}）は、確かめた世代 {} より古いので使いません。`serk sync` で新しい鍵を\
+                 取り込んでください（取り込めなければ、サーバが古い鍵を返している疑いがあります）",
+                vault.id,
+                vault.key_epoch,
+                k.revision
+            );
+        }
+        Ok(())
+    }
+}
+
+/// 鍵を取り出したときの Vault（世代・鍵の世代・ラップ済み鍵）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenedAs {
+    generation: i64,
+    key_epoch: i64,
+    wrapped_key: String,
+}
+
+impl OpenedAs {
+    fn of(v: &CachedVault) -> Self {
+        Self {
+            generation: v.generation,
+            key_epoch: v.key_epoch,
+            wrapped_key: v.wrapped_key.clone(),
+        }
+    }
 }
 
 impl LocalKeys {
@@ -64,32 +127,129 @@ impl LocalKeys {
         Self {
             master,
             vault_keys: HashMap::new(),
+            home: None,
+            known: KnownEpochs::default(),
         }
     }
 
+    /// Vault Key を取り出せたら、その鍵の世代を確認済みとして `home` に残す（ADR 0013）。
+    pub fn with_home(mut self, home: Home) -> Self {
+        self.home = Some(home);
+        self
+    }
+
     fn vault_key(&mut self, vault: &CachedVault) -> anyhow::Result<&SymmetricKey> {
-        if !self.vault_keys.contains_key(&vault.id) {
-            let key = unwrap_vault_key(&self.master, vault)?;
-            self.vault_keys.insert(vault.id.clone(), key);
+        // 取り出した鍵を使い回すときも、使う前に毎回、確認済みの鍵の世代と照らす（ほかの
+        // プロセスが新しい世代を確かめたかもしれない）。古いと分かった鍵は捨てる。
+        if let Err(e) = self.known.check(self.home.as_ref(), vault) {
+            self.vault_keys.remove(&vault.id);
+            return Err(e);
+        }
+        // 同じラップ済み鍵を [`open_vault_key`] で確かめたものだけを使い回す。違うもの
+        // （同期で替わった、作り直された）は、取り出しからやり直す。
+        let opened = OpenedAs::of(vault);
+        if self.vault_keys.get(&vault.id).map(|(o, _)| o) != Some(&opened) {
+            let key = open_vault_key(self.home.as_ref(), &self.master, vault)?;
+            self.vault_keys.insert(vault.id.clone(), (opened, key));
         }
         self.vault_keys
             .get(&vault.id)
+            .map(|(_, k)| k)
             .context("Vault Key を取り出せません")
     }
 }
 
-/// Master Key で Vault Key を取り出す。
-pub fn unwrap_vault_key(master: &MasterKey, vault: &CachedVault) -> anyhow::Result<SymmetricKey> {
+/// Vault Key を使う・預ける・保存する前に必ず通す照合（ADR 0013）。
+///
+/// 1. 確認済みの鍵の世代（`known-revisions.json`。同期・ログイン・ローテーション・ほかのプロセスが
+///    残したもの）をその場で読み、`vault` の鍵の世代がそれより古ければ断る（[`check_vault_epoch`]）
+/// 2. ラップ済み鍵を Master Key で取り出す（AAD に入っている鍵の世代を確かめる）
+/// 3. 取り出せたら、その鍵の世代を確認済みとして残す
+///
+/// キャッシュ（`cache.json`）の鍵を使うとき、エージェントに預けるとき、ログインと解錠で
+/// Master Key を確かめるとき、ローテーションの今の鍵と切り替えの応答の鍵を取り出すときも、
+/// これを通す。経路ごとに照合を書くと、照合の漏れる経路が出るため。
+pub fn open_vault_key(
+    home: Option<&Home>,
+    master: &MasterKey,
+    vault: &CachedVault,
+) -> anyhow::Result<SymmetricKey> {
+    check_vault_epoch(home, vault)?;
+    let key = unwrap_vault_key(master, vault)?;
+    // 名前を見るだけの Vault（アイテムが無い・復号しない）でも、鍵の世代を確かめたことを
+    // 残す。残さないと、そのあとの同期で古い世代の鍵を断れない。
+    note_vault_epoch(home, vault);
+    Ok(key)
+}
+
+/// [`open_vault_key`] の照合だけを行う（エージェントに預けた鍵を使う前。鍵を取り出さない）。
+///
+/// キャッシュの Vault の鍵の世代が、確認済みの世代より古ければ断る。同期の照合は、応答に
+/// 入っていた Vault にしか当たらないので、切り替えたあとの同期に失敗したときなど、キャッシュに
+/// 古い鍵が残っていることがある。
+pub fn check_vault_epoch(home: Option<&Home>, vault: &CachedVault) -> anyhow::Result<()> {
+    KnownEpochs::default().check(home, vault)
+}
+
+/// ローテーションの切り替えの応答のラップ済み鍵を確かめる（[`open_vault_key`] と同じ照合）。
+///
+/// 取り出した鍵が、今回作った新しい鍵（`expected`）と同じときだけ、鍵の世代を確認済みとして
+/// 残す。違う鍵なら残さずに断る（切り替えが成り立っていないのに世代だけ上げると、そのあとの
+/// 同期でサーバの今の鍵を古いとして断ってしまうため）。
+pub fn accept_committed_key(
+    home: Option<&Home>,
+    master: &MasterKey,
+    vault: &CachedVault,
+    expected: &SymmetricKey,
+) -> anyhow::Result<()> {
+    check_vault_epoch(home, vault)?;
+    let key = unwrap_vault_key(master, vault)?;
+    anyhow::ensure!(
+        key == *expected,
+        "切り替えの応答の鍵が、今回作った鍵と違います"
+    );
+    note_vault_epoch(home, vault);
+    Ok(())
+}
+
+/// ラップ済み鍵を取り出せた Vault の鍵の世代を、確認済みとして残す（失敗は警告だけ）。
+fn note_vault_epoch(home: Option<&Home>, vault: &CachedVault) {
+    let Some(home) = home else { return };
+    let verified = crate::state::VerifiedVault {
+        vault_id: vault.id.clone(),
+        key_epoch: vault.key_epoch,
+        seq: vault.version,
+    };
+    if let Err(e) = home.note_verified_all(&[], &[verified]) {
+        eprintln!(
+            "警告: 確認済みの鍵の世代を保存できませんでした（{}）",
+            e.root_cause()
+        );
+    }
+}
+
+/// Master Key で Vault Key を取り出す（照合と記録は [`open_vault_key`] が行う）。
+fn unwrap_vault_key(master: &MasterKey, vault: &CachedVault) -> anyhow::Result<SymmetricKey> {
     let wrapped: Envelope = vault
         .wrapped_key
         .parse()
         .context("Vault のラップ済みの鍵の形式が不正です")?;
-    serk_core::unwrap_vault_key(master, &vault.id, &wrapped).map_err(|_| {
+    let epoch = u64::try_from(vault.key_epoch).unwrap_or(0);
+    serk_core::unwrap_vault_key(master, &vault.id, epoch, &wrapped).map_err(|_| {
         anyhow::anyhow!(
             "Vault {} の鍵を取り出せません（マスターパスワードか Secret Key が違うか、データが壊れています）",
             vault.id
         )
     })
+}
+
+/// テストだけ：照合も記録もせずに Vault Key を取り出す（サーバの代わりに暗号文を作るため）。
+#[cfg(test)]
+pub(crate) fn unwrap_vault_key_unchecked(
+    master: &MasterKey,
+    vault: &CachedVault,
+) -> anyhow::Result<SymmetricKey> {
+    unwrap_vault_key(master, vault)
 }
 
 /// Vault の名前を Vault Key で復号する。
@@ -106,6 +266,10 @@ pub fn decrypt_vault_name(key: &SymmetricKey, vault: &CachedVault) -> anyhow::Re
 pub struct AgentKeys {
     pub link: Link,
     tag: String,
+    /// 確認済みの鍵の世代を読む状態のフォルダ（[`check_vault_epoch`] に渡す）。
+    home: Option<Home>,
+    /// 使う前の照合のたびに読む確認済みの鍵の世代。
+    known: KnownEpochs,
     sealed_names: Option<String>,
     names: Option<BTreeMap<String, String>>,
     /// 名前の一覧を作ったときの Vault の世代・版。今のキャッシュと違う Vault の名前は使わない。
@@ -117,15 +281,44 @@ impl AgentKeys {
         Self {
             link,
             tag,
+            home: None,
+            known: KnownEpochs::default(),
             sealed_names: config.sealed_vault_names.clone(),
             names: None,
             stored: config.stored.clone(),
         }
     }
 
+    /// 確認済みの鍵の世代を読む状態のフォルダ。
+    pub fn with_home(mut self, home: Home) -> Self {
+        self.home = Some(home);
+        self
+    }
+
+    /// エージェントに預けた鍵を使う前の照合（[`check_vault_epoch`]）。
+    fn check_epoch(&mut self, vault: &CachedVault) -> anyhow::Result<()> {
+        // 使うたびに照らす（ほかのプロセスが新しい世代を確かめたかもしれない）。
+        self.known.check(self.home.as_ref(), vault)
+    }
+
+    /// 復号の前：鍵が替わっていれば、預けた鍵では読めない（預けた記録の無い古い設定は通す）。
+    fn ensure_same_key(&mut self, vault: &CachedVault) -> anyhow::Result<()> {
+        self.check_epoch(vault)?;
+        if let Some(stored) = self.stored.get(&vault.id) {
+            anyhow::ensure!(
+                stored.same_key(vault),
+                "Vault {} の鍵が替わりました（ローテーションか作り直し）。\
+                 `serk unlock` でエージェントに預け直してから、もう一度実行してください",
+                vault.id
+            );
+        }
+        Ok(())
+    }
+
     /// 預けたときから世代・版が変わっていないか。変わっていれば、エージェントの鍵は古い
     /// （作り直された Vault の鍵ではない）ので、その鍵で暗号化しない。
-    fn ensure_current_key(&self, vault: &CachedVault) -> anyhow::Result<()> {
+    fn ensure_current_key(&mut self, vault: &CachedVault) -> anyhow::Result<()> {
+        self.check_epoch(vault)?;
         anyhow::ensure!(
             self.stored.get(&vault.id) == Some(&StoredVault::of(vault)),
             "エージェントに預けた Vault {} の鍵が古いか、まだ預けていません（作り直されたか、鍵が変わりました）。\
@@ -235,7 +428,8 @@ impl Keys {
         }
     }
 
-    /// 新しい Vault をサーバに作る前に、その Vault への書き込みを承認させる（エージェントの方式だけ）。
+    /// Vault 全体への書き込み（新しい Vault の作成、鍵のローテーション）を、サーバへ送る前に
+    /// 承認させる（エージェントの方式だけ）。
     pub fn authorize_new_vault(&mut self, vault_id: &str) -> anyhow::Result<()> {
         match self {
             Keys::Local(_) => Ok(()),
@@ -266,10 +460,12 @@ impl Keys {
                     .map_err(|_| undecryptable())
             }
             Keys::Agent(a) => {
+                // ローテーションか作り直しで鍵が替わっていれば、預けた鍵では読めない。
+                a.ensure_same_key(vault)?;
                 let pt = a
                     .link
                     .decrypt(
-                        &vault_key_id(&a.tag, &vault.id),
+                        &vault_key_id(&a.tag, vault),
                         item_id,
                         Kind::Item(revision),
                         envelope,
@@ -304,7 +500,7 @@ impl Keys {
             Keys::Agent(a) => {
                 a.ensure_current_key(vault)?;
                 Ok(a.link.encrypt(
-                    &vault_key_id(&a.tag, &vault.id),
+                    &vault_key_id(&a.tag, vault),
                     item_id,
                     Kind::Item(revision),
                     &payload_json(payload)?,
@@ -332,7 +528,7 @@ impl Keys {
             Keys::Agent(a) => {
                 a.ensure_current_key(vault)?;
                 Ok(a.link.encrypt(
-                    &vault_key_id(&a.tag, &vault.id),
+                    &vault_key_id(&a.tag, vault),
                     item_id,
                     Kind::History(revision),
                     &payload_json(payload)?,
@@ -361,8 +557,9 @@ impl Keys {
                 .map_err(|_| anyhow::anyhow!("履歴（版 {revision}）を復号できません"))
             }
             Keys::Agent(a) => {
+                a.ensure_same_key(vault)?;
                 let pt = a.link.decrypt(
-                    &vault_key_id(&a.tag, &vault.id),
+                    &vault_key_id(&a.tag, vault),
                     item_id,
                     Kind::History(revision),
                     envelope,
@@ -379,7 +576,7 @@ mod tests {
 
     fn vault(master: &MasterKey, id: &str, name: &str) -> (CachedVault, SymmetricKey) {
         let vk = serk_core::generate_vault_key().unwrap();
-        let wrapped = serk_core::wrap_vault_key(master, id, &vk).unwrap();
+        let wrapped = serk_core::wrap_vault_key(master, id, 1, &vk).unwrap();
         let meta = serk_core::encrypt_vault_metadata(
             &vk,
             id,
@@ -395,6 +592,7 @@ mod tests {
                 encrypted_metadata: meta.to_string(),
                 wrapped_key: wrapped.to_string(),
                 generation: 1,
+                key_epoch: 1,
                 version: 1,
                 sync_cursor: 1,
             },
@@ -404,12 +602,26 @@ mod tests {
 
     #[test]
     fn vault_key_ids_are_fixed_length_and_distinct() {
+        let cv = |id: &str, generation: i64, key_epoch: i64| CachedVault {
+            id: id.into(),
+            encrypted_metadata: String::new(),
+            wrapped_key: String::new(),
+            generation,
+            key_epoch,
+            version: 1,
+            sync_cursor: 1,
+        };
         let long = "x".repeat(128);
-        let a = vault_key_id("0123456789ab", &long);
+        let a = vault_key_id("0123456789ab", &cv(&long, 1, 1));
         assert!(a.len() <= 128, "{}", a.len());
-        assert_eq!(a.len(), vault_key_id("0123456789ab", "v").len());
-        assert_ne!(a, vault_key_id("0123456789ab", &"x".repeat(127)));
-        assert_ne!(vault_key_id("t", "local"), device_key_id("t"));
+        assert_eq!(a.len(), vault_key_id("0123456789ab", &cv("v", 1, 1)).len());
+        assert_ne!(a, vault_key_id("0123456789ab", &cv(&"x".repeat(127), 1, 1)));
+        assert_ne!(vault_key_id("t", &cv("local", 1, 1)), device_key_id("t"));
+        // 作成世代と鍵の世代ごとに別の ID にする（古い鍵が新しい世代の ID を上書きしない）。
+        let base = vault_key_id("t", &cv("v", 1, 1));
+        assert_ne!(base, vault_key_id("t", &cv("v", 1, 2)));
+        assert_ne!(base, vault_key_id("t", &cv("v", 2, 1)));
+        assert_eq!(base, vault_key_id("t", &cv("v", 1, 1)));
         assert!(a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':'));
     }
 
@@ -422,6 +634,7 @@ mod tests {
             "v1".into(),
             StoredVault {
                 generation: 1,
+                key_epoch: 1,
                 version: 1,
             },
         );
@@ -458,6 +671,7 @@ mod tests {
             "v1".into(),
             StoredVault {
                 generation: 1,
+                key_epoch: 1,
                 version: 1,
             },
         );

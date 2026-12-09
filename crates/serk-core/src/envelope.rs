@@ -100,8 +100,9 @@ pub struct Aad {
     pub vault_id: String,
     pub item_id: String,
     pub record_kind: RecordKind,
-    /// アイテムの版番号（現行は [`Aad::item`]、履歴は [`Aad::revision`]。ADR 0006・0008）。
-    /// `None` なら AAD に含めない（Vault Key のラップと Vault メタデータ）。
+    /// アイテムの版番号（現行は [`Aad::item`]、履歴は [`Aad::revision`]。ADR 0006・0008）か、
+    /// ラップ済みの Vault Key の鍵の世代（[`Aad::vault_key`]、ADR 0013）。
+    /// `None` なら AAD に含めない（Vault メタデータ）。
     pub revision: Option<u64>,
 }
 
@@ -127,6 +128,17 @@ impl Aad {
         Self {
             revision: Some(revision),
             ..Self::new(vault_id, item_id, RecordKind::Item)
+        }
+    }
+
+    /// ラップ済みの Vault Key 用の AAD（`record_kind = vault-key` と鍵の世代 `key_epoch`）。
+    ///
+    /// 鍵の世代は Vault の作成で 1、ローテーションのたびに 1 増える（ADR 0013）。サーバが古い
+    /// ラップ済み鍵を新しい世代として返しても、AAD が合わずに取り出せない。
+    pub fn vault_key(vault_id: impl Into<String>, key_epoch: u64) -> Self {
+        Self {
+            revision: Some(key_epoch),
+            ..Self::new(vault_id, "", RecordKind::VaultKeyWrap)
         }
     }
 

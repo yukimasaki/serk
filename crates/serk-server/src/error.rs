@@ -23,6 +23,10 @@ pub enum ApiError {
         current_version: i64,
         current_sync_cursor: i64,
     },
+    /// Vault Key のローテーションの切り替えで、暗号化し直した暗号文がそろっていないアイテム。
+    RotationIncomplete {
+        missing: Vec<String>,
+    },
     /// 本文が大きすぎる。
     PayloadTooLarge,
     /// 本文が JSON ではない（`Content-Type`）。
@@ -93,6 +97,10 @@ impl IntoResponse for ApiError {
                     "current_version": current_version,
                     "current_sync_cursor": current_sync_cursor,
                 }),
+            ),
+            Self::RotationIncomplete { missing } => (
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": "rotation_incomplete", "missing": missing }),
             ),
             Self::PayloadTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,

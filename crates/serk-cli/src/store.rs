@@ -151,6 +151,9 @@ impl Store {
             revision: item.revision,
             seq: item.version,
         });
+        // 鍵の世代は、ここでは残さない。アイテムを復号できても、エージェントの方式では
+        // ラップ済み鍵の AAD を確かめていない（預けた記録の無い鍵もある）。鍵の世代を残すのは、
+        // ラップ済み鍵を取り出した経路（`keys::open_vault_key`）だけ（ADR 0013）。
         self.decrypted.borrow_mut().insert(key, payload.clone());
         Ok(payload)
     }
@@ -287,10 +290,11 @@ mod tests {
                 CachedVault {
                     id: vid.into(),
                     encrypted_metadata: meta.to_string(),
-                    wrapped_key: serk_core::wrap_vault_key(&master, vid, &vk)
+                    wrapped_key: serk_core::wrap_vault_key(&master, vid, 1, &vk)
                         .unwrap()
                         .to_string(),
                     generation: 1,
+                    key_epoch: 1,
                     version: 1,
                     sync_cursor: 1,
                 },

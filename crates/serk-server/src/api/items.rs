@@ -13,6 +13,8 @@
 //!   ゴミ箱に入れて保持期限を過ぎたものは [`purge_expired_trash`] が完全削除する
 //! - 作成では、クライアントが暗号化に使った Vault の世代（`vault_generation`）を照合する。
 //!   同じ ID で作り直した Vault（別の Vault Key）に、古い鍵で暗号化したアイテムを入れさせない
+//! - 作成と更新では、暗号化に使った鍵の世代（`key_epoch`）も照合する。ローテーションで
+//!   替わる前の Vault Key で暗号化したアイテムを入れさせない（ADR 0013）
 //! - 暗号文は 1 つにつき [`MAX_ITEM_ENVELOPE_LEN`] まで。更新は暗号文を 2 つ送るので、
 //!   本文の上限を作成の倍にしてある（[`CREATE_BODY_LIMIT`] / [`UPDATE_BODY_LIMIT`]）
 
@@ -26,7 +28,7 @@ use sqlx::{Sqlite, Transaction};
 use crate::AppState;
 use crate::api::auth::AuthUser;
 use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
-use crate::api::vaults::{byte_len, vault_pk, vault_pk_generation};
+use crate::api::vaults::{byte_len, check_key_epoch, vault_key_state, vault_pk};
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -220,6 +222,8 @@ pub struct CreateItem {
     pub revision: i64,
     /// 暗号化に使った Vault Key の Vault の世代（Vault の `generation`）。
     pub vault_generation: i64,
+    /// 暗号化に使った Vault Key の鍵の世代（Vault の `key_epoch`）。
+    pub key_epoch: i64,
 }
 
 pub async fn create(
@@ -233,11 +237,13 @@ pub async fn create(
     check_revision(req.revision, 1)?;
 
     let mut tx = db::begin_write(&state.pool).await?;
-    let (vpk, generation) = vault_pk_generation(&mut tx, user.user_id, &vault_id).await?;
+    let (vpk, generation, key_epoch) = vault_key_state(&mut tx, user.user_id, &vault_id).await?;
     if generation != req.vault_generation {
         // Vault が作り直されている。同期して新しい Vault Key で暗号化し直してもらう。
         return Err(ApiError::Conflict("vault_generation_mismatch"));
     }
+    // 鍵がローテーションされている。同期して新しい Vault Key で暗号化し直してもらう。
+    check_key_epoch(req.key_epoch, key_epoch)?;
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     let now = now_ms();
     let inserted = sqlx::query_scalar::<_, i64>(
@@ -290,6 +296,8 @@ pub struct UpdateItem {
     /// 更新前の中身を `serk_core::encrypt_item_revision`（版番号は更新前の `revision`）で
     /// 暗号化したもの。
     pub encrypted_revision: String,
+    /// 2 つの暗号文の暗号化に使った Vault Key の鍵の世代（Vault の `key_epoch`）。
+    pub key_epoch: i64,
 }
 
 pub async fn update(
@@ -304,13 +312,14 @@ pub async fn update(
     validate_item_envelope(&req.encrypted_revision)?;
 
     let mut tx = db::begin_write(&state.pool).await?;
-    let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    let (vpk, _, key_epoch) = vault_key_state(&mut tx, user.user_id, &vault_id).await?;
     let st = item_state(&mut tx, vpk, &item_id).await?;
     check_version(&st, expected)?;
     if st.deleted_at.is_some() {
         return Err(ApiError::Conflict("item_deleted"));
     }
     check_revision(req.revision, st.revision + 1)?;
+    check_key_epoch(req.key_epoch, key_epoch)?;
     let now = now_ms();
 
     // 更新前の中身を履歴に残す（revision_number は更新前の revision）。
@@ -334,6 +343,14 @@ pub async fn update(
     .bind(i64::from(state.settings.item_revision_limit))
     .execute(&mut *tx)
     .await?;
+    // 消えた履歴を暗号化し直した一時保存（保留中のローテーション、ADR 0013）も一緒に消す。
+    // 残すと、保留したまま編集を繰り返すあいだ、保持の上限を超えた暗号文がたまり続ける。
+    sqlx::query(PRUNE_STAGED_REVISIONS)
+        .bind(vpk)
+        .bind(st.pk)
+        .bind(st.pk)
+        .execute(&mut *tx)
+        .await?;
 
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     sqlx::query(
@@ -503,29 +520,117 @@ pub struct Revision {
     pub created_at: i64,
 }
 
+/// 消えた履歴の一時保存を消す。主キー（`vault_pk`, `item_pk`, `revision_number`）の先頭から
+/// 絞り、ほかの Vault の一時保存を読まない（書き込みのトランザクションを長引かせないため）。
+const PRUNE_STAGED_REVISIONS: &str =
+    "DELETE FROM vault_rotation_revisions WHERE vault_pk = ? AND item_pk = ? AND revision_number NOT IN (
+         SELECT revision_number FROM item_revisions WHERE item_pk = ?)";
+
+/// 履歴の 1 ページの件数の上限（`limit` の最大）。
+pub const MAX_REVISIONS_PAGE: u32 = 100;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RevisionsQuery {
+    /// この版番号より古い履歴だけを返す（前のページの最後の `revision_number`）。
+    pub before: Option<i64>,
+    /// 1 ページの件数（1〜[`MAX_REVISIONS_PAGE`]）。無ければすべて返す。
+    pub limit: Option<u32>,
+}
+
 /// 暗号化された履歴の一覧（新しい順）。
+///
+/// `limit` を付けるとページに分ける。続きがあれば `has_more` が `true` で、最後の
+/// `revision_number` を `before` に入れて続きを取る。履歴の暗号文は 1 つで最大 1.5 MiB あり、
+/// 保持の世代数を増やすと 1 つの応答が大きくなりすぎるため（ADR 0013）。
 pub async fn revisions(
     State(state): State<AppState>,
     user: AuthUser,
     Path((vault_id, item_id)): Path<(String, String)>,
+    Query(q): Query<RevisionsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    if q.limit.is_some_and(|n| n == 0 || n > MAX_REVISIONS_PAGE) {
+        return Err(ApiError::BadRequest("invalid_limit"));
+    }
     let mut tx = state.pool.begin().await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     let st = item_state(&mut tx, vpk, &item_id).await?;
-    let revisions: Vec<Revision> = sqlx::query_as(
+    // 続きがあるかを知るために 1 件多く取る。`limit` が無ければすべて。
+    let fetch = q.limit.map_or(-1, |n| i64::from(n) + 1);
+    let mut revisions: Vec<Revision> = sqlx::query_as(
         "SELECT revision_number, encrypted_payload, created_at FROM item_revisions
-         WHERE item_pk = ? ORDER BY revision_number DESC",
+         WHERE item_pk = ? AND revision_number < ? ORDER BY revision_number DESC LIMIT ?",
     )
     .bind(st.pk)
+    .bind(q.before.unwrap_or(i64::MAX))
+    .bind(fetch)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(serde_json::json!({ "revisions": revisions })))
+    let has_more = q
+        .limit
+        .is_some_and(|n| revisions.len() > usize::try_from(n).unwrap_or(usize::MAX));
+    if has_more {
+        revisions.pop();
+    }
+    Ok(Json(
+        serde_json::json!({ "revisions": revisions, "has_more": has_more }),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 消えた履歴の一時保存を消すクエリは、一時保存を主キーで探す（全件を読まない）。
+    #[tokio::test]
+    async fn pruning_staged_revisions_searches_by_primary_key() {
+        let pool = crate::db::connect_in_memory().await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {PRUNE_STAGED_REVISIONS}"))
+                .bind(1)
+                .bind(1)
+                .bind(1)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
+        assert!(
+            detail
+                .iter()
+                .any(|d| d.starts_with("SEARCH vault_rotation_revisions")),
+            "{detail:?}"
+        );
+        assert!(
+            !detail
+                .iter()
+                .any(|d| d.starts_with("SCAN vault_rotation_revisions")),
+            "{detail:?}"
+        );
+    }
+
+    /// アイテムの完全削除（外部キーの連鎖で `item_pk` から一時保存を消す）は、一時保存の
+    /// 両方のテーブルを索引で探す（全件を読まない）。
+    #[tokio::test]
+    async fn staged_rotation_rows_are_found_by_item() {
+        let pool = crate::db::connect_in_memory().await.unwrap();
+        for table in ["vault_rotation_items", "vault_rotation_revisions"] {
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE item_pk = ?"
+            ))
+            .bind(1)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
+            assert!(
+                detail
+                    .iter()
+                    .any(|d| d.starts_with(&format!("SEARCH {table} USING"))
+                        && d.contains("item_pk=?")),
+                "{detail:?}"
+            );
+        }
+    }
 
     /// 一覧の境目のクエリも、索引だけを番号順に読む。
     #[tokio::test]
