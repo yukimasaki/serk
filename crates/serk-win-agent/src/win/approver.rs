@@ -47,6 +47,8 @@ pub const SELF_CHECK_KEY_NAME: &str = "serk-approval-selfcheck-v1";
 const USAGE: &str = "使い方: serk-approver.exe [--self-check | --public-key]";
 
 pub fn main() -> ExitCode {
+    // WinRT のファクトリーのキャッシュが、ほかの部品の MTA の解体で無効にならないように（sys::keep_mta）
+    super::sys::keep_mta();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => serve(),
