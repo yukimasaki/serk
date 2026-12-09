@@ -63,14 +63,14 @@ export function AuthScreen({
 /** ログイン・新規登録・ロックの解除の画面の枠。ワイヤーフレームの「ログイン」の画面（#93）。 */
 function AuthLayout({ children }: { children: ReactNode }) {
   return (
-    <div className="grid min-h-dvh grid-rows-[auto_1fr] bg-surface-container max-[699px]:bg-surface">
-      <header className="px-7 py-6 max-[699px]:p-5">
+    <div className="grid min-h-dvh grid-rows-[auto_1fr] bg-surface-container max-[700px]:bg-surface">
+      <header className="px-7 py-6 max-[700px]:p-5">
         <span className="text-title-large-emphasized">serk</span>
       </header>
-      <main className="grid place-items-center px-5 pt-2 pb-18 max-[699px]:place-items-start max-[699px]:pt-6 max-[699px]:pb-10">
+      <main className="grid place-items-center px-5 pt-2 pb-18 max-[700px]:place-items-start max-[700px]:pt-6 max-[700px]:pb-10">
         <Card
           variant="elevated"
-          className="w-full max-w-[400px] gap-0 px-8 py-8 max-[699px]:mx-auto max-[699px]:rounded-none max-[699px]:bg-transparent max-[699px]:p-0 max-[699px]:shadow-none"
+          className="w-full max-w-[400px] gap-0 px-8 py-8 max-[700px]:mx-auto max-[700px]:rounded-none max-[700px]:bg-transparent max-[700px]:p-0 max-[700px]:shadow-none"
         >
           {children}
         </Card>

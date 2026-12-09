@@ -44,7 +44,8 @@ textarea {
   color: inherit;
 }
 
-input,
+/* 作り直した画面の M3E の部品（data-slot を持つ）には、ここの要素の決まりを当てない */
+input:not([data-slot="text-field"] input),
 select,
 textarea {
   width: 100%;
@@ -54,15 +55,15 @@ textarea {
   background: var(--legacy-surface);
 }
 
-input:focus-visible,
+input:not([data-slot="text-field"] input):focus-visible,
 select:focus-visible,
 textarea:focus-visible,
-button:focus-visible {
+button:not([data-slot]):focus-visible {
   outline: 2px solid var(--legacy-accent);
   outline-offset: 1px;
 }
 
-button {
+button:not([data-slot]) {
   padding: 0.4rem 0.8rem;
   border: 1px solid var(--legacy-border);
   border-radius: 6px;
@@ -71,11 +72,11 @@ button {
   white-space: nowrap;
 }
 
-button:hover:not(:disabled) {
+button:not([data-slot]):hover:not(:disabled) {
   background: var(--legacy-active);
 }
 
-button:disabled {
+button:not([data-slot]):disabled {
   opacity: 0.6;
   cursor: default;
 }

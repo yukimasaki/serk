@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Button } from "@/components/m3e/button";
 import { cn } from "@/lib/m3e/cn";
 
@@ -7,9 +7,12 @@ import { cn } from "@/lib/m3e/cn";
  *
  * - 1100px 以上：Vault・タグ（nav）／一覧（list）／詳細（detail）の 3 ペイン。詳細を開いていなければ 2 ペイン
  * - 700〜1099px：一覧と詳細の 2 ペイン。nav は上部のバーの［メニュー］から引き出す
- * - 699px 以下：1 ペイン。詳細を開いたら一覧を隠し、詳細の［戻る］で一覧に戻る
+ * - 700px 未満：1 ペイン。詳細を開いたら一覧を隠し、詳細の［戻る］で一覧に戻る
  *
  * どの幅でも 3 つのペインは DOM に置き、見せ方だけを CSS で変える（テストと支援技術から同じ構造に見えるように）。
+ *
+ * 引き出した nav はモーダルとして扱う：開いたら nav の最初の操作にフォーカスを移し、ほかの部分を inert にする。
+ * Esc・scrim・nav の中の `data-nav-pick` を持つ要素（Vault の選択など）で閉じ、フォーカスを［メニュー］に戻す。
  */
 export function AppShell({
   top,
@@ -33,20 +36,41 @@ export function AppShell({
   onBack: () => void;
 }) {
   const [navOpen, setNavOpen] = useState(false);
+  const navId = useId();
+  const menuRef = useRef<HTMLButtonElement>(null);
+  const navRef = useRef<HTMLDivElement>(null);
+  const wasOpen = useRef(false);
 
   useEffect(() => {
-    if (!navOpen) return;
+    if (!navOpen) {
+      // 閉じたら、フォーカスを［メニュー］に戻す（閉じた nav の中に残さない）
+      if (wasOpen.current) menuRef.current?.focus();
+      wasOpen.current = false;
+      return;
+    }
+    wasOpen.current = true;
+    navRef.current?.querySelector<HTMLElement>("button, a[href], input, select, textarea")?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setNavOpen(false);
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    // nav が列に戻る幅まで広げたら、引き出した状態（と、ほかの部分の inert）を解く
+    const wide = window.matchMedia?.("(min-width: 1100px)");
+    const onWide = () => {
+      if (wide?.matches) setNavOpen(false);
+    };
+    wide?.addEventListener("change", onWide);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      wide?.removeEventListener("change", onWide);
+    };
   }, [navOpen]);
 
-  // 引き出した nav の中でボタンやリンクを押したら、nav を閉じる（選んだ Vault の一覧が見えるように）。
+  // 引き出した nav で Vault などを選んだら閉じる（選んだ一覧が見えるように）。入力欄を開くだけのボタンでは閉じない。
   const closeOnPick = (e: MouseEvent) => {
-    if ((e.target as Element).closest("button, a")) setNavOpen(false);
+    if ((e.target as Element).closest("[data-nav-pick]")) setNavOpen(false);
   };
+  const inert = navOpen || undefined;
 
   return (
     <div
@@ -54,12 +78,17 @@ export function AppShell({
       data-detail-open={detailOpen || undefined}
       className="grid h-dvh grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_minmax(0,1fr)] bg-surface text-on-surface"
     >
-      <header className="flex min-h-16 items-center gap-2 border-b border-outline-variant bg-surface-container-low px-2 min-[700px]:px-4">
+      <header
+        inert={inert}
+        className="flex min-h-16 items-center gap-2 border-b border-outline-variant bg-surface-container-low px-2 min-[700px]:px-4"
+      >
         <Button
+          ref={menuRef}
           variant="ghost"
           size="icon"
           aria-label="メニュー"
           aria-expanded={navOpen}
+          aria-controls={navId}
           className="min-[1100px]:hidden"
           onClick={() => setNavOpen((v) => !v)}
         >
@@ -69,7 +98,7 @@ export function AppShell({
         <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">{top}</div>
       </header>
 
-      <div>{banner}</div>
+      <div inert={inert}>{banner}</div>
 
       <div
         className={cn(
@@ -89,24 +118,30 @@ export function AppShell({
           />
         )}
         <div
+          ref={navRef}
+          id={navId}
           data-slot="app-shell-nav"
           data-open={navOpen || undefined}
+          role={navOpen ? "dialog" : undefined}
+          aria-modal={navOpen || undefined}
+          aria-label={navOpen ? "Vault" : undefined}
           onClick={closeOnPick}
           className={cn(
             "min-h-0 overflow-y-auto bg-surface-container-low",
             // 1099px 以下：左から引き出す
-            "fixed inset-y-0 left-0 z-40 w-[min(320px,85vw)] -translate-x-full shadow-elevation-1 transition-transform duration-200 ease-emphasized",
+            "fixed inset-y-0 left-0 z-40 w-[min(320px,85vw)] -translate-x-full shadow-elevation-1 transition-[translate,visibility] duration-200 ease-emphasized",
             navOpen ? "translate-x-0" : "invisible",
             "min-[1100px]:visible min-[1100px]:static min-[1100px]:z-auto min-[1100px]:w-auto min-[1100px]:translate-x-0 min-[1100px]:border-r min-[1100px]:border-outline-variant min-[1100px]:shadow-none min-[1100px]:transition-none",
           )}
         >
           {nav}
         </div>
-        <div data-slot="app-shell-list" className={cn("min-h-0 min-w-0", detailOpen && "max-[699px]:hidden")}>
+        <div data-slot="app-shell-list" inert={inert} className={cn("min-h-0 min-w-0", detailOpen && "max-[700px]:hidden")}>
           {list}
         </div>
         <div
           data-slot="app-shell-detail"
+          inert={inert}
           className={cn(
             "flex min-h-0 min-w-0 flex-col bg-surface min-[700px]:border-l min-[700px]:border-outline-variant",
             !detailOpen && "hidden",

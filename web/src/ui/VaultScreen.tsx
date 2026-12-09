@@ -167,6 +167,7 @@ export function VaultScreen({
               <li key={v.id}>
                 <button
                   type="button"
+                  data-nav-pick
                   className={v.id === vaultId ? "nav-item active" : "nav-item"}
                   aria-current={v.id === vaultId ? "page" : undefined}
                   onClick={() => {
@@ -181,6 +182,7 @@ export function VaultScreen({
             <li>
               <button
                 type="button"
+                data-nav-pick
                 className={inTrash ? "nav-item active" : "nav-item"}
                 aria-current={inTrash ? "page" : undefined}
                 onClick={() => {
