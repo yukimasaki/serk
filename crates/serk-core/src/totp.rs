@@ -472,6 +472,18 @@ mod tests {
     }
 
     #[test]
+    fn ignores_the_fragment_and_rejects_long_values_before_reading() {
+        let t = Totp::parse("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP#digits=8").unwrap();
+        assert_eq!(t.digits(), 6);
+        // 上限を超える値は、Base32 として読める文字でも、読み始める前に断る。
+        let long = format!("{}{}", "A".repeat(TOTP_INPUT_MAX_LEN - 7), " ".repeat(8));
+        assert_eq!(
+            Totp::parse(&long).unwrap_err(),
+            Error::MalformedTotp("値が長すぎます")
+        );
+    }
+
+    #[test]
     fn remaining_counts_down_and_resets_at_the_boundary() {
         let t = Totp::parse("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap();
         assert_eq!(t.code_at(60).unwrap().remaining(), 30);

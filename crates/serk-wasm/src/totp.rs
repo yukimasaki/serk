@@ -88,6 +88,8 @@ mod tests {
     fn rejects_long_values_lone_surrogates_and_bad_times() {
         let long = "A".repeat(TOTP_INPUT_MAX_LEN + 1);
         let (len, units) = utf16(&long);
+        // 長すぎる値は WASM メモリに写さずに断る。
+        assert!(collect_utf16(len, units.clone()).is_none());
         assert!(parse(len, units).is_err());
 
         let mut units: Vec<u16> = "JBSWY3DPEHPK3PXP".encode_utf16().collect();
