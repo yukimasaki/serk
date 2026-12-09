@@ -27,6 +27,17 @@ const USAGE: &str =
 const MAX_ACCEPT_FAILURES: u32 = 50;
 
 pub fn main() -> ExitCode {
+    // サービスモード（ADR 0011）：SCM が `serk-win-agent.exe service run` で起動する
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("service") {
+        return match (args.next().as_deref(), args.next()) {
+            (Some("run"), None) => super::service_host::run(),
+            _ => {
+                eprintln!("使い方: serk-win-agent.exe service run（SCM が起動します）");
+                ExitCode::from(2)
+            }
+        };
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

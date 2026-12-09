@@ -11,6 +11,7 @@
 //! - [`pipe`]：Named Pipe の名前と DACL（SDDL）
 //! - [`approval`]：サービスモードの承認の要求・保留・署名の検証（ADR 0011）
 //! - [`users`]：サービスモードで、Windows の利用者（SID）ごとに状態を分ける表
+//! - [`svcdata`]：サービスモードのデータのフォルダの規則（所有者・DACL）と、そこに置くファイルの形式
 //!
 //! Windows だけの層は `win`（Named Pipe・Windows Hello・DPAPI）。
 //! 実行ファイルは `serk-win-agent.exe`（常駐エージェント）と `serk-wsl-bridge.exe`
@@ -24,6 +25,7 @@ pub mod policy;
 pub mod protocol;
 pub mod sealed;
 pub mod service;
+pub mod svcdata;
 pub mod users;
 
 // Win32 / WinRT の呼び出しには unsafe が要る。unsafe はこのモジュールの中だけに閉じる。

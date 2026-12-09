@@ -30,7 +30,8 @@ use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use super::sys::{
-    OwnedHandle, SecurityDescriptor, TokenUserBuf, current_user, token_user, win_err,
+    OwnedHandle, SecurityDescriptor, SidBuf, TokenUserBuf, current_user, token_session_id,
+    token_user, win_err,
 };
 
 /// パイプの送受信バッファの大きさ。バイト単位のパイプなので、これより長い行も、相手が読み進めるあいだに
@@ -124,6 +125,55 @@ pub fn client_is_user(pipe: &File, me: &TokenUserBuf) -> Result<bool, String> {
         token_user(token.0)?
     };
     Ok(client.same_user(me))
+}
+
+/// パイプの相手（クライアント）のトークンの、ユーザーの SID とセッション ID を読む（サービスモード）。
+///
+/// [`client_is_user`] と同じく、識別レベルで偽装してスレッドのトークンを読み、すぐに戻す。
+/// セッションは相手のプロセスからではなくトークンから読む（サービスは利用者のプロセスを開けないため）。
+pub fn client_identity(pipe: &File) -> Result<(String, u32), String> {
+    let handle = HANDLE(pipe.as_raw_handle());
+    // SAFETY: 偽装したら、結果にかかわらず必ず RevertToSelf する。戻せなければプロセスを止める
+    unsafe {
+        ImpersonateNamedPipeClient(handle)
+            .map_err(|e| win_err("ImpersonateNamedPipeClient", &e))?;
+        let mut token = HANDLE::default();
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+        if RevertToSelf().is_err() {
+            std::process::abort();
+        }
+        opened.map_err(|e| win_err("OpenThreadToken", &e))?;
+        let token = OwnedHandle(token);
+        let sid = token_user(token.0)?.sid_string()?;
+        let session = token_session_id(token.0)?;
+        Ok((sid, session))
+    }
+}
+
+/// 開いたパイプの所有者が `service`（`NT SERVICE\serk-agent` の SID）かを確かめる
+/// （ブリッジ側。ADR 0011 の 2）。
+pub fn owner_is_service(pipe: &File, service: &SidBuf) -> Result<bool, String> {
+    // SAFETY: 返された記述子は LocalFree で解放する。owner はその記述子の中を指す
+    unsafe {
+        let mut owner = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let rc = GetSecurityInfo(
+            HANDLE(pipe.as_raw_handle()),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        );
+        if rc.is_err() {
+            return Err(format!("GetSecurityInfo: win32 error {}", rc.0));
+        }
+        let same = !owner.0.is_null() && service.equals(owner);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        Ok(same)
+    }
 }
 
 /// 開いたハンドルが Named Pipe のクライアント側か（普通のファイルや、サーバー側ではないか）。

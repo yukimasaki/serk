@@ -110,9 +110,20 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 ## サービスモード（プロトコル v2、ADR 0011）
 
 [ADR 0011](../../docs/adr/0011-isolate-win-agent-from-same-user-code.md) のサービスモードでは、エージェントを仮想アカウント
-`NT SERVICE\serk-agent` の Windows サービスとして動かす。OS に依存しない層（`approval`・`users`・`service` の
-`Service::into_signed`）はできている。サービスの入口・パイプ・データのフォルダ（#40 の続き）、承認ヘルパー（#41）、
-ブリッジと CLI（#42）はまだ無い。
+`NT SERVICE\serk-agent` の Windows サービスとして動かす。SCM が `serk-win-agent.exe service run` で起動する
+（`win::service_host`）。サービスの登録・`enroll`・実機の自己テスト（#40 の続き）、承認ヘルパー（#41）、ブリッジと CLI（#42）は
+まだ無い。
+
+- データのフォルダは `%ProgramData%\serk\agent\<利用者の SID>\`（`svcdata` に形式と規則）。サービスは起動のたびに
+  `%ProgramData%\serk\` と `agent\` を、初めて接続してきた利用者のフォルダをそのときに確かめる。リパースポイントでないこと、
+  所有者がサービスの SID・`SY`・`BA`・`TrustedInstaller` のどれかであること、DACL がそれ以外に書き込み・`WRITE_DAC`・
+  `WRITE_OWNER`・削除を許していないこと。`%ProgramData%\serk\` か `agent\` が通らなければ起動しない（理由はイベントログの
+  アプリケーション、ソース `serk-agent`）。利用者のフォルダが通らなければ、その利用者の要求に `internal` を返す
+- 利用者のフォルダに `enrollment.json` が無ければ、登録していない利用者として扱う。中のファイルは
+  `FILE_FLAG_OPEN_REPARSE_POINT` で開き、リパースポイントなら使わない
+- アンロック鍵（`unlock-key.dpapi`、先頭は `SERKLUK2`）は、サービスのアカウントの DPAPI で守る（エントロピーなし）。
+  `policy.mac` と `agent.lock` は作らない
+- サービスを止める（`STOP`・`SHUTDOWN`）と、全利用者をロックしてゼロ化する。ログオフしたセッションから接続してきた利用者はロックする
 
 - パイプは `\\.\pipe\serk-agent` の 1 つ。SDDL は `D:P(A;;GA;;;<サービスの SID>)(A;;GA;;;SY)(A;;0x12019b;;;AU)`
   （`pipe::service_pipe_sddl`）。接続ごとに相手のトークンから SID を取り、`UserTable` でその利用者の状態にだけ渡す

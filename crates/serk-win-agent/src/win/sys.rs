@@ -7,7 +7,8 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    EqualSid, GetTokenInformation, LookupAccountNameW, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -96,7 +97,8 @@ pub fn current_user_sid_string() -> Result<String, String> {
     current_user()?.sid_string()
 }
 
-fn sid_to_string(sid: PSID) -> Result<String, String> {
+/// SID を `S-1-…` の文字列にする。
+pub fn sid_to_string(sid: PSID) -> Result<String, String> {
     // SAFETY: sid は有効な SID。返された文字列は LocalFree で解放する
     unsafe {
         let mut s = PWSTR::null();
@@ -104,6 +106,85 @@ fn sid_to_string(sid: PSID) -> Result<String, String> {
         let out = s.to_string().map_err(|e| e.to_string());
         let _ = LocalFree(Some(HLOCAL(s.0 as *mut c_void)));
         out
+    }
+}
+
+/// トークンのセッション ID。
+pub fn token_session_id(token: HANDLE) -> Result<u32, String> {
+    let mut id = 0u32;
+    let mut len = 0u32;
+    // SAFETY: token は TOKEN_QUERY で開いたトークン。id は u32 の大きさ
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenSessionId,
+            Some(&mut id as *mut u32 as *mut c_void),
+            size_of::<u32>() as u32,
+            &mut len,
+        )
+        .map_err(|e| win_err("GetTokenInformation(TokenSessionId)", &e))?;
+    }
+    Ok(id)
+}
+
+/// SID を入れたバッファ。
+pub struct SidBuf(Vec<u64>);
+
+// SID はただのバイト列で、作ったあとは読むだけなので、スレッドをまたいで共有してよい
+unsafe impl Send for SidBuf {}
+unsafe impl Sync for SidBuf {}
+
+impl SidBuf {
+    pub fn psid(&self) -> PSID {
+        PSID(self.0.as_ptr() as *mut c_void)
+    }
+
+    pub fn equals(&self, other: PSID) -> bool {
+        // SAFETY: どちらも有効な SID を指す
+        unsafe { EqualSid(self.psid(), other).is_ok() }
+    }
+
+    pub fn to_string_sid(&self) -> Result<String, String> {
+        sid_to_string(self.psid())
+    }
+}
+
+/// アカウントの名前（例：`NT SERVICE\serk-agent`）から SID を引く。
+pub fn lookup_account_sid(name: &str) -> Result<SidBuf, String> {
+    let wide = HSTRING::from(name);
+    let mut sid_len = 0u32;
+    let mut dom_len = 0u32;
+    let mut use_ = SID_NAME_USE::default();
+    // SAFETY: 1 回目は大きさを得るために失敗させる。2 回目は得た大きさのバッファを渡す
+    unsafe {
+        let _ = LookupAccountNameW(
+            PCWSTR::null(),
+            &wide,
+            None,
+            &mut sid_len,
+            None,
+            &mut dom_len,
+            &mut use_,
+        );
+        if sid_len == 0 {
+            return Err(win_err(
+                "LookupAccountNameW",
+                &windows::core::Error::from_thread(),
+            ));
+        }
+        let mut sid = vec![0u64; (sid_len as usize).div_ceil(8)];
+        let mut dom = vec![0u16; dom_len as usize + 1];
+        LookupAccountNameW(
+            PCWSTR::null(),
+            &wide,
+            Some(PSID(sid.as_mut_ptr() as *mut c_void)),
+            &mut sid_len,
+            Some(PWSTR(dom.as_mut_ptr())),
+            &mut dom_len,
+            &mut use_,
+        )
+        .map_err(|e| win_err("LookupAccountNameW", &e))?;
+        Ok(SidBuf(sid))
     }
 }
 
@@ -115,6 +196,15 @@ unsafe impl Send for SecurityDescriptor {}
 unsafe impl Sync for SecurityDescriptor {}
 
 impl SecurityDescriptor {
+    /// この記述子を付ける `SECURITY_ATTRIBUTES`（記述子より長く使わない）。
+    pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0.0,
+            bInheritHandle: false.into(),
+        }
+    }
+
     pub fn from_sddl(sddl: &str) -> Result<Self, String> {
         let wide = HSTRING::from(sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
