@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod approver;
+mod attention;
 pub mod bridge;
 mod confirm;
 mod dpapi;
