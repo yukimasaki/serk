@@ -60,6 +60,13 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
         </select>
       </div>
       <ClipboardReadRow />
+      <div className="settings-row">
+        <span>ライセンス</span>
+        {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
+        <a href="/THIRD-PARTY-NOTICES.txt" target="_blank" rel="noopener noreferrer">
+          第三者ライセンス
+        </a>
+      </div>
     </section>
   );
 }

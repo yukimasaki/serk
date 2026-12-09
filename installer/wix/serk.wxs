@@ -72,7 +72,8 @@
         <Component Id="WebView2Loader">
           <File Id="WebView2LoaderDll" Source="$(var.BinDir)\WebView2Loader.dll" KeyPath="yes" />
         </Component>
-        <!-- 第三者ライセンスの一覧（WebView2 SDK、画面に埋め込んだ React など） -->
+        <!-- 第三者ライセンスの一覧（Rust の crate、画面に埋め込んだ npm のパッケージ、WebView2 SDK など）。
+             リリースのビルドが third-party/generate.mjs で作る（#120） -->
         <Component Id="ThirdPartyNotices">
           <File Id="ThirdPartyNoticesTxt" Source="$(var.BinDir)\THIRD-PARTY-NOTICES.txt" KeyPath="yes" />
         </Component>

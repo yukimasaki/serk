@@ -73,6 +73,13 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build:approval
+      # 第三者ライセンスの一覧（Rust の crate と、承認の画面の npm のパッケージ）を、この依存から作る（#120）。
+      # third-party/about.toml に無いライセンスの部品が入っていると、ここで落ちる
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: 第三者ライセンスの一覧を作る
+        run: bun third-party/generate.mjs --profile windows --out dist-win/THIRD-PARTY-NOTICES.txt
       - name: cargo build --release（serk-win-agent、feature webview-ui）
         # 実行ファイルの版（VERSIONINFO）を MSI の版にそろえる。版の無いファイルは、更新日時しだいで
         # MSI が上書きしないことがあるため
@@ -85,7 +92,6 @@ jobs:
       - name: 配るファイルを集める（WebView2 のローダーと第三者ライセンスの一覧を含む）
         run: |
           out=target/x86_64-pc-windows-gnu/release
-          mkdir -p dist-win
           cp "$out"/serk-win-agent.exe "$out"/serk-wsl-bridge.exe "$out"/serk-approver.exe dist-win/
           # 今回のビルドで webview2-com-sys のビルドスクリプトが写したローダー（その OUT_DIR の x64）だけを使う。
           # キャッシュに前の版のフォルダが残っていても見ない。決めた版（SHA-256）であることを確かめる
@@ -98,7 +104,6 @@ jobs:
           loader="${out_dirs[0]}/x64/WebView2Loader.dll"
           echo "$WEBVIEW2_LOADER_SHA256  $loader" | sha256sum -c -
           cp "$loader" dist-win/WebView2Loader.dll
-          cp installer/THIRD-PARTY-NOTICES.txt dist-win/
       - name: 実行ファイルが WebView2Loader.dll を import していないか
         # ローダーは画面を出すときだけ動的に読み込む。サービスのプロセスに読み込ませない（#67）
         run: |
@@ -191,6 +196,13 @@ jobs:
           path: bin
       - name: cargo build --release（serk-cli）
         run: cargo build --release --locked -p serk-cli
+      # 第三者ライセンスの一覧（serk-cli と、同梱する serk-wsl-bridge.exe の crate）。許していないライセンスが入ると落ちる（#120）
+      - uses: oven-sh/setup-bun@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: 第三者ライセンスの一覧を作る
+        run: bun third-party/generate.mjs --profile linux-cli --out THIRD-PARTY-NOTICES.txt
       - name: tar.gz にまとめる
         run: |
           version="${{ needs.version.outputs.version }}"
@@ -198,7 +210,7 @@ jobs:
           mkdir -p "dist/$name"
           cp target/release/serk "dist/$name/"
           cp bin/serk-wsl-bridge.exe "dist/$name/"
-          cp LICENSE "dist/$name/"
+          cp LICENSE THIRD-PARTY-NOTICES.txt "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
       - uses: actions/upload-artifact@v4
         with:

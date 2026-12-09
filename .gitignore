@@ -26,3 +26,7 @@ Thumbs.db
 .vscode/
 .idea/
 web/src/wasm/pkg/
+
+# 第三者ライセンスの一覧（third-party/generate.mjs がビルドのときに作る。#120）
+web/public/THIRD-PARTY-NOTICES.txt
+extension/public/THIRD-PARTY-NOTICES.txt

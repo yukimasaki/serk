@@ -94,8 +94,17 @@ jobs:
         run: bun run lint
       - name: test
         run: bun run test
+      # 第三者ライセンスの一覧を、WebUI の配信物（dist/THIRD-PARTY-NOTICES.txt）に入れる（#120）
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: 第三者ライセンスの一覧を作る
+        working-directory: .
+        run: bun third-party/generate.mjs --profile server --out web/public/THIRD-PARTY-NOTICES.txt
       - name: build
         run: bun run build
+      - name: 一覧が dist に入ったか
+        run: test -s dist/THIRD-PARTY-NOTICES.txt
       # 承認と解錠の画面（#67）。serk-win-agent の feature webview-ui が埋め込む
       - name: build:approval
         run: bun run build:approval
@@ -145,8 +154,17 @@ jobs:
         run: bun run lint
       - name: test
         run: bun run test
+      # 第三者ライセンスの一覧を、拡張の配布物（.output/chrome-mv3/THIRD-PARTY-NOTICES.txt）に入れる（#120）
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: 第三者ライセンスの一覧を作る
+        working-directory: .
+        run: bun third-party/generate.mjs --profile extension --out extension/public/THIRD-PARTY-NOTICES.txt
       - name: build
         run: bun run build
+      - name: 一覧が拡張に入ったか
+        run: test -s .output/chrome-mv3/THIRD-PARTY-NOTICES.txt
       # e2e：ビルドした拡張を Chromium に読み込ませ、手元の serk-server に対して通す。
       # 拡張・共有する WebUI のコード・serk-wasm・serk-core・serk-server を変えたときだけ走らせる
       # （それらのビルドに効く Cargo.lock・Cargo.toml・rust-toolchain.toml・WASM のビルドのスクリプトと、
@@ -206,3 +224,24 @@ jobs:
           curl -fsS http://127.0.0.1:8080/api/v1/health | grep -q '"status":"ok"'
           curl -fsS http://127.0.0.1:8080/ | grep -q '<div id="root">'
           kill %1
+
+  third-party:
+    name: 第三者ライセンス（許していないライセンスの検査）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - uses: oven-sh/setup-bun@v2
+      - name: bun install（web・extension）
+        run: |
+          (cd web && bun install --frozen-lockfile)
+          (cd extension && bun install --frozen-lockfile)
+      # 配布物ごとの一覧を作れること。third-party/about.toml の accepted に無いライセンスの部品が入っていたら落ちる
+      - name: 一覧の検査
+        run: bun third-party/generate.mjs --check

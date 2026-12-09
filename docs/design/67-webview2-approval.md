@@ -275,7 +275,7 @@ Loading ──ready──▶ Shown ──choose(approve|timed)、ガード外、
 - **インストール後の検査の許可リスト（`crates/serk-win-agent/src/svcdata.rs` の `INSTALL_FILES`）に、`WebView2Loader.dll` とサードパーティの告知のファイルを足す。** 足さないと、`installer verify`（`check_install_entries`）が知らないファイルとして断り、MSI がロールバックする。ファイルの所有者と DACL の確かめは、今の 3 つの実行ファイルと同じものを当てる（`serk-win-setup` の、置くファイルの数を確かめるテストも合わせて直す）
 - `release.yml` の `windows-exe` で、`webview2-com-sys` が同梱している `WebView2Loader.dll`（`OUT_DIR` に写される）を artifact に足す。crate の版と DLL の版がずれないよう、DLL は crate のものだけを使い、別のところから取ってこない
 - **3-3 の予備（`webview2-com-sys` を使わず、`windows-bindgen` で型を作る）に移ったときは、`OUT_DIR` に DLL ができない。** そのときは、型の生成に使った WebView2 SDK と同じ版の NuGet のパッケージ（`Microsoft.Web.WebView2`）を、版を固定して取り、SHA-256 を照らしてから、中の `build/native/x64/WebView2Loader.dll` を artifact に足す。版とハッシュは、リポジトリの 1 つのファイルに書き、型の生成とこの取得の両方がそこから読む（版がずれないように）
-- `WebView2Loader.dll` は Microsoft のバイナリで、WebView2 SDK のライセンスで再頒布できる。配布物に入れると決めた（13）。WebView2 SDK のライセンスの文を、配布物（MSI と `serk-setup.exe`）の第三者ライセンスの一覧に足す
+- `WebView2Loader.dll` は Microsoft のバイナリで、WebView2 SDK のライセンスで再頒布できる。配布物に入れると決めた（13）。WebView2 SDK のライセンスの文を、配布物（MSI と `serk-setup.exe`）の第三者ライセンスの一覧に足す（一覧は #120 から、`third-party/generate.mjs` がビルドのたびに作る。WebView2 SDK の文は `third-party/static/webview2.txt`。`docs/release.md` の「第三者ライセンスの一覧」）
 - MSI を使わずに user モードで動かす端末でも、`serk-win-agent.exe` と同じフォルダに `WebView2Loader.dll` が無ければ、10 のとおり TaskDialog に戻す（止めない）。user モードの配り方で DLL を一緒に置くかは、配り方を決めるときに合わせる
 - WebView2 のユーザーデータのフォルダ（`%LOCALAPPDATA%\serk\webview2\`）は利用者ごとの場所なので、マシン単位の MSI のアンインストールでは消さない。InPrivate で作るので、中身は実行環境の設定などに限られる
 - `serk-setup.exe`（MSI を埋め込んだもの）は画面を変えない。WebView2 には依存しない

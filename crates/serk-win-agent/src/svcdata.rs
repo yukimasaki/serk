@@ -68,7 +68,7 @@ pub const INSTALL_DIR: &str = "serk";
 pub const AGENT_EXE: &str = "serk-win-agent.exe";
 /// `%ProgramFiles%\serk\` に置く実行ファイル（承認ヘルパーは #41）。開発用の `service install` は、これを必ず写す。
 pub const INSTALL_EXES: &[&str] = &[AGENT_EXE, "serk-wsl-bridge.exe", "serk-approver.exe"];
-/// 第三者ライセンスの一覧（`installer/THIRD-PARTY-NOTICES.txt`）。MSI が実行ファイルと一緒に置く。
+/// 第三者ライセンスの一覧。リリースのビルドが `third-party/generate.mjs` で作り（#120）、MSI が実行ファイルと一緒に置く。
 pub const THIRD_PARTY_NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
 /// MSI が `%ProgramFiles%\serk\` に置くもの：実行ファイル、WebView2 のローダー（承認の画面。#67）、
 /// 第三者ライセンスの一覧。`installer prepare`・`verify` は、ここに無いものを断る。
