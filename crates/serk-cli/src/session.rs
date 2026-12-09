@@ -790,10 +790,10 @@ pub(crate) fn forget_tag_keys(link: &mut Link, tag: &str) -> Result<agent::Forgo
             "Windows のエージェントが動いていないので、エージェントに預けた鍵を消せませんでした"
                 .to_owned()
         }
-        AgentError::Denied => {
-            "エージェントで鍵の削除が承認されなかったので、エージェントに預けた鍵は残っています"
-                .to_owned()
-        }
+        AgentError::Denied { detail } => format!(
+            "エージェントで鍵の削除が承認されなかったので、エージェントに預けた鍵は残っています{}",
+            detail.map(|d| format!("（{d}）")).unwrap_or_default()
+        ),
         e => format!("エージェントに預けた鍵を消せませんでした（{e}）"),
     })
 }
@@ -1048,7 +1048,14 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
             policy_notice(s.policy_trusted);
         }
         "approve-policy" => {
-            link.approve_policy()?;
+            // 一覧に無い Vault を名前で出せるよう、端末鍵で暗号化した名前の一覧を添える
+            let device = keys::device_key_id(&account.tag);
+            let names = account
+                .agent
+                .as_ref()
+                .and_then(|a| a.sealed_vault_names.as_deref())
+                .map(|sealed| (device.as_str(), sealed));
+            link.approve_policy(names)?;
             println!("ポリシーを承認しました。");
         }
         _ => anyhow::bail!("不明な操作です"),

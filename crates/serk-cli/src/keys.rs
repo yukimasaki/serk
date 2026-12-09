@@ -51,7 +51,8 @@ pub fn vault_key_id(tag: &str, vault: &CachedVault) -> String {
     format!("{tag}:v:{hex}")
 }
 
-/// 端末鍵で暗号化するものの `item_id`。
+/// 端末鍵で暗号化するものの `item_id`。エージェントは承認画面の文面とポリシーの要約に、この値と
+/// 版番号（[`DEVICE_SEALED_REVISION`]）を使うので、変えるときはエージェントの側もそろえる。
 pub const SEALED_SECRET_KEY: &str = "secret-key";
 pub const SEALED_VAULT_NAMES: &str = "vault-names";
 
