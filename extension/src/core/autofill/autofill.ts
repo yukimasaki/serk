@@ -71,7 +71,9 @@ export const DESTINATION_CHANGED = "送信先が変わったため、入力し�
 export const FIELD_MISSING = "入力欄が見つからないため、入力しませんでした。";
 export const ITEM_MISSING = "ログイン情報が見つかりません。";
 export const NOT_SUBMITTED: Record<string, string> = {
-  noForm: "入力しました。このページのフォームは拡張から送信できないため、送信していません。",
+  noForm: "入力しました。サイトのボタンで送信してください。",
+  noAction: "入力しました。サイトのボタンで送信してください。",
+  insecure: "入力しました。送信先が暗号化されていない接続（http）に変わったため、送信していません。",
   method: "入力しました。POST 以外のフォームのため、送信していません。",
   destinationChanged: "入力しました。送信先が変わったため、送信していません。",
   unsupported: "入力しました。このフォームは拡張から送信できないため、送信していません。",
@@ -87,6 +89,8 @@ type Binding = {
   token: string;
   vaultId: string;
   itemId: string;
+  /** 候補を出したときの送り先が http だったか。 */
+  httpDestination: boolean;
   epoch: number;
   createdAt: number;
 };
@@ -187,6 +191,7 @@ export class Autofill {
           token: field.token,
           vaultId: item.vaultId,
           itemId: item.id,
+          httpDestination: field.destination !== null && isInsecure([field.destination]),
           epoch,
           createdAt: this.now(),
         });
@@ -198,7 +203,7 @@ export class Autofill {
           title: item.title,
           host: top === host ? host : `${top} › ${host}`,
           insecure: isInsecure([...urls, field.destination]),
-          submit: !item.fillOnly,
+          submit: !item.fillOnly && field.destination !== null && field.explicit,
           rank: m === "host" ? 0 : 1,
         });
       }
@@ -248,6 +253,14 @@ export class Autofill {
     // 候補を出してから、ここまでのあいだにロック・ログアウトがあれば渡さない。
     if (source.epoch() !== b.epoch) throw new UserError(CANDIDATE_EXPIRED);
 
+    // 送るかどうか。http の送り先に送るのは、トップのページが http で、候補を出したときから送り先が http だった
+    // ときだけ（https のページから http への送信と、候補のあとに http に変えられた送り先には送らない）。
+    let notSubmitted: "noAction" | "insecure" | "noForm" | null = null;
+    if (dest.destination === null) notSubmitted = "noForm";
+    else if (!dest.explicit) notSubmitted = "noAction";
+    else if (isInsecure([dest.destination]) && !(b.httpDestination && isInsecure([chain[0]!.url]))) notSubmitted = "insecure";
+    const submit = !item.fillOnly && notSubmitted === null;
+
     let result: FillResult | null;
     try {
       result = parseFillResult(
@@ -257,7 +270,7 @@ export class Autofill {
           destination: dest.destination,
           username: item.login.username,
           password: item.login.password,
-          submit: !item.fillOnly && dest.destination !== null,
+          submit,
         }),
       );
     } catch {
@@ -269,7 +282,7 @@ export class Autofill {
       case "submitted":
         return { done: true, message: null };
       case "filled":
-        return item.fillOnly ? { done: true, message: null } : { done: false, message: NOT_SUBMITTED.noForm! };
+        return item.fillOnly || notSubmitted === null ? { done: true, message: null } : { done: false, message: NOT_SUBMITTED[notSubmitted]! };
       case "filledNotSubmitted":
         return { done: false, message: NOT_SUBMITTED[result.reason]! };
       case "destinationChanged":

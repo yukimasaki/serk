@@ -12,7 +12,8 @@ export default defineConfig({
   manifest: {
     name: "serk",
     description: "serk のログイン情報を使うためのブラウザ拡張",
-    minimum_chrome_version: "120",
+    // 127 で Mutation Events が無くなった（写しを作って送るあいだに、ページの同期の処理が走らない。ADR 0014 の 4）。
+    minimum_chrome_version: "127",
     // webNavigation：候補を出すフレームと、トップから入力欄までのフレームの URL・ドキュメントの ID を、
     // content script の申告ではなくブラウザから取る（ADR 0014 の 4）。
     permissions: ["storage", "alarms", "idle", "webNavigation"],

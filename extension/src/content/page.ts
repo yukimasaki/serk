@@ -122,6 +122,13 @@ export function destinationOf(form: HTMLFormElement): string {
   return formAction(form);
 }
 
+/** 送り先を属性で書いているか（送るボタンの `formaction`、無ければフォームの `action` が空でない）。 */
+export function hasExplicitDestination(form: HTMLFormElement): boolean {
+  const s = findSubmitter(form);
+  if (s && hasAttribute.call(s, "formaction")) return (getAttribute.call(s, "formaction") ?? "").trim() !== "";
+  return (getAttribute.call(form, "action") ?? "").trim() !== "";
+}
+
 function methodOf(form: HTMLFormElement): string {
   const s = findSubmitter(form);
   return s && hasAttribute.call(s, "formmethod") ? submitterMethod(s) : formMethod(form);
@@ -204,14 +211,17 @@ export class PageAgent {
     const token = this.newToken();
     this.fields.set(token, password);
     const form = inputForm(password);
-    return { origin: this.origin(), field: { token, destination: form ? destinationOf(form) : null } };
+    return {
+      origin: this.origin(),
+      field: { token, destination: form ? destinationOf(form) : null, explicit: form ? hasExplicitDestination(form) : false },
+    };
   }
 
   destination(token: string): DestinationResult {
     const field = this.fields.get(token);
-    if (!field || !isUsable(field)) return { found: false, destination: null };
+    if (!field || !isUsable(field)) return { found: false, destination: null, explicit: false };
     const form = inputForm(field);
-    return { found: true, destination: form ? destinationOf(form) : null };
+    return { found: true, destination: form ? destinationOf(form) : null, explicit: form ? hasExplicitDestination(form) : false };
   }
 
   /** 値を入れる（`msg.submit` なら送る）。受け取った値は、終わったら参照を外す。 */
@@ -243,6 +253,9 @@ export class PageAgent {
     this.fields.clear();
     if (!msg.submit) return { result: "filled" };
     if (!form || msg.destination === null) return { result: "filledNotSubmitted", reason: "noForm" };
+    // 送り先を属性で書いていないフォームは、JavaScript で送るサイト（SPA）のことが多い。写しを送るとページの送信の
+    // 処理が走らずにサインインを壊すので、送らない（利用者がサイトのボタンで送る）。
+    if (!hasExplicitDestination(form)) return { result: "filledNotSubmitted", reason: "noAction" };
     if (methodOf(form) !== "post") return { result: "filledNotSubmitted", reason: "method" };
     const enctype = enctypeOf(form);
     const acceptCharset = getAttribute.call(form, "accept-charset");

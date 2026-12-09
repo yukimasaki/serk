@@ -711,8 +711,8 @@ describe("候補と入力（ADR 0014 の 4）", () => {
       getAllFrames: async () => [{ frameId: 0, parentFrameId: -1, url: "https://example.com/login", documentId: "d0", documentLifecycle: "active" }],
       send: async (_tab, _frame, documentId, message) => {
         sent.push({ documentId, message: { ...message } });
-        if (message.serk === "scan") return { origin: "https://example.com", field: { token: "t", destination: "https://example.com/session" } };
-        if (message.serk === "destination") return { found: true, destination: "https://example.com/session" };
+        if (message.serk === "scan") return { origin: "https://example.com", field: { token: "t", destination: "https://example.com/session", explicit: true } };
+        if (message.serk === "destination") return { found: true, destination: "https://example.com/session", explicit: true };
         return { result: message.submit ? "submitted" : "filled" };
       },
     };

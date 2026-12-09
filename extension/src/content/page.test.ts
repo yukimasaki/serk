@@ -84,7 +84,7 @@ describe("PageAgent.scan", () => {
     load(form());
     expect(agent().scan()).toEqual({
       origin: "https://login.example.com",
-      field: { token: "tok1", destination: "https://login.example.com/session" },
+      field: { token: "tok1", destination: "https://login.example.com/session", explicit: true },
     });
   });
 
@@ -196,6 +196,16 @@ describe("PageAgent.fill", () => {
     const { field } = a.scan();
     expect(a.fill(fillMsg(field!.token, field!.destination))).toEqual({ result: "destinationChanged" });
     expect(value("password")).toBe("");
+    expect(submitted).toEqual([]);
+  });
+
+  it("action の属性が無いフォームは、送り先をページの URL と答え、入れるだけにする", () => {
+    load(form("/session").replace(` action="/session"`, ""));
+    const a = agent();
+    const { field } = a.scan();
+    expect(field).toMatchObject({ destination: document.URL, explicit: false });
+    expect(a.fill(fillMsg(field!.token, field!.destination))).toEqual({ result: "filledNotSubmitted", reason: "noAction" });
+    expect(value("password")).toBe("pw-1");
     expect(submitted).toEqual([]);
   });
 

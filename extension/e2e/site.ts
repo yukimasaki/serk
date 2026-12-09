@@ -63,6 +63,9 @@ export async function startSite(): Promise<Site> {
         switch (path) {
           case "/login":
             return html(loginForm("/session"));
+          // action の属性が無いフォーム（JavaScript で送るサイトに多い）。
+          case "/no-action":
+            return html(loginForm("/session").replace(' action="/session"', ""));
           case "/other-action":
             return html(loginForm(collect));
           // ページの `submit` の処理が送り先を書き換える（拡張は submit イベントを起こさずに送る）。

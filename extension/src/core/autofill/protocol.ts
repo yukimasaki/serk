@@ -39,6 +39,8 @@ export type ScanResult = {
     token: string;
     /** フォームの送り先。フォームに属さなければ `null`。 */
     destination: string | null;
+    /** 送り先をフォームの `action`（または送るボタンの `formaction`）の属性で書いているか。 */
+    explicit: boolean;
   } | null;
 };
 
@@ -46,6 +48,8 @@ export type DestinationResult = {
   /** 入力欄が無くなった・見えなくなったら `false`。 */
   found: boolean;
   destination: string | null;
+  /** 送り先を属性で書いているか（`ScanResult` と同じ）。 */
+  explicit: boolean;
 };
 
 /**
@@ -64,8 +68,9 @@ export type FillResult =
  * - `method`：POST ではない（GET では値が URL に入る）
  * - `destinationChanged`：入れたあとに送り先が変わった
  * - `unsupported`：送れない中身（ファイルなど）がある
+ * - `noAction`：フォームに `action`（送るボタンに `formaction`）の属性が無い（JavaScript で送るサイトのため、送らない）
  */
-export type NotSubmittedReason = "noForm" | "method" | "destinationChanged" | "unsupported";
+export type NotSubmittedReason = "noForm" | "method" | "destinationChanged" | "unsupported" | "noAction";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -95,17 +100,18 @@ export function parseScanResult(value: unknown): ScanResult | null {
   const f = value.field;
   if (!isObject(f) || typeof f.token !== "string") return null;
   if (f.destination !== null && typeof f.destination !== "string") return null;
-  return { origin: value.origin, field: { token: f.token, destination: f.destination as string | null } };
+  if (typeof f.explicit !== "boolean") return null;
+  return { origin: value.origin, field: { token: f.token, destination: f.destination as string | null, explicit: f.explicit } };
 }
 
 export function parseDestinationResult(value: unknown): DestinationResult | null {
-  if (!isObject(value) || typeof value.found !== "boolean") return null;
+  if (!isObject(value) || typeof value.found !== "boolean" || typeof value.explicit !== "boolean") return null;
   if (value.destination !== null && typeof value.destination !== "string") return null;
-  return { found: value.found, destination: value.destination as string | null };
+  return { found: value.found, destination: value.destination as string | null, explicit: value.explicit };
 }
 
 const RESULTS = new Set(["submitted", "filled", "destinationChanged", "missing"]);
-const REASONS = new Set(["noForm", "method", "destinationChanged", "unsupported"]);
+const REASONS = new Set(["noForm", "method", "destinationChanged", "unsupported", "noAction"]);
 
 export function parseFillResult(value: unknown): FillResult | null {
   if (!isObject(value) || typeof value.result !== "string") return null;

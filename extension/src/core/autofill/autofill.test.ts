@@ -21,8 +21,8 @@ const TOP = "https://login.example.com/signin";
 
 type Doc = {
   origin?: string;
-  field?: { token: string; destination: string | null } | null;
-  destination?: { found: boolean; destination: string | null };
+  field?: { token: string; destination: string | null; explicit?: boolean } | null;
+  destination?: { found: boolean; destination: string | null; explicit?: boolean };
   fill?: FillResult;
 };
 
@@ -48,10 +48,10 @@ class FakePages implements Pages {
       case "scan": {
         const frame = this.frames.find((f) => f.documentId === documentId);
         if (!frame) throw new Error("Could not establish connection");
-        return { origin: doc.origin ?? new URL(frame.url).origin, field: doc.field ?? null };
+        return { origin: doc.origin ?? new URL(frame.url).origin, field: doc.field ? { explicit: true, ...doc.field } : null };
       }
       case "destination":
-        return doc.destination ?? { found: true, destination: doc.field?.destination ?? null };
+        return { explicit: doc.field?.explicit ?? true, ...(doc.destination ?? { found: true, destination: doc.field?.destination ?? null }) };
       case "fill":
         return doc.fill ?? { result: message.submit ? "submitted" : "filled" };
     }
@@ -262,6 +262,39 @@ describe("Autofill.fill", () => {
     const [m] = await autofill.candidates(7, source([item()]));
     expect(await autofill.fill(m!.id, source([item()]))).toEqual({ done: false, message: NOT_SUBMITTED.noForm });
     expect(pages.fills()[0]).toMatchObject({ destination: null, submit: false });
+  });
+
+  it("送り先を属性で書いていないフォームは、入れるだけにして、サイトのボタンで送るよう知らせる", async () => {
+    const { autofill, pages } = setup();
+    pages.docs.set("doc-0", { field: { token: "t0", destination: "https://login.example.com/signin", explicit: false } });
+    const [m] = await autofill.candidates(7, source([item()]));
+    expect(m?.submit).toBe(false);
+    expect(await autofill.fill(m!.id, source([item()]))).toEqual({ done: false, message: NOT_SUBMITTED.noAction });
+    expect(pages.fills()[0]?.submit).toBe(false);
+  });
+
+  it("候補のあとに送り先が http に変わったら、送らない", async () => {
+    const { autofill, pages } = setup();
+    pages.frames[0]!.url = "http://login.example.com/signin";
+    pages.docs.set("doc-0", { field: { token: "t0", destination: "https://login.example.com/session" } });
+    const it1 = item({}, ["http://example.com/"]);
+    const [m] = await autofill.candidates(7, source([it1]));
+    expect(m?.submit).toBe(true);
+    pages.docs.get("doc-0")!.destination = { found: true, destination: "http://login.example.com/session" };
+    expect(await autofill.fill(m!.id, source([it1]))).toEqual({ done: false, message: NOT_SUBMITTED.insecure });
+    expect(pages.fills()[0]?.submit).toBe(false);
+  });
+
+  it("https のページから http の送り先には送らない。http のページで候補のときから http なら送る", async () => {
+    const { autofill, pages } = setup();
+    pages.docs.set("doc-0", { field: { token: "t0", destination: "http://login.example.com/session" } });
+    const it1 = item({}, ["http://example.com/"]);
+    let [m] = await autofill.candidates(7, source([it1]));
+    expect(await autofill.fill(m!.id, source([it1]))).toEqual({ done: false, message: NOT_SUBMITTED.insecure });
+    pages.frames[0]!.url = "http://login.example.com/signin";
+    [m] = await autofill.candidates(7, source([it1]));
+    expect(await autofill.fill(m!.id, source([it1]))).toEqual({ done: true, message: null });
+    expect(pages.fills().map((f) => f.submit)).toEqual([false, true]);
   });
 
   it("content script が入れたが送らなかったときは、その理由を返す", async () => {
