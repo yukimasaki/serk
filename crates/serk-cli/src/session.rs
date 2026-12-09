@@ -657,13 +657,18 @@ pub(crate) fn finish_login(
     let masters = Masters::derive(&first, &ctx.home.account()?)?;
     // 鍵を取り出して確かめた Vault の鍵の世代は、エージェントに預けるかどうかにかかわらず残す。
     verify_master(&ctx.home, &masters, &cache)?;
+    // 鍵導出のコストの切り替え（同期し直すことがある）を先に済ませ、承認の要約に出す Vault と、
+    // 実際に鍵を預ける Vault を、同じキャッシュから取る。
+    let (masters, cache) = upgrade_after_password(ctx, &first, state, cache, masters);
     let link = match agent {
         Some((_, mut link)) => {
             let un = link.unlock()?;
             // 鍵を預ける前に、ポリシーの承認を求める（#64）。承認されれば、このあとの端末鍵の保存・
             // 封印・Vault ごとの鍵の保存は、ポリシーどおり（高機密の Vault だけ承認）に進む。
+            // 要約にこのあと預ける Vault を出せないエージェント（古い版）では求めず、今までどおり
+            // 鍵の操作ごとに承認する（一覧の無い画面で承認させないため）。
             let trusted = match un.policy_trusted {
-                Some(false) => {
+                Some(false) if un.policy_summary_upcoming => {
                     approve_policy_first(&mut link, &upcoming_vaults(&ctx.home, &masters, &cache)?)?
                 }
                 other => other,
@@ -673,7 +678,6 @@ pub(crate) fn finish_login(
         }
         None => None,
     };
-    let (masters, cache) = upgrade_after_password(ctx, &first, state, cache, masters);
     drop(first);
     let mut account = ctx.home.account()?;
     match link {
@@ -1111,12 +1115,21 @@ fn upcoming_vaults(
         .values()
         .map(|v| {
             let vk = keys::open_vault_key_any(Some(home), masters, v)?;
+            let name = Zeroizing::new(keys::decrypt_vault_name(&vk, v)?);
             Ok(agent::UpcomingVault {
                 id: v.id.clone(),
-                name: Some(keys::decrypt_vault_name(&vk, v)?),
+                name: Some(truncate_name(&name)),
             })
         })
         .collect()
+}
+
+/// 承認の要求に添える名前の長さの上限（文字数）。エージェントは名前を 1024 バイトまで受け付け、要約には
+/// さらに切り詰めて出す。長い名前 1 つで要求ごと断られないよう、送る前に文字の境で切る。
+const UPCOMING_NAME_CHARS: usize = 64;
+
+pub(crate) fn truncate_name(name: &str) -> Zeroizing<String> {
+    Zeroizing::new(name.chars().take(UPCOMING_NAME_CHARS).collect())
 }
 
 fn policy_notice(trusted: Option<bool>) {

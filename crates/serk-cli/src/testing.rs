@@ -458,7 +458,8 @@ while IFS= read -r line; do
   case "$cmd" in
     unlock)
       if [ -f '{d}/untrusted' ]; then
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"policy_trusted":false}}}}\n' "$id"
+        upcoming=true; [ -f '{d}/old-policy' ] && upcoming=false
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"policy_trusted":false,"policy_summary_upcoming":%s}}}}\n' "$id" "$upcoming"
       else
         printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id"
       fi ;;

@@ -153,6 +153,9 @@ pub struct Unlocked {
     pub policy_trusted: Option<bool>,
     #[serde(default)]
     pub restored_keys: u64,
+    /// `approve_policy` の要約に、このあと預ける Vault（`upcoming_vaults`）を出せるエージェントか（#64）。
+    #[serde(default)]
+    pub policy_summary_upcoming: bool,
     #[serde(default)]
     pub unrestored_keys: u64,
 }
@@ -226,8 +229,22 @@ struct Req<'a> {
 #[derive(Debug, Clone, Serialize)]
 pub struct UpcomingVault {
     pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    /// 復号済みの名前なので、破棄するときにゼロ化する。
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_secret"
+    )]
+    pub name: Option<Zeroizing<String>>,
+}
+
+fn serialize_secret<S: serde::Serializer>(
+    v: &Option<Zeroizing<String>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(v) => s.serialize_some(v.as_str()),
+        None => s.serialize_none(),
+    }
 }
 
 impl<'a> Req<'a> {

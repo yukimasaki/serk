@@ -2116,7 +2116,7 @@ mod tests {
         let core = unlocked(now);
         let up = |id: &str, name: Option<&str>| DeclaredVault {
             id: id.into(),
-            name: name.map(Into::into),
+            name: name.map(|n| Zeroizing::new(n.to_owned())),
         };
         // 送らない（古い CLI）なら、今の要約のまま。
         assert_eq!(

@@ -596,6 +596,10 @@ impl<P: Platform> Service<P> {
     }
 
     fn unlock(&self, id: Option<u64>, proof: Option<&ApprovalProof>) -> Response {
+        // approve_policy の要約に、CLI がこのあと預ける Vault（upcoming_vaults）を出せる（#64）。
+        // CLI はこれを見てから、鍵を預ける前にポリシーの承認を求める。サービスモードは approve_policy を
+        // 使わない
+        let upcoming_supported = self.signed().is_none();
         let already = |core: &mut AgentCore, now| {
             let trusted = core.policy_trusted(now);
             core.status(now).expires_in.map(|d| {
@@ -606,6 +610,7 @@ impl<P: Platform> Service<P> {
                         "already_unlocked": true,
                         "expires_in_secs": d.as_secs(),
                         "policy_trusted": trusted,
+                        "policy_summary_upcoming": upcoming_supported,
                     }),
                 )
             })
@@ -719,6 +724,7 @@ impl<P: Platform> Service<P> {
                     "already_unlocked": false,
                     "expires_in_secs": expires_in.as_secs(),
                     "policy_trusted": policy_trusted,
+                    "policy_summary_upcoming": upcoming_supported,
                     "restored_keys": restored,
                     "unrestored_keys": skipped,
                 }),
@@ -1648,7 +1654,9 @@ mod tests {
     #[test]
     fn approve_policy_shows_upcoming_vaults_as_declared() {
         let f = Fixture::with_policy_mac(false);
-        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        // 要約にこのあと預ける Vault を出せることを、解錠の応答で知らせる（古い CLI は読まない）。
+        let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(v["result"]["policy_summary_upcoming"], true, "{v}");
         f.approve(APPROVE_ONCE);
         let v = f
             .call(r#"{"v":1,"cmd":"approve_policy","upcoming_vaults":[{"id":"v1","name":"dev"}]}"#);

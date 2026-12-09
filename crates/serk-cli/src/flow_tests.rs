@@ -1529,6 +1529,10 @@ fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
                 fake.flag("untrusted", true);
                 fake.flag("lock-on-policy", true);
             }
+            "old-agent" => {
+                fake.flag("untrusted", true);
+                fake.flag("old-policy", true);
+            }
             _ => {}
         }
         fake.clear_log();
@@ -1604,9 +1608,29 @@ fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
         "{log:?}"
     );
 
+    // 要約にこのあと預ける Vault を出せない古いエージェント：一覧の無い画面で承認させず、今までどおり
+    // 1 つずつ承認する（Codex レビュー 2 回目 P1）。
+    let (hello, log, _) = login_with("old-agent");
+    assert_eq!(hello.len(), 5, "{hello:?}");
+    assert!(
+        !log.iter().any(|l| l.starts_with("approve_policy")),
+        "{log:?}"
+    );
+
     // 承認を待つあいだにエージェントの解錠が切れた：鍵を預けずに止め、解錠し直すよう案内する。
     let (_, log, err) = login_with("locked");
     let err = err.expect("止める");
     assert!(err.contains("serk unlock"), "{err}");
     assert!(!log.iter().any(|l| l.starts_with("store_key")), "{log:?}");
+}
+
+/// #64（Codex レビュー 2 回目 P3）：承認の要求に添える Vault の名前は、文字の境で切り詰める
+/// （長い名前 1 つで、エージェントが要求ごと断らないように）。
+#[test]
+fn upcoming_vault_names_are_truncated_on_char_boundaries() {
+    let long = "本".repeat(500);
+    let t = session::truncate_name(&long);
+    assert_eq!(t.chars().count(), 64);
+    assert!(t.len() <= 1024);
+    assert_eq!(session::truncate_name("dev").as_str(), "dev");
 }

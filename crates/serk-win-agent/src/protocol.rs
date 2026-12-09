@@ -297,8 +297,22 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct DeclaredVault {
     pub id: String,
-    #[serde(default)]
-    pub name: Option<String>,
+    /// 復号済みの名前なので、破棄するときにゼロ化する。
+    #[serde(default, deserialize_with = "optional_secret_string")]
+    pub name: Option<zeroize::Zeroizing<String>>,
+}
+
+/// 省略できる秘密の文字列を、ドロップ時にゼロ化される型で読む。
+fn optional_secret_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<zeroize::Zeroizing<String>>, D::Error> {
+    struct Secret(zeroize::Zeroizing<String>);
+    impl<'de> Deserialize<'de> for Secret {
+        fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+            serk_core::json::secret_zeroizing_string(d).map(Secret)
+        }
+    }
+    Ok(Option::<Secret>::deserialize(d)?.map(|s| s.0))
 }
 
 /// `approve_policy` に添えられる、これから預ける Vault の数の上限（サーバの 1 アカウントの上限と同じ）。
@@ -1644,7 +1658,7 @@ mod tests {
                 upcoming: vec![
                     DeclaredVault {
                         id: "v1".into(),
-                        name: Some("dev".into())
+                        name: Some(zeroize::Zeroizing::new("dev".into()))
                     },
                     DeclaredVault {
                         id: "v2".into(),
