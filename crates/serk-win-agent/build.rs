@@ -12,6 +12,9 @@
 //! 変えられる（既定は、クロスビルドなら `x86_64-w64-mingw32-windmc` など、Windows の上なら `windmc`）。
 //! MSVC はリンカーの `/MANIFESTINPUT` でマニフェストだけを埋め込む（配布物は GNU でビルドするので、
 //! message table は入れない）。
+//!
+//! cargo の feature `webview-ui` のときは、承認と解錠の画面（`web/` の `bun run build:approval` の出力、
+//! `web/dist-approval/`）を埋め込む表を `OUT_DIR/approval_assets.rs` に書く（#67。[`embed_approval_ui`]）。
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -30,6 +33,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WINDRES");
     println!("cargo:rerun-if-env-changed=WINDMC");
     println!("cargo:rerun-if-env-changed=SERK_FILE_VERSION");
+    // 承認の画面（#67）は OS に依らずに埋め込む（feature webview-ui のときだけ）
+    if env::var_os("CARGO_FEATURE_WEBVIEW_UI").is_some() {
+        embed_approval_ui();
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -154,4 +161,161 @@ fn tool(env_name: &str, name: &str) -> String {
 /// Cargo が必ず渡す環境変数を読む。
 fn var(name: &str) -> String {
     env::var(name).unwrap_or_else(|_| panic!("{name} が設定されていません"))
+}
+
+/// 承認と解錠の画面のビルドの出力（`web/dist-approval/`）を埋め込む表を、`OUT_DIR/approval_assets.rs` に書く
+/// （#67。設計は `docs/design/67-webview2-approval.md` の 5-2）。
+///
+/// - 埋め込むファイルは、Vite のマニフェスト（`.vite/manifest.json`）の `file`・`css`・`assets` と、入口の
+///   `approval.html`（マニフェストの `file` は HTML ではなく JS を指すので、出力のフォルダから直接足す）
+/// - 出力のフォルダ・入口・マニフェストが指すファイルのどれかが無ければ、ビルドを失敗させる（画面の無い
+///   実行ファイルを作らない）
+/// - 入口の HTML にインラインのスクリプト・スタイルがあれば失敗させる（CSP で読めないため）
+///
+/// 出力のフォルダは、環境変数 `SERK_APPROVAL_UI_DIR` で変えられる（既定はリポジトリの `web/dist-approval`）。
+fn embed_approval_ui() {
+    /// 入口の HTML（`src/webview.rs` の `ENTRY_PATH` と同じ名前。食い違いはそちらの const の検査で止まる）
+    const ENTRY: &str = "approval.html";
+
+    println!("cargo:rerun-if-env-changed=SERK_APPROVAL_UI_DIR");
+    let dir = env::var_os("SERK_APPROVAL_UI_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(var("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("web")
+                .join("dist-approval")
+        });
+    // フォルダの中が変わったら、埋め込み直す
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let manifest_path = dir.join(".vite").join("manifest.json");
+    let manifest = std::fs::read_to_string(&manifest_path).unwrap_or_else(|e| {
+        panic!(
+            "承認の画面のビルドの出力がありません（{}: {e}）。web/ で `bun install --frozen-lockfile` と \
+             `bun run build:approval` を流してから、feature webview-ui でビルドしてください",
+            manifest_path.display()
+        )
+    });
+    let manifest: serde_json::Value = serde_json::from_str(&manifest)
+        .unwrap_or_else(|e| panic!("{} を解釈できません: {e}", manifest_path.display()));
+    let entries = manifest
+        .as_object()
+        .unwrap_or_else(|| panic!("{} がオブジェクトではありません", manifest_path.display()));
+
+    let mut files: Vec<String> = vec![ENTRY.to_string()];
+    let mut entry_found = false;
+    for (key, chunk) in entries {
+        if chunk["isEntry"].as_bool() == Some(true) && chunk["src"].as_str() == Some(ENTRY) {
+            entry_found = true;
+        }
+        let file = chunk["file"]
+            .as_str()
+            .unwrap_or_else(|| panic!("マニフェストの {key} に file がありません"));
+        files.push(file.to_string());
+        for list in ["css", "assets"] {
+            for f in chunk[list].as_array().into_iter().flatten() {
+                let f = f.as_str().unwrap_or_else(|| {
+                    panic!("マニフェストの {key} の {list} が文字列ではありません")
+                });
+                files.push(f.to_string());
+            }
+        }
+    }
+    assert!(
+        entry_found,
+        "マニフェストに入口（{ENTRY}）がありません（{}）",
+        manifest_path.display()
+    );
+    files.sort();
+    files.dedup();
+    // シンボリックリンクなどで出力のフォルダの外を指すファイルは埋め込まない
+    let root = dir
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("{} を解決できません: {e}", dir.display()));
+
+    let mut table = String::from(
+        "// build.rs が書いた、承認と解錠の画面の埋め込み（#67）。手で直さない\n\
+         /// 入口の HTML のパス。\n\
+         pub const APPROVAL_ENTRY: &str = \"/approval.html\";\n\
+         /// 埋め込んだファイル。\n\
+         pub const APPROVAL_ASSETS: &[Asset] = &[\n",
+    );
+    for f in &files {
+        // 出力のフォルダの中の相対パスだけを受け付ける
+        assert!(
+            !f.is_empty()
+                && !f.starts_with('/')
+                && !f.contains("..")
+                && !f.contains('\\')
+                && f.split('/').all(|p| !p.is_empty()),
+            "埋め込むファイルのパスが相対パスではありません（{f}）"
+        );
+        let path = dir.join(f);
+        let canonical = path
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("埋め込むファイルがありません（{}: {e}）", path.display()));
+        assert!(
+            canonical.starts_with(&root) && canonical.is_file(),
+            "埋め込むファイルが出力のフォルダの外にあるか、ファイルではありません（{f} → {}）",
+            canonical.display()
+        );
+        let mime = mime_of(f);
+        if f == ENTRY {
+            let html = std::fs::read_to_string(&canonical)
+                .unwrap_or_else(|e| panic!("{} を読めません: {e}", canonical.display()));
+            check_no_inline(&html);
+        }
+        table.push_str(&format!(
+            "    Asset {{ path: {:?}, mime: {:?}, body: include_bytes!({:?}) }},\n",
+            format!("/{f}"),
+            mime,
+            canonical.display().to_string(),
+        ));
+    }
+    table.push_str("];\n");
+    let out = PathBuf::from(var("OUT_DIR")).join("approval_assets.rs");
+    std::fs::write(&out, table).unwrap_or_else(|e| panic!("{} を書けません: {e}", out.display()));
+}
+
+/// 拡張子から `Content-Type` を決める。知らない拡張子は失敗させる（埋め込む物を増やすときに決める）。
+fn mime_of(file: &str) -> &'static str {
+    let ext = file.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        _ => panic!("埋め込む種類が決まっていない拡張子です（{file}）"),
+    }
+}
+
+/// 入口の HTML に、CSP（`script-src 'self'; style-src 'self'`）で読めないインラインのスクリプト・スタイル・
+/// イベント属性が無いことを確かめる。
+fn check_no_inline(html: &str) {
+    let lower = html.to_ascii_lowercase();
+    assert!(
+        !lower.contains("<style") && !lower.contains(" style="),
+        "approval.html にインラインのスタイルがあります"
+    );
+    let mut rest = lower.as_str();
+    while let Some(i) = rest.find("<script") {
+        let tag_end = rest[i..]
+            .find('>')
+            .map(|j| i + j)
+            .unwrap_or_else(|| panic!("approval.html の script の閉じが見つかりません"));
+        assert!(
+            rest[i..tag_end].contains(" src="),
+            "approval.html にインラインのスクリプトがあります"
+        );
+        rest = &rest[tag_end..];
+    }
+    for attr in [" onload=", " onerror=", " onclick="] {
+        assert!(
+            !lower.contains(attr),
+            "approval.html にイベント属性（{attr}）があります"
+        );
+    }
 }

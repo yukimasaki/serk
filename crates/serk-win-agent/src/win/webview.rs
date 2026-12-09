@@ -11,8 +11,9 @@
 //!   クラッシュのデータを送らせない。ダンプそのものは、ユーザーデータのフォルダ
 //!   （`ICoreWebView2Environment11::FailureReportFolderPath` が返すフォルダ）に書かれる（止める API は無い）
 //!
-//! PR 1 では、`selftest webview` が仮の画面（[`crate::webview::PLACEHOLDER_ASSETS`]）を出すだけで、
-//! 確認のウィンドウ（[`super::confirm`]）はまだ TaskDialog のまま。
+//! PR 2 では、`selftest webview` が埋め込んだ承認の画面（[`crate::webview::APPROVAL_ASSETS`]）に見本の文面を
+//! 送り、押されたボタンを出す（`--placeholder` で PR 1 の仮の画面）。確認のウィンドウ（[`super::confirm`]）は
+//! まだ TaskDialog のまま（PR 3 で置き換える）。
 //!
 //! `webview2-com` は `windows` 0.62 の型を使うので、この境目では `windows_wv`（0.62）の型を使い、
 //! 窓（0.101 で作る）の HWND は生のポインタで渡す。
@@ -24,20 +25,20 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_WEB_ERROR_STATUS,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, ICoreWebView2, ICoreWebView2_4, ICoreWebView2Controller,
-    ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2Environment11, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings,
-    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
-    ICoreWebView2Settings8,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, ICoreWebView2,
+    ICoreWebView2_4, ICoreWebView2Controller, ICoreWebView2Deferral, ICoreWebView2Environment,
+    ICoreWebView2Environment10, ICoreWebView2Environment11, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Settings, ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5,
+    ICoreWebView2Settings6, ICoreWebView2Settings8,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DownloadStartingEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    WebResourceRequestedEventHandler, take_pwstr,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::{
@@ -49,9 +50,9 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_SHOW, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, s, w};
 use windows_wv::Win32::Foundation::{HWND as WvHwnd, RECT as WvRect};
@@ -59,8 +60,8 @@ use windows_wv::Win32::UI::Shell::SHCreateMemStream;
 use windows_wv::core::{HRESULT as WvHresult, HSTRING as WvHstring, Interface, PWSTR as WvPwstr};
 
 use crate::webview::{
-    Asset, CSP, ENTRY_URL, LOADER_DLL, PLACEHOLDER_ASSETS, Route, allow_navigation, loader_path,
-    route_request, user_data_folder,
+    APPROVAL_ASSETS, Asset, CSP, ENTRY_URL, LOADER_DLL, ORIGIN, PLACEHOLDER_ASSETS, Route,
+    allow_navigation, loader_path, route_request, user_data_folder,
 };
 
 /// `CreateCoreWebView2EnvironmentWithOptions`（`WebView2.h`）。
@@ -177,19 +178,41 @@ pub struct PreviewReport {
     pub response_failures: u32,
     /// 最初のページ（[`ENTRY_URL`]）を読み込めたか。ナビゲーションが終わる前に窓が閉じたら `None`。
     pub entry_loaded: Option<bool>,
+    /// 画面から受け取ったメッセージの数（承認の画面のとき）。
+    pub messages: u32,
+    /// 見本のやりとり（文面・ガードの送信、タイマー、フォーカスの移動）の失敗の数（承認の画面のとき）。
+    pub sample_failures: u32,
     /// クラッシュダンプが書かれるフォルダ（`ICoreWebView2Environment11::FailureReportFolderPath`）。
     /// 実行環境が古くて取れなければ `None`。
     pub failure_report_folder: Option<String>,
 }
 
-/// 仮の画面を出し、利用者が窓を閉じるまで待つ（`selftest webview`）。
+/// `selftest webview` で出す画面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewUi {
+    /// 埋め込んだ承認の画面に、見本の文面を送る（PR 2）。
+    Approval,
+    /// 外を読まない守りを確かめる仮の画面（PR 1）。
+    Placeholder,
+}
+
+impl PreviewUi {
+    fn assets(self) -> &'static [Asset] {
+        match self {
+            Self::Approval => APPROVAL_ASSETS,
+            Self::Placeholder => PLACEHOLDER_ASSETS,
+        }
+    }
+}
+
+/// 画面を出し、利用者が窓を閉じるまで待つ（`selftest webview`）。
 ///
 /// WebView2 の環境とコントローラーは、このために立てた STA のスレッドで作る。
-pub fn preview() -> Result<PreviewReport, String> {
+pub fn preview(ui: PreviewUi) -> Result<PreviewReport, String> {
     let version = runtime_version()?;
     let worker = std::thread::Builder::new()
         .name("serk-webview".into())
-        .spawn(move || run_preview(version))
+        .spawn(move || run_preview(version, ui))
         .map_err(|e| format!("WebView2 のスレッドを起動できません: {e}"))?;
     worker
         .join()
@@ -206,6 +229,37 @@ thread_local! {
     /// 応答を設定できなかった要求の保留（完了させずに持ち、コントローラーを閉じるまで既定の取得に進ませない）。
     static DEFERRED: std::cell::RefCell<Vec<ICoreWebView2Deferral>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// 見本のやりとりの失敗の数（窓のスレッドだけが触る）。
+    static SAMPLE_FAILURES: Cell<u32> = const { Cell::new(0) };
+    /// 見本の文面を送る WebView（タイマーから `armed` を送る。窓のスレッドだけが触る）。
+    static WEBVIEW: std::cell::RefCell<Option<ICoreWebView2>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 画面の準備ができたら、WebView2 にキーボードのフォーカスを移す知らせ（コールバックの外で移す）。
+const FOCUS_WEBVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x67;
+
+/// 見本のガードの世代。
+const SAMPLE_GEN: u64 = 1;
+/// 見本のガードを明けるタイマーの ID と、明けるまでの時間（`attention::INPUT_GUARD` と同じ 700 ms）。
+const ARM_TIMER: usize = 1;
+const ARM_AFTER_MS: u32 = 700;
+
+/// WebView に JSON を送る。
+///
+/// 送れなかったら、見本のやりとりの失敗として数える（[`SAMPLE_FAILURES`]）。
+fn post_json(webview: &ICoreWebView2, value: &serde_json::Value) {
+    // SAFETY: このスレッドで作った WebView。文字列は呼び出しのあいだ生きている
+    let r = unsafe { webview.PostWebMessageAsJson(&WvHstring::from(value.to_string())) };
+    if let Err(e) = r {
+        sample_failed(&wv_err("PostWebMessageAsJson", &e));
+    }
+}
+
+/// 見本のやりとり（文面・ガード・タイマー・フォーカス）の失敗を数え、出す。
+fn sample_failed(what: &str) {
+    SAMPLE_FAILURES.with(|c| c.set(c.get().saturating_add(1)));
+    println!("  見本のやりとりに失敗しました: {what}");
 }
 
 /// このスレッドの STA。落とすときに `CoUninitialize` を呼ぶ。
@@ -231,14 +285,16 @@ impl Drop for Apartment {
     }
 }
 
-fn run_preview(runtime_version: String) -> Result<PreviewReport, String> {
+fn run_preview(runtime_version: String, ui: PreviewUi) -> Result<PreviewReport, String> {
     // 最初に作り、最後に落とす（下の COM の参照より長く生かす）
     let _apartment = Apartment::enter()?;
     let hwnd = create_window()?;
-    let r = match attach_webview(hwnd, runtime_version) {
+    let r = match attach_webview(hwnd, runtime_version, ui) {
         Ok(counters) => {
             pump();
-            Ok(counters.report())
+            let mut report = counters.report();
+            report.sample_failures = SAMPLE_FAILURES.with(Cell::get);
+            Ok(report)
         }
         Err(e) => {
             // 途中で失敗しても、コントローラーを閉じてから窓を壊す
@@ -251,6 +307,7 @@ fn run_preview(runtime_version: String) -> Result<PreviewReport, String> {
     // 窓を閉じる経路（WM_CLOSE）を通らずに抜けたときの備え。どの経路でも、COM の参照はここで落とす
     close_controller();
     DEFERRED.with(|d| d.borrow_mut().clear());
+    WEBVIEW.with(|w| w.borrow_mut().take());
     r
 }
 
@@ -314,6 +371,33 @@ unsafe extern "system" fn window_proc(
     match msg {
         WM_SIZE => {
             fit_controller(hwnd);
+            LRESULT(0)
+        }
+        FOCUS_WEBVIEW => {
+            // 親の窓がフォーカスを持ったままだと、キー入力が WebView2 に届かない（設計書の 4-1）
+            let controller = CONTROLLER.with(|c| c.borrow().clone());
+            if let Some(controller) = controller {
+                // SAFETY: このスレッドで作ったコントローラー
+                let r =
+                    unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+                if let Err(e) = r {
+                    sample_failed(&wv_err("MoveFocus", &e));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == ARM_TIMER => {
+            // SAFETY: hwnd はこの窓で、タイマーは 1 回だけ使う
+            let _ = unsafe { KillTimer(Some(hwnd), ARM_TIMER) };
+            WEBVIEW.with(|w| {
+                if let Some(webview) = w.borrow().as_ref() {
+                    post_json(
+                        webview,
+                        &serde_json::json!({"type": "armed", "gen": SAMPLE_GEN}),
+                    );
+                    println!("  armed（世代 {SAMPLE_GEN}）を送りました。ボタンを押せます");
+                }
+            });
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -380,6 +464,7 @@ struct Counters {
     process_failures: Rc<Cell<u32>>,
     response_failures: Rc<Cell<u32>>,
     entry_loaded: Rc<Cell<Option<bool>>>,
+    messages: Rc<Cell<u32>>,
 }
 
 impl Counters {
@@ -396,6 +481,9 @@ impl Counters {
             process_failures: self.process_failures.get(),
             response_failures: self.response_failures.get(),
             entry_loaded: self.entry_loaded.get(),
+            messages: self.messages.get(),
+            // 見本のやりとりの失敗は、窓のスレッドの数（run_preview で入れる）
+            sample_failures: 0,
         }
     }
 }
@@ -405,7 +493,7 @@ fn bump(c: &Rc<Cell<u32>>) {
 }
 
 /// 環境とコントローラーを作り、設定とハンドラーを付けて、仮の画面を開く。
-fn attach_webview(hwnd: HWND, runtime_version: String) -> Result<Counters, String> {
+fn attach_webview(hwnd: HWND, runtime_version: String, ui: PreviewUi) -> Result<Counters, String> {
     let environment = create_environment()?;
     let controller = create_controller(&environment, hwnd)?;
     // SAFETY: このスレッドで作ったコントローラー
@@ -417,7 +505,11 @@ fn attach_webview(hwnd: HWND, runtime_version: String) -> Result<Counters, Strin
         failure_report_folder: failure_report_folder(&environment),
         ..Default::default()
     };
-    add_handlers(&webview, &environment, &counters, hwnd)?;
+    add_handlers(&webview, &environment, &counters, hwnd, ui.assets())?;
+    if ui == PreviewUi::Approval {
+        add_sample_messages(&webview, &counters, hwnd)?;
+        WEBVIEW.with(|w| *w.borrow_mut() = Some(webview.clone()));
+    }
     CONTROLLER.with(|c| *c.borrow_mut() = Some(controller));
     fit_controller(hwnd);
     // SAFETY: ENTRY_URL は固定の文字列
@@ -610,6 +702,7 @@ fn uri_of(f: impl FnOnce(*mut WvPwstr) -> windows_wv::core::Result<()>) -> Strin
 
 /// 要求に応答を設定する。埋め込んだファイルを返したら `None`、断ったら（403）その URI を返す。
 fn answer_request(
+    assets: &'static [Asset],
     environment: &ICoreWebView2Environment,
     args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2WebResourceRequestedEventArgs,
 ) -> windows_wv::core::Result<Option<String>> {
@@ -617,7 +710,7 @@ fn answer_request(
     let request = unsafe { args.Request()? };
     // SAFETY: 同上
     let uri = uri_of(|p| unsafe { request.Uri(p) });
-    let (asset, denied) = match route_request(&uri, PLACEHOLDER_ASSETS) {
+    let (asset, denied) = match route_request(&uri, assets) {
         Route::Serve(a) => (Some(a), None),
         Route::Deny => (None, Some(uri)),
     };
@@ -625,6 +718,99 @@ fn answer_request(
     // SAFETY: 同上
     unsafe { args.SetResponse(&resp)? };
     Ok(denied)
+}
+
+/// 承認の画面とのやりとりの見本（PR 2 の確かめ用。PR 3 で本物の状態に置き換える）。
+///
+/// 画面の `ready` を受けたら、見本の文面（`show`）とガード（`guard`）を送り、700 ms 後に `armed` を送る。
+/// 画面の `choose` は、押されたボタンと世代を出すだけで、承認も Windows Hello もしない。
+fn add_sample_messages(
+    webview: &ICoreWebView2,
+    counters: &Counters,
+    hwnd: HWND,
+) -> Result<(), String> {
+    let received = Rc::clone(&counters.messages);
+    let raw = hwnd.0 as isize;
+    let handler = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+        let (Some(webview), Some(args)) = (sender, args) else {
+            return Ok(());
+        };
+        // SAFETY: 窓のスレッドで呼ばれるイベントの引数
+        let source = uri_of(|p| unsafe { args.Source(p) });
+        if !source.starts_with(&format!("{ORIGIN}/")) {
+            println!("  知らないオリジンからのメッセージを捨てました: {source}");
+            return Ok(());
+        }
+        // SAFETY: 同上
+        let json = uri_of(|p| unsafe { args.WebMessageAsJson(p) });
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&json) else {
+            println!("  JSON でないメッセージを捨てました");
+            return Ok(());
+        };
+        bump(&received);
+        match message["type"].as_str() {
+            Some("ready") => {
+                post_json(
+                    &webview,
+                    &serde_json::json!({
+                        "type": "show",
+                        "heading": "Vault「selftest-prod」の読み取りを承認しますか（見本）",
+                        "lines": [
+                            "操作: 読み取り",
+                            "アイテム: selftest-item",
+                            "呼び出し元: serk get（見本）",
+                            "",
+                            "［15 分間承認］を選ぶと: この Vault の読み取りを 15 分間、承認なしで通します",
+                        ],
+                        "approve": "今回のみ承認",
+                        "timed": "15 分間承認",
+                    }),
+                );
+                post_json(
+                    &webview,
+                    &serde_json::json!({"type": "guard", "gen": SAMPLE_GEN}),
+                );
+                // SAFETY: hwnd はこのスレッドの窓
+                let timer = unsafe {
+                    SetTimer(
+                        Some(HWND(raw as *mut c_void)),
+                        ARM_TIMER,
+                        ARM_AFTER_MS,
+                        None,
+                    )
+                };
+                // 0 なら、ガードを明けられない（画面を操作できない）
+                if timer == 0 {
+                    sample_failed("SetTimer（armed を送るタイマー）");
+                }
+                // フォーカスはコールバックの外（窓のメッセージ）で移す
+                // SAFETY: 窓が既に無ければ PostMessageW が失敗するだけ
+                let focus = unsafe {
+                    PostMessageW(
+                        Some(HWND(raw as *mut c_void)),
+                        FOCUS_WEBVIEW,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+                if focus.is_err() {
+                    sample_failed("PostMessageW（フォーカスを移す知らせ）");
+                }
+                println!("  show と guard（世代 {SAMPLE_GEN}）を送りました");
+            }
+            Some("choose") => println!(
+                "  押されたボタン: {}（世代 {}）",
+                message["button"].as_str().unwrap_or("?"),
+                message["gen"]
+            ),
+            _ => println!("  知らないメッセージ: {json}"),
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: このスレッドで作った WebView
+    unsafe { webview.add_WebMessageReceived(&handler, &mut token) }
+        .map_err(e("add_WebMessageReceived"))
 }
 
 /// 窓に閉じる知らせを送る（コールバックの中では窓を壊さない。設計書の 10）。
@@ -646,6 +832,7 @@ fn add_handlers(
     environment: &ICoreWebView2Environment,
     counters: &Counters,
     hwnd: HWND,
+    assets: &'static [Asset],
 ) -> Result<(), String> {
     let mut token = 0i64;
 
@@ -658,7 +845,7 @@ fn add_handlers(
         let raw = hwnd.0 as isize;
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
-            match answer_request(&environment, &args) {
+            match answer_request(assets, &environment, &args) {
                 // 数えるのは、応答を設定できたあとだけ
                 Ok(Some(uri)) => {
                     bump(&denied);

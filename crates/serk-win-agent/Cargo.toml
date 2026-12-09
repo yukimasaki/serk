@@ -42,6 +42,10 @@ dev-tools = []
 # PR 1 では土台だけで、確認のウィンドウはまだ TaskDialog のまま。既定は off
 webview-ui = ["dep:webview2-com", "dep:windows-wv"]
 
+[build-dependencies]
+# 承認の画面（feature webview-ui）の Vite のマニフェストを読む（build.rs）
+serde_json.workspace = true
+
 [dev-dependencies]
 rand_core = { version = "0.6", features = ["getrandom"] }
 
