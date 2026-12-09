@@ -396,7 +396,13 @@ export class FakeServer {
       const item = this.items.get(key);
       if (!item) return json(404, { error: "not_found" });
       if (m[3] === "/revisions" && method === "GET") {
-        return json(200, { revisions: [...(this.revisions.get(key) ?? [])].reverse() });
+        const all = [...(this.revisions.get(key) ?? [])].reverse();
+        const limit = url.searchParams.get("limit");
+        if (limit === null) return json(200, { revisions: all, has_more: false });
+        const before = Number(url.searchParams.get("before") ?? Number.MAX_SAFE_INTEGER);
+        const rest = all.filter((r) => r.revision_number < before);
+        const page = rest.slice(0, Number(limit));
+        return json(200, { revisions: page, has_more: rest.length > page.length });
       }
       const ifMatch = headers["If-Match"];
       if (!ifMatch) return json(428, { error: "if_match_required" });

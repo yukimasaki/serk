@@ -88,4 +88,16 @@ describe("KnownRevisions", () => {
     tabA.note("v/b", 1, 15);
     expect(new KnownRevisions(KEY).get("v/b")).toEqual({ revision: 1, seq: 15 });
   });
+
+  it("`__proto__` のような ID の確認済みの世代も保存し、読み込み直しても使う", () => {
+    const tab = new KnownRevisions(KEY);
+    tab.noteVault("__proto__", 2, 5);
+    tab.note("__proto__/constructor", 3, 6);
+    tab.forget("toString/x", 7);
+    const fresh = new KnownRevisions(KEY);
+    expect(fresh.getVault("__proto__")).toEqual({ revision: 2, seq: 5 });
+    expect(fresh.get("__proto__/constructor")).toEqual({ revision: 3, seq: 6 });
+    const stored = JSON.parse(localStorage.getItem(KEY)!) as { vaults: Record<string, unknown> };
+    expect(Object.keys(stored.vaults)).toEqual(["__proto__"]);
+  });
 });

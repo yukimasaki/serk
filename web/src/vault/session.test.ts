@@ -3,7 +3,15 @@ import { ApiClient, CONTINUATION_HEADER } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
 import { KeyringClient, inProcessTransport } from "../wasm/remoteKeyring";
 import { KnownRevisions, storageKey } from "./knownRevisions";
-import { ConflictError, MAX_FULL_RESYNCS, UserError, VaultSession, newSecretKey, registerAccount } from "./session";
+import {
+  ConflictError,
+  MAX_FULL_RESYNCS,
+  ROTATION_REVISIONS_PAGE,
+  UserError,
+  VaultSession,
+  newSecretKey,
+  registerAccount,
+} from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
 
 const EMAIL = "user@example.com";
@@ -597,6 +605,28 @@ describe("VaultSession", () => {
     unhook();
     expect(server.vaults.get(vaultId)!.key_epoch).toBe(2);
     expect(session.item(vaultId, itemId)!.payload?.title).toBe("v2");
+  });
+
+  it("ローテーションでは履歴をページに分けて取り、ページごとに暗号化し直して送る", async () => {
+    const { session, secretKey } = await signUp();
+    const vaultId = await session.createVault("v");
+    const itemId = await session.createItem(vaultId, payload("t0"));
+    const edits = ROTATION_REVISIONS_PAGE + 3;
+    for (let n = 1; n <= edits; n++) await session.updateItem(vaultId, itemId, payload(`t${n}`));
+    server.requests.length = 0;
+
+    await session.rotateVaultKey(vaultId);
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(2);
+    const pages = server.requests.filter((r) => r.method === "GET" && r.path.includes(`/items/${itemId}/revisions`));
+    expect(pages.map((r) => r.path.slice(r.path.indexOf("?")))).toEqual([
+      `?limit=${ROTATION_REVISIONS_PAGE}`,
+      `?limit=${ROTATION_REVISIONS_PAGE}&before=${edits - ROTATION_REVISIONS_PAGE + 1}`,
+    ]);
+    // 1 ページずつ Worker で暗号化し直したので、どの履歴もほかの端末で新しい鍵で読める。
+    const other = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    const history = await other.revisions(vaultId, itemId);
+    expect(history).toHaveLength(edits);
+    expect(history.every((r) => r.payload !== null)).toBe(true);
   });
 
   it("ほかの端末で変更されていたら 409 を受けて最新を取り直し、ConflictError にする", async () => {

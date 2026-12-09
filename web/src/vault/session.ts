@@ -101,6 +101,12 @@ const CONFLICT_MESSAGE = "ほかの端末で変更されたため、最新の内
 /** 切り替えが「そろっていない」で断られたとき、送り直して切り替え直す回数の上限。 */
 const ROTATION_ROUNDS = 5;
 
+/**
+ * ローテーションで履歴を取る 1 ページの件数（CLI と同じ）。履歴の暗号文は 1 つで最大 1.5 MiB あり、
+ * 1 つのアイテムの履歴をまとめて取って Worker に渡すと、メモリが足りなくなることがあるため。
+ */
+export const ROTATION_REVISIONS_PAGE = 16;
+
 function itemKey(vaultId: string, itemId: string): string {
   return `${vaultId}/${itemId}`;
 }
@@ -1130,31 +1136,42 @@ export class VaultSession {
       if (!entry.payload) {
         throw new UserError("復号できないアイテムがあるため、鍵をローテーションできません。");
       }
-      let revisions;
-      try {
-        revisions = await this.api.revisions(vaultId, id);
-      } catch (err) {
-        // 同期のあとで完全削除された。消えたアイテムは、サーバの切り替えの条件からも外れる。
-        if (err instanceof ApiError && err.status === 404) continue;
-        throw err;
-      }
-      const out = await keyring.reencryptItems(handle, [
-        { itemId: id, revision: entry.server.revision, history: false, envelope: entry.server.encrypted_payload },
-        ...revisions.map((r) => ({
-          itemId: id,
-          revision: r.revision_number,
-          history: true,
-          envelope: r.encrypted_payload,
-        })),
-      ]);
-      await add({ id, version: entry.server.version, encrypted_payload: out[0]! });
-      for (const [n, r] of revisions.entries()) {
-        await add({
-          id,
-          version: entry.server.version,
-          revision_number: r.revision_number,
-          encrypted_payload: out[n + 1]!,
-        });
+      // 履歴はページに分けて取り、ページごとに Worker で暗号化し直して送る。
+      let before: number | null = null;
+      for (let first = true; ; first = false) {
+        let page;
+        try {
+          page = await this.api.revisionsPage(vaultId, id, before, ROTATION_REVISIONS_PAGE);
+        } catch (err) {
+          // 同期のあとで完全削除された。消えたアイテムは、サーバの切り替えの条件からも外れる
+          // （途中まで送ったかけらも、切り替えでは使われない）。
+          if (err instanceof ApiError && err.status === 404) break;
+          throw err;
+        }
+        const out = await keyring.reencryptItems(handle, [
+          ...(first
+            ? [{ itemId: id, revision: entry.server.revision, history: false, envelope: entry.server.encrypted_payload }]
+            : []),
+          ...page.revisions.map((r) => ({
+            itemId: id,
+            revision: r.revision_number,
+            history: true,
+            envelope: r.encrypted_payload,
+          })),
+        ]);
+        const offset = first ? 1 : 0;
+        if (first) await add({ id, version: entry.server.version, encrypted_payload: out[0]! });
+        for (const [n, r] of page.revisions.entries()) {
+          await add({
+            id,
+            version: entry.server.version,
+            revision_number: r.revision_number,
+            encrypted_payload: out[n + offset]!,
+          });
+        }
+        const last = page.revisions.at(-1);
+        if (!page.hasMore || !last) break;
+        before = last.revision_number;
       }
       onProgress?.(++count, missing.length);
     }

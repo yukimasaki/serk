@@ -370,6 +370,25 @@ export class ApiClient {
     return this.request("DELETE", `/vaults/${enc(vaultId)}/rotation`);
   }
 
+  /**
+   * 履歴を新しい順に 1 ページ取る。`before` より古い版だけを、`limit` 件まで。続きがあれば
+   * `hasMore` が `true`（最後の版番号を次の `before` にする）。
+   */
+  async revisionsPage(
+    vaultId: string,
+    itemId: string,
+    before: number | null,
+    limit: number,
+  ): Promise<{ revisions: ServerRevision[]; hasMore: boolean }> {
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (before !== null) query.set("before", String(before));
+    const res = await this.request<{ revisions: ServerRevision[]; has_more?: boolean }>(
+      "GET",
+      `/vaults/${enc(vaultId)}/items/${enc(itemId)}/revisions?${query}`,
+    );
+    return { revisions: res.revisions, hasMore: res.has_more === true };
+  }
+
   async revisions(vaultId: string, itemId: string): Promise<ServerRevision[]> {
     const res = await this.request<{ revisions: ServerRevision[] }>(
       "GET",

@@ -36,6 +36,16 @@ export function storageKey(email: string): string {
   return PREFIX + email.toLowerCase();
 }
 
+/**
+ * 保存用の辞書（プロトタイプを持たない）。普通のオブジェクトに `obj["__proto__"] = …` と書くと
+ * プロトタイプの設定になり、その ID の値が JSON に入らない。サーバは `__proto__` も ID として許す。
+ */
+function dict<T>(entries: Iterable<[string, T]>): Record<string, T> {
+  const out = Object.create(null) as Record<string, T>;
+  for (const [key, value] of entries) out[key] = value;
+  return out;
+}
+
 function vaultOf(key: string): string {
   return key.slice(0, key.indexOf("/"));
 }
@@ -244,7 +254,7 @@ export class KnownRevisions {
   /** 削除の記録を上限までに減らす（古い削除の変更番号のものから捨てる）。 */
   private static trimmed(removed: Map<string, number>): Record<string, number> {
     const entries = [...removed.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_REMOVED);
-    return Object.fromEntries(entries);
+    return dict(entries);
   }
 
   private save(): void {
@@ -254,10 +264,8 @@ export class KnownRevisions {
       return;
     }
     this.mergeStored();
-    const items: Stored["items"] = {};
-    for (const [key, { revision, seq }] of this.map) items[key] = [revision, seq];
-    const vaults: NonNullable<Stored["vaults"]> = {};
-    for (const [key, { revision, seq }] of this.vaults) vaults[key] = [revision, seq];
+    const items = dict([...this.map].map(([key, { revision, seq }]) => [key, [revision, seq] as [number, number]]));
+    const vaults = dict([...this.vaults].map(([key, { revision, seq }]) => [key, [revision, seq] as [number, number]]));
     try {
       const removed = {
         items: KnownRevisions.trimmed(this.removedItems),
