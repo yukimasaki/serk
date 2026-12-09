@@ -38,18 +38,6 @@ function errorText(err: unknown): string {
   return "エラーが発生しました。もう一度やり直してください。";
 }
 
-/** 詳細の上のバーの［履歴］（無ければ主な操作、［戻る］）へフォーカスを移す。押したボタンが消える切り替えのあとで使う */
-function focusDetailAction() {
-  requestAnimationFrame(() => {
-    const detail = document.querySelector('[data-slot="app-shell-detail"]');
-    (
-      detail?.querySelector<HTMLElement>("[data-detail-history]") ??
-      detail?.querySelector<HTMLElement>("[data-detail-primary]") ??
-      detail?.querySelector<HTMLElement>("[data-detail-back]")
-    )?.focus();
-  });
-}
-
 export function VaultScreen({
   session,
   snapshot,
@@ -72,6 +60,24 @@ export function VaultScreen({
   const [syncing, setSyncing] = useState(false);
   /** 詳細を閉じたときに、一覧の起点の行へフォーカスを戻す合図 */
   const [focusSignal, setFocusSignal] = useState(0);
+  /**
+   * 押したボタンが消える切り替え（履歴から戻る・復元・削除）のあとで、詳細の上のバーへフォーカスを移す合図。
+   * 描画が済んでから移す。操作を待つあいだに利用者がほかへフォーカスを移していたら、何もしない。
+   */
+  const [detailFocus, setDetailFocus] = useState(0);
+  useEffect(() => {
+    if (detailFocus === 0) return;
+    const detail = document.querySelector('[data-slot="app-shell-detail"]');
+    const active = document.activeElement;
+    if (active && active !== document.body && !detail?.contains(active)) return;
+    const visible = (el: HTMLElement | null | undefined) => (el && getComputedStyle(el).display !== "none" ? el : null);
+    (
+      detail?.querySelector<HTMLElement>("[data-detail-history]") ??
+      detail?.querySelector<HTMLElement>("[data-detail-primary]") ??
+      visible(detail?.querySelector<HTMLElement>("[data-detail-back]")) ??
+      detail?.querySelector<HTMLElement>("[data-detail-close]")
+    )?.focus();
+  }, [detailFocus]);
 
   // 選んでいた Vault が削除されたら、先頭の Vault（無ければ、すべてのアイテム）に戻す。
   const selectedExists = selected === TRASH || selected === ALL || snapshot.vaults.some((v) => v.id === selected);
@@ -362,7 +368,7 @@ export function VaultScreen({
               onClose={() => {
                 setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId });
                 // 詳細に戻ったら、開いたボタン（履歴）にフォーカスを戻す
-                focusDetailAction();
+                setDetailFocus((n) => n + 1);
               }}
               onRestore={async (payload, baseVersion) => {
                 const from = panel;
@@ -374,7 +380,7 @@ export function VaultScreen({
                 if (ok) {
                   replacePanel(from, { kind: "view", vaultId: from.vaultId, itemId: from.itemId });
                   // 押した［この版に復元］は消えるので、詳細の［履歴］へフォーカスを移す
-                  focusDetailAction();
+                  setDetailFocus((n) => n + 1);
                 }
               }}
             />
@@ -391,10 +397,11 @@ export function VaultScreen({
               onTrash={async () => {
                 // 上のバーのボタンが入れ替わるので、入れ替わったあとの主な操作（復元）へフォーカスを移す
                 if (await run(() => session.trashItem(current.vaultId, current.id), "ゴミ箱に移動しました。"))
-                  focusDetailAction();
+                  setDetailFocus((n) => n + 1);
               }}
               onRestore={async () => {
-                if (await run(() => session.restoreItem(current.vaultId, current.id), "復元しました。")) focusDetailAction();
+                if (await run(() => session.restoreItem(current.vaultId, current.id), "復元しました。"))
+                  setDetailFocus((n) => n + 1);
               }}
               onPurge={async () => {
                 if (!window.confirm("完全に削除しますか？履歴も削除され、元に戻せません。")) return;

@@ -69,6 +69,7 @@ export function PaneTopBar({
           variant="ghost"
           size="icon"
           aria-label="閉じる"
+          data-detail-close
           aria-keyshortcuts="Escape"
           className="max-[700px]:hidden"
           onClick={onClose}
