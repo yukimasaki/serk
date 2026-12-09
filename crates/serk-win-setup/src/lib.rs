@@ -269,5 +269,13 @@ mod tests {
         assert!(!wxs.contains("<Permission"));
         // %ProgramData% を MSI の持ち物にしない
         assert!(!wxs.contains("CommonAppDataFolder"));
+        // installer prepare が作った %ProgramFiles%\serk を、アンインストールでだけ消す（#102）。
+        // RemoveFolder は INSTALLFOLDER の中のコンポーネントに置き、Directory を指定しない
+        let install_dir = &wxs[wxs.find("<Directory Id=\"INSTALLFOLDER\"").unwrap()..];
+        let install_dir = &install_dir[..install_dir.find("</Directory>").unwrap()];
+        assert_eq!(wxs.matches("<RemoveFolder ").count(), 1);
+        assert!(
+            install_dir.contains("<RemoveFolder Id=\"RemoveInstallFolder\" On=\"uninstall\" />")
+        );
     }
 }

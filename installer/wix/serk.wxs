@@ -10,6 +10,9 @@
   - フォルダの DACL は MSI の LockPermissions / MsiLockPermissionsEx では付けない。既にあるフォルダにも
     当てて「直して使う」ことになるため。ファイルを置く前に、カスタムアクション SerkPrepare
     （serk-win-agent.exe installer prepare、SYSTEM）が作るか確かめ、規則に合わなければ止まる
+  - %ProgramFiles%\serk は SerkPrepare が CreateFolders より前に作るので、MSI は自分で作ったフォルダとして扱わず、
+    アンインストールで消さない。RemoveFolder（On="uninstall"）で、空なら消す（#102）。アップグレードでは、古い版を
+    外す時点で新しい版のファイルが入っていて空でないので消えない。巻き戻し（1603）では消さない（ADR 0011）
   - %ProgramData%\serk（預けた鍵・登録・ポリシー）は MSI の持ち物にしない。アンインストールでも残る
   - 文字列は英語にする（MSI のコードページで日本語が化けないように）
 -->
@@ -53,6 +56,8 @@
                             SupportsErrors="yes"
                             SupportsWarnings="yes"
                             SupportsInformationals="yes" />
+          <!-- installer prepare が作ったフォルダを、アンインストールのときに空なら消す（#102） -->
+          <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
         </Component>
         <Component Id="Bridge">
           <File Id="BridgeExe" Source="$(var.BinDir)\serk-wsl-bridge.exe" KeyPath="yes" />
