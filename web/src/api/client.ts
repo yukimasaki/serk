@@ -444,8 +444,13 @@ export class ApiClient {
     });
   }
 
-  abortRotation(vaultId: string): Promise<void> {
-    return this.request("DELETE", `/vaults/${enc(vaultId)}/rotation`);
+  /**
+   * 保留中のローテーションを取りやめる。`rotationId` を付けたら、そのローテーションのときだけ
+   * 取りやめる（ほかの端末が始め直していれば 409 `rotation_changed`）。
+   */
+  abortRotation(vaultId: string, rotationId?: string): Promise<void> {
+    const q = rotationId === undefined ? "" : `?rotation_id=${enc(rotationId)}`;
+    return this.request("DELETE", `/vaults/${enc(vaultId)}/rotation${q}`);
   }
 
   /**

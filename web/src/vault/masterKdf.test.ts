@@ -4,7 +4,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, type MasterKdf, type VaultRewrap } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
-import { KdfUnavailableError } from "../wasm";
+import { KdfUnavailableError, WasmLoadError } from "../wasm";
+import { KeyringHost, READY_ID, transferables, type KeyringRequest, type KeyringResponse } from "../wasm/keyringHost";
+import { KeyringClient } from "../wasm/remoteKeyring";
 import { WASM_COST_CHECKS, setCostChecksForTests } from "./kdfPolicy";
 import { UserError, VaultSession, describeAuthError, newSecretKey, registerAccount } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
@@ -50,6 +52,46 @@ function payload(title: string, secret = "s3cret"): ItemPayload {
 }
 
 const login = (secretKey: string) => VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+
+/**
+ * `crash` に当たる呼び出しで止まる Worker をまねた鍵束のクライアント（ブラウザがメモリ不足で Worker を
+ * 止めたことにする）。`log` には Worker に届いた呼び出しと、その応答を残す。
+ */
+function crashingClient(crash: (req: KeyringRequest) => boolean) {
+  const host = new KeyringHost();
+  const log: { req: KeyringRequest; res?: KeyringResponse }[] = [];
+  let respond: (res: KeyringResponse) => void = () => undefined;
+  let fail: (err: Error) => void = () => undefined;
+  let crashed = false;
+  const client = new KeyringClient({
+    post: (req, transfer) => {
+      const copy = structuredClone(req, { transfer });
+      const entry: { req: KeyringRequest; res?: KeyringResponse } = { req: copy };
+      log.push(entry);
+      if (crashed || crash(copy)) {
+        crashed = true;
+        setTimeout(() => fail(new WasmLoadError()), 0);
+        return;
+      }
+      void host.handle(copy).then((res) => {
+        entry.res = res;
+        respond(structuredClone(res, { transfer: res.ok ? transferables(res.value) : [] }));
+      });
+    },
+    onResponse: (h) => {
+      respond = h;
+      setTimeout(() => h({ id: READY_ID, ok: true, value: null }), 0);
+    },
+    onFailure: (h) => {
+      fail = h;
+    },
+  });
+  return { client, log };
+}
+
+/** 目標のコストで鍵束を作る呼び出し。 */
+const derivesTarget = (req: KeyringRequest) =>
+  req.op === "stage_keyring" && (req.args[0] as { memoryKib?: number } | null)?.memoryKib === TARGET.memory_kib;
 
 const switches = () => server.requests.filter((r) => r.method === "POST" && r.path === "/api/v1/account/master-kdf");
 
@@ -344,5 +386,92 @@ describe("鍵導出の第 2 段", () => {
       expect(switches()).toHaveLength(0);
       expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
     });
+  });
+
+  it("目標のコストの導出で Worker が止まっても、新しい Worker で今の値のまま開いてログインする", async () => {
+    const { secretKey, vaultId, itemId } = await v1Account();
+    server.kdfTarget = TARGET;
+    const { client } = crashingClient(derivesTarget);
+    const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, "WebUI", client);
+    expect(client.broken).toBe(true);
+    expect(session.locked).toBe(false);
+    expect(switches()).toHaveLength(0);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    await session.createVault("w");
+    // このセッションでは、ロックを解除しても、もう切り替えない。
+    session.lock();
+    await session.unlock(PASSWORD, secretKey);
+    expect(switches()).toHaveLength(0);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+
+  it("ロック解除のあとの切り替えで Worker が止まったら、ロックして導出からやり直させる", async () => {
+    const { secretKey, vaultId, itemId } = await v1Account();
+    const { client } = crashingClient(derivesTarget);
+    const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, "WebUI", client);
+    session.lock();
+    server.kdfTarget = TARGET;
+    await session.unlock(PASSWORD, secretKey);
+    expect(session.locked).toBe(true);
+    await session.unlock(PASSWORD, secretKey);
+    expect(session.locked).toBe(false);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    expect(switches()).toHaveLength(0);
+  });
+
+  it("切り替えの応答を待つあいだにロックしたら、候補の鍵束も捨てる", async () => {
+    const { secretKey } = await v1Account();
+    const { client, log } = crashingClient(() => false);
+    const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, "WebUI", client);
+    session.lock();
+    server.kdfTarget = TARGET;
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/account/master-kdf");
+    const unlocking = session.unlock(PASSWORD, secretKey);
+    await vi.waitFor(() => expect(switches()).toHaveLength(1));
+    const handle = (log.find((e) => derivesTarget(e.req))!.res as { value: number }).value;
+    const freed = () => log.some((e) => e.req.op === "free" && e.req.handle === handle);
+    expect(freed()).toBe(false);
+    session.lock();
+    expect(freed()).toBe(true);
+    release();
+    await unlocking;
+    // ロックのあとに届いた切り替えの応答で、捨てた鍵束を使わない。
+    expect(log.some((e) => e.req.op === "adopt_master")).toBe(false);
+  });
+
+  it("初回の同期のあとにほかの端末が Vault を変えて始めたローテーションも、最新の Vault と比べて確定する", async () => {
+    const { session, secretKey, vaultId, itemId } = await v1Account();
+    // ほかの端末が名前を変えてからローテーションを始め、確定の前に止まった。
+    const other = await login(secretKey);
+    await other.renameVault(vaultId, "改名");
+    server.failNext((m, p) => m === "POST" && p.endsWith("/rotation/commit"), "server");
+    await expect(other.rotateVaultKey(vaultId)).rejects.toBeDefined();
+    expect(server.rotations.has(vaultId)).toBe(true);
+
+    // このセッションは名前の変更をまだ同期していない。
+    server.kdfTarget = TARGET;
+    await session.upgradeMasterKdf();
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(2);
+    expect(server.user(EMAIL).masterGeneration).toBe(1);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+
+  it("ページを取ったあとにさらに次の世代へ切り替わったら、そのページを当てずに取り直す", async () => {
+    const { session, secretKey, vaultId, itemId } = await v1Account();
+    server.kdfTarget = TARGET;
+    await login(secretKey);
+    expect(server.user(EMAIL).masterGeneration).toBe(1);
+    // 世代 1 のページを作ってから止め、そのあいだにほかの端末が世代 2 に切り替える。
+    const release = server.hold((m, p) => m === "GET" && p === "/api/v1/sync", true);
+    const syncing = session.sync();
+    await vi.waitFor(() => expect(server.requests.at(-1)?.path.startsWith("/api/v1/sync")).toBe(true));
+    server.kdfTarget = { memory_kib: 256, iterations: 1, parallelism: 1 };
+    await login(secretKey);
+    expect(server.user(EMAIL).masterGeneration).toBe(2);
+    release();
+    await syncing;
+    expect(session.getSnapshot().syncFailed).toBe(false);
+    expect(session.getSnapshot().vaults[0]?.meta?.name).toBe("開発");
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
 });

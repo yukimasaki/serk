@@ -103,6 +103,9 @@ const COLLATOR = new Intl.Collator("ja");
 
 const CONFLICT_MESSAGE = "ほかの端末で変更されたため、最新の内容を読み込みました。";
 
+/** 同期のページと Master Key の世代が合わず、ページを取り直す回数の上限（1 回の同期あたり）。 */
+const MAX_GENERATION_REFETCHES = 3;
+
 /** 第 2 段の切り替え（ADR 0012 の 4 節）を、断られてからやり直す回数の上限。 */
 const MASTER_KDF_ROUNDS = 4;
 
@@ -342,7 +345,15 @@ export class VaultSession {
   private stage: RemoteFirstStage | null;
   /** 鍵束の Master Key の世代と、その第 2 段のパラメータ。 */
   private master: MasterState;
-  private readonly client: KeyringClient;
+  /** 鍵束を置く Worker。鍵導出のあいだに止まったら、ロック解除のときに作り直す。 */
+  private client: KeyringClient;
+  /**
+   * 第 2 段の切り替えの候補の鍵束（Worker の中）。ロックとログアウトで、今の鍵束と一緒に捨てる
+   * （切り替えの応答を待つあいだにロックされても、候補の Master Key を Worker に残さない）。
+   */
+  private readonly candidates = new Set<RemoteKeyring>();
+  /** 第 2 段の切り替えのあいだに Worker が止まった。このセッションでは、もう切り替えない。 */
+  private upgradeBrokeWorker = false;
   private readonly kdf: KdfParams;
   private readonly authDigest: string;
   private vaults = new Map<string, VaultEntry>();
@@ -442,6 +453,16 @@ export class VaultSession {
       throw err;
     }
     await session.upgradeMasterKdf();
+    if (session.locked) {
+      // 切り替えのあいだに Worker が止まり、鍵を失った。パスワードはまだ手元にあるので、新しい
+      // Worker で今の世代の鍵束を作り直す（もう切り替えない）。作り直せなければログインを失敗にする。
+      try {
+        await session.unlock(password, secretKey);
+      } catch (err) {
+        await session.logout();
+        throw err;
+      }
+    }
     return session;
   }
 
@@ -516,6 +537,8 @@ export class VaultSession {
       this.stage.free();
       this.stage = null;
     }
+    for (const candidate of this.candidates) candidate.free();
+    this.candidates.clear();
     this.vaults.clear();
     this.items.clear();
     this.openVaults.clear();
@@ -537,6 +560,8 @@ export class VaultSession {
     const epoch = this.epoch;
     // 待っているあいだにログアウト・ロック・別のロック解除があったら、この結果は使わない。
     const cancelled = () => epoch !== this.epoch || this.loggedOut || this.keyring !== null;
+    // 鍵導出のあいだに止まった Worker は使えないので、作り直す。
+    if (this.client.broken) this.client = keyringClient();
     const stage = await deriveFirstStage(this.client, password, secretKey, this.kdf);
     let keyring = null as RemoteKeyring | null;
     let master: MasterState;
@@ -609,6 +634,7 @@ export class VaultSession {
 
   private async runSync(epoch: number): Promise<void> {
     let resyncs = 0;
+    let refetches = 0;
     for (;;) {
       let page: SyncPage;
       try {
@@ -640,6 +666,15 @@ export class VaultSession {
       // Master Key に入れ替える（ADR 0012 の 6 節）。
       if (page.master_key_generation !== undefined && page.master_key_generation !== this.master.generation) {
         if (!(await this.followMasterKey(epoch))) return;
+        // ページを取ったあとに、さらに次の世代へ切り替わっていた（追従した世代とページの世代が
+        // 違う）。このページのラップは、手元の Master Key で開けないことがあるので、当てずに
+        // 同じカーソルから取り直す。
+        if (page.master_key_generation !== this.master.generation) {
+          if (++refetches > MAX_GENERATION_REFETCHES) {
+            throw new UserError("ほかの端末で鍵の設定が変わり続けたため、同期を止めました。しばらくしてから同期し直してください。");
+          }
+          continue;
+        }
       }
       // 取っているあいだにロックされた（ロック解除のあとでも、ロック前の応答は当てない）。
       const applied = await this.exclusive(epoch, (keyring) => this.preparePage(keyring, page));
@@ -666,6 +701,7 @@ export class VaultSession {
       throw new UserError("サーバが返した鍵導出のコストが、今の値より低くなっています。");
     }
     const candidate = await stage.keyring(masterArgs(state.kdf));
+    if (!this.track(epoch, candidate)) return false;
     let adopted = false;
     try {
       return await this.exclusive(epoch, async (keyring) => {
@@ -678,6 +714,7 @@ export class VaultSession {
         };
       });
     } finally {
+      this.candidates.delete(candidate);
       if (!adopted) candidate.free();
     }
   }
@@ -1351,12 +1388,19 @@ export class VaultSession {
    * やり直し、目標の取り直し、ほかの端末の切り替えへの追従）。
    */
   async upgradeMasterKdf(): Promise<void> {
+    if (this.upgradeBrokeWorker) return;
     const epoch = this.epoch;
     try {
       await this.runMasterKdfUpgrade(epoch);
     } catch {
       // 切り替えは次のログイン・ロック解除でやり直す。サーバは、確定しなかった切り替えで何も
       // 変えない（ADR 0012 の 5 節）ので、今の Master Key のまま開ける。
+    }
+    if (this.client.broken && epoch === this.epoch) {
+      // 目標のコストの導出で Worker が止まった（ブラウザがメモリ不足で止めた）。Worker の中の鍵は
+      // 失われたので、ロックして鍵の導出からやり直させる。このセッションでは、もう切り替えない。
+      this.upgradeBrokeWorker = true;
+      this.lock();
     }
   }
 
@@ -1393,6 +1437,7 @@ export class VaultSession {
         if (err instanceof KdfUnavailableError) return;
         throw err;
       }
+      if (!this.track(epoch, candidate)) return;
       let adopted = false;
       try {
         const rewraps = await this.rewrapAll(epoch, candidate);
@@ -1432,9 +1477,23 @@ export class VaultSession {
         await this.syncAfterChange();
         return;
       } finally {
+        this.candidates.delete(candidate);
         if (!adopted) candidate.free();
       }
     }
+  }
+
+  /**
+   * 切り替えの候補の鍵束を、ロックで捨てられるように覚える。導出を待つあいだにロックされていたら、
+   * 捨てて `false` を返す。
+   */
+  private track(epoch: number, candidate: RemoteKeyring): boolean {
+    if (epoch !== this.epoch) {
+      candidate.free();
+      return false;
+    }
+    this.candidates.add(candidate);
+    return true;
   }
 
   /**
@@ -1492,6 +1551,8 @@ export class VaultSession {
    * そのまま残る（ADR 0013）。
    */
   private async settleRotations(): Promise<void> {
+    // 続きから行えるかは、最新の Vault と比べて決める（初回の同期のあとに Vault が変わっていることがある）。
+    await this.sync();
     for (const id of [...this.vaults.keys()]) {
       if (this.rotating.has(id)) continue;
       const pending = await this.api.rotation(id);
@@ -1506,7 +1567,8 @@ export class VaultSession {
           // 下で取りやめる。
         }
       }
-      await this.api.abortRotation(id).catch(() => undefined);
+      // 確かめたローテーションのときだけ取りやめる（ほかの端末が始め直したものは消さない）。
+      await this.api.abortRotation(id, pending.rotation_id).catch(() => undefined);
     }
   }
 

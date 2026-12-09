@@ -406,6 +406,9 @@ export class FakeServer {
         return this.rotations.has(vaultId) ? json(200, status()) : json(404, { error: "not_found" });
       }
       if (!rm[2] && method === "DELETE") {
+        const only = url.searchParams.get("rotation_id");
+        const pending = this.rotations.get(vaultId);
+        if (only !== null && pending && pending.rotation_id !== only) return json(409, { error: "rotation_changed" });
         this.rotations.delete(vaultId);
         return new Response(null, { status: 204 });
       }

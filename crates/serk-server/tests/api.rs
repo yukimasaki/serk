@@ -3295,6 +3295,56 @@ async fn rotation_can_be_aborted_restarted_and_goes_stale_on_metadata_changes() 
     assert_eq!(vault_info(&app, &token, "v").await["key_epoch"], 1);
 }
 
+/// 取りやめに `rotation_id` を付けたら、確かめたローテーションのときだけ取りやめる（ほかの端末が
+/// 始め直したものは消さない）。付けなければ今までどおり取りやめる。
+#[tokio::test]
+async fn rotation_abort_with_id_spares_a_restarted_rotation() {
+    let app = app().await;
+    let (c, token) = signup(&app, "rotate-abort@example.com").await;
+    let old = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &old, "v", "a", "a1").await;
+    let (_, first) = begin_rotation(&app, &c, &token, "v", 2).await;
+    let first_id = first.body["rotation_id"].as_str().unwrap().to_owned();
+    let (_, second) = begin_rotation(&app, &c, &token, "v", 2).await;
+    let second_id = second.body["rotation_id"].as_str().unwrap().to_owned();
+    let abort = |id: Option<&str>| {
+        let path = match id {
+            Some(id) => format!("/api/v1/vaults/v/rotation?rotation_id={id}"),
+            None => "/api/v1/vaults/v/rotation".to_owned(),
+        };
+        let app = &app;
+        let token = token.clone();
+        async move {
+            app.call(Method::DELETE, &path, Some(&token), None, None)
+                .await
+        }
+    };
+    // 前のローテーションの ID では、始め直したものを消さない。
+    let res = abort(Some(&first_id)).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "rotation_changed");
+    let status = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/v/rotation",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status.body["rotation_id"], second_id.as_str());
+    // 今の ID なら取りやめる。もう無いものを取りやめても 204。
+    assert_eq!(abort(Some(&second_id)).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(abort(Some(&second_id)).await.status, StatusCode::NO_CONTENT);
+    let res = commit_rotation(&app, &token, "v").await;
+    assert_eq!(res.body["error"], "no_rotation");
+    // ID を付けなければ、今までどおり取りやめる。
+    begin_rotation(&app, &c, &token, "v", 2).await;
+    assert_eq!(abort(None).await.status, StatusCode::NO_CONTENT);
+    let res = commit_rotation(&app, &token, "v").await;
+    assert_eq!(res.body["error"], "no_rotation");
+}
+
 /// 2 つの端末が同時にローテーションを始めても、先に始めた端末の暗号文を、あとから始めた端末の
 /// 鍵で切り替えない（ローテーションの ID で照合する）。
 #[tokio::test]
