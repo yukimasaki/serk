@@ -38,8 +38,8 @@ h3 {
 
 button,
 input,
-select,
-textarea {
+select:where(:not([data-slot])),
+textarea:where(:not([data-slot="text-field"] textarea, [data-slot])) {
   font: inherit;
   color: inherit;
 }
@@ -47,8 +47,8 @@ textarea {
 /* 作り直した画面の M3E の部品（data-slot を持つ）には、ここの要素の決まりを当てない。
    :where() で包み、詳細度を要素 1 つのままにする（クラスの決まりが勝つように） */
 input:where(:not([data-slot="text-field"] input, [data-slot])),
-select,
-textarea {
+select:where(:not([data-slot])),
+textarea:where(:not([data-slot="text-field"] textarea, [data-slot])) {
   width: 100%;
   padding: 0.45rem 0.6rem;
   border: 1px solid var(--legacy-border);
@@ -57,8 +57,8 @@ textarea {
 }
 
 input:where(:not([data-slot="text-field"] input, [data-slot])):focus-visible,
-select:focus-visible,
-textarea:focus-visible,
+select:where(:not([data-slot])):focus-visible,
+textarea:where(:not([data-slot="text-field"] textarea, [data-slot])):focus-visible,
 button:where(:not([data-slot])):focus-visible {
   outline: 2px solid var(--legacy-accent);
   outline-offset: 1px;

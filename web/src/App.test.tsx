@@ -270,13 +270,13 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await screen.findByRole("heading", { name: "W" });
 
-    // すべてのアイテム：両方の Vault のアイテムが並び、作る先の Vault が決まらないので新規アイテムは出さない
+    // すべてのアイテム：両方の Vault のアイテムが並ぶ（作成先の Vault はフォームで選べるので、新規アイテムも出す）
     const nav = screen.getByRole("navigation", { name: "Vault" });
     fireEvent.click(within(nav).getByRole("button", { name: "すべてのアイテム" }));
     const list = screen.getByRole("region", { name: "アイテム" });
     expect(within(list).getByRole("button", { name: "A" })).toBeInTheDocument();
     expect(within(list).getByRole("button", { name: "W" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "新規アイテム" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "新規アイテム" })).toBeInTheDocument();
 
     // タグで絞り込む
     fireEvent.click(within(nav).getByRole("button", { name: "db" }));
