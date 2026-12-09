@@ -663,7 +663,7 @@ pub(crate) fn finish_login(
             // 鍵を預ける前に、ポリシーの承認を求める（#64）。承認されれば、このあとの端末鍵の保存・
             // 封印・Vault ごとの鍵の保存は、ポリシーどおり（高機密の Vault だけ承認）に進む。
             let trusted = match un.policy_trusted {
-                Some(false) => approve_policy_first(&mut link),
+                Some(false) => approve_policy_first(&mut link)?,
                 other => other,
             };
             policy_notice(trusted);
@@ -1063,7 +1063,7 @@ pub(crate) fn keyring_unlock(
 ///
 /// 承認されなければ、ログインは続け、今までどおり鍵の操作ごとに承認する（守る範囲は変えない）。
 /// 承認の結果のポリシーの状態を返す。
-fn approve_policy_first(link: &mut Link) -> Option<bool> {
+fn approve_policy_first(link: &mut Link) -> anyhow::Result<Option<bool>> {
     eprintln!(
         "エージェントのポリシーがまだ承認されていません。ポリシーの内容を確かめて承認すると、\
          このあとの鍵の保存は、ポリシーどおり（高機密の Vault だけ承認）に進みます。"
@@ -1072,17 +1072,23 @@ fn approve_policy_first(link: &mut Link) -> Option<bool> {
     match link.approve_policy(None) {
         Ok(()) => {
             println!("ポリシーを承認しました。");
-            Some(true)
+            Ok(Some(true))
         }
+        // 承認を待つあいだにエージェントの解錠が切れた。このまま進んでも鍵の保存がロックで断られる
+        // ので、鍵を預けずに止め、解錠し直すよう案内する。
+        Err(AgentError::Locked) => Err(anyhow::anyhow!(
+            "ポリシーの承認を待つあいだに、エージェントの解錠が切れました。ログインは済んでいます。\
+             `serk unlock` で解錠し直すと、鍵を預けます"
+        )),
         Err(AgentError::Denied { .. }) => {
             eprintln!("ポリシーが承認されなかったので、鍵の操作ごとに承認を求めます。");
-            Some(false)
+            Ok(Some(false))
         }
         Err(e) => {
             eprintln!(
                 "ポリシーの承認を求められませんでした（{e}）。鍵の操作ごとに承認を求めます。"
             );
-            Some(false)
+            Ok(Some(false))
         }
     }
 }

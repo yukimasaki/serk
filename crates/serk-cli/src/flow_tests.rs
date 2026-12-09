@@ -1514,7 +1514,7 @@ fn committed_key_epoch_is_saved_even_while_another_sync_holds_the_lock() {
 /// ポリシーが承認済みなら、承認を求めない。
 #[test]
 fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
-    fn login_with(policy: &str) -> (Vec<String>, Vec<String>) {
+    fn login_with(policy: &str) -> (Vec<String>, Vec<String>, Option<String>) {
         let mut f = Fixture::new(Mode::Keyring);
         f.create_vault("dev");
         f.create_vault("prod");
@@ -1524,6 +1524,10 @@ fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
             "deny" => {
                 fake.flag("untrusted", true);
                 fake.flag("deny-policy", true);
+            }
+            "locked" => {
+                fake.flag("untrusted", true);
+                fake.flag("lock-on-policy", true);
             }
             _ => {}
         }
@@ -1546,7 +1550,7 @@ fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
             no_agent: false,
             timeout: 300,
         };
-        session::finish_login(
+        let result = session::finish_login(
             &f.ctx(Scripted::new(&[])),
             &crate::api::Client::new(&f.server.url),
             f.server.url.clone(),
@@ -1556,15 +1560,17 @@ fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
             f.sk.clone(),
             Some((cfg, link)),
             &args,
-        )
-        .unwrap();
+        );
+        if let Err(e) = result {
+            return (fake.hello_log(), fake.log(), Some(format!("{e:#}")));
+        }
         let stored = f.home.account().unwrap().agent.unwrap().stored;
-        assert_eq!(stored.len(), 2, "どの場合も鍵は預ける");
-        (fake.hello_log(), fake.log())
+        assert_eq!(stored.len(), 2, "承認してもしなくても、鍵は預ける");
+        (fake.hello_log(), fake.log(), None)
     }
 
     // 承認する：Windows Hello はポリシーの承認の 1 回だけ。鍵を預ける前に求める。
-    let (hello, log) = login_with("approve");
+    let (hello, log, _) = login_with("approve");
     assert_eq!(hello, ["approve_policy"], "{log:?}");
     let approve = log
         .iter()
@@ -1575,15 +1581,21 @@ fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
 
     // 承認しない：今までどおり、端末鍵の保存・Secret Key の封印・Vault ごとの鍵の保存・名前の一覧の
     // 封印で 1 回ずつ（2 つの Vault で 5 回）。
-    let (hello, log) = login_with("deny");
+    let (hello, log, _) = login_with("deny");
     assert_eq!(hello.len(), 1 + 5, "{hello:?} {log:?}");
     assert_eq!(hello[0], "approve_policy");
 
     // 承認済み：求めない。
-    let (hello, log) = login_with("trusted");
+    let (hello, log, _) = login_with("trusted");
     assert!(hello.is_empty(), "{hello:?}");
     assert!(
         !log.iter().any(|l| l.starts_with("approve_policy")),
         "{log:?}"
     );
+
+    // 承認を待つあいだにエージェントの解錠が切れた：鍵を預けずに止め、解錠し直すよう案内する。
+    let (_, log, err) = login_with("locked");
+    let err = err.expect("止める");
+    assert!(err.contains("serk unlock"), "{err}");
+    assert!(!log.iter().any(|l| l.starts_with("store_key")), "{log:?}");
 }

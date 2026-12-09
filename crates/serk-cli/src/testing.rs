@@ -464,7 +464,9 @@ while IFS= read -r line; do
       fi ;;
     approve_policy)
       echo "approve_policy" >> '{d}/hello'
-      if [ -f '{d}/deny-policy' ]; then
+      if [ -f '{d}/lock-on-policy' ]; then
+        printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"locked","message":"locked"}}}}\n' "$id"
+      elif [ -f '{d}/deny-policy' ]; then
         printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"denied","message":"denied"}}}}\n' "$id"
       else
         rm -f '{d}/untrusted'
