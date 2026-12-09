@@ -666,6 +666,33 @@ fn vault_only_keyring_exports_and_imports_vault_keys() {
     assert!(restored.import_vault_key("vault", &exported).is_err());
 }
 
+/// ワンタイムパスワード（TOTP）：ネイティブと同じ RFC 6238 のテストベクタを、WebUI が呼ぶ関数で確かめる。
+#[wasm_bindgen_test]
+fn totp_golden_vectors() {
+    use js_sys::Reflect;
+    use serk_core::test_vectors::{TOTP_REJECTED, TOTP_VECTORS};
+    use wasm_bindgen::JsValue;
+    for v in TOTP_VECTORS {
+        let out = serk_wasm::totp_code(&JsString::from(v.input), v.unix_secs as f64).unwrap();
+        let get = |k: &str| Reflect::get(&out, &JsValue::from_str(k)).unwrap();
+        assert_eq!(
+            get("code").as_string().as_deref(),
+            Some(v.code),
+            "{}",
+            v.input
+        );
+        assert_eq!(get("remaining").as_f64(), Some(v.remaining as f64));
+        assert_eq!(get("period").as_f64(), Some(30.0));
+    }
+    for (input, _) in TOTP_REJECTED {
+        assert!(serk_wasm::totp_code(&JsString::from(*input), 59.0).is_err());
+    }
+    // ミリ秒の端数は切り捨てる。負の時刻は断る。
+    let v = &TOTP_VECTORS[0];
+    assert!(serk_wasm::totp_code(&JsString::from(v.input), v.unix_secs as f64 + 0.9).is_ok());
+    assert!(serk_wasm::totp_code(&JsString::from(v.input), -1.0).is_err());
+}
+
 #[wasm_bindgen_test]
 fn key_transfer_golden_vector() {
     use serk_core::test_vectors::key_transfer as tv;

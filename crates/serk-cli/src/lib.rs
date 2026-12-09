@@ -211,6 +211,9 @@ pub enum ItemCommand {
         /// 隠したフィールドの値も表示する。
         #[arg(long)]
         reveal: bool,
+        /// ワンタイムパスワード（totp）のフィールドの、今のコードだけを出力する（フィールドが複数あれば --field で選ぶ）。
+        #[arg(long, conflicts_with = "reveal")]
+        otp: bool,
         /// ゴミ箱のアイテムも対象にする。
         #[arg(long)]
         include_deleted: bool,
@@ -500,6 +503,7 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
             target,
             field,
             reveal,
+            otp,
             include_deleted,
         } => items::item_get(
             ctx,
@@ -509,6 +513,7 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
                 field,
                 reveal,
                 include_deleted,
+                otp,
             },
         ),
         ItemCommand::List { vault, trash } => items::item_list(ctx, vault.as_deref(), trash),
@@ -635,6 +640,18 @@ mod tests {
         assert!(
             Cli::try_parse_from(["serk", "item", "create", "api", "--field", "a:bad"]).is_err()
         );
+    }
+
+    #[test]
+    fn item_get_otp_parses_and_conflicts_with_reveal() {
+        let cli = Cli::try_parse_from(["serk", "item", "get", "site", "--otp", "--field", "otp"])
+            .unwrap();
+        let Command::Item(ItemCommand::Get { otp, field, .. }) = cli.command else {
+            panic!("item get として解釈されていません");
+        };
+        assert!(otp);
+        assert_eq!(field.as_deref(), Some("otp"));
+        assert!(Cli::try_parse_from(["serk", "item", "get", "site", "--otp", "--reveal"]).is_err());
     }
 
     #[test]

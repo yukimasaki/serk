@@ -15,7 +15,7 @@ export function itemSubtitle(payload: ItemPayload): string {
 
 /**
  * 一覧の行の［コピー］と、キーボードの C でコピーするフィールド。パスワード（`hidden`）を先に選び、
- * 無ければ値のある最初のテキストか URL。ワンタイムパスワードのシードや SSH の秘密鍵は、黙ってコピーしない。
+ * 無ければ値のある最初のテキストか URL。ワンタイムパスワードのセットアップキーや SSH の秘密鍵は、黙ってコピーしない。
  * 値はここでは読まず、押したときだけ読む。
  */
 export function primaryCopyField(payload: ItemPayload): Field | null {

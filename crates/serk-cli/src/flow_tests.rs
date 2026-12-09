@@ -749,6 +749,7 @@ fn shown_revisions_match_history_and_restore() {
         field: None,
         reveal: false,
         include_deleted: false,
+        otp: false,
     };
     items::item_get_to(&mut out, &ctx, Some(&vid), &iid, &opts).unwrap();
     let shown = String::from_utf8(out).unwrap();
@@ -825,6 +826,7 @@ fn rotate_key_reencrypts_items_and_other_devices_follow() {
         field: None,
         reveal: false,
         include_deleted: false,
+        otp: false,
     };
     items::item_get_to(&mut out, &ctx, Some(&vid), &a, &get).unwrap();
     assert!(String::from_utf8(out).unwrap().contains("タイトル:  a"));
@@ -1232,6 +1234,7 @@ fn cached_vault_key_older_than_the_verified_epoch_is_not_used() {
         field: None,
         reveal: true,
         include_deleted: false,
+        otp: false,
     };
     let stale_msg = "古いので使いません";
 
@@ -1409,6 +1412,7 @@ fn decrypting_an_item_alone_does_not_record_the_key_epoch() {
         field: None,
         reveal: true,
         include_deleted: false,
+        otp: false,
     };
     items::item_get_to(&mut Vec::new(), &ctx, Some(&vid), &iid, &opts).unwrap();
     let known = f.home.load_known().unwrap();
@@ -2122,4 +2126,67 @@ fn migrate_does_not_touch_another_account_logged_in_meanwhile() {
     assert!(f.home.account().unwrap().agent.unwrap().user_mode_keys);
     assert_eq!(count(&fake.mode_log(), "user forget_keys"), 0);
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #127：`item get --otp` は、ワンタイムパスワードのフィールドの今のコードだけを出力する。
+/// セットアップキーは出さない。フィールドが 2 つあれば `--field` で選ぶ。
+#[test]
+fn item_get_otp_prints_only_the_current_code() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let seed = "JBSWY3DPEHPK3PXP";
+    let uri = "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8";
+    let field = |name: &str, value: &str| serk_core::Field {
+        name: name.into(),
+        value: value.into(),
+        field_type: serk_core::FieldType::Totp,
+        protected: false,
+    };
+    let (iid, _) = f.create_item_with_fields(&vid, "site", vec![field("otp", seed)]);
+    let (two, _) =
+        f.create_item_with_fields(&vid, "two", vec![field("otp", seed), field("backup", uri)]);
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let get = |item: &str, field: Option<&str>| {
+        let opts = items::GetOptions {
+            field: field.map(str::to_owned),
+            reveal: false,
+            include_deleted: false,
+            otp: true,
+        };
+        let mut out = Vec::new();
+        let now =
+            |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let before = now(std::time::SystemTime::now());
+        let r = items::item_get_to(&mut out, &ctx, Some(&vid), item, &opts);
+        let after = now(std::time::SystemTime::now());
+        r.map(|()| (String::from_utf8(out).unwrap(), before, after))
+    };
+    // 境目をまたいでも落ちないよう、呼ぶ前と後の時刻のコードのどちらかと一致すればよい。
+    let expect = |value: &str, (out, before, after): (String, u64, u64)| {
+        let totp = serk_core::Totp::parse(value).unwrap();
+        let codes = [before, after].map(|t| format!("{}\n", totp.code_at(t).unwrap().code()));
+        assert!(codes.contains(&out), "{out:?}");
+        assert!(!out.contains(seed));
+    };
+    expect(seed, get(&iid, None).unwrap());
+    expect(uri, get(&two, Some("backup")).unwrap());
+    let err = get(&two, None).unwrap_err();
+    assert!(format!("{err:#}").contains("--field"), "{err:#}");
+
+    // 表示では、コードの出し方を案内する。セットアップキーは伏せたまま。
+    let mut out = Vec::new();
+    let opts = items::GetOptions {
+        field: None,
+        reveal: false,
+        include_deleted: false,
+        otp: false,
+    };
+    items::item_get_to(&mut out, &ctx, Some(&vid), &iid, &opts).unwrap();
+    let shown = String::from_utf8(out).unwrap();
+    assert!(shown.contains("--otp"), "{shown}");
+    assert!(!shown.contains(seed), "{shown}");
 }

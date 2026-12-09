@@ -66,6 +66,8 @@ API_TOKEN=serk://dev/api/token serk run -- sh -c 'echo "API_TOKEN は ${#API_TOK
 serk item create db --vault dev --generate password
 ```
 
+ワンタイムパスワード（型 `totp`）のフィールドには、サービスが発行したセットアップキー（Base32 の文字列か `otpauth://` の URI）を入れます。今のコードは `serk item get <アイテム> --vault <Vault> --otp` で読めます（標準出力にはコードだけを出します。フィールドが 2 つ以上あるときは `--field` で選びます）。WebUI では、アイテムの詳細に今のコードと残りの秒数が出ます。
+
 - `--no-agent` は、Windows の常駐エージェントを使わず、Linux カーネルの鍵束で解錠する指定です。WSL2 では必ず付けてください
 - 解錠は 15 分で切れます。切れたら `serk unlock` を実行してください
 

@@ -921,6 +921,268 @@ pub const REGISTRABLE_DOMAIN_VECTORS: &[RegistrableVector] = &[
     },
 ];
 
+/// ワンタイムパスワード（TOTP）の golden vector。
+pub struct TotpVector {
+    /// フィールドの値（`otpauth://` の URI か、Base32 のセットアップキー）。
+    pub input: &'static str,
+    pub unix_secs: u64,
+    pub code: &'static str,
+    /// 次のコードに替わるまでの秒数。
+    pub remaining: u64,
+}
+
+/// RFC 6238 の付録 B のテストベクタ（セットアップキーは ASCII の `1234567890…` を Base32 にしたもの、8 桁・30 秒）、
+/// 同じ SHA-1 のセットアップキーを Base32 だけで渡した既定（6 桁）の値、7 桁の値、ラベルの無い URI。期待値は、Rust の実装とは別に、
+/// Python の `hmac` で計算して付録の値と一致することを確かめた。
+pub const TOTP_VECTORS: &[TotpVector] = &[
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 59,
+        code: "94287082",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 59,
+        code: "46119246",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 59,
+        code: "90693936",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 59,
+        code: "287082",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 1111111109,
+        code: "07081804",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 1111111109,
+        code: "68084774",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 1111111109,
+        code: "25091201",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 1111111109,
+        code: "081804",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 1111111111,
+        code: "14050471",
+        remaining: 29,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 1111111111,
+        code: "67062674",
+        remaining: 29,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 1111111111,
+        code: "99943326",
+        remaining: 29,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 1111111111,
+        code: "050471",
+        remaining: 29,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 1234567890,
+        code: "89005924",
+        remaining: 30,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 1234567890,
+        code: "91819424",
+        remaining: 30,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 1234567890,
+        code: "93441116",
+        remaining: 30,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 1234567890,
+        code: "005924",
+        remaining: 30,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 2000000000,
+        code: "69279037",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 2000000000,
+        code: "90698825",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 2000000000,
+        code: "38618901",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 2000000000,
+        code: "279037",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=RFC6238",
+        unix_secs: 20000000000,
+        code: "65353130",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====&algorithm=SHA256&digits=8",
+        unix_secs: 20000000000,
+        code: "77737706",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "otpauth://totp/RFC6238:SHA512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA%3D&algorithm=SHA512&digits=8&period=30",
+        unix_secs: 20000000000,
+        code: "47863826",
+        remaining: 10,
+    },
+    TotpVector {
+        input: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 20000000000,
+        code: "353130",
+        remaining: 10,
+    },
+    // 7 桁（RFC の 8 桁の値の下 7 桁）。
+    TotpVector {
+        input: "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=7",
+        unix_secs: 59,
+        code: "4287082",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=7",
+        unix_secs: 1111111109,
+        code: "7081804",
+        remaining: 1,
+    },
+    // ラベルの無い URI（`totp` のすぐ後ろが `?` か `/?`）。
+    TotpVector {
+        input: "otpauth://totp?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 59,
+        code: "287082",
+        remaining: 1,
+    },
+    TotpVector {
+        input: "otpauth://totp/?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        unix_secs: 1111111109,
+        code: "081804",
+        remaining: 1,
+    },
+];
+
+/// 読まない値と、断る理由（[`crate::Error::MalformedTotp`] の中身）。
+pub const TOTP_REJECTED: &[(&str, &str)] = &[
+    ("", "セットアップキーが Base32 で 16 文字より短いです"),
+    ("   ", "セットアップキーが Base32 で 16 文字より短いです"),
+    // セットアップキーではない値（パスワードなど）。
+    ("hunter2-password!", "Base32 ではない文字があります"),
+    ("JBSWY3DPEHPK3PX0", "Base32 ではない文字があります"),
+    // 8 文字（5 バイト）。
+    (
+        "JBSWY3DP",
+        "セットアップキーが Base32 で 16 文字より短いです",
+    ),
+    // 17 文字（Base32 としてありえない長さ）。
+    ("JBSWY3DPEHPK3PXPA", "Base32 として長さが正しくありません"),
+    ("JBSWY3DP=EHPK3PXP", "Base32 の「=」は末尾にだけ置けます"),
+    (
+        "otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP&counter=1",
+        "TOTP（otpauth://totp/）ではない URI です",
+    ),
+    (
+        "otpauth:totp/x?secret=JBSWY3DPEHPK3PXP",
+        "URI の形式が正しくありません",
+    ),
+    ("otpauth://totp", "URI の形式が正しくありません"),
+    ("otpauth://totpx", "URI の形式が正しくありません"),
+    ("otpauth://totp/x", "URI に secret がありません"),
+    (
+        "otpauth://totp/x?issuer=Example",
+        "URI に secret がありません",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DP%ZZEHPK3PXP",
+        "URI の形式が正しくありません",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&secret=GEZDGNBVGY3TQOJQ",
+        "URI に secret が複数あります",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&algorithm=MD5",
+        "対応していないアルゴリズムです",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=5",
+        "桁数（digits）は 6〜8 です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=10",
+        "桁数（digits）は 6〜8 です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=0",
+        "間隔（period）は 1〜3600 秒です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=+8",
+        "桁数（digits）は 6〜8 です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&encoder=steam",
+        "対応していないコードの形式（encoder）です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=abc",
+        "間隔（period）は 1〜3600 秒です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=6&digits=8",
+        "URI に同じパラメータが複数あります",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PX1",
+        "Base32 ではない文字があります",
+    ),
+];
+
 /// 常駐エージェントから拡張へ Vault Key を渡すときの包み方（[`crate::transfer`]。ADR 0014 の 6）。
 /// ネイティブ（常駐エージェント）と WASM（拡張）で同じ値になることを確かめる。
 pub mod key_transfer {

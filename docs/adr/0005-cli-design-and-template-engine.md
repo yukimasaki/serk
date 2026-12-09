@@ -19,6 +19,7 @@
 `serk` CLI の土台として、以下の汎用操作を網羅する。
 
 - `serk item get / list / create / edit / delete`（カスタムフィールドの作成・更新・型指定・履歴参照を含む）
+  - ワンタイムパスワード（型 `totp`）のフィールドは、`serk item get <item> --otp [--field <name>]` で今のコードだけを標準出力に出す。セットアップキー（フィールドの値）は出さない
 - `serk read serk://<vault>/<item>/<field>`（単一値の取得）
 - `serk run -- <command...>`（ディスクに `.env` を書かず、子プロセスの環境変数へ注入して実行）
 - `serk inject`（テンプレート文字列中の参照を展開して標準出力または指定ファイルへ出力）
