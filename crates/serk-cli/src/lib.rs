@@ -281,7 +281,7 @@ pub struct EditArgs {
     /// ランダムな値を生成して保存するフィールド（`NAME` か `NAME:LEN`。既定 32 文字）。
     #[arg(long, value_name = "NAME[:LEN]")]
     pub generate: Vec<GenerateSpec>,
-    /// アイテムの種別（既定 secret_bundle。サイトのログイン情報は login で、--field が無ければユーザー名・パスワード・URL を聞く）。
+    /// アイテムの種別（既定 secret_bundle。サイトのログイン情報は login。`item create` で --field と --generate のどちらも付けないと、ユーザー名・パスワード・URL を聞く）。
     #[arg(long)]
     pub kind: Option<String>,
     /// タグ（カンマ区切り）。

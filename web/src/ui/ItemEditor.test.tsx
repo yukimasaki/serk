@@ -45,4 +45,12 @@ describe("ItemEditor の「ログイン」の種類", () => {
     expect(screen.getByLabelText("フィールド 1 の値")).toHaveValue("secret");
     expect(screen.queryByLabelText("フィールド 2 の名前")).toBeNull();
   });
+
+  it("フィールドの名前だけ変えたあとで種類を変えても、フィールドは消さない", () => {
+    renderEditor(vi.fn());
+    fireEvent.change(screen.getByLabelText("フィールド 1 の名前"), { target: { value: "token" } });
+    fireEvent.change(screen.getByLabelText("種類"), { target: { value: "login" } });
+    expect(screen.getByLabelText("フィールド 1 の名前")).toHaveValue("token");
+    expect(screen.queryByLabelText("フィールド 2 の名前")).toBeNull();
+  });
 });

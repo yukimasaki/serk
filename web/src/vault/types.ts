@@ -94,7 +94,7 @@ export function sectionsForKind(kind: string): Section[] {
   return kind === "login" ? loginSections() : emptyPayload().sections;
 }
 
-/** どのフィールドにも値が無く、名前も既定の空の並びと同じか（種類を切り替えて並びを差し替えてよいか）。 */
-export function isUntouched(sections: Section[]): boolean {
-  return sections.every((s) => s.name === "" && s.fields.every((f) => f.value === ""));
+/** フィールドの並びが、その種類の既定のまま（名前・型・値を 1 つも変えていない）か。種類を切り替えて並びを差し替えてよいかの判定に使う。 */
+export function isUntouched(sections: Section[], kind: string): boolean {
+  return JSON.stringify(sections) === JSON.stringify(sectionsForKind(kind));
 }

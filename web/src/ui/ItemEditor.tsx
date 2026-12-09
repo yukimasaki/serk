@@ -92,8 +92,8 @@ export function ItemEditor({
             value={draft.kind}
             onChange={(e) => {
               const kind = e.target.value;
-              // 値をまだ入れていなければ、種類に合うフィールドの並びに差し替える。
-              setDraft((d) => ({ ...d, kind, sections: isUntouched(d.sections) ? sectionsForKind(kind) : d.sections }));
+              // フィールドを何も変えていなければ、新しい種類の既定のフィールドの並びに差し替える。
+              setDraft((d) => ({ ...d, kind, sections: isUntouched(d.sections, d.kind) ? sectionsForKind(kind) : d.sections }));
             }}
           >
             {kinds.map((k) => (
