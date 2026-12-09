@@ -118,6 +118,22 @@ impl Home {
     ///
     /// 読み込んでから保存するまでのあいだに、ほかのプロセスが世代を足していることがある。
     /// 手元の古い写しで上書きすると、キャッシュを開くのに要る世代が消えるため（ADR 0012 の 6-1）。
+    /// `account.json` のロックの中で、ディスクの `account.json` を読み、`f` で変えて書く。読んでから書くまでに、
+    /// ほかのプロセス（ログアウトなど）の保存が挟まらない。`account.json` が無ければ書かない（`None`）。
+    /// `f` がエラーを返したら書かない。
+    pub fn update_account<T>(
+        &self,
+        f: impl FnOnce(&mut Account) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        let _guard = self.lock(ACCOUNT_LOCK)?;
+        let Some(mut account) = self.load_account()? else {
+            return Ok(None);
+        };
+        let r = f(&mut account)?;
+        self.write(ACCOUNT, &account)?;
+        Ok(Some(r))
+    }
+
     pub fn save_account(&self, account: &Account) -> anyhow::Result<()> {
         let _guard = self.lock(ACCOUNT_LOCK)?;
         let mut account = account.clone();

@@ -430,7 +430,7 @@ fn rand_hex() -> String {
 ///   `down-svc`・`down-user` は、`--service` で起動されたとき・されなかったときだけ
 /// - `err-<svc|user>-<cmd>` のファイルがあれば、その中身をエラーのコードにして断る（[`FakeAgent::fail`]）
 /// - `ping`：`--service` で起動され、`not-enrolled` のファイルがあれば `enrolled: false`
-/// - `status`：`key_count` に、同じモードで受けた `store_key` の数、`policy_version` に `policy-version` の中身（無ければ 0）、
+/// - `status`：`key_count` に、同じモードで受けて成功させた `store_key` の数（`stored-<mode>`）、`policy_version` に `policy-version` の中身（無ければ 0）、
 ///   `policy_present` に `policy-present` の中身（無ければ `false`）
 /// - そのほか：`{"locked":false}`
 pub struct FakeAgent {
@@ -465,6 +465,7 @@ while IFS= read -r line; do
     printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"%s","message":"x"}}}}\n' "$id" "$(cat "{d}/err-$mode-$cmd")"
     continue
   fi
+  [ "$cmd" = store_key ] && echo "$key" >> "{d}/stored-$mode"
   # ポリシーが未承認なら、鍵の保存と封印のたびに Windows Hello の承認が出る（エージェントの安全側の動き）。
   if [ -f '{d}/untrusted' ]; then
     case "$cmd" in store_key|encrypt) echo "$cmd $key" >> '{d}/hello' ;; esac
@@ -477,7 +478,7 @@ while IFS= read -r line; do
         printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id"
       fi ;;
     status)
-      n=$(grep -c "^$mode store_key " '{d}/modelog')
+      n=0; [ -f "{d}/stored-$mode" ] && n=$(wc -l < "{d}/stored-$mode")
       pv=0; [ -f '{d}/policy-version' ] && pv=$(cat '{d}/policy-version')
       pp=false; [ -f '{d}/policy-present' ] && pp=$(cat '{d}/policy-present')
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"key_count":%s,"policy_version":%s,"policy_present":%s}}}}\n' "$id" "$n" "$pv" "$pp" ;;

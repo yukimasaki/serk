@@ -302,9 +302,11 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
   サービスがこの利用者を登録していると答えたときだけ進む（移行のあいだは user モードに切り替えない）。サービスに何か送る前に、
   user モードの `policy.json` の形を確かめ、マスターパスワードと Secret Key（user モードの端末鍵で戻し、戻せなければ聞く）から
   鍵を作り直してキャッシュの鍵と照らす。ポリシーは、サービスにまだ無い（`status` の `policy_present` が `false`）ときか `--policy` を指定したときだけ `set_policy` で
-  送る（`--no-policy` で送らない）。続けてサービスを解錠して鍵を預け、サービスで封印した Secret Key を戻して一致を確かめ、
+  送る（`--no-policy` で送らない。既定のときは、確かめたときの版 + 1 を付け、あいだに入ったポリシーを上書きしない）。続けてサービスを解錠して鍵を預け、サービスで封印した Secret Key を戻して一致を確かめ、
   `status` で鍵の数を確かめてから、`account.json` を書き、user モードのエージェントをロックしてこのアカウントの鍵を消す。
-  消せたら `agent.user_mode_keys` を `false` にする。消せなかったら `true` のまま残し、`serk agent forget --user-mode` を案内する
+  消せたら `agent.user_mode_keys` を `false` にする。消せなかったら `true` のまま残し、`serk agent forget --user-mode` を案内する。
+  `account.json` は書くたびに、そのロックの中で読み直し、始めたときと同じアカウントでログイン中のときだけ書く。やり直したとき、
+  前の移行で鍵を預け終えていれば（`agent.sealed_by_service`）、サービスで控えを戻せることと鍵の数を確かめて、削除から続ける
 - 制限：CLI は、サービスの登録を確かめる `sc.exe` と `reg.exe` を `C:\Windows\System32` から起動する（利用者が変えられる
   環境変数や `PATH` からシステムのフォルダを探さないため）。Windows を `C:` 以外のドライブに入れた端末では、サービスの有無を
   確かめられず、エージェントの操作（`serk login`・`unlock`・`read` など）が失敗する。サービスを入れていない user モードの

@@ -1991,6 +1991,8 @@ fn migrate_moves_the_user_mode_policy_only_to_a_service_without_one() {
     assert_eq!(migrate(&[PASSWORD]), 1);
     let req = std::fs::read_to_string(fake.dir.join("set-policy-req")).unwrap();
     assert!(req.contains(r#""policy":"{\"vaults\":{}}""#), "{req}");
+    // そのときの版 + 1 を付けて送る（あいだに入ったポリシーを上書きしない）
+    assert!(req.contains(r#""policy_version":1"#), "{req}");
     // 形の違うファイルは、何も送らずに止める
     std::fs::write(&path, br#"{"valuts":{}}"#).unwrap();
     let _ = std::fs::remove_file(fake.dir.join("modelog"));
@@ -2035,12 +2037,25 @@ fn migrate_retry_resumes_from_forgetting_without_redepositing() {
     fake.fail("svc", "decrypt", None);
     fake.fail("user", "forget_keys", None);
 
-    // 控えを戻せれば、パスワードを聞かず、鍵を預けずに削除から続ける
+    // サービスの鍵が足りなければ（サービスが一部の鍵を復元できなかった）、消さずに預け直す
+    let _ = std::fs::remove_file(fake.dir.join("modelog"));
+    std::fs::write(fake.dir.join("stored-svc"), "one\n").unwrap();
+    fake.fail("user", "forget_keys", Some("denied"));
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    assert!(session::agent_migrate_from(&ctx, session::PolicySource::None).is_err());
+    let log = fake.mode_log();
+    assert_eq!(count(&log, "svc store_key"), 3, "{log:?}");
+    fake.fail("user", "forget_keys", None);
+
+    // 控えを戻せれば、パスワードを聞かず、鍵を預けずに削除から続ける。ポリシーは送る
     let _ = std::fs::remove_file(fake.dir.join("modelog"));
     let ctx = f.ctx(Scripted::new(&[]));
-    session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap();
+    let path = f.dir.path().join("policy.json");
+    std::fs::write(&path, br#"{"vaults":{}}"#).unwrap();
+    session::agent_migrate_from(&ctx, session::PolicySource::Given(path)).unwrap();
     let log = fake.mode_log();
     assert_eq!(count(&log, "svc store_key"), 0, "{log:?}");
+    assert_eq!(count(&log, "svc set_policy"), 1, "{log:?}");
     assert_eq!(count(&log, "svc decrypt"), 1, "{log:?}");
     assert_eq!(count(&log, "user forget_keys"), 1, "{log:?}");
     assert!(!f.home.account().unwrap().agent.unwrap().user_mode_keys);
@@ -2074,6 +2089,37 @@ fn migrate_does_not_undo_a_logout_made_meanwhile() {
     let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
     assert!(format!("{e:#}").contains("ログアウト"), "{e:#}");
     assert!(f.home.account().unwrap().logged_out);
+    assert_eq!(count(&fake.mode_log(), "user forget_keys"), 0);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #45：移行のあいだに別のアカウントでログインし直されていたら、そのアカウントの設定も user モードの鍵も変えない。
+#[test]
+fn migrate_does_not_touch_another_account_logged_in_meanwhile() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let (f, fake) = migrate_fixture();
+    // サービスへの store_key で、ほかのプロセスがログアウトした account.json に差し替える
+    let mut account = f.home.account().unwrap();
+    account.tag = "ffff0000".into();
+    let logged_out = fake.dir.join("logged-out.json");
+    std::fs::write(&logged_out, serde_json::to_string(&account).unwrap()).unwrap();
+    let hook = format!(
+        "  [ \"$mode $cmd\" = 'svc store_key' ] && cp '{}' '{}'\n  case \"$cmd\" in\n",
+        logged_out.display(),
+        f.home.dir().join("account.json").display()
+    );
+    let script =
+        std::fs::read_to_string(&fake.script)
+            .unwrap()
+            .replacen("  case \"$cmd\" in\n", &hook, 1);
+    std::fs::write(&fake.script, script).unwrap();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
+    assert!(format!("{e:#}").contains("別のアカウント"), "{e:#}");
+    assert_eq!(f.home.account().unwrap().tag, "ffff0000");
+    assert!(f.home.account().unwrap().agent.unwrap().user_mode_keys);
     assert_eq!(count(&fake.mode_log(), "user forget_keys"), 0);
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
