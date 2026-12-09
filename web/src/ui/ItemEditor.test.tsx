@@ -3,8 +3,12 @@ import { describe, expect, it, vi } from "vitest";
 import { emptyPayload, sectionsForKind, type ItemPayload } from "../vault/types";
 import { ItemEditor } from "./ItemEditor";
 
-function renderEditor(onSave: (p: ItemPayload) => Promise<void>, mode: "create" | "edit" = "create", initial = emptyPayload()) {
-  render(<ItemEditor mode={mode} title="新規アイテム" initial={initial} onSave={onSave} onCancel={() => {}} />);
+function renderEditor(
+  onSave: (p: ItemPayload) => Promise<void>,
+  mode: "create" | "edit" = "create",
+  initial = emptyPayload(),
+) {
+  render(<ItemEditor mode={mode} title="新規アイテム" initial={initial} vaultId="v1" onSave={onSave} onCancel={() => {}} />);
 }
 
 describe("ItemEditor の「ログイン」の種類", () => {
@@ -60,5 +64,56 @@ describe("ItemEditor の「ログイン」の種類", () => {
     fireEvent.change(screen.getByLabelText("種類"), { target: { value: "secret_bundle" } });
     expect(screen.getByLabelText("種類")).toHaveValue("secret_bundle");
     expect(screen.getByLabelText("フィールド 3 の名前")).toHaveValue("url");
+  });
+});
+
+describe("ItemEditor の必須と任意（#94）", () => {
+  it("必須の欄に「必須」を出し、任意のセクション名は枠の無い小さな欄にする", () => {
+    renderEditor(vi.fn());
+    const title = screen.getByLabelText("タイトル");
+    expect(title).toBeRequired();
+    expect(title).toHaveAccessibleDescription("必須");
+    const sectionName = screen.getByLabelText("セクション 1 の名前");
+    expect(sectionName).not.toBeRequired();
+    expect(sectionName).toHaveAttribute("placeholder", "セクション名（任意）");
+  });
+
+  it("タイトルを空のまま保存すると、保存せず、どの欄かを知らせてその欄にフォーカスを移す", async () => {
+    const onSave = vi.fn();
+    renderEditor(onSave);
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("入力していない必須の欄があります：タイトル");
+    const title = screen.getByLabelText("タイトル");
+    expect(title).toHaveAttribute("aria-invalid", "true");
+    expect(title).toHaveAccessibleDescription("タイトルを入力してください");
+    expect(document.activeElement).toBe(title);
+    expect(onSave).not.toHaveBeenCalled();
+
+    // 入力すれば保存できる
+    fireEvent.change(title, { target: { value: "T" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+  });
+
+  it("作成では作成先の Vault を選べ、選んだ Vault に保存する", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(
+      <ItemEditor
+        mode="create"
+        title="新規アイテム"
+        initial={emptyPayload()}
+        vaults={[
+          { id: "v1", name: "個人" },
+          { id: "v2", name: "仕事" },
+        ]}
+        vaultId="v1"
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("タイトル"), { target: { value: "T" } });
+    fireEvent.change(screen.getByLabelText("Vault"), { target: { value: "v2" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ title: "T" }), "v2"));
   });
 });

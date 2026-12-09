@@ -95,13 +95,23 @@ export function ItemDetail({
   vaultName: string;
   onEdit: () => void;
   onHistory: () => void;
-  onTrash: () => void;
-  onRestore: () => void;
-  onPurge: () => void;
+  onTrash: () => Promise<unknown> | void;
+  onRestore: () => Promise<unknown> | void;
+  onPurge: () => Promise<unknown> | void;
   /** 詳細を閉じて一覧へ戻る */
   onClose: () => void;
 }) {
   const titleId = useId();
+  // 削除・復元・完全に削除を送っているあいだは、上のバーの操作を押せなくする（二度押しで同じ版を基に 2 回送らない）
+  const [busy, setBusy] = useState(false);
+  const act = (action: () => Promise<unknown> | void) => async () => {
+    setBusy(true);
+    try {
+      await action();
+    } finally {
+      setBusy(false);
+    }
+  };
   const deleted = item.server.deleted_at !== null;
   const payload = item.payload;
   // 復号できないアイテムも、削除・復元・完全削除は ID と版で行えるので、操作は出す。
@@ -110,11 +120,11 @@ export function ItemDetail({
       <PaneTopBar onBack={onClose} onClose={onClose}>
         {deleted ? (
           <>
-            <Button variant="tonal" data-detail-primary onClick={onRestore}>
+            <Button variant="tonal" data-detail-primary disabled={busy} onClick={act(onRestore)}>
               <RestoreIcon data-icon="inline-start" />
               復元
             </Button>
-            <Button variant="text" className="text-error" onClick={onPurge}>
+            <Button variant="text" className="text-error" disabled={busy} onClick={act(onPurge)}>
               完全に削除
             </Button>
           </>
@@ -131,7 +141,7 @@ export function ItemDetail({
                 </Button>
               </>
             )}
-            <Button variant="ghost" size="icon" aria-label="削除" onClick={onTrash}>
+            <Button variant="ghost" size="icon" aria-label="削除" disabled={busy} onClick={act(onTrash)}>
               <TrashIcon />
             </Button>
           </>
