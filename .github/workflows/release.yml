@@ -22,6 +22,9 @@ env:
   # WiX は v6 に固定する（v7 からは EULA の受け入れのフラグが要る。#44）
   WIX_VERSION: 6.0.2
   WIN_TARGET: x86_64-pc-windows-gnu
+  # webview2-com-sys が同梱する WebView2 のローダー（WebView2 SDK 1.0.3800.47、x64）の SHA-256。NuGet の
+  # Microsoft.Web.WebView2 1.0.3800.47 の build/native/x64/WebView2Loader.dll と同じ。webview2-com を上げたら合わせる（#67）
+  WEBVIEW2_LOADER_SHA256: 86545b66cdb0603bc26b626fb9ad610cb6e71f28d468f5ea66df23b03dda96d5
 
 jobs:
   version:
@@ -63,19 +66,51 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: MinGW-w64 を入れる
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
-      - name: cargo build --release（serk-win-agent）
+      # 承認と解錠の画面（#67）。feature webview-ui の build.rs が web/dist-approval/ を埋め込む
+      - uses: oven-sh/setup-bun@v2
+      - name: 承認の画面をビルドする
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build:approval
+      - name: cargo build --release（serk-win-agent、feature webview-ui）
         # 実行ファイルの版（VERSIONINFO）を MSI の版にそろえる。版の無いファイルは、更新日時しだいで
         # MSI が上書きしないことがあるため
         env:
           SERK_FILE_VERSION: ${{ needs.version.outputs.version }}
-        run: cargo build --release --locked -p serk-win-agent --target "$WIN_TARGET"
+        run: cargo build --release --locked -p serk-win-agent --target "$WIN_TARGET" --features webview-ui
+      - name: 配るファイルを集める（WebView2 のローダーと第三者ライセンスの一覧を含む）
+        run: |
+          out=target/x86_64-pc-windows-gnu/release
+          mkdir -p dist-win
+          cp "$out"/serk-win-agent.exe "$out"/serk-wsl-bridge.exe "$out"/serk-approver.exe dist-win/
+          # webview2-com-sys のビルドが OUT_DIR（build/webview2-com-sys*/…/out）に写したローダー。キャッシュで
+          # 前のビルドのフォルダが残ることがあるので、見つかったものがすべて決めた版（SHA-256）であることを確かめる
+          mapfile -t loaders < <(find "$out/build" -path '*webview2-com-sys*/out/x64/WebView2Loader.dll' -type f)
+          if [ "${#loaders[@]}" -eq 0 ]; then
+            echo "WebView2Loader.dll が見つかりません" >&2
+            exit 1
+          fi
+          for f in "${loaders[@]}"; do
+            echo "$WEBVIEW2_LOADER_SHA256  $f" | sha256sum -c -
+          done
+          cp "${loaders[0]}" dist-win/WebView2Loader.dll
+          cp installer/THIRD-PARTY-NOTICES.txt dist-win/
+      - name: 実行ファイルが WebView2Loader.dll を import していないか
+        # ローダーは画面を出すときだけ動的に読み込む。サービスのプロセスに読み込ませない（#67）
+        run: |
+          for exe in dist-win/*.exe; do
+            scripts/check-win-imports.sh --deny WebView2Loader.dll "$exe"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe
           path: |
-            target/x86_64-pc-windows-gnu/release/serk-win-agent.exe
-            target/x86_64-pc-windows-gnu/release/serk-wsl-bridge.exe
-            target/x86_64-pc-windows-gnu/release/serk-approver.exe
+            dist-win/serk-win-agent.exe
+            dist-win/serk-wsl-bridge.exe
+            dist-win/serk-approver.exe
+            dist-win/WebView2Loader.dll
+            dist-win/THIRD-PARTY-NOTICES.txt
           if-no-files-found: error
           retention-days: 7
 
