@@ -1,0 +1,78 @@
+//! `serk-win-agent.exe installer prepare`：インストーラー（MSI）が、ファイルを置く前に流す（#44）。
+//!
+//! MSI の deferred のカスタムアクション（`Impersonate="no"`、SYSTEM）から、`InstallFiles` と
+//! `CreateFolders` より前に呼ぶ。MSI の `LockPermissions`・`MsiLockPermissionsEx` は既にあるフォルダにも
+//! DACL を当てて「直して使う」ことになるので使わず、ここで #40 の規則で作るか確かめ、通らなければ止まる
+//! （止まると MSI は何も置かずに終わる。中身は消さない）。
+//!
+//! 1. `%ProgramFiles%\serk` を作る（既にあれば所有者・DACL・リパースポイントを確かめる）。中に
+//!    インストーラーが置くもの以外があれば止まる
+//! 2. `%ProgramData%\serk` と `agent` を作る（既にあれば確かめる）。サービスはまだ登録されていないので、
+//!    サービスの SID は名前から計算する（[`crate::installer::virtual_account_sid`]）。登録されていれば
+//!    （アップグレード）、引いた SID と同じかも確かめる
+
+use std::process::ExitCode;
+
+use super::svcdir;
+use super::sys::{current_user_sid_string, is_elevated, lookup_account_sid};
+use crate::installer::{check_install_entries, virtual_account_sid};
+use crate::pipe::{SERVICE_ACCOUNT, SERVICE_NAME};
+use crate::svcdata::SID_SYSTEM;
+
+const USAGE: &str =
+    "使い方: serk-win-agent.exe installer prepare（インストーラーが SYSTEM で流します）";
+
+pub fn main(args: &[String]) -> ExitCode {
+    let r = match args {
+        [cmd] if cmd == "prepare" => prepare(),
+        _ => Err(USAGE.into()),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("serk-win-agent: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn prepare() -> Result<(), String> {
+    if !is_elevated()? && current_user_sid_string()? != SID_SYSTEM {
+        return Err("管理者として（昇格して）か、SYSTEM で流してください".into());
+    }
+
+    // 1. 実行ファイルを置くフォルダ
+    let dir = svcdir::install_dir()?;
+    svcdir::create_install_dir(&dir)?;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    check_install_entries(names.iter().map(String::as_str))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    // 置いてあるもの（アップグレード）も、管理者だけが書けることを確かめる
+    for name in &names {
+        svcdir::verify_install(&dir.join(name), false)?;
+    }
+    println!("{} を確かめました", dir.display());
+
+    // 2. データのフォルダ
+    let service_sid = virtual_account_sid(SERVICE_NAME)?;
+    if let Ok(looked_up) = lookup_account_sid(SERVICE_ACCOUNT) {
+        let looked_up = looked_up.to_string_sid()?;
+        if looked_up != service_sid {
+            return Err(format!(
+                "{SERVICE_ACCOUNT} の SID（{looked_up}）が、名前から計算した SID（{service_sid}）と違います"
+            ));
+        }
+    }
+    let agent = svcdir::agent_dir()?;
+    let root = agent.parent().ok_or("agent のフォルダの親がありません")?;
+    svcdir::create_protected_dir(root, &service_sid)
+        .map_err(|e| format!("{e}（中身は消していません）"))?;
+    svcdir::create_protected_dir(&agent, &service_sid)
+        .map_err(|e| format!("{e}（中身は消していません）"))?;
+    println!("{} を用意しました", agent.display());
+    Ok(())
+}

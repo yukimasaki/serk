@@ -84,6 +84,8 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 CLI の `serk logout` と `serk purge` は、ログアウトの印を保存してエージェントをロックしてから、アカウントの識別子で
 始まる鍵（`key_prefix` に `<識別子>:`）を消させる（ロック中なので承認は求めない）。`purge` で消せなかったときは、
 `account.json` を消したあとでも `serk agent forget <識別子>` で、そのアカウントの鍵だけを消せる。
+サービスが登録された端末で、サービスモードに移る前の user モードのエージェントから消すときは `--user-mode` を付ける
+（識別子を省くと、ログイン中のアカウント。消せたら `account.json` の `agent.user_mode_keys` を `false` にする）。
 
 ```text
 → {"v":1,"id":1,"cmd":"forget_keys","key_prefix":"0a1b2c3d4e5f:","declared_caller":{...}}
@@ -125,8 +127,8 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 [ADR 0011](../../docs/adr/0011-isolate-win-agent-from-same-user-code.md) のサービスモードでは、エージェントを仮想アカウント
 `NT SERVICE\serk-agent` の Windows サービスとして動かす。SCM が `serk-win-agent.exe service run` で起動する
 （`win::service_host`）。承認ヘルパー（`serk-approver.exe`）と、ブリッジ・CLI での承認の受け渡し（#41）、
-ブリッジと CLI のモードの判定（#42。下の「ブリッジと CLI のモード」）もできている。サービスの登録・`enroll`・
-実機の自己テスト（#40 の続き）はまだ無い。
+ブリッジと CLI のモードの判定（#42。下の「ブリッジと CLI のモード」）もできている。登録と `enroll` は下の
+「登録・インストーラー・自己テスト」。
 
 - データのフォルダは `%ProgramData%\serk\agent\<利用者の SID>\`（`svcdata` に形式と規則）。サービスは起動のたびに
   `%ProgramData%\serk\` と `agent\` を、初めて接続してきた利用者のフォルダをそのときに確かめる。リパースポイントでないこと、
@@ -151,19 +153,41 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - 承認の鍵を登録していない利用者には、`ping`（`"enrolled":false`）以外のすべてに `not_enrolled` を返す
 - `ping` の結果に `mode`（`service`／`user`）が入る。`status` の `unlock_method` は `signed`
 - `approve_policy` は `unsupported`。ポリシーは利用者が書けないフォルダから読み、MAC を使わずに信頼する。
-  ポリシーを変えるのは `set_policy`（下の「ポリシーの変更」）。`status` の `policy_version` に今の版番号が出る
+  ポリシーを変えるのは `set_policy`（下の「ポリシーの変更」）。`status` の `policy_version` に今の版番号が出る。`policy_present` は、利用者のフォルダに `policy.json` があるか（`enroll --policy` で置いたものを含む。版番号は 0 のまま）
 - `shutdown` はサービスを止めず、その利用者をロックするだけ（`"shutting_down":false`）
 
-### 登録と自己テスト（開発用）
+### 登録・インストーラー・自己テスト
 
-配布の形とインストールの流れは #44。それまでは、次のコマンドで登録して確かめる。
+配布するときは、インストーラー（MSI と、それを流して `enroll` まで続ける `serk-setup.exe`。#44）で入れる。
+`service install`・`uninstall` は開発と実機の確かめのためのコマンドで、cargo の feature `dev-tools` のときだけ入る
+（MSI で入れたサービスをこれで消すと、MSI の記録と食い違うため）。
 
 | コマンド | 誰が | 中身 |
 |---|---|---|
-| `serk-win-agent.exe service install` | 管理者 | `%ProgramFiles%\serk\` を管理者だけが書けるフォルダとして作り、同じフォルダの `serk-win-agent.exe`・`serk-wsl-bridge.exe`・`serk-approver.exe` を写す。サービス `serk-agent` を `NT SERVICE\serk-agent`・自動起動で登録し、`%ProgramData%\serk\agent\` を作って起動する |
-| `serk-win-agent.exe service uninstall` | 管理者 | `ImagePath` とアカウントが `install` の登録と同じサービスだけを止めて消し、写した実行ファイルを消す。`%ProgramData%\serk\` は消さない |
-| `serk-win-agent.exe enroll [--recreate] [--policy <path>]` | 利用者が自分のアカウントで昇格して | Windows Hello の承認の鍵 `serk-approval-v1` を作り、SID と公開鍵を `enrollment.json` に書く。鍵が既にあれば `--recreate` のときだけ作り直す。`--policy` で利用者のフォルダに `policy.json` を置く（`set_policy` は #43） |
-| `serk-win-agent.exe selftest [unlock \| status \| delete-keys]` | 利用者（昇格しない） | cargo の feature `dev-tools` のときだけ。承認ヘルパーとブリッジの代わりに、サービスのパイプにつないで確認のウィンドウを出さずに署名し（開いた Windows Hello を、前面のウィンドウを問わずに前面に出す。前面に出せるのは、selftest が前面に出る権利を持つときだけ）、解錠・送り直しの拒否・ロック・高機密の Vault（`res/selftest-policy.json`）の承認を確かめる。配布物には入れない |
+| `serk-win-agent.exe service install` | 管理者 | `dev-tools` のときだけ。`%ProgramFiles%\serk\` を管理者だけが書けるフォルダとして作り、同じフォルダの `serk-win-agent.exe`・`serk-wsl-bridge.exe`・`serk-approver.exe` を写す（写す元のフォルダを管理者以外も書けるときは、警告を出して続ける）。サービス `serk-agent` を `NT SERVICE\serk-agent`・自動起動で登録し、`%ProgramData%\serk\agent\` を作り、イベントログのソース `serk-agent` を登録して起動する |
+| `serk-win-agent.exe service uninstall` | 管理者 | `dev-tools` のときだけ。`ImagePath` とアカウントが `install` の登録と同じサービスだけを止めて消し、写した実行ファイルとイベントログのソースの登録を消す。`%ProgramData%\serk\` は消さない |
+| `serk-win-agent.exe installer prepare` | MSI（SYSTEM） | ファイルを置く前に、`%ProgramFiles%\serk\` と `%ProgramData%\serk\agent\` を作るか確かめる。中に MSI が置くもの以外があるか、既にあるフォルダの所有者・DACL・リパースポイントが規則に合わなければ止まる（直さない。中身も消さない）。サービスの SID は、登録の前なので名前から計算する |
+| `serk-win-agent.exe enroll [--recreate] [--setup] [--policy <path>]` | 利用者が自分のアカウントで昇格して | Windows Hello の承認の鍵 `serk-approval-v1` を作り、SID と公開鍵を `enrollment.json` に書く。下の表のとおり、登録と鍵の状態で動きが変わる。同じ利用者の `enroll` は、`%ProgramData%\serk\agent\.enroll-<SID>.lock` を共有なしで開いて 1 つずつ流れ、ほかに流れていれば止まる（名前付き mutex は、昇格していない利用者も `Global\` に先に作れるので使わない）。`--policy` で利用者のフォルダに `policy.json` を置く（新しく登録するときだけ） |
+| `serk-win-agent.exe selftest [unlock \| status \| delete-keys]` | 利用者（昇格しない） | `dev-tools` のときだけ。承認ヘルパーとブリッジの代わりに、サービスのパイプにつないで確認のウィンドウを出さずに署名し（開いた Windows Hello を、前面のウィンドウを問わずに前面に出す。前面に出せるのは、selftest が前面に出る権利を持つときだけ）、解錠・送り直しの拒否・ロック・高機密の Vault（`res/selftest-policy.json`）の承認を確かめる。配布物には入れない |
+
+`enroll` の動き（`crate::installer::enroll_action`）：
+
+| 登録（`enrollment.json`） | 承認の鍵 | `enroll` | `--recreate` | `--setup`（インストーラーが流す） |
+|---|---|---|---|---|
+| 無い | 無い | 作って登録 | 同じ | 同じ |
+| 無い | ある | 止まる（昇格していないコードが作った鍵かもしれない） | 作り直して登録 | 作り直して登録 |
+| ある | 登録と同じ公開鍵 | 止まる（登録済み） | 作り直して登録し直す | 何もせず成功 |
+| ある | 無い・登録と違う | 止まる | 作り直して登録し直す | 作り直して登録し直す |
+
+- 作り直すときは、同じ名前の鍵を置き換える形で作る（先に消すと、Windows Hello を取り消したときに登録した鍵が無くなるため）
+- 登録し直しても、封印した鍵とポリシーは残す。登録し直したら、動いているサービスを起動し直し、覚えている利用者の状態を読み直させる。
+  起動し直しが済むまで、利用者のフォルダに `restart.pending` を置き、起動し直しに失敗したときは、次の `enroll`（`--setup` を含む）が起動し直す
+- 読めない `enrollment.json` は書き直さずに止まる
+- アンインストールしても、`%ProgramData%\serk\` と利用者の承認の鍵は残る。入れ直したときに鍵を消していれば、`--setup` が作り直して登録し直す
+- 別の Windows ユーザーの登録を消すには、管理者がサービス `serk-agent` を止め、`%ProgramData%\serk\agent\<その利用者の SID>\` を消してから起動し直す（預けた鍵も消える）
+
+イベントログ：サービスはアプリケーションのログに、ソース `serk-agent`・イベント ID 1 で書く。`serk-win-agent.exe` に
+message table（`res/serk-agent-messages.mc`。ID 1 の本文は `%1`）を埋め込み、ソースの `EventMessageFile` にこの exe を登録する。
 
 ### 承認の往復
 
@@ -296,6 +320,15 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
   アカウントと、サービスモードで再ログインしたアカウントも含む）、サービスモードで話していても、`serk lock`・`serk logout`・
   `serk purge` は user モードのエージェントにもロックと鍵の削除（鍵や平文を含まない要求）を送る。サービスと user モードの
   削除は、片方が失敗しても両方を試し、失敗したほうを知らせる。`serk logout` で両方から消せたら記録を消す
+- 移行（#45）：`serk agent migrate` は、user モードのエージェントに預けた鍵とポリシーをサービスへ移す。サービスの接続で `ping` し、
+  サービスがこの利用者を登録していると答えたときだけ進む（移行のあいだは user モードに切り替えない）。サービスに何か送る前に、
+  user モードの `policy.json` の形を確かめ、マスターパスワードと Secret Key（user モードの端末鍵で戻し、戻せなければ聞く）から
+  鍵を作り直してキャッシュの鍵と照らす。ポリシーは、サービスにまだ無い（`status` の `policy_present` が `false`）ときか `--policy` を指定したときだけ `set_policy` で
+  送る（`--no-policy` で送らない。既定のときは、確かめたときの版 + 1 を付け、あいだに入ったポリシーを上書きしない）。続けてサービスを解錠して鍵を預け、サービスで封印した Secret Key を戻して一致を確かめ、
+  `status` で鍵の数を確かめてから、`account.json` を書き、user モードのエージェントをロックしてこのアカウントの鍵を消す。
+  消せたら `agent.user_mode_keys` を `false` にする。消せなかったら `true` のまま残し、`serk agent forget --user-mode` を案内する。
+  `account.json` は書くたびに、そのロックの中で読み直し、始めたときと同じアカウントでログイン中のときだけ書く。やり直したとき、
+  前の移行で鍵を預け終えていれば（`agent.sealed_by_service`）、サービスで控えを戻せることと鍵の数を確かめて、削除から続ける
 - 制限：CLI は、サービスの登録を確かめる `sc.exe` と `reg.exe` を `C:\Windows\System32` から起動する（利用者が変えられる
   環境変数や `PATH` からシステムのフォルダを探さないため）。Windows を `C:` 以外のドライブに入れた端末では、サービスの有無を
   確かめられず、エージェントの操作（`serk login`・`unlock`・`read` など）が失敗する。サービスを入れていない user モードの

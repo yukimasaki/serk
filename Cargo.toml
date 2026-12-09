@@ -25,6 +25,8 @@ chacha20poly1305 = "0.10"
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
 hkdf = "0.12"
 sha2 = "0.10"
+# サービスの仮想アカウントの SID（S-1-5-80-…）を名前から計算する。署名や鍵には使わない
+sha1 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.2"
 base64 = "0.22"

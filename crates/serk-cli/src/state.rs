@@ -118,6 +118,22 @@ impl Home {
     ///
     /// 読み込んでから保存するまでのあいだに、ほかのプロセスが世代を足していることがある。
     /// 手元の古い写しで上書きすると、キャッシュを開くのに要る世代が消えるため（ADR 0012 の 6-1）。
+    /// `account.json` のロックの中で、ディスクの `account.json` を読み、`f` で変えて書く。読んでから書くまでに、
+    /// ほかのプロセス（ログアウトなど）の保存が挟まらない。`account.json` が無ければ書かない（`None`）。
+    /// `f` がエラーを返したら書かない。
+    pub fn update_account<T>(
+        &self,
+        f: impl FnOnce(&mut Account) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        let _guard = self.lock(ACCOUNT_LOCK)?;
+        let Some(mut account) = self.load_account()? else {
+            return Ok(None);
+        };
+        let r = f(&mut account)?;
+        self.write(ACCOUNT, &account)?;
+        Ok(Some(r))
+    }
+
     pub fn save_account(&self, account: &Account) -> anyhow::Result<()> {
         let _guard = self.lock(ACCOUNT_LOCK)?;
         let mut account = account.clone();
@@ -424,6 +440,10 @@ pub struct AgentConfig {
     /// エージェントの端末鍵で暗号化した Vault の名前の一覧（エンベロープ）。
     #[serde(default)]
     pub sealed_vault_names: Option<String>,
+    /// `sealed_secret_key` と `sealed_vault_names` を、サービス（サービスモード）の端末鍵で封印したか。
+    /// `serk agent migrate` を、鍵を預け終えたあとからやり直すときに、サービスの端末鍵を作り直さないため。
+    #[serde(default)]
+    pub sealed_by_service: bool,
     /// エージェントに Vault Key を預けた Vault と、預けたときの世代・版。
     #[serde(default)]
     pub stored: BTreeMap<String, StoredVault>,

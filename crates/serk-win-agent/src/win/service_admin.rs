@@ -1,135 +1,51 @@
 //! サービスモード（ADR 0011）の登録と削除：`serk-win-agent.exe service install` / `uninstall`（昇格して流す）。
 //!
-//! 開発と実機の確かめのための登録。配布の形（MSI か winget か、コード署名）とインストールの流れは #44。
+//! 開発と実機の確かめのための登録（`dev-tools` の feature のときだけ入る）。配布するときは MSI が同じことをし、
+//! MSI で入れたサービスをこのコマンドで消すと、MSI の記録と食い違う（#44）。
 //!
+//! 写す元の exe は確かめない（開発用）。利用者も書けるフォルダから流すと、写す前に差し替えられるので、
+//! そのときは警告を出す。
 //! `install` がすること：
 //!
 //! 1. `%ProgramFiles%\serk\` を、SYSTEM・Administrators・TrustedInstaller だけが書けるフォルダとして作り
 //!    （既にあれば確かめるだけ）、この実行ファイルと同じフォルダの `serk-win-agent.exe`・`serk-wsl-bridge.exe`・
 //!    `serk-approver.exe` を写す（承認ヘルパーが無ければ写さずに知らせる）。写したファイルも確かめる
-//! 2. サービス `serk-agent` を `NT SERVICE\serk-agent` で、自動起動として登録する
+//! 2. サービス `serk-agent` を `NT SERVICE\serk-agent` で、自動起動として登録し、イベントログのソース
+//!    `serk-agent`（Application）を、サービスの exe の message table で登録する
 //! 3. `%ProgramData%\serk\` と `agent\` を、サービス・SYSTEM・Administrators だけのフォルダとして作る
 //!    （既にあれば確かめる。確かめに通らなければ止まり、中身は消さない）
 //! 4. サービスを起動し、動き出したことを確かめる
 //!
 //! `uninstall` は、`ImagePath` とアカウントが `install` の登録と同じサービスだけを止めて消し、
-//! `%ProgramFiles%\serk\` から `install` が写したファイルを消す。`%ProgramData%\serk\` は消さない
+//! `%ProgramFiles%\serk\` から `install` が写したファイルとイベントログのソースの登録を消す。`%ProgramData%\serk\` は消さない
 //! （預けた鍵があるため。消すかは管理者が決める）。
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
+};
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-    OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatusEx, SC_HANDLE,
-    SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS,
-    SERVICE_AUTO_START, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_QUERY_CONFIG,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
-    SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
-    StartServiceW,
+    CreateServiceW, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_STOP, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
+use super::svcctl::{
+    DELETE, ERROR_SERVICE_EXISTS, ScHandle, open_scm, open_service, query_config, stop_and_delete,
+    wait_state,
+};
 use super::svcdir;
 use super::sys::{is_elevated, is_win32, lookup_account_sid, win_err};
 use crate::pipe::{SERVICE_ACCOUNT, SERVICE_NAME};
-use crate::svcdata::{INSTALL_FILES, service_image_path};
+use crate::svcdata::{AGENT_EXE, EVENT_SOURCE_KEY, INSTALL_FILES, service_image_path};
 
-const DELETE: u32 = 0x0001_0000;
-const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
-const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
-const ERROR_SERVICE_EXISTS: u32 = 1073;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 const DISPLAY_NAME: &str = "serk agent";
-
-/// SCM のハンドル。
-pub struct ScHandle(SC_HANDLE);
-
-impl Drop for ScHandle {
-    fn drop(&mut self) {
-        // SAFETY: 自分が開いたハンドル
-        unsafe {
-            let _ = CloseServiceHandle(self.0);
-        }
-    }
-}
-
-fn open_scm(access: u32) -> Result<ScHandle, String> {
-    // SAFETY: ローカルの SCM を開く
-    unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }
-        .map(ScHandle)
-        .map_err(|e| win_err("OpenSCManagerW", &e))
-}
-
-/// サービスを開く。登録されていなければ `Ok(None)`。
-fn open_service(scm: &ScHandle, access: u32) -> Result<Option<ScHandle>, String> {
-    // SAFETY: scm は開いた SCM
-    match unsafe { OpenServiceW(scm.0, &HSTRING::from(SERVICE_NAME), access) } {
-        Ok(h) => Ok(Some(ScHandle(h))),
-        Err(e) if is_win32(&e, ERROR_SERVICE_DOES_NOT_EXIST) => Ok(None),
-        Err(e) => Err(win_err("OpenServiceW", &e)),
-    }
-}
-
-/// サービスの `ImagePath` と、動かすアカウント（`QueryServiceConfigW`）。
-pub fn query_config(svc: &ScHandle) -> Result<(String, String), String> {
-    let mut needed = 0u32;
-    // SAFETY: 1 回目は大きさを得る。2 回目は得た大きさのバッファを渡し、構造体の中のポインタは
-    // 同じバッファの中を指す
-    unsafe {
-        let _ = QueryServiceConfigW(svc.0, None, 0, &mut needed);
-        if needed == 0 {
-            return Err(win_err(
-                "QueryServiceConfigW",
-                &windows::core::Error::from_thread(),
-            ));
-        }
-        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
-        let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
-        QueryServiceConfigW(svc.0, Some(cfg), needed, &mut needed)
-            .map_err(|e| win_err("QueryServiceConfigW", &e))?;
-        let image = (*cfg)
-            .lpBinaryPathName
-            .to_string()
-            .map_err(|e| e.to_string())?;
-        let account = (*cfg)
-            .lpServiceStartName
-            .to_string()
-            .map_err(|e| e.to_string())?;
-        Ok((image, account))
-    }
-}
-
-fn query_status(svc: &ScHandle) -> Result<SERVICE_STATUS_PROCESS, String> {
-    let mut buf = [0u8; size_of::<SERVICE_STATUS_PROCESS>()];
-    let mut needed = 0u32;
-    // SAFETY: buf は SERVICE_STATUS_PROCESS の大きさ。読み出しは read_unaligned で行う
-    unsafe {
-        QueryServiceStatusEx(svc.0, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut needed)
-            .map_err(|e| win_err("QueryServiceStatusEx", &e))?;
-        Ok(std::ptr::read_unaligned(
-            buf.as_ptr() as *const SERVICE_STATUS_PROCESS
-        ))
-    }
-}
-
-fn wait_state(
-    svc: &ScHandle,
-    want: SERVICE_STATUS_CURRENT_STATE,
-    wait: Duration,
-) -> Result<SERVICE_STATUS_PROCESS, String> {
-    let deadline = Instant::now() + wait;
-    loop {
-        let st = query_status(svc)?;
-        if st.dwCurrentState == want || Instant::now() > deadline {
-            return Ok(st);
-        }
-        if want == SERVICE_RUNNING && st.dwCurrentState == SERVICE_STOPPED {
-            return Ok(st);
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-}
 
 fn require_elevated() -> Result<(), String> {
     if is_elevated()? {
@@ -194,6 +110,15 @@ fn run_install() -> Result<(), String> {
             missing.join("・")
         ));
     }
+    // 開発用なので止めないが、利用者も書けるフォルダの exe は、写す前に差し替えられる
+    match svcdir::verify_install(&src_dir, true) {
+        Ok(true) => {}
+        Ok(false) => {}
+        Err(e) => eprintln!(
+            "警告: 写す元のフォルダは、管理者以外も書き換えられます（{e}）。開発用のコマンドなので続けます。\
+             配布するときは MSI で入れてください"
+        ),
+    }
     svcdir::create_install_dir(&dir)?;
     for name in INSTALL_FILES {
         svcdir::install_file(&dir, name, &src_dir.join(name))?;
@@ -254,6 +179,9 @@ fn prepare_and_start(svc: &ScHandle) -> Result<(), String> {
     svcdir::create_protected_dir(&agent, &service_sid)
         .map_err(|e| format!("{e}（中身は消していません）"))?;
     println!("{} を用意しました", agent.display());
+    let dir = svcdir::install_dir()?;
+    register_event_source(&dir.join(AGENT_EXE).display().to_string())?;
+    println!("イベントログのソース {SERVICE_NAME} を登録しました");
 
     // 4. 起動
     // SAFETY: svc は SERVICE_ALL_ACCESS で開いたサービス
@@ -301,6 +229,7 @@ fn run_uninstall() -> Result<(), String> {
         }
     }
     remove_install_files(&dir)?;
+    unregister_event_source()?;
     let agent = svcdir::agent_dir()?;
     if let Some(root) = agent.parent().filter(|r| r.exists()) {
         println!(
@@ -324,22 +253,6 @@ fn running_from(dir: &Path) -> Result<bool, String> {
         .as_os_str()
         .to_string_lossy()
         .eq_ignore_ascii_case(&dir.as_os_str().to_string_lossy()))
-}
-
-fn stop_and_delete(svc: &ScHandle) -> Result<(), String> {
-    let mut st = SERVICE_STATUS::default();
-    // SAFETY: svc は SERVICE_STOP で開いたサービス
-    match unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st) } {
-        Ok(()) => {}
-        Err(e) if is_win32(&e, ERROR_SERVICE_NOT_ACTIVE) => {}
-        Err(e) => return Err(win_err("ControlService", &e)),
-    }
-    let st = wait_state(svc, SERVICE_STOPPED, Duration::from_secs(30))?;
-    if st.dwCurrentState != SERVICE_STOPPED {
-        return Err("サービスが 30 秒で止まりません。削除していません".into());
-    }
-    // SAFETY: svc は DELETE で開いたサービス
-    unsafe { DeleteService(svc.0) }.map_err(|e| win_err("DeleteService", &e))
 }
 
 /// `install` が写したファイルを消し、空になったフォルダを消す。ほかのファイルがあれば、フォルダは残す。
@@ -378,4 +291,61 @@ fn remove_install_files(dir: &Path) -> Result<(), String> {
         ),
     }
     Ok(())
+}
+
+/// イベントログのソース（Application、[`SERVICE_NAME`]）を、サービスの exe の message table で登録する。
+/// 登録が無いと、イベント ビューアーに本文が出ない（#44）。
+fn register_event_source(agent_exe: &str) -> Result<(), String> {
+    let mut key = HKEY::default();
+    // SAFETY: 作ったキーは閉じる。値のバッファは呼び出しのあいだ生きている
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            &HSTRING::from(EVENT_SOURCE_KEY),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+        .ok()
+        .map_err(|e| win_err("RegCreateKeyExW", &e))?;
+        let file: Vec<u8> = agent_exe
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let types = 7u32.to_le_bytes(); // エラー・警告・情報
+        let r1 = RegSetValueExW(
+            key,
+            &HSTRING::from("EventMessageFile"),
+            None,
+            REG_EXPAND_SZ,
+            Some(&file),
+        );
+        let r2 = RegSetValueExW(
+            key,
+            &HSTRING::from("TypesSupported"),
+            None,
+            REG_DWORD,
+            Some(&types),
+        );
+        let _ = RegCloseKey(key);
+        r1.ok().map_err(|e| win_err("RegSetValueExW", &e))?;
+        r2.ok().map_err(|e| win_err("RegSetValueExW", &e))?;
+    }
+    Ok(())
+}
+
+/// イベントログのソースの登録を消す。無ければ何もしない。
+fn unregister_event_source() -> Result<(), String> {
+    // SAFETY: 名前は呼び出しのあいだ生きている
+    let r = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, &HSTRING::from(EVENT_SOURCE_KEY)) };
+    match r.ok() {
+        Ok(()) => Ok(()),
+        Err(e) if is_win32(&e, ERROR_FILE_NOT_FOUND) => Ok(()),
+        Err(e) => Err(win_err("RegDeleteKeyW", &e)),
+    }
 }
