@@ -269,7 +269,13 @@ pub struct RevisionDto {
 #[derive(Deserialize)]
 struct RevisionList {
     revisions: Vec<RevisionDto>,
+    #[serde(default)]
+    has_more: bool,
 }
+
+/// 履歴の 1 ページの件数（ローテーションで取るとき）。履歴の暗号文は 1 つで最大 1.5 MiB なので、
+/// 16 件で 24 MiB 程度に収まり、応答の上限（64 MiB）を超えない。
+pub const REVISIONS_PAGE: u32 = 16;
 
 #[derive(Deserialize)]
 struct ErrorBody {
@@ -815,6 +821,24 @@ impl<'a> Authed<'a> {
             None,
         )?;
         Ok(())
+    }
+
+    /// 履歴を新しい順に 1 ページ取る。`before` より古い版だけを、`limit` 件まで。続きがあれば
+    /// 2 つ目が `true`（最後の版番号を次の `before` にする）。
+    pub fn revisions_page(
+        &mut self,
+        vault_id: &str,
+        item_id: &str,
+        before: Option<i64>,
+        limit: u32,
+    ) -> ApiResult<(Vec<RevisionDto>, bool)> {
+        let mut path = format!("/vaults/{vault_id}/items/{item_id}/revisions?limit={limit}");
+        if let Some(before) = before {
+            path.push_str(&format!("&before={before}"));
+        }
+        let (_, body, _) = self.send(Method::Get, &path, None, None)?;
+        let list = Self::json::<RevisionList>(&body, "revisions")?;
+        Ok((list.revisions, list.has_more))
     }
 
     pub fn revisions(&mut self, vault_id: &str, item_id: &str) -> ApiResult<Vec<RevisionDto>> {

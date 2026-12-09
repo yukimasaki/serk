@@ -156,11 +156,10 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
         }
         Mode::Agent => {
             let cfg = account.agent.clone().unwrap_or_default();
-            Ok(Keys::Agent(Box::new(keys::AgentKeys::new(
-                link_for(ctx, account)?,
-                account.tag.clone(),
-                &cfg,
-            ))))
+            Ok(Keys::Agent(Box::new(
+                keys::AgentKeys::new(link_for(ctx, account)?, account.tag.clone(), &cfg)
+                    .with_home(ctx.home.clone()),
+            )))
         }
     }
 }
@@ -404,7 +403,8 @@ fn finish_login(
     ctx.home.save_cache(&Cache::default())?;
     let (cache, outcome) = sync_now(&ctx.home, &account)?;
     let master = derived.master_key;
-    verify_master(&master, &cache)?;
+    // 鍵を取り出して確かめた Vault の鍵の世代は、エージェントに預けるかどうかにかかわらず残す。
+    verify_master(&ctx.home, &master, &cache)?;
     match agent {
         None => keyring_unlock(&account, &master, &sk, args.timeout)?,
         Some((_, mut link)) => {
@@ -446,14 +446,18 @@ fn verify_derived(
     if cache.vaults.is_empty() {
         relogin(ctx, account, derived)
     } else {
-        verify_master(&derived.master_key, cache)
+        verify_master(&ctx.home, &derived.master_key, cache)
     }
 }
 
 /// キャッシュの Vault の鍵を 1 つ取り出して、Master Key が正しいかを確かめる。
-fn verify_master(master: &MasterKey, cache: &Cache) -> anyhow::Result<()> {
+///
+/// 取り出しは [`keys::open_vault_key`] を通す（確認済みの鍵の世代と照らし、取り出せたら残す）。
+fn verify_master(home: &Home, master: &MasterKey, cache: &Cache) -> anyhow::Result<()> {
     if let Some(v) = cache.vaults.values().next() {
-        keys::unwrap_vault_key(master, v)
+        // 鍵の世代が古いときは、その理由のまま返す（パスワードの誤りと取り違えない）。
+        keys::check_vault_epoch(Some(home), v)?;
+        keys::open_vault_key(Some(home), master, v)
             .map_err(|_| anyhow::anyhow!("マスターパスワードか Secret Key が違います"))?;
     }
     Ok(())
@@ -522,10 +526,9 @@ fn deposit_keys(
     let mut names = BTreeMap::new();
     let mut stored = BTreeMap::new();
     for v in cache.vaults.values() {
-        let vk = keys::unwrap_vault_key(master, v)?;
-        // ラップ済み鍵の AAD（鍵の世代）を確かめられたので、確認済みの世代として残す
-        // （アイテムが空の Vault でも、このあとの同期で古い世代の鍵を断れるように）。
-        keys::note_vault_epoch(Some(home), v);
+        // 確認済みの鍵の世代と照らしてから取り出し、取り出せた世代を残す（アイテムが空の
+        // Vault でも、このあとの同期で古い世代の鍵を断れるように）。古い鍵は預けない。
+        let vk = keys::open_vault_key(Some(home), master, v)?;
         names.insert(v.id.clone(), keys::decrypt_vault_name(&vk, v)?);
         link.store_key(&keys::vault_key_id(&tag, &v.id), &v.id, &vk, true)?;
         stored.insert(v.id.clone(), StoredVault::of(v));

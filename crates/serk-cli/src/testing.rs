@@ -290,7 +290,7 @@ impl Fixture {
     pub fn create_item(&self, vault_id: &str, title: &str) -> (String, ItemPayload) {
         let cache = self.home.load_cache().unwrap();
         let v = cache.vaults[vault_id].clone();
-        let vk = crate::keys::unwrap_vault_key(&self.master, &v).unwrap();
+        let vk = crate::keys::unwrap_vault_key_unchecked(&self.master, &v).unwrap();
         let id = format!("i{}", rand_hex());
         let mut payload = ItemPayload::new("secret_bundle", title);
         payload.sections.push(serk_core::Section {

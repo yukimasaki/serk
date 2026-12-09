@@ -94,7 +94,7 @@ fn first_vault_is_not_created_with_a_wrong_password() {
     assert_eq!(state.vaults.len(), 1);
     // 正しい鍵でラップされている（別の端末でも取り出せる）。
     let v = state.vaults.values().next().unwrap();
-    crate::keys::unwrap_vault_key(&f.master, v).unwrap();
+    crate::keys::unwrap_vault_key_unchecked(&f.master, v).unwrap();
     // エージェントに鍵を預け、世代・版を控えた。
     let cfg = f.account.agent.clone().unwrap();
     assert!(cfg.stale_vaults(&state).is_empty());
@@ -680,7 +680,7 @@ fn rotate_key_reencrypts_items_and_other_devices_follow() {
     items::item_edit(&ctx, Some(&vid), &b, &opts).unwrap();
     let before = f.server_state();
     let old_vault = before.vaults[&vid].clone();
-    let old_key = crate::keys::unwrap_vault_key(&f.master, &old_vault).unwrap();
+    let old_key = crate::keys::unwrap_vault_key_unchecked(&f.master, &old_vault).unwrap();
 
     items::vault_rotate_key(&ctx, &vid, false).unwrap();
     let after = f.server_state();
@@ -737,7 +737,7 @@ fn rotate_key_resumes_with_the_pending_key_and_can_be_aborted() {
     // 別の実行が始めたまま止まった（新しい鍵をラップして始めただけ）。
     let pending = serk_core::generate_vault_key().unwrap();
     let wrapped = serk_core::wrap_vault_key(&f.master, &vid, 2, &pending).unwrap();
-    let old = crate::keys::unwrap_vault_key(&f.master, &v).unwrap();
+    let old = crate::keys::unwrap_vault_key_unchecked(&f.master, &v).unwrap();
     let meta: serk_core::Envelope = v.encrypted_metadata.parse().unwrap();
     let meta = serk_core::decrypt_vault_metadata(&old, &vid, &meta).unwrap();
     let meta = serk_core::encrypt_vault_metadata(&pending, &vid, &meta).unwrap();
@@ -760,7 +760,7 @@ fn rotate_key_resumes_with_the_pending_key_and_can_be_aborted() {
     let after = f.server_state().vaults[&vid].clone();
     assert_eq!(after.key_epoch, 2);
     assert_eq!(
-        crate::keys::unwrap_vault_key(&f.master, &after).unwrap(),
+        crate::keys::unwrap_vault_key_unchecked(&f.master, &after).unwrap(),
         pending
     );
 }
@@ -797,7 +797,7 @@ fn begin_pending_rotation(f: &Fixture, vid: &str) -> (serk_core::SymmetricKey, S
     let v = f.server_state().vaults[vid].clone();
     let pending = serk_core::generate_vault_key().unwrap();
     let wrapped = serk_core::wrap_vault_key(&f.master, vid, 2, &pending).unwrap();
-    let old = crate::keys::unwrap_vault_key(&f.master, &v).unwrap();
+    let old = crate::keys::unwrap_vault_key_unchecked(&f.master, &v).unwrap();
     let meta: serk_core::Envelope = v.encrypted_metadata.parse().unwrap();
     let meta = serk_core::decrypt_vault_metadata(&old, vid, &meta).unwrap();
     let meta = serk_core::encrypt_vault_metadata(&pending, vid, &meta).unwrap();
@@ -890,14 +890,16 @@ fn committed_vault_must_match_the_requested_rotation() {
             sync_cursor: 9,
         }
     };
-    assert!(items::check_committed(&dto("v", 2, &new, 2), "v", 2, &master, &new).is_ok());
+    let dir = crate::testing::TempDir::new();
+    let home = crate::state::Home::new(dir.path());
+    assert!(items::check_committed(&home, &dto("v", 2, &new, 2), "v", 2, &master, &new).is_ok());
     for bad in [
         dto("w", 2, &new, 2),   // 別の Vault
         dto("v", 3, &new, 3),   // 違う世代
         dto("v", 2, &other, 2), // 今回の鍵ではない
         dto("v", 2, &new, 1),   // ラップの世代が合わない
     ] {
-        let err = items::check_committed(&bad, "v", 2, &master, &new).unwrap_err();
+        let err = items::check_committed(&home, &bad, "v", 2, &master, &new).unwrap_err();
         assert!(err.to_string().contains("合いません"), "{err:#}");
     }
 }
@@ -920,7 +922,7 @@ fn staging_skips_items_purged_after_the_sync() {
     // 同期のあとで、ほかの端末が a を完全削除した。
     f.server.exec("DELETE FROM items WHERE id = ?", &[&a]);
     let vault = cache.vaults[&vid].clone();
-    let old = crate::keys::unwrap_vault_key(&f.master, &vault).unwrap();
+    let old = crate::keys::unwrap_vault_key_unchecked(&f.master, &vault).unwrap();
     items::stage_items(
         &ctx,
         &f.account,
@@ -1018,4 +1020,144 @@ fn depositing_keys_to_the_agent_records_the_key_epoch() {
         .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
     let err = session::sync_now(&f.home, &f.account).unwrap_err();
     assert!(format!("{err:#}").contains("鍵の巻き戻し"), "{err:#}");
+}
+
+/// #16（3 回目のレビュー P1）：切り替えのあとの同期に失敗して、キャッシュに前の鍵が残っても
+/// （差分に Vault が来なければ同期の照合にも当たらない）、確認済みの世代より古い鍵は、
+/// 復号にも、エージェントへの預け直しにも、預けた鍵の利用にも使わない。
+#[test]
+fn cached_vault_key_older_than_the_verified_epoch_is_not_used() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "db");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let before = f.home.load_cache().unwrap();
+    items::vault_rotate_key(&ctx, &vid, false).unwrap();
+    let mut stale = before.clone();
+    stale.synced_at = Some(crate::api::now_ms());
+    f.home.save_cache(&stale).unwrap();
+    let mut ctx = f.ctx(Scripted::new(&[]));
+    ctx.no_sync = true;
+    let opts = items::GetOptions {
+        field: None,
+        reveal: true,
+        include_deleted: false,
+    };
+    let stale_msg = "古いので使いません";
+
+    let err = items::item_get_to(&mut Vec::new(), &ctx, Some(&vid), &iid, &opts).unwrap_err();
+    assert!(format!("{err:#}").contains(stale_msg), "{err:#}");
+
+    // エージェントの方式：古い鍵を預け直さない。預けてある古い鍵も使わない。
+    let fake = f.use_fake_agent();
+    fake.clear_log();
+    let err = session::deposit_vault_keys(&ctx, &mut f.account, &f.master, &stale).unwrap_err();
+    assert!(format!("{err:#}").contains(stale_msg), "{err:#}");
+    assert!(
+        !fake.log().iter().any(|l| l.starts_with("store_key")),
+        "{:?}",
+        fake.log()
+    );
+    let err = items::item_get_to(&mut Vec::new(), &ctx, Some(&vid), &iid, &opts).unwrap_err();
+    assert!(format!("{err:#}").contains(stale_msg), "{err:#}");
+    assert!(
+        !fake.log().iter().any(|l| l.starts_with("decrypt")),
+        "{:?}",
+        fake.log()
+    );
+
+    // 同期で新しい鍵を取り込めば使える（`known-revisions.json` の世代は 2 のまま）。
+    f.home.save_cache(&crate::state::Cache::default()).unwrap();
+    let cache = f.server_state();
+    assert_eq!(cache.vaults[&vid].key_epoch, 2);
+    session::deposit_vault_keys(&ctx, &mut f.account, &f.master, &cache).unwrap();
+}
+
+/// #16（3 回目のレビュー P2）：鍵束の方式のログインで、Master Key を確かめるために取り出した
+/// Vault Key の鍵の世代を残す（エージェントに預けない方式でも）。
+#[test]
+fn login_records_the_key_epoch_it_verified() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.unlock_keyring();
+    items::vault_rotate_key(&f.ctx(Scripted::new(&[])), &vid, false).unwrap();
+    // ローテーションを知らない端末と同じにする（確認済みの世代が無い）。
+    f.home
+        .save_known(&crate::state::KnownRevisions::default())
+        .unwrap();
+    let sk = crate::secret_key::format(&f.sk);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, &sk]));
+    session::login(
+        &ctx,
+        LoginArgs {
+            server: f.server.url.clone(),
+            email: Some(EMAIL.into()),
+            device_name: None,
+            no_agent: true,
+            timeout: 60,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        f.home
+            .load_known()
+            .unwrap()
+            .vault_epoch(&vid)
+            .map(|k| k.revision),
+        Some(2)
+    );
+}
+
+/// #16（3 回目のレビュー P2）：ローテーションでは、履歴をページに分けて取る（1 ページより
+/// 多い履歴も、すべて暗号化し直して切り替える）。
+#[test]
+fn rotation_pages_through_long_histories() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "db");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let edits = crate::api::REVISIONS_PAGE as usize + 3;
+    for n in 0..edits {
+        let opts = EditOptions {
+            title: Some(format!("db{n}")),
+            ..no_edit()
+        };
+        items::item_edit(&ctx, Some(&vid), &iid, &opts).unwrap();
+    }
+    let ask = |before: Option<i64>| {
+        session::with_api(&f.home, &f.account, |api| {
+            api.revisions_page(&vid, &iid, before, crate::api::REVISIONS_PAGE)
+        })
+        .unwrap()
+    };
+    let (first, more) = ask(None);
+    assert_eq!(first.len(), crate::api::REVISIONS_PAGE as usize);
+    assert!(more);
+    let (rest, more) = ask(first.last().map(|r| r.revision_number));
+    assert_eq!(rest.len(), 3);
+    assert!(!more);
+
+    items::vault_rotate_key(&ctx, &vid, false).unwrap();
+    let cache = f.server_state();
+    let vault = cache.vaults[&vid].clone();
+    assert_eq!(vault.key_epoch, 2);
+    let new = crate::keys::unwrap_vault_key_unchecked(&f.master, &vault).unwrap();
+    let all = session::with_api(&f.home, &f.account, |api| api.revisions(&vid, &iid)).unwrap();
+    assert_eq!(all.len(), edits);
+    for r in all {
+        let env: serk_core::Envelope = r.encrypted_payload.parse().unwrap();
+        let n = u64::try_from(r.revision_number).unwrap();
+        serk_core::decrypt_item_revision(&new, &vid, &iid, n, &env).unwrap();
+    }
 }
