@@ -17,6 +17,7 @@ export type StorageArea = {
   get(keys: string[]): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
   remove(keys: string[]): Promise<void>;
+  clear(): Promise<void>;
 };
 
 export type RestrictableArea = StorageArea & {
@@ -55,6 +56,19 @@ export type StoredSettings = {
 
 export const LOCAL_ACCOUNT = "account";
 export const LOCAL_SETTINGS = "settings";
+/** 失効させるセッション（失効の要求がまだ届いていないもの）。 */
+export const LOCAL_REVOCATIONS = "revocations";
+
+/** 失効させるセッション。リフレッシュトークンで取り替えてから `/auth/logout` を送る。 */
+export type PendingRevocation = { serverUrl: string; refreshToken: string };
+
+export function parseRevocations(value: unknown): PendingRevocation[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (r): r is PendingRevocation =>
+      typeof r === "object" && r !== null && typeof r.serverUrl === "string" && typeof r.refreshToken === "string",
+  );
+}
 export const SESSION_UNLOCK = "unlock";
 export const SESSION_ACCESS_TOKEN = "accessToken";
 /** 最後に操作した時刻（ミリ秒）。ロックの期限は、これと設定の分数で決める。 */

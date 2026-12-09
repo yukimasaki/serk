@@ -29,12 +29,14 @@ import { normalizeServerUrl } from "./serverUrl";
 import {
   AUTO_LOCK_CHOICES,
   LOCAL_ACCOUNT,
+  LOCAL_REVOCATIONS,
   LOCAL_SETTINGS,
   SESSION_ACCESS_TOKEN,
   SESSION_LAST_ACTIVE,
   SESSION_UNLOCK,
   knownKey,
   parseAccount,
+  parseRevocations,
   parseSettings,
   parseUnlock,
   restrictAccess,
@@ -42,6 +44,7 @@ import {
   type StoredAccount,
   type StoredSettings,
   type StoredUnlock,
+  type PendingRevocation,
 } from "./storage";
 
 export type Platform = {
@@ -79,6 +82,8 @@ export const NO_VAULT = "開ける Vault がありません。Vault を選び直
 
 type Selecting = {
   api: ApiClient;
+  /** 普通のセッションの今のトークン（捨てるときに失効させる）。 */
+  fullTokens: { current: SessionTokens | null };
   keyring: Keyring;
   account: StoredAccount;
   candidates: { id: string; name: string | null; server: ServerVault; opened: boolean }[];
@@ -161,6 +166,8 @@ export class Controller {
   private epoch = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private persisting: Promise<unknown> = Promise.resolve();
+  /** 失効させるセッションの一覧の読み書きを順にする。 */
+  private revoking: Promise<unknown> = Promise.resolve();
 
   constructor(platform: Platform) {
     this.platform = platform;
@@ -170,7 +177,10 @@ export class Controller {
 
   /** service worker が起きたときに一度だけ呼ぶ。保存場所を絞ってから、解錠の状態を戻す。 */
   start(): Promise<void> {
-    this.ready ??= this.restore().catch((err: unknown) => {
+    this.ready ??= this.restore().then(() => {
+      // 前に届かなかった失効の要求を送り直す（待たない）。
+      void this.retryRevocations();
+    }, (err: unknown) => {
       // 一時的な失敗（WASM の読み込みなど）なら、次の要求で起動し直す。
       this.ready = null;
       throw err;
@@ -299,7 +309,14 @@ export class Controller {
 
   /** 端末がロックされた（`chrome.idle` の `locked`）。 */
   async onDeviceLocked(): Promise<void> {
-    await this.start();
+    // 起動（WASM の読み込みなど）に失敗していても鍵を消すため、`start` に依らずに先に session を消す。
+    // session に置くのは鍵・アクセストークン・最後に操作した時刻だけで、どれも消してよい。
+    await this.platform.session.clear().catch(() => undefined);
+    try {
+      await this.start();
+    } catch {
+      return;
+    }
     // 解錠やログインの途中（鍵導出・応答の待ち）でも、その結果を使わせない。
     await this.lock(this.keyring || this.selecting ? LOCKED_DEVICE : null);
   }
@@ -373,7 +390,14 @@ export class Controller {
     await this.cancelSelecting();
     const epoch = this.epoch;
 
-    const api = new ApiClient({ baseUrl: serverUrl, credentials: "omit" });
+    const fullTokens: Selecting["fullTokens"] = { current: null };
+    const api = new ApiClient({
+      baseUrl: serverUrl,
+      credentials: "omit",
+      onTokens: (t) => {
+        if (t) fullTokens.current = t;
+      },
+    });
     let stage: KdfFirstStage | null = null;
     let keyring: Keyring | null = null;
     let loggedIn = false;
@@ -414,6 +438,7 @@ export class Controller {
       const opened = new Set(candidates.filter((c) => c.opened).map((c) => c.id));
       const selecting: Selecting = {
         api,
+        fullTokens,
         keyring,
         account,
         candidates,
@@ -431,7 +456,7 @@ export class Controller {
     } catch (err) {
       keyring?.clear();
       keyring?.free();
-      if (loggedIn && this.selecting?.api !== api) await api.logout().catch(() => undefined);
+      if (loggedIn && this.selecting?.api !== api) await this.discardSession(serverUrl, api, fullTokens.current);
       throw err;
     } finally {
       stage?.clear();
@@ -458,7 +483,7 @@ export class Controller {
     // 201 が返るまで、新しい範囲の鍵を使い始めない。
     const issued = await sel.api.issueExtensionSession(ids, this.platform.deviceName, same ? prev.sessionId : null);
     // 普通のセッションは、すぐにログアウトして捨てる。
-    void sel.api.logout().catch(() => undefined);
+    void this.discardSession(sel.account.serverUrl, sel.api, sel.fullTokens.current);
     const account: StoredAccount = {
       ...sel.account,
       refreshToken: issued.refresh_token,
@@ -481,7 +506,7 @@ export class Controller {
       }
       this.adoptAccount(account, sel.known, tokens);
       await this.saveAccount();
-      if (switched) void revokeSession(prevApi, prev);
+      if (switched) void this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null);
       return;
     }
 
@@ -504,7 +529,7 @@ export class Controller {
     this.notices = [];
     this.adoptAccount(account, sel.known, tokens);
     // 別のアカウントに切り替えた。古いアカウントの拡張用のセッションは、そのアカウントで失効させる。
-    if (switched) void revokeSession(prevApi, prev);
+    if (switched) void this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null);
 
     await this.saveAccount();
     await this.persistKeys(mine);
@@ -534,7 +559,7 @@ export class Controller {
     clearTimeout(sel.timer);
     sel.keyring.clear();
     sel.keyring.free();
-    return sel.api.logout().catch(() => undefined);
+    return this.discardSession(sel.account.serverUrl, sel.api, sel.fullTokens.current);
   }
 
   // ---- 解錠 ----
@@ -639,6 +664,8 @@ export class Controller {
     const account = this.account;
     const api = this.api;
     if (!account || !api || !this.keyring || epoch !== this.epoch) return;
+    // 前に届かなかった失効の要求を、同期の前に送り直す（失敗しても同期は続ける）。
+    await this.retryRevocations();
     let since = this.cursor;
     let continuation: string | null = null;
     let fresh: Map<string, ItemEntry> | null = since === 0 ? new Map() : null;
@@ -797,7 +824,9 @@ export class Controller {
     await this.persisting.catch(() => undefined);
     await this.platform.local.remove([LOCAL_ACCOUNT]);
     await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
-    await revokeSession(api, account);
+    if (account?.refreshToken) {
+      await this.discardSession(account.serverUrl, api, { accessToken: "", refreshToken: account.refreshToken });
+    }
   }
 
   private async setAutoLock(minutes: number): Promise<void> {
@@ -929,23 +958,70 @@ export class Controller {
     return { key, store, known: new KnownRevisions(key, store) };
   }
 
+  // ---- セッションの失効 ----
+
+  /**
+   * 使わなくなったセッション（普通のセッション、切り替える前・ログアウトする前の拡張用のセッション）を
+   * サーバで失効させる。先に「失効させるセッション」として `chrome.storage.local` に置いてから送り、
+   * 届いたら消す。届かなければ、次に起きたときと次の同期の前に送り直す。
+   */
+  private async discardSession(serverUrl: string, api: ApiClient | null, tokens: SessionTokens | null): Promise<void> {
+    api?.clearTokens();
+    if (!tokens) return;
+    const entry: PendingRevocation = { serverUrl, refreshToken: tokens.refreshToken };
+    await this.updateRevocations((list) => [...list.filter((r) => r.refreshToken !== entry.refreshToken), entry]);
+    if (await sendRevocation(entry)) {
+      await this.updateRevocations((list) => list.filter((r) => r.refreshToken !== entry.refreshToken));
+    }
+  }
+
+  /** 失効させるセッションを送り直す。届いたもの（失効済みも含む）は一覧から消す。 */
+  private async retryRevocations(): Promise<void> {
+    let pending: PendingRevocation[] = [];
+    await this.updateRevocations((list) => {
+      pending = list;
+      return list;
+    });
+    for (const entry of pending) {
+      if (await sendRevocation(entry)) {
+        await this.updateRevocations((list) => list.filter((r) => r.refreshToken !== entry.refreshToken));
+      }
+    }
+  }
+
+  private updateRevocations(fn: (list: PendingRevocation[]) => PendingRevocation[]): Promise<void> {
+    const run = this.revoking
+      .catch(() => undefined)
+      .then(async () => {
+        const got = await this.platform.local.get([LOCAL_REVOCATIONS]);
+        const list = parseRevocations(got[LOCAL_REVOCATIONS]);
+        const next = fn(list);
+        if (next === list) return;
+        if (next.length === 0) await this.platform.local.remove([LOCAL_REVOCATIONS]);
+        else await this.platform.local.set({ [LOCAL_REVOCATIONS]: next });
+      });
+    this.revoking = run;
+    return run.catch(() => undefined);
+  }
+
   private addNotice(text: string): void {
     if (!this.notices.includes(text)) this.notices.push(text);
   }
 }
 
 /**
- * 拡張用のセッションをサーバで失効させる。ロック中（service worker が起き直してトークンを
- * クライアントに戻していない）でも、置いてあるリフレッシュトークンで取り替えてから失効させる。
+ * 失効の要求を送る。リフレッシュトークンで取り替えてから `/auth/logout` を送る（アクセストークンを
+ * 持たないので、まず 401 になり、クライアントがリフレッシュしてから送り直す）。
+ * 失効させた、またはもう使えないセッション（リフレッシュも 401）なら `true`。届かなければ `false`。
  */
-async function revokeSession(api: ApiClient | null, account: StoredAccount | null): Promise<void> {
-  if (!api || !account?.refreshToken) return;
-  if (!api.signedIn) api.restoreTokens({ accessToken: "", refreshToken: account.refreshToken });
+async function sendRevocation(entry: PendingRevocation): Promise<boolean> {
+  const api = new ApiClient({ baseUrl: entry.serverUrl, credentials: "omit" });
+  api.restoreTokens({ accessToken: "", refreshToken: entry.refreshToken });
   try {
-    // アクセストークンが無ければ 401 になり、クライアントがリフレッシュしてから送り直す。
     await api.request("POST", "/auth/logout");
-  } catch {
-    // 失効させられなくても、手元からは消す（セッションは期限で切れる）。
+    return true;
+  } catch (err) {
+    return err instanceof ApiError && err.status === 401;
   } finally {
     api.clearTokens();
   }

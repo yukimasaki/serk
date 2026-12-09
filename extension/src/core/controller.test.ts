@@ -15,7 +15,7 @@ import {
   WRONG_PASSWORD,
 } from "./controller";
 import type { Request, Response } from "./messages";
-import { LOCAL_ACCOUNT, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_UNLOCK, parseAccount, parseUnlock } from "./storage";
+import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_UNLOCK, parseAccount, parseUnlock } from "./storage";
 
 const BASE = "http://127.0.0.1:8080";
 const EMAIL = "user@example.com";
@@ -235,7 +235,7 @@ describe("鍵の置き場と、service worker の再起動", () => {
 
   it("ブラウザを閉じると（session が消える）、次はロックの解除からになる", async () => {
     await signIn(new Controller(platform));
-    platform.session.clear();
+    platform.session.closeBrowser();
     const restarted = new Controller(platform);
     const res = await call(restarted, { type: "getState" });
     expect(res.view.status).toBe("locked");
@@ -500,7 +500,7 @@ describe("ロックとの競合・ログアウト・アカウントの切り替�
   it("service worker が起き直したあと、ロック中にログアウトしても、サーバのセッションを失効させる", async () => {
     await signIn(new Controller(platform));
     const sessionId = stored().account.sessionId!;
-    platform.session.clear();
+    platform.session.closeBrowser();
     const restarted = new Controller(platform);
     expect((await call(restarted, { type: "getState" })).view.status).toBe("locked");
     await call(restarted, { type: "logout" });
@@ -588,5 +588,60 @@ describe("ロックとの競合・ログアウト・アカウントの切り替�
     expect(stored().account.vaultIds).toEqual([secretVault().id]);
     const res = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
     expect(res.view.items.map((i) => i.title)).toEqual(["Prod key"]);
+  });
+});
+
+describe("起動の失敗と、届かなかった失効（lead の判断依頼 2）", () => {
+  it("起動に失敗していても、端末のロックで chrome.storage.session の鍵を消す", async () => {
+    await signIn(new Controller(platform));
+    expect(platform.session.read(SESSION_UNLOCK)).toBeDefined();
+    const broken = new Controller({ ...platform, loadWasm: () => Promise.reject(new Error("load failed")) });
+    expect((await call(broken, { type: "getState" })).ok).toBe(false);
+    await broken.onDeviceLocked();
+    expect(platform.session.values.size).toBe(0);
+    // 次に起きても、鍵は戻らない。
+    const restarted = new Controller(platform);
+    expect((await call(restarted, { type: "getState" })).view.status).toBe("locked");
+  });
+
+  it("ログアウトの失効が届かなければ local に残し、次に起きたときに送り直して消す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const sessionId = stored().account.sessionId!;
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
+    await call(c, { type: "logout" });
+    expect(server.sessions.get(sessionId)!.revoked).toBe(false);
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toEqual([{ serverUrl: BASE, refreshToken: expect.any(String) }]);
+    expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
+
+    const restarted = new Controller(platform);
+    await call(restarted, { type: "getState" });
+    await vi.waitFor(() => expect(server.sessions.get(sessionId)!.revoked).toBe(true));
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+  });
+
+  it("選んだあとの普通のセッションのログアウトが届かなければ、次の同期の前に送り直す", async () => {
+    const c = new Controller(platform);
+    await call(c, loginRequest());
+    const full = [...server.sessions.entries()].filter(([, v]) => v.scope === null && !v.revoked).map(([k]) => k);
+    // 選んだ直後の送信と、そのあとの同期の前の送り直しの両方を落とす。
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
+    await call(c, { type: "select", vaultIds: [loginVault().id] });
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeDefined());
+    const ext = stored().account.sessionId!;
+    const unrevokedFull = full.filter((id) => !server.sessions.get(id)!.revoked && id !== ext);
+    // seed の「別の端末」と、ログアウトが届かなかった拡張の普通のセッション。
+    expect(unrevokedFull).toHaveLength(2);
+    await call(c, { type: "sync" });
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined();
+    expect(full.filter((id) => !server.sessions.get(id)!.revoked)).toHaveLength(1);
+  });
+
+  it("失効させるセッションがもう使えなければ（リフレッシュも 401）、送り直しをやめて消す", async () => {
+    await platform.local.set({ [LOCAL_REVOCATIONS]: [{ serverUrl: BASE, refreshToken: "refresh-unknown" }] });
+    const c = new Controller(platform);
+    await call(c, { type: "getState" });
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
   });
 });

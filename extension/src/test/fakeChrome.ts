@@ -41,6 +41,11 @@ export class FakeArea implements RestrictableArea {
     }
   }
 
+  async clear(): Promise<void> {
+    this.values.clear();
+    this.log.push("clear");
+  }
+
   async setAccessLevel(options: { accessLevel: string }): Promise<void> {
     if (this.failAccessLevel) throw new Error("setAccessLevel failed");
     this.accessLevel = options.accessLevel;
@@ -53,7 +58,7 @@ export class FakeArea implements RestrictableArea {
   }
 
   /** ブラウザを閉じた（`chrome.storage.session` が消える）。 */
-  clear(): void {
+  closeBrowser(): void {
     this.values.clear();
     this.accessLevel = null;
   }
