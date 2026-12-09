@@ -115,12 +115,13 @@ WebView2 の環境とコントローラーを作るのは非同期で、実行�
 - 承認の画面は `serk-wasm` を import しない（暗号を扱わない）。ESLint の `no-restricted-imports` で、`web/src/approval/` から `wasm`・`api`・`vault` を読めないようにする
 - フォントは同梱しない。`font-family` は Windows の UI のフォント（`"Segoe UI Variable", "Segoe UI", "Yu Gothic UI", sans-serif`）にする。shadcn-m3e の部品が Web フォント（Roboto Flex など）を前提にしていても、承認の画面では読み込まない（5-3 の CSP で、外のフォントは読めない）
 - 出力は、ハッシュの付いた JS・CSS と HTML の数ファイルにする。1 ファイルにまとめる plugin は足さない
+- 入口の HTML は、Vite の出力では `approval.html` という名前になる。埋め込むときもこの名前のまま使い、配るパス（`https://approval.serk.invalid/approval.html`）と、WebView2 で最初に開く URL を、`build.rs` が書く同じ定数から取る。`index.html` に名前を変えるなどの読み替えはしない
 
 ### 5-2. 埋め込み
 
 - `serk-win-agent` の `build.rs` が、`web/dist-approval/` のファイルを `include_bytes!` する Rust のコード（パスと MIME と中身の表）を `OUT_DIR` に書く。埋め込むファイルの一覧は、ビルドの出力の `manifest.json`（Vite の `build.manifest`）から読む
 - 画面を埋め込むかは、cargo の feature `webview-ui` で切り替える。feature が無いビルド（Linux の CI の clippy とテスト、`web/` をビルドしていない手元）では、確認の窓は TaskDialog だけを使う。PR 4 で、配布物のビルド（`release.yml` の `windows-exe`）を feature 付きにし、その前に `bun install --frozen-lockfile` と `bun run build:approval` を流す
-- feature が有るのに `web/dist-approval/` が無ければ、`build.rs` を失敗させる（画面の無い配布物を作らない）
+- feature が有るのに `web/dist-approval/` が無い、または入口の `approval.html` が埋め込む一覧に無ければ、`build.rs` を失敗させる（画面の無い配布物を作らない）
 
 ### 5-3. 外の物を読まない守り
 
@@ -130,7 +131,7 @@ WebView2 の環境とコントローラーを作るのは非同期で、実行�
 |---|---|
 | 埋め込んだファイルだけを返す | `AddWebResourceRequestedFilter("*", ALL)` ですべての要求を `WebResourceRequested` で受け、`https://approval.serk.invalid/` の埋め込んだパスには埋め込んだ中身を、それ以外には 403 を返す（ネットワークには出さない） |
 | CSP | 返すすべての応答に `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` を付ける。インラインのスクリプトとスタイルを使わない（Vite のビルドの出力で確かめる） |
-| ナビゲーションの禁止 | `NavigationStarting` と `FrameNavigationStarting` で、最初の 1 回（`https://approval.serk.invalid/index.html`）のあとのナビゲーションをすべて取り消す（`put_Cancel(TRUE)`）。`NewWindowRequested` は `put_Handled(TRUE)` にして新しい窓を開かない |
+| ナビゲーションの禁止 | `NavigationStarting` と `FrameNavigationStarting` で、最初の 1 回（`https://approval.serk.invalid/approval.html`。5-1 の定数）のあとのナビゲーションをすべて取り消す（`put_Cancel(TRUE)`）。`NewWindowRequested` は `put_Handled(TRUE)` にして新しい窓を開かない |
 | ダウンロード・権限 | `DownloadStarting` は取り消す。`PermissionRequested` はすべて `DENY` |
 | DevTools など | `ICoreWebView2Settings` で、DevTools（`AreDevToolsEnabled`）、右クリックのメニュー（`AreDefaultContextMenusEnabled`）、`alert` などのダイアログ（`AreDefaultScriptDialogsEnabled`）、ステータスバー、ズーム、ホストのオブジェクト（`AreHostObjectsAllowed`）、ブラウザのショートカット（`AreBrowserAcceleratorKeysEnabled`。F5・Ctrl+P・F12 など）、自動入力とパスワードの保存、ピンチのズーム、スワイプのナビゲーションを切る。SmartScreen の確かめ（`IsReputationCheckingRequired`）も、外を読まないので切る |
 | 拡張機能 | 環境のオプションで、ブラウザの拡張機能（`AreBrowserExtensionsEnabled`）を有効にしない（既定のまま） |
@@ -150,6 +151,7 @@ WebView2 の環境とコントローラーを作るのは非同期で、実行�
 
 - 署名の対象（正規化した要求と `choice`）は、今と同じく Rust の側だけで組み立てる。画面が返すのはボタンの種類だけで、`timed` を `choice` に変えるのは `CheckedRequest::choice_and_message`（承認ヘルパー）と `confirm_then`（user モード）のまま
 - **文面には、今の TaskDialog と同じく、Vault・アイテム・申告（`--intent`）の名前が入る。** 申告の名前は復号した値のことがあるので、`ConfirmText` は Rust の側で消去している（`Drop` で `zeroize`）。WebView2 では、この文面が描画のプロセス（`msedgewebview2.exe`、同じユーザー）のメモリに入り、そこでは消去できない。InPrivate なのでディスクには書かれない。ただし実行環境のプロセスが落ちたときのクラッシュダンプには入り得る（今の TaskDialog でも、serk のプロセスのダンプに入る点は同じ）。同じユーザーで動くコードからは守らない（ADR 0011 の 6）ので、守る範囲は変わらない
+- **Rust の側で文面から作る一時のバッファも消去する。** `show` の JSON の文字列と、`PostWebMessageAsJson` に渡す UTF-16 のバッファは、どちらも `Zeroizing`（`Zeroizing<String>`・`Zeroizing<Vec<u16>>`）で持ち、渡し終えたら消す。JSON は `ConfirmText` の行を借用して組み立て、行ごとの `String` の写しを作らない（`serde_json::to_writer` で `Zeroizing<Vec<u8>>` に書く）。`HSTRING` は消去できないので、この経路では使わない
 - Windows Hello の呼び出し（`hello::consent`・`hello::sign`・`hello::key_credential_secret`）は、今と同じく Rust の本人確認の関数の中で行う。画面は Windows Hello に触れない
 
 ### 6-2. メッセージの形
@@ -159,6 +161,8 @@ WebView2 の環境とコントローラーを作るのは非同期で、実行�
 ```jsonc
 // Rust → 画面
 { "type": "show", "heading": "…", "lines": ["…", "…"], "approve": "今回のみ承認", "timed": "15 分間承認" /* 無ければ null */ }
+{ "type": "guard" }       // INPUT_GUARD を始めた（7-1）
+{ "type": "armed" }       // INPUT_GUARD が明けた（7-1）
 { "type": "verifying" }   // 本人確認のあいだ。ボタンを押せなくし、見出しを「Windows Hello で本人確認しています」にする
 
 // 画面 → Rust
@@ -176,12 +180,14 @@ WebView2 の環境とコントローラーを作るのは非同期で、実行�
 ```
 Loading ──ready──▶ Shown ──choose(approve|timed)、ガード外、期限内──▶ Verifying ──本人確認の関数が戻る──▶ Closed(Approved)
    │                 │
+   │                 ├─ProcessFailed（ブラウザか、メインフレームの描画のプロセス）──▶ TaskDialog に戻す（10）
    │                 ├─choose(deny)・窓を閉じる・Esc（ガード外）──▶ Closed(Denied "canceled")
    │                 └─TIMEOUT──▶ Closed(Denied "timeout")
    ├─TIMEOUT──▶ Closed(Denied "timeout")
    └─5 秒で ready が来ない・環境を作れない・ProcessFailed ──▶ TaskDialog に戻す（10）
 ```
 
+- `Shown` で `choose(approve|timed)` を受けたら、本人確認に進む直前に、窓を出した時刻からの経過が `TIMEOUT` 未満かを確かめる（今の `confirm()` の `created` と同じ）。窓のメッセージの処理が遅れて、`WM_TIMER` より先に期限を過ぎた `choose` が処理されることがあるため。過ぎていれば `Denied("timeout")` にする
 - `Verifying` に入ったら、以降の `choose` はすべて捨てる。窓を閉じる操作（×・Alt+F4）も、今の `S_FALSE` と同じく受け付けない（K2）
 - 本人確認の関数は、今と同じく別のスレッドで走らせ、終わったら窓を閉じる知らせ（`PostMessageW`）を送る（K7）。窓のスレッドは WebView2 の都合で STA にし、メッセージを回し続ける
 - `confirm()` の型（`confirm<T, F>(text, verify) -> Result<Outcome<T>, String>`）は変えない（K8）。呼び出し元の 3 か所は変えずに済む
@@ -192,7 +198,7 @@ Loading ──ready──▶ Shown ──choose(approve|timed)、ガード外、
 |---|---|
 | K1 | 確認の窓は serk のトップレベルの窓なので、`Attention::attach` をそのまま使う。4-1 のとおり、WebView2 の準備を待たずに窓を出して前面に出す |
 | K2 | Windows Hello の親は確認の窓（トップレベル）の HWND。WebView2 の子の窓（別のプロセス）は親にしない。本人確認のあいだは、画面に `verifying` を送ってボタンを押せなくし、Rust の側でも `choose` を捨てる。最前面の指定を外すのも今と同じ |
-| K3 | 時間は Rust の窓のタイマー（`SetTimer`）で数え、窓を出した時点から数える。時間切れのあとに届いた `choose` では本人確認を始めない（`Shown` のときだけ受ける）。サービスの要求の期限（`expires_at`）を本人確認の関数の中で確かめるのも今のまま |
+| K3 | 時間は Rust の窓のタイマー（`SetTimer`）で数え、窓を出した時点から数える。時間切れのあとに届いた `choose` では本人確認を始めない（`Shown` のときだけ受け、本人確認に進む直前に経過の時間も確かめる。6-3）。TaskDialog に戻したときも、残りの時間を引き継ぐ（10）。サービスの要求の期限（`expires_at`）を本人確認の関数の中で確かめるのも今のまま |
 | K4 | 画面は、表示したときに［拒否］のボタンにフォーカスを置く（`autoFocus`）。Esc は拒否。窓を閉じるのも拒否（`WM_CLOSE` で `Denied("canceled")`）。ブラウザのショートカットは切っているので、F5 などで画面が読み込み直されることも無い |
 | K5 | Rust の側で `INPUT_GUARD` を持つ。始めるのは、窓を出したとき・画面の `ready` のとき・`WM_ACTIVATE`（`WA_ACTIVE`）のとき。`WA_CLICKACTIVE` では始め直さない。確認の窓の WebView2 は子の窓なので、トップレベルの窓の活性化は今と同じく serk の窓に届く。ガードのあいだに届いた `choose` は捨てる |
 | K6 | **今のフック（`WH_GETMESSAGE`）は、WebView2 の中のキーには効かない。** キーの入力は、描画のプロセスの窓に届き、serk のスレッドのメッセージのキューを通らないため。WebView2 の `AcceleratorKeyPressed` も、Enter とスペースのように文字になるキーでは上がらない。そこで、押し続けたキーの扱いは画面の側（JS）で行う（下） |
@@ -204,7 +210,8 @@ Loading ──ready──▶ Shown ──choose(approve|timed)、ガード外、
 ボタンの要素の既定の動き（Enter の押下・スペースの離しで `click`）を使わず、キーは自分で扱う。
 
 - `keydown` で、`event.repeat` が `true` のものは捨てる
-- `keydown`（リピートでない）を受けたキーを「押した」と記録し、同じキーの `keyup` で、記録があるときだけ、フォーカスのあるボタンを押したことにする。記録の無い `keyup`（ほかのアプリで押し始めたキーを離した）は捨てる
+- **ガードのあいだに押し始めたキーは記録しない**（今の `filter_keys` と同じ。ガードの中で押し、ガードが明けてから離しても、押したことにしない）。ガードの状態は Rust だけが知っているので、Rust は、ガードを始めたときに `{"type":"guard"}`、明けたときに `{"type":"armed"}` を画面に送る。画面は `guard` を受けたら押した記録を消し、`armed` を受けるまで `keydown` を記録しない。最初の `show` はガードの中として扱う
+- `keydown`（リピートでない、`armed` のあと）を受けたキーを「押した」と記録し、同じキーの `keyup` で、記録があるときだけ、フォーカスのあるボタンを押したことにする。記録の無い `keyup`（ほかのアプリで押し始めたキーを離した）は捨てる
 - `window` の `blur` と、Rust から `show` を受けたときに、押した記録を消す
 - マウスは `click` で受ける。`event.isTrusted` が `false` のものは捨てる
 - 押したら `choose` を送るだけで、窓を閉じるかは Rust が決める
@@ -236,8 +243,8 @@ Loading ──ready──▶ Shown ──choose(approve|timed)、ガード外、
   - `GetAvailableCoreWebView2BrowserVersionStringWithOptions` が実行環境を見つけられない
   - 環境・コントローラーの作成が失敗する
   - 4-1 の 5 秒のあいだに `ready` が来ない
-  - `Shown` までに `ProcessFailed` が来る
-- 戻すときは、確認の窓を閉じてから TaskDialog の `confirm()` を呼ぶ。本人確認の関数はまだ使っていないので、そのまま渡せる。時間切れは TaskDialog で数え直す（サービスの要求の期限は、本人確認の関数の中で確かめるので、延びても期限の過ぎた要求には署名しない）
+  - 本人確認を始める前（`Loading` か `Shown`）に、ブラウザのプロセスかメインフレームの描画のプロセスの `ProcessFailed` が来る（表示したあとに落ちても、利用者が承認できずに時間切れを待つことにならないように）
+- 戻すときは、確認の窓を閉じてから TaskDialog の `confirm()` を呼ぶ。本人確認の関数はまだ使っていないので、そのまま渡せる。時間切れは数え直さず、最初の窓を出した時刻からの残りを TaskDialog に引き継ぐ（TaskDialog の `confirm()` に、締め切りの時刻を受ける内部の関数を足す。サービスの要求の期限は、今と同じく本人確認の関数の中でも確かめる）
 - 承認のボタンを押したあと（`Verifying`）に描画のプロセスが落ちたら、戻さない。本人確認はそのまま続け（親は serk の窓なので影響しない）、終わったら閉じる
 - 戻したことは、承認ヘルパーなら stderr に、user モードならイベントログ（`serk-agent` のソース）に 1 行書く。文面（Vault などの名前）は書かない
 - 実行環境をインストーラーで入れること（Evergreen の bootstrapper の同梱など）はしない。配布物が大きくなり、TaskDialog に戻せば足りるため
@@ -257,6 +264,7 @@ Loading ──ready──▶ Shown ──choose(approve|timed)、ガード外、
 ### 11-2. インストーラー（#44）
 
 - `installer/wix/serk.wxs` に、`WebView2Loader.dll` の Component を足す（`Program Files\serk\`。ほかの 3 つの実行ファイルと同じフォルダ）。アップグレードとアンインストールは、ほかの Component と同じ扱いで置き換わり、消える
+- **インストール後の検査の許可リスト（`crates/serk-win-agent/src/svcdata.rs` の `INSTALL_FILES`）に、`WebView2Loader.dll` とサードパーティの告知のファイルを足す。** 足さないと、`installer verify`（`check_install_entries`）が知らないファイルとして断り、MSI がロールバックする。ファイルの所有者と DACL の確かめは、今の 3 つの実行ファイルと同じものを当てる（`serk-win-setup` の、置くファイルの数を確かめるテストも合わせて直す）
 - `release.yml` の `windows-exe` で、`webview2-com-sys` が同梱している `WebView2Loader.dll`（`OUT_DIR` に写される）を artifact に足す。crate の版と DLL の版がずれないよう、DLL は crate のものだけを使い、別のところから取ってこない
 - `WebView2Loader.dll` は Microsoft のバイナリで、WebView2 SDK のライセンスで再頒布できる。配布物（MSI と `serk-setup.exe`）に、そのライセンスの告知（サードパーティの告知のファイル）を入れる。**この DLL を配布物に入れてよいかは、判断が要る**（13）
 - WebView2 のユーザーデータのフォルダ（`%LOCALAPPDATA%\serk\webview2\`）は利用者ごとの場所なので、マシン単位の MSI のアンインストールでは消さない。InPrivate で作るので、中身は実行環境の設定などに限られる
@@ -297,7 +305,7 @@ ADR 0004 の決定 2（承認画面のコンテキスト表示）は、出す中
 | 1 | `webview2` モジュールの土台：ローダーの動的な読み込み、環境とコントローラーの作成、5-3 の設定、`WebResourceRequested` で固定の HTML（仮の 1 枚）を返す。feature `webview-ui` を足す（既定は off）。`confirm()` はまだ TaskDialog のまま。`selftest` に、仮の画面を出すだけのサブコマンドを足す（`dev-tools`） | import に `WebView2Loader.dll` が無いこと（3-3。入るなら予備に切り替える）、実行ファイルの大きさ、仮の画面から外の URL・DevTools・右クリック・F5 が効かないこと（実機） |
 | 2 | 承認の画面のビルド（`web/approval.html`、`build:approval`、ESLint の import の制限）と、`build.rs` での埋め込み。画面は 6-2 のメッセージだけを扱う最小の見た目。7-1 のキーの扱いと、その単体テスト（Vitest） | 画面のテスト、CSP の違反が無いこと（実機のコンソール）、埋め込んだ後の大きさ |
 | 3 | `confirm()` を WebView2 の確認の窓にする：4 の窓、6-3 の状態、7 の守り、10 の TaskDialog に戻す経路。`SERK_CONFIRM_UI=taskdialog`（`dev-tools`） | 実機：user モードの解錠と高機密の承認、承認ヘルパーの `--self-check`、#88 の確かめ（Enter を押し続けたまま出す）、前面に出られないときの点滅と通知、時間切れ、実行環境を見つけられないときに TaskDialog に戻ること |
-| 4 | 配布：`release.yml`（`bun` のビルド、feature 付きのビルド、`WebView2Loader.dll` を artifact に足す、3 つの実行ファイルの import の検査）、`serk.wxs` の Component、サードパーティの告知 | MSI のインストール・アップグレード・アンインストールで DLL が置かれ、消えること（実機） |
+| 4 | 配布：`release.yml`（`bun` のビルド、feature 付きのビルド、`WebView2Loader.dll` を artifact に足す、3 つの実行ファイルの import の検査）、`serk.wxs` の Component、サードパーティの告知、`INSTALL_FILES` の許可リスト（11-2） | MSI のインストール・アップグレード・アンインストールで DLL が置かれ、消えること（実機） |
 | 5 | ADR 0002・0011 の改訂（12）と、`crates/serk-win-agent/README.md` の確認のウィンドウの説明 | — |
 | 6 | 見た目の仕上げ：#92 の 2 で選んだブランドの見た目と、#93 の部品で画面を作り直す。本文を表にするか（6-2） | #67 のビジネス目標の 3 点を、実機で並べて確かめる |
 
