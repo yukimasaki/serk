@@ -69,6 +69,21 @@ describe("App", () => {
     fireEvent.click(await screen.findByLabelText("ログイン情報"));
     // 高機密の Vault には印を出す（#125）
     expect(screen.getByLabelText("本番（高機密）")).not.toBeChecked();
+    // 印のある Vault を選ぶと注意を出し、読み上げの説明にもつなぐ。選べるまま（#142）
+    expect(screen.queryByText(/乗っ取られた/)).toBeNull();
+    const prod = screen.getByLabelText("本番（高機密）");
+    fireEvent.click(prod);
+    expect(prod).toBeChecked();
+    expect(prod).toHaveAccessibleDescription("拡張で使うと、拡張が乗っ取られたときにこの Vault のアイテムも読まれます。");
+    // 印の無い Vault には出さない。外すと消える
+    expect(screen.getByLabelText("ログイン情報")).not.toHaveAttribute("aria-describedby");
+    // 入れ物（aria-live）は、文を出し入れしても残す
+    const live = screen.getByText(/乗っ取られた/).parentElement!;
+    expect(live).toHaveAttribute("aria-live", "polite");
+    fireEvent.click(prod);
+    expect(screen.queryByText(/乗っ取られた/)).toBeNull();
+    expect(live).toBeInTheDocument();
+    expect(prod).not.toHaveAttribute("aria-describedby");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(b.sent.at(-1)).toEqual({ type: "select", vaultIds: ["v1"] }));
     expect(await screen.findByRole("list", { name: "Vault" })).not.toHaveTextContent("高機密");
@@ -221,5 +236,18 @@ describe("App", () => {
     expect(await screen.findByText("d19b f3f0 8278 2c87")).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByText("d19b f3f0 8278 2c87")).toBeNull(), { timeout: 3000 });
   });
-});
 
+  it("前に選んでいた高機密の Vault は、開いた時点で注意を出し、外すと消す（#142）", async () => {
+    const b = bridge(() => ({
+      ok: true,
+      view: view({ status: "selecting", candidates: [{ id: "v2", name: "本番", sensitive: true, selected: true }] }),
+    }));
+    render(<App bridge={b} />);
+    const prod = await screen.findByLabelText("本番（高機密）");
+    expect(prod).toBeChecked();
+    expect(prod).toHaveAccessibleDescription("拡張で使うと、拡張が乗っ取られたときにこの Vault のアイテムも読まれます。");
+    fireEvent.click(prod);
+    expect(screen.queryByText(/乗っ取られた/)).toBeNull();
+    expect(prod).not.toHaveAttribute("aria-describedby");
+  });
+});
