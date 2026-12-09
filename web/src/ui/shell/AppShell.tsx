@@ -54,6 +54,7 @@ export function AppShell({
   list,
   detail,
   detailOpen,
+  detailHasBack = false,
   onBack,
 }: {
   /** 一覧と詳細の上に出す通知 */
@@ -63,6 +64,8 @@ export function AppShell({
   detail: ReactNode;
   /** 詳細のペインに中身がある */
   detailOpen: boolean;
+  /** 詳細の中身が自分で［戻る］（`data-detail-back`）を持つ。持たなければ、外枠が 1 ペインの幅で出す */
+  detailHasBack?: boolean;
   /** 1 ペインの幅で、詳細から一覧に戻る */
   onBack: () => void;
 }) {
@@ -70,7 +73,7 @@ export function AppShell({
   const navId = useId();
   const navRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const backRef = useRef<HTMLButtonElement>(null);
+  const detailRef = useRef<HTMLDivElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
 
@@ -112,7 +115,7 @@ export function AppShell({
     detailWasOpen.current = detailOpen;
     if (!window.matchMedia?.(ONE_PANE_QUERY).matches) return;
     if (detailOpen) {
-      backRef.current?.focus();
+      detailRef.current?.querySelector<HTMLElement>("[data-detail-back]")?.focus();
     } else {
       const list = listRef.current;
       // 行を先に探す（検索欄は DOM で行より前にあるので、まとめて探すと検索欄を拾う）
@@ -197,6 +200,7 @@ export function AppShell({
             {list}
           </div>
           <div
+            ref={detailRef}
             data-slot="app-shell-detail"
             inert={inert}
             className={cn(
@@ -204,9 +208,9 @@ export function AppShell({
               !detailOpen && "hidden",
             )}
           >
-            {detailOpen && (
+            {detailOpen && !detailHasBack && (
               <div className="px-2 pt-2 min-[700px]:hidden">
-                <Button ref={backRef} variant="ghost" size="icon" aria-label="戻る" onClick={onBack}>
+                <Button variant="ghost" size="icon" aria-label="戻る" data-detail-back onClick={onBack}>
                   <BackIcon />
                 </Button>
               </div>

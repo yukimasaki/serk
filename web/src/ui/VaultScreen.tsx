@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { clipboardGuard } from "../lib/clipboard";
 import { isEditable } from "../lib/dom";
 import { getSettings } from "../lib/settings";
@@ -51,6 +51,11 @@ export function VaultScreen({
   const [tag, setTag] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [panel, setPanel] = useState<Panel>({ kind: "none" });
+  /** 非同期の操作のあとで、いま表示している画面を見るための参照 */
+  const panelRef = useRef(panel);
+  useEffect(() => {
+    panelRef.current = panel;
+  }, [panel]);
   const [notice, setNotice] = useState<Notice>(null);
   const [syncing, setSyncing] = useState(false);
   /** 詳細を閉じたときに、一覧の起点の行へフォーカスを戻す合図 */
@@ -128,11 +133,15 @@ export function VaultScreen({
   // Esc で詳細（表示・履歴・設定）を閉じ、一覧の行に戻る。入力中と、編集・作成の画面では閉じない（入力を失わない）。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isEditable(document.activeElement)) return;
+      if (e.key !== "Escape") return;
+      // 検索欄の Esc は、検索語を消したあと（空のとき）だけここに届く。そのときは詳細を閉じ、フォーカスは検索欄に残す
+      const inSearch =
+        document.activeElement instanceof HTMLElement && document.activeElement.dataset.slot === "search-input";
+      if (isEditable(document.activeElement) && !inSearch) return;
       if (panel.kind !== "view" && panel.kind !== "history" && panel.kind !== "settings") return;
       e.preventDefault();
       setPanel({ kind: "none" });
-      setFocusSignal((n) => n + 1);
+      if (!inSearch) setFocusSignal((n) => n + 1);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -143,6 +152,12 @@ export function VaultScreen({
       ? undefined
       : session.item(panel.vaultId, panel.itemId);
   const activeKey = "itemId" in panel ? `${panel.vaultId}/${panel.itemId}` : null;
+
+  /** 詳細を閉じて、一覧の起点の行へフォーカスを戻す（閉じるボタンが消えて、フォーカスが落ちないように） */
+  const closeDetail = () => {
+    setPanel({ kind: "none" });
+    setFocusSignal((n) => n + 1);
+  };
 
   const select = (id: string) => {
     setSelected(id);
@@ -155,10 +170,8 @@ export function VaultScreen({
   return (
     <AppShell
       detailOpen={panel.kind !== "none"}
-      onBack={() => {
-        setPanel({ kind: "none" });
-        setFocusSignal((n) => n + 1);
-      }}
+      detailHasBack={(panel.kind === "view" && !!current) || (panel.kind === "history" && !!current?.payload)}
+      onBack={closeDetail}
       banner={
         <>
           {snapshot.syncFailed && (
@@ -172,7 +185,7 @@ export function VaultScreen({
           {snapshot.kdfNotice && (
             <p role="status" className="notice notice-info banner">
               {snapshot.kdfNotice}
-              <button type="button" className="small" onClick={() => session.dismissKdfNotice()} aria-label="閉じる">
+              <button type="button" className="small" onClick={() => session.dismissKdfNotice()} aria-label="通知を閉じる">
                 ×
               </button>
             </p>
@@ -180,7 +193,7 @@ export function VaultScreen({
           {notice && (
             <p role={notice.tone === "error" ? "alert" : "status"} className={`notice notice-${notice.tone} banner`}>
               {notice.text}
-              <button type="button" className="small" onClick={() => setNotice(null)} aria-label="閉じる">
+              <button type="button" className="small" onClick={() => setNotice(null)} aria-label="通知を閉じる">
                 ×
               </button>
             </p>
@@ -284,15 +297,18 @@ export function VaultScreen({
         />
       }
       detail={
-        <section className="detail" aria-label="詳細">
-          {panel.kind === "settings" && <SettingsPanel onClose={() => setPanel({ kind: "none" })} />}
+        <section
+          className={panel.kind === "view" || panel.kind === "history" ? "h-full overflow-y-auto" : "detail"}
+          aria-label="詳細"
+        >
+          {panel.kind === "settings" && <SettingsPanel onClose={closeDetail} />}
           {panel.kind === "new" && (
             <ItemEditor
               key={`new/${panel.vaultId}`}
               mode="create"
               title="新規アイテム"
               initial={emptyPayload()}
-              onCancel={() => setPanel({ kind: "none" })}
+              onCancel={closeDetail}
               onSave={async (payload: ItemPayload) => {
                 const from = panel;
                 let id = "";
@@ -330,7 +346,13 @@ export function VaultScreen({
               key={`history/${panel.vaultId}/${panel.itemId}`}
               session={session}
               item={current}
-              onClose={() => setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId })}
+              onClose={() => {
+                setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId });
+                // 詳細に戻ったら、開いたボタン（履歴）にフォーカスを戻す
+                requestAnimationFrame(() =>
+                  document.querySelector<HTMLElement>('[data-slot="app-shell-detail"] [aria-label="履歴"]')?.focus(),
+                );
+              }}
               onRestore={async (payload, baseVersion) => {
                 const from = panel;
                 const ok = await run(
@@ -346,6 +368,7 @@ export function VaultScreen({
             <ItemDetail
               item={current}
               vaultName={vaultNames.get(current.vaultId) ?? ""}
+              onClose={closeDetail}
               onEdit={() =>
                 setPanel({ kind: "edit", vaultId: current.vaultId, itemId: current.id, baseVersion: current.server.version })
               }
@@ -356,7 +379,8 @@ export function VaultScreen({
                 if (!window.confirm("完全に削除しますか？履歴も削除され、元に戻せません。")) return;
                 const from = panel;
                 const ok = await run(() => session.purgeItem(current.vaultId, current.id), "完全に削除しました。");
-                if (ok) replacePanel(from, { kind: "none" });
+                // 削除を待つあいだに別の画面を開いていたら、そのままにする
+                if (ok && panelRef.current === from) closeDetail();
               }}
             />
           )}

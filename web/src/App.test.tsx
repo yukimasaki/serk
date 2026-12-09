@@ -297,6 +297,56 @@ describe("App", () => {
     expect(document.body.textContent).not.toContain("secret-a");
   });
 
+  it("詳細を閉じる経路（閉じる・設定の閉じる・検索欄の Esc）で、フォーカスを落とさない", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "secret-a");
+    const list = screen.getByRole("region", { name: "アイテム" });
+
+    // ［閉じる］で閉じると、一覧の行にフォーカスが戻る
+    fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+    expect(screen.queryByRole("article")).not.toBeInTheDocument();
+    await vi.waitFor(() => expect(document.activeElement).toBe(within(list).getByRole("button", { name: "A" })));
+
+    // 設定を閉じても、一覧の行に戻る
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    const settings = await screen.findByRole("heading", { name: "設定" });
+    fireEvent.click(within(settings.closest("section")!).getByRole("button", { name: "閉じる" }));
+    await vi.waitFor(() => expect(document.activeElement).toBe(within(list).getByRole("button", { name: "A" })));
+
+    // 検索欄で Esc（検索語が空のとき）を押すと詳細を閉じ、フォーカスは検索欄に残す
+    fireEvent.click(within(list).getByRole("button", { name: "A" }));
+    await screen.findByRole("heading", { name: "A" });
+    const search = screen.getByRole("searchbox", { name: "検索" });
+    search.focus();
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(screen.queryByRole("article")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("履歴は版を押して開き、もう一度押すと閉じる。［戻る］で詳細に戻る", async () => {
+    await registerAndLogin();
+    await createVault("v");
+    await createItem("A", "s1");
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    type("タイトル", "A2");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("heading", { name: "A2" });
+
+    fireEvent.click(screen.getByRole("button", { name: "履歴" }));
+    const rev = within(await screen.findByRole("list", { name: "版の一覧" })).getAllByRole("button")[0]!;
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "戻る" }));
+    expect(rev).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(rev);
+    expect(rev).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "この版に復元" })).toBeInTheDocument();
+    fireEvent.click(rev);
+    expect(screen.queryByRole("button", { name: "この版に復元" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "戻る" }));
+    await screen.findByRole("heading", { name: "A2" });
+  });
+
   it("タグは 1 つずつ扱い、カンマを含むタグも分割しない", async () => {
     await registerAndLogin();
     await createVault("v");

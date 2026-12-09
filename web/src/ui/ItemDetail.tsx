@@ -1,10 +1,84 @@
-import { useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Alert } from "@/components/m3e/alert";
+import { Button } from "@/components/m3e/button";
+import { cn } from "@/lib/m3e/cn";
+import { formatTime } from "../lib/format";
 import type { ItemEntry } from "../vault/session";
 import { FIELD_TYPES, isSecretField, kindLabel, type Field, type ItemPayload } from "../vault/types";
-import { formatTime } from "../lib/format";
 import { CopyButton } from "./CopyButton";
+import {
+  BackIcon,
+  CloseIcon,
+  EyeIcon,
+  EyeOffIcon,
+  HistoryIcon,
+  KindIcon,
+  PencilIcon,
+  RestoreIcon,
+  TrashIcon,
+} from "./icons";
 
 const MASK = "••••••••";
+
+/**
+ * 詳細のペインの上のバー。700px 未満では左に［戻る］（一覧へ）、700px 以上では右に［閉じる］を置く。
+ * `data-detail-back` の付いたボタンには、1 ペインの幅で詳細を開いたときに外枠がフォーカスを移す。
+ */
+export function PaneTopBar({
+  onBack,
+  backLabel = "戻る",
+  backAlways = false,
+  title,
+  children,
+  onClose,
+  autoFocusBack = false,
+}: {
+  onBack: () => void;
+  /** 開いたときに［戻る］へフォーカスを移す（押したボタンが消える画面の切り替えで、フォーカスを落とさない） */
+  autoFocusBack?: boolean;
+  backLabel?: string;
+  /** どの幅でも［戻る］を出す（履歴から詳細へ戻るとき） */
+  backAlways?: boolean;
+  title?: ReactNode;
+  children?: ReactNode;
+  /** 700px 以上で出す［閉じる］ */
+  onClose?: () => void;
+}) {
+  const backRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (autoFocusBack) backRef.current?.focus();
+  }, [autoFocusBack]);
+  return (
+    <div className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-1 bg-surface px-2 min-[700px]:px-3">
+      <Button
+        variant="ghost"
+        size="icon"
+        ref={backRef}
+        aria-label={backLabel}
+        data-detail-back
+        className={cn(!backAlways && "min-[700px]:hidden")}
+        onClick={onBack}
+      >
+        <BackIcon />
+      </Button>
+      {title && <span className="min-w-0 truncate px-1 text-title-medium">{title}</span>}
+      <span className="flex-1" />
+      {children}
+      {onClose && (
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="閉じる"
+          aria-keyshortcuts="Escape"
+          className="max-[700px]:hidden"
+          onClick={onClose}
+        >
+          <CloseIcon />
+        </Button>
+      )}
+    </div>
+  );
+}
 
 export function ItemDetail({
   item,
@@ -14,6 +88,7 @@ export function ItemDetail({
   onTrash,
   onRestore,
   onPurge,
+  onClose,
 }: {
   item: ItemEntry;
   vaultName: string;
@@ -22,94 +97,131 @@ export function ItemDetail({
   onTrash: () => void;
   onRestore: () => void;
   onPurge: () => void;
+  /** 詳細を閉じて一覧へ戻る */
+  onClose: () => void;
 }) {
+  const titleId = useId();
   const deleted = item.server.deleted_at !== null;
   const payload = item.payload;
   // 復号できないアイテムも、削除・復元・完全削除は ID と版で行えるので、操作は出す。
   return (
-    <article className="item-detail" aria-labelledby="item-title">
-      <header className="detail-header">
-        <div>
-          <h2 id="item-title">{payload ? payload.title || "（タイトルなし）" : "（復号できません）"}</h2>
-          <p className="muted">
-            {payload ? `${kindLabel(payload.kind)} · ` : ""}
-            {vaultName}
-          </p>
-        </div>
-        <div className="row">
-          {deleted ? (
-            <>
-              <button type="button" className="primary" onClick={onRestore}>
-                復元
-              </button>
-              <button type="button" className="danger" onClick={onPurge}>
-                完全に削除
-              </button>
-            </>
-          ) : (
-            <>
-              {payload && (
-                <>
-                  <button type="button" className="primary" onClick={onEdit}>
-                    編集
-                  </button>
-                  <button type="button" onClick={onHistory}>
-                    履歴
-                  </button>
-                </>
-              )}
-              <button type="button" className="danger" onClick={onTrash}>
-                削除
-              </button>
-            </>
-          )}
+    <article className="@container flex min-h-full flex-col" aria-labelledby={titleId}>
+      <PaneTopBar onBack={onClose} onClose={onClose}>
+        {deleted ? (
+          <>
+            <Button variant="tonal" onClick={onRestore}>
+              <RestoreIcon data-icon="inline-start" />
+              復元
+            </Button>
+            <Button variant="text" className="text-error" onClick={onPurge}>
+              完全に削除
+            </Button>
+          </>
+        ) : (
+          <>
+            {payload && (
+              <>
+                <Button variant="tonal" onClick={onEdit}>
+                  <PencilIcon data-icon="inline-start" />
+                  編集
+                </Button>
+                <Button variant="ghost" size="icon" aria-label="履歴" onClick={onHistory}>
+                  <HistoryIcon />
+                </Button>
+              </>
+            )}
+            <Button variant="ghost" size="icon" aria-label="削除" onClick={onTrash}>
+              <TrashIcon />
+            </Button>
+          </>
+        )}
+      </PaneTopBar>
+
+      <header className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-4 px-4 pt-1 pb-3 @min-[480px]:px-6">
+        <span className="grid size-12 place-items-center rounded-lg bg-secondary-container text-on-secondary-container [&_svg]:size-6">
+          <KindIcon kind={payload?.kind} />
+        </span>
+        <div className="min-w-0">
+          <h2 id={titleId} className="text-title-large [overflow-wrap:anywhere]">
+            {payload ? payload.title || "（タイトルなし）" : "（復号できません）"}
+          </h2>
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-body-medium text-on-surface-variant">
+            <span>
+              {payload ? `${kindLabel(payload.kind)} · ` : ""}
+              {vaultName}
+            </span>
+            {payload?.tags.map((tag) => (
+              <span key={tag} aria-hidden="true" className="rounded-sm bg-surface-container-highest px-2 text-label-medium">
+                {tag}
+              </span>
+            ))}
+          </div>
         </div>
       </header>
+
       {deleted && item.server.deleted_at !== null && (
-        <p className="notice notice-info">ゴミ箱 · {formatTime(item.server.deleted_at)}</p>
+        <Alert variant="default" role="status" className="mx-4 w-auto py-3 @min-[480px]:mx-6">
+          ゴミ箱 · {formatTime(item.server.deleted_at)}
+        </Alert>
       )}
       {/* アイテムや版が変わったら作り直し、表示中の秘密の値を伏せ字に戻す */}
       {payload ? (
         <PayloadView key={`${item.vaultId}/${item.id}/${item.server.version}`} payload={payload} />
       ) : (
-        <p role="alert" className="notice notice-error">
+        <Alert variant="destructive" className="mx-4 w-auto py-3 @min-[480px]:mx-6">
           このアイテムは復号できません。
-        </p>
+        </Alert>
       )}
-      <p className="muted meta">更新日時 {formatTime(item.server.updated_at)}</p>
+      <footer className="flex flex-wrap gap-x-4 gap-y-1 px-4 pt-4 pb-8 text-body-small text-on-surface-variant @min-[480px]:px-6">
+        <span>
+          更新 <span className="font-mono tabular-nums">{formatTime(item.server.updated_at)}</span>
+        </span>
+        <span>
+          作成 <span className="font-mono tabular-nums">{formatTime(item.server.created_at)}</span>
+        </span>
+      </footer>
     </article>
   );
 }
 
-export function PayloadView({ payload }: { payload: ItemPayload }) {
+/** アイテムの中身（セクション・フィールド・タグ・メモ）。詳細と履歴の版で使う。 */
+export function PayloadView({ payload, showTags = false }: { payload: ItemPayload; showTags?: boolean }) {
   return (
-    <>
+    <div className="flex flex-col px-2 pb-2 @min-[480px]:px-4">
       {payload.sections.map((section, si) => (
-        <section key={si} className="field-section" aria-label={section.name || undefined}>
-          {section.name && <h3>{section.name}</h3>}
-          <dl className="fields">
+        <section key={si} aria-label={section.name || undefined} className="pt-2">
+          {section.name && <h3 className="px-2 pt-3 pb-1 text-title-small text-on-surface-variant">{section.name}</h3>}
+          <dl className="flex flex-col">
             {section.fields.map((field, fi) => (
               <FieldRow key={fi} field={field} />
             ))}
           </dl>
         </section>
       ))}
-      {payload.tags.length > 0 && (
-        <ul className="tags" aria-label="タグ">
+      {showTags && payload.tags.length > 0 && (
+        <ul className="flex flex-wrap gap-1 px-2 pt-3" aria-label="タグ">
           {payload.tags.map((tag) => (
-            <li key={tag} className="tag">
+            <li key={tag} className="rounded-sm bg-surface-container-highest px-2 text-label-medium text-on-surface-variant">
               {tag}
             </li>
           ))}
         </ul>
       )}
+      {!showTags && payload.tags.length > 0 && (
+        // 詳細では見出しの下にタグを並べる。ここは支援技術のための一覧（見た目は見出しの下と同じ内容）
+        <ul className="sr-only" aria-label="タグ">
+          {payload.tags.map((tag) => (
+            <li key={tag}>{tag}</li>
+          ))}
+        </ul>
+      )}
       {payload.notes && (
-        <section className="field-section">
-          <h3>メモ</h3>
-          <p className="notes">{payload.notes}</p>
+        <section className="px-2 pt-4">
+          <h3 className="pb-1 text-title-small text-on-surface-variant">メモ</h3>
+          <p className="text-body-medium whitespace-pre-wrap [overflow-wrap:anywhere]">{payload.notes}</p>
         </section>
       )}
-    </>
+    </div>
   );
 }
 
@@ -117,38 +229,54 @@ function typeLabel(field: Field): string {
   return FIELD_TYPES.find((t) => t.value === field.type)?.label ?? field.type;
 }
 
+/**
+ * 1 つのフィールド：名前・値・操作（表示と非表示・コピー）。秘密の型は伏せ字で出し、［表示］を押したときだけ
+ * 値を画面の文字にする。値は属性（title・aria-label・data-*）には入れない。
+ */
 export function FieldRow({ field }: { field: Field }) {
   const secret = isSecretField(field);
   const [revealed, setRevealed] = useState(false);
-  const shown = secret && !revealed ? MASK : field.value;
   const name = field.name || typeLabel(field);
+  const block = field.type === "multiline" || field.type === "ssh_key";
+  const masked = secret && !revealed;
   return (
-    <div className="field-row">
-      <dt>{name}</dt>
-      <dd>
-        <span className={field.type === "multiline" || field.type === "ssh_key" ? "value pre" : "value"}>
-          {field.type === "url" && !secret && field.value !== "" ? (
-            <a href={field.value} target="_blank" rel="noreferrer noopener">
-              {field.value}
-            </a>
-          ) : (
-            shown
-          )}
-        </span>
-        <span className="field-actions">
-          {secret && (
-            <button
-              type="button"
-              className="small"
-              aria-pressed={revealed}
-              aria-label={revealed ? `${name}を非表示` : `${name}を表示`}
-              onClick={() => setRevealed((r) => !r)}
-            >
-              {revealed ? "非表示" : "表示"}
-            </button>
-          )}
-          <CopyButton value={field.value} label={`${name}をコピー`} />
-        </span>
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-sm px-2 py-1.5 hover:bg-surface-container-low @min-[480px]:grid-cols-[8rem_minmax(0,1fr)_auto] @min-[480px]:min-h-11">
+      <dt className="col-span-full text-body-small text-on-surface-variant @min-[480px]:col-span-1 @min-[480px]:text-body-medium">
+        {name}
+      </dt>
+      <dd className="min-w-0">
+        {masked ? (
+          <span className="font-mono text-body-medium tracking-[0.12em] text-on-surface-variant">{MASK}</span>
+        ) : field.type === "url" && !secret && field.value !== "" ? (
+          <a
+            href={field.value}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="text-body-medium text-primary underline-offset-4 [overflow-wrap:anywhere] hover:underline"
+          >
+            {field.value}
+          </a>
+        ) : block ? (
+          <pre className="max-h-48 overflow-auto font-mono text-body-medium whitespace-pre-wrap [overflow-wrap:anywhere]">
+            {field.value}
+          </pre>
+        ) : (
+          <span className="font-mono text-body-medium [overflow-wrap:anywhere]">{field.value}</span>
+        )}
+      </dd>
+      <dd className="flex items-center gap-0.5">
+        {secret && (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-pressed={revealed}
+            aria-label={revealed ? `${name}を非表示` : `${name}を表示`}
+            onClick={() => setRevealed((r) => !r)}
+          >
+            {revealed ? <EyeOffIcon /> : <EyeIcon />}
+          </Button>
+        )}
+        <CopyButton icon value={field.value} label={`${name}をコピー`} />
       </dd>
     </div>
   );

@@ -39,3 +39,22 @@ describe("VirtualList", () => {
     expect((list.firstElementChild as HTMLElement).style.height).toBe(`${5000 * 64}px`);
   });
 });
+
+describe("VirtualList の pinIndex", () => {
+  it("見えている範囲の外でも、pinIndex の行は描いておく（フォーカスしている行を DOM から外さない）", () => {
+    render(
+      <VirtualList
+        label="一覧"
+        items={items}
+        rowHeight={64}
+        getKey={(s) => s}
+        pinIndex={4000}
+        renderRow={(s) => <button type="button">{s}</button>}
+      />,
+    );
+    const pinned = screen.getByText("アイテム 4000").parentElement!;
+    expect(pinned).toHaveAttribute("aria-posinset", "4001");
+    expect(pinned.style.transform).toBe(`translateY(${4000 * 64}px)`);
+    expect(screen.getByText("アイテム 0")).toBeInTheDocument();
+  });
+});
