@@ -1376,6 +1376,8 @@ fn unlock_falls_back_to_the_cache_when_offline() {
     account.server = format!("http://127.0.0.1:{port}");
     f.home.save_account(&account).unwrap();
     f.reload();
+    // ロックした状態から（鍵束の Master Key だけを消す。Secret Key は残す）。
+    crate::keyring::remove(&crate::keyring::name(&f.account.tag, "master-key")).unwrap();
     let ctx = f.ctx(Scripted::new(&[PASSWORD]));
     session::unlock(&ctx, 300, false).unwrap();
     let mut offline = f.ctx(Scripted::new(&[]));
@@ -1383,4 +1385,41 @@ fn unlock_falls_back_to_the_cache_when_offline() {
     let (_, store) = items::open_store(&offline).unwrap();
     let v = store.vault(Some("dev")).unwrap();
     assert_eq!(store.item(&v, &iid, false).unwrap().payload.title, "api");
+}
+
+/// #70（Codex レビュー 1 回目 P2）：ほかのプロセスの同期が終わらなければ、決まった時間で待つのを
+/// やめてキャッシュで解錠する。同期だけができなくても、鍵導出のパラメータは取りに行き、候補を
+/// 片付ける。
+#[test]
+fn unlock_does_not_wait_long_for_another_sync_and_still_checks_the_candidate() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    f.unlock_keyring();
+    let params = serk_core::MasterKdfParams::generate(serk_core::KdfCost {
+        memory_kib: 128,
+        iterations: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    f.home
+        .update_master_kdf(|a| {
+            a.kdf_candidate = Some(crate::state::KdfCandidate {
+                expected_generation: 0,
+                master_kdf: crate::masterkdf::dto_of(&params),
+            });
+            Ok(())
+        })
+        .unwrap();
+    f.reload();
+    // ほかのプロセスが同期している（`cache.lock` を持ったまま）。
+    let held = f.home.lock_cache().unwrap();
+    let started = std::time::Instant::now();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    drop(held);
+    assert_eq!(f.home.account().unwrap().kdf_candidate, None);
 }
