@@ -22,12 +22,15 @@ use windows::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeInfo,
-    ImpersonateNamedPipeClient, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_SERVER_END, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    GetNamedPipeInfo, ImpersonateNamedPipeClient, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_SERVER_END, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
+
+use crate::pipe::{HoldOps, MAX_HOLD_TRIES, SelfConnect, Taken, hold_with};
 
 use super::sys::{
     OwnedHandle, SecurityDescriptor, SidBuf, TokenUserBuf, current_user, token_session_id,
@@ -109,14 +112,7 @@ pub fn wait_client(
             Err(e) => return Err(win_err("ConnectNamedPipe", &e)),
         }
     }
-    let mut client_pid = 0u32;
-    // SAFETY: h は接続済みのパイプ。File に所有権を移したら OwnedHandle では閉じない
-    unsafe {
-        let _ = GetNamedPipeClientProcessId(h.0, &mut client_pid);
-        let raw = h.0.0;
-        std::mem::forget(h);
-        Ok((File::from_raw_handle(raw as RawHandle), client_pid))
-    }
+    Ok(into_conn(h))
 }
 
 /// パイプの名前を押さえておく 1 組（サーバーのインスタンスと、自分でつないだクライアント）。
@@ -128,25 +124,88 @@ pub struct NameHolder {
     _client: File,
 }
 
-/// パイプの最初のインスタンスを `FILE_FLAG_FIRST_PIPE_INSTANCE` で作り、自分でつないで押さえる。
-/// 同じ名前のパイプが既にあれば失敗する（パイプの乗っ取りに気づくため）。
-pub fn hold_name(name: &str, sd: &SecurityDescriptor) -> Result<NameHolder, String> {
-    let server = create_instance(name, sd, true)?;
-    // ほかのインスタンスはまだ無いので、このクライアントは server につながる
-    let client = OpenOptions::new()
-        .read(true)
-        .open(name)
-        .map_err(|e| format!("open pipe: {e}"))?;
-    // SAFETY: server は作ったばかりのパイプのハンドル
-    match unsafe { ConnectNamedPipe(server.0, None) } {
-        Ok(()) => {}
-        Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
-        Err(e) => return Err(win_err("ConnectNamedPipe", &e)),
+/// 接続済みのインスタンスを、読み書きする `File` と相手の PID にする。
+fn into_conn(h: OwnedHandle) -> (File, u32) {
+    let mut client_pid = 0u32;
+    // SAFETY: h は接続済みのパイプ。File に所有権を移したら OwnedHandle では閉じない
+    unsafe {
+        let _ = GetNamedPipeClientProcessId(h.0, &mut client_pid);
+        let raw = h.0.0;
+        std::mem::forget(h);
+        (File::from_raw_handle(raw as RawHandle), client_pid)
     }
-    Ok(NameHolder {
-        _server: server,
-        _client: client,
-    })
+}
+
+struct WinHold<'a> {
+    name: &'a str,
+    sd: &'a SecurityDescriptor,
+}
+
+impl HoldOps for WinHold<'_> {
+    type Inst = OwnedHandle;
+    type Held = NameHolder;
+    type Conn = (File, u32);
+
+    fn create(&mut self, first: bool) -> Result<OwnedHandle, String> {
+        create_instance(self.name, self.sd, first)
+    }
+
+    fn self_connect(
+        &mut self,
+        inst: OwnedHandle,
+    ) -> Result<SelfConnect<OwnedHandle, NameHolder>, String> {
+        const ERROR_PIPE_BUSY: i32 = 231;
+        // 待ち受けているインスタンスはこれだけなので、つながればこのインスタンスにつながる
+        match OpenOptions::new().read(true).open(self.name) {
+            Ok(client) => {
+                // SAFETY: inst は作ったパイプのハンドル
+                match unsafe { ConnectNamedPipe(inst.0, None) } {
+                    Ok(()) => {}
+                    Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
+                    Err(e) => return Err(win_err("ConnectNamedPipe", &e)),
+                }
+                Ok(SelfConnect::Held(NameHolder {
+                    _server: inst,
+                    _client: client,
+                }))
+            }
+            // ほかのクライアントが先につながった
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => Ok(SelfConnect::Busy(inst)),
+            Err(e) => Err(format!("open pipe: {e}")),
+        }
+    }
+
+    fn take_client(
+        &mut self,
+        inst: OwnedHandle,
+    ) -> Result<Taken<OwnedHandle, (File, u32)>, String> {
+        // SAFETY: inst はクライアントがつながったパイプのハンドル（待たずに戻る）
+        match unsafe { ConnectNamedPipe(inst.0, None) } {
+            Ok(()) => Ok(Taken::Conn(into_conn(inst))),
+            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {
+                Ok(Taken::Conn(into_conn(inst)))
+            }
+            // つないですぐ切られていた。切り離して待ち受けに戻す
+            Err(e) if e.code() == ERROR_NO_DATA.to_hresult() => {
+                // SAFETY: inst は作ったパイプのハンドル
+                unsafe { DisconnectNamedPipe(inst.0) }
+                    .map_err(|e| win_err("DisconnectNamedPipe", &e))?;
+                Ok(Taken::Gone(inst))
+            }
+            Err(e) => Err(win_err("ConnectNamedPipe", &e)),
+        }
+    }
+}
+
+/// パイプの最初のインスタンスを `FILE_FLAG_FIRST_PIPE_INSTANCE` で作り、自分でつないで押さえる
+/// （[`hold_with`]）。同じ名前のパイプが既にあれば失敗する（パイプの乗っ取りに気づくため）。
+///
+/// 押さえるまでに先につながったクライアントの接続（と相手の PID）も返す。呼び出し側が処理する。
+pub fn hold_name(
+    name: &str,
+    sd: &SecurityDescriptor,
+) -> Result<(NameHolder, Vec<(File, u32)>), String> {
+    hold_with(&mut WinHold { name, sd }, MAX_HOLD_TRIES)
 }
 
 /// パイプの相手のトークンのユーザーが、`me` と同じかを確かめる（エージェント側）。

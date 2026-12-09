@@ -103,6 +103,8 @@ pub struct Protection {
     pub dacl: Option<Vec<Ace>>,
     /// リパースポイント（ジャンクション・シンボリックリンク）か。
     pub reparse_point: bool,
+    /// フォルダか。
+    pub directory: bool,
 }
 
 fn trusted(sid: &str, service_sid: &str) -> bool {
@@ -120,6 +122,17 @@ fn trusted(sid: &str, service_sid: &str) -> bool {
 /// - 許可と拒否以外の ACE が無い（中身を確かめられないため）
 pub fn check_protected(p: &Protection, service_sid: &str) -> Result<(), String> {
     check_with(p, service_sid, WRITE_LIKE)
+}
+
+/// データのフォルダの各段として使ってよいか：フォルダであることと、[`check_protected`]。
+///
+/// 管理者が同じ名前の普通のファイルを置いていると、確かめが通っても利用者のフォルダを開けない
+/// （起動したと伝えるのに、だれも使えない）ので、起動の前に断る。
+pub fn check_protected_dir(p: &Protection, service_sid: &str) -> Result<(), String> {
+    if !p.directory {
+        return Err("フォルダではない（同じ名前の普通のファイルがある）".into());
+    }
+    check_protected(p, service_sid)
 }
 
 /// [`check_protected`] に加えて、信頼する SID 以外に中身の読み取りも許していないかを確かめる
@@ -256,7 +269,20 @@ mod tests {
                 ace(AceKind::Allowed, 0x001f_01ff, SID_ADMINISTRATORS),
             ]),
             reparse_point: false,
+            directory: true,
         }
+    }
+
+    #[test]
+    fn data_folders_must_be_folders() {
+        assert_eq!(check_protected_dir(&good(), SVC), Ok(()));
+        let file = Protection {
+            directory: false,
+            ..good()
+        };
+        assert!(check_protected_dir(&file, SVC).is_err());
+        // ファイルとしての規則は、フォルダかどうかを見ない
+        assert_eq!(check_protected(&file, SVC), Ok(()));
     }
 
     #[test]

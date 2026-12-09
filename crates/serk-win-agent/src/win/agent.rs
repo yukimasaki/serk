@@ -157,12 +157,18 @@ fn run() -> Result<(), String> {
 
     // パイプの名前を、エージェントが終わるまで自分の接続で押さえる（接続を渡してから次のインスタンスを
     // 作るまでのあいだに名前が空き、別のプロセスに取られないため）。同名のパイプが既にあれば、ここで止まる
-    let _holder = hold_name(&name, &sd).map_err(|e| {
-        format!("{e}（同名のパイプが既にあります。別のエージェントが動いている可能性があります）")
+    // 押さえるまでに先につながったクライアント（再起動を待っていたブリッジなど）は、そのまま処理する
+    let (_holder, early) = hold_name(&name, &sd).map_err(|e| {
+        format!("{e}（同名のパイプが既にあるなら、別のエージェントが動いている可能性があります）")
     })?;
+    let mut early = early.into_iter();
     let mut failures = 0u32;
     loop {
-        let (pipe, client_pid) = match accept(&name, &sd, false) {
+        let accepted = match early.next() {
+            Some(c) => Ok(c),
+            None => accept(&name, &sd, false),
+        };
+        let (pipe, client_pid) = match accepted {
             Ok(c) => c,
             Err(e) => {
                 failures += 1;

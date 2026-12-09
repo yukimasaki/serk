@@ -18,15 +18,15 @@ use windows::Win32::Security::{
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT,
+    CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 use windows::core::HSTRING;
 
 use super::sys::{SecurityDescriptor, sid_to_string, win_err};
 use crate::svcdata::{
-    AGENT_DIR, Ace, AceKind, Protection, ROOT_DIR, check_protected, check_secret, is_secret_file,
-    protected_dir_sddl,
+    AGENT_DIR, Ace, AceKind, Protection, ROOT_DIR, check_protected, check_protected_dir,
+    check_secret, is_secret_file, protected_dir_sddl,
 };
 
 const READ_CONTROL: u32 = 0x0002_0000;
@@ -105,6 +105,7 @@ fn protection_of(f: &File) -> Result<Protection, String> {
                 owner,
                 dacl,
                 reparse_point: attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0,
+                directory: attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
             })
         })();
         let _ = LocalFree(Some(HLOCAL(sd.0)));
@@ -122,7 +123,7 @@ pub fn verify(path: &Path, service_sid: &str) -> Result<bool, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("{}: 開けない: {e}", path.display())),
     };
-    check_protected(&protection_of(&f)?, service_sid)
+    check_protected_dir(&protection_of(&f)?, service_sid)
         .map(|()| true)
         .map_err(|m| format!("{}: {m}", path.display()))
 }

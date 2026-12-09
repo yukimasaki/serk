@@ -92,7 +92,10 @@ impl<C: Cancel> ConnTable<C> {
             .count()
     }
 
-    /// 期限を過ぎた接続を、`stopping` なら全部の接続を取り消す。取り消した数を返す。
+    /// 期限を過ぎた接続と、前に取り消した接続を取り消す（`stopping` なら全部の接続）。取り消した数を返す。
+    ///
+    /// 前に取り消した接続は、期限が延びていても取り消し直す（スレッドが印を見たあと、期限を延ばす前に
+    /// 取り消すと、I/O が無くて空振りするため）。
     ///
     /// 表のロックを外してから取り消す（取り消しのあいだに登録を止めない）。
     pub fn sweep(&self, now: Instant, stopping: bool) -> usize {
@@ -103,7 +106,7 @@ impl<C: Cancel> ConnTable<C> {
         };
         let mut n = 0;
         for w in live {
-            if stopping || *lock(&w.deadline) <= now {
+            if stopping || w.is_cancelled() || *lock(&w.deadline) <= now {
                 w.cancel_now();
                 n += 1;
             }
@@ -174,6 +177,21 @@ mod tests {
         // 止めるときは全部
         assert_eq!(t.sweep(now, true), 10);
         assert_eq!(counts[3].get(), 1);
+    }
+
+    #[test]
+    fn cancelled_connections_are_cancelled_again_even_if_extended() {
+        let t: ConnTable<Count> = ConnTable::new(4);
+        let now = Instant::now();
+        let w = t.register(now, SEC).unwrap();
+        let c = Count::default();
+        w.set_cancel(c.clone());
+        assert_eq!(t.sweep(now + 2 * SEC, false), 1);
+        // スレッドが印を見る前に、期限を延ばしてしまった
+        w.extend(now + 2 * SEC, 180 * SEC);
+        assert_eq!(t.sweep(now + 3 * SEC, false), 1);
+        assert_eq!(c.get(), 2);
+        assert!(w.is_cancelled());
     }
 
     #[test]

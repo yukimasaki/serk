@@ -156,10 +156,9 @@ unsafe extern "system" fn handler(
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            // ここでは止める印を立てて伝え、待ち受けを起こすだけにする（ゼロ化は利用者の状態のロックを
+            // 待ちうるので、service_main の終わりで 1 回だけ行う）
             STOP.store(true, Ordering::SeqCst);
-            if let Some(t) = TABLE.get() {
-                t.wipe_all();
-            }
             set_status(SERVICE_STOP_PENDING, 0, 10_000);
             // 待ち受けのループが ConnectNamedPipe で止まっているかもしれない。インスタンスを作る直前に
             // 起こしても届かないので、ループが終わるまで繰り返し起こす
@@ -308,9 +307,12 @@ fn serve() -> Result<(), String> {
     // パイプの名前を、サービスが止まるまで自分の接続で押さえる（接続を渡してから次のインスタンスを
     // 作るまでのあいだに名前が空き、同じユーザーのプロセスに取られないため）。同じ名前のパイプが
     // 既にあれば、ここで止まる。押さえられてから、起動したと伝える
-    let _holder = hold_name(SERVICE_PIPE_NAME, &sd).map_err(|e| {
-        format!("{e}（同じ名前のパイプが既にあります。別のプロセスが先に作った可能性があります）")
+    // 押さえるまでに先につながったクライアント（再起動を待っていたブリッジなど）は、そのまま処理する。
+    // 押さえ直しの回数を超えたら起動をやめる（理由は service_main がイベントログに書く）
+    let (_holder, early) = hold_name(SERVICE_PIPE_NAME, &sd).map_err(|e| {
+        format!("{e}（同じ名前のパイプが既にあるなら、別のプロセスが先に作った可能性があります）")
     })?;
+    let mut early = early.into_iter();
     set_status(SERVICE_RUNNING, 0, 0);
     log_event(
         EVENTLOG_INFORMATION_TYPE,
@@ -318,7 +320,11 @@ fn serve() -> Result<(), String> {
     );
     let mut failures = 0u32;
     while !STOP.load(Ordering::SeqCst) {
-        let (pipe, client_pid) = match accept(SERVICE_PIPE_NAME, &sd, false) {
+        let accepted = match early.next() {
+            Some(c) => Ok(c),
+            None => accept(SERVICE_PIPE_NAME, &sd, false),
+        };
+        let (pipe, client_pid) = match accepted {
             Ok(c) => c,
             Err(e) => {
                 failures += 1;
@@ -437,6 +443,10 @@ fn serve_connection(
             table.handle_line(sid, *session, &line, &conn).0
         };
         zero_and_clear(&mut line);
+        // 取り消された接続には、応答も書かない（書き込みで止まって枠を占めないため）
+        if stopped() {
+            return Ok(());
+        }
         let out = resp.to_line_version(SERVICE_PROTOCOL_VERSION);
         drop(resp);
         writer.write_all(&out)?;
