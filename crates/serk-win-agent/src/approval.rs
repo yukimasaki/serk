@@ -1,0 +1,809 @@
+//! サービスモードの承認（ADR 0011 の 3）：承認の要求の正規化、保留の表、署名の検証（OS に依存しない）。
+//!
+//! サービスは利用者のデスクトップに画面を出せず、利用者の Windows Hello の鍵も使えない。そこで、
+//! 承認が要る要求には、正規化した承認の要求（[`ApprovalChallenge`]）を返す。利用者のセッションの
+//! 承認ヘルパーが内容を画面に出し、利用者が選んだ許可の範囲（`choice`）と一緒に、Windows Hello の
+//! 鍵（`serk-approval-v1`）で [`signed_message`] に署名させる。クライアントは同じ要求に署名
+//! （[`ApprovalProof`]）を付けて送り直し、サービスは登録済みの公開鍵で確かめてから実行する。
+//!
+//! - 署名の対象は、サービスが作った正規化した要求のバイト列の SHA-256 と `choice`
+//! - 送り直された要求から作った [`Subject`] が、要求を作ったときのものと一致しなければ実行しない
+//!   （署名の対象に無い値を使わない。エンベロープ・平文・Vault 鍵は SHA-256 で結び付ける）
+//! - ノンスは 1 回だけ使える（確かめに失敗しても消す）。期限は [`APPROVAL_TTL`]
+//! - 要求を作ったあとに `lock` されたら（ロックの世代番号が変わったら）、署名は通らない
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rsa::RsaPublicKey;
+use rsa::pkcs1v15::{Signature, VerifyingKey};
+use rsa::pkcs8::DecodePublicKey;
+use rsa::signature::Verifier;
+use rsa::traits::PublicKeyParts;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::engine::{AccessRequest, ConfirmText, ForgetRequest};
+use crate::protocol::{DeclaredCaller, KeySelector, Operation, RecordKind};
+
+/// 正規化した承認の要求の形の名前。形を変えたら上げる（承認ヘルパーはこれを見て断れる）。
+pub const REQUEST_FORMAT: &str = "serk-approval-request/v1";
+/// 署名の対象の先頭に置く区切り。ほかの用途の署名と取り違えないため。
+pub const SIGNATURE_DOMAIN: &[u8] = b"serk-approval/v1\n";
+/// 承認の要求の期限。
+pub const APPROVAL_TTL: Duration = Duration::from_secs(120);
+/// 利用者ごとに保留できる承認の要求の数。超えたら古いものから捨てる。
+pub const MAX_PENDING: usize = 16;
+/// 受け付ける RSA の鍵の長さの下限（ビット）。Windows Hello の鍵は 2048 ビット。
+pub const MIN_RSA_BITS: usize = 2048;
+/// 今回のみの許可。
+pub const CHOICE_ONCE: &str = "once";
+/// ノンスの長さ（バイト）。16 進で送る。
+pub const NONCE_LEN: usize = 16;
+/// 署名の上限（バイト）。4096 ビットの RSA まで。
+pub const MAX_SIGNATURE_LEN: usize = 512;
+/// `choice` の上限（バイト）。
+pub const MAX_CHOICE_LEN: usize = 32;
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(char::from(DIGITS[usize::from(b >> 4)]));
+        s.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    s
+}
+
+/// 承認の要求に入れる、秘密の値や大きな値の SHA-256（16 進）。
+///
+/// `label` で値の種類を分ける（同じバイト列でも、平文とエンベロープで別の値になる）。
+pub fn payload_digest(label: &str, bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"serk-approval/payload/v1\0");
+    h.update(label.as_bytes());
+    h.update(b"\0");
+    h.update(bytes);
+    hex(&h.finalize())
+}
+
+/// 文字列の一覧の SHA-256（16 進）。区切りを入れて、並べ方の違う一覧と取り違えない。
+fn list_digest(label: &str, items: &[String]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"serk-approval/list/v1\0");
+    h.update(label.as_bytes());
+    h.update(b"\0");
+    for i in items {
+        h.update((i.len() as u64).to_be_bytes());
+        h.update(i.as_bytes());
+    }
+    hex(&h.finalize())
+}
+
+/// 何の承認か。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    /// 解錠。
+    Unlock,
+    /// Vault の操作（`authorize`・`store_key`・`decrypt`・`encrypt`）。
+    Access,
+    /// 預けた鍵の削除（`forget_keys`）。
+    Forget,
+}
+
+/// 消す鍵の指定（`forget_keys`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectorSubject {
+    /// `key_ids` の一覧の SHA-256。
+    KeyIds(String),
+    /// `key_prefix`。
+    KeyPrefix(String),
+}
+
+/// 承認の対象：サービスが実行する内容のうち、要求から来る値のすべて。
+///
+/// 署名つきで送り直された要求から作り直し、承認の要求を作ったときのものと一致したときだけ実行する。
+/// フィールドの順は正規化した要求の順になるので、並べ替えない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Subject {
+    pub kind: ApprovalKind,
+    pub operation: Option<Operation>,
+    pub vault_id: Option<String>,
+    pub item_id: Option<String>,
+    pub key_id: Option<String>,
+    pub record_kind: Option<RecordKind>,
+    pub revision: Option<u64>,
+    pub persist: Option<bool>,
+    /// エンベロープ・平文・Vault 鍵の SHA-256（[`payload_digest`]）。
+    pub payload_sha256: Option<String>,
+    pub key_selector: Option<SelectorSubject>,
+    /// 削除の対象として確かめた鍵の数と、その `key_id` の一覧の SHA-256。
+    pub targets: Option<usize>,
+    pub targets_sha256: Option<String>,
+    pub declared_caller: Option<DeclaredCaller>,
+    pub intent: Option<String>,
+    pub grant_secs: Option<u64>,
+}
+
+impl Subject {
+    fn empty(kind: ApprovalKind) -> Self {
+        Self {
+            kind,
+            operation: None,
+            vault_id: None,
+            item_id: None,
+            key_id: None,
+            record_kind: None,
+            revision: None,
+            persist: None,
+            payload_sha256: None,
+            key_selector: None,
+            targets: None,
+            targets_sha256: None,
+            declared_caller: None,
+            intent: None,
+            grant_secs: None,
+        }
+    }
+
+    /// 解錠。
+    pub fn unlock() -> Self {
+        Self::empty(ApprovalKind::Unlock)
+    }
+
+    /// Vault の操作。`revision`・`persist`・`payload_sha256` は、そのコマンドにあるときだけ渡す。
+    pub fn access(
+        req: &AccessRequest,
+        revision: Option<u64>,
+        persist: Option<bool>,
+        payload_sha256: Option<String>,
+    ) -> Self {
+        Self {
+            operation: Some(req.operation),
+            vault_id: Some(req.vault_id.clone()),
+            item_id: req.item_id.clone(),
+            key_id: req.key_id.clone(),
+            record_kind: req.record_kind,
+            revision,
+            persist,
+            payload_sha256,
+            declared_caller: req.declared_caller.clone(),
+            intent: req.intent.clone(),
+            grant_secs: req.grant_secs,
+            ..Self::empty(ApprovalKind::Access)
+        }
+    }
+
+    /// 鍵の削除。`targets` と `vaults` は、承認画面に出す時点で対象だった鍵の ID と、それぞれの Vault
+    /// （同じ ID の鍵を、承認のあとに別の Vault の鍵として預け直されても、前の承認で消させないため）。
+    pub fn forget(req: &ForgetRequest, targets: &[String], vaults: &[String]) -> Self {
+        let key_selector = match &req.selector {
+            KeySelector::Ids(ids) => SelectorSubject::KeyIds(list_digest("key_ids", ids)),
+            KeySelector::Prefix(p) => SelectorSubject::KeyPrefix(p.clone()),
+        };
+        Self {
+            operation: Some(Operation::Write),
+            key_selector: Some(key_selector),
+            targets: Some(targets.len()),
+            targets_sha256: Some(list_digest(
+                "targets",
+                &targets
+                    .iter()
+                    .zip(vaults)
+                    .map(|(k, v)| format!("{k}\0{v}"))
+                    .collect::<Vec<_>>(),
+            )),
+            declared_caller: req.declared_caller.clone(),
+            intent: req.intent.clone(),
+            ..Self::empty(ApprovalKind::Forget)
+        }
+    }
+}
+
+/// 提示する許可の範囲。`timed` は、時間付きの許可を提示するときの長さ。
+pub fn choices_for(timed: Option<Duration>) -> Vec<String> {
+    let mut v = vec![CHOICE_ONCE.to_string()];
+    if let Some(d) = timed.filter(|d| !d.is_zero()) {
+        v.push(format!("grant:{}", d.as_secs()));
+    }
+    v
+}
+
+/// 署名の対象（`RequestSignAsync` に渡すバイト列）。
+///
+/// `SIGNATURE_DOMAIN || SHA-256(正規化した要求) || "\n" || choice`。Windows Hello は、これを
+/// SHA-256 で要約して RSASSA-PKCS1-v1_5 で署名する。
+pub fn signed_message(canonical: &[u8], choice: &str) -> Vec<u8> {
+    let mut m = Vec::with_capacity(SIGNATURE_DOMAIN.len() + 32 + 1 + choice.len());
+    m.extend_from_slice(SIGNATURE_DOMAIN);
+    m.extend_from_slice(&Sha256::digest(canonical));
+    m.push(b'\n');
+    m.extend_from_slice(choice.as_bytes());
+    m
+}
+
+/// 登録した承認の鍵（公開鍵）。
+#[derive(Clone)]
+pub struct ApprovalKey {
+    verifying: VerifyingKey<Sha256>,
+}
+
+impl std::fmt::Debug for ApprovalKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApprovalKey(..)")
+    }
+}
+
+impl ApprovalKey {
+    /// SubjectPublicKeyInfo（DER）の RSA 公開鍵を読む。[`MIN_RSA_BITS`] より短い鍵は断る。
+    ///
+    /// Windows Hello の `RetrievePublicKey` の既定の形（`X509SubjectPublicKeyInfo`）と同じ。
+    pub fn from_spki_der(der: &[u8]) -> Result<Self, String> {
+        let key = RsaPublicKey::from_public_key_der(der)
+            .map_err(|_| "公開鍵を RSA の SubjectPublicKeyInfo として読めません".to_string())?;
+        let bits = key.n().bits();
+        if bits < MIN_RSA_BITS {
+            return Err(format!(
+                "公開鍵が {bits} ビットで短すぎます（{MIN_RSA_BITS} ビット以上）"
+            ));
+        }
+        Ok(Self {
+            verifying: VerifyingKey::new(key),
+        })
+    }
+
+    /// RSASSA-PKCS1-v1_5・SHA-256 の署名を確かめる。
+    pub fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
+        Signature::try_from(signature)
+            .map(|s| self.verifying.verify(message, &s).is_ok())
+            .unwrap_or(false)
+    }
+}
+
+/// 送り直された要求に付いた署名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalProof {
+    pub nonce: String,
+    pub choice: String,
+    pub signature: Vec<u8>,
+}
+
+/// クライアントに返す承認の要求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalChallenge {
+    /// 正規化した要求（JSON の文字列）。承認ヘルパーはこのバイト列の SHA-256 に署名させる。
+    pub request: String,
+    pub nonce: String,
+    pub choices: Vec<String>,
+    pub expires_in_secs: u64,
+}
+
+/// 確認のウィンドウに出す文面（正規化した要求の一部）。
+#[derive(Serialize)]
+struct PromptSer<'a> {
+    heading: &'a str,
+    body: &'a str,
+    approve_label: &'a str,
+    timed_label: Option<&'a str>,
+}
+
+/// 正規化した要求。フィールドの順と型を固定し、空白なしの JSON にする（浮動小数を使わない）。
+#[derive(Serialize)]
+struct Canonical<'a> {
+    format: &'static str,
+    user_sid: &'a str,
+    service_instance: &'a str,
+    nonce: &'a str,
+    issued_at: u64,
+    expires_at: u64,
+    lock_epoch: u64,
+    generation: Option<u64>,
+    subject: &'a Subject,
+    choices: &'a [String],
+    prompt: PromptSer<'a>,
+}
+
+/// 保留中の承認の要求。
+#[derive(Debug, Clone)]
+pub struct PendingApproval {
+    nonce: String,
+    canonical: Vec<u8>,
+    subject: Subject,
+    choices: Vec<String>,
+    lock_epoch: u64,
+    generation: Option<u64>,
+    expires: Instant,
+}
+
+impl PendingApproval {
+    pub fn lock_epoch(&self) -> u64 {
+        self.lock_epoch
+    }
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+}
+
+/// 承認の要求を作るときの値。
+pub struct Issue<'a> {
+    pub user_sid: &'a str,
+    pub service_instance: &'a str,
+    pub subject: Subject,
+    pub prompt: &'a ConfirmText,
+    pub choices: Vec<String>,
+    pub lock_epoch: u64,
+    pub generation: Option<u64>,
+}
+
+/// 署名を確かめられなかった理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalError {
+    /// ノンスに当たる要求が無い（使用済み・別の利用者・捨てられた）。
+    UnknownNonce,
+    /// 期限を過ぎた。
+    Expired,
+    /// 要求を作ったあとにロックされた。
+    Locked,
+    /// 要求を作ったあとに解錠し直された。
+    SessionChanged,
+    /// 送り直された要求の中身が、承認の要求と違う。
+    Mismatch,
+    /// `choice` が提示した選択肢に無い。
+    BadChoice,
+    /// 署名が合わない。
+    BadSignature,
+}
+
+impl ApprovalError {
+    pub fn message(self) -> &'static str {
+        match self {
+            ApprovalError::UnknownNonce => {
+                "承認の要求が見つかりません（使用済みか、期限切れで捨てられました）。やり直してください"
+            }
+            ApprovalError::Expired => "承認の要求の期限が切れました。やり直してください",
+            ApprovalError::Locked => {
+                "承認のあいだにロックされたので、取りやめました。解錠してからやり直してください"
+            }
+            ApprovalError::SessionChanged => {
+                "承認のあいだにロック・再解錠されたので、取りやめました。やり直してください"
+            }
+            ApprovalError::Mismatch => "承認した要求と、送り直された要求の中身が違います",
+            ApprovalError::BadChoice => "選ばれた許可の範囲が、提示した選択肢にありません",
+            ApprovalError::BadSignature => "承認の署名を確かめられません",
+        }
+    }
+}
+
+/// 利用者ごとの保留の表。
+#[derive(Debug, Default)]
+pub struct PendingTable {
+    entries: VecDeque<PendingApproval>,
+}
+
+fn new_nonce() -> Result<String, String> {
+    let mut n = [0u8; NONCE_LEN];
+    getrandom::getrandom(&mut n).map_err(|_| "乱数を取れません".to_string())?;
+    Ok(hex(&n))
+}
+
+/// サービスの起動ごとの乱数（正規化した要求に入れ、前の起動の要求と取り違えないため）。
+pub fn new_instance_id() -> Result<String, String> {
+    new_nonce()
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl PendingTable {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// すべて捨てる（ロックしたとき）。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// `kind` の承認の要求を捨てる（解錠したときに、残りの解錠の要求を捨てる）。
+    pub fn discard_kind(&mut self, kind: ApprovalKind) {
+        self.entries.retain(|p| p.subject.kind != kind);
+    }
+
+    /// 期限を過ぎたものを捨てる。
+    pub fn purge(&mut self, now: Instant) {
+        self.entries.retain(|p| now < p.expires);
+    }
+
+    /// 承認の要求を作って保留する。
+    pub fn issue(&mut self, now: Instant, issue: Issue<'_>) -> Result<ApprovalChallenge, String> {
+        self.purge(now);
+        let nonce = new_nonce()?;
+        let issued_at = unix_secs();
+        let canonical = serde_json::to_vec(&Canonical {
+            format: REQUEST_FORMAT,
+            user_sid: issue.user_sid,
+            service_instance: issue.service_instance,
+            nonce: &nonce,
+            issued_at,
+            expires_at: issued_at + APPROVAL_TTL.as_secs(),
+            lock_epoch: issue.lock_epoch,
+            generation: issue.generation,
+            subject: &issue.subject,
+            choices: &issue.choices,
+            prompt: PromptSer {
+                heading: &issue.prompt.heading,
+                body: &issue.prompt.body,
+                approve_label: &issue.prompt.approve_label,
+                timed_label: issue.prompt.timed_label.as_deref(),
+            },
+        })
+        .map_err(|e| format!("承認の要求を作れません: {e}"))?;
+        let request = String::from_utf8(canonical.clone())
+            .map_err(|_| "承認の要求が UTF-8 ではありません".to_string())?;
+        while self.entries.len() >= MAX_PENDING {
+            self.entries.pop_front();
+        }
+        let challenge = ApprovalChallenge {
+            request,
+            nonce: nonce.clone(),
+            choices: issue.choices.clone(),
+            expires_in_secs: APPROVAL_TTL.as_secs(),
+        };
+        self.entries.push_back(PendingApproval {
+            nonce,
+            canonical,
+            subject: issue.subject,
+            choices: issue.choices,
+            lock_epoch: issue.lock_epoch,
+            generation: issue.generation,
+            expires: now + APPROVAL_TTL,
+        });
+        Ok(challenge)
+    }
+
+    /// ノンスに当たる要求を取り出す（表から消す。確かめに失敗しても戻さない）。
+    pub fn take(&mut self, nonce: &str, now: Instant) -> Result<PendingApproval, ApprovalError> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|p| p.nonce == nonce)
+            .ok_or(ApprovalError::UnknownNonce)?;
+        let p = self
+            .entries
+            .remove(pos)
+            .ok_or(ApprovalError::UnknownNonce)?;
+        if now >= p.expires {
+            return Err(ApprovalError::Expired);
+        }
+        Ok(p)
+    }
+}
+
+/// 取り出した承認の要求と署名を確かめる。通ったら、時間付きの許可が選ばれたかを返す。
+///
+/// `lock_epoch` と `generation` は、いまのロックの世代番号と解錠の世代（解錠の要求では `None`）。
+/// `subject` は、送り直された要求から作ったもの。
+pub fn verify(
+    pending: &PendingApproval,
+    key: &ApprovalKey,
+    proof: &ApprovalProof,
+    subject: &Subject,
+    lock_epoch: u64,
+    generation: Option<u64>,
+) -> Result<bool, ApprovalError> {
+    if pending.lock_epoch != lock_epoch {
+        return Err(ApprovalError::Locked);
+    }
+    if pending.generation != generation {
+        return Err(ApprovalError::SessionChanged);
+    }
+    if &pending.subject != subject {
+        return Err(ApprovalError::Mismatch);
+    }
+    if !pending.choices.iter().any(|c| c == &proof.choice) {
+        return Err(ApprovalError::BadChoice);
+    }
+    if !key.verify(
+        &signed_message(&pending.canonical, &proof.choice),
+        &proof.signature,
+    ) {
+        return Err(ApprovalError::BadSignature);
+    }
+    Ok(proof.choice != CHOICE_ONCE)
+}
+
+/// テスト用：ソフトウェアの RSA 鍵で、承認ヘルパーの代わりに署名する。
+#[cfg(test)]
+pub mod testing {
+    use std::sync::OnceLock;
+
+    use rsa::RsaPrivateKey;
+    use rsa::pkcs1v15::SigningKey;
+    use rsa::pkcs8::EncodePublicKey;
+    use rsa::signature::{SignatureEncoding, Signer};
+    use sha2::Sha256;
+
+    use super::{ApprovalChallenge, ApprovalKey, ApprovalProof, signed_message};
+
+    /// テストの中で作る鍵。秘密鍵はリポジトリに置かない。
+    pub struct TestKey {
+        private: RsaPrivateKey,
+    }
+
+    fn generate(bits: usize) -> TestKey {
+        let mut rng = rand_core::OsRng;
+        TestKey {
+            private: RsaPrivateKey::new(&mut rng, bits).unwrap(),
+        }
+    }
+
+    /// 2048 ビットの鍵（テストのあいだ使い回す）。
+    pub fn key() -> &'static TestKey {
+        static K: OnceLock<TestKey> = OnceLock::new();
+        K.get_or_init(|| generate(2048))
+    }
+
+    /// 登録していない、別の 2048 ビットの鍵。
+    pub fn other_key() -> &'static TestKey {
+        static K: OnceLock<TestKey> = OnceLock::new();
+        K.get_or_init(|| generate(2048))
+    }
+
+    /// 短すぎる鍵。
+    pub fn weak_key() -> &'static TestKey {
+        static K: OnceLock<TestKey> = OnceLock::new();
+        K.get_or_init(|| generate(1024))
+    }
+
+    impl TestKey {
+        pub fn spki_der(&self) -> Vec<u8> {
+            self.private
+                .to_public_key()
+                .to_public_key_der()
+                .unwrap()
+                .as_bytes()
+                .to_vec()
+        }
+
+        pub fn public(&self) -> ApprovalKey {
+            ApprovalKey::from_spki_der(&self.spki_der()).unwrap()
+        }
+
+        pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+            SigningKey::<Sha256>::new(self.private.clone())
+                .sign(message)
+                .to_vec()
+        }
+
+        /// 承認の要求に、`choice` を選んで署名する。
+        pub fn approve(&self, c: &ApprovalChallenge, choice: &str) -> ApprovalProof {
+            ApprovalProof {
+                nonce: c.nonce.clone(),
+                choice: choice.to_string(),
+                signature: self.sign(&signed_message(c.request.as_bytes(), choice)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{key, other_key, weak_key};
+    use super::*;
+
+    fn prompt() -> ConfirmText {
+        ConfirmText::unlock()
+    }
+
+    fn issue(table: &mut PendingTable, now: Instant, subject: Subject) -> ApprovalChallenge {
+        let p = prompt();
+        table
+            .issue(
+                now,
+                Issue {
+                    user_sid: "S-1-5-21-1-2-3-1001",
+                    service_instance: "00",
+                    subject,
+                    prompt: &p,
+                    choices: choices_for(Some(Duration::from_secs(300))),
+                    lock_epoch: 3,
+                    generation: Some(7),
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn canonical_request_is_fixed_json_with_every_field() {
+        let mut t = PendingTable::default();
+        let c = issue(&mut t, Instant::now(), Subject::unlock());
+        let v: serde_json::Value = serde_json::from_str(&c.request).unwrap();
+        assert_eq!(v["format"], REQUEST_FORMAT);
+        assert_eq!(v["user_sid"], "S-1-5-21-1-2-3-1001");
+        assert_eq!(v["nonce"], c.nonce.as_str());
+        assert_eq!(v["lock_epoch"], 3);
+        assert_eq!(v["generation"], 7);
+        assert_eq!(v["subject"]["kind"], "unlock");
+        assert_eq!(v["choices"], serde_json::json!(["once", "grant:300"]));
+        assert_eq!(v["prompt"]["approve_label"], "解錠");
+        assert_eq!(c.nonce.len(), NONCE_LEN * 2);
+        // 空白を入れない。キーの順は固定（format が先頭）
+        assert!(
+            c.request
+                .starts_with(r#"{"format":"serk-approval-request/v1","user_sid":"#)
+        );
+        assert!(!c.request.contains(": "));
+    }
+
+    #[test]
+    fn valid_signature_passes_and_reports_the_choice() {
+        let mut t = PendingTable::default();
+        let now = Instant::now();
+        let c = issue(&mut t, now, Subject::unlock());
+        let proof = key().approve(&c, "grant:300");
+        let p = t.take(&c.nonce, now).unwrap();
+        assert_eq!(
+            verify(&p, &key().public(), &proof, &Subject::unlock(), 3, Some(7)),
+            Ok(true)
+        );
+        let c = issue(&mut t, now, Subject::unlock());
+        let proof = key().approve(&c, CHOICE_ONCE);
+        let p = t.take(&c.nonce, now).unwrap();
+        assert_eq!(
+            verify(&p, &key().public(), &proof, &Subject::unlock(), 3, Some(7)),
+            Ok(false)
+        );
+    }
+
+    /// 送り直す署名・対象・ロックの世代番号・解錠の世代を書き換える。
+    type Edit = dyn Fn(&mut ApprovalProof, &mut Subject, &mut u64, &mut Option<u64>);
+
+    #[test]
+    fn every_mismatch_is_refused() {
+        let now = Instant::now();
+        let k = key().public();
+        let check = |edit: &Edit, want: ApprovalError| {
+            let mut t = PendingTable::default();
+            let c = issue(&mut t, now, Subject::unlock());
+            let mut proof = key().approve(&c, CHOICE_ONCE);
+            let (mut subject, mut epoch, mut generation) = (Subject::unlock(), 3, Some(7));
+            edit(&mut proof, &mut subject, &mut epoch, &mut generation);
+            let p = t.take(&c.nonce, now).unwrap();
+            assert_eq!(
+                verify(&p, &k, &proof, &subject, epoch, generation),
+                Err(want)
+            );
+        };
+        check(&|_, _, e, _| *e = 4, ApprovalError::Locked);
+        check(&|_, _, _, g| *g = Some(8), ApprovalError::SessionChanged);
+        check(
+            &|_, s, _, _| s.kind = ApprovalKind::Forget,
+            ApprovalError::Mismatch,
+        );
+        // 秒数を書き換えた choice（提示していない値）
+        check(
+            &|p, _, _, _| p.choice = "grant:3600".into(),
+            ApprovalError::BadChoice,
+        );
+        // 選択肢にはあるが、署名した choice と違う
+        check(
+            &|p, _, _, _| p.choice = "grant:300".into(),
+            ApprovalError::BadSignature,
+        );
+        check(
+            &|p, _, _, _| p.signature[10] ^= 1,
+            ApprovalError::BadSignature,
+        );
+        check(
+            &|p, _, _, _| p.signature.truncate(10),
+            ApprovalError::BadSignature,
+        );
+    }
+
+    #[test]
+    fn signature_of_another_key_or_request_is_refused() {
+        let now = Instant::now();
+        let mut t = PendingTable::default();
+        let c = issue(&mut t, now, Subject::unlock());
+        let proof = other_key().approve(&c, CHOICE_ONCE);
+        let p = t.take(&c.nonce, now).unwrap();
+        assert_eq!(
+            verify(&p, &key().public(), &proof, &Subject::unlock(), 3, Some(7)),
+            Err(ApprovalError::BadSignature)
+        );
+        // 別の要求に付けた署名を、この要求のノンスで使う
+        let a = issue(&mut t, now, Subject::unlock());
+        let b = issue(&mut t, now, Subject::unlock());
+        let mut proof = key().approve(&a, CHOICE_ONCE);
+        proof.nonce = b.nonce.clone();
+        let p = t.take(&b.nonce, now).unwrap();
+        assert_eq!(
+            verify(&p, &key().public(), &proof, &Subject::unlock(), 3, Some(7)),
+            Err(ApprovalError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn nonce_is_single_use_and_expires() {
+        let now = Instant::now();
+        let mut t = PendingTable::default();
+        let c = issue(&mut t, now, Subject::unlock());
+        assert!(t.take(&c.nonce, now).is_ok());
+        assert_eq!(
+            t.take(&c.nonce, now).unwrap_err(),
+            ApprovalError::UnknownNonce
+        );
+        let c = issue(&mut t, now, Subject::unlock());
+        assert_eq!(
+            t.take(&c.nonce, now + APPROVAL_TTL).unwrap_err(),
+            ApprovalError::Expired
+        );
+        // 期限切れも消える
+        assert_eq!(
+            t.take(&c.nonce, now).unwrap_err(),
+            ApprovalError::UnknownNonce
+        );
+    }
+
+    #[test]
+    fn table_is_bounded_and_drops_the_oldest() {
+        let now = Instant::now();
+        let mut t = PendingTable::default();
+        let first = issue(&mut t, now, Subject::unlock());
+        for _ in 0..MAX_PENDING {
+            issue(&mut t, now, Subject::unlock());
+        }
+        assert_eq!(t.len(), MAX_PENDING);
+        assert_eq!(
+            t.take(&first.nonce, now).unwrap_err(),
+            ApprovalError::UnknownNonce
+        );
+        t.clear();
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn short_or_malformed_keys_are_refused() {
+        assert!(ApprovalKey::from_spki_der(&weak_key().spki_der()).is_err());
+        assert!(ApprovalKey::from_spki_der(b"not a key").is_err());
+        assert!(ApprovalKey::from_spki_der(&key().spki_der()).is_ok());
+    }
+
+    #[test]
+    fn signed_message_binds_domain_digest_and_choice() {
+        let m = signed_message(b"{}", "once");
+        assert!(m.starts_with(SIGNATURE_DOMAIN));
+        assert!(m.ends_with(b"\nonce"));
+        assert_eq!(m.len(), SIGNATURE_DOMAIN.len() + 32 + 1 + 4);
+        assert_ne!(
+            signed_message(b"{}", "once"),
+            signed_message(b"{ }", "once")
+        );
+    }
+
+    #[test]
+    fn subjects_bind_payload_and_targets() {
+        assert_ne!(
+            payload_digest("envelope", b"a"),
+            payload_digest("plaintext", b"a")
+        );
+        assert_eq!(payload_digest("x", b"a").len(), 64);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_ne!(
+            list_digest("t", &ids(&["ab", "c"])),
+            list_digest("t", &ids(&["a", "bc"]))
+        );
+        assert_eq!(choices_for(None), vec!["once".to_string()]);
+        assert_eq!(choices_for(Some(Duration::ZERO)), vec!["once".to_string()]);
+    }
+}
