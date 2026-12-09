@@ -26,9 +26,11 @@ export class FakeServer {
   revisions = new Map<string, ServerRevision[]>();
   tombstones: Deleted[] = [];
   /** 保留中の Vault Key のローテーション（Vault の ID ごと）。 */
+  private rotationCounter = 0;
   rotations = new Map<
     string,
     {
+      rotation_id: string;
       key_epoch: number;
       wrapped_key: string;
       encrypted_metadata: string;
@@ -278,6 +280,7 @@ export class FakeServer {
       const status = () => {
         const r = this.rotations.get(vaultId)!;
         return {
+          rotation_id: r.rotation_id,
           key_epoch: r.key_epoch,
           wrapped_key: r.wrapped_key,
           encrypted_metadata: r.encrypted_metadata,
@@ -298,6 +301,7 @@ export class FakeServer {
         }
         if (b.key_epoch !== vault.key_epoch + 1) return json(409, { error: "vault_key_changed" });
         this.rotations.set(vaultId, {
+          rotation_id: `rot_${++this.rotationCounter}`,
           key_epoch: Number(b.key_epoch),
           wrapped_key: String(b.wrapped_key),
           encrypted_metadata: String(b.encrypted_metadata),
@@ -309,11 +313,15 @@ export class FakeServer {
       }
       const r = this.rotations.get(vaultId);
       if (!r) return json(409, { error: "no_rotation" });
+      if (b.rotation_id !== r.rotation_id) return json(409, { error: "rotation_changed" });
       if (rm[2] === "/items" && method === "PUT") {
         const stale: string[] = [];
         for (const p of b.pieces as { id: string; version: number; revision_number?: number; encrypted_payload: string }[]) {
           const item = this.items.get(`${vaultId}/${p.id}`);
-          if (!item || item.version !== p.version) {
+          const revisionMissing =
+            p.revision_number !== undefined &&
+            !(this.revisions.get(`${vaultId}/${p.id}`) ?? []).some((r) => r.revision_number === p.revision_number);
+          if (!item || item.version !== p.version || revisionMissing) {
             if (!stale.includes(p.id)) stale.push(p.id);
             continue;
           }

@@ -8,6 +8,9 @@ ALTER TABLE vaults ADD COLUMN key_epoch INTEGER NOT NULL DEFAULT 1;
 -- 保留中のローテーション（Vault ごとに 1 つ）。切り替えるまで、今の鍵と暗号文が正のまま残る。
 CREATE TABLE vault_rotations (
     vault_pk           INTEGER PRIMARY KEY REFERENCES vaults (pk) ON DELETE CASCADE,
+    -- このローテーションを指す ID（始めるたびにサーバが乱数で作る）。暗号文の一時保存と
+    -- 切り替えのリクエストで照合し、別の端末が始め直したローテーションの鍵と取り違えさせない
+    rotation_id        TEXT NOT NULL,
     -- 切り替えたあとの鍵の世代（今の `key_epoch` + 1）
     key_epoch          INTEGER NOT NULL,
     -- 新しい Vault Key を Master Key でラップしたもの（AAD に `key_epoch`）

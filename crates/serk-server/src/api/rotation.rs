@@ -4,10 +4,14 @@
 //!
 //! 1. `POST /vaults/{id}/rotation`（`If-Match` は Vault の `version`）：新しい Vault Key を
 //!    ラップしたもの（`key_epoch` は今の値 + 1）と、新しい鍵で暗号化し直したメタデータを、
-//!    保留中のローテーションとして残す。保留中のものがあれば置き換える（送り済みの暗号文も消す）
+//!    保留中のローテーションとして残す。保留中のものがあれば置き換える（送り済みの暗号文も消す）。
+//!    サーバはローテーションごとに ID（`rotation_id`）を乱数で作って返す。このあとの一時保存と
+//!    切り替えは、この ID が今の保留中のものと合わなければ 409（`rotation_changed`）で断る。
+//!    2 つの端末が同時に始めたとき、先に始めた端末の暗号文を、あとから始めた端末の鍵で
+//!    切り替えてしまわないため
 //! 2. `PUT /vaults/{id}/rotation/items`：新しい鍵で暗号化し直した現行のアイテムと履歴を、
 //!    1 つずつの「かけら」で送る。かけらには、暗号化し直したときのアイテムの `version` を付ける。
-//!    今の `version` と合わないかけらは残さず、応答の `stale` で返す
+//!    今の `version` と合わないかけらと、無い版の履歴のかけらは残さず、応答の `stale` で返す
 //! 3. `POST /vaults/{id}/rotation/commit`（`If-Match` は Vault の `version`）：Vault のすべての
 //!    アイテム（ゴミ箱のものを含む）と履歴について、今の `version` で暗号化し直した暗号文が
 //!    そろっていれば、1 つのトランザクションで置き換え、`key_epoch` を進める。そろっていなければ
@@ -28,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
-use crate::api::auth::AuthUser;
+use crate::api::auth::{AuthUser, new_token};
 use crate::api::items::MAX_ITEM_ENVELOPE_LEN;
 use crate::api::vaults::{byte_len, fetch_vault, vault_pk};
 use crate::api::{ApiJson, if_match, validate_envelope, with_etag};
@@ -37,6 +41,7 @@ use crate::error::{ApiError, ApiResult};
 
 #[derive(sqlx::FromRow)]
 struct Pending {
+    rotation_id: String,
     key_epoch: i64,
     wrapped_key: String,
     encrypted_metadata: String,
@@ -46,6 +51,8 @@ struct Pending {
 /// 保留中のローテーション（`GET` と `POST` の応答）。
 #[derive(Debug, Serialize)]
 pub struct RotationStatus {
+    /// このローテーションの ID。一時保存と切り替えのリクエストに入れる。
+    pub rotation_id: String,
     /// 切り替えたあとの鍵の世代。
     pub key_epoch: i64,
     pub wrapped_key: String,
@@ -58,7 +65,7 @@ pub struct RotationStatus {
 
 async fn pending(tx: &mut Transaction<'_, Sqlite>, vault_pk: i64) -> ApiResult<Option<Pending>> {
     Ok(sqlx::query_as(
-        "SELECT key_epoch, wrapped_key, encrypted_metadata, base_version
+        "SELECT rotation_id, key_epoch, wrapped_key, encrypted_metadata, base_version
          FROM vault_rotations WHERE vault_pk = ?",
     )
     .bind(vault_pk)
@@ -93,6 +100,7 @@ async fn status(
     p: Pending,
 ) -> ApiResult<RotationStatus> {
     Ok(RotationStatus {
+        rotation_id: p.rotation_id,
         key_epoch: p.key_epoch,
         wrapped_key: p.wrapped_key,
         encrypted_metadata: p.encrypted_metadata,
@@ -138,12 +146,15 @@ pub async fn begin(
         .bind(vpk)
         .execute(&mut *tx)
         .await?;
+    let rotation_id = new_token("rot_")?;
     sqlx::query(
         "INSERT INTO vault_rotations
-             (vault_pk, key_epoch, wrapped_key, encrypted_metadata, base_version, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
+             (vault_pk, rotation_id, key_epoch, wrapped_key, encrypted_metadata, base_version,
+              created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(vpk)
+    .bind(rotation_id.as_str())
     .bind(req.key_epoch)
     .bind(&req.wrapped_key)
     .bind(&req.encrypted_metadata)
@@ -202,7 +213,19 @@ pub struct Piece {
 
 #[derive(Deserialize)]
 pub struct StagePieces {
+    /// 始めたときに受け取ったローテーションの ID。
+    pub rotation_id: String,
     pub pieces: Vec<Piece>,
+}
+
+/// リクエストのローテーションの ID が、今の保留中のものかを確かめる。
+fn check_rotation_id(p: Option<&Pending>, requested: &str) -> ApiResult<()> {
+    match p {
+        None => Err(ApiError::Conflict("no_rotation")),
+        Some(p) if p.rotation_id == requested => Ok(()),
+        // 別の端末が始め直した。このローテーションの鍵で暗号化したものは使えない。
+        Some(_) => Err(ApiError::Conflict("rotation_changed")),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -227,9 +250,7 @@ pub async fn stage(
     }
     let mut tx = db::begin_write(&state.pool).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
-    if pending(&mut tx, vpk).await?.is_none() {
-        return Err(ApiError::Conflict("no_rotation"));
-    }
+    check_rotation_id(pending(&mut tx, vpk).await?.as_ref(), &req.rotation_id)?;
     let mut stale: Vec<String> = Vec::new();
     for p in &req.pieces {
         let current: Option<(i64, i64)> =
@@ -259,6 +280,20 @@ pub async fn stage(
                 .await?;
             }
             Some(n) => {
+                // 無い版の履歴は残さない（一時保存の量を、実際の履歴の件数までにする）。
+                let exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM item_revisions WHERE item_pk = ? AND revision_number = ?",
+                )
+                .bind(item_pk)
+                .bind(n)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if exists.is_none() {
+                    if !stale.contains(&p.id) {
+                        stale.push(p.id.clone());
+                    }
+                    continue;
+                }
                 sqlx::query(
                     "INSERT OR REPLACE INTO vault_rotation_revisions
                          (vault_pk, item_pk, revision_number, item_version, encrypted_payload)
@@ -278,12 +313,19 @@ pub async fn stage(
     Ok(Json(StageResult { stale }))
 }
 
+#[derive(Deserialize)]
+pub struct CommitRotation {
+    /// 始めたときに受け取ったローテーションの ID。
+    pub rotation_id: String,
+}
+
 /// そろっていれば、新しい鍵に切り替える。
 pub async fn commit(
     State(state): State<AppState>,
     user: AuthUser,
     Path(vault_id): Path<String>,
     headers: HeaderMap,
+    ApiJson(req): ApiJson<CommitRotation>,
 ) -> ApiResult<Response> {
     let expected = if_match(&headers)?;
     let mut tx = db::begin_write(&state.pool).await?;
@@ -294,9 +336,9 @@ pub async fn commit(
         });
     }
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
-    let p = pending(&mut tx, vpk)
-        .await?
-        .ok_or(ApiError::Conflict("no_rotation"))?;
+    let p = pending(&mut tx, vpk).await?;
+    check_rotation_id(p.as_ref(), &req.rotation_id)?;
+    let p = p.ok_or(ApiError::Conflict("no_rotation"))?;
     // 始めたあとにメタデータか鍵が変わった。始め直してもらう。
     if p.base_version != vault.version || p.key_epoch != vault.key_epoch + 1 {
         return Err(ApiError::Conflict("rotation_stale"));

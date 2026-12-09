@@ -2881,6 +2881,22 @@ async fn begin_rotation(
     (new_vk, res)
 }
 
+/// 保留中のローテーションの ID。
+async fn rotation_id(app: &TestApp, token: &str, vault_id: &str) -> Value {
+    app.call(
+        Method::GET,
+        &format!("/api/v1/vaults/{vault_id}/rotation"),
+        Some(token),
+        None,
+        None,
+    )
+    .await
+    .body["rotation_id"]
+        .as_str()
+        // 保留中のものが無いときは、どれにも当たらない ID を送る。
+        .map_or_else(|| json!("rot_none"), |id| json!(id))
+}
+
 /// アイテムの現行と履歴を、古い鍵で復号して新しい鍵で暗号化し直し、かけらとして送る。
 async fn stage_item(
     app: &TestApp,
@@ -2927,24 +2943,30 @@ async fn stage_item(
                 .to_string(),
         }));
     }
+    let rid = rotation_id(app, token, vault_id).await;
     app.call(
         Method::PUT,
         &format!("/api/v1/vaults/{vault_id}/rotation/items"),
         Some(token),
         None,
-        Some(json!({ "pieces": pieces })),
+        Some(json!({ "rotation_id": rid, "pieces": pieces })),
     )
     .await
 }
 
 async fn commit_rotation(app: &TestApp, token: &str, vault_id: &str) -> Res {
+    let rid = rotation_id(app, token, vault_id).await;
+    commit_rotation_as(app, token, vault_id, &rid).await
+}
+
+async fn commit_rotation_as(app: &TestApp, token: &str, vault_id: &str, rid: &Value) -> Res {
     let version = vault_info(app, token, vault_id).await["version"].as_i64();
     app.call(
         Method::POST,
         &format!("/api/v1/vaults/{vault_id}/rotation/commit"),
         Some(token),
         version,
-        None,
+        Some(json!({ "rotation_id": rid })),
     )
     .await
 }
@@ -3113,13 +3135,14 @@ async fn rotation_needs_the_current_version_of_every_item() {
     // 送ったあとにアイテムが変わった（ほかの端末が古い鍵で更新した）。
     put_item(&app, &token, &old, "v", "a", Some(v1), "a2").await;
     // 古い version のかけらは残さない。
+    let rid = rotation_id(&app, &token, "v").await;
     let res = app
         .call(
             Method::PUT,
             "/api/v1/vaults/v/rotation/items",
             Some(&token),
             None,
-            Some(json!({ "pieces": [{
+            Some(json!({ "rotation_id": rid, "pieces": [{
                 "id": "a", "version": v1,
                 "encrypted_payload": encrypt_item(&new, "v", "a", 1, &payload("t", "a1"))
                     .unwrap().to_string(),
@@ -3270,4 +3293,95 @@ async fn rotation_can_be_aborted_restarted_and_goes_stale_on_metadata_changes() 
     assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
     assert_eq!(res.body["error"], "rotation_stale");
     assert_eq!(vault_info(&app, &token, "v").await["key_epoch"], 1);
+}
+
+/// 2 つの端末が同時にローテーションを始めても、先に始めた端末の暗号文を、あとから始めた端末の
+/// 鍵で切り替えない（ローテーションの ID で照合する）。
+#[tokio::test]
+async fn rotation_pieces_and_commit_are_bound_to_the_rotation_id() {
+    let app = app().await;
+    let (c, token) = signup(&app, "rotate5@example.com").await;
+    let old = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &old, "v", "a", "a1").await;
+    // 端末 A が始め、端末 B が始め直す（同じ Vault の version から）。
+    let (key_a, res_a) = begin_rotation(&app, &c, &token, "v", 2).await;
+    let rid_a = res_a.body["rotation_id"].clone();
+    let (key_b, res_b) = begin_rotation(&app, &c, &token, "v", 2).await;
+    let rid_b = res_b.body["rotation_id"].clone();
+    assert!(rid_a.as_str().unwrap().starts_with("rot_"));
+    assert_ne!(rid_a, rid_b);
+
+    // A の鍵で暗号化したかけらは、A の ID では受け付けない（B の鍵と取り違えない）。
+    let item = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/v/items/a",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    let piece = json!({
+        "id": "a",
+        "version": item.body["version"],
+        "encrypted_payload": encrypt_item(&key_a, "v", "a", 1, &payload("t", "a1"))
+            .unwrap().to_string(),
+    });
+    let res = app
+        .call(
+            Method::PUT,
+            "/api/v1/vaults/v/rotation/items",
+            Some(&token),
+            None,
+            Some(json!({ "rotation_id": rid_a, "pieces": [piece] })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "rotation_changed");
+    stage_item(&app, &token, &old, &key_b, "v", "a").await;
+    let res = commit_rotation_as(&app, &token, "v", &rid_a).await;
+    assert_eq!(res.body["error"], "rotation_changed");
+
+    // B は切り替えられ、アイテムは B の鍵で読める。
+    let res = commit_rotation_as(&app, &token, "v", &rid_b).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let item = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/v/items/a",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(secret_of_item(&key_b, &item.body), "a1");
+}
+
+/// 無い版の履歴のかけらは残さない。
+#[tokio::test]
+async fn rotation_does_not_keep_pieces_of_missing_revisions() {
+    let app = app().await;
+    let (c, token) = signup(&app, "rotate6@example.com").await;
+    let old = create_vault(&app, &c, &token, "v").await;
+    let v = create_item(&app, &token, &old, "v", "a", "a1").await.body["version"].clone();
+    let (new, res) = begin_rotation(&app, &c, &token, "v", 2).await;
+    let res = app
+        .call(
+            Method::PUT,
+            "/api/v1/vaults/v/rotation/items",
+            Some(&token),
+            None,
+            Some(json!({ "rotation_id": res.body["rotation_id"], "pieces": [{
+                "id": "a", "version": v, "revision_number": 99,
+                "encrypted_payload": encrypt_item_revision(&new, "v", "a", 99, &payload("t", "x"))
+                    .unwrap().to_string(),
+            }] })),
+        )
+        .await;
+    assert_eq!(strs(&res.body, "stale"), ["a"]);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vault_rotation_revisions")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
 }

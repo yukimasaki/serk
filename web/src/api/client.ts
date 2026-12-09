@@ -68,6 +68,8 @@ export type SyncPage = {
 
 /** 保留中の Vault Key のローテーション（ADR 0013）。 */
 export type ServerRotation = {
+  /** このローテーションの ID（一時保存と切り替えのリクエストに入れる）。 */
+  rotation_id: string;
   /** 切り替えたあとの鍵の世代。 */
   key_epoch: number;
   wrapped_key: string;
@@ -349,16 +351,19 @@ export class ApiClient {
   }
 
   /** 暗号化し直したかけらを送る。`version` が合わなかったアイテムの ID を返す。 */
-  async stageRotation(vaultId: string, pieces: RotationPiece[]): Promise<string[]> {
+  async stageRotation(vaultId: string, rotationId: string, pieces: RotationPiece[]): Promise<string[]> {
     const res = await this.request<{ stale: string[] }>("PUT", `/vaults/${enc(vaultId)}/rotation/items`, {
-      body: { pieces },
+      body: { rotation_id: rotationId, pieces },
     });
     return res.stale;
   }
 
   /** 新しい鍵に切り替える。そろっていなければ 409（`rotation_incomplete`）。 */
-  commitRotation(vaultId: string, version: number): Promise<ServerVault> {
-    return this.request("POST", `/vaults/${enc(vaultId)}/rotation/commit`, { ifMatch: version });
+  commitRotation(vaultId: string, version: number, rotationId: string): Promise<ServerVault> {
+    return this.request("POST", `/vaults/${enc(vaultId)}/rotation/commit`, {
+      body: { rotation_id: rotationId },
+      ifMatch: version,
+    });
   }
 
   abortRotation(vaultId: string): Promise<void> {

@@ -112,6 +112,14 @@ function itemKey(vaultId: string, itemId: string): string {
  * 版番号はサーバの申告なので、古い暗号文を新しい版番号で返されたときは復号（AAD）で検知する。
  * 古い暗号文を古い版番号のまま返されたときは、ここで検知する。
  */
+/**
+ * Vault Key を開き直すか。ラップ済み鍵が変わったときに加え、鍵の世代だけが変わったときも開き直す。
+ * 世代はラップ済み鍵の AAD に入っているので、開き直して確かめてから確認済みとして残す（ADR 0013）。
+ */
+function keyChangedFrom(prev: { server: ServerVault } | undefined, v: ServerVault): boolean {
+  return !prev || prev.server.wrapped_key !== v.wrapped_key || prev.server.key_epoch !== v.key_epoch;
+}
+
 function isRollback(known: Known | undefined, next: ServerItem): boolean {
   return known !== undefined && next.revision < known.revision;
 }
@@ -517,7 +525,7 @@ export class VaultSession {
     for (const v of page.vaults) {
       const prev = prevVault(v.id);
       if (prev && prev.server.sync_cursor > v.sync_cursor) continue;
-      const keyChanged = !prev || prev.server.wrapped_key !== v.wrapped_key || !this.openVaults.has(v.id);
+      const keyChanged = keyChangedFrom(prev, v) || !this.openVaults.has(v.id);
       const opened = keyChanged
         ? await this.openVault(keyring, v, this.knownRevisions.vaultAfter(v.id, deletedVaultSeq.get(v.id)))
         : true;
@@ -603,7 +611,7 @@ export class VaultSession {
   private async prepareVault(keyring: RemoteKeyring, v: ServerVault): Promise<Prepared> {
     const prev = this.vaults.get(v.id);
     if (prev && prev.server.sync_cursor > v.sync_cursor) return () => undefined;
-    const keyChanged = !prev || prev.server.wrapped_key !== v.wrapped_key || !this.openVaults.has(v.id);
+    const keyChanged = keyChangedFrom(prev, v) || !this.openVaults.has(v.id);
     const opened = keyChanged ? await this.openVault(keyring, v, this.knownRevisions.getVault(v.id)) : true;
     let meta = prev?.meta ?? null;
     if (keyChanged || prev?.server.encrypted_metadata !== v.encrypted_metadata) {
@@ -942,16 +950,19 @@ export class VaultSession {
     let done: ServerVault | null = null;
     try {
       const pending = await this.api.rotation(vaultId);
+      let rotationId: string;
       if (pending && pending.key_epoch === nextEpoch && pending.base_version === base.version) {
         await keyring.resumeRotation(vaultId, nextEpoch, pending.wrapped_key);
+        rotationId = pending.rotation_id;
       } else {
         const wrapped = await keyring.beginRotation(vaultId, nextEpoch);
         const metadata = await keyring.reencryptVaultMetadata(vaultId, base.encrypted_metadata);
-        await this.api.beginRotation(vaultId, base.version, {
+        const begun = await this.api.beginRotation(vaultId, base.version, {
           key_epoch: nextEpoch,
           wrapped_key: wrapped,
           encrypted_metadata: metadata,
         });
+        rotationId = begun.rotation_id;
       }
       for (let round = 0; round < ROTATION_ROUNDS && !done; round++) {
         if (round > 0) await this.sync();
@@ -961,9 +972,12 @@ export class VaultSession {
         }
         const status = await this.api.rotation(vaultId);
         if (!status) throw new UserError("鍵のローテーションが取りやめられました。");
-        await this.stageRotation(keyring, vaultId, status.missing, onProgress);
+        if (status.rotation_id !== rotationId) {
+          throw new ConflictError("ほかの端末がこの Vault の鍵のローテーションを始め直しました。もう一度実行してください。");
+        }
+        await this.stageRotation(keyring, vaultId, rotationId, status.missing, onProgress);
         try {
-          done = await this.api.commitRotation(vaultId, base.version);
+          done = await this.api.commitRotation(vaultId, base.version, rotationId);
         } catch (err) {
           if (!(err instanceof ApiError && err.code === "rotation_incomplete")) throw err;
         }
@@ -988,13 +1002,14 @@ export class VaultSession {
   private async stageRotation(
     keyring: RemoteKeyring,
     vaultId: string,
+    rotationId: string,
     missing: string[],
     onProgress?: (done: number, total: number) => void,
   ): Promise<void> {
     let batch: RotationPiece[] = [];
     let bytes = 0;
     const flush = async () => {
-      if (batch.length > 0) await this.api.stageRotation(vaultId, batch);
+      if (batch.length > 0) await this.api.stageRotation(vaultId, rotationId, batch);
       batch = [];
       bytes = 0;
     };
@@ -1012,7 +1027,14 @@ export class VaultSession {
       if (!entry.payload) {
         throw new UserError("復号できないアイテムがあるため、鍵をローテーションできません。");
       }
-      const revisions = await this.api.revisions(vaultId, id);
+      let revisions;
+      try {
+        revisions = await this.api.revisions(vaultId, id);
+      } catch (err) {
+        // 同期のあとで完全削除された。消えたアイテムは、サーバの切り替えの条件からも外れる。
+        if (err instanceof ApiError && err.status === 404) continue;
+        throw err;
+      }
       const out = await keyring.reencryptItems(vaultId, [
         { itemId: id, revision: entry.server.revision, history: false, envelope: entry.server.encrypted_payload },
         ...revisions.map((r) => ({

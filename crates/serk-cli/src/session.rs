@@ -57,6 +57,9 @@ fn api_error(e: ApiError) -> anyhow::Error {
         (Some(409), Some("vault_generation_mismatch")) => Some(
             "Vault が作り直されています。`serk sync` で取り直してから、もう一度実行してください",
         ),
+        (Some(409), Some("vault_key_changed")) => Some(
+            "Vault の鍵がほかの端末でローテーションされています。`serk sync` で取り直してから、もう一度実行してください",
+        ),
         (Some(409), Some("email_taken")) => Some("このメールアドレスは登録済みです"),
         (Some(404), _) => Some(
             "サーバにありません（ほかの端末で削除された可能性があります。`serk sync` で取り直してください）",
@@ -147,7 +150,9 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
                     "鍵束の Master Key の形式が不正です。`serk unlock` をやり直してください"
                 )
             })?;
-            Ok(Keys::Local(LocalKeys::new(master)))
+            Ok(Keys::Local(
+                LocalKeys::new(master).with_home(ctx.home.clone()),
+            ))
         }
         Mode::Agent => {
             let cfg = account.agent.clone().unwrap_or_default();

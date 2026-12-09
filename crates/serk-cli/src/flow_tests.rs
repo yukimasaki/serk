@@ -791,3 +791,149 @@ fn rolled_back_vault_key_is_refused() {
     let err = session::sync_now(&f.home, &f.account).unwrap_err();
     assert!(format!("{err:#}").contains("鍵の巻き戻し"), "{err:#}");
 }
+
+/// 保留中のローテーションを、別の実行が始めたことにする（新しい鍵をラップして始めるだけ）。
+fn begin_pending_rotation(f: &Fixture, vid: &str) -> (serk_core::SymmetricKey, String) {
+    let v = f.server_state().vaults[vid].clone();
+    let pending = serk_core::generate_vault_key().unwrap();
+    let wrapped = serk_core::wrap_vault_key(&f.master, vid, 2, &pending).unwrap();
+    let old = crate::keys::unwrap_vault_key(&f.master, &v).unwrap();
+    let meta: serk_core::Envelope = v.encrypted_metadata.parse().unwrap();
+    let meta = serk_core::decrypt_vault_metadata(&old, vid, &meta).unwrap();
+    let meta = serk_core::encrypt_vault_metadata(&pending, vid, &meta).unwrap();
+    let begun = session::with_api(&f.home, &f.account, |api| {
+        api.begin_rotation(vid, v.version, 2, &wrapped.to_string(), &meta.to_string())
+    })
+    .unwrap();
+    (pending, begun.rotation_id)
+}
+
+/// #16（Codex レビュー P2）：ローテーションの取りやめにも、エージェントの書き込みの承認を求める。
+#[test]
+fn aborting_a_rotation_requires_write_approval() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    begin_pending_rotation(&f, &vid);
+    let fake = f.use_fake_agent();
+    let ctx = f.ctx(Scripted::new(&[]));
+    fake.deny(true);
+    let err = items::vault_rotate_key(&ctx, &vid, true).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("承認されませんでした"),
+        "{err:#}"
+    );
+    let pending = session::with_api(&f.home, &f.account, |api| api.rotation(&vid)).unwrap();
+    assert!(pending.is_some());
+    fake.deny(false);
+    items::vault_rotate_key(&ctx, &vid, true).unwrap();
+    let pending = session::with_api(&f.home, &f.account, |api| api.rotation(&vid)).unwrap();
+    assert!(pending.is_none());
+}
+
+/// #16（Codex レビュー P2）：アイテムを復号しなくても、Vault Key を取り出した時点で鍵の世代を
+/// 確認済みとして残す（名前を見るだけの空の Vault でも、鍵の巻き戻しを断れる）。
+#[test]
+fn unwrapping_a_vault_key_records_its_epoch() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("empty");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let old = f.server_state().vaults[&vid].clone();
+    items::vault_rotate_key(&ctx, &vid, false).unwrap();
+    // ローテーションを知らない端末と同じにする（確認済みの世代が無い）。
+    f.home
+        .save_known(&crate::state::KnownRevisions::default())
+        .unwrap();
+    items::vault_list(&ctx).unwrap();
+    assert_eq!(
+        f.home
+            .load_known()
+            .unwrap()
+            .vault_epoch(&vid)
+            .unwrap()
+            .revision,
+        2
+    );
+
+    f.server.exec(
+        "UPDATE vaults SET wrapped_key = ?, key_epoch = 1, \
+         version = (SELECT sync_seq + 1 FROM users), sync_cursor = (SELECT sync_seq + 1 FROM users) \
+         WHERE id = ?",
+        &[&old.wrapped_key, &vid],
+    );
+    f.server
+        .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+    let err = session::sync_now(&f.home, &f.account).unwrap_err();
+    assert!(format!("{err:#}").contains("鍵の巻き戻し"), "{err:#}");
+}
+
+/// #16（Codex レビュー P2）：切り替えの応答は、頼んだ Vault・次の世代・今回の新しい鍵で
+/// あることを確かめてから受け入れる。
+#[test]
+fn committed_vault_must_match_the_requested_rotation() {
+    let master = serk_core::MasterKey::from_bytes([5u8; 32]);
+    let new = serk_core::generate_vault_key().unwrap();
+    let other = serk_core::generate_vault_key().unwrap();
+    let dto = |id: &str, epoch: i64, key: &serk_core::SymmetricKey, wrap_epoch: u64| {
+        crate::api::VaultDto {
+            id: id.into(),
+            encrypted_metadata: String::new(),
+            wrapped_key: serk_core::wrap_vault_key(&master, id, wrap_epoch, key)
+                .unwrap()
+                .to_string(),
+            generation: 1,
+            key_epoch: epoch,
+            version: 9,
+            sync_cursor: 9,
+        }
+    };
+    assert!(items::check_committed(&dto("v", 2, &new, 2), "v", 2, &master, &new).is_ok());
+    for bad in [
+        dto("w", 2, &new, 2),   // 別の Vault
+        dto("v", 3, &new, 3),   // 違う世代
+        dto("v", 2, &other, 2), // 今回の鍵ではない
+        dto("v", 2, &new, 1),   // ラップの世代が合わない
+    ] {
+        let err = items::check_committed(&bad, "v", 2, &master, &new).unwrap_err();
+        assert!(err.to_string().contains("合いません"), "{err:#}");
+    }
+}
+
+/// #16（Codex レビュー P2）：同期のあとで完全削除されたアイテムは、履歴が取れない（404）ので
+/// 飛ばし、残りを送り続ける。
+#[test]
+fn staging_skips_items_purged_after_the_sync() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (a, _) = f.create_item(&vid, "a");
+    let (b, _) = f.create_item(&vid, "b");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let cache = f.server_state();
+    let (new, rotation_id) = begin_pending_rotation(&f, &vid);
+    // 同期のあとで、ほかの端末が a を完全削除した。
+    f.server.exec("DELETE FROM items WHERE id = ?", &[&a]);
+    let vault = cache.vaults[&vid].clone();
+    let old = crate::keys::unwrap_vault_key(&f.master, &vault).unwrap();
+    items::stage_items(
+        &ctx,
+        &f.account,
+        &cache,
+        &vault,
+        &rotation_id,
+        &old,
+        &new,
+        &[a.clone(), b.clone()],
+    )
+    .unwrap();
+    let pending = session::with_api(&f.home, &f.account, |api| api.rotation(&vid))
+        .unwrap()
+        .unwrap();
+    assert!(pending.missing.is_empty(), "{:?}", pending.missing);
+}

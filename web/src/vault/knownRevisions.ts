@@ -37,6 +37,10 @@ export class KnownRevisions {
   private readonly vaults = new Map<string, Known>();
   private readonly storageKey: string | null;
 
+  /** このタブで削除の記録を当てて消したもの（キー → 削除の変更番号）。 */
+  private readonly removedItems = new Map<string, number>();
+  private readonly removedVaults = new Map<string, number>();
+
   /** `storageKey` が `null` なら保存しない。 */
   constructor(storageKey: string | null) {
     this.storageKey = storageKey;
@@ -63,6 +67,7 @@ export class KnownRevisions {
     const known = this.map.get(key);
     if (known && known.seq < changeSeq) {
       this.map.delete(key);
+      this.removedItems.set(key, Math.max(this.removedItems.get(key) ?? -1, changeSeq));
       this.save();
     }
   }
@@ -96,11 +101,13 @@ export class KnownRevisions {
     const vault = this.vaults.get(vaultId);
     if (vault && vault.seq < changeSeq) {
       this.vaults.delete(vaultId);
+      this.removedVaults.set(vaultId, Math.max(this.removedVaults.get(vaultId) ?? -1, changeSeq));
       changed = true;
     }
     for (const [key, known] of this.map) {
       if (vaultOf(key) === vaultId && known.seq < changeSeq) {
         this.map.delete(key);
+        this.removedItems.set(key, Math.max(this.removedItems.get(key) ?? -1, changeSeq));
         changed = true;
       }
     }
@@ -140,8 +147,27 @@ export class KnownRevisions {
     }
   }
 
+  /**
+   * 保存する前に、ほかのタブが保存したものを取り込む（大きいほうを残す）。古いスナップショットで
+   * 上書きして、ほかのタブが進めた版番号や鍵の世代を下げないため。このタブで削除の記録を当てて
+   * 消したものは、消したときの変更番号より前に確かめたものだけ取り込まない。
+   */
+  private mergeStored(): void {
+    const fromStorage = new KnownRevisions(this.storageKey);
+    const merge = (mine: Map<string, Known>, theirs: Map<string, Known>, removed: Map<string, number>) => {
+      for (const [key, t] of theirs) {
+        if (t.seq < (removed.get(key) ?? -1)) continue;
+        const m = mine.get(key);
+        mine.set(key, { revision: Math.max(m?.revision ?? 0, t.revision), seq: Math.max(m?.seq ?? 0, t.seq) });
+      }
+    };
+    merge(this.map, fromStorage.map, this.removedItems);
+    merge(this.vaults, fromStorage.vaults, this.removedVaults);
+  }
+
   private save(): void {
     if (!this.storageKey) return;
+    this.mergeStored();
     const items: Stored["items"] = {};
     for (const [key, { revision, seq }] of this.map) items[key] = [revision, seq];
     const vaults: NonNullable<Stored["vaults"]> = {};

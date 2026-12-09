@@ -124,6 +124,8 @@ impl From<VaultDto> for CachedVault {
 /// 保留中の Vault Key のローテーション（ADR 0013）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct RotationDto {
+    /// このローテーションの ID（一時保存と切り替えのリクエストに入れる）。
+    pub rotation_id: String,
     /// 切り替えたあとの鍵の世代。
     pub key_epoch: i64,
     pub wrapped_key: String,
@@ -716,10 +718,13 @@ impl<'a> Authed<'a> {
     pub fn stage_rotation(
         &mut self,
         vault_id: &str,
+        rotation_id: &str,
         pieces: &[RotationPiece],
     ) -> ApiResult<Vec<String>> {
-        let body = serde_json::to_vec(&serde_json::json!({ "pieces": pieces }))
-            .map_err(|_| ApiError::Malformed("rotation"))?;
+        let body = serde_json::to_vec(
+            &serde_json::json!({ "rotation_id": rotation_id, "pieces": pieces }),
+        )
+        .map_err(|_| ApiError::Malformed("rotation"))?;
         let (_, res, _) = self.send(
             Method::Put,
             &format!("/vaults/{vault_id}/rotation/items"),
@@ -730,12 +735,19 @@ impl<'a> Authed<'a> {
     }
 
     /// 新しい鍵に切り替える。
-    pub fn commit_rotation(&mut self, vault_id: &str, vault_version: i64) -> ApiResult<VaultDto> {
+    pub fn commit_rotation(
+        &mut self,
+        vault_id: &str,
+        vault_version: i64,
+        rotation_id: &str,
+    ) -> ApiResult<VaultDto> {
+        let body = serde_json::to_vec(&serde_json::json!({ "rotation_id": rotation_id }))
+            .map_err(|_| ApiError::Malformed("rotation"))?;
         let (_, res, _) = self.send(
             Method::Post,
             &format!("/vaults/{vault_id}/rotation/commit"),
             Some(vault_version),
-            None,
+            Some(&body),
         )?;
         Self::json(&res, "vault")
     }

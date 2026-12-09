@@ -17,7 +17,7 @@ use serk_core::{Envelope, ItemPayload, MasterKey, SymmetricKey};
 use zeroize::Zeroizing;
 
 use crate::agent::{AgentError, Kind, Link};
-use crate::state::{AgentConfig, CachedVault, StoredVault};
+use crate::state::{AgentConfig, CachedVault, Home, StoredVault};
 
 /// エージェントの端末鍵の `key_id`。
 pub fn device_key_id(tag: &str) -> String {
@@ -57,6 +57,8 @@ pub enum Keys {
 pub struct LocalKeys {
     master: MasterKey,
     vault_keys: HashMap<String, SymmetricKey>,
+    /// ラップ済み鍵を取り出せた（AAD の検証を通った）鍵の世代を残す状態のフォルダ。
+    home: Option<Home>,
 }
 
 impl LocalKeys {
@@ -64,17 +66,43 @@ impl LocalKeys {
         Self {
             master,
             vault_keys: HashMap::new(),
+            home: None,
         }
+    }
+
+    /// Vault Key を取り出せたら、その鍵の世代を確認済みとして `home` に残す（ADR 0013）。
+    pub fn with_home(mut self, home: Home) -> Self {
+        self.home = Some(home);
+        self
     }
 
     fn vault_key(&mut self, vault: &CachedVault) -> anyhow::Result<&SymmetricKey> {
         if !self.vault_keys.contains_key(&vault.id) {
             let key = unwrap_vault_key(&self.master, vault)?;
+            // 名前を見るだけの Vault（アイテムが無い・復号しない）でも、鍵の世代を確かめたことを
+            // 残す。残さないと、そのあとの同期で古い世代の鍵を断れない。
+            note_vault_epoch(self.home.as_ref(), vault);
             self.vault_keys.insert(vault.id.clone(), key);
         }
         self.vault_keys
             .get(&vault.id)
             .context("Vault Key を取り出せません")
+    }
+}
+
+/// ラップ済み鍵を取り出せた Vault の鍵の世代を、確認済みとして残す（失敗は警告だけ）。
+pub fn note_vault_epoch(home: Option<&Home>, vault: &CachedVault) {
+    let Some(home) = home else { return };
+    let verified = crate::state::VerifiedVault {
+        vault_id: vault.id.clone(),
+        key_epoch: vault.key_epoch,
+        seq: vault.version,
+    };
+    if let Err(e) = home.note_verified_all(&[], &[verified]) {
+        eprintln!(
+            "警告: 確認済みの鍵の世代を保存できませんでした（{}）",
+            e.root_cause()
+        );
     }
 }
 
