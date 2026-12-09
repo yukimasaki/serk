@@ -1,14 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { Alert } from "@/components/m3e/alert";
+import { Button } from "@/components/m3e/button";
+import { cn } from "@/lib/m3e/cn";
+import { formatTime } from "../lib/format";
 import type { ItemEntry, RevisionEntry, VaultSession } from "../vault/session";
 import type { ItemPayload } from "../vault/types";
-import { formatTime } from "../lib/format";
-import { PayloadView } from "./ItemDetail";
+import { ChevronDownIcon, RestoreIcon } from "./icons";
+import { PaneTopBar, PayloadView } from "./ItemDetail";
 
-type State =
-  | { kind: "loading" }
-  | { kind: "ready"; revisions: RevisionEntry[] }
-  | { kind: "error" };
+type State = { kind: "loading" } | { kind: "ready"; revisions: RevisionEntry[] } | { kind: "error" };
 
+/**
+ * アイテムの履歴。版を 1 行ずつ並べ、押した版を開いて中身を見せる（ワイヤーフレームの「履歴」）。
+ * 開ける版は 1 つだけ。別の版を開くと、表示していた秘密の値は伏せ字に戻る（版ごとに作り直す）。
+ */
 export function HistoryPanel({
   session,
   item,
@@ -17,14 +22,19 @@ export function HistoryPanel({
 }: {
   session: VaultSession;
   item: ItemEntry;
+  /** 履歴を閉じて、アイテムの詳細に戻る */
   onClose: () => void;
   /** `baseVersion` は履歴を開いた時点の版。復元はこの版のときだけ行う。 */
   onRestore: (payload: ItemPayload, baseVersion: number) => Promise<void>;
 }) {
   const [state, setState] = useState<State>({ kind: "loading" });
   const [selected, setSelected] = useState<number | null>(null);
+  /** 復元を送っているあいだ（二度押しで、同じ版を基に 2 回送らない） */
+  const [restoring, setRestoring] = useState(false);
   // 履歴を開いた時点の版。あとから同期で版が進んでも、利用者が見た内容のまま上書きしないように使う。
   const [version] = useState(item.server.version);
+  const titleId = useId();
+  const bodyId = useId();
 
   useEffect(() => {
     let cancelled = false;
@@ -41,48 +51,85 @@ export function HistoryPanel({
     };
   }, [session, item.vaultId, item.id, version]);
 
-  const chosen = state.kind === "ready" ? state.revisions.find((r) => r.revisionNumber === selected) : undefined;
-
   return (
-    <article className="history" aria-labelledby="history-title">
-      <header className="detail-header">
-        <h2 id="history-title">履歴 · {item.payload?.title}</h2>
-        <button type="button" onClick={onClose}>
-          戻る
-        </button>
-      </header>
-      {state.kind === "loading" && <p role="status">読み込み中…</p>}
-      {state.kind === "error" && (
-        <p role="alert" className="notice notice-error">
-          履歴を読み込めませんでした。
+    <article className="@container flex min-h-full flex-col" aria-labelledby={titleId}>
+      <PaneTopBar onBack={onClose} backAlways autoFocusBack title="履歴" />
+      <h2 id={titleId} className="px-4 pt-1 pb-3 text-title-large [overflow-wrap:anywhere] @min-[480px]:px-6">
+        <span className="sr-only">履歴 · </span>
+        {item.payload?.title}
+      </h2>
+      {state.kind === "loading" && (
+        <p role="status" className="px-6 text-body-medium text-on-surface-variant">
+          読み込み中…
         </p>
       )}
-      {state.kind === "ready" && state.revisions.length === 0 && <p className="empty">履歴はありません</p>}
-      {state.kind === "ready" && state.revisions.length > 0 && (
-        <ol className="revision-list" aria-label="版の一覧">
-          {state.revisions.map((r) => (
-            <li key={r.revisionNumber}>
-              <button
-                type="button"
-                className={r.revisionNumber === selected ? "item-row active" : "item-row"}
-                onClick={() => setSelected(r.revisionNumber)}
-              >
-                <span className="item-title">{r.payload ? r.payload.title || "（タイトルなし）" : "（復号できません）"}</span>
-                <span className="item-sub muted">{formatTime(r.createdAt)} まで</span>
-              </button>
-            </li>
-          ))}
-        </ol>
+      {state.kind === "error" && (
+        <Alert variant="destructive" className="mx-4 w-auto py-3 @min-[480px]:mx-6">
+          履歴を読み込めませんでした。
+        </Alert>
       )}
-      {chosen?.payload && (
-        <section className="revision-preview" aria-label="選択した履歴">
-          <div className="row">
-            <button type="button" className="primary" onClick={() => chosen.payload && onRestore(chosen.payload, version)}>
-              この版に復元
-            </button>
-          </div>
-          <PayloadView key={chosen.revisionNumber} payload={chosen.payload} />
-        </section>
+      {state.kind === "ready" && state.revisions.length === 0 && (
+        <p className="px-6 text-body-medium text-on-surface-variant">履歴はありません</p>
+      )}
+      {state.kind === "ready" && state.revisions.length > 0 && (
+        <ol className="flex flex-col gap-0.5 px-2 pb-6 @min-[480px]:px-4" aria-label="版の一覧">
+          {state.revisions.map((r) => {
+            const open = r.revisionNumber === selected;
+            return (
+              <li key={r.revisionNumber} className={cn("rounded-md", open && "bg-surface-container-low")}>
+                <button
+                  type="button"
+                  data-slot="revision"
+                  aria-expanded={open}
+                  aria-controls={open ? bodyId : undefined}
+                  onClick={() => setSelected(open ? null : r.revisionNumber)}
+                  className="state-layer grid min-h-11 w-full cursor-pointer grid-cols-[3rem_minmax(0,1fr)_auto_auto] items-center gap-3 rounded-md px-2 text-left focus-ring-inset"
+                >
+                  <span className="font-mono text-label-medium text-on-surface-variant">v{r.revisionNumber}</span>
+                  <span className="truncate text-body-large">
+                    {r.payload ? r.payload.title || "（タイトルなし）" : "（復号できません）"}
+                  </span>
+                  <span className="font-mono text-body-small tabular-nums text-on-surface-variant">
+                    {formatTime(r.createdAt)} まで
+                  </span>
+                  <ChevronDownIcon
+                    className={cn("size-5 text-on-surface-variant transition-transform", open && "rotate-180")}
+                  />
+                </button>
+                {open && (
+                  <div id={bodyId} className="pb-3" aria-label={`v${r.revisionNumber} の内容`} role="group">
+                    {r.payload ? (
+                      // 版が変わったら作り直し、表示中の秘密の値を伏せ字に戻す
+                      <PayloadView key={r.revisionNumber} payload={r.payload} showTags />
+                    ) : (
+                      <p className="px-4 text-body-medium text-on-surface-variant">この版は復号できません。</p>
+                    )}
+                    {r.payload && (
+                      <div className="px-4 pt-2">
+                        <Button
+                          variant="tonal"
+                          disabled={restoring}
+                          onClick={async () => {
+                            if (!r.payload) return;
+                            setRestoring(true);
+                            try {
+                              await onRestore(r.payload, version);
+                            } finally {
+                              setRestoring(false);
+                            }
+                          }}
+                        >
+                          <RestoreIcon data-icon="inline-start" />
+                          この版に復元
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ol>
       )}
     </article>
   );
