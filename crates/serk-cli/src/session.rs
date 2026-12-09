@@ -218,6 +218,27 @@ fn prune_generations(home: &Home, account: &Account, generation: i64) {
     }
 }
 
+/// 解錠の前のキャッシュ。読み取りと違い、キャッシュが新しくても同期する（ほかの端末で足した Vault に
+/// 気づき、エージェントに鍵を預け直すため。#70）。同期できなければ、今までどおりキャッシュで解錠し、
+/// 同期できなかったことを案内する。2 つ目は同期できたか。
+fn cache_for_unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<(Cache, bool)> {
+    let hint = "ほかの端末で足した Vault や変更は、まだ取り込んでいません。オンラインで `serk sync` のあと `serk unlock` してください";
+    if ctx.no_sync {
+        eprintln!("注意: 同期せずに（--no-sync）、ローカルのキャッシュで解錠します。{hint}");
+        return Ok((ctx.home.load_cache()?, false));
+    }
+    match sync_now(&ctx.home, account) {
+        Ok((cache, _)) => Ok((cache, true)),
+        Err(e) => {
+            eprintln!(
+                "警告: 同期できなかったので、ローカルのキャッシュで解錠します（{}）。{hint}",
+                e.root_cause()
+            );
+            Ok((ctx.home.load_cache()?, false))
+        }
+    }
+}
+
 /// 読み取りの前のキャッシュ。古ければ同期を試み、サーバに届かなければキャッシュのまま続ける。
 pub fn cache_for_read(ctx: &Ctx, account: &Account) -> anyhow::Result<Cache> {
     let cache = ctx.home.load_cache()?;
@@ -1188,9 +1209,10 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     }
     // 範囲の外のコストなら、パスワードを聞く前に止める。
     masterkdf::check_base(&account.kdf_params()?)?;
-    let cache = cache_for_read(ctx, &account)?;
+    // キャッシュの古さにかかわらず同期する（ほかの端末で足した Vault に気づき、その鍵を預けるため）。
+    let (cache, online) = cache_for_unlock(ctx, &account)?;
     // 第 2 段の今の値（オフラインなら、控えた値のまま開く）。
-    let state = if ctx.no_sync {
+    let state = if !online {
         None
     } else {
         match fetch_master_kdf(&ctx.home, &account) {

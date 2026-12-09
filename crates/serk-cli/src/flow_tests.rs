@@ -1313,3 +1313,74 @@ fn decrypting_an_item_alone_does_not_record_the_key_epoch() {
     assert!(known.get(&vid, &iid).is_some());
     assert_eq!(known.vault_epoch(&vid), None);
 }
+
+/// #70：キャッシュが新しく（5 分以内に同期した）ても、`serk unlock` は同期し、ほかの端末で足した
+/// Vault に気づいて、その鍵をエージェントに預ける。
+#[test]
+fn unlock_syncs_even_with_a_fresh_cache_and_deposits_new_vaults() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let first = f.create_vault("dev");
+    let _fake = f.use_fake_agent();
+    // ほかの端末が Vault を足した（この端末のキャッシュには無い）。
+    let id = "v-other-device";
+    let vk = serk_core::generate_vault_key().unwrap();
+    let wrapped = serk_core::wrap_vault_key(&f.master, id, 1, &vk).unwrap();
+    let meta = serk_core::encrypt_vault_metadata(
+        &vk,
+        id,
+        &serk_core::VaultMetadata {
+            name: "prod".into(),
+            description: String::new(),
+        },
+    )
+    .unwrap();
+    session::with_api(&f.home, &f.account, |api| {
+        api.create_vault(id, &meta.to_string(), &wrapped.to_string(), 0)
+    })
+    .unwrap();
+    // 直前に同期した（キャッシュは新しい）。
+    let mut cache = f.home.load_cache().unwrap();
+    cache.synced_at = Some(crate::api::now_ms());
+    f.home.save_cache(&cache).unwrap();
+    assert!(!cache.vaults.contains_key(id));
+
+    let p = Scripted::new(&[PASSWORD]);
+    session::unlock(&f.ctx(p.clone()), 300, false).unwrap();
+    assert_eq!(
+        p.asked.borrow().len(),
+        1,
+        "新しい Vault の鍵を預けるためにパスワードを聞く"
+    );
+    let stored = f.home.account().unwrap().agent.unwrap().stored;
+    assert!(stored.contains_key(id), "{stored:?}");
+    assert!(stored.contains_key(&first));
+}
+
+/// #70：同期できない（オフライン）ときは、今までどおりキャッシュで解錠する。
+#[test]
+fn unlock_falls_back_to_the_cache_when_offline() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "api");
+    f.unlock_keyring();
+    // サーバに届かない（空いているポートを取って閉じ、すぐ断られるアドレスにする）。
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut account = f.home.account().unwrap();
+    account.server = format!("http://127.0.0.1:{port}");
+    f.home.save_account(&account).unwrap();
+    f.reload();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    let mut offline = f.ctx(Scripted::new(&[]));
+    offline.no_sync = true;
+    let (_, store) = items::open_store(&offline).unwrap();
+    let v = store.vault(Some("dev")).unwrap();
+    assert_eq!(store.item(&v, &iid, false).unwrap().payload.title, "api");
+}
