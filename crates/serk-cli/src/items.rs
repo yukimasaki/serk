@@ -55,6 +55,34 @@ impl std::str::FromStr for FieldSpec {
     }
 }
 
+/// ログインの種類（サイトのログイン情報）の `kind`。
+pub const KIND_LOGIN: &str = "login";
+
+/// `--field` が 1 つも無いときの、ログインの種類の既定のフィールド（ユーザー名・パスワード・URL）。
+/// URL を複数持つときは、`--field url:url --field url-2:url` のように型 `url` のフィールドを足す。
+fn login_default_fields() -> Vec<FieldSpec> {
+    [
+        ("username", FieldType::Text),
+        ("password", FieldType::Hidden),
+        ("url", FieldType::Url),
+    ]
+    .into_iter()
+    .map(|(name, field_type)| FieldSpec {
+        name: name.to_owned(),
+        field_type,
+    })
+    .collect()
+}
+
+/// 作るときに値を入力するフィールド。ログインの種類で、指定が無ければ既定のフィールドにする。
+fn create_fields(kind: &str, fields: &[FieldSpec], generate: &[GenerateSpec]) -> Vec<FieldSpec> {
+    if kind == KIND_LOGIN && fields.is_empty() && generate.is_empty() {
+        login_default_fields()
+    } else {
+        fields.to_vec()
+    }
+}
+
 /// ランダム値の指定（`NAME[:LEN]`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerateSpec {
@@ -767,16 +795,16 @@ pub fn item_create(
     let (account, store) = open_for_write(ctx)?;
     let v = store.vault(vault)?;
     ensure_title_free(&store, &v, title, None)?;
-    let mut payload = ItemPayload::new(
-        opts.kind
-            .clone()
-            .unwrap_or_else(|| "secret_bundle".to_owned()),
-        title,
-    );
+    let kind = opts
+        .kind
+        .clone()
+        .unwrap_or_else(|| "secret_bundle".to_owned());
+    let fields = create_fields(&kind, &opts.fields, &opts.generate);
+    let mut payload = ItemPayload::new(kind, title);
     if let Some(tags) = &opts.tags {
         payload.tags = tags.clone();
     }
-    apply_fields(ctx, &mut payload, &opts.fields, &opts.generate)?;
+    apply_fields(ctx, &mut payload, &fields, &opts.generate)?;
     let id = new_id()?;
     let env = store.keys().encrypt_item(&v, &id, 1, &payload)?;
     let created: ItemDto = session::with_api(&ctx.home, &account, |api| {
@@ -1044,6 +1072,31 @@ mod tests {
         let g: GenerateSpec = "pw:48".parse().unwrap();
         assert_eq!(g.len, 48);
         assert!("pw:4".parse::<GenerateSpec>().is_err());
+    }
+
+    #[test]
+    fn login_kind_defaults_to_username_password_and_url() {
+        let specs = create_fields(KIND_LOGIN, &[], &[]);
+        let got: Vec<_> = specs
+            .iter()
+            .map(|s| (s.name.as_str(), s.field_type.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("username", FieldType::Text),
+                ("password", FieldType::Hidden),
+                ("url", FieldType::Url)
+            ]
+        );
+        // 明示した --field は、既定に足さずにそのまま使う（URL を複数にもできる）。
+        let own: Vec<FieldSpec> = ["url:url", "url-2:url"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(create_fields(KIND_LOGIN, &own, &[]), own);
+        // ほかの種類は、何も足さない。
+        assert!(create_fields("secret_bundle", &[], &[]).is_empty());
     }
 
     #[test]

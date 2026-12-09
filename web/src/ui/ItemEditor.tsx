@@ -1,5 +1,13 @@
 import { useId, useState, type FormEvent } from "react";
-import { FIELD_TYPES, ITEM_KINDS, type Field, type ItemPayload, type Section } from "../vault/types";
+import {
+  FIELD_TYPES,
+  ITEM_KINDS,
+  isUntouched,
+  sectionsForKind,
+  type Field,
+  type ItemPayload,
+  type Section,
+} from "../vault/types";
 
 function clone(payload: ItemPayload): ItemPayload {
   return structuredClone(payload);
@@ -79,7 +87,15 @@ export function ItemEditor({
         </div>
         <div className="form-row">
           <label htmlFor={kindId}>種類</label>
-          <select id={kindId} value={draft.kind} onChange={(e) => setDraft((d) => ({ ...d, kind: e.target.value }))}>
+          <select
+            id={kindId}
+            value={draft.kind}
+            onChange={(e) => {
+              const kind = e.target.value;
+              // 値をまだ入れていなければ、種類に合うフィールドの並びに差し替える。
+              setDraft((d) => ({ ...d, kind, sections: isUntouched(d.sections) ? sectionsForKind(kind) : d.sections }));
+            }}
+          >
             {kinds.map((k) => (
               <option key={k.value} value={k.value}>
                 {k.label}
