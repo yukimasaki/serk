@@ -1,6 +1,13 @@
-import { cloneElement, useId, useState, type ReactElement } from "react";
+import { cloneElement, useEffect, useId, useRef, useState, type ReactElement } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useFieldArray, useForm, useWatch, type Control, type UseFormRegister } from "react-hook-form";
+import {
+  useFieldArray,
+  useForm,
+  useWatch,
+  type Control,
+  type UseFormRegister,
+  type UseFormSetFocus,
+} from "react-hook-form";
 import * as z from "zod/mini";
 import { Alert } from "@/components/m3e/alert";
 import { Button } from "@/components/m3e/button";
@@ -67,6 +74,7 @@ export function ItemEditor({
     handleSubmit,
     getValues,
     setValue,
+    setFocus,
     formState: { errors, isSubmitting, submitCount },
   } = useForm<FormValues>({
     resolver: zodResolver(schema),
@@ -80,6 +88,24 @@ export function ItemEditor({
   const tagsId = useId();
   const tags = useWatch({ control, name: "tags" });
   const kind = useWatch({ control, name: "kind" });
+  const selectedVault = useWatch({ control, name: "vaultId" });
+
+  // 作成中に、選んでいた作成先の Vault が同期で消えたら、残っている先頭の Vault に選び直す
+  useEffect(() => {
+    if (mode !== "create" || !vaults || vaults.some((v) => v.id === selectedVault)) return;
+    setValue("vaultId", vaults[0]?.id ?? "");
+  }, [mode, vaults, selectedVault, setValue]);
+
+  // セクションを削除したら、描画のあとで隣のセクションの名前の欄（無ければ［セクションを追加］）へフォーカスを移す
+  const addSectionRef = useRef<HTMLButtonElement>(null);
+  const focusSection = useRef<number | null>(null);
+  useEffect(() => {
+    const index = focusSection.current;
+    if (index === null) return;
+    focusSection.current = null;
+    if (index >= 0) setFocus(`sections.${index}.name`);
+    else addSectionRef.current?.focus();
+  }, [sections.fields, setFocus]);
 
   const kinds = ITEM_KINDS.some((k) => k.value === kind) ? ITEM_KINDS : [...ITEM_KINDS, { value: kind, label: kind }];
   const missing = (Object.keys(REQUIRED_LABELS) as (keyof typeof REQUIRED_LABELS)[]).filter((k) => errors[k]);
@@ -178,12 +204,20 @@ export function ItemEditor({
                 {...register(`sections.${si}.name`)}
               />
               {sections.fields.length > 1 && (
-                <Button type="button" variant="text" size="sm" onClick={() => sections.remove(si)}>
+                <Button
+                  type="button"
+                  variant="text"
+                  size="sm"
+                  onClick={() => {
+                    sections.remove(si);
+                    focusSection.current = Math.min(si, sections.fields.length - 2);
+                  }}
+                >
                   セクションを削除
                 </Button>
               )}
             </div>
-            <FieldsEditor control={control} register={register} sectionIndex={si} />
+            <FieldsEditor control={control} register={register} setFocus={setFocus} sectionIndex={si} />
           </fieldset>
         ))}
         <Button
@@ -191,6 +225,7 @@ export function ItemEditor({
           variant="text"
           size="sm"
           className="self-start"
+          ref={addSectionRef}
           onClick={() => sections.append({ name: "", fields: [newField()] })}
         >
           <PlusIcon data-icon="inline-start" />
@@ -297,13 +332,25 @@ function SelectId({
 function FieldsEditor({
   control,
   register,
+  setFocus,
   sectionIndex: si,
 }: {
   control: Control<FormValues>;
   register: UseFormRegister<FormValues>;
+  setFocus: UseFormSetFocus<FormValues>;
   sectionIndex: number;
 }) {
   const fields = useFieldArray({ control, name: `sections.${si}.fields` });
+  // フィールドを削除したら、描画のあとで隣の行の名前の欄（無ければ［フィールドを追加］）へフォーカスを移す
+  const addRef = useRef<HTMLButtonElement>(null);
+  const focusField = useRef<number | null>(null);
+  useEffect(() => {
+    const index = focusField.current;
+    if (index === null) return;
+    focusField.current = null;
+    if (index >= 0) setFocus(`sections.${si}.fields.${index}.name`);
+    else addRef.current?.focus();
+  }, [fields.fields, setFocus, si]);
   const values = useWatchFields(control, si);
   return (
     <div className="flex flex-col gap-3">
@@ -343,7 +390,10 @@ function FieldsEditor({
               size="icon"
               className="self-center"
               aria-label={`フィールド ${fi + 1} を削除`}
-              onClick={() => fields.remove(fi)}
+              onClick={() => {
+                fields.remove(fi);
+                focusField.current = Math.min(fi, fields.fields.length - 2);
+              }}
             >
               <TrashIcon />
             </Button>
@@ -363,7 +413,14 @@ function FieldsEditor({
           </div>
         );
       })}
-      <Button type="button" variant="text" size="sm" className="self-start" onClick={() => fields.append(newField())}>
+      <Button
+        type="button"
+        variant="text"
+        size="sm"
+        className="self-start"
+        ref={addRef}
+        onClick={() => fields.append(newField())}
+      >
         <PlusIcon data-icon="inline-start" />
         フィールドを追加
       </Button>

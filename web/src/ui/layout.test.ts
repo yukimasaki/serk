@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 // jsdom はレイアウトを計算しないので、CSS とクラスの決まりそのものを確かめる。
-const css = readFileSync(resolve(__dirname, "../index.css"), "utf8");
+const settings = readFileSync(resolve(__dirname, "SettingsPanel.tsx"), "utf8");
 const shell = readFileSync(resolve(__dirname, "shell/AppShell.tsx"), "utf8");
 const listPane = readFileSync(resolve(__dirname, "vault/ItemListPane.tsx"), "utf8");
 
@@ -17,14 +17,12 @@ describe("レイアウト", () => {
   });
 
   it("設定の行は折り返し、注記は選択欄の下の行に置き、選択欄は行の幅を超えない（幅 320px でもはみ出さない）", () => {
-    const rule = (selector: string) => {
-      const m = css.match(new RegExp(`${selector.replace(".", "\\.")}\\s*{([^}]*)}`));
-      return m?.[1] ?? "";
-    };
-    expect(rule(".settings-row")).toMatch(/flex-wrap:\s*wrap/);
-    expect(rule(".settings-note")).toMatch(/flex-basis:\s*100%/);
-    expect(rule(".settings-row select")).toMatch(/max-width:\s*100%/);
-    expect(rule(".settings-row select")).not.toMatch(/min-width:\s*\d+rem/);
+    expect(settings).toMatch(/data-slot="settings-row"\s+className="flex [^"]*flex-wrap/);
+    expect(settings).toMatch(/className="basis-full /);
+    expect(settings).toMatch(/<span className="max-w-full">/);
+    // 選択欄の外枠も行の幅を超えない（固定の最小幅を付けない）
+    expect(settings.match(/size="sm"\s+className="max-w-full"/g)?.length).toBe(2);
+    expect(settings).not.toMatch(/min-w-[1-9]/);
   });
 
   it("狭い幅では、列を中身の最小幅で広げず、一覧の上の操作を折り返す", () => {
