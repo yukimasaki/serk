@@ -96,12 +96,10 @@ impl Client {
                 .replace('\n', " / ")
         );
         println!("  Windows Hello で本人確認してください");
-        let sig = hello::sign(
-            &self.key,
-            None,
-            &signed_message(request.as_bytes(), CHOICE_ONCE),
-        )
-        .map_err(|e| e.message)?;
+        // 確認のウィンドウを出さないので、開いた Windows Hello を前面に出す（#88。このプロセスが
+        // 前面に出る権利を持つときだけ効く）
+        let sig = hello::sign_unowned(&self.key, &signed_message(request.as_bytes(), CHOICE_ONCE))
+            .map_err(|e| e.message)?;
         let mut resend = req.clone();
         resend["approval"] = json!({
             "nonce": nonce,
