@@ -25,6 +25,9 @@ pub enum Error {
     /// KDF のパラメータが不正。
     #[error("鍵導出のパラメータが不正です")]
     InvalidKdfParams,
+    /// 鍵導出のコストが、対応する範囲（ADR 0012 の 2-2）の外にある。
+    #[error("鍵導出のコストが、対応する範囲の外です")]
+    KdfCostOutOfRange,
     /// 鍵導出に失敗した。
     #[error("鍵導出に失敗しました")]
     KeyDerivation,

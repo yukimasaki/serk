@@ -4,7 +4,7 @@
 //! 期待値を書き換えるのは、エンベロープのバージョンを上げるときだけにする。
 
 use crate::envelope::{Aad, NONCE_LEN, RecordKind};
-use crate::kdf::KdfParams;
+use crate::kdf::{KdfParams, MASTER_KDF_SALT_LEN, MasterKdfParams};
 
 /// 鍵導出の golden vector。
 pub struct KdfVector {
@@ -39,6 +39,43 @@ pub const KDF_VECTOR: KdfVector = KdfVector {
     parallelism: 1,
     master_key_hex: "5c0c3164888a2a39a904f1d69b19b3264b0ecdb39b3709dc4b51bf82149a3aed",
     auth_key_hex: "010894a39f8d1241bdfa5f0f9080ad00b3749357f6cd2df62706ad8a5cb7c417",
+};
+
+/// v2（第 2 段あり、ADR 0012）の鍵導出の golden vector。
+///
+/// 第 1 段は [`KDF_VECTOR`] と同じ入力を使う。Auth Key は [`KDF_VECTOR`] と同じ値になる。
+/// 期待値は、Rust の実装とは別に、Node.js の `crypto.argon2Sync`（OpenSSL の Argon2id）と
+/// HMAC-SHA256 で書いた HKDF で計算した。
+pub struct KdfV2Vector {
+    /// 第 2 段のソルト（16 バイト）。
+    pub master_salt_hex: &'static str,
+    pub master_memory_kib: u32,
+    pub master_iterations: u32,
+    pub master_parallelism: u32,
+    /// v2 の Master Key。
+    pub master_key_hex: &'static str,
+}
+
+impl KdfV2Vector {
+    /// テスト用の第 2 段のパラメータ（並列度 2 のレーンも通すため、第 1 段と違う値にしている）。
+    pub fn master_params(&self) -> MasterKdfParams {
+        let mut salt = [0u8; MASTER_KDF_SALT_LEN];
+        salt.copy_from_slice(&decode_hex(self.master_salt_hex));
+        MasterKdfParams {
+            memory_kib: self.master_memory_kib,
+            iterations: self.master_iterations,
+            parallelism: self.master_parallelism,
+            salt,
+        }
+    }
+}
+
+pub const KDF_V2_VECTOR: KdfV2Vector = KdfV2Vector {
+    master_salt_hex: "6d61737465722d6b64662d73616c7431",
+    master_memory_kib: 128,
+    master_iterations: 2,
+    master_parallelism: 2,
+    master_key_hex: "a8a5715f0a549e97fd9fbf75f5c607c4aefe1bb4e4ce418a6e6e18147ad2306a",
 };
 
 /// エンベロープの golden vector。
@@ -232,7 +269,7 @@ pub fn decode_hex(s: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::envelope::{Envelope, decrypt, encrypt_with_nonce};
-    use crate::kdf::derive_keys;
+    use crate::kdf::{derive_first_stage, derive_keys, derive_keys_v2};
     use crate::keys::{SecretKey, SymmetricKey};
 
     #[test]
@@ -242,6 +279,34 @@ mod tests {
         let keys = derive_keys(v.password.as_bytes(), &sk, &v.params()).unwrap();
         assert_eq!(hex::encode(keys.master_key.as_bytes()), v.master_key_hex);
         assert_eq!(hex::encode(keys.auth_key.as_bytes()), v.auth_key_hex);
+    }
+
+    #[test]
+    fn kdf_v2_golden_vector() {
+        let v1 = &KDF_VECTOR;
+        let v = &KDF_V2_VECTOR;
+        let sk = SecretKey::from_slice(&decode_hex(v1.secret_key_hex)).unwrap();
+        let keys = derive_keys_v2(
+            v1.password.as_bytes(),
+            &sk,
+            &v1.params(),
+            &v.master_params(),
+        )
+        .unwrap();
+        assert_eq!(hex::encode(keys.master_key.as_bytes()), v.master_key_hex);
+        // Auth Key は v1 と同じ値。
+        assert_eq!(hex::encode(keys.auth_key.as_bytes()), v1.auth_key_hex);
+
+        // 段を分けて呼んでも同じ値。v1 の Master Key も v1 の golden vector と一致する。
+        let stage = derive_first_stage(v1.password.as_bytes(), &sk, &v1.params()).unwrap();
+        assert_eq!(
+            hex::encode(stage.master_key_v1().unwrap().as_bytes()),
+            v1.master_key_hex
+        );
+        assert_eq!(
+            hex::encode(stage.master_key_v2(&v.master_params()).unwrap().as_bytes()),
+            v.master_key_hex
+        );
     }
 
     #[test]

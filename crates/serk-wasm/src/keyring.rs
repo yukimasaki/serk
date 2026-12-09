@@ -80,6 +80,15 @@ impl Keyring {
             vaults: BTreeMap::new(),
         }
     }
+
+    /// Master Key だけを持つ鍵束を作る（Auth Key は [`crate::KdfFirstStage`] から取り出す）。
+    pub(crate) fn from_master_key(master_key: MasterKey) -> Self {
+        Self {
+            master: Some(master_key),
+            auth: None,
+            vaults: BTreeMap::new(),
+        }
+    }
 }
 
 #[wasm_bindgen]
