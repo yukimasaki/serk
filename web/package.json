@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "bun run wasm && vite",
     "build": "bun run wasm && tsc --noEmit && vite build",
+    "postbuild": "test -s dist/THIRD-PARTY-NOTICES.txt || (echo '第三者ライセンスの一覧がありません。docs/release.md の「第三者ライセンスの一覧」で作ってください' >&2; exit 1)",
     "build:approval": "tsc --noEmit -p tsconfig.approval.json && vite build --config vite.approval.config.ts",
     "preview": "vite preview",
     "typecheck": "bun run wasm && tsc --noEmit",

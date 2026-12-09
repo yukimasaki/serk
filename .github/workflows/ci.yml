@@ -158,6 +158,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about@0.9.3
+      # 拡張のバンドルには、WebUI と共有するコード（web/src）の依存も入りうるので、web の npm のパッケージも数える
+      - name: bun install（web。一覧のため）
+        working-directory: web
+        run: bun install --frozen-lockfile
       - name: 第三者ライセンスの一覧を作る
         working-directory: .
         run: bun third-party/generate.mjs --profile extension --out extension/public/THIRD-PARTY-NOTICES.txt

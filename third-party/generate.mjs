@@ -127,7 +127,7 @@ function rustPart({ crate, target, features }) {
   const dir = join(ROOT, "crates", crate);
   const out = mkdtempSync(join(tmpdir(), "serk-about-"));
   const file = join(out, "about.json");
-  const args = ["about", "generate", "--format", "json", "-c", CONFIG, "--target", target, "-o", file];
+  const args = ["about", "generate", "--format", "json", "-c", CONFIG, "--target", target, "-o", file, "--fail", "--locked"];
   if (features) args.push("--features", features);
   const r = spawnSync("cargo", args, { cwd: dir, encoding: "utf8" });
   if (r.status !== 0) {
@@ -184,14 +184,41 @@ function licenseText(dir) {
   return texts.join("\n\n");
 }
 
+// バンドルにコードが入る devDependencies（ビルドの道具が出力に書き込むもの）。そのパッケージだけを数え、依存はたどらない。
+// 出力を見て確かめた：Tailwind の preflight（CSS）、WXT の content script のランタイム、Vite の modulepreload の polyfill
+const BUNDLED_DEV = { web: ["tailwindcss", "vite"], extension: ["tailwindcss", "wxt"] };
+
+const MIT_TEXT = (author) => `MIT License
+
+Copyright (c) ${author}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.`;
+
 function npmPart(project, accepted, problems) {
   const projectDir = join(ROOT, project);
   const root = readJson(join(projectDir, "package.json"));
   if (!existsSync(join(projectDir, "node_modules"))) fail(`${project}/node_modules がありません。bun install --frozen-lockfile を先に流してください`);
   const seen = new Map();
   const queue = Object.keys(root.dependencies ?? {}).map((name) => ({ name, from: projectDir }));
+  for (const name of BUNDLED_DEV[project] ?? []) queue.push({ name, from: projectDir, shallow: true });
   while (queue.length > 0) {
-    const { name, from } = queue.shift();
+    const { name, from, shallow } = queue.shift();
     const dir = findPackageDir(name, from, projectDir);
     if (!dir) {
       // 入れられなかった任意の依存（別の OS 向けのバイナリなど）は数えない。本番の依存が見つからないときは落とす
@@ -201,6 +228,7 @@ function npmPart(project, accepted, problems) {
     if (seen.has(dir)) continue;
     const pkg = readJson(join(dir, "package.json"));
     seen.set(dir, pkg);
+    if (shallow) continue;
     const next = { ...pkg.dependencies, ...pkg.optionalDependencies };
     for (const dep of Object.keys(next)) queue.push({ name: dep, from: dir });
     for (const dep of Object.keys(pkg.peerDependencies ?? {})) {
@@ -227,7 +255,12 @@ function npmPart(project, accepted, problems) {
       problems.push(`${project}: ${label} のライセンス（${expression}）は許していません`);
       continue;
     }
-    const text = licenseText(dir);
+    let text = licenseText(dir);
+    // ライセンスのファイルを同梱しない MIT のパッケージ（wxt など）は、package.json の著者名で標準の MIT の文を作る
+    if (!text && picked.length === 1 && picked[0] === "MIT") {
+      const author = typeof pkg.author === "string" ? pkg.author.replace(/\s*[<(].*$/, "") : pkg.author?.name;
+      if (author) text = `${MIT_TEXT(author)}\n\n(The package does not ship a license file; this text is generated from its package.json.)`;
+    }
     if (!text) {
       problems.push(`${project}: ${label} にライセンスのファイルがありません`);
       continue;
