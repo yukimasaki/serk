@@ -432,10 +432,42 @@ fn webview_preview() -> Result<usize, String> {
     println!("  開かせなかった新しい窓: {}", r.new_windows_blocked);
     println!("  取り消したダウンロード: {}", r.downloads_canceled);
     println!("  断った権限の要求: {}", r.permissions_denied);
-    println!("  実行環境のプロセスの異常: {}", r.process_failures);
     match &r.failure_report_folder {
         Some(f) => println!("  クラッシュダンプのフォルダ: {f}"),
         None => println!("  クラッシュダンプのフォルダ: 取れません（実行環境が古い）"),
     }
-    Ok(0)
+    // 画面を出せなかった・落ちた・応答を設定できなかったことは、失敗として数える
+    let mut failed = 0;
+    match r.entry_loaded {
+        Some(true) => println!("[OK] 仮の画面を読み込めた"),
+        Some(false) => {
+            failed += 1;
+            println!("[NG] 仮の画面を読み込めませんでした");
+        }
+        None => {
+            failed += 1;
+            println!("[NG] 仮の画面の読み込みが終わる前に窓が閉じました");
+        }
+    }
+    if r.process_failures == 0 {
+        println!("[OK] 実行環境のプロセスの異常は無かった");
+    } else {
+        failed += 1;
+        println!("[NG] 実行環境のプロセスの異常: {} 回", r.process_failures);
+    }
+    if r.response_failures == 0 {
+        println!("[OK] すべての要求に応答を設定できた");
+    } else {
+        failed += 1;
+        println!(
+            "[NG] 応答を設定できなかった要求: {} 件",
+            r.response_failures
+        );
+    }
+    // 仮の画面には、同じオリジンの埋め込んでいないパスの画像があるので、403 を返したはず
+    if r.denied == 0 {
+        failed += 1;
+        println!("[NG] 埋め込んでいないパスへの要求を 1 件も断っていません");
+    }
+    Ok(failed)
 }

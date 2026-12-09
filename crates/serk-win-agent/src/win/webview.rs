@@ -25,18 +25,18 @@ use std::sync::mpsc;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-    ICoreWebView2, ICoreWebView2_4, ICoreWebView2Controller, ICoreWebView2Environment,
-    ICoreWebView2Environment10, ICoreWebView2Environment11, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2Settings, ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5,
-    ICoreWebView2Settings6, ICoreWebView2Settings8,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_WEB_ERROR_STATUS,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, ICoreWebView2, ICoreWebView2_4, ICoreWebView2Controller,
+    ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2Environment11,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings, ICoreWebView2Settings3,
+    ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DownloadStartingEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, WebResourceRequestedEventHandler,
-    take_pwstr,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
@@ -170,6 +170,10 @@ pub struct PreviewReport {
     pub permissions_denied: u32,
     /// 実行環境のプロセスの異常の知らせの数。
     pub process_failures: u32,
+    /// 応答を設定できなかった要求の数（中身の無い 403 に替えたか、窓を閉じた）。
+    pub response_failures: u32,
+    /// 最初のページ（[`ENTRY_URL`]）を読み込めたか。ナビゲーションが終わる前に窓が閉じたら `None`。
+    pub entry_loaded: Option<bool>,
     /// クラッシュダンプが書かれるフォルダ（`ICoreWebView2Environment11::FailureReportFolderPath`）。
     /// 実行環境が古くて取れなければ `None`。
     pub failure_report_folder: Option<String>,
@@ -331,6 +335,8 @@ struct Counters {
     downloads_canceled: Rc<Cell<u32>>,
     permissions_denied: Rc<Cell<u32>>,
     process_failures: Rc<Cell<u32>>,
+    response_failures: Rc<Cell<u32>>,
+    entry_loaded: Rc<Cell<Option<bool>>>,
 }
 
 impl Counters {
@@ -345,6 +351,8 @@ impl Counters {
             downloads_canceled: self.downloads_canceled.get(),
             permissions_denied: self.permissions_denied.get(),
             process_failures: self.process_failures.get(),
+            response_failures: self.response_failures.get(),
+            entry_loaded: self.entry_loaded.get(),
         }
     }
 }
@@ -557,6 +565,38 @@ fn uri_of(f: impl FnOnce(*mut WvPwstr) -> windows_wv::core::Result<()>) -> Strin
     }
 }
 
+/// 要求に応答を設定する。埋め込んだファイルを返したら `None`、断ったら（403）その URI を返す。
+fn answer_request(
+    environment: &ICoreWebView2Environment,
+    args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2WebResourceRequestedEventArgs,
+) -> windows_wv::core::Result<Option<String>> {
+    // SAFETY: 窓のスレッドで呼ばれるイベントの引数
+    let request = unsafe { args.Request()? };
+    // SAFETY: 同上
+    let uri = uri_of(|p| unsafe { request.Uri(p) });
+    let (asset, denied) = match route_request(&uri, PLACEHOLDER_ASSETS) {
+        Route::Serve(a) => (Some(a), None),
+        Route::Deny => (None, Some(uri)),
+    };
+    let resp = response(environment, asset)?;
+    // SAFETY: 同上
+    unsafe { args.SetResponse(&resp)? };
+    Ok(denied)
+}
+
+/// 窓に閉じる知らせを送る（コールバックの中では窓を壊さない。設計書の 10）。
+fn close_later(raw: isize) {
+    // SAFETY: 窓が既に無ければ PostMessageW が失敗するだけ
+    let _ = unsafe {
+        PostMessageW(
+            Some(HWND(raw as *mut c_void)),
+            WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    };
+}
+
 /// ハンドラーを付ける（設計書の 5-3）。
 fn add_handlers(
     webview: &ICoreWebView2,
@@ -571,26 +611,30 @@ fn add_handlers(
         let environment = environment.clone();
         let served = Rc::clone(&counters.served);
         let denied = Rc::clone(&counters.denied);
+        let failures = Rc::clone(&counters.response_failures);
+        let raw = hwnd.0 as isize;
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
-            // SAFETY: 窓のスレッドで呼ばれるイベントの引数
-            let request = unsafe { args.Request()? };
-            // SAFETY: 同上
-            let uri = uri_of(|p| unsafe { request.Uri(p) });
-            let asset = match route_request(&uri, PLACEHOLDER_ASSETS) {
-                Route::Serve(a) => {
-                    bump(&served);
-                    Some(a)
-                }
-                Route::Deny => {
+            match answer_request(&environment, &args) {
+                // 数えるのは、応答を設定できたあとだけ
+                Ok(Some(uri)) => {
                     bump(&denied);
                     println!("  断った要求: {uri}");
-                    None
                 }
-            };
-            let resp = response(&environment, asset)?;
-            // SAFETY: 同上
-            unsafe { args.SetResponse(&resp) }
+                Ok(None) => bump(&served),
+                Err(_) => {
+                    // 応答を設定できないと、WebView2 が既定の取得（ネットワーク）に進むおそれがある。
+                    // 中身の無い 403 をもう一度だけ試し、それも設定できなければ窓を閉じて止める
+                    let fallback = response(&environment, None)
+                        // SAFETY: 窓のスレッドで呼ばれるイベントの引数
+                        .and_then(|r| unsafe { args.SetResponse(&r) });
+                    bump(&failures);
+                    if fallback.is_err() {
+                        close_later(raw);
+                    }
+                }
+            }
+            Ok(())
         }));
         // SAFETY: このスレッドで作った WebView
         unsafe {
@@ -639,6 +683,34 @@ fn add_handlers(
                 .add_FrameNavigationStarting(&frame_handler, &mut token)
                 .map_err(e("add_FrameNavigationStarting"))?;
         }
+    }
+
+    // 最初のページ（ENTRY_URL）を読み込めたか
+    {
+        let loaded = Rc::clone(&counters.entry_loaded);
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut ok = windows_wv::core::BOOL::default();
+            // SAFETY: 窓のスレッドで呼ばれるイベントの引数
+            unsafe { args.IsSuccess(&mut ok)? };
+            // 最初の 1 回だけを記録する（ほかのナビゲーションは取り消すので、届いても失敗になる）
+            if loaded.get().is_none() {
+                loaded.set(Some(ok.as_bool()));
+                if !ok.as_bool() {
+                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                    // SAFETY: 同上
+                    let _ = unsafe { args.WebErrorStatus(&mut status) };
+                    println!(
+                        "  最初のページを読み込めません: WebErrorStatus {}",
+                        status.0
+                    );
+                }
+            }
+            Ok(())
+        }));
+        // SAFETY: このスレッドで作った WebView
+        unsafe { webview.add_NavigationCompleted(&handler, &mut token) }
+            .map_err(e("add_NavigationCompleted"))?;
     }
 
     // 新しい窓を開かせない（Handled にして、NewWindow を渡さない）
@@ -697,15 +769,7 @@ fn add_handlers(
             println!("  実行環境のプロセスの異常: 種類 {}", kind.0);
             if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
                 // コールバックの中では窓を壊さず、閉じる知らせを送るだけにする（設計書の 10）
-                // SAFETY: 窓が既に無ければ PostMessageW が失敗するだけ
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(raw as *mut c_void)),
-                        WM_CLOSE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
+                close_later(raw);
             }
             Ok(())
         }));

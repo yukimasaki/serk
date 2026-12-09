@@ -58,6 +58,7 @@ const PLACEHOLDER_HTML: &str = "<!DOCTYPE html>
 <li><a href=\"https://example.com/\">外のページへのリンク</a>（開かないこと）</li>
 <li><a href=\"https://example.com/\" target=\"_blank\">新しい窓で開くリンク</a>（開かないこと）</li>
 <li><img src=\"https://example.com/favicon.ico\" alt=\"外の画像（出ないこと）\"></li>
+<li><img src=\"/missing.png\" alt=\"同じオリジンの、埋め込んでいない画像（出ないこと。403 を返す）\"></li>
 </ul>
 <p>右クリックのメニュー、F12（DevTools）、F5（読み込み直し）、Ctrl+P（印刷）も効かないことを確かめてください。</p>
 <p>確かめたら、窓を閉じてください。</p>
