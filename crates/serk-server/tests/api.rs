@@ -4153,3 +4153,67 @@ async fn filtered_sync_with_reduced_source_limit_is_complete() {
     assert_eq!(items, expected_items);
     assert_eq!(deleted, expected_deleted);
 }
+
+/// Vault Key をローテーションしたあと、範囲の Vault に絞った差分同期で、新しい鍵の世代
+/// （`key_epoch`）とラップ済み鍵が届く。拡張はそれで鍵が替わったことに気づく（ADR 0014 の 2）。
+#[tokio::test]
+async fn filtered_sync_delivers_the_rotated_key() {
+    let app = app().await;
+    let (c, token) = signup(&app, "extrotate@example.com").await;
+    let old_a = create_vault(&app, &c, &token, "a").await;
+    let old_b = create_vault(&app, &c, &token, "b").await;
+    create_item(&app, &token, &old_a, "a", "ia", "secret-a").await;
+    create_item(&app, &token, &old_b, "b", "ib", "secret-b").await;
+    let issued = issue_extension(&app, &token, &["a"], None).await;
+    let ext = issued.body["access_token"].as_str().unwrap().to_owned();
+
+    // 拡張が、範囲の Vault を最後まで同期した。
+    let first = app
+        .call(
+            Method::GET,
+            "/api/v1/sync?since=0&vault_ids=a",
+            Some(&ext),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.raw);
+    assert_eq!(first.body["vaults"][0]["key_epoch"], 1);
+    let cursor = first.body["cursor"].as_i64().unwrap();
+
+    // ほかの端末が、a と b の Vault Key をローテーションした。
+    let mut new_a = None;
+    for (vault, item, old) in [("a", "ia", &old_a), ("b", "ib", &old_b)] {
+        let (new, res) = begin_rotation(&app, &c, &token, vault, 2).await;
+        assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+        let res = stage_item(&app, &token, old, &new, vault, item).await;
+        assert!(res.status.is_success(), "{}", res.raw);
+        let res = commit_rotation(&app, &token, vault).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        if vault == "a" {
+            new_a = Some(new);
+        }
+    }
+    let new_a = new_a.unwrap();
+
+    // 続きの差分同期で、a の新しい鍵の世代とラップ済み鍵、暗号化し直したアイテムが届く。
+    // b は届かない。
+    let res = app
+        .call(
+            Method::GET,
+            &format!("/api/v1/sync?since={cursor}&vault_ids=a"),
+            Some(&ext),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(ids(&res.body, "vaults"), ["a"]);
+    let vault = &res.body["vaults"][0];
+    assert_eq!(vault["key_epoch"], 2);
+    let wrapped: Envelope = vault["wrapped_key"].as_str().unwrap().parse().unwrap();
+    let unwrapped = unwrap_vault_key(&c.master_key, "a", 2, &wrapped).unwrap();
+    assert_eq!(unwrapped.as_bytes(), new_a.as_bytes());
+    assert_eq!(ids(&res.body, "items"), ["ia"]);
+    assert_eq!(secret_of_item(&new_a, &res.body["items"][0]), "secret-a");
+}
