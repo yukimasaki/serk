@@ -178,8 +178,24 @@ pub enum AgentCommand {
     },
     /// 指定した識別子のアカウントの鍵を、エージェントから消す（`serk purge` で消せなかったとき）。
     Forget {
-        /// `serk purge` が表示したアカウントの識別子。
-        tag: String,
+        /// `serk purge` が表示したアカウントの識別子。`--user-mode` では、省略するとログイン中のアカウント。
+        tag: Option<String>,
+        /// サービスではなく、サービスモードに移る前の user モードのエージェントから消す。
+        #[arg(long)]
+        user_mode: bool,
+    },
+    /// user モードのエージェントに預けた鍵とポリシーを、Windows のサービス（サービスモード）へ移す。
+    ///
+    /// 鍵はマスターパスワードと Secret Key から作り直してサービスに預け、サービスが持っていることを
+    /// 確かめてから、user モードのエージェントの鍵を消す。
+    Migrate {
+        /// 移すポリシー（policy.json）のパス。省略すると、user モードのエージェントのもの
+        /// （%LOCALAPPDATA%\serk\agent\policy.json）を、サービスにまだポリシーが無いときだけ移す。
+        #[arg(long, conflicts_with = "no_policy")]
+        policy: Option<std::path::PathBuf>,
+        /// ポリシーを移さない。
+        #[arg(long)]
+        no_policy: bool,
     },
 }
 
@@ -391,6 +407,7 @@ fn describe(cmd: &Command) -> String {
         Command::Inject(_) => "inject".to_owned(),
         Command::Check(_) => "check".to_owned(),
         Command::Apply(a) => format!("apply {}", a.target),
+        Command::Agent(AgentCommand::Migrate { .. }) => "agent migrate".to_owned(),
         Command::Agent(_) => "agent".to_owned(),
         Command::Purge(_) => "purge".to_owned(),
     };
@@ -444,7 +461,12 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         )?,
         Command::Check(a) => exec::check(&ctx, &a)?,
         Command::Apply(a) => exec::apply(&ctx, &a.config, &a.target, a.only.as_deref(), a.dry_run)?,
-        Command::Agent(AgentCommand::Forget { tag }) => session::agent_forget(&ctx, &tag)?,
+        Command::Agent(AgentCommand::Forget { tag, user_mode }) => {
+            session::agent_forget(&ctx, tag.as_deref(), user_mode)?
+        }
+        Command::Agent(AgentCommand::Migrate { policy, no_policy }) => {
+            session::agent_migrate(&ctx, policy.as_deref(), no_policy)?
+        }
         Command::Agent(AgentCommand::SetPolicy { path, version }) => {
             session::agent_set_policy(&ctx, &path, version)?
         }
@@ -456,6 +478,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 AgentCommand::ApprovePolicy => "approve-policy",
                 AgentCommand::Forget { .. } => "forget",
                 AgentCommand::SetPolicy { .. } => "set-policy",
+                AgentCommand::Migrate { .. } => "migrate",
             },
         )?,
         Command::Purge(a) => session::purge(&ctx, a.yes)?,

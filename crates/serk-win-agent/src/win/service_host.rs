@@ -247,7 +247,9 @@ fn opener(agent: PathBuf, service_sid: String) -> Opener<ServicePlatform> {
         };
         let key = parse_enrollment(&enrollment, sid)?;
         // ポリシーは利用者が書けないフォルダから読む。解釈できなければ、緩いポリシーで動かさない
-        let policy = match svcdir::read_file(&dir, POLICY_FILE, &service_sid)? {
+        let policy_bytes = svcdir::read_file(&dir, POLICY_FILE, &service_sid)?;
+        let policy_present = policy_bytes.is_some();
+        let policy = match policy_bytes {
             Some(bytes) => {
                 PolicyConfig::from_json(&bytes).map_err(|e| format!("{POLICY_FILE}: {e}"))?
             }
@@ -258,7 +260,7 @@ fn opener(agent: PathBuf, service_sid: String) -> Opener<ServicePlatform> {
             svcdir::read_file(&dir, POLICY_VERSION_FILE, &service_sid)?.as_deref(),
         )?;
         Service::new(policy, None, ServicePlatform::new(dir, service_sid.clone()))
-            .into_signed(key, sid.to_string(), version)
+            .into_signed(key, sid.to_string(), version, policy_present)
             .map(Some)
     })
 }

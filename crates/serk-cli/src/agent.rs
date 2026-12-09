@@ -214,6 +214,9 @@ pub struct Status {
     /// サービスモードのポリシーの版番号（`set_policy` で上がる）。user モードと古いサービスは返さない。
     #[serde(default)]
     pub policy_version: Option<u64>,
+    /// サービスモードで、利用者のフォルダに policy.json があるか。user モードと古いサービスは返さない。
+    #[serde(default)]
+    pub policy_present: Option<bool>,
 }
 
 /// `unlock` の結果。
@@ -376,6 +379,8 @@ pub struct Link {
     /// サービスモードか（ブリッジを `--service` で起動する）。`pipe` は、サービスが `not_enrolled` を
     /// 返して user モードに切り替えたあとにだけ使う。
     service: bool,
+    /// サービスが `not_enrolled` を返したときに、user モードに切り替えてよいか（[`Link::pin_service_mode`]）。
+    user_fallback: bool,
 }
 
 struct Proc {
@@ -404,6 +409,7 @@ impl Link {
             next_id: 1,
             version: 1,
             service: false,
+            user_fallback: true,
         }
     }
 
@@ -414,6 +420,14 @@ impl Link {
             Self::new(bridge, pipe, caller).with_protocol_version(SERVICE_PROTOCOL_VERSION);
         link.service = true;
         link
+    }
+
+    /// サービスが `not_enrolled` を返しても、user モードに切り替えない（`serk agent migrate` 用）。
+    /// 切り替えずに [`AgentError::NotEnrolled`] を返す。サービスに送るつもりの鍵を、user モードの
+    /// エージェントに送らないため。
+    pub fn pin_service_mode(mut self) -> Self {
+        self.user_fallback = false;
+        self
     }
 
     /// いまサービスモードで話しているか（`not_enrolled` で user モードに切り替えたら `false`）。
@@ -520,7 +534,7 @@ impl Link {
     /// 切り替えて同じ要求を 1 回だけ送り直す（ADR 0011 の 7）。ほかの失敗では切り替えない。
     fn roundtrip(&mut self, mut req: Req<'_>) -> Result<Zeroizing<Vec<u8>>, AgentError> {
         match self.roundtrip_once(&mut req) {
-            Err(AgentError::NotEnrolled) if self.service => {
+            Err(AgentError::NotEnrolled) if self.service && self.user_fallback => {
                 self.leave_service_mode();
                 req.approval = None;
                 self.roundtrip_once(&mut req)
@@ -642,6 +656,9 @@ impl Link {
     pub fn ping(&mut self) -> Result<(), AgentError> {
         let pong = self.roundtrip(Req::new("ping"))?;
         if self.service && not_enrolled_pong(&pong) {
+            if !self.user_fallback {
+                return Err(AgentError::NotEnrolled);
+            }
             self.leave_service_mode();
             self.roundtrip(Req::new("ping"))?;
         }

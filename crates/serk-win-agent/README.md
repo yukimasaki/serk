@@ -84,6 +84,8 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 CLI の `serk logout` と `serk purge` は、ログアウトの印を保存してエージェントをロックしてから、アカウントの識別子で
 始まる鍵（`key_prefix` に `<識別子>:`）を消させる（ロック中なので承認は求めない）。`purge` で消せなかったときは、
 `account.json` を消したあとでも `serk agent forget <識別子>` で、そのアカウントの鍵だけを消せる。
+サービスが登録された端末で、サービスモードに移る前の user モードのエージェントから消すときは `--user-mode` を付ける
+（識別子を省くと、ログイン中のアカウント。消せたら `account.json` の `agent.user_mode_keys` を `false` にする）。
 
 ```text
 → {"v":1,"id":1,"cmd":"forget_keys","key_prefix":"0a1b2c3d4e5f:","declared_caller":{...}}
@@ -151,7 +153,7 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - 承認の鍵を登録していない利用者には、`ping`（`"enrolled":false`）以外のすべてに `not_enrolled` を返す
 - `ping` の結果に `mode`（`service`／`user`）が入る。`status` の `unlock_method` は `signed`
 - `approve_policy` は `unsupported`。ポリシーは利用者が書けないフォルダから読み、MAC を使わずに信頼する。
-  ポリシーを変えるのは `set_policy`（下の「ポリシーの変更」）。`status` の `policy_version` に今の版番号が出る
+  ポリシーを変えるのは `set_policy`（下の「ポリシーの変更」）。`status` の `policy_version` に今の版番号が出る。`policy_present` は、利用者のフォルダに `policy.json` があるか（`enroll --policy` で置いたものを含む。版番号は 0 のまま）
 - `shutdown` はサービスを止めず、その利用者をロックするだけ（`"shutting_down":false`）
 
 ### 登録・インストーラー・自己テスト
@@ -318,6 +320,15 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
   アカウントと、サービスモードで再ログインしたアカウントも含む）、サービスモードで話していても、`serk lock`・`serk logout`・
   `serk purge` は user モードのエージェントにもロックと鍵の削除（鍵や平文を含まない要求）を送る。サービスと user モードの
   削除は、片方が失敗しても両方を試し、失敗したほうを知らせる。`serk logout` で両方から消せたら記録を消す
+- 移行（#45）：`serk agent migrate` は、user モードのエージェントに預けた鍵とポリシーをサービスへ移す。サービスの接続で `ping` し、
+  サービスがこの利用者を登録していると答えたときだけ進む（移行のあいだは user モードに切り替えない）。サービスに何か送る前に、
+  user モードの `policy.json` の形を確かめ、マスターパスワードと Secret Key（user モードの端末鍵で戻し、戻せなければ聞く）から
+  鍵を作り直してキャッシュの鍵と照らす。ポリシーは、サービスにまだ無い（`status` の `policy_present` が `false`）ときか `--policy` を指定したときだけ `set_policy` で
+  送る（`--no-policy` で送らない。既定のときは、確かめたときの版 + 1 を付け、あいだに入ったポリシーを上書きしない）。続けてサービスを解錠して鍵を預け、サービスで封印した Secret Key を戻して一致を確かめ、
+  `status` で鍵の数を確かめてから、`account.json` を書き、user モードのエージェントをロックしてこのアカウントの鍵を消す。
+  消せたら `agent.user_mode_keys` を `false` にする。消せなかったら `true` のまま残し、`serk agent forget --user-mode` を案内する。
+  `account.json` は書くたびに、そのロックの中で読み直し、始めたときと同じアカウントでログイン中のときだけ書く。やり直したとき、
+  前の移行で鍵を預け終えていれば（`agent.sealed_by_service`）、サービスで控えを戻せることと鍵の数を確かめて、削除から続ける
 - 制限：CLI は、サービスの登録を確かめる `sc.exe` と `reg.exe` を `C:\Windows\System32` から起動する（利用者が変えられる
   環境変数や `PATH` からシステムのフォルダを探さないため）。Windows を `C:` 以外のドライブに入れた端末では、サービスの有無を
   確かめられず、エージェントの操作（`serk login`・`unlock`・`read` など）が失敗する。サービスを入れていない user モードの
