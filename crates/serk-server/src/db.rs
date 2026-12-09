@@ -641,7 +641,7 @@ async fn layer_one_account(
         }
         // 旧い検証子は、DB ファイルの空きページ（VACUUM で消す）と WAL（切り詰めで消す）に残りうる。
         // どちらの印も、置き換えたのと同じトランザクションで書く。
-        write_setting(&mut tx, VACUUM_PENDING_KEY, &[1]).await?;
+        mark_vacuum_pending(&mut tx).await?;
         mark_wal_pending(&mut tx).await?;
         tx.commit().await?;
         return Ok(true);
@@ -658,10 +658,7 @@ const WAL_PENDING_KEY: &str = "wal_checkpoint_pending";
 /// 印の値は書くたびに変わる乱数にする。切り詰めたあとに印を消すときは、切り詰める前に読んだ値と
 /// 同じときだけ消すので、そのあいだに別の切り替えが書いた印は残る。
 pub async fn mark_wal_pending(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::Error> {
-    let mut token = [0u8; 16];
-    getrandom::getrandom(&mut token)
-        .map_err(|_| sqlx::Error::Protocol("乱数の取得に失敗しました".into()))?;
-    write_setting(tx, WAL_PENDING_KEY, &token).await
+    write_setting(tx, WAL_PENDING_KEY, &random_token()?).await
 }
 
 /// 印の値が `read`（切り詰める前に読んだ値）のときだけ印を消す。あいだに別の切り替えが書いた印は
@@ -715,6 +712,42 @@ pub async fn checkpoint_if_pending(
 }
 const VACUUM_PENDING_KEY: &str = "vacuum_pending";
 
+/// 書くたびに変わる 16 バイトの乱数（印の値に使う）。
+fn random_token() -> Result<[u8; 16], sqlx::Error> {
+    let mut token = [0u8; 16];
+    getrandom::getrandom(&mut token)
+        .map_err(|_| sqlx::Error::Protocol("乱数の取得に失敗しました".into()))?;
+    Ok(token)
+}
+
+/// 「VACUUM が要る」印を書く。値は書くたびに変わる乱数にし、VACUUM の前に読んだ値と同じときだけ
+/// 消す（[`clear_vacuum_pending`]）。VACUUM のあいだに別のプロセスが検証子へ層を重ねて書いた印は、
+/// その分の旧い値をまだ消していないので残る。
+pub async fn mark_vacuum_pending(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::Error> {
+    write_setting(tx, VACUUM_PENDING_KEY, &random_token()?).await
+}
+
+/// 「VACUUM が要る」印の値が `read`（VACUUM の前に読んだ値）のときだけ消す。消したら `true`。
+pub async fn clear_vacuum_pending(
+    tx: &mut Transaction<'_, Sqlite>,
+    read: &[u8],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query("DELETE FROM server_settings WHERE key = ? AND value = ?")
+        .bind(VACUUM_PENDING_KEY)
+        .bind(read)
+        .execute(&mut **tx)
+        .await
+        .map(|r| r.rows_affected() > 0)
+}
+
+/// 「VACUUM が要る」印の値（無ければ `None`）。
+pub async fn vacuum_pending(pool: &SqlitePool) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+        .bind(VACUUM_PENDING_KEY)
+        .fetch_optional(pool)
+        .await
+}
+
 /// DB を作り直し（`VACUUM`）、空きページに残った旧い値を消す（ADR 0012 の 8 節）。
 ///
 /// `secure_delete` は、有効にしたあとに消したり置き換えたりした値しかゼロで上書きしない。
@@ -730,9 +763,9 @@ const VACUUM_PENDING_KEY: &str = "vacuum_pending";
 pub async fn vacuum_if_needed(pool: &SqlitePool) -> anyhow::Result<bool> {
     let mut tx = begin_write(pool).await?;
     let done = read_setting(&mut tx, VACUUMED_KEY).await?.is_some();
-    let pending = read_setting(&mut tx, VACUUM_PENDING_KEY).await?.is_some();
+    let pending = read_setting(&mut tx, VACUUM_PENDING_KEY).await?;
     tx.commit().await?;
-    if done && !pending {
+    if done && pending.is_none() {
         return Ok(false);
     }
     tracing::info!("DB を作り直し（VACUUM）、空きページに残った旧い値を消します");
@@ -745,10 +778,10 @@ pub async fn vacuum_if_needed(pool: &SqlitePool) -> anyhow::Result<bool> {
     }
     let mut tx = begin_write(pool).await?;
     write_setting(&mut tx, VACUUMED_KEY, &[1]).await?;
-    sqlx::query("DELETE FROM server_settings WHERE key = ?")
-        .bind(VACUUM_PENDING_KEY)
-        .execute(&mut *tx)
-        .await?;
+    // VACUUM の前に読んだ印だけを消す（あいだに書かれた印は残し、次の起動でもう一度作り直す）。
+    if let Some(read) = &pending {
+        clear_vacuum_pending(&mut tx, read).await?;
+    }
     tx.commit().await?;
     checkpoint_or_warn(pool, "VACUUM", CheckpointMode::Startup).await;
     Ok(true)

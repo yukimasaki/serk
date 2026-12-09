@@ -1674,3 +1674,35 @@ async fn running_checkpoint_does_not_wait_for_readers() {
     pool.close().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 「VACUUM が要る」印は、VACUUM の前に読んだ値のときだけ消す。VACUUM のあいだに別のプロセスが
+/// 層を重ねて書いた印は残り、次の起動でもう一度作り直す。
+#[tokio::test]
+async fn vacuum_pending_mark_is_cleared_only_for_the_value_read() {
+    let pool = db::connect_in_memory().await.unwrap();
+    start(&pool, None).await;
+    let mark = |pool: SqlitePool| async move {
+        let mut tx = db::begin_write(&pool).await.unwrap();
+        db::mark_vacuum_pending(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    mark(pool.clone()).await;
+    let first = db::vacuum_pending(&pool).await.unwrap().unwrap();
+    // VACUUM のあいだに、別のプロセスが層を重ねて印を書いた。
+    mark(pool.clone()).await;
+    let mut tx = db::begin_write(&pool).await.unwrap();
+    assert!(!db::clear_vacuum_pending(&mut tx, &first).await.unwrap());
+    tx.commit().await.unwrap();
+    let second = db::vacuum_pending(&pool).await.unwrap().unwrap();
+    assert_ne!(first, second);
+    // 読んだ値なら消す。
+    let mut tx = db::begin_write(&pool).await.unwrap();
+    assert!(db::clear_vacuum_pending(&mut tx, &second).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(db::vacuum_pending(&pool).await.unwrap(), None);
+
+    // 印が残ったまま起動すると、作り直して消す。
+    mark(pool.clone()).await;
+    start(&pool, None).await;
+    assert_eq!(db::vacuum_pending(&pool).await.unwrap(), None);
+}
