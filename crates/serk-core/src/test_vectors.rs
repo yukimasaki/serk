@@ -262,6 +262,549 @@ pub const SECRET_KEY_TEXT_REJECTED: &[&str] = &[
     "\u{212a}AAAA-AAAAA-AAAAA-AAAAA-AAAAA-A",
 ];
 
+/// URL の照合（ADR 0014 の 3）の golden vector。1 本のアイテム URL とページ URL の組。
+///
+/// `expected` は `Some("host")`（ホストが完全に一致）、`Some("domain")`（登録可能ドメインだけが一致）、
+/// `None`（候補にしない）。ネイティブと WASM の両方のテストで同じ表を検証する。
+pub struct UrlMatchVector {
+    pub item: &'static str,
+    pub host_only: bool,
+    pub page: &'static str,
+    pub expected: Option<&'static str>,
+}
+
+const fn um(
+    item: &'static str,
+    host_only: bool,
+    page: &'static str,
+    expected: Option<&'static str>,
+) -> UrlMatchVector {
+    UrlMatchVector {
+        item,
+        host_only,
+        page,
+        expected,
+    }
+}
+
+pub const URL_MATCH_VECTORS: &[UrlMatchVector] = &[
+    // 完全一致と登録可能ドメイン（パス・クエリ・フラグメント・ユーザー情報は比べない）
+    um(
+        "https://example.com/login",
+        false,
+        "https://example.com/other?x=1#y",
+        Some("host"),
+    ),
+    um(
+        "https://login.example.com",
+        false,
+        "https://www.example.com",
+        Some("domain"),
+    ),
+    um(
+        "https://example.com",
+        false,
+        "https://www.example.com",
+        Some("domain"),
+    ),
+    um(
+        "https://www.example.com",
+        false,
+        "https://example.com",
+        Some("domain"),
+    ),
+    um(
+        "https://EXAMPLE.com",
+        false,
+        "https://user:pw@example.COM/",
+        Some("host"),
+    ),
+    um("https://example.com", false, "https://example.org", None),
+    um(
+        "https://example.com",
+        false,
+        "https://example.com.evil.test",
+        None,
+    ),
+    um(
+        "https://example.com",
+        false,
+        "https://evilexample.com",
+        None,
+    ),
+    um("https://example.com", false, "https://notexample.com", None),
+    // アイテムごとの「ホストが一致したときだけ」
+    um(
+        "https://login.example.com",
+        true,
+        "https://www.example.com",
+        None,
+    ),
+    um(
+        "https://login.example.com",
+        true,
+        "https://login.example.com",
+        Some("host"),
+    ),
+    // スキーム
+    um("https://example.com", false, "http://example.com", None),
+    um(
+        "http://example.com",
+        false,
+        "http://example.com",
+        Some("host"),
+    ),
+    um(
+        "http://example.com",
+        false,
+        "https://example.com",
+        Some("host"),
+    ),
+    um(
+        "http://example.com",
+        false,
+        "https://www.example.com",
+        Some("domain"),
+    ),
+    um("https://example.com", false, "file:///etc/passwd", None),
+    um(
+        "https://example.com",
+        false,
+        "data:text/html,example.com",
+        None,
+    ),
+    um(
+        "https://example.com",
+        false,
+        "blob:https://example.com/uuid",
+        None,
+    ),
+    um(
+        "https://example.com",
+        false,
+        "chrome-extension://abcdef/page.html",
+        None,
+    ),
+    um("https://example.com", false, "javascript:alert(1)", None),
+    um("ftp://example.com", false, "https://example.com", None),
+    um("example.com", false, "https://example.com", None),
+    um("https://example.com", false, "not a url", None),
+    // 公開サフィックス（ICANN と PRIVATE の両方）
+    um(
+        "https://a.example.co.jp",
+        false,
+        "https://b.example.co.jp",
+        Some("domain"),
+    ),
+    um("https://example.co.jp", false, "https://other.co.jp", None),
+    um("https://co.jp", false, "https://co.jp", Some("host")),
+    um("https://co.jp", false, "https://example.co.jp", None),
+    um("https://example.co.jp", false, "https://co.jp", None),
+    um(
+        "https://alice.github.io",
+        false,
+        "https://bob.github.io",
+        None,
+    ),
+    um(
+        "https://alice.github.io",
+        false,
+        "https://www.alice.github.io",
+        Some("domain"),
+    ),
+    um("https://github.io", false, "https://alice.github.io", None),
+    um(
+        "https://github.io",
+        false,
+        "https://github.io",
+        Some("host"),
+    ),
+    // ワイルドカードと例外の規則（`*.ck` と `!www.ck`）
+    um("https://a.foo.ck", false, "https://b.foo.ck", None),
+    um(
+        "https://a.foo.ck",
+        false,
+        "https://x.a.foo.ck",
+        Some("domain"),
+    ),
+    um(
+        "https://www.ck",
+        false,
+        "https://sub.www.ck",
+        Some("domain"),
+    ),
+    // 一覧に無い TLD は、最後のラベルを公開サフィックスとみなす。ラベルが 1 つのホストは完全一致だけ
+    um(
+        "https://app.intranet.internal",
+        false,
+        "https://www.intranet.internal",
+        Some("domain"),
+    ),
+    um("https://intranet", false, "https://intranet", Some("host")),
+    um("https://intranet", false, "https://www.intranet", None),
+    // IP アドレスと localhost は完全一致だけ
+    um(
+        "https://192.168.0.10",
+        false,
+        "https://192.168.0.10",
+        Some("host"),
+    ),
+    um("https://192.168.0.10", false, "https://192.168.0.11", None),
+    um(
+        "https://192.168.0.10",
+        false,
+        "https://10.192.168.0.10",
+        None,
+    ),
+    um("https://[::1]", false, "https://[::1]/", Some("host")),
+    um("https://[::1]", false, "https://[::2]/", None),
+    um(
+        "http://localhost",
+        false,
+        "http://localhost:3000",
+        Some("host"),
+    ),
+    um("http://localhost", false, "http://app.localhost", None),
+    um(
+        "http://app.localhost",
+        false,
+        "http://other.localhost",
+        None,
+    ),
+    // 末尾が `.` のホストは完全一致だけ
+    um(
+        "https://example.com.",
+        false,
+        "https://www.example.com.",
+        None,
+    ),
+    um(
+        "https://example.com.",
+        false,
+        "https://example.com.",
+        Some("host"),
+    ),
+    // ポート：書いたときだけページの実際のポートと一致させる
+    um(
+        "https://example.com:8443",
+        false,
+        "https://example.com:8443/",
+        Some("host"),
+    ),
+    um(
+        "https://example.com:8443",
+        false,
+        "https://example.com",
+        None,
+    ),
+    um(
+        "https://example.com:8443",
+        false,
+        "https://www.example.com:8443",
+        Some("domain"),
+    ),
+    um(
+        "https://example.com:8443",
+        false,
+        "https://www.example.com:9000",
+        None,
+    ),
+    um(
+        "https://example.com:443",
+        false,
+        "https://example.com",
+        Some("host"),
+    ),
+    um(
+        "https://example.com:443",
+        false,
+        "https://example.com:8443",
+        None,
+    ),
+    um(
+        "https://example.com:443",
+        false,
+        "https://www.example.com:8443",
+        None,
+    ),
+    um(
+        "https://example.com",
+        false,
+        "https://example.com:8443",
+        Some("host"),
+    ),
+    um(
+        "http://example.com:80",
+        false,
+        "http://example.com:8080",
+        None,
+    ),
+    um(
+        "http://example.com:80",
+        false,
+        "https://example.com:80",
+        Some("host"),
+    ),
+    um(
+        "http://example.com:80",
+        false,
+        "http://example.com",
+        Some("host"),
+    ),
+    um(
+        "http://example.com:8080",
+        false,
+        "https://example.com",
+        None,
+    ),
+    um("https://[::1]:443", false, "https://[::1]:8443", None),
+    um(
+        "https://example.com:",
+        false,
+        "https://example.com:8443",
+        Some("host"),
+    ),
+    // 国際化ドメイン名は ASCII（Punycode）で照合する
+    um(
+        "https://日本語.example.jp",
+        false,
+        "https://xn--wgv71a119e.example.jp",
+        Some("host"),
+    ),
+    um(
+        "https://日本語.example.jp",
+        false,
+        "https://www.example.jp",
+        Some("domain"),
+    ),
+    um("https://example.com", false, "https://exаmple.com", None),
+    um("https://exаmple.com", false, "https://example.com", None),
+    um("https://公司.cn", false, "https://www.xn--55qx5d.cn", None),
+    um(
+        "https://www.公司.cn",
+        false,
+        "https://x.www.xn--55qx5d.cn",
+        Some("domain"),
+    ),
+    um(
+        "https://xn--55qx5d.cn",
+        false,
+        "https://xn--55qx5d.cn",
+        Some("host"),
+    ),
+];
+
+/// iframe の照合の golden vector。アイテムは URL を複数持てる。
+///
+/// `frame` が `None` のときはトップのページだけを照合する。
+pub struct FrameMatchVector {
+    pub items: &'static [&'static str],
+    pub host_only: bool,
+    pub top: &'static str,
+    pub frame: Option<&'static str>,
+    pub expected: Option<&'static str>,
+}
+
+pub const FRAME_MATCH_VECTORS: &[FrameMatchVector] = &[
+    // フレームなし・同じ origin のフレームは、ページとして照合する（登録可能ドメインも使う）
+    FrameMatchVector {
+        items: &["https://login.example.com"],
+        host_only: false,
+        top: "https://www.example.com/a",
+        frame: None,
+        expected: Some("domain"),
+    },
+    FrameMatchVector {
+        items: &["https://login.example.com"],
+        host_only: false,
+        top: "https://www.example.com/a",
+        frame: Some("https://www.example.com/b"),
+        expected: Some("domain"),
+    },
+    // 別の origin のフレームは、トップとフレームの両方にホストが完全に一致する URL が要る
+    FrameMatchVector {
+        items: &["https://login.example.com"],
+        host_only: false,
+        top: "https://www.example.com",
+        frame: Some("https://login.example.com"),
+        expected: None,
+    },
+    FrameMatchVector {
+        items: &["https://login.example.com", "https://www.example.com"],
+        host_only: false,
+        top: "https://www.example.com",
+        frame: Some("https://login.example.com"),
+        expected: Some("host"),
+    },
+    FrameMatchVector {
+        items: &["https://login.example.com", "https://www.example.com"],
+        host_only: true,
+        top: "https://www.example.com",
+        frame: Some("https://login.example.com"),
+        expected: Some("host"),
+    },
+    FrameMatchVector {
+        items: &["https://login.example.com", "https://www.example.com"],
+        host_only: false,
+        top: "https://evil.example.com",
+        frame: Some("https://login.example.com"),
+        expected: None,
+    },
+    FrameMatchVector {
+        items: &["https://login.example.com", "https://www.example.com"],
+        host_only: false,
+        top: "https://www.example.com",
+        frame: Some("https://evil.example.com"),
+        expected: None,
+    },
+    // 別の origin でも、ホストが同じでポートだけ違うフレームは、ポートを書いた URL が両方に合うときだけ
+    FrameMatchVector {
+        items: &["https://example.com:8443", "https://example.com"],
+        host_only: false,
+        top: "https://example.com",
+        frame: Some("https://example.com:8443"),
+        expected: Some("host"),
+    },
+    FrameMatchVector {
+        items: &["https://example.com:8443"],
+        host_only: false,
+        top: "https://example.com",
+        frame: Some("https://example.com:8443"),
+        expected: None,
+    },
+    // トップがダウングレードされた http なら、https の URL だけのアイテムは出さない
+    FrameMatchVector {
+        items: &["https://login.example.com", "https://www.example.com"],
+        host_only: false,
+        top: "http://www.example.com",
+        frame: Some("https://login.example.com"),
+        expected: None,
+    },
+    FrameMatchVector {
+        items: &["http://www.example.com", "https://login.example.com"],
+        host_only: false,
+        top: "http://www.example.com",
+        frame: Some("https://login.example.com"),
+        expected: Some("host"),
+    },
+    // 同じ登録可能ドメインでも、公開サフィックスの下で別の人が持つ origin には出さない
+    FrameMatchVector {
+        items: &["https://alice.github.io", "https://bob.example.com"],
+        host_only: false,
+        top: "https://alice.github.io",
+        frame: Some("https://bob.github.io"),
+        expected: None,
+    },
+    // フレームやトップが http・https 以外なら出さない
+    FrameMatchVector {
+        items: &["https://example.com"],
+        host_only: false,
+        top: "https://example.com",
+        frame: Some("about:blank"),
+        expected: None,
+    },
+    FrameMatchVector {
+        items: &["https://example.com"],
+        host_only: false,
+        top: "file:///x.html",
+        frame: None,
+        expected: None,
+    },
+    // 解釈できないアイテムの URL は無視する
+    FrameMatchVector {
+        items: &["???", "https://example.com"],
+        host_only: false,
+        top: "https://example.com",
+        frame: None,
+        expected: Some("host"),
+    },
+];
+
+/// 登録可能ドメインの golden vector（ホストは ASCII の小文字）。
+pub struct RegistrableVector {
+    pub host: &'static str,
+    pub expected: Option<&'static str>,
+}
+
+pub const REGISTRABLE_DOMAIN_VECTORS: &[RegistrableVector] = &[
+    RegistrableVector {
+        host: "example.com",
+        expected: Some("example.com"),
+    },
+    RegistrableVector {
+        host: "www.example.com",
+        expected: Some("example.com"),
+    },
+    RegistrableVector {
+        host: "a.b.example.co.jp",
+        expected: Some("example.co.jp"),
+    },
+    RegistrableVector {
+        host: "co.jp",
+        expected: None,
+    },
+    RegistrableVector {
+        host: "jp",
+        expected: None,
+    },
+    RegistrableVector {
+        host: "alice.github.io",
+        expected: Some("alice.github.io"),
+    },
+    RegistrableVector {
+        host: "www.alice.github.io",
+        expected: Some("alice.github.io"),
+    },
+    RegistrableVector {
+        host: "github.io",
+        expected: None,
+    },
+    RegistrableVector {
+        host: "foo.ck",
+        expected: None,
+    },
+    RegistrableVector {
+        host: "a.foo.ck",
+        expected: Some("a.foo.ck"),
+    },
+    RegistrableVector {
+        host: "www.ck",
+        expected: Some("www.ck"),
+    },
+    RegistrableVector {
+        host: "x.www.ck",
+        expected: Some("www.ck"),
+    },
+    RegistrableVector {
+        host: "a.b.intranet.internal",
+        expected: Some("intranet.internal"),
+    },
+    RegistrableVector {
+        host: "intranet",
+        expected: None,
+    },
+    RegistrableVector {
+        host: "xn--55qx5d.cn",
+        expected: None,
+    },
+    RegistrableVector {
+        host: "www.xn--55qx5d.cn",
+        expected: Some("www.xn--55qx5d.cn"),
+    },
+    RegistrableVector {
+        host: "example.com.",
+        expected: None,
+    },
+    RegistrableVector {
+        host: "a..example.com",
+        expected: None,
+    },
+    RegistrableVector {
+        host: "",
+        expected: None,
+    },
+];
+
 /// 16 進文字列をバイト列にする（golden vector の定数専用。不正な入力は空のバイトとして扱う）。
 pub fn decode_hex(s: &str) -> Vec<u8> {
     s.as_bytes()

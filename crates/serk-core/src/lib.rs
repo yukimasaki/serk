@@ -6,6 +6,7 @@
 //! - [`secret_key`]：Secret Key の生成と文字表記（base32、5 文字ずつ `-` で区切る）
 //! - [`vault`]：Vault Key の生成・Master Key によるラップと、Vault の暗号化メタデータ
 //! - [`item`]：汎用アイテムペイロード（ADR 0008）の暗号化・復号
+//! - [`url_match`]：ブラウザ拡張が候補を出すときの URL の照合と公開サフィックス一覧（ADR 0014 の 3）
 //! - [`json`]：ゼロ化できない一時コピーを作らない JSON の読み書き
 //!
 //! このクレートはネイティブ（CLI / Windows エージェント）と WASM（WebUI）の両方でビルドされる。
@@ -19,6 +20,7 @@ pub mod kdf;
 pub mod keys;
 pub mod secret_key;
 pub mod test_vectors;
+pub mod url_match;
 pub mod vault;
 
 pub use envelope::{Aad, Algorithm, Envelope, RecordKind, decrypt, encrypt};
@@ -32,6 +34,9 @@ pub use kdf::{
     MasterKdfParams, derive_first_stage, derive_keys, derive_keys_v2,
 };
 pub use keys::{AuthKey, MasterKey, Plaintext, SecretKey, SymmetricKey};
+pub use url_match::{
+    UrlMatch, match_item, match_url, public_suffix_list_version, registrable_domain,
+};
 pub use vault::{
     VaultMetadata, decrypt_vault_metadata, encrypt_vault_metadata, generate_vault_key,
     unwrap_vault_key, wrap_vault_key,
