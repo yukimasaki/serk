@@ -53,6 +53,7 @@ export const FIELD_TYPES: { value: FieldType; label: string }[] = [
 ];
 
 export const ITEM_KINDS: { value: string; label: string }[] = [
+  { value: "login", label: "ログイン" },
   { value: "secret_bundle", label: "シークレット" },
   { value: "api_credential", label: "API 認証情報" },
   { value: "ssh_key", label: "SSH 鍵" },
@@ -72,4 +73,28 @@ export function emptyPayload(): ItemPayload {
     notes: "",
     sections: [{ name: "", fields: [{ name: "", value: "", type: "hidden", protected: false }] }],
   };
+}
+
+/** ログインの種類の既定のフィールド（ユーザー名・パスワード・URL）。URL は型 url のフィールドを足せば複数持てる。 */
+function loginSections(): Section[] {
+  return [
+    {
+      name: "",
+      fields: [
+        { name: "username", value: "", type: "text", protected: false },
+        { name: "password", value: "", type: "hidden", protected: false },
+        { name: "url", value: "", type: "url", protected: false },
+      ],
+    },
+  ];
+}
+
+/** 種類を切り替えたときの、まだ何も入力していないフィールドの並び。 */
+export function sectionsForKind(kind: string): Section[] {
+  return kind === "login" ? loginSections() : emptyPayload().sections;
+}
+
+/** フィールドの並びが、その種類の既定のまま（名前・型・値を 1 つも変えていない）か。種類を切り替えて並びを差し替えてよいかの判定に使う。 */
+export function isUntouched(sections: Section[], kind: string): boolean {
+  return JSON.stringify(sections) === JSON.stringify(sectionsForKind(kind));
 }

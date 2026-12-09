@@ -117,7 +117,7 @@ function typeLabel(field: Field): string {
   return FIELD_TYPES.find((t) => t.value === field.type)?.label ?? field.type;
 }
 
-function FieldRow({ field }: { field: Field }) {
+export function FieldRow({ field }: { field: Field }) {
   const secret = isSecretField(field);
   const [revealed, setRevealed] = useState(false);
   const shown = secret && !revealed ? MASK : field.value;
@@ -127,7 +127,7 @@ function FieldRow({ field }: { field: Field }) {
       <dt>{name}</dt>
       <dd>
         <span className={field.type === "multiline" || field.type === "ssh_key" ? "value pre" : "value"}>
-          {field.type === "url" && !secret ? (
+          {field.type === "url" && !secret && field.value !== "" ? (
             <a href={field.value} target="_blank" rel="noreferrer noopener">
               {field.value}
             </a>
