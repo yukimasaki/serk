@@ -57,7 +57,10 @@ export function AppShell({
     // nav が列に戻る幅まで広げたら、引き出した状態（と、ほかの部分の inert）を解く
     const wide = window.matchMedia?.("(min-width: 1100px)");
     const onWide = () => {
-      if (wide?.matches) setNavOpen(false);
+      if (!wide?.matches) return;
+      // 広い幅では［メニュー］が隠れるので、フォーカスを戻さない
+      wasOpen.current = false;
+      setNavOpen(false);
     };
     wide?.addEventListener("change", onWide);
     return () => {
@@ -129,8 +132,9 @@ export function AppShell({
           className={cn(
             "min-h-0 overflow-y-auto bg-surface-container-low",
             // 1099px 以下：左から引き出す
-            "fixed inset-y-0 left-0 z-40 w-[min(320px,85vw)] -translate-x-full shadow-elevation-1 transition-[translate,visibility] duration-200 ease-emphasized",
-            navOpen ? "translate-x-0" : "invisible",
+            "fixed inset-y-0 left-0 z-40 w-[min(320px,85vw)] -translate-x-full shadow-elevation-1 duration-200 ease-emphasized",
+            // 開くときは visibility をすぐに visible にして（フォーカスを移せるように）、閉じるときだけ動きのあとに隠す
+            navOpen ? "translate-x-0 transition-[translate]" : "invisible transition-[translate,visibility]",
             "min-[1100px]:visible min-[1100px]:static min-[1100px]:z-auto min-[1100px]:w-auto min-[1100px]:translate-x-0 min-[1100px]:border-r min-[1100px]:border-outline-variant min-[1100px]:shadow-none min-[1100px]:transition-none",
           )}
         >
