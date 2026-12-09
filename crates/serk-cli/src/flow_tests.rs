@@ -98,6 +98,8 @@ fn first_vault_is_not_created_with_a_wrong_password() {
     // エージェントに鍵を預け、世代・版を控えた。
     let cfg = f.account.agent.clone().unwrap();
     assert!(cfg.stale_vaults(&state).is_empty());
+    // 名前の一覧に高機密の印も入れた（#125）
+    assert!(cfg.sealed_marks);
     assert!(fake.log().iter().any(|l| l.starts_with("store_key")));
 }
 
@@ -2314,11 +2316,15 @@ fn set_policy_from_marks_sends_the_marked_policy_and_records_it() {
             .count()
     };
 
-    session::agent_set_policy_from_marks(&ctx, &path, None, true).unwrap();
+    session::agent_set_policy_from_marks(&ctx, &path, None, true, false).unwrap();
     assert_eq!(sent(), 0);
     assert!(f.home.account().unwrap().policy_marks.is_none());
 
-    session::agent_set_policy_from_marks(&ctx, &path, None, false).unwrap();
+    // 印の無い dev の毎回の承認を外す変更があるので、--allow-downgrade が無ければ送らない
+    let e = session::agent_set_policy_from_marks(&ctx, &path, None, false, false).unwrap_err();
+    assert!(format!("{e:#}").contains("--allow-downgrade"), "{e:#}");
+    assert_eq!(sent(), 0);
+    session::agent_set_policy_from_marks(&ctx, &path, None, false, true).unwrap();
     assert_eq!(sent(), 1);
     let req: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(fake.dir.join("set-policy-req")).unwrap())
@@ -2355,4 +2361,29 @@ fn set_policy_from_marks_sends_the_marked_policy_and_records_it() {
         "{weak:?}"
     );
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// #125（レビュー 2 回目 P2）：印を足す前の CLI が封印した名前の一覧（`sealed_marks` が偽）なら、Vault が
+/// 変わっていなくても `serk unlock` で預け直し、印を封印に入れる。入れたあとは聞かない。
+#[test]
+fn unlock_reseals_names_without_marks_once() {
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    let _fake = f.use_fake_agent();
+    let mut account = f.home.account().unwrap();
+    account.agent.as_mut().unwrap().sealed_marks = false;
+    f.home.save_account(&account).unwrap();
+
+    let p = Scripted::new(&[PASSWORD]);
+    session::unlock(&f.ctx(p.clone()), 300, false).unwrap();
+    assert_eq!(
+        p.asked.borrow().len(),
+        1,
+        "印を控えるためにパスワードを聞く"
+    );
+    assert!(f.home.account().unwrap().agent.unwrap().sealed_marks);
+
+    let p = Scripted::new(&[]);
+    session::unlock(&f.ctx(p.clone()), 300, false).unwrap();
+    assert!(p.asked.borrow().is_empty());
 }

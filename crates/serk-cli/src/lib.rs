@@ -202,6 +202,9 @@ pub enum AgentCommand {
         /// `--from-marks` で作ったポリシーを標準出力に出すだけで、送らない。
         #[arg(long, requires = "from_marks")]
         dry_run: bool,
+        /// `--from-marks` で、印の無い Vault の毎回の承認を外す変更も送る（付けなければ、外す変更があれば送らない）。
+        #[arg(long, requires = "from_marks")]
+        allow_downgrade: bool,
     },
     /// 指定した識別子のアカウントの鍵を、エージェントから消す（`serk purge` で消せなかったとき）。
     Forget {
@@ -526,7 +529,8 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             version,
             from_marks: true,
             dry_run,
-        }) => session::agent_set_policy_from_marks(&ctx, &path, version, dry_run)?,
+            allow_downgrade,
+        }) => session::agent_set_policy_from_marks(&ctx, &path, version, dry_run, allow_downgrade)?,
         Command::Agent(a) => session::agent_command(
             &ctx,
             match a {

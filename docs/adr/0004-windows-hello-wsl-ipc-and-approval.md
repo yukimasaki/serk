@@ -94,13 +94,14 @@ WebUI と拡張で高機密の Vault を見分けられるように、「高機�
 - **印の置き場所**：Vault のメタデータ（`VaultMetadata` の `sensitive`。Vault Key で暗号化し、`record_kind = vault-meta`）。サーバは印を平文で知らない。印の無い暗号文は偽として読み、偽のときは JSON に書かない（印の無い Vault の平文は、印を足す前と同じ）。暗号の形式・AAD は変えない
 - **付け外し**：利用者が WebUI（Vault の作成と編集）か CLI（`serk vault create --sensitive`、`serk vault edit <vault> --sensitive | --no-sensitive`）で行う。直す所は印の 1 か所
 - **印の使い道**：画面の表示（WebUI の nav・一覧・見出し、拡張の Vault を選ぶ画面と Vault の一覧）と、ポリシーを作る元だけ。毎回の承認と、拡張に Vault の鍵を出さない判定は、ポリシーで行う。印を変えても、ポリシーは自動では変わらない
-- **ポリシーを作る**：`serk agent set-policy --from-marks <policy.json> [--dry-run]`。サービスのポリシーは利用者から読めない（ADR 0011 の 2）ので、利用者の policy.json を元にする。書き換えるのは、このアカウントの Vault の `vaults.<id>.require_prompt_every_time` だけで、ほかの欄（`display_name`・`allow_timed_grant`・`expose_to_extension`）、ほかのアカウントの Vault、`default_vault`、一番上の設定は元のファイルのまま送る。印のある Vault は真にし（`vaults` に無ければ足す）、印の無い Vault は `vaults` にあれば偽にする。`vaults` に無い印の無い Vault は足さず、`default_vault` に従わせる（`default_vault` を毎回の承認にしていれば、印が無くても毎回の承認のまま）。元のファイルは書き換えない。送る前に変わる Vault を出し、送ったポリシーは今までと同じく Windows Hello の承認（ADR 0011 の 4）を通ってから適用される
-- **ずれの知らせ**：CLI は、適用した版番号と、このアカウントの Vault の扱い（毎回の承認にした・しないとした・`default_vault` に従う）を `account.json` に控える。`serk status` と `serk agent status`（サービスモードで解錠中）は、控えとサービスの版番号と今の印を照らし、次を知らせる。自動では直さない
+- **ポリシーを作る**：`serk agent set-policy --from-marks <policy.json> [--dry-run]`。サービスのポリシーは利用者から読めない（ADR 0011 の 2）ので、利用者の policy.json を元にする。書き換えるのは、このアカウントの Vault の `vaults.<id>.require_prompt_every_time` だけで、ほかの欄（`display_name`・`allow_timed_grant`・`expose_to_extension`）、ほかのアカウントの Vault、`default_vault`、一番上の設定は元のファイルのまま送る。印のある Vault は真にし（`vaults` に無ければ足す）、印の無い Vault は `vaults` にあれば偽にする。`vaults` に無い印の無い Vault は足さず、`default_vault` に従わせる（`default_vault` を毎回の承認にしていれば、印が無くても毎回の承認のまま）。元のファイルは書き換えない。送る前に変わる Vault を出し、送ったポリシーは今までと同じく Windows Hello の承認（ADR 0011 の 4）を通ってから適用される。送る前に同期し、ほかの端末で付けた印を取り込む
+- **毎回の承認を外す変更**：印が意図せず消えたとき（下の「限界」、誤操作）にも起きるので、`--allow-downgrade` を付けたときだけ送る。付けなければ、外す Vault を出して送らずに止まる
+- **ずれの知らせ**：CLI は、適用した版番号と、このアカウントの Vault の扱い（毎回の承認にした・しないとした・`default_vault` に従う）を `account.json` に控える。`serk agent status`（サービスモードで解錠中、ポリシーが承認済み）は、同期せずに、控えとサービスの版番号と今の印を照らし、次を知らせる。自動では直さない。`serk status` では照らさない（状態を見るだけで同期や端末鍵の承認を起こさないため）
   - 印の付いた Vault があるのに、印からポリシーを作っていない
   - 印から作ったあとに、ほかの `set-policy` などでポリシーが変わった（照らせないので、作り直しを促す）
-  - 印があるのに毎回の承認になっていない（守りが印より弱い）。印が無いのに `vaults` で毎回の承認にしている（守りが印より強い）。`default_vault` による毎回の承認は、利用者が決めた安全側の設定なので、ずれにしない
-- **エージェントの方式での印の読み方**：CLI は、解錠のときに Master Key で読んだ印を、Vault の名前の一覧と同じ封印（端末鍵、`item_id = vault-names`）に `serk:sensitive` のキーで入れる。端末鍵での復号（承認が要ることがある）を増やさないため。エージェントは `serk:` で始まるキーを Vault として扱わない。封印のあとに変わった Vault と、印を足す前の CLI が封印した一覧では、印は分からないものとして扱い、`serk unlock` で読み直すよう案内する
-- **限界**：印を知らない前の版のクライアント（WebUI・CLI・拡張）は、名前の変更や鍵のローテーションでメタデータを書き直すとき、印を落とす。守りはポリシーで行うので秘密は漏れず、ずれは「印が無いのに毎回の承認」（守りが印より強い側）として知らせる
+  - 印があるのに毎回の承認になっていない（守りが印より弱い）。印が無いのに `vaults` で毎回の承認にしている（守りが印より強い。印が意図せず外れていないかを確かめ、`serk vault edit <vault> --sensitive` で付け直すよう先に案内する）。`default_vault` による毎回の承認は、利用者が決めた安全側の設定なので、ずれにしない
+- **エージェントの方式での印の読み方**：CLI は、解錠のときに Master Key で読んだ印を、Vault の名前の一覧と同じ封印（端末鍵、`item_id = vault-names`）に `serk:sensitive` のキーで入れる。端末鍵での復号（承認が要ることがある）を増やさないため。エージェントは名前の一覧を、預かっている Vault の ID で引くだけで（サーバの Vault の ID に `:` は使えない）、このキーは承認の画面に出ない。封印のあとに変わった Vault は、印は分からないものとして扱い、`serk unlock` で読み直すよう案内する。印を足す前の CLI が封印した一覧（`account.json` の `agent.sealed_marks` が偽）は、Vault が変わっていなくても、次の `serk unlock` で 1 回だけマスターパスワードを聞いて預け直す
+- **限界**：印を知らない前の版のクライアント（WebUI・CLI・拡張）は、名前の変更や鍵のローテーションでメタデータを書き直すとき、印を落とす。守りはポリシーで行うので秘密は漏れず、ずれは「印が無いのに毎回の承認」（守りが印より強い側）として知らせる。また、作ったポリシーは元のファイルに入らないので、ほかのアカウントの `--from-marks` や、素の `serk agent set-policy <ファイル>` で送り直すと、このアカウントの Vault の毎回の承認も元のファイルの値に戻る。CLI は適用したあとにそのことを案内し、このアカウントの `serk agent status` は版番号の変化として知らせる
 
 ## 却下した案
 

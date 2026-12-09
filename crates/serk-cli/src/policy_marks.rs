@@ -9,7 +9,8 @@
 //!   ほかの欄（`display_name`・`allow_timed_grant`・`expose_to_extension`）と、ほかのアカウントの
 //!   Vault・`default_vault`・一番上の設定は元のファイルのまま残す。元のファイルは書き換えない
 //! - 印のある Vault は真にする（`vaults` に無ければ足す）
-//! - 印の無い Vault は、`vaults` にあれば偽にする。無ければ足さない（`default_vault` に従う。
+//! - 印の無い Vault は、`vaults` にあれば偽にする（毎回の承認を外す変更は、`--allow-downgrade` を
+//!   付けたときだけ送る）。無ければ足さない（`default_vault` に従う。
 //!   `default_vault` を毎回の承認にしていれば、印が無くても毎回の承認のまま）
 //!
 //! 適用したら、適用した版番号と、このアカウントの Vault の扱いを控える（[`PolicyMarks`]）。
@@ -37,6 +38,15 @@ pub struct MarkedPolicy {
     pub changes: Vec<MarkChange>,
     /// 適用したら控えるもの（版番号は 0。適用したあとに入れる）。
     pub record: PolicyMarks,
+}
+
+impl MarkedPolicy {
+    /// 人が読む形（`--dry-run` の出力）。
+    pub fn pretty(&self) -> anyhow::Result<String> {
+        let v: Value = serde_json::from_str(&self.body)
+            .map_err(|_| anyhow::anyhow!("ポリシーを書き出せません"))?;
+        serde_json::to_string_pretty(&v).map_err(|_| anyhow::anyhow!("ポリシーを書き出せません"))
+    }
 }
 
 /// policy.json の本文 `base` の、このアカウントの Vault（`marks` の ID と印）の
@@ -106,8 +116,9 @@ pub fn apply_marks(base: &str, marks: &[(String, bool)]) -> anyhow::Result<Marke
             });
         }
     }
-    let body = serde_json::to_string_pretty(&root)
-        .map_err(|_| anyhow::anyhow!("ポリシーを書き出せません"))?;
+    // 送る本文は詰めて書く（元のファイルが 64 KiB の上限に近くても、作ったポリシーが上限を超えないように）
+    let body =
+        serde_json::to_string(&root).map_err(|_| anyhow::anyhow!("ポリシーを書き出せません"))?;
     Ok(MarkedPolicy {
         body,
         changes,

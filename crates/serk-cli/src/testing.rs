@@ -401,6 +401,7 @@ impl Fixture {
             sealed_secret_key: Some("sealed".into()),
             sealed_vault_names: None,
             sealed_by_service: false,
+            sealed_marks: true,
             stored: cache
                 .vaults
                 .values()

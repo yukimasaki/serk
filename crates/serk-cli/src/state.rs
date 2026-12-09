@@ -447,6 +447,10 @@ pub struct AgentConfig {
     /// エージェントに Vault Key を預けた Vault と、預けたときの世代・版。
     #[serde(default)]
     pub stored: BTreeMap<String, StoredVault>,
+    /// `sealed_vault_names` に高機密の印（`serk:sensitive`）を入れたか（#125）。偽なら、印を足す前の CLI が
+    /// 封印した一覧なので、`serk unlock` で預け直して印を入れる。
+    #[serde(default)]
+    pub sealed_marks: bool,
 }
 
 /// エージェントに鍵を預けたときの Vault の世代（作り直すと変わる）・鍵の世代（ローテーションで
