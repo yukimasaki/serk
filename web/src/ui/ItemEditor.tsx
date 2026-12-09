@@ -1,5 +1,13 @@
 import { useId, useState, type FormEvent } from "react";
-import { FIELD_TYPES, ITEM_KINDS, type Field, type ItemPayload, type Section } from "../vault/types";
+import {
+  FIELD_TYPES,
+  ITEM_KINDS,
+  isUntouched,
+  sectionsForKind,
+  type Field,
+  type ItemPayload,
+  type Section,
+} from "../vault/types";
 
 function clone(payload: ItemPayload): ItemPayload {
   return structuredClone(payload);
@@ -16,11 +24,14 @@ function newField(): Field {
 }
 
 export function ItemEditor({
+  mode,
   title,
   initial,
   onSave,
   onCancel,
 }: {
+  /** 新規作成のときだけ、種類を変えるとフィールドを既定の並びに差し替える。編集では保存済みのフィールドを残す。 */
+  mode: "create" | "edit";
   title: string;
   initial: ItemPayload;
   onSave: (payload: ItemPayload) => Promise<void>;
@@ -79,7 +90,15 @@ export function ItemEditor({
         </div>
         <div className="form-row">
           <label htmlFor={kindId}>種類</label>
-          <select id={kindId} value={draft.kind} onChange={(e) => setDraft((d) => ({ ...d, kind: e.target.value }))}>
+          <select
+            id={kindId}
+            value={draft.kind}
+            onChange={(e) => {
+              const kind = e.target.value;
+              // フィールドを何も変えていなければ、新しい種類の既定のフィールドの並びに差し替える。
+              setDraft((d) => ({ ...d, kind, sections: mode === "create" && isUntouched(d.sections, d.kind) ? sectionsForKind(kind) : d.sections }));
+            }}
+          >
             {kinds.map((k) => (
               <option key={k.value} value={k.value}>
                 {k.label}

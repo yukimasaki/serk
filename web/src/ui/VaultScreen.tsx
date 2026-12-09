@@ -272,6 +272,7 @@ export function VaultScreen({
         {panel.kind === "new" && (
           <ItemEditor
             key={`new/${panel.vaultId}`}
+            mode="create"
             title="新規アイテム"
             initial={emptyPayload()}
             onCancel={() => setPanel({ kind: "none" })}
@@ -292,6 +293,7 @@ export function VaultScreen({
         {panel.kind === "edit" && current?.payload && (
           <ItemEditor
             key={`edit/${panel.vaultId}/${panel.itemId}/${panel.baseVersion}`}
+            mode="edit"
             title="編集"
             initial={current.payload}
             onCancel={() => setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId })}
