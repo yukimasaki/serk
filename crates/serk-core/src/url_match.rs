@@ -9,7 +9,7 @@
 //!   ページは `http` と `https` だけを扱う
 //! - 公開サフィックス一覧（ICANN と PRIVATE の両方）の登録可能ドメイン（eTLD+1）が同じなら候補にする。
 //!   ホストが完全に一致する候補は、登録可能ドメインだけが一致する候補より上（[`UrlMatch::Host`]）
-//! - IP アドレス、`localhost`、一覧で登録可能ドメインが求まらないホストは、ホストが完全に一致するときだけ
+//! - IP アドレス、`localhost`・`*.localhost`・`*.local`、一覧で登録可能ドメインが求まらないホストは、ホストが完全に一致するときだけ
 //! - アイテムの URL にポートを書いたときは、ページの実際のポートと一致するときだけ（書いた `:443` も区別する）
 //! - 別の origin の iframe は、フレームとトップのそれぞれにホストが完全に一致する URL が、同じアイテムにあるときだけ
 //!
@@ -69,7 +69,12 @@ impl HostKind {
     fn registrable(&self) -> Option<String> {
         match self {
             Self::Ip(_) => None,
-            Self::Domain(d) if d == "localhost" => None,
+            // `localhost` とその配下、mDNS の `.local` は、同じ端末や LAN の誰もが名前を名乗れるので、完全一致だけにする
+            Self::Domain(d)
+                if d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local") =>
+            {
+                None
+            }
             Self::Domain(d) => registrable_domain(d),
         }
     }
@@ -205,9 +210,14 @@ pub fn match_item(
     }
 }
 
-/// ホスト（ASCII の小文字のドメイン名）の登録可能ドメイン（eTLD+1）。
+/// ホストの登録可能ドメイン（eTLD+1）。
 /// ホスト自体が公開サフィックスのとき、ラベルが 1 つのとき、末尾が `.` のとき、空のラベルを含むときは `None`。
 pub fn registrable_domain(host: &str) -> Option<String> {
+    // 呼び出し側が大文字や Unicode のホストを渡しても、照合と同じ ASCII の小文字にそろえる。
+    let Ok(Host::Domain(host)) = Host::parse(host) else {
+        return None;
+    };
+    let host = host.to_ascii_lowercase();
     let labels: Vec<&str> = host.split('.').collect();
     if labels.iter().any(|l| l.is_empty()) {
         return None;

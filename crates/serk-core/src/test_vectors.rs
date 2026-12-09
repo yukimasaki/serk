@@ -389,6 +389,63 @@ pub const URL_MATCH_VECTORS: &[UrlMatchVector] = &[
     um("ftp://example.com", false, "https://example.com", None),
     um("example.com", false, "https://example.com", None),
     um("https://example.com", false, "not a url", None),
+    // URL の解釈の差を使った誤一致
+    um("http://a.localhost", false, "http://x.a.localhost", None),
+    um(
+        "https://nas.home.local",
+        false,
+        "https://evil.home.local",
+        None,
+    ),
+    um(
+        "https://nas.home.local",
+        false,
+        "https://nas.home.local",
+        Some("host"),
+    ),
+    um(
+        "https://example.com",
+        false,
+        "https://example.com@evil.test",
+        None,
+    ),
+    um(
+        "https://example.com",
+        false,
+        "https://example.com%2eevil.test",
+        None,
+    ),
+    um(
+        "https://example.com",
+        false,
+        "https://example.com．evil.test",
+        None,
+    ),
+    um(
+        "https://example.com",
+        false,
+        "https:example.com",
+        Some("host"),
+    ),
+    um(
+        "https://example.com",
+        false,
+        "https:\\\\example.com",
+        Some("host"),
+    ),
+    um("http://127.0.0.1", false, "http://0x7f.1/", Some("host")),
+    um(
+        "http://127.0.0.1",
+        false,
+        "http://2130706433/",
+        Some("host"),
+    ),
+    um(
+        "https://example.com:443",
+        false,
+        "https://example.com:0443/",
+        Some("host"),
+    ),
     // 公開サフィックス（ICANN と PRIVATE の両方）
     um(
         "https://a.example.co.jp",
@@ -797,6 +854,26 @@ pub const REGISTRABLE_DOMAIN_VECTORS: &[RegistrableVector] = &[
     },
     RegistrableVector {
         host: "a..example.com",
+        expected: None,
+    },
+    RegistrableVector {
+        host: "www.city.kawasaki.jp",
+        expected: Some("city.kawasaki.jp"),
+    },
+    RegistrableVector {
+        host: "bar.kawasaki.jp",
+        expected: None,
+    },
+    RegistrableVector {
+        host: "alice.GITHUB.io",
+        expected: Some("alice.github.io"),
+    },
+    RegistrableVector {
+        host: "www.日本語.jp",
+        expected: Some("xn--wgv71a119e.jp"),
+    },
+    RegistrableVector {
+        host: "127.0.0.1",
         expected: None,
     },
     RegistrableVector {
