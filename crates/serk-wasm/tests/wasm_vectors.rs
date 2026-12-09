@@ -531,3 +531,51 @@ fn keyring_derives_golden_auth_key_and_round_trips_items() {
     assert!(kr.decrypt_item("vault", "item", 2, &item_env).is_err());
     assert!(kr.unlock_vault("vault", 1, &wrapped).is_err());
 }
+
+#[wasm_bindgen_test]
+fn url_match_golden_vectors() {
+    use serk_core::test_vectors::URL_MATCH_VECTORS;
+    for v in URL_MATCH_VECTORS {
+        assert_eq!(
+            serk_wasm::match_url(v.item, v.host_only, v.page).as_deref(),
+            v.expected,
+            "{} / host_only={} / {}",
+            v.item,
+            v.host_only,
+            v.page
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn frame_match_golden_vectors() {
+    use serk_core::test_vectors::FRAME_MATCH_VECTORS;
+    for v in FRAME_MATCH_VECTORS {
+        let items = v.items.iter().map(|s| (*s).to_owned()).collect();
+        let chain = v.chain.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            serk_wasm::match_item(items, v.host_only, chain).as_deref(),
+            v.expected,
+            "{:?} / {:?}",
+            v.items,
+            v.chain
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn registrable_domain_golden_vectors() {
+    use serk_core::test_vectors::REGISTRABLE_DOMAIN_VECTORS;
+    for v in REGISTRABLE_DOMAIN_VECTORS {
+        assert_eq!(
+            serk_wasm::registrable_domain(v.host).as_deref(),
+            v.expected,
+            "{}",
+            v.host
+        );
+    }
+    assert_eq!(
+        serk_wasm::public_suffix_list_version(),
+        serk_core::public_suffix_list_version()
+    );
+}
