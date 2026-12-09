@@ -82,7 +82,7 @@ describe("ItemEditor の必須と任意（#94）", () => {
     const onSave = vi.fn();
     renderEditor(onSave);
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("入力していない必須の欄があります：タイトル");
+    expect(await screen.findByRole("alert")).toHaveTextContent("未入力の必須フィールド（タイトル）");
     const title = screen.getByLabelText("タイトル");
     expect(title).toHaveAttribute("aria-invalid", "true");
     expect(title).toHaveAccessibleDescription("タイトルを入力してください");
@@ -142,7 +142,7 @@ describe("ItemEditor の必須と任意（#94）", () => {
     expect(await screen.findByText("Vault を選んでください")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("タイトル"), { target: { value: "T" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await vi.waitFor(() => expect(screen.getByText(/入力していない必須の欄があります/)).toBeInTheDocument());
+    await vi.waitFor(() => expect(screen.getByText(/未入力の必須フィールド/)).toBeInTheDocument());
     expect(onSave).not.toHaveBeenCalled();
     // 選び直すと保存でき、エラーの表示も消える
     fireEvent.change(screen.getByLabelText("Vault"), { target: { value: "v1" } });

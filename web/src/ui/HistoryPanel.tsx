@@ -68,11 +68,8 @@ export function HistoryPanel({
           履歴を読み込めませんでした。
         </Alert>
       )}
-      {state.kind === "ready" && state.revisions.length === 0 && (
-        <p className="px-6 text-body-medium text-on-surface-variant">履歴はありません</p>
-      )}
       {state.kind === "ready" && state.revisions.length > 0 && (
-        <ol className="flex flex-col gap-0.5 px-2 pb-6 @min-[480px]:px-4" aria-label="版の一覧">
+        <ol className="flex flex-col gap-0.5 px-2 pb-6 @min-[480px]:px-4" aria-label="バージョンの一覧">
           {state.revisions.map((r) => {
             const open = r.revisionNumber === selected;
             return (
@@ -102,7 +99,7 @@ export function HistoryPanel({
                       // 版が変わったら作り直し、表示中の秘密の値を伏せ字に戻す
                       <PayloadView key={r.revisionNumber} payload={r.payload} showTags />
                     ) : (
-                      <p className="px-4 text-body-medium text-on-surface-variant">この版は復号できません。</p>
+                      <p className="px-4 text-body-medium text-on-surface-variant">このバージョンは復号できません。</p>
                     )}
                     {r.payload && (
                       <div className="px-4 pt-2">
@@ -120,7 +117,7 @@ export function HistoryPanel({
                           }}
                         >
                           <RestoreIcon data-icon="inline-start" />
-                          この版に復元
+                          このバージョンに復元
                         </Button>
                       </div>
                     )}

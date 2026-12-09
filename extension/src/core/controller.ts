@@ -100,18 +100,18 @@ export const LOCKED_IDLE = "操作が無いまま時間が経ったため、ロ�
 export const LOCKED_DEVICE = "端末がロックされたため、ロックしました。";
 export const SESSION_EXPIRED = "セッションの期限が切れました。ログインし直してください。";
 export const WRONG_PASSWORD = "マスターパスワードか Secret Key が正しくありません。";
-export const KEY_ROTATED = "別の端末で Vault の鍵が替わりました。ロックを解除し直してください。";
-export const ROLLBACK = "サーバが古いデータを返しました。そのデータは使いません。";
-export const VAULT_MISSING = "選んだ Vault が見つかりません。削除されたか作り直されています。Vault を選び直してください。";
+export const KEY_ROTATED = "別の端末で Vault の鍵が変更されました。";
+export const ROLLBACK = "サーバが古いデータを返しました。";
+export const VAULT_MISSING = "選んだ Vault が見つかりません。";
 export const UNDECRYPTABLE = "復号できないアイテムがあります。";
-export const NO_VAULT = "開ける Vault がありません。Vault を選び直してください。";
+export const NO_VAULT = "開ける Vault がありません。";
 export const ITEM_NOT_FOUND = "アイテムが見つかりません。";
 export const LOCKED_AGENT = "常駐エージェントがロックされたため、ロックしました。";
-export const AGENT_DISCONNECTED = "常駐エージェントとのつなぎが切れたため、ロックしました。";
+export const AGENT_DISCONNECTED = "常駐エージェントとの接続が切れたため、ロックしました。";
 export const AGENT_POLICY_CHANGED = "常駐エージェントのポリシーで、拡張に出す Vault が変わりました。ログインし直してください。";
-export const AGENT_UNAVAILABLE = "常駐エージェントにつながりません。Windows の serk のサービスが動いているかを確かめてください。";
-export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault があります。WSL で serk unlock を流して、鍵を預け直してください。";
-export const AGENT_HELLO_ONLY = "常駐エージェントにつないでいるので、Windows Hello でロックを解除してください。";
+export const AGENT_UNAVAILABLE = "常駐エージェントに接続できません。Windows の serk のサービスが実行中か確認してください。";
+export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault があります。WSL で serk unlock を実行してください。";
+export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してください。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
 
@@ -506,7 +506,7 @@ export class Controller {
     const account = this.account;
     const api = this.api;
     if (!account || !api || account.refreshToken === null) throw new UserError("ログインし直してください。");
-    if (!account.agent) throw new UserError("常駐エージェントにつないでいません。");
+    if (!account.agent) throw new UserError("常駐エージェントに接続していません。");
     // つなぐのを待つあいだのロックも見落とさない
     const epoch = this.epoch;
     const link = this.agentLink();
@@ -1488,7 +1488,7 @@ function deriveFirstStage(password: string, secretKey: Uint8Array, kdf: StoredAc
   try {
     return KdfFirstStage.derive(passwordBytes, secretKey, kdf.memory_kib, kdf.iterations, kdf.parallelism, fromBase64Url(kdf.salt));
   } catch {
-    throw new UserError("この端末では、このアカウントの鍵導出に必要なメモリを確保できません。");
+    throw new UserError("この端末ではメモリが足りず、このアカウントを開けません。");
   } finally {
     passwordBytes.fill(0);
   }
@@ -1499,7 +1499,7 @@ function buildKeyring(stage: KdfFirstStage, masterKdf: StoredAccount["masterKdf"
     if (masterKdf === null) return stage.keyring_v1();
     return stage.keyring_v2(masterKdf.memory_kib, masterKdf.iterations, masterKdf.parallelism, fromBase64Url(masterKdf.salt));
   } catch {
-    throw new UserError("この端末では、このアカウントの鍵導出に必要なメモリを確保できません。");
+    throw new UserError("この端末ではメモリが足りず、このアカウントを開けません。");
   }
 }
 
@@ -1584,7 +1584,7 @@ function describeAgentError(err: AgentError): string {
       if (err.reason === "timeout") return "承認の画面が時間切れになりました。";
       return "承認されませんでした。";
     case "locked":
-      return "承認のあいだに常駐エージェントがロックされました。もう一度試してください。";
+      return "承認のあいだに常駐エージェントがロックされました。";
     case "not_enrolled":
       return "この Windows ユーザーは常駐エージェントに登録されていません。";
     case "hello_unavailable":

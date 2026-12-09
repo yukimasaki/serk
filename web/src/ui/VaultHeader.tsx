@@ -80,7 +80,7 @@ export function VaultHeader({
       const label = target.name ?? "（復号できません）";
       const message =
         target.itemCount > 0
-          ? `Vault「${label}」を削除しますか？アイテム ${target.itemCount} 件と履歴も削除され、元に戻せません。`
+          ? `Vault「${label}」を削除しますか？アイテム ${target.itemCount} 件も削除され、元に戻せません。`
           : `Vault「${label}」を削除しますか？元に戻せません。`;
       if (!window.confirm(message)) return;
       await onDelete(target);
