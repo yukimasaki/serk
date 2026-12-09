@@ -762,7 +762,11 @@ async fn secure_delete_is_on() {
         .await
         .unwrap();
     assert_eq!(on, 1);
-    assert!(db::checkpoint(&file, 1).await.unwrap());
+    assert!(
+        db::checkpoint(&file, db::CheckpointMode::Running)
+            .await
+            .unwrap()
+    );
     file.close().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -933,9 +937,17 @@ async fn checkpoint_reports_when_wal_is_not_truncated() {
         .await
         .unwrap();
     write(2).await;
-    assert!(!db::checkpoint(&pool, 1).await.unwrap());
+    assert!(
+        !db::checkpoint(&pool, db::CheckpointMode::Running)
+            .await
+            .unwrap()
+    );
     reader.rollback().await.unwrap();
-    assert!(db::checkpoint(&pool, 1).await.unwrap());
+    assert!(
+        db::checkpoint(&pool, db::CheckpointMode::Running)
+            .await
+            .unwrap()
+    );
     let wal = std::fs::metadata(dir.join("c.db-wal")).map_or(0, |m| m.len());
     assert_eq!(wal, 0);
     pool.close().await;
@@ -1557,4 +1569,108 @@ async fn layering_recomputes_after_a_lower_target_process_wrote() {
     for c in &clients {
         login(&app, c).await;
     }
+}
+
+/// 預けたラップはソルトとコストの両方に結びつく。目標が上がったあと同じソルトで切り替え直しても、
+/// 旧いコストで預けたラップは使わない（混ぜると、その Vault が開けなくなる）。
+#[tokio::test]
+async fn staged_wraps_are_bound_to_the_cost() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let plain = start(&pool, None).await;
+    let c = Client::new("staged-cost@example.com");
+    assert_eq!(register(&plain, &c, None).await.status, StatusCode::CREATED);
+    let app = start(&pool, Some(TARGET)).await;
+    let token = login(&app, &c).await;
+    let v1 = c.master_v1();
+    for id in ["a", "b"] {
+        assert_eq!(
+            create_vault(&app, &token, &v1, id, None).await.0.status,
+            StatusCode::CREATED
+        );
+    }
+    let sync = sync_all(&app, &token).await;
+    let old = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let body = rewrap_body(&sync, &v1, &c.master_v2(&old), 0, &old);
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/account/master-kdf/staged-vaults",
+            Some(&token),
+            None,
+            Some(json!({
+                "expected_generation": 0,
+                "master_kdf": master_json(&old),
+                "vaults": [body["vaults"][0].clone()],
+            })),
+        )
+        .await;
+    assert_eq!(res.body["staged"], 1);
+
+    // 目標が上がった。同じソルトで、新しいコストで切り替え直す。
+    let app = start(&pool, Some(HIGHER)).await;
+    let new = MasterKdfParams {
+        salt: old.salt,
+        ..MasterKdfParams::generate(core(HIGHER)).unwrap()
+    };
+    let mut retry = rewrap_body(&sync, &v1, &c.master_v2(&new), 0, &new);
+    retry["vaults"] = json!([retry["vaults"][1].clone()]);
+    let res = switch(&app, &token, retry).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "version_conflict");
+    assert_eq!(master_kdf(&app, &token).await["master_key_generation"], 0);
+}
+
+/// 動いているあいだの切り詰めは、読み取り中の接続があっても待ち続けず、すぐに諦めて印を残す。
+#[tokio::test]
+async fn running_checkpoint_does_not_wait_for_readers() {
+    let dir = std::env::temp_dir().join(format!(
+        "serk-running-ckpt-{}-{}",
+        std::process::id(),
+        db::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pool = db::connect(&format!("sqlite://{}?mode=rwc", dir.join("r.db").display()))
+        .await
+        .unwrap();
+    start(&pool, None).await;
+    let mut tx = db::begin_write(&pool).await.unwrap();
+    db::mark_wal_pending(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut reader = pool.begin().await.unwrap();
+    let _: i64 = sqlx::query_scalar("SELECT count(*) FROM server_settings")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    db::checkpoint_if_pending(&pool, "テスト", db::CheckpointMode::Running, false)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(db::wal_pending(&pool).await.unwrap().is_some());
+    // 待ち時間を既定に戻している（プールに戻った接続で、ほかの書き込みが待てる）。
+    let timeouts: Vec<i64> = {
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let mut conn = pool.acquire().await.unwrap();
+            out.push(
+                sqlx::query_scalar("PRAGMA busy_timeout")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap(),
+            );
+        }
+        out
+    };
+    assert!(timeouts.iter().all(|t| *t == 5_000), "{timeouts:?}");
+    reader.rollback().await.unwrap();
+    db::checkpoint_if_pending(&pool, "テスト", db::CheckpointMode::Running, false)
+        .await
+        .unwrap();
+    assert_eq!(db::wal_pending(&pool).await.unwrap(), None);
+    pool.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
 }

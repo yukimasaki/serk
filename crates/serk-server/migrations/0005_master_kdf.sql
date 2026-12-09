@@ -17,13 +17,17 @@ ALTER TABLE users ADD COLUMN verifier_layers INTEGER NOT NULL DEFAULT 0;
 
 -- 第 2 段の切り替えで送るラップを、何回かに分けて預ける場所（ADR 0012 の 5 節）。全 Vault のラップが
 -- 1 つの要求の本文に収まらないアカウントのため。確定（`POST /account/master-kdf`）で、本文のラップと
--- あわせて全 Vault と照らし、同じトランザクションで消す。`master_kdf_salt` は預けたときの新しい
--- 第 2 段のソルトで、確定のソルトと同じものだけを使う（違うソルトの Master Key のラップを混ぜない）。
+-- あわせて全 Vault と照らし、同じトランザクションで消す。`master_kdf_*` は預けたときの新しい
+-- 第 2 段のパラメータで、確定のパラメータ（ソルトとコスト）と同じものだけを使う（違う Master Key の
+-- ラップを混ぜない）。
 -- 預けたあとに Vault を消したら、そのラップも消す（残ると、全 Vault との照合が合わなくなる）。
 CREATE TABLE master_kdf_staged_vaults (
     user_id         INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     vault_id        TEXT NOT NULL,
     master_kdf_salt BLOB NOT NULL,
+    master_kdf_memory_kib  INTEGER NOT NULL,
+    master_kdf_iterations  INTEGER NOT NULL,
+    master_kdf_parallelism INTEGER NOT NULL,
     generation      INTEGER NOT NULL,
     version         INTEGER NOT NULL,
     wrapped_key     TEXT NOT NULL,

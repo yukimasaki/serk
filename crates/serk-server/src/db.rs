@@ -691,7 +691,7 @@ pub async fn wal_pending(pool: &SqlitePool) -> Result<Option<Vec<u8>>, sqlx::Err
 pub async fn checkpoint_if_pending(
     pool: &SqlitePool,
     what: &str,
-    attempts: u32,
+    mode: CheckpointMode,
     force: bool,
 ) -> Result<(), sqlx::Error> {
     let pending = wal_pending(pool).await?;
@@ -700,7 +700,7 @@ pub async fn checkpoint_if_pending(
     }
     // 先に切り詰め、そのあとで印を書き換える（書き込みのトランザクションを開いたまま切り詰めると、
     // 自分のロックで切り詰めが進まない）。
-    let truncated = checkpoint_or_warn(pool, what, attempts).await;
+    let truncated = checkpoint_or_warn(pool, what, mode).await;
     let mut tx = begin_write(pool).await?;
     if truncated {
         // 切り詰める前に読んだ印だけを消す（あいだに書かれた印は、その分がまだ WAL にあるかも
@@ -737,7 +737,7 @@ pub async fn vacuum_if_needed(pool: &SqlitePool) -> anyhow::Result<bool> {
     }
     tracing::info!("DB を作り直し（VACUUM）、空きページに残った旧い値を消します");
     sqlx::query("VACUUM").execute(pool).await?;
-    if !checkpoint(pool, CHECKPOINT_ATTEMPTS).await? {
+    if !checkpoint(pool, CheckpointMode::Startup).await? {
         tracing::warn!(
             "VACUUM のあとに WAL を切り詰められませんでした。次の起動で作り直しをやり直します"
         );
@@ -750,7 +750,7 @@ pub async fn vacuum_if_needed(pool: &SqlitePool) -> anyhow::Result<bool> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    checkpoint_or_warn(pool, "VACUUM", CHECKPOINT_ATTEMPTS).await;
+    checkpoint_or_warn(pool, "VACUUM", CheckpointMode::Startup).await;
     Ok(true)
 }
 
@@ -759,31 +759,69 @@ pub async fn vacuum_if_needed(pool: &SqlitePool) -> anyhow::Result<bool> {
 /// ほかの接続の読み取りが WAL を使っていると、SQLite は接続の busy_timeout まで待ったあと、エラーでは
 /// なく結果の行の先頭（`busy`）に 1 を返して切り詰めを諦める。そのときは少し待って `attempts` 回まで
 /// 試し直す。切り詰めが終われば `true`、試し直しても終わらなければ `false`（呼び出し側がログに残す）。
-/// 1 回ごとに busy_timeout まで待つので、要求の応答を待たせる場所では呼ばない。
-pub async fn checkpoint(pool: &SqlitePool, attempts: u32) -> Result<bool, sqlx::Error> {
-    for attempt in 1..=attempts.max(1) {
-        let (busy, _log, _checkpointed): (i64, i64, i64) =
+///
+/// 切り詰めは、読み取りの終わりを待つあいだ書き込みのロックを持つ。要求を受け付けたあと
+/// （[`CheckpointMode::Running`]）は、待ち時間を短くした接続で 1 回だけ試し、ほかの書き込みを
+/// 待たせない。
+pub async fn checkpoint(pool: &SqlitePool, mode: CheckpointMode) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let (attempts, busy_timeout_ms) = match mode {
+        CheckpointMode::Startup => (3, None),
+        CheckpointMode::Running => (1, Some(RUNNING_BUSY_TIMEOUT_MS)),
+    };
+    if let Some(ms) = busy_timeout_ms {
+        sqlx::query(&format!("PRAGMA busy_timeout = {ms}"))
+            .execute(&mut *conn)
+            .await?;
+    }
+    let mut result = Ok(false);
+    for attempt in 1..=attempts {
+        let row: Result<(i64, i64, i64), sqlx::Error> =
             sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
-                .fetch_one(pool)
-                .await?;
-        if busy == 0 {
-            return Ok(true);
+                .fetch_one(&mut *conn)
+                .await;
+        match row {
+            Ok((0, _, _)) => {
+                result = Ok(true);
+                break;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                result = Err(err);
+                break;
+            }
         }
         if attempt < attempts {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
-    Ok(false)
+    if busy_timeout_ms.is_some() {
+        // 接続はプールに戻るので、待ち時間を既定に戻す。
+        sqlx::query(&format!("PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS}"))
+            .execute(&mut *conn)
+            .await?;
+    }
+    result
 }
 
-/// 起動のとき（要求を受け付ける前）に [`checkpoint`] を試す回数。要求を受け付けたあとは、書き込みを
-/// 待たせないよう 1 回だけ試す。
-pub const CHECKPOINT_ATTEMPTS: u32 = 3;
+/// チェックポイントをどこで流すか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointMode {
+    /// 起動のとき（要求を受け付ける前）。読み取りの終わりを既定の時間まで待ち、3 回まで試す。
+    Startup,
+    /// 要求を受け付けたあと（切り替えのあと・定期処理）。待ち時間を短くして 1 回だけ試す。
+    Running,
+}
+
+/// [`CheckpointMode::Running`] の接続の待ち時間（ミリ秒）。
+const RUNNING_BUSY_TIMEOUT_MS: u32 = 50;
+/// sqlx の SQLite の接続の既定の待ち時間（ミリ秒）。
+const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
 
 /// [`checkpoint`] を流し、終わらなければ警告を残す。`what` は何のあとのチェックポイントか。
 /// 切り詰め終えたら `true`。
-pub async fn checkpoint_or_warn(pool: &SqlitePool, what: &str, attempts: u32) -> bool {
-    match checkpoint(pool, attempts).await {
+pub async fn checkpoint_or_warn(pool: &SqlitePool, what: &str, mode: CheckpointMode) -> bool {
+    match checkpoint(pool, mode).await {
         Ok(true) => true,
         Ok(false) => {
             tracing::warn!(

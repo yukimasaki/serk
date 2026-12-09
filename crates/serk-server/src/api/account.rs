@@ -168,23 +168,37 @@ pub async fn stage_vaults(
         &req.master_kdf,
     )
     .await?;
-    sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ? AND master_kdf_salt <> ?")
-        .bind(user.user_id)
-        .bind(&salt)
-        .execute(&mut *tx)
-        .await?;
+    // 違うパラメータ（ソルトかコスト）で預けてあったものは消す（違う Master Key のラップを混ぜない）。
+    let cost = req.master_kdf.cost();
+    sqlx::query(
+        "DELETE FROM master_kdf_staged_vaults
+         WHERE user_id = ?
+           AND NOT (master_kdf_salt = ? AND master_kdf_memory_kib = ?
+                    AND master_kdf_iterations = ? AND master_kdf_parallelism = ?)",
+    )
+    .bind(user.user_id)
+    .bind(&salt)
+    .bind(cost.memory_kib)
+    .bind(cost.iterations)
+    .bind(cost.parallelism)
+    .execute(&mut *tx)
+    .await?;
     let now = now_ms();
     for v in &req.vaults {
         let inserted = sqlx::query(
             "INSERT INTO master_kdf_staged_vaults
-                 (user_id, vault_id, master_kdf_salt, generation, version, wrapped_key, created_at)
-             SELECT ?, id, ?, ?, ?, ?, ? FROM vaults WHERE user_id = ? AND id = ?
+                 (user_id, vault_id, master_kdf_salt, master_kdf_memory_kib, master_kdf_iterations,
+                  master_kdf_parallelism, generation, version, wrapped_key, created_at)
+             SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ? FROM vaults WHERE user_id = ? AND id = ?
              ON CONFLICT (user_id, vault_id) DO UPDATE SET
                  generation = excluded.generation, version = excluded.version,
                  wrapped_key = excluded.wrapped_key, created_at = excluded.created_at",
         )
         .bind(user.user_id)
         .bind(&salt)
+        .bind(cost.memory_kib)
+        .bind(cost.iterations)
+        .bind(cost.parallelism)
         .bind(v.generation)
         .bind(v.version)
         .bind(&v.wrapped_key)
@@ -304,19 +318,24 @@ pub async fn switch_master_kdf(
     // メタデータは中身を読まず、バイト数だけを SQLite に数えさせる（大きなメタデータの Vault が
     // 多くても、切り替えでメモリに読み込まない）。
     let existing: Vec<(String, i64, i64, i64)> = sqlx::query_as(
-        "SELECT id, generation, version, length(CAST(encrypted_metadata AS BLOB))
+        "SELECT id, generation, version, octet_length(encrypted_metadata)
          FROM vaults WHERE user_id = ?",
     )
     .bind(user.user_id)
     .fetch_all(&mut *tx)
     .await?;
-    // 同じソルトで預けたラップと、本文のラップをあわせる。両方にある Vault は 400。
+    // 同じパラメータ（ソルトとコスト）で預けたラップと、本文のラップをあわせる。両方にある Vault は 400。
+    let cost = req.master_kdf.cost();
     let staged: Vec<VaultRewrap> = sqlx::query_as(
         "SELECT vault_id, generation, version, wrapped_key FROM master_kdf_staged_vaults
-         WHERE user_id = ? AND master_kdf_salt = ?",
+         WHERE user_id = ? AND master_kdf_salt = ? AND master_kdf_memory_kib = ?
+           AND master_kdf_iterations = ? AND master_kdf_parallelism = ?",
     )
     .bind(user.user_id)
     .bind(&salt)
+    .bind(cost.memory_kib)
+    .bind(cost.iterations)
+    .bind(cost.parallelism)
     .fetch_all(&mut *tx)
     .await?;
     validate_rewraps(staged.iter().chain(&req.vaults))?;
@@ -385,7 +404,13 @@ pub async fn switch_master_kdf(
     // 成功にし、ログに残す（定期処理が切り詰め直す）。
     let pool = state.pool.clone();
     tokio::spawn(async move {
-        if let Err(err) = db::checkpoint_if_pending(&pool, "第 2 段の切り替え", 1, false).await
+        if let Err(err) = db::checkpoint_if_pending(
+            &pool,
+            "第 2 段の切り替え",
+            db::CheckpointMode::Running,
+            false,
+        )
+        .await
         {
             tracing::warn!(error = %err, "切り替えのあとの WAL の切り詰めに失敗しました");
         }

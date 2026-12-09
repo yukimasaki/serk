@@ -79,7 +79,7 @@ impl AppState {
         db::apply_verifier_layers(&pool, &layers, None).await?;
         db::vacuum_if_needed(&pool).await?;
         // 前のプロセスが、旧い値を置き換えたあと切り詰める前に止まっていれば、ここで切り詰める。
-        db::checkpoint_if_pending(&pool, "起動", db::CHECKPOINT_ATTEMPTS, false).await?;
+        db::checkpoint_if_pending(&pool, "起動", db::CheckpointMode::Startup, false).await?;
         Ok(Self {
             pool,
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(kdf_slots)),
@@ -150,7 +150,13 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
             .await?;
     // 旧い値が WAL に残っているかもしれないとき（印があるか、いま層を重ねたとき）だけ、1 回だけ
     // 切り詰める（ADR 0012 の 8 節）。
-    db::checkpoint_if_pending(&state.pool, "定期処理", 1, layered > 0).await?;
+    db::checkpoint_if_pending(
+        &state.pool,
+        "定期処理",
+        db::CheckpointMode::Running,
+        layered > 0,
+    )
+    .await?;
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)
