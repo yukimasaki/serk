@@ -87,8 +87,9 @@ impl core::fmt::Debug for TransferSecret {
     }
 }
 
-/// `getrandom` を、x25519-dalek が受け取る RNG にする。`StaticSecret::random_from_rng` に渡すと、乱数が
-/// `StaticSecret` の中で作られ、こちらに写しが残らない。RNG の trait はエラーを返せないので、失敗は印に
+/// `getrandom` を、x25519-dalek が受け取る RNG にする。`StaticSecret::random_from_rng` に渡すと、serk の側で
+/// 名前の付いた一時的な配列（ゼロ化されない写し）を作らずに済む。ライブラリの中の一時的な変数と、値を返す
+/// ときの move の写しは、Rust では防げない。RNG の trait はエラーを返せないので、失敗は印に
 /// 残し、作ったあとに確かめる（失敗したら作った鍵は捨てる。ドロップでゼロ化される）。
 struct OsRng {
     failed: bool,

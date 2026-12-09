@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { MatchView, Request, Response, View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
@@ -18,6 +18,9 @@ export function App({ bridge }: { bridge: Bridge }) {
   const [reselect, setReselect] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
+  // 承認を待つあいだの読み直しを続けてよいか。応答が返ったら、表示を変える前に同じ処理の中で偽にし、
+  // あとから届いた読み直しの古い応答（ロック中・指紋あり）で上書きしない（#135）
+  const pollingAgent = useRef(false);
   const sendFull = useCallback(
     async (req: Request): Promise<Response | null> => {
       setBusy(true);
@@ -25,6 +28,7 @@ export function App({ bridge }: { bridge: Bridge }) {
       setMessage(null);
       try {
         const res = await bridge.send(req);
+        if (req.type === "unlockAgent") pollingAgent.current = false;
         setView(res.view);
         if (!res.ok) setError(res.error);
         else if (res.message) setMessage(res.message);
@@ -41,28 +45,36 @@ export function App({ bridge }: { bridge: Bridge }) {
   const send = useCallback(async (req: Request): Promise<boolean> => (await sendFull(req))?.ok ?? false, [sendFull]);
 
   // 常駐エージェントに鍵を求めているあいだ（承認の画面を出しているあいだ）は、状態を読み直して受取先の指紋を出す（#135）。
+  // ［解錠］を押したポップアップのほか、待つあいだに開き直したポップアップ（指紋が出ている）でも読み直す。
   const [waitingAgent, setWaitingAgent] = useState(false);
+  const showsFingerprint = view?.agentFingerprint != null;
+  const polling = waitingAgent || showsFingerprint;
   useEffect(() => {
-    if (!waitingAgent) return;
+    if (!polling) return;
     let active = true;
-    const timer = setInterval(() => {
+    const read = () => {
       void bridge.send({ type: "getState" }).then(
         (res) => {
-          if (active) setView(res.view);
+          // 押したポップアップでは、解錠の応答が返ったあとの読み直しを使わない
+          if (active && (pollingAgent.current || !waitingAgent)) setView(res.view);
         },
         () => undefined,
       );
-    }, AGENT_POLL_MS);
+    };
+    read();
+    const timer = setInterval(read, AGENT_POLL_MS);
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [bridge, waitingAgent]);
+  }, [bridge, polling, waitingAgent]);
   const unlockAgent = useCallback(async () => {
+    pollingAgent.current = true;
     setWaitingAgent(true);
     try {
       await send({ type: "unlockAgent" });
     } finally {
+      pollingAgent.current = false;
       setWaitingAgent(false);
     }
   }, [send]);

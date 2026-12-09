@@ -213,9 +213,9 @@ export class Controller {
   private itemOptions = new Map<string, ItemOptions>();
   /** 常駐エージェントとのつなぎ（つなぐ形のアカウントと、ログインのときだけ開く）。 */
   private link: AgentLink | null = null;
-  /** 常駐エージェントから鍵を受け取ったときの、常駐エージェントの状態。変わったらロックする。 */
   /** 常駐エージェントに鍵を求めているあいだの、受取先の指紋（表示だけ）。 */
   private agentFingerprint: string | null = null;
+  /** 常駐エージェントから鍵を受け取ったときの、常駐エージェントの状態。変わったらロックする。 */
   private agentSession: { lockEpoch: number; unlockGeneration: number; policyVersion: number } | null = null;
   private readonly autofill: Autofill;
   private readonly itemSource: ItemSource = {
