@@ -1,3 +1,4 @@
+import { Checkbox } from "@/components/m3e/checkbox";
 import { cn } from "@/lib/m3e/cn";
 import { ShieldIcon } from "./icons";
 
@@ -34,5 +35,23 @@ export function SensitiveMark({ variant = "chip", className }: { variant?: "chip
       <ShieldIcon />
       高機密
     </span>
+  );
+}
+
+/** 高機密の印を付け外しするチェックボックス（Vault の作成と編集）。 */
+export function SensitiveCheckbox({
+  id,
+  checked,
+  onChange,
+}: {
+  id: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label htmlFor={id} className="flex cursor-pointer items-center gap-3 py-1 pl-[11px] text-body-large">
+      <Checkbox id={id} checked={checked} onCheckedChange={(c) => onChange(c)} />
+      高機密
+    </label>
   );
 }

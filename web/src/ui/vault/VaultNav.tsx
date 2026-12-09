@@ -1,11 +1,10 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/m3e/button";
-import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
 import { cn } from "@/lib/m3e/cn";
 import { LayersIcon, LockIcon, LogoutIcon, PlusIcon, SettingsIcon, TrashIcon, VaultIcon } from "../icons";
 import { useShellNav } from "../shell/AppShell";
-import { SensitiveMark } from "../SensitiveMark";
+import { SensitiveCheckbox, SensitiveMark } from "../SensitiveMark";
 
 export const ALL = "__all__";
 export const TRASH = "__trash__";
@@ -226,20 +225,3 @@ function NewVaultForm({ onCreate }: { onCreate: (name: string, sensitive: boolea
   );
 }
 
-/** 高機密の印を付け外しするチェックボックス（Vault の作成と編集）。 */
-export function SensitiveCheckbox({
-  id,
-  checked,
-  onChange,
-}: {
-  id: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-}) {
-  return (
-    <label htmlFor={id} className="flex cursor-pointer items-center gap-3 py-1 pl-[11px] text-body-large">
-      <Checkbox id={id} checked={checked} onCheckedChange={(c) => onChange(c)} />
-      高機密
-    </label>
-  );
-}

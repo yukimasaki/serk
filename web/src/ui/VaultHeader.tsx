@@ -3,8 +3,7 @@ import { Button } from "@/components/m3e/button";
 import { TextField } from "@/components/m3e/text-field";
 import type { VaultDeletionTarget, VaultEntry } from "../vault/session";
 import { isSensitiveVault } from "../vault/types";
-import { SensitiveMark } from "./SensitiveMark";
-import { SensitiveCheckbox } from "./vault/VaultNav";
+import { SensitiveCheckbox, SensitiveMark } from "./SensitiveMark";
 
 /** 編集の結果。`conflict` はほかの端末で変更されていた（最新の名前と印は取り直してある）。 */
 export type RenameResult = "ok" | "conflict" | "error";
@@ -35,6 +34,11 @@ export function VaultHeader({
   if (editing) {
     const submit = async (e: FormEvent) => {
       e.preventDefault();
+      // 何も変えていなければ送らない（Vault の版を上げて、ほかの端末の編集と競合させない）
+      if (editing.name.trim() === name && editing.sensitive === sensitive) {
+        setEditing(null);
+        return;
+      }
       setBusy(true);
       const result = await onEdit({ name: editing.name.trim(), sensitive: editing.sensitive }, editing.baseVersion);
       setBusy(false);

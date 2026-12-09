@@ -990,6 +990,11 @@ describe("VaultSession", () => {
       sensitive: true,
     });
 
+    // 鍵のローテーションでメタデータを暗号化し直しても、印は残る
+    await session.rotateVaultKey(vaultId);
+    await other.sync();
+    expect(other.getSnapshot().vaults.find((v) => v.id === vaultId)?.meta?.sensitive).toBe(true);
+
     // 印を外すと、メタデータに印を書かない（印を足す前の Vault と同じ形）
     await session.updateVault(vaultId, { sensitive: false });
     await other.sync();
