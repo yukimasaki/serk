@@ -292,7 +292,12 @@ fn register_shows_and_confirms_the_secret_key_before_registering() {
         },
     };
     crate::api::Client::new(&server.url)
-        .register(EMAIL, &kdf, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        .register(
+            EMAIL,
+            &kdf,
+            None,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )
         .unwrap();
 }
 
@@ -742,7 +747,14 @@ fn rotate_key_resumes_with_the_pending_key_and_can_be_aborted() {
     let meta = serk_core::decrypt_vault_metadata(&old, &vid, &meta).unwrap();
     let meta = serk_core::encrypt_vault_metadata(&pending, &vid, &meta).unwrap();
     session::with_api(&f.home, &f.account, |api| {
-        api.begin_rotation(&vid, v.version, 2, &wrapped.to_string(), &meta.to_string())
+        api.begin_rotation(
+            &vid,
+            v.version,
+            2,
+            &wrapped.to_string(),
+            &meta.to_string(),
+            0,
+        )
     })
     .unwrap();
 
@@ -753,7 +765,14 @@ fn rotate_key_resumes_with_the_pending_key_and_can_be_aborted() {
 
     // もう一度止まった状態を作り、続きから行う。新しい鍵は保留中のもの。
     session::with_api(&f.home, &f.account, |api| {
-        api.begin_rotation(&vid, v.version, 2, &wrapped.to_string(), &meta.to_string())
+        api.begin_rotation(
+            &vid,
+            v.version,
+            2,
+            &wrapped.to_string(),
+            &meta.to_string(),
+            0,
+        )
     })
     .unwrap();
     items::vault_rotate_key(&ctx, &vid, false).unwrap();
@@ -793,7 +812,7 @@ fn rolled_back_vault_key_is_refused() {
 }
 
 /// 保留中のローテーションを、別の実行が始めたことにする（新しい鍵をラップして始めるだけ）。
-fn begin_pending_rotation(f: &Fixture, vid: &str) -> (serk_core::SymmetricKey, String) {
+pub(crate) fn begin_pending_rotation(f: &Fixture, vid: &str) -> (serk_core::SymmetricKey, String) {
     let v = f.server_state().vaults[vid].clone();
     let pending = serk_core::generate_vault_key().unwrap();
     let wrapped = serk_core::wrap_vault_key(&f.master, vid, 2, &pending).unwrap();
@@ -802,7 +821,14 @@ fn begin_pending_rotation(f: &Fixture, vid: &str) -> (serk_core::SymmetricKey, S
     let meta = serk_core::decrypt_vault_metadata(&old, vid, &meta).unwrap();
     let meta = serk_core::encrypt_vault_metadata(&pending, vid, &meta).unwrap();
     let begun = session::with_api(&f.home, &f.account, |api| {
-        api.begin_rotation(vid, v.version, 2, &wrapped.to_string(), &meta.to_string())
+        api.begin_rotation(
+            vid,
+            v.version,
+            2,
+            &wrapped.to_string(),
+            &meta.to_string(),
+            0,
+        )
     })
     .unwrap();
     (pending, begun.rotation_id)
@@ -1055,7 +1081,8 @@ fn depositing_keys_to_the_agent_records_the_key_epoch() {
     let _fake = f.use_fake_agent();
     f.reload();
     let cache = f.server_state();
-    session::deposit_vault_keys(&ctx, &mut f.account, &f.master, &cache).unwrap();
+    let masters = f.masters();
+    session::deposit_vault_keys(&ctx, &mut f.account, &masters, &cache).unwrap();
     assert_eq!(
         f.home
             .load_known()
@@ -1111,7 +1138,8 @@ fn cached_vault_key_older_than_the_verified_epoch_is_not_used() {
     // エージェントの方式：古い鍵を預け直さない。預けてある古い鍵も使わない。
     let fake = f.use_fake_agent();
     fake.clear_log();
-    let err = session::deposit_vault_keys(&ctx, &mut f.account, &f.master, &stale).unwrap_err();
+    let masters = f.masters();
+    let err = session::deposit_vault_keys(&ctx, &mut f.account, &masters, &stale).unwrap_err();
     assert!(format!("{err:#}").contains(stale_msg), "{err:#}");
     assert!(
         !fake.log().iter().any(|l| l.starts_with("store_key")),
@@ -1130,7 +1158,8 @@ fn cached_vault_key_older_than_the_verified_epoch_is_not_used() {
     f.home.save_cache(&crate::state::Cache::default()).unwrap();
     let cache = f.server_state();
     assert_eq!(cache.vaults[&vid].key_epoch, 2);
-    session::deposit_vault_keys(&ctx, &mut f.account, &f.master, &cache).unwrap();
+    let masters = f.masters();
+    session::deposit_vault_keys(&ctx, &mut f.account, &masters, &cache).unwrap();
 }
 
 /// #16（3 回目のレビュー P2）：鍵束の方式のログインで、Master Key を確かめるために取り出した
@@ -1229,7 +1258,8 @@ fn agent_key_ids_follow_the_vault_generation_and_key_epoch() {
     fake.set_item(&iid, &payload);
     let cache = f.server_state();
     let ctx = f.ctx(Scripted::new(&[]));
-    session::deposit_vault_keys(&ctx, &mut f.account, &f.master, &cache).unwrap();
+    let masters = f.masters();
+    session::deposit_vault_keys(&ctx, &mut f.account, &masters, &cache).unwrap();
     let vault = cache.vaults[&vid].clone();
     let id = crate::keys::vault_key_id(&f.account.tag, &vault);
     let next = crate::keys::vault_key_id(

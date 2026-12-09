@@ -14,7 +14,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::state::{CachedItem, CachedVault, KdfDto, Session};
+use crate::state::{CachedItem, CachedVault, KdfDto, MasterKdfDto, Session};
 
 /// 応答の本文の上限（暗号文の上限 1.5 MiB を何件も含む同期のページのため、大きめに取る）。
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
@@ -248,6 +248,9 @@ pub struct DeletedDto {
 pub struct SyncPage {
     pub cursor: i64,
     pub has_more: bool,
+    /// このページを読んだときの Master Key の世代（ADR 0012）。第 2 段を知らないサーバは返さない。
+    #[serde(default)]
+    pub master_key_generation: Option<i64>,
     /// 全件の取り直しの続きのトークン。続きのページで `cursor` とともに送る。
     #[serde(default)]
     pub continuation: Option<String>,
@@ -257,6 +260,59 @@ pub struct SyncPage {
     pub items: Vec<ItemDto>,
     #[serde(default)]
     pub deleted: Vec<DeletedDto>,
+}
+
+/// Argon2id のコスト（ソルトを除く）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostDto {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+}
+
+impl CostDto {
+    pub fn cost(&self) -> serk_core::KdfCost {
+        serk_core::KdfCost {
+            memory_kib: self.memory_kib,
+            iterations: self.iterations,
+            parallelism: self.parallelism,
+        }
+    }
+}
+
+/// `GET /account/master-kdf` の応答（ADR 0012 の 3 節）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct MasterKdfState {
+    /// Master Key の世代。0 は v1（第 2 段なし）。
+    pub master_key_generation: i64,
+    /// 今の第 2 段のパラメータ。v1 なら `null`。
+    #[serde(default)]
+    pub master_kdf: Option<MasterKdfDto>,
+    /// サーバの目標。設定が無ければ `null`。
+    #[serde(default)]
+    pub master_kdf_target: Option<CostDto>,
+}
+
+/// 第 2 段の切り替えで送る、1 つの Vault の新しいラップ。
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultRewrap {
+    pub vault_id: String,
+    pub generation: i64,
+    pub version: i64,
+    /// ラップの AAD に入れた鍵の世代（切り替えでは変えない）。
+    pub key_epoch: i64,
+    pub wrapped_key: String,
+}
+
+#[derive(Deserialize)]
+struct RegistrationParams {
+    #[serde(default)]
+    master_kdf_target: Option<CostDto>,
+}
+
+#[derive(Deserialize)]
+struct Switched {
+    master_key_generation: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -410,16 +466,34 @@ impl Client {
         serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("kdf-params"))
     }
 
-    pub fn register(&self, email: &str, kdf: &KdfDto, auth_key: &str) -> ApiResult<()> {
+    /// 新しく登録するときの第 2 段の目標（`GET /auth/registration-params`）。`None` なら v1 で登録する。
+    pub fn registration_params(&self) -> ApiResult<Option<CostDto>> {
+        let res = self.agent.get(self.url("/auth/registration-params")).call();
+        let (_, body) = self.finish(res)?;
+        serde_json::from_slice::<RegistrationParams>(&body)
+            .map(|p| p.master_kdf_target)
+            .map_err(|_| ApiError::Malformed("registration-params"))
+    }
+
+    pub fn register(
+        &self,
+        email: &str,
+        kdf: &KdfDto,
+        master_kdf: Option<&MasterKdfDto>,
+        auth_key: &str,
+    ) -> ApiResult<()> {
         #[derive(Serialize)]
         struct Req<'a> {
             email: &'a str,
             kdf: &'a KdfDto,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            master_kdf: Option<&'a MasterKdfDto>,
             auth_key: &'a str,
         }
         let body = serk_core::json::to_vec_zeroizing(&Req {
             email,
             kdf,
+            master_kdf,
             auth_key,
         })
         .map_err(|_| ApiError::Malformed("register"))?;
@@ -629,16 +703,20 @@ impl<'a> Authed<'a> {
         Self::json(&body, "sync")
     }
 
+    /// Vault を作る。`master_key_generation` は、`wrapped_key` をラップした Master Key の世代
+    /// （ADR 0012 の 5-1。サーバの今の世代と違えば 409 `master_key_changed`）。
     pub fn create_vault(
         &mut self,
         id: &str,
         encrypted_metadata: &str,
         wrapped_key: &str,
+        master_key_generation: i64,
     ) -> ApiResult<VaultDto> {
         let body = serde_json::to_vec(&serde_json::json!({
             "id": id,
             "encrypted_metadata": encrypted_metadata,
             "wrapped_key": wrapped_key,
+            "master_key_generation": master_key_generation,
         }))
         .map_err(|_| ApiError::Malformed("vault"))?;
         let (_, res, _) = self.send(Method::Post, "/vaults", None, Some(&body))?;
@@ -750,7 +828,8 @@ impl<'a> Authed<'a> {
         }
     }
 
-    /// ローテーションを始める（保留中のものがあれば置き換える）。
+    /// ローテーションを始める（保留中のものがあれば置き換える）。`master_key_generation` は、
+    /// 新しい鍵をラップした Master Key の世代（ADR 0012 の 5-2）。
     pub fn begin_rotation(
         &mut self,
         vault_id: &str,
@@ -758,11 +837,13 @@ impl<'a> Authed<'a> {
         key_epoch: i64,
         wrapped_key: &str,
         encrypted_metadata: &str,
+        master_key_generation: i64,
     ) -> ApiResult<RotationDto> {
         let body = serde_json::to_vec(&serde_json::json!({
             "key_epoch": key_epoch,
             "wrapped_key": wrapped_key,
             "encrypted_metadata": encrypted_metadata,
+            "master_key_generation": master_key_generation,
         }))
         .map_err(|_| ApiError::Malformed("rotation"))?;
         let (_, res, _) = self.send(
@@ -839,6 +920,52 @@ impl<'a> Authed<'a> {
         let (_, body, _) = self.send(Method::Get, &path, None, None)?;
         let list = Self::json::<RevisionList>(&body, "revisions")?;
         Ok((list.revisions, list.has_more))
+    }
+
+    /// Master Key の世代、今の第 2 段のパラメータ、目標（`GET /account/master-kdf`）。
+    pub fn master_kdf(&mut self) -> ApiResult<MasterKdfState> {
+        let (_, body, _) = self.send(Method::Get, "/account/master-kdf", None, None)?;
+        Self::json(&body, "master-kdf")
+    }
+
+    /// 第 2 段を切り替える（`POST /account/master-kdf`）。`vaults` は、同じパラメータで預けた
+    /// ラップとあわせて全 Vault。新しい Master Key の世代を返す。
+    pub fn switch_master_kdf(
+        &mut self,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<i64> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "expected_generation": expected_generation,
+            "master_kdf": master_kdf,
+            "vaults": vaults,
+        }))
+        .map_err(|_| ApiError::Malformed("master-kdf"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/master-kdf", None, Some(&body))?;
+        Ok(Self::json::<Switched>(&res, "master-kdf")?.master_key_generation)
+    }
+
+    /// 切り替えで送るラップの一部を預ける（`POST /account/master-kdf/staged-vaults`）。
+    pub fn stage_master_kdf_vaults(
+        &mut self,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "expected_generation": expected_generation,
+            "master_kdf": master_kdf,
+            "vaults": vaults,
+        }))
+        .map_err(|_| ApiError::Malformed("master-kdf"))?;
+        self.send(
+            Method::Post,
+            "/account/master-kdf/staged-vaults",
+            None,
+            Some(&body),
+        )?;
+        Ok(())
     }
 
     pub fn revisions(&mut self, vault_id: &str, item_id: &str) -> ApiResult<Vec<RevisionDto>> {

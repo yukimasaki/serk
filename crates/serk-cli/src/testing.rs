@@ -132,6 +132,33 @@ impl TestServer {
         Self { url, pool, rt }
     }
 
+    /// 同じ DB で、設定を変えたサーバを起動し直す（管理者が `SERK_KDF_TARGET` を上げて起動し直した）。
+    /// 前のサーバは古いプロセスとして残る。`url` は新しいサーバを指す。
+    pub fn restart_with(&mut self, settings: serk_server::config::Settings) {
+        let pool = self.pool.clone();
+        self.url = self.rt.block_on(async move {
+            let state = serk_server::AppState::new(pool, settings).await.unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, serk_server::router(state))
+                    .await
+                    .unwrap();
+            });
+            format!("http://{addr}")
+        });
+    }
+
+    /// サーバの DB から 1 つの整数を読む。
+    pub fn scalar(&self, sql: &str) -> i64 {
+        self.rt.block_on(async {
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap()
+        })
+    }
+
     /// サーバの DB に SQL を直接流す（悪意のあるサーバを真似るテスト用）。
     pub fn exec(&self, sql: &str, binds: &[&str]) {
         self.rt.block_on(async {
@@ -226,7 +253,7 @@ impl Fixture {
         let derived = serk_core::derive_keys(PASSWORD.as_bytes(), &sk, &params).unwrap();
         let auth = URL_SAFE_NO_PAD.encode(derived.auth_key.as_bytes());
         let client = Client::new(&server.url);
-        client.register(EMAIL, &kdf, &auth).unwrap();
+        client.register(EMAIL, &kdf, None, &auth).unwrap();
         let session = client.login(EMAIL, &auth, "test").unwrap();
         let account = Account {
             tag: Account::tag_for(&server.url, EMAIL, home.dir()),
@@ -237,6 +264,8 @@ impl Fixture {
             mode,
             agent: None,
             logged_out: false,
+            kdf_known: Vec::new(),
+            kdf_candidate: None,
         };
         home.save_account(&account).unwrap();
         home.save_session(&session).unwrap();
@@ -279,7 +308,7 @@ impl Fixture {
         )
         .unwrap();
         crate::session::with_api(&self.home, &self.account, |api| {
-            api.create_vault(&id, &meta.to_string(), &wrapped.to_string())
+            api.create_vault(&id, &meta.to_string(), &wrapped.to_string(), 0)
         })
         .unwrap();
         crate::session::sync_now(&self.home, &self.account).unwrap();
@@ -311,9 +340,37 @@ impl Fixture {
         (id, payload)
     }
 
+    /// 管理者が第 2 段の目標（`SERK_KDF_TARGET`）を `target` にして、サーバを起動し直した。
+    /// 端末の `account.json` のサーバの URL を、新しいサーバに向け直す。
+    pub fn raise_target(&mut self, target: serk_server::config::Argon2Cost) {
+        let mut settings = serk_server::config::Settings::for_tests();
+        settings.kdf_target = Some(target);
+        self.server.restart_with(settings);
+        let mut account = self.home.account().unwrap();
+        account.server = self.server.url.clone();
+        self.home.save_account(&account).unwrap();
+        self.account = account;
+    }
+
+    /// Secret Key を、入力するときの文字列で。
+    pub fn sk_text(&self) -> String {
+        crate::secret_key::format(&self.sk).to_string()
+    }
+
+    /// v1（世代 0）の Master Key だけの組。
+    pub fn masters(&self) -> crate::masterkdf::Masters {
+        crate::masterkdf::Masters::single(0, self.master.clone())
+    }
+
     /// Linux の鍵束に Master Key と Secret Key を置く（解錠した状態）。
     pub fn unlock_keyring(&self) {
-        crate::session::keyring_unlock(&self.account, &self.master, &self.sk, 300).unwrap();
+        crate::session::keyring_unlock(
+            &self.account,
+            &crate::masterkdf::Masters::single(0, self.master.clone()),
+            &self.sk,
+            300,
+        )
+        .unwrap();
     }
 
     /// 方式をエージェントに変え、代わりのブリッジを使う。

@@ -329,10 +329,11 @@ pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<
     store.keys().authorize_new_vault(&id)?;
     let cache = store.cache.clone();
     drop(store);
-    let master = session::master_key(ctx, &mut account, &cache)?;
+    let current = session::master_key(ctx, &mut account, &cache)?;
+    let master = current.key()?;
     let vk = serk_core::generate_vault_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let wrapped =
-        serk_core::wrap_vault_key(&master, &id, 1, &vk).map_err(|e| anyhow::anyhow!("{e}"))?;
+        serk_core::wrap_vault_key(master, &id, 1, &vk).map_err(|e| anyhow::anyhow!("{e}"))?;
     let meta = serk_core::encrypt_vault_metadata(
         &vk,
         &id,
@@ -343,12 +344,17 @@ pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     session::with_api(&ctx.home, &account, |api| {
-        api.create_vault(&id, &meta.to_string(), &wrapped.to_string())
+        api.create_vault(
+            &id,
+            &meta.to_string(),
+            &wrapped.to_string(),
+            current.generation,
+        )
     })?;
     after_write(ctx, &account);
     // エージェントの方式では、新しい Vault の鍵を預ける。
     let cache = ctx.home.load_cache()?;
-    session::deposit_vault_keys(ctx, &mut account, &master, &cache)?;
+    session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)?;
     println!("Vault を作りました: {name}（{id}）");
     Ok(())
 }
@@ -375,7 +381,8 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
     }
     let cache = store.cache.clone();
     drop(store);
-    let master = session::master_key(ctx, &mut account, &cache)?;
+    let current = session::master_key(ctx, &mut account, &cache)?;
+    let master = current.key()?.clone();
     let old = crate::keys::open_vault_key(Some(&ctx.home), &master, &v)?;
     let next_epoch = v.key_epoch.checked_add(1).context("鍵の世代が不正です")?;
     let next_epoch_u = u64::try_from(next_epoch).context("鍵の世代が不正です")?;
@@ -415,16 +422,60 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
                     next_epoch,
                     &wrapped.to_string(),
                     &meta.to_string(),
+                    current.generation,
                 )
             })?;
             (key, begun.rotation_id)
         }
     };
 
+    let done = run_rotation(
+        ctx,
+        &account,
+        &master,
+        &v,
+        &old,
+        &new,
+        &rotation_id,
+        next_epoch,
+    )?;
+    // エージェントの方式では、同期で新しい鍵を取り込めたときだけ預け直す。同期に失敗した
+    // キャッシュには古い鍵が残っているので、それを預け直さない（預ける前の照合でも断る）。
+    match session::sync_now(&ctx.home, &account) {
+        Ok((cache, _)) => session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)?,
+        Err(e) => eprintln!(
+            "警告: 切り替えのあとの同期に失敗しました（{}）。`serk sync` を実行してください。\
+             エージェントの方式では、そのあと `serk unlock` で新しい鍵を預け直してください",
+            e.root_cause()
+        ),
+    }
+    println!(
+        "Vault {label} の鍵をローテーションしました（鍵の世代 {}）",
+        done.key_epoch
+    );
+    Ok(())
+}
+
+/// ローテーションの残りを送り、切り替える（`vault_rotate_key` と、第 2 段の切り替えの前の片付け）。
+///
+/// 最新の中身を取り直し、足りないアイテムを暗号化し直して送り、切り替える。切り替えの応答を
+/// 確かめ、鍵の世代を確認済みとして残す（このあとの同期の成否にかかわらない）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_rotation(
+    ctx: &Ctx,
+    account: &Account,
+    master: &serk_core::MasterKey,
+    v: &CachedVault,
+    old: &serk_core::SymmetricKey,
+    new: &serk_core::SymmetricKey,
+    rotation_id: &str,
+    next_epoch: i64,
+) -> anyhow::Result<crate::api::VaultDto> {
+    let rotation_id = rotation_id.to_owned();
     let mut committed = None;
     for _ in 0..ROTATION_ROUNDS {
         // 最新の中身を取り直し、足りないアイテムを暗号化し直して送る。
-        let (cache, _) = session::sync_now(&ctx.home, &account)?;
+        let (cache, _) = session::sync_now(&ctx.home, account)?;
         let vault = cache
             .vaults
             .get(&v.id)
@@ -434,7 +485,7 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
             vault.key_epoch == v.key_epoch && vault.version == v.version,
             "ローテーションのあいだに Vault が変わりました。もう一度実行してください"
         );
-        let status = session::with_api(&ctx.home, &account, |api| api.rotation(&v.id))?
+        let status = session::with_api(&ctx.home, account, |api| api.rotation(&v.id))?
             .context("保留中のローテーションが取りやめられました")?;
         anyhow::ensure!(
             status.rotation_id == rotation_id,
@@ -442,15 +493,15 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
         );
         stage_items(
             ctx,
-            &account,
+            account,
             &cache,
             &vault,
             &rotation_id,
-            &old,
-            &new,
+            old,
+            new,
             &status.missing,
         )?;
-        match session::with_api(&ctx.home, &account, |api| {
+        match session::with_api(&ctx.home, account, |api| {
             api.commit_rotation(&v.id, vault.version, &rotation_id)
         }) {
             Ok(done) => {
@@ -465,22 +516,8 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
         "ローテーションのあいだにアイテムが変わり続けたので、切り替えられませんでした。もう一度実行してください（続きから行います）",
     )?;
     // 応答を確かめ、鍵の世代を確認済みとして残す（このあとの同期の成否にかかわらない）。
-    check_committed(&ctx.home, &done, &v.id, next_epoch, &master, &new)?;
-    // エージェントの方式では、同期で新しい鍵を取り込めたときだけ預け直す。同期に失敗した
-    // キャッシュには古い鍵が残っているので、それを預け直さない（預ける前の照合でも断る）。
-    match session::sync_now(&ctx.home, &account) {
-        Ok((cache, _)) => session::deposit_vault_keys(ctx, &mut account, &master, &cache)?,
-        Err(e) => eprintln!(
-            "警告: 切り替えのあとの同期に失敗しました（{}）。`serk sync` を実行してください。\
-             エージェントの方式では、そのあと `serk unlock` で新しい鍵を預け直してください",
-            e.root_cause()
-        ),
-    }
-    println!(
-        "Vault {label} の鍵をローテーションしました（鍵の世代 {}）",
-        done.key_epoch
-    );
-    Ok(())
+    check_committed(&ctx.home, &done, &v.id, next_epoch, master, new)?;
+    Ok(done)
 }
 
 /// 切り替えの応答が、頼んだ Vault・次の鍵の世代で、ラップ済み鍵から今回の新しい鍵を
