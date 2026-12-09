@@ -7,10 +7,12 @@
   "scripts": {
     "dev": "bun run wasm && vite",
     "build": "bun run wasm && tsc --noEmit && vite build",
+    "build:approval": "tsc --noEmit -p tsconfig.approval.json && vite build --config vite.approval.config.ts",
     "preview": "vite preview",
     "typecheck": "bun run wasm && tsc --noEmit",
     "lint": "eslint .",
     "test": "bun run wasm && vitest run",
+    "test:approval": "vitest run --config vite.approval.config.ts",
     "wasm": "bash scripts/build-wasm.sh"
   },
   "dependencies": {

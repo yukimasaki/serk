@@ -1,0 +1,91 @@
+/* 承認と解錠の画面の最小の見た目（#67）。ブランドの見た目と部品は PR 6 で入れる。
+   フォントは同梱せず、Windows の UI のフォントを使う（設計書の 5-1）。 */
+:root {
+  color-scheme: light dark;
+  font-family: "Segoe UI Variable", "Segoe UI", "Yu Gothic UI", sans-serif;
+  line-height: 1.5;
+  --bg: #f3f3f3;
+  --text: #1a1a1a;
+  --muted: #5f5f5f;
+  --border: #d1d1d1;
+  --accent: #005fb8;
+  --accent-text: #ffffff;
+  --radius: 6px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #202020;
+    --text: #ffffff;
+    --muted: #c5c5c5;
+    --border: #3d3d3d;
+    --accent: #60cdff;
+    --accent-text: #000000;
+  }
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.approval {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 100vh;
+  padding: 24px;
+}
+
+.approval h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.lines {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.lines .spacer {
+  height: 0.75em;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.actions button {
+  min-width: 96px;
+  padding: 6px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.actions button[data-button="approve"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.actions button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.actions button:disabled {
+  opacity: 0.5;
+}

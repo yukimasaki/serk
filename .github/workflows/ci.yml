@@ -96,6 +96,9 @@ jobs:
         run: bun run test
       - name: build
         run: bun run build
+      # 承認と解錠の画面（#67）。serk-win-agent の feature webview-ui が埋め込む
+      - name: build:approval
+        run: bun run build:approval
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist

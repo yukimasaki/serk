@@ -36,7 +36,43 @@ pub struct Asset {
     pub body: &'static [u8],
 }
 
-/// PR 1 の仮の画面（設計書の 14 の PR 1）。PR 2 で、Vite でビルドした画面に置き換える。
+/// 承認と解錠の画面（`web/` の `bun run build:approval` の出力）を埋め込んだもの。build.rs が書く。
+#[cfg(feature = "webview-ui")]
+mod approval_ui {
+    use super::Asset;
+    include!(concat!(env!("OUT_DIR"), "/approval_assets.rs"));
+}
+
+/// 承認と解錠の画面の埋め込んだファイル（feature `webview-ui` のときだけ）。
+#[cfg(feature = "webview-ui")]
+pub use approval_ui::APPROVAL_ASSETS;
+
+// build.rs が埋め込んだ入口と、WebView2 で開く入口（ENTRY_PATH）が同じであることを、コンパイルのときに確かめる
+#[cfg(feature = "webview-ui")]
+const _: () = assert!(
+    str_eq(approval_ui::APPROVAL_ENTRY, ENTRY_PATH),
+    "build.rs の入口と ENTRY_PATH が違います"
+);
+
+/// const の文脈で使える、文字列の比較。
+#[cfg_attr(not(feature = "webview-ui"), allow(dead_code))]
+const fn str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// PR 1 の仮の画面（設計書の 14 の PR 1）。外のリンク・画像・同じオリジンの埋め込んでいない画像を並べ、
+/// 外を読まない守りを実機で確かめる（`selftest webview --placeholder`）。
 ///
 /// インラインのスクリプトとスタイルを使わない（[`CSP`] で読めないため）。見た目は WebView2 の既定のまま。
 pub const PLACEHOLDER_ASSETS: &[Asset] = &[Asset {
@@ -148,6 +184,34 @@ fn is_windows_absolute(p: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "webview-ui")]
+    #[test]
+    fn embedded_ui_is_served_from_the_origin() {
+        assert!(APPROVAL_ASSETS.iter().any(|a| a.path == ENTRY_PATH));
+        for a in APPROVAL_ASSETS {
+            assert_eq!(
+                route_request(&format!("{ORIGIN}{}", a.path), APPROVAL_ASSETS),
+                Route::Serve(a)
+            );
+            assert!(!a.body.is_empty(), "{}", a.path);
+        }
+        assert_eq!(
+            route_request(
+                "https://approval.serk.invalid/.vite/manifest.json",
+                APPROVAL_ASSETS
+            ),
+            Route::Deny,
+            "マニフェストは埋め込まない"
+        );
+    }
+
+    #[test]
+    fn str_eq_compares_bytes() {
+        assert!(str_eq("/approval.html", ENTRY_PATH));
+        assert!(!str_eq("/approval.htm", ENTRY_PATH));
+        assert!(!str_eq("/approval.htmx", ENTRY_PATH));
+    }
 
     #[test]
     fn entry_url_is_origin_and_path() {
