@@ -17,21 +17,29 @@
 //! ボタンが押されても受け付けない（ほかのアプリで打っていた Enter・Esc・スペースで、承認や拒否に
 //! ならないように）。マウスのクリックで前面にしたとき（`WA_CLICKACTIVE`）は、そのクリックで
 //! ボタンを押せるよう、受け付けない時間を始め直さない。
+//!
+//! 時間だけでは、ほかのアプリで押し続けていたキーのリピートが、その時間を過ぎてから入る。そこで、
+//! このスレッドのメッセージのフック（`WH_GETMESSAGE`。ほかのプロセスには掛けない）で、Enter・Esc・
+//! スペースのうち、受け付ける時間になってから確認のウィンドウで押し直していないキーのリピートと
+//! 離した入力を捨てる。
 
+use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD,
     NIM_DELETE, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
     NOTIFYICONDATAW, NOTIFYICONDATAW_0, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetForegroundWindow, HWND_TOPMOST,
-    IDI_INFORMATION, LoadIconW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
-    WA_ACTIVE, WM_ACTIVATE, WM_APP, WM_NCDESTROY,
+    CallNextHookEx, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetForegroundWindow,
+    HHOOK, HWND_TOPMOST, IDI_INFORMATION, LoadIconW, MSG, PM_REMOVE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WA_ACTIVE,
+    WH_GETMESSAGE, WM_ACTIVATE, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY,
 };
 
 /// ウィンドウが出た直後・前面になった直後に、ボタンを受け付けない時間。
@@ -43,6 +51,24 @@ const SUBCLASS_ID: usize = 0x5345_524b; // "SERK"
 const ICON_ID: u32 = 1;
 /// 通知領域のアイコンからの知らせ。
 const NOTIFY_MSG: u32 = WM_APP + 0x58;
+
+/// 押し続けたキーを捨てる対象（VK_RETURN・VK_ESCAPE・VK_SPACE）。ボタンを押せるキー。
+const WATCHED_KEYS: [usize; 3] = [0x0d, 0x1b, 0x20];
+
+/// このスレッドのキーのフックの状態（確認のウィンドウは、出したスレッドで 1 つずつ回す）。
+#[derive(Default)]
+struct KeyFilter {
+    /// 掛けたフック。
+    hook: Option<HHOOK>,
+    /// 確認のウィンドウの [`Attention`]（フックを外すまで生きている）。
+    attention: usize,
+    /// 受け付ける時間になってから押された（押し直された）キー。
+    fresh: Vec<usize>,
+}
+
+thread_local! {
+    static KEY_FILTER: RefCell<KeyFilter> = RefCell::default();
+}
 
 const NOTIFY_TITLE: &str = "serk の承認";
 /// 通知の本文。承認の中身（Vault やアイテムの名前）は、通知の履歴に残るので載せない。
@@ -97,6 +123,10 @@ impl Attention {
             )
         }
         .as_bool();
+        // フックはサブクラスの WM_NCDESTROY で外すので、サブクラスを付けられたときだけ掛ける
+        if subclassed {
+            self.hook_keys();
+        }
         // SAFETY: hwnd は今作られた確認のウィンドウ
         unsafe {
             // 前面の権利が無くても、z 順の一番上には置ける（利用者の目に見える）
@@ -126,6 +156,23 @@ impl Attention {
         // サブクラスを付けられなければ、アイコンを消す機会が無いので通知は出さない
         if subclassed {
             self.add_icon(hwnd);
+        }
+    }
+
+    fn hook_keys(&self) {
+        // SAFETY: このスレッドだけに掛ける。フックの手続きはこのモジュールの関数で、
+        // 外すのは WM_NCDESTROY（self はそれまで生きている）
+        let hook = unsafe {
+            SetWindowsHookExW(WH_GETMESSAGE, Some(filter_keys), None, GetCurrentThreadId())
+        };
+        if let Ok(hook) = hook {
+            KEY_FILTER.with(|k| {
+                *k.borrow_mut() = KeyFilter {
+                    hook: Some(hook),
+                    attention: self as *const Self as usize,
+                    fresh: Vec::new(),
+                }
+            });
         }
     }
 
@@ -212,6 +259,7 @@ unsafe extern "system" fn subclass(
         }
         WM_NCDESTROY => {
             attention.remove_icon(hwnd);
+            unhook_keys();
             // SAFETY: attach で付けたサブクラスを外す
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID);
@@ -221,4 +269,59 @@ unsafe extern "system" fn subclass(
     }
     // SAFETY: 受け取ったメッセージを、そのまま次の手続きに渡す
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+fn unhook_keys() {
+    let hook = KEY_FILTER.with(|k| std::mem::take(&mut *k.borrow_mut()).hook);
+    if let Some(hook) = hook {
+        // SAFETY: hook_keys で掛けたフック
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+}
+
+/// `WH_GETMESSAGE` のフック：受け付ける時間になってから押していない Enter・Esc・スペースの
+/// リピートと離した入力を、`WM_NULL` にして捨てる。
+unsafe extern "system" fn filter_keys(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // HC_ACTION（0）のときだけ、lparam が MSG を指す
+    if code == 0 {
+        // SAFETY: WH_GETMESSAGE の HC_ACTION では、lparam は取り出すメッセージ（書き換えてよい）
+        let msg = unsafe { &mut *(lparam.0 as *mut MSG) };
+        let vk = msg.wParam.0;
+        if (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP) && WATCHED_KEYS.contains(&vk) {
+            // PM_NOREMOVE の覗き見では、状態を変えずに同じように捨てる
+            let removing = wparam.0 as u32 == PM_REMOVE.0;
+            // lparam の 30 ビット目：直前にもそのキーが押されていた（リピート）
+            let repeat = msg.lParam.0 & (1 << 30) != 0;
+            let keep = KEY_FILTER.with(|k| {
+                let mut k = k.borrow_mut();
+                if k.attention == 0 {
+                    return true;
+                }
+                let fresh = k.fresh.contains(&vk);
+                if msg.message == WM_KEYDOWN && !repeat {
+                    // SAFETY: attention はフックを外すまで生きている
+                    let guarded = unsafe { &*(k.attention as *const Attention) }.input_guarded();
+                    if removing && !guarded && !fresh {
+                        k.fresh.push(vk);
+                    }
+                    // 受け付けない時間の押下は、ボタンの側（confirm）で受け付けない
+                    true
+                } else if msg.message == WM_KEYUP {
+                    if removing {
+                        k.fresh.retain(|&f| f != vk);
+                    }
+                    fresh
+                } else {
+                    fresh
+                }
+            });
+            if !keep {
+                msg.message = 0; // WM_NULL
+            }
+        }
+    }
+    // SAFETY: 受け取ったものを、そのまま次のフックに渡す
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }

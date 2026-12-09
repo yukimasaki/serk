@@ -66,6 +66,16 @@ pub struct IKeyCredentialWithWindow_Vtbl {
     ) -> HRESULT,
 }
 
+/// この OS に `KeyCredentialManager.RequestCreateForWindowAsync` があるか。
+pub fn has_create_for_window() -> bool {
+    factory::<KeyCredentialManager, IKeyCredentialManagerCreateWithWindowStatics>().is_ok()
+}
+
+/// この鍵で `KeyCredential.RequestSignForWindowAsync` を呼べるか。
+pub fn has_sign_for_window(credential: &KeyCredential) -> bool {
+    credential.cast::<IKeyCredentialWithWindow>().is_ok()
+}
+
 /// `KeyCredentialManager.RequestCreateForWindowAsync` を始める。
 ///
 /// 外側の `None` は、この OS に API が無い（従来の `RequestCreateAsync` を使う）。

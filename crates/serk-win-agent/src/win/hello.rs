@@ -27,7 +27,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetForegroundWindow, IsWindow, SetForegroundWindow,
+    FindWindowExW, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, IsWindow, SetForegroundWindow,
 };
 use windows::core::{Array, HSTRING, factory, w};
 use windows_future::IAsyncOperation;
@@ -184,7 +184,8 @@ pub fn open_or_create(
 ) -> Result<(KeyCredential, bool), PlatformError> {
     let name = HSTRING::from(key_name);
     let window = owner.and_then(window_api::window_id);
-    let watch = owner.map(Watch::owner);
+    let watch =
+        owner.map(|o| Watch::for_owner(o, window.is_some() && window_api::has_create_for_window()));
     let _provision = KeyProvisionGuard::acquire(sid)?;
     let opened = KeyCredentialManager::OpenAsync(&name)
         .and_then(|op| op.join())
@@ -260,7 +261,14 @@ pub fn sign(
     owner: Option<HWND>,
     data: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
-    sign_watching(credential, owner, owner.map(Watch::owner), data)
+    let window = owner.and_then(window_api::window_id);
+    let watch = owner.map(|o| {
+        Watch::for_owner(
+            o,
+            window.is_some() && window_api::has_sign_for_window(credential),
+        )
+    });
+    sign_watching(credential, owner, watch, data)
 }
 
 /// [`sign`] の、確認のウィンドウを出さない版（`selftest` から呼ぶ）。開いた Windows Hello の
@@ -372,7 +380,8 @@ const RETRY_POLL: Duration = Duration::from_millis(500);
 ///
 /// - 呼び出しの前から開いていたダイアログは除き、新しく開いたダイアログが 1 つに決まる
 ///   （2 つ以上なら、どれが serk のものか分からないので何もしない）
-/// - 初めて見つけた時点で、前面のウィンドウが確認のウィンドウ（利用者がいま承認のボタンを押した
+/// - 親を指定する API の経路では、ダイアログのオーナーが確認のウィンドウのときだけ（[`Watch::Owned`]）
+/// - 親を指定できない経路では、初めて見つけた時点で、前面のウィンドウが確認のウィンドウ（利用者がいま承認のボタンを押した
 ///   もの）か、そのダイアログ自身である。利用者がほかのアプリに移っていたら、そのアプリが開いた
 ///   ダイアログかもしれないので何もしない（確認のウィンドウを出さない開発用の `selftest` だけは、
 ///   [`Watch::Any`] でこの条件を外す）
@@ -389,16 +398,26 @@ struct HelloForegrounder {
 /// どのときに、新しく開いたダイアログを serk のものとみなすか。
 #[derive(Clone, Copy)]
 enum Watch {
-    /// 見つけた時点で、前面のウィンドウがこの確認のウィンドウかダイアログ自身のとき。
+    /// 見つけた時点で、前面のウィンドウがこの確認のウィンドウかダイアログ自身のとき
+    /// （親を指定できない API の経路）。
     Owner(isize),
+    /// ダイアログのオーナーがこの確認のウィンドウのとき（親を指定する API の経路。ほかのアプリの
+    /// ダイアログを前面に出さないよう、前面のウィンドウでは決めない）。
+    Owned(isize),
     /// 前面のウィンドウを問わない（確認のウィンドウを出さない `selftest` だけ）。
     #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
     Any,
 }
 
 impl Watch {
-    fn owner(hwnd: HWND) -> Self {
-        Self::Owner(hwnd.0 as isize)
+    /// `for_window` は、親を指定する API で開くか。
+    fn for_owner(hwnd: HWND, for_window: bool) -> Self {
+        let h = hwnd.0 as isize;
+        if for_window {
+            Self::Owned(h)
+        } else {
+            Self::Owner(h)
+        }
     }
 }
 
@@ -443,6 +462,13 @@ fn hello_dialogs() -> Vec<isize> {
     found
 }
 
+/// `dialog` のオーナー（たどった一番上）が `owner` か。
+fn owned_by(dialog: isize, owner: isize) -> bool {
+    let hwnd = HWND(dialog as *mut core::ffi::c_void);
+    // SAFETY: ウィンドウのオーナーを読むだけ（閉じていれば null が返る）
+    unsafe { GetAncestor(hwnd, GA_ROOTOWNER) }.0 as isize == owner
+}
+
 fn foreground_loop(stop: &AtomicBool, before: &[isize], watch: Watch) {
     let started = Instant::now();
     // 前面に出すと決めたダイアログ
@@ -452,6 +478,11 @@ fn foreground_loop(stop: &AtomicBool, before: &[isize], watch: Watch) {
             let new: Vec<isize> = hello_dialogs()
                 .into_iter()
                 .filter(|h| !before.contains(h))
+                .filter(|&h| match watch {
+                    // オーナーが確認のウィンドウのものだけを候補にする（ほかのアプリのものは数えない）
+                    Watch::Owned(owner) => owned_by(h, owner),
+                    Watch::Owner(_) | Watch::Any => true,
+                })
                 .collect();
             if let [only] = new[..] {
                 let ours = match watch {
@@ -460,7 +491,7 @@ fn foreground_loop(stop: &AtomicBool, before: &[isize], watch: Watch) {
                         let front = unsafe { GetForegroundWindow() }.0 as isize;
                         front == owner || front == only
                     }
-                    Watch::Any => true,
+                    Watch::Owned(_) | Watch::Any => true,
                 };
                 if ours {
                     target = Some(only);
