@@ -392,6 +392,8 @@ while IFS= read -r line; do
   item=$(printf '%s' "$line" | sed -n 's/.*"item_id":"\([^"]*\)".*/\1/p')
   prefix=$(printf '%s' "$line" | sed -n 's/.*"key_prefix":"\([^"]*\)".*/\1/p')
   echo "$cmd $item$prefix" >> '{d}/log'
+  key=$(printf '%s' "$line" | sed -n 's/.*"key_id":"\([^"]*\)".*/\1/p')
+  [ -n "$key" ] && echo "$cmd $key" >> '{d}/keylog'
   case "$cmd" in
     forget_keys)
       cp '{d}/../home/account.json' '{d}/account-at-forget.json' 2>/dev/null
@@ -453,6 +455,15 @@ done
     }
 
     /// 受けた要求（`cmd item_id`）。
+    /// 要求ごとの `key_id`（`<cmd> <key_id>`）。
+    pub fn key_log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("keylog"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub fn log(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.join("log"))
             .unwrap_or_default()

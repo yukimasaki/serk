@@ -34,11 +34,18 @@ pub fn device_vault_id(tag: &str) -> String {
 /// Vault の ID（128 バイトまで）をそのまま足すとエージェントの上限（128 バイト）を超えうるので、
 /// ID の SHA-256 の先頭 16 バイトを 16 進で書いた固定長（`<識別子>:v:<32 桁>`、47 文字）にする。
 /// 端末鍵（`<識別子>:local`）とは形が違うので重ならない。
-pub fn vault_key_id(tag: &str, vault_id: &str) -> String {
+///
+/// Vault の作成世代（`generation`）と鍵の世代（`key_epoch`）も入れる（ADR 0013）。世代ごとに別の
+/// ID にするので、照合した Vault の世代と、エージェントが実際に使う鍵がずれない（解錠と
+/// ローテーションが重なって、古い鍵が新しい世代の ID を上書きすることがない）。
+pub fn vault_key_id(tag: &str, vault: &CachedVault) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::new()
-        .chain_update(b"serk/v1/agent-vault-key-id")
-        .chain_update(vault_id.as_bytes())
+        .chain_update(b"serk/v2/agent-vault-key-id")
+        .chain_update((vault.id.len() as u64).to_be_bytes())
+        .chain_update(vault.id.as_bytes())
+        .chain_update(vault.generation.to_be_bytes())
+        .chain_update(vault.key_epoch.to_be_bytes())
         .finalize();
     let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!("{tag}:v:{hex}")
@@ -458,7 +465,7 @@ impl Keys {
                 let pt = a
                     .link
                     .decrypt(
-                        &vault_key_id(&a.tag, &vault.id),
+                        &vault_key_id(&a.tag, vault),
                         item_id,
                         Kind::Item(revision),
                         envelope,
@@ -493,7 +500,7 @@ impl Keys {
             Keys::Agent(a) => {
                 a.ensure_current_key(vault)?;
                 Ok(a.link.encrypt(
-                    &vault_key_id(&a.tag, &vault.id),
+                    &vault_key_id(&a.tag, vault),
                     item_id,
                     Kind::Item(revision),
                     &payload_json(payload)?,
@@ -521,7 +528,7 @@ impl Keys {
             Keys::Agent(a) => {
                 a.ensure_current_key(vault)?;
                 Ok(a.link.encrypt(
-                    &vault_key_id(&a.tag, &vault.id),
+                    &vault_key_id(&a.tag, vault),
                     item_id,
                     Kind::History(revision),
                     &payload_json(payload)?,
@@ -552,7 +559,7 @@ impl Keys {
             Keys::Agent(a) => {
                 a.ensure_same_key(vault)?;
                 let pt = a.link.decrypt(
-                    &vault_key_id(&a.tag, &vault.id),
+                    &vault_key_id(&a.tag, vault),
                     item_id,
                     Kind::History(revision),
                     envelope,
@@ -595,12 +602,26 @@ mod tests {
 
     #[test]
     fn vault_key_ids_are_fixed_length_and_distinct() {
+        let cv = |id: &str, generation: i64, key_epoch: i64| CachedVault {
+            id: id.into(),
+            encrypted_metadata: String::new(),
+            wrapped_key: String::new(),
+            generation,
+            key_epoch,
+            version: 1,
+            sync_cursor: 1,
+        };
         let long = "x".repeat(128);
-        let a = vault_key_id("0123456789ab", &long);
+        let a = vault_key_id("0123456789ab", &cv(&long, 1, 1));
         assert!(a.len() <= 128, "{}", a.len());
-        assert_eq!(a.len(), vault_key_id("0123456789ab", "v").len());
-        assert_ne!(a, vault_key_id("0123456789ab", &"x".repeat(127)));
-        assert_ne!(vault_key_id("t", "local"), device_key_id("t"));
+        assert_eq!(a.len(), vault_key_id("0123456789ab", &cv("v", 1, 1)).len());
+        assert_ne!(a, vault_key_id("0123456789ab", &cv(&"x".repeat(127), 1, 1)));
+        assert_ne!(vault_key_id("t", &cv("local", 1, 1)), device_key_id("t"));
+        // 作成世代と鍵の世代ごとに別の ID にする（古い鍵が新しい世代の ID を上書きしない）。
+        let base = vault_key_id("t", &cv("v", 1, 1));
+        assert_ne!(base, vault_key_id("t", &cv("v", 1, 2)));
+        assert_ne!(base, vault_key_id("t", &cv("v", 2, 1)));
+        assert_eq!(base, vault_key_id("t", &cv("v", 1, 1)));
         assert!(a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':'));
     }
 

@@ -1217,3 +1217,69 @@ fn rotation_pages_through_long_histories() {
         serk_core::decrypt_item_revision(&new, &vid, &iid, n, &env).unwrap();
     }
 }
+
+/// #16（5 回目のレビュー P2）：エージェントに預ける鍵の ID に、Vault の作成世代と鍵の世代を
+/// 入れる。預けた鍵と、照合した世代で使う鍵が同じ ID になる。
+#[test]
+fn agent_key_ids_follow_the_vault_generation_and_key_epoch() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, payload) = f.create_item(&vid, "db");
+    let fake = f.use_fake_agent();
+    fake.set_item(&iid, &payload);
+    let cache = f.server_state();
+    let ctx = f.ctx(Scripted::new(&[]));
+    session::deposit_vault_keys(&ctx, &mut f.account, &f.master, &cache).unwrap();
+    let vault = cache.vaults[&vid].clone();
+    let id = crate::keys::vault_key_id(&f.account.tag, &vault);
+    let next = crate::keys::vault_key_id(
+        &f.account.tag,
+        &crate::state::CachedVault {
+            key_epoch: vault.key_epoch + 1,
+            ..vault.clone()
+        },
+    );
+    assert_ne!(id, next);
+    assert!(
+        fake.key_log().contains(&format!("store_key {id}")),
+        "{:?}",
+        fake.key_log()
+    );
+    f.reload();
+    let mut keys = session::open_keys(&ctx, &f.account).unwrap();
+    let env = cache.item(&vid, &iid).unwrap().encrypted_payload.clone();
+    assert_eq!(keys.decrypt_item(&vault, &iid, 1, &env).unwrap(), payload);
+    assert!(
+        fake.key_log().contains(&format!("decrypt {id}")),
+        "{:?}",
+        fake.key_log()
+    );
+}
+
+/// #16（5 回目のレビュー P2）：アイテムを復号できただけでは、鍵の世代を確認済みにしない
+/// （エージェントの方式で預けた記録の無い鍵は、ラップ済み鍵の AAD を確かめていない）。
+#[test]
+fn decrypting_an_item_alone_does_not_record_the_key_epoch() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, payload) = f.create_item(&vid, "db");
+    let fake = f.use_fake_agent();
+    fake.set_item(&iid, &payload);
+    // 預け入れの途中で止まり、預けた記録が残っていない。
+    f.account.agent.as_mut().unwrap().stored.clear();
+    f.home.save_account(&f.account).unwrap();
+    f.home
+        .save_known(&crate::state::KnownRevisions::default())
+        .unwrap();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let opts = items::GetOptions {
+        field: None,
+        reveal: true,
+        include_deleted: false,
+    };
+    items::item_get_to(&mut Vec::new(), &ctx, Some(&vid), &iid, &opts).unwrap();
+    let known = f.home.load_known().unwrap();
+    // アイテムの版番号は残るが、鍵の世代は残らない。
+    assert!(known.get(&vid, &iid).is_some());
+    assert_eq!(known.vault_epoch(&vid), None);
+}

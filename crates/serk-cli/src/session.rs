@@ -530,7 +530,7 @@ fn deposit_keys(
         // Vault でも、このあとの同期で古い世代の鍵を断れるように）。古い鍵は預けない。
         let vk = keys::open_vault_key(Some(home), master, v)?;
         names.insert(v.id.clone(), keys::decrypt_vault_name(&vk, v)?);
-        link.store_key(&keys::vault_key_id(&tag, &v.id), &v.id, &vk, true)?;
+        link.store_key(&keys::vault_key_id(&tag, v), &v.id, &vk, true)?;
         stored.insert(v.id.clone(), StoredVault::of(v));
     }
     let names_json = serk_core::json::to_vec_zeroizing(&names)
