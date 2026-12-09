@@ -83,7 +83,7 @@ fn random_bytes<const N: usize>() -> ApiResult<[u8; N]> {
     Ok(out)
 }
 
-fn new_token(prefix: &str) -> ApiResult<Zeroizing<String>> {
+pub(crate) fn new_token(prefix: &str) -> ApiResult<Zeroizing<String>> {
     let bytes = Zeroizing::new(random_bytes::<32>()?);
     let mut token = Zeroizing::new(String::with_capacity(prefix.len() + 43));
     token.push_str(prefix);
@@ -91,7 +91,7 @@ fn new_token(prefix: &str) -> ApiResult<Zeroizing<String>> {
     Ok(token)
 }
 
-fn token_hash(token: &str) -> Vec<u8> {
+pub(crate) fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 

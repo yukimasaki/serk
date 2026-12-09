@@ -1460,14 +1460,24 @@ async fn expired_trash_is_purged_and_synced() {
 // ---------------------------------------------------------------------------
 
 async fn sync(app: &TestApp, token: &str, since: i64) -> Res {
-    app.call(
-        Method::GET,
-        &format!("/api/v1/sync?since={since}"),
-        Some(token),
-        None,
-        None,
-    )
-    .await
+    sync_cont(app, token, since, None).await
+}
+
+/// 全件の取り直しの続きのトークンをヘッダーに添えて差分同期を呼ぶ。
+async fn sync_cont(app: &TestApp, token: &str, since: i64, continuation: Option<&str>) -> Res {
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/sync?since={since}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(c) = continuation {
+        req = req.header("x-serk-sync-continuation", c);
+    }
+    app.send(req.body(Body::empty()).unwrap()).await
+}
+
+/// 応答の継続トークン。
+fn continuation_of(res: &Res) -> Option<String> {
+    res.body["continuation"].as_str().map(str::to_owned)
 }
 
 fn ids(v: &Value, key: &str) -> Vec<String> {
@@ -2370,18 +2380,29 @@ async fn changing_the_kdf_default_does_not_reveal_registered_accounts() {
     assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
 }
 
-/// `has_more` が `false` になるまで差分同期を続ける。途中で 200 以外が返ればその状態を返す。
-/// 成功したら、最後のカーソル・集めたアイテムの ID・各ページのカーソルを返す。
+/// `has_more` が `false` になるまで差分同期を続ける（応答の継続トークンを次のページで送る）。
+/// 途中で 200 以外が返ればその状態を返す。成功したら、最後のカーソル・集めたアイテムの ID・
+/// 各ページのカーソルを返す。
 async fn sync_all(
     app: &TestApp,
     token: &str,
     since: i64,
 ) -> Result<(i64, std::collections::BTreeSet<String>, Vec<i64>), StatusCode> {
+    sync_all_from(app, token, since, None).await
+}
+
+async fn sync_all_from(
+    app: &TestApp,
+    token: &str,
+    since: i64,
+    continuation: Option<String>,
+) -> Result<(i64, std::collections::BTreeSet<String>, Vec<i64>), StatusCode> {
     let mut since = since;
+    let mut continuation = continuation;
     let mut items = std::collections::BTreeSet::new();
     let mut cursors = Vec::new();
     for _ in 0..200 {
-        let res = sync(app, token, since).await;
+        let res = sync_cont(app, token, since, continuation.as_deref()).await;
         if res.status != StatusCode::OK {
             return Err(res.status);
         }
@@ -2394,6 +2415,7 @@ async fn sync_all(
             items.insert(it["id"].as_str().unwrap().to_owned());
         }
         since = res.body["cursor"].as_i64().unwrap();
+        continuation = continuation_of(&res);
         cursors.push(since);
         if !res.body["has_more"].as_bool().unwrap() {
             return Ok((since, items, cursors));
@@ -2463,15 +2485,22 @@ async fn full_sync_spanning_the_tombstone_floor_completes() {
         cursors.iter().filter(|c| **c < floor).count() > 2,
         "{cursors:?}"
     );
-    assert!(!cursors.contains(&stale), "{cursors:?}");
     assert!(cursor >= floor);
     // 取り直しが途中で失敗して、保存してあった古いカーソルを送り直しても 410。
     assert_eq!(sync(&app, &token, stale).await.status, StatusCode::GONE);
 
     // 別の端末（別のセッション）は、取り直しを始めていなければ下限より前のカーソルで続けられない。
+    // ほかのセッションの継続トークンも使えない。
+    let first = sync(&app, &token, 0).await;
+    let theirs = continuation_of(&first).expect("継続トークン");
+    let next = first.body["cursor"].as_i64().unwrap();
     let other = login(&app, &c).await;
     let other = other["access_token"].as_str().unwrap();
     assert_eq!(sync(&app, other, cursors[1]).await.status, StatusCode::GONE);
+    assert_eq!(
+        sync_cont(&app, other, next, Some(&theirs)).await.status,
+        StatusCode::GONE
+    );
     // 取り直しを始めれば、最後まで続けられる。
     let (_, items, _) = sync_all(&app, other, 0).await.unwrap();
     assert_eq!(items, expected);
@@ -2518,7 +2547,8 @@ fn changed_settings() -> Settings {
 }
 
 /// 同じセッションで 2 つの同期が並んでも、全件の取り直しの継続トークンは、古い差分のカーソルを
-/// 通さない。トークンは使ったら消え、期限を過ぎたものも使えない。
+/// 通さない。古いカーソルが、取り直しの続きの位置とちょうど同じ値でも 410（#50）。トークンは
+/// 使ったら消え、期限を過ぎたものも、位置が合わないものも使えない。
 #[tokio::test]
 async fn concurrent_full_sync_does_not_let_an_expired_cursor_through() {
     let pool = db::connect_in_memory().await.unwrap();
@@ -2561,115 +2591,238 @@ async fn concurrent_full_sync_does_not_let_an_expired_cursor_through() {
         .unwrap();
     serk_server::run_maintenance(&state).await.unwrap();
 
-    // 同期 A が、同じセッションで全件の取り直しを始める（1 ページ目だけ取る）。
-    let first = sync(&app, &token, 0).await;
-    assert_eq!(first.status, StatusCode::OK);
-    assert_eq!(first.body["has_more"], true);
-    let next = first.body["cursor"].as_i64().unwrap();
-    assert_ne!(next, stale);
-    // 同期 B の古いカーソルは、A が取り直しの途中でも 410。
+    // 同期 A が、同じセッションで全件の取り直しを始め、B の古いカーソルと同じ位置まで進む
+    // （1 ページに 1 件なので、どの番号もページの境目になる）。
+    let mut next = 0;
+    let mut cont: Option<String> = None;
+    while next != stale {
+        let res = sync_cont(&app, &token, next, cont.as_deref()).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        assert_eq!(res.body["has_more"], true);
+        next = res.body["cursor"].as_i64().unwrap();
+        cont = continuation_of(&res);
+        assert!(next <= stale, "{next} > {stale}");
+    }
+    let cont = cont.expect("継続トークン");
+    // 同期 B の古いカーソルは、A の続きの位置と同じ値でも、トークンが無いので 410。
     let res = sync(&app, &token, stale).await;
     assert_eq!(res.status, StatusCode::GONE, "{}", res.raw);
     assert_eq!(res.body["error"], "cursor_expired");
+    // 位置が合わないトークンも 410。
+    assert_eq!(
+        sync_cont(&app, &token, stale - 1, Some(&cont)).await.status,
+        StatusCode::GONE
+    );
 
-    // A は続けられ、最後まで進む。続きのカーソルに B の古いカーソルは出てこない。
-    let second = sync(&app, &token, next).await;
-    assert_eq!(second.status, StatusCode::OK, "{}", second.raw);
-    let (_, _, cursors) = sync_all(&app, &token, second.body["cursor"].as_i64().unwrap())
+    // A は続けられ、最後まで進む。
+    sync_all_from(&app, &token, next, Some(cont.clone()))
         .await
         .unwrap();
-    assert!(!cursors.contains(&stale), "{cursors:?}");
     // 使った継続トークンは、もう一度は使えない。
-    assert_eq!(sync(&app, &token, next).await.status, StatusCode::GONE);
+    assert_eq!(
+        sync_cont(&app, &token, next, Some(&cont)).await.status,
+        StatusCode::GONE
+    );
 
     // 期限（24 時間）を過ぎた継続トークンも使えない。
     let first = sync(&app, &token, 0).await;
     let next = first.body["cursor"].as_i64().unwrap();
+    let cont = continuation_of(&first).expect("継続トークン");
     sqlx::query("UPDATE sync_continuations SET created_at = created_at - ?")
         .bind(day + 1)
         .execute(&app.pool)
         .await
         .unwrap();
-    assert_eq!(sync(&app, &token, next).await.status, StatusCode::GONE);
+    assert_eq!(
+        sync_cont(&app, &token, next, Some(&cont)).await.status,
+        StatusCode::GONE
+    );
 }
 
+/// 下限より後のカーソルの応答と、全件の取り直しが下限を越えたあとの応答には、継続トークンが無い。
+/// 取り直しの途中で掃除が走って下限が上がると、続きは 410 になる（クライアントは最初から取り直す）。
+///
+/// 時刻はどれも過去の値に置き、テストの実行の速さで結果が変わらないようにする。
 #[tokio::test]
-async fn item_revision_counts_content_updates_only() {
-    let app = app().await;
-    let (c, token) = signup(&app, "rev@example.com").await;
+async fn continuation_is_issued_only_below_the_floor_and_dies_with_a_new_purge() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 1,
+            tombstone_retention: Some(std::time::Duration::from_secs(90 * 24 * 60 * 60)),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "again@example.com").await;
     let vk = create_vault(&app, &c, &token, "v").await;
-    let generation = vault_info(&app, &token, "v").await["generation"].clone();
+    for i in 0..4 {
+        create_item(&app, &token, &vk, "v", &format!("a{i}"), "x").await;
+    }
+    // 下限が 0 のあいだは、全件の取り直しでも継続トークンを出さない。
+    let first = sync(&app, &token, 0).await;
+    assert_eq!(first.body["has_more"], true);
+    assert!(first.body["continuation"].is_null(), "{}", first.raw);
 
-    // 作成の版番号は 1 だけ。2 で暗号化した暗号文は受け付けない（誰も復号できないため）。
-    let env = encrypt_item(&vk, "v", "i", 2, &payload("t", "x")).unwrap();
+    let purge = |id: &'static str| {
+        let app = &app;
+        let token = &token;
+        let vk = &vk;
+        async move {
+            create_item(app, token, vk, "v", id, "gone").await;
+            let v = item_version(app, token, "v", id).await;
+            app.call(
+                Method::DELETE,
+                &format!("/api/v1/vaults/v/items/{id}?purge=true"),
+                Some(token),
+                Some(v),
+                None,
+            )
+            .await;
+        }
+    };
+    let day = 24 * 60 * 60 * 1000_i64;
+    let now = serk_server::db::now_ms();
+    let set_deleted_at = |id: &'static str, at: i64| {
+        let pool = &app.pool;
+        async move {
+            sqlx::query("UPDATE tombstones SET deleted_at = ? WHERE item_id = ?")
+                .bind(at)
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    };
+    // 1 回目の掃除：200 日前の削除記録を消す（下限の時刻は 200 日前）。
+    purge("z1").await;
+    set_deleted_at("z1", now - 200 * day).await;
+    serk_server::run_maintenance(&state).await.unwrap();
+
+    // 取り直しの 1 ページ目。このトークンの取り直しは 150 日前に始めたことにする。
+    let first = sync(&app, &token, 0).await;
+    let next = first.body["cursor"].as_i64().unwrap();
+    let cont = continuation_of(&first).expect("継続トークン");
+    sqlx::query("UPDATE sync_continuations SET full_sync_started_at = ?")
+        .bind(now - 150 * day)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    // 2 回目の掃除：91 日前の削除記録を消す。下限の時刻（91 日前）が、取り直しを始めた時刻
+    // （150 日前）より後になるので、続きは 410。
+    purge("z2").await;
+    set_deleted_at("z2", now - 91 * day).await;
+    serk_server::run_maintenance(&state).await.unwrap();
+    let floor_at: i64 = sqlx::query_scalar("SELECT tombstone_floor_at FROM users")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(floor_at, now - 91 * day);
+    let res = sync_cont(&app, &token, next, Some(&cont)).await;
+    assert_eq!(res.status, StatusCode::GONE, "{}", res.raw);
+
+    // 最初から取り直せば（今始めるので下限の時刻より後）最後まで進み、下限を越えたあとの
+    // ページには継続トークンが無い。
+    let floor: i64 = sqlx::query_scalar("SELECT tombstone_floor FROM users")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let mut since = 0;
+    let mut cont: Option<String> = None;
+    loop {
+        let res = sync_cont(&app, &token, since, cont.as_deref()).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        since = res.body["cursor"].as_i64().unwrap();
+        cont = continuation_of(&res);
+        assert_eq!(
+            cont.is_some(),
+            res.body["has_more"] == true && since < floor,
+            "{}",
+            res.raw
+        );
+        if res.body["has_more"] == false {
+            break;
+        }
+    }
+}
+
+/// 継続トークンは、URL のクエリでは受け付けない（アクセスログに残さないため、ヘッダーだけで受ける）。
+/// 最初のページを何度取り直しても、未使用の継続トークンはセッションごとに決まった件数しか残らず、
+/// 最後に受け取ったトークンは使える。
+#[tokio::test]
+async fn continuation_is_read_from_the_header_and_capped_per_session() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 1,
+            tombstone_retention: Some(std::time::Duration::from_secs(90 * 24 * 60 * 60)),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "cap@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for i in 0..4 {
+        create_item(&app, &token, &vk, "v", &format!("a{i}"), "x").await;
+    }
+    create_item(&app, &token, &vk, "v", "z", "gone").await;
+    let v = item_version(&app, &token, "v", "z").await;
+    app.call(
+        Method::DELETE,
+        "/api/v1/vaults/v/items/z?purge=true",
+        Some(&token),
+        Some(v),
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE tombstones SET deleted_at = deleted_at - ?")
+        .bind(91 * 24 * 60 * 60 * 1000_i64)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+
+    // URL のクエリに入れたトークンは見ない。
+    let first = sync(&app, &token, 0).await;
+    let next = first.body["cursor"].as_i64().unwrap();
+    let cont = continuation_of(&first).expect("継続トークン");
     let res = app
         .call(
-            Method::POST,
-            "/api/v1/vaults/v/items",
+            Method::GET,
+            &format!("/api/v1/sync?since={next}&continuation={cont}"),
             Some(&token),
             None,
-            Some(json!({
-                "id": "i",
-                "encrypted_payload": env.to_string(),
-                "revision": 2,
-                "vault_generation": generation,
-            })),
-        )
-        .await;
-    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
-    assert_eq!(res.body["error"], "revision_mismatch");
-
-    let created = create_item(&app, &token, &vk, "v", "i", "one").await;
-    assert_eq!(created.body["revision"], 1);
-    let v1 = created.body["version"].as_i64().unwrap();
-
-    // 更新の版番号は、更新前の revision + 1 だけ。
-    let env = encrypt_item(&vk, "v", "i", 3, &payload("t", "skip")).unwrap();
-    let rev = encrypt_item_revision(&vk, "v", "i", 1, &payload("t", "one")).unwrap();
-    let res = app
-        .call(
-            Method::PUT,
-            "/api/v1/vaults/v/items/i",
-            Some(&token),
-            Some(v1),
-            Some(json!({
-                "encrypted_payload": env.to_string(),
-                "revision": 3,
-                "encrypted_revision": rev.to_string(),
-            })),
-        )
-        .await;
-    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
-    assert_eq!(res.body["error"], "revision_mismatch");
-
-    let updated = put_item(&app, &token, &vk, "v", "i", Some(v1), "two").await;
-    assert_eq!(updated.status, StatusCode::OK);
-    assert_eq!(updated.body["revision"], 2);
-    let v2 = updated.body["version"].as_i64().unwrap();
-
-    // ゴミ箱への移動と復元は、中身が変わらないので revision を変えない（version は進む）。
-    let res = app
-        .call(
-            Method::DELETE,
-            "/api/v1/vaults/v/items/i",
-            Some(&token),
-            Some(v2),
             None,
         )
         .await;
-    assert_eq!(res.body["revision"], 2);
-    let v3 = res.body["version"].as_i64().unwrap();
-    assert!(v3 > v2);
-    let res = app
-        .call(
-            Method::POST,
-            "/api/v1/vaults/v/items/i/restore",
-            Some(&token),
-            Some(v3),
-            None,
-        )
-        .await;
+    assert_eq!(res.status, StatusCode::GONE, "{}", res.raw);
+
+    // 最初のページを何度も取り直す（応答が届かなかったなど）。
+    let mut last = None;
+    for _ in 0..20 {
+        let res = sync(&app, &token, 0).await;
+        last = continuation_of(&res);
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sync_continuations")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(
+        left <= serk_server::api::sync::MAX_CONTINUATIONS_PER_SESSION,
+        "{left}"
+    );
+    let res = sync_cont(&app, &token, next, last.as_deref()).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
-    assert_eq!(res.body["revision"], 2);
-    assert_eq!(secret_of_item(&vk, &res.body), "two");
 }

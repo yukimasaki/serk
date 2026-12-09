@@ -28,34 +28,43 @@
 //! 受け取れないので、全件（`since=0`）を取り直す。
 //!
 //! 全件の取り直しは、ページに分かれると `tombstone_floor` より前のカーソルで続きを取る。数値の
-//! カーソルだけでは、これと古い差分のカーソルを見分けられないので、サーバが続きのカーソルを
-//! 継続トークンとして記録する（`sync_continuations` テーブル）。
+//! カーソルだけでは、これと古い差分のカーソルを見分けられないので、サーバは続きのページの分の
+//! 継続トークン（`continuation`、推測できない乱数）を応答に入れ、ハッシュを記録する
+//! （`sync_continuations` テーブル）。クライアントは続きのページで、`since` とともに
+//! トークンを [`CONTINUATION_HEADER`] ヘッダーで送る。URL のクエリに入れると、プロキシの
+//! アクセスログに残るため。
 //!
 //! - `since=0` の応答と、継続トークンで受け付けた応答で、続き（`has_more`）のカーソルが下限より
-//!   前なら、そのセッションとカーソルの組を記録する。取り直しを始めた時刻も引き継ぐ
-//! - `0 < since < tombstone_floor` は、そのセッションに記録した継続トークンと一致し、
-//!   [`CONTINUATION_TTL_MS`] 以内に作ったもので、取り直しを始めた時刻が `tombstone_floor_at`
-//!   より後のときだけ受け付ける。使ったトークンは消す。それ以外は 410
-//! - 410 で断ったカーソルは `sync_expired_cursors` に残し、継続トークンにしない。クライアントは
-//!   取り直しが途中で失敗すると、保存してある古いカーソルを送り直すことがある（CLI）ため
-//!   （[`page::avoid_cursor`]）
+//!   前なら、新しいトークンを作り、セッション・カーソル・取り直しを始めた時刻とともに記録する。
+//!   それ以外の応答の `continuation` は `null`。未使用のトークンは、セッションごとに新しいものから
+//!   [`MAX_CONTINUATIONS_PER_SESSION`] 件だけ残す（最初のページの取り直しが続いても増えない）
+//! - `0 < since < tombstone_floor` は、送られたトークンが、そのセッションに記録した
+//!   トークンで、位置が `since` と一致し、[`CONTINUATION_TTL_MS`] 以内に作ったもので、取り直しを
+//!   始めた時刻が `tombstone_floor_at` より後のときだけ受け付ける。使ったトークンは消す。
+//!   トークンが無いか合わなければ 410。トークンを送らない古いクライアントも 410 になる
+//!   （位置の値をトークンとして扱うと、古いカーソルが通る限界が残るため。ADR 0009）
+//! - `since=0` と `since >= tombstone_floor` では、トークンを見ない
 
 use axum::Json;
 use axum::extract::{Query, State};
+use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::api::auth::AuthUser;
+use crate::api::auth::{AuthUser, new_token, token_hash};
 use crate::api::items::{ITEM_COLUMNS, Item};
-use crate::api::page::{self, Candidate, ROW_OVERHEAD, merge_sources, plan_page, row_budget};
+use crate::api::page::{Candidate, ROW_OVERHEAD, merge_sources, plan_page, row_budget};
 use crate::api::vaults::{VAULT_COLUMNS, Vault};
 use crate::db;
 use crate::error::{ApiError, ApiResult};
 
 /// 継続トークンの有効期間（ミリ秒）。
 pub const CONTINUATION_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-/// 410 で断ったカーソルを覚えておく期間（ミリ秒）。継続トークンの有効期間より長くする。
-pub const EXPIRED_CURSOR_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// セッションごとに残す未使用の継続トークンの件数。並んだ同期の分を残しつつ、最初のページの
+/// 取り直しが続いても行が増え続けないようにする。
+pub const MAX_CONTINUATIONS_PER_SESSION: i64 = 8;
+/// 全件の取り直しの続きのトークンを送るヘッダー。
+pub const CONTINUATION_HEADER: &str = "x-serk-sync-continuation";
 
 #[derive(Deserialize)]
 pub struct SyncQuery {
@@ -78,6 +87,9 @@ pub struct SyncResponse {
     pub cursor: i64,
     /// 続きがある（`cursor` を `since` に渡してもう一度呼ぶ）。
     pub has_more: bool,
+    /// 全件の取り直しの続きのトークン。`null` でなければ、続きのページで `cursor` を `since` に、
+    /// トークンを [`CONTINUATION_HEADER`] ヘッダーに入れて送る。
+    pub continuation: Option<String>,
     pub vaults: Vec<Vault>,
     pub items: Vec<Item>,
     pub deleted: Vec<Deleted>,
@@ -100,6 +112,7 @@ const BOUNDARY_QUERIES: [&str; 4] = [
 pub async fn sync(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Query(q): Query<SyncQuery>,
 ) -> ApiResult<Json<SyncResponse>> {
     if q.since < 0 {
@@ -122,45 +135,39 @@ pub async fn sync(
         // 別のサーバや作り直した DB のカーソル。全件を取り直してもらう。
         return Err(ApiError::Gone("cursor_ahead"));
     }
-    let expired: Vec<i64> = sqlx::query_scalar(
-        "SELECT cursor FROM sync_expired_cursors WHERE session_id = ? AND created_at > ?",
-    )
-    .bind(&user.session_id)
-    .bind(now.saturating_sub(EXPIRED_CURSOR_TTL_MS))
-    .fetch_all(&mut *tx)
-    .await?;
-    // 全件の取り直しの途中なら、それを始めた時刻。
+    // 全件の取り直しの途中なら、それを始めた時刻と、受け付けた継続トークンのハッシュ。
+    let mut used_token = None;
     let full_sync_started_at = if q.since == 0 {
         Some(now)
     } else if q.since < floor {
-        let started: Option<i64> = sqlx::query_scalar(
-            "SELECT full_sync_started_at FROM sync_continuations
-             WHERE session_id = ? AND cursor = ? AND created_at > ? AND full_sync_started_at > ?",
-        )
-        .bind(&user.session_id)
-        .bind(q.since)
-        .bind(now.saturating_sub(CONTINUATION_TTL_MS))
-        .bind(floor_at)
-        .fetch_optional(&mut *tx)
-        .await?;
-        match started {
-            Some(started) if !expired.contains(&q.since) => Some(started),
-            _ => {
-                // このカーソルより後の削除記録を、保持期間を過ぎたので消している。全件を
-                // 取り直してもらう。
-                drop(tx);
-                sqlx::query(
-                    "INSERT OR REPLACE INTO sync_expired_cursors (session_id, cursor, created_at)
-                     VALUES (?, ?, ?)",
+        let presented = headers
+            .get(CONTINUATION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(token_hash);
+        let started: Option<i64> = match &presented {
+            Some(hash) => {
+                sqlx::query_scalar(
+                    "SELECT full_sync_started_at FROM sync_continuations
+                     WHERE token_hash = ? AND session_id = ? AND cursor = ?
+                       AND created_at > ? AND full_sync_started_at > ?",
                 )
+                .bind(hash)
                 .bind(&user.session_id)
                 .bind(q.since)
-                .bind(now)
-                .execute(&state.pool)
-                .await?;
-                return Err(ApiError::Gone("cursor_expired"));
+                .bind(now.saturating_sub(CONTINUATION_TTL_MS))
+                .bind(floor_at)
+                .fetch_optional(&mut *tx)
+                .await?
             }
-        }
+            None => None,
+        };
+        let Some(started) = started else {
+            // このカーソルより後の削除記録を、保持期間を過ぎたので消している。全件を取り直して
+            // もらう。
+            return Err(ApiError::Gone("cursor_expired"));
+        };
+        used_token = presented;
+        Some(started)
     } else {
         None
     };
@@ -181,11 +188,6 @@ pub async fn sync(
     }
     let (candidates, more_beyond) = merge_sources(sources, limit);
     let (upto, has_more) = match plan_page(&candidates, more_beyond, max_changes, max_bytes) {
-        // 410 で断ったカーソルを、継続トークンとして渡さない。
-        Some(upto) if full_sync_started_at.is_some() && upto < floor => (
-            page::avoid_cursor(&candidates, q.since, upto, &expired),
-            true,
-        ),
         Some(upto) => (upto, true),
         None => (current, false),
     };
@@ -223,31 +225,48 @@ pub async fn sync(
     .await?;
     tx.commit().await?;
 
-    if q.since > 0 && full_sync_started_at.is_some() {
+    if let Some(hash) = used_token {
         // 使った継続トークンを消す。
-        sqlx::query("DELETE FROM sync_continuations WHERE session_id = ? AND cursor = ?")
-            .bind(&user.session_id)
-            .bind(q.since)
+        sqlx::query("DELETE FROM sync_continuations WHERE token_hash = ?")
+            .bind(hash)
             .execute(&state.pool)
             .await?;
     }
+    let mut continuation = None;
     if let Some(started) = full_sync_started_at.filter(|_| has_more && upto < floor) {
+        let token = new_token("")?;
         sqlx::query(
-            "INSERT OR REPLACE INTO sync_continuations
-                 (session_id, cursor, full_sync_started_at, created_at)
-             VALUES (?, ?, ?, ?)",
+            "INSERT INTO sync_continuations
+                 (token_hash, session_id, cursor, full_sync_started_at, created_at)
+             VALUES (?, ?, ?, ?, ?)",
         )
+        .bind(token_hash(&token))
         .bind(&user.session_id)
         .bind(upto)
         .bind(started)
         .bind(now)
         .execute(&state.pool)
         .await?;
+        // 新しいものから決まった件数だけ残す。
+        sqlx::query(
+            "DELETE FROM sync_continuations
+             WHERE session_id = ? AND rowid NOT IN (
+                 SELECT rowid FROM sync_continuations WHERE session_id = ?
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?
+             )",
+        )
+        .bind(&user.session_id)
+        .bind(&user.session_id)
+        .bind(MAX_CONTINUATIONS_PER_SESSION)
+        .execute(&state.pool)
+        .await?;
+        continuation = Some(token.to_string());
     }
 
     Ok(Json(SyncResponse {
         cursor: upto,
         has_more,
+        continuation,
         vaults,
         items,
         deleted,
@@ -272,15 +291,10 @@ const PURGE_FLOOR_QUERY: &str = "WITH old AS MATERIALIZED (
          tombstone_floor_at = max(users.tombstone_floor_at, expired.floor_at)
      FROM expired WHERE users.id = expired.user_id";
 
-/// 期限を過ぎた継続トークンと、410 で断ったカーソルの記録を消す。
+/// 期限を過ぎた継続トークンを消す。
 pub async fn purge_sync_bookkeeping(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
-    let now = db::now_ms();
     sqlx::query("DELETE FROM sync_continuations WHERE created_at <= ?")
-        .bind(now.saturating_sub(CONTINUATION_TTL_MS))
-        .execute(pool)
-        .await?;
-    sqlx::query("DELETE FROM sync_expired_cursors WHERE created_at <= ?")
-        .bind(now.saturating_sub(EXPIRED_CURSOR_TTL_MS))
+        .bind(db::now_ms().saturating_sub(CONTINUATION_TTL_MS))
         .execute(pool)
         .await?;
     Ok(())

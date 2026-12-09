@@ -3,12 +3,14 @@
  *
  * - 同期カウンタ（ユーザーごと）で `version`・`sync_cursor`・削除の記録を付ける
  * - 差分同期は `pageSize` 件ずつに分け、`deleted` → `vaults` → `items` の順に入れる
+ * - 削除記録の下限（`tombstoneFloor`）より前のカーソルは、継続トークンが無ければ 410
+ *   （`cursor_expired`）。全件の取り直しの続きが下限より前なら、継続トークンを応答に入れる
  * - `If-Match` の 428 / 409、`vault_generation` の 409、履歴、トークンのローテーション
  *
  * 暗号文は読めない（実物と同じく、エンベロープ文字列として保存するだけ）。
  */
 import { vi } from "vitest";
-import type { Deleted, KdfParams, ServerItem, ServerRevision, ServerVault } from "../api/client";
+import { CONTINUATION_HEADER, type Deleted, type KdfParams, type ServerItem, type ServerRevision, type ServerVault } from "../api/client";
 
 type Matcher = (method: string, path: string) => boolean;
 
@@ -24,6 +26,13 @@ export class FakeServer {
   revisions = new Map<string, ServerRevision[]>();
   tombstones: Deleted[] = [];
   seq = 0;
+  /** 保持期間を過ぎて消した削除記録の番号の最大値。これより前のカーソルは継続トークンが要る。 */
+  tombstoneFloor = 0;
+  /** 発行した継続トークンと、その続きの位置。使ったら消す。 */
+  continuations = new Map<string, number>();
+  private continuationSeq = 0;
+  /** 差分同期の問い合わせを処理する前に呼ぶ（掃除が走ったことにするなど）。 */
+  beforeSync: ((since: number) => void) | null = null;
   /** 有効なアクセストークンと、リフレッシュトークン（使用済みは false）。 */
   access = new Set<string>();
   refresh = new Map<string, boolean>();
@@ -163,7 +172,13 @@ export class FakeServer {
     // ---- 同期 ----
     if (path === "/sync" && method === "GET") {
       const since = Number(url.searchParams.get("since") ?? 0);
+      this.beforeSync?.(since);
       if (since > this.seq) return json(410, { error: "cursor_ahead" });
+      // 実物と同じく、継続トークンはヘッダーでだけ受け付ける。
+      const presented = headers[CONTINUATION_HEADER] ?? null;
+      const fullSync = since === 0 || (since < this.tombstoneFloor && presented !== null && this.continuations.get(presented) === since);
+      if (since > 0 && since < this.tombstoneFloor && !fullSync) return json(410, { error: "cursor_expired" });
+      if (since > 0 && fullSync && presented !== null) this.continuations.delete(presented);
       const seqs = [
         ...[...this.vaults.values()].flatMap((v) => [v.sync_cursor, v.generation]),
         ...[...this.items.values()].map((i) => i.version),
@@ -175,9 +190,15 @@ export class FakeServer {
       const hasMore = unique.length > this.pageSize;
       const upto = unique.length === 0 ? since : unique[Math.min(this.pageSize, unique.length) - 1]!;
       const inRange = (s: number) => s > since && s <= upto;
+      let continuation: string | null = null;
+      if (fullSync && hasMore && upto < this.tombstoneFloor) {
+        continuation = `cont-${++this.continuationSeq}`;
+        this.continuations.set(continuation, upto);
+      }
       return json(200, {
         cursor: upto,
         has_more: hasMore,
+        continuation,
         deleted: this.tombstones.filter((t) => inRange(t.change_seq)),
         vaults: [...this.vaults.values()].filter((v) => inRange(v.sync_cursor) || inRange(v.generation)),
         items: [...this.items.values()].filter((i) => inRange(i.version)),
