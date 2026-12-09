@@ -25,7 +25,9 @@ use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::policy::PolicyConfig;
-use crate::protocol::{DeclaredCaller, KeySelector, Operation, RecordKind, is_hidden_char};
+use crate::protocol::{
+    DeclaredCaller, KeySelector, Operation, RecordKind, is_hidden_char, is_valid_id,
+};
 use crate::sealed::{
     POLICY_MAC_LEN, SealError, SealedEntry, SealedFile, UnlockKey, policy_mac, seal,
 };
@@ -35,6 +37,21 @@ pub const MAX_PROMPT_FIELD_CHARS: usize = 120;
 /// ポリシーの承認画面に並べる Vault の数の上限。解錠中は承認を省く Vault がこれを超えるポリシーは、
 /// 全件を画面で確かめられないので承認させない（都度承認の Vault は省略して「ほか N 件」と出す）。
 pub const MAX_POLICY_SUMMARY_VAULTS: usize = 20;
+
+/// CLI の端末鍵を結び付ける `vault_id` の接頭辞（`serk:<識別子>`）。サーバの Vault の ID には
+/// `:` が使えないので、Vault と重ならない。
+pub const DEVICE_VAULT_PREFIX: &str = "serk:";
+/// CLI が端末鍵で暗号化する Secret Key の `item_id`。
+pub const DEVICE_ITEM_SECRET_KEY: &str = "secret-key";
+/// CLI が端末鍵で暗号化する Vault の名前の一覧の `item_id`。
+pub const DEVICE_ITEM_VAULT_NAMES: &str = "vault-names";
+/// CLI が端末鍵で暗号化するときの版番号（固定）。
+pub const DEVICE_SEALED_REVISION: u64 = 0;
+
+/// CLI の端末鍵（Secret Key と Vault の名前の一覧を暗号化する鍵）の `vault_id` か。
+pub fn is_device_vault(vault_id: &str) -> bool {
+    vault_id.starts_with(DEVICE_VAULT_PREFIX)
+}
 
 /// 預かった Vault 鍵。
 pub struct StoredKey {
@@ -94,9 +111,35 @@ impl Drop for Session {
     }
 }
 
+/// 承認を求める要求の種類（承認ダイアログの見出しを選ぶのに使う）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// `authorize`（鍵を使わない、サーバの状態だけを変える操作の前など）。
+    Authorize,
+    /// `store_key`（鍵を預ける）。
+    StoreKey,
+    /// `decrypt`。
+    Decrypt,
+    /// `encrypt`。
+    Encrypt,
+}
+
+impl Action {
+    /// エージェントの標準エラーに出す呼び名。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Action::Authorize => "操作",
+            Action::StoreKey => "鍵の保存",
+            Action::Decrypt => "復号",
+            Action::Encrypt => "暗号化",
+        }
+    }
+}
+
 /// 承認を求める操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessRequest {
+    pub action: Action,
     pub vault_id: String,
     pub item_id: Option<String>,
     /// 鍵を使う操作のときの鍵の ID。
@@ -161,29 +204,50 @@ pub struct PromptText {
     pub scope_once: String,
     /// 時間付き許可を提示するとき。`None` なら今回のみしか選べない。
     pub timed: Option<TimedOffer>,
+    /// 本人確認のダイアログに、`base` の代わりに出す固定の文。ポリシーの承認では、要約に
+    /// 申告の名前（復号した平文）が入るので、Windows Hello には名前を含まない文を渡す。
+    pub verify_message: Option<&'static str>,
+}
+
+/// ポリシーの承認で、本人確認のダイアログに出す文。
+pub const POLICY_VERIFY_MESSAGE: &str = "serk: 承認ポリシー（policy.json）を有効にします";
+
+impl Drop for PromptText {
+    /// 文面には申告の名前（復号した平文）が入り得るので、破棄するときにゼロ化する。
+    fn drop(&mut self) {
+        self.base.zeroize();
+    }
 }
 
 impl PromptText {
-    /// 時間付き許可を提示しない文面（ポリシーの承認など）。
-    pub fn plain(base: String) -> Self {
+    /// ポリシーの承認の文面（時間付き許可を提示しない。本人確認のダイアログには固定の文を出す）。
+    pub fn policy(base: String) -> Self {
         Self {
             base,
             scope_once: String::new(),
             timed: None,
+            verify_message: Some(POLICY_VERIFY_MESSAGE),
         }
     }
 
     /// 本人確認のダイアログに出す文面。`timed` は、利用者が時間付き許可を選んだか。
-    pub fn message(&self, timed: bool) -> String {
+    ///
+    /// 申告の名前（復号した平文）を含み得るので、破棄するときにゼロ化する文字列で返す。
+    pub fn message(&self, timed: bool) -> Zeroizing<String> {
+        if let Some(fixed) = self.verify_message {
+            return Zeroizing::new(fixed.to_string());
+        }
         let scope = match (&self.timed, timed) {
             (Some(t), true) => &t.scope,
             _ => &self.scope_once,
         };
-        if scope.is_empty() {
-            self.base.clone()
-        } else {
-            format!("{}\n{scope}", self.base)
+        let mut out = Zeroizing::new(String::with_capacity(self.base.len() + 1 + scope.len()));
+        out.push_str(&self.base);
+        if !scope.is_empty() {
+            out.push('\n');
+            out.push_str(scope);
         }
+        out
     }
 
     /// 確認のウィンドウ（本人確認の前に出す、serk 自身のウィンドウ）に出す文面とボタン。
@@ -191,19 +255,16 @@ impl PromptText {
     /// `base` の 1 行目（「serk: …しますか」）を見出しに、残りを本文にする。時間付き許可を
     /// 提示するときは、時間付きを選んだときの範囲を本文の末尾に書き、ボタンを 2 つにする。
     pub fn confirm_text(&self) -> ConfirmText {
-        let mut lines = self.base.lines();
-        let heading = lines
-            .next()
-            .map(|l| l.trim_start_matches("serk: ").to_string())
-            .unwrap_or_default();
-        let mut body: Vec<String> = lines.map(str::to_string).collect();
+        // 本文は申告の名前（復号した平文）を含み得るので、行ごとの写しを作らずに組み立てる
+        let (first, rest) = self.base.split_once('\n').unwrap_or((&self.base, ""));
+        let heading = first.trim_start_matches("serk: ").to_string();
+        let mut body = Zeroizing::new(rest.to_string());
         let (approve_label, timed_label) = match &self.timed {
             None => ("承認".to_string(), None),
             Some(t) => {
                 let label = format!("{}承認", format_duration(t.duration));
-                body.push(String::new());
-                body.push(format!(
-                    "［{label}］を選ぶと: {}",
+                body.push_str(&format!(
+                    "\n\n［{label}］を選ぶと: {}",
                     t.scope.trim_start_matches("許可の範囲: ")
                 ));
                 ("今回のみ承認".to_string(), Some(label))
@@ -211,7 +272,7 @@ impl PromptText {
         };
         ConfirmText {
             heading,
-            body: body.join("\n"),
+            body: std::mem::take(&mut *body),
             approve_label,
             timed_label,
         }
@@ -229,6 +290,12 @@ pub struct ConfirmText {
     pub approve_label: String,
     /// 時間付きで承認するボタン。`None` なら出さない。
     pub timed_label: Option<String>,
+}
+
+impl Drop for ConfirmText {
+    fn drop(&mut self) {
+        self.body.zeroize();
+    }
 }
 
 impl ConfirmText {
@@ -649,8 +716,11 @@ impl AgentCore {
         Ok(k)
     }
 
-    /// 解錠中に鍵を消す前に、対象の数と、承認ダイアログが要るか（高機密 Vault の鍵を含み、
-    /// その Vault の書き込みのグラントが無い）を決める。ロック中なら `Locked`。
+    /// 解錠中に鍵を消す前に、対象の数と、承認ダイアログが要るか（都度承認の Vault・端末鍵の鍵を
+    /// 含むか）を決める。ロック中なら `Locked`。
+    ///
+    /// 時間付きの書き込みの許可（グラント）では消させない。画面の範囲の文に鍵の削除を書いて
+    /// いないので、削除は毎回承認を求める。
     pub fn plan_forget(
         &mut self,
         now: Instant,
@@ -683,12 +753,6 @@ impl AgentCore {
         let guarded: Vec<&str> = vaults
             .into_iter()
             .filter(|v| policy.vault(v).require_prompt_every_time)
-            .filter(|v| {
-                !session
-                    .grants
-                    .iter()
-                    .any(|g| g.vault_id == *v && g.operation == Operation::Write)
-            })
             .collect();
         let prompt = (!guarded.is_empty()).then(|| PendingPrompt {
             generation,
@@ -853,9 +917,16 @@ impl AgentCore {
 
     /// ポリシーの承認画面の文面。ファイルから読んだポリシーの中身を要約する。
     ///
-    /// 解錠中は承認を省く Vault は、ID を省略せずに全件並べる。[`MAX_POLICY_SUMMARY_VAULTS`] を
+    /// Vault は、ポリシーの一覧にあるものと、一覧に無いがエージェントが鍵を預かっているもの
+    /// （既定の扱いになる）を合わせて、解錠中は承認なしと都度承認に分けて並べる。一覧に無い Vault の
+    /// 名前は、CLI が送った `declared_names`（Vault の ID から名前）から取り、申告と書く。
+    ///
+    /// 解錠中は承認なしの Vault は、ID を省略せずに全件並べる。[`MAX_POLICY_SUMMARY_VAULTS`] を
     /// 超えると全件を画面で確かめられないので、エラーにして承認させない。
-    pub fn policy_summary(&self) -> Result<String, String> {
+    pub fn policy_summary(
+        &self,
+        declared_names: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
         let c = &self.config;
         let mins = |d: Duration| {
             if d.is_zero() {
@@ -864,60 +935,168 @@ impl AgentCore {
                 format_duration(d)
             }
         };
-        let name = |id: &str, p: &crate::policy::VaultPolicy| match &p.display_name {
-            Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
-            None => id.to_string(),
-        };
-        let names = |prompt: bool| -> Vec<String> {
-            c.vaults
-                .iter()
-                .filter(|(_, p)| p.require_prompt_every_time == prompt)
-                .map(|(id, p)| name(id, p))
-                .collect()
-        };
-        let skip = names(false);
+        // 一覧にある Vault（名前はポリシーのもの）
+        // 名前（申告の名前は復号した平文）を含む文字列は、破棄するときにゼロ化する
+        let mut vaults: BTreeMap<&str, (bool, Zeroizing<String>)> = c
+            .vaults
+            .iter()
+            .filter(|(id, _)| !is_device_vault(id))
+            .map(|(id, p)| {
+                let label = match &p.display_name {
+                    Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
+                    None => id.clone(),
+                };
+                (
+                    id.as_str(),
+                    (p.require_prompt_every_time, Zeroizing::new(label)),
+                )
+            })
+            .collect();
+        // 一覧に無いが鍵を預かっている Vault（既定の扱い。名前は CLI の申告）。所属を確かめて
+        // 使える鍵だけを数える（復元できなかった鍵の vault_id は確かめていないので、画面に出さない）
+        let held: Vec<&str> = self
+            .session
+            .iter()
+            .flat_map(|s| s.keys.values().map(|k| k.vault_id.as_str()))
+            .filter(|id| is_valid_id(id))
+            .collect();
+        let mut by_default = 0usize;
+        let mut declared_shown = false;
+        for id in held.iter().filter(|id| !is_device_vault(id)) {
+            if vaults.contains_key(id) {
+                continue;
+            }
+            let name = declared_names
+                .get(*id)
+                .map(|n| Zeroizing::new(sanitize_for_prompt(n, 32)));
+            let label = match name {
+                Some(n) if !n.is_empty() => {
+                    declared_shown = true;
+                    Zeroizing::new(format!("{id}（申告: {}）", n.as_str()))
+                }
+                _ => Zeroizing::new(id.to_string()),
+            };
+            by_default += 1;
+            vaults.insert(id, (c.default_vault.require_prompt_every_time, label));
+        }
+        let skip: Vec<&str> = vaults
+            .values()
+            .filter(|(prompt, _)| !prompt)
+            .map(|(_, l)| l.as_str())
+            .collect();
         if skip.len() > MAX_POLICY_SUMMARY_VAULTS {
             return Err(format!(
-                "解錠中は承認を省く Vault が {} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）",
+                "解錠中は承認なしになる Vault が {} 件（ポリシーの一覧に無いため既定で承認なしのものを含む）あり、\
+                 承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）",
                 skip.len()
             ));
         }
-        let prompt = names(true);
-        let join = |v: &[String]| {
+        let prompt: Vec<&str> = vaults
+            .values()
+            .filter(|(prompt, _)| *prompt)
+            .map(|(_, l)| l.as_str())
+            .collect();
+        let join = |v: &[&str]| {
             if v.is_empty() {
                 "なし".to_string()
             } else {
                 v.join("、")
             }
         };
-        let mut prompt_list = join(&prompt[..prompt.len().min(MAX_POLICY_SUMMARY_VAULTS)]);
+        let skip_list = Zeroizing::new(join(&skip));
+        let mut prompt_list =
+            Zeroizing::new(join(&prompt[..prompt.len().min(MAX_POLICY_SUMMARY_VAULTS)]));
         if prompt.len() > MAX_POLICY_SUMMARY_VAULTS {
             prompt_list.push_str(&format!(
                 " ほか {} 件",
                 prompt.len() - MAX_POLICY_SUMMARY_VAULTS
             ));
         }
-        Ok([
+        let rule = |p: bool| {
+            if p {
+                "都度承認"
+            } else {
+                "解錠中は承認なし"
+            }
+        };
+        // 承認なしの端末鍵は、Vault と同じく全件出す（出せないなら承認させない）。都度承認は省略してよい
+        let devices: std::collections::BTreeSet<&str> = c
+            .vaults
+            .keys()
+            .map(String::as_str)
+            .chain(held.iter().copied())
+            .filter(|id| is_device_vault(id))
+            .collect();
+        let (device_prompt, device_skip): (Vec<&str>, Vec<&str>) = devices
+            .iter()
+            .partition(|id| c.vault(id).require_prompt_every_time);
+        if device_skip.len() > MAX_POLICY_SUMMARY_VAULTS {
+            return Err(format!(
+                "解錠中は承認なしになる端末鍵が {} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）",
+                device_skip.len()
+            ));
+        }
+        let mut lines = Zeroizing::new(vec![
             "serk: 承認ポリシー（policy.json）を有効にしますか".to_string(),
             format!("解錠の有効時間: {}", format_duration(c.unlock_timeout)),
             format!("時間付き許可の上限: {}", mins(c.max_grant)),
             format!("解錠の方式: {}", c.unlock_method.as_str()),
             format!(
-                "一覧に無い Vault: {}",
-                if c.default_vault.require_prompt_every_time {
-                    "都度承認"
-                } else {
-                    "解錠中は承認なし"
-                }
+                "一覧に無い Vault（あとから追加する Vault を含む）: {}",
+                rule(c.default_vault.require_prompt_every_time)
             ),
             format!(
                 "解錠中は承認なしの Vault（全 {} 件）: {}",
                 skip.len(),
-                join(&skip)
+                skip_list.as_str()
             ),
-            format!("都度承認の Vault: {prompt_list}"),
-        ]
-        .join("\n"))
+            format!(
+                "都度承認の Vault（全 {} 件）: {}",
+                prompt.len(),
+                prompt_list.as_str()
+            ),
+        ]);
+        if by_default > 0 {
+            lines.push(format!(
+                "うち一覧に無い Vault: {by_default} 件（エージェントが鍵を預かっているもの）"
+            ));
+        }
+        // 端末鍵（Secret Key と Vault の名前の一覧を暗号化する鍵）は Vault に数えず、ポリシーの一覧に
+        // あるものと預かっているものを、ID ごとに扱いを書く（Secret Key を承認なしで復号できるかが分かるように）
+        lines.push(format!(
+            "一覧に無い端末鍵（あとから預ける端末鍵を含む）: {}",
+            rule(c.default_vault.require_prompt_every_time)
+        ));
+        if !devices.is_empty() {
+            let mut prompt_devices =
+                device_prompt[..device_prompt.len().min(MAX_POLICY_SUMMARY_VAULTS)].join("、");
+            if device_prompt.len() > MAX_POLICY_SUMMARY_VAULTS {
+                prompt_devices.push_str(&format!(
+                    " ほか {} 件",
+                    device_prompt.len() - MAX_POLICY_SUMMARY_VAULTS
+                ));
+            }
+            lines.push(format!(
+                "解錠中は承認なしの端末鍵（Secret Key と Vault の名前の一覧の暗号化。全 {} 件）: {}",
+                device_skip.len(),
+                join(&device_skip)
+            ));
+            lines.push(format!(
+                "都度承認の端末鍵（全 {} 件）: {}",
+                device_prompt.len(),
+                if prompt_devices.is_empty() {
+                    "なし"
+                } else {
+                    &prompt_devices
+                }
+            ));
+        }
+        if declared_shown {
+            lines.push(
+                "「申告」の名前は CLI が送った値で、エージェントでは確かめていません".to_string(),
+            );
+        }
+        Ok(lines.join("\n"))
     }
 }
 
@@ -964,6 +1143,7 @@ fn forget_prompt_text(
     let f = |s: &str| sanitize_for_prompt(s, MAX_PROMPT_FIELD_CHARS);
     let name = |id: &str| match &policy.vault(id).display_name {
         Some(n) => format!("{}（{}）", f(n), f(id)),
+        None if is_device_vault(id) => format!("端末鍵（{}）", f(id)),
         None => f(id),
     };
     let mut list: Vec<String> = guarded
@@ -984,7 +1164,7 @@ fn forget_prompt_text(
     };
     let mut lines = vec![
         "serk: 預けた鍵の削除を承認しますか".to_string(),
-        format!("高機密 Vault: {}", list.join("、")),
+        format!("承認が要る Vault: {}", list.join("、")),
         target,
         format!("消す鍵の数: {matched}（メモリと keys.json から消します）"),
         format!("操作: {}（鍵の削除）", Operation::Write.label()),
@@ -995,12 +1175,13 @@ fn forget_prompt_text(
         req.pipe_client_pid,
     ));
     if !trusted {
-        lines.push("ポリシー: 未承認（すべての Vault で都度承認）".to_string());
+        lines.push("ポリシー: 未承認（すべての Vault と端末鍵で都度承認）".to_string());
     }
     PromptText {
         base: lines.join("\n"),
         scope_once: "許可の範囲: 今回のみ".to_string(),
         timed: None,
+        verify_message: None,
     }
 }
 
@@ -1044,39 +1225,25 @@ fn caller_lines(
 /// 承認ダイアログの文面を作る。
 ///
 /// WSL 側の申告（呼び出し元・理由）と、Windows 側で確かめた接続元（パイプの相手の PID）を
-/// 分けて書き、申告が無ければ「不明」と書く。
+/// 分けて書き、申告が無ければ「不明」と書く。CLI の端末鍵の操作は、Vault の操作と分けて書く。
 fn prompt_text(
     policy: &PolicyConfig,
     trusted: bool,
     req: &AccessRequest,
     offer: Option<Duration>,
 ) -> PromptText {
-    let f = |s: &str| sanitize_for_prompt(s, MAX_PROMPT_FIELD_CHARS);
-    let vault = match &policy.vault(&req.vault_id).display_name {
-        Some(name) => format!("{}（{}）", f(name), req.vault_id),
-        None => req.vault_id.clone(),
+    let (mut lines, scope_target) = if is_device_vault(&req.vault_id) {
+        device_lines(req)
+    } else {
+        vault_lines(policy, trusted, req)
     };
-    let mut lines = vec![
-        "serk: 高機密 Vault の操作を承認しますか".to_string(),
-        format!("Vault: {vault}"),
-    ];
-    if let Some(item) = &req.item_id {
-        let kind = req.record_kind.map_or("アイテム", RecordKind::label);
-        // item_id は受け付ける時点で見分けのつく文字だけに絞っているので、省略せずに全体を出す
-        // （先頭だけで切ると、共通の接頭辞を持つ別のアイテムと見分けがつかない）
-        lines.push(format!("{kind}: {item}"));
-    }
-    if let Some(key) = &req.key_id {
-        lines.push(format!("鍵: {key}"));
-    }
-    lines.push(format!("操作: {}", req.operation.label()));
     lines.extend(caller_lines(
         req.declared_caller.as_ref(),
         req.intent.as_deref(),
         req.pipe_client_pid,
     ));
     if !trusted {
-        lines.push("ポリシー: 未承認（すべての Vault で都度承認）".to_string());
+        lines.push("ポリシー: 未承認（すべての Vault と端末鍵で都度承認）".to_string());
     }
     PromptText {
         base: lines.join("\n"),
@@ -1084,12 +1251,93 @@ fn prompt_text(
         timed: offer.map(|d| TimedOffer {
             duration: d,
             scope: format!(
-                "許可の範囲: {}、この Vault の{}（ほかの接続からの要求にも適用）",
+                "許可の範囲: {}、{scope_target}（ほかの接続からの要求にも適用{}）",
                 format_duration(d),
-                req.operation.label()
+                // 時間付きの書き込みの許可では、鍵の削除は通さない（削除は毎回承認）
+                if req.operation == Operation::Write {
+                    "。鍵の削除は含まない"
+                } else {
+                    ""
+                },
             ),
         }),
+        verify_message: None,
     }
+}
+
+/// Vault の操作の、見出しと対象の行。2 つ目は時間付き許可の範囲に書く対象。
+fn vault_lines(policy: &PolicyConfig, trusted: bool, req: &AccessRequest) -> (Vec<String>, String) {
+    let f = |s: &str| sanitize_for_prompt(s, MAX_PROMPT_FIELD_CHARS);
+    let vault = match &policy.vault(&req.vault_id).display_name {
+        Some(name) => format!("{}（{}）", f(name), req.vault_id),
+        None => req.vault_id.clone(),
+    };
+    // ポリシーが未承認なら、どの Vault も都度承認になる（高機密とは限らない）
+    let scope = if trusted {
+        "高機密 Vault の"
+    } else {
+        "Vault の"
+    };
+    let op = req.operation.label();
+    let kind = req.record_kind.map_or("アイテム", RecordKind::label);
+    let heading = match (req.action, &req.item_id) {
+        (Action::StoreKey, _) => format!("{scope}鍵の保存を承認しますか"),
+        (Action::Authorize, None) => format!("{scope}{op}を承認しますか"),
+        _ => format!("{scope}{kind}の{op}を承認しますか"),
+    };
+    let mut lines = vec![format!("serk: {heading}"), format!("Vault: {vault}")];
+    if let Some(item) = &req.item_id {
+        // item_id は受け付ける時点で見分けのつく文字だけに絞っているので、省略せずに全体を出す
+        // （先頭だけで切ると、共通の接頭辞を持つ別のアイテムと見分けがつかない）
+        lines.push(format!("{kind}: {item}"));
+    }
+    if let Some(key) = &req.key_id {
+        lines.push(format!("鍵: {key}"));
+    }
+    let op_line = match req.action {
+        Action::StoreKey => "エージェントに Vault の鍵を保存".to_string(),
+        _ => op.to_string(),
+    };
+    lines.push(format!("操作: {op_line}"));
+    (lines, format!("この Vault の{op}"))
+}
+
+/// CLI の端末鍵の操作の、見出しと対象の行。2 つ目は時間付き許可の範囲に書く対象。
+///
+/// 端末鍵は、CLI が Secret Key と Vault の名前の一覧を暗号化して手元に置くための鍵で、
+/// Vault の鍵ではない。
+fn device_lines(req: &AccessRequest) -> (Vec<String>, String) {
+    let target = |item: &str| match item {
+        DEVICE_ITEM_SECRET_KEY => format!("Secret Key（{item}）"),
+        DEVICE_ITEM_VAULT_NAMES => format!("Vault の名前の一覧（{item}）"),
+        _ => item.to_string(),
+    };
+    let (heading, op) = match (req.action, req.operation) {
+        (Action::StoreKey, _) => ("端末鍵の保存を承認しますか", "エージェントに端末鍵を保存"),
+        (Action::Decrypt, _) => ("端末鍵での復号を承認しますか", "復号"),
+        (Action::Encrypt, _) => ("端末鍵での暗号化を承認しますか", "暗号化"),
+        (Action::Authorize, Operation::Read) => ("端末鍵の読み取りを承認しますか", "読み取り"),
+        (Action::Authorize, Operation::Write) => ("端末鍵の書き込みを承認しますか", "書き込み"),
+    };
+    let mut lines = vec![
+        format!("serk: {heading}"),
+        "端末鍵: serk の CLI が Secret Key と Vault の名前の一覧を暗号化して、この PC に保存するための鍵"
+            .to_string(),
+        // 時間付き許可はこの ID ごとに効くので、どのアカウントの端末鍵かが分かるように出す
+        format!("端末鍵の ID: {}", req.vault_id),
+    ];
+    if let Some(item) = &req.item_id {
+        lines.push(format!("対象: {}", target(item)));
+    }
+    if let Some(key) = &req.key_id {
+        lines.push(format!("鍵: {key}"));
+    }
+    lines.push(format!("操作: {op}"));
+    let scope = match req.operation {
+        Operation::Read => "端末鍵での復号",
+        Operation::Write => "端末鍵での暗号化と保存",
+    };
+    (lines, scope.to_string())
 }
 
 #[cfg(test)]
@@ -1116,6 +1364,7 @@ mod tests {
 
     fn req(vault: &str, op: Operation) -> AccessRequest {
         AccessRequest {
+            action: Action::Authorize,
             vault_id: vault.into(),
             item_id: None,
             key_id: None,
@@ -1242,9 +1491,9 @@ mod tests {
             Err(EngineError::SessionChanged)
         );
         assert!(
-            core.policy_summary()
+            core.policy_summary(&BTreeMap::new())
                 .unwrap()
-                .contains("都度承認の Vault: prod（本番）")
+                .contains("都度承認の Vault（全 1 件）: prod（本番）")
         );
     }
 
@@ -1300,7 +1549,7 @@ mod tests {
         };
         assert!(p.text.timed.is_none());
         let c = p.text.confirm_text();
-        assert_eq!(c.heading, "高機密 Vault の操作を承認しますか");
+        assert_eq!(c.heading, "高機密 Vault の読み取りを承認しますか");
         assert_eq!(c.approve_label, "承認");
         assert!(c.timed_label.is_none());
         assert!(c.body.starts_with("Vault: 本番（prod）"));
@@ -1639,7 +1888,10 @@ mod tests {
         let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
             panic!()
         };
-        for m in [p.text.message(true), p.text.confirm_text().body] {
+        for m in [
+            p.text.message(true).to_string(),
+            p.text.confirm_text().body.clone(),
+        ] {
             for sep in ['\u{2028}', '\u{2029}', '\u{0085}', '\u{202E}', '\u{200B}'] {
                 assert!(!m.contains(sep));
             }
@@ -1669,7 +1921,11 @@ mod tests {
     #[test]
     fn confirm_text_for_plain_prompts_has_single_approve_button() {
         let core = AgentCore::new(config());
-        let c = PromptText::plain(core.policy_summary().unwrap()).confirm_text();
+        let p = PromptText::policy(core.policy_summary(&BTreeMap::new()).unwrap());
+        // 本人確認のダイアログには、要約（申告の名前を含み得る）ではなく固定の文を出す
+        assert_eq!(p.message(false).as_str(), POLICY_VERIFY_MESSAGE);
+        assert_eq!(p.message(true).as_str(), POLICY_VERIFY_MESSAGE);
+        let c = p.confirm_text();
         assert_eq!(c.heading, "承認ポリシー（policy.json）を有効にしますか");
         assert_eq!(c.approve_label, "承認");
         assert!(c.timed_label.is_none());
@@ -1696,7 +1952,7 @@ mod tests {
             panic!()
         };
         let c = p.text.confirm_text();
-        assert_eq!(c.heading, "高機密 Vault の操作を承認しますか");
+        assert_eq!(c.heading, "高機密 Vault の読み取りを承認しますか");
         assert_eq!(c.timed_label.as_deref(), Some("1 分間承認"));
         assert_eq!(
             c.body
@@ -1738,7 +1994,9 @@ mod tests {
                 },
             );
         }
-        let s = AgentCore::new(cfg.clone()).policy_summary().unwrap();
+        let s = AgentCore::new(cfg.clone())
+            .policy_summary(&BTreeMap::new())
+            .unwrap();
         for i in 0..MAX_POLICY_SUMMARY_VAULTS {
             assert!(s.contains(&format!("dev-{i:02}")));
         }
@@ -1748,7 +2006,180 @@ mod tests {
         assert!(s.contains("ほか 11 件"));
         cfg.vaults
             .insert("dev-extra".into(), VaultPolicy::default());
-        assert!(AgentCore::new(cfg).policy_summary().is_err());
+        assert!(
+            AgentCore::new(cfg)
+                .policy_summary(&BTreeMap::new())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn device_key_operations_are_shown_as_device_key_operations() {
+        let now = Instant::now();
+        let mut core = AgentCore::new(config());
+        core.unlock(now, 0, material(false)).unwrap();
+        let mut r = req("serk:acc", Operation::Read);
+        r.action = Action::Decrypt;
+        r.key_id = Some("acc:local".into());
+        r.item_id = Some(DEVICE_ITEM_SECRET_KEY.into());
+        r.record_kind = Some(RecordKind::Item);
+        r.grant_secs = Some(60);
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!()
+        };
+        let c = p.text.confirm_text();
+        assert_eq!(c.heading, "端末鍵での復号を承認しますか");
+        assert!(
+            c.body.contains("対象: Secret Key（secret-key）"),
+            "{}",
+            c.body
+        );
+        assert!(c.body.contains("操作: 復号"));
+        assert!(c.body.contains("端末鍵の ID: serk:acc"), "{}", c.body);
+        assert!(!c.body.contains("Vault: "), "{}", c.body);
+        assert!(!c.body.contains("高機密"));
+        // 時間付き許可の範囲も端末鍵として書く（未承認のポリシーでは時間付きを出さないので、
+        // 端末鍵も都度承認にするポリシーで見る）
+        let mut cfg = config();
+        cfg.default_vault.require_prompt_every_time = true;
+        let mut trusted = unlocked_with(cfg, now);
+        let Decision::NeedsPrompt(t) = trusted.evaluate(now, &r) else {
+            panic!()
+        };
+        assert!(t.text.confirm_text().body.ends_with(
+            "［1 分間承認］を選ぶと: 1 分間、端末鍵での復号（ほかの接続からの要求にも適用）"
+        ));
+
+        r.action = Action::StoreKey;
+        r.operation = Operation::Write;
+        r.item_id = None;
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!()
+        };
+        assert_eq!(p.text.confirm_text().heading, "端末鍵の保存を承認しますか");
+
+        // ポリシーが未承認のときの Vault の操作は、高機密と書かない
+        let mut r = req("dev", Operation::Write);
+        r.action = Action::StoreKey;
+        r.key_id = Some("acc:v:1".into());
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!()
+        };
+        let c = p.text.confirm_text();
+        assert_eq!(c.heading, "Vault の鍵の保存を承認しますか");
+        assert!(
+            c.body
+                .starts_with("Vault: dev\n鍵: acc:v:1\n操作: エージェントに Vault の鍵を保存")
+        );
+        assert!(c.body.contains("ポリシー: 未承認"));
+    }
+
+    #[test]
+    fn policy_summary_counts_vaults_outside_the_list_and_refuses_too_many() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        store(&mut core, now, "acc:local", "serk:acc", 1);
+        store(&mut core, now, "acc:v:1", "dev", 2);
+        store(&mut core, now, "acc:v:2", "prod", 3);
+        let s = core.policy_summary(&BTreeMap::new()).unwrap();
+        assert!(s.contains("一覧に無い Vault（あとから追加する Vault を含む）: 解錠中は承認なし"));
+        assert!(
+            s.contains("解錠中は承認なしの Vault（全 1 件）: dev\n"),
+            "{s}"
+        );
+        assert!(s.contains("うち一覧に無い Vault: 1 件"));
+        assert!(!s.contains("申告"));
+
+        // 一覧に無い Vault を都度承認にするポリシーなら、都度承認のほうに数える
+        let mut cfg = config();
+        cfg.default_vault.require_prompt_every_time = true;
+        let mut core = unlocked_with(cfg, now);
+        store(&mut core, now, "acc:v:1", "dev", 2);
+        let s = core.policy_summary(&BTreeMap::new()).unwrap();
+        assert!(
+            s.contains("解錠中は承認なしの Vault（全 0 件）: なし"),
+            "{s}"
+        );
+        assert!(
+            s.contains("都度承認の Vault（全 2 件）: dev、prod（本番）"),
+            "{s}"
+        );
+
+        // 既定で承認なしになる Vault も、全件を出せる上限に数える
+        let mut cfg = config();
+        for i in 0..MAX_POLICY_SUMMARY_VAULTS {
+            cfg.vaults
+                .insert(format!("dev-{i:02}"), VaultPolicy::default());
+        }
+        let mut core = unlocked_with(cfg, now);
+        assert!(core.policy_summary(&BTreeMap::new()).is_ok());
+        store(&mut core, now, "acc:v:1", "other", 2);
+        assert!(core.policy_summary(&BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn policy_summary_lists_each_device_key_and_skips_unverified_vault_ids() {
+        let now = Instant::now();
+        let mut cfg = config();
+        // まだ預けていない端末鍵の設定も出す
+        cfg.vaults
+            .insert("serk:other".into(), VaultPolicy::default());
+        cfg.vaults.insert(
+            "serk:acc".into(),
+            VaultPolicy {
+                require_prompt_every_time: true,
+                display_name: None,
+            },
+        );
+        cfg.default_vault.require_prompt_every_time = true;
+        let mut core = AgentCore::new(cfg);
+        let mut m = material(true);
+        // 復元できなかった鍵の vault_id は確かめていないので出さない
+        m.unrestored.insert(
+            "bad".into(),
+            SealedEntry {
+                vault_id: "evil\nline".into(),
+                ..crate::sealed::seal(&generate_unlock_key().unwrap(), "bad", "x", &[0; 32])
+                    .unwrap()
+            },
+        );
+        core.unlock(now, 0, m).unwrap();
+        store(&mut core, now, "acc:local", "serk:acc", 1);
+        store(&mut core, now, "b:local", "serk:b", 2);
+        let s = core.policy_summary(&BTreeMap::new()).unwrap();
+        assert!(
+            s.contains(
+                "解錠中は承認なしの端末鍵（Secret Key と Vault の名前の一覧の暗号化。全 1 件）: serk:other\n"
+            ) && s.contains("都度承認の端末鍵（全 2 件）: serk:acc、serk:b"),
+            "{s}"
+        );
+        assert!(s.contains("一覧に無い端末鍵（あとから預ける端末鍵を含む）: 都度承認"));
+        assert!(!s.contains("evil"), "{s}");
+        assert!(
+            s.contains("都度承認の Vault（全 1 件）: prod（本番）"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn policy_summary_refuses_when_skipped_device_keys_cannot_be_listed() {
+        let now = Instant::now();
+        let mut cfg = config();
+        for i in 0..=MAX_POLICY_SUMMARY_VAULTS {
+            cfg.vaults
+                .insert(format!("serk:d{i:02}"), VaultPolicy::default());
+        }
+        let core = unlocked_with(cfg.clone(), now);
+        assert!(core.policy_summary(&BTreeMap::new()).is_err());
+        // 都度承認の端末鍵なら、多くても省略して出せる
+        for p in cfg.vaults.values_mut() {
+            p.require_prompt_every_time = true;
+        }
+        let s = unlocked_with(cfg, now)
+            .policy_summary(&BTreeMap::new())
+            .unwrap();
+        assert!(s.contains("都度承認の端末鍵（全 21 件）"), "{s}");
+        assert!(s.contains(" ほか 1 件"), "{s}");
     }
 
     #[test]

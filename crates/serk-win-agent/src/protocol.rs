@@ -234,7 +234,10 @@ pub enum Command {
     Lock,
     /// 起動時に読んだポリシーの中身を承認ダイアログに出し、承認されたらアンロック鍵で MAC を付ける。
     /// MAC が無い・合わないポリシーは使わず、全 Vault を都度承認として扱う。
-    ApprovePolicy,
+    ///
+    /// `names` は、CLI が端末鍵で暗号化した Vault の名前の一覧。エージェントの中で復号して要約の
+    /// 文面にだけ使い、復号した名前は応答に返さない。名前は CLI の申告として扱う（確かめられない）。
+    ApprovePolicy { names: Option<SealedNames> },
     /// Vault の操作を承認してもらう（高機密 Vault では毎回 Windows Hello を求める）。
     Authorize {
         vault_id: String,
@@ -282,6 +285,14 @@ pub enum Command {
     },
     /// メモリ上の鍵をゼロ化してエージェントを終了する。
     Shutdown,
+}
+
+/// 端末鍵で暗号化した Vault の名前の一覧（`approve_policy` に添える）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedNames {
+    /// 端末鍵の `key_id`。
+    pub key_id: String,
+    pub envelope: String,
 }
 
 /// 1 行のリクエスト。
@@ -503,11 +514,61 @@ impl ErrorCode {
     }
 }
 
+/// 承認されなかった理由（`denied` のエラーに添える）。CLI はこれで文面を選べる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenyReason {
+    /// 確認のウィンドウで［拒否］が押されたか、ウィンドウが閉じられた。
+    Rejected,
+    /// 確認のウィンドウが、押されないまま時間切れで閉じた。
+    Timeout,
+    /// 確認のウィンドウを表示できなかった。
+    NoWindow,
+    /// Windows Hello の本人確認が取り消された。
+    HelloCanceled,
+    /// Windows Hello の本人確認に失敗した（試行の回数の上限など）。
+    HelloFailed,
+}
+
+/// 確認のウィンドウが、押されないまま閉じるまでの時間。
+pub const CONFIRM_TIMEOUT_SECS: u64 = 120;
+
+impl DenyReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DenyReason::Rejected => "rejected",
+            DenyReason::Timeout => "timeout",
+            DenyReason::NoWindow => "no_window",
+            DenyReason::HelloCanceled => "hello_canceled",
+            DenyReason::HelloFailed => "hello_failed",
+        }
+    }
+
+    /// 利用者に見せる文（秘密の値を含まない）。
+    pub fn message(self) -> String {
+        match self {
+            DenyReason::Rejected => {
+                "承認の画面で［拒否］が選ばれたか、画面が閉じられました".to_string()
+            }
+            DenyReason::Timeout => format!(
+                "承認の画面が {} 分で時間切れになりました",
+                CONFIRM_TIMEOUT_SECS / 60
+            ),
+            DenyReason::NoWindow => "承認の画面を表示できませんでした".to_string(),
+            DenyReason::HelloCanceled => {
+                "Windows Hello の本人確認がキャンセルされました".to_string()
+            }
+            DenyReason::HelloFailed => "Windows Hello の本人確認に失敗しました".to_string(),
+        }
+    }
+}
+
 /// エラーの中身。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorBody {
     pub code: ErrorCode,
     pub message: String,
+    /// `denied` のときの理由。
+    pub reason: Option<DenyReason>,
     /// `approval_required` のときの承認の要求。
     /// （応答を小さく保つため、箱に入れる）
     pub approval: Option<Box<ApprovalChallenge>>,
@@ -569,6 +630,20 @@ impl Response {
             body: Err(ErrorBody {
                 code,
                 message: message.into(),
+                reason: None,
+                approval: None,
+            }),
+        }
+    }
+
+    /// 承認されなかったときの応答（`denied` と理由）。
+    pub fn denied(id: Option<u64>, reason: DenyReason, message: impl Into<String>) -> Self {
+        Self {
+            id,
+            body: Err(ErrorBody {
+                code: ErrorCode::Denied,
+                message: message.into(),
+                reason: Some(reason),
                 approval: None,
             }),
         }
@@ -582,6 +657,7 @@ impl Response {
                 code: ErrorCode::ApprovalRequired,
                 message: "承認が要ります。承認の要求に署名して、同じ要求を送り直してください"
                     .into(),
+                reason: None,
                 approval: Some(Box::new(challenge)),
             }),
         }
@@ -702,6 +778,9 @@ impl Serialize for ErrorSer<'_> {
         let mut map = s.serialize_map(None)?;
         map.serialize_entry("code", self.0.code.as_str())?;
         map.serialize_entry("message", &self.0.message)?;
+        if let Some(r) = self.0.reason {
+            map.serialize_entry("reason", r.as_str())?;
+        }
         if let Some(a) = &self.0.approval {
             map.serialize_entry(
                 "approval",
@@ -819,7 +898,13 @@ impl Command {
             "status" => Command::Status,
             "unlock" => Command::Unlock,
             "lock" => Command::Lock,
-            "approve_policy" => Command::ApprovePolicy,
+            "approve_policy" => Command::ApprovePolicy {
+                names: match (r.key_id, r.envelope) {
+                    (Some(key_id), Some(envelope)) => Some(SealedNames { key_id, envelope }),
+                    (None, None) => None,
+                    _ => return Err("key_id and envelope must be given together".into()),
+                },
+            },
             "shutdown" => Command::Shutdown,
             "authorize" => Command::Authorize {
                 vault_id: required(r.vault_id, "vault_id")?,
@@ -869,8 +954,17 @@ impl Command {
             | Command::Status
             | Command::Unlock
             | Command::Lock
-            | Command::ApprovePolicy
+            | Command::ApprovePolicy { names: None }
             | Command::Shutdown => Ok(()),
+            Command::ApprovePolicy {
+                names: Some(SealedNames { key_id, envelope }),
+            } => {
+                check_id("key_id", key_id)?;
+                if envelope.is_empty() || envelope.len() > MAX_ENVELOPE_LEN {
+                    return Err(format!("envelope must be 1-{MAX_ENVELOPE_LEN} bytes"));
+                }
+                Ok(())
+            }
             Command::ForgetKeys { selector, ctx } => {
                 match selector {
                     KeySelector::Ids(ids) => {
@@ -1134,7 +1228,7 @@ mod tests {
             ("status", Command::Status),
             ("unlock", Command::Unlock),
             ("lock", Command::Lock),
-            ("approve_policy", Command::ApprovePolicy),
+            ("approve_policy", Command::ApprovePolicy { names: None }),
             ("shutdown", Command::Shutdown),
         ] {
             let line = format!(r#"{{"v":1,"cmd":"{cmd}"}}"#);
@@ -1464,6 +1558,42 @@ mod tests {
             "a\u{202E}b",
         ] {
             assert!(!is_display_safe(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn denied_reason_is_written_and_approve_policy_takes_sealed_names() {
+        let v = line_json(&Response::denied(
+            Some(3),
+            DenyReason::Timeout,
+            DenyReason::Timeout.message(),
+        ));
+        assert_eq!(
+            v,
+            json!({"v":1,"id":3,"ok":false,"error":{"code":"denied","message":"承認の画面が 2 分で時間切れになりました","reason":"timeout"}})
+        );
+        // 理由の無いエラーには reason を書かない
+        let v = line_json(&Response::err(None, ErrorCode::Locked, "m"));
+        assert!(v["error"].get("reason").is_none());
+
+        let req =
+            parse_request(br#"{"v":1,"cmd":"approve_policy","key_id":"acc:local","envelope":"e"}"#)
+                .unwrap();
+        assert_eq!(
+            req.command,
+            Command::ApprovePolicy {
+                names: Some(SealedNames {
+                    key_id: "acc:local".into(),
+                    envelope: "e".into()
+                })
+            }
+        );
+        for bad in [
+            &br#"{"v":1,"cmd":"approve_policy","envelope":"e"}"#[..],
+            br#"{"v":1,"cmd":"approve_policy","key_id":"a b","envelope":"e"}"#,
+            br#"{"v":1,"cmd":"approve_policy","key_id":"k","envelope":""}"#,
+        ] {
+            assert!(parse_request(bad).is_err());
         }
     }
 }
