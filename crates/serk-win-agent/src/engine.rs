@@ -204,7 +204,13 @@ pub struct PromptText {
     pub scope_once: String,
     /// 時間付き許可を提示するとき。`None` なら今回のみしか選べない。
     pub timed: Option<TimedOffer>,
+    /// 本人確認のダイアログに、`base` の代わりに出す固定の文。ポリシーの承認では、要約に
+    /// 申告の名前（復号した平文）が入るので、Windows Hello には名前を含まない文を渡す。
+    pub verify_message: Option<&'static str>,
 }
+
+/// ポリシーの承認で、本人確認のダイアログに出す文。
+pub const POLICY_VERIFY_MESSAGE: &str = "serk: 承認ポリシー（policy.json）を有効にします";
 
 impl Drop for PromptText {
     /// 文面には申告の名前（復号した平文）が入り得るので、破棄するときにゼロ化する。
@@ -214,12 +220,13 @@ impl Drop for PromptText {
 }
 
 impl PromptText {
-    /// 時間付き許可を提示しない文面（ポリシーの承認など）。
-    pub fn plain(base: String) -> Self {
+    /// ポリシーの承認の文面（時間付き許可を提示しない。本人確認のダイアログには固定の文を出す）。
+    pub fn policy(base: String) -> Self {
         Self {
             base,
             scope_once: String::new(),
             timed: None,
+            verify_message: Some(POLICY_VERIFY_MESSAGE),
         }
     }
 
@@ -227,6 +234,9 @@ impl PromptText {
     ///
     /// 申告の名前（復号した平文）を含み得るので、破棄するときにゼロ化する文字列で返す。
     pub fn message(&self, timed: bool) -> Zeroizing<String> {
+        if let Some(fixed) = self.verify_message {
+            return Zeroizing::new(fixed.to_string());
+        }
         let scope = match (&self.timed, timed) {
             (Some(t), true) => &t.scope,
             _ => &self.scope_once,
@@ -697,8 +707,11 @@ impl AgentCore {
         Ok(k)
     }
 
-    /// 解錠中に鍵を消す前に、対象の数と、承認ダイアログが要るか（高機密 Vault の鍵を含み、
-    /// その Vault の書き込みのグラントが無い）を決める。ロック中なら `Locked`。
+    /// 解錠中に鍵を消す前に、対象の数と、承認ダイアログが要るか（都度承認の Vault・端末鍵の鍵を
+    /// 含むか）を決める。ロック中なら `Locked`。
+    ///
+    /// 時間付きの書き込みの許可（グラント）では消させない。画面の範囲の文に鍵の削除を書いて
+    /// いないので、削除は毎回承認を求める。
     pub fn plan_forget(
         &mut self,
         now: Instant,
@@ -730,12 +743,6 @@ impl AgentCore {
         let guarded: Vec<&str> = vaults
             .into_iter()
             .filter(|v| policy.vault(v).require_prompt_every_time)
-            .filter(|v| {
-                !session
-                    .grants
-                    .iter()
-                    .any(|g| g.vault_id == *v && g.operation == Operation::Write)
-            })
             .collect();
         let prompt = (!guarded.is_empty()).then(|| PendingPrompt {
             generation,
@@ -1136,6 +1143,7 @@ fn forget_prompt_text(
         base: lines.join("\n"),
         scope_once: "許可の範囲: 今回のみ".to_string(),
         timed: None,
+        verify_message: None,
     }
 }
 
@@ -1205,10 +1213,17 @@ fn prompt_text(
         timed: offer.map(|d| TimedOffer {
             duration: d,
             scope: format!(
-                "許可の範囲: {}、{scope_target}（ほかの接続からの要求にも適用）",
+                "許可の範囲: {}、{scope_target}（ほかの接続からの要求にも適用{}）",
                 format_duration(d),
+                // 時間付きの書き込みの許可では、鍵の削除は通さない（削除は毎回承認）
+                if req.operation == Operation::Write {
+                    "。鍵の削除は含まない"
+                } else {
+                    ""
+                },
             ),
         }),
+        verify_message: None,
     }
 }
 
@@ -1868,7 +1883,11 @@ mod tests {
     #[test]
     fn confirm_text_for_plain_prompts_has_single_approve_button() {
         let core = AgentCore::new(config());
-        let c = PromptText::plain(core.policy_summary(&BTreeMap::new()).unwrap()).confirm_text();
+        let p = PromptText::policy(core.policy_summary(&BTreeMap::new()).unwrap());
+        // 本人確認のダイアログには、要約（申告の名前を含み得る）ではなく固定の文を出す
+        assert_eq!(p.message(false).as_str(), POLICY_VERIFY_MESSAGE);
+        assert_eq!(p.message(true).as_str(), POLICY_VERIFY_MESSAGE);
+        let c = p.confirm_text();
         assert_eq!(c.heading, "承認ポリシー（policy.json）を有効にしますか");
         assert_eq!(c.approve_label, "承認");
         assert!(c.timed_label.is_none());

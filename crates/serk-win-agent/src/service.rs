@@ -488,7 +488,7 @@ impl<P: Platform> Service<P> {
                 Err(m) => return Response::err(id, ErrorCode::BadRequest, m),
             }
         };
-        match self.platform.approve(&PromptText::plain(summary)) {
+        match self.platform.approve(&PromptText::policy(summary)) {
             Ok(Approval::Approved { .. }) => {}
             Ok(Approval::Denied(reason)) => {
                 return denied(id, "ポリシー", reason, reason.message());
