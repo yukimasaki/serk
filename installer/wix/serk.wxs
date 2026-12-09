@@ -67,6 +67,15 @@
         <Component Id="Approver">
           <File Id="ApproverExe" Source="$(var.BinDir)\serk-approver.exe" KeyPath="yes" />
         </Component>
+        <!-- WebView2 のローダー（承認と解錠の画面。#67）。エージェントと承認ヘルパーが、画面を出すときだけ
+             このフォルダから読み込む。無ければ TaskDialog に戻る -->
+        <Component Id="WebView2Loader">
+          <File Id="WebView2LoaderDll" Source="$(var.BinDir)\WebView2Loader.dll" KeyPath="yes" />
+        </Component>
+        <!-- 第三者ライセンスの一覧（WebView2 SDK、画面に埋め込んだ React など） -->
+        <Component Id="ThirdPartyNotices">
+          <File Id="ThirdPartyNoticesTxt" Source="$(var.BinDir)\THIRD-PARTY-NOTICES.txt" KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -74,6 +83,8 @@
       <ComponentRef Id="AgentService" />
       <ComponentRef Id="Bridge" />
       <ComponentRef Id="Approver" />
+      <ComponentRef Id="WebView2Loader" />
+      <ComponentRef Id="ThirdPartyNotices" />
     </Feature>
 
     <!-- installer prepare は、インストールされる前のファイルから流すので、Binary テーブルに同じ exe を入れる -->
