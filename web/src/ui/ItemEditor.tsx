@@ -96,15 +96,14 @@ export function ItemEditor({
     setValue("vaultId", vaults[0]?.id ?? "");
   }, [mode, vaults, selectedVault, setValue]);
 
-  // セクションを削除したら、描画のあとで隣のセクションの名前の欄（無ければ［セクションを追加］）へフォーカスを移す
-  const addSectionRef = useRef<HTMLButtonElement>(null);
+  // セクションを削除したら、描画のあとで隣のセクションの名前の欄へフォーカスを移す
+  // （［セクションを削除］は 2 つ以上あるときだけ出すので、隣は必ずある）
   const focusSection = useRef<number | null>(null);
   useEffect(() => {
     const index = focusSection.current;
     if (index === null) return;
     focusSection.current = null;
-    if (index >= 0) setFocus(`sections.${index}.name`);
-    else addSectionRef.current?.focus();
+    setFocus(`sections.${index}.name`);
   }, [sections.fields, setFocus]);
 
   const kinds = ITEM_KINDS.some((k) => k.value === kind) ? ITEM_KINDS : [...ITEM_KINDS, { value: kind, label: kind }];
@@ -225,7 +224,6 @@ export function ItemEditor({
           variant="text"
           size="sm"
           className="self-start"
-          ref={addSectionRef}
           onClick={() => sections.append({ name: "", fields: [newField()] })}
         >
           <PlusIcon data-icon="inline-start" />

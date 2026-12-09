@@ -16,13 +16,25 @@ function secondsLabel(s: number): string {
 /**
  * 設定の 1 行。狭い幅では折り返し、注記は操作の下の行に置く。操作は行の幅を超えない（幅 320px でもはみ出さない）。
  */
-function SettingsRow({ label, note, children }: { label: ReactNode; note?: ReactNode; children: ReactNode }) {
+function SettingsRow({
+  label,
+  labelId,
+  note,
+  children,
+}: {
+  label: ReactNode;
+  labelId?: string;
+  note?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <div
       data-slot="settings-row"
-      className="flex min-h-14 flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2 @min-[480px]:px-6"
+      className="flex min-h-14 max-w-176 flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2 @min-[480px]:px-6"
     >
-      <span className="min-w-0 text-body-large">{label}</span>
+      <span id={labelId} className="min-w-0 text-body-large">
+        {label}
+      </span>
       <span className="max-w-full">{children}</span>
       {note && <span className="basis-full text-body-small text-on-surface-variant">{note}</span>}
     </div>
@@ -89,6 +101,7 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
  * コピーしていたら消さない。権限を問い合わせられないブラウザでは出さない。
  */
 function ClipboardReadRow() {
+  const labelId = useId();
   const [state, setState] = useState<PermissionState | "unsupported" | null>(null);
   useEffect(() => {
     let alive = true;
@@ -112,11 +125,11 @@ function ClipboardReadRow() {
   };
 
   return (
-    <SettingsRow label="クリップボードの読み取り">
+    <SettingsRow label="クリップボードの読み取り" labelId={labelId}>
       {state === "granted" && <span className="text-body-medium text-on-surface-variant">許可済み</span>}
       {state === "denied" && <span className="text-body-medium text-on-surface-variant">ブロック中</span>}
       {state === "prompt" && (
-        <Button variant="tonal" size="sm" onClick={request}>
+        <Button variant="tonal" size="sm" aria-describedby={labelId} onClick={request}>
           許可
         </Button>
       )}
