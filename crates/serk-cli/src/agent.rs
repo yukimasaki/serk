@@ -953,8 +953,24 @@ mod tests {
     fn fake_bridge(dir: &Path, script: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("fake-bridge.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ -n \"$FAKE_BRIDGE_PROBE\" ] && exit 0\n{script}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // 並列のほかのテストが fork したとき、書き込み中のファイルの fd が子に一瞬残り、
+        // 実行が ETXTBSY（Text file busy）になることがある。1 回実行できれば残りは無いので、
+        // 実行できるまで試してから返す
+        for _ in 0..200 {
+            match Command::new(&path).env("FAKE_BRIDGE_PROBE", "1").status() {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
         path
     }
 
@@ -1078,10 +1094,8 @@ mod tests {
         let bridge = scripted_bridge(dir.path(), &log, &approval_reply(false), "unused");
         let mut link = Link::new(bridge, None, Caller::default())
             .with_protocol_version(SERVICE_PROTOCOL_VERSION);
-        assert!(matches!(
-            link.unlock().unwrap_err(),
-            AgentError::ApprovalRequired(None)
-        ));
+        let e = link.unlock().unwrap_err();
+        assert!(matches!(e, AgentError::ApprovalRequired(None)), "{e}");
         drop(link);
         assert_eq!(sent(&log).len(), 1);
         // 送り直しにも承認を求められた：3 回目は送らない
@@ -1094,10 +1108,8 @@ mod tests {
         );
         let mut link = Link::new(bridge, None, Caller::default())
             .with_protocol_version(SERVICE_PROTOCOL_VERSION);
-        assert!(matches!(
-            link.unlock().unwrap_err(),
-            AgentError::ApprovalRequired(None)
-        ));
+        let e = link.unlock().unwrap_err();
+        assert!(matches!(e, AgentError::ApprovalRequired(None)), "{e}");
         drop(link);
         assert_eq!(sent(&log).len(), 2);
         // ほかのエラーは送り直さない

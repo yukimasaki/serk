@@ -24,7 +24,11 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::approval::{CHOICE_ONCE, MAX_SIGNATURE_LEN, REQUEST_FORMAT, signed_message};
+use std::time::Duration;
+
+use crate::approval::{
+    APPROVAL_TTL, CHOICE_ONCE, MAX_SIGNATURE_LEN, REQUEST_FORMAT, signed_message,
+};
 use crate::engine::ConfirmText;
 use crate::protocol::{ErrorCode, Response, SERVICE_PROTOCOL_VERSION};
 
@@ -250,6 +254,30 @@ pub fn check_request(
         expires_at: view.expires_at,
         request: req.request.as_bytes().to_vec(),
     })
+}
+
+/// ブリッジがつないだパイプの所有者を、何で確かめたか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeOwner {
+    /// 所有者がいまの利用者（user モードのパイプ）。同じユーザーのコードも作れる。
+    CurrentUser,
+    /// 所有者がサービスの SID（`NT SERVICE\serk-agent`）だと確かめた（サービスモード、#42 で使う）。
+    Service,
+}
+
+impl PipeOwner {
+    /// 承認ヘルパーを起動してよいか。所有者をサービスの SID と照合した接続だけ。
+    ///
+    /// 照合していない接続の応答で起動すると、正規のサービスか分からない相手の文面で、利用者に
+    /// 承認と Windows Hello の操作を求めることになる（ADR 0011 の 2）。
+    pub fn may_run_approver(self) -> bool {
+        self == PipeOwner::Service
+    }
+}
+
+/// ヘルパーを待つ長さ：要求の残りの秒数（[`APPROVAL_TTL`] で切り詰める）に `grace` を足したもの。
+pub fn approver_wait_limit(expires_in_secs: u64, grace: Duration) -> Duration {
+    Duration::from_secs(expires_in_secs.min(APPROVAL_TTL.as_secs())).saturating_add(grace)
 }
 
 /// サービスの応答のうち、ブリッジが読むところ（`result` は読まない）。
@@ -670,6 +698,17 @@ mod tests {
             })),
             "internal"
         );
+    }
+
+    #[test]
+    fn approver_runs_only_for_the_service_and_waits_a_bounded_time() {
+        assert!(PipeOwner::Service.may_run_approver());
+        assert!(!PipeOwner::CurrentUser.may_run_approver());
+        let g = Duration::from_secs(30);
+        assert_eq!(approver_wait_limit(120, g), Duration::from_secs(150));
+        assert_eq!(approver_wait_limit(5, g), Duration::from_secs(35));
+        // 極端な値でもあふれず、期限の上限で切り詰める
+        assert_eq!(approver_wait_limit(u64::MAX, g), Duration::from_secs(150));
     }
 
     #[test]

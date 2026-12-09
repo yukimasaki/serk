@@ -181,6 +181,10 @@ fn sign_checked(
     } else {
         hello::open_existing(key_name)?
     };
+    // 鍵を開く（`OpenAsync`、鍵の作成）あいだに期限が過ぎていたら、Windows Hello を開かない
+    if unix_now() >= checked.expires_at {
+        return Ok(Signed::Expired);
+    }
     let signature = hello::sign(&credential, Some(hwnd), &message)?;
     Ok(Signed::Done {
         choice,

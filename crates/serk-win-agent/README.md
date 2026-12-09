@@ -170,12 +170,15 @@ CLI ◀─ ブリッジ              approval_required に error.approval.proof�
 CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","approval":{"nonce":"…","choice":"once","signature":"…"}}
 ```
 
-- ブリッジは、v2 の `approval_required` の応答を受けたときだけ、自分と同じフォルダの `serk-approver.exe` を起動する。
-  ヘルパーに前面に出る権利を分ける（`AllowSetForegroundWindow`）。要求の期限に 30 秒を足しても終わらなければ止める
+- ブリッジは、パイプの所有者をサービスの SID と照合した接続（#42 で足す）で v2 の `approval_required` の応答を受けたときだけ、
+  自分と同じフォルダの `serk-approver.exe` を起動する。所有者がいまの利用者のパイプ（user モード）の応答では起動しない
+  （正規のサービスか分からない相手の文面で、承認と Windows Hello を求めないため）。ヘルパーに前面に出る権利を分ける
+  （`AllowSetForegroundWindow`）。要求の期限（120 秒で切り詰める）に 30 秒を足しても終わらなければ止める。見張りを
+  始められなければ、ヘルパーを止めて断る
 - ヘルパーは、画面に出す文面も、署名する範囲も、正規化した要求（`request`）からだけ取る。`request` の外の `nonce`・
   `choices` が `request` の中の値と違う、`request` の利用者の SID が自分と違う、期限が過ぎている、形の名前が
   `serk-approval-request/v1` でない、同じキーが 2 回ある、のどれかなら署名せずに断る。確認のウィンドウを出しているあいだに
-  期限が過ぎたら、署名させずに `denied`（`timeout`）
+  期限が過ぎたら（鍵を開いたあと、署名させる直前にも確かめる）、署名させずに `denied`（`timeout`）
 - 時間付きのボタン（［N 分間承認］）は、選択肢に `grant:<秒>` があり、文面に時間付きのボタンの文があるときだけ出す。
   高機密の Vault（`once` だけ）では［今回のみ承認］と［拒否］だけになる
 - ヘルパーは承認の鍵（`serk-approval-v1`）を `OpenAsync` で開くだけで、作らない（作り直すと、サービスに登録した公開鍵と

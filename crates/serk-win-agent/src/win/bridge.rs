@@ -29,8 +29,8 @@ use zeroize::Zeroizing;
 use super::pipe::{connect, owner_is_current_user, security_sddl};
 use super::sys::current_user_sid_string;
 use crate::approver::{
-    APPROVER_EXE, HelperOutcome, HelperReply, MAX_HELPER_LINE, ReplyChallenge, challenge_in_reply,
-    reply_with_outcome,
+    APPROVER_EXE, HelperOutcome, HelperReply, MAX_HELPER_LINE, PipeOwner, ReplyChallenge,
+    approver_wait_limit, challenge_in_reply, reply_with_outcome,
 };
 use crate::framing::{LineRead, ZeroizingReader, read_bounded_line, zero_and_clear};
 use crate::pipe::pipe_name_for_sid;
@@ -91,7 +91,9 @@ fn run() -> Result<(), (u8, String)> {
         return Ok(());
     }
     allow_agent_foreground(&pipe);
-    relay(pipe)
+    // 所有者をサービスの SID と照合する接続（サービスモード）は #42 で足す。それまでは、
+    // 承認ヘルパーを起動しない
+    relay(pipe, PipeOwner::CurrentUser)
 }
 
 /// エージェント（パイプのサーバー）が、確認のウィンドウを前面に出せるようにする。
@@ -118,7 +120,7 @@ fn std_handle<T: AsRawHandle>(h: &T) -> ManuallyDrop<File> {
     ManuallyDrop::new(unsafe { File::from_raw_handle(h.as_raw_handle()) })
 }
 
-fn relay(pipe: File) -> Result<(), (u8, String)> {
+fn relay(pipe: File, owner: PipeOwner) -> Result<(), (u8, String)> {
     let mut writer = pipe.try_clone().map_err(|e| (1, e.to_string()))?;
     let mut reader = ZeroizingReader::new(pipe);
     let stdin_file = std_handle(&io::stdin());
@@ -153,7 +155,11 @@ fn relay(pipe: File) -> Result<(), (u8, String)> {
                 {
                     LineRead::Line => {
                         // サービスが承認を求めたら、承認ヘルパーの署名を添えた応答に差し替える
-                        let written = match challenge_in_reply(&reply) {
+                        let challenge = owner
+                            .may_run_approver()
+                            .then(|| challenge_in_reply(&reply))
+                            .flatten();
+                        let written = match challenge {
                             Some(challenge) => {
                                 zero_and_clear(&mut reply);
                                 let out = reply_with_outcome(&challenge, run_approver(&challenge));
@@ -190,7 +196,8 @@ const APPROVER_GRACE: Duration = Duration::from_secs(30);
 /// 同じフォルダの承認ヘルパーを起動し、承認の要求を渡して結果を受け取る。
 ///
 /// ヘルパーは確認のウィンドウを出すので、前面に出る権利を分ける（このブリッジが持っていれば）。
-/// 要求の期限に [`APPROVER_GRACE`] を足しても終わらなければ、ヘルパーを止める。
+/// 要求の期限（120 秒で切り詰める）に [`APPROVER_GRACE`] を足しても終わらなければ、ヘルパーを止める。
+/// 見張りを始められなければ、ヘルパーを止めて断る。
 fn run_approver(challenge: &ReplyChallenge) -> Result<HelperOutcome, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("ブリッジのパスを得られません: {e}"))?
@@ -210,7 +217,7 @@ fn run_approver(challenge: &ReplyChallenge) -> Result<HelperOutcome, String> {
     // 期限を過ぎても終わらなければ止める見張り
     let (done, wait_done) = mpsc::channel::<()>();
     let raw = child.as_raw_handle() as isize;
-    let limit = Duration::from_secs(challenge.request.expires_in_secs) + APPROVER_GRACE;
+    let limit = approver_wait_limit(challenge.request.expires_in_secs, APPROVER_GRACE);
     let watchdog = thread::Builder::new()
         .name("serk-approver-watchdog".into())
         .spawn(move || {
@@ -220,8 +227,16 @@ fn run_approver(challenge: &ReplyChallenge) -> Result<HelperOutcome, String> {
                     let _ = TerminateProcess(HANDLE(raw as *mut core::ffi::c_void), 1);
                 }
             }
-        })
-        .ok();
+        });
+    let watchdog = match watchdog {
+        Ok(w) => w,
+        Err(e) => {
+            // 待つ長さを保証できないので、ヘルパーを止めて断る
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("ヘルパーの見張りを始められません: {e}"));
+        }
+    };
     let result = (|| {
         let mut stdin = child.stdin.take().ok_or("ヘルパーの stdin がありません")?;
         stdin
@@ -244,9 +259,7 @@ fn run_approver(challenge: &ReplyChallenge) -> Result<HelperOutcome, String> {
     })();
     let status = child.wait();
     let _ = done.send(());
-    if let Some(w) = watchdog {
-        let _ = w.join();
-    }
+    let _ = watchdog.join();
     let out = result?;
     if out.is_empty() {
         return Err(match status {
