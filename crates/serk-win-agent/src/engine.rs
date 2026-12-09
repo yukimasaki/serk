@@ -409,6 +409,8 @@ pub struct AgentCore {
     next_generation: u64,
     /// `lock` のたびに増やす。解錠の途中で `lock` されたら、その解錠を捨てるのに使う。
     lock_epoch: u64,
+    /// `replace_config` のたびに増やす。承認のあいだにポリシーが変わったら、その承認を使わないのに使う。
+    policy_epoch: u64,
 }
 
 impl AgentCore {
@@ -419,6 +421,7 @@ impl AgentCore {
             session: None,
             next_generation: 1,
             lock_epoch: 0,
+            policy_epoch: 0,
         }
     }
 
@@ -433,6 +436,11 @@ impl AgentCore {
         } else {
             &self.safe_config
         }
+    }
+
+    /// ポリシーの世代（[`AgentCore::replace_config`] のたびに増える）。
+    pub fn policy_epoch(&self) -> u64 {
+        self.policy_epoch
     }
 
     /// 解錠を始めるときに読み、[`AgentCore::unlock`] に渡す。
@@ -981,6 +989,7 @@ impl AgentCore {
         }
         self.safe_config = config.safe_fallback();
         self.config = config;
+        self.policy_epoch += 1;
     }
 
     /// ポリシーの要約の行。`c` を要約し、預かっている鍵の Vault（一覧に無いもの）も既定の扱いで数える。

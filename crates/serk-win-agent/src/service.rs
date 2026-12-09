@@ -48,9 +48,9 @@ use crate::engine::{
 use crate::policy::PolicyConfig;
 use crate::protocol::{
     CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, KeySelector, MAX_LINE_BYTES,
-    MAX_PLAINTEXT_LEN, Operation, PROTOCOL_VERSION, RecordKind, Request, Response,
-    SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN, base64_len, is_valid_id,
-    parse_request_version,
+    MAX_PLAINTEXT_LEN, MAX_POLICY_VERSION, Operation, PROTOCOL_VERSION, RecordKind, Request,
+    Response, SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN, base64_len,
+    is_valid_id, parse_request_version,
 };
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
@@ -167,9 +167,10 @@ fn approval_err(id: Option<u64>, e: ApprovalError) -> Response {
     let code = match e {
         ApprovalError::Locked | ApprovalError::SessionChanged => ErrorCode::Locked,
         ApprovalError::Mismatch | ApprovalError::BadChoice => ErrorCode::BadRequest,
-        ApprovalError::UnknownNonce | ApprovalError::Expired | ApprovalError::BadSignature => {
-            ErrorCode::Denied
-        }
+        ApprovalError::UnknownNonce
+        | ApprovalError::Expired
+        | ApprovalError::BadSignature
+        | ApprovalError::PolicyChanged => ErrorCode::Denied,
     };
     Response::err(id, code, e.message())
 }
@@ -328,6 +329,7 @@ impl<P: Platform> Service<P> {
         proof: Option<&ApprovalProof>,
     ) -> Result<bool, Response> {
         let now = self.now();
+        let policy_epoch = self.core().policy_epoch();
         match proof {
             None => {
                 let challenge = lock_ignoring_poison(&s.pending)
@@ -341,6 +343,7 @@ impl<P: Platform> Service<P> {
                             choices: choices_for(timed),
                             lock_epoch: epoch,
                             generation,
+                            policy_epoch,
                         },
                     )
                     .map_err(|m| Response::err(id, ErrorCode::Internal, m))?;
@@ -360,6 +363,9 @@ impl<P: Platform> Service<P> {
                 let pending = lock_ignoring_poison(&s.pending)
                     .take(&p.nonce, now)
                     .map_err(|e| approval_err(id, e))?;
+                if pending.policy_epoch() != policy_epoch {
+                    return Err(approval_err(id, ApprovalError::PolicyChanged));
+                }
                 crate::approval::verify(&pending, &s.key, p, &subject, epoch, generation)
                     .map_err(|e| approval_err(id, e))
             }
@@ -380,10 +386,16 @@ impl<P: Platform> Service<P> {
                 "approval is only accepted by the service (protocol v2)",
             ));
         };
-        let epoch = self.core().lock_epoch();
+        let (epoch, policy_epoch) = {
+            let core = self.core();
+            (core.lock_epoch(), core.policy_epoch())
+        };
         let pending = lock_ignoring_poison(&s.pending)
             .take(&proof.nonce, self.now())
             .map_err(|e| approval_err(id, e))?;
+        if pending.policy_epoch() != policy_epoch {
+            return Err(approval_err(id, ApprovalError::PolicyChanged));
+        }
         crate::approval::verify(&pending, &s.key, proof, &subject, epoch, Some(generation))
             .map_err(|e| approval_err(id, e))
     }
@@ -868,6 +880,13 @@ impl<P: Platform> Service<P> {
         let Some(new_version) = version.or_else(|| current.checked_add(1)) else {
             return Response::err(id, ErrorCode::Internal, "版番号を上げられません");
         };
+        if new_version > MAX_POLICY_VERSION {
+            return Response::err(
+                id,
+                ErrorCode::BadRequest,
+                format!("版番号が上限（{MAX_POLICY_VERSION}）を超えるので、適用しません"),
+            );
+        }
         if new_version <= *current {
             return Response::err(
                 id,
@@ -902,6 +921,9 @@ impl<P: Platform> Service<P> {
             return resp;
         }
         if let Err(e) = self.platform.save_policy(new_version, bytes) {
+            // 版番号のファイルだけを書けたかもしれないので、版番号は進めたものとして扱う（ディスクの
+            // 版番号より小さい版を、あとで受け付けないため）。ポリシーは差し替えない
+            *current = new_version;
             return platform_err(id, e);
         }
         *current = new_version;
@@ -928,7 +950,13 @@ impl<P: Platform> Service<P> {
         bind: Bind,
         proof: Option<&ApprovalProof>,
     ) -> Result<Allowed, Response> {
-        let decide = || self.core().evaluate(self.now(), req);
+        // 判定と同じロックの中で、ポリシーの世代を控える（承認のあいだに set_policy で変わったら使わない）
+        let decide_with_epoch = || {
+            let mut core = self.core();
+            let epoch = core.policy_epoch();
+            (core.evaluate(self.now(), req), epoch)
+        };
+        let decide = || decide_with_epoch().0;
         let to_err = |d: &Decision| match d {
             Decision::SessionChanged => Some(engine_err(id, &EngineError::SessionChanged)),
             Decision::Locked => Some(engine_err(id, &EngineError::Locked)),
@@ -964,10 +992,12 @@ impl<P: Platform> Service<P> {
         }
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
         // ダイアログの順番を待つあいだに、別の承認でグラントができたかもしれないので、決め直す
-        let pending = match decide() {
-            Decision::Allowed(a) => return without_prompt(a),
-            Decision::NeedsPrompt(p) => p,
-            d => return Err(to_err(&d).unwrap_or_else(|| engine_err(id, &EngineError::Locked))),
+        let (pending, policy_epoch) = match decide_with_epoch() {
+            (Decision::Allowed(a), _) => return without_prompt(a),
+            (Decision::NeedsPrompt(p), e) => (p, e),
+            (d, _) => {
+                return Err(to_err(&d).unwrap_or_else(|| engine_err(id, &EngineError::Locked)));
+            }
         };
         let timed = self.approve(
             id,
@@ -978,11 +1008,16 @@ impl<P: Platform> Service<P> {
             proof,
         )?;
         let mut core = self.core();
-        // サービスモードでは、グラントを作る直前に、同じロックの中で今のポリシーが時間付きの許可を許すかを
-        // 確かめ直す。承認の要求を作ったあとに set_policy で許さなくなったら、今回のみとして扱う
-        // （set_policy はポリシーを差し替えるときにグラントを捨てるので、ここで作らなければ残らない）
-        let timed = timed
-            && (self.signed().is_none() || core.config().vault(&req.vault_id).allow_timed_grant);
+        // 判定のあとに set_policy でポリシーが変わっていたら、前のポリシーで決めた承認（時間付きの許可の
+        // 有無と秒数）を使わない。グラントを作るのと同じロックの中で確かめる（set_policy はポリシーを
+        // 差し替えるときにグラントを捨てるので、ここで作らなければ前のポリシーのグラントは残らない）
+        if core.policy_epoch() != policy_epoch {
+            return Err(Response::err(
+                id,
+                ErrorCode::Denied,
+                "承認のあいだにポリシーが変わったので、取りやめました。やり直してください",
+            ));
+        }
         core.complete_prompt(self.now(), req, &pending, timed)
             .map_err(|e| engine_err(id, &e))
     }
@@ -3210,6 +3245,27 @@ mod tests {
     }
 
     #[test]
+    fn automatic_version_must_not_pass_the_limit() {
+        let mock = Mock::new();
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let n = now.clone();
+        let svc = Service::with_clock(policy(), None, mock, Box::new(move || *n.lock().unwrap()))
+            .into_signed(key().public(), SID.to_string(), MAX_POLICY_VERSION)
+            .unwrap();
+        let f = Signed {
+            svc,
+            mock: Mock::new(),
+            now,
+        };
+        let v = f.send(&set_policy_line(OPEN_PROD, None));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("上限"),
+            "{v}"
+        );
+    }
+
+    #[test]
     fn set_policy_works_while_locked_and_lock_voids_the_signature() {
         let f = Signed::new();
         let line = set_policy_line(OPEN_PROD, None);
@@ -3230,14 +3286,18 @@ mod tests {
         f.mock.st().fail_policy_save = true;
         let v = f.approved(&set_policy_line(OPEN_PROD, None), key(), CHOICE_ONCE);
         assert_eq!(code(&v), "internal", "{v}");
-        assert_eq!(f.policy_version(), 0);
         // prod は高機密のまま
         let v = f.send(r#"{"v":2,"cmd":"authorize","vault_id":"prod","operation":"read"}"#);
         assert_eq!(code(&v), "approval_required", "{v}");
-        // 直ったら、同じ版番号で適用できる
+        // 版番号のファイルだけを書けたかもしれないので、版番号は進めたものとして扱う
+        assert_eq!(f.policy_version(), 1);
+        let v = f.send(&set_policy_line(OPEN_PROD, Some(1)));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        // 直ったら、次の版番号で適用できる
         f.mock.st().fail_policy_save = false;
         f.set_policy(OPEN_PROD);
-        assert_eq!(f.policy_version(), 1);
+        assert_eq!(f.policy_version(), 2);
+        assert_eq!(f.mock.st().policy.as_ref().unwrap().0, 2);
     }
 
     #[test]
@@ -3314,7 +3374,7 @@ mod tests {
     }
 
     #[test]
-    fn grant_is_not_created_when_the_policy_stopped_allowing_it_after_the_challenge() {
+    fn approval_is_not_used_when_the_policy_changed_after_the_challenge() {
         let f = Signed::new();
         f.unlock();
         f.set_policy(TIMED_PROD);
@@ -3328,8 +3388,7 @@ mod tests {
                 .unwrap(),
         );
         let v = f.send(&with_proof(STORE_PROD, &c, key(), "grant:300"));
-        assert_eq!(v["result"]["stored"], true, "{v}");
-        assert!(v["result"]["grant_expires_in_secs"].is_null(), "{v}");
+        assert_eq!(code(&v), "denied", "{v}");
         assert!(
             f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["grants"]
                 .as_array()

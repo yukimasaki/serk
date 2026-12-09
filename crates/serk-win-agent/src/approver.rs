@@ -468,6 +468,7 @@ mod tests {
                     choices: choices_for(timed),
                     lock_epoch: 1,
                     generation: None,
+                    policy_epoch: 0,
                 },
             )
             .unwrap();
