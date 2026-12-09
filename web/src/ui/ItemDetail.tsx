@@ -109,7 +109,7 @@ export function ItemDetail({
       <PaneTopBar onBack={onClose} onClose={onClose}>
         {deleted ? (
           <>
-            <Button variant="tonal" onClick={onRestore}>
+            <Button variant="tonal" data-detail-primary onClick={onRestore}>
               <RestoreIcon data-icon="inline-start" />
               復元
             </Button>
@@ -121,11 +121,11 @@ export function ItemDetail({
           <>
             {payload && (
               <>
-                <Button variant="tonal" onClick={onEdit}>
+                <Button variant="tonal" data-detail-primary onClick={onEdit}>
                   <PencilIcon data-icon="inline-start" />
                   編集
                 </Button>
-                <Button variant="ghost" size="icon" aria-label="履歴" onClick={onHistory}>
+                <Button variant="ghost" size="icon" aria-label="履歴" data-detail-history onClick={onHistory}>
                   <HistoryIcon />
                 </Button>
               </>
@@ -189,14 +189,15 @@ export function PayloadView({ payload, showTags = false }: { payload: ItemPayloa
   return (
     <div className="flex flex-col px-2 pb-2 @min-[480px]:px-4">
       {payload.sections.map((section, si) => (
-        <section key={si} aria-label={section.name || undefined} className="pt-2">
+        // セクションはランドマーク（region）にせず、名前のあるまとまり（group）にする
+        <div key={si} role="group" aria-label={section.name || undefined} className="pt-2">
           {section.name && <h3 className="px-2 pt-3 pb-1 text-title-small text-on-surface-variant">{section.name}</h3>}
           <dl className="flex flex-col">
             {section.fields.map((field, fi) => (
               <FieldRow key={fi} field={field} />
             ))}
           </dl>
-        </section>
+        </div>
       ))}
       {showTags && payload.tags.length > 0 && (
         <ul className="flex flex-wrap gap-1 px-2 pt-3" aria-label="タグ">
@@ -269,7 +270,6 @@ export function FieldRow({ field }: { field: Field }) {
           <Button
             variant="ghost"
             size="icon-sm"
-            aria-pressed={revealed}
             aria-label={revealed ? `${name}を非表示` : `${name}を表示`}
             onClick={() => setRevealed((r) => !r)}
           >

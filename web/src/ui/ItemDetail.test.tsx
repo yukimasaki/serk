@@ -30,7 +30,6 @@ describe("FieldRow の秘密の値", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "passwordを表示" }));
     expect(screen.getByText("s3cret-value")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "passwordを非表示" })).toHaveAttribute("aria-pressed", "true");
     expect(inAttributes(container, "s3cret-value")).toBe(false);
 
     fireEvent.click(screen.getByRole("button", { name: "passwordを非表示" }));

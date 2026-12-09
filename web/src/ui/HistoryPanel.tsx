@@ -29,6 +29,8 @@ export function HistoryPanel({
 }) {
   const [state, setState] = useState<State>({ kind: "loading" });
   const [selected, setSelected] = useState<number | null>(null);
+  /** 復元を送っているあいだ（二度押しで、同じ版を基に 2 回送らない） */
+  const [restoring, setRestoring] = useState(false);
   // 履歴を開いた時点の版。あとから同期で版が進んでも、利用者が見た内容のまま上書きしないように使う。
   const [version] = useState(item.server.version);
   const titleId = useId();
@@ -95,7 +97,7 @@ export function HistoryPanel({
                   />
                 </button>
                 {open && (
-                  <div id={bodyId} className="pb-3" aria-label={`v${r.revisionNumber} の内容`} role="region">
+                  <div id={bodyId} className="pb-3" aria-label={`v${r.revisionNumber} の内容`} role="group">
                     {r.payload ? (
                       // 版が変わったら作り直し、表示中の秘密の値を伏せ字に戻す
                       <PayloadView key={r.revisionNumber} payload={r.payload} showTags />
@@ -104,7 +106,19 @@ export function HistoryPanel({
                     )}
                     {r.payload && (
                       <div className="px-4 pt-2">
-                        <Button variant="tonal" onClick={() => r.payload && onRestore(r.payload, version)}>
+                        <Button
+                          variant="tonal"
+                          disabled={restoring}
+                          onClick={async () => {
+                            if (!r.payload) return;
+                            setRestoring(true);
+                            try {
+                              await onRestore(r.payload, version);
+                            } finally {
+                              setRestoring(false);
+                            }
+                          }}
+                        >
                           <RestoreIcon data-icon="inline-start" />
                           この版に復元
                         </Button>

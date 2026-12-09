@@ -319,6 +319,9 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "A" });
     const search = screen.getByRole("searchbox", { name: "検索" });
     search.focus();
+    // IME の変換の取り消しの Esc では閉じない
+    fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+    expect(screen.getByRole("article")).toBeInTheDocument();
     fireEvent.keyDown(search, { key: "Escape" });
     expect(screen.queryByRole("article")).not.toBeInTheDocument();
     expect(document.activeElement).toBe(search);
