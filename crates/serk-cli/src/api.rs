@@ -469,7 +469,11 @@ impl Client {
     /// 新しく登録するときの第 2 段の目標（`GET /auth/registration-params`）。`None` なら v1 で登録する。
     pub fn registration_params(&self) -> ApiResult<Option<CostDto>> {
         let res = self.agent.get(self.url("/auth/registration-params")).call();
-        let (_, body) = self.finish(res)?;
+        // 第 2 段を知らないサーバ（404）では、今までどおり第 2 段なしで登録する。
+        let (_, body) = match self.finish(res) {
+            Err(ApiError::Status { status: 404, .. }) => return Ok(None),
+            other => other?,
+        };
         serde_json::from_slice::<RegistrationParams>(&body)
             .map(|p| p.master_kdf_target)
             .map_err(|_| ApiError::Malformed("registration-params"))
@@ -893,11 +897,13 @@ impl<'a> Authed<'a> {
         Self::json(&res, "vault")
     }
 
-    /// 保留中のローテーションを取りやめる。
-    pub fn abort_rotation(&mut self, vault_id: &str) -> ApiResult<()> {
+    /// 保留中のローテーションを取りやめる。`rotation_id` を渡すと、今の保留中のものがそれと
+    /// 同じときだけ取りやめる（違えば 409 `rotation_changed`）。
+    pub fn abort_rotation(&mut self, vault_id: &str, rotation_id: Option<&str>) -> ApiResult<()> {
+        let q = rotation_id.map_or_else(String::new, |id| format!("?rotation_id={id}"));
         self.send(
             Method::Delete,
-            &format!("/vaults/{vault_id}/rotation"),
+            &format!("/vaults/{vault_id}/rotation{q}"),
             None,
             None,
         )?;
@@ -989,6 +995,23 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex レビュー 1 回目 P2：第 2 段を知らないサーバ（404）では、第 2 段なしで登録する。
+    #[test]
+    fn registration_params_of_an_old_server_are_none() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let url = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await.unwrap() });
+            format!("http://{addr}")
+        });
+        assert_eq!(Client::new(&url).registration_params().unwrap(), None);
+    }
 
     #[test]
     fn server_url_requires_tls_except_loopback() {

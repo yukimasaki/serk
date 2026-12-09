@@ -697,3 +697,88 @@ impl crate::prompt::Prompter for Rc<RegisterPrompter> {
         Ok(())
     }
 }
+
+/// Codex レビュー 1 回目 P1：ほかの端末が切り替えたあとの同期で、新しい世代のパラメータを取り込め
+/// なければ、新しいラップのキャッシュを保存しない（前のキャッシュを開けるまま残す）。
+#[test]
+fn cache_is_not_replaced_when_the_new_generation_cannot_be_taken() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.raise_target(TARGET);
+    let before = f.home.load_cache().unwrap();
+    let b = device(&f, "b", &[PASSWORD, &f.sk_text()]);
+    session::login(&b, args(&f.server.url)).unwrap();
+    // サーバが範囲の外のパラメータを返す（取り込めない）。
+    f.server
+        .exec("UPDATE users SET master_kdf_memory_kib = 4", &[]);
+    let err = session::sync_now(&f.home, &f.account).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("キャッシュを更新しませんでした"),
+        "{err:#}"
+    );
+    let after = f.home.load_cache().unwrap();
+    assert_eq!(
+        after.vaults[&vid].wrapped_key,
+        before.vaults[&vid].wrapped_key
+    );
+    assert_eq!(f.home.account().unwrap().newest_known().generation, 0);
+    crate::keys::open_vault_key_any(None, &f.masters(), &after.vaults[&vid]).unwrap();
+}
+
+/// Codex レビュー 1 回目 P1：切り替えの中の同期で、ほかの端末の切り替えに追従したら、ディスクの
+/// 新しいキャッシュと、それを開ける鍵を組にして返す。
+#[test]
+fn upgrade_returns_the_cache_that_matches_the_keys() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.raise_target(TARGET);
+    let stale_cache = f.home.load_cache().unwrap();
+    let state = session::fetch_master_kdf(&f.home, &f.account)
+        .unwrap()
+        .unwrap();
+    // 状態を取ったあとに、端末 B が切り替えた。
+    let b = device(&f, "b", &[PASSWORD, &f.sk_text()]);
+    session::login(&b, args(&f.server.url)).unwrap();
+
+    let first = first_stage(&f);
+    let masters = f.masters();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let (masters, cache) =
+        session::upgrade_after_password(&ctx, &first, None, Some(state), stale_cache, masters);
+    crate::keys::open_vault_key_any(None, &masters, &cache.vaults[&vid]).unwrap();
+    assert_eq!(
+        f.server.scalar("SELECT master_key_generation FROM users"),
+        1
+    );
+}
+
+/// Codex レビュー 1 回目 P2：ダイジェストの無い古いエージェントの記録でも、ほかの端末の切り替えで
+/// 版だけが進んだ Vault の預け直しを求めない。
+#[test]
+fn legacy_agent_records_do_not_ask_to_redeposit_after_a_switch() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let _fake = f.use_fake_agent();
+    let mut account = f.home.account().unwrap();
+    for s in account.agent.as_mut().unwrap().stored.values_mut() {
+        s.metadata = None;
+    }
+    f.home.save_account(&account).unwrap();
+    f.raise_target(TARGET);
+    let b = device(&f, "b", &[PASSWORD, &f.sk_text()]);
+    session::login(&b, args(&f.server.url)).unwrap();
+
+    let (cache, _) = session::sync_now(&f.home, &f.account).unwrap();
+    let cfg = f.home.account().unwrap().agent.unwrap();
+    assert!(cfg.stored[&vid].metadata.is_some());
+    assert!(cfg.stale_vaults(&cache).is_empty());
+}

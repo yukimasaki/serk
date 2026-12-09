@@ -110,41 +110,88 @@ pub fn sync_now(home: &Home, account: &Account) -> anyhow::Result<(Cache, SyncOu
     let _guard = home.lock_cache()?;
     let mut cache = home.load_cache()?;
     let mut known = home.load_known()?;
+    note_legacy_agent_digests(home, &cache);
     let outcome = with_api(home, account, |api| sync(api, &mut cache, &mut known))?;
+    // 新しい世代のラップを含むキャッシュは、その世代のパラメータを `account.json` に残してから
+    // 保存する（取れなければ前のキャッシュのまま残し、開けなくならないようにする）。
+    if let Some(generation) = outcome.master_key_generation {
+        take_new_generation(home, account, generation)?;
+    }
     home.save_known(&known)?;
     home.save_cache(&cache)?;
     if let Some(generation) = outcome.master_key_generation {
-        follow_generation(home, account, generation);
+        prune_generations(home, account, generation);
     }
     Ok((cache, outcome))
 }
 
-/// 差分同期の最後のページの世代を見て、第 2 段の世代を追う（ADR 0012 の 6・6-1）。
-///
-/// - 手元の最も新しい世代より新しければ（ほかの端末が切り替えた）、サーバのパラメータを取って
-///   `kdf_known` に足す（旧い世代は残す）
-/// - キャッシュを保存したあとで、最後のページの世代が最も新しい世代と同じなら、旧い世代を消す
-///
-/// 同期そのものは済んでいるので、失敗は警告にとどめる（旧い世代は残り、キャッシュは開ける）。
-fn follow_generation(home: &Home, account: &Account, generation: i64) {
-    let newest = home
-        .load_account()
+/// 名前の暗号文のダイジェストを持たない古いエージェントの記録に、同期の前のキャッシュから
+/// ダイジェストを補う（世代・鍵の世代・版が預けたときと同じ Vault だけ）。補わないと、ほかの端末が
+/// 第 2 段を切り替えて版だけが進んだときに、預け直しを求めてしまう（ADR 0012 の 6 節）。
+fn note_legacy_agent_digests(home: &Home, cache: &Cache) {
+    let Ok(Some(mut account)) = home.load_account() else {
+        return;
+    };
+    let Some(cfg) = account.agent.as_mut() else {
+        return;
+    };
+    let mut changed = false;
+    for (id, stored) in cfg.stored.iter_mut() {
+        let Some(v) = cache.vaults.get(id) else {
+            continue;
+        };
+        let mut legacy = StoredVault::of(v);
+        legacy.metadata = None;
+        if *stored == legacy {
+            *stored = StoredVault::of(v);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Err(e) = home.save_account(&account) {
+            eprintln!(
+                "警告: エージェントの記録を更新できませんでした（{}）",
+                e.root_cause()
+            );
+        }
+    }
+}
+
+fn newest_generation(home: &Home, account: &Account) -> i64 {
+    home.load_account()
         .ok()
         .flatten()
         .map_or_else(|| account.newest_known(), |a| a.newest_known())
-        .generation;
-    if generation > newest {
-        let fetched = with_api(home, account, |api| api.master_kdf())
-            .and_then(|state| masterkdf::reconcile(home, &state));
-        if let Err(e) = fetched {
-            eprintln!(
-                "警告: ほかの端末で切り替わった鍵導出のパラメータを取り込めませんでした（{e:#}）"
-            );
-            return;
-        }
-    } else if generation < newest {
+        .generation
+}
+
+/// 差分同期の最後のページの世代が手元の最も新しい世代より新しければ（ほかの端末が切り替えた）、
+/// サーバのパラメータを取って `kdf_known` に足す（旧い世代は残す。ADR 0012 の 6・6-1）。
+/// 取れなければエラーにし、呼び出し側はキャッシュを保存しない（前のキャッシュは開けるまま残る）。
+fn take_new_generation(home: &Home, account: &Account, generation: i64) -> anyhow::Result<()> {
+    if generation <= newest_generation(home, account) {
+        return Ok(());
+    }
+    with_api(home, account, |api| api.master_kdf())
+        .and_then(|state| masterkdf::reconcile(home, &state))
+        .context(
+            "ほかの端末で切り替わった鍵導出のパラメータを取り込めなかったので、キャッシュを更新しませんでした",
+        )?;
+    anyhow::ensure!(
+        newest_generation(home, account) >= generation,
+        "サーバの鍵導出の世代が同期のあいだに食い違ったので、キャッシュを更新しませんでした。もう一度実行してください"
+    );
+    Ok(())
+}
+
+/// キャッシュを保存したあとで、最後のページの世代が最も新しい世代と同じなら、旧い世代を消す
+/// （ADR 0012 の 6-1）。同期そのものは済んでいるので、失敗は警告にとどめる（旧い世代は残る）。
+fn prune_generations(home: &Home, account: &Account, generation: i64) {
+    let newest = newest_generation(home, account);
+    if generation < newest {
         eprintln!(
-            "警告: サーバの鍵導出の世代（{generation}）が、手元で確かめた世代（{newest}）より古くなっています             （巻き戻しの疑いがあります）"
+            "警告: サーバの鍵導出の世代（{generation}）が、手元で確かめた世代（{newest}）より古くなっています\
+             （巻き戻しの疑いがあります）"
         );
         return;
     }
@@ -581,7 +628,7 @@ pub(crate) fn fetch_master_kdf(
 /// （ADR 0012 の 4 節）。使う Master Key の組と、キャッシュ（切り替えたら新しいもの）を返す。
 ///
 /// 切り替えに失敗しても、今の値のまま開けるので、警告にとどめる（合格ライン 2）。
-fn upgrade_after_password(
+pub(crate) fn upgrade_after_password(
     ctx: &Ctx,
     first: &FirstStage,
     link: Option<&mut Link>,
@@ -594,15 +641,16 @@ fn upgrade_after_password(
     };
     let kdf_of = |a: &Account| (a.known_generations(), a.kdf_candidate.clone());
     let before = ctx.home.account().ok().map(|a| kdf_of(&a));
-    let cache = match upgrade_master_kdf(ctx, first, state, link, SWITCH_BODY_LIMIT) {
-        Ok(Some(new)) => new,
-        Ok(None) => cache,
-        Err(e) => {
-            eprintln!(
-                "警告: 鍵導出のコストを上げられませんでした（{e:#}）。今のパラメータのまま使います。次にマスターパスワードを入力したときにやり直します"
-            );
-            cache
-        }
+    if let Err(e) = upgrade_master_kdf(ctx, first, state, link, SWITCH_BODY_LIMIT) {
+        eprintln!(
+            "警告: 鍵導出のコストを上げられませんでした（{e:#}）。今のパラメータのまま使います。次にマスターパスワードを入力したときにやり直します"
+        );
+    }
+    // 切り替えの中の同期（追従した・やり直した）で、ディスクのキャッシュが新しくなっていることがある。
+    // ディスクの `kdf_known` は、ディスクのキャッシュを開ける世代を必ず含むので、両方をディスクから取る。
+    let cache = match ctx.home.load_cache() {
+        Ok(disk) if disk.synced_at >= cache.synced_at => disk,
+        _ => cache,
     };
     // ほかの端末の切り替えに追従した・自分で切り替えた世代を含めて導出し直す（変わっていなければ
     // 導出し直さない。第 2 段の Argon2id は重い）。
@@ -911,7 +959,10 @@ fn settle_rotations(
                     "鍵導出を切り替える前に、続けられない Vault {} の鍵のローテーションを取りやめます",
                     v.id
                 );
-                with_api(&ctx.home, account, |api| api.abort_rotation(&v.id))?;
+                // 確かめたローテーションだけを取りやめる（そのあとに別の端末が始め直したものは消さない）。
+                with_api(&ctx.home, account, |api| {
+                    api.abort_rotation(&v.id, Some(&p.rotation_id))
+                })?;
             }
         }
     }
@@ -989,6 +1040,16 @@ fn deposit_keys(
     cache: &Cache,
 ) -> anyhow::Result<()> {
     let tag = account.tag.clone();
+    // 先に全 Vault の鍵を取り出す（取り出せなければ、端末鍵を置き換える前に止める。置き換えてから
+    // 止まると、前の端末鍵で封印した Secret Key を戻せなくなる）。
+    let mut opened = Vec::with_capacity(cache.vaults.len());
+    for v in cache.vaults.values() {
+        // 確認済みの鍵の世代と照らしてから取り出し、取り出せた世代を残す（アイテムが空の
+        // Vault でも、このあとの同期で古い世代の鍵を断れるように）。古い鍵は預けない。
+        let vk = keys::open_vault_key_any(Some(home), masters, v)?;
+        let name = keys::decrypt_vault_name(&vk, v)?;
+        opened.push((v, vk, name));
+    }
     let sealed_sk = match sk {
         Some(sk) => {
             let device = SymmetricKey::generate().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1011,11 +1072,8 @@ fn deposit_keys(
 
     let mut names = BTreeMap::new();
     let mut stored = BTreeMap::new();
-    for v in cache.vaults.values() {
-        // 確認済みの鍵の世代と照らしてから取り出し、取り出せた世代を残す（アイテムが空の
-        // Vault でも、このあとの同期で古い世代の鍵を断れるように）。古い鍵は預けない。
-        let vk = keys::open_vault_key_any(Some(home), masters, v)?;
-        names.insert(v.id.clone(), keys::decrypt_vault_name(&vk, v)?);
+    for (v, vk, name) in opened {
+        names.insert(v.id.clone(), name);
         link.store_key(&keys::vault_key_id(&tag, v), &v.id, &vk, true)?;
         stored.insert(v.id.clone(), StoredVault::of(v));
     }

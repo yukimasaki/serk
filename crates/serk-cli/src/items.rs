@@ -375,7 +375,7 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
     // 暗号文と保留中の鍵を捨てる書き込みなので、同じく承認させる。
     store.keys().authorize_new_vault(&v.id)?;
     if abort {
-        session::with_api(&ctx.home, &account, |api| api.abort_rotation(&v.id))?;
+        session::with_api(&ctx.home, &account, |api| api.abort_rotation(&v.id, None))?;
         println!("Vault {label} の鍵のローテーションを取りやめました");
         return Ok(());
     }
