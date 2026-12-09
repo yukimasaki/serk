@@ -18,6 +18,7 @@ function view(patch: Partial<View>): View {
     notices: [],
     syncing: false,
     matches: [],
+    agent: null,
     ...patch,
   };
 }

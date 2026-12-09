@@ -12,6 +12,18 @@ serk のログイン情報をブラウザで使うための拡張です。設計
 
 鍵は service worker の WASM の中（`serk-wasm` の鍵束）にだけ持ち、ポップアップには渡しません。
 
+## Windows の常駐エージェントにつなぐ形（ADR 0014 の 6）
+
+Windows に serk の常駐エージェント（サービスモード）を入れ、ポリシーで拡張に出す Vault（`expose_to_extension`）を決めてあれば、
+ログインのときにネイティブメッセージングのホスト（`serk.agent`、`serk-native-host.exe`）につなぎ、選ぶ画面を出さずに
+ポリシーの Vault を範囲にする。ロックの解除は［Windows Hello でロックを解除］で、鍵は常駐エージェントから受け取り、
+保存場所に置かない。常駐エージェントがロックしたとき・ポリシーが変わったとき・つなぎが切れたときは、拡張もロックする。
+
+- つなぎの処理は `src/core/agentLink.ts`、ログインと解錠は `src/core/controller.ts`
+- テストでは `src/test/fakeAgent.ts` がホストと常駐エージェントのふりをする（同じ包み方を Node の暗号でする。golden vector で確かめる）
+- 拡張の ID は `wxt.config.ts` の `key` で `hnfmbjiopnedcjldcldgicgjefldoilo` に固定してある。ホストのマニフェストの
+  `allowed_origins` はこの ID だけ
+
 ## ビルドとテスト
 
 Rust（`wasm32-unknown-unknown` のターゲット）、`wasm-bindgen-cli`（`Cargo.lock` と同じ版）、Bun が要ります。

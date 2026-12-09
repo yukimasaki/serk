@@ -2,9 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeServer } from "@web/test/fakeServer";
 import { FakeArea, fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { loginPayload, seedAccount, type Seeded } from "../test/seed";
+import { FakeAgent, type FakeAgentState } from "../test/fakeAgent";
 import { jsonBytes } from "@web/lib/encoding";
 import {
+  AGENT_DISCONNECTED,
+  AGENT_HELLO_ONLY,
+  AGENT_KEY_STALE,
+  AGENT_POLICY_CHANGED,
   Controller,
+  LOCKED_AGENT,
   KEY_ROTATED,
   LOCKED_DEVICE,
   LOCKED_IDLE,
@@ -763,5 +769,196 @@ describe("候補と入力（ADR 0014 の 4）", () => {
     expect(await call(c, { type: "setItemOptions", vaultId: loginVault().id, itemId: "nope", fillOnly: true, hostOnly: true })).toMatchObject({ ok: false });
     await call(c, { type: "logout" });
     expect(platform.local.read("itemOptions")).toBeUndefined();
+  });
+});
+
+describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  function agentFor(vaultIds: string[]): FakeAgent {
+    const agent = new FakeAgent(
+      { locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: vaultIds },
+      seeded.vaultKeys,
+    );
+    platform.connectNative = agent.connect;
+    return agent;
+  }
+
+  async function agentLogin(c: Controller): Promise<Response> {
+    const res = await call(c, loginRequest({ reselect: false }));
+    expect(res.ok).toBe(true);
+    return res;
+  }
+
+  it("選ぶ画面を出さずに、ポリシーの Vault で拡張用のセッションを発行し、受け取った鍵だけで解錠する", async () => {
+    const agent = agentFor([loginVault().id]);
+    const c = new Controller(platform);
+    const login = await agentLogin(c);
+    expect(login.view.status).toBe("locked");
+    expect(login.view.agent).toBe("connected");
+    expect(login.view.candidates).toEqual([]);
+    const { account } = stored();
+    expect(account.agent).toBe(true);
+    expect(account.secretKey).toBeNull(); // つなぐ形では Secret Key を置かない
+    expect(account.vaultIds).toEqual([loginVault().id]);
+    const ext = [...server.sessions.values()].filter((s) => s.email === EMAIL && s.scope !== null);
+    expect(ext.map((s) => s.scope)).toEqual([[loginVault().id]]);
+    // ログインでは Vault の鍵を開かない
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+
+    const res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(true);
+    expect(res.view.status).toBe("unlocked");
+    expect(res.view.vaults).toEqual([{ id: loginVault().id, name: "ログイン情報", itemCount: 1, state: "ok" }]);
+    expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
+    expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+    // 受け取った鍵は保存場所に置かない
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+    const sent = agent.received.find((m) => m.type === "unlock")!;
+    expect(Buffer.from(sent.recipient as string, "base64")).toHaveLength(32);
+    expect(sent.request_nonce).toMatch(/^[0-9a-f]{32}$/);
+    expect(sent.vaults).toEqual([{ vault_id: loginVault().id, generation: 1, key_epoch: 1 }]);
+    // 拡張からはパスワードや鍵を送らない
+    expect(JSON.stringify(agent.received)).not.toContain(PASSWORD);
+  });
+
+  it("常駐エージェントのロック・ロックや解錠の世代・ポリシーの版が変わったら、確かめずにロックする", async () => {
+    const changes: Partial<FakeAgentState>[] = [
+      { locked: true, unlockGeneration: null },
+      { unlockGeneration: 7 },
+      { lockEpoch: 9 },
+      { policyVersion: 2 },
+    ];
+    for (const change of changes) {
+      const agent = agentFor([loginVault().id]);
+      const c = new Controller(platform);
+      await agentLogin(c);
+      expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      agent.set(change);
+      await flush();
+      const v = (await call(c, { type: "getState" })).view;
+      expect(v.status, JSON.stringify(change)).toBe("locked");
+      expect(v.notices).toEqual([LOCKED_AGENT]);
+      expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    }
+  });
+
+  it("つなぎが切れたらロックし、つなぎ直しただけでは解錠しない", async () => {
+    const agent = agentFor([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    await call(c, { type: "unlockAgent" });
+    agent.drop();
+    await flush();
+    let v = (await call(c, { type: "getState" })).view;
+    expect(v.status).toBe("locked");
+    expect(v.notices).toEqual([AGENT_DISCONNECTED]);
+    expect(v.agent).toBe("disconnected");
+    // 新しい service worker（つなぎ直し）でも解錠しない。前の形の鍵が session にあっても使わずに消す
+    await platform.session.set({ [SESSION_UNLOCK]: { mode: "standalone", vaultKeys: { [loginVault().id]: { key: Array.from(seeded.vaultKeys[loginVault().id]!), keyEpoch: 1 } } } });
+    await platform.session.set({ [SESSION_LAST_ACTIVE]: platform.clock.now });
+    const c2 = new Controller(platform);
+    v = (await call(c2, { type: "getState" })).view;
+    expect(v.status).toBe("locked");
+    expect(c2.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+    await flush();
+    expect((await call(c2, { type: "getState" })).view.agent).toBe("connected");
+  });
+
+  it("ポリシーで拡張に出す Vault が変わったら、拡張用のセッションを失効させてログインし直してもらう", async () => {
+    const agent = agentFor([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    agent.set({ extensionVaults: [loginVault().id, secretVault().id], policyVersion: 2 });
+    await flush();
+    const res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toBe(AGENT_POLICY_CHANGED);
+    expect(res.view.status).toBe("needsLogin");
+    await flush();
+    const ext = [...server.sessions.values()].filter((s) => s.email === EMAIL && s.scope !== null);
+    expect(ext.every((s) => s.revoked)).toBe(true);
+    // ログインし直すと、新しい範囲で発行し直す
+    await agentLogin(c);
+    expect(stored().account.vaultIds.sort()).toEqual([loginVault().id, secretVault().id].sort());
+  });
+
+  it("常駐エージェントの鍵が古い・その Vault の鍵ではない・承認されなかったときは解錠しない", async () => {
+    const agent = agentFor([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    agent.keys = new Map();
+    let res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toBe(AGENT_KEY_STALE);
+    agent.keys = new Map(Object.entries(seeded.vaultKeys).map(([id, k]) => [id, new Map([[1, k]])]));
+    agent.wrongKey = new Uint8Array(32).fill(7);
+    res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(false);
+    expect(res.view.status).toBe("locked");
+    agent.wrongKey = null;
+    agent.deny = { code: "denied", reason: "hello_canceled" };
+    res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toBe("承認されませんでした。");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+  });
+
+  it("つなぐ形では、マスターパスワードでのロックの解除を受け付けない", async () => {
+    agentFor([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    const res = await call(c, { type: "unlock", password: PASSWORD, secretKey: seeded.secretKey });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toBe(AGENT_HELLO_ONLY);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+    // つなぐ形のアカウントに Secret Key が置いてあれば、アカウントとして読まない
+    expect(parseAccount({ ...stored().account, secretKey: Array.from(new Uint8Array(16)) })).toBeNull();
+  });
+
+  it("確かめた鍵の世代より古い Vault は、常駐エージェントに鍵を求めない", async () => {
+    // 拡張だけの形で、ローテーションしたあとの鍵の世代を確かめておく
+    const c = new Controller(platform);
+    await signIn(c);
+    const before = structuredClone(server.vaults.get(loginVault().id)!);
+    await seeded.other.rotate(loginVault().id);
+    await call(c, { type: "sync" });
+    await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    const seq = ++server.seq;
+    server.vaults.set(loginVault().id, { ...before, version: seq, sync_cursor: seq });
+    // つなぐ形に切り替えると、サーバが古い鍵の世代を返す
+    const agent = agentFor([loginVault().id]);
+    await agentLogin(c);
+    const res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(false);
+    expect(res.view.status).toBe("locked");
+    expect(agent.received.filter((m) => m.type === "unlock")).toEqual([]);
+  });
+
+  it("利用者のロックと端末のロックは、常駐エージェントにも送る", async () => {
+    const agent = agentFor([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    await call(c, { type: "unlockAgent" });
+    await call(c, { type: "lock" });
+    expect(agent.received.filter((m) => m.type === "lock")).toHaveLength(1);
+    agent.set({ locked: false, unlockGeneration: 3 });
+    await call(c, { type: "unlockAgent" });
+    await c.onDeviceLocked();
+    expect(agent.received.filter((m) => m.type === "lock")).toHaveLength(2);
+  });
+
+  it("常駐エージェントが無いか、拡張に出す Vault を決めていなければ、拡張だけで解錠する形にする", async () => {
+    const agent = agentFor([]);
+    const c = new Controller(platform);
+    const res = await call(c, loginRequest());
+    expect(res.view.status).toBe("selecting");
+    expect(res.view.agent).toBeNull();
+    expect(agent.connected).toBe(false);
+    agent.unavailable = true;
+    const c2 = new Controller(fakePlatform());
+    c2["platform"].connectNative = agent.connect;
+    expect((await call(c2, loginRequest())).view.status).toBe("selecting");
   });
 });

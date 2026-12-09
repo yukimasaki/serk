@@ -20,7 +20,8 @@ export default defineConfig({
     minimum_chrome_version: "127",
     // webNavigation：候補を出すフレームと、トップから入力欄までのフレームの URL・ドキュメントの ID を、
     // content script の申告ではなくブラウザから取る（ADR 0014 の 4）。
-    permissions: ["storage", "alarms", "idle", "webNavigation"],
+    // nativeMessaging：Windows の常駐エージェントのホスト（serk.agent）につなぎ、Windows Hello で解錠する（ADR 0014 の 6）。
+    permissions: ["storage", "alarms", "idle", "webNavigation", "nativeMessaging"],
     // ポップアップ（候補）をキーボードで開く。ページの DOM の外で選ばせる（ADR 0014 の 4）。
     commands: {
       _execute_action: { suggested_key: { default: "Alt+Shift+L" } },

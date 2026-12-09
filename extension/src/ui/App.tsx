@@ -128,11 +128,17 @@ export function App({ bridge }: { bridge: Bridge }) {
   } else if (view.status === "locked") {
     body = (
       <>
-        <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
+        {view.agent !== null ? (
+          <AgentUnlock view={view} busy={busy} onUnlock={() => void send({ type: "unlockAgent" })} />
+        ) : (
+          <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
+        )}
         <div className="mt-3 flex gap-2">
-          <button type="button" className={subtle} disabled={busy} onClick={() => setReselect(true)}>
-            Vault を選び直す
-          </button>
+          {view.agent === null && (
+            <button type="button" className={subtle} disabled={busy} onClick={() => setReselect(true)}>
+              Vault を選び直す
+            </button>
+          )}
           <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "logout" })}>
             ログアウト
           </button>
@@ -304,6 +310,20 @@ function SelectForm(props: { view: View; busy: boolean; onSubmit: (ids: string[]
   );
 }
 
+/** 常駐エージェント（Windows Hello）でのロックの解除（ADR 0014 の 6）。 */
+function AgentUnlock(props: { view: View; busy: boolean; onUnlock: () => void }) {
+  const connected = props.view.agent === "connected";
+  return (
+    <div aria-label="ロックを解除">
+      <p className="mb-2 text-sm">{props.view.email}</p>
+      <p className="mb-2 text-sm">{connected ? "Windows の常駐エージェント：接続中" : "Windows の常駐エージェント：未接続"}</p>
+      <button className={button} type="button" disabled={props.busy} onClick={props.onUnlock}>
+        Windows Hello でロックを解除
+      </button>
+    </div>
+  );
+}
+
 function UnlockForm(props: { view: View; busy: boolean; onSubmit: (password: string, secretKey: string | null) => void }) {
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
@@ -391,7 +411,11 @@ function Unlocked(props: {
       </ul>
       {needsUnlock && (
         <div className="mb-3">
-          <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
+          {view.agent !== null ? (
+            <AgentUnlock view={view} busy={busy} onUnlock={() => void send({ type: "unlockAgent" })} />
+          ) : (
+            <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
+          )}
         </div>
       )}
       <ul className="mb-3 max-h-60 overflow-auto border-t border-gray-200" aria-label="アイテム">
@@ -432,9 +456,11 @@ function Unlocked(props: {
         <button type="button" className={subtle} disabled={busy || view.syncing} onClick={() => void send({ type: "sync" })}>
           同期
         </button>
-        <button type="button" className={subtle} disabled={busy} onClick={props.onReselect}>
-          Vault を選び直す
-        </button>
+        {view.agent === null && (
+          <button type="button" className={subtle} disabled={busy} onClick={props.onReselect}>
+            Vault を選び直す
+          </button>
+        )}
         <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "logout" })}>
           ログアウト
         </button>
