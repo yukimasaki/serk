@@ -309,6 +309,24 @@ impl ConfirmText {
             timed_label: None,
         }
     }
+    /// ブラウザ拡張に鍵を渡すときの文面（ADR 0014 の 6）。`names` は渡す Vault（ポリシーの
+    /// `display_name` と ID）。`unlock_agent` なら、常駐エージェントも解錠することを書く。
+    pub fn extension_unlock(names: &[String], unlock_agent: bool) -> Self {
+        let mut body = format!(
+            "ブラウザ拡張に、次の Vault の鍵を渡します（{} 件）\n{}",
+            names.len(),
+            names.join("、")
+        );
+        if unlock_agent {
+            body.push_str("\n常駐エージェントも解錠します");
+        }
+        Self {
+            heading: "ブラウザ拡張を解錠しますか".to_string(),
+            body,
+            approve_label: "解錠".to_string(),
+            timed_label: None,
+        }
+    }
 }
 
 /// 承認ダイアログを出す必要があるときの中身。
@@ -716,6 +734,52 @@ impl AgentCore {
         Ok(k)
     }
 
+    /// ブラウザ拡張に渡す Vault の鍵を、受取先の公開鍵で包む（ADR 0014 の 6。承認は済んでいること）。
+    ///
+    /// 鍵は、CLI が預けた鍵のうち、Vault の ID と、`key_id` に入った作成世代・鍵の世代
+    /// （[`extension_key_suffix`]）が求めたものと一致するものを使う。見つからなければ、その Vault は
+    /// `None`（鍵の世代が古い・まだ預けていない。CLI で預け直しが要る）。端末鍵は渡さない。
+    /// 解錠の世代が `generation` と違えば `SessionChanged`。
+    pub fn wrap_for_extension(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        recipient: &[u8; 32],
+        request_nonce: &str,
+        vaults: &[crate::protocol::ExtensionVaultRef],
+    ) -> Result<Vec<Option<String>>, EngineError> {
+        let session = self.session_for(now, generation)?;
+        vaults
+            .iter()
+            .map(|v| {
+                if is_device_vault(&v.vault_id) {
+                    return Ok(None);
+                }
+                let suffix = extension_key_suffix(&v.vault_id, v.generation, v.key_epoch);
+                let Some(k) = session
+                    .keys
+                    .iter()
+                    .find(|(id, k)| k.vault_id == v.vault_id && id.ends_with(&suffix))
+                    .map(|(_, k)| k)
+                else {
+                    return Ok(None);
+                };
+                serk_core::transfer::wrap_for_recipient(
+                    recipient,
+                    &k.key,
+                    &serk_core::transfer::TransferBinding {
+                        vault_id: &v.vault_id,
+                        generation: v.generation,
+                        key_epoch: v.key_epoch,
+                        request_nonce,
+                    },
+                )
+                .map(Some)
+                .map_err(|_| EngineError::Crypto)
+            })
+            .collect()
+    }
+
     /// 解錠中に鍵を消す前に、対象の数と、承認ダイアログが要るか（都度承認の Vault・端末鍵の鍵を
     /// 含むか）を決める。ロック中なら `Locked`。
     ///
@@ -966,6 +1030,7 @@ impl AgentCore {
             format!("ポリシーの版: {current_version} → {new_version}"),
         );
         lines.extend(timed_grant_lines(new)?);
+        lines.push(extension_line(new)?);
         Ok(lines.join("\n"))
     }
 
@@ -1201,6 +1266,23 @@ impl AgentCore {
     }
 }
 
+/// CLI が預ける Vault の鍵の `key_id` の末尾（`:v:<32 桁>`。`serk-cli` の `keys::vault_key_id`）。
+///
+/// `key_id` は `<アカウントの識別子>:v:<SHA-256 の先頭 16 バイト>` で、ハッシュに Vault の ID・作成世代・
+/// 鍵の世代が入る。拡張はアカウントの識別子を知らないので、末尾で探す。
+pub fn extension_key_suffix(vault_id: &str, generation: u64, key_epoch: u64) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::new()
+        .chain_update(b"serk/v2/agent-vault-key-id")
+        .chain_update((vault_id.len() as u64).to_be_bytes())
+        .chain_update(vault_id.as_bytes())
+        .chain_update(generation.to_be_bytes())
+        .chain_update(key_epoch.to_be_bytes())
+        .finalize();
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!(":v:{hex}")
+}
+
 /// サービスモードで、時間付きの許可を許した高機密の Vault（`require_prompt_every_time` と
 /// `allow_timed_grant` の両方が真）の行（ADR 0011 の 4）。
 ///
@@ -1247,6 +1329,36 @@ fn timed_grant_lines(c: &PolicyConfig) -> Result<Vec<String>, String> {
         lines.push("時間付き許可の上限が「なし」なので、時間付きの許可は提示しません".to_string());
     }
     Ok(lines)
+}
+
+/// サービスモードで、ブラウザ拡張に鍵を渡してよい Vault（`expose_to_extension`）の行（ADR 0014 の 6）。
+///
+/// 拡張に鍵が渡る範囲を決める設定なので、[`timed_grant_lines`] と同じく省略せずに全件出す。
+/// [`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
+fn extension_line(c: &PolicyConfig) -> Result<String, String> {
+    let listed: Vec<String> = c
+        .extension_vaults()
+        .into_iter()
+        .map(|id| match &c.vault(id).display_name {
+            Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
+            None => id.to_string(),
+        })
+        .collect();
+    if listed.len() > MAX_POLICY_SUMMARY_VAULTS {
+        return Err(format!(
+            "ブラウザ拡張に出す Vault が {} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）",
+            listed.len()
+        ));
+    }
+    Ok(format!(
+        "ブラウザ拡張に出す Vault（全 {} 件）: {}",
+        listed.len(),
+        if listed.is_empty() {
+            "なし".to_string()
+        } else {
+            listed.join("、")
+        }
+    ))
 }
 
 /// ダイアログに 1 行で出す文字列から、改行に当たる文字・制御文字・双方向の書式文字・幅の無い文字を
@@ -1507,6 +1619,7 @@ mod tests {
                 require_prompt_every_time: true,
                 display_name: Some("本番".into()),
                 allow_timed_grant: false,
+                expose_to_extension: false,
             },
         );
         c
@@ -2172,6 +2285,19 @@ mod tests {
     }
 
     #[test]
+    fn extension_key_suffix_matches_the_cli_key_id() {
+        // serk-cli の keys::vault_key_id("t", vault-a・作成世代 1・鍵の世代 2) と同じ値
+        assert_eq!(
+            extension_key_suffix("vault-a", 1, 2),
+            ":v:30c1c98baa933200a56a97112e6e23a5"
+        );
+        assert_ne!(
+            extension_key_suffix("vault-a", 1, 2),
+            extension_key_suffix("vault-a", 2, 1)
+        );
+    }
+
+    #[test]
     fn policy_summary_lists_every_skipped_vault_or_refuses() {
         let mut cfg = config();
         for i in 0..MAX_POLICY_SUMMARY_VAULTS {
@@ -2185,6 +2311,7 @@ mod tests {
                     require_prompt_every_time: true,
                     display_name: None,
                     allow_timed_grant: false,
+                    expose_to_extension: false,
                 },
             );
         }
@@ -2372,6 +2499,7 @@ mod tests {
                 require_prompt_every_time: true,
                 display_name: None,
                 allow_timed_grant: false,
+                expose_to_extension: false,
             },
         );
         cfg.default_vault.require_prompt_every_time = true;
