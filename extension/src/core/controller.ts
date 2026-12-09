@@ -75,6 +75,7 @@ export const KEY_ROTATED = "別の端末で Vault の鍵が替わりました。
 export const ROLLBACK = "サーバが古いデータを返しました。そのデータは使いません。";
 export const VAULT_MISSING = "選んだ Vault が見つかりません。削除されたか作り直されています。Vault を選び直してください。";
 export const UNDECRYPTABLE = "復号できないアイテムがあります。";
+export const NO_VAULT = "開ける Vault がありません。Vault を選び直してください。";
 
 type Selecting = {
   api: ApiClient;
@@ -82,8 +83,12 @@ type Selecting = {
   account: StoredAccount;
   candidates: { id: string; name: string | null; server: ServerVault; opened: boolean }[];
   preselected: Set<string>;
+  /** ログインしたアカウントの確認済みの基準（確定するまで、今のアカウントの基準とは別に持つ）。 */
+  known: OpenedKnown;
   timer: ReturnType<typeof setTimeout>;
 };
+
+type OpenedKnown = { key: string; store: ChromeKnownStorage; known: KnownRevisions };
 
 type ItemEntry = { vaultId: string; id: string; payload: ItemPayload; trashed: boolean };
 
@@ -165,7 +170,11 @@ export class Controller {
 
   /** service worker が起きたときに一度だけ呼ぶ。保存場所を絞ってから、解錠の状態を戻す。 */
   start(): Promise<void> {
-    this.ready ??= this.restore();
+    this.ready ??= this.restore().catch((err: unknown) => {
+      // 一時的な失敗（WASM の読み込みなど）なら、次の要求で起動し直す。
+      this.ready = null;
+      throw err;
+    });
     return this.ready;
   }
 
@@ -291,7 +300,8 @@ export class Controller {
   /** 端末がロックされた（`chrome.idle` の `locked`）。 */
   async onDeviceLocked(): Promise<void> {
     await this.start();
-    if (this.keyring || this.selecting) await this.lock(LOCKED_DEVICE);
+    // 解錠やログインの途中（鍵導出・応答の待ち）でも、その結果を使わせない。
+    await this.lock(this.keyring || this.selecting ? LOCKED_DEVICE : null);
   }
 
   /** 鍵束がその Vault の Vault Key を持っているか（テストで、選ばなかった Vault の鍵を捨てたことを確かめる）。 */
@@ -393,7 +403,8 @@ export class Controller {
         sessionId: same ? prev.sessionId : null,
         vaultIds: same ? [...prev.vaultIds] : [],
       };
-      const known = await this.openKnown(account);
+      const knownState = await this.knownOf(account);
+      const known = knownState.known;
       const candidates: Selecting["candidates"] = [];
       for (const v of await listVaults(api)) {
         const opened = openVault(keyring, known, v);
@@ -407,6 +418,7 @@ export class Controller {
         account,
         candidates,
         preselected: new Set(account.vaultIds.filter((id) => opened.has(id))),
+        known: knownState,
         timer: setTimeout(() => void this.cancelSelecting(), SELECTING_TIMEOUT_MS),
       };
       keyring = null;
@@ -438,37 +450,42 @@ export class Controller {
     const byId = new Map(sel.candidates.map((c) => [c.id, c]));
     if (!ids.every((id) => byId.get(id)?.opened)) throw new UserError("開けない Vault は選べません。");
 
+    const epoch = this.epoch;
     const prev = this.account;
+    const prevApi = this.api;
     const same = !!prev && prev.serverUrl === sel.account.serverUrl && prev.email.toLowerCase() === sel.account.email.toLowerCase();
     // 同じアカウントの古い拡張用のセッションは、発行と同じトランザクションでサーバが失効させる。
     // 201 が返るまで、新しい範囲の鍵を使い始めない。
     const issued = await sel.api.issueExtensionSession(ids, this.platform.deviceName, same ? prev.sessionId : null);
     // 普通のセッションは、すぐにログアウトして捨てる。
-    await sel.api.logout().catch(() => undefined);
-    if (!same && this.api && prev?.refreshToken) {
-      // 別のアカウントに切り替えた。古いアカウントの拡張用のセッションは、そのアカウントで失効させる。
-      await this.api.logout().catch(() => undefined);
-    }
-
-    // 選ばなかった Vault の鍵と名前を捨て、Master Key も捨てる。
-    for (const c of sel.candidates) if (!ids.includes(c.id)) sel.keyring.forget_vault(c.id);
-    sel.keyring.drop_master();
-    clearTimeout(sel.timer);
-    this.selecting = null;
-
-    this.resetUnlocked();
-    this.epoch += 1;
+    void sel.api.logout().catch(() => undefined);
     const account: StoredAccount = {
       ...sel.account,
       refreshToken: issued.refresh_token,
       sessionId: issued.session_id,
       vaultIds: ids,
     };
-    this.account = account;
-    await this.saveAccount();
-    await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
-    this.api = this.makeApi(account);
-    this.api.restoreTokens({ accessToken: issued.access_token, refreshToken: issued.refresh_token });
+    const tokens = { accessToken: issued.access_token, refreshToken: issued.refresh_token };
+    const switched = !same && prev !== null;
+
+    if (this.selecting !== sel || epoch !== this.epoch) {
+      // 発行を待つあいだにロックされた（選ぶ画面の鍵はもう捨てた）。発行したセッションは有効で、
+      // 古いセッションは失効しているので、トークンだけを置き、鍵は戻さずにロックのままにする。
+      this.adoptAccount(account, sel.known, tokens);
+      await this.saveAccount();
+      if (switched) void revokeSession(prevApi, prev);
+      return;
+    }
+
+    // ここから await を挟まずに切り替える（途中でロックが割り込んで、鍵を戻してしまわないため）。
+    // 選ばなかった Vault の鍵と名前を捨て、Master Key も捨てる。
+    for (const c of sel.candidates) if (!ids.includes(c.id)) sel.keyring.forget_vault(c.id);
+    sel.keyring.drop_master();
+    clearTimeout(sel.timer);
+    this.selecting = null;
+    this.resetUnlocked();
+    this.epoch += 1;
+    const mine = this.epoch;
     this.keyring = sel.keyring;
     for (const id of ids) {
       const c = byId.get(id)!;
@@ -477,19 +494,39 @@ export class Controller {
       this.vaultStates.set(id, "ok");
     }
     this.notices = [];
-    await this.persistKeys(this.epoch);
+    this.adoptAccount(account, sel.known, tokens);
+    // 別のアカウントに切り替えた。古いアカウントの拡張用のセッションは、そのアカウントで失効させる。
+    if (switched) void revokeSession(prevApi, prev);
+
+    await this.saveAccount();
+    await this.persistKeys(mine);
+    this.check(mine);
     await this.touch();
-    await this.syncNow(this.epoch);
+    await this.syncNow(mine);
   }
 
-  private async cancelSelecting(): Promise<void> {
+  /** アカウント・その基準・拡張用のセッションのクライアントを入れ替える（await を挟まない）。 */
+  private adoptAccount(account: StoredAccount, known: OpenedKnown, tokens: SessionTokens): void {
+    this.account = account;
+    if (known.key !== this.knownKeyName) {
+      this.known = known.known;
+      this.knownStore = known.store;
+      this.knownKeyName = known.key;
+    }
+    this.api = this.makeApi(account);
+    // トークンを置く（`persistTokens` がアクセストークンを session に、アカウントを local に書く）。
+    this.api.restoreTokens(tokens);
+  }
+
+  /** 選ぶ画面を閉じ、開いた鍵を捨てる。返す Promise は、普通のセッションのログアウトを待つ。 */
+  private cancelSelecting(): Promise<void> {
     const sel = this.selecting;
-    if (!sel) return;
+    if (!sel) return Promise.resolve();
     this.selecting = null;
     clearTimeout(sel.timer);
     sel.keyring.clear();
     sel.keyring.free();
-    await sel.api.logout().catch(() => undefined);
+    return sel.api.logout().catch(() => undefined);
   }
 
   // ---- 解錠 ----
@@ -557,6 +594,8 @@ export class Controller {
       }
       // すべての Vault の鍵が開けなかった（どれも同じ Master Key で包んである）。
       if (epochs.size === 0 && failed > 0) throw new UserError(WRONG_PASSWORD);
+      // パスワードを確かめられる Vault が 1 つも無い（どれも削除されたか、巻き戻されている）。
+      if (epochs.size === 0) throw new UserError(NO_VAULT);
       temp.drop_master();
       this.check(epoch);
 
@@ -635,13 +674,19 @@ export class Controller {
       map.set(key, Math.max(map.get(key) ?? -1, d.change_seq));
     }
     let keysChanged = false;
+    // Vault の削除の記録のうち、鍵の世代を確かめたあとのものだけで鍵を捨てる（ADR 0014 の 2。
+    // 消して同じ ID で作り直した Vault の、古い削除の記録では捨てない）。
+    const droppedVaults = [...deletedVaultSeq].filter(([id, seq]) => {
+      const base = known.getVault(id);
+      return base === undefined || base.seq < seq;
+    });
     // 削除の記録は、鍵の世代を照らす前に当てる（作り直された Vault を、削除より前の世代と比べない）。
     known.batch(() => {
       for (const [key, seq] of deletedItemSeq) known.forget(key, seq);
       for (const [id, seq] of deletedVaultSeq) known.forgetVault(id, seq);
     });
     for (const key of deletedItemSeq.keys()) items.delete(key);
-    for (const id of deletedVaultSeq.keys()) {
+    for (const [id] of droppedVaults) {
       keysChanged = this.dropVault(id, "missing", items) || keysChanged;
     }
 
@@ -712,7 +757,8 @@ export class Controller {
   async lock(reason: string | null): Promise<void> {
     this.epoch += 1;
     this.resetUnlocked();
-    await this.cancelSelecting();
+    // 選ぶ画面の鍵はすぐ捨てる。普通のセッションのログアウトは、鍵を消すのを待たせない。
+    void this.cancelSelecting();
     this.notices = reason ? [reason] : [];
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
@@ -735,12 +781,15 @@ export class Controller {
   /** 拡張用のセッションをサーバで失効させ、この端末からアカウントを消す（確認済みの基準は残す）。 */
   private async logout(): Promise<void> {
     const api = this.api;
+    const account = this.account;
     await this.lock(null);
-    if (api?.signedIn) await api.logout().catch(() => undefined);
+    // 先に手元から外す（このあとのトークンの書き込み・期限切れの処理が、アカウントを書き戻さないように）。
     this.api = null;
     this.account = null;
+    await this.persisting.catch(() => undefined);
     await this.platform.local.remove([LOCAL_ACCOUNT]);
     await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
+    await revokeSession(api, account);
   }
 
   private async setAutoLock(minutes: number): Promise<void> {
@@ -850,19 +899,47 @@ export class Controller {
     if (epoch !== this.epoch) await this.platform.session.remove([SESSION_UNLOCK]);
   }
 
+  /** 今のアカウントの基準を開く（入れ替える）。 */
   private async openKnown(account: StoredAccount): Promise<KnownRevisions> {
-    const key = knownKey(account.serverUrl, account.email);
-    if (this.known && this.knownKeyName === key) return this.known;
-    await this.knownStore?.flush();
-    this.knownStore = await ChromeKnownStorage.open(this.platform.local, key);
-    this.known = new KnownRevisions(key, this.knownStore);
-    this.knownKeyName = key;
-    return this.known;
+    const opened = await this.knownOf(account);
+    if (opened.key !== this.knownKeyName) {
+      await this.knownStore?.flush();
+      this.known = opened.known;
+      this.knownStore = opened.store;
+      this.knownKeyName = opened.key;
+    }
+    return opened.known;
   }
 
+  /** アカウントの基準。今のアカウントなら今のものを、別のアカウントなら新しく読んで返す（入れ替えない）。 */
+  private async knownOf(account: StoredAccount): Promise<OpenedKnown> {
+    const key = knownKey(account.serverUrl, account.email);
+    if (this.known && this.knownStore && this.knownKeyName === key) {
+      return { key, store: this.knownStore, known: this.known };
+    }
+    const store = await ChromeKnownStorage.open(this.platform.local, key);
+    return { key, store, known: new KnownRevisions(key, store) };
+  }
 
   private addNotice(text: string): void {
     if (!this.notices.includes(text)) this.notices.push(text);
+  }
+}
+
+/**
+ * 拡張用のセッションをサーバで失効させる。ロック中（service worker が起き直してトークンを
+ * クライアントに戻していない）でも、置いてあるリフレッシュトークンで取り替えてから失効させる。
+ */
+async function revokeSession(api: ApiClient | null, account: StoredAccount | null): Promise<void> {
+  if (!api || !account?.refreshToken) return;
+  if (!api.signedIn) api.restoreTokens({ accessToken: "", refreshToken: account.refreshToken });
+  try {
+    // アクセストークンが無ければ 401 になり、クライアントがリフレッシュしてから送り直す。
+    await api.request("POST", "/auth/logout");
+  } catch {
+    // 失効させられなくても、手元からは消す（セッションは期限で切れる）。
+  } finally {
+    api.clearTokens();
   }
 }
 

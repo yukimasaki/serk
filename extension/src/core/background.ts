@@ -43,5 +43,10 @@ export function startBackground(): void {
     if (!alarm) void chrome.alarms.create(TICK_ALARM, { periodInMinutes: 1 });
   });
 
+  // ブラウザの起動で service worker を起こし、ページの content script より先に保存場所を絞る
+  // （起動の直後は、まだ絞っていない保存場所を content script が読めることがある。ADR 0014 の 5）。
+  chrome.runtime.onStartup.addListener(() => void controller.start().catch(() => undefined));
+  chrome.runtime.onInstalled.addListener(() => void controller.start().catch(() => undefined));
+
   void controller.start().catch(() => undefined);
 }

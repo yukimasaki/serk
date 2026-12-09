@@ -77,6 +77,10 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
     browser = await launch(extensionDir, profile);
     const { context, extensionId } = browser;
 
+    // service worker が保存場所を絞り終えるのを待つ（ポップアップを 1 回開く）。
+    const first = await openPopup(context, extensionId);
+    await expect(first.getByRole("button", { name: "ログイン" })).toBeVisible();
+    await first.close();
     // content script を先に走らせ、変更の知らせを待たせておく。
     const page = await context.newPage();
     await page.goto(probe.url);
@@ -102,6 +106,7 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
 
     await test.step("content script には、保存場所の値も変更の知らせも届かない（ADR 0014 の未決 1）", async () => {
       const after = await readProbe(page);
+      expect(before.listenerError).toBeNull();
       expect(before.localError ?? "").not.toBe("");
       expect(before.sessionError ?? "").not.toBe("");
       expect(after.changes).toEqual([]);
@@ -170,9 +175,22 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
       await again.close();
     });
 
+    await test.step("ロック・解錠・鍵の取り替え・設定の変更のあいだも、content script に変更の知らせは届かない", async () => {
+      const probed = await readProbe(page);
+      expect(probed.listenerError).toBeNull();
+      expect(probed.changes).toEqual([]);
+    });
+
     await test.step("ブラウザを閉じると鍵が消え、開き直すとロックの解除からになる", async () => {
       await browser!.context.close();
       browser = await launch(extensionDir, profile);
+      // 開き直した直後（ポップアップを開く前）のページからも、置いた値は読めない。
+      const early = await browser.context.newPage();
+      await early.goto(probe.url);
+      const probed = await readProbe(early);
+      expect(probed.local).toBeNull();
+      expect(probed.localError).toContain("Access to storage is not allowed from this context");
+      await early.close();
       const popup = await openPopup(browser.context, browser.extensionId);
       await expect(popup.getByRole("button", { name: "ロックを解除" })).toBeVisible();
       // Secret Key は置いてあるので、マスターパスワードだけを聞く。

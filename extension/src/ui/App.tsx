@@ -90,6 +90,9 @@ export function App({ bridge }: { bridge: Bridge }) {
       <>
         <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
         <div className="mt-3 flex gap-2">
+          <button type="button" className={subtle} disabled={busy} onClick={() => setReselect(true)}>
+            Vault を選び直す
+          </button>
           <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "logout" })}>
             ログアウト
           </button>
