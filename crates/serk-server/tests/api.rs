@@ -4093,3 +4093,63 @@ async fn filtered_sync_pages_do_not_skip_changes() {
     assert_eq!(items, expected);
     assert!(pages > 4, "{pages}");
 }
+
+/// 絞るときは索引ごとの読み取りの上限を下げるが、ページを重ねれば、絞りの Vault の
+/// アイテムと削除の記録をすべて受け取れる。
+#[tokio::test]
+async fn filtered_sync_with_reduced_source_limit_is_complete() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 20,
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state),
+        pool,
+    };
+    let (c, token) = signup(&app, "limit@example.com").await;
+    let vk_a = create_vault(&app, &c, &token, "a").await;
+    let vk_b = create_vault(&app, &c, &token, "b").await;
+    let vk_c = create_vault(&app, &c, &token, "c").await;
+    for i in 0..40 {
+        create_item(&app, &token, &vk_a, "a", &format!("a{i:02}"), "x").await;
+        if i % 4 == 0 {
+            create_item(&app, &token, &vk_b, "b", &format!("b{i:02}"), "x").await;
+            create_item(&app, &token, &vk_c, "c", &format!("c{i:02}"), "x").await;
+        }
+    }
+    let mut expected_deleted = Vec::new();
+    for i in (0..40).step_by(8) {
+        for (vault, item) in [("c", format!("c{i:02}")), ("b", format!("b{i:02}"))] {
+            let v = item_version(&app, &token, vault, &item).await;
+            let res = app
+                .call(
+                    Method::DELETE,
+                    &format!("/api/v1/vaults/{vault}/items/{item}?purge=true"),
+                    Some(&token),
+                    Some(v),
+                    None,
+                )
+                .await;
+            assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+            if vault == "c" {
+                expected_deleted.push(format!("c/{item}"));
+            }
+        }
+    }
+    expected_deleted.sort();
+    let mut expected_items: Vec<String> = (0..40).map(|i| format!("a{i:02}")).collect();
+    expected_items.extend((4..40).step_by(8).map(|i| format!("c{i:02}")));
+    expected_items.sort();
+
+    let (vaults, mut items, deleted) = sync_filtered_all(&app, &token, "a,c").await;
+    items.dedup();
+    assert_eq!(vaults, ["a", "c"]);
+    assert_eq!(items, expected_items);
+    assert_eq!(deleted, expected_deleted);
+}

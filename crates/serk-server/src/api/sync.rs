@@ -227,6 +227,9 @@ const FILTERED_VAULT_QUERIES: [&str; 2] = [
 ];
 const FILTERED_ITEM_QUERY: &str = "SELECT version AS seq, payload_bytes + ? AS size FROM items
          WHERE vault_pk = ? AND version > ? ORDER BY version LIMIT ?";
+/// 絞るときに、1 つの索引から読む候補の上限の下限（ページが小さくなりすぎないように）。
+const MIN_FILTERED_SOURCE_LIMIT: usize = 16;
+
 /// 削除の記録の境目（`ROW_OVERHEAD`・`user_id`・Vault の ID・`since`・件数の上限）。
 const FILTERED_TOMBSTONE_QUERY: &str = "SELECT change_seq AS seq, ? AS size FROM tombstones
          WHERE user_id = ? AND vault_id = ? AND change_seq > ? ORDER BY change_seq LIMIT ?";
@@ -303,12 +306,25 @@ pub async fn sync(
     };
 
     // 暗号文を読む前に、索引だけからページの終わりを決める。
-    let limit = max_changes.saturating_add(1);
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let resolved = match &filter {
         Some(f) => Some(resolve_filter(&mut tx, &user, f).await?),
         None => None,
     };
+    // 1 つの索引から読む候補の上限。絞るときはソースが Vault の数に比例して増えるので、合わせて
+    // 1 ページ分ほどになるよう、ソースごとの上限を下げる（`merge_sources` は、上限まで読んだ
+    // ソースの最後の番号を境目にするので、上限を下げても行は欠けない。ページが小さくなるだけ）。
+    let limit = match &resolved {
+        None => max_changes.saturating_add(1),
+        Some(r) => {
+            let sources = r.vault_pks.len() * 3 + r.vault_ids.len();
+            max_changes
+                .div_ceil(sources.max(1))
+                .max(MIN_FILTERED_SOURCE_LIMIT)
+                .min(max_changes)
+                .saturating_add(1)
+        }
+    };
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut sources = Vec::new();
     match &resolved {
         None => {
