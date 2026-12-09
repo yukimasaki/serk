@@ -164,42 +164,6 @@ pub fn fingerprint(data: &[u8]) -> String {
         .collect()
 }
 
-/// DER の要素を 1 つ読み、`(要素全体, 残り)` を返す。形が崩れていれば `None`。
-fn der_element(buf: &[u8]) -> Option<(&[u8], &[u8])> {
-    let first_len = *buf.get(1)?;
-    let (len, header) = if first_len & 0x80 == 0 {
-        (usize::from(first_len), 2usize)
-    } else {
-        let n = usize::from(first_len & 0x7f);
-        if n == 0 || n > 4 {
-            return None;
-        }
-        let bytes = buf.get(2..2 + n)?;
-        let len = bytes
-            .iter()
-            .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
-        (len, 2 + n)
-    };
-    let end = header.checked_add(len)?;
-    let elem = buf.get(..end)?;
-    Some((elem, &buf[end..]))
-}
-
-/// 証明書（DER の SEQUENCE）を並べたバッファを、1 つずつに分ける。
-/// 1 つも無い、SEQUENCE 以外が混ざる、長さが合わないときは `None`。
-pub fn split_der_certificates(mut buf: &[u8]) -> Option<Vec<&[u8]>> {
-    let mut out = Vec::new();
-    while !buf.is_empty() {
-        if buf[0] != 0x30 {
-            return None;
-        }
-        let (elem, rest) = der_element(buf)?;
-        out.push(elem);
-        buf = rest;
-    }
-    if out.is_empty() { None } else { Some(out) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,26 +215,6 @@ mod tests {
         let mut u = Report::default();
         u.add(Verdict::Unverified, "8-2", "z");
         assert!(u.has_failure());
-    }
-
-    #[test]
-    fn splits_concatenated_der() {
-        // SEQUENCE(2 バイト) + SEQUENCE(長さを長い形で 130 バイト)
-        let mut buf = vec![0x30, 0x02, 0x05, 0x00];
-        buf.extend([0x30, 0x81, 0x82]);
-        buf.extend(std::iter::repeat_n(0u8, 0x82));
-        let certs = split_der_certificates(&buf).unwrap_or_default();
-        assert_eq!(certs.len(), 2);
-        assert_eq!(certs[0], &[0x30, 0x02, 0x05, 0x00]);
-        assert_eq!(certs[1].len(), 3 + 0x82);
-    }
-
-    #[test]
-    fn rejects_malformed_der() {
-        assert!(split_der_certificates(&[]).is_none());
-        assert!(split_der_certificates(&[0x04, 0x00]).is_none());
-        assert!(split_der_certificates(&[0x30, 0x05, 0x00]).is_none());
-        assert!(split_der_certificates(&[0x30, 0x85, 0, 0, 0, 0, 1]).is_none());
     }
 
     #[test]

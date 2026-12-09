@@ -24,7 +24,8 @@ use windows::core::{Array, HSTRING};
 use super::KEY_NAME;
 use super::svc::key_status_name;
 use super::util::{INSTALL_DIR_LABEL, program_data_dir, verify_admin_only, win_err};
-use crate::report::{Report, Verdict, fingerprint, split_der_certificates};
+use crate::certs::parse_chain;
+use crate::report::{Report, Verdict, fingerprint};
 
 /// 昇格したプロセスが作った鍵の公開鍵の指紋を置くファイル（`%ProgramData%\serk-probe` の下）。
 /// 公開鍵の指紋なので秘密ではない。利用者は読めるだけで書けない。
@@ -436,20 +437,20 @@ fn attestation(r: &mut Report, cred: &KeyCredential) {
             chain.len()
         ),
     );
-    let Some(certs) = split_der_certificates(&chain) else {
-        return r.add(
-            Verdict::Info,
-            "6-3",
-            format!(
-                "証明書の並びを DER の証明書の連なりとして読めない（先頭のバイト 0x{:02x}）",
-                chain.first().copied().unwrap_or(0)
-            ),
-        );
+    let (format, certs) = match parse_chain(&chain) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            return r.add(Verdict::Info, "6-3", format!("証明書の並びを読めない: {e}"));
+        }
     };
     r.add(
         Verdict::Info,
         "6-3",
-        format!("証明書の並びは DER の証明書 {} 枚", certs.len()),
+        format!(
+            "証明書の並びは {}、証明書 {} 枚（先頭を末端の証明書にして並べた）",
+            format.label(),
+            certs.len()
+        ),
     );
     verify_chain(r, &certs);
     r.add(
@@ -476,7 +477,8 @@ fn cert_name(ctx: *const CERT_CONTEXT, flags: u32) -> String {
     if s.is_empty() { "(空)".into() } else { s }
 }
 
-/// 証明書をメモリのストアに入れ、先頭の証明書から Windows の信頼する証明書までの並びを作らせる。
+/// 証明書をメモリのストアに入れ、先頭の証明書（末端の証明書）から Windows の信頼する証明書までの
+/// 並びを作らせる。
 fn verify_chain(r: &mut Report, certs: &[&[u8]]) {
     // SAFETY: 作ったストア・コンテキスト・チェーンは、この関数の終わりで解放する
     unsafe {
