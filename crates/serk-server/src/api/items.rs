@@ -343,6 +343,16 @@ pub async fn update(
     .bind(i64::from(state.settings.item_revision_limit))
     .execute(&mut *tx)
     .await?;
+    // 消えた履歴を暗号化し直した一時保存（保留中のローテーション、ADR 0013）も一緒に消す。
+    // 残すと、保留したまま編集を繰り返すあいだ、保持の上限を超えた暗号文がたまり続ける。
+    sqlx::query(
+        "DELETE FROM vault_rotation_revisions WHERE item_pk = ? AND revision_number NOT IN (
+             SELECT revision_number FROM item_revisions WHERE item_pk = ?)",
+    )
+    .bind(st.pk)
+    .bind(st.pk)
+    .execute(&mut *tx)
+    .await?;
 
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     sqlx::query(
@@ -512,24 +522,55 @@ pub struct Revision {
     pub created_at: i64,
 }
 
+/// 履歴の 1 ページの件数の上限（`limit` の最大）。
+pub const MAX_REVISIONS_PAGE: u32 = 100;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RevisionsQuery {
+    /// この版番号より古い履歴だけを返す（前のページの最後の `revision_number`）。
+    pub before: Option<i64>,
+    /// 1 ページの件数（1〜[`MAX_REVISIONS_PAGE`]）。無ければすべて返す。
+    pub limit: Option<u32>,
+}
+
 /// 暗号化された履歴の一覧（新しい順）。
+///
+/// `limit` を付けるとページに分ける。続きがあれば `has_more` が `true` で、最後の
+/// `revision_number` を `before` に入れて続きを取る。履歴の暗号文は 1 つで最大 1.5 MiB あり、
+/// 保持の世代数を増やすと 1 つの応答が大きくなりすぎるため（ADR 0013）。
 pub async fn revisions(
     State(state): State<AppState>,
     user: AuthUser,
     Path((vault_id, item_id)): Path<(String, String)>,
+    Query(q): Query<RevisionsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    if q.limit.is_some_and(|n| n == 0 || n > MAX_REVISIONS_PAGE) {
+        return Err(ApiError::BadRequest("invalid_limit"));
+    }
     let mut tx = state.pool.begin().await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     let st = item_state(&mut tx, vpk, &item_id).await?;
-    let revisions: Vec<Revision> = sqlx::query_as(
+    // 続きがあるかを知るために 1 件多く取る。`limit` が無ければすべて。
+    let fetch = q.limit.map_or(-1, |n| i64::from(n) + 1);
+    let mut revisions: Vec<Revision> = sqlx::query_as(
         "SELECT revision_number, encrypted_payload, created_at FROM item_revisions
-         WHERE item_pk = ? ORDER BY revision_number DESC",
+         WHERE item_pk = ? AND revision_number < ? ORDER BY revision_number DESC LIMIT ?",
     )
     .bind(st.pk)
+    .bind(q.before.unwrap_or(i64::MAX))
+    .bind(fetch)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(serde_json::json!({ "revisions": revisions })))
+    let has_more = q
+        .limit
+        .is_some_and(|n| revisions.len() > usize::try_from(n).unwrap_or(usize::MAX));
+    if has_more {
+        revisions.pop();
+    }
+    Ok(Json(
+        serde_json::json!({ "revisions": revisions, "has_more": has_more }),
+    ))
 }
 
 #[cfg(test)]

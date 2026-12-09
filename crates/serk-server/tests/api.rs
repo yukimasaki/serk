@@ -3385,3 +3385,128 @@ async fn rotation_does_not_keep_pieces_of_missing_revisions() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+#[tokio::test]
+async fn pruned_revisions_also_drop_their_staged_rotation_pieces() {
+    let app = app_with(Settings {
+        item_revision_limit: 2,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (c, token) = signup(&app, "rotate7@example.com").await;
+    let old = create_vault(&app, &c, &token, "v").await;
+    let mut version = create_item(&app, &token, &old, "v", "a", "a1").await.body["version"]
+        .as_i64()
+        .unwrap();
+    for n in 2..=3 {
+        version = put_item(
+            &app,
+            &token,
+            &old,
+            "v",
+            "a",
+            Some(version),
+            &format!("a{n}"),
+        )
+        .await
+        .body["version"]
+            .as_i64()
+            .unwrap();
+    }
+    // 履歴は版 2・1。保留中のローテーションに、2 つとも暗号化し直して残す。
+    let (new, _) = begin_rotation(&app, &c, &token, "v", 2).await;
+    assert_eq!(
+        stage_item(&app, &token, &old, &new, "v", "a").await.status,
+        StatusCode::OK
+    );
+    let staged = || async {
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT revision_number FROM vault_rotation_revisions ORDER BY revision_number",
+        )
+        .fetch_all(&app.pool)
+        .await
+        .unwrap();
+        rows
+    };
+    assert_eq!(staged().await, [1, 2]);
+    // 保留したまま編集を 2 回すると、保持の上限（2）を超えた版 1・2 の履歴が消える。
+    for n in 4..=5 {
+        version = put_item(
+            &app,
+            &token,
+            &old,
+            "v",
+            "a",
+            Some(version),
+            &format!("a{n}"),
+        )
+        .await
+        .body["version"]
+            .as_i64()
+            .unwrap();
+    }
+    // 消えた履歴の一時保存も一緒に消える（残っている履歴は版 4・3 で、その一時保存はまだ無い）。
+    assert_eq!(staged().await, Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn revisions_can_be_paged() {
+    let app = app().await;
+    let (c, token) = signup(&app, "pages@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let mut version = create_item(&app, &token, &vk, "v", "i", "s1").await.body["version"]
+        .as_i64()
+        .unwrap();
+    for n in 2..=6 {
+        version = put_item(&app, &token, &vk, "v", "i", Some(version), &format!("s{n}"))
+            .await
+            .body["version"]
+            .as_i64()
+            .unwrap();
+    }
+    let page = |q: String| {
+        let app = &app;
+        let token = &token;
+        async move {
+            app.call(
+                Method::GET,
+                &format!("/api/v1/vaults/v/items/i/revisions{q}"),
+                Some(token),
+                None,
+                None,
+            )
+            .await
+        }
+    };
+    let numbers = |res: &Res| -> Vec<i64> {
+        res.body["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["revision_number"].as_i64().unwrap())
+            .collect()
+    };
+    // 履歴は版 5〜1。2 件ずつ取る。
+    let first = page("?limit=2".into()).await;
+    assert_eq!(numbers(&first), [5, 4]);
+    assert_eq!(first.body["has_more"], json!(true));
+    let second = page("?limit=2&before=4".into()).await;
+    assert_eq!(numbers(&second), [3, 2]);
+    assert_eq!(second.body["has_more"], json!(true));
+    let last = page("?limit=2&before=2".into()).await;
+    assert_eq!(numbers(&last), [1]);
+    assert_eq!(last.body["has_more"], json!(false));
+    // `limit` が無ければ今までどおりすべて。
+    let all = page(String::new()).await;
+    assert_eq!(numbers(&all), [5, 4, 3, 2, 1]);
+    assert_eq!(all.body["has_more"], json!(false));
+    // 上限を超える `limit` と 0 は断る。
+    assert_eq!(
+        page("?limit=0".into()).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        page("?limit=101".into()).await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
