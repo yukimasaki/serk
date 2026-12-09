@@ -96,6 +96,11 @@ export type View = {
    * 常駐エージェントにつなぐ形のアカウントなら、つながっているか（ADR 0014 の 6）。拡張だけで解錠する形なら `null`。
    */
   agent: "connected" | "disconnected" | null;
+  /**
+   * 常駐エージェントに鍵を求めているあいだの、受取先（使い捨ての公開鍵）の指紋。承認の画面の「受取先の指紋」と
+   * 見比べてもらう（#135）。求めていなければ `null`。
+   */
+  agentFingerprint: string | null;
 };
 
 export type Response =

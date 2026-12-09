@@ -936,6 +936,8 @@ pub mod key_transfer {
     pub const GENERATION: u64 = 2;
     pub const KEY_EPOCH: u64 = 3;
     pub const REQUEST_NONCE: &str = "00112233445566778899aabbccddeeff";
+    /// 受取先の公開鍵の指紋（`transfer::recipient_fingerprint`）。
+    pub const RECIPIENT_FINGERPRINT: &str = "d19b f3f0 8278 2c87";
     pub const WRAPPED: &str = "v1:x25519-xchacha20poly1305:D6poTtKIZ7l_Smot7l34zpdOdrcBjj8iocTPJnhXDyA:MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz:7Uu6eh2jIliiXgmfnOKctTrusasPRsiZvfAmdMQpei3iHHdgKY4Nj6dC2JodGtZs";
 }
 

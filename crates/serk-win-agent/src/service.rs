@@ -929,7 +929,11 @@ impl<P: Platform> Service<P> {
             (core.lock_epoch(), core.generation(self.now()).ok())
         };
         let unlock_agent = generation.is_none();
-        let text = ConfirmText::extension_unlock(&names, unlock_agent);
+        let text = ConfirmText::extension_unlock(
+            &names,
+            unlock_agent,
+            &serk_core::transfer::recipient_fingerprint(recipient),
+        );
         if let Err(resp) = self.signed_gate(
             s,
             id,
@@ -3726,6 +3730,14 @@ mod tests {
         assert_eq!(req["subject"]["unlock_agent"], false);
         let body = req["prompt"]["body"].as_str().unwrap();
         assert!(body.contains("web（ウェブ）"), "{body}");
+        // 受取先の指紋を出す（拡張のポップアップと見比べる。#135）
+        assert!(
+            body.contains(&format!(
+                "受取先の指紋: {}",
+                serk_core::transfer::recipient_fingerprint(&r.public_key())
+            )),
+            "{body}"
+        );
         assert!(!body.contains("常駐エージェントも解錠"), "{body}");
 
         // 署名のあとに受取先を差し替えた送り直しは断る

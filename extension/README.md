@@ -21,6 +21,7 @@ Windows に serk の常駐エージェント（サービスモード）を入れ
 
 - つなぎの処理は `src/core/agentLink.ts`、ログインと解錠は `src/core/controller.ts`
 - テストでは `src/test/fakeAgent.ts` がホストと常駐エージェントのふりをする（同じ包み方を Node の暗号でする。golden vector で確かめる）
+- Windows Hello の承認を待つあいだ、ポップアップに「受取先の指紋」を出す。承認の画面の同じ行と見比べてから［解錠］を押してもらう（#135）
 - 拡張の ID は `wxt.config.ts` の `key` で `hnfmbjiopnedcjldcldgicgjefldoilo` に固定してある。ホストのマニフェストの
   `allowed_origins` はこの ID だけ
 
