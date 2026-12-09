@@ -4,6 +4,7 @@
 //!   MSI の `installer prepare` は、サービスを登録する前にデータのフォルダを作るので、`LookupAccountName`
 //!   では引けない
 //! - [`check_install_entries`]：`%ProgramFiles%\serk` に、インストーラーが置くもの以外が無いか
+//! - [`check_installed_entries`]：MSI が置いたあと、置くものがちょうどそろっているか
 //! - [`enroll_action`]：`enroll` が、登録と Windows Hello の鍵の状態から何をするか
 //! - [`enroll_lock_file_name`]：同じ利用者の `enroll` を直列にするロックのファイルの名前
 
@@ -50,6 +51,23 @@ pub fn check_install_entries<'a>(names: impl IntoIterator<Item = &'a str>) -> Re
             "インストーラーが置くもの以外があります（{}）。中身を確かめて、要らなければ管理者が消してください",
             unknown.join("・")
         ))
+    }
+}
+
+/// MSI がファイルを置いたあとの `%ProgramFiles%\serk` の中身が、インストーラーの置くもの（[`INSTALL_FILES`]）と
+/// ちょうど同じか（`installer verify`）。足りないものも、ほかのものも断る。
+pub fn check_installed_entries<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let names: Vec<&str> = names.into_iter().collect();
+    check_install_entries(names.iter().copied())?;
+    let missing: Vec<&str> = INSTALL_FILES
+        .iter()
+        .copied()
+        .filter(|f| !names.iter().any(|n| n.eq_ignore_ascii_case(f)))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("置いたはずの {} がありません", missing.join("・")))
     }
 }
 
@@ -191,6 +209,25 @@ mod tests {
         assert!(e.contains("version.dll"));
         assert!(!e.contains("serk-win-agent.exe"));
         assert!(check_install_entries([".serk-win-agent.exe.tmp-1"]).is_err());
+    }
+
+    #[test]
+    fn installed_entries_must_be_exactly_the_installed_files() {
+        assert!(check_installed_entries(INSTALL_FILES.iter().copied()).is_ok());
+        assert!(
+            check_installed_entries([
+                "SERK-WIN-AGENT.EXE",
+                "serk-wsl-bridge.exe",
+                "serk-approver.exe"
+            ])
+            .is_ok()
+        );
+        let e = check_installed_entries(["serk-win-agent.exe", "serk-wsl-bridge.exe"]).unwrap_err();
+        assert!(e.contains("serk-approver.exe"));
+        let mut extra: Vec<&str> = INSTALL_FILES.to_vec();
+        extra.push("version.dll");
+        assert!(check_installed_entries(extra).is_err());
+        assert!(check_installed_entries([]).is_err());
     }
 
     #[test]

@@ -254,6 +254,15 @@ mod tests {
         ));
         assert!(wxs.contains("Impersonate=\"no\""));
         assert!(wxs.contains("Before=\"CreateFolders\""));
+        // 置いたあと、サービスの登録と起動の前に DACL を確かめる（InstallServices・StartServices は InstallFiles より後）
+        assert!(wxs.contains(
+            r#"ExeCommand="installer verify --install-dir &quot;[INSTALLFOLDER]\&quot;""#
+        ));
+        assert!(wxs.contains(
+            r#"<Custom Action="SerkVerify" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />"#
+        ));
+        assert_eq!(wxs.matches("Impersonate=\"no\"").count(), 2);
+        assert_eq!(wxs.matches("Return=\"check\"").count(), 2);
         assert!(wxs.contains("Schedule=\"afterInstallExecute\""));
         // フォルダの DACL を MSI で当てない（既にあるフォルダを直して使わない）
         assert!(!wxs.contains("PermissionEx"));
