@@ -67,8 +67,8 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 - `declared_caller` と `intent` は WSL 側の**自己申告**で、エージェントは確かめられない。承認ダイアログには「申告・未確認」と書き、無ければ「不明」と出す。改行に当たる文字（U+2028・U+2029 など）と書式文字は空白に置き換えて 1 行に収める
 - エージェントが確かめるのは、パイプの相手（ブリッジ）の PID と、そのトークンのユーザーが自分と同じこと
 - `grant_secs` を付けると、確認のウィンドウのボタンが［今回のみ承認］・［N 分間承認］・［拒否］の 3 つになる（既定のボタンは、どの確認のウィンドウでも［拒否］。フォーカスを取ったときの Enter で承認しないため）。時間付きを選んだときだけ、その Vault・操作に限って、その秒数（`max_grant_secs` で切り詰め、解錠の期限を越えない）ダイアログを省く。時間付きの許可は、ほかの接続からの同じ Vault・操作の要求にも効く（画面にもそう書く）
-- 承認と解錠では、先に確認のウィンドウ（TaskDialog、タイトル「serk の承認」）を最前面に出し、何の承認か・対象・操作・申告・接続元を見せる。前面に出られなかったら、タスクバーのボタンを点滅させる。利用者が承認のボタンを押したら、そのウィンドウを親にして Windows Hello を開く（ボタンを押したことでエージェントが前面のプロセスになり、Windows Hello も前面に出る）。120 秒押されなければ `denied`（`reason` は `timeout`）
-- 鍵の作成と署名は、Windows 11 24H2 以降なら親ウィンドウを指定する API（`RequestCreateForWindowAsync`・`RequestSignForWindowAsync`）で開く。それより前の OS では、Windows Hello のダイアログ（ウィンドウクラス `Credential Dialog Xaml Host`）を探して前面に出す
+- 承認と解錠では、先に確認のウィンドウ（TaskDialog、タイトル「serk の承認」）を最前面に出し、何の承認か・対象・操作・申告・接続元を見せる。前面に出られなかったら、タスクバーのボタンを点滅させ、通知領域のアイコンから通知（Windows 10 以降はトースト。承認の中身は載せない）を出す。通知かアイコンをクリックすると、確認のウィンドウが前面に出る。出た直後と、キーボードや切り替えで前面になった直後の 0.7 秒は、ボタンを押しても受け付けない（ほかのアプリに打った Enter・Esc で承認や拒否にならないように。マウスのクリックで前面にしたときは、そのクリックで押せる）。`AttachThreadInput` やキー入力を送って前面の権利を取るやり方は、打っている最中のフォーカスを奪うので採らない。利用者が承認のボタンを押したら、そのウィンドウを親にして Windows Hello を開く（ボタンを押したことでエージェントが前面のプロセスになり、Windows Hello も前面に出る）。120 秒押されなければ `denied`（`reason` は `timeout`）
+- 鍵の作成と署名は、Windows 11 24H2 以降なら親ウィンドウを指定する API（`RequestCreateForWindowAsync`・`RequestSignForWindowAsync`）で開く。あわせて、Windows Hello のダイアログ（ウィンドウクラス `Credential Dialog Xaml Host`）を探して前面に出す（親を指定できない、それより前の OS のため。指定できる OS でも、後ろに出たときの備え）
   - 前面に出すのは、呼び出しの前から開いていたダイアログを除いて新しく開いたものが 1 つだけで、見つけた時点で前面のウィンドウが確認のウィンドウかそのダイアログ自身のときだけ
   - 弱点：ウィンドウクラスでしか探せないので、そのダイアログが serk の要求のものかは確かめられない。確認のウィンドウを押した直後に、ほかのアプリがたまたま Windows Hello を開くと、そちらを前面に出しうる。そのとき serk の要求は応答されずに時間切れか取り消しになるだけで、serk の承認が通ることは無い。ウィンドウクラスの名前は公開の仕様ではないので、OS の更新で変わると前面に出さなくなる（その場合はタスクバーから前に出す）
 - ブリッジは、自分が前面に出る権利を持っていれば、それをエージェントに分ける（`AllowSetForegroundWindow`）
@@ -163,7 +163,7 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 | `serk-win-agent.exe service install` | 管理者 | `%ProgramFiles%\serk\` を管理者だけが書けるフォルダとして作り、同じフォルダの `serk-win-agent.exe`・`serk-wsl-bridge.exe`・`serk-approver.exe` を写す。サービス `serk-agent` を `NT SERVICE\serk-agent`・自動起動で登録し、`%ProgramData%\serk\agent\` を作って起動する |
 | `serk-win-agent.exe service uninstall` | 管理者 | `ImagePath` とアカウントが `install` の登録と同じサービスだけを止めて消し、写した実行ファイルを消す。`%ProgramData%\serk\` は消さない |
 | `serk-win-agent.exe enroll [--recreate] [--policy <path>]` | 利用者が自分のアカウントで昇格して | Windows Hello の承認の鍵 `serk-approval-v1` を作り、SID と公開鍵を `enrollment.json` に書く。鍵が既にあれば `--recreate` のときだけ作り直す。`--policy` で利用者のフォルダに `policy.json` を置く（`set_policy` は #43） |
-| `serk-win-agent.exe selftest [unlock \| status \| delete-keys]` | 利用者（昇格しない） | cargo の feature `dev-tools` のときだけ。承認ヘルパーとブリッジの代わりに、サービスのパイプにつないで確認のウィンドウを出さずに署名し、解錠・送り直しの拒否・ロック・高機密の Vault（`res/selftest-policy.json`）の承認を確かめる。配布物には入れない |
+| `serk-win-agent.exe selftest [unlock \| status \| delete-keys]` | 利用者（昇格しない） | cargo の feature `dev-tools` のときだけ。承認ヘルパーとブリッジの代わりに、サービスのパイプにつないで確認のウィンドウを出さずに署名し（開いた Windows Hello を、前面のウィンドウを問わずに前面に出す。前面に出せるのは、selftest が前面に出る権利を持つときだけ）、解錠・送り直しの拒否・ロック・高機密の Vault（`res/selftest-policy.json`）の承認を確かめる。配布物には入れない |
 
 ### 承認の往復
 
@@ -250,7 +250,7 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
 - ブリッジは、パイプの所有者をサービスの SID と照合した接続（`--service`）で v2 の `approval_required` の応答を受けたときだけ、
   置き場所を確かめた自分のフォルダ（`%ProgramFiles%\serk`）の `serk-approver.exe` を起動する。所有者がいまの利用者のパイプ（user モード）の応答では起動しない
   （正規のサービスか分からない相手の文面で、承認と Windows Hello を求めないため）。ヘルパーに前面に出る権利を分ける
-  （`AllowSetForegroundWindow`）。要求の期限（120 秒で切り詰める）に 30 秒を足しても終わらなければ止める。見張りを
+  （`AllowSetForegroundWindow`。WSL から起動されたブリッジは権利を持たないことがあり、そのときヘルパーの確認のウィンドウは最前面に置かれ、タスクバーの点滅と通知で知らせる）。要求の期限（120 秒で切り詰める）に 30 秒を足しても終わらなければ止める。見張りを
   始められなければ、ヘルパーを止めて断る。ヘルパーは「閉じたら中のプロセスを止める」Job に入れ、ブリッジが強制終了されても
   ヘルパーが残らないようにする
 - ヘルパーは、画面に出す文面も、署名する範囲も、正規化した要求（`request`）からだけ取る。`request` の外の `nonce`・

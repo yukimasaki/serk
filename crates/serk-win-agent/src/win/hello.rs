@@ -7,8 +7,8 @@
 //!   承認の要求に署名させる（サービスモード、ADR 0011）
 //!
 //! どちらも、確認のウィンドウ（[`super::confirm`]）を Windows Hello のダイアログの親にする。
-//! 鍵の作成と署名で親を指定できない OS（Windows 11 24H2 より前）では、[`HelloForegrounder`] が
-//! Windows Hello のダイアログを探して前面に出す。
+//! 鍵の作成と署名では、[`HelloForegrounder`] も Windows Hello のダイアログを探して前面に出す
+//! （親を指定できない Windows 11 24H2 より前の OS のため。親を指定できる OS でも、後ろに出たときの備え）。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,6 +184,7 @@ pub fn open_or_create(
 ) -> Result<(KeyCredential, bool), PlatformError> {
     let name = HSTRING::from(key_name);
     let window = owner.and_then(window_api::window_id);
+    let watch = owner.map(Watch::owner);
     let _provision = KeyProvisionGuard::acquire(sid)?;
     let opened = KeyCredentialManager::OpenAsync(&name)
         .and_then(|op| op.join())
@@ -200,18 +201,16 @@ pub fn open_or_create(
         )),
         KeyCredentialStatus::NotFound => {
             let option = KeyCredentialCreationOption::ReplaceExisting;
+            let _front = HelloForegrounder::start(watch);
             let for_window =
                 window.and_then(|w| window_api::request_create_for_window(w, &name, option));
             let made = match for_window {
                 Some(op) => op.and_then(|op| op.join()).map_err(|e| {
                     unavailable("KeyCredentialManager::RequestCreateForWindowAsync", &e)
                 })?,
-                None => {
-                    let _front = HelloForegrounder::start(owner);
-                    KeyCredentialManager::RequestCreateAsync(&name, option)
-                        .and_then(|op| op.join())
-                        .map_err(|e| unavailable("KeyCredentialManager::RequestCreateAsync", &e))?
-                }
+                None => KeyCredentialManager::RequestCreateAsync(&name, option)
+                    .and_then(|op| op.join())
+                    .map_err(|e| unavailable("KeyCredentialManager::RequestCreateAsync", &e))?,
             };
             let st = made
                 .Status()
@@ -261,22 +260,40 @@ pub fn sign(
     owner: Option<HWND>,
     data: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
+    sign_watching(credential, owner, owner.map(Watch::owner), data)
+}
+
+/// [`sign`] の、確認のウィンドウを出さない版（`selftest` から呼ぶ）。開いた Windows Hello の
+/// ダイアログが 1 つに決まれば、前面のウィンドウを問わずに前面に出す。前面に出せるのは、
+/// このプロセスが前面に出る権利を持つとき（前面のプロセスから起動されたなど）だけ。
+#[cfg(feature = "dev-tools")]
+pub fn sign_unowned(
+    credential: &KeyCredential,
+    data: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
+    sign_watching(credential, None, Some(Watch::Any), data)
+}
+
+fn sign_watching(
+    credential: &KeyCredential,
+    owner: Option<HWND>,
+    watch: Option<Watch>,
+    data: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
     let window = owner.and_then(window_api::window_id);
     let buffer = CryptographicBuffer::CreateFromByteArray(data)
         .map_err(|e| unavailable("CryptographicBuffer::CreateFromByteArray", &e))?;
+    let _front = HelloForegrounder::start(watch);
     let for_window =
         window.and_then(|w| window_api::request_sign_for_window(credential, w, &buffer));
     let signed = match for_window {
         Some(op) => op
             .and_then(|op| op.join())
             .map_err(|e| unavailable("KeyCredential::RequestSignForWindowAsync", &e))?,
-        None => {
-            let _front = HelloForegrounder::start(owner);
-            credential
-                .RequestSignAsync(&buffer)
-                .and_then(|op| op.join())
-                .map_err(|e| unavailable("KeyCredential::RequestSignAsync", &e))?
-        }
+        None => credential
+            .RequestSignAsync(&buffer)
+            .and_then(|op| op.join())
+            .map_err(|e| unavailable("KeyCredential::RequestSignAsync", &e))?,
     };
     let st = signed
         .Status()
@@ -343,10 +360,11 @@ const FIRST_POLL_FOR: Duration = Duration::from_secs(4);
 /// 出たあとも、PIN の打ち直しなどで後ろに回ったときのために探し続ける間隔。
 const RETRY_POLL: Duration = Duration::from_millis(500);
 
-/// 親ウィンドウを指定できない鍵の作成・署名のあいだ、Windows Hello のダイアログを探して前面に出す。
+/// 鍵の作成・署名のあいだ、Windows Hello のダイアログを探して前面に出す。
 ///
-/// `KeyCredentialManager` のシステムの UI は、Win32 のアプリから呼ぶとほかのウィンドウの後ろに
-/// 出る（Chromium の同じ処理のコメントによる）。利用者が確認のウィンドウのボタンを押した直後で、
+/// `KeyCredentialManager` のシステムの UI は、Win32 のアプリから親ウィンドウを指定せずに呼ぶと
+/// ほかのウィンドウの後ろに出る（Chromium の同じ処理のコメントによる）。親を指定できる OS でも、
+/// 後ろに出たときの備えとして同じように探す（前面に出ていれば、前面に出し直しても何も変わらない）。利用者が確認のウィンドウのボタンを押した直後で、
 /// エージェントは前面のプロセスなので、`SetForegroundWindow` でほかのプロセスのウィンドウを
 /// 前面に出せる。
 ///
@@ -356,7 +374,8 @@ const RETRY_POLL: Duration = Duration::from_millis(500);
 ///   （2 つ以上なら、どれが serk のものか分からないので何もしない）
 /// - 初めて見つけた時点で、前面のウィンドウが確認のウィンドウ（利用者がいま承認のボタンを押した
 ///   もの）か、そのダイアログ自身である。利用者がほかのアプリに移っていたら、そのアプリが開いた
-///   ダイアログかもしれないので何もしない
+///   ダイアログかもしれないので何もしない（確認のウィンドウを出さない開発用の `selftest` だけは、
+///   [`Watch::Any`] でこの条件を外す）
 /// - いったん決めたダイアログだけを前面に出し続ける（あとから開いたほかのダイアログは出さない）
 ///
 /// 弱点：ウィンドウクラスの名前は公開の仕様ではないので、OS の更新で変わると何もしなくなる。
@@ -367,17 +386,33 @@ struct HelloForegrounder {
     thread: Option<JoinHandle<()>>,
 }
 
+/// どのときに、新しく開いたダイアログを serk のものとみなすか。
+#[derive(Clone, Copy)]
+enum Watch {
+    /// 見つけた時点で、前面のウィンドウがこの確認のウィンドウかダイアログ自身のとき。
+    Owner(isize),
+    /// 前面のウィンドウを問わない（確認のウィンドウを出さない `selftest` だけ）。
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
+    Any,
+}
+
+impl Watch {
+    fn owner(hwnd: HWND) -> Self {
+        Self::Owner(hwnd.0 as isize)
+    }
+}
+
 impl HelloForegrounder {
-    /// `owner`（確認のウィンドウ）が無いなら何もしない。
-    fn start(owner: Option<HWND>) -> Self {
+    /// `watch` が無い（確認のウィンドウが無い）なら何もしない。
+    fn start(watch: Option<Watch>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = owner.map(|owner| owner.0 as isize).and_then(|owner| {
+        let thread = watch.and_then(|watch| {
             let stop = Arc::clone(&stop);
             // 呼び出しの前から開いているダイアログ（ほかのアプリのもの）
             let before = hello_dialogs();
             thread::Builder::new()
                 .name("serk-hello-foreground".into())
-                .spawn(move || foreground_loop(&stop, &before, owner))
+                .spawn(move || foreground_loop(&stop, &before, watch))
                 .ok()
         });
         Self { stop, thread }
@@ -408,7 +443,7 @@ fn hello_dialogs() -> Vec<isize> {
     found
 }
 
-fn foreground_loop(stop: &AtomicBool, before: &[isize], owner: isize) {
+fn foreground_loop(stop: &AtomicBool, before: &[isize], watch: Watch) {
     let started = Instant::now();
     // 前面に出すと決めたダイアログ
     let mut target: Option<isize> = None;
@@ -419,9 +454,15 @@ fn foreground_loop(stop: &AtomicBool, before: &[isize], owner: isize) {
                 .filter(|h| !before.contains(h))
                 .collect();
             if let [only] = new[..] {
-                // SAFETY: 前面のウィンドウを読むだけ
-                let front = unsafe { GetForegroundWindow() }.0 as isize;
-                if front == owner || front == only {
+                let ours = match watch {
+                    Watch::Owner(owner) => {
+                        // SAFETY: 前面のウィンドウを読むだけ
+                        let front = unsafe { GetForegroundWindow() }.0 as isize;
+                        front == owner || front == only
+                    }
+                    Watch::Any => true,
+                };
+                if ours {
                     target = Some(only);
                 }
             }
