@@ -1881,17 +1881,15 @@ fn mode_line(link: &Link) -> &'static str {
 ///
 /// 送る前に、ファイルの大きさ（64 KiB まで）と形を確かめる。サービスが承認の画面で要約を出し、利用者が
 /// Windows Hello で承認したときだけ適用される。user モードでは送らずに断る。
+///
+/// ポリシーは serk のアカウントではなく Windows ユーザーごとなので、`account.json` を見ない（ログインの前や、
+/// 鍵束の方式のアカウントでも使える）。つなぎ先はサービスの登録だけから決め、user モードのブリッジは用意しない。
 pub fn agent_set_policy(
     ctx: &Ctx,
     path: &std::path::Path,
     version: Option<u64>,
 ) -> anyhow::Result<()> {
     use std::io::Read as _;
-    let account = ctx.home.account()?;
-    anyhow::ensure!(
-        account.mode == Mode::Agent,
-        "このアカウントはエージェントを使っていません（Linux の鍵束で解錠しています）"
-    );
     if let Some(v) = version {
         anyhow::ensure!(
             (1..=agent::MAX_POLICY_VERSION).contains(&v),
@@ -1907,10 +1905,13 @@ pub fn agent_set_policy(
         .read_to_end(&mut bytes)
         .with_context(|| format!("{} を読めません", path.display()))?;
     let body = agent::check_policy_body(&bytes)?;
+    // サービスが登録されていなければ、ブリッジを用意せずに断る
+    let mut link = agent::open_link(ctx.caller.clone(), None, || {
+        Err(AgentError::ServiceModeOnly("ポリシーの変更（set-policy）").into())
+    })?;
     // ping を挟まない（挟むと、サービスに登録されていない利用者では user モードに切り替わり、
-    // 関係のない user モードのエージェントの失敗を返すため）。set_policy が、サービスモードでなければ
-    // 送らずに断り、登録されていなければ not_enrolled の案内を返す
-    let mut link = link_for(ctx, &account)?;
+    // 関係のない user モードのエージェントの失敗を返すため）。サービスに登録されていなければ、
+    // set_policy が not_enrolled の案内を返す
     let applied = link.set_policy(body, version)?;
     println!("ポリシーを適用しました（版 {applied}）。");
     Ok(())

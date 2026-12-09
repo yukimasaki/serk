@@ -151,9 +151,9 @@ pub enum AgentError {
     ServiceBridge(String),
     /// サービスモードでしか使えない操作を、user モードで頼んだ。
     #[error(
-        "{0}は、Windows のサービス（サービスモード）でしか使えません。いまは利用者のユーザーで動くエージェント\
-         （user モード）につながっています。user モードのポリシーは、エージェントのフォルダの policy.json を書き換え、\
-         `serk agent approve-policy` で承認します"
+        "{0}は、Windows のサービス（サービスモード）でしか使えません。この端末にはサービスが登録されていないか、\
+         この Windows ユーザーがサービスに登録されていません。user モードのポリシーは、エージェントのフォルダの \
+         policy.json を書き換え、`serk agent approve-policy` で承認します"
     )]
     ServiceModeOnly(&'static str),
 }

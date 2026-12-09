@@ -216,10 +216,11 @@ fn set_policy_checks_the_file_and_the_mode_before_sending() {
             .count()
     };
 
+    // サービスが登録されていなければ、ブリッジを起動せずに断る
     std::fs::write(&path, br#"{"vaults":{}}"#).unwrap();
     let e = session::agent_set_policy(&ctx, &path, None).unwrap_err();
     assert!(format!("{e:#}").contains("サービスモード"), "{e:#}");
-    assert_eq!(sent(), 0);
+    assert!(fake.log().is_empty());
 
     crate::agent::test_mode::set(crate::agent::AgentMode::Service {
         bridge: fake.script.clone(),
@@ -239,6 +240,18 @@ fn set_policy_checks_the_file_and_the_mode_before_sending() {
     assert_eq!(sent(), 1);
     // ping を挟まずに set_policy だけを送る
     assert!(!fake.log().iter().any(|l| l.starts_with("ping")));
+
+    // account.json を見ない：鍵束の方式のアカウントでも、ログインしていなくても送る
+    let mut account = f.home.account().unwrap();
+    account.mode = Mode::Keyring;
+    account.agent = None;
+    f.home.save_account(&account).unwrap();
+    session::agent_set_policy(&ctx, &path, None).unwrap();
+    assert_eq!(sent(), 2);
+    std::fs::remove_file(f.home.dir().join("account.json")).unwrap();
+    assert!(f.home.load_account().unwrap().is_none());
+    session::agent_set_policy(&ctx, &path, None).unwrap();
+    assert_eq!(sent(), 3);
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
 
