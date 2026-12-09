@@ -38,7 +38,7 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | `store_key` | `key_id`、`vault_id`、`material`（Vault 鍵、base64 で 32 バイト）、`persist`?、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
 | `decrypt` | `key_id`、`item_id`、`record_kind`?（`item`／`history`）、`revision`（必須。AAD に入る版番号。`item` はサーバのアイテムの `revision`、`history` は履歴の `revision_number`）、`envelope`（`v1:xchacha20poly1305:…`）、共通の引数 | 高機密 Vault のときだけ出る（読み取りとして） |
 | `encrypt` | `key_id`、`item_id`、`record_kind`?、`revision`（必須。`decrypt` と同じ）、`plaintext`（base64、平文で 1,179,591 バイトまで）、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
-| `forget_keys` | `key_ids`（`key_id` の配列、1〜1024 件）か `key_prefix`（`:` で終わる 2 文字以上）のどちらか一方、共通の引数 | 解錠中に高機密 Vault の鍵を含むときだけ出る（書き込みとして）。ロック中は出ない |
+| `forget_keys` | `key_ids`（`key_id` の配列、1〜1024 件）か `key_prefix`（`:` で終わる 2 文字以上）のどちらか一方、共通の引数 | 解錠中に高機密 Vault の鍵を含むときだけ出る。時間付きの書き込みの許可があっても毎回出る（許可の範囲に鍵の削除は含まない）。ロック中は出ない |
 | `shutdown` | なし | 出ない |
 
 共通の引数は `declared_caller`?（`pid`?、`command`?）、`intent`?、`grant_secs`?。
@@ -139,7 +139,7 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - 起動時に 1 回だけ読む。IPC からは変えられない。解釈できなければ起動しない
 - **ポリシーは、アンロック鍵で作った MAC（`policy.mac`）が合うときだけ使う。** MAC が無い・合わない（WSL 側から書き換えた、消した）ときは安全側で動く：全 Vault を都度承認、時間付き許可なし、解錠の有効時間は 15 分まで。`status` と `unlock` の `policy_trusted` で分かる
 - ポリシーを書いたら、エージェントを起動し直し、解錠してから `approve_policy` を送る。承認ダイアログにポリシーの要約が出るので、中身を確かめて承認すると `policy.mac` が書かれる
-- 要約の Vault は、ポリシーの一覧にあるものと、一覧に無いがエージェントが鍵を預かっているもの（`default_vault` の扱いになる）を合わせて、解錠中は承認なしと都度承認に分けて件数とともに並べる。端末鍵（`vault_id` が `serk:` で始まる鍵）は Vault に数えず、ポリシーの一覧にあるものと預かっているものを、解錠中は承認なしと都度承認に分けて ID で並べ、一覧に無い端末鍵の扱いとあわせて書く。承認なしの端末鍵が 20 件を超えると、Vault と同じく承認させない。復元できなかった鍵（所属を確かめていない）は数えない。復号した名前を含む文面は、破棄するときにゼロ化する（Windows の画面の部品に渡した写しは対象外）
+- 要約の Vault は、ポリシーの一覧にあるものと、一覧に無いがエージェントが鍵を預かっているもの（`default_vault` の扱いになる）を合わせて、解錠中は承認なしと都度承認に分けて件数とともに並べる。端末鍵（`vault_id` が `serk:` で始まる鍵）は Vault に数えず、ポリシーの一覧にあるものと預かっているものを、解錠中は承認なしと都度承認に分けて ID で並べ、一覧に無い端末鍵の扱いとあわせて書く。承認なしの端末鍵が 20 件を超えると、Vault と同じく承認させない。復元できなかった鍵（所属を確かめていない）は数えない。復号した名前を含む文面は、破棄するときにゼロ化する（Windows の画面の部品に渡した写しは対象外）。Windows Hello には要約ではなく固定の文（「serk: 承認ポリシー（policy.json）を有効にします」）を渡す
 - 一覧に無い Vault の名前は、CLI が `key_id`（端末鍵）と `envelope` で送った名前の一覧を、エージェントの中で復号して使う。復号した名前は応答に返さないので、端末鍵の復号の承認は求めない。名前は CLI の申告なので、要約には「申告」と書く（ポリシーの一覧にある Vault は、ポリシーの `display_name` を使う）
 - 解錠中は承認を省く Vault は、ID を省略せずに全件並べる。既定で承認なしになるものを含めて 20 件を超えると全件を画面で確かめられないので、`approve_policy` は `bad_request` を返して承認させない（都度承認の Vault は 20 件を超えると「ほか N 件」と省略する）
 - `unlock_method` が `key_credential`（既定）なら、`KeyCredentialManager` の鍵で固定のチャレンジに署名させ、署名から作った値を DPAPI のエントロピーにする。`consent` なら `UserConsentVerifier` で本人確認してから DPAPI だけで取り出す（同じユーザーの別プロセスが DPAPI を呼べると、アンロック鍵とポリシーの MAC を作れてしまうので、既定より弱い）
