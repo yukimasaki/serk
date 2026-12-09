@@ -1,4 +1,4 @@
--- 鍵導出の第 2 段と、検証子の層（ADR 0012）。
+-- 鍵導出の第 2 段と、検証子の層（ADR 0012）。0005（Vault Key のローテーション、ADR 0013）のあとに当てる。
 --
 -- 既存の行は v1（第 2 段なし、世代 0）のまま動く。暗号文・ラップ・検証子は書き換えない。
 
@@ -28,6 +28,8 @@ CREATE TABLE master_kdf_staged_vaults (
     master_kdf_memory_kib  INTEGER NOT NULL,
     master_kdf_iterations  INTEGER NOT NULL,
     master_kdf_parallelism INTEGER NOT NULL,
+    -- 預けたラップの AAD に入れた Vault の鍵の世代（`vaults.key_epoch`）。確定のときに今の値と照らす
+    key_epoch       INTEGER NOT NULL,
     generation      INTEGER NOT NULL,
     version         INTEGER NOT NULL,
     wrapped_key     TEXT NOT NULL,
@@ -36,3 +38,8 @@ CREATE TABLE master_kdf_staged_vaults (
     FOREIGN KEY (user_id, vault_id) REFERENCES vaults (user_id, id) ON DELETE CASCADE
 );
 CREATE INDEX master_kdf_staged_vaults_created_at ON master_kdf_staged_vaults (created_at);
+
+-- 保留中の Vault Key のローテーション（ADR 0013）を始めたときの Master Key の世代。新しい Vault Key は
+-- そのときの Master Key でラップしてあるので、確定のときに今の世代と違えば断る（第 2 段の切り替えを
+-- またいで、旧い Master Key のラップを入れない）。既存の行は、始めたときの世代を知らないので 0。
+ALTER TABLE vault_rotations ADD COLUMN master_key_generation INTEGER NOT NULL DEFAULT 0;

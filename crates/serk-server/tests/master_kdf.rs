@@ -209,7 +209,8 @@ async fn create_vault(
     generation: Option<i64>,
 ) -> (Res, SymmetricKey) {
     let vk = generate_vault_key().unwrap();
-    let wrapped = wrap_vault_key(master, vault_id, &vk).unwrap();
+    // 作成した Vault の鍵の世代は 1（ADR 0013）。
+    let wrapped = wrap_vault_key(master, vault_id, 1, &vk).unwrap();
     let meta = encrypt_vault_metadata(
         &vk,
         vault_id,
@@ -261,6 +262,11 @@ async fn sync_all(app: &TestApp, token: &str) -> Value {
     res.body
 }
 
+/// 差分同期の Vault の鍵の世代。
+fn epoch_of(v: &Value) -> u64 {
+    v["key_epoch"].as_u64().unwrap()
+}
+
 /// 差分同期の Vault を、新しい Master Key でラップし直した切り替えの本文にする。
 fn rewrap_body(
     sync: &Value,
@@ -275,15 +281,18 @@ fn rewrap_body(
         .iter()
         .map(|v| {
             let id = v["id"].as_str().unwrap();
+            let epoch = epoch_of(v);
             let wrapped: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
-            let vk = unwrap_vault_key(old, id, &wrapped).unwrap();
-            let rewrapped = wrap_vault_key(new, id, &vk).unwrap();
+            let vk = unwrap_vault_key(old, id, epoch, &wrapped).unwrap();
+            // 鍵の世代は変えず、同じ世代を AAD に入れてラップし直す（ADR 0013）。
+            let rewrapped = wrap_vault_key(new, id, epoch, &vk).unwrap();
             // 送る前に、新しい Master Key で取り出せることを確かめる（ADR 0012 の 4 節の手順 4）。
-            assert_eq!(unwrap_vault_key(new, id, &rewrapped).unwrap(), vk);
+            assert_eq!(unwrap_vault_key(new, id, epoch, &rewrapped).unwrap(), vk);
             json!({
                 "vault_id": id,
                 "generation": v["generation"],
                 "version": v["version"],
+                "key_epoch": v["key_epoch"],
                 "wrapped_key": rewrapped.to_string(),
             })
         })
@@ -484,8 +493,10 @@ async fn switch_from_v1_to_v2_and_follow_on_another_device() {
             .find(|v| v["id"] == *id)
             .unwrap();
         let wrapped: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
-        assert_eq!(&unwrap_vault_key(&v2, id, &wrapped).unwrap(), vk);
-        assert!(unwrap_vault_key(&v1, id, &wrapped).is_err());
+        // 切り替えで鍵の世代は変わらない。
+        assert_eq!(epoch_of(v), 1);
+        assert_eq!(&unwrap_vault_key(&v2, id, 1, &wrapped).unwrap(), vk);
+        assert!(unwrap_vault_key(&v1, id, 1, &wrapped).is_err());
     }
     let state = master_kdf(&app, &other_device).await;
     assert_eq!(state["master_kdf"], master_json(&params));
@@ -513,9 +524,9 @@ async fn switch_from_v1_to_v2_and_follow_on_another_device() {
     let (res, _) = create_vault(&app, &token, &v2, "d", Some(1)).await;
     assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
     let version = res.body["version"].as_i64().unwrap();
-    let wrapped = wrap_vault_key(&v1, "d", &generate_vault_key().unwrap()).unwrap();
+    let wrapped = wrap_vault_key(&v1, "d", 1, &generate_vault_key().unwrap()).unwrap();
     for generation in [json!(0), Value::Null] {
-        let mut body = json!({ "wrapped_key": wrapped.to_string() });
+        let mut body = json!({ "wrapped_key": wrapped.to_string(), "key_epoch": 1 });
         if !generation.is_null() {
             body["master_key_generation"] = generation;
         }
@@ -546,7 +557,7 @@ async fn switch_from_v1_to_v2_and_follow_on_another_device() {
             "/api/v1/vaults/d",
             Some(&token),
             Some(version),
-            Some(json!({ "encrypted_metadata": meta.to_string() })),
+            Some(json!({ "encrypted_metadata": meta.to_string(), "key_epoch": 1 })),
         )
         .await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
@@ -1000,6 +1011,7 @@ async fn vault_limit_keeps_switch_within_body_limit() {
             json!({
                 "vault_id": format!("{i:0>128}"),
                 "generation": i64::MAX,
+                "key_epoch": 1,
                 "version": i64::MAX,
                 "wrapped_key": long_key,
             })
@@ -1018,7 +1030,7 @@ async fn vault_limit_keeps_switch_within_body_limit() {
     let mut too_long = json!({
         "expected_generation": 1,
         "master_kdf": master_json(&params),
-        "vaults": [{ "vault_id": "a", "generation": 1, "version": 1, "wrapped_key": long_key + "AAAA" }],
+        "vaults": [{ "vault_id": "a", "generation": 1, "version": 1, "key_epoch": 1, "wrapped_key": long_key + "AAAA" }],
     });
     too_long["vaults"][0]["vault_id"] = json!("a");
     let res = switch(&app, &token, too_long).await;
@@ -1349,7 +1361,7 @@ async fn switch_with_staged_vaults() {
     for v in sync["vaults"].as_array().unwrap() {
         let id = v["id"].as_str().unwrap();
         let wrapped: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
-        assert!(unwrap_vault_key(&v2, id, &wrapped).is_ok());
+        assert!(unwrap_vault_key(&v2, id, epoch_of(v), &wrapped).is_ok());
     }
 
     // 確定のあとに遅れて届いた分は、世代が合わないので預けず、何も残さない。
@@ -1405,10 +1417,15 @@ async fn legacy_account_over_the_limit_switches_in_chunks() {
     .unwrap();
 
     let params = MasterKdfParams::generate(core(TARGET)).unwrap();
-    let wrapped = wrap_vault_key(&c.master_v2(&params), "x", &generate_vault_key().unwrap())
-        .unwrap()
-        .to_string();
-    let rewrap = |i: usize| json!({ "vault_id": format!("{i:0>128}"), "generation": 1, "version": 1, "wrapped_key": wrapped });
+    let wrapped = wrap_vault_key(
+        &c.master_v2(&params),
+        "x",
+        1,
+        &generate_vault_key().unwrap(),
+    )
+    .unwrap()
+    .to_string();
+    let rewrap = |i: usize| json!({ "vault_id": format!("{i:0>128}"), "generation": 1, "version": 1, "key_epoch": 1, "wrapped_key": wrapped });
     // 全部を 1 回で送ると本文の上限を超える。
     let all: Vec<Value> = (0..count).map(rewrap).collect();
     let res = switch(
@@ -1705,4 +1722,154 @@ async fn vacuum_pending_mark_is_cleared_only_for_the_value_read() {
     mark(pool.clone()).await;
     start(&pool, None).await;
     assert_eq!(db::vacuum_pending(&pool).await.unwrap(), None);
+}
+
+/// 保留中の Vault Key のローテーション（ADR 0013）と第 2 段の切り替えを重ねない。
+/// - ローテーションが保留中のあいだは、切り替えも預けるのも 409 `rotation_pending`（保留中の新しい
+///   Vault Key は今の Master Key でラップしてあり、切り替えると開けなくなる）。取りやめれば切り替えられる
+/// - ローテーションの開始は Master Key の世代を照らす。始めたあとに世代が変わると、確定は 409
+/// - 切り替えで送るラップの鍵の世代が、今の `key_epoch` と違えば 409。切り替えは `key_epoch` を変えない
+#[tokio::test]
+async fn switch_and_vault_key_rotation_do_not_overlap() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let plain = start(&pool, None).await;
+    let c = Client::new("rotate@example.com");
+    assert_eq!(register(&plain, &c, None).await.status, StatusCode::CREATED);
+    let app = start(&pool, Some(TARGET)).await;
+    let token = login(&app, &c).await;
+    let v1 = c.master_v1();
+    let (res, _) = create_vault(&app, &token, &v1, "a", None).await;
+    let version = res.body["version"].as_i64().unwrap();
+
+    let begin_body = |master: &MasterKey, generation: Option<i64>| {
+        let new_key = generate_vault_key().unwrap();
+        let mut body = json!({
+            "key_epoch": 2,
+            "wrapped_key": wrap_vault_key(master, "a", 2, &new_key).unwrap().to_string(),
+            "encrypted_metadata": encrypt_vault_metadata(
+                &new_key,
+                "a",
+                &VaultMetadata { name: "a".into(), description: String::new() },
+            )
+            .unwrap()
+            .to_string(),
+        });
+        if let Some(g) = generation {
+            body["master_key_generation"] = json!(g);
+        }
+        body
+    };
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/a/rotation",
+            Some(&token),
+            Some(version),
+            Some(begin_body(&v1, None)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+
+    // 保留中のローテーションがあるあいだは、切り替えも預けるのも断る。
+    let sync = sync_all(&app, &token).await;
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let v2 = c.master_v2(&params);
+    let body = rewrap_body(&sync, &v1, &v2, 0, &params);
+    let res = switch(&app, &token, body.clone()).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "rotation_pending");
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/account/master-kdf/staged-vaults",
+            Some(&token),
+            None,
+            Some(json!({
+                "expected_generation": 0,
+                "master_kdf": master_json(&params),
+                "vaults": body["vaults"],
+            })),
+        )
+        .await;
+    assert_eq!(res.body["error"], "rotation_pending");
+
+    // 始めたあとに Master Key の世代が変わると、確定しない（旧い Master Key のラップを入れない）。
+    let rotation_id = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/a/rotation",
+            Some(&token),
+            None,
+            None,
+        )
+        .await
+        .body["rotation_id"]
+        .clone();
+    sqlx::query("UPDATE users SET master_key_generation = 7 WHERE email = ?")
+        .bind(&c.email)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/a/rotation/commit",
+            Some(&token),
+            Some(version),
+            Some(json!({ "rotation_id": rotation_id })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "rotation_stale");
+    // 旧い世代でローテーションを始めることもできない。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/a/rotation",
+            Some(&token),
+            Some(version),
+            Some(begin_body(&v1, Some(0))),
+        )
+        .await;
+    assert_eq!(res.body["error"], "master_key_changed");
+    sqlx::query("UPDATE users SET master_key_generation = 0 WHERE email = ?")
+        .bind(&c.email)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 取りやめれば切り替えられる。鍵の世代の違うラップは断る。
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/a/rotation",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert!(res.status.is_success(), "{}", res.raw);
+    let mut wrong_epoch = body.clone();
+    wrong_epoch["vaults"][0]["key_epoch"] = json!(2);
+    let res = switch(&app, &token, wrong_epoch).await;
+    assert_eq!(res.body["error"], "version_conflict", "{}", res.raw);
+    let res = switch(&app, &token, body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let sync = sync_all(&app, &token).await;
+    let v = &sync["vaults"][0];
+    assert_eq!(epoch_of(v), 1);
+    let wrapped: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+    assert!(unwrap_vault_key(&v2, "a", 1, &wrapped).is_ok());
+
+    // 切り替えのあとは、新しい世代を付けてローテーションを始められる。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/a/rotation",
+            Some(&token),
+            Some(v["version"].as_i64().unwrap()),
+            Some(begin_body(&v2, Some(1))),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
 }

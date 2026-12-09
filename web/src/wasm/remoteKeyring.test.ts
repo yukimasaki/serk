@@ -66,11 +66,13 @@ describe("KeyringClient", () => {
 
     await keyring.forgetVault("v1");
     await expect(keyring.decryptVaultMetadata("v1", envelope)).rejects.toThrow();
-    expect(await keyring.openVault("v1", wrapped)).toBe(true);
-    expect(await keyring.openVault("v1", "v1:xchacha20poly1305:AAAA:AAAA")).toBe(false);
+    expect(await keyring.openVault("v1", 1, wrapped)).toBe(true);
+    // 違う鍵の世代としては開けない（ADR 0013）。
+    expect(await keyring.openVault("v1", 2, wrapped)).toBe(false);
+    expect(await keyring.openVault("v1", 1, "v1:xchacha20poly1305:AAAA:AAAA")).toBe(false);
 
     keyring.free();
-    await expect(keyring.openVault("v1", wrapped)).rejects.toThrow();
+    await expect(keyring.openVault("v1", 1, wrapped)).rejects.toThrow();
   });
 
   it("Worker を使える環境では、鍵束を Worker の中に置く", async () => {

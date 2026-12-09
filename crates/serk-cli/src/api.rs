@@ -54,6 +54,15 @@ pub enum ApiError {
         "サーバが全件の取り直しを {0} 回続けて断ったので、同期を止めました。しばらくしてから `serk sync` をやり直してください"
     )]
     ResyncLimit(usize),
+    #[error(
+        "サーバが、手元で確かめた世代より古い Vault Key を返しました（Vault {vault_id}、\
+         手元は世代 {known}、受け取ったのは世代 {received}）。鍵の巻き戻しの疑いがあるので、同期を止めました"
+    )]
+    KeyRolledBack {
+        vault_id: String,
+        known: i64,
+        received: i64,
+    },
 }
 
 /// セッションの保存先。トークンの更新を、同じ状態のフォルダを使うプロセスのあいだで直列にする。
@@ -92,6 +101,8 @@ pub struct VaultDto {
     pub encrypted_metadata: String,
     pub wrapped_key: String,
     pub generation: i64,
+    /// 鍵の世代（ラップ済み鍵の AAD に入っている値。ADR 0013）。
+    pub key_epoch: i64,
     pub version: i64,
     pub sync_cursor: i64,
 }
@@ -103,10 +114,96 @@ impl From<VaultDto> for CachedVault {
             encrypted_metadata: v.encrypted_metadata,
             wrapped_key: v.wrapped_key,
             generation: v.generation,
+            key_epoch: v.key_epoch,
             version: v.version,
             sync_cursor: v.sync_cursor,
         }
     }
+}
+
+/// 保留中の Vault Key のローテーション（ADR 0013）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct RotationDto {
+    /// このローテーションの ID（一時保存と切り替えのリクエストに入れる）。
+    pub rotation_id: String,
+    /// 切り替えたあとの鍵の世代。
+    pub key_epoch: i64,
+    pub wrapped_key: String,
+    pub encrypted_metadata: String,
+    /// 始めたときの Vault の `version`。
+    pub base_version: i64,
+    /// 新しい鍵で暗号化し直した暗号文が、まだそろっていないアイテムの ID。
+    pub missing: Vec<String>,
+}
+
+/// 新しい鍵で暗号化し直したかけら（現行のアイテムか、履歴の 1 つ）。
+#[derive(Debug, Clone, Serialize)]
+pub struct RotationPiece {
+    pub id: String,
+    /// 暗号化し直したときのアイテムの `version`。
+    pub version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_number: Option<i64>,
+    pub encrypted_payload: String,
+}
+
+/// 1 回のリクエストの本文の上限（サーバの上限 3 MiB + 16 KiB より小さくする）。
+pub const ROTATION_BODY_LIMIT: usize = 3 * 1024 * 1024;
+
+/// ローテーションのかけらを、リクエストの JSON 本文のバイト数で分ける（ADR 0013）。
+///
+/// 暗号文の長さだけで分けると、小さなアイテムや履歴が多い Vault では、ID・版番号・JSON の
+/// キーの分だけ本文がサーバの上限を超え、同じまとまりで 413 になり続ける。
+pub struct RotationBatcher {
+    limit: usize,
+    /// かけらの無い本文（`{"rotation_id": ..., "pieces": []}`）のバイト数。
+    base: usize,
+    pieces: Vec<RotationPiece>,
+    bytes: usize,
+}
+
+impl RotationBatcher {
+    pub fn new(rotation_id: &str, limit: usize) -> ApiResult<Self> {
+        let base =
+            serde_json::to_vec(&serde_json::json!({ "rotation_id": rotation_id, "pieces": [] }))
+                .map_err(|_| ApiError::Malformed("rotation"))?
+                .len();
+        Ok(Self {
+            limit,
+            base,
+            pieces: Vec::new(),
+            bytes: 0,
+        })
+    }
+
+    /// かけらを足す。足すと上限を超えるなら、それまでのまとまりを返す（呼び出し側が送る）。
+    pub fn push(&mut self, piece: RotationPiece) -> ApiResult<Option<Vec<RotationPiece>>> {
+        let size = serde_json::to_vec(&piece)
+            .map_err(|_| ApiError::Malformed("rotation"))?
+            .len();
+        let comma = usize::from(!self.pieces.is_empty());
+        let full = if !self.pieces.is_empty() && self.base + self.bytes + comma + size > self.limit
+        {
+            self.bytes = 0;
+            Some(std::mem::take(&mut self.pieces))
+        } else {
+            None
+        };
+        self.bytes += size + usize::from(!self.pieces.is_empty());
+        self.pieces.push(piece);
+        Ok(full)
+    }
+
+    /// 残りのまとまり。
+    pub fn finish(&mut self) -> Option<Vec<RotationPiece>> {
+        self.bytes = 0;
+        (!self.pieces.is_empty()).then(|| std::mem::take(&mut self.pieces))
+    }
+}
+
+#[derive(Deserialize)]
+struct StageResult {
+    stale: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -172,7 +269,13 @@ pub struct RevisionDto {
 #[derive(Deserialize)]
 struct RevisionList {
     revisions: Vec<RevisionDto>,
+    #[serde(default)]
+    has_more: bool,
 }
+
+/// 履歴の 1 ページの件数（ローテーションで取るとき）。履歴の暗号文は 1 つで最大 1.5 MiB なので、
+/// 16 件で 24 MiB 程度に収まり、応答の上限（64 MiB）を超えない。
+pub const REVISIONS_PAGE: u32 = 16;
 
 #[derive(Deserialize)]
 struct ErrorBody {
@@ -548,6 +651,7 @@ impl<'a> Authed<'a> {
         id: &str,
         encrypted_payload: &str,
         vault_generation: i64,
+        key_epoch: i64,
     ) -> ApiResult<ItemDto> {
         // 作成の版番号は 1（`encrypted_payload` は版番号 1 で暗号化してあること）。
         let body = serde_json::to_vec(&serde_json::json!({
@@ -555,6 +659,7 @@ impl<'a> Authed<'a> {
             "encrypted_payload": encrypted_payload,
             "revision": 1,
             "vault_generation": vault_generation,
+            "key_epoch": key_epoch,
         }))
         .map_err(|_| ApiError::Malformed("item"))?;
         let (_, res, _) = self.send(
@@ -566,6 +671,7 @@ impl<'a> Authed<'a> {
         Self::json(&res, "item")
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_item(
         &mut self,
         vault_id: &str,
@@ -574,11 +680,13 @@ impl<'a> Authed<'a> {
         revision: u64,
         encrypted_payload: &str,
         encrypted_revision: &str,
+        key_epoch: i64,
     ) -> ApiResult<ItemDto> {
         let body = serde_json::to_vec(&serde_json::json!({
             "encrypted_payload": encrypted_payload,
             "revision": revision,
             "encrypted_revision": encrypted_revision,
+            "key_epoch": key_epoch,
         }))
         .map_err(|_| ApiError::Malformed("item"))?;
         let (_, res, _) = self.send(
@@ -626,6 +734,111 @@ impl<'a> Authed<'a> {
             None,
         )?;
         Self::json(&res, "item")
+    }
+
+    /// 保留中のローテーション。無ければ `None`。
+    pub fn rotation(&mut self, vault_id: &str) -> ApiResult<Option<RotationDto>> {
+        match self.send(
+            Method::Get,
+            &format!("/vaults/{vault_id}/rotation"),
+            None,
+            None,
+        ) {
+            Ok((_, body, _)) => Self::json(&body, "rotation").map(Some),
+            Err(ApiError::Status { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// ローテーションを始める（保留中のものがあれば置き換える）。
+    pub fn begin_rotation(
+        &mut self,
+        vault_id: &str,
+        vault_version: i64,
+        key_epoch: i64,
+        wrapped_key: &str,
+        encrypted_metadata: &str,
+    ) -> ApiResult<RotationDto> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "key_epoch": key_epoch,
+            "wrapped_key": wrapped_key,
+            "encrypted_metadata": encrypted_metadata,
+        }))
+        .map_err(|_| ApiError::Malformed("rotation"))?;
+        let (_, res, _) = self.send(
+            Method::Post,
+            &format!("/vaults/{vault_id}/rotation"),
+            Some(vault_version),
+            Some(&body),
+        )?;
+        Self::json(&res, "rotation")
+    }
+
+    /// 暗号化し直したかけらを送る。`version` が合わなかったアイテムの ID を返す。
+    pub fn stage_rotation(
+        &mut self,
+        vault_id: &str,
+        rotation_id: &str,
+        pieces: &[RotationPiece],
+    ) -> ApiResult<Vec<String>> {
+        let body = serde_json::to_vec(
+            &serde_json::json!({ "rotation_id": rotation_id, "pieces": pieces }),
+        )
+        .map_err(|_| ApiError::Malformed("rotation"))?;
+        let (_, res, _) = self.send(
+            Method::Put,
+            &format!("/vaults/{vault_id}/rotation/items"),
+            None,
+            Some(&body),
+        )?;
+        Ok(Self::json::<StageResult>(&res, "rotation")?.stale)
+    }
+
+    /// 新しい鍵に切り替える。
+    pub fn commit_rotation(
+        &mut self,
+        vault_id: &str,
+        vault_version: i64,
+        rotation_id: &str,
+    ) -> ApiResult<VaultDto> {
+        let body = serde_json::to_vec(&serde_json::json!({ "rotation_id": rotation_id }))
+            .map_err(|_| ApiError::Malformed("rotation"))?;
+        let (_, res, _) = self.send(
+            Method::Post,
+            &format!("/vaults/{vault_id}/rotation/commit"),
+            Some(vault_version),
+            Some(&body),
+        )?;
+        Self::json(&res, "vault")
+    }
+
+    /// 保留中のローテーションを取りやめる。
+    pub fn abort_rotation(&mut self, vault_id: &str) -> ApiResult<()> {
+        self.send(
+            Method::Delete,
+            &format!("/vaults/{vault_id}/rotation"),
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// 履歴を新しい順に 1 ページ取る。`before` より古い版だけを、`limit` 件まで。続きがあれば
+    /// 2 つ目が `true`（最後の版番号を次の `before` にする）。
+    pub fn revisions_page(
+        &mut self,
+        vault_id: &str,
+        item_id: &str,
+        before: Option<i64>,
+        limit: u32,
+    ) -> ApiResult<(Vec<RevisionDto>, bool)> {
+        let mut path = format!("/vaults/{vault_id}/items/{item_id}/revisions?limit={limit}");
+        if let Some(before) = before {
+            path.push_str(&format!("&before={before}"));
+        }
+        let (_, body, _) = self.send(Method::Get, &path, None, None)?;
+        let list = Self::json::<RevisionList>(&body, "revisions")?;
+        Ok((list.revisions, list.has_more))
     }
 
     pub fn revisions(&mut self, vault_id: &str, item_id: &str) -> ApiResult<Vec<RevisionDto>> {

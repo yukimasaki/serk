@@ -332,7 +332,7 @@ pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<
     let master = session::master_key(ctx, &mut account, &cache)?;
     let vk = serk_core::generate_vault_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let wrapped =
-        serk_core::wrap_vault_key(&master, &id, &vk).map_err(|e| anyhow::anyhow!("{e}"))?;
+        serk_core::wrap_vault_key(&master, &id, 1, &vk).map_err(|e| anyhow::anyhow!("{e}"))?;
     let meta = serk_core::encrypt_vault_metadata(
         &vk,
         &id,
@@ -350,6 +350,264 @@ pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<
     let cache = ctx.home.load_cache()?;
     session::deposit_vault_keys(ctx, &mut account, &master, &cache)?;
     println!("Vault を作りました: {name}（{id}）");
+    Ok(())
+}
+
+use crate::api::ROTATION_BODY_LIMIT;
+/// 切り替えが「そろっていない」で断られたとき、送り直して切り替え直す回数の上限。
+const ROTATION_ROUNDS: usize = 5;
+
+/// `serk vault rotate-key`：Vault Key を新しい鍵に替え、中身を暗号化し直す（ADR 0013）。
+///
+/// 保留中のローテーション（途中で止まったもの）があれば続きから行う。`abort` なら取りやめる。
+/// 切り替えるまでは、今の鍵と暗号文がサーバに正のまま残るので、どこで止まっても失われない。
+pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()> {
+    let (mut account, store) = open_for_write(ctx)?;
+    let v = store.vault(Some(name))?;
+    let label = store.vault_label(&v)?;
+    // エージェントの方式では、Vault への書き込みとして承認させる。取りやめも、送り済みの
+    // 暗号文と保留中の鍵を捨てる書き込みなので、同じく承認させる。
+    store.keys().authorize_new_vault(&v.id)?;
+    if abort {
+        session::with_api(&ctx.home, &account, |api| api.abort_rotation(&v.id))?;
+        println!("Vault {label} の鍵のローテーションを取りやめました");
+        return Ok(());
+    }
+    let cache = store.cache.clone();
+    drop(store);
+    let master = session::master_key(ctx, &mut account, &cache)?;
+    let old = crate::keys::open_vault_key(Some(&ctx.home), &master, &v)?;
+    let next_epoch = v.key_epoch.checked_add(1).context("鍵の世代が不正です")?;
+    let next_epoch_u = u64::try_from(next_epoch).context("鍵の世代が不正です")?;
+
+    let pending = session::with_api(&ctx.home, &account, |api| api.rotation(&v.id))?;
+    let (new, rotation_id) = match pending {
+        // 途中で止まったものを続ける（始めたあとに Vault が変わっていなければ）。
+        Some(p) if p.key_epoch == next_epoch && p.base_version == v.version => {
+            let wrapped: serk_core::Envelope = p
+                .wrapped_key
+                .parse()
+                .context("保留中のラップ済み鍵の形式が不正です")?;
+            let key = serk_core::unwrap_vault_key(&master, &v.id, next_epoch_u, &wrapped)
+                .map_err(|_| anyhow::anyhow!("保留中の新しい鍵を取り出せません"))?;
+            eprintln!(
+                "途中で止まったローテーションを続けます（残り {} 件）",
+                p.missing.len()
+            );
+            (key, p.rotation_id)
+        }
+        _ => {
+            let key = serk_core::generate_vault_key().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let wrapped = serk_core::wrap_vault_key(&master, &v.id, next_epoch_u, &key)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let meta_env: serk_core::Envelope = v
+                .encrypted_metadata
+                .parse()
+                .context("Vault のメタデータの形式が不正です")?;
+            let meta = serk_core::decrypt_vault_metadata(&old, &v.id, &meta_env)
+                .map_err(|_| anyhow::anyhow!("Vault {} のメタデータを復号できません", v.id))?;
+            let meta = serk_core::encrypt_vault_metadata(&key, &v.id, &meta)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let begun = session::with_api(&ctx.home, &account, |api| {
+                api.begin_rotation(
+                    &v.id,
+                    v.version,
+                    next_epoch,
+                    &wrapped.to_string(),
+                    &meta.to_string(),
+                )
+            })?;
+            (key, begun.rotation_id)
+        }
+    };
+
+    let mut committed = None;
+    for _ in 0..ROTATION_ROUNDS {
+        // 最新の中身を取り直し、足りないアイテムを暗号化し直して送る。
+        let (cache, _) = session::sync_now(&ctx.home, &account)?;
+        let vault = cache
+            .vaults
+            .get(&v.id)
+            .context("Vault が見つかりません（削除されました）")?
+            .clone();
+        anyhow::ensure!(
+            vault.key_epoch == v.key_epoch && vault.version == v.version,
+            "ローテーションのあいだに Vault が変わりました。もう一度実行してください"
+        );
+        let status = session::with_api(&ctx.home, &account, |api| api.rotation(&v.id))?
+            .context("保留中のローテーションが取りやめられました")?;
+        anyhow::ensure!(
+            status.rotation_id == rotation_id,
+            "ほかの端末がこの Vault の鍵のローテーションを始め直しました。もう一度実行してください"
+        );
+        stage_items(
+            ctx,
+            &account,
+            &cache,
+            &vault,
+            &rotation_id,
+            &old,
+            &new,
+            &status.missing,
+        )?;
+        match session::with_api(&ctx.home, &account, |api| {
+            api.commit_rotation(&v.id, vault.version, &rotation_id)
+        }) {
+            Ok(done) => {
+                committed = Some(done);
+                break;
+            }
+            Err(e) if format!("{e:#}").contains("rotation_incomplete") => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let done = committed.context(
+        "ローテーションのあいだにアイテムが変わり続けたので、切り替えられませんでした。もう一度実行してください（続きから行います）",
+    )?;
+    // 応答を確かめ、鍵の世代を確認済みとして残す（このあとの同期の成否にかかわらない）。
+    check_committed(&ctx.home, &done, &v.id, next_epoch, &master, &new)?;
+    // エージェントの方式では、同期で新しい鍵を取り込めたときだけ預け直す。同期に失敗した
+    // キャッシュには古い鍵が残っているので、それを預け直さない（預ける前の照合でも断る）。
+    match session::sync_now(&ctx.home, &account) {
+        Ok((cache, _)) => session::deposit_vault_keys(ctx, &mut account, &master, &cache)?,
+        Err(e) => eprintln!(
+            "警告: 切り替えのあとの同期に失敗しました（{}）。`serk sync` を実行してください。\
+             エージェントの方式では、そのあと `serk unlock` で新しい鍵を預け直してください",
+            e.root_cause()
+        ),
+    }
+    println!(
+        "Vault {label} の鍵をローテーションしました（鍵の世代 {}）",
+        done.key_epoch
+    );
+    Ok(())
+}
+
+/// 切り替えの応答が、頼んだ Vault・次の鍵の世代で、ラップ済み鍵から今回の新しい鍵を
+/// 取り出せることを確かめる（[`crate::keys::accept_committed_key`]）。今回の新しい鍵と一致した
+/// ときだけ、その鍵の世代を確認済みとして残す（ADR 0013）。
+pub(crate) fn check_committed(
+    home: &crate::state::Home,
+    done: &crate::api::VaultDto,
+    vault_id: &str,
+    next_epoch: i64,
+    master: &serk_core::MasterKey,
+    new: &serk_core::SymmetricKey,
+) -> anyhow::Result<()> {
+    let bad = || {
+        anyhow::anyhow!(
+            "サーバの切り替えの応答が、頼んだローテーションと合いません（Vault {vault_id}、鍵の世代 {next_epoch}）。\
+             `serk sync` で確かめてください"
+        )
+    };
+    if done.id != vault_id || done.key_epoch != next_epoch {
+        return Err(bad());
+    }
+    let committed = CachedVault::from(done.clone());
+    crate::keys::accept_committed_key(Some(home), master, &committed, new).map_err(|_| bad())
+}
+
+/// 足りないアイテムの現行と履歴を、古い鍵で復号して新しい鍵で暗号化し直し、送る。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_items(
+    ctx: &Ctx,
+    account: &Account,
+    cache: &crate::state::Cache,
+    vault: &CachedVault,
+    rotation_id: &str,
+    old: &serk_core::SymmetricKey,
+    new: &serk_core::SymmetricKey,
+    missing: &[String],
+) -> anyhow::Result<()> {
+    // 送るまとまりは、JSON 本文のバイト数で分ける。
+    let mut batcher = crate::api::RotationBatcher::new(rotation_id, ROTATION_BODY_LIMIT)?;
+    let send = |pieces: Vec<crate::api::RotationPiece>| {
+        session::with_api(&ctx.home, account, |api| {
+            api.stage_rotation(&vault.id, rotation_id, &pieces)
+        })
+        .map(|_| ())
+    };
+    let mut push = |piece: crate::api::RotationPiece| {
+        if let Some(full) = batcher.push(piece)? {
+            send(full)?;
+        }
+        anyhow::Ok(())
+    };
+    for id in missing {
+        // 同期のあとで消えたアイテムは、サーバの「足りない」からも外れる。
+        let Some(item) = cache.item(&vault.id, id) else {
+            continue;
+        };
+        let revision = u64::try_from(item.revision).context("版の番号が不正です")?;
+        let env: serk_core::Envelope = item
+            .encrypted_payload
+            .parse()
+            .context("暗号文の形式が不正です")?;
+        let payload =
+            serk_core::decrypt_item(old, &vault.id, id, revision, &env).map_err(|_| {
+                anyhow::anyhow!(
+                    "アイテム {id}（版 {revision}）を復号できないので、暗号化し直せません"
+                )
+            })?;
+        // 履歴はページに分けて取り、暗号化し直した分から送る（1 つの応答を大きくしないため）。
+        // 同期のあとで完全削除された（404）アイテムは飛ばす。消えたアイテムは、サーバの
+        // 切り替えの条件からも外れる（途中まで送ったかけらも、切り替えでは使われない）。
+        let mut before = None;
+        let mut first = true;
+        loop {
+            let (page, more) = match session::with_api(&ctx.home, account, |api| {
+                api.revisions_page(&vault.id, id, before, crate::api::REVISIONS_PAGE)
+            }) {
+                Ok(r) => r,
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<crate::api::ApiError>(),
+                        Some(crate::api::ApiError::Status { status: 404, .. })
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            if first {
+                first = false;
+                let re = serk_core::encrypt_item(new, &vault.id, id, revision, &payload)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                push(crate::api::RotationPiece {
+                    id: id.clone(),
+                    version: item.version,
+                    revision_number: None,
+                    encrypted_payload: re.to_string(),
+                })?;
+            }
+            for r in &page {
+                let n = u64::try_from(r.revision_number).context("版の番号が不正です")?;
+                let env: serk_core::Envelope = r
+                    .encrypted_payload
+                    .parse()
+                    .context("暗号文の形式が不正です")?;
+                let p = serk_core::decrypt_item_revision(old, &vault.id, id, n, &env).map_err(
+                    |_| anyhow::anyhow!("アイテム {id} の履歴（版 {n}）を復号できません"),
+                )?;
+                let re = serk_core::encrypt_item_revision(new, &vault.id, id, n, &p)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                push(crate::api::RotationPiece {
+                    id: id.clone(),
+                    version: item.version,
+                    revision_number: Some(r.revision_number),
+                    encrypted_payload: re.to_string(),
+                })?;
+            }
+            match page.last() {
+                Some(last) if more => before = Some(last.revision_number),
+                _ => break,
+            }
+        }
+    }
+    drop(push);
+    if let Some(rest) = batcher.finish() {
+        send(rest)?;
+    }
     Ok(())
 }
 
@@ -485,7 +743,7 @@ pub fn item_create(
     let id = new_id()?;
     let env = store.keys().encrypt_item(&v, &id, 1, &payload)?;
     let created: ItemDto = session::with_api(&ctx.home, &account, |api| {
-        api.create_item(&v.id, &id, &env, v.generation)
+        api.create_item(&v.id, &id, &env, v.generation, v.key_epoch)
     })?;
     check_response(ctx, 1, &created)?;
     after_write(ctx, &account);
@@ -519,6 +777,7 @@ fn update(
             next,
             &env,
             &revision,
+            found.vault.key_epoch,
         )
     })?;
     check_response(ctx, found.item.revision + 1, &updated)?;

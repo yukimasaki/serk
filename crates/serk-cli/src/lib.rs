@@ -144,6 +144,16 @@ pub enum VaultCommand {
         #[arg(long, default_value = "")]
         description: String,
     },
+    /// Vault Key を新しい鍵に替え、中のアイテムと履歴を暗号化し直す。
+    ///
+    /// 途中で止まっていれば続きから行う。
+    RotateKey {
+        /// Vault の ID か名前。
+        vault: String,
+        /// 途中で止まったローテーションを取りやめる。
+        #[arg(long)]
+        abort: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -344,6 +354,9 @@ fn describe(cmd: &Command) -> String {
         Command::Status => "status".to_owned(),
         Command::Vault(VaultCommand::List) => "vault list".to_owned(),
         Command::Vault(VaultCommand::Create { name, .. }) => format!("vault create {name}"),
+        Command::Vault(VaultCommand::RotateKey { vault, .. }) => {
+            format!("vault rotate-key {vault}")
+        }
         Command::Item(c) => match c {
             ItemCommand::Get { target, .. } => format!("item get {}", target.item),
             ItemCommand::List { .. } => "item list".to_owned(),
@@ -404,6 +417,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Vault(VaultCommand::List) => items::vault_list(&ctx)?,
         Command::Vault(VaultCommand::Create { name, description }) => {
             items::vault_create(&ctx, &name, &description)?;
+        }
+        Command::Vault(VaultCommand::RotateKey { vault, abort }) => {
+            items::vault_rotate_key(&ctx, &vault, abort)?;
         }
         Command::Item(c) => item(&ctx, c)?,
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,

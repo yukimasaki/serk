@@ -9,7 +9,8 @@
 use js_sys::{JsString, Uint8Array};
 use serk_core::test_vectors::{
     ENVELOPE_VECTOR, ITEM_VECTOR, KDF_V2_VECTOR, KDF_VECTOR, REVISION_VECTOR,
-    SECRET_KEY_TEXT_ACCEPTED, SECRET_KEY_TEXT_REJECTED, SECRET_KEY_TEXT_VECTORS, decode_hex,
+    SECRET_KEY_TEXT_ACCEPTED, SECRET_KEY_TEXT_REJECTED, SECRET_KEY_TEXT_VECTORS, VAULT_KEY_VECTOR,
+    decode_hex,
 };
 use serk_core::{
     Envelope, SecretKey, SymmetricKey, decrypt, derive_first_stage, derive_keys, derive_keys_v2,
@@ -104,9 +105,11 @@ fn first_stage_builds_keyrings_without_password_like_native() {
     // WASM でラップした Vault Key を、ネイティブの v2 の Master Key で取り出せる。v1 の鍵では開けない。
     let mut kr = keyring_v2(&stage, &m.salt).unwrap();
     let wrapped: Envelope = kr.create_vault_key("vault").unwrap().parse().unwrap();
-    assert!(serk_core::unwrap_vault_key(&master_key(v.master_key_hex), "vault", &wrapped).is_ok());
     assert!(
-        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", &wrapped).is_err()
+        serk_core::unwrap_vault_key(&master_key(v.master_key_hex), "vault", 1, &wrapped).is_ok()
+    );
+    assert!(
+        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", 1, &wrapped).is_err()
     );
     // 第 1 段から作った鍵束は Auth Key を持たない（第 1 段から一度だけ取り出す）。
     assert!(kr.take_auth_key().is_err());
@@ -115,10 +118,10 @@ fn first_stage_builds_keyrings_without_password_like_native() {
     let mut kr1 = stage.keyring_v1().unwrap();
     let wrapped1: Envelope = kr1.create_vault_key("vault").unwrap().parse().unwrap();
     assert!(
-        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", &wrapped1).is_ok()
+        serk_core::unwrap_vault_key(&master_key(v1.master_key_hex), "vault", 1, &wrapped1).is_ok()
     );
     let mut again = keyring_v2(&stage, &m.salt).unwrap();
-    assert!(again.unlock_vault("vault", &wrapped.to_string()).is_ok());
+    assert!(again.unlock_vault("vault", 1, &wrapped.to_string()).is_ok());
 
     // 第 2 段のソルトが 16 バイトでなければ断る。
     assert!(keyring_v2(&stage, &m.salt[..15]).is_err());
@@ -274,6 +277,22 @@ fn item_golden_vector() {
 }
 
 #[wasm_bindgen_test]
+fn vault_key_golden_vector() {
+    let v = &VAULT_KEY_VECTOR;
+    let key = SymmetricKey::from_slice(&decode_hex(v.key_hex)).unwrap();
+    let env =
+        serk_core::envelope::encrypt_with_nonce(&key, &v.nonce(), v.plaintext.as_bytes(), &v.aad())
+            .unwrap();
+    assert_eq!(env.to_string(), v.envelope);
+    let parsed: Envelope = v.envelope.parse().unwrap();
+    let epoch = v.revision.unwrap();
+    assert!(decrypt(&key, &parsed, &v.aad()).is_ok());
+    for other in [epoch - 1, epoch + 1] {
+        assert!(decrypt(&key, &parsed, &serk_core::Aad::vault_key(v.vault_id, other)).is_err());
+    }
+}
+
+#[wasm_bindgen_test]
 fn revision_golden_vector() {
     let v = &REVISION_VECTOR;
     let sym = SymmetricKey::from_slice(&decode_hex(v.key_hex)).unwrap();
@@ -324,7 +343,9 @@ fn keyring_derives_golden_auth_key_and_round_trips_items() {
     // ネイティブの Master Key で取り出せる（CLI と互換）。
     let master = serk_core::MasterKey::from_slice(&decode_hex(v.master_key_hex)).unwrap();
     let env: Envelope = wrapped.parse().unwrap();
-    assert!(serk_core::unwrap_vault_key(&master, "vault", &env).is_ok());
+    assert!(serk_core::unwrap_vault_key(&master, "vault", 1, &env).is_ok());
+    // 鍵の世代は 1 で、ほかの世代としては取り出せない。
+    assert!(serk_core::unwrap_vault_key(&master, "vault", 2, &env).is_err());
 
     let meta = Uint8Array::from(&br#"{"name":"dev","description":""}"#[..]);
     let meta_env = kr.encrypt_vault_metadata("vault", &meta).unwrap();
@@ -351,7 +372,7 @@ fn keyring_derives_golden_auth_key_and_round_trips_items() {
     );
 
     // CLI（ネイティブの serk-core）と WebUI（この鍵束）で、互いのアイテムを読める。
-    let vk = serk_core::unwrap_vault_key(&master, "vault", &env).unwrap();
+    let vk = serk_core::unwrap_vault_key(&master, "vault", 1, &env).unwrap();
     let payload: serk_core::ItemPayload = serde_json::from_slice(item).unwrap();
     let from_cli = serk_core::encrypt_item(&vk, "vault", "cli", 4, &payload).unwrap();
     let read = kr
@@ -379,9 +400,78 @@ fn keyring_derives_golden_auth_key_and_round_trips_items() {
     assert!(kr.decrypt_item_revision("vault", "item", 3, &rev).is_ok());
     assert!(kr.decrypt_item_revision("vault", "item", 4, &rev).is_err());
 
+    // ローテーション：平文を外に出さずに、新しい鍵で暗号化し直す。
+    assert!(kr.reencrypt_item("r1", "item", 2, &item_env).is_err());
+    let new_wrapped = kr.begin_rotation("r1", "vault", 2).unwrap();
+    // 同じハンドルでは始め直せない（ほかのローテーションの鍵を置き換えない）。
+    assert!(kr.begin_rotation("r1", "vault", 2).is_err());
+    let new_env: Envelope = new_wrapped.parse().unwrap();
+    let new_vk = serk_core::unwrap_vault_key(&master, "vault", 2, &new_env).unwrap();
+    assert!(serk_core::unwrap_vault_key(&master, "vault", 1, &new_env).is_err());
+    let re_item: Envelope = kr
+        .reencrypt_item("r1", "item", 2, &item_env)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        serk_core::decrypt_item(&new_vk, "vault", "item", 2, &re_item).unwrap(),
+        payload
+    );
+    assert!(serk_core::decrypt_item(&vk, "vault", "item", 2, &re_item).is_err());
+    let re_rev: Envelope = kr
+        .reencrypt_item_revision("r1", "item", 3, &rev)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::decrypt_item_revision(&new_vk, "vault", "item", 3, &re_rev).is_ok());
+    let re_meta: Envelope = kr
+        .reencrypt_vault_metadata("r1", &meta_env)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::decrypt_vault_metadata(&new_vk, "vault", &re_meta).is_ok());
+    // 同じ Vault の 2 つ目のローテーションは別の鍵を持ち、1 つ目の鍵を置き換えない。
+    let other_wrapped = kr.begin_rotation("r2", "vault", 2).unwrap();
+    let again_first: Envelope = kr
+        .reencrypt_item("r1", "item", 2, &item_env)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::decrypt_item(&new_vk, "vault", "item", 2, &again_first).is_ok());
+    // 切り替えの応答の確かめ：このローテーションの Vault・世代・鍵のときだけ合う。
+    assert!(kr.rotation_matches("r1", "vault", 2, &new_wrapped).unwrap());
+    assert!(
+        !kr.rotation_matches("r1", "vault", 2, &other_wrapped)
+            .unwrap()
+    );
+    assert!(!kr.rotation_matches("r1", "vault", 3, &new_wrapped).unwrap());
+    assert!(!kr.rotation_matches("r1", "other", 2, &new_wrapped).unwrap());
+    // 途中から続ける端末は、保留中のラップ済み鍵から同じ鍵を取り出す。
+    kr.forget_rotation("r1");
+    assert!(kr.reencrypt_item("r1", "item", 2, &item_env).is_err());
+    kr.resume_rotation("r3", "vault", 2, &new_wrapped).unwrap();
+    let again: Envelope = kr
+        .reencrypt_item("r3", "item", 2, &item_env)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::decrypt_item(&new_vk, "vault", "item", 2, &again).is_ok());
+    // 違う世代としては続けられない。
+    assert!(kr.resume_rotation("r4", "vault", 3, &new_wrapped).is_err());
+
+    // 切り替えの応答が届く前に、同期で新しいラップ済み鍵を開き直しても（今の鍵だけを
+    // 置き換える）、ローテーションの鍵は残り、切り替えの応答を確かめられる。
+    kr.close_vault("vault");
+    kr.unlock_vault("vault", 2, &new_wrapped).unwrap();
+    assert!(kr.rotation_matches("r3", "vault", 2, &new_wrapped).unwrap());
+    // Vault の削除では、ローテーションの鍵も捨てる。
+    kr.forget_vault("vault");
+    assert!(kr.rotation_matches("r3", "vault", 2, &new_wrapped).is_err());
+    kr.unlock_vault("vault", 1, &wrapped).unwrap();
+
     // ロックしたら、どの操作もできない。
     kr.clear();
     assert!(!kr.is_unlocked());
     assert!(kr.decrypt_item("vault", "item", 2, &item_env).is_err());
-    assert!(kr.unlock_vault("vault", &wrapped).is_err());
+    assert!(kr.unlock_vault("vault", 1, &wrapped).is_err());
 }

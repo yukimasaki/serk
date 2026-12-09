@@ -28,6 +28,18 @@ Windows の PC で、上から順にコピーして流す手順書です。2 つ
 | CLI とエージェントの試用のデータ | WSL の一時フォルダ、`%USERPROFILE%\serk-probe\agent-data` | 4-1 |
 | 試用のサーバの DB | WSL の一時フォルダ（`SERK_DATABASE_URL` で指定。普段の `~/.local/share/serk-dev/serk.db` は使わない） | 4-1 |
 
+### 出るダイアログと、見つけ方
+
+| 呼び方 | 中身 | 出る段 |
+|---|---|---|
+| UAC | 管理者への昇格の確認 | 2-1・2-3・2-5 |
+| 確認の画面「serk-probe の確認」 | サービスと道具が出すメッセージボックス（2 つ） | 2-2 |
+| Windows Hello | 鍵の作成と署名。PIN か顔・指紋で応答する | 2-3・2-4、3-3 の解錠 |
+| Windows Hello（承認の文面つき） | serk のエージェントの承認。Windows Hello のダイアログの中に、承認を求める文面（操作、Vault、`--intent` の理由など）が出る。serk 自身の承認のウィンドウは開かない | 3-3 の (a)・(b)・(f)・(h) |
+| 選択画面「serk: 許可の範囲」 | 時間付きの許可を選ばせるメッセージボックス（［はい］今回のみ／［いいえ］時間付き／［キャンセル］） | 3-3 の (f) |
+
+**Windows Hello のダイアログは、ほかのウィンドウの後ろに出ることがあります（#61）。** 端末からコマンドを流しても、ダイアログが前面に出ず、端末の画面だけを見ていると気づきません。Windows Hello が出るはずの段でコマンドが進まなくなったら、タスクバーのボタン（点滅していることがあります）か Alt+Tab でダイアログを探し、前に出してから応答します。見つからないまま放っておくと時間切れになり、その段は確かめられません。前面に出たか、後ろに出たかは、回ごとにメモします。
+
 ---
 
 ## 1. WSL でビルドし、道具を Windows に置く
@@ -188,7 +200,7 @@ serk login --server http://127.0.0.1:8080 --email dev@example.com
 cmd.exe /c 'dir %LOCALAPPDATA%\serk\bin\serk-wsl-bridge.exe'
 ```
 
-期待：マスターパスワードと Secret Key を聞かれたあと、Windows Hello のダイアログが 2 回出る（初回は試用の鍵 `serk-win-agent-trial-v1` の作成と署名）。ダイアログは前面に出る。`dir` で `serk-wsl-bridge.exe` が見つかる（`serk` と同じフォルダのブリッジが `%LOCALAPPDATA%\serk\bin` に写されている）。
+期待：マスターパスワードと Secret Key を聞かれたあと、Windows Hello のダイアログが 2 回出る（初回は試用の鍵 `serk-win-agent-trial-v1` の作成と署名）。続けて、**Windows Hello（承認の文面つき）が 5 回出る**。ポリシーをまだ承認していないので、エージェントは安全側（すべての鍵の操作で毎回承認、時間付きの許可なし）で動き、`serk login` がエージェントに鍵を預けて暗号化を頼むたびに承認を求めるためです。出る順は、端末鍵の保存、Secret Key の暗号化（端末鍵で封印する）、Vault の鍵の保存（`dev` と `prod` で 1 回ずつ）、Vault の名前の一覧の暗号化。Windows Hello は合わせて 7 回で、7 回とも応答すると「ログインしました」と出る。どのダイアログも後ろに出ることがある（上の「出るダイアログと、見つけ方」）。`dir` で `serk-wsl-bridge.exe` が見つかる（`serk` と同じフォルダのブリッジが `%LOCALAPPDATA%\serk\bin` に写されている）。
 
 **(b) ポリシーの承認**
 
@@ -201,15 +213,15 @@ serk agent approve-policy
 serk agent status
 ```
 
-期待：`serk unlock` は Windows Hello だけで通る（パスワードを聞かれない）。`approve-policy` で承認のダイアログが出て、要約に「承認を省く Vault」として `dev` が全件出る。承認したあとの `status` で `policy_trusted=true`。
+期待：`serk unlock` は Windows Hello（署名）だけで通る（パスワードを聞かれない。預けた鍵はエージェントのファイルから戻る）。`approve-policy` で Windows Hello（承認の文面つき）が出て、承認の文面の要約に「承認を省く Vault」として `dev` が全件出る。承認したあとの `status` で `policy_trusted=true`。
 
-**(c) 通常の Vault はダイアログなしで読める**
+**(c) 通常の Vault は承認なしで読める**
 
 ```bash
 serk read serk://dev/api/token
 ```
 
-期待：ダイアログなしで値が出る。
+期待：ダイアログが何も出ずに値が出る。
 
 **(d) ロックと解錠**
 
@@ -239,17 +251,17 @@ serk unlock
 
 ```bash
 serk item create db --vault prod --generate password
-serk --intent "キャンセルの確かめ" read serk://prod/db/password     # ダイアログで取り消す
+serk --intent "キャンセルの確かめ" read serk://prod/db/password     # Windows Hello（承認の文面つき）で［キャンセル］
 serk --grant 120 --intent "実機の確かめ" read serk://prod/db/password  # 選択画面で［いいえ］（時間付き）
 serk read serk://prod/db/password
 ```
 
 期待：
 
-- `item create` で承認のダイアログが出る（高機密の Vault への書き込み）
-- 1 回目の `read` で承認のダイアログが出る。取り消すと「エージェントで承認されませんでした」で止まる
-- 2 回目の `read` で、先に選択画面（［はい］今回のみ／［いいえ］時間付き／［キャンセル］）が出る。承認画面に `serk read serk://prod/db/password` と、`--intent` の理由「実機の確かめ」が出る
-- 3 回目の `read` はダイアログなしで通る（2 分の時間付き許可のあいだ）
+- `item create` で Windows Hello（承認の文面つき）が出る（高機密の Vault への書き込み）
+- 1 回目の `read` で Windows Hello（承認の文面つき）が出る。［キャンセル］で取り消すと「エージェントで承認されませんでした」で止まる
+- 2 回目の `read` で、先に選択画面「serk: 許可の範囲」（［はい］今回のみ／［いいえ］時間付き／［キャンセル］）が出る。［いいえ］を押すと Windows Hello（承認の文面つき）が出て、承認の文面に `serk read serk://prod/db/password` と、`--intent` の理由「実機の確かめ」が出る
+- 3 回目の `read` はダイアログが何も出ずに通る（2 分の時間付き許可のあいだ）
 
 **(g) アイテムの編集と履歴**
 
@@ -271,7 +283,7 @@ serk unlock --rekey
 serk read serk://dev/api/token
 ```
 
-期待：`unlock --rekey` でマスターパスワードと Secret Key を聞かれ、鍵を預け直したあと `read` が通る。
+期待：`unlock --rekey` で Windows Hello（署名）が出て、マスターパスワードと Secret Key を聞かれ、鍵を預け直したあと `read` が通る。高機密の `prod` の鍵を預け直すときに、Windows Hello（承認の文面つき）がもう 1 回出る。
 
 ## 4. 片付け
 
@@ -323,7 +335,7 @@ cd $env:USERPROFILE\serk-probe
 ## 手で見た点
 
 - 8-4（2 つの確認の画面の違い）：
-- 2-3・2-4 の Windows Hello のダイアログは前面に出たか：
+- 2-3・2-4 の Windows Hello のダイアログは前面に出たか、後ろに出たか（回ごとに）：
 - SmartScreen・Smart App Control に止められたか：
 ```
 
@@ -340,12 +352,12 @@ Remove-Item -Recurse $env:USERPROFILE\serk-probe
 ```markdown
 ## 実機の結果（CLI から）
 
-- [ ] (a) login：ダイアログ 2 回、前面に出た、ブリッジが %LOCALAPPDATA%\serk\bin に写された
+- [ ] (a) login：Windows Hello 2 回と、Windows Hello（承認の文面つき）5 回（端末鍵の保存、Secret Key の暗号化、Vault ごとの鍵の保存、Vault の名前の一覧の暗号化）。それぞれ前面に出たか、後ろに出たか。ブリッジが %LOCALAPPDATA%\serk\bin に写された
 - [ ] (b) approve-policy：要約に承認を省く Vault が全件、status で policy_trusted=true
-- [ ] (c) dev の read がダイアログなし
+- [ ] (c) dev の read でダイアログが出ない
 - [ ] (d) lock → unlock が Windows Hello だけ
 - [ ] (e) WebUI で Vault を足したあとの unlock がマスターパスワードだけ
-- [ ] (f) prod：取り消すと拒否、選択画面と承認画面の文面、時間付きのあいだはダイアログなし
+- [ ] (f) prod：取り消すと拒否、選択画面と承認の文面、時間付きのあいだはダイアログが出ない
 - [ ] (g) item edit と item history
 - [ ] (h) keys.json を消したあとの unlock --rekey
 

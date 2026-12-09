@@ -97,6 +97,9 @@ pub struct VaultRewrap {
     pub generation: i64,
     /// クライアントが見ている `version`。
     pub version: i64,
+    /// ラップの AAD に入れた鍵の世代（ADR 0013）。今の `key_epoch` と同じでなければ断る。
+    /// 第 2 段の切り替えでは Vault の鍵の世代を変えない。
+    pub key_epoch: i64,
     /// 新しい Master Key でラップし直した Vault Key（AAD は今と同じ）。
     pub wrapped_key: String,
 }
@@ -188,10 +191,11 @@ pub async fn stage_vaults(
         let inserted = sqlx::query(
             "INSERT INTO master_kdf_staged_vaults
                  (user_id, vault_id, master_kdf_salt, master_kdf_memory_kib, master_kdf_iterations,
-                  master_kdf_parallelism, generation, version, wrapped_key, created_at)
-             SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ? FROM vaults WHERE user_id = ? AND id = ?
+                  master_kdf_parallelism, generation, version, key_epoch, wrapped_key, created_at)
+             SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM vaults WHERE user_id = ? AND id = ?
              ON CONFLICT (user_id, vault_id) DO UPDATE SET
                  generation = excluded.generation, version = excluded.version,
+                 key_epoch = excluded.key_epoch,
                  wrapped_key = excluded.wrapped_key, created_at = excluded.created_at",
         )
         .bind(user.user_id)
@@ -201,6 +205,7 @@ pub async fn stage_vaults(
         .bind(cost.parallelism)
         .bind(v.generation)
         .bind(v.version)
+        .bind(v.key_epoch)
         .bind(&v.wrapped_key)
         .bind(now)
         .bind(user.user_id)
@@ -235,6 +240,19 @@ async fn check_switch_preconditions(
     master_kdf: &MasterKdfDto,
 ) -> ApiResult<()> {
     ensure_layers_current(state, &mut **tx).await?;
+    // 保留中の Vault Key のローテーション（ADR 0013）は、新しい Vault Key を今の Master Key で
+    // ラップして持っている。切り替えると、そのラップは新しい Master Key で開けなくなるので、
+    // ローテーションを確定するか取りやめるまで切り替えない。
+    let rotating: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM vault_rotations r JOIN vaults v ON v.pk = r.vault_pk
+                        WHERE v.user_id = ?)",
+    )
+    .bind(user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if rotating {
+        return Err(ApiError::Conflict("rotation_pending"));
+    }
     let current = master_row(&mut **tx, user_id).await?;
     if current.master_key_generation != expected_generation {
         return Err(ApiError::Conflict("master_key_changed"));
@@ -317,8 +335,8 @@ pub async fn switch_master_kdf(
 
     // メタデータは中身を読まず、バイト数だけを SQLite に数えさせる（大きなメタデータの Vault が
     // 多くても、切り替えでメモリに読み込まない）。
-    let existing: Vec<(String, i64, i64, i64)> = sqlx::query_as(
-        "SELECT id, generation, version, octet_length(encrypted_metadata)
+    let existing: Vec<(String, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT id, generation, version, key_epoch, octet_length(encrypted_metadata)
          FROM vaults WHERE user_id = ?",
     )
     .bind(user.user_id)
@@ -327,7 +345,7 @@ pub async fn switch_master_kdf(
     // 同じパラメータ（ソルトとコスト）で預けたラップと、本文のラップをあわせる。両方にある Vault は 400。
     let cost = req.master_kdf.cost();
     let staged: Vec<VaultRewrap> = sqlx::query_as(
-        "SELECT vault_id, generation, version, wrapped_key FROM master_kdf_staged_vaults
+        "SELECT vault_id, generation, version, key_epoch, wrapped_key FROM master_kdf_staged_vaults
          WHERE user_id = ? AND master_kdf_salt = ? AND master_kdf_memory_kib = ?
            AND master_kdf_iterations = ? AND master_kdf_parallelism = ?",
     )
@@ -348,10 +366,13 @@ pub async fn switch_master_kdf(
         return Err(ApiError::Conflict("version_conflict"));
     }
     let mut rewraps = Vec::with_capacity(existing.len());
-    for (id, generation, version, metadata_bytes) in existing {
+    for (id, generation, version, key_epoch, metadata_bytes) in existing {
+        // 鍵の世代も照らす（ラップの AAD に入る。違う世代のラップを入れると、その Vault を開けない）。
         let v = sent
             .get(id.as_str())
-            .filter(|v| v.generation == generation && v.version == version)
+            .filter(|v| {
+                v.generation == generation && v.version == version && v.key_epoch == key_epoch
+            })
             .ok_or(ApiError::Conflict("version_conflict"))?;
         rewraps.push((id, metadata_bytes + byte_len(&v.wrapped_key), *v));
     }

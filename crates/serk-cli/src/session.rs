@@ -57,6 +57,9 @@ fn api_error(e: ApiError) -> anyhow::Error {
         (Some(409), Some("vault_generation_mismatch")) => Some(
             "Vault が作り直されています。`serk sync` で取り直してから、もう一度実行してください",
         ),
+        (Some(409), Some("vault_key_changed")) => Some(
+            "Vault の鍵がほかの端末でローテーションされています。`serk sync` で取り直してから、もう一度実行してください",
+        ),
         (Some(409), Some("email_taken")) => Some("このメールアドレスは登録済みです"),
         (Some(404), _) => Some(
             "サーバにありません（ほかの端末で削除された可能性があります。`serk sync` で取り直してください）",
@@ -147,15 +150,16 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
                     "鍵束の Master Key の形式が不正です。`serk unlock` をやり直してください"
                 )
             })?;
-            Ok(Keys::Local(LocalKeys::new(master)))
+            Ok(Keys::Local(
+                LocalKeys::new(master).with_home(ctx.home.clone()),
+            ))
         }
         Mode::Agent => {
             let cfg = account.agent.clone().unwrap_or_default();
-            Ok(Keys::Agent(Box::new(keys::AgentKeys::new(
-                link_for(ctx, account)?,
-                account.tag.clone(),
-                &cfg,
-            ))))
+            Ok(Keys::Agent(Box::new(
+                keys::AgentKeys::new(link_for(ctx, account)?, account.tag.clone(), &cfg)
+                    .with_home(ctx.home.clone()),
+            )))
         }
     }
 }
@@ -399,13 +403,21 @@ fn finish_login(
     ctx.home.save_cache(&Cache::default())?;
     let (cache, outcome) = sync_now(&ctx.home, &account)?;
     let master = derived.master_key;
-    verify_master(&master, &cache)?;
+    // 鍵を取り出して確かめた Vault の鍵の世代は、エージェントに預けるかどうかにかかわらず残す。
+    verify_master(&ctx.home, &master, &cache)?;
     match agent {
         None => keyring_unlock(&account, &master, &sk, args.timeout)?,
         Some((_, mut link)) => {
             let un = link.unlock()?;
             policy_notice(un.policy_trusted);
-            deposit_keys(&mut link, &mut account, &master, Some(&sk), &cache)?;
+            deposit_keys(
+                &ctx.home,
+                &mut link,
+                &mut account,
+                &master,
+                Some(&sk),
+                &cache,
+            )?;
             ctx.home.save_account(&account)?;
         }
     }
@@ -434,14 +446,18 @@ fn verify_derived(
     if cache.vaults.is_empty() {
         relogin(ctx, account, derived)
     } else {
-        verify_master(&derived.master_key, cache)
+        verify_master(&ctx.home, &derived.master_key, cache)
     }
 }
 
 /// キャッシュの Vault の鍵を 1 つ取り出して、Master Key が正しいかを確かめる。
-fn verify_master(master: &MasterKey, cache: &Cache) -> anyhow::Result<()> {
+///
+/// 取り出しは [`keys::open_vault_key`] を通す（確認済みの鍵の世代と照らし、取り出せたら残す）。
+fn verify_master(home: &Home, master: &MasterKey, cache: &Cache) -> anyhow::Result<()> {
     if let Some(v) = cache.vaults.values().next() {
-        keys::unwrap_vault_key(master, v)
+        // 鍵の世代が古いときは、その理由のまま返す（パスワードの誤りと取り違えない）。
+        keys::check_vault_epoch(Some(home), v)?;
+        keys::open_vault_key(Some(home), master, v)
             .map_err(|_| anyhow::anyhow!("マスターパスワードか Secret Key が違います"))?;
     }
     Ok(())
@@ -479,6 +495,7 @@ fn policy_notice(trusted: Option<bool>) {
 /// `sk` を渡したときは端末鍵を作り直し、Secret Key を暗号化し直す。渡さないときは、
 /// 預けてある端末鍵で Vault の名前の一覧だけを暗号化し直す。
 fn deposit_keys(
+    home: &Home,
     link: &mut Link,
     account: &mut Account,
     master: &MasterKey,
@@ -509,9 +526,11 @@ fn deposit_keys(
     let mut names = BTreeMap::new();
     let mut stored = BTreeMap::new();
     for v in cache.vaults.values() {
-        let vk = keys::unwrap_vault_key(master, v)?;
+        // 確認済みの鍵の世代と照らしてから取り出し、取り出せた世代を残す（アイテムが空の
+        // Vault でも、このあとの同期で古い世代の鍵を断れるように）。古い鍵は預けない。
+        let vk = keys::open_vault_key(Some(home), master, v)?;
         names.insert(v.id.clone(), keys::decrypt_vault_name(&vk, v)?);
-        link.store_key(&keys::vault_key_id(&tag, &v.id), &v.id, &vk, true)?;
+        link.store_key(&keys::vault_key_id(&tag, v), &v.id, &vk, true)?;
         stored.insert(v.id.clone(), StoredVault::of(v));
     }
     let names_json = serk_core::json::to_vec_zeroizing(&names)
@@ -590,7 +609,7 @@ pub fn deposit_vault_keys(
         return Ok(());
     }
     let mut link = link_for(ctx, account)?;
-    deposit_keys(&mut link, account, master, None, cache)?;
+    deposit_keys(&ctx.home, &mut link, account, master, None, cache)?;
     ctx.home.save_account(account)
 }
 
@@ -635,7 +654,14 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                     );
                 }
                 let (master, sk) = agent_master(ctx, &mut link, &account, &cache, rekey)?;
-                deposit_keys(&mut link, &mut account, &master, Some(&sk), &cache)?;
+                deposit_keys(
+                    &ctx.home,
+                    &mut link,
+                    &mut account,
+                    &master,
+                    Some(&sk),
+                    &cache,
+                )?;
                 ctx.home.save_account(&account)?;
                 println!("解錠し、エージェントに Vault の鍵を預けました。");
             } else {

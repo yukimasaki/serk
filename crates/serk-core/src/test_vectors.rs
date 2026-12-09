@@ -133,6 +133,18 @@ pub const ITEM_VECTOR: EnvelopeVector = EnvelopeVector {
     envelope: "v1:xchacha20poly1305:cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaH:fXtnNSizaOu7Zdkw8XOqMKhF_cYM6CEbIo_cZnfrwJ0",
 };
 
+/// ラップ済みの Vault Key（`record_kind = vault-key` と鍵の世代を AAD に含める）の golden vector。
+pub const VAULT_KEY_VECTOR: EnvelopeVector = EnvelopeVector {
+    key_hex: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+    nonce_hex: "909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7",
+    plaintext: "serk vault key vector 32 bytes!!",
+    vault_id: "vault-0001",
+    item_id: "",
+    record_kind: RecordKind::VaultKeyWrap,
+    revision: Some(3),
+    envelope: "v1:xchacha20poly1305:kJGSk5SVlpeYmZqbnJ2en6ChoqOkpaan:Ghbn7kPWiaqVeOxJCkhKTKmbj9sDLHIDnugmULoKiRt6gR3KAHfI87aFhCX_oiWw",
+};
+
 /// 履歴スナップショット（`record_kind = item_revision` と版番号を AAD に含める）の golden vector。
 pub const REVISION_VECTOR: EnvelopeVector = EnvelopeVector {
     key_hex: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
@@ -353,6 +365,28 @@ mod tests {
             Aad::item(v.vault_id, v.item_id, 8),
             Aad::revision(v.vault_id, v.item_id, 7),
             Aad::new(v.vault_id, v.item_id, RecordKind::Item),
+        ] {
+            assert!(decrypt(&key, &parsed, &aad).is_err(), "{aad:?}");
+        }
+    }
+
+    #[test]
+    fn vault_key_golden_vector() {
+        let v = &VAULT_KEY_VECTOR;
+        let key = SymmetricKey::from_slice(&decode_hex(v.key_hex)).unwrap();
+        let env = encrypt_with_nonce(&key, &v.nonce(), v.plaintext.as_bytes(), &v.aad()).unwrap();
+        assert_eq!(env.to_string(), v.envelope);
+        assert_eq!(v.aad(), Aad::vault_key(v.vault_id, 3));
+
+        let parsed: Envelope = v.envelope.parse().unwrap();
+        assert_eq!(
+            decrypt(&key, &parsed, &v.aad()).unwrap().as_bytes(),
+            v.plaintext.as_bytes()
+        );
+        for aad in [
+            Aad::vault_key(v.vault_id, 2),
+            Aad::vault_key(v.vault_id, 4),
+            Aad::new(v.vault_id, "", RecordKind::VaultKeyWrap),
         ] {
             assert!(decrypt(&key, &parsed, &aad).is_err(), "{aad:?}");
         }

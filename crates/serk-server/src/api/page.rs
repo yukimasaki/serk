@@ -127,6 +127,7 @@ mod tests {
             encrypted_metadata: String::new(),
             wrapped_key: String::new(),
             generation: n,
+            key_epoch: n,
             version: n,
             sync_cursor: n,
             created_at: n,

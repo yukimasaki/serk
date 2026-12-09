@@ -9,6 +9,9 @@
 //!   あれば 409 を返す
 //! - `generation`：作成したときの同期カウンタ。変わらない。同じ ID で作り直した Vault
 //!   （別の Vault Key）と見分けるため、アイテムの作成で照合する
+//! - `key_epoch`：鍵の世代。作成で 1、Vault Key のローテーションの切り替えで 1 増える
+//!   （ADR 0013）。アイテムの作成・更新と Vault の変更は、暗号化に使った `key_epoch` が
+//!   今の値と違えば 409（`vault_key_changed`）で断る
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -30,8 +33,10 @@ pub struct Vault {
     pub id: String,
     pub encrypted_metadata: String,
     pub wrapped_key: String,
-    /// 作成したときの同期カウンタ（Vault Key の世代）。
+    /// 作成したときの同期カウンタ（同じ ID で作り直した Vault を見分ける）。
     pub generation: i64,
+    /// 鍵の世代（ラップ済み鍵の AAD に入っている値）。
+    pub key_epoch: i64,
     pub version: i64,
     /// Vault とその中のアイテムの最終変更の同期カウンタ。
     pub sync_cursor: i64,
@@ -39,8 +44,8 @@ pub struct Vault {
     pub updated_at: i64,
 }
 
-pub(crate) const VAULT_COLUMNS: &str =
-    "id, encrypted_metadata, wrapped_key, generation, version, sync_cursor, created_at, updated_at";
+pub(crate) const VAULT_COLUMNS: &str = "id, encrypted_metadata, wrapped_key, generation, key_epoch, version, sync_cursor, created_at, \
+     updated_at";
 
 /// アカウントあたりの Vault の数の上限。第 2 段の切り替え（ADR 0012 の 5 節）は全 Vault のラップを
 /// 1 つの要求で送るので、その本文の大きさ（`account::SWITCH_BODY_LIMIT`）を決めるために置く。
@@ -51,18 +56,29 @@ pub(crate) fn byte_len(value: &str) -> i64 {
     i64::try_from(value.len()).unwrap_or(i64::MAX)
 }
 
-/// 自分の Vault の内部キー（`vaults.pk`）と世代（`vaults.generation`）を引く。無ければ 404。
-pub(crate) async fn vault_pk_generation(
+/// 自分の Vault の内部キー・世代・鍵の世代を引く。無ければ 404。
+pub(crate) async fn vault_key_state(
     tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
     vault_id: &str,
-) -> ApiResult<(i64, i64)> {
-    sqlx::query_as("SELECT pk, generation FROM vaults WHERE user_id = ? AND id = ?")
+) -> ApiResult<(i64, i64, i64)> {
+    sqlx::query_as("SELECT pk, generation, key_epoch FROM vaults WHERE user_id = ? AND id = ?")
         .bind(user_id)
         .bind(vault_id)
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(ApiError::NotFound)
+}
+
+/// リクエストの暗号化に使った鍵の世代が、今の鍵の世代と合うかを確かめる。
+///
+/// 合わなければ、古い（または知らない）Vault Key で暗号化した暗号文なので受け付けない。
+pub(crate) fn check_key_epoch(requested: i64, current: i64) -> ApiResult<()> {
+    if requested == current {
+        Ok(())
+    } else {
+        Err(ApiError::Conflict("vault_key_changed"))
+    }
 }
 
 /// 自分の Vault の内部キー（`vaults.pk`）を引く。無ければ 404。
@@ -79,7 +95,7 @@ pub(crate) async fn vault_pk(
         .ok_or(ApiError::NotFound)
 }
 
-async fn fetch_vault(
+pub(crate) async fn fetch_vault(
     tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
     vault_id: &str,
@@ -239,12 +255,15 @@ pub async fn get_one(
 #[derive(Deserialize)]
 pub struct UpdateVault {
     pub encrypted_metadata: Option<String>,
-    /// 鍵ローテーションや Master Key の変更でラップし直した Vault Key。
+    /// Master Key の変更でラップし直した Vault Key（同じ鍵の世代でラップすること）。
+    /// 鍵そのものを替えるときは、ローテーションの API（ADR 0013）を使う。
     pub wrapped_key: Option<String>,
     /// `wrapped_key` のラップに使った Master Key の世代（ADR 0012）。`wrapped_key` を変えるときに
     /// 照合する。付けなければ、v1（世代 0）のアカウントのときだけ受け付ける。
     #[serde(default)]
     pub master_key_generation: Option<i64>,
+    /// 暗号化・ラップに使った鍵の世代。今の `key_epoch` と違えば 409。
+    pub key_epoch: i64,
 }
 
 pub async fn update(
@@ -275,6 +294,7 @@ pub async fn update(
             current_version: current.version,
         });
     }
+    check_key_epoch(req.key_epoch, current.key_epoch)?;
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     sqlx::query(
         "UPDATE vaults

@@ -8,6 +8,7 @@
 //! 本番のエージェント（`serk-win-agent`）とは名前（サービス・パイプ・Windows Hello の鍵）を分けていて、
 //! 本番のデータには触らない。
 
+mod certs;
 mod report;
 
 // Win32 / WinRT の呼び出しには unsafe が要る。unsafe はこのモジュールの中だけに閉じる。

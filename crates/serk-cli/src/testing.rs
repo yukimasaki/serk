@@ -268,7 +268,7 @@ impl Fixture {
     pub fn create_vault(&self, name: &str) -> String {
         let id = format!("v{}", rand_hex());
         let vk = serk_core::generate_vault_key().unwrap();
-        let wrapped = serk_core::wrap_vault_key(&self.master, &id, &vk).unwrap();
+        let wrapped = serk_core::wrap_vault_key(&self.master, &id, 1, &vk).unwrap();
         let meta = serk_core::encrypt_vault_metadata(
             &vk,
             &id,
@@ -290,7 +290,7 @@ impl Fixture {
     pub fn create_item(&self, vault_id: &str, title: &str) -> (String, ItemPayload) {
         let cache = self.home.load_cache().unwrap();
         let v = cache.vaults[vault_id].clone();
-        let vk = crate::keys::unwrap_vault_key(&self.master, &v).unwrap();
+        let vk = crate::keys::unwrap_vault_key_unchecked(&self.master, &v).unwrap();
         let id = format!("i{}", rand_hex());
         let mut payload = ItemPayload::new("secret_bundle", title);
         payload.sections.push(serk_core::Section {
@@ -304,7 +304,7 @@ impl Fixture {
         });
         let env = serk_core::encrypt_item(&vk, vault_id, &id, 1, &payload).unwrap();
         crate::session::with_api(&self.home, &self.account, |api| {
-            api.create_item(vault_id, &id, &env.to_string(), v.generation)
+            api.create_item(vault_id, &id, &env.to_string(), v.generation, v.key_epoch)
         })
         .unwrap();
         crate::session::sync_now(&self.home, &self.account).unwrap();
@@ -392,6 +392,8 @@ while IFS= read -r line; do
   item=$(printf '%s' "$line" | sed -n 's/.*"item_id":"\([^"]*\)".*/\1/p')
   prefix=$(printf '%s' "$line" | sed -n 's/.*"key_prefix":"\([^"]*\)".*/\1/p')
   echo "$cmd $item$prefix" >> '{d}/log'
+  key=$(printf '%s' "$line" | sed -n 's/.*"key_id":"\([^"]*\)".*/\1/p')
+  [ -n "$key" ] && echo "$cmd $key" >> '{d}/keylog'
   case "$cmd" in
     forget_keys)
       cp '{d}/../home/account.json' '{d}/account-at-forget.json' 2>/dev/null
@@ -453,6 +455,15 @@ done
     }
 
     /// 受けた要求（`cmd item_id`）。
+    /// 要求ごとの `key_id`（`<cmd> <key_id>`）。
+    pub fn key_log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("keylog"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub fn log(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.join("log"))
             .unwrap_or_default()
