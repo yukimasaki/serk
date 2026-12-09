@@ -897,13 +897,11 @@ impl<'a> Authed<'a> {
         Self::json(&res, "vault")
     }
 
-    /// 保留中のローテーションを取りやめる。`rotation_id` を渡すと、今の保留中のものがそれと
-    /// 同じときだけ取りやめる（違えば 409 `rotation_changed`）。
-    pub fn abort_rotation(&mut self, vault_id: &str, rotation_id: Option<&str>) -> ApiResult<()> {
-        let q = rotation_id.map_or_else(String::new, |id| format!("?rotation_id={id}"));
+    /// 保留中のローテーションを取りやめる。
+    pub fn abort_rotation(&mut self, vault_id: &str) -> ApiResult<()> {
         self.send(
             Method::Delete,
-            &format!("/vaults/{vault_id}/rotation{q}"),
+            &format!("/vaults/{vault_id}/rotation"),
             None,
             None,
         )?;

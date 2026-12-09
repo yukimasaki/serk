@@ -588,7 +588,7 @@ fn finish_login(
     let masters = Masters::derive(&first, &ctx.home.account()?)?;
     // 鍵を取り出して確かめた Vault の鍵の世代は、エージェントに預けるかどうかにかかわらず残す。
     verify_master(&ctx.home, &masters, &cache)?;
-    let mut link = match agent {
+    let link = match agent {
         Some((_, mut link)) => {
             let un = link.unlock()?;
             policy_notice(un.policy_trusted);
@@ -596,8 +596,7 @@ fn finish_login(
         }
         None => None,
     };
-    let (masters, cache) =
-        upgrade_after_password(ctx, &first, link.as_mut(), state, cache, masters);
+    let (masters, cache) = upgrade_after_password(ctx, &first, state, cache, masters);
     drop(first);
     let mut account = ctx.home.account()?;
     match link {
@@ -653,7 +652,6 @@ pub(crate) fn fetch_master_kdf(
 pub(crate) fn upgrade_after_password(
     ctx: &Ctx,
     first: &FirstStage,
-    link: Option<&mut Link>,
     state: Option<MasterKdfState>,
     cache: Cache,
     masters: Masters,
@@ -661,7 +659,7 @@ pub(crate) fn upgrade_after_password(
     let Some(state) = state else {
         return (masters, cache);
     };
-    if let Err(e) = upgrade_master_kdf(ctx, first, state, link, SWITCH_BODY_LIMIT) {
+    if let Err(e) = upgrade_master_kdf(ctx, first, state, SWITCH_BODY_LIMIT) {
         eprintln!(
             "警告: 鍵導出のコストを上げられませんでした（{e:#}）。今のパラメータのまま使います。次にマスターパスワードを入力したときにやり直します"
         );
@@ -716,11 +714,9 @@ pub(crate) fn upgrade_master_kdf(
     ctx: &Ctx,
     first: &FirstStage,
     mut state: MasterKdfState,
-    mut link: Option<&mut Link>,
     body_limit: usize,
 ) -> anyhow::Result<Option<Cache>> {
     let home = &ctx.home;
-    let mut settled = false;
     for _ in 0..SWITCH_ROUNDS {
         let Some(target) = state.master_kdf_target.map(|t| t.cost()) else {
             return Ok(None);
@@ -808,12 +804,11 @@ pub(crate) fn upgrade_master_kdf(
                         "master_key_changed" | "kdf_up_to_date" | "kdf_target_changed"
                         | "version_conflict",
                     ) => {}
-                    Some("rotation_pending") if !settled => {
-                        settled = true;
-                        let gen_master = masters
-                            .get(expected)
-                            .context("今の世代の Master Key がありません")?;
-                        settle_rotations(ctx, &account, gen_master, &masters, link.as_deref_mut())?;
+                    Some("rotation_pending") => {
+                        // 保留中の Vault Key のローテーションは、この端末からは終えも取りやめもしない
+                        // （ほかの端末が進めているかもしれない）。切り替えを見送り、案内する。
+                        refresh_master_kdf(home)?;
+                        return Err(pending_rotations_error(home, &account, &cache));
                     }
                     _ => {
                         // 結果が分からない。候補は残し、サーバの値で確かめられれば片付ける。
@@ -922,70 +917,24 @@ fn send_switch(
     })
 }
 
-/// 保留中の Vault Key のローテーションを片付ける（ADR 0012 の 5-2。サーバは保留中のあいだ切り替えを
-/// 断る）。続きから終えられるもの（始めたあとに Vault が変わっていない）は終え、終えられないものは
-/// 取りやめる。どちらも Vault への書き込みなので、エージェントの方式では承認させる。
-fn settle_rotations(
-    ctx: &Ctx,
-    account: &Account,
-    master: &MasterKey,
-    masters: &Masters,
-    mut link: Option<&mut Link>,
-) -> anyhow::Result<()> {
-    // 最新の Vault と照らす（古いキャッシュで、ほかの端末が新しい版から始めたローテーションを
-    // 続けられないと取り違えない）。
-    let (cache, _) = sync_now(&ctx.home, account)?;
-    for v in cache.vaults.values() {
-        let Some(p) = with_api(&ctx.home, account, |api| api.rotation(&v.id))? else {
-            continue;
-        };
-        if let Some(link) = link.as_deref_mut() {
-            link.authorize(&v.id, None, "write")?;
-        }
-        let next_epoch = v.key_epoch.checked_add(1).context("鍵の世代が不正です")?;
-        if p.base_version > v.version {
-            // 手元のキャッシュより新しい版から始まった（同期のあとに始まった）。取りやめない。
-            continue;
-        }
-        let resumable = p.key_epoch == next_epoch && p.base_version == v.version;
-        let new = resumable
-            .then(|| {
-                let wrapped: serk_core::Envelope = p.wrapped_key.parse().ok()?;
-                let epoch = u64::try_from(next_epoch).ok()?;
-                serk_core::unwrap_vault_key(master, &v.id, epoch, &wrapped).ok()
-            })
-            .flatten();
-        match new {
-            Some(new) => {
-                eprintln!(
-                    "鍵導出を切り替える前に、途中で止まっている Vault {} の鍵のローテーションを終えます",
-                    v.id
-                );
-                let old = keys::open_vault_key_any(Some(&ctx.home), masters, v)?;
-                crate::items::run_rotation(
-                    ctx,
-                    account,
-                    master,
-                    v,
-                    &old,
-                    &new,
-                    &p.rotation_id,
-                    next_epoch,
-                )?;
-            }
-            None => {
-                eprintln!(
-                    "鍵導出を切り替える前に、続けられない Vault {} の鍵のローテーションを取りやめます",
-                    v.id
-                );
-                // 確かめたローテーションだけを取りやめる（そのあとに別の端末が始め直したものは消さない）。
-                with_api(&ctx.home, account, |api| {
-                    api.abort_rotation(&v.id, Some(&p.rotation_id))
-                })?;
-            }
-        }
-    }
-    Ok(())
+/// 保留中の Vault Key のローテーションがあるので切り替えを見送ったことと、次にすることの案内
+/// （ADR 0012 の 5-2。サーバは保留中のあいだ切り替えを断る）。
+fn pending_rotations_error(home: &Home, account: &Account, cache: &Cache) -> anyhow::Error {
+    let pending: Vec<&str> = cache
+        .vaults
+        .values()
+        .filter(|v| with_api(home, account, |api| api.rotation(&v.id)).is_ok_and(|p| p.is_some()))
+        .map(|v| v.id.as_str())
+        .collect();
+    let which = if pending.is_empty() {
+        String::new()
+    } else {
+        format!("（Vault: {}）", pending.join(", "))
+    };
+    anyhow::anyhow!(
+        "Vault の鍵のローテーションが途中{which}なので、鍵導出の切り替えを見送りました。\
+         `serk vault rotate-key <vault>` で終えるか `--abort` で取りやめてから、もう一度 `serk unlock` してください"
+    )
 }
 
 /// 導出した鍵が正しいかを確かめる。Vault があればその鍵を取り出して確かめ、1 つも無ければ
@@ -1113,9 +1062,9 @@ fn agent_master(
     ctx: &Ctx,
     link: &mut Link,
     account: &Account,
-    cache: &Cache,
+    cache: Cache,
     ask_secret_key: bool,
-) -> anyhow::Result<(FirstStage, Masters, SecretKey)> {
+) -> anyhow::Result<(FirstStage, Masters, SecretKey, Cache)> {
     let password = read_password(ctx, false)?;
     let sealed = account
         .agent
@@ -1134,8 +1083,37 @@ fn agent_master(
     drop(password);
     // 同期で取り込んだ世代を含める（ディスクを読み直す）。
     let masters = Masters::derive(&first, &ctx.home.account()?)?;
-    verify_derived(ctx, account, &first, &masters, cache)?;
-    Ok((first, masters, sk))
+    let (masters, cache) = verify_derived_fresh(ctx, account, &first, masters, cache)?;
+    Ok((first, masters, sk, cache))
+}
+
+/// 鍵を確かめる。失敗したら、`cache.lock` の中でディスクのキャッシュと `kdf_known` を同じ時点で
+/// 読み直し、確かめ直す。読み込みのあいだに、ほかのプロセスが同期して新しいキャッシュを保存し、
+/// 旧い世代を消していることがある（ADR 0012 の 6-1）。確かめ直せたら、その組を返す。
+pub(crate) fn verify_derived_fresh(
+    ctx: &Ctx,
+    account: &Account,
+    first: &FirstStage,
+    masters: Masters,
+    cache: Cache,
+) -> anyhow::Result<(Masters, Cache)> {
+    let Err(e) = verify_derived(ctx, account, first, &masters, &cache) else {
+        return Ok((masters, cache));
+    };
+    let (disk_cache, disk_account) = {
+        let _guard = ctx.home.lock_cache()?;
+        (ctx.home.load_cache()?, ctx.home.account()?)
+    };
+    if disk_cache == cache && masters.derived_from(&disk_account) {
+        return Err(e);
+    }
+    let masters = if masters.derived_from(&disk_account) {
+        masters
+    } else {
+        Masters::derive(first, &disk_account)?
+    };
+    verify_derived(ctx, &disk_account, first, &masters, &disk_cache).map_err(|_| e)?;
+    Ok((masters, disk_cache))
 }
 
 fn is_missing_key(e: &anyhow::Error) -> bool {
@@ -1173,7 +1151,7 @@ pub fn master_key(
         Mode::Keyring => keyring_masters(account)?,
         Mode::Agent => {
             let mut link = link_for(ctx, account)?;
-            agent_master(ctx, &mut link, account, cache, false)?.1
+            agent_master(ctx, &mut link, account, cache.clone(), false)?.1
         }
     };
     let current = CurrentMaster {
@@ -1242,8 +1220,8 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             let first = first_stage(&account.kdf_params()?, &password, &sk)?;
             drop(password);
             let masters = Masters::derive(&first, &account)?;
-            verify_derived(ctx, &account, &first, &masters, &cache)?;
-            let (masters, _) = upgrade_after_password(ctx, &first, None, state, cache, masters);
+            let (masters, cache) = verify_derived_fresh(ctx, &account, &first, masters, cache)?;
+            let (masters, _) = upgrade_after_password(ctx, &first, state, cache, masters);
             drop(first);
             keyring_unlock(&account, &masters, &sk, timeout)?;
             println!(
@@ -1259,6 +1237,8 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             let stale = cfg.stale_vaults(&cache);
             // 第 2 段を目標に上げるには、マスターパスワードが要る（ADR 0012 の 2 節）。
             let switch = state.as_ref().is_some_and(masterkdf::wants_switch);
+            // 切り替えだけが理由か（預けた鍵も名前も、Secret Key の控えもそのまま使える）。
+            let only_switch = !rekey && stale.is_empty() && cfg.sealed_secret_key.is_some();
             if rekey || switch || !stale.is_empty() || cfg.sealed_secret_key.is_none() {
                 if switch && !rekey {
                     eprintln!(
@@ -1271,21 +1251,32 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                         stale.len()
                     );
                 }
-                let (first, masters, sk) = agent_master(ctx, &mut link, &account, &cache, rekey)?;
-                let (masters, cache) =
-                    upgrade_after_password(ctx, &first, Some(&mut link), state, cache, masters);
+                let (first, masters, sk, cache) =
+                    agent_master(ctx, &mut link, &account, cache, rekey)?;
+                let (masters, cache) = upgrade_after_password(ctx, &first, state, cache, masters);
                 drop(first);
                 let mut account = ctx.home.account()?;
-                deposit_keys(
-                    &ctx.home,
-                    &mut link,
-                    &mut account,
-                    &masters,
-                    Some(&sk),
-                    &cache,
-                )?;
-                ctx.home.save_account(&account)?;
-                println!("解錠し、エージェントに Vault の鍵を預けました。");
+                // 切り替えだけが理由で、預けた記録がキャッシュと一致していれば、預け直さない
+                // （端末鍵を作り直さない。Vault Key と名前は切り替えで変わらない。ADR 0012 の 6 節）。
+                if only_switch
+                    && account
+                        .agent
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.stale_vaults(&cache).is_empty())
+                {
+                    println!("解錠しました（エージェントに預けた鍵は、そのまま使います）。");
+                } else {
+                    deposit_keys(
+                        &ctx.home,
+                        &mut link,
+                        &mut account,
+                        &masters,
+                        Some(&sk),
+                        &cache,
+                    )?;
+                    ctx.home.save_account(&account)?;
+                    println!("解錠し、エージェントに Vault の鍵を預けました。");
+                }
             } else {
                 println!(
                     "解錠しました（エージェントが復元した鍵: {} 個）。",

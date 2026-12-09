@@ -144,8 +144,11 @@ impl Masters {
 
     /// `account` の `kdf_known` の各世代と候補の Master Key を作る。
     pub fn derive(first: &FirstStage, account: &Account) -> anyhow::Result<Self> {
-        let mut keys = Vec::new();
-        for k in account.known_generations() {
+        let known = account.known_generations();
+        // 鍵を入れる前に要る容量を取る（伸ばすときの再確保で、移動前の領域に鍵を残さない）。
+        let mut keys =
+            Vec::with_capacity(known.len() + usize::from(account.kdf_candidate.is_some()));
+        for k in known {
             keys.push((
                 Some(k.generation),
                 master_for(first, k.master_kdf.as_ref())?,
@@ -207,7 +210,7 @@ impl Masters {
         if rest.is_empty() || rest.len() % 41 != 0 {
             return Err(bad());
         }
-        let mut keys = Vec::new();
+        let mut keys = Vec::with_capacity(rest.len() / 41);
         for chunk in rest.chunks_exact(41) {
             let mut g = [0u8; 8];
             g.copy_from_slice(&chunk[1..9]);

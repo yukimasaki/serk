@@ -191,29 +191,14 @@ pub async fn get_one(
     Ok(Json(out))
 }
 
-#[derive(Deserialize)]
-pub struct AbortQuery {
-    /// 取りやめるローテーションの ID。付けたときは、今の保留中のものと同じときだけ取りやめる
-    /// （確かめたあとに別の端末が始め直したローテーションを消さない）。
-    #[serde(default)]
-    pub rotation_id: Option<String>,
-}
-
 /// 保留中のローテーションを取りやめる（送り済みの暗号文も消す）。
-///
-/// `rotation_id` を付けると、今の保留中のものと違えば 409 `rotation_changed`、無ければ
-/// 409 `no_rotation`（照合と削除は同じトランザクション）。
 pub async fn abort(
     State(state): State<AppState>,
     user: AuthUser,
     Path(vault_id): Path<String>,
-    axum::extract::Query(q): axum::extract::Query<AbortQuery>,
 ) -> ApiResult<StatusCode> {
     let mut tx = db::begin_write(&state.pool).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
-    if let Some(requested) = &q.rotation_id {
-        check_rotation_id(pending(&mut tx, vpk).await?.as_ref(), requested)?;
-    }
     sqlx::query("DELETE FROM vault_rotations WHERE vault_pk = ?")
         .bind(vpk)
         .execute(&mut *tx)

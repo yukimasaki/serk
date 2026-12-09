@@ -371,8 +371,7 @@ fn out_of_range_target_is_not_used_for_a_switch() {
             parallelism: 1,
         }),
     };
-    let out =
-        session::upgrade_master_kdf(&ctx, &first, state, None, session::SWITCH_BODY_LIMIT).unwrap();
+    let out = session::upgrade_master_kdf(&ctx, &first, state, session::SWITCH_BODY_LIMIT).unwrap();
     assert!(out.is_none());
     f.reload();
     assert_eq!(f.account.kdf_candidate, None);
@@ -476,7 +475,7 @@ fn large_switches_are_staged_in_batches() {
     let limit = 1024 + one * 2 + 2;
     assert!(session::split_rewraps(&rewraps, limit).unwrap().len() >= 2);
 
-    let cache = session::upgrade_master_kdf(&ctx, &first, state, None, limit)
+    let cache = session::upgrade_master_kdf(&ctx, &first, state, limit)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -513,65 +512,6 @@ fn split_rewraps_keeps_each_body_under_the_limit() {
     assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 3));
     // 空でも、確定のための 1 つのまとまりを返す。
     assert_eq!(session::split_rewraps(&[], limit).unwrap().len(), 1);
-}
-
-/// 保留中の Vault Key のローテーションがあれば、終えてから切り替える（サーバは保留中のあいだ断る）。
-#[test]
-fn pending_rotation_is_finished_before_the_switch() {
-    if crate::keyring::keyring_unavailable() {
-        return;
-    }
-    let mut f = Fixture::new(Mode::Keyring);
-    let vid = f.create_vault("dev");
-    let (iid, _) = f.create_item(&vid, "api");
-    let pending = crate::flow_tests::begin_pending_rotation(&f, &vid).0;
-    f.raise_target(TARGET);
-
-    let sk = f.sk_text();
-    let ctx = f.ctx(Scripted::new(&[PASSWORD, &sk]));
-    session::login(&ctx, args(&f.server.url)).unwrap();
-
-    assert_eq!(
-        f.server.scalar("SELECT master_key_generation FROM users"),
-        1
-    );
-    assert_eq!(f.server.scalar("SELECT count(*) FROM vault_rotations"), 0);
-    let v = f.home.load_cache().unwrap().vaults[&vid].clone();
-    assert_eq!(v.key_epoch, 2, "保留中のローテーションを終えた");
-    let first = first_stage(&f);
-    let masters = Masters::derive(&first, &f.home.account().unwrap()).unwrap();
-    let key = crate::keys::open_vault_key_any(None, &masters, &v).unwrap();
-    assert_eq!(key, pending);
-    assert_eq!(read_title(&ctx, "dev", &iid).unwrap(), "api");
-}
-
-/// 続けられないローテーション（始めたあとに Vault が変わった）は取りやめてから切り替える。
-#[test]
-fn stale_pending_rotation_is_aborted_before_the_switch() {
-    if crate::keyring::keyring_unavailable() {
-        return;
-    }
-    let mut f = Fixture::new(Mode::Keyring);
-    let vid = f.create_vault("dev");
-    crate::flow_tests::begin_pending_rotation(&f, &vid);
-    // 始めたあとに Vault の版が進んだ（名前の変更など）。
-    f.server.exec(
-        "UPDATE vaults SET version = (SELECT sync_seq + 1 FROM users), \
-         sync_cursor = (SELECT sync_seq + 1 FROM users) WHERE id = ?",
-        &[&vid],
-    );
-    f.server
-        .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
-    f.raise_target(TARGET);
-
-    let ctx = f.ctx(Scripted::new(&[PASSWORD, &f.sk_text()]));
-    session::login(&ctx, args(&f.server.url)).unwrap();
-    assert_eq!(
-        f.server.scalar("SELECT master_key_generation FROM users"),
-        1
-    );
-    assert_eq!(f.server.scalar("SELECT count(*) FROM vault_rotations"), 0);
-    assert_eq!(f.home.load_cache().unwrap().vaults[&vid].key_epoch, 1);
 }
 
 /// エージェントの方式：パスワードを入れた解錠で切り替わり、預けた Vault Key は変わらないので、
@@ -619,7 +559,7 @@ fn agent_mode_switches_and_does_not_ask_to_redeposit() {
 fn agent_mode_unlock_asks_the_password_to_switch_first() {
     let mut f = Fixture::new(Mode::Keyring);
     let vid = f.create_vault("dev");
-    let _fake = f.use_fake_agent();
+    let fake = f.use_fake_agent();
     f.raise_target(TARGET);
     let p = Scripted::new(&[PASSWORD]);
     let ctx = f.ctx(p.clone());
@@ -633,6 +573,12 @@ fn agent_mode_unlock_asks_the_password_to_switch_first() {
     assert_eq!(account.newest_known().generation, 1);
     let cache = f.home.load_cache().unwrap();
     assert!(account.agent.unwrap().stale_vaults(&cache).is_empty());
+    // 切り替えだけが理由なので、預け直さない（端末鍵も作り直さない。lead の判断 4）。
+    assert!(
+        !fake.log().iter().any(|l| l.starts_with("store_key")),
+        "{:?}",
+        fake.log()
+    );
     let first = first_stage(&f);
     let masters = Masters::derive(&first, &f.home.account().unwrap()).unwrap();
     crate::keys::open_vault_key_any(None, &masters, &cache.vaults[&vid]).unwrap();
@@ -750,7 +696,7 @@ fn upgrade_returns_the_cache_that_matches_the_keys() {
     let masters = f.masters();
     let ctx = f.ctx(Scripted::new(&[]));
     let (masters, cache) =
-        session::upgrade_after_password(&ctx, &first, None, Some(state), stale_cache, masters);
+        session::upgrade_after_password(&ctx, &first, Some(state), stale_cache, masters);
     crate::keys::open_vault_key_any(None, &masters, &cache.vaults[&vid]).unwrap();
     assert_eq!(
         f.server.scalar("SELECT master_key_generation FROM users"),
@@ -810,67 +756,6 @@ fn cache_of_an_unknown_older_generation_is_not_saved() {
     );
 }
 
-/// Codex レビュー 2 回目 P2：切り替えの同期のあとに、ほかの端末が新しい版からローテーションを
-/// 始めても、古いキャッシュを根拠に取りやめず、最新の Vault と照らして終える。
-#[test]
-fn rotation_begun_after_the_sync_is_not_aborted() {
-    if crate::keyring::keyring_unavailable() {
-        return;
-    }
-    let mut f = Fixture::new(Mode::Keyring);
-    let vid = f.create_vault("dev");
-    f.raise_target(TARGET);
-    // 送る直前に、ほかの端末が Vault の版を進め、その版からローテーションを始めた。
-    let server = f.server.handle();
-    let (home, account, master) = (f.home.clone(), f.account.clone(), f.master.clone());
-    let v2 = vid.clone();
-    session::BEFORE_SWITCH.with(|h| {
-        *h.borrow_mut() = Some(Box::new(move || {
-            server.exec(
-                "UPDATE vaults SET version = (SELECT sync_seq + 1 FROM users), \
-                 sync_cursor = (SELECT sync_seq + 1 FROM users) WHERE id = ?",
-                &[&v2],
-            );
-            server.exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
-            let mut cache = crate::state::Cache::default();
-            let mut known = crate::state::KnownRevisions::default();
-            session::with_api(&home, &account, |api| {
-                crate::sync::sync(api, &mut cache, &mut known)
-            })
-            .unwrap();
-            let v = cache.vaults[&v2].clone();
-            let vk = crate::keys::unwrap_vault_key_unchecked(&master, &v).unwrap();
-            let pending = serk_core::generate_vault_key().unwrap();
-            let wrapped = serk_core::wrap_vault_key(&master, &v2, 2, &pending).unwrap();
-            let meta: serk_core::Envelope = v.encrypted_metadata.parse().unwrap();
-            let meta = serk_core::decrypt_vault_metadata(&vk, &v2, &meta).unwrap();
-            let meta = serk_core::encrypt_vault_metadata(&pending, &v2, &meta).unwrap();
-            session::with_api(&home, &account, |api| {
-                api.begin_rotation(
-                    &v2,
-                    v.version,
-                    2,
-                    &wrapped.to_string(),
-                    &meta.to_string(),
-                    0,
-                )
-            })
-            .unwrap();
-        }));
-    });
-    let ctx = f.ctx(Scripted::new(&[PASSWORD, &f.sk_text()]));
-    session::login(&ctx, args(&f.server.url)).unwrap();
-    assert_eq!(
-        f.server.scalar("SELECT master_key_generation FROM users"),
-        1
-    );
-    assert_eq!(
-        f.home.load_cache().unwrap().vaults[&vid].key_epoch,
-        2,
-        "取りやめずに終えた"
-    );
-}
-
 /// Codex レビュー 2 回目 P2：鍵を導出したあとに、ほかのプロセスが新しい世代を同期していたら、
 /// 導出し直して、キャッシュと同じ世代の鍵を返す。
 #[test]
@@ -892,7 +777,7 @@ fn keys_are_rederived_when_another_process_took_a_new_generation() {
         .unwrap();
     let ctx = f.ctx(Scripted::new(&[]));
     let (masters, cache) =
-        session::upgrade_after_password(&ctx, &first, None, Some(state), cache, masters);
+        session::upgrade_after_password(&ctx, &first, Some(state), cache, masters);
     crate::keys::open_vault_key_any(None, &masters, &cache.vaults[&vid]).unwrap();
 }
 
@@ -931,4 +816,77 @@ fn agent_keys_use_the_records_updated_by_the_sync() {
         keys.vault_name(&cache.vaults[&vid]).unwrap().as_deref(),
         Some("dev")
     );
+}
+
+/// 保留中の Vault Key のローテーションがあれば、この端末からは終えも取りやめもせず、切り替えを
+/// 見送って案内する（lead の判断 1・2）。ログインは今のパラメータのまま成功する。
+#[test]
+fn pending_rotation_postpones_the_switch_with_guidance() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "api");
+    crate::flow_tests::begin_pending_rotation(&f, &vid);
+    f.raise_target(TARGET);
+
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, &f.sk_text()]));
+    session::login(&ctx, args(&f.server.url)).unwrap();
+    assert_eq!(
+        f.server.scalar("SELECT master_key_generation FROM users"),
+        0
+    );
+    assert_eq!(f.server.scalar("SELECT count(*) FROM vault_rotations"), 1);
+    assert_eq!(f.home.account().unwrap().kdf_candidate, None);
+    assert_eq!(read_title(&ctx, "dev", &iid).unwrap(), "api");
+
+    let first = first_stage(&f);
+    let state = session::fetch_master_kdf(&f.home, &f.account)
+        .unwrap()
+        .unwrap();
+    let err =
+        session::upgrade_master_kdf(&ctx, &first, state, session::SWITCH_BODY_LIMIT).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("serk vault rotate-key"), "{msg}");
+    assert!(msg.contains(&vid), "{msg}");
+    assert_eq!(f.server.scalar("SELECT count(*) FROM vault_rotations"), 1);
+    assert_eq!(f.home.account().unwrap().kdf_candidate, None);
+}
+
+/// 鍵を確かめるのに失敗したら、ディスクのキャッシュと `kdf_known` を読み直して確かめ直す
+/// （読み込みのあいだに、ほかのプロセスが同期して旧い世代を消した。lead の判断 3）。
+#[test]
+fn verification_rereads_the_cache_and_generations_when_it_fails() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.raise_target(TARGET);
+    let stale_cache = f.home.load_cache().unwrap();
+    let b = device(&f, "b", &[PASSWORD, &f.sk_text()]);
+    session::login(&b, args(&f.server.url)).unwrap();
+    // ほかのプロセスが同期して、新しいキャッシュを保存し、旧い世代を消した。
+    session::sync_now(&f.home, &f.account).unwrap();
+    let account = f.home.account().unwrap();
+    assert_eq!(account.known_generations().len(), 1);
+
+    let first = first_stage(&f);
+    let masters = Masters::derive(&first, &account).unwrap();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let (masters, cache) =
+        session::verify_derived_fresh(&ctx, &account, &first, masters, stale_cache).unwrap();
+    crate::keys::open_vault_key_any(None, &masters, &cache.vaults[&vid]).unwrap();
+
+    // 読み直しても違う（パスワードの誤り）なら、そのまま断る。
+    let wrong =
+        serk_core::derive_first_stage(b"wrong password", &f.sk, &account.kdf_params().unwrap())
+            .unwrap();
+    let wrong_masters = Masters::derive(&wrong, &account).unwrap();
+    let Err(err) = session::verify_derived_fresh(&ctx, &account, &wrong, wrong_masters, cache)
+    else {
+        panic!("違うパスワードを受け付けた");
+    };
+    assert!(format!("{err:#}").contains("違います"), "{err:#}");
 }

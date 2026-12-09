@@ -149,14 +149,6 @@ impl TestServer {
         });
     }
 
-    /// 別の場所（テストのフック）から DB に SQL を流すための持ち手。
-    pub fn handle(&self) -> ServerHandle {
-        ServerHandle {
-            pool: self.pool.clone(),
-            rt: self.rt.handle().clone(),
-        }
-    }
-
     /// サーバの DB から 1 つの整数を読む。
     pub fn scalar(&self, sql: &str) -> i64 {
         self.rt.block_on(async {
@@ -168,25 +160,6 @@ impl TestServer {
     }
 
     /// サーバの DB に SQL を直接流す（悪意のあるサーバを真似るテスト用）。
-    pub fn exec(&self, sql: &str, binds: &[&str]) {
-        self.rt.block_on(async {
-            let mut q = sqlx::query(sql);
-            for b in binds {
-                q = q.bind(*b);
-            }
-            q.execute(&self.pool).await.unwrap();
-        });
-    }
-}
-
-/// [`TestServer::handle`]。
-#[derive(Clone)]
-pub struct ServerHandle {
-    pool: sqlx::SqlitePool,
-    rt: tokio::runtime::Handle,
-}
-
-impl ServerHandle {
     pub fn exec(&self, sql: &str, binds: &[&str]) {
         self.rt.block_on(async {
             let mut q = sqlx::query(sql);

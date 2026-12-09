@@ -3293,31 +3293,6 @@ async fn rotation_can_be_aborted_restarted_and_goes_stale_on_metadata_changes() 
     assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
     assert_eq!(res.body["error"], "rotation_stale");
     assert_eq!(vault_info(&app, &token, "v").await["key_epoch"], 1);
-
-    // ID を付けた取りやめは、今の保留中のローテーションのときだけ消す（#55）。
-    let (_, res) = begin_rotation(&app, &c, &token, "v", 2).await;
-    let id = res.body["rotation_id"].as_str().unwrap().to_owned();
-    let abort = |rotation_id: String| {
-        let app = &app;
-        let token = &token;
-        async move {
-            app.call(
-                Method::DELETE,
-                &format!("/api/v1/vaults/v/rotation?rotation_id={rotation_id}"),
-                Some(token),
-                None,
-                None,
-            )
-            .await
-        }
-    };
-    let res = abort("other".into()).await;
-    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
-    assert_eq!(res.body["error"], "rotation_changed");
-    let res = abort(id.clone()).await;
-    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
-    let res = abort(id).await;
-    assert_eq!(res.body["error"], "no_rotation");
 }
 
 /// 2 つの端末が同時にローテーションを始めても、先に始めた端末の暗号文を、あとから始めた端末の
