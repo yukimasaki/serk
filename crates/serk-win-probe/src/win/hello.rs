@@ -24,7 +24,8 @@ use windows::core::{Array, HSTRING};
 use super::KEY_NAME;
 use super::svc::key_status_name;
 use super::util::{INSTALL_DIR_LABEL, program_data_dir, verify_admin_only, win_err};
-use crate::report::{Report, Verdict, fingerprint, split_der_certificates};
+use crate::certs::parse_chain;
+use crate::report::{Report, Verdict, fingerprint};
 
 /// 昇格したプロセスが作った鍵の公開鍵の指紋を置くファイル（`%ProgramData%\serk-probe` の下）。
 /// 公開鍵の指紋なので秘密ではない。利用者は読めるだけで書けない。
@@ -436,22 +437,27 @@ fn attestation(r: &mut Report, cred: &KeyCredential) {
             chain.len()
         ),
     );
-    let Some(certs) = split_der_certificates(&chain) else {
-        return r.add(
-            Verdict::Info,
-            "6-3",
-            format!(
-                "証明書の並びを DER の証明書の連なりとして読めない（先頭のバイト 0x{:02x}）",
-                chain.first().copied().unwrap_or(0)
-            ),
-        );
+    let parsed = match parse_chain(&chain) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            return r.add(Verdict::Info, "6-3", format!("証明書の並びを読めない: {e}"));
+        }
+    };
+    let order = if parsed.leaf_known {
+        "先頭を末端の証明書にして並べた"
+    } else {
+        "末端の証明書を 1 つに決められないので、元の順のまま"
     };
     r.add(
         Verdict::Info,
         "6-3",
-        format!("証明書の並びは DER の証明書 {} 枚", certs.len()),
+        format!(
+            "証明書の並びは {}、証明書 {} 枚（{order}）",
+            parsed.format.label(),
+            parsed.certs.len()
+        ),
     );
-    verify_chain(r, &certs);
+    verify_chain(r, &parsed.certs, parsed.leaf_known);
     r.add(
         Verdict::Manual,
         "6-5",
@@ -476,8 +482,10 @@ fn cert_name(ctx: *const CERT_CONTEXT, flags: u32) -> String {
     if s.is_empty() { "(空)".into() } else { s }
 }
 
-/// 証明書をメモリのストアに入れ、先頭の証明書から Windows の信頼する証明書までの並びを作らせる。
-fn verify_chain(r: &mut Report, certs: &[&[u8]]) {
+/// 証明書をメモリのストアに入れ、先頭の証明書（末端の証明書）から Windows の信頼する証明書までの
+/// 並びを作らせる。末端の証明書を 1 つに決められていなければ（`leaf_known` が偽）、証明書の名前だけを
+/// 書き、6-4 は UNVERIFIED にする（先頭が信頼済みのルートだと、末端を調べずに信頼できると出るため）。
+fn verify_chain(r: &mut Report, certs: &[&[u8]], leaf_known: bool) {
     // SAFETY: 作ったストア・コンテキスト・チェーンは、この関数の終わりで解放する
     unsafe {
         let store = match CertOpenStore(
@@ -524,7 +532,13 @@ fn verify_chain(r: &mut Report, certs: &[&[u8]]) {
                 ),
             }
         }
-        if !leaf.is_null() {
+        if !leaf_known {
+            r.add(
+                Verdict::Unverified,
+                "6-4",
+                "末端の証明書を 1 つに決められないので、チェーンを確かめていない",
+            );
+        } else if !leaf.is_null() {
             let para = CERT_CHAIN_PARA {
                 cbSize: size_of::<CERT_CHAIN_PARA>() as u32,
                 ..Default::default()
@@ -538,7 +552,7 @@ fn verify_chain(r: &mut Report, certs: &[&[u8]]) {
                         Verdict::Info,
                         "6-4",
                         format!(
-                            "先頭の証明書からのチェーン：TrustStatus.dwErrorStatus = 0x{status:08x}（0 なら Windows の信頼する証明書までつながる。0x20 は信頼されていないルート）"
+                            "末端の証明書からのチェーン：TrustStatus.dwErrorStatus = 0x{status:08x}（0 なら Windows の信頼する証明書までつながる。0x20 は信頼されていないルート）"
                         ),
                     );
                     CertFreeCertificateChain(chain);
@@ -550,6 +564,8 @@ fn verify_chain(r: &mut Report, certs: &[&[u8]]) {
                     win_err("CertGetCertificateChain", &e),
                 ),
             }
+        }
+        if !leaf.is_null() {
             let _ = CertFreeCertificateContext(Some(leaf));
         }
         let _ = CertCloseStore(Some(store), 0);
