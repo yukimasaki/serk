@@ -1,4 +1,6 @@
 import { useState, type FormEvent } from "react";
+import { Button } from "@/components/m3e/button";
+import { TextField } from "@/components/m3e/text-field";
 import type { VaultDeletionTarget, VaultEntry } from "../vault/session";
 
 /** 名前の変更の結果。`conflict` はほかの端末で変更されていた（最新の名前は取り直してある）。 */
@@ -35,20 +37,21 @@ export function VaultHeader({
       if (result !== "error") setEditing(null);
     };
     return (
-      <form className="vault-header" onSubmit={submit}>
-        <input
-          aria-label="Vault 名"
+      <form className="flex flex-wrap items-center gap-2 px-3 pb-2 min-[1100px]:px-5" onSubmit={submit}>
+        <TextField
+          label="Vault 名"
           required
           autoFocus
+          containerClassName="w-auto min-w-0 flex-1"
           value={editing.name}
           onChange={(e) => setEditing({ ...editing, name: e.target.value })}
         />
-        <button type="submit" className="primary small" disabled={busy || editing.name.trim() === ""}>
+        <Button type="submit" disabled={busy || editing.name.trim() === ""}>
           保存
-        </button>
-        <button type="button" className="small" disabled={busy} onClick={() => setEditing(null)}>
+        </Button>
+        <Button type="button" variant="text" disabled={busy} onClick={() => setEditing(null)}>
           キャンセル
-        </button>
+        </Button>
       </form>
     );
   }
@@ -85,30 +88,30 @@ export function VaultHeader({
   };
 
   return (
-    <div className="vault-header">
-      <h2 className="vault-name">{name ?? "（復号できません）"}</h2>
+    <div className="flex flex-wrap items-center gap-1 px-3 pb-2 min-[1100px]:px-5">
+      <h2 className="mr-auto min-w-0 truncate px-1 text-title-large">{name ?? "（復号できません）"}</h2>
       {name !== null && (
-        <button
-          type="button"
-          className="small"
+        <Button
+          variant="text"
+          size="sm"
           disabled={busy}
           onClick={() => setEditing({ name, baseVersion: vault.server.version })}
         >
           名前を変更
-        </button>
+        </Button>
       )}
       {name !== null && (
-        <button type="button" className="small" disabled={busy} onClick={rotate}>
+        <Button variant="text" size="sm" disabled={busy} onClick={rotate}>
           {progress
             ? progress.total > 0
               ? `ローテーション中（${progress.done}/${progress.total}）`
               : "ローテーション中"
             : "鍵をローテーション"}
-        </button>
+        </Button>
       )}
-      <button type="button" className="small danger" disabled={busy} onClick={remove}>
+      <Button variant="text" size="sm" className="text-error" disabled={busy} onClick={remove}>
         Vault を削除
-      </button>
+      </Button>
     </div>
   );
 }

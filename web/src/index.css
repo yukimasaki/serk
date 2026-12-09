@@ -45,8 +45,8 @@ textarea {
 }
 
 /* 作り直した画面の M3E の部品（data-slot を持つ）には、ここの要素の決まりを当てない。
-   :where() で包み、詳細度を要素 1 つのままにする（.nav-item などのクラスの決まりが勝つように） */
-input:where(:not([data-slot="text-field"] input)),
+   :where() で包み、詳細度を要素 1 つのままにする（.item-row などのクラスの決まりが勝つように） */
+input:where(:not([data-slot="text-field"] input, [data-slot])),
 select,
 textarea {
   width: 100%;
@@ -56,7 +56,7 @@ textarea {
   background: var(--legacy-surface);
 }
 
-input:where(:not([data-slot="text-field"] input)):focus-visible,
+input:where(:not([data-slot="text-field"] input, [data-slot])):focus-visible,
 select:focus-visible,
 textarea:focus-visible,
 button:where(:not([data-slot])):focus-visible {
@@ -166,14 +166,6 @@ button.link {
 
 /* ---- Vault の画面 ---- */
 
-.topbar-user {
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .banner {
   display: flex;
   justify-content: space-between;
@@ -187,24 +179,6 @@ button.link {
   background: none;
 }
 
-.sidebar {
-  height: 100%;
-  padding: 1rem 0.6rem;
-  overflow-y: auto;
-  display: grid;
-  align-content: start;
-  gap: 0.5rem;
-}
-
-.sidebar-title {
-  font-size: 0.75rem;
-  color: var(--legacy-muted);
-  padding: 0 0.5rem;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-
-.vault-list,
 .item-list,
 .revision-list,
 .tags {
@@ -213,59 +187,8 @@ button.link {
   padding: 0;
 }
 
-.nav-item {
-  width: 100%;
-  text-align: left;
-  border: none;
-  background: none;
-  padding: 0.4rem 0.6rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.nav-item.active,
 .item-row.active {
   background: var(--legacy-active);
-}
-
-.new-vault {
-  justify-self: start;
-  margin-left: 0.5rem;
-}
-
-.new-vault-form {
-  display: grid;
-  gap: 0.4rem;
-  padding: 0 0.3rem;
-}
-
-.list {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-
-.vault-header {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.8rem 0.8rem 0;
-}
-
-.vault-header input {
-  flex: 1;
-  min-width: 0;
-}
-
-.vault-name {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  font-size: 1rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .settings {
@@ -300,13 +223,6 @@ button.link {
   width: auto;
   min-width: min(8rem, 100%);
   max-width: 100%;
-}
-
-.list-toolbar {
-  display: flex;
-  gap: 0.5rem;
-  padding: 0.8rem;
-  border-bottom: 1px solid var(--legacy-border);
 }
 
 .item-list {

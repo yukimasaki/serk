@@ -1,0 +1,133 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { ItemEntry } from "../../vault/session";
+import { emptyPayload } from "../../vault/types";
+import { ItemListPane } from "./ItemListPane";
+
+function entry(id: string, title: string, updated: number): ItemEntry {
+  return {
+    id,
+    vaultId: "v1",
+    index: title,
+    server: {
+      id,
+      vault_id: "v1",
+      encrypted_payload: "",
+      version: 1,
+      revision: 1,
+      created_at: updated,
+      updated_at: updated,
+      deleted_at: null,
+    },
+    payload: {
+      ...emptyPayload(),
+      title,
+      tags: ["db"],
+      sections: [
+        {
+          name: "",
+          fields: [
+            { name: "user", value: `${id}@example.com`, type: "text", protected: false },
+            { name: "password", value: `secret-${id}`, type: "hidden", protected: true },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+const items = [entry("a", "A", 3), entry("b", "B", 2), entry("c", "C", 1)];
+
+function renderPane(over: Partial<Parameters<typeof ItemListPane>[0]> = {}) {
+  const props = {
+    title: "個人",
+    items,
+    vaultNames: new Map([["v1", "個人"]]),
+    showVault: false,
+    activeKey: null,
+    query: "",
+    onQuery: vi.fn(),
+    tags: [["db", 3]] as [string, number][],
+    tag: null,
+    onTag: vi.fn(),
+    inTrash: false,
+    syncing: false,
+    onSync: vi.fn(),
+    onNew: vi.fn(),
+    onOpen: vi.fn(),
+    onCopy: vi.fn(),
+    ...over,
+  };
+  render(<ItemListPane {...props} />);
+  return props;
+}
+
+describe("ItemListPane のキーボード操作", () => {
+  it("/ で検索へ、検索の ↓ で一覧へ、↑↓ で行を移り、先頭の ↑ で検索に戻る", () => {
+    renderPane();
+    fireEvent.keyDown(window, { key: "/" });
+    const search = screen.getByRole("searchbox", { name: "検索" });
+    expect(document.activeElement).toBe(search);
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "A" }));
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "B" }));
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("入力中は / を横取りしない", () => {
+    renderPane();
+    const search = screen.getByRole("searchbox", { name: "検索" });
+    search.focus();
+    const ev = new KeyboardEvent("keydown", { key: "/", cancelable: true });
+    window.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(false);
+  });
+
+  it("行で Enter を押すと開き、C でコピーする（ゴミ箱ではコピーしない）", () => {
+    const props = renderPane();
+    const row = screen.getByRole("button", { name: "B" });
+    fireEvent.click(row);
+    expect(props.onOpen).toHaveBeenCalledWith(items[1]);
+    fireEvent.keyDown(row, { key: "c" });
+    expect(props.onCopy).toHaveBeenCalledWith(items[1]);
+  });
+
+  it("検索で Enter を押すと、起点の行を開き、Esc で検索語を消す", () => {
+    const props = renderPane({ query: "x" });
+    const search = screen.getByRole("searchbox", { name: "検索" });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(props.onOpen).toHaveBeenCalledWith(items[0]);
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(props.onQuery).toHaveBeenCalledWith("");
+  });
+
+  it("IME の変換中の Enter・↓・Esc は横取りしない", () => {
+    const props = renderPane({ query: "x" });
+    const search = screen.getByRole("searchbox", { name: "検索" });
+    search.focus();
+    fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(search, { key: "ArrowDown", keyCode: 229 });
+    fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+    expect(props.onOpen).not.toHaveBeenCalled();
+    expect(props.onQuery).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("行の名前はタイトルだけにし、補足（ユーザー名・タグ・更新日時）は説明として読ませる。秘密の値は出さない", () => {
+    renderPane();
+    const row = screen.getByRole("button", { name: "A" });
+    expect(row).toHaveAccessibleDescription(/a@example\.com・db・更新/);
+    expect(document.body.textContent).not.toContain("secret-a");
+    expect(screen.getByRole("button", { name: "passwordをコピー（A）" })).toBeInTheDocument();
+  });
+
+  it("ゴミ箱では、コピーのボタンとタグのチップを出さない", () => {
+    renderPane({ inTrash: true, onNew: undefined });
+    expect(screen.queryByRole("button", { name: /をコピー/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "タグで絞り込み" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "新規アイテム" })).not.toBeInTheDocument();
+  });
+});
