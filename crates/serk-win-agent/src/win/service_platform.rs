@@ -23,11 +23,21 @@ fn internal(m: impl Into<String>) -> PlatformError {
 pub struct ServicePlatform {
     /// 確かめた利用者のフォルダ。
     dir: PathBuf,
+    /// `NT SERVICE\serk-agent` の SID（ファイルの所有者と DACL を確かめるのに使う）。
+    service_sid: String,
 }
 
 impl ServicePlatform {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    pub fn new(dir: PathBuf, service_sid: String) -> Self {
+        Self { dir, service_sid }
+    }
+
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, PlatformError> {
+        svcdir::read_file(&self.dir, name, &self.service_sid).map_err(internal)
+    }
+
+    fn write(&self, name: &str, data: &[u8]) -> Result<(), PlatformError> {
+        svcdir::write_file(&self.dir, name, data, &self.service_sid).map_err(internal)
     }
 }
 
@@ -42,7 +52,7 @@ impl Platform for ServicePlatform {
                 ),
             )
         };
-        match svcdir::read_file(&self.dir, UNLOCK_KEY_FILE).map_err(internal)? {
+        match self.read(UNLOCK_KEY_FILE)? {
             Some(bytes) => {
                 let blob = decode_service_unlock_key(&bytes)
                     .ok_or_else(|| unavailable("アンロック鍵のファイルの形式が違います"))?;
@@ -54,22 +64,14 @@ impl Platform for ServicePlatform {
             None => {
                 // 封印した鍵が残っているのにアンロック鍵だけが無いときは、作り直さない
                 // （残っている鍵を二度と復号できなくなるため）
-                if svcdir::read_file(&self.dir, SEALED_FILE)
-                    .map_err(internal)?
-                    .is_some()
-                {
+                if self.read(SEALED_FILE)?.is_some() {
                     return Err(unavailable(&format!(
                         "{SEALED_FILE} があるのに {UNLOCK_KEY_FILE} がありません"
                     )));
                 }
                 let key = generate_unlock_key().map_err(|e| internal(e.to_string()))?;
                 let blob = dpapi::protect(key.as_slice(), None).map_err(internal)?;
-                svcdir::write_file(
-                    &self.dir,
-                    UNLOCK_KEY_FILE,
-                    &encode_service_unlock_key(&blob),
-                )
-                .map_err(internal)?;
+                self.write(UNLOCK_KEY_FILE, &encode_service_unlock_key(&blob))?;
                 Ok(key)
             }
         }
@@ -81,7 +83,7 @@ impl Platform for ServicePlatform {
     }
 
     fn load_sealed(&self) -> Result<Option<SealedFile>, PlatformError> {
-        match svcdir::read_file(&self.dir, SEALED_FILE).map_err(internal)? {
+        match self.read(SEALED_FILE)? {
             Some(bytes) => SealedFile::from_json(&bytes)
                 .map(Some)
                 .map_err(|e| internal(format!("{SEALED_FILE}: {e}"))),
@@ -90,7 +92,7 @@ impl Platform for ServicePlatform {
     }
 
     fn save_sealed(&self, file: &SealedFile) -> Result<(), PlatformError> {
-        svcdir::write_file(&self.dir, SEALED_FILE, &file.to_json()).map_err(internal)
+        self.write(SEALED_FILE, &file.to_json())
     }
 
     /// サービスモードはポリシーの MAC を使わない。

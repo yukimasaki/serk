@@ -18,13 +18,14 @@ use windows::Win32::Security::{
     RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_TYPE_PIPE, GetFileType,
-    PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_TYPE_PIPE, GetFileType, PIPE_ACCESS_DUPLEX,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeInfo,
-    ImpersonateNamedPipeClient, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_SERVER_END, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    GetNamedPipeInfo, ImpersonateNamedPipeClient, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_SERVER_END, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -44,40 +45,55 @@ const PIPE_BUFFER: u32 = 64 * 1024;
 /// `first` が真なら `FILE_FLAG_FIRST_PIPE_INSTANCE` を付け、同名のパイプが既にあれば失敗させる
 /// （別プロセスが先に同名のパイプを作って待ち受ける「パイプの乗っ取り」に気づくため）。
 pub fn accept(name: &str, sd: &SecurityDescriptor, first: bool) -> Result<(File, u32), String> {
+    let h = create_instance(name, sd, first)?;
+    wait_client(h, name, sd)
+}
+
+/// パイプのインスタンスを 1 つ作る（接続はまだ待たない）。`first` は [`accept`] と同じ。
+pub fn create_instance(
+    name: &str,
+    sd: &SecurityDescriptor,
+    first: bool,
+) -> Result<OwnedHandle, String> {
     let wide = HSTRING::from(name);
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0.0,
         bInheritHandle: false.into(),
     };
-    let create = |open_mode: FILE_FLAGS_AND_ATTRIBUTES| {
-        // SAFETY: wide と sa は呼び出しのあいだ生きている
-        let h = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(wide.as_ptr()),
-                open_mode,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                PIPE_BUFFER,
-                PIPE_BUFFER,
-                0,
-                Some(&sa),
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            Err(win_err(
-                "CreateNamedPipeW",
-                &windows::core::Error::from_thread(),
-            ))
-        } else {
-            Ok(OwnedHandle(h))
-        }
-    };
     let mut open_mode = PIPE_ACCESS_DUPLEX;
     if first {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
-    let mut h = create(open_mode)?;
+    // SAFETY: wide と sa は呼び出しのあいだ生きている
+    let h = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(wide.as_ptr()),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            PIPE_BUFFER,
+            PIPE_BUFFER,
+            0,
+            Some(&sa),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        Err(win_err(
+            "CreateNamedPipeW",
+            &windows::core::Error::from_thread(),
+        ))
+    } else {
+        Ok(OwnedHandle(h))
+    }
+}
+
+/// [`create_instance`] で作ったインスタンスで、クライアントの接続を待つ。
+pub fn wait_client(
+    mut h: OwnedHandle,
+    name: &str,
+    sd: &SecurityDescriptor,
+) -> Result<(File, u32), String> {
     loop {
         // SAFETY: h は作ったばかりのパイプのハンドル
         match unsafe { ConnectNamedPipe(h.0, None) } {
@@ -88,7 +104,7 @@ pub fn accept(name: &str, sd: &SecurityDescriptor, first: bool) -> Result<(File,
             // 先に代わりのインスタンスを作ってから閉じ、パイプ名が一瞬でも消えないようにする
             // （消えると、別プロセスが同名のパイプを先に作れてしまう）
             Err(e) if e.code() == ERROR_NO_DATA.to_hresult() => {
-                let next = create(PIPE_ACCESS_DUPLEX)?;
+                let next = create_instance(name, sd, false)?;
                 h = next;
             }
             Err(e) => return Err(win_err("ConnectNamedPipe", &e)),
@@ -101,6 +117,14 @@ pub fn accept(name: &str, sd: &SecurityDescriptor, first: bool) -> Result<(File,
         let raw = h.0.0;
         std::mem::forget(h);
         Ok((File::from_raw_handle(raw as RawHandle), client_pid))
+    }
+}
+
+/// 接続を切る（別のスレッドから、読み取りで止まっている接続を終わらせるため）。
+pub fn disconnect(pipe: &File) {
+    // SAFETY: pipe はサーバー側のパイプのハンドル。閉じるのは持ち主の File
+    unsafe {
+        let _ = DisconnectNamedPipe(HANDLE(pipe.as_raw_handle()));
     }
 }
 

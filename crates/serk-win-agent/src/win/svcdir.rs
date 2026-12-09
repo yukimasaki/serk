@@ -169,8 +169,11 @@ pub fn create_protected_dir(path: &Path, service_sid: &str) -> Result<(), String
     }
 }
 
-/// 確かめたフォルダの中のファイルを読む。無ければ `Ok(None)`。リパースポイントなら読まない。
-pub fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+/// 確かめたフォルダの中のファイルを読む。無ければ `Ok(None)`。
+///
+/// 開いたハンドルで、ファイル自体の所有者・DACL・リパースポイントかも確かめる（フォルダの DACL が
+/// 正しくても、管理者が写したファイルなどに、利用者への書き込みが個別に残っていることがあるため）。
+pub fn read_file(dir: &Path, name: &str, service_sid: &str) -> Result<Option<Vec<u8>>, String> {
     let path = dir.join(name);
     let mut f = match open_no_follow(&path, OpenOptions::new().read(true)) {
         Ok(f) => f,
@@ -181,6 +184,8 @@ pub fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || meta.is_dir() {
         return Err(format!("{name} が普通のファイルではないので使いません"));
     }
+    check_protected(&protection_of(&f)?, service_sid)
+        .map_err(|m| format!("{name} を使いません: {m}"))?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
     f.read_to_end(&mut buf)
         .map_err(|e| format!("read {name}: {e}"))?;
@@ -189,12 +194,20 @@ pub fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
 
 /// 確かめたフォルダの中のファイルを、一時ファイルに書いてから置き換える。
 ///
-/// 一時ファイルは `create_new` で作る（既にある名前、リンクを開かない）。DACL はフォルダから継承する。
-pub fn write_file(dir: &Path, name: &str, data: &[u8]) -> Result<(), String> {
+/// 一時ファイルは `create_new` で作る（既にある名前、リンクを開かない）。DACL はフォルダから継承し、
+/// 置き換える前に、[`read_file`] と同じ規則で確かめる。
+pub fn write_file(dir: &Path, name: &str, data: &[u8], service_sid: &str) -> Result<(), String> {
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
     let target = dir.join(name);
     let result = (|| {
-        let mut f = open_no_follow(&tmp, OpenOptions::new().write(true).create_new(true))?;
+        let mut f = open_no_follow(
+            &tmp,
+            OpenOptions::new().read(true).write(true).create_new(true),
+        )?;
+        let checked = protection_of(&f).and_then(|p| check_protected(&p, service_sid));
+        if let Err(m) = checked {
+            return Err(io::Error::other(m));
+        }
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);

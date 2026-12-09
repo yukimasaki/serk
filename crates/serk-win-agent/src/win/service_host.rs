@@ -15,9 +15,9 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE, REPORT_EVENT_TYPE,
@@ -34,7 +34,7 @@ use windows::Win32::System::Services::{
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use zeroize::Zeroizing;
 
-use super::pipe::{accept, client_identity};
+use super::pipe::{client_identity, create_instance, disconnect, wait_client};
 use super::service_platform::ServicePlatform;
 use super::svcdir;
 use super::sys::{SecurityDescriptor, current_user_sid_string, lookup_account_sid, win_err};
@@ -53,6 +53,13 @@ const ERROR_GEN_FAILURE: u32 = 31;
 const WTS_SESSION_LOGOFF: u32 = 6;
 /// 新しいパイプのインスタンスを作れないことが、これだけ続いたら止まる。
 const MAX_ACCEPT_FAILURES: u32 = 50;
+/// 同時に処理する接続の上限（識別の前から数える）。超えた接続は、何も読まずに閉じる。
+const MAX_CONNECTIONS: usize = 64;
+/// 接続してから最初の行が届くまでの期限。
+const FIRST_LINE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 行と行のあいだの期限。承認の要求を受けてから、Windows Hello に応じて署名を送り直すまでの
+/// あいだ（承認の要求の期限）を含める。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(crate::approval::APPROVAL_TTL.as_secs() + 60);
 
 /// `SERVICE_CONTROL_SESSIONCHANGE` の `event_data`（`WTSSESSION_NOTIFICATION`）。
 #[repr(C)]
@@ -62,6 +69,8 @@ struct WtsSessionNotification {
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// 待ち受けのループが終わったか（止めるときに、接続を待っているあいだを起こし続ける）。
+static SERVE_DONE: AtomicBool = AtomicBool::new(false);
 static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static TABLE: OnceLock<Arc<UserTable<ServicePlatform>>> = OnceLock::new();
 
@@ -145,7 +154,14 @@ unsafe extern "system" fn handler(
                 t.wipe_all();
             }
             set_status(SERVICE_STOP_PENDING, 0, 10_000);
-            poke_pipe();
+            // 待ち受けのループが ConnectNamedPipe で止まっているかもしれない。インスタンスを作る直前に
+            // 起こしても届かないので、ループが終わるまで繰り返し起こす
+            let _ = thread::Builder::new().spawn(|| {
+                while !SERVE_DONE.load(Ordering::SeqCst) {
+                    poke_pipe();
+                    thread::sleep(Duration::from_millis(100));
+                }
+            });
             0
         }
         SERVICE_CONTROL_SESSIONCHANGE => {
@@ -178,7 +194,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     };
     STATUS_HANDLE.store(h.0 as isize, Ordering::SeqCst);
     set_status(SERVICE_START_PENDING, 0, 30_000);
-    match serve() {
+    let served = serve();
+    SERVE_DONE.store(true, Ordering::SeqCst);
+    match served {
         Ok(()) => {
             if let Some(t) = TABLE.get() {
                 t.wipe_all();
@@ -206,18 +224,18 @@ fn opener(agent: PathBuf, service_sid: String) -> Opener<ServicePlatform> {
         let Some(dir) = svcdir::user_dir(&agent, sid, &service_sid)? else {
             return Ok(None);
         };
-        let Some(enrollment) = svcdir::read_file(&dir, ENROLLMENT_FILE)? else {
+        let Some(enrollment) = svcdir::read_file(&dir, ENROLLMENT_FILE, &service_sid)? else {
             return Ok(None);
         };
         let key = parse_enrollment(&enrollment, sid)?;
         // ポリシーは利用者が書けないフォルダから読む。解釈できなければ、緩いポリシーで動かさない
-        let policy = match svcdir::read_file(&dir, POLICY_FILE)? {
+        let policy = match svcdir::read_file(&dir, POLICY_FILE, &service_sid)? {
             Some(bytes) => {
                 PolicyConfig::from_json(&bytes).map_err(|e| format!("{POLICY_FILE}: {e}"))?
             }
             None => PolicyConfig::default(),
         };
-        Service::new(policy, None, ServicePlatform::new(dir))
+        Service::new(policy, None, ServicePlatform::new(dir, service_sid.clone()))
             .into_signed(key, sid.to_string())
             .map(Some)
     })
@@ -256,22 +274,32 @@ fn serve() -> Result<(), String> {
         });
     }
 
-    // パイプの最初のインスタンスは accept の中で作る（同じ名前が既にあれば、そこで止まる）
+    // 識別の前から、同時に処理する接続の数と、行を待つ時間に上限を置く
+    let conns: Arc<Mutex<Vec<Weak<Conn>>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let conns = Arc::clone(&conns);
+        thread::spawn(move || watchdog(&conns));
+    }
+
+    // 最初のインスタンスを作れてから、起動したと伝える（同じ名前のパイプが既にあれば、ここで止まる）
+    let first = create_instance(SERVICE_PIPE_NAME, &sd, true).map_err(|e| {
+        format!("{e}（同じ名前のパイプが既にあります。別のプロセスが先に作った可能性があります）")
+    })?;
     set_status(SERVICE_RUNNING, 0, 0);
     log_event(
         EVENTLOG_INFORMATION_TYPE,
         &format!("serk-agent {} を起動しました", env!("CARGO_PKG_VERSION")),
     );
-    let mut first = true;
+    let mut next = Some(first);
     let mut failures = 0u32;
     while !STOP.load(Ordering::SeqCst) {
-        let (pipe, client_pid) = match accept(SERVICE_PIPE_NAME, &sd, first) {
+        let instance = match next.take() {
+            Some(h) => Ok(h),
+            None => create_instance(SERVICE_PIPE_NAME, &sd, false),
+        };
+        let accepted = instance.and_then(|h| wait_client(h, SERVICE_PIPE_NAME, &sd));
+        let (pipe, client_pid) = match accepted {
             Ok(c) => c,
-            Err(e) if first => {
-                return Err(format!(
-                    "{e}（同じ名前のパイプが既にあります。別のプロセスが先に作った可能性があります）"
-                ));
-            }
             Err(e) => {
                 failures += 1;
                 if failures >= MAX_ACCEPT_FAILURES {
@@ -283,17 +311,70 @@ fn serve() -> Result<(), String> {
                 continue;
             }
         };
-        first = false;
         failures = 0;
         if STOP.load(Ordering::SeqCst) {
             break;
         }
+        let Some(conn) = register(&conns, &pipe) else {
+            // 上限を超えた接続は、何も読まずに閉じる
+            continue;
+        };
         let table = Arc::clone(&table);
-        thread::spawn(move || {
-            let _ = serve_connection(pipe, client_pid, &table);
+        // スレッドを作れなくても、サービスは止めない（その接続を閉じるだけ）
+        let _ = thread::Builder::new().spawn(move || {
+            let _ = serve_connection(pipe, client_pid, &table, &conn);
         });
     }
     Ok(())
+}
+
+/// 処理中の接続（見張りが、期限を過ぎたら切る）。
+struct Conn {
+    /// 切るためのハンドル（読み書きは serve_connection の File）。
+    pipe: File,
+    deadline: Mutex<Instant>,
+}
+
+impl Conn {
+    fn extend(&self, wait: Duration) {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + wait;
+    }
+}
+
+/// 接続を登録する。上限（[`MAX_CONNECTIONS`]）に達していれば `None`。
+fn register(conns: &Mutex<Vec<Weak<Conn>>>, pipe: &File) -> Option<Arc<Conn>> {
+    let mut list = conns.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|w| w.strong_count() > 0);
+    if list.len() >= MAX_CONNECTIONS {
+        return None;
+    }
+    let conn = Arc::new(Conn {
+        pipe: pipe.try_clone().ok()?,
+        deadline: Mutex::new(Instant::now() + FIRST_LINE_TIMEOUT),
+    });
+    list.push(Arc::downgrade(&conn));
+    Some(conn)
+}
+
+/// 期限を過ぎた接続と、止めるときは全部の接続を切る（読み取りで止まっているスレッドを終わらせる）。
+fn watchdog(conns: &Mutex<Vec<Weak<Conn>>>) {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let stopping = STOP.load(Ordering::SeqCst);
+        let now = Instant::now();
+        let list: Vec<Arc<Conn>> = conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for c in list {
+            let expired = *c.deadline.lock().unwrap_or_else(|e| e.into_inner()) <= now;
+            if stopping || expired {
+                disconnect(&c.pipe);
+            }
+        }
+    }
 }
 
 /// 1 本の接続を処理する。行ごとに要求を読み、応答を 1 行返す（v2）。
@@ -301,6 +382,7 @@ fn serve_connection(
     pipe: File,
     client_pid: u32,
     table: &UserTable<ServicePlatform>,
+    conn_state: &Conn,
 ) -> io::Result<()> {
     let mut writer = pipe.try_clone()?;
     let mut reader = ZeroizingReader::new(pipe);
@@ -314,6 +396,8 @@ fn serve_connection(
         if kind == LineRead::Eof {
             return Ok(());
         }
+        // 応答を書き終えるまでと、次の行を待つあいだの期限
+        conn_state.extend(IDLE_TIMEOUT);
         // 相手の SID とセッションを、トークンから取る（偽装は 1 度読んだあとでないとできない）
         if identity.is_none() {
             match client_identity(reader.get_ref()) {
