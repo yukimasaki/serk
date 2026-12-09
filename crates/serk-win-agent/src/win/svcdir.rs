@@ -322,3 +322,42 @@ pub fn write_file(dir: &Path, name: &str, data: &[u8], service_sid: &str) -> Res
     }
     result.map_err(|e| format!("write {name}: {e}"))
 }
+
+/// 確かめたフォルダの中のファイルを消す。無ければ何もしない（リンクなら、リンクそのものを消す）。
+pub fn remove_file(dir: &Path, name: &str) -> Result<(), String> {
+    match fs::remove_file(dir.join(name)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {name}: {e}")),
+    }
+}
+
+/// 確かめたフォルダの中に、共有なしで開くロックのファイルを作る。閉じると消える
+/// （`FILE_FLAG_DELETE_ON_CLOSE`）。ほかのプロセスが開いていれば `Ok(None)`。
+///
+/// フォルダは管理者だけが書けるので、昇格していないコードは先に作って塞げない。
+pub fn lock_file(dir: &Path, name: &str) -> Result<Option<File>, String> {
+    const DELETE: u32 = 0x0001_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_DELETE_ON_CLOSE)
+        .open(dir.join(name))
+    {
+        Ok(f) => {
+            let meta = f.metadata().map_err(|e| format!("lock {name}: {e}"))?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || meta.is_dir() {
+                return Err(format!("{name} が普通のファイルではないので使いません"));
+            }
+            Ok(Some(f))
+        }
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(format!("lock {name}: {e}")),
+    }
+}

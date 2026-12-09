@@ -24,11 +24,15 @@ const USAGE: &str =
     "使い方: serk-win-agent.exe [--pipe <name>] [--data-dir <dir>] [--hello-key-name <name>]";
 
 const SERVICE_USAGE: &str = "使い方:
-  serk-win-agent.exe service install     サービスを登録して起動する（管理者として）
-  serk-win-agent.exe service uninstall   サービスを止めて削除する（管理者として）
   serk-win-agent.exe service run         サービスの本体（SCM が起動します）
-  serk-win-agent.exe enroll [--recreate] [--policy <path>]
-                                         承認の鍵を作って登録する（自分のアカウントで、管理者として）";
+  serk-win-agent.exe enroll [--recreate] [--setup] [--policy <path>]
+                                         承認の鍵を作って登録する（自分のアカウントで、管理者として）
+  serk-win-agent.exe installer prepare   インストーラー（MSI）がファイルを置く前に、フォルダを用意して確かめる";
+
+#[cfg(feature = "dev-tools")]
+const DEV_SERVICE_USAGE: &str = "開発用（dev-tools）:
+  serk-win-agent.exe service install     サービスを登録して起動する（管理者として）
+  serk-win-agent.exe service uninstall   サービスを止めて削除する（管理者として）";
 
 /// 新しいパイプのインスタンスを作れないことが、これだけ続いたら終了する。
 const MAX_ACCEPT_FAILURES: u32 = 50;
@@ -41,6 +45,7 @@ pub fn main() -> ExitCode {
     let all: Vec<String> = std::env::args().skip(1).collect();
     match all.first().map(String::as_str) {
         Some("enroll") => return super::enroll::main(&all[1..]),
+        Some("installer") => return super::installer::main(&all[1..]),
         #[cfg(feature = "dev-tools")]
         Some("selftest") => return super::selftest::main(&all[1..]),
         _ => {}
@@ -49,10 +54,14 @@ pub fn main() -> ExitCode {
     if args.next().as_deref() == Some("service") {
         return match (args.next().as_deref(), args.next()) {
             (Some("run"), None) => super::service_host::run(),
+            #[cfg(feature = "dev-tools")]
             (Some("install"), None) => super::service_admin::install(),
+            #[cfg(feature = "dev-tools")]
             (Some("uninstall"), None) => super::service_admin::uninstall(),
             _ => {
                 eprintln!("{SERVICE_USAGE}");
+                #[cfg(feature = "dev-tools")]
+                eprintln!("{DEV_SERVICE_USAGE}");
                 ExitCode::from(2)
             }
         };
