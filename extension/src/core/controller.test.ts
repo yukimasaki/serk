@@ -570,4 +570,23 @@ describe("ロックとの競合・ログアウト・アカウントの切り替�
     expect(res).toMatchObject({ ok: false, error: NO_VAULT });
     expect(c.status()).toBe("locked");
   });
+
+  it("解錠中に選び直し、発行を待つあいだに選ぶ画面を閉じたら、古い範囲の鍵と平文を捨ててロックにする", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, loginRequest({ secretKey: null }));
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/auth/extension-sessions", true);
+    const selecting = call(c, { type: "select", vaultIds: [secretVault().id] });
+    await vi.waitFor(() => expect(server.requests.some((r) => r.path === "/api/v1/auth/extension-sessions")).toBe(true));
+    await call(c, { type: "cancelSelect" });
+    release();
+    await selecting;
+    expect(c.status()).toBe("locked");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(c.view().items).toEqual([]);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+    expect(stored().account.vaultIds).toEqual([secretVault().id]);
+    const res = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(res.view.items.map((i) => i.title)).toEqual(["Prod key"]);
+  });
 });

@@ -469,8 +469,16 @@ export class Controller {
     const switched = !same && prev !== null;
 
     if (this.selecting !== sel || epoch !== this.epoch) {
-      // 発行を待つあいだにロックされた（選ぶ画面の鍵はもう捨てた）。発行したセッションは有効で、
-      // 古いセッションは失効しているので、トークンだけを置き、鍵は戻さずにロックのままにする。
+      // 発行を待つあいだに、ロックされたか選ぶ画面が閉じられた（選ぶ画面の鍵はもう捨てた）。
+      // 発行したセッションは有効で、古いセッションは失効しているので、トークンだけを置き、鍵は
+      // 戻さずにロックの状態にする。解錠中に選び直していたら、古い範囲の鍵・平文・同期の位置も
+      // ここで捨てる（範囲やアカウントが替わったので、そのまま使い続けない）。
+      if (this.keyring) {
+        this.epoch += 1;
+        this.resetUnlocked();
+        this.platform.clearLockSchedule();
+        await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
+      }
       this.adoptAccount(account, sel.known, tokens);
       await this.saveAccount();
       if (switched) void revokeSession(prevApi, prev);
