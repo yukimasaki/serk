@@ -198,6 +198,63 @@ fn logout_forgets_agent_keys_of_the_account() {
     assert!(cfg.stored.is_empty());
 }
 
+/// #84：`serk agent set-policy` は、user モードでは送らずに断り、64 KiB を超える・形の違うファイルは
+/// エージェントに送る前に断る。サービスモードでは本文を送り、適用した版番号を出す。
+#[test]
+fn set_policy_checks_the_file_and_the_mode_before_sending() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let fake = f.use_fake_agent();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let path = f.dir.path().join("policy.json");
+    let sent = || {
+        fake.log()
+            .iter()
+            .filter(|l| l.starts_with("set_policy"))
+            .count()
+    };
+
+    // サービスが登録されていなければ、ブリッジを起動せずに断る
+    std::fs::write(&path, br#"{"vaults":{}}"#).unwrap();
+    let e = session::agent_set_policy(&ctx, &path, None).unwrap_err();
+    assert!(format!("{e:#}").contains("サービスモード"), "{e:#}");
+    assert!(fake.log().is_empty());
+
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    let mut big = br#"{"vaults":{}}"#.to_vec();
+    big.resize(crate::agent::MAX_POLICY_LEN + 1, b' ');
+    std::fs::write(&path, &big).unwrap();
+    let e = session::agent_set_policy(&ctx, &path, None).unwrap_err();
+    assert!(format!("{e:#}").contains("大きすぎます"), "{e:#}");
+    std::fs::write(&path, br#"{"valuts":{}}"#).unwrap();
+    assert!(session::agent_set_policy(&ctx, &path, None).is_err());
+    std::fs::write(&path, br#"{"vaults":{}}"#).unwrap();
+    assert!(session::agent_set_policy(&ctx, &path, Some(0)).is_err());
+    assert_eq!(sent(), 0);
+
+    session::agent_set_policy(&ctx, &path, Some(2)).unwrap();
+    assert_eq!(sent(), 1);
+    // ping を挟まずに set_policy だけを送る
+    assert!(!fake.log().iter().any(|l| l.starts_with("ping")));
+
+    // account.json を見ない：鍵束の方式のアカウントでも、ログインしていなくても送る
+    let mut account = f.home.account().unwrap();
+    account.mode = Mode::Keyring;
+    account.agent = None;
+    f.home.save_account(&account).unwrap();
+    session::agent_set_policy(&ctx, &path, None).unwrap();
+    assert_eq!(sent(), 2);
+    std::fs::remove_file(f.home.dir().join("account.json")).unwrap();
+    assert!(f.home.load_account().unwrap().is_none());
+    session::agent_set_policy(&ctx, &path, None).unwrap();
+    assert_eq!(sent(), 3);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
 /// #42：user モードのエージェントに鍵を預けたあとでサービスが登録された端末では、logout の後始末が
 /// サービスだけでなく、user モードのエージェントにも鍵の削除とロックを送る。サービスモードで
 /// ログインしたアカウントでは、user モードには送らない。

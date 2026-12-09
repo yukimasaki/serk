@@ -1877,6 +1877,46 @@ fn mode_line(link: &Link) -> &'static str {
     }
 }
 
+/// `serk agent set-policy <path> [--version <n>]`：サービスモードのポリシーを変える（#84、ADR 0011 の 4）。
+///
+/// 送る前に、ファイルの大きさ（64 KiB まで）と形を確かめる。サービスが承認の画面で要約を出し、利用者が
+/// Windows Hello で承認したときだけ適用される。user モードでは送らずに断る。
+///
+/// ポリシーは serk のアカウントではなく Windows ユーザーごとなので、`account.json` を見ない（ログインの前や、
+/// 鍵束の方式のアカウントでも使える）。つなぎ先はサービスの登録だけから決め、user モードのブリッジは用意しない。
+pub fn agent_set_policy(
+    ctx: &Ctx,
+    path: &std::path::Path,
+    version: Option<u64>,
+) -> anyhow::Result<()> {
+    use std::io::Read as _;
+    if let Some(v) = version {
+        anyhow::ensure!(
+            (1..=agent::MAX_POLICY_VERSION).contains(&v),
+            "--version は 1〜{} で指定してください",
+            agent::MAX_POLICY_VERSION
+        );
+    }
+    // 上限を 1 バイト超えるところまでしか読まない
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .with_context(|| format!("{} を開けません", path.display()))?
+        .take(agent::MAX_POLICY_LEN as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("{} を読めません", path.display()))?;
+    let body = agent::check_policy_body(&bytes)?;
+    // サービスが登録されていなければ、ブリッジを用意せずに断る
+    let mut link = agent::open_link(ctx.caller.clone(), None, || {
+        Err(AgentError::ServiceModeOnly("ポリシーの変更（set-policy）").into())
+    })?;
+    // ping を挟まない（挟むと、サービスに登録されていない利用者では user モードに切り替わり、
+    // 関係のない user モードのエージェントの失敗を返すため）。サービスに登録されていなければ、
+    // set_policy が not_enrolled の案内を返す
+    let applied = link.set_policy(body, version)?;
+    println!("ポリシーを適用しました（版 {applied}）。");
+    Ok(())
+}
+
 /// `serk agent status` / `ping` / `approve-policy`。
 pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
@@ -1894,12 +1934,13 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
         "status" => {
             let s = link.status()?;
             println!(
-                "locked={} policy_trusted={} keys={} unrestored={} expires_in_secs={}",
+                "locked={} policy_trusted={} keys={} unrestored={} expires_in_secs={} policy_version={}",
                 s.locked,
                 s.policy_trusted.map_or("null".into(), |b| b.to_string()),
                 s.key_count,
                 s.unrestored_keys,
-                s.expires_in_secs.map_or("null".into(), |n| n.to_string())
+                s.expires_in_secs.map_or("null".into(), |n| n.to_string()),
+                s.policy_version.map_or("null".into(), |n| n.to_string())
             );
             println!("{}", mode_line(&link));
             policy_notice(s.policy_trusted);

@@ -167,6 +167,15 @@ pub enum AgentCommand {
     Status,
     /// エージェントのポリシー（policy.json）の承認を求める（承認のダイアログが出る）。
     ApprovePolicy,
+    /// サービスモードのエージェントのポリシーを、指定した policy.json に変える（承認の画面で要約を確かめ、
+    /// Windows Hello で承認する）。
+    SetPolicy {
+        /// 新しいポリシー（policy.json）のパス。64 KiB まで。
+        path: std::path::PathBuf,
+        /// 新しい版番号。省略すると、いまの版 + 1。
+        #[arg(long)]
+        version: Option<u64>,
+    },
     /// 指定した識別子のアカウントの鍵を、エージェントから消す（`serk purge` で消せなかったとき）。
     Forget {
         /// `serk purge` が表示したアカウントの識別子。
@@ -436,6 +445,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Check(a) => exec::check(&ctx, &a)?,
         Command::Apply(a) => exec::apply(&ctx, &a.config, &a.target, a.only.as_deref(), a.dry_run)?,
         Command::Agent(AgentCommand::Forget { tag }) => session::agent_forget(&ctx, &tag)?,
+        Command::Agent(AgentCommand::SetPolicy { path, version }) => {
+            session::agent_set_policy(&ctx, &path, version)?
+        }
         Command::Agent(a) => session::agent_command(
             &ctx,
             match a {
@@ -443,6 +455,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 AgentCommand::Status => "status",
                 AgentCommand::ApprovePolicy => "approve-policy",
                 AgentCommand::Forget { .. } => "forget",
+                AgentCommand::SetPolicy { .. } => "set-policy",
             },
         )?,
         Command::Purge(a) => session::purge(&ctx, a.yes)?,
