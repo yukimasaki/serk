@@ -12,7 +12,7 @@ import {
   type VaultDeletionTarget,
   type VaultSession,
 } from "../vault/session";
-import { emptyPayload, type ItemPayload } from "../vault/types";
+import { emptyPayload, isSensitiveVault, type ItemPayload } from "../vault/types";
 import { HistoryPanel } from "./HistoryPanel";
 import { ItemDetail } from "./ItemDetail";
 import { ItemEditor } from "./ItemEditor";
@@ -89,6 +89,11 @@ export function VaultScreen({
   const vault = inTrash || inAll ? undefined : snapshot.vaults.find((v) => v.id === vaultId);
   const vaultNames = useMemo(
     () => new Map(snapshot.vaults.map((v) => [v.id, v.meta?.name ?? "（復号できません）"])),
+    [snapshot.vaults],
+  );
+  /** 高機密の印が付いた Vault の ID（一覧の Vault 名に印を出す） */
+  const sensitiveVaults = useMemo(
+    () => new Set(snapshot.vaults.filter((v) => isSensitiveVault(v.meta)).map((v) => v.id)),
     [snapshot.vaults],
   );
 
@@ -235,6 +240,7 @@ export function VaultScreen({
             id: v.id,
             name: vaultNames.get(v.id) ?? "",
             count: vaultCounts.get(v.id) ?? 0,
+            sensitive: isSensitiveVault(v.meta),
           }))}
           selected={vaultId}
           onSelect={select}
@@ -252,9 +258,9 @@ export function VaultScreen({
           onSettings={() => setPanel(panel.kind === "settings" ? { kind: "none" } : { kind: "settings" })}
           onLock={() => session.lock()}
           onLogout={onLogout}
-          onCreateVault={(name) =>
+          onCreateVault={(name, sensitive) =>
             run(async () => {
-              const id = await session.createVault(name);
+              const id = await session.createVault(name, { sensitive });
               // 作った Vault を選ぶ。詳細のペインは閉じない（作るのを待つあいだに開いた画面を消さない）
               setSelected(id);
               setTag(null);
@@ -270,16 +276,16 @@ export function VaultScreen({
               <VaultHeader
                 key={vault.id}
                 vault={vault}
-                onRename={async (name, baseVersion) => {
+                onEdit={async (changes, baseVersion) => {
                   let conflict = false;
                   const ok = await run(async () => {
                     try {
-                      await session.renameVault(vault.id, name, baseVersion);
+                      await session.updateVault(vault.id, changes, baseVersion);
                     } catch (err) {
                       conflict = err instanceof ConflictError;
                       throw err;
                     }
-                  }, "Vault の名前を変更しました。");
+                  }, "Vault を更新しました。");
                   return ok ? "ok" : conflict ? "conflict" : "error";
                 }}
                 onRotate={async (onProgress) => {
@@ -304,6 +310,7 @@ export function VaultScreen({
           }
           items={visible}
           vaultNames={vaultNames}
+          sensitiveVaults={sensitiveVaults}
           showVault={!vault}
           activeKey={activeKey}
           query={query}

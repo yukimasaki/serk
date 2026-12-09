@@ -21,7 +21,7 @@ import { fromBase64Url, readJsonAndWipe, toBase64Url, utf8 } from "@web/lib/enco
 import { atLeast, costChecks } from "@web/vault/kdfPolicy";
 import { COST_LOWERED, COST_OUT_OF_RANGE, UserError, readMasterState } from "@web/vault/kdfState";
 import { KnownRevisions } from "@web/vault/knownRevisions";
-import type { ItemPayload, VaultMetadata } from "@web/vault/types";
+import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
 import { TransferKeypair, match_item } from "@web/wasm/pkg/serk_wasm.js";
 import { AgentError, AgentLink, type AgentStatus, type AgentVaultRef, type NativePort } from "./agentLink";
@@ -121,7 +121,7 @@ type Selecting = {
   fullTokens: { current: SessionTokens | null };
   keyring: Keyring;
   account: StoredAccount;
-  candidates: { id: string; name: string | null; server: ServerVault; opened: boolean }[];
+  candidates: { id: string; label: VaultLabel | null; server: ServerVault; opened: boolean }[];
   preselected: Set<string>;
   /** ログインしたアカウントの確認済みの基準（確定するまで、今のアカウントの基準とは別に持つ）。 */
   known: OpenedKnown;
@@ -189,7 +189,8 @@ export class Controller {
   /** 鍵束に入っている Vault Key の世代。 */
   private keyEpochs = new Map<string, number>();
   private vaultStates = new Map<string, VaultView["state"]>();
-  private vaultNames = new Map<string, string | null>();
+  /** 復号した Vault の名前と高機密の印。復号できなければ `null`。 */
+  private vaultNames = new Map<string, VaultLabel | null>();
   /** 復号したアイテム。service worker のメモリにだけ置く。 */
   private items = new Map<string, ItemEntry>();
   private cursor = 0;
@@ -563,7 +564,7 @@ export class Controller {
       }
       this.check(epoch);
       const epochs = new Map<string, number>();
-      const names = new Map<string, string | null>();
+      const names = new Map<string, VaultLabel | null>();
       let stale = false;
       for (const r of result.vaults) {
         const v = servers.get(r.vaultId)!;
@@ -572,10 +573,10 @@ export class Controller {
           states.set(r.vaultId, "needsUnlock");
           continue;
         }
-        let name: string | null = null;
+        let name: VaultLabel | null = null;
         try {
           temp.import_transferred(pair, r.vaultId, BigInt(r.generation), BigInt(r.keyEpoch), nonce, r.wrapped);
-          name = decryptName(temp, v);
+          name = decryptLabel(temp, v);
         } catch {
           name = null;
         }
@@ -653,7 +654,12 @@ export class Controller {
     const candidates: CandidateView[] = this.selecting
       ? this.selecting.candidates
           .filter((c) => c.opened)
-          .map((c) => ({ id: c.id, name: c.name, selected: this.selecting!.preselected.has(c.id) }))
+          .map((c) => ({
+            id: c.id,
+            name: c.label?.name ?? null,
+            sensitive: c.label?.sensitive ?? false,
+            selected: this.selecting!.preselected.has(c.id),
+          }))
       : [];
     const counts = new Map<string, number>();
     const items: ItemView[] = [];
@@ -668,7 +674,8 @@ export class Controller {
       this.keyring && account
         ? account.vaultIds.map((id) => ({
             id,
-            name: this.vaultNames.get(id) ?? null,
+            name: this.vaultNames.get(id)?.name ?? null,
+            sensitive: this.vaultNames.get(id)?.sensitive ?? false,
             itemCount: counts.get(id) ?? 0,
             state: this.vaultStates.get(id) ?? "needsUnlock",
           }))
@@ -795,7 +802,7 @@ export class Controller {
       const candidates: Selecting["candidates"] = [];
       for (const v of await listVaults(api)) {
         const opened = openVault(keyring, known, v);
-        candidates.push({ id: v.id, name: opened ? decryptName(keyring, v) : null, server: v, opened });
+        candidates.push({ id: v.id, label: opened ? decryptLabel(keyring, v) : null, server: v, opened });
       }
       this.check(epoch);
       const opened = new Set(candidates.filter((c) => c.opened).map((c) => c.id));
@@ -886,7 +893,7 @@ export class Controller {
     for (const id of ids) {
       const c = byId.get(id)!;
       this.keyEpochs.set(id, c.server.key_epoch);
-      this.vaultNames.set(id, c.name);
+      this.vaultNames.set(id, c.label);
       this.vaultStates.set(id, "ok");
     }
     this.notices = [];
@@ -962,7 +969,7 @@ export class Controller {
       temp = buildKeyring(stage, master.kdf);
       const known = await this.openKnown(account);
       const states = new Map<string, VaultView["state"]>();
-      const names = new Map<string, string | null>();
+      const names = new Map<string, VaultLabel | null>();
       const epochs = new Map<string, number>();
       let failed = 0;
       for (const id of account.vaultIds) {
@@ -988,7 +995,7 @@ export class Controller {
         }
         states.set(id, "ok");
         epochs.set(id, v.key_epoch);
-        names.set(id, decryptName(temp, v));
+        names.set(id, decryptLabel(temp, v));
       }
       // すべての Vault の鍵が開けなかった（どれも同じ Master Key で包んである）。
       if (epochs.size === 0 && failed > 0) throw new UserError(WRONG_PASSWORD);
@@ -1109,7 +1116,7 @@ export class Controller {
         this.addNotice(KEY_ROTATED);
         continue;
       }
-      this.vaultNames.set(v.id, decryptName(keyring, v));
+      this.vaultNames.set(v.id, decryptLabel(keyring, v));
     }
 
     for (const i of page.items) {
@@ -1533,9 +1540,13 @@ function openVault(keyring: Keyring, known: KnownRevisions, v: ServerVault): boo
   return true;
 }
 
-function decryptName(keyring: Keyring, v: ServerVault): string | null {
+/** 画面に出す Vault の名前と高機密の印（#125）。 */
+type VaultLabel = { name: string; sensitive: boolean };
+
+function decryptLabel(keyring: Keyring, v: ServerVault): VaultLabel | null {
   try {
-    return readJsonAndWipe<VaultMetadata>(keyring.decrypt_vault_metadata(v.id, v.encrypted_metadata)).name;
+    const meta = readJsonAndWipe<VaultMetadata>(keyring.decrypt_vault_metadata(v.id, v.encrypted_metadata));
+    return { name: meta.name, sensitive: isSensitiveVault(meta) };
   } catch {
     return null;
   }

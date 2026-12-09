@@ -337,6 +337,7 @@ function SelectForm(props: { view: View; busy: boolean; onSubmit: (ids: string[]
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" checked={selected.has(c.id)} onChange={() => toggle(c.id)} />
               {c.name ?? "（名前を復号できません）"}
+              {c.sensitive && <SensitiveMark />}
             </label>
           </li>
         ))}
@@ -458,7 +459,8 @@ function Unlocked(props: {
       <ul className="mb-2" aria-label="Vault">
         {view.vaults.map((v) => (
           <li key={v.id} className="text-sm">
-            {v.name ?? "（名前なし）"}：{v.itemCount} 件{v.state !== "ok" && <span className="ml-1 text-amber-800">（{stateLabel[v.state]}）</span>}
+            {v.name ?? "（名前なし）"}
+            {v.sensitive && <SensitiveMark className="mx-1" />}：{v.itemCount} 件{v.state !== "ok" && <span className="ml-1 text-amber-800">（{stateLabel[v.state]}）</span>}
           </li>
         ))}
       </ul>
@@ -534,5 +536,25 @@ function Unlocked(props: {
         </select>
       </label>
     </>
+  );
+}
+
+/**
+ * 高機密の Vault の印（#125）。WebUI と承認の画面（#133）と同じ琥珀の色（`sensitive` のトークン、#93）。
+ */
+function SensitiveMark({ className = "" }: { className?: string }) {
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded-sm bg-sensitive-container py-0.5 pr-2 pl-1.5 text-xs font-medium text-on-sensitive-container ${className}`}
+    >
+      <svg
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+        className="size-3.5 shrink-0 fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
+      >
+        <path d="M12 3 5 6v5.5c0 4.2 2.9 7.9 7 9.5 4.1-1.6 7-5.3 7-9.5V6l-7-3zM12 8.5v4M12 15.8v.1" />
+      </svg>
+      <span className="sr-only">（</span>高機密<span className="sr-only">）</span>
+    </span>
   );
 }

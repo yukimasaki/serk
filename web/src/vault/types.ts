@@ -26,7 +26,17 @@ export type ItemPayload = {
 export type VaultMetadata = {
   name: string;
   description: string;
+  /**
+   * 高機密の Vault の印（#125）。印を足す前の Vault には無い（偽として読む）。画面の印と、常駐エージェントの
+   * ポリシーを作る元にだけ使う（守りの判定はポリシーで行う。ADR 0004）。
+   */
+  sensitive?: boolean;
 };
+
+/** Vault に高機密の印が付いているか。 */
+export function isSensitiveVault(meta: VaultMetadata | null | undefined): boolean {
+  return meta?.sensitive === true;
+}
 
 export const ITEM_SCHEMA_VERSION = 1;
 

@@ -45,7 +45,7 @@ function bridge(responses: (req: Request) => Response): Bridge & { sent: Request
 
 describe("App", () => {
   it("ログインの前に、サーバの origin へのアクセスを求める", async () => {
-    const b = bridge((req) => ({ ok: true, view: view(req.type === "login" ? { status: "selecting", candidates: [{ id: "v1", name: "ログイン情報", selected: false }] } : {}) }));
+    const b = bridge((req) => ({ ok: true, view: view(req.type === "login" ? { status: "selecting", candidates: [{ id: "v1", name: "ログイン情報", sensitive: false, selected: false }] } : {}) }));
     render(<App bridge={b} />);
     fireEvent.change(await screen.findByLabelText("サーバの URL"), { target: { value: "https://serk.example.com/x" } });
     fireEvent.change(screen.getByLabelText("メールアドレス"), { target: { value: "user@example.com" } });
@@ -62,13 +62,16 @@ describe("App", () => {
   it("選ぶ画面で、選んだ Vault の ID を送る", async () => {
     const b = bridge((req) =>
       req.type === "select"
-        ? { ok: true, view: view({ status: "unlocked", vaults: [{ id: "v1", name: "ログイン情報", itemCount: 0, state: "ok" }] }) }
-        : { ok: true, view: view({ status: "selecting", candidates: [{ id: "v1", name: "ログイン情報", selected: false }, { id: "v2", name: "本番", selected: false }] }) },
+        ? { ok: true, view: view({ status: "unlocked", vaults: [{ id: "v1", name: "ログイン情報", sensitive: false, itemCount: 0, state: "ok" }] }) }
+        : { ok: true, view: view({ status: "selecting", candidates: [{ id: "v1", name: "ログイン情報", sensitive: false, selected: false }, { id: "v2", name: "本番", sensitive: true, selected: false }] }) },
     );
     render(<App bridge={b} />);
     fireEvent.click(await screen.findByLabelText("ログイン情報"));
+    // 高機密の Vault には印を出す（#125）
+    expect(screen.getByLabelText("本番（高機密）")).not.toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(b.sent.at(-1)).toEqual({ type: "select", vaultIds: ["v1"] }));
+    expect(await screen.findByRole("list", { name: "Vault" })).not.toHaveTextContent("高機密");
   });
 
   it("ロック中は、Secret Key を置いていればマスターパスワードだけを聞く", async () => {

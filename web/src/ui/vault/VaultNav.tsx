@@ -1,9 +1,11 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/m3e/button";
+import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
 import { cn } from "@/lib/m3e/cn";
 import { LayersIcon, LockIcon, LogoutIcon, PlusIcon, SettingsIcon, TrashIcon, VaultIcon } from "../icons";
 import { useShellNav } from "../shell/AppShell";
+import { SensitiveMark } from "../SensitiveMark";
 
 export const ALL = "__all__";
 export const TRASH = "__trash__";
@@ -28,7 +30,7 @@ export function VaultNav({
   onLogout,
   onCreateVault,
 }: {
-  vaults: { id: string; name: string; count: number }[];
+  vaults: { id: string; name: string; count: number; sensitive: boolean }[];
   /** 選んでいる Vault の ID か、`ALL`・`TRASH` */
   selected: string | null;
   onSelect: (id: string) => void;
@@ -42,7 +44,7 @@ export function VaultNav({
   onSettings: () => void;
   onLock: () => void;
   onLogout: () => void;
-  onCreateVault: (name: string) => Promise<boolean>;
+  onCreateVault: (name: string, sensitive: boolean) => Promise<boolean>;
 }) {
   return (
     <div className="flex h-full min-h-0 flex-col px-3 pt-3 pb-2">
@@ -62,6 +64,7 @@ export function VaultNav({
               <NavItem
                 icon={<VaultIcon />}
                 label={v.name}
+                mark={v.sensitive ? <SensitiveMark variant="icon" /> : undefined}
                 count={v.count}
                 current={v.id === selected && tag === null}
                 onClick={() => onSelect(v.id)}
@@ -140,12 +143,15 @@ function NavHeading({ children }: { children: ReactNode }) {
 function NavItem({
   icon,
   label,
+  mark,
   count,
   current,
   onClick,
 }: {
   icon: ReactNode;
   label: string;
+  /** 名前のあとに置く印（高機密の Vault） */
+  mark?: ReactNode;
   count?: number;
   current: boolean;
   onClick: () => void;
@@ -164,6 +170,7 @@ function NavItem({
     >
       {icon}
       <span className="min-w-0 flex-1 truncate">{label}</span>
+      {mark}
       {count !== undefined && (
         // 件数は見た目の補足。ボタンの名前（Vault 名）には含めない
         <span aria-hidden="true" className="font-mono text-label-medium tabular-nums">
@@ -174,10 +181,12 @@ function NavItem({
   );
 }
 
-function NewVaultForm({ onCreate }: { onCreate: (name: string) => Promise<boolean> }) {
+function NewVaultForm({ onCreate }: { onCreate: (name: string, sensitive: boolean) => Promise<boolean> }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
+  const [sensitive, setSensitive] = useState(false);
   const [busy, setBusy] = useState(false);
+  const sensitiveId = useId();
   const { closeNav } = useShellNav();
 
   if (!open) {
@@ -191,10 +200,11 @@ function NewVaultForm({ onCreate }: { onCreate: (name: string) => Promise<boolea
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
-    const ok = await onCreate(name.trim());
+    const ok = await onCreate(name.trim(), sensitive);
     setBusy(false);
     if (ok) {
       setName("");
+      setSensitive(false);
       setOpen(false);
       // 作った Vault の一覧が見えるように、引き出した nav を閉じる
       closeNav();
@@ -203,6 +213,7 @@ function NewVaultForm({ onCreate }: { onCreate: (name: string) => Promise<boolea
   return (
     <form className="mt-2 flex flex-col gap-2 px-1" onSubmit={submit}>
       <TextField label="Vault 名" required autoFocus value={name} onChange={(e) => setName(e.target.value)} />
+      <SensitiveCheckbox id={sensitiveId} checked={sensitive} onChange={setSensitive} />
       <div className="flex gap-2">
         <Button type="submit" size="sm" disabled={busy || name.trim() === ""}>
           作成
@@ -212,5 +223,23 @@ function NewVaultForm({ onCreate }: { onCreate: (name: string) => Promise<boolea
         </Button>
       </div>
     </form>
+  );
+}
+
+/** 高機密の印を付け外しするチェックボックス（Vault の作成と編集）。 */
+export function SensitiveCheckbox({
+  id,
+  checked,
+  onChange,
+}: {
+  id: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label htmlFor={id} className="flex cursor-pointer items-center gap-3 py-1 pl-[11px] text-body-large">
+      <Checkbox id={id} checked={checked} onCheckedChange={(c) => onChange(c)} />
+      高機密
+    </label>
   );
 }

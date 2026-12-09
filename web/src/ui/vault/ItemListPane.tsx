@@ -7,6 +7,7 @@ import type { ItemEntry } from "../../vault/session";
 import { ChevronDownIcon, CopyIcon, KindIcon, PlusIcon, SearchIcon, SyncIcon } from "../icons";
 import { ONE_PANE_QUERY, useShellNav } from "../shell/AppShell";
 import { VirtualList } from "../VirtualList";
+import { SensitiveMark } from "../SensitiveMark";
 import { formatShortTime, itemSubtitle, primaryCopyField } from "./itemSummary";
 
 /** 一覧の行の間隔（行の高さ＋すき間 2px）。1 ペインの幅では、指で押しやすい高さにする。 */
@@ -25,6 +26,7 @@ export function ItemListPane({
   header,
   items,
   vaultNames,
+  sensitiveVaults,
   showVault,
   activeKey,
   query,
@@ -46,6 +48,8 @@ export function ItemListPane({
   header?: ReactNode;
   items: ItemEntry[];
   vaultNames: Map<string, string>;
+  /** 高機密の印が付いた Vault の ID（行の Vault 名に印を出す） */
+  sensitiveVaults?: ReadonlySet<string>;
   /** 行に Vault 名を出す（すべてのアイテム・タグ・ゴミ箱の表示） */
   showVault: boolean;
   /** 詳細に開いているアイテム（`vaultId/itemId`） */
@@ -249,6 +253,7 @@ export function ItemListPane({
                 active={keyOf(item) === activeKey}
                 tabbable={index === current}
                 vaultName={showVault ? vaultNames.get(item.vaultId) : undefined}
+                vaultSensitive={sensitiveVaults?.has(item.vaultId) ?? false}
                 copyable={!inTrash}
                 onOpen={() => {
                   setCursor(index);
@@ -291,6 +296,7 @@ function ItemRow({
   active,
   tabbable,
   vaultName,
+  vaultSensitive,
   copyable,
   onOpen,
   onCopy,
@@ -304,6 +310,8 @@ function ItemRow({
   /** Tab で一覧に入ったときにフォーカスする行（roving tabindex） */
   tabbable: boolean;
   vaultName?: string;
+  /** 行の Vault が高機密（Vault 名を出すときに印を添える） */
+  vaultSensitive: boolean;
   copyable: boolean;
   onOpen: () => void;
   onCopy: () => void;
@@ -315,7 +323,8 @@ function ItemRow({
   const sub = p ? itemSubtitle(p) : "";
   const time = formatShortTime(item.server.updated_at);
   const field = p && copyable ? primaryCopyField(p) : null;
-  const description = [sub, vaultName, p && p.tags.length > 0 ? p.tags.join("、") : "", `更新 ${time}`]
+  const vaultLabel = vaultName !== undefined && vaultSensitive ? `${vaultName}（高機密）` : vaultName;
+  const description = [sub, vaultLabel, p && p.tags.length > 0 ? p.tags.join("、") : "", `更新 ${time}`]
     .filter(Boolean)
     .join("・");
 
@@ -360,9 +369,10 @@ function ItemRow({
           {vaultName !== undefined && (
             <span
               aria-hidden="true"
-              className="w-36 shrink-0 truncate text-body-medium text-on-surface-variant @max-[899px]:hidden"
+              className="flex w-36 shrink-0 items-center gap-1.5 text-body-medium text-on-surface-variant @max-[899px]:hidden"
             >
-              {vaultName}
+              {vaultSensitive && <SensitiveMark variant="icon" />}
+              <span className="min-w-0 truncate">{vaultName}</span>
             </span>
           )}
           <span aria-hidden="true" className="flex w-44 shrink-0 gap-1 overflow-hidden @max-[899px]:hidden">
