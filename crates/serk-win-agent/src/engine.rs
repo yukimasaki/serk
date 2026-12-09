@@ -754,12 +754,13 @@ impl AgentCore {
             .iter()
             .map(|v| {
                 let suffix = extension_key_suffix(&v.vault_id, v.generation, v.key_epoch);
-                let Some(k) = session
+                // 同じ末尾の鍵が 2 つ以上あれば（別のアカウントの識別子で預けた偽の鍵かもしれない）、渡さない
+                let mut found = session
                     .keys
                     .iter()
-                    .find(|(id, k)| k.vault_id == v.vault_id && id.ends_with(&suffix))
-                    .map(|(_, k)| k)
-                else {
+                    .filter(|(id, k)| k.vault_id == v.vault_id && id.ends_with(&suffix))
+                    .map(|(_, k)| k);
+                let (Some(k), None) = (found.next(), found.next()) else {
                     return Ok(None);
                 };
                 serk_core::transfer::wrap_for_recipient(

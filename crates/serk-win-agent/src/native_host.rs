@@ -111,6 +111,14 @@ pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
     Ok((r.id, req))
 }
 
+/// 解釈できなかったメッセージの `id`（応答を拡張の要求に対応づけるため）。読めなければ 0。
+pub fn request_id(body: &[u8]) -> u64 {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("id")?.as_u64())
+        .unwrap_or(0)
+}
+
 /// サービスに送る 1 行（改行を含まない）。値の検査はサービスがする。
 pub fn agent_line(req: &ExtensionRequest, id: u64) -> Vec<u8> {
     let v = SERVICE_PROTOCOL_VERSION;
@@ -283,6 +291,12 @@ mod tests {
         ] {
             assert!(parse_request(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
+    }
+
+    #[test]
+    fn unparsable_requests_keep_their_id_when_possible() {
+        assert_eq!(request_id(br#"{"id":5,"type":"decrypt"}"#), 5);
+        assert_eq!(request_id(b"?"), 0);
     }
 
     #[test]

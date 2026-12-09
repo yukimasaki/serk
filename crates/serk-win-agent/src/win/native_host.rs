@@ -27,12 +27,12 @@ use super::bridge::{run_approver, std_handle};
 use super::pipe::{connect_service, owner_is_service};
 use super::scm::verify_bridge_location;
 use super::sys::lookup_account_sid;
-use crate::approver::{challenge_in_reply, reply_with_outcome};
+use crate::approver::{HelperOutcome, ReplyChallenge, challenge_in_reply, reply_with_outcome};
 use crate::framing::{LineRead, ZeroizingReader, read_bounded_line, zero_and_clear};
 use crate::native_host::{
     AgentStatus, EXTENSION_ID, ExtensionRequest, POLL_SECS, StatusTracker, agent_line,
-    decode_length, encode_message, error_message, origin_allowed, parse_request, resend_with_proof,
-    to_extension,
+    decode_length, encode_message, error_message, origin_allowed, parse_request, request_id,
+    resend_with_proof, to_extension,
 };
 use crate::pipe::SERVICE_ACCOUNT;
 use crate::protocol::MAX_LINE_BYTES;
@@ -104,8 +104,10 @@ fn run() -> Result<(), String> {
     };
     let mut stdout = std_handle(&io::stdout());
 
-    // 拡張からのメッセージは別のスレッドで読み、照会の間隔で待つ
-    let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
+    // 拡張からのメッセージと承認ヘルパーの結果は、別のスレッドから 1 本の通り道で受け、照会の間隔で待つ。
+    // 承認の画面を出しているあいだも、照会とロックの要求の処理を止めない
+    let (tx, rx) = mpsc::channel::<Event>();
+    let stdin_tx = tx.clone();
     thread::Builder::new()
         .name("serk-native-host-stdin".into())
         .spawn(move || {
@@ -114,7 +116,7 @@ fn run() -> Result<(), String> {
             loop {
                 let mut prefix = [0u8; 4];
                 if stdin.read_exact(&mut prefix).is_err() {
-                    let _ = tx.send(None);
+                    let _ = stdin_tx.send(Event::Closed);
                     return;
                 }
                 let body = decode_length(prefix).and_then(|n| {
@@ -126,13 +128,13 @@ fn run() -> Result<(), String> {
                 });
                 match body {
                     Ok(b) => {
-                        if tx.send(Some(b)).is_err() {
+                        if stdin_tx.send(Event::Message(b)).is_err() {
                             return;
                         }
                     }
                     Err(_) => {
                         // 枠がずれたら続けられない
-                        let _ = tx.send(None);
+                        let _ = stdin_tx.send(Event::Closed);
                         return;
                     }
                 }
@@ -141,18 +143,57 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("読み取りのスレッドを作れません: {e}"))?;
 
     let mut tracker = StatusTracker::default();
+    // 承認ヘルパーの結果を待っている解錠（1 つだけ）
+    let mut waiting: Option<Waiting> = None;
     poll(&mut agent, &mut tracker, &mut stdout)?;
     loop {
         match rx.recv_timeout(Duration::from_secs(POLL_SECS)) {
-            Ok(Some(body)) => {
-                let out = handle(&mut agent, &dir, &body)?;
-                send(&mut stdout, &out)?;
+            Ok(Event::Message(body)) => {
+                if let Some(out) = handle(&mut agent, &dir, &body, waiting.is_some(), &tx)? {
+                    match out {
+                        Handled::Reply(v) => send(&mut stdout, &v)?,
+                        Handled::Waiting(w) => waiting = Some(w),
+                    }
+                }
             }
-            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Event::Approver(outcome)) => {
+                if let Some(w) = waiting.take() {
+                    let rewritten = reply_with_outcome(&w.challenge, outcome);
+                    let reply = match resend_with_proof(&w.line, &rewritten) {
+                        Some(resend) => agent.exchange(&resend)?,
+                        None => rewritten,
+                    };
+                    send(&mut stdout, &to_extension(w.id, &reply))?;
+                }
+            }
+            Ok(Event::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         poll(&mut agent, &mut tracker, &mut stdout)?;
     }
+}
+
+enum Event {
+    /// 拡張からのメッセージ。
+    Message(Vec<u8>),
+    /// 拡張がつなぎを閉じた（標準入力が閉じた）か、枠が壊れた。
+    Closed,
+    /// 承認ヘルパーが終わった。
+    Approver(Result<HelperOutcome, String>),
+}
+
+/// 承認ヘルパーの結果を待っている解錠。
+struct Waiting {
+    /// 拡張の要求の ID。
+    id: u64,
+    /// サービスに送った行（署名を付けて送り直す）。
+    line: Vec<u8>,
+    challenge: ReplyChallenge,
+}
+
+enum Handled {
+    Reply(Value),
+    Waiting(Waiting),
 }
 
 /// 状態を照会し、変わっていれば拡張に知らせる。照会に失敗したら終わる（拡張はつなぎが切れてロックする）。
@@ -167,23 +208,55 @@ fn poll(agent: &mut Agent, tracker: &mut StatusTracker, stdout: &mut File) -> Re
     Ok(())
 }
 
-/// 拡張からの 1 つの要求を処理し、拡張への応答を返す。
-fn handle(agent: &mut Agent, dir: &Path, body: &[u8]) -> Result<Value, String> {
+/// 拡張からの 1 つの要求を処理する。サービスが承認を求めたら、承認ヘルパーを別のスレッドで起動し、
+/// 結果は `tx` に届ける（そのあいだも照会を続ける）。`busy` なら、ほかの解錠を受け付けない。
+fn handle(
+    agent: &mut Agent,
+    dir: &Path,
+    body: &[u8],
+    busy: bool,
+    tx: &mpsc::Sender<Event>,
+) -> Result<Option<Handled>, String> {
     let (id, req) = match parse_request(body) {
         Ok(r) => r,
-        Err(m) => return Ok(error_message(0, "bad_request", &m)),
+        Err(m) => {
+            return Ok(Some(Handled::Reply(error_message(
+                request_id(body),
+                "bad_request",
+                &m,
+            ))));
+        }
     };
-    let line = agent_line(&req, agent.id());
-    let mut reply = agent.exchange(&line)?;
-    if let Some(challenge) = challenge_in_reply(&reply) {
-        // サービスが承認を求めた：承認ヘルパーの署名を付けて送り直す（ブリッジと CLI の役目をまとめて持つ）
-        let rewritten = reply_with_outcome(&challenge, run_approver(dir, &challenge));
-        reply = match resend_with_proof(&line, &rewritten) {
-            Some(resend) => agent.exchange(&resend)?,
-            None => rewritten,
-        };
+    if busy && matches!(req, ExtensionRequest::Unlock { .. }) {
+        return Ok(Some(Handled::Reply(error_message(
+            id,
+            "busy",
+            "ほかの解錠の承認を待っています",
+        ))));
     }
-    Ok(to_extension(id, &reply))
+    let line = agent_line(&req, agent.id());
+    let reply = agent.exchange(&line)?;
+    let Some(challenge) = challenge_in_reply(&reply) else {
+        return Ok(Some(Handled::Reply(to_extension(id, &reply))));
+    };
+    // サービスが承認を求めた：承認ヘルパーの署名を付けて送り直す（ブリッジと CLI の役目をまとめて持つ）
+    let dir = dir.to_path_buf();
+    let for_thread = challenge.clone();
+    let tx = tx.clone();
+    let spawned = thread::Builder::new()
+        .name("serk-native-host-approver".into())
+        .spawn(move || {
+            let _ = tx.send(Event::Approver(run_approver(&dir, &for_thread)));
+        });
+    if let Err(e) = spawned {
+        let out = reply_with_outcome(&challenge, Err(format!("承認ヘルパーを待てません: {e}")));
+        return Ok(Some(Handled::Reply(to_extension(id, &out))));
+    }
+    Ok(Some(Handled::Waiting(Waiting {
+        id,
+        line,
+        challenge,
+    })))
 }
 
 fn send(stdout: &mut File, v: &Value) -> Result<(), String> {

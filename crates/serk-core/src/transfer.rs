@@ -124,6 +124,17 @@ fn derive_key(
     Ok(okm)
 }
 
+/// `recipient` が、鍵共有の値が 0 にならない（包める）公開鍵か。承認を求める前に確かめるため。
+pub fn is_usable_recipient(recipient: &[u8; PUBLIC_KEY_LEN]) -> bool {
+    random_32()
+        .map(|s| {
+            StaticSecret::from(*s)
+                .diffie_hellman(&PublicKey::from(*recipient))
+                .was_contributory()
+        })
+        .unwrap_or(false)
+}
+
 /// `recipient` の公開鍵で `key` を包む。
 pub fn wrap_for_recipient(
     recipient: &[u8; PUBLIC_KEY_LEN],
@@ -323,6 +334,10 @@ mod tests {
     fn low_order_public_keys_are_refused() {
         let k = SymmetricKey::from_bytes(tv::VAULT_KEY);
         // 0（小さい位数の点）を受取先にすると、鍵共有の値が 0 になる
+        assert!(!is_usable_recipient(&[0u8; 32]));
+        assert!(is_usable_recipient(
+            &TransferSecret::generate().unwrap().public_key()
+        ));
         assert_eq!(
             wrap_for_recipient(&[0u8; 32], &k, &binding()).unwrap_err(),
             Error::Encryption

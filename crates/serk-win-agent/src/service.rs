@@ -835,8 +835,12 @@ impl<P: Platform> Service<P> {
         if unlocked.is_ok() {
             if let Some(s) = self.signed() {
                 // 残りの解錠の要求を捨てる。期限でのロックはロックの世代番号を変えないので、
-                // 残すと、この解錠が期限で切れたあとに古い署名で解錠し直せてしまう
-                lock_ignoring_poison(&s.pending).discard_kind(ApprovalKind::Unlock);
+                // 残すと、この解錠が期限で切れたあとに古い署名で解錠し直せてしまう。ロック中に作った
+                // 拡張の解錠の要求（同じ承認で解錠もする）も同じ理由で捨てる。解錠中に作ったものは
+                // 解錠の世代の照合で通らないので、まとめて捨ててよい
+                let mut pending = lock_ignoring_poison(&s.pending);
+                pending.discard_kind(ApprovalKind::Unlock);
+                pending.discard_kind(ApprovalKind::ExtensionUnlock);
             }
         }
         match unlocked {
@@ -897,6 +901,10 @@ impl<P: Platform> Service<P> {
                     )
                 })
         };
+        // 鍵共有の値が 0 になる受取先には包めない。承認の画面を出す前に断る
+        if !serk_core::transfer::is_usable_recipient(recipient) {
+            return bad(id, "recipient is not a usable X25519 public key");
+        }
         let names: Vec<String> = {
             let core = self.core();
             if let Some(r) = refuse(&core) {
@@ -907,8 +915,8 @@ impl<P: Platform> Service<P> {
                 .map(|v| match &core.config().vault(&v.vault_id).display_name {
                     Some(n) => format!(
                         "{}（{}）",
-                        crate::engine::sanitize_for_prompt(n, 32),
-                        v.vault_id
+                        v.vault_id,
+                        crate::engine::sanitize_for_prompt(n, 32)
                     ),
                     None => v.vault_id.clone(),
                 })
@@ -3717,7 +3725,7 @@ mod tests {
         assert_eq!(req["subject"]["recipient"], b64(&r.public_key()));
         assert_eq!(req["subject"]["unlock_agent"], false);
         let body = req["prompt"]["body"].as_str().unwrap();
-        assert!(body.contains("ウェブ（web）"), "{body}");
+        assert!(body.contains("web（ウェブ）"), "{body}");
         assert!(!body.contains("常駐エージェントも解錠"), "{body}");
 
         // 署名のあとに受取先を差し替えた送り直しは断る
@@ -3878,6 +3886,56 @@ mod tests {
         let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
         assert_eq!(code(&v), "denied", "{v}");
         assert!(v["result"].is_null(), "{v}");
+    }
+
+    /// ロック中に作った拡張の承認の要求は、ほかの接続が解錠したら捨てる（期限でロックに戻っても使わせない）。
+    #[test]
+    fn extension_challenge_made_while_locked_is_dropped_when_the_agent_unlocks() {
+        let f = ext_service();
+        f.set_policy(&EXT_POLICY.replacen(
+            '{',
+            r#"{"unlock_timeout_secs":60,"max_grant_secs":60,"#,
+            1,
+        ));
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let line = ext_line(&r.public_key(), WEB_REF);
+        let c = f.challenge(&line);
+        f.unlock();
+        // 期限でロックに戻る（ロックの世代は変わらない）
+        f.advance(61);
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["locked"],
+            true
+        );
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "denied", "{v}");
+    }
+
+    /// 同じ Vault・世代の鍵が、別のアカウントの識別子で 2 つ預けてあれば、どちらも渡さない。
+    #[test]
+    fn extension_unlock_does_not_pick_between_two_keys_for_the_same_vault() {
+        let f = ext_service();
+        let key_id = format!("zz{}", crate::engine::extension_key_suffix("web", 1, 2));
+        let line = format!(
+            r#"{{"v":2,"cmd":"store_key","key_id":"{key_id}","vault_id":"web","material":"{}","persist":false}}"#,
+            b64(&[7u8; 32])
+        );
+        let mut v = f.send(&line);
+        if code(&v) == "approval_required" {
+            v = f.approved(&line, key(), CHOICE_ONCE);
+        }
+        assert_eq!(v["ok"], true, "{v}");
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
+        assert!(v["result"]["vaults"][0]["wrapped"].is_null(), "{v}");
+    }
+
+    #[test]
+    fn extension_unlock_refuses_a_low_order_recipient_before_asking() {
+        let f = ext_service();
+        let v = f.send(&ext_line(&[0u8; 32], WEB_REF));
+        assert_eq!(code(&v), "bad_request", "{v}");
     }
 
     #[test]
