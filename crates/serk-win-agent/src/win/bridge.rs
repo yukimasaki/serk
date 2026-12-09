@@ -21,13 +21,18 @@ use std::thread;
 use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows::Win32::System::Threading::{CREATE_NO_WINDOW, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use zeroize::Zeroizing;
 
 use super::pipe::{connect, owner_is_current_user, security_sddl};
-use super::sys::current_user_sid_string;
+use super::sys::{OwnedHandle, current_user_sid_string};
 use crate::approver::{
     APPROVER_EXE, HelperOutcome, HelperReply, MAX_HELPER_LINE, PipeOwner, ReplyChallenge,
     approver_wait_limit, challenge_in_reply, reply_with_outcome,
@@ -210,6 +215,16 @@ fn run_approver(challenge: &ReplyChallenge) -> Result<HelperOutcome, String> {
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
         .map_err(|e| format!("{} を起動できません: {e}", exe.display()))?;
+    // ブリッジが（強制終了を含めて）終わったら、ヘルパーも終わらせる。Job のハンドルを閉じると、
+    // 中のプロセスが止まる。入れられなければ、ヘルパーを止めて断る
+    let _job = match kill_on_close_job(&child) {
+        Ok(job) => job,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("ヘルパーを Job に入れられません: {e}"));
+        }
+    };
     // SAFETY: 起動したばかりの子プロセスの PID を渡すだけ
     unsafe {
         let _ = AllowSetForegroundWindow(child.id());
@@ -268,6 +283,30 @@ fn run_approver(challenge: &ReplyChallenge) -> Result<HelperOutcome, String> {
         });
     }
     HelperReply::parse(&out).map(|r| r.outcome)
+}
+
+/// 閉じたときに中のプロセスを止める Job を作り、`child` を入れる。
+fn kill_on_close_job(child: &std::process::Child) -> Result<OwnedHandle, String> {
+    // SAFETY: 名前なしの Job を作る。ハンドルは OwnedHandle が閉じる。info は呼び出しのあいだ生きている。
+    // child のハンドルは Child が持っていて、この関数のあいだ閉じない
+    unsafe {
+        let job = OwnedHandle(
+            CreateJobObjectW(None, windows::core::PCWSTR::null())
+                .map_err(|e| super::sys::win_err("CreateJobObjectW", &e))?,
+        );
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .map_err(|e| super::sys::win_err("SetInformationJobObject", &e))?;
+        AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()))
+            .map_err(|e| super::sys::win_err("AssignProcessToJobObject", &e))?;
+        Ok(job)
+    }
 }
 
 /// `newline` なら、`bytes` のあとに改行を書く。

@@ -144,6 +144,8 @@ struct ApprovalBody {
 #[derive(Deserialize)]
 struct ResponseLine<'a> {
     #[serde(default)]
+    v: Option<u32>,
+    #[serde(default)]
     id: Option<u64>,
     ok: bool,
     #[serde(borrow, default)]
@@ -445,7 +447,18 @@ impl Link {
                 }
                 if !parsed.ok {
                     let e = parsed.error.ok_or(AgentError::Malformed)?;
-                    return Err(map_error(e));
+                    return Err(match map_error(e) {
+                        // 署名つきの送り直しは、サービスモード（v2）の要求に対する、同じ相関 ID の
+                        // v2 の応答に添えられた署名でだけ行う
+                        AgentError::ApprovalRequired(Some(_))
+                            if !(self.version == SERVICE_PROTOCOL_VERSION
+                                && parsed.v == Some(SERVICE_PROTOCOL_VERSION)
+                                && parsed.id == Some(id)) =>
+                        {
+                            AgentError::ApprovalRequired(None)
+                        }
+                        e => e,
+                    });
                 }
                 let result = parsed.result.map(RawValue::get).unwrap_or("null");
                 let mut out = Zeroizing::new(Vec::with_capacity(result.len()));
@@ -1112,6 +1125,22 @@ mod tests {
         assert!(matches!(e, AgentError::ApprovalRequired(None)), "{e}");
         drop(link);
         assert_eq!(sent(&log).len(), 2);
+        // v1 の要求（user モード）・v1 の応答・相関 ID の無い応答に添えられた署名では送り直さない
+        for (version, reply) in [
+            (1, approval_reply(true)),
+            (2, approval_reply(true).replace(r#""v":2"#, r#""v":1"#)),
+            (2, approval_reply(true).replace(r#""id":%s,"#, "")),
+        ] {
+            let log = dir.path().join(format!("log-v{version}"));
+            let _ = std::fs::remove_file(&log);
+            let bridge = scripted_bridge(dir.path(), &log, &reply, "unused");
+            let mut link =
+                Link::new(bridge, None, Caller::default()).with_protocol_version(version);
+            let e = link.unlock().unwrap_err();
+            assert!(matches!(e, AgentError::ApprovalRequired(None)), "{e}");
+            drop(link);
+            assert_eq!(sent(&log).len(), 1, "{reply}");
+        }
         // ほかのエラーは送り直さない
         let log = dir.path().join("log3");
         let bridge = scripted_bridge(
