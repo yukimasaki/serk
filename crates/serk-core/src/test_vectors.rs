@@ -707,7 +707,13 @@ pub const FRAME_MATCH_VECTORS: &[FrameMatchVector] = &[
         chain: &["https://www.example.com", "https://evil.example.com"],
         expected: None,
     },
-    // 別の origin でも、ホストが同じでポートだけ違うフレームは、ポートを書いた URL が両方に合うときだけ
+    // ホストが同じでポートだけ違うフレーム：ポートを書いた URL は書いたポートのフレームにだけ、書いていない URL はどのポートにも合う
+    FrameMatchVector {
+        items: &["https://example.com"],
+        host_only: false,
+        chain: &["https://example.com", "https://example.com:8443"],
+        expected: Some("host"),
+    },
     FrameMatchVector {
         items: &["https://example.com:8443", "https://example.com"],
         host_only: false,
