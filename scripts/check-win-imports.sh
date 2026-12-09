@@ -18,7 +18,11 @@ deny=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --deny)
-      [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
+      # DLL の名前が無い・空・オプションの形（--deny --deny <exe> など）なら、検査せずに使い方のエラーにする
+      if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+        echo "$usage" >&2
+        exit 2
+      fi
       deny+=("$(printf '%s' "$2" | tr 'A-Z' 'a-z')")
       shift 2
       ;;

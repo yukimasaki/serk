@@ -27,9 +27,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_WEB_ERROR_STATUS,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, ICoreWebView2, ICoreWebView2_4, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2Environment11,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings, ICoreWebView2Settings3,
-    ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
+    ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2Environment10,
+    ICoreWebView2Environment11, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings,
+    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+    ICoreWebView2Settings8,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -39,7 +40,9 @@ use webview2_com::{
     WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
     LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -200,26 +203,64 @@ thread_local! {
     /// 窓の大きさに合わせるコントローラー（窓のスレッドだけが触る）。
     static CONTROLLER: std::cell::RefCell<Option<ICoreWebView2Controller>> =
         const { std::cell::RefCell::new(None) };
+    /// 応答を設定できなかった要求の保留（完了させずに持ち、コントローラーを閉じるまで既定の取得に進ませない）。
+    static DEFERRED: std::cell::RefCell<Vec<ICoreWebView2Deferral>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// このスレッドの STA。落とすときに `CoUninitialize` を呼ぶ。
+///
+/// 関数の最初に作り、最後に落ちるようにする（COM の参照をすべて落としてから解除する）。
+struct Apartment;
+
+impl Apartment {
+    fn enter() -> Result<Self, String> {
+        // SAFETY: このスレッドを STA にする（WebView2 は STA の UI スレッドで使う）。このスレッドは
+        // この関数のために立てたもので、ほかの COM の使い手はいない
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+            .ok()
+            .map_err(|e| super::sys::win_err("CoInitializeEx", &e))?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: enter で成功した CoInitializeEx の対
+        unsafe { CoUninitialize() };
+    }
 }
 
 fn run_preview(runtime_version: String) -> Result<PreviewReport, String> {
-    // SAFETY: このスレッドを STA にする（WebView2 は STA の UI スレッドで使う）。このスレッドは
-    // この関数のために立てたもので、ほかの COM の使い手はいない
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-        .ok()
-        .map_err(|e| super::sys::win_err("CoInitializeEx", &e))?;
+    // 最初に作り、最後に落とす（下の COM の参照より長く生かす）
+    let _apartment = Apartment::enter()?;
     let hwnd = create_window()?;
-    let r = attach_webview(hwnd, runtime_version).map(|counters| {
-        pump();
-        counters.report()
-    });
-    CONTROLLER.with(|c| {
-        if let Some(controller) = c.borrow_mut().take() {
-            // SAFETY: このスレッドで作ったコントローラーを閉じる
-            let _ = unsafe { controller.Close() };
+    let r = match attach_webview(hwnd, runtime_version) {
+        Ok(counters) => {
+            pump();
+            Ok(counters.report())
         }
-    });
+        Err(e) => {
+            // 途中で失敗しても、コントローラーを閉じてから窓を壊す
+            close_controller();
+            // SAFETY: hwnd はこのスレッドの窓
+            let _ = unsafe { DestroyWindow(hwnd) };
+            Err(e)
+        }
+    };
+    // 窓を閉じる経路（WM_CLOSE）を通らずに抜けたときの備え。どの経路でも、COM の参照はここで落とす
+    close_controller();
+    DEFERRED.with(|d| d.borrow_mut().clear());
     r
+}
+
+/// コントローラーを閉じて、参照を落とす（窓を壊す前に呼ぶ）。
+fn close_controller() {
+    let controller = CONTROLLER.with(|c| c.borrow_mut().take());
+    if let Some(controller) = controller {
+        // SAFETY: このスレッドで作ったコントローラーを閉じる
+        let _ = unsafe { controller.Close() };
+    }
 }
 
 /// 仮の画面の窓（0.101 で作る、親の無いトップレベルの窓）。
@@ -276,6 +317,8 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            // コントローラーを先に閉じ、それから窓を壊す
+            close_controller();
             // SAFETY: hwnd はこの窓
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
@@ -624,13 +667,22 @@ fn add_handlers(
                 Ok(None) => bump(&served),
                 Err(_) => {
                     // 応答を設定できないと、WebView2 が既定の取得（ネットワーク）に進むおそれがある。
-                    // 中身の無い 403 をもう一度だけ試し、それも設定できなければ窓を閉じて止める
+                    // 中身の無い 403 をもう一度だけ試す
                     let fallback = response(&environment, None)
                         // SAFETY: 窓のスレッドで呼ばれるイベントの引数
                         .and_then(|r| unsafe { args.SetResponse(&r) });
                     bump(&failures);
                     if fallback.is_err() {
+                        // それも設定できなければ、要求を保留したまま（完了させずに）持ち、窓を閉じる知らせを
+                        // 送る。コントローラーを閉じるまで、この要求は取得に進まない。コールバックの中では
+                        // コントローラーも窓も壊さない（設計書の 10）
                         close_later(raw);
+                        // SAFETY: 同上
+                        match unsafe { args.GetDeferral() } {
+                            Ok(deferral) => DEFERRED.with(|d| d.borrow_mut().push(deferral)),
+                            // 保留もできなければ、エラーを返す（閉じる知らせは送ってある）
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
             }
