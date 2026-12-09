@@ -4,7 +4,7 @@
 
 | 番号 | タイトル | 状態 | 日付 |
 |---|---|---|---|
-| [0001](0001-project-scope-and-naming.md) | プロジェクト名（serk）、管理対象の範囲、ライセンスと収益化方針 | 決定 | 2026-12-08 |
+| [0001](0001-project-scope-and-naming.md) | プロジェクト名（serk）、管理対象の範囲、ライセンスと収益化方針 | 決定（2026-12-09 改訂） | 2026-12-08 |
 | [0002](0002-architecture-and-tech-stack.md) | 全体技術スタック（Rust 統一・React + Vite 純 SPA・SQLite 既定） | 決定 | 2026-12-08 |
 | [0003](0003-zero-knowledge-crypto-and-key-derivation.md) | ゼロ知識暗号化モデルと二要素鍵導出（マスターパスワード + Secret Key） | 決定 | 2026-12-08 |
 | [0004](0004-windows-hello-wsl-ipc-and-approval.md) | Windows Hello × WSL2 IPC 連携と段階承認ポリシー | 決定 | 2026-12-08 |
@@ -17,3 +17,4 @@
 | [0011](0011-isolate-win-agent-from-same-user-code.md) | Windows 常駐エージェントを、同じユーザーの権限で動くコードから隔離する | 決定 | 2026-12-09 |
 | [0012](0012-kdf-cost-upgrade-on-login.md) | 既存のアカウントの KDF のコストを、ログインのときに上げる（2 段の鍵導出） | 決定 | 2026-12-09 |
 | [0013](0013-vault-key-rotation.md) | Vault Key のローテーション | 決定 | 2026-12-09 |
+| [0014](0014-browser-extension-scope-and-threat-model.md) | ブラウザ拡張（Chrome）の守る範囲：拡張の中で復号し、ログイン情報の Vault だけを出す | 決定（一部未決） | 2026-12-09 |
