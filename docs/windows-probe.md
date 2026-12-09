@@ -13,7 +13,7 @@ Windows の PC で、上から順にコピーして流す手順書です。2 つ
 | 4 | 片付け | 5 分 |
 | 5 | 結果を Issue に貼る | 5 分 |
 
-前提：Windows 11、Windows Hello（PIN か顔・指紋）を設定済み、自分のアカウントで管理者に昇格できること（UAC の確認で［はい］を押せる）、WSL2 にこのリポジトリと、README の「試してみる」の前提（Rust、Bun、`wasm-bindgen-cli`）があること。
+前提：Windows 11、Windows Hello（PIN か顔・指紋）を設定済み、自分のアカウントで管理者に昇格できること（UAC の確認で［はい］を押せる）、WSL2 にこのリポジトリと、README の「試してみる」の前提（Rust、Bun、`wasm-bindgen-cli`）があること。Windows 向けのビルドには、Rust の `x86_64-pc-windows-gnu` ターゲットと MinGW-w64 のリンカーも要ります（1 で入れる）。
 
 普段使いの serk のデータを壊さないことを最優先にしています。サービス・パイプ・Windows Hello の鍵・DB・データのフォルダは、すべて試用専用の名前と場所にします。普段使いの CLI と共有するブリッジ（`%LOCALAPPDATA%\serk\bin\serk-wsl-bridge.exe`）だけは #22 の確かめで書き換わるので、先に控えて、終わったら元に戻します。
 
@@ -32,9 +32,12 @@ Windows の PC で、上から順にコピーして流す手順書です。2 つ
 
 ## 1. WSL でビルドし、道具を Windows に置く
 
-WSL の端末で、リポジトリのフォルダに入って流します。
+WSL の端末で、リポジトリのフォルダに入って流します。Windows 向けのターゲットとリンカーが無ければ、先に入れます（`docs/research/win-hello-wsl-poc.md` の「2. クロスビルド」と同じ）。
 
 ```bash
+rustup target add x86_64-pc-windows-gnu
+sudo apt install gcc-mingw-w64-x86-64        # x86_64-w64-mingw32-gcc
+
 cargo build --release -p serk-cli
 cargo build --release --target x86_64-pc-windows-gnu -p serk-win-agent -p serk-win-probe
 
@@ -74,7 +77,7 @@ cd $env:USERPROFILE\serk-probe
 .\serk-win-probe.exe install
 ```
 
-最後の行が「サービスが起動しました（PID …）」なら次へ進みます。「既にあります」と出たら、2-5 の `uninstall` を流してからやり直します。作ったフォルダの所有者と DACL が想定（Administrators が所有者で、書けるのは SYSTEM と Administrators だけ）と違えば、ここで止まります。
+最後の行が「サービスが起動しました（PID …）」なら次へ進みます。サービスかフォルダが「既にあります」と出たら、2-5 の `uninstall` を流してからやり直します。`uninstall` は、プローブが作ったと確かめられたものだけを消します（サービスは `ImagePath` とアカウント、フォルダは所有者・DACL・目印のファイル・中身で確かめる）。確かめられなければ消さずに ERROR を出すので、そのときは同じ名前のサービスかフォルダを何が作ったのかを手で確かめます。作ったフォルダの所有者と DACL が想定（Administrators が所有者で、書けるのは SYSTEM と Administrators だけ）と違えば、ここで止まります。
 
 ### 2-2. 項目 1〜4、7、8（普通の PowerShell）
 
@@ -160,7 +163,9 @@ start_agent() {
 }
 stop_agent() { printf '{"v":1,"cmd":"shutdown"}\n' | "$R/serk-wsl-bridge.exe" --pipe "$SERK_AGENT_PIPE"; wait; }
 start_agent
-serk agent ping
+# ログインの前なので、serk agent ping は使えない（アカウントの設定を先に読むため）。
+# ブリッジから試用のパイプへ直接 ping を送り、"ok":true が返ることを確かめる
+printf '{"v":1,"id":1,"cmd":"ping"}\n' | "$R/serk-wsl-bridge.exe" --pipe "$SERK_AGENT_PIPE"
 ```
 
 続けて、普通の PowerShell で、共有のブリッジの有無と中身を控えます（(a) の `serk login` が書き換えるため）。
@@ -216,15 +221,19 @@ serk read serk://dev/api/token
 
 期待：`serk unlock` は Windows Hello だけで通り、パスワードを聞かれない。預けた鍵が戻り、`read` が通る。
 
-**(e) Vault を足したあとの解錠**
+**(e) ほかのクライアントで Vault を足したあとの解錠**
+
+試用の CLI で `serk vault create` を流すと、その場で新しい Vault の鍵をエージェントに預けるので、解錠で預け直す動きを確かめられません。そこで、ブラウザ（WebUI）で Vault を足します。
+
+1. http://127.0.0.1:8080 で「新規 Vault」を押し、名前を `staging` にして作る
+2. 端末 B で流す
 
 ```bash
-serk vault create staging
 serk lock
 serk unlock
 ```
 
-期待：`serk unlock` でマスターパスワードだけを聞かれ（Secret Key は聞かれない）、「解錠し、エージェントに Vault の鍵を預けました。」と出る。
+期待：`serk unlock` で「エージェントの鍵か名前が古い Vault … が 1 個あります」と出て、マスターパスワードだけを聞かれ（Secret Key は聞かれない）、「解錠し、エージェントに Vault の鍵を預けました。」と出る。
 
 **(f) 高機密の Vault**
 
@@ -289,6 +298,9 @@ cd $env:USERPROFILE\serk-probe
 
 期待：`%LOCALAPPDATA%\serk\bin\serk-wsl-bridge.exe` が、3-2 で控えたときの状態に戻る（あったなら同じ中身に戻して SHA-256 を照合する。無かったなら消す）。試用の鍵 `serk-win-agent-trial-v1` が消える。すべて戻せたら控えも消える。普段使いの鍵 `serk-win-agent-unlock-v1` には触りません。
 
+- 控えの項目が欠けている、控えのブリッジの SHA-256 が控えたときと違う、のどちらかなら、共有のブリッジに触らずに ERROR で止まります。控えのフォルダ（`%USERPROFILE%\serk-probe\saved`）を消さずに、結果を貼って相談します
+- ブリッジは戻せたが試用の鍵を消せなかった、などで何かが残ったときは、控えを残します。原因を直してから `restore-state` を流し直せます
+
 ### 4-3. 消えたことを確かめる（普通の PowerShell）
 
 ```powershell
@@ -332,7 +344,7 @@ Remove-Item -Recurse $env:USERPROFILE\serk-probe
 - [ ] (b) approve-policy：要約に承認を省く Vault が全件、status で policy_trusted=true
 - [ ] (c) dev の read がダイアログなし
 - [ ] (d) lock → unlock が Windows Hello だけ
-- [ ] (e) vault create のあとの unlock がマスターパスワードだけ
+- [ ] (e) WebUI で Vault を足したあとの unlock がマスターパスワードだけ
 - [ ] (f) prod：取り消すと拒否、選択画面と承認画面の文面、時間付きのあいだはダイアログなし
 - [ ] (g) item edit と item history
 - [ ] (h) keys.json を消したあとの unlock --rekey
