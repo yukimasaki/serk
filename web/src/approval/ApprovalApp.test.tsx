@@ -118,7 +118,18 @@ describe("ApprovalApp", () => {
     expect(chosen(sent)).toEqual([]);
   });
 
-  it("スクリプトが起こしたクリック（isTrusted が false）とキーボードの click は捨てる", () => {
+  it("押しているあいだにフォーカスを移したら送らない", () => {
+    const { bridge, sent, send } = fakeBridge();
+    render(<ApprovalApp bridge={bridge} />);
+    send(SHOW);
+    send({ type: "armed", gen: 1 });
+    fireEvent.keyDown(window, { key: " " });
+    screen.getByRole("button", { name: "15 分間承認" }).focus();
+    fireEvent.keyUp(window, { key: " " });
+    expect(chosen(sent)).toEqual([]);
+  });
+
+  it("スクリプトが起こしたクリック（isTrusted が false）は捨てる", () => {
     const { bridge, sent, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
     send(SHOW);

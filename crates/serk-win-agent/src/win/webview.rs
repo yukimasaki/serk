@@ -25,13 +25,13 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_WEB_ERROR_STATUS,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, ICoreWebView2, ICoreWebView2_4, ICoreWebView2Controller,
-    ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2Environment11, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings,
-    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
-    ICoreWebView2Settings8,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, ICoreWebView2,
+    ICoreWebView2_4, ICoreWebView2Controller, ICoreWebView2Deferral, ICoreWebView2Environment,
+    ICoreWebView2Environment10, ICoreWebView2Environment11, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Settings, ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5,
+    ICoreWebView2Settings6, ICoreWebView2Settings8,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -232,6 +232,9 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// 画面の準備ができたら、WebView2 にキーボードのフォーカスを移す知らせ（コールバックの外で移す）。
+const FOCUS_WEBVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x67;
+
 /// 見本のガードの世代。
 const SAMPLE_GEN: u64 = 1;
 /// 見本のガードを明けるタイマーの ID と、明けるまでの時間（`attention::INPUT_GUARD` と同じ 700 ms）。
@@ -351,6 +354,16 @@ unsafe extern "system" fn window_proc(
     match msg {
         WM_SIZE => {
             fit_controller(hwnd);
+            LRESULT(0)
+        }
+        FOCUS_WEBVIEW => {
+            // 親の窓がフォーカスを持ったままだと、キー入力が WebView2 に届かない（設計書の 4-1）
+            let controller = CONTROLLER.with(|c| c.borrow().clone());
+            if let Some(controller) = controller {
+                // SAFETY: このスレッドで作ったコントローラー
+                let _ =
+                    unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == ARM_TIMER => {
@@ -742,6 +755,16 @@ fn add_sample_messages(
                         ARM_TIMER,
                         ARM_AFTER_MS,
                         None,
+                    )
+                };
+                // フォーカスはコールバックの外（窓のメッセージ）で移す
+                // SAFETY: 窓が既に無ければ PostMessageW が失敗するだけ
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(HWND(raw as *mut c_void)),
+                        FOCUS_WEBVIEW,
+                        WPARAM(0),
+                        LPARAM(0),
                     )
                 };
                 println!("  show と guard（世代 {SAMPLE_GEN}）を送りました");

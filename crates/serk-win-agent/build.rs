@@ -229,6 +229,10 @@ fn embed_approval_ui() {
     );
     files.sort();
     files.dedup();
+    // シンボリックリンクなどで出力のフォルダの外を指すファイルは埋め込まない
+    let root = dir
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("{} を解決できません: {e}", dir.display()));
 
     let mut table = String::from(
         "// build.rs が書いた、承認と解錠の画面の埋め込み（#67）。手で直さない\n\
@@ -251,6 +255,11 @@ fn embed_approval_ui() {
         let canonical = path
             .canonicalize()
             .unwrap_or_else(|e| panic!("埋め込むファイルがありません（{}: {e}）", path.display()));
+        assert!(
+            canonical.starts_with(&root) && canonical.is_file(),
+            "埋め込むファイルが出力のフォルダの外にあるか、ファイルではありません（{f} → {}）",
+            canonical.display()
+        );
         let mime = mime_of(f);
         if f == ENTRY {
             let html = std::fs::read_to_string(&canonical)

@@ -12,9 +12,17 @@ describe("KeyGate（設計書の 7-1）", () => {
   it("ガードの外で押して離した Enter とスペースは、フォーカスのあるボタンを押す", () => {
     for (const key of ["Enter", " "]) {
       const g = armed(3);
-      expect(g.keydown(key, false)).toBe(true);
-      expect(g.keyup(key)).toEqual({ kind: "press-focused", gen: 3 });
+      expect(g.keydown(key, false, "deny")).toBe(true);
+      expect(g.keyup(key, "deny")).toEqual({ kind: "press-focused", gen: 3 });
     }
+  });
+
+  it("押しているあいだにフォーカスが別のボタンへ移ったら、取り消す", () => {
+    const g = armed(1);
+    g.keydown(" ", false, "deny");
+    expect(g.keyup(" ", "timed")).toBeNull();
+    g.keydown("Enter", false, null);
+    expect(g.keyup("Enter", null)).toBeNull();
   });
 
   it("Esc は、フォーカスに関係なく拒否にする", () => {
@@ -57,9 +65,9 @@ describe("KeyGate（設計書の 7-1）", () => {
 
   it("ガードを処理する前の世代で押したキーは、前の世代を付けて返す（Rust が世代で捨てる）", () => {
     const g = armed(1);
-    g.keydown("Enter", false);
+    g.keydown("Enter", false, "approve");
     // まだ guard を受けていない
-    expect(g.keyup("Enter")).toEqual({ kind: "press-focused", gen: 1 });
+    expect(g.keyup("Enter", "approve")).toEqual({ kind: "press-focused", gen: 1 });
   });
 
   it("窓のフォーカスが外れたら、押した記録を消す", () => {

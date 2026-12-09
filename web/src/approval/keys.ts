@@ -21,8 +21,8 @@ const DENY_KEY = "Escape";
 export class KeyGate {
   /** ガードが明けている世代。ガードのあいだは `null`。最初の `show` はガードの中として扱う。 */
   private armedGen: number | null = null;
-  /** 押し始めたキーと、そのときの世代。 */
-  private readonly pressed = new Map<string, number>();
+  /** 押し始めたキーと、そのときの世代・フォーカスのあったボタン。 */
+  private readonly pressed = new Map<string, { gen: number; target: string | null }>();
 
   /** Rust がガードを始めた。 */
   guard(): void {
@@ -53,9 +53,10 @@ export class KeyGate {
   }
 
   /**
-   * キーを押した。既定の動き（ボタンの `click` など）を止めるべきなら `true`（扱うキーは常に止める）。
+   * キーを押した。`target` は、そのときフォーカスのあるボタン（無ければ `null`）。
+   * 既定の動き（ボタンの `click` など）を止めるべきなら `true`（扱うキーは常に止める）。
    */
-  keydown(key: string, repeat: boolean): boolean {
+  keydown(key: string, repeat: boolean, target: string | null = null): boolean {
     if (!PRESS_KEYS.has(key) && key !== DENY_KEY) {
       return false;
     }
@@ -63,23 +64,33 @@ export class KeyGate {
       return true;
     }
     if (!this.pressed.has(key)) {
-      this.pressed.set(key, this.armedGen);
+      this.pressed.set(key, { gen: this.armedGen, target });
     }
     return true;
   }
 
-  /** キーを離した。押したことにするなら、その動きを返す。 */
-  keyup(key: string): KeyAction | null {
+  /**
+   * キーを離した。`target` は、そのときフォーカスのあるボタン。押したことにするなら、その動きを返す。
+   */
+  keyup(key: string, target: string | null = null): KeyAction | null {
     if (!PRESS_KEYS.has(key) && key !== DENY_KEY) {
       return null;
     }
-    const gen = this.pressed.get(key);
+    const pressed = this.pressed.get(key);
     this.pressed.delete(key);
     // 記録の無いキー（ガードのあいだ・ほかのアプリで押し始めたキー）は捨てる。
     // 押し始めたあとにガードが入った（世代が変わった・閉じた）ときも捨てる
-    if (gen === undefined || gen !== this.armedGen) {
+    if (pressed === undefined || pressed.gen !== this.armedGen) {
       return null;
     }
-    return key === DENY_KEY ? { kind: "deny", gen } : { kind: "press-focused", gen };
+    const { gen } = pressed;
+    if (key === DENY_KEY) {
+      return { kind: "deny", gen };
+    }
+    // 押しているあいだにフォーカスが別のボタンへ移ったら、押し始めたボタンでも移った先でもなく、取り消す
+    if (pressed.target === null || pressed.target !== target) {
+      return null;
+    }
+    return { kind: "press-focused", gen };
   }
 }

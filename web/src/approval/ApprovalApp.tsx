@@ -78,12 +78,13 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (gate.current.keydown(e.key, e.repeat)) {
+      if (gate.current.keydown(e.key, e.repeat, buttonOf(document.activeElement))) {
         e.preventDefault();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      const action = gate.current.keyup(e.key);
+      const focused = buttonOf(document.activeElement);
+      const action = gate.current.keyup(e.key, focused);
       if (action === null) {
         // 扱うキーは、離したときの既定の動き（スペースでのボタンの click）も止める
         if (e.key === "Enter" || e.key === " " || e.key === "Escape") {
@@ -96,9 +97,8 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
         choose("deny", action.gen);
         return;
       }
-      const button = buttonOf(document.activeElement);
-      if (button !== null) {
-        choose(button, action.gen);
+      if (focused !== null) {
+        choose(focused, action.gen);
       }
     };
     const onBlur = () => gate.current.blur();
@@ -114,9 +114,10 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
 
   const onClick = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
-      // マウスのクリックだけを受ける。キーボードで起きた click（detail が 0）と、スクリプトが起こした
-      // click（isTrusted が false）は捨てる。キーは keyup で扱う
-      if (!e.nativeEvent.isTrusted || e.detail === 0) {
+      // スクリプトが起こした click（isTrusted が false）は捨てる。マウスと支援技術（スクリーンリーダーの
+      // 既定のアクション。detail が 0 の click）は受ける。Enter とスペースはキーのハンドラーで既定の動きを
+      // 止めているので、キーボードからの click は起きない（キーは keyup で扱う）
+      if (!e.nativeEvent.isTrusted) {
         return;
       }
       const button = buttonOf(e.currentTarget);
