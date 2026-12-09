@@ -4,11 +4,9 @@
 //! - ブリッジは、自分のフォルダがそのフォルダと同じで、`%ProgramFiles%\serk` であることを確かめてから
 //!   サービスのパイプにつなぐ（[`check_bridge_dir`]）。ヘルパーは同じフォルダのものだけを起動する
 //!
-//! `%ProgramFiles%` は環境変数ではなく、管理者だけが書ける登録（`HKLM` の `ProgramFilesDir`）から読む
-//! （Windows の層）。ここでは、読んだパスどうしを比べる。
-
-/// `%ProgramFiles%` の下の、サービス・ブリッジ・ヘルパーを置くフォルダ。
-pub const INSTALL_DIR: &str = "serk";
+//! `%ProgramFiles%\serk`（[`crate::svcdata::INSTALL_DIR`]）の場所は、環境変数ではなく Windows が管理する
+//! フォルダ（`SHGetKnownFolderPath`）から得る（Windows の層。`service install` と同じ `svcdir::install_dir`）。
+//! ここでは、得たパスどうしを比べる。
 
 /// サービスの `ImagePath`（`"C:\Program Files\serk\serk-win-agent.exe" service run` など）から、
 /// 実行ファイルのフォルダ（`C:\Program Files\serk`）を取り出す。
@@ -82,12 +80,11 @@ pub fn same_windows_path(a: &str, b: &str) -> bool {
 }
 
 /// ブリッジのフォルダを確かめる：`own`（ブリッジ自身のフォルダ）が、`image`（サービスの `ImagePath` の
-/// フォルダ）とも、`program_files` の下の [`INSTALL_DIR`] とも同じであること。
+/// フォルダ）とも、`expected`（`%ProgramFiles%\serk`）とも同じであること。
 ///
 /// 3 つとも、リンクをたどった実際のパス（Windows の層で正規化したもの）を渡す。
-pub fn check_bridge_dir(own: &str, image: &str, program_files: &str) -> Result<(), String> {
-    let expected = format!("{}\\{INSTALL_DIR}", program_files.trim_end_matches('\\'));
-    if !same_windows_path(image, &expected) {
+pub fn check_bridge_dir(own: &str, image: &str, expected: &str) -> Result<(), String> {
+    if !same_windows_path(image, expected) {
         return Err(format!(
             "サービスの実行ファイルが、管理者の保護したフォルダ（{expected}）にありません（{image}）"
         ));
@@ -162,10 +159,10 @@ mod tests {
 
     #[test]
     fn bridge_dir_must_be_the_service_folder_under_program_files() {
-        let pf = r"C:\Program Files";
+        let pf = r"C:\Program Files\serk";
         let dir = r"C:\Program Files\serk";
         assert!(check_bridge_dir(dir, dir, pf).is_ok());
-        assert!(check_bridge_dir(r"c:\program files\SERK", dir, r"C:\Program Files\").is_ok());
+        assert!(check_bridge_dir(r"c:\program files\SERK", dir, r"C:\Program Files\serk\").is_ok());
         // ブリッジがほかのフォルダ（利用者が書ける %LOCALAPPDATA% など）にある
         let e = check_bridge_dir(r"C:\Users\u\AppData\Local\serk\bin", dir, pf).unwrap_err();
         assert!(e.contains("サービスのフォルダ"), "{e}");

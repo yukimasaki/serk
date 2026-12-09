@@ -1,22 +1,26 @@
 //! ブリッジが、サービスの登録と `%ProgramFiles%` を、管理者だけが書ける所から読む（ADR 0011 の 2）。
 //!
 //! - サービスの `ImagePath`：SCM（`QueryServiceConfigW`）
-//! - `%ProgramFiles%`：`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion` の `ProgramFilesDir`
-//!   （環境変数は同じユーザーのコードが変えられるので使わない）
+//! - `%ProgramFiles%\serk`：`service install` と同じ `svcdir::install_dir`（`SHGetKnownFolderPath`。
+//!   環境変数は同じユーザーのコードが変えられるので使わない）
 
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
-use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW,
     SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_QUERY_CONFIG,
 };
 use windows::core::{HSTRING, PCWSTR};
 
+use super::svcdir::{install_dir, verify_install};
 use super::sys::win_err;
+use crate::approver::APPROVER_EXE;
 use crate::pipe::SERVICE_NAME;
 use crate::svcpath::{check_bridge_dir, image_dir};
+
+/// ブリッジの実行ファイルの名前（`svcdata::INSTALL_FILES` の 1 つ）。
+const BRIDGE_EXE: &str = "serk-wsl-bridge.exe";
 
 struct ScHandle(SC_HANDLE);
 
@@ -63,42 +67,6 @@ pub fn service_image_path() -> Result<Option<String>, String> {
     }
 }
 
-/// `%ProgramFiles%`（`HKLM` の `ProgramFilesDir`）。
-pub fn program_files_dir() -> Result<String, String> {
-    let key = HSTRING::from(r"SOFTWARE\Microsoft\Windows\CurrentVersion");
-    let value = HSTRING::from("ProgramFilesDir");
-    let mut len = 0u32;
-    // SAFETY: 1 回目は大きさ（バイト）を得る。2 回目は得た大きさのバッファを渡す。RRF_RT_REG_SZ は
-    // 末尾の NUL を付けて返す
-    unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            &key,
-            &value,
-            RRF_RT_REG_SZ,
-            None,
-            None,
-            Some(&mut len),
-        )
-        .ok()
-        .map_err(|e| win_err("RegGetValueW(ProgramFilesDir)", &e))?;
-        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            &key,
-            &value,
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-            Some(&mut len),
-        )
-        .ok()
-        .map_err(|e| win_err("RegGetValueW(ProgramFilesDir)", &e))?;
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16(&buf[..end]).map_err(|_| "ProgramFilesDir を読めません".to_string())
-    }
-}
-
 /// リンクをたどった実際のパスを、`\\?\` を外した形で返す。
 fn real_path(p: &Path) -> Result<String, String> {
     let c = std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -111,11 +79,12 @@ fn real_path(p: &Path) -> Result<String, String> {
 /// サービスモードのブリッジが、自分の置き場所を確かめる（ADR 0011 の 2「ブリッジ自身の確かめ」）。
 ///
 /// サービスが登録されていて、このブリッジのフォルダが、サービスの `ImagePath` のフォルダとも
-/// `%ProgramFiles%\serk` とも同じであること。通れば、そのフォルダ（承認ヘルパーを起動する所）を返す。
+/// `%ProgramFiles%\serk`（`service install` と同じ [`install_dir`]）とも同じであること。そのフォルダと、
+/// ブリッジ・承認ヘルパーの実行ファイルが、`service install` と同じ規則（[`verify_install`]。管理者だけが
+/// 書ける）を満たすこと。通れば、そのフォルダ（承認ヘルパーを起動する所）を返す。
 pub fn verify_bridge_location() -> Result<PathBuf, String> {
     let image = service_image_path()?.ok_or("サービス（serk-agent）が登録されていません")?;
     let image_dir = image_dir(&image)?;
-    let pf = program_files_dir()?;
     let exe = std::env::current_exe().map_err(|e| format!("ブリッジのパスを得られません: {e}"))?;
     let own = exe
         .parent()
@@ -123,7 +92,17 @@ pub fn verify_bridge_location() -> Result<PathBuf, String> {
         .to_path_buf();
     let own_real = real_path(&own)?;
     let image_real = real_path(Path::new(&image_dir))?;
-    let pf_real = real_path(Path::new(&pf))?;
-    check_bridge_dir(&own_real, &image_real, &pf_real)?;
-    Ok(PathBuf::from(own_real))
+    let expected_real = real_path(&install_dir()?)?;
+    check_bridge_dir(&own_real, &image_real, &expected_real)?;
+    let dir = PathBuf::from(own_real);
+    // フォルダと、起動している・このあと起動する実行ファイルが、利用者に書き換えられないこと
+    if !verify_install(&dir, true)? {
+        return Err(format!("{} が見つかりません", dir.display()));
+    }
+    for name in [BRIDGE_EXE, APPROVER_EXE] {
+        if !verify_install(&dir.join(name), false)? {
+            return Err(format!("{name} が {} にありません", dir.display()));
+        }
+    }
+    Ok(dir)
 }
