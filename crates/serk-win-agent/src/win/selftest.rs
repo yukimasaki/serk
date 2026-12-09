@@ -196,13 +196,13 @@ fn status_only() -> Result<usize, String> {
     Ok(0)
 }
 
-/// 後片付け：`--self-check` の鍵を消す。承認の鍵（`serk-approval-v1`）は、サービスが登録されていない
-/// （`service uninstall` のあと）ときだけ消す。登録したままの鍵を消すと、次の解錠ができなくなり、
-/// 登録し直し（#44）も無いため。
+/// 後片付け：`--self-check` の鍵を消す。承認の鍵（`serk-approval-v1`）は、サービスが SCM に登録されていない
+/// （`service uninstall` のあと）ときだけ消す。登録したままの鍵を消すと、`enroll --recreate` で登録し直すまで
+/// 解錠できなくなるため。
 fn delete_keys() -> Result<usize, String> {
     use windows::Security::Credentials::KeyCredentialManager;
     let mut names = vec![SELF_CHECK_KEY_NAME];
-    if lookup_account_sid(SERVICE_ACCOUNT).is_ok() {
+    if super::svcctl::is_registered()? {
         println!(
             "サービスが登録されているので、承認の鍵 {APPROVAL_KEY_NAME} は消しません（先に service uninstall）"
         );

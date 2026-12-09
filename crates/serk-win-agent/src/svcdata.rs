@@ -78,6 +78,11 @@ pub fn install_dir_sddl() -> String {
     )
 }
 
+/// SYSTEM と Administrators だけが使えるフォルダの SDDL（`serk-setup.exe` が MSI を置く一時フォルダ）。
+pub fn admin_only_dir_sddl() -> String {
+    format!("D:P(A;OICI;FA;;;{SID_SYSTEM})(A;OICI;FA;;;{SID_ADMINISTRATORS})")
+}
+
 /// 実行ファイルを置くフォルダとその中のファイルとして使ってよいか。サービスにも書き込みを許さない
 /// （[`check_protected`] の規則から、サービスの SID を信頼する SID から外したもの）。
 pub fn check_install(p: &Protection) -> Result<(), String> {

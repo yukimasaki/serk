@@ -1,0 +1,200 @@
+name: Release
+
+# Windows 常駐エージェントの配布物（MSI と serk-setup.exe）と、WSL の CLI を作る（#44、#47）。
+#
+# - タグ v* の push：draft の Release を作り、配布物と SHA256SUMS を添付する
+# - workflow_dispatch：配布物を artifact にするだけ（版は 0.0.<run_number>。配らない）
+#
+# PR ごとには回さない（非公開のあいだは、Windows のランナーの分数が多く数えられるため）。
+# 署名は公開と最初のリリースのあと（#51）。それまでの配布物は無署名。
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  # WiX は v6 に固定する（v7 からは EULA の受け入れのフラグが要る。#44）
+  WIX_VERSION: 6.0.2
+  WIN_TARGET: x86_64-pc-windows-gnu
+
+jobs:
+  version:
+    name: 版を決める
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          # workflow_dispatch でタグを選んだときも、タグの版は使わない（配らない実行と区別する）
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+          # 配るときは、タグとワークスペースの版を一致させる（serk --version と ping の agent_version は
+          # ワークスペースの版を返すので、食い違うと、利用者が動いている版を確かめられない）
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+            if [ "$workspace" != "$version" ]; then
+              echo "タグの版（$version）と Cargo.toml の workspace.package.version（$workspace）が違います" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows-exe:
+    name: Windows の実行ファイル（MinGW-w64 でクロスビルド）
+    runs-on: ubuntu-latest
+    needs: [version]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: MinGW-w64 を入れる
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+      - name: cargo build --release（serk-win-agent）
+        # 実行ファイルの版（VERSIONINFO）を MSI の版にそろえる。版の無いファイルは、更新日時しだいで
+        # MSI が上書きしないことがあるため
+        env:
+          SERK_FILE_VERSION: ${{ needs.version.outputs.version }}
+        run: cargo build --release --locked -p serk-win-agent --target "$WIN_TARGET"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: |
+            target/x86_64-pc-windows-gnu/release/serk-win-agent.exe
+            target/x86_64-pc-windows-gnu/release/serk-wsl-bridge.exe
+            target/x86_64-pc-windows-gnu/release/serk-approver.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  msi:
+    name: MSI（WiX v6）
+    runs-on: windows-latest
+    needs: [version, windows-exe]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-exe
+          path: bin
+      - name: WiX を入れる
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          wix extension add --global "WixToolset.Util.wixext/$env:WIX_VERSION"
+      - name: wix build
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.version }}"
+          wix build -arch x64 -ext WixToolset.Util.wixext `
+            -d "Version=$version" -d "BinDir=$PWD\bin" `
+            installer\wix\serk.wxs -o "serk-$version-x64.msi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msi
+          path: serk-*-x64.msi
+          if-no-files-found: error
+          retention-days: 7
+
+  setup:
+    name: serk-setup.exe（MSI を埋め込む）
+    runs-on: ubuntu-latest
+    needs: [version, msi]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: MinGW-w64 を入れる
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+      - uses: actions/download-artifact@v4
+        with:
+          name: msi
+          path: dist
+      - name: cargo build --release（serk-win-setup）
+        run: |
+          version="${{ needs.version.outputs.version }}"
+          SERK_SETUP_MSI="$PWD/dist/serk-$version-x64.msi" SERK_SETUP_VERSION="$version" SERK_FILE_VERSION="$version" \
+            cargo build --release --locked -p serk-win-setup --target "$WIN_TARGET"
+          cp target/x86_64-pc-windows-gnu/release/serk-setup.exe "dist/serk-setup-$version.exe"
+      - name: import が KnownDLLs と API セットだけか
+        run: scripts/check-win-imports.sh dist/serk-setup-*.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup
+          path: dist/serk-setup-*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-cli:
+    name: WSL の CLI（serk と、user モードのブリッジ）
+    runs-on: ubuntu-latest
+    needs: [version, windows-exe]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-exe
+          path: bin
+      - name: cargo build --release（serk-cli）
+        run: cargo build --release --locked -p serk-cli
+      - name: tar.gz にまとめる
+        run: |
+          version="${{ needs.version.outputs.version }}"
+          name="serk-$version-x86_64-linux"
+          mkdir -p "dist/$name"
+          cp target/release/serk "dist/$name/"
+          cp bin/serk-wsl-bridge.exe "dist/$name/"
+          cp LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-cli
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Release（タグのときだけ、draft）
+    runs-on: ubuntu-latest
+    needs: [version, msi, setup, linux-cli]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum serk-*.msi serk-setup-*.exe serk-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sha256sums
+          path: dist/SHA256SUMS
+          retention-days: 7
+      - name: draft の Release を作る
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
+            --title "$GITHUB_REF_NAME" --notes "無署名の配布物です（署名は #51）。SHA256SUMS で照らしてから使ってください。" \
+            dist/serk-*.msi dist/serk-setup-*.exe dist/serk-*.tar.gz dist/SHA256SUMS
