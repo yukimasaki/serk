@@ -117,6 +117,8 @@ export class FakeAgent {
   wrongKey: Uint8Array | null = null;
   /** つながらない（ホストが登録されていない）。 */
   unavailable = false;
+  /** つながるが状態を送らない（ホストの起動が遅い）。 */
+  silent = false;
   private listeners: { message: ((m: unknown) => void)[]; disconnect: (() => void)[] } | null = null;
 
   constructor(state: FakeAgentState, keys: Record<string, Uint8Array>) {
@@ -145,7 +147,7 @@ export class FakeAgent {
         this.drop();
         return;
       }
-      this.emitStatus();
+      if (!this.silent) this.emitStatus();
     });
     return port;
   };
@@ -195,6 +197,11 @@ export class FakeAgent {
       return;
     }
     const u = m as unknown as UnlockMessage;
+    // 本物と同じく、拡張に出さない Vault を含む要求は全体を断る
+    if (u.vaults.some((v) => !this.state.extensionVaults.includes(v.vault_id))) {
+      reply({ ok: false, error: { code: "denied", message: "", reason: null } });
+      return;
+    }
     const recipient = new Uint8Array(Buffer.from(u.recipient, "base64"));
     let agentUnlocked = false;
     if (this.state.locked) {
@@ -203,11 +210,10 @@ export class FakeAgent {
     }
     const vaults = u.vaults.map((v) => {
       const key = this.wrongKey ?? this.keys.get(v.vault_id)?.get(v.key_epoch);
-      const allowed = this.state.extensionVaults.includes(v.vault_id);
       return {
         ...v,
         wrapped:
-          key && allowed
+          key
             ? wrapForRecipient(recipient, key, { vaultId: v.vault_id, generation: v.generation, keyEpoch: v.key_epoch, requestNonce: u.request_nonce })
             : null,
       };

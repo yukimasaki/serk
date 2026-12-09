@@ -112,6 +112,7 @@ export const AGENT_POLICY_CHANGED = "常駐エージェントのポリシーで�
 export const AGENT_UNAVAILABLE = "常駐エージェントにつながりません。Windows の serk のサービスが動いているかを確かめてください。";
 export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault があります。WSL で serk unlock を流して、鍵を預け直してください。";
 export const AGENT_HELLO_ONLY = "常駐エージェントにつないでいるので、Windows Hello でロックを解除してください。";
+export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
 
 type Selecting = {
@@ -423,7 +424,7 @@ export class Controller {
     if (status.lockEpoch !== s.lockEpoch || status.unlockGeneration !== s.unlockGeneration) {
       await this.lock(LOCKED_AGENT);
     } else if (status.policyVersion !== s.policyVersion) {
-      await this.lock(sameIds(status.extensionVaults, this.account.vaultIds) ? LOCKED_AGENT : AGENT_POLICY_CHANGED);
+      await this.lock(sameIds(status.extensionVaults, agentScopeOf(this.account)) ? LOCKED_AGENT : AGENT_POLICY_CHANGED);
     }
   }
 
@@ -438,7 +439,11 @@ export class Controller {
     if (!link) return null;
     const status = await link.open();
     if (status && status.extensionVaults.length > 0) return status;
-    // 常駐エージェントが無いか、拡張に出す Vault を決めていない：拡張だけで解錠する形にする
+    // ホストはあるが応答が遅い：黙って拡張だけの形に落とさず、やり直してもらう
+    if (!status && link.timedOut) throw new UserError(AGENT_SLOW);
+    // 常駐エージェントが無いか、拡張に出す Vault を決めていない：拡張だけで解錠する形にする。
+    // つなぐ形の鍵を持っていたら、ロックの知らせが届かなくなる前にロックする
+    if (this.account?.agent && this.keyring) await this.lock(AGENT_DISCONNECTED);
     link.close();
     return null;
   }
@@ -472,6 +477,7 @@ export class Controller {
       sessionId: issued.session_id,
       vaultIds: ids,
       agent: true,
+      agentScope: [...status.extensionVaults],
     };
     const known = await this.knownOf(account);
     this.epoch += 1;
@@ -498,11 +504,13 @@ export class Controller {
     const api = this.api;
     if (!account || !api || account.refreshToken === null) throw new UserError("ログインし直してください。");
     if (!account.agent) throw new UserError("常駐エージェントにつないでいません。");
+    // つなぐのを待つあいだのロックも見落とさない
+    const epoch = this.epoch;
     const link = this.agentLink();
     const status = link ? await link.open() : null;
     if (!link || !status) throw new UserError(AGENT_UNAVAILABLE);
-    const epoch = this.epoch;
-    if (!sameIds(status.extensionVaults, account.vaultIds)) {
+    this.check(epoch);
+    if (!sameIds(status.extensionVaults, agentScopeOf(account))) {
       // 範囲が変わった：拡張用のセッションを発行し直す（マスターパスワードと Secret Key でのログインが要る）
       await this.expireForRelogin(AGENT_POLICY_CHANGED);
       throw new UserError(AGENT_POLICY_CHANGED);
@@ -1282,6 +1290,8 @@ export class Controller {
   private async persistKeys(epoch: number): Promise<void> {
     const keyring = this.keyring;
     if (!keyring || epoch !== this.epoch) return;
+    // つなぐ形では、受け取った鍵を保存場所に置かない（同期で鍵の世代が替わったときも。ADR 0014 の 5）
+    if (this.account?.agent) return;
     const record: StoredUnlock = { mode: "standalone", vaultKeys: {} };
     for (const [id, keyEpoch] of this.keyEpochs) {
       const key = keyring.export_vault_key(id);
@@ -1532,6 +1542,11 @@ function noticesFor(states: Map<string, VaultView["state"]>): string[] {
   if (values.includes("rollback")) out.push(ROLLBACK);
   if (values.includes("needsUnlock")) out.push("開けない Vault があります。");
   return out;
+}
+
+/** ログインのときにポリシーが拡張に出すとしていた Vault（前の版のアカウントは範囲そのもの）。 */
+function agentScopeOf(account: StoredAccount): string[] {
+  return account.agentScope ?? account.vaultIds;
 }
 
 function sameIds(a: string[], b: string[]): boolean {

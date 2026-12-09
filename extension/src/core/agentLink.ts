@@ -119,6 +119,8 @@ export class AgentLink {
   private nextId = 0;
   /** 最後に届いた状態。つながっていなければ `null`。 */
   status: AgentStatus | null = null;
+  /** 最後の `open` が、切れたのではなく時間切れで終わった（ホストはあるが応答が遅い）。 */
+  timedOut = false;
 
   constructor(connect: () => NativePort, handlers: AgentLinkHandlers) {
     this.connect = connect;
@@ -140,9 +142,19 @@ export class AgentLink {
       return Promise.resolve(null);
     }
     this.port = port;
+    this.timedOut = false;
     this.opening = new Promise<AgentStatus | null>((resolve) => {
       const timer = setTimeout(() => {
-        if (this.port === port && !this.status) this.drop(port);
+        if (this.port === port && !this.status) {
+          this.timedOut = true;
+          this.drop(port);
+          // 遅れて起きたホストを残さない（開いた Port は service worker を止めさせない）
+          try {
+            port.disconnect();
+          } catch {
+            // 既に切れている
+          }
+        }
         resolve(this.status);
       }, timeoutMs);
       port.onMessage((m) => {

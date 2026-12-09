@@ -239,6 +239,14 @@ fn handle(
     let Some(challenge) = challenge_in_reply(&reply) else {
         return Ok(Some(Handled::Reply(to_extension(id, &reply))));
     };
+    // 承認ヘルパーを待っているあいだに別の承認が返ったら（要求の種類によらず）断る。待っている解錠を上書きしない
+    if busy {
+        return Ok(Some(Handled::Reply(error_message(
+            id,
+            "busy",
+            "ほかの解錠の承認を待っています",
+        ))));
+    }
     // サービスが承認を求めた：承認ヘルパーの署名を付けて送り直す（ブリッジと CLI の役目をまとめて持つ）
     let dir = dir.to_path_buf();
     let for_thread = challenge.clone();

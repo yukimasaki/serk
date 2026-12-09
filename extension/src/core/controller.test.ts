@@ -8,6 +8,7 @@ import {
   AGENT_DISCONNECTED,
   AGENT_HELLO_ONLY,
   AGENT_KEY_STALE,
+  AGENT_SLOW,
   AGENT_POLICY_CHANGED,
   Controller,
   LOCKED_AGENT,
@@ -934,6 +935,38 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(res.ok).toBe(false);
     expect(res.view.status).toBe("locked");
     expect(agent.received.filter((m) => m.type === "unlock")).toEqual([]);
+  });
+
+  it("同期で鍵の世代が替わっても、受け取った鍵を保存場所に置かない", async () => {
+    agentFor([loginVault().id, secretVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+    await seeded.other.rotate(loginVault().id);
+    const res = await call(c, { type: "sync" });
+    expect(res.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
+    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+  });
+
+  it("ポリシーにこのアカウントに無い Vault があっても、ログインし直しを繰り返させない", async () => {
+    agentFor([loginVault().id, "other-account-vault"]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    expect(stored().account.vaultIds).toEqual([loginVault().id]);
+    const res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(true);
+    expect(res.view.status).toBe("unlocked");
+  });
+
+  it("ホストの応答が遅ければ、拡張だけの形に落とさずにやり直してもらう", async () => {
+    const agent = agentFor([loginVault().id]);
+    agent.silent = true;
+    const c = new Controller(platform);
+    const res = await call(c, loginRequest());
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toBe(AGENT_SLOW);
+    expect(res.view.status).toBe("signedOut");
   });
 
   it("利用者のロックと端末のロックは、常駐エージェントにも送る", async () => {
