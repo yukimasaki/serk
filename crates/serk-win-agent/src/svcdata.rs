@@ -56,6 +56,33 @@ pub const WRITE_LIKE: u32 = 0x0000_0002
     | 0x1000_0000
     | 0x4000_0000;
 
+/// 実行ファイルを置くフォルダ（`%ProgramFiles%\serk\`）。
+pub const INSTALL_DIR: &str = "serk";
+/// サービスとして登録する実行ファイル。
+pub const AGENT_EXE: &str = "serk-win-agent.exe";
+/// `service install` が `%ProgramFiles%\serk\` に写す実行ファイル（承認ヘルパーは #41）。
+pub const INSTALL_FILES: &[&str] = &[AGENT_EXE, "serk-wsl-bridge.exe", "serk-approver.exe"];
+
+/// 実行ファイルを置くフォルダの SDDL（ADR 0011 の 2）。SYSTEM・Administrators・TrustedInstaller だけが
+/// 書け、利用者（Authenticated Users）とサービス（`SU`）は読み取りと実行だけ。利用者が書き換えられる
+/// 場所のブリッジを起動すると、差し替えたブリッジに正規の CLI が鍵を渡してしまうため。
+pub fn install_dir_sddl() -> String {
+    format!(
+        "D:P(A;OICI;FA;;;{SID_SYSTEM})(A;OICI;FA;;;{SID_ADMINISTRATORS})(A;OICI;FA;;;{SID_TRUSTED_INSTALLER})(A;OICI;0x1200a9;;;S-1-5-11)(A;OICI;0x1200a9;;;S-1-5-6)"
+    )
+}
+
+/// 実行ファイルを置くフォルダとその中のファイルとして使ってよいか。サービスにも書き込みを許さない
+/// （[`check_protected`] の規則から、サービスの SID を信頼する SID から外したもの）。
+pub fn check_install(p: &Protection) -> Result<(), String> {
+    check_with(p, SID_SYSTEM, WRITE_LIKE)
+}
+
+/// `service install` が登録する `ImagePath`。
+pub fn service_image_path(install_dir: &str) -> String {
+    format!("\"{install_dir}\\{AGENT_EXE}\" service run")
+}
+
 /// 中身を読むことに当たる権利（`FILE_READ_DATA`・`GENERIC_ALL`・`GENERIC_READ`）。秘密のファイル
 /// （[`is_secret_file`]）では、これも信頼する SID 以外に許さない。
 pub const READ_LIKE: u32 = 0x0000_0001 | 0x1000_0000 | 0x8000_0000;
@@ -271,6 +298,46 @@ mod tests {
             reparse_point: false,
             directory: true,
         }
+    }
+
+    #[test]
+    fn install_folder_is_writable_only_by_admins() {
+        let sddl = install_dir_sddl();
+        assert!(sddl.starts_with("D:P"));
+        assert!(sddl.contains("(A;OICI;0x1200a9;;;S-1-5-11)"));
+        // 利用者とサービスの SID に書き込みは無い
+        let p = Protection {
+            owner: SID_ADMINISTRATORS.into(),
+            dacl: Some(vec![
+                ace(AceKind::Allowed, 0x001f_01ff, SID_SYSTEM),
+                ace(AceKind::Allowed, 0x001f_01ff, SID_ADMINISTRATORS),
+                ace(AceKind::Allowed, 0x001f_01ff, SID_TRUSTED_INSTALLER),
+                ace(AceKind::Allowed, 0x0012_00a9, "S-1-5-11"),
+            ]),
+            reparse_point: false,
+            directory: true,
+        };
+        assert_eq!(check_install(&p), Ok(()));
+        // データのフォルダと違い、サービスの SID の書き込みも断る
+        let mut with_service = p.clone();
+        with_service
+            .dacl
+            .as_mut()
+            .unwrap()
+            .push(ace(AceKind::Allowed, 0x2, SVC));
+        assert!(check_install(&with_service).is_err());
+        assert_eq!(check_protected(&with_service, SVC), Ok(()));
+        let mut users = p.clone();
+        users
+            .dacl
+            .as_mut()
+            .unwrap()
+            .push(ace(AceKind::Allowed, 0x0013_01bf, "S-1-5-32-545"));
+        assert!(check_install(&users).is_err());
+        assert_eq!(
+            service_image_path(r"C:\Program Files\serk"),
+            r#""C:\Program Files\serk\serk-win-agent.exe" service run"#
+        );
     }
 
     #[test]
