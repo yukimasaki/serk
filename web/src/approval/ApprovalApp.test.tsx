@@ -27,9 +27,12 @@ const SHOW = {
   timed: "15 分間承認",
 };
 
+/** `event.key` から物理キー（`event.code`）。 */
+const codeOf = (key: string) => (key === " " ? "Space" : key);
+
 function press(key: string) {
-  fireEvent.keyDown(window, { key });
-  fireEvent.keyUp(window, { key });
+  fireEvent.keyDown(window, { key, code: codeOf(key) });
+  fireEvent.keyUp(window, { key, code: codeOf(key) });
 }
 
 const chosen = (sent: Outgoing[]) => sent.filter((m) => m.type === "choose");
@@ -99,8 +102,8 @@ describe("ApprovalApp", () => {
     render(<ApprovalApp bridge={bridge} />);
     send(SHOW);
     send({ type: "armed", gen: 1 });
-    fireEvent.keyDown(window, { key: "Enter", repeat: true });
-    fireEvent.keyUp(window, { key: "Enter" });
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", repeat: true });
+    fireEvent.keyUp(window, { key: "Enter", code: "Enter" });
     expect(chosen(sent)).toEqual([]);
   });
 
@@ -123,9 +126,23 @@ describe("ApprovalApp", () => {
     render(<ApprovalApp bridge={bridge} />);
     send(SHOW);
     send({ type: "armed", gen: 1 });
-    fireEvent.keyDown(window, { key: " " });
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
     screen.getByRole("button", { name: "15 分間承認" }).focus();
-    fireEvent.keyUp(window, { key: " " });
+    fireEvent.keyUp(window, { key: " ", code: "Space" });
+    expect(chosen(sent)).toEqual([]);
+  });
+
+  it("押しているあいだにフォーカスを外して元のボタンに戻しても送らない", () => {
+    const { bridge, sent, send } = fakeBridge();
+    render(<ApprovalApp bridge={bridge} />);
+    send(SHOW);
+    send({ type: "armed", gen: 1 });
+    const deny = screen.getByRole("button", { name: "拒否" });
+    deny.focus();
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    screen.getByRole("button", { name: "15 分間承認" }).focus();
+    deny.focus();
+    fireEvent.keyUp(window, { key: " ", code: "Space" });
     expect(chosen(sent)).toEqual([]);
   });
 

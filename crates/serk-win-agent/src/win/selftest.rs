@@ -489,6 +489,13 @@ fn webview_preview(ui: super::webview::PreviewUi) -> Result<usize, String> {
             failed += 1;
             println!("[NG] 承認の画面から ready が届きませんでした");
         }
+        PreviewUi::Approval if r.sample_failures > 0 => {
+            failed += 1;
+            println!(
+                "[NG] 見本の文面・ガード・タイマー・フォーカスのどれかに失敗しました（{} 回）",
+                r.sample_failures
+            );
+        }
         PreviewUi::Approval => println!(
             "[OK] 承認の画面から {} 件のメッセージを受け取った",
             r.messages

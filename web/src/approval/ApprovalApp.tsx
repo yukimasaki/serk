@@ -78,13 +78,13 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (gate.current.keydown(e.key, e.repeat, buttonOf(document.activeElement))) {
+      if (gate.current.keydown(e.key, e.code, e.repeat, buttonOf(document.activeElement))) {
         e.preventDefault();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       const focused = buttonOf(document.activeElement);
-      const action = gate.current.keyup(e.key, focused);
+      const action = gate.current.keyup(e.key, e.code, focused);
       if (action === null) {
         // 扱うキーは、離したときの既定の動き（スペースでのボタンの click）も止める
         if (e.key === "Enter" || e.key === " " || e.key === "Escape") {
@@ -102,13 +102,22 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       }
     };
     const onBlur = () => gate.current.blur();
+    // 押し始めたボタンからフォーカスが外れたら、そのボタンの押下の記録を消す
+    const onFocusOut = (e: FocusEvent) => {
+      const left = e.target instanceof Element ? buttonOf(e.target) : null;
+      if (left !== null) {
+        gate.current.leave(left);
+      }
+    };
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("focusout", onFocusOut, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focusout", onFocusOut, true);
     };
   }, [choose]);
 

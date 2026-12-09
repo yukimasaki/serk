@@ -180,6 +180,8 @@ pub struct PreviewReport {
     pub entry_loaded: Option<bool>,
     /// 画面から受け取ったメッセージの数（承認の画面のとき）。
     pub messages: u32,
+    /// 見本のやりとり（文面・ガードの送信、タイマー、フォーカスの移動）の失敗の数（承認の画面のとき）。
+    pub sample_failures: u32,
     /// クラッシュダンプが書かれるフォルダ（`ICoreWebView2Environment11::FailureReportFolderPath`）。
     /// 実行環境が古くて取れなければ `None`。
     pub failure_report_folder: Option<String>,
@@ -227,6 +229,8 @@ thread_local! {
     /// 応答を設定できなかった要求の保留（完了させずに持ち、コントローラーを閉じるまで既定の取得に進ませない）。
     static DEFERRED: std::cell::RefCell<Vec<ICoreWebView2Deferral>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// 見本のやりとりの失敗の数（窓のスレッドだけが触る）。
+    static SAMPLE_FAILURES: Cell<u32> = const { Cell::new(0) };
     /// 見本の文面を送る WebView（タイマーから `armed` を送る。窓のスレッドだけが触る）。
     static WEBVIEW: std::cell::RefCell<Option<ICoreWebView2>> =
         const { std::cell::RefCell::new(None) };
@@ -242,9 +246,20 @@ const ARM_TIMER: usize = 1;
 const ARM_AFTER_MS: u32 = 700;
 
 /// WebView に JSON を送る。
+///
+/// 送れなかったら、見本のやりとりの失敗として数える（[`SAMPLE_FAILURES`]）。
 fn post_json(webview: &ICoreWebView2, value: &serde_json::Value) {
     // SAFETY: このスレッドで作った WebView。文字列は呼び出しのあいだ生きている
-    let _ = unsafe { webview.PostWebMessageAsJson(&WvHstring::from(value.to_string())) };
+    let r = unsafe { webview.PostWebMessageAsJson(&WvHstring::from(value.to_string())) };
+    if let Err(e) = r {
+        sample_failed(&wv_err("PostWebMessageAsJson", &e));
+    }
+}
+
+/// 見本のやりとり（文面・ガード・タイマー・フォーカス）の失敗を数え、出す。
+fn sample_failed(what: &str) {
+    SAMPLE_FAILURES.with(|c| c.set(c.get().saturating_add(1)));
+    println!("  見本のやりとりに失敗しました: {what}");
 }
 
 /// このスレッドの STA。落とすときに `CoUninitialize` を呼ぶ。
@@ -277,7 +292,9 @@ fn run_preview(runtime_version: String, ui: PreviewUi) -> Result<PreviewReport, 
     let r = match attach_webview(hwnd, runtime_version, ui) {
         Ok(counters) => {
             pump();
-            Ok(counters.report())
+            let mut report = counters.report();
+            report.sample_failures = SAMPLE_FAILURES.with(Cell::get);
+            Ok(report)
         }
         Err(e) => {
             // 途中で失敗しても、コントローラーを閉じてから窓を壊す
@@ -361,8 +378,11 @@ unsafe extern "system" fn window_proc(
             let controller = CONTROLLER.with(|c| c.borrow().clone());
             if let Some(controller) = controller {
                 // SAFETY: このスレッドで作ったコントローラー
-                let _ =
+                let r =
                     unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+                if let Err(e) = r {
+                    sample_failed(&wv_err("MoveFocus", &e));
+                }
             }
             LRESULT(0)
         }
@@ -462,6 +482,8 @@ impl Counters {
             response_failures: self.response_failures.get(),
             entry_loaded: self.entry_loaded.get(),
             messages: self.messages.get(),
+            // 見本のやりとりの失敗は、窓のスレッドの数（run_preview で入れる）
+            sample_failures: 0,
         }
     }
 }
@@ -749,7 +771,7 @@ fn add_sample_messages(
                     &serde_json::json!({"type": "guard", "gen": SAMPLE_GEN}),
                 );
                 // SAFETY: hwnd はこのスレッドの窓
-                unsafe {
+                let timer = unsafe {
                     SetTimer(
                         Some(HWND(raw as *mut c_void)),
                         ARM_TIMER,
@@ -757,9 +779,13 @@ fn add_sample_messages(
                         None,
                     )
                 };
+                // 0 なら、ガードを明けられない（画面を操作できない）
+                if timer == 0 {
+                    sample_failed("SetTimer（armed を送るタイマー）");
+                }
                 // フォーカスはコールバックの外（窓のメッセージ）で移す
                 // SAFETY: 窓が既に無ければ PostMessageW が失敗するだけ
-                let _ = unsafe {
+                let focus = unsafe {
                     PostMessageW(
                         Some(HWND(raw as *mut c_void)),
                         FOCUS_WEBVIEW,
@@ -767,6 +793,9 @@ fn add_sample_messages(
                         LPARAM(0),
                     )
                 };
+                if focus.is_err() {
+                    sample_failed("PostMessageW（フォーカスを移す知らせ）");
+                }
                 println!("  show と guard（世代 {SAMPLE_GEN}）を送りました");
             }
             Some("choose") => println!(

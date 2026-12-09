@@ -99,6 +99,10 @@ jobs:
       # 承認と解錠の画面（#67）。serk-win-agent の feature webview-ui が埋め込む
       - name: build:approval
         run: bun run build:approval
+      # 埋め込みが壊れていないか（build.rs が web/dist-approval/ を埋め込む。#67）
+      - name: cargo test（serk-win-agent、feature webview-ui）
+        working-directory: .
+        run: cargo test --locked -p serk-win-agent --lib --features webview-ui
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist

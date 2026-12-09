@@ -6,23 +6,34 @@
 //
 // - リピート（`event.repeat`）は捨てる
 // - `armed` を受けるまで（ガードのあいだ）に押し始めたキーは記録しない
-// - 記録したキーを同じ世代のまま離したときだけ押したことにする
-//   - Enter・スペース：フォーカスのあるボタンを押す
+// - 記録したキーを同じ世代のまま離したときだけ押したことにする。押下と離したときは、物理キー
+//   （`event.code`）で対応を取る（メインの Enter とテンキーの Enter を取り違えない）
+//   - Enter・スペース：押し始めたボタンにフォーカスがあるまま離したら、そのボタンを押す
 //   - Esc：フォーカスに関係なく拒否
-// - `guard`・`show`・窓の `blur` で、押した記録を消す
+// - `guard`・`show`・窓の `blur` で、押した記録を消す。押し始めたボタンからフォーカスが外れたら、
+//   そのボタンを対象にした記録を消す（戻してから離しても押したことにしない）
 
 /** 押したことにしたときの動き。`gen` は、押し始めたときの `armed` の世代。 */
 export type KeyAction = { kind: "press-focused"; gen: number } | { kind: "deny"; gen: number };
 
-/** 扱うキー。ほかのキーは見ない。 */
-const PRESS_KEYS = new Set(["Enter", " "]);
-const DENY_KEY = "Escape";
+/** 扱うキーの種類（`event.key` で決める）。ほかのキーは見ない。 */
+type Kind = "press" | "deny";
+
+function kindOf(key: string): Kind | null {
+  if (key === "Enter" || key === " ") {
+    return "press";
+  }
+  return key === "Escape" ? "deny" : null;
+}
+
+/** 押し始めたキーの記録。 */
+type Pressed = { kind: Kind; gen: number; target: string | null };
 
 export class KeyGate {
   /** ガードが明けている世代。ガードのあいだは `null`。最初の `show` はガードの中として扱う。 */
   private armedGen: number | null = null;
-  /** 押し始めたキーと、そのときの世代・フォーカスのあったボタン。 */
-  private readonly pressed = new Map<string, { gen: number; target: string | null }>();
+  /** 押し始めたキー（物理キー `event.code` ごと）。 */
+  private readonly pressed = new Map<string, Pressed>();
 
   /** Rust がガードを始めた。 */
   guard(): void {
@@ -47,24 +58,34 @@ export class KeyGate {
     this.pressed.clear();
   }
 
+  /** ボタン `target` からフォーカスが外れた。そのボタンを対象にした押下の記録を消す。 */
+  leave(target: string): void {
+    for (const [code, p] of this.pressed) {
+      if (p.kind === "press" && p.target === target) {
+        this.pressed.delete(code);
+      }
+    }
+  }
+
   /** 今の世代（ガードの外なら番号、ガードの中なら `null`）。マウスのクリックに付ける。 */
   currentGen(): number | null {
     return this.armedGen;
   }
 
   /**
-   * キーを押した。`target` は、そのときフォーカスのあるボタン（無ければ `null`）。
-   * 既定の動き（ボタンの `click` など）を止めるべきなら `true`（扱うキーは常に止める）。
+   * キーを押した。`key` は `event.key`、`code` は `event.code`（物理キー）、`target` はそのときフォーカスの
+   * あるボタン（無ければ `null`）。既定の動き（ボタンの `click` など）を止めるべきなら `true`（扱うキーは常に止める）。
    */
-  keydown(key: string, repeat: boolean, target: string | null = null): boolean {
-    if (!PRESS_KEYS.has(key) && key !== DENY_KEY) {
+  keydown(key: string, code: string, repeat: boolean, target: string | null = null): boolean {
+    const kind = kindOf(key);
+    if (kind === null) {
       return false;
     }
     if (repeat || this.armedGen === null) {
       return true;
     }
-    if (!this.pressed.has(key)) {
-      this.pressed.set(key, { gen: this.armedGen, target });
+    if (!this.pressed.has(code)) {
+      this.pressed.set(code, { kind, gen: this.armedGen, target });
     }
     return true;
   }
@@ -72,19 +93,19 @@ export class KeyGate {
   /**
    * キーを離した。`target` は、そのときフォーカスのあるボタン。押したことにするなら、その動きを返す。
    */
-  keyup(key: string, target: string | null = null): KeyAction | null {
-    if (!PRESS_KEYS.has(key) && key !== DENY_KEY) {
+  keyup(key: string, code: string, target: string | null = null): KeyAction | null {
+    if (kindOf(key) === null) {
       return null;
     }
-    const pressed = this.pressed.get(key);
-    this.pressed.delete(key);
-    // 記録の無いキー（ガードのあいだ・ほかのアプリで押し始めたキー）は捨てる。
+    const pressed = this.pressed.get(code);
+    this.pressed.delete(code);
+    // 記録の無いキー（ガードのあいだ・ほかのアプリで押し始めたキー・別の物理キー）は捨てる。
     // 押し始めたあとにガードが入った（世代が変わった・閉じた）ときも捨てる
     if (pressed === undefined || pressed.gen !== this.armedGen) {
       return null;
     }
     const { gen } = pressed;
-    if (key === DENY_KEY) {
+    if (pressed.kind === "deny") {
       return { kind: "deny", gen };
     }
     // 押しているあいだにフォーカスが別のボタンへ移ったら、押し始めたボタンでも移った先でもなく、取り消す
