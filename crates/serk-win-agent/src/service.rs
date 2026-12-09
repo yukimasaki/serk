@@ -21,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 use serk_core::{Envelope, SymmetricKey};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, DEVICE_ITEM_VAULT_NAMES, DEVICE_SEALED_REVISION,
@@ -478,10 +478,12 @@ impl<P: Platform> Service<P> {
             if core.policy_trusted(now) == Some(true) {
                 return Response::ok(id, json!({"policy_trusted": true, "already": true}));
             }
-            let names = names
-                .map(|n| declared_vault_names(&mut core, now, g, &n))
-                .unwrap_or_default();
-            match core.policy_summary(&names) {
+            let names = DeclaredNames(
+                names
+                    .map(|n| declared_vault_names(&mut core, now, g, &n))
+                    .unwrap_or_default(),
+            );
+            match core.policy_summary(&names.0) {
                 Ok(summary) => (g, summary),
                 Err(m) => return Response::err(id, ErrorCode::BadRequest, m),
             }
@@ -912,6 +914,17 @@ impl<P: Platform> Service<P> {
                 "grant_expires_in_secs": grant,
             }),
         )
+    }
+}
+
+/// 復号した Vault の名前の一覧。破棄するときに名前をゼロ化する。
+struct DeclaredNames(BTreeMap<String, String>);
+
+impl Drop for DeclaredNames {
+    fn drop(&mut self) {
+        for name in self.0.values_mut() {
+            name.zeroize();
+        }
     }
 }
 
@@ -1990,7 +2003,13 @@ mod tests {
             "{m}"
         );
         assert!(m.contains("うち一覧に無い Vault: 1 件"), "{m}");
-        assert!(m.contains("端末鍵（Secret Key と Vault の名前の一覧の暗号化）: 解錠中は承認なし"));
+        assert!(
+            m.contains(
+                "端末鍵（Secret Key と Vault の名前の一覧の暗号化）: serk:acc は解錠中は承認なし"
+            ),
+            "{m}"
+        );
+        assert!(m.contains("一覧に無い端末鍵（あとから預ける端末鍵を含む）: 解錠中は承認なし"));
         assert!(m.contains("「申告」の名前は CLI が送った値で"), "{m}");
     }
 
