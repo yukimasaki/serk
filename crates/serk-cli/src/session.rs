@@ -1246,6 +1246,17 @@ fn agent_master(
         },
         None => read_secret_key(ctx)?,
     };
+    masters_from(ctx, account, cache, password, sk)
+}
+
+/// マスターパスワードと Secret Key から Master Key を作り、キャッシュの鍵で確かめる。
+fn masters_from(
+    ctx: &Ctx,
+    account: &Account,
+    cache: Cache,
+    password: Zeroizing<String>,
+    sk: SecretKey,
+) -> anyhow::Result<(FirstStage, Masters, SecretKey, Cache)> {
     let first = first_stage(&account.kdf_params()?, &password, &sk)?;
     drop(password);
     // 同期で取り込んだ世代を含める（ディスクを読み直す）。
@@ -1659,16 +1670,30 @@ fn purge_forget_hint(tag: &str) -> String {
     )
 }
 
-/// `serk agent forget <識別子>`：識別子で始まる鍵をエージェントに消させる。`purge` で消せなかった
-/// 鍵を、`account.json` を消したあとに消すのに使う。
-pub fn agent_forget(ctx: &Ctx, tag: &str) -> anyhow::Result<()> {
-    let tag = tag.trim_end_matches(':');
+/// `serk agent forget [<識別子>] [--user-mode]`：識別子で始まる鍵をエージェントに消させる。`purge` で
+/// 消せなかった鍵を、`account.json` を消したあとに消すのに使う。
+///
+/// `--user-mode` では、サービスが登録された端末でも、サービスモードに移る前の user モードの
+/// エージェントから消す（識別子を省くと、ログイン中のアカウント）。サービスモードで話していて、
+/// ログイン中のアカウントの鍵を消せたら、`account.json` の `agent.user_mode_keys` を `false` にする。
+pub fn agent_forget(ctx: &Ctx, tag: Option<&str>, user_mode: bool) -> anyhow::Result<()> {
+    let account = ctx.home.load_account().ok().flatten();
+    let tag = match (tag, &account) {
+        (Some(tag), _) => tag.trim_end_matches(':').to_owned(),
+        (None, Some(a)) if user_mode => a.tag.clone(),
+        (None, _) if user_mode => anyhow::bail!(
+            "ログインしていないので、識別子を指定してください（`serk purge` が表示した 16 進の文字列）"
+        ),
+        (None, _) => {
+            anyhow::bail!("識別子を指定してください（`serk purge` が表示した 16 進の文字列）")
+        }
+    };
     anyhow::ensure!(
-        is_tag(tag),
+        is_tag(&tag),
         "識別子の形が違います（`serk purge` が表示した 16 進の文字列を指定してください）"
     );
-    let mut link = match ctx.home.load_account().ok().flatten() {
-        Some(a) if a.mode == Mode::Agent => link_for(ctx, &a)?,
+    let link = match &account {
+        Some(a) if a.mode == Mode::Agent => link_for(ctx, a)?,
         _ => {
             let pipe = std::env::var("SERK_AGENT_PIPE")
                 .ok()
@@ -1678,8 +1703,258 @@ pub fn agent_forget(ctx: &Ctx, tag: &str) -> anyhow::Result<()> {
             })?
         }
     };
-    let f = forget_tag_keys(&mut link, tag).map_err(anyhow::Error::msg)?;
+    // サービスが登録されていなければ、つなぎ先はもともと user モードのエージェント
+    let from_service = user_mode && link.is_service();
+    let mut link = if from_service {
+        link.user_mode_twin()
+    } else {
+        link
+    };
+    let f = forget_tag_keys(&mut link, &tag).map_err(anyhow::Error::msg)?;
     println!("{}", forgotten_message(&f));
+    if from_service {
+        if let Some(mut a) = account.filter(|a| a.tag == tag) {
+            if let Some(cfg) = a.agent.as_mut().filter(|c| c.user_mode_keys) {
+                cfg.user_mode_keys = false;
+                ctx.home.save_account(&a)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `serk agent migrate` の、user モードのエージェントのポリシー（policy.json）の出どころ。
+pub(crate) enum PolicySource {
+    /// 移さない（`--no-policy`）。
+    None,
+    /// 指定したファイル（`--policy`）。サービスにポリシーがあっても送る。
+    Given(std::path::PathBuf),
+    /// user モードのエージェントのもの。無ければ移さない。サービスにまだポリシーが無いときだけ送る。
+    UserAgent(std::path::PathBuf),
+}
+
+/// `serk agent migrate [--policy <path> | --no-policy]`（ADR 0011 の 8 の 7）。
+pub fn agent_migrate(
+    ctx: &Ctx,
+    policy: Option<&std::path::Path>,
+    no_policy: bool,
+) -> anyhow::Result<()> {
+    let source = match (policy, no_policy) {
+        (_, true) => PolicySource::None,
+        (Some(p), false) => PolicySource::Given(p.to_path_buf()),
+        (None, false) => PolicySource::UserAgent(
+            agent::windows_local_appdata()?
+                .join("serk")
+                .join("agent")
+                .join("policy.json"),
+        ),
+    };
+    agent_migrate_from(ctx, source)
+}
+
+/// ポリシーのファイルを、上限を 1 バイト超えるところまで読む。`missing_ok` なら、無いときに `None`。
+fn read_policy_file(path: &std::path::Path, missing_ok: bool) -> anyhow::Result<Option<String>> {
+    use std::io::Read as _;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("{} を開けません", path.display())),
+    };
+    let mut bytes = Vec::new();
+    file.take(agent::MAX_POLICY_LEN as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("{} を読めません", path.display()))?;
+    let body = agent::check_policy_body(&bytes)
+        .with_context(|| format!("{} のポリシーを移せません", path.display()))?;
+    Ok(Some(body.to_owned()))
+}
+
+/// user モードのエージェントに預けた鍵とポリシーを、サービスへ移す。
+///
+/// | 順 | すること | ここで失敗したら |
+/// |---|---|---|
+/// | 1 | サービスの登録から接続を作り、`ping`（ブリッジがパイプの所有者を確かめる。登録されていなければ止める） | 何も送っていない |
+/// | 2 | ポリシーのファイルを読んで形を確かめ、マスターパスワードと Secret Key で鍵を作り直して確かめる（Secret Key は user モードのエージェントの端末鍵で戻し、戻せなければ聞く） | サービスには何も送っていない |
+/// | 3 | ポリシーをサービスに送る（承認） | サービスのポリシーは前のまま。user モードはそのまま |
+/// | 4 | サービスを解錠し、端末鍵と Vault Key を預け、Secret Key と名前の一覧を封印し直す | サービスに一部の鍵が残る。`account.json` と user モードはそのまま |
+/// | 5 | サービスで封印した Secret Key を戻して一致を確かめ、鍵の数を確かめる | 4 と同じ |
+/// | 6 | `account.json` に、サービスで封印した控えを書く | user モードはそのまま |
+/// | 7 | user モードのエージェントをロックし、このアカウントの鍵を消す | `user_mode_keys` は `true` のまま。`serk agent forget --user-mode` で消せる |
+/// | 8 | `user_mode_keys` を `false` にする | — |
+///
+/// サービスが途中で `not_enrolled` を返しても、user モードには切り替えない（[`Link::pin_service_mode`]）。
+pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Result<()> {
+    let account = ctx.home.account()?;
+    account.ensure_logged_in()?;
+    anyhow::ensure!(
+        account.mode == Mode::Agent,
+        "このアカウントはエージェントを使っていません（Linux の鍵束で解錠しています）"
+    );
+    let cfg = account.agent.clone().context(
+        "account.json にエージェントの設定がありません。`serk login` をやり直してください",
+    )?;
+    if !cfg.user_mode_keys {
+        println!("user モードのエージェントに預けた鍵はありません（移すものはありません）。");
+        return Ok(());
+    }
+    let pipe = std::env::var("SERK_AGENT_PIPE")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .or_else(|| cfg.pipe.clone());
+
+    // 1. サービスにつなぐ。登録されていなければ、ブリッジを用意せずに止める
+    let mut link = agent::open_link(ctx.caller.clone(), pipe, || {
+        anyhow::bail!(
+            "Windows のサービス（serk-agent）が登録されていないので、移せません。サービスを登録し、\
+             昇格したターミナルで承認の鍵を登録（enroll）してから実行してください"
+        )
+    })?
+    .pin_service_mode();
+    link.ping().map_err(|e| match e {
+        AgentError::NotEnrolled => anyhow::anyhow!(
+            "サービス（serk-agent）に、この Windows ユーザーの承認の鍵が登録されていないので、移せません。\
+             昇格したターミナルで承認の鍵を登録（enroll）してから実行してください"
+        ),
+        e => e.into(),
+    })?;
+    anyhow::ensure!(link.is_service(), "サービスにつながっていません");
+
+    // 2. 送るものを、サービスに何か送る前にすべてそろえる
+    let policy = match &source {
+        PolicySource::None => None,
+        PolicySource::Given(p) => read_policy_file(p, false)?,
+        PolicySource::UserAgent(p) => match read_policy_file(p, true)? {
+            None => {
+                println!(
+                    "user モードのエージェントのポリシー（policy.json）が無いので、ポリシーは移しません。"
+                );
+                None
+            }
+            Some(body) => {
+                let version = link.status()?.policy_version.unwrap_or(0);
+                if version > 0 {
+                    println!(
+                        "サービスには既にポリシーがある（版 {version}）ので、user モードのポリシーは移しません。\
+                         移すときは `--policy` でファイルを指定してください。"
+                    );
+                    None
+                } else {
+                    Some(body)
+                }
+            }
+        },
+    };
+    let (cache, _) = cache_for_unlock(ctx, &account)?;
+    let account = ctx.home.account()?;
+    let password = read_password(ctx, false)?;
+    let mut old = link.user_mode_twin();
+    let sk = match user_mode_secret_key(&mut old, &account) {
+        Ok(sk) => sk,
+        Err(e) => {
+            eprintln!(
+                "user モードのエージェントから Secret Key を戻せませんでした（{e:#}）。Secret Key を入力してください。"
+            );
+            read_secret_key(ctx)?
+        }
+    };
+    let (first, masters, sk, cache) = masters_from(ctx, &account, cache, password, sk)?;
+    drop(first);
+
+    // 3. ポリシー
+    if let Some(body) = &policy {
+        let applied = link.set_policy(body, None).context(
+            "ポリシーをサービスに移せませんでした。鍵は移していません（移さずに進めるときは --no-policy）",
+        )?;
+        println!("ポリシーをサービスに移しました（版 {applied}）。");
+    }
+
+    // 4. 鍵を預け直す
+    let un = link
+        .unlock()
+        .context("サービスを解錠できませんでした。鍵は移していません")?;
+    policy_notice(un.policy_trusted);
+    let mut account = ctx.home.account()?;
+    deposit_keys(
+        &ctx.home,
+        &mut link,
+        &mut account,
+        &masters,
+        Some(&sk),
+        &cache,
+    )
+    .context("サービスに鍵を預けられませんでした。user モードのエージェントの鍵は消していません")?;
+    drop(masters);
+
+    // 5. サービスが鍵を持っていることを確かめる
+    verify_migrated(&mut link, &account, &sk).context(
+        "サービスに預けた鍵を確かめられませんでした。user モードのエージェントの鍵は消していません",
+    )?;
+    drop(sk);
+
+    // 6. 控えを書く（user モードの鍵を消すまでは、user_mode_keys を true のままにする）
+    ctx.home.save_account(&account)?;
+    println!("サービスに Vault の鍵を預けました。");
+
+    // 7・8. user モードのエージェントの鍵を消す
+    match old.lock() {
+        Ok(()) | Err(AgentError::NotRunning) => {}
+        Err(e) => eprintln!("警告: user モードのエージェントをロックできませんでした（{e}）"),
+    }
+    match forget_tag_keys(&mut old, &account.tag) {
+        Ok(f) => {
+            println!("user モードのエージェントから、{}", forgotten_message(&f));
+            if let Some(cfg) = account.agent.as_mut() {
+                cfg.user_mode_keys = false;
+            }
+            ctx.home.save_account(&account)?;
+            println!("サービスモードへの移行が終わりました。");
+            Ok(())
+        }
+        Err(e) => anyhow::bail!(
+            "鍵はサービスに移しましたが、{e}。user モードのエージェントを起動してから、\
+             `serk agent forget --user-mode` を実行してください"
+        ),
+    }
+}
+
+/// user モードのエージェントの端末鍵で、`account.json` の Secret Key の控えを戻す（今までの `decrypt` を
+/// 使う。鍵を取り出す API は使わない）。ロック中なら解錠する。
+fn user_mode_secret_key(old: &mut Link, account: &Account) -> anyhow::Result<SecretKey> {
+    let sealed = account
+        .agent
+        .as_ref()
+        .and_then(|a| a.sealed_secret_key.clone())
+        .context("Secret Key の控えがありません")?;
+    old.unlock()?;
+    let pt = keys::unseal(old, &account.tag, keys::SEALED_SECRET_KEY, &sealed)?;
+    SecretKey::from_slice(pt.as_bytes())
+        .map_err(|_| anyhow::anyhow!("保存した Secret Key の形式が不正です"))
+}
+
+/// サービスに預けた鍵を確かめる：サービスで封印し直した Secret Key を、サービスで戻して一致を見る
+/// （端末鍵があること）。サービスの鍵の数が、端末鍵と預けた Vault の数より少なくないことを見る。
+fn verify_migrated(link: &mut Link, account: &Account, sk: &SecretKey) -> anyhow::Result<()> {
+    anyhow::ensure!(link.is_service(), "サービスにつながっていません");
+    let cfg = account
+        .agent
+        .as_ref()
+        .context("エージェントの設定がありません")?;
+    let sealed = cfg
+        .sealed_secret_key
+        .as_deref()
+        .context("Secret Key の控えがありません")?;
+    let pt = keys::unseal(link, &account.tag, keys::SEALED_SECRET_KEY, sealed)?;
+    anyhow::ensure!(
+        pt.as_bytes() == sk.as_bytes(),
+        "サービスで戻した Secret Key が一致しません"
+    );
+    let status = link.status()?;
+    let want = cfg.stored.len() as u64 + 1;
+    anyhow::ensure!(
+        !status.locked && status.key_count >= want,
+        "サービスの鍵が足りません（{} 個。{want} 個以上のはず）",
+        status.key_count
+    );
     Ok(())
 }
 

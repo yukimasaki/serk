@@ -425,7 +425,11 @@ fn rand_hex() -> String {
 /// - `forget_keys`：`key_prefix` をログに書き、その時点の `account.json` を `account-at-forget.json` に写し、
 ///   2 件消したと返す。`old` のファイルがあれば、
 ///   古いエージェントと同じく `unknown command` で断る
-/// - `down` のファイルがあれば、何も読まずに終了コード 3（エージェントが動いていない）で終わる
+/// - `down` のファイルがあれば、何も読まずに終了コード 3（エージェントが動いていない）で終わる。
+///   `down-svc`・`down-user` は、`--service` で起動されたとき・されなかったときだけ
+/// - `err-<svc|user>-<cmd>` のファイルがあれば、その中身をエラーのコードにして断る（[`FakeAgent::fail`]）
+/// - `ping`：`--service` で起動され、`not-enrolled` のファイルがあれば `enrolled: false`
+/// - `status`：`key_count` に、同じモードで受けた `store_key` の数、`policy_version` に `policy-version` の中身（無ければ 0）
 /// - そのほか：`{"locked":false}`
 pub struct FakeAgent {
     pub dir: PathBuf,
@@ -443,7 +447,9 @@ impl FakeAgent {
             &script,
             format!(
                 r#"#!/bin/sh
-[ -f '{d}/down' ] && exit 3
+# --service で起動されたらサービス（svc）、そうでなければ user モード（user）として振る舞う
+mode=user; [ "$1" = --service ] && mode=svc
+{{ [ -f '{d}/down' ] || [ -f "{d}/down-$mode" ]; }} && exit 3
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"v":[12],"id":\([0-9]*\).*/\1/p')
   cmd=$(printf '%s' "$line" | sed -n 's/^{{"v":[12],"id":[0-9]*,"cmd":"\([a-z_]*\)".*/\1/p')
@@ -452,11 +458,26 @@ while IFS= read -r line; do
   echo "$cmd $item$prefix" >> '{d}/log'
   key=$(printf '%s' "$line" | sed -n 's/.*"key_id":"\([^"]*\)".*/\1/p')
   [ -n "$key" ] && echo "$cmd $key" >> '{d}/keylog'
+  echo "$mode $cmd $key" >> '{d}/modelog'
+  if [ -f "{d}/err-$mode-$cmd" ]; then
+    printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"%s","message":"x"}}}}\n' "$id" "$(cat "{d}/err-$mode-$cmd")"
+    continue
+  fi
   # ポリシーが未承認なら、鍵の保存と封印のたびに Windows Hello の承認が出る（エージェントの安全側の動き）。
   if [ -f '{d}/untrusted' ]; then
     case "$cmd" in store_key|encrypt) echo "$cmd $key" >> '{d}/hello' ;; esac
   fi
   case "$cmd" in
+    ping)
+      if [ "$mode" = svc ] && [ -f '{d}/not-enrolled' ]; then
+        printf '{{"v":2,"id":%s,"ok":true,"result":{{"enrolled":false}}}}\n' "$id"
+      else
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id"
+      fi ;;
+    status)
+      n=$(grep -c "^$mode store_key " '{d}/modelog')
+      pv=0; [ -f '{d}/policy-version' ] && pv=$(cat '{d}/policy-version')
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"key_count":%s,"policy_version":%s}}}}\n' "$id" "$n" "$pv" ;;
     unlock)
       if [ -f '{d}/untrusted' ]; then
         upcoming=true; [ -f '{d}/old-policy' ] && upcoming=false
@@ -497,6 +518,7 @@ while IFS= read -r line; do
     encrypt)
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"envelope":"sealed"}}}}\n' "$id" ;;
     set_policy)
+      printf '%s\n' "$line" > '{d}/set-policy-req'
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"policy_version":2}}}}\n' "$id" ;;
     *)
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id" ;;
@@ -561,6 +583,26 @@ done
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// 受けた要求（`<svc|user> <cmd> <key_id>`）。`svc` は `--service` で起動されたブリッジへの要求。
+    pub fn mode_log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("modelog"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim_end().to_owned())
+            .collect()
+    }
+
+    /// `mode`（`svc`・`user`）への `cmd` の要求に、`code` のエラーを返させる（`None` で戻す）。
+    pub fn fail(&self, mode: &str, cmd: &str, code: Option<&str>) {
+        let p = self.dir.join(format!("err-{mode}-{cmd}"));
+        match code {
+            Some(code) => std::fs::write(p, code).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 
     pub fn clear_log(&self) {
