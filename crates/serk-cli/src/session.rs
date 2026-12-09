@@ -605,7 +605,7 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_login(
+pub(crate) fn finish_login(
     ctx: &Ctx,
     client: &Client,
     server: String,
@@ -657,15 +657,27 @@ fn finish_login(
     let masters = Masters::derive(&first, &ctx.home.account()?)?;
     // 鍵を取り出して確かめた Vault の鍵の世代は、エージェントに預けるかどうかにかかわらず残す。
     verify_master(&ctx.home, &masters, &cache)?;
+    // 鍵導出のコストの切り替え（同期し直すことがある）を先に済ませ、承認の要約に出す Vault と、
+    // 実際に鍵を預ける Vault を、同じキャッシュから取る。
+    let (masters, cache) = upgrade_after_password(ctx, &first, state, cache, masters);
     let link = match agent {
         Some((_, mut link)) => {
             let un = link.unlock()?;
-            policy_notice(un.policy_trusted);
+            // 鍵を預ける前に、ポリシーの承認を求める（#64）。承認されれば、このあとの端末鍵の保存・
+            // 封印・Vault ごとの鍵の保存は、ポリシーどおり（高機密の Vault だけ承認）に進む。
+            // 要約にこのあと預ける Vault を出せないエージェント（古い版）では求めず、今までどおり
+            // 鍵の操作ごとに承認する（一覧の無い画面で承認させないため）。
+            let trusted = match un.policy_trusted {
+                Some(false) if un.policy_summary_upcoming => {
+                    approve_policy_first(&mut link, &upcoming_vaults(&ctx.home, &masters, &cache)?)?
+                }
+                other => other,
+            };
+            policy_notice(trusted);
             Some(link)
         }
         None => None,
     };
-    let (masters, cache) = upgrade_after_password(ctx, &first, state, cache, masters);
     drop(first);
     let mut account = ctx.home.account()?;
     match link {
@@ -1051,6 +1063,73 @@ pub(crate) fn keyring_unlock(
         Some(timeout),
     )?;
     Ok(())
+}
+
+/// 初めてのログインで、ポリシーの承認を求める（`serk agent approve-policy` と同じ要求。#64）。
+///
+/// 承認されなければ、ログインは続け、今までどおり鍵の操作ごとに承認する（守る範囲は変えない）。
+/// 承認の結果のポリシーの状態を返す。
+fn approve_policy_first(
+    link: &mut Link,
+    upcoming: &[agent::UpcomingVault],
+) -> anyhow::Result<Option<bool>> {
+    eprintln!(
+        "エージェントのポリシーがまだ承認されていません。ポリシーの内容を確かめて承認すると、\
+         このあとの鍵の保存は、ポリシーどおり（高機密の Vault だけ承認）に進みます。"
+    );
+    // 端末鍵はまだ無いので、封印した名前の一覧は添えない。代わりに、このあと預ける Vault の ID と
+    // 名前を添え、承認の要約に（申告として）全件を出させる。
+    match link.approve_policy(None, upcoming) {
+        Ok(()) => {
+            println!("ポリシーを承認しました。");
+            Ok(Some(true))
+        }
+        // 承認を待つあいだにエージェントの解錠が切れた。このまま進んでも鍵の保存がロックで断られる
+        // ので、鍵を預けずに止め、解錠し直すよう案内する。
+        Err(AgentError::Locked) => Err(anyhow::anyhow!(
+            "ポリシーの承認を待つあいだに、エージェントの解錠が切れました。ログインは済んでいます。\
+             `serk unlock` で解錠し直すと、鍵を預けます"
+        )),
+        Err(AgentError::Denied { .. }) => {
+            eprintln!("ポリシーが承認されなかったので、鍵の操作ごとに承認を求めます。");
+            Ok(Some(false))
+        }
+        Err(e) => {
+            eprintln!(
+                "ポリシーの承認を求められませんでした（{e}）。鍵の操作ごとに承認を求めます。"
+            );
+            Ok(Some(false))
+        }
+    }
+}
+
+/// このあと預ける Vault の ID と名前（[`approve_policy_first`] に添える）。鍵を取り出せない Vault は
+/// [`deposit_keys`] でも預けられないので、ここで止める。
+fn upcoming_vaults(
+    home: &Home,
+    masters: &Masters,
+    cache: &Cache,
+) -> anyhow::Result<Vec<agent::UpcomingVault>> {
+    cache
+        .vaults
+        .values()
+        .map(|v| {
+            let vk = keys::open_vault_key_any(Some(home), masters, v)?;
+            let name = Zeroizing::new(keys::decrypt_vault_name(&vk, v)?);
+            Ok(agent::UpcomingVault {
+                id: v.id.clone(),
+                name: Some(truncate_name(&name)),
+            })
+        })
+        .collect()
+}
+
+/// 承認の要求に添える名前の長さの上限（文字数）。エージェントは名前を 1024 バイトまで受け付け、要約には
+/// さらに切り詰めて出す。長い名前 1 つで要求ごと断られないよう、送る前に文字の境で切る。
+const UPCOMING_NAME_CHARS: usize = 64;
+
+pub(crate) fn truncate_name(name: &str) -> Zeroizing<String> {
+    Zeroizing::new(name.chars().take(UPCOMING_NAME_CHARS).collect())
 }
 
 fn policy_notice(trusted: Option<bool>) {
@@ -1745,7 +1824,7 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
                 .as_ref()
                 .and_then(|a| a.sealed_vault_names.as_deref())
                 .map(|sealed| (device.as_str(), sealed));
-            link.approve_policy(names)?;
+            link.approve_policy(names, &[])?;
             println!("ポリシーを承認しました。");
         }
         _ => anyhow::bail!("不明な操作です"),

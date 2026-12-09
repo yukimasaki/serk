@@ -191,6 +191,9 @@ pub struct Unlocked {
     pub policy_trusted: Option<bool>,
     #[serde(default)]
     pub restored_keys: u64,
+    /// `approve_policy` の要約に、このあと預ける Vault（`upcoming_vaults`）を出せるエージェントか（#64）。
+    #[serde(default)]
+    pub policy_summary_upcoming: bool,
     #[serde(default)]
     pub unrestored_keys: u64,
 }
@@ -258,6 +261,30 @@ struct Req<'a> {
     grant_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     approval: Option<ApprovalProof>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upcoming_vaults: Option<&'a [UpcomingVault]>,
+}
+
+/// `approve_policy` に添える、このあと預ける Vault（エージェントは申告として要約に出す。#64）。
+#[derive(Debug, Clone, Serialize)]
+pub struct UpcomingVault {
+    pub id: String,
+    /// 復号済みの名前なので、破棄するときにゼロ化する。
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_secret"
+    )]
+    pub name: Option<Zeroizing<String>>,
+}
+
+fn serialize_secret<S: serde::Serializer>(
+    v: &Option<Zeroizing<String>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(v) => s.serialize_some(v.as_str()),
+        None => s.serialize_none(),
+    }
 }
 
 impl<'a> Req<'a> {
@@ -281,6 +308,7 @@ impl<'a> Req<'a> {
             intent: None,
             grant_secs: None,
             approval: None,
+            upcoming_vaults: None,
         }
     }
 
@@ -541,11 +569,21 @@ impl Link {
     ///
     /// `names` は、端末鍵の `key_id` と、端末鍵で暗号化した Vault の名前の一覧。エージェントが
     /// 中で復号して、一覧に無い Vault の名前として要約に出す（申告として扱われる）。
-    pub fn approve_policy(&mut self, names: Option<(&str, &str)>) -> Result<(), AgentError> {
+    ///
+    /// `upcoming` は、このあと預ける Vault（初めてのログインで、鍵を預ける前に承認を求めるとき）。
+    /// 空なら送らない。
+    pub fn approve_policy(
+        &mut self,
+        names: Option<(&str, &str)>,
+        upcoming: &[UpcomingVault],
+    ) -> Result<(), AgentError> {
         let mut req = Req::new("approve_policy");
         if let Some((key_id, envelope)) = names {
             req.key_id = Some(key_id);
             req.envelope = Some(envelope);
+        }
+        if !upcoming.is_empty() {
+            req.upcoming_vaults = Some(upcoming);
         }
         self.roundtrip(req).map(drop)
     }

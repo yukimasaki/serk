@@ -1507,3 +1507,130 @@ fn committed_key_epoch_is_saved_even_while_another_sync_holds_the_lock() {
         2
     );
 }
+
+/// #64：初めてのログインで、ポリシーが未承認なら、鍵を預ける前にポリシーの承認を求める。
+/// 承認されれば、端末鍵の保存・封印・Vault ごとの鍵の保存で承認を求めない（Windows Hello は
+/// ポリシーの承認の 1 回）。承認されなければ、ログインは続け、今までどおり 1 つずつ承認する。
+/// ポリシーが承認済みなら、承認を求めない。
+#[test]
+fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
+    fn login_with(policy: &str) -> (Vec<String>, Vec<String>, Option<String>) {
+        let mut f = Fixture::new(Mode::Keyring);
+        f.create_vault("dev");
+        f.create_vault("prod");
+        let fake = f.use_fake_agent();
+        match policy {
+            "approve" => fake.flag("untrusted", true),
+            "deny" => {
+                fake.flag("untrusted", true);
+                fake.flag("deny-policy", true);
+            }
+            "locked" => {
+                fake.flag("untrusted", true);
+                fake.flag("lock-on-policy", true);
+            }
+            "old-agent" => {
+                fake.flag("untrusted", true);
+                fake.flag("old-policy", true);
+            }
+            _ => {}
+        }
+        fake.clear_log();
+        let first = serk_core::derive_first_stage(
+            PASSWORD.as_bytes(),
+            &f.sk,
+            &f.account.kdf_params().unwrap(),
+        )
+        .unwrap();
+        let cfg = crate::state::AgentConfig {
+            bridge: fake.script.clone(),
+            ..Default::default()
+        };
+        let link = crate::agent::Link::new(fake.script.clone(), None, Default::default());
+        let args = LoginArgs {
+            server: f.server.url.clone(),
+            email: Some(EMAIL.into()),
+            device_name: None,
+            no_agent: false,
+            timeout: 300,
+        };
+        let result = session::finish_login(
+            &f.ctx(Scripted::new(&[])),
+            &crate::api::Client::new(&f.server.url),
+            f.server.url.clone(),
+            EMAIL.into(),
+            f.account.kdf.clone(),
+            first,
+            f.sk.clone(),
+            Some((cfg, link)),
+            &args,
+        );
+        if let Err(e) = result {
+            return (fake.hello_log(), fake.log(), Some(format!("{e:#}")));
+        }
+        let stored = f.home.account().unwrap().agent.unwrap().stored;
+        assert_eq!(stored.len(), 2, "承認してもしなくても、鍵は預ける");
+        let req = std::fs::read_to_string(fake.dir.join("policy-req")).ok();
+        (fake.hello_log(), fake.log(), req)
+    }
+
+    // 承認する：Windows Hello はポリシーの承認の 1 回だけ。鍵を預ける前に求める。
+    let (hello, log, req) = login_with("approve");
+    assert_eq!(hello, ["approve_policy"], "{log:?}");
+    // 承認の要約に全件が出るよう、このあと預ける Vault の ID と名前を添える。
+    let req: serde_json::Value = serde_json::from_str(&req.unwrap()).unwrap();
+    let mut names: Vec<&str> = req["upcoming_vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["dev", "prod"], "{req}");
+    let approve = log
+        .iter()
+        .position(|l| l.starts_with("approve_policy"))
+        .unwrap();
+    let first_store = log.iter().position(|l| l.starts_with("store_key")).unwrap();
+    assert!(approve < first_store, "{log:?}");
+
+    // 承認しない：今までどおり、端末鍵の保存・Secret Key の封印・Vault ごとの鍵の保存・名前の一覧の
+    // 封印で 1 回ずつ（2 つの Vault で 5 回）。
+    let (hello, log, _) = login_with("deny");
+    assert_eq!(hello.len(), 1 + 5, "{hello:?} {log:?}");
+    assert_eq!(hello[0], "approve_policy");
+
+    // 承認済み：求めない。
+    let (hello, log, _) = login_with("trusted");
+    assert!(hello.is_empty(), "{hello:?}");
+    assert!(
+        !log.iter().any(|l| l.starts_with("approve_policy")),
+        "{log:?}"
+    );
+
+    // 要約にこのあと預ける Vault を出せない古いエージェント：一覧の無い画面で承認させず、今までどおり
+    // 1 つずつ承認する（Codex レビュー 2 回目 P1）。
+    let (hello, log, _) = login_with("old-agent");
+    assert_eq!(hello.len(), 5, "{hello:?}");
+    assert!(
+        !log.iter().any(|l| l.starts_with("approve_policy")),
+        "{log:?}"
+    );
+
+    // 承認を待つあいだにエージェントの解錠が切れた：鍵を預けずに止め、解錠し直すよう案内する。
+    let (_, log, err) = login_with("locked");
+    let err = err.expect("止める");
+    assert!(err.contains("serk unlock"), "{err}");
+    assert!(!log.iter().any(|l| l.starts_with("store_key")), "{log:?}");
+}
+
+/// #64（Codex レビュー 2 回目 P3）：承認の要求に添える Vault の名前は、文字の境で切り詰める
+/// （長い名前 1 つで、エージェントが要求ごと断らないように）。
+#[test]
+fn upcoming_vault_names_are_truncated_on_char_boundaries() {
+    let long = "本".repeat(500);
+    let t = session::truncate_name(&long);
+    assert_eq!(t.chars().count(), 64);
+    assert!(t.len() <= 1024);
+    assert_eq!(session::truncate_name("dev").as_str(), "dev");
+}
