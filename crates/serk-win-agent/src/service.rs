@@ -34,8 +34,8 @@ use serk_core::{Envelope, SymmetricKey};
 use zeroize::Zeroizing;
 
 use crate::approval::{
-    ApprovalError, ApprovalKey, ApprovalProof, Issue, PendingTable, Subject, choices_for,
-    new_instance_id, payload_digest,
+    ApprovalError, ApprovalKey, ApprovalKind, ApprovalProof, Issue, PendingTable, Subject,
+    choices_for, new_instance_id, payload_digest,
 };
 use crate::engine::{
     AccessRequest, AgentCore, Allowed, ConfirmText, Decision, EngineError, ForgetRequest,
@@ -648,7 +648,15 @@ impl<P: Platform> Service<P> {
             unrestored,
             policy_trusted,
         };
-        match self.core().unlock(self.now(), epoch, material) {
+        let unlocked = self.core().unlock(self.now(), epoch, material);
+        if unlocked.is_ok() {
+            if let Some(s) = self.signed() {
+                // 残りの解錠の要求を捨てる。期限でのロックはロックの世代番号を変えないので、
+                // 残すと、この解錠が期限で切れたあとに古い署名で解錠し直せてしまう
+                lock_ignoring_poison(&s.pending).discard_kind(ApprovalKind::Unlock);
+            }
+        }
+        match unlocked {
             Ok(expires_in) => Response::ok(
                 id,
                 json!({
@@ -760,6 +768,11 @@ impl<P: Platform> Service<P> {
         for _ in 0..2 {
             let plan = self.core().plan_forget(self.now(), &req);
             let outcome = match plan {
+                // 署名つきの送り直しは、承認の要求を作った解錠の中でしか実行しない。ロック中の削除に
+                // 回すと、前置きで指定したときに、承認画面に出していない鍵まで消してしまう
+                Err(EngineError::Locked) if proof.is_some() => {
+                    return engine_err(id, &EngineError::Locked);
+                }
                 Err(EngineError::Locked) => match self.forget_locked(id, &req.selector) {
                     Some(r) => r.map(|f| (f, true, "locked")),
                     None => continue,
@@ -808,6 +821,9 @@ impl<P: Platform> Service<P> {
         let replanned = self.core().plan_forget(self.now(), req);
         let pending = match replanned {
             Ok(p) => p,
+            Err(EngineError::Locked) if proof.is_some() => {
+                return Err(engine_err(id, &EngineError::Locked));
+            }
             Err(EngineError::Locked) => {
                 // ロックされたので、承認の要らないロック中の削除に回す
                 drop(_prompt);
@@ -821,7 +837,7 @@ impl<P: Platform> Service<P> {
         let generation = pending.generation;
         // 承認の対象に、承認画面に出した時点の対象の一覧を入れる（サービスモードで、送り直しまでの
         // あいだに対象が変わったら実行しない）
-        let subject = || Subject::forget(req, &pending.key_ids);
+        let subject = || Subject::forget(req, &pending.key_ids, &pending.key_vaults);
         let targets = pending.key_ids.clone();
         // 承認画面に出した時点の対象に固定する。承認のあいだに同じ前置きの鍵が足されても、
         // 画面の件数に入っていない鍵は消さない
@@ -2097,13 +2113,15 @@ mod tests {
             max_grant: Duration::from_secs(300),
             ..PolicyConfig::default()
         };
-        cfg.vaults.insert(
-            "prod".into(),
-            VaultPolicy {
-                require_prompt_every_time: true,
-                display_name: Some("本番".into()),
-            },
-        );
+        for (id, name) in [("prod", "本番"), ("prod2", "本番 2")] {
+            cfg.vaults.insert(
+                id.into(),
+                VaultPolicy {
+                    require_prompt_every_time: true,
+                    display_name: Some(name.into()),
+                },
+            );
+        }
         cfg
     }
 
@@ -2134,6 +2152,26 @@ mod tests {
             let mock = Mock::new();
             let now = Arc::new(Mutex::new(Instant::now()));
             let svc = signed_service(mock.clone(), now.clone(), key(), SID);
+            Self { svc, mock, now }
+        }
+
+        /// 解錠の有効時間を `secs` 秒にする。
+        fn with_unlock_timeout(secs: u64) -> Self {
+            let mock = Mock::new();
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let n = now.clone();
+            let cfg = PolicyConfig {
+                unlock_timeout: Duration::from_secs(secs),
+                ..policy()
+            };
+            let svc = Service::with_clock(
+                cfg,
+                None,
+                mock.clone(),
+                Box::new(move || *n.lock().unwrap()),
+            )
+            .into_signed(key().public(), SID.to_string())
+            .unwrap();
             Self { svc, mock, now }
         }
 
@@ -2607,5 +2645,73 @@ mod tests {
             code(&send_as(&t, SID, 1, r#"{"v":2,"cmd":"ping"}"#)),
             "internal"
         );
+    }
+
+    #[test]
+    fn signed_forget_is_not_replayed_as_a_locked_forget() {
+        let f = Signed::new();
+        f.unlock();
+        let store =
+            |id: &str| STORE_PROD.replace(r#""key_id":"p""#, &format!(r#""key_id":"{id}""#));
+        assert_eq!(f.approved(&store("p:1"), key(), CHOICE_ONCE)["ok"], true);
+        let forget = r#"{"v":2,"cmd":"forget_keys","key_prefix":"p:"}"#;
+        let c = f.challenge(forget);
+        assert_eq!(f.approved(&store("p:2"), key(), CHOICE_ONCE)["ok"], true);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        // 署名つきの送り直しは、ロック中の削除（前置きで p:2 まで消す）に回さない
+        let v = f.send(&with_proof(forget, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "locked", "{v}");
+        assert_eq!(f.mock.st().sealed.as_ref().unwrap().keys.len(), 2);
+        // 署名の無いロック中の削除は、今までどおり承認なしで消す
+        let v = f.send(forget);
+        assert_eq!(v["result"]["forgotten"], 2);
+    }
+
+    #[test]
+    fn forget_approval_is_bound_to_the_vault_of_each_target() {
+        let f = Signed::new();
+        f.unlock();
+        let store_in = |vault: &str| {
+            STORE_PROD.replace(r#""vault_id":"prod""#, &format!(r#""vault_id":"{vault}""#))
+        };
+        assert_eq!(
+            f.approved(&store_in("prod"), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let forget = r#"{"v":2,"cmd":"forget_keys","key_ids":["p"]}"#;
+        let c = f.challenge(forget);
+        // 承認のあとに、同じ key_id を別の高機密の Vault の鍵として預け直す
+        assert_eq!(
+            f.approved(forget, key(), CHOICE_ONCE)["result"]["forgotten"],
+            1
+        );
+        assert_eq!(
+            f.approved(&store_in("prod2"), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let v = f.send(&with_proof(forget, &c, key(), CHOICE_ONCE));
+        assert_ne!(v["ok"], true, "{v}");
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["key_count"],
+            1
+        );
+    }
+
+    #[test]
+    fn other_unlock_challenges_are_dropped_when_one_succeeds() {
+        let f = Signed::with_unlock_timeout(30);
+        let line = r#"{"v":2,"cmd":"unlock"}"#;
+        let first = f.challenge(line);
+        let second = f.challenge(line);
+        assert_eq!(
+            f.send(&with_proof(line, &first, key(), CHOICE_ONCE))["result"]["unlocked"],
+            true
+        );
+        // 期限でのロック（ロックの世代番号は変わらない）のあとに、残っていた要求の署名で解錠し直せない
+        f.advance(31);
+        assert!(f.svc.tick());
+        let v = f.send(&with_proof(line, &second, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "denied", "{v}");
+        assert_eq!(f.mock.st().unlock_calls, 1);
     }
 }

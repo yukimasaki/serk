@@ -306,6 +306,8 @@ pub struct ForgetPlan {
     /// 見積もった時点で対象だった鍵の ID（メモリの鍵と、復元できなかった封印の両方）。
     /// 承認したあとは、この一覧の鍵だけを消す（承認のあいだに足された鍵は消さない）。
     pub key_ids: Vec<String>,
+    /// `key_ids` と同じ順で、それぞれの鍵の Vault。
+    pub key_vaults: Vec<String>,
     /// 高機密 Vault の鍵を含むなら、承認ダイアログの中身。
     pub prompt: Option<PendingPrompt>,
 }
@@ -673,6 +675,7 @@ impl AgentCore {
             .collect();
         let matched = targets.len();
         let key_ids: Vec<String> = targets.iter().map(|(id, _)| (*id).clone()).collect();
+        let key_vaults: Vec<String> = targets.iter().map(|(_, v)| (*v).to_string()).collect();
         let mut vaults: Vec<&str> = targets.iter().map(|(_, v)| *v).collect();
         let policy = self.effective(trusted);
         vaults.sort_unstable();
@@ -694,6 +697,7 @@ impl AgentCore {
         Ok(ForgetPlan {
             generation,
             key_ids,
+            key_vaults,
             prompt,
         })
     }

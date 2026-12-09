@@ -176,8 +176,9 @@ impl Subject {
         }
     }
 
-    /// 鍵の削除。`targets` は、承認画面に出す時点で対象だった鍵の ID。
-    pub fn forget(req: &ForgetRequest, targets: &[String]) -> Self {
+    /// 鍵の削除。`targets` と `vaults` は、承認画面に出す時点で対象だった鍵の ID と、それぞれの Vault
+    /// （同じ ID の鍵を、承認のあとに別の Vault の鍵として預け直されても、前の承認で消させないため）。
+    pub fn forget(req: &ForgetRequest, targets: &[String], vaults: &[String]) -> Self {
         let key_selector = match &req.selector {
             KeySelector::Ids(ids) => SelectorSubject::KeyIds(list_digest("key_ids", ids)),
             KeySelector::Prefix(p) => SelectorSubject::KeyPrefix(p.clone()),
@@ -186,7 +187,14 @@ impl Subject {
             operation: Some(Operation::Write),
             key_selector: Some(key_selector),
             targets: Some(targets.len()),
-            targets_sha256: Some(list_digest("targets", targets)),
+            targets_sha256: Some(list_digest(
+                "targets",
+                &targets
+                    .iter()
+                    .zip(vaults)
+                    .map(|(k, v)| format!("{k}\0{v}"))
+                    .collect::<Vec<_>>(),
+            )),
             declared_caller: req.declared_caller.clone(),
             intent: req.intent.clone(),
             ..Self::empty(ApprovalKind::Forget)
@@ -404,6 +412,11 @@ impl PendingTable {
     /// すべて捨てる（ロックしたとき）。
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// `kind` の承認の要求を捨てる（解錠したときに、残りの解錠の要求を捨てる）。
+    pub fn discard_kind(&mut self, kind: ApprovalKind) {
+        self.entries.retain(|p| p.subject.kind != kind);
     }
 
     /// 期限を過ぎたものを捨てる。
