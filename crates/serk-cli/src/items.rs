@@ -212,6 +212,7 @@ fn set_field(payload: &mut ItemPayload, name: &str, value: &str, ty: Option<Fiel
         value: value.to_owned(),
         field_type: ty.unwrap_or(FieldType::Hidden),
         protected: false,
+        extra: Default::default(),
     };
     match payload.sections.iter_mut().find(|s| s.name.is_empty()) {
         Some(s) => s.fields.push(field),
@@ -220,6 +221,7 @@ fn set_field(payload: &mut ItemPayload, name: &str, value: &str, ty: Option<Fiel
             Section {
                 name: String::new(),
                 fields: vec![field],
+                extra: Default::default(),
             },
         ),
     }
@@ -407,6 +409,7 @@ pub fn vault_create(
             name: name.to_owned(),
             description: description.to_owned(),
             sensitive,
+            extra: Default::default(),
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1335,8 +1338,10 @@ mod tests {
                     value: (*v).into(),
                     field_type: t.clone(),
                     protected: false,
+                    extra: Default::default(),
                 })
                 .collect(),
+            extra: Default::default(),
         });
         p
     }

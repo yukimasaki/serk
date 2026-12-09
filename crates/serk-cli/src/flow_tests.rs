@@ -1441,6 +1441,7 @@ fn unlock_syncs_even_with_a_fresh_cache_and_deposits_new_vaults() {
             name: "prod".into(),
             description: String::new(),
             sensitive: false,
+            extra: Default::default(),
         },
     )
     .unwrap();
@@ -2147,6 +2148,7 @@ fn item_get_otp_prints_only_the_current_code() {
         value: value.into(),
         field_type: serk_core::FieldType::Totp,
         protected: false,
+        extra: Default::default(),
     };
     let (iid, _) = f.create_item_with_fields(&vid, "site", vec![field("otp", seed)]);
     let (two, _) =

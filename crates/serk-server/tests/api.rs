@@ -179,6 +179,7 @@ async fn create_vault(app: &TestApp, c: &Client, token: &str, vault_id: &str) ->
             name: format!("{vault_id} name"),
             description: String::new(),
             sensitive: false,
+            extra: Default::default(),
         },
     )
     .unwrap();
@@ -242,7 +243,9 @@ fn payload(title: &str, secret: &str) -> ItemPayload {
             value: secret.into(),
             field_type: serk_core::FieldType::Hidden,
             protected: false,
+            extra: Default::default(),
         }],
+        extra: Default::default(),
     });
     item
 }
@@ -2863,6 +2866,7 @@ async fn begin_rotation(
             name: format!("{vault_id} name"),
             description: String::new(),
             sensitive: false,
+            extra: Default::default(),
         },
     )
     .unwrap();

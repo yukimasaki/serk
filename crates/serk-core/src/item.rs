@@ -15,13 +15,14 @@
 use core::fmt;
 
 use serde::de::Error as _;
+use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::envelope::{Aad, Envelope, decrypt, encrypt};
 use crate::error::{Error, Result};
-use crate::json::unescape;
+use crate::json::{RawObject, UnknownFields, unescape};
 use crate::keys::SymmetricKey;
 
 /// 現在のペイロードのスキーマバージョン。
@@ -110,15 +111,27 @@ impl<'de> Deserialize<'de> for FieldType {
 }
 
 /// 1 つのフィールド。`value` が秘密の値。
-#[derive(Clone, PartialEq, Eq, Serialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Field {
     pub name: String,
     pub value: String,
-    #[serde(rename = "type", default)]
     pub field_type: FieldType,
     /// 上書き禁止のフラグ（テンプレート展開などで値を書き換えない）。
-    #[serde(default)]
     pub protected: bool,
+    /// このクライアントが知らない欄（#143）。読んだまま控え、暗号化し直すときに書き戻す。
+    pub extra: UnknownFields,
+}
+
+impl Serialize for Field {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry("value", &self.value)?;
+        map.serialize_entry("type", &self.field_type)?;
+        map.serialize_entry("protected", &self.protected)?;
+        self.extra.serialize_into(&mut map)?;
+        map.end()
+    }
 }
 
 impl fmt::Debug for Field {
@@ -132,10 +145,22 @@ impl fmt::Debug for Field {
 }
 
 /// フィールドのまとまり。名前の無い既定のセクションは `name` を空にする。
-#[derive(Clone, PartialEq, Eq, Default, Serialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Default, Zeroize, ZeroizeOnDrop)]
 pub struct Section {
     pub name: String,
     pub fields: Vec<Field>,
+    /// このクライアントが知らない欄（#143）。
+    pub extra: UnknownFields,
+}
+
+impl Serialize for Section {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry("fields", &self.fields)?;
+        self.extra.serialize_into(&mut map)?;
+        map.end()
+    }
 }
 
 impl fmt::Debug for Section {
@@ -151,7 +176,7 @@ impl fmt::Debug for Section {
 ///
 /// JSON からは `serde_json::from_slice` / `from_str` で読む（文字列を入力から借用して展開する
 /// ため、`from_reader` や `from_value` では読めない）。読み方は [`crate::json`] を参照。
-#[derive(Clone, PartialEq, Eq, Serialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct ItemPayload {
     pub schema_version: u32,
     /// アイテム種別（`secret_bundle`、`api_credential`、`ssh_key`、`recovery` など）。
@@ -160,102 +185,122 @@ pub struct ItemPayload {
     pub tags: Vec<String>,
     pub notes: String,
     pub sections: Vec<Section>,
+    /// このクライアントが知らない欄（#143）。
+    pub extra: UnknownFields,
+}
+
+impl Serialize for ItemPayload {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("schema_version", &self.schema_version)?;
+        map.serialize_entry("kind", &self.kind)?;
+        map.serialize_entry("title", &self.title)?;
+        map.serialize_entry("tags", &self.tags)?;
+        map.serialize_entry("notes", &self.notes)?;
+        map.serialize_entry("sections", &self.sections)?;
+        self.extra.serialize_into(&mut map)?;
+        map.end()
+    }
 }
 
 // ---------------------------------------------------------------------------
 // JSON からの読み込み（ゼロ化できない一時コピーを作らない）
 // ---------------------------------------------------------------------------
 
-/// `Field` の JSON の形。文字列は展開せずに入力から借用する。
-#[derive(Deserialize)]
-struct RawField<'a> {
-    #[serde(borrow)]
-    name: &'a RawValue,
-    #[serde(borrow)]
-    value: &'a RawValue,
-    #[serde(rename = "type", borrow, default)]
-    field_type: Option<&'a RawValue>,
-    #[serde(default)]
-    protected: bool,
+/// JSON の値を型どおりに読む（入力から借用したまま。失敗は `None`）。
+fn parse<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
+    serde_json::from_str(raw.get()).ok()
 }
 
-#[derive(Deserialize)]
-struct RawSection<'a> {
-    #[serde(borrow, default)]
-    name: Option<&'a RawValue>,
-    #[serde(borrow, default)]
-    fields: Vec<RawField<'a>>,
-}
-
-#[derive(Deserialize)]
-struct RawItemPayload<'a> {
-    schema_version: u32,
-    #[serde(borrow)]
-    kind: &'a RawValue,
-    #[serde(borrow)]
-    title: &'a RawValue,
-    #[serde(borrow, default)]
-    tags: Vec<&'a RawValue>,
-    #[serde(borrow, default)]
-    notes: Option<&'a RawValue>,
-    #[serde(borrow, default)]
-    sections: Vec<RawSection<'a>>,
-}
-
+/// 省略できる文字列の欄（無い・`null` なら空）。
 fn unescape_opt(raw: Option<&RawValue>) -> Option<String> {
     raw.map_or_else(|| Some(String::new()), unescape)
 }
 
-impl RawItemPayload<'_> {
-    /// 形がそろった JSON を、ゼロ化される構造体へ 1 つずつ展開する。
-    ///
-    /// 展開した値はすぐに `ZeroizeOnDrop` の構造体のフィールドへ入れるので、途中で失敗しても
-    /// 構造体ごとゼロ化される。`Vec` は先に必要な数だけ確保し、確保し直さない。
-    fn into_payload(self) -> Option<ItemPayload> {
-        let mut out = ItemPayload {
-            schema_version: self.schema_version,
-            kind: String::new(),
-            title: String::new(),
-            tags: Vec::with_capacity(self.tags.len()),
-            notes: String::new(),
-            sections: Vec::with_capacity(self.sections.len()),
-        };
-        out.kind = unescape(self.kind)?;
-        out.title = unescape(self.title)?;
-        for tag in &self.tags {
-            out.tags.push(unescape(tag)?);
-        }
-        out.notes = unescape_opt(self.notes)?;
-        for raw_section in self.sections {
-            let mut section = Section {
-                name: String::new(),
-                fields: Vec::with_capacity(raw_section.fields.len()),
-            };
-            section.name = unescape_opt(raw_section.name)?;
-            for raw_field in raw_section.fields {
-                let mut field = Field {
-                    name: String::new(),
-                    value: String::new(),
-                    field_type: FieldType::Text,
-                    protected: raw_field.protected,
-                };
-                if let Some(raw_type) = raw_field.field_type {
-                    field.field_type = FieldType::parse(unescape(raw_type)?);
-                }
-                field.name = unescape(raw_field.name)?;
-                field.value = unescape(raw_field.value)?;
-                section.fields.push(field);
-            }
-            out.sections.push(section);
-        }
-        Some(out)
+/// JSON のオブジェクトを、ゼロ化される構造体へ 1 つずつ展開する。
+///
+/// 全体を入力から借用したまま読み、知っている欄を取り出して展開し、残りを知らない欄として控える
+/// （#143）。展開した値はすぐに `ZeroizeOnDrop` の構造体のフィールドへ入れるので、途中で失敗しても
+/// 構造体ごとゼロ化される。省略できる欄と `null` の扱いは、`derive(Deserialize)` の構造体だったころと
+/// 同じ（文字列の欄は `null` を省略とみなし、配列・真偽値の欄は `null` を受け付けない）。
+fn field_from(raw: &RawValue) -> Option<Field> {
+    let mut obj: RawObject<'_> = parse(raw)?;
+    let mut field = Field {
+        name: String::new(),
+        value: String::new(),
+        field_type: FieldType::Text,
+        protected: false,
+        extra: UnknownFields::default(),
+    };
+    field.name = unescape(obj.take("name")?)?;
+    field.value = unescape(obj.take("value")?)?;
+    if let Some(t) = obj.take_opt("type") {
+        field.field_type = FieldType::parse(unescape(t)?);
     }
+    if let Some(p) = obj.take("protected") {
+        field.protected = parse(p)?;
+    }
+    field.extra = obj.into_unknown();
+    Some(field)
+}
+
+fn section_from(raw: &RawValue) -> Option<Section> {
+    let mut obj: RawObject<'_> = parse(raw)?;
+    let fields: Vec<&RawValue> = match obj.take("fields") {
+        Some(f) => parse(f)?,
+        None => Vec::new(),
+    };
+    let mut section = Section {
+        name: String::new(),
+        fields: Vec::with_capacity(fields.len()),
+        extra: UnknownFields::default(),
+    };
+    section.name = unescape_opt(obj.take_opt("name"))?;
+    for f in fields {
+        section.fields.push(field_from(f)?);
+    }
+    section.extra = obj.into_unknown();
+    Some(section)
+}
+
+fn payload_from(mut obj: RawObject<'_>) -> Option<ItemPayload> {
+    let schema_version: u32 = parse(obj.take("schema_version")?)?;
+    let kind = obj.take("kind")?;
+    let title = obj.take("title")?;
+    let tags: Vec<&RawValue> = match obj.take("tags") {
+        Some(t) => parse(t)?,
+        None => Vec::new(),
+    };
+    let notes = obj.take_opt("notes");
+    let sections: Vec<&RawValue> = match obj.take("sections") {
+        Some(t) => parse(t)?,
+        None => Vec::new(),
+    };
+    let mut out = ItemPayload {
+        schema_version,
+        kind: String::new(),
+        title: String::new(),
+        tags: Vec::with_capacity(tags.len()),
+        notes: String::new(),
+        sections: Vec::with_capacity(sections.len()),
+        extra: UnknownFields::default(),
+    };
+    out.kind = unescape(kind)?;
+    out.title = unescape(title)?;
+    for tag in tags {
+        out.tags.push(unescape(tag)?);
+    }
+    out.notes = unescape_opt(notes)?;
+    for s in sections {
+        out.sections.push(section_from(s)?);
+    }
+    out.extra = obj.into_unknown();
+    Some(out)
 }
 
 impl<'de> Deserialize<'de> for ItemPayload {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-        RawItemPayload::deserialize(deserializer)?
-            .into_payload()
+        payload_from(RawObject::deserialize(deserializer)?)
             .ok_or_else(|| D::Error::custom("アイテムの文字列が不正です"))
     }
 }
@@ -270,6 +315,7 @@ impl ItemPayload {
             tags: Vec::new(),
             notes: String::new(),
             sections: Vec::new(),
+            extra: UnknownFields::default(),
         }
     }
 
@@ -399,7 +445,9 @@ mod tests {
                 value: "-----BEGIN-----\nabc\n-----END-----\n".into(),
                 field_type: FieldType::SshKey,
                 protected: true,
+                extra: Default::default(),
             }],
+            extra: Default::default(),
         });
         let json = crate::json::to_vec_zeroizing(&item).unwrap();
         let back: ItemPayload = serde_json::from_slice(&json).unwrap();
@@ -453,14 +501,17 @@ mod tests {
                     value: "hunter2".into(),
                     field_type: FieldType::Hidden,
                     protected: true,
+                    extra: Default::default(),
                 },
                 Field {
                     name: "endpoint".into(),
                     value: "https://api.example.com".into(),
                     field_type: FieldType::Other("custom_kind".into()),
                     protected: false,
+                    extra: Default::default(),
                 },
             ],
+            extra: Default::default(),
         }];
         item
     }

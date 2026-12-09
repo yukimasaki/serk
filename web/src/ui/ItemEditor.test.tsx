@@ -177,3 +177,30 @@ describe("ItemEditor の削除のあとのフォーカス", () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("セクション 1 の名前")));
   });
 });
+
+describe("ItemEditor の知らない欄（#143）", () => {
+  it("編集して保存しても、アイテム・セクション・フィールドの知らない欄を残す", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const initial = {
+      ...emptyPayload(),
+      title: "API",
+      favorite: true,
+      sections: [
+        {
+          name: "",
+          collapsed: true,
+          fields: [{ name: "token", value: "t", type: "hidden", protected: false, expires_at: "2027-01-01" }],
+        },
+      ],
+    } as unknown as ItemPayload;
+    renderEditor(onSave, "edit", initial);
+    fireEvent.change(screen.getByLabelText("タイトル"), { target: { value: "API 2" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const saved = onSave.mock.calls[0]![0] as unknown as Record<string, unknown> & ItemPayload;
+    expect(saved.title).toBe("API 2");
+    expect(saved.favorite).toBe(true);
+    expect(saved.sections[0]).toMatchObject({ collapsed: true });
+    expect(saved.sections[0]!.fields[0]).toMatchObject({ value: "t", expires_at: "2027-01-01" });
+  });
+});
