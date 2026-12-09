@@ -16,16 +16,21 @@
 import {
   ApiClient,
   ApiError,
+  type KdfCost,
   type KdfParams,
+  type MasterKdf,
   type RotationPiece,
   type ServerItem,
   type ServerVault,
   type SyncPage,
+  type VaultRewrap,
 } from "../api/client";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBase64Url, utf8 } from "../lib/encoding";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
-import { WasmLoadError, generate_secret_key, loadWasm } from "../wasm";
-import { keyringClient, type KeyringClient, type RemoteKeyring } from "../wasm/remoteKeyring";
+import { KdfUnavailableError, WasmLoadError, generate_master_kdf_salt, generate_secret_key, loadWasm } from "../wasm";
+import type { MasterKdfArgs } from "../wasm/keyringHost";
+import { keyringClient, type KeyringClient, type RemoteFirstStage, type RemoteKeyring } from "../wasm/remoteKeyring";
+import { atLeast, costChecks, sameCost } from "./kdfPolicy";
 import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
 import { RotationBatcher } from "./rotationBatch";
 import { searchableText } from "./search";
@@ -98,6 +103,12 @@ const COLLATOR = new Intl.Collator("ja");
 
 const CONFLICT_MESSAGE = "ほかの端末で変更されたため、最新の内容を読み込みました。";
 
+/** 第 2 段の切り替え（ADR 0012 の 4 節）を、断られてからやり直す回数の上限。 */
+const MASTER_KDF_ROUNDS = 4;
+
+/** Vault の作成が、ほかの端末の第 2 段の切り替えと重なって断られたとき、作り直す回数の上限。 */
+const CREATE_VAULT_ATTEMPTS = 2;
+
 /** 切り替えが「そろっていない」で断られたとき、送り直して切り替え直す回数の上限。 */
 const ROTATION_ROUNDS = 5;
 
@@ -131,12 +142,17 @@ function isRollback(known: Known | undefined, next: ServerItem): boolean {
 
 /** 認証まわりの API のエラーを、利用者に見せる文にする。 */
 export function describeAuthError(err: unknown): string {
-  if (err instanceof UserError || err instanceof WasmLoadError) return err.message;
+  if (err instanceof UserError || err instanceof WasmLoadError || err instanceof KdfUnavailableError) {
+    return err.message;
+  }
   if (err instanceof ApiError) {
     switch (err.status) {
       case 401:
         return "メールアドレス、マスターパスワード、Secret Key のいずれかが正しくありません。";
       case 409:
+        if (err.code === "kdf_target_changed") {
+          return "サーバの鍵導出の設定が変わりました。もう一度お試しください。";
+        }
         return "このメールアドレスは登録済みです。";
       case 429:
         return "ログインの試行回数が上限に達しました。しばらくしてからやり直してください。";
@@ -155,23 +171,31 @@ async function sha256(bytes: Uint8Array): Promise<string> {
   return toBase64Url(new Uint8Array(digest));
 }
 
+/** Master Key の世代と、その世代の第 2 段のパラメータ（`null` は v1）。 */
+export type MasterState = { generation: number; kdf: MasterKdf | null };
+
+const COST_OUT_OF_RANGE = "サーバが返した鍵導出のコストが、この WebUI が対応する範囲の外です。";
+
 /**
- * マスターパスワードと Secret Key から鍵束を作る（Worker で鍵を導出する）。
- * 入力のバイト列は Worker へ移し、Worker が使い終わったらゼロで埋める。
+ * マスターパスワードと Secret Key から、鍵導出の第 1 段を計算する（Worker で導出する。ADR 0012）。
+ *
+ * 第 1 段のコスト（`kdf-params` の応答）は、導出の前に `serk-core` の範囲で検査する。入力のバイト列は
+ * Worker へ移し、Worker が使い終わったらゼロで埋める。結果はパスワードを持たない。
  */
-async function deriveKeyring(
+async function deriveFirstStage(
   client: KeyringClient,
   password: string,
   secretKeyText: string,
   kdf: KdfParams,
-): Promise<RemoteKeyring> {
-  // Secret Key の解釈は serk-wasm（serk-core）が行う。読み込み済みならすぐ返る。
+): Promise<RemoteFirstStage> {
+  // Secret Key の解釈とコストの検査は serk-wasm（serk-core）が行う。読み込み済みならすぐ返る。
   await loadWasm();
+  if (!costChecks().base(kdf)) throw new UserError(COST_OUT_OF_RANGE);
   const secretKey = parseSecretKey(secretKeyText);
   if (!secretKey) throw new UserError("Secret Key の形式が正しくありません。");
   const passwordBytes = utf8(password);
   try {
-    return await client.derive(passwordBytes, secretKey, kdf, fromBase64Url(kdf.salt));
+    return await client.deriveFirstStage(passwordBytes, secretKey, kdf, fromBase64Url(kdf.salt));
   } finally {
     // Worker へ移したバッファは空（長さ 0）になっている。移せなかったとき（例外）のために埋めておく。
     if (passwordBytes.byteLength > 0) passwordBytes.fill(0);
@@ -179,14 +203,59 @@ async function deriveKeyring(
   }
 }
 
-/** 鍵束から Auth Key を取り出し、base64url と、ロック解除の照合に使う SHA-256 を返す。 */
-async function takeAuthKey(keyring: RemoteKeyring): Promise<{ encoded: string; digest: string }> {
-  const authKey = await keyring.takeAuthKey();
+/** 第 1 段から Auth Key を取り出し、base64url と、ロック解除の照合に使う SHA-256 を返す。 */
+async function takeAuthKey(stage: RemoteFirstStage): Promise<{ encoded: string; digest: string }> {
+  const authKey = await stage.takeAuthKey();
   try {
     return { encoded: toBase64Url(authKey), digest: await sha256(authKey) };
   } finally {
     authKey.fill(0);
   }
+}
+
+function isCost(value: unknown): value is KdfCost {
+  if (typeof value !== "object" || value === null) return false;
+  const c = value as Record<string, unknown>;
+  return [c.memory_kib, c.iterations, c.parallelism].every((v) => Number.isInteger(v));
+}
+
+/** 第 2 段のパラメータの形と範囲を確かめる（ソルトは 16 バイト）。 */
+function validMasterKdf(value: unknown): value is MasterKdf {
+  if (!isCost(value) || !costChecks().master(value)) return false;
+  const salt = (value as { salt?: unknown }).salt;
+  if (typeof salt !== "string") return false;
+  try {
+    return fromBase64Url(salt).byteLength === SALT_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `GET /account/master-kdf` を取り、第 2 段のパラメータを `serk-core` の範囲で検査する。範囲の外なら
+ * 導出しない。目標が範囲の外なら、目標が無いものとして扱う（切り替えずに今の値のまま使う）。
+ */
+async function readMasterState(api: ApiClient): Promise<MasterState & { target: KdfCost | null }> {
+  const res = await api.masterKdf();
+  const generation = res.master_key_generation;
+  if (!Number.isInteger(generation) || generation < 0) throw new UserError(COST_OUT_OF_RANGE);
+  // 世代 0 は v1（第 2 段なし）だけ、第 2 段を持つアカウントは世代 1 以上（ADR 0012 の 3 節）。
+  if (generation === 0 ? res.master_kdf !== null : !validMasterKdf(res.master_kdf)) {
+    throw new UserError(COST_OUT_OF_RANGE);
+  }
+  const target =
+    isCost(res.master_kdf_target) && costChecks().master(res.master_kdf_target) ? res.master_kdf_target : null;
+  return { generation, kdf: res.master_kdf, target };
+}
+
+function masterArgs(kdf: MasterKdf | null): MasterKdfArgs {
+  if (kdf === null) return null;
+  return {
+    memoryKib: kdf.memory_kib,
+    iterations: kdf.iterations,
+    parallelism: kdf.parallelism,
+    salt: fromBase64Url(kdf.salt),
+  };
 }
 
 /** 新しい Secret Key を作り、表記した文字列で返す（登録の前に利用者に保管してもらう）。 */
@@ -202,7 +271,12 @@ export function newSecretKey(): string {
 /**
  * 利用者が保管した Secret Key で、新しいアカウントを登録する。
  *
- * KDF のコストは、サーバが `kdf-params` で返す既定の値に合わせ、ソルトはここで新しく作る。
+ * 第 1 段の KDF のコストは、サーバが `kdf-params` で返す既定の値に合わせ、ソルトはここで新しく作る。
+ * サーバに第 2 段の目標（`registration-params`）があれば、最初から第 2 段を持つアカウントにする
+ * （ADR 0012 の 7 節）。その前に、この端末でそのコストの鍵を導出できることを確かめる（導出できない
+ * アカウントを作らない）。目標が登録のあいだに変わったら（409 `kdf_target_changed`）、1 回だけ
+ * 取り直してやり直す。
+ *
  * 応答が失われたときも、同じ Secret Key で呼び直せる（登録済みなら 409 になり、その Secret Key で
  * ログインできる）。
  */
@@ -213,14 +287,34 @@ export async function registerAccount(
   secretKey: string,
   client: KeyringClient = keyringClient(),
 ): Promise<void> {
-  const defaults = await api.kdfParams(email);
-  const kdf: KdfParams = { ...defaults, salt: toBase64Url(randomBytes(SALT_BYTES)) };
-  const keyring = await deriveKeyring(client, password, secretKey, kdf);
-  try {
-    const { encoded } = await takeAuthKey(keyring);
-    await api.register(email, kdf, encoded);
-  } finally {
-    keyring.free();
+  for (let attempt = 0; ; attempt++) {
+    const defaults = await api.kdfParams(email);
+    const target = await api.registrationParams();
+    await loadWasm();
+    let masterKdf: MasterKdf | null = null;
+    if (target !== null) {
+      if (!isCost(target) || !costChecks().master(target)) throw new UserError(COST_OUT_OF_RANGE);
+      masterKdf = {
+        memory_kib: target.memory_kib,
+        iterations: target.iterations,
+        parallelism: target.parallelism,
+        salt: toBase64Url(generate_master_kdf_salt()),
+      };
+    }
+    const kdf: KdfParams = { ...defaults, salt: toBase64Url(randomBytes(SALT_BYTES)) };
+    const stage = await deriveFirstStage(client, password, secretKey, kdf);
+    try {
+      const { encoded } = await takeAuthKey(stage);
+      // この端末で Master Key を導出できることを、登録の前に確かめる。
+      (await stage.keyring(masterArgs(masterKdf))).free();
+      await api.register(email, kdf, encoded, masterKdf);
+      return;
+    } catch (err) {
+      if (attempt === 0 && err instanceof ApiError && err.code === "kdf_target_changed") continue;
+      throw err;
+    } finally {
+      stage.free();
+    }
   }
 }
 
@@ -240,6 +334,14 @@ export class VaultSession {
   readonly api: ApiClient;
   readonly email: string;
   private keyring: RemoteKeyring | null;
+  /**
+   * 鍵導出の第 1 段の結果（Worker の中。パスワードは持たない）。ロックを解除しているあいだだけ持ち、
+   * ほかの端末が第 2 段を切り替えたときに、パスワードを聞かずに新しい世代の Master Key を導出する
+   * （ADR 0012 の 6-2）。ロックとログアウトでゼロ化して捨てる。
+   */
+  private stage: RemoteFirstStage | null;
+  /** 鍵束の Master Key の世代と、その第 2 段のパラメータ。 */
+  private master: MasterState;
   private readonly client: KeyringClient;
   private readonly kdf: KdfParams;
   private readonly authDigest: string;
@@ -281,22 +383,29 @@ export class VaultSession {
     email: string,
     kdf: KdfParams,
     client: KeyringClient,
+    stage: RemoteFirstStage,
     keyring: RemoteKeyring,
+    master: MasterState,
     authDigest: string,
   ) {
     this.api = api;
     this.email = email;
     this.kdf = kdf;
     this.client = client;
+    this.stage = stage;
     this.keyring = keyring;
+    this.master = master;
     this.authDigest = authDigest;
     // 初回の同期より前に、前回までに確認した版番号を読む。
     this.knownRevisions = new KnownRevisions(storageKey(email));
   }
 
   /**
-   * `kdf-params` → 鍵導出 → `login` → 初回の同期までを 1 つの処理として行う。
-   * 途中で失敗したら、発行されたセッションを失効させ、鍵束を捨てる。
+   * `kdf-params` → 第 1 段の導出 → `login` → 第 2 段のパラメータ → Master Key の導出 → 初回の同期
+   * までを 1 つの処理として行う。途中で失敗したら、発行されたセッションを失効させ、鍵を捨てる。
+   *
+   * そのあと、第 2 段のコストがサーバの目標より低ければ切り替える（ADR 0012 の 4 節）。切り替えられ
+   * なくても（この端末で目標のコストを導出できない、など）、今の値のままログインする。
    */
   static async login(
     api: ApiClient,
@@ -307,14 +416,23 @@ export class VaultSession {
     client: KeyringClient = keyringClient(),
   ): Promise<VaultSession> {
     const kdf = await api.kdfParams(email);
-    const keyring = await deriveKeyring(client, password, secretKey, kdf);
+    const stage = await deriveFirstStage(client, password, secretKey, kdf);
     let session: VaultSession;
+    let keyring = null as RemoteKeyring | null;
     try {
-      const { encoded, digest } = await takeAuthKey(keyring);
+      const { encoded, digest } = await takeAuthKey(stage);
       await api.login(email, encoded, deviceName);
-      session = new VaultSession(api, email, kdf, client, keyring, digest);
+      try {
+        const { generation, kdf: masterKdf } = await readMasterState(api);
+        keyring = await stage.keyring(masterArgs(masterKdf));
+        session = new VaultSession(api, email, kdf, client, stage, keyring, { generation, kdf: masterKdf }, digest);
+      } catch (err) {
+        await api.logout().catch(() => undefined);
+        throw err;
+      }
     } catch (err) {
-      keyring.free();
+      keyring?.free();
+      stage.free();
       throw err;
     }
     try {
@@ -323,6 +441,7 @@ export class VaultSession {
       await session.logout();
       throw err;
     }
+    await session.upgradeMasterKdf();
     return session;
   }
 
@@ -393,6 +512,10 @@ export class VaultSession {
       this.keyring.free();
       this.keyring = null;
     }
+    if (this.stage) {
+      this.stage.free();
+      this.stage = null;
+    }
     this.vaults.clear();
     this.items.clear();
     this.openVaults.clear();
@@ -404,30 +527,40 @@ export class VaultSession {
     this.emit();
   }
 
-  /** マスターパスワードと Secret Key で鍵を導出し直し、全件を同期し直す。 */
+  /**
+   * マスターパスワードと Secret Key で鍵を導出し直し、全件を同期し直す。第 2 段のパラメータは
+   * サーバから取り直す（ロックのあいだにほかの端末が切り替えていることがある）。そのあと、
+   * ログインと同じく、目標より低ければ切り替える。
+   */
   async unlock(password: string, secretKey: string): Promise<void> {
     if (this.loggedOut) throw new UserError("ログアウトしました。");
     const epoch = this.epoch;
-    const keyring = await deriveKeyring(this.client, password, secretKey, this.kdf);
-    let digest: string;
+    // 待っているあいだにログアウト・ロック・別のロック解除があったら、この結果は使わない。
+    const cancelled = () => epoch !== this.epoch || this.loggedOut || this.keyring !== null;
+    const stage = await deriveFirstStage(this.client, password, secretKey, this.kdf);
+    let keyring = null as RemoteKeyring | null;
+    let master: MasterState;
     try {
-      digest = (await takeAuthKey(keyring)).digest;
+      const digest = (await takeAuthKey(stage)).digest;
+      if (cancelled()) throw new UserError("ロック解除をキャンセルしました。");
+      if (digest !== this.authDigest) {
+        throw new UserError("マスターパスワードか Secret Key が正しくありません。");
+      }
+      const state = await readMasterState(this.api);
+      master = { generation: state.generation, kdf: state.kdf };
+      keyring = await stage.keyring(masterArgs(master.kdf));
+      if (cancelled()) throw new UserError("ロック解除をキャンセルしました。");
     } catch (err) {
-      keyring.free();
+      keyring?.free();
+      stage.free();
       throw err;
     }
-    // 待っているあいだにログアウト・ロック・別のロック解除があったら、この結果は使わない。
-    if (epoch !== this.epoch || this.loggedOut || this.keyring) {
-      keyring.free();
-      throw new UserError("ロック解除をキャンセルしました。");
-    }
-    if (digest !== this.authDigest) {
-      keyring.free();
-      throw new UserError("マスターパスワードか Secret Key が正しくありません。");
-    }
+    this.stage = stage;
     this.keyring = keyring;
+    this.master = master;
     this.emit();
     await this.sync();
+    await this.upgradeMasterKdf();
   }
 
   /** サーバのセッションを失効させ、鍵と内容を捨てる。進行中のロック解除は取り消す。 */
@@ -503,9 +636,49 @@ export class VaultSession {
         }
         throw err;
       }
+      // ほかの端末が第 2 段を切り替えた。このページの新しいラップを開く前に、新しい世代の
+      // Master Key に入れ替える（ADR 0012 の 6 節）。
+      if (page.master_key_generation !== undefined && page.master_key_generation !== this.master.generation) {
+        if (!(await this.followMasterKey(epoch))) return;
+      }
       // 取っているあいだにロックされた（ロック解除のあとでも、ロック前の応答は当てない）。
       const applied = await this.exclusive(epoch, (keyring) => this.preparePage(keyring, page));
       if (!applied || !page.has_more) return;
+    }
+  }
+
+  /**
+   * サーバの Master Key の世代に追従する（ほかの端末が第 2 段を切り替えた。ADR 0012 の 6 節）。
+   *
+   * `GET /account/master-kdf` で新しい世代のパラメータを取り、手元の第 1 段から Master Key を導出し、
+   * 鍵束の Master Key だけを入れ替える。Vault Key は変わらないので、開いてある鍵はそのまま使える。
+   * サーバの世代が手元より新しくなければ何もしない。ロックされたら `false`。
+   */
+  private async followMasterKey(epoch: number): Promise<boolean> {
+    const stage = this.stage;
+    if (epoch !== this.epoch || !stage) return false;
+    const state = await readMasterState(this.api);
+    if (epoch !== this.epoch) return false;
+    if (state.generation <= this.master.generation) return true;
+    // 同じセッションのあいだに、サーバが第 2 段のコストを下げることは無い（目標は上がるだけ）。
+    const current = this.master.kdf;
+    if (current !== null && state.kdf !== null && !atLeast(state.kdf, current)) {
+      throw new UserError("サーバが返した鍵導出のコストが、今の値より低くなっています。");
+    }
+    const candidate = await stage.keyring(masterArgs(state.kdf));
+    let adopted = false;
+    try {
+      return await this.exclusive(epoch, async (keyring) => {
+        // 待つあいだに、ほかの経路（切り替えの応答など）がもう追従していた。
+        if (state.generation <= this.master.generation) return () => undefined;
+        adopted = true;
+        await keyring.adoptMaster(candidate);
+        return () => {
+          this.master = { generation: state.generation, kdf: state.kdf };
+        };
+      });
+    } finally {
+      if (!adopted) candidate.free();
     }
   }
 
@@ -842,6 +1015,9 @@ export class VaultSession {
       if (err.code === "vault_key_changed") {
         throw new ConflictError("Vault の鍵がほかの端末でローテーションされたため、保存できませんでした。");
       }
+      if (err.code === "master_key_changed") {
+        throw new ConflictError("ほかの端末で鍵の設定が変わったため、保存できませんでした。もう一度お試しください。");
+      }
       throw new ConflictError(CONFLICT_MESSAGE);
     }
     if (err instanceof ApiError && err.status === 413) {
@@ -850,17 +1026,42 @@ export class VaultSession {
     throw err;
   }
 
+  /**
+   * Vault を作る。Vault Key は、鍵束の今の世代の Master Key でラップし、その世代をサーバに照らさせる
+   * （ADR 0012 の 5-1）。ほかの端末が第 2 段を切り替えていて断られたら（409 `master_key_changed`）、
+   * 同期で新しい世代に追従してから作り直す。
+   */
   async createVault(name: string): Promise<string> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.createVaultOnce(name);
+      } catch (err) {
+        if (!(err instanceof ApiError && err.code === "master_key_changed") || attempt >= CREATE_VAULT_ATTEMPTS) {
+          return this.conflict(err);
+        }
+        await this.syncAfterChange();
+      }
+    }
+  }
+
+  private async createVaultOnce(name: string): Promise<string> {
     const keyring = this.requireKeyring();
     const id = randomId();
     let vault: ServerVault;
     try {
+      // 世代はラップする前に読む（ラップのあいだに追従しても、古い世代を送って断られるだけ）。
+      const generation = this.master.generation;
       const wrapped = await keyring.createVaultKey(id);
       const encryptedMetadata = await keyring.encryptVaultMetadata(
         id,
         jsonBytes({ name, description: "" } satisfies VaultMetadata),
       );
-      vault = await this.api.createVault({ id, encrypted_metadata: encryptedMetadata, wrapped_key: wrapped });
+      vault = await this.api.createVault({
+        id,
+        encrypted_metadata: encryptedMetadata,
+        wrapped_key: wrapped,
+        master_key_generation: generation,
+      });
     } catch (err) {
       if (this.keyring === keyring) await keyring.forgetVault(id).catch(() => undefined);
       this.openedAs.delete(id);
@@ -1065,12 +1266,15 @@ export class VaultSession {
         await keyring.resumeRotation(handle, vaultId, nextEpoch, pending.wrapped_key);
         rotationId = pending.rotation_id;
       } else {
+        // 新しい鍵をラップする Master Key の世代を、サーバに照らさせる（ADR 0012 の 5-2）。
+        const generation = this.master.generation;
         const wrapped = await keyring.beginRotation(handle, vaultId, nextEpoch);
         const metadata = await keyring.reencryptVaultMetadata(handle, base.encrypted_metadata);
         const begun = await this.api.beginRotation(vaultId, base.version, {
           key_epoch: nextEpoch,
           wrapped_key: wrapped,
           encrypted_metadata: metadata,
+          master_key_generation: generation,
         });
         rotationId = begun.rotation_id;
       }
@@ -1128,6 +1332,182 @@ export class VaultSession {
     if (same && (await this.gateVault(keyring, current, "use"))) return;
     await this.exclusive(this.epoch, (k) => this.revokeStale(k, new Set()));
     throw new ConflictError("鍵のローテーションのあいだに Vault の鍵が変わりました。もう一度実行してください。");
+  }
+
+  // ---- 鍵導出の第 2 段の切り替え（ADR 0012 の 4 節・6-2） ----
+
+  /**
+   * 第 2 段のコストがサーバの目標より低ければ、目標のコストに切り替える。ログインとロック解除の
+   * あとに呼ぶ。失敗しても例外にせず、今の値のまま使う（ログインは止めない）。
+   *
+   * 1. 目標を `serk-core` の範囲で検査する（範囲の外なら切り替えない）
+   * 2. 新しいソルトで、同じ第 1 段から目標のコストの Master Key を導出する。この端末で作業領域を
+   *    確保できなければ切り替えない
+   * 3. 全 Vault の Vault Key を新しい Master Key でラップし直し、取り出して元の鍵と一致することを
+   *    Worker の中で確かめる。AAD（`vault_id`、鍵の世代）は変えない
+   * 4. 1 つの要求で送る（多ければ預けてから確定する）。成功したら鍵束の Master Key を入れ替える
+   *
+   * 断られたら、理由に合わせて片付けてからやり直す（保留中の Vault Key のローテーション、同期の
+   * やり直し、目標の取り直し、ほかの端末の切り替えへの追従）。
+   */
+  async upgradeMasterKdf(): Promise<void> {
+    const epoch = this.epoch;
+    try {
+      await this.runMasterKdfUpgrade(epoch);
+    } catch {
+      // 切り替えは次のログイン・ロック解除でやり直す。サーバは、確定しなかった切り替えで何も
+      // 変えない（ADR 0012 の 5 節）ので、今の Master Key のまま開ける。
+    }
+  }
+
+  /** 第 2 段の切り替えで、1 つの要求に入れる Vault の数の上限。超えたら預けてから確定する。 */
+  static switchChunk = 5_000;
+
+  private async runMasterKdfUpgrade(epoch: number): Promise<void> {
+    for (let round = 0; round < MASTER_KDF_ROUNDS; round++) {
+      const stage = this.stage;
+      if (epoch !== this.epoch || !stage) return;
+      const state = await readMasterState(this.api);
+      if (epoch !== this.epoch) return;
+      if (state.generation !== this.master.generation) {
+        // 手元が古い（ほかの端末が切り替えた）。追従してから目標と比べ直す。
+        if (!(await this.followMasterKey(epoch))) return;
+        continue;
+      }
+      const target = state.target;
+      if (target === null || (state.kdf !== null && sameCost(state.kdf, target))) return;
+      // 開けない Vault があると、その Vault を新しい Master Key でラップし直せない。
+      if ([...this.vaults.keys()].some((id) => !this.openVaults.has(id))) return;
+
+      const masterKdf: MasterKdf = {
+        memory_kib: target.memory_kib,
+        iterations: target.iterations,
+        parallelism: target.parallelism,
+        salt: toBase64Url(generate_master_kdf_salt()),
+      };
+      let candidate: RemoteKeyring;
+      try {
+        candidate = await stage.keyring(masterArgs(masterKdf));
+      } catch (err) {
+        // この端末では目標のコストを導出できない。切り替えずに今の値のまま使う。
+        if (err instanceof KdfUnavailableError) return;
+        throw err;
+      }
+      let adopted = false;
+      try {
+        const rewraps = await this.rewrapAll(epoch, candidate);
+        if (rewraps === null) return;
+        let generation: number;
+        try {
+          generation = await this.sendMasterKdfSwitch(state.generation, masterKdf, rewraps);
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 409)) throw err;
+          switch (err.code) {
+            case "rotation_pending":
+              await this.settleRotations();
+              continue;
+            case "version_conflict":
+              await this.sync();
+              continue;
+            // 目標が変わった・ほかの端末が先に切り替えた。次の回の初めに、取り直した値と比べ、
+            // 世代が進んでいれば追従する。
+            case "kdf_target_changed":
+            case "master_key_changed":
+            case "kdf_up_to_date":
+              continue;
+            default:
+              throw err;
+          }
+        }
+        // 確定した。鍵束の Master Key を新しい世代のものに入れ替える。待つあいだに同期が先に
+        // 追従していたら（同じ Master Key を導出し直してある）、そのままにする。
+        await this.exclusive(epoch, async (keyring) => {
+          if (generation <= this.master.generation) return () => undefined;
+          adopted = true;
+          await keyring.adoptMaster(candidate);
+          return () => {
+            this.master = { generation, kdf: masterKdf };
+          };
+        });
+        await this.syncAfterChange();
+        return;
+      } finally {
+        if (!adopted) candidate.free();
+      }
+    }
+  }
+
+  /**
+   * 手元の全 Vault の Vault Key を、`candidate` の Master Key でラップし直す。状態の列の中で、同期を
+   * 当て終えた時点の Vault の一覧を使う。開けない Vault があれば（ロックされたときも）`null`。
+   */
+  private async rewrapAll(epoch: number, candidate: RemoteKeyring): Promise<VaultRewrap[] | null> {
+    const out: { list: VaultRewrap[] | null } = { list: null };
+    await this.exclusive(epoch, async (keyring) => {
+      const vaults = [...this.vaults.values()].map((v) => v.server).sort((a, b) => (a.id < b.id ? -1 : 1));
+      for (const v of vaults) {
+        // ほかのタブが進めた鍵の世代と照らしてから使う（ADR 0013）。
+        if (!this.openVaults.has(v.id) || !(await this.gateVault(keyring, v, "use"))) return () => undefined;
+      }
+      const wrapped = await keyring.rewrapVaults(
+        candidate,
+        vaults.map((v) => ({ vaultId: v.id, keyEpoch: v.key_epoch })),
+      );
+      out.list = vaults.map((v, n) => ({
+        vault_id: v.id,
+        generation: v.generation,
+        version: v.version,
+        key_epoch: v.key_epoch,
+        wrapped_key: wrapped[n]!,
+      }));
+      return () => undefined;
+    });
+    return out.list;
+  }
+
+  /** 切り替えを送る。Vault が多ければ、`switchChunk` 件ずつ預けてから確定する。 */
+  private async sendMasterKdfSwitch(
+    expectedGeneration: number,
+    masterKdf: MasterKdf,
+    rewraps: VaultRewrap[],
+  ): Promise<number> {
+    const chunk = VaultSession.switchChunk;
+    if (rewraps.length <= chunk) return this.api.switchMasterKdf(expectedGeneration, masterKdf, rewraps);
+    try {
+      for (let i = 0; i < rewraps.length; i += chunk) {
+        await this.api.stageMasterKdfVaults(expectedGeneration, masterKdf, rewraps.slice(i, i + chunk));
+      }
+      return await this.api.switchMasterKdf(expectedGeneration, masterKdf, []);
+    } catch (err) {
+      // 預けたまま残さない（残っても、サーバが 1 日で消す）。
+      await this.api.clearStagedMasterKdfVaults().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  /**
+   * 保留中の Vault Key のローテーションを片付ける（保留中のあいだ、サーバは第 2 段の切り替えを断る。
+   * ADR 0012 の 5-2）。続きから行えるものは確定まで行い、行えないもの（始めたあとに Vault が
+   * 変わった、など）と、確定できなかったものは取りやめる。取りやめても、サーバの今の鍵と暗号文は
+   * そのまま残る（ADR 0013）。
+   */
+  private async settleRotations(): Promise<void> {
+    for (const id of [...this.vaults.keys()]) {
+      if (this.rotating.has(id)) continue;
+      const pending = await this.api.rotation(id);
+      if (!pending) continue;
+      const v = this.vaults.get(id)?.server;
+      const resumable = v !== undefined && pending.key_epoch === v.key_epoch + 1 && pending.base_version === v.version;
+      if (resumable) {
+        try {
+          await this.rotateVaultKey(id);
+          continue;
+        } catch {
+          // 下で取りやめる。
+        }
+      }
+      await this.api.abortRotation(id).catch(() => undefined);
+    }
   }
 
   /** 途中で止まった鍵のローテーションを取りやめる。 */
