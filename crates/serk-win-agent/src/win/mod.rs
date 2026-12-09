@@ -5,6 +5,8 @@ pub mod approver;
 mod attention;
 pub mod bridge;
 mod confirm;
+#[cfg(feature = "webview-ui")]
+mod confirm_webview;
 mod dpapi;
 pub mod enroll;
 mod hello;

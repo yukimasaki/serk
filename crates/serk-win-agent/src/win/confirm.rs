@@ -17,6 +17,7 @@
 //! 承認ヘルパー（#41）でも同じ部品を使えるよう、[`confirm`] は承認の中身や Windows Hello の
 //! 種類を知らない。本人確認は、ウィンドウを受け取る関数として呼び出し側が渡す。
 
+use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -74,8 +75,9 @@ struct State<T: Send + 'static> {
     finished: Arc<AtomicBool>,
     /// 閉じた理由（拒否・時間切れ）。
     denied: Option<&'static str>,
-    /// ウィンドウを作った時刻（承認のボタンの時点で時間切れを確かめる）。
-    created: Option<Instant>,
+    /// 時間切れの時刻（承認のボタンの時点でも確かめる）。WebView2 の確認の窓から戻したときは、
+    /// 最初の窓を出した時刻からの残りを引き継ぐ。
+    deadline: Instant,
     /// 本人確認のあいだの見出し（ウィンドウが閉じるまで生かしておく）。
     verifying: HSTRING,
 }
@@ -87,14 +89,78 @@ struct Shared<T: Send + 'static> {
     attention: Attention,
 }
 
+/// 本人確認の関数（型を消したもの）。WebView2 の確認の窓と TaskDialog のあいだで受け渡す。
+type Erased = Box<dyn FnOnce(HWND, bool) -> Box<dyn Any + Send> + Send>;
+
 /// 確認のウィンドウを出し、承認のボタンが押されたら `verify` で本人確認する。
 ///
-/// 呼んだスレッドでウィンドウのメッセージを回す（閉じるまで戻らない）。本人確認は別の
-/// スレッドで走らせ、そのあいだもウィンドウは応答を続ける（親のスレッドが止まると、
-/// Windows Hello のダイアログが応答しなくなるため）。
+/// cargo の feature `webview-ui` のときは、WebView2 の確認の窓（[`super::confirm_webview`]）を出す。
+/// WebView2 の実行環境が無い・本人確認を始める前に使えなくなったときは、TaskDialog に戻す（時間切れは
+/// 数え直さず、残りを引き継ぐ）。feature が無ければ TaskDialog だけを使う。
+///
+/// 閉じるまで戻らない。本人確認は別のスレッドで走らせ、そのあいだもウィンドウは応答を続ける
+/// （親のスレッドが止まると、Windows Hello のダイアログが応答しなくなるため）。
 ///
 /// ウィンドウを出せなかったら `Err`（comctl32 v6 が読めないなど）。
 pub fn confirm<T, F>(text: &ConfirmText, verify: F) -> Result<Outcome<T>, String>
+where
+    T: Send + 'static,
+    F: FnOnce(HWND, bool) -> T + Send + 'static,
+{
+    let deadline = Instant::now() + TIMEOUT;
+    let erased: Erased =
+        Box::new(move |hwnd, timed| Box::new(verify(hwnd, timed)) as Box<dyn Any + Send>);
+    match confirm_erased(text, erased, deadline)? {
+        Outcome::Approved { result } => result
+            .downcast::<T>()
+            .map(|r| Outcome::Approved { result: *r })
+            .map_err(|_| "本人確認の結果の型が違います".to_string()),
+        Outcome::Denied(reason) => Ok(Outcome::Denied(reason)),
+    }
+}
+
+/// WebView2 の確認の窓を使うか。`dev-tools` のときだけ、`SERK_CONFIRM_UI=taskdialog` で TaskDialog を選べる
+/// （戻す経路の確かめ用。配布物では読まない）。
+#[cfg(all(feature = "webview-ui", feature = "dev-tools"))]
+fn use_webview() -> bool {
+    !std::env::var_os("SERK_CONFIRM_UI").is_some_and(|v| v == "taskdialog")
+}
+
+/// WebView2 の確認の窓を使うか（配布物では常に使う）。
+#[cfg(all(feature = "webview-ui", not(feature = "dev-tools")))]
+fn use_webview() -> bool {
+    true
+}
+
+fn confirm_erased(
+    text: &ConfirmText,
+    verify: Erased,
+    deadline: Instant,
+) -> Result<Outcome<Box<dyn Any + Send>>, String> {
+    #[cfg(feature = "webview-ui")]
+    let verify = if use_webview() {
+        use super::confirm_webview::WebOutcome;
+        match super::confirm_webview::confirm(text, verify, deadline) {
+            WebOutcome::Approved(result) => return Ok(Outcome::Approved { result }),
+            WebOutcome::Denied(reason) => return Ok(Outcome::Denied(reason)),
+            WebOutcome::Failed(message) => return Err(message),
+            WebOutcome::Fallback { verify, reason } => {
+                // 承認ヘルパーの標準出力はブリッジとのやりとりに使うので、標準エラーに書く。文面（Vault などの
+                // 名前）は書かない
+                eprintln!(
+                    "serk: 承認の画面を WebView2 で出せないので、標準の確認のウィンドウに戻します（{reason}）"
+                );
+                verify
+            }
+        }
+    } else {
+        verify
+    };
+    taskdialog(text, verify, deadline)
+}
+
+/// TaskDialog の確認のウィンドウ。呼んだスレッドでウィンドウのメッセージを回す。
+fn taskdialog<T, F>(text: &ConfirmText, verify: F, deadline: Instant) -> Result<Outcome<T>, String>
 where
     T: Send + 'static,
     F: FnOnce(HWND, bool) -> T + Send + 'static,
@@ -126,7 +192,7 @@ where
             worker: None,
             finished: Arc::new(AtomicBool::new(false)),
             denied: None,
-            created: None,
+            deadline,
             verifying: HSTRING::from(VERIFYING),
         }),
         attention: Attention::default(),
@@ -228,7 +294,6 @@ unsafe extern "system" fn callback<T: Send + 'static>(
     let state = &shared.state;
     match TASKDIALOG_NOTIFICATIONS(msg as i32) {
         TDN_CREATED => {
-            lock(state).created = Some(Instant::now());
             shared.attention.attach(hwnd);
             S_OK
         }
@@ -255,7 +320,7 @@ unsafe extern "system" fn callback<T: Send + 'static>(
                 return S_OK;
             }
             // 時間切れのあとに処理されたクリックでは、本人確認を始めない
-            let expired = s.created.is_some_and(|t| t.elapsed() >= TIMEOUT);
+            let expired = Instant::now() >= s.deadline;
             if s.denied.is_some() || expired {
                 s.denied.get_or_insert("timeout");
                 return S_OK;
@@ -312,7 +377,7 @@ unsafe extern "system" fn callback<T: Send + 'static>(
                 if s.finished.load(Ordering::Acquire) {
                     post_close(hwnd);
                 }
-            } else if wparam.0 as u128 >= TIMEOUT.as_millis() && s.denied.is_none() {
+            } else if Instant::now() >= s.deadline && s.denied.is_none() {
                 s.denied = Some("timeout");
                 drop(s);
                 post_close(hwnd);

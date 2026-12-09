@@ -124,6 +124,20 @@ fn run_install() -> Result<(), String> {
         svcdir::install_file(&dir, name, &src_dir.join(name))?;
         println!("{} を置きました", dir.join(name).display());
     }
+    // WebView2 の確認の窓（#67）のローダー。無ければ、承認ヘルパーは TaskDialog に戻す
+    #[cfg(feature = "webview-ui")]
+    {
+        let loader = crate::webview::LOADER_DLL;
+        if src_dir.join(loader).is_file() {
+            svcdir::install_file(&dir, loader, &src_dir.join(loader))?;
+            println!("{} を置きました", dir.join(loader).display());
+        } else {
+            eprintln!(
+                "警告: {} に {loader} がありません。承認ヘルパーは WebView2 の確認の窓を出せず、TaskDialog に戻します",
+                src_dir.display()
+            );
+        }
+    }
 
     // 2. サービスの登録
     let image = service_image_path(&dir.display().to_string());
@@ -255,6 +269,15 @@ fn running_from(dir: &Path) -> Result<bool, String> {
         .eq_ignore_ascii_case(&dir.as_os_str().to_string_lossy()))
 }
 
+/// 開発用の `install` が置きうるファイル（feature `webview-ui` のときは WebView2 のローダーも）。
+fn dev_install_files() -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut files = INSTALL_FILES.to_vec();
+    #[cfg(feature = "webview-ui")]
+    files.push(crate::webview::LOADER_DLL);
+    files
+}
+
 /// `install` が写したファイルを消し、空になったフォルダを消す。ほかのファイルがあれば、フォルダは残す。
 /// サービスのプロセスが終わるまで実行ファイルを消せないことがあるので、何度か試す。
 fn remove_install_files(dir: &Path) -> Result<(), String> {
@@ -262,7 +285,7 @@ fn remove_install_files(dir: &Path) -> Result<(), String> {
         println!("{} はありません", dir.display());
         return Ok(());
     }
-    for name in INSTALL_FILES {
+    for name in dev_install_files() {
         let path = dir.join(name);
         let mut last = None;
         for _ in 0..20 {
