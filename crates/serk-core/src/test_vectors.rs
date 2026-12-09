@@ -202,6 +202,50 @@ pub const VAULT_METADATA_VECTORS: &[VaultMetadataVector] = &[
         sensitive: true,
         envelope: "v1:xchacha20poly1305:0NHS09TV1tfY2drb3N3e3-Dh4uPk5ebn:rjkNWGUbfq6Pu7jCo_klVU8qpi9w2Y-olTcYFima6f4bpoyr_TNVgOi0Q7tRdtpXES-A-QjmlnyAez-4RZpLkamLsQ",
     },
+    // このクライアントが知らない欄（新しい版のクライアントが足した欄）を持つメタデータ（#143）。
+    // 暗号化し直しても、知らない欄は表記のまま残る。
+    VaultMetadataVector {
+        key_hex: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        nonce_hex: "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7",
+        vault_id: "vault-0003",
+        plaintext: r#"{"name":"ops","description":"","future_level":{"tier":2,"tags":["a","\u00e9"]},"future_flag":false}"#,
+        name: "ops",
+        sensitive: false,
+        envelope: "v1:xchacha20poly1305:4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3:m5BWgaCjcJ6vgOYaksFQE-fMIB-LE-mD0nPMpGQU8My4BEXuTt9wUjbl8EIxoKQqaT89gEMQxiISw98P8-4500f4tQ4Glljwb1Z219Emj-UClKDKUdvJz4hBtTTd2EBAW7zWr2YDgn8LiqRFFD52Q2K1tw",
+    },
+];
+
+/// 読んで書き直しても同じバイト列になる平文（#143）。知らない欄の無いもの（今の形）と、
+/// Vault のメタデータ・アイテム・セクション・フィールドの各階層に知らない欄があるもの。
+pub struct RoundTripVector {
+    /// `vault-meta` か `item`。
+    pub kind: &'static str,
+    pub plaintext: &'static str,
+    /// 知らない欄の数（一番上の階層）。
+    pub unknown: usize,
+}
+
+pub const ROUND_TRIP_VECTORS: &[RoundTripVector] = &[
+    RoundTripVector {
+        kind: "vault-meta",
+        plaintext: r#"{"name":"dev","description":"開発用"}"#,
+        unknown: 0,
+    },
+    RoundTripVector {
+        kind: "vault-meta",
+        plaintext: r#"{"name":"prod","description":"","sensitive":true,"retention_days":30}"#,
+        unknown: 1,
+    },
+    RoundTripVector {
+        kind: "item",
+        plaintext: r#"{"schema_version":1,"kind":"login","title":"t","tags":["a"],"notes":"","sections":[{"name":"","fields":[{"name":"password","value":"p","type":"hidden","protected":false}]}]}"#,
+        unknown: 0,
+    },
+    RoundTripVector {
+        kind: "item",
+        plaintext: r##"{"schema_version":1,"kind":"login","title":"t","tags":[],"notes":"n","sections":[{"name":"s","fields":[{"name":"password","value":"p","type":"hidden","protected":true,"expires_at":"2027-01-01"}],"collapsed":true}],"favorite":true,"icon":{"color":"#E89C00"}}"##,
+        unknown: 2,
+    },
 ];
 
 /// Secret Key の表記の golden vector（ADR 0003）。
@@ -1396,6 +1440,25 @@ mod tests {
             assert_eq!(serde_json::to_string(&meta).unwrap(), v.plaintext);
             // 別の Vault のメタデータとしては読めない。
             assert!(crate::decrypt_vault_metadata(&key, "vault-other", &parsed).is_err());
+        }
+    }
+
+    #[test]
+    fn round_trip_vectors_keep_unknown_fields() {
+        for v in ROUND_TRIP_VECTORS {
+            let out = match v.kind {
+                "vault-meta" => {
+                    let m: crate::VaultMetadata = serde_json::from_str(v.plaintext).unwrap();
+                    assert_eq!(m.extra.len(), v.unknown, "{}", v.plaintext);
+                    crate::json::to_vec_zeroizing(&m).unwrap()
+                }
+                _ => {
+                    let p: crate::ItemPayload = serde_json::from_str(v.plaintext).unwrap();
+                    assert_eq!(p.extra.len(), v.unknown, "{}", v.plaintext);
+                    crate::json::to_vec_zeroizing(&p).unwrap()
+                }
+            };
+            assert_eq!(std::str::from_utf8(&out).unwrap(), v.plaintext);
         }
     }
 

@@ -306,6 +306,7 @@ impl Fixture {
                 name: name.into(),
                 description: String::new(),
                 sensitive: false,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -327,6 +328,7 @@ impl Fixture {
                 value: format!("{title}-token"),
                 field_type: serk_core::FieldType::Hidden,
                 protected: false,
+                extra: Default::default(),
             }],
         )
     }
@@ -346,6 +348,7 @@ impl Fixture {
         payload.sections.push(serk_core::Section {
             name: String::new(),
             fields,
+            extra: Default::default(),
         });
         let env = serk_core::encrypt_item(&vk, vault_id, &id, 1, &payload).unwrap();
         crate::session::with_api(&self.home, &self.account, |api| {
