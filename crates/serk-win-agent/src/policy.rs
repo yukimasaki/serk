@@ -11,7 +11,7 @@
 //!   "unlock_method": "key_credential",
 //!   "default_vault": { "require_prompt_every_time": false },
 //!   "vaults": {
-//!     "prod": { "require_prompt_every_time": true, "display_name": "本番" }
+//!     "prod": { "require_prompt_every_time": true, "display_name": "本番", "allow_timed_grant": false }
 //!   }
 //! }
 //! ```
@@ -66,6 +66,12 @@ pub struct VaultPolicy {
     /// 承認ダイアログに出す名前。省略すると `vault_id` を出す。
     #[serde(default)]
     pub display_name: Option<String>,
+    /// サービスモードで、高機密の Vault にも時間付きの許可（［N 分間承認］）を提示するか（ADR 0011 の 3）。
+    ///
+    /// 既定は偽で、サービスモードの高機密の Vault には今回のみの許可だけを提示する。user モードは
+    /// 見ない（`max_grant_secs` の範囲で、高機密の Vault にも時間付きの許可を提示する）。
+    #[serde(default)]
+    pub allow_timed_grant: bool,
 }
 
 /// エージェント全体のポリシー。
@@ -182,6 +188,7 @@ impl PolicyConfig {
             default_vault: VaultPolicy {
                 require_prompt_every_time: true,
                 display_name: None,
+                allow_timed_grant: false,
             },
             vaults: BTreeMap::new(),
         }
@@ -220,6 +227,20 @@ mod tests {
         assert!(p.vault("prod").require_prompt_every_time);
         assert_eq!(p.vault("prod").display_name.as_deref(), Some("本番"));
         assert!(!p.vault("dev").require_prompt_every_time);
+    }
+
+    #[test]
+    fn allow_timed_grant_is_off_unless_set_per_vault() {
+        let p = PolicyConfig::from_json(
+            br#"{"default_vault":{"require_prompt_every_time":true},
+                "vaults":{"prod":{"require_prompt_every_time":true,"allow_timed_grant":true},
+                          "stg":{"require_prompt_every_time":true}}}"#,
+        )
+        .unwrap();
+        assert!(p.vault("prod").allow_timed_grant);
+        assert!(!p.vault("stg").allow_timed_grant);
+        assert!(!p.vault("other").allow_timed_grant);
+        assert!(!p.safe_fallback().vault("prod").allow_timed_grant);
     }
 
     #[test]

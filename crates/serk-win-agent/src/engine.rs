@@ -24,7 +24,7 @@ use serk_core::{Envelope, Plaintext, SymmetricKey};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::policy::PolicyConfig;
+use crate::policy::{PolicyConfig, VaultPolicy};
 use crate::protocol::{
     DeclaredCaller, KeySelector, Operation, RecordKind, is_hidden_char, is_valid_id,
 };
@@ -332,7 +332,7 @@ pub enum Decision {
     Allowed(Allowed),
     NeedsPrompt(PendingPrompt),
     Locked,
-    /// 鍵の所属を確かめたあとで、ロック・再解錠された。
+    /// 鍵の所属を確かめたあとで、ロック・再解錠されたか、ポリシーが変わった。
     SessionChanged,
 }
 
@@ -340,7 +340,7 @@ pub enum Decision {
 pub enum EngineError {
     #[error("エージェントはロックされています")]
     Locked,
-    #[error("承認の途中でロック・再解錠されました。やり直してください")]
+    #[error("承認の途中でロック・再解錠されたか、ポリシーが変わりました。やり直してください")]
     SessionChanged,
     #[error("鍵が見つかりません")]
     NotFound,
@@ -937,7 +937,74 @@ impl AgentCore {
         declared_names: &BTreeMap<String, String>,
         upcoming: &[crate::protocol::DeclaredVault],
     ) -> Result<String, String> {
-        let c = &self.config;
+        self.summary_lines(
+            &self.config,
+            "serk: 承認ポリシー（policy.json）を有効にしますか",
+            declared_names,
+            upcoming,
+        )
+        .map(|lines| lines.join("\n"))
+    }
+
+    /// サービスモードの `set_policy` の承認画面の文面（ADR 0011 の 4）。新しいポリシー `new` を、
+    /// [`AgentCore::policy_summary`] と同じ規則で要約し、版番号と、時間付きの許可を許した高機密の
+    /// Vault（`allow_timed_grant`）の全件を足す。全件を出せないときはエラーにして承認させない。
+    pub fn policy_change_summary(
+        &self,
+        new: &PolicyConfig,
+        current_version: u64,
+        new_version: u64,
+    ) -> Result<String, String> {
+        let mut lines = self.summary_lines(
+            new,
+            "serk: 承認ポリシー（policy.json）を変更しますか",
+            &BTreeMap::new(),
+            &[],
+        )?;
+        lines.insert(
+            1,
+            format!("ポリシーの版: {current_version} → {new_version}"),
+        );
+        lines.extend(timed_grant_lines(new)?);
+        Ok(lines.join("\n"))
+    }
+
+    /// ポリシーを差し替える（サービスモードの `set_policy` で、署名を確かめて保存したあと）。
+    ///
+    /// 解錠中なら、前のポリシーで作った時間付きの許可を捨て（新しいポリシーで許さない Vault に
+    /// 残さないため）、解錠の期限を、いまから新しい解錠の有効時間までに縮める（延ばさない）。
+    ///
+    /// あわせて解錠の世代を進める。前のポリシーで判定した承認と許可（保留中の承認の要求、判定してから
+    /// 実行するまでの復号・暗号化・鍵の保存・削除）は、解錠の世代を照合するところで `SessionChanged` に
+    /// なる。前のポリシーの判定を新しいポリシーのもとで使わせない照合を、ここ 1 か所に集める。解錠の承認は
+    /// 世代を持たないので、影響を受けない。
+    pub fn replace_config(&mut self, now: Instant, config: PolicyConfig) {
+        let cap = now + config.unlock_timeout;
+        let generation = self.next_generation;
+        let renewed = match self.active(now) {
+            Some(s) => {
+                s.grants.clear();
+                s.expires_at = s.expires_at.min(cap);
+                s.generation = generation;
+                true
+            }
+            None => false,
+        };
+        if renewed {
+            self.next_generation += 1;
+        }
+        self.safe_config = config.safe_fallback();
+        self.config = config;
+    }
+
+    /// ポリシーの要約の行。`c` を要約し、預かっている鍵の Vault（一覧に無いもの）も既定の扱いで数える。
+    fn summary_lines(
+        &self,
+        c: &PolicyConfig,
+        heading: &str,
+        declared_names: &BTreeMap<String, String>,
+        upcoming: &[crate::protocol::DeclaredVault],
+    ) -> Result<Zeroizing<Vec<String>>, String> {
         let mins = |d: Duration| {
             if d.is_zero() {
                 "なし".to_string()
@@ -1066,7 +1133,7 @@ impl AgentCore {
             ));
         }
         let mut lines = Zeroizing::new(vec![
-            "serk: 承認ポリシー（policy.json）を有効にしますか".to_string(),
+            heading.to_string(),
             format!("解錠の有効時間: {}", format_duration(c.unlock_timeout)),
             format!("時間付き許可の上限: {}", mins(c.max_grant)),
             format!("解錠の方式: {}", c.unlock_method.as_str()),
@@ -1130,8 +1197,56 @@ impl AgentCore {
                 "「申告」の名前は CLI が送った値で、エージェントでは確かめていません".to_string(),
             );
         }
-        Ok(lines.join("\n"))
+        Ok(lines)
     }
+}
+
+/// サービスモードで、時間付きの許可を許した高機密の Vault（`require_prompt_every_time` と
+/// `allow_timed_grant` の両方が真）の行（ADR 0011 の 4）。
+///
+/// 偽の画面に 1 回応じたときに漏れる範囲を広げる設定なので、一覧にある Vault と端末鍵を省略せずに
+/// 全件出す。[`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
+/// 一覧に無い Vault（`default_vault`）が高機密なら、その扱いも 1 行で書く。
+fn timed_grant_lines(c: &PolicyConfig) -> Result<Vec<String>, String> {
+    let timed = |p: &VaultPolicy| p.require_prompt_every_time && p.allow_timed_grant;
+    let listed: Vec<String> = c
+        .vaults
+        .iter()
+        .filter(|(_, p)| timed(p))
+        .map(|(id, p)| match &p.display_name {
+            Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
+            None => id.clone(),
+        })
+        .collect();
+    if listed.len() > MAX_POLICY_SUMMARY_VAULTS {
+        return Err(format!(
+            "時間付きの許可を許した高機密の Vault が {} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）",
+            listed.len()
+        ));
+    }
+    let mut lines = vec![format!(
+        "時間付きの許可を許した高機密の Vault（全 {} 件）: {}",
+        listed.len(),
+        if listed.is_empty() {
+            "なし".to_string()
+        } else {
+            listed.join("、")
+        }
+    )];
+    if c.default_vault.require_prompt_every_time {
+        lines.push(format!(
+            "一覧に無い高機密の Vault の時間付きの許可: {}",
+            if c.default_vault.allow_timed_grant {
+                "許す"
+            } else {
+                "許さない（今回のみ）"
+            }
+        ));
+    }
+    if c.max_grant.is_zero() && (!listed.is_empty() || timed(&c.default_vault)) {
+        lines.push("時間付き許可の上限が「なし」なので、時間付きの許可は提示しません".to_string());
+    }
+    Ok(lines)
 }
 
 /// ダイアログに 1 行で出す文字列から、改行に当たる文字・制御文字・双方向の書式文字・幅の無い文字を
@@ -1391,6 +1506,7 @@ mod tests {
             VaultPolicy {
                 require_prompt_every_time: true,
                 display_name: Some("本番".into()),
+                allow_timed_grant: false,
             },
         );
         c
@@ -1687,6 +1803,49 @@ mod tests {
             core.complete_prompt(now, &r, &p, false),
             Err(EngineError::SessionChanged)
         );
+    }
+
+    #[test]
+    fn replacing_the_policy_voids_decisions_made_under_the_old_one() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        store(&mut core, now, "k", "dev", 1);
+        let (_, g1) = core.key_lookup(now, "k").unwrap();
+        core.replace_config(now, PolicyConfig::default());
+        // 判定してから実行するまでに、ポリシーが変わった
+        assert_eq!(
+            core.decrypt(
+                now,
+                g1,
+                "k",
+                "dev",
+                "i",
+                RecordKind::Item,
+                1,
+                &dummy_envelope()
+            )
+            .err(),
+            Some(EngineError::SessionChanged)
+        );
+        assert_eq!(
+            core.encrypt(now, g1, "k", "dev", "i", RecordKind::Item, 1, b"x")
+                .err(),
+            Some(EngineError::SessionChanged)
+        );
+        assert_eq!(
+            core.store_key(now, g1, "x", "dev", vkey(3), false, &mut no_save),
+            Err(EngineError::SessionChanged)
+        );
+        // 解錠は続き、鍵も残る。新しい世代では使える
+        let (vault, g2) = core.key_lookup(now, "k").unwrap();
+        assert_eq!(vault.as_deref(), Some("dev"));
+        assert_ne!(g1, g2);
+        // ロック中に差し替えても、次の解錠の世代とぶつからない
+        core.lock();
+        core.replace_config(now, PolicyConfig::default());
+        let epoch = core.lock_epoch();
+        core.unlock(now, epoch, material(true)).unwrap();
+        assert!(core.generation(now).unwrap() > g2);
     }
 
     #[test]
@@ -2025,6 +2184,7 @@ mod tests {
                 VaultPolicy {
                     require_prompt_every_time: true,
                     display_name: None,
+                    allow_timed_grant: false,
                 },
             );
         }
@@ -2211,6 +2371,7 @@ mod tests {
             VaultPolicy {
                 require_prompt_every_time: true,
                 display_name: None,
+                allow_timed_grant: false,
             },
         );
         cfg.default_vault.require_prompt_every_time = true;
