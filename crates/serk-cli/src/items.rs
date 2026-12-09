@@ -74,9 +74,15 @@ fn login_default_fields() -> Vec<FieldSpec> {
     .collect()
 }
 
-/// 作るときに値を入力するフィールド。ログインの種類で、指定が無ければ既定のフィールドにする。
-fn create_fields(kind: &str, fields: &[FieldSpec], generate: &[GenerateSpec]) -> Vec<FieldSpec> {
-    if kind == KIND_LOGIN && fields.is_empty() && generate.is_empty() {
+/// 作るときに値を入力するフィールド。ログインの種類で、指定が無く、標準入力が端末のときだけ
+/// 既定のフィールドにする（パイプのときは、従来どおり標準入力を読まずに空のアイテムを作る）。
+fn create_fields(
+    kind: &str,
+    fields: &[FieldSpec],
+    generate: &[GenerateSpec],
+    interactive: bool,
+) -> Vec<FieldSpec> {
+    if kind == KIND_LOGIN && interactive && fields.is_empty() && generate.is_empty() {
         login_default_fields()
     } else {
         fields.to_vec()
@@ -799,7 +805,12 @@ pub fn item_create(
         .kind
         .clone()
         .unwrap_or_else(|| "secret_bundle".to_owned());
-    let fields = create_fields(&kind, &opts.fields, &opts.generate);
+    let fields = create_fields(
+        &kind,
+        &opts.fields,
+        &opts.generate,
+        std::io::stdin().is_terminal(),
+    );
     let mut payload = ItemPayload::new(kind, title);
     if let Some(tags) = &opts.tags {
         payload.tags = tags.clone();
@@ -1076,7 +1087,7 @@ mod tests {
 
     #[test]
     fn login_kind_defaults_to_username_password_and_url() {
-        let specs = create_fields(KIND_LOGIN, &[], &[]);
+        let specs = create_fields(KIND_LOGIN, &[], &[], true);
         let got: Vec<_> = specs
             .iter()
             .map(|s| (s.name.as_str(), s.field_type.clone()))
@@ -1094,9 +1105,11 @@ mod tests {
             .iter()
             .map(|s| s.parse().unwrap())
             .collect();
-        assert_eq!(create_fields(KIND_LOGIN, &own, &[]), own);
+        assert_eq!(create_fields(KIND_LOGIN, &own, &[], true), own);
         // ほかの種類は、何も足さない。
-        assert!(create_fields("secret_bundle", &[], &[]).is_empty());
+        assert!(create_fields("secret_bundle", &[], &[], true).is_empty());
+        // 標準入力がパイプのときは、既定のフィールドを足さない（標準入力を読まない）。
+        assert!(create_fields(KIND_LOGIN, &[], &[], false).is_empty());
     }
 
     #[test]
