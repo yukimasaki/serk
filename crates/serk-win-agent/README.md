@@ -169,7 +169,7 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 | `serk-win-agent.exe service uninstall` | 管理者 | `dev-tools` のときだけ。`ImagePath` とアカウントが `install` の登録と同じサービスだけを止めて消し、写した実行ファイルとイベントログのソースの登録を消す。`%ProgramData%\serk\` は消さない |
 | `serk-win-agent.exe installer prepare` | MSI（SYSTEM） | ファイルを置く前に、`%ProgramFiles%\serk\` と `%ProgramData%\serk\agent\` を作るか確かめる。中に MSI が置くもの以外があるか、既にあるフォルダの所有者・DACL・リパースポイントが規則に合わなければ止まる（直さない。中身も消さない）。サービスの SID は、登録の前なので名前から計算する |
 | `serk-win-agent.exe enroll [--recreate] [--setup] [--policy <path>]` | 利用者が自分のアカウントで昇格して | Windows Hello の承認の鍵 `serk-approval-v1` を作り、SID と公開鍵を `enrollment.json` に書く。下の表のとおり、登録と鍵の状態で動きが変わる。同じ利用者の `enroll` は、`%ProgramData%\serk\agent\.enroll-<SID>.lock` を共有なしで開いて 1 つずつ流れ、ほかに流れていれば止まる（名前付き mutex は、昇格していない利用者も `Global\` に先に作れるので使わない）。`--policy` で利用者のフォルダに `policy.json` を置く（新しく登録するときだけ） |
-| `serk-win-agent.exe selftest [unlock \| status \| delete-keys]` | 利用者（昇格しない） | `dev-tools` のときだけ。承認ヘルパーとブリッジの代わりに、サービスのパイプにつないで確認のウィンドウを出さずに署名し（開いた Windows Hello を、前面のウィンドウを問わずに前面に出す。前面に出せるのは、selftest が前面に出る権利を持つときだけ）、解錠・送り直しの拒否・ロック・高機密の Vault（`res/selftest-policy.json`）の承認を確かめる。配布物には入れない |
+| `serk-win-agent.exe selftest [unlock \| status \| delete-keys]` | 利用者（昇格しない） | `dev-tools` のときだけ。承認ヘルパーとブリッジの代わりに、サービスのパイプにつないで署名し（署名のたびに承認ヘルパーと同じ確認のウィンドウを出し、［今回のみ承認］のあとにそのウィンドウを親にして Windows Hello を開く）、解錠・送り直しの拒否・ロック・高機密の Vault（`res/selftest-policy.json`）の承認を確かめる。配布物には入れない |
 
 `enroll` の動き（`crate::installer::enroll_action`）：
 
