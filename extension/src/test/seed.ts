@@ -9,7 +9,7 @@ import { fromBase64Url, jsonBytes, randomBytes, randomId, toBase64Url, utf8 } fr
 import type { ItemPayload } from "@web/vault/types";
 import { KdfFirstStage, format_secret_key, generate_master_kdf_salt, generate_secret_key, type Keyring } from "@web/wasm";
 
-export type SeedVault = { name: string; items: { title: string; username: string; password: string }[] };
+export type SeedVault = { name: string; items: { title: string; username: string; password: string; urls?: string[] }[] };
 
 export type Seeded = {
   email: string;
@@ -21,7 +21,7 @@ export type Seeded = {
   other: OtherDevice;
 };
 
-export function loginPayload(title: string, username: string, password: string): ItemPayload {
+export function loginPayload(title: string, username: string, password: string, urls = ["https://example.com/login"]): ItemPayload {
   return {
     schema_version: 1,
     kind: "login",
@@ -34,7 +34,7 @@ export function loginPayload(title: string, username: string, password: string):
         fields: [
           { name: "username", value: username, type: "text", protected: false },
           { name: "password", value: password, type: "hidden", protected: true },
-          { name: "url", value: "https://example.com/login", type: "url", protected: false },
+          ...urls.map((value) => ({ name: "url", value, type: "url", protected: false })),
         ],
       },
     ],
@@ -189,7 +189,7 @@ export async function seedAccount(baseUrl: string, email: string, password: stri
     const items = [];
     for (const item of spec.items) {
       const itemId = randomId();
-      const bytes = jsonBytes(loginPayload(item.title, item.username, item.password));
+      const bytes = jsonBytes(loginPayload(item.title, item.username, item.password, item.urls));
       await api.createItem(id, {
         id: itemId,
         encrypted_payload: keyring.encrypt_item(id, itemId, 1n, bytes),

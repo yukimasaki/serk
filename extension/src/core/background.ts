@@ -22,6 +22,17 @@ export function startBackground(): void {
     clearLockSchedule: () => void chrome.alarms.clear(LOCK_ALARM),
     hasHostPermission: (origin) => chrome.permissions.contains({ origins: [hostPermission(origin)] }),
     deviceName: "Chrome 拡張",
+    pages: {
+      async getAllFrames(tabId) {
+        try {
+          return (await chrome.webNavigation.getAllFrames({ tabId })) ?? null;
+        } catch {
+          return null;
+        }
+      },
+      // 控えたドキュメントにだけ届くよう、`documentId` を付けて送る（ADR 0014 の 4）。
+      send: (tabId, frameId, documentId, message) => chrome.tabs.sendMessage(tabId, message, { frameId, documentId }),
+    },
   });
 
   const extensionOrigin = new URL(chrome.runtime.getURL("/")).origin;

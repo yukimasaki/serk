@@ -23,12 +23,16 @@ import { COST_LOWERED, COST_OUT_OF_RANGE, UserError, readMasterState } from "@we
 import { KnownRevisions } from "@web/vault/knownRevisions";
 import type { ItemPayload, VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
+import { match_item } from "@web/wasm/pkg/serk_wasm.js";
+import { Autofill, type FillableItem, type ItemSource, type Pages } from "./autofill/autofill";
+import { loginValues } from "./autofill/match";
 import { ChromeKnownStorage } from "./knownStore";
 import type { CandidateView, ItemView, LoginRequest, Request, Response, Status, VaultView, View } from "./messages";
 import { normalizeServerUrl } from "./serverUrl";
 import {
   AUTO_LOCK_CHOICES,
   LOCAL_ACCOUNT,
+  LOCAL_ITEM_OPTIONS,
   LOCAL_REVOCATIONS,
   LOCAL_SETTINGS,
   SESSION_ACCESS_TOKEN,
@@ -36,10 +40,12 @@ import {
   SESSION_UNLOCK,
   knownKey,
   parseAccount,
+  parseItemOptions,
   parseRevocations,
   parseSettings,
   parseUnlock,
   restrictAccess,
+  type ItemOptions,
   type RestrictableArea,
   type StoredAccount,
   type StoredSettings,
@@ -59,7 +65,20 @@ export type Platform = {
   /** サーバの origin へのアクセスが許可されているか（`chrome.permissions`）。 */
   hasHostPermission(origin: string): Promise<boolean>;
   deviceName: string;
+  /** タブのフレームと content script（候補の表示と入力。ADR 0014 の 4）。 */
+  pages?: Pages;
+  /** 候補の ID を作る（テストでは差し替える）。 */
+  newId?: () => string;
 };
+
+const NO_PAGES: Pages = {
+  getAllFrames: async () => null,
+  send: async () => {
+    throw new Error("no pages");
+  },
+};
+
+const DEFAULT_ITEM_OPTIONS: ItemOptions = { fillOnly: false, hostOnly: false };
 
 /** 選ぶ画面を開いたままにできる時間。過ぎたら、開いた鍵と普通のセッションを捨てる。 */
 export const SELECTING_TIMEOUT_MS = 5 * 60 * 1000;
@@ -83,6 +102,7 @@ export const ROLLBACK = "サーバが古いデータを返しました。その�
 export const VAULT_MISSING = "選んだ Vault が見つかりません。削除されたか作り直されています。Vault を選び直してください。";
 export const UNDECRYPTABLE = "復号できないアイテムがあります。";
 export const NO_VAULT = "開ける Vault がありません。Vault を選び直してください。";
+export const ITEM_NOT_FOUND = "アイテムが見つかりません。";
 
 type Selecting = {
   api: ApiClient;
@@ -178,9 +198,22 @@ export class Controller {
   private memoryRevocations: PendingRevocation[] = [];
   /** 失効を送っている最中のリフレッシュトークン。 */
   private sending = new Set<string>();
+  /** アイテムごとの入力の設定（`chrome.storage.local`）。 */
+  private itemOptions = new Map<string, ItemOptions>();
+  private readonly autofill: Autofill;
+  private readonly itemSource: ItemSource = {
+    fillable: () => this.fillable(),
+    epoch: () => this.epoch,
+  };
 
   constructor(platform: Platform) {
     this.platform = platform;
+    this.autofill = new Autofill(
+      platform.pages ?? NO_PAGES,
+      (urls, hostOnly, frames) => match_item(urls, hostOnly, frames),
+      platform.newId ?? (() => crypto.randomUUID()),
+      () => platform.now(),
+    );
   }
 
   // ---- 起動 ----
@@ -202,8 +235,9 @@ export class Controller {
     const { local, session } = this.platform;
     await restrictAccess(local, session);
     await this.platform.loadWasm();
-    const got = await local.get([LOCAL_ACCOUNT, LOCAL_SETTINGS]);
+    const got = await local.get([LOCAL_ACCOUNT, LOCAL_SETTINGS, LOCAL_ITEM_OPTIONS]);
     this.settings = parseSettings(got[LOCAL_SETTINGS]);
+    this.itemOptions = parseItemOptions(got[LOCAL_ITEM_OPTIONS]);
     this.account = parseAccount(got[LOCAL_ACCOUNT]);
     if (this.account) {
       await this.openKnown(this.account);
@@ -300,6 +334,18 @@ export class Controller {
         case "setAutoLock":
           await this.setAutoLock(req.minutes);
           break;
+        case "candidates":
+          // ロック中は対象のアイテムが無い（`fillable` が `null`）ので、候補は空になる。
+          await this.autofill.candidates(req.tabId, this.itemSource);
+          break;
+        case "fill": {
+          if (!this.keyring) throw new UserError("ロックされています。");
+          const outcome = await this.autofill.fill(req.candidateId, this.itemSource);
+          return { ok: true, view: this.view(), done: outcome.done, ...(outcome.message ? { message: outcome.message } : {}) };
+        }
+        case "setItemOptions":
+          await this.setItemOptions(req.vaultId, req.itemId, { fillOnly: req.fillOnly, hostOnly: req.hostOnly });
+          break;
       }
       return { ok: true, view: this.view() };
     } catch (err) {
@@ -357,7 +403,8 @@ export class Controller {
     for (const item of this.items.values()) {
       if (item.trashed) continue;
       counts.set(item.vaultId, (counts.get(item.vaultId) ?? 0) + 1);
-      items.push({ vaultId: item.vaultId, id: item.id, title: item.payload.title, kind: item.payload.kind });
+      const options = this.optionsOf(item.vaultId, item.id);
+      items.push({ vaultId: item.vaultId, id: item.id, title: item.payload.title, kind: item.payload.kind, ...options });
     }
     items.sort((a, b) => a.title.localeCompare(b.title, "ja"));
     const vaults: VaultView[] =
@@ -380,7 +427,41 @@ export class Controller {
       items,
       notices: [...this.notices],
       syncing: this.pendingSyncs > 0,
+      matches: this.keyring ? this.autofill.matches() : [],
     };
+  }
+
+  // ---- 候補と入力 ----
+
+  private optionsOf(vaultId: string, itemId: string): ItemOptions {
+    return this.itemOptions.get(itemKey(vaultId, itemId)) ?? DEFAULT_ITEM_OPTIONS;
+  }
+
+  /** 入力の対象にできるアイテム：解錠中の、ゴミ箱に無いログインのアイテム（開けない Vault のアイテムは捨ててある）。 */
+  private fillable(): FillableItem[] | null {
+    if (!this.keyring) return null;
+    const out: FillableItem[] = [];
+    for (const item of this.items.values()) {
+      if (item.trashed) continue;
+      const login = loginValues(item.payload);
+      if (!login) continue;
+      out.push({ vaultId: item.vaultId, id: item.id, title: item.payload.title, login, ...this.optionsOf(item.vaultId, item.id) });
+    }
+    return out;
+  }
+
+  private async setItemOptions(vaultId: string, itemId: string, options: ItemOptions): Promise<void> {
+    if (!this.keyring) throw new UserError("ロックされています。");
+    const key = itemKey(vaultId, itemId);
+    if (!this.items.has(key)) throw new UserError(ITEM_NOT_FOUND);
+    if (options.fillOnly === DEFAULT_ITEM_OPTIONS.fillOnly && options.hostOnly === DEFAULT_ITEM_OPTIONS.hostOnly) {
+      this.itemOptions.delete(key);
+    } else {
+      this.itemOptions.set(key, { ...options });
+    }
+    // 候補を出したあとに設定が変わったら、候補を出し直してもらう（入れる直前にも、今の設定で照合し直す）。
+    this.autofill.clear();
+    await this.platform.local.set({ [LOCAL_ITEM_OPTIONS]: Object.fromEntries(this.itemOptions) });
   }
 
   // ---- ログインと選ぶ画面 ----
@@ -810,6 +891,7 @@ export class Controller {
   }
 
   private resetUnlocked(): void {
+    this.autofill.clear();
     if (this.keyring) {
       this.keyring.clear();
       this.keyring.free();
@@ -839,7 +921,8 @@ export class Controller {
     const pending = account?.refreshToken
       ? await this.addRevocation(account.serverUrl, { accessToken: access, refreshToken: account.refreshToken }, true)
       : null;
-    await this.platform.local.remove([LOCAL_ACCOUNT]);
+    this.itemOptions = new Map();
+    await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS]);
     await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
     if (pending) await this.sendOne(pending);
   }

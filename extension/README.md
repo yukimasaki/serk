@@ -1,12 +1,13 @@
 # serk の Chrome 拡張
 
-serk のログイン情報をブラウザで使うための拡張です。設計は [ADR 0014](../docs/adr/0014-browser-extension-scope-and-threat-model.md) にあります。今の段（#110）では、ログイン、拡張で使う Vault の選択、ロックの解除、選んだ Vault の同期、ロックまでができます。サイトへの入力は #111 で足します。
+serk のログイン情報をブラウザで使うための拡張です。設計は [ADR 0014](../docs/adr/0014-browser-extension-scope-and-threat-model.md) にあります。ログイン、拡張で使う Vault の選択、ロックの解除、選んだ Vault の同期、ロック（#110）と、開いているページに合うログイン情報を候補に出し、選ぶと入力して送信すること（#111）ができます。ページの中に出す部品は後の段です。
 
 ## 作り
 
-- `src/core/`：service worker の処理（WXT に依らない）。`controller.ts` がログイン・選択・解錠・同期・ロックを持つ
+- `src/core/`：service worker の処理（WXT に依らない）。`controller.ts` がログイン・選択・解錠・同期・ロックを持つ。`autofill/` が候補（フレームの列を `serk-wasm` の `match_item` に照らす）と、入力の前の照合を持つ
+- `src/content/`：content script の処理。鍵も値も持たず、入力欄を探して送り先を答え、渡された値を入れ、照合した送り先に固定して送る
 - `src/ui/`：ポップアップの画面（React と Tailwind。見た目は #93 で決める）
-- `src/entrypoints/`：WXT の入口（service worker とポップアップ）
+- `src/entrypoints/`：WXT の入口（service worker・ポップアップ・content script）
 - WebUI と同じコード（API のクライアント、鍵導出の検査、確認済みの基準、`serk-wasm`）は、写さずに `@web`（`../web/src`）から読む
 
 鍵は service worker の WASM の中（`serk-wasm` の鍵束）にだけ持ち、ポップアップには渡しません。
@@ -23,7 +24,7 @@ bun run lint
 bun run test        # Vitest
 ```
 
-e2e は、ビルドした拡張を Chromium に読み込ませ、手元の `serk-server`（空の SQLite）に対して、ログインからロックまでを通します。
+e2e は、ビルドした拡張を Chromium に読み込ませ、手元の `serk-server`（空の SQLite）に対して、ログインからロックまでを通します。候補と入力は、確かめ用のサイト（`e2e/site.ts`。`*.test` のホスト名を手元に向ける）のログインのページで確かめます。
 
 ```bash
 cargo build -p serk-server     # リポジトリのルートで
@@ -38,3 +39,4 @@ bun run e2e
 2. Chrome で `chrome://extensions` を開き、「デベロッパー モード」を有効にする
 3. 「パッケージ化されていない拡張機能を読み込む」で `.output/chrome-mv3` を選ぶ
 4. ツールバーの拡張のアイコンからポップアップを開き、サーバの URL・メールアドレス・マスターパスワード・Secret Key を入れてログインする（サーバへのアクセスを求める画面が出たら許可する）
+5. ログイン情報のアイテム（URL を入れたもの）があるサイトのログインのページを開き、ポップアップ（または Alt+Shift+L）で候補を選ぶと、入力して送信する。アイテムの「入力のみ」にチェックを入れると、送信しない

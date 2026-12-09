@@ -17,6 +17,7 @@ function view(patch: Partial<View>): View {
     items: [],
     notices: [],
     syncing: false,
+    matches: [],
     ...patch,
   };
 }
@@ -35,6 +36,8 @@ function bridge(responses: (req: Request) => Response): Bridge & { sent: Request
       hosts.push(origin);
       return true;
     }),
+    activeTab: vi.fn(async () => 7),
+    close: vi.fn(),
   };
 }
 
@@ -80,5 +83,59 @@ describe("App", () => {
     render(<App bridge={b} />);
     expect(await screen.findByRole("alert")).toHaveTextContent("サーバに接続できません。");
     expect(screen.getByRole("status")).toHaveTextContent("端末がロックされたため");
+  });
+  describe("候補", () => {
+    const match = { id: "c1", title: "Example", host: "login.example.com", insecure: false, submit: true };
+    const item = { vaultId: "v1", id: "i1", title: "Example", kind: "login", fillOnly: false, hostOnly: false };
+    const unlocked = (patch: Partial<View> = {}) => view({ status: "unlocked", items: [item], ...patch });
+
+    it("解錠中は、選んでいるタブの候補を求め、選ぶと入れて閉じる", async () => {
+      const b = bridge((req) =>
+        req.type === "candidates" ? { ok: true, view: unlocked({ matches: [match] }) } : req.type === "fill" ? { ok: true, done: true, view: unlocked() } : { ok: true, view: unlocked() },
+      );
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Example を入力して送信" }));
+      await waitFor(() => expect(b.close).toHaveBeenCalled());
+      expect(b.sent.filter((r) => r.type === "candidates")).toEqual([{ type: "candidates", tabId: 7 }]);
+      expect(b.sent.at(-1)).toEqual({ type: "fill", candidateId: "c1" });
+    });
+
+    it("求めているあいだは「一致しない」と出さず、求めたあとに出す", async () => {
+      let resolve: (r: Response) => void = () => undefined;
+      const b = bridge(() => ({ ok: true, view: unlocked() }));
+      b.send = vi.fn(async (req: Request): Promise<Response> => {
+        b.sent.push(req);
+        if (req.type === "candidates") return new Promise<Response>((r) => (resolve = r));
+        return { ok: true, view: unlocked() };
+      });
+      render(<App bridge={b} />);
+      expect(await screen.findByText("確認中…")).toBeInTheDocument();
+      expect(screen.queryByText("一致するログイン情報はありません。")).toBeNull();
+      resolve({ ok: true, view: unlocked() });
+      expect(await screen.findByText("一致するログイン情報はありません。")).toBeInTheDocument();
+    });
+
+    it("入れたが送らなかったときは、閉じずに理由を出す。http なら印を出す", async () => {
+      const b = bridge((req) =>
+        req.type === "candidates"
+          ? { ok: true, view: unlocked({ matches: [{ ...match, insecure: true }] }) }
+          : req.type === "fill"
+            ? { ok: true, done: false, message: "入力しました。送信先が変わったため、送信していません。", view: unlocked() }
+            : { ok: true, view: unlocked() },
+      );
+      render(<App bridge={b} />);
+      expect(await screen.findByText("暗号化されていない接続")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Example を入力して送信" }));
+      expect(await screen.findByRole("status")).toHaveTextContent("送信していません");
+      expect(b.close).not.toHaveBeenCalled();
+    });
+
+    it("「入力のみ」を変えると保存し、候補を求め直す", async () => {
+      const b = bridge(() => ({ ok: true, view: unlocked() }));
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByLabelText("Example：入力のみ（送信しない）"));
+      await waitFor(() => expect(b.sent.filter((r) => r.type === "candidates")).toHaveLength(2));
+      expect(b.sent).toContainEqual({ type: "setItemOptions", vaultId: "v1", itemId: "i1", fillOnly: true, hostOnly: false });
+    });
   });
 });

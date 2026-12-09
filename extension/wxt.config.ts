@@ -12,8 +12,15 @@ export default defineConfig({
   manifest: {
     name: "serk",
     description: "serk のログイン情報を使うためのブラウザ拡張",
-    minimum_chrome_version: "120",
-    permissions: ["storage", "alarms", "idle"],
+    // 127 で Mutation Events が既定で無くなった（写しを作って送るあいだに、ページの同期の処理が走らない。ADR 0014 の 4）。
+    minimum_chrome_version: "127",
+    // webNavigation：候補を出すフレームと、トップから入力欄までのフレームの URL・ドキュメントの ID を、
+    // content script の申告ではなくブラウザから取る（ADR 0014 の 4）。
+    permissions: ["storage", "alarms", "idle", "webNavigation"],
+    // ポップアップ（候補）をキーボードで開く。ページの DOM の外で選ばせる（ADR 0014 の 4）。
+    commands: {
+      _execute_action: { suggested_key: { default: "Alt+Shift+L" } },
+    },
     // サーバの URL は利用者が入れるので、ログインのときにその origin だけを求める。
     optional_host_permissions: ["https://*/*", "http://localhost/*", "http://127.0.0.1/*", "http://[::1]/*"],
     content_security_policy: {

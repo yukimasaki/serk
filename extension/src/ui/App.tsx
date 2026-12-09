@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
-import type { Request, View } from "../core/messages";
+import type { MatchView, Request, Response, View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
 import type { Bridge } from "./bridge";
@@ -13,24 +13,64 @@ export function App({ bridge }: { bridge: Bridge }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [reselect, setReselect] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
 
-  const send = useCallback(
-    async (req: Request): Promise<boolean> => {
+  const sendFull = useCallback(
+    async (req: Request): Promise<Response | null> => {
       setBusy(true);
       setError(null);
+      setMessage(null);
       try {
         const res = await bridge.send(req);
         setView(res.view);
         if (!res.ok) setError(res.error);
-        return res.ok;
+        else if (res.message) setMessage(res.message);
+        return res;
       } catch {
         setError("拡張と通信できません。");
-        return false;
+        return null;
       } finally {
         setBusy(false);
       }
     },
     [bridge],
+  );
+  const send = useCallback(async (req: Request): Promise<boolean> => (await sendFull(req))?.ok ?? false, [sendFull]);
+
+  // 解錠しているあいだ、開いているタブの候補を求める（ポップアップを開いたとき・解錠したとき）。
+  const unlocked = view?.status === "unlocked";
+  // アイテムの設定を変えると、service worker は候補を捨てるので、出し直す。
+  const [refresh, setRefresh] = useState(0);
+  // 候補を求め終えた回（求めているあいだは「一致しない」と出さない）。
+  const [checkedRun, setCheckedRun] = useState<number | null>(null);
+  const checked = checkedRun === refresh;
+  useEffect(() => {
+    if (!unlocked) return;
+    let active = true;
+    bridge
+      .activeTab()
+      .then((tabId) => (tabId === null || !active ? null : bridge.send({ type: "candidates", tabId })))
+      .then(
+        (res) => {
+          if (!active) return;
+          if (res) setView(res.view);
+          setCheckedRun(refresh);
+        },
+        () => {
+          if (active) setCheckedRun(refresh);
+        },
+      );
+    return () => {
+      active = false;
+    };
+  }, [bridge, unlocked, refresh]);
+
+  const fill = useCallback(
+    async (candidateId: string) => {
+      const res = await sendFull({ type: "fill", candidateId });
+      if (res?.ok && res.done) bridge.close();
+    },
+    [bridge, sendFull],
   );
 
   // ポップアップを開いたら、今の状態を読む（開いたことは操作として数える）。
@@ -100,7 +140,18 @@ export function App({ bridge }: { bridge: Bridge }) {
       </>
     );
   } else {
-    body = <Unlocked view={view} busy={busy} send={send} onReselect={() => setReselect(true)} />;
+    body = (
+      <>
+        <Matches matches={view.matches} checked={checked} busy={busy} onFill={(id) => void fill(id)} />
+        <Unlocked
+          view={view}
+          busy={busy}
+          send={send}
+          onReselect={() => setReselect(true)}
+          onOptions={(req) => void send(req).then(() => setRefresh((n) => n + 1))}
+        />
+      </>
+    );
   }
 
   return (
@@ -113,6 +164,11 @@ export function App({ bridge }: { bridge: Bridge }) {
       {error && (
         <p className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800" role="alert">
           {error}
+        </p>
+      )}
+      {message && (
+        <p className="mb-2 rounded bg-amber-50 p-2 text-sm text-amber-900" role="status">
+          {message}
         </p>
       )}
       {body}
@@ -278,7 +334,49 @@ function UnlockForm(props: { view: View; busy: boolean; onSubmit: (password: str
   );
 }
 
-function Unlocked(props: { view: View; busy: boolean; send: (req: Request) => Promise<boolean>; onReselect: () => void }) {
+function Matches(props: { matches: MatchView[]; checked: boolean; busy: boolean; onFill: (id: string) => void }) {
+  return (
+    <section className="mb-3" aria-label="このページのログイン情報">
+      <h2 className="mb-1 text-sm font-semibold">このページのログイン情報</h2>
+      {!props.checked ? (
+        <p className="text-sm text-gray-600">確認中…</p>
+      ) : props.matches.length === 0 ? (
+        <p className="text-sm text-gray-600">一致するログイン情報はありません。</p>
+      ) : (
+        <ul aria-label="候補">
+          {props.matches.map((m, i) => (
+            <li key={m.id} className="mb-1 flex items-center justify-between gap-2 text-sm">
+              <span className="min-w-0">
+                <span className="block truncate">{m.title}</span>
+                <span className="block truncate font-mono text-xs text-gray-600">{m.host}</span>
+                {m.insecure && <span className="block text-xs text-red-800">暗号化されていない接続</span>}
+              </span>
+              <button
+                type="button"
+                className={button}
+                disabled={props.busy}
+                // 最初の候補にフォーカスを置き、ショートカットで開いたあと Enter で入れられるようにする。
+                autoFocus={i === 0}
+                aria-label={`${m.title} を${m.submit ? "入力して送信" : "入力"}`}
+                onClick={() => props.onFill(m.id)}
+              >
+                {m.submit ? "入力して送信" : "入力"}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function Unlocked(props: {
+  view: View;
+  busy: boolean;
+  send: (req: Request) => Promise<boolean>;
+  onReselect: () => void;
+  onOptions: (req: Extract<Request, { type: "setItemOptions" }>) => void;
+}) {
   const { view, busy, send } = props;
   const needsUnlock = view.vaults.some((v) => v.state === "needsUnlock");
   const stateLabel: Record<string, string> = { needsUnlock: "要ロック解除", rollback: "古いデータ", missing: "見つかりません" };
@@ -300,6 +398,30 @@ function Unlocked(props: { view: View; busy: boolean; send: (req: Request) => Pr
         {view.items.map((i) => (
           <li key={`${i.vaultId}/${i.id}`} className="border-b border-gray-100 py-1 text-sm">
             {i.title}
+            {i.kind === "login" && (
+              <span className="mt-0.5 flex gap-3 text-xs text-gray-700">
+                <label className="flex items-center gap-1">
+                  <input
+                    type="checkbox"
+                    checked={i.fillOnly}
+                    disabled={busy}
+                    aria-label={`${i.title}：入力のみ（送信しない）`}
+                    onChange={(e) => props.onOptions({ type: "setItemOptions", vaultId: i.vaultId, itemId: i.id, fillOnly: e.target.checked, hostOnly: i.hostOnly })}
+                  />
+                  入力のみ
+                </label>
+                <label className="flex items-center gap-1">
+                  <input
+                    type="checkbox"
+                    checked={i.hostOnly}
+                    disabled={busy}
+                    aria-label={`${i.title}：ホストが完全に一致するときだけ`}
+                    onChange={(e) => props.onOptions({ type: "setItemOptions", vaultId: i.vaultId, itemId: i.id, fillOnly: i.fillOnly, hostOnly: e.target.checked })}
+                  />
+                  ホストの完全一致のみ
+                </label>
+              </span>
+            )}
           </li>
         ))}
       </ul>
