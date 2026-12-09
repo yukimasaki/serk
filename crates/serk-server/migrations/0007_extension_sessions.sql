@@ -20,3 +20,6 @@ CREATE TABLE session_vault_scopes (
 -- 全件の取り直しの継続トークンを、取り直しを始めたときの Vault の絞り（`vault_ids` を並べ替えて
 -- `,` でつないだもの）に結び付ける。NULL は絞らない取り直し。別の絞りの続きには使えない。
 ALTER TABLE sync_continuations ADD COLUMN vault_filter TEXT;
+
+-- Vault で絞った差分同期の境目を、Vault ごとに索引だけで決めるための索引。
+CREATE INDEX tombstones_user_vault_change ON tombstones (user_id, vault_id, change_seq);

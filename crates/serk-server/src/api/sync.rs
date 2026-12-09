@@ -50,7 +50,8 @@
 //! 記録も届く）。カーソルは絞らないときと同じユーザー単位の番号で、絞りを変えるときは全件
 //! （`since=0`）を取り直す。継続トークンは、取り直しを始めたときの絞りでだけ使える。絞らないときの
 //! 応答は変わらない。拡張用のセッションは `vault_ids` が必須で、範囲の Vault だけを指定でき
-//! （`api::scope`）、範囲を記録したときと同じ `generation` の Vault だけが入る。
+//! （`api::scope`）、範囲を記録したときと同じ `generation` の Vault だけが入る。削除の記録は
+//! `generation` を持たないので、同じ ID で作り直した Vault の記録も ID で届く（暗号文は届かない）。
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -99,13 +100,17 @@ impl VaultFilter {
         };
         let mut ids: Vec<String> = Vec::new();
         for id in raw.split(',') {
-            if validate_id(id).is_err() || ids.len() >= MAX_VAULT_FILTER {
+            // 重なりを除く前でも、上限の何倍もの長さの指定は読まない。
+            if validate_id(id).is_err() || ids.len() >= MAX_VAULT_FILTER * 4 {
                 return Err(ApiError::BadRequest("invalid_vault_ids"));
             }
             ids.push(id.to_owned());
         }
         ids.sort();
         ids.dedup();
+        if ids.len() > MAX_VAULT_FILTER {
+            return Err(ApiError::BadRequest("invalid_vault_ids"));
+        }
         Ok(Some(Self(ids)))
     }
 
@@ -196,7 +201,7 @@ pub struct SyncResponse {
 ///
 /// どれも `ROW_OVERHEAD`・`user_id`・`since`・件数の上限を順に受け取る。
 ///
-/// Vault で絞るときは、[`filtered_boundary_queries`] を使う。
+/// Vault で絞るときは、[`FILTERED_VAULT_QUERIES`] などを使う。
 const BOUNDARY_QUERIES: [&str; 4] = [
     "SELECT sync_cursor AS seq, data_bytes + ? AS size FROM vaults
          WHERE user_id = ? AND sync_cursor > ? ORDER BY sync_cursor LIMIT ?",
@@ -210,46 +215,21 @@ const BOUNDARY_QUERIES: [&str; 4] = [
 
 /// Vault で絞った、ページの境目を決めるクエリ。
 ///
-/// どれも `ROW_OVERHEAD`・`user_id`・`since`・絞りの値（Vault の内部キーか ID）・件数の上限を順に
-/// 受け取る。2 つ目の値は、そのクエリの絞りに使うもの（`true` なら ID、`false` なら内部キー）。
-fn filtered_boundary_queries(pks: usize, ids: usize) -> [(String, bool); 4] {
-    let p = placeholders(pks);
-    let i = placeholders(ids);
-    [
-        (
-            format!(
-                "SELECT sync_cursor AS seq, data_bytes + ? AS size FROM vaults
-                 WHERE user_id = ? AND sync_cursor > ? AND pk IN ({p})
-                 ORDER BY sync_cursor LIMIT ?"
-            ),
-            false,
-        ),
-        (
-            format!(
-                "SELECT generation AS seq, data_bytes + ? AS size FROM vaults
-                 WHERE user_id = ? AND generation > ? AND pk IN ({p})
-                 ORDER BY generation LIMIT ?"
-            ),
-            false,
-        ),
-        (
-            format!(
-                "SELECT version AS seq, payload_bytes + ? AS size FROM items
-                 WHERE user_id = ? AND version > ? AND vault_pk IN ({p})
-                 ORDER BY version LIMIT ?"
-            ),
-            false,
-        ),
-        (
-            format!(
-                "SELECT change_seq AS seq, ? AS size FROM tombstones
-                 WHERE user_id = ? AND change_seq > ? AND vault_id IN ({i})
-                 ORDER BY change_seq LIMIT ?"
-            ),
-            true,
-        ),
-    ]
-}
+/// どれも `ROW_OVERHEAD`・絞りの値・`since`・件数の上限を順に受け取る。Vault の行は内部キーで
+/// 引く（1 つの Vault に 1 行なので、主キーで引くだけ）。アイテムと削除の記録は、Vault ごとに
+/// 1 本ずつ索引（`items_vault_version`・`tombstones_user_vault_change`）を番号順に読み、
+/// [`merge_sources`] でまとめる。ユーザーのほかの Vault の行は読まない。
+const FILTERED_VAULT_QUERIES: [&str; 2] = [
+    "SELECT sync_cursor AS seq, data_bytes + ? AS size FROM vaults
+         WHERE pk = ? AND sync_cursor > ? LIMIT ?",
+    "SELECT generation AS seq, data_bytes + ? AS size FROM vaults
+         WHERE pk = ? AND generation > ? LIMIT ?",
+];
+const FILTERED_ITEM_QUERY: &str = "SELECT version AS seq, payload_bytes + ? AS size FROM items
+         WHERE vault_pk = ? AND version > ? ORDER BY version LIMIT ?";
+/// 削除の記録の境目（`ROW_OVERHEAD`・`user_id`・Vault の ID・`since`・件数の上限）。
+const FILTERED_TOMBSTONE_QUERY: &str = "SELECT change_seq AS seq, ? AS size FROM tombstones
+         WHERE user_id = ? AND vault_id = ? AND change_seq > ? ORDER BY change_seq LIMIT ?";
 
 pub async fn sync(
     State(state): State<AppState>,
@@ -329,7 +309,7 @@ pub async fn sync(
         Some(f) => Some(resolve_filter(&mut tx, &user, f).await?),
         None => None,
     };
-    let mut sources = Vec::with_capacity(4);
+    let mut sources = Vec::new();
     match &resolved {
         None => {
             for sql in BOUNDARY_QUERIES {
@@ -344,21 +324,28 @@ pub async fn sync(
             }
         }
         Some(r) => {
-            for (sql, by_id) in filtered_boundary_queries(r.vault_pks.len(), r.vault_ids.len()) {
-                let mut query = sqlx::query_as::<_, Candidate>(&sql)
+            for pk in &r.vault_pks {
+                for sql in FILTERED_VAULT_QUERIES.iter().chain([&FILTERED_ITEM_QUERY]) {
+                    let rows: Vec<Candidate> = sqlx::query_as(sql)
+                        .bind(ROW_OVERHEAD)
+                        .bind(pk)
+                        .bind(q.since)
+                        .bind(limit_i64)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                    sources.push(rows);
+                }
+            }
+            for id in &r.vault_ids {
+                let rows: Vec<Candidate> = sqlx::query_as(FILTERED_TOMBSTONE_QUERY)
                     .bind(ROW_OVERHEAD)
                     .bind(user.user_id)
-                    .bind(q.since);
-                if by_id {
-                    for id in &r.vault_ids {
-                        query = query.bind(id);
-                    }
-                } else {
-                    for pk in &r.vault_pks {
-                        query = query.bind(pk);
-                    }
-                }
-                sources.push(query.bind(limit_i64).fetch_all(&mut *tx).await?);
+                    .bind(id)
+                    .bind(q.since)
+                    .bind(limit_i64)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                sources.push(rows);
             }
         }
     }
@@ -559,6 +546,44 @@ mod tests {
             !detail.iter().any(|d| d.contains("tombstones_user_change")),
             "{detail:?}"
         );
+    }
+
+    /// 絞った境目のクエリも、Vault の主キーか、Vault ごとの索引だけを読み、並べ替えをしない。
+    #[tokio::test]
+    async fn filtered_boundary_queries_read_only_per_vault_indexes() {
+        let pool = crate::db::connect_in_memory().await.unwrap();
+        let explain = |sql: String| {
+            let pool = pool.clone();
+            async move {
+                let plan: Vec<(i64, i64, i64, String)> =
+                    sqlx::query_as(&sql).fetch_all(&pool).await.unwrap();
+                plan.into_iter().map(|p| p.3).collect::<Vec<_>>()
+            }
+        };
+        for sql in FILTERED_VAULT_QUERIES {
+            let detail = explain(format!("EXPLAIN QUERY PLAN {}", sql.replace('?', "1"))).await;
+            assert!(
+                detail.iter().any(|d| d.contains("INTEGER PRIMARY KEY")),
+                "{sql}: {detail:?}"
+            );
+        }
+        for (sql, index) in [
+            (FILTERED_ITEM_QUERY, "COVERING INDEX items_vault_version"),
+            (
+                FILTERED_TOMBSTONE_QUERY,
+                "COVERING INDEX tombstones_user_vault_change",
+            ),
+        ] {
+            let detail = explain(format!("EXPLAIN QUERY PLAN {}", sql.replace('?', "1"))).await;
+            assert!(
+                detail.iter().any(|d| d.contains(index)),
+                "{sql}: {detail:?}"
+            );
+            assert!(
+                !detail.iter().any(|d| d.contains("TEMP B-TREE")),
+                "{sql}: {detail:?}"
+            );
+        }
     }
 
     /// 境目のクエリは、索引を番号順に読むだけで、表全体の並べ替え（一時 B-tree）をしない。

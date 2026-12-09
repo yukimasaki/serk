@@ -3847,7 +3847,20 @@ async fn sync_can_be_filtered_by_vault() {
     assert_eq!(items, ["a1", "b2"]);
     assert_eq!(all.body["deleted"].as_array().unwrap().len(), 3);
 
-    for bad in ["", "a,", "a/b", &vec!["v"; 101].join(",")] {
+    // 重なりは 1 件にまとめてから上限と照らす。
+    let dup = vec!["a"; 150].join(",");
+    let res = app
+        .call(
+            Method::GET,
+            &format!("/api/v1/sync?vault_ids={dup}"),
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let many: Vec<String> = (0..101).map(|i| format!("v{i}")).collect();
+    for bad in ["", "a,", "a/b", &many.join(",")] {
         let res = app
             .call(
                 Method::GET,
@@ -3974,4 +3987,109 @@ async fn continuation_is_bound_to_the_vault_filter() {
     // 同じ絞りなら続けられる。
     let res = send(format!("/api/v1/sync?since={next}&vault_ids=a"), cont).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+}
+
+/// 他人の拡張用のセッションの ID を `replaces` に入れても、そのセッションは失効しない。
+#[tokio::test]
+async fn replaces_does_not_touch_other_users_sessions() {
+    let app = app().await;
+    let (c1, t1) = signup(&app, "one@example.com").await;
+    let (c2, t2) = signup(&app, "two@example.com").await;
+    create_vault(&app, &c1, &t1, "a").await;
+    create_vault(&app, &c2, &t2, "b").await;
+    let theirs = issue_extension(&app, &t2, &["b"], None).await;
+    let their_id = theirs.body["session_id"].as_str().unwrap();
+    let their_access = theirs.body["access_token"].as_str().unwrap();
+    let mine = issue_extension(&app, &t1, &["a"], Some(their_id)).await;
+    assert_eq!(mine.status, StatusCode::CREATED, "{}", mine.raw);
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/b",
+            Some(their_access),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    // 自分の範囲に入れたつもりでも、他人の Vault の ID は無いものとして断る。
+    let res = issue_extension(&app, &t1, &["b"], None).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.raw);
+}
+
+/// HEAD は GET の route に回るが、拡張用のセッションの一覧には無いので断る。
+#[tokio::test]
+async fn extension_session_rejects_head() {
+    let app = app().await;
+    let (c, token) = signup(&app, "head@example.com").await;
+    create_vault(&app, &c, &token, "a").await;
+    let ext = issue_extension(&app, &token, &["a"], None).await;
+    let ext = ext.body["access_token"].as_str().unwrap();
+    let res = app
+        .call(Method::HEAD, "/api/v1/vaults/a", Some(ext), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+}
+
+/// Vault で絞った差分同期を 1 件ずつのページで取っても、絞りの Vault の変更を取りこぼさず、
+/// ほかの Vault の変更は入らない（2 つの Vault の変更が交互に並ぶとき）。
+#[tokio::test]
+async fn filtered_sync_pages_do_not_skip_changes() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 1,
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state),
+        pool,
+    };
+    let (c, token) = signup(&app, "pages@example.com").await;
+    let vk_a = create_vault(&app, &c, &token, "a").await;
+    let vk_b = create_vault(&app, &c, &token, "b").await;
+    let vk_c = create_vault(&app, &c, &token, "c").await;
+    let mut expected = Vec::new();
+    for i in 0..4 {
+        create_item(&app, &token, &vk_a, "a", &format!("a{i}"), "x").await;
+        create_item(&app, &token, &vk_b, "b", &format!("b{i}"), "x").await;
+        create_item(&app, &token, &vk_c, "c", &format!("c{i}"), "x").await;
+        expected.push(format!("a{i}"));
+        expected.push(format!("c{i}"));
+    }
+    expected.sort();
+    let mut since = 0;
+    let mut items = Vec::new();
+    let mut pages = 0;
+    loop {
+        let res = app
+            .call(
+                Method::GET,
+                &format!("/api/v1/sync?since={since}&vault_ids=a,c"),
+                Some(&token),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        let cursor = res.body["cursor"].as_i64().unwrap();
+        assert!(cursor > since || !res.body["has_more"].as_bool().unwrap());
+        items.extend(ids(&res.body, "items"));
+        for v in ids(&res.body, "vaults") {
+            assert!(v == "a" || v == "c", "{v}");
+        }
+        since = cursor;
+        pages += 1;
+        if !res.body["has_more"].as_bool().unwrap() {
+            break;
+        }
+    }
+    items.sort();
+    items.dedup();
+    assert_eq!(items, expected);
+    assert!(pages > 4, "{pages}");
 }
