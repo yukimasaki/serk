@@ -124,11 +124,22 @@ export function ItemDetail({
       <PaneTopBar onBack={onClose} onClose={onClose}>
         {deleted ? (
           <>
-            <Button variant="tonal" data-detail-primary aria-disabled={busy || undefined} onClick={act(onRestore)}>
+            <Button
+              variant="tonal"
+              data-detail-primary
+              aria-disabled={busy || undefined}
+              className="aria-disabled:cursor-default aria-disabled:opacity-38"
+              onClick={act(onRestore)}
+            >
               <RestoreIcon data-icon="inline-start" />
               復元
             </Button>
-            <Button variant="text" className="text-error" aria-disabled={busy || undefined} onClick={act(onPurge)}>
+            <Button
+              variant="text"
+              aria-disabled={busy || undefined}
+              className="text-error aria-disabled:cursor-default aria-disabled:opacity-38"
+              onClick={act(onPurge)}
+            >
               完全に削除
             </Button>
           </>
@@ -136,16 +147,37 @@ export function ItemDetail({
           <>
             {payload && (
               <>
-                <Button variant="tonal" data-detail-primary onClick={onEdit}>
+                <Button
+                  variant="tonal"
+                  data-detail-primary
+                  aria-disabled={busy || undefined}
+                  className="aria-disabled:cursor-default aria-disabled:opacity-38"
+                  onClick={() => !busy && onEdit()}
+                >
                   <PencilIcon data-icon="inline-start" />
                   編集
                 </Button>
-                <Button variant="ghost" size="icon" aria-label="履歴" data-detail-history onClick={onHistory}>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label="履歴"
+                  data-detail-history
+                  aria-disabled={busy || undefined}
+                  className="aria-disabled:cursor-default aria-disabled:opacity-38"
+                  onClick={() => !busy && onHistory()}
+                >
                   <HistoryIcon />
                 </Button>
               </>
             )}
-            <Button variant="ghost" size="icon" aria-label="削除" aria-disabled={busy || undefined} onClick={act(onTrash)}>
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="削除"
+              aria-disabled={busy || undefined}
+              className="aria-disabled:cursor-default aria-disabled:opacity-38"
+              onClick={act(onTrash)}
+            >
               <TrashIcon />
             </Button>
           </>
