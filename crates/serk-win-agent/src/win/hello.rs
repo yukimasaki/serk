@@ -24,7 +24,7 @@ use windows::Win32::System::Threading::{
     CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, SetForegroundWindow};
 use windows::core::{Array, HSTRING, factory, w};
 use windows_future::IAsyncOperation;
 use zeroize::{Zeroize, Zeroizing};
@@ -291,9 +291,12 @@ const RETRY_POLL: Duration = Duration::from_millis(500);
 /// エージェントは前面のプロセスなので、`SetForegroundWindow` でほかのプロセスのウィンドウを
 /// 前面に出せる。
 ///
+/// ほかのアプリの Windows Hello を前面に出さないよう、呼び出しの前から開いていたダイアログは除き、
+/// 新しく開いたダイアログが 1 つに決まるときだけ前面に出す（2 つ以上なら、どれが serk のものか
+/// 分からないので何もしない）。
+///
 /// 弱点：ウィンドウクラスの名前は公開の仕様ではないので、OS の更新で変わると何もしなくなる。
-/// また、ほかのアプリの Windows Hello のダイアログが同時に出ていると、そちらを前面に出しうる
-/// （前面に出すだけで、応答はしない）。
+/// 呼び出しのあいだに、ほかのアプリが同時に Windows Hello を開いたときも何もしない。
 struct HelloForegrounder {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -306,9 +309,11 @@ impl HelloForegrounder {
         let thread = enabled
             .then(|| {
                 let stop = Arc::clone(&stop);
+                // 呼び出しの前から開いているダイアログ（ほかのアプリのもの）
+                let before = hello_dialogs();
                 thread::Builder::new()
                     .name("serk-hello-foreground".into())
-                    .spawn(move || foreground_loop(&stop))
+                    .spawn(move || foreground_loop(&stop, &before))
                     .ok()
             })
             .flatten();
@@ -325,15 +330,33 @@ impl Drop for HelloForegrounder {
     }
 }
 
-fn foreground_loop(stop: &AtomicBool) {
+/// 開いている Windows Hello のダイアログ（トップレベルのウィンドウ）。
+fn hello_dialogs() -> Vec<isize> {
+    let mut found = Vec::new();
+    let mut after: Option<HWND> = None;
+    // SAFETY: クラス名は静的な文字列。列挙するだけ
+    while let Ok(hwnd) = unsafe { FindWindowExW(None, after, HELLO_DIALOG_CLASS, None) } {
+        if hwnd.is_invalid() || found.len() >= 64 {
+            break;
+        }
+        found.push(hwnd.0 as isize);
+        after = Some(hwnd);
+    }
+    found
+}
+
+fn foreground_loop(stop: &AtomicBool, before: &[isize]) {
     let started = Instant::now();
     let mut found = false;
     while !stop.load(Ordering::Acquire) {
-        // SAFETY: クラス名は静的な文字列。見つけたウィンドウを前面に出すだけ
-        if let Ok(hwnd) = unsafe { FindWindowW(HELLO_DIALOG_CLASS, None) } {
+        let new: Vec<isize> = hello_dialogs()
+            .into_iter()
+            .filter(|h| !before.contains(h))
+            .collect();
+        if let [only] = new[..] {
             found = true;
             // SAFETY: 見つけたウィンドウが閉じていれば失敗するだけ
-            let _ = unsafe { SetForegroundWindow(hwnd) };
+            let _ = unsafe { SetForegroundWindow(HWND(only as *mut core::ffi::c_void)) };
         }
         let wait = if found || started.elapsed() >= FIRST_POLL_FOR {
             RETRY_POLL

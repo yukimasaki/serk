@@ -18,7 +18,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, S_FALSE, S_OK, WPARAM};
 use windows::Win32::UI::Controls::{
@@ -28,9 +28,9 @@ use windows::Win32::UI::Controls::{
     TaskDialogIndirect,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetForegroundWindow, HWND_TOPMOST,
-    IDCANCEL, PostMessageW, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
-    SetWindowPos,
+    FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetForegroundWindow, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDCANCEL, PostMessageW, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
+    SetForegroundWindow, SetWindowPos,
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR};
 
@@ -72,6 +72,8 @@ struct State<T: Send + 'static> {
     finished: Arc<AtomicBool>,
     /// 閉じた理由（拒否・時間切れ）。
     denied: Option<&'static str>,
+    /// ウィンドウを作った時刻（承認のボタンの時点で時間切れを確かめる）。
+    created: Option<Instant>,
     /// 本人確認のあいだの見出し（ウィンドウが閉じるまで生かしておく）。
     verifying: HSTRING,
 }
@@ -114,6 +116,7 @@ where
         worker: None,
         finished: Arc::new(AtomicBool::new(false)),
         denied: None,
+        created: None,
         verifying: HSTRING::from(VERIFYING),
     });
     let config = TASKDIALOGCONFIG {
@@ -225,6 +228,7 @@ unsafe extern "system" fn callback<T: Send + 'static>(
     let state = unsafe { &*(data as *const Mutex<State<T>>) };
     match TASKDIALOG_NOTIFICATIONS(msg as i32) {
         TDN_CREATED => {
+            lock(state).created = Some(Instant::now());
             bring_to_front(hwnd);
             S_OK
         }
@@ -245,11 +249,31 @@ unsafe extern "system" fn callback<T: Send + 'static>(
                 }
                 return S_OK;
             }
+            // 時間切れのあとに処理されたクリックでは、本人確認を始めない
+            let expired = s.created.is_some_and(|t| t.elapsed() >= TIMEOUT);
+            if s.denied.is_some() || expired {
+                s.denied.get_or_insert("timeout");
+                return S_OK;
+            }
             let Some(verify) = s.verify.take() else {
                 return S_OK;
             };
             let timed = id == ID_TIMED;
             show_verifying(hwnd, &s.verifying);
+            // 最前面の指定は外す（親を指定できない Windows Hello が、このウィンドウの下に隠れないように）。
+            // ウィンドウは閉じずに残す
+            // SAFETY: hwnd は確認のウィンドウ
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE,
+                )
+            };
             let finished = Arc::clone(&s.finished);
             let raw = hwnd.0 as isize;
             let spawned = thread::Builder::new()
