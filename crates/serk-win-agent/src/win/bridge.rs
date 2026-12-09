@@ -12,6 +12,9 @@ use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::process::ExitCode;
 
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use zeroize::Zeroizing;
 
 use super::pipe::{connect, owner_is_current_user, security_sddl};
@@ -74,7 +77,25 @@ fn run() -> Result<(), (u8, String)> {
         println!("{}", security_sddl(&pipe).map_err(|e| (1, e))?);
         return Ok(());
     }
+    allow_agent_foreground(&pipe);
     relay(pipe)
+}
+
+/// エージェント（パイプのサーバー）が、確認のウィンドウを前面に出せるようにする。
+///
+/// このブリッジが前面に出る権利を持っていれば（前面のプロセスから起動されたなど）、
+/// それをエージェントに分ける。持っていなければ `AllowSetForegroundWindow` が失敗するだけで、
+/// エージェントは確認のウィンドウを最前面に置いてタスクバーで知らせる。所有者が自分だと
+/// 確かめたパイプの相手にだけ渡す。
+fn allow_agent_foreground(pipe: &File) {
+    let mut pid = 0u32;
+    // SAFETY: pipe は開いている Named Pipe のクライアント側のハンドル
+    unsafe {
+        let h = HANDLE(pipe.as_raw_handle());
+        if GetNamedPipeServerProcessId(h, &mut pid).is_ok() && pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
 }
 
 /// 標準入出力のハンドルを、閉じずに `File` として使う（バッファを通さずに読み書きするため）。
