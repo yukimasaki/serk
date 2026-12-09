@@ -11,6 +11,16 @@
 //! ファイルを読んでからメモリに載せ終えるまでと、ロック中の `forget_keys` がファイルを読み書きする
 //! あいだは、[`Service`] の `sealed_lock` で互いを待たせる（消した鍵が、並んで進んだ解錠で
 //! メモリに戻り、次の保存でファイルにも書き戻されるのを防ぐ）。
+//!
+//! # 2 つの動き方
+//!
+//! - **user モード**（[`Service::new`]）：利用者のユーザーで動くエージェント。プロトコル v1。承認は
+//!   [`Platform::approve`] と [`Platform::obtain_unlock_key`] の中で、確認のウィンドウと Windows Hello で取る
+//! - **サービスモード**（[`Service::into_signed`]、ADR 0011）：Windows サービスの中で、利用者 1 人ぶんの状態を
+//!   持つ。プロトコル v2。承認が要る要求には承認の要求を返し、署名つきで送り直されたら、登録した公開鍵で
+//!   確かめてから実行する（[`crate::approval`]）。[`Platform::approve`] は呼ばない。ポリシーは利用者が
+//!   書けないフォルダから読むので信頼し、MAC（`policy.mac`）は使わない。高機密の Vault には今回のみの許可だけを
+//!   提示する（Vault ごとに時間付きの許可を許す `allow_timed_grant` は #43）
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -23,16 +33,21 @@ use serde_json::{Value, json};
 use serk_core::{Envelope, SymmetricKey};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::approval::{
+    ApprovalError, ApprovalKey, ApprovalKind, ApprovalProof, Issue, PendingTable, Subject,
+    choices_for, new_instance_id, payload_digest,
+};
 use crate::engine::{
-    AccessRequest, Action, AgentCore, Allowed, DEVICE_ITEM_VAULT_NAMES, DEVICE_SEALED_REVISION,
-    Decision, EngineError, ForgetRequest, Forgotten, PromptText, StoredKey, UnlockMaterial,
-    is_device_vault,
+    AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
+    DEVICE_SEALED_REVISION, Decision, EngineError, ForgetRequest, Forgotten, PromptText, StoredKey,
+    UnlockMaterial, is_device_vault,
 };
 use crate::policy::PolicyConfig;
 use crate::protocol::{
     CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, KeySelector, MAX_LINE_BYTES,
-    MAX_PLAINTEXT_LEN, Operation, PROTOCOL_VERSION, RecordKind, Request, Response, SealedNames,
-    SecretString, VAULT_KEY_LEN, base64_len, is_valid_id, parse_request,
+    MAX_PLAINTEXT_LEN, Operation, PROTOCOL_VERSION, RecordKind, Request, Response,
+    SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN, base64_len, is_valid_id,
+    parse_request_version,
 };
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
@@ -109,6 +124,43 @@ pub enum Control {
 
 type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
 
+/// サービスモードの承認の状態（利用者 1 人ぶん）。
+struct Signed {
+    /// 登録した承認の鍵（公開鍵）。
+    key: ApprovalKey,
+    user_sid: String,
+    /// サービスの起動ごとの乱数（承認の要求に入れる）。
+    instance: String,
+    pending: Mutex<PendingTable>,
+}
+
+/// 承認の取り方。
+enum ApprovalMode {
+    /// user モード：確認のウィンドウと Windows Hello（[`Platform`] の中）。
+    Interactive,
+    /// サービスモード：承認の要求を返し、署名を確かめる。
+    Signed(Box<Signed>),
+}
+
+/// 承認の対象に、コマンドから足す値（[`Subject::access`]）。
+#[derive(Default)]
+struct Bind {
+    revision: Option<u64>,
+    persist: Option<bool>,
+    payload_sha256: Option<String>,
+}
+
+fn approval_err(id: Option<u64>, e: ApprovalError) -> Response {
+    let code = match e {
+        ApprovalError::Locked | ApprovalError::SessionChanged => ErrorCode::Locked,
+        ApprovalError::Mismatch | ApprovalError::BadChoice => ErrorCode::BadRequest,
+        ApprovalError::UnknownNonce | ApprovalError::Expired | ApprovalError::BadSignature => {
+            ErrorCode::Denied
+        }
+    };
+    Response::err(id, code, e.message())
+}
+
 /// リクエストの処理。接続ごとのスレッドから共有して使う。
 pub struct Service<P> {
     core: Mutex<AgentCore>,
@@ -121,6 +173,7 @@ pub struct Service<P> {
     platform: P,
     clock: Clock,
     agent_pid: u32,
+    mode: ApprovalMode,
 }
 
 fn lock_ignoring_poison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -197,6 +250,148 @@ impl<P: Platform> Service<P> {
             platform,
             clock,
             agent_pid: std::process::id(),
+            mode: ApprovalMode::Interactive,
+        }
+    }
+
+    /// サービスモードにする（ADR 0011）。`key` は利用者が登録した承認の鍵、`user_sid` はその利用者。
+    ///
+    /// ポリシーは利用者が書けないフォルダから読んだものとして信頼する。`policy_bytes` は使わない。
+    pub fn into_signed(mut self, key: ApprovalKey, user_sid: String) -> Result<Self, String> {
+        self.policy_bytes = None;
+        self.mode = ApprovalMode::Signed(Box::new(Signed {
+            key,
+            user_sid,
+            instance: new_instance_id()?,
+            pending: Mutex::new(PendingTable::default()),
+        }));
+        Ok(self)
+    }
+
+    fn signed(&self) -> Option<&Signed> {
+        match &self.mode {
+            ApprovalMode::Signed(s) => Some(s),
+            ApprovalMode::Interactive => None,
+        }
+    }
+
+    /// 受け付けるプロトコルの版（user モードは 1、サービスモードは 2）。
+    pub fn protocol_version(&self) -> u32 {
+        match self.mode {
+            ApprovalMode::Interactive => PROTOCOL_VERSION,
+            ApprovalMode::Signed(_) => SERVICE_PROTOCOL_VERSION,
+        }
+    }
+
+    /// 保留中の承認の要求を捨てる（終了・ログオフのとき）。
+    ///
+    /// `lock` では捨てない。ロックの世代番号が変わるので、保留中の要求に付けた署名は `locked` で
+    /// 断られる（捨てると、理由の分からない `denied` になる）。
+    fn drop_pending(&self) {
+        if let Some(s) = self.signed() {
+            lock_ignoring_poison(&s.pending).clear();
+        }
+    }
+
+    /// サービスモードの承認の関門。`proof` が無ければ承認の要求を作って `approval_required` を返し、
+    /// あれば確かめる。通ったら、時間付きの許可が選ばれたかを返す。
+    #[allow(clippy::too_many_arguments)]
+    fn signed_gate(
+        &self,
+        s: &Signed,
+        id: Option<u64>,
+        subject: Subject,
+        prompt: &ConfirmText,
+        timed: Option<std::time::Duration>,
+        epoch: u64,
+        generation: Option<u64>,
+        proof: Option<&ApprovalProof>,
+    ) -> Result<bool, Response> {
+        let now = self.now();
+        match proof {
+            None => {
+                let challenge = lock_ignoring_poison(&s.pending)
+                    .issue(
+                        now,
+                        Issue {
+                            user_sid: &s.user_sid,
+                            service_instance: &s.instance,
+                            subject,
+                            prompt,
+                            choices: choices_for(timed),
+                            lock_epoch: epoch,
+                            generation,
+                        },
+                    )
+                    .map_err(|m| Response::err(id, ErrorCode::Internal, m))?;
+                Err(Response::approval_required(id, challenge))
+            }
+            Some(p) => {
+                let pending = lock_ignoring_poison(&s.pending)
+                    .take(&p.nonce, now)
+                    .map_err(|e| approval_err(id, e))?;
+                crate::approval::verify(&pending, &s.key, p, &subject, epoch, generation)
+                    .map_err(|e| approval_err(id, e))
+            }
+        }
+    }
+
+    /// サービスモードで、承認が要らなくなった要求に付いた署名を確かめる（承認の要求は作らない）。
+    fn verify_signed(
+        &self,
+        id: Option<u64>,
+        subject: Subject,
+        generation: u64,
+        proof: &ApprovalProof,
+    ) -> Result<bool, Response> {
+        let Some(s) = self.signed() else {
+            return Err(bad(
+                id,
+                "approval is only accepted by the service (protocol v2)",
+            ));
+        };
+        let epoch = self.core().lock_epoch();
+        let pending = lock_ignoring_poison(&s.pending)
+            .take(&proof.nonce, self.now())
+            .map_err(|e| approval_err(id, e))?;
+        crate::approval::verify(&pending, &s.key, proof, &subject, epoch, Some(generation))
+            .map_err(|e| approval_err(id, e))
+    }
+
+    /// 承認ダイアログ（user モード）か、署名の確かめ（サービスモード）で承認を取る。
+    /// 承認されたら、時間付きの許可が選ばれたかを返す。
+    fn approve(
+        &self,
+        id: Option<u64>,
+        what: &str,
+        text: &PromptText,
+        subject: impl FnOnce() -> Subject,
+        generation: u64,
+        proof: Option<&ApprovalProof>,
+    ) -> Result<bool, Response> {
+        match &self.mode {
+            ApprovalMode::Interactive => match self.platform.approve(text) {
+                Ok(Approval::Approved { timed }) => Ok(timed),
+                Ok(Approval::Denied(reason)) => Err(denied(id, what, reason, reason.message())),
+                Err(e) => Err(platform_err(id, e)),
+            },
+            ApprovalMode::Signed(s) => {
+                // 高機密の Vault には、今回のみの許可だけを提示する（ADR 0011 の 3。
+                // ポリシーで Vault ごとに時間付きの許可を許す allow_timed_grant は #43）
+                let mut text = text.clone();
+                text.timed = None;
+                let epoch = self.core().lock_epoch();
+                self.signed_gate(
+                    s,
+                    id,
+                    subject(),
+                    &text.confirm_text(),
+                    None,
+                    epoch,
+                    Some(generation),
+                    proof,
+                )
+            }
         }
     }
 
@@ -211,17 +406,22 @@ impl<P: Platform> Service<P> {
     /// 期限を過ぎていればロックしてゼロ化する。定期的に呼ぶ。いまロックしたなら真。
     pub fn tick(&self) -> bool {
         let now = self.now();
-        self.core().tick(now)
+        let locked = self.core().tick(now);
+        if let Some(s) = self.signed() {
+            lock_ignoring_poison(&s.pending).purge(now);
+        }
+        locked
     }
 
     /// ロックしてゼロ化する（終了時など）。
     pub fn wipe(&self) {
         self.core().lock();
+        self.drop_pending();
     }
 
     /// 1 行（改行を含まない）を解釈して処理する。
     pub fn handle_line(&self, line: &[u8], conn: &ConnectionInfo) -> (Response, Control) {
-        match parse_request(line) {
+        match parse_request_version(line, self.protocol_version()) {
             Ok(req) => self.handle(req, conn),
             Err(resp) => (resp, Control::Continue),
         }
@@ -230,13 +430,25 @@ impl<P: Platform> Service<P> {
     /// 解釈済みのリクエストを処理する。
     pub fn handle(&self, req: Request, conn: &ConnectionInfo) -> (Response, Control) {
         let id = req.id;
+        let proof = req.approval.as_ref();
+        if proof.is_some() && self.signed().is_none() {
+            // user モードは署名での承認を受け付けない（v1 の解釈でも断っている）
+            return (
+                bad(id, "approval is only accepted by the service (protocol v2)"),
+                Control::Continue,
+            );
+        }
         let resp = match req.command {
             Command::Ping => Response::ok(
                 id,
                 json!({
                     "pong": true,
-                    "protocol_version": PROTOCOL_VERSION,
+                    "protocol_version": self.protocol_version(),
                     "agent_version": env!("CARGO_PKG_VERSION"),
+                    // どちらの動き方か（ADR 0011 の 2）。サービスモードの応答は、承認の鍵を
+                    // 登録した利用者にだけ返る
+                    "mode": if self.signed().is_some() { "service" } else { "user" },
+                    "enrolled": self.signed().is_some().then_some(true),
                     // 受け付ける平文と 1 行の上限（古いエージェントには無い）
                     "max_plaintext_bytes": MAX_PLAINTEXT_LEN,
                     "max_line_bytes": MAX_LINE_BYTES,
@@ -247,11 +459,17 @@ impl<P: Platform> Service<P> {
                 }),
             ),
             Command::Status => self.status(id),
-            Command::Unlock => self.unlock(id),
+            Command::Unlock => self.unlock(id, proof),
             Command::Lock => {
+                // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
                 let was = self.core().lock();
                 Response::ok(id, json!({"locked": true, "was_unlocked": was}))
             }
+            Command::ApprovePolicy { .. } if self.signed().is_some() => Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "サービスモードでは approve_policy を使いません（ポリシーは利用者が書けないフォルダに置きます）",
+            ),
             Command::ApprovePolicy { names } => self.approve_policy(id, names),
             Command::Authorize {
                 vault_id,
@@ -270,7 +488,7 @@ impl<P: Platform> Service<P> {
                     conn,
                     None,
                 );
-                match self.authorize(id, &req) {
+                match self.authorize(id, &req, Bind::default(), proof) {
                     Ok(a) => {
                         let (via, grant) = allowed_fields(&a);
                         Response::ok(
@@ -287,7 +505,7 @@ impl<P: Platform> Service<P> {
                 material,
                 persist,
                 ctx,
-            } => self.store_key(id, conn, key_id, vault_id, material, persist, ctx),
+            } => self.store_key(id, conn, key_id, vault_id, material, persist, ctx, proof),
             Command::Decrypt {
                 key_id,
                 item_id,
@@ -304,6 +522,7 @@ impl<P: Platform> Service<P> {
                 revision,
                 &envelope,
                 ctx,
+                proof,
             ),
             Command::Encrypt {
                 key_id,
@@ -321,8 +540,19 @@ impl<P: Platform> Service<P> {
                 revision,
                 plaintext,
                 ctx,
+                proof,
             ),
-            Command::ForgetKeys { selector, ctx } => self.forget_keys(id, conn, selector, ctx),
+            Command::ForgetKeys { selector, ctx } => {
+                self.forget_keys(id, conn, selector, ctx, proof)
+            }
+            Command::Shutdown if self.signed().is_some() => {
+                // サービスはほかの利用者のものでもあるので止めない。この利用者の状態だけをロックする
+                let was = self.core().lock();
+                Response::ok(
+                    id,
+                    json!({"shutting_down": false, "locked": true, "was_unlocked": was}),
+                )
+            }
             Command::Shutdown => {
                 self.wipe();
                 return (
@@ -340,7 +570,11 @@ impl<P: Platform> Service<P> {
     fn status(&self, id: Option<u64>) -> Response {
         let now = self.now();
         let mut core = self.core();
-        let method = core.config().unlock_method.as_str();
+        let method = if self.signed().is_some() {
+            "signed"
+        } else {
+            core.config().unlock_method.as_str()
+        };
         let s = core.status(now);
         Response::ok(
             id,
@@ -361,7 +595,7 @@ impl<P: Platform> Service<P> {
         )
     }
 
-    fn unlock(&self, id: Option<u64>) -> Response {
+    fn unlock(&self, id: Option<u64>, proof: Option<&ApprovalProof>) -> Response {
         let already = |core: &mut AgentCore, now| {
             let trusted = core.policy_trusted(now);
             core.status(now).expires_in.map(|d| {
@@ -404,6 +638,21 @@ impl<P: Platform> Service<P> {
                 return r;
             }
         }
+        // サービスモードでは、解錠の要求への署名を確かめてから、アンロック鍵を取り出す
+        if let Some(s) = self.signed() {
+            if let Err(resp) = self.signed_gate(
+                s,
+                id,
+                Subject::unlock(),
+                &ConfirmText::unlock(),
+                None,
+                epoch,
+                None,
+                proof,
+            ) {
+                return resp;
+            }
+        }
         let unlock_key = match self.platform.obtain_unlock_key() {
             Ok(k) => k,
             Err(e) => return platform_err_as(id, "解錠", e),
@@ -414,12 +663,16 @@ impl<P: Platform> Service<P> {
             Ok(f) => f.unwrap_or_default(),
             Err(e) => return platform_err(id, e),
         };
-        let mac = match self.platform.load_policy_mac() {
-            Ok(m) => m.and_then(|f| decode_policy_mac(&f)),
-            Err(e) => return platform_err(id, e),
+        let policy_trusted = if self.signed().is_some() {
+            // 利用者が書けないフォルダのポリシーなので、MAC を使わずに信頼する
+            true
+        } else {
+            let mac = match self.platform.load_policy_mac() {
+                Ok(m) => m.and_then(|f| decode_policy_mac(&f)),
+                Err(e) => return platform_err(id, e),
+            };
+            mac.is_some_and(|m| verify_policy_mac(&unlock_key, self.policy_bytes.as_deref(), &m))
         };
-        let policy_trusted =
-            mac.is_some_and(|m| verify_policy_mac(&unlock_key, self.policy_bytes.as_deref(), &m));
         let mut keys = BTreeMap::new();
         let mut unrestored = BTreeMap::new();
         for (key_id, entry) in sealed.keys {
@@ -450,7 +703,15 @@ impl<P: Platform> Service<P> {
             unrestored,
             policy_trusted,
         };
-        match self.core().unlock(self.now(), epoch, material) {
+        let unlocked = self.core().unlock(self.now(), epoch, material);
+        if unlocked.is_ok() {
+            if let Some(s) = self.signed() {
+                // 残りの解錠の要求を捨てる。期限でのロックはロックの世代番号を変えないので、
+                // 残すと、この解錠が期限で切れたあとに古い署名で解錠し直せてしまう
+                lock_ignoring_poison(&s.pending).discard_kind(ApprovalKind::Unlock);
+            }
+        }
+        match unlocked {
             Ok(expires_in) => Response::ok(
                 id,
                 json!({
@@ -511,35 +772,65 @@ impl<P: Platform> Service<P> {
     }
 
     /// ポリシーに従って許可を決める。必要なら承認ダイアログを出す。
-    fn authorize(&self, id: Option<u64>, req: &AccessRequest) -> Result<Allowed, Response> {
+    fn authorize(
+        &self,
+        id: Option<u64>,
+        req: &AccessRequest,
+        bind: Bind,
+        proof: Option<&ApprovalProof>,
+    ) -> Result<Allowed, Response> {
         let decide = || self.core().evaluate(self.now(), req);
         let to_err = |d: &Decision| match d {
             Decision::SessionChanged => Some(engine_err(id, &EngineError::SessionChanged)),
             Decision::Locked => Some(engine_err(id, &EngineError::Locked)),
             _ => None,
         };
+        let subject = || {
+            Subject::access(
+                req,
+                bind.revision,
+                bind.persist,
+                bind.payload_sha256.clone(),
+            )
+        };
+        // 承認なしで通る判定でも、署名つきの送り直し（サービスモード）は、署名と対象を確かめてから
+        // 実行する。承認の要求と違う Vault・鍵に差し替えた送り直しを、そのまま通さないため
+        let without_prompt = |a: Allowed| -> Result<Allowed, Response> {
+            if let Some(p) = proof {
+                let generation = match req.generation {
+                    Some(g) => g,
+                    None => self
+                        .core()
+                        .generation(self.now())
+                        .map_err(|e| engine_err(id, &e))?,
+                };
+                self.verify_signed(id, subject(), generation, p)?;
+            }
+            Ok(a)
+        };
         match decide() {
-            Decision::Allowed(a) => return Ok(a),
+            Decision::Allowed(a) => return without_prompt(a),
             Decision::NeedsPrompt(_) => {}
             d => return Err(to_err(&d).unwrap_or_else(|| engine_err(id, &EngineError::Locked))),
         }
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
         // ダイアログの順番を待つあいだに、別の承認でグラントができたかもしれないので、決め直す
         let pending = match decide() {
-            Decision::Allowed(a) => return Ok(a),
+            Decision::Allowed(a) => return without_prompt(a),
             Decision::NeedsPrompt(p) => p,
             d => return Err(to_err(&d).unwrap_or_else(|| engine_err(id, &EngineError::Locked))),
         };
-        match self.platform.approve(&pending.text) {
-            Ok(Approval::Approved { timed }) => self
-                .core()
-                .complete_prompt(self.now(), req, &pending, timed)
-                .map_err(|e| engine_err(id, &e)),
-            Ok(Approval::Denied(reason)) => {
-                Err(denied(id, req.action.as_str(), reason, reason.message()))
-            }
-            Err(e) => Err(platform_err(id, e)),
-        }
+        let timed = self.approve(
+            id,
+            req.action.as_str(),
+            &pending.text,
+            subject,
+            pending.generation(),
+            proof,
+        )?;
+        self.core()
+            .complete_prompt(self.now(), req, &pending, timed)
+            .map_err(|e| engine_err(id, &e))
     }
 
     /// 預けた鍵を消す。解錠中ならメモリとファイルから（高機密 Vault の鍵を含めば承認を求める）、
@@ -550,6 +841,7 @@ impl<P: Platform> Service<P> {
         conn: &ConnectionInfo,
         selector: KeySelector,
         ctx: CallerContext,
+        proof: Option<&ApprovalProof>,
     ) -> Response {
         let req = ForgetRequest {
             selector,
@@ -561,12 +853,17 @@ impl<P: Platform> Service<P> {
         for _ in 0..2 {
             let plan = self.core().plan_forget(self.now(), &req);
             let outcome = match plan {
+                // 署名つきの送り直しは、承認の要求を作った解錠の中でしか実行しない。ロック中の削除に
+                // 回すと、前置きで指定したときに、承認画面に出していない鍵まで消してしまう
+                Err(EngineError::Locked) if proof.is_some() => {
+                    return engine_err(id, &EngineError::Locked);
+                }
                 Err(EngineError::Locked) => match self.forget_locked(id, &req.selector) {
                     Some(r) => r.map(|f| (f, true, "locked")),
                     None => continue,
                 },
                 Err(e) => return engine_err(id, &e),
-                Ok(plan) => self.forget_unlocked(id, &req, plan),
+                Ok(plan) => self.forget_unlocked(id, &req, plan, proof),
             };
             return match outcome {
                 Ok((f, was_locked, via)) => Response::ok(
@@ -590,15 +887,22 @@ impl<P: Platform> Service<P> {
         id: Option<u64>,
         req: &ForgetRequest,
         plan: crate::engine::ForgetPlan,
+        proof: Option<&ApprovalProof>,
     ) -> Result<(Forgotten, bool, &'static str), Response> {
         let platform = &self.platform;
         let mut save =
             |f: &crate::sealed::SealedFile| platform.save_sealed(f).map_err(|e| e.message);
-        if plan.prompt.is_none() {
-            let fixed = KeySelector::Ids(plan.key_ids);
+        // 署名つきの送り直しは、承認が要らなくなっていても、下で署名と対象を確かめる
+        if plan.prompt.is_none() && proof.is_none() {
             return self
                 .core()
-                .forget(self.now(), plan.generation, &fixed, &mut save)
+                .forget_targets(
+                    self.now(),
+                    plan.generation,
+                    &plan.key_ids,
+                    &plan.key_vaults,
+                    &mut save,
+                )
                 .map(|f| (f, false, "session"))
                 .map_err(|e| engine_err(id, &e));
         }
@@ -608,6 +912,9 @@ impl<P: Platform> Service<P> {
         let replanned = self.core().plan_forget(self.now(), req);
         let pending = match replanned {
             Ok(p) => p,
+            Err(EngineError::Locked) if proof.is_some() => {
+                return Err(engine_err(id, &EngineError::Locked));
+            }
             Err(EngineError::Locked) => {
                 // ロックされたので、承認の要らないロック中の削除に回す
                 drop(_prompt);
@@ -619,28 +926,42 @@ impl<P: Platform> Service<P> {
             Err(e) => return Err(engine_err(id, &e)),
         };
         let generation = pending.generation;
-        // 承認画面に出した時点の対象に固定する。承認のあいだに同じ前置きの鍵が足されても、
-        // 画面の件数に入っていない鍵は消さない
-        let fixed = KeySelector::Ids(pending.key_ids);
-        let Some(prompt) = pending.prompt else {
+        // 承認の対象に、承認画面に出した時点の対象の一覧を入れる（サービスモードで、送り直しまでの
+        // あいだに対象が変わったら実行しない）
+        let subject = || Subject::forget(req, &pending.key_ids, &pending.key_vaults);
+        // 承認画面に出した時点の対象（ID と Vault）に固定する。承認のあいだに同じ前置きの鍵が
+        // 足されても、画面の件数に入っていない鍵は消さない
+        let (targets, vaults) = (&pending.key_ids, &pending.key_vaults);
+        let Some(prompt) = &pending.prompt else {
+            if let Some(p) = proof {
+                // 承認の要求のあとに、高機密の Vault の鍵が対象から外れても、署名と対象を確かめる
+                self.verify_signed(id, subject(), generation, p)?;
+            }
             return self
                 .core()
-                .forget(self.now(), generation, &fixed, &mut save)
+                .forget_targets(self.now(), generation, targets, vaults, &mut save)
                 .map(|f| (f, false, "session"))
                 .map_err(|e| engine_err(id, &e));
         };
-        match self.platform.approve(&prompt.text) {
-            Ok(Approval::Approved { .. }) => {}
-            Ok(Approval::Denied(reason)) => {
-                return Err(denied(id, "鍵の削除", reason, reason.message()));
-            }
-            Err(e) => return Err(platform_err(id, e)),
-        }
-        let forgotten = self
-            .core()
-            .forget(self.now(), generation, &fixed, &mut save);
+        self.approve(
+            id,
+            "鍵の削除",
+            &prompt.text,
+            subject,
+            prompt.generation(),
+            proof,
+        )?;
+        let forgotten =
+            self.core()
+                .forget_targets(self.now(), generation, targets, vaults, &mut save);
+        let fixed = KeySelector::Ids(targets.clone());
         match forgotten {
             Ok(f) => Ok((f, false, "prompt")),
+            // サービスモード：署名を確かめたあとにロックされたら、ロック中の削除に切り替えない
+            // （ロックを境に、保留中の承認は無効にする）
+            Err(EngineError::Locked) if proof.is_some() => {
+                Err(engine_err(id, &EngineError::Locked))
+            }
             Err(EngineError::Locked) => {
                 // 承認のあいだにロックされた。承認は済んでいるので、承認した鍵だけをファイルから消す
                 drop(_prompt);
@@ -703,6 +1024,7 @@ impl<P: Platform> Service<P> {
         material: SecretString,
         persist: bool,
         ctx: CallerContext,
+        proof: Option<&ApprovalProof>,
     ) -> Response {
         let key = match decode_secret(material.expose())
             .filter(|m| m.len() == VAULT_KEY_LEN)
@@ -717,6 +1039,13 @@ impl<P: Platform> Service<P> {
             }
         };
         drop(material);
+        let bind = Bind {
+            persist: Some(persist),
+            payload_sha256: self
+                .signed()
+                .map(|_| payload_digest("vault_key", key.as_bytes())),
+            ..Bind::default()
+        };
         // 別の Vault の鍵を上書きさせない（承認を求める前に断る）
         let generation = match self.lookup(id, &key_id) {
             Ok((Some(v), _)) if v != vault_id => {
@@ -736,7 +1065,7 @@ impl<P: Platform> Service<P> {
             conn,
             Some(generation),
         );
-        let allowed = match self.authorize(id, &req) {
+        let allowed = match self.authorize(id, &req, bind, proof) {
             Ok(a) => a,
             Err(resp) => return resp,
         };
@@ -780,6 +1109,8 @@ impl<P: Platform> Service<P> {
         kind: RecordKind,
         operation: Operation,
         ctx: CallerContext,
+        bind: Bind,
+        proof: Option<&ApprovalProof>,
     ) -> Result<(AccessRequest, u64, Allowed), Response> {
         let (vault_id, generation) = match self.lookup(id, &key_id)? {
             (Some(v), g) => (v, g),
@@ -800,7 +1131,7 @@ impl<P: Platform> Service<P> {
             conn,
             Some(generation),
         );
-        let allowed = self.authorize(id, &req)?;
+        let allowed = self.authorize(id, &req, bind, proof)?;
         Ok((req, generation, allowed))
     }
 
@@ -815,15 +1146,32 @@ impl<P: Platform> Service<P> {
         revision: u64,
         envelope: &str,
         ctx: CallerContext,
+        proof: Option<&ApprovalProof>,
     ) -> Response {
         let Ok(env) = Envelope::from_str(envelope) else {
             return bad(id, "envelope is not a valid serk envelope");
         };
-        let (req, generation, _) =
-            match self.authorize_key_use(id, conn, key_id, item_id, kind, Operation::Read, ctx) {
-                Ok(r) => r,
-                Err(resp) => return resp,
-            };
+        let bind = Bind {
+            revision: Some(revision),
+            payload_sha256: self
+                .signed()
+                .map(|_| payload_digest("envelope", envelope.as_bytes())),
+            ..Bind::default()
+        };
+        let (req, generation, _) = match self.authorize_key_use(
+            id,
+            conn,
+            key_id,
+            item_id,
+            kind,
+            Operation::Read,
+            ctx,
+            bind,
+            proof,
+        ) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
         let key_id = req.key_id.clone().unwrap_or_default();
         let item_id = req.item_id.clone().unwrap_or_default();
         let plaintext = match self.core().decrypt(
@@ -873,6 +1221,7 @@ impl<P: Platform> Service<P> {
         revision: u64,
         plaintext: SecretString,
         ctx: CallerContext,
+        proof: Option<&ApprovalProof>,
     ) -> Response {
         let Some(pt) = decode_secret(plaintext.expose()).filter(|p| p.len() <= MAX_PLAINTEXT_LEN)
         else {
@@ -882,11 +1231,25 @@ impl<P: Platform> Service<P> {
             );
         };
         drop(plaintext);
-        let (req, generation, allowed) =
-            match self.authorize_key_use(id, conn, key_id, item_id, kind, Operation::Write, ctx) {
-                Ok(r) => r,
-                Err(resp) => return resp,
-            };
+        let bind = Bind {
+            revision: Some(revision),
+            payload_sha256: self.signed().map(|_| payload_digest("plaintext", &pt)),
+            ..Bind::default()
+        };
+        let (req, generation, allowed) = match self.authorize_key_use(
+            id,
+            conn,
+            key_id,
+            item_id,
+            kind,
+            Operation::Write,
+            ctx,
+            bind,
+            proof,
+        ) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
         let key_id = req.key_id.clone().unwrap_or_default();
         let item_id = req.item_id.clone().unwrap_or_default();
         let env = match self.core().encrypt(
@@ -2042,6 +2405,246 @@ mod tests {
         );
     }
 
+    // ---------------------------------------------------------------------
+    // サービスモード（ADR 0011）：署名での承認と、利用者ごとの状態
+    // ---------------------------------------------------------------------
+
+    use crate::approval::testing::{TestKey, key, other_key};
+    use crate::approval::{ApprovalChallenge, CHOICE_ONCE};
+    use crate::users::UserTable;
+
+    const SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+    const SID_B: &str = "S-1-5-21-1111111111-2222222222-3333333333-1002";
+
+    fn policy() -> PolicyConfig {
+        let mut cfg = PolicyConfig {
+            unlock_timeout: Duration::from_secs(900),
+            max_grant: Duration::from_secs(300),
+            ..PolicyConfig::default()
+        };
+        for (id, name) in [("prod", "本番"), ("prod2", "本番 2")] {
+            cfg.vaults.insert(
+                id.into(),
+                VaultPolicy {
+                    require_prompt_every_time: true,
+                    display_name: Some(name.into()),
+                },
+            );
+        }
+        cfg
+    }
+
+    fn signed_service(
+        mock: Mock,
+        now: Arc<Mutex<Instant>>,
+        k: &TestKey,
+        sid: &str,
+    ) -> Service<Mock> {
+        Service::with_clock(
+            policy(),
+            Some(POLICY.to_vec()),
+            mock,
+            Box::new(move || *now.lock().unwrap()),
+        )
+        .into_signed(k.public(), sid.to_string())
+        .unwrap()
+    }
+
+    struct Signed {
+        svc: Service<Mock>,
+        mock: Mock,
+        now: Arc<Mutex<Instant>>,
+    }
+
+    impl Signed {
+        fn new() -> Self {
+            let mock = Mock::new();
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let svc = signed_service(mock.clone(), now.clone(), key(), SID);
+            Self { svc, mock, now }
+        }
+
+        /// 解錠の有効時間を `secs` 秒にする。
+        fn with_unlock_timeout(secs: u64) -> Self {
+            let mock = Mock::new();
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let n = now.clone();
+            let cfg = PolicyConfig {
+                unlock_timeout: Duration::from_secs(secs),
+                ..policy()
+            };
+            let svc = Service::with_clock(
+                cfg,
+                None,
+                mock.clone(),
+                Box::new(move || *n.lock().unwrap()),
+            )
+            .into_signed(key().public(), SID.to_string())
+            .unwrap();
+            Self { svc, mock, now }
+        }
+
+        fn advance(&self, secs: u64) {
+            *self.now.lock().unwrap() += Duration::from_secs(secs);
+        }
+
+        fn send(&self, line: &str) -> Value {
+            let (resp, ctl) = self
+                .svc
+                .handle_line(line.as_bytes(), &ConnectionInfo { pipe_client_pid: 7 });
+            assert_eq!(ctl, Control::Continue);
+            serde_json::from_slice(&resp.to_line_version(2)).unwrap()
+        }
+
+        /// 承認の要求を受け取る（`approval_required` でなければ落とす）。
+        fn challenge(&self, line: &str) -> ApprovalChallenge {
+            let v = self.send(line);
+            challenge_of(&v)
+        }
+
+        /// 承認の要求を受け取り、`k` で `choice` を選んで署名し、送り直した応答を返す。
+        fn approved(&self, line: &str, k: &TestKey, choice: &str) -> Value {
+            let c = self.challenge(line);
+            self.send(&with_proof(line, &c, k, choice))
+        }
+
+        fn unlock(&self) {
+            let v = self.approved(r#"{"v":2,"cmd":"unlock"}"#, key(), CHOICE_ONCE);
+            assert_eq!(v["result"]["unlocked"], true, "{v}");
+        }
+    }
+
+    fn challenge_of(v: &Value) -> ApprovalChallenge {
+        assert_eq!(v["v"], 2);
+        assert_eq!(code(v), "approval_required", "{v}");
+        let a = &v["error"]["approval"];
+        ApprovalChallenge {
+            request: a["request"].as_str().unwrap().to_string(),
+            nonce: a["nonce"].as_str().unwrap().to_string(),
+            choices: serde_json::from_value(a["choices"].clone()).unwrap(),
+            expires_in_secs: a["expires_in_secs"].as_u64().unwrap(),
+        }
+    }
+
+    fn with_proof(line: &str, c: &ApprovalChallenge, k: &TestKey, choice: &str) -> String {
+        let p = k.approve(c, choice);
+        let mut v: Value = serde_json::from_str(line).unwrap();
+        v["approval"] = json!({
+            "nonce": p.nonce,
+            "choice": p.choice,
+            "signature": B64.encode(&p.signature),
+        });
+        v.to_string()
+    }
+
+    fn request_of(c: &ApprovalChallenge) -> Value {
+        serde_json::from_str(&c.request).unwrap()
+    }
+
+    const STORE_PROD: &str = r#"{"v":2,"cmd":"store_key","key_id":"p","vault_id":"prod","material":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","persist":true,"grant_secs":300}"#;
+
+    fn prod_decrypt_line(env: &str) -> String {
+        format!(
+            r#"{{"v":2,"cmd":"decrypt","key_id":"p","item_id":"db","revision":1,"envelope":"{env}","grant_secs":300}}"#
+        )
+    }
+
+    fn prod_envelope(item: &str, pt: &[u8]) -> String {
+        let k = SymmetricKey::from_bytes([1u8; 32]);
+        serk_core::encrypt(&k, pt, &Aad::item("prod", item, 1))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn service_mode_speaks_v2_only() {
+        let f = Signed::new();
+        let v = f.send(r#"{"v":2,"id":3,"cmd":"ping"}"#);
+        assert_eq!(v["v"], 2);
+        assert_eq!(v["id"], 3);
+        assert_eq!(v["result"]["protocol_version"], 2);
+        assert_eq!(v["result"]["mode"], "service");
+        assert_eq!(v["result"]["enrolled"], true);
+        assert_eq!(
+            code(&f.send(r#"{"v":1,"cmd":"ping"}"#)),
+            "unsupported_version"
+        );
+        // user モードは v1 のまま。approval は受け付けない
+        let u = Fixture::new();
+        let v = u.call(r#"{"v":1,"cmd":"ping"}"#);
+        assert_eq!(v["result"]["mode"], "user");
+        assert!(v["result"]["enrolled"].is_null());
+        assert_eq!(
+            code(&u.call(r#"{"v":2,"cmd":"ping"}"#)),
+            "unsupported_version"
+        );
+        let line = r#"{"v":1,"cmd":"unlock","approval":{"nonce":"00000000000000000000000000000000","choice":"once","signature":"AA=="}}"#;
+        assert_eq!(code(&u.call(line)), "bad_request");
+        assert_eq!(u.mock.st().unlock_calls, 0);
+    }
+
+    #[test]
+    fn malformed_approval_is_bad_request() {
+        let f = Signed::new();
+        for a in [
+            r#"{"nonce":"xyz","choice":"once","signature":"AA=="}"#,
+            r#"{"nonce":"00000000000000000000000000000000","choice":"","signature":"AA=="}"#,
+            r#"{"nonce":"00000000000000000000000000000000","choice":"o n","signature":"AA=="}"#,
+            r#"{"nonce":"00000000000000000000000000000000","choice":"once","signature":"!!"}"#,
+            r#"{"nonce":"00000000000000000000000000000000","choice":"once","signature":""}"#,
+            r#"{"nonce":"00000000000000000000000000000000","choice":"once"}"#,
+        ] {
+            let line = format!(r#"{{"v":2,"cmd":"unlock","approval":{a}}}"#);
+            assert_eq!(code(&f.send(&line)), "bad_request", "{a}");
+        }
+        let long = format!(
+            r#"{{"v":2,"cmd":"unlock","approval":{{"nonce":"00000000000000000000000000000000","choice":"once","signature":"{}"}}}}"#,
+            "A".repeat(700)
+        );
+        assert_eq!(code(&f.send(&long)), "bad_request");
+    }
+
+    #[test]
+    fn unlock_needs_a_signed_challenge() {
+        let f = Signed::new();
+        let c = f.challenge(r#"{"v":2,"cmd":"unlock"}"#);
+        // 署名を確かめるまで、アンロック鍵を取り出さない
+        assert_eq!(f.mock.st().unlock_calls, 0);
+        assert_eq!(c.choices, vec![CHOICE_ONCE.to_string()]);
+        let r = request_of(&c);
+        assert_eq!(r["user_sid"], SID);
+        assert_eq!(r["subject"]["kind"], "unlock");
+        assert_eq!(r["prompt"]["approve_label"], "解錠");
+        assert!(r["generation"].is_null());
+        let v = f.send(&with_proof(
+            r#"{"v":2,"cmd":"unlock"}"#,
+            &c,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(v["result"]["unlocked"], true);
+        // ポリシーは利用者が書けないフォルダのものとして信頼する（MAC は使わない）
+        assert_eq!(v["result"]["policy_trusted"], true);
+        assert_eq!(f.mock.st().unlock_calls, 1);
+        let st = f.send(r#"{"v":2,"cmd":"status"}"#);
+        assert_eq!(st["result"]["locked"], false);
+        assert_eq!(st["result"]["unlock_method"], "signed");
+        // 確認のウィンドウ（Platform::approve）は使わない
+        assert!(f.mock.st().prompts.is_empty());
+    }
+
+    #[test]
+    fn unlock_signature_of_another_key_is_denied() {
+        let f = Signed::new();
+        let v = f.approved(r#"{"v":2,"cmd":"unlock"}"#, other_key(), CHOICE_ONCE);
+        assert_eq!(code(&v), "denied");
+        assert_eq!(f.mock.st().unlock_calls, 0);
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["locked"],
+            true
+        );
+    }
+
     #[test]
     fn timed_write_grant_does_not_cover_forgetting_keys() {
         let f = Fixture::new();
@@ -2068,5 +2671,449 @@ mod tests {
         f.approve(APPROVE_ONCE);
         assert_eq!(f.call(line)["result"]["via"], "prompt");
         assert_eq!(f.prompts().len(), n + 2);
+    }
+
+    #[test]
+    fn lock_after_challenge_voids_the_signature() {
+        let f = Signed::new();
+        let c = f.challenge(r#"{"v":2,"cmd":"unlock"}"#);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let v = f.send(&with_proof(
+            r#"{"v":2,"cmd":"unlock"}"#,
+            &c,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&v), "locked");
+        assert_eq!(f.mock.st().unlock_calls, 0);
+
+        // 鍵を使う操作：承認の要求のあとにロック・再解錠されたら、前の署名では実行しない
+        f.unlock();
+        let c = f.challenge(STORE_PROD);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        f.unlock();
+        let v = f.send(&with_proof(STORE_PROD, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "locked");
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["key_count"],
+            0
+        );
+    }
+
+    #[test]
+    fn challenge_expires() {
+        let f = Signed::new();
+        let c = f.challenge(r#"{"v":2,"cmd":"unlock"}"#);
+        f.advance(crate::approval::APPROVAL_TTL.as_secs());
+        let v = f.send(&with_proof(
+            r#"{"v":2,"cmd":"unlock"}"#,
+            &c,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&v), "denied");
+        assert_eq!(f.mock.st().unlock_calls, 0);
+    }
+
+    #[test]
+    fn sensitive_vault_is_offered_once_only_and_every_use_needs_a_signature() {
+        let f = Signed::new();
+        f.unlock();
+        // 通常の Vault は、解錠中は承認なし
+        let v = f.send(r#"{"v":2,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
+        assert_eq!(v["result"]["via"], "session");
+        // 高機密の Vault：grant_secs を付けても、今回のみだけを提示する（#43 まで）
+        let c = f.challenge(STORE_PROD);
+        assert_eq!(c.choices, vec![CHOICE_ONCE.to_string()]);
+        let r = request_of(&c);
+        assert_eq!(r["subject"]["kind"], "access");
+        assert_eq!(r["subject"]["vault_id"], "prod");
+        assert_eq!(r["subject"]["operation"], "write");
+        assert_eq!(r["subject"]["persist"], true);
+        assert_eq!(r["subject"]["grant_secs"], 300);
+        assert_eq!(r["subject"]["payload_sha256"].as_str().unwrap().len(), 64);
+        assert!(r["prompt"]["timed_label"].is_null());
+        assert_eq!(r["lock_epoch"], 0);
+        assert!(r["generation"].is_u64());
+        // 提示していない時間付きの選択は断る
+        let v = f.send(&with_proof(STORE_PROD, &c, key(), "grant:300"));
+        assert_eq!(code(&v), "bad_request");
+        let v = f.approved(STORE_PROD, key(), CHOICE_ONCE);
+        assert_eq!(v["result"]["stored"], true, "{v}");
+        assert_eq!(v["result"]["via"], "prompt");
+        assert!(v["result"]["grant_expires_in_secs"].is_null());
+
+        let env = prod_envelope("db", b"secret");
+        let line = prod_decrypt_line(&env);
+        for _ in 0..2 {
+            // グラントは作らないので、毎回承認が要る
+            let v = f.approved(&line, key(), CHOICE_ONCE);
+            assert_eq!(v["result"]["plaintext"], B64.encode(b"secret"), "{v}");
+        }
+        assert!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["grants"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(f.mock.st().prompts.is_empty());
+    }
+
+    #[test]
+    fn signature_is_single_use_and_bound_to_the_request() {
+        let f = Signed::new();
+        f.unlock();
+        assert_eq!(f.approved(STORE_PROD, key(), CHOICE_ONCE)["ok"], true);
+        let env = prod_envelope("db", b"secret");
+        let line = prod_decrypt_line(&env);
+        let c = f.challenge(&line);
+        let signed = with_proof(&line, &c, key(), CHOICE_ONCE);
+        assert_eq!(f.send(&signed)["ok"], true);
+        // 同じ署名の送り直し
+        assert_eq!(code(&f.send(&signed)), "denied");
+
+        // 承認したあとに、別のエンベロープに差し替える
+        let other = prod_envelope("db", b"other");
+        let c = f.challenge(&line);
+        let v = f.send(&with_proof(
+            &prod_decrypt_line(&other),
+            &c,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        // 別のアイテム・版番号・意図に差し替える
+        for edit in [
+            (r#""item_id":"db""#, r#""item_id":"db2""#),
+            (r#""revision":1"#, r#""revision":2"#),
+            (r#""grant_secs":300"#, r#""grant_secs":300,"intent":"x""#),
+        ] {
+            let c = f.challenge(&line);
+            let v = f.send(&with_proof(
+                &line.replace(edit.0, edit.1),
+                &c,
+                key(),
+                CHOICE_ONCE,
+            ));
+            assert_eq!(code(&v), "bad_request", "{edit:?} {v}");
+        }
+        // 暗号化：平文を差し替える
+        let enc = r#"{"v":2,"cmd":"encrypt","key_id":"p","item_id":"db","revision":1,"plaintext":"c2VjcmV0"}"#;
+        let c = f.challenge(enc);
+        let v = f.send(&with_proof(
+            &enc.replace("c2VjcmV0", "b3RoZXI="),
+            &c,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&v), "bad_request");
+        let v = f.approved(enc, key(), CHOICE_ONCE);
+        assert!(v["result"]["envelope"].is_string(), "{v}");
+        // 別の要求（authorize）に付けた署名を、復号の要求のノンスで使う
+        let c = f.challenge(&line);
+        let authorize = r#"{"v":2,"cmd":"authorize","vault_id":"prod","operation":"read"}"#;
+        let other_c = f.challenge(authorize);
+        let mut v: Value =
+            serde_json::from_str(&with_proof(&line, &c, key(), CHOICE_ONCE)).unwrap();
+        v["approval"]["signature"] =
+            json!(B64.encode(key().approve(&other_c, CHOICE_ONCE).signature));
+        assert_eq!(code(&f.send(&v.to_string())), "denied");
+        let v = f.send(&with_proof(authorize, &other_c, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["via"], "prompt", "{v}");
+    }
+
+    #[test]
+    fn forget_needs_signature_and_targets_are_fixed() {
+        let f = Signed::new();
+        f.unlock();
+        assert_eq!(f.approved(STORE_PROD, key(), CHOICE_ONCE)["ok"], true);
+        let forget = r#"{"v":2,"cmd":"forget_keys","key_prefix":"p:"}"#;
+        // 対象が無ければ承認は要らない
+        assert_eq!(f.send(forget)["result"]["forgotten"], 0);
+        let store_p1 = STORE_PROD.replace(r#""key_id":"p""#, r#""key_id":"p:1""#);
+        assert_eq!(f.approved(&store_p1, key(), CHOICE_ONCE)["ok"], true);
+        let c = f.challenge(forget);
+        let r = request_of(&c);
+        assert_eq!(r["subject"]["kind"], "forget");
+        assert_eq!(r["subject"]["targets"], 1);
+        assert_eq!(r["subject"]["key_selector"]["key_prefix"], "p:");
+        // 承認の要求のあとに、対象が増えた
+        let store_p2 = STORE_PROD.replace(r#""key_id":"p""#, r#""key_id":"p:2""#);
+        assert_eq!(f.approved(&store_p2, key(), CHOICE_ONCE)["ok"], true);
+        let v = f.send(&with_proof(forget, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request");
+        let v = f.approved(forget, key(), CHOICE_ONCE);
+        assert_eq!(v["result"]["forgotten"], 2, "{v}");
+        assert_eq!(v["result"]["via"], "prompt");
+        // ロック中はファイルからだけ消す（承認なし。user モードと同じ）
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let v = f.send(r#"{"v":2,"cmd":"forget_keys","key_ids":["p"]}"#);
+        assert_eq!(v["result"]["was_locked"], true);
+        assert_eq!(v["result"]["forgotten"], 1);
+    }
+
+    #[test]
+    fn service_mode_refuses_policy_approval_and_shutdown_only_locks() {
+        let f = Signed::new();
+        f.unlock();
+        assert_eq!(
+            code(&f.send(r#"{"v":2,"cmd":"approve_policy"}"#)),
+            "unsupported"
+        );
+        let (resp, ctl) = f.svc.handle_line(
+            br#"{"v":2,"cmd":"shutdown"}"#,
+            &ConnectionInfo { pipe_client_pid: 7 },
+        );
+        assert_eq!(ctl, Control::Continue);
+        let v: Value = serde_json::from_slice(&resp.to_line_version(2)).unwrap();
+        assert_eq!(v["result"]["shutting_down"], false);
+        assert_eq!(v["result"]["was_unlocked"], true);
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["locked"],
+            true
+        );
+        assert!(f.mock.st().policy_mac.is_none());
+    }
+
+    fn table(now: Arc<Mutex<Instant>>) -> (UserTable<Mock>, Mock, Mock) {
+        let (a, b) = (Mock::new(), Mock::new());
+        let (ma, mb) = (a.clone(), b.clone());
+        let t = UserTable::new(Box::new(move |sid| {
+            Ok(match sid {
+                SID => Some(signed_service(ma.clone(), now.clone(), key(), SID)),
+                SID_B => Some(signed_service(mb.clone(), now.clone(), other_key(), SID_B)),
+                _ => None,
+            })
+        }));
+        (t, a, b)
+    }
+
+    fn send_as(t: &UserTable<Mock>, sid: &str, session: u32, line: &str) -> Value {
+        let (resp, _) = t.handle_line(
+            sid,
+            session,
+            line.as_bytes(),
+            &ConnectionInfo { pipe_client_pid: 7 },
+        );
+        serde_json::from_slice(&resp.to_line_version(2)).unwrap()
+    }
+
+    fn unlock_as(t: &UserTable<Mock>, sid: &str, session: u32, k: &TestKey) -> Value {
+        let line = r#"{"v":2,"cmd":"unlock"}"#;
+        let c = challenge_of(&send_as(t, sid, session, line));
+        send_as(t, sid, session, &with_proof(line, &c, k, CHOICE_ONCE))
+    }
+
+    #[test]
+    fn users_have_separate_state_and_challenges() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let (t, a, b) = table(now);
+        assert_eq!(unlock_as(&t, SID, 1, key())["result"]["unlocked"], true);
+        assert_eq!(a.st().unlock_calls, 1);
+        // B はロックのまま。A の鍵の署名は B には通らない
+        let status = r#"{"v":2,"cmd":"status"}"#;
+        assert_eq!(send_as(&t, SID_B, 2, status)["result"]["locked"], true);
+        assert_eq!(code(&unlock_as(&t, SID_B, 2, key())), "denied");
+        // A の承認の要求の署名を、B の接続から使う
+        let line = r#"{"v":2,"cmd":"unlock"}"#;
+        let a_c = {
+            send_as(&t, SID, 1, r#"{"v":2,"cmd":"lock"}"#);
+            challenge_of(&send_as(&t, SID, 1, line))
+        };
+        let v = send_as(&t, SID_B, 2, &with_proof(line, &a_c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "denied");
+        assert_eq!(b.st().unlock_calls, 0);
+        assert_eq!(
+            unlock_as(&t, SID_B, 2, other_key())["result"]["unlocked"],
+            true
+        );
+        // B のロックは A に効かない
+        assert_eq!(unlock_as(&t, SID, 1, key())["result"]["unlocked"], true);
+        send_as(&t, SID_B, 2, r#"{"v":2,"cmd":"lock"}"#);
+        assert_eq!(send_as(&t, SID, 1, status)["result"]["locked"], false);
+    }
+
+    #[test]
+    fn logoff_locks_only_users_of_that_session() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let (t, _, _) = table(now.clone());
+        let status = r#"{"v":2,"cmd":"status"}"#;
+        unlock_as(&t, SID, 1, key());
+        unlock_as(&t, SID_B, 2, other_key());
+        assert_eq!(t.lock_session(1), 1);
+        assert_eq!(send_as(&t, SID, 1, status)["result"]["locked"], true);
+        assert_eq!(send_as(&t, SID_B, 2, status)["result"]["locked"], false);
+        // 解錠の期限は利用者ごとに見回る
+        *now.lock().unwrap() += Duration::from_secs(901);
+        assert_eq!(t.tick(), 1);
+        assert_eq!(send_as(&t, SID_B, 2, status)["result"]["locked"], true);
+        unlock_as(&t, SID, 3, key());
+        t.wipe_all();
+        assert_eq!(send_as(&t, SID, 3, status)["result"]["locked"], true);
+    }
+
+    #[test]
+    fn users_without_enrollment_get_not_enrolled() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let (t, _, _) = table(now);
+        let other = "S-1-5-21-1111111111-2222222222-3333333333-1003";
+        let v = send_as(&t, other, 1, r#"{"v":2,"id":9,"cmd":"ping"}"#);
+        assert_eq!(v["id"], 9);
+        assert_eq!(v["result"]["mode"], "service");
+        assert_eq!(v["result"]["enrolled"], false);
+        for line in [
+            r#"{"v":2,"cmd":"unlock"}"#,
+            r#"{"v":2,"cmd":"status"}"#,
+            r#"{"v":2,"cmd":"lock"}"#,
+        ] {
+            assert_eq!(code(&send_as(&t, other, 1, line)), "not_enrolled");
+        }
+        assert_eq!(
+            code(&send_as(&t, other, 1, r#"{"v":1,"cmd":"ping"}"#)),
+            "unsupported_version"
+        );
+        assert_eq!(
+            code(&send_as(&t, "not-a-sid", 1, r#"{"v":2,"cmd":"ping"}"#)),
+            "internal"
+        );
+        // 開けないフォルダ（確かめに失敗した）は internal
+        let t: UserTable<Mock> = UserTable::new(Box::new(|_| Err("folder check failed".into())));
+        assert_eq!(
+            code(&send_as(&t, SID, 1, r#"{"v":2,"cmd":"ping"}"#)),
+            "internal"
+        );
+    }
+
+    #[test]
+    fn signed_forget_is_not_replayed_as_a_locked_forget() {
+        let f = Signed::new();
+        f.unlock();
+        let store =
+            |id: &str| STORE_PROD.replace(r#""key_id":"p""#, &format!(r#""key_id":"{id}""#));
+        assert_eq!(f.approved(&store("p:1"), key(), CHOICE_ONCE)["ok"], true);
+        let forget = r#"{"v":2,"cmd":"forget_keys","key_prefix":"p:"}"#;
+        let c = f.challenge(forget);
+        assert_eq!(f.approved(&store("p:2"), key(), CHOICE_ONCE)["ok"], true);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        // 署名つきの送り直しは、ロック中の削除（前置きで p:2 まで消す）に回さない
+        let v = f.send(&with_proof(forget, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "locked", "{v}");
+        assert_eq!(f.mock.st().sealed.as_ref().unwrap().keys.len(), 2);
+        // 署名の無いロック中の削除は、今までどおり承認なしで消す
+        let v = f.send(forget);
+        assert_eq!(v["result"]["forgotten"], 2);
+    }
+
+    #[test]
+    fn forget_approval_is_bound_to_the_vault_of_each_target() {
+        let f = Signed::new();
+        f.unlock();
+        let store_in = |vault: &str| {
+            STORE_PROD.replace(r#""vault_id":"prod""#, &format!(r#""vault_id":"{vault}""#))
+        };
+        assert_eq!(
+            f.approved(&store_in("prod"), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let forget = r#"{"v":2,"cmd":"forget_keys","key_ids":["p"]}"#;
+        let c = f.challenge(forget);
+        // 承認のあとに、同じ key_id を別の高機密の Vault の鍵として預け直す
+        assert_eq!(
+            f.approved(forget, key(), CHOICE_ONCE)["result"]["forgotten"],
+            1
+        );
+        assert_eq!(
+            f.approved(&store_in("prod2"), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let v = f.send(&with_proof(forget, &c, key(), CHOICE_ONCE));
+        assert_ne!(v["ok"], true, "{v}");
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["key_count"],
+            1
+        );
+    }
+
+    #[test]
+    fn other_unlock_challenges_are_dropped_when_one_succeeds() {
+        let f = Signed::with_unlock_timeout(30);
+        let line = r#"{"v":2,"cmd":"unlock"}"#;
+        let first = f.challenge(line);
+        let second = f.challenge(line);
+        assert_eq!(
+            f.send(&with_proof(line, &first, key(), CHOICE_ONCE))["result"]["unlocked"],
+            true
+        );
+        // 期限でのロック（ロックの世代番号は変わらない）のあとに、残っていた要求の署名で解錠し直せない
+        f.advance(31);
+        assert!(f.svc.tick());
+        let v = f.send(&with_proof(line, &second, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "denied", "{v}");
+        assert_eq!(f.mock.st().unlock_calls, 1);
+    }
+
+    #[test]
+    fn signed_forget_is_checked_even_when_no_approval_is_needed_any_more() {
+        let f = Signed::new();
+        f.unlock();
+        let store = |id: &str, vault: &str| {
+            STORE_PROD
+                .replace(r#""key_id":"p""#, &format!(r#""key_id":"{id}""#))
+                .replace(r#""vault_id":"prod""#, &format!(r#""vault_id":"{vault}""#))
+        };
+        assert_eq!(
+            f.approved(&store("p:1", "prod"), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        assert_eq!(f.send(&store("p:dev", "dev"))["ok"], true);
+        let forget = r#"{"v":2,"cmd":"forget_keys","key_prefix":"p:"}"#;
+        let c = f.challenge(forget);
+        // 承認の要求のあとに、高機密の Vault の鍵が対象から外れる
+        let one = r#"{"v":2,"cmd":"forget_keys","key_ids":["p:1"]}"#;
+        assert_eq!(
+            f.approved(one, key(), CHOICE_ONCE)["result"]["forgotten"],
+            1
+        );
+        assert_eq!(f.send(&store("p:dev2", "dev"))["ok"], true);
+        // 承認が要らなくなっても、署名つきの送り直しは対象を確かめる（p:dev2 は承認画面に出ていない）
+        let v = f.send(&with_proof(forget, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["key_count"],
+            2
+        );
+        // 署名の無い要求は、今までどおり承認なしで消す
+        assert_eq!(f.send(forget)["result"]["forgotten"], 2);
+    }
+
+    #[test]
+    fn signed_resend_switched_to_a_vault_without_approval_is_refused() {
+        let f = Signed::new();
+        f.unlock();
+        let c = f.challenge(STORE_PROD);
+        // 承認の要求のあとに、承認の要らない Vault・別の key_id に差し替えて送り直す
+        let switched = STORE_PROD
+            .replace(r#""vault_id":"prod""#, r#""vault_id":"dev""#)
+            .replace(r#""key_id":"p""#, r#""key_id":"d""#);
+        let v = f.send(&with_proof(&switched, &c, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["key_count"],
+            0
+        );
+        // ノンスは使い切った
+        assert_eq!(
+            code(&f.send(&with_proof(STORE_PROD, &c, key(), CHOICE_ONCE))),
+            "denied"
+        );
+        // 合っている署名なら通る。承認の要らない Vault への署名の無い要求は今までどおり
+        let c = f.challenge(STORE_PROD);
+        let v = f.send(&with_proof(STORE_PROD, &c, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["stored"], true, "{v}");
+        let v = f.send(r#"{"v":2,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
+        assert_eq!(v["result"]["via"], "session");
+        // 偽の署名を付けた、承認の要らない要求は断る
+        let fake = r#"{"v":2,"cmd":"authorize","vault_id":"dev","operation":"read","approval":{"nonce":"00000000000000000000000000000000","choice":"once","signature":"AAAA"}}"#;
+        assert_eq!(code(&f.send(fake)), "denied");
     }
 }

@@ -319,6 +319,13 @@ pub struct PendingPrompt {
     pub text: PromptText,
 }
 
+impl PendingPrompt {
+    /// ダイアログを出したときの解錠の世代。
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 /// [`AgentCore::evaluate`] の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -366,6 +373,8 @@ pub struct ForgetPlan {
     /// 見積もった時点で対象だった鍵の ID（メモリの鍵と、復元できなかった封印の両方）。
     /// 承認したあとは、この一覧の鍵だけを消す（承認のあいだに足された鍵は消さない）。
     pub key_ids: Vec<String>,
+    /// `key_ids` と同じ順で、それぞれの鍵の Vault。
+    pub key_vaults: Vec<String>,
     /// 高機密 Vault の鍵を含むなら、承認ダイアログの中身。
     pub prompt: Option<PendingPrompt>,
 }
@@ -736,6 +745,7 @@ impl AgentCore {
             .collect();
         let matched = targets.len();
         let key_ids: Vec<String> = targets.iter().map(|(id, _)| (*id).clone()).collect();
+        let key_vaults: Vec<String> = targets.iter().map(|(_, v)| (*v).to_string()).collect();
         let mut vaults: Vec<&str> = targets.iter().map(|(_, v)| *v).collect();
         let policy = self.effective(trusted);
         vaults.sort_unstable();
@@ -751,6 +761,7 @@ impl AgentCore {
         Ok(ForgetPlan {
             generation,
             key_ids,
+            key_vaults,
             prompt,
         })
     }
@@ -817,6 +828,33 @@ impl AgentCore {
             removed: in_memory.len() + lost.len(),
             removed_from_disk: from_disk,
         })
+    }
+
+    /// [`AgentCore::forget`] の、対象の鍵の ID と Vault を指定する版（承認は済んでいること）。
+    ///
+    /// 消す前に、それぞれの鍵がいま `vaults` の Vault の鍵であることを、同じロックの中で確かめる。
+    /// 承認画面に出したあとに、同じ ID の鍵が別の Vault の鍵として預け直されていたら、何も消さずに
+    /// `KeyConflict` を返す（もう無い鍵は、消すものが無いだけなので構わない）。
+    pub fn forget_targets(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        ids: &[String],
+        vaults: &[String],
+        save: &mut dyn FnMut(&SealedFile) -> Result<(), String>,
+    ) -> Result<Forgotten, EngineError> {
+        let session = self.session_for(now, generation)?;
+        for (id, vault) in ids.iter().zip(vaults) {
+            let current = session
+                .keys
+                .get(id)
+                .map(|k| k.vault_id.as_str())
+                .or_else(|| session.unrestored.get(id).map(|e| e.vault_id.as_str()));
+            if current.is_some_and(|c| c != vault) {
+                return Err(EngineError::KeyConflict);
+            }
+        }
+        self.forget(now, generation, &KeySelector::Ids(ids.to_vec()), save)
     }
 
     /// 預かった Vault 鍵で 1 つのエンベロープを復号する（承認は済んでいること）。
@@ -2142,5 +2180,30 @@ mod tests {
             .unwrap();
         assert!(s.contains("都度承認の端末鍵（全 21 件）"), "{s}");
         assert!(s.contains(" ほか 1 件"), "{s}");
+    }
+
+    #[test]
+    fn forget_targets_refuses_keys_moved_to_another_vault() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        store(&mut core, now, "k", "dev", 1);
+        store(&mut core, now, "j", "dev", 2);
+        let g = core.generation(now).unwrap();
+        let ids = vec!["k".to_string(), "j".to_string()];
+        // 承認画面では k は prod の鍵だった（そのあとに dev の鍵として預け直された）
+        let vaults = vec!["prod".to_string(), "dev".to_string()];
+        assert_eq!(
+            core.forget_targets(now, g, &ids, &vaults, &mut no_save),
+            Err(EngineError::KeyConflict)
+        );
+        assert_eq!(core.status(now).key_count, 2);
+        // もう無い鍵は構わない
+        let ids = vec!["k".to_string(), "gone".to_string()];
+        let vaults = vec!["dev".to_string(), "prod".to_string()];
+        let f = core
+            .forget_targets(now, g, &ids, &vaults, &mut no_save)
+            .unwrap();
+        assert_eq!(f.removed, 1);
+        assert_eq!(core.status(now).key_count, 1);
     }
 }

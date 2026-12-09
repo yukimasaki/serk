@@ -1,4 +1,4 @@
-//! エージェントと CLI（WSL2 側はブリッジ経由）のあいだの IPC プロトコル（v1）。
+//! エージェントと CLI（WSL2 側はブリッジ経由）のあいだの IPC プロトコル（user モードは v1、サービスモードは v2）。
 //!
 //! # フレーミング
 //!
@@ -9,6 +9,14 @@
 //!
 //! リクエストには必ず `"v": 1` を入れる。無い、または対応していない版なら
 //! `unsupported_version` を返す。レスポンスにも `"v"` を入れる。
+//!
+//! サービスモード（ADR 0011）のサービスは `"v": 2` だけを受け付ける。v2 は v1 に次を足したもの。
+//!
+//! - 承認が要る要求には、`approval_required` のエラーと承認の要求（`error.approval`）を返す
+//!   （[`crate::approval`]）。クライアントは、同じ要求に `approval`（`nonce`・`choice`・`signature`）を
+//!   付けて送り直す。v1 の要求に `approval` があれば `bad_request`
+//! - 承認の鍵を登録していない利用者には、`ping` 以外のすべてに `not_enrolled` を返す
+//! - サービスモードで使えないコマンド（`approve_policy`）には `unsupported` を返す
 //!
 //! ```text
 //! → {"v":1,"id":1,"cmd":"ping"}
@@ -37,8 +45,14 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
+use crate::approval::{
+    ApprovalChallenge, ApprovalProof, MAX_CHOICE_LEN, MAX_SIGNATURE_LEN, NONCE_LEN,
+};
+
 /// プロトコルの版。互換性の無い変更をしたら上げる（コマンドやフィールドを足すだけなら上げない）。
 pub const PROTOCOL_VERSION: u32 = 1;
+/// サービスモードのプロトコルの版（ADR 0011）。
+pub const SERVICE_PROTOCOL_VERSION: u32 = 2;
 /// エンベロープ（暗号文の文字列）の上限（バイト）。サーバがアイテムの暗号文に受け付ける上限
 /// （`serk-server` の `MAX_ITEM_ENVELOPE_LEN`、1.5 MiB）と同じにする。
 pub const MAX_ENVELOPE_LEN: usize = 1536 * 1024;
@@ -287,6 +301,56 @@ pub struct Request {
     /// 応答に写す相関 ID（任意）。
     pub id: Option<u64>,
     pub command: Command,
+    /// サービスモード（v2）で、承認の要求に署名して送り直すときの署名。
+    pub approval: Option<ApprovalProof>,
+}
+
+/// `approval` の表記（署名は base64）。
+#[derive(Deserialize)]
+struct RawApproval {
+    nonce: String,
+    choice: String,
+    signature: String,
+}
+
+impl RawApproval {
+    fn into_proof(self) -> Result<ApprovalProof, String> {
+        if self.nonce.len() != NONCE_LEN * 2
+            || !self
+                .nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "approval.nonce must be {} lowercase hex digits",
+                NONCE_LEN * 2
+            ));
+        }
+        if self.choice.is_empty()
+            || self.choice.len() > MAX_CHOICE_LEN
+            || !self.choice.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(format!(
+                "approval.choice must be 1-{MAX_CHOICE_LEN} printable ASCII characters"
+            ));
+        }
+        if self.signature.len() > base64_len(MAX_SIGNATURE_LEN) {
+            return Err(format!(
+                "approval.signature must be base64 of at most {MAX_SIGNATURE_LEN} bytes"
+            ));
+        }
+        use base64::Engine;
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(&self.signature)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .ok_or("approval.signature must be base64")?;
+        Ok(ApprovalProof {
+            nonce: self.nonce,
+            choice: self.choice,
+            signature,
+        })
+    }
 }
 
 /// 受け取る JSON の全フィールド。タグ付きの enum や `flatten` を使うと serde が中間表現に
@@ -329,6 +393,8 @@ struct RawRequest<'a> {
     intent: Option<String>,
     #[serde(default)]
     grant_secs: Option<u64>,
+    #[serde(default)]
+    approval: Option<RawApproval>,
 }
 
 /// `v` と `id` を、型を問わずに受ける（符号なし整数だけを使う）。文字列なら中身を持たない。
@@ -421,6 +487,12 @@ pub enum ErrorCode {
     UnlockKeyUnavailable,
     /// エージェントの内部エラー。
     Internal,
+    /// サービスモード：承認が要る。`error.approval` の要求に署名して、同じ要求を送り直す。
+    ApprovalRequired,
+    /// サービスモード：この利用者は承認の鍵を登録していない（user モードを使う）。
+    NotEnrolled,
+    /// この動き方（サービスモード・user モード）では使えないコマンド。
+    Unsupported,
 }
 
 impl ErrorCode {
@@ -435,6 +507,9 @@ impl ErrorCode {
             ErrorCode::HelloUnavailable => "hello_unavailable",
             ErrorCode::UnlockKeyUnavailable => "unlock_key_unavailable",
             ErrorCode::Internal => "internal",
+            ErrorCode::ApprovalRequired => "approval_required",
+            ErrorCode::NotEnrolled => "not_enrolled",
+            ErrorCode::Unsupported => "unsupported",
         }
     }
 }
@@ -494,6 +569,9 @@ pub struct ErrorBody {
     pub message: String,
     /// `denied` のときの理由。
     pub reason: Option<DenyReason>,
+    /// `approval_required` のときの承認の要求。
+    /// （応答を小さく保つため、箱に入れる）
+    pub approval: Option<Box<ApprovalChallenge>>,
 }
 
 /// `decrypt` の結果。平文を持つので、破棄時にゼロ化する。
@@ -553,6 +631,7 @@ impl Response {
                 code,
                 message: message.into(),
                 reason: None,
+                approval: None,
             }),
         }
     }
@@ -565,6 +644,21 @@ impl Response {
                 code: ErrorCode::Denied,
                 message: message.into(),
                 reason: Some(reason),
+                approval: None,
+            }),
+        }
+    }
+
+    /// 承認が要ることと、署名させる承認の要求を返す（サービスモード）。
+    pub fn approval_required(id: Option<u64>, challenge: ApprovalChallenge) -> Self {
+        Self {
+            id,
+            body: Err(ErrorBody {
+                code: ErrorCode::ApprovalRequired,
+                message: "承認が要ります。承認の要求に署名して、同じ要求を送り直してください"
+                    .into(),
+                reason: None,
+                approval: Some(Box::new(challenge)),
             }),
         }
     }
@@ -578,33 +672,40 @@ impl Response {
     ///
     /// 直列化に失敗したときと、上限（[`MAX_LINE_BYTES`]）を超えたときは、固定の `internal` エラーを返す。
     pub fn to_line(&self) -> Zeroizing<Vec<u8>> {
+        self.to_line_version(PROTOCOL_VERSION)
+    }
+
+    /// [`Response::to_line`] の、`"v"` に `version` を書く版（サービスモードは
+    /// [`SERVICE_PROTOCOL_VERSION`]）。
+    pub fn to_line_version(&self, version: u32) -> Zeroizing<Vec<u8>> {
+        let versioned = Versioned(self, version);
         // 再確保で古いバッファ（平文を含み得る）がゼロ化されずに残らないよう、先に長さを数え、
         // 改行まで含めた大きさを一度で確保する（上限ぶんを毎回確保すると、1 行の上限が大きいので無駄が多い）
         let mut count = ByteCount(0);
-        let len = serde_json::to_writer(&mut count, self)
+        let len = serde_json::to_writer(&mut count, &versioned)
             .ok()
             .map(|()| count.0)
             .filter(|&n| n <= MAX_LINE_BYTES);
         let Some(len) = len else {
-            return internal_error_line();
+            return internal_error_line(version);
         };
         let mut buf = Zeroizing::new(Vec::with_capacity(len + 1));
-        if serde_json::to_writer(&mut *buf, self).is_err() || buf.len() != len {
+        if serde_json::to_writer(&mut *buf, &versioned).is_err() || buf.len() != len {
             // 数えた長さと違う（起こらないはず）。確保し直さずに捨てる
             crate::framing::zero_and_clear(&mut buf);
-            return internal_error_line();
+            return internal_error_line(version);
         }
         buf.push(b'\n');
         buf
     }
 }
 
-const INTERNAL_ERROR_LINE: &str =
-    r#"{"v":1,"ok":false,"error":{"code":"internal","message":"failed to encode response"}}"#;
-
-fn internal_error_line() -> Zeroizing<Vec<u8>> {
-    let mut buf = Zeroizing::new(Vec::with_capacity(INTERNAL_ERROR_LINE.len() + 1));
-    buf.extend_from_slice(INTERNAL_ERROR_LINE.as_bytes());
+fn internal_error_line(version: u32) -> Zeroizing<Vec<u8>> {
+    let line = format!(
+        r#"{{"v":{version},"ok":false,"error":{{"code":"internal","message":"failed to encode response"}}}}"#
+    );
+    let mut buf = Zeroizing::new(Vec::with_capacity(line.len() + 1));
+    buf.extend_from_slice(line.as_bytes());
     buf.push(b'\n');
     buf
 }
@@ -624,12 +725,22 @@ impl std::io::Write for ByteCount {
 
 impl Serialize for Response {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Versioned(self, PROTOCOL_VERSION).serialize(s)
+    }
+}
+
+/// `"v"` に書く版を指定した応答。
+struct Versioned<'a>(&'a Response, u32);
+
+impl Serialize for Versioned<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let Versioned(resp, version) = self;
         let mut map = s.serialize_map(None)?;
-        map.serialize_entry("v", &PROTOCOL_VERSION)?;
-        if let Some(id) = self.id {
+        map.serialize_entry("v", version)?;
+        if let Some(id) = resp.id {
             map.serialize_entry("id", &id)?;
         }
-        match &self.body {
+        match &resp.body {
             Ok(Payload::Json(v)) => {
                 map.serialize_entry("ok", &true)?;
                 map.serialize_entry("result", v)?;
@@ -670,6 +781,17 @@ impl Serialize for ErrorSer<'_> {
         if let Some(r) = self.0.reason {
             map.serialize_entry("reason", r.as_str())?;
         }
+        if let Some(a) = &self.0.approval {
+            map.serialize_entry(
+                "approval",
+                &serde_json::json!({
+                    "request": a.request,
+                    "nonce": a.nonce,
+                    "choices": a.choices,
+                    "expires_in_secs": a.expires_in_secs,
+                }),
+            )?;
+        }
         map.end()
     }
 }
@@ -682,6 +804,12 @@ pub fn too_long_response() -> Response {
 /// 1 行（改行を含まないバイト列）を解釈し、値を検査する。
 /// 失敗したら、そのまま返せるエラーレスポンスを返す。
 pub fn parse_request(line: &[u8]) -> Result<Request, Response> {
+    parse_request_version(line, PROTOCOL_VERSION)
+}
+
+/// [`parse_request`] の、受け付ける版を `version` にする版。`approval` は
+/// [`SERVICE_PROTOCOL_VERSION`] でだけ受け付ける。
+pub fn parse_request_version(line: &[u8], version: u32) -> Result<Request, Response> {
     let bad = |id, m: &str| Response::err(id, ErrorCode::BadRequest, m);
     let text = std::str::from_utf8(line).map_err(|_| bad(None, "invalid request: not utf-8"))?;
     let text = text.trim();
@@ -691,7 +819,7 @@ pub fn parse_request(line: &[u8]) -> Result<Request, Response> {
     if text.len() > MAX_LINE_BYTES {
         return Err(bad(None, "line too long"));
     }
-    let raw: RawRequest = match serde_json::from_str(text) {
+    let mut raw: RawRequest = match serde_json::from_str(text) {
         Ok(r) => r,
         Err(e) => {
             // id だけを拾い直す（ほかのフィールドは読み飛ばし、文字列を作らない）
@@ -708,23 +836,40 @@ pub fn parse_request(line: &[u8]) -> Result<Request, Response> {
             return Err(Response::err(
                 id,
                 ErrorCode::UnsupportedVersion,
-                format!("missing protocol version \"v\" (supported: {PROTOCOL_VERSION})"),
+                format!("missing protocol version \"v\" (supported: {version})"),
             ));
         }
-        Some(v) if v.as_u64() != Some(u64::from(PROTOCOL_VERSION)) => {
+        Some(v) if v.as_u64() != Some(u64::from(version)) => {
             return Err(Response::err(
                 id,
                 ErrorCode::UnsupportedVersion,
-                format!("unsupported protocol version (supported: {PROTOCOL_VERSION})"),
+                format!("unsupported protocol version (supported: {version})"),
             ));
         }
         Some(_) => {}
     }
+    let approval = match raw.approval.take() {
+        None => None,
+        Some(_) if version != SERVICE_PROTOCOL_VERSION => {
+            return Err(bad(
+                id,
+                "invalid request: approval is only accepted by the service (protocol v2)",
+            ));
+        }
+        Some(a) => Some(
+            a.into_proof()
+                .map_err(|m| bad(id, &format!("invalid request: {m}")))?,
+        ),
+    };
     let command = Command::from_raw(raw).map_err(|m| bad(id, &format!("invalid request: {m}")))?;
     command
         .validate()
         .map_err(|m| bad(id, &format!("invalid request: {m}")))?;
-    Ok(Request { id, command })
+    Ok(Request {
+        id,
+        command,
+        approval,
+    })
 }
 
 /// serde_json のエラーを、入力の中身を含まない短い分類にする。

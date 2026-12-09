@@ -18,6 +18,8 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | `engine` | 解錠状態、自動ロックとゼロ化、グラント、Vault 鍵での暗号化・復号、承認ダイアログの文面 | 共通 |
 | `sealed` | アンロック鍵、それで封印した鍵のファイル、ポリシーの MAC | 共通 |
 | `service` | 1 行のリクエストの処理。Windows Hello・DPAPI・ファイルは `Platform` トレイトの向こう | 共通 |
+| `approval` | サービスモードの承認の要求・保留・署名の検証 | 共通 |
+| `users` | サービスモードで、Windows の利用者（SID）ごとに状態を分ける表 | 共通 |
 | `pipe` | パイプ名と DACL（SDDL） | 共通 |
 | `win` | Named Pipe、Windows Hello、DPAPI、確認のウィンドウ、2 つの実行ファイルの本体（unsafe はここだけ） | Windows |
 
@@ -114,6 +116,53 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - ブリッジは、行に改行を足さずに別に書く（足すと確保し直しが起きる）
 - Named Pipe の送受信バッファは 64 KiB のまま（バイト単位のパイプなので、長い行も分けて流れる）
 - Linux の CLI の標準入力の上限（1 MiB）より、エージェントの平文の上限のほうが大きい
+
+## サービスモード（プロトコル v2、ADR 0011）
+
+[ADR 0011](../../docs/adr/0011-isolate-win-agent-from-same-user-code.md) のサービスモードでは、エージェントを仮想アカウント
+`NT SERVICE\serk-agent` の Windows サービスとして動かす。OS に依存しない層（`approval`・`users`・`service` の
+`Service::into_signed`）はできている。サービスの入口・パイプ・データのフォルダ（#40 の続き）、承認ヘルパー（#41）、
+ブリッジと CLI（#42）はまだ無い。
+
+- パイプは `\\.\pipe\serk-agent` の 1 つ。SDDL は `D:P(A;;GA;;;<サービスの SID>)(A;;GA;;;SY)(A;;0x12019b;;;AU)`
+  （`pipe::service_pipe_sddl`）。接続ごとに相手のトークンから SID を取り、`UserTable` でその利用者の状態にだけ渡す
+- 要求には `"v":2` を入れる。v1 の要求は `unsupported_version`。v1（user モード）の要求に `approval` があれば `bad_request`
+- 承認の鍵を登録していない利用者には、`ping`（`"enrolled":false`）以外のすべてに `not_enrolled` を返す
+- `ping` の結果に `mode`（`service`／`user`）が入る。`status` の `unlock_method` は `signed`
+- `approve_policy` は `unsupported`。ポリシーは利用者が書けないフォルダから読み、MAC を使わずに信頼する
+- `shutdown` はサービスを止めず、その利用者をロックするだけ（`"shutting_down":false`）
+
+### 承認の往復
+
+解錠と、高機密の Vault の操作（`authorize`・`store_key`・`decrypt`・`encrypt`・`forget_keys`）は、2 回の往復になる。
+
+```text
+→ {"v":2,"id":1,"cmd":"unlock"}
+← {"v":2,"id":1,"ok":false,"error":{"code":"approval_required","message":"…",
+     "approval":{"request":"{\"format\":\"serk-approval-request/v1\",…}","nonce":"<32 桁の 16 進>","choices":["once"],"expires_in_secs":120}}}
+→ {"v":2,"id":2,"cmd":"unlock","approval":{"nonce":"<同じノンス>","choice":"once","signature":"<base64>"}}
+← {"v":2,"id":2,"ok":true,"result":{"unlocked":true,…}}
+```
+
+- `request` は正規化した承認の要求（フィールドの順を固定した、空白なしの JSON）。利用者の SID、サービスの起動ごとの乱数、
+  ノンス、期限、ロックの世代番号、解錠の世代、承認の対象（`subject`：操作・Vault・アイテム・鍵・版番号・`persist`・
+  申告・`grant_secs`・エンベロープや平文や Vault 鍵の SHA-256・削除の対象の一覧の SHA-256）、選択肢、確認のウィンドウの文面を持つ
+- 承認ヘルパーは `request` の文面を出し、利用者が選んだ `choice` について、次のバイト列を Windows Hello の鍵
+  （`serk-approval-v1`）で署名させる。Windows Hello は、これを SHA-256 で要約して RSASSA-PKCS1-v1_5 で署名する
+
+  ```text
+  "serk-approval/v1\n" || SHA-256(request のバイト列) || "\n" || choice
+  ```
+
+- サービスは、登録した公開鍵（SubjectPublicKeyInfo、2048 ビット以上の RSA）で署名を確かめる。送り直された要求から作った
+  承認の対象が、承認の要求のものと一致しなければ `bad_request`（エンベロープなどを差し替えさせない）。`choice` が選択肢に
+  無ければ `bad_request`。署名が合わない・ノンスが使用済みか期限切れなら `denied`。承認の要求のあとに `lock` されたら
+  （ロックの世代番号が変わったら）、再解錠されたら `locked`
+- 署名（`approval`）が付いた要求は、承認なしで通る判定になっても、署名と対象を確かめてから実行する
+- ロック中の `forget_keys` は、user モードと同じく署名なしで封印した鍵を消す（ADR 0011 の 6）
+- ノンスは 1 回だけ使える（確かめに失敗しても消す）。期限は 120 秒。保留は利用者ごとに 16 件まで
+- 高機密の Vault には、`grant_secs` を付けても `once` だけを提示する（Vault ごとに時間付きの許可を許す
+  `allow_timed_grant` は #43）
 
 ## 古い CLI・ブリッジとの組み合わせ
 
