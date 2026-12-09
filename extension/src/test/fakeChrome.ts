@@ -1,0 +1,87 @@
+/**
+ * テスト用の `chrome.storage` の保存場所と、`Controller` に渡す `Platform`。
+ *
+ * 値は JSON にしてから置く（`chrome.storage` と同じく、置いた値と読んだ値は別のオブジェクト）。
+ */
+import type { Platform } from "../core/controller";
+import type { RestrictableArea } from "../core/storage";
+
+export class FakeArea implements RestrictableArea {
+  readonly values = new Map<string, string>();
+  accessLevel: string | null = null;
+  /** `setAccessLevel` を失敗させる。 */
+  failAccessLevel = false;
+  /** 書いた順の記録（`setAccessLevel` は `"<accessLevel>"`）。 */
+  readonly log: string[] = [];
+  /** 書く前に待つ（キーを受け取り、待つ Promise を返す）。書いているあいだのロックをまねる。 */
+  beforeSet: ((key: string) => Promise<void>) | null = null;
+
+  async get(keys: string[]): Promise<Record<string, unknown>> {
+    const out: Record<string, unknown> = {};
+    for (const key of keys) {
+      const raw = this.values.get(key);
+      if (raw !== undefined) out[key] = JSON.parse(raw);
+    }
+    return out;
+  }
+
+  async set(items: Record<string, unknown>): Promise<void> {
+    for (const [key, value] of Object.entries(items)) {
+      const raw = JSON.stringify(value);
+      if (this.beforeSet) await this.beforeSet(key);
+      this.values.set(key, raw);
+      this.log.push(`set:${key}`);
+    }
+  }
+
+  async remove(keys: string[]): Promise<void> {
+    for (const key of keys) {
+      this.values.delete(key);
+      this.log.push(`remove:${key}`);
+    }
+  }
+
+  async setAccessLevel(options: { accessLevel: string }): Promise<void> {
+    if (this.failAccessLevel) throw new Error("setAccessLevel failed");
+    this.accessLevel = options.accessLevel;
+    this.log.push(`<${options.accessLevel}>`);
+  }
+
+  read(key: string): unknown {
+    const raw = this.values.get(key);
+    return raw === undefined ? undefined : JSON.parse(raw);
+  }
+
+  /** ブラウザを閉じた（`chrome.storage.session` が消える）。 */
+  clear(): void {
+    this.values.clear();
+    this.accessLevel = null;
+  }
+}
+
+export type FakePlatform = Platform & {
+  local: FakeArea;
+  session: FakeArea;
+  clock: { now: number };
+  lockAt: number | null;
+};
+
+export function fakePlatform(local = new FakeArea(), session = new FakeArea(), clock = { now: 1_000_000 }): FakePlatform {
+  const platform: FakePlatform = {
+    local,
+    session,
+    clock,
+    lockAt: null,
+    now: () => clock.now,
+    loadWasm: async () => undefined,
+    scheduleLock: (at) => {
+      platform.lockAt = at;
+    },
+    clearLockSchedule: () => {
+      platform.lockAt = null;
+    },
+    hasHostPermission: async () => true,
+    deviceName: "Chrome 拡張",
+  };
+  return platform;
+}

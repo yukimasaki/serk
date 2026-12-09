@@ -69,7 +69,7 @@ export class KnownRevisions {
   /** Vault の ID → 確認済みの鍵の世代（`revision` に鍵の世代を入れる）。 */
   private readonly vaults = new Map<string, Known>();
   private readonly storageKey: string | null;
-  private readonly storage: KnownStorage | null;
+  private readonly backing: KnownStorage | null;
 
   /** 当てた削除の記録（キー → 削除の変更番号）。このタブのものと、ほかのタブが保存したもの。 */
   private readonly removedItems = new Map<string, number>();
@@ -80,10 +80,10 @@ export class KnownRevisions {
   private batching = 0;
   private dirty = false;
 
-  /** `storageKey` が `null` なら保存しない。`storage` を省くと localStorage に置く。 */
-  constructor(storageKey: string | null, storage: KnownStorage | null = defaultStorage()) {
+  /** `storageKey` が `null` なら保存しない。`backing` を省くと localStorage に置く。 */
+  constructor(storageKey: string | null, backing: KnownStorage | null = defaultStorage()) {
     this.storageKey = storageKey;
-    this.storage = storage;
+    this.backing = backing;
     this.load();
   }
 
@@ -101,7 +101,7 @@ export class KnownRevisions {
     if (!this.storageKey) return;
     let raw: string | null;
     try {
-      raw = this.storage?.getItem(this.storageKey) ?? null;
+      raw = this.backing?.getItem(this.storageKey) ?? null;
     } catch {
       return;
     }
@@ -193,7 +193,7 @@ export class KnownRevisions {
   private load(): void {
     if (!this.storageKey) return;
     try {
-      const raw = this.storage?.getItem(this.storageKey);
+      const raw = this.backing?.getItem(this.storageKey);
       if (!raw) return;
       this.lastRaw = raw;
       const parsed = JSON.parse(raw) as Stored;
@@ -244,7 +244,7 @@ export class KnownRevisions {
    * 削除をまだ同期していないタブが持つ、削除より前の確認結果を戻さないため。
    */
   private mergeStored(): void {
-    const theirs = new KnownRevisions(this.storageKey, this.storage);
+    const theirs = new KnownRevisions(this.storageKey, this.backing);
     for (const [key, seq] of theirs.removedItems) {
       this.removedItems.set(key, Math.max(this.removedItems.get(key) ?? -1, seq));
     }
@@ -288,7 +288,7 @@ export class KnownRevisions {
         vaults: KnownRevisions.trimmed(this.removedVaults),
       };
       const raw = JSON.stringify({ v: 1, items, vaults, removed } satisfies Stored);
-      this.storage?.setItem(this.storageKey, raw);
+      this.backing?.setItem(this.storageKey, raw);
       this.lastRaw = raw;
     } catch {
       // 保存できない（プライベートブラウズなど）。このタブのあいだだけ使う。

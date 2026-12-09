@@ -1,0 +1,118 @@
+/**
+ * 拡張の保存場所（ADR 0014 の 5）。
+ *
+ * - `chrome.storage.session`（メモリの中だけ。ブラウザを閉じると消える）：選んだ Vault の Vault Key、
+ *   アクセストークン、ロックの期限（最後に操作した時刻）
+ * - `chrome.storage.local`（ディスク）：サーバの URL・メールアドレス・鍵導出のパラメータ（秘密ではない）、
+ *   Secret Key（利用者が「置かない」を選ばなければ）、拡張用のセッションのリフレッシュトークンと ID、
+ *   選んだ Vault の ID、確認済みの基準、設定
+ *
+ * Master Key とマスターパスワードは、どちらにも置かない。どちらの保存場所も、書く前に
+ * `setAccessLevel` で `TRUSTED_CONTEXTS`（拡張のページと service worker）に絞る。
+ */
+import type { KdfParams, MasterKdf } from "@web/api/client";
+
+/** `chrome.storage` の保存場所のうち、使う操作だけ（テストでは差し替える）。 */
+export type StorageArea = {
+  get(keys: string[]): Promise<Record<string, unknown>>;
+  set(items: Record<string, unknown>): Promise<void>;
+  remove(keys: string[]): Promise<void>;
+};
+
+export type RestrictableArea = StorageArea & {
+  setAccessLevel(options: { accessLevel: "TRUSTED_CONTEXTS" | "TRUSTED_AND_UNTRUSTED_CONTEXTS" }): Promise<void>;
+};
+
+/** `chrome.storage.local` の `account`。 */
+export type StoredAccount = {
+  /** サーバの origin。 */
+  serverUrl: string;
+  email: string;
+  /** 鍵導出の第 1 段のパラメータ（ログインで受け取ったもの。ロックの解除ではサーバに聞き直さない）。 */
+  kdf: KdfParams;
+  /** 確かめた第 2 段のパラメータ（これより低いコストはロックの解除で受け付けない）。v1 なら `null`。 */
+  masterKdf: MasterKdf | null;
+  /** Secret Key（16 バイトを数の配列で）。利用者が「置かない」を選んだら `null`。 */
+  secretKey: number[] | null;
+  /** 拡張用のセッションのリフレッシュトークン。失効したら `null`（ログインし直す）。 */
+  refreshToken: string | null;
+  /** 拡張用のセッションの ID（選び直したときに、古いセッションを失効させるため）。 */
+  sessionId: string | null;
+  /** 拡張に出す Vault の ID（名前は置かない）。 */
+  vaultIds: string[];
+};
+
+/** `chrome.storage.session` の `unlock`（拡張だけで解錠した形）。 */
+export type StoredUnlock = {
+  mode: "standalone";
+  /** Vault の ID → Vault Key（32 バイトを数の配列で）と、その鍵の世代。 */
+  vaultKeys: Record<string, { key: number[]; keyEpoch: number }>;
+};
+
+export type StoredSettings = {
+  autoLockMinutes: number;
+};
+
+export const LOCAL_ACCOUNT = "account";
+export const LOCAL_SETTINGS = "settings";
+export const SESSION_UNLOCK = "unlock";
+export const SESSION_ACCESS_TOKEN = "accessToken";
+/** 最後に操作した時刻（ミリ秒）。ロックの期限は、これと設定の分数で決める。 */
+export const SESSION_LAST_ACTIVE = "lastActiveAt";
+
+/** 確認済みの基準を置くキー（サーバとメールアドレスごと）。 */
+export function knownKey(serverUrl: string, email: string): string {
+  return `known:${serverUrl}|${email.toLowerCase()}`;
+}
+
+/**
+ * 両方の保存場所を `TRUSTED_CONTEXTS` に絞る。service worker が起きるたびに、何かを書く前に呼ぶ。
+ * 絞れなければ例外（そのときは何も書かない）。
+ */
+export async function restrictAccess(local: RestrictableArea, session: RestrictableArea): Promise<void> {
+  await session.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  await local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isByteArray(value: unknown, length: number): value is number[] {
+  return Array.isArray(value) && value.length === length && value.every((b) => Number.isInteger(b) && b >= 0 && b <= 255);
+}
+
+/** 読んだ値の形を確かめる。違えば `null`（壊れた値は使わない）。 */
+export function parseAccount(value: unknown): StoredAccount | null {
+  if (!isObject(value)) return null;
+  const a = value;
+  if (typeof a.serverUrl !== "string" || typeof a.email !== "string" || !isObject(a.kdf)) return null;
+  if (a.secretKey !== null && !isByteArray(a.secretKey, 16)) return null;
+  if (a.refreshToken !== null && typeof a.refreshToken !== "string") return null;
+  if (a.sessionId !== null && typeof a.sessionId !== "string") return null;
+  if (!Array.isArray(a.vaultIds) || !a.vaultIds.every((id) => typeof id === "string")) return null;
+  if (a.masterKdf !== null && !isObject(a.masterKdf)) return null;
+  return a as unknown as StoredAccount;
+}
+
+export function parseUnlock(value: unknown): StoredUnlock | null {
+  if (!isObject(value) || value.mode !== "standalone" || !isObject(value.vaultKeys)) return null;
+  for (const entry of Object.values(value.vaultKeys)) {
+    if (!isObject(entry) || !isByteArray(entry.key, 32) || !Number.isSafeInteger(entry.keyEpoch)) return null;
+  }
+  return value as unknown as StoredUnlock;
+}
+
+/** WebUI と同じ自動ロックの選択肢（分）。 */
+export const AUTO_LOCK_CHOICES = [1, 5, 15, 30, 60, 240] as const;
+export const DEFAULT_AUTO_LOCK_MINUTES = 15;
+
+export function parseSettings(value: unknown): StoredSettings {
+  const minutes = isObject(value) ? value.autoLockMinutes : undefined;
+  return {
+    autoLockMinutes:
+      typeof minutes === "number" && (AUTO_LOCK_CHOICES as readonly number[]).includes(minutes)
+        ? minutes
+        : DEFAULT_AUTO_LOCK_MINUTES,
+  };
+}

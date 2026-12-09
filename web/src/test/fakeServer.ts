@@ -8,6 +8,9 @@
  * - `If-Match` の 428 / 409、`vault_generation` の 409、履歴、トークンのローテーション
  * - 鍵導出の第 2 段（ADR 0012）：登録の目標、`GET`/`POST /account/master-kdf`、ラップを預ける API、
  *   Vault の作成とローテーションの開始での Master Key の世代の照合、差分同期の `master_key_generation`
+ * - 拡張用のセッション（ADR 0014 の 2）：発行（`replaces` で古いセッションを失効）、範囲の照合
+ *   （範囲の Vault の取得・`vault_ids` で絞った差分同期・`master-kdf`・ログアウトだけを通す）、
+ *   リフレッシュで範囲を引き継ぐこと。Vault の一覧（`GET /vaults`）と取得（`GET /vaults/{id}`）
  *
  * 暗号文は読めない（実物と同じく、エンベロープ文字列として保存するだけ）。
  */
@@ -84,6 +87,11 @@ export class FakeServer {
   refresh = new Map<string, boolean>();
   requests: { method: string; path: string; headers: Record<string, string>; body: unknown }[] = [];
   private tokenCounter = 0;
+  /** セッション（ID ごと）。`scope` は拡張用のセッションの範囲の Vault の ID（普通のセッションは `null`）。 */
+  sessions = new Map<string, { email: string; scope: string[] | null; revoked: boolean }>();
+  /** トークン → セッションの ID。 */
+  private tokenSession = new Map<string, string>();
+  private sessionCounter = 0;
   private holds: { match: Matcher; gate: Promise<void>; after: boolean }[] = [];
   private failures: { match: Matcher; kind: "network" | "server" | "after" }[] = [];
 
@@ -129,7 +137,13 @@ export class FakeServer {
     return user;
   }
 
-  private issueTokens(email: string) {
+  private issueTokens(email: string, sessionId: string | null = null, scope: string[] | null = null) {
+    let id = sessionId;
+    if (id === null) {
+      this.sessionCounter += 1;
+      id = `s${this.sessionCounter}`;
+      this.sessions.set(id, { email, scope, revoked: false });
+    }
     this.tokenCounter += 1;
     const access = `access-${this.tokenCounter}`;
     const refresh = `refresh-${this.tokenCounter}`;
@@ -137,8 +151,10 @@ export class FakeServer {
     this.refresh.set(refresh, true);
     this.tokenOwner.set(access, email);
     this.tokenOwner.set(refresh, email);
+    this.tokenSession.set(access, id);
+    this.tokenSession.set(refresh, id);
     return {
-      session_id: "s1",
+      session_id: id,
       token_type: "Bearer",
       access_token: access,
       access_expires_at: Date.now() + 900_000,
@@ -225,18 +241,47 @@ export class FakeServer {
     if (path === "/auth/refresh" && method === "POST") {
       const token = String(b.refresh_token);
       if (this.refresh.get(token) !== true) return json(401, { error: "unauthorized" });
+      const sessionId = this.tokenSession.get(token)!;
+      if (this.sessions.get(sessionId)?.revoked) return json(401, { error: "unauthorized" });
       this.refresh.set(token, false);
       this.access.clear();
-      return json(200, this.issueTokens(this.tokenOwner.get(token)!));
+      // リフレッシュでは同じセッションの行を更新するので、範囲は変わらない。
+      return json(200, this.issueTokens(this.tokenOwner.get(token)!, sessionId));
     }
 
     const auth = headers.Authorization?.replace(/^Bearer /, "");
     if (!auth || !this.access.has(auth)) return json(401, { error: "unauthorized" });
+    const session = this.sessions.get(this.tokenSession.get(auth)!)!;
+    if (session.revoked) return json(401, { error: "unauthorized" });
     const user = this.user(this.tokenOwner.get(auth)!);
 
     if (path === "/auth/logout" && method === "POST") {
       this.access.delete(auth);
+      session.revoked = true;
       return new Response(null, { status: 204 });
+    }
+
+    // ---- 拡張用のセッション（ADR 0014 の 2） ----
+    if (session.scope !== null) {
+      const one = path.match(/^\/vaults\/([^/]+)$/);
+      const ids = url.searchParams.get("vault_ids")?.split(",") ?? null;
+      const allowed =
+        (path === "/account/master-kdf" && method === "GET") ||
+        (one !== null && method === "GET" && session.scope.includes(decodeURIComponent(one[1]!))) ||
+        (path === "/sync" && method === "GET" && ids !== null && ids.every((id) => session.scope!.includes(id)));
+      if (!allowed) return json(403, { error: "out_of_scope" });
+    }
+    if (path === "/auth/extension-sessions" && method === "POST") {
+      const ids = [...new Set(b.vault_ids as string[])].sort();
+      if (ids.length === 0 || ids.length > 100) return json(400, { error: "invalid_vault_ids" });
+      if (!ids.every((id) => this.vaults.has(id))) return json(404, { error: "not_found" });
+      const replaces = (b.replaces ?? null) as string | null;
+      const old = replaces === null ? undefined : this.sessions.get(replaces);
+      if (old && old.email === user.email) {
+        if (old.scope === null) return json(400, { error: "not_extension_session" });
+        old.revoked = true;
+      }
+      return json(201, this.issueTokens(user.email, null, ids));
     }
 
     // ---- 鍵導出の第 2 段（ADR 0012） ----
@@ -295,6 +340,8 @@ export class FakeServer {
 
     // ---- 同期 ----
     if (path === "/sync" && method === "GET") {
+      const filter = url.searchParams.get("vault_ids")?.split(",") ?? null;
+      const inFilter = (vaultId: string) => filter === null || filter.includes(vaultId);
       const since = Number(url.searchParams.get("since") ?? 0);
       this.beforeSync?.(since);
       if (since > this.seq) return json(410, { error: "cursor_ahead" });
@@ -304,9 +351,9 @@ export class FakeServer {
       if (since > 0 && since < this.tombstoneFloor && !fullSync) return json(410, { error: "cursor_expired" });
       if (since > 0 && fullSync && presented !== null) this.continuations.delete(presented);
       const seqs = [
-        ...[...this.vaults.values()].flatMap((v) => [v.sync_cursor, v.generation]),
-        ...[...this.items.values()].map((i) => i.version),
-        ...this.tombstones.map((t) => t.change_seq),
+        ...[...this.vaults.values()].filter((v) => inFilter(v.id)).flatMap((v) => [v.sync_cursor, v.generation]),
+        ...[...this.items.values()].filter((i) => inFilter(i.vault_id)).map((i) => i.version),
+        ...this.tombstones.filter((t) => inFilter(t.vault_id)).map((t) => t.change_seq),
       ]
         .filter((s) => s > since)
         .sort((a, b) => a - b);
@@ -323,9 +370,9 @@ export class FakeServer {
         cursor: upto,
         has_more: hasMore,
         continuation,
-        deleted: this.tombstones.filter((t) => inRange(t.change_seq)),
-        vaults: [...this.vaults.values()].filter((v) => inRange(v.sync_cursor) || inRange(v.generation)),
-        items: [...this.items.values()].filter((i) => inRange(i.version)),
+        deleted: this.tombstones.filter((t) => inFilter(t.vault_id) && inRange(t.change_seq)),
+        vaults: [...this.vaults.values()].filter((v) => inFilter(v.id) && (inRange(v.sync_cursor) || inRange(v.generation))),
+        items: [...this.items.values()].filter((i) => inFilter(i.vault_id) && inRange(i.version)),
         master_key_generation: user.masterGeneration,
       });
     }
@@ -351,7 +398,17 @@ export class FakeServer {
       return json(201, vault);
     }
 
+    if (path === "/vaults" && method === "GET") {
+      const after = Number(url.searchParams.get("after") ?? 0);
+      const vaults = [...this.vaults.values()].filter((v) => v.sync_cursor > after).sort((a, c) => a.sync_cursor - c.sync_cursor);
+      return json(200, { vaults, cursor: vaults.at(-1)?.sync_cursor ?? after, has_more: false });
+    }
+
     const vm = path.match(/^\/vaults\/([^/]+)$/);
+    if (vm && method === "GET") {
+      const vault = this.vaults.get(decodeURIComponent(vm[1]!));
+      return vault ? json(200, vault) : json(404, { error: "not_found" });
+    }
     if (vm && (method === "PATCH" || method === "DELETE")) {
       const vaultId = decodeURIComponent(vm[1]!);
       const vault = this.vaults.get(vaultId);
