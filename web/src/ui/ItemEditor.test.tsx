@@ -117,7 +117,7 @@ describe("ItemEditor の必須と任意（#94）", () => {
     await vi.waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ title: "T" }), "v2"));
   });
 
-  it("作成中に、選んでいた Vault が同期で消えたら、残っている先頭の Vault に選び直す", async () => {
+  it("作成中に、選んでいた Vault が同期で消えたら、別の Vault に黙って替えず、選び直すまで保存しない", async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     const props = {
       mode: "create" as const,
@@ -138,10 +138,17 @@ describe("ItemEditor の必須と任意（#94）", () => {
     );
     fireEvent.change(screen.getByLabelText("Vault"), { target: { value: "v2" } });
     rerender(<ItemEditor {...props} vaults={[{ id: "v1", name: "個人" }]} />);
-    await vi.waitFor(() => expect(screen.getByLabelText("Vault")).toHaveValue("v1"));
+    await vi.waitFor(() => expect(screen.getByLabelText("Vault")).toHaveValue(""));
+    expect(await screen.findByText("Vault を選んでください")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("タイトル"), { target: { value: "T" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(screen.getByText(/入力していない必須の欄があります/)).toBeInTheDocument());
+    expect(onSave).not.toHaveBeenCalled();
+    // 選び直すと保存でき、エラーの表示も消える
+    fireEvent.change(screen.getByLabelText("Vault"), { target: { value: "v1" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await vi.waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ title: "T" }), "v1"));
+    expect(screen.queryByText("Vault を選んでください")).toBeNull();
   });
 });
 

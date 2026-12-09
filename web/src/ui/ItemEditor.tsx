@@ -90,11 +90,12 @@ export function ItemEditor({
   const kind = useWatch({ control, name: "kind" });
   const selectedVault = useWatch({ control, name: "vaultId" });
 
-  // 作成中に、選んでいた作成先の Vault が同期で消えたら、残っている先頭の Vault に選び直す
+  // 作成中に、選んでいた作成先の Vault が同期で消えたら、選択を空にして選び直してもらう。
+  // 黙って別の Vault に替えると、利用者が気づかずに意図と違う（共有の）Vault へ秘密の値を保存してしまう
+  const vaultMissing = mode === "create" && !!vaults && selectedVault !== "" && !vaults.some((v) => v.id === selectedVault);
   useEffect(() => {
-    if (mode !== "create" || !vaults || vaults.some((v) => v.id === selectedVault)) return;
-    setValue("vaultId", vaults[0]?.id ?? "");
-  }, [mode, vaults, selectedVault, setValue]);
+    if (vaultMissing) setValue("vaultId", "", { shouldValidate: true });
+  }, [vaultMissing, setValue]);
 
   // セクションを削除したら、描画のあとで隣のセクションの名前の欄へフォーカスを移す
   // （［セクションを削除］は 2 つ以上あるときだけ出すので、隣は必ずある）
@@ -159,6 +160,10 @@ export function ItemEditor({
           {mode === "create" && vaults && (
             <LabeledSelect label="Vault" required error={errors.vaultId?.message}>
               <NativeSelect aria-invalid={!!errors.vaultId || undefined} className="w-full" {...register("vaultId")}>
+                {/* 選んでいた Vault が消えたときの空の選択。値を空にする前から置いておく（無いと select が先頭を選ぶ） */}
+                <NativeSelectOption value="" disabled hidden>
+                  選択してください
+                </NativeSelectOption>
                 {vaults.map((v) => (
                   <NativeSelectOption key={v.id} value={v.id}>
                     {v.name}
