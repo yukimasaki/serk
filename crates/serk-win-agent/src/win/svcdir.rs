@@ -29,8 +29,9 @@ use windows::core::HSTRING;
 
 use super::sys::{SecurityDescriptor, sid_to_string, win_err};
 use crate::svcdata::{
-    AGENT_DIR, Ace, AceKind, INSTALL_DIR, Protection, ROOT_DIR, check_install, check_protected,
-    check_protected_dir, check_secret, install_dir_sddl, is_secret_file, protected_dir_sddl,
+    AGENT_DIR, Ace, AceKind, INSTALL_DIR, Protection, ROOT_DIR, admin_only_dir_sddl, check_install,
+    check_protected, check_protected_dir, check_secret, install_dir_sddl, is_secret_file,
+    protected_dir_sddl,
 };
 
 const READ_CONTROL: u32 = 0x0002_0000;
@@ -179,6 +180,16 @@ pub fn create_protected_dir(path: &Path, service_sid: &str) -> Result<(), String
             path.display()
         ))
     }
+}
+
+/// 新しいフォルダを、SYSTEM と Administrators だけが使える DACL（[`admin_only_dir_sddl`]）で作る。
+/// 既にあれば止まる（ほかのプロセスが先に作った場所を使わない。`serk-setup.exe` の一時フォルダ）。
+pub fn create_new_admin_dir(path: &Path) -> Result<(), String> {
+    let sd = SecurityDescriptor::from_sddl(&admin_only_dir_sddl())?;
+    let sa = sd.attributes();
+    // SAFETY: 名前と sa は呼び出しのあいだ生きている
+    unsafe { CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&sa)) }
+        .map_err(|e| format!("{}: {}", path.display(), win_err("CreateDirectoryW", &e)))
 }
 
 /// `sddl` でフォルダを作る。既にあれば何もしない（確かめは呼び出し側）。

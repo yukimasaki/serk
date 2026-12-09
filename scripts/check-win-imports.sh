@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# serk-setup.exe が import する DLL が、KnownDLLs と API セット（api-ms-win-*）だけかを確かめる（#44）。
+#
+# serk-setup.exe は、利用者がダウンロードしたフォルダから昇格して動く。KnownDLLs に無い DLL を import すると、
+# 起動のときに、同じフォルダに置かれた同じ名前の DLL を読み込む。KnownDLLs は System32 から読まれる。
+#
+# 使い方: scripts/check-win-imports.sh <exe>（MinGW-w64 の objdump が要る。OBJDUMP で変えられる）
+set -euo pipefail
+
+exe="${1:?使い方: $0 <exe>}"
+objdump="${OBJDUMP:-x86_64-w64-mingw32-objdump}"
+
+# Windows 11 の HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs にあるもの（小文字）
+known="advapi32 clbcatq combase comdlg32 coml2 difxapi gdi32 gdiplus imagehlp imm32 kernel32 msctf msvcrt
+normaliz nsi ole32 oleaut32 psapi rpcrt4 sechost setupapi shcore shell32 shlwapi user32 wldap32 ws2_32 ntdll"
+
+bad=0
+while read -r dll; do
+  name="$(printf '%s' "$dll" | tr 'A-Z' 'a-z')"
+  base="${name%.dll}"
+  case "$base" in
+    api-ms-win-*|ext-ms-win-*) continue ;;
+  esac
+  if ! printf '%s\n' $known | grep -qx "$base"; then
+    echo "KnownDLLs に無い DLL を import しています: $dll" >&2
+    bad=1
+  fi
+done < <("$objdump" -p "$exe" | sed -n 's/^[[:space:]]*DLL Name: //p' | sort -fu)
+
+if [ "$bad" -ne 0 ]; then
+  exit 1
+fi
+echo "$exe: import は KnownDLLs と API セットだけです"

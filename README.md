@@ -75,6 +75,48 @@ serk item create db --vault dev --generate password
 2. サーバを止める
 3. 起動用スクリプトが `DB :` に表示したファイルを、同じ名前の `-wal`・`-shm` のファイルと一緒に削除する
 
+## Windows の常駐エージェント（サービスモード）を入れる・消す
+
+WSL2 から使うとき、鍵を預ける Windows の常駐エージェントを、Windows のサービスとして入れます（[ADR 0011](docs/adr/0011-isolate-win-agent-from-same-user-code.md)）。同じ Windows ユーザーで動くほかのプログラム（AI エージェントが書いて動かすコードなど）から、預けた鍵を守るためです。
+
+前提：
+
+- Windows 11（x64）で、Windows Hello（PIN か生体認証）を設定してあること
+- 自分のアカウントで管理者に昇格できること（管理者が別のアカウントの端末には、まだ対応していません。#48）
+
+### 入れる
+
+1. Releases から `serk-setup-<版>.exe` と `SHA256SUMS` を落とし、PowerShell の `Get-FileHash serk-setup-<版>.exe` の値が `SHA256SUMS` と同じことを確かめる
+2. `serk-setup-<版>.exe` を開く。配布物にまだ署名が無いので、SmartScreen が「Windows によって PC が保護されました」を出します。［詳細情報］→［実行］で進めてください（Smart App Control を有効にしている端末では、署名が入るまで実行できません）
+3. ユーザー アカウント制御（UAC）で［はい］を押す。管理者の確認はこの 1 回だけです
+4. Windows Hello の確認に応じる。承認の鍵が作られ、サービスに登録されます。最後に「サービスモードで登録済み」と出れば終わりです
+5. WSL では、Releases の `serk-<版>-x86_64-linux.tar.gz` を展開し、`serk` を `PATH` の通ったディレクトリに置く。`serk agent status` で、サービスモードになっていることが分かります。今まで user モードで使っていたなら、`serk agent migrate` で鍵とポリシーをサービスへ移します
+
+`serk-setup.exe` は、もう一度流しても問題ありません。入っている版が同じなら MSI を飛ばし、登録が済んでいれば何もしません。同じ端末のほかの Windows ユーザーも、それぞれ `serk-setup.exe` を流して登録します。
+
+管理者が MSI だけを入れる場合は、`msiexec /i serk-<版>-x64.msi` のあとで、各利用者が自分のアカウントのまま管理者として `"C:\Program Files\serk\serk-win-agent.exe" enroll` を流します（UAC がもう 1 回出ます）。
+
+### 上げる
+
+新しい版の `serk-setup-<版>.exe` を流します。サービスを止めて実行ファイルを置き換え、起動し直します。登録と預けた鍵は残ります。
+
+### 消す
+
+「設定」→「アプリ」→「インストールされているアプリ」の serk から、アンインストールします（`msiexec /x serk-<版>-x64.msi` でも同じ）。消えるのは、`C:\Program Files\serk` の実行ファイル、サービス `serk-agent` の登録、イベントログのソースの登録です。サービスを消すと、WSL の CLI は user モードに戻ります。
+
+次のものは残ります。入れ直すと、そのまま使えます。
+
+- `C:\ProgramData\serk`：サービスに預けた鍵・登録・ポリシー。要らなければ、アンインストールのあとで、管理者の PowerShell から `Remove-Item -Recurse -Force C:\ProgramData\serk` で消します
+- Windows Hello の承認の鍵（`serk-approval-v1`）：入れ直したときに鍵が無ければ、`serk-setup.exe` が作り直して登録し直します
+
+同じ端末の別の Windows ユーザーの登録だけを消すときは、管理者の PowerShell で `Stop-Service serk-agent`、`Remove-Item -Recurse -Force C:\ProgramData\serk\agent\<その利用者の SID>`、`Start-Service serk-agent` の順に流します（その利用者が預けた鍵も消えます）。
+
+user モードのエージェントのデータ（`%LOCALAPPDATA%\serk`）は、インストーラーもアンインストールも触りません。サービスモードへ移したあとで消すときは、次の順に行います。
+
+1. WSL で `serk agent forget --user-mode` を流し、user モードのエージェントに残っている鍵を消す（`serk agent migrate` が消し終えていれば要りません）
+2. Windows からサインアウトしてサインインし直す（user モードのエージェントは、サインアウトで終わります）
+3. PowerShell（管理者でなくてよい）で `Remove-Item -Recurse -Force "$env:LOCALAPPDATA\serk"` を流す
+
 ## 目指す特徴
 
 - **セルフホスト可能・単一バイナリ運用**：Rust サーバ（`axum`）＋ SQLite（WAL モード）を既定とし、軽量に運用可能（将来 PostgreSQL へ拡張可能）
@@ -93,6 +135,8 @@ serk item create db --vault dev --generate password
 - `crates/serk-server`：HTTP API サーバ・同期ストレージ・WebUI 静的配信
 - `crates/serk-cli`：CLI 本体（汎用読み書き＋テンプレート配布エンジン）
 - `crates/serk-win-agent`：Windows 常駐エージェント（Windows Hello + Named Pipe IPC）および WSL2 interop ブリッジ
+- `crates/serk-win-setup`：`serk-setup.exe`（MSI を埋め込み、1 回の昇格で MSI と承認の鍵の登録を流す）
+- `installer/wix`：Windows 常駐エージェントの MSI（WiX v6。`.github/workflows/release.yml` がタグで作る）
 - `web/`：React + TypeScript + Vite の純 SPA WebUI
 
 ## 開発

@@ -158,7 +158,8 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 
 ### 登録・インストーラー・自己テスト
 
-配布するときは、インストーラー（MSI と、それを流して `enroll` まで続ける `serk-setup.exe`。#44）で入れる。
+配布するときは、インストーラー（`installer/wix/serk.wxs` の MSI と、それを流して `enroll --setup` まで続ける
+`serk-setup.exe`（`crates/serk-win-setup`）。#44）で入れる。入れ方と消し方はリポジトリの README。
 `service install`・`uninstall` は開発と実機の確かめのためのコマンドで、cargo の feature `dev-tools` のときだけ入る
 （MSI で入れたサービスをこれで消すと、MSI の記録と食い違うため）。
 

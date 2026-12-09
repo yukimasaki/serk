@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  serk の Windows 常駐エージェント（サービスモード、ADR 0011）の MSI。WiX v6 で作る（#44、#47）。
+
+  wix build -arch x64 -ext WixToolset.Util.wixext -d Version=<X.Y.Z> -d BinDir=<exe のフォルダ> serk.wxs -o serk.msi
+
+  - 置き場所は %ProgramFiles%\serk に固定する（WSL の CLI とブリッジは、この場所と完全に一致することを求める）
+  - フォルダの DACL は MSI の LockPermissions / MsiLockPermissionsEx では付けない。既にあるフォルダにも
+    当てて「直して使う」ことになるため。ファイルを置く前に、カスタムアクション SerkPrepare
+    （serk-win-agent.exe installer prepare、SYSTEM）が作るか確かめ、規則に合わなければ止まる
+  - %ProgramData%\serk（預けた鍵・登録・ポリシー）は MSI の持ち物にしない。アンインストールでも残る
+  - 文字列は英語にする（MSI のコードページで日本語が化けないように）
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="serk"
+           Manufacturer="serk"
+           Version="$(var.Version)"
+           UpgradeCode="FE51C7B6-EF77-4023-BEA8-464492C7ED6D"
+           Scope="perMachine"
+           Compressed="yes">
+    <!-- 新しい版を入れてから古い版を外す。サービスの登録が途切れず、そのあいだに CLI が user モードへ落ちない -->
+    <MajorUpgrade Schedule="afterInstallExecute"
+                  AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of serk is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="serk">
+        <Component Id="AgentService">
+          <File Id="AgentExe" Source="$(var.BinDir)\serk-win-agent.exe" KeyPath="yes" />
+          <ServiceInstall Id="SerkAgentService"
+                          Name="serk-agent"
+                          DisplayName="serk agent"
+                          Type="ownProcess"
+                          Start="auto"
+                          ErrorControl="normal"
+                          Account="NT SERVICE\serk-agent"
+                          Arguments="service run"
+                          Vital="yes" />
+          <ServiceControl Id="SerkAgentControl"
+                          Name="serk-agent"
+                          Start="install"
+                          Stop="both"
+                          Remove="uninstall"
+                          Wait="yes" />
+          <util:EventSource Name="serk-agent"
+                            Log="Application"
+                            EventMessageFile="[#AgentExe]"
+                            SupportsErrors="yes"
+                            SupportsWarnings="yes"
+                            SupportsInformationals="yes" />
+        </Component>
+        <Component Id="Bridge">
+          <File Id="BridgeExe" Source="$(var.BinDir)\serk-wsl-bridge.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="Approver">
+          <File Id="ApproverExe" Source="$(var.BinDir)\serk-approver.exe" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentRef Id="AgentService" />
+      <ComponentRef Id="Bridge" />
+      <ComponentRef Id="Approver" />
+    </Feature>
+
+    <!-- installer prepare は、インストールされる前のファイルから流すので、Binary テーブルに同じ exe を入れる -->
+    <Binary Id="PrepareExe" SourceFile="$(var.BinDir)\serk-win-agent.exe" />
+    <CustomAction Id="SerkPrepare"
+                  BinaryRef="PrepareExe"
+                  ExeCommand="installer prepare"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="SerkPrepare" Before="CreateFolders" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>
