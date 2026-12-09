@@ -1,0 +1,7 @@
+{
+  "name": "serk.agent",
+  "description": "serk agent (browser extension unlock)",
+  "path": "serk-native-host.exe",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://hnfmbjiopnedcjldcldgicgjefldoilo/"]
+}

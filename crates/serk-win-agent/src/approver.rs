@@ -27,7 +27,8 @@ use zeroize::Zeroizing;
 use std::time::Duration;
 
 use crate::approval::{
-    APPROVAL_TTL, CHOICE_ONCE, MAX_SIGNATURE_LEN, REQUEST_FORMAT, signed_message,
+    APPROVAL_TTL, CHOICE_ONCE, EXTENSION_REQUEST_FORMAT, MAX_SIGNATURE_LEN, REQUEST_FORMAT,
+    signed_message_for,
 };
 use crate::engine::ConfirmText;
 use crate::protocol::{DenyReason, ErrorCode, Response, SERVICE_PROTOCOL_VERSION};
@@ -166,6 +167,8 @@ pub struct CheckedRequest {
     pub timed_choice: Option<String>,
     /// 正規化した要求の期限（UNIX 時刻の秒）。ヘルパーは署名させる直前にも確かめる。
     pub expires_at: u64,
+    /// 正規化した要求の形の名前（[`REQUEST_FORMAT`] か [`EXTENSION_REQUEST_FORMAT`]）。署名の区切りを決める。
+    pub format: &'static str,
     request: Vec<u8>,
 }
 
@@ -178,7 +181,7 @@ impl CheckedRequest {
         } else {
             CHOICE_ONCE.to_string()
         };
-        let message = signed_message(&self.request, &choice);
+        let message = signed_message_for(self.format, &self.request, &choice)?;
         Some((choice, message))
     }
 }
@@ -215,12 +218,16 @@ pub fn check_request(
     }
     let view: CanonicalView = serde_json::from_str(&req.request)
         .map_err(|_| "正規化した要求を解釈できません".to_string())?;
-    if view.format != REQUEST_FORMAT {
-        return Err(format!(
-            "知らない形の承認の要求です（{}）",
-            view.format.chars().take(64).collect::<String>()
-        ));
-    }
+    let format = match view.format.as_str() {
+        REQUEST_FORMAT => REQUEST_FORMAT,
+        EXTENSION_REQUEST_FORMAT => EXTENSION_REQUEST_FORMAT,
+        _ => {
+            return Err(format!(
+                "知らない形の承認の要求です（{}）",
+                view.format.chars().take(64).collect::<String>()
+            ));
+        }
+    };
     if view.user_sid != own_sid {
         return Err("ほかの利用者あての承認の要求です".into());
     }
@@ -253,6 +260,7 @@ pub fn check_request(
         // ボタンを出さない時間付きの許可は、選ばせない
         timed_choice: timed_choice.filter(|_| timed_label.is_some()),
         expires_at: view.expires_at,
+        format,
         request: req.request.as_bytes().to_vec(),
     })
 }
@@ -545,6 +553,50 @@ mod tests {
                 Ok(want_timed)
             );
         }
+    }
+
+    /// ブラウザ拡張の解錠の要求（ADR 0014 の 6）も、ヘルパーは形の名前を見て、拡張の区切りで署名させる。
+    #[test]
+    fn helper_signs_extension_unlock_with_its_own_domain() {
+        let vaults = vec![crate::protocol::ExtensionVaultRef {
+            vault_id: "web".into(),
+            generation: 1,
+            key_epoch: 1,
+        }];
+        let subject = Subject::extension_unlock(&[7u8; 32], "n", &vaults, false);
+        let text = ConfirmText::extension_unlock(&["web".to_string()], false);
+        let mut t = PendingTable::default();
+        let c = t
+            .issue(
+                Instant::now(),
+                Issue {
+                    user_sid: SID,
+                    service_instance: "00",
+                    subject: subject.clone(),
+                    prompt: &text,
+                    choices: choices_for(None),
+                    lock_epoch: 1,
+                    generation: Some(3),
+                },
+            )
+            .unwrap();
+        let found = challenge_in_reply(&service_reply(&c)).unwrap();
+        let req = HelperRequest::parse(&found.request.to_line().unwrap()).unwrap();
+        let checked = check_request(&req, SID, now()).unwrap();
+        assert_eq!(checked.format, crate::approval::EXTENSION_REQUEST_FORMAT);
+        assert_eq!(checked.text.heading, "ブラウザ拡張を解錠しますか");
+        let (choice, message) = checked.choice_and_message(false).unwrap();
+        assert!(message.starts_with(crate::approval::EXTENSION_SIGNATURE_DOMAIN));
+        let proof = ApprovalProof {
+            nonce: c.nonce.clone(),
+            choice,
+            signature: key().sign(&message),
+        };
+        let pending = t.take(&proof.nonce, Instant::now()).unwrap();
+        assert_eq!(
+            verify(&pending, &key().public(), &proof, &subject, 1, Some(3)),
+            Ok(false)
+        );
     }
 
     #[test]

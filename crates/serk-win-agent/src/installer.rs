@@ -225,6 +225,8 @@ mod tests {
                 "SERK-WIN-AGENT.EXE",
                 "serk-wsl-bridge.exe",
                 "serk-approver.exe",
+                "serk-native-host.exe",
+                "serk-native-host.json",
                 "webview2loader.dll",
                 "THIRD-PARTY-NOTICES.txt"
             ])

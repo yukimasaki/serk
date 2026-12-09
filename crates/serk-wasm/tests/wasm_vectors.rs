@@ -665,3 +665,110 @@ fn vault_only_keyring_exports_and_imports_vault_keys() {
     assert!(!restored.is_vault_only());
     assert!(restored.import_vault_key("vault", &exported).is_err());
 }
+
+#[wasm_bindgen_test]
+fn key_transfer_golden_vector() {
+    use serk_core::test_vectors::key_transfer as tv;
+    use serk_core::transfer::{TransferBinding, TransferSecret, unwrap, wrap_with};
+    let b = TransferBinding {
+        vault_id: tv::VAULT_ID,
+        generation: tv::GENERATION,
+        key_epoch: tv::KEY_EPOCH,
+        request_nonce: tv::REQUEST_NONCE,
+    };
+    let r = TransferSecret::from_bytes(tv::RECIPIENT_SECRET);
+    let wrapped = wrap_with(
+        &tv::SENDER_SECRET,
+        &tv::NONCE,
+        &r.public_key(),
+        &SymmetricKey::from_bytes(tv::VAULT_KEY),
+        &b,
+    )
+    .unwrap();
+    assert_eq!(wrapped, tv::WRAPPED);
+    assert_eq!(
+        unwrap(&r, tv::WRAPPED, &b).unwrap().as_bytes(),
+        &tv::VAULT_KEY
+    );
+}
+
+#[wasm_bindgen_test]
+fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
+    use serk_core::transfer::{TransferBinding, wrap_for_recipient};
+    let vk = serk_core::generate_vault_key().unwrap();
+    let payload: serk_core::ItemPayload = serde_json::from_slice(
+        br#"{"schema_version":1,"kind":"login","title":"t","tags":[],"notes":"","sections":[]}"#,
+    )
+    .unwrap();
+    let item_env = serk_core::encrypt_item(&vk, "vault", "item", 2, &payload)
+        .unwrap()
+        .to_string();
+    let mut pair = serk_wasm::TransferKeypair::new().unwrap();
+    let public: [u8; 32] = pair.public_key().unwrap().to_vec().try_into().unwrap();
+    let b = TransferBinding {
+        vault_id: "vault",
+        generation: 1,
+        key_epoch: 4,
+        request_nonce: "n1",
+    };
+    let wrapped = wrap_for_recipient(&public, &vk, &b).unwrap();
+
+    let mut kr = serk_wasm::Keyring::vault_only();
+    // 包んだときと違う値では開かない
+    assert!(
+        kr.import_transferred(&pair, "vault", 1, 3, "n1", &wrapped)
+            .is_err()
+    );
+    assert!(
+        kr.import_transferred(&pair, "vault", 2, 4, "n1", &wrapped)
+            .is_err()
+    );
+    assert!(
+        kr.import_transferred(&pair, "vault", 1, 4, "n2", &wrapped)
+            .is_err()
+    );
+    assert!(
+        kr.import_transferred(&pair, "other", 1, 4, "n1", &wrapped)
+            .is_err()
+    );
+    assert!(!kr.has_vault("vault"));
+    kr.import_transferred(&pair, "vault", 1, 4, "n1", &wrapped)
+        .unwrap();
+    assert!(kr.decrypt_item("vault", "item", 2, &item_env).is_ok());
+
+    // 別の鍵の組では開かない
+    let other = serk_wasm::TransferKeypair::new().unwrap();
+    let mut kr2 = serk_wasm::Keyring::vault_only();
+    assert!(
+        kr2.import_transferred(&other, "vault", 1, 4, "n1", &wrapped)
+            .is_err()
+    );
+
+    // 捨てた鍵の組では開かない
+    pair.clear();
+    assert!(pair.public_key().is_err());
+    assert!(
+        kr2.import_transferred(&pair, "vault", 1, 4, "n1", &wrapped)
+            .is_err()
+    );
+
+    // Master Key を持つ鍵束（WebUI）には入れない
+    let v = &KDF_VECTOR;
+    let p = v.params();
+    let mut full = serk_wasm::Keyring::derive(
+        &Uint8Array::from(v.password.as_bytes()),
+        &Uint8Array::from(decode_hex(v.secret_key_hex).as_slice()),
+        p.memory_kib,
+        p.iterations,
+        p.parallelism,
+        &Uint8Array::from(p.salt.as_slice()),
+    )
+    .unwrap();
+    let pair2 = serk_wasm::TransferKeypair::new().unwrap();
+    let public2: [u8; 32] = pair2.public_key().unwrap().to_vec().try_into().unwrap();
+    let wrapped2 = wrap_for_recipient(&public2, &vk, &b).unwrap();
+    assert!(
+        full.import_transferred(&pair2, "vault", 1, 4, "n1", &wrapped2)
+            .is_err()
+    );
+}

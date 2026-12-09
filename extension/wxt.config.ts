@@ -11,6 +11,10 @@ export default defineConfig({
   imports: false,
   manifest: {
     name: "serk",
+    // 拡張の ID を hnfmbjiopnedcjldcldgicgjefldoilo に固定する公開鍵（パッケージ化していない読み込みでも同じ ID になる）。
+    // 常駐エージェントのホストのマニフェスト（installer/native-messaging/serk-native-host.json）の allowed_origins は
+    // この ID だけ（ADR 0014 の 6）。対の秘密鍵は持たない（ストアで配るときは、ストアの ID に合わせて両方を変える）
+    key: "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtIrSU1OIoxe4LtFkt4xGhNZYsosKg3ezq5p8fl5GW1EnRv+2yvRkrF77xmvdsKNBmJ8Q3GzQk+xTdXcpxKvrZwnjM2VY3eo1kNOxC+9gPkuZyCkQYoQyCH/0dqCedf1sHE9LacpgzSy5oTNucDjRLYJ1RDyQVneLdteyGcFKJJ1lCqucGWsN1fuYt9HFTYIKogkiGGbBuWPTKJAg7JsFGrEzEzP24NBHE9DSucp88xrd37L8sF7BRjGmAnuUC9HMiFY4iRGgjkuU8455cFIhzDhVwyn+a/2VQ46Aq4fEJjBLURClpSggMeQZrdJc+3UbHm6pXkhAZHTfNxPIrGUUZwIDAQAB",
     description: "serk のログイン情報を使うためのブラウザ拡張",
     // 127 で Mutation Events が既定で無くなった（写しを作って送るあいだに、ページの同期の処理が走らない。ADR 0014 の 4）。
     minimum_chrome_version: "127",

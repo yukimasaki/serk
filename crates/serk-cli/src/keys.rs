@@ -691,6 +691,12 @@ mod tests {
         assert_ne!(base, vault_key_id("t", &cv("v", 2, 1)));
         assert_eq!(base, vault_key_id("t", &cv("v", 1, 1)));
         assert!(a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':'));
+        // 常駐エージェントは、拡張が求めた Vault の鍵をこの形から探す（serk-win-agent の
+        // `engine::extension_key_suffix`）。形を変えたら、そちらの同じ値のテストも変える
+        assert_eq!(
+            vault_key_id("t", &cv("vault-a", 1, 2)),
+            "t:v:30c1c98baa933200a56a97112e6e23a5"
+        );
     }
 
     #[test]

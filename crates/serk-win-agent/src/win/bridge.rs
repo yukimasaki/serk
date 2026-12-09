@@ -176,7 +176,7 @@ fn allow_agent_foreground(pipe: &File) {
 }
 
 /// 標準入出力のハンドルを、閉じずに `File` として使う（バッファを通さずに読み書きするため）。
-fn std_handle<T: AsRawHandle>(h: &T) -> ManuallyDrop<File> {
+pub(crate) fn std_handle<T: AsRawHandle>(h: &T) -> ManuallyDrop<File> {
     // SAFETY: プロセスの標準入出力のハンドルで、このプロセスが終わるまで生きている。
     // ManuallyDrop なので、ここでは閉じない
     ManuallyDrop::new(unsafe { File::from_raw_handle(h.as_raw_handle()) })
@@ -263,7 +263,10 @@ const APPROVER_GRACE: Duration = Duration::from_secs(30);
 /// ヘルパーは確認のウィンドウを出すので、前面に出る権利を分ける（このブリッジが持っていれば）。
 /// 要求の期限（120 秒で切り詰める）に [`APPROVER_GRACE`] を足しても終わらなければ、ヘルパーを止める。
 /// 見張りを始められなければ、ヘルパーを止めて断る。
-fn run_approver(dir: &Path, challenge: &ReplyChallenge) -> Result<HelperOutcome, String> {
+pub(crate) fn run_approver(
+    dir: &Path,
+    challenge: &ReplyChallenge,
+) -> Result<HelperOutcome, String> {
     let exe = dir.join(APPROVER_EXE);
     let line = challenge.request.to_line()?;
     let mut child = Command::new(&exe)
