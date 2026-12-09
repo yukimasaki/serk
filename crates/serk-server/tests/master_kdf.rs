@@ -1284,7 +1284,16 @@ async fn switch_with_staged_vaults() {
             "/api/v1/account/master-kdf/staged-vaults",
             Some(&token),
             None,
-            Some(json!({ "master_kdf_salt": salt, "vaults": vaults })),
+            Some(json!({
+                "expected_generation": 0,
+                "master_kdf": {
+                    "memory_kib": params.memory_kib,
+                    "iterations": params.iterations,
+                    "parallelism": params.parallelism,
+                    "salt": salt,
+                },
+                "vaults": vaults,
+            })),
         )
     };
 
@@ -1330,6 +1339,16 @@ async fn switch_with_staged_vaults() {
         let wrapped: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
         assert!(unwrap_vault_key(&v2, id, &wrapped).is_ok());
     }
+
+    // 確定のあとに遅れて届いた分は、世代が合わないので預けず、何も残さない。
+    let res = stage(all[..1].to_vec(), salt.clone()).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "master_key_changed");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM master_kdf_staged_vaults")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 
     // 消す API。
     let res = app
@@ -1389,7 +1408,6 @@ async fn legacy_account_over_the_limit_switches_in_chunks() {
     assert_eq!(res.status, StatusCode::PAYLOAD_TOO_LARGE);
 
     // 上限の数ずつ 2 回に分けて預け、本文を空にして確定する。
-    let salt = URL_SAFE_NO_PAD.encode(params.salt);
     for chunk in [0..MAX_VAULTS_PER_ACCOUNT, MAX_VAULTS_PER_ACCOUNT..count] {
         let res = app
             .call(
@@ -1398,7 +1416,8 @@ async fn legacy_account_over_the_limit_switches_in_chunks() {
                 Some(&token),
                 None,
                 Some(json!({
-                    "master_kdf_salt": salt,
+                    "expected_generation": 0,
+                    "master_kdf": master_json(&params),
                     "vaults": chunk.map(rewrap).collect::<Vec<_>>(),
                 })),
             )
@@ -1468,7 +1487,8 @@ async fn deleting_a_vault_drops_its_staged_wrap() {
             Some(&token),
             None,
             Some(json!({
-                "master_kdf_salt": URL_SAFE_NO_PAD.encode(params.salt),
+                "expected_generation": 0,
+                "master_kdf": master_json(&params),
                 "vaults": body["vaults"],
             })),
         )
@@ -1501,4 +1521,40 @@ async fn deleting_a_vault_drops_its_staged_wrap() {
     )
     .await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+}
+
+/// 目標の違う 2 つのプロセスが同時に層を重ねても、高い目標のプロセスは、低い目標のプロセスが
+/// 途中まで重ねた検証子を読み直して残りを重ね、全アカウントの層をそろえる。
+#[tokio::test]
+async fn layering_recomputes_after_a_lower_target_process_wrote() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let plain = start(&pool, None).await;
+    let clients: Vec<Client> = (0..6)
+        .map(|i| Client::new(&format!("race{i}@example.com")))
+        .collect();
+    for c in &clients {
+        assert_eq!(register(&plain, c, None).await.status, StatusCode::CREATED);
+    }
+    let cost_0 = Settings::for_tests().verifier_cost;
+    let lower = db::pinned_verifier_layers(&pool, cost_0, Some(TARGET))
+        .await
+        .unwrap();
+    let higher = db::pinned_verifier_layers(&pool, cost_0, Some(HIGHER))
+        .await
+        .unwrap();
+    assert_eq!((lower.len(), higher.len()), (2, 3));
+    let (a, b) = tokio::join!(
+        db::apply_verifier_layers(&pool, &lower, None),
+        db::apply_verifier_layers(&pool, &higher, None)
+    );
+    a.unwrap();
+    b.unwrap();
+    // 起動の前（起動は足りない層を重ねるので、ずれを隠す）に、全アカウントの層がそろっている。
+    for c in &clients {
+        assert_eq!(user_row(&pool, &c.email).await.1, 2, "{}", c.email);
+    }
+    let app = start(&pool, Some(HIGHER)).await;
+    for c in &clients {
+        login(&app, c).await;
+    }
 }

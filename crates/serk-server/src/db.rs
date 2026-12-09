@@ -569,9 +569,34 @@ pub async fn apply_verifier_layers(
             Some(slots) => Some(slots.acquire().await?),
             None => None,
         };
-        // 今の検証子と層の数を読み直す。同じ DB を使う別のプロセスが先に重ねていれば、その
-        // アカウントは飛ばす（消されていても飛ばす）。Argon2id は書き込みのロックの外で計算する
-        // （ロックを持ったまま計算すると、そのあいだほかの書き込みが待たされ、時間切れになる）。
+        if layer_one_account(pool, user_id, layers, full).await? {
+            layered_rows += 1;
+        }
+        let done = done + 1;
+        if done == total || done % 50 == 0 {
+            tracing::info!(done, total, "検証子に層を重ねています");
+        }
+    }
+    Ok(layered_rows)
+}
+
+/// [`layer_one_account`] が、ほかのプロセスとの書き込みの競合で計算し直す回数の上限。
+const LAYER_ATTEMPTS: u32 = 5;
+
+/// 1 つのアカウントの検証子に、まだ重ねていない層を重ねる。重ねたら `true`、もう重なっていた・
+/// アカウントが消えていたら `false`。
+///
+/// Argon2id は書き込みのロックの外で計算し（ロックを持ったまま計算すると、そのあいだほかの書き込みが
+/// 待たされて時間切れになる）、読んだときから検証子も層の数も変わっていないときだけ書く。あいだに
+/// 別のプロセスが書き換えていたら（たとえば、低い目標のプロセスが途中までの層を重ねた）、読み直して
+/// 残りの層を計算し直す。
+async fn layer_one_account(
+    pool: &SqlitePool,
+    user_id: i64,
+    layers: &[Argon2Cost],
+    full: i64,
+) -> anyhow::Result<bool> {
+    for _ in 0..LAYER_ATTEMPTS {
         let row: Option<(Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
             "SELECT verifier, verifier_salt, verifier_layers FROM users WHERE id = ?",
         )
@@ -579,7 +604,7 @@ pub async fn apply_verifier_layers(
         .fetch_optional(pool)
         .await?;
         let Some((verifier, salt, have)) = row.filter(|(_, _, have)| *have < full) else {
-            continue;
+            return Ok(false);
         };
         if have < 0 {
             anyhow::bail!(
@@ -598,8 +623,6 @@ pub async fn apply_verifier_layers(
         })
         .await?
         .map_err(|_| anyhow::anyhow!("検証子の層の計算に失敗しました"))?;
-        // 読んだときから検証子も層の数も変わっていないときだけ書く（あいだに別のプロセスが
-        // 重ねていれば飛ばす）。
         let mut tx = begin_write(pool).await?;
         let updated = sqlx::query(
             "UPDATE users SET verifier = ?, verifier_layers = ?
@@ -613,6 +636,7 @@ pub async fn apply_verifier_layers(
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() == 0 {
+            // 読んだあとに書き換えられた。読み直して計算し直す。
             continue;
         }
         // 旧い検証子は、DB ファイルの空きページ（VACUUM で消す）と WAL（切り詰めで消す）に残りうる。
@@ -620,13 +644,9 @@ pub async fn apply_verifier_layers(
         write_setting(&mut tx, VACUUM_PENDING_KEY, &[1]).await?;
         mark_wal_pending(&mut tx).await?;
         tx.commit().await?;
-        layered_rows += 1;
-        let done = done + 1;
-        if done == total || done % 50 == 0 {
-            tracing::info!(done, total, "検証子に層を重ねています");
-        }
+        return Ok(true);
     }
-    Ok(layered_rows)
+    anyhow::bail!("検証子の層を重ねるあいだ、ほかの書き込みと競合し続けました")
 }
 
 const VACUUMED_KEY: &str = "vacuumed_with_secure_delete";

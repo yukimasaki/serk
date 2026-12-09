@@ -13,7 +13,7 @@ use axum::extract::State;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::api::auth::{AuthUser, CostDto, MasterKdfDto, ensure_layers_current, master_salt_bytes};
+use crate::api::auth::{AuthUser, CostDto, MasterKdfDto, ensure_layers_current};
 use crate::api::vaults::byte_len;
 use crate::api::{ApiJson, validate_envelope, validate_id};
 use crate::config::Argon2Cost;
@@ -131,8 +131,10 @@ fn validate_rewraps<'a>(vaults: impl IntoIterator<Item = &'a VaultRewrap>) -> Ap
 
 #[derive(Debug, Deserialize)]
 pub struct StageVaults {
-    /// 確定で使う新しい第 2 段のソルト（base64url の 16 バイト）。
-    pub master_kdf_salt: String,
+    /// 確定で送るのと同じ、クライアントが見ている Master Key の世代。
+    pub expected_generation: i64,
+    /// 確定で送るのと同じ、新しい第 2 段のパラメータ（コストはサーバの目標と同じ）。
+    pub master_kdf: MasterKdfDto,
     pub vaults: Vec<VaultRewrap>,
 }
 
@@ -153,9 +155,19 @@ pub async fn stage_vaults(
     user: AuthUser,
     ApiJson(req): ApiJson<StageVaults>,
 ) -> ApiResult<Json<StagedVaults>> {
-    let salt = master_salt_bytes(&req.master_kdf_salt)?;
+    let salt = req.master_kdf.salt_bytes()?;
     validate_rewraps(&req.vaults)?;
     let mut tx = db::begin_write(&state.pool).await?;
+    // 確定と同じ照合を、預けるのと同じトランザクションで行う。遅れて届いた分（別の端末がもう
+    // 切り替えた・目標が変わった）を預けて残さない。
+    check_switch_preconditions(
+        &state,
+        &mut tx,
+        user.user_id,
+        req.expected_generation,
+        &req.master_kdf,
+    )
+    .await?;
     sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ? AND master_kdf_salt <> ?")
         .bind(user.user_id)
         .bind(&salt)
@@ -192,6 +204,32 @@ pub async fn stage_vaults(
             .await?;
     tx.commit().await?;
     Ok(Json(StagedVaults { staged }))
+}
+
+/// 切り替えとラップを預けるときの照合（同じ書き込みのトランザクションの中で行う）。
+///
+/// - 同じ DB を使う別のプロセスが目標を上げていれば（層が 1 つ増える）、このプロセスの目標は古い。
+///   古い目標で、もう高いコストに切り替えたアカウントを低いコストに戻さないよう 503 で断る
+/// - 世代が `expected_generation` と違えば 409 `master_key_changed`
+/// - 目標の設定が無い・コストが目標と違えば 409 `kdf_target_changed`。今の値がもう目標なら
+///   409 `kdf_up_to_date`
+async fn check_switch_preconditions(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: i64,
+    expected_generation: i64,
+    master_kdf: &MasterKdfDto,
+) -> ApiResult<()> {
+    ensure_layers_current(state, &mut **tx).await?;
+    let current = master_row(&mut **tx, user_id).await?;
+    if current.master_key_generation != expected_generation {
+        return Err(ApiError::Conflict("master_key_changed"));
+    }
+    master_kdf.check_against_target(state)?;
+    if current.cost() == state.settings.kdf_target {
+        return Err(ApiError::Conflict("kdf_up_to_date"));
+    }
+    Ok(())
 }
 
 /// `DELETE /account/master-kdf/staged-vaults`：預けたラップを消す。
@@ -254,17 +292,14 @@ pub async fn switch_master_kdf(
 
     // Vault の作成・ラップの更新と直列にする（ADR 0012 の 5-1。どれも書き込みのロックを最初に取る）。
     let mut tx = db::begin_write(&state.pool).await?;
-    // 同じ DB を使う別のプロセスが目標を上げていれば（層が 1 つ増える）、このプロセスの目標は古い。
-    // 古い目標で、もう高いコストに切り替えたアカウントを低いコストに戻さないよう断る。
-    ensure_layers_current(&state, &mut *tx).await?;
-    let current = master_row(&mut *tx, user.user_id).await?;
-    if current.master_key_generation != req.expected_generation {
-        return Err(ApiError::Conflict("master_key_changed"));
-    }
-    req.master_kdf.check_against_target(&state)?;
-    if current.cost() == state.settings.kdf_target {
-        return Err(ApiError::Conflict("kdf_up_to_date"));
-    }
+    check_switch_preconditions(
+        &state,
+        &mut tx,
+        user.user_id,
+        req.expected_generation,
+        &req.master_kdf,
+    )
+    .await?;
 
     // メタデータは中身を読まず、バイト数だけを SQLite に数えさせる（大きなメタデータの Vault が
     // 多くても、切り替えでメモリに読み込まない）。
