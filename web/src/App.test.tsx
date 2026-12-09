@@ -258,6 +258,45 @@ describe("App", () => {
     expect(screen.getByLabelText("タイトル")).toHaveValue("B 編集中");
   });
 
+  it("すべてのアイテムとタグで絞り込み、Esc で詳細を閉じ、一覧の行からパスワードをコピーする", async () => {
+    await registerAndLogin();
+    await createVault("個人");
+    await createItem("A", "secret-a");
+    await createVault("仕事");
+    fireEvent.click(screen.getByRole("button", { name: "新規アイテム" }));
+    type("タイトル", "W");
+    type("タグ", "db");
+    fireEvent.keyDown(screen.getByLabelText("タグ"), { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("heading", { name: "W" });
+
+    // すべてのアイテム：両方の Vault のアイテムが並び、作る先の Vault が決まらないので新規アイテムは出さない
+    const nav = screen.getByRole("navigation", { name: "Vault" });
+    fireEvent.click(within(nav).getByRole("button", { name: "すべてのアイテム" }));
+    const list = screen.getByRole("region", { name: "アイテム" });
+    expect(within(list).getByRole("button", { name: "A" })).toBeInTheDocument();
+    expect(within(list).getByRole("button", { name: "W" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "新規アイテム" })).not.toBeInTheDocument();
+
+    // タグで絞り込む
+    fireEvent.click(within(nav).getByRole("button", { name: "db" }));
+    expect(within(list).queryByRole("button", { name: "A" })).not.toBeInTheDocument();
+    expect(within(list).getByRole("button", { name: "W" })).toBeInTheDocument();
+
+    // 開いて、Esc で閉じる
+    fireEvent.click(within(nav).getByRole("button", { name: "すべてのアイテム" }));
+    fireEvent.click(within(list).getByRole("button", { name: "A" }));
+    await screen.findByRole("heading", { name: "A" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByRole("article")).not.toBeInTheDocument();
+
+    // 一覧の行からパスワードをコピーする（値は DOM に出さない）
+    fireEvent.click(within(list).getByRole("button", { name: "passwordをコピー（A）" }));
+    await screen.findByText("passwordをコピーしました");
+    expect(writeText).toHaveBeenCalledWith("secret-a");
+    expect(document.body.textContent).not.toContain("secret-a");
+  });
+
   it("タグは 1 つずつ扱い、カンマを含むタグも分割しない", async () => {
     await registerAndLogin();
     await createVault("v");

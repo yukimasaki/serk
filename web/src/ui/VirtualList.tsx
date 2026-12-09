@@ -10,13 +10,18 @@ export function VirtualList<T>({
   renderRow,
   label,
   overscan = 8,
+  className = "item-list",
+  scrollToIndex,
 }: {
   items: readonly T[];
   rowHeight: number;
   getKey: (item: T) => string;
-  renderRow: (item: T) => ReactNode;
+  renderRow: (item: T, index: number) => ReactNode;
   label: string;
   overscan?: number;
+  className?: string;
+  /** この番号の行が見えていなければ、見える位置までスクロールする（キーボードで行を移ったとき）。 */
+  scrollToIndex?: number | null;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -38,6 +43,20 @@ export function VirtualList<T>({
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || scrollToIndex == null || scrollToIndex < 0) return;
+    const rowTop = scrollToIndex * rowHeight;
+    const viewport = el.clientHeight;
+    let next = el.scrollTop;
+    if (rowTop < next) next = rowTop;
+    else if (viewport > 0 && rowTop + rowHeight > next + viewport) next = rowTop + rowHeight - viewport;
+    if (next !== el.scrollTop) {
+      el.scrollTop = next;
+      setScrollTop(next);
+    }
+  }, [scrollToIndex, rowHeight]);
+
   // 件数が減ってスクロール位置が末尾を越えたら、ブラウザが戻す位置に合わせる。
   const total = items.length * rowHeight;
   const top = Math.min(scrollTop, Math.max(0, total - height));
@@ -50,7 +69,7 @@ export function VirtualList<T>({
     <div
       ref={ref}
       role="list"
-      className="item-list"
+      className={className}
       aria-label={label}
       onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
     >
@@ -64,7 +83,7 @@ export function VirtualList<T>({
           aria-setsize={items.length}
           aria-posinset={first + i + 1}
         >
-          {renderRow(item)}
+          {renderRow(item, first + i)}
         </div>
       ))}
     </div>

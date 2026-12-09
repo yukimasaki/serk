@@ -1,4 +1,7 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { clipboardGuard } from "../lib/clipboard";
+import { isEditable } from "../lib/dom";
+import { getSettings } from "../lib/settings";
 import { matches } from "../vault/search";
 import {
   ConflictError,
@@ -8,19 +11,16 @@ import {
   type VaultDeletionTarget,
   type VaultSession,
 } from "../vault/session";
-import { emptyPayload, kindLabel, type ItemPayload } from "../vault/types";
+import { emptyPayload, type ItemPayload } from "../vault/types";
 import { HistoryPanel } from "./HistoryPanel";
 import { ItemDetail } from "./ItemDetail";
 import { ItemEditor } from "./ItemEditor";
 import { SettingsPanel } from "./SettingsPanel";
 import { AppShell } from "./shell/AppShell";
 import { VaultHeader } from "./VaultHeader";
-import { VirtualList } from "./VirtualList";
-
-const TRASH = "__trash__";
-
-/** 一覧の 1 行の高さ（px）。`.item-row` の 2 行ぶんの文字と余白に合わせる。 */
-const ROW_HEIGHT = 64;
+import { ItemListPane } from "./vault/ItemListPane";
+import { primaryCopyField, tagCounts } from "./vault/itemSummary";
+import { ALL, TRASH, VaultNav } from "./vault/VaultNav";
 
 type Panel =
   | { kind: "none" }
@@ -38,6 +38,13 @@ function errorText(err: unknown): string {
   return "エラーが発生しました。もう一度やり直してください。";
 }
 
+/** 一覧で行のボタンのうち、Tab で入る行（キーボードの起点）にフォーカスを戻す。 */
+function focusListRow() {
+  requestAnimationFrame(() =>
+    document.querySelector<HTMLElement>('[data-slot="app-shell-list"] [data-slot="row"][tabindex="0"]')?.focus(),
+  );
+}
+
 export function VaultScreen({
   session,
   snapshot,
@@ -48,29 +55,43 @@ export function VaultScreen({
   onLogout: () => void;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
+  const [tag, setTag] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [panel, setPanel] = useState<Panel>({ kind: "none" });
   const [notice, setNotice] = useState<Notice>(null);
   const [syncing, setSyncing] = useState(false);
 
-  // 選んでいた Vault が削除されたら、先頭の Vault に戻す。
-  const selectedExists = selected === TRASH || snapshot.vaults.some((v) => v.id === selected);
-  const vaultId = (selectedExists ? selected : null) ?? snapshot.vaults[0]?.id ?? null;
+  // 選んでいた Vault が削除されたら、先頭の Vault（無ければ、すべてのアイテム）に戻す。
+  const selectedExists = selected === TRASH || selected === ALL || snapshot.vaults.some((v) => v.id === selected);
+  const vaultId = (selectedExists ? selected : null) ?? snapshot.vaults[0]?.id ?? ALL;
   const inTrash = vaultId === TRASH;
-  const vault = inTrash ? undefined : snapshot.vaults.find((v) => v.id === vaultId);
+  const inAll = vaultId === ALL;
+  const vault = inTrash || inAll ? undefined : snapshot.vaults.find((v) => v.id === vaultId);
   const vaultNames = useMemo(
     () => new Map(snapshot.vaults.map((v) => [v.id, v.meta?.name ?? "（復号できません）"])),
     [snapshot.vaults],
   );
 
+  const live = useMemo(() => snapshot.items.filter((i) => i.server.deleted_at === null), [snapshot.items]);
+  const tags = useMemo(() => tagCounts(live.map((i) => i.payload)), [live]);
+  const vaultCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const i of live) counts.set(i.vaultId, (counts.get(i.vaultId) ?? 0) + 1);
+    return counts;
+  }, [live]);
+
   const visible = useMemo(
     () =>
-      snapshot.items.filter((item) => {
-        const deleted = item.server.deleted_at !== null;
-        if (inTrash ? !deleted : deleted || item.vaultId !== vaultId) return false;
-        return query.trim() === "" || matches(item.index, query);
-      }),
-    [snapshot.items, inTrash, vaultId, query],
+      snapshot.items
+        .filter((item) => {
+          const deleted = item.server.deleted_at !== null;
+          if (inTrash ? !deleted : deleted) return false;
+          if (!inTrash && !inAll && item.vaultId !== vaultId) return false;
+          if (tag !== null && !inTrash && !item.payload?.tags.includes(tag)) return false;
+          return query.trim() === "" || matches(item.index, query);
+        })
+        .sort((a, b) => b.server.updated_at - a.server.updated_at),
+    [snapshot.items, inTrash, inAll, vaultId, tag, query],
   );
 
   /**
@@ -101,36 +122,45 @@ export function VaultScreen({
     setSyncing(false);
   };
 
+  /** 一覧の行の［コピー］とキーボードの C。値は押したときだけ読み、時間がたったらクリップボードから消す。 */
+  const copyFromRow = (item: ItemEntry) => {
+    const field = item.payload ? primaryCopyField(item.payload) : null;
+    if (!field) return;
+    const name = field.name || "値";
+    void run(() => clipboardGuard.copy(field.value, getSettings().clipboardClearSeconds * 1000), `${name}をコピーしました`);
+  };
+
+  // Esc で詳細（表示・履歴・設定）を閉じ、一覧の行に戻る。入力中と、編集・作成の画面では閉じない（入力を失わない）。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || isEditable(document.activeElement)) return;
+      if (panel.kind !== "view" && panel.kind !== "history" && panel.kind !== "settings") return;
+      e.preventDefault();
+      setPanel({ kind: "none" });
+      focusListRow();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [panel.kind]);
+
   const current =
     panel.kind === "none" || panel.kind === "new" || panel.kind === "settings"
       ? undefined
       : session.item(panel.vaultId, panel.itemId);
+  const activeKey = "itemId" in panel ? `${panel.vaultId}/${panel.itemId}` : null;
+
+  const select = (id: string) => {
+    setSelected(id);
+    setTag(null);
+    setPanel({ kind: "none" });
+  };
+
+  const title = tag !== null ? `#${tag}` : inTrash ? "ゴミ箱" : inAll ? "すべてのアイテム" : (vaultNames.get(vaultId) ?? "");
 
   return (
     <AppShell
       detailOpen={panel.kind !== "none"}
       onBack={() => setPanel({ kind: "none" })}
-      top={
-        <>
-          <span className="muted topbar-user">{session.email}</span>
-          <button type="button" onClick={syncNow} disabled={syncing}>
-            {syncing ? "同期中…" : "同期"}
-          </button>
-          <button
-            type="button"
-            aria-pressed={panel.kind === "settings"}
-            onClick={() => setPanel(panel.kind === "settings" ? { kind: "none" } : { kind: "settings" })}
-          >
-            設定
-          </button>
-          <button type="button" onClick={() => session.lock()}>
-            ロック
-          </button>
-          <button type="button" onClick={onLogout}>
-            ログアウト
-          </button>
-        </>
-      }
       banner={
         <>
           {snapshot.syncFailed && (
@@ -160,120 +190,95 @@ export function VaultScreen({
         </>
       }
       nav={
-        <nav className="sidebar" aria-label="Vault">
-          <h2 className="sidebar-title">Vault</h2>
-          <ul className="vault-list">
-            {snapshot.vaults.map((v) => (
-              <li key={v.id}>
-                <button
-                  type="button"
-                  data-nav-pick
-                  className={v.id === vaultId ? "nav-item active" : "nav-item"}
-                  aria-current={v.id === vaultId ? "page" : undefined}
-                  onClick={() => {
-                    setSelected(v.id);
-                    setPanel({ kind: "none" });
-                  }}
-                >
-                  {vaultNames.get(v.id)}
-                </button>
-              </li>
-            ))}
-            <li>
-              <button
-                type="button"
-                data-nav-pick
-                className={inTrash ? "nav-item active" : "nav-item"}
-                aria-current={inTrash ? "page" : undefined}
-                onClick={() => {
-                  setSelected(TRASH);
-                  setPanel({ kind: "none" });
-                }}
-              >
-                ゴミ箱
-              </button>
-            </li>
-          </ul>
-          <NewVaultForm
-            onCreate={(name) =>
-              run(async () => {
-                const id = await session.createVault(name);
-                setSelected(id);
-              }, "Vault を作成しました。")
-            }
-          />
-        </nav>
+        <VaultNav
+          vaults={snapshot.vaults.map((v) => ({
+            id: v.id,
+            name: vaultNames.get(v.id) ?? "",
+            count: vaultCounts.get(v.id) ?? 0,
+          }))}
+          selected={vaultId}
+          onSelect={select}
+          allCount={live.length}
+          trashCount={snapshot.items.length - live.length}
+          tags={tags}
+          tag={tag}
+          onTag={(t) => {
+            setSelected(ALL);
+            setTag(t);
+            setPanel({ kind: "none" });
+          }}
+          email={session.email}
+          settingsOpen={panel.kind === "settings"}
+          onSettings={() => setPanel(panel.kind === "settings" ? { kind: "none" } : { kind: "settings" })}
+          onLock={() => session.lock()}
+          onLogout={onLogout}
+          onCreateVault={(name) =>
+            run(async () => {
+              const id = await session.createVault(name);
+              select(id);
+            }, "Vault を作成しました。")
+          }
+        />
       }
       list={
-        <section className="list" aria-label="アイテム">
-          {vault && (
-            <VaultHeader
-              key={vault.id}
-              vault={vault}
-              onRename={async (name, baseVersion) => {
-                let conflict = false;
-                const ok = await run(async () => {
-                  try {
-                    await session.renameVault(vault.id, name, baseVersion);
-                  } catch (err) {
-                    conflict = err instanceof ConflictError;
-                    throw err;
+        <ItemListPane
+          title={title}
+          header={
+            vault && (
+              <VaultHeader
+                key={vault.id}
+                vault={vault}
+                onRename={async (name, baseVersion) => {
+                  let conflict = false;
+                  const ok = await run(async () => {
+                    try {
+                      await session.renameVault(vault.id, name, baseVersion);
+                    } catch (err) {
+                      conflict = err instanceof ConflictError;
+                      throw err;
+                    }
+                  }, "Vault の名前を変更しました。");
+                  return ok ? "ok" : conflict ? "conflict" : "error";
+                }}
+                onRotate={async (onProgress) => {
+                  await run(() => session.rotateVaultKey(vault.id, onProgress), "鍵をローテーションしました。");
+                }}
+                onPrepareDelete={async () => {
+                  let target: VaultDeletionTarget | null = null;
+                  await run(async () => {
+                    target = await session.vaultDeletionTarget(vault.id);
+                  });
+                  return target;
+                }}
+                onDelete={async (target) => {
+                  const ok = await run(() => session.deleteVault(target), "Vault を削除しました。");
+                  if (ok) {
+                    setSelected(null);
+                    setPanel((p) => ("vaultId" in p && p.vaultId === vault.id ? { kind: "none" } : p));
                   }
-                }, "Vault の名前を変更しました。");
-                return ok ? "ok" : conflict ? "conflict" : "error";
-              }}
-              onRotate={async (onProgress) => {
-                await run(() => session.rotateVaultKey(vault.id, onProgress), "鍵をローテーションしました。");
-              }}
-              onPrepareDelete={async () => {
-                let target: VaultDeletionTarget | null = null;
-                await run(async () => {
-                  target = await session.vaultDeletionTarget(vault.id);
-                });
-                return target;
-              }}
-              onDelete={async (target) => {
-                const ok = await run(() => session.deleteVault(target), "Vault を削除しました。");
-                if (ok) {
-                  setSelected(null);
-                  setPanel((p) => ("vaultId" in p && p.vaultId === vault.id ? { kind: "none" } : p));
-                }
-              }}
-            />
-          )}
-          <div className="list-toolbar">
-            <input
-              type="search"
-              placeholder="検索"
-              aria-label="検索"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            {!inTrash && vaultId && (
-              <button type="button" className="primary" onClick={() => setPanel({ kind: "new", vaultId })}>
-                新規アイテム
-              </button>
-            )}
-          </div>
-          {visible.length === 0 ? (
-            query.trim() !== "" && <p className="empty">一致するアイテムがありません</p>
-          ) : (
-            <VirtualList
-              label="アイテムの一覧"
-              items={visible}
-              rowHeight={ROW_HEIGHT}
-              getKey={(item) => `${item.vaultId}/${item.id}`}
-              renderRow={(item) => (
-                <ItemRow
-                  item={item}
-                  vaultName={inTrash ? vaultNames.get(item.vaultId) : undefined}
-                  active={current?.id === item.id && current.vaultId === item.vaultId}
-                  onSelect={() => setPanel({ kind: "view", vaultId: item.vaultId, itemId: item.id })}
-                />
-              )}
-            />
-          )}
-        </section>
+                }}
+              />
+            )
+          }
+          items={visible}
+          vaultNames={vaultNames}
+          showVault={!vault}
+          activeKey={activeKey}
+          query={query}
+          onQuery={setQuery}
+          tags={tags}
+          tag={tag}
+          onTag={(t) => {
+            setTag(t);
+            setPanel({ kind: "none" });
+          }}
+          inTrash={inTrash}
+          syncing={syncing}
+          onSync={syncNow}
+          onNew={vault ? () => setPanel({ kind: "new", vaultId: vault.id }) : undefined}
+          onOpen={(item) => setPanel({ kind: "view", vaultId: item.vaultId, itemId: item.id })}
+          onCopy={copyFromRow}
+        />
       }
       detail={
         <section className="detail" aria-label="詳細">
@@ -355,65 +360,5 @@ export function VaultScreen({
         </section>
       }
     />
-  );
-}
-
-function ItemRow({
-  item,
-  vaultName,
-  active,
-  onSelect,
-}: {
-  item: ItemEntry;
-  vaultName?: string;
-  active: boolean;
-  onSelect: () => void;
-}) {
-  const title = item.payload?.title || "（タイトルなし）";
-  return (
-    <button type="button" className={active ? "item-row active" : "item-row"} onClick={onSelect}>
-      <span className="item-title">{item.payload ? title : "（復号できません）"}</span>
-      <span className="item-sub muted">
-        {item.payload ? kindLabel(item.payload.kind) : ""}
-        {vaultName ? ` · ${vaultName}` : ""}
-      </span>
-    </button>
-  );
-}
-
-function NewVaultForm({ onCreate }: { onCreate: (name: string) => Promise<boolean> }) {
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  if (!open) {
-    return (
-      <button type="button" className="small new-vault" onClick={() => setOpen(true)}>
-        新規 Vault
-      </button>
-    );
-  }
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    const ok = await onCreate(name.trim());
-    setBusy(false);
-    if (ok) {
-      setName("");
-      setOpen(false);
-    }
-  };
-  return (
-    <form className="new-vault-form" onSubmit={submit}>
-      <input aria-label="Vault 名" placeholder="Vault 名" required value={name} onChange={(e) => setName(e.target.value)} />
-      <div className="row">
-        <button type="submit" className="primary small" disabled={busy || name.trim() === ""}>
-          作成
-        </button>
-        <button type="button" className="small" onClick={() => setOpen(false)}>
-          キャンセル
-        </button>
-      </div>
-    </form>
   );
 }
