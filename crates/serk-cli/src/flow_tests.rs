@@ -1507,3 +1507,83 @@ fn committed_key_epoch_is_saved_even_while_another_sync_holds_the_lock() {
         2
     );
 }
+
+/// #64：初めてのログインで、ポリシーが未承認なら、鍵を預ける前にポリシーの承認を求める。
+/// 承認されれば、端末鍵の保存・封印・Vault ごとの鍵の保存で承認を求めない（Windows Hello は
+/// ポリシーの承認の 1 回）。承認されなければ、ログインは続け、今までどおり 1 つずつ承認する。
+/// ポリシーが承認済みなら、承認を求めない。
+#[test]
+fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
+    fn login_with(policy: &str) -> (Vec<String>, Vec<String>) {
+        let mut f = Fixture::new(Mode::Keyring);
+        f.create_vault("dev");
+        f.create_vault("prod");
+        let fake = f.use_fake_agent();
+        match policy {
+            "approve" => fake.flag("untrusted", true),
+            "deny" => {
+                fake.flag("untrusted", true);
+                fake.flag("deny-policy", true);
+            }
+            _ => {}
+        }
+        fake.clear_log();
+        let first = serk_core::derive_first_stage(
+            PASSWORD.as_bytes(),
+            &f.sk,
+            &f.account.kdf_params().unwrap(),
+        )
+        .unwrap();
+        let cfg = crate::state::AgentConfig {
+            bridge: fake.script.clone(),
+            ..Default::default()
+        };
+        let link = crate::agent::Link::new(fake.script.clone(), None, Default::default());
+        let args = LoginArgs {
+            server: f.server.url.clone(),
+            email: Some(EMAIL.into()),
+            device_name: None,
+            no_agent: false,
+            timeout: 300,
+        };
+        session::finish_login(
+            &f.ctx(Scripted::new(&[])),
+            &crate::api::Client::new(&f.server.url),
+            f.server.url.clone(),
+            EMAIL.into(),
+            f.account.kdf.clone(),
+            first,
+            f.sk.clone(),
+            Some((cfg, link)),
+            &args,
+        )
+        .unwrap();
+        let stored = f.home.account().unwrap().agent.unwrap().stored;
+        assert_eq!(stored.len(), 2, "どの場合も鍵は預ける");
+        (fake.hello_log(), fake.log())
+    }
+
+    // 承認する：Windows Hello はポリシーの承認の 1 回だけ。鍵を預ける前に求める。
+    let (hello, log) = login_with("approve");
+    assert_eq!(hello, ["approve_policy"], "{log:?}");
+    let approve = log
+        .iter()
+        .position(|l| l.starts_with("approve_policy"))
+        .unwrap();
+    let first_store = log.iter().position(|l| l.starts_with("store_key")).unwrap();
+    assert!(approve < first_store, "{log:?}");
+
+    // 承認しない：今までどおり、端末鍵の保存・Secret Key の封印・Vault ごとの鍵の保存・名前の一覧の
+    // 封印で 1 回ずつ（2 つの Vault で 5 回）。
+    let (hello, log) = login_with("deny");
+    assert_eq!(hello.len(), 1 + 5, "{hello:?} {log:?}");
+    assert_eq!(hello[0], "approve_policy");
+
+    // 承認済み：求めない。
+    let (hello, log) = login_with("trusted");
+    assert!(hello.is_empty(), "{hello:?}");
+    assert!(
+        !log.iter().any(|l| l.starts_with("approve_policy")),
+        "{log:?}"
+    );
+}

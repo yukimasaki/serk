@@ -605,7 +605,7 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_login(
+pub(crate) fn finish_login(
     ctx: &Ctx,
     client: &Client,
     server: String,
@@ -660,7 +660,13 @@ fn finish_login(
     let link = match agent {
         Some((_, mut link)) => {
             let un = link.unlock()?;
-            policy_notice(un.policy_trusted);
+            // 鍵を預ける前に、ポリシーの承認を求める（#64）。承認されれば、このあとの端末鍵の保存・
+            // 封印・Vault ごとの鍵の保存は、ポリシーどおり（高機密の Vault だけ承認）に進む。
+            let trusted = match un.policy_trusted {
+                Some(false) => approve_policy_first(&mut link),
+                other => other,
+            };
+            policy_notice(trusted);
             Some(link)
         }
         None => None,
@@ -1051,6 +1057,34 @@ pub(crate) fn keyring_unlock(
         Some(timeout),
     )?;
     Ok(())
+}
+
+/// 初めてのログインで、ポリシーの承認を求める（`serk agent approve-policy` と同じ要求。#64）。
+///
+/// 承認されなければ、ログインは続け、今までどおり鍵の操作ごとに承認する（守る範囲は変えない）。
+/// 承認の結果のポリシーの状態を返す。
+fn approve_policy_first(link: &mut Link) -> Option<bool> {
+    eprintln!(
+        "エージェントのポリシーがまだ承認されていません。ポリシーの内容を確かめて承認すると、\
+         このあとの鍵の保存は、ポリシーどおり（高機密の Vault だけ承認）に進みます。"
+    );
+    // 端末鍵はまだ無いので、Vault の名前の一覧は添えない。
+    match link.approve_policy(None) {
+        Ok(()) => {
+            println!("ポリシーを承認しました。");
+            Some(true)
+        }
+        Err(AgentError::Denied { .. }) => {
+            eprintln!("ポリシーが承認されなかったので、鍵の操作ごとに承認を求めます。");
+            Some(false)
+        }
+        Err(e) => {
+            eprintln!(
+                "ポリシーの承認を求められませんでした（{e}）。鍵の操作ごとに承認を求めます。"
+            );
+            Some(false)
+        }
+    }
 }
 
 fn policy_notice(trusted: Option<bool>) {

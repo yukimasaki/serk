@@ -451,7 +451,25 @@ while IFS= read -r line; do
   echo "$cmd $item$prefix" >> '{d}/log'
   key=$(printf '%s' "$line" | sed -n 's/.*"key_id":"\([^"]*\)".*/\1/p')
   [ -n "$key" ] && echo "$cmd $key" >> '{d}/keylog'
+  # ポリシーが未承認なら、鍵の保存と封印のたびに Windows Hello の承認が出る（エージェントの安全側の動き）。
+  if [ -f '{d}/untrusted' ]; then
+    case "$cmd" in store_key|encrypt) echo "$cmd $key" >> '{d}/hello' ;; esac
+  fi
   case "$cmd" in
+    unlock)
+      if [ -f '{d}/untrusted' ]; then
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"policy_trusted":false}}}}\n' "$id"
+      else
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id"
+      fi ;;
+    approve_policy)
+      echo "approve_policy" >> '{d}/hello'
+      if [ -f '{d}/deny-policy' ]; then
+        printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"denied","message":"denied"}}}}\n' "$id"
+      else
+        rm -f '{d}/untrusted'
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"policy_trusted":true,"already":false}}}}\n' "$id"
+      fi ;;
     forget_keys)
       cp '{d}/../home/account.json' '{d}/account-at-forget.json' 2>/dev/null
       if [ -f '{d}/old' ]; then
@@ -523,6 +541,15 @@ done
 
     pub fn log(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Windows Hello の承認が出た要求（ポリシーの承認と、未承認のあいだの鍵の保存・封印）。
+    pub fn hello_log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("hello"))
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
