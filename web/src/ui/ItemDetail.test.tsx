@@ -1,5 +1,6 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clipboardGuard } from "../lib/clipboard";
 import { FieldRow } from "./ItemDetail";
 
 const url = (value: string) => ({ name: "url", value, type: "url", protected: false });
@@ -35,5 +36,74 @@ describe("FieldRow の秘密の値", () => {
     fireEvent.click(screen.getByRole("button", { name: "passwordを非表示" }));
     expect(screen.queryByText("s3cret-value")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "passwordをコピー" })).toBeInTheDocument();
+  });
+});
+
+describe("FieldRow のワンタイムパスワード", () => {
+  // RFC 6238 の付録 B の SHA-1 のシード（ASCII の 12345678901234567890 を Base32 にしたもの）
+  const seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+  const otp = (value: string) => ({ name: "otp", value, type: "totp", protected: false });
+  const inAttributes = (root: Element, value: string) =>
+    [root, ...root.querySelectorAll("*")].some((el) => [...el.attributes].some((a) => a.value.includes(value)));
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    // 59 秒：RFC 6238 の 8 桁 94287082 の下 6 桁、残り 1 秒
+    vi.setSystemTime(59_000);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("今のコードと残りの秒数を出し、秒が替わると更新する。シードは出さない", () => {
+    const { container } = render(<FieldRow field={otp(seed)} otp />);
+    expect(screen.getByText("287 082")).toBeInTheDocument();
+    expect(screen.getByText("残り 1 秒")).toBeInTheDocument();
+    expect(container.textContent).not.toContain(seed);
+    expect(inAttributes(container, seed)).toBe(false);
+    expect(inAttributes(container, "287082")).toBe(false);
+
+    // 60 秒で次のコード（RFC の 2 つめの区間）に替わり、残りは 30 秒に戻る
+    act(() => vi.advanceTimersByTime(1010));
+    expect(screen.queryByText("287 082")).not.toBeInTheDocument();
+    expect(screen.getByText("残り 30 秒")).toBeInTheDocument();
+  });
+
+  it("otpauth:// の URI の桁数と間隔を読む", () => {
+    vi.setSystemTime(1_111_111_109_000);
+    render(<FieldRow field={otp(`otpauth://totp/x?secret=${seed}&digits=8&period=30`)} otp />);
+    expect(screen.getByText("0708 1804")).toBeInTheDocument();
+  });
+
+  it("［コピー］で区切りの無いコードをコピーする", async () => {
+    const copy = vi.spyOn(clipboardGuard, "copy").mockResolvedValue(undefined);
+    render(<FieldRow field={otp(seed)} otp />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "otpをコピー" }));
+    });
+    expect(copy).toHaveBeenCalledWith("287082", expect.any(Number));
+  });
+
+  it("［シードを表示］でシードを出し、［シードを非表示］で戻す", () => {
+    const { container } = render(<FieldRow field={otp(seed)} otp />);
+    fireEvent.click(screen.getByRole("button", { name: "otpのシードを表示" }));
+    expect(screen.getByText(seed)).toBeInTheDocument();
+    expect(inAttributes(container, seed)).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "otpのシードを非表示" }));
+    expect(screen.queryByText(seed)).not.toBeInTheDocument();
+  });
+
+  it("読めないシードは、値を出さずに知らせ、コピーを出さない", () => {
+    const { container } = render(<FieldRow field={otp("not-a-seed-0189")} otp />);
+    expect(screen.getByText("シードを読み取れません")).toBeInTheDocument();
+    expect(container.textContent).not.toContain("not-a-seed");
+    expect(screen.queryByRole("button", { name: "otpをコピー" })).not.toBeInTheDocument();
+  });
+
+  it("履歴の版（otp なし）では、今までどおり伏せ字で出す", () => {
+    render(<FieldRow field={otp(seed)} />);
+    expect(screen.queryByText("287 082")).not.toBeInTheDocument();
+    expect(screen.getByText("••••••••")).toBeInTheDocument();
   });
 });

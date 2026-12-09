@@ -16,12 +16,14 @@ mod first_stage;
 mod kdf;
 mod keyring;
 mod secret_key;
+mod totp;
 mod url_match;
 
 pub use first_stage::KdfFirstStage;
 pub use kdf::{check_base_kdf_cost, check_master_kdf_cost, generate_master_kdf_salt};
 pub use keyring::Keyring;
 pub use secret_key::{format_secret_key, generate_secret_key, parse_secret_key};
+pub use totp::totp_code;
 pub use url_match::{match_item, match_url, public_suffix_list_version, registrable_domain};
 
 use js_sys::Uint8Array;

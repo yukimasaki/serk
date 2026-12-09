@@ -690,6 +690,55 @@ pub struct GetOptions {
     pub field: Option<String>,
     pub reveal: bool,
     pub include_deleted: bool,
+    /// ワンタイムパスワード（型 `totp`）のフィールドの、今のコードだけを出力する。
+    pub otp: bool,
+}
+
+/// 今の UNIX 時刻（秒）。
+fn unix_now() -> anyhow::Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("この端末の時計が 1970 年より前になっています")?
+        .as_secs())
+}
+
+/// アイテムのワンタイムパスワードのフィールドから、`unix_secs` の時点のコードを作る。
+///
+/// `field` を省くと、型 `totp` のフィールドが 1 つだけのときにそれを使う。エラーには値を含めない
+/// （`serk_core::Error::MalformedTotp` は、読めなかった理由だけを持つ）。
+pub(crate) fn otp_code(
+    p: &ItemPayload,
+    field: Option<&str>,
+    unix_secs: u64,
+) -> anyhow::Result<serk_core::TotpCode> {
+    let f = match field {
+        Some(name) => {
+            let f =
+                find_field(p, name).with_context(|| format!("フィールド {name} がありません"))?;
+            anyhow::ensure!(
+                f.field_type == FieldType::Totp,
+                "フィールド {name} はワンタイムパスワード（totp）ではありません"
+            );
+            f
+        }
+        None => {
+            let mut otps = p
+                .sections
+                .iter()
+                .flat_map(|s| &s.fields)
+                .filter(|f| f.field_type == FieldType::Totp);
+            let first = otps
+                .next()
+                .context("このアイテムにはワンタイムパスワード（totp）のフィールドがありません")?;
+            anyhow::ensure!(
+                otps.next().is_none(),
+                "ワンタイムパスワードのフィールドが複数あります。--field で選んでください"
+            );
+            first
+        }
+    };
+    let totp = serk_core::Totp::parse(&f.value)?;
+    Ok(totp.code_at(unix_secs)?)
 }
 
 pub fn item_get(
@@ -712,6 +761,17 @@ pub(crate) fn item_get_to(
     let (_, store) = open_store(ctx)?;
     let v = store.vault(vault)?;
     let found = store.item(&v, name, opts.include_deleted)?;
+    if opts.otp {
+        let code = otp_code(&found.payload, opts.field.as_deref(), unix_now()?)?;
+        out.write_all(code.code().as_bytes())?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        // 残りの秒数は秘密の値ではないので、人が見ているときだけ標準エラーに出す（標準出力はコードだけにする）。
+        if std::io::stderr().is_terminal() {
+            eprintln!("（次のコードまで {} 秒）", code.remaining());
+        }
+        return Ok(());
+    }
     if let Some(field) = &opts.field {
         let f = find_field(&found.payload, field)
             .with_context(|| format!("フィールド {field} がありません"))?;
@@ -758,6 +818,16 @@ pub(crate) fn item_get_to(
         writeln!(
             out,
             "（隠したフィールドの値は --reveal か --field で表示します）"
+        )?;
+    }
+    if p.sections
+        .iter()
+        .flat_map(|s| &s.fields)
+        .any(|f| f.field_type == FieldType::Totp)
+    {
+        writeln!(
+            out,
+            "（ワンタイムパスワードの今のコードは --otp で表示します）"
         )?;
     }
     Ok(())
@@ -1140,6 +1210,53 @@ mod tests {
         let err = read_limited(&b"abcde"[..], 4).unwrap_err();
         assert!(err.to_string().contains("大きすぎます"), "{err}");
         assert!(!err.to_string().contains("abcd"));
+    }
+
+    fn otp_payload(fields: &[(&str, &str, FieldType)]) -> ItemPayload {
+        let mut p = ItemPayload::new("login", "t");
+        p.sections.push(Section {
+            name: String::new(),
+            fields: fields
+                .iter()
+                .map(|(n, v, t)| Field {
+                    name: (*n).into(),
+                    value: (*v).into(),
+                    field_type: t.clone(),
+                    protected: false,
+                })
+                .collect(),
+        });
+        p
+    }
+
+    #[test]
+    fn otp_code_picks_the_totp_field_and_hides_values_in_errors() {
+        let seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let p = otp_payload(&[
+            ("password", "hunter2-password", FieldType::Hidden),
+            ("otp", seed, FieldType::Totp),
+        ]);
+        // RFC 6238 の付録 B（59 秒、SHA-1）の 8 桁 94287082 の下 6 桁。
+        assert_eq!(otp_code(&p, None, 59).unwrap().code(), "287082");
+        assert_eq!(otp_code(&p, Some("otp"), 59).unwrap().code(), "287082");
+        let err = otp_code(&p, Some("password"), 59).unwrap_err();
+        assert!(format!("{err:#}").contains("totp"), "{err:#}");
+        assert!(!format!("{err:#}").contains("hunter2"));
+        assert!(otp_code(&p, Some("missing"), 59).is_err());
+
+        let none = otp_payload(&[("password", "x", FieldType::Hidden)]);
+        assert!(otp_code(&none, None, 59).is_err());
+        let two = otp_payload(&[("a", seed, FieldType::Totp), ("b", seed, FieldType::Totp)]);
+        let err = otp_code(&two, None, 59).unwrap_err();
+        assert!(format!("{err:#}").contains("--field"));
+        assert_eq!(otp_code(&two, Some("b"), 59).unwrap().code(), "287082");
+
+        // 読めないシードは、値を含めない文で断る。
+        let bad = otp_payload(&[("otp", "not-a-seed-0189", FieldType::Totp)]);
+        let err = otp_code(&bad, None, 59).unwrap_err();
+        let shown = format!("{err:#} {err:?}");
+        assert!(shown.contains("読めません"), "{shown}");
+        assert!(!shown.contains("not-a-seed"), "{shown}");
     }
 
     #[test]

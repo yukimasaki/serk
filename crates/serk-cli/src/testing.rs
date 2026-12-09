@@ -317,6 +317,25 @@ impl Fixture {
 
     /// Master Key でアイテムを作る（サーバに直接）。ID と中身を返す。
     pub fn create_item(&self, vault_id: &str, title: &str) -> (String, ItemPayload) {
+        self.create_item_with_fields(
+            vault_id,
+            title,
+            vec![serk_core::Field {
+                name: "token".into(),
+                value: format!("{title}-token"),
+                field_type: serk_core::FieldType::Hidden,
+                protected: false,
+            }],
+        )
+    }
+
+    /// 既定のセクションに `fields` を持つアイテムを作る。
+    pub fn create_item_with_fields(
+        &self,
+        vault_id: &str,
+        title: &str,
+        fields: Vec<serk_core::Field>,
+    ) -> (String, ItemPayload) {
         let cache = self.home.load_cache().unwrap();
         let v = cache.vaults[vault_id].clone();
         let vk = crate::keys::unwrap_vault_key_unchecked(&self.master, &v).unwrap();
@@ -324,12 +343,7 @@ impl Fixture {
         let mut payload = ItemPayload::new("secret_bundle", title);
         payload.sections.push(serk_core::Section {
             name: String::new(),
-            fields: vec![serk_core::Field {
-                name: "token".into(),
-                value: format!("{title}-token"),
-                field_type: serk_core::FieldType::Hidden,
-                protected: false,
-            }],
+            fields,
         });
         let env = serk_core::encrypt_item(&vk, vault_id, &id, 1, &payload).unwrap();
         crate::session::with_api(&self.home, &self.account, |api| {
