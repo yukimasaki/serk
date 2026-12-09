@@ -32,14 +32,15 @@ use crate::error::{ApiError, ApiResult};
 
 /// Auth Key の長さ（バイト）。
 const AUTH_KEY_LEN: usize = 32;
-/// 検証子の長さ（バイト）。
-const VERIFIER_LEN: usize = 32;
+use crate::verifier::VERIFIER_LEN;
 /// サーバ側ソルトの長さ（バイト）。
 const VERIFIER_SALT_LEN: usize = 16;
 /// クライアントの KDF ソルトの長さ（バイト）。登録はこの長さだけを受け付け、存在しない
 /// アカウントに返すダミーのソルトも同じ長さにする（長さでアカウントの有無が分からないように）。
 const CLIENT_SALT_LEN: usize = 16;
 const _: () = assert!(CLIENT_SALT_LEN >= serk_core::kdf::MIN_SALT_LEN);
+/// 第 2 段のソルトの長さ（バイト、ADR 0012）。
+pub(crate) const MASTER_SALT_LEN: usize = serk_core::kdf::MASTER_KDF_SALT_LEN;
 
 const ACCESS_TOKEN_PREFIX: &str = "serk_at_";
 const REFRESH_TOKEN_PREFIX: &str = "serk_rt_";
@@ -55,6 +56,76 @@ pub struct KdfParamsDto {
     pub iterations: u32,
     pub parallelism: u32,
     pub salt: String,
+}
+
+/// Argon2id のコスト（JSON 表現）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostDto {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+}
+
+impl From<Argon2Cost> for CostDto {
+    fn from(c: Argon2Cost) -> Self {
+        Self {
+            memory_kib: c.memory_kib,
+            iterations: c.iterations,
+            parallelism: c.parallelism,
+        }
+    }
+}
+
+impl From<CostDto> for Argon2Cost {
+    fn from(c: CostDto) -> Self {
+        Self {
+            memory_kib: c.memory_kib,
+            iterations: c.iterations,
+            parallelism: c.parallelism,
+        }
+    }
+}
+
+/// 鍵導出の第 2 段のパラメータ（JSON 表現、ADR 0012）。ソルトは base64url の 16 バイト。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MasterKdfDto {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+    pub salt: String,
+}
+
+impl MasterKdfDto {
+    pub(crate) fn cost(&self) -> Argon2Cost {
+        Argon2Cost {
+            memory_kib: self.memory_kib,
+            iterations: self.iterations,
+            parallelism: self.parallelism,
+        }
+    }
+
+    /// ソルトを読む。16 バイトでなければ 400 `invalid_master_kdf`。
+    pub(crate) fn salt_bytes(&self) -> ApiResult<Vec<u8>> {
+        let salt = decode_b64(&self.salt, "invalid_master_kdf")?;
+        if salt.len() == MASTER_SALT_LEN {
+            Ok(salt)
+        } else {
+            Err(ApiError::BadRequest("invalid_master_kdf"))
+        }
+    }
+
+    /// 送られた第 2 段のパラメータを、サーバの今の目標と照らす（登録と切り替えで使う）。
+    ///
+    /// 目標の設定が無い、またはコストが目標と完全に一致しなければ 409 `kdf_target_changed`
+    /// （クライアントは目標を取り直す）。目標は起動のときに `serk-core` の範囲で検査してあるので、
+    /// 一致すれば範囲にも収まる。ソルトが 16 バイトでなければ 400。戻り値はソルト。
+    pub(crate) fn check_against_target(&self, state: &AppState) -> ApiResult<Vec<u8>> {
+        let salt = self.salt_bytes()?;
+        match state.settings.kdf_target {
+            Some(target) if target == self.cost() => Ok(salt),
+            _ => Err(ApiError::Conflict("kdf_target_changed")),
+        }
+    }
 }
 
 fn normalize_email(email: &str) -> ApiResult<String> {
@@ -95,17 +166,10 @@ pub(crate) fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
-fn argon2_params(cost: Argon2Cost, out_len: usize) -> Option<argon2::Params> {
-    argon2::Params::new(
-        cost.memory_kib,
-        cost.iterations,
-        cost.parallelism,
-        Some(out_len),
-    )
-    .ok()
-}
-
-/// Auth Key から検証子を作る（重いので blocking スレッドで動かす）。
+/// Auth Key から、記録した層をすべて当てた検証子を作る（重いので blocking スレッドで動かす）。
+///
+/// 層のコストの並びは `AppState::verifier_layers`（ADR 0012 の 2-1）。登録・ログインのどちらも、
+/// アカウントの有無に関係なく並びをすべて計算する。
 ///
 /// 同時に計算する数を `Settings::max_concurrent_kdf` で抑える。空きが無ければ、計算の前に
 /// 503 で断る（未認証のリクエストが集中してもメモリを使い切らないようにする）。
@@ -114,26 +178,17 @@ async fn compute_verifier(
     state: &AppState,
     auth_key: Zeroizing<Vec<u8>>,
     salt: Vec<u8>,
-    cost: Argon2Cost,
 ) -> ApiResult<Zeroizing<[u8; VERIFIER_LEN]>> {
     let permit = state
         .kdf_slots
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::Busy)?;
+    let layers = state.verifier_layers.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let params = argon2_params(cost, VERIFIER_LEN)
-            .ok_or_else(|| ApiError::internal("検証子の Argon2id パラメータが不正です"))?;
-        let block_count = params.block_count();
-        let argon2 =
-            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-        let mut memory = Zeroizing::new(vec![argon2::Block::default(); block_count]);
-        let mut out = Zeroizing::new([0u8; VERIFIER_LEN]);
-        argon2
-            .hash_password_into_with_memory(&auth_key, &salt, out.as_mut(), memory.as_mut_slice())
-            .map_err(|_| ApiError::internal("検証子の計算に失敗しました"))?;
-        Ok(out)
+        crate::verifier::compute(&auth_key, &salt, &layers)
+            .map_err(|_| ApiError::internal("検証子の計算に失敗しました"))
     })
     .await
     .map_err(ApiError::internal)?
@@ -324,6 +379,10 @@ where
 pub struct RegisterRequest {
     pub email: String,
     pub kdf: KdfParamsDto,
+    /// 鍵導出の第 2 段（ADR 0012）。サーバに目標（`SERK_KDF_TARGET`）があれば必須で、目標と
+    /// 同じコストでなければ 409 `kdf_target_changed`。目標が無ければ付けない（v1 で作る）。
+    #[serde(default)]
+    pub master_kdf: Option<MasterKdfDto>,
     /// base64url の Auth Key（32 バイト）。
     #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
     pub auth_key: Zeroizing<String>,
@@ -346,17 +405,32 @@ pub async fn register(
     if salt.len() != CLIENT_SALT_LEN || client_cost != state.settings.default_client_kdf {
         return Err(ApiError::BadRequest("invalid_kdf_params"));
     }
+    // 目標があれば最初から v2（世代 1）で作り、無ければ v1（世代 0）で作る（ADR 0012 の 7 節）。
+    let master = match (&req.master_kdf, state.settings.kdf_target) {
+        (None, None) => None,
+        (Some(master), Some(_)) => Some((master.cost(), master.check_against_target(&state)?)),
+        _ => return Err(ApiError::Conflict("kdf_target_changed")),
+    };
     let auth_key = decode_auth_key(&req.auth_key)?;
 
     let verifier_salt = random_bytes::<VERIFIER_SALT_LEN>()?.to_vec();
-    let cost = state.settings.verifier_cost;
-    let verifier = compute_verifier(&state, auth_key, verifier_salt.clone(), cost).await?;
+    let layers = state.verifier_layers.clone();
+    let (cost, added_layers) = match layers.split_first() {
+        Some((first, rest)) => (
+            *first,
+            i64::try_from(rest.len()).map_err(ApiError::internal)?,
+        ),
+        None => return Err(ApiError::internal("検証子の層の並びが空です")),
+    };
+    let verifier = compute_verifier(&state, auth_key, verifier_salt.clone()).await?;
 
     let result = sqlx::query(
         "INSERT INTO users (email, kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt,
                             verifier, verifier_salt, verifier_memory_kib, verifier_iterations,
-                            verifier_parallelism, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            verifier_parallelism, verifier_layers, master_kdf_memory_kib,
+                            master_kdf_iterations, master_kdf_parallelism, master_kdf_salt,
+                            master_key_generation, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&email)
     .bind(client_cost.memory_kib)
@@ -368,6 +442,12 @@ pub async fn register(
     .bind(cost.memory_kib)
     .bind(cost.iterations)
     .bind(cost.parallelism)
+    .bind(added_layers)
+    .bind(master.as_ref().map(|(c, _)| c.memory_kib))
+    .bind(master.as_ref().map(|(c, _)| c.iterations))
+    .bind(master.as_ref().map(|(c, _)| c.parallelism))
+    .bind(master.as_ref().map(|(_, salt)| salt.clone()))
+    .bind(i64::from(master.is_some()))
     .bind(now_ms())
     .execute(&state.pool)
     .await;
@@ -382,6 +462,25 @@ pub async fn register(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// GET /auth/registration-params
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct RegistrationParams {
+    /// 新しく登録するときの第 2 段の目標のコスト。`null` なら v1（第 2 段なし）で登録する。
+    pub master_kdf_target: Option<CostDto>,
+}
+
+/// 新しく登録するときの第 2 段の目標を返す（ADR 0012 の 3 節）。
+///
+/// サーバ全体で 1 つの値で、メールアドレスを受け取らないので、アカウントの有無とは関係が無い。
+pub async fn registration_params(State(state): State<AppState>) -> Json<RegistrationParams> {
+    Json(RegistrationParams {
+        master_kdf_target: state.settings.kdf_target.map(CostDto::from),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -466,9 +565,6 @@ struct VerifierRow {
     id: i64,
     verifier: Vec<u8>,
     verifier_salt: Vec<u8>,
-    verifier_memory_kib: u32,
-    verifier_iterations: u32,
-    verifier_parallelism: u32,
 }
 
 pub async fn login(
@@ -483,35 +579,20 @@ pub async fn login(
     }
     let auth_key = decode_auth_key(&req.auth_key)?;
 
-    let row: Option<VerifierRow> = sqlx::query_as(
-        "SELECT id, verifier, verifier_salt, verifier_memory_kib, verifier_iterations,
-                verifier_parallelism
-         FROM users WHERE email = ?",
-    )
-    .bind(&email)
-    .fetch_optional(&state.pool)
-    .await?;
+    let row: Option<VerifierRow> =
+        sqlx::query_as("SELECT id, verifier, verifier_salt FROM users WHERE email = ?")
+            .bind(&email)
+            .fetch_optional(&state.pool)
+            .await?;
 
-    // アカウントが無くても同じコストの Argon2id を回し、処理時間で有無が分からないようにする。
-    let (user_id, expected, salt, cost) = match row {
-        Some(r) => (
-            Some(r.id),
-            r.verifier,
-            r.verifier_salt,
-            Argon2Cost {
-                memory_kib: r.verifier_memory_kib,
-                iterations: r.verifier_iterations,
-                parallelism: r.verifier_parallelism,
-            },
-        ),
-        None => (
-            None,
-            vec![0u8; VERIFIER_LEN],
-            dummy_salt(&state, &email),
-            state.settings.verifier_cost,
-        ),
+    // アカウントが無くても、記録した層の並びをすべて計算する。同じコストの Argon2id を同じ回数
+    // 回すので、処理時間からアカウントの有無が分からない（ADR 0012 の 2-1）。全アカウントの層の数は
+    // 起動のときにそろえてある。
+    let (user_id, expected, salt) = match row {
+        Some(r) => (Some(r.id), r.verifier, r.verifier_salt),
+        None => (None, vec![0u8; VERIFIER_LEN], dummy_salt(&state, &email)),
     };
-    let actual = compute_verifier(&state, auth_key, salt, cost).await?;
+    let actual = compute_verifier(&state, auth_key, salt).await?;
     let matches: bool = actual.as_slice().ct_eq(&expected).into();
 
     let Some(user_id) = user_id.filter(|_| matches) else {

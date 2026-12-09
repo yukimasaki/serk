@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
+use crate::api::account::check_master_key_generation;
 use crate::api::auth::AuthUser;
 use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
@@ -164,6 +165,10 @@ pub struct CreateVault {
     pub id: String,
     pub encrypted_metadata: String,
     pub wrapped_key: String,
+    /// ラップに使った Master Key の世代（ADR 0012）。付けなければ、v1（世代 0）のアカウントの
+    /// ときだけ受け付ける。
+    #[serde(default)]
+    pub master_key_generation: Option<i64>,
 }
 
 pub async fn create(
@@ -175,7 +180,9 @@ pub async fn create(
     validate_envelope(&req.encrypted_metadata)?;
     validate_envelope(&req.wrapped_key)?;
 
+    // 世代の照合は、書き込みと同じトランザクションの中で行う（切り替えと直列にする。ADR 0012 の 5-1）。
     let mut tx = db::begin_write(&state.pool).await?;
+    check_master_key_generation(&mut tx, user.user_id, req.master_key_generation).await?;
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     let now = now_ms();
     let inserted = sqlx::query(
@@ -223,6 +230,10 @@ pub struct UpdateVault {
     pub encrypted_metadata: Option<String>,
     /// 鍵ローテーションや Master Key の変更でラップし直した Vault Key。
     pub wrapped_key: Option<String>,
+    /// `wrapped_key` のラップに使った Master Key の世代（ADR 0012）。`wrapped_key` を変えるときに
+    /// 照合する。付けなければ、v1（世代 0）のアカウントのときだけ受け付ける。
+    #[serde(default)]
+    pub master_key_generation: Option<i64>,
 }
 
 pub async fn update(
@@ -244,6 +255,9 @@ pub async fn update(
     }
 
     let mut tx = db::begin_write(&state.pool).await?;
+    if req.wrapped_key.is_some() {
+        check_master_key_generation(&mut tx, user.user_id, req.master_key_generation).await?;
+    }
     let current = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if current.version != expected {
         return Err(ApiError::VersionConflict {

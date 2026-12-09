@@ -41,7 +41,9 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
 
 /// インメモリ DB の接続設定。
 fn memory_options() -> Result<SqliteConnectOptions, sqlx::Error> {
-    Ok(SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true))
+    Ok(SqliteConnectOptions::from_str("sqlite::memory:")?
+        .foreign_keys(true)
+        .pragma("secure_delete", "ON"))
 }
 
 /// インメモリ DB のプール設定。
@@ -100,6 +102,9 @@ impl FileDb {
             .immutable(self.immutable)
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
+            // 行を消したり置き換えたりしたときに、旧い内容（旧いラップ・検証子）を DB ファイルの
+            // 空きページに残さず、ゼロで上書きする（ADR 0012 の 8 節）。
+            .pragma("secure_delete", "ON")
     }
 }
 
@@ -389,6 +394,210 @@ fn encode_cost(cost: Argon2Cost) -> Vec<u8> {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect()
+}
+
+/// [`encode_cost`] を並べたものを読む。長さが 12 の倍数でなければ `None`。
+fn decode_costs(bytes: &[u8]) -> Option<Vec<Argon2Cost>> {
+    if bytes.is_empty() || bytes.len() % 12 != 0 {
+        return None;
+    }
+    bytes
+        .chunks_exact(12)
+        .map(|c| {
+            let field = |i: usize| c.get(i..i + 4)?.try_into().ok().map(u32::from_le_bytes);
+            Some(Argon2Cost {
+                memory_kib: field(0)?,
+                iterations: field(4)?,
+                parallelism: field(8)?,
+            })
+        })
+        .collect()
+}
+
+async fn read_setting(
+    tx: &mut Transaction<'_, Sqlite>,
+    key: &str,
+) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(&mut **tx)
+        .await
+}
+
+async fn write_setting(
+    tx: &mut Transaction<'_, Sqlite>,
+    key: &str,
+    value: &[u8],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO server_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+        .bind(key)
+        .bind(value)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+}
+
+const VERIFIER_LAYERS_KEY: &str = "verifier_layers";
+const KDF_TARGET_KEY: &str = "kdf_target_max";
+
+/// 検証子の層のコストの並びを決め、目標のコストが上がっていれば層を 1 つ足す（ADR 0012 の 2 節）。
+///
+/// - 並びの記録が無い DB では、1 層目のコスト（`cost_0`）を記録する。登録済みのアカウントが
+///   あれば、その `users.verifier_*`（全アカウントで同じでなければ起動しない）、無ければ `proposed`。
+///   以後コードの既定（`Settings::verifier_cost`）が変わっても、この値を使う
+/// - `target` が `Some` なら、記録した最も高い目標と比べる。どれか 1 つでも低ければ起動しない
+///   （目標は上げることしかできない）。記録と違えば（上がっていれば）、目標を記録し、並びの最後に
+///   目標のコストの層を足す。どちらも同じトランザクションで書く
+///
+/// 戻り値は、記録した並び。アカウントの検証子に層を重ねるのは [`apply_verifier_layers`]。
+pub async fn pinned_verifier_layers(
+    pool: &SqlitePool,
+    proposed: Argon2Cost,
+    target: Option<Argon2Cost>,
+) -> anyhow::Result<Vec<Argon2Cost>> {
+    let mut tx = begin_write(pool).await?;
+    let mut layers = match read_setting(&mut tx, VERIFIER_LAYERS_KEY).await? {
+        Some(stored) => decode_costs(&stored)
+            .ok_or_else(|| anyhow::anyhow!("verifier_layers の長さが不正です"))?,
+        None => {
+            let registered: Vec<(u32, u32, u32, i64)> = sqlx::query_as(
+                "SELECT verifier_memory_kib, verifier_iterations, verifier_parallelism,
+                        max(verifier_layers)
+                 FROM users
+                 GROUP BY verifier_memory_kib, verifier_iterations, verifier_parallelism",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let cost_0 = match registered.as_slice() {
+                [] => proposed,
+                [(memory_kib, iterations, parallelism, 0)] => Argon2Cost {
+                    memory_kib: *memory_kib,
+                    iterations: *iterations,
+                    parallelism: *parallelism,
+                },
+                _ => anyhow::bail!(
+                    "アカウントの検証子のコスト（users.verifier_*）がそろっていないため、検証子の層を始められません"
+                ),
+            };
+            vec![cost_0]
+        }
+    };
+    if let Some(target) = target {
+        let recorded = match read_setting(&mut tx, KDF_TARGET_KEY).await? {
+            Some(stored) => Some(
+                decode_costs(&stored)
+                    .and_then(|v| v.first().copied())
+                    .ok_or_else(|| anyhow::anyhow!("kdf_target_max の長さが不正です"))?,
+            ),
+            None => None,
+        };
+        if let Some(recorded) = recorded.filter(|r| !target.at_least(r)) {
+            anyhow::bail!(
+                "SERK_KDF_TARGET（{target:?}）が、この DB で使った目標（{recorded:?}）より低いので起動しません。目標は上げることしかできません"
+            );
+        }
+        if recorded != Some(target) {
+            write_setting(&mut tx, KDF_TARGET_KEY, &encode_cost(target)).await?;
+            layers.push(target);
+            tracing::info!(
+                ?target,
+                layers = layers.len(),
+                "鍵導出の目標を記録し、検証子に層を足します"
+            );
+        }
+    }
+    let encoded: Vec<u8> = layers.iter().flat_map(|c| encode_cost(*c)).collect();
+    write_setting(&mut tx, VERIFIER_LAYERS_KEY, &encoded).await?;
+    tx.commit().await?;
+    Ok(layers)
+}
+
+/// 記録した最も高い目標（`kdf_target_max`）を読む。
+pub async fn recorded_kdf_target(pool: &SqlitePool) -> anyhow::Result<Option<Argon2Cost>> {
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+            .bind(KDF_TARGET_KEY)
+            .fetch_optional(pool)
+            .await?;
+    match stored {
+        Some(stored) => Ok(Some(
+            decode_costs(&stored)
+                .and_then(|v| v.first().copied())
+                .ok_or_else(|| anyhow::anyhow!("kdf_target_max の長さが不正です"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// 全アカウントの検証子に、`layers` のまだ重ねていない層を重ねる（ADR 0012 の 2-1）。
+///
+/// 保存してある検証子に Argon2id をもう一度当てるだけで、Auth Key は要らない。アカウントごとに
+/// トランザクションで書くので、途中で止まっても次の起動で残りを重ねる。全アカウントが同じ層の
+/// 数になるまで返らない（呼び出し側は、そのあとで要求を受け付ける）。重ねたら、旧い検証子を
+/// WAL に残さないようチェックポイントする。
+pub async fn apply_verifier_layers(pool: &SqlitePool, layers: &[Argon2Cost]) -> anyhow::Result<()> {
+    let full = i64::try_from(layers.len().saturating_sub(1))?;
+    let pending: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, verifier_layers FROM users WHERE verifier_layers <> ? ORDER BY id",
+    )
+    .bind(full)
+    .fetch_all(pool)
+    .await?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let total = pending.len();
+    tracing::info!(
+        total,
+        "検証子に層を重ねます（終わるまで要求を受け付けません）"
+    );
+    for (done, (user_id, have)) in pending.into_iter().enumerate() {
+        if have > full || have < 0 {
+            anyhow::bail!(
+                "アカウントの検証子の層の数（{have}）が、記録した並び（{full}）と合いません"
+            );
+        }
+        let mut tx = begin_write(pool).await?;
+        let (verifier, salt): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+            "SELECT verifier, verifier_salt FROM users WHERE id = ? AND verifier_layers = ?",
+        )
+        .bind(user_id)
+        .bind(have)
+        .fetch_one(&mut *tx)
+        .await?;
+        let verifier: [u8; crate::verifier::VERIFIER_LEN] = verifier
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("検証子の長さが不正です"))?;
+        let verifier = zeroize::Zeroizing::new(verifier);
+        let from = usize::try_from(have)? + 1;
+        let layers_owned = layers.to_vec();
+        let layered = tokio::task::spawn_blocking(move || {
+            crate::verifier::add_layers(&verifier, &salt, from, &layers_owned)
+        })
+        .await?
+        .map_err(|_| anyhow::anyhow!("検証子の層の計算に失敗しました"))?;
+        sqlx::query("UPDATE users SET verifier = ?, verifier_layers = ? WHERE id = ?")
+            .bind(layered.as_slice())
+            .bind(full)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let done = done + 1;
+        if done == total || done % 50 == 0 {
+            tracing::info!(done, total, "検証子に層を重ねています");
+        }
+    }
+    checkpoint(pool).await?;
+    Ok(())
+}
+
+/// WAL をチェックポイントして切り詰め、旧い値を WAL のファイルに残さない（ADR 0012 の 8 節）。
+pub async fn checkpoint(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(pool)
+        .await
+        .map(|_| ())
 }
 
 /// 現在時刻（UNIX エポックからのミリ秒）。

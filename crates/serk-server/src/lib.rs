@@ -7,6 +7,7 @@ pub mod api;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod verifier;
 pub mod web;
 
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use sqlx::SqlitePool;
 use zeroize::Zeroizing;
 
 use crate::api::auth::LoginLimiter;
-use crate::config::Settings;
+use crate::config::{Argon2Cost, Settings};
 
 /// ハンドラから参照する共有状態。
 #[derive(Clone)]
@@ -28,6 +29,8 @@ pub struct AppState {
     pub login_limiter: Arc<LoginLimiter>,
     /// 登録・ログインの Argon2id を同時に計算できる数。
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
+    /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
+    pub verifier_layers: Arc<Vec<Argon2Cost>>,
 }
 
 impl AppState {
@@ -35,16 +38,43 @@ impl AppState {
     ///
     /// クライアントの KDF の既定（`Settings::default_client_kdf`）は、DB に記録した値を使う
     /// （[`db::pinned_client_kdf`]）。
+    ///
+    /// 鍵導出の目標（`Settings::kdf_target`、ADR 0012）について、次を確かめてから返す。
+    /// - 第 1 段の既定と目標が、`serk-core` のコストの範囲に収まる（収まらなければ起動しない）
+    /// - 目標が、この DB で使った最も高い目標より低くない（[`db::pinned_verifier_layers`]）
+    /// - 全アカウントの検証子に、記録した層をすべて重ねた（[`db::apply_verifier_layers`]）。
+    ///   終わるまで返らないので、そのあいだ要求を受け付けない
     pub async fn new(pool: SqlitePool, mut settings: Settings) -> anyhow::Result<Self> {
         let secret = db::server_secret(&pool).await?;
         settings.default_client_kdf =
             db::pinned_client_kdf(&pool, settings.default_client_kdf).await?;
+        if !settings
+            .base_cost_range
+            .contains(&settings.default_client_kdf.to_core())
+        {
+            anyhow::bail!(
+                "この DB の第 1 段の KDF のコスト（{:?}）が、クライアントが受け付ける範囲の外です",
+                settings.default_client_kdf
+            );
+        }
+        if let Some(target) = settings.kdf_target {
+            if !settings.master_cost_range.contains(&target.to_core()) {
+                anyhow::bail!(
+                    "SERK_KDF_TARGET（{target:?}）が、すべてのクライアントが導出できるコストの範囲（{:?}）の外です",
+                    settings.master_cost_range
+                );
+            }
+        }
+        let layers =
+            db::pinned_verifier_layers(&pool, settings.verifier_cost, settings.kdf_target).await?;
+        db::apply_verifier_layers(&pool, &layers).await?;
         Ok(Self {
             pool,
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent_kdf)),
             settings: Arc::new(settings),
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
+            verifier_layers: Arc::new(layers),
         })
     }
 }

@@ -1,0 +1,252 @@
+//! 鍵導出の第 2 段のパラメータと、その切り替え（ADR 0012 の 3・5 節）。
+//!
+//! 第 2 段のパラメータと Master Key の世代は、ログインしたセッションにだけ返す（ログインの前に
+//! 返すと、応答が変わったかどうかで登録済みかが分かるため）。
+//!
+//! サーバは送られたラップが正しいかを確かめられない（ゼロ知識）。クライアントは送る前に、新しい
+//! Master Key で取り出して確かめる（ADR 0012 の 4 節の手順 4）。
+
+use std::collections::{HashMap, HashSet};
+
+use axum::Json;
+use axum::extract::State;
+use serde::{Deserialize, Serialize};
+
+use crate::AppState;
+use crate::api::auth::{AuthUser, CostDto, MasterKdfDto};
+use crate::api::vaults::{VAULT_COLUMNS, Vault, byte_len};
+use crate::api::{ApiJson, validate_envelope, validate_id};
+use crate::config::Argon2Cost;
+use crate::db::{self, now_ms};
+use crate::error::{ApiError, ApiResult};
+
+#[derive(Debug, Serialize)]
+pub struct MasterKdfState {
+    /// Master Key の世代。0 は v1（第 2 段なし）。
+    pub master_key_generation: i64,
+    /// 今の第 2 段のパラメータ。v1 なら `null`。
+    pub master_kdf: Option<MasterKdfDto>,
+    /// サーバの目標（`SERK_KDF_TARGET`）。設定が無ければ `null`。
+    pub master_kdf_target: Option<CostDto>,
+}
+
+#[derive(sqlx::FromRow)]
+struct MasterRow {
+    master_key_generation: i64,
+    master_kdf_memory_kib: Option<u32>,
+    master_kdf_iterations: Option<u32>,
+    master_kdf_parallelism: Option<u32>,
+    master_kdf_salt: Option<Vec<u8>>,
+}
+
+impl MasterRow {
+    fn cost(&self) -> Option<Argon2Cost> {
+        Some(Argon2Cost {
+            memory_kib: self.master_kdf_memory_kib?,
+            iterations: self.master_kdf_iterations?,
+            parallelism: self.master_kdf_parallelism?,
+        })
+    }
+
+    fn dto(&self) -> Option<MasterKdfDto> {
+        use base64::Engine as _;
+        let cost = self.cost()?;
+        Some(MasterKdfDto {
+            memory_kib: cost.memory_kib,
+            iterations: cost.iterations,
+            parallelism: cost.parallelism,
+            salt: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(self.master_kdf_salt.as_ref()?),
+        })
+    }
+}
+
+const MASTER_COLUMNS: &str = "master_key_generation, master_kdf_memory_kib, master_kdf_iterations,
+     master_kdf_parallelism, master_kdf_salt";
+
+async fn master_row<'e, E>(executor: E, user_id: i64) -> ApiResult<MasterRow>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    Ok(
+        sqlx::query_as(&format!("SELECT {MASTER_COLUMNS} FROM users WHERE id = ?"))
+            .bind(user_id)
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
+/// `GET /account/master-kdf`：Master Key の世代、今の第 2 段のパラメータ、目標を返す。
+pub async fn get_master_kdf(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<MasterKdfState>> {
+    let row = master_row(&state.pool, user.user_id).await?;
+    Ok(Json(MasterKdfState {
+        master_key_generation: row.master_key_generation,
+        master_kdf: row.dto(),
+        master_kdf_target: state.settings.kdf_target.map(CostDto::from),
+    }))
+}
+
+/// 切り替えで送る、1 つの Vault の新しいラップ。
+#[derive(Debug, Deserialize)]
+pub struct VaultRewrap {
+    pub vault_id: String,
+    /// クライアントが見ている `generation`。
+    pub generation: i64,
+    /// クライアントが見ている `version`。
+    pub version: i64,
+    /// 新しい Master Key でラップし直した Vault Key（AAD は今と同じ）。
+    pub wrapped_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SwitchMasterKdf {
+    /// クライアントが見ている Master Key の世代。
+    pub expected_generation: i64,
+    /// 新しい第 2 段のパラメータ（コストはサーバの目標と同じ、ソルトは 16 バイト）。
+    pub master_kdf: MasterKdfDto,
+    /// そのユーザーの全 Vault の新しいラップ（過不足なく）。
+    pub vaults: Vec<VaultRewrap>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SwitchedMasterKdf {
+    pub master_key_generation: i64,
+    /// ラップを置き換えた Vault（新しい `version` と `sync_cursor`）。`id` の順。
+    pub vaults: Vec<Vault>,
+}
+
+/// `POST /account/master-kdf`：第 2 段を切り替え、全 Vault のラップを 1 つのトランザクションで
+/// 置き換える（ADR 0012 の 5 節）。
+///
+/// - 世代が `expected_generation` と違えば 409 `master_key_changed`
+/// - 目標の設定が無い・コストが目標と違えば 409 `kdf_target_changed`。今の値がもう目標なら
+///   409 `kdf_up_to_date`
+/// - Vault の並びが、そのユーザーの Vault の集合と過不足なく一致し、各 `generation` と `version`
+///   が今の値と一致しなければ 409 `version_conflict`（クライアントは同期し直してやり直す）
+///
+/// Vault ごとに別の変更番号を `version` と `sync_cursor` に入れる（差分同期のページ分けが、
+/// 同じ番号の変更を分けないため）。失敗すれば何も変わらない。
+pub async fn switch_master_kdf(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiJson(req): ApiJson<SwitchMasterKdf>,
+) -> ApiResult<Json<SwitchedMasterKdf>> {
+    let salt = req.master_kdf.salt_bytes()?;
+    let mut seen = HashSet::with_capacity(req.vaults.len());
+    for v in &req.vaults {
+        validate_id(&v.vault_id)?;
+        validate_envelope(&v.wrapped_key)?;
+        if !seen.insert(v.vault_id.as_str()) {
+            return Err(ApiError::BadRequest("duplicate_vault"));
+        }
+    }
+
+    // Vault の作成・ラップの更新と直列にする（ADR 0012 の 5-1。どれも書き込みのロックを最初に取る）。
+    let mut tx = db::begin_write(&state.pool).await?;
+    let current = master_row(&mut *tx, user.user_id).await?;
+    if current.master_key_generation != req.expected_generation {
+        return Err(ApiError::Conflict("master_key_changed"));
+    }
+    req.master_kdf.check_against_target(&state)?;
+    if current.cost() == state.settings.kdf_target {
+        return Err(ApiError::Conflict("kdf_up_to_date"));
+    }
+
+    let existing: Vec<(String, i64, i64, String)> = sqlx::query_as(
+        "SELECT id, generation, version, encrypted_metadata FROM vaults WHERE user_id = ?",
+    )
+    .bind(user.user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let sent: HashMap<&str, &VaultRewrap> = req
+        .vaults
+        .iter()
+        .map(|v| (v.vault_id.as_str(), v))
+        .collect();
+    if existing.len() != sent.len() {
+        return Err(ApiError::Conflict("version_conflict"));
+    }
+    let mut rewraps = Vec::with_capacity(existing.len());
+    for (id, generation, version, metadata) in existing {
+        let v = sent
+            .get(id.as_str())
+            .filter(|v| v.generation == generation && v.version == version)
+            .ok_or(ApiError::Conflict("version_conflict"))?;
+        rewraps.push((id, byte_len(&metadata) + byte_len(&v.wrapped_key), *v));
+    }
+    rewraps.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let now = now_ms();
+    for (id, data_bytes, v) in &rewraps {
+        let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
+        sqlx::query(
+            "UPDATE vaults SET wrapped_key = ?, data_bytes = ?, version = ?, sync_cursor = ?,
+                               updated_at = ?
+             WHERE user_id = ? AND id = ?",
+        )
+        .bind(&v.wrapped_key)
+        .bind(data_bytes)
+        .bind(seq)
+        .bind(seq)
+        .bind(now)
+        .bind(user.user_id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let cost = req.master_kdf.cost();
+    let generation: i64 = sqlx::query_scalar(
+        "UPDATE users
+         SET master_kdf_memory_kib = ?, master_kdf_iterations = ?, master_kdf_parallelism = ?,
+             master_kdf_salt = ?, master_key_generation = master_key_generation + 1
+         WHERE id = ?
+         RETURNING master_key_generation",
+    )
+    .bind(cost.memory_kib)
+    .bind(cost.iterations)
+    .bind(cost.parallelism)
+    .bind(&salt)
+    .bind(user.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let vaults: Vec<Vault> = sqlx::query_as(&format!(
+        "SELECT {VAULT_COLUMNS} FROM vaults WHERE user_id = ? ORDER BY id"
+    ))
+    .bind(user.user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // 旧いラップを WAL のファイルに残さない（ADR 0012 の 8 節）。切り替えはもうコミットしたので、
+    // 失敗しても応答は成功にし、ログに残す。
+    if let Err(err) = db::checkpoint(&state.pool).await {
+        tracing::warn!(error = %err, "切り替えのあとの WAL のチェックポイントに失敗しました");
+    }
+    Ok(Json(SwitchedMasterKdf {
+        master_key_generation: generation,
+        vaults,
+    }))
+}
+
+/// Vault を書き込むトランザクションの中で、Master Key の世代を照らす（ADR 0012 の 5-1・6 節）。
+///
+/// `sent` はクライアントが付けた世代。付けていない要求は、アカウントが v1（世代 0）のときだけ
+/// 受け付ける。違えば 409 `master_key_changed`（旧い Master Key でラップした Vault を混ぜない）。
+pub(crate) async fn check_master_key_generation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: i64,
+    sent: Option<i64>,
+) -> ApiResult<()> {
+    let current: i64 = sqlx::query_scalar("SELECT master_key_generation FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if sent.unwrap_or(0) == current {
+        Ok(())
+    } else {
+        Err(ApiError::Conflict("master_key_changed"))
+    }
+}
