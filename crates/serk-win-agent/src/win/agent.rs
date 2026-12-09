@@ -34,6 +34,9 @@ const SERVICE_USAGE: &str = "使い方:
 const MAX_ACCEPT_FAILURES: u32 = 50;
 
 pub fn main() -> ExitCode {
+    // WinRT のファクトリーのキャッシュが、ほかの部品の MTA の解体で無効にならないように（sys::keep_mta）。
+    // enroll・selftest も Windows Hello の部品を使う
+    super::sys::keep_mta();
     // サービスモード（ADR 0011）：SCM が `serk-win-agent.exe service run` で起動する
     let all: Vec<String> = std::env::args().skip(1).collect();
     match all.first().map(String::as_str) {
