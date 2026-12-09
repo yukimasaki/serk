@@ -129,7 +129,9 @@ where
         pszContent: PCWSTR(body.as_ptr()),
         cButtons: buttons.len() as u32,
         pButtons: buttons.as_ptr(),
-        nDefaultButton: ID_APPROVE,
+        // 既定は［拒否］。ウィンドウがキーボードのフォーカスを取ったときに、ほかのアプリに
+        // 打つつもりの Enter で承認しないように（承認のボタンは利用者が選んで押す）
+        nDefaultButton: ID_DENY,
         pfCallback: Some(callback::<T>),
         lpCallbackData: &state as *const Mutex<State<T>> as isize,
         ..Default::default()

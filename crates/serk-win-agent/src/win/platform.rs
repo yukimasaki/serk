@@ -257,7 +257,7 @@ impl Platform for WinPlatform {
     }
 
     fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
-        // 確認のウィンドウで中身を出して範囲を選ばせ（既定は今回のみ）、承認のボタンが
+        // 確認のウィンドウで中身を出して範囲を選ばせ（既定のボタンは拒否）、承認のボタンが
         // 押されたら、そのウィンドウを親にして本人確認する
         let text = prompt.clone();
         match confirm_then(&prompt.confirm_text(), move |owner, timed| {
