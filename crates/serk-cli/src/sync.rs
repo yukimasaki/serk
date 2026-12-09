@@ -411,7 +411,7 @@ mod tests {
         } else {
             vec![serde_json::json!({
                 "id": "v", "encrypted_metadata": "m", "wrapped_key": "w",
-                "generation": 1, "version": 1, "sync_cursor": 1,
+                "generation": 1, "key_epoch": 1, "version": 1, "sync_cursor": 1,
             })]
         };
         let items: Vec<serde_json::Value> = items
