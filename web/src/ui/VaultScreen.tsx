@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/m3e/button";
 import { clipboardGuard } from "../lib/clipboard";
 import { isEditable } from "../lib/dom";
 import { getSettings } from "../lib/settings";
@@ -15,6 +16,7 @@ import { emptyPayload, type ItemPayload } from "../vault/types";
 import { HistoryPanel } from "./HistoryPanel";
 import { ItemDetail } from "./ItemDetail";
 import { ItemEditor } from "./ItemEditor";
+import { NoticeBar } from "./NoticeBar";
 import { SettingsPanel } from "./SettingsPanel";
 import { AppShell } from "./shell/AppShell";
 import { VaultHeader } from "./VaultHeader";
@@ -197,34 +199,33 @@ export function VaultScreen({
       detailHasBack={
         (panel.kind === "view" && !!current) ||
         ((panel.kind === "history" || panel.kind === "edit") && !!current?.payload) ||
-        panel.kind === "new"
+        panel.kind === "new" ||
+        panel.kind === "settings"
       }
       onBack={closeDetail}
       banner={
         <>
           {snapshot.syncFailed && (
-            <p role="alert" className="notice notice-error banner">
+            <NoticeBar
+              tone="error"
+              action={
+                <Button variant="text" size="sm" className="text-current" onClick={syncNow} disabled={syncing}>
+                  再試行
+                </Button>
+              }
+            >
               同期に失敗しました
-              <button type="button" className="small" onClick={syncNow} disabled={syncing}>
-                再試行
-              </button>
-            </p>
+            </NoticeBar>
           )}
           {snapshot.kdfNotice && (
-            <p role="status" className="notice notice-info banner">
+            <NoticeBar tone="info" onDismiss={() => session.dismissKdfNotice()}>
               {snapshot.kdfNotice}
-              <button type="button" className="small" onClick={() => session.dismissKdfNotice()} aria-label="通知を閉じる">
-                ×
-              </button>
-            </p>
+            </NoticeBar>
           )}
           {notice && (
-            <p role={notice.tone === "error" ? "alert" : "status"} className={`notice notice-${notice.tone} banner`}>
+            <NoticeBar tone={notice.tone} onDismiss={() => setNotice(null)}>
               {notice.text}
-              <button type="button" className="small" onClick={() => setNotice(null)} aria-label="通知を閉じる">
-                ×
-              </button>
-            </p>
+            </NoticeBar>
           )}
         </>
       }
@@ -334,7 +335,7 @@ export function VaultScreen({
         />
       }
       detail={
-        <section className={panel.kind === "settings" ? "detail" : "h-full overflow-y-auto"} aria-label="詳細">
+        <section className="h-full overflow-y-auto" aria-label="詳細">
           {panel.kind === "settings" && <SettingsPanel onClose={closeDetail} />}
           {panel.kind === "new" && (
             <ItemEditor

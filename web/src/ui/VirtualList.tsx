@@ -10,7 +10,7 @@ export function VirtualList<T>({
   renderRow,
   label,
   overscan = 8,
-  className = "item-list",
+  className = "relative h-full min-h-0 overflow-y-auto",
   scrollRequest,
   pinIndex,
 }: {
@@ -86,14 +86,14 @@ export function VirtualList<T>({
       aria-label={label}
       onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
     >
-      <div aria-hidden="true" className="virtual-spacer" style={{ height: total }} />
+      <div aria-hidden="true" className="w-px" style={{ height: total }} />
       {rows.map((index) => {
         const item = items[index]!;
         return (
           <div
             key={getKey(item)}
             role="listitem"
-            className="virtual-row"
+            className="absolute inset-x-0 top-0"
             style={{ transform: `translateY(${index * rowHeight}px)`, height: rowHeight }}
             aria-setsize={items.length}
             aria-posinset={index + 1}

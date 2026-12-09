@@ -116,4 +116,64 @@ describe("ItemEditor の必須と任意（#94）", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await vi.waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ title: "T" }), "v2"));
   });
+
+  it("作成中に、選んでいた Vault が同期で消えたら、別の Vault に黙って替えず、選び直すまで保存しない", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const props = {
+      mode: "create" as const,
+      title: "新規アイテム",
+      initial: emptyPayload(),
+      vaultId: "v1",
+      onSave,
+      onCancel: () => {},
+    };
+    const { rerender } = render(
+      <ItemEditor
+        {...props}
+        vaults={[
+          { id: "v1", name: "個人" },
+          { id: "v2", name: "仕事" },
+        ]}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Vault"), { target: { value: "v2" } });
+    rerender(<ItemEditor {...props} vaults={[{ id: "v1", name: "個人" }]} />);
+    await vi.waitFor(() => expect(screen.getByLabelText("Vault")).toHaveValue(""));
+    expect(await screen.findByText("Vault を選んでください")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("タイトル"), { target: { value: "T" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(screen.getByText(/入力していない必須の欄があります/)).toBeInTheDocument());
+    expect(onSave).not.toHaveBeenCalled();
+    // 選び直すと保存でき、エラーの表示も消える
+    fireEvent.change(screen.getByLabelText("Vault"), { target: { value: "v1" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ title: "T" }), "v1"));
+    expect(screen.queryByText("Vault を選んでください")).toBeNull();
+  });
+});
+
+describe("ItemEditor の削除のあとのフォーカス", () => {
+  it("フィールドを削除すると、隣の行の名前の欄へ、最後の 1 つなら［フィールドを追加］へフォーカスを移す", async () => {
+    renderEditor(vi.fn());
+    fireEvent.click(screen.getByRole("button", { name: "フィールドを追加" }));
+    fireEvent.click(screen.getByRole("button", { name: "フィールドを追加" }));
+    // 真ん中を消すと、後ろの行が詰まって同じ位置に来るので、その行の名前の欄へ
+    fireEvent.click(screen.getByRole("button", { name: "フィールド 2 を削除" }));
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("フィールド 2 の名前")));
+    // 末尾を消すと、1 つ前の行へ
+    fireEvent.click(screen.getByRole("button", { name: "フィールド 2 を削除" }));
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("フィールド 1 の名前")));
+    // 最後の 1 つを消すと、［フィールドを追加］へ
+    fireEvent.click(screen.getByRole("button", { name: "フィールド 1 を削除" }));
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "フィールドを追加" })),
+    );
+  });
+
+  it("セクションを削除すると、隣のセクションの名前の欄へフォーカスを移す", async () => {
+    renderEditor(vi.fn());
+    fireEvent.click(screen.getByRole("button", { name: "セクションを追加" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "セクションを削除" })[1]!);
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("セクション 1 の名前")));
+  });
 });
