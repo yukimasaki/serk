@@ -33,7 +33,7 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | `status` | なし | 出ない |
 | `unlock` | なし | 出る（解錠） |
 | `lock` | なし | 出ない（進行中の解錠も取りやめる） |
-| `approve_policy` | なし | 出る（`policy.json` の要約） |
+| `approve_policy` | `key_id`?、`envelope`?（どちらも付けるか、どちらも付けない。端末鍵で暗号化した Vault の名前の一覧） | 出る（`policy.json` の要約） |
 | `authorize` | `vault_id`、`item_id`?、`operation`（`read`／`write`）、共通の引数 | 高機密 Vault のときだけ出る |
 | `store_key` | `key_id`、`vault_id`、`material`（Vault 鍵、base64 で 32 バイト）、`persist`?、共通の引数 | 高機密 Vault のときだけ出る（書き込みとして） |
 | `decrypt` | `key_id`、`item_id`、`record_kind`?（`item`／`history`）、`revision`（必須。AAD に入る版番号。`item` はサーバのアイテムの `revision`、`history` は履歴の `revision_number`）、`envelope`（`v1:xchacha20poly1305:…`）、共通の引数 | 高機密 Vault のときだけ出る（読み取りとして） |
@@ -47,12 +47,22 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 `code` は `bad_request`・`unsupported_version`・`locked`・`denied`・`not_found`・`crypto_failed`・
 `hello_unavailable`・`unlock_key_unavailable`・`internal`。
 
+`denied` には、承認されなかった理由の `reason` を添える（`message` はその理由を利用者向けに書いた文。エージェントの標準エラーにも 1 行出す）。
+
+| `reason` | 起きたこと |
+|---|---|
+| `rejected` | 確認のウィンドウで［拒否］を押したか、ウィンドウを閉じた |
+| `timeout` | 確認のウィンドウが 120 秒押されずに閉じた |
+| `no_window` | 確認のウィンドウを表示できなかった（時間付き許可を提示する承認では、範囲を選べないので承認しない） |
+| `hello_canceled` | Windows Hello の本人確認をキャンセルした |
+| `hello_failed` | Windows Hello の本人確認に失敗した（試行の回数の上限） |
+
 - **Vault 鍵はエージェントの外に出さない。** `store_key` で預けた鍵は、承認された 1 つのエンベロープの `decrypt`（平文を返す）と `encrypt`（エンベロープを返す）にだけ使う。AAD は `serk-core` と同じ（`vault_id`・`item_id`・`record_kind`、履歴は版番号も。ADR 0008）なので、承認画面に出たアイテム以外の暗号文は復号できない。Vault 鍵のラップ（`vault-key`）は受け付けない
 - 鍵を使う操作は、鍵の所属を確かめた時点の解錠に結び付く。承認のあいだにロック・再解錠されたら `locked` を返し、前の判断で別の解錠の鍵を使わない
 - `declared_caller` と `intent` は WSL 側の**自己申告**で、エージェントは確かめられない。承認ダイアログには「申告・未確認」と書き、無ければ「不明」と出す。改行に当たる文字（U+2028・U+2029 など）と書式文字は空白に置き換えて 1 行に収める
 - エージェントが確かめるのは、パイプの相手（ブリッジ）の PID と、そのトークンのユーザーが自分と同じこと
 - `grant_secs` を付けると、確認のウィンドウのボタンが［今回のみ承認］・［N 分間承認］・［拒否］の 3 つになる（既定のボタンは、どの確認のウィンドウでも［拒否］。フォーカスを取ったときの Enter で承認しないため）。時間付きを選んだときだけ、その Vault・操作に限って、その秒数（`max_grant_secs` で切り詰め、解錠の期限を越えない）ダイアログを省く。時間付きの許可は、ほかの接続からの同じ Vault・操作の要求にも効く（画面にもそう書く）
-- 承認と解錠では、先に確認のウィンドウ（TaskDialog、タイトル「serk の承認」）を最前面に出し、何の承認か・対象・操作・申告・接続元を見せる。前面に出られなかったら、タスクバーのボタンを点滅させる。利用者が承認のボタンを押したら、そのウィンドウを親にして Windows Hello を開く（ボタンを押したことでエージェントが前面のプロセスになり、Windows Hello も前面に出る）。120 秒押されなければ `denied`（`timeout`）
+- 承認と解錠では、先に確認のウィンドウ（TaskDialog、タイトル「serk の承認」）を最前面に出し、何の承認か・対象・操作・申告・接続元を見せる。前面に出られなかったら、タスクバーのボタンを点滅させる。利用者が承認のボタンを押したら、そのウィンドウを親にして Windows Hello を開く（ボタンを押したことでエージェントが前面のプロセスになり、Windows Hello も前面に出る）。120 秒押されなければ `denied`（`reason` は `timeout`）
 - 鍵の作成と署名は、Windows 11 24H2 以降なら親ウィンドウを指定する API（`RequestCreateForWindowAsync`・`RequestSignForWindowAsync`）で開く。それより前の OS では、Windows Hello のダイアログ（ウィンドウクラス `Credential Dialog Xaml Host`）を探して前面に出す
   - 前面に出すのは、呼び出しの前から開いていたダイアログを除いて新しく開いたものが 1 つだけで、見つけた時点で前面のウィンドウが確認のウィンドウかそのダイアログ自身のときだけ
   - 弱点：ウィンドウクラスでしか探せないので、そのダイアログが serk の要求のものかは確かめられない。確認のウィンドウを押した直後に、ほかのアプリがたまたま Windows Hello を開くと、そちらを前面に出しうる。そのとき serk の要求は応答されずに時間切れか取り消しになるだけで、serk の承認が通ることは無い。ウィンドウクラスの名前は公開の仕様ではないので、OS の更新で変わると前面に出さなくなる（その場合はタスクバーから前に出す）
@@ -129,7 +139,9 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - 起動時に 1 回だけ読む。IPC からは変えられない。解釈できなければ起動しない
 - **ポリシーは、アンロック鍵で作った MAC（`policy.mac`）が合うときだけ使う。** MAC が無い・合わない（WSL 側から書き換えた、消した）ときは安全側で動く：全 Vault を都度承認、時間付き許可なし、解錠の有効時間は 15 分まで。`status` と `unlock` の `policy_trusted` で分かる
 - ポリシーを書いたら、エージェントを起動し直し、解錠してから `approve_policy` を送る。承認ダイアログにポリシーの要約が出るので、中身を確かめて承認すると `policy.mac` が書かれる
-- 要約には、解錠中は承認を省く Vault を ID を省略せずに全件並べる。20 件を超えるポリシーは全件を画面で確かめられないので、`approve_policy` は `bad_request` を返して承認させない（都度承認の Vault は 20 件を超えると「ほか N 件」と省略する）
+- 要約の Vault は、ポリシーの一覧にあるものと、一覧に無いがエージェントが鍵を預かっているもの（`default_vault` の扱いになる）を合わせて、解錠中は承認なしと都度承認に分けて件数とともに並べる。端末鍵（`vault_id` が `serk:` で始まる鍵）は Vault に数えず、別の行に扱いを書く
+- 一覧に無い Vault の名前は、CLI が `key_id`（端末鍵）と `envelope` で送った名前の一覧を、エージェントの中で復号して使う。復号した名前は応答に返さないので、端末鍵の復号の承認は求めない。名前は CLI の申告なので、要約には「申告」と書く（ポリシーの一覧にある Vault は、ポリシーの `display_name` を使う）
+- 解錠中は承認を省く Vault は、ID を省略せずに全件並べる。既定で承認なしになるものを含めて 20 件を超えると全件を画面で確かめられないので、`approve_policy` は `bad_request` を返して承認させない（都度承認の Vault は 20 件を超えると「ほか N 件」と省略する）
 - `unlock_method` が `key_credential`（既定）なら、`KeyCredentialManager` の鍵で固定のチャレンジに署名させ、署名から作った値を DPAPI のエントロピーにする。`consent` なら `UserConsentVerifier` で本人確認してから DPAPI だけで取り出す（同じユーザーの別プロセスが DPAPI を呼べると、アンロック鍵とポリシーの MAC を作れてしまうので、既定より弱い）
 
 ## データのフォルダ

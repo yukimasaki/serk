@@ -24,14 +24,15 @@ use serk_core::{Envelope, SymmetricKey};
 use zeroize::Zeroizing;
 
 use crate::engine::{
-    AccessRequest, AgentCore, Allowed, Decision, EngineError, ForgetRequest, Forgotten, PromptText,
-    StoredKey, UnlockMaterial,
+    AccessRequest, Action, AgentCore, Allowed, DEVICE_ITEM_VAULT_NAMES, DEVICE_SEALED_REVISION,
+    Decision, EngineError, ForgetRequest, Forgotten, PromptText, StoredKey, UnlockMaterial,
+    is_device_vault,
 };
 use crate::policy::PolicyConfig;
 use crate::protocol::{
-    CallerContext, Command, DecryptedPayload, ErrorCode, KeySelector, MAX_LINE_BYTES,
-    MAX_PLAINTEXT_LEN, Operation, PROTOCOL_VERSION, RecordKind, Request, Response, SecretString,
-    VAULT_KEY_LEN, base64_len, is_valid_id, parse_request,
+    CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, KeySelector, MAX_LINE_BYTES,
+    MAX_PLAINTEXT_LEN, Operation, PROTOCOL_VERSION, RecordKind, Request, Response, SealedNames,
+    SecretString, VAULT_KEY_LEN, base64_len, is_valid_id, parse_request,
 };
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
@@ -42,6 +43,8 @@ use crate::sealed::{
 pub struct PlatformError {
     pub code: ErrorCode,
     pub message: String,
+    /// `denied` のときの理由。
+    pub reason: Option<DenyReason>,
 }
 
 impl PlatformError {
@@ -49,6 +52,16 @@ impl PlatformError {
         Self {
             code,
             message: message.into(),
+            reason: None,
+        }
+    }
+
+    /// 承認されなかった（理由つき）。文面は理由から作る。
+    pub fn denied(reason: DenyReason) -> Self {
+        Self {
+            code: ErrorCode::Denied,
+            message: reason.message(),
+            reason: Some(reason),
         }
     }
 }
@@ -58,8 +71,8 @@ impl PlatformError {
 pub enum Approval {
     /// 承認された。`timed` は、利用者が時間付き許可を選んだか（提示したときだけ真になり得る）。
     Approved { timed: bool },
-    /// 取り消された・本人確認に失敗した。理由は短い分類（`canceled` など）。
-    Denied(String),
+    /// 拒否・時間切れ・本人確認の失敗など。
+    Denied(DenyReason),
 }
 
 /// OS ごとの処理。
@@ -126,7 +139,24 @@ fn engine_err(id: Option<u64>, e: &EngineError) -> Response {
 }
 
 fn platform_err(id: Option<u64>, e: PlatformError) -> Response {
-    Response::err(id, e.code, e.message)
+    platform_err_as(id, "要求", e)
+}
+
+/// `what` は、承認されなかったときにエージェントの標準エラーに出す、何の承認か。
+fn platform_err_as(id: Option<u64>, what: &str, e: PlatformError) -> Response {
+    match e.reason {
+        Some(reason) if e.code == ErrorCode::Denied => denied(id, what, reason, e.message),
+        _ => Response::err(id, e.code, e.message),
+    }
+}
+
+/// 承認されなかったときの応答。エージェントの標準エラーにも 1 行出す（秘密の値は含めない）。
+fn denied(id: Option<u64>, what: &str, reason: DenyReason, message: String) -> Response {
+    eprintln!(
+        "serk-win-agent: {what}が承認されませんでした（{}）: {message}",
+        reason.as_str()
+    );
+    Response::denied(id, reason, message)
 }
 
 fn bad(id: Option<u64>, m: &str) -> Response {
@@ -222,14 +252,24 @@ impl<P: Platform> Service<P> {
                 let was = self.core().lock();
                 Response::ok(id, json!({"locked": true, "was_unlocked": was}))
             }
-            Command::ApprovePolicy => self.approve_policy(id),
+            Command::ApprovePolicy { names } => self.approve_policy(id, names),
             Command::Authorize {
                 vault_id,
                 item_id,
                 operation,
                 ctx,
             } => {
-                let req = access(vault_id, item_id, None, None, operation, ctx, conn, None);
+                let req = access(
+                    Action::Authorize,
+                    vault_id,
+                    item_id,
+                    None,
+                    None,
+                    operation,
+                    ctx,
+                    conn,
+                    None,
+                );
                 match self.authorize(id, &req) {
                     Ok(a) => {
                         let (via, grant) = allowed_fields(&a);
@@ -366,7 +406,7 @@ impl<P: Platform> Service<P> {
         }
         let unlock_key = match self.platform.obtain_unlock_key() {
             Ok(k) => k,
-            Err(e) => return platform_err(id, e),
+            Err(e) => return platform_err_as(id, "解錠", e),
         };
         // keys.json を読んでからメモリに載せ終えるまで、ロック中の forget_keys を待たせる
         let _sealed = lock_ignoring_poison(&self.sealed_lock);
@@ -426,7 +466,7 @@ impl<P: Platform> Service<P> {
         }
     }
 
-    fn approve_policy(&self, id: Option<u64>) -> Response {
+    fn approve_policy(&self, id: Option<u64>, names: Option<SealedNames>) -> Response {
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
         let (generation, summary) = {
             let now = self.now();
@@ -438,7 +478,10 @@ impl<P: Platform> Service<P> {
             if core.policy_trusted(now) == Some(true) {
                 return Response::ok(id, json!({"policy_trusted": true, "already": true}));
             }
-            match core.policy_summary() {
+            let names = names
+                .map(|n| declared_vault_names(&mut core, now, g, &n))
+                .unwrap_or_default();
+            match core.policy_summary(&names) {
                 Ok(summary) => (g, summary),
                 Err(m) => return Response::err(id, ErrorCode::BadRequest, m),
             }
@@ -446,11 +489,7 @@ impl<P: Platform> Service<P> {
         match self.platform.approve(&PromptText::plain(summary)) {
             Ok(Approval::Approved { .. }) => {}
             Ok(Approval::Denied(reason)) => {
-                return Response::err(
-                    id,
-                    ErrorCode::Denied,
-                    format!("承認されませんでした（{reason}）"),
-                );
+                return denied(id, "ポリシー", reason, reason.message());
             }
             Err(e) => return platform_err(id, e),
         }
@@ -494,11 +533,9 @@ impl<P: Platform> Service<P> {
                 .core()
                 .complete_prompt(self.now(), req, &pending, timed)
                 .map_err(|e| engine_err(id, &e)),
-            Ok(Approval::Denied(reason)) => Err(Response::err(
-                id,
-                ErrorCode::Denied,
-                format!("承認されませんでした（{reason}）"),
-            )),
+            Ok(Approval::Denied(reason)) => {
+                Err(denied(id, req.action.as_str(), reason, reason.message()))
+            }
             Err(e) => Err(platform_err(id, e)),
         }
     }
@@ -593,11 +630,7 @@ impl<P: Platform> Service<P> {
         match self.platform.approve(&prompt.text) {
             Ok(Approval::Approved { .. }) => {}
             Ok(Approval::Denied(reason)) => {
-                return Err(Response::err(
-                    id,
-                    ErrorCode::Denied,
-                    format!("承認されませんでした（{reason}）"),
-                ));
+                return Err(denied(id, "鍵の削除", reason, reason.message()));
             }
             Err(e) => return Err(platform_err(id, e)),
         }
@@ -691,6 +724,7 @@ impl<P: Platform> Service<P> {
             Err(resp) => return resp,
         };
         let req = access(
+            Action::StoreKey,
             vault_id,
             None,
             Some(key_id),
@@ -749,7 +783,12 @@ impl<P: Platform> Service<P> {
             (Some(v), g) => (v, g),
             (None, _) => return Err(engine_err(id, &EngineError::NotFound)),
         };
+        let action = match operation {
+            Operation::Read => Action::Decrypt,
+            Operation::Write => Action::Encrypt,
+        };
         let req = access(
+            action,
             vault_id,
             Some(item_id),
             Some(key_id),
@@ -876,8 +915,47 @@ impl<P: Platform> Service<P> {
     }
 }
 
+/// CLI が端末鍵で暗号化した Vault の名前の一覧を、エージェントの中で復号する。
+///
+/// 復号した名前はポリシーの承認画面の文面にだけ使い、応答には返さない（呼び出し元に平文を
+/// 渡さないので、端末鍵の復号の承認は求めない）。端末鍵（`serk:` の Vault に結び付けた鍵）でない
+/// 鍵では復号しない。読めなければ空にして、Vault の ID だけを出す（理由は標準エラーに出す）。
+fn declared_vault_names(
+    core: &mut AgentCore,
+    now: Instant,
+    generation: u64,
+    names: &SealedNames,
+) -> BTreeMap<String, String> {
+    let read = |core: &mut AgentCore| -> Result<BTreeMap<String, String>, &'static str> {
+        let vault_id = match core.key_lookup(now, &names.key_id) {
+            Ok((Some(v), _)) if is_device_vault(&v) => v,
+            Ok(_) => return Err("端末鍵ではない鍵か、預かっていない鍵が指定されました"),
+            Err(_) => return Err("鍵を確かめられません"),
+        };
+        let env = Envelope::from_str(&names.envelope).map_err(|_| "暗号文の形式が不正です")?;
+        let pt = core
+            .decrypt(
+                now,
+                generation,
+                &names.key_id,
+                &vault_id,
+                DEVICE_ITEM_VAULT_NAMES,
+                RecordKind::Item,
+                DEVICE_SEALED_REVISION,
+                &env,
+            )
+            .map_err(|_| "復号できません")?;
+        serde_json::from_slice(pt.as_bytes()).map_err(|_| "形式が不正です")
+    };
+    read(core).unwrap_or_else(|e| {
+        eprintln!("serk-win-agent: Vault の名前の一覧を読めないので、ID だけを出します（{e}）");
+        BTreeMap::new()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn access(
+    action: Action,
     vault_id: String,
     item_id: Option<String>,
     key_id: Option<String>,
@@ -888,6 +966,7 @@ fn access(
     generation: Option<u64>,
 ) -> AccessRequest {
     AccessRequest {
+        action,
         vault_id,
         item_id,
         key_id,
@@ -970,7 +1049,7 @@ mod tests {
             let mut st = self.st();
             st.prompts.push(prompt.clone());
             if st.approvals.is_empty() {
-                Ok(Approval::Denied("canceled".into()))
+                Ok(Approval::Denied(DenyReason::Rejected))
             } else {
                 Ok(st.approvals.remove(0))
             }
@@ -1172,7 +1251,7 @@ mod tests {
             assert!(
                 f.prompts()[1]
                     .base
-                    .contains("都度承認の Vault: prod（本番）")
+                    .contains("都度承認の Vault（全 1 件）: prod（本番）")
             );
             let v = f.call(r#"{"v":1,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
             assert_eq!(v["result"]["via"], "session");
@@ -1325,9 +1404,17 @@ mod tests {
         // 取り消されたら denied
         assert_eq!(code(&f.call(&line)), "denied");
         let p = f.prompts();
-        assert!(p[0].message(false).contains("操作: 書き込み"));
+        assert!(
+            p[0].message(false)
+                .starts_with("serk: 高機密 Vault の鍵の保存を承認しますか")
+        );
+        assert!(
+            p[0].message(false)
+                .contains("操作: エージェントに Vault の鍵を保存")
+        );
         assert!(p[0].message(false).contains("不明（申告なし）"));
         let m = p[1].message(false);
+        assert!(m.starts_with("serk: 高機密 Vault のアイテムの読み取りを承認しますか"));
         assert!(m.contains("Vault: 本番（prod）"));
         assert!(m.contains("アイテム: db"));
         assert!(m.contains("鍵: prod-key"));
@@ -1561,7 +1648,7 @@ mod tests {
         let p = f.prompts().last().unwrap().clone();
         let m = p.message(false);
         assert!(m.contains("預けた鍵の削除"), "{m}");
-        assert!(m.contains("高機密 Vault: 本番（prod）"), "{m}");
+        assert!(m.contains("承認が要る Vault: 本番（prod）"), "{m}");
         assert!(m.contains("消す鍵の数: 2"), "{m}");
         assert!(m.contains("pid 9 / serk logout"), "{m}");
         assert!(m.contains("接続元（Windows 側で確認）: pid 555"), "{m}");
@@ -1802,5 +1889,137 @@ mod tests {
         // 承認ダイアログは出していない
         assert!(mock.st().prompts.is_empty());
         assert!(mock.st().policy_mac.is_none());
+    }
+
+    #[test]
+    fn denied_responses_carry_the_reason() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        f.store("prod-key", "prod", false);
+        let line = r#"{"v":1,"cmd":"authorize","vault_id":"prod","operation":"read"}"#;
+        for (reason, wire, text) in [
+            (
+                DenyReason::Rejected,
+                "rejected",
+                "承認の画面で［拒否］が選ばれたか、画面が閉じられました",
+            ),
+            (
+                DenyReason::Timeout,
+                "timeout",
+                "承認の画面が 2 分で時間切れになりました",
+            ),
+            (
+                DenyReason::NoWindow,
+                "no_window",
+                "承認の画面を表示できませんでした",
+            ),
+            (
+                DenyReason::HelloCanceled,
+                "hello_canceled",
+                "Windows Hello の本人確認がキャンセルされました",
+            ),
+        ] {
+            f.approve(Approval::Denied(reason));
+            let v = f.call(line);
+            assert_eq!(code(&v), "denied");
+            assert_eq!(v["error"]["reason"], wire);
+            assert_eq!(v["error"]["message"], text);
+        }
+        // ポリシーの承認と鍵の削除でも、理由を返す
+        let f = Fixture::with_policy_mac(false);
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(Approval::Denied(DenyReason::Timeout));
+        let v = f.call(r#"{"v":1,"cmd":"approve_policy"}"#);
+        assert_eq!(v["error"]["reason"], "timeout");
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:1", "dev", true);
+        f.approve(Approval::Denied(DenyReason::Rejected));
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["error"]["reason"], "rejected");
+    }
+
+    /// 端末鍵（`serk:` の Vault）で Vault の名前の一覧を暗号化した envelope。
+    fn sealed_names(f: &Fixture, json: &str) -> String {
+        f.approve(APPROVE_ONCE);
+        let pt = B64.encode(json.as_bytes());
+        let v = f.call(&format!(
+            r#"{{"v":1,"cmd":"encrypt","key_id":"acc:local","item_id":"vault-names","revision":0,"plaintext":"{pt}"}}"#
+        ));
+        v["result"]["envelope"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn approve_policy_lists_vaults_outside_the_policy_with_declared_names() {
+        let f = Fixture::with_policy_mac(false);
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        for (key, vault) in [
+            ("acc:local", "serk:acc"),
+            ("acc:v:1", "dev"),
+            ("acc:v:2", "prod"),
+        ] {
+            f.approve(APPROVE_ONCE);
+            assert_eq!(f.store(key, vault, true)["result"]["stored"], true);
+        }
+        // 端末鍵の操作は、Vault の操作として出さない
+        let p = f.prompts();
+        let m = p[0].message(false);
+        assert!(m.starts_with("serk: 端末鍵の保存を承認しますか"), "{m}");
+        assert!(!m.contains("Vault: serk:"), "{m}");
+        assert!(!m.contains("高機密"), "{m}");
+        let env = sealed_names(&f, r#"{"dev":"開発","prod":"偽の名前"}"#);
+        let m = f.prompts().last().unwrap().message(false);
+        assert!(m.starts_with("serk: 端末鍵での暗号化を承認しますか"), "{m}");
+        assert!(m.contains("対象: Vault の名前の一覧（vault-names）"), "{m}");
+
+        f.approve(APPROVE_ONCE);
+        let v = f.call(&format!(
+            r#"{{"v":1,"cmd":"approve_policy","key_id":"acc:local","envelope":"{env}"}}"#
+        ));
+        assert_eq!(v["result"]["policy_trusted"], true, "{v}");
+        // 復号した名前は応答に出さない
+        assert!(!v.to_string().contains("開発"));
+        let m = f.prompts().last().unwrap().base.clone();
+        assert!(
+            m.contains("解錠中は承認なしの Vault（全 1 件）: dev（申告: 開発）"),
+            "{m}"
+        );
+        // ポリシーの一覧にある Vault は、ポリシーの名前を使う（申告で上書きしない）
+        assert!(
+            m.contains("都度承認の Vault（全 1 件）: prod（本番）"),
+            "{m}"
+        );
+        assert!(m.contains("うち一覧に無い Vault: 1 件"), "{m}");
+        assert!(m.contains("端末鍵（Secret Key と Vault の名前の一覧の暗号化）: 解錠中は承認なし"));
+        assert!(m.contains("「申告」の名前は CLI が送った値で"), "{m}");
+    }
+
+    #[test]
+    fn approve_policy_ignores_names_sealed_with_a_vault_key() {
+        let f = Fixture::with_policy_mac(false);
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        f.store("acc:v:1", "dev", true);
+        // Vault の鍵で暗号化したものは、名前の一覧として復号しない
+        let k = SymmetricKey::from_bytes([1u8; 32]);
+        let env = serk_core::encrypt(&k, br#"{"dev":"x"}"#, &Aad::item("dev", "vault-names", 0))
+            .unwrap()
+            .to_string();
+        f.approve(APPROVE_ONCE);
+        let v = f.call(&format!(
+            r#"{{"v":1,"cmd":"approve_policy","key_id":"acc:v:1","envelope":"{env}"}}"#
+        ));
+        assert_eq!(v["result"]["policy_trusted"], true, "{v}");
+        let m = f.prompts().last().unwrap().base.clone();
+        assert!(
+            m.contains("解錠中は承認なしの Vault（全 1 件）: dev\n"),
+            "{m}"
+        );
+        assert!(!m.contains("申告"), "{m}");
+        // key_id と envelope は揃えて渡す
+        assert_eq!(
+            code(&f.call(r#"{"v":1,"cmd":"approve_policy","key_id":"acc:v:1"}"#)),
+            "bad_request"
+        );
     }
 }

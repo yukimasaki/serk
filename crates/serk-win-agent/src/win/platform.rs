@@ -24,7 +24,7 @@ use super::confirm::{self, Outcome};
 use super::{dpapi, hello};
 use crate::engine::{ConfirmText, PromptText};
 use crate::policy::UnlockMethod;
-use crate::protocol::ErrorCode;
+use crate::protocol::{DenyReason, ErrorCode};
 use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_slice};
 use crate::service::{Approval, Platform, PlatformError};
 
@@ -102,23 +102,21 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
 /// 解錠の本人確認（`consent` 方式）のダイアログに出す文面。
 const UNLOCK_MESSAGE: &str = "serk: エージェントを解錠します";
 
-fn unlock_denied(reason: impl std::fmt::Display) -> PlatformError {
-    PlatformError::new(
-        ErrorCode::Denied,
-        format!("解錠が承認されませんでした（{reason}）"),
-    )
+/// 確認のウィンドウが閉じた理由を、応答の理由にする。
+fn deny_reason(closed: &str) -> DenyReason {
+    match closed {
+        "timeout" => DenyReason::Timeout,
+        _ => DenyReason::Rejected,
+    }
 }
 
 /// 確認のウィンドウを出し、承認のボタンが押されたら `verify`（本人確認）を呼ぶ。
 ///
-/// 戻り値の外側の `Err` は本人確認の失敗、内側の `Err` は確認のウィンドウで拒否された・時間切れ
-/// （理由）。確認のウィンドウを出せなかったときは、範囲を選ぶ必要が無い（`text.timed_label` が無い）
-/// ときだけ親なしで本人確認する（今回のみの許可として）。時間付きを提示するときは、利用者が範囲を
+/// 戻り値の外側の `Err` は本人確認の失敗、内側の `Err` は確認のウィンドウで拒否された・時間切れ・
+/// ウィンドウを出せなかった（理由）。確認のウィンドウを出せなかったときは、範囲を選ぶ必要が無い
+/// （`text.timed_label` が無い）ときだけ親なしで本人確認する（今回のみの許可として）。時間付きを提示するときは、利用者が範囲を
 /// 選べないので拒否する（前のメッセージボックスの選択画面を出せなかったときと同じ）。
-fn confirm_then<T, F>(
-    text: &ConfirmText,
-    verify: F,
-) -> Result<Result<T, &'static str>, PlatformError>
+fn confirm_then<T, F>(text: &ConfirmText, verify: F) -> Result<Result<T, DenyReason>, PlatformError>
 where
     T: Send + 'static,
     F: FnOnce(Option<HWND>, bool) -> Result<T, PlatformError> + Send + 'static,
@@ -135,10 +133,10 @@ where
     });
     match shown {
         Ok(Outcome::Approved { result, .. }) => result.map(Ok),
-        Ok(Outcome::Denied(reason)) => Ok(Err(reason)),
+        Ok(Outcome::Denied(closed)) => Ok(Err(deny_reason(closed))),
         Err(e) if text.timed_label.is_some() => {
             eprintln!("serk-win-agent: 確認のウィンドウを出せないので、承認しません: {e}");
-            Ok(Err("canceled"))
+            Ok(Err(DenyReason::NoWindow))
         }
         Err(e) => {
             eprintln!(
@@ -190,13 +188,13 @@ impl Platform for WinPlatform {
                     )),
                     UnlockMethod::Consent => match hello::consent(owner, UNLOCK_MESSAGE)? {
                         Approval::Approved { .. } => Ok(None),
-                        Approval::Denied(r) => Err(unlock_denied(r)),
+                        Approval::Denied(r) => Err(PlatformError::denied(r)),
                     },
                 }
             };
         let entropy = match confirm_then(&ConfirmText::unlock(), move |hwnd, _| verify(hwnd))? {
             Ok(entropy) => entropy,
-            Err(reason) => return Err(unlock_denied(reason)),
+            Err(reason) => return Err(PlatformError::denied(reason)),
         };
         let entropy = entropy.as_ref().map(|e| e.as_slice());
 
@@ -265,7 +263,7 @@ impl Platform for WinPlatform {
         })? {
             Ok((Approval::Approved { .. }, timed)) => Ok(Approval::Approved { timed }),
             Ok((denied, _)) => Ok(denied),
-            Err(reason) => Ok(Approval::Denied(reason.into())),
+            Err(reason) => Ok(Approval::Denied(reason)),
         }
     }
 

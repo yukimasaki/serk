@@ -37,7 +37,7 @@ use windows::core::{HRESULT, HSTRING, PCWSTR};
 use crate::engine::ConfirmText;
 
 /// ボタンが押されないまま、拒否として閉じるまでの時間。承認の要求が溜まらないようにする。
-pub const TIMEOUT: Duration = Duration::from_secs(120);
+pub const TIMEOUT: Duration = Duration::from_secs(crate::protocol::CONFIRM_TIMEOUT_SECS);
 
 const ID_APPROVE: i32 = 100;
 const ID_TIMED: i32 = 101;
