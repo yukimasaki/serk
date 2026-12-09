@@ -48,7 +48,7 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
           <NativeSelect
             id={lockId}
             size="sm"
-            className="max-w-full"
+            className="w-32 max-w-full"
             value={settings.autoLockMinutes}
             onChange={(e) => updateSettings({ autoLockMinutes: Number(e.target.value) })}
           >
@@ -66,7 +66,7 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
           <NativeSelect
             id={clipId}
             size="sm"
-            className="max-w-full"
+            className="w-32 max-w-full"
             aria-describedby={autoClearBlocked ? clipNoteId : undefined}
             value={settings.clipboardClearSeconds}
             onChange={(e) => updateSettings({ clipboardClearSeconds: Number(e.target.value) })}

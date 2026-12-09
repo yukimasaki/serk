@@ -21,7 +21,7 @@ describe("レイアウト", () => {
     expect(settings).toMatch(/className="basis-full /);
     expect(settings).toMatch(/<span className="max-w-full">/);
     // 選択欄の外枠も行の幅を超えない（固定の最小幅を付けない）
-    expect(settings.match(/size="sm"\s+className="max-w-full"/g)?.length).toBe(2);
+    expect(settings.match(/size="sm"\s+className="w-32 max-w-full"/g)?.length).toBe(2);
     expect(settings).not.toMatch(/min-w-[1-9]/);
   });
 

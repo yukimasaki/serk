@@ -199,7 +199,8 @@ export function VaultScreen({
       detailHasBack={
         (panel.kind === "view" && !!current) ||
         ((panel.kind === "history" || panel.kind === "edit") && !!current?.payload) ||
-        panel.kind === "new"
+        panel.kind === "new" ||
+        panel.kind === "settings"
       }
       onBack={closeDetail}
       banner={
