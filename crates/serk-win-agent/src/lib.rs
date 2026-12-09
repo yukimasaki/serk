@@ -11,12 +11,15 @@
 //! - [`pipe`]：Named Pipe の名前と DACL（SDDL）
 //! - [`approval`]：サービスモードの承認の要求・保留・署名の検証（ADR 0011）
 //! - [`users`]：サービスモードで、Windows の利用者（SID）ごとに状態を分ける表
+//! - [`approver`]：承認ヘルパー（`serk-approver.exe`）とブリッジのあいだの受け渡し（ADR 0011）
 //!
 //! Windows だけの層は `win`（Named Pipe・Windows Hello・DPAPI）。
-//! 実行ファイルは `serk-win-agent.exe`（常駐エージェント）と `serk-wsl-bridge.exe`
-//! （WSL2 interop から起動し、stdin / stdout を Named Pipe に中継する）。
+//! 実行ファイルは `serk-win-agent.exe`（常駐エージェント）、`serk-wsl-bridge.exe`
+//! （WSL2 interop から起動し、stdin / stdout を Named Pipe に中継する）、`serk-approver.exe`
+//! （サービスモードの承認ヘルパー。確認のウィンドウを出し、Windows Hello で承認の要求に署名する）。
 
 pub mod approval;
+pub mod approver;
 pub mod engine;
 pub mod framing;
 pub mod pipe;

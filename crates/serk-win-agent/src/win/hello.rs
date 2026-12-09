@@ -3,6 +3,8 @@
 //! - [`consent`]：`UserConsentVerifier` で本人確認する（承認ダイアログに文面を出す）
 //! - [`key_credential_secret`]：`KeyCredentialManager` の鍵で固定のチャレンジに署名させ、
 //!   署名から 32 バイトの値を作る（解錠に使う）。署名のたびに Windows Hello が出る
+//! - [`open_existing`]・[`sign`]・[`public_key_spki`]：承認ヘルパーが、登録済みの承認の鍵で
+//!   承認の要求に署名させる（サービスモード、ADR 0011）
 //!
 //! どちらも、確認のウィンドウ（[`super::confirm`]）を Windows Hello のダイアログの親にする。
 //! 鍵の作成と署名で親を指定できない OS（Windows 11 24H2 より前）では、[`HelloForegrounder`] が
@@ -16,7 +18,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
 use windows::Security::Credentials::{
-    KeyCredentialCreationOption, KeyCredentialManager, KeyCredentialStatus,
+    KeyCredential, KeyCredentialCreationOption, KeyCredentialManager, KeyCredentialStatus,
 };
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -169,7 +171,7 @@ fn key_status_error(api: &str, s: KeyCredentialStatus) -> PlatformError {
     }
 }
 
-/// 解錠用の鍵で固定のチャレンジに署名させ、署名から 32 バイトの値を作る。
+/// 鍵を開く。無ければ作る（名前付き mutex で直列化する）。戻り値は `(鍵, 新しく作ったか)`。
 ///
 /// Windows 11 24H2 / 25H2 の `0x80098044` を避けるため、鍵は次の順で用意する。
 ///
@@ -177,32 +179,27 @@ fn key_status_error(api: &str, s: KeyCredentialStatus) -> PlatformError {
 /// 2. `NotFound` のときだけ `RequestCreateAsync(ReplaceExisting)` で作る。`FailIfExists` は渡さない
 ///    （24H2 / 25H2 で `0x80098044` になる）。直前に無いことを確かめているので既存の鍵を消さない
 /// 3. 1〜2 は名前付き mutex で直列化する
-///
-/// `key_name` は鍵の名前（既定は [`KEY_NAME`]。`--hello-key-name` で変えられる）。
-/// `owner` は Windows Hello のダイアログの親にする確認のウィンドウ。
-///
-/// 戻り値は `(署名から作った値, 鍵を新しく作ったか)`。
-pub fn key_credential_secret(
+pub fn open_or_create(
     sid: &str,
     key_name: &str,
     owner: Option<HWND>,
-) -> Result<(Zeroizing<[u8; 32]>, bool), PlatformError> {
+) -> Result<(KeyCredential, bool), PlatformError> {
     let name = HSTRING::from(key_name);
     let window = owner.and_then(window_api::window_id);
-    let provision = KeyProvisionGuard::acquire(sid)?;
+    let _provision = KeyProvisionGuard::acquire(sid)?;
     let opened = KeyCredentialManager::OpenAsync(&name)
         .and_then(|op| op.join())
         .map_err(|e| unavailable("KeyCredentialManager::OpenAsync", &e))?;
     let open_status = opened
         .Status()
         .map_err(|e| unavailable("KeyCredentialRetrievalResult::Status", &e))?;
-    let (credential, created) = match open_status {
-        KeyCredentialStatus::Success => (
+    match open_status {
+        KeyCredentialStatus::Success => Ok((
             opened
                 .Credential()
                 .map_err(|e| unavailable("Credential", &e))?,
             false,
-        ),
+        )),
         KeyCredentialStatus::NotFound => {
             let option = KeyCredentialCreationOption::ReplaceExisting;
             let for_window =
@@ -224,20 +221,53 @@ pub fn key_credential_secret(
             if st != KeyCredentialStatus::Success {
                 return Err(key_status_error("RequestCreateAsync", st));
             }
-            (
+            Ok((
                 made.Credential()
                     .map_err(|e| unavailable("Credential", &e))?,
                 true,
-            )
+            ))
         }
-        other => return Err(key_status_error("OpenAsync", other)),
-    };
-    drop(provision);
+        other => Err(key_status_error("OpenAsync", other)),
+    }
+}
 
-    let challenge = CryptographicBuffer::CreateFromByteArray(UNLOCK_CHALLENGE)
+/// 既存の鍵を `OpenAsync` で開く。無ければ作らずに `hello_unavailable` を返す
+/// （承認ヘルパーの鍵は `enroll` が作り、サービスに公開鍵を登録する。ヘルパーが作り直すと、
+/// 登録した公開鍵と合わなくなる）。
+pub fn open_existing(key_name: &str) -> Result<KeyCredential, PlatformError> {
+    let name = HSTRING::from(key_name);
+    let opened = KeyCredentialManager::OpenAsync(&name)
+        .and_then(|op| op.join())
+        .map_err(|e| unavailable("KeyCredentialManager::OpenAsync", &e))?;
+    match opened
+        .Status()
+        .map_err(|e| unavailable("KeyCredentialRetrievalResult::Status", &e))?
+    {
+        KeyCredentialStatus::Success => opened
+            .Credential()
+            .map_err(|e| unavailable("Credential", &e)),
+        KeyCredentialStatus::NotFound => Err(PlatformError::new(
+            ErrorCode::HelloUnavailable,
+            format!(
+                "Windows Hello の鍵 {key_name} がありません。承認の鍵を登録（enroll）してください"
+            ),
+        )),
+        other => Err(key_status_error("OpenAsync", other)),
+    }
+}
+
+/// 鍵で `data` に署名させる（Windows Hello が出る）。`owner` は Windows Hello のダイアログの親にする
+/// 確認のウィンドウ。署名は RSASSA-PKCS1-v1_5・SHA-256（`data` を SHA-256 で要約したもの）。
+pub fn sign(
+    credential: &KeyCredential,
+    owner: Option<HWND>,
+    data: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
+    let window = owner.and_then(window_api::window_id);
+    let buffer = CryptographicBuffer::CreateFromByteArray(data)
         .map_err(|e| unavailable("CryptographicBuffer::CreateFromByteArray", &e))?;
     let for_window =
-        window.and_then(|w| window_api::request_sign_for_window(&credential, w, &challenge));
+        window.and_then(|w| window_api::request_sign_for_window(credential, w, &buffer));
     let signed = match for_window {
         Some(op) => op
             .and_then(|op| op.join())
@@ -245,7 +275,7 @@ pub fn key_credential_secret(
         None => {
             let _front = HelloForegrounder::start(owner);
             credential
-                .RequestSignAsync(&challenge)
+                .RequestSignAsync(&buffer)
                 .and_then(|op| op.join())
                 .map_err(|e| unavailable("KeyCredential::RequestSignAsync", &e))?
         }
@@ -256,11 +286,11 @@ pub fn key_credential_secret(
     if st != KeyCredentialStatus::Success {
         return Err(key_status_error("RequestSignAsync", st));
     }
-    let buffer = signed
+    let result = signed
         .Result()
         .map_err(|e| unavailable("KeyCredentialOperationResult::Result", &e))?;
     let mut sig = Array::<u8>::new();
-    CryptographicBuffer::CopyToByteArray(&buffer, &mut sig)
+    CryptographicBuffer::CopyToByteArray(&result, &mut sig)
         .map_err(|e| unavailable("CryptographicBuffer::CopyToByteArray", &e))?;
     if sig.is_empty() {
         return Err(PlatformError::new(
@@ -268,10 +298,39 @@ pub fn key_credential_secret(
             "RequestSignAsync: 署名が空です",
         ));
     }
+    let out = Zeroizing::new(sig[..].to_vec());
+    sig[..].zeroize();
+    Ok(out)
+}
+
+/// 鍵の公開鍵（SubjectPublicKeyInfo の DER。`RetrievePublicKeyWithDefaultBlobType` の既定の形）。
+pub fn public_key_spki(credential: &KeyCredential) -> Result<Vec<u8>, PlatformError> {
+    let buffer = credential
+        .RetrievePublicKeyWithDefaultBlobType()
+        .map_err(|e| unavailable("KeyCredential::RetrievePublicKeyWithDefaultBlobType", &e))?;
+    let mut der = Array::<u8>::new();
+    CryptographicBuffer::CopyToByteArray(&buffer, &mut der)
+        .map_err(|e| unavailable("CryptographicBuffer::CopyToByteArray", &e))?;
+    Ok(der[..].to_vec())
+}
+
+/// 解錠用の鍵で固定のチャレンジに署名させ、署名から 32 バイトの値を作る。
+///
+/// 鍵は [`open_or_create`] で用意する。`key_name` は鍵の名前（既定は [`KEY_NAME`]。
+/// `--hello-key-name` で変えられる）。`owner` は Windows Hello のダイアログの親にする確認のウィンドウ。
+///
+/// 戻り値は `(署名から作った値, 鍵を新しく作ったか)`。
+pub fn key_credential_secret(
+    sid: &str,
+    key_name: &str,
+    owner: Option<HWND>,
+) -> Result<(Zeroizing<[u8; 32]>, bool), PlatformError> {
+    let (credential, created) = open_or_create(sid, key_name, owner)?;
+    let sig = sign(&credential, owner, UNLOCK_CHALLENGE)?;
     let mut hasher = Sha256::new();
     hasher.update(ENTROPY_LABEL);
     hasher.update(&sig[..]);
-    sig[..].zeroize();
+    drop(sig);
     let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&hasher.finalize());
     Ok((out, created))

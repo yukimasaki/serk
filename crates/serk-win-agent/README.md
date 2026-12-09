@@ -1,6 +1,7 @@
 # serk-win-agent
 
-Windows の常駐エージェント（`serk-win-agent.exe`）と、WSL2 から使うブリッジ（`serk-wsl-bridge.exe`）。
+Windows の常駐エージェント（`serk-win-agent.exe`）と、WSL2 から使うブリッジ（`serk-wsl-bridge.exe`）、
+サービスモードの承認ヘルパー（`serk-approver.exe`）。
 設計は [ADR 0004](../../docs/adr/0004-windows-hello-wsl-ipc-and-approval.md)、PoC の検証は
 [win-hello-wsl-poc.md](../../docs/research/win-hello-wsl-poc.md) にある。
 
@@ -20,8 +21,9 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | `service` | 1 行のリクエストの処理。Windows Hello・DPAPI・ファイルは `Platform` トレイトの向こう | 共通 |
 | `approval` | サービスモードの承認の要求・保留・署名の検証 | 共通 |
 | `users` | サービスモードで、Windows の利用者（SID）ごとに状態を分ける表 | 共通 |
+| `approver` | 承認ヘルパーとブリッジのあいだの受け渡し（承認の要求の確かめ、応答の差し替え） | 共通 |
 | `pipe` | パイプ名と DACL（SDDL） | 共通 |
-| `win` | Named Pipe、Windows Hello、DPAPI、確認のウィンドウ、2 つの実行ファイルの本体（unsafe はここだけ） | Windows |
+| `win` | Named Pipe、Windows Hello、DPAPI、確認のウィンドウ、3 つの実行ファイルの本体（unsafe はここだけ） | Windows |
 
 ## プロトコル（v1）
 
@@ -111,8 +113,8 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 
 [ADR 0011](../../docs/adr/0011-isolate-win-agent-from-same-user-code.md) のサービスモードでは、エージェントを仮想アカウント
 `NT SERVICE\serk-agent` の Windows サービスとして動かす。OS に依存しない層（`approval`・`users`・`service` の
-`Service::into_signed`）はできている。サービスの入口・パイプ・データのフォルダ（#40 の続き）、承認ヘルパー（#41）、
-ブリッジと CLI（#42）はまだ無い。
+`Service::into_signed`）はできている。承認ヘルパー（`serk-approver.exe`）と、ブリッジ・CLI での承認の受け渡し（#41）もできている。
+サービスの入口・パイプ・データのフォルダ（#40 の続き）と、ブリッジと CLI のモードの判定（#42）はまだ無い。
 
 - パイプは `\\.\pipe\serk-agent` の 1 つ。SDDL は `D:P(A;;GA;;;<サービスの SID>)(A;;GA;;;SY)(A;;0x12019b;;;AU)`
   （`pipe::service_pipe_sddl`）。接続ごとに相手のトークンから SID を取り、`UserTable` でその利用者の状態にだけ渡す
@@ -153,6 +155,45 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - ノンスは 1 回だけ使える（確かめに失敗しても消す）。期限は 120 秒。保留は利用者ごとに 16 件まで
 - 高機密の Vault には、`grant_secs` を付けても `once` だけを提示する（Vault ごとに時間付きの許可を許す
   `allow_timed_grant` は #43）
+
+### 承認ヘルパー（`serk-approver.exe`）
+
+サービスは利用者の画面にダイアログを出せないので、承認ヘルパーが利用者のセッションで確認のウィンドウを出し、
+Windows Hello で署名させる。CLI・ブリッジ・ヘルパーのあいだの受け渡しは次のとおり（OS に依存しない部分は `approver`）。
+
+```text
+CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":1,"cmd":"unlock"}
+CLI    ブリッジ ◀─ サービス   approval_required（error.approval に承認の要求）
+       ブリッジ ─▶ serk-approver.exe（stdin）   {"v":1,"request":"…","nonce":"…","choices":["once"],"expires_in_secs":120}
+       ブリッジ ◀─ serk-approver.exe（stdout）  {"v":1,"result":"approved","choice":"once","signature":"<base64>"}
+CLI ◀─ ブリッジ              approval_required に error.approval.proof（nonce・choice・signature）を添えたもの
+CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","approval":{"nonce":"…","choice":"once","signature":"…"}}
+```
+
+- ブリッジは、v2 の `approval_required` の応答を受けたときだけ、自分と同じフォルダの `serk-approver.exe` を起動する。
+  ヘルパーに前面に出る権利を分ける（`AllowSetForegroundWindow`）。要求の期限に 30 秒を足しても終わらなければ止める
+- ヘルパーは、画面に出す文面も、署名する範囲も、正規化した要求（`request`）からだけ取る。`request` の外の `nonce`・
+  `choices` が `request` の中の値と違う、`request` の利用者の SID が自分と違う、期限が過ぎている、形の名前が
+  `serk-approval-request/v1` でない、同じキーが 2 回ある、のどれかなら署名せずに断る。確認のウィンドウを出しているあいだに
+  期限が過ぎたら、署名させずに `denied`（`timeout`）
+- 時間付きのボタン（［N 分間承認］）は、選択肢に `grant:<秒>` があり、文面に時間付きのボタンの文があるときだけ出す。
+  高機密の Vault（`once` だけ）では［今回のみ承認］と［拒否］だけになる
+- ヘルパーは承認の鍵（`serk-approval-v1`）を `OpenAsync` で開くだけで、作らない（作り直すと、サービスに登録した公開鍵と
+  合わなくなる）。鍵が無ければ、確認のウィンドウを出さずに `hello_unavailable` を返す
+- ヘルパーの結果は `approved`（`choice`・`signature`）、`denied`（`reason` は `canceled`・`timeout`）、`failed`
+  （`code`・`message`）。ブリッジは、拒否を `denied`、`hello_unavailable` の失敗を `hello_unavailable`、それ以外の失敗と
+  起動できないときを `internal`・`hello_unavailable` にして CLI に返す。`not_enrolled` はヘルパーの結果からは作らない
+  （CLI が user モードへ切り替える合図なので、照合の通ったサービスからの応答だけに使う）。提示していない `choice` や形の
+  違う署名は、CLI に送り直させない
+- CLI（`serk-cli` の `Link`）は、`proof` が付いた `approval_required` を受けたら、`proof` を `approval` に入れて同じ要求を
+  1 回だけ送り直す。`proof` が無いとき（ブリッジが古い・ヘルパーが無い）と、送り直しにも承認を求められたときは送り直さない
+
+実機での確かめ（管理者権限は要らない）：
+
+| コマンド | 中身 |
+|---|---|
+| `serk-approver.exe --self-check` | 自分あての承認の要求を作り、確認のウィンドウと Windows Hello で署名させ、サービスと同じ検証（`rsa` crate）で確かめる。承認の鍵には触れず、確かめ専用の鍵 `serk-approval-selfcheck-v1`（無ければ作る）を使う |
+| `serk-approver.exe --public-key` | 承認の鍵（`serk-approval-v1`）の公開鍵（SubjectPublicKeyInfo の DER を base64）を出す |
 
 ## 古い CLI・ブリッジとの組み合わせ
 

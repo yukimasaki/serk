@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "serk-wsl-bridge"
 path = "src/bin/serk-wsl-bridge.rs"
 
+[[bin]]
+name = "serk-approver"
+path = "src/bin/serk-approver.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
