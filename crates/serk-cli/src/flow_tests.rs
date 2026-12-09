@@ -1423,3 +1423,87 @@ fn unlock_does_not_wait_long_for_another_sync_and_still_checks_the_candidate() {
     drop(held);
     assert_eq!(f.home.account().unwrap().kdf_candidate, None);
 }
+
+/// #70（Codex レビュー 2 回目 P2）：同期の API が応答しなくても、決まった時間でキャッシュの解錠に
+/// 切り替える。
+#[test]
+fn unlock_gives_up_a_hanging_sync_within_the_budget() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "api");
+    f.unlock_keyring();
+    // 同期だけが応答しないサーバ（ほかは 404）。
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let url = rt.block_on(async {
+        let app = axum::Router::new().route(
+            "/api/v1/sync",
+            axum::routing::get(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                ""
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+    let mut account = f.home.account().unwrap();
+    account.server = url;
+    f.home.save_account(&account).unwrap();
+    f.reload();
+    crate::keyring::remove(&crate::keyring::name(&f.account.tag, "master-key")).unwrap();
+
+    let started = std::time::Instant::now();
+    session::unlock(&f.ctx(Scripted::new(&[PASSWORD])), 300, false).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let mut offline = f.ctx(Scripted::new(&[]));
+    offline.no_sync = true;
+    let (_, store) = items::open_store(&offline).unwrap();
+    let v = store.vault(Some("dev")).unwrap();
+    assert_eq!(store.item(&v, &iid, false).unwrap().payload.title, "api");
+}
+
+/// #70（Codex レビュー 2 回目 P1）：ローテーションの切り替えの応答で確かめた鍵の世代は、ほかの
+/// プロセスが `cache.lock` を持っていても、待って必ず保存する。
+#[test]
+fn committed_key_epoch_is_saved_even_while_another_sync_holds_the_lock() {
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let mut v = f.home.load_cache().unwrap().vaults[&vid].clone();
+    let new = serk_core::generate_vault_key().unwrap();
+    v.key_epoch = 2;
+    v.wrapped_key = serk_core::wrap_vault_key(&f.master, &vid, 2, &new)
+        .unwrap()
+        .to_string();
+    // ほかのプロセスが、しばらく `cache.lock` を持っている。
+    let (tx, rx) = std::sync::mpsc::channel();
+    let home = f.home.clone();
+    let holder = std::thread::spawn(move || {
+        let _held = home.lock_cache().unwrap();
+        tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    });
+    rx.recv().unwrap();
+    crate::keys::accept_committed_key(Some(&f.home), &f.master, &v, &new).unwrap();
+    holder.join().unwrap();
+    assert_eq!(
+        f.home
+            .load_known()
+            .unwrap()
+            .vault_epoch(&vid)
+            .unwrap()
+            .revision,
+        2
+    );
+}

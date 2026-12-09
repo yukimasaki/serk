@@ -89,10 +89,18 @@ pub fn with_api<T>(
     account: &Account,
     f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
 ) -> anyhow::Result<T> {
+    with_api_on(home, Client::new(&account.server), f)
+}
+
+/// [`with_api`] を、渡したクライアント（時間の上限などを変えたもの）で行う。
+fn with_api_on<T>(
+    home: &Home,
+    client: Client,
+    f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
+) -> anyhow::Result<T> {
     let session = home
         .load_session()?
         .context("サーバのセッションがありません。`serk login` でログインしてください")?;
-    let client = Client::new(&account.server);
     // トークンの取り替えは、状態のフォルダのロックの中で行い、そこで保存される。
     let mut authed = Authed::with_store(&client, session, home);
     let result = f(&mut authed);
@@ -108,19 +116,30 @@ pub fn with_api<T>(
 /// 受けた処理が、あとから新しいキャッシュを古いもので上書きしないように。
 pub fn sync_now(home: &Home, account: &Account) -> anyhow::Result<(Cache, SyncOutcome)> {
     let guard = home.lock_cache()?;
-    sync_locked(home, account, guard)
+    sync_locked(home, account, guard, None)
 }
 
 /// [`sync_now`] の本体（`cache.lock` を取ったあと）。
+///
+/// `budget` を渡すと、同期の全体をその時間で打ち切る（1 回の要求の上限もその時間にする）。
 fn sync_locked(
     home: &Home,
     account: &Account,
     _guard: crate::state::DirLock,
+    budget: Option<std::time::Duration>,
 ) -> anyhow::Result<(Cache, SyncOutcome)> {
     let mut cache = home.load_cache()?;
     let mut known = home.load_known()?;
     note_legacy_agent_digests(home, &cache);
-    let outcome = with_api(home, account, |api| sync(api, &mut cache, &mut known))?;
+    let outcome = match budget {
+        None => with_api(home, account, |api| sync(api, &mut cache, &mut known))?,
+        Some(budget) => {
+            let deadline = std::time::Instant::now() + budget;
+            with_api_on(home, Client::with_timeout(&account.server, budget), |api| {
+                crate::sync::sync_until(api, &mut cache, &mut known, Some(deadline))
+            })?
+        }
+    };
     // 新しい世代のラップを含むキャッシュは、その世代のパラメータを `account.json` に残してから
     // 保存する（取れなければ前のキャッシュのまま残し、開けなくならないようにする）。
     if let Some(generation) = outcome.master_key_generation {
@@ -228,6 +247,11 @@ fn prune_generations(home: &Home, account: &Account, generation: i64) {
 }
 
 /// 解錠の前に、ほかのプロセスの同期（`cache.lock`）を待つ時間の上限。
+/// 解錠の前の同期の全体の時間の上限。過ぎたら、ローカルのキャッシュで解錠する。
+#[cfg(not(test))]
+const UNLOCK_SYNC_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(test)]
+const UNLOCK_SYNC_BUDGET: std::time::Duration = std::time::Duration::from_millis(800);
 #[cfg(not(test))]
 const UNLOCK_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(test)]
@@ -245,7 +269,7 @@ fn cache_for_unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<(Cache, bool
     // ほかのプロセスの同期を待つのは、決まった時間まで（手元のキャッシュで開ける状態で、
     // パスワードの入力を長く待たせない）。
     let synced = match ctx.home.lock_cache_within(UNLOCK_LOCK_WAIT)? {
-        Some(guard) => sync_locked(&ctx.home, account, guard),
+        Some(guard) => sync_locked(&ctx.home, account, guard, Some(UNLOCK_SYNC_BUDGET)),
         None => Err(anyhow::anyhow!(
             "ほかの serk の同期が {} 秒で終わりませんでした",
             UNLOCK_LOCK_WAIT.as_secs()

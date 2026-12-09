@@ -255,7 +255,19 @@ pub fn accept_committed_key(
         key == *expected,
         "切り替えの応答の鍵が、今回作った鍵と違います"
     );
-    note_vault_epoch(home, vault);
+    // 切り替えの応答で確かめた世代は、あとの同期に頼らず必ず残す（ADR 0013）。ほかのプロセスの
+    // 同期を待ってでも保存し、保存できなければエラーにする。
+    if let Some(home) = home {
+        home.note_verified_all(
+            &[],
+            &[crate::state::VerifiedVault {
+                vault_id: vault.id.clone(),
+                key_epoch: vault.key_epoch,
+                seq: vault.version,
+            }],
+        )
+        .context("確認した鍵の世代を保存できませんでした")?;
+    }
     Ok(())
 }
 

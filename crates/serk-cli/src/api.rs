@@ -50,6 +50,8 @@ pub enum ApiError {
         known: i64,
         received: i64,
     },
+    #[error("同期が決まった時間で終わりませんでした")]
+    Deadline,
     #[error(
         "サーバが全件の取り直しを {0} 回続けて断ったので、同期を止めました。しばらくしてから `serk sync` をやり直してください"
     )]
@@ -382,6 +384,11 @@ pub struct Client {
 
 impl Client {
     pub fn new(server: &str) -> Self {
+        Self::with_timeout(server, Duration::from_secs(60))
+    }
+
+    /// 1 回の要求の時間の上限を `timeout` にする。
+    pub fn with_timeout(server: &str, timeout: Duration) -> Self {
         // aws-lc-rs は Windows 向けのクロスビルドに cmake と nasm を要するので、ring を使う。
         // rustls 0.23.48 は ring の provider を「耐量子の鍵交換が無い」として非推奨にしたが、
         // 代わりの ring の provider は無い。
@@ -395,7 +402,7 @@ impl Client {
             .http_status_as_error(false)
             .tls_config(tls)
             .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(60)))
+            .timeout_global(Some(timeout))
             .user_agent(concat!("serk-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .new_agent();

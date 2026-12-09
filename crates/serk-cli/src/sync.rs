@@ -90,12 +90,26 @@ pub fn sync(
     cache: &mut Cache,
     known: &mut KnownRevisions,
 ) -> Result<SyncOutcome, ApiError> {
+    sync_until(api, cache, known, None)
+}
+
+/// [`sync`] を、`deadline` までに終える。過ぎたら、次のページを取らずに [`ApiError::Deadline`] を返す
+/// （キャッシュは変えない）。
+pub fn sync_until(
+    api: &mut Authed<'_>,
+    cache: &mut Cache,
+    known: &mut KnownRevisions,
+    deadline: Option<std::time::Instant>,
+) -> Result<SyncOutcome, ApiError> {
     let mut outcome = SyncOutcome::default();
     let mut work = cache.clone();
     let mut work_known = known.clone();
     let mut continuation: Option<String> = None;
     let mut resyncs = 0;
     loop {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(ApiError::Deadline);
+        }
         let mut page = match api.sync(work.cursor, continuation.as_deref()) {
             Err(ApiError::Status { status: 410, .. }) => {
                 if resyncs >= MAX_FULL_RESYNCS {
