@@ -114,6 +114,7 @@ CLI が導出できても WebUI が導出できないコストに切り替える
 
 - `GET /api/v1/account/master-kdf`：`master_key_generation`、第 2 段のパラメータ（v1 なら `null`）、目標（設定が無ければ `null`）を返す
 - `POST /api/v1/account/master-kdf`：第 2 段を切り替える。本文は `expected_generation`、新しい第 2 段のパラメータ、全 Vault の `{vault_id, generation, version, wrapped_key}` の並び
+- `POST`/`DELETE /api/v1/account/master-kdf/staged-vaults`：全 Vault のラップが 1 つの本文に収まらないとき、新しい第 2 段のソルトと一緒に、ラップを何回かに分けて預ける・消す。切り替えの本文は、同じソルトで預けたラップとあわせて全 Vault と照らし、1 つのトランザクションで確定して、預けたものを消す。預けただけでは何も変わらない（実装の Issue #54 で足した。新しく作る Vault はアカウントあたり 10,000 個までにしたが、それより前に作った Vault の多いアカウントのため）
 
 差分同期（`GET /api/v1/sync`）の応答にも `master_key_generation` を入れ、ほかの端末が切り替えに気づけるようにする。
 

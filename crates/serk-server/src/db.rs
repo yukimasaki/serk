@@ -569,14 +569,14 @@ pub async fn apply_verifier_layers(
             Some(slots) => Some(slots.acquire().await?),
             None => None,
         };
-        // 書き込みのロックを取ってから、今の層の数を読み直す。同じ DB を使う別のプロセスが同時に
-        // 起動して先に重ねていれば、そのアカウントは飛ばす（消されていても飛ばす）。
-        let mut tx = begin_write(pool).await?;
+        // 今の検証子と層の数を読み直す。同じ DB を使う別のプロセスが先に重ねていれば、その
+        // アカウントは飛ばす（消されていても飛ばす）。Argon2id は書き込みのロックの外で計算する
+        // （ロックを持ったまま計算すると、そのあいだほかの書き込みが待たされ、時間切れになる）。
         let row: Option<(Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
             "SELECT verifier, verifier_salt, verifier_layers FROM users WHERE id = ?",
         )
         .bind(user_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(pool)
         .await?;
         let Some((verifier, salt, have)) = row.filter(|(_, _, have)| *have < full) else {
             continue;
@@ -586,10 +586,11 @@ pub async fn apply_verifier_layers(
                 "アカウントの検証子の層の数（{have}）が、記録した並び（{full}）と合いません"
             );
         }
-        let verifier: [u8; crate::verifier::VERIFIER_LEN] = verifier
+        let read: [u8; crate::verifier::VERIFIER_LEN] = verifier
             .try_into()
             .map_err(|_| anyhow::anyhow!("検証子の長さが不正です"))?;
-        let verifier = zeroize::Zeroizing::new(verifier);
+        let read = zeroize::Zeroizing::new(read);
+        let verifier = read.clone();
         let from = usize::try_from(have)? + 1;
         let layers_owned = layers.to_vec();
         let layered = tokio::task::spawn_blocking(move || {
@@ -597,12 +598,23 @@ pub async fn apply_verifier_layers(
         })
         .await?
         .map_err(|_| anyhow::anyhow!("検証子の層の計算に失敗しました"))?;
-        sqlx::query("UPDATE users SET verifier = ?, verifier_layers = ? WHERE id = ?")
-            .bind(layered.as_slice())
-            .bind(full)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
+        // 読んだときから検証子も層の数も変わっていないときだけ書く（あいだに別のプロセスが
+        // 重ねていれば飛ばす）。
+        let mut tx = begin_write(pool).await?;
+        let updated = sqlx::query(
+            "UPDATE users SET verifier = ?, verifier_layers = ?
+             WHERE id = ? AND verifier_layers = ? AND verifier = ?",
+        )
+        .bind(layered.as_slice())
+        .bind(full)
+        .bind(user_id)
+        .bind(have)
+        .bind(read.as_slice())
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            continue;
+        }
         write_setting(&mut tx, VACUUM_PENDING_KEY, &[1]).await?;
         tx.commit().await?;
         layered_rows += 1;
@@ -619,8 +631,36 @@ const WAL_PENDING_KEY: &str = "wal_checkpoint_pending";
 
 /// 「旧い値が WAL に残っているかもしれない」印を書く（ADR 0012 の 8 節）。旧い値を置き換えるのと
 /// 同じトランザクションで書けば、コミットの直後にプロセスが落ちても、印が残って次の起動で切り詰める。
+///
+/// 印の値は書くたびに変わる乱数にする。切り詰めたあとに印を消すときは、切り詰める前に読んだ値と
+/// 同じときだけ消すので、そのあいだに別の切り替えが書いた印は残る。
 pub async fn mark_wal_pending(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::Error> {
-    write_setting(tx, WAL_PENDING_KEY, &[1]).await
+    let mut token = [0u8; 16];
+    getrandom::getrandom(&mut token)
+        .map_err(|_| sqlx::Error::Protocol("乱数の取得に失敗しました".into()))?;
+    write_setting(tx, WAL_PENDING_KEY, &token).await
+}
+
+/// 印の値が `read`（切り詰める前に読んだ値）のときだけ印を消す。あいだに別の切り替えが書いた印は
+/// 値が違うので残る。消したら `true`。
+pub async fn clear_wal_pending(
+    tx: &mut Transaction<'_, Sqlite>,
+    read: &[u8],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query("DELETE FROM server_settings WHERE key = ? AND value = ?")
+        .bind(WAL_PENDING_KEY)
+        .bind(read)
+        .execute(&mut **tx)
+        .await
+        .map(|r| r.rows_affected() > 0)
+}
+
+/// 印の値（無ければ `None`）。
+pub async fn wal_pending(pool: &SqlitePool) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+        .bind(WAL_PENDING_KEY)
+        .fetch_optional(pool)
+        .await
 }
 
 /// 印があれば（`force` なら印が無くても）WAL を切り詰め、切り詰め終えたら印を消す。終わらなければ
@@ -631,11 +671,7 @@ pub async fn checkpoint_if_pending(
     attempts: u32,
     force: bool,
 ) -> Result<(), sqlx::Error> {
-    let pending: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
-            .bind(WAL_PENDING_KEY)
-            .fetch_optional(pool)
-            .await?;
+    let pending = wal_pending(pool).await?;
     if pending.is_none() && !force {
         return Ok(());
     }
@@ -644,10 +680,11 @@ pub async fn checkpoint_if_pending(
     let truncated = checkpoint_or_warn(pool, what, attempts).await;
     let mut tx = begin_write(pool).await?;
     if truncated {
-        sqlx::query("DELETE FROM server_settings WHERE key = ?")
-            .bind(WAL_PENDING_KEY)
-            .execute(&mut *tx)
-            .await?;
+        // 切り詰める前に読んだ印だけを消す（あいだに書かれた印は、その分がまだ WAL にあるかも
+        // しれないので残す）。印が無かったとき（`force`）は何も消さない。
+        if let Some(read) = &pending {
+            clear_wal_pending(&mut tx, read).await?;
+        }
     } else {
         mark_wal_pending(&mut tx).await?;
     }

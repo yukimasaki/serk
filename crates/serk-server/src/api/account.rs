@@ -13,7 +13,7 @@ use axum::extract::State;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::api::auth::{AuthUser, CostDto, MasterKdfDto, ensure_layers_current};
+use crate::api::auth::{AuthUser, CostDto, MasterKdfDto, ensure_layers_current, master_salt_bytes};
 use crate::api::vaults::byte_len;
 use crate::api::{ApiJson, validate_envelope, validate_id};
 use crate::config::Argon2Cost;
@@ -90,7 +90,7 @@ pub async fn get_master_kdf(
 }
 
 /// 切り替えで送る、1 つの Vault の新しいラップ。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, sqlx::FromRow)]
 pub struct VaultRewrap {
     pub vault_id: String,
     /// クライアントが見ている `generation`。
@@ -107,9 +107,116 @@ pub struct SwitchMasterKdf {
     pub expected_generation: i64,
     /// 新しい第 2 段のパラメータ（コストはサーバの目標と同じ、ソルトは 16 バイト）。
     pub master_kdf: MasterKdfDto,
-    /// そのユーザーの全 Vault の新しいラップ（過不足なく）。
+    /// 新しいラップ。[`stage_vaults`] で同じソルトに預けたラップとあわせて、そのユーザーの全 Vault
+    /// （過不足なく）。全部を預けたなら空でよい。
+    #[serde(default)]
     pub vaults: Vec<VaultRewrap>,
 }
+
+/// 送られたラップの形を確かめる（ID、長さ、エンベロープ、同じ Vault が 2 回ないこと）。
+fn validate_rewraps<'a>(vaults: impl IntoIterator<Item = &'a VaultRewrap>) -> ApiResult<()> {
+    let mut seen = HashSet::new();
+    for v in vaults {
+        validate_id(&v.vault_id)?;
+        if v.wrapped_key.len() > MAX_REWRAPPED_KEY_LEN {
+            return Err(ApiError::BadRequest("invalid_envelope"));
+        }
+        validate_envelope(&v.wrapped_key)?;
+        if !seen.insert(v.vault_id.as_str()) {
+            return Err(ApiError::BadRequest("duplicate_vault"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StageVaults {
+    /// 確定で使う新しい第 2 段のソルト（base64url の 16 バイト）。
+    pub master_kdf_salt: String,
+    pub vaults: Vec<VaultRewrap>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StagedVaults {
+    /// このソルトに預けてあるラップの数。
+    pub staged: i64,
+}
+
+/// `POST /account/master-kdf/staged-vaults`：切り替えで送るラップの一部を預ける（ADR 0012 の 5 節）。
+///
+/// 全 Vault のラップが 1 つの要求の本文（[`SWITCH_BODY_LIMIT`]）に収まらないアカウントのため。
+/// 預けられるのは、そのユーザーの今ある Vault だけ（無ければ 409 `version_conflict`）。同じ Vault を
+/// 預け直すと置き換える。違うソルトで預けてあったものは消す（違う Master Key のラップを混ぜない）。
+/// 預けただけでは何も変わらない。確定は `POST /account/master-kdf`。
+pub async fn stage_vaults(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiJson(req): ApiJson<StageVaults>,
+) -> ApiResult<Json<StagedVaults>> {
+    let salt = master_salt_bytes(&req.master_kdf_salt)?;
+    validate_rewraps(&req.vaults)?;
+    let mut tx = db::begin_write(&state.pool).await?;
+    sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ? AND master_kdf_salt <> ?")
+        .bind(user.user_id)
+        .bind(&salt)
+        .execute(&mut *tx)
+        .await?;
+    let now = now_ms();
+    for v in &req.vaults {
+        let inserted = sqlx::query(
+            "INSERT INTO master_kdf_staged_vaults
+                 (user_id, vault_id, master_kdf_salt, generation, version, wrapped_key, created_at)
+             SELECT ?, id, ?, ?, ?, ?, ? FROM vaults WHERE user_id = ? AND id = ?
+             ON CONFLICT (user_id, vault_id) DO UPDATE SET
+                 generation = excluded.generation, version = excluded.version,
+                 wrapped_key = excluded.wrapped_key, created_at = excluded.created_at",
+        )
+        .bind(user.user_id)
+        .bind(&salt)
+        .bind(v.generation)
+        .bind(v.version)
+        .bind(&v.wrapped_key)
+        .bind(now)
+        .bind(user.user_id)
+        .bind(&v.vault_id)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return Err(ApiError::Conflict("version_conflict"));
+        }
+    }
+    let staged: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM master_kdf_staged_vaults WHERE user_id = ?")
+            .bind(user.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(Json(StagedVaults { staged }))
+}
+
+/// `DELETE /account/master-kdf/staged-vaults`：預けたラップを消す。
+pub async fn clear_staged_vaults(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<axum::http::StatusCode> {
+    sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ?")
+        .bind(user.user_id)
+        .execute(&state.pool)
+        .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// 預けたまま確定しなかったラップを、[`STAGED_TTL_MS`] を過ぎたら消す（定期処理）。
+pub async fn purge_stale_staged_vaults(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE created_at <= ?")
+        .bind(now_ms().saturating_sub(STAGED_TTL_MS))
+        .execute(pool)
+        .await
+        .map(|r| r.rows_affected())
+}
+
+/// 預けたラップを残す期間（ミリ秒）。
+pub const STAGED_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// 切り替えの応答。新しいラップは、差分同期（ページに分かれる）で取る。
 #[derive(Debug, Serialize)]
@@ -143,17 +250,7 @@ pub async fn switch_master_kdf(
     ApiJson(req): ApiJson<SwitchMasterKdf>,
 ) -> ApiResult<Json<SwitchedMasterKdf>> {
     let salt = req.master_kdf.salt_bytes()?;
-    let mut seen = HashSet::with_capacity(req.vaults.len());
-    for v in &req.vaults {
-        validate_id(&v.vault_id)?;
-        if v.wrapped_key.len() > MAX_REWRAPPED_KEY_LEN {
-            return Err(ApiError::BadRequest("invalid_envelope"));
-        }
-        validate_envelope(&v.wrapped_key)?;
-        if !seen.insert(v.vault_id.as_str()) {
-            return Err(ApiError::BadRequest("duplicate_vault"));
-        }
-    }
+    validate_rewraps(&req.vaults)?;
 
     // Vault の作成・ラップの更新と直列にする（ADR 0012 の 5-1。どれも書き込みのロックを最初に取る）。
     let mut tx = db::begin_write(&state.pool).await?;
@@ -178,9 +275,19 @@ pub async fn switch_master_kdf(
     .bind(user.user_id)
     .fetch_all(&mut *tx)
     .await?;
-    let sent: HashMap<&str, &VaultRewrap> = req
-        .vaults
+    // 同じソルトで預けたラップと、本文のラップをあわせる。両方にある Vault は 400。
+    let staged: Vec<VaultRewrap> = sqlx::query_as(
+        "SELECT vault_id, generation, version, wrapped_key FROM master_kdf_staged_vaults
+         WHERE user_id = ? AND master_kdf_salt = ?",
+    )
+    .bind(user.user_id)
+    .bind(&salt)
+    .fetch_all(&mut *tx)
+    .await?;
+    validate_rewraps(staged.iter().chain(&req.vaults))?;
+    let sent: HashMap<&str, &VaultRewrap> = staged
         .iter()
+        .chain(&req.vaults)
         .map(|v| (v.vault_id.as_str(), v))
         .collect();
     if existing.len() != sent.len() {
@@ -229,6 +336,10 @@ pub async fn switch_master_kdf(
     .bind(user.user_id)
     .fetch_one(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ?")
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await?;
     // 旧いラップを置き換えたのと同じトランザクションで、WAL を切り詰める印を書く（コミットの直後に
     // 落ちても、次の起動で切り詰める）。
     db::mark_wal_pending(&mut tx).await?;

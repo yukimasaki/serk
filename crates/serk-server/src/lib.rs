@@ -141,6 +141,7 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
         }
     }
     api::sync::purge_sync_bookkeeping(&state.pool).await?;
+    api::account::purge_stale_staged_vaults(&state.pool).await?;
     // 層の足りない検証子（目標を上げたあとに、層を知らない旧い版のプロセスが登録したもの）に、
     // 層を重ねる。登録・ログインと同じ同時実行の枠を取って計算する（ADR 0012 の 2-1）。
     // 旧い検証子を DB ファイルから消す作り直しは、次の起動で行う。

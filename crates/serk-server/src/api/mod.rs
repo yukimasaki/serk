@@ -30,6 +30,12 @@ pub fn router() -> Router<AppState> {
                 .post(account::switch_master_kdf)
                 .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
         )
+        .route(
+            "/account/master-kdf/staged-vaults",
+            post(account::stage_vaults)
+                .delete(account::clear_staged_vaults)
+                .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
         .route("/auth/login", post(auth::login))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))

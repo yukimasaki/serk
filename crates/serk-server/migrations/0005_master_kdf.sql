@@ -14,3 +14,19 @@ ALTER TABLE users ADD COLUMN master_key_generation INTEGER NOT NULL DEFAULT 0;
 -- 検証子に重ねた層の数（1 層目の `verifier` の上に重ねた数。0 なら 1 層目だけ）。
 -- 全アカウントが同じ値になってから要求を受け付ける。層のコストの並びは `server_settings` にある。
 ALTER TABLE users ADD COLUMN verifier_layers INTEGER NOT NULL DEFAULT 0;
+
+-- 第 2 段の切り替えで送るラップを、何回かに分けて預ける場所（ADR 0012 の 5 節）。全 Vault のラップが
+-- 1 つの要求の本文に収まらないアカウントのため。確定（`POST /account/master-kdf`）で、本文のラップと
+-- あわせて全 Vault と照らし、同じトランザクションで消す。`master_kdf_salt` は預けたときの新しい
+-- 第 2 段のソルトで、確定のソルトと同じものだけを使う（違うソルトの Master Key のラップを混ぜない）。
+CREATE TABLE master_kdf_staged_vaults (
+    user_id         INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    vault_id        TEXT NOT NULL,
+    master_kdf_salt BLOB NOT NULL,
+    generation      INTEGER NOT NULL,
+    version         INTEGER NOT NULL,
+    wrapped_key     TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    PRIMARY KEY (user_id, vault_id)
+);
+CREATE INDEX master_kdf_staged_vaults_created_at ON master_kdf_staged_vaults (created_at);

@@ -95,6 +95,16 @@ pub struct MasterKdfDto {
     pub salt: String,
 }
 
+/// base64url の第 2 段のソルトを読む。16 バイトでなければ 400 `invalid_master_kdf`。
+pub(crate) fn master_salt_bytes(value: &str) -> ApiResult<Vec<u8>> {
+    let salt = decode_b64(value, "invalid_master_kdf")?;
+    if salt.len() == MASTER_SALT_LEN {
+        Ok(salt)
+    } else {
+        Err(ApiError::BadRequest("invalid_master_kdf"))
+    }
+}
+
 impl MasterKdfDto {
     pub(crate) fn cost(&self) -> Argon2Cost {
         Argon2Cost {
@@ -106,12 +116,7 @@ impl MasterKdfDto {
 
     /// ソルトを読む。16 バイトでなければ 400 `invalid_master_kdf`。
     pub(crate) fn salt_bytes(&self) -> ApiResult<Vec<u8>> {
-        let salt = decode_b64(&self.salt, "invalid_master_kdf")?;
-        if salt.len() == MASTER_SALT_LEN {
-            Ok(salt)
-        } else {
-            Err(ApiError::BadRequest("invalid_master_kdf"))
-        }
+        master_salt_bytes(&self.salt)
     }
 
     /// 送られた第 2 段のパラメータを、サーバの今の目標と照らす（登録と切り替えで使う）。

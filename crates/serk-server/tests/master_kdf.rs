@@ -1229,3 +1229,188 @@ async fn wal_pending_mark_survives_until_truncated() {
     pool.close().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 印は、切り詰める前に読んだ値のときだけ消す。あいだに別の切り替えが書いた印は残る。
+/// 印が残ったまま（切り替えの直後に落ちた）起動すると、切り詰めて印を消す。
+#[tokio::test]
+async fn wal_pending_mark_is_cleared_only_for_the_value_read() {
+    let pool = db::connect_in_memory().await.unwrap();
+    start(&pool, None).await;
+    let mark = |pool: SqlitePool| async move {
+        let mut tx = db::begin_write(&pool).await.unwrap();
+        db::mark_wal_pending(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    mark(pool.clone()).await;
+    let first = db::wal_pending(&pool).await.unwrap().unwrap();
+    // 切り詰めているあいだに、別の切り替えが印を書いた。
+    mark(pool.clone()).await;
+    let mut tx = db::begin_write(&pool).await.unwrap();
+    assert!(!db::clear_wal_pending(&mut tx, &first).await.unwrap());
+    tx.commit().await.unwrap();
+    let second = db::wal_pending(&pool).await.unwrap().unwrap();
+    assert_ne!(first, second);
+
+    // 印が残ったまま起動すると、切り詰めて消す。
+    start(&pool, None).await;
+    assert_eq!(db::wal_pending(&pool).await.unwrap(), None);
+}
+
+/// 預けたラップと本文のラップをあわせて、全 Vault を 1 つのトランザクションで切り替える。
+#[tokio::test]
+async fn switch_with_staged_vaults() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let plain = start(&pool, None).await;
+    let c = Client::new("staged@example.com");
+    assert_eq!(register(&plain, &c, None).await.status, StatusCode::CREATED);
+    let app = start(&pool, Some(TARGET)).await;
+    let token = login(&app, &c).await;
+    let v1 = c.master_v1();
+    for id in ["a", "b", "c"] {
+        assert_eq!(
+            create_vault(&app, &token, &v1, id, None).await.0.status,
+            StatusCode::CREATED
+        );
+    }
+    let sync = sync_all(&app, &token).await;
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let v2 = c.master_v2(&params);
+    let body = rewrap_body(&sync, &v1, &v2, 0, &params);
+    let all: Vec<Value> = body["vaults"].as_array().unwrap().clone();
+    let salt = URL_SAFE_NO_PAD.encode(params.salt);
+    let stage = |vaults: Vec<Value>, salt: String| {
+        app.call(
+            Method::POST,
+            "/api/v1/account/master-kdf/staged-vaults",
+            Some(&token),
+            None,
+            Some(json!({ "master_kdf_salt": salt, "vaults": vaults })),
+        )
+    };
+
+    // 知らない Vault は預けられない。
+    let mut unknown = all[0].clone();
+    unknown["vault_id"] = json!("zzz");
+    assert_eq!(
+        stage(vec![unknown], salt.clone()).await.body["error"],
+        "version_conflict"
+    );
+    // 違うソルトで預けたものは、確定のソルトと合わないので使わない。
+    let other = URL_SAFE_NO_PAD.encode([9u8; 16]);
+    assert_eq!(stage(all[..2].to_vec(), other).await.body["staged"], 2);
+    let mut rest = body.clone();
+    rest["vaults"] = json!([all[2].clone()]);
+    assert_eq!(
+        switch(&app, &token, rest.clone()).await.body["error"],
+        "version_conflict"
+    );
+
+    // 同じソルトで預け直すと、違うソルトのものは消える。本文と重なる Vault は 400。
+    assert_eq!(
+        stage(all[..2].to_vec(), salt.clone()).await.body["staged"],
+        2
+    );
+    let mut overlap = body.clone();
+    overlap["vaults"] = json!([all[1].clone(), all[2].clone()]);
+    assert_eq!(
+        switch(&app, &token, overlap).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    // 預けたもの + 本文の残りで確定する。預けたものは消える。
+    let res = switch(&app, &token, rest).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM master_kdf_staged_vaults")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let sync = sync_all(&app, &token).await;
+    for v in sync["vaults"].as_array().unwrap() {
+        let id = v["id"].as_str().unwrap();
+        let wrapped: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+        assert!(unwrap_vault_key(&v2, id, &wrapped).is_ok());
+    }
+
+    // 消す API。
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/account/master-kdf/staged-vaults",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+}
+
+/// 上限を入れる前に作られた、上限より多くの Vault を持つアカウントも、預けて分けて送れば切り替えられる。
+#[tokio::test]
+async fn legacy_account_over_the_limit_switches_in_chunks() {
+    use serk_server::api::vaults::MAX_VAULTS_PER_ACCOUNT;
+
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("legacy-many@example.com");
+    let plain = start(&pool, None).await;
+    assert_eq!(register(&plain, &c, None).await.status, StatusCode::CREATED);
+    let token = login(&app, &c).await;
+    let user_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(&c.email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let count = MAX_VAULTS_PER_ACCOUNT * 2;
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?)
+         INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, generation, version,
+                             sync_cursor, data_bytes, created_at, updated_at)
+         SELECT ?, printf('%0128d', i), 'm', 'w', 1, 1, 1, 2, 0, 0 FROM n",
+    )
+    .bind(i64::try_from(count).unwrap())
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let wrapped = wrap_vault_key(&c.master_v2(&params), "x", &generate_vault_key().unwrap())
+        .unwrap()
+        .to_string();
+    let rewrap = |i: usize| json!({ "vault_id": format!("{i:0>128}"), "generation": 1, "version": 1, "wrapped_key": wrapped });
+    // 全部を 1 回で送ると本文の上限を超える。
+    let all: Vec<Value> = (0..count).map(rewrap).collect();
+    let res = switch(
+        &app,
+        &token,
+        json!({ "expected_generation": 0, "master_kdf": master_json(&params), "vaults": all }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 上限の数ずつ 2 回に分けて預け、本文を空にして確定する。
+    let salt = URL_SAFE_NO_PAD.encode(params.salt);
+    for chunk in [0..MAX_VAULTS_PER_ACCOUNT, MAX_VAULTS_PER_ACCOUNT..count] {
+        let res = app
+            .call(
+                Method::POST,
+                "/api/v1/account/master-kdf/staged-vaults",
+                Some(&token),
+                None,
+                Some(json!({
+                    "master_kdf_salt": salt,
+                    "vaults": chunk.map(rewrap).collect::<Vec<_>>(),
+                })),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    }
+    let res = switch(
+        &app,
+        &token,
+        json!({ "expected_generation": 0, "master_kdf": master_json(&params) }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["master_key_generation"], 1);
+}
