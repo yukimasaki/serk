@@ -26,6 +26,8 @@ export type Request =
   | { type: "select"; vaultIds: string[] }
   | { type: "cancelSelect" }
   | { type: "unlock"; password: string; secretKey: string | null }
+  /** 常駐エージェント（Windows Hello）でロックを解除する（ADR 0014 の 6）。 */
+  | { type: "unlockAgent" }
   | { type: "lock" }
   | { type: "sync" }
   | { type: "logout" }
@@ -90,6 +92,10 @@ export type View = {
   syncing: boolean;
   /** 最後に求めたタブの候補。 */
   matches: MatchView[];
+  /**
+   * 常駐エージェントにつなぐ形のアカウントなら、つながっているか（ADR 0014 の 6）。拡張だけで解錠する形なら `null`。
+   */
+  agent: "connected" | "disconnected" | null;
 };
 
 export type Response =
@@ -117,6 +123,7 @@ export function parseRequest(value: unknown): Request | null {
   switch (r.type) {
     case "getState":
     case "cancelSelect":
+    case "unlockAgent":
     case "lock":
     case "sync":
     case "logout":

@@ -131,7 +131,7 @@ ADR 0001 は、ブラウザ拡張による自動入力を初期スコープの�
 鍵の保存と復元の規則は、拡張だけで解錠する形と、常駐エージェントにつなぐ形で分ける。
 
 - **鍵（拡張だけで解錠する形）**：選んだ Vault の Vault Key と、アクセストークンと、ロックの期限（最後に操作した時刻と、決めた時間）は、`chrome.storage.session` に置く。service worker が止められても、ブラウザを閉じるか期限が来るまで解錠したままにするため。`chrome.storage.session` はメモリの中にだけあり、ディスクに書かれず、ブラウザの再起動、拡張の無効化・更新・再読み込みで消える。既定で拡張のページと service worker からしか読めない（`TRUSTED_CONTEXTS`）ので、`setAccessLevel` で content script に開かない（[chrome.storage](https://developer.chrome.com/docs/extensions/reference/api/storage)）。service worker が起きるたびに、まずロックの期限を確かめ、過ぎていればロックする（下の「ロック」と同じ処理）。過ぎていなければ、`chrome.storage.session` の鍵を WASM の鍵束に読み込む。`chrome.storage.session` の鍵はロックするまで消さない（読み込んだあとに消すと、service worker が次に止められたときに鍵が無くなり、ロックの期限の前に解錠し直すことになる）。service worker が JavaScript に読み出した鍵の値（`Uint8Array`）は、鍵束に入れたらすぐに `fill(0)` する
-- **鍵（常駐エージェントにつなぐ形）**：常駐エージェントから受け取った Vault Key は、`chrome.storage.session` にも、ほかのどの保存場所にも置かず、service worker の WASM の鍵束にだけ持つ。service worker が止められたり異常終了したりすると、鍵は失われ、Port の `onDisconnect` が走らなくても、次に起きたときに鍵は戻らない。そこで、つなぐ形では、起きたときに鍵を復元せず、常駐エージェントにもう一度鍵を求めて Windows Hello の承認を通す（6）。アクセストークンとロックの期限は、拡張だけの形と同じく `chrome.storage.session` に置いてよい（鍵ではないため）。どちらの形で解錠したかを `chrome.storage.session` に記録し、起きたときにつなぐ形の記録があれば、`chrome.storage.session` に鍵が残っていても使わずに消す
+- **鍵（常駐エージェントにつなぐ形）**：常駐エージェントから受け取った Vault Key は、`chrome.storage.session` にも、ほかのどの保存場所にも置かず、service worker の WASM の鍵束にだけ持つ。service worker が止められたり異常終了したりすると、鍵は失われ、Port の `onDisconnect` が走らなくても、次に起きたときに鍵は戻らない。そこで、つなぐ形では、起きたときに鍵を復元せず、常駐エージェントにもう一度鍵を求めて Windows Hello の承認を通す（6）。アクセストークンとロックの期限は、拡張だけの形と同じく `chrome.storage.session` に置いてよい（鍵ではないため）。どちらの形かは `chrome.storage.local` のアカウント（`agent`）に記録し、起きたときにつなぐ形のアカウントなら、`chrome.storage.session` に鍵が残っていても使わずに消す（#112 で、解錠の記録ではなくアカウントで決める形にした）
   - `chrome.storage.session` の変更の知らせ（`onChanged`）が、アクセスの設定によらず content script に届くという 2022 年の報告がある。2026-12-09 に #110 の e2e で、今の Chrome（Chrome for Testing 159）では届かないことを確かめた（下の「`chrome.storage.local` を絞る」と同じ確かめ）
 - **Master Key・Secret Key・マスターパスワード**：拡張のどの保存場所にも置かない（Secret Key は下の例外がある）
 - **`chrome.storage.local` を絞る**：`chrome.storage.local` は、既定で content script からも読める。拡張は、Secret Key、拡張用のセッションのリフレッシュトークン、巻き戻しの基準を置く前に、`chrome.storage.local.setAccessLevel` で `TRUSTED_CONTEXTS` に絞る。2026-12-09 に #110 の e2e（`extension/e2e/extension.spec.ts`）で、テストだけで読み込ませた content script から確かめた。Chrome for Testing 159 で、`chrome.storage.local.get` と `chrome.storage.session.get` はどちらも「Access to storage is not allowed from this context.」で断られ、ログイン・Vault の選択・ロック・解錠のあいだに書いた値の `onChanged` の知らせは 1 件も届かなかった。拡張のページと service worker は、何かを書く前に両方の保存場所を絞る（service worker が起きるたびに絞り、絞れなければ何も書かない）。ただし、拡張を入れた直後に service worker が絞る前に開いたページの content script は、`chrome.storage.local` を読めた（中身はまだ空）。2026-12-09 に #111 の e2e（`extension/e2e/storage-access.spec.ts`）で、絞った設定はブラウザをまたいで残ることを確かめた。ログインして値を置いたプロファイルを、service worker を外した写し（同じ場所に置くので拡張の ID と保存場所は同じ）で開き直すと、service worker が一度も起きていないのに、content script からの `chrome.storage.local.get` は断られた（絞ったことの無いプロファイルでは、同じ写しの content script が読めた）。拡張を入れた直後に開いたページの content script も、3 回とも断られた（読めたとしても、まだ何も置いていない）。製品の content script は保存場所を読まない（e2e でビルドした content script に `chrome.storage` の参照が無いことも確かめる）。service worker は、念のため `runtime.onStartup` でもブラウザの起動のたびに起き、最初に絞る
@@ -142,7 +142,7 @@ ADR 0001 は、ブラウザ拡張による自動入力を初期スコープの�
   - 端末がロックされたとき（`chrome.idle` の `locked`）
   - 利用者がロックを選んだとき
   - ブラウザを閉じたとき（`chrome.storage.session` が消えるので、次に開いたときは解錠からになる）
-- 常駐エージェントにつないでいるときは、どちらかがロックしたらもう片方もロックする（6）
+- 常駐エージェントにつないでいるときは、常駐エージェントがロックしたら拡張もロックする。拡張から常駐エージェントへは、利用者のロックと端末のロックのときだけ送る（6 の「拡張の側の動き」）
 
 ### 6. 常駐エージェントとのつなぎ（ネイティブメッセージング）
 
@@ -176,6 +176,13 @@ Windows で常駐エージェントが入っていれば、拡張はネイティ
 - **ロックの合図**：常駐エージェントのプロトコルは要求と応答だけなので、ホストが 1 秒ごとに `extension_status` を照会し、変わったら拡張に知らせる。承認の画面を出しているあいだも照会を止めない（承認ヘルパーは別のスレッドで待つ。待っているあいだのほかの解錠の要求は断る）。拡張は、ロックした・ロックの世代か解錠の世代が変わった・ポリシーの版が変わった、のどれかで確かめずにロックする。照会に失敗したら、ホストは終わる（拡張はつなぎが切れてロックする）
 - **ホストの登録と `HKCU`・`HKLM` の優先**：Chrome は `HKCU` を先に探し、無いときだけ `HKLM` を探す（Chromium の `chrome/browser/extensions/api/messaging/launch_context_win.cc` の `LaunchContext::FindManifest`。`HKCU` を見るのは、企業のポリシー `NativeMessagingUserLevelHosts` が許すとき。既定は許す）。それぞれの中では 32 ビットのビュー、64 ビットのビューの順に探す。したがって、同じユーザーのコードは `HKCU` に別のマニフェストを書いて、ホストを差し替えられる。差し替えたホストができるのは、(a) 自分の公開鍵を入れて常駐エージェントに承認を求める（覚えのない承認の画面が出る。7 の「同じ OS ユーザーの権限で動くコード」と同じ）、(b) ロックの知らせを止めて、拡張を解錠したままにする、の 2 つ。(b) は、拡張のロックの期限（5）までは拡張の鍵が残るということで、守らないもの（7）に入る。管理者は `NativeMessagingUserLevelHosts` を無効にして `HKLM` だけにできる
 - **user モード（`HKCU`）の登録は作らない**：user モードのエージェントは同じユーザーのコードから守られておらず（ADR 0011 の 7）、`HKCU` の登録はホストの差し替えを同じユーザーのコードに許す。管理者権限の無い端末では、拡張だけで解錠する形を使う
+- **拡張の側の動き**：
+  - ログインのときにホストにつなぎ（`chrome.runtime.connectNative("serk.agent")`）、常駐エージェントの状態が届き、拡張に出す Vault がポリシーで 1 つ以上決まっていれば、つなぐ形にする。すぐに切れる（ホストが登録されていない・サービスが動いていない）か、拡張に出す Vault がポリシーに無ければ、拡張だけで解錠する形（選ぶ画面）にする。つないだが 3 秒で状態が届かないときは、黙って拡張だけの形に落とさず、ログインをやり直してもらう（落とすと、ポリシーの範囲と Secret Key を置かない形が黙って外れるため）。ポリシーで拡張に出す Vault があるのに、このアカウントに 1 つも無いときも、落とさずに断る（ポリシーで拡張に出すと決めた利用者は、つなぐ形を求めている）。つなぐ形にしたことと、そのときのポリシーの一覧（このアカウントに無い Vault を含む）はアカウントに記録する
+  - つなぐ形のログインは、普通のセッションでログインしたあと、選ぶ画面を出さずに、ポリシーで拡張に出す Vault のうちこのアカウントにあるものを範囲にして拡張用のセッションを発行する。Vault の鍵は Master Key で開かない。Secret Key は置かない（置いてあるアカウントは読まない）。ログインのあとはロックの状態で、利用者が［Windows Hello でロックを解除］を押す
+  - ロックの解除は Windows Hello だけ（マスターパスワードでの解除は断る）。拡張は範囲の Vault の行を読み、確認済みの基準より古い鍵の世代の Vault は求めない。受け取った鍵は、その Vault の名前（暗号化したメタデータ）を復号できたときだけ使う。偽のホストが受取先の公開鍵で包んだ別の鍵を、その Vault の鍵として使わないため
+  - 常駐エージェントの状態の知らせで、ロックの世代・解錠の世代（ロックしていれば無い）・ポリシーの版のどれかが、鍵を受け取ったときと違えばロックする。つなぎが切れたらロックし、つなぎ直しただけでは解錠しない。service worker が起き直したら（鍵は保存場所に無いので）ロックの状態から始め、ホストにつなぎ直して Port を開いておく
+  - ポリシーで拡張に出す Vault が変わったら（ロックの解除のときに、記録したポリシーの一覧と違えば）、拡張用のセッションを失効させ、ログインし直してもらう（範囲は発行し直さないと変えられない。2）
+  - **拡張から常駐エージェントへのロック**：利用者が拡張で［ロック］を押したときと、端末のロック（`chrome.idle`）のときは、常駐エージェントにもロックを送る。操作しないまま時間が経った拡張の自動ロックでは送らない（常駐エージェントには自分の解錠の期限があり、ブラウザを使っていないだけで WSL の CLI の作業を止めないため）。5 の「どちらかがロックしたらもう片方もロックする」を、この範囲に絞った
 - **拡張の ID**：`extension/wxt.config.ts` の `key`（公開鍵）で `hnfmbjiopnedcjldcldgicgjefldoilo` に固定し、マニフェストの `allowed_origins` はこの ID だけにする。対の秘密鍵は持たない。Chrome ウェブストアで配るときは、ストアの ID に合わせて `key` とマニフェストを変える。ホストは、Chrome が最初の引数で渡す origin がこの ID でなければ終わる（守りではなく、食い違う起動を早く断るため）
 
 ### 7. 守るものと、守らないもの

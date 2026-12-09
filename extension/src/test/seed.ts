@@ -19,6 +19,8 @@ export type Seeded = {
   vaults: { id: string; name: string; items: { id: string; title: string; password: string }[] }[];
   /** 普通のセッションでログインした「別の端末」。 */
   other: OtherDevice;
+  /** Vault の ID → 鍵の世代 1 の Vault Key（常駐エージェントのふりをするテストが包むため）。 */
+  vaultKeys: Record<string, Uint8Array>;
 };
 
 export function loginPayload(title: string, username: string, password: string, urls = ["https://example.com/login"]): ItemPayload {
@@ -170,6 +172,11 @@ export async function seedAccount(baseUrl: string, email: string, password: stri
     masterKdf === null
       ? stage.keyring_v1()
       : stage.keyring_v2(masterKdf.memory_kib, masterKdf.iterations, masterKdf.parallelism, fromBase64Url(masterKdf.salt));
+  // 常駐エージェントのふりをするテストのために、作った Vault Key を取り出せる鍵束をもう 1 つ作る
+  const exporter =
+    masterKdf === null
+      ? stage.keyring_v1()
+      : stage.keyring_v2(masterKdf.memory_kib, masterKdf.iterations, masterKdf.parallelism, fromBase64Url(masterKdf.salt));
   stage.free();
   await api.register(email, kdf, auth, masterKdf);
   await api.login(email, auth, "seed");
@@ -179,6 +186,7 @@ export async function seedAccount(baseUrl: string, email: string, password: stri
   for (const spec of vaults) {
     const id = randomId();
     const wrapped = keyring.create_vault_key(id);
+    exporter.unlock_vault(id, 1n, wrapped);
     const meta = jsonBytes({ name: spec.name, description: "" });
     const vault = await api.createVault({
       id,
@@ -202,5 +210,9 @@ export async function seedAccount(baseUrl: string, email: string, password: stri
     }
     created.push({ id, name: spec.name, items });
   }
-  return { email, password, secretKey, vaults: created, other: new OtherDevice(api, keyring, generation) };
+  exporter.drop_master();
+  const vaultKeys: Record<string, Uint8Array> = {};
+  for (const v of created) vaultKeys[v.id] = exporter.export_vault_key(v.id);
+  exporter.free();
+  return { email, password, secretKey, vaults: created, other: new OtherDevice(api, keyring, generation), vaultKeys };
 }
