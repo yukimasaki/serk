@@ -78,23 +78,26 @@ jobs:
         # MSI が上書きしないことがあるため
         env:
           SERK_FILE_VERSION: ${{ needs.version.outputs.version }}
-        run: cargo build --release --locked -p serk-win-agent --target "$WIN_TARGET" --features webview-ui
+        # ビルドスクリプトの OUT_DIR を次の手順で読むため、JSON のメッセージを cargo-build.json に残す
+        run: |
+          cargo build --release --locked -p serk-win-agent --target "$WIN_TARGET" --features webview-ui \
+            --message-format=json-render-diagnostics > cargo-build.json
       - name: 配るファイルを集める（WebView2 のローダーと第三者ライセンスの一覧を含む）
         run: |
           out=target/x86_64-pc-windows-gnu/release
           mkdir -p dist-win
           cp "$out"/serk-win-agent.exe "$out"/serk-wsl-bridge.exe "$out"/serk-approver.exe dist-win/
-          # webview2-com-sys のビルドが OUT_DIR（build/webview2-com-sys*/…/out）に写したローダー。キャッシュで
-          # 前のビルドのフォルダが残ることがあるので、見つかったものがすべて決めた版（SHA-256）であることを確かめる
-          mapfile -t loaders < <(find "$out/build" -path '*webview2-com-sys*/out/x64/WebView2Loader.dll' -type f)
-          if [ "${#loaders[@]}" -eq 0 ]; then
-            echo "WebView2Loader.dll が見つかりません" >&2
+          # 今回のビルドで webview2-com-sys のビルドスクリプトが写したローダー（その OUT_DIR の x64）だけを使う。
+          # キャッシュに前の版のフォルダが残っていても見ない。決めた版（SHA-256）であることを確かめる
+          mapfile -t out_dirs < <(jq -r 'select(.reason == "build-script-executed"
+              and (.package_id | test("webview2-com-sys"))) | .out_dir' cargo-build.json | sort -u)
+          if [ "${#out_dirs[@]}" -ne 1 ]; then
+            echo "webview2-com-sys の OUT_DIR が 1 つではありません: ${out_dirs[*]}" >&2
             exit 1
           fi
-          for f in "${loaders[@]}"; do
-            echo "$WEBVIEW2_LOADER_SHA256  $f" | sha256sum -c -
-          done
-          cp "${loaders[0]}" dist-win/WebView2Loader.dll
+          loader="${out_dirs[0]}/x64/WebView2Loader.dll"
+          echo "$WEBVIEW2_LOADER_SHA256  $loader" | sha256sum -c -
+          cp "$loader" dist-win/WebView2Loader.dll
           cp installer/THIRD-PARTY-NOTICES.txt dist-win/
       - name: 実行ファイルが WebView2Loader.dll を import していないか
         # ローダーは画面を出すときだけ動的に読み込む。サービスのプロセスに読み込ませない（#67）
