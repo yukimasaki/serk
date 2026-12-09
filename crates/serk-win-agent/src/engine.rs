@@ -1421,7 +1421,9 @@ fn vault_lines(policy: &PolicyConfig, trusted: bool, req: &AccessRequest) -> (Ve
         Some(name) => format!("{}（{}）", f(name), req.vault_id),
         None => req.vault_id.clone(),
     };
-    // ポリシーが未承認なら、どの Vault も都度承認になる（高機密とは限らない）
+    // ポリシーが未承認なら、どの Vault も都度承認になる（高機密とは限らない）。
+    // 承認の画面は、見出しが「高機密」で始まるかで琥珀の印を出し、本文の行を最初の「: 」で名前と値に
+    // 分ける（web/src/approval/body.ts）。見出しや行の名前の書き方を変えたら、そちらも直す
     let scope = if trusted {
         "高機密 Vault の"
     } else {

@@ -1,9 +1,13 @@
-// 承認と解錠の画面（#67）。見た目は最小（ブランドの見た目と部品は PR 6）。
+// 承認と解錠の画面（#67）。WebUI（#93）と同じ M3E の部品とブランドの見た目で描く。
 //
 // 表示する文面は Rust の `show` から受け取り、押したボタンの種類だけを Rust へ送る。承認するか・
-// 窓を閉じるかは Rust が決める。キーの扱いは keys.ts（設計書の 7-1）。
+// 窓を閉じるかは Rust が決める。キーの扱いは keys.ts（設計書の 7-1）、本文の表は body.ts。
 
 import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
+import { Button as M3Button } from "@/components/m3e/button";
+import { Card } from "@/components/m3e/card";
+import { cn } from "@/lib/m3e/cn";
+import { type BodyRow, groupRows, isSensitive } from "./body";
 import { KeyGate } from "./keys";
 import { type Bridge, type Button, parseIncoming } from "./protocol";
 
@@ -141,40 +145,159 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   );
 
   if (view === null) {
-    return <main className="approval" aria-busy="true" />;
+    return <main className="min-h-screen" aria-busy="true" />;
   }
+  const sensitive = isSensitive(view.heading);
+  const groups = groupRows(view.lines);
+  const hasFields = groups.some((g) => g.some((r) => r.kind === "field"));
   return (
-    <main className="approval">
-      <h1>{verifying ? VERIFYING_HEADING : view.heading}</h1>
-      <ul className="lines">
-        {view.lines.map((line, i) =>
-          line === "" ? (
-            <li key={i} className="spacer" aria-hidden="true" />
-          ) : (
-            <li key={i}>{line}</li>
-          ),
+    // 見出しとボタンは常に見せ、本文だけをスクロールする（窓が小さいときも、最初のフォーカスの［拒否］で
+    // 見出しが隠れない）。さらに小さい窓では、ページ全体をスクロールしてボタンに届く（approval.css）
+    <main
+      role="alertdialog"
+      aria-labelledby="approval-heading"
+      aria-describedby={groups.length > 0 ? "approval-body" : undefined}
+      className="flex h-dvh min-h-56 flex-col gap-4 px-5 pt-5 pb-4"
+    >
+      <header className="flex shrink-0 flex-col items-start gap-2">
+        {sensitive && (
+          <p className="inline-flex items-center gap-1.5 rounded-sm bg-sensitive-container py-1 pr-3 pl-2 text-label-large text-on-sensitive-container">
+            <ShieldIcon />
+            高機密
+          </p>
         )}
-      </ul>
-      <div className="actions">
-        <button type="button" data-button="approve" disabled={verifying} onClick={onClick}>
+        <h1 id="approval-heading" aria-live="polite" className="text-title-large text-on-surface">
+          {verifying ? VERIFYING_HEADING : view.heading}
+        </h1>
+      </header>
+      {groups.length > 0 && (
+        <Body groups={groups} framed={hasFields} sensitive={sensitive} />
+      )}
+      <div className="mt-auto flex shrink-0 flex-wrap justify-end gap-2">
+        <M3Button variant="filled" data-button="approve" disabled={verifying} onClick={onClick}>
           {view.approve}
-        </button>
+        </M3Button>
         {view.timed !== null && (
-          <button type="button" data-button="timed" disabled={verifying} onClick={onClick}>
+          <M3Button variant="tonal" data-button="timed" disabled={verifying} onClick={onClick}>
             {view.timed}
-          </button>
+          </M3Button>
         )}
-        <button
+        <M3Button
           key={shown}
-          type="button"
+          variant="outlined"
           data-button="deny"
           disabled={verifying}
           autoFocus
           onClick={onClick}
         >
           {DENY_LABEL}
-        </button>
+        </M3Button>
       </div>
     </main>
+  );
+}
+
+/** 本文。「名前: 値」の行は表にし、空の行で区切ったまとまりは線で分ける。 */
+function Body({
+  groups,
+  framed,
+  sensitive,
+}: {
+  groups: BodyRow[][];
+  framed: boolean;
+  sensitive: boolean;
+}) {
+  const content = groups.map((rows, i) => (
+    <div
+      key={i}
+      className={cn(
+        "flex flex-col gap-2",
+        i > 0 && (framed ? "border-t border-outline-variant pt-3" : "pt-1"),
+      )}
+    >
+      {runs(rows).map((run, j) =>
+        run.kind === "text" ? (
+          <p key={j} className="text-body-large wrap-anywhere text-on-surface-variant">
+            {run.text}
+          </p>
+        ) : (
+          <dl
+            key={j}
+            className="grid grid-cols-[minmax(0,max-content)_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-medium max-[26rem]:grid-cols-1 max-[26rem]:gap-y-0.5"
+          >
+            {run.fields.map((f, k) => (
+              <div key={k} className="contents">
+                <dt className="max-w-52 text-on-surface-variant max-[26rem]:mt-1.5 max-[26rem]:max-w-none max-[26rem]:text-label-medium">
+                  {f.label}
+                </dt>
+                <dd className="m-0 wrap-anywhere text-on-surface">
+                  {sensitive && f.label === "Vault" ? (
+                    <mark className="rounded-xs bg-sensitive-container px-1.5 py-0.5 text-on-sensitive-container [box-decoration-break:clone]">
+                      {f.value}
+                    </mark>
+                  ) : (
+                    f.value
+                  )}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        ),
+      )}
+    </div>
+  ));
+  if (!framed) {
+    return (
+      <section id="approval-body" aria-label="詳細" className="flex min-h-0 flex-col gap-2 overflow-y-auto">
+        {content}
+      </section>
+    );
+  }
+  return (
+    <Card
+      id="approval-body"
+      role="region"
+      aria-label="詳細"
+      variant="filled"
+      size="sm"
+      className="min-h-0 shrink gap-3 overflow-y-auto px-4"
+    >
+      {content}
+    </Card>
+  );
+}
+
+type Run =
+  | { kind: "text"; text: string }
+  | { kind: "fields"; fields: { label: string; value: string }[] };
+
+/** 続く「名前: 値」の行を 1 つの表にまとめる。 */
+function runs(rows: BodyRow[]): Run[] {
+  const out: Run[] = [];
+  for (const row of rows) {
+    if (row.kind === "text") {
+      out.push({ kind: "text", text: row.text });
+      continue;
+    }
+    const last = out[out.length - 1];
+    if (last?.kind === "fields") {
+      last.fields.push({ label: row.label, value: row.value });
+    } else {
+      out.push({ kind: "fields", fields: [{ label: row.label, value: row.value }] });
+    }
+  }
+  return out;
+}
+
+/** 高機密の印のアイコン（盾）。 */
+function ShieldIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      className="size-4.5 shrink-0 fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
+    >
+      <path d="M12 3 5 6v5.5c0 4.2 2.9 7.9 7 9.5 4.1-1.6 7-5.3 7-9.5V6l-7-3zM12 8.5v4M12 15.8v.1" />
+    </svg>
   );
 }
