@@ -153,7 +153,7 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - 承認の鍵を登録していない利用者には、`ping`（`"enrolled":false`）以外のすべてに `not_enrolled` を返す
 - `ping` の結果に `mode`（`service`／`user`）が入る。`status` の `unlock_method` は `signed`
 - `approve_policy` は `unsupported`。ポリシーは利用者が書けないフォルダから読み、MAC を使わずに信頼する。
-  ポリシーを変えるのは `set_policy`（下の「ポリシーの変更」）。`status` の `policy_version` に今の版番号が出る
+  ポリシーを変えるのは `set_policy`（下の「ポリシーの変更」）。`status` の `policy_version` に今の版番号が出る。`policy_present` は、利用者のフォルダに `policy.json` があるか（`enroll --policy` で置いたものを含む。版番号は 0 のまま）
 - `shutdown` はサービスを止めず、その利用者をロックするだけ（`"shutting_down":false`）
 
 ### 登録と自己テスト（開発用）
@@ -301,7 +301,7 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
 - 移行（#45）：`serk agent migrate` は、user モードのエージェントに預けた鍵とポリシーをサービスへ移す。サービスの接続で `ping` し、
   サービスがこの利用者を登録していると答えたときだけ進む（移行のあいだは user モードに切り替えない）。サービスに何か送る前に、
   user モードの `policy.json` の形を確かめ、マスターパスワードと Secret Key（user モードの端末鍵で戻し、戻せなければ聞く）から
-  鍵を作り直してキャッシュの鍵と照らす。ポリシーは、サービスにまだ無い（版 0）ときか `--policy` を指定したときだけ `set_policy` で
+  鍵を作り直してキャッシュの鍵と照らす。ポリシーは、サービスにまだ無い（`status` の `policy_present` が `false`）ときか `--policy` を指定したときだけ `set_policy` で
   送る（`--no-policy` で送らない）。続けてサービスを解錠して鍵を預け、サービスで封印した Secret Key を戻して一致を確かめ、
   `status` で鍵の数を確かめてから、`account.json` を書き、user モードのエージェントをロックしてこのアカウントの鍵を消す。
   消せたら `agent.user_mode_keys` を `false` にする。消せなかったら `true` のまま残し、`serk agent forget --user-mode` を案内する

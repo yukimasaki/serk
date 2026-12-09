@@ -214,6 +214,9 @@ pub struct Status {
     /// サービスモードのポリシーの版番号（`set_policy` で上がる）。user モードと古いサービスは返さない。
     #[serde(default)]
     pub policy_version: Option<u64>,
+    /// サービスモードで、利用者のフォルダに policy.json があるか。user モードと古いサービスは返さない。
+    #[serde(default)]
+    pub policy_present: Option<bool>,
 }
 
 /// `unlock` の結果。

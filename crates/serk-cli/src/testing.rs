@@ -384,6 +384,7 @@ impl Fixture {
             user_mode_keys: true,
             sealed_secret_key: Some("sealed".into()),
             sealed_vault_names: None,
+            sealed_by_service: false,
             stored: cache
                 .vaults
                 .values()
@@ -429,7 +430,8 @@ fn rand_hex() -> String {
 ///   `down-svc`・`down-user` は、`--service` で起動されたとき・されなかったときだけ
 /// - `err-<svc|user>-<cmd>` のファイルがあれば、その中身をエラーのコードにして断る（[`FakeAgent::fail`]）
 /// - `ping`：`--service` で起動され、`not-enrolled` のファイルがあれば `enrolled: false`
-/// - `status`：`key_count` に、同じモードで受けた `store_key` の数、`policy_version` に `policy-version` の中身（無ければ 0）
+/// - `status`：`key_count` に、同じモードで受けた `store_key` の数、`policy_version` に `policy-version` の中身（無ければ 0）、
+///   `policy_present` に `policy-present` の中身（無ければ `false`）
 /// - そのほか：`{"locked":false}`
 pub struct FakeAgent {
     pub dir: PathBuf,
@@ -477,7 +479,8 @@ while IFS= read -r line; do
     status)
       n=$(grep -c "^$mode store_key " '{d}/modelog')
       pv=0; [ -f '{d}/policy-version' ] && pv=$(cat '{d}/policy-version')
-      printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"key_count":%s,"policy_version":%s}}}}\n' "$id" "$n" "$pv" ;;
+      pp=false; [ -f '{d}/policy-present' ] && pp=$(cat '{d}/policy-present')
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"key_count":%s,"policy_version":%s,"policy_present":%s}}}}\n' "$id" "$n" "$pv" "$pp" ;;
     unlock)
       if [ -f '{d}/untrusted' ]; then
         upcoming=true; [ -f '{d}/old-policy' ] && upcoming=false

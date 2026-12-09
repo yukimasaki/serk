@@ -424,6 +424,10 @@ pub struct AgentConfig {
     /// エージェントの端末鍵で暗号化した Vault の名前の一覧（エンベロープ）。
     #[serde(default)]
     pub sealed_vault_names: Option<String>,
+    /// `sealed_secret_key` と `sealed_vault_names` を、サービス（サービスモード）の端末鍵で封印したか。
+    /// `serk agent migrate` を、鍵を預け終えたあとからやり直すときに、サービスの端末鍵を作り直さないため。
+    #[serde(default)]
+    pub sealed_by_service: bool,
     /// エージェントに Vault Key を預けた Vault と、預けたときの世代・版。
     #[serde(default)]
     pub stored: BTreeMap<String, StoredVault>,

@@ -145,6 +145,9 @@ struct Signed {
     /// 今のポリシーの版番号（`policy.version`）。`set_policy` は、確かめてから適用するまでこれを押さえる。
     /// `core` を持ったまま取らない（`set_policy` はこれを持ったまま `core` を取る）。
     policy_version: Mutex<u64>,
+    /// 利用者のフォルダに `policy.json` があるか（`enroll --policy` で置いたものを含む）。`status` の
+    /// `policy_present` で返す。`serk agent migrate` が、既にあるポリシーを上書きしないため。
+    policy_present: std::sync::atomic::AtomicBool,
 }
 
 /// 承認の取り方。
@@ -268,7 +271,7 @@ impl<P: Platform> Service<P> {
     }
 
     /// サービスモードにする（ADR 0011）。`key` は利用者が登録した承認の鍵、`user_sid` はその利用者、
-    /// `policy_version` は読んだポリシーの版番号（`policy.version`）。
+    /// `policy_version` は読んだポリシーの版番号（`policy.version`）、`policy_present` は `policy.json` があったか。
     ///
     /// ポリシーは利用者が書けないフォルダから読んだものとして信頼する。`policy_bytes` は使わない。
     pub fn into_signed(
@@ -276,6 +279,7 @@ impl<P: Platform> Service<P> {
         key: ApprovalKey,
         user_sid: String,
         policy_version: u64,
+        policy_present: bool,
     ) -> Result<Self, String> {
         self.policy_bytes = None;
         self.mode = ApprovalMode::Signed(Box::new(Signed {
@@ -284,6 +288,7 @@ impl<P: Platform> Service<P> {
             instance: new_instance_id()?,
             pending: Mutex::new(PendingTable::default()),
             policy_version: Mutex::new(policy_version),
+            policy_present: std::sync::atomic::AtomicBool::new(policy_present),
         }));
         Ok(self)
     }
@@ -622,6 +627,9 @@ impl<P: Platform> Service<P> {
         let policy_version = self
             .signed()
             .map(|s| *lock_ignoring_poison(&s.policy_version));
+        let policy_present = self
+            .signed()
+            .map(|s| s.policy_present.load(std::sync::atomic::Ordering::SeqCst));
         let now = self.now();
         let mut core = self.core();
         let method = if self.signed().is_some() {
@@ -640,6 +648,8 @@ impl<P: Platform> Service<P> {
                 "policy_trusted": s.policy_trusted,
                 // サービスモードのポリシーの版番号（user モードは null）
                 "policy_version": policy_version,
+                // サービスモードで、利用者のフォルダに policy.json があるか（user モードは null）
+                "policy_present": policy_present,
                 "key_count": s.key_count,
                 "unrestored_keys": s.unrestored_count,
                 "grants": s.grants.iter().map(|(v, op, d)| json!({
@@ -915,6 +925,8 @@ impl<P: Platform> Service<P> {
             return platform_err(id, e);
         }
         *current = new_version;
+        s.policy_present
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.core().replace_config(self.now(), config);
         // 前のポリシーで作った承認の要求（時間付きの許可を提示したものなど）は使わせない
         {
@@ -2640,7 +2652,7 @@ mod tests {
             mock,
             Box::new(move || *now.lock().unwrap()),
         )
-        .into_signed(k.public(), sid.to_string(), 0)
+        .into_signed(k.public(), sid.to_string(), 0, false)
         .unwrap()
     }
 
@@ -2673,7 +2685,7 @@ mod tests {
                 mock.clone(),
                 Box::new(move || *n.lock().unwrap()),
             )
-            .into_signed(key().public(), SID.to_string(), 0)
+            .into_signed(key().public(), SID.to_string(), 0, false)
             .unwrap();
             Self { svc, mock, now }
         }
@@ -3097,6 +3109,17 @@ mod tests {
         }
     }
 
+    /// #45：`status` の `policy_present` は、policy.json が無ければ `false`、`set_policy` で適用したら `true`。
+    #[test]
+    fn status_tells_whether_a_policy_is_present() {
+        let f = Signed::new();
+        f.unlock();
+        let present = || f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["policy_present"].clone();
+        assert_eq!(present(), false);
+        f.set_policy(OPEN_PROD);
+        assert_eq!(present(), true);
+    }
+
     #[test]
     fn set_policy_applies_only_the_signed_body_with_a_new_version() {
         let f = Signed::new();
@@ -3222,7 +3245,7 @@ mod tests {
         let now = Arc::new(Mutex::new(Instant::now()));
         let n = now.clone();
         let svc = Service::with_clock(policy(), None, mock, Box::new(move || *n.lock().unwrap()))
-            .into_signed(key().public(), SID.to_string(), MAX_POLICY_VERSION)
+            .into_signed(key().public(), SID.to_string(), MAX_POLICY_VERSION, false)
             .unwrap();
         let f = Signed {
             svc,
@@ -3432,6 +3455,7 @@ mod tests {
         assert_eq!(code(&v), "unsupported", "{v}");
         assert!(f.mock.st().policy.is_none());
         assert!(f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["policy_version"].is_null());
+        assert!(f.call(r#"{"v":1,"cmd":"status"}"#)["result"]["policy_present"].is_null());
     }
 
     fn table(now: Arc<Mutex<Instant>>) -> (UserTable<Mock>, Mock, Mock) {
