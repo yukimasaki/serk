@@ -64,7 +64,7 @@ export async function startProbePage(): Promise<{ url: string; stop(): Promise<v
 /**
  * ビルドした拡張（.output/chrome-mv3）を写し、e2e だけの設定を足す。
  * - 手元のサーバへの権限を最初から与える（権限を求めるブラウザの画面は、自動では押せないため）
- * - 確かめ用の content script（probe.js）をすべてのページに読み込ませる
+ * - 確かめ用の content script（probe.js）をすべてのページに読み込ませる（製品の content script はそのまま）
  */
 export function prepareExtension(dir: string): string {
   const out = join(dir, "extension");
@@ -73,23 +73,51 @@ export function prepareExtension(dir: string): string {
   const manifestPath = join(out, "manifest.json");
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
   manifest.host_permissions = ["http://127.0.0.1/*"];
-  manifest.content_scripts = [{ matches: ["<all_urls>"], js: ["probe.js"], run_at: "document_start" }];
+  manifest.content_scripts = [
+    ...(manifest.content_scripts ?? []),
+    { matches: ["<all_urls>"], js: ["probe.js"], run_at: "document_start" },
+  ];
   writeFileSync(manifestPath, JSON.stringify(manifest));
   return out;
 }
 
+/**
+ * 写した拡張から service worker を外す（同じ場所に置くので、拡張の ID と保存場所は変わらない）。
+ * service worker が起きて保存場所を絞る前に、content script から読めるかを確かめるため。
+ */
+export function removeBackground(extensionDir: string): () => void {
+  const manifestPath = join(extensionDir, "manifest.json");
+  const original = readFileSync(manifestPath, "utf8");
+  const manifest = JSON.parse(original);
+  delete manifest.background;
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  return () => writeFileSync(manifestPath, original);
+}
+
 export type Browser = { context: BrowserContext; worker: Worker; extensionId: string };
 
+const BROWSER_ARGS = [
+  // 確かめ用のサイト（`*.test`）を手元のサーバに向ける。
+  "--host-resolver-rules=MAP *.test 127.0.0.1",
+  // http のサイトを https に上げ直す試みをしない（確かめ用のサイトは http）。
+  "--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable",
+];
+
 export async function launch(extensionDir: string, userDataDir: string): Promise<Browser> {
-  const context = await chromium.launchPersistentContext(userDataDir, {
-    channel: "chromium",
-    headless: true,
-    args: [`--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
-  });
+  const context = await launchContext(extensionDir, userDataDir);
   let [worker] = context.serviceWorkers();
   worker ??= await context.waitForEvent("serviceworker");
   const extensionId = new URL(worker.url()).host;
   return { context, worker, extensionId };
+}
+
+/** 拡張を読み込んだ Chromium を起こす（service worker を待たない）。 */
+export function launchContext(extensionDir: string, userDataDir: string): Promise<BrowserContext> {
+  return chromium.launchPersistentContext(userDataDir, {
+    channel: "chromium",
+    headless: true,
+    args: [`--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`, ...BROWSER_ARGS],
+  });
 }
 
 export function tempDir(): { path: string; remove(): void } {
