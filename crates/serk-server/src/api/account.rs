@@ -229,16 +229,19 @@ pub async fn switch_master_kdf(
     .bind(user.user_id)
     .fetch_one(&mut *tx)
     .await?;
+    // 旧いラップを置き換えたのと同じトランザクションで、WAL を切り詰める印を書く（コミットの直後に
+    // 落ちても、次の起動で切り詰める）。
+    db::mark_wal_pending(&mut tx).await?;
     tx.commit().await?;
 
     // 旧いラップを WAL のファイルに残さない（ADR 0012 の 8 節）。読み取り中の接続があると待つので、
     // 応答を待たせないよう裏で流す。切り替えはもうコミットしたので、切り詰められなくても応答は
     // 成功にし、ログに残す（定期処理が切り詰め直す）。
     let pool = state.pool.clone();
-    let dirty = state.wal_dirty.clone();
     tokio::spawn(async move {
-        if !db::checkpoint_or_warn(&pool, "第 2 段の切り替え", 1).await {
-            dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Err(err) = db::checkpoint_if_pending(&pool, "第 2 段の切り替え", 1, false).await
+        {
+            tracing::warn!(error = %err, "切り替えのあとの WAL の切り詰めに失敗しました");
         }
     });
     Ok(Json(SwitchedMasterKdf {

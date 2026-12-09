@@ -1179,3 +1179,53 @@ async fn maintenance_layering_waits_for_kdf_slot() {
     serk_server::run_maintenance(&state).await.unwrap();
     assert_eq!(user_row(&pool, &c.email).await.1, 1);
 }
+
+/// 切り替えは、旧いラップを置き換えたのと同じトランザクションで「WAL を切り詰める」印を書く。
+/// 切り詰められないまま（読み取り中の接続がある・プロセスが落ちた）でも印が残り、次の起動で
+/// 切り詰めて印を消す。
+#[tokio::test]
+async fn wal_pending_mark_survives_until_truncated() {
+    let dir = std::env::temp_dir().join(format!(
+        "serk-wal-pending-{}-{}",
+        std::process::id(),
+        db::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pool = db::connect(&format!("sqlite://{}?mode=rwc", dir.join("w.db").display()))
+        .await
+        .unwrap();
+    let plain = start(&pool, None).await;
+    let c = Client::new("wal@example.com");
+    assert_eq!(register(&plain, &c, None).await.status, StatusCode::CREATED);
+    let app = start(&pool, Some(TARGET)).await;
+    let token = login(&app, &c).await;
+    let v1 = c.master_v1();
+    assert_eq!(
+        create_vault(&app, &token, &v1, "a", None).await.0.status,
+        StatusCode::CREATED
+    );
+    let sync = sync_all(&app, &token).await;
+
+    // 読み取りのトランザクションを開いたまま切り替える（切り詰めは終わらない）。
+    let mut reader = pool.begin().await.unwrap();
+    let _: i64 = sqlx::query_scalar("SELECT count(*) FROM vaults")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let res = switch(
+        &app,
+        &token,
+        rewrap_body(&sync, &v1, &c.master_v2(&params), 0, &params),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert!(setting(&pool, "wal_checkpoint_pending").await);
+    reader.rollback().await.unwrap();
+
+    // 次の起動で切り詰め、印を消す。
+    start(&pool, Some(TARGET)).await;
+    assert!(!setting(&pool, "wal_checkpoint_pending").await);
+    pool.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -11,7 +11,6 @@ pub mod verifier;
 pub mod web;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
 use sqlx::SqlitePool;
@@ -32,9 +31,6 @@ pub struct AppState {
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
     /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
     pub verifier_layers: Arc<Vec<Argon2Cost>>,
-    /// 旧い値が WAL に残っているかもしれない（切り詰めに失敗した・定期処理で層を重ねた）。
-    /// 定期処理が見て、切り詰め直す（ADR 0012 の 8 節）。
-    pub wal_dirty: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -82,6 +78,8 @@ impl AppState {
         let kdf_slots = kdf_concurrency(&settings, &layers)?;
         db::apply_verifier_layers(&pool, &layers, None).await?;
         db::vacuum_if_needed(&pool).await?;
+        // 前のプロセスが、旧い値を置き換えたあと切り詰める前に止まっていれば、ここで切り詰める。
+        db::checkpoint_if_pending(&pool, "起動", db::CHECKPOINT_ATTEMPTS, false).await?;
         Ok(Self {
             pool,
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(kdf_slots)),
@@ -89,7 +87,6 @@ impl AppState {
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
             verifier_layers: Arc::new(layers),
-            wal_dirty: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -150,12 +147,9 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
     let layered =
         db::apply_verifier_layers(&state.pool, &state.verifier_layers, Some(&state.kdf_slots))
             .await?;
-    // 旧い値が WAL に残っているかもしれないときだけ、1 回だけ切り詰める（ADR 0012 の 8 節）。
-    if (state.wal_dirty.swap(false, Ordering::SeqCst) || layered > 0)
-        && !db::checkpoint_or_warn(&state.pool, "定期処理", 1).await
-    {
-        state.wal_dirty.store(true, Ordering::SeqCst);
-    }
+    // 旧い値が WAL に残っているかもしれないとき（印があるか、いま層を重ねたとき）だけ、1 回だけ
+    // 切り詰める（ADR 0012 の 8 節）。
+    db::checkpoint_if_pending(&state.pool, "定期処理", 1, layered > 0).await?;
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)

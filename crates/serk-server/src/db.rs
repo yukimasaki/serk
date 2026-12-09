@@ -615,6 +615,44 @@ pub async fn apply_verifier_layers(
 }
 
 const VACUUMED_KEY: &str = "vacuumed_with_secure_delete";
+const WAL_PENDING_KEY: &str = "wal_checkpoint_pending";
+
+/// 「旧い値が WAL に残っているかもしれない」印を書く（ADR 0012 の 8 節）。旧い値を置き換えるのと
+/// 同じトランザクションで書けば、コミットの直後にプロセスが落ちても、印が残って次の起動で切り詰める。
+pub async fn mark_wal_pending(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::Error> {
+    write_setting(tx, WAL_PENDING_KEY, &[1]).await
+}
+
+/// 印があれば（`force` なら印が無くても）WAL を切り詰め、切り詰め終えたら印を消す。終わらなければ
+/// 印を残す（次の定期処理か起動でやり直す）。印を消す書き込みは WAL に入るが、旧い値は含まない。
+pub async fn checkpoint_if_pending(
+    pool: &SqlitePool,
+    what: &str,
+    attempts: u32,
+    force: bool,
+) -> Result<(), sqlx::Error> {
+    let pending: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+            .bind(WAL_PENDING_KEY)
+            .fetch_optional(pool)
+            .await?;
+    if pending.is_none() && !force {
+        return Ok(());
+    }
+    // 先に切り詰め、そのあとで印を書き換える（書き込みのトランザクションを開いたまま切り詰めると、
+    // 自分のロックで切り詰めが進まない）。
+    let truncated = checkpoint_or_warn(pool, what, attempts).await;
+    let mut tx = begin_write(pool).await?;
+    if truncated {
+        sqlx::query("DELETE FROM server_settings WHERE key = ?")
+            .bind(WAL_PENDING_KEY)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        mark_wal_pending(&mut tx).await?;
+    }
+    tx.commit().await
+}
 const VACUUM_PENDING_KEY: &str = "vacuum_pending";
 
 /// DB を作り直し（`VACUUM`）、空きページに残った旧い値を消す（ADR 0012 の 8 節）。
