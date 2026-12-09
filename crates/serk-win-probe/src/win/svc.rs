@@ -36,9 +36,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT,
 };
 use windows::Win32::System::RemoteDesktop::{WTS_CURRENT_SERVER_HANDLE, WTSSendMessageW};
 use windows::Win32::System::Services::{
@@ -58,7 +58,8 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use super::util::{
     INSTALL_DIR_LABEL, OwnedHandle, current_user_sid, last_err, lookup_account_sid,
-    program_data_dir, session_of, token_user_sid, verify_admin_only, win_err, with_timeout,
+    program_data_dir, session_of, token_session_id, token_user_sid, verify_admin_only, win_err,
+    with_timeout,
 };
 use super::{EXE_NAME, KEY_NAME, PIPE_NAME, SERVICE_ACCOUNT, SERVICE_NAME};
 use crate::report::{Report, Verdict};
@@ -853,23 +854,28 @@ fn handle_client(h: &OwnedHandle) {
             _ => break,
         }
     }
-    let mut pid = 0u32;
-    // SAFETY: h は接続済みのパイプ
-    let _ = unsafe { GetNamedPipeClientProcessId(h.0, &mut pid) };
-    let session = session_of(pid);
+    let client = client_token_info(h);
     let mut out = String::new();
     match String::from_utf8_lossy(&req).trim() {
         "info" => {
             out.push_str(SELF_INFO.get().map(String::as_str).unwrap_or(""));
-            out.push_str(&format!("client_sid: {}\n", client_sid(h)));
-            match &session {
-                Ok(s) => out.push_str(&format!("client_session: {s}\n")),
-                Err(e) => out.push_str(&format!("client_session: error {e}\n")),
+            match &client {
+                Ok((sid, session)) => {
+                    out.push_str(&format!("client_sid: {sid}\n"));
+                    match session {
+                        Ok(s) => out.push_str(&format!("client_session: {s}\n")),
+                        Err(e) => out.push_str(&format!("client_session: error {e}\n")),
+                    }
+                }
+                Err(e) => {
+                    out.push_str(&format!("client_sid: error {e}\n"));
+                    out.push_str(&format!("client_session: error {e}\n"));
+                }
             }
         }
-        "msg" => match session {
-            Ok(s) => out.push_str(&format!("msg_result: {}\n", send_message(s))),
-            Err(e) => out.push_str(&format!("msg_result: error {e}\n")),
+        "msg" => match &client {
+            Ok((_, Ok(s))) => out.push_str(&format!("msg_result: {}\n", send_message(*s))),
+            Ok((_, Err(e))) | Err(e) => out.push_str(&format!("msg_result: error {e}\n")),
         },
         _ => out.push_str("error: unknown request\n"),
     }
@@ -884,12 +890,16 @@ fn handle_client(h: &OwnedHandle) {
     }
 }
 
-/// 接続元を識別レベルで偽装し、そのトークンのユーザーの SID を読む。
-fn client_sid(h: &OwnedHandle) -> String {
+/// 接続元を偽装し、そのトークンのユーザーの SID とセッション ID を読む。
+///
+/// セッションは接続元のプロセスからではなく、トークンから読む（サービスは利用者のプロセスを
+/// 開けないため。`ProcessIdToSessionId` はアクセス拒否になる）。トークンを開けなければ `Err`、
+/// SID は読めたがセッションを読めなければ、2 つ目に `Err` を入れる。
+fn client_token_info(h: &OwnedHandle) -> Result<(String, Result<u32, String>), String> {
     // SAFETY: 偽装したら、結果にかかわらず必ず RevertToSelf する。戻せなければプロセスを止める
     unsafe {
         if let Err(e) = ImpersonateNamedPipeClient(h.0) {
-            return format!("error {}", win_err("ImpersonateNamedPipeClient", &e));
+            return Err(win_err("ImpersonateNamedPipeClient", &e));
         }
         let mut token = HANDLE::default();
         let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
@@ -897,13 +907,14 @@ fn client_sid(h: &OwnedHandle) -> String {
             std::process::abort();
         }
         if let Err(e) = opened {
-            return format!("error {}", win_err("OpenThreadToken", &e));
+            return Err(win_err("OpenThreadToken", &e));
         }
         let token = OwnedHandle(token);
-        match token_user_sid(token.0) {
+        let sid = match token_user_sid(token.0) {
             Ok(sid) => sid.to_sddl(),
             Err(e) => format!("error {e}"),
-        }
+        };
+        Ok((sid, token_session_id(token.0)))
     }
 }
 

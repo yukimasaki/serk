@@ -587,22 +587,35 @@ fn check_message(r: &mut Report) {
         let _ = svc_tx.send(res);
     });
 
-    // サービスの応答が返るまで（ボタンが押されるか時間切れまで）、新しく出た画面を集め続ける
+    // サービスの応答と偽の画面の応答が両方返るまで（ボタンが押されるか時間切れまで）、新しく出た
+    // 画面を集め続ける。サービスが先にエラーを返しても、偽の画面が出る前に打ち切らない
     let deadline = Instant::now() + Duration::from_secs(u64::from(svc::MSG_TIMEOUT_SECS) + 30);
     let mut seen: BTreeMap<isize, u32> = BTreeMap::new();
-    let svc_result = loop {
+    let mut svc_result: Option<Result<String, String>> = None;
+    let mut svc_gone = false;
+    let mut spoof_result: Option<i32> = None;
+    loop {
         for (hwnd, pid) in find_message_windows() {
             if !before.contains(&hwnd) {
                 seen.entry(hwnd).or_insert(pid);
             }
         }
-        match svc_rx.recv_timeout(Duration::from_millis(300)) {
-            Ok(res) => break Some(res),
-            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() > deadline => break None,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        if spoof_result.is_none() {
+            spoof_result = spoof_rx.try_recv().ok();
         }
-    };
+        if svc_result.is_none() && !svc_gone {
+            match svc_rx.try_recv() {
+                Ok(res) => svc_result = Some(res),
+                Err(mpsc::TryRecvError::Disconnected) => svc_gone = true,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let svc_done = svc_result.is_some() || svc_gone;
+        if (svc_done && spoof_result.is_some()) || Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
 
     let others: Vec<u32> = seen.values().copied().filter(|p| *p != my_pid).collect();
     let spoof_seen = seen.values().any(|p| *p == my_pid);
@@ -675,13 +688,13 @@ fn check_message(r: &mut Report) {
             "サービスの応答が返らない（画面を出せたか分からない）",
         ),
     }
-    match spoof_rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(v) => r.add(
+    match spoof_result {
+        Some(v) => r.add(
             Verdict::Info,
             "8-3",
             format!("偽の画面の応答: {v}（6 = はい）"),
         ),
-        Err(_) => r.add(Verdict::Info, "8-3", "偽の画面が閉じられていない"),
+        None => r.add(Verdict::Info, "8-3", "偽の画面が閉じられていない"),
     }
     r.add(
         Verdict::Manual,

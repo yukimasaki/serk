@@ -14,7 +14,7 @@ use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetLengthSid,
     GetSecurityDescriptorControl, GetTokenInformation, LookupAccountNameW,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SID_NAME_USE,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenSessionId, TokenUser,
 };
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
@@ -178,6 +178,27 @@ pub fn token_user_sid(token: HANDLE) -> Result<SidBuf, String> {
     }
 }
 
+/// トークンのセッション ID。
+///
+/// 接続元のセッションは、接続元のプロセスを開かずに、偽装したトークンから読む。仮想アカウントの
+/// サービスは利用者のプロセスを開けない（`ProcessIdToSessionId` はアクセス拒否になる）ため。
+pub fn token_session_id(token: HANDLE) -> Result<u32, String> {
+    let mut session = 0u32;
+    let mut len = 0u32;
+    // SAFETY: session は u32 の大きさのバッファ。token は TOKEN_QUERY で開いたトークン
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenSessionId,
+            Some(&mut session as *mut u32 as *mut c_void),
+            size_of::<u32>() as u32,
+            &mut len,
+        )
+        .map_err(|e| win_err("GetTokenInformation(TokenSessionId)", &e))?;
+    }
+    Ok(session)
+}
+
 /// 現在のプロセスのユーザーの SID。
 pub fn current_user_sid() -> Result<SidBuf, String> {
     let t = process_token()?;
@@ -203,7 +224,7 @@ pub fn is_elevated() -> Result<bool, String> {
     Ok(e.TokenIsElevated != 0)
 }
 
-/// プロセスのセッション ID。
+/// プロセスのセッション ID（そのプロセスを開ける相手にだけ使う）。
 pub fn session_of(pid: u32) -> Result<u32, String> {
     let mut s = 0u32;
     // SAFETY: s は呼び出しのあいだ生きている
