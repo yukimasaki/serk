@@ -33,6 +33,8 @@ pub struct SyncOutcome {
     pub deleted: usize,
     /// 410 のため全件を取り直した。
     pub full_resync: bool,
+    /// 最後のページの Master Key の世代（ADR 0012 の 6-1）。サーバが返さなければ `None`。
+    pub master_key_generation: Option<i64>,
 }
 
 /// 1 ページ分の変更をキャッシュと確認済みの版番号に当てる。
@@ -116,6 +118,7 @@ pub fn sync(
             other => other?,
         };
         continuation = page.continuation.take();
+        outcome.master_key_generation = page.master_key_generation;
         let more = page.has_more;
         apply_page(&mut work, &mut work_known, page, &mut outcome)?;
         outcome.pages += 1;
@@ -270,6 +273,7 @@ mod tests {
         SyncPage {
             cursor,
             has_more: false,
+            master_key_generation: None,
             continuation: None,
             vaults: vec![],
             items: vec![],

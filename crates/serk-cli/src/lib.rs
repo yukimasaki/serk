@@ -19,6 +19,7 @@ pub mod json;
 pub mod keyring;
 pub mod keys;
 pub mod manifest;
+pub mod masterkdf;
 pub mod output;
 pub mod prompt;
 pub mod resolver;
@@ -31,6 +32,8 @@ pub mod uri;
 
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod kdf_tests;
 #[cfg(test)]
 mod testing;
 

@@ -17,6 +17,7 @@ use serk_core::{Envelope, ItemPayload, MasterKey, SymmetricKey};
 use zeroize::Zeroizing;
 
 use crate::agent::{AgentError, Kind, Link};
+use crate::masterkdf::Masters;
 use crate::state::{AgentConfig, CachedVault, Home, StoredVault};
 
 /// エージェントの端末鍵の `key_id`。
@@ -62,7 +63,10 @@ pub enum Keys {
 }
 
 pub struct LocalKeys {
-    master: MasterKey,
+    /// 世代ごとの Master Key（新しい世代から順に試す。ADR 0012 の 6-1）。
+    masters: Masters,
+    /// 鍵束の Master Key に、サーバの今の世代が無い（ほかの端末が第 2 段を切り替えた）。
+    stale: bool,
     /// [`open_vault_key`] を通して取り出した鍵と、そのときのラップ済み鍵（同じものにだけ使い回す）。
     vault_keys: HashMap<String, (OpenedAs, SymmetricKey)>,
     /// 確認済みの鍵の世代を読み書きする状態のフォルダ（[`open_vault_key`] に渡す）。
@@ -124,12 +128,23 @@ impl OpenedAs {
 
 impl LocalKeys {
     pub fn new(master: MasterKey) -> Self {
+        Self::from_masters(Masters::single(0, master))
+    }
+
+    pub fn from_masters(masters: Masters) -> Self {
         Self {
-            master,
+            masters,
+            stale: false,
             vault_keys: HashMap::new(),
             home: None,
             known: KnownEpochs::default(),
         }
+    }
+
+    /// 鍵束の Master Key に、サーバの今の世代が無いことを知らせる（取り出せなかったときの案内）。
+    pub fn with_stale(mut self, stale: bool) -> Self {
+        self.stale = stale;
+        self
     }
 
     /// Vault Key を取り出せたら、その鍵の世代を確認済みとして `home` に残す（ADR 0013）。
@@ -149,7 +164,15 @@ impl LocalKeys {
         // （同期で替わった、作り直された）は、取り出しからやり直す。
         let opened = OpenedAs::of(vault);
         if self.vault_keys.get(&vault.id).map(|(o, _)| o) != Some(&opened) {
-            let key = open_vault_key(self.home.as_ref(), &self.master, vault)?;
+            let key = match open_vault_key_any(self.home.as_ref(), &self.masters, vault) {
+                Ok(key) => key,
+                Err(e) if self.stale => {
+                    return Err(e.context(
+                        "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してください",
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
             self.vault_keys.insert(vault.id.clone(), (opened, key));
         }
         self.vault_keys
@@ -180,6 +203,30 @@ pub fn open_vault_key(
     // 残す。残さないと、そのあとの同期で古い世代の鍵を断れない。
     note_vault_epoch(home, vault);
     Ok(key)
+}
+
+/// [`open_vault_key`] を、世代ごとの Master Key で順に試す（ADR 0012 の 6-1）。
+///
+/// 切り替えをまたいだ同期で、キャッシュの Vault ごとに、どの世代の Master Key でラップしたものかが
+/// 違いうる。新しい世代から順に試し、どれでも取り出せなければ候補を試す。照合と記録は
+/// [`open_vault_key`] と同じ。
+pub fn open_vault_key_any(
+    home: Option<&Home>,
+    masters: &Masters,
+    vault: &CachedVault,
+) -> anyhow::Result<SymmetricKey> {
+    check_vault_epoch(home, vault)?;
+    let mut last = None;
+    for master in masters.iter() {
+        match unwrap_vault_key(master, vault) {
+            Ok(key) => {
+                note_vault_epoch(home, vault);
+                return Ok(key);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("Master Key がありません")))
 }
 
 /// [`open_vault_key`] の照合だけを行う（エージェントに預けた鍵を使う前。鍵を取り出さない）。
@@ -320,7 +367,7 @@ impl AgentKeys {
     fn ensure_current_key(&mut self, vault: &CachedVault) -> anyhow::Result<()> {
         self.check_epoch(vault)?;
         anyhow::ensure!(
-            self.stored.get(&vault.id) == Some(&StoredVault::of(vault)),
+            self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)),
             "エージェントに預けた Vault {} の鍵が古いか、まだ預けていません（作り直されたか、鍵が変わりました）。\
              `serk unlock` で預け直してから、もう一度実行してください",
             vault.id
@@ -330,7 +377,7 @@ impl AgentKeys {
 
     /// 預けたときから世代・版が変わっていない Vault の名前。
     fn current_name(&mut self, vault: &CachedVault) -> anyhow::Result<Option<String>> {
-        if self.stored.get(&vault.id) != Some(&StoredVault::of(vault)) {
+        if !self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)) {
             return Ok(None);
         }
         Ok(self.names()?.get(&vault.id).cloned())
@@ -636,6 +683,7 @@ mod tests {
                 generation: 1,
                 key_epoch: 1,
                 version: 1,
+                metadata: None,
             },
         );
         let link = Link::new(
@@ -673,6 +721,7 @@ mod tests {
                 generation: 1,
                 key_epoch: 1,
                 version: 1,
+                metadata: None,
             },
         );
         // 名前の一覧を引きに行けば、ブリッジが無いので起動に失敗する。
