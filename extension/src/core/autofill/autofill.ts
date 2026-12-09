@@ -68,16 +68,16 @@ export const PAGE_CHANGED = "ページが移動したため、入力しません
 export const PAGE_MISMATCH = "このページの URL がログイン情報の URL と一致しないため、入力しませんでした。";
 export const DESTINATION_MISMATCH = "送信先がログイン情報の URL と一致しないため、入力しませんでした。";
 export const DESTINATION_CHANGED = "送信先が変わったため、入力しませんでした。";
-export const FIELD_MISSING = "入力欄が見つからないため、入力しませんでした。";
+export const FIELD_MISSING = "入力フィールドが見つからないため、入力しませんでした。";
 export const ITEM_MISSING = "ログイン情報が見つかりません。";
 export const NOT_SUBMITTED: Record<string, string> = {
   noForm: "入力しました。サイトのボタンで送信してください。",
   noAction: "入力しました。サイトのボタンで送信してください。",
-  insecure: "入力しました。送信先が暗号化されていない接続（http）のため、送信していません。",
-  insecureChanged: "入力しました。送信先が暗号化されていない接続（http）に変わったため、送信していません。",
-  method: "入力しました。POST 以外のフォームのため、送信していません。",
+  insecure: "入力しました。送信先が http のため、送信していません。",
+  insecureChanged: "入力しました。送信先が http に変わったため、送信していません。",
+  method: "入力しました。サイトのボタンで送信してください。",
   destinationChanged: "入力しました。送信先が変わったため、送信していません。",
-  unsupported: "入力しました。このフォームは拡張から送信できないため、送信していません。",
+  unsupported: "入力しました。サイトのボタンで送信してください。",
 };
 
 type ChainEntry = { frameId: number; documentId: string; url: string };

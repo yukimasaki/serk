@@ -56,7 +56,7 @@ describe("App", () => {
     expect(b.hosts).toEqual(["https://serk.example.com"]);
     expect(b.sent.find((r) => r.type === "login")).toMatchObject({ serverUrl: "https://serk.example.com", reselect: true });
     // 高機密の Vault を選ばないよう示す。
-    expect(screen.getByText(/高機密のアイテム/)).toBeInTheDocument();
+    expect(screen.getByText(/ログイン情報の Vault だけを選択/)).toBeInTheDocument();
   });
 
   it("選ぶ画面で、選んだ Vault の ID を送る", async () => {
@@ -70,18 +70,18 @@ describe("App", () => {
     // 高機密の Vault には印を出す（#125）
     expect(screen.getByLabelText("本番（高機密）")).not.toBeChecked();
     // 印のある Vault を選ぶと注意を出し、読み上げの説明にもつなぐ。選べるまま（#142）
-    expect(screen.queryByText(/乗っ取られた/)).toBeNull();
+    expect(screen.queryByText(/乗っ取られると/)).toBeNull();
     const prod = screen.getByLabelText("本番（高機密）");
     fireEvent.click(prod);
     expect(prod).toBeChecked();
-    expect(prod).toHaveAccessibleDescription("拡張で使うと、拡張が乗っ取られたときにこの Vault のアイテムも読まれます。");
+    expect(prod).toHaveAccessibleDescription("拡張が乗っ取られると、この Vault のアイテムも読まれます");
     // 印の無い Vault には出さない。外すと消える
     expect(screen.getByLabelText("ログイン情報")).not.toHaveAttribute("aria-describedby");
     // 入れ物（aria-live）は、文を出し入れしても残す
-    const live = screen.getByText(/乗っ取られた/).parentElement!;
+    const live = screen.getByText(/乗っ取られると/).parentElement!;
     expect(live).toHaveAttribute("aria-live", "polite");
     fireEvent.click(prod);
-    expect(screen.queryByText(/乗っ取られた/)).toBeNull();
+    expect(screen.queryByText(/乗っ取られると/)).toBeNull();
     expect(live).toBeInTheDocument();
     expect(prod).not.toHaveAttribute("aria-describedby");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
@@ -120,7 +120,7 @@ describe("App", () => {
       expect(b.sent.at(-1)).toEqual({ type: "fill", candidateId: "c1" });
     });
 
-    it("求めているあいだは「一致しない」と出さず、求めたあとに出す", async () => {
+    it("求めているあいだは「確認中…」を出し、求めたあとに消す", async () => {
       let resolve: (r: Response) => void = () => undefined;
       const b = bridge(() => ({ ok: true, view: unlocked() }));
       b.send = vi.fn(async (req: Request): Promise<Response> => {
@@ -130,9 +130,8 @@ describe("App", () => {
       });
       render(<App bridge={b} />);
       expect(await screen.findByText("確認中…")).toBeInTheDocument();
-      expect(screen.queryByText("一致するログイン情報はありません。")).toBeNull();
       resolve({ ok: true, view: unlocked() });
-      expect(await screen.findByText("一致するログイン情報はありません。")).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByText("確認中…")).toBeNull());
     });
 
     it("入れたが送らなかったときは、閉じずに理由を出す。http なら印を出す", async () => {
@@ -153,7 +152,7 @@ describe("App", () => {
     it("「入力のみ」を変えると保存し、候補を求め直す", async () => {
       const b = bridge(() => ({ ok: true, view: unlocked() }));
       render(<App bridge={b} />);
-      fireEvent.click(await screen.findByLabelText("Example：入力のみ（送信しない）"));
+      fireEvent.click(await screen.findByLabelText("入力のみ（Example）"));
       await waitFor(() => expect(b.sent.filter((r) => r.type === "candidates")).toHaveLength(2));
       expect(b.sent).toContainEqual({ type: "setItemOptions", vaultId: "v1", itemId: "i1", fillOnly: true, hostOnly: false });
     });
@@ -179,7 +178,7 @@ describe("App", () => {
     render(<App bridge={b} />);
     fireEvent.click(await screen.findByRole("button", { name: "Windows Hello でロックを解除" }));
     expect(await screen.findByText("d19b f3f0 8278 2c87", {}, { timeout: 3000 })).toBeInTheDocument();
-    expect(screen.getByText(/承認の画面の「受取先の指紋」と同じときだけ/)).toBeInTheDocument();
+    expect(screen.getByText(/承認の画面と同じ指紋のときだけ/)).toBeInTheDocument();
     release({ ok: true, view: view({ status: "unlocked", agent: "connected" }) });
     await waitFor(() => expect(screen.queryByText("d19b f3f0 8278 2c87")).toBeNull());
   });
@@ -245,9 +244,9 @@ describe("App", () => {
     render(<App bridge={b} />);
     const prod = await screen.findByLabelText("本番（高機密）");
     expect(prod).toBeChecked();
-    expect(prod).toHaveAccessibleDescription("拡張で使うと、拡張が乗っ取られたときにこの Vault のアイテムも読まれます。");
+    expect(prod).toHaveAccessibleDescription("拡張が乗っ取られると、この Vault のアイテムも読まれます");
     fireEvent.click(prod);
-    expect(screen.queryByText(/乗っ取られた/)).toBeNull();
+    expect(screen.queryByText(/乗っ取られると/)).toBeNull();
     expect(prod).not.toHaveAttribute("aria-describedby");
   });
 });

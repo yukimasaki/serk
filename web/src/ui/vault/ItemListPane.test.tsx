@@ -127,7 +127,7 @@ describe("ItemListPane のキーボード操作", () => {
   it("ゴミ箱では、コピーのボタンとタグのチップを出さない", () => {
     renderPane({ inTrash: true, onNew: undefined });
     expect(screen.queryByRole("button", { name: /をコピー/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("group", { name: "タグで絞り込み" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "タグでフィルター" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "新規アイテム" })).not.toBeInTheDocument();
   });
 });

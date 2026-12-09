@@ -93,10 +93,10 @@ export type Snapshot = {
 };
 
 /** ほかの端末が第 2 段を切り替えたので、ロックしてパスワードを聞き直すときの理由。 */
-export const KEY_SETTINGS_CHANGED = "ほかの端末で鍵の設定が変わりました。マスターパスワードを入力してロックを解除してください。";
+export const KEY_SETTINGS_CHANGED = "ほかの端末で鍵の設定が変わりました。";
 
 /** 保留中の Vault Key のローテーションがあって、第 2 段の切り替えを見送ったときの案内。 */
-export const ROTATION_PENDING_NOTICE = "Vault の鍵のローテーションが途中なので、鍵導出の切り替えを見送りました";
+export const ROTATION_PENDING_NOTICE = "鍵のローテーションが完了していない Vault があります";
 
 /** 利用者に見せるエラー。`message` をそのまま画面に出す。 */
 /** 1 回の同期で、410 を受けて全件の取り直しを始める回数の上限。 */
@@ -114,7 +114,7 @@ export class ConflictError extends UserError {
 
 const COLLATOR = new Intl.Collator("ja");
 
-const CONFLICT_MESSAGE = "ほかの端末で変更されたため、最新の内容を読み込みました。";
+const CONFLICT_MESSAGE = "ほかの端末で変更されたため、実行できませんでした。";
 
 /** 同期のページと Master Key の世代が合わず、ページを取り直す回数の上限（1 回の同期あたり）。 */
 const MAX_GENERATION_REFETCHES = 3;
@@ -672,7 +672,7 @@ export class VaultSession {
           // なるので、最初からやり直す。
           if (resyncs >= MAX_FULL_RESYNCS) {
             throw new UserError(
-              `サーバが全件の取り直しを ${resyncs} 回続けて断ったので、同期を止めました。しばらくしてから同期し直してください。`,
+              "同期に失敗しました。",
             );
           }
           resyncs += 1;
@@ -696,7 +696,7 @@ export class VaultSession {
         // 同じカーソルから取り直す。
         if (page.master_key_generation !== this.master.generation) {
           if (++refetches > MAX_GENERATION_REFETCHES) {
-            throw new UserError("ほかの端末で鍵の設定が変わり続けたため、同期を止めました。しばらくしてから同期し直してください。");
+            throw new UserError("同期に失敗しました。");
           }
           continue;
         }
@@ -1356,7 +1356,7 @@ export class VaultSession {
           throw new ConflictError("鍵のローテーションのあいだに Vault が変わりました。もう一度実行してください。");
         }
         const status = await this.api.rotation(vaultId);
-        if (!status) throw new UserError("鍵のローテーションが取りやめられました。");
+        if (!status) throw new UserError("鍵のローテーションはキャンセルされました。");
         if (status.rotation_id !== rotationId) {
           throw new ConflictError("ほかの端末がこの Vault の鍵のローテーションを始め直しました。もう一度実行してください。");
         }
@@ -1369,7 +1369,7 @@ export class VaultSession {
       }
       if (!done) {
         throw new ConflictError(
-          "鍵のローテーションのあいだにアイテムが変わり続けたため、切り替えられませんでした。もう一度実行すると続きから行います。",
+          "鍵のローテーションのあいだにアイテムが変更され続けたため、完了できませんでした。もう一度実行してください。",
         );
       }
       // 切り替えの応答が、頼んだ Vault・次の鍵の世代・このローテーションの新しい鍵かを、
@@ -1379,7 +1379,7 @@ export class VaultSession {
         done.key_epoch === nextEpoch &&
         (await keyring.rotationMatches(handle, vaultId, nextEpoch, done.wrapped_key));
       if (!matches) {
-        throw new UserError("サーバの切り替えの応答が、頼んだ鍵のローテーションと合いません。");
+        throw new UserError("鍵のローテーションに失敗しました。");
       }
       this.knownRevisions.noteVault(vaultId, nextEpoch, done.version);
     } finally {

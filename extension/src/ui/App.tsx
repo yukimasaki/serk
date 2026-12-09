@@ -327,9 +327,7 @@ function SelectForm(props: { view: View; busy: boolean; onSubmit: (ids: string[]
       }}
     >
       <h2 className="mb-1 text-sm font-semibold">拡張で使う Vault</h2>
-      <p className="mb-2 rounded bg-amber-50 p-2 text-xs text-amber-900">
-        サイトのログイン情報の Vault だけを選んでください。本番の API キーやリカバリーコードなど、高機密のアイテムを入れた Vault は選ばないでください。
-      </p>
+      <p className="mb-2 rounded bg-amber-50 p-2 text-xs text-amber-900">サイトのログイン情報の Vault だけを選択してください</p>
       {props.view.candidates.length === 0 && <p className="mb-2 text-sm">Vault がありません。</p>}
       <ul className="mb-3">
         {props.view.candidates.map((c) => {
@@ -384,13 +382,12 @@ function AgentUnlock(props: { view: View; busy: boolean; onUnlock: () => void })
   return (
     <div aria-label="ロックを解除">
       <p className="mb-2 text-sm">{props.view.email}</p>
-      <p className="mb-2 text-sm">{connected ? "Windows の常駐エージェント：接続中" : "Windows の常駐エージェント：未接続"}</p>
+      <p className="mb-2 text-sm">{connected ? "常駐エージェントに接続中" : "常駐エージェントに未接続"}</p>
       {fingerprint && (
         <div className="mb-2 text-sm" role="status">
-          <p>
-            受取先の指紋: <span className="font-mono">{fingerprint}</span>
-          </p>
-          <p>承認の画面の「受取先の指紋」と同じときだけ、［解錠］を押してください。</p>
+          <p className="text-xs text-gray-600">受取先の指紋</p>
+          <p className="font-mono">{fingerprint}</p>
+          <p className="mt-1">承認の画面と同じ指紋のときだけ［解錠］を押してください</p>
         </div>
       )}
       <button className={button} type="button" disabled={props.busy} onClick={props.onUnlock}>
@@ -431,13 +428,12 @@ function UnlockForm(props: { view: View; busy: boolean; onSubmit: (password: str
 }
 
 function Matches(props: { matches: MatchView[]; checked: boolean; busy: boolean; onFill: (id: string) => void }) {
+  if (props.checked && props.matches.length === 0) return null;
   return (
     <section className="mb-3" aria-label="このページのログイン情報">
       <h2 className="mb-1 text-sm font-semibold">このページのログイン情報</h2>
       {!props.checked ? (
         <p className="text-sm text-gray-600">確認中…</p>
-      ) : props.matches.length === 0 ? (
-        <p className="text-sm text-gray-600">一致するログイン情報はありません。</p>
       ) : (
         <ul aria-label="候補">
           {props.matches.map((m, i) => (
@@ -483,7 +479,8 @@ function Unlocked(props: {
         {view.vaults.map((v) => (
           <li key={v.id} className="text-sm">
             {v.name ?? "（名前なし）"}
-            {v.sensitive && <SensitiveMark className="mx-1" />}：{v.itemCount} 件{v.state !== "ok" && <span className="ml-1 text-amber-800">（{stateLabel[v.state]}）</span>}
+            {v.sensitive && <SensitiveMark className="ml-1" />}
+            <span className="ml-2 text-gray-600">{v.itemCount} 件</span>{v.state !== "ok" && <span className="ml-1 text-amber-800">（{stateLabel[v.state]}）</span>}
           </li>
         ))}
       </ul>
@@ -507,7 +504,7 @@ function Unlocked(props: {
                     type="checkbox"
                     checked={i.fillOnly}
                     disabled={busy}
-                    aria-label={`${i.title}：入力のみ（送信しない）`}
+                    aria-label={`入力のみ（${i.title}）`}
                     onChange={(e) => props.onOptions({ type: "setItemOptions", vaultId: i.vaultId, itemId: i.id, fillOnly: e.target.checked, hostOnly: i.hostOnly })}
                   />
                   入力のみ
@@ -517,7 +514,7 @@ function Unlocked(props: {
                     type="checkbox"
                     checked={i.hostOnly}
                     disabled={busy}
-                    aria-label={`${i.title}：ホストが完全に一致するときだけ`}
+                    aria-label={`ホストの完全一致のみ（${i.title}）`}
                     onChange={(e) => props.onOptions({ type: "setItemOptions", vaultId: i.vaultId, itemId: i.id, fillOnly: i.fillOnly, hostOnly: e.target.checked })}
                   />
                   ホストの完全一致のみ
@@ -563,7 +560,7 @@ function Unlocked(props: {
 }
 
 /** 高機密の Vault を拡張で使うと選んだときの注意（#142。ADR 0014 の 2（選べるまま）・5（拡張の中の鍵））。 */
-const SENSITIVE_WARNING = "拡張で使うと、拡張が乗っ取られたときにこの Vault のアイテムも読まれます。";
+const SENSITIVE_WARNING = "拡張が乗っ取られると、この Vault のアイテムも読まれます";
 
 /**
  * 高機密の Vault の印（#125）。WebUI と承認の画面（#133）と同じ琥珀の色（`sensitive` のトークン、#93）。

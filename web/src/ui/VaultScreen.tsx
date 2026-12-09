@@ -37,7 +37,7 @@ type Notice = { tone: "info" | "error"; text: string } | null;
 function errorText(err: unknown): string {
   if (err instanceof UserError) return err.message;
   if (err instanceof TypeError) return "サーバに接続できません。";
-  return "エラーが発生しました。もう一度やり直してください。";
+  return "エラーが発生しました。";
 }
 
 export function VaultScreen({
@@ -409,7 +409,7 @@ export function VaultScreen({
                 );
                 if (ok) {
                   replacePanel(from, { kind: "view", vaultId: from.vaultId, itemId: from.itemId });
-                  // 押した［この版に復元］は消えるので、詳細の［履歴］へフォーカスを移す
+                  // 押した［このバージョンに復元］は消えるので、詳細の［履歴］へフォーカスを移す
                   setDetailFocus((n) => n + 1);
                 }
               }}
@@ -435,7 +435,7 @@ export function VaultScreen({
                   setDetailFocus((n) => n + 1);
               }}
               onPurge={async () => {
-                if (!window.confirm("完全に削除しますか？履歴も削除され、元に戻せません。")) return;
+                if (!window.confirm("完全に削除しますか？元に戻せません。")) return;
                 const from = panel;
                 const ok = await run(() => session.purgeItem(current.vaultId, current.id), "完全に削除しました。");
                 // 削除を待つあいだに別の画面を開いていたら、そのままにする

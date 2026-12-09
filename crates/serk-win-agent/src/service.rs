@@ -2033,7 +2033,7 @@ mod tests {
             p.contains("解錠中は承認なしの Vault（全 1 件）: v1（申告: dev）"),
             "{p}"
         );
-        assert!(p.contains("うちこのあと預ける Vault: 1 件"), "{p}");
+        assert!(p.contains("うちこのあと預ける Vault（申告）: 1 件"), "{p}");
     }
 
     #[test]
@@ -2771,7 +2771,7 @@ mod tests {
             "{m}"
         );
         assert!(m.contains("一覧に無い端末鍵（あとから預ける端末鍵を含む）: 解錠中は承認なし"));
-        assert!(m.contains("「申告」の名前は CLI が送った値で"), "{m}");
+        assert!(m.contains("「申告」の名前は未確認"), "{m}");
     }
 
     #[test]
@@ -3061,7 +3061,7 @@ mod tests {
             "{v}"
         );
         let scope = f.prompts().last().unwrap().timed.clone().unwrap().scope;
-        assert!(scope.contains("鍵の削除は含まない"), "{scope}");
+        assert!(scope.contains("ほかの接続からの要求にも適用"), "{scope}");
         // 許可の期限内でも、鍵の削除は毎回承認を求める（承認しなければ消さない）
         let n = f.prompts().len();
         let line = r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#;

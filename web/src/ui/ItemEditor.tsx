@@ -152,7 +152,7 @@ export function ItemEditor({
       <fieldset className="flex min-w-0 flex-col gap-4 px-4 pt-2 pb-8 @min-[480px]:px-6" disabled={isSubmitting}>
         {missing.length > 0 && submitCount > 0 && (
           <Alert variant="destructive" className="py-3">
-            入力していない必須の欄があります：{missing.map((k) => REQUIRED_LABELS[k]).join("、")}
+            未入力の必須フィールド（{missing.map((k) => REQUIRED_LABELS[k]).join("、")}）
           </Alert>
         )}
 

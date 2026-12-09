@@ -115,7 +115,7 @@ describe("App", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "履歴" }));
     fireEvent.click(await screen.findByRole("button", { name: /旧タイトル/ }));
-    fireEvent.click(screen.getByRole("button", { name: "この版に復元" }));
+    fireEvent.click(screen.getByRole("button", { name: "このバージョンに復元" }));
     expect(await screen.findByRole("heading", { name: "旧タイトル" })).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("履歴から復元しました。");
 
@@ -204,7 +204,7 @@ describe("App", () => {
       await screen.findByRole("button", { name: "編集" });
     }
     fireEvent.click(screen.getByRole("button", { name: "履歴" }));
-    const historyButtons = within(await screen.findByRole("list", { name: "版の一覧" })).getAllByRole("button");
+    const historyButtons = within(await screen.findByRole("list", { name: "バージョンの一覧" })).getAllByRole("button");
     fireEvent.click(historyButtons[0]!);
     fireEvent.click(await screen.findByRole("button", { name: "passwordを表示" }));
     expect(screen.getByText("secret-b2")).toBeInTheDocument();
@@ -223,14 +223,14 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "A2" });
 
     fireEvent.click(screen.getByRole("button", { name: "履歴" }));
-    const rev = within(await screen.findByRole("list", { name: "版の一覧" })).getAllByRole("button")[0]!;
+    const rev = within(await screen.findByRole("list", { name: "バージョンの一覧" })).getAllByRole("button")[0]!;
     fireEvent.click(rev);
     const item = [...server.items.values()][0]!;
     server.bumpItem(item.vault_id, item.id);
     fireEvent.click(screen.getByRole("button", { name: "同期" }));
     await vi.waitFor(() => expect(screen.getByRole("button", { name: "同期" })).toBeEnabled());
     const puts = server.requests.filter((r) => r.method === "PUT").length;
-    fireEvent.click(screen.getByRole("button", { name: "この版に復元" }));
+    fireEvent.click(screen.getByRole("button", { name: "このバージョンに復元" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更");
     expect(server.requests.filter((r) => r.method === "PUT")).toHaveLength(puts);
   });
@@ -337,14 +337,14 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "A2" });
 
     fireEvent.click(screen.getByRole("button", { name: "履歴" }));
-    const rev = within(await screen.findByRole("list", { name: "版の一覧" })).getAllByRole("button")[0]!;
+    const rev = within(await screen.findByRole("list", { name: "バージョンの一覧" })).getAllByRole("button")[0]!;
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "戻る" }));
     expect(rev).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(rev);
     expect(rev).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByRole("button", { name: "この版に復元" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "このバージョンに復元" })).toBeInTheDocument();
     fireEvent.click(rev);
-    expect(screen.queryByRole("button", { name: "この版に復元" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "このバージョンに復元" })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "戻る" }));
     await screen.findByRole("heading", { name: "A2" });
@@ -518,7 +518,7 @@ describe("App", () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
     fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
     await vi.waitFor(() =>
-      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("アイテム 2 件と履歴も削除され")),
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("アイテム 2 件も削除され")),
     );
     await vi.waitFor(() => expect(screen.getByRole("button", { name: "Vault を削除" })).toBeEnabled());
     expect(server.requests.some((r) => r.method === "DELETE")).toBe(false);
@@ -576,7 +576,7 @@ describe("App", () => {
 
     vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、最新の内容を読み込みました。");
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、実行できませんでした。");
     expect(screen.getByRole("button", { name: /ほかの端末で足した/ })).toBeInTheDocument();
     expect(server.vaults.has(vaultId)).toBe(true);
   });
@@ -604,7 +604,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Vault を編集" }));
     type("Vault 名", "本番");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、最新の内容を読み込みました。");
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、実行できませんでした。");
     expect(screen.queryByLabelText("Vault 名")).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "ほかの端末の名前" })).toBeInTheDocument();
     expect(server.requests.filter((r) => r.method === "PATCH")).toHaveLength(2);
@@ -659,7 +659,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
     await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
     expect(confirm).toHaveBeenCalledWith(
-      "Vault「ほかの端末の名前」を削除しますか？アイテム 1 件と履歴も削除され、元に戻せません。",
+      "Vault「ほかの端末の名前」を削除しますか？アイテム 1 件も削除され、元に戻せません。",
     );
   });
 });

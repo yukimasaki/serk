@@ -214,7 +214,7 @@ export function ItemListPane({
       {!inTrash && tags.length > 0 && (
         <div
           role="group"
-          aria-label="タグで絞り込み"
+          aria-label="タグでフィルター"
           className="flex gap-2 overflow-x-auto px-3 pb-2 [scrollbar-width:none] min-[1100px]:hidden"
         >
           <Chip pressed={tag === null} onClick={() => onTag(null)}>

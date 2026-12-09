@@ -19,7 +19,7 @@ export function App() {
         session?.lock();
         void clipboardGuard.expire();
         setSession(null);
-        setNotice("セッションの有効期限が切れました。もう一度ログインしてください。");
+        setNotice("セッションの有効期限が切れました。");
       }),
     [api, session],
   );

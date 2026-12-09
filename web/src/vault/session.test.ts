@@ -531,7 +531,7 @@ describe("VaultSession", () => {
         headers: { "Content-Type": "application/json" },
       });
     });
-    await expect(session.rotateVaultKey(vaultId)).rejects.toThrow("合いません");
+    await expect(session.rotateVaultKey(vaultId)).rejects.toThrow("鍵のローテーションに失敗しました。");
     unhook();
     expect(JSON.parse(localStorage.getItem(storageKey(EMAIL))!).vaults[vaultId][0]).toBe(1);
 

@@ -213,7 +213,7 @@ export class AgentLink {
 
   private request(message: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
     const port = this.port;
-    if (!port || !this.status) return Promise.reject(new AgentError("disconnected", "常駐エージェントにつながっていません。"));
+    if (!port || !this.status) return Promise.reject(new AgentError("disconnected", "常駐エージェントに接続していません。"));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -226,7 +226,7 @@ export class AgentLink {
       } catch {
         clearTimeout(timer);
         this.pending.delete(id);
-        reject(new AgentError("disconnected", "常駐エージェントにつながっていません。"));
+        reject(new AgentError("disconnected", "常駐エージェントに接続していません。"));
       }
     });
   }
@@ -267,7 +267,7 @@ export class AgentLink {
     this.status = null;
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
-      p.reject(new AgentError("disconnected", "常駐エージェントとのつなぎが切れました。"));
+      p.reject(new AgentError("disconnected", "常駐エージェントとの接続が切れました。"));
     }
     this.pending.clear();
     if (notify && wasConnected) this.handlers.onDisconnect();

@@ -97,11 +97,11 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
       await popup.getByLabel("Secret Key", { exact: true }).fill(seeded.secretKey);
       await popup.getByRole("button", { name: "ログイン" }).click();
       await expect(popup.getByText("拡張で使う Vault")).toBeVisible();
-      await expect(popup.getByText(/高機密のアイテム/)).toBeVisible();
+      await expect(popup.getByText(/ログイン情報の Vault だけを選択/)).toBeVisible();
       await expect(popup.getByLabel("本番の API キー")).toBeVisible();
       await popup.getByLabel("ログイン情報").check();
       await popup.getByRole("button", { name: "保存" }).click();
-      await expect(popup.getByRole("list", { name: "Vault" })).toContainText("ログイン情報：2 件");
+      await expect(popup.getByRole("list", { name: "Vault" })).toContainText("ログイン情報2 件");
       await expect(popup.getByRole("list", { name: "アイテム" })).toContainText("Example");
       await expect(popup.getByRole("list", { name: "アイテム" })).not.toContainText("Prod key");
       await popup.close();
@@ -134,12 +134,12 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
       await seeded.other.rotate(loginVaultId);
       const popup = await openPopup(context, extensionId);
       await popup.getByRole("button", { name: "同期" }).click();
-      await expect(popup.getByText("別の端末で Vault の鍵が替わりました")).toBeVisible();
+      await expect(popup.getByText("別の端末で Vault の鍵が変更されました")).toBeVisible();
       await expect(popup.getByRole("list", { name: "Vault" })).toContainText("要ロック解除");
       await expect(popup.getByRole("list", { name: "アイテム" })).not.toContainText("Example");
       await popup.getByLabel("マスターパスワード").fill(PASSWORD);
       await popup.getByRole("button", { name: "ロックを解除" }).click();
-      await expect(popup.getByRole("list", { name: "Vault" })).toContainText("ログイン情報：2 件");
+      await expect(popup.getByRole("list", { name: "Vault" })).toContainText("ログイン情報2 件");
       await expect(popup.getByRole("list", { name: "アイテム" })).toContainText("Example");
       await popup.close();
     });

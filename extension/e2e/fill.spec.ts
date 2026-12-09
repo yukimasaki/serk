@@ -39,7 +39,9 @@ async function openPopupFor(browser: Browser, page: Page): Promise<Page> {
 
 async function expectNoCandidates(browser: Browser, page: Page): Promise<void> {
   const popup = await openPopupFor(browser, page);
-  await expect(popup.getByText("一致するログイン情報はありません。")).toBeVisible();
+  // 候補が無ければ「このページのログイン情報」の節ごと出ない。状態を読み込み、確認が済むまで待つ。
+  await expect(popup.getByRole("list", { name: "アイテム" })).toBeVisible();
+  await expect(popup.getByRole("region", { name: "このページのログイン情報" })).toHaveCount(0);
   await popup.close();
 }
 
@@ -232,8 +234,8 @@ test("候補が出る・入る・送られる、合わないページでは入�
       await page.goto(site.url(HOST, "/login"));
       const popup = await openPopupFor(b, page);
       // 設定は service worker が保存してから画面に戻る（押した直後には変わらない）。
-      await popup.getByLabel("Example：入力のみ（送信しない）").click();
-      await expect(popup.getByLabel("Example：入力のみ（送信しない）")).toBeChecked();
+      await popup.getByLabel("入力のみ（Example）").click();
+      await expect(popup.getByLabel("入力のみ（Example）")).toBeChecked();
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
       await popup.getByRole("button", { name: "Example を入力", exact: true }).click();
