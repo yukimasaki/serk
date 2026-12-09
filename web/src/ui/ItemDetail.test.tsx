@@ -85,13 +85,20 @@ describe("FieldRow のワンタイムパスワード", () => {
     expect(copy).toHaveBeenCalledWith("287082", expect.any(Number));
   });
 
-  it("［シードを表示］でシードを出し、［シードを非表示］で戻す", () => {
+  it("［シードを表示］でシードと［シードをコピー］を出し、［シードを非表示］で戻す", async () => {
+    const copy = vi.spyOn(clipboardGuard, "copy").mockResolvedValue(undefined);
     const { container } = render(<FieldRow field={otp(seed)} otp />);
+    expect(screen.queryByRole("button", { name: "otpのシードをコピー" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "otpのシードを表示" }));
     expect(screen.getByText(seed)).toBeInTheDocument();
     expect(inAttributes(container, seed)).toBe(false);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "otpのシードをコピー" }));
+    });
+    expect(copy).toHaveBeenCalledWith(seed, expect.any(Number));
     fireEvent.click(screen.getByRole("button", { name: "otpのシードを非表示" }));
     expect(screen.queryByText(seed)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "otpのシードをコピー" })).not.toBeInTheDocument();
   });
 
   it("読めないシードは、値を出さずに知らせ、コピーを出さない", () => {

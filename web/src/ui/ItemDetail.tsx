@@ -347,7 +347,8 @@ function PlainFieldRow({ field }: { field: Field }) {
 
 /**
  * ワンタイムパスワードのフィールド：今のコードと残りの秒数を出し、［コピー］でコードをコピーする。
- * シードは伏せたままにし、［表示］を押したときだけコードの下に出す。シードとコードは属性に入れない。
+ * シードは伏せたままにし、［シードを表示］を押したときだけコードの下に出し、［シードをコピー］を出す。
+ * シードとコードは属性に入れない。
  */
 function TotpFieldRow({ field }: { field: Field }) {
   const [revealed, setRevealed] = useState(false);
@@ -369,7 +370,12 @@ function TotpFieldRow({ field }: { field: Field }) {
           <span className="text-body-medium text-error">シードを読み取れません</span>
         )}
         {revealed && (
-          <span className="font-mono text-body-small text-on-surface-variant [overflow-wrap:anywhere]">{field.value}</span>
+          <span className="flex items-center gap-1">
+            <span className="min-w-0 font-mono text-body-small text-on-surface-variant [overflow-wrap:anywhere]">
+              {field.value}
+            </span>
+            <CopyButton icon value={field.value} label={`${name}のシードをコピー`} />
+          </span>
         )}
       </dd>
       <dd className="flex items-center gap-0.5">

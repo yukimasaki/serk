@@ -1102,6 +1102,7 @@ pub const TOTP_REJECTED: &[(&str, &str)] = &[
         "URI の形式が正しくありません",
     ),
     ("otpauth://totp", "URI の形式が正しくありません"),
+    ("otpauth://totpx", "URI の形式が正しくありません"),
     ("otpauth://totp/x", "URI に secret がありません"),
     (
         "otpauth://totp/x?issuer=Example",
@@ -1130,6 +1131,14 @@ pub const TOTP_REJECTED: &[(&str, &str)] = &[
     (
         "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=0",
         "間隔（period）は 1〜3600 秒です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=+8",
+        "桁数（digits）は 6〜8 です",
+    ),
+    (
+        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&encoder=steam",
+        "対応していないコードの形式（encoder）です",
     ),
     (
         "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=abc",

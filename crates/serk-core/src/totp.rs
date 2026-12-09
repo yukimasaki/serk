@@ -151,9 +151,11 @@ impl Totp {
             .get(8..)
             .and_then(|r| r.strip_prefix("//"))
             .ok_or(malformed("URI の形式が正しくありません"))?;
-        let (kind, rest) = rest
-            .split_once('/')
-            .ok_or(malformed("URI の形式が正しくありません"))?;
+        // ラベルを省いた `otpauth://totp?secret=…` も読む。
+        let (kind, rest) = match rest.find(['/', '?']) {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => return Err(malformed("URI の形式が正しくありません")),
+        };
         if !kind.eq_ignore_ascii_case("totp") {
             return Err(malformed("TOTP（otpauth://totp/）ではない URI です"));
         }
@@ -182,19 +184,19 @@ impl Totp {
                         .ok_or(malformed("対応していないアルゴリズムです"))?,
                 )?;
             } else if key.eq_ignore_ascii_case("digits") {
-                let d = value
-                    .parse::<u32>()
-                    .ok()
+                let d = parse_number::<u32>(value)
                     .filter(|d| DIGITS_RANGE.contains(d))
                     .ok_or(malformed("桁数（digits）は 6〜8 です"))?;
                 set_once(&mut digits, d)?;
             } else if key.eq_ignore_ascii_case("period") {
-                let p = value
-                    .parse::<u64>()
-                    .ok()
+                let p = parse_number::<u64>(value)
                     .filter(|p| PERIOD_RANGE.contains(p))
                     .ok_or(malformed("間隔（period）は 1〜3600 秒です"))?;
                 set_once(&mut period, p)?;
+            } else if key.eq_ignore_ascii_case("encoder") {
+                // Steam の英数字のコード（`encoder=steam`）など、コードの形を変える指定。数字のコードを
+                // 出すと間違ったコードを渡すことになるので断る。
+                return Err(malformed("対応していないコードの形式（encoder）です"));
             }
         }
         Ok(Self {
@@ -250,6 +252,14 @@ impl Totp {
         bin.zeroize();
         Ok(value)
     }
+}
+
+/// 数字だけでできた値を読む（`str::parse` が受ける先頭の `+` は断る）。
+fn parse_number<T: core::str::FromStr>(value: &str) -> Option<T> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 /// パラメータが 2 回出てきたら断る（どちらを使うかで答えが変わるため）。
@@ -475,6 +485,12 @@ mod tests {
     fn ignores_the_fragment_and_rejects_long_values_before_reading() {
         let t = Totp::parse("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP#digits=8").unwrap();
         assert_eq!(t.digits(), 6);
+        // ラベルを省いた URI。
+        let t = Totp::parse("otpauth://totp?secret=JBSWY3DPEHPK3PXP&digits=7").unwrap();
+        assert_eq!(t.digits(), 7);
+        let code = t.code_at(59).unwrap();
+        assert_eq!(code.code().len(), 7);
+        assert!(code.code().bytes().all(|b| b.is_ascii_digit()));
         // 上限を超える値は、Base32 として読める文字でも、読み始める前に断る。
         let long = format!("{}{}", "A".repeat(TOTP_INPUT_MAX_LEN - 7), " ".repeat(8));
         assert_eq!(
