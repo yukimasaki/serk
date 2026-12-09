@@ -33,6 +33,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -93,6 +94,9 @@ impl Client {
         let request = a["request"].as_str().ok_or("承認の要求がありません")?;
         let nonce = a["nonce"].as_str().ok_or("ノンスがありません")?;
         let shown: Value = serde_json::from_str(request).map_err(|e| e.to_string())?;
+        let expires_at = shown["expires_at"]
+            .as_u64()
+            .ok_or("承認の要求に期限がありません")?;
         let text = confirm_text(&shown);
         println!(
             "  承認の要求: {} / {}",
@@ -103,7 +107,7 @@ impl Client {
             "  確認のウィンドウで［今回のみ承認］を押し、Windows Hello で本人確認してください"
         );
         let message = signed_message(request.as_bytes(), CHOICE_ONCE);
-        let sig = sign_confirmed(&text, message)?;
+        let sig = sign_confirmed(&text, message, expires_at)?;
         let mut resend = req.clone();
         resend["approval"] = json!({
             "nonce": nonce,
@@ -142,16 +146,44 @@ fn confirm_text(shown: &Value) -> ConfirmText {
 /// 確認のウィンドウを出し、［今回のみ承認］が押されたら、そのウィンドウを親にして承認の鍵で
 /// `message` に署名させる。ボタンのクリックで前面の権利を得てから Windows Hello を開くので、
 /// 何回目でも前に出せる（#100）。
-fn sign_confirmed(text: &ConfirmText, message: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, String> {
+///
+/// 確認のウィンドウは表示したときから時間を数え、サービスは要求を出したときから数える。承認ヘルパーと
+/// 同じく、要求の期限（`expires_at`、UNIX 秒）を過ぎていたら Windows Hello を開かない。
+fn sign_confirmed(
+    text: &ConfirmText,
+    message: Vec<u8>,
+    expires_at: u64,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     let shown = confirm::confirm(text, move |hwnd, _timed| {
+        if unix_now() >= expires_at {
+            return Ok(None);
+        }
         let key = hello::open_existing(APPROVAL_KEY_NAME)?;
-        hello::sign(&key, Some(hwnd), &message)
+        // 鍵を開く（`OpenAsync`）あいだに期限が過ぎていたら、Windows Hello を開かない
+        if unix_now() >= expires_at {
+            return Ok(None);
+        }
+        hello::sign(&key, Some(hwnd), &message).map(Some)
     })
     .map_err(|m| format!("確認のウィンドウを出せません: {m}"))?;
     match shown {
-        Outcome::Approved { result } => result.map_err(|e| e.message),
+        Outcome::Approved {
+            result: Ok(Some(sig)),
+        } => Ok(sig),
+        Outcome::Approved { result: Ok(None) } => Err(
+            "承認の要求の期限が切れました（確認のウィンドウを早めに押して、流し直してください）"
+                .into(),
+        ),
+        Outcome::Approved { result: Err(e) } => Err(e.message),
         Outcome::Denied(why) => Err(format!("確認のウィンドウで承認されませんでした（{why}）")),
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(u64::MAX)
 }
 
 /// 要求の中の Vault 鍵（`material`）をゼロ化する（`serde_json::Value` は破棄時にゼロ化しないため）。
