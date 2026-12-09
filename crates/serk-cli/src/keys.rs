@@ -60,6 +60,41 @@ pub struct LocalKeys {
     vault_keys: HashMap<String, (OpenedAs, SymmetricKey)>,
     /// 確認済みの鍵の世代を読み書きする状態のフォルダ（[`open_vault_key`] に渡す）。
     home: Option<Home>,
+    /// 使う前の照合のたびに読む確認済みの鍵の世代。
+    known: KnownEpochs,
+}
+
+/// 確認済みの鍵の世代を、使う前に毎回読む（ほかのプロセスが上げた世代も反映する）。
+///
+/// `known-revisions.json` を毎回読み、中身が前回と同じなら解析し直さない（アイテムごとに
+/// 解析すると、アイテムが多いと遅いため）。
+#[derive(Default)]
+pub struct KnownEpochs {
+    raw: Option<Zeroizing<Vec<u8>>>,
+    known: crate::state::KnownRevisions,
+}
+
+impl KnownEpochs {
+    /// `vault` の鍵の世代が、確認済みの世代より古ければ断る。
+    pub fn check(&mut self, home: Option<&Home>, vault: &CachedVault) -> anyhow::Result<()> {
+        let Some(home) = home else { return Ok(()) };
+        let raw = home.load_known_raw()?;
+        if raw.as_deref() != self.raw.as_deref() {
+            self.known = home.parse_known(raw.as_deref().map(Vec::as_slice))?;
+            self.raw = raw;
+        }
+        if let Some(k) = self.known.vault_epoch(&vault.id) {
+            anyhow::ensure!(
+                vault.key_epoch >= k.revision,
+                "Vault {} の鍵（世代 {}）は、確かめた世代 {} より古いので使いません。`serk sync` で新しい鍵を\
+                 取り込んでください（取り込めなければ、サーバが古い鍵を返している疑いがあります）",
+                vault.id,
+                vault.key_epoch,
+                k.revision
+            );
+        }
+        Ok(())
+    }
 }
 
 /// 鍵を取り出したときの Vault（世代・鍵の世代・ラップ済み鍵）。
@@ -86,6 +121,7 @@ impl LocalKeys {
             master,
             vault_keys: HashMap::new(),
             home: None,
+            known: KnownEpochs::default(),
         }
     }
 
@@ -96,8 +132,14 @@ impl LocalKeys {
     }
 
     fn vault_key(&mut self, vault: &CachedVault) -> anyhow::Result<&SymmetricKey> {
-        // 同じプロセスの中で、同じラップ済み鍵を [`open_vault_key`] で確かめたものだけを使い回す。
-        // 違うもの（同期で替わった、作り直された）は、照合からやり直す。
+        // 取り出した鍵を使い回すときも、使う前に毎回、確認済みの鍵の世代と照らす（ほかの
+        // プロセスが新しい世代を確かめたかもしれない）。古いと分かった鍵は捨てる。
+        if let Err(e) = self.known.check(self.home.as_ref(), vault) {
+            self.vault_keys.remove(&vault.id);
+            return Err(e);
+        }
+        // 同じラップ済み鍵を [`open_vault_key`] で確かめたものだけを使い回す。違うもの
+        // （同期で替わった、作り直された）は、取り出しからやり直す。
         let opened = OpenedAs::of(vault);
         if self.vault_keys.get(&vault.id).map(|(o, _)| o) != Some(&opened) {
             let key = open_vault_key(self.home.as_ref(), &self.master, vault)?;
@@ -139,17 +181,27 @@ pub fn open_vault_key(
 /// 入っていた Vault にしか当たらないので、切り替えたあとの同期に失敗したときなど、キャッシュに
 /// 古い鍵が残っていることがある。
 pub fn check_vault_epoch(home: Option<&Home>, vault: &CachedVault) -> anyhow::Result<()> {
-    let Some(home) = home else { return Ok(()) };
-    if let Some(k) = home.load_known()?.vault_epoch(&vault.id) {
-        anyhow::ensure!(
-            vault.key_epoch >= k.revision,
-            "Vault {} の鍵（世代 {}）は、確かめた世代 {} より古いので使いません。`serk sync` で新しい鍵を\
-             取り込んでください（取り込めなければ、サーバが古い鍵を返している疑いがあります）",
-            vault.id,
-            vault.key_epoch,
-            k.revision
-        );
-    }
+    KnownEpochs::default().check(home, vault)
+}
+
+/// ローテーションの切り替えの応答のラップ済み鍵を確かめる（[`open_vault_key`] と同じ照合）。
+///
+/// 取り出した鍵が、今回作った新しい鍵（`expected`）と同じときだけ、鍵の世代を確認済みとして
+/// 残す。違う鍵なら残さずに断る（切り替えが成り立っていないのに世代だけ上げると、そのあとの
+/// 同期でサーバの今の鍵を古いとして断ってしまうため）。
+pub fn accept_committed_key(
+    home: Option<&Home>,
+    master: &MasterKey,
+    vault: &CachedVault,
+    expected: &SymmetricKey,
+) -> anyhow::Result<()> {
+    check_vault_epoch(home, vault)?;
+    let key = unwrap_vault_key(master, vault)?;
+    anyhow::ensure!(
+        key == *expected,
+        "切り替えの応答の鍵が、今回作った鍵と違います"
+    );
+    note_vault_epoch(home, vault);
     Ok(())
 }
 
@@ -209,8 +261,8 @@ pub struct AgentKeys {
     tag: String,
     /// 確認済みの鍵の世代を読む状態のフォルダ（[`check_vault_epoch`] に渡す）。
     home: Option<Home>,
-    /// このプロセスで照合を通した Vault（同じ鍵の世代のあいだは読み直さない）。
-    checked: HashMap<String, i64>,
+    /// 使う前の照合のたびに読む確認済みの鍵の世代。
+    known: KnownEpochs,
     sealed_names: Option<String>,
     names: Option<BTreeMap<String, String>>,
     /// 名前の一覧を作ったときの Vault の世代・版。今のキャッシュと違う Vault の名前は使わない。
@@ -223,7 +275,7 @@ impl AgentKeys {
             link,
             tag,
             home: None,
-            checked: HashMap::new(),
+            known: KnownEpochs::default(),
             sealed_names: config.sealed_vault_names.clone(),
             names: None,
             stored: config.stored.clone(),
@@ -238,11 +290,8 @@ impl AgentKeys {
 
     /// エージェントに預けた鍵を使う前の照合（[`check_vault_epoch`]）。
     fn check_epoch(&mut self, vault: &CachedVault) -> anyhow::Result<()> {
-        if self.checked.get(&vault.id) != Some(&vault.key_epoch) {
-            check_vault_epoch(self.home.as_ref(), vault)?;
-            self.checked.insert(vault.id.clone(), vault.key_epoch);
-        }
-        Ok(())
+        // 使うたびに照らす（ほかのプロセスが新しい世代を確かめたかもしれない）。
+        self.known.check(self.home.as_ref(), vault)
     }
 
     /// 復号の前：鍵が替わっていれば、預けた鍵では読めない（預けた記録の無い古い設定は通す）。

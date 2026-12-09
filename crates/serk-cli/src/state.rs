@@ -138,6 +138,21 @@ impl Home {
         Ok(self.read(KNOWN)?.unwrap_or_default())
     }
 
+    /// `known-revisions.json` の中身（バイト列）。無ければ `None`。前回と同じかを比べるため。
+    pub fn load_known_raw(&self) -> anyhow::Result<Option<Zeroizing<Vec<u8>>>> {
+        let path = self.path(KNOWN);
+        output::read_secret_file(&path).with_context(|| format!("{} を読めません", path.display()))
+    }
+
+    /// [`Home::load_known_raw`] のバイト列を読む。
+    pub fn parse_known(&self, raw: Option<&[u8]>) -> anyhow::Result<KnownRevisions> {
+        match raw {
+            None => Ok(KnownRevisions::default()),
+            Some(bytes) => serde_json::from_slice(bytes)
+                .map_err(|_| anyhow::anyhow!("{} の形式が不正です", self.path(KNOWN).display())),
+        }
+    }
+
     pub fn save_known(&self, known: &KnownRevisions) -> anyhow::Result<()> {
         self.write(KNOWN, known)
     }

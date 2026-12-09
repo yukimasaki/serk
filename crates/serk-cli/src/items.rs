@@ -484,8 +484,8 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
 }
 
 /// 切り替えの応答が、頼んだ Vault・次の鍵の世代で、ラップ済み鍵から今回の新しい鍵を
-/// 取り出せることを確かめる。取り出しは [`crate::keys::open_vault_key`] を通すので、取り出せた
-/// 鍵の世代は確認済みとして残る（ADR 0013）。
+/// 取り出せることを確かめる（[`crate::keys::accept_committed_key`]）。今回の新しい鍵と一致した
+/// ときだけ、その鍵の世代を確認済みとして残す（ADR 0013）。
 pub(crate) fn check_committed(
     home: &crate::state::Home,
     done: &crate::api::VaultDto,
@@ -504,11 +504,7 @@ pub(crate) fn check_committed(
         return Err(bad());
     }
     let committed = CachedVault::from(done.clone());
-    let key = crate::keys::open_vault_key(Some(home), master, &committed).map_err(|_| bad())?;
-    if key != *new {
-        return Err(bad());
-    }
-    Ok(())
+    crate::keys::accept_committed_key(Some(home), master, &committed, new).map_err(|_| bad())
 }
 
 /// 足りないアイテムの現行と履歴を、古い鍵で復号して新しい鍵で暗号化し直し、送る。

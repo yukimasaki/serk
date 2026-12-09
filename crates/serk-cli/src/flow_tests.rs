@@ -892,16 +892,72 @@ fn committed_vault_must_match_the_requested_rotation() {
     };
     let dir = crate::testing::TempDir::new();
     let home = crate::state::Home::new(dir.path());
-    assert!(items::check_committed(&home, &dto("v", 2, &new, 2), "v", 2, &master, &new).is_ok());
+    let epoch = |home: &crate::state::Home| {
+        home.load_known()
+            .unwrap()
+            .vault_epoch("v")
+            .map(|k| k.revision)
+    };
     for bad in [
         dto("w", 2, &new, 2),   // 別の Vault
         dto("v", 3, &new, 3),   // 違う世代
-        dto("v", 2, &other, 2), // 今回の鍵ではない
+        dto("v", 2, &other, 2), // 今回の鍵ではない（正しくラップされた別の鍵）
         dto("v", 2, &new, 1),   // ラップの世代が合わない
     ] {
         let err = items::check_committed(&home, &bad, "v", 2, &master, &new).unwrap_err();
         assert!(err.to_string().contains("合いません"), "{err:#}");
+        // 4 回目のレビュー P2：断った応答の鍵の世代は、確認済みとして残さない。
+        assert_eq!(epoch(&home), None);
     }
+    assert!(items::check_committed(&home, &dto("v", 2, &new, 2), "v", 2, &master, &new).is_ok());
+    assert_eq!(epoch(&home), Some(2));
+}
+
+/// #16（4 回目のレビュー P2）：同じプロセスの中で取り出した鍵を使い回すときも、使う前に毎回、
+/// 確認済みの鍵の世代（ほかのプロセスが残したもの）と照らす。エージェントの方式も同じ。
+#[test]
+fn reused_vault_keys_are_checked_against_epochs_raised_by_other_processes() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (iid, payload) = f.create_item(&vid, "db");
+    let cache = f.server_state();
+    let vault = cache.vaults[&vid].clone();
+    let env = cache.item(&vid, &iid).unwrap().encrypted_payload.clone();
+    let raise = |f: &Fixture| {
+        f.home
+            .note_verified_all(
+                &[],
+                &[crate::state::VerifiedVault {
+                    vault_id: vid.clone(),
+                    key_epoch: 2,
+                    seq: i64::MAX,
+                }],
+            )
+            .unwrap();
+    };
+    let stale_msg = "古いので使いません";
+
+    let mut keys = crate::keys::Keys::Local(
+        crate::keys::LocalKeys::new(f.master.clone()).with_home(f.home.clone()),
+    );
+    assert_eq!(keys.decrypt_item(&vault, &iid, 1, &env).unwrap(), payload);
+    // ほかのプロセスが、この Vault の新しい鍵の世代を確かめた。
+    raise(&f);
+    let err = keys.decrypt_item(&vault, &iid, 1, &env).unwrap_err();
+    assert!(format!("{err:#}").contains(stale_msg), "{err:#}");
+
+    // エージェントの方式。
+    f.home
+        .save_known(&crate::state::KnownRevisions::default())
+        .unwrap();
+    let fake = f.use_fake_agent();
+    fake.set_item(&iid, &payload);
+    let ctx = f.ctx(Scripted::new(&[]));
+    let mut keys = session::open_keys(&ctx, &f.account).unwrap();
+    assert_eq!(keys.decrypt_item(&vault, &iid, 1, &env).unwrap(), payload);
+    raise(&f);
+    let err = keys.decrypt_item(&vault, &iid, 1, &env).unwrap_err();
+    assert!(format!("{err:#}").contains(stale_msg), "{err:#}");
 }
 
 /// #16（Codex レビュー P2）：同期のあとで完全削除されたアイテムは、履歴が取れない（404）ので
