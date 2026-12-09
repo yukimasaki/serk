@@ -240,6 +240,12 @@ export class FakeServer {
     }
     if (path === "/auth/refresh" && method === "POST") {
       const token = String(b.refresh_token);
+      if (this.refresh.get(token) === false) {
+        // 実物と同じく、使用済みのリフレッシュトークンを出されたら、そのセッションごと失効させる。
+        const reused = this.sessions.get(this.tokenSession.get(token)!);
+        if (reused) reused.revoked = true;
+        return json(401, { error: "unauthorized" });
+      }
       if (this.refresh.get(token) !== true) return json(401, { error: "unauthorized" });
       const sessionId = this.tokenSession.get(token)!;
       if (this.sessions.get(sessionId)?.revoked) return json(401, { error: "unauthorized" });

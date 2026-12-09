@@ -67,6 +67,10 @@ export const SELECTING_TIMEOUT_MS = 5 * 60 * 1000;
 export const SYNC_INTERVAL_MS = 5 * 60 * 1000;
 /** 410（取り直し）を続けて受けたときに、全件を取り直す回数の上限。 */
 const MAX_FULL_RESYNCS = 3;
+/** 失効の要求を送り直すのをやめるまでの時間（サーバのリフレッシュトークンの既定の期限と同じ 30 日）。 */
+export const REVOCATION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+/** 失効の要求 1 本の時間の上限。 */
+const REVOCATION_TIMEOUT_MS = 15 * 1000;
 /** 拡張用のセッションの範囲に入れられる Vault の数の上限（サーバと同じ）。 */
 const MAX_SCOPE_VAULTS = 100;
 
@@ -92,6 +96,8 @@ type Selecting = {
   known: OpenedKnown;
   timer: ReturnType<typeof setTimeout>;
 };
+
+type Revocation = { entry: PendingRevocation; accessToken: string; persist: boolean };
 
 type OpenedKnown = { key: string; store: ChromeKnownStorage; known: KnownRevisions };
 
@@ -168,6 +174,10 @@ export class Controller {
   private persisting: Promise<unknown> = Promise.resolve();
   /** 失効させるセッションの一覧の読み書きを順にする。 */
   private revoking: Promise<unknown> = Promise.resolve();
+  /** 失効させる普通のセッション（メモリの中だけ）。 */
+  private memoryRevocations: PendingRevocation[] = [];
+  /** 失効を送っている最中のリフレッシュトークン。 */
+  private sending = new Set<string>();
 
   constructor(platform: Platform) {
     this.platform = platform;
@@ -456,7 +466,7 @@ export class Controller {
     } catch (err) {
       keyring?.clear();
       keyring?.free();
-      if (loggedIn && this.selecting?.api !== api) await this.discardSession(serverUrl, api, fullTokens.current);
+      if (loggedIn && this.selecting?.api !== api) await this.discardSession(serverUrl, api, fullTokens.current, false);
       throw err;
     } finally {
       stage?.clear();
@@ -483,7 +493,7 @@ export class Controller {
     // 201 が返るまで、新しい範囲の鍵を使い始めない。
     const issued = await sel.api.issueExtensionSession(ids, this.platform.deviceName, same ? prev.sessionId : null);
     // 普通のセッションは、すぐにログアウトして捨てる。
-    void this.discardSession(sel.account.serverUrl, sel.api, sel.fullTokens.current);
+    void this.discardSession(sel.account.serverUrl, sel.api, sel.fullTokens.current, false);
     const account: StoredAccount = {
       ...sel.account,
       refreshToken: issued.refresh_token,
@@ -506,7 +516,7 @@ export class Controller {
       }
       this.adoptAccount(account, sel.known, tokens);
       await this.saveAccount();
-      if (switched) void this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null);
+      if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
       return;
     }
 
@@ -529,7 +539,7 @@ export class Controller {
     this.notices = [];
     this.adoptAccount(account, sel.known, tokens);
     // 別のアカウントに切り替えた。古いアカウントの拡張用のセッションは、そのアカウントで失効させる。
-    if (switched) void this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null);
+    if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
 
     await this.saveAccount();
     await this.persistKeys(mine);
@@ -559,7 +569,7 @@ export class Controller {
     clearTimeout(sel.timer);
     sel.keyring.clear();
     sel.keyring.free();
-    return this.discardSession(sel.account.serverUrl, sel.api, sel.fullTokens.current);
+    return this.discardSession(sel.account.serverUrl, sel.api, sel.fullTokens.current, false);
   }
 
   // ---- 解錠 ----
@@ -664,8 +674,8 @@ export class Controller {
     const account = this.account;
     const api = this.api;
     if (!account || !api || !this.keyring || epoch !== this.epoch) return;
-    // 前に届かなかった失効の要求を、同期の前に送り直す（失敗しても同期は続ける）。
-    await this.retryRevocations();
+    // 前に届かなかった失効の要求を、同期の前に送り直す（待たない。届かない宛先で同期を止めない）。
+    void this.retryRevocations();
     let since = this.cursor;
     let continuation: string | null = null;
     let fresh: Map<string, ItemEntry> | null = since === 0 ? new Map() : null;
@@ -821,12 +831,17 @@ export class Controller {
     // 先に手元から外す（このあとのトークンの書き込み・期限切れの処理が、アカウントを書き戻さないように）。
     this.api = null;
     this.account = null;
+    api?.clearTokens();
     await this.persisting.catch(() => undefined);
+    const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
+    const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
+    // アカウントを消す前に「失効させるセッション」に置く（あいだで止められてもトークンを失わない）。
+    const pending = account?.refreshToken
+      ? await this.addRevocation(account.serverUrl, { accessToken: access, refreshToken: account.refreshToken }, true)
+      : null;
     await this.platform.local.remove([LOCAL_ACCOUNT]);
     await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
-    if (account?.refreshToken) {
-      await this.discardSession(account.serverUrl, api, { accessToken: "", refreshToken: account.refreshToken });
-    }
+    if (pending) await this.sendOne(pending);
   }
 
   private async setAutoLock(minutes: number): Promise<void> {
@@ -961,32 +976,77 @@ export class Controller {
   // ---- セッションの失効 ----
 
   /**
-   * 使わなくなったセッション（普通のセッション、切り替える前・ログアウトする前の拡張用のセッション）を
-   * サーバで失効させる。先に「失効させるセッション」として `chrome.storage.local` に置いてから送り、
-   * 届いたら消す。届かなければ、次に起きたときと次の同期の前に送り直す。
+   * 使わなくなったセッションを、サーバで失効させる。
+   *
+   * - 拡張用のセッション（`persist`）：先に「失効させるセッション」として `chrome.storage.local` に置いてから
+   *   送り、届いたら消す。届かなければ、次に起きたときと次の同期の前に送り直す
+   * - 普通のセッション：トークンはディスクに置かない（ADR 0014 の 2）。送り直しはメモリの中だけで行い、
+   *   service worker が止められたら、セッションはサーバの期限で切れるのを待つ
+   *
+   * `wait` が `false` なら、置くところまでを待ち、送信は待たない。
    */
-  private async discardSession(serverUrl: string, api: ApiClient | null, tokens: SessionTokens | null): Promise<void> {
+  private async discardSession(
+    serverUrl: string,
+    api: ApiClient | null,
+    tokens: SessionTokens | null,
+    persist: boolean,
+    wait = true,
+  ): Promise<void> {
     api?.clearTokens();
     if (!tokens) return;
-    const entry: PendingRevocation = { serverUrl, refreshToken: tokens.refreshToken };
-    await this.updateRevocations((list) => [...list.filter((r) => r.refreshToken !== entry.refreshToken), entry]);
-    if (await sendRevocation(entry)) {
-      await this.updateRevocations((list) => list.filter((r) => r.refreshToken !== entry.refreshToken));
+    const pending = await this.addRevocation(serverUrl, tokens, persist);
+    const sending = this.sendOne(pending);
+    if (wait) await sending;
+  }
+
+  private async addRevocation(serverUrl: string, tokens: SessionTokens, persist: boolean): Promise<Revocation> {
+    const entry: PendingRevocation = { serverUrl, refreshToken: tokens.refreshToken, addedAt: this.platform.now() };
+    if (persist) {
+      await this.updateRevocations((list) => [...list.filter((r) => r.refreshToken !== entry.refreshToken), entry]);
+    } else {
+      this.memoryRevocations.push(entry);
+    }
+    return { entry, accessToken: tokens.accessToken, persist };
+  }
+
+  /** 1 件を送る。同じトークンを送っている最中なら送らない（2 か所から同時に送らない）。 */
+  private async sendOne(r: Revocation): Promise<void> {
+    const token = r.entry.refreshToken;
+    if (this.sending.has(token)) return;
+    this.sending.add(token);
+    try {
+      if (!(await sendRevocation(r.entry, r.accessToken))) return;
+      if (r.persist) await this.updateRevocations((list) => list.filter((e) => e.refreshToken !== token));
+      else this.memoryRevocations = this.memoryRevocations.filter((e) => e.refreshToken !== token);
+    } finally {
+      this.sending.delete(token);
     }
   }
 
-  /** 失効させるセッションを送り直す。届いたもの（失効済みも含む）は一覧から消す。 */
+  /**
+   * 失効させるセッションを送り直す。届いたもの（失効済みも含む）は一覧から消す。置いてから
+   * `REVOCATION_MAX_AGE_MS` を過ぎたものと、サーバへの権限が無いものは、送らずに消す。
+   */
   private async retryRevocations(): Promise<void> {
+    const now = this.platform.now();
     let pending: PendingRevocation[] = [];
     await this.updateRevocations((list) => {
       pending = list;
       return list;
     });
+    const stale: string[] = [];
     for (const entry of pending) {
-      if (await sendRevocation(entry)) {
-        await this.updateRevocations((list) => list.filter((r) => r.refreshToken !== entry.refreshToken));
+      if (now - entry.addedAt > REVOCATION_MAX_AGE_MS || !(await this.platform.hasHostPermission(entry.serverUrl))) {
+        stale.push(entry.refreshToken);
       }
     }
+    if (stale.length > 0) await this.updateRevocations((list) => list.filter((e) => !stale.includes(e.refreshToken)));
+    this.memoryRevocations = this.memoryRevocations.filter((e) => now - e.addedAt <= REVOCATION_MAX_AGE_MS);
+    const sends = [
+      ...pending.filter((e) => !stale.includes(e.refreshToken)).map((entry) => this.sendOne({ entry, accessToken: "", persist: true })),
+      ...this.memoryRevocations.map((entry) => this.sendOne({ entry, accessToken: "", persist: false })),
+    ];
+    await Promise.all(sends);
   }
 
   private updateRevocations(fn: (list: PendingRevocation[]) => PendingRevocation[]): Promise<void> {
@@ -1010,20 +1070,42 @@ export class Controller {
 }
 
 /**
- * 失効の要求を送る。リフレッシュトークンで取り替えてから `/auth/logout` を送る（アクセストークンを
- * 持たないので、まず 401 になり、クライアントがリフレッシュしてから送り直す）。
- * 失効させた、またはもう使えないセッション（リフレッシュも 401）なら `true`。届かなければ `false`。
+ * 失効の要求を送る。`ApiClient` の 401 の扱い（リフレッシュの失敗を 401 にまとめる）に頼らず、
+ * リフレッシュと `/auth/logout` を順に送り、ステータスで分ける。
+ *
+ * - アクセストークンがあれば、まずそれで `/auth/logout` を送る（リフレッシュトークンを取り替えない）
+ * - リフレッシュが 401 なら、もう使えない（失効済み・期限切れ・使用済み）として `true`。使用済みの
+ *   リフレッシュトークンを出すと、サーバはそのセッションごと失効させる（前の送信でリフレッシュだけが
+ *   通り、`/auth/logout` が届かなかったときも、送り直しでセッションが失効する）
+ * - 5xx・429・通信の失敗・時間切れは `false`（送り直す）
  */
-async function sendRevocation(entry: PendingRevocation): Promise<boolean> {
-  const api = new ApiClient({ baseUrl: entry.serverUrl, credentials: "omit" });
-  api.restoreTokens({ accessToken: "", refreshToken: entry.refreshToken });
+async function sendRevocation(entry: PendingRevocation, accessToken: string): Promise<boolean> {
+  const post = (path: string, init: { headers: Record<string, string>; body?: string }) =>
+    fetch(`${entry.serverUrl}/api/v1${path}`, {
+      method: "POST",
+      credentials: "omit",
+      cache: "no-store",
+      signal: AbortSignal.timeout(REVOCATION_TIMEOUT_MS),
+      ...init,
+    });
   try {
-    await api.request("POST", "/auth/logout");
-    return true;
-  } catch (err) {
-    return err instanceof ApiError && err.status === 401;
-  } finally {
-    api.clearTokens();
+    if (accessToken !== "") {
+      const res = await post("/auth/logout", { headers: { Authorization: `Bearer ${accessToken}` } });
+      if (res.ok) return true;
+      if (res.status !== 401) return false;
+    }
+    const refreshed = await post("/auth/refresh", {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: entry.refreshToken }),
+    });
+    if (refreshed.status === 401) return true;
+    if (!refreshed.ok) return false;
+    const tokens = (await refreshed.json()) as { access_token?: unknown };
+    if (typeof tokens.access_token !== "string") return false;
+    const res = await post("/auth/logout", { headers: { Authorization: `Bearer ${tokens.access_token}` } });
+    return res.ok || res.status === 401;
+  } catch {
+    return false;
   }
 }
 

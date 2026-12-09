@@ -9,6 +9,7 @@ import {
   LOCKED_DEVICE,
   LOCKED_IDLE,
   NO_VAULT,
+  REVOCATION_MAX_AGE_MS,
   ROLLBACK,
   SELECTING_TIMEOUT_MS,
   SESSION_EXPIRED,
@@ -611,7 +612,7 @@ describe("起動の失敗と、届かなかった失効（lead の判断依頼 2
     server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
     await call(c, { type: "logout" });
     expect(server.sessions.get(sessionId)!.revoked).toBe(false);
-    expect(platform.local.read(LOCAL_REVOCATIONS)).toEqual([{ serverUrl: BASE, refreshToken: expect.any(String) }]);
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toEqual([{ serverUrl: BASE, refreshToken: expect.any(String), addedAt: expect.any(Number) }]);
     expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
 
     const restarted = new Controller(platform);
@@ -628,20 +629,76 @@ describe("起動の失敗と、届かなかった失効（lead の判断依頼 2
     server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
     server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
     await call(c, { type: "select", vaultIds: [loginVault().id] });
-    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeDefined());
+    // 普通のセッションのトークンはディスクに置かない（メモリの中だけで送り直す）。
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined();
     const ext = stored().account.sessionId!;
     const unrevokedFull = full.filter((id) => !server.sessions.get(id)!.revoked && id !== ext);
     // seed の「別の端末」と、ログアウトが届かなかった拡張の普通のセッション。
     expect(unrevokedFull).toHaveLength(2);
     await call(c, { type: "sync" });
-    expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined();
-    expect(full.filter((id) => !server.sessions.get(id)!.revoked)).toHaveLength(1);
+    await vi.waitFor(() => expect(full.filter((id) => !server.sessions.get(id)!.revoked)).toHaveLength(1));
   });
 
   it("失効させるセッションがもう使えなければ（リフレッシュも 401）、送り直しをやめて消す", async () => {
-    await platform.local.set({ [LOCAL_REVOCATIONS]: [{ serverUrl: BASE, refreshToken: "refresh-unknown" }] });
+    await platform.local.set({ [LOCAL_REVOCATIONS]: [{ serverUrl: BASE, refreshToken: "refresh-unknown", addedAt: platform.clock.now }] });
     const c = new Controller(platform);
     await call(c, { type: "getState" });
     await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+  });
+
+  it("リフレッシュが一時的に失敗（5xx・通信）したら、失効済みとみなさずに残す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const sessionId = stored().account.sessionId!;
+    await platform.session.remove([SESSION_ACCESS_TOKEN]);
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/refresh", "server");
+    await call(c, { type: "logout" });
+    expect(server.sessions.get(sessionId)!.revoked).toBe(false);
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toHaveLength(1);
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/refresh", "network");
+    const second = new Controller(platform);
+    await call(second, { type: "getState" });
+    await vi.waitFor(() => expect(server.requests.filter((r) => r.path === "/api/v1/auth/refresh").length).toBeGreaterThanOrEqual(2));
+    expect(server.sessions.get(sessionId)!.revoked).toBe(false);
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toHaveLength(1);
+    const third = new Controller(platform);
+    await call(third, { type: "getState" });
+    await vi.waitFor(() => expect(server.sessions.get(sessionId)!.revoked).toBe(true));
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+  });
+
+  it("リフレッシュだけが通り失効が届かなかったら、送り直し（使用済みのトークン）でセッションが失効する", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const sessionId = stored().account.sessionId!;
+    await platform.session.remove([SESSION_ACCESS_TOKEN]);
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/auth/logout", "network");
+    await call(c, { type: "logout" });
+    expect(server.sessions.get(sessionId)!.revoked).toBe(false);
+    const restarted = new Controller(platform);
+    await call(restarted, { type: "getState" });
+    await vi.waitFor(() => expect(server.sessions.get(sessionId)!.revoked).toBe(true));
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+  });
+
+  it("置いてから 30 日を過ぎた失効のセッションは、送らずに消す", async () => {
+    await platform.local.set({ [LOCAL_REVOCATIONS]: [{ serverUrl: BASE, refreshToken: "refresh-old", addedAt: platform.clock.now - REVOCATION_MAX_AGE_MS - 1 }] });
+    const c = new Controller(platform);
+    await call(c, { type: "getState" });
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+    expect(server.requests.some((r) => r.path === "/api/v1/auth/refresh")).toBe(false);
+  });
+
+  it("同じセッションの失効を、送っている最中に 2 か所から送らない", async () => {
+    const c = new Controller(platform);
+    await call(c, loginRequest());
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/auth/logout");
+    await call(c, { type: "select", vaultIds: [loginVault().id] });
+    await call(c, { type: "sync" });
+    // 選んだ直後の送信（普通のセッションのアクセストークンでの失効）が止まっているあいだ、同期の前の
+    // 送り直しは同じトークンを送らない（送れば、リフレッシュトークンでの取り替えが走る）。
+    expect(server.requests.filter((r) => r.path === "/api/v1/auth/logout")).toHaveLength(1);
+    expect(server.requests.some((r) => r.path === "/api/v1/auth/refresh")).toBe(false);
+    release();
   });
 });

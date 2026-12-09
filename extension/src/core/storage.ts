@@ -59,14 +59,21 @@ export const LOCAL_SETTINGS = "settings";
 /** 失効させるセッション（失効の要求がまだ届いていないもの）。 */
 export const LOCAL_REVOCATIONS = "revocations";
 
-/** 失効させるセッション。リフレッシュトークンで取り替えてから `/auth/logout` を送る。 */
-export type PendingRevocation = { serverUrl: string; refreshToken: string };
+/**
+ * 失効させるセッション（拡張用のセッションだけ。普通のセッションのトークンはディスクに置かない。
+ * ADR 0014 の 2）。`addedAt` は置いた時刻（ミリ秒）。古すぎるものは送り直さずに消す。
+ */
+export type PendingRevocation = { serverUrl: string; refreshToken: string; addedAt: number };
 
 export function parseRevocations(value: unknown): PendingRevocation[] {
   if (!Array.isArray(value)) return [];
   return value.filter(
     (r): r is PendingRevocation =>
-      typeof r === "object" && r !== null && typeof r.serverUrl === "string" && typeof r.refreshToken === "string",
+      typeof r === "object" &&
+      r !== null &&
+      typeof r.serverUrl === "string" &&
+      typeof r.refreshToken === "string" &&
+      typeof r.addedAt === "number",
   );
 }
 export const SESSION_UNLOCK = "unlock";
