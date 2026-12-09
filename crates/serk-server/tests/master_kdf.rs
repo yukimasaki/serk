@@ -453,6 +453,15 @@ async fn switch_from_v1_to_v2_and_follow_on_another_device() {
     assert_eq!(res.body["master_key_generation"], 1);
     // 応答は世代だけ（暗号文は返さない。新しいラップは差分同期で取る）。
     assert_eq!(res.body, json!({ "master_key_generation": 1 }));
+    // 差分同期のページ分けに使うバイト数は、置き換えたあとの暗号文の長さと合う。
+    let mismatched: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM vaults
+         WHERE data_bytes <> length(CAST(encrypted_metadata AS BLOB)) + length(CAST(wrapped_key AS BLOB))",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(mismatched, 0);
 
     // ほかの端末は、差分同期で世代が変わったことと、新しいラップを受け取る。Vault Key は変わらない。
     let sync = sync_all(&app, &other_device).await;
@@ -788,7 +797,7 @@ async fn stale_process_refuses_after_another_raises_target() {
     let old = start(&pool, None).await;
     let c = Client::new("stale@example.com");
     assert_eq!(register(&old, &c, None).await.status, StatusCode::CREATED);
-    login(&old, &c).await;
+    let old_session = login(&old, &c).await;
 
     let new = start(&pool, Some(TARGET)).await;
     for (email, key) in [
@@ -817,6 +826,49 @@ async fn stale_process_refuses_after_another_raises_target() {
         StatusCode::CREATED
     );
     login(&new, &d).await;
+
+    // 古いプロセスの目標で切り替えさせない（もっと高いコストに切り替えたアカウントを戻さない）。
+    let stale_target = start(&pool, Some(TARGET)).await;
+    let _newer = start(&pool, Some(HIGHER)).await;
+    let sync = sync_all(&stale_target, &old_session).await;
+    let res = switch(
+        &stale_target,
+        &old_session,
+        rewrap_body(&sync, &c.master_v1(), &c.master_v2(&params), 0, &params),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.raw);
+    assert_eq!(res.body["error"], "server_outdated");
+    assert_eq!(user_row(&pool, &c.email).await.2, 0);
+}
+
+/// 同じ DB で 2 つのプロセスが同時に層を重ねても、起動は失敗せず、どのアカウントも層が 1 回だけ重なる。
+#[tokio::test]
+async fn concurrent_layering_skips_rows_already_layered() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let plain = start(&pool, None).await;
+    let clients: Vec<Client> = (0..6)
+        .map(|i| Client::new(&format!("u{i}@example.com")))
+        .collect();
+    for c in &clients {
+        assert_eq!(register(&plain, c, None).await.status, StatusCode::CREATED);
+    }
+    // 目標と層の並びを記録してから、層を重ねる処理を 2 つ同時に流す。
+    let layers =
+        db::pinned_verifier_layers(&pool, Settings::for_tests().verifier_cost, Some(TARGET))
+            .await
+            .unwrap();
+    let (a, b) = tokio::join!(
+        db::apply_verifier_layers(&pool, &layers),
+        db::apply_verifier_layers(&pool, &layers)
+    );
+    a.unwrap();
+    b.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    for c in &clients {
+        assert_eq!(user_row(&pool, &c.email).await.1, 1);
+        login(&app, c).await;
+    }
 }
 
 /// 層を知らない旧い版のプロセスが書いた、層の足りない検証子は、定期処理が層を重ねて直す。

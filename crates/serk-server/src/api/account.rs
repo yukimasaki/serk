@@ -13,7 +13,7 @@ use axum::extract::State;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::api::auth::{AuthUser, CostDto, MasterKdfDto};
+use crate::api::auth::{AuthUser, CostDto, MasterKdfDto, ensure_layers_current};
 use crate::api::vaults::byte_len;
 use crate::api::{ApiJson, validate_envelope, validate_id};
 use crate::config::Argon2Cost;
@@ -157,6 +157,9 @@ pub async fn switch_master_kdf(
 
     // Vault の作成・ラップの更新と直列にする（ADR 0012 の 5-1。どれも書き込みのロックを最初に取る）。
     let mut tx = db::begin_write(&state.pool).await?;
+    // 同じ DB を使う別のプロセスが目標を上げていれば（層が 1 つ増える）、このプロセスの目標は古い。
+    // 古い目標で、もう高いコストに切り替えたアカウントを低いコストに戻さないよう断る。
+    ensure_layers_current(&state, &mut *tx).await?;
     let current = master_row(&mut *tx, user.user_id).await?;
     if current.master_key_generation != req.expected_generation {
         return Err(ApiError::Conflict("master_key_changed"));
@@ -166,8 +169,11 @@ pub async fn switch_master_kdf(
         return Err(ApiError::Conflict("kdf_up_to_date"));
     }
 
-    let existing: Vec<(String, i64, i64, String)> = sqlx::query_as(
-        "SELECT id, generation, version, encrypted_metadata FROM vaults WHERE user_id = ?",
+    // メタデータは中身を読まず、バイト数だけを SQLite に数えさせる（大きなメタデータの Vault が
+    // 多くても、切り替えでメモリに読み込まない）。
+    let existing: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT id, generation, version, length(CAST(encrypted_metadata AS BLOB))
+         FROM vaults WHERE user_id = ?",
     )
     .bind(user.user_id)
     .fetch_all(&mut *tx)
@@ -181,12 +187,12 @@ pub async fn switch_master_kdf(
         return Err(ApiError::Conflict("version_conflict"));
     }
     let mut rewraps = Vec::with_capacity(existing.len());
-    for (id, generation, version, metadata) in existing {
+    for (id, generation, version, metadata_bytes) in existing {
         let v = sent
             .get(id.as_str())
             .filter(|v| v.generation == generation && v.version == version)
             .ok_or(ApiError::Conflict("version_conflict"))?;
-        rewraps.push((id, byte_len(&metadata) + byte_len(&v.wrapped_key), *v));
+        rewraps.push((id, metadata_bytes + byte_len(&v.wrapped_key), *v));
     }
     rewraps.sort_by(|a, b| a.0.cmp(&b.0));
 

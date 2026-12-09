@@ -554,20 +554,24 @@ pub async fn apply_verifier_layers(pool: &SqlitePool, layers: &[Argon2Cost]) -> 
         total,
         "検証子に層を重ねます（終わるまで要求を受け付けません）"
     );
-    for (done, (user_id, have)) in pending.into_iter().enumerate() {
+    for (done, (user_id, _)) in pending.into_iter().enumerate() {
+        // 書き込みのロックを取ってから、今の層の数を読み直す。同じ DB を使う別のプロセスが同時に
+        // 起動して先に重ねていれば、そのアカウントは飛ばす（消されていても飛ばす）。
+        let mut tx = begin_write(pool).await?;
+        let row: Option<(Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT verifier, verifier_salt, verifier_layers FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((verifier, salt, have)) = row.filter(|(_, _, have)| *have < full) else {
+            continue;
+        };
         if have < 0 {
             anyhow::bail!(
                 "アカウントの検証子の層の数（{have}）が、記録した並び（{full}）と合いません"
             );
         }
-        let mut tx = begin_write(pool).await?;
-        let (verifier, salt): (Vec<u8>, Vec<u8>) = sqlx::query_as(
-            "SELECT verifier, verifier_salt FROM users WHERE id = ? AND verifier_layers = ?",
-        )
-        .bind(user_id)
-        .bind(have)
-        .fetch_one(&mut *tx)
-        .await?;
         let verifier: [u8; crate::verifier::VERIFIER_LEN] = verifier
             .try_into()
             .map_err(|_| anyhow::anyhow!("検証子の長さが不正です"))?;

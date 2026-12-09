@@ -200,7 +200,7 @@ async fn compute_verifier(
 /// ログインを確かめると正しい Auth Key を断り、登録すると層の足りない検証子を作るので、
 /// 503 `server_outdated` で断る（ADR 0012 の 2-1）。アカウントの有無を見る前に確かめるので、
 /// 応答からアカウントの有無は分からない。
-async fn ensure_layers_current<'e, E>(state: &AppState, executor: E) -> ApiResult<()>
+pub(crate) async fn ensure_layers_current<'e, E>(state: &AppState, executor: E) -> ApiResult<()>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
@@ -606,14 +606,17 @@ pub async fn login(
         });
     }
     let auth_key = decode_auth_key(&req.auth_key)?;
-    ensure_layers_current(&state, &state.pool).await?;
-
+    // 層の並びの確認と検証子の読み出しを、同じ読み取りの断面で行う（間に別のプロセスが層を
+    // 重ねても、古い並びで新しい検証子を照らさない）。
+    let mut snapshot = state.pool.begin().await?;
+    ensure_layers_current(&state, &mut *snapshot).await?;
     let row: Option<VerifierRow> = sqlx::query_as(
         "SELECT id, verifier, verifier_salt, verifier_layers FROM users WHERE email = ?",
     )
     .bind(&email)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *snapshot)
     .await?;
+    snapshot.commit().await?;
 
     // アカウントが無くても、記録した層の並びをすべて計算する。同じコストの Argon2id を同じ回数
     // 回すので、処理時間からアカウントの有無が分からない（ADR 0012 の 2-1）。全アカウントの層の数は
