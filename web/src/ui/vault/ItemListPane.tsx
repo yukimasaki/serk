@@ -38,6 +38,7 @@ export function ItemListPane({
   onNew,
   onOpen,
   onCopy,
+  focusSignal = 0,
 }: {
   /** 選んでいる表示の名前（Vault 名・すべてのアイテム・ゴミ箱・タグ） */
   title: string;
@@ -61,6 +62,8 @@ export function ItemListPane({
   onNew?: () => void;
   onOpen: (item: ItemEntry) => void;
   onCopy: (item: ItemEntry) => void;
+  /** 増えるたびに、起点の行を見える位置までスクロールしてフォーカスを移す（詳細を閉じたとき） */
+  focusSignal?: number;
 }) {
   const touch = useMediaQuery(ONE_PANE_QUERY);
   const pitch = touch ? ROW_PITCH_TOUCH : ROW_PITCH;
@@ -69,13 +72,14 @@ export function ItemListPane({
   const { openNav, navOpen, navId } = useShellNav();
   const [cursor, setCursor] = useState(0);
   /** キーボードで移った先の行。見える位置までスクロールさせる */
-  const [scrollTarget, setScrollTarget] = useState<number | null>(null);
+  const [scrollRequest, setScrollRequest] = useState<{ index: number; seq: number } | null>(null);
   /** フォーカスを移すのを待っている行（描かれたら移す） */
   const pendingFocus = useRef<number | null>(null);
 
   const keyOf = (item: ItemEntry) => `${item.vaultId}/${item.id}`;
   const activeIndex = activeKey === null ? -1 : items.findIndex((i) => keyOf(i) === activeKey);
-  // 開いているアイテムがあれば、そこをキーボードの起点にする
+  // 開いているアイテムがあれば、そこをキーボードの起点にする（閉じたあとも、その行から続ける）
+  if (activeIndex >= 0 && activeIndex !== cursor) setCursor(activeIndex);
   const current = Math.min(activeIndex >= 0 ? activeIndex : cursor, Math.max(0, items.length - 1));
 
   // 行に移ったら、その行が描かれてからフォーカスを移す（仮想スクロールなので、描かれるまで要素が無いことがある）
@@ -103,12 +107,20 @@ export function ItemListPane({
     if (items.length === 0) return;
     const next = Math.max(0, Math.min(items.length - 1, i));
     setCursor(next);
-    setScrollTarget(next);
+    setScrollRequest((r) => ({ index: next, seq: (r?.seq ?? 0) + 1 }));
     // 描かれている行なら、その場で移す。まだ描かれていなければ、スクロールして描かれてから移す
     const el = listRef.current?.querySelector<HTMLElement>(`[data-row-index="${next}"] [data-slot="row"]`);
     if (el) el.focus();
     else pendingFocus.current = next;
   };
+
+  // 詳細を閉じたら、起点の行に戻る（描かれていなければスクロールしてから）
+  const signalSeen = useRef(focusSignal);
+  useEffect(() => {
+    if (signalSeen.current === focusSignal) return;
+    signalSeen.current = focusSignal;
+    requestAnimationFrame(() => moveTo(current));
+  });
 
   const onRowKey = (e: KeyboardEvent<HTMLElement>, index: number, item: ItemEntry) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -124,6 +136,8 @@ export function ItemListPane({
   };
 
   const onSearchKey = (e: KeyboardEvent<HTMLInputElement>) => {
+    // IME の変換中のキー（確定の Enter・候補の ↓・取り消しの Esc）は横取りしない
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       moveTo(current);
@@ -170,6 +184,10 @@ export function ItemListPane({
             value={query}
             onChange={(e) => onQuery(e.target.value)}
             onKeyDown={onSearchKey}
+            onFocus={() => {
+              // 検索に戻ったら、行へのフォーカスの予約を消す（入力の途中で行へ移らないように）
+              pendingFocus.current = null;
+            }}
             className="h-12 w-full rounded-full bg-surface-container-high pr-4 pl-12 text-body-large text-on-surface outline-none placeholder:text-on-surface-variant focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-secondary"
           />
         </label>
@@ -194,8 +212,8 @@ export function ItemListPane({
           <Chip pressed={tag === null} onClick={() => onTag(null)}>
             すべて
           </Chip>
-          {tags.slice(0, 10).map(([t]) => (
-            <Chip key={t} pressed={tag === t} onClick={() => onTag(tag === t ? null : t)}>
+          {tags.map(([t]) => (
+            <Chip key={t} pressed={tag === t} onClick={() => onTag(t)}>
               {t}
             </Chip>
           ))}
@@ -216,7 +234,7 @@ export function ItemListPane({
             items={items}
             rowHeight={pitch}
             getKey={keyOf}
-            scrollToIndex={scrollTarget}
+            scrollRequest={scrollRequest}
             renderRow={(item, index) => (
               <ItemRow
                 item={item}

@@ -11,7 +11,7 @@ export function VirtualList<T>({
   label,
   overscan = 8,
   className = "item-list",
-  scrollToIndex,
+  scrollRequest,
 }: {
   items: readonly T[];
   rowHeight: number;
@@ -20,8 +20,11 @@ export function VirtualList<T>({
   label: string;
   overscan?: number;
   className?: string;
-  /** この番号の行が見えていなければ、見える位置までスクロールする（キーボードで行を移ったとき）。 */
-  scrollToIndex?: number | null;
+  /**
+   * この番号の行が見えていなければ、見える位置までスクロールする（キーボードで行を移ったとき）。
+   * 同じ行への依頼でも毎回動くよう、`seq` を変えて渡す。
+   */
+  scrollRequest?: { index: number; seq: number } | null;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -45,8 +48,8 @@ export function VirtualList<T>({
 
   useEffect(() => {
     const el = ref.current;
-    if (!el || scrollToIndex == null || scrollToIndex < 0) return;
-    const rowTop = scrollToIndex * rowHeight;
+    if (!el || !scrollRequest || scrollRequest.index < 0) return;
+    const rowTop = scrollRequest.index * rowHeight;
     const viewport = el.clientHeight;
     let next = el.scrollTop;
     if (rowTop < next) next = rowTop;
@@ -55,7 +58,7 @@ export function VirtualList<T>({
       el.scrollTop = next;
       setScrollTop(next);
     }
-  }, [scrollToIndex, rowHeight]);
+  }, [scrollRequest, rowHeight]);
 
   // 件数が減ってスクロール位置が末尾を越えたら、ブラウザが戻す位置に合わせる。
   const total = items.length * rowHeight;

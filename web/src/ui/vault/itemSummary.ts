@@ -15,11 +15,14 @@ export function itemSubtitle(payload: ItemPayload): string {
 
 /**
  * 一覧の行の［コピー］と、キーボードの C でコピーするフィールド。パスワード（`hidden`）を先に選び、
- * 無ければ値のある最初のフィールド。値はここでは読まず、押したときだけ読む。
+ * 無ければ値のある最初のテキストか URL。ワンタイムパスワードのシードや SSH の秘密鍵は、黙ってコピーしない。
+ * 値はここでは読まず、押したときだけ読む。
  */
 export function primaryCopyField(payload: ItemPayload): Field | null {
   const fields = payload.sections.flatMap((s) => s.fields).filter((f) => f.value !== "");
-  return fields.find((f) => f.type === "hidden") ?? fields[0] ?? null;
+  return (
+    fields.find((f) => f.type === "hidden") ?? fields.find((f) => isSearchableField(f) && f.type !== "multiline") ?? null
+  );
 }
 
 /** 一覧の行の更新日時。今日なら時刻、今年なら月日、それより前なら年月日。 */

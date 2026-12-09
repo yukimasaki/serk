@@ -104,6 +104,18 @@ describe("ItemListPane のキーボード操作", () => {
     expect(props.onQuery).toHaveBeenCalledWith("");
   });
 
+  it("IME の変換中の Enter・↓・Esc は横取りしない", () => {
+    const props = renderPane({ query: "x" });
+    const search = screen.getByRole("searchbox", { name: "検索" });
+    search.focus();
+    fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(search, { key: "ArrowDown", keyCode: 229 });
+    fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+    expect(props.onOpen).not.toHaveBeenCalled();
+    expect(props.onQuery).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(search);
+  });
+
   it("行の名前はタイトルだけにし、補足（ユーザー名・タグ・更新日時）は説明として読ませる。秘密の値は出さない", () => {
     renderPane();
     const row = screen.getByRole("button", { name: "A" });

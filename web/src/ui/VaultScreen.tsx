@@ -38,13 +38,6 @@ function errorText(err: unknown): string {
   return "エラーが発生しました。もう一度やり直してください。";
 }
 
-/** 一覧で行のボタンのうち、Tab で入る行（キーボードの起点）にフォーカスを戻す。 */
-function focusListRow() {
-  requestAnimationFrame(() =>
-    document.querySelector<HTMLElement>('[data-slot="app-shell-list"] [data-slot="row"][tabindex="0"]')?.focus(),
-  );
-}
-
 export function VaultScreen({
   session,
   snapshot,
@@ -60,6 +53,8 @@ export function VaultScreen({
   const [panel, setPanel] = useState<Panel>({ kind: "none" });
   const [notice, setNotice] = useState<Notice>(null);
   const [syncing, setSyncing] = useState(false);
+  /** 詳細を閉じたときに、一覧の起点の行へフォーカスを戻す合図 */
+  const [focusSignal, setFocusSignal] = useState(0);
 
   // 選んでいた Vault が削除されたら、先頭の Vault（無ければ、すべてのアイテム）に戻す。
   const selectedExists = selected === TRASH || selected === ALL || snapshot.vaults.some((v) => v.id === selected);
@@ -137,7 +132,7 @@ export function VaultScreen({
       if (panel.kind !== "view" && panel.kind !== "history" && panel.kind !== "settings") return;
       e.preventDefault();
       setPanel({ kind: "none" });
-      focusListRow();
+      setFocusSignal((n) => n + 1);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -160,7 +155,10 @@ export function VaultScreen({
   return (
     <AppShell
       detailOpen={panel.kind !== "none"}
-      onBack={() => setPanel({ kind: "none" })}
+      onBack={() => {
+        setPanel({ kind: "none" });
+        setFocusSignal((n) => n + 1);
+      }}
       banner={
         <>
           {snapshot.syncFailed && (
@@ -215,7 +213,9 @@ export function VaultScreen({
           onCreateVault={(name) =>
             run(async () => {
               const id = await session.createVault(name);
-              select(id);
+              // 作った Vault を選ぶ。詳細のペインは閉じない（作るのを待つあいだに開いた画面を消さない）
+              setSelected(id);
+              setTag(null);
             }, "Vault を作成しました。")
           }
         />
@@ -269,9 +269,12 @@ export function VaultScreen({
           tags={tags}
           tag={tag}
           onTag={(t) => {
+            // nav のタグと同じく、すべての Vault のアイテムをそのタグで絞り込む（見出しと nav の選択を合わせる）
+            if (t !== null) setSelected(ALL);
             setTag(t);
             setPanel({ kind: "none" });
           }}
+          focusSignal={focusSignal}
           inTrash={inTrash}
           syncing={syncing}
           onSync={syncNow}

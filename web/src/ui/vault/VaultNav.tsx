@@ -74,7 +74,7 @@ export function VaultNav({
           <>
             <NavHeading>タグ</NavHeading>
             <ul className="flex flex-col gap-0.5">
-              {tags.slice(0, 12).map(([t, n]) => (
+              {tags.map(([t, n]) => (
                 <li key={t}>
                   <NavItem
                     icon={
@@ -111,7 +111,14 @@ export function VaultNav({
           <span className="min-w-0 flex-1 truncate text-body-medium text-on-surface-variant">{email}</span>
         </div>
         <div className="flex items-center gap-1 px-2">
-          <Button variant="ghost" size="icon" aria-label="設定" aria-pressed={settingsOpen} onClick={onSettings}>
+          <Button
+            variant="ghost"
+            size="icon"
+            data-nav-pick
+            aria-label="設定"
+            aria-pressed={settingsOpen}
+            onClick={onSettings}
+          >
             <SettingsIcon />
           </Button>
           <Button variant="ghost" size="icon" aria-label="ロック" onClick={onLock}>
