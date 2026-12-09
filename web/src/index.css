@@ -1,46 +1,22 @@
 :root {
-  color-scheme: light dark;
-  font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
   line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
-  --bg: #f7f7f8;
-  --surface: #ffffff;
-  --border: #e2e2e6;
-  --text: #1c1c21;
-  --muted: #62626e;
-  --accent: #2b5fd9;
-  --accent-text: #ffffff;
-  --active: #e8eefc;
-  --danger: #b3261e;
-  --info-bg: #eef3fd;
-  --error-bg: #fdecea;
-  --radius: 8px;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #141417;
-    --surface: #1c1c21;
-    --border: #2e2e35;
-    --text: #ececf1;
-    --muted: #a0a0ab;
-    --accent: #7aa2ff;
-    --accent-text: #0b1530;
-    --active: #24304d;
-    --danger: #ff8a80;
-    --info-bg: #1d2740;
-    --error-bg: #3a1d1b;
-  }
+  /* 作り直す前の画面の色を、M3 の色の役割に合わせる（作り直し終えたらこのファイルごと消す。#93） */
+  --legacy-bg: var(--md-sys-color-surface-container-low);
+  --legacy-surface: var(--md-sys-color-surface);
+  --legacy-border: var(--md-sys-color-outline-variant);
+  --legacy-text: var(--md-sys-color-on-surface);
+  --legacy-muted: var(--md-sys-color-on-surface-variant);
+  --legacy-accent: var(--md-sys-color-primary);
+  --legacy-accent-text: var(--md-sys-color-on-primary);
+  --legacy-active: var(--md-sys-color-secondary-container);
+  --legacy-danger: var(--md-sys-color-error);
+  --legacy-info-bg: var(--md-sys-color-secondary-container);
+  --legacy-error-bg: var(--md-sys-color-error-container);
+  --legacy-radius: 8px;
 }
 
 * {
   box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
 }
 
 h1,
@@ -56,7 +32,7 @@ h2 {
 
 h3 {
   font-size: 0.85rem;
-  color: var(--muted);
+  color: var(--legacy-muted);
   font-weight: 600;
 }
 
@@ -68,55 +44,57 @@ textarea {
   color: inherit;
 }
 
-input,
+/* 作り直した画面の M3E の部品（data-slot を持つ）には、ここの要素の決まりを当てない。
+   :where() で包み、詳細度を要素 1 つのままにする（.item-row などのクラスの決まりが勝つように） */
+input:where(:not([data-slot="text-field"] input, [data-slot])),
 select,
 textarea {
   width: 100%;
   padding: 0.45rem 0.6rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--legacy-border);
   border-radius: 6px;
-  background: var(--surface);
+  background: var(--legacy-surface);
 }
 
-input:focus-visible,
+input:where(:not([data-slot="text-field"] input, [data-slot])):focus-visible,
 select:focus-visible,
 textarea:focus-visible,
-button:focus-visible {
-  outline: 2px solid var(--accent);
+button:where(:not([data-slot])):focus-visible {
+  outline: 2px solid var(--legacy-accent);
   outline-offset: 1px;
 }
 
-button {
+button:where(:not([data-slot])) {
   padding: 0.4rem 0.8rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--legacy-border);
   border-radius: 6px;
-  background: var(--surface);
+  background: var(--legacy-surface);
   cursor: pointer;
   white-space: nowrap;
 }
 
-button:hover:not(:disabled) {
-  background: var(--active);
+button:where(:not([data-slot])):hover:not(:disabled) {
+  background: var(--legacy-active);
 }
 
-button:disabled {
+button:where(:not([data-slot])):disabled {
   opacity: 0.6;
   cursor: default;
 }
 
 button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-text);
+  background: var(--legacy-accent);
+  border-color: var(--legacy-accent);
+  color: var(--legacy-accent-text);
 }
 
 button.primary:hover:not(:disabled) {
-  background: var(--accent);
+  background: var(--legacy-accent);
   filter: brightness(1.08);
 }
 
 button.danger {
-  color: var(--danger);
+  color: var(--legacy-danger);
 }
 
 button.small {
@@ -127,12 +105,12 @@ button.small {
 button.link {
   border: none;
   background: none;
-  color: var(--accent);
+  color: var(--legacy-accent);
   padding: 0.25rem 0;
 }
 
 .muted {
-  color: var(--muted);
+  color: var(--legacy-muted);
 }
 
 .row {
@@ -151,11 +129,6 @@ button.link {
   white-space: nowrap;
 }
 
-.brand {
-  font-weight: 700;
-  letter-spacing: 0.02em;
-}
-
 .notice {
   margin: 0;
   padding: 0.55rem 0.8rem;
@@ -164,48 +137,22 @@ button.link {
 }
 
 .notice-info {
-  background: var(--info-bg);
+  background: var(--legacy-info-bg);
 }
 
 .notice-error {
-  background: var(--error-bg);
-  color: var(--danger);
+  background: var(--legacy-error-bg);
+  color: var(--legacy-danger);
 }
 
 .empty {
-  color: var(--muted);
+  color: var(--legacy-muted);
   text-align: center;
   padding: 2rem 1rem;
   margin: 0;
 }
 
 /* ---- ログイン ---- */
-
-.auth {
-  max-width: 26rem;
-  margin: 0 auto;
-  padding: 4rem 1rem;
-  display: grid;
-  gap: 1rem;
-}
-
-.auth .brand {
-  font-size: 1.6rem;
-  text-align: center;
-}
-
-.card {
-  display: grid;
-  gap: 0.9rem;
-  padding: 1.5rem;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-}
-
-.card p {
-  margin: 0;
-}
 
 .form-row {
   display: grid;
@@ -217,54 +164,7 @@ button.link {
   font-weight: 600;
 }
 
-.secret-key-box {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0.7rem;
-  border: 1px dashed var(--border);
-  border-radius: 6px;
-}
-
-.secret-key-box code {
-  font-size: 1rem;
-  font-variant-numeric: tabular-nums;
-  word-break: break-all;
-}
-
 /* ---- Vault の画面 ---- */
-
-.shell {
-  display: grid;
-  grid-template-columns: 13rem minmax(16rem, 22rem) 1fr;
-  grid-template-rows: auto auto 1fr;
-  grid-template-areas:
-    "top top top"
-    "banner banner banner"
-    "side list detail";
-  height: 100vh;
-}
-
-.topbar {
-  grid-area: top;
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.6rem 1rem;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-}
-
-.topbar-user {
-  margin-left: auto;
-  margin-right: 0.5rem;
-  font-size: 0.85rem;
-}
-
-.banners {
-  grid-area: banner;
-}
 
 .banner {
   display: flex;
@@ -279,25 +179,6 @@ button.link {
   background: none;
 }
 
-.sidebar {
-  grid-area: side;
-  padding: 1rem 0.6rem;
-  border-right: 1px solid var(--border);
-  overflow-y: auto;
-  display: grid;
-  align-content: start;
-  gap: 0.5rem;
-}
-
-.sidebar-title {
-  font-size: 0.75rem;
-  color: var(--muted);
-  padding: 0 0.5rem;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-
-.vault-list,
 .item-list,
 .revision-list,
 .tags {
@@ -306,60 +187,8 @@ button.link {
   padding: 0;
 }
 
-.nav-item {
-  width: 100%;
-  text-align: left;
-  border: none;
-  background: none;
-  padding: 0.4rem 0.6rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.nav-item.active,
 .item-row.active {
-  background: var(--active);
-}
-
-.new-vault {
-  justify-self: start;
-  margin-left: 0.5rem;
-}
-
-.new-vault-form {
-  display: grid;
-  gap: 0.4rem;
-  padding: 0 0.3rem;
-}
-
-.list {
-  grid-area: list;
-  border-right: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-
-.vault-header {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.8rem 0.8rem 0;
-}
-
-.vault-header input {
-  flex: 1;
-  min-width: 0;
-}
-
-.vault-name {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  font-size: 1rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  background: var(--legacy-active);
 }
 
 .settings {
@@ -375,7 +204,7 @@ button.link {
   justify-content: space-between;
   gap: 0.5rem 1rem;
   padding-bottom: 0.8rem;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--legacy-border);
 }
 
 .settings-row > :first-child {
@@ -386,7 +215,7 @@ button.link {
 .settings-note {
   order: 3;
   flex-basis: 100%;
-  color: var(--danger);
+  color: var(--legacy-danger);
   font-size: 0.85rem;
 }
 
@@ -394,13 +223,6 @@ button.link {
   width: auto;
   min-width: min(8rem, 100%);
   max-width: 100%;
-}
-
-.list-toolbar {
-  display: flex;
-  gap: 0.5rem;
-  padding: 0.8rem;
-  border-bottom: 1px solid var(--border);
 }
 
 .item-list {
@@ -431,7 +253,7 @@ button.link {
   display: grid;
   text-align: left;
   border: none;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--legacy-border);
   border-radius: 0;
   background: none;
   padding: 0.6rem 0.9rem;
@@ -453,10 +275,10 @@ button.link {
 }
 
 .detail {
-  grid-area: detail;
+  height: 100%;
   overflow-y: auto;
   padding: 1.25rem 1.5rem;
-  background: var(--surface);
+  background: var(--legacy-surface);
 }
 
 .item-detail,
@@ -487,8 +309,8 @@ button.link {
 
 .fields {
   margin: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border: 1px solid var(--legacy-border);
+  border-radius: var(--legacy-radius);
 }
 
 .field-row {
@@ -498,12 +320,12 @@ button.link {
 }
 
 .field-row + .field-row {
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--legacy-border);
 }
 
 .field-row dt {
   font-size: 0.8rem;
-  color: var(--muted);
+  color: var(--legacy-muted);
 }
 
 .field-row dd {
@@ -544,7 +366,7 @@ button.link {
 .tag {
   padding: 0.1rem 0.55rem;
   border-radius: 999px;
-  background: var(--active);
+  background: var(--legacy-active);
   font-size: 0.8rem;
 }
 
@@ -558,8 +380,8 @@ button.link {
   gap: 0.5rem;
   margin: 0;
   padding: 0.8rem;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border: 1px solid var(--legacy-border);
+  border-radius: var(--legacy-radius);
 }
 
 .section-name {
@@ -578,8 +400,8 @@ button.link {
 }
 
 .revision-list {
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border: 1px solid var(--legacy-border);
+  border-radius: var(--legacy-radius);
   overflow: hidden;
 }
 
@@ -587,40 +409,7 @@ button.link {
   display: grid;
   gap: 0.75rem;
   padding-top: 0.5rem;
-  border-top: 1px solid var(--border);
-}
-
-@media (max-width: 720px) {
-  .shell {
-    /* 中身の最小幅で列が広がらないように（幅 320px でも画面に収める）。 */
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto auto auto 1fr;
-    grid-template-areas:
-      "top"
-      "banner"
-      "side"
-      "list"
-      "detail";
-    height: auto;
-  }
-
-  .topbar {
-    flex-wrap: wrap;
-  }
-
-  .topbar-user {
-    flex-basis: 100%;
-    order: -1;
-    margin: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  /* 画面全体は伸びるので、一覧には高さの上限を付けて中でスクロールさせる（仮想スクロールのため）。 */
-  .list {
-    height: 60vh;
-  }
+  border-top: 1px solid var(--legacy-border);
 }
 
 .clipboard-notice {
@@ -629,19 +418,8 @@ button.link {
   right: 1rem;
   bottom: 1rem;
   z-index: 10;
-  border-radius: var(--radius);
+  border-radius: var(--legacy-radius);
   box-shadow: 0 4px 16px rgb(0 0 0 / 0.15);
-}
-
-.checkbox {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  font-size: 0.9rem;
-}
-
-.checkbox input {
-  width: auto;
 }
 
 .tag-remove {

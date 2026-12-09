@@ -1,4 +1,9 @@
-import { useId, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useId, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { Alert } from "@/components/m3e/alert";
+import { Button } from "@/components/m3e/button";
+import { Card } from "@/components/m3e/card";
+import { Checkbox } from "@/components/m3e/checkbox";
+import { TextField } from "@/components/m3e/text-field";
 import { ApiError, type ApiClient } from "../api/client";
 import { loadWasm } from "../wasm";
 import { VaultSession, describeAuthError, newSecretKey, registerAccount } from "../vault/session";
@@ -20,14 +25,7 @@ export function AuthScreen({
   const [registered, setRegistered] = useState(false);
 
   return (
-    <main className="auth">
-      <h1 className="brand">serk</h1>
-      {notice && <p role="alert" className="notice notice-error">{notice}</p>}
-      {registered && mode === "login" && (
-        <p role="status" className="notice notice-info">
-          登録しました。
-        </p>
-      )}
+    <AuthLayout>
       {mode === "login" ? (
         <LoginForm
           api={api}
@@ -38,6 +36,12 @@ export function AuthScreen({
             setRegistered(false);
             setMode("register");
           }}
+          messages={
+            <>
+              {notice && <ErrorMessage>{notice}</ErrorMessage>}
+              {registered && <InfoMessage>登録しました。</InfoMessage>}
+            </>
+          }
         />
       ) : (
         <RegisterFlow
@@ -49,11 +53,67 @@ export function AuthScreen({
             setMode("login");
           }}
           onSwitch={() => setMode("login")}
+          messages={notice && <ErrorMessage>{notice}</ErrorMessage>}
         />
       )}
-    </main>
+    </AuthLayout>
   );
 }
+
+/** ログイン・新規登録・ロックの解除の画面の枠。ワイヤーフレームの「ログイン」の画面（#93）。 */
+function AuthLayout({ children }: { children: ReactNode }) {
+  return (
+    <div className="grid min-h-dvh grid-rows-[auto_1fr] bg-surface-container max-[700px]:bg-surface">
+      <header className="px-7 py-6 max-[700px]:p-5">
+        <span className="text-title-large-emphasized">serk</span>
+      </header>
+      <main className="grid place-items-center px-5 pt-2 pb-18 max-[700px]:place-items-start max-[700px]:pt-6 max-[700px]:pb-10">
+        <Card
+          variant="elevated"
+          className="w-full max-w-[400px] gap-0 px-8 py-8 max-[700px]:mx-auto max-[700px]:rounded-none max-[700px]:bg-transparent max-[700px]:p-0 max-[700px]:shadow-none"
+        >
+          {children}
+        </Card>
+      </main>
+    </div>
+  );
+}
+
+function FormTitle({ id, children }: { id: string; children: ReactNode }) {
+  return (
+    <h1 id={id} className="mb-6 text-headline-small">
+      {children}
+    </h1>
+  );
+}
+
+function ErrorMessage({ children }: { children: ReactNode }) {
+  return (
+    <Alert variant="destructive" className="py-3">
+      {children}
+    </Alert>
+  );
+}
+
+function InfoMessage({ children }: { children: ReactNode }) {
+  return (
+    <Alert variant="info" role="status" className="py-3">
+      {children}
+    </Alert>
+  );
+}
+
+/** 送信のボタンと、下に並べる文字のボタン（画面の切り替え）。 */
+function FormActions({ children, alt }: { children: ReactNode; alt?: ReactNode }) {
+  return (
+    <div className="mt-2 flex flex-col gap-4">
+      {children}
+      {alt && <div className="flex justify-center">{alt}</div>}
+    </div>
+  );
+}
+
+const formClass = "flex flex-col gap-4";
 
 function LoginForm({
   api,
@@ -61,17 +121,20 @@ function LoginForm({
   onEmailChange,
   onLogin,
   onSwitch,
+  messages,
 }: {
   api: ApiClient;
   email: string;
   onEmailChange: (email: string) => void;
   onLogin: (session: VaultSession) => void;
   onSwitch: () => void;
+  messages?: ReactNode;
 }) {
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const titleId = useId();
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -90,18 +153,24 @@ function LoginForm({
   };
 
   return (
-    <form className="card" onSubmit={submit} aria-labelledby="login-title">
-      <h2 id="login-title">ログイン</h2>
+    <form className={formClass} onSubmit={submit} aria-labelledby={titleId}>
+      <FormTitle id={titleId}>ログイン</FormTitle>
+      {messages}
       <EmailInput value={email} onChange={onEmailChange} />
       <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
       <SecretKeyInput value={secretKey} onChange={setSecretKey} />
-      {error && <p role="alert" className="notice notice-error">{error}</p>}
-      <button type="submit" className="primary" disabled={busy}>
-        {busy ? "ログイン中…" : "ログイン"}
-      </button>
-      <button type="button" className="link" onClick={onSwitch}>
-        新規登録
-      </button>
+      {error && <ErrorMessage>{error}</ErrorMessage>}
+      <FormActions
+        alt={
+          <Button type="button" variant="text" onClick={onSwitch}>
+            アカウントを作成
+          </Button>
+        }
+      >
+        <Button type="submit" className="w-full" disabled={busy}>
+          {busy ? "ログイン中…" : "ログイン"}
+        </Button>
+      </FormActions>
     </form>
   );
 }
@@ -118,12 +187,14 @@ function RegisterFlow({
   onEmailChange,
   onRegistered,
   onSwitch,
+  messages,
 }: {
   api: ApiClient;
   email: string;
   onEmailChange: (email: string) => void;
   onRegistered: () => void;
   onSwitch: () => void;
+  messages?: ReactNode;
 }) {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -139,6 +210,8 @@ function RegisterFlow({
   const [alreadyRegistered, setAlreadyRegistered] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const titleId = useId();
+  const storedId = useId();
 
   const next = async (e: FormEvent) => {
     e.preventDefault();
@@ -189,58 +262,81 @@ function RegisterFlow({
 
   if (secretKey) {
     return (
-      <form className="card" onSubmit={register} aria-labelledby="secret-key-title">
-        <h2 id="secret-key-title">Secret Key</h2>
-        <p>ログインに必要です。再表示できないため、安全な場所に保管してください。</p>
-        <div className="secret-key-box">
-          <code data-testid="secret-key">{secretKey}</code>
-          <CopyButton value={secretKey} label="Secret Key をコピー" />
+      <form className={formClass} onSubmit={register} aria-labelledby={titleId}>
+        <FormTitle id={titleId}>Secret Key</FormTitle>
+        {messages}
+        <div className="flex flex-col gap-3">
+          <code
+            data-testid="secret-key"
+            className="rounded-md bg-surface-container-highest px-4 py-3.5 font-mono text-title-medium break-all text-on-surface"
+          >
+            {secretKey}
+          </code>
+          <div>
+            <CopyButton value={secretKey} label="Secret Key をコピー" />
+          </div>
         </div>
-        <label className="checkbox">
-          <input type="checkbox" checked={stored} onChange={(e) => setStored(e.target.checked)} />
+        <p className="flex items-start gap-3 rounded-md bg-sensitive-container px-4 py-3 text-body-medium text-on-sensitive-container">
+          <WarningIcon />
+          <span>この画面を閉じると再表示できません</span>
+        </p>
+        <label htmlFor={storedId} className="flex cursor-pointer items-center gap-4 py-2 pl-[11px] text-body-large">
+          <Checkbox id={storedId} checked={stored} onCheckedChange={(checked) => setStored(checked)} />
           Secret Key を保管しました
         </label>
-        {error && <p role="alert" className="notice notice-error">{error}</p>}
-        {alreadyRegistered ? (
-          <button type="button" className="primary" onClick={onRegistered}>
-            ログイン
-          </button>
-        ) : (
-          <button type="submit" className="primary" disabled={!stored || busy}>
-            {busy ? "登録中…" : "登録"}
-          </button>
-        )}
-        {!uncertain && !alreadyRegistered && (
-          <button
-            type="button"
-            className="link"
-            onClick={() => {
-              setSecretKey(null);
-              setStored(false);
-              setAttempted(false);
-              setError(null);
-            }}
-          >
-            戻る
-          </button>
-        )}
+        {error && <ErrorMessage>{error}</ErrorMessage>}
+        <FormActions
+          alt={
+            !uncertain &&
+            !alreadyRegistered && (
+              <Button
+                type="button"
+                variant="text"
+                onClick={() => {
+                  setSecretKey(null);
+                  setStored(false);
+                  setAttempted(false);
+                  setError(null);
+                }}
+              >
+                戻る
+              </Button>
+            )
+          }
+        >
+          {alreadyRegistered ? (
+            <Button type="button" className="w-full" onClick={onRegistered}>
+              ログイン
+            </Button>
+          ) : (
+            <Button type="submit" className="w-full" disabled={!stored || busy}>
+              {busy ? "作成中…" : "アカウントを作成"}
+            </Button>
+          )}
+        </FormActions>
       </form>
     );
   }
 
   return (
-    <form className="card" onSubmit={next} aria-labelledby="register-title">
-      <h2 id="register-title">新規登録</h2>
+    <form className={formClass} onSubmit={next} aria-labelledby={titleId}>
+      <FormTitle id={titleId}>アカウントを作成</FormTitle>
+      {messages}
       <EmailInput value={email} onChange={onEmailChange} />
       <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="new-password" />
       <PasswordInput label="マスターパスワード（確認）" value={confirm} onChange={setConfirm} autoComplete="new-password" />
-      {error && <p role="alert" className="notice notice-error">{error}</p>}
-      <button type="submit" className="primary">
-        次へ
-      </button>
-      <button type="button" className="link" onClick={onSwitch}>
-        ログインに戻る
-      </button>
+      {error && <ErrorMessage>{error}</ErrorMessage>}
+      <FormActions
+        alt={
+          <Button type="button" variant="text" onClick={onSwitch}>
+            ログイン
+          </Button>
+        }
+      >
+        <Button type="submit" className="w-full">
+          次へ
+        </Button>
+      </FormActions>
     </form>
   );
 }
@@ -251,6 +347,7 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
   const [secretKey, setSecretKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const titleId = useId();
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -265,33 +362,51 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
   };
 
   return (
-    <main className="auth">
-      <h1 className="brand">serk</h1>
-      <form className="card" onSubmit={submit} aria-labelledby="unlock-title">
-        <h2 id="unlock-title">ロック中</h2>
-        <p className="muted">{session.email}</p>
-        {lockReason && <p role="status" className="notice notice-info">{lockReason}</p>}
+    <AuthLayout>
+      <form className={formClass} onSubmit={submit} aria-labelledby={titleId}>
+        <h1 id={titleId} className="sr-only">
+          ロック中
+        </h1>
+        <div className="mb-2 flex items-center gap-3">
+          <span
+            aria-hidden="true"
+            className="grid size-10 shrink-0 place-items-center rounded-full bg-primary-container text-title-medium text-on-primary-container uppercase"
+          >
+            {session.email.slice(0, 1)}
+          </span>
+          <span className="min-w-0 truncate text-title-medium">{session.email}</span>
+        </div>
+        {lockReason && <InfoMessage>{lockReason}</InfoMessage>}
         <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
         <SecretKeyInput value={secretKey} onChange={setSecretKey} />
-        {error && <p role="alert" className="notice notice-error">{error}</p>}
-        <button type="submit" className="primary" disabled={busy}>
-          {busy ? "ロック解除中…" : "ロック解除"}
-        </button>
-        <button type="button" className="link" onClick={onLogout}>
-          ログアウト
-        </button>
+        {error && <ErrorMessage>{error}</ErrorMessage>}
+        <FormActions
+          alt={
+            <Button type="button" variant="text" onClick={onLogout}>
+              ログアウト
+            </Button>
+          }
+        >
+          <Button type="submit" className="w-full" disabled={busy}>
+            <LockIcon />
+            {busy ? "ロックを解除中…" : "ロックを解除"}
+          </Button>
+        </FormActions>
       </form>
-    </main>
+    </AuthLayout>
   );
 }
 
 function EmailInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const id = useId();
   return (
-    <div className="form-row">
-      <label htmlFor={id}>メールアドレス</label>
-      <input id={id} type="email" required autoComplete="username" value={value} onChange={(e) => onChange(e.target.value)} />
-    </div>
+    <TextField
+      label="メールアドレス"
+      type="email"
+      required
+      autoComplete="username"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+    />
   );
 }
 
@@ -306,37 +421,56 @@ function PasswordInput({
   onChange: (v: string) => void;
   autoComplete: string;
 }) {
-  const id = useId();
   return (
-    <div className="form-row">
-      <label htmlFor={id}>{label}</label>
-      <input
-        id={id}
-        type="password"
-        required
-        autoComplete={autoComplete}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      />
-    </div>
+    <TextField
+      label={label}
+      type="password"
+      required
+      autoComplete={autoComplete}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+    />
   );
 }
 
 function SecretKeyInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const id = useId();
   return (
-    <div className="form-row">
-      <label htmlFor={id}>Secret Key</label>
-      <input
-        id={id}
-        type="password"
-        required
-        autoComplete="off"
-        spellCheck={false}
-        placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      />
-    </div>
+    <TextField
+      label="Secret Key"
+      type="password"
+      required
+      autoComplete="off"
+      spellCheck={false}
+      placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X"
+      className="font-mono"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+    />
+  );
+}
+
+function WarningIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      className="mt-0.5 size-5 shrink-0 fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
+    >
+      <path d="M12 3.5 2.5 20h19L12 3.5zM12 10v4.5M12 17.2v.1" />
+    </svg>
+  );
+}
+
+function LockIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      data-icon="inline-start"
+      className="fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
+    >
+      <rect x="5" y="10.5" width="14" height="10" rx="2" />
+      <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" />
+    </svg>
   );
 }

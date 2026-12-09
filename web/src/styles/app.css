@@ -1,0 +1,33 @@
+/*
+ * WebUI の CSS の入口。
+ *
+ * 層の順（後ろほど強い）：Tailwind の theme・base（preflight）→ 作り直す前の画面の CSS（legacy）→
+ * 部品（components）→ ユーティリティ（utilities）。作り直す前の画面の `button` や `input` の
+ * 要素の決まりが、M3E の部品のクラスに勝たないよう、legacy をユーティリティより前の層に置く。
+ * 画面を作り直し終えたら、legacy（../index.css）を消す（#93）。
+ */
+@layer theme, base, legacy, components, utilities;
+
+@import "tailwindcss";
+/* クラス名を探すのは画面のソースだけにする（WASM の出力・テスト・承認の画面は除く） */
+@source not "../wasm/pkg";
+@source not "../**/*.test.{ts,tsx}";
+@source not "../test";
+@source not "../approval";
+@import "@fontsource-variable/m-plus-1";
+@import "@fontsource-variable/m-plus-code-latin";
+@import "./m3e.css";
+@import "../index.css" layer(legacy);
+
+@layer base {
+  html {
+    color-scheme: light dark;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--md-sys-color-surface);
+    color: var(--md-sys-color-on-surface);
+  }
+}

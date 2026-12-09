@@ -10,13 +10,21 @@ export function VirtualList<T>({
   renderRow,
   label,
   overscan = 8,
+  className = "item-list",
+  scrollRequest,
 }: {
   items: readonly T[];
   rowHeight: number;
   getKey: (item: T) => string;
-  renderRow: (item: T) => ReactNode;
+  renderRow: (item: T, index: number) => ReactNode;
   label: string;
   overscan?: number;
+  className?: string;
+  /**
+   * この番号の行が見えていなければ、見える位置までスクロールする（キーボードで行を移ったとき）。
+   * 同じ行への依頼でも毎回動くよう、`seq` を変えて渡す。
+   */
+  scrollRequest?: { index: number; seq: number } | null;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -25,13 +33,32 @@ export function VirtualList<T>({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const measure = () => setHeight(el.clientHeight);
+    // 隠されたあと（1 ペインの幅で詳細から一覧に戻ったときなど）は、ブラウザがスクロール位置を
+    // scroll イベントなしで 0 に戻すので、高さと一緒にスクロール位置も読み直す。
+    const measure = () => {
+      setHeight(el.clientHeight);
+      setScrollTop(el.scrollTop);
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !scrollRequest || scrollRequest.index < 0) return;
+    const rowTop = scrollRequest.index * rowHeight;
+    const viewport = el.clientHeight;
+    let next = el.scrollTop;
+    if (rowTop < next) next = rowTop;
+    else if (viewport > 0 && rowTop + rowHeight > next + viewport) next = rowTop + rowHeight - viewport;
+    if (next !== el.scrollTop) {
+      el.scrollTop = next;
+      setScrollTop(next);
+    }
+  }, [scrollRequest, rowHeight]);
 
   // 件数が減ってスクロール位置が末尾を越えたら、ブラウザが戻す位置に合わせる。
   const total = items.length * rowHeight;
@@ -45,7 +72,7 @@ export function VirtualList<T>({
     <div
       ref={ref}
       role="list"
-      className="item-list"
+      className={className}
       aria-label={label}
       onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
     >
@@ -59,7 +86,7 @@ export function VirtualList<T>({
           aria-setsize={items.length}
           aria-posinset={first + i + 1}
         >
-          {renderRow(item)}
+          {renderRow(item, first + i)}
         </div>
       ))}
     </div>
