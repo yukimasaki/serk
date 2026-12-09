@@ -25,7 +25,12 @@ export function VirtualList<T>({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const measure = () => setHeight(el.clientHeight);
+    // 隠されたあと（1 ペインの幅で詳細から一覧に戻ったときなど）は、ブラウザがスクロール位置を
+    // scroll イベントなしで 0 に戻すので、高さと一緒にスクロール位置も読み直す。
+    const measure = () => {
+      setHeight(el.clientHeight);
+      setScrollTop(el.scrollTop);
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);

@@ -24,6 +24,11 @@ export default defineConfig(
     },
   },
   {
+    // shadcn-m3e から写した部品（#93）。部品と cva の定義を同じファイルから出す、上流の形のまま置く
+    files: ["src/components/m3e/**/*.{ts,tsx}"],
+    rules: { "react-refresh/only-export-components": "off" },
+  },
+  {
     // 承認と解錠の画面（#67）は、暗号・サーバの API・Vault を扱わない。WebView2 の描画のプロセスに
     // 鍵や平文が入らないよう、それらのモジュールを読めないようにする（設計書の 5-1）
     files: ["src/approval/**/*.{ts,tsx}"],

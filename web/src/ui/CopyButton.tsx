@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Button } from "@/components/m3e/button";
 import { clipboardGuard } from "../lib/clipboard";
 import { getSettings } from "../lib/settings";
 
@@ -14,9 +15,10 @@ export function CopyButton({ value, label }: { value: string; label: string }) {
     return () => clearTimeout(t);
   }, [copied]);
   return (
-    <button
+    <Button
       type="button"
-      className="small"
+      variant="outlined"
+      size="sm"
       aria-label={label}
       onClick={async () => {
         await clipboardGuard.copy(value, getSettings().clipboardClearSeconds * 1000);
@@ -24,6 +26,6 @@ export function CopyButton({ value, label }: { value: string; label: string }) {
       }}
     >
       {copied ? "コピーしました" : "コピー"}
-    </button>
+    </Button>
   );
 }
