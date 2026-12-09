@@ -137,6 +137,14 @@ export function VaultScreen({
             </button>
           </p>
         )}
+        {snapshot.kdfNotice && (
+          <p role="status" className="notice notice-info banner">
+            {snapshot.kdfNotice}
+            <button type="button" className="small" onClick={() => session.dismissKdfNotice()} aria-label="閉じる">
+              ×
+            </button>
+          </p>
+        )}
         {notice && (
           <p role={notice.tone === "error" ? "alert" : "status"} className={`notice notice-${notice.tone} banner`}>
             {notice.text}

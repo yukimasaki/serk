@@ -29,6 +29,8 @@ zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.2"
 base64 = "0.22"
 hex = "0.4"
+# サービスモードの承認の署名（Windows Hello の RSA 鍵）の検証。公開鍵の操作だけに使う
+rsa = { version = "0.9", default-features = false, features = ["std", "u64_digit"] }
 
 # シリアライズ・エラー
 serde = { version = "1", features = ["derive"] }

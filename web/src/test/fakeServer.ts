@@ -6,19 +6,51 @@
  * - 削除記録の下限（`tombstoneFloor`）より前のカーソルは、継続トークンが無ければ 410
  *   （`cursor_expired`）。全件の取り直しの続きが下限より前なら、継続トークンを応答に入れる
  * - `If-Match` の 428 / 409、`vault_generation` の 409、履歴、トークンのローテーション
+ * - 鍵導出の第 2 段（ADR 0012）：登録の目標、`GET`/`POST /account/master-kdf`、ラップを預ける API、
+ *   Vault の作成とローテーションの開始での Master Key の世代の照合、差分同期の `master_key_generation`
  *
  * 暗号文は読めない（実物と同じく、エンベロープ文字列として保存するだけ）。
  */
 import { vi } from "vitest";
-import { CONTINUATION_HEADER, type Deleted, type KdfParams, type ServerItem, type ServerRevision, type ServerVault } from "../api/client";
+import {
+  CONTINUATION_HEADER,
+  type Deleted,
+  type KdfCost,
+  type KdfParams,
+  type MasterKdf,
+  type ServerItem,
+  type ServerRevision,
+  type ServerVault,
+  type VaultRewrap,
+} from "../api/client";
 
 type Matcher = (method: string, path: string) => boolean;
 
-type User = { email: string; kdf: KdfParams; authKey: string };
+type User = {
+  email: string;
+  kdf: KdfParams;
+  authKey: string;
+  /** 第 2 段のパラメータ（`null` は v1）と Master Key の世代。 */
+  masterKdf: MasterKdf | null;
+  masterGeneration: number;
+};
+
+const sameCost = (a: KdfCost | null, b: KdfCost | null) =>
+  a !== null &&
+  b !== null &&
+  a.memory_kib === b.memory_kib &&
+  a.iterations === b.iterations &&
+  a.parallelism === b.parallelism;
 
 export class FakeServer {
   /** テストでは軽い Argon2id のコストを返す。 */
   kdf = { memory_kib: 64, iterations: 1, parallelism: 1 };
+  /** 第 2 段の目標（`SERK_KDF_TARGET`）。`null` は設定なし。 */
+  kdfTarget: KdfCost | null = null;
+  /** 切り替えで預けたラップ（Vault の ID ごと。預けたときのパラメータと一緒に持つ）。 */
+  staged = new Map<string, VaultRewrap & { master_kdf: MasterKdf }>();
+  /** アクセストークンとリフレッシュトークンの持ち主（メールアドレス）。 */
+  private tokenOwner = new Map<string, string>();
   pageSize = 100;
   users = new Map<string, User>();
   vaults = new Map<string, ServerVault>();
@@ -90,12 +122,21 @@ export class FakeServer {
     return this.seq;
   }
 
-  private issueTokens() {
+  /** アカウント（Vault はアカウントを分けずに持つので、テストでは 1 つだけ使う）。 */
+  user(email: string): User {
+    const user = this.users.get(email);
+    if (!user) throw new Error("no user");
+    return user;
+  }
+
+  private issueTokens(email: string) {
     this.tokenCounter += 1;
     const access = `access-${this.tokenCounter}`;
     const refresh = `refresh-${this.tokenCounter}`;
     this.access.add(access);
     this.refresh.set(refresh, true);
+    this.tokenOwner.set(access, email);
+    this.tokenOwner.set(refresh, email);
     return {
       session_id: "s1",
       token_type: "Bearer",
@@ -156,31 +197,100 @@ export class FakeServer {
       const user = this.users.get(String(b.email));
       return json(200, user?.kdf ?? { ...this.kdf, salt: "AAAAAAAAAAAAAAAAAAAAAA" });
     }
+    if (path === "/auth/registration-params" && method === "GET") {
+      return json(200, { master_kdf_target: this.kdfTarget });
+    }
     if (path === "/auth/register" && method === "POST") {
       const email = String(b.email);
+      // 実物と同じく、目標があれば第 2 段が必須で、目標と同じコストでなければ断る。
+      const master = (b.master_kdf ?? null) as MasterKdf | null;
+      if ((master === null) !== (this.kdfTarget === null) || (master !== null && !sameCost(master, this.kdfTarget))) {
+        return json(409, { error: "kdf_target_changed" });
+      }
       if (this.users.has(email)) return json(409, { error: "email_taken" });
-      this.users.set(email, { email, kdf: b.kdf as KdfParams, authKey: String(b.auth_key) });
+      this.users.set(email, {
+        email,
+        kdf: b.kdf as KdfParams,
+        authKey: String(b.auth_key),
+        masterKdf: master,
+        masterGeneration: master === null ? 0 : 1,
+      });
       return json(201, { status: "registered" });
     }
     if (path === "/auth/login" && method === "POST") {
       const user = this.users.get(String(b.email));
       if (!user || user.authKey !== b.auth_key) return json(401, { error: "unauthorized" });
-      return json(200, this.issueTokens());
+      return json(200, this.issueTokens(user.email));
     }
     if (path === "/auth/refresh" && method === "POST") {
       const token = String(b.refresh_token);
       if (this.refresh.get(token) !== true) return json(401, { error: "unauthorized" });
       this.refresh.set(token, false);
       this.access.clear();
-      return json(200, this.issueTokens());
+      return json(200, this.issueTokens(this.tokenOwner.get(token)!));
     }
 
     const auth = headers.Authorization?.replace(/^Bearer /, "");
     if (!auth || !this.access.has(auth)) return json(401, { error: "unauthorized" });
+    const user = this.user(this.tokenOwner.get(auth)!);
 
     if (path === "/auth/logout" && method === "POST") {
       this.access.delete(auth);
       return new Response(null, { status: 204 });
+    }
+
+    // ---- 鍵導出の第 2 段（ADR 0012） ----
+    if (path === "/account/master-kdf" && method === "GET") {
+      return json(200, {
+        master_key_generation: user.masterGeneration,
+        master_kdf: user.masterKdf,
+        master_kdf_target: this.kdfTarget,
+      });
+    }
+    if (path.startsWith("/account/master-kdf")) {
+      if (path === "/account/master-kdf/staged-vaults" && method === "DELETE") {
+        this.staged.clear();
+        return new Response(null, { status: 204 });
+      }
+      const master = b.master_kdf as MasterKdf;
+      // 実物と同じ照合（`check_switch_preconditions`）。
+      if (this.rotations.size > 0) return json(409, { error: "rotation_pending" });
+      if (b.expected_generation !== user.masterGeneration) return json(409, { error: "master_key_changed" });
+      if (!sameCost(master, this.kdfTarget)) return json(409, { error: "kdf_target_changed" });
+      if (sameCost(user.masterKdf, this.kdfTarget)) return json(409, { error: "kdf_up_to_date" });
+      const sent = b.vaults as VaultRewrap[];
+      const sameParams = (m: MasterKdf) => sameCost(m, master) && m.salt === master.salt;
+      if (path === "/account/master-kdf/staged-vaults" && method === "POST") {
+        for (const [id, v] of this.staged) if (!sameParams(v.master_kdf)) this.staged.delete(id);
+        for (const v of sent) {
+          if (!this.vaults.has(v.vault_id)) return json(409, { error: "version_conflict" });
+          this.staged.set(v.vault_id, { ...v, master_kdf: master });
+        }
+        return json(200, { staged: this.staged.size });
+      }
+      if (path === "/account/master-kdf" && method === "POST") {
+        const all = new Map<string, VaultRewrap>();
+        for (const v of this.staged.values()) if (sameParams(v.master_kdf)) all.set(v.vault_id, v);
+        for (const v of sent) {
+          if (all.has(v.vault_id)) return json(400, { error: "duplicate_vault" });
+          all.set(v.vault_id, v);
+        }
+        if (all.size !== this.vaults.size) return json(409, { error: "version_conflict" });
+        for (const vault of this.vaults.values()) {
+          const v = all.get(vault.id);
+          if (!v || v.generation !== vault.generation || v.version !== vault.version || v.key_epoch !== vault.key_epoch) {
+            return json(409, { error: "version_conflict" });
+          }
+        }
+        for (const vault of [...this.vaults.values()].sort((a, c) => (a.id < c.id ? -1 : 1))) {
+          const seq = this.next();
+          Object.assign(vault, { wrapped_key: all.get(vault.id)!.wrapped_key, version: seq, sync_cursor: seq });
+        }
+        user.masterKdf = master;
+        user.masterGeneration += 1;
+        this.staged.clear();
+        return json(200, { master_key_generation: user.masterGeneration });
+      }
     }
 
     // ---- 同期 ----
@@ -216,11 +326,15 @@ export class FakeServer {
         deleted: this.tombstones.filter((t) => inRange(t.change_seq)),
         vaults: [...this.vaults.values()].filter((v) => inRange(v.sync_cursor) || inRange(v.generation)),
         items: [...this.items.values()].filter((i) => inRange(i.version)),
+        master_key_generation: user.masterGeneration,
       });
     }
 
     // ---- Vault ----
+    // 世代を付けない要求は、v1（世代 0）のときだけ受け付ける（実物の `check_master_key_generation`）。
+    const generationMatches = () => ((b.master_key_generation as number | undefined) ?? 0) === user.masterGeneration;
     if (path === "/vaults" && method === "POST") {
+      if (!generationMatches()) return json(409, { error: "master_key_changed" });
       const seq = this.next();
       const vault: ServerVault = {
         id: String(b.id),
@@ -300,6 +414,7 @@ export class FakeServer {
           return json(409, { error: "version_conflict", current_version: vault.version });
         }
         if (b.key_epoch !== vault.key_epoch + 1) return json(409, { error: "vault_key_changed" });
+        if (!generationMatches()) return json(409, { error: "master_key_changed" });
         this.rotations.set(vaultId, {
           rotation_id: `rot_${++this.rotationCounter}`,
           key_epoch: Number(b.key_epoch),
