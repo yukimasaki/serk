@@ -218,6 +218,16 @@ struct Req<'a> {
     intent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     grant_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upcoming_vaults: Option<&'a [UpcomingVault]>,
+}
+
+/// `approve_policy` に添える、このあと預ける Vault（エージェントは申告として要約に出す。#64）。
+#[derive(Debug, Clone, Serialize)]
+pub struct UpcomingVault {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl<'a> Req<'a> {
@@ -240,6 +250,7 @@ impl<'a> Req<'a> {
             declared_caller: None,
             intent: None,
             grant_secs: None,
+            upcoming_vaults: None,
         }
     }
 
@@ -462,11 +473,21 @@ impl Link {
     ///
     /// `names` は、端末鍵の `key_id` と、端末鍵で暗号化した Vault の名前の一覧。エージェントが
     /// 中で復号して、一覧に無い Vault の名前として要約に出す（申告として扱われる）。
-    pub fn approve_policy(&mut self, names: Option<(&str, &str)>) -> Result<(), AgentError> {
+    ///
+    /// `upcoming` は、このあと預ける Vault（初めてのログインで、鍵を預ける前に承認を求めるとき）。
+    /// 空なら送らない。
+    pub fn approve_policy(
+        &mut self,
+        names: Option<(&str, &str)>,
+        upcoming: &[UpcomingVault],
+    ) -> Result<(), AgentError> {
         let mut req = Req::new("approve_policy");
         if let Some((key_id, envelope)) = names {
             req.key_id = Some(key_id);
             req.envelope = Some(envelope);
+        }
+        if !upcoming.is_empty() {
+            req.upcoming_vaults = Some(upcoming);
         }
         self.roundtrip(req).map(drop)
     }

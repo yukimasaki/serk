@@ -927,6 +927,16 @@ impl AgentCore {
         &self,
         declared_names: &BTreeMap<String, String>,
     ) -> Result<String, String> {
+        self.policy_summary_with(declared_names, &[])
+    }
+
+    /// [`AgentCore::policy_summary`] に、CLI がこのあと預ける Vault（申告。#64）を足して要約する。
+    /// 一覧に無く、まだ鍵を預かっていない Vault も、既定の扱いで件数と上限に含める。
+    pub fn policy_summary_with(
+        &self,
+        declared_names: &BTreeMap<String, String>,
+        upcoming: &[crate::protocol::DeclaredVault],
+    ) -> Result<String, String> {
         let c = &self.config;
         let mins = |d: Duration| {
             if d.is_zero() {
@@ -977,6 +987,25 @@ impl AgentCore {
                 _ => Zeroizing::new(id.to_string()),
             };
             by_default += 1;
+            vaults.insert(id, (c.default_vault.require_prompt_every_time, label));
+        }
+        // これから預ける Vault（申告）。一覧にあるもの・預かっているものは上で数えた。
+        let mut upcoming_count = 0usize;
+        for v in upcoming {
+            let id = v.id.as_str();
+            if !is_valid_id(id) || is_device_vault(id) || vaults.contains_key(id) {
+                continue;
+            }
+            let name = v
+                .name
+                .as_deref()
+                .map(|n| Zeroizing::new(sanitize_for_prompt(n, 32)));
+            let label = match name {
+                Some(n) if !n.is_empty() => Zeroizing::new(format!("{id}（申告: {}）", n.as_str())),
+                _ => Zeroizing::new(format!("{id}（申告）")),
+            };
+            declared_shown = true;
+            upcoming_count += 1;
             vaults.insert(id, (c.default_vault.require_prompt_every_time, label));
         }
         let skip: Vec<&str> = vaults
@@ -1059,6 +1088,11 @@ impl AgentCore {
         if by_default > 0 {
             lines.push(format!(
                 "うち一覧に無い Vault: {by_default} 件（エージェントが鍵を預かっているもの）"
+            ));
+        }
+        if upcoming_count > 0 {
+            lines.push(format!(
+                "うちこのあと預ける Vault: {upcoming_count} 件（一覧に無く、CLI の申告）"
             ));
         }
         // 端末鍵（Secret Key と Vault の名前の一覧を暗号化する鍵）は Vault に数えず、ポリシーの一覧に
@@ -2072,6 +2106,54 @@ mod tests {
                 .starts_with("Vault: dev\n鍵: acc:v:1\n操作: エージェントに Vault の鍵を保存")
         );
         assert!(c.body.contains("ポリシー: 未承認"));
+    }
+
+    /// #64：初めてのログインで、CLI がこのあと預ける Vault（申告）も、要約の件数と上限に含める。
+    #[test]
+    fn policy_summary_counts_upcoming_vaults_as_declared() {
+        use crate::protocol::DeclaredVault;
+        let now = Instant::now();
+        let core = unlocked(now);
+        let up = |id: &str, name: Option<&str>| DeclaredVault {
+            id: id.into(),
+            name: name.map(Into::into),
+        };
+        // 送らない（古い CLI）なら、今の要約のまま。
+        assert_eq!(
+            core.policy_summary_with(&BTreeMap::new(), &[]).unwrap(),
+            core.policy_summary(&BTreeMap::new()).unwrap()
+        );
+        let s = core
+            .policy_summary_with(
+                &BTreeMap::new(),
+                &[
+                    up("v1", Some("dev\u{202e}x")),
+                    up("v2", None),
+                    // 一覧にある Vault は一覧の扱い（都度承認）のまま、申告にしない
+                    up("prod", Some("偽の名前")),
+                    // 形の違う ID と端末鍵は数えない
+                    up("a b", Some("x")),
+                    up("serk:acc", Some("x")),
+                ],
+            )
+            .unwrap();
+        assert!(
+            s.contains("解錠中は承認なしの Vault（全 2 件）: v1（申告: dev x）、v2（申告）\n"),
+            "{s}"
+        );
+        assert!(s.contains("うちこのあと預ける Vault: 2 件"), "{s}");
+        assert!(!s.contains("偽の名前"), "{s}");
+        assert!(!s.contains("a b"), "{s}");
+
+        // 上限を超えたら承認させない（全件を出せない）。
+        let many: Vec<DeclaredVault> = (0..=MAX_POLICY_SUMMARY_VAULTS)
+            .map(|i| up(&format!("v{i}"), None))
+            .collect();
+        assert!(core.policy_summary_with(&BTreeMap::new(), &many).is_err());
+        assert!(
+            core.policy_summary_with(&BTreeMap::new(), &many[..MAX_POLICY_SUMMARY_VAULTS])
+                .is_ok()
+        );
     }
 
     #[test]

@@ -470,7 +470,7 @@ impl<P: Platform> Service<P> {
                 ErrorCode::Unsupported,
                 "サービスモードでは approve_policy を使いません（ポリシーは利用者が書けないフォルダに置きます）",
             ),
-            Command::ApprovePolicy { names } => self.approve_policy(id, names),
+            Command::ApprovePolicy { names, upcoming } => self.approve_policy(id, names, &upcoming),
             Command::Authorize {
                 vault_id,
                 item_id,
@@ -727,7 +727,12 @@ impl<P: Platform> Service<P> {
         }
     }
 
-    fn approve_policy(&self, id: Option<u64>, names: Option<SealedNames>) -> Response {
+    fn approve_policy(
+        &self,
+        id: Option<u64>,
+        names: Option<SealedNames>,
+        upcoming: &[crate::protocol::DeclaredVault],
+    ) -> Response {
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
         let (generation, summary) = {
             let now = self.now();
@@ -744,7 +749,7 @@ impl<P: Platform> Service<P> {
                     .map(|n| declared_vault_names(&mut core, now, g, &n))
                     .unwrap_or_default(),
             );
-            match core.policy_summary(&names.0) {
+            match core.policy_summary_with(&names.0, upcoming) {
                 Ok(summary) => (g, summary),
                 Err(m) => return Response::err(id, ErrorCode::BadRequest, m),
             }
@@ -1636,6 +1641,24 @@ mod tests {
             let v = f.call(r#"{"v":1,"cmd":"unlock"}"#);
             assert_eq!(v["result"]["policy_trusted"], true);
         }
+    }
+
+    /// #64：初めてのログインで CLI がこのあと預ける Vault を添えたら、承認の要約に申告として出す。
+    /// サービスモードでは、今までどおり使わない。
+    #[test]
+    fn approve_policy_shows_upcoming_vaults_as_declared() {
+        let f = Fixture::with_policy_mac(false);
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        let v = f
+            .call(r#"{"v":1,"cmd":"approve_policy","upcoming_vaults":[{"id":"v1","name":"dev"}]}"#);
+        assert_eq!(v["result"]["policy_trusted"], true, "{v}");
+        let p = f.prompts().last().unwrap().base.clone();
+        assert!(
+            p.contains("解錠中は承認なしの Vault（全 1 件）: v1（申告: dev）"),
+            "{p}"
+        );
+        assert!(p.contains("うちこのあと預ける Vault: 1 件"), "{p}");
     }
 
     #[test]

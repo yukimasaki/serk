@@ -200,7 +200,7 @@ serk login --server http://127.0.0.1:8080 --email dev@example.com
 cmd.exe /c 'dir %LOCALAPPDATA%\serk\bin\serk-wsl-bridge.exe'
 ```
 
-期待：マスターパスワードと Secret Key を聞かれたあと、Windows Hello のダイアログが 2 回出る（初回は試用の鍵 `serk-win-agent-trial-v1` の作成と署名）。続けて、「エージェントのポリシーがまだ承認されていません」と出て、**ポリシーの承認の Windows Hello（承認の文面つき）が 1 回出る**（`serk agent approve-policy` と同じ）。承認すると、このあとの鍵の操作はポリシーどおりに進み、まだ `policy.json` に高機密の Vault が無いので、鍵の保存で承認は出ない。Windows Hello は合わせて 3 回で、「ポリシーを承認しました」「ログインしました」と出る。ポリシーの承認を拒否すると、今までどおり安全側（すべての鍵の操作で毎回承認）で動き、端末鍵の保存、Secret Key の暗号化（端末鍵で封印する）、Vault の鍵の保存（`dev` と `prod` で 1 回ずつ）、Vault の名前の一覧の暗号化で 1 回ずつ承認が出る（合わせて 8 回）。どのダイアログも後ろに出ることがある（上の「出るダイアログと、見つけ方」）。`dir` で `serk-wsl-bridge.exe` が見つかる（`serk` と同じフォルダのブリッジが `%LOCALAPPDATA%\serk\bin` に写されている）。
+期待：マスターパスワードと Secret Key を聞かれたあと、Windows Hello のダイアログが 2 回出る（初回は試用の鍵 `serk-win-agent-trial-v1` の作成と署名）。続けて、「エージェントのポリシーがまだ承認されていません」と出て、**ポリシーの承認の Windows Hello（承認の文面つき）が 1 回出る**（`serk agent approve-policy` と同じ）。承認の文面の「解錠中は承認なしの Vault」に、このあと預ける `dev` と `prod` が「（申告: …）」つきで出て、「うちこのあと預ける Vault: 2 件」と出る。承認すると、このあとの鍵の操作はポリシーどおりに進み、まだ `policy.json` に高機密の Vault が無いので、鍵の保存で承認は出ない。Windows Hello は合わせて 3 回で、「ポリシーを承認しました」「ログインしました」と出る。ポリシーの承認を拒否すると、今までどおり安全側（すべての鍵の操作で毎回承認）で動き、端末鍵の保存、Secret Key の暗号化（端末鍵で封印する）、Vault の鍵の保存（`dev` と `prod` で 1 回ずつ）、Vault の名前の一覧の暗号化で 1 回ずつ承認が出る（合わせて 8 回）。どのダイアログも後ろに出ることがある（上の「出るダイアログと、見つけ方」）。`dir` で `serk-wsl-bridge.exe` が見つかる（`serk` と同じフォルダのブリッジが `%LOCALAPPDATA%\serk\bin` に写されている）。
 
 **(b) ポリシーの承認**
 

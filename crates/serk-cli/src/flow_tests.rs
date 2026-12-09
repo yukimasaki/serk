@@ -1566,12 +1566,23 @@ fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
         }
         let stored = f.home.account().unwrap().agent.unwrap().stored;
         assert_eq!(stored.len(), 2, "承認してもしなくても、鍵は預ける");
-        (fake.hello_log(), fake.log(), None)
+        let req = std::fs::read_to_string(fake.dir.join("policy-req")).ok();
+        (fake.hello_log(), fake.log(), req)
     }
 
     // 承認する：Windows Hello はポリシーの承認の 1 回だけ。鍵を預ける前に求める。
-    let (hello, log, _) = login_with("approve");
+    let (hello, log, req) = login_with("approve");
     assert_eq!(hello, ["approve_policy"], "{log:?}");
+    // 承認の要約に全件が出るよう、このあと預ける Vault の ID と名前を添える。
+    let req: serde_json::Value = serde_json::from_str(&req.unwrap()).unwrap();
+    let mut names: Vec<&str> = req["upcoming_vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["dev", "prod"], "{req}");
     let approve = log
         .iter()
         .position(|l| l.starts_with("approve_policy"))

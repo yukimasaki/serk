@@ -237,7 +237,13 @@ pub enum Command {
     ///
     /// `names` は、CLI が端末鍵で暗号化した Vault の名前の一覧。エージェントの中で復号して要約の
     /// 文面にだけ使い、復号した名前は応答に返さない。名前は CLI の申告として扱う（確かめられない）。
-    ApprovePolicy { names: Option<SealedNames> },
+    ///
+    /// `upcoming` は、CLI がこのあと預ける Vault の ID と名前（初めてのログインで、鍵を預ける前に
+    /// 承認を求めるとき。#64）。要約の件数と上限に含める。どちらも CLI の申告として扱う。
+    ApprovePolicy {
+        names: Option<SealedNames>,
+        upcoming: Vec<DeclaredVault>,
+    },
     /// Vault の操作を承認してもらう（高機密 Vault では毎回 Windows Hello を求める）。
     Authorize {
         vault_id: String,
@@ -286,6 +292,19 @@ pub enum Command {
     /// メモリ上の鍵をゼロ化してエージェントを終了する。
     Shutdown,
 }
+
+/// `approve_policy` に添える、これから預ける Vault（CLI の申告）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeclaredVault {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// `approve_policy` に添えられる、これから預ける Vault の数の上限（サーバの 1 アカウントの上限と同じ）。
+pub const MAX_UPCOMING_VAULTS: usize = 10_000;
+/// これから預ける Vault の名前の長さの上限（バイト）。要約には切り詰めて出す。
+pub const MAX_UPCOMING_NAME_LEN: usize = 1024;
 
 /// 端末鍵で暗号化した Vault の名前の一覧（`approve_policy` に添える）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,6 +414,8 @@ struct RawRequest<'a> {
     grant_secs: Option<u64>,
     #[serde(default)]
     approval: Option<RawApproval>,
+    #[serde(default)]
+    upcoming_vaults: Option<Vec<DeclaredVault>>,
 }
 
 /// `v` と `id` を、型を問わずに受ける（符号なし整数だけを使う）。文字列なら中身を持たない。
@@ -904,6 +925,7 @@ impl Command {
                     (None, None) => None,
                     _ => return Err("key_id and envelope must be given together".into()),
                 },
+                upcoming: r.upcoming_vaults.unwrap_or_default(),
             },
             "shutdown" => Command::Shutdown,
             "authorize" => Command::Authorize {
@@ -954,14 +976,29 @@ impl Command {
             | Command::Status
             | Command::Unlock
             | Command::Lock
-            | Command::ApprovePolicy { names: None }
             | Command::Shutdown => Ok(()),
-            Command::ApprovePolicy {
-                names: Some(SealedNames { key_id, envelope }),
-            } => {
-                check_id("key_id", key_id)?;
-                if envelope.is_empty() || envelope.len() > MAX_ENVELOPE_LEN {
-                    return Err(format!("envelope must be 1-{MAX_ENVELOPE_LEN} bytes"));
+            Command::ApprovePolicy { names, upcoming } => {
+                if let Some(SealedNames { key_id, envelope }) = names {
+                    check_id("key_id", key_id)?;
+                    if envelope.is_empty() || envelope.len() > MAX_ENVELOPE_LEN {
+                        return Err(format!("envelope must be 1-{MAX_ENVELOPE_LEN} bytes"));
+                    }
+                }
+                if upcoming.len() > MAX_UPCOMING_VAULTS {
+                    return Err(format!(
+                        "upcoming_vaults must have at most {MAX_UPCOMING_VAULTS} entries"
+                    ));
+                }
+                for v in upcoming {
+                    check_id("upcoming_vaults.id", &v.id)?;
+                    if v.name
+                        .as_ref()
+                        .is_some_and(|n| n.len() > MAX_UPCOMING_NAME_LEN)
+                    {
+                        return Err(format!(
+                            "upcoming_vaults.name must be at most {MAX_UPCOMING_NAME_LEN} bytes"
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -1228,7 +1265,13 @@ mod tests {
             ("status", Command::Status),
             ("unlock", Command::Unlock),
             ("lock", Command::Lock),
-            ("approve_policy", Command::ApprovePolicy { names: None }),
+            (
+                "approve_policy",
+                Command::ApprovePolicy {
+                    names: None,
+                    upcoming: vec![],
+                },
+            ),
             ("shutdown", Command::Shutdown),
         ] {
             let line = format!(r#"{{"v":1,"cmd":"{cmd}"}}"#);
@@ -1585,13 +1628,42 @@ mod tests {
                 names: Some(SealedNames {
                     key_id: "acc:local".into(),
                     envelope: "e".into()
-                })
+                }),
+                upcoming: vec![],
             }
         );
+        // これから預ける Vault（#64）。古い CLI は送らない（空）。
+        let req = parse_request(
+            br#"{"v":1,"cmd":"approve_policy","upcoming_vaults":[{"id":"v1","name":"dev"},{"id":"v2"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            req.command,
+            Command::ApprovePolicy {
+                names: None,
+                upcoming: vec![
+                    DeclaredVault {
+                        id: "v1".into(),
+                        name: Some("dev".into())
+                    },
+                    DeclaredVault {
+                        id: "v2".into(),
+                        name: None
+                    },
+                ],
+            }
+        );
+        let long = format!(
+            r#"{{"v":1,"cmd":"approve_policy","upcoming_vaults":[{{"id":"v","name":"{}"}}]}}"#,
+            "x".repeat(MAX_UPCOMING_NAME_LEN + 1)
+        );
+        assert!(parse_request(long.as_bytes()).is_err());
         for bad in [
             &br#"{"v":1,"cmd":"approve_policy","envelope":"e"}"#[..],
             br#"{"v":1,"cmd":"approve_policy","key_id":"a b","envelope":"e"}"#,
             br#"{"v":1,"cmd":"approve_policy","key_id":"k","envelope":""}"#,
+            br#"{"v":1,"cmd":"approve_policy","upcoming_vaults":[{"id":"a b"}]}"#,
+            br#"{"v":1,"cmd":"approve_policy","upcoming_vaults":[{"name":"x"}]}"#,
         ] {
             assert!(parse_request(bad).is_err());
         }

@@ -663,7 +663,9 @@ pub(crate) fn finish_login(
             // 鍵を預ける前に、ポリシーの承認を求める（#64）。承認されれば、このあとの端末鍵の保存・
             // 封印・Vault ごとの鍵の保存は、ポリシーどおり（高機密の Vault だけ承認）に進む。
             let trusted = match un.policy_trusted {
-                Some(false) => approve_policy_first(&mut link)?,
+                Some(false) => {
+                    approve_policy_first(&mut link, &upcoming_vaults(&ctx.home, &masters, &cache)?)?
+                }
                 other => other,
             };
             policy_notice(trusted);
@@ -1063,13 +1065,17 @@ pub(crate) fn keyring_unlock(
 ///
 /// 承認されなければ、ログインは続け、今までどおり鍵の操作ごとに承認する（守る範囲は変えない）。
 /// 承認の結果のポリシーの状態を返す。
-fn approve_policy_first(link: &mut Link) -> anyhow::Result<Option<bool>> {
+fn approve_policy_first(
+    link: &mut Link,
+    upcoming: &[agent::UpcomingVault],
+) -> anyhow::Result<Option<bool>> {
     eprintln!(
         "エージェントのポリシーがまだ承認されていません。ポリシーの内容を確かめて承認すると、\
          このあとの鍵の保存は、ポリシーどおり（高機密の Vault だけ承認）に進みます。"
     );
-    // 端末鍵はまだ無いので、Vault の名前の一覧は添えない。
-    match link.approve_policy(None) {
+    // 端末鍵はまだ無いので、封印した名前の一覧は添えない。代わりに、このあと預ける Vault の ID と
+    // 名前を添え、承認の要約に（申告として）全件を出させる。
+    match link.approve_policy(None, upcoming) {
         Ok(()) => {
             println!("ポリシーを承認しました。");
             Ok(Some(true))
@@ -1091,6 +1097,26 @@ fn approve_policy_first(link: &mut Link) -> anyhow::Result<Option<bool>> {
             Ok(Some(false))
         }
     }
+}
+
+/// このあと預ける Vault の ID と名前（[`approve_policy_first`] に添える）。鍵を取り出せない Vault は
+/// [`deposit_keys`] でも預けられないので、ここで止める。
+fn upcoming_vaults(
+    home: &Home,
+    masters: &Masters,
+    cache: &Cache,
+) -> anyhow::Result<Vec<agent::UpcomingVault>> {
+    cache
+        .vaults
+        .values()
+        .map(|v| {
+            let vk = keys::open_vault_key_any(Some(home), masters, v)?;
+            Ok(agent::UpcomingVault {
+                id: v.id.clone(),
+                name: Some(keys::decrypt_vault_name(&vk, v)?),
+            })
+        })
+        .collect()
 }
 
 fn policy_notice(trusted: Option<bool>) {
@@ -1785,7 +1811,7 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
                 .as_ref()
                 .and_then(|a| a.sealed_vault_names.as_deref())
                 .map(|sealed| (device.as_str(), sealed));
-            link.approve_policy(names)?;
+            link.approve_policy(names, &[])?;
             println!("ポリシーを承認しました。");
         }
         _ => anyhow::bail!("不明な操作です"),

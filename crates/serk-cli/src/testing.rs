@@ -463,6 +463,7 @@ while IFS= read -r line; do
         printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id"
       fi ;;
     approve_policy)
+      printf '%s\n' "$line" > '{d}/policy-req'
       echo "approve_policy" >> '{d}/hello'
       if [ -f '{d}/lock-on-policy' ]; then
         printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"locked","message":"locked"}}}}\n' "$id"
