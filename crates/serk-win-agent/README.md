@@ -19,7 +19,7 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | `sealed` | アンロック鍵、それで封印した鍵のファイル、ポリシーの MAC | 共通 |
 | `service` | 1 行のリクエストの処理。Windows Hello・DPAPI・ファイルは `Platform` トレイトの向こう | 共通 |
 | `pipe` | パイプ名と DACL（SDDL） | 共通 |
-| `win` | Named Pipe、Windows Hello、DPAPI、親ウィンドウと選択画面、2 つの実行ファイルの本体（unsafe はここだけ） | Windows |
+| `win` | Named Pipe、Windows Hello、DPAPI、確認のウィンドウ、2 つの実行ファイルの本体（unsafe はここだけ） | Windows |
 
 ## プロトコル（v1）
 
@@ -51,8 +51,11 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 - 鍵を使う操作は、鍵の所属を確かめた時点の解錠に結び付く。承認のあいだにロック・再解錠されたら `locked` を返し、前の判断で別の解錠の鍵を使わない
 - `declared_caller` と `intent` は WSL 側の**自己申告**で、エージェントは確かめられない。承認ダイアログには「申告・未確認」と書き、無ければ「不明」と出す。改行に当たる文字（U+2028・U+2029 など）と書式文字は空白に置き換えて 1 行に収める
 - エージェントが確かめるのは、パイプの相手（ブリッジ）の PID と、そのトークンのユーザーが自分と同じこと
-- `grant_secs` を付けると、本人確認の前に選択画面（［はい］今回のみ／［いいえ］時間付き／［キャンセル］許可しない、既定は今回のみ）を出す。時間付きを選んだときだけ、その Vault・操作に限って、その秒数（`max_grant_secs` で切り詰め、解錠の期限を越えない）ダイアログを省く。時間付きの許可は、ほかの接続からの同じ Vault・操作の要求にも効く（画面にもそう書く）
-- 承認ダイアログと選択画面の親は、エージェント自身の非表示ウィンドウにする（前面にある無関係のアプリを親にしない）
+- `grant_secs` を付けると、確認のウィンドウのボタンが［今回のみ承認］（既定）・［N 分間承認］・［拒否］の 3 つになる。時間付きを選んだときだけ、その Vault・操作に限って、その秒数（`max_grant_secs` で切り詰め、解錠の期限を越えない）ダイアログを省く。時間付きの許可は、ほかの接続からの同じ Vault・操作の要求にも効く（画面にもそう書く）
+- 承認と解錠では、先に確認のウィンドウ（TaskDialog、タイトル「serk の承認」）を最前面に出し、何の承認か・対象・操作・申告・接続元を見せる。前面に出られなかったら、タスクバーのボタンを点滅させる。利用者が承認のボタンを押したら、そのウィンドウを親にして Windows Hello を開く（ボタンを押したことでエージェントが前面のプロセスになり、Windows Hello も前面に出る）。120 秒押されなければ `denied`（`timeout`）
+- 鍵の作成と署名は、Windows 11 24H2 以降なら親ウィンドウを指定する API（`RequestCreateForWindowAsync`・`RequestSignForWindowAsync`）で開く。それより前の OS では、Windows Hello のダイアログ（ウィンドウクラス `Credential Dialog Xaml Host`）を探して前面に出す
+- ブリッジは、自分が前面に出る権利を持っていれば、それをエージェントに分ける（`AllowSetForegroundWindow`）
+- 実行ファイルには comctl32 v6 のマニフェスト（`res/serk-win-agent.manifest`）を埋め込む。GNU のターゲットでは `build.rs` が MinGW-w64 の `windres`（環境変数 `WINDRES` で変えられる）を使う
 - 秘密のフィールド（`material`・`plaintext`）は、エスケープ（`\`）を含まない JSON の文字列で送る。エスケープを含む表記は `bad_request`（展開すると、ゼロ化できない内部バッファに値が書かれるため。base64 はエスケープを要しない）
 - `item_id` は承認画面に省略せずに出す。見えない文字（制御文字、半角スペース以外の空白類、双方向・幅の無い書式文字）と前後の空白を含む `item_id` は `bad_request`
 - `ping` の結果には、受け付ける平文と 1 行の上限（`max_plaintext_bytes`・`max_line_bytes`）が入る（古いエージェントには無い）
@@ -180,7 +183,7 @@ send "{\"v\":1,\"id\":4,\"cmd\":\"store_key\",\"key_id\":\"dev-key\",\"vault_id\
      '{"v":1,"id":5,"cmd":"encrypt","key_id":"dev-key","item_id":"db","revision":1,"plaintext":"aGVsbG8="}'
 #    id 5 の envelope を ENV に入れて復号する
 send "{\"v\":1,\"id\":6,\"cmd\":\"decrypt\",\"key_id\":\"dev-key\",\"item_id\":\"db\",\"revision\":1,\"envelope\":\"$ENV\"}"
-# 4. 高機密の Vault は毎回ダイアログ。grant_secs を付けると、先に選択画面が出る
+# 4. 高機密の Vault は毎回ダイアログ。grant_secs を付けると、確認のウィンドウに時間付きのボタンが出る
 send "{\"v\":1,\"id\":7,\"cmd\":\"store_key\",\"key_id\":\"prod-key\",\"vault_id\":\"prod\",\"material\":\"$K\",\"intent\":\"初期設定\"}"
 send '{"v":1,"id":8,"cmd":"encrypt","key_id":"prod-key","item_id":"db","revision":1,"plaintext":"aGk=","declared_caller":{"pid":1,"command":"serk write"},"intent":"deploy","grant_secs":120}' \
      '{"v":1,"id":9,"cmd":"status"}' \
@@ -200,10 +203,10 @@ rm -rf "$D"
 
 - 2 の `status` で `policy_trusted` が `true`。`policy.json` を書き換えて起動し直すと、解錠のあとの `policy_trusted` は `false` に戻り、通常の Vault でもダイアログが出る
 - 3 の id 6 で `plaintext` が `aGVsbG8=`。`item_id` を変えて復号すると `crypto_failed`
-- 4 の id 7・id 8 でダイアログが出る（文面に Vault・アイテム・操作・申告・接続元が出る）。id 8 では先に選択画面が出る
-  - ［はい］（今回のみ）を選ぶと、id 9 の `status` の `grants` は空で、id 10 でもう一度ダイアログが出る
-  - ［いいえ］（時間付き）を選ぶと、id 9 の `grants` に `prod` の `write` が載り、id 10 はダイアログなしで通り、応答の `via` が `grant` になる
-  - ［キャンセル］かダイアログの取り消しで `denied`
+- 4 の id 7・id 8 で確認のウィンドウが出る（本文に Vault・アイテム・操作・申告・接続元が出る）。承認のボタンを押すと、その上に Windows Hello が出る。id 8 では時間付きのボタンも出る
+  - ［今回のみ承認］を選ぶと、id 9 の `status` の `grants` は空で、id 10 でもう一度ダイアログが出る
+  - ［2 分間承認］を選ぶと、id 9 の `grants` に `prod` の `write` が載り、id 10 はダイアログなしで通り、応答の `via` が `grant` になる
+  - ［拒否］、ウィンドウを閉じる、Windows Hello の取り消しのどれかで `denied`
 - 5 の `unlock` で `restored_keys` が 1（persist したのは dev-key だけ）
 - 6 の id 13 と id 11 でダイアログが出る（id 11 の文面に「預けた鍵の削除」と本番（prod）が出る）。承認すると `forgotten` が 2、取り消すと `denied` で何も消えない
 

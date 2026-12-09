@@ -3,6 +3,15 @@
 //! - [`consent`]：`UserConsentVerifier` で本人確認する（承認ダイアログに文面を出す）
 //! - [`key_credential_secret`]：`KeyCredentialManager` の鍵で固定のチャレンジに署名させ、
 //!   署名から 32 バイトの値を作る（解錠に使う）。署名のたびに Windows Hello が出る
+//!
+//! どちらも、確認のウィンドウ（[`super::confirm`]）を Windows Hello のダイアログの親にする。
+//! 鍵の作成と署名で親を指定できない OS（Windows 11 24H2 より前）では、[`HelloForegrounder`] が
+//! Windows Hello のダイアログを探して前面に出す。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
@@ -10,17 +19,18 @@ use windows::Security::Credentials::{
     KeyCredentialCreationOption, KeyCredentialManager, KeyCredentialStatus,
 };
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::Foundation::{HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
-use windows::core::{Array, HSTRING, factory};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow};
+use windows::core::{Array, HSTRING, factory, w};
 use windows_future::IAsyncOperation;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::sys::{OwnedHandle, win_err};
-use super::ui;
+use super::window_api;
 use crate::pipe::key_provision_mutex_name;
 use crate::protocol::ErrorCode;
 use crate::service::{Approval, PlatformError};
@@ -39,18 +49,18 @@ fn unavailable(api: &str, e: &windows::core::Error) -> PlatformError {
 
 /// `UserConsentVerifier` で本人確認する。
 ///
-/// ダイアログの親は、エージェント自身の非表示ウィンドウ（[`ui::owner`]）にする。前面のアプリを
-/// 親にすると、利用者が操作していないアプリの上で本人確認を求めてしまうため。
-/// 親のウィンドウを作れなかったときだけ、親なしの `RequestVerificationAsync` を使う。
-pub fn consent(message: &str) -> Result<Approval, PlatformError> {
+/// ダイアログの親は `owner`（確認のウィンドウ）にする。前面のアプリを親にすると、利用者が
+/// 操作していないアプリの上で本人確認を求めてしまうため。`owner` が無いときだけ、親なしの
+/// `RequestVerificationAsync` を使う。
+pub fn consent(owner: Option<HWND>, message: &str) -> Result<Approval, PlatformError> {
     let msg = HSTRING::from(message);
     let (op, api): (
         Result<IAsyncOperation<UserConsentVerificationResult>, _>,
         &str,
-    ) = match ui::owner() {
+    ) = match owner {
         Some(hwnd) => {
             let r = factory::<UserConsentVerifier, IUserConsentVerifierInterop>().and_then(
-                // SAFETY: hwnd はエージェントが作り、専用のスレッドで生きているウィンドウ
+                // SAFETY: hwnd は確認のウィンドウで、本人確認が終わるまで閉じない
                 |interop| unsafe { interop.RequestVerificationForWindowAsync(hwnd, &msg) },
             );
             (
@@ -167,13 +177,16 @@ fn key_status_error(api: &str, s: KeyCredentialStatus) -> PlatformError {
 /// 3. 1〜2 は名前付き mutex で直列化する
 ///
 /// `key_name` は鍵の名前（既定は [`KEY_NAME`]。`--hello-key-name` で変えられる）。
+/// `owner` は Windows Hello のダイアログの親にする確認のウィンドウ。
 ///
 /// 戻り値は `(署名から作った値, 鍵を新しく作ったか)`。
 pub fn key_credential_secret(
     sid: &str,
     key_name: &str,
+    owner: Option<HWND>,
 ) -> Result<(Zeroizing<[u8; 32]>, bool), PlatformError> {
     let name = HSTRING::from(key_name);
+    let window = owner.and_then(window_api::window_id);
     let provision = KeyProvisionGuard::acquire(sid)?;
     let opened = KeyCredentialManager::OpenAsync(&name)
         .and_then(|op| op.join())
@@ -189,12 +202,20 @@ pub fn key_credential_secret(
             false,
         ),
         KeyCredentialStatus::NotFound => {
-            let made = KeyCredentialManager::RequestCreateAsync(
-                &name,
-                KeyCredentialCreationOption::ReplaceExisting,
-            )
-            .and_then(|op| op.join())
-            .map_err(|e| unavailable("KeyCredentialManager::RequestCreateAsync", &e))?;
+            let option = KeyCredentialCreationOption::ReplaceExisting;
+            let for_window =
+                window.and_then(|w| window_api::request_create_for_window(w, &name, option));
+            let made = match for_window {
+                Some(op) => op.and_then(|op| op.join()).map_err(|e| {
+                    unavailable("KeyCredentialManager::RequestCreateForWindowAsync", &e)
+                })?,
+                None => {
+                    let _front = HelloForegrounder::start(owner.is_some());
+                    KeyCredentialManager::RequestCreateAsync(&name, option)
+                        .and_then(|op| op.join())
+                        .map_err(|e| unavailable("KeyCredentialManager::RequestCreateAsync", &e))?
+                }
+            };
             let st = made
                 .Status()
                 .map_err(|e| unavailable("KeyCredentialRetrievalResult::Status", &e))?;
@@ -213,10 +234,20 @@ pub fn key_credential_secret(
 
     let challenge = CryptographicBuffer::CreateFromByteArray(UNLOCK_CHALLENGE)
         .map_err(|e| unavailable("CryptographicBuffer::CreateFromByteArray", &e))?;
-    let signed = credential
-        .RequestSignAsync(&challenge)
-        .and_then(|op| op.join())
-        .map_err(|e| unavailable("KeyCredential::RequestSignAsync", &e))?;
+    let for_window =
+        window.and_then(|w| window_api::request_sign_for_window(&credential, w, &challenge));
+    let signed = match for_window {
+        Some(op) => op
+            .and_then(|op| op.join())
+            .map_err(|e| unavailable("KeyCredential::RequestSignForWindowAsync", &e))?,
+        None => {
+            let _front = HelloForegrounder::start(owner.is_some());
+            credential
+                .RequestSignAsync(&challenge)
+                .and_then(|op| op.join())
+                .map_err(|e| unavailable("KeyCredential::RequestSignAsync", &e))?
+        }
+    };
     let st = signed
         .Status()
         .map_err(|e| unavailable("KeyCredentialOperationResult::Status", &e))?;
@@ -242,4 +273,73 @@ pub fn key_credential_secret(
     let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&hasher.finalize());
     Ok((out, created))
+}
+
+/// Windows Hello のダイアログのウィンドウクラス（公開の仕様ではない。Chromium の
+/// `crypto/user_verifying_key_win.cc` と同じ名前を使う）。
+const HELLO_DIALOG_CLASS: windows::core::PCWSTR = w!("Credential Dialog Xaml Host");
+/// 出てくるのを待つあいだの探す間隔と、その長さ。
+const FIRST_POLL: Duration = Duration::from_millis(100);
+const FIRST_POLL_FOR: Duration = Duration::from_secs(4);
+/// 出たあとも、PIN の打ち直しなどで後ろに回ったときのために探し続ける間隔。
+const RETRY_POLL: Duration = Duration::from_millis(500);
+
+/// 親ウィンドウを指定できない鍵の作成・署名のあいだ、Windows Hello のダイアログを探して前面に出す。
+///
+/// `KeyCredentialManager` のシステムの UI は、Win32 のアプリから呼ぶとほかのウィンドウの後ろに
+/// 出る（Chromium の同じ処理のコメントによる）。利用者が確認のウィンドウのボタンを押した直後で、
+/// エージェントは前面のプロセスなので、`SetForegroundWindow` でほかのプロセスのウィンドウを
+/// 前面に出せる。
+///
+/// 弱点：ウィンドウクラスの名前は公開の仕様ではないので、OS の更新で変わると何もしなくなる。
+/// また、ほかのアプリの Windows Hello のダイアログが同時に出ていると、そちらを前面に出しうる
+/// （前面に出すだけで、応答はしない）。
+struct HelloForegrounder {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HelloForegrounder {
+    /// `enabled` が偽（確認のウィンドウが無い）なら何もしない。
+    fn start(enabled: bool) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = enabled
+            .then(|| {
+                let stop = Arc::clone(&stop);
+                thread::Builder::new()
+                    .name("serk-hello-foreground".into())
+                    .spawn(move || foreground_loop(&stop))
+                    .ok()
+            })
+            .flatten();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for HelloForegrounder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn foreground_loop(stop: &AtomicBool) {
+    let started = Instant::now();
+    let mut found = false;
+    while !stop.load(Ordering::Acquire) {
+        // SAFETY: クラス名は静的な文字列。見つけたウィンドウを前面に出すだけ
+        if let Ok(hwnd) = unsafe { FindWindowW(HELLO_DIALOG_CLASS, None) } {
+            found = true;
+            // SAFETY: 見つけたウィンドウが閉じていれば失敗するだけ
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
+        let wait = if found || started.elapsed() >= FIRST_POLL_FOR {
+            RETRY_POLL
+        } else {
+            FIRST_POLL
+        };
+        thread::sleep(wait);
+    }
 }

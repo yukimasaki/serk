@@ -14,7 +14,6 @@ use zeroize::Zeroizing;
 use super::pipe::{accept, client_is_user};
 use super::platform::{POLICY_FILE, WinPlatform, default_data_dir, lock_data_dir};
 use super::sys::{SecurityDescriptor, TokenUserBuf, current_user, hresult_hex};
-use super::ui;
 use crate::framing::{LineRead, ZeroizingReader, read_bounded_line, zero_and_clear};
 use crate::pipe::{pipe_name_for_sid, pipe_sddl};
 use crate::policy::PolicyConfig;
@@ -125,12 +124,6 @@ fn run() -> Result<(), String> {
         policy.unlock_method.as_str(),
         policy.unlock_timeout.as_secs(),
     );
-    // 承認ダイアログの親にする、エージェント自身のウィンドウ
-    if !ui::start_owner_window() {
-        eprintln!(
-            "serk-win-agent: 承認ダイアログの親のウィンドウを作れませんでした（親なしで出します）"
-        );
-    }
     let key_name = args
         .hello_key_name
         .unwrap_or_else(|| super::hello::KEY_NAME.to_string());

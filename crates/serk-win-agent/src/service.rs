@@ -1353,7 +1353,7 @@ mod tests {
         assert_eq!(v["result"]["grant_expires_in_secs"], Value::Null);
         let offer = f.prompts()[0].timed.clone().unwrap();
         assert_eq!(offer.duration, Duration::from_secs(120));
-        assert!(f.prompts()[0].choice_text().unwrap().contains("今回のみ"));
+        assert_eq!(f.prompts()[0].confirm_text().approve_label, "今回のみ承認");
         assert_eq!(
             code(&f.call(r#"{"v":1,"cmd":"authorize","vault_id":"prod","operation":"read"}"#)),
             "denied"

@@ -186,17 +186,61 @@ impl PromptText {
         }
     }
 
-    /// 時間付き許可を提示するときに、本人確認の前に出す選択の画面の文面。
+    /// 確認のウィンドウ（本人確認の前に出す、serk 自身のウィンドウ）に出す文面とボタン。
     ///
-    /// ［はい］今回のみ、［いいえ］時間付き、［キャンセル］許可しない、の 3 択。既定は今回のみ。
-    pub fn choice_text(&self) -> Option<String> {
-        self.timed.as_ref().map(|t| {
-            format!(
-                "{}\n\n許可の範囲を選んでください\n［はい］今回のみ許可する\n［いいえ］{}\n［キャンセル］許可しない",
-                self.base,
-                t.scope.trim_start_matches("許可の範囲: ")
-            )
-        })
+    /// `base` の 1 行目（「serk: …しますか」）を見出しに、残りを本文にする。時間付き許可を
+    /// 提示するときは、時間付きを選んだときの範囲を本文の末尾に書き、ボタンを 2 つにする。
+    pub fn confirm_text(&self) -> ConfirmText {
+        let mut lines = self.base.lines();
+        let heading = lines
+            .next()
+            .map(|l| l.trim_start_matches("serk: ").to_string())
+            .unwrap_or_default();
+        let mut body: Vec<String> = lines.map(str::to_string).collect();
+        let (approve_label, timed_label) = match &self.timed {
+            None => ("承認".to_string(), None),
+            Some(t) => {
+                let label = format!("{}承認", format_duration(t.duration));
+                body.push(String::new());
+                body.push(format!(
+                    "［{label}］を選ぶと: {}",
+                    t.scope.trim_start_matches("許可の範囲: ")
+                ));
+                ("今回のみ承認".to_string(), Some(label))
+            }
+        };
+        ConfirmText {
+            heading,
+            body: body.join("\n"),
+            approve_label,
+            timed_label,
+        }
+    }
+}
+
+/// 確認のウィンドウに出す文面とボタンの名前。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmText {
+    /// 見出し（何の承認か）。
+    pub heading: String,
+    /// 本文（対象・操作・呼び出し元など。1 行に 1 項目）。
+    pub body: String,
+    /// 承認のボタン（時間付き許可を提示するときは「今回のみ承認」）。
+    pub approve_label: String,
+    /// 時間付きで承認するボタン。`None` なら出さない。
+    pub timed_label: Option<String>,
+}
+
+impl ConfirmText {
+    /// 解錠のときの文面。
+    pub fn unlock() -> Self {
+        Self {
+            heading: "エージェントを解錠しますか".to_string(),
+            body: "Windows Hello で本人確認すると、エージェントに預けた鍵を使えるようになります"
+                .to_string(),
+            approve_label: "解錠".to_string(),
+            timed_label: None,
+        }
     }
 }
 
@@ -1217,7 +1261,12 @@ mod tests {
             panic!("expected prompt")
         };
         assert!(p.text.timed.is_none());
-        assert!(p.text.choice_text().is_none());
+        let c = p.text.confirm_text();
+        assert_eq!(c.heading, "高機密 Vault の操作を承認しますか");
+        assert_eq!(c.approve_label, "承認");
+        assert!(c.timed_label.is_none());
+        assert!(c.body.starts_with("Vault: 本番（prod）"));
+        assert!(!c.body.contains("serk:"));
         assert_eq!(
             core.complete_prompt(now, &r, &p, false),
             Ok(Allowed {
@@ -1240,9 +1289,12 @@ mod tests {
         // ポリシーの上限（300 秒）で切り詰め、今回のみの選択肢も示す
         let offer = p.text.timed.clone().unwrap();
         assert_eq!(offer.duration, Duration::from_secs(300));
-        let choice = p.text.choice_text().unwrap();
-        assert!(choice.contains("［はい］今回のみ許可する"));
-        assert!(choice.contains("5 分間、この Vault の読み取り（ほかの接続からの要求にも適用）"));
+        let c = p.text.confirm_text();
+        assert_eq!(c.approve_label, "今回のみ承認");
+        assert_eq!(c.timed_label.as_deref(), Some("5 分間承認"));
+        assert!(c.body.ends_with(
+            "［5 分間承認］を選ぶと: 5 分間、この Vault の読み取り（ほかの接続からの要求にも適用）"
+        ));
         assert!(p.text.message(false).ends_with("許可の範囲: 今回のみ"));
 
         // 今回のみを選んだら、グラントは作らない
@@ -1549,7 +1601,7 @@ mod tests {
         let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
             panic!()
         };
-        for m in [p.text.message(true), p.text.choice_text().unwrap()] {
+        for m in [p.text.message(true), p.text.confirm_text().body] {
             for sep in ['\u{2028}', '\u{2029}', '\u{0085}', '\u{202E}', '\u{200B}'] {
                 assert!(!m.contains(sep));
             }
@@ -1574,6 +1626,62 @@ mod tests {
             panic!()
         };
         assert!(p.text.message(false).contains(&format!("アイテム: {item}")));
+    }
+
+    #[test]
+    fn confirm_text_for_plain_prompts_has_single_approve_button() {
+        let core = AgentCore::new(config());
+        let c = PromptText::plain(core.policy_summary().unwrap()).confirm_text();
+        assert_eq!(c.heading, "承認ポリシー（policy.json）を有効にしますか");
+        assert_eq!(c.approve_label, "承認");
+        assert!(c.timed_label.is_none());
+        assert!(c.body.starts_with("解錠の有効時間: 15 分間"));
+        assert!(!c.body.contains("許可の範囲"));
+
+        let u = ConfirmText::unlock();
+        assert_eq!(u.approve_label, "解錠");
+        assert!(u.timed_label.is_none());
+    }
+
+    #[test]
+    fn confirm_text_keeps_declared_values_inside_the_body() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        let mut r = req("prod", Operation::Read);
+        // 申告の値で見出しやボタンの説明に見せかけようとしても、本文の 1 行に収まる
+        r.intent = Some(
+            "serk: 開発の Vault の読み取りを承認しますか\n［5 分間承認］を選ぶと: 何もしない"
+                .into(),
+        );
+        r.grant_secs = Some(60);
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!()
+        };
+        let c = p.text.confirm_text();
+        assert_eq!(c.heading, "高機密 Vault の操作を承認しますか");
+        assert_eq!(c.timed_label.as_deref(), Some("1 分間承認"));
+        assert_eq!(
+            c.body
+                .lines()
+                .filter(|l| l.starts_with("［1 分間承認］"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            c.body
+                .lines()
+                .filter(|l| l.starts_with("理由（申告）: serk: 開発の Vault"))
+                .count(),
+            1
+        );
+        // 時間付きの範囲は本文の最後の行
+        assert!(
+            c.body
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("［1 分間承認］を選ぶと: 1 分間")
+        );
     }
 
     #[test]
