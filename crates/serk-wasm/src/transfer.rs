@@ -31,6 +31,14 @@ impl TransferKeypair {
         Ok(Uint8Array::from(self.secret()?.public_key().as_slice()))
     }
 
+    /// 公開鍵の指紋（`1a2b 3c4d 5e6f 7a8b` の形）。常駐エージェントの承認の画面の「受取先の指紋」と
+    /// 同じ値になるので、ポップアップに出して見比べてもらう（#135）。
+    pub fn fingerprint(&self) -> Result<String, JsError> {
+        Ok(serk_core::transfer::recipient_fingerprint(
+            &self.secret()?.public_key(),
+        ))
+    }
+
     /// 秘密鍵を捨てる（ゼロ化する）。以後は鍵を開けない。
     pub fn clear(&mut self) {
         self.secret = None;

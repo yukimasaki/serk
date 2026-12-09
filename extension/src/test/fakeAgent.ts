@@ -119,6 +119,20 @@ export class FakeAgent {
   unavailable = false;
   /** つながるが状態を送らない（ホストの起動が遅い）。 */
   silent = false;
+  /** 真のあいだ、解錠の応答を返さない（承認の画面を出しているあいだ）。`release` で返す。 */
+  private held: (() => void)[] | null = null;
+
+  /** 解錠の応答を止める（承認の画面のあいだ）。 */
+  hold(): void {
+    this.held = [];
+  }
+
+  /** 止めていた解錠の応答を返す。 */
+  release(): void {
+    const h = this.held ?? [];
+    this.held = null;
+    h.forEach((f) => f());
+  }
   private listeners: { message: ((m: unknown) => void)[]; disconnect: (() => void)[] } | null = null;
 
   constructor(state: FakeAgentState, keys: Record<string, Uint8Array>) {
@@ -184,6 +198,10 @@ export class FakeAgent {
   }
 
   private answer(listeners: NonNullable<FakeAgent["listeners"]>, m: Record<string, unknown>): void {
+    if (m.type === "unlock" && this.held) {
+      this.held.push(() => this.answer(listeners, m));
+      return;
+    }
     const reply = (body: Record<string, unknown>) => listeners.message.forEach((f) => f({ type: "result", id: m.id, ...body }));
     if (m.type === "lock") {
       this.state = { ...this.state, locked: true, unlockGeneration: null, lockEpoch: this.state.lockEpoch + 1 };

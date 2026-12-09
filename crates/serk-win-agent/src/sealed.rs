@@ -98,8 +98,13 @@ pub fn generate_unlock_key() -> Result<UnlockKey, SealError> {
 
 /// 32 バイトのスライスからアンロック鍵を作る（長さが違えば `Format`）。
 pub fn unlock_key_from_slice(bytes: &[u8]) -> Result<UnlockKey, SealError> {
-    let arr: [u8; UNLOCK_KEY_LEN] = bytes.try_into().map_err(|_| SealError::Format)?;
-    Ok(Zeroizing::new(arr))
+    if bytes.len() != UNLOCK_KEY_LEN {
+        return Err(SealError::Format);
+    }
+    // 一時的な配列を作らず、Zeroizing の中へ直接写す
+    let mut key = Zeroizing::new([0u8; UNLOCK_KEY_LEN]);
+    key.copy_from_slice(bytes);
+    Ok(key)
 }
 
 fn aad(key_id: &str, vault_id: &str) -> Vec<u8> {

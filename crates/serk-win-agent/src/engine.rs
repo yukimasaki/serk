@@ -311,9 +311,12 @@ impl ConfirmText {
     }
     /// ブラウザ拡張に鍵を渡すときの文面（ADR 0014 の 6）。`names` は渡す Vault（ポリシーの
     /// `display_name` と ID）。`unlock_agent` なら、常駐エージェントも解錠することを書く。
-    pub fn extension_unlock(names: &[String], unlock_agent: bool) -> Self {
+    ///
+    /// `fingerprint` は受取先（拡張の使い捨ての公開鍵）の指紋（`serk_core::transfer::recipient_fingerprint`）。
+    /// 拡張のポップアップにも同じ値を出し、利用者が見比べる（#135）。
+    pub fn extension_unlock(names: &[String], unlock_agent: bool, fingerprint: &str) -> Self {
         let mut body = format!(
-            "ブラウザ拡張に、次の Vault の鍵を渡します（{} 件）\n{}",
+            "ブラウザ拡張に、次の Vault の鍵を渡します（{} 件）\n{}\n{EXTENSION_FINGERPRINT_LABEL}: {fingerprint}",
             names.len(),
             names.join("、")
         );
@@ -328,6 +331,9 @@ impl ConfirmText {
         }
     }
 }
+
+/// 拡張の解錠の承認の画面で、受取先の指紋の行の名前。拡張のポップアップも同じ名前で出す。
+pub const EXTENSION_FINGERPRINT_LABEL: &str = "受取先の指紋";
 
 /// 承認ダイアログを出す必要があるときの中身。
 #[derive(Debug, Clone, PartialEq, Eq)]
