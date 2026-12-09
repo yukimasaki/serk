@@ -28,6 +28,8 @@ use crate::protocol::{DeclaredCaller, KeySelector, Operation, RecordKind};
 
 /// 正規化した承認の要求の形の名前。形を変えたら上げる（承認ヘルパーはこれを見て断れる）。
 pub const REQUEST_FORMAT: &str = "serk-approval-request/v1";
+/// 承認の鍵の名前（`KeyCredentialManager`）。`enroll` が作り、承認ヘルパーが署名に使う。
+pub const APPROVAL_KEY_NAME: &str = "serk-approval-v1";
 /// 署名の対象の先頭に置く区切り。ほかの用途の署名と取り違えないため。
 pub const SIGNATURE_DOMAIN: &[u8] = b"serk-approval/v1\n";
 /// 承認の要求の期限。
