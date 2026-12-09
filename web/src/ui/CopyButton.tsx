@@ -12,16 +12,23 @@ import { CheckIcon, CopyIcon } from "./icons";
  * `icon` のときはアイコンだけのボタンにし、「コピーしました」は画面に出さない読み上げの領域で知らせる。
  */
 export function CopyButton({ value, label, icon = false }: { value: string; label: string; icon?: boolean }) {
-  const [copied, setCopied] = useState(false);
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   useEffect(() => {
-    if (!copied) return;
-    const t = setTimeout(() => setCopied(false), 1500);
+    if (state === "idle") return;
+    const t = setTimeout(() => setState("idle"), state === "failed" ? 4000 : 1500);
     return () => clearTimeout(t);
-  }, [copied]);
+  }, [state]);
   const copy = async () => {
-    await clipboardGuard.copy(value, getSettings().clipboardClearSeconds * 1000);
-    setCopied(true);
+    try {
+      await clipboardGuard.copy(value, getSettings().clipboardClearSeconds * 1000);
+      setState("copied");
+    } catch {
+      // 失敗の理由（ブラウザの例外）は値を含みうるので出さず、失敗したことだけを画面に出す
+      setState("failed");
+    }
   };
+  const copied = state === "copied";
+  const failed = state === "failed";
   if (icon) {
     return (
       <>
@@ -31,12 +38,17 @@ export function CopyButton({ value, label, icon = false }: { value: string; labe
         <span aria-live="polite" className="sr-only">
           {copied ? "コピーしました" : ""}
         </span>
+        {failed && (
+          <span role="alert" className="text-body-small whitespace-nowrap text-error">
+            コピーできませんでした
+          </span>
+        )}
       </>
     );
   }
   return (
     <Button type="button" variant="outlined" size="sm" aria-label={label} onClick={copy}>
-      {copied ? "コピーしました" : "コピー"}
+      {failed ? "コピーできませんでした" : copied ? "コピーしました" : "コピー"}
     </Button>
   );
 }

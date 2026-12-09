@@ -1,17 +1,13 @@
-import { useId, useState, type FormEvent } from "react";
-import {
-  FIELD_TYPES,
-  ITEM_KINDS,
-  isUntouched,
-  sectionsForKind,
-  type Field,
-  type ItemPayload,
-  type Section,
-} from "../vault/types";
-
-function clone(payload: ItemPayload): ItemPayload {
-  return structuredClone(payload);
-}
+import { cloneElement, useId, useState, type ReactElement } from "react";
+import { zodResolver } from "@hookform/resolvers/zod";
+import { useFieldArray, useForm, useWatch, type Control, type UseFormRegister } from "react-hook-form";
+import * as z from "zod/mini";
+import { Alert } from "@/components/m3e/alert";
+import { Button } from "@/components/m3e/button";
+import { NativeSelect, NativeSelectOption } from "@/components/m3e/native-select";
+import { TextField } from "@/components/m3e/text-field";
+import { FIELD_TYPES, ITEM_KINDS, isUntouched, sectionsForKind, type Field, type ItemPayload } from "../vault/types";
+import { CloseIcon, PlusIcon, TrashIcon } from "./icons";
 
 /** 入力中のタグを足す（空や重複は足さない）。 */
 function withTag(tags: string[], input: string): string[] {
@@ -23,10 +19,34 @@ function newField(): Field {
   return { name: "", value: "", type: "text", protected: false };
 }
 
+/**
+ * フォームの値の決まり（zod）。必須はタイトルと、作るときの Vault だけ。フィールドとセクション名は任意。
+ * 秘密の値は検査のメッセージに入れない（メッセージは欄の名前だけを言う）。
+ */
+const schema = z.object({
+  vaultId: z.string().check(z.minLength(1, "Vault を選んでください")),
+  kind: z.string(),
+  title: z.string().check(z.refine((v) => v.trim() !== "", "タイトルを入力してください")),
+  notes: z.string(),
+  tags: z.array(z.string()),
+  sections: z.array(
+    z.object({
+      name: z.string(),
+      fields: z.array(z.object({ name: z.string(), value: z.string(), type: z.string(), protected: z.boolean() })),
+    }),
+  ),
+});
+type FormValues = z.infer<typeof schema>;
+
+/** 必須の欄の名前（保存できなかったときに、どの欄かを並べて知らせる） */
+const REQUIRED_LABELS: Record<"title" | "vaultId", string> = { title: "タイトル", vaultId: "Vault" };
+
 export function ItemEditor({
   mode,
   title,
   initial,
+  vaults,
+  vaultId,
   onSave,
   onCancel,
 }: {
@@ -34,217 +54,323 @@ export function ItemEditor({
   mode: "create" | "edit";
   title: string;
   initial: ItemPayload;
-  onSave: (payload: ItemPayload) => Promise<void>;
+  /** 作成先に選べる Vault（作成のときだけ使う） */
+  vaults?: { id: string; name: string }[];
+  /** 作成先の Vault の初めの値（編集では、そのアイテムの Vault） */
+  vaultId: string;
+  onSave: (payload: ItemPayload, vaultId: string) => Promise<void>;
   onCancel: () => void;
 }) {
-  const [draft, setDraft] = useState<ItemPayload>(() => clone(initial));
+  const {
+    register,
+    control,
+    handleSubmit,
+    getValues,
+    setValue,
+    formState: { errors, isSubmitting, submitCount },
+  } = useForm<FormValues>({
+    resolver: zodResolver(schema),
+    defaultValues: { ...structuredClone(initial), vaultId },
+    shouldFocusError: true,
+  });
+  const sections = useFieldArray({ control, name: "sections" });
   // タグは 1 つずつ扱う（区切り文字で分割しないので、カンマを含むタグもそのまま残る）。
   const [tagInput, setTagInput] = useState("");
-  const [busy, setBusy] = useState(false);
-  const titleId = useId();
-  const kindId = useId();
+  const headingId = useId();
   const tagsId = useId();
-  const notesId = useId();
+  const tags = useWatch({ control, name: "tags" });
+  const kind = useWatch({ control, name: "kind" });
 
-  const kinds = ITEM_KINDS.some((k) => k.value === draft.kind)
-    ? ITEM_KINDS
-    : [...ITEM_KINDS, { value: draft.kind, label: draft.kind }];
+  const kinds = ITEM_KINDS.some((k) => k.value === kind) ? ITEM_KINDS : [...ITEM_KINDS, { value: kind, label: kind }];
+  const missing = (Object.keys(REQUIRED_LABELS) as (keyof typeof REQUIRED_LABELS)[]).filter((k) => errors[k]);
 
-  const updateSection = (index: number, change: (s: Section) => Section) =>
-    setDraft((d) => ({ ...d, sections: d.sections.map((s, i) => (i === index ? change(s) : s)) }));
-
-  const updateField = (si: number, fi: number, change: Partial<Field>) =>
-    updateSection(si, (s) => ({ ...s, fields: s.fields.map((f, i) => (i === fi ? { ...f, ...change } : f)) }));
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
+  const submit = handleSubmit(async (values) => {
     const payload: ItemPayload = {
-      ...draft,
-      title: draft.title.trim(),
-      tags: withTag(draft.tags, tagInput),
-      sections: draft.sections
+      schema_version: initial.schema_version,
+      kind: values.kind,
+      title: values.title.trim(),
+      notes: values.notes,
+      tags: withTag(values.tags, tagInput),
+      sections: values.sections
         .map((s) => ({ ...s, fields: s.fields.filter((f) => f.name.trim() !== "" || f.value !== "") }))
         .filter((s) => s.name.trim() !== "" || s.fields.length > 0),
     };
-    try {
-      await onSave(payload);
-    } finally {
-      setBusy(false);
-    }
-  };
+    await onSave(payload, values.vaultId);
+  });
 
   return (
-    <form className="item-editor" onSubmit={submit} aria-labelledby={`${titleId}-heading`}>
-      <h2 id={`${titleId}-heading`}>{title}</h2>
+    <form className="@container flex min-h-full flex-col" onSubmit={submit} noValidate aria-labelledby={headingId}>
+      <div className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 bg-surface px-3">
+        <h2 id={headingId} className="min-w-0 flex-1 truncate px-1 text-title-large">
+          {title}
+        </h2>
+        <Button type="button" variant="text" data-detail-back onClick={onCancel} disabled={isSubmitting}>
+          キャンセル
+        </Button>
+        <Button type="submit" disabled={isSubmitting}>
+          {isSubmitting ? "保存中…" : "保存"}
+        </Button>
+      </div>
+
       {/* 保存中は編集できないようにする（送ったあとの入力が保存されずに消えるのを防ぐ） */}
-      <fieldset className="editor-body" disabled={busy}>
-        <div className="form-row">
-          <label htmlFor={titleId}>タイトル</label>
-          <input
-            id={titleId}
-            required
-            value={draft.title}
-            onChange={(e) => setDraft((d) => ({ ...d, title: e.target.value }))}
-          />
-        </div>
-        <div className="form-row">
-          <label htmlFor={kindId}>種類</label>
-          <select
-            id={kindId}
-            value={draft.kind}
-            onChange={(e) => {
-              const kind = e.target.value;
-              // フィールドを何も変えていなければ、新しい種類の既定のフィールドの並びに差し替える。
-              setDraft((d) => ({ ...d, kind, sections: mode === "create" && isUntouched(d.sections, d.kind) ? sectionsForKind(kind) : d.sections }));
-            }}
-          >
-            {kinds.map((k) => (
-              <option key={k.value} value={k.value}>
-                {k.label}
-              </option>
-            ))}
-          </select>
+      <fieldset className="flex min-w-0 flex-col gap-4 px-4 pt-2 pb-8 @min-[480px]:px-6" disabled={isSubmitting}>
+        {missing.length > 0 && submitCount > 0 && (
+          <Alert variant="destructive" className="py-3">
+            入力していない必須の欄があります：{missing.map((k) => REQUIRED_LABELS[k]).join("、")}
+          </Alert>
+        )}
+
+        <TextField
+          label="タイトル"
+          required
+          autoComplete="off"
+          supportingText="必須"
+          error={!!errors.title}
+          errorText={errors.title?.message}
+          {...register("title")}
+        />
+
+        <div className="grid grid-cols-1 gap-4 @min-[480px]:grid-cols-2">
+          {mode === "create" && vaults && (
+            <LabeledSelect label="Vault" required error={errors.vaultId?.message}>
+              <NativeSelect aria-invalid={!!errors.vaultId || undefined} className="w-full" {...register("vaultId")}>
+                {vaults.map((v) => (
+                  <NativeSelectOption key={v.id} value={v.id}>
+                    {v.name}
+                  </NativeSelectOption>
+                ))}
+              </NativeSelect>
+            </LabeledSelect>
+          )}
+          <LabeledSelect label="種類">
+            <NativeSelect
+              className="w-full"
+              {...register("kind", {
+                onChange: (e: { target: { value: string } }) => {
+                  // フィールドを何も変えていなければ、新しい種類の既定のフィールドの並びに差し替える。
+                  // `kind` は、この描画の時点の（変える前の）種類
+                  if (mode === "create" && isUntouched(getValues("sections"), kind)) {
+                    sections.replace(sectionsForKind(e.target.value));
+                  }
+                },
+              })}
+            >
+              {kinds.map((k) => (
+                <NativeSelectOption key={k.value} value={k.value}>
+                  {k.label}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </LabeledSelect>
         </div>
 
-        {draft.sections.map((section, si) => (
-          <fieldset key={si} className="section-editor">
+        {sections.fields.map((section, si) => (
+          <fieldset key={section.id} className="flex min-w-0 flex-col gap-2 rounded-lg bg-surface-container-low p-3">
             <legend className="sr-only">セクション {si + 1}</legend>
-            <input
-              aria-label={`セクション ${si + 1} の名前`}
-              placeholder="セクション名"
-              className="section-name"
-              value={section.name}
-              onChange={(e) => updateSection(si, (s) => ({ ...s, name: e.target.value }))}
-            />
-            {section.fields.map((field, fi) => (
-              <div key={fi} className="field-editor">
-                <input
-                  aria-label={`フィールド ${fi + 1} の名前`}
-                  placeholder="フィールド名"
-                  value={field.name}
-                  onChange={(e) => updateField(si, fi, { name: e.target.value })}
-                />
-                <select
-                  aria-label={`フィールド ${fi + 1} の種類`}
-                  value={field.type}
-                  onChange={(e) => updateField(si, fi, { type: e.target.value })}
-                >
-                  {FIELD_TYPES.map((t) => (
-                    <option key={t.value} value={t.value}>
-                      {t.label}
-                    </option>
-                  ))}
-                  {!FIELD_TYPES.some((t) => t.value === field.type) && <option value={field.type}>{field.type}</option>}
-                </select>
-                {field.type === "multiline" || field.type === "ssh_key" ? (
-                  <textarea
-                    aria-label={`フィールド ${fi + 1} の値`}
-                    placeholder="値"
-                    rows={4}
-                    spellCheck={false}
-                    value={field.value}
-                    onChange={(e) => updateField(si, fi, { value: e.target.value })}
-                  />
-                ) : (
-                  <input
-                    aria-label={`フィールド ${fi + 1} の値`}
-                    placeholder="値"
-                    type={field.type === "hidden" || field.type === "totp" ? "password" : "text"}
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={field.value}
-                    onChange={(e) => updateField(si, fi, { value: e.target.value })}
-                  />
-                )}
-                <button
-                  type="button"
-                  className="small"
-                  aria-label={`フィールド ${fi + 1} を削除`}
-                  onClick={() => updateSection(si, (s) => ({ ...s, fields: s.fields.filter((_, i) => i !== fi) }))}
-                >
-                  削除
-                </button>
-              </div>
-            ))}
-            <div className="row">
-              <button
-                type="button"
-                className="small"
-                onClick={() => updateSection(si, (s) => ({ ...s, fields: [...s.fields, newField()] }))}
-              >
-                フィールドを追加
-              </button>
-              {draft.sections.length > 1 && (
-                <button
-                  type="button"
-                  className="small"
-                  onClick={() => setDraft((d) => ({ ...d, sections: d.sections.filter((_, i) => i !== si) }))}
-                >
+            <div className="flex items-center gap-2">
+              {/* セクション名は任意。枠を付けず、小さな文字にして、必須の欄より目立たせない */}
+              <input
+                aria-label={`セクション ${si + 1} の名前`}
+                placeholder="セクション名（任意）"
+                data-slot="section-name"
+                autoComplete="off"
+                className="min-w-0 flex-1 border-b border-transparent bg-transparent px-1 py-1 text-title-small text-on-surface-variant outline-none placeholder:text-on-surface-variant/70 hover:border-outline-variant focus-visible:border-b-2 focus-visible:border-primary"
+                {...register(`sections.${si}.name`)}
+              />
+              {sections.fields.length > 1 && (
+                <Button type="button" variant="text" size="sm" onClick={() => sections.remove(si)}>
                   セクションを削除
-                </button>
+                </Button>
               )}
             </div>
+            <FieldsEditor control={control} register={register} sectionIndex={si} />
           </fieldset>
         ))}
-        <button
+        <Button
           type="button"
-          className="small"
-          onClick={() => setDraft((d) => ({ ...d, sections: [...d.sections, { name: "", fields: [newField()] }] }))}
+          variant="text"
+          size="sm"
+          className="self-start"
+          onClick={() => sections.append({ name: "", fields: [newField()] })}
         >
+          <PlusIcon data-icon="inline-start" />
           セクションを追加
-        </button>
+        </Button>
 
-        <div className="form-row">
-          <label htmlFor={tagsId}>タグ</label>
-          {draft.tags.length > 0 && (
-            <ul className="tags" aria-label="タグの一覧">
-              {draft.tags.map((tag) => (
-                <li key={tag} className="tag">
+        <div className="flex flex-col gap-2">
+          {tags.length > 0 && (
+            <ul className="flex flex-wrap gap-1" aria-label="タグの一覧">
+              {tags.map((tag) => (
+                <li
+                  key={tag}
+                  className="flex h-8 items-center gap-1 rounded-sm bg-secondary-container pr-1 pl-3 text-label-large text-on-secondary-container"
+                >
                   {tag}
-                  <button
+                  <Button
                     type="button"
-                    className="tag-remove"
+                    variant="ghost"
+                    size="icon-xs"
                     aria-label={`タグ ${tag} を削除`}
-                    onClick={() => setDraft((d) => ({ ...d, tags: d.tags.filter((t) => t !== tag) }))}
+                    onClick={() =>
+                      setValue(
+                        "tags",
+                        tags.filter((t) => t !== tag),
+                      )
+                    }
                   >
-                    ×
-                  </button>
+                    <CloseIcon />
+                  </Button>
                 </li>
               ))}
             </ul>
           )}
-          <input
+          <TextField
             id={tagsId}
+            label="タグ"
             placeholder="Enter で追加"
+            autoComplete="off"
             value={tagInput}
             onChange={(e) => setTagInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
               e.preventDefault();
-              setDraft((d) => ({ ...d, tags: withTag(d.tags, tagInput) }));
+              setValue("tags", withTag(getValues("tags"), tagInput));
               setTagInput("");
             }}
           />
         </div>
-        <div className="form-row">
-          <label htmlFor={notesId}>メモ</label>
-          <textarea
-            id={notesId}
-            rows={4}
-            value={draft.notes}
-            onChange={(e) => setDraft((d) => ({ ...d, notes: e.target.value }))}
-          />
-        </div>
+
+        <TextField label="メモ" multiline rows={4} {...register("notes")} />
       </fieldset>
-      <div className="row">
-        <button type="submit" className="primary" disabled={busy}>
-          {busy ? "保存中…" : "保存"}
-        </button>
-        <button type="button" onClick={onCancel} disabled={busy}>
-          キャンセル
-        </button>
-      </div>
     </form>
   );
+}
+
+function LabeledSelect({
+  label,
+  required = false,
+  error,
+  children,
+}: {
+  label: string;
+  required?: boolean;
+  error?: string;
+  children: ReactElement<{ id?: string; required?: boolean; "aria-describedby"?: string }>;
+}) {
+  const id = useId();
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <label htmlFor={id} className="px-1 text-body-small text-on-surface-variant">
+        {label}
+      </label>
+      {/* select に id・必須・説明（「必須」とエラー）を渡し、label の htmlFor と合わせる */}
+      <SelectId id={id} required={required} describedBy={required || error ? `${id}-support` : undefined}>
+        {children}
+      </SelectId>
+      {(required || error) && (
+        <p
+          id={`${id}-support`}
+          className={error ? "px-4 text-body-small text-error" : "px-4 text-body-small text-on-surface-variant"}
+        >
+          {error ?? "必須"}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function SelectId({
+  id,
+  required,
+  describedBy,
+  children,
+}: {
+  id: string;
+  required: boolean;
+  describedBy?: string;
+  children: ReactElement<{ id?: string; required?: boolean; "aria-describedby"?: string }>;
+}) {
+  return cloneElement(children, { id, required: required || undefined, "aria-describedby": describedBy });
+}
+
+/** 1 つのセクションのフィールド（名前・種類・値・削除）。 */
+function FieldsEditor({
+  control,
+  register,
+  sectionIndex: si,
+}: {
+  control: Control<FormValues>;
+  register: UseFormRegister<FormValues>;
+  sectionIndex: number;
+}) {
+  const fields = useFieldArray({ control, name: `sections.${si}.fields` });
+  const values = useWatchFields(control, si);
+  return (
+    <div className="flex flex-col gap-3">
+      {fields.fields.map((field, fi) => {
+        const type = values[fi]?.type ?? field.type;
+        const secret = type === "hidden" || type === "totp";
+        const multiline = type === "multiline" || type === "ssh_key";
+        return (
+          <div
+            key={field.id}
+            className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 rounded-md bg-surface p-2 @min-[480px]:grid-cols-[minmax(0,1fr)_10rem_auto]"
+          >
+            <TextField
+              label="フィールド名"
+              aria-label={`フィールド ${fi + 1} の名前`}
+              autoComplete="off"
+              containerClassName="col-span-1"
+              {...register(`sections.${si}.fields.${fi}.name`)}
+            />
+            <NativeSelect
+              aria-label={`フィールド ${fi + 1} の種類`}
+              className="order-3 col-span-2 w-full @min-[480px]:order-none @min-[480px]:col-span-1"
+              {...register(`sections.${si}.fields.${fi}.type`)}
+            >
+              {FIELD_TYPES.map((t) => (
+                <NativeSelectOption key={t.value} value={t.value}>
+                  {t.label}
+                </NativeSelectOption>
+              ))}
+              {!FIELD_TYPES.some((t) => t.value === field.type) && (
+                <NativeSelectOption value={field.type}>{field.type}</NativeSelectOption>
+              )}
+            </NativeSelect>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="self-center"
+              aria-label={`フィールド ${fi + 1} を削除`}
+              onClick={() => fields.remove(fi)}
+            >
+              <TrashIcon />
+            </Button>
+            <TextField
+              key={multiline ? "multi" : "single"}
+              label="値"
+              aria-label={`フィールド ${fi + 1} の値`}
+              type={secret && !multiline ? "password" : "text"}
+              autoComplete="off"
+              spellCheck={false}
+              multiline={multiline}
+              rows={4}
+              className="font-mono"
+              containerClassName="order-4 col-span-full"
+              {...register(`sections.${si}.fields.${fi}.value`)}
+            />
+          </div>
+        );
+      })}
+      <Button type="button" variant="text" size="sm" className="self-start" onClick={() => fields.append(newField())}>
+        <PlusIcon data-icon="inline-start" />
+        フィールドを追加
+      </Button>
+    </div>
+  );
+}
+
+function useWatchFields(control: Control<FormValues>, si: number) {
+  return useWatch({ control, name: `sections.${si}.fields` }) ?? [];
 }

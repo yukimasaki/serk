@@ -90,6 +90,11 @@ export function VaultScreen({
     [snapshot.vaults],
   );
 
+  /** 作成先に選べる Vault（復号できるものだけ。復号できない Vault には作れない） */
+  const writableVaults = useMemo(
+    () => snapshot.vaults.filter((v) => v.meta !== null).map((v) => ({ id: v.id, name: v.meta?.name ?? "" })),
+    [snapshot.vaults],
+  );
   const live = useMemo(() => snapshot.items.filter((i) => i.server.deleted_at === null), [snapshot.items]);
   const tags = useMemo(() => tagCounts(live.map((i) => i.payload)), [live]);
   const vaultCounts = useMemo(() => {
@@ -178,10 +183,10 @@ export function VaultScreen({
     setFocusSignal((n) => n + 1);
   };
 
-  const select = (id: string) => {
+  const select = (id: string, closePanel = true) => {
     setSelected(id);
     setTag(null);
-    setPanel({ kind: "none" });
+    if (closePanel) setPanel({ kind: "none" });
   };
 
   const title = tag !== null ? `#${tag}` : inTrash ? "ゴミ箱" : inAll ? "すべてのアイテム" : (vaultNames.get(vaultId) ?? "");
@@ -189,7 +194,11 @@ export function VaultScreen({
   return (
     <AppShell
       detailOpen={panel.kind !== "none"}
-      detailHasBack={(panel.kind === "view" && !!current) || (panel.kind === "history" && !!current?.payload)}
+      detailHasBack={
+        (panel.kind === "view" && !!current) ||
+        ((panel.kind === "history" || panel.kind === "edit") && !!current?.payload) ||
+        panel.kind === "new"
+      }
       onBack={closeDetail}
       banner={
         <>
@@ -310,16 +319,22 @@ export function VaultScreen({
           inTrash={inTrash}
           syncing={syncing}
           onSync={syncNow}
-          onNew={vault ? () => setPanel({ kind: "new", vaultId: vault.id }) : undefined}
+          onNew={
+            // 作成先の Vault はフォームで選べるので、すべて・タグの表示からも作れる（ゴミ箱を除く）
+            !inTrash && writableVaults.length > 0
+              ? () =>
+                  setPanel({
+                    kind: "new",
+                    vaultId: vault?.meta ? vault.id : writableVaults[0]!.id,
+                  })
+              : undefined
+          }
           onOpen={(item) => setPanel({ kind: "view", vaultId: item.vaultId, itemId: item.id })}
           onCopy={copyFromRow}
         />
       }
       detail={
-        <section
-          className={panel.kind === "view" || panel.kind === "history" ? "h-full overflow-y-auto" : "detail"}
-          aria-label="詳細"
-        >
+        <section className={panel.kind === "settings" ? "detail" : "h-full overflow-y-auto"} aria-label="詳細">
           {panel.kind === "settings" && <SettingsPanel onClose={closeDetail} />}
           {panel.kind === "new" && (
             <ItemEditor
@@ -327,18 +342,24 @@ export function VaultScreen({
               mode="create"
               title="新規アイテム"
               initial={emptyPayload()}
+              vaults={writableVaults}
+              vaultId={panel.vaultId}
               onCancel={closeDetail}
-              onSave={async (payload: ItemPayload) => {
+              onSave={async (payload: ItemPayload, target) => {
                 const from = panel;
                 let id = "";
                 const ok = await run(
                   async () => {
-                    id = await session.createItem(from.vaultId, payload);
+                    id = await session.createItem(target, payload);
                   },
                   "アイテムを作成しました。",
                   from,
                 );
-                if (ok) replacePanel(from, { kind: "view", vaultId: from.vaultId, itemId: id });
+                if (!ok) return;
+                replacePanel(from, { kind: "view", vaultId: target, itemId: id });
+                // 選んでいる Vault と作成先が違えば、作ったアイテムが一覧に見えるよう作成先の Vault に切り替える
+                // 保存を待つあいだに別の画面へ移っていたら、切り替えない
+                if (vault && vault.id !== target && panelRef.current === from) select(target, false);
               }}
             />
           )}
@@ -348,6 +369,7 @@ export function VaultScreen({
               mode="edit"
               title="編集"
               initial={current.payload}
+              vaultId={panel.vaultId}
               onCancel={() => setPanel({ kind: "view", vaultId: panel.vaultId, itemId: panel.itemId })}
               onSave={async (payload) => {
                 const from = panel;
@@ -387,6 +409,7 @@ export function VaultScreen({
           )}
           {panel.kind === "view" && current && (
             <ItemDetail
+              key={`${current.vaultId}/${current.id}`}
               item={current}
               vaultName={vaultNames.get(current.vaultId) ?? ""}
               onClose={closeDetail}
