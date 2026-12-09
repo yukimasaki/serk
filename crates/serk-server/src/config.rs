@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use serk_core::kdf::{BASE_COST_RANGE, KdfCost, KdfCostRange, MASTER_COST_RANGE};
 
 /// 既定の待ち受けアドレス（ローカルホストのみ）。
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
@@ -46,6 +47,10 @@ impl Config {
     /// - `SERK_TRASH_RETENTION_DAYS`：ゴミ箱の保持日数（既定 30、`0` で自動削除しない）
     /// - `SERK_TOMBSTONE_RETENTION_DAYS`：差分同期の削除記録の保持日数（既定 90、`0` で消さない）
     /// - `SERK_MAX_CONCURRENT_KDF`：登録・ログインの鍵検証を同時に計算する数（既定 4）
+    /// - `SERK_KDF_MEMORY_BUDGET_MIB`：登録・ログインの鍵検証の作業領域に使ってよいメモリの合計
+    ///   （既定 1024 MiB）。同時に計算する数をこれに収まるまで下げる
+    /// - `SERK_KDF_TARGET`：鍵導出の第 2 段と検証子の目標のコスト（ADR 0012）。
+    ///   `<メモリ（KiB）>,<反復回数>,<並列度>` の形（例 `262144,3,1`）。無ければ作り直さない
     pub fn from_env() -> anyhow::Result<Self> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
@@ -90,6 +95,21 @@ impl Config {
                 .filter(|n| *n > 0)
                 .with_context(|| format!("SERK_MAX_CONCURRENT_KDF の値が不正です: {n}"))?;
         }
+        if let Some(mib) = get("SERK_KDF_MEMORY_BUDGET_MIB") {
+            settings.kdf_memory_budget_kib = mib
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .and_then(|n| n.checked_mul(1024))
+                .with_context(|| format!("SERK_KDF_MEMORY_BUDGET_MIB の値が不正です: {mib}"))?;
+        }
+        if let Some(target) = get("SERK_KDF_TARGET").filter(|v| !v.trim().is_empty()) {
+            settings.kdf_target = Some(parse_cost(&target).with_context(|| {
+                format!(
+                    "SERK_KDF_TARGET の値が不正です（`<メモリ（KiB）>,<反復回数>,<並列度>` の形で書きます）: {target}"
+                )
+            })?);
+        }
         Ok(Self {
             bind,
             database_url,
@@ -99,12 +119,39 @@ impl Config {
     }
 }
 
+/// `<メモリ（KiB）>,<反復回数>,<並列度>` を読む。
+fn parse_cost(value: &str) -> Option<Argon2Cost> {
+    let mut fields = value.split(',').map(|v| v.trim().parse::<u32>().ok());
+    let cost = Argon2Cost {
+        memory_kib: fields.next()??,
+        iterations: fields.next()??,
+        parallelism: fields.next()??,
+    };
+    fields.next().is_none().then_some(cost)
+}
+
 /// Argon2id のパラメータ（ソルトを除く）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Argon2Cost {
     pub memory_kib: u32,
     pub iterations: u32,
     pub parallelism: u32,
+}
+
+impl Argon2Cost {
+    /// `serk-core` のコストの型にする（範囲の検査に使う）。
+    pub fn to_core(self) -> KdfCost {
+        KdfCost {
+            memory_kib: self.memory_kib,
+            iterations: self.iterations,
+            parallelism: self.parallelism,
+        }
+    }
+
+    /// メモリ・反復回数・並列度のどれも `other` 以上である。
+    pub fn at_least(&self, other: &Argon2Cost) -> bool {
+        self.to_core().at_least(&other.to_core())
+    }
 }
 
 /// API の動作設定。
@@ -118,6 +165,14 @@ pub struct Settings {
     /// 新しい DB では、最初の起動でこの値を DB に記録し、以後は DB の値を使う（[`crate::AppState::new`]）。
     /// コードの既定を後から変えても、既存の DB の応答は変わらない。
     pub default_client_kdf: Argon2Cost,
+    /// 鍵導出の第 2 段と検証子の目標のコスト（`SERK_KDF_TARGET`、ADR 0012）。`None` なら
+    /// 第 2 段を作り直さず、検証子に層を重ねない。
+    pub kdf_target: Option<Argon2Cost>,
+    /// 第 1 段のコストの範囲（`serk-core` の `BASE_COST_RANGE`）。この DB の第 1 段の既定が
+    /// 範囲の外なら起動しない（クライアントが認証の前に断るため）。
+    pub base_cost_range: KdfCostRange,
+    /// 第 2 段のコストの範囲（`serk-core` の `MASTER_COST_RANGE`）。目標が範囲の外なら起動しない。
+    pub master_cost_range: KdfCostRange,
     /// アイテムごとに保持する履歴の世代数。
     pub item_revision_limit: u32,
     pub access_token_ttl: Duration,
@@ -126,7 +181,10 @@ pub struct Settings {
     pub login_max_failures: u32,
     pub login_lockout: Duration,
     /// 登録・ログインで Argon2id を同時に計算する数の上限。超えたら計算の前に 503 を返す。
+    /// 起動のときに、メモリの予算（`kdf_memory_budget_kib`）に収まるまで下げる。
     pub max_concurrent_kdf: usize,
+    /// 登録・ログインの鍵検証の作業領域に使ってよいメモリの合計（KiB、`SERK_KDF_MEMORY_BUDGET_MIB`）。
+    pub kdf_memory_budget_kib: u32,
     /// ゴミ箱のアイテムを自動で完全削除するまでの期間。`None` なら自動では消さない。
     pub trash_retention: Option<Duration>,
     /// 差分同期の削除記録を消すまでの期間。`None` なら消さない。消した範囲より前のカーソルの
@@ -157,12 +215,16 @@ impl Default for Settings {
                 iterations: 3,
                 parallelism: 1,
             },
+            kdf_target: None,
+            base_cost_range: BASE_COST_RANGE,
+            master_cost_range: MASTER_COST_RANGE,
             item_revision_limit: DEFAULT_ITEM_REVISION_LIMIT,
             access_token_ttl: Duration::from_secs(15 * 60),
             refresh_token_ttl: Duration::from_secs(30 * 24 * 60 * 60),
             login_max_failures: 5,
             login_lockout: Duration::from_secs(60),
             max_concurrent_kdf: 4,
+            kdf_memory_budget_kib: 1024 * 1024,
             trash_retention: Some(Duration::from_secs(DEFAULT_TRASH_RETENTION_DAYS * DAY_SECS)),
             tombstone_retention: Some(Duration::from_secs(
                 DEFAULT_TOMBSTONE_RETENTION_DAYS * DAY_SECS,
@@ -174,8 +236,18 @@ impl Default for Settings {
     }
 }
 
+/// テストで使う最小のコスト。
+const TEST_COST_MIN: KdfCost = KdfCost {
+    memory_kib: 8,
+    iterations: 1,
+    parallelism: 1,
+};
+
 impl Settings {
     /// テスト用（Argon2id を最小コストにして速くする）。
+    ///
+    /// コストの範囲の下限も最小にする（本番の下限の 64 MiB では、デバッグビルドのテストが遅いため）。
+    /// 上限は本番と同じ。
     pub fn for_tests() -> Self {
         Self {
             verifier_cost: Argon2Cost {
@@ -187,6 +259,14 @@ impl Settings {
                 memory_kib: 64,
                 iterations: 1,
                 parallelism: 1,
+            },
+            base_cost_range: KdfCostRange {
+                min: TEST_COST_MIN,
+                ..BASE_COST_RANGE
+            },
+            master_cost_range: KdfCostRange {
+                min: TEST_COST_MIN,
+                ..MASTER_COST_RANGE
             },
             ..Self::default()
         }
@@ -249,6 +329,49 @@ mod tests {
         assert_eq!(config.settings.item_revision_limit, 5);
         assert_eq!(config.settings.trash_retention, None);
         assert_eq!(config.settings.max_concurrent_kdf, 2);
+        assert_eq!(config.settings.kdf_memory_budget_kib, 1024 * 1024);
+        let config = Config::from_lookup(lookup(&[("SERK_KDF_MEMORY_BUDGET_MIB", "256")]));
+        assert!(config.is_ok_and(|c| c.settings.kdf_memory_budget_kib == 256 * 1024));
+        for bad in ["0", "x", "4194304"] {
+            assert!(
+                Config::from_lookup(lookup(&[("SERK_KDF_MEMORY_BUDGET_MIB", bad)])).is_err(),
+                "{bad}"
+            );
+        }
         assert!(Config::from_lookup(lookup(&[("SERK_MAX_CONCURRENT_KDF", "0")])).is_err());
+    }
+
+    #[test]
+    fn reads_kdf_target() {
+        let config = Config::from_lookup(lookup(&[])).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.settings.kdf_target, None);
+        assert_eq!(config.settings.master_cost_range, MASTER_COST_RANGE);
+        assert_eq!(config.settings.base_cost_range, BASE_COST_RANGE);
+
+        let config = Config::from_lookup(lookup(&[("SERK_KDF_TARGET", " 262144, 4 ,1 ")]))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            config.settings.kdf_target,
+            Some(Argon2Cost {
+                memory_kib: 262_144,
+                iterations: 4,
+                parallelism: 1,
+            })
+        );
+        // 空なら設定していないのと同じ。
+        let config = Config::from_lookup(lookup(&[("SERK_KDF_TARGET", "")]));
+        assert!(config.is_ok_and(|c| c.settings.kdf_target.is_none()));
+        for bad in [
+            "262144,3",
+            "262144,3,1,1",
+            "a,3,1",
+            "262144,-3,1",
+            "262144;3;1",
+        ] {
+            assert!(
+                Config::from_lookup(lookup(&[("SERK_KDF_TARGET", bad)])).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

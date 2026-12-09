@@ -1,5 +1,6 @@
 //! `/api/v1` 配下の JSON API。
 
+pub mod account;
 pub mod auth;
 pub mod items;
 mod page;
@@ -23,6 +24,19 @@ pub fn router() -> Router<AppState> {
         .route("/health", get(health))
         .route("/auth/register", post(auth::register))
         .route("/auth/kdf-params", post(auth::kdf_params))
+        .route("/auth/registration-params", get(auth::registration_params))
+        .route(
+            "/account/master-kdf",
+            get(account::get_master_kdf)
+                .post(account::switch_master_kdf)
+                .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
+            "/account/master-kdf/staged-vaults",
+            post(account::stage_vaults)
+                .delete(account::clear_staged_vaults)
+                .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
         .route("/auth/login", post(auth::login))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))

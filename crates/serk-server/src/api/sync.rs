@@ -87,6 +87,9 @@ pub struct SyncResponse {
     pub cursor: i64,
     /// 続きがある（`cursor` を `since` に渡してもう一度呼ぶ）。
     pub has_more: bool,
+    /// このページを読んだときの Master Key の世代（ADR 0012）。手元と違えば、ほかの端末が
+    /// 第 2 段を切り替えた。
+    pub master_key_generation: i64,
     /// 全件の取り直しの続きのトークン。`null` でなければ、続きのページで `cursor` を `since` に、
     /// トークンを [`CONTINUATION_HEADER`] ヘッダーに入れて送る。
     pub continuation: Option<String>,
@@ -125,8 +128,9 @@ pub async fn sync(
 
     // 一貫した断面を読むため、読み取りもトランザクションにまとめる。
     let mut tx = state.pool.begin().await?;
-    let (current, floor, floor_at): (i64, i64, i64) = sqlx::query_as(
-        "SELECT sync_seq, tombstone_floor, tombstone_floor_at FROM users WHERE id = ?",
+    let (current, floor, floor_at, master_key_generation): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT sync_seq, tombstone_floor, tombstone_floor_at, master_key_generation
+         FROM users WHERE id = ?",
     )
     .bind(user.user_id)
     .fetch_one(&mut *tx)
@@ -266,6 +270,7 @@ pub async fn sync(
     Ok(Json(SyncResponse {
         cursor: upto,
         has_more,
+        master_key_generation,
         continuation,
         vaults,
         items,

@@ -41,7 +41,9 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
 
 /// インメモリ DB の接続設定。
 fn memory_options() -> Result<SqliteConnectOptions, sqlx::Error> {
-    Ok(SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true))
+    Ok(SqliteConnectOptions::from_str("sqlite::memory:")?
+        .foreign_keys(true)
+        .pragma("secure_delete", "ON"))
 }
 
 /// インメモリ DB のプール設定。
@@ -100,6 +102,9 @@ impl FileDb {
             .immutable(self.immutable)
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
+            // 行を消したり置き換えたりしたときに、旧い内容（旧いラップ・検証子）を DB ファイルの
+            // 空きページに残さず、ゼロで上書きする（ADR 0012 の 8 節）。
+            .pragma("secure_delete", "ON")
     }
 }
 
@@ -389,6 +394,496 @@ fn encode_cost(cost: Argon2Cost) -> Vec<u8> {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect()
+}
+
+/// [`encode_cost`] を並べたものを読む。長さが 12 の倍数でなければ `None`。
+fn decode_costs(bytes: &[u8]) -> Option<Vec<Argon2Cost>> {
+    if bytes.is_empty() || bytes.len() % 12 != 0 {
+        return None;
+    }
+    bytes
+        .chunks_exact(12)
+        .map(|c| {
+            let field = |i: usize| c.get(i..i + 4)?.try_into().ok().map(u32::from_le_bytes);
+            Some(Argon2Cost {
+                memory_kib: field(0)?,
+                iterations: field(4)?,
+                parallelism: field(8)?,
+            })
+        })
+        .collect()
+}
+
+async fn read_setting(
+    tx: &mut Transaction<'_, Sqlite>,
+    key: &str,
+) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(&mut **tx)
+        .await
+}
+
+async fn write_setting(
+    tx: &mut Transaction<'_, Sqlite>,
+    key: &str,
+    value: &[u8],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO server_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+        .bind(key)
+        .bind(value)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+}
+
+const VERIFIER_LAYERS_KEY: &str = "verifier_layers";
+const KDF_TARGET_KEY: &str = "kdf_target_max";
+
+/// 検証子の層のコストの並びを決め、目標のコストが上がっていれば層を 1 つ足す（ADR 0012 の 2 節）。
+///
+/// - 並びの記録が無い DB では、1 層目のコスト（`cost_0`）を記録する。登録済みのアカウントが
+///   あれば、その `users.verifier_*`（全アカウントで同じでなければ起動しない）、無ければ `proposed`。
+///   以後コードの既定（`Settings::verifier_cost`）が変わっても、この値を使う
+/// - `target` が `Some` なら、記録した最も高い目標と比べる。どれか 1 つでも低ければ起動しない
+///   （目標は上げることしかできない）。記録と違えば（上がっていれば）、目標を記録し、並びの最後に
+///   目標のコストの層を足す。どちらも同じトランザクションで書く
+///
+/// 戻り値は、記録した並び。アカウントの検証子に層を重ねるのは [`apply_verifier_layers`]。
+pub async fn pinned_verifier_layers(
+    pool: &SqlitePool,
+    proposed: Argon2Cost,
+    target: Option<Argon2Cost>,
+) -> anyhow::Result<Vec<Argon2Cost>> {
+    let mut tx = begin_write(pool).await?;
+    let mut layers = match read_setting(&mut tx, VERIFIER_LAYERS_KEY).await? {
+        Some(stored) => decode_costs(&stored)
+            .ok_or_else(|| anyhow::anyhow!("verifier_layers の長さが不正です"))?,
+        None => {
+            let registered: Vec<(u32, u32, u32, i64)> = sqlx::query_as(
+                "SELECT verifier_memory_kib, verifier_iterations, verifier_parallelism,
+                        max(verifier_layers)
+                 FROM users
+                 GROUP BY verifier_memory_kib, verifier_iterations, verifier_parallelism",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let cost_0 = match registered.as_slice() {
+                [] => proposed,
+                [(memory_kib, iterations, parallelism, 0)] => Argon2Cost {
+                    memory_kib: *memory_kib,
+                    iterations: *iterations,
+                    parallelism: *parallelism,
+                },
+                _ => anyhow::bail!(
+                    "アカウントの検証子のコスト（users.verifier_*）がそろっていないため、検証子の層を始められません"
+                ),
+            };
+            vec![cost_0]
+        }
+    };
+    if let Some(target) = target {
+        let recorded = match read_setting(&mut tx, KDF_TARGET_KEY).await? {
+            Some(stored) => Some(
+                decode_costs(&stored)
+                    .and_then(|v| v.first().copied())
+                    .ok_or_else(|| anyhow::anyhow!("kdf_target_max の長さが不正です"))?,
+            ),
+            None => None,
+        };
+        if let Some(recorded) = recorded.filter(|r| !target.at_least(r)) {
+            anyhow::bail!(
+                "SERK_KDF_TARGET（{target:?}）が、この DB で使った目標（{recorded:?}）より低いので起動しません。目標は上げることしかできません"
+            );
+        }
+        if recorded != Some(target) {
+            write_setting(&mut tx, KDF_TARGET_KEY, &encode_cost(target)).await?;
+            layers.push(target);
+            tracing::info!(
+                ?target,
+                layers = layers.len(),
+                "鍵導出の目標を記録し、検証子に層を足します"
+            );
+        }
+    }
+    let encoded: Vec<u8> = layers.iter().flat_map(|c| encode_cost(*c)).collect();
+    write_setting(&mut tx, VERIFIER_LAYERS_KEY, &encoded).await?;
+    tx.commit().await?;
+    Ok(layers)
+}
+
+/// 記録した最も高い目標（`kdf_target_max`）を読む。
+pub async fn recorded_kdf_target(pool: &SqlitePool) -> anyhow::Result<Option<Argon2Cost>> {
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+            .bind(KDF_TARGET_KEY)
+            .fetch_optional(pool)
+            .await?;
+    match stored {
+        Some(stored) => Ok(Some(
+            decode_costs(&stored)
+                .and_then(|v| v.first().copied())
+                .ok_or_else(|| anyhow::anyhow!("kdf_target_max の長さが不正です"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// 全アカウントの検証子に、`layers` のまだ重ねていない層を重ねる（ADR 0012 の 2-1）。
+///
+/// 戻り値は、層を重ねたアカウントの数。
+///
+/// 保存してある検証子に Argon2id をもう一度当てるだけで、Auth Key は要らない。アカウントごとに
+/// トランザクションで書くので、途中で止まっても次の起動で残りを重ねる。全アカウントが同じ層の
+/// 数になるまで返らない（呼び出し側は、そのあとで要求を受け付ける）。
+///
+/// 重ねた行と同じトランザクションで「VACUUM が要る」印を書く。旧い検証子を DB ファイルから消すのは
+/// 次の起動の [`vacuum_if_needed`]（印は VACUUM が済んでから消すので、途中で止まってもやり直す）。
+///
+/// `slots` を渡すと、1 つのアカウントを計算するたびに、登録・ログインと同じ同時実行の枠を取る
+/// （要求を受け付けたあとの定期処理で、鍵の検証のメモリの予算を超えないように）。
+pub async fn apply_verifier_layers(
+    pool: &SqlitePool,
+    layers: &[Argon2Cost],
+    slots: Option<&tokio::sync::Semaphore>,
+) -> anyhow::Result<usize> {
+    let full = i64::try_from(layers.len().saturating_sub(1))?;
+    let pending: Vec<(i64, i64)> = sqlx::query_as(
+        // 並びより多く重ねた行は、同じ DB を使う別のプロセスが目標を上げたもの。ここでは触らない。
+        "SELECT id, verifier_layers FROM users WHERE verifier_layers < ? ORDER BY id",
+    )
+    .bind(full)
+    .fetch_all(pool)
+    .await?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let total = pending.len();
+    let mut layered_rows = 0;
+    tracing::info!(
+        total,
+        "検証子に層を重ねます（終わるまで要求を受け付けません）"
+    );
+    for (done, (user_id, _)) in pending.into_iter().enumerate() {
+        let _permit = match slots {
+            Some(slots) => Some(slots.acquire().await?),
+            None => None,
+        };
+        if layer_one_account(pool, user_id, layers, full).await? {
+            layered_rows += 1;
+        }
+        let done = done + 1;
+        if done == total || done % 50 == 0 {
+            tracing::info!(done, total, "検証子に層を重ねています");
+        }
+    }
+    Ok(layered_rows)
+}
+
+/// [`layer_one_account`] が、ほかのプロセスとの書き込みの競合で計算し直す回数の上限。
+const LAYER_ATTEMPTS: u32 = 5;
+
+/// 1 つのアカウントの検証子に、まだ重ねていない層を重ねる。重ねたら `true`、もう重なっていた・
+/// アカウントが消えていたら `false`。
+///
+/// Argon2id は書き込みのロックの外で計算し（ロックを持ったまま計算すると、そのあいだほかの書き込みが
+/// 待たされて時間切れになる）、読んだときから検証子も層の数も変わっていないときだけ書く。あいだに
+/// 別のプロセスが書き換えていたら（たとえば、低い目標のプロセスが途中までの層を重ねた）、読み直して
+/// 残りの層を計算し直す。
+async fn layer_one_account(
+    pool: &SqlitePool,
+    user_id: i64,
+    layers: &[Argon2Cost],
+    full: i64,
+) -> anyhow::Result<bool> {
+    for _ in 0..LAYER_ATTEMPTS {
+        let row: Option<(Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT verifier, verifier_salt, verifier_layers FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((verifier, salt, have)) = row.filter(|(_, _, have)| *have < full) else {
+            return Ok(false);
+        };
+        if have < 0 {
+            anyhow::bail!(
+                "アカウントの検証子の層の数（{have}）が、記録した並び（{full}）と合いません"
+            );
+        }
+        let read: [u8; crate::verifier::VERIFIER_LEN] = verifier
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("検証子の長さが不正です"))?;
+        let read = zeroize::Zeroizing::new(read);
+        let verifier = read.clone();
+        let from = usize::try_from(have)? + 1;
+        let layers_owned = layers.to_vec();
+        let layered = tokio::task::spawn_blocking(move || {
+            crate::verifier::add_layers(&verifier, &salt, from, &layers_owned)
+        })
+        .await?
+        .map_err(|_| anyhow::anyhow!("検証子の層の計算に失敗しました"))?;
+        let mut tx = begin_write(pool).await?;
+        let updated = sqlx::query(
+            "UPDATE users SET verifier = ?, verifier_layers = ?
+             WHERE id = ? AND verifier_layers = ? AND verifier = ?",
+        )
+        .bind(layered.as_slice())
+        .bind(full)
+        .bind(user_id)
+        .bind(have)
+        .bind(read.as_slice())
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            // 読んだあとに書き換えられた。読み直して計算し直す。
+            continue;
+        }
+        // 旧い検証子は、DB ファイルの空きページ（VACUUM で消す）と WAL（切り詰めで消す）に残りうる。
+        // どちらの印も、置き換えたのと同じトランザクションで書く。
+        mark_vacuum_pending(&mut tx).await?;
+        mark_wal_pending(&mut tx).await?;
+        tx.commit().await?;
+        return Ok(true);
+    }
+    anyhow::bail!("検証子の層を重ねるあいだ、ほかの書き込みと競合し続けました")
+}
+
+const VACUUMED_KEY: &str = "vacuumed_with_secure_delete";
+const WAL_PENDING_KEY: &str = "wal_checkpoint_pending";
+
+/// 「旧い値が WAL に残っているかもしれない」印を書く（ADR 0012 の 8 節）。旧い値を置き換えるのと
+/// 同じトランザクションで書けば、コミットの直後にプロセスが落ちても、印が残って次の起動で切り詰める。
+///
+/// 印の値は書くたびに変わる乱数にする。切り詰めたあとに印を消すときは、切り詰める前に読んだ値と
+/// 同じときだけ消すので、そのあいだに別の切り替えが書いた印は残る。
+pub async fn mark_wal_pending(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::Error> {
+    write_setting(tx, WAL_PENDING_KEY, &random_token()?).await
+}
+
+/// 印の値が `read`（切り詰める前に読んだ値）のときだけ印を消す。あいだに別の切り替えが書いた印は
+/// 値が違うので残る。消したら `true`。
+pub async fn clear_wal_pending(
+    tx: &mut Transaction<'_, Sqlite>,
+    read: &[u8],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query("DELETE FROM server_settings WHERE key = ? AND value = ?")
+        .bind(WAL_PENDING_KEY)
+        .bind(read)
+        .execute(&mut **tx)
+        .await
+        .map(|r| r.rows_affected() > 0)
+}
+
+/// 印の値（無ければ `None`）。
+pub async fn wal_pending(pool: &SqlitePool) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+        .bind(WAL_PENDING_KEY)
+        .fetch_optional(pool)
+        .await
+}
+
+/// 印があれば（`force` なら印が無くても）WAL を切り詰め、切り詰め終えたら印を消す。終わらなければ
+/// 印を残す（次の定期処理か起動でやり直す）。印を消す書き込みは WAL に入るが、旧い値は含まない。
+pub async fn checkpoint_if_pending(
+    pool: &SqlitePool,
+    what: &str,
+    mode: CheckpointMode,
+    force: bool,
+) -> Result<(), sqlx::Error> {
+    let pending = wal_pending(pool).await?;
+    if pending.is_none() && !force {
+        return Ok(());
+    }
+    // 先に切り詰め、そのあとで印を書き換える（書き込みのトランザクションを開いたまま切り詰めると、
+    // 自分のロックで切り詰めが進まない）。
+    let truncated = checkpoint_or_warn(pool, what, mode).await;
+    let mut tx = begin_write(pool).await?;
+    if truncated {
+        // 切り詰める前に読んだ印だけを消す（あいだに書かれた印は、その分がまだ WAL にあるかも
+        // しれないので残す）。印が無かったとき（`force`）は何も消さない。
+        if let Some(read) = &pending {
+            clear_wal_pending(&mut tx, read).await?;
+        }
+    } else {
+        mark_wal_pending(&mut tx).await?;
+    }
+    tx.commit().await
+}
+const VACUUM_PENDING_KEY: &str = "vacuum_pending";
+
+/// 書くたびに変わる 16 バイトの乱数（印の値に使う）。
+fn random_token() -> Result<[u8; 16], sqlx::Error> {
+    let mut token = [0u8; 16];
+    getrandom::getrandom(&mut token)
+        .map_err(|_| sqlx::Error::Protocol("乱数の取得に失敗しました".into()))?;
+    Ok(token)
+}
+
+/// 「VACUUM が要る」印を書く。値は書くたびに変わる乱数にし、VACUUM の前に読んだ値と同じときだけ
+/// 消す（[`clear_vacuum_pending`]）。VACUUM のあいだに別のプロセスが検証子へ層を重ねて書いた印は、
+/// その分の旧い値をまだ消していないので残る。
+pub async fn mark_vacuum_pending(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::Error> {
+    write_setting(tx, VACUUM_PENDING_KEY, &random_token()?).await
+}
+
+/// 「VACUUM が要る」印の値が `read`（VACUUM の前に読んだ値）のときだけ消す。消したら `true`。
+pub async fn clear_vacuum_pending(
+    tx: &mut Transaction<'_, Sqlite>,
+    read: &[u8],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query("DELETE FROM server_settings WHERE key = ? AND value = ?")
+        .bind(VACUUM_PENDING_KEY)
+        .bind(read)
+        .execute(&mut **tx)
+        .await
+        .map(|r| r.rows_affected() > 0)
+}
+
+/// 「VACUUM が要る」印の値（無ければ `None`）。
+pub async fn vacuum_pending(pool: &SqlitePool) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+        .bind(VACUUM_PENDING_KEY)
+        .fetch_optional(pool)
+        .await
+}
+
+/// DB を作り直し（`VACUUM`）、空きページに残った旧い値を消す（ADR 0012 の 8 節）。
+///
+/// `secure_delete` は、有効にしたあとに消したり置き換えたりした値しかゼロで上書きしない。
+/// 有効にする前の版が残した旧い値（旧い検証子やラップ）は、DB ファイルの空きページに残りうる。
+/// そこで次のときに作り直し、そのあと WAL を切り詰める。
+/// - この版で最初に起動したとき（`server_settings` に済みの印が無いとき）
+/// - 検証子に層を重ねたあと（[`apply_verifier_layers`] が書いた印があるとき）
+///
+/// WAL モードの `VACUUM` は作り直したページを WAL に書くので、チェックポイントで DB ファイルへ
+/// 写し終えてから印を片付ける。どこで止まっても、次の起動でやり直す。
+///
+/// 要求を受け付ける前（起動のとき）にだけ呼ぶ。`VACUUM` は DB の大きさに比例して時間がかかる。
+pub async fn vacuum_if_needed(pool: &SqlitePool) -> anyhow::Result<bool> {
+    let mut tx = begin_write(pool).await?;
+    let done = read_setting(&mut tx, VACUUMED_KEY).await?.is_some();
+    let pending = read_setting(&mut tx, VACUUM_PENDING_KEY).await?;
+    tx.commit().await?;
+    if done && pending.is_none() {
+        return Ok(false);
+    }
+    tracing::info!("DB を作り直し（VACUUM）、空きページに残った旧い値を消します");
+    sqlx::query("VACUUM").execute(pool).await?;
+    if !checkpoint(pool, CheckpointMode::Startup).await? {
+        tracing::warn!(
+            "VACUUM のあとに WAL を切り詰められませんでした。次の起動で作り直しをやり直します"
+        );
+        return Ok(false);
+    }
+    let mut tx = begin_write(pool).await?;
+    write_setting(&mut tx, VACUUMED_KEY, &[1]).await?;
+    // VACUUM の前に読んだ印だけを消す（あいだに書かれた印は残し、次の起動でもう一度作り直す）。
+    if let Some(read) = &pending {
+        clear_vacuum_pending(&mut tx, read).await?;
+    }
+    tx.commit().await?;
+    checkpoint_or_warn(pool, "VACUUM", CheckpointMode::Startup).await;
+    Ok(true)
+}
+
+/// WAL をチェックポイントして切り詰め、旧い値を WAL のファイルに残さない（ADR 0012 の 8 節）。
+///
+/// ほかの接続の読み取りが WAL を使っていると、SQLite は接続の busy_timeout まで待ったあと、エラーでは
+/// なく結果の行の先頭（`busy`）に 1 を返して切り詰めを諦める。そのときは少し待って `attempts` 回まで
+/// 試し直す。切り詰めが終われば `true`、試し直しても終わらなければ `false`（呼び出し側がログに残す）。
+///
+/// 切り詰めは、読み取りの終わりを待つあいだ書き込みのロックを持つ。要求を受け付けたあと
+/// （[`CheckpointMode::Running`]）は、待ち時間を短くした接続で 1 回だけ試し、ほかの書き込みを
+/// 待たせない。
+pub async fn checkpoint(pool: &SqlitePool, mode: CheckpointMode) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let (attempts, busy_timeout_ms) = match mode {
+        CheckpointMode::Startup => (3, None),
+        CheckpointMode::Running => (1, Some(RUNNING_BUSY_TIMEOUT_MS)),
+    };
+    if let Some(ms) = busy_timeout_ms {
+        sqlx::query(&format!("PRAGMA busy_timeout = {ms}"))
+            .execute(&mut *conn)
+            .await?;
+    }
+    let mut result = Ok(false);
+    for attempt in 1..=attempts {
+        let row: Result<(i64, i64, i64), sqlx::Error> =
+            sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+                .fetch_one(&mut *conn)
+                .await;
+        match row {
+            Ok((0, _, _)) => {
+                result = Ok(true);
+                break;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                result = Err(err);
+                break;
+            }
+        }
+        if attempt < attempts {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    if busy_timeout_ms.is_some() {
+        // 接続はプールに戻るので、待ち時間を既定に戻す。
+        sqlx::query(&format!("PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS}"))
+            .execute(&mut *conn)
+            .await?;
+    }
+    result
+}
+
+/// チェックポイントをどこで流すか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointMode {
+    /// 起動のとき（要求を受け付ける前）。読み取りの終わりを既定の時間まで待ち、3 回まで試す。
+    Startup,
+    /// 要求を受け付けたあと（切り替えのあと・定期処理）。待ち時間を短くして 1 回だけ試す。
+    Running,
+}
+
+/// [`CheckpointMode::Running`] の接続の待ち時間（ミリ秒）。
+const RUNNING_BUSY_TIMEOUT_MS: u32 = 50;
+/// sqlx の SQLite の接続の既定の待ち時間（ミリ秒）。
+const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
+
+/// [`checkpoint`] を流し、終わらなければ警告を残す。`what` は何のあとのチェックポイントか。
+/// 切り詰め終えたら `true`。
+pub async fn checkpoint_or_warn(pool: &SqlitePool, what: &str, mode: CheckpointMode) -> bool {
+    match checkpoint(pool, mode).await {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::warn!(
+                what,
+                "WAL を切り詰められませんでした（読み取り中の接続があります）。旧い値が WAL に残っている可能性があるので、定期処理で切り詰め直します"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(what, error = %err, "WAL のチェックポイントに失敗しました");
+            false
+        }
+    }
+}
+
+/// DB に記録した検証子の層の数（コストの並びの長さ）。記録が無ければ `None`。
+///
+/// 同じ DB を使う別のプロセスが目標を上げると、ここが起動のときに読んだ数より大きくなる
+/// （ADR 0012 の 2-1）。登録とログインはこれを比べ、古いプロセスでは断る。
+pub async fn recorded_verifier_layer_count<'e, E>(executor: E) -> Result<Option<usize>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+            .bind(VERIFIER_LAYERS_KEY)
+            .fetch_optional(executor)
+            .await?;
+    Ok(stored.map(|v| v.len() / 12))
 }
 
 /// 現在時刻（UNIX エポックからのミリ秒）。

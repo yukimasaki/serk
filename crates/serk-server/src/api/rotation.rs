@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
+use crate::api::account::check_master_key_generation;
 use crate::api::auth::{AuthUser, new_token};
 use crate::api::items::MAX_ITEM_ENVELOPE_LEN;
 use crate::api::vaults::{byte_len, fetch_vault, vault_pk};
@@ -117,6 +118,10 @@ pub struct BeginRotation {
     pub wrapped_key: String,
     /// 新しい Vault Key で暗号化し直したメタデータ。
     pub encrypted_metadata: String,
+    /// 新しい Vault Key のラップに使った Master Key の世代（ADR 0012）。付けなければ、v1（世代 0）の
+    /// アカウントのときだけ受け付ける。
+    #[serde(default)]
+    pub master_key_generation: Option<i64>,
 }
 
 /// 保留中のローテーションを始める（あれば置き換える）。
@@ -131,6 +136,9 @@ pub async fn begin(
     validate_envelope(&req.wrapped_key)?;
     validate_envelope(&req.encrypted_metadata)?;
     let mut tx = db::begin_write(&state.pool).await?;
+    // 新しい Vault Key は Master Key でラップしてあるので、Vault の作成・ラップの更新と同じく、
+    // 書き込みと同じトランザクションで Master Key の世代を照らす（ADR 0012 の 5-1）。
+    check_master_key_generation(&mut tx, user.user_id, req.master_key_generation).await?;
     let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if vault.version != expected {
         return Err(ApiError::VersionConflict {
@@ -150,8 +158,8 @@ pub async fn begin(
     sqlx::query(
         "INSERT INTO vault_rotations
              (vault_pk, rotation_id, key_epoch, wrapped_key, encrypted_metadata, base_version,
-              created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+              created_at, master_key_generation)
+         VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT master_key_generation FROM users WHERE id = ?))",
     )
     .bind(vpk)
     .bind(rotation_id.as_str())
@@ -160,6 +168,7 @@ pub async fn begin(
     .bind(&req.encrypted_metadata)
     .bind(vault.version)
     .bind(now_ms())
+    .bind(user.user_id)
     .execute(&mut *tx)
     .await?;
     let p = pending(&mut tx, vpk).await?.ok_or(ApiError::NotFound)?;
@@ -341,6 +350,20 @@ pub async fn commit(
     let p = p.ok_or(ApiError::Conflict("no_rotation"))?;
     // 始めたあとにメタデータか鍵が変わった。始め直してもらう。
     if p.base_version != vault.version || p.key_epoch != vault.key_epoch + 1 {
+        return Err(ApiError::Conflict("rotation_stale"));
+    }
+    // 始めたあとに Master Key の世代が変わった（第 2 段を切り替えた）。新しい Vault Key は旧い Master Key
+    // でラップしてあるので、入れずに始め直してもらう（ADR 0012。切り替えは保留中のローテーションが
+    // あれば断るので、通常は起きない）。
+    let same_master: bool = sqlx::query_scalar(
+        "SELECT r.master_key_generation = u.master_key_generation
+         FROM vault_rotations r JOIN users u ON u.id = ? WHERE r.vault_pk = ?",
+    )
+    .bind(user.user_id)
+    .bind(vpk)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !same_master {
         return Err(ApiError::Conflict("rotation_stale"));
     }
     let missing = missing(&mut tx, vpk).await?;
