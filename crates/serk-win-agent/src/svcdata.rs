@@ -56,6 +56,18 @@ pub const WRITE_LIKE: u32 = 0x0000_0002
     | 0x1000_0000
     | 0x4000_0000;
 
+/// 中身を読むことに当たる権利（`FILE_READ_DATA`・`GENERIC_ALL`・`GENERIC_READ`）。秘密のファイル
+/// （[`is_secret_file`]）では、これも信頼する SID 以外に許さない。
+pub const READ_LIKE: u32 = 0x0000_0001 | 0x1000_0000 | 0x8000_0000;
+
+/// 利用者に読ませないファイルか（DPAPI で守ったアンロック鍵と、それで封印した鍵）。
+///
+/// どちらも利用者には復号できないが、ADR 0011 の 5 は、DPAPI の暗号文に利用者が触れられないことを
+/// 守りに置く。
+pub fn is_secret_file(name: &str) -> bool {
+    name == UNLOCK_KEY_FILE || name == SEALED_FILE
+}
+
 /// フォルダを作るときの SDDL（所有者は作るプロセスのもの。インストーラーは BA で作る）。
 ///
 /// 継承を切り（`D:P`）、サービスの SID・`SY`・`BA` にだけフルアクセスを与え、中に作るファイルと
@@ -107,6 +119,16 @@ fn trusted(sid: &str, service_sid: &str) -> bool {
 /// - DACL があり、それ以外の SID に書き込み・`WRITE_DAC`・`WRITE_OWNER`・削除を許す ACE が無い
 /// - 許可と拒否以外の ACE が無い（中身を確かめられないため）
 pub fn check_protected(p: &Protection, service_sid: &str) -> Result<(), String> {
+    check_with(p, service_sid, WRITE_LIKE)
+}
+
+/// [`check_protected`] に加えて、信頼する SID 以外に中身の読み取りも許していないかを確かめる
+/// （秘密のファイル。[`is_secret_file`]）。
+pub fn check_secret(p: &Protection, service_sid: &str) -> Result<(), String> {
+    check_with(p, service_sid, WRITE_LIKE | READ_LIKE)
+}
+
+fn check_with(p: &Protection, service_sid: &str, denied_rights: u32) -> Result<(), String> {
     if p.reparse_point {
         return Err("リパースポイント（ジャンクション・シンボリックリンク）になっている".into());
     }
@@ -122,11 +144,17 @@ pub fn check_protected(p: &Protection, service_sid: &str) -> Result<(), String> 
     for ace in dacl {
         match ace.kind {
             AceKind::Denied => {}
-            AceKind::Allowed if ace.mask & WRITE_LIKE == 0 || trusted(&ace.sid, service_sid) => {}
+            AceKind::Allowed if ace.mask & denied_rights == 0 || trusted(&ace.sid, service_sid) => {
+            }
             AceKind::Allowed => {
                 return Err(format!(
-                    "サービス・SYSTEM・Administrators・TrustedInstaller 以外（{}）に書き込みを許す ACE がある",
-                    ace.sid
+                    "サービス・SYSTEM・Administrators・TrustedInstaller 以外（{}）に、{}を許す ACE がある",
+                    ace.sid,
+                    if ace.mask & WRITE_LIKE != 0 {
+                        "書き込み"
+                    } else {
+                        "読み取り"
+                    }
                 ));
             }
             AceKind::Other(t) => return Err(format!("想定していない種類の ACE がある（{t}）")),
@@ -309,6 +337,37 @@ mod tests {
             .unwrap()
             .push(ace(AceKind::Other(9), 0x1, USER));
         assert!(check_protected(&p, SVC).is_err());
+    }
+
+    #[test]
+    fn secret_files_refuse_reading_by_others() {
+        assert!(is_secret_file(UNLOCK_KEY_FILE));
+        assert!(is_secret_file(SEALED_FILE));
+        assert!(!is_secret_file(ENROLLMENT_FILE));
+        assert!(!is_secret_file(POLICY_FILE));
+        assert_eq!(check_secret(&good(), SVC), Ok(()));
+        // Users に読み取りと実行（FILE_GENERIC_READ | FILE_GENERIC_EXECUTE）
+        for mask in [0x0012_00a9u32, 0x1, 0x8000_0000, 0x1000_0000] {
+            let mut p = good();
+            p.dacl
+                .as_mut()
+                .unwrap()
+                .push(ace(AceKind::Allowed, mask, "S-1-5-32-545"));
+            // 秘密でないファイルなら構わない（書き込みを含む GENERIC_ALL は除く）
+            assert_eq!(
+                check_protected(&p, SVC).is_ok(),
+                mask != 0x1000_0000,
+                "{mask:#x}"
+            );
+            assert!(check_secret(&p, SVC).is_err(), "{mask:#x}");
+        }
+        // 属性だけを読む権利（FILE_READ_ATTRIBUTES | SYNCHRONIZE）は構わない
+        let mut p = good();
+        p.dacl
+            .as_mut()
+            .unwrap()
+            .push(ace(AceKind::Allowed, 0x0010_0080, USER));
+        assert_eq!(check_secret(&p, SVC), Ok(()));
     }
 
     #[test]

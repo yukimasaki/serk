@@ -11,7 +11,7 @@ use std::time::Duration;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use zeroize::Zeroizing;
 
-use super::pipe::{accept, client_is_user};
+use super::pipe::{accept, client_is_user, hold_name};
 use super::platform::{POLICY_FILE, WinPlatform, default_data_dir, lock_data_dir};
 use super::sys::{SecurityDescriptor, TokenUserBuf, current_user, hresult_hex};
 use crate::framing::{LineRead, ZeroizingReader, read_bounded_line, zero_and_clear};
@@ -155,16 +155,15 @@ fn run() -> Result<(), String> {
         });
     }
 
-    let mut first = true;
+    // パイプの名前を、エージェントが終わるまで自分の接続で押さえる（接続を渡してから次のインスタンスを
+    // 作るまでのあいだに名前が空き、別のプロセスに取られないため）。同名のパイプが既にあれば、ここで止まる
+    let _holder = hold_name(&name, &sd).map_err(|e| {
+        format!("{e}（同名のパイプが既にあります。別のエージェントが動いている可能性があります）")
+    })?;
     let mut failures = 0u32;
     loop {
-        let (pipe, client_pid) = match accept(&name, &sd, first) {
+        let (pipe, client_pid) = match accept(&name, &sd, false) {
             Ok(c) => c,
-            Err(e) if first => {
-                return Err(format!(
-                    "{e}（同名のパイプが既にあります。別のエージェントが動いている可能性があります）"
-                ));
-            }
             Err(e) => {
                 failures += 1;
                 eprintln!("serk-win-agent: {e}");
@@ -176,7 +175,6 @@ fn run() -> Result<(), String> {
                 continue;
             }
         };
-        first = false;
         failures = 0;
         let service = Arc::clone(&service);
         let me = Arc::clone(&me);

@@ -22,10 +22,9 @@ use windows::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    GetNamedPipeInfo, ImpersonateNamedPipeClient, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_SERVER_END, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeInfo,
+    ImpersonateNamedPipeClient, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_SERVER_END, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -120,12 +119,34 @@ pub fn wait_client(
     }
 }
 
-/// 接続を切る（別のスレッドから、読み取りで止まっている接続を終わらせるため）。
-pub fn disconnect(pipe: &File) {
-    // SAFETY: pipe はサーバー側のパイプのハンドル。閉じるのは持ち主の File
-    unsafe {
-        let _ = DisconnectNamedPipe(HANDLE(pipe.as_raw_handle()));
+/// パイプの名前を押さえておく 1 組（サーバーのインスタンスと、自分でつないだクライアント）。
+///
+/// 持っているあいだは、待ち受けのインスタンスが無い瞬間にも名前が空かない。自分でつないであるので、
+/// ほかのクライアントがこのインスタンスにつながることも無い。
+pub struct NameHolder {
+    _server: OwnedHandle,
+    _client: File,
+}
+
+/// パイプの最初のインスタンスを `FILE_FLAG_FIRST_PIPE_INSTANCE` で作り、自分でつないで押さえる。
+/// 同じ名前のパイプが既にあれば失敗する（パイプの乗っ取りに気づくため）。
+pub fn hold_name(name: &str, sd: &SecurityDescriptor) -> Result<NameHolder, String> {
+    let server = create_instance(name, sd, true)?;
+    // ほかのインスタンスはまだ無いので、このクライアントは server につながる
+    let client = OpenOptions::new()
+        .read(true)
+        .open(name)
+        .map_err(|e| format!("open pipe: {e}"))?;
+    // SAFETY: server は作ったばかりのパイプのハンドル
+    match unsafe { ConnectNamedPipe(server.0, None) } {
+        Ok(()) => {}
+        Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
+        Err(e) => return Err(win_err("ConnectNamedPipe", &e)),
     }
+    Ok(NameHolder {
+        _server: server,
+        _client: client,
+    })
 }
 
 /// パイプの相手のトークンのユーザーが、`me` と同じかを確かめる（エージェント側）。

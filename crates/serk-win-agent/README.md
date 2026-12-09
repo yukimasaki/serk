@@ -123,7 +123,13 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
   `FILE_FLAG_OPEN_REPARSE_POINT` で開き、リパースポイントなら使わない
 - アンロック鍵（`unlock-key.dpapi`、先頭は `SERKLUK2`）は、サービスのアカウントの DPAPI で守る（エントロピーなし）。
   `policy.mac` と `agent.lock` は作らない
-- サービスを止める（`STOP`・`SHUTDOWN`）と、全利用者をロックしてゼロ化する。ログオフしたセッションから接続してきた利用者はロックする
+- `unlock-key.dpapi` と `keys.json` は、サービス・SYSTEM・Administrators・TrustedInstaller 以外に読み取りを許していても使わない
+- サービスを止める（`STOP`・`SHUTDOWN`）と、新しい要求を止め、接続のスレッドの終わりを待ってから（5 秒まで）全利用者をゼロ化する。
+  ログオフしたセッションから接続してきた利用者はロックする
+- 同時に処理する接続は 64 本まで。最初の行まで 10 秒、行と行のあいだ 180 秒を過ぎた接続は、見張りがそのスレッドの I/O を
+  `CancelSynchronousIo` で取り消す
+- パイプの名前は、最初のインスタンスに自分でつないで押さえておく（インスタンスの入れ替えのあいだに名前が空かないように）。
+  user モードのエージェントも同じ
 
 - パイプは `\\.\pipe\serk-agent` の 1 つ。SDDL は `D:P(A;;GA;;;<サービスの SID>)(A;;GA;;;SY)(A;;0x12019b;;;AU)`
   （`pipe::service_pipe_sddl`）。接続ごとに相手のトークンから SID を取り、`UserTable` でその利用者の状態にだけ渡す

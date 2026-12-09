@@ -25,7 +25,8 @@ use windows::core::HSTRING;
 
 use super::sys::{SecurityDescriptor, sid_to_string, win_err};
 use crate::svcdata::{
-    AGENT_DIR, Ace, AceKind, Protection, ROOT_DIR, check_protected, protected_dir_sddl,
+    AGENT_DIR, Ace, AceKind, Protection, ROOT_DIR, check_protected, check_secret, is_secret_file,
+    protected_dir_sddl,
 };
 
 const READ_CONTROL: u32 = 0x0002_0000;
@@ -169,6 +170,15 @@ pub fn create_protected_dir(path: &Path, service_sid: &str) -> Result<(), String
     }
 }
 
+/// ファイルの規則。秘密のファイル（アンロック鍵・封印した鍵）は、信頼する SID 以外への読み取りも断る。
+fn check_file(name: &str, p: &Protection, service_sid: &str) -> Result<(), String> {
+    if is_secret_file(name) {
+        check_secret(p, service_sid)
+    } else {
+        check_protected(p, service_sid)
+    }
+}
+
 /// 確かめたフォルダの中のファイルを読む。無ければ `Ok(None)`。
 ///
 /// 開いたハンドルで、ファイル自体の所有者・DACL・リパースポイントかも確かめる（フォルダの DACL が
@@ -184,7 +194,7 @@ pub fn read_file(dir: &Path, name: &str, service_sid: &str) -> Result<Option<Vec
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || meta.is_dir() {
         return Err(format!("{name} が普通のファイルではないので使いません"));
     }
-    check_protected(&protection_of(&f)?, service_sid)
+    check_file(name, &protection_of(&f)?, service_sid)
         .map_err(|m| format!("{name} を使いません: {m}"))?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
     f.read_to_end(&mut buf)
@@ -204,7 +214,7 @@ pub fn write_file(dir: &Path, name: &str, data: &[u8], service_sid: &str) -> Res
             &tmp,
             OpenOptions::new().read(true).write(true).create_new(true),
         )?;
-        let checked = protection_of(&f).and_then(|p| check_protected(&p, service_sid));
+        let checked = protection_of(&f).and_then(|p| check_file(name, &p, service_sid));
         if let Err(m) = checked {
             return Err(io::Error::other(m));
         }

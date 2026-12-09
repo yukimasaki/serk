@@ -15,14 +15,16 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE, REPORT_EVENT_TYPE,
     RegisterEventSourceW, ReportEventW,
 };
+use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
     SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
@@ -31,13 +33,15 @@ use windows::Win32::System::Services::{
     SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
     StartServiceCtrlDispatcherW,
 };
+use windows::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_TERMINATE};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use zeroize::Zeroizing;
 
-use super::pipe::{client_identity, create_instance, disconnect, wait_client};
+use super::pipe::{accept, client_identity, hold_name};
 use super::service_platform::ServicePlatform;
 use super::svcdir;
 use super::sys::{SecurityDescriptor, current_user_sid_string, lookup_account_sid, win_err};
+use crate::connwatch::{Cancel, ConnTable, Watched};
 use crate::framing::{LineRead, ZeroizingReader, read_bounded_line, zero_and_clear};
 use crate::pipe::{SERVICE_ACCOUNT, SERVICE_NAME, SERVICE_PIPE_NAME, service_pipe_sddl};
 use crate::policy::PolicyConfig;
@@ -51,6 +55,8 @@ const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 const ERROR_GEN_FAILURE: u32 = 31;
 /// `SERVICE_CONTROL_SESSIONCHANGE` の `WTS_SESSION_LOGOFF`。
 const WTS_SESSION_LOGOFF: u32 = 6;
+/// 止めるときに、接続のスレッドの終わりを待つ上限。過ぎたら、待たずにゼロ化して止まる。
+const STOP_WAIT: Duration = Duration::from_secs(5);
 /// 新しいパイプのインスタンスを作れないことが、これだけ続いたら止まる。
 const MAX_ACCEPT_FAILURES: u32 = 50;
 /// 同時に処理する接続の上限（識別の前から数える）。超えた接続は、何も読まずに閉じる。
@@ -73,6 +79,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static SERVE_DONE: AtomicBool = AtomicBool::new(false);
 static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static TABLE: OnceLock<Arc<UserTable<ServicePlatform>>> = OnceLock::new();
+static CONNS: OnceLock<Arc<ConnTable<ThreadCancel>>> = OnceLock::new();
 
 /// イベントログ（アプリケーション、ソース `serk-agent`）に 1 行書く。書けなくても止まらない。
 fn log_event(kind: REPORT_EVENT_TYPE, message: &str) {
@@ -196,17 +203,27 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     set_status(SERVICE_START_PENDING, 0, 30_000);
     let served = serve();
     SERVE_DONE.store(true, Ordering::SeqCst);
-    match served {
-        Ok(()) => {
-            if let Some(t) = TABLE.get() {
-                t.wipe_all();
-            }
-            set_status(SERVICE_STOPPED, 0, 0);
+    // 新しい要求は止めてある（接続のスレッドは STOP を見て抜け、見張りが I/O を取り消す）。
+    // 接続のスレッドの終わりを待ってから（上限 STOP_WAIT）、全利用者をゼロ化して止まったと伝える
+    STOP.store(true, Ordering::SeqCst);
+    if let Some(conns) = CONNS.get() {
+        set_status(
+            SERVICE_STOP_PENDING,
+            0,
+            STOP_WAIT.as_millis() as u32 + 1_000,
+        );
+        let until = Instant::now() + STOP_WAIT;
+        while conns.active() > 0 && Instant::now() < until {
+            conns.sweep(Instant::now(), true);
+            thread::sleep(Duration::from_millis(50));
         }
+    }
+    if let Some(t) = TABLE.get() {
+        t.wipe_all();
+    }
+    match served {
+        Ok(()) => set_status(SERVICE_STOPPED, 0, 0),
         Err(m) => {
-            if let Some(t) = TABLE.get() {
-                t.wipe_all();
-            }
             log_event(
                 EVENTLOG_ERROR_TYPE,
                 &format!("serk-agent を起動できません: {m}"),
@@ -274,15 +291,24 @@ fn serve() -> Result<(), String> {
         });
     }
 
-    // 識別の前から、同時に処理する接続の数と、行を待つ時間に上限を置く
-    let conns: Arc<Mutex<Vec<Weak<Conn>>>> = Arc::new(Mutex::new(Vec::new()));
+    // 識別の前から、同時に処理する接続の数と、行を待つ時間に上限を置く。見張りは期限を過ぎた接続の
+    // スレッドの I/O を取り消す（止めるときは全部）。取り消しは待たずに戻るので、見張りは止まらない
+    let conns = Arc::new(ConnTable::<ThreadCancel>::new(MAX_CONNECTIONS));
+    let _ = CONNS.set(Arc::clone(&conns));
     {
         let conns = Arc::clone(&conns);
-        thread::spawn(move || watchdog(&conns));
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                conns.sweep(Instant::now(), STOP.load(Ordering::SeqCst));
+            }
+        });
     }
 
-    // 最初のインスタンスを作れてから、起動したと伝える（同じ名前のパイプが既にあれば、ここで止まる）
-    let first = create_instance(SERVICE_PIPE_NAME, &sd, true).map_err(|e| {
+    // パイプの名前を、サービスが止まるまで自分の接続で押さえる（接続を渡してから次のインスタンスを
+    // 作るまでのあいだに名前が空き、同じユーザーのプロセスに取られないため）。同じ名前のパイプが
+    // 既にあれば、ここで止まる。押さえられてから、起動したと伝える
+    let _holder = hold_name(SERVICE_PIPE_NAME, &sd).map_err(|e| {
         format!("{e}（同じ名前のパイプが既にあります。別のプロセスが先に作った可能性があります）")
     })?;
     set_status(SERVICE_RUNNING, 0, 0);
@@ -290,15 +316,9 @@ fn serve() -> Result<(), String> {
         EVENTLOG_INFORMATION_TYPE,
         &format!("serk-agent {} を起動しました", env!("CARGO_PKG_VERSION")),
     );
-    let mut next = Some(first);
     let mut failures = 0u32;
     while !STOP.load(Ordering::SeqCst) {
-        let instance = match next.take() {
-            Some(h) => Ok(h),
-            None => create_instance(SERVICE_PIPE_NAME, &sd, false),
-        };
-        let accepted = instance.and_then(|h| wait_client(h, SERVICE_PIPE_NAME, &sd));
-        let (pipe, client_pid) = match accepted {
+        let (pipe, client_pid) = match accept(SERVICE_PIPE_NAME, &sd, false) {
             Ok(c) => c,
             Err(e) => {
                 failures += 1;
@@ -315,75 +335,70 @@ fn serve() -> Result<(), String> {
         if STOP.load(Ordering::SeqCst) {
             break;
         }
-        let Some(conn) = register(&conns, &pipe) else {
+        let Some(watched) = conns.register(Instant::now(), FIRST_LINE_TIMEOUT) else {
             // 上限を超えた接続は、何も読まずに閉じる
             continue;
         };
         let table = Arc::clone(&table);
         // スレッドを作れなくても、サービスは止めない（その接続を閉じるだけ）
         let _ = thread::Builder::new().spawn(move || {
-            let _ = serve_connection(pipe, client_pid, &table, &conn);
+            match ThreadCancel::current() {
+                Ok(c) => watched.set_cancel(c),
+                Err(_) => return,
+            }
+            let _ = serve_connection(pipe, client_pid, &table, &watched);
         });
     }
     Ok(())
 }
 
-/// 処理中の接続（見張りが、期限を過ぎたら切る）。
-struct Conn {
-    /// 切るためのハンドル（読み書きは serve_connection の File）。
-    pipe: File,
-    deadline: Mutex<Instant>,
-}
+/// 接続のスレッドの同期 I/O を取り消す（`CancelSynchronousIo`。待たずに戻る）。
+struct ThreadCancel(HANDLE);
 
-impl Conn {
-    fn extend(&self, wait: Duration) {
-        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + wait;
+// スレッドのハンドルはプロセスの中で共有でき、どのスレッドから使ってもよい
+unsafe impl Send for ThreadCancel {}
+unsafe impl Sync for ThreadCancel {}
+
+impl ThreadCancel {
+    /// いまのスレッドのハンドルを、取り消しの権利（`THREAD_TERMINATE`）で開く。
+    fn current() -> Result<Self, String> {
+        // SAFETY: 自分のスレッドを開く。閉じるのは Drop
+        unsafe {
+            OpenThread(THREAD_TERMINATE, false, GetCurrentThreadId())
+                .map(Self)
+                .map_err(|e| win_err("OpenThread", &e))
+        }
     }
 }
 
-/// 接続を登録する。上限（[`MAX_CONNECTIONS`]）に達していれば `None`。
-fn register(conns: &Mutex<Vec<Weak<Conn>>>, pipe: &File) -> Option<Arc<Conn>> {
-    let mut list = conns.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|w| w.strong_count() > 0);
-    if list.len() >= MAX_CONNECTIONS {
-        return None;
+impl Cancel for ThreadCancel {
+    fn cancel(&self) {
+        // SAFETY: 開いたままのスレッドのハンドル。保留中の同期 I/O が無ければ何もせずに戻る
+        unsafe {
+            let _ = CancelSynchronousIo(self.0);
+        }
     }
-    let conn = Arc::new(Conn {
-        pipe: pipe.try_clone().ok()?,
-        deadline: Mutex::new(Instant::now() + FIRST_LINE_TIMEOUT),
-    });
-    list.push(Arc::downgrade(&conn));
-    Some(conn)
 }
 
-/// 期限を過ぎた接続と、止めるときは全部の接続を切る（読み取りで止まっているスレッドを終わらせる）。
-fn watchdog(conns: &Mutex<Vec<Weak<Conn>>>) {
-    loop {
-        thread::sleep(Duration::from_secs(1));
-        let stopping = STOP.load(Ordering::SeqCst);
-        let now = Instant::now();
-        let list: Vec<Arc<Conn>> = conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for c in list {
-            let expired = *c.deadline.lock().unwrap_or_else(|e| e.into_inner()) <= now;
-            if stopping || expired {
-                disconnect(&c.pipe);
-            }
+impl Drop for ThreadCancel {
+    fn drop(&mut self) {
+        // SAFETY: current が開いたハンドル
+        unsafe {
+            let _ = CloseHandle(self.0);
         }
     }
 }
 
 /// 1 本の接続を処理する。行ごとに要求を読み、応答を 1 行返す（v2）。
+///
+/// 止める指示のあと（STOP）と、見張りに取り消されたあとは、新しい要求を処理せずに抜ける。
 fn serve_connection(
     pipe: File,
     client_pid: u32,
     table: &UserTable<ServicePlatform>,
-    conn_state: &Conn,
+    watched: &Watched<ThreadCancel>,
 ) -> io::Result<()> {
+    let stopped = || STOP.load(Ordering::SeqCst) || watched.is_cancelled();
     let mut writer = pipe.try_clone()?;
     let mut reader = ZeroizingReader::new(pipe);
     let mut line = Zeroizing::new(Vec::new());
@@ -392,12 +407,16 @@ fn serve_connection(
     };
     let mut identity: Option<(String, u32)> = None;
     loop {
+        if stopped() {
+            return Ok(());
+        }
         let kind = read_bounded_line(&mut reader, MAX_LINE_BYTES, &mut line)?;
-        if kind == LineRead::Eof {
+        if kind == LineRead::Eof || stopped() {
+            zero_and_clear(&mut line);
             return Ok(());
         }
         // 応答を書き終えるまでと、次の行を待つあいだの期限
-        conn_state.extend(IDLE_TIMEOUT);
+        watched.extend(Instant::now(), IDLE_TIMEOUT);
         // 相手の SID とセッションを、トークンから取る（偽装は 1 度読んだあとでないとできない）
         if identity.is_none() {
             match client_identity(reader.get_ref()) {
