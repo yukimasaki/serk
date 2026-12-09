@@ -401,13 +401,15 @@ fn keyring_derives_golden_auth_key_and_round_trips_items() {
     assert!(kr.decrypt_item_revision("vault", "item", 4, &rev).is_err());
 
     // ローテーション：平文を外に出さずに、新しい鍵で暗号化し直す。
-    assert!(kr.reencrypt_item("vault", "item", 2, &item_env).is_err());
-    let new_wrapped = kr.begin_rotation("vault", 2).unwrap();
+    assert!(kr.reencrypt_item("r1", "item", 2, &item_env).is_err());
+    let new_wrapped = kr.begin_rotation("r1", "vault", 2).unwrap();
+    // 同じハンドルでは始め直せない（ほかのローテーションの鍵を置き換えない）。
+    assert!(kr.begin_rotation("r1", "vault", 2).is_err());
     let new_env: Envelope = new_wrapped.parse().unwrap();
     let new_vk = serk_core::unwrap_vault_key(&master, "vault", 2, &new_env).unwrap();
     assert!(serk_core::unwrap_vault_key(&master, "vault", 1, &new_env).is_err());
     let re_item: Envelope = kr
-        .reencrypt_item("vault", "item", 2, &item_env)
+        .reencrypt_item("r1", "item", 2, &item_env)
         .unwrap()
         .parse()
         .unwrap();
@@ -417,29 +419,45 @@ fn keyring_derives_golden_auth_key_and_round_trips_items() {
     );
     assert!(serk_core::decrypt_item(&vk, "vault", "item", 2, &re_item).is_err());
     let re_rev: Envelope = kr
-        .reencrypt_item_revision("vault", "item", 3, &rev)
+        .reencrypt_item_revision("r1", "item", 3, &rev)
         .unwrap()
         .parse()
         .unwrap();
     assert!(serk_core::decrypt_item_revision(&new_vk, "vault", "item", 3, &re_rev).is_ok());
     let re_meta: Envelope = kr
-        .reencrypt_vault_metadata("vault", &meta_env)
+        .reencrypt_vault_metadata("r1", &meta_env)
         .unwrap()
         .parse()
         .unwrap();
     assert!(serk_core::decrypt_vault_metadata(&new_vk, "vault", &re_meta).is_ok());
+    // 同じ Vault の 2 つ目のローテーションは別の鍵を持ち、1 つ目の鍵を置き換えない。
+    let other_wrapped = kr.begin_rotation("r2", "vault", 2).unwrap();
+    let again_first: Envelope = kr
+        .reencrypt_item("r1", "item", 2, &item_env)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::decrypt_item(&new_vk, "vault", "item", 2, &again_first).is_ok());
+    // 切り替えの応答の確かめ：このローテーションの Vault・世代・鍵のときだけ合う。
+    assert!(kr.rotation_matches("r1", "vault", 2, &new_wrapped).unwrap());
+    assert!(
+        !kr.rotation_matches("r1", "vault", 2, &other_wrapped)
+            .unwrap()
+    );
+    assert!(!kr.rotation_matches("r1", "vault", 3, &new_wrapped).unwrap());
+    assert!(!kr.rotation_matches("r1", "other", 2, &new_wrapped).unwrap());
     // 途中から続ける端末は、保留中のラップ済み鍵から同じ鍵を取り出す。
-    kr.forget_rotation("vault");
-    assert!(kr.reencrypt_item("vault", "item", 2, &item_env).is_err());
-    kr.resume_rotation("vault", 2, &new_wrapped).unwrap();
+    kr.forget_rotation("r1");
+    assert!(kr.reencrypt_item("r1", "item", 2, &item_env).is_err());
+    kr.resume_rotation("r3", "vault", 2, &new_wrapped).unwrap();
     let again: Envelope = kr
-        .reencrypt_item("vault", "item", 2, &item_env)
+        .reencrypt_item("r3", "item", 2, &item_env)
         .unwrap()
         .parse()
         .unwrap();
     assert!(serk_core::decrypt_item(&new_vk, "vault", "item", 2, &again).is_ok());
     // 違う世代としては続けられない。
-    assert!(kr.resume_rotation("vault", 3, &new_wrapped).is_err());
+    assert!(kr.resume_rotation("r4", "vault", 3, &new_wrapped).is_err());
 
     // ロックしたら、どの操作もできない。
     kr.clear();

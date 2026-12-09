@@ -40,4 +40,20 @@ describe("KnownRevisions", () => {
     tabB.note("v/b", 1, 13);
     expect(new KnownRevisions(KEY).getVault("v")).toEqual({ revision: 1, seq: 12 });
   });
+
+  it("削除をまだ同期していないタブが保存しても、削除された Vault の鍵の世代を戻さない", () => {
+    // 世代 2・変更番号 10 の Vault を、タブ A が変更番号 11 の削除の記録で消し、
+    // 同じ ID で作り直した世代 1・変更番号 12 を確かめる。
+    const tabB = new KnownRevisions(KEY);
+    const tabA = new KnownRevisions(KEY);
+    tabA.noteVault("v", 2, 10);
+    tabB.noteVault("v", 2, 10);
+    tabA.forgetVault("v", 11);
+    tabA.noteVault("v", 1, 12);
+    // B は削除をまだ同期していないまま、別の Vault を確かめて保存する。
+    tabB.noteVault("w", 1, 13);
+    expect(new KnownRevisions(KEY).getVault("v")).toEqual({ revision: 1, seq: 12 });
+    // B も、マージで削除の記録を受け取り、削除より前の世代 2 を基準にしない。
+    expect(tabB.getVault("v")).toEqual({ revision: 1, seq: 12 });
+  });
 });

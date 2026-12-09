@@ -496,6 +496,52 @@ describe("VaultSession", () => {
     expect(session.item(vaultId, itemId)!.payload).toBeNull();
   });
 
+  it("同じ Vault の鍵のローテーションは、セッションで 1 つずつにする", async () => {
+    const { session } = await signUp();
+    const { vaultId, itemId } = await twoRevisions(session);
+    const first = session.rotateVaultKey(vaultId);
+    await expect(session.rotateVaultKey(vaultId)).rejects.toThrow("ローテーション中");
+    await first;
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(2);
+    expect(session.item(vaultId, itemId)!.payload?.title).toBe("v2");
+    // 終われば、また始められる。
+    await session.rotateVaultKey(vaultId);
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(3);
+  });
+
+  it("切り替えの応答が頼んだ Vault・世代・鍵と合わなければ成功にせず、合えば同期とは別に世代を残す", async () => {
+    const { session } = await signUp();
+    const { vaultId } = await twoRevisions(session);
+    const before = { ...server.vaults.get(vaultId)! };
+    // 切り替えの応答だけが、前のラップ済み鍵を次の世代として返す。
+    let unhook = hook((orig) => async (input, init) => {
+      const res = await orig(input, init);
+      if (!String(input).endsWith("/rotation/commit") || res.status !== 200) return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...body, wrapped_key: before.wrapped_key }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    await expect(session.rotateVaultKey(vaultId)).rejects.toThrow("合いません");
+    unhook();
+    expect(JSON.parse(localStorage.getItem(storageKey(EMAIL))!).vaults[vaultId][0]).toBe(1);
+
+    // サーバでは切り替わっている。次は正しい応答で、切り替えのあとの同期が失敗しても世代を残す。
+    let committed = false;
+    unhook = hook((orig) => async (input, init) => {
+      const url = String(input);
+      if (committed && url.includes("/sync")) throw new TypeError("network");
+      const res = await orig(input, init);
+      if (url.endsWith("/rotation/commit")) committed = true;
+      return res;
+    });
+    await session.rotateVaultKey(vaultId);
+    unhook();
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(3);
+    expect(JSON.parse(localStorage.getItem(storageKey(EMAIL))!).vaults[vaultId][0]).toBe(3);
+  });
+
   it("ほかの端末で変更されていたら 409 を受けて最新を取り直し、ConflictError にする", async () => {
     const { session } = await signUp();
     const vaultId = await session.createVault("v");

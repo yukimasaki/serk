@@ -937,3 +937,85 @@ fn staging_skips_items_purged_after_the_sync() {
         .unwrap();
     assert!(pending.missing.is_empty(), "{:?}", pending.missing);
 }
+
+/// #16（2 回目のレビュー P2）：ローテーションのかけらは、JSON 本文のバイト数で分ける。
+#[test]
+fn rotation_batches_are_split_by_json_body_size() {
+    let limit = 4096;
+    let mut batcher = crate::api::RotationBatcher::new("rot_abc", limit).unwrap();
+    let pieces: Vec<crate::api::RotationPiece> = (0..500)
+        .map(|n| crate::api::RotationPiece {
+            id: format!("item-{n}-{}", "x".repeat(40)),
+            version: 1_000_000 + n,
+            revision_number: Some(n),
+            encrypted_payload: "v1:e".into(),
+        })
+        .collect();
+    // 暗号文の合計は上限より小さくても、ID や JSON のキーの分で本文は大きくなる。
+    assert!(
+        pieces
+            .iter()
+            .map(|p| p.encrypted_payload.len())
+            .sum::<usize>()
+            < limit
+    );
+    let mut batches = Vec::new();
+    for p in pieces.clone() {
+        if let Some(full) = batcher.push(p).unwrap() {
+            batches.push(full);
+        }
+    }
+    batches.extend(batcher.finish());
+    assert!(batches.len() > 1);
+    for b in &batches {
+        let body =
+            serde_json::to_vec(&serde_json::json!({ "rotation_id": "rot_abc", "pieces": b }))
+                .unwrap();
+        assert!(body.len() <= limit, "{}", body.len());
+    }
+    let sent: Vec<_> = batches.into_iter().flatten().map(|p| p.id).collect();
+    assert_eq!(sent, pieces.into_iter().map(|p| p.id).collect::<Vec<_>>());
+}
+
+/// #16（2 回目のレビュー P2）：エージェントに鍵を預けるとき（ラップ済み鍵を確かめたとき）にも、
+/// 確認済みの鍵の世代を残す。アイテムが空の Vault でも、このあとの同期で古い鍵を断れる。
+#[test]
+fn depositing_keys_to_the_agent_records_the_key_epoch() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("empty");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let old = f.server_state().vaults[&vid].clone();
+    items::vault_rotate_key(&ctx, &vid, false).unwrap();
+    // 別の端末（ローテーションを知らないエージェント方式の端末）と同じにする。
+    f.home
+        .save_known(&crate::state::KnownRevisions::default())
+        .unwrap();
+    let _fake = f.use_fake_agent();
+    f.reload();
+    let cache = f.server_state();
+    session::deposit_vault_keys(&ctx, &mut f.account, &f.master, &cache).unwrap();
+    assert_eq!(
+        f.home
+            .load_known()
+            .unwrap()
+            .vault_epoch(&vid)
+            .unwrap()
+            .revision,
+        2
+    );
+
+    f.server.exec(
+        "UPDATE vaults SET wrapped_key = ?, key_epoch = 1, \
+         version = (SELECT sync_seq + 1 FROM users), sync_cursor = (SELECT sync_seq + 1 FROM users) \
+         WHERE id = ?",
+        &[&old.wrapped_key, &vid],
+    );
+    f.server
+        .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+    let err = session::sync_now(&f.home, &f.account).unwrap_err();
+    assert!(format!("{err:#}").contains("鍵の巻き戻し"), "{err:#}");
+}

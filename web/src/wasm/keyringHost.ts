@@ -142,28 +142,32 @@ export class KeyringHost {
         });
       }
       case "begin_rotation": {
-        const [vaultId, keyEpoch] = args as [string, number];
-        return keyring.begin_rotation(vaultId, BigInt(keyEpoch));
+        const [handle, vaultId, keyEpoch] = args as [string, string, number];
+        return keyring.begin_rotation(handle, vaultId, BigInt(keyEpoch));
       }
       case "resume_rotation": {
-        const [vaultId, keyEpoch, wrapped] = args as [string, number, string];
-        keyring.resume_rotation(vaultId, BigInt(keyEpoch), wrapped);
+        const [handle, vaultId, keyEpoch, wrapped] = args as [string, string, number, string];
+        keyring.resume_rotation(handle, vaultId, BigInt(keyEpoch), wrapped);
         return undefined;
       }
       case "forget_rotation":
         keyring.forget_rotation(args[0] as string);
         return undefined;
+      case "rotation_matches": {
+        const [handle, vaultId, keyEpoch, wrapped] = args as [string, string, number, string];
+        return keyring.rotation_matches(handle, vaultId, BigInt(keyEpoch), wrapped);
+      }
       case "reencrypt_vault_metadata": {
-        const [vaultId, envelope] = args as [string, string];
-        return keyring.reencrypt_vault_metadata(vaultId, envelope);
+        const [handle, envelope] = args as [string, string];
+        return keyring.reencrypt_vault_metadata(handle, envelope);
       }
       case "reencrypt_items": {
         // 今の鍵で復号して新しい鍵で暗号化し直す。平文は Worker の外に出さない。
-        const [vaultId, list] = args as [string, ReencryptRequest[]];
+        const [handle, list] = args as [string, ReencryptRequest[]];
         return list.map(({ itemId, revision, history, envelope }) =>
           history
-            ? keyring.reencrypt_item_revision(vaultId, itemId, BigInt(revision), envelope)
-            : keyring.reencrypt_item(vaultId, itemId, BigInt(revision), envelope),
+            ? keyring.reencrypt_item_revision(handle, itemId, BigInt(revision), envelope)
+            : keyring.reencrypt_item(handle, itemId, BigInt(revision), envelope),
         );
       }
       case "decrypt_item_revisions": {

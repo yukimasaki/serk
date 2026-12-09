@@ -410,7 +410,14 @@ fn finish_login(
         Some((_, mut link)) => {
             let un = link.unlock()?;
             policy_notice(un.policy_trusted);
-            deposit_keys(&mut link, &mut account, &master, Some(&sk), &cache)?;
+            deposit_keys(
+                &ctx.home,
+                &mut link,
+                &mut account,
+                &master,
+                Some(&sk),
+                &cache,
+            )?;
             ctx.home.save_account(&account)?;
         }
     }
@@ -484,6 +491,7 @@ fn policy_notice(trusted: Option<bool>) {
 /// `sk` を渡したときは端末鍵を作り直し、Secret Key を暗号化し直す。渡さないときは、
 /// 預けてある端末鍵で Vault の名前の一覧だけを暗号化し直す。
 fn deposit_keys(
+    home: &Home,
     link: &mut Link,
     account: &mut Account,
     master: &MasterKey,
@@ -515,6 +523,9 @@ fn deposit_keys(
     let mut stored = BTreeMap::new();
     for v in cache.vaults.values() {
         let vk = keys::unwrap_vault_key(master, v)?;
+        // ラップ済み鍵の AAD（鍵の世代）を確かめられたので、確認済みの世代として残す
+        // （アイテムが空の Vault でも、このあとの同期で古い世代の鍵を断れるように）。
+        keys::note_vault_epoch(Some(home), v);
         names.insert(v.id.clone(), keys::decrypt_vault_name(&vk, v)?);
         link.store_key(&keys::vault_key_id(&tag, &v.id), &v.id, &vk, true)?;
         stored.insert(v.id.clone(), StoredVault::of(v));
@@ -595,7 +606,7 @@ pub fn deposit_vault_keys(
         return Ok(());
     }
     let mut link = link_for(ctx, account)?;
-    deposit_keys(&mut link, account, master, None, cache)?;
+    deposit_keys(&ctx.home, &mut link, account, master, None, cache)?;
     ctx.home.save_account(account)
 }
 
@@ -640,7 +651,14 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                     );
                 }
                 let (master, sk) = agent_master(ctx, &mut link, &account, &cache, rekey)?;
-                deposit_keys(&mut link, &mut account, &master, Some(&sk), &cache)?;
+                deposit_keys(
+                    &ctx.home,
+                    &mut link,
+                    &mut account,
+                    &master,
+                    Some(&sk),
+                    &cache,
+                )?;
                 ctx.home.save_account(&account)?;
                 println!("解錠し、エージェントに Vault の鍵を預けました。");
             } else {

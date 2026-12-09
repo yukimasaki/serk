@@ -147,6 +147,60 @@ pub struct RotationPiece {
     pub encrypted_payload: String,
 }
 
+/// 1 回のリクエストの本文の上限（サーバの上限 3 MiB + 16 KiB より小さくする）。
+pub const ROTATION_BODY_LIMIT: usize = 3 * 1024 * 1024;
+
+/// ローテーションのかけらを、リクエストの JSON 本文のバイト数で分ける（ADR 0013）。
+///
+/// 暗号文の長さだけで分けると、小さなアイテムや履歴が多い Vault では、ID・版番号・JSON の
+/// キーの分だけ本文がサーバの上限を超え、同じまとまりで 413 になり続ける。
+pub struct RotationBatcher {
+    limit: usize,
+    /// かけらの無い本文（`{"rotation_id": ..., "pieces": []}`）のバイト数。
+    base: usize,
+    pieces: Vec<RotationPiece>,
+    bytes: usize,
+}
+
+impl RotationBatcher {
+    pub fn new(rotation_id: &str, limit: usize) -> ApiResult<Self> {
+        let base =
+            serde_json::to_vec(&serde_json::json!({ "rotation_id": rotation_id, "pieces": [] }))
+                .map_err(|_| ApiError::Malformed("rotation"))?
+                .len();
+        Ok(Self {
+            limit,
+            base,
+            pieces: Vec::new(),
+            bytes: 0,
+        })
+    }
+
+    /// かけらを足す。足すと上限を超えるなら、それまでのまとまりを返す（呼び出し側が送る）。
+    pub fn push(&mut self, piece: RotationPiece) -> ApiResult<Option<Vec<RotationPiece>>> {
+        let size = serde_json::to_vec(&piece)
+            .map_err(|_| ApiError::Malformed("rotation"))?
+            .len();
+        let comma = usize::from(!self.pieces.is_empty());
+        let full = if !self.pieces.is_empty() && self.base + self.bytes + comma + size > self.limit
+        {
+            self.bytes = 0;
+            Some(std::mem::take(&mut self.pieces))
+        } else {
+            None
+        };
+        self.bytes += size + usize::from(!self.pieces.is_empty());
+        self.pieces.push(piece);
+        Ok(full)
+    }
+
+    /// 残りのまとまり。
+    pub fn finish(&mut self) -> Option<Vec<RotationPiece>> {
+        self.bytes = 0;
+        (!self.pieces.is_empty()).then(|| std::mem::take(&mut self.pieces))
+    }
+}
+
 #[derive(Deserialize)]
 struct StageResult {
     stale: Vec<String>,

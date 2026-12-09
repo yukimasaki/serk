@@ -147,28 +147,36 @@ export class RemoteKeyring {
     return this.call("open_vault", [vaultId, keyEpoch, wrappedKey]);
   }
 
-  /** ローテーションの新しい鍵を作り、`keyEpoch` でラップしたものを返す。 */
-  beginRotation(vaultId: string, keyEpoch: number): Promise<string> {
-    return this.call("begin_rotation", [vaultId, keyEpoch]);
+  /**
+   * ローテーションの新しい鍵を作り、`keyEpoch` でラップしたものを返す。新しい鍵は `handle`
+   * （ローテーションごとに別の値）で持つ。
+   */
+  beginRotation(handle: string, vaultId: string, keyEpoch: number): Promise<string> {
+    return this.call("begin_rotation", [handle, vaultId, keyEpoch]);
   }
 
-  /** 途中で止まったローテーションの新しい鍵を取り出す。 */
-  resumeRotation(vaultId: string, keyEpoch: number, wrappedKey: string): Promise<void> {
-    return this.call("resume_rotation", [vaultId, keyEpoch, wrappedKey]);
+  /** 途中で止まったローテーションの新しい鍵を取り出し、`handle` で持つ。 */
+  resumeRotation(handle: string, vaultId: string, keyEpoch: number, wrappedKey: string): Promise<void> {
+    return this.call("resume_rotation", [handle, vaultId, keyEpoch, wrappedKey]);
   }
 
-  forgetRotation(vaultId: string): Promise<void> {
-    return this.call("forget_rotation", [vaultId]);
+  forgetRotation(handle: string): Promise<void> {
+    return this.call("forget_rotation", [handle]);
   }
 
-  reencryptVaultMetadata(vaultId: string, envelope: string): Promise<string> {
-    return this.call("reencrypt_vault_metadata", [vaultId, envelope]);
+  /** 切り替えの応答のラップ済み鍵が、このローテーションの Vault・鍵の世代・新しい鍵か。 */
+  rotationMatches(handle: string, vaultId: string, keyEpoch: number, wrappedKey: string): Promise<boolean> {
+    return this.call("rotation_matches", [handle, vaultId, keyEpoch, wrappedKey]);
+  }
+
+  reencryptVaultMetadata(handle: string, envelope: string): Promise<string> {
+    return this.call("reencrypt_vault_metadata", [handle, envelope]);
   }
 
   /** 今の鍵で復号して新しい鍵で暗号化し直す（平文は Worker の外に出さない）。 */
-  reencryptItems(vaultId: string, list: ReencryptRequest[]): Promise<string[]> {
+  reencryptItems(handle: string, list: ReencryptRequest[]): Promise<string[]> {
     if (list.length === 0) return Promise.resolve([]);
-    return this.call("reencrypt_items", [vaultId, list]);
+    return this.call("reencrypt_items", [handle, list]);
   }
 
   forgetVault(vaultId: string): Promise<void> {

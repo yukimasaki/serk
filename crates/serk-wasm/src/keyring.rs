@@ -27,8 +27,9 @@ pub struct Keyring {
     master: Option<MasterKey>,
     auth: Option<AuthKey>,
     vaults: BTreeMap<String, SymmetricKey>,
-    /// ローテーション中の新しい Vault Key（Vault の ID ごと。ADR 0013）。
-    rotations: BTreeMap<String, SymmetricKey>,
+    /// ローテーション中の新しい Vault Key（ローテーションの `handle` ごとに、Vault の ID・
+    /// 鍵の世代と一緒に持つ。ADR 0013）。
+    rotations: BTreeMap<String, (String, u64, SymmetricKey)>,
 }
 
 fn locked() -> JsError {
@@ -173,53 +174,97 @@ impl Keyring {
         Ok(wrapped.to_string())
     }
 
-    /// ローテーションの新しい Vault Key を作り、`key_epoch` でラップした暗号文を返す。
-    pub fn begin_rotation(&mut self, vault_id: &str, key_epoch: u64) -> Result<String, JsError> {
-        self.vault_key(vault_id)?;
+    /// ローテーションを始める。新しい Vault Key を作り、`key_epoch` でラップした暗号文を返す。
+    ///
+    /// 新しい鍵は、呼び出し側が決めた `handle`（ローテーションごとに別の値）で持つ。同じ Vault の
+    /// ローテーションが重なっても、ほかのローテーションの鍵で暗号化し直すことはない。
+    /// 同じ `handle` がすでにあれば断る（ほかのローテーションの鍵を置き換えない）。
+    pub fn begin_rotation(
+        &mut self,
+        handle: &str,
+        vault_id: &str,
+        key_epoch: u64,
+    ) -> Result<String, JsError> {
+        self.check_new_handle(handle, vault_id)?;
         let key = serk_core::generate_vault_key().map_err(to_js_error)?;
         let wrapped = serk_core::wrap_vault_key(self.master()?, vault_id, key_epoch, &key)
             .map_err(to_js_error)?;
-        self.rotations.insert(vault_id.to_owned(), key);
+        self.rotations
+            .insert(handle.to_owned(), (vault_id.to_owned(), key_epoch, key));
         Ok(wrapped.to_string())
     }
 
-    /// 途中で止まったローテーションの新しい Vault Key を取り出す。
+    /// 途中で止まったローテーションの新しい Vault Key を取り出し、`handle` で持つ。
     pub fn resume_rotation(
         &mut self,
+        handle: &str,
         vault_id: &str,
         key_epoch: u64,
         wrapped_key: &str,
     ) -> Result<(), JsError> {
-        self.vault_key(vault_id)?;
+        self.check_new_handle(handle, vault_id)?;
         let wrapped = parse_envelope(wrapped_key)?;
         let key = serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, &wrapped)
             .map_err(to_js_error)?;
-        self.rotations.insert(vault_id.to_owned(), key);
+        self.rotations
+            .insert(handle.to_owned(), (vault_id.to_owned(), key_epoch, key));
         Ok(())
     }
 
     /// ローテーションの新しい鍵を捨てる（切り替えたあと・取りやめたあと）。
-    pub fn forget_rotation(&mut self, vault_id: &str) {
-        self.rotations.remove(vault_id);
+    pub fn forget_rotation(&mut self, handle: &str) {
+        self.rotations.remove(handle);
     }
 
-    /// 今の鍵と、ローテーションの新しい鍵。
-    fn rotation_keys(&self, vault_id: &str) -> Result<(&SymmetricKey, &SymmetricKey), JsError> {
+    /// 切り替えの応答のラップ済み鍵が、このローテーションの Vault・鍵の世代・新しい鍵か。
+    pub fn rotation_matches(
+        &self,
+        handle: &str,
+        vault_id: &str,
+        key_epoch: u64,
+        wrapped_key: &str,
+    ) -> Result<bool, JsError> {
+        let (vault, epoch, key) = self.rotation(handle)?;
+        if vault != vault_id || *epoch != key_epoch {
+            return Ok(false);
+        }
+        let Ok(wrapped) = wrapped_key.parse::<Envelope>() else {
+            return Ok(false);
+        };
+        Ok(
+            serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, &wrapped)
+                .is_ok_and(|k| k == *key),
+        )
+    }
+
+    fn check_new_handle(&self, handle: &str, vault_id: &str) -> Result<(), JsError> {
+        self.vault_key(vault_id)?;
+        if self.rotations.contains_key(handle) {
+            return Err(JsError::new("このローテーションはすでに始まっています"));
+        }
+        Ok(())
+    }
+
+    fn rotation(&self, handle: &str) -> Result<&(String, u64, SymmetricKey), JsError> {
+        self.rotations
+            .get(handle)
+            .ok_or_else(|| JsError::new("ローテーションの新しい鍵がありません"))
+    }
+
+    /// ローテーションの Vault の ID・今の鍵・新しい鍵。
+    fn rotation_keys(&self, handle: &str) -> Result<(&str, &SymmetricKey, &SymmetricKey), JsError> {
+        let (vault_id, _, new) = self.rotation(handle)?;
         let old = self.vault_key(vault_id)?;
-        let new = self
-            .rotations
-            .get(vault_id)
-            .ok_or_else(|| JsError::new("ローテーションの新しい鍵がありません"))?;
-        Ok((old, new))
+        Ok((vault_id, old, new))
     }
 
     /// Vault のメタデータを、今の鍵で復号して新しい鍵で暗号化し直す（平文は外に出さない）。
     pub fn reencrypt_vault_metadata(
         &self,
-        vault_id: &str,
+        handle: &str,
         envelope: &str,
     ) -> Result<String, JsError> {
-        let (old, new) = self.rotation_keys(vault_id)?;
+        let (vault_id, old, new) = self.rotation_keys(handle)?;
         let env = parse_envelope(envelope)?;
         let meta = serk_core::decrypt_vault_metadata(old, vault_id, &env).map_err(to_js_error)?;
         serk_core::encrypt_vault_metadata(new, vault_id, &meta)
@@ -230,12 +275,12 @@ impl Keyring {
     /// 現行のアイテムを、今の鍵で復号して新しい鍵で暗号化し直す（版番号はそのまま）。
     pub fn reencrypt_item(
         &self,
-        vault_id: &str,
+        handle: &str,
         item_id: &str,
         revision: u64,
         envelope: &str,
     ) -> Result<String, JsError> {
-        let (old, new) = self.rotation_keys(vault_id)?;
+        let (vault_id, old, new) = self.rotation_keys(handle)?;
         let env = parse_envelope(envelope)?;
         let payload =
             serk_core::decrypt_item(old, vault_id, item_id, revision, &env).map_err(to_js_error)?;
@@ -247,12 +292,12 @@ impl Keyring {
     /// 履歴を、今の鍵で復号して新しい鍵で暗号化し直す。
     pub fn reencrypt_item_revision(
         &self,
-        vault_id: &str,
+        handle: &str,
         item_id: &str,
         revision_number: u64,
         envelope: &str,
     ) -> Result<String, JsError> {
-        let (old, new) = self.rotation_keys(vault_id)?;
+        let (vault_id, old, new) = self.rotation_keys(handle)?;
         let env = parse_envelope(envelope)?;
         let payload =
             serk_core::decrypt_item_revision(old, vault_id, item_id, revision_number, &env)
@@ -270,7 +315,7 @@ impl Keyring {
     /// Vault Key を捨てる（Vault が削除されたとき）。
     pub fn forget_vault(&mut self, vault_id: &str) {
         self.vaults.remove(vault_id);
-        self.rotations.remove(vault_id);
+        self.rotations.retain(|_, (v, _, _)| v != vault_id);
     }
 
     /// Vault のメタデータ（`{"name": ..., "description": ...}` の JSON）を暗号化する。

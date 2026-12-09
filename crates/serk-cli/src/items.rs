@@ -353,8 +353,7 @@ pub fn vault_create(ctx: &Ctx, name: &str, description: &str) -> anyhow::Result<
     Ok(())
 }
 
-/// 1 回のリクエストで送るかけらの暗号文の合計の上限（サーバの本文の上限より小さくする）。
-const ROTATION_BATCH_BYTES: usize = 3 * 1024 * 1024 - 64 * 1024;
+use crate::api::ROTATION_BODY_LIMIT;
 /// 切り替えが「そろっていない」で断られたとき、送り直して切り替え直す回数の上限。
 const ROTATION_ROUNDS: usize = 5;
 
@@ -524,27 +523,18 @@ pub(crate) fn stage_items(
     new: &serk_core::SymmetricKey,
     missing: &[String],
 ) -> anyhow::Result<()> {
-    let mut batch: Vec<crate::api::RotationPiece> = Vec::new();
-    let mut bytes = 0usize;
-    let flush = |batch: &mut Vec<crate::api::RotationPiece>, bytes: &mut usize| {
-        if batch.is_empty() {
-            return anyhow::Ok(());
-        }
+    // 送るまとまりは、JSON 本文のバイト数で分ける。
+    let mut batcher = crate::api::RotationBatcher::new(rotation_id, ROTATION_BODY_LIMIT)?;
+    let send = |pieces: Vec<crate::api::RotationPiece>| {
         session::with_api(&ctx.home, account, |api| {
-            api.stage_rotation(&vault.id, rotation_id, batch)
-        })?;
-        batch.clear();
-        *bytes = 0;
-        anyhow::Ok(())
+            api.stage_rotation(&vault.id, rotation_id, &pieces)
+        })
+        .map(|_| ())
     };
-    let push = |piece: crate::api::RotationPiece,
-                batch: &mut Vec<crate::api::RotationPiece>,
-                bytes: &mut usize| {
-        if *bytes + piece.encrypted_payload.len() > ROTATION_BATCH_BYTES {
-            flush(batch, bytes)?;
+    let mut push = |piece: crate::api::RotationPiece| {
+        if let Some(full) = batcher.push(piece)? {
+            send(full)?;
         }
-        *bytes += piece.encrypted_payload.len();
-        batch.push(piece);
         anyhow::Ok(())
     };
     for id in missing {
@@ -580,16 +570,12 @@ pub(crate) fn stage_items(
             };
         let re = serk_core::encrypt_item(new, &vault.id, id, revision, &payload)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        push(
-            crate::api::RotationPiece {
-                id: id.clone(),
-                version: item.version,
-                revision_number: None,
-                encrypted_payload: re.to_string(),
-            },
-            &mut batch,
-            &mut bytes,
-        )?;
+        push(crate::api::RotationPiece {
+            id: id.clone(),
+            version: item.version,
+            revision_number: None,
+            encrypted_payload: re.to_string(),
+        })?;
         for r in revisions {
             let n = u64::try_from(r.revision_number).context("版の番号が不正です")?;
             let env: serk_core::Envelope = r
@@ -600,19 +586,19 @@ pub(crate) fn stage_items(
                 .map_err(|_| anyhow::anyhow!("アイテム {id} の履歴（版 {n}）を復号できません"))?;
             let re = serk_core::encrypt_item_revision(new, &vault.id, id, n, &p)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            push(
-                crate::api::RotationPiece {
-                    id: id.clone(),
-                    version: item.version,
-                    revision_number: Some(r.revision_number),
-                    encrypted_payload: re.to_string(),
-                },
-                &mut batch,
-                &mut bytes,
-            )?;
+            push(crate::api::RotationPiece {
+                id: id.clone(),
+                version: item.version,
+                revision_number: Some(r.revision_number),
+                encrypted_payload: re.to_string(),
+            })?;
         }
     }
-    flush(&mut batch, &mut bytes)
+    drop(push);
+    if let Some(rest) = batcher.finish() {
+        send(rest)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
