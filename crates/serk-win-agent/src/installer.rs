@@ -178,7 +178,7 @@ pub const RESTART_PENDING_FILE: &str = "restart.pending";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::svcdata::SID_TRUSTED_INSTALLER;
+    use crate::svcdata::{INSTALL_EXES, SID_TRUSTED_INSTALLER};
 
     #[test]
     fn virtual_account_sid_matches_known_values() {
@@ -214,11 +214,19 @@ mod tests {
     #[test]
     fn installed_entries_must_be_exactly_the_installed_files() {
         assert!(check_installed_entries(INSTALL_FILES.iter().copied()).is_ok());
+        // WebView2 のローダーか第三者ライセンスの一覧が足りなければ断る（#67）
+        let e = check_installed_entries(INSTALL_EXES.iter().copied()).unwrap_err();
+        assert!(
+            e.contains("WebView2Loader.dll") && e.contains("THIRD-PARTY-NOTICES.txt"),
+            "{e}"
+        );
         assert!(
             check_installed_entries([
                 "SERK-WIN-AGENT.EXE",
                 "serk-wsl-bridge.exe",
-                "serk-approver.exe"
+                "serk-approver.exe",
+                "webview2loader.dll",
+                "THIRD-PARTY-NOTICES.txt"
             ])
             .is_ok()
         );

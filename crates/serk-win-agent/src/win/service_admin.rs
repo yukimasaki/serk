@@ -42,7 +42,9 @@ use super::svcctl::{
 use super::svcdir;
 use super::sys::{is_elevated, is_win32, lookup_account_sid, win_err};
 use crate::pipe::{SERVICE_ACCOUNT, SERVICE_NAME};
-use crate::svcdata::{AGENT_EXE, EVENT_SOURCE_KEY, INSTALL_FILES, service_image_path};
+use crate::svcdata::{
+    AGENT_EXE, EVENT_SOURCE_KEY, INSTALL_EXES, INSTALL_FILES, service_image_path,
+};
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const DISPLAY_NAME: &str = "serk agent";
@@ -98,7 +100,7 @@ fn run_install() -> Result<(), String> {
             dir.display()
         ));
     }
-    let missing: Vec<&str> = INSTALL_FILES
+    let missing: Vec<&str> = INSTALL_EXES
         .iter()
         .copied()
         .filter(|n| !src_dir.join(n).is_file())
@@ -120,7 +122,7 @@ fn run_install() -> Result<(), String> {
         ),
     }
     svcdir::create_install_dir(&dir)?;
-    for name in INSTALL_FILES {
+    for name in INSTALL_EXES {
         svcdir::install_file(&dir, name, &src_dir.join(name))?;
         println!("{} を置きました", dir.join(name).display());
     }
@@ -269,12 +271,10 @@ fn running_from(dir: &Path) -> Result<bool, String> {
         .eq_ignore_ascii_case(&dir.as_os_str().to_string_lossy()))
 }
 
-/// 開発用の `install` が置きうるファイル。WebView2 のローダーは、`uninstall` するビルドの feature に
-/// かかわらず消す（`webview-ui` 付きで入れて、無しのビルドで外したときに残さないように）。
+/// `uninstall` で消すファイル：MSI が置くもの全部（[`INSTALL_FILES`]）。WebView2 のローダーも、`uninstall`
+/// するビルドの feature にかかわらず消す（`webview-ui` 付きで入れて、無しのビルドで外したときに残さないように）。
 fn dev_install_files() -> Vec<&'static str> {
-    let mut files = INSTALL_FILES.to_vec();
-    files.push(crate::webview::LOADER_DLL);
-    files
+    INSTALL_FILES.to_vec()
 }
 
 /// `install` が写したファイルを消し、空になったフォルダを消す。ほかのファイルがあれば、フォルダは残す。

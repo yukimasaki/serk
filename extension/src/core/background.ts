@@ -1,0 +1,52 @@
+/**
+ * service worker の入口の中身（`chrome` の API と `Controller` をつなぐ）。WXT の入口から呼ぶ。
+ */
+import { Controller } from "./controller";
+import { isTrustedSender, parseRequest, type Response } from "./messages";
+import { hostPermission } from "./serverUrl";
+import { loadWasm } from "./wasm";
+import wasmUrl from "@web/wasm/pkg/serk_wasm_bg.wasm?url";
+
+/** ロックの期限に鳴らす。 */
+const LOCK_ALARM = "serk-lock";
+/** 定期の確認（期限の確かめ直しと同期）。 */
+const TICK_ALARM = "serk-tick";
+
+export function startBackground(): void {
+  const controller = new Controller({
+    local: chrome.storage.local,
+    session: chrome.storage.session,
+    now: () => Date.now(),
+    loadWasm: () => loadWasm(chrome.runtime.getURL(wasmUrl)),
+    scheduleLock: (at) => void chrome.alarms.create(LOCK_ALARM, { when: Math.max(at, Date.now() + 1000) }),
+    clearLockSchedule: () => void chrome.alarms.clear(LOCK_ALARM),
+    hasHostPermission: (origin) => chrome.permissions.contains({ origins: [hostPermission(origin)] }),
+    deviceName: "Chrome 拡張",
+  });
+
+  const extensionOrigin = new URL(chrome.runtime.getURL("/")).origin;
+  chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse: (r: Response | undefined) => void) => {
+    if (!isTrustedSender(sender, chrome.runtime.id, extensionOrigin)) return false;
+    const req = parseRequest(message);
+    if (!req) return false;
+    void controller.handle(req).then(sendResponse);
+    return true;
+  });
+
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === LOCK_ALARM || alarm.name === TICK_ALARM) void controller.onAlarm();
+  });
+  chrome.idle.onStateChanged.addListener((state) => {
+    if (state === "locked") void controller.onDeviceLocked();
+  });
+  void chrome.alarms.get(TICK_ALARM).then((alarm) => {
+    if (!alarm) void chrome.alarms.create(TICK_ALARM, { periodInMinutes: 1 });
+  });
+
+  // ブラウザの起動で service worker を起こし、ページの content script より先に保存場所を絞る
+  // （起動の直後は、まだ絞っていない保存場所を content script が読めることがある。ADR 0014 の 5）。
+  chrome.runtime.onStartup.addListener(() => void controller.start().catch(() => undefined));
+  chrome.runtime.onInstalled.addListener(() => void controller.start().catch(() => undefined));
+
+  void controller.start().catch(() => undefined);
+}
