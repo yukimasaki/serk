@@ -211,10 +211,8 @@ fn print_public_key() -> Result<(), (u8, String)> {
 fn self_check() -> Result<(), (u8, String)> {
     let sid = current_user_sid_string().map_err(|e| (1, e))?;
     let text = ConfirmText {
-        heading: "serk の承認ヘルパーの確かめ".into(),
-        body: "確かめ専用の Windows Hello の鍵で署名し、サービスと同じ方法で検証します。\n\
-               ［今回のみ承認］か［1 分間承認］を押してください"
-            .into(),
+        heading: "承認ヘルパーの動作確認".into(),
+        body: "［今回のみ承認］か［1 分間承認］を押してください".into(),
         approve_label: "今回のみ承認".into(),
         timed_label: Some("1 分間承認".into()),
     };
