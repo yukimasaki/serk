@@ -345,14 +345,12 @@ pub async fn update(
     .await?;
     // 消えた履歴を暗号化し直した一時保存（保留中のローテーション、ADR 0013）も一緒に消す。
     // 残すと、保留したまま編集を繰り返すあいだ、保持の上限を超えた暗号文がたまり続ける。
-    sqlx::query(
-        "DELETE FROM vault_rotation_revisions WHERE item_pk = ? AND revision_number NOT IN (
-             SELECT revision_number FROM item_revisions WHERE item_pk = ?)",
-    )
-    .bind(st.pk)
-    .bind(st.pk)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query(PRUNE_STAGED_REVISIONS)
+        .bind(vpk)
+        .bind(st.pk)
+        .bind(st.pk)
+        .execute(&mut *tx)
+        .await?;
 
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     sqlx::query(
@@ -522,6 +520,12 @@ pub struct Revision {
     pub created_at: i64,
 }
 
+/// 消えた履歴の一時保存を消す。主キー（`vault_pk`, `item_pk`, `revision_number`）の先頭から
+/// 絞り、ほかの Vault の一時保存を読まない（書き込みのトランザクションを長引かせないため）。
+const PRUNE_STAGED_REVISIONS: &str =
+    "DELETE FROM vault_rotation_revisions WHERE vault_pk = ? AND item_pk = ? AND revision_number NOT IN (
+         SELECT revision_number FROM item_revisions WHERE item_pk = ?)";
+
 /// 履歴の 1 ページの件数の上限（`limit` の最大）。
 pub const MAX_REVISIONS_PAGE: u32 = 100;
 
@@ -576,6 +580,33 @@ pub async fn revisions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 消えた履歴の一時保存を消すクエリは、一時保存を主キーで探す（全件を読まない）。
+    #[tokio::test]
+    async fn pruning_staged_revisions_searches_by_primary_key() {
+        let pool = crate::db::connect_in_memory().await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {PRUNE_STAGED_REVISIONS}"))
+                .bind(1)
+                .bind(1)
+                .bind(1)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
+        assert!(
+            detail
+                .iter()
+                .any(|d| d.starts_with("SEARCH vault_rotation_revisions")),
+            "{detail:?}"
+        );
+        assert!(
+            !detail
+                .iter()
+                .any(|d| d.starts_with("SCAN vault_rotation_revisions")),
+            "{detail:?}"
+        );
+    }
 
     /// 一覧の境目のクエリも、索引だけを番号順に読む。
     #[tokio::test]
