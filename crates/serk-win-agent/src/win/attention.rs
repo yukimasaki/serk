@@ -20,8 +20,8 @@
 //!
 //! 時間だけでは、ほかのアプリで押し続けていたキーのリピートが、その時間を過ぎてから入る。そこで、
 //! このスレッドのメッセージのフック（`WH_GETMESSAGE`。ほかのプロセスには掛けない）で、Enter・Esc・
-//! スペースのうち、受け付ける時間になってから確認のウィンドウで押し直していないキーのリピートと
-//! 離した入力を捨てる。
+//! スペースのうち、受け付ける時間になってから確認のウィンドウで押し直していないキーの押下・
+//! リピート・離した入力を捨てる。確認のウィンドウが非アクティブになったら、押したキーの記録を消す。
 
 use std::cell::RefCell;
 use std::sync::Mutex;
@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetForegroundWindow,
     HHOOK, HWND_TOPMOST, IDI_INFORMATION, LoadIconW, MSG, PM_REMOVE, SWP_NOMOVE, SWP_NOSIZE,
     SetForegroundWindow, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WA_ACTIVE,
-    WH_GETMESSAGE, WM_ACTIVATE, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY,
+    WA_INACTIVE, WH_GETMESSAGE, WM_ACTIVATE, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY,
 };
 
 /// ウィンドウが出た直後・前面になった直後に、ボタンを受け付けない時間。
@@ -245,6 +245,10 @@ unsafe extern "system" fn subclass(
         // キーボード（Alt+Tab など）やプログラムで前面になった。マウスのクリック（WA_CLICKACTIVE）では
         // 始め直さない（そのクリックでボタンを押せるように）
         WM_ACTIVATE if (wparam.0 & 0xffff) as u32 == WA_ACTIVE => attention.rearm(),
+        // ほかのウィンドウに移ったら、押したキーの記録を消す（離した入力は、移った先に届く）
+        WM_ACTIVATE if (wparam.0 & 0xffff) as u32 == WA_INACTIVE => {
+            KEY_FILTER.with(|k| k.borrow_mut().fresh.clear());
+        }
         NOTIFY_MSG => {
             // NOTIFYICON_VERSION_4 では、下位 16 ビットが出来事
             let event = (lparam.0 as u32) & 0xffff;
@@ -281,8 +285,8 @@ fn unhook_keys() {
     }
 }
 
-/// `WH_GETMESSAGE` のフック：受け付ける時間になってから押していない Enter・Esc・スペースの
-/// リピートと離した入力を、`WM_NULL` にして捨てる。
+/// `WH_GETMESSAGE` のフック：受け付けない時間に押した Enter・Esc・スペースと、受け付ける時間に
+/// なってから押していないそれらのリピートと離した入力を、`WM_NULL` にして捨てる。
 unsafe extern "system" fn filter_keys(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // HC_ACTION（0）のときだけ、lparam が MSG を指す
     if code == 0 {
@@ -303,10 +307,13 @@ unsafe extern "system" fn filter_keys(code: i32, wparam: WPARAM, lparam: LPARAM)
                 if msg.message == WM_KEYDOWN && !repeat {
                     // SAFETY: attention はフックを外すまで生きている
                     let guarded = unsafe { &*(k.attention as *const Attention) }.input_guarded();
-                    if removing && !guarded && !fresh {
+                    // 受け付けない時間の押下は、最初から捨てる（ボタンが押された形のまま残らないように）
+                    if guarded {
+                        return false;
+                    }
+                    if removing && !fresh {
                         k.fresh.push(vk);
                     }
-                    // 受け付けない時間の押下は、ボタンの側（confirm）で受け付けない
                     true
                 } else if msg.message == WM_KEYUP {
                     if removing {
