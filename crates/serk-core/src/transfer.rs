@@ -68,9 +68,10 @@ impl TransferBinding<'_> {
 
     fn check(&self) -> Result<()> {
         if self.request_nonce.is_empty() || self.request_nonce.len() > MAX_REQUEST_NONCE_LEN {
-            return Err(Error::InvalidLength {
+            return Err(Error::LengthOutOfRange {
                 what: "request_nonce",
-                expected: MAX_REQUEST_NONCE_LEN,
+                min: 1,
+                max: MAX_REQUEST_NONCE_LEN,
             });
         }
         Ok(())
@@ -86,16 +87,53 @@ impl core::fmt::Debug for TransferSecret {
     }
 }
 
-fn random_32() -> Result<Zeroizing<[u8; 32]>> {
-    let mut b = Zeroizing::new([0u8; 32]);
-    getrandom::getrandom(b.as_mut()).map_err(|_| Error::Random)?;
-    Ok(b)
+/// `getrandom` を、x25519-dalek が受け取る RNG にする。`StaticSecret::random_from_rng` に渡すと、乱数が
+/// `StaticSecret` の中で作られ、こちらに写しが残らない。RNG の trait はエラーを返せないので、失敗は印に
+/// 残し、作ったあとに確かめる（失敗したら作った鍵は捨てる。ドロップでゼロ化される）。
+struct OsRng {
+    failed: bool,
+}
+
+impl rand_core::TryRng for OsRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> core::result::Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Self::Error> {
+        if getrandom::getrandom(dst).is_err() {
+            self.failed = true;
+            dst.fill(0);
+        }
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for OsRng {}
+
+/// 新しい X25519 の秘密鍵（写しを作らない）。
+fn random_secret() -> Result<StaticSecret> {
+    let mut rng = OsRng { failed: false };
+    let s = StaticSecret::random_from_rng(&mut rng);
+    if rng.failed {
+        return Err(Error::Random);
+    }
+    Ok(s)
 }
 
 impl TransferSecret {
     /// 新しい鍵を作る。
     pub fn generate() -> Result<Self> {
-        Ok(Self(StaticSecret::from(*random_32()?)))
+        Ok(Self(random_secret()?))
     }
 
     /// 決まった値から作る（テストベクタ用）。
@@ -126,10 +164,9 @@ fn derive_key(
 
 /// `recipient` が、鍵共有の値が 0 にならない（包める）公開鍵か。承認を求める前に確かめるため。
 pub fn is_usable_recipient(recipient: &[u8; PUBLIC_KEY_LEN]) -> bool {
-    random_32()
+    random_secret()
         .map(|s| {
-            StaticSecret::from(*s)
-                .diffie_hellman(&PublicKey::from(*recipient))
+            s.diffie_hellman(&PublicKey::from(*recipient))
                 .was_contributory()
         })
         .unwrap_or(false)
@@ -143,7 +180,7 @@ pub fn wrap_for_recipient(
 ) -> Result<String> {
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce).map_err(|_| Error::Random)?;
-    wrap_with(&*random_32()?, &nonce, recipient, key, binding)
+    wrap_inner(&random_secret()?, &nonce, recipient, key, binding)
 }
 
 /// 包む側の秘密鍵と nonce を与えて包む（テストベクタ用）。
@@ -154,9 +191,24 @@ pub fn wrap_with(
     key: &SymmetricKey,
     binding: &TransferBinding<'_>,
 ) -> Result<String> {
+    wrap_inner(
+        &StaticSecret::from(*sender_secret),
+        nonce,
+        recipient,
+        key,
+        binding,
+    )
+}
+
+fn wrap_inner(
+    sender: &StaticSecret,
+    nonce: &[u8; NONCE_LEN],
+    recipient: &[u8; PUBLIC_KEY_LEN],
+    key: &SymmetricKey,
+    binding: &TransferBinding<'_>,
+) -> Result<String> {
     binding.check()?;
-    let sender = StaticSecret::from(*sender_secret);
-    let sender_pub = PublicKey::from(&sender).to_bytes();
+    let sender_pub = PublicKey::from(sender).to_bytes();
     let shared = sender.diffie_hellman(&PublicKey::from(*recipient));
     if !shared.was_contributory() {
         return Err(Error::Encryption);
@@ -259,6 +311,18 @@ mod tests {
         assert_eq!(wrapped, tv::WRAPPED);
         let key = unwrap(&recipient, tv::WRAPPED, &binding()).unwrap();
         assert_eq!(key.as_bytes(), &tv::VAULT_KEY);
+    }
+
+    #[test]
+    fn fresh_secrets_are_random() {
+        let a = TransferSecret::generate().unwrap().public_key();
+        let b = TransferSecret::generate().unwrap().public_key();
+        assert_ne!(a, b);
+        let mut rng = OsRng { failed: false };
+        let mut buf = [0u8; 64];
+        rand_core::TryRng::try_fill_bytes(&mut rng, &mut buf).unwrap();
+        assert!(!rng.failed);
+        assert_ne!(buf, [0u8; 64]);
     }
 
     #[test]
@@ -378,8 +442,20 @@ mod tests {
                 request_nonce: n,
                 ..binding()
             };
-            assert!(wrap_for_recipient(&r.public_key(), &k, &b).is_err());
-            assert!(unwrap(&r, tv::WRAPPED, &b).is_err());
+            let want = Error::LengthOutOfRange {
+                what: "request_nonce",
+                min: 1,
+                max: MAX_REQUEST_NONCE_LEN,
+            };
+            assert_eq!(
+                wrap_for_recipient(&r.public_key(), &k, &b).unwrap_err(),
+                want
+            );
+            assert_eq!(unwrap(&r, tv::WRAPPED, &b).unwrap_err(), want);
+            assert_eq!(
+                want.to_string(),
+                "request_nonce の長さが不正です（1〜64 バイト）"
+            );
         }
     }
 }

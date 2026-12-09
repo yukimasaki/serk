@@ -24,12 +24,35 @@ macro_rules! key_type {
             }
 
             /// スライスから作る。長さが違えばエラー。
+            ///
+            /// 一時的な配列を作らず、鍵の中へ直接写す（写しがゼロ化されずに残らないように）。
             pub fn from_slice(bytes: &[u8]) -> Result<Self> {
-                let arr: [u8; $len] = bytes.try_into().map_err(|_| Error::InvalidLength {
-                    what: stringify!($name),
-                    expected: $len,
-                })?;
-                Ok(Self(arr))
+                if bytes.len() != $len {
+                    return Err(Error::InvalidLength {
+                        what: stringify!($name),
+                        expected: $len,
+                    });
+                }
+                let mut k = Self([0u8; $len]);
+                k.0.copy_from_slice(bytes);
+                Ok(k)
+            }
+
+            /// 配列の参照から作る。`from_bytes(*zeroizing)` のように値で写すと、写しがゼロ化されずに
+            /// 残るので、`Zeroizing` に入れた値からはこちらで作る。
+            pub fn from_array(bytes: &[u8; $len]) -> Self {
+                let mut k = Self([0u8; $len]);
+                k.0.copy_from_slice(bytes);
+                k
+            }
+
+            /// 鍵の中のバッファを、そのまま乱数で埋めて作る（写しを作らない）。
+            #[allow(dead_code)] // 乱数から作らない種類（Master Key・Auth Key）では使わない
+            pub(crate) fn random() -> Result<Self> {
+                let mut k = Self([0u8; $len]);
+                // 失敗したら k はドロップのときにゼロ化される
+                getrandom::getrandom(&mut k.0).map_err(|_| Error::Random)?;
+                Ok(k)
             }
 
             /// 鍵のバイト列を参照する。
@@ -72,9 +95,7 @@ key_type!(
 impl SymmetricKey {
     /// CSPRNG で新しい鍵を作る。
     pub fn generate() -> Result<Self> {
-        let mut bytes = [0u8; KEY_LEN];
-        getrandom::getrandom(&mut bytes).map_err(|_| Error::Random)?;
-        Ok(Self(bytes))
+        Self::random()
     }
 }
 
@@ -138,6 +159,21 @@ mod tests {
             })
         );
         assert!(SecretKey::from_slice(&[0u8; SECRET_KEY_LEN]).is_ok());
+        // 配列の参照から作っても、スライスから作っても同じ鍵になる
+        let bytes = [7u8; KEY_LEN];
+        assert_eq!(
+            SymmetricKey::from_array(&bytes),
+            SymmetricKey::from_bytes(bytes)
+        );
+        assert_eq!(
+            SymmetricKey::from_slice(&bytes).unwrap(),
+            SymmetricKey::from_bytes(bytes)
+        );
+        assert!(SymmetricKey::from_slice(&bytes[..31]).is_err());
+        assert_ne!(
+            SymmetricKey::generate().unwrap(),
+            SymmetricKey::generate().unwrap()
+        );
     }
 
     #[test]
