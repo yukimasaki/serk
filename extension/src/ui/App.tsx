@@ -51,6 +51,19 @@ export function App({ bridge }: { bridge: Bridge }) {
     };
   }, [bridge]);
 
+  // 裏で同期しているあいだは、終わるまで読み直す（service worker が起きた直後など）。
+  const syncing = view?.syncing ?? false;
+  useEffect(() => {
+    if (!syncing || busy) return;
+    const timer = setTimeout(() => {
+      bridge.send({ type: "getState" }).then(
+        (res) => setView(res.view),
+        () => undefined,
+      );
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [bridge, syncing, busy, view]);
+
   if (!view) return <Shell>{error ? <p role="alert">{error}</p> : <p>読み込み中…</p>}</Shell>;
 
   let body: ReactNode;

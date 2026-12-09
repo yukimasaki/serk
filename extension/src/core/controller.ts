@@ -147,7 +147,8 @@ export class Controller {
   private items = new Map<string, ItemEntry>();
   private cursor = 0;
   private lastSyncAt = 0;
-  private syncing = false;
+  /** 裏で走らせた同期のうち、終わっていない数。 */
+  private pendingSyncs = 0;
 
   private selecting: Selecting | null = null;
   private notices: string[] = [];
@@ -212,7 +213,17 @@ export class Controller {
     const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
     this.api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
     this.platform.scheduleLock(lastActiveAt + this.lockAfterMs());
-    void this.enqueue(() => this.syncNow(this.epoch)).catch(() => undefined);
+    this.requestSync();
+  }
+
+  /** 裏で同期する。終わるまで `view().syncing` を `true` にする（ポップアップが読み直すため）。 */
+  private requestSync(): void {
+    this.pendingSyncs += 1;
+    void this.enqueue(() => this.syncNow(this.epoch))
+      .catch(() => undefined)
+      .finally(() => {
+        this.pendingSyncs -= 1;
+      });
   }
 
   // ---- ポップアップからの要求 ----
@@ -231,8 +242,8 @@ export class Controller {
     try {
       switch (req.type) {
         case "getState":
-          if (this.keyring && this.platform.now() - this.lastSyncAt >= SYNC_INTERVAL_MS) {
-            void this.enqueue(() => this.syncNow(this.epoch)).catch(() => undefined);
+          if (this.keyring && this.pendingSyncs === 0 && this.platform.now() - this.lastSyncAt >= SYNC_INTERVAL_MS) {
+            this.requestSync();
           }
           break;
         case "login":
@@ -331,7 +342,7 @@ export class Controller {
       vaults,
       items,
       notices: [...this.notices],
-      syncing: this.syncing,
+      syncing: this.pendingSyncs > 0,
     };
   }
 
@@ -581,40 +592,35 @@ export class Controller {
     const account = this.account;
     const api = this.api;
     if (!account || !api || !this.keyring || epoch !== this.epoch) return;
-    this.syncing = true;
-    try {
-      let since = this.cursor;
-      let continuation: string | null = null;
-      let fresh: Map<string, ItemEntry> | null = since === 0 ? new Map() : null;
-      let resyncs = 0;
-      for (;;) {
-        let page: SyncPage;
-        try {
-          page = await api.sync(since, continuation, account.vaultIds);
-        } catch (err) {
-          if (err instanceof ApiError && err.status === 410 && resyncs < MAX_FULL_RESYNCS) {
-            resyncs += 1;
-            since = 0;
-            continuation = null;
-            fresh = new Map();
-            continue;
-          }
-          throw err;
+    let since = this.cursor;
+    let continuation: string | null = null;
+    let fresh: Map<string, ItemEntry> | null = since === 0 ? new Map() : null;
+    let resyncs = 0;
+    for (;;) {
+      let page: SyncPage;
+      try {
+        page = await api.sync(since, continuation, account.vaultIds);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 410 && resyncs < MAX_FULL_RESYNCS) {
+          resyncs += 1;
+          since = 0;
+          continuation = null;
+          fresh = new Map();
+          continue;
         }
-        this.check(epoch);
-        await this.applyPage(page, fresh ?? this.items, account);
-        this.check(epoch);
-        since = page.cursor;
-        continuation = page.continuation ?? null;
-        if (!page.has_more) break;
+        throw err;
       }
-      if (fresh) this.items = fresh;
-      this.cursor = since;
-      this.lastSyncAt = this.platform.now();
-      await this.knownStore?.flush();
-    } finally {
-      this.syncing = false;
+      this.check(epoch);
+      await this.applyPage(page, fresh ?? this.items, account);
+      this.check(epoch);
+      since = page.cursor;
+      continuation = page.continuation ?? null;
+      if (!page.has_more) break;
     }
+    if (fresh) this.items = fresh;
+    this.cursor = since;
+    this.lastSyncAt = this.platform.now();
+    await this.knownStore?.flush();
   }
 
   private async applyPage(page: SyncPage, items: Map<string, ItemEntry>, account: StoredAccount): Promise<void> {
