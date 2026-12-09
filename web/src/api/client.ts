@@ -343,10 +343,6 @@ export class ApiClient {
     return res.staged;
   }
 
-  clearStagedMasterKdfVaults(): Promise<void> {
-    return this.request("DELETE", "/account/master-kdf/staged-vaults");
-  }
-
   // ---- 同期・Vault・アイテム ----
 
   /**

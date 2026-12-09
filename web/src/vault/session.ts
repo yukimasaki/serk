@@ -606,6 +606,7 @@ export class VaultSession {
           () => this.setSyncFailed(epoch, false),
           (err: unknown) => {
             this.setSyncFailed(epoch, true);
+            this.lockIfWorkerBroke(epoch);
             throw err;
           },
         )
@@ -615,6 +616,14 @@ export class VaultSession {
       this.syncing = run;
     }
     return this.syncing;
+  }
+
+  /**
+   * 鍵束を置く Worker が止まっていたら（ほかの端末の切り替えに追従する導出で、ブラウザがメモリ不足で
+   * 止めた、など）、Worker の中の鍵は失われているのでロックする。次のロック解除で Worker を作り直す。
+   */
+  private lockIfWorkerBroke(epoch: number): void {
+    if (this.client.broken && epoch === this.epoch && this.keyring !== null) this.lock();
   }
 
   private setSyncFailed(epoch: number, failed: boolean): void {
@@ -1285,7 +1294,15 @@ export class VaultSession {
     }
   }
 
-  private async runRotation(vaultId: string, onProgress?: (done: number, total: number) => void): Promise<void> {
+  /**
+   * `resumeOnly` を付けたら、その ID の保留中のローテーションを続きから行うだけにする。無い・続きから
+   * 行えないなら、新しく始めずに `ConflictError` にする（第 2 段の切り替えの前の片付けで使う）。
+   */
+  private async runRotation(
+    vaultId: string,
+    onProgress?: (done: number, total: number) => void,
+    resumeOnly?: string,
+  ): Promise<void> {
     await this.sync();
     const vault = this.vaults.get(vaultId);
     if (!vault) throw new UserError("Vault が見つかりません。");
@@ -1299,9 +1316,16 @@ export class VaultSession {
     try {
       const pending = await this.api.rotation(vaultId);
       let rotationId: string;
-      if (pending && pending.key_epoch === nextEpoch && pending.base_version === base.version) {
+      if (
+        pending &&
+        pending.key_epoch === nextEpoch &&
+        pending.base_version === base.version &&
+        (resumeOnly === undefined || pending.rotation_id === resumeOnly)
+      ) {
         await keyring.resumeRotation(handle, vaultId, nextEpoch, pending.wrapped_key);
         rotationId = pending.rotation_id;
+      } else if (resumeOnly !== undefined) {
+        throw new ConflictError("確かめた鍵のローテーションが、ほかの端末で確定・取りやめ・始め直しされました。");
       } else {
         // 新しい鍵をラップする Master Key の世代を、サーバに照らさせる（ADR 0012 の 5-2）。
         const generation = this.master.generation;
@@ -1392,15 +1416,21 @@ export class VaultSession {
     const epoch = this.epoch;
     try {
       await this.runMasterKdfUpgrade(epoch);
-    } catch {
-      // 切り替えは次のログイン・ロック解除でやり直す。サーバは、確定しなかった切り替えで何も
-      // 変えない（ADR 0012 の 5 節）ので、今の Master Key のまま開ける。
+    } catch (err) {
+      // 認証が切れた（トークンを更新できなかった）なら、切り替えの失敗ではない。鍵と平文を捨てて
+      // 伝える（ログインは失敗にする）。
+      if (!this.api.signedIn && !this.loggedOut) {
+        await this.logout();
+        throw err;
+      }
+      // それ以外は、切り替えを次のログイン・ロック解除でやり直す。サーバは、確定しなかった切り替えで
+      // 何も変えない（ADR 0012 の 5 節）ので、今の Master Key のまま開ける。
     }
     if (this.client.broken && epoch === this.epoch) {
       // 目標のコストの導出で Worker が止まった（ブラウザがメモリ不足で止めた）。Worker の中の鍵は
       // 失われたので、ロックして鍵の導出からやり直させる。このセッションでは、もう切り替えない。
       this.upgradeBrokeWorker = true;
-      this.lock();
+      this.lockIfWorkerBroke(epoch);
     }
   }
 
@@ -1449,7 +1479,7 @@ export class VaultSession {
           if (!(err instanceof ApiError && err.status === 409)) throw err;
           switch (err.code) {
             case "rotation_pending":
-              await this.settleRotations();
+              await this.settleRotations(epoch);
               continue;
             case "version_conflict":
               await this.sync();
@@ -1505,8 +1535,10 @@ export class VaultSession {
     await this.exclusive(epoch, async (keyring) => {
       const vaults = [...this.vaults.values()].map((v) => v.server).sort((a, b) => (a.id < b.id ? -1 : 1));
       for (const v of vaults) {
-        // ほかのタブが進めた鍵の世代と照らしてから使う（ADR 0013）。
-        if (!this.openVaults.has(v.id) || !(await this.gateVault(keyring, v, "use"))) return () => undefined;
+        // ほかのタブが進めた鍵の世代と照らしてから使う（ADR 0013）。古い鍵を捨てたら、その Vault を
+        // 復号できない扱いにして、表示している平文も外す（`revokeStale` と同じ）。
+        if (!this.openVaults.has(v.id)) return () => undefined;
+        if (!(await this.gateVault(keyring, v, "use"))) return this.revokeStale(keyring, new Set());
       }
       const wrapped = await keyring.rewrapVaults(
         candidate,
@@ -1532,16 +1564,12 @@ export class VaultSession {
   ): Promise<number> {
     const chunk = VaultSession.switchChunk;
     if (rewraps.length <= chunk) return this.api.switchMasterKdf(expectedGeneration, masterKdf, rewraps);
-    try {
-      for (let i = 0; i < rewraps.length; i += chunk) {
-        await this.api.stageMasterKdfVaults(expectedGeneration, masterKdf, rewraps.slice(i, i + chunk));
-      }
-      return await this.api.switchMasterKdf(expectedGeneration, masterKdf, []);
-    } catch (err) {
-      // 預けたまま残さない（残っても、サーバが 1 日で消す）。
-      await this.api.clearStagedMasterKdfVaults().catch(() => undefined);
-      throw err;
+    // 失敗しても預けたラップは消さない。消す API はアカウントの全部を消すので、ほかの端末が預けた
+    // 分まで消してしまう。残ったものは、違うソルトで預け直すときと、サーバの定期処理（1 日）が消す。
+    for (let i = 0; i < rewraps.length; i += chunk) {
+      await this.api.stageMasterKdfVaults(expectedGeneration, masterKdf, rewraps.slice(i, i + chunk));
     }
+    return this.api.switchMasterKdf(expectedGeneration, masterKdf, []);
   }
 
   /**
@@ -1550,10 +1578,11 @@ export class VaultSession {
    * 変わった、など）と、確定できなかったものは取りやめる。取りやめても、サーバの今の鍵と暗号文は
    * そのまま残る（ADR 0013）。
    */
-  private async settleRotations(): Promise<void> {
+  private async settleRotations(epoch: number): Promise<void> {
     // 続きから行えるかは、最新の Vault と比べて決める（初回の同期のあとに Vault が変わっていることがある）。
     await this.sync();
     for (const id of [...this.vaults.keys()]) {
+      if (epoch !== this.epoch) return;
       if (this.rotating.has(id)) continue;
       const pending = await this.api.rotation(id);
       if (!pending) continue;
@@ -1561,12 +1590,20 @@ export class VaultSession {
       const resumable = v !== undefined && pending.key_epoch === v.key_epoch + 1 && pending.base_version === v.version;
       if (resumable) {
         try {
-          await this.rotateVaultKey(id);
+          // 確かめたローテーションだけを続ける。消えていた・始め直されていたら、新しく始めない。
+          this.rotating.add(id);
+          try {
+            await this.runRotation(id, undefined, pending.rotation_id);
+          } finally {
+            this.rotating.delete(id);
+          }
           continue;
         } catch {
           // 下で取りやめる。
         }
       }
+      // 待つあいだにロックされたら（手元の Vault の一覧を捨てた）、何も取りやめない。
+      if (epoch !== this.epoch) return;
       // 確かめたローテーションのときだけ取りやめる（ほかの端末が始め直したものは消さない）。
       await this.api.abortRotation(id, pending.rotation_id).catch(() => undefined);
     }

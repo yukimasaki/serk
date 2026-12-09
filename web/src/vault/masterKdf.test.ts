@@ -7,6 +7,7 @@ import { FakeServer } from "../test/fakeServer";
 import { KdfUnavailableError, WasmLoadError } from "../wasm";
 import { KeyringHost, READY_ID, transferables, type KeyringRequest, type KeyringResponse } from "../wasm/keyringHost";
 import { KeyringClient } from "../wasm/remoteKeyring";
+import { KnownRevisions, storageKey } from "./knownRevisions";
 import { WASM_COST_CHECKS, setCostChecksForTests } from "./kdfPolicy";
 import { UserError, VaultSession, describeAuthError, newSecretKey, registerAccount } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
@@ -92,6 +93,9 @@ function crashingClient(crash: (req: KeyringRequest) => boolean) {
 /** 目標のコストで鍵束を作る呼び出し。 */
 const derivesTarget = (req: KeyringRequest) =>
   req.op === "stage_keyring" && (req.args[0] as { memoryKib?: number } | null)?.memoryKib === TARGET.memory_kib;
+
+/** 保留中のローテーションを確かめた回数。 */
+const rotationChecks = () => server.requests.filter((r) => r.method === "GET" && r.path.endsWith("/rotation")).length;
 
 const switches = () => server.requests.filter((r) => r.method === "POST" && r.path === "/api/v1/account/master-kdf");
 
@@ -473,5 +477,85 @@ describe("鍵導出の第 2 段", () => {
     expect(session.getSnapshot().syncFailed).toBe(false);
     expect(session.getSnapshot().vaults[0]?.meta?.name).toBe("開発");
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+
+  it("ローテーションを片付けるあいだにロックされたら、何も取りやめない", async () => {
+    const { session, secretKey, vaultId } = await v1Account();
+    server.failNext((m, p) => m === "POST" && p.endsWith("/rotation/commit"), "server");
+    await expect(session.rotateVaultKey(vaultId)).rejects.toBeDefined();
+    const other = await login(secretKey);
+    server.kdfTarget = TARGET;
+    // 片付けで保留中のローテーションを確かめるところで止め、そのあいだにロックする。
+    const checked = rotationChecks();
+    const release = server.hold((m, p) => m === "GET" && p.endsWith("/rotation"), true);
+    const upgrading = other.upgradeMasterKdf();
+    await vi.waitFor(() => expect(rotationChecks()).toBeGreaterThan(checked));
+    other.lock();
+    release();
+    await upgrading;
+    expect(server.rotations.has(vaultId)).toBe(true);
+    expect(server.requests.some((r) => r.method === "DELETE" && r.path.includes("/rotation"))).toBe(false);
+  });
+
+  it("確かめたローテーションがほかの端末で片付いていたら、新しく始めない", async () => {
+    const { session, secretKey, vaultId, itemId } = await v1Account();
+    server.failNext((m, p) => m === "POST" && p.endsWith("/rotation/commit"), "server");
+    await expect(session.rotateVaultKey(vaultId)).rejects.toBeDefined();
+    const other = await login(secretKey);
+    server.kdfTarget = TARGET;
+    const begins = () => server.requests.filter((r) => r.method === "POST" && /\/rotation$/.test(r.path)).length;
+    const before = begins();
+    // 片付けが保留中のローテーションを確かめた直後に、ほかの端末が取りやめる。
+    const checked = rotationChecks();
+    const release = server.hold((m, p) => m === "GET" && p.endsWith("/rotation"), true);
+    const upgrading = other.upgradeMasterKdf();
+    await vi.waitFor(() => expect(rotationChecks()).toBeGreaterThan(checked));
+    server.rotations.delete(vaultId);
+    release();
+    await upgrading;
+    expect(begins()).toBe(before);
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(1);
+    // ローテーションが無くなったので、第 2 段は切り替えた。
+    expect(server.user(EMAIL).masterGeneration).toBe(1);
+    expect(other.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+
+  it("ほかの端末の切り替えに追従する導出で Worker が止まったら、ロックし、次のロック解除で作り直す", async () => {
+    const { secretKey, vaultId, itemId } = await v1Account();
+    const { client } = crashingClient(derivesTarget);
+    const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, "WebUI", client);
+    server.kdfTarget = TARGET;
+    await login(secretKey);
+    await expect(session.sync()).rejects.toBeDefined();
+    expect(session.locked).toBe(true);
+    await session.unlock(PASSWORD, secretKey);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+
+  it("切り替えのあいだに認証が切れたら、ログインを失敗にして鍵と平文を捨てる", async () => {
+    const { secretKey } = await v1Account();
+    server.kdfTarget = TARGET;
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/account/master-kdf");
+    const api = new ApiClient();
+    const loggingIn = VaultSession.login(api, EMAIL, PASSWORD, secretKey);
+    await vi.waitFor(() => expect(switches()).toHaveLength(1));
+    // アクセストークンもリフレッシュトークンも使えなくなった。
+    server.expireAccessTokens();
+    server.refresh.clear();
+    release();
+    await expect(loggingIn).rejects.toMatchObject({ status: 401 });
+    expect(api.signedIn).toBe(false);
+    expect(server.user(EMAIL).masterGeneration).toBe(0);
+  });
+
+  it("ラップし直す前にほかのタブが鍵の世代を進めていたら、切り替えずに、その Vault の平文を外す", async () => {
+    const { session, vaultId, itemId } = await v1Account();
+    server.kdfTarget = TARGET;
+    // ほかのタブが、この Vault の鍵の世代 2 を確かめた。
+    new KnownRevisions(storageKey(EMAIL)).noteVault(vaultId, 2, server.seq + 100);
+    await session.upgradeMasterKdf();
+    expect(switches()).toHaveLength(0);
+    expect(session.item(vaultId, itemId)?.payload).toBeNull();
+    expect(session.getSnapshot().vaults.find((v) => v.id === vaultId)?.meta).toBeNull();
   });
 });
