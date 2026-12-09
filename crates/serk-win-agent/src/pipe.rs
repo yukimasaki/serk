@@ -79,6 +79,72 @@ pub fn service_pipe_sddl(service_sid: &str) -> Option<String> {
         .then(|| format!("D:P(A;;GA;;;{service_sid})(A;;GA;;;SY)(A;;0x12019b;;;AU)"))
 }
 
+/// パイプの名前を押さえ直す回数の上限（[`hold_with`]）。
+pub const MAX_HOLD_TRIES: usize = 8;
+
+/// 自分でつないだ結果（[`HoldOps::self_connect`]）。
+pub enum SelfConnect<I, H> {
+    /// 押さえられた。
+    Held(H),
+    /// 先にほかのクライアントがつながっていた。インスタンスを返す。
+    Busy(I),
+}
+
+/// 先につながったクライアントの扱い（[`HoldOps::take_client`]）。
+pub enum Taken<I, C> {
+    /// 接続を受け取った（このインスタンスはその接続のものになる）。
+    Conn(C),
+    /// もう切れていた。インスタンスは待ち受けに戻したので、そのまま押さえ直しに使う。
+    Gone(I),
+}
+
+/// [`hold_with`] が使う、パイプの操作（Windows の層が実装する。テストではモック）。
+pub trait HoldOps {
+    /// サーバーのインスタンス。
+    type Inst;
+    /// 押さえたもの（インスタンスと、自分でつないだクライアント）。
+    type Held;
+    /// 先につながったクライアントの接続。
+    type Conn;
+    /// インスタンスを作る。`first` なら `FILE_FLAG_FIRST_PIPE_INSTANCE` を付ける。
+    fn create(&mut self, first: bool) -> Result<Self::Inst, String>;
+    /// 自分でクライアントとしてつなぐ。
+    fn self_connect(
+        &mut self,
+        inst: Self::Inst,
+    ) -> Result<SelfConnect<Self::Inst, Self::Held>, String>;
+    /// 先につながったクライアントの接続を受け取る。
+    fn take_client(&mut self, inst: Self::Inst) -> Result<Taken<Self::Inst, Self::Conn>, String>;
+}
+
+/// パイプの最初のインスタンスを作り、自分でつないで名前を押さえる。
+///
+/// 作ってから自分でつなぐまでのあいだに、ほかのクライアント（再起動を待っていたブリッジなど）が先に
+/// つながったら、その接続を受け取って返し（呼び出し側が処理する）、次のインスタンスを作って押さえ直す。
+/// 受け取った接続が残っているので、そのあいだも名前は空かない。押さえ直しは `max_tries` 回まで。
+pub fn hold_with<O: HoldOps>(
+    ops: &mut O,
+    max_tries: usize,
+) -> Result<(O::Held, Vec<O::Conn>), String> {
+    let mut inst = ops.create(true)?;
+    let mut taken = Vec::new();
+    for _ in 0..max_tries {
+        match ops.self_connect(inst)? {
+            SelfConnect::Held(h) => return Ok((h, taken)),
+            SelfConnect::Busy(i) => match ops.take_client(i)? {
+                Taken::Conn(c) => {
+                    taken.push(c);
+                    inst = ops.create(false)?;
+                }
+                Taken::Gone(i) => inst = i,
+            },
+        }
+    }
+    Err(format!(
+        "パイプの名前を押さえられません（自分の接続が {max_tries} 回とも、先につながったクライアントに取られました）"
+    ))
+}
+
 /// 鍵の作成を直列化する名前付き mutex の名前（同じログオンセッションの中で共有する）。
 pub fn key_provision_mutex_name(sid: &str) -> String {
     format!(r"Local\serk-win-agent-key-provision-{sid}")
@@ -152,6 +218,71 @@ mod tests {
         // user モードのパイプ（serk-agent-<SID>）とは別の名前
         assert!(!pipe_name_for_sid(SVC).eq_ignore_ascii_case(SERVICE_PIPE_NAME));
         assert_eq!(SERVICE_ACCOUNT, format!(r"NT SERVICE\{SERVICE_NAME}"));
+    }
+
+    /// インスタンスを番号で表すモック。`busy` の回数だけ、先にクライアントがつながる。
+    struct MockOps {
+        next: u32,
+        busy: Vec<bool>,
+        created: Vec<(u32, bool)>,
+    }
+
+    impl HoldOps for MockOps {
+        type Inst = u32;
+        type Held = u32;
+        type Conn = u32;
+        fn create(&mut self, first: bool) -> Result<u32, String> {
+            self.next += 1;
+            self.created.push((self.next, first));
+            Ok(self.next)
+        }
+        fn self_connect(&mut self, inst: u32) -> Result<SelfConnect<u32, u32>, String> {
+            if self.busy.is_empty() {
+                Ok(SelfConnect::Held(inst))
+            } else {
+                Ok(SelfConnect::Busy(inst))
+            }
+        }
+        fn take_client(&mut self, inst: u32) -> Result<Taken<u32, u32>, String> {
+            // true：まだつながっている、false：もう切れていた
+            if self.busy.remove(0) {
+                Ok(Taken::Conn(inst))
+            } else {
+                Ok(Taken::Gone(inst))
+            }
+        }
+    }
+
+    fn ops(busy: &[bool]) -> MockOps {
+        MockOps {
+            next: 0,
+            busy: busy.to_vec(),
+            created: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn hold_takes_over_clients_that_connected_first() {
+        // 先につながったクライアントは無い
+        let mut o = ops(&[]);
+        let (held, taken) = hold_with(&mut o, MAX_HOLD_TRIES).unwrap();
+        assert_eq!((held, taken.len()), (1, 0));
+        assert_eq!(o.created, vec![(1, true)]);
+        // 2 回先につながられ、1 回はもう切れていた
+        let mut o = ops(&[true, false, true]);
+        let (held, taken) = hold_with(&mut o, MAX_HOLD_TRIES).unwrap();
+        assert_eq!(taken, vec![1, 2]);
+        assert_eq!(held, 3);
+        // FILE_FLAG_FIRST_PIPE_INSTANCE は最初のインスタンスだけ
+        assert_eq!(o.created, vec![(1, true), (2, false), (3, false)]);
+    }
+
+    #[test]
+    fn hold_gives_up_after_the_limit() {
+        let mut o = ops(&[true; 20]);
+        let e = hold_with(&mut o, 3).err().unwrap();
+        assert!(e.contains("3 回"), "{e}");
+        assert_eq!(o.created.len(), 4);
     }
 
     #[test]
