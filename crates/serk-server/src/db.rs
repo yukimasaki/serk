@@ -531,11 +531,16 @@ pub async fn recorded_kdf_target(pool: &SqlitePool) -> anyhow::Result<Option<Arg
 
 /// 全アカウントの検証子に、`layers` のまだ重ねていない層を重ねる（ADR 0012 の 2-1）。
 ///
+/// 戻り値は、層を重ねたアカウントの数。
+///
 /// 保存してある検証子に Argon2id をもう一度当てるだけで、Auth Key は要らない。アカウントごとに
 /// トランザクションで書くので、途中で止まっても次の起動で残りを重ねる。全アカウントが同じ層の
 /// 数になるまで返らない（呼び出し側は、そのあとで要求を受け付ける）。重ねたら、旧い検証子を
 /// WAL に残さないようチェックポイントする。
-pub async fn apply_verifier_layers(pool: &SqlitePool, layers: &[Argon2Cost]) -> anyhow::Result<()> {
+pub async fn apply_verifier_layers(
+    pool: &SqlitePool,
+    layers: &[Argon2Cost],
+) -> anyhow::Result<usize> {
     let full = i64::try_from(layers.len().saturating_sub(1))?;
     let pending: Vec<(i64, i64)> = sqlx::query_as(
         // 並びより多く重ねた行は、同じ DB を使う別のプロセスが目標を上げたもの。ここでは触らない。
@@ -547,9 +552,10 @@ pub async fn apply_verifier_layers(pool: &SqlitePool, layers: &[Argon2Cost]) -> 
     if pending.is_empty() {
         // 前の起動が、層を重ねたあとチェックポイントの前に止まっていても、旧い検証子を WAL に残さない。
         checkpoint_or_warn(pool, "検証子の層").await;
-        return Ok(());
+        return Ok(0);
     }
     let total = pending.len();
+    let mut layered_rows = 0;
     tracing::info!(
         total,
         "検証子に層を重ねます（終わるまで要求を受け付けません）"
@@ -590,13 +596,43 @@ pub async fn apply_verifier_layers(pool: &SqlitePool, layers: &[Argon2Cost]) -> 
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        layered_rows += 1;
         let done = done + 1;
         if done == total || done % 50 == 0 {
             tracing::info!(done, total, "検証子に層を重ねています");
         }
     }
     checkpoint_or_warn(pool, "検証子の層").await;
-    Ok(())
+    Ok(layered_rows)
+}
+
+const VACUUMED_KEY: &str = "vacuumed_with_secure_delete";
+
+/// DB を作り直し（`VACUUM`）、空きページに残った旧い値を消す（ADR 0012 の 8 節）。
+///
+/// `secure_delete` は、有効にしたあとに消したり置き換えたりした値しかゼロで上書きしない。
+/// 有効にする前の版が残した旧い値（旧い検証子やラップ）は、DB ファイルの空きページに残りうる。
+/// そこで次のときに作り直し、そのあと WAL を切り詰める。
+/// - この版で最初に起動したとき（`server_settings` に印が無いとき。1 回だけ）
+/// - `force`：起動のときに検証子へ層を重ねたとき
+///
+/// 要求を受け付ける前（起動のとき）にだけ呼ぶ。`VACUUM` は DB の大きさに比例して時間がかかる。
+pub async fn vacuum_if_needed(pool: &SqlitePool, force: bool) -> anyhow::Result<bool> {
+    let done: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?")
+            .bind(VACUUMED_KEY)
+            .fetch_optional(pool)
+            .await?;
+    if done.is_some() && !force {
+        return Ok(false);
+    }
+    tracing::info!("DB を作り直し（VACUUM）、空きページに残った旧い値を消します");
+    sqlx::query("VACUUM").execute(pool).await?;
+    let mut tx = begin_write(pool).await?;
+    write_setting(&mut tx, VACUUMED_KEY, &[1]).await?;
+    tx.commit().await?;
+    checkpoint_or_warn(pool, "VACUUM").await;
+    Ok(true)
 }
 
 /// WAL をチェックポイントして切り詰め、旧い値を WAL のファイルに残さない（ADR 0012 の 8 節）。

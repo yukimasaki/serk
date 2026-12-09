@@ -65,18 +65,58 @@ impl AppState {
                 );
             }
         }
+        // 目標を記録する前に、メモリの予算に収まるかを確かめる（記録すると下げられないため）。
+        let budget = settings.kdf_memory_budget_kib;
+        if let Some(target) = settings.kdf_target.filter(|t| t.memory_kib > budget) {
+            anyhow::bail!(
+                "SERK_KDF_TARGET のメモリ（{} KiB）が、鍵の検証に使うメモリの予算（SERK_KDF_MEMORY_BUDGET_MIB、{budget} KiB）を超えています",
+                target.memory_kib
+            );
+        }
         let layers =
             db::pinned_verifier_layers(&pool, settings.verifier_cost, settings.kdf_target).await?;
-        db::apply_verifier_layers(&pool, &layers).await?;
+        let kdf_slots = kdf_concurrency(&settings, &layers)?;
+        let layered = db::apply_verifier_layers(&pool, &layers).await?;
+        db::vacuum_if_needed(&pool, layered > 0).await?;
         Ok(Self {
             pool,
-            kdf_slots: Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent_kdf)),
+            kdf_slots: Arc::new(tokio::sync::Semaphore::new(kdf_slots)),
             settings: Arc::new(settings),
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
             verifier_layers: Arc::new(layers),
         })
     }
+}
+
+/// 登録・ログインで検証子を同時に計算してよい数（ADR 0012 の 2-1）。
+///
+/// 1 回の計算は層を順に当てるので、作業領域の大きさは層のうち最もメモリの大きいもの。
+/// 同時に計算する数 × その大きさが、メモリの予算（`Settings::kdf_memory_budget_kib`）に収まるよう、
+/// `Settings::max_concurrent_kdf` から下げる。1 つでも予算を超えるなら起動しない。
+pub fn kdf_concurrency(settings: &Settings, layers: &[Argon2Cost]) -> anyhow::Result<usize> {
+    let largest = layers
+        .iter()
+        .map(|c| c.memory_kib)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let budget = settings.kdf_memory_budget_kib;
+    let fits = usize::try_from(budget / largest).unwrap_or(usize::MAX);
+    if fits == 0 {
+        anyhow::bail!(
+            "検証子の層のメモリ（{largest} KiB）が、鍵の検証に使うメモリの予算（SERK_KDF_MEMORY_BUDGET_MIB、{budget} KiB）を超えています"
+        );
+    }
+    let slots = settings.max_concurrent_kdf.min(fits);
+    if slots < settings.max_concurrent_kdf {
+        tracing::warn!(
+            slots,
+            configured = settings.max_concurrent_kdf,
+            "メモリの予算に収めるため、鍵の検証を同時に計算する数を下げます"
+        );
+    }
+    Ok(slots)
 }
 
 /// 定期処理を 1 回流す：保持期限を過ぎたゴミ箱のアイテムの完全削除、保持期間を過ぎた

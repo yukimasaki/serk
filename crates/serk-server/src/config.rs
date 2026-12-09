@@ -47,6 +47,8 @@ impl Config {
     /// - `SERK_TRASH_RETENTION_DAYS`：ゴミ箱の保持日数（既定 30、`0` で自動削除しない）
     /// - `SERK_TOMBSTONE_RETENTION_DAYS`：差分同期の削除記録の保持日数（既定 90、`0` で消さない）
     /// - `SERK_MAX_CONCURRENT_KDF`：登録・ログインの鍵検証を同時に計算する数（既定 4）
+    /// - `SERK_KDF_MEMORY_BUDGET_MIB`：登録・ログインの鍵検証の作業領域に使ってよいメモリの合計
+    ///   （既定 1024 MiB）。同時に計算する数をこれに収まるまで下げる
     /// - `SERK_KDF_TARGET`：鍵導出の第 2 段と検証子の目標のコスト（ADR 0012）。
     ///   `<メモリ（KiB）>,<反復回数>,<並列度>` の形（例 `262144,3,1`）。無ければ作り直さない
     pub fn from_env() -> anyhow::Result<Self> {
@@ -92,6 +94,14 @@ impl Config {
                 .ok()
                 .filter(|n| *n > 0)
                 .with_context(|| format!("SERK_MAX_CONCURRENT_KDF の値が不正です: {n}"))?;
+        }
+        if let Some(mib) = get("SERK_KDF_MEMORY_BUDGET_MIB") {
+            settings.kdf_memory_budget_kib = mib
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .and_then(|n| n.checked_mul(1024))
+                .with_context(|| format!("SERK_KDF_MEMORY_BUDGET_MIB の値が不正です: {mib}"))?;
         }
         if let Some(target) = get("SERK_KDF_TARGET").filter(|v| !v.trim().is_empty()) {
             settings.kdf_target = Some(parse_cost(&target).with_context(|| {
@@ -171,7 +181,10 @@ pub struct Settings {
     pub login_max_failures: u32,
     pub login_lockout: Duration,
     /// 登録・ログインで Argon2id を同時に計算する数の上限。超えたら計算の前に 503 を返す。
+    /// 起動のときに、メモリの予算（`kdf_memory_budget_kib`）に収まるまで下げる。
     pub max_concurrent_kdf: usize,
+    /// 登録・ログインの鍵検証の作業領域に使ってよいメモリの合計（KiB、`SERK_KDF_MEMORY_BUDGET_MIB`）。
+    pub kdf_memory_budget_kib: u32,
     /// ゴミ箱のアイテムを自動で完全削除するまでの期間。`None` なら自動では消さない。
     pub trash_retention: Option<Duration>,
     /// 差分同期の削除記録を消すまでの期間。`None` なら消さない。消した範囲より前のカーソルの
@@ -211,6 +224,7 @@ impl Default for Settings {
             login_max_failures: 5,
             login_lockout: Duration::from_secs(60),
             max_concurrent_kdf: 4,
+            kdf_memory_budget_kib: 1024 * 1024,
             trash_retention: Some(Duration::from_secs(DEFAULT_TRASH_RETENTION_DAYS * DAY_SECS)),
             tombstone_retention: Some(Duration::from_secs(
                 DEFAULT_TOMBSTONE_RETENTION_DAYS * DAY_SECS,
@@ -315,6 +329,15 @@ mod tests {
         assert_eq!(config.settings.item_revision_limit, 5);
         assert_eq!(config.settings.trash_retention, None);
         assert_eq!(config.settings.max_concurrent_kdf, 2);
+        assert_eq!(config.settings.kdf_memory_budget_kib, 1024 * 1024);
+        let config = Config::from_lookup(lookup(&[("SERK_KDF_MEMORY_BUDGET_MIB", "256")]));
+        assert!(config.is_ok_and(|c| c.settings.kdf_memory_budget_kib == 256 * 1024));
+        for bad in ["0", "x", "4194304"] {
+            assert!(
+                Config::from_lookup(lookup(&[("SERK_KDF_MEMORY_BUDGET_MIB", bad)])).is_err(),
+                "{bad}"
+            );
+        }
         assert!(Config::from_lookup(lookup(&[("SERK_MAX_CONCURRENT_KDF", "0")])).is_err());
     }
 

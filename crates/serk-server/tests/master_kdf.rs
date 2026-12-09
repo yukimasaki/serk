@@ -1007,3 +1007,99 @@ async fn vault_limit_keeps_switch_within_body_limit() {
     let res = switch(&app, &token, too_long).await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
 }
+
+/// 鍵の検証を同時に計算する数を、メモリの予算に収める。予算を超える目標は記録する前に断る。
+#[tokio::test]
+async fn kdf_concurrency_fits_memory_budget() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let budget = |kib: u32, target: Option<Argon2Cost>| Settings {
+        kdf_memory_budget_kib: kib,
+        max_concurrent_kdf: 4,
+        ..settings(target)
+    };
+    // 層のうち最も大きいのは 1 層目（テスト用の検証子のコスト、64 KiB）。予算 200 KiB → 3 つまで。
+    let state = AppState::new(pool.clone(), budget(200, Some(TARGET)))
+        .await
+        .unwrap();
+    assert_eq!(state.kdf_slots.available_permits(), 3);
+    // 予算に余裕があれば、設定どおり。
+    let state = AppState::new(pool.clone(), budget(1024, Some(TARGET)))
+        .await
+        .unwrap();
+    assert_eq!(state.kdf_slots.available_permits(), 4);
+    // 目標のメモリ（64 KiB）が予算を超えれば、記録せずに断る（記録すると下げられない）。
+    assert!(
+        AppState::new(pool.clone(), budget(48, Some(HIGHER)))
+            .await
+            .is_err()
+    );
+    assert_eq!(db::recorded_kdf_target(&pool).await.unwrap(), Some(TARGET));
+    // 記録した層のメモリが、下げた予算を超えれば起動しない。
+    assert!(AppState::new(pool.clone(), budget(16, None)).await.is_err());
+}
+
+/// `secure_delete` を有効にする前の版が DB ファイルの空きページに残した旧い検証子は、この版で
+/// 起動したとき（と、層を重ねたとき）に DB を作り直して消す。
+#[tokio::test]
+async fn startup_vacuums_values_left_before_secure_delete() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+    let dir = std::env::temp_dir().join(format!(
+        "serk-vacuum-{}-{}",
+        std::process::id(),
+        db::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("v.db");
+    let marker = [0x5au8; 32];
+    let contains = |needle: &[u8]| {
+        ["v.db", "v.db-wal"].iter().any(|f| {
+            std::fs::read(dir.join(f))
+                .map(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+                .unwrap_or(false)
+        })
+    };
+
+    // 旧い版：secure_delete を有効にしていない接続で、検証子を書いてから行を消す（消した領域に
+    // 旧い値が残る）。
+    let old = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .pragma("secure_delete", "OFF"),
+        )
+        .await
+        .unwrap();
+    db::MIGRATOR.run(&old).await.unwrap();
+    sqlx::query(
+        "INSERT INTO users (email, kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt,
+                            verifier, verifier_salt, verifier_memory_kib, verifier_iterations,
+                            verifier_parallelism, created_at)
+         VALUES ('x@example.com', 64, 1, 1, zeroblob(16), ?, zeroblob(16), 64, 1, 1, 0)",
+    )
+    .bind(marker.as_slice())
+    .execute(&old)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM users")
+        .execute(&old)
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&old)
+        .await
+        .unwrap();
+    old.close().await;
+    assert!(contains(&marker), "前提：旧い値が DB ファイルに残っている");
+
+    let pool = db::connect(&format!("sqlite://{}?mode=rw", path.display()))
+        .await
+        .unwrap();
+    AppState::new(pool.clone(), settings(None)).await.unwrap();
+    pool.close().await;
+    assert!(!contains(&marker));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
