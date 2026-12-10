@@ -101,19 +101,18 @@ describe("screenOf", () => {
     expect(unlock.details).toEqual([]);
     const forget = flow("forget");
     expect(forget.heading).toBe("鍵の削除の承認");
-    expect(sentence(forget)).toBe("プログラムが 鍵 2 件の削除を要求しています");
+    expect(sentence(forget)).toBe("プログラムが 本番（prod） を含む 鍵 2 件の削除を要求しています");
     expect(forget.details.map((r) => r.label)).toEqual([
       "コマンド",
       "WSL 側の pid",
       "理由",
-      "承認が要る Vault",
       "鍵",
       "操作",
       "接続元",
     ]);
     const device = flow("device");
     expect(device.heading).toBe("端末鍵での復号の承認");
-    expect(sentence(device)).toBe("プログラムが serk:acc の端末鍵での復号を要求しています");
+    expect(sentence(device)).toBe("プログラムが serk:acc の端末鍵での復号（Secret Key（secret-key））を要求しています");
     expect(device.flow.target).toBe("key");
     expect(device.details.map((r) => r.label)).not.toContain("操作");
   });

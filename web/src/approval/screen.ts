@@ -170,17 +170,26 @@ export function screenOf(view: ShowView): Screen {
     const what = device[1];
     const op = value(fields, "操作");
     const id = value(fields, "端末鍵の ID");
+    const target = value(fields, "対象");
     return {
       kind: "flow",
       heading: `${what}の承認`,
       sensitive,
       flow: { caller: "terminal", target: "key" },
       // 時間付きの承認は端末鍵の ID ごとに効くので、どのアカウントの端末鍵かを 1 文に出す
-      sentence: id !== undefined
-        ? [{ text: `${SUBJECT}が ` }, { text: id, strong: true }, { text: ` の${what}を要求しています` }]
-        : [{ text: `${SUBJECT}が ` }, { text: what, strong: true }, { text: "を要求しています" }],
+      // 同じ端末鍵で何を扱うか（Secret Key か Vault の名前の一覧か）も見分けられるよう、対象も出す
+      sentence: [
+        { text: `${SUBJECT}が ` },
+        ...(id !== undefined ? [{ text: id, strong: true, code: true }, { text: ` の${what}` }] : [{ text: what, strong: true }]),
+        ...(target !== undefined ? [{ text: "（" }, { text: target, strong: true }, { text: "）" }] : []),
+        { text: id !== undefined && target === undefined ? " を要求しています" : "を要求しています" },
+      ],
       fingerprint: null,
-      details: details(fields, op !== undefined && what.endsWith(op) ? ["操作"] : [], ["端末鍵の ID", "鍵"]),
+      details: details(
+        fields,
+        ["端末鍵の ID", "対象", ...(op !== undefined && what.endsWith(op) ? ["操作"] : [])],
+        ["鍵"],
+      ),
       scope,
       notice: null,
     };
@@ -189,6 +198,7 @@ export function screenOf(view: ShowView): Screen {
   // 預けた鍵の削除（engine.rs の forget_prompt_text）
   if (view.heading === "預けた鍵の削除を承認しますか" && texts.length === 0) {
     const count = value(fields, "消す鍵の数");
+    const guarded = value(fields, "承認が要る Vault");
     if (count === undefined) {
       return table();
     }
@@ -197,9 +207,16 @@ export function screenOf(view: ShowView): Screen {
       heading: "鍵の削除の承認",
       sensitive,
       flow: { caller: "terminal", target: "key" },
-      sentence: [{ text: `${SUBJECT}が 鍵 ` }, { text: `${count} 件`, strong: true }, { text: "の削除を要求しています" }],
+      // 承認が要るのは高機密の Vault の鍵を消すときなので、その Vault の名前も出す
+      sentence: [
+        { text: `${SUBJECT}が ` },
+        ...(guarded !== undefined ? [{ text: guarded, strong: true }, { text: " を含む " }] : []),
+        { text: "鍵 " },
+        { text: `${count} 件`, strong: true },
+        { text: "の削除を要求しています" },
+      ],
       fingerprint: null,
-      details: details(fields, ["消す鍵の数"], ["鍵"]),
+      details: details(fields, ["消す鍵の数", "承認が要る Vault"], ["鍵"]),
       scope,
       notice: null,
     };
