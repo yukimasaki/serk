@@ -157,6 +157,14 @@ export type ApiClientOptions = {
   onTokens?: (tokens: SessionTokens | null) => void;
 };
 
+/** サーバの応答の形が、期待したものと違う（プロキシのエラーの画面など）。 */
+export class MalformedResponseError extends Error {
+  constructor(what: string) {
+    super(`サーバの応答（${what}）の形が違います`);
+    this.name = "MalformedResponseError";
+  }
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -179,6 +187,8 @@ type RequestOptions = {
   continuation?: string;
   /** 認証が要らない API（登録・ログインなど）。 */
   anonymous?: boolean;
+  /** 通信を中止するためのシグナル。 */
+  signal?: AbortSignal;
 };
 
 const API = "/api/v1";
@@ -267,6 +277,7 @@ export class ApiClient {
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
       cache: "no-store",
       credentials: this.credentials,
+      signal: opts.signal,
     });
   }
 
@@ -344,11 +355,39 @@ export class ApiClient {
   }
 
   /** 新しく登録するときの第 2 段の目標（設定が無ければ `null`）。 */
-  async registrationParams(): Promise<KdfCost | null> {
-    const res = await this.request<{ master_kdf_target: KdfCost | null }>("GET", "/auth/registration-params", {
-      anonymous: true,
-    });
-    return res.master_kdf_target ?? null;
+  /**
+   * 新しく登録するときの第 2 段の目標。`registration-params` を知らない古いサーバ（404）では、CLI と
+   * 同じく第 2 段なし（`null`）として扱う（事前の確かめと登録で、古いサーバの扱いをそろえる）。
+   */
+  async registrationParams(signal?: AbortSignal): Promise<KdfCost | null> {
+    try {
+      const res = await this.request<unknown>("GET", "/auth/registration-params", {
+        anonymous: true,
+        signal,
+      });
+      // 200 でも、目標（明示の `null` か、コストの形）が入っていなければ、登録できると確かめられたとは
+      // みなさない（プロキシが HTML を返したときなど。本文は空のオブジェクトとして読まれる）。
+      const target =
+        typeof res === "object" && res !== null && "master_kdf_target" in res
+          ? (res as { master_kdf_target: unknown }).master_kdf_target
+          : undefined;
+      if (target === null) return null;
+      if (
+        typeof target === "object" &&
+        target !== null &&
+        ["memory_kib", "iterations", "parallelism"].every((k) =>
+          Number.isInteger((target as Record<string, unknown>)[k]),
+        )
+      ) {
+        return target as KdfCost;
+      }
+      throw new MalformedResponseError("registration-params");
+    } catch (err) {
+      // 第 2 段を知らない serk-server は、知らない route に `{"error":"not_found"}` の 404 を返す。
+      // プロキシの 404（HTML など）は、登録できると確かめたことにしない。
+      if (err instanceof ApiError && err.status === 404 && err.code === "not_found") return null;
+      throw err;
+    }
   }
 
   /** `masterKdf` はサーバに目標があるときだけ付ける（無ければ v1 で作る）。 */

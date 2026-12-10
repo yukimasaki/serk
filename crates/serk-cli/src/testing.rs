@@ -107,6 +107,11 @@ pub struct TestServer {
 
 impl TestServer {
     pub fn start() -> Self {
+        Self::start_with(serk_server::config::Settings::for_tests())
+    }
+
+    /// 設定を変えたサーバを起動する（登録を閉じたサーバなど）。
+    pub fn start_with(settings: serk_server::config::Settings) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -114,12 +119,9 @@ impl TestServer {
             .unwrap();
         let (url, pool) = rt.block_on(async {
             let pool = serk_server::db::connect_in_memory().await.unwrap();
-            let state = serk_server::AppState::new(
-                pool.clone(),
-                serk_server::config::Settings::for_tests(),
-            )
-            .await
-            .unwrap();
+            let state = serk_server::AppState::new(pool.clone(), settings)
+                .await
+                .unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             tokio::spawn(async move {

@@ -16,6 +16,8 @@
 import {
   ApiClient,
   ApiError,
+  MalformedResponseError,
+  type KdfCost,
   type KdfParams,
   type MasterKdf,
   type RotationPiece,
@@ -155,6 +157,7 @@ function isRollback(known: Known | undefined, next: ServerItem): boolean {
 
 /** 認証まわりの API のエラーを、利用者に見せる文にする。 */
 export function describeAuthError(err: unknown): string {
+  if (err instanceof RegistrationNotSentError) return describeAuthError(err.cause);
   if (err instanceof UserError || err instanceof WasmLoadError || err instanceof KdfUnavailableError) {
     return err.message;
   }
@@ -181,6 +184,7 @@ export function describeAuthError(err: unknown): string {
     }
   }
   if (err instanceof TypeError) return "サーバに接続できません。";
+  if (err instanceof MalformedResponseError) return "サーバから想定しない応答が返りました。しばらくしてからやり直してください。";
   return "エラーが発生しました。";
 }
 
@@ -254,6 +258,56 @@ export function newSecretKey(): string {
 }
 
 /**
+ * このサーバで新しいアカウントを登録できるかを、Secret Key を作る前に確かめる（ADR 0016 の 1-1）。
+ *
+ * 登録を閉じたサーバは 403 `registration_closed` を返すので、そのまま投げる。`registration-params` を
+ * 知らない古いサーバ（404）は、`ApiClient.registrationParams` が第 2 段なしとして返すので、登録できる
+ * ものとして扱う（`registerAccount` も同じ扱いで登録する）。
+ */
+export async function checkSignupsOpen(
+  api: ApiClient,
+  { signal, timeoutMs = SIGNUPS_CHECK_TIMEOUT_MS }: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<KdfCost | null> {
+  // 応答が返らないまま待ち続けると、利用者は登録の画面でやり直せない。時間で切り、通信も中止する
+  // （残った通信が同じオリジンの接続の枠を使い続けないように）。呼び出し元の中止（画面を離れた）にも従う。
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  signal?.addEventListener("abort", abort);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await api.registrationParams(controller.signal);
+  } catch (err) {
+    if (timedOut) throw new UserError(SIGNUPS_CHECK_TIMEOUT);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+/** 登録できるかの確かめを待つ上限。 */
+export const SIGNUPS_CHECK_TIMEOUT_MS = 15_000;
+const SIGNUPS_CHECK_TIMEOUT = "サーバから応答がありません。しばらくしてからやり直してください。";
+
+/**
+ * 登録の第 2 段の目標が、serk-core の範囲に入っているかを確かめる（ADR 0012 の 2-2）。範囲の外なら
+ * `UserError`。WASM を読み込んだあとに呼ぶ。
+ */
+export function checkRegistrationTarget(target: KdfCost | null): void {
+  if (target !== null && (!isCost(target) || !costChecks().master(target))) throw new UserError(COST_OUT_OF_RANGE);
+}
+
+/** 登録を閉じたサーバの断り（403 `registration_closed`）か。 */
+export function isRegistrationClosed(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 403 && err.code === "registration_closed";
+}
+
+/**
  * 利用者が保管した Secret Key で、新しいアカウントを登録する。
  *
  * 第 1 段の KDF のコストは、サーバが `kdf-params` で返す既定の値に合わせ、ソルトはここで新しく作る。
@@ -272,13 +326,45 @@ export async function registerAccount(
   secretKey: string,
   client: KeyringClient = keyringClient(),
 ): Promise<void> {
+  // 登録の API の結果が分からない失敗と、送る前の失敗（確かめ・鍵導出など）を分ける。送る前の
+  // 失敗では、登録されていないと言えるので、画面は Secret Key を作り直せる状態に戻してよい。
+  let registering = false;
+  try {
+    await registerOnce(api, email, password, secretKey, client, () => {
+      registering = true;
+    });
+  } catch (err) {
+    if (!registering) throw new RegistrationNotSentError(err);
+    throw err;
+  }
+}
+
+/**
+ * `registerAccount` の中で、登録の API を送る前に失敗した。`cause` が元のエラー。
+ * 登録の要求は送っていないので、アカウントは作られていない。
+ */
+export class RegistrationNotSentError extends Error {
+  constructor(readonly cause: unknown) {
+    super("登録の要求を送る前に失敗しました");
+    this.name = "RegistrationNotSentError";
+  }
+}
+
+async function registerOnce(
+  api: ApiClient,
+  email: string,
+  password: string,
+  secretKey: string,
+  client: KeyringClient,
+  sending: () => void,
+): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     const defaults = await api.kdfParams(email);
     const target = await api.registrationParams();
     await loadWasm();
     let masterKdf: MasterKdf | null = null;
     if (target !== null) {
-      if (!isCost(target) || !costChecks().master(target)) throw new UserError(COST_OUT_OF_RANGE);
+      checkRegistrationTarget(target);
       masterKdf = {
         memory_kib: target.memory_kib,
         iterations: target.iterations,
@@ -292,6 +378,7 @@ export async function registerAccount(
       const { encoded } = await takeAuthKey(stage);
       // この端末で Master Key を導出できることを、登録の前に確かめる。
       (await stage.keyring(masterArgs(masterKdf))).free();
+      sending();
       await api.register(email, kdf, encoded, masterKdf);
       return;
     } catch (err) {

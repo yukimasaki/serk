@@ -48,6 +48,8 @@ const sameCost = (a: KdfCost | null, b: KdfCost | null) =>
 export class FakeServer {
   /** テストでは軽い Argon2id のコストを返す。 */
   kdf = { memory_kib: 64, iterations: 1, parallelism: 1 };
+  /** 登録を受け付けるか（`SERK_SIGNUPS_ALLOWED`）。 */
+  signupsAllowed = true;
   /** 第 2 段の目標（`SERK_KDF_TARGET`）。`null` は設定なし。 */
   kdfTarget: KdfCost | null = null;
   /** 切り替えで預けたラップ（Vault の ID ごと。預けたときのパラメータと一緒に持つ）。 */
@@ -212,6 +214,10 @@ export class FakeServer {
     if (path === "/auth/kdf-params" && method === "POST") {
       const user = this.users.get(String(b.email));
       return json(200, user?.kdf ?? { ...this.kdf, salt: "AAAAAAAAAAAAAAAAAAAAAA" });
+    }
+    // 実物と同じく、登録を閉じていれば（`SERK_SIGNUPS_ALLOWED=false`）どちらも 403 で断る。
+    if ((path === "/auth/registration-params" || path === "/auth/register") && !this.signupsAllowed) {
+      return json(403, { error: "registration_closed" });
     }
     if (path === "/auth/registration-params" && method === "GET") {
       return json(200, { master_kdf_target: this.kdfTarget });

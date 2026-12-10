@@ -32,6 +32,7 @@ function type(label: string | RegExp, value: string) {
 async function registerAndLogin(): Promise<string> {
   render(<App />);
   fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+  await screen.findByLabelText("メールアドレス");
   type("メールアドレス", "user@example.com");
   type("マスターパスワード", "correct horse battery");
   type("マスターパスワード（確認）", "correct horse battery");
@@ -138,9 +139,89 @@ describe("App", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("いずれかが正しくありません");
   });
 
+  it("登録を閉じたサーバでは、登録の画面を開いた時点で入力欄を出さず、Secret Key を作らない", async () => {
+    server.signupsAllowed = false;
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    expect(screen.getByRole("status")).toHaveTextContent("確認中…");
+    expect(screen.getByRole("button", { name: "ログイン" })).toBeEnabled();
+    expect(await screen.findByText("このサーバはアカウントの登録を受け付けていません。")).toBeInTheDocument();
+    expect(screen.queryByLabelText("マスターパスワード")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("secret-key")).not.toBeInTheDocument();
+    expect(server.requests.some((r) => r.path.endsWith("/auth/register"))).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    expect(await screen.findByRole("heading", { name: "ログイン" })).toBeInTheDocument();
+  });
+
+  it("画面を開いたあとに登録が閉じられたら、［次へ］で確かめ直して Secret Key を作らない", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    server.signupsAllowed = false;
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(await screen.findByText("このサーバはアカウントの登録を受け付けていません。")).toBeInTheDocument();
+    expect(screen.queryByTestId("secret-key")).not.toBeInTheDocument();
+  });
+
+  it("［次へ］を続けて押しても、確かめと Secret Key の作成は 1 回だけ", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    const checks = () => server.requests.filter((r) => r.path.endsWith("/auth/registration-params")).length;
+    const before = checks();
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(screen.getByLabelText("マスターパスワード")).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "確認中…" }));
+    const shown = (await screen.findByTestId("secret-key")).textContent;
+    expect(checks() - before).toBe(1);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("secret-key").textContent).toBe(shown);
+  });
+
+  it("登録できるかを確かめられなかったときは、Secret Key を作らずにエラーを出す", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    server.failNext((_m, p) => p.endsWith("/auth/registration-params"), "network");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("サーバに接続できません");
+    expect(screen.queryByTestId("secret-key")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(await screen.findByTestId("secret-key")).toBeInTheDocument();
+  });
+
+  it("登録の要求を送る前に失敗したときは、［戻る］で入力に戻れる", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    await screen.findByTestId("secret-key");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
+    server.failNext((_m, p) => p.endsWith("/auth/registration-params"), "server");
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByRole("alert");
+    expect(server.requests.some((r) => r.path.endsWith("/auth/register"))).toBe(false);
+    expect(screen.getByRole("button", { name: "戻る" })).toBeInTheDocument();
+  });
+
   it("登録の前に Secret Key を表示し、応答が失われても同じ Secret Key で登録をやり直せる", async () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
     type("メールアドレス", "user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("マスターパスワード（確認）", "correct horse battery");
@@ -373,6 +454,7 @@ describe("App", () => {
   it("登録されなかったと確定した失敗（400）では、入力画面に戻ってメールアドレスを直せる", async () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
     type("メールアドレス", `${"a".repeat(250)}@example.com`);
     type("マスターパスワード", "correct horse battery");
     type("マスターパスワード（確認）", "correct horse battery");

@@ -9,6 +9,7 @@ import {
   ROTATION_REVISIONS_PAGE,
   UserError,
   VaultSession,
+  checkSignupsOpen,
   describeAuthError,
   newSecretKey,
   registerAccount,
@@ -1230,5 +1231,59 @@ describe("describeAuthError", () => {
   it("登録を閉じたサーバの 403 を、登録を受け付けていないと伝える", () => {
     const err = new ApiError(403, { error: "registration_closed" });
     expect(describeAuthError(err)).toBe("このサーバはアカウントの登録を受け付けていません。");
+  });
+});
+
+describe("checkSignupsOpen", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("応答が返らなければ、時間で切ってエラーにする", async () => {
+    vi.useFakeTimers();
+    let sent: AbortSignal | undefined;
+    const api = {
+      registrationParams: (signal?: AbortSignal) =>
+        new Promise<never>((_, reject) => {
+          sent = signal;
+          signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        }),
+    } as unknown as ApiClient;
+    const check = checkSignupsOpen(api, { timeoutMs: 1000 });
+    const assertion = expect(check).rejects.toThrow(UserError);
+    await vi.advanceTimersByTimeAsync(1000);
+    await assertion;
+    expect(sent?.aborted).toBe(true);
+    expect(describeAuthError(await check.catch((e: unknown) => e))).toContain("応答がありません");
+  });
+
+  it("古いサーバ（404）は登録できるものとして扱い、閉じたサーバ（403）は投げる", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(JSON.stringify({ error: "not_found" }), { status: 404 })));
+    const api = new ApiClient();
+    await expect(checkSignupsOpen(api)).resolves.toBeNull();
+    // 登録も、古いサーバでは第 2 段なしで進める（事前の確かめと同じ扱い）。
+    await expect(api.registrationParams()).resolves.toBeNull();
+    vi.unstubAllGlobals();
+    const closed = {
+      registrationParams: () => Promise.reject(new ApiError(403, { error: "registration_closed" })),
+    } as unknown as ApiClient;
+    await expect(checkSignupsOpen(closed)).rejects.toMatchObject({ status: 403, code: "registration_closed" });
+  });
+});
+
+describe("registrationParams の応答の形", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("200 でも目標が入っていなければ、登録できると確かめられたとみなさない", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response("<html>maintenance</html>", { status: 200 })));
+    const err = await checkSignupsOpen(new ApiClient()).catch((e: unknown) => e);
+    expect(describeAuthError(err)).toContain("想定しない応答");
+  });
+
+  it("明示の null は第 2 段なし", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(JSON.stringify({ master_kdf_target: null }), { status: 200 })));
+    await expect(new ApiClient().registrationParams()).resolves.toBeNull();
   });
 });

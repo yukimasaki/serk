@@ -1,4 +1,4 @@
-import { useId, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { Alert } from "@/components/m3e/alert";
 import { Button } from "@/components/m3e/button";
 import { Card } from "@/components/m3e/card";
@@ -6,7 +6,16 @@ import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
 import { ApiError, type ApiClient } from "../api/client";
 import { loadWasm } from "../wasm";
-import { VaultSession, describeAuthError, newSecretKey, registerAccount } from "../vault/session";
+import {
+  VaultSession,
+  checkRegistrationTarget,
+  checkSignupsOpen,
+  describeAuthError,
+  isRegistrationClosed,
+  newSecretKey,
+  registerAccount,
+  RegistrationNotSentError,
+} from "../vault/session";
 import { CopyButton } from "./CopyButton";
 
 type Mode = "login" | "register";
@@ -200,8 +209,6 @@ function RegisterFlow({
   const [confirm, setConfirm] = useState("");
   const [secretKey, setSecretKey] = useState<string | null>(null);
   const [stored, setStored] = useState(false);
-  /** 登録を一度でも送った。 */
-  const [attempted, setAttempted] = useState(false);
   /**
    * 登録されたかどうかが分からない失敗（通信の失敗・サーバのエラー）があった。この Secret Key で
    * 登録が済んでいるかもしれないので、入力画面に戻して Secret Key を作り直させない。
@@ -210,11 +217,48 @@ function RegisterFlow({
   const [alreadyRegistered, setAlreadyRegistered] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * 登録できるか。`checking` は画面を開いたときの確認の応答待ちで、入力欄を出さない。`closed` は
+   * サーバが登録を閉じている（403 `registration_closed`）。確かめられなかった（通信の失敗など）ときは
+   * `open` にして入力欄を出し、［次へ］でもう一度確かめる。
+   */
+  const [signups, setSignups] = useState<"checking" | "open" | "closed">("checking");
+  /** ［次へ］の処理中（確認から Secret Key の表示まで）。多重に始めない。 */
+  const [preparing, setPreparing] = useState(false);
+  /** 同じ描画のあいだに 2 回押されても、2 回目を止める（state は次の描画まで変わらないため）。 */
+  const preparingRef = useRef(false);
+  /** 画面を離れたら、確かめの通信を中止する。 */
+  const unmounted = useRef(new AbortController());
+  useEffect(() => {
+    const controller = new AbortController();
+    unmounted.current = controller;
+    return () => controller.abort();
+  }, []);
   const titleId = useId();
   const storedId = useId();
 
+  // 画面を開いたときに、登録できるかを確かめる。確かめられなかった（通信の失敗など）ときは入力欄を
+  // 出しておき、［次へ］でもう一度確かめる。
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    checkSignupsOpen(api, { signal: controller.signal }).then(
+      () => {
+        if (active) setSignups("open");
+      },
+      (err: unknown) => {
+        if (active) setSignups(isRegistrationClosed(err) ? "closed" : "open");
+      },
+    );
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [api]);
+
   const next = async (e: FormEvent) => {
     e.preventDefault();
+    if (preparingRef.current) return;
     if (password.length < MIN_PASSWORD_LENGTH) {
       setError(`マスターパスワードは ${MIN_PASSWORD_LENGTH} 文字以上にしてください。`);
       return;
@@ -224,11 +268,22 @@ function RegisterFlow({
       return;
     }
     setError(null);
+    preparingRef.current = true;
+    setPreparing(true);
     try {
+      // Secret Key を作る前に、登録できるかを確かめ直す（画面を開いたあとに閉じられたときのため）。
+      const target = await checkSignupsOpen(api, { signal: unmounted.current.signal });
+      if (unmounted.current.signal.aborted) return;
       await loadWasm();
+      // 第 2 段の目標がこの端末で扱える範囲かも、Secret Key を作る前に確かめる（登録の直前にも確かめ直す）。
+      checkRegistrationTarget(target);
       setSecretKey(newSecretKey());
     } catch (err) {
-      setError(describeAuthError(err));
+      if (isRegistrationClosed(err)) setSignups("closed");
+      else setError(describeAuthError(err));
+    } finally {
+      preparingRef.current = false;
+      setPreparing(false);
     }
   };
 
@@ -237,8 +292,9 @@ function RegisterFlow({
     if (!secretKey) return;
     setBusy(true);
     setError(null);
-    const retry = attempted;
-    setAttempted(true);
+    // 前の試みの結果が分からないときだけ、409 を「前回の登録が済んでいたかもしれない」と読む
+    // （送る前に失敗した試みや、断られたと分かっている試みのあとの 409 は、ほかのアカウントの重複）。
+    const retry = uncertain;
     try {
       await registerAccount(api, email.trim(), password, secretKey);
       setPassword("");
@@ -252,13 +308,52 @@ function RegisterFlow({
       } else {
         // 4xx は、サーバが登録を断ったと確定している（初回の 409 は、ほかの登録が先にある）。
         // 通信の失敗と 5xx は、登録されたかどうかが分からない。
-        const rejected = err instanceof ApiError && err.status >= 400 && err.status < 500;
+        // 登録の要求を送る前の失敗（RegistrationNotSentError）も、登録されていないと言える。
+        const rejected =
+          err instanceof RegistrationNotSentError ||
+          (err instanceof ApiError && err.status >= 400 && err.status < 500);
         if (!rejected) setUncertain(true);
         setError(describeAuthError(err));
       }
       setBusy(false);
     }
   };
+
+  if (signups === "checking" && !secretKey) {
+    return (
+      <section className={formClass} aria-labelledby={titleId}>
+        <FormTitle id={titleId}>アカウントを作成</FormTitle>
+        {messages}
+        <p role="status" className="text-body-large text-on-surface-variant">
+          確認中…
+        </p>
+        <FormActions
+          alt={
+            <Button type="button" variant="text" onClick={onSwitch}>
+              ログイン
+            </Button>
+          }
+        >
+          {null}
+        </FormActions>
+      </section>
+    );
+  }
+
+  if (signups === "closed" && !secretKey) {
+    return (
+      <section className={formClass} aria-labelledby={titleId}>
+        <FormTitle id={titleId}>アカウントを作成</FormTitle>
+        {messages}
+        <ErrorMessage>このサーバはアカウントの登録を受け付けていません。</ErrorMessage>
+        <FormActions>
+          <Button type="button" className="w-full" onClick={onSwitch}>
+            ログイン
+          </Button>
+        </FormActions>
+      </section>
+    );
+  }
 
   if (secretKey) {
     return (
@@ -295,7 +390,6 @@ function RegisterFlow({
                 onClick={() => {
                   setSecretKey(null);
                   setStored(false);
-                  setAttempted(false);
                   setError(null);
                 }}
               >
@@ -322,9 +416,12 @@ function RegisterFlow({
     <form className={formClass} onSubmit={next} aria-labelledby={titleId}>
       <FormTitle id={titleId}>アカウントを作成</FormTitle>
       {messages}
-      <EmailInput value={email} onChange={onEmailChange} />
-      <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="new-password" />
-      <PasswordInput label="マスターパスワード（確認）" value={confirm} onChange={setConfirm} autoComplete="new-password" />
+      {/* 確かめのあいだは入力を変えさせない（確かめる前の値で Secret Key の画面に進むため）。 */}
+      <fieldset disabled={preparing} className="contents">
+        <EmailInput value={email} onChange={onEmailChange} />
+        <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="new-password" />
+        <PasswordInput label="マスターパスワード（確認）" value={confirm} onChange={setConfirm} autoComplete="new-password" />
+      </fieldset>
       {error && <ErrorMessage>{error}</ErrorMessage>}
       <FormActions
         alt={
@@ -333,8 +430,8 @@ function RegisterFlow({
           </Button>
         }
       >
-        <Button type="submit" className="w-full">
-          次へ
+        <Button type="submit" className="w-full" disabled={preparing}>
+          {preparing ? "確認中…" : "次へ"}
         </Button>
       </FormActions>
     </form>

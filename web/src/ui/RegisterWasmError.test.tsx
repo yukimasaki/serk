@@ -19,6 +19,7 @@ describe("新規登録で WASM の読み込みに失敗したとき", () => {
     vi.mocked(wasm.loadWasm).mockRejectedValueOnce(new wasm.WasmLoadError());
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
     fireEvent.change(screen.getByLabelText("メールアドレス"), { target: { value: "user@example.com" } });
     fireEvent.change(screen.getByLabelText("マスターパスワード"), { target: { value: "correct horse battery" } });
     fireEvent.change(screen.getByLabelText("マスターパスワード（確認）"), { target: { value: "correct horse battery" } });
