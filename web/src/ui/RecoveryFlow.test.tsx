@@ -112,7 +112,10 @@ it("確定後にログインをキャンセルしても、再設定済みと表�
   await screen.findByRole("heading", { name: "マスターパスワードを再設定" });
   enterPassword();
 
-  expect(await screen.findByRole("alertdialog")).toHaveTextContent("マスターパスワードを再設定しました");
+  expect(await screen.findByRole("alertdialog")).toHaveAccessibleName(
+    "マスターパスワードを再設定しました。このブラウザで初めてのアカウントです。続けますか？",
+  );
+  expect(screen.getByRole("button", { name: "ログインして同期" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "ログインをキャンセル" }));
   await screen.findByRole("heading", { name: "マスターパスワードを再設定しました" });
   expect(api.signedIn).toBe(false);

@@ -490,12 +490,6 @@ const CONFIRM_TEXT: Record<AccountConfirmation, { title: string; action: string 
   changed: { title: "前にログインしたアカウントと違います。別のアカウントとして使いますか？", action: "別のアカウントとして使う" },
 };
 
-const RECOVERY_CONFIRM_DETAIL: Record<AccountConfirmation, string> = {
-  rebuild: "今回の同期ではデータの巻き戻しを検出できません。",
-  newAccount: "この端末で初めてのアカウントです。",
-  changed: "前回とは別のアカウントです。",
-};
-
 /**
  * 同期を始める前の確かめ。この端末に、このアカウントの巻き戻しの検出の記録が無いまま始めるときと、前に
  * ログインしたアカウントと違う `account_id` が返ったときに出す（ADR 0016 の 3-3）。
@@ -510,7 +504,7 @@ export function AccountConfirmForm({ kind, onAnswer, afterRecovery = false }: {
   return (
     <div className={formClass} role="alertdialog" aria-labelledby={titleId}>
       <FormTitle id={titleId}>
-        {afterRecovery ? `マスターパスワードを再設定しました。${RECOVERY_CONFIRM_DETAIL[kind]}` : text.title}
+        {afterRecovery ? `マスターパスワードを再設定しました。${text.title}` : text.title}
       </FormTitle>
       <FormActions
         alt={
