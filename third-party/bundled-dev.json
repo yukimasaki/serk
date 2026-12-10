@@ -1,0 +1,4 @@
+{
+  "web": ["rolldown", "tailwindcss", "vite"],
+  "extension": ["@wxt-dev/browser", "rolldown", "tailwindcss", "vite", "wxt"]
+}

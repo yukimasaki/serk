@@ -1,0 +1,23 @@
+# cargo audit（.github/workflows/audit.yml）の設定（#156）。
+#
+# 無視する advisory には、なぜ serk に影響が無いか（または、なぜ今は上げられないか）と、
+# 何が起きたら消すかを書く。理由の無いものは入れない。
+
+[advisories]
+ignore = [
+    # rsa 0.9 の Marvin Attack（秘密鍵の演算の時間の差から、秘密鍵が漏れうる）。
+    # serk-win-agent が rsa を使うのは、Windows Hello の公開鍵で承認の署名を確かめる所だけで
+    # （crates/serk-win-agent/src/approval.rs の ApprovalKey::verify）、本番のコードは秘密鍵の演算をしない。
+    # 秘密鍵で署名するのはテストの中だけ。直った rsa 0.10 は Rust 1.87 以上が要り、最低 Rust バージョン（1.85）を超える。
+    # 最低 Rust バージョンを 1.87 以上に上げたら、rsa 0.10 に上げてこの行を消す。
+    "RUSTSEC-2023-0071",
+
+    # libsqlite3-sys 0.30（sqlx 0.8 が同梱する SQLite 3.46）で、ページの大きさの違う -wal のファイルと
+    # 一緒に DB を開くと、初期化していないメモリを返しうる（CVE-2026-119375）。
+    # 攻める側は、serk-server の DB のファイルと -wal のファイルを書き換えられる必要がある。serk-server は
+    # 運用する人が SERK_DATABASE_URL で指した DB しか開かず、そのファイルへ書ける相手は、もともと DB を直接読み書きできる。
+    # serk-cli が sqlx を使うのはテストの中だけ（dev-dependencies）。
+    # 直った libsqlite3-sys 0.39 を使う sqlx 0.9 は Rust 1.94 以上が要り、最低 Rust バージョン（1.85）を超える。
+    # sqlx 0.9 に上げたら、この行を消す。
+    "RUSTSEC-2026-0459",
+]
