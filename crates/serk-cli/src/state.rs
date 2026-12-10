@@ -141,6 +141,10 @@ impl Home {
             if disk.server == account.server && disk.email == account.email {
                 account.kdf_known = disk.kdf_known;
                 account.kdf_candidate = disk.kdf_candidate;
+                // 控えたアカウントの ID も、手元の写しが古くて持っていなければ残す。
+                if account.account_id.is_none() {
+                    account.account_id = disk.account_id;
+                }
             }
         }
         self.write(ACCOUNT, &account)
@@ -368,6 +372,17 @@ impl Home {
         let _guard = self.lock(SESSION_LOCK)?;
         self.remove(SESSION)
     }
+
+    /// ディスクのセッションが `session_id` のものなら消す（セッションのロックの中で比べる）。
+    pub fn remove_session_if(&self, session_id: &str) -> anyhow::Result<bool> {
+        let _guard = self.lock(SESSION_LOCK)?;
+        match self.load_session() {
+            Ok(Some(s)) if s.session_id == session_id => self.remove(SESSION),
+            Ok(_) => Ok(false),
+            // 読めない（壊れた）セッションは、今までどおり消す。
+            Err(_) => self.remove(SESSION),
+        }
+    }
 }
 
 /// [`Home::lock_cache`] などのロック。ドロップで外れる。
@@ -548,6 +563,10 @@ pub struct Account {
     /// 印とポリシーのずれを `serk agent status` で知らせるのに使う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_marks: Option<PolicyMarks>,
+    /// サーバのアカウントの ID（`GET /account` の `account_id`、ADR 0016 の 3-3）。オンラインで解錠
+    /// したときに控え、違う ID が返ったら同期を止める。`GET /account` の無いサーバでは `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 /// 高機密の印から作って適用したポリシーの控え（[`Account::policy_marks`]）。

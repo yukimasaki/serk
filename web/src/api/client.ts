@@ -485,6 +485,29 @@ export class ApiClient {
     this.setTokens(tokens);
   }
 
+  /**
+   * 保留中のログインの承認を 1 回問い合わせる（`POST /auth/login/poll`、拡張のログイン。ADR 0015 の 3-2）。
+   * 承認されていればトークンを使い始めて `approved`。間隔より早ければ `slowDown`。拒否・期限切れは 410 の
+   * `ApiError`。
+   */
+  async pollLogin(pending: PendingLogin): Promise<"pending" | "slowDown" | "approved"> {
+    let res: TokenResponse | { status: string };
+    try {
+      res = await this.request<TokenResponse | { status: string }>("POST", "/auth/login/poll", {
+        body: pendingRef(pending),
+        anonymous: true,
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429 && err.code === "slow_down") return "slowDown";
+      throw err;
+    }
+    if ("access_token" in res) {
+      this.setTokens(res);
+      return "approved";
+    }
+    return "pending";
+  }
+
   /** 復旧コードで保留中のログインを終え、トークンを使い始める。 */
   async recoveryLogin(pending: PendingLogin, recoveryCode: string): Promise<void> {
     const tokens = await this.request<TokenResponse>("POST", "/auth/login/recovery", {

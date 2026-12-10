@@ -327,6 +327,25 @@ struct Switched {
     master_key_generation: i64,
 }
 
+/// `GET /account` の応答（ADR 0016 の 3-3）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccountInfo {
+    /// アカウントの外向きの ID（16 バイトの base64url）。登録で作られ、変わらない。
+    pub account_id: String,
+    pub email: String,
+    pub master_key_generation: i64,
+    /// 登録したパスキーの数。
+    pub passkeys: i64,
+}
+
+/// `POST /account/password` の応答。`session` は、この端末の新しいセッション（元のセッションは
+/// サーバが失効させた）。
+#[derive(Deserialize)]
+pub struct PasswordChanged {
+    pub master_key_generation: i64,
+    pub session: Session,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RevisionDto {
     pub revision_number: i64,
@@ -537,7 +556,9 @@ impl Client {
         Ok(())
     }
 
-    pub fn login(&self, email: &str, auth_key: &str, device_name: &str) -> ApiResult<Session> {
+    /// Auth Key でログインする。パスキーを登録したアカウントは、トークンの代わりに保留中のログイン
+    /// （202）を返すので、[`Client::poll_login`] か [`Client::recovery_login`] で終える（ADR 0015 の 3-2）。
+    pub fn login(&self, email: &str, auth_key: &str, device_name: &str) -> ApiResult<LoginOutcome> {
         #[derive(Serialize)]
         struct Req<'a> {
             email: &'a str,
@@ -550,8 +571,62 @@ impl Client {
             device_name,
         })
         .map_err(|_| ApiError::Malformed("login"))?;
-        let (_, res) = self.post_json("/auth/login", &body)?;
-        serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("login"))
+        let (status, res) = match self.post_json("/auth/login", &body) {
+            // 最初のパスキーの登録と並び、2 つ目の要素の無いセッションをサーバが断った。やり直すと 202。
+            Err(ApiError::Status {
+                status: 409,
+                ref code,
+                ..
+            }) if code == "second_factor_required" => self.post_json("/auth/login", &body)?,
+            other => other?,
+        };
+        if status == 202 {
+            let pending: PendingLogin =
+                serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("login"))?;
+            return Ok(LoginOutcome::SecondFactor(pending));
+        }
+        serde_json::from_slice(&res)
+            .map(LoginOutcome::Signed)
+            .map_err(|_| ApiError::Malformed("login"))
+    }
+
+    /// 保留中のログインの承認を 1 回問い合わせる（`POST /auth/login/poll`）。拒否・期限切れは 410。
+    pub fn poll_login(&self, pending: &PendingLogin) -> ApiResult<PollOutcome> {
+        let body = pending.reference("poll")?;
+        match self.post_json("/auth/login/poll", &body) {
+            Ok((202, _)) => Ok(PollOutcome::Pending),
+            Ok((_, res)) => serde_json::from_slice(&res)
+                .map(PollOutcome::Approved)
+                .map_err(|_| ApiError::Malformed("poll")),
+            Err(ApiError::Status {
+                status: 429,
+                ref code,
+                ..
+            }) if code == "slow_down" => Ok(PollOutcome::SlowDown),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 復旧コードで保留中のログインを終える（`POST /auth/login/recovery`）。
+    pub fn recovery_login(
+        &self,
+        pending: &PendingLogin,
+        recovery_code: &str,
+    ) -> ApiResult<Session> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            pending_login_id: &'a str,
+            poll_secret: &'a str,
+            recovery_code: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            pending_login_id: &pending.pending_login_id,
+            poll_secret: &pending.poll_secret,
+            recovery_code,
+        })
+        .map_err(|_| ApiError::Malformed("recovery"))?;
+        let (_, res) = self.post_json("/auth/login/recovery", &body)?;
+        serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("recovery"))
     }
 
     fn refresh(&self, session: &Session) -> ApiResult<Session> {
@@ -571,6 +646,72 @@ impl Client {
             Err(e) => Err(e),
         }
     }
+}
+
+/// ログインの結果。
+pub enum LoginOutcome {
+    Signed(Session),
+    /// パスキーを登録したアカウント：2 つ目の要素を求められた（ADR 0015 の 2）。
+    SecondFactor(PendingLogin),
+}
+
+/// 保留中のログイン（`POST /auth/login` の 202）。`poll_secret` と承認のコードは秘密として扱う。
+#[derive(Deserialize)]
+pub struct PendingLogin {
+    pub pending_login_id: String,
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub poll_secret: Zeroizing<String>,
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub user_code: Zeroizing<String>,
+    /// 承認の画面の URL。サーバにパスキーの設定が無ければ `None`（復旧コードだけで通れる）。
+    pub verification_uri: Option<String>,
+    /// 承認のコードを URL のフラグメントに入れた承認の画面の URL。
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub verification_uri_complete: Option<Zeroizing<String>>,
+    /// 期限（UNIX ミリ秒）。
+    pub expires_at: i64,
+    /// ポーリングの間隔（秒）。
+    pub interval: u64,
+}
+
+fn optional_secret<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(|v| v.map(Zeroizing::new))
+}
+
+impl PendingLogin {
+    /// 保留中のログインを指す本文（`pending_login_id` と `poll_secret`）。
+    fn reference(&self, what: &'static str) -> ApiResult<Zeroizing<Vec<u8>>> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            pending_login_id: &'a str,
+            poll_secret: &'a str,
+        }
+        serk_core::json::to_vec_zeroizing(&Req {
+            pending_login_id: &self.pending_login_id,
+            poll_secret: &self.poll_secret,
+        })
+        .map_err(|_| ApiError::Malformed(what))
+    }
+}
+
+impl std::fmt::Debug for PendingLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingLogin")
+            .field("expires_at", &self.expires_at)
+            .field("interval", &self.interval)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 承認の問い合わせの結果。
+pub enum PollOutcome {
+    /// まだ承認されていない。
+    Pending,
+    /// 間隔より早く問い合わせた（`slow_down`）。間隔を延ばす。
+    SlowDown,
+    Approved(Session),
 }
 
 /// HTTP のメソッド。
@@ -622,6 +763,20 @@ impl<'a> Authed<'a> {
         let auth = Zeroizing::new(format!("Bearer {}", self.session.access_token.as_str()));
         let etag = if_match.map(|v| format!("\"{v}\""));
         let res = match method {
+            Method::Delete if body.is_some() => {
+                // 本文を送る DELETE（`DELETE /account`。Auth Key を照らし直すため）。
+                let mut req = self
+                    .client
+                    .agent
+                    .delete(&url)
+                    .force_send_body()
+                    .header("Authorization", auth.as_str())
+                    .content_type("application/json");
+                if let Some((name, value)) = extra {
+                    req = req.header(name, value);
+                }
+                req.send(body.unwrap_or(b"{}"))
+            }
             Method::Get | Method::Delete => {
                 let mut req = match method {
                     Method::Get => self.client.agent.get(&url),
@@ -1026,6 +1181,96 @@ impl<'a> Authed<'a> {
             None,
             Some(&body),
         )?;
+        Ok(())
+    }
+
+    /// アカウントの ID・メールアドレス・Master Key の世代・パスキーの数（`GET /account`）。
+    pub fn account(&mut self) -> ApiResult<AccountInfo> {
+        let (_, body, _) = self.send(Method::Get, "/account", None, None)?;
+        Self::json(&body, "account")
+    }
+
+    /// マスターパスワードを変える（`POST /account/password`、ADR 0016 の 2-4）。`vaults` は、同じ
+    /// パラメータで預けたラップとあわせて全 Vault。
+    pub fn change_password(
+        &mut self,
+        current_auth_key: &str,
+        new_auth_key: &str,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<PasswordChanged> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+            new_auth_key: &'a str,
+            expected_generation: i64,
+            master_kdf: &'a MasterKdfDto,
+            vaults: &'a [VaultRewrap],
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            current_auth_key,
+            new_auth_key,
+            expected_generation,
+            master_kdf,
+            vaults,
+        })
+        .map_err(|_| ApiError::Malformed("password"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/password", None, Some(&body))?;
+        Self::json(&res, "password")
+    }
+
+    /// パスワードの変更で送るラップの一部を預ける（`POST /account/password/staged-vaults`）。
+    pub fn stage_password_vaults(
+        &mut self,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "expected_generation": expected_generation,
+            "master_kdf": master_kdf,
+            "vaults": vaults,
+        }))
+        .map_err(|_| ApiError::Malformed("password"))?;
+        self.send(
+            Method::Post,
+            "/account/password/staged-vaults",
+            None,
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    /// メールアドレスを変える（`POST /account/email`、ADR 0016 の 3-1）。正規化した新しいアドレスを返す。
+    pub fn change_email(&mut self, current_auth_key: &str, new_email: &str) -> ApiResult<String> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+            new_email: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct Res {
+            email: String,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            current_auth_key,
+            new_email,
+        })
+        .map_err(|_| ApiError::Malformed("email"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/email", None, Some(&body))?;
+        Ok(Self::json::<Res>(&res, "email")?.email)
+    }
+
+    /// アカウントとすべてのデータを消す（`DELETE /account`、ADR 0016 の 5-1）。
+    pub fn delete_account(&mut self, current_auth_key: &str) -> ApiResult<()> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req { current_auth_key })
+            .map_err(|_| ApiError::Malformed("account"))?;
+        self.send(Method::Delete, "/account", None, Some(&body))?;
         Ok(())
     }
 

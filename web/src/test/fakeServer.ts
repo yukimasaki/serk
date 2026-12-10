@@ -62,7 +62,23 @@ export class FakeServer {
    * ログインは保留中のログイン（202）を返し、復旧コードで終える。
    */
   recoveryCodes = new Map<string, Set<string>>();
-  private pendingLogins = new Map<string, { email: string; secret: string }>();
+  private pendingLogins = new Map<string, { email: string; secret: string; approved: boolean }>();
+  /** 承認の画面の origin（`SERK_PUBLIC_URL`）。 */
+  publicUrl = "http://localhost";
+  /** 次の問い合わせを `slow_down`（429）で断る。 */
+  slowDownNext = false;
+  /** 問い合わせ（`/auth/login/poll`）を受けた回数。 */
+  polls = 0;
+
+  /** 保留中のログインをすべて承認する（承認の画面でパスキーで承認した、の代わり）。 */
+  approvePendingLogins(): void {
+    for (const p of this.pendingLogins.values()) p.approved = true;
+  }
+
+  /** 保留中のログインをすべて消す（拒否した・期限が切れた）。 */
+  dropPendingLogins(): void {
+    this.pendingLogins.clear();
+  }
   users = new Map<string, User>();
   vaults = new Map<string, ServerVault>();
   items = new Map<string, ServerItem>();
@@ -251,19 +267,31 @@ export class FakeServer {
       if (this.recoveryCodes.has(user.email)) {
         const id = `pl-${this.next()}`;
         const secret = `serk_pl_${id}`;
-        this.pendingLogins.set(id, { email: user.email, secret });
+        this.pendingLogins.set(id, { email: user.email, secret, approved: false });
         return json(202, {
           status: "second_factor_required",
           pending_login_id: id,
           poll_secret: secret,
           user_code: "ABCD-EFGH",
-          verification_uri: "http://localhost/login/approve",
-          verification_uri_complete: "http://localhost/login/approve#code=ABCD-EFGH",
+          verification_uri: `${this.publicUrl}/login/approve`,
+          verification_uri_complete: `${this.publicUrl}/login/approve#code=ABCD-EFGH`,
           expires_at: Date.now() + 600_000,
           interval: 3,
         });
       }
       return json(200, this.issueTokens(user.email));
+    }
+    if (path === "/auth/login/poll" && method === "POST") {
+      this.polls += 1;
+      const pending = this.pendingLogins.get(String(b.pending_login_id));
+      if (!pending || pending.secret !== b.poll_secret) return json(410, { error: "login_expired" });
+      if (this.slowDownNext) {
+        this.slowDownNext = false;
+        return json(429, { error: "slow_down" });
+      }
+      if (!pending.approved) return json(202, { status: "pending" });
+      this.pendingLogins.delete(String(b.pending_login_id));
+      return json(200, this.issueTokens(pending.email));
     }
     if (path === "/auth/login/recovery" && method === "POST") {
       const pending = this.pendingLogins.get(String(b.pending_login_id));
