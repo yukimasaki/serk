@@ -54,6 +54,11 @@ import {
   UserError,
   isCost,
   readMasterState,
+  sameHierarchy,
+  isKeySettingsRollback,
+  KEY_SETTINGS_ROLLED_BACK,
+  wrapBinding,
+  type AccountKeyRef,
   type MasterState,
 } from "./kdfState";
 
@@ -127,6 +132,12 @@ export const KEY_SETTINGS_CHANGED = "ほかの端末で鍵の設定が変わり�
 
 /** 保留中の Vault Key のローテーションがあって、第 2 段の切り替えを見送ったときの案内。 */
 export const ROTATION_PENDING_NOTICE = "鍵のローテーションが完了していない Vault があります";
+
+/**
+ * Vault Key のラップを書く要求で、包んだ鍵が今のアカウントの鍵と違うと断られたときの 409 の理由
+ * （Master Key の世代、鍵の階層の版、Account Key の ID。ADR 0012 の 5-1、ADR 0017 の 1）。
+ */
+const KEY_CHANGED_CODES = new Set(["master_key_changed", "key_hierarchy_changed", "account_key_changed"]);
 
 /** 利用者に見せるエラー。`message` をそのまま画面に出す。 */
 /** 1 回の同期で、410 を受けて全件の取り直しを始める回数の上限。 */
@@ -309,6 +320,23 @@ function passwordMasterKdf(state: { kdf: MasterKdf | null; target: KdfCost | nul
     parallelism: cost.parallelism,
     salt: toBase64Url(generate_master_kdf_salt()),
   };
+}
+
+/** Account Key を開けなかった（サーバの値が壊れているか、ほかの端末の変更と行き違った）。 */
+export const ACCOUNT_KEY_UNOPENED = "鍵を開けませんでした。もう一度お試しください。";
+
+/**
+ * 鍵の階層の版 2 なら、Master Key で包んだ Account Key を開いて鍵束に入れる（ADR 0017 の 1・5）。
+ * 版 1 では何もしない。Worker が止まったときの例外はそのまま返す。
+ */
+async function openAccountKey(keyring: RemoteKeyring, master: MasterState): Promise<void> {
+  if (master.account === null) return;
+  try {
+    await keyring.unlockAccountKey(master.account.id, master.account.wrapped);
+  } catch (err) {
+    if (err instanceof WasmLoadError || err instanceof KdfUnavailableError) throw err;
+    throw new UserError(ACCOUNT_KEY_UNOPENED);
+  }
 }
 
 function masterArgs(kdf: MasterKdf | null): MasterKdfArgs {
@@ -779,9 +807,12 @@ export class VaultSession {
       if (!api.signedIn) throw new UserError("ログインをキャンセルしました。");
       try {
         account = await resolveAccount(api, email, confirmAccount);
-        const { generation, kdf: masterKdf } = await readMasterState(api);
+        const { generation, kdf: masterKdf, account: accountKey } = await readMasterState(api);
+        const master: MasterState = { generation, kdf: masterKdf, account: accountKey };
         keyring = await stage.keyring(masterArgs(masterKdf));
-        session = new VaultSession(api, account, kdf, client, stage, keyring, { generation, kdf: masterKdf }, digest);
+        // 版 2 では、Vault Key を開く前に Account Key を開く（ADR 0017 の 1）。
+        await openAccountKey(keyring, master);
+        session = new VaultSession(api, account, kdf, client, stage, keyring, master, digest);
       } catch (err) {
         await api.logout().catch(() => undefined);
         throw err;
@@ -1030,26 +1061,52 @@ export class VaultSession {
             candidate = null;
             throw cancelled();
           }
-          const rewraps = await this.rewrapAll(epoch, candidate);
-          if (epoch !== this.epoch) throw cancelled();
-          if (rewraps === null) throw new UserError("開けない Vault があるため、パスワードを変更できません。");
+          // 鍵の階層が、このセッションで確かめたものから変わっていたら（ほかの端末が版 2 にした）、同期で
+          // 気づいてロックする今の作りに任せ、ここでは送らない。
+          if (!sameHierarchy(state, this.master)) {
+            if (round + 1 >= PASSWORD_CHANGE_ROUNDS) throw new UserError("ほかの端末の変更と重なりました。もう一度お試しください。");
+            continue;
+          }
+          // 版 1 は全 Vault をラップし直す。版 2 は Vault のラップを変えず、新しい Master Key で包み直した
+          // Account Key だけを送る（ADR 0017 の 1、ADR 0016 の 2-4）。
+          let body: PasswordChange;
+          let nextAccount: AccountKeyRef | null = null;
+          if (state.account === null) {
+            const rewraps = await this.rewrapAll(epoch, candidate);
+            if (epoch !== this.epoch) throw cancelled();
+            if (rewraps === null) throw new UserError("開けない Vault があるため、パスワードを変更できません。");
+            body = {
+              current_auth_key: cur.encoded,
+              new_auth_key: nxt.encoded,
+              expected_generation: state.generation,
+              master_kdf: masterKdf,
+              vaults: rewraps,
+            };
+          } else {
+            const wrapped = await this.wrapAccountKeyFor(epoch, candidate);
+            if (epoch !== this.epoch || wrapped === null) throw cancelled();
+            nextAccount = { id: state.account.id, wrapped };
+            body = {
+              current_auth_key: cur.encoded,
+              new_auth_key: nxt.encoded,
+              expected_generation: state.generation,
+              master_kdf: masterKdf,
+              vaults: [],
+              key_hierarchy: 2,
+              account_key_id: state.account.id,
+              wrapped_account_key: wrapped,
+            };
+          }
           let generation: number;
           try {
-            generation = await this.sendPasswordChange(
-              {
-                current_auth_key: cur.encoded,
-                new_auth_key: nxt.encoded,
-                expected_generation: state.generation,
-                master_kdf: masterKdf,
-                vaults: rewraps,
-              },
-              stepUp,
-            );
+            generation = await this.sendPasswordChange(body, stepUp);
           } catch (err) {
             if (
               err instanceof ApiError &&
               err.status === 409 &&
-              ["version_conflict", "master_key_changed", "kdf_target_changed"].includes(err.code) &&
+              ["version_conflict", "master_key_changed", "kdf_target_changed", "key_hierarchy_changed", "account_key_changed"].includes(
+                err.code,
+              ) &&
               round + 1 < PASSWORD_CHANGE_ROUNDS
             ) {
               continue;
@@ -1062,7 +1119,7 @@ export class VaultSession {
           }
           // 確定した。ロック解除は新しいパスワードで照らす。ロックされていても、次のロック解除のために入れ替える。
           this.authDigest = nxt.digest;
-          this.master = { generation, kdf: masterKdf };
+          this.master = { generation, kdf: masterKdf, account: nextAccount };
           committed = { generation, masterKdf, keyring: candidate };
           try {
             const target = candidate;
@@ -1206,8 +1263,15 @@ export class VaultSession {
       if (this.master.kdf !== null && (state.kdf === null || !atLeast(state.kdf, this.master.kdf))) {
         throw new UserError(COST_LOWERED);
       }
-      master = { generation: state.generation, kdf: state.kdf };
+      // 版 2 から版 1 への巻き戻し・Account Key の ID の変更・世代の巻き戻しは受け付けない（CLI の
+      // `reconcile` と同じ。古いラップで古い Master Key の Vault を開かせない）。
+      if (isKeySettingsRollback(this.master, state)) {
+        throw new UserError(KEY_SETTINGS_ROLLED_BACK);
+      }
+      master = { generation: state.generation, kdf: state.kdf, account: state.account };
       keyring = await stage.keyring(masterArgs(master.kdf));
+      // 版 2 では、今の世代の Master Key で包んだ Account Key を開く（ADR 0017 の 5）。
+      await openAccountKey(keyring, master);
       if (cancelled()) throw new UserError("ロック解除をキャンセルしました。");
     } catch (err) {
       keyring?.free();
@@ -1365,22 +1429,38 @@ export class VaultSession {
     const state = await readMasterState(this.api);
     if (epoch !== this.epoch) return false;
     if (state.generation <= this.master.generation) return true;
+    // 鍵の階層が変わった（版 2 への切り替え・Account Key の作り直し）。Vault Key を包む鍵ごと
+    // 変わるので、Master Key だけを入れ替えても開けない。ロックし、ロック解除で開き直す。
+    if (!sameHierarchy(state, this.master)) {
+      this.lock(KEY_SETTINGS_CHANGED);
+      return false;
+    }
     // 同じセッションのあいだに、サーバが第 2 段のコストを下げることは無い（目標は上がるだけ）。
     const current = this.master.kdf;
     if (current !== null && (state.kdf === null || !atLeast(state.kdf, current))) {
       throw new UserError(COST_LOWERED);
     }
+    const next: MasterState = { generation: state.generation, kdf: state.kdf, account: state.account };
     const candidate = await stage.keyring(masterArgs(state.kdf));
     if (!this.track(epoch, candidate)) return false;
     let adopted = false;
     try {
+      // 版 2：新しい世代の Master Key で、同じ Account Key を開けることを確かめる。鍵束の Account Key は
+      // 同じ ID のものなので、入れ替えるのは Master Key だけ。
+      try {
+        await openAccountKey(candidate, next);
+      } catch (err) {
+        // 待つあいだにロックされ、候補の鍵束を捨てた。
+        if (epoch !== this.epoch) return false;
+        throw err;
+      }
       return await this.exclusive(epoch, async (keyring) => {
         // 待つあいだに、ほかの経路（切り替えの応答など）がもう追従していた。
         if (state.generation <= this.master.generation) return () => undefined;
         adopted = true;
         await keyring.adoptMaster(candidate);
         return () => {
-          this.master = { generation: state.generation, kdf: state.kdf };
+          this.master = next;
         };
       });
     } finally {
@@ -1722,7 +1802,7 @@ export class VaultSession {
       if (err.code === "vault_key_changed") {
         throw new ConflictError("Vault の鍵がほかの端末でローテーションされたため、保存できませんでした。");
       }
-      if (err.code === "master_key_changed") {
+      if (KEY_CHANGED_CODES.has(err.code)) {
         throw new ConflictError("ほかの端末で鍵の設定が変わったため、保存できませんでした。もう一度お試しください。");
       }
       throw new ConflictError(CONFLICT_MESSAGE);
@@ -1743,8 +1823,9 @@ export class VaultSession {
     const id = randomId();
     let vault: ServerVault;
     try {
-      // 世代はラップする前に読む（ラップのあいだに追従しても、古い世代を送って断られるだけ）。
-      const generation = this.master.generation;
+      // 世代（版 2 は Account Key の ID）はラップする前に読む（ラップのあいだに追従しても、古い値を
+      // 送って断られるだけ）。
+      const binding = wrapBinding(this.master);
       const wrapped = await keyring.createVaultKey(id);
       const encryptedMetadata = await keyring.encryptVaultMetadata(
         id,
@@ -1754,13 +1835,13 @@ export class VaultSession {
         id,
         encrypted_metadata: encryptedMetadata,
         wrapped_key: wrapped,
-        master_key_generation: generation,
+        ...binding,
       });
     } catch (err) {
       if (this.keyring === keyring) await keyring.forgetVault(id).catch(() => undefined);
       this.openedAs.delete(id);
-      // ほかの端末が第 2 段を切り替えていた。同期で気づいてロックし、`ConflictError` にする。
-      if (err instanceof ApiError && err.code === "master_key_changed") return this.conflict(err);
+      // ほかの端末が第 2 段や鍵の階層を切り替えていた。同期で気づいてロックし、`ConflictError` にする。
+      if (err instanceof ApiError && KEY_CHANGED_CODES.has(err.code)) return this.conflict(err);
       throw err;
     }
     await this.exclusive(this.epoch, async (k) => {
@@ -1976,15 +2057,16 @@ export class VaultSession {
         await keyring.resumeRotation(handle, vaultId, nextEpoch, pending.wrapped_key);
         rotationId = pending.rotation_id;
       } else {
-        // 新しい鍵をラップする Master Key の世代を、サーバに照らさせる（ADR 0012 の 5-2）。
-        const generation = this.master.generation;
+        // 新しい鍵をラップする Master Key の世代（版 2 は Account Key の ID）を、サーバに照らさせる
+        // （ADR 0012 の 5-2、ADR 0017 の 1）。鍵束は、Account Key を開いていれば Account Key で包む。
+        const binding = wrapBinding(this.master);
         const wrapped = await keyring.beginRotation(handle, vaultId, nextEpoch);
         const metadata = await keyring.reencryptVaultMetadata(handle, base.encrypted_metadata);
         const begun = await this.api.beginRotation(vaultId, base.version, {
           key_epoch: nextEpoch,
           wrapped_key: wrapped,
           encrypted_metadata: metadata,
-          master_key_generation: generation,
+          ...binding,
         });
         rotationId = begun.rotation_id;
       }
@@ -2102,10 +2184,17 @@ export class VaultSession {
         if (epoch !== this.epoch || state.generation > this.master.generation) return;
         continue;
       }
+      // 鍵の階層が変わっていた（世代は同じでも）。ロックし、ロック解除で開き直す。
+      if (!sameHierarchy(state, this.master)) {
+        this.lock(KEY_SETTINGS_CHANGED);
+        return;
+      }
       const target = state.target;
       if (target === null || (state.kdf !== null && sameCost(state.kdf, target))) return;
-      // 開けない Vault があると、その Vault を新しい Master Key でラップし直せない。
-      if ([...this.vaults.keys()].some((id) => !this.openVaults.has(id))) return;
+      // 版 1：開けない Vault があると、その Vault を新しい Master Key でラップし直せない。版 2 は
+      // Account Key のラップだけを置き換えるので、Vault を開けなくても切り替えられる（ADR 0017 の 1）。
+      const account = this.master.account;
+      if (account === null && [...this.vaults.keys()].some((id) => !this.openVaults.has(id))) return;
 
       const masterKdf: MasterKdf = {
         memory_kib: target.memory_kib,
@@ -2124,11 +2213,25 @@ export class VaultSession {
       if (!this.track(epoch, candidate)) return;
       let adopted = false;
       try {
-        const rewraps = await this.rewrapAll(epoch, candidate);
-        if (rewraps === null) return;
         let generation: number;
+        // 版 2 では、新しい Master Key で包み直した Account Key（`wrapped_account_key`）だけを送る。
+        let next: MasterState;
         try {
-          generation = await this.sendMasterKdfSwitch(state.generation, masterKdf, rewraps);
+          if (account === null) {
+            const rewraps = await this.rewrapAll(epoch, candidate);
+            if (rewraps === null) return;
+            generation = await this.sendMasterKdfSwitch(state.generation, masterKdf, rewraps);
+            next = { generation, kdf: masterKdf, account: null };
+          } else {
+            const wrapped = await this.wrapAccountKeyFor(epoch, candidate);
+            if (wrapped === null) return;
+            generation = await this.api.switchMasterKdf(state.generation, masterKdf, [], {
+              key_hierarchy: 2,
+              account_key_id: account.id,
+              wrapped_account_key: wrapped,
+            });
+            next = { generation, kdf: masterKdf, account: { id: account.id, wrapped } };
+          }
         } catch (err) {
           if (!(err instanceof ApiError && err.status === 409)) throw err;
           switch (err.code) {
@@ -2142,11 +2245,13 @@ export class VaultSession {
             case "version_conflict":
               await this.sync();
               continue;
-            // 目標が変わった・ほかの端末が先に切り替えた。次の回の初めに、取り直した値と比べ、
-            // 世代が進んでいれば追従する。
+            // 目標が変わった・ほかの端末が先に切り替えた（版 2 では鍵の階層を変えた）。次の回の初めに、
+            // 取り直した値と比べ、世代が進んでいれば追従し、鍵の階層が変わっていればロックする。
             case "kdf_target_changed":
             case "master_key_changed":
             case "kdf_up_to_date":
+            case "key_hierarchy_changed":
+            case "account_key_changed":
               continue;
             default:
               throw err;
@@ -2159,7 +2264,7 @@ export class VaultSession {
           adopted = true;
           await keyring.adoptMaster(candidate);
           return () => {
-            this.master = { generation, kdf: masterKdf };
+            this.master = next;
           };
         });
         await this.syncAfterChange();
@@ -2212,6 +2317,19 @@ export class VaultSession {
       return () => undefined;
     });
     return out.list;
+  }
+
+  /**
+   * 開いてある Account Key を、`candidate` の Master Key で包む（版 2 の第 2 段の切り替え）。状態の列の
+   * 中で行う（ロックで鍵束を捨てたあとに包まない）。ロックされたら `null`。
+   */
+  private async wrapAccountKeyFor(epoch: number, candidate: RemoteKeyring): Promise<string | null> {
+    const out: { wrapped: string | null } = { wrapped: null };
+    await this.exclusive(epoch, async (keyring) => {
+      out.wrapped = await keyring.wrapAccountKeyFor(candidate);
+      return () => undefined;
+    });
+    return out.wrapped;
   }
 
   /** 切り替えを送る。Vault が多ければ、`switchChunk` 件ずつ預けてから確定する。 */
