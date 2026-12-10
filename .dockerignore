@@ -7,11 +7,13 @@ web/src/wasm/pkg
 web/public/THIRD-PARTY-NOTICES.txt
 extension/.output
 extension/public/THIRD-PARTY-NOTICES.txt
-*.db
-*.db-shm
-*.db-wal
-*.sqlite
-.env
-.env.*
-*.pem
-*.key
+# DB・鍵・設定はどの深さにあってもビルダーに送らない（サーバ固有の秘密が中間レイヤーに残るため）
+**/serk-data
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.sqlite
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

@@ -28,6 +28,17 @@ services:
       - SERK_BEHIND_TLS_PROXY=1
     networks:
       - proxy-net   # プロキシと同じネットワーク。ports は書かない
+
+networks:
+  proxy-net:
+    external: true  # プロキシのコンテナも、このネットワークにつなぐ
+```
+
+バインドマウントのフォルダは、最初に起動する前に、`user` に書いた uid の持ち物で作っておく。
+無いまま起動すると Docker が root の持ち物で作り、サーバが DB を作れずに止まる。
+
+```bash
+mkdir -m 700 serk-data
 ```
 
 プロキシからは `http://serk:8080` に転送し、外には `https://serk.example.com` のように HTTPS で出す。
@@ -57,7 +68,14 @@ services:
 
 データは `/data/serk.db`（SQLite、WAL、0600）1 つだけ。サーバ固有の秘密も DB に入るので、DB を失うとサーバは戻せない。
 
-- サーバを止めずに一貫した写しを取るには、SQLite のオンラインバックアップを使う：
-  `sqlite3 /data/serk.db ".backup '/backup/serk.db'"`（DB と同じ uid で実行する）
+- サーバを止めずに一貫した写しを取るには、SQLite のオンラインバックアップを使う。イメージには `sqlite3` が無いので、
+  `sqlite3` の入った使い捨てのコンテナを、DB と同じ uid で、`umask 077` で動かす（`.backup` の写しは元の DB の 0600 を引き継がない）。
+  書き出し先のフォルダも 0700 にしておく
+
+  ```bash
+  mkdir -m 700 -p backup
+  docker run --rm --user 1000:1000 -v "$PWD/serk-data:/data" -v "$PWD/backup:/backup" \
+    <sqlite3 の入ったイメージ> sh -c "umask 077 && sqlite3 /data/serk.db \".backup '/backup/serk.db'\""
+  ```
 - 写しには、ログインの検証子とサーバ固有の秘密が入る。暗号化してから外へ出す
 - 戻すときは、サーバを止めて `serk.db` を置き換え、`serk.db-wal`・`serk.db-shm` を消してから起動する
