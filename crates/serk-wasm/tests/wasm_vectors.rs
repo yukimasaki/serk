@@ -1440,3 +1440,59 @@ fn account_key_rotation_keeps_two_account_keys_until_committed() {
     kr.drop_master().unwrap();
     assert!(kr.next_account_key_id().is_none());
 }
+
+/// 作り直しの保留の鍵で始めたローテーションは、照合を待つあいだに作り直しが確定して保留の鍵が確定に
+/// 移っても、同じ鍵で照らせる。包んだ鍵の ID を返す（始める API に送る ID とそろえる）。
+#[wasm_bindgen_test]
+fn rotation_with_next_account_key_survives_commit() {
+    let m = KDF_V2_VECTOR.master_params();
+    let stage = first_stage();
+    let mut kr = stage
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    let current = kr.create_account_key().unwrap();
+    kr.commit_account_key(&current).unwrap();
+    kr.create_vault_key_with_account_key("vault").unwrap();
+    let before = kr.begin_rotation("old", "vault", 2).unwrap();
+    assert_eq!(
+        kr.rotation_account_key_id("old").unwrap().as_deref(),
+        Some(current.as_str())
+    );
+
+    let next = kr.create_next_account_key().unwrap();
+    let next_wrap = kr.wrap_next_account_key_for(&kr).unwrap();
+    let rot = kr.begin_rotation("r", "vault", 2).unwrap();
+    assert_eq!(
+        kr.rotation_account_key_id("r").unwrap().as_deref(),
+        Some(next.as_str())
+    );
+    kr.commit_next_account_key(&next, &next_wrap).unwrap();
+    assert!(kr.rotation_matches("r", "vault", 2, &rot).unwrap());
+    // 確定で捨てた古い Account Key で包んだローテーションは、もう照らせない。
+    assert!(!kr.rotation_matches("old", "vault", 2, &before).unwrap());
+
+    // 取りやめで捨てるのは、保留の鍵で包んだローテーションだけ。
+    let mut kr2 = stage
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    let id = kr2.create_account_key().unwrap();
+    kr2.commit_account_key(&id).unwrap();
+    kr2.create_vault_key_with_account_key("a").unwrap();
+    kr2.create_vault_key_with_account_key("b").unwrap();
+    kr2.begin_rotation("keep", "a", 2).unwrap();
+    kr2.create_next_account_key().unwrap();
+    kr2.begin_rotation("drop", "b", 2).unwrap();
+    kr2.discard_next_account_key();
+    assert!(kr2.rotation_account_key_id("keep").is_ok());
+    assert!(kr2.rotation_account_key_id("drop").is_err());
+}

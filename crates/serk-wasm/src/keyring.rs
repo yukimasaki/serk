@@ -47,14 +47,15 @@ pub struct Keyring {
 }
 
 /// ローテーションの新しい Vault Key を、どの鍵で包んだか。照合と再開は、始めたときの包み方で行う。
-#[derive(Clone, Copy, PartialEq, Eq)]
+///
+/// Account Key は ID で持つ（確定した鍵か、作り直しの保留の鍵か、という置き場所では持たない）。照合を
+/// 待つあいだに作り直しが確定して保留の鍵が確定に移っても、同じ鍵で照らす（ADR 0019 の 5）。
+#[derive(Clone, PartialEq, Eq)]
 enum Wrap {
     /// Master Key（鍵の階層の版 1）。
     Master,
-    /// 確定した Account Key（版 2）。
-    Account,
-    /// Account Key の作り直しの保留の Account Key（ADR 0019 の 3）。
-    Next,
+    /// その ID の Account Key（版 2。確定した鍵か、作り直しの保留の鍵）。
+    Account(String),
 }
 
 fn locked() -> JsError {
@@ -484,9 +485,19 @@ impl Keyring {
     /// 作り直しの保留の Account Key を捨てる（取りやめた・始める API が断られた）。確定した Account Key と、
     /// Master Key・開いた Vault Key はそのまま残す。保留の鍵で包んだローテーションの鍵も捨てる。
     pub fn discard_next_account_key(&mut self) {
-        self.next_account = None;
-        self.rotations
-            .retain(|_, (_, _, _, wrap)| *wrap != Wrap::Next);
+        if let Some((id, _)) = self.next_account.take() {
+            self.rotations
+                .retain(|_, (_, _, _, wrap)| *wrap != Wrap::Account(id.clone()));
+        }
+    }
+
+    /// ローテーションの新しい鍵を包んだ Account Key の ID（Master Key で包んだものは `undefined`）。
+    /// 始める API に付ける `account_key_id` は、これと同じにする（ラップに使った鍵と送る ID をそろえる）。
+    pub fn rotation_account_key_id(&self, handle: &str) -> Result<Option<String>, JsError> {
+        Ok(match &self.rotation(handle)?.3 {
+            Wrap::Master => None,
+            Wrap::Account(id) => Some(id.clone()),
+        })
     }
 
     /// 作り直しの保留の Account Key でラップした Vault Key を取り出し、鍵束に入れる（作り直しの途中で、
@@ -762,7 +773,7 @@ impl Keyring {
         self.check_new_handle(handle, vault_id)?;
         let key = serk_core::generate_vault_key().map_err(to_js_error)?;
         let wrap = self.current_wrap()?;
-        let wrapped = self.wrap_rotation_key(wrap, vault_id, key_epoch, &key)?;
+        let wrapped = self.wrap_rotation_key(&wrap, vault_id, key_epoch, &key)?;
         self.rotations.insert(
             handle.to_owned(),
             (vault_id.to_owned(), key_epoch, key, wrap),
@@ -787,7 +798,7 @@ impl Keyring {
         self.check_new_handle(handle, vault_id)?;
         let wrapped = parse_envelope(wrapped_key)?;
         let wrap = self.current_wrap()?;
-        let key = self.unwrap_rotation_key(wrap, vault_id, key_epoch, &wrapped)?;
+        let key = self.unwrap_rotation_key(&wrap, vault_id, key_epoch, &wrapped)?;
         self.rotations.insert(
             handle.to_owned(),
             (vault_id.to_owned(), key_epoch, key, wrap),
@@ -816,7 +827,7 @@ impl Keyring {
             return Ok(false);
         };
         Ok(self
-            .unwrap_rotation_key(*wrap, vault_id, key_epoch, &wrapped)
+            .unwrap_rotation_key(wrap, vault_id, key_epoch, &wrapped)
             .is_ok_and(|k| k == *key))
     }
 
@@ -854,10 +865,8 @@ impl Keyring {
     /// 新しいローテーションの包み方。作り直しの保留の Account Key があればそれ、確定した Account Key が
     /// あれば Account Key（版 2）、無ければ Master Key（版 1）。
     fn current_wrap(&self) -> Result<Wrap, JsError> {
-        if self.next_account.is_some() {
-            Ok(Wrap::Next)
-        } else if self.account.is_some() {
-            Ok(Wrap::Account)
+        if let Some((id, _)) = self.next_account.as_ref().or(self.account.as_ref()) {
+            Ok(Wrap::Account(id.clone()))
         } else {
             self.master()?;
             Ok(Wrap::Master)
@@ -866,20 +875,14 @@ impl Keyring {
 
     fn wrap_rotation_key(
         &self,
-        wrap: Wrap,
+        wrap: &Wrap,
         vault_id: &str,
         key_epoch: u64,
         key: &SymmetricKey,
     ) -> Result<Envelope, JsError> {
         match wrap {
-            Wrap::Account => serk_core::wrap_vault_key_with_account_key(
-                &self.account_key()?.1,
-                vault_id,
-                key_epoch,
-                key,
-            ),
-            Wrap::Next => serk_core::wrap_vault_key_with_account_key(
-                &self.next_account_key()?.1,
+            Wrap::Account(id) => serk_core::wrap_vault_key_with_account_key(
+                self.account_key_by_id(id)?,
                 vault_id,
                 key_epoch,
                 key,
@@ -891,20 +894,14 @@ impl Keyring {
 
     fn unwrap_rotation_key(
         &self,
-        wrap: Wrap,
+        wrap: &Wrap,
         vault_id: &str,
         key_epoch: u64,
         wrapped: &Envelope,
     ) -> Result<SymmetricKey, JsError> {
         match wrap {
-            Wrap::Account => serk_core::unwrap_vault_key_with_account_key(
-                &self.account_key()?.1,
-                vault_id,
-                key_epoch,
-                wrapped,
-            ),
-            Wrap::Next => serk_core::unwrap_vault_key_with_account_key(
-                &self.next_account_key()?.1,
+            Wrap::Account(id) => serk_core::unwrap_vault_key_with_account_key(
+                self.account_key_by_id(id)?,
                 vault_id,
                 key_epoch,
                 wrapped,
@@ -926,6 +923,16 @@ impl Keyring {
         self.next_account
             .as_ref()
             .ok_or_else(|| JsError::new("作り直しの Account Key がありません"))
+    }
+
+    /// その ID の Account Key（確定した鍵か、作り直しの保留の鍵）。どちらでもなければエラー。
+    fn account_key_by_id(&self, id: &str) -> Result<&AccountKey, JsError> {
+        [self.account.as_ref(), self.next_account.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|(k, _)| k == id)
+            .map(|(_, key)| key)
+            .ok_or_else(|| JsError::new("ローテーションを包んだ Account Key がありません"))
     }
 
     fn account_key(&self) -> Result<&(String, AccountKey), JsError> {
