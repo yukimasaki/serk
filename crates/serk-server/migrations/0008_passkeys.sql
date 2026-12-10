@@ -11,8 +11,10 @@ CREATE UNIQUE INDEX users_webauthn_user_handle ON users (webauthn_user_handle)
 
 -- 登録したパスキー。`passkey` は webauthn-rs の記録（公開鍵、署名の回数、バックアップのフラグ）の
 -- JSON。秘密の値は入らない。`name` は利用者が付けた名前で、平文で持つ（`sessions.device_name` と同じ）。
+-- `id` は API に返す。消したパスキーの ID を新しいパスキーに使い回さないよう、AUTOINCREMENT にする
+-- （古い一覧を開いたままのタブが、消したパスキーの ID で別のパスキーを変えないように）。
 CREATE TABLE webauthn_credentials (
-    id            INTEGER PRIMARY KEY,
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id       INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     credential_id BLOB NOT NULL UNIQUE,
     passkey       TEXT NOT NULL,
@@ -30,8 +32,18 @@ CREATE TABLE recovery_codes (
     PRIMARY KEY (user_id, code_hash)
 );
 
+-- 2 つ目の要素（パスキー・復旧コード）の失敗の回数（ADR 0015 の 4）。同じ DB を複数のプロセスで
+-- 使っても、起動し直しても、アカウントごとの上限を保つため DB で持つ。
+CREATE TABLE second_factor_failures (
+    user_id         INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+    failures        INTEGER NOT NULL,
+    last_failure_at INTEGER NOT NULL,
+    locked_until    INTEGER
+);
+
 -- 登録と step-up の challenge の状態（webauthn-rs の状態の JSON）。複数のプロセスで動かしても
 -- どのプロセスでも検証できるよう、DB に置く。1 回使ったら消し、切れたものは定期処理で消す。
+-- セッションと用途ごとに 1 件だけ持ち、新しく始めたら古いものを消す。
 -- `session_id` は challenge を始めたセッションで、ほかのセッションからは使えない。
 CREATE TABLE webauthn_challenges (
     id         TEXT PRIMARY KEY NOT NULL,

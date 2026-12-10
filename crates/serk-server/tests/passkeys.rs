@@ -610,11 +610,14 @@ async fn assertions_with_a_stale_signature_counter_are_rejected() {
     let res = register_passkey(&app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
     assert_eq!(res.status, StatusCode::CREATED);
 
-    // 2 つの challenge に続けて答え（回数は 1 つ目が小さい）、新しい方から送る。
+    // 同じアカウントの 2 つのセッションで challenge を作って続けて答え（回数は 1 つ目が小さい）、
+    // 新しい方から送る。
+    let other = login(&app, &c).await;
+    let sessions = [token.clone(), other];
     let mut answers = Vec::new();
-    for _ in 0..2 {
+    for t in &sessions {
         let options = app
-            .post("/api/v1/account/step-up/options", &token, json!({}))
+            .post("/api/v1/account/step-up/options", t, json!({}))
             .await;
         let rcr: RequestChallengeResponse =
             serde_json::from_value(options.body["options"].clone()).unwrap();
@@ -624,12 +627,80 @@ async fn assertions_with_a_stale_signature_counter_are_rejected() {
         );
     }
     let res = app
-        .post("/api/v1/account/step-up", &token, answers[1].clone())
+        .post("/api/v1/account/step-up", &sessions[1], answers[1].clone())
         .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
     let res = app
-        .post("/api/v1/account/step-up", &token, answers[0].clone())
+        .post("/api/v1/account/step-up", &sessions[0], answers[0].clone())
         .await;
     assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
     assert_eq!(res.body["error"], "second_factor_failed");
+}
+
+#[tokio::test]
+async fn deleted_passkey_ids_are_not_reused_and_challenges_do_not_pile_up() {
+    let app = app().await;
+    let (c, token) = signup(&app, "niaj@example.com").await;
+    let mut a = SoftPasskey::new(true);
+    register_passkey(&app, &token, Some(&c.auth_key_b64), &mut a, "a").await;
+    let mut b = SoftPasskey::new(true);
+    let res = register_passkey(&app, &token, None, &mut b, "b").await;
+    let b_id = res.body["passkey"]["id"].as_i64().unwrap();
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/account/passkeys/{b_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let mut c2 = SoftPasskey::new(true);
+    let res = register_passkey(&app, &token, None, &mut c2, "c").await;
+    assert!(res.body["passkey"]["id"].as_i64().unwrap() > b_id);
+
+    // step-up の options を何度取っても、challenge は 1 件だけ残る（古いものは使えない）。
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let res = app
+            .post("/api/v1/account/step-up/options", &token, json!({}))
+            .await;
+        ids.push(res.body["challenge_id"].as_str().unwrap().to_owned());
+    }
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webauthn_challenges")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
+}
+
+#[tokio::test]
+async fn second_factor_failures_are_kept_in_the_database() {
+    let settings = Settings {
+        second_factor_max_failures: 1,
+        ..Settings::for_tests()
+    };
+    let pool = db::connect_in_memory().await.unwrap();
+    let first = router(AppState::new(pool.clone(), settings.clone()).await.unwrap());
+    let app = TestApp {
+        router: first,
+        pool: pool.clone(),
+    };
+    let (c, token) = signup(&app, "olivia@example.com").await;
+    let mut key = SoftPasskey::new(true);
+    register_passkey(&app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
+    let (c2, token2) = signup(&app, "peggy@example.com").await;
+    let mut other = SoftPasskey::new(true);
+    register_passkey(&app, &token2, Some(&c2.auth_key_b64), &mut other, "k").await;
+    assert_eq!(
+        forged(&app, &token, &token2, &mut other).await,
+        StatusCode::FORBIDDEN
+    );
+    // 同じ DB の別のプロセス（起動し直したプロセス）でも、ロックは続く。
+    let second = TestApp {
+        router: router(AppState::new(pool.clone(), settings).await.unwrap()),
+        pool,
+    };
+    let res = step_up(&second, &token, &mut key).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
 }

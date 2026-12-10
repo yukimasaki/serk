@@ -125,6 +125,14 @@ async fn store_challenge(
     let id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
     let json = serde_json::to_string(challenge_state)
         .map_err(|_| ApiError::internal("challenge の状態を保存できませんでした"))?;
+    // セッションと用途ごとに 1 件だけ持つ（使われずに捨てられた challenge をためない）。
+    // 新しく始めたら、同じセッションの同じ用途の古い challenge は使えなくなる。
+    let mut tx = db::begin_write(&state.pool).await?;
+    sqlx::query("DELETE FROM webauthn_challenges WHERE session_id = ? AND purpose = ?")
+        .bind(&user.session_id)
+        .bind(purpose)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "INSERT INTO webauthn_challenges (id, user_id, session_id, purpose, state, expires_at)
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -135,8 +143,9 @@ async fn store_challenge(
     .bind(purpose)
     .bind(json)
     .bind(now_ms().saturating_add(ttl_ms(state.settings.webauthn_challenge_ttl)))
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -198,31 +207,72 @@ where
     }
 }
 
-/// アカウントごとの 2 つ目の要素の失敗の制限の鍵。
-pub(crate) fn second_factor_key(user_id: i64) -> String {
-    format!("user:{user_id}")
-}
-
 /// 2 つ目の要素の失敗の制限にかかっていれば 429。
-pub(crate) fn check_second_factor_limit(state: &AppState, user_id: i64) -> ApiResult<()> {
-    match state
-        .second_factor_limiter
-        .check(&second_factor_key(user_id))
-    {
-        Some(left) => Err(ApiError::TooManyRequests {
-            retry_after_secs: left.as_secs() + 1,
+///
+/// 失敗の回数は DB（`second_factor_failures`）で持つ。同じ DB を複数のプロセスで使っても、
+/// プロセスを起動し直しても、アカウントごとの上限が保たれる（ADR 0015 の 4）。
+pub(crate) async fn check_second_factor_limit(state: &AppState, user_id: i64) -> ApiResult<()> {
+    let locked_until: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT locked_until FROM second_factor_failures WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let now = now_ms();
+    match locked_until.flatten() {
+        Some(until) if until > now => Err(ApiError::TooManyRequests {
+            retry_after_secs: u64::try_from((until - now) / 1000).unwrap_or(0) + 1,
         }),
-        None => Ok(()),
+        _ => Ok(()),
     }
 }
 
-/// 2 つ目の要素の失敗を数える。
-pub(crate) fn record_second_factor_failure(state: &AppState, user_id: i64) {
-    state.second_factor_limiter.record_failure(
-        &second_factor_key(user_id),
-        state.settings.second_factor_max_failures,
-        state.settings.second_factor_lockout,
-    );
+/// 2 つ目の要素の失敗を数え、上限に達したらロックする。
+///
+/// ロックが切れたもの、ロックされずに最後の失敗からロックの時間が過ぎたものは、数え直す。
+pub(crate) async fn record_second_factor_failure(state: &AppState, user_id: i64) -> ApiResult<()> {
+    let lockout = ttl_ms(state.settings.second_factor_lockout);
+    let max = i64::from(state.settings.second_factor_max_failures.max(1));
+    let mut tx = db::begin_write(&state.pool).await?;
+    let now = now_ms();
+    let row: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT failures, last_failure_at, locked_until FROM second_factor_failures WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let previous = match row {
+        Some((_, _, Some(until))) if until <= now => 0,
+        Some((failures, last, None)) if last.saturating_add(lockout) > now => failures,
+        Some((failures, _, Some(_))) => failures,
+        _ => 0,
+    };
+    let failures = previous + 1;
+    let locked_until = (failures >= max).then(|| now.saturating_add(lockout));
+    sqlx::query(
+        "INSERT INTO second_factor_failures (user_id, failures, last_failure_at, locked_until)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (user_id) DO UPDATE SET
+             failures = excluded.failures,
+             last_failure_at = excluded.last_failure_at,
+             locked_until = excluded.locked_until",
+    )
+    .bind(user_id)
+    .bind(failures)
+    .bind(now)
+    .bind(locked_until)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 2 つ目の要素が通ったら、失敗の記録を消す。
+pub(crate) async fn reset_second_factor_failures(state: &AppState, user_id: i64) -> ApiResult<()> {
+    sqlx::query("DELETE FROM second_factor_failures WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
 }
 
 /// パスキーのアサーションを確かめ、合えば署名の回数と最後に使った時刻を記録する。
@@ -672,7 +722,7 @@ pub async fn step_up_options(
     user: AuthUser,
 ) -> ApiResult<Json<AuthenticationOptions>> {
     require_full_session(&user)?;
-    check_second_factor_limit(&state, user.user_id)?;
+    check_second_factor_limit(&state, user.user_id).await?;
     let passkeys = load_passkeys(&state.pool, user.user_id).await?;
     if passkeys.is_empty() {
         return Err(ApiError::Conflict("no_passkeys"));
@@ -699,16 +749,14 @@ pub async fn step_up(
     ApiJson(req): ApiJson<StepUpRequest>,
 ) -> ApiResult<StatusCode> {
     require_full_session(&user)?;
-    check_second_factor_limit(&state, user.user_id)?;
+    check_second_factor_limit(&state, user.user_id).await?;
     let auth_state: PasskeyAuthentication =
         take_challenge(&state, &user, PURPOSE_STEP_UP, &req.challenge_id).await?;
     if !verify_assertion(&state, user.user_id, &auth_state, &req.credential).await? {
-        record_second_factor_failure(&state, user.user_id);
+        record_second_factor_failure(&state, user.user_id).await?;
         return Err(ApiError::Forbidden("second_factor_failed"));
     }
-    state
-        .second_factor_limiter
-        .reset(&second_factor_key(user.user_id));
+    reset_second_factor_failures(&state, user.user_id).await?;
     let updated =
         sqlx::query("UPDATE sessions SET second_factor_at = ? WHERE id = ? AND revoked_at IS NULL")
             .bind(now_ms())
