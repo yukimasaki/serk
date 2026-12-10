@@ -63,7 +63,7 @@ describe("screenOf", () => {
     const s = flow("store");
     expect(s.heading).toBe("鍵の保存の承認");
     expect(s.sensitive).toBe(true);
-    expect(sentence(s)).toBe("プログラムが 本番（prod） の鍵の保存を要求しています");
+    expect(sentence(s)).toBe("プログラムが 本番（prod） の鍵 acc:v:30c1c98b の保存を要求しています");
     expect(s.details).toContainEqual({ label: "操作", value: "エージェントに Vault の鍵を保存", code: false });
     expect(s.details).toContainEqual({ label: "呼び出し元", value: "不明（申告なし）", tag: "declared", code: false });
   });

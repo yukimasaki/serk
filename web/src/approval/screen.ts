@@ -135,6 +135,7 @@ export function screenOf(view: ShowView): Screen {
     // 「アイテムの読み取り」の「アイテム」（engine.rs の record_kind の名前）。アイテムの行の名前と同じ
     const kind = op !== undefined && what.endsWith(`の${op}`) ? what.slice(0, -(op.length + 1)) : undefined;
     const item = kind !== undefined ? fields.find((f) => f.label === kind) : undefined;
+    const key = value(fields, "鍵");
     return {
       kind: "flow",
       heading: `${short}の承認`,
@@ -146,10 +147,17 @@ export function screenOf(view: ShowView): Screen {
         sensitive ? { text: name, mark: true } : { text: name, strong: true },
         ...(item !== undefined
           ? [{ text: ` の${kind} ` }, { text: item.value, strong: true, code: true }, { text: ` の${op ?? what}を要求しています` }]
-          : [{ text: ` の${what}を要求しています` }]),
+          : key !== undefined && what.startsWith("鍵の")
+            ? // 鍵の保存は、保存先が鍵の ID（Vault の作成世代と鍵の世代を含む）で決まるので、ID も出す
+              [{ text: " の鍵 " }, { text: key, strong: true, code: true }, { text: ` の${what.slice(2)}を要求しています` }]
+            : [{ text: ` の${what}を要求しています` }]),
       ],
       fingerprint: null,
-      details: details(fields, [...skip, ...(item !== undefined ? [item.label] : [])], ["アイテム", "鍵"]),
+      details: details(
+        fields,
+        [...skip, ...(item !== undefined ? [item.label] : []), ...(item === undefined && key !== undefined && what.startsWith("鍵の") ? ["鍵"] : [])],
+        ["アイテム", "鍵"],
+      ),
       scope,
       notice: null,
     };
