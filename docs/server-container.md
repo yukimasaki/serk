@@ -32,6 +32,7 @@ services:
       - ./serk-data:/data
     environment:
       - SERK_BEHIND_TLS_PROXY=1
+      - SERK_SIGNUPS_ALLOWED=false   # 登録は閉じて起動する（下の「登録は、既定では…」）
     networks:
       - proxy-net   # プロキシと同じネットワーク。ports は書かない
 
@@ -93,4 +94,4 @@ mkdir -m 700 serk-data
   ```
 - 上の `/data/serk.db` は、`SERK_DATABASE_URL` が既定のときの DB。変えたときは、その接続先のファイルを指定する
 - 写しには、ログインの検証子とサーバ固有の秘密が入る。暗号化してから外へ出す
-- 戻すときは、サーバを止めて `serk.db` を置き換え、`serk.db-wal`・`serk.db-shm` を消してから起動する
+- 戻すときは、サーバを止めて `serk.db` を置き換え、`serk.db-wal`・`serk.db-shm` を消し、`serk.db` をコンテナの実行の uid の持ち物で 0600 にしてから起動する
