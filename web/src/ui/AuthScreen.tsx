@@ -198,8 +198,30 @@ function LoginForm({
   const [factor, setFactor] = useState<PendingFactor | null>(null);
   /** 同期を始める前の確かめ（ADR 0016 の 3-3）。 */
   const [confirming, setConfirming] = useState<PendingConfirm | null>(null);
+  /** パスキーだけのログインで、この端末に保存していない Secret Key を聞いている（ADR 0017 の 4）。 */
+  const [askingKey, setAskingKey] = useState<PendingSecretKey | null>(null);
   const titleId = useId();
   const rememberId = useId();
+
+  /** パスキーだけでログインする（メールアドレスもマスターパスワードも聞かない。ADR 0017 の 4）。 */
+  const passkeyLogin = async () => {
+    setBusy(true);
+    setError(null);
+    const confirmAccount = (kind: AccountConfirmation) =>
+      new Promise<boolean>((resolve) => setConfirming({ kind, resolve }));
+    const askSecretKey = (accountEmail: string) =>
+      new Promise<string | null>((resolve) => setAskingKey({ email: accountEmail, resolve }));
+    try {
+      const session = await VaultSession.loginWithPasskey(api, askSecretKey, undefined, undefined, confirmAccount);
+      onLogin(session);
+    } catch (err) {
+      if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
+      setBusy(false);
+    } finally {
+      setConfirming(null);
+      setAskingKey(null);
+    }
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -304,6 +326,18 @@ function LoginForm({
     );
   }
 
+  if (askingKey) {
+    return (
+      <SecretKeyForm
+        email={askingKey.email}
+        onAnswer={(key) => {
+          setAskingKey(null);
+          askingKey.resolve(key);
+        }}
+      />
+    );
+  }
+
   if (factor) {
     return (
       <SecondFactorForm
@@ -381,6 +415,42 @@ function LoginForm({
       >
         <Button type="submit" className="w-full" disabled={busy}>
           {busy ? "ログイン中…" : "ログイン"}
+        </Button>
+        <Button type="button" variant="outlined" className="w-full" disabled={busy} onClick={() => void passkeyLogin()}>
+          パスキーでログイン
+        </Button>
+      </FormActions>
+    </form>
+  );
+}
+
+type PendingSecretKey = { email: string; resolve: (key: string | null) => void };
+
+/** パスキーだけのログインで、この端末に保存していない Secret Key を聞く。 */
+function SecretKeyForm({ email, onAnswer }: { email: string; onAnswer: (key: string | null) => void }) {
+  const [secretKey, setSecretKey] = useState("");
+  const titleId = useId();
+  return (
+    <form
+      className={formClass}
+      aria-labelledby={titleId}
+      onSubmit={(e: FormEvent) => {
+        e.preventDefault();
+        onAnswer(secretKey);
+      }}
+    >
+      <FormTitle id={titleId}>パスキーでログイン</FormTitle>
+      <AccountBadge email={email} />
+      <SecretKeyInput value={secretKey} onChange={setSecretKey} />
+      <FormActions
+        alt={
+          <Button type="button" variant="text" onClick={() => onAnswer(null)}>
+            キャンセル
+          </Button>
+        }
+      >
+        <Button type="submit" className="w-full">
+          ログイン
         </Button>
       </FormActions>
     </form>
@@ -981,6 +1051,21 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
     }
   };
 
+  /** ログインに使ったパスキーで解除する（パスキーだけでログインしたセッション。ADR 0017 の 5）。 */
+  const passkeyUnlock = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await session.unlockWithPasskey(async () => {
+        if (secretKey.trim() === "") throw new UserError("Secret Key を入力してください。");
+        return secretKey;
+      });
+    } catch (err) {
+      if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
+      setBusy(false);
+    }
+  };
+
   return (
     <AuthLayout>
       <form className={formClass} onSubmit={submit} aria-labelledby={titleId}>
@@ -1018,6 +1103,11 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
             <LockIcon />
             {busy ? "ロックを解除中…" : "ロックを解除"}
           </Button>
+          {session.isPasskeySession && (
+            <Button type="button" variant="outlined" className="w-full" disabled={busy} onClick={() => void passkeyUnlock()}>
+              パスキーでロックを解除
+            </Button>
+          )}
         </FormActions>
       </form>
     </AuthLayout>

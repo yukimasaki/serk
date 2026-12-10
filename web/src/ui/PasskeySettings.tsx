@@ -4,6 +4,7 @@ import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
 import type { ApiClient, PasskeyInfo } from "../api/client";
 import { StepUpUnavailableError, withStepUp } from "../api/stepUp";
+import { savedSecretKey } from "../lib/deviceAccount";
 import { formatTime } from "../lib/format";
 import { PasskeyCancelledError, createPasskey, defaultPasskeyName } from "../lib/webauthn";
 import { loadWasm, prf_unlock_input } from "../wasm";
@@ -44,6 +45,8 @@ export function PasskeySettings({
   const [codes, setCodes] = useState<string[] | null>(null);
   const [adding, setAdding] = useState(false);
   const [confirmRegenerate, setConfirmRegenerate] = useState(false);
+  /** マスターパスワード（パスキーだけのセッション）や Secret Key（保存していない端末）を聞いている操作。 */
+  const [gate, setGate] = useState<Gate | null>(null);
   const top = useRef<HTMLDivElement>(null);
   const ready = loaded !== null;
   useEffect(() => {
@@ -84,8 +87,39 @@ export function PasskeySettings({
     reload();
   };
 
+  /**
+   * 認証の設定を変える操作を行う。パスキーだけでログインしたセッションではマスターパスワードを、`secretKey`
+   * の操作（PRF のロック解除を有効にする）では Secret Key を、要るときだけ聞いてから行う（ADR 0017 の 4）。
+   */
+  const guarded = (
+    title: string,
+    confirmLabel: string,
+    needSecretKey: boolean,
+    action: (authKey: string | null, secretKey: string | null) => Promise<void>,
+  ) => {
+    const password = session.isPasskeySession;
+    const secretKey = (password || needSecretKey) && !session.hasSavedSecretKey;
+    if (!password && !secretKey) return run(() => action(null, null));
+    setGate({ title, confirmLabel, password, secretKey, action });
+    return Promise.resolve();
+  };
+
   if (codes) {
     return <RecoveryCodes codes={codes} onDone={() => setCodes(null)} />;
+  }
+  if (gate) {
+    return (
+      <CredentialsBox
+        gate={gate}
+        onCancel={() => setGate(null)}
+        onSubmit={async (password, enteredKey) => {
+          const secretKey = enteredKey ?? savedSecretKey(session.email);
+          const authKey = gate.password ? await session.reauthenticate(password, secretKey ?? "") : null;
+          setGate(null);
+          await run(() => gate.action(authKey, enteredKey));
+        }}
+      />
+    );
   }
   if (!loaded) {
     return error ? (
@@ -123,7 +157,21 @@ export function PasskeySettings({
           passkey={p}
           last={loaded.passkeys.length === 1}
           onRename={(name) => run(() => api.renamePasskey(p.id, name))}
-          onDelete={() => run(() => withStepUp(api, () => api.deletePasskey(p.id)))}
+          onDelete={() =>
+            guarded(`${p.name} を削除しますか？`, "パスキーを削除", false, (authKey) =>
+              withStepUp(api, () => api.deletePasskey(p.id, authKey)),
+            )
+          }
+          unlock={p.prf_enabled === undefined || !session.hasAccountKey ? null : p.prf_enabled}
+          onUnlockChange={(enable) =>
+            enable
+              ? guarded("ロック解除を有効にしますか？", "有効にする", true, (authKey, secretKey) =>
+                  session.enablePasskeyUnlock(p.id, secretKey, authKey),
+                )
+              : guarded("ロック解除を無効にしますか？", "無効にする", false, (authKey) =>
+                  withStepUp(api, () => api.disablePrf(p.id, authKey)),
+                )
+          }
         />
       ))}
       {loaded.remaining !== null &&
@@ -134,8 +182,8 @@ export function PasskeySettings({
             onCancel={() => setConfirmRegenerate(false)}
             onConfirm={async () => {
               setConfirmRegenerate(false);
-              await run(async () => {
-                setCodes(await withStepUp(api, () => api.regenerateRecoveryCodes()));
+              await guarded("復旧コードを再生成しますか？", "再生成", false, async (authKey) => {
+                setCodes(await withStepUp(api, () => api.regenerateRecoveryCodes(authKey)));
               });
             }}
           />
@@ -157,6 +205,71 @@ export function PasskeySettings({
         </div>
       )}
     </div>
+  );
+}
+
+/** マスターパスワードや Secret Key を聞いてから行う操作。 */
+type Gate = {
+  title: string;
+  confirmLabel: string;
+  /** マスターパスワードを聞く（パスキーだけでログインしたセッション）。 */
+  password: boolean;
+  /** Secret Key を聞く（この端末に保存していない）。 */
+  secretKey: boolean;
+  action: (authKey: string | null, secretKey: string | null) => Promise<void>;
+};
+
+/** 操作の前に、マスターパスワードと Secret Key のうち要るものを入れてもらう。 */
+function CredentialsBox({
+  gate,
+  onCancel,
+  onSubmit,
+}: {
+  gate: Gate;
+  onCancel: () => void;
+  onSubmit: (password: string, secretKey: string | null) => Promise<void>;
+}) {
+  const [password, setPassword] = useState("");
+  const [secretKey, setSecretKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const titleId = useId();
+  return (
+    <form
+      aria-labelledby={titleId}
+      className="flex max-w-176 flex-col gap-4 px-4 py-2 @min-[480px]:px-6"
+      onSubmit={async (e: FormEvent) => {
+        e.preventDefault();
+        setBusy(true);
+        setError(null);
+        try {
+          await loadWasm();
+          await onSubmit(password, gate.secretKey ? secretKey : null);
+        } catch (err) {
+          setError(describeAuthError(err));
+          setBusy(false);
+        }
+      }}
+    >
+      <span id={titleId} className="text-body-large">
+        {gate.title}
+      </span>
+      <fieldset disabled={busy} className="contents">
+        {gate.password && (
+          <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
+        )}
+        {gate.secretKey && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
+      </fieldset>
+      {error && <ErrorMessage>{error}</ErrorMessage>}
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button type="button" variant="text" disabled={busy} onClick={onCancel}>
+          キャンセル
+        </Button>
+        <Button type="submit" disabled={busy}>
+          {gate.confirmLabel}
+        </Button>
+      </div>
+    </form>
   );
 }
 
@@ -214,11 +327,16 @@ function PasskeyRow({
   last,
   onRename,
   onDelete,
+  unlock,
+  onUnlockChange,
 }: {
   passkey: PasskeyInfo;
   last: boolean;
   onRename: (name: string) => Promise<void>;
   onDelete: () => Promise<void>;
+  /** このパスキーでロック解除できるか。切り替えを出さないなら `null`（版 1 のアカウント、古いサーバ）。 */
+  unlock: boolean | null;
+  onUnlockChange: (enable: boolean) => Promise<void>;
 }) {
   const [mode, setMode] = useState<"view" | "rename" | "delete">("view");
   const [name, setName] = useState(passkey.name);
@@ -236,6 +354,7 @@ function PasskeyRow({
   };
 
   const used = passkey.last_used_at === null ? "未使用" : `最終使用 ${formatTime(passkey.last_used_at)}`;
+  const note = unlock ? `${used}・ロック解除` : used;
 
   if (mode === "rename") {
     return (
@@ -277,8 +396,19 @@ function PasskeyRow({
   }
 
   return (
-    <SettingsRow label={<span className="pl-4">{passkey.name}</span>} labelId={labelId} note={<span className="pl-4">{used}</span>}>
-      <span className="flex gap-2">
+    <SettingsRow label={<span className="pl-4">{passkey.name}</span>} labelId={labelId} note={<span className="pl-4">{note}</span>}>
+      <span className="flex flex-wrap justify-end gap-2">
+        {unlock !== null && (
+          <Button
+            size="sm"
+            variant="text"
+            aria-describedby={labelId}
+            disabled={busy}
+            onClick={() => void act(() => onUnlockChange(!unlock))}
+          >
+            {unlock ? "ロック解除を無効にする" : "ロック解除を有効にする"}
+          </Button>
+        )}
         <Button
           size="sm"
           variant="text"
@@ -326,6 +456,9 @@ function AddPasskeyForm({
   const [confirming, setConfirming] = useState(false);
   const titleId = useId();
   const confirmId = useId();
+  // 最初の登録と、パスキーだけでログインしたセッションでは、マスターパスワードを照らし直す（ADR 0017 の 4）。
+  const reauth = first || session.isPasskeySession;
+  const needSecretKey = first || !session.hasSavedSecretKey;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -339,7 +472,8 @@ function AddPasskeyForm({
     setError(null);
     setRelogin(false);
     try {
-      const authKey = first ? await session.reauthenticate(password, secretKey) : null;
+      const key = needSecretKey ? secretKey : (savedSecretKey(session.email) ?? "");
+      const authKey = reauth ? await session.reauthenticate(password, key) : null;
       const { challenge_id, options } = await withStepUp(api, () => api.passkeyRegistrationOptions(authKey));
       // 登録で PRF を求めておく（あとでパスキーだけで開くのに使う。ADR 0017 の 3・#205）。
       await loadWasm();
@@ -366,10 +500,10 @@ function AddPasskeyForm({
       </span>
       <fieldset disabled={busy} className="contents">
         <TextField label="名前" required maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
-        {first && (
+        {reauth && (
           <>
             <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
-            <SecretKeyInput value={secretKey} onChange={setSecretKey} />
+            {needSecretKey && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
           </>
         )}
       </fieldset>

@@ -146,6 +146,11 @@ export class KeyringHost {
           wipe(password, secretKey);
         }
       }
+      case "empty": {
+        // 鍵を何も持たない鍵束（パスキーの PRF で Account Key だけを開く。ADR 0017 の 4）。
+        await loadWasm();
+        return this.add(Keyring.empty());
+      }
       case "free": {
         const keyring = handle === undefined ? undefined : this.keyrings.get(handle);
         if (keyring) {
@@ -213,6 +218,32 @@ export class KeyringHost {
       }
       case "account_key_id":
         return keyring.account_key_id() ?? null;
+      case "unlock_account_key_with_prf": {
+        // PRF の値と Secret Key で、PRF のラップを開いて Account Key を入れる（ADR 0017 の 4・5）。
+        // PRF の値と Secret Key は、成功しても失敗しても 0 で埋める。
+        const [prf, secretKey, credentialId, accountKeyId, wrapped] = args as [
+          Uint8Array,
+          Uint8Array,
+          Uint8Array,
+          string,
+          string,
+        ];
+        try {
+          keyring.unlock_account_key_with_prf(prf, secretKey, credentialId, accountKeyId, wrapped);
+          return undefined;
+        } finally {
+          wipe(prf, secretKey);
+        }
+      }
+      case "wrap_account_key_with_prf": {
+        // 開いてある Account Key を PRF Wrap Key で包む（開き直して確かめてある。ADR 0017 の 2-1）。
+        const [prf, secretKey, credentialId] = args as [Uint8Array, Uint8Array, Uint8Array];
+        try {
+          return keyring.wrap_account_key_with_prf(prf, secretKey, credentialId);
+        } finally {
+          wipe(prf, secretKey);
+        }
+      }
       case "wrap_account_key_for": {
         // 開いてある Account Key を、別の鍵束（第 2 段の切り替えの候補）の Master Key で包む。
         // 包んだものを開き直して元の鍵と一致することを、Rust の側で確かめてある。

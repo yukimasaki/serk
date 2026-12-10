@@ -1,0 +1,165 @@
+/**
+ * パスキーの PRF で開く（ADR 0017 の 2・4・5）：有効にする、パスキーだけでログインする、パスキーでロックを
+ * 解除する。暗号は本物（serk-wasm）で、認証器（`navigator.credentials.get`）だけを差し替える。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiClient } from "../api/client";
+import { toBase64Url } from "../lib/encoding";
+import { FakeServer } from "../test/fakeServer";
+import { upgradeAccountToV2 } from "../test/keyHierarchy";
+import {
+  PRF_NOT_RETURNED,
+  PRF_UNOPENED,
+  UserError,
+  VaultSession,
+  newSecretKey,
+  registerAccount,
+} from "./session";
+import { emptyPayload } from "./types";
+
+const EMAIL = "user@example.com";
+const PASSWORD = "correct horse battery staple";
+const TARGET = { memory_kib: 128, iterations: 1, parallelism: 1 };
+const CREDENTIAL_ID = new Uint8Array(16).fill(7);
+
+let server: FakeServer;
+/** 認証器が次に返す PRF の値（`null` なら返さない）。 */
+let prfValue: number | null;
+/** 認証器が返した PRF の値のバッファ（使い終わったら 0 で埋められているか確かめる）。 */
+let returned: ArrayBuffer[];
+
+function stubAuthenticator() {
+  vi.stubGlobal("PublicKeyCredential", function PublicKeyCredential() {});
+  Object.defineProperty(navigator, "credentials", {
+    configurable: true,
+    value: {
+      get: vi.fn(async () => {
+        const first = prfValue === null ? undefined : new Uint8Array(32).fill(prfValue).buffer;
+        if (first) returned.push(first);
+        return {
+          id: toBase64Url(CREDENTIAL_ID),
+          rawId: CREDENTIAL_ID.slice().buffer,
+          type: "public-key",
+          response: {
+            clientDataJSON: new ArrayBuffer(1),
+            authenticatorData: new ArrayBuffer(2),
+            signature: new ArrayBuffer(3),
+            userHandle: new ArrayBuffer(4),
+          },
+          getClientExtensionResults: () => (first ? { prf: { results: { first } } } : {}),
+        };
+      }),
+    },
+  });
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  server = new FakeServer();
+  server.install();
+  prfValue = 9;
+  returned = [];
+  stubAuthenticator();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+/** 版 2 のアカウントに Vault とアイテムを作り、パスワードでログインしたセッションを返す。 */
+async function v2Session(): Promise<{ secretKey: string; session: VaultSession; vaultId: string; itemId: string }> {
+  server.kdfTarget = TARGET;
+  const secretKey = newSecretKey();
+  await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);
+  let session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+  const vaultId = await session.createVault("開発");
+  const itemId = await session.createItem(vaultId, { ...emptyPayload(), title: "GitHub" });
+  await session.logout();
+  await upgradeAccountToV2(EMAIL, PASSWORD, secretKey);
+  session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+  return { secretKey, session, vaultId, itemId };
+}
+
+const posts = (path: string) => server.requests.filter((r) => r.method === "POST" && r.path === `/api/v1${path}`);
+
+describe("パスキーの PRF で開く", () => {
+  it("有効にしたパスキーだけでログインし、Vault を開く。PRF の値はサーバに送らず、使ったら 0 で埋める", async () => {
+    const { secretKey, session, vaultId, itemId } = await v2Session();
+    expect(session.hasAccountKey).toBe(true);
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    const put = server.requests.find((r) => r.method === "PUT")!.body as Record<string, unknown>;
+    expect(put.account_key_id).toBe(server.user(EMAIL).accountKeyId);
+    expect(server.prfWraps.get(EMAIL)?.credentialId).toBe(toBase64Url(CREDENTIAL_ID));
+    await session.logout();
+
+    const ask = vi.fn(async () => secretKey);
+    const unlocked = await VaultSession.loginWithPasskey(new ApiClient(), ask);
+    expect(ask).toHaveBeenCalledWith(EMAIL);
+    expect(unlocked.isPasskeySession).toBe(true);
+    expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+
+    // PRF の値（0x09 の並び）も PRF を表す鍵も、どの本文にも入らない。
+    const prfText = toBase64Url(new Uint8Array(32).fill(9));
+    const all = JSON.stringify(server.requests.map((r) => r.body));
+    expect(all).not.toContain(prfText);
+    expect(all).not.toContain('"prf"');
+    expect(all).not.toContain(PASSWORD);
+    // Worker へ移した（切り離された）か、0 で埋められている。
+    expect(returned.length).toBeGreaterThan(0);
+    for (const buffer of returned) {
+      expect(buffer.byteLength === 0 || new Uint8Array(buffer).every((b) => b === 0)).toBe(true);
+    }
+  });
+
+  it("認証器が PRF の値を返さなければ、サーバに送らない", async () => {
+    const { secretKey, session } = await v2Session();
+    prfValue = null;
+    await expect(session.enablePasskeyUnlock(1, secretKey, null)).rejects.toThrow(PRF_NOT_RETURNED);
+    expect(server.requests.some((r) => r.method === "PUT")).toBe(false);
+
+    prfValue = 9;
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    prfValue = null;
+    await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey)).rejects.toThrow(
+      PRF_NOT_RETURNED,
+    );
+    expect(posts("/auth/passkey-unlock")).toHaveLength(0);
+  });
+
+  it("PRF の値が違えば開けず、受け取ったセッションを失効させる", async () => {
+    const { secretKey, session } = await v2Session();
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    prfValue = 3;
+    const before = posts("/auth/logout").length;
+    await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey)).rejects.toThrow(PRF_UNOPENED);
+    expect(posts("/auth/logout").length).toBe(before + 1);
+    // Secret Key を聞かれてキャンセルしても、受け取ったセッションを失効させる。
+    prfValue = 9;
+    await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => null)).rejects.toBeInstanceOf(UserError);
+    expect(posts("/auth/logout").length).toBe(before + 2);
+  });
+
+  it("パスキーだけのセッションは、パスキーでもマスターパスワードでもロックを解除できる", async () => {
+    const { secretKey, session, vaultId, itemId } = await v2Session();
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    const unlocked = await VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey);
+
+    unlocked.lock();
+    expect(unlocked.getSnapshot().items).toEqual([]);
+    const challenges = posts("/auth/passkey-unlock/options").length;
+    await unlocked.unlockWithPasskey(async () => secretKey);
+    expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    // ロックの解除では、サーバに challenge を取りに行かない。
+    expect(posts("/auth/passkey-unlock/options").length).toBe(challenges);
+
+    unlocked.lock();
+    await expect(unlocked.unlock("wrong password", secretKey)).rejects.toBeInstanceOf(UserError);
+    await unlocked.unlock(PASSWORD, secretKey);
+    expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    // マスターパスワードを確かめたあとは、Auth Key を作れる（認証の設定を変える操作に使う）。
+    await expect(unlocked.reauthenticate(PASSWORD, secretKey)).resolves.toBe(server.user(EMAIL).authKey);
+  });
+});
