@@ -18,6 +18,7 @@ pub mod import;
 pub mod inject;
 pub mod items;
 pub mod json;
+pub mod key_hierarchy;
 pub mod keyring;
 pub mod keys;
 pub mod manifest;

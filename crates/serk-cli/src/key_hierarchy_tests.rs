@@ -1,6 +1,6 @@
 //! 鍵の階層の版 2（ADR 0017 の 1、段取り 4）を CLI が読む通しのテスト。実際のサーバ（インメモリ DB）を
 //! 版 2 への切り替えを有効にして起動し直し、`POST /account/key-hierarchy` を直接呼んで版 2 のアカウントを
-//! 作る（CLI からの切り替えは段取り 5）。
+//! 作る（ほかのクライアントが切り替えた、の代わり。CLI の自動の切り替えは `account_key_tests`）。
 //!
 //! 版 2 では、Vault Key は Account Key でラップしてあり、Account Key はその世代の Master Key で包んで
 //! サーバに置く。CLI は Master Key で Account Key を開き、Account Key で Vault Key を開く。オフラインでも
@@ -450,9 +450,11 @@ fn known_generations_without_the_fields_are_version_1() {
 /// 手元のキャッシュの Vault Key を開ける。
 #[test]
 fn unopenable_v2_entry_falls_back_to_the_master_key() {
-    let Some(f) = fixture(Mode::Keyring) else {
+    let Some(mut f) = fixture(Mode::Keyring) else {
         return;
     };
+    // 版 2 への切り替えを無効にしたサーバ（解錠で自動で切り替えない）。
+    f.raise_target(TARGET);
     f.create_vault("dev");
     session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
     let good = server_state(&f.home);

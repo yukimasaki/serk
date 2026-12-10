@@ -811,10 +811,24 @@ pub(crate) fn upgrade_after_password(
     let Some(state) = state else {
         return (masters, cache);
     };
-    if let Err(e) = upgrade_master_kdf(ctx, first, state, SWITCH_BODY_LIMIT) {
-        eprintln!(
-            "警告: 鍵導出のコストを上げられませんでした（{e:#}）。今のパラメータのまま使います。次にマスターパスワードを入力したときにやり直します"
-        );
+    // 版 1 のアカウントは版 2 に切り替える（ADR 0017 の 1）。版 2 への切り替えは第 2 段の目標も入れるので、
+    // 第 2 段の切り替えは、切り替えなかったときだけ行う。
+    let state = match crate::key_hierarchy::switch_after_password(ctx, first, state) {
+        Ok(crate::key_hierarchy::Outcome::Skipped(state)) => Some(state),
+        Ok(crate::key_hierarchy::Outcome::Switched) => None,
+        Err(e) => {
+            eprintln!(
+                "警告: 鍵の階層を切り替えられませんでした（{e:#}）。次にマスターパスワードを入力したときにやり直します"
+            );
+            None
+        }
+    };
+    if let Some(state) = state {
+        if let Err(e) = upgrade_master_kdf(ctx, first, state, SWITCH_BODY_LIMIT) {
+            eprintln!(
+                "警告: 鍵導出のコストを上げられませんでした（{e:#}）。今のパラメータのまま使います。次にマスターパスワードを入力したときにやり直します"
+            );
+        }
     }
     // 切り替えの中の同期（追従した・やり直した）で、ディスクのキャッシュが新しくなっていることがある。
     // ディスクの `kdf_known` は、ディスクのキャッシュを開ける世代を必ず含むので、両方をディスクから取る。
@@ -975,7 +989,12 @@ pub(crate) fn upgrade_master_kdf(
                         // 保留中の Vault Key のローテーションは、この端末からは終えも取りやめもしない
                         // （ほかの端末が進めているかもしれない）。切り替えを見送り、案内する。
                         refresh_master_kdf(home)?;
-                        return Err(pending_rotations_error(home, &account, &cache));
+                        return Err(pending_rotations_error(
+                            home,
+                            &account,
+                            &cache,
+                            "鍵導出の切り替え",
+                        ));
                     }
                     _ => {
                         // 結果が分からない。候補は残し、サーバの値で確かめられれば片付ける。
@@ -1053,14 +1072,30 @@ pub(crate) fn rewrap_vaults(
     new_master: &MasterKey,
     cache: &Cache,
 ) -> anyhow::Result<Vec<VaultRewrap>> {
+    // 包む鍵の世代は、ラップには入らない（印にだけ使う）。
+    let new = WrapKey::Master {
+        generation: -1,
+        key: new_master,
+    };
+    rewrap_vaults_with(home, masters, new, cache)
+}
+
+/// 全 Vault の Vault Key を `new`（新しい Master Key か Account Key）でラップし直し、送る前に取り出して
+/// 確かめる。AAD（`vault_id`・鍵の世代）は今と同じ。開けない Vault があればエラー。
+pub(crate) fn rewrap_vaults_with(
+    home: &Home,
+    masters: &Masters,
+    new: WrapKey<'_>,
+    cache: &Cache,
+) -> anyhow::Result<Vec<VaultRewrap>> {
     let mut out = Vec::with_capacity(cache.vaults.len());
     for v in cache.vaults.values() {
         // 確認済みの鍵の世代と照らしてから取り出す（ADR 0013）。
         let vk = keys::open_vault_key_any(Some(home), masters, v)?;
         let epoch = u64::try_from(v.key_epoch).context("鍵の世代が不正です")?;
-        let wrapped = serk_core::wrap_vault_key(new_master, &v.id, epoch, &vk)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let back = serk_core::unwrap_vault_key(new_master, &v.id, epoch, &wrapped)
+        let wrapped = new.wrap_vault_key(&v.id, epoch, &vk)?;
+        let back = new
+            .unwrap_vault_key(&v.id, epoch, &wrapped)
             .map_err(|_| anyhow::anyhow!("ラップし直した Vault {} の鍵を取り出せません", v.id))?;
         anyhow::ensure!(
             back == vk,
@@ -1134,6 +1169,7 @@ pub(crate) fn pending_rotations_error(
     home: &Home,
     account: &Account,
     cache: &Cache,
+    what: &str,
 ) -> anyhow::Error {
     let pending: Vec<&str> = cache
         .vaults
@@ -1147,7 +1183,7 @@ pub(crate) fn pending_rotations_error(
         format!("（Vault: {}）", pending.join(", "))
     };
     anyhow::anyhow!(
-        "Vault の鍵のローテーションが途中{which}なので、鍵導出の切り替えを見送りました。\
+        "Vault の鍵のローテーションが途中{which}なので、{what}を見送りました。\
          `serk vault rotate-key <vault>` で終えるか `--abort` で取りやめてから、もう一度 `serk unlock` してください"
     )
 }
@@ -1550,8 +1586,12 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             let stale = cfg.stale_vaults(&cache);
             // 印を足す前の CLI が封印した名前の一覧には、高機密の印が無い（#125）。預け直して入れる。
             let needs_marks = !cfg.sealed_marks && !cache.vaults.is_empty();
-            // 第 2 段を目標に上げるには、マスターパスワードが要る（ADR 0012 の 2 節）。
-            let switch = state.as_ref().is_some_and(masterkdf::wants_switch);
+            // 第 2 段を目標に上げる・鍵の階層を版 2 に切り替えるには、マスターパスワードが要る
+            // （ADR 0012 の 2 節、ADR 0017 の 1）。
+            let switch = state.as_ref().is_some_and(|s| {
+                masterkdf::wants_switch(s)
+                    || crate::key_hierarchy::can_switch(&ctx.home, &account, s)
+            });
             // 切り替えだけが理由か（預けた鍵も名前も、Secret Key の控えもそのまま使える）。
             let only_switch =
                 !rekey && stale.is_empty() && !needs_marks && cfg.sealed_secret_key.is_some();
@@ -1563,7 +1603,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             {
                 if switch && !rekey {
                     eprintln!(
-                        "サーバの設定に合わせて鍵導出のコストを上げます。マスターパスワードを入力してください。"
+                        "サーバの設定に合わせて鍵を切り替えます。マスターパスワードを入力してください。"
                     );
                 } else if needs_marks && stale.is_empty() && !rekey {
                     eprintln!(

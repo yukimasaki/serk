@@ -1218,13 +1218,79 @@ impl<'a> Authed<'a> {
         Ok(Self::json::<Switched>(&res, "master-kdf")?.master_key_generation)
     }
 
-    /// テストだけ：鍵の階層を版 2 に切り替える（`POST /account/key-hierarchy`）。クライアントからの
-    /// 切り替えはまだ呼ばない（ADR 0017 の 9 の段取り 5）。新しい Master Key の世代を返す。
+    /// テストだけ：本文をそのまま送って、鍵の階層を版 2 に切り替える（ほかのクライアントの切り替えの
+    /// 代わり）。新しい Master Key の世代を返す。
     #[cfg(test)]
-    pub fn switch_key_hierarchy(&mut self, body: &serde_json::Value) -> ApiResult<i64> {
+    pub fn switch_key_hierarchy_json(&mut self, body: &serde_json::Value) -> ApiResult<i64> {
         let body = serde_json::to_vec(body).map_err(|_| ApiError::Malformed("key-hierarchy"))?;
         let (_, res, _) = self.send(Method::Post, "/account/key-hierarchy", None, Some(&body))?;
         Ok(Self::json::<Switched>(&res, "key-hierarchy")?.master_key_generation)
+    }
+
+    /// 鍵の階層を版 2 に切り替える（`POST /account/key-hierarchy`、ADR 0017 の 1）。`vaults` は、同じ
+    /// 試み（`account_key.account_key_id`）で預けたラップとあわせて全 Vault。新しい世代を返す。
+    pub fn switch_key_hierarchy(
+        &mut self,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        account_key: &AccountKeyRewrap,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<i64> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            expected_generation: i64,
+            master_kdf: &'a MasterKdfDto,
+            #[serde(flatten)]
+            account_key: &'a AccountKeyRewrap,
+            vaults: &'a [VaultRewrap],
+        }
+        let body = serde_json::to_vec(&Req {
+            expected_generation,
+            master_kdf,
+            account_key,
+            vaults,
+        })
+        .map_err(|_| ApiError::Malformed("key-hierarchy"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/key-hierarchy", None, Some(&body))?;
+        Ok(Self::json::<Switched>(&res, "key-hierarchy")?.master_key_generation)
+    }
+
+    /// 版 2 への切り替えで送るラップの一部を、試み（`account_key_id`）に預ける
+    /// （`POST /account/key-hierarchy/staged-vaults`）。`vaults` が空なら何も預けず、切り替えられるかだけを
+    /// サーバに照らさせる（無効なら 409 `key_hierarchy_disabled`）。
+    pub fn stage_key_hierarchy_vaults(
+        &mut self,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        account_key_id: &str,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "expected_generation": expected_generation,
+            "master_kdf": master_kdf,
+            "key_hierarchy": 2,
+            "account_key_id": account_key_id,
+            "vaults": vaults,
+        }))
+        .map_err(|_| ApiError::Malformed("key-hierarchy"))?;
+        self.send(
+            Method::Post,
+            "/account/key-hierarchy/staged-vaults",
+            None,
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    /// 版 2 への切り替えの試み（`account_key_id`）で預けたラップを消す。
+    pub fn clear_key_hierarchy_attempt(&mut self, account_key_id: &str) -> ApiResult<()> {
+        self.send(
+            Method::Delete,
+            &format!("/account/key-hierarchy/staged-vaults?account_key_id={account_key_id}"),
+            None,
+            None,
+        )?;
+        Ok(())
     }
 
     /// 切り替えで送るラップの一部を預ける（`POST /account/master-kdf/staged-vaults`）。

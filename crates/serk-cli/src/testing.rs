@@ -481,7 +481,7 @@ impl Fixture {
         });
         let generation =
             crate::session::with_api(&self.home, &self.home.account().unwrap(), |api| {
-                api.switch_key_hierarchy(&body)
+                api.switch_key_hierarchy_json(&body)
             })
             .unwrap();
         assert_eq!(generation, 1);
