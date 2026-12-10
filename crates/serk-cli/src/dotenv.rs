@@ -29,6 +29,11 @@ impl std::fmt::Display for Unsafe {
 
 /// `.env` に書き出して、どの読み手でも同じ値になるかを確かめる。
 pub fn check_value(value: &str) -> Result<(), Unsafe> {
+    check(value, false)
+}
+
+/// `double_quote_ok` は、単一引用符で囲んだ値を読むとき（`"` がそのまま読まれる）に立てる。
+fn check(value: &str, double_quote_ok: bool) -> Result<(), Unsafe> {
     // 既存ファイルの解析（`scan`）と同じく、U+2028 / U+2029 も改行とみなす。
     if value.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
         return Err(Unsafe::Newline);
@@ -36,7 +41,7 @@ pub fn check_value(value: &str) -> Result<(), Unsafe> {
     if value.chars().any(|c| c.is_control() && c != '\t') {
         return Err(Unsafe::ControlCharacter);
     }
-    if value.contains('"') {
+    if !double_quote_ok && value.contains('"') {
         return Err(Unsafe::DoubleQuote);
     }
     let expands = value.as_bytes().windows(2).any(|pair| {
@@ -273,7 +278,9 @@ fn scan(text: &str) -> Result<Vec<Entry<'_>>, ParseError> {
 }
 
 /// 代入の値を、どの読み手でも同じになる場合だけ取り出す。
-fn entry_value(value: &str) -> Result<&str, Problem> {
+///
+/// `spaced` は、`=` と値のあいだに空白があったか（`A= # c` は空の値とコメントになる）。
+fn entry_value(value: &str, spaced: bool) -> Result<&str, Problem> {
     let value = match value.chars().next() {
         Some('`') => return Err(Problem::Backtick),
         Some(quote @ ('"' | '\'')) => {
@@ -283,12 +290,21 @@ fn entry_value(value: &str) -> Result<&str, Problem> {
             if quote == '"' && inner.contains('\\') {
                 return Err(Problem::EscapeInDoubleQuotes);
             }
+            if quote == '\'' && !inner.contains('\r') {
+                // 単一引用符の中の LF の改行と `"` は、どの読み手もそのまま読む。
+                inner
+                    .split('\n')
+                    .try_for_each(|line| check(line, true))
+                    .map_err(Problem::Value)?;
+                return Ok(inner);
+            }
             inner
         }
         _ => {
             let line = value.trim_end_matches(['\n', '\r']);
             let line = match line.find('#') {
                 None => line,
+                Some(0) if spaced => "",
                 Some(at) if at > 0 && line[..at].ends_with([' ', '\t']) => &line[..at],
                 Some(_) => return Err(Problem::Hash),
             };
@@ -315,12 +331,20 @@ pub fn parse(text: &str) -> Result<Vars, ParseError> {
             line: entry.line,
             problem,
         };
+        // `KEY: VALUE` と、タブで区切った `export` は、変数を作らない読み手や名前を変える読み手がある。
+        let head = entry.raw.trim_start_matches('\u{feff}').trim_start();
+        let head = head.strip_prefix("export ").map_or(head, str::trim_start);
+        if head.starts_with("export\t") || !head[key.len()..].trim_start().starts_with('=') {
+            return Err(fail(Problem::NotAssignment));
+        }
         crate::uri::validate_segment(crate::uri::Segment::Field, key)
             .map_err(|_| fail(Problem::Name))?;
         if vars.iter().any(|(name, _)| name == key) {
             return Err(fail(Problem::Duplicate));
         }
-        let value = entry_value(value).map_err(fail)?;
+        let at = entry.raw.len() - value.len();
+        let spaced = entry.raw[..at].ends_with([' ', '\t']);
+        let value = entry_value(value, spaced).map_err(fail)?;
         vars.push((key.to_owned(), Zeroizing::new(value.to_owned())));
     }
     Ok(vars)
@@ -478,7 +502,8 @@ mod tests {
     #[test]
     fn parse_reads_values_that_all_readers_agree_on() {
         let text = "\u{feff}# comment\r\n\r\nexport A=plain value  # c\r\nB='single # kept'\n\
-                    C=\"double\" # c\nD=\nE=''\nF: yaml\nG=a\\b\nH=it's\n";
+                    C=\"double\" # c\nD=\nE=''\nF= # unset\nG=a\\b\nH=it's\n\
+                    KEY='-----BEGIN-----\nabc\n-----END-----'\nJSON='{\"a\":1}'\n";
         assert_eq!(
             parsed(text),
             [
@@ -487,9 +512,11 @@ mod tests {
                 ("C", "double"),
                 ("D", ""),
                 ("E", ""),
-                ("F", "yaml"),
+                ("F", ""),
                 ("G", "a\\b"),
                 ("H", "it's"),
+                ("KEY", "-----BEGIN-----\nabc\n-----END-----"),
+                ("JSON", "{\"a\":1}"),
             ]
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
         );
@@ -522,12 +549,12 @@ mod tests {
             ("A=SECRET#VALUE\n", 1, Problem::Hash),
             ("A=#SECRETVALUE\n", 1, Problem::Hash),
             ("A=pre$SECRETVALUE\n", 1, Problem::Value(Unsafe::Expansion)),
-            ("A='SECRET\nVALUE'\n", 1, Problem::Value(Unsafe::Newline)),
-            (
-                "A='SECRET\"VALUE'\n",
-                1,
-                Problem::Value(Unsafe::DoubleQuote),
-            ),
+            ("A=\"SECRET\nVALUE\"\n", 1, Problem::Value(Unsafe::Newline)),
+            ("A='SECRET\r\nVALUE'\n", 1, Problem::Value(Unsafe::Newline)),
+            ("A='SECRET\n$VALUE'\n", 1, Problem::Value(Unsafe::Expansion)),
+            ("A=SECRET\"VALUE\n", 1, Problem::Value(Unsafe::DoubleQuote)),
+            ("A: SECRETVALUE\n", 1, Problem::NotAssignment),
+            ("export\tA=SECRETVALUE\n", 1, Problem::NotAssignment),
             ("A=1\n\nA=SECRETVALUE\n", 3, Problem::Duplicate),
             ("..=SECRETVALUE\n", 1, Problem::Name),
         ];

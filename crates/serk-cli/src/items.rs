@@ -1054,11 +1054,13 @@ pub fn item_import_env(
 ) -> anyhow::Result<()> {
     crate::uri::validate_segment(crate::uri::Segment::Item, title)
         .map_err(|e| anyhow::anyhow!("アイテムのタイトル: {e}"))?;
-    let bytes = read_env_source(source)?;
-    let text =
-        std::str::from_utf8(&bytes).map_err(|_| anyhow::anyhow!("内容が UTF-8 ではありません"))?;
-    let vars =
-        crate::dotenv::parse(text).map_err(|e| anyhow::anyhow!("{e}。何も保存していません"))?;
+    // 元の内容は、同期や承認を待つ前にゼロ化して捨てる。
+    let vars = {
+        let bytes = read_env_source(source)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| anyhow::anyhow!("内容が UTF-8 ではありません"))?;
+        crate::dotenv::parse(text).map_err(|e| anyhow::anyhow!("{e}。何も保存していません"))?
+    };
     anyhow::ensure!(!vars.is_empty(), "変数がありません。何も保存していません");
     let (account, store) = open_for_write(ctx)?;
     let v = store.vault(vault)?;
