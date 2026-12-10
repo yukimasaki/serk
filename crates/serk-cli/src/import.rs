@@ -16,6 +16,10 @@
 //! | メモ | メモ |
 //! | フォルダ | タグ（フォルダの名前） |
 //!
+//! URL の照合方式がドメイン（既定）以外（ホスト・前方一致・完全一致・正規表現・一致させない）の URL は、
+//! 型 url ではなく text にする。serk の拡張はドメインで照合するので、url にすると Bitwarden では
+//! 出さなかったページにも候補を出すため。
+//!
 //! パスワードの履歴、パスキー、添付ファイル（JSON に入らない）は取り込まない。
 //!
 //! ## タイトル
@@ -116,6 +120,10 @@ struct Login {
 struct Uri {
     #[serde(default, deserialize_with = "opt_secret")]
     uri: Option<Secret>,
+    /// 照合方式。`null`（既定）・0（ドメイン）・1（ホスト）・2（前方一致）・3（完全一致）・
+    /// 4（正規表現）・5（一致させない）。
+    #[serde(rename = "match", default)]
+    match_kind: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -162,24 +170,38 @@ pub(crate) struct Plan {
 
 /// 書き出しのファイルを、ゼロ化するバッファへ読む。
 fn read_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    let file = std::fs::File::open(path)
+    let mut file = std::fs::File::open(path)
         .with_context(|| format!("ファイルを開けません: {}", path.display()))?;
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    anyhow::ensure!(
-        len <= MAX_EXPORT,
-        "ファイルが大きすぎます（{} MiB まで）",
-        MAX_EXPORT / 1024 / 1024
-    );
-    let cap = usize::try_from(len.min(MAX_EXPORT) + 1).unwrap_or(0);
-    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
-    file.take(MAX_EXPORT + 1)
-        .read_to_end(&mut buf)
+    let meta = file
+        .metadata()
         .with_context(|| format!("ファイルを読めません: {}", path.display()))?;
+    // 大きさの分からない入力（パイプなど）は読まない。確保し直すと、古い領域に平文が残るため。
+    anyhow::ensure!(meta.is_file(), "通常のファイルを指定してください");
     anyhow::ensure!(
-        buf.len() as u64 <= MAX_EXPORT,
+        meta.len() <= MAX_EXPORT,
         "ファイルが大きすぎます（{} MiB まで）",
         MAX_EXPORT / 1024 / 1024
     );
+    let len = usize::try_from(meta.len()).context("ファイルが大きすぎます")?;
+    // 大きさより 1 バイト多い固定の領域へ読み、伸びていれば断る（領域は確保し直さない）。
+    let mut buf = Zeroizing::new(vec![0u8; len + 1]);
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("ファイルを読めません: {}", path.display())));
+            }
+        }
+    }
+    anyhow::ensure!(
+        filled <= len,
+        "読み込みのあいだにファイルが変わりました。もう一度実行してください"
+    );
+    buf.truncate(filled);
     Ok(buf)
 }
 
@@ -223,9 +245,13 @@ pub(crate) fn plan(json: &[u8]) -> anyhow::Result<Plan> {
             name: name.clone(),
             reason: reason.to_owned(),
         };
-        let (kind, mut fields) = match item.kind {
-            1 => (KIND_LOGIN, login_fields(&item, &name, &mut out.warnings)),
-            2 => ("secret_bundle", Vec::new()),
+        let (kind, mut fields, reserved): (_, _, &[&str]) = match item.kind {
+            1 => (
+                KIND_LOGIN,
+                login_fields(&item, &name, &mut out.warnings),
+                &["username", "password", "url", "otp"],
+            ),
+            2 => ("secret_bundle", Vec::new(), &[]),
             3 => {
                 out.skipped
                     .push(skip("カードは serk のアイテムの種類にありません"));
@@ -236,13 +262,21 @@ pub(crate) fn plan(json: &[u8]) -> anyhow::Result<Plan> {
                     .push(skip("ID は serk のアイテムの種類にありません"));
                 continue;
             }
-            5 => ("ssh_key", ssh_fields(&item)),
+            5 => (
+                "ssh_key",
+                ssh_fields(&item),
+                &["private_key", "public_key", "fingerprint"],
+            ),
             n => {
                 out.skipped
                     .push(skip(&format!("対応していない種類です（type {n}）")));
                 continue;
             }
         };
+        // 種類の既定のフィールドの名前は、値が無くても空けておく（拡張は名前で username・password を
+        // 選ぶので、カスタムフィールドの値をログインのパスワードとして入れないため）。
+        let mut taken: HashSet<String> = reserved.iter().map(|n| (*n).to_owned()).collect();
+        taken.extend(fields.iter().map(|f| f.name.clone()));
         for f in item.fields.iter().flatten() {
             let field_type = match f.kind {
                 0 | 2 => FieldType::Text,
@@ -251,13 +285,15 @@ pub(crate) fn plan(json: &[u8]) -> anyhow::Result<Plan> {
                 _ => continue,
             };
             let raw_name = f.name.as_deref().map(String::as_str).unwrap_or_default();
-            fields.push(field(
+            let mut custom = field(
                 raw_name,
                 f.value.as_deref().map(String::as_str).unwrap_or_default(),
                 field_type,
-            ));
+            );
+            custom.name = first_free(&custom.name, &taken);
+            taken.insert(custom.name.clone());
+            fields.push(custom);
         }
-        dedupe_field_names(&mut fields);
 
         let mut payload = ItemPayload::new(kind, String::new());
         if let Some(notes) = &item.notes {
@@ -309,14 +345,31 @@ fn login_fields(item: &BwItem, name: &str, warnings: &mut Vec<Note>) -> Vec<Fiel
         .uris
         .iter()
         .flatten()
-        .filter_map(|u| non_empty(&u.uri));
-    for (i, uri) in uris.enumerate() {
+        .filter_map(|u| Some((non_empty(&u.uri)?, u.match_kind)));
+    let mut narrowed = false;
+    for (i, (uri, match_kind)) in uris.enumerate() {
         let n = if i == 0 {
             "url".to_owned()
         } else {
             format!("url-{}", i + 1)
         };
-        fields.push(field(&n, uri, FieldType::Url));
+        // serk の拡張はドメイン（登録可能ドメイン）で照合する。それより狭い照合方式の URL を
+        // 型 url にすると、Bitwarden では出さなかったページにも候補を出すので、text にして
+        // 候補に使わない。
+        let field_type = if matches!(match_kind, None | Some(0)) {
+            FieldType::Url
+        } else {
+            narrowed = true;
+            FieldType::Text
+        };
+        fields.push(field(&n, uri, field_type));
+    }
+    if narrowed {
+        warnings.push(Note {
+            name: name.to_owned(),
+            reason: "URL の照合方式がドメイン以外なので、その URL は text のフィールドで取り込みました（自動入力の候補に使いません）"
+                .to_owned(),
+        });
     }
     if let Some(totp) = non_empty(&login.totp) {
         if serk_core::Totp::parse(totp).is_ok() {
@@ -389,15 +442,6 @@ fn first_free(base: &str, taken: &HashSet<String>) -> String {
         .map(|n| format!("{base}-{n}"))
         .find(|c| !taken.contains(c))
         .unwrap_or_default()
-}
-
-fn dedupe_field_names(fields: &mut [Field]) {
-    let mut taken = HashSet::new();
-    for f in fields {
-        let name = first_free(&f.name, &taken);
-        taken.insert(name.clone());
-        f.name = name;
-    }
 }
 
 /// アイテムごとに、ファイルの中で重ならないタイトルを決める。
@@ -493,7 +537,14 @@ pub fn bitwarden(ctx: &Ctx, path: &Path, vault: Option<&str>) -> anyhow::Result<
             "{name} で止まりました。流し直すと、取り込んだアイテムは飛ばして残りを取り込みます"
         )));
     }
-    eprintln!("書き出したファイルを削除してください: {}", path.display());
+    if skipped.is_empty() && plan.warnings.is_empty() {
+        eprintln!("書き出したファイルを削除してください: {}", path.display());
+    } else {
+        eprintln!(
+            "取り込めなかったアイテムと注意を確かめてから、書き出したファイルを削除してください: {}",
+            path.display()
+        );
+    }
     Ok(())
 }
 
@@ -523,6 +574,10 @@ pub(crate) const SAMPLE: &str = r#"{
         {"id": "4", "type": 4, "name": "Me", "identity": {"firstName": "Taro"}},
         {"id": "5", "type": 5, "name": "deploy key", "sshKey": {"privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----", "publicKey": "ssh-ed25519 AAAA dummy", "keyFingerprint": "SHA256:dummy"}},
         {"id": "6", "type": 1, "name": "Example Site", "login": {"username": "bob", "password": "dummy-pass-2", "totp": "steam://ABCDEF", "uris": null, "fido2Credentials": [{"credentialId": "x"}]}},
+        {"id": "8", "type": 1, "name": "Strict", "fields": [{"name": "password", "value": "not-the-login", "type": 1}],
+         "login": {"username": null, "password": null, "totp": null,
+           "uris": [{"match": 0, "uri": "https://a.example.com"}, {"match": 3, "uri": "https://b.example.com/only"},
+                    {"match": 5, "uri": "https://c.example.com"}]}},
         {"id": "7", "type": 9, "name": "Future"}
       ]
     }"#;
@@ -546,7 +601,13 @@ mod tests {
             .collect();
         assert_eq!(
             titles,
-            ["Example-Site", "Note", "deploy-key", "Example-Site-2"]
+            [
+                "Example-Site",
+                "Note",
+                "deploy-key",
+                "Example-Site-2",
+                "Strict"
+            ]
         );
         assert_eq!(renamed.len(), 3);
         assert!(renamed.contains(&("Example Site".into(), "Example-Site-2".into())));
@@ -587,12 +648,22 @@ mod tests {
         assert_eq!(get(second, "otp").field_type, FieldType::Hidden);
         assert!(second.field("", "url").is_none());
 
+        // ドメインより狭い照合方式の URL は、候補に使わない text にする。ログインのパスワードが
+        // 無くても、カスタムフィールドに password の名前を渡さない。
+        let strict = &plan.items[4].payload;
+        assert_eq!(get(strict, "url").field_type, FieldType::Url);
+        assert_eq!(get(strict, "url-2").field_type, FieldType::Text);
+        assert_eq!(get(strict, "url-3").field_type, FieldType::Text);
+        assert!(strict.field("", "password").is_none());
+        assert_eq!(get(strict, "password-2").value, "not-the-login");
+
         let skipped: Vec<&str> = plan.skipped.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(skipped, ["My Card", "Me", "Future"]);
         assert!(plan.skipped[0].reason.contains("カード"));
         assert!(plan.skipped[2].reason.contains("type 9"));
         let warnings: Vec<&str> = plan.warnings.iter().map(|n| n.reason.as_str()).collect();
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[2].contains("照合方式"));
         assert!(warnings[0].contains("otp"));
         assert!(warnings[1].contains("パスキー"));
         // カードの値は読まない（理由にも出ない）。
@@ -645,5 +716,7 @@ mod tests {
         assert_eq!(read_file(&path).unwrap().as_slice(), SAMPLE.as_bytes());
         let missing = dir.path().join("none.json");
         assert!(read_file(&missing).is_err());
+        // ディレクトリなど、通常のファイルでないものは読まない。
+        assert!(read_file(dir.path()).is_err());
     }
 }

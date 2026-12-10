@@ -2431,7 +2431,13 @@ fn bitwarden_import_creates_items_once() {
     let names: Vec<&str> = first.iter().map(|(_, p)| p.title.as_str()).collect();
     assert_eq!(
         names,
-        ["Example-Site", "Example-Site-2", "Note", "deploy-key"]
+        [
+            "Example-Site",
+            "Example-Site-2",
+            "Note",
+            "Strict",
+            "deploy-key"
+        ]
     );
     // 元からあった Note は書き換えない。
     assert!(
