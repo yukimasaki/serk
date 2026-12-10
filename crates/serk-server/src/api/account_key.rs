@@ -167,10 +167,18 @@ pub async fn begin(
     .await?;
 
     // 古い Account Key を包むラップを、確定を待たずに消す（ADR 0019 の 2 の 4）。
-    // - PRF のラップ（ADR 0017 の 6 の `webauthn_credentials.prf_wrapped_account_key` など）：PRF の解錠の
-    //   サーバ（ADR 0017 の段取りの 6）を入れるときに、ここで NULL にする。列はまだ無い
+    // - PRF のラップ（ADR 0017 の 6）。PRF の解錠は、作り直したあとに有効にし直す。そのパスキーで始めた
+    //   セッションは、下でほかのセッションとまとめて失効させる
     // - 復旧キーの列と保留の列（ADR 0018 の 3 の `users.recovery_*`・`recovery_pending_*`）：復旧キーの
     //   サーバ（ADR 0018 の段取り）を入れるときに、ここで NULL にする。列はまだ無い
+    sqlx::query(
+        "UPDATE webauthn_credentials
+         SET prf_wrapped_account_key = NULL, prf_account_key_id = NULL, prf_enabled_at = NULL
+         WHERE user_id = ?",
+    )
+    .bind(user.user_id)
+    .execute(&mut *tx)
+    .await?;
     for id in &req.remove_passkeys {
         let removed = sqlx::query("DELETE FROM webauthn_credentials WHERE id = ? AND user_id = ?")
             .bind(id)
@@ -191,9 +199,8 @@ pub async fn begin(
             .await?;
     }
 
-    // ほかのセッションを使い続けさせない（ADR 0019 の 2 の 5）。新しいセッションには、ログインに使った
-    // パスキー（ADR 0017 の `sessions.login_credential_id`）を結び付けない。その列はまだ無いので、PRF の
-    // 解錠のサーバを入れるときに、ここで NULL にする。
+    // ほかのセッションを使い続けさせない（ADR 0019 の 2 の 5）。新しいセッションは Auth Key で始めたものとし、
+    // ログインに使ったパスキー（`sessions.login_credential_id`）を結び付けない（`LoginInfo::AUTH_KEY`）。
     let (device_name, second_factor_at): (String, Option<i64>) =
         sqlx::query_as("SELECT device_name, second_factor_at FROM sessions WHERE id = ?")
             .bind(&user.session_id)
@@ -222,6 +229,7 @@ pub async fn begin(
         user.user_id,
         &device_name,
         second_factor_at,
+        crate::api::auth::LoginInfo::AUTH_KEY,
     )
     .await?;
     commit_and_checkpoint(&state, tx, "Account Key の作り直しの開始").await?;

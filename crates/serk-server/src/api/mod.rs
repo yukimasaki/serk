@@ -8,6 +8,7 @@ pub mod items;
 pub mod login;
 mod page;
 pub mod passkeys;
+pub mod prf;
 pub mod rotation;
 pub mod scope;
 pub mod sync;
@@ -91,6 +92,14 @@ pub fn router() -> Router<AppState> {
             "/account/passkeys/{id}",
             axum::routing::patch(passkeys::rename).delete(passkeys::delete),
         )
+        .route(
+            "/account/passkeys/{id}/prf/options",
+            post(prf::enable_options),
+        )
+        .route(
+            "/account/passkeys/{id}/prf",
+            axum::routing::put(prf::enable).delete(prf::disable),
+        )
         .route("/account/step-up/options", post(passkeys::step_up_options))
         .route("/account/step-up", post(passkeys::step_up))
         .route(
@@ -101,6 +110,8 @@ pub fn router() -> Router<AppState> {
         .route("/auth/login/passkey/options", post(login::passkey_options))
         .route("/auth/login/passkey", post(login::passkey_login))
         .route("/auth/login/recovery", post(login::recovery_login))
+        .route("/auth/passkey-unlock/options", post(prf::unlock_options))
+        .route("/auth/passkey-unlock", post(prf::unlock))
         .route("/auth/login/poll", post(login::poll))
         .route("/auth/login/approvals/lookup", post(login::approval_lookup))
         .route(
@@ -274,6 +285,68 @@ where
         let value =
             serde_json::from_slice(&buf).map_err(|_| ApiError::BadRequest("invalid_json"))?;
         Ok(Self(value))
+    }
+}
+
+/// 本文が空なら `None`、あれば [`SecretJson`] と同じく読む（本文を付けない古いクライアントの要求を
+/// 通しつつ、パスキーだけで始めたセッションの Auth Key を受け取るため。ADR 0017 の 4）。
+pub struct OptionalSecretJson<T>(pub Option<T>);
+
+impl<S, T> FromRequest<S> for OptionalSecretJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let empty = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "0")
+            || (!req.headers().contains_key(header::CONTENT_TYPE)
+                && !req.headers().contains_key(header::TRANSFER_ENCODING)
+                && !req.headers().contains_key(header::CONTENT_LENGTH));
+        if empty {
+            return Ok(Self(None));
+        }
+        let SecretJson(value) = SecretJson::<T>::from_request(req, state).await?;
+        Ok(Self(Some(value)))
+    }
+}
+
+/// クライアントから受け取る WebAuthn のクレデンシャル（登録とアサーション）。
+///
+/// クライアントの拡張の結果（`clientExtensionResults`）に PRF の値（`prf.results`）が入っていれば、
+/// 読まずに断る（400 `invalid_json`。ログにも残さない）。PRF の値はサーバに送らない決まりで（ADR 0017 の
+/// 6）、クライアントの誤りを早く見つけるため。webauthn-rs の型は知らない拡張を黙って捨てるので、
+/// 型に読む前に確かめる。
+pub struct ClientCredential<T>(pub T);
+
+impl<T> std::ops::Deref for ClientCredential<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<'de, T: DeserializeOwned> serde::Deserialize<'de> for ClientCredential<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = serde_json::Value::deserialize(d)?;
+        let has_prf_results = ["clientExtensionResults", "extensions"]
+            .iter()
+            .filter_map(|k| value.get(k))
+            .filter_map(|ext| ext.get("prf"))
+            .any(|prf| prf.get("results").is_some());
+        if has_prf_results {
+            return Err(D::Error::custom("prf_results"));
+        }
+        serde_json::from_value(value)
+            .map(Self)
+            .map_err(|_| D::Error::custom("invalid_credential"))
     }
 }
 

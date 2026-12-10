@@ -379,6 +379,14 @@ pub struct Settings {
     pub approval_lookup_failures_per_minute: u32,
     /// 1 つの送り元の、承認のコードの照会の失敗の 1 分あたりの上限（#193）。
     pub approval_lookup_failures_per_source: u32,
+    /// PRF の解錠のログイン（ADR 0017 の 4）の challenge を、1 つの送り元に 1 分に何回まで出すか。
+    pub passkey_unlock_options_per_source: u32,
+    /// PRF の解錠のログインの、まだ使われていない challenge の数の上限（サーバ全体）。
+    pub passkey_unlock_max_challenges: i64,
+    /// PRF の解錠のログインの失敗の、1 つのクレデンシャルあたりの 1 分の上限。
+    pub passkey_unlock_failures_per_credential: u32,
+    /// PRF の解錠のログインの失敗の、サーバ全体の 1 分の上限。
+    pub passkey_unlock_failures_per_minute: u32,
     /// 送り元を `X-Forwarded-For` のいちばん右の値で決める（`SERK_BEHIND_TLS_PROXY` のとき。#190）。
     /// 前に置いた 1 台のプロキシが、そのプロキシへの接続元を右に足す前提。
     pub trust_forwarded_for: bool,
@@ -441,6 +449,10 @@ impl Default for Settings {
             pending_login_poll_interval: Duration::from_secs(3),
             approval_lookup_failures_per_minute: 1000,
             approval_lookup_failures_per_source: 20,
+            passkey_unlock_options_per_source: 30,
+            passkey_unlock_max_challenges: 10_000,
+            passkey_unlock_failures_per_credential: 10,
+            passkey_unlock_failures_per_minute: 1000,
             trust_forwarded_for: false,
             source_max_in_flight: 1,
             source_max_failures: 30,

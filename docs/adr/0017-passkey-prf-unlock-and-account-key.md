@@ -202,6 +202,15 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 - **メールアドレスの変更**（ADR 0016 の 3）：鍵に関わらないので、PRF のラップも変わらない
 - **アカウントの削除**（ADR 0016 の 5）：`webauthn_credentials` は `ON DELETE CASCADE` なので、PRF のラップも消える
 - **パスキーを全部消したとき**（ADR 0015 の 5）：PRF のラップも全部消える。マスターパスワードでのログインだけになる
+- **実装に合わせた追記**（2026-12-10、段取り 6 のサーバ）：
+  - migration は `0013_passkey_prf.sql`。`sessions.login_method` の値は `auth_key` と `passkey_prf` で、Auth Key のログインにパスキーを足したセッション（ADR 0015 の WebUI のその場の確かめ、承認の画面）は `auth_key` のまま `login_credential_id` だけを入れる。`login_credential_id` は外部キーにしない（パスキーの行を消す前に、同じトランザクションでセッションを失効させるため）。保留中のログインには、承認に使ったパスキーを `pending_logins.approved_credential_id` に記録する
+  - 解錠のログインの challenge は、アカウントにもセッションにも結び付かないので、`webauthn_challenges` ではなく `passkey_unlock_challenges` に置く。有効にする操作の challenge は `webauthn_challenges` に `purpose = prf_enable` で置く（用途の `CHECK` を広げるため、テーブルを作り直した）
+  - 有効にする操作と解錠のログインの options は、webauthn-rs の discoverable の認証（`conditional-ui` の feature）で作り、`allowCredentials` を空で、`mediation` を付けずに返す。登録の options の `residentKey` は `preferred` にする
+  - 有効にする操作で、選んだクレデンシャルが `{id}` と違えば 400 `wrong_passkey`、challenge が別のパスキーのものなら 400 `invalid_challenge`。解錠のログインの失敗（challenge が無い・使った、`userHandle` でパスキーを引けない、署名が合わない、確かめたあとにパスキーや PRF のラップが変わった）は、どれも 401 にする
+  - 解錠のログインの制限の設定：challenge の発行は送り元ごとに 1 分 30 回（`passkey_unlock_options_per_source`）、未使用の challenge はサーバ全体で 10,000 件（`passkey_unlock_max_challenges`）。失敗はクレデンシャルごとに 1 分 10 回、サーバ全体で 1 分 1,000 回。どれも `rate_limits` で数え、アカウントの 2 つ目の要素の失敗（ADR 0015 の 4）にも数える
+  - パスキーだけで始めたセッションに求める Auth Key は、本文の `current_auth_key`（登録の options は今どおり `auth_key`）で受け取る。無ければ 403 `reauthentication_required`、合わなければ 403 `reauthentication_failed`。本文の無い `DELETE`（パスキーの削除、PRF の無効）と `POST /account/recovery-codes` は、本文を省ける形のまま、パスキーだけで始めたセッションでだけ本文を求める
+  - パスキーの削除と PRF の無効で失効させるセッションから、その操作をしたセッションは除く。そのセッションは、操作のために step-up（パスキーだけで始めたセッションなら Auth Key も）を通っていて、除かないと、ログインに使ったパスキーを消した利用者がその場でログアウトされる
+  - サーバは、受け取ったクレデンシャルの `clientExtensionResults`（と `extensions`）に `prf.results` があれば、型に読む前に 400 `invalid_json` で断る（登録・step-up・ログイン・承認・有効にする操作・解錠のログインのすべて）
 
 ### 7. 守るものと、守らないもの
 

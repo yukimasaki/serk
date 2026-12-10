@@ -1548,3 +1548,626 @@ async fn destructive_operations_need_a_step_up_with_passkeys() {
     let res = app.post("/api/v1/account/master-kdf", &token, switch).await;
     assert_ne!(res.body["error"], "step_up_required", "{}", res.raw);
 }
+
+// ---------------------------------------------------------------------------
+// パスキーの PRF で開く（ADR 0017 の 2・4・6、#168 の段取り 6）
+//
+// ソフトウェアの認証器（`SoftPasskey`）は、PRF（hmac-secret）も discoverable なクレデンシャルも作れない。
+// サーバは PRF の値を受け取らず、包んだ Account Key を置くだけなので、ラップはテスト用のエンベロープで足りる。
+// discoverable の `get()` は、サーバが返した options に対象のクレデンシャルを足して認証器に渡し、返った
+// アサーションに `userHandle` を入れて作る（どちらも署名の外の値で、ブラウザの discoverable の呼び出しと
+// 同じ形をサーバに送る）。
+// ---------------------------------------------------------------------------
+
+const AK_ID: &str = "0123456789abcdef0123456789abcdef";
+const PRF_WRAP: &str =
+    "v1:xchacha20poly1305:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA";
+
+async fn prf_app() -> TestApp {
+    app_with(Settings {
+        key_hierarchy_v2: true,
+        ..Settings::for_tests()
+    })
+    .await
+}
+
+/// アカウントを鍵の階層の版 2 にする（切り替えの手順は `key_hierarchy.rs` で確かめている）。
+async fn make_v2(app: &TestApp) {
+    sqlx::query("UPDATE users SET key_hierarchy = 2, account_key_id = ?, wrapped_account_key = ?")
+        .bind(AK_ID)
+        .bind(PRF_WRAP)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
+/// 版 2 のアカウントを作り、パスキーを 1 つ登録する。クライアント・アクセストークン・認証器・パスキーの ID。
+async fn prf_account(app: &TestApp, email: &str) -> (Client, String, SoftPasskey, i64) {
+    let (c, token) = signup(app, email).await;
+    let mut key = SoftPasskey::new(true);
+    let res = register_passkey(app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    make_v2(app).await;
+    let id = res.body["passkey"]["id"].as_i64().unwrap();
+    (c, token, key, id)
+}
+
+/// discoverable な `get()` のアサーションを作る（`passkey_id` のクレデンシャルで）。
+async fn assert_discoverable(
+    app: &TestApp,
+    options: &Value,
+    key: &mut SoftPasskey,
+    passkey_id: i64,
+) -> Value {
+    let (cred_id, handle): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT c.credential_id, u.webauthn_user_handle
+         FROM webauthn_credentials c JOIN users u ON u.id = c.user_id WHERE c.id = ?",
+    )
+    .bind(passkey_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(
+        options["publicKey"]["allowCredentials"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "allowCredentials は空で返す: {options}"
+    );
+    assert!(
+        options.get("mediation").is_none_or(Value::is_null),
+        "{options}"
+    );
+    let mut opts = options.clone();
+    opts["publicKey"]["allowCredentials"] =
+        json!([{ "type": "public-key", "id": URL_SAFE_NO_PAD.encode(&cred_id) }]);
+    let rcr: RequestChallengeResponse = serde_json::from_value(opts).unwrap();
+    let credential = key.do_authentication(origin(), rcr).unwrap();
+    let mut v = serde_json::to_value(credential).unwrap();
+    v["response"]["userHandle"] = json!(URL_SAFE_NO_PAD.encode(&handle));
+    v
+}
+
+/// PRF の解錠を有効にする（options を取り、そのパスキーで確かめてラップを置く）。
+async fn enable_prf(app: &TestApp, token: &str, id: i64, key: &mut SoftPasskey) -> Res {
+    let options = app
+        .post(
+            &format!("/api/v1/account/passkeys/{id}/prf/options"),
+            token,
+            json!({}),
+        )
+        .await;
+    if options.status != StatusCode::OK {
+        return options;
+    }
+    let assertion = assert_discoverable(app, &options.body["options"], key, id).await;
+    app.call(
+        Method::PUT,
+        &format!("/api/v1/account/passkeys/{id}/prf"),
+        Some(token),
+        Some(json!({
+            "challenge_id": options.body["challenge_id"],
+            "assertion": assertion,
+            "prf_wrapped_account_key": PRF_WRAP,
+            "account_key_id": AK_ID,
+        })),
+    )
+    .await
+}
+
+/// 解錠のログインの本文を作る（options を取り、そのパスキーで確かめる）。
+async fn unlock_body(app: &TestApp, key: &mut SoftPasskey, id: i64) -> Value {
+    let options = anon(app, "/api/v1/auth/passkey-unlock/options", json!({})).await;
+    assert_eq!(options.status, StatusCode::OK, "{}", options.raw);
+    let credential = assert_discoverable(app, &options.body["options"], key, id).await;
+    json!({
+        "challenge_id": options.body["challenge_id"],
+        "credential": credential,
+        "device_name": "browser",
+    })
+}
+
+async fn unlock(app: &TestApp, key: &mut SoftPasskey, id: i64) -> Res {
+    let body = unlock_body(app, key, id).await;
+    anon(app, "/api/v1/auth/passkey-unlock", body).await
+}
+
+#[tokio::test]
+async fn a_prf_passkey_alone_starts_a_session_and_returns_the_prf_wrap() {
+    let app = prf_app().await;
+    let (_c, token, mut key, id) = prf_account(&app, "p1@example.com").await;
+
+    let res = enable_prf(&app, &token, id, &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    let list = app.get("/api/v1/account/passkeys", &token).await;
+    assert_eq!(
+        list.body["passkeys"][0]["prf_enabled"], true,
+        "{}",
+        list.raw
+    );
+
+    let body = unlock_body(&app, &mut key, id).await;
+    let res = anon(&app, "/api/v1/auth/passkey-unlock", body.clone()).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["prf_wrapped_account_key"], PRF_WRAP);
+    assert_eq!(res.body["prf_account_key_id"], AK_ID);
+    assert_eq!(res.body["passkey_id"], id);
+    assert_eq!(res.body["email"], "p1@example.com");
+    assert_eq!(res.body["key_hierarchy"], 2);
+    assert_eq!(res.body["wrapped_account_key"], PRF_WRAP);
+    assert!(
+        res.body["account_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(res.body["kdf"]["salt"].is_string(), "{}", res.raw);
+    let session_token = res.body["access_token"].as_str().unwrap().to_owned();
+    let (method, credential, second_factor): (String, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT login_method, login_credential_id, second_factor_at FROM sessions
+         WHERE id = ?",
+    )
+    .bind(res.body["session_id"].as_str().unwrap())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(method, "passkey_prf");
+    assert_eq!(credential, Some(id));
+    assert!(second_factor.is_some());
+    assert_eq!(
+        app.get("/api/v1/account", &session_token).await.status,
+        StatusCode::OK
+    );
+
+    // 同じ challenge は 2 回使えない。
+    let res = anon(&app, "/api/v1/auth/passkey-unlock", body).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.raw);
+}
+
+#[tokio::test]
+async fn passkeys_without_a_prf_wrap_do_not_start_sessions() {
+    let app = prf_app().await;
+    let (_c, _token, mut key, id) = prf_account(&app, "p2@example.com").await;
+    let res = unlock(&app, &mut key, id).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body["error"], "prf_not_enabled");
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE login_method = 'passkey_prf'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(sessions, 0);
+}
+
+#[tokio::test]
+async fn prf_needs_key_hierarchy_v2_and_the_current_account_key() {
+    // サーバで版 2 を有効にしていなければ断る。
+    let app = app().await;
+    let (_c, token, mut key, id) = prf_account(&app, "p3@example.com").await;
+    let res = enable_prf(&app, &token, id, &mut key).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "key_hierarchy_disabled");
+
+    // 版 1 のアカウントは断る。
+    let app = prf_app().await;
+    let (c, token) = signup(&app, "p4@example.com").await;
+    let mut key = SoftPasskey::new(true);
+    let reg = register_passkey(&app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
+    let id = reg.body["passkey"]["id"].as_i64().unwrap();
+    let res = enable_prf(&app, &token, id, &mut key).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "key_hierarchy_changed");
+
+    // 包んだ Account Key が今のものでなければ断る（別の端末が作り直したあと）。
+    make_v2(&app).await;
+    let options = app
+        .post(
+            &format!("/api/v1/account/passkeys/{id}/prf/options"),
+            &token,
+            json!({}),
+        )
+        .await;
+    let assertion = assert_discoverable(&app, &options.body["options"], &mut key, id).await;
+    let res = app
+        .call(
+            Method::PUT,
+            &format!("/api/v1/account/passkeys/{id}/prf"),
+            Some(&token),
+            Some(json!({
+                "challenge_id": options.body["challenge_id"],
+                "assertion": assertion,
+                "prf_wrapped_account_key": PRF_WRAP,
+                "account_key_id": "ffffffffffffffffffffffffffffffff",
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "account_key_changed");
+    let wrap: Option<String> =
+        sqlx::query_scalar("SELECT prf_wrapped_account_key FROM webauthn_credentials")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(wrap, None);
+}
+
+#[tokio::test]
+async fn prf_is_enabled_only_with_the_passkey_it_names() {
+    let app = prf_app().await;
+    let (_c, token, mut first, first_id) = prf_account(&app, "p5@example.com").await;
+    // 2 つ目を足す（最初の登録で step-up 済み）。
+    let mut second = SoftPasskey::new(true);
+    let reg = register_passkey(&app, &token, None, &mut second, "second").await;
+    assert_eq!(reg.status, StatusCode::CREATED, "{}", reg.raw);
+    let second_id = reg.body["passkey"]["id"].as_i64().unwrap();
+
+    // 1 つ目の challenge に、2 つ目のパスキーで答える。
+    let options = app
+        .post(
+            &format!("/api/v1/account/passkeys/{first_id}/prf/options"),
+            &token,
+            json!({}),
+        )
+        .await;
+    let assertion =
+        assert_discoverable(&app, &options.body["options"], &mut second, second_id).await;
+    let res = app
+        .call(
+            Method::PUT,
+            &format!("/api/v1/account/passkeys/{first_id}/prf"),
+            Some(&token),
+            Some(json!({
+                "challenge_id": options.body["challenge_id"],
+                "assertion": assertion,
+                "prf_wrapped_account_key": PRF_WRAP,
+                "account_key_id": AK_ID,
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    assert_eq!(res.body["error"], "wrong_passkey");
+
+    // 2 つ目の challenge を、1 つ目の route で使うこともできない。
+    let options = app
+        .post(
+            &format!("/api/v1/account/passkeys/{second_id}/prf/options"),
+            &token,
+            json!({}),
+        )
+        .await;
+    let assertion = assert_discoverable(&app, &options.body["options"], &mut first, first_id).await;
+    let res = app
+        .call(
+            Method::PUT,
+            &format!("/api/v1/account/passkeys/{first_id}/prf"),
+            Some(&token),
+            Some(json!({
+                "challenge_id": options.body["challenge_id"],
+                "assertion": assertion,
+                "prf_wrapped_account_key": PRF_WRAP,
+                "account_key_id": AK_ID,
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    assert_eq!(res.body["error"], "invalid_challenge");
+}
+
+#[tokio::test]
+async fn prf_results_sent_to_the_server_are_refused() {
+    let app = prf_app().await;
+    let (_c, token, mut key, _id) = prf_account(&app, "p6@example.com").await;
+    let options = app
+        .post("/api/v1/account/step-up/options", &token, json!({}))
+        .await;
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(options.body["options"].clone()).unwrap();
+    let credential = key.do_authentication(origin(), rcr).unwrap();
+    let mut credential = serde_json::to_value(credential).unwrap();
+    credential["clientExtensionResults"] =
+        json!({ "prf": { "enabled": true, "results": { "first": "c2VjcmV0" } } });
+    let res = app
+        .post(
+            "/api/v1/account/step-up",
+            &token,
+            json!({ "challenge_id": options.body["challenge_id"], "credential": credential }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    assert!(!res.raw.contains("c2VjcmV0"), "{}", res.raw);
+}
+
+#[tokio::test]
+async fn passkey_sessions_need_the_auth_key_to_change_authentication_settings() {
+    let app = prf_app().await;
+    let (c, token, mut key, id) = prf_account(&app, "p7@example.com").await;
+    assert_eq!(
+        enable_prf(&app, &token, id, &mut key).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let res = unlock(&app, &mut key, id).await;
+    let prf_token = res.body["access_token"].as_str().unwrap().to_owned();
+
+    // Auth Key が無ければ断る（step-up は解錠のログインで満たしている）。
+    let res = app
+        .post("/api/v1/account/recovery-codes", &prf_token, json!({}))
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body["error"], "reauthentication_required");
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/account/passkeys/{id}"),
+            Some(&prf_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        res.body["error"], "reauthentication_required",
+        "{}",
+        res.raw
+    );
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/account/passkeys/{id}/prf"),
+            Some(&prf_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        res.body["error"], "reauthentication_required",
+        "{}",
+        res.raw
+    );
+    let res = app
+        .post(
+            "/api/v1/account/passkeys/registration/options",
+            &prf_token,
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        res.body["error"], "reauthentication_required",
+        "{}",
+        res.raw
+    );
+    let res = app
+        .post(
+            "/api/v1/account/master-kdf",
+            &prf_token,
+            json!({
+                "expected_generation": 0,
+                "master_kdf": { "memory_kib": 8, "iterations": 1, "parallelism": 1, "salt": "AAAAAAAAAAAAAAAAAAAAAA" },
+            }),
+        )
+        .await;
+    assert_eq!(
+        res.body["error"], "reauthentication_required",
+        "{}",
+        res.raw
+    );
+    // パスワードで始めたセッションでは、今までどおり Auth Key は要らない。
+    let res = app
+        .post("/api/v1/account/recovery-codes", &token, json!({}))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    // Auth Key を付ければ通る。違う Auth Key は断る。
+    let res = app
+        .post(
+            "/api/v1/account/recovery-codes",
+            &prf_token,
+            json!({ "current_auth_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body["error"], "reauthentication_failed");
+    let res = app
+        .post(
+            "/api/v1/account/recovery-codes",
+            &prf_token,
+            json!({ "current_auth_key": c.auth_key_b64 }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+}
+
+#[tokio::test]
+async fn removing_a_passkey_or_its_prf_ends_the_sessions_it_started() {
+    let app = prf_app().await;
+    let (c, token, mut key, id) = prf_account(&app, "p8@example.com").await;
+    assert_eq!(
+        enable_prf(&app, &token, id, &mut key).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let res = unlock(&app, &mut key, id).await;
+    let prf_token = res.body["access_token"].as_str().unwrap().to_owned();
+    // このセッションから拡張用のセッションを出しておく（同じパスキーに結び付く）。範囲の Vault は SQL で入れる
+    // （中身の形は問わない）。
+    sqlx::query(
+        "INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, generation, version,
+                             sync_cursor, data_bytes, created_at, updated_at, key_epoch)
+         SELECT id, 'v', 'm', 'w', 1, 1, 1, 2, 0, 0, 1 FROM users",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let ext = app
+        .post(
+            "/api/v1/auth/extension-sessions",
+            &prf_token,
+            json!({ "device_name": "ext", "vault_ids": ["v"] }),
+        )
+        .await;
+    assert_eq!(ext.status, StatusCode::CREATED, "{}", ext.raw);
+    let ext_credential: Option<i64> =
+        sqlx::query_scalar("SELECT login_credential_id FROM sessions WHERE kind = 'extension'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(ext_credential, Some(id));
+
+    // パスワードのセッションから PRF を無効にすると、そのパスキーで始めたセッションが失効する。
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/account/passkeys/{id}/prf"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    assert_eq!(
+        app.get("/api/v1/account", &prf_token).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let alive: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sessions WHERE login_credential_id = ? AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(alive, 0);
+    assert_eq!(
+        app.get("/api/v1/account", &token).await.status,
+        StatusCode::OK
+    );
+    let res = unlock(&app, &mut key, id).await;
+    assert_eq!(res.body["error"], "prf_not_enabled", "{}", res.raw);
+
+    // 有効にし直して 2 回解錠し、片方のセッションからパスキーを消すと（Auth Key 付き）、もう片方は失効し、
+    // 操作をしたセッションは残る。
+    assert_eq!(
+        enable_prf(&app, &token, id, &mut key).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let other = unlock(&app, &mut key, id).await.body["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let res = unlock(&app, &mut key, id).await;
+    let prf_token = res.body["access_token"].as_str().unwrap().to_owned();
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/account/passkeys/{id}"),
+            Some(&prf_token),
+            Some(json!({ "current_auth_key": c.auth_key_b64 })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    assert_eq!(
+        app.get("/api/v1/account", &other).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.get("/api/v1/account", &prf_token).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn an_approval_whose_passkey_was_removed_is_not_picked_up() {
+    let app = app().await;
+    let (c, mut key, _) = signup_with_passkey(&app, "p9@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let code = pending["user_code"].as_str().unwrap().to_owned();
+    let (_, res) = approve(&app, &code, &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    let approved: Option<i64> =
+        sqlx::query_scalar("SELECT approved_credential_id FROM pending_logins")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(approved.is_some());
+    // 承認のあとで、別の端末がそのパスキーを消した（消す側は、まだ無いセッションを失効できない）。
+    sqlx::query("DELETE FROM webauthn_credentials")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    allow_next_poll(&app).await;
+    let res = anon(&app, "/api/v1/auth/login/poll", pending_ref(&pending)).await;
+    assert_eq!(res.status, StatusCode::GONE, "{}", res.raw);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_logins")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn sessions_record_the_passkey_that_started_them() {
+    let app = app().await;
+    let (c, mut key, codes) = signup_with_passkey(&app, "p10@example.com").await;
+    let id: i64 = sqlx::query_scalar("SELECT id FROM webauthn_credentials")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let token = login_with_passkey(&app, &c, &mut key).await;
+    let row: (String, Option<i64>) = sqlx::query_as(
+        "SELECT login_method, login_credential_id FROM sessions ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("auth_key".to_owned(), Some(id)));
+    assert_eq!(
+        app.get("/api/v1/account", &token).await.status,
+        StatusCode::OK
+    );
+
+    // 復旧コードで始めたセッションは、パスキーに結び付けない。
+    let pending = start_login(&app, &c, "web").await.body;
+    let mut body = pending_ref(&pending);
+    body["recovery_code"] = json!(codes[0]);
+    let res = anon(&app, "/api/v1/auth/login/recovery", body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let credential: Option<i64> =
+        sqlx::query_scalar("SELECT login_credential_id FROM sessions WHERE id = ?")
+            .bind(res.body["session_id"].as_str().unwrap())
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(credential, None);
+}
+
+#[tokio::test]
+async fn unlock_challenges_are_capped_across_the_server() {
+    let app = app_with(Settings {
+        key_hierarchy_v2: true,
+        passkey_unlock_max_challenges: 2,
+        ..Settings::for_tests()
+    })
+    .await;
+    for _ in 0..2 {
+        let res = anon(&app, "/api/v1/auth/passkey-unlock/options", json!({})).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    }
+    let res = anon(&app, "/api/v1/auth/passkey-unlock/options", json!({})).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.raw);
+}
+
+#[tokio::test]
+async fn failed_unlocks_count_towards_the_account_lockout() {
+    let app = app_with(Settings {
+        key_hierarchy_v2: true,
+        second_factor_max_failures: 2,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (_c, token, mut key, id) = prf_account(&app, "p11@example.com").await;
+    assert_eq!(
+        enable_prf(&app, &token, id, &mut key).await.status,
+        StatusCode::NO_CONTENT
+    );
+    // 署名を壊したアサーションを 2 回送る。
+    for _ in 0..2 {
+        let mut body = unlock_body(&app, &mut key, id).await;
+        body["credential"]["response"]["signature"] = json!("AAAA");
+        let res = anon(&app, "/api/v1/auth/passkey-unlock", body).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.raw);
+    }
+    // ロックのあいだは、正しいアサーションでも断る。
+    let res = unlock(&app, &mut key, id).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.raw);
+}
