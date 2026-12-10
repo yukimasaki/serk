@@ -985,3 +985,78 @@ fn aborted_pending_account_key_is_not_taken_back() {
     assert!(format!("{err:#}").contains("捨てた Account Key"), "{err:#}");
     assert_eq!(f.home.account().unwrap().kdf_known, before);
 }
+
+/// 同じ端末で、状態を取ってから取り込むまでのあいだに、並んだ `serk account rotate-key` が作り直しを始めて
+/// 保留の Account Key を控えても、古い（保留の無い）応答でその鍵を捨てない。状態を取り直して取り込む。
+#[test]
+fn stale_state_does_not_discard_a_pending_key_saved_meanwhile() {
+    let Some((f, items)) = v2_fixture() else {
+        return;
+    };
+    let home = f.home.clone();
+    session::BEFORE_RECONCILE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            let ctx = Ctx {
+                home,
+                caller: Default::default(),
+                no_sync: false,
+                prompter: Box::new(Scripted::new(&[PASSWORD, "y"])),
+            };
+            account::STOP_ROTATION_AFTER.with(|c| c.set(Some(0)));
+            assert!(account::rotate_key(&ctx, false).is_err());
+            account::STOP_ROTATION_AFTER.with(|c| c.set(None));
+        }));
+    });
+    let state = session::refresh_master_kdf(&f.home).unwrap();
+    assert!(
+        session::BEFORE_RECONCILE.with(|h| h.borrow().is_none()),
+        "並んだ作り直しを始めた"
+    );
+    let pending = server_state(&f.home).pending_account_key_id.unwrap();
+    assert_eq!(
+        state.pending_account_key_id.as_deref(),
+        Some(pending.as_str())
+    );
+    let account = f.home.account().unwrap();
+    assert!(!account.discarded_account_key_ids.contains(&pending));
+    assert_eq!(
+        account.newest_known().pending_account_key_id.as_deref(),
+        Some(pending.as_str())
+    );
+    // 続きから作り直しを終えられる。
+    account::rotate_key(&ctx(&f, &[PASSWORD], false), false).unwrap();
+    assert_eq!(
+        server_state(&f.home).account_key_id.as_deref(),
+        Some(pending.as_str())
+    );
+    assert_readable(&ctx(&f, &[], false), &items);
+}
+
+/// 取りやめに成功したら、手元に保留の控えが無くても、取りやめた保留の ID を捨てた ID に控える。
+#[test]
+fn abort_discards_the_pending_id_without_a_local_copy() {
+    let Some((f, _)) = v2_fixture() else {
+        return;
+    };
+    account::STOP_ROTATION_AFTER.with(|c| c.set(Some(0)));
+    assert!(account::rotate_key(&ctx(&f, &[PASSWORD, "y"], false), false).is_err());
+    account::STOP_ROTATION_AFTER.with(|c| c.set(None));
+    let started = server_state(&f.home);
+    let p1 = started.pending_account_key_id.clone().unwrap();
+    // 始めたあとの状態の取り直しに失敗した端末（保留の控えが無い）。
+    f.home
+        .update_master_kdf(|a| {
+            a.kdf_known = a.known_generations();
+            for k in &mut a.kdf_known {
+                k.pending_account_key_id = None;
+                k.pending_wrapped_account_key = None;
+            }
+            Ok(())
+        })
+        .unwrap();
+    account::rotate_key(&ctx(&f, &[], false), true).unwrap();
+    let account = f.home.account().unwrap();
+    assert!(account.discarded_account_key_ids.contains(&p1));
+    let err = crate::masterkdf::reconcile(&f.home, &started).unwrap_err();
+    assert!(format!("{err:#}").contains("捨てた Account Key"), "{err:#}");
+}

@@ -255,7 +255,6 @@ fn take_new_generation(
     // 手元に無い世代：新しい世代ならサーバから取り込む。古い世代（サーバを古いバックアップに戻した、
     // 消したあとの世代）なら、そのキャッシュは開けないので保存しない。
     if generation > newest_generation(home, account) {
-        let state = with_api(home, account, |api| api.master_kdf())?;
         // 確かめる鍵を渡されていなければ、解錠してある鍵束の Master Key で確かめる。
         let disk = home.account()?;
         let keyring = match verify {
@@ -264,7 +263,7 @@ fn take_new_generation(
         };
         let from_keyring = keyring.as_ref().map(|m| m.verifier(&disk));
         let verify = verify.or(from_keyring.as_ref().map(|v| v as masterkdf::Verify<'_>));
-        masterkdf::reconcile_with(home, &state, verify).context(
+        fetch_and_reconcile(home, verify).context(
             "ほかの端末で切り替わった鍵導出のパラメータを取り込めなかったので、キャッシュを更新しませんでした",
         )?;
     }
@@ -314,11 +313,9 @@ fn take_new_account_keys(home: &Home, account: &Account, cache: &Cache) -> anyho
     if !missing(home) {
         return Ok(());
     }
-    with_api(home, account, |api| api.master_kdf())
-        .and_then(|state| masterkdf::reconcile(home, &state))
-        .context(
-            "ほかの端末で作り直した Account Key を取り込めなかったので、キャッシュを更新しませんでした",
-        )?;
+    fetch_and_reconcile(home, None).context(
+        "ほかの端末で作り直した Account Key を取り込めなかったので、キャッシュを更新しませんでした",
+    )?;
     anyhow::ensure!(
         !missing(home),
         "同期したキャッシュの Vault を開く Account Key が手元に無いので、キャッシュを更新しませんでした。もう一度実行してください"
@@ -784,11 +781,12 @@ pub(crate) fn finish_login(
     ctx.home.save_account(&account)?;
     ctx.home.save_session(&session)?;
     // 第 2 段のパラメータと世代を取り込む（ログインしたので、オンラインで取れなければ止める）。
-    let state = fetch_master_kdf(&ctx.home, &account)?;
     let verify = masterkdf::verify_with_first(&first);
-    if let Some(state) = &state {
-        masterkdf::reconcile_with(&ctx.home, state, Some(&verify))?;
-    }
+    // 第 2 段を知らないサーバ（404）でなければ、取り直して取り込む（取るあいだの控えの変化を見る）。
+    let state = match fetch_master_kdf(&ctx.home, &account)? {
+        Some(_) => Some(fetch_and_reconcile(&ctx.home, Some(&verify))?),
+        None => None,
+    };
     // ログインしたアカウントの ID を控える（ADR 0016 の 3-3）。前と同じサーバの同じアカウント
     // （ID が一致する）なら、`tag`（鍵束とエージェントの鍵の名前）は前のものを引き継ぐ。メールアドレスを
     // 変えたあとにログインし直しても、前の名前の鍵を残さない。
@@ -1088,9 +1086,7 @@ pub(crate) fn upgrade_master_kdf(
                     }
                     _ => {
                         // 結果が分からない。候補は残し、サーバの値で確かめられれば片付ける。
-                        if let Ok(s) = with_api(home, &account, |api| api.master_kdf()) {
-                            let _ = masterkdf::reconcile(home, &s);
-                        }
+                        let _ = fetch_and_reconcile(home, None);
                         return Err(e);
                     }
                 }
@@ -1109,14 +1105,46 @@ pub(crate) fn refresh_master_kdf(home: &Home) -> anyhow::Result<MasterKdfState> 
     refresh_master_kdf_with(home, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// テストだけ：サーバの状態を取ったあと、取り込む前に呼ぶ（並んだ serk が控えを変えた、を起こす）。
+    pub(crate) static BEFORE_RECONCILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// 状態を取り直す回数の上限（取るあいだに、ほかのプロセスが控えを変え続けたとき）。
+const RECONCILE_ROUNDS: usize = 4;
+
+/// `GET /account/master-kdf` を取り、`account.json` に取り込む。取る前に手元の控えを読み、取り込むまでに
+/// ほかのプロセスが控えを変えていたら（[`masterkdf::StaleState`]）、古い応答で控えを上書き・破棄せず、
+/// 状態を取り直す。取り込んだ状態を返す。
+pub(crate) fn fetch_and_reconcile(
+    home: &Home,
+    verify: Option<masterkdf::Verify<'_>>,
+) -> anyhow::Result<MasterKdfState> {
+    let mut last = None;
+    for _ in 0..RECONCILE_ROUNDS {
+        let seen = home.account()?.known_generations();
+        let state = with_api(home, &home.account()?, |api| api.master_kdf())?;
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_RECONCILE.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        match masterkdf::reconcile_seen(home, &state, verify, Some(&seen)) {
+            Ok(_) => return Ok(state),
+            Err(e) if masterkdf::is_stale(&e) => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::Error::new(masterkdf::StaleState)))
+}
+
 /// [`refresh_master_kdf`] に、作り直した Account Key を確かめる鍵を渡す。
 pub(crate) fn refresh_master_kdf_with(
     home: &Home,
     verify: Option<masterkdf::Verify<'_>>,
 ) -> anyhow::Result<MasterKdfState> {
-    let account = home.account()?;
-    let state = with_api(home, &account, |api| api.master_kdf())?;
-    masterkdf::reconcile_with(home, &state, verify)?;
+    let state = fetch_and_reconcile(home, verify)?;
     Ok(state)
 }
 
@@ -1639,13 +1667,15 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
         None
     } else {
         match fetch_master_kdf(&ctx.home, &account) {
-            Ok(Some(state)) => {
-                match masterkdf::reconcile(&ctx.home, &state) {
-                    Err(e) if masterkdf::is_unverified(&e) => deferred = true,
-                    r => {
-                        r?;
+            Ok(Some(fetched)) => {
+                let state = match fetch_and_reconcile(&ctx.home, None) {
+                    Ok(state) => state,
+                    Err(e) if masterkdf::is_unverified(&e) => {
+                        deferred = true;
+                        fetched
                     }
-                }
+                    Err(e) => return Err(e),
+                };
                 // アカウントの ID を控え、違う ID が返ったら止める（ADR 0016 の 3-3）。
                 crate::account::track_account_id(&ctx.home, false)?;
                 Some(state)
@@ -1779,9 +1809,11 @@ fn take_deferred(
     first: &FirstStage,
     state: Option<&MasterKdfState>,
 ) -> anyhow::Result<()> {
-    let Some(state) = state else { return Ok(()) };
+    if state.is_none() {
+        return Ok(());
+    }
     let verify = masterkdf::verify_with_first(first);
-    masterkdf::reconcile_with(&ctx.home, state, Some(&verify))?;
+    fetch_and_reconcile(&ctx.home, Some(&verify))?;
     sync_now_with(&ctx.home, &ctx.home.account()?, Some(&verify))?;
     Ok(())
 }

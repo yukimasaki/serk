@@ -262,10 +262,7 @@ pub(crate) fn switch_after_password(
                         #[cfg(not(test))]
                         let lose_get = false;
                         if !lose_get {
-                            if let Ok(s) = session::with_api(home, &account, |api| api.master_kdf())
-                            {
-                                let _ = masterkdf::reconcile(home, &s);
-                            }
+                            let _ = session::fetch_and_reconcile(home, None);
                         }
                         return Err(e);
                     }

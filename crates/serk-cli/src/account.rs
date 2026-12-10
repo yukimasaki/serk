@@ -477,6 +477,9 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
                 _ => e,
             },
         )?;
+        // 取りやめた保留の Account Key を、手元に保留の控えが無くても、捨てた ID に控える（サーバが出し
+        // 直しても受け付けない）。
+        home.update_master_kdf(|a| a.discard_account_key(&id))?;
         session::refresh_master_kdf(home)?;
         println!("Account Key の作り直しを取りやめました。");
         return Ok(());

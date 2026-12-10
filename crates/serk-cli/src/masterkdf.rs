@@ -662,6 +662,29 @@ pub fn reconcile_with(
     state: &MasterKdfState,
     verify: Option<Verify<'_>>,
 ) -> anyhow::Result<Account> {
+    reconcile_seen(home, state, verify, None)
+}
+
+/// サーバの状態を取ってから `account.json` に取り込むまでに、ほかのプロセスが手元の控え（世代・保留の
+/// Account Key など）を変えた。古い応答で、ほかのプロセスが保存した控えを上書き・破棄しないよう、取り込まずに
+/// 断る。呼び出し側は状態を取り直す（[`crate::session::fetch_and_reconcile`]）。
+#[derive(Debug, thiserror::Error)]
+#[error("サーバの状態を取るあいだに、ほかの serk が鍵の控えを変えました。もう一度実行してください")]
+pub struct StaleState;
+
+/// エラーが [`StaleState`] か。
+pub fn is_stale(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<StaleState>())
+}
+
+/// [`reconcile_with`] に、サーバの状態を取る前に読んだ手元の控え（`seen`）を渡す。取り込むときの控えが
+/// `seen` と違えば [`StaleState`] で断り、何も変えない。
+pub fn reconcile_seen(
+    home: &Home,
+    state: &MasterKdfState,
+    verify: Option<Verify<'_>>,
+    seen: Option<&[KnownMasterKdf]>,
+) -> anyhow::Result<Account> {
     let generation = state.master_key_generation;
     match &state.master_kdf {
         None => anyhow::ensure!(
@@ -678,6 +701,9 @@ pub fn reconcile_with(
     }
     let incoming = known_of(state)?;
     let (account, ()) = home.update_master_kdf(|a| {
+        if seen.is_some_and(|seen| a.known_generations() != seen) {
+            return Err(anyhow::Error::new(StaleState));
+        }
         // 捨てた Account Key を、今の・保留の Account Key として出し直す応答は受け付けない（巻き戻し）。
         for id in incoming.account_key_ids() {
             anyhow::ensure!(
