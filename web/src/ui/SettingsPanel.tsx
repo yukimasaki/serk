@@ -126,10 +126,10 @@ function DeviceAccountRow() {
   if (email === null) return null;
   const failed = failedEmail !== null;
 
-  const forget = () => {
+  const forget = async () => {
     if (!window.confirm(forgetPrompt(email))) return;
     // 確認のあいだにほかのタブで別のアカウントを保存していたら、消さない（行の表示が新しいアカウントに変わる）。
-    setFailedEmail(forgetDeviceAccount(email) === "failed" ? email : null);
+    setFailedEmail((await forgetDeviceAccount(email)) === "failed" ? email : null);
   };
 
   return (
@@ -147,7 +147,7 @@ function DeviceAccountRow() {
         </>
       }
     >
-      <Button variant="tonal" size="sm" aria-describedby={labelId} onClick={forget}>
+      <Button variant="tonal" size="sm" aria-describedby={labelId} onClick={() => void forget()}>
         削除
       </Button>
     </SettingsRow>

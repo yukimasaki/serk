@@ -176,12 +176,13 @@ function LoginForm({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    // ほかのアカウントを保存していれば、置き換える前に確かめる（保存を消すのは利用者が選んだときだけ）。
-    if (!quick && remember && saved !== null && !isDeviceAccount(saved, email)) {
-      if (!window.confirm(`${saved.email} の Secret Key をこの端末から削除し、${email.trim()} を保存しますか？`)) return;
-    }
-    // 確かめたときの保存（ログインのあいだにほかのタブで変わったら、上書きしない）。
+    // 今の保存を読み、確かめる文と書く直前の照合に同じ値を使う（ログインのあいだや確かめのあいだに
+    // ほかのタブで変わったら、上書きしない）。
     const expected = getDeviceAccount()?.email ?? null;
+    // ほかのアカウントを保存していれば、置き換える前に確かめる（保存を消すのは利用者が選んだときだけ）。
+    if (!quick && remember && expected !== null && !isDeviceAccount({ email: expected }, email)) {
+      if (!window.confirm(`${expected} の Secret Key をこの端末から削除し、${email.trim()} を保存しますか？`)) return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -191,7 +192,7 @@ function LoginForm({
       if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
       const session = await VaultSession.login(api, loginEmail, password, key);
-      const stored = !quick && remember ? saveDeviceAccount(loginEmail, key, expected) : "saved";
+      const stored = !quick && remember ? await saveDeviceAccount(loginEmail, key, expected) : "saved";
       setPassword("");
       setSecretKey("");
       onLogin(
@@ -215,9 +216,9 @@ function LoginForm({
   };
 
   /** マスターパスワードが分からない・サーバにつながらないときでも、保存を消せるようにする。 */
-  const forgetSaved = () => {
+  const forgetSaved = async () => {
     if (pinned === null || !window.confirm(forgetPrompt(pinned))) return;
-    const result = forgetDeviceAccount(pinned);
+    const result = await forgetDeviceAccount(pinned);
     if (result === "failed") {
       setError(FORGET_FAILED);
       return;
@@ -275,7 +276,7 @@ function LoginForm({
                   別のアカウントでログイン
                 </Button>
                 {keySaved && (
-                  <Button type="button" variant="text" disabled={busy} onClick={forgetSaved}>
+                  <Button type="button" variant="text" disabled={busy} onClick={() => void forgetSaved()}>
                     この端末から削除
                   </Button>
                 )}

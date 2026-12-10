@@ -67,6 +67,23 @@ function readRaw(): string | null {
 
 /** 前に返した値。同じメールアドレスなら同じオブジェクトを返す（Secret Key を含む値はモジュールに残さない）。 */
 let cached: DeviceAccount | null = null;
+
+const LOCK_NAME = "serk.deviceAccount";
+
+/**
+ * 保存の照合から書き込みまでを、同じ origin のタブのあいだで 1 つずつ行う（Web Locks API）。
+ * ほかのタブが照合と書き込みのあいだに保存し直して、確かめていないアカウントを消さないため。
+ * Web Locks API が無い環境（古いブラウザ・テスト）では、そのまま行う。ロックを取れなければ `onError`。
+ */
+async function exclusive<T>(fn: () => T, onError: T): Promise<T> {
+  const locks = (globalThis.navigator as Navigator | undefined)?.locks;
+  if (!locks) return fn();
+  try {
+    return await locks.request(LOCK_NAME, () => fn());
+  } catch {
+    return onError;
+  }
+}
 const listeners = new Set<() => void>();
 
 /** 保存したアカウント（Secret Key を除く）。無ければ `null`。 */
@@ -111,7 +128,11 @@ export function saveDeviceAccount(
   email: string,
   secretKeyText: string,
   expected?: string | null,
-): "saved" | "changed" | "failed" {
+): Promise<"saved" | "changed" | "failed"> {
+  return exclusive(() => saveNow(email, secretKeyText, expected), "failed");
+}
+
+function saveNow(email: string, secretKeyText: string, expected?: string | null): "saved" | "changed" | "failed" {
   const bytes = parseSecretKey(secretKeyText);
   if (!bytes) return "failed";
   const stored: Stored = { v: 1, serverUrl: currentOrigin(), email: email.trim(), secretKey: Array.from(bytes) };
@@ -143,7 +164,11 @@ export function saveDeviceAccount(
  * この端末の保存を消す。保存しているのが `email` のアカウントでなければ（確認のあいだにほかのタブで
  * 保存し直したなど）消さずに `changed`、消せなければ（localStorage を読み書きできないなど）`failed`。
  */
-export function forgetDeviceAccount(email: string): "removed" | "changed" | "failed" {
+export function forgetDeviceAccount(email: string): Promise<"removed" | "changed" | "failed"> {
+  return exclusive(() => forgetNow(email), "failed");
+}
+
+function forgetNow(email: string): "removed" | "changed" | "failed" {
   try {
     const s = storage();
     if (!s) return "failed";

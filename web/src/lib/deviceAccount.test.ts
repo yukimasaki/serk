@@ -12,9 +12,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("deviceAccount", () => {
-  it("保存したメールアドレスと Secret Key を読み、メールアドレスは大文字と小文字を区別しない", () => {
-    expect(saveDeviceAccount(" User@Example.com ", SECRET)).toBe("saved");
+describe("deviceAccount", async () => {
+  it("保存したメールアドレスと Secret Key を読み、メールアドレスは大文字と小文字を区別しない", async () => {
+    expect(await saveDeviceAccount(" User@Example.com ", SECRET)).toBe("saved");
     expect(getDeviceAccount()).toEqual({ email: "User@Example.com" });
     expect(isDeviceAccount(getDeviceAccount(), "user@example.com")).toBe(true);
     expect(isDeviceAccount(getDeviceAccount(), "other@example.com")).toBe(false);
@@ -22,8 +22,8 @@ describe("deviceAccount", () => {
     expect(savedSecretKey("other@example.com")).toBeNull();
   });
 
-  it("ほかの origin で保存した値と、形の違う値は読まない", () => {
-    saveDeviceAccount("user@example.com", SECRET);
+  it("ほかの origin で保存した値と、形の違う値は読まない", async () => {
+    await saveDeviceAccount("user@example.com", SECRET);
     const stored = JSON.parse(localStorage.getItem(KEY)!) as Record<string, unknown>;
     localStorage.setItem(KEY, JSON.stringify({ ...stored, serverUrl: "https://other.example.com" }));
     expect(getDeviceAccount()).toBeNull();
@@ -34,34 +34,34 @@ describe("deviceAccount", () => {
     expect(getDeviceAccount()).toBeNull();
   });
 
-  it("形の違う Secret Key は保存せず、削除すると読めなくなる", () => {
-    expect(saveDeviceAccount("user@example.com", "not a key")).toBe("failed");
+  it("形の違う Secret Key は保存せず、削除すると読めなくなる", async () => {
+    expect(await saveDeviceAccount("user@example.com", "not a key")).toBe("failed");
     expect(localStorage.getItem(KEY)).toBeNull();
-    saveDeviceAccount("user@example.com", SECRET);
-    expect(forgetDeviceAccount("other@example.com")).toBe("changed");
+    await saveDeviceAccount("user@example.com", SECRET);
+    expect(await forgetDeviceAccount("other@example.com")).toBe("changed");
     expect(getDeviceAccount()).toEqual({ email: "user@example.com" });
-    expect(forgetDeviceAccount("USER@example.com")).toBe("removed");
+    expect(await forgetDeviceAccount("USER@example.com")).toBe("removed");
     expect(localStorage.getItem(KEY)).toBeNull();
     expect(getDeviceAccount()).toBeNull();
   });
 
-  it("保存を読み取れなければ、削除できなかったと返す（ほかのタブで変わったとは扱わない）", () => {
-    saveDeviceAccount("user@example.com", SECRET);
+  it("保存を読み取れなければ、削除できなかったと返す（ほかのタブで変わったとは扱わない）", async () => {
+    await saveDeviceAccount("user@example.com", SECRET);
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new DOMException("denied", "SecurityError");
     });
-    expect(forgetDeviceAccount("user@example.com")).toBe("failed");
+    expect(await forgetDeviceAccount("user@example.com")).toBe("failed");
   });
 
-  it("確かめたときの保存と今の保存が違えば、上書きしない", () => {
+  it("確かめたときの保存と今の保存が違えば、上書きしない", async () => {
     // 確かめたときは保存が無かったが、ほかのタブで保存された。
-    saveDeviceAccount("other@example.com", SECRET);
-    expect(saveDeviceAccount("user@example.com", SECRET, null)).toBe("changed");
+    await saveDeviceAccount("other@example.com", SECRET);
+    expect(await saveDeviceAccount("user@example.com", SECRET, null)).toBe("changed");
     expect(getDeviceAccount()).toEqual({ email: "other@example.com" });
     // 確かめたとき（other を置き換えると確かめた）と同じなら置き換える。
-    expect(saveDeviceAccount("user@example.com", SECRET, "other@example.com")).toBe("saved");
+    expect(await saveDeviceAccount("user@example.com", SECRET, "other@example.com")).toBe("saved");
     // 同じアカウントの保存し直しは構わない。
-    expect(saveDeviceAccount("user@example.com", SECRET, null)).toBe("saved");
+    expect(await saveDeviceAccount("user@example.com", SECRET, null)).toBe("saved");
     expect(getDeviceAccount()).toEqual({ email: "user@example.com" });
   });
 });

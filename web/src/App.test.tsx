@@ -251,8 +251,8 @@ describe("App", () => {
 
     vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    expect(await screen.findByLabelText("メールアドレス")).toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
-    expect(screen.getByLabelText("メールアドレス")).toBeInTheDocument();
     expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "戻る" })).not.toBeInTheDocument();
   });
@@ -262,8 +262,8 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
     const { saveDeviceAccount } = await import("./lib/deviceAccount");
-    act(() => {
-      saveDeviceAccount("user@example.com", secretKey);
+    await act(async () => {
+      await saveDeviceAccount("user@example.com", secretKey);
     });
     cleanup();
     render(<App />);
@@ -286,8 +286,8 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
     const { saveDeviceAccount } = await import("./lib/deviceAccount");
-    act(() => {
-      saveDeviceAccount("other@example.com", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-A");
+    await act(async () => {
+      await saveDeviceAccount("other@example.com", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-A");
     });
     // 入力中の画面は、ほかのタブの保存では切り替わらない。
     type("メールアドレス", "user@example.com");
@@ -307,9 +307,9 @@ describe("App", () => {
   it("ロックの解除では、保存した Secret Key の代わりに手で入力できる（保存は消さない）", async () => {
     const secretKey = await registerAndLogin();
     const { saveDeviceAccount } = await import("./lib/deviceAccount");
-    act(() => {
+    await act(async () => {
       // 作り直す前のアカウントの、古い Secret Key が残っている。
-      saveDeviceAccount("user@example.com", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-A");
+      await saveDeviceAccount("user@example.com", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-A");
     });
     fireEvent.click(screen.getByRole("button", { name: "ロック" }));
     await screen.findByRole("heading", { name: "ロック中" });
@@ -330,8 +330,8 @@ describe("App", () => {
     type("メールアドレス", "user@example.com");
     // ほかのタブで保存した（同じ origin の localStorage に書いて storage イベントを出す）。
     const { saveDeviceAccount } = await import("./lib/deviceAccount");
-    act(() => {
-      saveDeviceAccount("user@example.com", secretKey);
+    await act(async () => {
+      await saveDeviceAccount("user@example.com", secretKey);
       window.dispatchEvent(new StorageEvent("storage", { key: "serk.deviceAccount" }));
     });
     expect(screen.getByLabelText("メールアドレス")).toHaveValue("user@example.com");
