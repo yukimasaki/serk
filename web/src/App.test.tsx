@@ -361,6 +361,8 @@ describe("App", () => {
     await screen.findByTestId("secret-key");
     fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByRole("heading", { name: "アカウントを作成しました" });
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("heading", { name: "ログイン" });
     expect(screen.getByLabelText("メールアドレス")).toHaveValue("second@example.com");
     expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();

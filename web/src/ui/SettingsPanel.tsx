@@ -196,8 +196,9 @@ function ClipboardReadRow() {
 }
 
 /**
- * 緊急キットの印刷。WebUI は Secret Key を保存していないので、マスターパスワードと Secret Key を
- * 入力させ、このアカウントのものだと手元で確かめてから印刷する（ADR 0016 の 4-1）。
+ * 緊急キットの印刷。マスターパスワードと Secret Key を入力させ、このアカウントのものだと手元で
+ * 確かめてから印刷する（ADR 0016 の 4-1）。この端末に Secret Key を保存していても、保存した値は使わない
+ * （取り違えた値を紙に写さないため）。
  */
 function EmergencyKitRow({ session }: { session: VaultSession }) {
   const labelId = useId();
