@@ -212,15 +212,21 @@ export class KeyringHost {
       case "forget_vault":
         keyring.forget_vault(args[0] as string);
         return undefined;
-      case "create_vault_key":
+      case "create_vault_key": {
         // 版 2 では新しい Vault Key を Account Key で包む（ADR 0017 の 1）。作り直しのあいだは保留の
-        // Account Key で包む（サーバは保留の ID だけを受け付ける。ADR 0019 の 3）。
-        if (keyring.next_account_key_id() !== undefined) {
-          return keyring.create_vault_key_with_next_account_key(args[0] as string);
+        // Account Key で包む（サーバは保留の ID だけを受け付ける。ADR 0019 の 3）。包んだ鍵の ID も返し、
+        // 呼び出し側は送る `account_key_id` をそれにそろえる。
+        const vaultId = args[0] as string;
+        const next = keyring.next_account_key_id();
+        if (next !== undefined) {
+          return { wrapped: keyring.create_vault_key_with_next_account_key(vaultId), accountKeyId: next };
         }
-        return keyring.account_key_id() !== undefined
-          ? keyring.create_vault_key_with_account_key(args[0] as string)
-          : keyring.create_vault_key(args[0] as string);
+        const current = keyring.account_key_id();
+        if (current !== undefined) {
+          return { wrapped: keyring.create_vault_key_with_account_key(vaultId), accountKeyId: current };
+        }
+        return { wrapped: keyring.create_vault_key(vaultId), accountKeyId: null };
+      }
       // ---- 版 2 への切り替え（ADR 0017 の 1） ----
       case "create_account_key":
         return keyring.create_account_key();
@@ -343,7 +349,8 @@ export class KeyringHost {
       }
       case "begin_rotation": {
         const [handle, vaultId, keyEpoch] = args as [string, string, number];
-        return keyring.begin_rotation(handle, vaultId, BigInt(keyEpoch));
+        const wrapped = keyring.begin_rotation(handle, vaultId, BigInt(keyEpoch));
+        return { wrapped, accountKeyId: keyring.rotation_account_key_id(handle) ?? null };
       }
       case "resume_rotation": {
         const [handle, vaultId, keyEpoch, wrapped] = args as [string, string, number, string];

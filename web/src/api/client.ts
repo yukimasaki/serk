@@ -270,6 +270,14 @@ export type ApiClientOptions = {
 };
 
 /** サーバの応答の形が、期待したものと違う（プロキシのエラーの画面など）。 */
+/** 応答を待つあいだに、ログインセッションが替わった（ログアウトした）。届いたトークンは使っていない。 */
+export class SessionChangedError extends Error {
+  constructor() {
+    super("ログインセッションが替わりました");
+    this.name = "SessionChangedError";
+  }
+}
+
 export class MalformedResponseError extends Error {
   constructor(what: string) {
     super(`サーバの応答（${what}）の形が違います`);
@@ -844,6 +852,7 @@ export class ApiClient {
     pending_account_key_id: string;
     pending_wrapped_account_key: string;
   }): Promise<{ pendingAccountKeyId: string; passkeys: number }> {
+    const generation = this.generation;
     const res = await this.request<{
       pending_account_key_id: string;
       passkeys: number;
@@ -856,6 +865,9 @@ export class ApiClient {
     ) {
       throw new MalformedResponseError("account/account-key/rotation");
     }
+    // 応答を待つあいだにログアウトした・別のログインに替わったら、届いたトークンを使い始めない
+    // （ログインの前の画面に、認証済みのトークンを残さない）。
+    if (generation !== this.generation) throw new SessionChangedError();
     this.setTokens(res.session);
     return { pendingAccountKeyId: res.pending_account_key_id, passkeys: res.passkeys };
   }

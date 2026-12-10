@@ -375,7 +375,7 @@ export class RemoteKeyring {
    * ローテーションの新しい鍵を作り、`keyEpoch` でラップしたものを返す。新しい鍵は `handle`
    * （ローテーションごとに別の値）で持つ。
    */
-  beginRotation(handle: string, vaultId: string, keyEpoch: number): Promise<string> {
+  beginRotation(handle: string, vaultId: string, keyEpoch: number): Promise<WrappedVaultKey> {
     return this.call("begin_rotation", [handle, vaultId, keyEpoch]);
   }
 
@@ -413,7 +413,8 @@ export class RemoteKeyring {
     return this.call("forget_vault", [vaultId]);
   }
 
-  createVaultKey(vaultId: string): Promise<string> {
+  /** 新しい Vault Key を作ってラップする。包んだ Account Key の ID も返す（版 1 は `null`）。 */
+  createVaultKey(vaultId: string): Promise<WrappedVaultKey> {
     return this.call("create_vault_key", [vaultId]);
   }
 
@@ -450,6 +451,12 @@ export class RemoteKeyring {
     return this.call("decrypt_item_revisions", [vaultId, itemId, list]);
   }
 }
+
+/**
+ * ラップした Vault Key と、包んだ Account Key の ID（Master Key で包んだら `null`）。要求に付ける
+ * `account_key_id` は、この ID にそろえる（ラップに使った鍵と送る ID を食い違わせない）。
+ */
+export type WrappedVaultKey = { wrapped: string; accountKeyId: string | null };
 
 let shared: KeyringClient | null = null;
 

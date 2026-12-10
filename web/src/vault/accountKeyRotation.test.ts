@@ -7,11 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, type ServerVault } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
 import { upgradeAccountToV2 } from "../test/keyHierarchy";
-import { KEY_SETTINGS_ROLLED_BACK } from "./kdfState";
+import { COST_LOWERED, KEY_SETTINGS_ROLLED_BACK } from "./kdfState";
 import {
   ACCOUNT_KEY_FINALIZE_UNKNOWN,
   ACCOUNT_KEY_ROTATION_STARTED,
   ACCOUNT_KEY_UNOPENED,
+  ConflictError,
   KEY_SETTINGS_CHANGED,
   OutcomeUnknownError,
   ROTATION_PENDING_NOTICE,
@@ -207,6 +208,30 @@ describe("版 2 への自動の切り替え", () => {
     expect(server.user(EMAIL).keyHierarchy).toBe(1);
     expect(requests("POST", "/account/key-hierarchy")).toHaveLength(0);
     expect(session.locked).toBe(false);
+  });
+  it("版 2 への切り替えの route を知らないサーバ（404 not_found）でも、第 2 段は切り替える", async () => {
+    const { secretKey } = await v1Account();
+    server.keyHierarchyApi = false;
+    server.kdfTarget = { memory_kib: 256, iterations: 1, parallelism: 1 };
+    const session = await login(secretKey);
+    expect(session.locked).toBe(false);
+    expect(server.user(EMAIL).masterKdf?.memory_kib).toBe(256);
+    expect(requests("POST", "/account/master-kdf")).toHaveLength(1);
+  });
+
+  it("ほかの端末の版 2 への切り替えに追従するときも、第 2 段のコストの低下は受け付けない", async () => {
+    server.kdfTarget = { memory_kib: 256, iterations: 1, parallelism: 1 };
+    const { secretKey } = await v1Account();
+    const syncs = requests("GET", /\/sync/).length;
+    const release = server.hold((m, p) => m === "GET" && p === "/api/v1/sync");
+    const loggingIn = login(secretKey);
+    await vi.waitFor(() => expect(requests("GET", /\/sync/).length).toBeGreaterThan(syncs));
+    server.keyHierarchyV2 = true;
+    await upgradeAccountToV2(EMAIL, PASSWORD, secretKey);
+    const user = server.user(EMAIL);
+    user.masterKdf = { ...user.masterKdf!, memory_kib: 128 };
+    release();
+    await expect(loggingIn).rejects.toThrow(COST_LOWERED);
   });
 });
 
@@ -464,5 +489,51 @@ describe("Account Key の作り直し", () => {
     const before = requests("POST", "/account/master-kdf").length;
     await login(secretKey);
     expect(requests("POST", "/account/master-kdf")).toHaveLength(before);
+  });
+
+  it("始める要求の応答を待つあいだは、まだ確かめていない保留の鍵で包んだ Vault の作成とローテーションを送らない", async () => {
+    const { secretKey, vaults, session } = await v2Account();
+    const current = server.user(EMAIL).accountKeyId!;
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/account/account-key/rotation");
+    const beginning = session.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    await vi.waitFor(() => expect(requests("POST", "/account/account-key/rotation")).toHaveLength(1));
+    const creates = requests("POST", "/vaults").length;
+    await expect(session.createVault("待つあいだ")).rejects.toBeInstanceOf(ConflictError);
+    await expect(session.rotateVaultKey(vaults[0]!.id)).rejects.toBeInstanceOf(ConflictError);
+    expect(requests("POST", "/vaults")).toHaveLength(creates);
+    expect(requests("POST", /\/vaults\/[^/]+\/rotation$/)).toHaveLength(0);
+    expect(server.vaults.size).toBe(2);
+    release();
+    await beginning;
+    const pending = server.user(EMAIL).pendingAccountKeyId!;
+    expect(pending).not.toBe(current);
+    const id = await session.createVault("始めたあと");
+    expect(server.vaults.get(id)!.account_key_id).toBe(pending);
+    expect(session.getSnapshot().vaults.find((v) => v.id === id)?.meta?.name).toBe("始めたあと");
+  });
+
+  it("始める要求の応答を待つあいだにログアウトしたら、届いたトークンを使い始めない", async () => {
+    const { secretKey, session } = await v2Account();
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/account/account-key/rotation", true);
+    const beginning = session.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    await vi.waitFor(() => expect(requests("POST", "/account/account-key/rotation")).toHaveLength(1));
+    await session.logout();
+    release();
+    await expect(beginning).rejects.toThrow();
+    expect(session.api.signedIn).toBe(false);
+  });
+
+  it("［続ける］の同期でほかの端末の確定に追従しても、キャンセル扱いにせずに完了とする", async () => {
+    const { secretKey, session } = await v2Account();
+    await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    const pending = server.user(EMAIL).pendingAccountKeyId!;
+    const other = await login(secretKey);
+    await session.continueAccountKeyRotation();
+    expect(server.user(EMAIL).accountKeyId).toBe(pending);
+    // 確定を知らない端末で［続ける］を押す。
+    await other.continueAccountKeyRotation();
+    expect(other.getSnapshot().accountKeyRotation).toBeNull();
+    await other.createVault("確定のあと");
+    expect(requests("POST", "/vaults").at(-1)!.body).toMatchObject({ account_key_id: pending });
   });
 });

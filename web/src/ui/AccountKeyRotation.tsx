@@ -23,21 +23,26 @@ import {
   type VaultSession,
 } from "../vault/session";
 import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
+import { PasskeySettings } from "./PasskeySettings";
 import { SettingsRow } from "./SettingsPanel";
 
 type View =
   | { kind: "row" }
   | { kind: "confirm" }
+  | { kind: "passkeys" }
   | { kind: "running"; progress: AccountKeyRotationProgress | null }
   | { kind: "done" };
 
-/** 設定の画面の［アカウントの鍵］の行。 */
-export function AccountKeyRow({ session }: { session: VaultSession }) {
+/**
+ * 設定の画面の［アカウントの鍵］の行。`onPasskeysChanged` は、再生成を始めてパスキーを削除したとき・
+ * パスキーを登録し直したときに呼ぶ（設定の画面のパスキーの一覧を読み直す）。
+ */
+export function AccountKeyRow({ session, onPasskeysChanged }: { session: VaultSession; onPasskeysChanged?: () => void }) {
   if (session.accountId === null || session.keyHierarchy !== 2) return null;
-  return <AccountKeyRowBody session={session} />;
+  return <AccountKeyRowBody session={session} onPasskeysChanged={onPasskeysChanged} />;
 }
 
-function AccountKeyRowBody({ session }: { session: VaultSession }) {
+function AccountKeyRowBody({ session, onPasskeysChanged }: { session: VaultSession; onPasskeysChanged?: () => void }) {
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const [view, setView] = useState<View>({ kind: "row" });
   const [state, setState] = useState<AccountKeyRotationState | null>(null);
@@ -98,7 +103,23 @@ function AccountKeyRowBody({ session }: { session: VaultSession }) {
       <BeginForm
         session={session}
         onCancel={() => setView({ kind: "row" })}
-        onStarted={() => void run()}
+        onStarted={(removedAll) => {
+          if (removedAll) onPasskeysChanged?.();
+          // パスキーをすべて削除したら、Vault のローテーションに入る前に登録し直しを案内する（ADR 0019 の 2 の 4）。
+          if (removedAll) setView({ kind: "passkeys" });
+          else void run();
+        }}
+      />
+    );
+  }
+  if (view.kind === "passkeys") {
+    return (
+      <PasskeysGone
+        session={session}
+        onContinue={() => {
+          onPasskeysChanged?.();
+          void run();
+        }}
       />
     );
   }
@@ -171,7 +192,8 @@ function BeginForm({
 }: {
   session: VaultSession;
   onCancel: () => void;
-  onStarted: () => void;
+  /** 始めた。`removedAll` は、パスキーを削除してパスキーが 0 個になった。 */
+  onStarted: (removedAll: boolean) => void;
 }) {
   const titleId = useId();
   const legendId = useId();
@@ -210,8 +232,10 @@ function BeginForm({
     setBusy(true);
     try {
       const remove = [...chosen].filter((k): k is number => k !== NONE);
-      await session.beginAccountKeyRotation(password, secretKey, remove, (run) => withStepUp(session.api, run));
-      onStarted();
+      const started = await session.beginAccountKeyRotation(password, secretKey, remove, (run) =>
+        withStepUp(session.api, run),
+      );
+      onStarted(remove.length > 0 && started.passkeys === 0);
     } catch (err) {
       // 結果が分からないときは、セッションがログアウトしてログインの画面に戻る（`SignedIn` が知らせを出す）。
       if (!(err instanceof PasskeyCancelledError) && !(err instanceof OutcomeUnknownError)) {
@@ -278,6 +302,28 @@ function PasskeyChoice({ label, checked, onChange }: { label: string; checked: b
       <Checkbox id={id} checked={checked} onCheckedChange={(c) => onChange(c)} />
       {label}
     </label>
+  );
+}
+
+/**
+ * パスキーをすべて削除したあと、Vault のローテーションに入る前に、パスキーの登録し直しを案内する
+ * （ADR 0019 の 2 の 4）。登録はパスキーの節（`PasskeySettings`）で行い、復旧コードを出しているあいだは進めない。
+ */
+function PasskeysGone({ session, onContinue }: { session: VaultSession; onContinue: () => void }) {
+  const titleId = useId();
+  const [codesShown, setCodesShown] = useState(false);
+  return (
+    <section aria-labelledby={titleId} className="flex flex-col gap-2 py-2">
+      <span id={titleId} className="max-w-176 px-4 text-body-large @min-[480px]:px-6">
+        パスキーがありません
+      </span>
+      <PasskeySettings session={session} onCodesShownChange={setCodesShown} />
+      <div className="flex max-w-176 justify-end px-4 @min-[480px]:px-6">
+        <Button type="button" disabled={codesShown} onClick={onContinue}>
+          続ける
+        </Button>
+      </div>
+    </section>
   );
 }
 

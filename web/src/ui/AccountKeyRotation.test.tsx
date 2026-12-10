@@ -51,9 +51,54 @@ describe("アカウントの鍵の再生成の画面", () => {
     expect(session.beginAccountKeyRotation).not.toHaveBeenCalled();
     fireEvent.click(submit);
 
+    // パスキーをすべて削除したので、登録し直しを案内してから進める。
+    expect(await screen.findByText("パスキーがありません")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "続ける" }));
     expect(await screen.findByText("アカウントの鍵を再生成しました")).toBeInTheDocument();
     expect(session.beginAccountKeyRotation).toHaveBeenCalledWith("current password!", "secret", [7], expect.any(Function));
     expect(session.continueAccountKeyRotation).toHaveBeenCalled();
+  });
+
+  it("パスキーをすべて削除したら、Vault のローテーションの前にパスキーの登録し直しを案内する", async () => {
+    const passkeys = vi
+      .fn()
+      .mockResolvedValueOnce([{ id: 7, name: "Windows Hello", created_at: 0, last_used_at: null }])
+      .mockResolvedValue([]);
+    const session = stubSession({
+      api: { passkeys, recoveryCodesRemaining: vi.fn(async () => 0) },
+      email: "user@example.com",
+    });
+    const changed = vi.fn();
+    render(<AccountKeyRow session={session} onPasskeysChanged={changed} />);
+    fireEvent.click(screen.getByRole("button", { name: "再生成" }));
+    const form = await screen.findByRole("form", { name: "アカウントの鍵を再生成しますか？" });
+    await within(form).findByText("Windows Hello");
+    fill("マスターパスワード", "current password!");
+    fill("Secret Key", "secret");
+    fireEvent.click(within(form).getByRole("checkbox", { name: "Windows Hello" }));
+    fireEvent.click(within(form).getByRole("button", { name: "再生成" }));
+
+    expect(await screen.findByText("パスキーがありません")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "パスキーを追加" })).toBeInTheDocument();
+    expect(session.continueAccountKeyRotation).not.toHaveBeenCalled();
+    expect(changed).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "続ける" }));
+    expect(await screen.findByText("アカウントの鍵を再生成しました")).toBeInTheDocument();
+    expect(session.continueAccountKeyRotation).toHaveBeenCalled();
+  });
+
+  it("疑わしいパスキーはないを選んだときは、登録し直しを案内せずに進める", async () => {
+    const session = stubSession({ beginAccountKeyRotation: vi.fn(async () => ({ passkeys: 1 })) });
+    render(<AccountKeyRow session={session} />);
+    fireEvent.click(screen.getByRole("button", { name: "再生成" }));
+    const form = await screen.findByRole("form", { name: "アカウントの鍵を再生成しますか？" });
+    await within(form).findByText("Windows Hello");
+    fill("マスターパスワード", "current password!");
+    fill("Secret Key", "secret");
+    fireEvent.click(within(form).getByRole("checkbox", { name: "疑わしいパスキーはない" }));
+    fireEvent.click(within(form).getByRole("button", { name: "再生成" }));
+    expect(await screen.findByText("アカウントの鍵を再生成しました")).toBeInTheDocument();
+    expect(screen.queryByText("パスキーがありません")).toBeNull();
   });
 
   it("パスキーが無ければ、選ばずに始められる", async () => {

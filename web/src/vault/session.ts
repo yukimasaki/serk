@@ -31,6 +31,7 @@ import {
   type ServerVault,
   type SyncPage,
   type VaultRewrap,
+  type WrapBinding,
 } from "../api/client";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBase64Url, utf8 } from "../lib/encoding";
 import { forgetDeviceAccount, renameDeviceAccount, savedSecretKey } from "../lib/deviceAccount";
@@ -154,7 +155,8 @@ export const ROTATION_PENDING_NOTICE = "鍵のローテーションが完了し�
 export const ACCOUNT_KEY_ROTATION_IN_PROGRESS = "アカウントの鍵の再生成が完了していません";
 
 /** 作り直しを始める要求の応答が届かなかった（始まっていれば、このセッションは失効している）。 */
-export const ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN = "再生成を開始できたか確認できません。もう一度ログインしてください。";
+export const ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN =
+  "アカウントの鍵の再生成を開始できたか確認できません。もう一度ログインすると、続きから再生成できます。";
 
 /** 作り直しの確定の応答が届かず、状態も取り直せなかった。 */
 export const ACCOUNT_KEY_FINALIZE_UNKNOWN = "再生成を完了できたか確認できません。もう一度お試しください。";
@@ -209,6 +211,9 @@ function sameMasterKdf(a: MasterKdf | null, b: MasterKdf | null): boolean {
  * （Master Key の世代、鍵の階層の版、Account Key の ID。ADR 0012 の 5-1、ADR 0017 の 1）。
  */
 const KEY_CHANGED_CODES = new Set(["master_key_changed", "key_hierarchy_changed", "account_key_changed"]);
+
+/** 鍵の設定が変わったため保存しなかったときの文。 */
+const KEY_CHANGED_MESSAGE = "ほかの端末で鍵の設定が変わったため、保存できませんでした。もう一度お試しください。";
 
 /** 利用者に見せるエラー。`message` をそのまま画面に出す。 */
 /** 1 回の同期で、410 を受けて全件の取り直しを始める回数の上限。 */
@@ -1886,6 +1891,12 @@ export class VaultSession {
     const state = await readMasterState(this.api);
     if (epoch !== this.epoch) return false;
     if (state.generation <= this.master.generation) return true;
+    // 同じセッションのあいだに、サーバが第 2 段のコストを下げることは無い（目標は上がるだけ）。
+    // 鍵の階層が変わったとき（版 2 への切り替えへの追従）も、その前に照らす。
+    const current = this.master.kdf;
+    if (current !== null && (state.kdf === null || !atLeast(state.kdf, current))) {
+      throw new UserError(COST_LOWERED);
+    }
     // 鍵の階層が変わった（版 2 への切り替え・Account Key の作り直し）。Vault Key を包む鍵ごと
     // 変わるので、Master Key だけを入れ替えても開けない。ほかの端末の版 2 への切り替えなら、手元の
     // 第 1 段から Account Key を開いて追従する。それ以外はロックし、ロック解除で開き直す。
@@ -1895,11 +1906,6 @@ export class VaultSession {
       }
       this.lock(KEY_SETTINGS_CHANGED);
       return false;
-    }
-    // 同じセッションのあいだに、サーバが第 2 段のコストを下げることは無い（目標は上がるだけ）。
-    const current = this.master.kdf;
-    if (current !== null && (state.kdf === null || !atLeast(state.kdf, current))) {
-      throw new UserError(COST_LOWERED);
     }
     const next: MasterState = { generation: state.generation, kdf: state.kdf, account: state.account };
     const candidate = await stage.keyring(masterArgs(state.kdf));
@@ -2266,7 +2272,7 @@ export class VaultSession {
         throw new ConflictError("Vault の鍵がほかの端末でローテーションされたため、保存できませんでした。");
       }
       if (KEY_CHANGED_CODES.has(err.code)) {
-        throw new ConflictError("ほかの端末で鍵の設定が変わったため、保存できませんでした。もう一度お試しください。");
+        throw new ConflictError(KEY_CHANGED_MESSAGE);
       }
       throw new ConflictError(CONFLICT_MESSAGE);
     }
@@ -2287,9 +2293,10 @@ export class VaultSession {
     let vault: ServerVault;
     try {
       // 世代（版 2 は Account Key の ID）はラップする前に読む（ラップのあいだに追従しても、古い値を
-      // 送って断られるだけ）。
-      const binding = wrapBinding(this.master);
-      const wrapped = await keyring.createVaultKey(id);
+      // 送って断られるだけ）。版 2 の ID は、ラップに使った鍵の ID にそろえる。
+      const before = wrapBinding(this.master);
+      const { wrapped, accountKeyId } = await keyring.createVaultKey(id);
+      const binding = this.bindingFor(before, accountKeyId);
       const encryptedMetadata = await keyring.encryptVaultMetadata(
         id,
         jsonBytes({ name, description: "", sensitive: options.sensitive === true } satisfies VaultMetadata),
@@ -2525,8 +2532,9 @@ export class VaultSession {
       } else {
         // 新しい鍵をラップする Master Key の世代（版 2 は Account Key の ID）を、サーバに照らさせる
         // （ADR 0012 の 5-2、ADR 0017 の 1）。鍵束は、Account Key を開いていれば Account Key で包む。
-        const binding = wrapBinding(this.master);
-        const wrapped = await keyring.beginRotation(handle, vaultId, nextEpoch);
+        const before = wrapBinding(this.master);
+        const { wrapped, accountKeyId } = await keyring.beginRotation(handle, vaultId, nextEpoch);
+        const binding = this.bindingFor(before, accountKeyId);
         const metadata = await keyring.reencryptVaultMetadata(handle, base.encrypted_metadata);
         // 確定すると古い鍵で読めなくなるので、パスキーのあるアカウントには step-up を求める（ADR 0015 の 4）。
         const begun = await withStepUp(this.api, () =>
@@ -2957,6 +2965,21 @@ export class VaultSession {
     }));
   }
 
+  /**
+   * Vault Key のラップを書く要求に付ける欄を、ラップに実際に使った鍵から決める（`before` はラップする前に
+   * 読んだ欄）。版 2 では、使った Account Key がこのセッションで確かめた今の鍵（作り直しのあいだは保留の
+   * 鍵）でなければ、送らずに `ConflictError` にする。作り直しを始める要求の応答を待つあいだは、鍵束に
+   * まだ確かめていない保留の鍵があるので、その鍵で包んだものを送らない。
+   */
+  private bindingFor(before: WrapBinding, accountKeyId: string | null): WrapBinding {
+    if (accountKeyId === null) {
+      if ("master_key_generation" in before) return before;
+    } else if (accountKeyId === (this.master.pending ?? this.master.account)?.id) {
+      return { key_hierarchy: 2, account_key_id: accountKeyId };
+    }
+    throw new ConflictError(KEY_CHANGED_MESSAGE);
+  }
+
   // ---- 鍵の階層の版 2 への切り替え（ADR 0017 の 1） ----
 
   /** 鍵の階層の版（版 2 のアカウントでだけ、Account Key の作り直しの入口を出す）。 */
@@ -3016,6 +3039,9 @@ export class VaultSession {
       try {
         await this.api.stageKeyHierarchyVaults(state.generation, masterKdf, randomKeyId(), []);
       } catch (err) {
+        // 版 2 への切り替えの route を知らない古い serk-server（未知の route の `{"error":"not_found"}` の 404）。
+        // 版 2 に対応していないものとして、今までの第 2 段の切り替えに進む。
+        if (err instanceof ApiError && err.status === 404 && err.code === "not_found") return false;
         if (!(err instanceof ApiError && err.status === 409)) throw err;
         if (err.code === "key_hierarchy_disabled") return false;
         if (err.code === "rotation_pending") return this.deferSwitch(epoch);
@@ -3396,6 +3422,8 @@ export class VaultSession {
       this.finalizingAccountKey = null;
     }
     for (let round = 0; round < ACCOUNT_KEY_ROTATION_ROUNDS; round++) {
+      // 続ける保留の ID は、同期の前に控える（同期がほかの端末の確定に追従すると、保留は今の鍵に移る）。
+      const expected = this.master.pending?.id ?? null;
       await this.syncing?.catch(() => undefined);
       await this.sync();
       const state = await readMasterState(this.api);
@@ -3403,7 +3431,7 @@ export class VaultSession {
       const pending = state.pending;
       if (!pending) {
         // 確定していた（ほかの端末が確定した）か、取りやめられた。
-        if (this.master.pending && state.account?.id === this.master.pending.id) {
+        if (expected !== null && state.account?.id === expected) {
           await this.finishAccountKeyRotation(epoch, state);
           return;
         }

@@ -77,6 +77,8 @@ export class FakeServer {
   itemLimit: number | null = null;
   /** 版 2 への切り替えを受け付けるか（`SERK_KEY_HIERARCHY_V2`）。無効なら 409 `key_hierarchy_disabled`。 */
   keyHierarchyV2 = false;
+  /** 版 2 への切り替えの route があるか。`false` は、それを知らない古いサーバ（`{"error":"not_found"}` の 404）。 */
+  keyHierarchyApi = true;
   /** 版 2 への切り替えで預けたラップ（試みの ID → Vault の ID → ラップ）。 */
   stagedKeyHierarchy = new Map<string, Map<string, VaultRewrap>>();
   /**
@@ -624,6 +626,7 @@ export class FakeServer {
       if (!sameCost(b.master_kdf as MasterKdf, hierarchyCost())) return "kdf_target_changed";
       return null;
     };
+    if (!this.keyHierarchyApi && path.startsWith("/account/key-hierarchy")) return json(404, { error: "not_found" });
     if (path === "/account/key-hierarchy/staged-vaults" && method === "POST") {
       const conflict = hierarchyConflict();
       if (conflict !== null) return json(409, { error: conflict });

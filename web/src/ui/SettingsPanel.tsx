@@ -84,6 +84,8 @@ export function SettingsPanel({
   const clipNoteId = useId();
   const autoClearBlocked = useSyncExternalStore(clipboardGuard.subscribe, clipboardGuard.getAutoClearBlocked);
   const [codesShown, setCodesShown] = useState(false);
+  /** パスキーの節を読み直す合図（アカウントの鍵の再生成でパスキーを削除した・登録し直した）。 */
+  const [passkeysVersion, setPasskeysVersion] = useState(0);
   // 一度しか出ない復旧コードを、保管したと確かめる前に閉じさせない（ADR 0015 の 5）。
   const close = () => {
     if (codesShown && !window.confirm("復旧コードを保管せずに閉じますか？")) return;
@@ -133,10 +135,11 @@ export function SettingsPanel({
         </SettingsRow>
         <ClipboardReadRow />
         <AccountRows session={session} />
-        <AccountKeyRow session={session} />
+        <AccountKeyRow session={session} onPasskeysChanged={() => setPasskeysVersion((v) => v + 1)} />
         <EmergencyKitRow session={session} />
         <DeviceAccountRow />
         <PasskeySettings
+          key={passkeysVersion}
           session={session}
           onCodesShownChange={setCodesShown}
           onRelogin={onRelogin}
