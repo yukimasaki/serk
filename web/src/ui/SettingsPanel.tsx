@@ -84,6 +84,8 @@ export function SettingsPanel({
   const clipNoteId = useId();
   const autoClearBlocked = useSyncExternalStore(clipboardGuard.subscribe, clipboardGuard.getAutoClearBlocked);
   const [codesShown, setCodesShown] = useState(false);
+  /** アカウントの鍵の再生成で、パスキーの登録し直しの段を出している（下のパスキーの節は隠す）。 */
+  const [passkeyStep, setPasskeyStep] = useState(false);
   /** アカウントの鍵の再生成でパスキーを登録し直し、復旧コードを出している。 */
   const [rotationCodesShown, setRotationCodesShown] = useState(false);
   /** パスキーの節を読み直す合図（アカウントの鍵の再生成でパスキーを削除した・登録し直した）。 */
@@ -142,16 +144,19 @@ export function SettingsPanel({
           onPasskeysChanged={() => setPasskeysVersion((v) => v + 1)}
           onCodesShownChange={setRotationCodesShown}
           onRelogin={onRelogin}
+          onPasskeyStepChange={setPasskeyStep}
         />
         <EmergencyKitRow session={session} />
         <DeviceAccountRow />
-        <PasskeySettings
-          key={passkeysVersion}
-          session={session}
-          onCodesShownChange={setCodesShown}
-          onRelogin={onRelogin}
-          focus={focusPasskeys}
-        />
+        {!passkeyStep && (
+          <PasskeySettings
+            key={passkeysVersion}
+            session={session}
+            onCodesShownChange={setCodesShown}
+            onRelogin={onRelogin}
+            focus={focusPasskeys}
+          />
+        )}
         <SettingsRow label="ライセンス">
           {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
           <a

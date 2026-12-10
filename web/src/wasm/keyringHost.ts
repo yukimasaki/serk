@@ -209,6 +209,16 @@ export class KeyringHost {
         from.free();
         return undefined;
       }
+      case "adopt_master_verified": {
+        // Master Key を持たない鍵束（PRF で開いた）に、別の鍵束の Master Key を移す。サーバの
+        // wrapped_account_key をその Master Key で開いて、鍵束の Account Key と同じときだけ（Rust の側で確かめる）。
+        const [source, wrapped] = args as [number, string];
+        const from = this.keyring(source);
+        keyring.adopt_master_verified(from, wrapped);
+        this.keyrings.delete(source);
+        from.free();
+        return undefined;
+      }
       case "forget_vault":
         keyring.forget_vault(args[0] as string);
         return undefined;

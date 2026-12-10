@@ -41,6 +41,11 @@ type RowProps = {
   onCodesShownChange?: (shown: boolean) => void;
   /** ログアウトしてから、復旧コードでログインし直す（パスキーで step-up できなかったとき。ADR 0015 の 4）。 */
   onRelogin?: () => void;
+  /**
+   * パスキーの登録し直しの段を出しているあいだ `true`（設定の画面は、下のパスキーの節を隠し、［パスキーを追加］を
+   * 1 つにする）。
+   */
+  onPasskeyStepChange?: (active: boolean) => void;
 };
 
 /** 設定の画面の［アカウントの鍵］の行。 */
@@ -65,7 +70,7 @@ function StepUpError({ message, onRelogin }: { message: string; onRelogin?: () =
   );
 }
 
-function AccountKeyRowBody({ session, onPasskeysChanged, onCodesShownChange, onRelogin }: RowProps) {
+function AccountKeyRowBody({ session, onPasskeysChanged, onCodesShownChange, onRelogin, onPasskeyStepChange }: RowProps) {
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const [view, setView] = useState<View>({ kind: "row" });
   const [state, setState] = useState<AccountKeyRotationState | null>(null);
@@ -146,6 +151,7 @@ function AccountKeyRowBody({ session, onPasskeysChanged, onCodesShownChange, onR
       <PasskeysGone
         session={session}
         onCodesShownChange={onCodesShownChange}
+        onActiveChange={onPasskeyStepChange}
         onContinue={() => {
           onPasskeysChanged?.();
           void run();
@@ -304,7 +310,6 @@ function BeginForm({
       <ul className="list-disc space-y-1 pl-5 text-body-medium text-on-surface-variant">
         <li>ほかの端末はログアウトします</li>
         <li>パスキーでのロック解除と復旧キーは使えなくなります</li>
-        <li>マスターパスワードの漏えいも疑われるときは、先に変更してください</li>
       </ul>
       <fieldset disabled={busy} className="contents">
         {passkeys !== null && passkeys.length > 0 && (
@@ -357,10 +362,12 @@ function PasskeysGone({
   session,
   onContinue,
   onCodesShownChange,
+  onActiveChange,
 }: {
   session: VaultSession;
   onContinue: () => void;
   onCodesShownChange?: (shown: boolean) => void;
+  onActiveChange?: (active: boolean) => void;
 }) {
   const titleId = useId();
   const [codesShown, setCodesShown] = useState(false);
@@ -369,6 +376,10 @@ function PasskeysGone({
     onCodesShownChange?.(codesShown);
   }, [codesShown, onCodesShownChange]);
   useEffect(() => () => onCodesShownChange?.(false), [onCodesShownChange]);
+  useEffect(() => {
+    onActiveChange?.(true);
+    return () => onActiveChange?.(false);
+  }, [onActiveChange]);
   return (
     <section aria-labelledby={titleId} className="flex flex-col gap-2 py-2">
       <span id={titleId} className="max-w-176 px-4 text-body-large @min-[480px]:px-6">

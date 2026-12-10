@@ -284,6 +284,22 @@ export class RemoteKeyring {
     }
   }
 
+  /**
+   * `source` の Master Key を、Master Key を持たない鍵束（パスキーの PRF で開いた鍵束）に移す。`wrapped`（サーバの
+   * 今の `wrapped_account_key`）をその Master Key で開いて、鍵束の Account Key と同じときだけ移す。違えば例外。
+   * `source` は成功しても失敗しても Worker で捨てる。
+   */
+  async adoptMasterVerified(source: RemoteKeyring, wrapped: string): Promise<void> {
+    const handle = source.handleForWorker();
+    source.freed = true;
+    try {
+      await this.call("adopt_master_verified", [handle, wrapped]);
+    } catch (err) {
+      void this.client.call("free", handle, []).catch(() => undefined);
+      throw err;
+    }
+  }
+
   /** Worker の中の鍵束の番号（同じ Worker の別の鍵束の操作に渡す）。 */
   handleForWorker(): number {
     if (this.freed) throw new Error("鍵束は破棄済みです");

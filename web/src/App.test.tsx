@@ -1164,6 +1164,6 @@ describe("アカウントの鍵の再生成（ADR 0019）", () => {
     await vi.waitFor(() => expect(submit).toBeEnabled());
     fireEvent.click(submit);
     expect(await screen.findByRole("heading", { name: "ログイン" })).toBeInTheDocument();
-    expect(screen.getByText(/続きから再生成できます/)).toBeInTheDocument();
+    expect(screen.getByText("再生成の状態を確認できませんでした。もう一度ログインしてください。")).toBeInTheDocument();
   });
 });

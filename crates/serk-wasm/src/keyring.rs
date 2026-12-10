@@ -1052,6 +1052,34 @@ impl Keyring {
         Ok(())
     }
 
+    /// `source` の Master Key を、Master Key を持たない鍵束（パスキーの PRF で Account Key を開いた鍵束。
+    /// ADR 0017 の 4）に移し、`source` はロックする。`wrapped` はサーバの今の `wrapped_account_key`。
+    /// `source` の Master Key でそれを開き、鍵束の Account Key と同じ鍵のときだけ移す（違うパスワードや、
+    /// 別のアカウントの Master Key を入れない）。Account Key の作り直し（ADR 0019）は Master Key が要るため。
+    pub fn adopt_master_verified(
+        &mut self,
+        source: &mut Keyring,
+        wrapped: &str,
+    ) -> Result<(), JsError> {
+        if self.vault_only {
+            return Err(JsError::new("この鍵束には Master Key を入れられません"));
+        }
+        if self.master.is_some() {
+            return Err(JsError::new("Master Key はすでにあります"));
+        }
+        let (id, key) = self.account_key()?;
+        let env = parse_envelope(wrapped)?;
+        let opened = serk_core::unwrap_account_key_with_master(source.master()?, id, &env)
+            .map_err(to_js_error)?;
+        if opened != *key {
+            return Err(JsError::new("Account Key を確かめられませんでした"));
+        }
+        let master = source.master.take().ok_or_else(locked)?;
+        source.clear();
+        self.master = Some(master);
+        Ok(())
+    }
+
     /// Vault Key を持っている。
     pub fn has_vault(&self, vault_id: &str) -> bool {
         (self.master.is_some() || self.account.is_some() || self.vault_only)

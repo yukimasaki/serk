@@ -155,8 +155,7 @@ export const ROTATION_PENDING_NOTICE = "鍵のローテーションが完了し�
 export const ACCOUNT_KEY_ROTATION_IN_PROGRESS = "アカウントの鍵の再生成が完了していません";
 
 /** 作り直しを始める要求の応答が届かなかった（始まっていれば、このセッションは失効している）。 */
-export const ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN =
-  "アカウントの鍵の再生成を開始できたか確認できません。もう一度ログインすると、続きから再生成できます。";
+export const ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN = "再生成の状態を確認できませんでした。もう一度ログインしてください。";
 
 /** 作り直しの確定の応答が届かず、状態も取り直せなかった。 */
 export const ACCOUNT_KEY_FINALIZE_UNKNOWN = "再生成を完了できたか確認できません。もう一度お試しください。";
@@ -166,6 +165,9 @@ export const ACCOUNT_KEY_ROTATION_STARTED = "Vault の切り替えが始まっ�
 
 /** 作り直しを続けようとしたら、ほかの端末が取りやめていた。 */
 export const ACCOUNT_KEY_ROTATION_ABORTED = "アカウントの鍵の再生成はキャンセルされました。";
+
+/** 入力したマスターパスワードか Secret Key が、このアカウントのものでない。 */
+const WRONG_CREDENTIALS = "マスターパスワードか Secret Key が正しくありません。";
 
 /** Account Key の作り直しで、ほかの端末の変更と重なり続けた。 */
 const ACCOUNT_KEY_CONFLICT = "ほかの端末の変更と重なりました。もう一度お試しください。";
@@ -3335,7 +3337,11 @@ export class VaultSession {
     this.ensureAccountOperation();
     if (this.master.account === null) throw new UserError(HIERARCHY_UNSUPPORTED);
     if (this.master.pending) throw new UserError(ACCOUNT_KEY_ROTATION_IN_PROGRESS);
-    const authKey = await this.reauthenticate(password, secretKey);
+    // パスキーの PRF で開いた鍵束は Master Key を持たない。保留の Account Key を包むのに要るので、入力した
+    // マスターパスワードと Secret Key から導出して移す（サーバの Account Key のラップを開けるときだけ）。
+    const authKey = this.keyringViaPrf
+      ? await this.reauthenticateIntoMaster(password, secretKey)
+      : await this.reauthenticate(password, secretKey);
     const epoch = this.epoch;
     await this.syncing?.catch(() => undefined);
     await this.sync();
@@ -3388,9 +3394,66 @@ export class VaultSession {
     if (started.pendingAccountKeyId !== pending.id) throw new MalformedResponseError("account/account-key/rotation");
     const applied = await this.exclusive(epoch, async () => () => {
       this.master = { ...this.master, pending };
+      // サーバはパスキーの PRF のラップを消した。手元に持つ PRF のラップでのロック解除もやめる（ADR 0019 の 2 の 4）。
+      this.passkey = null;
     });
     if (!applied) throw new UserError("ロックされています。");
     return { passkeys: started.passkeys };
+  }
+
+  /**
+   * パスキーの PRF で開いた鍵束（Master Key を持たない）に、入力したマスターパスワードと Secret Key から
+   * 導出した Master Key を移し、Auth Key（base64url）を返す（Account Key の作り直しに Master Key が要る。
+   * ADR 0019 の 2）。サーバの今の第 2 段のパラメータで導出し、サーバの `wrapped_account_key` をその Master Key
+   * で開いて、鍵束の Account Key と同じ鍵のときだけ移す。開けなければ、パスワードか Secret Key が違う。
+   */
+  private async reauthenticateIntoMaster(password: string, secretKey: string): Promise<string> {
+    if (this.client.broken) {
+      if (this.keyring !== null) this.lock();
+      throw new UserError("ロックしました。ロックを解除してから、もう一度お試しください。");
+    }
+    const epoch = this.epoch;
+    let stage: RemoteFirstStage;
+    try {
+      stage = await deriveFirstStage(this.client, password, secretKey, this.kdf);
+    } catch (err) {
+      this.lockIfWorkerBroke(epoch);
+      throw err;
+    }
+    let candidate: RemoteKeyring | null = null;
+    try {
+      const { encoded, digest } = await takeAuthKey(stage);
+      const state = await readMasterState(this.api);
+      if (epoch !== this.epoch) throw new UserError("ロックされています。");
+      const account = state.account;
+      if (account === null || account.id !== this.master.account?.id) throw new UserError(ACCOUNT_KEY_CONFLICT);
+      const source = await stage.keyring(masterArgs(state.kdf));
+      if (!this.track(epoch, source)) throw new UserError("ロックされています。");
+      candidate = source;
+      let adopted = false;
+      try {
+        await this.exclusive(epoch, async (keyring) => {
+          await keyring.adoptMasterVerified(source, account.wrapped);
+          adopted = true;
+          return () => {
+            this.keyringViaPrf = false;
+            this.authDigest = digest;
+            this.master = { ...this.master, generation: state.generation, kdf: state.kdf, account };
+          };
+        });
+      } catch (err) {
+        if (err instanceof WasmLoadError || err instanceof KdfUnavailableError) throw err;
+        throw new UserError(WRONG_CREDENTIALS);
+      }
+      if (!adopted) throw new UserError("ロックされています。");
+      return encoded;
+    } catch (err) {
+      this.lockIfWorkerBroke(epoch);
+      throw err;
+    } finally {
+      if (candidate !== null) this.candidates.delete(candidate);
+      stage.free();
+    }
   }
 
   /**

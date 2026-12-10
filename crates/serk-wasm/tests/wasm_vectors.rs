@@ -1496,3 +1496,66 @@ fn rotation_with_next_account_key_survives_commit() {
     assert!(kr2.rotation_account_key_id("keep").is_ok());
     assert!(kr2.rotation_account_key_id("drop").is_err());
 }
+
+/// パスキーの PRF で Account Key だけを開いた鍵束に、パスワードから導出した Master Key を移す。サーバの
+/// `wrapped_account_key` をその Master Key で開いて同じ鍵のときだけ移す。
+#[wasm_bindgen_test]
+fn adopt_master_verified_into_prf_keyring() {
+    use serk_core::test_vectors::account_key_vectors as v;
+    let m = KDF_V2_VECTOR.master_params();
+    let stage = first_stage();
+    let derive = || {
+        stage
+            .keyring_v2(
+                m.memory_kib,
+                m.iterations,
+                m.parallelism,
+                &Uint8Array::from(m.salt.as_slice()),
+            )
+            .unwrap()
+    };
+    let prf_keyring = || {
+        let mut kr = serk_wasm::Keyring::empty();
+        kr.unlock_account_key_with_prf(
+            &Uint8Array::from(decode_hex(v::PRF_OUTPUT_HEX).as_slice()),
+            &Uint8Array::from(decode_hex(KDF_VECTOR.secret_key_hex).as_slice()),
+            &Uint8Array::from(decode_hex(v::CREDENTIAL_ID_HEX).as_slice()),
+            v::ACCOUNT_KEY_ID,
+            v::PRF_WRAP,
+        )
+        .unwrap();
+        kr
+    };
+
+    // 別の Account Key を包んだもの（同じ ID で包み直した偽物）では移さない。
+    let mut other = derive();
+    let fake_id = other.create_account_key().unwrap();
+    other.commit_account_key(&fake_id).unwrap();
+    let fake = other.wrap_account_key_for(&other).unwrap();
+    let mut kr = prf_keyring();
+    assert!(!kr.has_master_key());
+    let mut source = derive();
+    assert!(kr.adopt_master_verified(&mut source, &fake).is_err());
+    assert!(!kr.has_master_key());
+    // 違う Master Key（別のパスワード）では開けないので移さない。
+    let mut wrong = stage.keyring_v1().unwrap();
+    assert!(
+        kr.adopt_master_verified(&mut wrong, v::MASTER_WRAP)
+            .is_err()
+    );
+    assert!(!kr.has_master_key());
+
+    // 正しいパスワードの Master Key なら移し、作り直しの保留の鍵を作れる。
+    let mut source = derive();
+    kr.adopt_master_verified(&mut source, v::MASTER_WRAP)
+        .unwrap();
+    assert!(kr.has_master_key());
+    assert!(!source.is_unlocked());
+    assert!(kr.create_next_account_key().is_ok());
+    // すでに Master Key があれば断る。
+    let mut again = derive();
+    assert!(
+        kr.adopt_master_verified(&mut again, v::MASTER_WRAP)
+            .is_err()
+    );
+}

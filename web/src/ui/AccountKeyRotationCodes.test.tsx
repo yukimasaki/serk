@@ -47,6 +47,29 @@ async function startRemovingAll(): Promise<void> {
 }
 
 describe("再登録の復旧コード", () => {
+  it("登録し直しの段のあいだは、設定の画面の下のパスキーの節を隠す", async () => {
+    render(<SettingsPanel session={stub()} onClose={vi.fn()} />);
+    // 段を出す前は、下のパスキーの節（モック）がある。
+    expect(screen.getAllByRole("button", { name: "復旧コードを出す" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "再生成" }));
+    const form = await screen.findByRole("form", { name: "アカウントの鍵を再生成しますか？" });
+    await within(form).findByText("Windows Hello");
+    fireEvent.change(within(form).getByLabelText("マスターパスワード"), { target: { value: "pw" } });
+    fireEvent.change(within(form).getByLabelText("Secret Key"), { target: { value: "sk" } });
+    fireEvent.click(within(form).getByRole("checkbox", { name: "Windows Hello" }));
+    fireEvent.click(within(form).getByRole("button", { name: "再生成" }));
+    const step = await screen.findByRole("region", { name: "パスキーがありません" });
+    // 段の中の 1 つだけになる。
+    await vi.waitFor(() => expect(screen.getAllByRole("button", { name: "復旧コードを出す" })).toHaveLength(1));
+    const buttons = screen.getAllByRole("button", { name: "復旧コードを出す" });
+    expect(step.contains(buttons[0]!)).toBe(true);
+    // 続けたら、下の節を戻す。
+    fireEvent.click(within(step).getByRole("button", { name: "続ける" }));
+    await screen.findByText("アカウントの鍵を再生成しました");
+    expect(screen.getAllByRole("button", { name: "復旧コードを出す" })).toHaveLength(1);
+    expect(screen.queryByRole("region", { name: "パスキーがありません" })).toBeNull();
+  });
+
   it("設定の画面は、再登録の復旧コードを出しているあいだ、閉じる前に確かめる", async () => {
     const onClose = vi.fn();
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
