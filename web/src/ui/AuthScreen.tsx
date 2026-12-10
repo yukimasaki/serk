@@ -5,7 +5,15 @@ import { Card } from "@/components/m3e/card";
 import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
 import { ApiError, type ApiClient } from "../api/client";
-import { isDeviceAccount, saveDeviceAccount, savedSecretKey, useDeviceAccount } from "../lib/deviceAccount";
+import {
+  FORGET_FAILED,
+  forgetDeviceAccount,
+  forgetPrompt,
+  isDeviceAccount,
+  saveDeviceAccount,
+  savedSecretKey,
+  useDeviceAccount,
+} from "../lib/deviceAccount";
 import { loadWasm } from "../wasm";
 import {
   VaultSession,
@@ -190,6 +198,19 @@ function LoginForm({
     setError(null);
   };
 
+  /** マスターパスワードが分からない・サーバにつながらないときでも、保存を消せるようにする。 */
+  const forgetSaved = () => {
+    if (pinned === null || !window.confirm(forgetPrompt(pinned))) return;
+    const result = forgetDeviceAccount(pinned);
+    if (result === "failed") {
+      setError(FORGET_FAILED);
+      return;
+    }
+    setPinned(null);
+    setPassword("");
+    setError(null);
+  };
+
   const backToSaved = () => {
     if (!saved) return;
     setPinned(saved.email);
@@ -215,7 +236,14 @@ function LoginForm({
         <>
           <SecretKeyInput value={secretKey} onChange={setSecretKey} />
           <label htmlFor={rememberId} className="flex cursor-pointer items-center gap-4 py-2 pl-[11px] text-body-large">
-            <Checkbox id={rememberId} checked={remember} onCheckedChange={(checked) => setRemember(checked)} />
+            <Checkbox
+              id={rememberId}
+              checked={remember}
+              disabled={busy}
+              onCheckedChange={(checked) => {
+                if (!busy) setRemember(checked);
+              }}
+            />
             この端末に保存
           </label>
         </>
@@ -226,9 +254,14 @@ function LoginForm({
         alt={
           <div className="flex flex-wrap justify-center gap-2">
             {quick && (
-              <Button type="button" variant="text" disabled={busy} onClick={switchAccount}>
-                別のアカウントでログイン
-              </Button>
+              <>
+                <Button type="button" variant="text" disabled={busy} onClick={switchAccount}>
+                  別のアカウントでログイン
+                </Button>
+                <Button type="button" variant="text" disabled={busy} onClick={forgetSaved}>
+                  この端末から削除
+                </Button>
+              </>
             )}
             {saved !== null && !quick && (
               <Button type="button" variant="text" disabled={busy} onClick={backToSaved}>

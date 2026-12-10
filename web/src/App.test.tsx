@@ -235,6 +235,27 @@ describe("App", () => {
     expect(screen.getByRole("checkbox", { name: "この端末に保存" })).not.toBeChecked();
   });
 
+  it("ログインの画面からも、保存したアカウントをこの端末から削除できる", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
+    expect(screen.getByLabelText("メールアドレス")).toBeInTheDocument();
+    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "戻る" })).not.toBeInTheDocument();
+  });
+
   it("入力中のログインの画面は、ほかのタブで保存しても入力欄を切り替えない", async () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
@@ -294,6 +315,15 @@ describe("App", () => {
     await screen.findByRole("button", { name: "新規 Vault" });
     expect(screen.getByText("この端末に保存できませんでした。")).toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
+    vi.mocked(Storage.prototype.setItem).mockRestore();
+    // ロックを解除しても出し直さない。
+    fireEvent.click(screen.getByRole("button", { name: "ロック" }));
+    await screen.findByRole("heading", { name: "ロック中" });
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    expect(screen.queryByText("この端末に保存できませんでした。")).not.toBeInTheDocument();
   });
 
   it("ログインに失敗したらエラーを表示する", async () => {

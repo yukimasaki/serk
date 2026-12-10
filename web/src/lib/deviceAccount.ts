@@ -123,21 +123,29 @@ export function saveDeviceAccount(email: string, secretKeyText: string): boolean
 
 /**
  * この端末の保存を消す。保存しているのが `email` のアカウントでなければ（確認のあいだにほかのタブで
- * 保存し直したなど）消さずに `false` を返す。
+ * 保存し直したなど）消さずに `changed`、消せなければ（localStorage を読み書きできないなど）`failed`。
  */
-export function forgetDeviceAccount(email: string): boolean {
-  if (!isDeviceAccount(getDeviceAccount(), email)) {
-    notify();
-    return false;
-  }
+export function forgetDeviceAccount(email: string): "removed" | "changed" | "failed" {
   try {
-    storage()?.removeItem(STORAGE_KEY);
+    if (!isDeviceAccount(getDeviceAccount(), email)) return "changed";
+    const s = storage();
+    if (!s) return "failed";
+    s.removeItem(STORAGE_KEY);
+    return s.getItem(STORAGE_KEY) === null ? "removed" : "failed";
   } catch {
-    // 消せない（保存もできない環境）。
+    return "failed";
+  } finally {
+    notify();
   }
-  notify();
-  return true;
 }
+
+/** 確認のダイアログの文。 */
+export function forgetPrompt(email: string): string {
+  return `${email} の Secret Key をこの端末から削除しますか？`;
+}
+
+/** `forgetDeviceAccount` が消さなかったときに出す文。 */
+export const FORGET_FAILED = "この端末から削除できませんでした。";
 
 function notify(): void {
   for (const l of listeners) l();

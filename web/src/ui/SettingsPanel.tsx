@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEven
 import { Button } from "@/components/m3e/button";
 import { NativeSelect, NativeSelectOption } from "@/components/m3e/native-select";
 import { clipboardGuard, clipboardReadPermission } from "../lib/clipboard";
-import { forgetDeviceAccount, useDeviceAccount } from "../lib/deviceAccount";
+import { FORGET_FAILED, forgetDeviceAccount, forgetPrompt, useDeviceAccount } from "../lib/deviceAccount";
 import { AUTO_LOCK_CHOICES, CLIPBOARD_CLEAR_CHOICES, updateSettings, useSettings } from "../lib/settings";
 import { UserError, describeAuthError, normalizeSecretKey, type VaultSession } from "../vault/session";
 import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
@@ -120,16 +120,30 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
 function DeviceAccountRow() {
   const saved = useDeviceAccount();
   const labelId = useId();
+  const [failed, setFailed] = useState(false);
   if (!saved) return null;
 
   const forget = () => {
-    if (!window.confirm(`${saved.email} の Secret Key をこの端末から削除しますか？`)) return;
+    if (!window.confirm(forgetPrompt(saved.email))) return;
     // 確認のあいだにほかのタブで別のアカウントを保存していたら、消さない（行の表示が新しいアカウントに変わる）。
-    forgetDeviceAccount(saved.email);
+    setFailed(forgetDeviceAccount(saved.email) === "failed");
   };
 
   return (
-    <SettingsRow label="この端末に保存" labelId={labelId} note={saved.email}>
+    <SettingsRow
+      label="この端末に保存"
+      labelId={labelId}
+      note={
+        <>
+          {saved.email}
+          {failed && (
+            <span role="alert" className="block text-error">
+              {FORGET_FAILED}
+            </span>
+          )}
+        </>
+      }
+    >
       <Button variant="tonal" size="sm" aria-describedby={labelId} onClick={forget}>
         削除
       </Button>
