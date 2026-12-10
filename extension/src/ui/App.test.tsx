@@ -160,16 +160,22 @@ describe("App", () => {
     });
 
     it("求めているあいだは「確認中…」を出し、求めたあとに消す", async () => {
-      let resolve: (r: Response) => void = () => undefined;
+      let resolve: ((r: Response) => void) | null = null;
       const b = bridge(() => ({ ok: true, view: unlocked() }));
       b.send = vi.fn(async (req: Request): Promise<Response> => {
         b.sent.push(req);
         if (req.type === "candidates") return new Promise<Response>((r) => (resolve = r));
         return { ok: true, view: unlocked() };
       });
+      // 開いているタブを読むのを遅らせ、「確認中…」が出てから候補の要求が送られるまでのあいだを広げる。
+      b.activeTab = vi.fn(() => new Promise<number>((r) => setTimeout(() => r(7), 20)));
       render(<App bridge={b} />);
+      // 「確認中…」は解錠中の状態を受け取った時点で出て、候補の要求は開いているタブを読んでから送られる。
+      // 要求が送られる前に返そうとすると、返し先が無いまま要求が残るので、送られるのを待ってから返す（#208）。
       expect(await screen.findByText("確認中…")).toBeInTheDocument();
-      resolve({ ok: true, view: unlocked() });
+      await waitFor(() => expect(resolve).not.toBeNull());
+      expect(screen.getByText("確認中…")).toBeInTheDocument();
+      resolve!({ ok: true, view: unlocked() });
       await waitFor(() => expect(screen.queryByText("確認中…")).toBeNull());
     });
 
