@@ -1058,8 +1058,8 @@ async fn used_user_id_max(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx:
 /// この 1 文で消える。`secure_delete` で、消した行の中身は DB ファイルの中でゼロになる。呼ぶ側は
 /// 同じトランザクションで [`mark_wal_pending`] を記録し、コミットのあとに WAL を切り詰める。
 ///
-/// 招待（段取り 2）を入れるときは、そのメールアドレスに宛てた未使用の招待もここで消す（招待の行は
-/// `users` を参照しないので連鎖では消えない）。
+/// そのメールアドレスに宛てた未使用の招待もここで消す（招待の行は `users` を参照しないので連鎖では
+/// 消えない。ADR 0016 の 5-1）。本人の削除でも、管理者のサブコマンドの削除でも同じ。
 pub async fn delete_user(
     tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
@@ -1069,6 +1069,13 @@ pub async fn delete_user(
     // しまう（ADR 0016 の 2-3）。
     let max = used_user_id_max(tx).await?.max(user_id);
     write_setting(tx, MAX_USER_ID_KEY, &max.to_be_bytes()).await?;
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if let Some(email) = email {
+        crate::api::invites::delete_unused_for(tx, &email).await?;
+    }
     sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(user_id)
         .execute(&mut **tx)
