@@ -1293,7 +1293,10 @@ mod tests {
             .await
             .unwrap();
         for m in MIGRATOR.iter().filter(|m| m.version < 13) {
-            sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(m.sql.as_str().to_owned()))
+                .execute(&pool)
+                .await
+                .unwrap();
         }
         sqlx::raw_sql(
             "INSERT INTO users (id, email, kdf_memory_kib, kdf_iterations, kdf_parallelism,
@@ -1325,7 +1328,10 @@ mod tests {
         .await
         .unwrap();
         let m = MIGRATOR.iter().find(|m| m.version == 13).unwrap();
-        sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(m.sql.as_str().to_owned()))
+            .execute(&pool)
+            .await
+            .unwrap();
 
         let usage: Vec<(i64, i64, i64)> =
             sqlx::query_as("SELECT item_count, stored_bytes, staged_bytes FROM users ORDER BY id")
