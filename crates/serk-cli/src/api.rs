@@ -283,7 +283,7 @@ impl CostDto {
 }
 
 /// `GET /account/master-kdf` の応答（ADR 0012 の 3 節）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct MasterKdfState {
     /// Master Key の世代。0 は v1（第 2 段なし）。
     pub master_key_generation: i64,
@@ -293,6 +293,48 @@ pub struct MasterKdfState {
     /// サーバの目標。設定が無ければ `null`。
     #[serde(default)]
     pub master_kdf_target: Option<CostDto>,
+    /// 鍵の階層の版（ADR 0017 の 1）。版を知らないサーバは返さない（1 として読む）。
+    #[serde(default)]
+    pub key_hierarchy: Option<i64>,
+    /// 版 2：Account Key の ID。
+    #[serde(default)]
+    pub account_key_id: Option<String>,
+    /// 版 2：今の世代の Master Key で包んだ Account Key。
+    #[serde(default)]
+    pub wrapped_account_key: Option<String>,
+}
+
+/// Vault Key のラップを書く要求に付ける、ラップに使った鍵の印（ADR 0012 の 5-1、ADR 0017 の 1
+/// 「書き込みで版を照らす」）。サーバはアカウントの今の版・世代・Account Key の ID と照らす。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrapBinding {
+    /// 版 1：`wrapped_key` をラップした Master Key の世代。
+    Master { generation: i64 },
+    /// 版 2：`wrapped_key` をラップした Account Key の ID。
+    Account { account_key_id: String },
+}
+
+impl WrapBinding {
+    /// 本文に足す欄（版 1 は `master_key_generation`、版 2 は `key_hierarchy` と `account_key_id`）。
+    fn extend(&self, body: &mut serde_json::Map<String, serde_json::Value>) {
+        match self {
+            Self::Master { generation } => {
+                body.insert("master_key_generation".into(), (*generation).into());
+            }
+            Self::Account { account_key_id } => {
+                body.insert("key_hierarchy".into(), 2.into());
+                body.insert("account_key_id".into(), account_key_id.clone().into());
+            }
+        }
+    }
+}
+
+/// 版 2 のアカウントで、Master Key を変える確定（第 2 段の切り替え・パスワードの変更）に付ける、
+/// 新しい Master Key で包み直した Account Key（ADR 0017 の 1）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountKeyRewrap {
+    pub account_key_id: String,
+    pub wrapped_account_key: String,
 }
 
 /// 第 2 段の切り替えで送る、1 つの Vault の新しいラップ。
@@ -896,22 +938,21 @@ impl<'a> Authed<'a> {
         Self::json(&body, "sync")
     }
 
-    /// Vault を作る。`master_key_generation` は、`wrapped_key` をラップした Master Key の世代
-    /// （ADR 0012 の 5-1。サーバの今の世代と違えば 409 `master_key_changed`）。
+    /// Vault を作る。`binding` は、`wrapped_key` をラップした鍵（版 1 は Master Key の世代、版 2 は
+    /// Account Key の ID。ADR 0012 の 5-1、ADR 0017 の 1。サーバの今の値と違えば 409）。
     pub fn create_vault(
         &mut self,
         id: &str,
         encrypted_metadata: &str,
         wrapped_key: &str,
-        master_key_generation: i64,
+        binding: &WrapBinding,
     ) -> ApiResult<VaultDto> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "id": id,
-            "encrypted_metadata": encrypted_metadata,
-            "wrapped_key": wrapped_key,
-            "master_key_generation": master_key_generation,
-        }))
-        .map_err(|_| ApiError::Malformed("vault"))?;
+        let mut body = serde_json::Map::new();
+        body.insert("id".into(), id.into());
+        body.insert("encrypted_metadata".into(), encrypted_metadata.into());
+        body.insert("wrapped_key".into(), wrapped_key.into());
+        binding.extend(&mut body);
+        let body = serde_json::to_vec(&body).map_err(|_| ApiError::Malformed("vault"))?;
         let (_, res, _) = self.send(Method::Post, "/vaults", None, Some(&body))?;
         Self::json(&res, "vault")
     }
@@ -1044,8 +1085,8 @@ impl<'a> Authed<'a> {
         }
     }
 
-    /// ローテーションを始める（保留中のものがあれば置き換える）。`master_key_generation` は、
-    /// 新しい鍵をラップした Master Key の世代（ADR 0012 の 5-2）。
+    /// ローテーションを始める（保留中のものがあれば置き換える）。`binding` は、新しい鍵をラップした
+    /// 鍵（版 1 は Master Key の世代、版 2 は Account Key の ID。ADR 0012 の 5-2、ADR 0017 の 1）。
     pub fn begin_rotation(
         &mut self,
         vault_id: &str,
@@ -1053,15 +1094,14 @@ impl<'a> Authed<'a> {
         key_epoch: i64,
         wrapped_key: &str,
         encrypted_metadata: &str,
-        master_key_generation: i64,
+        binding: &WrapBinding,
     ) -> ApiResult<RotationDto> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "key_epoch": key_epoch,
-            "wrapped_key": wrapped_key,
-            "encrypted_metadata": encrypted_metadata,
-            "master_key_generation": master_key_generation,
-        }))
-        .map_err(|_| ApiError::Malformed("rotation"))?;
+        let mut body = serde_json::Map::new();
+        body.insert("key_epoch".into(), key_epoch.into());
+        body.insert("wrapped_key".into(), wrapped_key.into());
+        body.insert("encrypted_metadata".into(), encrypted_metadata.into());
+        binding.extend(&mut body);
+        let body = serde_json::to_vec(&body).map_err(|_| ApiError::Malformed("rotation"))?;
         let (_, res, _) = self.send(
             Method::Post,
             &format!("/vaults/{vault_id}/rotation"),
@@ -1146,17 +1186,33 @@ impl<'a> Authed<'a> {
 
     /// 第 2 段を切り替える（`POST /account/master-kdf`）。`vaults` は、同じパラメータで預けた
     /// ラップとあわせて全 Vault。新しい Master Key の世代を返す。
+    ///
+    /// 版 2 のアカウントでは `vaults` を空にし、`account_key` に新しい Master Key で包んだ Account Key を
+    /// 渡す（`key_hierarchy: 2` を付ける。ADR 0017 の 1）。
     pub fn switch_master_kdf(
         &mut self,
         expected_generation: i64,
         master_kdf: &MasterKdfDto,
         vaults: &[VaultRewrap],
+        account_key: Option<&AccountKeyRewrap>,
     ) -> ApiResult<i64> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "expected_generation": expected_generation,
-            "master_kdf": master_kdf,
-            "vaults": vaults,
-        }))
+        #[derive(Serialize)]
+        struct Req<'a> {
+            expected_generation: i64,
+            master_kdf: &'a MasterKdfDto,
+            vaults: &'a [VaultRewrap],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            key_hierarchy: Option<i64>,
+            #[serde(flatten, skip_serializing_if = "Option::is_none")]
+            account_key: Option<&'a AccountKeyRewrap>,
+        }
+        let body = serde_json::to_vec(&Req {
+            expected_generation,
+            master_kdf,
+            vaults,
+            key_hierarchy: account_key.map(|_| 2),
+            account_key,
+        })
         .map_err(|_| ApiError::Malformed("master-kdf"))?;
         let (_, res, _) = self.send(Method::Post, "/account/master-kdf", None, Some(&body))?;
         Ok(Self::json::<Switched>(&res, "master-kdf")?.master_key_generation)
@@ -1192,6 +1248,9 @@ impl<'a> Authed<'a> {
 
     /// マスターパスワードを変える（`POST /account/password`、ADR 0016 の 2-4）。`vaults` は、同じ
     /// パラメータで預けたラップとあわせて全 Vault。
+    ///
+    /// 版 2 のアカウントでは `vaults` を空にし、`account_key` に新しい Master Key で包んだ Account Key を
+    /// 渡す（`key_hierarchy: 2` を付ける。ADR 0017 の 1）。一時保存は使わない。
     pub fn change_password(
         &mut self,
         current_auth_key: &str,
@@ -1199,6 +1258,7 @@ impl<'a> Authed<'a> {
         expected_generation: i64,
         master_kdf: &MasterKdfDto,
         vaults: &[VaultRewrap],
+        account_key: Option<&AccountKeyRewrap>,
     ) -> ApiResult<PasswordChanged> {
         #[derive(Serialize)]
         struct Req<'a> {
@@ -1207,6 +1267,10 @@ impl<'a> Authed<'a> {
             expected_generation: i64,
             master_kdf: &'a MasterKdfDto,
             vaults: &'a [VaultRewrap],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            key_hierarchy: Option<i64>,
+            #[serde(flatten, skip_serializing_if = "Option::is_none")]
+            account_key: Option<&'a AccountKeyRewrap>,
         }
         let body = serk_core::json::to_vec_zeroizing(&Req {
             current_auth_key,
@@ -1214,6 +1278,8 @@ impl<'a> Authed<'a> {
             expected_generation,
             master_kdf,
             vaults,
+            key_hierarchy: account_key.map(|_| 2),
+            account_key,
         })
         .map_err(|_| ApiError::Malformed("password"))?;
         let (_, res, _) = self.send(Method::Post, "/account/password", None, Some(&body))?;

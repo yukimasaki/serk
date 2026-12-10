@@ -241,6 +241,17 @@ impl Prompter for Rc<Scripted> {
     }
 }
 
+/// 版 1 の世代 0 の Master Key でラップした、という印（Vault の作成とローテーションの開始）。
+pub const V1_GEN0: crate::api::WrapBinding = crate::api::WrapBinding::Master { generation: 0 };
+
+/// 版 1 の世代 0 の Master Key を、Vault Key を包む鍵として使う。
+pub fn v1_wrap(master: &MasterKey) -> crate::masterkdf::WrapKey<'_> {
+    crate::masterkdf::WrapKey::Master {
+        generation: 0,
+        key: master,
+    }
+}
+
 pub const PASSWORD: &str = "correct horse battery";
 pub const EMAIL: &str = "dev@example.com";
 
@@ -340,7 +351,7 @@ impl Fixture {
         )
         .unwrap();
         crate::session::with_api(&self.home, &self.account, |api| {
-            api.create_vault(&id, &meta.to_string(), &wrapped.to_string(), 0)
+            api.create_vault(&id, &meta.to_string(), &wrapped.to_string(), &V1_GEN0)
         })
         .unwrap();
         crate::session::sync_now(&self.home, &self.account).unwrap();
