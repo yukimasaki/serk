@@ -1108,6 +1108,7 @@ fn committed_vault_must_match_the_requested_rotation() {
             key_epoch: epoch,
             version: 9,
             sync_cursor: 9,
+            account_key_id: None,
         }
     };
     let dir = crate::testing::TempDir::new();
@@ -1622,10 +1623,10 @@ fn unlock_does_not_wait_long_for_another_sync_and_still_checks_the_candidate() {
     .unwrap();
     f.home
         .update_master_kdf(|a| {
-            a.kdf_candidate = Some(crate::state::KdfCandidate {
-                expected_generation: 0,
-                master_kdf: crate::masterkdf::dto_of(&params),
-            });
+            a.kdf_candidate = Some(crate::state::KdfCandidate::v1(
+                0,
+                crate::masterkdf::dto_of(&params),
+            ));
             Ok(())
         })
         .unwrap();

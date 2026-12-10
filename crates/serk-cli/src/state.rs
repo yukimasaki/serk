@@ -145,6 +145,12 @@ impl Home {
                 if account.account_id.is_none() {
                     account.account_id = disk.account_id;
                 }
+                // 作り直しの確定の控えは、[`Home::update_master_kdf`] でだけ変える。
+                account.finalizing_account_key_id = disk.finalizing_account_key_id;
+                // 捨てた Account Key の ID は、手元の写しが古くても消さない。
+                account
+                    .discarded_account_key_ids
+                    .extend(disk.discarded_account_key_ids);
             }
         }
         self.write(ACCOUNT, &account)
@@ -567,7 +573,21 @@ pub struct Account {
     /// したときに控え、違う ID が返ったら同期を止める。`GET /account` の無いサーバでは `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// Account Key の作り直し（ADR 0019）で、確定を送った保留の Account Key の ID。確定の応答も、その
+    /// あとの状態の取り直しも届かなかったとき、次の実行でこの ID が今の Account Key なら、作り直しを
+    /// 始め直さずに、同期と手元の鍵の更新だけを済ませる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalizing_account_key_id: Option<String>,
+    /// 捨てた Account Key の ID（作り直しで今でなくなったもの、取りやめた・始め直した保留のもの）。サーバが
+    /// 出し直しても、今の・保留の Account Key として受け付けない（巻き戻しを見分けるため）。世代を片付けても
+    /// 消さない。ID は秘密ではない。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub discarded_account_key_ids: BTreeSet<String>,
 }
+
+/// [`Account::discarded_account_key_ids`] の数の上限。作り直し 1 回で多くて 2 つ増える。超えるときは古いものを
+/// 消さず、取り込みを断る（消すと、その ID の出し直しを見分けられなくなる）。
+pub const MAX_DISCARDED_ACCOUNT_KEYS: usize = 4096;
 
 /// 高機密の印から作って適用したポリシーの控え（[`Account::policy_marks`]）。
 ///
@@ -624,6 +644,26 @@ pub struct KnownMasterKdf {
     /// Vault Key を開けるよう、同じ世代のキャッシュと組で控える（ADR 0017 の 1「端末の手元の控え」）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_account_key: Option<String>,
+    /// 版 2 で Account Key の作り直しの途中（ADR 0019 の 8）：保留の Account Key の ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_account_key_id: Option<String>,
+    /// 保留の Account Key を、この世代の Master Key で包んだもの。保留の ID でラップした Vault を
+    /// キャッシュに入れる前に控える（オフラインでもその Vault を開けるように）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_wrapped_account_key: Option<String>,
+    /// 取りやめ・始め直しで消えた保留の Account Key のうち、手元のキャッシュの Vault がまだその ID で
+    /// ラップしてあるもの。削除を当てた新しいキャッシュを保存して、要らなくなったら消す
+    /// （[`crate::masterkdf::prune_retired`]）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_account_keys: Vec<RetiredAccountKey>,
+}
+
+/// 消えた保留の Account Key の控え（[`KnownMasterKdf::retired_account_keys`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredAccountKey {
+    pub id: String,
+    /// その世代の Master Key で包んだもの。
+    pub wrapped: String,
 }
 
 fn hierarchy_v1() -> i64 {
@@ -650,6 +690,9 @@ impl KnownMasterKdf {
             key_hierarchy: 1,
             account_key_id: None,
             wrapped_account_key: None,
+            pending_account_key_id: None,
+            pending_wrapped_account_key: None,
+            retired_account_keys: Vec::new(),
         }
     }
 
@@ -666,7 +709,22 @@ impl KnownMasterKdf {
             key_hierarchy: 2,
             account_key_id: Some(account_key_id),
             wrapped_account_key: Some(wrapped_account_key),
+            pending_account_key_id: None,
+            pending_wrapped_account_key: None,
+            retired_account_keys: Vec::new(),
         }
+    }
+
+    /// 保留の Account Key（作り直しの途中）を付ける。
+    pub fn with_pending(mut self, pending: Option<(String, String)>) -> Self {
+        (
+            self.pending_account_key_id,
+            self.pending_wrapped_account_key,
+        ) = match pending {
+            Some((id, wrapped)) => (Some(id), Some(wrapped)),
+            None => (None, None),
+        };
+        self
     }
 
     /// 版 2 なら、Account Key の ID と包んだ Account Key。版 1 なら `None`。欄の組が合わない
@@ -691,6 +749,35 @@ impl KnownMasterKdf {
             _ => Err(bad()),
         }
     }
+
+    /// 作り直しの途中なら、保留の Account Key の ID と包んだもの。欄の組が合わない（片方だけ、版 1 に
+    /// ある、今の ID と同じ）ときはエラー。
+    pub fn pending_account_key(&self) -> anyhow::Result<Option<KnownAccountKey<'_>>> {
+        let current = self.account_key()?;
+        match (
+            self.pending_account_key_id.as_deref(),
+            self.pending_wrapped_account_key.as_deref(),
+        ) {
+            (None, None) => Ok(None),
+            (Some(id), Some(wrapped)) if current.is_some_and(|c| c.id != id) => {
+                Ok(Some(KnownAccountKey { id, wrapped }))
+            }
+            _ => Err(anyhow::anyhow!(
+                "account.json の世代 {} の保留の Account Key の控えが不正です。`serk login` をやり直してください",
+                self.generation
+            )),
+        }
+    }
+
+    /// この世代で Vault Key を包む Account Key の ID（今と保留）。消えた保留の鍵の控え
+    /// （`retired_account_keys`）は含めない（オフラインで手元のキャッシュを開くためだけに使い、同期で
+    /// 受け取る Vault には当てない）。
+    pub fn account_key_ids(&self) -> impl Iterator<Item = &str> {
+        self.account_key_id
+            .as_deref()
+            .into_iter()
+            .chain(self.pending_account_key_id.as_deref())
+    }
 }
 
 /// 切り替えの候補。
@@ -699,9 +786,58 @@ pub struct KdfCandidate {
     /// 切り替えを送ったときの世代（コミットされれば、新しい世代はこれに 1 を足したもの）。
     pub expected_generation: i64,
     pub master_kdf: MasterKdfDto,
+    /// 鍵の階層の版 2（版 2 への切り替え・版 2 のパスワードの変更と第 2 段の切り替え）：候補の Master Key で
+    /// 包んだ Account Key の ID。応答が届かなくても、オフラインで候補の Master Key から Account Key を開く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key_id: Option<String>,
+    /// 候補の Master Key で包んだ Account Key。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_account_key: Option<String>,
+}
+
+impl KdfCandidate {
+    /// 版 1 の候補（Account Key を包まない）。
+    pub fn v1(expected_generation: i64, master_kdf: MasterKdfDto) -> Self {
+        Self {
+            expected_generation,
+            master_kdf,
+            account_key_id: None,
+            wrapped_account_key: None,
+        }
+    }
+
+    /// 版 2 の候補（`account_key` は候補の Master Key で包んだ Account Key）。
+    pub fn with_account_key(mut self, account_key: Option<&crate::api::AccountKeyRewrap>) -> Self {
+        if let Some(a) = account_key {
+            self.account_key_id = Some(a.account_key_id.clone());
+            self.wrapped_account_key = Some(a.wrapped_account_key.clone());
+        }
+        self
+    }
+
+    /// 候補の Account Key の控え。
+    pub fn account_key(&self) -> Option<KnownAccountKey<'_>> {
+        Some(KnownAccountKey {
+            id: self.account_key_id.as_deref()?,
+            wrapped: self.wrapped_account_key.as_deref()?,
+        })
+    }
 }
 
 impl Account {
+    /// 捨てた Account Key の ID に足す（[`MAX_DISCARDED_ACCOUNT_KEYS`] を超えるならエラー）。
+    pub fn discard_account_key(&mut self, id: &str) -> anyhow::Result<()> {
+        if self.discarded_account_key_ids.contains(id) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.discarded_account_key_ids.len() < MAX_DISCARDED_ACCOUNT_KEYS,
+            "捨てた Account Key の控えが上限（{MAX_DISCARDED_ACCOUNT_KEYS} 個）に達しました。`serk purge` のあと `serk login` し直してください"
+        );
+        self.discarded_account_key_ids.insert(id.to_owned());
+        Ok(())
+    }
+
     /// 第 2 段の世代を、新しい順に返す。`kdf_known` が空なら v1（世代 0）だけ。
     pub fn known_generations(&self) -> Vec<KnownMasterKdf> {
         let mut known = self.kdf_known.clone();
@@ -803,6 +939,10 @@ pub struct CachedVault {
     pub key_epoch: i64,
     pub version: i64,
     pub sync_cursor: i64,
+    /// 鍵の階層の版 2：Vault Key をラップした Account Key の ID（ADR 0019 の 1）。作り直しのあいだは、
+    /// 今か保留の Account Key のどちらでラップしたかを、この ID で選ぶ。版 1 なら `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key_id: Option<String>,
 }
 
 /// キャッシュしたアイテム（暗号文のまま）。
@@ -1039,6 +1179,7 @@ mod tests {
             key_epoch: 1,
             version,
             sync_cursor: version,
+            account_key_id: None,
         };
         let mut cache = Cache::default();
         for x in [

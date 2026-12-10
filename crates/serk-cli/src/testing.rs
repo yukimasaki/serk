@@ -332,6 +332,8 @@ impl Fixture {
             kdf_candidate: None,
             policy_marks: None,
             account_id: None,
+            finalizing_account_key_id: None,
+            discarded_account_key_ids: Default::default(),
         };
         home.save_account(&account).unwrap();
         home.save_session(&session).unwrap();
@@ -512,7 +514,7 @@ impl Fixture {
         });
         let generation =
             crate::session::with_api(&self.home, &self.home.account().unwrap(), |api| {
-                api.switch_key_hierarchy(&body)
+                api.switch_key_hierarchy_json(&body)
             })
             .unwrap();
         assert_eq!(generation, 1);
