@@ -65,6 +65,9 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
 | `users.recovery_verifier` | `SHA-256("serk/v1/recovery-verifier" ‖ users.public_id ‖ Recovery Auth Key)` |
 | `users.recovery_created_at` | 作った時刻 |
 | `users.recovery_used_at`、`users.recovery_used_device` | 最後に使った時刻と端末の名前（5） |
+| `users.recovery_pending_*`（ラップ、ID、Account Key の ID、検証子、期限） | 作り直しの保留（4）。`confirm` で上の列に移す |
+| `recovery_attempts` テーブル | 復旧の試み（5） |
+| `sessions.revoked_reason`、`sessions.revoked_at` | 失効の理由（`recovery` / `password_changed` など）と時刻（6） |
 
 - 検証子は SHA-256 1 回でよい。Recovery Auth Key は 256 ビットの値で、総当たりできない（復旧コードの保存と同じ考え方。ADR 0015 の 5）
 - サーバが受け取るのは、ラップ（暗号文）と Recovery Auth Key だけで、復旧キー・Secret Key・Recovery Wrap Key・Account Key は受け取らない
