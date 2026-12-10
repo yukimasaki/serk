@@ -349,7 +349,9 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
                 f.value.as_deref().map(String::as_str).unwrap_or_default(),
                 field_type,
             );
-            custom.name = namer.pick(&custom.name);
+            let picked = namer.pick(&custom.name);
+            custom.name.zeroize();
+            custom.name = picked;
             fields.push(custom);
         }
 
@@ -519,33 +521,56 @@ fn shown(name: &str) -> String {
 
 /// 重ならない名前を `base`、`base-2`、`base-3`… の順に選ぶ。名前ごとに次に試す番号を覚え、
 /// 同じ名前が多くても毎回 2 から探し直さない。
+///
+/// 索引の名前（タイトルやフィールド名の写し）は、ドロップ時にゼロ化する。
 #[derive(Default)]
 struct Namer {
-    taken: HashSet<String>,
-    next: HashMap<String, u64>,
+    taken: HashSet<Key>,
+    next: HashMap<Key, u64>,
+}
+
+/// ドロップ時にゼロ化する、索引のキーの文字列。
+#[derive(PartialEq, Eq, Hash)]
+struct Key(String);
+
+impl std::borrow::Borrow<str> for Key {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 impl Namer {
     /// 選ばずに使用済みにする（種類の既定のフィールドの名前など）。
     fn reserve(&mut self, name: &str) {
-        self.taken.insert(name.to_owned());
+        self.taken.insert(Key(name.to_owned()));
     }
 
     fn pick(&mut self, base: &str) -> String {
         let candidate = |n: u64| {
-            if n == 1 {
+            Zeroizing::new(if n == 1 {
                 base.to_owned()
             } else {
                 format!("{base}-{n}")
-            }
+            })
         };
         let mut n = self.next.get(base).copied().unwrap_or(1);
-        while self.taken.contains(&candidate(n)) {
+        while self.taken.contains(candidate(n).as_str()) {
             n += 1;
         }
-        self.next.insert(base.to_owned(), n + 1);
-        let name = candidate(n);
-        self.taken.insert(name.clone());
+        match self.next.get_mut(base) {
+            Some(next) => *next = n + 1,
+            None => {
+                self.next.insert(Key(base.to_owned()), n + 1);
+            }
+        }
+        let name = candidate(n).as_str().to_owned();
+        self.taken.insert(Key(name.clone()));
         name
     }
 }
@@ -558,7 +583,8 @@ pub(crate) fn assign_titles(items: &mut [Planned]) -> Vec<(Secret, Secret)> {
     let mut namer = Namer::default();
     let mut renamed = Vec::new();
     for item in items {
-        let title = namer.pick(&sanitize(&item.name, "item"));
+        let base = Zeroizing::new(sanitize(&item.name, "item"));
+        let title = namer.pick(&base);
         if title != item.name.as_str() {
             renamed.push((item.name.clone(), Zeroizing::new(title.clone())));
         }
@@ -674,11 +700,11 @@ pub fn bitwarden(
             Ok(record) => {
                 created += 1;
                 verified.push(record);
-                if verified.len() >= VERIFIED_BATCH
-                    && let Err(e) = flush(&mut verified)
-                {
-                    failure = Some((item.name.clone(), e));
-                    break;
+                if verified.len() >= VERIFIED_BATCH {
+                    if let Err(e) = flush(&mut verified) {
+                        failure = Some((item.name.clone(), e));
+                        break;
+                    }
                 }
             }
             // 上限を超えたアイテムは飛ばし、残りを続ける（流し直しても同じなので）。
@@ -697,10 +723,10 @@ pub fn bitwarden(
             }
         }
     }
-    if let Err(e) = flush(&mut verified)
-        && failure.is_none()
-    {
-        failure = Some((Zeroizing::new(String::new()), e));
+    if let Err(e) = flush(&mut verified) {
+        if failure.is_none() {
+            failure = Some((Zeroizing::new(String::new()), e));
+        }
     }
     drop(store);
     if created > 0 {
