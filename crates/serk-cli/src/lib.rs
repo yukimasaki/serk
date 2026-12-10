@@ -34,6 +34,8 @@ pub mod sync;
 pub mod uri;
 
 #[cfg(test)]
+mod account_tests;
+#[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
 mod kdf_tests;

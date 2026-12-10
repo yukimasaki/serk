@@ -1,0 +1,200 @@
+//! `serk account password`・`email`・`delete` と、解錠での `GET /account`（ADR 0016 の段取り 5）の
+//! 通しのテスト。実際のサーバ（インメモリ DB）を同じプロセスで立てる。
+//!
+//! 目標（`SERK_KDF_TARGET`）を小さなコストにして起動し直す。目標が無いと、パスワードを変えたあとの
+//! 第 2 段は `serk-core` の下限（64 MiB）になり、テストでの導出が重いため。
+
+use serk_server::config::Argon2Cost;
+
+use crate::account;
+use crate::items;
+use crate::session::{self, Ctx};
+use crate::state::Mode;
+use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted};
+
+const TARGET: Argon2Cost = Argon2Cost {
+    memory_kib: 128,
+    iterations: 1,
+    parallelism: 1,
+};
+
+const NEW_PASSWORD: &str = "a brand new passphrase";
+
+fn read_title(ctx: &Ctx, vault: &str, item: &str) -> anyhow::Result<String> {
+    let (_, store) = items::open_store(ctx)?;
+    let v = store.vault(Some(vault))?;
+    Ok(store.item(&v, item, false)?.payload.title.clone())
+}
+
+/// 目標を上げたサーバで、鍵束で解錠した端末（第 2 段は v1 のまま。パスワードの変更で v2 になる）。
+fn fixture() -> Option<Fixture> {
+    if crate::keyring::keyring_unavailable() {
+        return None;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    f.raise_target(TARGET);
+    f.unlock_keyring();
+    Some(f)
+}
+
+/// ログインしたあとに、パスキーが登録された（step-up の時刻を持つセッションは無い）。
+fn add_passkey(f: &Fixture) {
+    f.server.exec(
+        "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
+         SELECT id, randomblob(16), '{}', 'key', 0 FROM users",
+        &[],
+    );
+}
+
+#[test]
+fn password_change_rewraps_and_keeps_items_readable() {
+    let Some(f) = fixture() else { return };
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "api");
+    let before_session = f.home.load_session().unwrap().unwrap().session_id;
+
+    // 新しいパスワードの確認が違えば、何も送らない。
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, NEW_PASSWORD, "different"]));
+    let err = account::password(&ctx).unwrap_err();
+    assert!(format!("{err:#}").contains("一致しません"), "{err:#}");
+    assert_eq!(f.server.scalar("SELECT auth_epoch FROM users"), 0);
+
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, NEW_PASSWORD, NEW_PASSWORD]));
+    account::password(&ctx).unwrap();
+    assert_eq!(f.server.scalar("SELECT auth_epoch FROM users"), 1);
+    assert_eq!(
+        f.server.scalar("SELECT master_key_generation FROM users"),
+        1
+    );
+
+    // 新しいセッションに入れ替わり、候補は残らず、新しいキャッシュを保存したので古い世代は消えた。
+    let session = f.home.load_session().unwrap().unwrap();
+    assert_ne!(session.session_id, before_session);
+    let acc = f.home.account().unwrap();
+    assert_eq!(acc.kdf_candidate, None);
+    assert_eq!(
+        acc.kdf_known
+            .iter()
+            .map(|k| k.generation)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    // 鍵束の Master Key は新しいものに入れ替わっていて、そのまま読める。
+    assert_eq!(read_title(&ctx, "dev", &iid).unwrap(), "api");
+
+    // ロックして、新しいパスワードで解錠できる。古いパスワードでは開けない。
+    session::lock(&ctx).unwrap();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    assert!(session::unlock(&ctx, 300, false).is_err());
+    let ctx = f.ctx(Scripted::new(&[NEW_PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    assert_eq!(read_title(&ctx, "dev", &iid).unwrap(), "api");
+}
+
+#[test]
+fn wrong_current_password_changes_nothing() {
+    let Some(f) = fixture() else { return };
+    f.create_vault("dev");
+    let ctx = f.ctx(Scripted::new(&[
+        "not the password",
+        NEW_PASSWORD,
+        NEW_PASSWORD,
+    ]));
+    let err = account::password(&ctx).unwrap_err();
+    assert!(format!("{err:#}").contains("違います"), "{err:#}");
+    assert_eq!(f.server.scalar("SELECT auth_epoch FROM users"), 0);
+    assert_eq!(f.home.account().unwrap().kdf_candidate, None);
+}
+
+#[test]
+fn email_change_keeps_keys_and_updates_the_account() {
+    let Some(f) = fixture() else { return };
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "api");
+    let tag = f.home.account().unwrap().tag;
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    account::email(&ctx, "New@Example.com").unwrap();
+    let acc = f.home.account().unwrap();
+    assert_eq!(acc.email, "new@example.com");
+    // 鍵束とエージェントの鍵の名前は変えない。
+    assert_eq!(acc.tag, tag);
+    assert_eq!(read_title(&ctx, "dev", &iid).unwrap(), "api");
+    assert_eq!(
+        f.server
+            .scalar("SELECT count(*) FROM users WHERE email = 'new@example.com'"),
+        1
+    );
+
+    // 今のパスワードが違えば変えない。
+    let ctx = f.ctx(Scripted::new(&["not the password"]));
+    let err = account::email(&ctx, "other@example.com").unwrap_err();
+    assert!(format!("{err:#}").contains("違います"), "{err:#}");
+    assert_eq!(f.home.account().unwrap().email, "new@example.com");
+}
+
+#[test]
+fn delete_removes_the_account_and_local_state() {
+    let Some(f) = fixture() else { return };
+    f.create_vault("dev");
+
+    // メールアドレスが一致しなければ、何もしない。
+    let ctx = f.ctx(Scripted::new(&["someone@example.com"]));
+    assert!(account::delete(&ctx).is_err());
+    assert_eq!(f.server.scalar("SELECT count(*) FROM users"), 1);
+
+    let ctx = f.ctx(Scripted::new(&[EMAIL, PASSWORD]));
+    account::delete(&ctx).unwrap();
+    assert_eq!(f.server.scalar("SELECT count(*) FROM users"), 0);
+    assert_eq!(f.server.scalar("SELECT count(*) FROM vaults"), 0);
+    assert!(f.home.load_account().unwrap().is_none());
+    assert!(f.home.load_session().unwrap().is_none());
+}
+
+#[test]
+fn passkey_accounts_are_sent_to_the_webui() {
+    let Some(f) = fixture() else { return };
+    f.create_vault("dev");
+    add_passkey(&f);
+    let check = |e: anyhow::Error| assert!(format!("{e:#}").contains("WebUI"), "{e:#}");
+
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, NEW_PASSWORD, NEW_PASSWORD]));
+    check(account::password(&ctx).unwrap_err());
+    // 断られたので、候補は残さない。
+    assert_eq!(f.home.account().unwrap().kdf_candidate, None);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    check(account::email(&ctx, "new@example.com").unwrap_err());
+    let ctx = f.ctx(Scripted::new(&[EMAIL, PASSWORD]));
+    check(account::delete(&ctx).unwrap_err());
+    assert_eq!(f.server.scalar("SELECT auth_epoch FROM users"), 0);
+    assert_eq!(f.server.scalar("SELECT count(*) FROM users"), 1);
+}
+
+#[test]
+fn unlock_records_the_account_id_and_stops_when_it_changes() {
+    let Some(f) = fixture() else { return };
+    f.create_vault("dev");
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    let id = f.home.account().unwrap().account_id.unwrap();
+    assert_eq!(id.len(), 22);
+
+    // ほかの端末がメールアドレスを変えた：控えたメールアドレスを書き換える。
+    f.server
+        .exec("UPDATE users SET email = 'moved@example.com'", &[]);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    let acc = f.home.account().unwrap();
+    assert_eq!(acc.email, "moved@example.com");
+    assert_eq!(acc.account_id.as_deref(), Some(id.as_str()));
+
+    // サーバが違うアカウントの ID を返したら、止める。
+    f.server
+        .exec("UPDATE users SET public_id = randomblob(16)", &[]);
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    let err = session::unlock(&ctx, 300, false).unwrap_err();
+    assert!(format!("{err:#}").contains("違います"), "{err:#}");
+    assert_eq!(
+        f.home.account().unwrap().account_id.as_deref(),
+        Some(id.as_str())
+    );
+}

@@ -63,11 +63,12 @@ fn ensure_online(ctx: &Ctx) -> anyhow::Result<()> {
 
 /// 端末に保存した Secret Key（無ければ聞く）。
 fn secret_key(ctx: &Ctx, account: &Account) -> anyhow::Result<SecretKey> {
-    if account.mode == Mode::Keyring
-        && let Some(bytes) = keyring::get(&keyring::name(&account.tag, session::SECRET))?
-    {
-        return SecretKey::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("鍵束の Secret Key が不正です"));
+    // serk-cli の最低の Rust の版（1.85）では let チェーンを使えないので、入れ子にする。
+    if account.mode == Mode::Keyring {
+        if let Some(bytes) = keyring::get(&keyring::name(&account.tag, session::SECRET))? {
+            return SecretKey::from_slice(&bytes)
+                .map_err(|_| anyhow::anyhow!("鍵束の Secret Key が不正です"));
+        }
     }
     session::read_secret_key(ctx)
 }
