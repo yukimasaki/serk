@@ -26,6 +26,9 @@ describe("linkableUrl", () => {
     expect(linkableUrl(" https://example.com")).toBeNull();
     expect(linkableUrl("java\tscript:alert(1)")).toBeNull();
     expect(linkableUrl("https://example.com/\n")).toBeNull();
+    expect(linkableUrl("https://example.com/a\u00A0b")).toBeNull();
+    expect(linkableUrl("https://example.com/a\u0085b")).toBeNull();
+    expect(linkableUrl("https://example.com/\u202Egpj.exe")).toBeNull();
     expect(linkableUrl(null)).toBeNull();
   });
 });
