@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
-use crate::api::account::check_wrapping_key;
+use crate::api::account::{WrapWrite, check_wrapping_key};
 use crate::api::auth::AuthUser;
 use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
 use crate::api::quota;
@@ -43,10 +43,13 @@ pub struct Vault {
     pub sync_cursor: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Vault Key をラップした Account Key の ID（ADR 0019 の 1）。鍵の階層の版 1 のアカウントでは `null`。
+    /// Account Key の作り直しのあいだは、今の ID か保留の ID のどちらか。
+    pub account_key_id: Option<String>,
 }
 
 pub(crate) const VAULT_COLUMNS: &str = "id, encrypted_metadata, wrapped_key, generation, key_epoch, version, sync_cursor, created_at, \
-     updated_at";
+     updated_at, account_key_id";
 
 /// アカウントあたりの Vault の数の上限。第 2 段の切り替え（ADR 0012 の 5 節）は全 Vault のラップを
 /// 1 つの要求で送るので、その本文の大きさ（`account::SWITCH_BODY_LIMIT`）を決めるために置く。
@@ -209,9 +212,10 @@ pub async fn create(
 
     // 世代の照合は、書き込みと同じトランザクションの中で行う（切り替えと直列にする。ADR 0012 の 5-1）。
     let mut tx = user.begin_write(&state).await?;
-    check_wrapping_key(
+    let account_key_id = check_wrapping_key(
         &mut tx,
         user.user_id,
+        WrapWrite::CreateVault,
         req.master_key_generation,
         req.key_hierarchy,
         req.account_key_id.as_deref(),
@@ -229,8 +233,8 @@ pub async fn create(
     let now = now_ms();
     let inserted = sqlx::query(
         "INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, generation, version,
-                             sync_cursor, data_bytes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             sync_cursor, data_bytes, created_at, updated_at, account_key_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(user.user_id)
     .bind(&req.id)
@@ -242,6 +246,7 @@ pub async fn create(
     .bind(byte_len(&req.encrypted_metadata) + byte_len(&req.wrapped_key))
     .bind(now)
     .bind(now)
+    .bind(&account_key_id)
     .execute(&mut *tx)
     .await;
     match inserted {
@@ -320,6 +325,7 @@ pub async fn update(
         check_wrapping_key(
             &mut tx,
             user.user_id,
+            WrapWrite::UpdateVault,
             req.master_key_generation,
             req.key_hierarchy,
             req.account_key_id.as_deref(),

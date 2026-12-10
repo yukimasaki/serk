@@ -123,6 +123,10 @@ jobs:
       - name: cargo test（serk-win-agent、feature webview-ui）
         working-directory: .
         run: cargo test --locked -p serk-win-agent --lib --features webview-ui
+      # serk-server が埋め込んだ WebUI を配るとき、Worker のスクリプトにも CSP と JavaScript の型が付くか（#191）
+      - name: cargo test（serk-server、埋め込んだ WebUI の配信）
+        working-directory: .
+        run: SERK_REQUIRE_WEB_DIST=1 cargo test --locked -p serk-server --test http built_
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist

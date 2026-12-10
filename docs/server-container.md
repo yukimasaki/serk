@@ -50,6 +50,75 @@ mkdir -m 700 serk-data
 
 プロキシからは `http://serk:8080` に転送し、外には `https://serk.example.com` のように HTTPS で出す。
 
+### プロキシで付けるもの
+
+serk-server は、すべての応答に `Content-Security-Policy`（埋め込みの禁止 `frame-ancestors 'none'` を含む）・
+`X-Content-Type-Options`・`Referrer-Policy`・`Permissions-Policy`・`X-Frame-Options` を付ける。プロキシでこれらを消したり
+上書きしたりしない。TLS を知っているのはプロキシなので、次の 2 つはプロキシで付ける。
+
+- **HSTS**：`Strict-Transport-Security: max-age=31536000; includeSubDomains`。一度 HTTPS で開いたブラウザが、以後 HTTP で
+  つながないようにする（WebUI はブラウザの中で復号するので、平文の HTTP で画面を差し替えられると守れない）。
+  同じドメインの下に HTTP だけのサービスがあるなら、`includeSubDomains` を外す
+- **接続のタイムアウトと、要求を読み切ってから転送すること**：serk-server は要求を読む時間を区切らないので、
+  ゆっくり送る接続がそのまま届くと、待ち受けを使い切られる。プロキシで、要求のヘッダーと本文を読む時間と、
+  何も送らない接続を閉じるまでの時間を数十秒に絞り、本文を読み切ってから serk-server に転送する
+
+Caddy の例：
+
+```caddyfile
+{
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 60s
+		}
+	}
+}
+
+serk.example.com {
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	request_body {
+		max_size 6MiB
+	}
+	reverse_proxy serk:8080 {
+		request_buffers 7MiB
+	}
+}
+```
+
+Caddy の `read_header` と `read_body` は、ヘッダーと本文のそれぞれを読み切るまでの時間の上限になる。`reverse_proxy` は既定では
+本文を受けながら転送するので、`request_buffers` で本文を読み切ってから送り、`request_body` の `max_size` でそれより大きい要求を
+転送の前に断る。`request_buffers` は `max_size` より大きくする。同じ値にすると、長さの分からない本文（chunked）は、バッファが満ちた時点で終わりを確かめずに転送が始まり、上限を超える要求が serk-server に届く。
+
+nginx の例（`server` の中）：
+
+```nginx
+add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+client_header_timeout 10s;
+client_body_timeout 30s;
+keepalive_timeout 60s;
+send_timeout 30s;
+proxy_request_buffering on;   # 既定。本文を読み切ってから serk-server に送る
+client_max_body_size 6m;      # 既定の 1m では、アイテムの更新やマスターパスワードの変更が 413 になる
+
+location / {
+	proxy_pass http://serk:8080;
+	proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;   # 下の「送り元のアドレス」
+}
+```
+
+nginx の `client_header_timeout`・`client_body_timeout` は、続けて読むあいだの無通信の時間の上限で、本文全体を読む時間の上限ではない。
+少しずつ送り続ける接続は 30 秒を超えて nginx に残る。`proxy_request_buffering on`（既定）なら、その接続は nginx の中で止まり、
+serk-server の待ち受けは使われない。nginx 自身の接続を守るには、`limit_conn` で接続元ごとの同時の接続の数を絞る。
+
+本文の上限（Caddy の `max_size`、nginx の `client_max_body_size`）は、serk-server が受け付けるいちばん大きい本文より大きくする。
+いちばん大きいのは、マスターパスワードの変更などで全 Vault の鍵をラップし直す要求（約 4.9 MiB。`api/account.rs` の
+`SWITCH_BODY_LIMIT`）で、アイテムの更新（約 3 MiB。`api/items.rs` の `UPDATE_BODY_LIMIT`）がその次。小さくすると、それらの操作が
+プロキシで 413 になる。
+
+Cloudflare Tunnel で出すときは、Cloudflare の SSL/TLS の設定で HSTS を有効にする。
+
 ### 送り元のアドレス（`X-Forwarded-For`）
 
 ログインは、送り元ごとに、同時に鍵を確かめる数（1）と、1 分あたりの失敗の数（30）を数え、超えたら 429 で断る。

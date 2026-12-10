@@ -1,0 +1,1383 @@
+//! Account Key の作り直し（ADR 0019）の統合テスト。
+//!
+//! クライアント側の鍵導出とラップは `serk-core` で実際に行う。サーバは Master Key で包んだ Account Key と、
+//! Account Key でラップした Vault Key（暗号文）だけを受け取り、鍵そのものは受け取らない。
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::borrow::Cow;
+use std::str::FromStr as _;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http_body_util::BodyExt as _;
+use serde_json::{Value, json};
+use serk_core::test_vectors::KDF_VECTOR;
+use serk_core::{
+    AccountKey, Envelope, KdfCost, KdfParams, MasterKdfParams, MasterKey, SecretKey, SymmetricKey,
+    VaultMetadata, derive_first_stage, encrypt_vault_metadata, generate_account_key,
+    generate_key_id, generate_vault_key, unwrap_account_key_with_master, unwrap_vault_key,
+    unwrap_vault_key_with_account_key, wrap_account_key_with_master, wrap_vault_key,
+    wrap_vault_key_with_account_key,
+};
+use serk_server::config::{Argon2Cost, Settings};
+use serk_server::{AppState, db, router};
+use sqlx::SqlitePool;
+use sqlx::migrate::Migrator;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use tower::ServiceExt as _;
+
+const TARGET: Argon2Cost = Argon2Cost {
+    memory_kib: 32,
+    iterations: 1,
+    parallelism: 1,
+};
+const HIGHER: Argon2Cost = Argon2Cost {
+    memory_kib: 64,
+    iterations: 2,
+    parallelism: 1,
+};
+
+fn core(c: Argon2Cost) -> KdfCost {
+    c.to_core()
+}
+
+#[derive(Clone)]
+struct TestApp {
+    router: Router,
+}
+
+async fn start(pool: &SqlitePool, target: Option<Argon2Cost>) -> TestApp {
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            kdf_target: target,
+            key_hierarchy_v2: true,
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    TestApp {
+        router: router(state),
+    }
+}
+
+struct Res {
+    status: StatusCode,
+    body: Value,
+    raw: String,
+}
+
+impl TestApp {
+    async fn call(
+        &self,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        if_match: Option<i64>,
+        body: Option<Value>,
+    ) -> Res {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        if let Some(v) = if_match {
+            req = req.header(header::IF_MATCH, format!("\"{v}\""));
+        }
+        let req = match body {
+            Some(b) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        };
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let raw = String::from_utf8(bytes.to_vec()).unwrap();
+        let body = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        Res { status, body, raw }
+    }
+
+    async fn post(&self, token: &str, uri: &str, body: Value) -> Res {
+        self.call(Method::POST, uri, Some(token), None, Some(body))
+            .await
+    }
+}
+
+const PASSWORD: &[u8] = b"correct horse battery staple";
+
+struct Client {
+    email: String,
+    secret_key: SecretKey,
+    kdf: KdfParams,
+    auth_key_b64: String,
+}
+
+impl Client {
+    fn new(email: &str) -> Self {
+        let mut salt = vec![0u8; 16];
+        getrandom::getrandom(&mut salt).unwrap();
+        let kdf = KdfParams {
+            salt,
+            ..KDF_VECTOR.params()
+        };
+        let secret_key = SecretKey::generate().unwrap();
+        let stage = derive_first_stage(PASSWORD, &secret_key, &kdf).unwrap();
+        Self {
+            email: email.to_owned(),
+            secret_key,
+            auth_key_b64: URL_SAFE_NO_PAD.encode(stage.auth_key().unwrap().as_bytes()),
+            kdf,
+        }
+    }
+
+    fn master_v2(&self, params: &MasterKdfParams) -> MasterKey {
+        derive_first_stage(PASSWORD, &self.secret_key, &self.kdf)
+            .unwrap()
+            .master_key_v2(params)
+            .unwrap()
+    }
+}
+
+fn master_json(m: &MasterKdfParams) -> Value {
+    json!({
+        "memory_kib": m.memory_kib,
+        "iterations": m.iterations,
+        "parallelism": m.parallelism,
+        "salt": URL_SAFE_NO_PAD.encode(m.salt),
+    })
+}
+
+async fn register(app: &TestApp, c: &Client, master: &MasterKdfParams) {
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(json!({
+                "email": c.email,
+                "kdf": {
+                    "memory_kib": c.kdf.memory_kib,
+                    "iterations": c.kdf.iterations,
+                    "parallelism": c.kdf.parallelism,
+                    "salt": URL_SAFE_NO_PAD.encode(&c.kdf.salt),
+                },
+                "auth_key": c.auth_key_b64,
+                "master_kdf": master_json(master),
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+}
+
+async fn login(app: &TestApp, c: &Client) -> String {
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({ "email": c.email, "auth_key": c.auth_key_b64 })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body["access_token"].as_str().unwrap().to_owned()
+}
+
+fn metadata(vault_id: &str) -> VaultMetadata {
+    VaultMetadata {
+        name: vault_id.to_owned(),
+        description: String::new(),
+        sensitive: false,
+        extra: Default::default(),
+    }
+}
+
+/// 版 2 のアカウントに、Account Key でラップした Vault を作る。
+async fn create_v2_vault(
+    app: &TestApp,
+    token: &str,
+    account_key: &AccountKey,
+    account_key_id: &str,
+    vault_id: &str,
+) -> (Res, SymmetricKey) {
+    let vk = generate_vault_key().unwrap();
+    let wrapped = wrap_vault_key_with_account_key(account_key, vault_id, 1, &vk).unwrap();
+    let meta = encrypt_vault_metadata(&vk, vault_id, &metadata(vault_id)).unwrap();
+    let res = app
+        .post(
+            token,
+            "/api/v1/vaults",
+            json!({
+                "id": vault_id,
+                "encrypted_metadata": meta.to_string(),
+                "wrapped_key": wrapped.to_string(),
+                "key_hierarchy": 2,
+                "account_key_id": account_key_id,
+            }),
+        )
+        .await;
+    (res, vk)
+}
+
+async fn master_kdf(app: &TestApp, token: &str) -> Value {
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/account/master-kdf",
+            Some(token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body
+}
+
+async fn sync_all(app: &TestApp, token: &str) -> Value {
+    let res = app
+        .call(Method::GET, "/api/v1/sync?since=0", Some(token), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body
+}
+
+async fn vault_row(app: &TestApp, token: &str, vault_id: &str) -> Value {
+    sync_all(app, token).await["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == vault_id)
+        .unwrap()
+        .clone()
+}
+
+fn epoch_of(v: &Value) -> u64 {
+    v["key_epoch"].as_u64().unwrap()
+}
+
+/// 版 2 のアカウント（Vault を `vaults` の数だけ持つ）。
+struct V2 {
+    c: Client,
+    token: String,
+    master: MasterKey,
+    account_key: AccountKey,
+    account_key_id: String,
+    vault_keys: Vec<(String, SymmetricKey)>,
+}
+
+/// 版 1 で登録して Vault を作り、版 2 に切り替える（ADR 0017 の 1）。
+async fn v2_account(app: &TestApp, email: &str, vaults: &[&str]) -> V2 {
+    let c = Client::new(email);
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    register(app, &c, &params).await;
+    let token = login(app, &c).await;
+    let master = c.master_v2(&params);
+    let mut vault_keys = Vec::new();
+    for id in vaults {
+        let vk = generate_vault_key().unwrap();
+        let wrapped = wrap_vault_key(&master, id, 1, &vk).unwrap();
+        let meta = encrypt_vault_metadata(&vk, id, &metadata(id)).unwrap();
+        let res = app
+            .post(
+                &token,
+                "/api/v1/vaults",
+                json!({
+                    "id": id,
+                    "encrypted_metadata": meta.to_string(),
+                    "wrapped_key": wrapped.to_string(),
+                    "master_key_generation": 1,
+                }),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+        assert_eq!(res.body["account_key_id"], Value::Null);
+        vault_keys.push(((*id).to_owned(), vk));
+    }
+    let account_key = generate_account_key().unwrap();
+    let account_key_id = generate_key_id().unwrap();
+    let sync = sync_all(app, &token).await;
+    let rewraps: Vec<Value> = sync["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let id = v["id"].as_str().unwrap();
+            let wrapped: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+            let vk = unwrap_vault_key(&master, id, epoch_of(v), &wrapped).unwrap();
+            json!({
+                "vault_id": id,
+                "generation": v["generation"],
+                "version": v["version"],
+                "key_epoch": v["key_epoch"],
+                "wrapped_key": wrap_vault_key_with_account_key(&account_key, id, epoch_of(v), &vk)
+                    .unwrap()
+                    .to_string(),
+            })
+        })
+        .collect();
+    let res = app
+        .post(
+            &token,
+            "/api/v1/account/key-hierarchy",
+            json!({
+                "expected_generation": 1,
+                "master_kdf": master_json(&params),
+                "account_key_id": account_key_id,
+                "wrapped_account_key":
+                    wrap_account_key_with_master(&master, &account_key_id, &account_key)
+                        .unwrap()
+                        .to_string(),
+                "vaults": rewraps,
+            }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    // 版 2 への切り替えで、各 Vault にラップに使った Account Key の ID が入る（ADR 0019 の 1）。
+    for v in sync_all(app, &token).await["vaults"].as_array().unwrap() {
+        assert_eq!(v["account_key_id"], account_key_id.as_str());
+    }
+    V2 {
+        c,
+        token,
+        master,
+        account_key,
+        account_key_id,
+        vault_keys,
+    }
+}
+
+/// 作り直しの新しい Account Key。
+struct Pending {
+    account_key: AccountKey,
+    id: String,
+}
+
+impl Pending {
+    fn new() -> Self {
+        Self {
+            account_key: generate_account_key().unwrap(),
+            id: generate_key_id().unwrap(),
+        }
+    }
+}
+
+fn begin_body(a: &V2, p: &Pending, generation: i64, remove: &[i64]) -> Value {
+    json!({
+        "current_auth_key": a.c.auth_key_b64,
+        "expected_account_key_id": a.account_key_id,
+        "expected_generation": generation,
+        "remove_passkeys": remove,
+        "pending_account_key_id": p.id,
+        "pending_wrapped_account_key":
+            wrap_account_key_with_master(&a.master, &p.id, &p.account_key).unwrap().to_string(),
+    })
+}
+
+const ROTATION: &str = "/api/v1/account/account-key/rotation";
+const FINALIZE: &str = "/api/v1/account/account-key/rotation/finalize";
+
+/// 作り直しを始め、新しいセッションのアクセストークンを返す。
+async fn begin(app: &TestApp, token: &str, body: Value) -> String {
+    let res = app.post(token, ROTATION, body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body["session"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Vault のローテーションを始める（新しい Vault Key を `ak` でラップし、`akid` を付ける）。
+async fn begin_vault_rotation(
+    app: &TestApp,
+    token: &str,
+    vault_id: &str,
+    ak: &AccountKey,
+    akid: &str,
+) -> (Res, SymmetricKey, i64) {
+    let v = vault_row(app, token, vault_id).await;
+    let epoch = epoch_of(&v) + 1;
+    let vk = generate_vault_key().unwrap();
+    let res = app
+        .call(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/rotation"),
+            Some(token),
+            v["version"].as_i64(),
+            Some(json!({
+                "key_epoch": epoch,
+                "wrapped_key": wrap_vault_key_with_account_key(ak, vault_id, epoch, &vk)
+                    .unwrap()
+                    .to_string(),
+                "encrypted_metadata":
+                    encrypt_vault_metadata(&vk, vault_id, &metadata(vault_id)).unwrap().to_string(),
+                "key_hierarchy": 2,
+                "account_key_id": akid,
+            })),
+        )
+        .await;
+    (res, vk, v["version"].as_i64().unwrap())
+}
+
+/// Vault のローテーションを最後まで行う（中のアイテムは無い）。新しい Vault Key を返す。
+async fn rotate_vault(
+    app: &TestApp,
+    token: &str,
+    vault_id: &str,
+    ak: &AccountKey,
+    akid: &str,
+) -> SymmetricKey {
+    let (res, vk, version) = begin_vault_rotation(app, token, vault_id, ak, akid).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let res = app
+        .call(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/rotation/commit"),
+            Some(token),
+            Some(version),
+            Some(json!({ "rotation_id": res.body["rotation_id"] })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["account_key_id"], akid);
+    vk
+}
+
+async fn finalize(app: &TestApp, token: &str, p: &Pending, generation: i64) -> Res {
+    app.post(
+        token,
+        FINALIZE,
+        json!({ "pending_account_key_id": p.id, "expected_generation": generation }),
+    )
+    .await
+}
+
+async fn abort(app: &TestApp, token: &str, id: &str) -> Res {
+    app.call(
+        Method::DELETE,
+        ROTATION,
+        Some(token),
+        None,
+        Some(json!({ "pending_account_key_id": id })),
+    )
+    .await
+}
+
+async fn count(pool: &SqlitePool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+/// パスキーの行を入れる（中身はこのテストでは使わない）。行の ID を返す。
+async fn insert_passkey(pool: &SqlitePool, email: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
+         SELECT id, randomblob(16), '{}', 'key', 0 FROM users WHERE email = ?
+         RETURNING id",
+    )
+    .bind(email)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn pass_step_up(pool: &SqlitePool) {
+    sqlx::query("UPDATE sessions SET second_factor_at = ? WHERE revoked_at IS NULL")
+        .bind(db::now_ms())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 始める → Vault ごとのローテーション → 確定
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rotation_replaces_the_account_key_for_every_vault() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "flow@example.com", &["a", "b"]).await;
+    let p = Pending::new();
+    let token = begin(&app, &a.token, begin_body(&a, &p, 2, &[])).await;
+
+    // 保留の Account Key は、今の Master Key で開ける。世代は進まない
+    let state = master_kdf(&app, &token).await;
+    assert_eq!(state["master_key_generation"], 2);
+    assert_eq!(state["account_key_id"], a.account_key_id.as_str());
+    assert_eq!(state["pending_account_key_id"], p.id.as_str());
+    let w: Envelope = state["pending_wrapped_account_key"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unwrap_account_key_with_master(&a.master, &p.id, &w).unwrap(),
+        p.account_key
+    );
+
+    // 1 つ目の Vault を切り替えると、その Vault だけが保留の Account Key になる
+    let new_a = rotate_vault(&app, &token, "a", &p.account_key, &p.id).await;
+    assert_eq!(
+        vault_row(&app, &token, "a").await["account_key_id"],
+        p.id.as_str()
+    );
+    assert_eq!(
+        vault_row(&app, &token, "b").await["account_key_id"],
+        a.account_key_id.as_str()
+    );
+    // まだの Vault があれば確定しない
+    let res = finalize(&app, &token, &p, 2).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "account_key_rotation_incomplete");
+    assert_eq!(res.body["remaining"], json!(["b"]));
+
+    let new_b = rotate_vault(&app, &token, "b", &p.account_key, &p.id).await;
+    // 世代の照合
+    let res = finalize(&app, &token, &p, 1).await;
+    assert_eq!(res.body["error"], "master_key_changed");
+    let res = finalize(&app, &token, &p, 2).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["master_key_generation"], 3);
+    assert_eq!(res.body["account_key_id"], p.id.as_str());
+
+    // 保留が今の Account Key になり、今の Master Key で開ける
+    let state = master_kdf(&app, &token).await;
+    assert_eq!(state["master_key_generation"], 3);
+    assert_eq!(state["account_key_id"], p.id.as_str());
+    assert_eq!(state["pending_account_key_id"], Value::Null);
+    assert_eq!(state["pending_wrapped_account_key"], Value::Null);
+    let w: Envelope = state["wrapped_account_key"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unwrap_account_key_with_master(&a.master, &p.id, &w).unwrap(),
+        p.account_key
+    );
+
+    // 古い Account Key では、今のどの Vault Key も開けない。新しい Account Key で開ける
+    let sync = sync_all(&app, &token).await;
+    for (v, expected) in sync["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([&new_a, &new_b])
+    {
+        let id = v["id"].as_str().unwrap();
+        let w: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+        assert!(unwrap_vault_key_with_account_key(&a.account_key, id, epoch_of(v), &w).is_err());
+        assert_eq!(
+            &unwrap_vault_key_with_account_key(&p.account_key, id, epoch_of(v), &w).unwrap(),
+            expected
+        );
+        // 古い Vault Key とは別の鍵
+        let old = &a.vault_keys.iter().find(|(i, _)| i == id).unwrap().1;
+        assert_ne!(old, expected);
+    }
+
+    // 確定のあとは、新しい Account Key でだけ Vault を作れる
+    let (res, _) = create_v2_vault(&app, &token, &a.account_key, &a.account_key_id, "c").await;
+    assert_eq!(res.body["error"], "account_key_changed");
+    let (res, _) = create_v2_vault(&app, &token, &p.account_key, &p.id, "c").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    assert_eq!(res.body["account_key_id"], p.id.as_str());
+    // もう作り直しの途中ではない
+    let res = finalize(&app, &token, &p, 3).await;
+    assert_eq!(res.body["error"], "account_key_changed");
+}
+
+#[tokio::test]
+async fn beginning_revokes_every_session_and_pending_login() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "sessions@example.com", &["a"]).await;
+    let other = login(&app, &a.c).await;
+    let ext = app
+        .post(
+            &a.token,
+            "/api/v1/auth/extension-sessions",
+            json!({ "vault_ids": ["a"] }),
+        )
+        .await;
+    assert_eq!(ext.status, StatusCode::CREATED, "{}", ext.raw);
+    let ext = ext.body["access_token"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "INSERT INTO pending_logins (id, user_id, poll_secret_hash, user_code_hash, created_at,
+                                     expires_at)
+         SELECT 'p1', id, randomblob(32), randomblob(32), 0, 9999999999999 FROM users",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let device: String =
+        sqlx::query_scalar("SELECT device_name FROM sessions ORDER BY created_at LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let p = Pending::new();
+    let token = begin(&app, &a.token, begin_body(&a, &p, 2, &[])).await;
+    for (t, what) in [
+        (&a.token, "要求のセッション"),
+        (&other, "ほかの端末"),
+        (&ext, "拡張"),
+    ] {
+        let res = app
+            .call(
+                Method::GET,
+                "/api/v1/account/master-kdf",
+                Some(t),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{what}");
+    }
+    assert_eq!(
+        master_kdf(&app, &token).await["pending_account_key_id"],
+        p.id.as_str()
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM sessions WHERE revoked_at IS NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM pending_logins").await, 0);
+    let copied: String =
+        sqlx::query_scalar("SELECT device_name FROM sessions WHERE revoked_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(copied, device);
+}
+
+#[tokio::test]
+async fn passkeys_are_removed_and_step_up_counts_them_before_removal() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "passkeys@example.com", &["a"]).await;
+    let k1 = insert_passkey(&pool, &a.c.email).await;
+    let k2 = insert_passkey(&pool, &a.c.email).await;
+    sqlx::query(
+        "INSERT INTO recovery_codes (user_id, code_hash, created_at)
+         SELECT id, randomblob(32), 0 FROM users",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let p = Pending::new();
+
+    // 全部のパスキーを消す要求でも、消す前の数で step-up を求める
+    let res = app
+        .post(&a.token, ROTATION, begin_body(&a, &p, 2, &[k1, k2]))
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body["error"], "step_up_required");
+    pass_step_up(&pool).await;
+
+    // ほかのアカウントのパスキー（無い ID）が 1 つでもあれば、何も変えずに 400
+    let b = v2_account(&app, "someone@example.com", &[]).await;
+    let theirs = insert_passkey(&pool, &b.c.email).await;
+    for (remove, code) in [
+        (vec![k1, theirs], "unknown_passkey"),
+        (vec![k1, 9999], "unknown_passkey"),
+        (vec![k1, k1], "duplicate_passkey"),
+    ] {
+        let res = app
+            .post(&a.token, ROTATION, begin_body(&a, &p, 2, &remove))
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+        assert_eq!(res.body["error"], code);
+    }
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM webauthn_credentials").await,
+        3
+    );
+    assert_eq!(
+        master_kdf(&app, &a.token).await["pending_account_key_id"],
+        Value::Null
+    );
+
+    // 1 つだけ消すと、復旧コードは残る
+    let res = app
+        .post(&a.token, ROTATION, begin_body(&a, &p, 2, &[k1]))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["passkeys"], 1);
+    let token = res.body["session"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(count(&pool, "SELECT count(*) FROM recovery_codes").await, 1);
+    // 新しいセッションは step-up の時刻を引き継ぐ
+    let at: Option<i64> = sqlx::query_scalar(
+        "SELECT s.second_factor_at FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.revoked_at IS NULL AND u.email = 'passkeys@example.com'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(at.is_some());
+
+    // 取りやめて、残りのパスキーも消して始め直すと、復旧コードも消える（パスキーは戻らない）
+    assert_eq!(
+        abort(&app, &token, &p.id).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let a = V2 { token, ..a };
+    let p2 = Pending::new();
+    let res = app
+        .post(&a.token, ROTATION, begin_body(&a, &p2, 2, &[k2]))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["passkeys"], 0);
+    assert_eq!(count(&pool, "SELECT count(*) FROM recovery_codes").await, 0);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM webauthn_credentials w JOIN users u ON u.id = w.user_id
+             WHERE u.email = 'passkeys@example.com'"
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn beginning_checks_identity_and_preconditions() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "pre@example.com", &["a"]).await;
+    let p = Pending::new();
+
+    // 違うパスワードの Auth Key
+    let mut body = begin_body(&a, &p, 2, &[]);
+    body["current_auth_key"] = json!(URL_SAFE_NO_PAD.encode([7u8; 32]));
+    let res = app.post(&a.token, ROTATION, body).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.body["error"], "reauthentication_failed");
+    // 今の Account Key の ID が違う
+    let mut body = begin_body(&a, &p, 2, &[]);
+    body["expected_account_key_id"] = json!(generate_key_id().unwrap());
+    let res = app.post(&a.token, ROTATION, body).await;
+    assert_eq!(res.body["error"], "account_key_changed");
+    // 世代が違う
+    let res = app
+        .post(&a.token, ROTATION, begin_body(&a, &p, 1, &[]))
+        .await;
+    assert_eq!(res.body["error"], "master_key_changed");
+    // 新しい ID が今の ID と同じ・形が違う
+    let mut body = begin_body(&a, &p, 2, &[]);
+    body["pending_account_key_id"] = json!(a.account_key_id);
+    let res = app.post(&a.token, ROTATION, body).await;
+    assert_eq!(res.body["error"], "invalid_account_key_id");
+    let mut body = begin_body(&a, &p, 2, &[]);
+    body["pending_wrapped_account_key"] = json!("plain");
+    let res = app.post(&a.token, ROTATION, body).await;
+    assert_eq!(res.body["error"], "invalid_envelope");
+
+    // 保留中の Vault Key のローテーションがあれば始めない
+    let (res, _, _) =
+        begin_vault_rotation(&app, &a.token, "a", &a.account_key, &a.account_key_id).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let res = app
+        .post(&a.token, ROTATION, begin_body(&a, &p, 2, &[]))
+        .await;
+    assert_eq!(res.body["error"], "rotation_pending");
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/a/rotation",
+            Some(&a.token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+
+    // 始めたあとは、もう一度は始めない
+    let token = begin(&app, &a.token, begin_body(&a, &p, 2, &[])).await;
+    let a = V2 { token, ..a };
+    let res = app
+        .post(&a.token, ROTATION, begin_body(&a, &Pending::new(), 2, &[]))
+        .await;
+    assert_eq!(res.body["error"], "account_key_rotation_pending");
+
+    // 版 1 のアカウントでは始めない
+    let c = Client::new("v1@example.com");
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    register(&app, &c, &params).await;
+    let token = login(&app, &c).await;
+    let v1 = V2 {
+        c,
+        token,
+        master: a.master.clone(),
+        account_key: generate_account_key().unwrap(),
+        account_key_id: generate_key_id().unwrap(),
+        vault_keys: Vec::new(),
+    };
+    let res = app
+        .post(
+            &v1.token,
+            ROTATION,
+            begin_body(&v1, &Pending::new(), 1, &[]),
+        )
+        .await;
+    assert_eq!(res.body["error"], "key_hierarchy_changed");
+}
+
+#[tokio::test]
+async fn two_devices_beginning_at_once_leave_one_pending_key() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "race@example.com", &["a"]).await;
+    let other = login(&app, &a.c).await;
+    let (p1, p2) = (Pending::new(), Pending::new());
+    let (r1, r2) = tokio::join!(
+        app.post(&a.token, ROTATION, begin_body(&a, &p1, 2, &[])),
+        app.post(&other, ROTATION, begin_body(&a, &p2, 2, &[])),
+    );
+    // 先に通ったほうが、もう一方のセッションを失効させる（あとのほうは 401）
+    let (winner, winner_res) = match (r1.status, r2.status) {
+        (StatusCode::OK, StatusCode::UNAUTHORIZED) => (&p1, r1),
+        (StatusCode::UNAUTHORIZED, StatusCode::OK) => (&p2, r2),
+        other => panic!("{other:?} {} {}", r1.raw, r2.raw),
+    };
+    let token = winner_res.body["session"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        master_kdf(&app, &token).await["pending_account_key_id"],
+        winner.id.as_str()
+    );
+    // 負けた端末がログインし直して始めても、作り直しの途中なので断る
+    let loser = if std::ptr::eq(winner, &p1) { &p2 } else { &p1 };
+    let again = login(&app, &a.c).await;
+    let res = app
+        .post(&again, ROTATION, begin_body(&a, loser, 2, &[]))
+        .await;
+    assert_eq!(res.body["error"], "account_key_rotation_pending");
+    // 負けた端末の保留の ID では、確定も取りやめもできない
+    assert_eq!(
+        finalize(&app, &again, loser, 2).await.body["error"],
+        "account_key_changed"
+    );
+    assert_eq!(
+        abort(&app, &again, &loser.id).await.body["error"],
+        "account_key_changed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 作り直しのあいだ
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn writes_during_rotation_use_only_the_pending_account_key() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "during@example.com", &["a"]).await;
+    let p = Pending::new();
+    let token = begin(&app, &a.token, begin_body(&a, &p, 2, &[])).await;
+
+    // Vault の作成：今の ID は 409、知らない ID は 409、保留の ID は通る
+    let (res, _) = create_v2_vault(&app, &token, &a.account_key, &a.account_key_id, "x").await;
+    assert_eq!(res.body["error"], "account_key_rotation_pending");
+    let other = Pending::new();
+    let (res, _) = create_v2_vault(&app, &token, &other.account_key, &other.id, "x").await;
+    assert_eq!(res.body["error"], "account_key_changed");
+    let (res, _) = create_v2_vault(&app, &token, &p.account_key, &p.id, "x").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    assert_eq!(res.body["account_key_id"], p.id.as_str());
+
+    // ローテーションの開始：今の ID は 409、保留の ID は通る
+    let (res, _, _) =
+        begin_vault_rotation(&app, &token, "a", &a.account_key, &a.account_key_id).await;
+    assert_eq!(res.body["error"], "account_key_rotation_pending");
+    let (res, _, _) = begin_vault_rotation(&app, &token, "a", &other.account_key, &other.id).await;
+    assert_eq!(res.body["error"], "account_key_changed");
+
+    // ラップの更新（PATCH）は断る
+    let v = vault_row(&app, &token, "a").await;
+    let vk = &a.vault_keys[0].1;
+    for akid in [&a.account_key_id, &p.id] {
+        let res = app
+            .call(
+                Method::PATCH,
+                "/api/v1/vaults/a",
+                Some(&token),
+                v["version"].as_i64(),
+                Some(json!({
+                    "wrapped_key": wrap_vault_key_with_account_key(
+                        &p.account_key, "a", epoch_of(&v), vk).unwrap().to_string(),
+                    "key_epoch": v["key_epoch"],
+                    "key_hierarchy": 2,
+                    "account_key_id": akid,
+                })),
+            )
+            .await;
+        assert_eq!(
+            res.body["error"], "account_key_rotation_pending",
+            "{}",
+            res.raw
+        );
+    }
+
+    // パスワードの変更は断る
+    let new_password: &[u8] = b"another long passphrase";
+    let stage = derive_first_stage(new_password, &a.c.secret_key, &a.c.kdf).unwrap();
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let new_master = stage.master_key_v2(&params).unwrap();
+    let res = app
+        .post(
+            &token,
+            "/api/v1/account/password",
+            json!({
+                "current_auth_key": a.c.auth_key_b64,
+                "new_auth_key": URL_SAFE_NO_PAD.encode(stage.auth_key().unwrap().as_bytes()),
+                "expected_generation": 2,
+                "master_kdf": master_json(&params),
+                "key_hierarchy": 2,
+                "account_key_id": a.account_key_id,
+                "wrapped_account_key":
+                    wrap_account_key_with_master(&new_master, &a.account_key_id, &a.account_key)
+                        .unwrap()
+                        .to_string(),
+            }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "account_key_rotation_pending");
+
+    // 第 2 段の切り替えも断る（目標を上げて起動し直す）
+    let app = start(&pool, Some(HIGHER)).await;
+    let params = MasterKdfParams::generate(core(HIGHER)).unwrap();
+    let new_master = a.c.master_v2(&params);
+    let res = app
+        .post(
+            &token,
+            "/api/v1/account/master-kdf",
+            json!({
+                "expected_generation": 2,
+                "master_kdf": master_json(&params),
+                "key_hierarchy": 2,
+                "account_key_id": a.account_key_id,
+                "wrapped_account_key":
+                    wrap_account_key_with_master(&new_master, &a.account_key_id, &a.account_key)
+                        .unwrap()
+                        .to_string(),
+            }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "account_key_rotation_pending");
+    // どちらも何も変えていない
+    let state = master_kdf(&app, &token).await;
+    assert_eq!(state["master_key_generation"], 2);
+    assert_eq!(state["pending_account_key_id"], p.id.as_str());
+}
+
+#[tokio::test]
+async fn aborting_is_allowed_only_before_any_vault_switches() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "abort@example.com", &["a", "b"]).await;
+    let p = Pending::new();
+    let token = begin(&app, &a.token, begin_body(&a, &p, 2, &[])).await;
+
+    // 違う ID は 409、取りやめると保留が消え、もう一度始められる
+    let res = abort(&app, &token, &generate_key_id().unwrap()).await;
+    assert_eq!(res.body["error"], "account_key_changed");
+    let res = abort(&app, &token, &p.id).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    let state = master_kdf(&app, &token).await;
+    assert_eq!(state["pending_account_key_id"], Value::Null);
+    assert_eq!(state["pending_wrapped_account_key"], Value::Null);
+    assert_eq!(state["account_key_id"], a.account_key_id.as_str());
+    let res = abort(&app, &token, &p.id).await;
+    assert_eq!(res.body["error"], "account_key_changed");
+
+    // 保留の ID でローテーションを始めただけでも、取りやめない
+    let a = V2 { token, ..a };
+    let p = Pending::new();
+    let token = begin(&app, &a.token, begin_body(&a, &p, 2, &[])).await;
+    let (res, _, _) = begin_vault_rotation(&app, &token, "a", &p.account_key, &p.id).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let res = abort(&app, &token, &p.id).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "account_key_rotation_started");
+    // そのローテーションを取りやめても、保留の ID で作った Vault があれば取りやめない
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/a/rotation",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let (res, _) = create_v2_vault(&app, &token, &p.account_key, &p.id, "c").await;
+    assert_eq!(res.status, StatusCode::CREATED);
+    let res = abort(&app, &token, &p.id).await;
+    assert_eq!(res.body["error"], "account_key_rotation_started");
+    // 切り替えた Vault があっても同じ。前に進めて確定する
+    rotate_vault(&app, &token, "a", &p.account_key, &p.id).await;
+    let res = abort(&app, &token, &p.id).await;
+    assert_eq!(res.body["error"], "account_key_rotation_started");
+    rotate_vault(&app, &token, "b", &p.account_key, &p.id).await;
+    let res = finalize(&app, &token, &p, 2).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+}
+
+#[tokio::test]
+async fn finalizing_waits_for_pending_rotations_and_skips_deleted_vaults() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "finalize@example.com", &["a", "b", "c"]).await;
+    let p = Pending::new();
+    let token = begin(&app, &a.token, begin_body(&a, &p, 2, &[])).await;
+    rotate_vault(&app, &token, "a", &p.account_key, &p.id).await;
+    rotate_vault(&app, &token, "b", &p.account_key, &p.id).await;
+
+    // 切り替えたあとに、同じ Vault のローテーションをもう一度始めた（保留中）
+    let (res, _, _) = begin_vault_rotation(&app, &token, "a", &p.account_key, &p.id).await;
+    assert_eq!(res.status, StatusCode::CREATED);
+    let res = finalize(&app, &token, &p, 2).await;
+    assert_eq!(res.body["error"], "account_key_rotation_incomplete");
+    assert_eq!(res.body["remaining"], json!(["a", "c"]));
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/a/rotation",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+
+    // まだの Vault の削除と確定が並んでも、どちらかの順に通る。削除が先なら確定は通り、
+    // 確定が先なら 409 で、削除のあとの確定が通る
+    let c = vault_row(&app, &token, "c").await;
+    let delete_uri = format!(
+        "/api/v1/vaults/c?sync_cursor={}",
+        c["sync_cursor"].as_i64().unwrap()
+    );
+    let (deleted, finalized) = tokio::join!(
+        app.call(
+            Method::DELETE,
+            &delete_uri,
+            Some(&token),
+            c["version"].as_i64(),
+            None
+        ),
+        finalize(&app, &token, &p, 2),
+    );
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.raw);
+    match finalized.status {
+        StatusCode::OK => {}
+        StatusCode::CONFLICT => {
+            assert_eq!(finalized.body["remaining"], json!(["c"]));
+            let res = finalize(&app, &token, &p, 2).await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        }
+        other => panic!("{other} {}", finalized.raw),
+    }
+    let state = master_kdf(&app, &token).await;
+    assert_eq!(state["account_key_id"], p.id.as_str());
+    assert_eq!(state["master_key_generation"], 3);
+}
+
+#[tokio::test]
+async fn extension_sessions_cannot_reach_rotation_routes() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "ext@example.com", &["a"]).await;
+    let ext = app
+        .post(
+            &a.token,
+            "/api/v1/auth/extension-sessions",
+            json!({ "vault_ids": ["a"] }),
+        )
+        .await;
+    let ext = ext.body["access_token"].as_str().unwrap().to_owned();
+    let p = Pending::new();
+    for (method, uri, body) in [
+        (Method::POST, ROTATION, begin_body(&a, &p, 2, &[])),
+        (
+            Method::POST,
+            FINALIZE,
+            json!({ "pending_account_key_id": p.id, "expected_generation": 2 }),
+        ),
+        (
+            Method::DELETE,
+            ROTATION,
+            json!({ "pending_account_key_id": p.id }),
+        ),
+    ] {
+        let res = app.call(method, uri, Some(&ext), None, Some(body)).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{uri}: {}", res.raw);
+        assert_eq!(res.body["error"], "out_of_scope");
+    }
+    assert_eq!(
+        master_kdf(&app, &a.token).await["pending_account_key_id"],
+        Value::Null
+    );
+}
+
+// ---------------------------------------------------------------------------
+// migration（0012）
+// ---------------------------------------------------------------------------
+
+/// migration を当てていない、インメモリの DB。
+async fn empty_pool() -> SqlitePool {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::from_str("sqlite::memory:")
+                .unwrap()
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap()
+}
+
+/// `version` までの migration だけを当てる。
+async fn migrate_up_to(pool: &SqlitePool, version: i64) {
+    let migrator = Migrator {
+        migrations: Cow::Owned(
+            db::MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= version)
+                .cloned()
+                .collect(),
+        ),
+        ..Migrator::DEFAULT
+    };
+    migrator.run(pool).await.unwrap();
+}
+
+async fn insert_user(pool: &SqlitePool, email: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO users (email, kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt,
+                            verifier, verifier_salt, verifier_memory_kib, verifier_iterations,
+                            verifier_parallelism, created_at)
+         VALUES (?, 64, 1, 1, zeroblob(16), zeroblob(32), zeroblob(16), 64, 1, 1, 0)
+         RETURNING id",
+    )
+    .bind(email)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn insert_vault(pool: &SqlitePool, user_id: i64, id: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, generation, version,
+                             sync_cursor, data_bytes, created_at, updated_at)
+         VALUES (?, ?, 'm', 'w', 1, 1, 1, 2, 0, 0)
+         RETURNING pk",
+    )
+    .bind(user_id)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn migration_keeps_staged_wraps_and_pending_rotations() {
+    let pool = empty_pool().await;
+    // 0009 の DB：版 1 のアカウントに、パスワードの変更の一時保存と保留中のローテーション
+    migrate_up_to(&pool, 9).await;
+    let v1 = insert_user(&pool, "v1@example.com").await;
+    let v1_vault = insert_vault(&pool, v1, "a").await;
+    sqlx::query(
+        "INSERT INTO master_kdf_staged_vaults (user_id, purpose, vault_id, master_kdf_salt,
+             master_kdf_memory_kib, master_kdf_iterations, master_kdf_parallelism, key_epoch,
+             generation, version, wrapped_key, created_at)
+         VALUES (?, 'password', 'a', zeroblob(16), 32, 1, 1, 1, 1, 1, 'w', 0)",
+    )
+    .bind(v1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vault_rotations (vault_pk, rotation_id, key_epoch, wrapped_key,
+                                      encrypted_metadata, base_version, created_at)
+         VALUES (?, 'r1', 2, 'w2', 'm2', 1, 0)",
+    )
+    .bind(v1_vault)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 0010 の DB：版 2 のアカウントに、版 2 への切り替えの一時保存と保留中のローテーション
+    migrate_up_to(&pool, 10).await;
+    let akid = "0123456789abcdef0123456789abcdef";
+    let v2 = insert_user(&pool, "v2@example.com").await;
+    sqlx::query(
+        "UPDATE users SET key_hierarchy = 2, account_key_id = ?, wrapped_account_key = 'wak'
+         WHERE id = ?",
+    )
+    .bind(akid)
+    .bind(v2)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let v2_vault = insert_vault(&pool, v2, "b").await;
+    insert_vault(&pool, v2, "c").await;
+    sqlx::query(
+        "INSERT INTO master_kdf_staged_vaults (user_id, purpose, attempt_id, vault_id,
+             master_kdf_salt, master_kdf_memory_kib, master_kdf_iterations,
+             master_kdf_parallelism, key_epoch, generation, version, wrapped_key, created_at)
+         VALUES (?, 'key_hierarchy', 'attempt', 'a', zeroblob(16), 32, 1, 1, 1, 1, 1, 'w', 0)",
+    )
+    .bind(v1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vault_rotations (vault_pk, rotation_id, key_epoch, wrapped_key,
+                                      encrypted_metadata, base_version, created_at,
+                                      account_key_id)
+         VALUES (?, 'r2', 2, 'w2', 'm2', 1, 0, ?)",
+    )
+    .bind(v2_vault)
+    .bind(akid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 0012 を当てる（main に 0011 の招待の migration があれば、それも当たる）
+    db::MIGRATOR.run(&pool).await.unwrap();
+    let vaults: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, account_key_id FROM vaults ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        vaults,
+        vec![
+            ("a".to_owned(), None),
+            ("b".to_owned(), Some(akid.to_owned())),
+            ("c".to_owned(), Some(akid.to_owned())),
+        ]
+    );
+    let staged: Vec<(String, String)> =
+        sqlx::query_as("SELECT purpose, attempt_id FROM master_kdf_staged_vaults ORDER BY purpose")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        staged,
+        vec![
+            ("key_hierarchy".to_owned(), "attempt".to_owned()),
+            ("password".to_owned(), String::new()),
+        ]
+    );
+    let rotations: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT rotation_id, account_key_id FROM vault_rotations ORDER BY rotation_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rotations,
+        vec![
+            ("r1".to_owned(), None),
+            ("r2".to_owned(), Some(akid.to_owned()))
+        ]
+    );
+    let pending: i64 = count(
+        &pool,
+        "SELECT count(*) FROM users WHERE pending_account_key_id IS NOT NULL
+            OR pending_wrapped_account_key IS NOT NULL OR pending_account_key_generation IS NOT NULL",
+    )
+    .await;
+    assert_eq!(pending, 0);
+    // サーバも起動できる
+    AppState::new(pool.clone(), Settings::for_tests())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn migration_checks_existing_rows() {
+    // 版 2 なのに Account Key の無い行があれば、0012 は当たらない（`CHECK` を既存の行にも当てる）
+    let pool = empty_pool().await;
+    migrate_up_to(&pool, 10).await;
+    let id = insert_user(&pool, "broken@example.com").await;
+    sqlx::query("UPDATE users SET key_hierarchy = 2 WHERE id = ?")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(db::MIGRATOR.run(&pool).await.is_err());
+}
+
+#[tokio::test]
+async fn users_check_refuses_inconsistent_updates() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let v1 = insert_user(&pool, "v1@example.com").await;
+    let v2 = insert_user(&pool, "v2@example.com").await;
+    sqlx::query(
+        "UPDATE users SET key_hierarchy = 2, account_key_id = 'k', wrapped_account_key = 'w'
+         WHERE id = ?",
+    )
+    .bind(v2)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (sql, id) in [
+        // 版 2 なのに Account Key が無い
+        ("UPDATE users SET key_hierarchy = 2 WHERE id = ?", v1),
+        (
+            "UPDATE users SET wrapped_account_key = NULL WHERE id = ?",
+            v2,
+        ),
+        // 保留の列がそろっていない
+        (
+            "UPDATE users SET pending_account_key_id = 'p' WHERE id = ?",
+            v2,
+        ),
+        (
+            "UPDATE users SET pending_account_key_id = 'p', pending_wrapped_account_key = 'pw'
+             WHERE id = ?",
+            v2,
+        ),
+        // 保留の列は版 2 でだけ
+        (
+            "UPDATE users SET pending_account_key_id = 'p', pending_wrapped_account_key = 'pw',
+                 pending_account_key_generation = 0
+             WHERE id = ?",
+            v1,
+        ),
+    ] {
+        let err = sqlx::query(sql).bind(id).execute(&pool).await.unwrap_err();
+        assert!(err.to_string().contains("CHECK"), "{sql}: {err}");
+    }
+    // そろえて書けば通る
+    sqlx::query(
+        "UPDATE users SET pending_account_key_id = 'p', pending_wrapped_account_key = 'pw',
+             pending_account_key_generation = 0
+         WHERE id = ?",
+    )
+    .bind(v2)
+    .execute(&pool)
+    .await
+    .unwrap();
+}

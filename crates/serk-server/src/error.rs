@@ -29,6 +29,10 @@ pub enum ApiError {
     RotationIncomplete {
         missing: Vec<String>,
     },
+    /// Account Key の作り直しの確定で、まだ保留の Account Key でラップしていない Vault（ADR 0019 の 1）。
+    AccountKeyRotationIncomplete {
+        remaining: Vec<String>,
+    },
     /// 本文が大きすぎる。
     PayloadTooLarge,
     /// アカウントの保存の上限（アイテムの数・バイト数）を超える（#192）。`limit` は超えた上限。
@@ -118,6 +122,13 @@ impl IntoResponse for ApiError {
             Self::RotationIncomplete { missing } => (
                 StatusCode::CONFLICT,
                 serde_json::json!({ "error": "rotation_incomplete", "missing": missing }),
+            ),
+            Self::AccountKeyRotationIncomplete { remaining } => (
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "account_key_rotation_incomplete",
+                    "remaining": remaining,
+                }),
             ),
             Self::PayloadTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,

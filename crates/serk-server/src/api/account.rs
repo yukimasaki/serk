@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::Json;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 
@@ -50,18 +51,25 @@ pub struct MasterKdfState {
     /// 今の世代の Master Key で包んだ Account Key。版 1 なら `null`（ADR 0017 の 5。PRF でログインした
     /// セッションが、パスワードでのロック解除に使う）。
     pub wrapped_account_key: Option<String>,
+    /// Account Key の作り直し（ADR 0019）の保留の Account Key の ID。作り直しの途中でなければ `null`。
+    pub pending_account_key_id: Option<String>,
+    /// 今の世代の Master Key で包んだ、保留の Account Key。作り直しの途中でなければ `null`。
+    pub pending_wrapped_account_key: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
-struct MasterRow {
-    master_key_generation: i64,
+pub(crate) struct MasterRow {
+    pub(crate) master_key_generation: i64,
     master_kdf_memory_kib: Option<u32>,
     master_kdf_iterations: Option<u32>,
     master_kdf_parallelism: Option<u32>,
     master_kdf_salt: Option<Vec<u8>>,
-    key_hierarchy: i64,
-    account_key_id: Option<String>,
+    pub(crate) key_hierarchy: i64,
+    pub(crate) account_key_id: Option<String>,
     wrapped_account_key: Option<String>,
+    pub(crate) pending_account_key_id: Option<String>,
+    pub(crate) pending_wrapped_account_key: Option<String>,
+    pub(crate) pending_account_key_generation: Option<i64>,
 }
 
 impl MasterRow {
@@ -87,9 +95,10 @@ impl MasterRow {
 }
 
 const MASTER_COLUMNS: &str = "master_key_generation, master_kdf_memory_kib, master_kdf_iterations,
-     master_kdf_parallelism, master_kdf_salt, key_hierarchy, account_key_id, wrapped_account_key";
+     master_kdf_parallelism, master_kdf_salt, key_hierarchy, account_key_id, wrapped_account_key,
+     pending_account_key_id, pending_wrapped_account_key, pending_account_key_generation";
 
-async fn master_row<'e, E>(executor: E, user_id: i64) -> ApiResult<MasterRow>
+pub(crate) async fn master_row<'e, E>(executor: E, user_id: i64) -> ApiResult<MasterRow>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
@@ -114,6 +123,8 @@ pub async fn get_master_kdf(
         key_hierarchy: row.key_hierarchy,
         account_key_id: row.account_key_id,
         wrapped_account_key: row.wrapped_account_key,
+        pending_account_key_id: row.pending_account_key_id,
+        pending_wrapped_account_key: row.pending_wrapped_account_key,
     }))
 }
 
@@ -355,6 +366,9 @@ async fn stage(
     .bind(cost.parallelism)
     .execute(&mut *tx)
     .await?;
+    if purpose == Purpose::KeyHierarchy && !req.vaults.is_empty() {
+        evict_old_attempts(&mut tx, user.user_id, attempt).await?;
+    }
     let now = now_ms();
     for v in &req.vaults {
         let inserted = sqlx::query(
@@ -403,6 +417,45 @@ async fn stage(
     Ok(StagedVaults { staged })
 }
 
+/// 1 つのアカウントで預けておける、版 2 への切り替えの試み（`attempt_id`）の数（ADR 0019 の 6）。
+pub const MAX_KEY_HIERARCHY_ATTEMPTS: usize = 3;
+
+/// 版 2 への切り替えで、新しい試み（`attempt`）のラップを預ける前に、ほかの試みを
+/// [`MAX_KEY_HIERARCHY_ATTEMPTS`] − 1 個までに減らす。いちばん古い試み（行の `created_at` の最小）から
+/// 消す（ADR 0019 の 6）。断る形にすると、止まった試みが [`STAGED_TTL_MS`] のあいだ残るあいだ、
+/// その利用者が切り替えられなくなるため。もう預けてある試みの続きでも、上限を超えていれば（上限を
+/// 入れる前の版で預けた試みが残っているとき）、古い試みを消す。
+async fn evict_old_attempts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: i64,
+    attempt: &str,
+) -> ApiResult<()> {
+    let purpose = Purpose::KeyHierarchy.as_str();
+    let others: Vec<String> = sqlx::query_scalar(
+        "SELECT attempt_id FROM master_kdf_staged_vaults
+         WHERE user_id = ? AND purpose = ? AND attempt_id <> ?
+         GROUP BY attempt_id ORDER BY min(created_at), attempt_id",
+    )
+    .bind(user_id)
+    .bind(purpose)
+    .bind(attempt)
+    .fetch_all(&mut **tx)
+    .await?;
+    let excess = (others.len() + 1).saturating_sub(MAX_KEY_HIERARCHY_ATTEMPTS);
+    for old in others.iter().take(excess) {
+        sqlx::query(
+            "DELETE FROM master_kdf_staged_vaults
+             WHERE user_id = ? AND purpose = ? AND attempt_id = ?",
+        )
+        .bind(user_id)
+        .bind(purpose)
+        .bind(old)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// 預けたラップの試みの ID。版 2 への切り替えでは、新しい Account Key の ID（端末ごとの試みごとに
 /// 別の乱数）。ほかの用途では空文字列。
 fn attempt_id<'a>(purpose: Purpose, hierarchy: &Hierarchy<'a>) -> ApiResult<&'a str> {
@@ -422,7 +475,8 @@ fn attempt_id<'a>(purpose: Purpose, hierarchy: &Hierarchy<'a>) -> ApiResult<&'a 
 ///   - 版 2 への切り替え：`SERK_KEY_HIERARCHY_V2` が無効なら 409 `key_hierarchy_disabled`。
 ///     アカウントがもう版 2 なら 409 `key_hierarchy_changed`
 ///   - 第 2 段の切り替えとパスワードの変更：送られた版（無ければ 1）が今の版と違えば 409
-///     `key_hierarchy_changed`。版 2 なら、送られた `account_key_id` が今の値と違えば 409
+///     `key_hierarchy_changed`。版 2 なら、Account Key の作り直しの途中（ADR 0019 の 4）なら 409
+///     `account_key_rotation_pending`、送られた `account_key_id` が今の値と違えば 409
 ///     `account_key_changed`
 /// - 版 1 のアカウント（版 2 への切り替えを含む）で、保留中の Vault Key のローテーションがあれば
 ///   409 `rotation_pending`。版 2 のアカウントでは照らさない（保留中のローテーションの新しい鍵は
@@ -455,6 +509,11 @@ async fn check_switch_preconditions(
                 return Err(ApiError::Conflict("key_hierarchy_changed"));
             }
             if current.key_hierarchy == 2 {
+                // Account Key の作り直しのあいだは、Master Key を替えない（今と保留の 2 つのラップの
+                // 片方だけを包み直した状態を作らない。ADR 0019 の 4）。
+                if current.pending_account_key_id.is_some() {
+                    return Err(ApiError::Conflict("account_key_rotation_pending"));
+                }
                 if hierarchy.account_key_id != current.account_key_id.as_deref() {
                     return Err(ApiError::Conflict("account_key_changed"));
                 }
@@ -750,7 +809,7 @@ async fn replace_master_key(
         let seq = db::next_sync_seq(tx, user_id).await?;
         sqlx::query(
             "UPDATE vaults SET wrapped_key = ?, data_bytes = ?, version = ?, sync_cursor = ?,
-                               updated_at = ?
+                               updated_at = ?, account_key_id = ?
              WHERE user_id = ? AND id = ?",
         )
         .bind(&v.wrapped_key)
@@ -758,6 +817,9 @@ async fn replace_master_key(
         .bind(seq)
         .bind(seq)
         .bind(now)
+        // 版 2 への切り替えでは、ラップに使った Account Key の ID を入れる（ADR 0019 の 1）。版 1 の
+        // まま Master Key を替えるときは NULL のまま。
+        .bind(new_account_key.map(|(id, _)| id))
         .bind(user_id)
         .bind(id)
         .execute(&mut **tx)
@@ -797,7 +859,7 @@ async fn replace_master_key(
 
 /// 古いラップ（と検証子）を置き換えたトランザクションに WAL の切り詰め待ちを記録してコミットし、
 /// 裏で WAL を切り詰める（ADR 0012 の 8 節、ADR 0016 の 2-4 の 7）。
-async fn commit_and_checkpoint(
+pub(crate) async fn commit_and_checkpoint(
     state: &AppState,
     mut tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     what: &'static str,
@@ -1099,7 +1161,7 @@ pub async fn delete_account(
 
 /// 拡張用のセッションでは呼ばせない（どの route も [`crate::api::scope`] の一覧に無いので、
 /// 認証の段で 403 になっている。ここでも確かめる）。
-fn require_full_session(user: &AuthUser) -> ApiResult<()> {
+pub(crate) fn require_full_session(user: &AuthUser) -> ApiResult<()> {
     if user.scope.is_some() {
         return Err(ApiError::Forbidden("out_of_scope"));
     }
@@ -1253,12 +1315,18 @@ pub struct ClearAttempt {
 
 /// `DELETE /account/key-hierarchy/staged-vaults?account_key_id=...`：版 2 への切り替えのために預けた
 /// ラップのうち、その試みの分だけを消す（ほかの端末の試みは残す。ADR 0017 の 1）。
+///
+/// `account_key_id` が無い・読めない・形が違うときは 400 `invalid_account_key_id`（JSON の応答。axum の
+/// 問い合わせの読み取りの失敗は平文の 400 になるので、ここで置き換える）。
 pub async fn clear_key_hierarchy_staged_vaults(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(q): Query<ClearAttempt>,
+    q: Result<Query<ClearAttempt>, QueryRejection>,
 ) -> ApiResult<axum::http::StatusCode> {
     require_full_session(&user)?;
+    let Ok(Query(q)) = q else {
+        return Err(ApiError::BadRequest("invalid_account_key_id"));
+    };
     validate_account_key_id(&q.account_key_id)?;
     let mut tx = user.begin_write(&state).await?;
     sqlx::query(
@@ -1274,20 +1342,41 @@ pub async fn clear_key_hierarchy_staged_vaults(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+/// Vault Key のラップを書く操作（[`check_wrapping_key`] の照合が操作ごとに違うところ）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WrapWrite {
+    /// Vault の作成（`POST /vaults`）。
+    CreateVault,
+    /// `PATCH /vaults/{id}` で `wrapped_key` を変える（同じ Vault Key のラップし直し）。
+    UpdateVault,
+    /// Vault Key のローテーションの開始（`POST /vaults/{id}/rotation`、ADR 0013）。
+    BeginRotation,
+}
+
 /// Vault Key のラップを書き込むトランザクションの中で、ラップに使った鍵を照らす（ADR 0012 の 5-1、
-/// ADR 0017 の 1 の「書き込みで版を照らす」）。
+/// ADR 0017 の 1 の「書き込みで版を照らす」、ADR 0019 の 3）。
 ///
+/// - 形が違えば 400：`key_hierarchy` が 1・2 のどちらでもなければ `invalid_key_hierarchy`、
+///   `account_key_id` が 32 文字の小文字の 16 進でなければ `invalid_account_key_id`
 /// - `key_hierarchy`（付けなければ 1）が今の版と違えば 409 `key_hierarchy_changed`（版 2 を知らない
 ///   古いクライアントが、Master Key でラップした Vault Key を版 2 のアカウントに入れないように）
 /// - 版 1：`generation`（付けなければ 0）が今の Master Key の世代と違えば 409 `master_key_changed`。
-///   `account_key_id` を付けたら 400
+///   `account_key_id` を付けたら 400 `unexpected_account_key`
 /// - 版 2：`account_key_id` が今の Account Key の ID と違えば 409 `account_key_changed`。Master Key の
 ///   世代は照らさない（ほかの端末がパスワードを変えて世代が進んでも、Vault Key のラップは変わらない）
+/// - 版 2 で Account Key の作り直しの途中（ADR 0019 の 3）：
+///   - `PATCH` のラップし直しは 409 `account_key_rotation_pending`（ラップし直しはローテーションでだけ行う）
+///   - Vault の作成とローテーションの開始は、保留の Account Key の ID だけを受け付ける。今の ID なら 409
+///     `account_key_rotation_pending`（古い Account Key でラップした新しい鍵を作らない）、ほかの ID なら
+///     409 `account_key_changed`
+///   - 保留のラップを包んだ世代が今の Master Key の世代と違えば 409 `master_key_changed`（作り直しの
+///     あいだは Master Key を替えないので起きないはずの、保険の照合。ADR 0019 の 2 の 3）
 ///
-/// 版 2 なら、今の Account Key の ID を返す。
+/// 版 2 なら、受け付けた Account Key の ID（ラップに使った ID）を返す。
 pub(crate) async fn check_wrapping_key(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     user_id: i64,
+    write: WrapWrite,
     generation: Option<i64>,
     key_hierarchy: Option<i64>,
     account_key_id: Option<&str>,
@@ -1298,29 +1387,35 @@ pub(crate) async fn check_wrapping_key(
         wrapped_account_key: None,
     }
     .validate()?;
-    let (current_generation, current_hierarchy, current_account_key_id): (
-        i64,
-        i64,
-        Option<String>,
-    ) = sqlx::query_as(
-        "SELECT master_key_generation, key_hierarchy, account_key_id FROM users WHERE id = ?",
-    )
-    .bind(user_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    if key_hierarchy.unwrap_or(1) != current_hierarchy {
+    let current = master_row(&mut **tx, user_id).await?;
+    if key_hierarchy.unwrap_or(1) != current.key_hierarchy {
         return Err(ApiError::Conflict("key_hierarchy_changed"));
     }
-    if current_hierarchy == 2 {
-        if account_key_id != current_account_key_id.as_deref() {
+    if current.key_hierarchy == 2 {
+        if let Some(pending) = current.pending_account_key_id {
+            if write == WrapWrite::UpdateVault {
+                return Err(ApiError::Conflict("account_key_rotation_pending"));
+            }
+            if current.pending_account_key_generation != Some(current.master_key_generation) {
+                return Err(ApiError::Conflict("master_key_changed"));
+            }
+            if account_key_id == Some(pending.as_str()) {
+                return Ok(Some(pending));
+            }
+            if account_key_id.is_some() && account_key_id == current.account_key_id.as_deref() {
+                return Err(ApiError::Conflict("account_key_rotation_pending"));
+            }
             return Err(ApiError::Conflict("account_key_changed"));
         }
-        return Ok(current_account_key_id);
+        if account_key_id != current.account_key_id.as_deref() {
+            return Err(ApiError::Conflict("account_key_changed"));
+        }
+        return Ok(current.account_key_id);
     }
     if account_key_id.is_some() {
         return Err(ApiError::BadRequest("unexpected_account_key"));
     }
-    if generation.unwrap_or(0) == current_generation {
+    if generation.unwrap_or(0) == current.master_key_generation {
         Ok(None)
     } else {
         Err(ApiError::Conflict("master_key_changed"))
