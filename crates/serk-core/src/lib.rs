@@ -1,5 +1,6 @@
 //! serk の暗号コア。
 //!
+//! - [`account_key`]：Account Key と、それを包む Master Key・PRF Wrap Key・復旧キーの鍵（ADR 0017・0018）
 //! - [`envelope`]：XChaCha20-Poly1305 によるバージョン付き暗号エンベロープと AAD（ADR 0006）
 //! - [`kdf`]：Argon2id + HKDF-SHA256 による Master Key / Auth Key の分離と、2 段の鍵導出（ADR 0003 / 0007 / 0012）
 //! - [`keys`]：ドロップ時にゼロ化される鍵・平文の型
@@ -14,6 +15,7 @@
 //! このクレートはネイティブ（CLI / Windows エージェント）と WASM（WebUI）の両方でビルドされる。
 //! [`test_vectors`] の golden vector を両環境のテストで共有する。
 
+pub mod account_key;
 pub mod envelope;
 pub mod error;
 pub mod item;
@@ -27,6 +29,12 @@ pub mod transfer;
 pub mod url_match;
 pub mod vault;
 
+pub use account_key::{
+    RecoveryKeys, derive_prf_wrap_key, derive_recovery_keys, generate_account_key, generate_key_id,
+    prf_unlock_input, unwrap_account_key_with_master, unwrap_account_key_with_prf,
+    unwrap_account_key_with_recovery, wrap_account_key_with_master, wrap_account_key_with_prf,
+    wrap_account_key_with_recovery,
+};
 pub use envelope::{Aad, Algorithm, Envelope, RecordKind, decrypt, encrypt};
 pub use error::{Error, Result};
 pub use item::{
@@ -37,12 +45,16 @@ pub use kdf::{
     BASE_COST_RANGE, DerivedKeys, FirstStage, KdfCost, KdfCostRange, KdfParams, MASTER_COST_RANGE,
     MasterKdfParams, derive_first_stage, derive_keys, derive_keys_v2,
 };
-pub use keys::{AuthKey, MasterKey, Plaintext, SecretKey, SymmetricKey};
+pub use keys::{
+    AccountKey, AuthKey, MasterKey, Plaintext, PrfOutput, RecoveryAuthKey, RecoveryKey, SecretKey,
+    SymmetricKey,
+};
 pub use totp::{Totp, TotpAlgorithm, TotpCode};
 pub use url_match::{
     UrlMatch, match_item, match_url, public_suffix_list_version, registrable_domain,
 };
 pub use vault::{
     VaultMetadata, decrypt_vault_metadata, encrypt_vault_metadata, generate_vault_key,
-    unwrap_vault_key, wrap_vault_key,
+    unwrap_vault_key, unwrap_vault_key_with_account_key, wrap_vault_key,
+    wrap_vault_key_with_account_key,
 };

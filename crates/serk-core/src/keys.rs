@@ -47,7 +47,7 @@ macro_rules! key_type {
             }
 
             /// 鍵の中のバッファを、そのまま乱数で埋めて作る（写しを作らない）。
-            #[allow(dead_code)] // 乱数から作らない種類（Master Key・Auth Key）では使わない
+            #[allow(dead_code)] // 乱数から作らない種類（Master Key・Auth Key など）では使わない
             pub(crate) fn random() -> Result<Self> {
                 let mut k = Self([0u8; $len]);
                 // 失敗したら k はドロップのときにゼロ化される
@@ -91,6 +91,43 @@ key_type!(
     SecretKey,
     SECRET_KEY_LEN
 );
+
+key_type!(
+    /// アカウントごとの Account Key（ADR 0017 の 1）。Vault Key をラップし、Master Key・PRF Wrap Key・
+    /// 復旧キーの鍵（ADR 0018）でそれぞれ包んでサーバへ預ける。クライアント外へ平文で送らない。
+    AccountKey,
+    KEY_LEN
+);
+key_type!(
+    /// パスキーの PRF 拡張が返した 32 バイト（ADR 0017 の 3）。PRF Wrap Key を作ったらすぐ捨てる。
+    PrfOutput,
+    KEY_LEN
+);
+key_type!(
+    /// マスターパスワードを忘れたときの 128bit の復旧キー（ADR 0018 の 1）。
+    ///
+    /// 生成と文字表記（`generate` / `to_text` / `parse`）は [`crate::account_key`] にある。
+    RecoveryKey,
+    SECRET_KEY_LEN
+);
+key_type!(
+    /// 復旧を始めるときにサーバへ示す Recovery Auth Key（ADR 0018 の 2）。Recovery Wrap Key とは
+    /// HKDF のラベルで分離されている。
+    RecoveryAuthKey,
+    KEY_LEN
+);
+
+impl AccountKey {
+    /// CSPRNG で新しい Account Key を作る。
+    pub fn generate() -> Result<Self> {
+        Self::random()
+    }
+
+    /// Account Key を AEAD の鍵として使う（Vault Key のラップ用）。
+    pub fn as_symmetric_key(&self) -> SymmetricKey {
+        SymmetricKey(self.0)
+    }
+}
 
 impl SymmetricKey {
     /// CSPRNG で新しい鍵を作る。
