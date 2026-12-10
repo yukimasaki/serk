@@ -2702,6 +2702,180 @@ fn bitwarden_import_creates_items_once() {
     );
 }
 
+/// #169：1Password の保管庫を選んで、それぞれ別の Vault へ取り込む。選ばなかった保管庫は取り込まない。
+/// 2 回流しても重複を作らず、`op://` と `serk://` の対応表を所有者だけが読める権限で書き出す。
+#[test]
+fn onepassword_import_maps_vaults() {
+    use crate::import::onepassword::{Source, VaultMap, fake};
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let personal = f.create_vault("personal");
+    let work = f.create_vault("work");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let op = fake::sample();
+    let source = Source::Op(&op);
+    let map = |from: &str, to: &str| VaultMap {
+        from: from.to_owned(),
+        to: to.to_owned(),
+    };
+    let decrypt = |vid: &str| {
+        let state = f.server_state();
+        let mut keys = crate::keys::Keys::Local(crate::keys::LocalKeys::new(f.master.clone()));
+        let mut out: Vec<serk_core::ItemPayload> = state
+            .items_in(vid, false)
+            .map(|i| {
+                keys.decrypt_item(
+                    &state.vaults[vid],
+                    &i.id,
+                    u64::try_from(i.revision).unwrap(),
+                    &i.encrypted_payload,
+                )
+                .unwrap()
+            })
+            .collect();
+        out.sort_by(|a, b| a.title.cmp(&b.title));
+        out
+    };
+
+    // 保管庫を選ばなければ、何も読まずに止まる。
+    let err = crate::import::onepassword::import(&ctx, &source, &[], None, false)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("--map"), "{err:#}");
+    // 入れる先の Vault が無ければ、書き込む前に止まる。
+    let err = crate::import::onepassword::import(
+        &ctx,
+        &source,
+        &[map("Private", "personal"), map("Work", "nothing")],
+        None,
+        false,
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{err:#}").contains("nothing"), "{err:#}");
+    assert!(decrypt(&personal).is_empty());
+
+    let refs = f.dir.path().join("refs.tsv");
+    let report = crate::import::onepassword::import(
+        &ctx,
+        &source,
+        &[map("Private", "personal"), map("vw1", "work")],
+        Some(&refs),
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.groups.len(), 2);
+    assert_eq!(report.groups[0].outcome.created, 2);
+    // 読めなかったアイテム（Broken）は数えて、終了コードで知らせる。
+    assert_eq!(report.groups[0].unread, 1);
+    assert_eq!(report.groups[1].outcome.created, 3);
+    let p = decrypt(&personal);
+    let titles: Vec<&str> = p.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, ["Example-Site", "deploy-key"]);
+    assert_eq!(p[0].tags, ["web", "dev/ops", "Private"]);
+    assert_eq!(
+        crate::store::find_field(&p[0], "password").unwrap().value,
+        "dummy-pass-1"
+    );
+    let w = decrypt(&work);
+    let titles: Vec<&str> = w.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, ["Example-API", "Example-Site", "Main-DB"]);
+    assert_eq!(w[1].kind, "secret_bundle");
+
+    let table = std::fs::read_to_string(&refs).unwrap();
+    assert!(
+        table.contains(
+            "op://Private/Example Site/Recovery/password\tserk://personal/Example-Site/password-2\n"
+        ),
+        "{table}"
+    );
+    assert!(
+        table.contains("op://Work/Example API/credential\tserk://work/Example-API/credential\n"),
+        "{table}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&refs).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // 対応表の参照で、取り込んだ値を読める。
+    let line = table
+        .lines()
+        .find(|l| l.starts_with("op://Work/Main DB/password\t"))
+        .unwrap();
+    let serk_ref: crate::uri::SecretRef = line.split('\t').nth(1).unwrap().parse().unwrap();
+    let (_, store) = items::open_for_write(&ctx).unwrap();
+    use crate::resolver::SecretResolver as _;
+    assert_eq!(
+        store.resolve(&serk_ref).unwrap().unwrap().as_str(),
+        "dummy-db-pass"
+    );
+    drop(store);
+
+    // 2 回目は何も作らない。
+    let report = crate::import::onepassword::import(
+        &ctx,
+        &source,
+        &[map("Private", "personal"), map("Work", "work")],
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.groups[0].outcome.created, 0);
+    assert_eq!(report.groups[1].outcome.created, 0);
+    assert_eq!(decrypt(&personal).len(), 2);
+    assert_eq!(decrypt(&work).len(), 3);
+    let json = crate::import::onepassword::report_json(&report, None).to_string();
+    assert!(json.contains("同じタイトル"), "{json}");
+    assert!(!json.contains("dummy"), "{json}");
+
+    // 対応表の出力先が既にあるとき・作れないときは、書き込む前に止まる。
+    let original = std::fs::read(&refs).unwrap();
+    for (path, expect) in [
+        (refs.clone(), "既にあります"),
+        (
+            f.dir.path().join("missing").join("refs.tsv"),
+            "対応表を書き出せません",
+        ),
+    ] {
+        let err = crate::import::onepassword::import(
+            &ctx,
+            &source,
+            &[map("Private", "work")],
+            Some(&path),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{err:#}").contains(expect), "{err:#}");
+    }
+    assert_eq!(std::fs::read(&refs).unwrap(), original);
+    assert_eq!(decrypt(&work).len(), 3);
+
+    // 同じ Vault を名前と ID で指しても 1 つにまとめる。取り込まなかったアイテムは対応表に載せない。
+    let again = f.dir.path().join("refs-2.tsv");
+    let report = crate::import::onepassword::import(
+        &ctx,
+        &source,
+        &[map("Private", "work"), map("Work", &work)],
+        Some(&again),
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].from, ["Private", "Work"]);
+    let table = std::fs::read_to_string(&again).unwrap();
+    assert!(!table.contains("op://Work/"), "{table}");
+    assert!(
+        table.contains("op://Private/deploy key/private key?ssh-format=openssh\tserk://work/deploy-key/private_key\n"),
+        "{table}"
+    );
+}
+
 /// #179：`status`・`vault list`・`item list` の `--json` は、一覧に出ている項目だけを決まった形で出し、
 /// フィールドの値・メモ・鍵を出さない。
 #[test]
