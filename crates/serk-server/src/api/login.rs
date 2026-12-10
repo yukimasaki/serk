@@ -665,12 +665,22 @@ async fn pending_for_lookup(
         ),
         None => None,
     };
-    let window = reserve_lookup(
+    let window = match reserve_lookup(
         state,
         LOOKUP_RATE_KEY,
         state.settings.approval_lookup_failures_per_minute,
     )
-    .await?;
+    .await
+    {
+        Ok(window) => window,
+        Err(err) => {
+            // サーバ全体の枠で断った。照会していないので、送り元の枠は返す。
+            if let (Some(key), Some(w)) = (&per_source, source_window) {
+                release_lookup(state, key, w).await?;
+            }
+            return Err(err);
+        }
+    };
     let pending = pending_by_code(&state.pool, code)
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -854,10 +864,15 @@ pub async fn approval_deny(
 pub async fn purge_expired(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> {
     let now = now_ms();
     // 窓の終わった照会の枠（送り元ごとの行が増え続けないように）。
-    sqlx::query("DELETE FROM rate_limits WHERE window_start <= ?")
-        .bind(now.saturating_sub(LOOKUP_WINDOW_MS))
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "DELETE FROM rate_limits
+         WHERE (key = ? OR key LIKE ? ESCAPE '\\') AND window_start <= ?",
+    )
+    .bind(LOOKUP_RATE_KEY)
+    .bind("approval\\_lookup:%")
+    .bind(now.saturating_sub(LOOKUP_WINDOW_MS))
+    .execute(pool)
+    .await?;
     Ok(
         sqlx::query("DELETE FROM pending_logins WHERE expires_at <= ?")
             .bind(now)

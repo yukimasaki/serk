@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 use crate::AppState;
 use crate::api::auth::{
     AuthUser, CostDto, MasterKdfDto, NewVerifier, TokenResponse, decode_auth_key,
-    ensure_auth_epoch, ensure_layers_current, insert_session, new_verifier, normalize_email,
+    ensure_auth_epoch, ensure_layers_current, insert_session, new_verifier, normalize_new_email,
     verify_auth_key,
 };
 use crate::api::passkeys::{ensure_session, passkey_count};
@@ -1031,7 +1031,7 @@ pub async fn change_email(
     user: AuthUser,
     SecretJson(req): SecretJson<ChangeEmail>,
 ) -> ApiResult<Json<EmailChanged>> {
-    let email = normalize_email(&req.new_email)?;
+    let email = normalize_new_email(&req.new_email)?;
     let mut tx = begin_reauthenticated(&state, &user, &req.current_auth_key).await?;
     let updated = sqlx::query("UPDATE users SET email = ? WHERE id = ?")
         .bind(&email)
