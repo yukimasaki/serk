@@ -73,13 +73,14 @@ DB の容量と鍵の検証の CPU を使う）。
 データは `/data/serk.db`（SQLite、WAL、0600）1 つだけ。サーバ固有の秘密も DB に入るので、DB を失うとサーバは戻せない。
 
 - サーバを止めずに一貫した写しを取るには、SQLite のオンラインバックアップを使う。イメージには `sqlite3` が無いので、
-  `sqlite3` の入った使い捨てのコンテナを、DB と同じ uid で、`umask 077` で動かす（`.backup` の写しは元の DB の 0600 を引き継がない）。
-  書き出し先は、毎回 `mktemp -d` で所有者だけが入れる新しいフォルダを作る（前の写しやフォルダの権限を引き継がないため）
+  `sqlite3` の入った使い捨てのコンテナに、動いているコンテナと同じボリュームを `--volumes-from` でつなぎ、同じ uid で動かす。
+  DB が無ければ止める（`sqlite3` が空の DB を作って成功したことにしないため）。`.backup` の写しは元の DB の 0600 を引き継がないので、`umask 077` で作る。
+  書き出し先は、毎回、その uid だけが書ける新しいフォルダにする（前の写しやフォルダの権限を引き継がないため）
 
   ```bash
-  out="$(mktemp -d)"   # 0700
-  docker run --rm --user 1000:1000 -v "$PWD/serk-data:/data" -v "$out:/backup" \
-    <sqlite3 の入ったイメージ> sh -c "umask 077 && sqlite3 /data/serk.db \".backup '/backup/serk.db'\""
+  uid="$(docker inspect -f '{{.Config.User}}' serk)"   # 例 1000:1000。空ならイメージの nonroot（65532）
+  docker run --rm --volumes-from serk --user "${uid:-65532:65532}" -v "<その uid だけが書ける新しいフォルダ>:/backup" \
+    <sqlite3 の入ったイメージ> sh -c 'test -s /data/serk.db && umask 077 && sqlite3 /data/serk.db ".backup /backup/serk.db"'
   ```
 - 写しには、ログインの検証子とサーバ固有の秘密が入る。暗号化してから外へ出す
 - 戻すときは、サーバを止めて `serk.db` を置き換え、`serk.db-wal`・`serk.db-shm` を消してから起動する

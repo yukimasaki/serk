@@ -1,17 +1,25 @@
-.git
-target
+# ビルドに要るものだけを送る（許可リスト）。チェックアウトの中に置いた DB・鍵・設定を、
+# 名前や拡張子にかかわらずビルダーへ送らないため（サーバ固有の秘密が中間レイヤーに残る）
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!clippy.toml
+!LICENSE
+!crates/
+!web/
+!third-party/
+
+# 許可した中でも、生成物・依存・秘密になりうるものは送らない
+**/target
 **/node_modules
 web/dist
 web/dist-approval
 web/src/wasm/pkg
 web/public/THIRD-PARTY-NOTICES.txt
-extension/.output
-extension/public/THIRD-PARTY-NOTICES.txt
-# DB・鍵・設定はどの深さにあってもビルダーに送らない（サーバ固有の秘密が中間レイヤーに残るため）
 **/serk-data
 **/*.db
-**/*.db-shm
-**/*.db-wal
+**/*.db-*
 **/*.sqlite
 **/*.sqlite3
 **/*.sqlite-*
