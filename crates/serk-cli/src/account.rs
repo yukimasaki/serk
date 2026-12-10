@@ -1,0 +1,398 @@
+//! アカウントの操作：`serk account password`・`serk account email`・`serk account delete`
+//! （ADR 0016 の 2・3・5、段取り 5）と、解錠のときの `GET /account`（3-3）。
+//!
+//! どれもマスターパスワード（と、端末に保存していなければ Secret Key）を聞いて、サーバに今の
+//! Auth Key を照らし直させる。パスキーを登録したアカウントは、サーバが step-up を求める（403
+//! `step_up_required`）。CLI からは step-up できないので、WebUI に案内して止める（5-3）。
+//! マスターパスワード・Secret Key・新しいパスワードは、端末に出さずに読み、引数にもエラーにも
+//! 出さない。
+
+use anyhow::Context as _;
+use serk_core::{FirstStage, MasterKdfParams, SecretKey};
+use zeroize::Zeroizing;
+
+use crate::api::{ApiError, PasswordChanged, VaultRewrap};
+use crate::keyring;
+use crate::masterkdf::{self, Masters};
+use crate::session::{self, Ctx};
+use crate::state::{Account, Cache, Home, KdfCandidate, KnownMasterKdf, MasterKdfDto, Mode};
+
+/// パスキーを登録したアカウントで、サーバが step-up を求めたときの案内（ADR 0016 の 5-3）。
+const USE_WEBUI: &str =
+    "パスキーを登録したアカウントでは、WebUI のアカウントの設定で行ってください";
+
+/// 前に印刷した緊急キットが古くなったことの案内（ADR 0016 の 4-1）。
+const KIT_OUTDATED: &str = "前に印刷した緊急キットは古くなりました。WebUI の設定で新しく印刷し、古いものは処分してください。";
+
+/// 変更をやり直す回数の上限（ほかの端末の変更で 409 になったとき）。
+const ROUNDS: usize = 4;
+
+/// エラーが、サーバの決まった応答（状態コードとエラーのコード）か。
+fn status_code(e: &anyhow::Error) -> Option<(u16, String)> {
+    e.downcast_ref::<ApiError>()
+        .and_then(|a| Some((a.status()?, a.code()?.to_owned())))
+}
+
+/// 本人の確かめで断られたときの文。ほかのエラーはそのまま返す。
+fn reauthentication_error(e: anyhow::Error) -> anyhow::Error {
+    match status_code(&e) {
+        Some((403, code)) if code == "step_up_required" => anyhow::anyhow!(USE_WEBUI),
+        Some((403, code)) if code == "reauthentication_failed" => {
+            anyhow::anyhow!("マスターパスワードか Secret Key が違います")
+        }
+        Some((409, code)) if code == "credentials_changed" => anyhow::anyhow!(
+            "ほかの端末でマスターパスワードが変わりました。新しいパスワードでもう一度実行してください"
+        ),
+        _ => e,
+    }
+}
+
+/// 結果が分からない失敗（通信の切断・サーバのエラー）か。サーバで変わったかもしれない。
+fn uncertain(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<ApiError>() {
+        Some(ApiError::Connect { .. }) => true,
+        Some(a) => a.status().is_some_and(|s| s >= 500),
+        None => false,
+    }
+}
+
+fn ensure_online(ctx: &Ctx) -> anyhow::Result<()> {
+    anyhow::ensure!(!ctx.no_sync, "この操作にはサーバへの接続が要ります");
+    Ok(())
+}
+
+/// 端末に保存した Secret Key（無ければ聞く）。
+fn secret_key(ctx: &Ctx, account: &Account) -> anyhow::Result<SecretKey> {
+    // serk-cli の最低の Rust の版（1.85）では let チェーンを使えないので、入れ子にする。
+    if account.mode == Mode::Keyring {
+        if let Some(bytes) = keyring::get(&keyring::name(&account.tag, session::SECRET))? {
+            return SecretKey::from_slice(&bytes)
+                .map_err(|_| anyhow::anyhow!("鍵束の Secret Key が不正です"));
+        }
+    }
+    session::read_secret_key(ctx)
+}
+
+/// 今のマスターパスワードを聞き、第 1 段・世代ごとの Master Key（キャッシュの Vault の鍵を取り出して
+/// 確かめたもの）・Secret Key を返す。エージェントの形では、エージェントに封印した Secret Key を使う。
+fn current_keys(
+    ctx: &Ctx,
+    account: &Account,
+    cache: Cache,
+) -> anyhow::Result<(FirstStage, Masters, SecretKey, Cache)> {
+    match account.mode {
+        Mode::Keyring => {
+            let password = session::read_password(ctx, false)?;
+            let sk = secret_key(ctx, account)?;
+            session::masters_from(ctx, account, cache, password, sk)
+        }
+        Mode::Agent => {
+            let mut link = session::link_for(ctx, account)?;
+            session::agent_master(ctx, &mut link, account, cache, false)
+        }
+    }
+}
+
+/// 今のマスターパスワードから作った Auth Key（メールアドレスの変更と削除。照らすのはサーバ）。
+fn current_auth_key(ctx: &Ctx, account: &Account) -> anyhow::Result<Zeroizing<String>> {
+    let first = match account.mode {
+        Mode::Keyring => {
+            let password = session::read_password(ctx, false)?;
+            let sk = secret_key(ctx, account)?;
+            session::first_stage(&account.kdf_params()?, &password, &sk)?
+        }
+        Mode::Agent => {
+            let mut link = session::link_for(ctx, account)?;
+            session::agent_master(ctx, &mut link, account, ctx.home.load_cache()?, false)?.0
+        }
+    };
+    session::auth_key_b64(&first)
+}
+
+fn read_new_password(ctx: &Ctx) -> anyhow::Result<Zeroizing<String>> {
+    let pw = ctx.prompter.hidden("新しいマスターパスワード: ")?;
+    anyhow::ensure!(!pw.is_empty(), "マスターパスワードが空です");
+    let again = ctx.prompter.hidden("新しいマスターパスワード（確認）: ")?;
+    anyhow::ensure!(*pw == *again, "確認のマスターパスワードが一致しません");
+    Ok(pw)
+}
+
+/// パスワードを変えたあとの第 2 段のコスト（ADR 0016 の 2-2 の表）。目標があれば目標、無ければ
+/// 今のコスト、v1 なら `serk-core` の第 2 段の下限。
+fn new_master_cost(state: &crate::api::MasterKdfState) -> anyhow::Result<serk_core::KdfCost> {
+    let cost = match (&state.master_kdf_target, &state.master_kdf) {
+        (Some(target), _) => target.cost(),
+        (None, Some(current)) => current.cost(),
+        (None, None) => serk_core::kdf::MASTER_COST_MIN,
+    };
+    masterkdf::check_master(&cost)?;
+    Ok(cost)
+}
+
+/// パスワードの変更を送る。1 つの本文に収まらなければ、先のまとまりを預けてから確定する。
+fn send_change(
+    home: &Home,
+    account: &Account,
+    keys: (&str, &str),
+    expected: i64,
+    dto: &MasterKdfDto,
+    rewraps: &[VaultRewrap],
+) -> anyhow::Result<PasswordChanged> {
+    let chunks = session::split_rewraps(rewraps, session::SWITCH_BODY_LIMIT)?;
+    let (last, staged) = chunks.split_last().context("変更の本文を作れません")?;
+    for chunk in staged {
+        session::with_api(home, account, |api| {
+            api.stage_password_vaults(expected, dto, chunk)
+        })?;
+    }
+    session::with_api(home, account, |api| {
+        api.change_password(keys.0, keys.1, expected, dto, last)
+    })
+}
+
+/// `serk account password`：マスターパスワードを変える（ADR 0016 の 2-6）。
+///
+/// 1. 最後のページまで同期し、今のパスワードで全 Vault の Vault Key を取り出せることを確かめる
+/// 2. 新しいパスワード（2 回）で第 1 段と、2-2 の第 2 段を導出し、全 Vault の Vault Key をラップし直して
+///    取り出して確かめる
+/// 3. 新しい第 2 段のパラメータを `kdf_candidate` に書いてから送る（パスワードはどこにも書かない）
+/// 4. 成功したら、新しいセッションに入れ替え、候補を `kdf_known` に新しい世代として移す。鍵束には、
+///    新しい世代の Master Key を足し、古い世代の Master Key はキャッシュを保存するまで残す。同期して
+///    キャッシュを保存できたら、古い世代を消す
+/// 5. 409（ほかの端末の変更）なら候補を捨て、同期し直してやり直す。結果が分からなければ候補を残す
+pub fn password(ctx: &Ctx) -> anyhow::Result<()> {
+    ensure_online(ctx)?;
+    let home = &ctx.home;
+    let account = home.account()?;
+    account.ensure_logged_in()?;
+    masterkdf::check_base(&account.kdf_params()?)?;
+    let mut state = session::refresh_master_kdf(home)?;
+    let (cache, _) = session::sync_now(home, &home.account()?)?;
+    let account = home.account()?;
+    let (first, mut masters, sk, mut cache) = current_keys(ctx, &account, cache)?;
+    let new_password = read_new_password(ctx)?;
+    let new_first = session::first_stage(&account.kdf_params()?, &new_password, &sk)?;
+    drop(new_password);
+    let current_auth = session::auth_key_b64(&first)?;
+    let new_auth = session::auth_key_b64(&new_first)?;
+
+    for _ in 0..ROUNDS {
+        let params = MasterKdfParams::generate(new_master_cost(&state)?)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let new_master = new_first
+            .master_key_v2(&params)
+            .map_err(|e| anyhow::anyhow!("鍵を導出できません: {e}"))?;
+        let rewraps = session::rewrap_vaults(home, &masters, &new_master, &cache)?;
+        let dto = masterkdf::dto_of(&params);
+        let expected = state.master_key_generation;
+        // 送る前に候補を書く（送ったあとに落ちても、次の解錠で候補を試せる。ADR 0012 の 6-1）。
+        home.update_master_kdf(|a| {
+            a.kdf_candidate = Some(KdfCandidate {
+                expected_generation: expected,
+                master_kdf: dto.clone(),
+            });
+            Ok(())
+        })?;
+        let account = home.account()?;
+        match send_change(
+            home,
+            &account,
+            (&current_auth, &new_auth),
+            expected,
+            &dto,
+            &rewraps,
+        ) {
+            Ok(changed) => {
+                return finish_password(
+                    ctx, &account, changed, expected, dto, new_master, masters, &new_first,
+                );
+            }
+            Err(e) => match status_code(&e) {
+                // コミットされなかった。サーバの値を取り直し（候補は捨てる）、同期し直してやり直す。
+                Some((409, code))
+                    if matches!(
+                        code.as_str(),
+                        "version_conflict" | "master_key_changed" | "kdf_target_changed"
+                    ) =>
+                {
+                    state = session::refresh_master_kdf(home)?;
+                    cache = session::sync_now(home, &home.account()?)?.0;
+                    masters = Masters::derive(&first, &home.account()?)?;
+                }
+                Some((409, code)) if code == "rotation_pending" => {
+                    session::refresh_master_kdf(home)?;
+                    return Err(anyhow::anyhow!(
+                        "Vault の鍵のローテーションが途中です。`serk vault rotate-key <vault>` で終えるか `--abort` で取りやめてから、パスワードを変えてください"
+                    ));
+                }
+                Some((400..=499, _)) => {
+                    // 断られた（コミットされていない）。候補を捨てる。
+                    let _ = session::refresh_master_kdf(home);
+                    return Err(reauthentication_error(e));
+                }
+                _ => {
+                    // 結果が分からない。候補は残す（次のログインと解錠で、サーバの値と比べて片付ける）。
+                    return Err(e.context(
+                        "パスワードの変更が済んだか確かめられませんでした。新しいパスワードで `serk login` し、通らなければ変更する前のパスワードでログインしてください",
+                    ));
+                }
+            },
+        }
+    }
+    anyhow::bail!(
+        "ほかの端末の変更が続いたので、パスワードを変えられませんでした。もう一度実行してください"
+    )
+}
+
+/// パスワードの変更が成功したあと（ADR 0016 の 2-6 の 4）。
+#[allow(clippy::too_many_arguments)]
+fn finish_password(
+    ctx: &Ctx,
+    account: &Account,
+    changed: PasswordChanged,
+    expected: i64,
+    dto: MasterKdfDto,
+    new_master: serk_core::MasterKey,
+    old_masters: Masters,
+    new_first: &FirstStage,
+) -> anyhow::Result<()> {
+    let home = &ctx.home;
+    // 元のセッションはサーバが失効させた。受け取った新しいセッションに入れ替える。
+    home.save_session(&changed.session)?;
+    let generation = changed.master_key_generation;
+    anyhow::ensure!(
+        generation == expected + 1,
+        "サーバの応答の世代（{generation}）が、送った世代（{expected}）の次ではありません"
+    );
+    home.update_master_kdf(|a| {
+        a.kdf_known = a.known_generations();
+        a.kdf_known.push(KnownMasterKdf {
+            generation,
+            master_kdf: Some(dto),
+        });
+        a.kdf_known.sort_by_key(|x| std::cmp::Reverse(x.generation));
+        a.kdf_candidate = None;
+        Ok(())
+    })?;
+    // 鍵束には、新しい世代の Master Key と、キャッシュを読むための古い世代の Master Key を置く
+    // （新しいパスワードから古い Master Key は導出できない）。エージェントに預けた Vault Key は
+    // 変わらないので、預け直さない。
+    let put = |masters: &Masters| -> anyhow::Result<()> {
+        if account.mode == Mode::Keyring {
+            keyring::put(
+                &keyring::name(&account.tag, session::MASTER),
+                &masters.encode(),
+                Some(session::DEFAULT_UNLOCK_SECS),
+            )?;
+        }
+        Ok(())
+    };
+    put(&old_masters.with_newer(generation, new_master))?;
+    println!("マスターパスワードを変更しました。");
+    println!("{KIT_OUTDATED}");
+    // 新しいラップのキャッシュを保存し、保存できたら古い世代を消す（`sync_now`）。
+    match session::sync_now(home, &home.account()?) {
+        Ok(_) => put(&Masters::derive(new_first, &home.account()?)?)?,
+        Err(e) => eprintln!(
+            "警告: サーバではパスワードを変えました。この端末のキャッシュは、次の同期で新しくなります。それまでオフラインでは変更する前のパスワードで開きます（{}）",
+            e.root_cause()
+        ),
+    }
+    Ok(())
+}
+
+/// `serk account email <新しいメールアドレス>`（ADR 0016 の 3）。鍵とセッションは変わらない。
+pub fn email(ctx: &Ctx, new_email: &str) -> anyhow::Result<()> {
+    ensure_online(ctx)?;
+    let home = &ctx.home;
+    let account = home.account()?;
+    account.ensure_logged_in()?;
+    let auth = current_auth_key(ctx, &account)?;
+    let email = session::with_api(home, &account, |api| api.change_email(&auth, new_email))
+        .map_err(reauthentication_error)?;
+    // `tag`（鍵束とエージェントの鍵の名前）は作り直さない（3-3）。
+    home.update_master_kdf(|a| {
+        a.email.clone_from(&email);
+        Ok(())
+    })?;
+    println!("メールアドレスを {email} に変更しました。");
+    println!("{KIT_OUTDATED}");
+    Ok(())
+}
+
+/// `serk account delete`（ADR 0016 の 5）。メールアドレスを打たせて確かめてから消す。成功したら、
+/// この端末の記録（`account.json`・セッション・キャッシュ・確認済みの版番号・鍵束の鍵・エージェントに
+/// 預けた鍵）も消す。
+pub fn delete(ctx: &Ctx) -> anyhow::Result<()> {
+    ensure_online(ctx)?;
+    let home = &ctx.home;
+    let account = home.account()?;
+    account.ensure_logged_in()?;
+    eprintln!(
+        "アカウント {} と、すべての Vault・アイテム・履歴を削除します。元に戻せません。",
+        account.email
+    );
+    let typed = ctx
+        .prompter
+        .visible("確認のため、メールアドレスを入力してください: ")?;
+    anyhow::ensure!(
+        typed.trim().eq_ignore_ascii_case(&account.email),
+        "メールアドレスが一致しないので、削除しませんでした"
+    );
+    let auth = current_auth_key(ctx, &account)?;
+    match session::with_api(home, &account, |api| api.delete_account(&auth)) {
+        Ok(()) => {
+            // サーバのセッションはもう無い。ログアウトを送らずに、端末の記録を消す。
+            home.remove_session()?;
+            let (_, failed, problems) = session::purge_steps(ctx, true)?;
+            println!("アカウントを削除しました。");
+            for p in problems.iter().chain(&failed) {
+                eprintln!("警告: {p}");
+            }
+            Ok(())
+        }
+        Err(e) if uncertain(&e) => Err(e.context(
+            "アカウントの削除が済んだか確かめられませんでした。消えていなければ、もう一度 `serk account delete` を実行できます。\
+             ログインやこの操作が 401 で断られても、削除が済んだ根拠にはなりません。\
+             この端末のセッションと鍵だけを消すには `serk logout` を実行してください（データの巻き戻しを見つける記録は残ります。\
+             `serk purge` はその記録も消します）",
+        )),
+        Err(e) => Err(reauthentication_error(e)),
+    }
+}
+
+/// オンラインで解錠したときに `GET /account` を呼び、アカウントの ID を `account.json` に控え、
+/// メールアドレスが変わっていれば書き換える（ADR 0016 の 3-3）。
+///
+/// - 控えが無ければ控える。`fresh` なら（ログインの直後）、控えを今の値に置き換える
+/// - 控えと違う ID が返ったら、同期を止める（サーバが別のアカウントを返している。巻き戻しを
+///   見逃さないため）
+/// - `GET /account` の無い古いサーバ（404）では、何もしない
+pub fn track_account_id(home: &Home, fresh: bool) -> anyhow::Result<()> {
+    let account = home.account()?;
+    let info = match session::with_api(home, &account, |api| api.account()) {
+        Ok(info) => info,
+        Err(e) if matches!(status_code(&e), Some((404, _))) => return Ok(()),
+        // 一時的な失敗では止めない（違う ID が返ったときだけ止める）。
+        Err(e) => {
+            eprintln!(
+                "警告: サーバのアカウントの情報を取れませんでした（{}）",
+                e.root_cause()
+            );
+            return Ok(());
+        }
+    };
+    home.update_master_kdf(|a| {
+        match &a.account_id {
+            Some(id) if !fresh && *id != info.account_id => anyhow::bail!(
+                "このサーバのアカウントが、前にログインしたものと違います（アカウントの ID が変わりました）。同期を止めました"
+            ),
+            _ => a.account_id = Some(info.account_id.clone()),
+        }
+        if a.email != info.email {
+            a.email.clone_from(&info.email);
+        }
+        Ok(())
+    })?;
+    Ok(())
+}

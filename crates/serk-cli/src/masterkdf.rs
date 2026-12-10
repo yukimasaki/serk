@@ -168,6 +168,14 @@ impl Masters {
         self.source.as_deref() == Some(&source_of(account))
     }
 
+    /// 新しい世代の鍵を先頭に足す（パスワードの変更で、古い世代は古いパスワードから、新しい世代は
+    /// 新しいパスワードから導出した組を作るため。ADR 0016 の 2-6）。導出の元は持たない。
+    pub fn with_newer(mut self, generation: i64, key: MasterKey) -> Self {
+        self.keys.insert(0, (Some(generation), key));
+        self.source = None;
+        self
+    }
+
     /// 試す順の Master Key。
     pub fn iter(&self) -> impl Iterator<Item = &MasterKey> {
         self.keys.iter().map(|(_, k)| k)
