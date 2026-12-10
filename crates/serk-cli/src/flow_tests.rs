@@ -2471,6 +2471,25 @@ fn bitwarden_import_creates_items_once() {
         second.iter().map(|(id, _)| id).collect::<Vec<_>>()
     );
 
+    // サーバの上限を超えるアイテムは飛ばし、後ろのアイテムは取り込む。
+    let big = "x".repeat(2 * 1024 * 1024);
+    let json = format!(
+        r#"{{"encrypted": false, "items": [
+          {{"type": 2, "name": "huge", "notes": "{big}"}},
+          {{"type": 2, "name": "after-huge", "notes": "small"}}]}}"#
+    );
+    std::fs::write(&path, json).unwrap();
+    crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap();
+    let names: Vec<String> = titles().into_iter().map(|(_, p)| p.title.clone()).collect();
+    assert!(names.contains(&"after-huge".to_owned()), "{names:?}");
+    assert!(!names.contains(&"huge".to_owned()), "{names:?}");
+
     // 暗号化された書き出しは、サーバに触れる前に断る。
     std::fs::write(&path, r#"{"encrypted": true, "data": "2.x"}"#).unwrap();
     let err = crate::import::bitwarden(

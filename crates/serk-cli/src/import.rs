@@ -37,7 +37,7 @@
 //! ファイルはゼロ化するバッファへ読み、文字列は入力から借用したまま、ゼロ化される型へ展開する
 //! （`serk_core::json`）。JSON の誤りは位置だけを出し、値を含む `serde_json` のメッセージは出さない。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::Path;
 
@@ -516,9 +516,24 @@ fn first_free(base: &str, taken: &HashSet<String>) -> String {
 /// 流し直したときに重複を作る）。
 pub(crate) fn assign_titles(items: &mut [Planned]) -> Vec<(String, String)> {
     let mut taken = HashSet::new();
+    // 名前ごとに、次に試す番号（同じ名前が多くても、毎回 2 から探し直さない）。
+    let mut next: HashMap<String, u64> = HashMap::new();
     let mut renamed = Vec::new();
     for item in items {
-        let title = first_free(&sanitize(&item.name, "item"), &taken);
+        let base = sanitize(&item.name, "item");
+        let mut n = next.get(&base).copied().unwrap_or(1);
+        let candidate = |n: u64| {
+            if n == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{n}")
+            }
+        };
+        while taken.contains(&candidate(n)) {
+            n += 1;
+        }
+        let title = candidate(n);
+        next.insert(base.clone(), n + 1);
         taken.insert(title.clone());
         if title != item.name {
             renamed.push((item.name.clone(), title.clone()));
@@ -573,6 +588,18 @@ pub fn bitwarden(
         })();
         match result {
             Ok(()) => created += 1,
+            // サーバの暗号文の上限を超えたアイテムは飛ばし、残りを続ける（流し直しても同じなので）。
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<crate::api::ApiError>(),
+                    Some(crate::api::ApiError::Status { status: 413, .. })
+                ) =>
+            {
+                skipped.push(Note {
+                    name: item.name.clone(),
+                    reason: "大きすぎて保存できません（暗号文の上限を超えています）".to_owned(),
+                });
+            }
             Err(e) => {
                 failure = Some((item.name.clone(), e));
                 break;
@@ -818,6 +845,20 @@ mod tests {
             let text = format!("{err:#} {err:?}");
             assert!(!text.contains("SECRET"), "{bad}: {text}");
         }
+    }
+
+    #[test]
+    fn many_same_names_get_distinct_titles() {
+        let mut items: Vec<Planned> = ["a b", "a-b", "a b", "a-b-2", "a b"]
+            .iter()
+            .map(|n| Planned {
+                name: (*n).to_owned(),
+                payload: ItemPayload::new("login", String::new()),
+            })
+            .collect();
+        assign_titles(&mut items);
+        let titles: Vec<&str> = items.iter().map(|i| i.payload.title.as_str()).collect();
+        assert_eq!(titles, ["a-b", "a-b-2", "a-b-3", "a-b-2-2", "a-b-4"]);
     }
 
     #[test]
