@@ -81,6 +81,9 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
             "サーバにありません（ほかの端末で削除された可能性があります。`serk sync` で取り直してください）",
         ),
         (Some(413), _) => Some("アイテムが大きすぎます"),
+        (Some(403), Some("step_up_required")) => {
+            Some("この操作には、パスキーでの確認が要ります。WebUI で行ってください")
+        }
         _ => None,
     };
     match hint {
@@ -812,9 +815,17 @@ pub(crate) fn upgrade_after_password(
         return (masters, cache);
     };
     if let Err(e) = upgrade_master_kdf(ctx, first, state, SWITCH_BODY_LIMIT) {
-        eprintln!(
-            "警告: 鍵導出のコストを上げられませんでした（{e:#}）。今のパラメータのまま使います。次にマスターパスワードを入力したときにやり直します"
-        );
+        // パスキーのあるアカウントで、step-up の時間を過ぎていれば断られる（#193）。利用者が頼んだ操作では
+        // ないので知らせず、次にパスキーで確かめたあとのログインでやり直す。
+        let step_up = e.chain().any(|c| {
+            c.downcast_ref::<ApiError>()
+                .is_some_and(|a| a.code() == Some("step_up_required"))
+        });
+        if !step_up {
+            eprintln!(
+                "警告: 鍵導出のコストを上げられませんでした（{e:#}）。今のパラメータのまま使います。次にマスターパスワードを入力したときにやり直します"
+            );
+        }
     }
     // 切り替えの中の同期（追従した・やり直した）で、ディスクのキャッシュが新しくなっていることがある。
     // ディスクの `kdf_known` は、ディスクのキャッシュを開ける世代を必ず含むので、両方をディスクから取る。

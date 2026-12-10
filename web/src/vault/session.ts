@@ -36,6 +36,7 @@ import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBas
 import { forgetDeviceAccount, renameDeviceAccount } from "../lib/deviceAccount";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
 import { PasskeyCancelledError, PasskeyConfigError, PasskeyExistsError, PasskeyUnsupportedError } from "../lib/webauthn";
+import { withStepUp } from "../api/stepUp";
 import {
   KdfUnavailableError,
   WasmLoadError,
@@ -1917,7 +1918,8 @@ export class VaultSession {
       throw new UserError("同期に失敗したため、削除できませんでした。もう一度お試しください。");
     }
     try {
-      await this.api.deleteVault(vaultId, target.version, target.syncCursor);
+      // パスキーのあるアカウントでは、完全な削除に step-up が要る（#193）。求められたらパスキーで確かめる。
+      await withStepUp(this.api, () => this.api.deleteVault(vaultId, target.version, target.syncCursor));
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         // ほかの端末ですでに消されていた。同期で削除を取り込む。
