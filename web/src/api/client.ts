@@ -10,6 +10,8 @@
  * トークンが変わるたびに `onTokens` で受け取って `chrome.storage` に置く（ADR 0014 の 5）。
  */
 
+import type { CredentialBody, ServerCreationOptions, ServerRequestOptions } from "../lib/webauthn";
+
 export type KdfParams = {
   memory_kib: number;
   iterations: number;
@@ -139,6 +141,45 @@ export type VaultPage = {
   has_more: boolean;
 };
 
+/** パスキーを登録したアカウントの `POST /auth/login` の 202（保留中のログイン、ADR 0015 の 2）。 */
+export type PendingLogin = {
+  status: "second_factor_required";
+  pending_login_id: string;
+  poll_secret: string;
+  user_code: string;
+  verification_uri: string | null;
+  verification_uri_complete: string | null;
+  expires_at: number;
+  interval: number;
+};
+
+/** ログインの結果。パスキーを登録したアカウントは、2 つ目の要素を求められる。 */
+export type LoginResult = { kind: "signedIn" } | { kind: "secondFactor"; pending: PendingLogin };
+
+/** 登録したパスキー（`GET /account/passkeys`）。 */
+export type PasskeyInfo = {
+  id: number;
+  name: string;
+  created_at: number;
+  last_used_at: number | null;
+};
+
+/** `POST /account/passkeys` の応答。最初のパスキーのときだけ復旧コードが入る。 */
+export type RegisterPasskeyResult = {
+  passkey: PasskeyInfo;
+  recovery_codes?: string[];
+  revoked_sessions: number;
+};
+
+/** 承認の画面の照会（`POST /auth/login/approvals/lookup`）の応答。 */
+export type ApprovalLookup = {
+  approval_token: string;
+  device_name: string;
+  created_at: number;
+  expires_at: number;
+  options: ServerRequestOptions;
+};
+
 /** 今のトークン（`onTokens` に渡す）。 */
 export type SessionTokens = {
   accessToken: string;
@@ -192,6 +233,11 @@ type RequestOptions = {
 };
 
 const API = "/api/v1";
+
+/** 保留中のログインを指す値（`poll_secret` は秘密の値）。 */
+function pendingRef(pending: PendingLogin): { pending_login_id: string; poll_secret: string } {
+  return { pending_login_id: pending.pending_login_id, poll_secret: pending.poll_secret };
+}
 
 /** 全件の取り直しの続きのトークンを送るヘッダー。URL に入れるとプロキシのアクセスログに残るため。 */
 export const CONTINUATION_HEADER = "X-Serk-Sync-Continuation";
@@ -401,12 +447,126 @@ export class ApiClient {
     });
   }
 
-  async login(email: string, authKey: string, deviceName: string): Promise<void> {
-    const tokens = await this.request<TokenResponse>("POST", "/auth/login", {
-      body: { email, auth_key: authKey, device_name: deviceName },
+  /**
+   * Auth Key でログインする。パスキーを登録したアカウントは、トークンの代わりに保留中のログイン
+   * （202）を返すので、`passkeyLogin` か `recoveryLogin` で終える（ADR 0015 の 3-1）。
+   */
+  async login(email: string, authKey: string, deviceName: string): Promise<LoginResult> {
+    const body = { email, auth_key: authKey, device_name: deviceName };
+    let res: TokenResponse | PendingLogin;
+    try {
+      res = await this.request<TokenResponse | PendingLogin>("POST", "/auth/login", { body, anonymous: true });
+    } catch (err) {
+      // 最初のパスキーの登録と並んで、2 つ目の要素の無いセッションをサーバが断った。やり直すと 202 になる。
+      if (!(err instanceof ApiError && err.status === 409 && err.code === "second_factor_required")) throw err;
+      res = await this.request<TokenResponse | PendingLogin>("POST", "/auth/login", { body, anonymous: true });
+    }
+    if ("status" in res && res.status === "second_factor_required") return { kind: "secondFactor", pending: res };
+    if (!("access_token" in res)) throw new MalformedResponseError("login");
+    this.setTokens(res);
+    return { kind: "signedIn" };
+  }
+
+  /** 保留中のログインのパスキーの要求のオプション。 */
+  async passkeyLoginOptions(pending: PendingLogin): Promise<ServerRequestOptions> {
+    const res = await this.request<{ options: ServerRequestOptions }>("POST", "/auth/login/passkey/options", {
+      body: pendingRef(pending),
+      anonymous: true,
+    });
+    return res.options;
+  }
+
+  /** パスキーで保留中のログインを終え、トークンを使い始める。 */
+  async passkeyLogin(pending: PendingLogin, credential: CredentialBody): Promise<void> {
+    const tokens = await this.request<TokenResponse>("POST", "/auth/login/passkey", {
+      body: { ...pendingRef(pending), credential },
       anonymous: true,
     });
     this.setTokens(tokens);
+  }
+
+  /** 復旧コードで保留中のログインを終え、トークンを使い始める。 */
+  async recoveryLogin(pending: PendingLogin, recoveryCode: string): Promise<void> {
+    const tokens = await this.request<TokenResponse>("POST", "/auth/login/recovery", {
+      body: { ...pendingRef(pending), recovery_code: recoveryCode },
+      anonymous: true,
+    });
+    this.setTokens(tokens);
+  }
+
+  // ---- 承認の画面（CLI と拡張のログイン、ADR 0015 の 3-2） ----
+
+  approvalLookup(userCode: string): Promise<ApprovalLookup> {
+    return this.request("POST", "/auth/login/approvals/lookup", { body: { user_code: userCode }, anonymous: true });
+  }
+
+  /** 確かめに失敗したあと、同じ操作用のトークンで要求のオプションを取り直す。 */
+  async approvalOptions(approvalToken: string): Promise<ServerRequestOptions> {
+    const res = await this.request<{ options: ServerRequestOptions }>("POST", "/auth/login/approvals/options", {
+      body: { approval_token: approvalToken },
+      anonymous: true,
+    });
+    return res.options;
+  }
+
+  approve(approvalToken: string, credential: CredentialBody): Promise<void> {
+    return this.request("POST", "/auth/login/approvals/approve", {
+      body: { approval_token: approvalToken, credential },
+      anonymous: true,
+    });
+  }
+
+  deny(approvalToken: string): Promise<void> {
+    return this.request("POST", "/auth/login/approvals/deny", {
+      body: { approval_token: approvalToken },
+      anonymous: true,
+    });
+  }
+
+  // ---- パスキー（ADR 0015 の 6） ----
+
+  async passkeys(): Promise<PasskeyInfo[]> {
+    const res = await this.request<{ passkeys: PasskeyInfo[] }>("GET", "/account/passkeys");
+    return res.passkeys;
+  }
+
+  /** 登録を始める。最初のパスキーなら Auth Key を付ける（2 つ目からは step-up が要る）。 */
+  passkeyRegistrationOptions(authKey: string | null): Promise<{ challenge_id: string; options: ServerCreationOptions }> {
+    return this.request("POST", "/account/passkeys/registration/options", {
+      body: authKey === null ? {} : { auth_key: authKey },
+    });
+  }
+
+  registerPasskey(challengeId: string, credential: CredentialBody, name: string): Promise<RegisterPasskeyResult> {
+    return this.request("POST", "/account/passkeys", {
+      body: { challenge_id: challengeId, credential, name },
+    });
+  }
+
+  renamePasskey(id: number, name: string): Promise<void> {
+    return this.request("PATCH", `/account/passkeys/${id}`, { body: { name } });
+  }
+
+  deletePasskey(id: number): Promise<void> {
+    return this.request("DELETE", `/account/passkeys/${id}`);
+  }
+
+  stepUpOptions(): Promise<{ challenge_id: string; options: ServerRequestOptions }> {
+    return this.request("POST", "/account/step-up/options", { body: {} });
+  }
+
+  stepUp(challengeId: string, credential: CredentialBody): Promise<void> {
+    return this.request("POST", "/account/step-up", { body: { challenge_id: challengeId, credential } });
+  }
+
+  async recoveryCodesRemaining(): Promise<number> {
+    const res = await this.request<{ remaining: number }>("GET", "/account/recovery-codes");
+    return res.remaining;
+  }
+
+  async regenerateRecoveryCodes(): Promise<string[]> {
+    const res = await this.request<{ recovery_codes: string[] }>("POST", "/account/recovery-codes", { body: {} });
+    return res.recovery_codes;
   }
 
   async logout(): Promise<void> {

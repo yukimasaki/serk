@@ -1415,3 +1415,90 @@ async fn the_registering_session_keeps_refreshing_after_the_first_passkey() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn a_failed_approval_keeps_the_token_for_retry_and_deny() {
+    let app = app().await;
+    let (c, mut key, _) = signup_with_passkey(&app, "b9@example.com").await;
+
+    /// 照会し、照会の challenge に答えてから challenge を取り直して、古い答えで承認する（403）。
+    async fn fail_once(app: &TestApp, c: &Client, key: &mut SoftPasskey) -> Value {
+        let pending = start_login(app, c, "cli").await.body;
+        let lookup = anon(
+            app,
+            "/api/v1/auth/login/approvals/lookup",
+            json!({ "user_code": pending["user_code"] }),
+        )
+        .await;
+        let token = lookup.body["approval_token"].clone();
+        let rcr: RequestChallengeResponse =
+            serde_json::from_value(lookup.body["options"].clone()).unwrap();
+        let stale = key.do_authentication(origin(), rcr).unwrap();
+        let res = anon(
+            app,
+            "/api/v1/auth/login/approvals/options",
+            json!({ "approval_token": token }),
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        let res = anon(
+            app,
+            "/api/v1/auth/login/approvals/approve",
+            json!({ "approval_token": token, "credential": stale }),
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+        token
+    }
+
+    // 照会し直さずに、同じトークンで challenge を取り直して承認できる。
+    let token = fail_once(&app, &c, &mut key).await;
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/options",
+        json!({ "approval_token": token }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(res.body["options"].clone()).unwrap();
+    let credential = key.do_authentication(origin(), rcr).unwrap();
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/approve",
+        json!({ "approval_token": token, "credential": credential }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+
+    // 失敗のあとに拒否もできる。
+    let token = fail_once(&app, &c, &mut key).await;
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/deny",
+        json!({ "approval_token": token }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+}
+
+#[tokio::test]
+async fn approving_clears_earlier_second_factor_failures() {
+    let app = app().await;
+    let (c, mut key, _) = signup_with_passkey(&app, "c1@example.com").await;
+    // 別のログインで復旧コードを間違えた。
+    let mut body = pending_ref(&start_login(&app, &c, "web").await.body);
+    body["recovery_code"] = json!("0000-0000-0000-0000");
+    let res = anon(&app, "/api/v1/auth/login/recovery", body).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    let failures = || {
+        sqlx::query_scalar::<_, i64>("SELECT failures FROM second_factor_failures")
+            .fetch_optional(&app.pool)
+    };
+    assert_eq!(failures().await.unwrap(), Some(1));
+    // 承認の画面で承認すると、失敗の記録は消える。
+    let pending = start_login(&app, &c, "cli").await.body;
+    let (_, res) = approve(&app, pending["user_code"].as_str().unwrap(), &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    assert_eq!(failures().await.unwrap(), None);
+}

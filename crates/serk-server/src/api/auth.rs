@@ -882,8 +882,21 @@ where
     .bind(now)
     .bind(second_factor_at)
     .execute(executor)
-    .await?;
+    .await
+    .map_err(second_factor_refused)?;
     Ok(tokens)
+}
+
+/// DB のトリガー `sessions_require_second_factor`（パスキーを登録したアカウントに、2 つ目の要素を
+/// 確かめていないセッションを作らせない）に止められたら、409 `second_factor_required` にする。
+/// クライアントはログインをやり直し、保留中のログイン（202）を受け取る。
+fn second_factor_refused(err: sqlx::Error) -> ApiError {
+    match &err {
+        sqlx::Error::Database(db) if db.message().contains("second_factor_required") => {
+            ApiError::Conflict("second_factor_required")
+        }
+        _ => ApiError::from(err),
+    }
 }
 
 fn ttl_ms(d: Duration) -> i64 {
@@ -1183,6 +1196,40 @@ async fn revoke(state: &AppState, user_id: i64, session_id: &str) -> ApiResult<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DB のトリガーに止められたセッションの作成は、409 `second_factor_required` にする。
+    #[tokio::test]
+    async fn sessions_refused_by_the_trigger_become_409() {
+        let pool = db::connect_in_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (email, kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt,
+                                verifier, verifier_salt, verifier_memory_kib, verifier_iterations,
+                                verifier_parallelism, created_at)
+             VALUES ('x@example.com', 64, 1, 1, zeroblob(16), zeroblob(32), zeroblob(16), 64, 1, 1, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
+             VALUES (1, x'01', '{}', 'k', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = sqlx::query(
+            "INSERT INTO sessions (id, user_id, access_token_hash, access_expires_at,
+                                   refresh_token_hash, refresh_expires_at, created_at, last_used_at)
+             VALUES ('s', 1, x'01', 0, x'02', 0, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            second_factor_refused(err),
+            ApiError::Conflict("second_factor_required")
+        ));
+    }
 
     /// 認証の鍵の世代と、セッションで認証した書き込みの確かめ（ADR 0016 の 2-3）。要求の初めの認証の
     /// あとに失効した・パスワードが変わった場合は、HTTP では並べられないので、ここで直接確かめる。
