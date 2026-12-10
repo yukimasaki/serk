@@ -181,6 +181,25 @@ export type ApprovalLookup = {
 };
 
 /** 今のトークン（`onTokens` に渡す）。 */
+/** `GET /account` の応答（ADR 0016 の 3-3）。 */
+export type AccountInfo = {
+  /** アカウントを外に示す ID（16 バイトの base64url）。登録で作り、変えない。 */
+  account_id: string;
+  email: string;
+  master_key_generation: number;
+  /** 登録したパスキーの数。 */
+  passkeys: number;
+};
+
+/** パスワードの変更で送る値（ADR 0016 の 2-4）。Auth Key は秘密の値。 */
+export type PasswordChange = {
+  current_auth_key: string;
+  new_auth_key: string;
+  expected_generation: number;
+  master_kdf: MasterKdf;
+  vaults: VaultRewrap[];
+};
+
 export type SessionTokens = {
   accessToken: string;
   refreshToken: string;
@@ -620,6 +639,70 @@ export class ApiClient {
       body: { expected_generation: expectedGeneration, master_kdf: masterKdf, vaults },
     });
     return res.staged;
+  }
+
+  // ---- アカウント（ADR 0016） ----
+
+  /**
+   * アカウントの ID・今のメールアドレス・パスキーの数。`GET /account` を知らない古いサーバ（serk-server の
+   * `{"error":"not_found"}` の 404）では `null`。
+   */
+  async account(): Promise<AccountInfo | null> {
+    let res: unknown;
+    try {
+      res = await this.request<unknown>("GET", "/account");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404 && err.code === "not_found") return null;
+      throw err;
+    }
+    if (
+      typeof res !== "object" ||
+      res === null ||
+      typeof (res as AccountInfo).account_id !== "string" ||
+      (res as AccountInfo).account_id === "" ||
+      typeof (res as AccountInfo).email !== "string" ||
+      !Number.isInteger((res as AccountInfo).master_key_generation) ||
+      !Number.isInteger((res as AccountInfo).passkeys)
+    ) {
+      throw new MalformedResponseError("account");
+    }
+    return res as AccountInfo;
+  }
+
+  /** パスワードを変える。サーバはこのセッションも失効させるので、返ったトークンに入れ替える。 */
+  async changePassword(body: PasswordChange): Promise<number> {
+    const res = await this.request<{ master_key_generation: number; session: TokenResponse }>(
+      "POST",
+      "/account/password",
+      { body },
+    );
+    if (!res || !Number.isInteger(res.master_key_generation) || typeof res.session?.access_token !== "string") {
+      throw new MalformedResponseError("account/password");
+    }
+    this.setTokens(res.session);
+    return res.master_key_generation;
+  }
+
+  /** パスワードの変更で送るラップの一部を預ける（全 Vault が 1 つの本文に収まらないとき）。 */
+  async stagePasswordVaults(expectedGeneration: number, masterKdf: MasterKdf, vaults: VaultRewrap[]): Promise<number> {
+    const res = await this.request<{ staged: number }>("POST", "/account/password/staged-vaults", {
+      body: { expected_generation: expectedGeneration, master_kdf: masterKdf, vaults },
+    });
+    return res.staged;
+  }
+
+  /** メールアドレスを変える。正規化した新しいメールアドレスを返す。 */
+  async changeEmail(currentAuthKey: string, newEmail: string): Promise<string> {
+    const res = await this.request<{ email: string }>("POST", "/account/email", {
+      body: { current_auth_key: currentAuthKey, new_email: newEmail },
+    });
+    if (typeof res?.email !== "string") throw new MalformedResponseError("account/email");
+    return res.email;
+  }
+
+  /** アカウントとすべてのデータを消す（204）。 */
+  deleteAccount(currentAuthKey: string): Promise<void> {
+    return this.request("DELETE", "/account", { body: { current_auth_key: currentAuthKey } });
   }
 
   // ---- 同期・Vault・アイテム ----

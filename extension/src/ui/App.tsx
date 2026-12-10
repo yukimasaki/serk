@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { MatchView, Request, Response, View } from "../core/messages";
+import type { AccountConfirmation } from "@web/vault/accountRecords";
+import type { LoginRequest, MatchView, Request, Response, View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
 import type { Bridge } from "./bridge";
@@ -150,8 +151,22 @@ export function App({ bridge }: { bridge: Bridge }) {
 
   if (!view) return <Shell>{error ? <p role="alert">{error}</p> : <p>読み込み中…</p>}</Shell>;
 
+  const login = async (req: LoginRequest) => {
+    if (await send(req)) setReselect(false);
+  };
+
   let body: ReactNode;
-  if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
+  if (view.accountConfirm) {
+    // パスワードでも、パスキーの承認や復旧コードでも、ログインのあとに確かめを待つ（答えは service worker が受ける）。
+    body = (
+      <AccountConfirm
+        title={view.accountConfirm.title}
+        kind={view.accountConfirm.kind}
+        busy={busy}
+        onAnswer={(answer) => void send({ type: "confirmAccount", answer })}
+      />
+    );
+  } else if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
     body = (
       <LoginForm
         view={view}
@@ -163,7 +178,7 @@ export function App({ bridge }: { bridge: Bridge }) {
             setError("サーバへのアクセスが許可されていません。");
             return;
           }
-          if (await send(req)) setReselect(false);
+          await login(req);
         }}
       />
     );
@@ -234,6 +249,29 @@ export function App({ bridge }: { bridge: Bridge }) {
       )}
       {body}
     </Shell>
+  );
+}
+
+/** 確かめで続けるボタンの名前（WebUI と同じ）。 */
+const CONFIRM_ACTIONS: Record<AccountConfirmation, string> = {
+  rebuild: "続ける",
+  newAccount: "続ける",
+  changed: "別のアカウントとして使う",
+};
+
+function AccountConfirm(props: { title: string; kind: AccountConfirmation; busy: boolean; onAnswer: (ok: boolean) => void }) {
+  return (
+    <div role="alertdialog" aria-label={props.title}>
+      <p className="mb-3 text-sm font-semibold">{props.title}</p>
+      <div className="flex gap-2">
+        <button type="button" className={button} disabled={props.busy} onClick={() => props.onAnswer(true)}>
+          {CONFIRM_ACTIONS[props.kind]}
+        </button>
+        <button type="button" className={subtle} disabled={props.busy} onClick={() => props.onAnswer(false)}>
+          キャンセル
+        </button>
+      </div>
+    </div>
   );
 }
 
