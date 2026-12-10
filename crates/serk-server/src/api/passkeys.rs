@@ -269,6 +269,25 @@ pub(crate) async fn reserve_second_factor_attempt(
     Ok(())
 }
 
+/// アカウントの 2 つ目の要素がロック中なら 429（数えない。PRF の解錠のログインで使う）。
+pub(crate) async fn ensure_second_factor_not_locked(
+    tx: &mut sqlx::SqliteConnection,
+    user_id: i64,
+) -> ApiResult<()> {
+    let now = now_ms();
+    let until: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT locked_until FROM second_factor_failures WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match until.flatten() {
+        Some(until) if until > now => Err(ApiError::TooManyRequests {
+            retry_after_secs: u64::try_from((until - now) / 1000).unwrap_or(0) + 1,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// 2 つ目の要素が通ったら、失敗の記録を消す。
 pub(crate) async fn reset_second_factor_failures<'e, E>(executor: E, user_id: i64) -> ApiResult<()>
 where

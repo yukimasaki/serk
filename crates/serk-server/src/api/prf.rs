@@ -33,10 +33,10 @@ use crate::api::auth::{
 };
 use crate::api::login::{release_lookup, reserve_lookup, reserve_window};
 use crate::api::passkeys::{
-    AuthenticationOptions, ReauthBody, begin_second_factor_attempt, ensure_session,
-    optional_secret, random_bytes, record_assertion, require_full_session,
-    reserve_second_factor_attempt, reset_second_factor_failures, revoke_sessions_of_credential,
-    store_challenge, take_challenge, ttl_ms, webauthn,
+    AuthenticationOptions, ReauthBody, begin_second_factor_attempt,
+    ensure_second_factor_not_locked, ensure_session, optional_secret, random_bytes,
+    record_assertion, require_full_session, reset_second_factor_failures,
+    revoke_sessions_of_credential, store_challenge, take_challenge, ttl_ms, webauthn,
 };
 use crate::api::{
     ClientCredential, OptionalSecretJson, SecretJson, SecretJsonResponse, validate_envelope,
@@ -133,6 +133,9 @@ struct PrfEnableChallenge {
 /// PRF の解錠を有効にできるアカウントか（サーバで版 2 を有効にしていて、アカウントが版 2 で、Account Key の
 /// 作り直しの途中でない）。
 fn ensure_prf_allowed(state: &AppState, row: &crate::api::account::MasterRow) -> ApiResult<()> {
+    if !state.settings.passkey_unlock {
+        return Err(ApiError::Conflict("passkey_unlock_disabled"));
+    }
     if !state.settings.key_hierarchy_v2 {
         return Err(ApiError::Conflict("key_hierarchy_disabled"));
     }
@@ -342,6 +345,15 @@ pub async fn disable(
 // 解錠のログイン（ADR 0017 の 4）
 // ---------------------------------------------------------------------------
 
+/// 解錠のログインを受け付けるか（`SERK_PASSKEY_UNLOCK`）。無効なら 503 `passkey_unlock_disabled`。
+fn ensure_unlock_enabled(state: &AppState) -> ApiResult<()> {
+    if state.settings.passkey_unlock {
+        Ok(())
+    } else {
+        Err(ApiError::Unavailable("passkey_unlock_disabled"))
+    }
+}
+
 /// `POST /auth/passkey-unlock/options`：解錠のログインの challenge を作る（認証なし）。
 ///
 /// `allowCredentials` は空（メールアドレスを聞かない）。DB に書く前に、送り元ごとの発行の数と、サーバ全体の
@@ -351,6 +363,7 @@ pub async fn unlock_options(
     source: ClientSource,
 ) -> ApiResult<Json<AuthenticationOptions>> {
     let webauthn = webauthn(&state)?;
+    ensure_unlock_enabled(&state)?;
     if let Some(s) = &source.0 {
         reserve_lookup(
             &state,
@@ -458,6 +471,7 @@ pub async fn unlock(
     SecretJson(req): SecretJson<UnlockRequest>,
 ) -> ApiResult<SecretJsonResponse<UnlockResponse>> {
     let webauthn = webauthn(&state)?;
+    ensure_unlock_enabled(&state)?;
     let identified = webauthn.identify_discoverable_authentication(&req.credential);
     let found: Option<UnlockCredential> = match &identified {
         Ok((handle, cred_id)) => sqlx::query_as(
@@ -494,7 +508,11 @@ pub async fn unlock(
         "{UNLOCK_FAILURES_CREDENTIAL_PREFIX}{}",
         URL_SAFE_NO_PAD.encode(cred_id)
     );
-    reserve_second_factor_attempt(&state, &mut tx, found.user_id).await?;
+    // アカウントの 2 つ目の要素のロックのあいだは断る（ADR 0017 の 4）。ただし、確かめていない解錠の
+    // ログインの失敗は、アカウントの失敗としては数えない。数えると、パスキーの ID と userHandle を知る人が、
+    // Auth Key のログインと復旧コードのログインまで止められる。解錠のログインの失敗は、クレデンシャルごとと
+    // サーバ全体の枠で絞る。
+    ensure_second_factor_not_locked(&mut tx, found.user_id).await?;
     let credential_window = reserve_window(
         &mut tx,
         &credential_key,
@@ -527,7 +545,6 @@ pub async fn unlock(
     // パスキーは確かめられた（失敗ではない）。
     release_lookup(&state, &credential_key, credential_window).await?;
     release_lookup(&state, UNLOCK_FAILURES_KEY, global_window).await?;
-    reset_second_factor_failures(&state.pool, found.user_id).await?;
     let (Some(prf_wrapped), Some(prf_key_id), Some(prf_enabled_at)) = (
         found.prf_wrapped_account_key,
         found.prf_account_key_id,

@@ -55,6 +55,10 @@ impl Config {
     /// - `SERK_SIGNUPS_ALLOWED`：`false` / `0` / `no` で、アカウントの登録を断る（既定は受け付ける）。
     ///   使う人のアカウントを作ったあとで閉じる。`invite` なら、招待コード（`serk-server invite create`）を
     ///   持つ人だけを登録させる（ADR 0016 の 1-2）
+    /// - `SERK_PASSKEY_UNLOCK`：`true` / `1` / `yes` で、パスキーの PRF で開く操作（PRF の有効化と解錠の
+    ///   ログイン。ADR 0017 の 2・4）を受け付ける（既定は受け付けない）。同じ DB を使う**すべてのサーバの
+    ///   プロセスをこの版に上げてから**有効にする。古い版のサーバは `sessions.login_method` を見ないので、
+    ///   パスキーだけで始めたセッションに Auth Key を求められない。`SERK_KEY_HIERARCHY_V2` も要る
     /// - `SERK_KEY_HIERARCHY_V2`：`true` / `1` / `yes` で、鍵の階層の版 2（Account Key を挟む形。
     ///   ADR 0017 の 1）への切り替えの確定を受け付ける（既定は受け付けない）。**Account Key の作り直し
     ///   （ADR 0017 の 1-1）が入るまで有効にしない**。版 2 では、古いパスワードと Secret Key と古い
@@ -132,6 +136,11 @@ impl Config {
                     format!("SERK_SIGNUPS_ALLOWED の値が不正です（true、false か invite）: {value}")
                 })?;
             }
+        }
+        if let Some(value) = get("SERK_PASSKEY_UNLOCK") {
+            settings.passkey_unlock = parse_bool(&value).with_context(|| {
+                format!("SERK_PASSKEY_UNLOCK の値が不正です（true か false）: {value}")
+            })?;
         }
         if let Some(value) = get("SERK_KEY_HIERARCHY_V2") {
             settings.key_hierarchy_v2 = parse_bool(&value).with_context(|| {
@@ -353,6 +362,10 @@ pub struct Settings {
     /// `false` なら `POST /account/key-hierarchy` と一時保存を 409 `key_hierarchy_disabled` で断る。
     /// すでに版 2 のアカウントの扱い（照合と置き換え）は、この設定によらず続ける。
     pub key_hierarchy_v2: bool,
+    /// パスキーの PRF で開く操作を受け付けるか（`SERK_PASSKEY_UNLOCK`、ADR 0017 の 2・4）。`false` なら、
+    /// PRF の有効化を 409 `passkey_unlock_disabled`、解錠のログインを 503 `passkey_unlock_disabled` で断る。
+    /// PRF の無効化と、パスキーだけで始めたセッションへの Auth Key の要求は、この設定によらず続ける。
+    pub passkey_unlock: bool,
     /// 差分同期と一覧の 1 回の応答の本文のバイト数の上限。暗号文の大きさと、行と応答の外側に
     /// 見込む上限（`api::page`）から決めるので超えない。1 件だけで超えるときはその 1 件だけを
     /// 返す（アイテムの暗号文は 1 つ 1.5 MiB まで）。
@@ -438,6 +451,7 @@ impl Default for Settings {
             invite_failure_window: Duration::from_secs(15 * 60),
             invite_retention: Duration::from_secs(30 * DAY_SECS),
             key_hierarchy_v2: false,
+            passkey_unlock: false,
             webauthn: None,
             second_factor_max_failures: 10,
             second_factor_lockout: Duration::from_secs(15 * 60),

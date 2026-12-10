@@ -1566,6 +1566,7 @@ const PRF_WRAP: &str =
 async fn prf_app() -> TestApp {
     app_with(Settings {
         key_hierarchy_v2: true,
+        passkey_unlock: true,
         ..Settings::for_tests()
     })
     .await
@@ -1740,7 +1741,11 @@ async fn passkeys_without_a_prf_wrap_do_not_start_sessions() {
 #[tokio::test]
 async fn prf_needs_key_hierarchy_v2_and_the_current_account_key() {
     // サーバで版 2 を有効にしていなければ断る。
-    let app = app().await;
+    let app = app_with(Settings {
+        passkey_unlock: true,
+        ..Settings::for_tests()
+    })
+    .await;
     let (_c, token, mut key, id) = prf_account(&app, "p3@example.com").await;
     let res = enable_prf(&app, &token, id, &mut key).await;
     assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
@@ -2135,6 +2140,7 @@ async fn sessions_record_the_passkey_that_started_them() {
 async fn unlock_challenges_are_capped_across_the_server() {
     let app = app_with(Settings {
         key_hierarchy_v2: true,
+        passkey_unlock: true,
         passkey_unlock_max_challenges: 2,
         ..Settings::for_tests()
     })
@@ -2148,26 +2154,67 @@ async fn unlock_challenges_are_capped_across_the_server() {
 }
 
 #[tokio::test]
-async fn failed_unlocks_count_towards_the_account_lockout() {
+async fn failed_unlocks_are_limited_per_credential_without_locking_the_account() {
     let app = app_with(Settings {
         key_hierarchy_v2: true,
+        passkey_unlock: true,
         second_factor_max_failures: 2,
+        passkey_unlock_failures_per_credential: 3,
         ..Settings::for_tests()
     })
     .await;
-    let (_c, token, mut key, id) = prf_account(&app, "p11@example.com").await;
+    let (c, token, mut key, id) = prf_account(&app, "p11@example.com").await;
     assert_eq!(
         enable_prf(&app, &token, id, &mut key).await.status,
         StatusCode::NO_CONTENT
     );
-    // 署名を壊したアサーションを 2 回送る。
-    for _ in 0..2 {
+    // 署名を壊したアサーションを 3 回送る。
+    for _ in 0..3 {
         let mut body = unlock_body(&app, &mut key, id).await;
         body["credential"]["response"]["signature"] = json!("AAAA");
         let res = anon(&app, "/api/v1/auth/passkey-unlock", body).await;
         assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.raw);
     }
-    // ロックのあいだは、正しいアサーションでも断る。
+    // そのクレデンシャルの枠を使い切ったので、正しいアサーションでも断る。
     let res = unlock(&app, &mut key, id).await;
     assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.raw);
+    // アカウントの 2 つ目の要素はロックしない（Auth Key とパスキーのログインは通る）。
+    let locked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM second_factor_failures")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(locked, 0);
+    login_with_passkey(&app, &c, &mut key).await;
+
+    // アカウントがロック中なら、解錠のログインも断る（ADR 0017 の 4）。
+    sqlx::query(
+        "INSERT INTO second_factor_failures (user_id, failures, last_failure_at, locked_until)
+         SELECT id, 9, 0, ? FROM users",
+    )
+    .bind(i64::MAX)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM rate_limits")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let res = unlock(&app, &mut key, id).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.raw);
+}
+
+#[tokio::test]
+async fn passkey_unlock_stays_off_until_every_server_is_upgraded() {
+    let app = app_with(Settings {
+        key_hierarchy_v2: true,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (_c, token, mut key, id) = prf_account(&app, "p12@example.com").await;
+    let res = enable_prf(&app, &token, id, &mut key).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "passkey_unlock_disabled");
+    let res = anon(&app, "/api/v1/auth/passkey-unlock/options", json!({})).await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.raw);
+    assert_eq!(res.body["error"], "passkey_unlock_disabled");
 }
