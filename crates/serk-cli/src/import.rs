@@ -807,11 +807,28 @@ pub(crate) struct RefTable {
     pub dropped: Vec<(RefDrop, usize)>,
     /// `serk://` の参照に、名前ではなく ID を使った Vault（Vault の名前、理由）。
     pub vault_ids: Vec<(String, &'static str)>,
-    /// SSH 鍵の、形式を指定しない元の参照を、OpenSSH の形式のフィールドに対応させた数。
-    pub ssh_plain: usize,
 }
 
 impl RefTable {
+    /// 対応表に残った行のうち、SSH 鍵の形式を指定しない参照で、形式を指定した参照と同じフィールドに
+    /// 対応させた数。
+    pub fn ssh_plain(&self) -> usize {
+        let lines: HashMap<&str, &str> = self
+            .text
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .collect();
+        lines
+            .iter()
+            .filter(|(from, to)| {
+                !from.contains('?')
+                    && lines
+                        .get(format!("{from}?ssh-format=openssh").as_str())
+                        .is_some_and(|t| t == *to)
+            })
+            .count()
+    }
+
     fn drop_one(&mut self, reason: RefDrop) {
         match self.dropped.iter_mut().find(|(r, _)| *r == reason) {
             Some((_, n)) => *n += 1,
@@ -1019,14 +1036,6 @@ pub(crate) fn run(
                 if from.contains(['\t', '\n', '\r']) {
                     table.drop_one(RefDrop::Control);
                     continue;
-                }
-                let ssh_plain = !from.contains('?')
-                    && item.refs.iter().any(|(other, f)| {
-                        f.as_str() == field.as_str()
-                            && other.strip_suffix("?ssh-format=openssh") == Some(from.as_str())
-                    });
-                if ssh_plain {
-                    table.ssh_plain += 1;
                 }
                 use std::fmt::Write as _;
                 let _ = writeln!(

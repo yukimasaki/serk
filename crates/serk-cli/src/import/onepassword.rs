@@ -1729,7 +1729,7 @@ pub(crate) fn import(
         report.ref_ambiguous = table.drop_ambiguous();
         report.ref_dropped = std::mem::take(&mut table.dropped);
         report.ref_vault_ids = std::mem::take(&mut table.vault_ids);
-        report.ref_ssh_plain = table.ssh_plain;
+        report.ref_ssh_plain = table.ssh_plain();
         match file.replace(
             table.text.as_bytes(),
             0o600,

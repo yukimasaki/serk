@@ -6,7 +6,8 @@
 //! 1Password CLI が参照として読む場所と同じ 2 つだけを見る。
 //!
 //! - `.env` の値：`KEY=op://…`、`export KEY=op://…`、引用符で囲んだ値（`"op://…"`・`'op://…'`）。
-//!   引用符で囲まない値のあとの ` # コメント` は参照に含めない（`#` は 1Password の参照に書けない）
+//!   値は `serk run --env-file` と同じく行の終わりまで（行末のコメントは値に含まれるので、コメントの
+//!   ある行は置き換えずに残す）
 //! - テンプレートの `{{ op://… }}`（中の前後の空白は残す）
 //!
 //! その場所の参照が、対応表の左の列と 1 文字も違わずに同じときだけ置き換える（大文字と小文字も
@@ -21,7 +22,8 @@
 //!
 //! 出力先のディレクトリにロックを取り、名前の無いファイルに書いてから置き換える（[`SecretFile`]）。
 //! 権限は元のファイルのままにする。シンボリックリンク・通常でないファイル・ほかのユーザーのファイル・
-//! ハードリンクのあるファイルは書き換えない。読んでから書くまでに変わっていれば書かない。読んだ中身と
+//! ハードリンクのあるファイル・所有者以外に権限のあるファイルは書き換えない（`--dry-run` でも同じ検査を
+//! 行い、ロックや後片付けはしない）。読んでから書くまでに変わっていれば書かない。読んだ中身と
 //! 書く中身はゼロ化する領域に置く。
 
 use std::collections::HashMap;
@@ -137,10 +139,10 @@ fn env_value(line: &[u8]) -> Vec<(usize, usize)> {
     let key = &body[key_start..key_start + eq];
     let (ks, ke) = trim(key);
     let key = &key[ks..ke];
+    // `serk run --env-file` が読める変数名だけ。
     if key.is_empty()
-        || !key
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        || key[0].is_ascii_digit()
+        || !key.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
     {
         return Vec::new();
     }
@@ -157,26 +159,13 @@ fn env_value(line: &[u8]) -> Vec<(usize, usize)> {
             let Some(close) = value[1..].iter().position(|b| *b == q) else {
                 return Vec::new();
             };
-            // 閉じたあとは、空白とコメントだけにする。
-            let after = &value[close + 2..];
-            let (a, _) = trim(after);
-            if a < after.len() && after[a] != b'#' {
+            // 閉じたあとには何も置かない（`serk run` は値の両端の引用符だけを外す）。
+            if close + 2 != value.len() {
                 return Vec::new();
             }
             vec![(at + 1, at + 1 + close)]
         }
-        Some(_) => {
-            let mut spans = vec![(at, at + value.len())];
-            // 空白に続く `#` からはコメント。
-            if let Some(hash) = value
-                .windows(2)
-                .position(|w| is_space(w[0]) && w[1] == b'#')
-            {
-                let (_, end) = trim(&value[..hash]);
-                spans.push((at, at + end));
-            }
-            spans
-        }
+        Some(_) => vec![(at, at + value.len())],
         None => Vec::new(),
     }
 }
@@ -299,6 +288,13 @@ fn rewrite_file(
     map: &HashMap<&[u8], &[u8]>,
     dry_run: bool,
 ) -> anyhow::Result<(Counts, bool)> {
+    if dry_run {
+        let existing = crate::output::read_existing_unlocked(path)
+            .map_err(anyhow::Error::new)?
+            .with_context(|| format!("{} がありません", path.display()))?;
+        let (_, counts) = rewrite(&existing.content, map);
+        return Ok((counts, false));
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         anyhow::ensure!(
             meta.len() <= super::MAX_EXPORT,
@@ -314,12 +310,12 @@ fn rewrite_file(
         .with_context(|| format!("{} がありません", path.display()))?;
     let (out, counts) = rewrite(&existing.content, map);
     let written = match out {
-        Some(out) if !dry_run => {
+        Some(out) => {
             file.replace_existing(&out, &existing)
                 .map_err(anyhow::Error::new)?;
             true
         }
-        _ => false,
+        None => false,
     };
     Ok((counts, written))
 }
@@ -448,9 +444,8 @@ mod tests {
     fn rewrites_env_values_exactly() {
         let (out, c) = run(concat!(
             "STRIPE=op://Dev/Stripe/secret key\n",
-            "export DB = \"op://Dev/Db/password\"  # db\n",
+            "export DB = \"op://Dev/Db/password\"  \n",
             "SINGLE='op://Dev/Db/password'\r\n",
-            "INLINE=op://Dev/Db/password # comment\n",
             "SSH=op://Dev/Deploy/private key\n",
             "SSH2=op://Dev/Deploy/private key?ssh-format=openssh\n",
             "TOKEN=dummy-token-value\n",
@@ -459,9 +454,8 @@ mod tests {
             out,
             concat!(
                 "STRIPE=serk://dev/Stripe/secret-key\n",
-                "export DB = \"serk://dev/Db/password\"  # db\n",
+                "export DB = \"serk://dev/Db/password\"  \n",
                 "SINGLE='serk://dev/Db/password'\r\n",
-                "INLINE=serk://dev/Db/password # comment\n",
                 "SSH=serk://dev/Deploy/private_key\n",
                 "SSH2=serk://dev/Deploy/private_key\n",
                 "TOKEN=dummy-token-value\n",
@@ -470,7 +464,7 @@ mod tests {
         assert_eq!(
             c,
             Counts {
-                replaced: 6,
+                replaced: 5,
                 remaining: vec![]
             }
         );
@@ -484,6 +478,8 @@ mod tests {
             "C=prefix-op://Dev/Db/password\n",
             "# D=op://Dev/Db/password\n",
             "E=\"op://Dev/Db/password\" trailing\n",
+            "G=op://Dev/Db/password # comment\n",
+            "H=\"op://Dev/Db/password\" # comment\n",
             "url: https://example.com/op://Dev/Db/password\n",
             "F=op://Dev/Db/password\n",
         ));
@@ -492,7 +488,7 @@ mod tests {
             c,
             Counts {
                 replaced: 1,
-                remaining: vec![1, 2, 3, 4, 5, 6]
+                remaining: vec![1, 2, 3, 4, 5, 6, 7, 8]
             }
         );
     }
@@ -557,19 +553,37 @@ mod tests {
             "DB=op://Dev/Db/password\nX=op://Dev/Other/x\nTOKEN=dummy-1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
         let tpl = dir.path().join("config.tpl");
         std::fs::write(&tpl, "db: {{ op://Dev/Db/password }}\n").unwrap();
-        std::fs::set_permissions(&tpl, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&tpl, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // 所有者以外に権限があるファイルは、--dry-run でも断る。
+        let open = dir.path().join("open.env");
+        std::fs::write(&open, "DB=op://Dev/Db/password\n").unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
         let link = dir.path().join("link.env");
         std::os::unix::fs::symlink(&env, &link).unwrap();
         let hard = dir.path().join("hard.env");
         let hard2 = dir.path().join("hard2.env");
         std::fs::write(&hard, "DB=op://Dev/Db/password\n").unwrap();
+        std::fs::set_permissions(&hard, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::hard_link(&hard, &hard2).unwrap();
+        // 前に止まった書き込みの一時ファイル。--dry-run では消さない。
+        std::fs::write(dir.path().join("..env.serk-tmp-123"), "").unwrap();
 
         // --dry-run は書かない。
-        let r = rewrite_files(&[env.clone(), tpl.clone()], &map, true).unwrap();
+        let r = rewrite_files(
+            &[
+                env.clone(),
+                tpl.clone(),
+                open.clone(),
+                link.clone(),
+                hard.clone(),
+            ],
+            &map,
+            true,
+        )
+        .unwrap();
         assert_eq!(
             r[0].counts,
             Counts {
@@ -579,9 +593,15 @@ mod tests {
         );
         assert!(!r[0].written && r[0].error.is_none());
         assert!(dir.read(".env").starts_with("DB=op://"));
+        assert!(dir.path().join("..env.serk-tmp-123").exists());
+        for (i, want) in [(2, "0644"), (3, "シンボリックリンク"), (4, "ハードリンク")]
+        {
+            let err = format!("{:#}", r[i].error.as_ref().unwrap());
+            assert!(err.contains(want), "{err}");
+        }
 
         let r = rewrite_files(
-            &[env.clone(), tpl.clone(), link, hard, map.clone()],
+            &[env.clone(), tpl.clone(), open, link, hard, map.clone()],
             &map,
             false,
         )
@@ -593,18 +613,20 @@ mod tests {
         );
         assert_eq!(dir.read("config.tpl"), "db: {{ serk://dev/Db/password }}\n");
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&env), 0o640);
-        assert_eq!(mode(&tpl), 0o644);
+        assert_eq!(mode(&env), 0o600);
+        assert_eq!(mode(&tpl), 0o400);
         for (i, want) in [
-            (2, "シンボリックリンク"),
-            (3, "ハードリンク"),
-            (4, "対応表"),
+            (2, "0644"),
+            (3, "シンボリックリンク"),
+            (4, "ハードリンク"),
+            (5, "対応表"),
         ] {
             let err = format!("{:#}", r[i].error.as_ref().unwrap());
             assert!(err.contains(want), "{err}");
             assert!(!err.contains("op://") && !err.contains("dummy"), "{err}");
         }
         assert_eq!(dir.read("hard.env"), "DB=op://Dev/Db/password\n");
+        assert_eq!(dir.read("open.env"), "DB=op://Dev/Db/password\n");
 
         let json = results_json(&r, false).to_string();
         assert!(

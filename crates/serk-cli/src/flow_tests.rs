@@ -2889,6 +2889,10 @@ fn onepassword_import_maps_vaults() {
         "DB=op://Work/Main DB/password\nSSH=\"op://Private/deploy key/private key\"\nX=op://Work/Gone/x\nTOKEN=dummy-inline\n",
     )
     .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let results =
         crate::import::rewrite::rewrite_files(std::slice::from_ref(&env), &refs, false).unwrap();
     assert_eq!(results[0].counts.replaced, 2);

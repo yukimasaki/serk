@@ -136,9 +136,11 @@ serk vault list --json    # "vaults" に "name":"dev" があること
 
 - 前に `serk agent set-policy` で送ったファイルや、`serk-win-agent.exe enroll --policy` で置いたファイルが利用者の手元にあれば、それを使う（サービスモードのポリシーは利用者から読めないので、手元の写しを元にする）
 - サービスモードに移る前のポリシー（Windows の `%LOCALAPPDATA%\serk\agent\policy.json`）があれば、利用者の了承を得て WSL の側に写して使う
-- どちらも無ければ、`{}` だけを書いたファイルを作って使う（一番上の設定は既定のまま。書式は [serk-win-agent の README のポリシーの節](../../crates/serk-win-agent/README.md)）
+- どちらも無く、`serk agent status` の `policy_version=` が `0` で、`serk-win-agent.exe enroll --policy` も使っていないときだけ、`{}` だけを書いたファイルを作って使う（一番上の設定は既定のまま。書式は [serk-win-agent の README のポリシーの節](../../crates/serk-win-agent/README.md)）
+- `policy_version=` が `1` 以上なのに手元に写しが無いときは、ここで止めて利用者に伝える。サービスのポリシーは利用者から読めないので、`{}` から作ると、送ったときにサービスの一番上の設定（`default_vault` の毎回の承認など）とほかの Vault の扱いが既定に戻る
 
 ```sh
+serk agent status                      # policy_version=0 のときだけ、次の行から進める
 printf '{}\n' > ~/serk-policy.json
 serk agent set-policy ~/serk-policy.json --from-marks --dry-run
 ```

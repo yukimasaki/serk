@@ -270,25 +270,14 @@ mod file {
             let Some((content, stat)) = self.read_current()? else {
                 return Err(self.changed());
             };
-            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-                return Err(OutputError::NotRegular(self.path.clone()));
-            }
-            if stat.st_uid != geteuid().as_raw() {
-                return Err(OutputError::NotOwned(self.path.clone()));
-            }
-            if stat.st_nlink > 1 {
-                return Err(OutputError::HardLink(self.path.clone()));
-            }
+            check_existing(&self.path, &stat)?;
             Ok(Some(Existing { content, stat }))
         }
 
         /// [`Self::read_existing`] で読んだファイルを、同じ権限のまま `content` に置き換える。
         /// 読んだあとに変わっていれば何も変えない。
-        ///
-        /// 権限は元のファイルのもの（特殊なビットは落とす）なので、所有者だけの権限に限らない。
-        /// 元より広げることはない。
         pub fn replace_existing(&self, content: &[u8], old: &Existing) -> Result<(), OutputError> {
-            let staged = self.stage_any(content, old.stat.st_mode & 0o777)?;
+            let staged = self.stage(content, old.stat.st_mode & 0o7777)?;
             self.check_parent()?;
             self.commit(&staged, Target::Verified(old.stat, &old.content))
         }
@@ -359,13 +348,6 @@ mod file {
 
         /// 名前の無いファイルを作り、権限を確かめてから内容を書く。
         fn stage(&self, content: &[u8], mode: u32) -> Result<File, OutputError> {
-            // 呼び出し側の検査に頼らず、平文を書く前にもう一度確かめる。
-            check_mode(&self.path, mode)?;
-            self.stage_any(content, mode)
-        }
-
-        /// [`Self::stage`] の本体。権限が所有者だけかは確かめない（特殊なビットは断る）。
-        fn stage_any(&self, content: &[u8], mode: u32) -> Result<File, OutputError> {
             let fail = |errno: Errno| {
                 if matches!(errno, Errno::OPNOTSUPP | Errno::ISDIR | Errno::PERM) {
                     OutputError::Unsupported(self.path.clone())
@@ -376,12 +358,8 @@ mod file {
                     }
                 }
             };
-            if mode & !0o777 != 0 {
-                return Err(OutputError::InsecureMode {
-                    path: self.path.clone(),
-                    mode,
-                });
-            }
+            // 呼び出し側の検査に頼らず、平文を書く前にもう一度確かめる。
+            check_mode(&self.path, mode)?;
             let flags = OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC;
             let fd = openat(&self.dir, ".", flags, Mode::RUSR | Mode::WUSR).map_err(fail)?;
             let wanted = Mode::from_raw_mode(mode);
@@ -446,6 +424,41 @@ mod file {
                 fail(errno)
             })
         }
+    }
+
+    /// 書き換えてよい既存のファイルか：通常のファイルで、自分が持ち主で、ハードリンクが無く、
+    /// 所有者だけの権限（秘密の値が残っていることがあるので、ほかの出力と同じ規則にする）。
+    fn check_existing(path: &Path, stat: &Stat) -> Result<(), OutputError> {
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(OutputError::NotRegular(path.to_owned()));
+        }
+        if stat.st_uid != geteuid().as_raw() {
+            return Err(OutputError::NotOwned(path.to_owned()));
+        }
+        if stat.st_nlink > 1 {
+            return Err(OutputError::HardLink(path.to_owned()));
+        }
+        check_mode(path, stat.st_mode & 0o7777)
+    }
+
+    /// 既にあるファイルを、ロックも後片付けもせずに読む（書き換えない確かめ用）。検査は
+    /// [`SecretFile::read_existing`] と同じ。無ければ `None`。
+    pub fn read_existing_unlocked(path: &Path) -> Result<Option<Existing>, OutputError> {
+        let fail = |source: io::Error| OutputError::Read {
+            path: path.to_owned(),
+            source,
+        };
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let fd = match open(path, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => return Err(OutputError::Symlink(path.to_owned())),
+            Err(errno) => return Err(fail(errno.into())),
+        };
+        let stat = fstat(&fd).map_err(|e| fail(e.into()))?;
+        check_existing(path, &stat)?;
+        let content = read_all(File::from(fd)).map_err(fail)?;
+        Ok(Some(Existing { content, stat }))
     }
 
     /// 確定の時点で、出力先がどうなっているはずか。
@@ -530,9 +543,13 @@ mod file {
             match *self {}
         }
     }
+
+    pub fn read_existing_unlocked(path: &Path) -> Result<Option<Existing>, OutputError> {
+        Err(OutputError::Unsupported(path.to_owned()))
+    }
 }
 
-pub use file::{Existing, SecretFile};
+pub use file::{Existing, SecretFile, read_existing_unlocked};
 
 /// 出力先の今の内容にかかわらず、`content` を所有者限定の権限で書き出す。
 pub fn write_secret_file(path: &Path, content: &[u8], mode: u32) -> Result<(), OutputError> {
