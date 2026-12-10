@@ -9,6 +9,7 @@ import {
   FORGET_FAILED,
   forgetDeviceAccount,
   forgetPrompt,
+  getDeviceAccount,
   isDeviceAccount,
   saveDeviceAccount,
   savedSecretKey,
@@ -179,6 +180,8 @@ function LoginForm({
     if (!quick && remember && saved !== null && !isDeviceAccount(saved, email)) {
       if (!window.confirm(`${saved.email} の Secret Key をこの端末から削除し、${email.trim()} を保存しますか？`)) return;
     }
+    // 確かめたときの保存（ログインのあいだにほかのタブで変わったら、上書きしない）。
+    const expected = getDeviceAccount()?.email ?? null;
     setBusy(true);
     setError(null);
     try {
@@ -188,10 +191,17 @@ function LoginForm({
       if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
       const session = await VaultSession.login(api, loginEmail, password, key);
-      const saveFailed = !quick && remember && !saveDeviceAccount(loginEmail, key);
+      const stored = !quick && remember ? saveDeviceAccount(loginEmail, key, expected) : "saved";
       setPassword("");
       setSecretKey("");
-      onLogin(session, saveFailed ? "この端末に保存できませんでした。" : undefined);
+      onLogin(
+        session,
+        stored === "failed"
+          ? "この端末に保存できませんでした。"
+          : stored === "changed"
+            ? "ほかのタブで別のアカウントが保存されたため、この端末に保存しませんでした。"
+            : undefined,
+      );
     } catch (err) {
       setError(describeAuthError(err));
       setBusy(false);

@@ -100,21 +100,39 @@ export function savedSecretKey(email: string): string | null {
 }
 
 /**
- * メールアドレスと Secret Key をこの端末に保存する。ほかのアカウントを保存していれば置き換える。
- * 保存できなければ（プライベートブラウズなど）`false`。呼ぶ前に `loadWasm()` で WASM を読み込んでおくこと。
+ * メールアドレスと Secret Key をこの端末に保存する。
+ *
+ * `expected` を渡すと、書く直前に今の保存を読み直し、保存しているアカウント（無ければ `null`）が
+ * `expected` と違えば（利用者が確かめたあとにほかのタブで保存し直したなど）書かずに `changed` を返す。
+ * 同じアカウントを保存し直すのは構わない。保存できなければ（プライベートブラウズなど）`failed`。
+ * 呼ぶ前に `loadWasm()` で WASM を読み込んでおくこと。
  */
-export function saveDeviceAccount(email: string, secretKeyText: string): boolean {
+export function saveDeviceAccount(
+  email: string,
+  secretKeyText: string,
+  expected?: string | null,
+): "saved" | "changed" | "failed" {
   const bytes = parseSecretKey(secretKeyText);
-  if (!bytes) return false;
+  if (!bytes) return "failed";
   const stored: Stored = { v: 1, serverUrl: currentOrigin(), email: email.trim(), secretKey: Array.from(bytes) };
   bytes.fill(0);
   try {
     const s = storage();
-    if (!s) return false;
+    if (!s) return "failed";
+    if (expected !== undefined) {
+      const current = parse(s.getItem(STORAGE_KEY));
+      const currentEmail = current?.email.toLowerCase() ?? null;
+      if (current) current.secretKey.fill(0);
+      const ok =
+        currentEmail === null
+          ? expected === null
+          : currentEmail === stored.email.toLowerCase() || currentEmail === expected?.trim().toLowerCase();
+      if (!ok) return "changed";
+    }
     s.setItem(STORAGE_KEY, JSON.stringify(stored));
-    return true;
+    return "saved";
   } catch {
-    return false;
+    return "failed";
   } finally {
     stored.secretKey.fill(0);
     notify();
