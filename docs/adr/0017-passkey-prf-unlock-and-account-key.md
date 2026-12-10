@@ -210,7 +210,7 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
   - 解錠のログインの制限の設定：challenge の発行は送り元ごとに 1 分 30 回（`passkey_unlock_options_per_source`）、未使用の challenge はサーバ全体で 10,000 件（`passkey_unlock_max_challenges`）。失敗はクレデンシャルごとに 1 分 10 回、サーバ全体で 1 分 1,000 回。どれも `rate_limits` で数える。アカウントの 2 つ目の要素のロック（ADR 0015 の 4）のあいだは断るが、解錠のログインの失敗はアカウントの失敗としては数えない（数えると、パスキーの ID と `userHandle` を知る人が、確かめられないアサーションを送るだけで、Auth Key のログインと復旧コードのログインまで止められる）。challenge の取り出しと、ロックの確かめ・枠の確保は 1 つのトランザクションで行い、取り出せた 1 つの要求だけを確かめに進める
   - パスキーだけで始めたセッションに求める Auth Key は、本文の `current_auth_key`（登録の options は今どおり `auth_key`）で受け取る。無ければ 403 `reauthentication_required`、合わなければ 403 `reauthentication_failed`。本文の無い `DELETE`（パスキーの削除、PRF の無効）と `POST /account/recovery-codes` は、本文を省ける形のまま、パスキーだけで始めたセッションでだけ本文を求める
   - サーバの設定 `SERK_PASSKEY_UNLOCK`（既定は無効）を足す。無効のあいだは、PRF の有効化を 409 `passkey_unlock_disabled`、解錠のログインを 503 `passkey_unlock_disabled` で断る。同じ DB を使うすべてのサーバのプロセスをこの版に上げてから有効にする。古い版のサーバは `sessions.login_method` を見ないので、パスキーだけで始めたセッションが古い版のサーバに来ると、Auth Key を求められない（ADR 0015 の、更新の途中に古い版のサーバが残る前提と同じ）。`SERK_KEY_HIERARCHY_V2` も要る
-  - この migration より前にパスキーで確かめて始めたセッションには、`login_credential_id` が無い。そのパスキーを消しても、そのセッションは失効しない（2 回目のレビューの指摘。直していない。直すなら、更新のときに、パスキーのあるアカウントのセッションをすべて失効させる）
+  - この migration より前にパスキーで確かめて始めたセッションには、`login_credential_id` が無い。そのパスキーを消しても、そのセッションは失効しない。更新のときに、パスキーのあるアカウントのセッションをすべて失効させる案は採らない（利用者が全員ログインし直しになるため。#168 で決めた）
   - パスキーの削除と PRF の無効で失効させるセッションから、その操作をしたセッションは除く。そのセッションは、操作のために step-up（パスキーだけで始めたセッションなら Auth Key も）を通っていて、除かないと、ログインに使ったパスキーを消した利用者がその場でログアウトされる
   - サーバは、受け取ったクレデンシャルの `clientExtensionResults`（と `extensions`）に `prf.results` があれば、型に読む前に 400 `invalid_json` で断る（登録・step-up・ログイン・承認・有効にする操作・解錠のログインのすべて）
 
