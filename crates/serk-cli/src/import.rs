@@ -316,8 +316,14 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
         };
         // 種類の既定のフィールドの名前は、値が無くても空けておく（拡張は名前で username・password を
         // 選ぶので、カスタムフィールドの値をログインのパスワードとして入れないため）。
-        let mut taken: HashSet<String> = reserved.iter().map(|n| (*n).to_owned()).collect();
-        taken.extend(fields.iter().map(|f| f.name.clone()));
+        let mut namer = Namer::default();
+        for n in reserved
+            .iter()
+            .copied()
+            .chain(fields.iter().map(|f| f.name.as_str()))
+        {
+            namer.reserve(n);
+        }
         if item.reprompt.as_ref().is_some_and(|C(r)| *r != 0) {
             out.warnings.push(Note {
                 name: name.clone(),
@@ -337,8 +343,7 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
                 f.value.as_deref().map(String::as_str).unwrap_or_default(),
                 field_type,
             );
-            custom.name = first_free(&custom.name, &taken);
-            taken.insert(custom.name.clone());
+            custom.name = namer.pick(&custom.name);
             fields.push(custom);
         }
 
@@ -502,15 +507,37 @@ fn shown(name: &str) -> String {
         .collect()
 }
 
-/// `base`、`base-2`、`base-3`… のうち、`taken` に無い最初のもの。
-fn first_free(base: &str, taken: &HashSet<String>) -> String {
-    if !taken.contains(base) {
-        return base.to_owned();
+/// 重ならない名前を `base`、`base-2`、`base-3`… の順に選ぶ。名前ごとに次に試す番号を覚え、
+/// 同じ名前が多くても毎回 2 から探し直さない。
+#[derive(Default)]
+struct Namer {
+    taken: HashSet<String>,
+    next: HashMap<String, u64>,
+}
+
+impl Namer {
+    /// 選ばずに使用済みにする（種類の既定のフィールドの名前など）。
+    fn reserve(&mut self, name: &str) {
+        self.taken.insert(name.to_owned());
     }
-    (2..)
-        .map(|n| format!("{base}-{n}"))
-        .find(|c| !taken.contains(c))
-        .unwrap_or_default()
+
+    fn pick(&mut self, base: &str) -> String {
+        let candidate = |n: u64| {
+            if n == 1 {
+                base.to_owned()
+            } else {
+                format!("{base}-{n}")
+            }
+        };
+        let mut n = self.next.get(base).copied().unwrap_or(1);
+        while self.taken.contains(&candidate(n)) {
+            n += 1;
+        }
+        self.next.insert(base.to_owned(), n + 1);
+        let name = candidate(n);
+        self.taken.insert(name.clone());
+        name
+    }
 }
 
 /// アイテムごとに、ファイルの中で重ならないタイトルを決める。
@@ -518,26 +545,10 @@ fn first_free(base: &str, taken: &HashSet<String>) -> String {
 /// Vault にあるタイトルは見ない（見ると、Vault の中身によって同じアイテムに付くタイトルが変わり、
 /// 流し直したときに重複を作る）。
 pub(crate) fn assign_titles(items: &mut [Planned]) -> Vec<(String, String)> {
-    let mut taken = HashSet::new();
-    // 名前ごとに、次に試す番号（同じ名前が多くても、毎回 2 から探し直さない）。
-    let mut next: HashMap<String, u64> = HashMap::new();
+    let mut namer = Namer::default();
     let mut renamed = Vec::new();
     for item in items {
-        let base = sanitize(&item.name, "item");
-        let mut n = next.get(&base).copied().unwrap_or(1);
-        let candidate = |n: u64| {
-            if n == 1 {
-                base.clone()
-            } else {
-                format!("{base}-{n}")
-            }
-        };
-        while taken.contains(&candidate(n)) {
-            n += 1;
-        }
-        let title = candidate(n);
-        next.insert(base.clone(), n + 1);
-        taken.insert(title.clone());
+        let title = namer.pick(&sanitize(&item.name, "item"));
         if title != item.name {
             renamed.push((item.name.clone(), title.clone()));
         }
@@ -561,11 +572,20 @@ pub fn bitwarden(
     let (account, store) = items::open_for_write(ctx)?;
     let v = store.vault(vault)?;
     let label = store.vault_label(&v)?;
-    let existing: HashSet<String> = store
-        .items(&v, false)?
-        .into_iter()
-        .map(|(_, p)| p.title.clone())
+    // Vault にあるタイトルのうち、取り込むアイテムと重なるものだけを控える（復号したほかの
+    // タイトルの平文を、ゼロ化されない場所へ写さないため）。
+    let planned: HashSet<&str> = plan
+        .items
+        .iter()
+        .map(|i| i.payload.title.as_str())
         .collect();
+    let mut existing: HashSet<&str> = HashSet::new();
+    for (_, p) in store.items(&v, false)? {
+        if let Some(t) = planned.get(p.title.as_str()) {
+            existing.insert(t);
+        }
+    }
+    let client = crate::api::Client::new(&account.server);
 
     let mut skipped = plan.skipped;
     let mut created = 0usize;
@@ -579,7 +599,7 @@ pub fn bitwarden(
         r
     };
     for item in &plan.items {
-        if existing.contains(&item.payload.title) {
+        if existing.contains(item.payload.title.as_str()) {
             skipped.push(Note {
                 name: item.name.clone(),
                 reason: format!(
@@ -605,7 +625,7 @@ pub fn bitwarden(
         let result = (|| {
             let id = items::new_id()?;
             let env = store.keys().encrypt_item(&v, &id, 1, &item.payload)?;
-            let done: ItemDto = session::with_api(&ctx.home, &account, |api| {
+            let done: ItemDto = session::with_api_client(&ctx.home, &client, |api| {
                 api.create_item(&v.id, &id, &env, v.generation, v.key_epoch)
             })?;
             items::check_revision(1, &done)
