@@ -67,6 +67,7 @@ fn args(url: &str) -> LoginArgs {
         device_name: None,
         no_agent: true,
         timeout: 300,
+        recovery_code: false,
     }
 }
 
