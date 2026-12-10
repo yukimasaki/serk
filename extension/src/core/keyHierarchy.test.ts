@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeServer } from "@web/test/fakeServer";
 import { fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { seedAccount, type Seeded } from "../test/seed";
+import { KEY_SETTINGS_ROLLED_BACK } from "@web/vault/kdfState";
 import { ACCOUNT_KEY_UNOPENED, Controller, WRONG_PASSWORD } from "./controller";
 import type { Request, Response } from "./messages";
 
@@ -19,6 +20,8 @@ let platform: FakePlatform;
 
 async function seed(keyHierarchy: 1 | 2): Promise<void> {
   server.kdfTarget = { memory_kib: 128, iterations: 1, parallelism: 1 };
+  // 版 2 への切り替えを受け付けるサーバ（拡張は自分では切り替えない）。
+  server.keyHierarchyV2 = keyHierarchy === 2;
   seeded = await seedAccount(
     BASE,
     EMAIL,
@@ -118,5 +121,75 @@ describe("鍵の階層の版 2", () => {
     const res = await signIn(c);
     expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
     expect(c.holdsAccountOrMasterKey()).toBe(false);
+  });
+});
+
+describe("Account Key の作り直し（ADR 0019）", () => {
+  const savedAccount = () => platform.local.get(["account"]).then((got) => got.account as Record<string, unknown>);
+
+  it("作り直しのあいだは、Vault ごとに今か保留の Account Key を選んで開く", async () => {
+    await seed(2);
+    const pending = await seeded.other.beginAccountKeyRotation();
+    await seeded.other.rotate(loginVault().id);
+    expect(server.vaults.get(loginVault().id)!.account_key_id).toBe(pending);
+    expect(server.vaults.get(seeded.vaults[1]!.id)!.account_key_id).not.toBe(pending);
+
+    const c = new Controller(platform);
+    const login = await call(c, loginRequest());
+    expect(login.view.candidates.map((v) => v.name).sort()).toEqual(["ログイン情報", "本番の API キー"]);
+    const res = await call(c, { type: "select", vaultIds: seeded.vaults.map((v) => v.id) });
+    expect(res.view.items.map((i) => i.title).sort()).toEqual(["Example", "Prod key"]);
+    expect(c.holdsAccountOrMasterKey()).toBe(false);
+    expect(await savedAccount()).toMatchObject({ pendingAccountKeyId: pending });
+  });
+
+  it("作り直しのあとのアカウントを開き、捨てた古い Account Key を出し直されても受け付けない", async () => {
+    await seed(2);
+    const user = server.user(EMAIL);
+    const old = { id: user.accountKeyId!, wrapped: user.wrappedAccountKey! };
+    const c = new Controller(platform);
+    await signIn(c);
+    expect(await savedAccount()).toMatchObject({ accountKeyId: old.id, pendingAccountKeyId: null });
+
+    const next = await seeded.other.beginAccountKeyRotation();
+    for (const v of seeded.vaults) await seeded.other.rotate(v.id);
+    await seeded.other.finalizeAccountKeyRotation();
+    expect(user.accountKeyId).toBe(next);
+
+    // 始めたときに拡張用のセッションも失効したので、ログインし直す。
+    const res = await signIn(c);
+    expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
+    expect(await savedAccount()).toMatchObject({ accountKeyId: next, retiredAccountKeyIds: [old.id] });
+    await call(c, { type: "lock" });
+    expect((await call(c, { type: "unlock", password: PASSWORD, secretKey: null })).view.status).toBe("unlocked");
+
+    // サーバが古い Account Key（ID とラップ）を新しい世代として出し直す。
+    Object.assign(user, { accountKeyId: old.id, wrappedAccountKey: old.wrapped, masterGeneration: user.masterGeneration + 1 });
+    await call(c, { type: "lock" });
+    const unlock = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(unlock).toMatchObject({ ok: false, error: KEY_SETTINGS_ROLLED_BACK });
+    const relogin = await call(c, loginRequest());
+    expect(relogin).toMatchObject({ ok: false, error: KEY_SETTINGS_ROLLED_BACK });
+    expect(c.holdsAccountOrMasterKey()).toBe(false);
+  });
+
+  it("取りやめた保留の Account Key を、サーバが出し直しても受け付けない", async () => {
+    await seed(2);
+    const user = server.user(EMAIL);
+    const pending = await seeded.other.beginAccountKeyRotation();
+    const wrapped = user.pendingWrappedAccountKey!;
+    const c = new Controller(platform);
+    await signIn(c);
+    expect(await savedAccount()).toMatchObject({ pendingAccountKeyId: pending });
+
+    await seeded.other.abortAccountKeyRotation();
+    await call(c, { type: "lock" });
+    expect((await call(c, { type: "unlock", password: PASSWORD, secretKey: null })).view.status).toBe("unlocked");
+    expect(await savedAccount()).toMatchObject({ pendingAccountKeyId: null, retiredAccountKeyIds: [pending] });
+
+    Object.assign(user, { pendingAccountKeyId: pending, pendingWrappedAccountKey: wrapped });
+    await call(c, { type: "lock" });
+    const unlock = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(unlock).toMatchObject({ ok: false, error: KEY_SETTINGS_ROLLED_BACK });
   });
 });
