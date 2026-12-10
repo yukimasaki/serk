@@ -2464,6 +2464,12 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
     assert!(!shown.contains("SECRETVALUE"), "{shown}");
     assert_eq!(count(), 1);
 
+    // 暗号文がサーバの上限を超えるなら、送らずに止める（入力は 1 MiB の上限の内側）。
+    std::fs::write(&env, format!("BIG={}\n", "\\".repeat(700 * 1024))).unwrap();
+    let err = items::item_import_env(&ctx, Some("dev"), "big", Some(&env)).unwrap_err();
+    assert!(err.to_string().contains("大きすぎます"), "{err:#}");
+    assert_eq!(count(), 1);
+
     // 同じタイトルのアイテムがあれば作らない。
     std::fs::write(&env, "A=1\n").unwrap();
     let err = items::item_import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap_err();

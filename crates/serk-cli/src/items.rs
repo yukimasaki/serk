@@ -1040,6 +1040,12 @@ fn send_new_item(
 ) -> anyhow::Result<ItemDto> {
     let id = new_id()?;
     let env = store.keys().encrypt_item(v, &id, 1, payload)?;
+    // サーバの上限（1 件の暗号文の大きさ）を超えるなら、送らずに止める。
+    anyhow::ensure!(
+        env.len() <= crate::agent::MAX_ENVELOPE,
+        "アイテムが大きすぎます（暗号文が {} バイトまで）。複数のアイテムに分けてください。何も保存していません",
+        crate::agent::MAX_ENVELOPE
+    );
     let created: ItemDto = session::with_api(&ctx.home, account, |api| {
         api.create_item(&v.id, &id, &env, v.generation, v.key_epoch)
     })?;
@@ -1108,10 +1114,14 @@ pub fn item_import_env(
     let created = send_new_item(ctx, &account, &store, &v, &payload)?;
     println!("アイテムを作りました: {title}（{}）", created.id);
     println!("{}", field_names(&payload));
-    match source.filter(|p| *p != Path::new("-")) {
-        Some(path) => println!("元のファイルを削除してください: {}", path.display()),
-        None => println!("元のファイルを削除してください"),
-    }
+    // アイテムに入れただけでは、アプリはまだ元のファイルを読む。
+    let path = source
+        .filter(|p| *p != Path::new("-"))
+        .map(|p| format!("（{}）", p.display()))
+        .unwrap_or_default();
+    println!(
+        "アプリを `serk run` や `serk inject` での起動に切り替えて動作を確認したら、元のファイル{path}を削除してください"
+    );
     Ok(())
 }
 
