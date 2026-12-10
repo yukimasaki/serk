@@ -28,7 +28,7 @@ serk を使う側の手順（利用者に頼まれてセットアップや移行
 - [ADR 0005](docs/adr/0005-cli-design-and-template-engine.md)：`op` 型汎用読み書き＋テンプレート配布エンジンの責務分離
 - [ADR 0006](docs/adr/0006-aead-cipher-xchacha20-poly1305.md)：AEAD 暗号プリミティブ（XChaCha20-Poly1305）と暗号エンベロープ・AAD
 - [ADR 0007](docs/adr/0007-server-auth-derived-auth-key.md)：サーバ認証方式（HKDF 派生 Auth Key 方式）
-- [ADR 0008](docs/adr/0008-item-history-and-soft-delete.md)：アイテム履歴（暗号化スナップショット）とソフトデリート
+- [ADR 0008](docs/adr/0008-item-history-and-soft-delete.md)：アイテム履歴（暗号化スナップショット）とソフトデリート、アカウントごとの保存の上限（アイテムの数と暗号文のバイト数）
 - [ADR 0009](docs/adr/0009-delta-sync-and-encrypted-local-cache.md)：差分同期プロトコル（revision / ETag）と暗号化ローカルキャッシュ
 - [ADR 0010](docs/adr/0010-template-manifest-toml-format.md)：テンプレート（マニフェスト）定義の TOML 書式（`serk.toml`）
 - [ADR 0011](docs/adr/0011-isolate-win-agent-from-same-user-code.md)：Windows 常駐エージェントを仮想アカウントの Windows サービスにし、同じユーザーの権限で動くコードから隔離する
@@ -36,7 +36,7 @@ serk を使う側の手順（利用者に頼まれてセットアップや移行
 - [ADR 0013](docs/adr/0013-vault-key-rotation.md)：Vault Key のローテーション（鍵の世代 `key_epoch` をラップの AAD に入れる、サーバで一時保存してから一度に切り替える）
 - [ADR 0014](docs/adr/0014-browser-extension-scope-and-threat-model.md)：ブラウザ拡張（Chrome）の守る範囲（拡張の中で `serk-wasm` で復号し、選んだログイン情報の Vault の鍵だけを持つ、URL の照合、ネイティブメッセージングのなりすまし）
 - [ADR 0015](docs/adr/0015-passkey-second-factor.md)：ログインの 2 つ目の要素にパスキー（WebAuthn）を足す（認証だけに使い鍵の導出には使わない、CLI と拡張は WebUI の承認の画面に回す、使い捨ての復旧コード 10 個）
-- [ADR 0016](docs/adr/0016-account-lifecycle.md)：アカウントの基本機能。登録できるかを Secret Key を作る前に確かめる・招待のコード、マスターパスワードの変更（Vault Key はそのまま全 Vault をラップし直す）、メールアドレスの変更（鍵の導出に関わらない）、忘れたときの道（緊急キットと、消して作り直す道）、アカウントの削除
+- [ADR 0016](docs/adr/0016-account-lifecycle.md)：アカウントの基本機能。登録できるかを Secret Key を作る前に確かめる・招待コード、マスターパスワードの変更（Vault Key はそのまま全 Vault をラップし直す）、メールアドレスの変更（鍵の導出に関わらない）、忘れたときの道（緊急キットと、消して作り直す道）、アカウントの削除
 - [ADR 0017](docs/adr/0017-passkey-prf-unlock-and-account-key.md)：パスキーの PRF 拡張で、マスターパスワードなしにデータを開く。#163 と共通の土台として Account Key を足し、PRF の値（と Secret Key）から作った鍵で Account Key を包む
 - [ADR 0018](docs/adr/0018-recovery-key.md)：マスターパスワードを忘れたときの復旧キー。復旧キーと Secret Key から作った鍵で ADR 0017 の Account Key を包み、使ったら作り直す
 - [ADR 0019](docs/adr/0019-account-key-rotation.md)：Account Key の作り直し。保留の Account Key を置き、Vault ごとのローテーション（ADR 0013）で新しい Vault Key を保留の Account Key でラップし、全 Vault がそろったら確定する

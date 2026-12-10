@@ -7,6 +7,7 @@ pub mod api;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod security_headers;
 pub mod source;
 pub mod verifier;
 pub mod web;
@@ -34,6 +35,11 @@ pub struct AppState {
     pub register_limiter: Arc<source::SourceLimiter>,
     /// 登録・ログインの Argon2id を同時に計算できる数。
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
+    /// 検証子の計算の枠のうち、登録が同時に使える数（ADR 0016 の 1-2）。枠が 2 つ以上なら半分にし、残りを
+    /// ログインのために空けておく。枠が 1 つなら `None`（取り置けないので、上限を置かない）。
+    pub registration_slots: Option<Arc<tokio::sync::Semaphore>>,
+    /// 送り元ごとの、無効な招待コードの数（ADR 0016 の 1-2。送り元は [`source::ClientSource`]）。
+    pub invite_limiter: Arc<source::SourceLimiter>,
     /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
     pub verifier_layers: Arc<Vec<Argon2Cost>>,
     /// パスキーの RP（ADR 0015）。設定が無ければ `None`（パスキーを登録できない）。
@@ -99,6 +105,9 @@ impl AppState {
         Ok(Self {
             pool,
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(kdf_slots)),
+            registration_slots: (kdf_slots >= 2)
+                .then(|| Arc::new(tokio::sync::Semaphore::new(kdf_slots / 2))),
+            invite_limiter: Arc::new(source::SourceLimiter::default()),
             settings: Arc::new(settings),
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
@@ -141,12 +150,16 @@ pub fn kdf_concurrency(settings: &Settings, layers: &[Argon2Cost]) -> anyhow::Re
 }
 
 /// 定期処理を 1 回流す：保持期限を過ぎたゴミ箱のアイテムの完全削除、保持期間を過ぎた
-/// 差分同期の削除記録の削除、期限切れの継続トークンの削除、期限切れのセッション・使用済みリフレッシュトークンの記録の削除。
+/// 差分同期の削除記録の削除、アカウントごとの上限を超えた削除記録の整理、期限切れの継続トークンの削除、期限切れのセッション・使用済みリフレッシュトークンの記録の削除。
 pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
     if let Some(retention) = state.settings.trash_retention {
-        let purged = api::items::purge_expired_trash(&state.pool, retention)
-            .await
-            .map_err(|_| anyhow::anyhow!("ゴミ箱の掃除に失敗しました"))?;
+        let purged = api::items::purge_expired_trash(
+            &state.pool,
+            retention,
+            state.settings.account_item_limit,
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("ゴミ箱の掃除に失敗しました"))?;
         if purged > 0 {
             tracing::info!(purged, "保持期限を過ぎたゴミ箱のアイテムを完全削除しました");
         }
@@ -158,6 +171,15 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
         if purged > 0 {
             tracing::info!(purged, "保持期間を過ぎた差分同期の削除記録を消しました");
         }
+    }
+    let capped = api::quota::cap_all_tombstones(&state.pool, state.settings.account_item_limit)
+        .await
+        .map_err(|_| anyhow::anyhow!("削除記録の整理に失敗しました"))?;
+    if capped > 0 {
+        tracing::info!(
+            capped,
+            "削除記録が上限を超えたアカウントの、古い削除記録を消しました"
+        );
     }
     api::sync::purge_sync_bookkeeping(&state.pool).await?;
     api::account::purge_stale_staged_vaults(&state.pool).await?;
@@ -178,6 +200,7 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
     .await?;
     api::passkeys::purge_expired_challenges(&state.pool).await?;
     api::login::purge_expired(&state.pool).await?;
+    api::invites::purge(&state.pool, state.settings.invite_retention).await?;
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)
@@ -194,9 +217,12 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
 ///
 /// - `/api/v1/*`：JSON API
 /// - それ以外：埋め込んだ WebUI（`web/dist`）の静的配信と SPA フォールバック
+///
+/// すべての応答に CSP などのセキュリティヘッダーを付ける（[`security_headers`]）。
 pub fn router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1", api::router())
         .fallback(web::serve)
         .with_state(state)
+        .layer(axum::middleware::from_fn(security_headers::add))
 }

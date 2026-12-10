@@ -219,7 +219,8 @@ pub fn open_vault_key(
 ///
 /// 切り替えをまたいだ同期で、キャッシュの Vault ごとに、どの世代の鍵でラップしたものかが違いうる
 /// （版 2 への切り替えの前後では、Master Key と Account Key が混ざる）。新しい世代から順に試し、
-/// どれでも取り出せなければ候補を試す。照合と記録は [`open_vault_key`] と同じ。
+/// どれでも取り出せなければ候補を試す。Account Key の作り直しのあいだは、Vault の `account_key_id` で
+/// 今か保留の Account Key を選ぶ（ADR 0019 の 8）。照合と記録は [`open_vault_key`] と同じ。
 pub fn open_vault_key_any(
     home: Option<&Home>,
     masters: &Masters,
@@ -227,7 +228,7 @@ pub fn open_vault_key_any(
 ) -> anyhow::Result<SymmetricKey> {
     check_vault_epoch(home, vault)?;
     let mut last = None;
-    for wrap in masters.wrap_keys() {
+    for wrap in masters.wrap_keys_for(vault.account_key_id.as_deref()) {
         match unwrap_vault_key(wrap, vault) {
             Ok(key) => {
                 note_vault_epoch(home, vault);
@@ -726,6 +727,7 @@ mod tests {
                 key_epoch: 1,
                 version: 1,
                 sync_cursor: 1,
+                account_key_id: None,
             },
             vk,
         )
@@ -741,6 +743,7 @@ mod tests {
             key_epoch,
             version: 1,
             sync_cursor: 1,
+            account_key_id: None,
         };
         let long = "x".repeat(128);
         let a = vault_key_id("0123456789ab", &cv(&long, 1, 1));

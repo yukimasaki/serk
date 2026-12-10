@@ -25,8 +25,10 @@ use webauthn_rs::prelude::{
 use zeroize::Zeroizing;
 
 use crate::AppState;
+use crate::api::account::commit_and_checkpoint;
 use crate::api::auth::{AuthUser, verify_auth_key};
-use crate::api::{ApiJson, SecretJson, SecretJsonResponse};
+use crate::api::prf::{ensure_reauthenticated, reauthenticate_passkey_session};
+use crate::api::{ApiJson, ClientCredential, OptionalSecretJson, SecretJson, SecretJsonResponse};
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
 
@@ -41,7 +43,7 @@ const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// パスキーの名前の上限（文字数）。
 const NAME_MAX_CHARS: usize = 100;
 /// 1 つのアカウントに登録できるパスキーの数の上限。
-const MAX_PASSKEYS: i64 = 20;
+pub(crate) const MAX_PASSKEYS: i64 = 20;
 
 const PURPOSE_REGISTER: &str = "register";
 const PURPOSE_STEP_UP: &str = "step_up";
@@ -51,7 +53,7 @@ const PURPOSE_STEP_UP: &str = "step_up";
 // ---------------------------------------------------------------------------
 
 /// 設定した RP。無ければ 503 `passkey_not_configured`（ADR 0015 の 2-1）。
-fn webauthn(state: &AppState) -> ApiResult<&Webauthn> {
+pub(crate) fn webauthn(state: &AppState) -> ApiResult<&Webauthn> {
     state
         .webauthn
         .as_deref()
@@ -59,7 +61,7 @@ fn webauthn(state: &AppState) -> ApiResult<&Webauthn> {
 }
 
 /// 普通のセッションだけを通す（拡張用のセッションは `api::scope` でも断るが、念のため）。
-fn require_full_session(user: &AuthUser) -> ApiResult<()> {
+pub(crate) fn require_full_session(user: &AuthUser) -> ApiResult<()> {
     if user.scope.is_some() {
         return Err(ApiError::Forbidden("out_of_scope"));
     }
@@ -105,18 +107,18 @@ where
     )
 }
 
-fn random_bytes<const N: usize>() -> ApiResult<[u8; N]> {
+pub(crate) fn random_bytes<const N: usize>() -> ApiResult<[u8; N]> {
     let mut out = [0u8; N];
     getrandom::getrandom(&mut out).map_err(|_| ApiError::internal("乱数の取得に失敗しました"))?;
     Ok(out)
 }
 
-fn ttl_ms(d: std::time::Duration) -> i64 {
+pub(crate) fn ttl_ms(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// challenge の状態を保存し、ID を返す。
-async fn store_challenge(
+pub(crate) async fn store_challenge(
     state: &AppState,
     user: &AuthUser,
     purpose: &str,
@@ -151,7 +153,7 @@ async fn store_challenge(
 
 /// challenge の状態を取り出して消す（1 回だけ使える）。無い・切れた・別のセッションのものなら
 /// 400 `invalid_challenge`。
-async fn take_challenge<T: for<'de> Deserialize<'de>>(
+pub(crate) async fn take_challenge<T: for<'de> Deserialize<'de>>(
     state: &AppState,
     user: &AuthUser,
     purpose: &str,
@@ -267,6 +269,25 @@ pub(crate) async fn reserve_second_factor_attempt(
     Ok(())
 }
 
+/// アカウントの 2 つ目の要素がロック中なら 429（数えない。PRF の解錠のログインで使う）。
+pub(crate) async fn ensure_second_factor_not_locked(
+    tx: &mut sqlx::SqliteConnection,
+    user_id: i64,
+) -> ApiResult<()> {
+    let now = now_ms();
+    let until: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT locked_until FROM second_factor_failures WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match until.flatten() {
+        Some(until) if until > now => Err(ApiError::TooManyRequests {
+            retry_after_secs: u64::try_from((until - now) / 1000).unwrap_or(0) + 1,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// 2 つ目の要素が通ったら、失敗の記録を消す。
 pub(crate) async fn reset_second_factor_failures<'e, E>(executor: E, user_id: i64) -> ApiResult<()>
 where
@@ -281,17 +302,28 @@ where
 
 /// パスキーのアサーションを確かめ、合えば署名の回数と最後に使った時刻を記録する。
 ///
-/// 合わなければ `false`（呼ぶ側が失敗を数える）。署名の回数が巻き戻っていれば webauthn-rs が断る。
+/// 合えば確かめたパスキーの行の ID（`webauthn_credentials.id`）、合わなければ `None`（呼ぶ側が失敗を
+/// 数える）。署名の回数が巻き戻っていれば webauthn-rs が断る。
 pub(crate) async fn verify_assertion(
     state: &AppState,
     user_id: i64,
     auth_state: &PasskeyAuthentication,
     credential: &PublicKeyCredential,
-) -> ApiResult<bool> {
+) -> ApiResult<Option<i64>> {
     let webauthn = webauthn(state)?;
     let Ok(result) = webauthn.finish_passkey_authentication(credential, auth_state) else {
-        return Ok(false);
+        return Ok(None);
     };
+    record_assertion(state, user_id, &result).await
+}
+
+/// 確かめたアサーションの署名の回数と最後に使った時刻を、DB の最新の記録と比べてから記録する。
+/// 記録したパスキーの行の ID を返す。確かめているあいだに消された・回数が巻き戻ったなら `None`。
+pub(crate) async fn record_assertion(
+    state: &AppState,
+    user_id: i64,
+    result: &webauthn_rs::prelude::AuthenticationResult,
+) -> ApiResult<Option<i64>> {
     let mut tx = db::begin_write(&state.pool).await?;
     let mut stored = load_passkeys(&mut *tx, user_id).await?;
     let Some(entry) = stored
@@ -299,16 +331,16 @@ pub(crate) async fn verify_assertion(
         .find(|s| s.passkey.cred_id() == result.cred_id())
     else {
         // 確かめているあいだに消されたパスキー。
-        return Ok(false);
+        return Ok(None);
     };
     // challenge を始めたときの記録ではなく、DB の最新の記録と署名の回数を比べる（同じパスキーの
     // 確かめが並んでも、巻き戻った回数を通さない）。どちらも 0 なら比べない（同期するパスキー）。
     let stored_counter = webauthn_rs::prelude::Credential::from(entry.passkey.clone()).counter;
     if (result.counter() > 0 || stored_counter > 0) && result.counter() <= stored_counter {
         tracing::warn!("署名の回数が巻き戻ったパスキーのアサーションを断りました");
-        return Ok(false);
+        return Ok(None);
     }
-    entry.passkey.update_credential(&result);
+    entry.passkey.update_credential(result);
     let json = serde_json::to_string(&entry.passkey)
         .map_err(|_| ApiError::internal("パスキーの記録を保存できませんでした"))?;
     sqlx::query("UPDATE webauthn_credentials SET passkey = ?, last_used_at = ? WHERE id = ?")
@@ -318,7 +350,7 @@ pub(crate) async fn verify_assertion(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(entry.id))
 }
 
 /// パスキーの確かめを始める（アカウントのパスキーを `allowCredentials` にする）。
@@ -449,6 +481,8 @@ pub struct PasskeyInfo {
     pub name: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// このパスキーでの PRF の解錠が有効か（ADR 0017 の 2）。
+    pub prf_enabled: bool,
 }
 
 /// パスキーの一覧。
@@ -458,8 +492,8 @@ pub async fn list(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_full_session(&user)?;
     let passkeys: Vec<PasskeyInfo> = sqlx::query_as(
-        "SELECT id, name, created_at, last_used_at FROM webauthn_credentials
-         WHERE user_id = ? ORDER BY id",
+        "SELECT id, name, created_at, last_used_at, prf_enabled_at IS NOT NULL AS prf_enabled
+         FROM webauthn_credentials WHERE user_id = ? ORDER BY id",
     )
     .bind(user.user_id)
     .fetch_all(&state.pool)
@@ -478,7 +512,7 @@ pub struct RegistrationOptionsRequest {
     pub auth_key: Option<Zeroizing<String>>,
 }
 
-fn optional_secret<'de, D>(d: D) -> Result<Option<Zeroizing<String>>, D::Error>
+pub(crate) fn optional_secret<'de, D>(d: D) -> Result<Option<Zeroizing<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -515,27 +549,36 @@ pub async fn registration_options(
     let webauthn = webauthn(&state)?;
     let existing = load_passkeys(&state.pool, user.user_id).await?;
     let first = existing.is_empty();
-    let mut auth_epoch = None;
-    if first {
+    let auth_epoch = if first {
         let auth_key = req
             .auth_key
             .ok_or(ApiError::Forbidden("reauthentication_required"))?;
-        auth_epoch = Some(verify_auth_key(&state, user.user_id, &auth_key).await?);
+        Some(verify_auth_key(&state, user.user_id, &auth_key).await?)
     } else {
         ensure_session(&state, &state.pool, &user, true).await?;
         if i64::try_from(existing.len()).unwrap_or(i64::MAX) >= MAX_PASSKEYS {
             return Err(ApiError::Conflict("too_many_passkeys"));
         }
-    }
+        // パスキーだけで始めたセッションでは、Auth Key も照らし直す（ADR 0017 の 4）。
+        reauthenticate_passkey_session(&state, &user, req.auth_key.as_ref()).await?
+    };
 
     let (email, handle) = user_handle(&state, user.user_id).await?;
     let exclude: Vec<_> = existing
         .iter()
         .map(|s| s.passkey.cred_id().clone())
         .collect();
-    let (options, reg_state) = webauthn
+    let (mut options, reg_state) = webauthn
         .start_passkey_registration(handle, &email, &email, Some(exclude))
         .map_err(|_| ApiError::internal("パスキーの登録を始められませんでした"))?;
+    // discoverable なクレデンシャルを作れる認証器には作らせる（PRF の解錠は、メールアドレスを聞かずに
+    // 認証器にクレデンシャルを選ばせるため。ADR 0017 の 4）。作れない認証器でも登録できるよう、
+    // `required` にはしない。
+    if let Some(sel) = options.public_key.authenticator_selection.as_mut() {
+        // webauthn-rs は `ResidentKeyRequirement` を公開していないので、JSON の表記から読む。
+        sel.resident_key = serde_json::from_value(serde_json::json!("preferred")).ok();
+        sel.require_resident_key = false;
+    }
     let challenge_id = store_challenge(
         &state,
         &user,
@@ -578,7 +621,7 @@ async fn user_handle(state: &AppState, user_id: i64) -> ApiResult<(String, Uuid)
 #[derive(Deserialize)]
 pub struct RegisterRequest {
     pub challenge_id: String,
-    pub credential: RegisterPublicKeyCredential,
+    pub credential: ClientCredential<RegisterPublicKeyCredential>,
     #[serde(default)]
     pub name: String,
 }
@@ -612,7 +655,7 @@ fn passkey_name(name: &str) -> ApiResult<String> {
 pub async fn register(
     State(state): State<AppState>,
     user: AuthUser,
-    ApiJson(req): ApiJson<RegisterRequest>,
+    SecretJson(req): SecretJson<RegisterRequest>,
 ) -> ApiResult<(StatusCode, SecretJsonResponse<RegisterResponse>)> {
     require_full_session(&user)?;
     let name = passkey_name(&req.name)?;
@@ -636,20 +679,13 @@ pub async fn register(
         return Err(ApiError::Conflict("registration_state_changed"));
     }
     ensure_session(&state, &mut *tx, &user, !first).await?;
-    if first {
-        // 照らし直したあとにパスワードが変わっていれば、古いパスワードで照らした結果のまま確定しない
-        // （ADR 0016 の 2-3）。この版より前に始めた challenge（世代を持たない）も、やり直させる。
-        let expected = challenge
-            .auth_epoch
-            .ok_or(ApiError::Conflict("credentials_changed"))?;
-        crate::api::auth::ensure_auth_epoch(
-            &mut *tx,
-            user.user_id,
-            expected,
-            ApiError::Conflict("credentials_changed"),
-        )
-        .await?;
+    // 照らし直したあとにパスワードが変わっていれば、古いパスワードで照らした結果のまま確定しない
+    // （ADR 0016 の 2-3）。最初の登録で、この版より前に始めた challenge（世代を持たない）も、やり直させる。
+    // パスキーだけで始めたセッションの 2 つ目からの登録も、始めたときに照らした世代と照らす（ADR 0017 の 4）。
+    if first && challenge.auth_epoch.is_none() {
+        return Err(ApiError::Conflict("credentials_changed"));
     }
+    ensure_reauthenticated(&mut *tx, &user, challenge.auth_epoch).await?;
     if count >= MAX_PASSKEYS {
         return Err(ApiError::Conflict("too_many_passkeys"));
     }
@@ -706,6 +742,7 @@ pub async fn register(
                 name,
                 created_at: now,
                 last_used_at: None,
+                prf_enabled: false,
             },
             recovery_codes,
             revoked_sessions,
@@ -745,16 +782,31 @@ pub async fn rename(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// パスキーを消す（step-up が要る）。最後の 1 つなら、復旧コードも消す（2 つ目の要素を求めない
-/// アカウントに戻る）。
+/// 本文の省ける要求（パスキーだけで始めたセッションでだけ、Auth Key を付ける。ADR 0017 の 4）。
+#[derive(Deserialize, Default)]
+pub struct ReauthBody {
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub current_auth_key: Option<Zeroizing<String>>,
+}
+
+/// パスキーを消す（step-up が要る。パスキーだけで始めたセッションでは Auth Key も）。最後の 1 つなら、
+/// 復旧コードも消す（2 つ目の要素を求めないアカウントに戻る）。
+///
+/// そのパスキーで始めたセッション（拡張用も）を同じトランザクションで失効させ、PRF のラップを WAL に
+/// 残さないよう、コミットのあとに WAL を切り詰める（ADR 0017 の 6）。
 pub async fn delete(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<i64>,
+    OptionalSecretJson(body): OptionalSecretJson<ReauthBody>,
 ) -> ApiResult<StatusCode> {
     require_full_session(&user)?;
+    let body = body.unwrap_or_default();
+    let epoch =
+        reauthenticate_passkey_session(&state, &user, body.current_auth_key.as_ref()).await?;
     let mut tx = user.begin_write(&state).await?;
     ensure_session(&state, &mut *tx, &user, true).await?;
+    ensure_reauthenticated(&mut *tx, &user, epoch).await?;
     let res = sqlx::query("DELETE FROM webauthn_credentials WHERE id = ? AND user_id = ?")
         .bind(id)
         .bind(user.user_id)
@@ -763,6 +815,7 @@ pub async fn delete(
     if res.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
+    revoke_sessions_of_credential(&mut tx, user.user_id, id, &user.session_id).await?;
     if passkey_count(&mut *tx, user.user_id).await? == 0 {
         sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?")
             .bind(user.user_id)
@@ -773,8 +826,37 @@ pub async fn delete(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
+    commit_and_checkpoint(&state, tx, "パスキーの削除").await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// そのパスキーで始めたセッション（`sessions.login_credential_id`。拡張用も）を失効させ、そのパスキーで
+/// 承認してまだ受け取られていないログインを消す（ADR 0017 の 6。パスキーの削除と PRF の無効）。
+///
+/// 操作をしたセッション（`keep_session_id`）は残す。そのセッションは、この操作のために step-up（パスキーだけで
+/// 始めたセッションなら Auth Key も）を通っている。
+pub(crate) async fn revoke_sessions_of_credential(
+    tx: &mut sqlx::SqliteConnection,
+    user_id: i64,
+    credential_row_id: i64,
+    keep_session_id: &str,
+) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = ?
+         WHERE user_id = ? AND login_credential_id = ? AND id != ? AND revoked_at IS NULL",
+    )
+    .bind(now_ms())
+    .bind(user_id)
+    .bind(credential_row_id)
+    .bind(keep_session_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM pending_logins WHERE user_id = ? AND approved_credential_id = ?")
+        .bind(user_id)
+        .bind(credential_row_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -808,7 +890,7 @@ pub async fn step_up_options(
 #[derive(Deserialize)]
 pub struct StepUpRequest {
     pub challenge_id: String,
-    pub credential: PublicKeyCredential,
+    pub credential: ClientCredential<PublicKeyCredential>,
 }
 
 /// パスキーで確かめ、このセッションに 2 つ目の要素を確かめた時刻を入れる。合わなければ 403
@@ -816,7 +898,7 @@ pub struct StepUpRequest {
 pub async fn step_up(
     State(state): State<AppState>,
     user: AuthUser,
-    ApiJson(req): ApiJson<StepUpRequest>,
+    SecretJson(req): SecretJson<StepUpRequest>,
 ) -> ApiResult<StatusCode> {
     require_full_session(&user)?;
     // 有効な challenge を取り出してから、確かめる直前に試行の枠を取る（切れた・置き換わった
@@ -824,7 +906,10 @@ pub async fn step_up(
     let auth_state: PasskeyAuthentication =
         take_challenge(&state, &user, PURPOSE_STEP_UP, &req.challenge_id).await?;
     begin_second_factor_attempt(&state, user.user_id).await?;
-    if !verify_assertion(&state, user.user_id, &auth_state, &req.credential).await? {
+    if verify_assertion(&state, user.user_id, &auth_state, &req.credential)
+        .await?
+        .is_none()
+    {
         return Err(ApiError::Forbidden("second_factor_failed"));
     }
     reset_second_factor_failures(&state.pool, user.user_id).await?;
@@ -853,10 +938,15 @@ pub struct RecoveryCodes {
 pub async fn regenerate_recovery_codes(
     State(state): State<AppState>,
     user: AuthUser,
+    OptionalSecretJson(body): OptionalSecretJson<ReauthBody>,
 ) -> ApiResult<SecretJsonResponse<RecoveryCodes>> {
     require_full_session(&user)?;
+    let body = body.unwrap_or_default();
+    let epoch =
+        reauthenticate_passkey_session(&state, &user, body.current_auth_key.as_ref()).await?;
     let mut tx = user.begin_write(&state).await?;
     ensure_session(&state, &mut *tx, &user, true).await?;
+    ensure_reauthenticated(&mut *tx, &user, epoch).await?;
     if passkey_count(&mut *tx, user.user_id).await? == 0 {
         return Err(ApiError::Conflict("no_passkeys"));
     }
@@ -881,13 +971,18 @@ pub async fn recovery_codes_status(
 
 /// 切れた challenge を消す（定期処理）。
 pub async fn purge_expired_challenges(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> {
-    Ok(
-        sqlx::query("DELETE FROM webauthn_challenges WHERE expires_at <= ?")
-            .bind(now_ms())
-            .execute(pool)
-            .await?
-            .rows_affected(),
-    )
+    let now = now_ms();
+    let session = sqlx::query("DELETE FROM webauthn_challenges WHERE expires_at <= ?")
+        .bind(now)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    let unlock = sqlx::query("DELETE FROM passkey_unlock_challenges WHERE expires_at <= ?")
+        .bind(now)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(session + unlock)
 }
 
 #[cfg(test)]

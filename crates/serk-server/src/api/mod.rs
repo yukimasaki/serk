@@ -1,11 +1,15 @@
 //! `/api/v1` 配下の JSON API。
 
 pub mod account;
+pub mod account_key;
 pub mod auth;
+pub mod invites;
 pub mod items;
 pub mod login;
 mod page;
 pub mod passkeys;
+pub mod prf;
+pub mod quota;
 pub mod rotation;
 pub mod scope;
 pub mod sync;
@@ -27,7 +31,10 @@ pub fn router() -> Router<AppState> {
         .route("/health", get(health))
         .route("/auth/register", post(auth::register))
         .route("/auth/kdf-params", post(auth::kdf_params))
-        .route("/auth/registration-params", get(auth::registration_params))
+        .route(
+            "/auth/registration-params",
+            get(auth::registration_params).post(invites::check_registration),
+        )
         .route(
             "/account/master-kdf",
             get(account::get_master_kdf)
@@ -50,6 +57,14 @@ pub fn router() -> Router<AppState> {
             post(account::stage_key_hierarchy_vaults)
                 .delete(account::clear_key_hierarchy_staged_vaults)
                 .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
+            "/account/account-key/rotation",
+            post(account_key::begin).delete(account_key::abort),
+        )
+        .route(
+            "/account/account-key/rotation/finalize",
+            post(account_key::finalize),
         )
         .route(
             "/account",
@@ -78,6 +93,14 @@ pub fn router() -> Router<AppState> {
             "/account/passkeys/{id}",
             axum::routing::patch(passkeys::rename).delete(passkeys::delete),
         )
+        .route(
+            "/account/passkeys/{id}/prf/options",
+            post(prf::enable_options),
+        )
+        .route(
+            "/account/passkeys/{id}/prf",
+            axum::routing::put(prf::enable).delete(prf::disable),
+        )
         .route("/account/step-up/options", post(passkeys::step_up_options))
         .route("/account/step-up", post(passkeys::step_up))
         .route(
@@ -88,6 +111,8 @@ pub fn router() -> Router<AppState> {
         .route("/auth/login/passkey/options", post(login::passkey_options))
         .route("/auth/login/passkey", post(login::passkey_login))
         .route("/auth/login/recovery", post(login::recovery_login))
+        .route("/auth/passkey-unlock/options", post(prf::unlock_options))
+        .route("/auth/passkey-unlock", post(prf::unlock))
         .route("/auth/login/poll", post(login::poll))
         .route("/auth/login/approvals/lookup", post(login::approval_lookup))
         .route(
@@ -261,6 +286,93 @@ where
         let value =
             serde_json::from_slice(&buf).map_err(|_| ApiError::BadRequest("invalid_json"))?;
         Ok(Self(value))
+    }
+}
+
+/// 本文が空なら `None`、あれば [`SecretJson`] と同じく読む（本文を付けない古いクライアントの要求を
+/// 通しつつ、パスキーだけで始めたセッションの Auth Key を受け取るため。ADR 0017 の 4）。
+pub struct OptionalSecretJson<T>(pub Option<T>);
+
+impl<S, T> FromRequest<S> for OptionalSecretJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let empty = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "0")
+            || (!req.headers().contains_key(header::CONTENT_TYPE)
+                && !req.headers().contains_key(header::TRANSFER_ENCODING)
+                && !req.headers().contains_key(header::CONTENT_LENGTH));
+        if empty {
+            return Ok(Self(None));
+        }
+        let SecretJson(value) = SecretJson::<T>::from_request(req, state).await?;
+        Ok(Self(Some(value)))
+    }
+}
+
+/// クライアントから受け取る WebAuthn のクレデンシャル（登録とアサーション）。
+///
+/// クライアントの拡張の結果（`clientExtensionResults`）に PRF の値（`prf.results`）が入っていれば、
+/// 読まずに断る（400 `invalid_json`。ログにも残さない）。PRF の値はサーバに送らない決まりで（ADR 0017 の
+/// 6）、クライアントの誤りを早く見つけるため。webauthn-rs の型は知らない拡張を黙って捨てるので、
+/// 型に読む前に確かめる。
+///
+/// 確かめるときに PRF の値を写さないよう、クレデンシャルの JSON は本文のバッファから借りたまま
+/// （`RawValue`）読み、値は読み飛ばす（`IgnoredAny`）。本文から借りるので、[`SecretJson`]（ゼロ化する
+/// バッファから `from_slice` で読む）の中でだけ使う。
+pub struct ClientCredential<T>(pub T);
+
+impl<T> std::ops::Deref for ClientCredential<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<'de, T: DeserializeOwned> serde::Deserialize<'de> for ClientCredential<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error as _, IgnoredAny};
+
+        #[derive(serde::Deserialize)]
+        struct Prf {
+            #[serde(default)]
+            results: Option<IgnoredAny>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Extensions {
+            #[serde(default)]
+            prf: Option<Prf>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Probe {
+            #[serde(default, rename = "clientExtensionResults")]
+            client: Option<Extensions>,
+            #[serde(default)]
+            extensions: Option<Extensions>,
+        }
+
+        let raw: &'de serde_json::value::RawValue = serde::Deserialize::deserialize(d)?;
+        let probe: Probe =
+            serde_json::from_str(raw.get()).map_err(|_| D::Error::custom("invalid_credential"))?;
+        let has_prf_results = [probe.client, probe.extensions]
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.prf)
+            .any(|p| p.results.is_some());
+        if has_prf_results {
+            return Err(D::Error::custom("prf_results"));
+        }
+        serde_json::from_str(raw.get())
+            .map(Self)
+            .map_err(|_| D::Error::custom("invalid_credential"))
     }
 }
 

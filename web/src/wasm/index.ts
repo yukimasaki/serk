@@ -13,6 +13,7 @@ import init, {
   generate_secret_key,
   master_kdf_cost_min,
   parse_secret_key,
+  prf_unlock_input,
   totp_code,
 } from "./pkg/serk_wasm.js";
 
@@ -26,6 +27,7 @@ export {
   generate_secret_key,
   master_kdf_cost_min,
   parse_secret_key,
+  prf_unlock_input,
   totp_code,
 };
 

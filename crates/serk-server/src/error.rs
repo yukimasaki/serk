@@ -29,8 +29,17 @@ pub enum ApiError {
     RotationIncomplete {
         missing: Vec<String>,
     },
+    /// Account Key の作り直しの確定で、まだ保留の Account Key でラップしていない Vault（ADR 0019 の 1）。
+    AccountKeyRotationIncomplete {
+        remaining: Vec<String>,
+    },
     /// 本文が大きすぎる。
     PayloadTooLarge,
+    /// アカウントの保存の上限（アイテムの数・バイト数）を超える（#192）。`limit` は超えた上限。
+    QuotaExceeded {
+        code: &'static str,
+        limit: u64,
+    },
     /// 本文が JSON ではない（`Content-Type`）。
     UnsupportedMediaType,
     /// 差分同期のカーソルがサーバの値より先にある（全件を取り直す）。
@@ -114,9 +123,20 @@ impl IntoResponse for ApiError {
                 StatusCode::CONFLICT,
                 serde_json::json!({ "error": "rotation_incomplete", "missing": missing }),
             ),
+            Self::AccountKeyRotationIncomplete { remaining } => (
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "account_key_rotation_incomplete",
+                    "remaining": remaining,
+                }),
+            ),
             Self::PayloadTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 serde_json::json!({ "error": "payload_too_large" }),
+            ),
+            Self::QuotaExceeded { code, limit } => (
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": code, "limit": limit }),
             ),
             Self::UnsupportedMediaType => (
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,

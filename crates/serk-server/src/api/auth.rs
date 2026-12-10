@@ -25,6 +25,7 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::AppState;
+use crate::api::invites;
 use crate::api::scope::{self, MAX_SCOPE_VAULTS, ScopedVault};
 use crate::api::{ApiJson, SecretJson, SecretJsonResponse, validate_id};
 use crate::config::Argon2Cost;
@@ -135,6 +136,9 @@ impl MasterKdfDto {
     }
 }
 
+/// メールアドレスを正規化する（前後の空白を除き、小文字にする）。ログイン・`kdf-params`・管理者の
+/// サブコマンドなど、登録済みのアカウントを引くときに使う。前からある緩い検査のままにし、
+/// [`normalize_new_email`] の厳しい検査を入れる前に登録したアカウントも引けるようにする。
 pub fn normalize_email(email: &str) -> ApiResult<String> {
     let email = email.trim().to_lowercase();
     let valid = email.len() <= 254
@@ -147,6 +151,51 @@ pub fn normalize_email(email: &str) -> ApiResult<String> {
     } else {
         Err(ApiError::BadRequest("invalid_email"))
     }
+}
+
+/// 新しく保存するメールアドレス（登録とメールアドレスの変更）を正規化し、厳しく確かめる（#193）。
+///
+/// 制御文字（端末のエスケープシーケンス）と書式文字（表示の向きや幅を変える文字）は断る。管理者の
+/// サブコマンドが端末に出し、パスキーの認証器の画面にも出るため。`@` は 1 つだけ、ドメインのラベルは
+/// 空にしない。
+pub fn normalize_new_email(email: &str) -> ApiResult<String> {
+    let email = normalize_email(email)?;
+    let valid = email.split_once('@').is_some_and(|(_, domain)| {
+        !domain.contains('@') && domain.split('.').all(|label| !label.is_empty())
+    }) && !email.chars().any(|c| c.is_control() || is_format_char(c));
+    if valid {
+        Ok(email)
+    } else {
+        Err(ApiError::BadRequest("invalid_email"))
+    }
+}
+
+/// Unicode の書式文字（一般カテゴリ Cf）。
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 fn decode_b64(value: &str, what: &'static str) -> ApiResult<Vec<u8>> {
@@ -569,8 +618,31 @@ pub struct RegisterRequest {
     /// base64url の Auth Key（32 バイト）。
     #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
     pub auth_key: Zeroizing<String>,
+    /// 招待コード（招待制のサーバで必須。ADR 0016 の 1-2）。
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub invite_code: Option<Zeroizing<String>>,
 }
 
+/// 省いてよい秘密の文字列（読んだバッファを残さない）。
+fn optional_secret<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Secret(
+        #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")] Zeroizing<String>,
+    );
+    Ok(Option::<Secret>::deserialize(deserializer)?.map(|s| s.0))
+}
+
+/// `POST /auth/register`。
+///
+/// 登録の試みは、送り元ごとに数えて絞る（#190 の `register_limiter`）。
+///
+/// 招待制のサーバ（ADR 0016 の 1-2）では、検証子の計算の**前**に、送り元ごとの無効なコードの回数と
+/// コードが有効かを確かめ（合わなければ 403 `invite_invalid`）、ユーザーを挿入するのと同じ書き込みの
+/// トランザクションでもう一度確かめて使用済みにする。メールアドレスの重複（409 `email_taken`）で
+/// 戻したときは、コードも使われないまま残る。検証子の計算の枠のうち、登録が同時に使える数にも上限を
+/// 置く（ログインのための枠を空けておく）。
 pub async fn register(
     State(state): State<AppState>,
     source: ClientSource,
@@ -582,7 +654,7 @@ pub async fn register(
     let source_guard = state
         .register_limiter
         .begin(&source, state.settings.register_limits())?;
-    let email = normalize_email(&req.email)?;
+    let email = normalize_new_email(&req.email)?;
     let salt = decode_b64(&req.kdf.salt, "invalid_kdf_params")?;
     let client_cost = Argon2Cost {
         memory_kib: req.kdf.memory_kib,
@@ -606,12 +678,34 @@ pub async fn register(
         _ => return Err(ApiError::Conflict("kdf_target_changed")),
     };
     let auth_key = decode_auth_key(&req.auth_key)?;
+    let invite_code = if state.settings.invite_only {
+        let Some(code) = req.invite_code.as_ref() else {
+            return Err(ApiError::Forbidden("invite_required"));
+        };
+        if !invites::verify(&state, &source, &state.pool, code, &email).await? {
+            return Err(ApiError::Forbidden("invite_invalid"));
+        }
+        Some(code)
+    } else {
+        None
+    };
+    // 登録が同時に使える計算の枠（ログインのための枠を空けておく。ADR 0016 の 1-2）。空きが無ければ 503。
+    let registration_permit = match &state.registration_slots {
+        Some(slots) => Some(
+            slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ApiError::Busy)?,
+        ),
+        None => None,
+    };
     let NewVerifier {
         verifier,
         verifier_salt,
         cost,
         added_layers,
     } = new_verifier(&state, auth_key, Some(source_guard)).await?;
+    drop(registration_permit);
     // アカウントを外に示す ID（ADR 0016 の 3-3）。登録で作り、変えない。
     let public_id = random_bytes::<{ db::PUBLIC_ID_LEN }>()?;
 
@@ -619,6 +713,12 @@ pub async fn register(
     // 処理（`db::pinned_verifier_layers`）と直列になり、古い並びの検証子を挿入しない。
     let mut tx = db::begin_write(&state.pool).await?;
     ensure_layers_current(&state, &mut *tx).await?;
+    // 確かめたあとに使われた・取り消された・期限が切れたコードを通さない。
+    if let Some(code) = invite_code
+        && !invites::consume(&mut tx, code, &email).await?
+    {
+        return Err(ApiError::Forbidden("invite_invalid"));
+    }
     // 消したアカウントの `id` を使い直さない（ADR 0016 の 2-3）。メールアドレスが重なって挿入に
     // 失敗したら、記録ごと巻き戻る。
     let user_id = db::next_user_id(&mut tx).await?;
@@ -680,10 +780,16 @@ pub struct RegistrationParams {
 /// 新しく登録するときの第 2 段の目標を返す（ADR 0012 の 3 節）。
 ///
 /// サーバ全体で 1 つの値で、メールアドレスを受け取らないので、アカウントの有無とは関係が無い。
+///
+/// 招待制のサーバでは 403 `invite_required` を返す。クライアントは招待コードを聞き、
+/// `POST /auth/registration-params` で確かめる（[`invites::check_registration`]）。
 pub async fn registration_params(
     State(state): State<AppState>,
 ) -> ApiResult<Json<RegistrationParams>> {
     ensure_signups_allowed(&state)?;
+    if state.settings.invite_only {
+        return Err(ApiError::Forbidden("invite_required"));
+    }
     Ok(Json(RegistrationParams {
         master_kdf_target: state.settings.kdf_target.map(CostDto::from),
     }))
@@ -691,7 +797,7 @@ pub async fn registration_params(
 
 /// 登録を閉じている（`SERK_SIGNUPS_ALLOWED=false`）なら、403 `registration_closed` で断る。
 /// 鍵の検証（Argon2id）やメールアドレスの検査より前に断り、登録済みかどうかも答えない。
-fn ensure_signups_allowed(state: &AppState) -> ApiResult<()> {
+pub(crate) fn ensure_signups_allowed(state: &AppState) -> ApiResult<()> {
     if state.settings.signups_allowed {
         Ok(())
     } else {
@@ -853,7 +959,15 @@ pub async fn login(
     // セッションを作らない。ADR 0016 の 2-3）、ほかの失敗と同じ 401 にする。
     ensure_auth_epoch(&mut *tx, user_id, auth_epoch, ApiError::Unauthorized).await?;
     if crate::api::passkeys::passkey_count(&mut *tx, user_id).await? == 0 {
-        let tokens = insert_session(&state, &mut *tx, user_id, &device_name, None).await?;
+        let tokens = insert_session(
+            &state,
+            &mut *tx,
+            user_id,
+            &device_name,
+            None,
+            LoginInfo::AUTH_KEY,
+        )
+        .await?;
         tx.commit().await?;
         state.login_limiter.reset(&email);
         return Ok(SecretJsonResponse(tokens).into_response());
@@ -869,12 +983,46 @@ pub async fn login(
 /// 普通のセッションを作り、トークンを返す。
 ///
 /// `second_factor_at` は、2 つ目の要素を通って作るセッションなら、その時刻（ADR 0015 の 4）。
+/// セッションをどう始めたか（ADR 0017 の 4・6。`sessions.login_method`・`login_credential_id`）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoginInfo {
+    /// `auth_key`（Auth Key で始めた）か `passkey_prf`（PRF のパスキーだけで始めた）。
+    pub method: &'static str,
+    /// 始めるときに確かめたパスキー（`webauthn_credentials.id`）。復旧コードで始めた・パスキーを
+    /// 確かめていないなら `None`。
+    pub credential_id: Option<i64>,
+}
+
+impl LoginInfo {
+    pub(crate) const AUTH_KEY: Self = Self {
+        method: "auth_key",
+        credential_id: None,
+    };
+
+    /// Auth Key に加えて、パスキーで確かめて始めた。
+    pub(crate) fn with_passkey(credential_id: i64) -> Self {
+        Self {
+            method: "auth_key",
+            credential_id: Some(credential_id),
+        }
+    }
+
+    /// PRF のパスキーだけで始めた。
+    pub(crate) fn passkey_prf(credential_id: i64) -> Self {
+        Self {
+            method: "passkey_prf",
+            credential_id: Some(credential_id),
+        }
+    }
+}
+
 pub(crate) async fn insert_session<'e, E>(
     state: &AppState,
     executor: E,
     user_id: i64,
     device_name: &str,
     second_factor_at: Option<i64>,
+    login: LoginInfo,
 ) -> ApiResult<TokenResponse>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -885,8 +1033,8 @@ where
     sqlx::query(
         "INSERT INTO sessions (id, user_id, device_name, access_token_hash, access_expires_at,
                                refresh_token_hash, refresh_expires_at, created_at, last_used_at,
-                               second_factor_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               second_factor_at, login_method, login_credential_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(user_id)
@@ -898,6 +1046,8 @@ where
     .bind(now)
     .bind(now)
     .bind(second_factor_at)
+    .bind(login.method)
+    .bind(login.credential_id)
     .execute(executor)
     .await
     .map_err(second_factor_refused)?;
@@ -1112,10 +1262,13 @@ pub async fn issue_extension_session(
             None => {}
         }
     }
+    // 元のセッションを始めたパスキーを写す（そのパスキーを消したら、拡張用のセッションも失効させる。
+    // ADR 0017 の 4）。
     sqlx::query(
         "INSERT INTO sessions (id, user_id, device_name, kind, access_token_hash, access_expires_at,
-                               refresh_token_hash, refresh_expires_at, created_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               refresh_token_hash, refresh_expires_at, created_at, last_used_at,
+                               login_credential_id)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, login_credential_id FROM sessions WHERE id = ?",
     )
     .bind(&session_id)
     .bind(user.user_id)
@@ -1127,6 +1280,7 @@ pub async fn issue_extension_session(
     .bind(tokens.refresh_expires_at)
     .bind(now)
     .bind(now)
+    .bind(&user.session_id)
     .execute(&mut *tx)
     .await?;
     for (vault_id, generation) in &scope {
@@ -1161,6 +1315,10 @@ pub struct SessionInfo {
     pub kind: String,
     pub created_at: i64,
     pub last_used_at: i64,
+    /// `auth_key`（Auth Key で始めた）か `passkey_prf`（PRF のパスキーだけで始めた。ADR 0017 の 4）。
+    pub login_method: String,
+    /// 始めるときに確かめたパスキー（`webauthn_credentials.id`）。無ければ `null`。
+    pub login_credential_id: Option<i64>,
     #[sqlx(skip)]
     pub current: bool,
 }
@@ -1171,7 +1329,8 @@ pub async fn list_sessions(
     user: AuthUser,
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut sessions: Vec<SessionInfo> = sqlx::query_as(
-        "SELECT id, device_name, kind, created_at, last_used_at FROM sessions
+        "SELECT id, device_name, kind, created_at, last_used_at, login_method, login_credential_id
+         FROM sessions
          WHERE user_id = ? AND revoked_at IS NULL AND refresh_expires_at > ?
          ORDER BY created_at",
     )
@@ -1265,7 +1424,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let tokens = insert_session(&state, &pool, 7, "test", None)
+        let tokens = insert_session(&state, &pool, 7, "test", None, LoginInfo::AUTH_KEY)
             .await
             .unwrap();
         let user = AuthUser {
@@ -1297,6 +1456,28 @@ mod tests {
             user.begin_write(&state).await,
             Err(ApiError::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn new_emails_are_checked_strictly() {
+        assert_eq!(
+            normalize_new_email("  Alice@Example.COM ").ok().as_deref(),
+            Some("alice@example.com")
+        );
+        for bad in [
+            "a\u{1b}[31m@example.com",
+            "a\u{0}b@example.com",
+            "a\u{202e}b@example.com",
+            "a\u{61c}b@example.com",
+            "a\u{e0041}b@example.com",
+            "a@b@example.com",
+            "a@example..com",
+            "a@.example.com",
+        ] {
+            assert!(normalize_new_email(bad).is_err(), "{bad:?}");
+            // 登録済みのアカウントを引く正規化は、前のまま通す（ログインできなくしない）。
+            assert!(normalize_email(bad).is_ok(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -21,9 +21,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
-use crate::api::account::check_wrapping_key;
+use crate::api::account::{WrapWrite, check_wrapping_key};
 use crate::api::auth::AuthUser;
 use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
+use crate::api::quota;
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -42,10 +43,13 @@ pub struct Vault {
     pub sync_cursor: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Vault Key をラップした Account Key の ID（ADR 0019 の 1）。鍵の階層の版 1 のアカウントでは `null`。
+    /// Account Key の作り直しのあいだは、今の ID か保留の ID のどちらか。
+    pub account_key_id: Option<String>,
 }
 
 pub(crate) const VAULT_COLUMNS: &str = "id, encrypted_metadata, wrapped_key, generation, key_epoch, version, sync_cursor, created_at, \
-     updated_at";
+     updated_at, account_key_id";
 
 /// アカウントあたりの Vault の数の上限。第 2 段の切り替え（ADR 0012 の 5 節）は全 Vault のラップを
 /// 1 つの要求で送るので、その本文の大きさ（`account::SWITCH_BODY_LIMIT`）を決めるために置く。
@@ -100,9 +104,9 @@ pub(crate) async fn fetch_vault(
     user_id: i64,
     vault_id: &str,
 ) -> ApiResult<Vault> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {VAULT_COLUMNS} FROM vaults WHERE user_id = ? AND id = ?"
-    ))
+    )))
     .bind(user_id)
     .bind(vault_id)
     .fetch_optional(&mut **tx)
@@ -162,10 +166,10 @@ pub async fn list(
     let upto = plan_page(&candidates, false, max_changes, max_bytes);
     let last = upto.or(candidates.last().map(|c| c.seq)).unwrap_or(q.after);
 
-    let vaults: Vec<Vault> = sqlx::query_as(&format!(
+    let vaults: Vec<Vault> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {VAULT_COLUMNS} FROM vaults
          WHERE user_id = ? AND sync_cursor > ? AND sync_cursor <= ? ORDER BY sync_cursor"
-    ))
+    )))
     .bind(user.user_id)
     .bind(q.after)
     .bind(last)
@@ -208,9 +212,10 @@ pub async fn create(
 
     // 世代の照合は、書き込みと同じトランザクションの中で行う（切り替えと直列にする。ADR 0012 の 5-1）。
     let mut tx = user.begin_write(&state).await?;
-    check_wrapping_key(
+    let account_key_id = check_wrapping_key(
         &mut tx,
         user.user_id,
+        WrapWrite::CreateVault,
         req.master_key_generation,
         req.key_hierarchy,
         req.account_key_id.as_deref(),
@@ -223,12 +228,13 @@ pub async fn create(
     if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_VAULTS_PER_ACCOUNT {
         return Err(ApiError::Conflict("too_many_vaults"));
     }
+    let before = quota::usage(&mut tx, user.user_id).await?;
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     let now = now_ms();
     let inserted = sqlx::query(
         "INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, generation, version,
-                             sync_cursor, data_bytes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             sync_cursor, data_bytes, created_at, updated_at, account_key_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(user.user_id)
     .bind(&req.id)
@@ -240,6 +246,7 @@ pub async fn create(
     .bind(byte_len(&req.encrypted_metadata) + byte_len(&req.wrapped_key))
     .bind(now)
     .bind(now)
+    .bind(&account_key_id)
     .execute(&mut *tx)
     .await;
     match inserted {
@@ -249,6 +256,7 @@ pub async fn create(
         }
         Err(e) => return Err(e.into()),
     }
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let vault = fetch_vault(&mut tx, user.user_id, &req.id).await?;
     tx.commit().await?;
     Ok(with_etag(vault.version, StatusCode::CREATED, vault))
@@ -317,6 +325,7 @@ pub async fn update(
         check_wrapping_key(
             &mut tx,
             user.user_id,
+            WrapWrite::UpdateVault,
             req.master_key_generation,
             req.key_hierarchy,
             req.account_key_id.as_deref(),
@@ -330,6 +339,7 @@ pub async fn update(
         });
     }
     check_key_epoch(req.key_epoch, current.key_epoch)?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     sqlx::query(
         "UPDATE vaults
@@ -355,6 +365,7 @@ pub async fn update(
     .bind(&vault_id)
     .execute(&mut *tx)
     .await?;
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     tx.commit().await?;
     Ok(with_etag(vault.version, StatusCode::OK, vault))
@@ -383,6 +394,9 @@ pub async fn delete(
         .sync_cursor
         .ok_or(ApiError::BadRequest("sync_cursor_required"))?;
     let mut tx = user.begin_write(&state).await?;
+    // 中のアイテムと履歴ごと完全に消す（ゴミ箱を通らない）ので、パスキーのあるアカウントには step-up を
+    // 求める（#193、ADR 0015 の 4）。
+    crate::api::account::ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     let current = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if current.version != expected || current.sync_cursor != expected_cursor {
         return Err(ApiError::VaultConflict {
@@ -413,6 +427,7 @@ pub async fn delete(
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    quota::cap_tombstones(&mut tx, user.user_id, state.settings.account_item_limit).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -425,15 +440,17 @@ mod tests {
     #[tokio::test]
     async fn list_boundary_query_reads_only_the_covering_index() {
         let pool = crate::db::connect_in_memory().await.unwrap();
-        let plan: Vec<(i64, i64, i64, String)> =
-            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", list_boundary_query()))
-                .bind(ROW_OVERHEAD)
-                .bind(1)
-                .bind(0)
-                .bind(10)
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {}",
+            list_boundary_query()
+        )))
+        .bind(ROW_OVERHEAD)
+        .bind(1)
+        .bind(0)
+        .bind(10)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
         assert!(
             detail

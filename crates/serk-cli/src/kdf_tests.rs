@@ -213,10 +213,7 @@ fn committed_candidate_opens_the_cache_offline_after_a_crash() {
     let dto = masterkdf::dto_of(&params);
     f.home
         .update_master_kdf(|a| {
-            a.kdf_candidate = Some(KdfCandidate {
-                expected_generation: 0,
-                master_kdf: dto.clone(),
-            });
+            a.kdf_candidate = Some(KdfCandidate::v1(0, dto.clone()));
             Ok(())
         })
         .unwrap();
@@ -271,10 +268,7 @@ fn uncommitted_candidate_is_dropped_and_the_old_generation_still_opens() {
     let params = serk_core::MasterKdfParams::generate(target_cost()).unwrap();
     f.home
         .update_master_kdf(|a| {
-            a.kdf_candidate = Some(KdfCandidate {
-                expected_generation: 0,
-                master_kdf: masterkdf::dto_of(&params),
-            });
+            a.kdf_candidate = Some(KdfCandidate::v1(0, masterkdf::dto_of(&params)));
             Ok(())
         })
         .unwrap();

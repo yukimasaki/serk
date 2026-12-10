@@ -15,6 +15,8 @@
 //!   同じ ID で作り直した Vault（別の Vault Key）に、古い鍵で暗号化したアイテムを入れさせない
 //! - 作成と更新では、暗号化に使った鍵の世代（`key_epoch`）も照合する。ローテーションで
 //!   替わる前の Vault Key で暗号化したアイテムを入れさせない（ADR 0013）
+//! - 作成と更新は、アカウントの保存の上限（アイテムの数・バイト数）を照らす（[`quota`]、#192）。
+//!   超えれば 409（`item_limit_exceeded` / `storage_limit_exceeded`）
 //! - 暗号文は 1 つにつき [`MAX_ITEM_ENVELOPE_LEN`] まで。更新は暗号文を 2 つ送るので、
 //!   本文の上限を作成の倍にしてある（[`CREATE_BODY_LIMIT`] / [`UPDATE_BODY_LIMIT`]）
 
@@ -28,6 +30,7 @@ use sqlx::{Sqlite, Transaction};
 use crate::AppState;
 use crate::api::auth::AuthUser;
 use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
+use crate::api::quota;
 use crate::api::vaults::{byte_len, check_key_epoch, vault_key_state, vault_pk};
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
@@ -92,9 +95,9 @@ async fn item_state(
 }
 
 async fn fetch_item(tx: &mut Transaction<'_, Sqlite>, item_pk: i64) -> ApiResult<Item> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ITEM_COLUMNS} FROM items i JOIN vaults v ON v.pk = i.vault_pk WHERE i.pk = ?"
-    ))
+    )))
     .bind(item_pk)
     .fetch_optional(&mut **tx)
     .await?
@@ -185,21 +188,22 @@ pub async fn list(
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     // 索引（`items_vault_version`）だけからページの終わりを決める。
     let limit = i64::try_from(max_changes.saturating_add(1)).unwrap_or(i64::MAX);
-    let candidates: Vec<Candidate> = sqlx::query_as(&list_boundary_query(filter))
-        .bind(ROW_OVERHEAD)
-        .bind(vpk)
-        .bind(q.after)
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await?;
+    let candidates: Vec<Candidate> =
+        sqlx::query_as(sqlx::AssertSqlSafe(list_boundary_query(filter)))
+            .bind(ROW_OVERHEAD)
+            .bind(vpk)
+            .bind(q.after)
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await?;
     let upto = plan_page(&candidates, false, max_changes, max_bytes);
     let last = upto.or(candidates.last().map(|c| c.seq)).unwrap_or(q.after);
 
-    let items: Vec<Item> = sqlx::query_as(&format!(
+    let items: Vec<Item> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ITEM_COLUMNS} FROM items i JOIN vaults v ON v.pk = i.vault_pk
          WHERE i.vault_pk = ? AND i.version > ? AND i.version <= ?{filter}
          ORDER BY i.version"
-    ))
+    )))
     .bind(vpk)
     .bind(q.after)
     .bind(last)
@@ -244,6 +248,7 @@ pub async fn create(
     }
     // 鍵がローテーションされている。同期して新しい Vault Key で暗号化し直してもらう。
     check_key_epoch(req.key_epoch, key_epoch)?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     let now = now_ms();
     let inserted = sqlx::query_scalar::<_, i64>(
@@ -269,6 +274,7 @@ pub async fn create(
         }
         Err(e) => return Err(e.into()),
     };
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let item = fetch_item(&mut tx, pk).await?;
     tx.commit().await?;
     Ok(with_etag(item.version, StatusCode::CREATED, item))
@@ -320,6 +326,7 @@ pub async fn update(
     }
     check_revision(req.revision, st.revision + 1)?;
     check_key_epoch(req.key_epoch, key_epoch)?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     let now = now_ms();
 
     // 更新前の中身を履歴に残す（revision_number は更新前の revision）。
@@ -366,6 +373,8 @@ pub async fn update(
     .bind(st.pk)
     .execute(&mut *tx)
     .await?;
+    // 履歴が 1 世代増えるので、中身が同じ大きさでも増えることがある。
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let item = fetch_item(&mut tx, st.pk).await?;
     tx.commit().await?;
     Ok(with_etag(item.version, StatusCode::OK, item))
@@ -387,6 +396,10 @@ pub async fn delete(
 ) -> ApiResult<Response> {
     let expected = if_match(&headers)?;
     let mut tx = user.begin_write(&state).await?;
+    if q.purge {
+        // ゴミ箱を通らず、履歴ごと消す。パスキーのあるアカウントには step-up を求める（#199、ADR 0015 の 4）。
+        crate::api::account::ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
+    }
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     let st = item_state(&mut tx, vpk, &item_id).await?;
     check_version(&st, expected)?;
@@ -395,6 +408,7 @@ pub async fn delete(
 
     if q.purge {
         purge_item(&mut tx, user.user_id, &vault_id, &item_id, st.pk, seq).await?;
+        quota::cap_tombstones(&mut tx, user.user_id, state.settings.account_item_limit).await?;
         tx.commit().await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
@@ -480,9 +494,12 @@ struct ExpiredItem {
 /// ゴミ箱に入れてから `retention` を過ぎたアイテムを完全削除する（ADR 0008）。
 ///
 /// 明示的な完全削除と同じく、差分同期用の削除記録を残す。消した件数を返す。
+///
+/// `tombstone_cap` はアカウントごとの削除記録の上限（[`quota::cap_tombstones`]、0 なら上限なし）。
 pub async fn purge_expired_trash(
     pool: &sqlx::SqlitePool,
     retention: std::time::Duration,
+    tombstone_cap: u64,
 ) -> ApiResult<u64> {
     let cutoff = now_ms().saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
     let mut tx = db::begin_write(pool).await?;
@@ -506,6 +523,12 @@ pub async fn purge_expired_trash(
             seq,
         )
         .await?;
+    }
+    let mut users: Vec<i64> = expired.iter().map(|i| i.user_id).collect();
+    users.sort_unstable();
+    users.dedup();
+    for user_id in users {
+        quota::cap_tombstones(&mut tx, user_id, tombstone_cap).await?;
     }
     tx.commit().await?;
     Ok(expired.len() as u64)
@@ -585,14 +608,15 @@ mod tests {
     #[tokio::test]
     async fn pruning_staged_revisions_searches_by_primary_key() {
         let pool = crate::db::connect_in_memory().await.unwrap();
-        let plan: Vec<(i64, i64, i64, String)> =
-            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {PRUNE_STAGED_REVISIONS}"))
-                .bind(1)
-                .bind(1)
-                .bind(1)
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {PRUNE_STAGED_REVISIONS}"
+        )))
+        .bind(1)
+        .bind(1)
+        .bind(1)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
         assert!(
             detail
@@ -614,9 +638,9 @@ mod tests {
     async fn staged_rotation_rows_are_found_by_item() {
         let pool = crate::db::connect_in_memory().await.unwrap();
         for table in ["vault_rotation_items", "vault_rotation_revisions"] {
-            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE item_pk = ?"
-            ))
+            )))
             .bind(1)
             .fetch_all(&pool)
             .await
@@ -639,7 +663,7 @@ mod tests {
         for filter in ["", " AND deleted_at IS NULL"] {
             let sql = list_boundary_query(filter);
             let plan: Vec<(i64, i64, i64, String)> =
-                sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                     .bind(ROW_OVERHEAD)
                     .bind(1)
                     .bind(0)

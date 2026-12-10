@@ -372,24 +372,71 @@ fn format_time(ms: i64) -> String {
 ///
 /// 印の列は、印があれば `高機密`、無ければ空、分からなければ（エージェントの方式で、名前を控えた
 /// あとに Vault が変わった）`?`。
-pub fn vault_list(ctx: &Ctx) -> anyhow::Result<()> {
+/// `serk vault list` の 1 行。
+pub(crate) struct VaultRow {
+    id: String,
+    /// 名前が読めなければ `None`。
+    name: Option<String>,
+    label: String,
+    items: usize,
+    /// 高機密の印が分からなければ `None`。
+    sensitive: Option<bool>,
+}
+
+pub(crate) fn vault_rows(ctx: &Ctx) -> anyhow::Result<Vec<VaultRow>> {
     let (_, store) = open_store(ctx)?;
-    let mut unknown = 0;
+    let mut rows = Vec::new();
     for v in store.cache.vaults.values() {
-        let count = store.cache.items_in(&v.id, false).count();
-        let mark = match store.keys().vault_sensitive(v)? {
-            Some(true) => "高機密",
-            Some(false) => "",
-            None => {
-                unknown += 1;
-                "?"
-            }
-        };
-        println!("{}\t{}\t{count} 件\t{mark}", v.id, store.vault_label(v)?);
+        // `keys()` の借用は文の終わりまで続くので、1 つずつ別の文で読む。
+        let name = store.keys().vault_name(v)?;
+        let label = store.vault_label(v)?;
+        let sensitive = store.keys().vault_sensitive(v)?;
+        rows.push(VaultRow {
+            id: v.id.clone(),
+            name,
+            label,
+            items: store.cache.items_in(&v.id, false).count(),
+            sensitive,
+        });
+    }
+    Ok(rows)
+}
+
+/// `serk vault list --json` の形。
+pub(crate) fn vault_list_json(rows: &[VaultRow]) -> serde_json::Value {
+    serde_json::json!({
+        "vaults": rows.iter().map(|v| serde_json::json!({
+            "id": v.id,
+            "name": v.name,
+            "items": v.items,
+            "sensitive": v.sensitive,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub fn vault_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
+    let rows = vault_rows(ctx)?;
+    let unknown = rows.iter().filter(|v| v.sensitive.is_none()).count();
+    if json {
+        println!("{}", vault_list_json(&rows));
+    } else {
+        for v in &rows {
+            let mark = match v.sensitive {
+                Some(true) => "高機密",
+                Some(false) => "",
+                None => "?",
+            };
+            println!("{}\t{}\t{} 件\t{mark}", v.id, v.label, v.items);
+        }
     }
     if unknown > 0 {
         eprintln!(
-            "高機密の印が分からない Vault が {unknown} 個あります（? の行）。`serk unlock` で読み直してください"
+            "高機密の印が分からない Vault が {unknown} 個あります（{}）。`serk unlock` で読み直してください",
+            if json {
+                "\"sensitive\": null"
+            } else {
+                "? の行"
+            }
         );
     }
     Ok(())
@@ -501,7 +548,7 @@ pub fn vault_edit(
     let cache = store.cache.clone();
     drop(store);
     let current = session::master_key(ctx, &mut account, &cache)?;
-    let key = crate::keys::open_vault_key(Some(&ctx.home), current.wrap_key()?, &v)?;
+    let key = crate::keys::open_vault_key_any(Some(&ctx.home), &current.masters, &v)?;
     let mut meta = crate::keys::decrypt_vault_meta(&key, &v)?;
     let mark_changed = sensitive.is_some_and(|s| s != meta.sensitive);
     if new_name.is_none_or(|n| n == meta.name) && !mark_changed {
@@ -552,20 +599,46 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
     // 暗号文と保留中の鍵を捨てる書き込みなので、同じく承認させる。
     store.keys().authorize_new_vault(&v.id)?;
     if abort {
-        session::with_api(&ctx.home, &account, |api| api.abort_rotation(&v.id))?;
+        session::with_api(&ctx.home, &account, |api| api.abort_rotation(&v.id, None))?;
         println!("Vault {label} の鍵のローテーションを取りやめました");
         return Ok(());
     }
     let cache = store.cache.clone();
     drop(store);
     let current = session::master_key(ctx, &mut account, &cache)?;
-    // 新しい鍵は、今の世代の包み方（版 1 は Master Key、版 2 は Account Key）だけで包み、開く。
-    let wrap = current.wrap_key()?;
-    let old = crate::keys::open_vault_key(Some(&ctx.home), wrap, &v)?;
+    // 今の鍵は、その Vault をラップした鍵で開く。新しい鍵は、今の世代で新しく書く包み方（版 1 は
+    // Master Key、版 2 は Account Key、Account Key の作り直しの途中なら保留の Account Key）で包む。
+    let old = crate::keys::open_vault_key_any(Some(&ctx.home), &current.masters, &v)?;
+    let done = rotate_vault(ctx, &account, current.wrap_key()?, &v, &old)?;
+    // エージェントの方式では、同期で新しい鍵を取り込めたときだけ預け直す。同期に失敗した
+    // キャッシュには古い鍵が残っているので、それを預け直さない（預ける前の照合でも断る）。
+    match session::sync_now(&ctx.home, &account) {
+        Ok((cache, _)) => session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)?,
+        Err(e) => eprintln!(
+            "警告: 切り替えのあとの同期に失敗しました（{}）。`serk sync` を実行してください。\
+             エージェントの方式では、そのあと `serk unlock` で新しい鍵を預け直してください",
+            e.root_cause()
+        ),
+    }
+    println!(
+        "Vault {label} の鍵をローテーションしました（鍵の世代 {}）",
+        done.key_epoch
+    );
+    Ok(())
+}
+
+/// 1 つの Vault の鍵をローテーションする（ADR 0013）。保留中のローテーションが今の Vault のもので、
+/// 新しい鍵を `wrap` で開ければ続きから行い、そうでなければ始め直す。`old` は今の Vault Key。
+pub(crate) fn rotate_vault(
+    ctx: &Ctx,
+    account: &Account,
+    wrap: crate::masterkdf::WrapKey<'_>,
+    v: &CachedVault,
+    old: &serk_core::SymmetricKey,
+) -> anyhow::Result<crate::api::VaultDto> {
     let next_epoch = v.key_epoch.checked_add(1).context("鍵の世代が不正です")?;
     let next_epoch_u = u64::try_from(next_epoch).context("鍵の世代が不正です")?;
-
-    let pending = session::with_api(&ctx.home, &account, |api| api.rotation(&v.id))?;
+    let pending = session::with_api(&ctx.home, account, |api| api.rotation(&v.id))?;
     let (new, rotation_id) = match pending {
         // 途中で止まったものを続ける（始めたあとに Vault が変わっていなければ）。
         Some(p) if p.key_epoch == next_epoch && p.base_version == v.version => {
@@ -589,11 +662,11 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
                 .encrypted_metadata
                 .parse()
                 .context("Vault のメタデータの形式が不正です")?;
-            let meta = serk_core::decrypt_vault_metadata(&old, &v.id, &meta_env)
+            let meta = serk_core::decrypt_vault_metadata(old, &v.id, &meta_env)
                 .map_err(|_| anyhow::anyhow!("Vault {} のメタデータを復号できません", v.id))?;
             let meta = serk_core::encrypt_vault_metadata(&key, &v.id, &meta)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let begun = session::with_api(&ctx.home, &account, |api| {
+            let begun = session::with_api(&ctx.home, account, |api| {
                 api.begin_rotation(
                     &v.id,
                     v.version,
@@ -606,32 +679,7 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
             (key, begun.rotation_id)
         }
     };
-
-    let done = run_rotation(
-        ctx,
-        &account,
-        wrap,
-        &v,
-        &old,
-        &new,
-        &rotation_id,
-        next_epoch,
-    )?;
-    // エージェントの方式では、同期で新しい鍵を取り込めたときだけ預け直す。同期に失敗した
-    // キャッシュには古い鍵が残っているので、それを預け直さない（預ける前の照合でも断る）。
-    match session::sync_now(&ctx.home, &account) {
-        Ok((cache, _)) => session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)?,
-        Err(e) => eprintln!(
-            "警告: 切り替えのあとの同期に失敗しました（{}）。`serk sync` を実行してください。\
-             エージェントの方式では、そのあと `serk unlock` で新しい鍵を預け直してください",
-            e.root_cause()
-        ),
-    }
-    println!(
-        "Vault {label} の鍵をローテーションしました（鍵の世代 {}）",
-        done.key_epoch
-    );
-    Ok(())
+    run_rotation(ctx, account, wrap, v, old, &new, &rotation_id, next_epoch)
 }
 
 /// ローテーションの残りを送り、切り替える（`vault_rotate_key` と、第 2 段の切り替えの前の片付け）。
@@ -687,7 +735,16 @@ pub(crate) fn run_rotation(
                 break;
             }
             Err(e) if format!("{e:#}").contains("rotation_incomplete") => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                // パスキーのあるアカウントで、step-up の時間（5 分）が過ぎた。CLI は確かめ直せないので、
+                // 確定できないローテーションを残さずに取りやめる（取りやめには step-up が要らない。#199）。
+                if step_up_required(&e) {
+                    let _ = session::with_api(&ctx.home, account, |api| {
+                        api.abort_rotation(&v.id, Some(&rotation_id))
+                    });
+                }
+                return Err(e);
+            }
         }
     }
     let done = committed.context(
@@ -977,20 +1034,75 @@ pub(crate) fn item_get_to(
     Ok(())
 }
 
-pub fn item_list(ctx: &Ctx, vault: Option<&str>, trash: bool) -> anyhow::Result<()> {
+/// `serk item list` の 1 行。フィールドの値やメモは持たない。
+pub(crate) struct ItemRow {
+    id: String,
+    vault_id: String,
+    /// Vault の名前が読めなければ `None`。
+    vault: Option<String>,
+    vault_label: String,
+    title: String,
+    kind: String,
+    tags: Vec<String>,
+    deleted_at: Option<i64>,
+}
+
+pub(crate) fn item_rows(
+    ctx: &Ctx,
+    vault: Option<&str>,
+    trash: bool,
+) -> anyhow::Result<Vec<ItemRow>> {
     let (_, store) = open_store(ctx)?;
     let vaults: Vec<CachedVault> = match vault {
         Some(v) => vec![store.vault(Some(v))?],
         None => store.cache.vaults.values().cloned().collect(),
     };
+    let mut rows = Vec::new();
     for v in vaults {
+        let name = store.keys().vault_name(&v)?;
         let label = store.vault_label(&v)?;
         for (item, payload) in store.items(&v, trash)? {
             if trash != item.deleted_at.is_some() {
                 continue;
             }
-            println!("{}\t{label}\t{}", item.id, payload.title);
+            rows.push(ItemRow {
+                id: item.id.clone(),
+                vault_id: v.id.clone(),
+                vault: name.clone(),
+                vault_label: label.clone(),
+                title: payload.title.clone(),
+                kind: payload.kind.clone(),
+                tags: payload.tags.clone(),
+                deleted_at: item.deleted_at,
+            });
         }
+    }
+    Ok(rows)
+}
+
+/// `serk item list --json` の形。
+pub(crate) fn item_list_json(rows: &[ItemRow]) -> serde_json::Value {
+    serde_json::json!({
+        "items": rows.iter().map(|i| serde_json::json!({
+            "id": i.id,
+            "vault_id": i.vault_id,
+            "vault": i.vault,
+            "title": i.title,
+            "kind": i.kind,
+            "tags": i.tags,
+            "deleted_at": i.deleted_at,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub fn item_list(ctx: &Ctx, vault: Option<&str>, trash: bool, json: bool) -> anyhow::Result<()> {
+    let rows = item_rows(ctx, vault, trash)?;
+    if json {
+        println!("{}", item_list_json(&rows));
+        return Ok(());
+    }
+    for i in &rows {
+        println!("{}\t{}\t{}", i.id, i.vault_label, i.title);
     }
     Ok(())
 }
@@ -1369,6 +1481,14 @@ pub fn item_restore(
         }
     }
     Ok(())
+}
+
+/// サーバが step-up を求めて断った（パスキーのあるアカウント。ADR 0015 の 4）。
+fn step_up_required(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<crate::api::ApiError>()
+            .is_some_and(|a| a.code() == Some("step_up_required"))
+    })
 }
 
 #[cfg(test)]

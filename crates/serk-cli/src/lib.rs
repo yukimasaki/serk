@@ -18,6 +18,7 @@ pub mod import;
 pub mod inject;
 pub mod items;
 pub mod json;
+pub mod key_hierarchy;
 pub mod keyring;
 pub mod keys;
 pub mod manifest;
@@ -33,6 +34,8 @@ pub mod store;
 pub mod sync;
 pub mod uri;
 
+#[cfg(test)]
+mod account_key_tests;
 #[cfg(test)]
 mod account_tests;
 #[cfg(test)]
@@ -91,7 +94,7 @@ pub enum Command {
     /// サーバとローカルの暗号化キャッシュを同期する。
     Sync,
     /// ログイン・解錠・キャッシュの状態を表示する。
-    Status,
+    Status(JsonArgs),
     /// Vault を一覧・作成する。
     #[command(subcommand)]
     Vault(VaultCommand),
@@ -153,6 +156,13 @@ pub struct UnlockArgs {
     pub rekey: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct JsonArgs {
+    /// 結果を JSON で出す。
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum AccountCommand {
     /// マスターパスワードを変更
@@ -164,12 +174,18 @@ pub enum AccountCommand {
     },
     /// アカウントとすべてのデータを削除
     Delete,
+    /// Account Key を作り直す
+    RotateKey {
+        /// 途中の作り直しを取りやめる
+        #[arg(long)]
+        abort: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum VaultCommand {
     /// Vault を一覧する。
-    List,
+    List(JsonArgs),
     /// Vault を作成する。
     Create {
         /// Vault の名前。
@@ -286,6 +302,9 @@ pub enum ItemCommand {
         /// ゴミ箱のアイテムを一覧する。
         #[arg(long)]
         trash: bool,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
     },
     /// アイテムを作成する（値は端末で聞くか、標準入力から読む）。
     Create {
@@ -350,6 +369,43 @@ pub enum ImportCommand {
         /// Bitwarden の既定の照合方式（設定の「既定の URI 一致検出」）。ドメイン以外に変えていたら other。
         #[arg(long, value_enum, default_value_t = import::DefaultMatch::Domain)]
         default_match: import::DefaultMatch,
+    },
+    /// 1Password から取り込む（サインイン済みの `op`、または 1PUX の書き出し）。
+    #[command(name = "1password")]
+    OnePassword {
+        /// 1Password の書き出し（.1pux）。省略すると `op`（1Password CLI）から読む。
+        file: Option<PathBuf>,
+        /// 保管庫ごとのアイテム数と、取り込めない種類の数を出す（取り込まない）。
+        #[arg(long, conflicts_with_all = ["map", "ref_map"])]
+        list: bool,
+        /// 取り込む保管庫と入れる先の Vault（`<1Password の保管庫>=<serk の Vault>`、名前か ID）。繰り返せる。
+        #[arg(long, value_name = "保管庫=VAULT")]
+        map: Vec<import::onepassword::VaultMap>,
+        /// `op://` の参照と `serk://` の参照の対応表を書き出すファイル。
+        #[arg(long, value_name = "ファイル")]
+        ref_map: Option<PathBuf>,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
+    },
+    /// ファイルの `op://` の参照を、対応表（`--ref-map`）の `serk://` の参照に置き換える。
+    ///
+    /// `.env` の値と、テンプレートの `{{ op://… }}` のうち、対応表と同じ参照だけを置き換える。
+    /// 出すのは件数と、`op://` が残っている行の番号だけ。
+    #[command(name = "rewrite-refs")]
+    RewriteRefs {
+        /// 書き換えるファイル（`.env`、テンプレートなど）。
+        #[arg(required = true, value_name = "ファイル")]
+        files: Vec<PathBuf>,
+        /// 対応表（`serk import 1password --ref-map` で書き出したファイル）。
+        #[arg(long, value_name = "ファイル")]
+        ref_map: PathBuf,
+        /// 書き換えずに、件数と残る行だけを出す。
+        #[arg(long)]
+        dry_run: bool,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -468,8 +524,8 @@ fn describe(cmd: &Command) -> String {
         Command::Unlock(_) => "unlock".to_owned(),
         Command::Lock => "lock".to_owned(),
         Command::Sync => "sync".to_owned(),
-        Command::Status => "status".to_owned(),
-        Command::Vault(VaultCommand::List) => "vault list".to_owned(),
+        Command::Status(_) => "status".to_owned(),
+        Command::Vault(VaultCommand::List(_)) => "vault list".to_owned(),
         Command::Vault(VaultCommand::Create { name, .. }) => format!("vault create {name}"),
         Command::Vault(VaultCommand::Edit { vault, .. }) => format!("vault edit {vault}"),
         Command::Vault(VaultCommand::RotateKey { vault, .. }) => {
@@ -486,6 +542,8 @@ fn describe(cmd: &Command) -> String {
         },
         Command::Import(ImportCommand::Env { title, .. }) => format!("import env {title}"),
         Command::Import(ImportCommand::Bitwarden { .. }) => "import bitwarden".to_owned(),
+        Command::Import(ImportCommand::OnePassword { .. }) => "import 1password".to_owned(),
+        Command::Import(ImportCommand::RewriteRefs { .. }) => "import rewrite-refs".to_owned(),
         Command::Read(a) => format!("read {}", a.reference),
         Command::Run(a) => {
             // 子のコマンドの引数には何が入るか分からないので、プログラム名だけを出す。
@@ -505,6 +563,7 @@ fn describe(cmd: &Command) -> String {
         Command::Account(AccountCommand::Password) => "account password".to_owned(),
         Command::Account(AccountCommand::Email { .. }) => "account email".to_owned(),
         Command::Account(AccountCommand::Delete) => "account delete".to_owned(),
+        Command::Account(AccountCommand::RotateKey { .. }) => "account rotate-key".to_owned(),
     };
     let s = format!("serk {s}");
     // 承認画面の 1 行に収まる長さにし、制御文字を除く。
@@ -538,13 +597,14 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             account::email(&ctx, &new_email)?;
         }
         Command::Account(AccountCommand::Delete) => account::delete(&ctx)?,
+        Command::Account(AccountCommand::RotateKey { abort }) => account::rotate_key(&ctx, abort)?,
         Command::Login(o) => session::login(&ctx, login(o))?,
         Command::Logout => session::logout(&ctx)?,
         Command::Unlock(a) => session::unlock(&ctx, a.timeout, a.rekey)?,
         Command::Lock => session::lock(&ctx)?,
         Command::Sync => session::sync_command(&ctx)?,
-        Command::Status => session::status(&ctx)?,
-        Command::Vault(VaultCommand::List) => items::vault_list(&ctx)?,
+        Command::Status(a) => session::status(&ctx, a.json)?,
+        Command::Vault(VaultCommand::List(a)) => items::vault_list(&ctx, a.json)?,
         Command::Vault(VaultCommand::Create {
             name,
             description,
@@ -577,6 +637,26 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             vault,
             default_match,
         }) => import::bitwarden(&ctx, &file, vault.as_deref(), default_match)?,
+        Command::Import(ImportCommand::OnePassword {
+            file,
+            list,
+            map,
+            ref_map,
+            json,
+        }) => import::onepassword::onepassword(
+            &ctx,
+            file.as_deref(),
+            list,
+            &map,
+            ref_map.as_deref(),
+            json,
+        )?,
+        Command::Import(ImportCommand::RewriteRefs {
+            files,
+            ref_map,
+            dry_run,
+            json,
+        }) => import::rewrite::rewrite_refs(&files, &ref_map, dry_run, json)?,
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
         Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
         Command::Inject(a) => exec::inject(
@@ -649,7 +729,9 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
                 otp,
             },
         ),
-        ItemCommand::List { vault, trash } => items::item_list(ctx, vault.as_deref(), trash),
+        ItemCommand::List { vault, trash, json } => {
+            items::item_list(ctx, vault.as_deref(), trash, json)
+        }
         ItemCommand::Create { target, edit: e } => items::item_create(
             ctx,
             target.vault.as_deref(),

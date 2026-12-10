@@ -342,7 +342,7 @@ pub async fn sync(
         Some(r) => {
             for pk in &r.vault_pks {
                 for sql in FILTERED_VAULT_QUERIES.iter().chain([&FILTERED_ITEM_QUERY]) {
-                    let rows: Vec<Candidate> = sqlx::query_as(sql)
+                    let rows: Vec<Candidate> = sqlx::query_as(*sql)
                         .bind(ROW_OVERHEAD)
                         .bind(pk)
                         .bind(q.since)
@@ -397,7 +397,7 @@ pub async fn sync(
            {vault_cond}
          ORDER BY generation"
     );
-    let mut vaults_query = sqlx::query_as::<_, Vault>(&vaults_sql)
+    let mut vaults_query = sqlx::query_as::<_, Vault>(sqlx::AssertSqlSafe(vaults_sql))
         .bind(user.user_id)
         .bind(q.since)
         .bind(upto)
@@ -412,7 +412,7 @@ pub async fn sync(
         "SELECT {ITEM_COLUMNS} FROM items i JOIN vaults v ON v.pk = i.vault_pk
          WHERE i.user_id = ? AND i.version > ? AND i.version <= ?{item_cond} ORDER BY i.version"
     );
-    let mut items_query = sqlx::query_as::<_, Item>(&items_sql)
+    let mut items_query = sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(items_sql))
         .bind(user.user_id)
         .bind(q.since)
         .bind(upto);
@@ -425,7 +425,7 @@ pub async fn sync(
         "SELECT vault_id, item_id, change_seq, deleted_at FROM tombstones
          WHERE user_id = ? AND change_seq > ? AND change_seq <= ?{deleted_cond} ORDER BY change_seq"
     );
-    let mut deleted_query = sqlx::query_as::<_, Deleted>(&deleted_sql)
+    let mut deleted_query = sqlx::query_as::<_, Deleted>(sqlx::AssertSqlSafe(deleted_sql))
         .bind(user.user_id)
         .bind(q.since)
         .bind(upto);
@@ -552,12 +552,13 @@ mod tests {
     #[tokio::test]
     async fn purge_reads_only_expired_rows_through_deleted_at_index() {
         let pool = crate::db::connect_in_memory().await.unwrap();
-        let plan: Vec<(i64, i64, i64, String)> =
-            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {PURGE_FLOOR_QUERY}"))
-                .bind(0)
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {PURGE_FLOOR_QUERY}"
+        )))
+        .bind(0)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
         assert!(
             detail
@@ -578,8 +579,10 @@ mod tests {
         let explain = |sql: String| {
             let pool = pool.clone();
             async move {
-                let plan: Vec<(i64, i64, i64, String)> =
-                    sqlx::query_as(&sql).fetch_all(&pool).await.unwrap();
+                let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
                 plan.into_iter().map(|p| p.3).collect::<Vec<_>>()
             }
         };
@@ -615,7 +618,7 @@ mod tests {
         let pool = crate::db::connect_in_memory().await.unwrap();
         for sql in BOUNDARY_QUERIES {
             let plan: Vec<(i64, i64, i64, String)> =
-                sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                     .bind(ROW_OVERHEAD)
                     .bind(1)
                     .bind(0)

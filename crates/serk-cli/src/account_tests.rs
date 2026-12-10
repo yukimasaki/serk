@@ -169,6 +169,66 @@ fn passkey_accounts_are_sent_to_the_webui() {
     assert_eq!(f.server.scalar("SELECT count(*) FROM users"), 1);
 }
 
+/// パスキーのあるアカウントでは、鍵のローテーションとアイテムの完全な削除も WebUI へ案内する（#199）。
+/// ローテーションは始めるときに断られるので、確定できないローテーションを残さない。
+#[test]
+fn passkey_accounts_rotate_and_purge_in_the_webui() {
+    let Some(f) = fixture() else { return };
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "api");
+    add_passkey(&f);
+    let check = |e: anyhow::Error| assert!(format!("{e:#}").contains("WebUI"), "{e:#}");
+    let ctx = f.ctx(Scripted::new(&[]));
+
+    check(items::vault_rotate_key(&ctx, &vid, false).unwrap_err());
+    assert_eq!(f.server.scalar("SELECT count(*) FROM vault_rotations"), 0);
+    check(items::item_delete(&ctx, Some(&vid), &iid, true).unwrap_err());
+    assert_eq!(f.server.scalar("SELECT count(*) FROM items"), 1);
+    // ゴミ箱へ移すのは、今までどおりできる。
+    items::item_delete(&ctx, Some(&vid), &iid, false).unwrap();
+}
+
+/// パスキーで承認したばかりのセッションでも、再暗号化のあいだに step-up の時間が過ぎたら、
+/// 確定できないローテーションを残さずに取りやめる（#199）。
+#[test]
+fn rotation_is_aborted_when_the_step_up_expires_midway() {
+    let Some(f) = fixture() else { return };
+    let vid = f.create_vault("dev");
+    f.create_item(&vid, "api");
+    add_passkey(&f);
+    let fresh = "UPDATE sessions SET second_factor_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+    f.server.exec(fresh, &[]);
+    // 始めた直後に、step-up の時間が過ぎたことにする。
+    f.server.exec(
+        "CREATE TRIGGER expire_step_up AFTER INSERT ON vault_rotations
+         BEGIN UPDATE sessions SET second_factor_at = NULL; END",
+        &[],
+    );
+    let ctx = f.ctx(Scripted::new(&[]));
+    let err = items::vault_rotate_key(&ctx, &vid, false).unwrap_err();
+    assert!(format!("{err:#}").contains("WebUI"), "{err:#}");
+    assert_eq!(f.server.scalar("SELECT count(*) FROM vault_rotations"), 0);
+
+    // 取りやめは、そのローテーションの ID のときだけ消す。暗号化し直したかけらを送ったあとに、ほかの
+    // 端末が始め直した（ID が変わった）ことにする。
+    f.server.exec("DROP TRIGGER expire_step_up", &[]);
+    f.server.exec(fresh, &[]);
+    f.server.exec(
+        "CREATE TRIGGER restarted_elsewhere AFTER INSERT ON vault_rotation_items
+         BEGIN
+           UPDATE vault_rotations SET rotation_id = 'rot_elsewhere';
+           UPDATE sessions SET second_factor_at = NULL;
+         END",
+        &[],
+    );
+    assert!(items::vault_rotate_key(&ctx, &vid, false).is_err());
+    assert_eq!(
+        f.server
+            .scalar("SELECT count(*) FROM vault_rotations WHERE rotation_id = 'rot_elsewhere'"),
+        1
+    );
+}
+
 #[test]
 fn unlock_records_the_account_id_and_stops_when_it_changes() {
     let Some(f) = fixture() else { return };

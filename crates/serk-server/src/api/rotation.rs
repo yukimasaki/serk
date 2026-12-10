@@ -25,16 +25,17 @@
 //! 中身は変わらないので、アイテムの `revision` は変えず、履歴も増やさない。
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
-use crate::api::account::check_wrapping_key;
+use crate::api::account::{WrapWrite, check_wrapping_key};
 use crate::api::auth::{AuthUser, new_token};
 use crate::api::items::MAX_ITEM_ENVELOPE_LEN;
+use crate::api::quota;
 use crate::api::vaults::{byte_len, fetch_vault, vault_pk};
 use crate::api::{ApiJson, if_match, validate_envelope, with_etag};
 use crate::db::{self, now_ms};
@@ -142,12 +143,16 @@ pub async fn begin(
     validate_envelope(&req.wrapped_key)?;
     validate_envelope(&req.encrypted_metadata)?;
     let mut tx = user.begin_write(&state).await?;
+    // 確定すると古い鍵で読めなくなるので、パスキーのあるアカウントには step-up を求める（#199、
+    // ADR 0015 の 4）。確定のときにも求めるが、始めるときにも求めて、確定できないローテーションを残さない。
+    crate::api::account::ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     // 新しい Vault Key は Master Key でラップしてあるので、Vault の作成・ラップの更新と同じく、
     // 書き込みと同じトランザクションで Master Key の世代を照らす（ADR 0012 の 5-1）。
     // 版 2 では Account Key でラップしてあるので、Account Key の ID を照らし、記録する（ADR 0017 の 1）。
     let account_key_id = check_wrapping_key(
         &mut tx,
         user.user_id,
+        WrapWrite::BeginRotation,
         req.master_key_generation,
         req.key_hierarchy,
         req.account_key_id.as_deref(),
@@ -163,6 +168,7 @@ pub async fn begin(
         return Err(ApiError::Conflict("vault_key_changed"));
     }
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     // 置き換えるときは、前の鍵で暗号化し直したかけらも消す（外部キーで一緒に消える）。
     sqlx::query("DELETE FROM vault_rotations WHERE vault_pk = ?")
         .bind(vpk)
@@ -186,6 +192,7 @@ pub async fn begin(
     .bind(&account_key_id)
     .execute(&mut *tx)
     .await?;
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let p = pending(&mut tx, vpk).await?.ok_or(ApiError::NotFound)?;
     let out = status(&mut tx, vpk, p).await?;
     tx.commit().await?;
@@ -207,17 +214,29 @@ pub async fn get_one(
 }
 
 /// 保留中のローテーションを取りやめる（送り済みの暗号文も消す）。
+#[derive(Deserialize)]
+pub struct AbortRotation {
+    /// 渡せば、このローテーションのときだけ取りやめる（ほかの端末が始め直したものは消さない。#199）。
+    #[serde(default)]
+    pub rotation_id: Option<String>,
+}
+
 pub async fn abort(
     State(state): State<AppState>,
     user: AuthUser,
     Path(vault_id): Path<String>,
+    Query(q): Query<AbortRotation>,
 ) -> ApiResult<StatusCode> {
     let mut tx = user.begin_write(&state).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
-    sqlx::query("DELETE FROM vault_rotations WHERE vault_pk = ?")
-        .bind(vpk)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM vault_rotations WHERE vault_pk = ? AND (? IS NULL OR rotation_id = ?)",
+    )
+    .bind(vpk)
+    .bind(q.rotation_id.as_deref())
+    .bind(q.rotation_id.as_deref())
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -275,6 +294,7 @@ pub async fn stage(
     let mut tx = user.begin_write(&state).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     check_rotation_id(pending(&mut tx, vpk).await?.as_ref(), &req.rotation_id)?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     let mut stale: Vec<String> = Vec::new();
     for p in &req.pieces {
         let current: Option<(i64, i64)> =
@@ -292,9 +312,12 @@ pub async fn stage(
         match p.revision_number {
             None => {
                 sqlx::query(
-                    "INSERT OR REPLACE INTO vault_rotation_items
+                    "INSERT INTO vault_rotation_items
                          (vault_pk, item_pk, item_version, encrypted_payload)
-                     VALUES (?, ?, ?, ?)",
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT (vault_pk, item_pk) DO UPDATE SET
+                         item_version = excluded.item_version,
+                         encrypted_payload = excluded.encrypted_payload",
                 )
                 .bind(vpk)
                 .bind(item_pk)
@@ -319,9 +342,12 @@ pub async fn stage(
                     continue;
                 }
                 sqlx::query(
-                    "INSERT OR REPLACE INTO vault_rotation_revisions
+                    "INSERT INTO vault_rotation_revisions
                          (vault_pk, item_pk, revision_number, item_version, encrypted_payload)
-                     VALUES (?, ?, ?, ?, ?)",
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT (vault_pk, item_pk, revision_number) DO UPDATE SET
+                         item_version = excluded.item_version,
+                         encrypted_payload = excluded.encrypted_payload",
                 )
                 .bind(vpk)
                 .bind(item_pk)
@@ -333,6 +359,7 @@ pub async fn stage(
             }
         }
     }
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     tx.commit().await?;
     Ok(Json(StageResult { stale }))
 }
@@ -353,6 +380,9 @@ pub async fn commit(
 ) -> ApiResult<Response> {
     let expected = if_match(&headers)?;
     let mut tx = user.begin_write(&state).await?;
+    // 確定で、Vault のアイテムは新しい鍵でしか読めなくなる。パスキーのあるアカウントには step-up を
+    // 求める（#199、ADR 0015 の 4）。
+    crate::api::account::ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if vault.version != expected {
         return Err(ApiError::VersionConflict {
@@ -371,11 +401,15 @@ pub async fn commit(
     // - 版 1 で始めたもの（`account_key_id` が NULL）：Master Key の世代で照らす（第 2 段の切り替えは
     //   保留中のローテーションがあれば断るので、通常は起きない。ADR 0012 の 5-2）
     // - 版 2 で始めたもの：Account Key の ID で照らす。Master Key の世代は照らさない（パスワードの変更や
-    //   第 2 段の切り替えのあとも、Account Key でラップした鍵は開ける。ADR 0017 の 1）
+    //   第 2 段の切り替えのあとも、Account Key でラップした鍵は開ける。ADR 0017 の 1）。Account Key の
+    //   作り直しのあいだは保留の ID と、作り直しの外では今の ID と照らす（ADR 0019 の 3）
     let same_master: bool = sqlx::query_scalar(
         "SELECT CASE WHEN r.account_key_id IS NULL
                      THEN r.master_key_generation = u.master_key_generation
                           AND u.key_hierarchy = 1
+                     WHEN u.pending_account_key_id IS NOT NULL
+                     THEN r.account_key_id = u.pending_account_key_id
+                          AND u.pending_account_key_generation = u.master_key_generation
                      ELSE u.account_key_id IS NOT NULL AND r.account_key_id = u.account_key_id END
          FROM vault_rotations r JOIN users u ON u.id = ? WHERE r.vault_pk = ?",
     )
@@ -390,6 +424,7 @@ pub async fn commit(
     if !missing.is_empty() {
         return Err(ApiError::RotationIncomplete { missing });
     }
+    let before = quota::usage(&mut tx, user.user_id).await?;
 
     // 現行のアイテムを置き換える（アイテムごとに同期の変更番号を進める）。
     let item_pks: Vec<i64> =
@@ -428,12 +463,14 @@ pub async fn commit(
     .bind(vpk)
     .execute(&mut *tx)
     .await?;
-    // 最後に Vault の行（新しいラップ済み鍵）を、最後の番号で置き換える。
+    // 最後に Vault の行（新しいラップ済み鍵）を、最後の番号で置き換える。ラップに使った Account Key の
+    // ID（版 1 なら NULL）も、始めたときに記録したものにする（ADR 0019 の 3）。
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     sqlx::query(
         "UPDATE vaults
          SET wrapped_key = ?, encrypted_metadata = ?, key_epoch = ?, data_bytes = ?,
-             version = ?, sync_cursor = ?, updated_at = ?
+             version = ?, sync_cursor = ?, updated_at = ?,
+             account_key_id = (SELECT account_key_id FROM vault_rotations WHERE vault_pk = ?)
          WHERE pk = ?",
     )
     .bind(&p.wrapped_key)
@@ -444,12 +481,15 @@ pub async fn commit(
     .bind(seq)
     .bind(now_ms())
     .bind(vpk)
+    .bind(vpk)
     .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM vault_rotations WHERE vault_pk = ?")
         .bind(vpk)
         .execute(&mut *tx)
         .await?;
+    // 暗号化し直した暗号文が今のものより大きければ、保存している量が増える。
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     tx.commit().await?;
     Ok(with_etag(vault.version, StatusCode::OK, vault))

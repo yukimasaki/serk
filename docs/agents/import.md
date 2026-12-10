@@ -7,18 +7,26 @@ WebUI の［インポート］からこの文書に来たときも、ここか�
 
 [setup.md の「最初に守ること」](setup.md#最初に守ること) と同じです。特に次の 2 つを守ってください。
 
-- 取り込み元のファイル（書き出したファイル、`.env`）の中身を読まない。パスを `serk import` に渡すだけにする
+- 取り込み元のファイル（書き出したファイル、`.env`）と、参照を書き換えるファイルの中身を読まない。パスを `serk import` に渡すだけにする
 - 取り込み元のツールのパスワードを聞くコマンド（`bw export` など）は、利用者に自分の端末で流してもらう
 
 ## 1. 前提を確かめる
 
 ```sh
-command -v serk && serk status
+command -v serk && serk status --json
 ```
 
-- `serk` が無い、ログインしていない → [setup.md](setup.md) から進める
-- 解錠が切れている → 利用者に、自分の端末で `serk unlock` を流してもらう
-- `serk status` の「サーバ」と「アカウント」を利用者に見せ、取り込みたい先と同じかを確かめる。WebUI の［インポート］から来たときは、1 行の指示に入っているサーバの URL と比べる。同じサーバでも、WebUI と CLI で別のアカウントにログインしていることがある
+`serk status --json` は、次の形の JSON を 1 行で出します（値は例）。文の出力（`--json` なし）は人が読むためのもので、言い回しが変わるので解釈しない。
+
+```json
+{"logged_in":true,"server":"https://serk.example.com","email":"dev@example.com","session":true,"unlock_method":"keyring","unlocked":true,"policy":null,"agent_error":null,"cache":{"vaults":2,"items":14,"cursor":31}}
+```
+
+- `serk` が無い、`logged_in` が `false`（ログアウトしたあとも `false`）→ [setup.md](setup.md) から進める
+- `serk status --json` が `--json` を知らないと言って失敗する → `--json` に対応する前の CLI なので、新しいリリースに上げるか、このリポジトリからビルドし直してから流し直す（[setup.md](setup.md)）
+- `session` が `false` → サーバのセッションが切れている。取り込みの書き込みが失敗するので、利用者に、自分の端末で同じサーバとメールアドレスの `serk login` を流してもらう
+- `unlocked` が `false` → 利用者に、自分の端末で `serk unlock` を流してもらう。`unlocked` が `null` なら Windows のエージェントにつながっていないので、`agent_error` を利用者に見せる
+- `server` と `email` を利用者に見せ、取り込みたい先と同じかを確かめる。WebUI の［インポート］から来たときは、1 行の指示に入っているサーバの URL と比べる。同じサーバでも、WebUI と CLI で別のアカウントにログインしていることがある
 - 違っていたら、今の CLI の状態を消さずに、別の状態のディレクトリでログインしてもらう。以下のコマンドは、すべて同じ `SERK_HOME` を付けて流す
 
 ```sh
@@ -31,17 +39,101 @@ serk login --server https://serk.example.com --email dev@example.com    # 利用
 ## 2. 聞くこと（この順に、1 つずつ）
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
-2. **どの Vault に入れるか**：`serk vault list` の結果を見せて選んでもらう。新しく作るなら名前を聞き、`serk vault create <名前>` を流す
+2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、`serk vault create <名前>` を流す
 
 ## 3. 1Password から移す
 
-`serk import 1password` で取り込みます（今作っているところです。#169）。
+`serk import 1password` で取り込みます。保管庫の一覧を見せて、取り込む保管庫と入れる先の Vault を利用者に選んでもらい、選んだものだけを取り込みます。何をどう変えるかは CLI が決めるので、エージェントは一覧を見せ、コマンドを流し、結果を伝えます。
+
+流す順は次のとおりです。
 
 ```sh
-serk import --help    # 1password が並んでいなければ、この版ではまだ使えない
+serk vault list --json                                   # 1. serk の Vault（入れる先）
+serk import 1password --list --json                      # 2. 1Password の保管庫（値は読まない）
+# 3. 利用者に、取り込む保管庫と入れる先の Vault を選んでもらう
+serk import 1password --map "<保管庫>=<Vault の ID>" \
+  --ref-map ~/serk-import/op-refs.tsv --json             # 4. 選んだ保管庫だけを取り込む（保管庫ごとに --map を繰り返す）
+# 5. 結果を見せる
+serk import rewrite-refs <ファイル>… --ref-map ~/serk-import/op-refs.tsv --dry-run --json   # 6. 置き換える件数を見る
+serk import rewrite-refs <ファイル>… --ref-map ~/serk-import/op-refs.tsv --json             #    了承を得て置き換える
 ```
 
-並んでいなければ、利用者にそう伝えて止めます。使い方の細部は、#169 が入ったあとでこの節に書き足します。
+0. 読み元を決め、対応表を置く所有者だけが読めるフォルダを作る（`op` から読むときも作る）
+
+```sh
+mkdir -p -m 700 ~/serk-import && chmod 700 ~/serk-import
+```
+
+   - 利用者が 1Password CLI（`op`）を使っているなら、`op` から直接読む。書き出しのファイルを作らずに済む。serk は `op` を探し、無ければ `op.exe` を呼ぶ（WSL で Windows の `op.exe` だけを入れているとき）
+   - `op` のサインインは利用者が自分の端末で行う。エージェントは `op signin` を流さず、サインインのコマンドを代わりに入力しない。エージェントのシェルで `op` が使えるかは、サインインのしかたで決まる（1Password の文書「1Password app integration security」「Sign in manually」による）
+     - **1Password のデスクトップアプリと連携しているとき**（アプリの設定の「開発者」で「1Password CLI と連携」をオンにしている）：エージェントのシェルから `op` を呼ぶと、利用者の画面に承認（指紋、Windows Hello、OS のパスワード）が出る。承認は端末のセッションごとで、使わずに 10 分たつと切れる（長くても 12 時間）。下の 2 を流す前に、承認が出たら確かめて承認するよう利用者に伝える。Windows では、別のプロセスから流したコマンドは別に承認が要ると 1Password の文書にある。WSL から `op.exe` を呼んだときに、`op item get` のたびに承認が出るかは確かめていない。何度も出るようなら、1PUX に切り替える
+     - **`eval $(op signin)` で手でサインインしているとき**：セッションは利用者のシェルの環境変数（`OP_SESSION` で始まるもの）にあり、エージェントのシェルには引き継がれない。下の 2 は「サインインしてから」と出て止まる。そのときは、利用者に、下の 2 と 4 のコマンドを自分の端末（サインインしたシェル）で流し、出た JSON を貼ってもらう（値は出ない）。または 1PUX を使う
+     - サインインできているかは、エージェントが下の 2 を流して確かめる。止まったら、出た文を利用者に伝える
+   - `op` を使っていなければ、1Password の「データをエクスポート」で 1PUX（`.1pux`）を書き出してもらい、Bitwarden と同じく `~/serk-import` に置く（下の 4 の 2 と同じ扱い。暗号化されていない）。このときは、下のコマンドの `1password` のあとに `~/serk-import/<ファイル>.1pux` を付ける
+1. serk の Vault を確かめる。`{"vaults":[{"id":…,"name":…,"items":<件数>,"sensitive":…}]}` の形で出る。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す
+
+```sh
+serk vault list --json
+```
+
+2. 1Password の保管庫の一覧を出す。値は読まない（`op` では `op vault list` と、保管庫ごとの `op item list` を呼ぶ。`op item get` は呼ばない）
+
+```sh
+serk import 1password --list --json                              # op から
+serk import 1password ~/serk-import/<ファイル>.1pux --list --json    # 1PUX から
+```
+
+   `op` が見つからない、サインインしていないときは、何をすればよいかが出て止まるので、そのまま利用者に伝える
+
+3. 2 つの一覧を利用者に見せ、選んでもらう
+   - 1Password の保管庫は、名前（`name`）、アイテム数（`items`）、取り込める数（`importable`）、取り込めない種類とその数（`unsupported`。クレジットカード・個人情報など）、アーカイブしたアイテムの数（`archived`。1PUX のときだけ）を表にする
+   - 保管庫ごとに、入れる先の serk の Vault か「取り込まない」を選んでもらう。選ばなかった保管庫は取り込まない。全部をまとめて取り込む既定は無い
+   - 新しい Vault が要るなら、利用者の了承を得て `serk vault create <名前>` を流し、`serk vault list --json` で `id` を確かめる
+4. 取り込む。保管庫ごとに `--map "<1Password の保管庫>=<serk の Vault の ID>"` を付ける。Vault は名前が重なることがあるので ID で指す。1Password の保管庫は名前で指し、同じ名前の保管庫が 2 つあれば一覧の `id` を使う。`--ref-map` には、所有者だけが読めるフォルダの、まだ無いファイルのパスを渡す
+   - `--map` は最後の `=` で左右に分け、それぞれの前後の空白を削る。左は一覧の `id` と比べ、合うものが無ければ `name` と比べる。どちらも 1 文字も違わずに同じときだけ合う（大文字と小文字を区別し、Unicode の正規化はしない）。一覧の `name` をそのまま写す
+
+```sh
+serk import 1password --map "Private=<Vault の ID>" --map "Engineering=<Vault の ID>" \
+  --ref-map ~/serk-import/op-refs.tsv --json
+```
+
+5. 結果の JSON を利用者に見せる。値は出ない
+   - Vault ごとに、作った件数（`created`）、タイトルを変えたアイテム（`renamed`）、取り込めなかったアイテム（`skipped`）、注意（`warnings`）が並ぶ
+   - 取り込んだタイトルがあるかは、`serk item list --vault <Vault の ID> --json` の `items` の `title` で確かめる（フィールドの値は入らない）。一覧には前からあったアイテムも入るので、件数は取り込みの結果の `created` で伝える
+   - `error` があるか、`unread`（中身を読めなかったアイテムの数）が 1 以上か、終了コードが 0 でなければ、途中までしか取り込めていない。原因を直して同じコマンドを流し直す（作ったアイテムは飛ばす）。流し直すときは `--ref-map` に別のファイル名を渡す（対応表には、その回に作ったアイテムだけが載る。既にあるファイルを渡すと、何も書き込まずに止まる）
+   - 「取り込めなかったアイテム」と「注意」を、4 の 7 と同じく 1 件ずつ利用者に確かめる。1Password の添付ファイル、パスキー、アーカイブしたアイテム、ほかのアイテムへのリンクは移らない。`op` から読んだウェブサイトの URL は、自動入力の候補にしない text のフィールドで入る
+   - 対応表の結果は `ref_map` に出る。`count`（載せた参照の数）、`ambiguous`（同じ `op://…` が 2 つ以上のアイテムを指すので載せなかった数）、`dropped`（ほかの理由で載せなかった参照の理由 `reason` と数 `count`）、`vault_ids`（`serk://` の参照に Vault の名前ではなく ID を使った Vault と理由。名前に空白や記号がある、同じ名前の Vault がある）、`ssh_plain`（SSH 鍵の、形式を指定しない `op://…` の参照も載せた数）。`dropped` と `vault_ids` があれば、件数と理由を利用者に伝える
+   - `dropped` の主な理由：1PUX から読んだときに、保管庫・アイテム・セクション・フィールドの名前に 1Password の参照に書けない文字（英数字・空白・`-`・`_`・`.` 以外。`/` や日本語）があるか、名前の前後に空白がある。1Password ではそうした参照を ID で書くので、1PUX の名前からは作らない。`op` から読めば、`op` が返す参照（ID を含む）がそのまま載る
+   - SSH 鍵は OpenSSH の形式で取り込む。対応表には `?ssh-format=openssh` の付いた参照と、付いていない参照の両方を載せる。付いていない参照で読んでいたアプリには、置き換えたあと OpenSSH の形式の鍵が渡る。`ssh_plain` が 1 以上なら、そのことを利用者に伝える
+6. `.env` やテンプレートの `op://…` を `serk://…` に置き換える。書き換えは CLI が行い、エージェントはファイルを開かない
+   1. 参照を書いたファイルを、名前だけで探す（中身は出さない）
+
+   ```sh
+   grep -rl --exclude-dir=node_modules --exclude-dir=.git 'op://' .
+   ```
+
+   2. 見つかったファイルを利用者に見せ、書き換えるファイルを選んでもらう
+   3. `--dry-run` で置き換える件数を見る。ファイルは書き換えない
+
+   ```sh
+   serk import rewrite-refs .env config.tpl --ref-map ~/serk-import/op-refs.tsv --dry-run --json
+   ```
+
+   出力は次の形の JSON です（値・参照・行の中身は出ない）。`replaced` は置き換える件数、`remaining_lines` は置き換えたあとも `op://` が残る行の番号です。
+
+   ```json
+   {"dry_run":true,"files":[{"error":null,"path":".env","remaining":1,"remaining_lines":[4],"replaced":2,"written":false},{"error":null,"path":"config.tpl","remaining":0,"remaining_lines":[],"replaced":1,"written":false}],"remaining":1,"replaced":3}
+   ```
+
+   4. 件数と残る行の番号を利用者に見せ、了承を得てから `--dry-run` を外して流す。`written` が `true` のファイルを書き換えた
+   5. 置き換えるのは 2 か所だけ：`.env` の値（`KEY=op://…`、`export KEY=…`、`"…"`・`'…'` で囲んだ値。`serk run --env-file` と同じく、値は行の終わりまで）と、テンプレートの `{{ op://… }}`（`{{ serk://… }}` になる）。対応表の左の列と 1 文字も違わずに同じ参照だけを置き換える（大文字と小文字も区別する）。`.env` の行は `serk run --env-file` と同じ読み方で読み、`serk run` が読めない行（`export` のあとがタブ、変数名が数字で始まるなど）は置き換えずに残す。値のあとにコメント（` # …`）がある行も、`serk run` がコメントまで値として読むので残す
+   6. `remaining_lines` が残っていたら、ファイルと行の番号を利用者に伝え、利用者に自分のエディタで直してもらう。エージェントはその行を開かない。残る主な理由：対応表に無い参照（保管庫やアイテムを ID で書いていた、上の `ambiguous`・`dropped`、取り込まなかったアイテム）、大文字と小文字が対応表と違う、`?attribute=…` などを付けた参照、値のあとのコメント（利用者がコメントを別の行に移せば、流し直して置き換わる）、コメント行や URL の中の `op://`。どの serk のアイテムに当たるかは `serk item list --vault <Vault の ID> --json` の `title` で利用者と確かめる
+   7. 終了コードは、すべて置き換わったときだけ 0。`op://` が残っている、または書き換えられなかったファイルがあると 0 以外で、理由は `error` に出る。シンボリックリンクはリンク先のパスを渡す。ほかのユーザーのファイル、ハードリンクのあるファイル、所有者以外に権限のあるファイル（`0644` など。秘密の値が残っていることがあるため）は、`--dry-run` でも断る。権限のファイルは、利用者の了承を得て `chmod 600 <ファイル>` してから流し直す。権限は元のファイルのまま
+   8. `op run --env-file` を `serk run --env-file` に、`op inject` を `serk inject` に替えるのは、そのファイルを `--dry-run` なしの `serk import rewrite-refs` に渡し、終了コードが 0 で、そのファイルの `error` が `null`、`remaining` が 0 になってから。書き換えられなかったファイルは、`op://` が残っていても `remaining` が 0 で出るので、`remaining` だけで判断しない。`op://…` が残ったまま替えると、`serk run` はその参照を文字のままアプリに渡し、`serk inject` は展開しない
+   9. `serk inject` は `{{ }}` で囲んだ `serk://…` だけを展開する。囲まずに書いた参照は文字のまま出力に残る
+7. 1PUX を使ったときは、4 の 8 と同じく、利用者の了承を得て書き出したファイルを削除する。書き換えが済んだら、対応表も削除する
+
+取り込むもの・取り込まないものの一覧は [README](../../README.md#4-cli-で読む) にあります。
 
 ## 4. Bitwarden・Vaultwarden から移す
 
@@ -116,8 +208,8 @@ serk run --env-file .env.serk -- bun run dev
 ## 6. 終わったら
 
 ```sh
-serk vault list
-serk item list --vault <Vault>
+serk vault list --json
+serk item list --vault <Vault> --json
 ```
 
-取り込んだ件数を利用者に伝え、WebUI で［同期］を押すと取り込んだアイテムが出ることを伝えます。
+`serk vault list --json` は `{"vaults":[{"id":…,"name":…,"items":<件数>,"sensitive":…}]}`、`serk item list --json` は `{"items":[{"id":…,"vault_id":…,"vault":…,"title":…,"kind":…,"tags":[…],"deleted_at":null}]}` の形です。フィールドの値は入りません。一覧には前からあったアイテムも入るので、取り込んだ件数は `serk import` の結果の件数で伝え、一覧は取り込んだタイトルがあるかの確かめに使います。そのうえで、WebUI で［同期］を押すと取り込んだアイテムが出ることを伝えます。

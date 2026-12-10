@@ -1380,7 +1380,7 @@ pub fn sanitize_for_prompt(s: &str, max_chars: usize) -> String {
 
 fn format_duration(d: Duration) -> String {
     let secs = d.as_secs();
-    if secs >= 60 && secs % 60 == 0 {
+    if secs >= 60 && secs.is_multiple_of(60) {
         format!("{} 分間", secs / 60)
     } else {
         format!("{secs} 秒間")

@@ -107,6 +107,9 @@ pub struct VaultDto {
     pub key_epoch: i64,
     pub version: i64,
     pub sync_cursor: i64,
+    /// 版 2：Vault Key をラップした Account Key の ID（ADR 0019 の 1）。版 1 と、この欄を知らないサーバは返さない。
+    #[serde(default)]
+    pub account_key_id: Option<String>,
 }
 
 impl From<VaultDto> for CachedVault {
@@ -119,6 +122,7 @@ impl From<VaultDto> for CachedVault {
             key_epoch: v.key_epoch,
             version: v.version,
             sync_cursor: v.sync_cursor,
+            account_key_id: v.account_key_id,
         }
     }
 }
@@ -302,6 +306,12 @@ pub struct MasterKdfState {
     /// 版 2：今の世代の Master Key で包んだ Account Key。
     #[serde(default)]
     pub wrapped_account_key: Option<String>,
+    /// Account Key の作り直し（ADR 0019）の途中なら、保留の Account Key の ID。
+    #[serde(default)]
+    pub pending_account_key_id: Option<String>,
+    /// 今の世代の Master Key で包んだ、保留の Account Key。
+    #[serde(default)]
+    pub pending_wrapped_account_key: Option<String>,
 }
 
 /// Vault Key のラップを書く要求に付ける、ラップに使った鍵の印（ADR 0012 の 5-1、ADR 0017 の 1
@@ -378,6 +388,15 @@ pub struct AccountInfo {
     pub master_key_generation: i64,
     /// 登録したパスキーの数。
     pub passkeys: i64,
+}
+
+/// `POST /account/account-key/rotation` の応答。`session` は、この端末の新しいセッション（ほかの
+/// セッションと元のセッションはサーバが失効させた）。
+#[derive(Deserialize)]
+pub struct AccountKeyRotationStarted {
+    pub pending_account_key_id: String,
+    pub master_key_generation: i64,
+    pub session: Session,
 }
 
 /// `POST /account/password` の応答。`session` は、この端末の新しいセッション（元のセッションは
@@ -558,18 +577,26 @@ impl Client {
             }) if code == "not_found" => return Ok(None),
             other => other?,
         };
-        // 目標の欄が無い応答（空のオブジェクトなど）は、明示の `null`（目標なし）と区別して断る。
-        // serde は配列（`[null]`）も構造体として読むので、先に JSON のオブジェクトであることを確かめる。
-        let value: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|_| ApiError::Malformed("registration-params"))?;
-        if !value.is_object() {
-            return Err(ApiError::Malformed("registration-params"));
+        parse_registration_params(&body)
+    }
+
+    /// 招待制のサーバ（`GET` が 403 `invite_required`）で、招待コードを確かめて第 2 段の目標を取る
+    /// （`POST /auth/registration-params`、ADR 0016 の 1-2）。コードは URL に入れず、本文で送る。
+    /// 無効なら 403 `invite_invalid`。
+    pub fn registration_params_with_invite(
+        &self,
+        invite_code: &str,
+        email: &str,
+    ) -> ApiResult<Option<CostDto>> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            invite_code: &'a str,
+            email: &'a str,
         }
-        let params: RegistrationParams = serde_json::from_value(value)
+        let body = serk_core::json::to_vec_zeroizing(&Req { invite_code, email })
             .map_err(|_| ApiError::Malformed("registration-params"))?;
-        params
-            .master_kdf_target
-            .ok_or(ApiError::Malformed("registration-params"))
+        let (_, res) = self.post_json("/auth/registration-params", &body)?;
+        parse_registration_params(&res)
     }
 
     pub fn register(
@@ -578,6 +605,7 @@ impl Client {
         kdf: &KdfDto,
         master_kdf: Option<&MasterKdfDto>,
         auth_key: &str,
+        invite_code: Option<&str>,
     ) -> ApiResult<()> {
         #[derive(Serialize)]
         struct Req<'a> {
@@ -586,18 +614,39 @@ impl Client {
             #[serde(skip_serializing_if = "Option::is_none")]
             master_kdf: Option<&'a MasterKdfDto>,
             auth_key: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            invite_code: Option<&'a str>,
         }
         let body = serk_core::json::to_vec_zeroizing(&Req {
             email,
             kdf,
             master_kdf,
             auth_key,
+            invite_code,
         })
         .map_err(|_| ApiError::Malformed("register"))?;
         self.post_json("/auth/register", &body)?;
         Ok(())
     }
+}
 
+/// `registration-params` の応答を読む。
+fn parse_registration_params(body: &[u8]) -> ApiResult<Option<CostDto>> {
+    // 目標の欄が無い応答（空のオブジェクトなど）は、明示の `null`（目標なし）と区別して断る。
+    // serde は配列（`[null]`）も構造体として読むので、先に JSON のオブジェクトであることを確かめる。
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| ApiError::Malformed("registration-params"))?;
+    if !value.is_object() {
+        return Err(ApiError::Malformed("registration-params"));
+    }
+    let params: RegistrationParams =
+        serde_json::from_value(value).map_err(|_| ApiError::Malformed("registration-params"))?;
+    params
+        .master_kdf_target
+        .ok_or(ApiError::Malformed("registration-params"))
+}
+
+impl Client {
     /// Auth Key でログインする。パスキーを登録したアカウントは、トークンの代わりに保留中のログイン
     /// （202）を返すので、[`Client::poll_login`] か [`Client::recovery_login`] で終える（ADR 0015 の 3-2）。
     pub fn login(&self, email: &str, auth_key: &str, device_name: &str) -> ApiResult<LoginOutcome> {
@@ -1149,11 +1198,25 @@ impl<'a> Authed<'a> {
         Self::json(&res, "vault")
     }
 
-    /// 保留中のローテーションを取りやめる。
-    pub fn abort_rotation(&mut self, vault_id: &str) -> ApiResult<()> {
+    /// 保留中のローテーションを取りやめる。`rotation_id` を渡すと、そのローテーションのときだけ取りやめる
+    /// （ほかの端末が始め直したものは消さない）。
+    pub fn abort_rotation(&mut self, vault_id: &str, rotation_id: Option<&str>) -> ApiResult<()> {
+        let query = match rotation_id {
+            // サーバが出す ID は base64url。ほかの文字を含むなら、クエリに入れずに断る。
+            Some(id)
+                if !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+            {
+                format!("?rotation_id={id}")
+            }
+            Some(_) => return Err(ApiError::Malformed("rotation_id")),
+            None => String::new(),
+        };
         self.send(
             Method::Delete,
-            &format!("/vaults/{vault_id}/rotation"),
+            &format!("/vaults/{vault_id}/rotation{query}"),
             None,
             None,
         )?;
@@ -1180,6 +1243,8 @@ impl<'a> Authed<'a> {
 
     /// Master Key の世代、今の第 2 段のパラメータ、目標（`GET /account/master-kdf`）。
     pub fn master_kdf(&mut self) -> ApiResult<MasterKdfState> {
+        #[cfg(test)]
+        MASTER_KDF_CALLS.with(|c| c.set(c.get() + 1));
         let (_, body, _) = self.send(Method::Get, "/account/master-kdf", None, None)?;
         Self::json(&body, "master-kdf")
     }
@@ -1218,13 +1283,161 @@ impl<'a> Authed<'a> {
         Ok(Self::json::<Switched>(&res, "master-kdf")?.master_key_generation)
     }
 
-    /// テストだけ：鍵の階層を版 2 に切り替える（`POST /account/key-hierarchy`）。クライアントからの
-    /// 切り替えはまだ呼ばない（ADR 0017 の 9 の段取り 5）。新しい Master Key の世代を返す。
+    /// テストだけ：Vault を消す（`DELETE /vaults/{id}`。ほかのクライアントが消した、の代わり）。
     #[cfg(test)]
-    pub fn switch_key_hierarchy(&mut self, body: &serde_json::Value) -> ApiResult<i64> {
+    pub fn delete_vault(&mut self, id: &str, version: i64, sync_cursor: i64) -> ApiResult<()> {
+        self.send(
+            Method::Delete,
+            &format!("/vaults/{id}?sync_cursor={sync_cursor}"),
+            Some(version),
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// テストだけ：本文をそのまま送って、鍵の階層を版 2 に切り替える（ほかのクライアントの切り替えの
+    /// 代わり）。新しい Master Key の世代を返す。
+    #[cfg(test)]
+    pub fn switch_key_hierarchy_json(&mut self, body: &serde_json::Value) -> ApiResult<i64> {
         let body = serde_json::to_vec(body).map_err(|_| ApiError::Malformed("key-hierarchy"))?;
         let (_, res, _) = self.send(Method::Post, "/account/key-hierarchy", None, Some(&body))?;
         Ok(Self::json::<Switched>(&res, "key-hierarchy")?.master_key_generation)
+    }
+
+    /// 鍵の階層を版 2 に切り替える（`POST /account/key-hierarchy`、ADR 0017 の 1）。`vaults` は、同じ
+    /// 試み（`account_key.account_key_id`）で預けたラップとあわせて全 Vault。新しい世代を返す。
+    pub fn switch_key_hierarchy(
+        &mut self,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        account_key: &AccountKeyRewrap,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<i64> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            expected_generation: i64,
+            master_kdf: &'a MasterKdfDto,
+            #[serde(flatten)]
+            account_key: &'a AccountKeyRewrap,
+            vaults: &'a [VaultRewrap],
+        }
+        let body = serde_json::to_vec(&Req {
+            expected_generation,
+            master_kdf,
+            account_key,
+            vaults,
+        })
+        .map_err(|_| ApiError::Malformed("key-hierarchy"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/key-hierarchy", None, Some(&body))?;
+        Ok(Self::json::<Switched>(&res, "key-hierarchy")?.master_key_generation)
+    }
+
+    /// 版 2 への切り替えで送るラップの一部を、試み（`account_key_id`）に預ける
+    /// （`POST /account/key-hierarchy/staged-vaults`）。`vaults` が空なら何も預けず、切り替えられるかだけを
+    /// サーバに照らさせる（無効なら 409 `key_hierarchy_disabled`）。
+    pub fn stage_key_hierarchy_vaults(
+        &mut self,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        account_key_id: &str,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "expected_generation": expected_generation,
+            "master_kdf": master_kdf,
+            "key_hierarchy": 2,
+            "account_key_id": account_key_id,
+            "vaults": vaults,
+        }))
+        .map_err(|_| ApiError::Malformed("key-hierarchy"))?;
+        self.send(
+            Method::Post,
+            "/account/key-hierarchy/staged-vaults",
+            None,
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    /// 版 2 への切り替えの試み（`account_key_id`）で預けたラップを消す。
+    pub fn clear_key_hierarchy_attempt(&mut self, account_key_id: &str) -> ApiResult<()> {
+        self.send(
+            Method::Delete,
+            &format!("/account/key-hierarchy/staged-vaults?account_key_id={account_key_id}"),
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Account Key の作り直しを始める（`POST /account/account-key/rotation`、ADR 0019 の 2）。この要求の
+    /// セッションはサーバが失効させるので、応答の新しいセッションに入れ替える。
+    pub fn begin_account_key_rotation(
+        &mut self,
+        current_auth_key: &str,
+        expected_account_key_id: &str,
+        expected_generation: i64,
+        pending: &AccountKeyRewrap,
+    ) -> ApiResult<AccountKeyRotationStarted> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+            expected_account_key_id: &'a str,
+            expected_generation: i64,
+            pending_account_key_id: &'a str,
+            pending_wrapped_account_key: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            current_auth_key,
+            expected_account_key_id,
+            expected_generation,
+            pending_account_key_id: &pending.account_key_id,
+            pending_wrapped_account_key: &pending.wrapped_account_key,
+        })
+        .map_err(|_| ApiError::Malformed("account-key"))?;
+        let (_, res, _) = self.send(
+            Method::Post,
+            "/account/account-key/rotation",
+            None,
+            Some(&body),
+        )?;
+        Self::json(&res, "account-key")
+    }
+
+    /// Account Key の作り直しを確定する（`POST /account/account-key/rotation/finalize`）。新しい世代を返す。
+    /// まだの Vault があれば 409 `account_key_rotation_incomplete`。
+    pub fn finalize_account_key_rotation(
+        &mut self,
+        pending_account_key_id: &str,
+        expected_generation: i64,
+    ) -> ApiResult<i64> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "pending_account_key_id": pending_account_key_id,
+            "expected_generation": expected_generation,
+        }))
+        .map_err(|_| ApiError::Malformed("account-key"))?;
+        let (_, res, _) = self.send(
+            Method::Post,
+            "/account/account-key/rotation/finalize",
+            None,
+            Some(&body),
+        )?;
+        Ok(Self::json::<Switched>(&res, "account-key")?.master_key_generation)
+    }
+
+    /// Account Key の作り直しを取りやめる（`DELETE /account/account-key/rotation`）。
+    pub fn abort_account_key_rotation(&mut self, pending_account_key_id: &str) -> ApiResult<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "pending_account_key_id": pending_account_key_id,
+        }))
+        .map_err(|_| ApiError::Malformed("account-key"))?;
+        self.send(
+            Method::Delete,
+            "/account/account-key/rotation",
+            None,
+            Some(&body),
+        )?;
+        Ok(())
     }
 
     /// 切り替えで送るラップの一部を預ける（`POST /account/master-kdf/staged-vaults`）。
@@ -1358,6 +1571,12 @@ impl<'a> Authed<'a> {
         )?;
         Ok(Self::json::<RevisionList>(&body, "revisions")?.revisions)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テストだけ：`GET /account/master-kdf` を送った回数。
+    pub(crate) static MASTER_KDF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub fn now_ms() -> i64 {

@@ -12,6 +12,7 @@
 //! トークンを受け取れるのは、ログインした端末が持つ `poll_secret` を出した要求だけ。`poll_secret` と
 //! 承認のコードは SHA-256 だけを保存し、ログにも出さない。
 
+use crate::source::ClientSource;
 use std::time::Duration;
 
 use axum::Json;
@@ -26,13 +27,13 @@ use webauthn_rs::prelude::{PasskeyAuthentication, PublicKeyCredential, RequestCh
 use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::api::auth::{insert_session, new_token, token_hash};
+use crate::api::auth::{LoginInfo, insert_session, new_token, token_hash};
 use crate::api::passkeys::{
     consume_recovery_code, display_code, encode_crockford, load_passkeys, normalize_code,
     reserve_second_factor_attempt, reset_second_factor_failures, start_authentication,
     verify_assertion,
 };
-use crate::api::{ApiJson, SecretJson, SecretJsonResponse};
+use crate::api::{ApiJson, ClientCredential, SecretJson, SecretJsonResponse};
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
 
@@ -199,10 +200,12 @@ struct PendingRow {
     approved_at: Option<i64>,
     /// 作ったときの認証の鍵の世代（ADR 0016 の 2-3）。
     auth_epoch: i64,
+    /// 承認の画面で確かめたパスキー（ADR 0017 の 6）。
+    approved_credential_id: Option<i64>,
 }
 
 const PENDING_COLUMNS: &str = "id, user_id, device_name, status, created_at, expires_at, \
-     last_poll_at, approved_at, auth_epoch";
+     last_poll_at, approved_at, auth_epoch, approved_credential_id";
 
 /// `pending_login_id` と `poll_secret` で、切れていない保留中のログインを引く。無ければ 410
 /// `login_expired`（切れた・消された・`poll_secret` が違う、を区別しない）。
@@ -214,10 +217,10 @@ async fn pending_by_secret<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PENDING_COLUMNS} FROM pending_logins
          WHERE id = ? AND poll_secret_hash = ? AND expires_at > ?"
-    ))
+    )))
     .bind(pending_login_id)
     .bind(token_hash(poll_secret))
     .bind(now_ms())
@@ -234,10 +237,10 @@ where
     let Some(normalized) = normalize_code(code, USER_CODE_LEN) else {
         return Ok(None);
     };
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PENDING_COLUMNS} FROM pending_logins
          WHERE user_code_hash = ? AND expires_at > ? AND status = 'pending'"
-    ))
+    )))
     .bind(user_code_hash(&normalized))
     .bind(now_ms())
     .fetch_optional(executor)
@@ -324,6 +327,7 @@ async fn complete(
     pending: &PendingRow,
     second_factor_at: i64,
     verified_now: bool,
+    login: LoginInfo,
 ) -> ApiResult<(crate::api::auth::TokenResponse, Option<String>)> {
     let deleted = sqlx::query("DELETE FROM pending_logins WHERE id = ? AND expires_at > ?")
         .bind(&pending.id)
@@ -332,6 +336,19 @@ async fn complete(
         .await?;
     if deleted.rows_affected() == 0 {
         return Err(ApiError::Gone("login_expired"));
+    }
+    // 確かめたパスキーが、確かめたあとに消されていれば、セッションを出さない（ADR 0017 の 6。消す側は、
+    // まだ無いセッションを失効できない）。
+    if let Some(id) = login.credential_id {
+        let alive: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM webauthn_credentials WHERE id = ? AND user_id = ?")
+                .bind(id)
+                .bind(pending.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if alive.is_none() {
+            return Err(ApiError::Gone("login_expired"));
+        }
     }
     // 作ったあとにパスワードが変わっていれば、古いパスワードで始めたログインからセッションを
     // 作らない（ADR 0016 の 2-3）。パスワードの変更は同じトランザクションで保留中のログインを
@@ -349,6 +366,7 @@ async fn complete(
         pending.user_id,
         &pending.device_name,
         Some(second_factor_at),
+        login,
     )
     .await?;
     if verified_now {
@@ -471,7 +489,7 @@ pub struct PasskeyLoginRequest {
     pub pending_login_id: String,
     #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
     pub poll_secret: Zeroizing<String>,
-    pub credential: PublicKeyCredential,
+    pub credential: ClientCredential<PublicKeyCredential>,
 }
 
 /// `POST /auth/login/passkey`：パスキーで確かめ、セッションを作る。合わなければ 403
@@ -484,12 +502,22 @@ pub async fn passkey_login(
     // challenge は 1 回だけ使える。有効な challenge を取り出してから、確かめる直前に試行の枠を取る。
     let auth_state = take_challenge(&state, &pending.id, Challenge::Inline).await?;
     begin_pending_attempt(&state, &pending).await?;
-    if !verify_assertion(&state, pending.user_id, &auth_state, &req.credential).await? {
+    let Some(credential_id) =
+        verify_assertion(&state, pending.user_id, &auth_state, &req.credential).await?
+    else {
         finish_failed_attempt(&state, &pending.id).await?;
         return Err(ApiError::Forbidden("second_factor_failed"));
-    }
+    };
     let mut tx = db::begin_write(&state.pool).await?;
-    let (tokens, email) = complete(&state, &mut tx, &pending, now_ms(), true).await?;
+    let (tokens, email) = complete(
+        &state,
+        &mut tx,
+        &pending,
+        now_ms(),
+        true,
+        LoginInfo::with_passkey(credential_id),
+    )
+    .await?;
     tx.commit().await?;
     after_commit(&state, email);
     Ok(SecretJsonResponse(tokens))
@@ -522,7 +550,16 @@ pub async fn recovery_login(
         finish_failed_attempt(&state, &pending.id).await?;
         return Err(ApiError::Forbidden("second_factor_failed"));
     }
-    let (tokens, email) = complete(&state, &mut tx, &pending, now_ms(), true).await?;
+    // 復旧コードで始めたセッションは、パスキーに結び付けない（ADR 0017 の 4）。
+    let (tokens, email) = complete(
+        &state,
+        &mut tx,
+        &pending,
+        now_ms(),
+        true,
+        LoginInfo::AUTH_KEY,
+    )
+    .await?;
     tx.commit().await?;
     after_commit(&state, email);
     Ok(SecretJsonResponse(tokens))
@@ -565,7 +602,30 @@ pub async fn poll(
             .into_response());
     }
     let approved_at = pending.approved_at.unwrap_or_else(now_ms);
-    let (tokens, email) = complete(&state, &mut tx, &pending, approved_at, false).await?;
+    // 承認に使ったパスキーが、承認のあとに消されていれば、トークンを出さない（ADR 0017 の 6。消す側は、
+    // まだ無いセッションを失効できない）。
+    let login = match pending.approved_credential_id {
+        Some(id) => {
+            let alive: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM webauthn_credentials WHERE id = ? AND user_id = ?",
+            )
+            .bind(id)
+            .bind(pending.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if alive.is_none() {
+                sqlx::query("DELETE FROM pending_logins WHERE id = ?")
+                    .bind(&pending.id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                return Err(ApiError::Gone("login_expired"));
+            }
+            LoginInfo::with_passkey(id)
+        }
+        None => LoginInfo::AUTH_KEY,
+    };
+    let (tokens, email) = complete(&state, &mut tx, &pending, approved_at, false, login).await?;
     tx.commit().await?;
     after_commit(&state, email);
     Ok(SecretJsonResponse(tokens).into_response())
@@ -580,19 +640,34 @@ const LOOKUP_RATE_KEY: &str = "approval_lookup";
 /// 照会の枠の窓の長さ。
 const LOOKUP_WINDOW_MS: i64 = 60_000;
 
-/// 承認のコードを照会する前に、サーバ全体の枠を 1 つ取る。1 分の窓の上限に達していれば 429。
+/// 1 つの送り元の、照会の失敗の枠の鍵の前置き（`rate_limits` テーブル。#193）。
+const LOOKUP_SOURCE_PREFIX: &str = "approval_lookup:";
+
+/// 照会の枠を 1 つ取る。窓の上限に達していれば 429。取った窓の始まりを返す。
 ///
 /// 照会で分かるのは端末の名前と時刻だけで、承認にはそのアカウントのパスキーが要る。コードの
 /// 総当たりを遅くするために数える。枠は DB（`rate_limits`）で持ち、照会の前に取るので、同じ DB の
 /// 複数のプロセスでも、並んだ要求でも上限を超えない。コードが見つかったら [`release_lookup`] で
 /// 返すので、数えるのは失敗した照会だけになる。
-async fn reserve_lookup(state: &AppState) -> ApiResult<i64> {
-    let limit = i64::from(state.settings.approval_lookup_failures_per_minute);
+pub(crate) async fn reserve_lookup(state: &AppState, key: &str, limit: u32) -> ApiResult<i64> {
     let mut tx = db::begin_write(&state.pool).await?;
+    let window_start = reserve_window(&mut tx, key, limit).await?;
+    tx.commit().await?;
+    Ok(window_start)
+}
+
+/// [`reserve_lookup`] の中身。呼ぶ側の書き込みのトランザクションで枠を取る（ほかの枠と一緒に取り、
+/// どれかで断ったら、まとめて戻すため）。
+pub(crate) async fn reserve_window(
+    tx: &mut sqlx::SqliteConnection,
+    key: &str,
+    limit: u32,
+) -> ApiResult<i64> {
+    let limit = i64::from(limit);
     let now = now_ms();
     let row: Option<(i64, i64)> =
         sqlx::query_as("SELECT window_start, count FROM rate_limits WHERE key = ?")
-            .bind(LOOKUP_RATE_KEY)
+            .bind(key)
             .fetch_optional(&mut *tx)
             .await?;
     let (window_start, count) = match row {
@@ -609,21 +684,24 @@ async fn reserve_lookup(state: &AppState) -> ApiResult<i64> {
         "INSERT INTO rate_limits (key, window_start, count) VALUES (?, ?, ?)
          ON CONFLICT (key) DO UPDATE SET window_start = excluded.window_start, count = excluded.count",
     )
-    .bind(LOOKUP_RATE_KEY)
+    .bind(key)
     .bind(window_start)
     .bind(count + 1)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(window_start)
 }
 
 /// 見つかった照会の枠を返す。枠を取った窓がまだ続いているときだけ減らす（次の窓の失敗を減らさない）。
-async fn release_lookup(state: &AppState, window_start: i64) -> ApiResult<()> {
+pub(crate) async fn release_lookup(
+    state: &AppState,
+    key: &str,
+    window_start: i64,
+) -> ApiResult<()> {
     sqlx::query(
         "UPDATE rate_limits SET count = MAX(count - 1, 0) WHERE key = ? AND window_start = ?",
     )
-    .bind(LOOKUP_RATE_KEY)
+    .bind(key)
     .bind(window_start)
     .execute(&state.pool)
     .await?;
@@ -635,14 +713,55 @@ pub struct CodeRequest {
     pub user_code: String,
 }
 
-/// 承認のコードで保留中のログインを引く（照会）。照会の前にサーバ全体の枠を取り、見つかれば返す。
-/// 無ければ 404（枠を返さないので、失敗として数える）。
-async fn pending_for_lookup(state: &AppState, code: &str) -> ApiResult<PendingRow> {
-    let window = reserve_lookup(state).await?;
+/// 承認のコードで保留中のログインを引く（照会）。照会の前に、送り元ごとの枠と、サーバ全体の枠を
+/// 取り、見つかれば返す。無ければ 404（枠を返さないので、失敗として数える）。
+///
+/// 送り元ごとの枠（`approval_lookup_failures_per_source`）を先に取るので、1 つの送り元が無効な照会を
+/// 続けても、サーバ全体の枠（`approval_lookup_failures_per_minute`）を使い切れず、ほかの利用者の承認を
+/// 止められない（#193）。サーバ全体の枠は、多くの送り元に分けた総当たりを遅くするために残す。
+async fn pending_for_lookup(
+    state: &AppState,
+    source: &ClientSource,
+    code: &str,
+) -> ApiResult<PendingRow> {
+    let per_source = source
+        .0
+        .as_ref()
+        .map(|s| format!("{LOOKUP_SOURCE_PREFIX}{s}"));
+    let source_window = match &per_source {
+        Some(key) => Some(
+            reserve_lookup(
+                state,
+                key,
+                state.settings.approval_lookup_failures_per_source,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let window = match reserve_lookup(
+        state,
+        LOOKUP_RATE_KEY,
+        state.settings.approval_lookup_failures_per_minute,
+    )
+    .await
+    {
+        Ok(window) => window,
+        Err(err) => {
+            // サーバ全体の枠で断った。照会していないので、送り元の枠は返す。
+            if let (Some(key), Some(w)) = (&per_source, source_window) {
+                release_lookup(state, key, w).await?;
+            }
+            return Err(err);
+        }
+    };
     let pending = pending_by_code(&state.pool, code)
         .await?
         .ok_or(ApiError::NotFound)?;
-    release_lookup(state, window).await?;
+    release_lookup(state, LOOKUP_RATE_KEY, window).await?;
+    if let (Some(key), Some(w)) = (&per_source, source_window) {
+        release_lookup(state, key, w).await?;
+    }
     Ok(pending)
 }
 
@@ -650,10 +769,10 @@ async fn pending_for_lookup(state: &AppState, code: &str) -> ApiResult<PendingRo
 /// 無ければ 404。トークンは 256 ビットの乱数なので、照会の枠では数えない（照会の失敗が上限に
 /// 達していても、照会に通って画面を開いている利用者の承認と拒否を止めない）。
 async fn pending_for_action(state: &AppState, approval_token: &str) -> ApiResult<PendingRow> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PENDING_COLUMNS} FROM pending_logins
          WHERE approval_token_hash = ? AND expires_at > ? AND status = 'pending'"
-    ))
+    )))
     .bind(token_hash(approval_token))
     .bind(now_ms())
     .fetch_optional(&state.pool)
@@ -675,9 +794,10 @@ pub struct LookupResponse {
 /// 要求のオプションを返す（ログインしていなくても呼べる）。
 pub async fn approval_lookup(
     State(state): State<AppState>,
+    source: ClientSource,
     ApiJson(req): ApiJson<CodeRequest>,
 ) -> ApiResult<SecretJsonResponse<LookupResponse>> {
-    let pending = pending_for_lookup(&state, &req.user_code).await?;
+    let pending = pending_for_lookup(&state, &source, &req.user_code).await?;
     let passkeys = load_passkeys(&state.pool, pending.user_id).await?;
     if passkeys.is_empty() {
         return Err(ApiError::Conflict("no_passkeys"));
@@ -705,7 +825,7 @@ pub async fn approval_lookup(
 pub struct ApproveRequest {
     #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
     pub approval_token: Zeroizing<String>,
-    pub credential: PublicKeyCredential,
+    pub credential: ClientCredential<PublicKeyCredential>,
 }
 
 #[derive(Deserialize)]
@@ -764,20 +884,24 @@ pub async fn approval_approve(
     )
     .await?;
     begin_pending_attempt(&state, &pending).await?;
-    if !verify_assertion(&state, pending.user_id, &auth_state, &req.credential).await? {
+    let Some(credential_id) =
+        verify_assertion(&state, pending.user_id, &auth_state, &req.credential).await?
+    else {
         finish_failed_attempt(&state, &pending.id).await?;
         return Err(ApiError::Forbidden("second_factor_failed"));
-    }
+    };
     // 承認した時刻を記録し、ポーリングで作るセッションの second_factor_at に使う（端末が遅れて
     // 受け取っても、step-up の時間を延ばさない）。
     let now = now_ms();
     let mut tx = db::begin_write(&state.pool).await?;
     let res = sqlx::query(
         "UPDATE pending_logins SET status = 'approved', approved_at = ?,
+                                   approved_credential_id = ?,
                                    in_flight = MAX(in_flight - 1, 0)
          WHERE id = ? AND status = 'pending' AND expires_at > ?",
     )
     .bind(now)
+    .bind(credential_id)
     .bind(&pending.id)
     .bind(now)
     .execute(&mut *tx)
@@ -816,9 +940,22 @@ pub async fn approval_deny(
 
 /// 切れた保留中のログインを消す（定期処理）。
 pub async fn purge_expired(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> {
+    let now = now_ms();
+    // 窓の終わった照会の枠と、PRF の解錠のログインの枠（送り元・クレデンシャルごとの行が増え続けないように。
+    // どれも 1 分の窓）。
+    sqlx::query(
+        "DELETE FROM rate_limits
+         WHERE (key = ? OR key LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\') AND window_start <= ?",
+    )
+    .bind(LOOKUP_RATE_KEY)
+    .bind("approval\\_lookup:%")
+    .bind("passkey\\_unlock%")
+    .bind(now.saturating_sub(LOOKUP_WINDOW_MS))
+    .execute(pool)
+    .await?;
     Ok(
         sqlx::query("DELETE FROM pending_logins WHERE expires_at <= ?")
-            .bind(now_ms())
+            .bind(now)
             .execute(pool)
             .await?
             .rows_affected(),
