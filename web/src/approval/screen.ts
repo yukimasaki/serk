@@ -42,6 +42,8 @@ export type Screen =
       details: DetailRow[];
       /** 時間付きの承認の範囲の 1 行。 */
       scope: string | null;
+      /** 畳まずに出す、取り違えると困る結果（拡張の解錠で常駐エージェントも解錠すること）。 */
+      notice: string | null;
     }
   | { kind: "table"; heading: string; sensitive: boolean; groups: BodyRow[][] };
 
@@ -152,6 +154,7 @@ export function screenOf(view: ShowView): Screen {
       fingerprint: null,
       details: details(fields, skip, ["アイテム", "鍵"]),
       scope,
+      notice: null,
     };
   }
 
@@ -169,6 +172,7 @@ export function screenOf(view: ShowView): Screen {
       fingerprint: null,
       details: details(fields, op !== undefined && what.endsWith(op) ? ["操作"] : [], ["端末鍵の ID", "鍵"]),
       scope,
+      notice: null,
     };
   }
 
@@ -187,6 +191,7 @@ export function screenOf(view: ShowView): Screen {
       fingerprint: null,
       details: details(fields, ["消す鍵の数"], ["鍵"]),
       scope,
+      notice: null,
     };
   }
 
@@ -201,6 +206,7 @@ export function screenOf(view: ShowView): Screen {
       fingerprint: null,
       details: [],
       scope,
+      notice: null,
     };
   }
 
@@ -221,9 +227,6 @@ export function screenOf(view: ShowView): Screen {
       ? names.flatMap((n, i) => [...(i > 0 ? [{ text: " と " }] : []), { text: n, strong: true }])
       : [{ text: `Vault ${count} 件`, strong: true }];
     const rows: DetailRow[] = [{ label: "Vault", value: `${passing.value}（${count} 件）` }];
-    if (texts.length > 0) {
-      rows.push({ label: "常駐エージェント", value: "解錠する" });
-    }
     for (const f of fields) {
       if (f !== passing && f.label !== FINGERPRINT) {
         rows.push({ label: f.label, value: f.value });
@@ -238,6 +241,7 @@ export function screenOf(view: ShowView): Screen {
       fingerprint,
       details: rows,
       scope,
+      notice: texts.length > 0 ? UNLOCK_AGENT_TOO : null,
     };
   }
 

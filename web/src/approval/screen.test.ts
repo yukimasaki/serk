@@ -75,10 +75,9 @@ describe("screenOf", () => {
     expect(s.heading).toBe("ブラウザ拡張の解錠");
     expect(sentence(s)).toBe("プログラムが dev と personal の鍵を要求しています");
     expect(s.fingerprint).toBe("d19b f3f0 8278 2c87");
-    expect(s.details).toEqual([
-      { label: "Vault", value: "dev、personal（2 件）" },
-      { label: "常駐エージェント", value: "解錠する" },
-    ]);
+    // 常駐エージェントも解錠することは、［詳細］に畳まずに出す
+    expect(s.notice).toBe("常駐エージェントも解錠します");
+    expect(s.details).toEqual([{ label: "Vault", value: "dev、personal（2 件）" }]);
   });
 
   it("拡張の解錠：3 件からは件数にする", () => {
@@ -127,12 +126,13 @@ describe("screenOf", () => {
         sentence(s),
         s.fingerprint ?? "",
         s.scope ?? "",
+        s.notice ?? "",
         ...s.details.map((r) => r.value),
       ].join("\n");
       for (const line of v.lines.filter((l) => l.trim() !== "")) {
         const at = line.indexOf(": ");
         const value = at > 0 ? line.slice(at + 2) : line;
-        if (line.startsWith("Vault: ") || line.startsWith("操作: ") || line === "常駐エージェントも解錠します") {
+        if (line.startsWith("Vault: ") || line.startsWith("操作: ")) {
           continue;
         }
         // 時間付きの範囲の行は、上のテストで確かめる

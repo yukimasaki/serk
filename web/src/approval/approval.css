@@ -58,10 +58,16 @@
 
     display: flex;
     flex-direction: column;
-    height: 100dvh;
-    min-height: 14rem;
+    /* 窓が小さいときは中段を縮めず、ページ全体をスクロールする（指紋と［詳細］が消えない） */
+    min-height: 100dvh;
     padding: 18px 24px 16px;
     color: var(--md-sys-color-on-surface);
+  }
+
+  /* 知らない形の本文（ポリシーの承認など）は、今までどおり窓の高さに合わせ、表の中をスクロールする */
+  .approval-table {
+    height: 100dvh;
+    min-height: 14rem;
   }
 
   @media (prefers-color-scheme: dark) {
@@ -261,16 +267,13 @@
     box-decoration-break: clone;
   }
 
-  /* 中段：指紋と畳んだ行。開いて収まらないときは、ここだけがスクロールする */
+  /* 中段：指紋と畳んだ行 */
   .approval-mid {
     display: flex;
-    min-height: 0;
-    flex: 1 1 auto;
+    flex: 1 0 auto;
     flex-direction: column;
     gap: 8px;
     margin-top: 14px;
-    overflow-y: auto;
-    scrollbar-width: thin;
   }
 
   .approval[data-open] .approval-mid {
@@ -372,6 +375,26 @@
     color: var(--md-sys-color-on-surface-variant);
     font-size: 12px;
     white-space: nowrap;
+  }
+
+  /* 拡張の解錠で、常駐エージェントも解錠すること */
+  .approval-notice {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    margin: 4px 0 0;
+    color: var(--md-sys-color-on-surface);
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 20px;
+  }
+
+  .approval-notice svg {
+    width: 16px;
+    height: 16px;
+    color: var(--md-sys-color-primary);
   }
 
   /* 高機密：時間付きの承認の範囲 */

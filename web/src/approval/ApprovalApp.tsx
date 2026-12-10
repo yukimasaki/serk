@@ -56,6 +56,8 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   // ［詳細］を開いているか。show を受けるたびに閉じる
   const [open, setOpen] = useState(false);
   const onToggle = useCallback(() => setOpen((o) => !o), []);
+  // ［詳細］にフォーカスがあるときに押し始めたキー（物理キー `event.code`）
+  const toggleKeys = useRef(new Set<string>());
   const gate = useRef(new KeyGate());
   // キーとクリックのハンドラーが読む、今の表示と状態（知らせを受けたときに、state と一緒に書く）
   const current = useRef<{ view: View | null; verifying: boolean }>({ view: null, verifying: false });
@@ -90,6 +92,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
           setView(next);
           setVerifying(false);
           setOpen(false);
+          toggleKeys.current.clear();
           setShown((n) => n + 1);
           break;
         }
@@ -111,6 +114,10 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // ［詳細］にフォーカスがあるときに押し始めたキーだけを、開閉に使う
+      if ((e.key === "Enter" || e.key === " ") && !e.repeat && isToggle(document.activeElement)) {
+        toggleKeys.current.add(e.code);
+      }
       if (gate.current.keydown(e.key, e.code, e.repeat, buttonOf(document.activeElement))) {
         e.preventDefault();
       }
@@ -125,7 +132,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
         }
         // ［詳細］の開閉は、承認と拒否に関わらないので、ガードのあいだも Enter とスペースで開け閉めする
         // （押したときの既定の click は上の keydown で止めている）
-        if ((e.key === "Enter" || e.key === " ") && isToggle(document.activeElement)) {
+        if (toggleKeys.current.delete(e.code) && isToggle(document.activeElement)) {
           setOpen((o) => !o);
         }
         return;
@@ -139,7 +146,10 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
         choose(focused, action.gen);
       }
     };
-    const onBlur = () => gate.current.blur();
+    const onBlur = () => {
+      gate.current.blur();
+      toggleKeys.current.clear();
+    };
     // 押し始めたボタンからフォーカスが外れたら、そのボタンの押下の記録を消す
     const onFocusOut = (e: FocusEvent) => {
       const left = e.target instanceof Element ? buttonOf(e.target) : null;
@@ -185,7 +195,12 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   const heading = verifying ? VERIFYING_HEADING : shape.heading;
   const described =
     shape.kind === "flow"
-      ? ["approval-sentence", ...(shape.fingerprint !== null ? ["approval-fingerprint"] : [])].join(" ")
+      ? [
+          "approval-sentence",
+          ...(shape.notice !== null ? ["approval-notice"] : []),
+          ...(shape.fingerprint !== null ? ["approval-fingerprint"] : []),
+          ...(shape.scope !== null ? ["approval-scope"] : []),
+        ].join(" ")
       : shape.groups.length > 0
         ? "approval-body"
         : undefined;
@@ -198,7 +213,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       aria-labelledby="approval-heading"
       aria-describedby={described}
       data-open={open ? "" : undefined}
-      className="approval"
+      className={cn("approval", shape.kind === "table" && "approval-table")}
     >
       <header className="approval-head">
         {shape.sensitive && (
@@ -242,6 +257,12 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
               ),
             )}
           </p>
+          {shape.notice !== null && (
+            <p id="approval-notice" className="approval-notice">
+              <VaultIcon />
+              <span>{shape.notice}</span>
+            </p>
+          )}
           <div className="approval-mid">
             {shape.fingerprint !== null && (
               <div className="approval-card approval-fingerprint">
@@ -273,7 +294,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
           {shape.scope !== null && (
             <p className="approval-scope">
               <ClockIcon />
-              <span>{shape.scope}</span>
+              <span id="approval-scope">{shape.scope}</span>
             </p>
           )}
         </>

@@ -2661,7 +2661,10 @@ mod tests {
         if std::env::var_os("SERK_UPDATE_APPROVAL_FIXTURE").is_some() {
             std::fs::write(&path, &json).unwrap();
         }
-        let saved = std::fs::read_to_string(&path).unwrap_or_default();
+        // Windows で改行を CRLF にして取り出しても通るよう、改行をそろえて比べる
+        let saved = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
         assert!(
             saved == json,
             "承認の画面の見本（web/src/approval/screens.fixture.json）が Rust の文面と違います。\

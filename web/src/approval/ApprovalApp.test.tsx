@@ -218,7 +218,10 @@ describe("ApprovalApp", () => {
     expect(screen.getByText("高機密")).toHaveClass("bg-sensitive-container");
     expect(screen.getByText("本番（prod）").tagName).toBe("MARK");
     const dialog = screen.getByRole("alertdialog", { name: "読み取りの承認" });
-    expect(dialog).toHaveAccessibleDescription("プログラムが 本番（prod） のアイテムの読み取りを要求しています");
+    // 時間付きの承認の範囲も説明に入れる（ボタンへ直に移っても読み上げる）
+    expect(dialog).toHaveAccessibleDescription(
+      "プログラムが 本番（prod） のアイテムの読み取りを要求しています ［5 分間承認］を選ぶと: この Vault の読み取り（ほかの接続からの要求にも適用）",
+    );
     // 申告は畳んだ［詳細］の中だけ
     expect(screen.queryByText("serk read prod/db")).not.toBeInTheDocument();
     expect(screen.getByText(/^［5 分間承認］を選ぶと/)).toBeInTheDocument();
@@ -251,6 +254,14 @@ describe("ApprovalApp", () => {
     press(" ");
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(chosen(sent)).toEqual([]);
+    // ほかのボタンで押し始めたキーを［詳細］で離しても、開閉しない
+    screen.getByRole("button", { name: "拒否" }).focus();
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    toggle.focus();
+    fireEvent.keyUp(window, { key: " ", code: "Space" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(chosen(sent)).toEqual([]);
+    toggle.focus();
     // 次の show で閉じる
     press("Enter");
     send({ type: "show", ...fixture.normal });
@@ -265,7 +276,7 @@ describe("ApprovalApp", () => {
     expect(screen.getByText("d19b f3f0 8278 2c87")).toBeVisible();
     expect(screen.getByText("拡張のポップアップの指紋と照合")).toBeInTheDocument();
     expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(
-      "プログラムが dev と personal の鍵を要求しています d19b f3f0 8278 2c87",
+      "プログラムが dev と personal の鍵を要求しています 常駐エージェントも解錠します d19b f3f0 8278 2c87",
     );
     expect(screen.getByRole("button", { name: "解錠" })).toBeInTheDocument();
   });
