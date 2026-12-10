@@ -6,6 +6,8 @@ import { loginPayload, seedAccount, type Seeded } from "../test/seed";
 import { FakeAgent, type FakeAgentState } from "../test/fakeAgent";
 import { jsonBytes } from "@web/lib/encoding";
 import {
+  APPROVAL_EXPIRED,
+  APPROVAL_INTERRUPTED,
   AGENT_DISCONNECTED,
   AGENT_HELLO_ONLY,
   AGENT_KEY_STALE,
@@ -1018,5 +1020,251 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     const c2 = new Controller(fakePlatform());
     c2["platform"].connectNative = agent.connect;
     expect((await call(c2, loginRequest())).view.status).toBe("selecting");
+  });
+});
+
+describe("2 段階認証（ADR 0015 の 3-2）", () => {
+  let opened: string[];
+
+  beforeEach(() => {
+    server.recoveryCodes.set(EMAIL, new Set(["AAAA-BBBB-CCCC-DDDD"]));
+    server.publicUrl = "http://localhost:8080";
+    opened = [];
+    platform.openTab = async (url) => {
+      opened.push(url);
+    };
+  });
+
+  async function startLogin(c: Controller): Promise<Response> {
+    const res = await call(c, loginRequest());
+    expect(res.ok).toBe(true);
+    expect(res.view.status).toBe("approving");
+    return res;
+  }
+
+  /** 問い合わせの間隔だけ時計を進め、問い合わせの処理を終わらせる。 */
+  async function advance(seconds: number): Promise<void> {
+    await vi.advanceTimersByTimeAsync(seconds * 1000);
+  }
+
+  it("承認の画面をタブで開き、承認されたら Vault を選ぶ画面にする", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const c = new Controller(platform);
+    const res = await startLogin(c);
+    expect(res.view.approval).toEqual({
+      userCode: "ABCD-EFGH",
+      canOpen: true,
+      pageUrl: "http://localhost:8080/login/approve",
+    });
+    expect(opened).toEqual(["http://localhost:8080/login/approve#code=ABCD-EFGH"]);
+    // 承認されるまでは待つ。
+    await advance(3);
+    expect(c.view().status).toBe("approving");
+    server.approvePendingLogins();
+    await advance(3);
+    await vi.waitFor(() => expect(c.view().status).toBe("selecting"));
+    const selected = await call(c, { type: "select", vaultIds: [loginVault().id] });
+    expect(selected.view.status).toBe("unlocked");
+    // 承認を待つ印は残さない。
+    expect(await platform.session.get(["approvalSince"])).toEqual({});
+  });
+
+  it("slow_down なら間隔を 5 秒延ばす", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const c = new Controller(platform);
+    await startLogin(c);
+    server.slowDownNext = true;
+    await advance(3);
+    await vi.waitFor(() => expect(server.polls).toBe(1));
+    server.approvePendingLogins();
+    // 次の問い合わせは 8 秒後（3 秒＋5 秒）。3 秒では問い合わせない。
+    await advance(3);
+    expect(server.polls).toBe(1);
+    await advance(5);
+    await vi.waitFor(() => expect(server.polls).toBe(2));
+    await vi.waitFor(() => expect(c.view().status).toBe("selecting"));
+  });
+
+  it("拒否されたら待つのをやめ、知らせる", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const c = new Controller(platform);
+    await startLogin(c);
+    server.dropPendingLogins();
+    await advance(3);
+    const v = c.view();
+    expect(v.status).toBe("signedOut");
+    expect(v.notices).toContain(APPROVAL_EXPIRED);
+  });
+
+  it("2 段階認証を終えたあとでも、同期を始める前の確かめ（ADR 0016 の 3-3）に答えて続けられる", async () => {
+    server.accountApi = true;
+    await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: {} }) });
+    const c = new Controller(platform);
+    await startLogin(c);
+    const right = await call(c, { type: "recoveryLogin", code: "AAAA-BBBB-CCCC-DDDD" });
+    expect(right.ok).toBe(true);
+    expect(right.view.accountConfirm?.kind).toBe("rebuild");
+    const answered = await call(c, { type: "confirmAccount", answer: true });
+    expect(answered.ok).toBe(true);
+    expect(answered.view.status).toBe("selecting");
+  });
+
+  it("復旧コードでもログインを終えられる", async () => {
+    const c = new Controller(platform);
+    await startLogin(c);
+    const wrong = await call(c, { type: "recoveryLogin", code: "ZZZZ-ZZZZ-ZZZZ-ZZZZ" });
+    expect(wrong).toMatchObject({ ok: false, error: "復旧コードが正しくありません。" });
+    expect(wrong.view.status).toBe("approving");
+    const right = await call(c, { type: "recoveryLogin", code: "AAAA-BBBB-CCCC-DDDD" });
+    expect(right.ok).toBe(true);
+    expect(right.view.status).toBe("selecting");
+  });
+
+  it("キャンセル・ロックで待つのをやめる", async () => {
+    const c = new Controller(platform);
+    await startLogin(c);
+    expect((await call(c, { type: "cancelApproval" })).view.status).toBe("signedOut");
+    await startLogin(c);
+    await c.onDeviceLocked();
+    expect(c.view().status).toBe("signedOut");
+  });
+
+  it("ほかのオリジンの承認の画面は開かない", async () => {
+    server.publicUrl = "https://serk.example.com";
+    const c = new Controller(platform);
+    const res = await startLogin(c);
+    expect(opened).toEqual([]);
+    // 開けないときも、承認の画面の URL を出す（利用者が自分で開く）。
+    expect(res.view.approval).toEqual({
+      userCode: "ABCD-EFGH",
+      canOpen: false,
+      pageUrl: "https://serk.example.com/login/approve",
+    });
+    await call(c, { type: "cancelApproval" });
+  });
+
+  it("承認のあとの続きの途中でキャンセルしたら、その結果を使わない", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const c = new Controller(platform);
+    await startLogin(c);
+    server.approvePendingLogins();
+    // 続きの処理（第 2 段のパラメータの読み込み）を止めておき、そのあいだにキャンセルする。
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      if (String(input).endsWith("/account/master-kdf")) await gate;
+      return realFetch(input, init);
+    });
+    await advance(3);
+    await vi.waitFor(() => expect(server.polls).toBe(1));
+    expect(c.view().status).toBe("approving");
+    await call(c, { type: "cancelApproval" });
+    release();
+    await vi.waitFor(() => expect(c.view().status).toBe("signedOut"));
+    expect(c.view().notices).toEqual([]);
+  });
+
+  it("service worker が承認を待つあいだに止まったら、起き直したときに知らせる", async () => {
+    const c = new Controller(platform);
+    await startLogin(c);
+    const restarted = new Controller(fakePlatform(platform.local, platform.session));
+    const res = await call(restarted, { type: "getState" });
+    expect(res.view.status).toBe("signedOut");
+    expect(res.view.notices).toContain(APPROVAL_INTERRUPTED);
+    await call(c, { type: "cancelApproval" });
+  });
+});
+
+describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
+  beforeEach(() => {
+    server.accountApi = true;
+  });
+
+  it("確認済みの基準を account_id の鍵に置き、メールアドレスの鍵の古い記録は写さずに残す", async () => {
+    await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: { "x/y": [9, 9] } }) });
+    const c = new Controller(platform);
+    const first = await call(c, loginRequest());
+    // 新しい版で最初のログイン：記録を作り直すと確かめてから続ける。
+    expect(first.view.accountConfirm?.kind).toBe("rebuild");
+    expect((await call(c, { type: "confirmAccount", answer: true })).view.status).toBe("selecting");
+    await call(c, { type: "select", vaultIds: [loginVault().id] });
+    const accountId = server.user(EMAIL).accountId;
+    expect(stored().account.accountId).toBe(accountId);
+    const known = String(platform.local.read(`known:${BASE}|${accountId}`));
+    expect(known).toContain(loginVault().id);
+    expect(known).not.toContain("x/y");
+    expect(String(platform.local.read(`known:${BASE}|${EMAIL}`))).toContain("x/y");
+    // 2 回目からは確かめない。
+    await call(c, { type: "lock" });
+    expect((await call(c, loginRequest())).ok).toBe(true);
+  });
+
+  it("同じメールアドレスでも account_id が違えば止め、選んだときだけ別のアカウントとして使い、前の下限と選択を当てない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const before = stored().account;
+    // アカウントを消して、同じメールアドレスで作り直したことにする（account_id が変わる）。
+    server.user(EMAIL).accountId = "acct-recreated";
+    const res = await call(c, loginRequest());
+    expect(res.view.accountConfirm?.kind).toBe("changed");
+    const again = await call(c, { type: "confirmAccount", answer: true });
+    expect(again.ok).toBe(true);
+    expect(again.view.candidates.every((v) => !v.selected)).toBe(true);
+    await call(c, { type: "select", vaultIds: [loginVault().id] });
+    expect(stored().account.accountId).toBe("acct-recreated");
+    expect(stored().account.sessionId).not.toBe(before.sessionId);
+  });
+
+  it("この版より前にログインした拡張は、サーバが account_id を返す版なら、ロックの解除でログインし直してもらう", async () => {
+    server.accountApi = false;
+    const c = new Controller(platform);
+    await signIn(c);
+    expect(stored().account.accountId).toBeNull();
+    await call(c, { type: "lock" });
+    // サーバを新しい版に上げた。拡張用のセッションでは GET /account を呼べない（範囲の外）。
+    server.accountApi = true;
+    const res = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(res.ok).toBe(false);
+    expect(res.view.status).toBe("needsLogin");
+  });
+
+  it("古いサーバでは、メールアドレスの鍵の記録で今のまま使う", async () => {
+    server.accountApi = false;
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    expect((await call(c, { type: "unlock", password: PASSWORD, secretKey: null })).ok).toBe(true);
+    expect(platform.local.read(`known:${BASE}|${EMAIL}`)).toBeDefined();
+  });
+
+  it("新しい版に上げて最初のログインでも、同じサーバとメールアドレスの前の記録の第 2 段の下限を当てる", async () => {
+    server.accountApi = false;
+    const c = new Controller(platform);
+    await signIn(c);
+    // 前の記録に、今より高い下限があったことにする（サーバがコストを下げた）。
+    const account = stored().account;
+    await platform.local.set({ account: { ...account, accountId: undefined, masterKdf: { memory_kib: 1 << 20, iterations: 9, parallelism: 4, salt: "AAAAAAAAAAAAAAAAAAAAAA" } } });
+    server.accountApi = true;
+    const c2 = new Controller(platform);
+    expect((await call(c2, loginRequest())).view.accountConfirm?.kind).toBe("rebuild");
+    const res = await call(c2, { type: "confirmAccount", answer: true });
+    expect(res.ok).toBe(false);
+    expect(res.ok === false && res.error).toMatch(/コスト/);
+  });
+
+  it("確かめに答えたあと、初回の同期の前に止まったら、印を残さず次のログインでも確かめる", async () => {
+    await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: {} }) });
+    const c = new Controller(platform);
+    expect((await call(c, loginRequest())).view.accountConfirm?.kind).toBe("rebuild");
+    expect((await call(c, { type: "confirmAccount", answer: true })).ok).toBe(true);
+    // 選ぶ画面で取りやめた（初回の同期をしていない）。
+    await call(c, { type: "cancelSelect" });
+    expect(platform.local.read(`accounts:${BASE}`)).toBeUndefined();
+    const again = await call(c, loginRequest());
+    expect(again.view.accountConfirm?.kind).toBe("rebuild");
+    // 断ったら、受け取った普通のセッションを失効させ、確かめを閉じる。
+    const declined = await call(c, { type: "confirmAccount", answer: false });
+    expect(declined.view.accountConfirm).toBeNull();
   });
 });

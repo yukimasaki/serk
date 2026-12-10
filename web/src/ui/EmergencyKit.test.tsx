@@ -47,6 +47,27 @@ describe("緊急キットの紙面（#165）", () => {
     expect(document.querySelector(".serk-print-sheet")).toBeNull();
   });
 
+  it("iframe には <style> の要素を入れず、元のページの <style> と用紙の指定を構築したスタイルシートで渡す（CSP の style-src 'self'）", async () => {
+    const own = document.createElement("style");
+    own.textContent = ".serk-test-rule { color: red; }";
+    document.head.append(own);
+    let styles = -1;
+    let rules: string[] = [];
+    try {
+      vi.spyOn(printer, "print").mockImplementation((frame) => {
+        styles = frame.document.querySelectorAll("style").length;
+        rules = [...frame.document.adoptedStyleSheets].flatMap((s) => [...s.cssRules].map((r) => r.cssText));
+        opens(frame);
+      });
+      await printEmergencyKit(DATA);
+    } finally {
+      own.remove();
+    }
+    expect(styles).toBe(0);
+    expect(rules.some((r) => r.includes(".serk-test-rule"))).toBe(true);
+    expect(rules.some((r) => r.startsWith("@page"))).toBe(true);
+  });
+
   it("印刷の画面を閉じたら、iframe ごと取り除く", async () => {
     vi.spyOn(printer, "print").mockImplementation((frame) => frame.dispatchEvent(new Event("afterprint")));
     await printEmergencyKit(DATA);

@@ -23,6 +23,10 @@ export function startBackground(): void {
     clearLockSchedule: () => void chrome.alarms.clear(LOCK_ALARM),
     hasHostPermission: (origin) => chrome.permissions.contains({ origins: [hostPermission(origin)] }),
     deviceName: "Chrome 拡張",
+    // 2 段階認証の承認の画面（ADR 0015 の 3-2）
+    openTab: async (url) => {
+      await chrome.tabs.create({ url });
+    },
     // Windows の常駐エージェントのホスト（ADR 0014 の 6）。登録されていなければ、すぐにつなぎが切れる
     connectNative: () => {
       const port = chrome.runtime.connectNative(NATIVE_HOST);
