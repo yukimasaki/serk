@@ -16,7 +16,25 @@ name: 依存の脆弱性
 on:
   push:
     branches: [main]
+    # 依存が変わるときだけ流す。新しく公開された advisory は、毎日の実行で拾う（#207）
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - ".cargo/audit.toml"
+      - "**/bun.lock"
+      - "**/package.json"
+      - "scripts/bun-audit*"
+      - ".github/workflows/audit.yml"
   pull_request:
+    # 依存が変わるときだけ流す。新しく公開された advisory は、毎日の実行で拾う（#207）
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - ".cargo/audit.toml"
+      - "**/bun.lock"
+      - "**/package.json"
+      - "scripts/bun-audit*"
+      - ".github/workflows/audit.yml"
   schedule:
     # 毎日 21:17 UTC（日本時間 6:17）
     - cron: "17 21 * * *"

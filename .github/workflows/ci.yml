@@ -3,7 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    # 文書だけの変更では流さない（runner を長く占めないため。#207）
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
   # 手で流す（self-hosted の runner の確かめなど）
   workflow_dispatch:
 
