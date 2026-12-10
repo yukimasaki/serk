@@ -956,3 +956,156 @@ async fn clearing_a_staged_attempt_keeps_other_attempts() {
         .unwrap();
     assert_eq!(left, vec![ids[1].clone()]);
 }
+
+/// 版 1 のアカウント（Vault "a" を持つ）を作り、トークン・Master Key・パラメータを返す。
+async fn v1_account(app: &TestApp, email: &str) -> (String, MasterKey, MasterKdfParams) {
+    let c = Client::new(email);
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    assert_eq!(
+        register(app, &c, Some(&params)).await.status,
+        StatusCode::CREATED
+    );
+    let token = login(app, &c).await;
+    let master = c.master_v2(&params);
+    let (res, _) = create_vault(app, &token, &master, "a", Some(1)).await;
+    assert_eq!(res.status, StatusCode::CREATED);
+    (token, master, params)
+}
+
+/// 版 2 への切り替えの試みは 3 つまで。4 つ目を預けると、いちばん古い試みを消す（ADR 0019 の 6）。
+#[tokio::test]
+async fn staged_switch_attempts_are_capped_at_three() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let (token, master, params) = v1_account(&app, "cap@example.com").await;
+    let sync = sync_all(&app, &token).await;
+    let mut ids = Vec::new();
+    for i in 0..4_i64 {
+        let ak = generate_account_key().unwrap();
+        let id = generate_key_id().unwrap();
+        let body = hierarchy_body(&sync, &master, &master, &ak, &id, 1, &params);
+        let res = post(
+            &app,
+            &token,
+            "/api/v1/account/key-hierarchy/staged-vaults",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        // 預けた順が時刻で分かるようにする（同じミリ秒に収まっても順が決まるように）。
+        sqlx::query("UPDATE master_kdf_staged_vaults SET created_at = ? WHERE attempt_id = ?")
+            .bind(1000 + i)
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        ids.push((id, body));
+    }
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT attempt_id FROM master_kdf_staged_vaults ORDER BY created_at")
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        left,
+        ids[1..]
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>()
+    );
+    // 残っている試みの続きを預けても、ほかの試みは消さない
+    let res = post(
+        &app,
+        &token,
+        "/api/v1/account/key-hierarchy/staged-vaults",
+        ids[1].1.clone(),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT attempt_id) FROM master_kdf_staged_vaults")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 3);
+}
+
+/// 預けたあと、確定の前に Vault が作られたら、確定は 409 `version_conflict`。
+#[tokio::test]
+async fn switch_after_staging_refuses_a_new_vault() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let (token, master, params) = v1_account(&app, "newvault@example.com").await;
+    let sync = sync_all(&app, &token).await;
+    let ak = generate_account_key().unwrap();
+    let id = generate_key_id().unwrap();
+    let body = hierarchy_body(&sync, &master, &master, &ak, &id, 1, &params);
+    let res = post(
+        &app,
+        &token,
+        "/api/v1/account/key-hierarchy/staged-vaults",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let (res, _) = create_vault(&app, &token, &master, "b", Some(1)).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let mut commit = body;
+    commit["vaults"] = json!([]);
+    let res = post(&app, &token, "/api/v1/account/key-hierarchy", commit).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "version_conflict");
+    assert_eq!(master_kdf(&app, &token).await["key_hierarchy"], 1);
+}
+
+/// 版 2 のアカウントで、Account Key の ID を付けずに第 2 段の切り替えを送ると 409 `account_key_changed`。
+#[tokio::test]
+async fn v2_master_switch_without_account_key_id_is_refused() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "noid@example.com").await;
+    let app = start(&pool, Some(HIGHER)).await;
+    let params = MasterKdfParams::generate(core(HIGHER)).unwrap();
+    let new_master = a.c.master_v2(&params);
+    let res = post(
+        &app,
+        &a.token,
+        "/api/v1/account/master-kdf",
+        json!({
+            "expected_generation": 2,
+            "master_kdf": master_json(&params),
+            "key_hierarchy": 2,
+            "wrapped_account_key":
+                wrap_account_key_with_master(&new_master, &a.account_key_id, &a.account_key)
+                    .unwrap()
+                    .to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "account_key_changed");
+    assert_eq!(master_kdf(&app, &a.token).await["master_key_generation"], 2);
+}
+
+/// 試みの ID が無い・形が違う取りやめは、JSON の 400 `invalid_account_key_id`。
+#[tokio::test]
+async fn clearing_an_attempt_without_an_id_is_a_json_error() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let (token, _, _) = v1_account(&app, "noquery@example.com").await;
+    for uri in [
+        "/api/v1/account/key-hierarchy/staged-vaults",
+        "/api/v1/account/key-hierarchy/staged-vaults?other=1",
+        "/api/v1/account/key-hierarchy/staged-vaults?account_key_id=XYZ",
+    ] {
+        let res = app
+            .call(Method::DELETE, uri, Some(&token), None, None)
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(
+            res.body["error"], "invalid_account_key_id",
+            "{uri}: {}",
+            res.raw
+        );
+    }
+}

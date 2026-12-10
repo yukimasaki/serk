@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::Json;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 
@@ -363,6 +364,9 @@ async fn stage(
     .bind(cost.parallelism)
     .execute(&mut *tx)
     .await?;
+    if purpose == Purpose::KeyHierarchy && !req.vaults.is_empty() {
+        evict_old_attempts(&mut tx, user.user_id, attempt).await?;
+    }
     let now = now_ms();
     for v in &req.vaults {
         let inserted = sqlx::query(
@@ -407,6 +411,56 @@ async fn stage(
     .await?;
     tx.commit().await?;
     Ok(StagedVaults { staged })
+}
+
+/// 1 つのアカウントで預けておける、版 2 への切り替えの試み（`attempt_id`）の数（ADR 0019 の 6）。
+pub const MAX_KEY_HIERARCHY_ATTEMPTS: usize = 3;
+
+/// 版 2 への切り替えで、新しい試み（`attempt`）のラップを預ける前に、ほかの試みを
+/// [`MAX_KEY_HIERARCHY_ATTEMPTS`] − 1 個までに減らす。いちばん古い試み（行の `created_at` の最小）から
+/// 消す（ADR 0019 の 6）。断る形にすると、止まった試みが [`STAGED_TTL_MS`] のあいだ残るあいだ、
+/// その利用者が切り替えられなくなるため。もう預けてある試みの続きなら、何も消さない。
+async fn evict_old_attempts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: i64,
+    attempt: &str,
+) -> ApiResult<()> {
+    let purpose = Purpose::KeyHierarchy.as_str();
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM master_kdf_staged_vaults
+                        WHERE user_id = ? AND purpose = ? AND attempt_id = ?)",
+    )
+    .bind(user_id)
+    .bind(purpose)
+    .bind(attempt)
+    .fetch_one(&mut **tx)
+    .await?;
+    if known {
+        return Ok(());
+    }
+    let others: Vec<String> = sqlx::query_scalar(
+        "SELECT attempt_id FROM master_kdf_staged_vaults
+         WHERE user_id = ? AND purpose = ? AND attempt_id <> ?
+         GROUP BY attempt_id ORDER BY min(created_at), attempt_id",
+    )
+    .bind(user_id)
+    .bind(purpose)
+    .bind(attempt)
+    .fetch_all(&mut **tx)
+    .await?;
+    let excess = (others.len() + 1).saturating_sub(MAX_KEY_HIERARCHY_ATTEMPTS);
+    for old in others.iter().take(excess) {
+        sqlx::query(
+            "DELETE FROM master_kdf_staged_vaults
+             WHERE user_id = ? AND purpose = ? AND attempt_id = ?",
+        )
+        .bind(user_id)
+        .bind(purpose)
+        .bind(old)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 /// 預けたラップの試みの ID。版 2 への切り替えでは、新しい Account Key の ID（端末ごとの試みごとに
@@ -1253,12 +1307,18 @@ pub struct ClearAttempt {
 
 /// `DELETE /account/key-hierarchy/staged-vaults?account_key_id=...`：版 2 への切り替えのために預けた
 /// ラップのうち、その試みの分だけを消す（ほかの端末の試みは残す。ADR 0017 の 1）。
+///
+/// `account_key_id` が無い・読めない・形が違うときは 400 `invalid_account_key_id`（JSON の応答。axum の
+/// 問い合わせの読み取りの失敗は平文の 400 になるので、ここで置き換える）。
 pub async fn clear_key_hierarchy_staged_vaults(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(q): Query<ClearAttempt>,
+    q: Result<Query<ClearAttempt>, QueryRejection>,
 ) -> ApiResult<axum::http::StatusCode> {
     require_full_session(&user)?;
+    let Ok(Query(q)) = q else {
+        return Err(ApiError::BadRequest("invalid_account_key_id"));
+    };
     validate_account_key_id(&q.account_key_id)?;
     let mut tx = user.begin_write(&state).await?;
     sqlx::query(
