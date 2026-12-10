@@ -135,6 +135,9 @@ impl MasterKdfDto {
     }
 }
 
+/// メールアドレスを正規化する（前後の空白を除き、小文字にする）。ログイン・`kdf-params`・管理者の
+/// サブコマンドなど、登録済みのアカウントを引くときに使う。前からある緩い検査のままにし、
+/// [`normalize_new_email`] の厳しい検査を入れる前に登録したアカウントも引けるようにする。
 pub fn normalize_email(email: &str) -> ApiResult<String> {
     let email = email.trim().to_lowercase();
     let valid = email.len() <= 254
@@ -147,6 +150,51 @@ pub fn normalize_email(email: &str) -> ApiResult<String> {
     } else {
         Err(ApiError::BadRequest("invalid_email"))
     }
+}
+
+/// 新しく保存するメールアドレス（登録とメールアドレスの変更）を正規化し、厳しく確かめる（#193）。
+///
+/// 制御文字（端末のエスケープシーケンス）と書式文字（表示の向きや幅を変える文字）は断る。管理者の
+/// サブコマンドが端末に出し、パスキーの認証器の画面にも出るため。`@` は 1 つだけ、ドメインのラベルは
+/// 空にしない。
+pub fn normalize_new_email(email: &str) -> ApiResult<String> {
+    let email = normalize_email(email)?;
+    let valid = email.split_once('@').is_some_and(|(_, domain)| {
+        !domain.contains('@') && domain.split('.').all(|label| !label.is_empty())
+    }) && !email.chars().any(|c| c.is_control() || is_format_char(c));
+    if valid {
+        Ok(email)
+    } else {
+        Err(ApiError::BadRequest("invalid_email"))
+    }
+}
+
+/// Unicode の書式文字（一般カテゴリ Cf）。
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 fn decode_b64(value: &str, what: &'static str) -> ApiResult<Vec<u8>> {
@@ -582,7 +630,7 @@ pub async fn register(
     let source_guard = state
         .register_limiter
         .begin(&source, state.settings.register_limits())?;
-    let email = normalize_email(&req.email)?;
+    let email = normalize_new_email(&req.email)?;
     let salt = decode_b64(&req.kdf.salt, "invalid_kdf_params")?;
     let client_cost = Argon2Cost {
         memory_kib: req.kdf.memory_kib,
@@ -1297,6 +1345,28 @@ mod tests {
             user.begin_write(&state).await,
             Err(ApiError::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn new_emails_are_checked_strictly() {
+        assert_eq!(
+            normalize_new_email("  Alice@Example.COM ").ok().as_deref(),
+            Some("alice@example.com")
+        );
+        for bad in [
+            "a\u{1b}[31m@example.com",
+            "a\u{0}b@example.com",
+            "a\u{202e}b@example.com",
+            "a\u{61c}b@example.com",
+            "a\u{e0041}b@example.com",
+            "a@b@example.com",
+            "a@example..com",
+            "a@.example.com",
+        ] {
+            assert!(normalize_new_email(bad).is_err(), "{bad:?}");
+            // 登録済みのアカウントを引く正規化は、前のまま通す（ログインできなくしない）。
+            assert!(normalize_email(bad).is_ok(), "{bad:?}");
+        }
     }
 
     #[test]
