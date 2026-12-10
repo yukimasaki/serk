@@ -7,6 +7,8 @@
  * content script にだけ渡す（`core/autofill`）。
  */
 
+import type { AccountConfirmation } from "@web/vault/accountRecords";
+
 export type LoginRequest = {
   type: "login";
   serverUrl: string;
@@ -18,6 +20,10 @@ export type LoginRequest = {
   storeSecretKey: boolean;
   /** 出す Vault を選び直す（`false` なら、選んである Vault で拡張用のセッションを発行し直す）。 */
   reselect: boolean;
+  /**
+   * 同期を始める前の確かめ（ADR 0016 の 3-3）に、利用者が答えた。前の応答の `confirm` と同じ値を付けて送り直す。
+   */
+  confirmAccount?: AccountConfirmation;
 };
 
 export type Request =
@@ -121,7 +127,8 @@ export type View = {
 
 export type Response =
   | { ok: true; view: View; message?: string; done?: boolean }
-  | { ok: false; error: string; view: View };
+  /** `confirm` は、ログインを続ける前に利用者に確かめること（答えたら `confirmAccount` を付けて送り直す）。 */
+  | { ok: false; error: string; view: View; confirm?: AccountConfirmation };
 
 /** メッセージの送り手が、この拡張のページ（ポップアップ）か。 */
 export function isTrustedSender(
@@ -154,6 +161,9 @@ export function parseRequest(value: unknown): Request | null {
     case "login":
       if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
       if (typeof r.storeSecretKey !== "boolean" || typeof r.reselect !== "boolean") return null;
+      if (r.confirmAccount !== undefined && !["rebuild", "newAccount", "changed"].includes(r.confirmAccount as string)) {
+        return null;
+      }
       return r as unknown as LoginRequest;
     case "recoveryLogin":
       if (!str(r.code)) return null;

@@ -351,6 +351,11 @@ export class FakeServer {
       return new Response(null, { status: 204 });
     }
 
+    // アカウントの API を知らない古いサーバでは、route が無いので、範囲の照合より前に 404 になる。
+    if (!this.accountApi && (path === "/account" || path.startsWith("/account/password") || path === "/account/email")) {
+      return json(404, { error: "not_found" });
+    }
+
     // ---- 拡張用のセッション（ADR 0014 の 2） ----
     if (session.scope !== null) {
       const one = path.match(/^\/vaults\/([^/]+)$/);

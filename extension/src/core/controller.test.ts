@@ -1162,3 +1162,67 @@ describe("2 段階認証（ADR 0015 の 3-2）", () => {
     await call(c, { type: "cancelApproval" });
   });
 });
+
+describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
+  beforeEach(() => {
+    server.accountApi = true;
+  });
+
+  it("確認済みの基準を account_id の鍵に置き、メールアドレスの鍵の古い記録は写さずに残す", async () => {
+    await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: { "x/y": [9, 9] } }) });
+    const c = new Controller(platform);
+    const first = await call(c, loginRequest());
+    // 新しい版で最初のログイン：記録を作り直すと確かめてから続ける。
+    expect(first.ok).toBe(false);
+    expect(first.ok === false && first.confirm).toBe("rebuild");
+    expect((await call(c, loginRequest({ confirmAccount: "rebuild" }))).ok).toBe(true);
+    await call(c, { type: "select", vaultIds: [loginVault().id] });
+    const accountId = server.user(EMAIL).accountId;
+    expect(stored().account.accountId).toBe(accountId);
+    const known = String(platform.local.read(`known:${BASE}|${accountId}`));
+    expect(known).toContain(loginVault().id);
+    expect(known).not.toContain("x/y");
+    expect(String(platform.local.read(`known:${BASE}|${EMAIL}`))).toContain("x/y");
+    // 2 回目からは確かめない。
+    await call(c, { type: "lock" });
+    expect((await call(c, loginRequest())).ok).toBe(true);
+  });
+
+  it("同じメールアドレスでも account_id が違えば止め、選んだときだけ別のアカウントとして使い、前の下限と選択を当てない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const before = stored().account;
+    // アカウントを消して、同じメールアドレスで作り直したことにする（account_id が変わる）。
+    server.user(EMAIL).accountId = "acct-recreated";
+    const res = await call(c, loginRequest());
+    expect(res.ok === false && res.confirm).toBe("changed");
+    const again = await call(c, loginRequest({ confirmAccount: "changed" }));
+    expect(again.ok).toBe(true);
+    expect(again.view.candidates.every((v) => !v.selected)).toBe(true);
+    await call(c, { type: "select", vaultIds: [loginVault().id] });
+    expect(stored().account.accountId).toBe("acct-recreated");
+    expect(stored().account.sessionId).not.toBe(before.sessionId);
+  });
+
+  it("この版より前にログインした拡張は、サーバが account_id を返す版なら、ロックの解除でログインし直してもらう", async () => {
+    server.accountApi = false;
+    const c = new Controller(platform);
+    await signIn(c);
+    expect(stored().account.accountId).toBeNull();
+    await call(c, { type: "lock" });
+    // サーバを新しい版に上げた。拡張用のセッションでは GET /account を呼べない（範囲の外）。
+    server.accountApi = true;
+    const res = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(res.ok).toBe(false);
+    expect(res.view.status).toBe("needsLogin");
+  });
+
+  it("古いサーバでは、メールアドレスの鍵の記録で今のまま使う", async () => {
+    server.accountApi = false;
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    expect((await call(c, { type: "unlock", password: PASSWORD, secretKey: null })).ok).toBe(true);
+    expect(platform.local.read(`known:${BASE}|${EMAIL}`)).toBeDefined();
+  });
+});

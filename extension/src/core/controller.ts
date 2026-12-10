@@ -28,6 +28,12 @@ import {
 } from "@web/api/client";
 import { fromBase64Url, readJsonAndWipe, toBase64Url, utf8 } from "@web/lib/encoding";
 import { atLeast, costChecks } from "@web/vault/kdfPolicy";
+import {
+  SERVER_OUTDATED,
+  checkAccount,
+  recordAccount,
+  type AccountConfirmation,
+} from "@web/vault/accountRecords";
 import { COST_LOWERED, COST_OUT_OF_RANGE, UserError, readMasterState } from "@web/vault/kdfState";
 import { KnownRevisions } from "@web/vault/knownRevisions";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "@web/vault/types";
@@ -48,7 +54,9 @@ import {
   SESSION_ACCESS_TOKEN,
   SESSION_LAST_ACTIVE,
   SESSION_UNLOCK,
+  accountMarkersKey,
   knownKey,
+  knownKeyOf,
   parseAccount,
   parseItemOptions,
   parseRevocations,
@@ -143,6 +151,38 @@ export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault �
 export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してください。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
+/** この版より前にログインし、サーバが `account_id` を返す版になった（ADR 0016 の 3-3）。 */
+export const RELOGIN_FOR_ACCOUNT_ID = "サーバが新しい版になりました。ログインし直してください。";
+
+/** 同期を始める前の確かめの題（WebUI と同じ。ADR 0016 の 3-3）。 */
+export const ACCOUNT_CONFIRM_TITLES: Record<AccountConfirmation, string> = {
+  rebuild: "巻き戻しの検出に使う記録を作り直しますか？",
+  newAccount: "この拡張で初めてのアカウントです。続けますか？",
+  changed: "前にログインしたアカウントと違います。別のアカウントとして使いますか？",
+};
+
+/** ログインを続ける前に、利用者に確かめる（ポップアップは答えを付けて送り直す）。 */
+class AccountConfirmRequired extends UserError {
+  constructor(readonly kind: AccountConfirmation) {
+    super(ACCOUNT_CONFIRM_TITLES[kind]);
+    this.name = "AccountConfirmRequired";
+  }
+}
+
+/**
+ * 前のアカウントと同じか（ADR 0016 の 3-3）。どちらかが `account_id` を持てば `account_id` で、どちらも持たない
+ * （`GET /account` の無い古いサーバ）ならサーバの URL とメールアドレスで決める。
+ */
+function sameAccount(
+  prev: StoredAccount | null,
+  next: Pick<StoredAccount, "serverUrl" | "email" | "accountId">,
+): StoredAccount | null {
+  if (!prev || prev.serverUrl !== next.serverUrl) return null;
+  if (typeof prev.accountId === "string" || typeof next.accountId === "string") {
+    return prev.accountId === next.accountId ? prev : null;
+  }
+  return prev.email.toLowerCase() === next.email.toLowerCase() ? prev : null;
+}
 
 type Selecting = {
   api: ApiClient;
@@ -173,6 +213,8 @@ type SignIn = {
   storeSecretKey: boolean;
   reselect: boolean;
   epoch: number;
+  /** 同期を始める前の確かめ（ADR 0016 の 3-3）に、利用者が答えたもの。 */
+  confirmAccount?: AccountConfirmation;
 };
 
 /** 2 段階認証の承認を待っているログイン（ADR 0015 の 3-2）。service worker のメモリにだけ持つ。 */
@@ -467,6 +509,7 @@ export class Controller {
       }
       return { ok: true, view: this.view() };
     } catch (err) {
+      if (err instanceof AccountConfirmRequired) return { ok: false, error: err.message, view: this.view(), confirm: err.kind };
       const context = req.type === "login" || req.type === "recoveryLogin" ? "login" : "other";
       return { ok: false, error: describeError(err, context), view: this.view() };
     }
@@ -552,19 +595,19 @@ export class Controller {
   private async loginWithAgent(args: {
     api: ApiClient;
     fullTokens: Selecting["fullTokens"];
-    base: Pick<StoredAccount, "serverUrl" | "email" | "kdf" | "masterKdf">;
+    base: Pick<StoredAccount, "serverUrl" | "email" | "kdf" | "masterKdf" | "accountId">;
     status: AgentStatus;
     epoch: number;
   }): Promise<void> {
     const { api, fullTokens, base, status, epoch } = args;
     const prev = this.account;
     const prevApi = this.api;
-    const same = !!prev && prev.serverUrl === base.serverUrl && prev.email.toLowerCase() === base.email.toLowerCase();
+    const same = sameAccount(prev, base);
     const onServer = new Set((await listVaults(api)).map((v) => v.id));
     this.check(epoch);
     const ids = status.extensionVaults.filter((id) => onServer.has(id)).slice(0, MAX_SCOPE_VAULTS);
     if (ids.length === 0) throw new UserError(AGENT_NO_VAULT);
-    const issued = await api.issueExtensionSession(ids, this.platform.deviceName, same ? prev.sessionId : null);
+    const issued = await api.issueExtensionSession(ids, this.platform.deviceName, same ? same.sessionId : null);
     void this.discardSession(base.serverUrl, api, fullTokens.current, false);
     const account: StoredAccount = {
       ...base,
@@ -616,6 +659,8 @@ export class Controller {
       const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
       api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
     }
+    await this.ensureMigrated(account, api);
+    this.check(epoch);
     const known = await this.openKnown(account);
     const states = new Map<string, VaultView["state"]>();
     const servers = new Map<string, ServerVault>();
@@ -709,6 +754,67 @@ export class Controller {
       temp?.free();
     }
     await this.syncNow(this.epoch);
+  }
+
+  /**
+   * 認証のあと（普通のセッションで）`GET /account` を呼び、確認済みの基準をどのアカウントの記録で引くかを決める
+   * （ADR 0016 の 3-3）。確かめが要り、利用者がまだ答えていなければ `AccountConfirmRequired`。
+   */
+  private async resolveAccount(
+    api: ApiClient,
+    serverUrl: string,
+    email: string,
+    answered: AccountConfirmation | undefined,
+    prev: StoredAccount | null,
+  ): Promise<{ accountId: string | null; email: string }> {
+    const info = await api.account();
+    const markersKey = accountMarkersKey(serverUrl);
+    const store = await ChromeKnownStorage.open(this.platform.local, markersKey);
+    const legacyKey = knownKey(serverUrl, email);
+    const got = await this.platform.local.get([legacyKey]);
+    // メールアドレスの鍵の古い記録。ほかのメールアドレスのものは、前のアカウントのものだけを見る。
+    const legacy =
+      got[legacyKey] !== undefined
+        ? "this"
+        : prev && prev.serverUrl === serverUrl && typeof prev.accountId !== "string"
+          ? "other"
+          : "none";
+    const check = checkAccount(store, markersKey, email, info, legacy);
+    switch (check.kind) {
+      case "legacy":
+        return { accountId: null, email };
+      case "outdated":
+        throw new UserError(SERVER_OUTDATED);
+      case "rebuild":
+      case "newAccount":
+      case "changed":
+        if (answered !== check.kind) throw new AccountConfirmRequired(check.kind);
+        break;
+      case "known":
+      case "first":
+        break;
+    }
+    recordAccount(store, markersKey, info!.email, check.accountId);
+    await store.flush();
+    return { accountId: check.accountId, email: info!.email };
+  }
+
+  /**
+   * この版より前にログインし、まだ `account_id` の記録に移していない（拡張用のセッションしか持たない）。サーバが
+   * `GET /account` を持つ版になっていれば、拡張用のセッションでは呼べない（範囲の外で 403）ので、一度ログインし
+   * 直してもらう。古いサーバ（404）なら今のまま使う（ADR 0016 の 3-3）。
+   */
+  private async ensureMigrated(account: StoredAccount, api: ApiClient): Promise<void> {
+    if (typeof account.accountId === "string") return;
+    let legacy = false;
+    try {
+      legacy = (await api.account()) === null;
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 403)) throw err;
+    }
+    if (legacy) return;
+    await this.expireForRelogin(RELOGIN_FOR_ACCOUNT_ID);
+    throw new UserError(RELOGIN_FOR_ACCOUNT_ID);
   }
 
   /** 拡張用のセッションを失効させ、ログインし直してもらう（アカウントの設定は残す）。 */
@@ -846,8 +952,10 @@ export class Controller {
     if (email === "") throw new UserError("メールアドレスを入力してください。");
     if (req.password === "") throw new UserError("マスターパスワードを入力してください。");
     const prev = this.account;
-    const same = !!prev && prev.serverUrl === serverUrl && prev.email.toLowerCase() === email.toLowerCase();
-    const secretKey = this.secretKeyFrom(req.secretKey, same ? prev : null);
+    // 認証の前は、置いてある Secret Key を使ってよいかだけをサーバの URL とメールアドレスで決める（違えば認証で断られる）。
+    // 前のアカウントと同じか（第 2 段の下限、Vault の選択、セッション）は、認証のあとに `account_id` で決める。
+    const sameLogin = !!prev && prev.serverUrl === serverUrl && prev.email.toLowerCase() === email.toLowerCase();
+    const secretKey = this.secretKeyFrom(req.secretKey, sameLogin ? prev : null);
     await this.cancelSelecting();
     const epoch = this.epoch;
 
@@ -880,8 +988,9 @@ export class Controller {
         serverUrl,
         email,
         kdf,
-        same,
+        same: sameLogin,
         prev,
+        confirmAccount: req.confirmAccount,
         storeSecretKey: req.storeSecretKey,
         reselect: req.reselect,
         epoch,
@@ -908,11 +1017,19 @@ export class Controller {
    * につなぐか、鍵束を作って Vault を選ぶ画面にする。失敗したら、受け取った普通のセッションを失効させる。
    */
   private async afterSignIn(signIn: SignIn): Promise<void> {
-    const { api, fullTokens, stage, secretKey, serverUrl, email, kdf, same, prev, epoch } = signIn;
+    const { api, fullTokens, stage, secretKey, serverUrl, email, kdf, same: sameLogin, prev, epoch } = signIn;
     let keyring: Keyring | null = null;
     try {
+      const resolved = await this.resolveAccount(api, serverUrl, email, signIn.confirmAccount, prev);
+      this.check(epoch);
+      const identity = { serverUrl, email: resolved.email, accountId: resolved.accountId };
+      const same = sameAccount(prev, identity);
       const master = await readMasterState(api);
-      if (same && prev && prev.masterKdf !== null && (master.kdf === null || !atLeast(master.kdf, prev.masterKdf))) {
+      // 第 2 段の下限は、同じアカウントのほか、まだ account_id を控えていない前の記録でサーバの URL とメールアドレスが
+      // 同じときにも当てる（新しい版に上げて最初のログインで、下限の確かめが外れる窓を作らない）。Vault の選択と
+      // セッションは、ID で確かめられないので引き継がない。
+      const floor = same ?? (sameLogin && prev && typeof prev.accountId !== "string" ? prev : null);
+      if (floor && floor.masterKdf !== null && (master.kdf === null || !atLeast(master.kdf, floor.masterKdf))) {
         throw new UserError(COST_LOWERED);
       }
       // Windows の常駐エージェントがあり、拡張に出す Vault をポリシーで決めていれば、つなぐ形にする（ADR 0014 の 2・6）
@@ -922,7 +1039,7 @@ export class Controller {
         await this.loginWithAgent({
           api,
           fullTokens,
-          base: { serverUrl, email, kdf, masterKdf: master.kdf },
+          base: { ...identity, kdf, masterKdf: master.kdf },
           status: agentStatus,
           epoch,
         });
@@ -930,14 +1047,13 @@ export class Controller {
       }
       keyring = buildKeyring(stage, master.kdf);
       const account: StoredAccount = {
-        serverUrl,
-        email,
+        ...identity,
         kdf,
         masterKdf: master.kdf,
         secretKey: signIn.storeSecretKey ? Array.from(secretKey) : null,
-        refreshToken: same && prev ? prev.refreshToken : null,
-        sessionId: same && prev ? prev.sessionId : null,
-        vaultIds: same && prev ? [...prev.vaultIds] : [],
+        refreshToken: same ? same.refreshToken : null,
+        sessionId: same ? same.sessionId : null,
+        vaultIds: same ? [...same.vaultIds] : [],
       };
       const knownState = await this.knownOf(account);
       const known = knownState.known;
@@ -1135,10 +1251,10 @@ export class Controller {
     const epoch = this.epoch;
     const prev = this.account;
     const prevApi = this.api;
-    const same = !!prev && prev.serverUrl === sel.account.serverUrl && prev.email.toLowerCase() === sel.account.email.toLowerCase();
+    const same = sameAccount(prev, sel.account);
     // 同じアカウントの古い拡張用のセッションは、発行と同じトランザクションでサーバが失効させる。
     // 201 が返るまで、新しい範囲の鍵を使い始めない。
-    const issued = await sel.api.issueExtensionSession(ids, this.platform.deviceName, same ? prev.sessionId : null);
+    const issued = await sel.api.issueExtensionSession(ids, this.platform.deviceName, same ? same.sessionId : null);
     // 普通のセッションは、すぐにログアウトして捨てる。
     void this.discardSession(sel.account.serverUrl, sel.api, sel.fullTokens.current, false);
     const account: StoredAccount = {
@@ -1247,6 +1363,8 @@ export class Controller {
         const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
         api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
       }
+      await this.ensureMigrated(account, api);
+      this.check(epoch);
       const master = await readMasterState(api);
       this.check(epoch);
       // 確かめたコストより低い第 2 段は受け付けない（サーバが下げて弱い鍵を作らせない）。
@@ -1622,7 +1740,7 @@ export class Controller {
 
   /** アカウントの基準。今のアカウントなら今のものを、別のアカウントなら新しく読んで返す（入れ替えない）。 */
   private async knownOf(account: StoredAccount): Promise<OpenedKnown> {
-    const key = knownKey(account.serverUrl, account.email);
+    const key = knownKeyOf(account);
     if (this.known && this.knownStore && this.knownKeyName === key) {
       return { key, store: this.knownStore, known: this.known };
     }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { MatchView, Request, Response, View } from "../core/messages";
+import type { AccountConfirmation } from "@web/vault/accountRecords";
+import type { LoginRequest, MatchView, Request, Response, View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
 import type { Bridge } from "./bridge";
@@ -17,6 +18,8 @@ export function App({ bridge }: { bridge: Bridge }) {
   const [busy, setBusy] = useState(false);
   const [reselect, setReselect] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  /** ログインを続ける前の確かめ（ADR 0016 の 3-3）。答えたら、同じ要求に答えを付けて送り直す。 */
+  const [confirming, setConfirming] = useState<{ req: LoginRequest; kind: AccountConfirmation; title: string } | null>(null);
 
   // 承認を待つあいだの読み直しを続けてよいか。応答が返ったら、表示を変える前に同じ処理の中で偽にし、
   // あとから届いた読み直しの古い応答（ロック中・指紋あり）で上書きしない（#135）
@@ -150,8 +153,31 @@ export function App({ bridge }: { bridge: Bridge }) {
 
   if (!view) return <Shell>{error ? <p role="alert">{error}</p> : <p>読み込み中…</p>}</Shell>;
 
+  const login = async (req: LoginRequest) => {
+    const res = await sendFull(req);
+    if (res && !res.ok && res.confirm) {
+      setError(null);
+      setConfirming({ req, kind: res.confirm, title: res.error });
+      return;
+    }
+    if (res?.ok) setReselect(false);
+  };
+
   let body: ReactNode;
-  if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
+  if (confirming) {
+    body = (
+      <AccountConfirm
+        title={confirming.title}
+        kind={confirming.kind}
+        busy={busy}
+        onAnswer={(ok) => {
+          const { req, kind } = confirming;
+          setConfirming(null);
+          if (ok) void login({ ...req, confirmAccount: kind });
+        }}
+      />
+    );
+  } else if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
     body = (
       <LoginForm
         view={view}
@@ -163,7 +189,7 @@ export function App({ bridge }: { bridge: Bridge }) {
             setError("サーバへのアクセスが許可されていません。");
             return;
           }
-          if (await send(req)) setReselect(false);
+          await login(req);
         }}
       />
     );
@@ -234,6 +260,29 @@ export function App({ bridge }: { bridge: Bridge }) {
       )}
       {body}
     </Shell>
+  );
+}
+
+/** 確かめで続けるボタンの名前（WebUI と同じ）。 */
+const CONFIRM_ACTIONS: Record<AccountConfirmation, string> = {
+  rebuild: "作り直す",
+  newAccount: "続ける",
+  changed: "別のアカウントとして使う",
+};
+
+function AccountConfirm(props: { title: string; kind: AccountConfirmation; busy: boolean; onAnswer: (ok: boolean) => void }) {
+  return (
+    <div role="alertdialog" aria-label={props.title}>
+      <p className="mb-3 text-sm font-semibold">{props.title}</p>
+      <div className="flex gap-2">
+        <button type="button" className={button} disabled={props.busy} onClick={() => props.onAnswer(true)}>
+          {CONFIRM_ACTIONS[props.kind]}
+        </button>
+        <button type="button" className={subtle} disabled={props.busy} onClick={() => props.onAnswer(false)}>
+          キャンセル
+        </button>
+      </div>
+    </div>
   );
 }
 
