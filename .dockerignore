@@ -1,0 +1,17 @@
+.git
+target
+**/node_modules
+web/dist
+web/dist-approval
+web/src/wasm/pkg
+web/public/THIRD-PARTY-NOTICES.txt
+extension/.output
+extension/public/THIRD-PARTY-NOTICES.txt
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+.env
+.env.*
+*.pem
+*.key

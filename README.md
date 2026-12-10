@@ -163,6 +163,7 @@ bun run typecheck && bun run lint && bun run test && bun run build
 ## ドキュメント
 
 - [ADR 一覧（Architecture Decision Records）](docs/adr/README.md)
+- [serk-server をコンテナで動かす（Dockerfile・設定・バックアップ）](docs/server-container.md)
 - [同思想 OSS および Windows Hello / WSL IPC 調査（2026-12）](docs/research/oss-landscape-2026-12.md)
 - [エージェント・開発者向け規約](AGENTS.md)
 

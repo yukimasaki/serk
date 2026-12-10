@@ -1,0 +1,63 @@
+# serk-server をコンテナで動かす
+
+リポジトリ直下の `Dockerfile` は、WebUI（`web/dist`）を埋め込んだ `serk-server` のイメージを作る。
+
+```bash
+docker build -t serk-server .
+```
+
+- ビルドの段で、`serk-wasm`・WebUI・第三者ライセンスの一覧（`server` のプロファイル）を作り、`serk-server` を release でビルドする
+- 実行の段は `gcr.io/distroless/cc-debian12:nonroot`。シェルも `curl` も入らない。`nonroot`（uid 65532）で動く
+- 遅い PC に置くときは、別の PC でビルドしてから `docker save serk-server | ssh <ホスト> docker load` で運べばよい
+
+## 置き方
+
+serk-server は TLS を終端しない。必ず TLS 終端プロキシ（リバースプロキシ、Cloudflare Tunnel など）の背後に置き、
+コンテナのポートをホストや外へ直接公開しない。
+
+```yaml
+services:
+  serk:
+    image: serk-server
+    restart: always
+    # バインドマウントのフォルダの持ち主に合わせる（名前付きボリュームなら要らない）
+    user: "1000:1000"
+    volumes:
+      - ./serk-data:/data
+    environment:
+      - SERK_BEHIND_TLS_PROXY=1
+    networks:
+      - proxy-net   # プロキシと同じネットワーク。ports は書かない
+```
+
+プロキシからは `http://serk:8080` に転送し、外には `https://serk.example.com` のように HTTPS で出す。
+
+## 設定（環境変数）
+
+| 変数 | イメージの既定 | 意味 |
+|---|---|---|
+| `SERK_BIND` | `0.0.0.0:8080` | 待ち受けのアドレス |
+| `SERK_BEHIND_TLS_PROXY` | （無し） | `1` で、ループバック以外での待ち受けを許す。**イメージには入れていない。** 付けないと起動しない（平文の HTTP で外へ公開する事故を防ぐため） |
+| `SERK_DATABASE_URL` | `sqlite:///data/serk.db?mode=rwc` | DB。`/data` をボリュームにする |
+| `SERK_MAX_CONCURRENT_KDF` | `4` | 登録・ログインの鍵の検証（Argon2id）を同時に計算する数。コアの少ない PC では下げる |
+| `SERK_KDF_MEMORY_BUDGET_MIB` | `1024` | 鍵の検証の作業領域に使ってよいメモリの合計 |
+| `SERK_KDF_TARGET` | （無し） | 鍵導出の第 2 段の目標のコスト（ADR 0012） |
+| `SERK_ITEM_REVISION_LIMIT` | `20` | アイテムごとの履歴の世代数 |
+| `SERK_TRASH_RETENTION_DAYS` | `30` | ゴミ箱の保持日数（`0` で自動削除しない） |
+| `SERK_TOMBSTONE_RETENTION_DAYS` | `90` | 差分同期の削除記録の保持日数 |
+| `RUST_LOG` | `info` | ログの量 |
+
+公開する URL は、サーバには設定しない。WebUI は開いたページと同じオリジンの API を使い、CLI は `serk` の設定で
+サーバの URL（例 `https://serk.example.com`）を持つ。
+
+**アカウントの登録を閉じる設定は、まだ無い。** 公開しているあいだは、URL を知っている人なら誰でもアカウントを作れる
+（ほかのアカウントの中身は読めないが、DB の容量と鍵の検証の CPU を使う）。
+
+## データとバックアップ
+
+データは `/data/serk.db`（SQLite、WAL、0600）1 つだけ。サーバ固有の秘密も DB に入るので、DB を失うとサーバは戻せない。
+
+- サーバを止めずに一貫した写しを取るには、SQLite のオンラインバックアップを使う：
+  `sqlite3 /data/serk.db ".backup '/backup/serk.db'"`（DB と同じ uid で実行する）
+- 写しには、ログインの検証子とサーバ固有の秘密が入る。暗号化してから外へ出す
+- 戻すときは、サーバを止めて `serk.db` を置き換え、`serk.db-wal`・`serk.db-shm` を消してから起動する
