@@ -48,6 +48,13 @@ pub fn parse_secret_key(text: &JsString) -> Option<Uint8Array> {
     Some(Uint8Array::from(key.as_bytes().as_slice()))
 }
 
+/// Secret Key の入力欄で、復旧キーの表記を判別する（ADR 0018 の 1）。
+#[wasm_bindgen]
+pub fn is_recovery_key_text(text: &JsString) -> bool {
+    let chars = char::decode_utf16(text.iter()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER));
+    serk_core::secret_key::has_recovery_key_format(chars)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,7 +13,7 @@
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
-use crate::keys::{SECRET_KEY_LEN, SecretKey};
+use crate::keys::{RecoveryKey, SECRET_KEY_LEN, SecretKey};
 
 const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 /// 区切りを除いた文字数（26）。
@@ -74,34 +74,8 @@ impl SecretKey {
     }
 
     /// `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X` の形にする。
-    ///
-    /// 最初に必要な容量を確保し、途中で再確保（ゼロ化されないコピー）が起きないようにする。
     pub fn to_text(&self) -> Zeroizing<String> {
-        let mut out = Zeroizing::new(String::with_capacity(SECRET_KEY_TEXT_LEN));
-        let mut written = 0;
-        let mut push = |out: &mut String, index: u32| {
-            if written > 0 && written % SECRET_KEY_GROUP == 0 {
-                out.push('-');
-            }
-            out.push(char::from(ALPHABET[(index & 31) as usize]));
-            written += 1;
-        };
-        let mut value: u32 = 0;
-        let mut bits = 0;
-        for &b in self.as_bytes() {
-            value = (value << 8) | u32::from(b);
-            bits += 8;
-            while bits >= 5 {
-                push(&mut out, value >> (bits - 5));
-                bits -= 5;
-            }
-            value &= (1 << bits) - 1;
-        }
-        if bits > 0 {
-            push(&mut out, value << (5 - bits));
-        }
-        value.zeroize();
-        out
+        format_key(self.as_bytes(), "")
     }
 
     /// 文字列の表記を解釈する。形が違えば [`Error::MalformedSecretKey`]。
@@ -125,7 +99,7 @@ impl SecretKey {
                 }
                 // 変更前の WebUI は入力全体に `toUpperCase()` をかけてから読んでいたので、同じ大文字化を
                 // してから読む（`ß` は 2 文字の `SS` になる）。
-                let mut buf = [0u8; 4];
+                let mut buf = Zeroizing::new([0u8; 4]);
                 for upper in uppercase(c, &mut buf).chars() {
                     let v = decode_upper(upper).ok_or(Error::MalformedSecretKey)?;
                     count += 1;
@@ -151,6 +125,92 @@ impl SecretKey {
         })();
         value.zeroize();
         result.map(|()| Self::from_array(&out))
+    }
+}
+
+/// 再確保で秘密の値のコピーを残さないよう、最初に必要な容量を確保する。
+fn format_key(bytes: &[u8; SECRET_KEY_LEN], prefix: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(prefix.len() + SECRET_KEY_TEXT_LEN));
+    out.push_str(prefix);
+    let mut written = 0;
+    let mut push = |out: &mut String, index: u32| {
+        if written > 0 && written % SECRET_KEY_GROUP == 0 {
+            out.push('-');
+        }
+        out.push(char::from(ALPHABET[(index & 31) as usize]));
+        written += 1;
+    };
+    let mut value: u32 = 0;
+    let mut bits = 0;
+    for &b in bytes {
+        value = (value << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            push(&mut out, value >> (bits - 5));
+            bits -= 5;
+        }
+        value &= (1 << bits) - 1;
+    }
+    if bits > 0 {
+        push(&mut out, value << (5 - bits));
+    }
+    value.zeroize();
+    out
+}
+
+pub const RECOVERY_KEY_PREFIX: &str = "RK-";
+pub const RECOVERY_KEY_TEXT_LEN: usize = RECOVERY_KEY_PREFIX.len() + SECRET_KEY_TEXT_LEN;
+
+fn take_recovery_prefix(chars: &mut impl Iterator<Item = char>) -> bool {
+    ['R', 'K'].into_iter().all(|expected| {
+        chars
+            .next()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&expected))
+    })
+}
+
+/// 区切りを除き、読み取りと同じ大文字化をすると 28 文字で、先頭が `RK` かを判定する（ADR 0018 の 1）。
+/// 26 文字の Secret Key は、同じ 2 文字から始まっても復旧キーとして扱わない。
+pub fn has_recovery_key_format(chars: impl IntoIterator<Item = char>) -> bool {
+    let mut chars = chars.into_iter().filter(|c| !is_separator(*c));
+    if !take_recovery_prefix(&mut chars) {
+        return false;
+    }
+    let mut count = 0;
+    let mut buf = Zeroizing::new([0u8; 4]);
+    for c in chars {
+        count += uppercase(c, &mut buf).chars().count();
+        if count > SECRET_KEY_CHARS {
+            return false;
+        }
+    }
+    count == SECRET_KEY_CHARS
+}
+
+impl RecoveryKey {
+    /// CSPRNG で新しい復旧キーを作る。
+    pub fn generate() -> Result<Self> {
+        Self::random()
+    }
+
+    /// `RK-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X` の形にする。
+    pub fn to_text(&self) -> Zeroizing<String> {
+        format_key(self.as_bytes(), RECOVERY_KEY_PREFIX)
+    }
+
+    /// 文字列の表記を解釈する。形が違えば [`Error::MalformedRecoveryKey`]。
+    pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_chars(text.chars())
+    }
+
+    /// `RK` のあとは Secret Key と同じ規則で読む。
+    pub fn parse_chars(chars: impl IntoIterator<Item = char>) -> Result<Self> {
+        let mut chars = chars.into_iter().filter(|c| !is_separator(*c));
+        if !take_recovery_prefix(&mut chars) {
+            return Err(Error::MalformedRecoveryKey);
+        }
+        let body = SecretKey::parse_chars(chars).map_err(|_| Error::MalformedRecoveryKey)?;
+        Ok(Self::from_array(body.as_bytes()))
     }
 }
 

@@ -22,7 +22,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 use crate::envelope::{Aad, Envelope, RecordKind, decrypt, encrypt};
 use crate::error::{Error, Result};
@@ -31,7 +30,7 @@ use crate::keys::{
     AccountKey, KEY_LEN, MasterKey, PrfOutput, RecoveryAuthKey, RecoveryKey, SecretKey,
     SymmetricKey,
 };
-use crate::secret_key::{SECRET_KEY_TEXT_LEN, is_separator};
+pub use crate::secret_key::{RECOVERY_KEY_PREFIX, RECOVERY_KEY_TEXT_LEN};
 
 /// PRF の入力（salt）を作るラベル。サービス全体で 1 つの定数（ADR 0017 の 3）。
 pub const PRF_UNLOCK_LABEL: &[u8] = b"serk/v1/prf-unlock";
@@ -44,10 +43,6 @@ pub const RECOVERY_AUTH_KEY_LABEL: &[u8] = b"serk/v1/recovery-auth-key";
 
 /// Account Key と復旧キーの ID のバイト数（16 バイトの乱数を小文字の 16 進にする）。
 pub const KEY_ID_BYTES: usize = 16;
-/// 復旧キーの表記の前置き。
-pub const RECOVERY_KEY_PREFIX: &str = "RK-";
-/// 区切りを含めた復旧キーの表記の長さ（`RK-` + 31）。
-pub const RECOVERY_KEY_TEXT_LEN: usize = RECOVERY_KEY_PREFIX.len() + SECRET_KEY_TEXT_LEN;
 /// クレデンシャル ID の長さの上限（WebAuthn の credential ID は 1023 バイトまで）。
 pub const MAX_CREDENTIAL_ID_LEN: usize = 1023;
 
@@ -220,6 +215,9 @@ pub fn derive_recovery_keys(
     recovery_key: &RecoveryKey,
     secret_key: &SecretKey,
 ) -> Result<RecoveryKeys> {
+    if recovery_key.as_bytes() == secret_key.as_bytes() {
+        return Err(Error::RecoveryKeyMatchesSecretKey);
+    }
     let prk = extract(secret_key, recovery_key.as_bytes());
     Ok(RecoveryKeys {
         wrap_key: SymmetricKey::from_array(&*expand(&prk, RECOVERY_WRAP_KEY_LABEL)?),
@@ -255,44 +253,6 @@ pub fn unwrap_account_key_with_recovery(
         recovery_key_id,
         wrapped,
     )
-}
-
-impl RecoveryKey {
-    /// CSPRNG で新しい復旧キーを作る。
-    pub fn generate() -> Result<Self> {
-        Self::random()
-    }
-
-    /// `RK-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X` の形にする。
-    pub fn to_text(&self) -> Zeroizing<String> {
-        let body = SecretKey::from_array(self.as_bytes()).to_text();
-        let mut out = Zeroizing::new(String::with_capacity(RECOVERY_KEY_TEXT_LEN));
-        out.push_str(RECOVERY_KEY_PREFIX);
-        out.push_str(&body);
-        out
-    }
-
-    /// 文字列の表記を解釈する。形が違えば [`Error::MalformedRecoveryKey`]。
-    pub fn parse(text: &str) -> Result<Self> {
-        Self::parse_chars(text.chars())
-    }
-
-    /// 文字の並びから解釈する。
-    ///
-    /// 区切り（`-` と空白）を除いた最初の 2 文字が `RK`（大文字・小文字を問わない）でなければ読まない。
-    /// 残りを Secret Key と同じ規則（ADR 0003 の 2-1）で読む。`RK` の無い Secret Key は 26 文字なので、
-    /// 先頭が `RK` でも残りが 24 文字になり読めない。
-    pub fn parse_chars<I: IntoIterator<Item = char>>(chars: I) -> Result<Self> {
-        let mut iter = chars.into_iter().filter(|c| !is_separator(*c));
-        for expected in ['R', 'K'] {
-            match iter.next() {
-                Some(c) if c.eq_ignore_ascii_case(&expected) => {}
-                _ => return Err(Error::MalformedRecoveryKey),
-            }
-        }
-        let body = SecretKey::parse_chars(iter).map_err(|_| Error::MalformedRecoveryKey)?;
-        Ok(Self::from_array(body.as_bytes()))
-    }
 }
 
 #[cfg(test)]
