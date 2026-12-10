@@ -35,13 +35,35 @@ serk login --server https://serk.example.com --email dev@example.com    # 利用
 
 ## 3. 1Password から移す
 
-`serk import 1password` で取り込みます（今作っているところです。#169）。
+`serk import 1password` で取り込みます。保管庫の一覧を見せて、取り込む保管庫と入れる先の Vault を利用者に選んでもらい、選んだものだけを取り込みます。何をどう変えるかは CLI が決めるので、エージェントは一覧を見せ、コマンドを流し、結果を伝えます。
+
+1. 読み元を決める
+   - 利用者の端末で `op` にサインインしているなら（`op vault list` が通るなら）、`op` から直接読む。書き出しのファイルを作らずに済む。WSL で Windows の `op.exe` だけを入れていても、serk が `op.exe` を呼ぶ
+   - `op` を使っていなければ、1Password の「データをエクスポート」で 1PUX（`.1pux`）を書き出してもらい、Bitwarden と同じく `~/serk-import` に置く（下の 4 の 1・2 と同じ扱い。暗号化されていない）
+2. 保管庫の一覧を出す。値は読まない
 
 ```sh
-serk import --help    # 1password が並んでいなければ、この版ではまだ使えない
+serk import 1password --list --json                          # op から
+serk import 1password ~/serk-import/<ファイル>.1pux --list --json    # 1PUX から
 ```
 
-並んでいなければ、利用者にそう伝えて止めます。使い方の細部は、#169 が入ったあとでこの節に書き足します。
+   `op` が見つからない、サインインしていないときは、何をすればよいかが出て止まるので、そのまま利用者に伝える
+
+3. 一覧を利用者に見せる。保管庫ごとに、名前（`name`）、アイテム数（`items`）、取り込める数（`importable`）、取り込めない種類とその数（`unsupported`。クレジットカード・個人情報など）、アーカイブしたアイテムの数（`archived`。1PUX のときだけ）を表にする
+4. 取り込む保管庫と、それぞれを入れる serk の Vault を選んでもらう（`serk vault list` の結果も見せる）。選ばなかった保管庫は取り込まない。新しい Vault が要るなら `serk vault create <名前>` を流す
+5. 取り込む。保管庫ごとに `--map "<1Password の保管庫>=<serk の Vault>"` を付ける（同じ名前の保管庫が 2 つあれば、一覧の `id` を使う）。`--ref-map` には、所有者だけが読めるフォルダのパスを渡す
+
+```sh
+serk import 1password --map "Private=personal" --map "Engineering=work" \
+  --ref-map ~/serk-import/op-refs.tsv --json
+```
+
+6. 結果の JSON を利用者に伝える。Vault ごとに、作った件数（`created`）、タイトルを変えたアイテム（`renamed`）、取り込めなかったアイテム（`skipped`）、注意（`warnings`）が並ぶ。値は出ません。`error` があるか、終了コードが 0 でなければ、途中までしか取り込めていない。原因を直して同じコマンドを流し直す（作ったアイテムは飛ばす）。流し直すときは `--ref-map` に別のファイル名を渡す（対応表には、その回に作ったアイテムだけが載る）
+7. 「取り込めなかったアイテム」と「注意」を、4 の 7 と同じく 1 件ずつ利用者に確かめる。1Password の添付ファイル、パスキー、アーカイブしたアイテム、ほかのアイテムへのリンクは移らない
+8. `.env` やテンプレートの `op://…` を書き換える。対応表（1 行に `op://…` と `serk://…` をタブ区切りで 1 組）を見て、利用者の了承を得てから書き換える。`op run --env-file` は `serk run --env-file` に、`op inject` は `serk inject` に置き換える。保管庫やアイテムを ID で書いていた参照は対応表に載らないので、一覧の `id` と照らす
+9. 1PUX を使ったときは、4 の 8 と同じく、利用者の了承を得て書き出したファイルを削除する。書き換えが済んだら、対応表も削除する
+
+取り込むもの・取り込まないものの一覧は [README](../../README.md#4-cli-で読む) にあります。
 
 ## 4. Bitwarden・Vaultwarden から移す
 
