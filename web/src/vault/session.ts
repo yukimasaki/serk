@@ -975,22 +975,28 @@ export class VaultSession {
         // 手元を最新にしてから（進行中の同期を待ち、取り直す）ラップし直す。
         await this.syncing?.catch(() => undefined);
         await this.sync();
-        const state = await readMasterState(this.api);
-        if (epoch !== this.epoch) throw cancelled();
-        if (state.generation !== this.master.generation) {
-          if (round + 1 >= PASSWORD_CHANGE_ROUNDS) throw new UserError("ほかの端末の変更と重なりました。もう一度お試しください。");
-          continue;
-        }
-        const masterKdf = passwordMasterKdf(state);
-        if (!costChecks().master(masterKdf)) throw new UserError(COST_OUT_OF_RANGE);
-        const candidate = await next.keyring(masterArgs(masterKdf));
-        if (!this.track(epoch, candidate)) throw cancelled();
+        // ここから確定まで、同期を止める（同期を終えてから止めるまでに await を挟まない）。
         let adopted = false;
+        let candidate: RemoteKeyring | null = null;
         let release = () => {};
         this.hold = new Promise<void>((resolve) => {
           release = resolve;
         });
+        let committed: { generation: number; masterKdf: MasterKdf; keyring: RemoteKeyring } | null = null;
         try {
+          const state = await readMasterState(this.api);
+          if (epoch !== this.epoch) throw cancelled();
+          if (state.generation !== this.master.generation) {
+            if (round + 1 >= PASSWORD_CHANGE_ROUNDS) throw new UserError("ほかの端末の変更と重なりました。もう一度お試しください。");
+            continue;
+          }
+          const masterKdf = passwordMasterKdf(state);
+          if (!costChecks().master(masterKdf)) throw new UserError(COST_OUT_OF_RANGE);
+          candidate = await next.keyring(masterArgs(masterKdf));
+          if (!this.track(epoch, candidate)) {
+            candidate = null;
+            throw cancelled();
+          }
           const rewraps = await this.rewrapAll(epoch, candidate);
           if (epoch !== this.epoch) throw cancelled();
           if (rewraps === null) throw new UserError("開けない Vault があるため、パスワードを変更できません。");
@@ -1023,19 +1029,29 @@ export class VaultSession {
           }
           // 確定した。ロック解除は新しいパスワードで照らす。ロックされていても、次のロック解除のために入れ替える。
           this.authDigest = nxt.digest;
-          await this.exclusive(epoch, async (keyring) => {
-            adopted = true;
-            await keyring.adoptMaster(candidate);
-            return () => undefined;
-          });
           this.master = { generation, kdf: masterKdf };
+          committed = { generation, masterKdf, keyring: candidate };
+          try {
+            const target = candidate;
+            await this.exclusive(epoch, async (keyring) => {
+              adopted = true;
+              await keyring.adoptMaster(target);
+              return () => undefined;
+            });
+          } catch {
+            // サーバでは変わったので、失敗にしない。鍵束を入れ替えられなかったので、ロックして新しいパスワードで
+            // 開き直してもらう（Worker が止まった、など）。
+            if (epoch === this.epoch && this.keyring !== null) this.lock();
+          }
         } finally {
           this.hold = null;
           release();
-          this.candidates.delete(candidate);
-          if (!adopted) candidate.free();
+          if (candidate) {
+            this.candidates.delete(candidate);
+            if (!adopted) candidate.free();
+          }
         }
-        await this.syncAfterChange();
+        if (committed && !this.locked) await this.syncAfterChange();
         return;
       }
     } catch (err) {
@@ -1052,8 +1068,14 @@ export class VaultSession {
     const chunk = VaultSession.switchChunk;
     let sent = body;
     if (body.vaults.length > chunk) {
-      for (let i = 0; i < body.vaults.length; i += chunk) {
-        await this.api.stagePasswordVaults(body.expected_generation, body.master_kdf, body.vaults.slice(i, i + chunk));
+      // 預けるだけではサーバの状態は変わらないので、ここの切断や 5xx は「結果が分からない」にしない。
+      try {
+        for (let i = 0; i < body.vaults.length; i += chunk) {
+          await this.api.stagePasswordVaults(body.expected_generation, body.master_kdf, body.vaults.slice(i, i + chunk));
+        }
+      } catch (err) {
+        if (outcomeUnknown(err)) throw new UserError("サーバに送れませんでした。もう一度お試しください。");
+        throw err;
       }
       sent = { ...body, vaults: [] };
     }

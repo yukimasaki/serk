@@ -194,6 +194,24 @@ describe("マスターパスワードの変更（ADR 0016 の 2）", () => {
     expect((commit.body as { vaults: unknown[] }).vaults).toEqual([]);
   });
 
+  it("預ける段階の切断では、ログアウトせずにやり直せる", async () => {
+    server.kdfTarget = TARGET;
+    const { session, secretKey, api } = await signUp();
+    for (const name of ["a", "b", "c"]) await session.createVault(name);
+    const chunk = VaultSession.switchChunk;
+    VaultSession.switchChunk = 2;
+    try {
+      server.failNext((m, p) => m === "POST" && p.endsWith("/account/password/staged-vaults"), "server");
+      await expect(session.changePassword(PASSWORD, secretKey, NEW_PASSWORD)).rejects.not.toBeInstanceOf(OutcomeUnknownError);
+      expect(session.locked).toBe(false);
+      expect(api.signedIn).toBe(true);
+      await session.changePassword(PASSWORD, secretKey, NEW_PASSWORD);
+    } finally {
+      VaultSession.switchChunk = chunk;
+    }
+    expect(server.user(EMAIL).authKey).not.toBe("");
+  });
+
   it("ほかの端末の変更と重なったら、同期し直してやり直す", async () => {
     server.kdfTarget = TARGET;
     const { session, secretKey } = await signUp();

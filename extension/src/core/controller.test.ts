@@ -1225,4 +1225,18 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     expect((await call(c, { type: "unlock", password: PASSWORD, secretKey: null })).ok).toBe(true);
     expect(platform.local.read(`known:${BASE}|${EMAIL}`)).toBeDefined();
   });
+
+  it("新しい版に上げて最初のログインでも、同じサーバとメールアドレスの前の記録の第 2 段の下限を当てる", async () => {
+    server.accountApi = false;
+    const c = new Controller(platform);
+    await signIn(c);
+    // 前の記録に、今より高い下限があったことにする（サーバがコストを下げた）。
+    const account = stored().account;
+    await platform.local.set({ account: { ...account, accountId: undefined, masterKdf: { memory_kib: 1 << 20, iterations: 9, parallelism: 4, salt: "AAAAAAAAAAAAAAAAAAAAAA" } } });
+    server.accountApi = true;
+    const c2 = new Controller(platform);
+    const res = await call(c2, loginRequest({ confirmAccount: "rebuild" }));
+    expect(res.ok).toBe(false);
+    expect(res.ok === false && res.error).toMatch(/コスト/);
+  });
 });
