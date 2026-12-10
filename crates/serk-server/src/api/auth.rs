@@ -444,6 +444,7 @@ pub async fn register(
     State(state): State<AppState>,
     SecretJson(req): SecretJson<RegisterRequest>,
 ) -> ApiResult<Response> {
+    ensure_signups_allowed(&state)?;
     let email = normalize_email(&req.email)?;
     let salt = decode_b64(&req.kdf.salt, "invalid_kdf_params")?;
     let client_cost = Argon2Cost {
@@ -540,10 +541,23 @@ pub struct RegistrationParams {
 /// 新しく登録するときの第 2 段の目標を返す（ADR 0012 の 3 節）。
 ///
 /// サーバ全体で 1 つの値で、メールアドレスを受け取らないので、アカウントの有無とは関係が無い。
-pub async fn registration_params(State(state): State<AppState>) -> Json<RegistrationParams> {
-    Json(RegistrationParams {
+pub async fn registration_params(
+    State(state): State<AppState>,
+) -> ApiResult<Json<RegistrationParams>> {
+    ensure_signups_allowed(&state)?;
+    Ok(Json(RegistrationParams {
         master_kdf_target: state.settings.kdf_target.map(CostDto::from),
-    })
+    }))
+}
+
+/// 登録を閉じている（`SERK_SIGNUPS_ALLOWED=false`）なら、403 `registration_closed` で断る。
+/// 鍵の検証（Argon2id）やメールアドレスの検査より前に断り、登録済みかどうかも答えない。
+fn ensure_signups_allowed(state: &AppState) -> ApiResult<()> {
+    if state.settings.signups_allowed {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden("registration_closed"))
+    }
 }
 
 // ---------------------------------------------------------------------------

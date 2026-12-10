@@ -2411,7 +2411,7 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
     .unwrap();
 
     let count = || f.server_state().items.get(&vid).map_or(0, |m| m.len());
-    items::item_import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap();
+    items::import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap();
     assert_eq!(count(), 1);
 
     let (_, store) = items::open_store(&ctx).unwrap();
@@ -2458,7 +2458,7 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
 
     // 読めない行があれば、行の番号と理由だけを出し、何も作らない。
     std::fs::write(&env, "A=1\nB=\"SECRETVALUE\n").unwrap();
-    let err = items::item_import_env(&ctx, Some("dev"), "app2", Some(&env)).unwrap_err();
+    let err = items::import_env(&ctx, Some("dev"), "app2", Some(&env)).unwrap_err();
     let shown = format!("{err:#}");
     assert!(shown.contains("2 行目"), "{shown}");
     assert!(!shown.contains("SECRETVALUE"), "{shown}");
@@ -2466,13 +2466,129 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
 
     // 暗号文がサーバの上限を超えるなら、送らずに止める（入力は 1 MiB の上限の内側）。
     std::fs::write(&env, format!("BIG={}\n", "\\".repeat(700 * 1024))).unwrap();
-    let err = items::item_import_env(&ctx, Some("dev"), "big", Some(&env)).unwrap_err();
+    let err = items::import_env(&ctx, Some("dev"), "big", Some(&env)).unwrap_err();
     assert!(err.to_string().contains("大きすぎます"), "{err:#}");
     assert_eq!(count(), 1);
 
     // 同じタイトルのアイテムがあれば作らない。
     std::fs::write(&env, "A=1\n").unwrap();
-    let err = items::item_import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap_err();
+    let err = items::import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap_err();
     assert!(err.to_string().contains("同じタイトル"), "{err:#}");
     assert_eq!(count(), 1);
+}
+
+/// #151：Bitwarden の書き出しから取り込み、同じファイルを 2 回流しても重複を作らない。
+/// Vault に同じタイトルのアイテムがあれば作らない。取り込んだワンタイムパスワードでコードが出る。
+#[test]
+fn bitwarden_import_creates_items_once() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    let (existing, _) = f.create_item(&vid, "Note");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let path = f.dir.path().join("bitwarden.json");
+    std::fs::write(&path, crate::import::SAMPLE).unwrap();
+
+    let titles = || {
+        let state = f.server_state();
+        let mut keys = crate::keys::Keys::Local(crate::keys::LocalKeys::new(f.master.clone()));
+        let mut out: Vec<(String, serk_core::ItemPayload)> = state
+            .items_in(&vid, false)
+            .map(|i| {
+                let p = keys
+                    .decrypt_item(
+                        &state.vaults[&vid],
+                        &i.id,
+                        u64::try_from(i.revision).unwrap(),
+                        &i.encrypted_payload,
+                    )
+                    .unwrap();
+                (i.id.clone(), p)
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.title.cmp(&b.1.title));
+        out
+    };
+
+    crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap();
+    let first = titles();
+    let names: Vec<&str> = first.iter().map(|(_, p)| p.title.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Example-Site",
+            "Example-Site-2",
+            "Note",
+            "Strict",
+            "deploy-key"
+        ]
+    );
+    // 元からあった Note は書き換えない。
+    assert!(
+        first
+            .iter()
+            .any(|(id, p)| id == &existing && p.title == "Note")
+    );
+    let site = &first[0].1;
+    assert_eq!(site.kind, "login");
+    assert_eq!(site.tags, ["Work"]);
+    assert_eq!(site.field("", "password").unwrap().value, "dummy-pass-1");
+    let code = items::otp_code(site, None, 59).unwrap();
+    assert_eq!(code.code().len(), 6);
+
+    // 2 回目は何も作らない。
+    crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap();
+    let second = titles();
+    assert_eq!(
+        first.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        second.iter().map(|(id, _)| id).collect::<Vec<_>>()
+    );
+
+    // サーバの上限を超えるアイテムは飛ばし、後ろのアイテムは取り込む。
+    let big = "x".repeat(2 * 1024 * 1024);
+    let json = format!(
+        r#"{{"encrypted": false, "items": [
+          {{"type": 2, "name": "huge", "notes": "{big}"}},
+          {{"type": 2, "name": "after-huge", "notes": "small"}}]}}"#
+    );
+    std::fs::write(&path, json).unwrap();
+    crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap();
+    let names: Vec<String> = titles().into_iter().map(|(_, p)| p.title.clone()).collect();
+    assert!(names.contains(&"after-huge".to_owned()), "{names:?}");
+    assert!(!names.contains(&"huge".to_owned()), "{names:?}");
+
+    // 暗号化された書き出しは、サーバに触れる前に断る。
+    std::fs::write(&path, r#"{"encrypted": true, "data": "2.x"}"#).unwrap();
+    let err = crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("暗号化された書き出し"),
+        "{err:#}"
+    );
 }

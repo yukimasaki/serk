@@ -13,6 +13,7 @@ pub mod api;
 pub mod dotenv;
 pub mod engine;
 pub mod exec;
+pub mod import;
 pub mod inject;
 pub mod items;
 pub mod json;
@@ -100,6 +101,9 @@ pub enum Command {
     Check(CheckArgs),
     /// マニフェスト（`serk.toml`）のターゲットへ配布する。
     Apply(ApplyArgs),
+    /// ほかのパスワードマネージャーの書き出しから、アイテムをまとめて作成する。
+    #[command(subcommand)]
+    Import(ImportCommand),
     /// Windows のエージェントの状態を見る・ポリシーを承認する。
     #[command(subcommand)]
     Agent(AgentCommand),
@@ -277,17 +281,6 @@ pub enum ItemCommand {
         #[arg(long)]
         title: Option<String>,
     },
-    /// `.env` の形のファイルから、変数ごとに hidden のフィールドを持つアイテムを作る。
-    ImportEnv {
-        /// アイテムのタイトル。
-        #[arg(long)]
-        title: String,
-        /// 対象の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
-        #[arg(long)]
-        vault: Option<String>,
-        /// `.env` の形のファイル（省略か `-` で標準入力）。
-        file: Option<PathBuf>,
-    },
     /// アイテムをゴミ箱へ移す（--purge で完全に削除する）。
     Delete {
         #[command(flatten)]
@@ -305,6 +298,32 @@ pub enum ItemCommand {
         /// 戻す版の番号（`serk item history` で確かめる）。
         #[arg(long)]
         revision: Option<i64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ImportCommand {
+    /// `.env` の形のファイルから、変数ごとに hidden のフィールドを持つアイテムを 1 つ作る。
+    Env {
+        /// `.env` の形のファイル（省略か `-` で標準入力）。
+        file: Option<PathBuf>,
+        /// アイテムのタイトル。
+        #[arg(long)]
+        title: String,
+        /// 取り込む先の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    /// Bitwarden の書き出し（暗号化なしの .json。`bw export --format json`）から取り込む。
+    Bitwarden {
+        /// 書き出したファイル。
+        file: PathBuf,
+        /// 取り込む先の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
+        #[arg(long)]
+        vault: Option<String>,
+        /// Bitwarden の既定の照合方式（設定の「既定の URI 一致検出」）。ドメイン以外に変えていたら other。
+        #[arg(long, value_enum, default_value_t = import::DefaultMatch::Domain)]
+        default_match: import::DefaultMatch,
     },
 }
 
@@ -435,11 +454,12 @@ fn describe(cmd: &Command) -> String {
             ItemCommand::List { .. } => "item list".to_owned(),
             ItemCommand::Create { target, .. } => format!("item create {}", target.item),
             ItemCommand::Edit { target, .. } => format!("item edit {}", target.item),
-            ItemCommand::ImportEnv { title, .. } => format!("item import-env {title}"),
             ItemCommand::Delete { target, .. } => format!("item delete {}", target.item),
             ItemCommand::History(t) => format!("item history {}", t.item),
             ItemCommand::Restore { target, .. } => format!("item restore {}", target.item),
         },
+        Command::Import(ImportCommand::Env { title, .. }) => format!("import env {title}"),
+        Command::Import(ImportCommand::Bitwarden { .. }) => "import bitwarden".to_owned(),
         Command::Read(a) => format!("read {}", a.reference),
         Command::Run(a) => {
             // 子のコマンドの引数には何が入るか分からないので、プログラム名だけを出す。
@@ -514,6 +534,14 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             items::vault_rotate_key(&ctx, &vault, abort)?;
         }
         Command::Item(c) => item(&ctx, c)?,
+        Command::Import(ImportCommand::Env { file, title, vault }) => {
+            items::import_env(&ctx, vault.as_deref(), &title, file.as_deref())?;
+        }
+        Command::Import(ImportCommand::Bitwarden {
+            file,
+            vault,
+            default_match,
+        }) => import::bitwarden(&ctx, &file, vault.as_deref(), default_match)?,
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
         Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
         Command::Inject(a) => exec::inject(
@@ -604,9 +632,6 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
             &target.item,
             &edit(e, remove, title),
         ),
-        ItemCommand::ImportEnv { title, vault, file } => {
-            items::item_import_env(ctx, vault.as_deref(), &title, file.as_deref())
-        }
         ItemCommand::Delete { target, purge } => {
             items::item_delete(ctx, target.vault.as_deref(), &target.item, purge)
         }
@@ -633,7 +658,7 @@ mod tests {
         assert!(help.contains("Usage: serk"));
         for sub in [
             "register", "login", "logout", "unlock", "lock", "sync", "status", "vault", "item",
-            "read", "run", "inject", "check", "apply", "agent", "purge",
+            "import", "read", "run", "inject", "check", "apply", "agent", "purge",
         ] {
             assert!(help.contains(sub), "--help に {sub} がありません:\n{help}");
         }
@@ -658,14 +683,7 @@ mod tests {
             .render_help()
             .to_string();
         for op in [
-            "get",
-            "list",
-            "create",
-            "edit",
-            "import-env",
-            "delete",
-            "history",
-            "restore",
+            "get", "list", "create", "edit", "delete", "history", "restore",
         ] {
             assert!(help.contains(op), "{op}");
         }
@@ -720,6 +738,22 @@ mod tests {
         assert!(
             Cli::try_parse_from(["serk", "item", "create", "api", "--field", "a:bad"]).is_err()
         );
+    }
+
+    #[test]
+    fn import_env_takes_a_file_or_stdin() {
+        let cli = Cli::try_parse_from(["serk", "import", "env", ".env", "--title", "app"]).unwrap();
+        let Command::Import(ImportCommand::Env { file, title, vault }) = cli.command else {
+            panic!("import env として解釈されていません");
+        };
+        assert_eq!(file.as_deref(), Some(std::path::Path::new(".env")));
+        assert_eq!((title.as_str(), vault), ("app", None));
+        let cli = Cli::try_parse_from(["serk", "import", "env", "--title", "app"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Import(ImportCommand::Env { file: None, .. })
+        ));
+        assert!(Cli::try_parse_from(["serk", "import", "env", ".env"]).is_err());
     }
 
     #[test]

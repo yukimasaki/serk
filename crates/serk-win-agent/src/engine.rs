@@ -1526,7 +1526,8 @@ fn vault_lines(policy: &PolicyConfig, trusted: bool, req: &AccessRequest) -> (Ve
     };
     // ポリシーが未承認なら、どの Vault も都度承認になる（高機密とは限らない）。
     // 承認の画面は、見出しが「高機密」で始まるかで琥珀の印を出し、本文の行を最初の「: 」で名前と値に
-    // 分ける（web/src/approval/body.ts）。見出しや行の名前の書き方を変えたら、そちらも直す
+    // 分ける（web/src/approval/body.ts）。見出しと行の名前から短い見出しと 1 文を作る（web/src/approval/screen.ts）。
+    // 見出しや行の名前の書き方を変えたら、そちらと見本（approval_screen_fixture_matches_the_confirm_texts）も直す
     let scope = if trusted {
         "高機密 Vault の"
     } else {
@@ -2567,6 +2568,108 @@ mod tests {
             .unwrap();
         assert_eq!(f.removed, 1);
         assert_eq!(core.status(now).key_count, 1);
+    }
+
+    /// 承認の画面（web/src/approval）が受け取る文面の見本。画面は見出しと「名前: 値」の行から、短い見出し・
+    /// 1 文・［詳細］を組み立てる（web/src/approval/screen.ts）ので、Rust の書き方を変えたら見本が変わり、
+    /// このテストが落ちる。見本を書き直すときは `SERK_UPDATE_APPROVAL_FIXTURE=1` を付けて流し、画面の
+    /// テスト（`bun run test:approval`）も通す。
+    #[test]
+    fn approval_screen_fixture_matches_the_confirm_texts() {
+        use crate::protocol::DeclaredCaller;
+        let now = Instant::now();
+        let cfg = config();
+        let core = unlocked(now);
+        let declared = |pid: u32, command: &str| {
+            Some(DeclaredCaller {
+                pid: Some(pid),
+                command: Some(command.into()),
+            })
+        };
+        let mut normal = req("dev", Operation::Read);
+        normal.item_id = Some("0f8c2d1e".into());
+        normal.declared_caller = declared(31337, "serk read dev/github-token");
+        normal.intent = Some("GitHub の API の動作確認".into());
+        let mut sensitive = req("prod", Operation::Read);
+        sensitive.item_id = Some("0f8c2d1e".into());
+        sensitive.declared_caller = declared(31337, "serk read prod/db");
+        sensitive.intent = Some("本番 DB のマイグレーション".into());
+        let mut store = req("prod", Operation::Write);
+        store.action = Action::StoreKey;
+        store.key_id = Some("acc:v:30c1c98b".into());
+        let mut device = req("serk:acc", Operation::Read);
+        device.action = Action::Decrypt;
+        device.item_id = Some(DEVICE_ITEM_SECRET_KEY.into());
+        device.declared_caller = declared(31338, "serk unlock");
+        let forget = ForgetRequest {
+            selector: KeySelector::Prefix("acc:".into()),
+            declared_caller: declared(31339, "serk logout"),
+            intent: Some("ログアウト".into()),
+            pipe_client_pid: 4242,
+        };
+        let screens: Vec<(&str, ConfirmText)> = vec![
+            (
+                "normal",
+                prompt_text(&cfg, false, &normal, None).confirm_text(),
+            ),
+            (
+                "sensitive",
+                prompt_text(&cfg, true, &sensitive, Some(Duration::from_secs(300))).confirm_text(),
+            ),
+            (
+                "store",
+                prompt_text(&cfg, true, &store, None).confirm_text(),
+            ),
+            (
+                "extension",
+                ConfirmText::extension_unlock(
+                    &["dev".to_string(), "personal".to_string()],
+                    true,
+                    "d19b f3f0 8278 2c87",
+                ),
+            ),
+            ("unlock", ConfirmText::unlock()),
+            (
+                "forget",
+                forget_prompt_text(&cfg, true, &forget, 2, &["prod"]).confirm_text(),
+            ),
+            (
+                "device",
+                prompt_text(&cfg, true, &device, None).confirm_text(),
+            ),
+            (
+                "policy",
+                PromptText::policy(core.policy_change_summary(&cfg, 1, 2).unwrap()).confirm_text(),
+            ),
+        ];
+        let mut map = serde_json::Map::new();
+        for (name, t) in &screens {
+            map.insert(
+                (*name).to_string(),
+                serde_json::json!({
+                    "heading": t.heading,
+                    "lines": t.body.split('\n').collect::<Vec<_>>(),
+                    "approve": t.approve_label,
+                    "timed": t.timed_label,
+                }),
+            );
+        }
+        let mut json = serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap();
+        json.push('\n');
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/src/approval/screens.fixture.json");
+        if std::env::var_os("SERK_UPDATE_APPROVAL_FIXTURE").is_some() {
+            std::fs::write(&path, &json).unwrap();
+        }
+        // Windows で改行を CRLF にして取り出しても通るよう、改行をそろえて比べる
+        let saved = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        assert!(
+            saved == json,
+            "承認の画面の見本（web/src/approval/screens.fixture.json）が Rust の文面と違います。\
+             SERK_UPDATE_APPROVAL_FIXTURE=1 で書き直し、画面のテストを通してください"
+        );
     }
 
     /// 承認の画面に出す文面（解錠・拡張の解錠・Vault・高機密・端末鍵・鍵の削除・ポリシーの変更）を、

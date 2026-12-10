@@ -162,6 +162,11 @@ export function describeAuthError(err: unknown): string {
     switch (err.status) {
       case 401:
         return "メールアドレス、マスターパスワード、Secret Key のいずれかが正しくありません。";
+      case 403:
+        if (err.code === "registration_closed") {
+          return "このサーバはアカウントの登録を受け付けていません。";
+        }
+        return `サーバでエラーが発生しました（${err.code}）。`;
       case 409:
         if (err.code === "kdf_target_changed") {
           return "サーバの鍵導出の設定が変わりました。もう一度お試しください。";

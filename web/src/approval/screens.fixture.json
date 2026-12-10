@@ -1,0 +1,106 @@
+{
+  "device": {
+    "approve": "承認",
+    "heading": "端末鍵での復号を承認しますか",
+    "lines": [
+      "端末鍵の ID: serk:acc",
+      "対象: Secret Key（secret-key）",
+      "操作: 復号",
+      "呼び出し元（WSL 側の申告・未確認）: pid 31338 / serk unlock",
+      "理由（申告）: なし",
+      "接続元（Windows 側で確認）: pid 4242"
+    ],
+    "timed": null
+  },
+  "extension": {
+    "approve": "解錠",
+    "heading": "ブラウザ拡張を解錠しますか",
+    "lines": [
+      "渡す Vault（2 件）: dev、personal",
+      "受取先の指紋: d19b f3f0 8278 2c87",
+      "常駐エージェントも解錠します"
+    ],
+    "timed": null
+  },
+  "forget": {
+    "approve": "承認",
+    "heading": "預けた鍵の削除を承認しますか",
+    "lines": [
+      "承認が要る Vault: 本番（prod）",
+      "鍵: acc: で始まるもの",
+      "消す鍵の数: 2",
+      "操作: 書き込み（鍵の削除）",
+      "呼び出し元（WSL 側の申告・未確認）: pid 31339 / serk logout",
+      "理由（申告）: ログアウト",
+      "接続元（Windows 側で確認）: pid 4242"
+    ],
+    "timed": null
+  },
+  "normal": {
+    "approve": "承認",
+    "heading": "Vault のアイテムの読み取りを承認しますか",
+    "lines": [
+      "Vault: dev",
+      "アイテム: 0f8c2d1e",
+      "操作: 読み取り",
+      "呼び出し元（WSL 側の申告・未確認）: pid 31337 / serk read dev/github-token",
+      "理由（申告）: GitHub の API の動作確認",
+      "接続元（Windows 側で確認）: pid 4242",
+      "ポリシー: 未承認"
+    ],
+    "timed": null
+  },
+  "policy": {
+    "approve": "承認",
+    "heading": "承認ポリシー（policy.json）を変更しますか",
+    "lines": [
+      "ポリシーの版: 1 → 2",
+      "解錠の有効時間: 15 分間",
+      "時間付き許可の上限: 5 分間",
+      "解錠の方式: key_credential",
+      "一覧に無い Vault（あとから追加する Vault を含む）: 解錠中は承認なし",
+      "解錠中は承認なしの Vault（全 0 件）: なし",
+      "都度承認の Vault（全 1 件）: prod（本番）",
+      "一覧に無い端末鍵（あとから預ける端末鍵を含む）: 解錠中は承認なし",
+      "時間付きの許可を許した高機密の Vault（全 0 件）: なし",
+      "ブラウザ拡張に出す Vault（全 0 件）: なし"
+    ],
+    "timed": null
+  },
+  "sensitive": {
+    "approve": "今回のみ承認",
+    "heading": "高機密 Vault のアイテムの読み取りを承認しますか",
+    "lines": [
+      "Vault: 本番（prod）",
+      "アイテム: 0f8c2d1e",
+      "操作: 読み取り",
+      "呼び出し元（WSL 側の申告・未確認）: pid 31337 / serk read prod/db",
+      "理由（申告）: 本番 DB のマイグレーション",
+      "接続元（Windows 側で確認）: pid 4242",
+      "",
+      "［5 分間承認］を選ぶと: 5 分間、この Vault の読み取り（ほかの接続からの要求にも適用）"
+    ],
+    "timed": "5 分間承認"
+  },
+  "store": {
+    "approve": "承認",
+    "heading": "高機密 Vault の鍵の保存を承認しますか",
+    "lines": [
+      "Vault: 本番（prod）",
+      "鍵: acc:v:30c1c98b",
+      "操作: エージェントに Vault の鍵を保存",
+      "呼び出し元（WSL 側の申告・未確認）: 不明（申告なし）",
+      "理由（申告）: なし",
+      "接続元（Windows 側で確認）: pid 4242"
+    ],
+    "timed": null
+  },
+  "unlock": {
+    "approve": "解錠",
+    "heading": "エージェントを解錠しますか",
+    "lines": [
+      ""
+    ],
+    "timed": null
+  }
+}

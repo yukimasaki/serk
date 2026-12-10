@@ -291,7 +291,7 @@ pub fn open_store(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
 }
 
 /// 書き込み用：先に同期してから Store を開く。
-fn open_for_write(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
+pub(crate) fn open_for_write(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
     let account = ctx.home.account()?;
     let (cache, _) = session::sync_now(&ctx.home, &account)?;
     let keys = session::open_keys(ctx, &account)?;
@@ -304,7 +304,12 @@ fn open_for_write(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
 /// （ゴミ箱への移動・復元。中身は変わらない）なので、AAD の検証を通った番号として扱える。
 /// 応答の版番号が違えば、サーバが巻き戻した疑いがあるのでエラーにする。保存は同期とは別に
 /// 行うので、このあとの同期に失敗しても基準は進む（ADR 0006 の 2.1）。
-fn check_response(ctx: &Ctx, expected: i64, item: &ItemDto) -> anyhow::Result<()> {
+pub(crate) fn check_response(ctx: &Ctx, expected: i64, item: &ItemDto) -> anyhow::Result<()> {
+    ctx.home.note_verified(&[check_revision(expected, item)?])
+}
+
+/// 応答の版番号を照らし合わせ、確認済みとして残す版番号を返す（保存は呼び出し側が行う）。
+pub(crate) fn check_revision(expected: i64, item: &ItemDto) -> anyhow::Result<Verified> {
     anyhow::ensure!(
         item.revision == expected,
         "サーバの応答のアイテム {} の版番号が {} でした（期待したのは {expected}）。\
@@ -312,21 +317,21 @@ fn check_response(ctx: &Ctx, expected: i64, item: &ItemDto) -> anyhow::Result<()
         item.id,
         item.revision
     );
-    ctx.home.note_verified(&[Verified {
+    Ok(Verified {
         vault_id: item.vault_id.clone(),
         item_id: item.id.clone(),
         revision: item.revision,
         seq: item.version,
-    }])
+    })
 }
 
-fn new_id() -> anyhow::Result<String> {
+pub(crate) fn new_id() -> anyhow::Result<String> {
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).map_err(|_| anyhow::anyhow!("乱数を取れません"))?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
 }
 
-fn after_write(ctx: &Ctx, account: &Account) {
+pub(crate) fn after_write(ctx: &Ctx, account: &Account) {
     if let Err(e) = session::sync_now(&ctx.home, account) {
         eprintln!(
             "警告: 書き込みのあとの同期に失敗しました（{}）。`serk sync` を実行してください",
@@ -1072,10 +1077,10 @@ fn read_env_source(source: Option<&Path>) -> anyhow::Result<Zeroizing<Vec<u8>>> 
     }
 }
 
-/// `serk item import-env`：`.env` の形の内容から、変数ごとに隠したフィールドを持つアイテムを 1 つ作る。
+/// `serk import env`：`.env` の形の内容から、変数ごとに隠したフィールドを持つアイテムを 1 つ作る。
 ///
 /// 読めない行が 1 つでもあれば、行の番号と理由だけを出し、何も作らない。
-pub fn item_import_env(
+pub fn import_env(
     ctx: &Ctx,
     vault: Option<&str>,
     title: &str,

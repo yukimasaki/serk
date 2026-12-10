@@ -1,0 +1,36 @@
+# ビルドに要るものだけを送る（許可リスト）。チェックアウトの中に置いた DB・鍵・設定を、
+# 名前や拡張子にかかわらずビルダーへ送らないため（サーバ固有の秘密が中間レイヤーに残る）
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!clippy.toml
+!LICENSE
+!crates/
+!web/
+!third-party/
+
+# web/public はビルド出力へそのままコピーされ、認証なしで配信される。追跡済みのファイルだけを許す
+web/public
+!web/public/licenses/M-PLUS-1-OFL.txt
+!web/public/licenses/M-PLUS-Code-Latin-OFL.txt
+
+# 許可した中でも、生成物・依存・秘密になりうるものは送らない
+**/target
+**/node_modules
+web/dist
+web/dist-approval
+web/src/wasm/pkg
+web/public/THIRD-PARTY-NOTICES.txt
+**/serk-data
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite-*
+**/*.sqlite3-*
+**/*-journal
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

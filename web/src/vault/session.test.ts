@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiClient, CONTINUATION_HEADER } from "../api/client";
+import { ApiClient, ApiError, CONTINUATION_HEADER } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
 import { KeyringClient, inProcessTransport } from "../wasm/remoteKeyring";
 import { KnownRevisions, storageKey } from "./knownRevisions";
@@ -9,6 +9,7 @@ import {
   ROTATION_REVISIONS_PAGE,
   UserError,
   VaultSession,
+  describeAuthError,
   newSecretKey,
   registerAccount,
 } from "./session";
@@ -1222,5 +1223,12 @@ describe("VaultSession", () => {
     const target = await session.vaultDeletionTarget(vaultId);
     expect(target.name).toBe("ほかの端末の名前");
     expect(target.version).toBe(server.vaults.get(vaultId)!.version);
+  });
+});
+
+describe("describeAuthError", () => {
+  it("登録を閉じたサーバの 403 を、登録を受け付けていないと伝える", () => {
+    const err = new ApiError(403, { error: "registration_closed" });
+    expect(describeAuthError(err)).toBe("このサーバはアカウントの登録を受け付けていません。");
   });
 });

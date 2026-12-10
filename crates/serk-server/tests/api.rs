@@ -347,6 +347,77 @@ fn secret_of_item(vk: &SymmetricKey, item: &Value) -> String {
 // 認証
 // ---------------------------------------------------------------------------
 
+/// 登録を閉じたサーバ（`SERK_SIGNUPS_ALLOWED=false`）は、登録と登録の前の問い合わせを 403 で断り、
+/// 登録済みのアカウントのログインは今までどおり通す。
+#[tokio::test]
+async fn closed_signups_reject_registration_but_allow_login() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let open = AppState::new(pool.clone(), Settings::for_tests())
+        .await
+        .unwrap();
+    let open = TestApp {
+        router: router(open),
+        pool: pool.clone(),
+    };
+    let existing = new_client("existing@example.com");
+    register(&open, &existing).await;
+
+    let closed = AppState::new(
+        pool.clone(),
+        Settings {
+            signups_allowed: false,
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let closed = TestApp {
+        router: router(closed),
+        pool,
+    };
+    let newcomer = new_client("new@example.com");
+    let res = closed
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_body(&newcomer)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body, json!({ "error": "registration_closed" }));
+    // 登録済みのメールアドレスでも同じ応答にし、登録済みかどうかを答えない。
+    let res = closed
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_body(&existing)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    let res = closed
+        .call(
+            Method::GET,
+            "/api/v1/auth/registration-params",
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body, json!({ "error": "registration_closed" }));
+
+    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&closed.pool)
+        .await
+        .unwrap();
+    assert_eq!(users, 1);
+    login(&closed, &existing).await;
+}
+
 #[tokio::test]
 async fn register_login_and_logout() {
     let app = app().await;

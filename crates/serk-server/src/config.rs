@@ -51,8 +51,16 @@ impl Config {
     ///   （既定 1024 MiB）。同時に計算する数をこれに収まるまで下げる
     /// - `SERK_KDF_TARGET`：鍵導出の第 2 段と検証子の目標のコスト（ADR 0012）。
     ///   `<メモリ（KiB）>,<反復回数>,<並列度>` の形（例 `262144,3,1`）。無ければ作り直さない
+    /// - `SERK_SIGNUPS_ALLOWED`：`false` / `0` / `no` で、アカウントの登録を断る（既定は受け付ける）。
+    ///   使う人のアカウントを作ったあとで閉じる
     pub fn from_env() -> anyhow::Result<Self> {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        // UTF-8 として読めない値は、未設定とみなさず、不正な値として起動を断る
+        // （`SERK_SIGNUPS_ALLOWED` が読めずに、登録を開いたまま起動しないように）。
+        Self::from_lookup(|key| match std::env::var(key) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => Some("\u{fffd}".to_owned()),
+        })
     }
 
     /// 値の取り出し方を渡して読む（テスト用）。
@@ -103,6 +111,11 @@ impl Config {
                 .and_then(|n| n.checked_mul(1024))
                 .with_context(|| format!("SERK_KDF_MEMORY_BUDGET_MIB の値が不正です: {mib}"))?;
         }
+        if let Some(value) = get("SERK_SIGNUPS_ALLOWED") {
+            settings.signups_allowed = parse_bool(&value).with_context(|| {
+                format!("SERK_SIGNUPS_ALLOWED の値が不正です（true か false）: {value}")
+            })?;
+        }
         if let Some(target) = get("SERK_KDF_TARGET").filter(|v| !v.trim().is_empty()) {
             settings.kdf_target = Some(parse_cost(&target).with_context(|| {
                 format!(
@@ -116,6 +129,15 @@ impl Config {
             behind_tls_proxy,
             settings,
         })
+    }
+}
+
+/// `true` / `false` の形の値を読む（`1`・`0`・`yes`・`no` も受け付ける）。
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
     }
 }
 
@@ -194,6 +216,9 @@ pub struct Settings {
     pub maintenance_interval: Duration,
     /// 差分同期とアイテム一覧の 1 回の応答に入れる変更（Vault・アイテム・削除記録）の件数の上限。
     pub page_max_changes: usize,
+    /// アカウントの登録（`/auth/register` と `/auth/registration-params`）を受け付けるか
+    /// （`SERK_SIGNUPS_ALLOWED`）。`false` なら 403 `registration_closed` を返す。
+    pub signups_allowed: bool,
     /// 差分同期と一覧の 1 回の応答の本文のバイト数の上限。暗号文の大きさと、行と応答の外側に
     /// 見込む上限（`api::page`）から決めるので超えない。1 件だけで超えるときはその 1 件だけを
     /// 返す（アイテムの暗号文は 1 つ 1.5 MiB まで）。
@@ -232,6 +257,7 @@ impl Default for Settings {
             maintenance_interval: Duration::from_secs(60 * 60),
             page_max_changes: 500,
             page_max_bytes: 8 * 1024 * 1024,
+            signups_allowed: true,
         }
     }
 }
@@ -308,6 +334,22 @@ mod tests {
             ("SERK_BEHIND_TLS_PROXY", "1"),
         ]));
         assert!(ok.is_ok_and(|c| c.behind_tls_proxy));
+    }
+
+    #[test]
+    fn signups_are_open_unless_closed() {
+        let open = Config::from_lookup(lookup(&[])).unwrap_or_else(|e| panic!("{e}"));
+        assert!(open.settings.signups_allowed);
+        for closed in ["false", "0", "no", " FALSE "] {
+            let config = Config::from_lookup(lookup(&[("SERK_SIGNUPS_ALLOWED", closed)]));
+            assert!(
+                config.is_ok_and(|c| !c.settings.signups_allowed),
+                "{closed}"
+            );
+        }
+        let config = Config::from_lookup(lookup(&[("SERK_SIGNUPS_ALLOWED", "true")]));
+        assert!(config.is_ok_and(|c| c.settings.signups_allowed));
+        assert!(Config::from_lookup(lookup(&[("SERK_SIGNUPS_ALLOWED", "closed")])).is_err());
     }
 
     #[test]

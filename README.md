@@ -66,13 +66,26 @@ API_TOKEN=serk://dev/api/token serk run -- sh -c 'echo "API_TOKEN は ${#API_TOK
 serk item create db --vault dev --generate password
 
 # .env の変数を、1 つのアイテムの hidden のフィールドにまとめて入れる（標準入力なら `-`）
-serk item import-env --vault dev --title app .env
+serk import env .env --vault dev --title app
 serk read serk://dev/app/DATABASE_URL
 ```
 
-`item import-env` は、読み手（Next.js・Bun・Node.js）で解釈が割れる行（引用符の閉じ忘れ、`$NAME` の展開、`"` の中のバックスラッシュなど）が 1 つでもあれば、行の番号と理由だけを出し、アイテムを作りません。取り込んだら、元の `.env` の名前を変えて Next.js や Bun が読まない状態にし、アプリが `serk run`（`--env-file` に参照を書く）や `serk inject` で動くことを確かめてから削除してください。
+`import env` は、読み手（Next.js・Bun・Node.js）で解釈が割れる行（引用符の閉じ忘れ、`$NAME` の展開、`"` の中のバックスラッシュなど）が 1 つでもあれば、行の番号と理由だけを出し、アイテムを作りません。取り込んだら、元の `.env` の名前を変えて Next.js や Bun が読まない状態にし、アプリが `serk run`（`--env-file` に参照を書く）や `serk inject` で動くことを確かめてから削除してください。
 
 ワンタイムパスワード（型 `totp`）のフィールドには、サービスが発行したセットアップキー（Base32 の文字列か `otpauth://` の URI）を入れます。今のコードは `serk item get <アイテム> --vault <Vault> --otp` で読めます（標準出力にはコードだけを出します。フィールドが 2 つ以上あるときは `--field` で選びます）。WebUI では、アイテムの詳細に今のコードと残りの秒数が出ます。
+
+Bitwarden（Vaultwarden を含む）から乗り換えるときは、Bitwarden の「保管庫をエクスポート」で形式に「.json」（暗号化なし）を選んで書き出すか、`bw export --format json` で書き出し、そのファイルを取り込みます。
+
+```sh
+serk import bitwarden bitwarden_export.json --vault dev
+```
+
+- 取り込むもの：ログイン（ユーザー名・パスワード・URL・ワンタイムパスワード）、セキュアメモ、SSH 鍵、カスタムフィールド（text・hidden・boolean）、メモ。フォルダはタグになる
+- 取り込まないもの：カード、ID、パスキー、パスワードの履歴、添付ファイル。カードと ID は「取り込めなかったアイテム」に名前と理由を出す
+- URL の照合方式がドメイン以外（ホスト・完全一致など）の URL は、自動入力の候補に使わない text のフィールドで取り込む。Bitwarden の設定で既定の照合方式（「既定の URI 一致検出」）をドメイン以外に変えていたときは、`--default-match other` を付ける
+- マスターパスワードの再確認は引き継がない。再確認を付けていたアイテムは「注意」に出す
+- タイトルに使えない文字（空白や記号）は `-` に置き換える。Vault に同じタイトルのアイテムがあれば作らないので、同じファイルを 2 回流しても重複はできない
+- 暗号化した書き出しは読めない。取り込んだら、書き出したファイルを削除する
 
 - `--no-agent` は、Windows の常駐エージェントを使わず、Linux カーネルの鍵束で解錠する指定です。WSL2 では必ず付けてください
 - 解錠は 15 分で切れます。切れたら `serk unlock` を実行してください
@@ -164,11 +177,12 @@ bun install --frozen-lockfile
 bun run typecheck && bun run lint && bun run test && bun run build
 ```
 
-`serk-server` は `web/dist` を release ビルドに埋め込みます。待ち受けアドレスと DB は環境変数 `SERK_BIND`（既定 `127.0.0.1:8080`）と `SERK_DATABASE_URL`（既定はカレントディレクトリの `sqlite://serk.db?mode=rwc`）で変えられます。差分同期の削除記録は 90 日で消えます（`SERK_TOMBSTONE_RETENTION_DAYS` で日数を変えられます。`0` なら消しません。それより長く同期していなかった端末は、次の同期で全件を取り直します）。WebUI の開発サーバ（`bun run dev`）は `/api` を `serk-server` へプロキシします。
+`serk-server` は `web/dist` を release ビルドに埋め込みます。待ち受けアドレスと DB は環境変数 `SERK_BIND`（既定 `127.0.0.1:8080`）と `SERK_DATABASE_URL`（既定はカレントディレクトリの `sqlite://serk.db?mode=rwc`）で変えられます。差分同期の削除記録は 90 日で消えます（`SERK_TOMBSTONE_RETENTION_DAYS` で日数を変えられます。`0` なら消しません。それより長く同期していなかった端末は、次の同期で全件を取り直します）。使う人のアカウントを作ったあとは、`SERK_SIGNUPS_ALLOWED=false` でアカウントの登録を閉じられます（既定は開いています）。WebUI の開発サーバ（`bun run dev`）は `/api` を `serk-server` へプロキシします。
 
 ## ドキュメント
 
 - [ADR 一覧（Architecture Decision Records）](docs/adr/README.md)
+- [serk-server をコンテナで動かす（Dockerfile・設定・バックアップ）](docs/server-container.md)
 - [同思想 OSS および Windows Hello / WSL IPC 調査（2026-12）](docs/research/oss-landscape-2026-12.md)
 - [エージェント・開発者向け規約](AGENTS.md)
 

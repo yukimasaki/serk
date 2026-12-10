@@ -1,21 +1,50 @@
-// 承認と解錠の画面（#67）。WebUI（#93）と同じ M3E の部品とブランドの見た目で描く。
+// 承認と解錠の画面（#67。#149 で、短い見出し・呼び出し元から Vault へのつながり・1 文・畳んだ［詳細］の
+// 形にした）。WebUI（#93）と同じ M3E の色と部品で描く。
 //
 // 表示する文面は Rust の `show` から受け取り、押したボタンの種類だけを Rust へ送る。承認するか・
-// 窓を閉じるかは Rust が決める。キーの扱いは keys.ts（設計書の 7-1）、本文の表は body.ts。
+// 窓を閉じるかは Rust が決める。キーの扱いは keys.ts（設計書の 7-1）、画面の組み立ては screen.ts、
+// 知らない形の本文の表は body.ts。
 
-import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, type MouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button as M3Button } from "@/components/m3e/button";
 import { Card } from "@/components/m3e/card";
 import { cn } from "@/lib/m3e/cn";
-import { type BodyRow, groupRows, isSensitive } from "./body";
+import type { BodyRow } from "./body";
+import {
+  ArrowIcon,
+  ChevronIcon,
+  ClockIcon,
+  FingerprintIcon,
+  HelloIcon,
+  KeyIcon,
+  ShieldIcon,
+  TerminalIcon,
+  VaultIcon,
+} from "./icons";
 import { KeyGate } from "./keys";
 import { type Bridge, type Button, parseIncoming } from "./protocol";
+import { type DetailRow, screenOf } from "./screen";
 
 /** 本人確認のあいだの見出し。 */
 export const VERIFYING_HEADING = "Windows Hello で本人確認しています";
 const DENY_LABEL = "拒否";
+const DETAILS_LABEL = "詳細";
+const DECLARED_TAG = "申告";
+const VERIFIED_TAG = "Windows で確認";
+/** 拡張の解錠の受取先の指紋の見出し。拡張のポップアップにも同じ値が出る（#135）。 */
+const FINGERPRINT_LABEL = "拡張のポップアップの指紋と照合";
 
 type View = { heading: string; lines: string[]; approve: string; timed: string | null };
+
+/** 長い 1 文などの、キーボードでスクロールする領域か。 */
+function isScrollRegion(el: Element | null): boolean {
+  return el instanceof HTMLElement && el.dataset.scroll !== undefined;
+}
+
+/** ［詳細］の開閉のボタンか。 */
+function isToggle(el: Element | null): boolean {
+  return el instanceof HTMLElement && el.dataset.toggle === "details";
+}
 
 /** 要素の `data-button`（押したボタンの種類）。ボタンでなければ `null`。 */
 function buttonOf(el: Element | null): Button | null {
@@ -28,6 +57,23 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   // show を受けるたびに増やし、［拒否］のフォーカスを置き直す
   const [shown, setShown] = useState(0);
   const [verifying, setVerifying] = useState(false);
+  // ［詳細］を開いているか。show を受けるたびに閉じる
+  const [open, setOpen] = useState(false);
+  const onToggle = useCallback(() => setOpen((o) => !o), []);
+  // ［詳細］にフォーカスがあるときに押し始めたキー（物理キー `event.code`）
+  const toggleKeys = useRef(new Set<string>());
+  const denyRef = useRef<HTMLButtonElement>(null);
+
+  // show を受けるたびに、最初のフォーカスを［拒否］に置く。窓が小さくページがスクロールするときも、
+  // フォーカスでページを下へずらさず、見出しを見せたままにする（ボタンの列は窓の下に貼り付けてあるので、
+  // ［拒否］とフォーカスの輪も見える。approval.css）
+  useLayoutEffect(() => {
+    if (shown === 0) {
+      return;
+    }
+    denyRef.current?.focus({ preventScroll: true });
+    document.scrollingElement?.scrollTo({ top: 0 });
+  }, [shown]);
   const gate = useRef(new KeyGate());
   // キーとクリックのハンドラーが読む、今の表示と状態（知らせを受けたときに、state と一緒に書く）
   const current = useRef<{ view: View | null; verifying: boolean }>({ view: null, verifying: false });
@@ -61,6 +107,8 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
           current.current = { view: next, verifying: false };
           setView(next);
           setVerifying(false);
+          setOpen(false);
+          toggleKeys.current.clear();
           setShown((n) => n + 1);
           break;
         }
@@ -82,17 +130,33 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // スクロールの領域（長い 1 文など）では、スペースでのページ送りを通す（承認にも拒否にも関わらない）
+      if (e.key === " " && isScrollRegion(document.activeElement)) {
+        return;
+      }
+      // ［詳細］にフォーカスがあるときに押し始めたキーだけを、開閉に使う
+      if ((e.key === "Enter" || e.key === " ") && !e.repeat && isToggle(document.activeElement)) {
+        toggleKeys.current.add(e.code);
+      }
       if (gate.current.keydown(e.key, e.code, e.repeat, buttonOf(document.activeElement))) {
         e.preventDefault();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === " " && isScrollRegion(document.activeElement)) {
+        return;
+      }
       const focused = buttonOf(document.activeElement);
       const action = gate.current.keyup(e.key, e.code, focused);
       if (action === null) {
         // 扱うキーは、離したときの既定の動き（スペースでのボタンの click）も止める
         if (e.key === "Enter" || e.key === " " || e.key === "Escape") {
           e.preventDefault();
+        }
+        // ［詳細］の開閉は、承認と拒否に関わらないので、ガードのあいだも Enter とスペースで開け閉めする
+        // （押したときの既定の click は上の keydown で止めている）
+        if (toggleKeys.current.delete(e.code) && isToggle(document.activeElement)) {
+          setOpen((o) => !o);
         }
         return;
       }
@@ -105,9 +169,16 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
         choose(focused, action.gen);
       }
     };
-    const onBlur = () => gate.current.blur();
+    const onBlur = () => {
+      gate.current.blur();
+      toggleKeys.current.clear();
+    };
     // 押し始めたボタンからフォーカスが外れたら、そのボタンの押下の記録を消す
     const onFocusOut = (e: FocusEvent) => {
+      // ［詳細］からフォーカスが外れたら、そこで押し始めたキーの記録を消す
+      if (e.target instanceof Element && isToggle(e.target)) {
+        toggleKeys.current.clear();
+      }
       const left = e.target instanceof Element ? buttonOf(e.target) : null;
       if (left !== null) {
         gate.current.leave(left);
@@ -147,53 +218,178 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   if (view === null) {
     return <main className="min-h-screen" aria-busy="true" />;
   }
-  const sensitive = isSensitive(view.heading);
-  const groups = groupRows(view.lines);
-  const hasFields = groups.some((g) => g.some((r) => r.kind === "field"));
+  const shape = screenOf(view);
+  const heading = verifying ? VERIFYING_HEADING : shape.heading;
+  const described =
+    shape.kind === "flow"
+      ? [
+          "approval-sentence",
+          ...(shape.notice !== null ? ["approval-notice"] : []),
+          ...(shape.fingerprint !== null ? ["approval-fingerprint-label", "approval-fingerprint"] : []),
+          ...(shape.scope !== null ? ["approval-scope"] : []),
+        ].join(" ")
+      : shape.groups.length > 0
+        ? "approval-body"
+        : undefined;
   return (
-    // 見出しとボタンは常に見せ、本文だけをスクロールする（窓が小さいときも、最初のフォーカスの［拒否］で
-    // 見出しが隠れない）。さらに小さい窓では、ページ全体をスクロールしてボタンに届く（approval.css）
+    // 見出しとボタンは常に見せる。［詳細］を開いて収まらないときは、中段だけをスクロールする（窓が小さい
+    // ときも、最初のフォーカスの［拒否］で見出しが隠れない）。さらに小さい窓では、ページ全体をスクロール
+    // してボタンに届く（approval.css）
     <div
       role="alertdialog"
-      aria-labelledby="approval-heading"
-      aria-describedby={groups.length > 0 ? "approval-body" : undefined}
-      className="flex h-dvh min-h-56 flex-col gap-4 px-5 pt-5 pb-4"
+      aria-labelledby={shape.sensitive ? "approval-chip approval-heading" : "approval-heading"}
+      aria-describedby={described}
+      data-open={open ? "" : undefined}
+      className="approval"
     >
-      <header className="flex shrink-0 flex-col items-start gap-2">
-        {sensitive && (
-          <p className="inline-flex items-center gap-1.5 rounded-sm bg-sensitive-container py-1 pr-3 pl-2 text-label-large text-on-sensitive-container">
+      <header className="approval-head">
+        {shape.sensitive && (
+          <p id="approval-chip" className="approval-chip bg-sensitive-container text-on-sensitive-container">
             <ShieldIcon />
             高機密
           </p>
         )}
-        <h1 id="approval-heading" aria-live="polite" className="text-title-large text-on-surface">
-          {verifying ? VERIFYING_HEADING : view.heading}
+        <h1 id="approval-heading" aria-live="polite">
+          {heading}
         </h1>
       </header>
-      {groups.length > 0 && (
-        <Body groups={groups} framed={hasFields} sensitive={sensitive} />
+      {shape.kind === "flow" ? (
+        <>
+          <div className="approval-flow" aria-hidden="true">
+            <div className="approval-tile approval-tile-caller">
+              <TerminalIcon />
+            </div>
+            <div className="approval-link">
+              <span>
+                <ArrowIcon />
+              </span>
+            </div>
+            <div className={cn("approval-tile approval-tile-target", shape.sensitive && "approval-tile-sensitive")}>
+              {shape.flow.target === "key" ? <KeyIcon /> : <VaultIcon />}
+              {shape.sensitive && (
+                <span className="approval-badge">
+                  <ShieldIcon />
+                </span>
+              )}
+            </div>
+          </div>
+          {/* 拡張の解錠の長い Vault の一覧はこの中だけでスクロールするので、キーボードでもスクロールできるように
+              フォーカスを取れるようにする（スクロールの領域を自動で Tab の順に入れない WebView2 のため） */}
+          <p
+            id="approval-sentence"
+            className={cn("approval-say", shape.fingerprint !== null && "approval-say-list")}
+            tabIndex={0}
+            data-scroll=""
+          >
+            {shape.sentence.map((s, i) =>
+              s.mark ? (
+                <mark key={i}>{s.text}</mark>
+              ) : s.strong ? (
+                <b key={i} className={cn(s.code && "approval-mono")}>
+                  {s.text}
+                </b>
+              ) : (
+                <Fragment key={i}>{s.text}</Fragment>
+              ),
+            )}
+          </p>
+          {shape.notice !== null && (
+            <p id="approval-notice" className="approval-notice">
+              <VaultIcon />
+              {/* 長い一覧はこの中だけでスクロールする（1 文と同じく、キーボードでもスクロールできる） */}
+              <span tabIndex={0} data-scroll="">
+                {shape.notice}
+              </span>
+            </p>
+          )}
+          <div className="approval-mid">
+            {shape.details.length > 0 && (
+              <section className="approval-card approval-more" aria-label={DETAILS_LABEL}>
+                <button
+                  type="button"
+                  data-toggle="details"
+                  aria-expanded={open}
+                  aria-controls="approval-details"
+                  onClick={onToggle}
+                >
+                  <ChevronIcon />
+                  {DETAILS_LABEL}
+                </button>
+                {open && <Details id="approval-details" rows={shape.details} />}
+              </section>
+            )}
+          </div>
+        </>
+      ) : (
+        shape.groups.length > 0 && (
+          <Body groups={shape.groups} framed={shape.groups.some((g) => g.some((r) => r.kind === "field"))} sensitive={shape.sensitive} />
+        )
       )}
-      <div className="mt-auto flex shrink-0 flex-wrap justify-end gap-2">
-        <M3Button variant="filled" data-button="approve" disabled={verifying} onClick={onClick}>
-          {view.approve}
-        </M3Button>
-        {view.timed !== null && (
-          <M3Button variant="tonal" data-button="timed" disabled={verifying} onClick={onClick}>
-            {view.timed}
-          </M3Button>
+      {/* 受取先の指紋・時間付きの範囲・ボタンは、窓の下に一緒に貼り付ける。窓が小さくページがスクロールする
+          ときも、押す前に指紋と範囲が見える（approval.css） */}
+      <div className="approval-foot">
+        {shape.kind === "flow" && shape.fingerprint !== null && (
+          <div className="approval-card approval-fingerprint">
+            <FingerprintIcon />
+            <div>
+              <p id="approval-fingerprint-label">{FINGERPRINT_LABEL}</p>
+              <p id="approval-fingerprint" className="approval-mono">
+                {shape.fingerprint}
+              </p>
+            </div>
+          </div>
         )}
-        <M3Button
-          key={shown}
-          variant="outlined"
-          data-button="deny"
-          disabled={verifying}
-          autoFocus
-          onClick={onClick}
-        >
-          {DENY_LABEL}
-        </M3Button>
+        {shape.kind === "flow" && shape.scope !== null && (
+          <p className="approval-scope">
+            <ClockIcon />
+            <span id="approval-scope">{shape.scope}</span>
+          </p>
+        )}
+        <div className="approval-actions">
+          <M3Button variant="filled" data-button="approve" disabled={verifying} onClick={onClick}>
+            <HelloIcon />
+            {view.approve}
+          </M3Button>
+          {view.timed !== null && (
+            <M3Button variant="tonal" data-button="timed" disabled={verifying} onClick={onClick}>
+        {view.timed}
+            </M3Button>
+          )}
+          <M3Button
+            key={shown}
+            ref={denyRef}
+            variant="outlined"
+            data-button="deny"
+            disabled={verifying}
+            onClick={onClick}
+          >
+            {DENY_LABEL}
+          </M3Button>
+        </div>
       </div>
     </div>
+  );
+}
+
+/** ［詳細］の中身。申告の項目には「申告」、Windows 側で確かめた項目には「Windows で確認」の印を付ける。 */
+function Details({ id, rows }: { id: string; rows: DetailRow[] }) {
+  return (
+    <dl id={id}>
+      {rows.map((r, i) => (
+        <div key={i} className="contents">
+          {/* 出どころの印は項目名に付ける（値が長く折り返しても、読み始めで申告か確かめた値かが分かる） */}
+          <dt>
+            {r.label}
+            {r.tag !== undefined && (
+              <span className="approval-tag">{r.tag === "declared" ? DECLARED_TAG : VERIFIED_TAG}</span>
+            )}
+          </dt>
+          <dd>
+            <span className={cn(r.code && "approval-mono")}>{r.value}</span>
+          </dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -291,17 +487,4 @@ function runs(rows: BodyRow[]): Run[] {
     }
   }
   return out;
-}
-
-/** 高機密の印のアイコン（盾）。 */
-function ShieldIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-      className="size-4.5 shrink-0 fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
-    >
-      <path d="M12 3 5 6v5.5c0 4.2 2.9 7.9 7 9.5 4.1-1.6 7-5.3 7-9.5V6l-7-3zM12 8.5v4M12 15.8v.1" />
-    </svg>
-  );
 }
