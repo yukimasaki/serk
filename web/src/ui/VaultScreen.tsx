@@ -243,6 +243,18 @@ export function VaultScreen({
               同期に失敗しました
             </NoticeBar>
           )}
+          {snapshot.accountKeyRotation && (
+            <NoticeBar
+              tone="info"
+              action={
+                <Button variant="text" size="sm" className="text-current" onClick={() => setPanel({ kind: "settings" })}>
+                  続ける
+                </Button>
+              }
+            >
+              アカウントの鍵の再生成が完了していません（残り {snapshot.accountKeyRotation.remaining} 個の Vault）
+            </NoticeBar>
+          )}
           {snapshot.kdfNotice && (
             <NoticeBar tone="info" onDismiss={() => session.dismissKdfNotice()}>
               {snapshot.kdfNotice}

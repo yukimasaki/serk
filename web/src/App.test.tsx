@@ -1146,3 +1146,24 @@ describe("App", () => {
     );
   });
 });
+
+describe("アカウントの鍵の再生成（ADR 0019）", () => {
+  it("始める要求の結果が分からなければ、ログインの画面に戻して、ログインし直すと続けられると伝える", async () => {
+    server.accountApi = true;
+    server.keyHierarchyV2 = true;
+    server.kdfTarget = { memory_kib: 128, iterations: 1, parallelism: 1 };
+    const secretKey = await registerAndLogin();
+    expect(server.user("user@example.com").keyHierarchy).toBe(2);
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    fireEvent.click(await screen.findByRole("button", { name: "再生成" }));
+    const form = await screen.findByRole("form", { name: "アカウントの鍵を再生成しますか？" });
+    fireEvent.change(within(form).getByLabelText("マスターパスワード"), { target: { value: "correct horse battery" } });
+    fireEvent.change(within(form).getByLabelText("Secret Key"), { target: { value: secretKey } });
+    server.failNext((m, p) => m === "POST" && p === "/api/v1/account/account-key/rotation", "after");
+    const submit = within(form).getByRole("button", { name: "再生成" });
+    await vi.waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    expect(await screen.findByRole("heading", { name: "ログイン" })).toBeInTheDocument();
+    expect(screen.getByText("再生成の状態を確認できませんでした。もう一度ログインしてください。")).toBeInTheDocument();
+  });
+});

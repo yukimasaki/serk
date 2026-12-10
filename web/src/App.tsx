@@ -7,7 +7,7 @@ import { AuthScreen, UnlockScreen } from "./ui/AuthScreen";
 import { ClipboardNotice } from "./ui/ClipboardNotice";
 import { discardEmergencyKits } from "./ui/EmergencyKit";
 import { VaultScreen } from "./ui/VaultScreen";
-import { PASSWORD_OUTCOME_UNKNOWN, type VaultSession } from "./vault/session";
+import { ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, type VaultSession } from "./vault/session";
 
 /**
  * 復旧コードでログインし直す理由。ページの中だけで持ち、保存しない。
@@ -143,11 +143,13 @@ function SignedIn({
     void clipboardGuard.expire();
     onLogout();
   };
-  // パスワードの変更の結果が分からず、セッションが鍵を捨ててログアウトした（ADR 0016 の 2-6）。
+  // パスワードの変更（ADR 0016 の 2-6）か、アカウントの鍵の再生成の開始（ADR 0019 の 2）の結果が分からず、
+  // セッションが鍵を捨ててログアウトした。ログインの画面に戻して理由を出す。
   useEffect(
     () =>
       session.subscribe(() => {
-        if (session.abandonedReason === PASSWORD_OUTCOME_UNKNOWN) onSignedOut(PASSWORD_OUTCOME_UNKNOWN);
+        const reason = session.abandonedReason;
+        if (reason === PASSWORD_OUTCOME_UNKNOWN || reason === ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN) onSignedOut(reason);
       }),
     [session, onSignedOut],
   );

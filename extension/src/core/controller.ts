@@ -35,7 +35,15 @@ import {
   recordAccount,
   type AccountConfirmation,
 } from "@web/vault/accountRecords";
-import { COST_LOWERED, COST_OUT_OF_RANGE, UserError, readMasterState, type AccountKeyRef } from "@web/vault/kdfState";
+import {
+  COST_LOWERED,
+  COST_OUT_OF_RANGE,
+  KEY_SETTINGS_ROLLED_BACK,
+  UserError,
+  readMasterState,
+  type MasterState,
+} from "@web/vault/kdfState";
+import { trackAccountKeys } from "./accountKeys";
 import { KnownRevisions } from "@web/vault/knownRevisions";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
@@ -1070,12 +1078,16 @@ export class Controller {
         });
         return;
       }
+      // 前に見て使われなくなった Account Key（作り直しで捨てた・取りやめた ID）は受け付けない（ADR 0019）。
+      const accountKeys = trackAccountKeys(same, master);
+      if (accountKeys === null) throw new UserError(KEY_SETTINGS_ROLLED_BACK);
       keyring = buildKeyring(stage, master.kdf);
       // 鍵の階層の版 2 では、Vault Key を開く前に Account Key を開く（ADR 0017 の 1）。Account Key は、
       // 選んだ Vault を開いたあと Master Key と一緒に捨てる（`drop_master`）。
-      if (!openAccountKey(keyring, master.account)) throw new UserError(ACCOUNT_KEY_UNOPENED);
+      if (!openAccountKey(keyring, master)) throw new UserError(ACCOUNT_KEY_UNOPENED);
       const account: StoredAccount = {
         ...identity,
+        ...accountKeys,
         kdf,
         masterKdf: master.kdf,
         secretKey: signIn.storeSecretKey ? Array.from(secretKey) : null,
@@ -1437,10 +1449,12 @@ export class Controller {
       if (account.masterKdf !== null && (master.kdf === null || !atLeast(master.kdf, account.masterKdf))) {
         throw new UserError(COST_LOWERED);
       }
+      const accountKeys = trackAccountKeys(account, master);
+      if (accountKeys === null) throw new UserError(KEY_SETTINGS_ROLLED_BACK);
       temp = buildKeyring(stage, master.kdf);
       // 版 2：今の世代の Master Key で包んだ Account Key を開く。ロックの解除ではサーバに Auth Key を
       // 送らないので、開けなければパスワードか Secret Key が違う。
-      if (!openAccountKey(temp, master.account)) throw new UserError(WRONG_PASSWORD);
+      if (!openAccountKey(temp, master)) throw new UserError(WRONG_PASSWORD);
       const known = await this.openKnown(account);
       const states = new Map<string, VaultView["state"]>();
       const names = new Map<string, VaultLabel | null>();
@@ -1486,7 +1500,7 @@ export class Controller {
       this.vaultStates = states;
       this.vaultNames = names;
       this.notices = noticesFor(states);
-      this.account = { ...account, masterKdf: master.kdf };
+      this.account = { ...account, masterKdf: master.kdf, ...accountKeys };
       await this.saveAccount();
       await this.persistKeys(this.epoch);
       await this.touch();
@@ -2011,13 +2025,15 @@ function isKeyRollback(known: KnownRevisions, v: ServerVault): boolean {
 }
 
 /**
- * 鍵の階層の版 2 なら、Master Key で包んだ Account Key を開いて鍵束に入れる（ADR 0017 の 1）。
- * 版 1（`account` が `null`）では何もしない。開けなければ `false`。
+ * 鍵の階層の版 2 なら、Master Key で包んだ Account Key を開いて鍵束に入れる（ADR 0017 の 1）。Account Key の
+ * 作り直しの途中なら、保留の Account Key も開く（ADR 0019 の 8）。版 1 では何もしない。開けなければ `false`。
  */
-function openAccountKey(keyring: Keyring, account: AccountKeyRef | null): boolean {
+function openAccountKey(keyring: Keyring, master: MasterState): boolean {
+  const account = master.account;
   if (account === null) return true;
   try {
     keyring.unlock_account_key_with_master(account.id, account.wrapped);
+    if (master.pending) keyring.unlock_next_account_key_with_master(master.pending.id, master.pending.wrapped);
     return true;
   } catch {
     return false;
@@ -2025,13 +2041,20 @@ function openAccountKey(keyring: Keyring, account: AccountKeyRef | null): boolea
 }
 
 /**
- * Master Key を持つ鍵束で、Vault Key を開く（版 2 では Account Key で）。確認済みの鍵の世代より古ければ
- * 開かない。開けたら（AAD の検証を通ったら）、その世代を確認済みの基準に足す。
+ * Master Key を持つ鍵束で、Vault Key を開く（版 2 では Account Key で）。Account Key の作り直しのあいだは、
+ * Vault ごとの `account_key_id` で今か保留の Account Key を選ぶ（ADR 0019 の 8）。どちらの ID でもない Vault
+ * は開かない。確認済みの鍵の世代より古ければ開かない。開けたら（AAD の検証を通ったら）、その世代を
+ * 確認済みの基準に足す。
  */
 function openVault(keyring: Keyring, known: KnownRevisions, v: ServerVault): boolean {
   if (isKeyRollback(known, v)) return false;
   try {
-    if (keyring.account_key_id() !== undefined) {
+    const next = keyring.next_account_key_id();
+    const current = keyring.account_key_id();
+    if (next !== undefined && v.account_key_id === next) {
+      keyring.unlock_vault_with_next_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
+    } else if (current !== undefined) {
+      if (v.account_key_id != null && v.account_key_id !== current) return false;
       keyring.unlock_vault_with_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
     } else {
       keyring.unlock_vault(v.id, BigInt(v.key_epoch), v.wrapped_key);

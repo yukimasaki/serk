@@ -64,7 +64,8 @@ describe("KeyringClient", () => {
   it("鍵束で Vault Key を作り、暗号化と復号を Worker で行う。捨てたあとの操作は失敗する", async () => {
     const client = new KeyringClient(inProcessTransport());
     const keyring = await client.derive(utf8("pw"), generate_secret_key(), KDF, new Uint8Array(16));
-    const wrapped = await keyring.createVaultKey("v1");
+    const { wrapped, accountKeyId } = await keyring.createVaultKey("v1");
+    expect(accountKeyId).toBeNull();
     const json = utf8(JSON.stringify({ name: "開発", description: "" }));
     const envelope = await keyring.encryptVaultMetadata("v1", json);
     expect(json.byteLength).toBe(0);
@@ -130,7 +131,7 @@ describe("KeyringClient", () => {
     await expect(stage.takeAuthKey()).rejects.toThrow();
 
     const current = await stage.keyring(null);
-    const wrappedV1 = await current.createVaultKey("v1");
+    const { wrapped: wrappedV1 } = await current.createVaultKey("v1");
     const salt = new Uint8Array(16).fill(7);
     const candidate = await stage.keyring({ memoryKib: 16, iterations: 1, parallelism: 1, salt });
     const [rewrapped] = await current.rewrapVaults(candidate, [{ vaultId: "v1", keyEpoch: 1 }]);

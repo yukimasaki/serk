@@ -49,9 +49,52 @@ export class OtherDevice {
   constructor(
     readonly api: ApiClient,
     readonly keyring: Keyring,
-    /** Vault Key のラップを書く要求に付ける欄（版 1 は Master Key の世代、版 2 は Account Key の ID）。 */
-    private readonly binding: WrapBinding,
+    /**
+     * Vault Key のラップを書く要求に付ける欄（版 1 は Master Key の世代、版 2 は Account Key の ID。Account Key の
+     * 作り直しのあいだは保留の ID）。
+     */
+    private binding: WrapBinding,
+    /** 本人の確かめに送る Auth Key（base64url。Account Key の作り直しを始めるとき）。 */
+    private readonly authKey: string = "",
   ) {}
+
+  /**
+   * Account Key の作り直し（ADR 0019）を始める。保留の Account Key を作って今の Master Key で包み、送る。
+   * サーバはすべてのセッションを失効させる（拡張用も）ので、この端末は応答のトークンに入れ替える。
+   * 保留の Account Key の ID を返す。
+   */
+  async beginAccountKeyRotation(): Promise<string> {
+    const state = await this.api.masterKdf();
+    const id = this.keyring.create_next_account_key();
+    await this.api.beginAccountKeyRotation({
+      current_auth_key: this.authKey,
+      expected_account_key_id: state.account_key_id!,
+      expected_generation: state.master_key_generation,
+      remove_passkeys: [],
+      pending_account_key_id: id,
+      pending_wrapped_account_key: this.keyring.wrap_next_account_key_for(this.keyring),
+    });
+    this.binding = { key_hierarchy: 2, account_key_id: id };
+    return id;
+  }
+
+  /** 作り直しを確定する（全 Vault をローテーションしたあと）。確定した Account Key を鍵束でも確定に移す。 */
+  async finalizeAccountKeyRotation(): Promise<void> {
+    const id = this.keyring.next_account_key_id()!;
+    const before = await this.api.masterKdf();
+    await this.api.finalizeAccountKeyRotation(id, before.master_key_generation);
+    const after = await this.api.masterKdf();
+    this.keyring.commit_next_account_key(id, after.wrapped_account_key!);
+    this.binding = { key_hierarchy: 2, account_key_id: id };
+  }
+
+  /** 作り直しを取りやめる（1 つも Vault を切り替えていないとき）。 */
+  async abortAccountKeyRotation(): Promise<void> {
+    const id = this.keyring.next_account_key_id()!;
+    await this.api.abortAccountKeyRotation(id);
+    this.keyring.discard_next_account_key();
+    this.binding = { key_hierarchy: 2, account_key_id: this.keyring.account_key_id()! };
+  }
 
   async vault(id: string): Promise<ServerVault> {
     return this.api.vault(id);
@@ -123,7 +166,9 @@ export class OtherDevice {
     // 自分の鍵束も新しい鍵に切り替える。
     this.keyring.close_vault(vaultId);
     const after = await this.vault(vaultId);
-    if (this.keyring.account_key_id() !== undefined) {
+    if (after.account_key_id != null && after.account_key_id === this.keyring.next_account_key_id()) {
+      this.keyring.unlock_vault_with_next_account_key(vaultId, BigInt(after.key_epoch), after.wrapped_key);
+    } else if (this.keyring.account_key_id() !== undefined) {
       this.keyring.unlock_vault_with_account_key(vaultId, BigInt(after.key_epoch), after.wrapped_key);
     } else {
       this.keyring.unlock_vault(vaultId, BigInt(after.key_epoch), after.wrapped_key);
@@ -227,6 +272,7 @@ export async function seedAccount(
   if (options.keyHierarchy === 2) {
     if (masterKdf === null) throw new Error("版 2 には第 2 段の目標が要ります");
     const servers = await Promise.all(created.map((v) => api.vault(v.id)));
+    // CLI の切り替えの代わり。版 2 への切り替えを受け付けるサーバでだけ通る。
     const accountKeyId = await switchToKeyHierarchyV2(api, keyring, servers, generation, masterKdf);
     binding = { key_hierarchy: 2, account_key_id: accountKeyId };
   }
@@ -234,5 +280,5 @@ export async function seedAccount(
   const vaultKeys: Record<string, Uint8Array> = {};
   for (const v of created) vaultKeys[v.id] = exporter.export_vault_key(v.id);
   exporter.free();
-  return { email, password, secretKey, vaults: created, other: new OtherDevice(api, keyring, binding), vaultKeys };
+  return { email, password, secretKey, vaults: created, other: new OtherDevice(api, keyring, binding, auth), vaultKeys };
 }

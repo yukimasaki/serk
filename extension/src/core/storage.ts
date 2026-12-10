@@ -57,6 +57,17 @@ export type StoredAccount = {
    * ログインした）まだ移していない。
    */
   accountId?: string | null;
+  /**
+   * 解錠のときに見た今の Account Key の ID と、作り直し（ADR 0019）の保留の Account Key の ID（鍵の階層の版 2）。
+   * 次に見た状態で使われなくなっていたら、`retiredAccountKeyIds` に移す。
+   */
+  accountKeyId?: string | null;
+  pendingAccountKeyId?: string | null;
+  /**
+   * 使われなくなった Account Key の ID（作り直しの確定で置き換わった古い ID、取りやめた保留の ID）。サーバが
+   * これを今か保留の鍵として出し直しても受け付けない。
+   */
+  retiredAccountKeyIds?: string[];
 };
 
 /** `chrome.storage.session` の `unlock`（拡張だけで解錠した形）。 */
@@ -180,6 +191,15 @@ export function parseAccount(value: unknown): StoredAccount | null {
     return null;
   }
   if (a.accountId !== undefined && a.accountId !== null && (typeof a.accountId !== "string" || a.accountId === "")) return null;
+  for (const key of ["accountKeyId", "pendingAccountKeyId"] as const) {
+    if (a[key] !== undefined && a[key] !== null && typeof a[key] !== "string") return null;
+  }
+  if (
+    a.retiredAccountKeyIds !== undefined &&
+    (!Array.isArray(a.retiredAccountKeyIds) || !a.retiredAccountKeyIds.every((id) => typeof id === "string"))
+  ) {
+    return null;
+  }
   return a as unknown as StoredAccount;
 }
 

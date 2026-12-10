@@ -284,22 +284,114 @@ export class RemoteKeyring {
     }
   }
 
+  /**
+   * `source` の Master Key を、Master Key を持たない鍵束（パスキーの PRF で開いた鍵束）に移す。`wrapped`（サーバの
+   * 今の `wrapped_account_key`）をその Master Key で開いて、鍵束の Account Key と同じときだけ移す。違えば例外。
+   * `source` は成功しても失敗しても Worker で捨てる。
+   */
+  async adoptMasterVerified(source: RemoteKeyring, wrapped: string): Promise<void> {
+    const handle = source.handleForWorker();
+    source.freed = true;
+    try {
+      await this.call("adopt_master_verified", [handle, wrapped]);
+    } catch (err) {
+      void this.client.call("free", handle, []).catch(() => undefined);
+      throw err;
+    }
+  }
+
   /** Worker の中の鍵束の番号（同じ Worker の別の鍵束の操作に渡す）。 */
   handleForWorker(): number {
     if (this.freed) throw new Error("鍵束は破棄済みです");
     return this.handle;
   }
 
-  /** ラップ済みの Vault Key を取り出し直す（前の鍵は捨てる）。開けなければ `false`。 */
-  openVault(vaultId: string, keyEpoch: number, wrappedKey: string): Promise<boolean> {
-    return this.call("open_vault", [vaultId, keyEpoch, wrappedKey]);
+  /**
+   * ラップ済みの Vault Key を取り出し直す（前の鍵は捨てる）。開けなければ `false`。`accountKeyId` は
+   * その Vault の Vault Key をラップした Account Key の ID（サーバの `account_key_id`。版 1 と古いサーバは
+   * `null`）。作り直しのあいだは、これで今か保留の Account Key を選ぶ（ADR 0019 の 5）。
+   */
+  openVault(vaultId: string, keyEpoch: number, wrappedKey: string, accountKeyId: string | null = null): Promise<boolean> {
+    return this.call("open_vault", [vaultId, keyEpoch, wrappedKey, accountKeyId]);
+  }
+
+  // ---- 版 2 への切り替え（ADR 0017 の 1） ----
+
+  /**
+   * 新しい Account Key を作って保留に置き、その ID を返す。確定するまで鍵束は版 1 のまま。サーバが
+   * 確定したら `commitAccountKey`、断られたら `discardAccountKey`。
+   */
+  createAccountKey(): Promise<string> {
+    return this.call("create_account_key");
+  }
+
+  /** 切り替えの保留の Account Key の ID（無ければ `null`）。 */
+  pendingAccountKeyId(): Promise<string | null> {
+    return this.call("pending_account_key_id");
+  }
+
+  /**
+   * 保留の Account Key を、`target`（第 2 段の候補。`null` なら今の鍵束）の Master Key で包む。包んだものを
+   * 開き直して確かめてから返す。
+   */
+  wrapPendingAccountKeyFor(target: RemoteKeyring | null): Promise<string> {
+    return this.call("wrap_pending_account_key_for", [target === null ? null : target.handleForWorker()]);
+  }
+
+  /** 開いてある Vault Key を、保留の Account Key でラップし直す（取り出して確かめてから返す）。 */
+  rewrapVaultsWithPendingAccountKey(list: { vaultId: string; keyEpoch: number }[]): Promise<string[]> {
+    if (list.length === 0) return Promise.resolve([]);
+    return this.call("rewrap_vaults_with_pending_account_key", [list]);
+  }
+
+  commitAccountKey(accountKeyId: string): Promise<void> {
+    return this.call("commit_account_key", [accountKeyId]);
+  }
+
+  discardAccountKey(): Promise<void> {
+    return this.call("discard_account_key");
+  }
+
+  // ---- Account Key の作り直し（ADR 0019） ----
+
+  /** 作り直しの保留の Account Key の ID（無ければ `null`）。 */
+  nextAccountKeyId(): Promise<string | null> {
+    return this.call("next_account_key_id");
+  }
+
+  /** 作り直しの新しい Account Key を作って保留に置き、その ID を返す。 */
+  createNextAccountKey(): Promise<string> {
+    return this.call("create_next_account_key");
+  }
+
+  /** 作り直しの保留の Account Key を、今の Master Key で包む（開き直して確かめてから返す）。 */
+  wrapNextAccountKey(): Promise<string> {
+    return this.call("wrap_next_account_key");
+  }
+
+  /** Master Key で包んだ作り直しの保留の Account Key を開いて鍵束に入れる。開けなければ例外。 */
+  unlockNextAccountKey(accountKeyId: string, wrapped: string): Promise<void> {
+    return this.call("unlock_next_account_key", [accountKeyId, wrapped]);
+  }
+
+  /**
+   * 作り直しの確定を受け付ける。`wrapped`（サーバの今の `wrapped_account_key`）を今の Master Key で開き、
+   * 保留の鍵と同じときだけ、保留を今の Account Key に移す。違えば例外。
+   */
+  commitNextAccountKey(accountKeyId: string, wrapped: string): Promise<void> {
+    return this.call("commit_next_account_key", [accountKeyId, wrapped]);
+  }
+
+  /** 作り直しの保留の Account Key を捨てる（取りやめた・始めるのを断られた）。 */
+  discardNextAccountKey(): Promise<void> {
+    return this.call("discard_next_account_key");
   }
 
   /**
    * ローテーションの新しい鍵を作り、`keyEpoch` でラップしたものを返す。新しい鍵は `handle`
    * （ローテーションごとに別の値）で持つ。
    */
-  beginRotation(handle: string, vaultId: string, keyEpoch: number): Promise<string> {
+  beginRotation(handle: string, vaultId: string, keyEpoch: number): Promise<WrappedVaultKey> {
     return this.call("begin_rotation", [handle, vaultId, keyEpoch]);
   }
 
@@ -337,7 +429,8 @@ export class RemoteKeyring {
     return this.call("forget_vault", [vaultId]);
   }
 
-  createVaultKey(vaultId: string): Promise<string> {
+  /** 新しい Vault Key を作ってラップする。包んだ Account Key の ID も返す（版 1 は `null`）。 */
+  createVaultKey(vaultId: string): Promise<WrappedVaultKey> {
     return this.call("create_vault_key", [vaultId]);
   }
 
@@ -374,6 +467,12 @@ export class RemoteKeyring {
     return this.call("decrypt_item_revisions", [vaultId, itemId, list]);
   }
 }
+
+/**
+ * ラップした Vault Key と、包んだ Account Key の ID（Master Key で包んだら `null`）。要求に付ける
+ * `account_key_id` は、この ID にそろえる（ラップに使った鍵と送る ID を食い違わせない）。
+ */
+export type WrappedVaultKey = { wrapped: string; accountKeyId: string | null };
 
 let shared: KeyringClient | null = null;
 
