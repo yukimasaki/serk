@@ -30,8 +30,7 @@ describe("screenOf", () => {
     expect(sentence(s)).toBe("プログラムが dev のアイテム 0f8c2d1e の読み取りを要求しています");
     expect(s.sentence.find((p) => p.text === "dev")).toEqual({ text: "dev", strong: true });
     expect(s.details).toEqual([
-      { label: "コマンド", value: "serk read dev/github-token", tag: "declared", code: true },
-      { label: "WSL 側の pid", value: "31337", tag: "declared" },
+      { label: "呼び出し元", value: "pid 31337 / serk read dev/github-token", tag: "declared", code: true },
       { label: "理由", value: "GitHub の API の動作確認", tag: "declared" },
       { label: "ポリシー", value: "未承認", code: false },
       { label: "接続元", value: "pid 4242", tag: "verified" },
@@ -57,7 +56,7 @@ describe("screenOf", () => {
     expect(s.scope).toBe(
       "［5 分間承認］を選ぶと: この Vault の読み取り（ほかの接続からの要求にも適用）",
     );
-    expect(s.details.map((r) => r.label)).toEqual(["コマンド", "WSL 側の pid", "理由", "接続元"]);
+    expect(s.details.map((r) => r.label)).toEqual(["呼び出し元", "理由", "接続元"]);
   });
 
   it("鍵の保存：見出しは操作の名前、操作の行は［詳細］に残す", () => {
@@ -84,7 +83,7 @@ describe("screenOf", () => {
       heading: "ブラウザ拡張を解錠しますか",
       lines: ["渡す Vault（1 件）: web（仕事、個人）", "受取先の指紋: 0000 0000 0000 0000"],
     });
-    expect(s.kind === "flow" && sentence(s)).toBe("プログラムが web（仕事、個人） の鍵を要求しています");
+    expect(s.kind === "flow" && sentence(s)).toBe("プログラムが Vault 1 件（web（仕事、個人）） の鍵を要求しています");
   });
 
   it("拡張の解錠：3 件からも名前の一覧を出す", () => {
@@ -92,7 +91,7 @@ describe("screenOf", () => {
       heading: "ブラウザ拡張を解錠しますか",
       lines: ["渡す Vault（3 件）: a、b、c", "受取先の指紋: 0000 0000 0000 0000"],
     });
-    expect(s.kind === "flow" && sentence(s)).toBe("プログラムが a、b、c の鍵を要求しています");
+    expect(s.kind === "flow" && sentence(s)).toBe("プログラムが Vault 3 件（a、b、c） の鍵を要求しています");
   });
 
   it("常駐エージェントだけの解錠・鍵の削除・端末鍵も、同じ形にする", () => {
@@ -103,8 +102,7 @@ describe("screenOf", () => {
     expect(forget.heading).toBe("鍵の削除の承認");
     expect(sentence(forget)).toBe("プログラムが 本番（prod） を含む 鍵 2 件の削除を要求しています");
     expect(forget.details.map((r) => r.label)).toEqual([
-      "コマンド",
-      "WSL 側の pid",
+      "呼び出し元",
       "理由",
       "鍵",
       "操作",
@@ -147,10 +145,7 @@ describe("screenOf", () => {
           expect(s.scope, name).not.toBeNull();
           continue;
         }
-        // 呼び出し元の申告は、コマンドと pid に分けて出す
-        for (const part of value.replace(/^pid /, "").split(" / ")) {
-          expect(shown, `${name}: ${line}`).toContain(part.replace(/^pid /, ""));
-        }
+        expect(shown, `${name}: ${line}`).toContain(value);
       }
     }
   });

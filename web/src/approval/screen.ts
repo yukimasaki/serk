@@ -88,19 +88,10 @@ function split(lines: readonly string[]): { fields: Field[]; texts: string[]; sc
 /** 呼び出し元・理由・接続元の行を［詳細］の行にする。ほかの行はそのまま。 */
 function detailOf(f: Field, codeLabels: readonly string[]): DetailRow[] {
   switch (f.label) {
-    case CALLER: {
-      // `pid N / コマンド`・`pid N`・`コマンド`・`不明（申告なし）`（engine.rs の caller_lines）
-      const m = /^pid (\d+)(?: \/ (.+))?$/.exec(f.value);
-      if (m === null) {
-        return [{ label: "呼び出し元", value: f.value, tag: "declared", code: !f.value.startsWith("不明") }];
-      }
-      const rows: DetailRow[] = [];
-      if (m[2] !== undefined) {
-        rows.push({ label: "コマンド", value: m[2], tag: "declared", code: true });
-      }
-      rows.push({ label: "WSL 側の pid", value: m[1] ?? "", tag: "declared" });
-      return rows;
-    }
+    case CALLER:
+      // `pid N / コマンド` のように、申告の pid とコマンドを連結した 1 行（engine.rs の caller_lines）。連結した
+      // あとでは分けられない（コマンドが pid の表記に見えることもある）ので、1 行のまま出す
+      return [{ label: "呼び出し元", value: f.value, tag: "declared", code: !f.value.startsWith("不明") }];
     case INTENT:
       return [{ label: "理由", value: f.value, tag: "declared" }];
     case PEER:
@@ -249,11 +240,12 @@ export function screenOf(view: ShowView): Screen {
     const count = Number(/（(\d+) 件）/.exec(passing.label)?.[1] ?? "0");
     const names = passing.value.split("、");
     // 渡す Vault の名前は件数にかかわらず全部出す。2 件までは「と」でつなぎ、3 件から（と、名前に「、」が
-    // 入っていて分け方が件数と合わないとき）は一覧のまま出す
+    // 入っていて分け方が件数と合わないとき）は件数と一覧を出す
     const target: Segment[] =
       count <= 2 && names.length === count
         ? names.flatMap((n, i) => [...(i > 0 ? [{ text: " と " }] : []), { text: n, strong: true }])
-        : [{ text: passing.value, strong: true }];
+        : // 件数を先に出す（一覧が長く、1 文の中をスクロールしても、全部で何件かが分かる）
+          [{ text: `Vault ${count} 件（` }, { text: passing.value, strong: true }, { text: "）" }];
     const rows: DetailRow[] = [{ label: "Vault", value: `${passing.value}（${count} 件）` }];
     for (const f of fields) {
       if (f !== passing && f.label !== FINGERPRINT) {
