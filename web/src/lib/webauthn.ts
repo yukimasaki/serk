@@ -199,6 +199,76 @@ export async function getPasskey(server: ServerRequestOptions, signal?: AbortSig
   return credentialBody(credential as PublicKeyCredential);
 }
 
+/** PRF の値を求めたアサーションの結果。`prf` は認証器が返した PRF の値（返らなければ `null`）。 */
+export type PrfAssertion = {
+  /** サーバに送る本文（PRF の値は入れない）。 */
+  body: CredentialBody;
+  /** 選ばれたクレデンシャルの ID。 */
+  rawId: Uint8Array;
+  /**
+   * `getClientExtensionResults().prf.results.first` のバッファそのもの（写しを作らない）。使い終わったら
+   * Worker へ移すか、`fill(0)` すること。
+   */
+  prf: Uint8Array | null;
+};
+
+/**
+ * PRF の入力を付けてパスキーで確かめる（ADR 0017 の 2-1・4・5）。PRF の値は本文に入れない。PRF の値が
+ * 返らなければ `prf` は `null`（ほかの拡張の結果に入った値も 0 で埋める）。
+ */
+export async function getPasskeyWithPrf(
+  server: ServerRequestOptions,
+  prfInput: Uint8Array,
+  signal?: AbortSignal,
+): Promise<PrfAssertion> {
+  if (!supported()) throw new PasskeyUnsupportedError();
+  const options = requestOptions(server);
+  const extensions = ((options as { extensions?: Json }).extensions ?? {}) as Json;
+  let credential: Credential | null;
+  try {
+    credential = await navigator.credentials.get({
+      publicKey: {
+        ...options,
+        extensions: { ...extensions, prf: { eval: { first: prfInput.slice().buffer } } },
+      } as PublicKeyCredentialRequestOptions,
+      signal,
+    });
+  } catch (err) {
+    throw mapError(err);
+  }
+  if (!credential) throw new PasskeyCancelledError();
+  const pkc = credential as PublicKeyCredential;
+  const results = (pkc.getClientExtensionResults?.() ?? {}) as { prf?: { results?: { first?: unknown } } };
+  const first = results.prf?.results?.first;
+  let prf: Uint8Array | null = null;
+  if (first instanceof ArrayBuffer) prf = new Uint8Array(first);
+  else if (ArrayBuffer.isView(first)) prf = new Uint8Array(first.buffer, first.byteOffset, first.byteLength);
+  try {
+    return { body: credentialBody(pkc), rawId: new Uint8Array(pkc.rawId), prf };
+  } catch (err) {
+    wipePrfResults(pkc);
+    throw err;
+  }
+}
+
+/**
+ * サーバに challenge を取りに行かない確かめのオプション（PRF でのロック解除。ADR 0017 の 5）。PRF の値は
+ * challenge によらないので、challenge は手元の乱数でよい。`credentialId` のパスキーだけを選ばせる。
+ */
+export function localRequestOptions(rpId: string, credentialId: Uint8Array): ServerRequestOptions {
+  const challenge = new Uint8Array(32);
+  crypto.getRandomValues(challenge);
+  return {
+    publicKey: {
+      challenge: toBase64Url(challenge),
+      rpId,
+      allowCredentials: [{ type: "public-key", id: toBase64Url(credentialId) }],
+      userVerification: "required",
+      timeout: 300000,
+    },
+  };
+}
+
 /** パスキーの既定の名前（ブラウザの情報から作る。秘密を書かせないため、ADR 0015 の 6）。 */
 export function defaultPasskeyName(userAgent: string = navigator.userAgent): string {
   if (/Windows/.test(userAgent)) return "Windows Hello";

@@ -141,6 +141,6 @@ describe("PasskeySettings", () => {
     fireEvent.click(await screen.findByRole("button", { name: "削除" }));
     const confirm = screen.getByRole("alertdialog", { name: "2 段階認証をオフにしますか？" });
     fireEvent.click(within(confirm).getByRole("button", { name: "パスキーを削除" }));
-    await vi.waitFor(() => expect(api.deletePasskey).toHaveBeenCalledWith(1));
+    await vi.waitFor(() => expect(api.deletePasskey).toHaveBeenCalledWith(1, null));
   });
 });

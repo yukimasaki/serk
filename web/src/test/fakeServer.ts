@@ -90,6 +90,13 @@ export class FakeServer {
    * ログインは保留中のログイン（202）を返し、復旧コードで終える。
    */
   recoveryCodes = new Map<string, Set<string>>();
+  /**
+   * パスキーの PRF のラップ（メールアドレスごと、ADR 0017 の 2・4）。パスキーは 1 つ（ID 1）とみなす。
+   * `credentialId` は有効にしたアサーションの `rawId`（base64url）。
+   */
+  prfWraps = new Map<string, { credentialId: string; wrapped: string; accountKeyId: string }>();
+  /** パスキーだけのログイン（`SERK_PASSKEY_UNLOCK`）を受け付けるか。 */
+  passkeyUnlock = true;
   private pendingLogins = new Map<string, { email: string; secret: string; approved: boolean }>();
   /** 承認の画面の origin（`SERK_PUBLIC_URL`）。 */
   publicUrl = "http://localhost";
@@ -341,6 +348,32 @@ export class FakeServer {
       this.pendingLogins.delete(String(b.pending_login_id));
       return json(200, this.issueTokens(pending.email));
     }
+    if (path === "/auth/passkey-unlock/options" && method === "POST") {
+      if (!this.passkeyUnlock) return json(503, { error: "passkey_unlock_disabled" });
+      return json(200, { challenge_id: `pu-${this.next()}`, options: fakeRequestOptions() });
+    }
+    if (path === "/auth/passkey-unlock" && method === "POST") {
+      if (!this.passkeyUnlock) return json(503, { error: "passkey_unlock_disabled" });
+      const credential = (b.credential ?? {}) as Record<string, unknown>;
+      if (JSON.stringify(credential).includes('"prf"')) return json(400, { error: "invalid_json" });
+      const entry = [...this.prfWraps.entries()].find(([, w]) => w.credentialId === credential.rawId);
+      if (!entry) return json(401, { error: "unauthorized" });
+      const [email, wrap] = entry;
+      const user = this.user(email);
+      return json(200, {
+        ...this.issueTokens(email),
+        account_id: user.accountId,
+        email,
+        passkey_id: 1,
+        prf_wrapped_account_key: wrap.wrapped,
+        prf_account_key_id: wrap.accountKeyId,
+        kdf: user.kdf,
+        key_hierarchy: user.keyHierarchy,
+        master_key_generation: user.masterGeneration,
+        master_kdf: user.masterKdf,
+        wrapped_account_key: user.wrappedAccountKey,
+      });
+    }
     if (path === "/auth/login/recovery" && method === "POST") {
       const pending = this.pendingLogins.get(String(b.pending_login_id));
       if (!pending || pending.secret !== b.poll_secret) return json(410, { error: "login_expired" });
@@ -373,7 +406,34 @@ export class FakeServer {
     const user = this.user(this.tokenOwner.get(auth)!);
 
     if (path === "/account/passkeys" && method === "GET") {
-      return json(200, { passkeys: this.recoveryCodes.has(user.email) ? [{ id: 1, name: "Windows Hello", created_at: 0, last_used_at: null }] : [] });
+      const passkey = {
+        id: 1,
+        name: "Windows Hello",
+        created_at: 0,
+        last_used_at: null,
+        prf_enabled: this.prfWraps.has(user.email),
+      };
+      return json(200, { passkeys: this.recoveryCodes.has(user.email) ? [passkey] : [] });
+    }
+    if (path === "/account/passkeys/1/prf/options" && method === "POST") {
+      if (!this.passkeyUnlock) return json(409, { error: "passkey_unlock_disabled" });
+      if (user.keyHierarchy !== 2) return json(409, { error: "key_hierarchy_changed" });
+      return json(200, { challenge_id: `pe-${this.next()}`, options: fakeRequestOptions() });
+    }
+    if (path === "/account/passkeys/1/prf" && method === "PUT") {
+      const assertion = (b.assertion ?? {}) as Record<string, unknown>;
+      if (JSON.stringify(assertion).includes('"prf"')) return json(400, { error: "invalid_json" });
+      if (b.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
+      this.prfWraps.set(user.email, {
+        credentialId: String(assertion.rawId),
+        wrapped: String(b.prf_wrapped_account_key),
+        accountKeyId: String(b.account_key_id),
+      });
+      return json(204, undefined);
+    }
+    if (path === "/account/passkeys/1/prf" && method === "DELETE") {
+      this.prfWraps.delete(user.email);
+      return json(204, undefined);
     }
     if (path === "/account/recovery-codes" && method === "GET") {
       return json(200, { remaining: this.recoveryCodes.get(user.email)?.size ?? 0 });
@@ -965,4 +1025,9 @@ export class FakeServer {
     vault.sync_cursor = seq;
     item.version = seq;
   }
+}
+
+/** パスキーの確かめのオプション（テスト用の固定の challenge。`allowCredentials` は空）。 */
+function fakeRequestOptions() {
+  return { publicKey: { challenge: "AAAAAAAAAAAAAAAAAAAAAA", rpId: "localhost", allowCredentials: [], userVerification: "required" } };
 }

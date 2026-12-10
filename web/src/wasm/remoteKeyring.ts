@@ -128,6 +128,11 @@ export class KeyringClient {
     return new RemoteKeyring(this, handle);
   }
 
+  /** 鍵を何も持たない鍵束を作る（パスキーの PRF で Account Key だけを開く。ADR 0017 の 4）。 */
+  async empty(): Promise<RemoteKeyring> {
+    return new RemoteKeyring(this, await this.call<number>("empty", undefined, []));
+  }
+
   /**
    * 鍵導出の第 1 段を計算する（ADR 0012）。結果はパスワードを持たず、Worker の中にだけある。
    * `password` と `secretKey` のバッファは Worker へ移す（Worker が使い終わったらゼロで埋める）。
@@ -225,6 +230,32 @@ export class RemoteKeyring {
    */
   unlockAccountKey(accountKeyId: string, wrapped: string): Promise<void> {
     return this.call("unlock_account_key", [accountKeyId, wrapped]);
+  }
+
+  /**
+   * PRF の値と Secret Key で、PRF のラップを開いて Account Key を入れる（ADR 0017 の 4・5）。`prf` と
+   * `secretKey` のバッファは Worker へ移す（Worker が使い終わったら 0 で埋める）。開けなければ例外。
+   */
+  unlockAccountKeyWithPrf(
+    prf: Uint8Array,
+    secretKey: Uint8Array,
+    credentialId: Uint8Array,
+    accountKeyId: string,
+    wrapped: string,
+  ): Promise<void> {
+    return this.call(
+      "unlock_account_key_with_prf",
+      [prf, secretKey, credentialId, accountKeyId, wrapped],
+      [prf.buffer, secretKey.buffer],
+    );
+  }
+
+  /**
+   * 開いてある Account Key を、PRF の値と Secret Key から作った PRF Wrap Key で包む（開き直して確かめて
+   * ある。ADR 0017 の 2-1）。`prf` と `secretKey` のバッファは Worker へ移す。
+   */
+  wrapAccountKeyWithPrf(prf: Uint8Array, secretKey: Uint8Array, credentialId: Uint8Array): Promise<string> {
+    return this.call("wrap_account_key_with_prf", [prf, secretKey, credentialId], [prf.buffer, secretKey.buffer]);
   }
 
   /** 開いてある Account Key の ID（版 1 の鍵束では `null`）。 */

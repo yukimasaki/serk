@@ -176,6 +176,11 @@ export type PendingLogin = {
 };
 
 /** ログインの結果。パスキーを登録したアカウントは、2 つ目の要素を求められる。 */
+/** パスキーだけで始めたセッションで Auth Key を付ける本文（ADR 0017 の 4）。付けないなら本文なし。 */
+function reauthBody(authKey: string | null): RequestOptions {
+  return authKey === null ? {} : { body: { current_auth_key: authKey } };
+}
+
 export type LoginResult = { kind: "signedIn" } | { kind: "secondFactor"; pending: PendingLogin };
 
 /** 登録したパスキー（`GET /account/passkeys`）。 */
@@ -184,6 +189,21 @@ export type PasskeyInfo = {
   name: string;
   created_at: number;
   last_used_at: number | null;
+  /** このパスキーでロック解除できるか（PRF の解錠。ADR 0017 の 2）。古いサーバは返さない。 */
+  prf_enabled?: boolean;
+};
+
+/** `POST /auth/passkey-unlock` の応答（ADR 0017 の 4）。トークンのほかに、Account Key を開くのに要るもの。 */
+export type PasskeyUnlockResult = {
+  account_id: string;
+  email: string;
+  /** 確かめたパスキー（`PasskeyInfo.id`）。 */
+  passkey_id: number;
+  /** PRF Wrap Key で包んだ Account Key と、その ID。 */
+  prf_wrapped_account_key: string;
+  prf_account_key_id: string;
+  /** 第 1 段のパラメータ（マスターパスワードでのロック解除に使う）。 */
+  kdf: KdfParams;
 };
 
 /** `POST /account/passkeys` の応答。最初のパスキーのときだけ復旧コードが入る。 */
@@ -642,8 +662,54 @@ export class ApiClient {
     return this.request("PATCH", `/account/passkeys/${id}`, { body: { name } });
   }
 
-  deletePasskey(id: number): Promise<void> {
-    return this.request("DELETE", `/account/passkeys/${id}`);
+  /**
+   * パスキーを消す。パスキーだけで始めたセッションでは `authKey` を付ける（ADR 0017 の 4）。
+   */
+  deletePasskey(id: number, authKey: string | null = null): Promise<void> {
+    return this.request("DELETE", `/account/passkeys/${id}`, reauthBody(authKey));
+  }
+
+  /** PRF のロック解除を有効にする challenge を取る（ADR 0017 の 2-1）。 */
+  prfOptions(id: number): Promise<{ challenge_id: string; options: ServerRequestOptions }> {
+    return this.request("POST", `/account/passkeys/${id}/prf/options`, { body: {} });
+  }
+
+  /** PRF Wrap Key で包んだ Account Key を置く。`assertion` に PRF の値は入れない。 */
+  enablePrf(
+    id: number,
+    body: { challenge_id: string; assertion: CredentialBody; prf_wrapped_account_key: string; account_key_id: string },
+    authKey: string | null = null,
+  ): Promise<void> {
+    return this.request("PUT", `/account/passkeys/${id}/prf`, {
+      body: authKey === null ? body : { ...body, current_auth_key: authKey },
+    });
+  }
+
+  /** PRF のロック解除を無効にする（step-up が要る）。 */
+  disablePrf(id: number, authKey: string | null = null): Promise<void> {
+    return this.request("DELETE", `/account/passkeys/${id}/prf`, reauthBody(authKey));
+  }
+
+  /** パスキーだけのログインの challenge を取る（ログインしていなくても呼べる。ADR 0017 の 4）。 */
+  passkeyUnlockOptions(): Promise<{ challenge_id: string; options: ServerRequestOptions }> {
+    return this.request("POST", "/auth/passkey-unlock/options", { body: {}, anonymous: true });
+  }
+
+  /** パスキーだけでログインする。受け取ったトークンを使い始める。 */
+  async passkeyUnlock(challengeId: string, credential: CredentialBody, deviceName: string): Promise<PasskeyUnlockResult> {
+    const res = await this.request<TokenResponse & PasskeyUnlockResult>("POST", "/auth/passkey-unlock", {
+      body: { challenge_id: challengeId, credential, device_name: deviceName },
+      anonymous: true,
+    });
+    this.setTokens(res);
+    return {
+      account_id: res.account_id,
+      email: res.email,
+      passkey_id: res.passkey_id,
+      prf_wrapped_account_key: res.prf_wrapped_account_key,
+      prf_account_key_id: res.prf_account_key_id,
+      kdf: res.kdf,
+    };
   }
 
   stepUpOptions(): Promise<{ challenge_id: string; options: ServerRequestOptions }> {
@@ -659,8 +725,10 @@ export class ApiClient {
     return res.remaining;
   }
 
-  async regenerateRecoveryCodes(): Promise<string[]> {
-    const res = await this.request<{ recovery_codes: string[] }>("POST", "/account/recovery-codes", { body: {} });
+  async regenerateRecoveryCodes(authKey: string | null = null): Promise<string[]> {
+    const res = await this.request<{ recovery_codes: string[] }>("POST", "/account/recovery-codes", {
+      body: authKey === null ? {} : { current_auth_key: authKey },
+    });
     return res.recovery_codes;
   }
 
