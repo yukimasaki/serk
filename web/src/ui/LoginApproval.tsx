@@ -1,0 +1,132 @@
+import { useId, useMemo, useState, type FormEvent } from "react";
+import { Button } from "@/components/m3e/button";
+import { TextField } from "@/components/m3e/text-field";
+import { ApiClient, type ApprovalLookup } from "../api/client";
+import { formatTime } from "../lib/format";
+import { PasskeyCancelledError, getPasskey, type ServerRequestOptions } from "../lib/webauthn";
+import { describeAuthError } from "../vault/session";
+import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
+
+type Step =
+  | { kind: "code" }
+  | { kind: "confirm"; lookup: ApprovalLookup; options: ServerRequestOptions | null }
+  | { kind: "approved" }
+  | { kind: "denied" };
+
+/**
+ * CLI と拡張のログインを、パスキーで承認する画面（ADR 0015 の 3-2）。ログインしていなくても開ける。
+ * コードで照会し、端末の名前と時刻を出してから、パスキーで承認するか拒否する。
+ */
+export function LoginApproval({ api: given, initialCode = "" }: { api?: ApiClient; initialCode?: string }) {
+  const api = useMemo(() => given ?? new ApiClient(), [given]);
+  const [code, setCode] = useState(initialCode);
+  const [step, setStep] = useState<Step>({ kind: "code" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const titleId = useId();
+
+  const lookup = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const found = await api.approvalLookup(code.trim());
+      setStep({ kind: "confirm", lookup: found, options: found.options });
+    } catch (err) {
+      setError(describeAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (step.kind === "approved" || step.kind === "denied") {
+    return (
+      <AuthLayout>
+        <div className="flex flex-col gap-4" role="status" aria-labelledby={titleId}>
+          <FormTitle id={titleId}>{step.kind === "approved" ? "承認しました" : "拒否しました"}</FormTitle>
+        </div>
+      </AuthLayout>
+    );
+  }
+
+  if (step.kind === "code") {
+    return (
+      <AuthLayout>
+        <form className="flex flex-col gap-4" onSubmit={lookup} aria-labelledby={titleId}>
+          <FormTitle id={titleId}>ログインの承認</FormTitle>
+          <TextField
+            label="コード"
+            required
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="XXXX-XXXX"
+            className="font-mono"
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+          />
+          {error && <ErrorMessage>{error}</ErrorMessage>}
+          <Button type="submit" className="mt-2 w-full" disabled={busy}>
+            {busy ? "確認中…" : "次へ"}
+          </Button>
+        </form>
+      </AuthLayout>
+    );
+  }
+
+  const { lookup: found } = step;
+  const approve = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      // 前の確かめに失敗していたら、同じ操作用のトークンで challenge を取り直す。
+      const options = step.options ?? (await api.approvalOptions(found.approval_token));
+      setStep({ ...step, options });
+      const credential = await getPasskey(options);
+      setStep({ ...step, options: null });
+      await api.approve(found.approval_token, credential);
+      setStep({ kind: "approved" });
+    } catch (err) {
+      if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const deny = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deny(found.approval_token);
+      setStep({ kind: "denied" });
+    } catch (err) {
+      setError(describeAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthLayout>
+      <div className="flex flex-col gap-4" role="group" aria-labelledby={titleId}>
+        <FormTitle id={titleId}>ログインの承認</FormTitle>
+        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-body-large">
+          <dt className="text-on-surface-variant">端末</dt>
+          <dd className="min-w-0 break-words">{found.device_name || "—"}</dd>
+          <dt className="text-on-surface-variant">開始</dt>
+          <dd>{formatTime(found.created_at)}</dd>
+          <dt className="text-on-surface-variant">コード</dt>
+          <dd className="font-mono text-headline-small">{code.trim().toUpperCase()}</dd>
+        </dl>
+        <p className="text-body-medium">端末に表示されたコードと同じときだけ承認してください</p>
+        {error && <ErrorMessage>{error}</ErrorMessage>}
+        <div className="mt-2 flex flex-col gap-3">
+          <Button className="w-full" disabled={busy} onClick={approve}>
+            {busy ? "確認中…" : "パスキーで承認"}
+          </Button>
+          <Button variant="outlined" className="w-full" disabled={busy} onClick={deny}>
+            拒否
+          </Button>
+        </div>
+      </div>
+    </AuthLayout>
+  );
+}

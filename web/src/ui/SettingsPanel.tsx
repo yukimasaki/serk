@@ -8,6 +8,7 @@ import { UserError, describeAuthError, normalizeSecretKey, type VaultSession } f
 import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
 import { PrintCancelledError, PrintNotOpenedError, printEmergencyKit } from "./EmergencyKit";
 import { PaneTopBar } from "./ItemDetail";
+import { PasskeySettings } from "./PasskeySettings";
 
 function minutesLabel(m: number): string {
   return m % 60 === 0 ? `${m / 60} 時間` : `${m} 分`;
@@ -20,7 +21,7 @@ function secondsLabel(s: number): string {
 /**
  * 設定の 1 行。狭い幅では折り返し、注記は操作の下の行に置く。操作は行の幅を超えない（幅 320px でもはみ出さない）。
  */
-function SettingsRow({
+export function SettingsRow({
   label,
   labelId,
   note,
@@ -97,6 +98,7 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
         <ClipboardReadRow />
         <EmergencyKitRow session={session} />
         <DeviceAccountRow />
+        <PasskeySettings session={session} />
         <SettingsRow label="ライセンス">
           {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
           <a

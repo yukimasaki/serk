@@ -31,7 +31,7 @@ function type(label: string | RegExp, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
-async function registerAndLogin(): Promise<string> {
+async function registerAndLogin(beforeLogin?: () => Promise<void> | void): Promise<string> {
   render(<App />);
   fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
   await screen.findByLabelText("メールアドレス");
@@ -51,11 +51,40 @@ async function registerAndLogin(): Promise<string> {
   type("マスターパスワード", "correct horse battery");
   type("Secret Key", secretKey);
   fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+  await beforeLogin?.();
   await screen.findByRole("button", { name: "新規 Vault" });
   return secretKey;
 }
 
 describe("App", () => {
+  it("パスキーを登録したアカウントは、復旧コードでログインを終えられる", async () => {
+    server.recoveryCodes.set("user@example.com", new Set(["AAAA-BBBB-CCCC-DDDD"]));
+    await registerAndLogin(async () => {
+      await screen.findByRole("heading", { name: "2 段階認証" });
+      expect(screen.getByRole("button", { name: "パスキーで認証" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "復旧コードを使用" }));
+      type("復旧コード", "ZZZZ-ZZZZ-ZZZZ-ZZZZ");
+      fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+      expect(await screen.findByText("パスキーか復旧コードが正しくありません。")).toBeInTheDocument();
+      type("復旧コード", "AAAA-BBBB-CCCC-DDDD");
+      fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    });
+    expect(server.recoveryCodes.get("user@example.com")?.size).toBe(0);
+  });
+
+  it("2 段階認証をキャンセルすると、ログインの画面に戻る", async () => {
+    server.recoveryCodes.set("user@example.com", new Set(["AAAA-BBBB-CCCC-DDDD"]));
+    await expect(
+      registerAndLogin(async () => {
+        await screen.findByRole("heading", { name: "2 段階認証" });
+        fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+        await screen.findByText("ログインをキャンセルしました。");
+        expect(screen.getByRole("heading", { name: "ログイン" })).toBeInTheDocument();
+        throw new Error("stop");
+      }),
+    ).rejects.toThrow("stop");
+  });
+
   it("登録・ログインして Vault とアイテムを作成し、伏せ字の切り替え・コピー・検索ができる", async () => {
     const secretKey = await registerAndLogin();
 
