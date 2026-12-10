@@ -41,6 +41,12 @@ pub enum OutputError {
         "{0} はファイルの出力先として使えません。末尾が `/` や `.` で終わらないパスにしてください"
     )]
     InvalidPath(PathBuf),
+    #[error("{0} は通常のファイルではないので書き換えません")]
+    NotRegular(PathBuf),
+    #[error("{0} はほかのユーザーのファイルなので書き換えません")]
+    NotOwned(PathBuf),
+    #[error("{0} にはハードリンクがあるので書き換えません（置き換えるとリンクが外れます）")]
+    HardLink(PathBuf),
     #[error(
         "{path} には権限 {mode:04o} で書き出せません。所有者だけの権限（0700 の範囲）にしてください"
     )]
@@ -103,6 +109,7 @@ mod file {
         linkat, open, openat, renameat, statat, unlinkat,
     };
     use rustix::io::Errno;
+    use rustix::process::geteuid;
     use zeroize::Zeroizing;
 
     use super::{Expect, OutputError, read_all};
@@ -125,6 +132,12 @@ mod file {
 
     /// 照合したときの出力先の内容と属性。
     type Current = (Zeroizing<Vec<u8>>, Stat);
+
+    /// 既にあるファイルの中身と、読んだときの属性（[`SecretFile::replace_existing`] で使う）。
+    pub struct Existing {
+        pub content: Zeroizing<Vec<u8>>,
+        stat: Stat,
+    }
 
     /// 排他ロックを取った出力先。落とすとロックが外れる。
     ///
@@ -233,6 +246,53 @@ mod file {
             self.commit(&staged, target)
         }
 
+        /// 既にあるファイルを読む。無ければ `None`。
+        ///
+        /// 中身を置き換えたあとも同じ持ち主・同じ権限のファイルになるものだけを受け付ける（通常の
+        /// ファイルで、自分が持ち主で、ハードリンクが無いもの）。シンボリックリンクはたどらない。
+        pub fn read_existing(&self) -> Result<Option<Existing>, OutputError> {
+            self.check_parent()?;
+            let stat = match statat(&self.dir, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(errno) => {
+                    return Err(OutputError::Read {
+                        path: self.path.clone(),
+                        source: errno.into(),
+                    });
+                }
+            };
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile => {}
+                FileType::Symlink => return Err(OutputError::Symlink(self.path.clone())),
+                _ => return Err(OutputError::NotRegular(self.path.clone())),
+            }
+            let Some((content, stat)) = self.read_current()? else {
+                return Err(self.changed());
+            };
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(OutputError::NotRegular(self.path.clone()));
+            }
+            if stat.st_uid != geteuid().as_raw() {
+                return Err(OutputError::NotOwned(self.path.clone()));
+            }
+            if stat.st_nlink > 1 {
+                return Err(OutputError::HardLink(self.path.clone()));
+            }
+            Ok(Some(Existing { content, stat }))
+        }
+
+        /// [`Self::read_existing`] で読んだファイルを、同じ権限のまま `content` に置き換える。
+        /// 読んだあとに変わっていれば何も変えない。
+        ///
+        /// 権限は元のファイルのもの（特殊なビットは落とす）なので、所有者だけの権限に限らない。
+        /// 元より広げることはない。
+        pub fn replace_existing(&self, content: &[u8], old: &Existing) -> Result<(), OutputError> {
+            let staged = self.stage_any(content, old.stat.st_mode & 0o777)?;
+            self.check_parent()?;
+            self.commit(&staged, Target::Verified(old.stat, &old.content))
+        }
+
         fn changed(&self) -> OutputError {
             OutputError::Changed(self.path.clone())
         }
@@ -283,8 +343,9 @@ mod file {
                 path: self.path.clone(),
                 source,
             };
-            // リンクはたどらない（`refuse_symlink` のあとに差し替えられた場合も断る）。
-            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            // リンクはたどらない（`refuse_symlink` のあとに差し替えられた場合も断る）。名前付き
+            // パイプに差し替えられていても、書き手を待って止まらない。
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
             let fd = match openat(&self.dir, &self.name, flags, Mode::empty()) {
                 Ok(fd) => fd,
                 Err(Errno::NOENT) => return Ok(None),
@@ -298,6 +359,13 @@ mod file {
 
         /// 名前の無いファイルを作り、権限を確かめてから内容を書く。
         fn stage(&self, content: &[u8], mode: u32) -> Result<File, OutputError> {
+            // 呼び出し側の検査に頼らず、平文を書く前にもう一度確かめる。
+            check_mode(&self.path, mode)?;
+            self.stage_any(content, mode)
+        }
+
+        /// [`Self::stage`] の本体。権限が所有者だけかは確かめない（特殊なビットは断る）。
+        fn stage_any(&self, content: &[u8], mode: u32) -> Result<File, OutputError> {
             let fail = |errno: Errno| {
                 if matches!(errno, Errno::OPNOTSUPP | Errno::ISDIR | Errno::PERM) {
                     OutputError::Unsupported(self.path.clone())
@@ -308,8 +376,12 @@ mod file {
                     }
                 }
             };
-            // 呼び出し側の検査に頼らず、平文を書く前にもう一度確かめる。
-            check_mode(&self.path, mode)?;
+            if mode & !0o777 != 0 {
+                return Err(OutputError::InsecureMode {
+                    path: self.path.clone(),
+                    mode,
+                });
+            }
             let flags = OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC;
             let fd = openat(&self.dir, ".", flags, Mode::RUSR | Mode::WUSR).map_err(fail)?;
             let wanted = Mode::from_raw_mode(mode);
@@ -429,10 +501,17 @@ mod file {
 mod file {
     use std::path::Path;
 
+    use zeroize::Zeroizing;
+
     use super::{Expect, OutputError};
 
     /// 所有者限定の権限を保証できないので、作れない。
     pub enum SecretFile {}
+
+    /// 既にあるファイルの中身（作れない）。
+    pub struct Existing {
+        pub content: Zeroizing<Vec<u8>>,
+    }
 
     impl SecretFile {
         pub fn lock(path: &Path) -> Result<Self, OutputError> {
@@ -442,10 +521,18 @@ mod file {
         pub fn replace(&self, _: &[u8], _: u32, _: Expect<'_>) -> Result<(), OutputError> {
             match *self {}
         }
+
+        pub fn read_existing(&self) -> Result<Option<Existing>, OutputError> {
+            match *self {}
+        }
+
+        pub fn replace_existing(&self, _: &[u8], _: &Existing) -> Result<(), OutputError> {
+            match *self {}
+        }
     }
 }
 
-pub use file::SecretFile;
+pub use file::{Existing, SecretFile};
 
 /// 出力先の今の内容にかかわらず、`content` を所有者限定の権限で書き出す。
 pub fn write_secret_file(path: &Path, content: &[u8], mode: u32) -> Result<(), OutputError> {

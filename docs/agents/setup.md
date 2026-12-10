@@ -123,7 +123,7 @@ serk agent status    # Windows Hello を使う WSL だけ。サービスモー�
 
 ## 7. Vault を作る
 
-利用者に Vault の名前を聞き（例：`dev`、`personal`）、エージェントが作ります。
+利用者に Vault の名前を聞き（例：`dev`、`personal`）、エージェントが作ります。名前は `serk://<Vault>/<アイテム>/<フィールド>` の参照に使うので、文字・数字・`-`・`_`・`.` だけにします（空白や `/` は使えない。`serk vault create` はほかの文字があると作らずに止まる）。同じ名前の Vault は作れません。
 
 ```sh
 serk vault create dev
@@ -131,6 +131,17 @@ serk vault list --json    # "vaults" に "name":"dev" があること
 ```
 
 本番の値を入れる Vault には `--sensitive` を付けると、高機密の印が付きます。印は表示と、ポリシーを作る元に使うだけで、印を付けただけでは承認の扱いは変わりません。Windows Hello を使う WSL で、印の付いた Vault を読むたびに承認を求めるには、元にするポリシー（`policy.json`）を指定して `serk agent set-policy <policy.json> --from-marks --dry-run` で中身を確かめてから、`--dry-run` を外して流し、承認の画面で利用者が Windows Hello で承認します（[ADR 0004 の 6](../adr/0004-windows-hello-wsl-ipc-and-approval.md)）。
+
+元にするポリシーは、次の順に決めます。`--from-marks` が書き換えるのは、このアカウントの Vault の `require_prompt_every_time` だけで、ほかの欄と元のファイルはそのまま残します。
+
+- 前に `serk agent set-policy` で送ったファイルや、`serk-win-agent.exe enroll --policy` で置いたファイルが利用者の手元にあれば、それを使う（サービスモードのポリシーは利用者から読めないので、手元の写しを元にする）
+- サービスモードに移る前のポリシー（Windows の `%LOCALAPPDATA%\serk\agent\policy.json`）があれば、利用者の了承を得て WSL の側に写して使う
+- どちらも無ければ、`{}` だけを書いたファイルを作って使う（一番上の設定は既定のまま。書式は [serk-win-agent の README のポリシーの節](../../crates/serk-win-agent/README.md)）
+
+```sh
+printf '{}\n' > ~/serk-policy.json
+serk agent set-policy ~/serk-policy.json --from-marks --dry-run
+```
 
 ## 8. 移行する
 
