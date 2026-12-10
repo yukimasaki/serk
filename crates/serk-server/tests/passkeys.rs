@@ -1144,3 +1144,126 @@ async fn replaced_challenges_do_not_use_up_attempts() {
     let res = step_up(&app, &token, &mut key).await;
     assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
 }
+
+/// 承認の画面で、照会してからパスキーで承認する。
+async fn approve(app: &TestApp, code: &str, key: &mut SoftPasskey) -> Res {
+    let lookup = anon(
+        app,
+        "/api/v1/auth/login/approvals/lookup",
+        json!({ "user_code": code }),
+    )
+    .await;
+    assert_eq!(lookup.status, StatusCode::OK, "{}", lookup.raw);
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(lookup.body["options"].clone()).unwrap();
+    let credential = key.do_authentication(origin(), rcr).unwrap();
+    anon(
+        app,
+        "/api/v1/auth/login/approvals/approve",
+        json!({ "user_code": code, "credential": credential }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn re_registering_drops_earlier_approved_logins() {
+    let app = app().await;
+    let (c, mut key, codes) = signup_with_passkey(&app, "b2@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let res = approve(&app, pending["user_code"].as_str().unwrap(), &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+
+    // 別の端末で、パスキーを全部消して登録し直す。
+    let mut body = pending_ref(&start_login(&app, &c, "web").await.body);
+    body["recovery_code"] = json!(codes[0]);
+    let token = anon(&app, "/api/v1/auth/login/recovery", body).await.body["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let list = app.get("/api/v1/account/passkeys", &token).await;
+    let id = list.body["passkeys"][0]["id"].as_i64().unwrap();
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/account/passkeys/{id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let mut fresh = SoftPasskey::new(true);
+    let res = register_passkey(&app, &token, Some(&c.auth_key_b64), &mut fresh, "new").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+
+    // 前に承認したログインは、もう受け取れない。
+    let res = anon(&app, "/api/v1/auth/login/poll", pending_ref(&pending)).await;
+    assert_eq!(res.status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn deny_after_approval_reports_that_it_did_not_deny() {
+    let app = app().await;
+    let (c, mut key, _) = signup_with_passkey(&app, "b3@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let code = pending["user_code"].as_str().unwrap();
+    assert_eq!(
+        approve(&app, code, &mut key).await.status,
+        StatusCode::NO_CONTENT
+    );
+    // 承認済みは引けないので、拒否は 404（拒否したことにしない）。
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/deny",
+        json!({ "user_code": code }),
+    )
+    .await;
+    assert_ne!(res.status, StatusCode::NO_CONTENT);
+    let res = anon(&app, "/api/v1/auth/login/poll", pending_ref(&pending)).await;
+    assert_eq!(res.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn approving_after_a_lookup_is_not_blocked_by_other_failed_lookups() {
+    let app = app_with(Settings {
+        approval_lookup_failures_per_minute: 1,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (c, mut key, _) = signup_with_passkey(&app, "b4@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let code = pending["user_code"].as_str().unwrap();
+    let lookup = anon(
+        &app,
+        "/api/v1/auth/login/approvals/lookup",
+        json!({ "user_code": code }),
+    )
+    .await;
+    assert_eq!(lookup.status, StatusCode::OK);
+    // 別の誰かが照会に失敗して、上限に達した。
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/lookup",
+        json!({ "user_code": "ZZZZ-ZZZZ" }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    // 照会に通った画面からの承認は止めない。
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(lookup.body["options"].clone()).unwrap();
+    let credential = key.do_authentication(origin(), rcr).unwrap();
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/approve",
+        json!({ "user_code": code, "credential": credential }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    // 無いコードでの承認は、照会の失敗として数える（上限に達しているので 429）。
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/deny",
+        json!({ "user_code": "YYYY-YYYY" }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+}

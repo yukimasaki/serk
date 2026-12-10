@@ -217,9 +217,21 @@ where
 ///
 /// ロックが切れたもの、ロックされずに最後の試行からロックの時間が過ぎたものは、数え直す。
 pub(crate) async fn begin_second_factor_attempt(state: &AppState, user_id: i64) -> ApiResult<()> {
+    let mut tx = db::begin_write(&state.pool).await?;
+    reserve_second_factor_attempt(state, &mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// [`begin_second_factor_attempt`] の中身。呼ぶ側の書き込みのトランザクションで枠を取る（ほかの
+/// 枠と一緒に取るため）。
+pub(crate) async fn reserve_second_factor_attempt(
+    state: &AppState,
+    tx: &mut sqlx::SqliteConnection,
+    user_id: i64,
+) -> ApiResult<()> {
     let lockout = ttl_ms(state.settings.second_factor_lockout);
     let max = i64::from(state.settings.second_factor_max_failures.max(1));
-    let mut tx = db::begin_write(&state.pool).await?;
     let now = now_ms();
     let row: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT failures, last_failure_at, locked_until FROM second_factor_failures WHERE user_id = ?",
@@ -252,7 +264,6 @@ pub(crate) async fn begin_second_factor_attempt(state: &AppState, user_id: i64) 
     .bind(locked_until)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -656,6 +667,12 @@ pub async fn register(
             .bind(&user.session_id)
             .execute(&mut *tx)
             .await?;
+        // 前のパスキーで承認して、まだ受け取られていないログインも使えなくする（パスキーを全部消して
+        // 登録し直したときに、古い承認からセッションを作らせない）。
+        sqlx::query("DELETE FROM pending_logins WHERE user_id = ?")
+            .bind(user.user_id)
+            .execute(&mut *tx)
+            .await?;
         (Some(codes), revoked)
     } else {
         (None, 0)
@@ -727,6 +744,10 @@ pub async fn delete(
     }
     if passkey_count(&mut *tx, user.user_id).await? == 0 {
         sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?")
+            .bind(user.user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM pending_logins WHERE user_id = ?")
             .bind(user.user_id)
             .execute(&mut *tx)
             .await?;
