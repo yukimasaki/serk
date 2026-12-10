@@ -59,8 +59,9 @@ check_prerequisites() {
 # 指紋が前回のビルドと同じなら WebUI のビルドを飛ばす。
 web_fingerprint() {
   (cd "$root_dir" &&
-    find Cargo.toml Cargo.lock rust-toolchain.toml crates/serk-core crates/serk-wasm web \
-      \( -path web/node_modules -o -path web/dist -o -path web/.vite -o -path web/src/wasm/pkg \) -prune \
+    find Cargo.toml Cargo.lock rust-toolchain.toml crates/serk-core crates/serk-wasm web third-party \
+      \( -path web/node_modules -o -path web/dist -o -path web/.vite -o -path web/src/wasm/pkg \
+      -o -path web/public/THIRD-PARTY-NOTICES.txt \) -prune \
       -o -type f -printf '%p %s %T@\n' |
     LC_ALL=C sort | sha256sum)
 }
