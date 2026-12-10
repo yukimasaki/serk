@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { toBase64Url } from "./encoding";
-import { creationOptions, credentialBody, defaultPasskeyName, requestOptions } from "./webauthn";
+import { creationOptions, credentialBody, defaultPasskeyName, requestOptions, wipePrfResults } from "./webauthn";
 
 function buf(...values: number[]): ArrayBuffer {
   return new Uint8Array(values).buffer;
@@ -111,6 +111,19 @@ describe("登録で PRF を求める（ADR 0017 の 3、#205）", () => {
     // 渡したバイト列とは別の写し（呼び出し元が埋めても、渡した値は変わらない）。
     input.fill(0);
     expect(new Uint8Array(ext.prf.eval.first)[1]).toBe(1);
+  });
+});
+
+describe("wipePrfResults", () => {
+  it("返ってきた PRF の値を 0 で埋める", () => {
+    const first = buf(9, 9, 9);
+    const second = new Uint8Array([8, 8]);
+    const credential = {
+      getClientExtensionResults: () => ({ prf: { enabled: true, results: { first, second } } }),
+    } as unknown as PublicKeyCredential;
+    wipePrfResults(credential);
+    expect(new Uint8Array(first)).toEqual(new Uint8Array(3));
+    expect(second).toEqual(new Uint8Array(2));
   });
 });
 

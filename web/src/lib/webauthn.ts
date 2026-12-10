@@ -169,7 +169,21 @@ export async function createPasskey(
     throw mapError(err);
   }
   if (!credential) throw new PasskeyCancelledError();
-  return credentialBody(credential as PublicKeyCredential);
+  try {
+    return credentialBody(credential as PublicKeyCredential);
+  } finally {
+    // 登録で PRF を求めたので、認証器が PRF の値を返すことがある。使わないので、その場で 0 で埋める（ADR 0017 の 6）。
+    wipePrfResults(credential as PublicKeyCredential);
+  }
+}
+
+/** 拡張の結果に入った PRF の値（`prf.results.first`・`second`）を 0 で埋める。 */
+export function wipePrfResults(credential: PublicKeyCredential): void {
+  const results = (credential.getClientExtensionResults?.() ?? {}) as { prf?: { results?: Record<string, unknown> } };
+  for (const value of Object.values(results.prf?.results ?? {})) {
+    if (value instanceof ArrayBuffer) new Uint8Array(value).fill(0);
+    else if (ArrayBuffer.isView(value)) new Uint8Array(value.buffer, value.byteOffset, value.byteLength).fill(0);
+  }
 }
 
 /** パスキーで確かめ、サーバに送る本文を返す。 */
