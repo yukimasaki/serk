@@ -77,6 +77,9 @@ ADR 0016 の 4 は、復旧キーを「E. Account Key を足す」形で別の A
 - **互換**：版 2 になったアカウントは、Account Key を知らない古いクライアントでは開けない。ADR 0012 の v2 と同じく、すべてのクライアント（CLI・WebUI・拡張）が版 2 を読めるようになってから、切り替えを有効にする（9）
 - **書き込みで版を照らす**：配る版をそろえるだけでは、版 2 を知らない古いクライアントが、世代だけを付けて Master Key でラップした Vault Key を送れてしまう（既存の Vault が無いアカウントでの Vault の作成など）。Vault Key のラップを書く API（Vault の作成、`PATCH /vaults/{id}` で `wrapped_key` を変えるとき、ローテーション、ADR 0012 の切り替え、ADR 0016 のパスワードの変更）は、本文に `key_hierarchy` を足し、書き込みのトランザクションで、世代（ADR 0012 の 5-1）と一緒にアカウントの今の版と照らす。版 2 のアカウントで、版を送らない要求や違う版の要求は 409 `key_hierarchy_changed` で断る
 - **ADR 0016 の 2（パスワードの変更）**：版 2 のアカウントでは、全 Vault の `wrapped_key` の代わりに `wrapped_account_key` を送る。照合（世代・`auth_epoch`・セッションの失効）はそのまま。版 1 のアカウントは、今の手順のまま
+- **版 2 では、Master Key を変える確定でローテーションの照合を外す**（2026-12-10 追記、#163）：版 2 では、保留中のローテーション（ADR 0013）の新しい Vault Key は Account Key でラップして持つので、Master Key が変わっても開ける。そこで、版 2 のアカウントの次の確定では、ADR 0012 の 5-2 の 409 `rotation_pending` と、Vault の集合（`generation`・`version`・`key_epoch`）の照合を行わない。第 2 段の切り替え（ADR 0012 の `POST /account/master-kdf`）、パスワードの変更（ADR 0016 の 2-4）、復旧の完了（ADR 0018 の 5）。どれも Vault のラップを触らず、`users.wrapped_account_key` だけを置き換えるため。パスワードを忘れた利用者は、保留中のローテーションを確定も取りやめもできないので、照合を残すと復旧が進めなくなる
+  - ローテーションの開始と確定の照合（ADR 0012 の 5-2 の `vault_rotations.master_key_generation` と 409 `rotation_stale`）は、版 2 では Master Key の世代ではなく Account Key の ID に結び付ける。開始のときの `account_key_id` を `vault_rotations.account_key_id` に残し、確定のときに今の `users.account_key_id` と違えば 409 `rotation_stale` で断る。Master Key の世代が変わっても、保留中のローテーションは続けられる
+  - 版 2 への切り替え（`POST /account/key-hierarchy`）と Account Key の作り直し（1-1）は、全 Vault のラップを置き換えるので、今どおり保留中のローテーションがあれば 409 `rotation_pending` で断る
 
 #### 1-1. Account Key の作り直し（版 2 を有効にする前に入れる）
 

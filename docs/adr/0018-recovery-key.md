@@ -1,6 +1,6 @@
 # 0018. マスターパスワードを忘れたときの復旧キー（Account Key に復旧キーのラップを足す）
 
-- 状態: 提案
+- 状態: 決定
 - 日付: 2026-12-10
 - 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0016](0016-account-lifecycle.md)、[ADR 0017](0017-passkey-prf-unlock-and-account-key.md)、[#163](https://github.com/yukimasaki/serk/issues/163)、[#165](https://github.com/yukimasaki/serk/issues/165)
 
@@ -117,7 +117,7 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
 - **復旧キーは使い捨て**：`complete` で、今の復旧キーの列（と保留の列）を NULL にする。使った復旧キーを残すと、印刷した紙を見た人が、次の忘れたときまで使い続けられるため。新しい復旧キーは、`complete` の中では作らず、完了のあとの画面で 4 の手順（`PUT` と `confirm`）で作らせる。クライアントは新しいパスワードの Auth Key をまだメモリに持っているので、`current_auth_key` に使える。控える前に画面を閉じても、復旧キーが無い状態がはっきりするだけで、誰も知らないキーがサーバに残ることは無い。設定の画面は「復旧キーがありません」と出して作るよう促す
 - **完了**：`POST /auth/recovery/complete`（本文は `{ "recovery_id", "recovery_secret", "new_auth_key", "master_kdf", "expected_generation", "wrapped_account_key", "account_key_id" }`）。認証なしで呼べるので、サーバはまず軽い照合（`recovery_secret` のハッシュ、期限、2 つ目の要素を通したか）を行い、通ってから新しい検証子の Argon2id を、書き込みのロックの前に計算する（ADR 0016 の 2-4）。計算は、ADR 0016 の 1-2 の登録と同じく、ログインのための枠を空けておく同時実行の上限に入れる。そのあと 1 つのトランザクションで次を行う
   1. 試みが有効（期限内、未使用）で、`recovery_key_id`・`account_key_id`・`auth_epoch` が始めたときのままかを確かめる。本文の `account_key_id` が `users.account_key_id` と `users.recovery_account_key_id` の両方と同じで、`key_hierarchy` が 2 かを確かめる（違えば 409 `account_key_changed`）。この時点のパスキーの数を数え、1 以上なのに 2 つ目の要素を通していなければ断る（ADR 0016 の 2-5 の最後の項と同じく、要るかどうかを確定のトランザクションの中で決める）
-  2. ADR 0016 の 2-4 の 1〜7 のうち、本人の確かめと Vault のラップに関わるもの以外を行う（検証子の層の照合、`auth_epoch` を 1 増やす、`users.wrapped_account_key` を置き換える、第 2 段のパラメータを書いて世代を 1 増やす、すべてのセッションと保留中のログインを失効させる、WAL の切り詰め待ちを記録する）。版 2 では Vault のラップは変わらないので、ADR 0016 の 2-4 の 2 の Vault の集合の照合と 409 `rotation_pending` は行わない。パスワードを忘れた利用者は、保留中のローテーション（ADR 0013）を確定も取りやめもできないため。保留中のローテーションは、Vault Key を Account Key でラップしているので、Master Key の世代が変わっても続けられる（ADR 0012 の 5-2 の照合を、版 2 では Master Key の世代に結び付けない。ADR 0017 の 1 に足す注記として、実装の前に直す）
+  2. ADR 0016 の 2-4 の 1〜7 のうち、本人の確かめと Vault のラップに関わるもの以外を行う（検証子の層の照合、`auth_epoch` を 1 増やす、`users.wrapped_account_key` を置き換える、第 2 段のパラメータを書いて世代を 1 増やす、すべてのセッションと保留中のログインを失効させる、WAL の切り詰め待ちを記録する）。版 2 では Vault のラップは変わらないので、ADR 0016 の 2-4 の 2 の Vault の集合の照合と 409 `rotation_pending` は行わない。パスワードを忘れた利用者は、保留中のローテーション（ADR 0013）を確定も取りやめもできないため。保留中のローテーションは、Vault Key を Account Key でラップしているので、Master Key の世代が変わっても続けられる（ADR 0017 の 1 の「版 2 では、Master Key を変える確定でローテーションの照合を外す」）
   3. 復旧キーの列と保留の列を NULL にし、`recovery_used_at` と `recovery_used_device` を書く。`used_recovery_code_hash` があれば、その復旧コード（ADR 0015 の 5）を消す。試みの行を消す。`LoginLimiter` のそのメールアドレスの記録をリセットする（ADR 0015 の 4 のリセットの時点に合わせる）
   4. 新しいセッションを作り、トークンを返す（`second_factor_at` は、2 つ目の要素を通したときに入れる）
 - **途中で止まったとき**：完了のコミットの前なら、何も変わっていない（古いパスワードはまだ忘れたまま、復旧キーも使える）。コミットのあと応答を受け取れなかったら、新しいパスワードでログインし直し、設定の画面で復旧キーを作る
