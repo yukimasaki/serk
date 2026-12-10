@@ -8,6 +8,8 @@ docker build -t serk-server .
 
 - ビルドの段で、`serk-wasm`・WebUI・第三者ライセンスの一覧（`server` のプロファイル）を作り、`serk-server` を release でビルドする
 - 実行の段は `gcr.io/distroless/cc-debian12:nonroot`。シェルも `curl` も入らない。`nonroot`（uid 65532）で動く
+- `docker stop` では SIGINT を送る（`STOPSIGNAL`）。serk-server は処理中の要求を終えてから止まる
+- serk の `LICENSE` は `/usr/share/doc/serk/LICENSE`、第三者ライセンスの一覧は WebUI の `/THIRD-PARTY-NOTICES.txt`
 - 遅い PC に置くときは、別の PC でビルドしてから `docker save serk-server | ssh <ホスト> docker load` で運べばよい
 
 ## 置き方
@@ -72,11 +74,11 @@ DB の容量と鍵の検証の CPU を使う）。
 
 - サーバを止めずに一貫した写しを取るには、SQLite のオンラインバックアップを使う。イメージには `sqlite3` が無いので、
   `sqlite3` の入った使い捨てのコンテナを、DB と同じ uid で、`umask 077` で動かす（`.backup` の写しは元の DB の 0600 を引き継がない）。
-  書き出し先のフォルダも 0700 にしておく
+  書き出し先は、毎回 `mktemp -d` で所有者だけが入れる新しいフォルダを作る（前の写しやフォルダの権限を引き継がないため）
 
   ```bash
-  mkdir -m 700 -p backup
-  docker run --rm --user 1000:1000 -v "$PWD/serk-data:/data" -v "$PWD/backup:/backup" \
+  out="$(mktemp -d)"   # 0700
+  docker run --rm --user 1000:1000 -v "$PWD/serk-data:/data" -v "$out:/backup" \
     <sqlite3 の入ったイメージ> sh -c "umask 077 && sqlite3 /data/serk.db \".backup '/backup/serk.db'\""
   ```
 - 写しには、ログインの検証子とサーバ固有の秘密が入る。暗号化してから外へ出す

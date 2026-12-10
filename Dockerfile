@@ -5,7 +5,8 @@
 #   docker build -t serk-server .
 #
 # 1. build：WebUI（web/dist。serk-wasm を含む）と第三者ライセンスの一覧を作り、serk-server を release でビルドする
-# 2. runtime：distroless の cc（glibc と CA 証明書だけ）に serk-server を 1 つ置く。root では動かさない
+# 2. runtime：distroless の cc（glibc と CA 証明書だけ）に serk-server と LICENSE を置く。root では動かさない
+#    （第三者ライセンスの一覧は、WebUI の /THIRD-PARTY-NOTICES.txt で配る）
 
 ARG RUST_VERSION=1
 ARG BUN_VERSION=1
@@ -33,8 +34,8 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
 
 COPY . .
 
+# target はキャッシュで共有しない。別のチェックアウトの成果物を、更新時刻で最新とみなして使い回すことがあるため
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
     --mount=type=cache,target=/root/.bun/install/cache \
     set -eux; \
     bun third-party/generate.mjs --profile server --out web/public/THIRD-PARTY-NOTICES.txt; \
@@ -46,6 +47,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 
 COPY --from=build /out/serk-server /usr/local/bin/serk-server
+COPY LICENSE /usr/share/doc/serk/LICENSE
 COPY --from=build --chown=nonroot:nonroot /out/data /data
 
 # コンテナの中では、プロキシ（同じネットワークの TLS 終端）から届くように全アドレスで待ち受ける。
@@ -58,5 +60,8 @@ USER nonroot
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 8080
+
+# serk-server は Ctrl+C（SIGINT）で、処理中の要求を終えてから止まる。docker stop の既定の SIGTERM を SIGINT にする
+STOPSIGNAL SIGINT
 
 ENTRYPOINT ["/usr/local/bin/serk-server"]
