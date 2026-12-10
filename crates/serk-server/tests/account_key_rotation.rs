@@ -470,7 +470,10 @@ async fn abort(app: &TestApp, token: &str, id: &str) -> Res {
 }
 
 async fn count(pool: &SqlitePool, sql: &str) -> i64 {
-    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 /// パスキーの行を入れる（中身はこのテストでは使わない）。行の ID を返す。
