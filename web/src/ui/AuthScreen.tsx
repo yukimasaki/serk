@@ -40,8 +40,11 @@ export function AuthScreen({
 }: {
   api: ApiClient;
   notice: string | null;
-  /** `afterLogin` はログインの直後に Vault の画面で出すエラー。 */
-  onLogin: (session: VaultSession, afterLogin?: string) => void;
+  /**
+   * `afterLogin` はログインの直後に Vault の画面で出すエラー。`openPasskeys` は、復旧コードで
+   * ログインしたので、ログインの直後に設定のパスキーの節を開く（ADR 0015 の 5）。
+   */
+  onLogin: (session: VaultSession, afterLogin?: string, openPasskeys?: boolean) => void;
 }) {
   const [mode, setMode] = useState<Mode>("login");
   const [email, setEmail] = useState("");
@@ -151,7 +154,7 @@ function LoginForm({
   api: ApiClient;
   email: string;
   onEmailChange: (email: string) => void;
-  onLogin: (session: VaultSession, afterLogin?: string) => void;
+  onLogin: (session: VaultSession, afterLogin?: string, openPasskeys?: boolean) => void;
   /** 保存したアカウントがあっても、3 つとも入力させる（登録の直後。登録したアカウントでログインするため）。 */
   showForm: boolean;
   onSwitch: () => void;
@@ -188,8 +191,18 @@ function LoginForm({
     setBusy(true);
     setError(null);
     // パスキーを登録したアカウントは、2 つ目の要素の画面を出し、終えるかキャンセルするまで待つ。
+    let viaRecoveryCode = false;
     const secondFactor = (pending: PendingLogin) =>
-      new Promise<void>((resolve, reject) => setFactor({ pending, resolve, reject }));
+      new Promise<void>((resolve, reject) =>
+        setFactor({
+          pending,
+          resolve: (method) => {
+            viaRecoveryCode = method === "recovery";
+            resolve();
+          },
+          reject,
+        }),
+      );
     try {
       await loadWasm();
       const loginEmail = pinned ?? email.trim();
@@ -207,6 +220,7 @@ function LoginForm({
           : stored === "changed"
             ? "ほかのタブで別のアカウントが保存されたため、この端末に保存しませんでした。"
             : undefined,
+        viaRecoveryCode,
       );
     } catch (err) {
       setError(describeAuthError(err));
@@ -334,9 +348,12 @@ function AccountBadge({ email }: { email: string }) {
   );
 }
 
+/** 2 つ目の要素をどちらで通ったか。 */
+type FactorMethod = "passkey" | "recovery";
+
 type PendingFactor = {
   pending: PendingLogin;
-  resolve: () => void;
+  resolve: (method: FactorMethod) => void;
   reject: (err: unknown) => void;
 };
 
@@ -352,7 +369,7 @@ export function SecondFactorForm({
 }: {
   api: ApiClient;
   pending: PendingLogin;
-  onDone: () => void;
+  onDone: (method: FactorMethod) => void;
   onCancel: (err?: unknown) => void;
 }) {
   const [mode, setMode] = useState<"passkey" | "recovery">("passkey");
@@ -386,7 +403,7 @@ export function SecondFactorForm({
       const options = await api.passkeyLoginOptions(pending);
       const credential = await getPasskey(options);
       await api.passkeyLogin(pending, credential);
-      onDone();
+      onDone("passkey");
     } catch (err) {
       fail(err);
     }
@@ -399,7 +416,7 @@ export function SecondFactorForm({
     try {
       await api.recoveryLogin(pending, code.trim());
       setCode("");
-      onDone();
+      onDone("recovery");
     } catch (err) {
       fail(err);
     }

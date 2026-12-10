@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/m3e/button";
 import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
@@ -23,10 +23,13 @@ async function loadPasskeys(api: ApiClient): Promise<Loaded> {
 export function PasskeySettings({
   session,
   onCodesShownChange,
+  focus = false,
 }: {
   session: VaultSession;
   /** 復旧コードを出しているあいだ `true`（設定の画面を閉じる前に確かめる）。 */
   onCodesShownChange?: (shown: boolean) => void;
+  /** 読み込んだら、パスキーの節まで送る（復旧コードでログインした直後）。 */
+  focus?: boolean;
 }) {
   const api = session.api;
   const [loaded, setLoaded] = useState<Loaded | null>(null);
@@ -34,6 +37,12 @@ export function PasskeySettings({
   /** 一度だけ見せる復旧コード（最初の登録と作り直しのあと）。 */
   const [codes, setCodes] = useState<string[] | null>(null);
   const [adding, setAdding] = useState(false);
+  const [confirmRegenerate, setConfirmRegenerate] = useState(false);
+  const top = useRef<HTMLDivElement>(null);
+  const ready = loaded !== null;
+  useEffect(() => {
+    if (focus && ready) top.current?.scrollIntoView?.({ block: "start" });
+  }, [focus, ready]);
   useEffect(() => {
     onCodesShownChange?.(codes !== null);
   }, [codes, onCodesShownChange]);
@@ -80,7 +89,7 @@ export function PasskeySettings({
 
   const first = loaded.passkeys.length === 0;
   return (
-    <>
+    <div ref={top} className="contents">
       {adding ? (
         <AddPasskeyForm
           session={session}
@@ -108,28 +117,81 @@ export function PasskeySettings({
           onDelete={() => run(() => withStepUp(api, () => api.deletePasskey(p.id)))}
         />
       ))}
-      {loaded.remaining !== null && (
-        <SettingsRow label="復旧コード" note={`残り ${loaded.remaining} 個`}>
-          <Button
-            size="sm"
-            variant="outlined"
-            onClick={() => {
-              if (!window.confirm("今の復旧コードは使えなくなります。再生成しますか？")) return;
-              void run(async () => {
+      {loaded.remaining !== null &&
+        (confirmRegenerate ? (
+          <ConfirmBox
+            title="復旧コードを再生成しますか？"
+            confirmLabel="再生成"
+            onCancel={() => setConfirmRegenerate(false)}
+            onConfirm={async () => {
+              setConfirmRegenerate(false);
+              await run(async () => {
                 setCodes(await withStepUp(api, () => api.regenerateRecoveryCodes()));
               });
             }}
-          >
-            復旧コードを再生成
-          </Button>
-        </SettingsRow>
-      )}
+          />
+        ) : (
+          <SettingsRow label="復旧コード" note={`残り ${loaded.remaining} 個`}>
+            <Button size="sm" variant="outlined" onClick={() => setConfirmRegenerate(true)}>
+              復旧コードを再生成
+            </Button>
+          </SettingsRow>
+        ))}
       {error && (
         <div className="max-w-176 px-4 py-2 @min-[480px]:px-6">
           <ErrorMessage>{error}</ErrorMessage>
         </div>
       )}
-    </>
+    </div>
+  );
+}
+
+/** 取り消せない操作の前の確認。題は問いの形、ボタンは操作の名前にする。 */
+function ConfirmBox({
+  title,
+  confirmLabel,
+  destructive = false,
+  onConfirm,
+  onCancel,
+}: {
+  title: string;
+  confirmLabel: string;
+  destructive?: boolean;
+  onConfirm: () => Promise<void> | void;
+  onCancel: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const titleId = useId();
+  return (
+    <div
+      role="alertdialog"
+      aria-labelledby={titleId}
+      className="flex max-w-176 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2 @min-[480px]:px-6"
+    >
+      <span id={titleId} className="text-body-large">
+        {title}
+      </span>
+      <span className="flex gap-2">
+        <Button size="sm" variant="text" disabled={busy} onClick={onCancel}>
+          キャンセル
+        </Button>
+        <Button
+          size="sm"
+          variant={destructive ? "destructive" : "filled"}
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await onConfirm();
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          {confirmLabel}
+        </Button>
+      </span>
+    </div>
   );
 }
 
@@ -188,45 +250,36 @@ function PasskeyRow({
     );
   }
 
+  if (mode === "delete") {
+    return (
+      <ConfirmBox
+        title={last ? "2 段階認証をオフにしますか？" : `${passkey.name} を削除しますか？`}
+        confirmLabel="パスキーを削除"
+        destructive
+        onCancel={() => setMode("view")}
+        onConfirm={() => act(onDelete)}
+      />
+    );
+  }
+
   return (
-    <SettingsRow
-      label={<span className="pl-4">{passkey.name}</span>}
-      labelId={labelId}
-      note={
-        mode === "delete" && last ? (
-          <span className="pl-4 text-error">最後のパスキーを削除すると、2 段階認証がオフになります</span>
-        ) : (
-          <span className="pl-4">{used}</span>
-        )
-      }
-    >
-      {mode === "delete" ? (
-        <span className="flex gap-2">
-          <Button size="sm" variant="text" disabled={busy} onClick={() => setMode("view")}>
-            キャンセル
-          </Button>
-          <Button size="sm" variant="destructive" disabled={busy} aria-describedby={labelId} onClick={() => act(onDelete)}>
-            削除
-          </Button>
-        </span>
-      ) : (
-        <span className="flex gap-2">
-          <Button
-            size="sm"
-            variant="text"
-            aria-describedby={labelId}
-            onClick={() => {
-              setName(passkey.name);
-              setMode("rename");
-            }}
-          >
-            名前を変更
-          </Button>
-          <Button size="sm" variant="text" aria-describedby={labelId} onClick={() => setMode("delete")}>
-            削除
-          </Button>
-        </span>
-      )}
+    <SettingsRow label={<span className="pl-4">{passkey.name}</span>} labelId={labelId} note={<span className="pl-4">{used}</span>}>
+      <span className="flex gap-2">
+        <Button
+          size="sm"
+          variant="text"
+          aria-describedby={labelId}
+          onClick={() => {
+            setName(passkey.name);
+            setMode("rename");
+          }}
+        >
+          名前を変更
+        </Button>
+        <Button size="sm" variant="text" aria-describedby={labelId} onClick={() => setMode("delete")}>
+          削除
+        </Button>
+      </span>
     </SettingsRow>
   );
 }
@@ -252,10 +305,19 @@ function AddPasskeyForm({
   const [name, setName] = useState(defaultPasskeyName);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** 最初の登録で、ほかの端末をログアウトしてよいかを聞いているあいだ。 */
+  const [confirming, setConfirming] = useState(false);
   const titleId = useId();
+  const confirmId = useId();
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    // 最初のパスキーを登録すると、ほかの端末のセッションが失効する（ADR 0015 の 4）。先に確かめる。
+    if (first && !confirming) {
+      setConfirming(true);
+      return;
+    }
+    setConfirming(false);
     setBusy(true);
     setError(null);
     try {
@@ -290,16 +352,29 @@ function AddPasskeyForm({
           </>
         )}
       </fieldset>
-      {first && <p className="text-body-small text-on-surface-variant">ほかの端末はログアウトされます</p>}
       {error && <ErrorMessage>{error}</ErrorMessage>}
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button type="button" variant="text" disabled={busy} onClick={onCancel}>
-          キャンセル
-        </Button>
-        <Button type="submit" disabled={busy}>
-          {busy ? "登録中…" : "登録"}
-        </Button>
-      </div>
+      {confirming ? (
+        <div role="alertdialog" aria-labelledby={confirmId} className="flex flex-wrap items-center justify-between gap-2">
+          <span id={confirmId} className="text-body-large">
+            ほかの端末をログアウトしますか？
+          </span>
+          <span className="flex gap-2">
+            <Button type="button" variant="text" onClick={() => setConfirming(false)}>
+              キャンセル
+            </Button>
+            <Button type="submit">登録してログアウト</Button>
+          </span>
+        </div>
+      ) : (
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button type="button" variant="text" disabled={busy} onClick={onCancel}>
+            キャンセル
+          </Button>
+          <Button type="submit" disabled={busy}>
+            {busy ? "登録中…" : "登録"}
+          </Button>
+        </div>
+      )}
     </form>
   );
 }

@@ -46,7 +46,16 @@ export function SettingsRow({
   );
 }
 
-export function SettingsPanel({ session, onClose }: { session: VaultSession; onClose: () => void }) {
+export function SettingsPanel({
+  session,
+  onClose,
+  focusPasskeys = false,
+}: {
+  session: VaultSession;
+  onClose: () => void;
+  /** パスキーの節まで送る（復旧コードでログインした直後）。 */
+  focusPasskeys?: boolean;
+}) {
   const settings = useSettings();
   const titleId = useId();
   const lockId = useId();
@@ -56,7 +65,7 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
   const [codesShown, setCodesShown] = useState(false);
   // 一度しか出ない復旧コードを、保管したと確かめる前に閉じさせない（ADR 0015 の 5）。
   const close = () => {
-    if (codesShown && !window.confirm("復旧コードを保管していません。閉じますか？")) return;
+    if (codesShown && !window.confirm("復旧コードを保管せずに閉じますか？")) return;
     onClose();
   };
 
@@ -104,7 +113,7 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
         <ClipboardReadRow />
         <EmergencyKitRow session={session} />
         <DeviceAccountRow />
-        <PasskeySettings session={session} onCodesShownChange={setCodesShown} />
+        <PasskeySettings session={session} onCodesShownChange={setCodesShown} focus={focusPasskeys} />
         <SettingsRow label="ライセンス">
           {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
           <a

@@ -296,6 +296,12 @@ export class FakeServer {
     if (session.revoked) return json(401, { error: "unauthorized" });
     const user = this.user(this.tokenOwner.get(auth)!);
 
+    if (path === "/account/passkeys" && method === "GET") {
+      return json(200, { passkeys: this.recoveryCodes.has(user.email) ? [{ id: 1, name: "Windows Hello", created_at: 0, last_used_at: null }] : [] });
+    }
+    if (path === "/account/recovery-codes" && method === "GET") {
+      return json(200, { remaining: this.recoveryCodes.get(user.email)?.size ?? 0 });
+    }
     if (path === "/auth/logout" && method === "POST") {
       this.access.delete(auth);
       session.revoked = true;

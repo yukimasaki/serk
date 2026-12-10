@@ -70,6 +70,10 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     });
     expect(server.recoveryCodes.get("user@example.com")?.size).toBe(0);
+    // 復旧コードでログインしたら、設定のパスキーの節を開く（ADR 0015 の 5）。
+    expect(await screen.findByRole("heading", { name: "設定" })).toBeInTheDocument();
+    expect(await screen.findByText("Windows Hello")).toBeInTheDocument();
+    expect(screen.getByText("残り 0 個")).toBeInTheDocument();
   });
 
   it("2 段階認証をキャンセルすると、ログインの画面に戻る", async () => {

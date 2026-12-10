@@ -122,10 +122,9 @@ export function LoginApproval({ api: given, initialCode = "" }: { api?: ApiClien
           <dd className="min-w-0 break-words">{found.device_name || "—"}</dd>
           <dt className="text-on-surface-variant">開始</dt>
           <dd>{formatTime(found.created_at)}</dd>
-          <dt className="text-on-surface-variant">コード</dt>
-          <dd className="font-mono text-headline-small">{code.trim().toUpperCase()}</dd>
+          <dt className="col-span-2 text-on-surface-variant">端末に表示されたコード</dt>
+          <dd className="col-span-2 font-mono text-headline-small">{code.trim().toUpperCase()}</dd>
         </dl>
-        <p className="text-body-medium">端末に表示されたコードと同じときだけ承認してください</p>
         {error && <ErrorMessage>{error}</ErrorMessage>}
         <div className="mt-2 flex flex-col gap-3">
           <Button className="w-full" disabled={busy} onClick={approve}>

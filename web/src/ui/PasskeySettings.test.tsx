@@ -78,10 +78,12 @@ describe("PasskeySettings", () => {
     const { api, session } = fakeSession([]);
     render(<PasskeySettings session={session} />);
     fireEvent.click(await screen.findByRole("button", { name: "パスキーを追加" }));
-    expect(screen.getByText("ほかの端末はログアウトされます")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("マスターパスワード"), { target: { value: "correct horse battery" } });
     fireEvent.change(screen.getByLabelText("Secret Key"), { target: { value: "AAAAA" } });
     fireEvent.click(screen.getByRole("button", { name: "登録" }));
+    const confirm = screen.getByRole("alertdialog", { name: "ほかの端末をログアウトしますか？" });
+    expect(session.reauthenticate).not.toHaveBeenCalled();
+    fireEvent.click(within(confirm).getByRole("button", { name: "登録してログアウト" }));
 
     const section = await screen.findByRole("region", { name: "復旧コード" });
     expect(within(section).getAllByRole("listitem")).toHaveLength(10);
@@ -109,13 +111,12 @@ describe("PasskeySettings", () => {
     expect(JSON.stringify(api.registerPasskey.mock.calls)).not.toContain("prf");
   });
 
-  it("最後のパスキーの削除では、2 段階認証がオフになることを出す", async () => {
+  it("最後のパスキーの削除では、2 段階認証をオフにするかを確かめる", async () => {
     const { api, session } = fakeSession([{ id: 1, name: "Windows Hello", created_at: 0, last_used_at: null }]);
     render(<PasskeySettings session={session} />);
     fireEvent.click(await screen.findByRole("button", { name: "削除" }));
-    expect(screen.getByText("最後のパスキーを削除すると、2 段階認証がオフになります")).toBeInTheDocument();
-    const buttons = screen.getAllByRole("button", { name: "削除" });
-    fireEvent.click(buttons[buttons.length - 1]!);
+    const confirm = screen.getByRole("alertdialog", { name: "2 段階認証をオフにしますか？" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "パスキーを削除" }));
     await vi.waitFor(() => expect(api.deletePasskey).toHaveBeenCalledWith(1));
   });
 });
