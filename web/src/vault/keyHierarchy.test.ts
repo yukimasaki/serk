@@ -1,0 +1,215 @@
+/**
+ * 鍵の階層の版 2（ADR 0017 の 1・5）：WebUI が、Account Key を挟んだアカウントを開き、書き込みに版 2 の
+ * 欄を付けること。版 2 への切り替えは別の端末（`upgradeAccountToV2`）が行う。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiClient, type MasterKdf } from "../api/client";
+import { FakeServer } from "../test/fakeServer";
+import { upgradeAccountToV2 } from "../test/keyHierarchy";
+import { HIERARCHY_UNSUPPORTED } from "./kdfState";
+import { KEY_SETTINGS_CHANGED, UserError, VaultSession, newSecretKey, registerAccount } from "./session";
+import { emptyPayload, type ItemPayload } from "./types";
+
+const EMAIL = "user@example.com";
+const PASSWORD = "correct horse battery staple";
+const TARGET = { memory_kib: 128, iterations: 1, parallelism: 1 };
+const HIGHER = { memory_kib: 256, iterations: 1, parallelism: 1 };
+
+let server: FakeServer;
+
+beforeEach(() => {
+  localStorage.clear();
+  server = new FakeServer();
+  server.install();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+function payload(title: string, secret = "s3cret"): ItemPayload {
+  return {
+    ...emptyPayload(),
+    title,
+    sections: [{ name: "", fields: [{ name: "password", value: secret, type: "hidden", protected: false }] }],
+  };
+}
+
+const login = (secretKey: string) => VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+const posts = (path: string) => server.requests.filter((r) => r.method === "POST" && r.path === `/api/v1${path}`);
+
+/** 第 2 段を持つアカウントに Vault とアイテムを作り、別の端末で版 2 に切り替える。 */
+async function v2Account(): Promise<{ secretKey: string; vaultId: string; itemId: string; accountKeyId: string }> {
+  server.kdfTarget = TARGET;
+  const secretKey = newSecretKey();
+  await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);
+  const session = await login(secretKey);
+  const vaultId = await session.createVault("開発");
+  const itemId = await session.createItem(vaultId, payload("GitHub", "ghp_xxx"));
+  await session.logout();
+  const accountKeyId = await upgradeAccountToV2(EMAIL, PASSWORD, secretKey);
+  expect(server.user(EMAIL)).toMatchObject({ keyHierarchy: 2, accountKeyId, masterGeneration: 2 });
+  return { secretKey, vaultId, itemId, accountKeyId };
+}
+
+describe("鍵の階層の版 2", () => {
+  it("ログインで Account Key を開き、Account Key でラップした Vault Key でアイテムを復号する", async () => {
+    const { secretKey, vaultId, itemId } = await v2Account();
+    const session = await login(secretKey);
+    expect(session.getSnapshot().vaults.map((v) => v.meta?.name)).toEqual(["開発"]);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    // 鍵と平文はサーバに送らない。
+    const all = JSON.stringify(server.requests.map((r) => r.body));
+    expect(all).not.toContain(PASSWORD);
+    expect(all).not.toContain("ghp_xxx");
+  });
+
+  it("Vault の作成とローテーションの開始に、版 2 と Account Key の ID を付け、世代は付けない", async () => {
+    const { secretKey, vaultId, itemId, accountKeyId } = await v2Account();
+    const session = await login(secretKey);
+
+    const created = await session.createVault("新しい Vault");
+    const create = posts("/vaults").at(-1)!.body as Record<string, unknown>;
+    expect(create).toMatchObject({ key_hierarchy: 2, account_key_id: accountKeyId });
+    expect(create).not.toHaveProperty("master_key_generation");
+    await session.createItem(created, payload("作った", "made-1"));
+
+    await session.rotateVaultKey(vaultId);
+    const begin = posts(`/vaults/${vaultId}/rotation`).at(-1)!.body as Record<string, unknown>;
+    expect(begin).toMatchObject({ key_hierarchy: 2, account_key_id: accountKeyId, key_epoch: 2 });
+    expect(begin).not.toHaveProperty("master_key_generation");
+    expect(server.vaults.get(vaultId)!.key_epoch).toBe(2);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+
+    // 新しくログインし直しても、作った Vault とローテーションした Vault を開ける。
+    const again = await login(secretKey);
+    expect(again.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    expect(again.getSnapshot().items.map((i) => i.payload?.title).sort()).toEqual(["GitHub", "作った"]);
+  });
+
+  it("ロックの解除で、Account Key を開き直して Vault を開く", async () => {
+    const { secretKey, vaultId, itemId } = await v2Account();
+    const session = await login(secretKey);
+    session.lock();
+    expect(session.getSnapshot().items).toEqual([]);
+    await expect(session.unlock("wrong password", secretKey)).rejects.toBeInstanceOf(UserError);
+    await session.unlock(PASSWORD, secretKey);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+
+  it("第 2 段の自動の切り替えでは、Vault のラップを送らず、新しい Master Key で包んだ Account Key を送る", async () => {
+    const { secretKey, vaultId, itemId, accountKeyId } = await v2Account();
+    const wrappedBefore = server.vaults.get(vaultId)!.wrapped_key;
+    const accountBefore = server.user(EMAIL).wrappedAccountKey;
+    server.kdfTarget = HIGHER;
+
+    const session = await login(secretKey);
+    const sent = posts("/account/master-kdf");
+    expect(sent).toHaveLength(1);
+    const body = sent[0]!.body as Record<string, unknown>;
+    expect(body).toMatchObject({ expected_generation: 2, vaults: [], key_hierarchy: 2, account_key_id: accountKeyId });
+    expect((body.master_kdf as MasterKdf).memory_kib).toBe(HIGHER.memory_kib);
+    expect(typeof body.wrapped_account_key).toBe("string");
+    expect(body.wrapped_account_key).not.toBe(accountBefore);
+    // 預ける API は使わない。Vault のラップは変わらない。
+    expect(posts("/account/master-kdf/staged-vaults")).toHaveLength(0);
+    expect(server.vaults.get(vaultId)!.wrapped_key).toBe(wrappedBefore);
+    expect(server.user(EMAIL)).toMatchObject({ masterGeneration: 3, wrappedAccountKey: body.wrapped_account_key });
+
+    // 切り替えたセッションで、そのまま読み書きできる。
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    await session.createVault("切り替えのあと");
+    expect(posts("/vaults").at(-1)!.body).toMatchObject({ key_hierarchy: 2, account_key_id: accountKeyId });
+    // 新しい Master Key で、ロックの解除とログインし直しができる。
+    session.lock();
+    await session.unlock(PASSWORD, secretKey);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    const again = await login(secretKey);
+    expect(again.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    expect(posts("/account/master-kdf")).toHaveLength(1);
+  });
+
+  it("ほかの端末が第 2 段を切り替えたら、ロックし、ロックの解除で新しい世代の Account Key を開く", async () => {
+    const { secretKey, vaultId, itemId } = await v2Account();
+    const session = await login(secretKey);
+    server.kdfTarget = HIGHER;
+    await login(secretKey); // 別の端末が切り替える
+    expect(server.user(EMAIL).masterGeneration).toBe(3);
+
+    await session.sync();
+    expect(session.locked).toBe(true);
+    expect(session.getSnapshot().lockReason).toBe(KEY_SETTINGS_CHANGED);
+    await session.unlock(PASSWORD, secretKey);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+
+  it("ログインの処理のあいだにほかの端末が第 2 段を切り替えたら、ロックせずに新しい世代の Master Key に入れ替える", async () => {
+    const { secretKey, vaultId, itemId } = await v2Account();
+    const release = server.hold((m, p) => m === "GET" && p === "/api/v1/sync");
+    const loggingIn = login(secretKey);
+    await vi.waitFor(() => expect(server.requests.some((r) => r.path.startsWith("/api/v1/sync"))).toBe(true));
+    server.kdfTarget = HIGHER;
+    await login(secretKey); // 別の端末が切り替える
+    // ロックしてパスワードで開き直す道（`unlock`）を通らないこと。
+    const unlock = vi.spyOn(VaultSession.prototype, "unlock");
+    release();
+    const session = await loggingIn;
+    expect(unlock).not.toHaveBeenCalled();
+    unlock.mockRestore();
+    expect(session.locked).toBe(false);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    // 追従した世代の Master Key で、版 2 の書き込みが通る。
+    await session.createVault("追従のあと");
+    expect(server.vaults.size).toBe(2);
+    expect(posts("/account/master-kdf")).toHaveLength(1);
+  });
+
+  it("版 1 のセッションのあいだにほかの端末が版 2 に切り替えたら、ロックし、ロックの解除で版 2 として開く", async () => {
+    server.kdfTarget = TARGET;
+    const secretKey = newSecretKey();
+    await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    const session = await login(secretKey);
+    const vaultId = await session.createVault("開発");
+    const itemId = await session.createItem(vaultId, payload("GitHub"));
+    // 版 1：今どおり世代を付け、版の欄は付けない。
+    const v1Create = posts("/vaults").at(-1)!.body as Record<string, unknown>;
+    expect(v1Create).toMatchObject({ master_key_generation: 1 });
+    expect(v1Create).not.toHaveProperty("key_hierarchy");
+
+    const accountKeyId = await upgradeAccountToV2(EMAIL, PASSWORD, secretKey);
+    await session.sync();
+    expect(session.locked).toBe(true);
+    expect(session.getSnapshot().lockReason).toBe(KEY_SETTINGS_CHANGED);
+    await session.unlock(PASSWORD, secretKey);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    await session.createVault("版 2 で作る");
+    expect(posts("/vaults").at(-1)!.body).toMatchObject({ key_hierarchy: 2, account_key_id: accountKeyId });
+  });
+
+  it("版 1 の Vault の作成で版 2 の欄を断られたら（ほかの端末が版 2 にした）、同期で気づいてロックする", async () => {
+    server.kdfTarget = TARGET;
+    const secretKey = newSecretKey();
+    await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    const session = await login(secretKey);
+    await session.createVault("開発");
+    await upgradeAccountToV2(EMAIL, PASSWORD, secretKey);
+    await expect(session.createVault("断られる")).rejects.toBeInstanceOf(UserError);
+    const res = posts("/vaults");
+    expect(res.at(-1)!.body).toMatchObject({ master_key_generation: 1 });
+    expect(session.locked).toBe(true);
+  });
+
+  it("サーバが版 2 なのに Account Key を返さなければ、開かずに断る", async () => {
+    const { secretKey } = await v2Account();
+    server.user(EMAIL).wrappedAccountKey = null;
+    await expect(login(secretKey)).rejects.toThrow(HIERARCHY_UNSUPPORTED);
+    // 発行されたセッションは失効させる。
+    expect([...server.sessions.values()].filter((s) => !s.revoked && s.scope === null)).toHaveLength(0);
+  });
+
+  it("包んだ Account Key を開けなければ（ID が AAD と合わない）、ログインを失敗にする", async () => {
+    const { secretKey } = await v2Account();
+    server.user(EMAIL).accountKeyId = "0".repeat(32);
+    await expect(login(secretKey)).rejects.toBeInstanceOf(UserError);
+  });
+});
