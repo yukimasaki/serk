@@ -61,8 +61,9 @@ fn check(value: &str, mode: Mode) -> Result<(), Unsafe> {
     if expands || value.contains("\\$") {
         return Err(Unsafe::Expansion);
     }
-    // 書き出すときは引用符で囲むので、囲めない組み合わせを断る。
-    if mode != Mode::Unquoted
+    // 書き出すときは引用符で囲むので、囲めない組み合わせを断る（読むときは、単一引用符の中も
+    // 外もバックスラッシュがそのまま読まれ、閉じの引用符の直前のものは `scan` が断っている）。
+    if mode == Mode::Write
         && (value.ends_with('\\') || (value.contains('\'') && value.contains('\\')))
     {
         return Err(Unsafe::Backslash);
@@ -622,7 +623,7 @@ mod tests {
     fn parse_reads_values_that_all_readers_agree_on() {
         let text = "\u{feff}# comment\r\n\r\nexport A=plain value  # c\r\nB='single # kept'\n\
                     C=\"double\" # c\nD=\nE=''\nF= # unset\nG=a\\b\nH=it's\nDIR=C:\\data\\\nexport =ok\nexport  X=''\n\
-                    KEY='-----BEGIN-----\nabc\n-----END-----'\nCERT=\"-----BEGIN-----\nabc\n-----END-----\"\nJSON='{\"a\":1}'\n";
+                    KEY='-----BEGIN-----\nabc\n-----END-----'\nBS='a\\\nb'\nCERT=\"-----BEGIN-----\nabc\n-----END-----\"\nJSON='{\"a\":1}'\n";
         assert_eq!(
             parsed(text),
             [
@@ -638,6 +639,7 @@ mod tests {
                 ("export", "ok"),
                 ("X", ""),
                 ("KEY", "-----BEGIN-----\nabc\n-----END-----"),
+                ("BS", "a\\\nb"),
                 ("CERT", "-----BEGIN-----\nabc\n-----END-----"),
                 ("JSON", "{\"a\":1}"),
             ]
