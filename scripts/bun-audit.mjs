@@ -80,10 +80,21 @@ const bundledDev = JSON.parse(readFileSync(join(ROOT, "third-party", "bundled-de
 const prodKeys = new Set(Object.entries(prod).flatMap(([pkg, list]) => list.map((a) => `${pkg}\0${a.id}`)));
 const isShipped = (pkg, a) => bundledDev.includes(pkg) || prodKeys.has(`${pkg}\0${a.id}`);
 
+// 2 回の問い合わせのあいだに advisory が増えることもあるので、本番の依存だけに出たものも判定に入れる
+const found = new Map();
+for (const result of [all, prod]) {
+  for (const [pkg, list] of Object.entries(result)) {
+    const byId = found.get(pkg) ?? new Map();
+    for (const a of list) byId.set(a.id, a);
+    found.set(pkg, byId);
+  }
+}
+
 const failures = [];
 const warnings = [];
 let ignored = 0;
-for (const [pkg, advisories] of Object.entries(all)) {
+for (const [pkg, byId] of found) {
+  const advisories = [...byId.values()];
   for (const a of advisories) {
     if (advisoryIds(a).some((id) => ignores.has(id))) {
       ignored++;
@@ -96,7 +107,7 @@ for (const [pkg, advisories] of Object.entries(all)) {
   }
 }
 
-console.log(`${project}：${Object.keys(all).length} 個のパッケージに advisory（無視 ${ignored} 件、失敗 ${failures.length} 件、警告 ${warnings.length} 件）`);
+console.log(`${project}：${found.size} 個のパッケージに advisory（無視 ${ignored} 件、失敗 ${failures.length} 件、警告 ${warnings.length} 件）`);
 for (const f of failures) {
   console.log(`失敗：${f}`);
   if (inActions) console.log(`::error title=bun audit（${project}）::${f}`);
