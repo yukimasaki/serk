@@ -7,7 +7,7 @@ git archive --format=tar HEAD | docker build -t serk-server -
 ```
 
 `git archive` で、コミット済みのファイルだけをビルドに送る。チェックアウトに置いた DB・鍵・下書き（`web/public/` に置いたファイルは
-WebUI としてそのまま配信される）をビルダーに送らないため。`docker build .` でもビルドできるが、そのときは `.dockerignore` の許可リストだけで守る。
+WebUI としてそのまま配信される）をビルダーに送らないため。チェックアウトをそのままコンテキストにして（`docker build .`）ビルドしない。`.dockerignore` は、まちがえて渡したときの守り。
 
 - ビルドの段で、`serk-wasm`・WebUI・第三者ライセンスの一覧（`server` のプロファイル）を作り、`serk-server` を release でビルドする
 - 実行の段は `gcr.io/distroless/cc-debian12:nonroot`。シェルも `curl` も入らない。`nonroot`（uid 65532）で動く
@@ -68,9 +68,13 @@ mkdir -m 700 serk-data
 公開する URL は、サーバには設定しない。WebUI は開いたページと同じオリジンの API を使い、CLI は `serk` の設定で
 サーバの URL（例 `https://serk.example.com`）を持つ。
 
-**登録は、既定では誰にでも開いている。** 使う人のアカウントを作ったら `SERK_SIGNUPS_ALLOWED=false` にしてコンテナを作り直し、
-登録を閉じる。開いたままだと、URL を知っている人なら誰でもアカウントを作れる（ほかのアカウントの中身は読めないが、
-DB の容量と鍵の検証の CPU を使う）。
+**登録は、既定では誰にでも開いている。** 開いたまま外へ公開すると、URL を知っている人なら誰でもアカウントを作れ、
+あとで登録を閉じても、作られたアカウントはログインできる。外へ公開するサーバは、次の順で動かす。
+
+1. `SERK_SIGNUPS_ALLOWED=false` で起動してから、プロキシで外へ公開する
+2. 使う人のアカウントを作るときだけ、`true` にしてコンテナを作り直す（できればプロキシで接続元も絞る）
+3. 登録が済んだらすぐ `false` に戻し、`/api/v1/auth/registration-params` が 403 `registration_closed` を返すことを確かめる
+4. DB の `users` テーブルに、作ったアカウントだけがあることを確かめる
 
 ## データとバックアップ
 
