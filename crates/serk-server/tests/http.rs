@@ -232,3 +232,43 @@ async fn static_script_responses_carry_web_csp() {
             .contains("script-src 'self' 'wasm-unsafe-eval'")
     );
 }
+
+/// ビルドした WebUI（`web/dist`）の Worker のスクリプトを、本番のルーターで取る（#191）。
+/// JavaScript の型（`nosniff` で断られない）と、WASM を読むための CSP が付くこと。
+/// `web/dist` が無いときは確かめない。CI の WebUI のジョブはビルドのあとに
+/// `SERK_REQUIRE_WEB_DIST=1` で流し、無ければ失敗させる。
+#[tokio::test]
+async fn built_worker_script_carries_web_csp() {
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/dist/assets");
+    let worker = std::fs::read_dir(&assets).ok().and_then(|dir| {
+        dir.filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("keyring.worker-") && n.ends_with(".js"))
+    });
+    let Some(worker) = worker else {
+        assert!(
+            std::env::var_os("SERK_REQUIRE_WEB_DIST").is_none(),
+            "web/dist に Worker のスクリプトがありません"
+        );
+        eprintln!("web/dist が無いので、ビルドした Worker の確かめを飛ばす");
+        return;
+    };
+    let res = app()
+        .await
+        .oneshot(
+            Request::get(format!("/assets/{worker}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let h = res.headers();
+    let ct = h["content-type"].to_str().unwrap();
+    assert!(ct.contains("javascript"), "{ct}");
+    assert_common_security_headers(h);
+    assert_eq!(
+        h["content-security-policy"],
+        serk_server::security_headers::WEB_CSP
+    );
+}

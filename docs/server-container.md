@@ -78,11 +78,18 @@ Caddy の例：
 
 serk.example.com {
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
-	reverse_proxy serk:8080
+	request_body {
+		max_size 6MiB
+	}
+	reverse_proxy serk:8080 {
+		request_buffers 6MiB
+	}
 }
 ```
 
-Caddy の `read_header` と `read_body` は、ヘッダーと本文のそれぞれを読み切るまでの時間の上限になる。
+Caddy の `read_header` と `read_body` は、ヘッダーと本文のそれぞれを読み切るまでの時間の上限になる。`reverse_proxy` は既定では
+本文を受けながら転送するので、`request_buffers` で本文を読み切ってから送り、`request_body` の `max_size` でそれより大きい要求を
+転送の前に断る。
 
 nginx の例（`server` の中）：
 
@@ -93,6 +100,7 @@ client_body_timeout 30s;
 keepalive_timeout 60s;
 send_timeout 30s;
 proxy_request_buffering on;   # 既定。本文を読み切ってから serk-server に送る
+client_max_body_size 6m;      # 既定の 1m では、アイテムの更新やマスターパスワードの変更が 413 になる
 
 location / {
 	proxy_pass http://serk:8080;
@@ -102,6 +110,11 @@ location / {
 nginx の `client_header_timeout`・`client_body_timeout` は、続けて読むあいだの無通信の時間の上限で、本文全体を読む時間の上限ではない。
 少しずつ送り続ける接続は 30 秒を超えて nginx に残る。`proxy_request_buffering on`（既定）なら、その接続は nginx の中で止まり、
 serk-server の待ち受けは使われない。nginx 自身の接続を守るには、`limit_conn` で接続元ごとの同時の接続の数を絞る。
+
+本文の上限（Caddy の `max_size`、nginx の `client_max_body_size`）は、serk-server が受け付けるいちばん大きい本文より大きくする。
+いちばん大きいのは、マスターパスワードの変更などで全 Vault の鍵をラップし直す要求（約 4.9 MiB。`api/account.rs` の
+`SWITCH_BODY_LIMIT`）で、アイテムの更新（約 3 MiB。`api/items.rs` の `UPDATE_BODY_LIMIT`）がその次。小さくすると、それらの操作が
+プロキシで 413 になる。
 
 Cloudflare Tunnel で出すときは、Cloudflare の SSL/TLS の設定で HSTS を有効にする。
 
