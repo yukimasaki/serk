@@ -53,7 +53,12 @@ fn find(file: &mut std::fs::File, len: u64, name: &str) -> anyhow::Result<Option
     read_at(file, len - tail_len, &mut tail)?;
     let eocd = (0..=tail.len().saturating_sub(EOCD_LEN))
         .rev()
-        .find(|&i| u32_at(&tail, i) == Some(EOCD_SIG))
+        // コメントの中の同じ並びを取り違えないよう、コメントの長さがファイルの終わりまでと合う
+        // ものだけを採る。
+        .find(|&i| {
+            u32_at(&tail, i) == Some(EOCD_SIG)
+                && u16_at(&tail, i + 20).map(usize::from) == Some(tail.len() - i - EOCD_LEN)
+        })
         .ok_or_else(broken)?;
     let entries = u16_at(&tail, eocd + 10).ok_or_else(broken)?;
     let cd_size = u32_at(&tail, eocd + 12).ok_or_else(broken)?;
@@ -307,6 +312,22 @@ mod tests {
             let err = read_entry(&path, "export.data", 1 << 20).unwrap_err();
             assert!(format!("{err:#}").contains("1PUX"), "{err:#}");
         }
+    }
+
+    /// コメントの中に終端レコードと同じ並びがあっても、本当の終端レコードを使う。
+    #[test]
+    fn ignores_the_end_signature_inside_the_comment() {
+        let dir = crate::testing::TempDir::new();
+        let path = dir.path().join("a.1pux");
+        let mut zip = build(&[("export.data", b"{}")], false);
+        let mut comment = b"PK\x05\x06".to_vec();
+        comment.extend_from_slice(&[0u8; 30]);
+        let at = zip.len() - EOCD_LEN + 20;
+        zip[at..at + 2].copy_from_slice(&u16::try_from(comment.len()).unwrap().to_le_bytes());
+        zip.extend_from_slice(&comment);
+        std::fs::write(&path, &zip).unwrap();
+        let got = read_entry(&path, "export.data", 1 << 20).unwrap().unwrap();
+        assert_eq!(got.as_slice(), b"{}");
     }
 
     #[test]

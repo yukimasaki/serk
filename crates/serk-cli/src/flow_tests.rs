@@ -2715,6 +2715,8 @@ fn onepassword_import_maps_vaults() {
     .unwrap();
     assert_eq!(report.groups.len(), 2);
     assert_eq!(report.groups[0].outcome.created, 2);
+    // 読めなかったアイテム（Broken）は数えて、終了コードで知らせる。
+    assert_eq!(report.groups[0].unread, 1);
     assert_eq!(report.groups[1].outcome.created, 3);
     let p = decrypt(&personal);
     let titles: Vec<&str> = p.iter().map(|i| i.title.as_str()).collect();

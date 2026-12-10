@@ -266,13 +266,6 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
         warnings,
         unread,
     } = item;
-    if let Some(reason) = unread {
-        // 読めたときと同じタイトルを割り当てるため、位置を取っておく（流し直したときに、後ろの
-        // 同じ名前のアイテムの枝番が変わって重複を作らないように）。
-        plan.reserved.push((plan.items.len(), name.clone()));
-        plan.skipped.push(Note { name, reason });
-        return;
-    }
     if archived {
         plan.skipped.push(Note {
             name,
@@ -290,6 +283,13 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
         plan.skipped.push(Note { name, reason });
         return;
     };
+    if let Some(reason) = unread {
+        // 読めたときと同じタイトルを割り当てるため、位置を取っておく（流し直したときに、後ろの
+        // 同じ名前のアイテムの枝番が変わって重複を作らないように）。
+        plan.reserved.push((plan.items.len(), name.clone()));
+        plan.skipped.push(Note { name, reason });
+        return;
+    }
     let mut namer = Namer::default();
     for n in category.reserved() {
         namer.reserve(n);
@@ -323,7 +323,7 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
     let mut item_warnings: Vec<String> = warnings;
     if narrowed {
         item_warnings.push(
-            "URL の照合方式がドメイン以外なので、その URL は text のフィールドで取り込みました（自動入力の候補に使いません）"
+            "URL の照合方式がドメイン以外か、分からないので、その URL は text のフィールドで取り込みました（自動入力の候補に使いません）"
                 .to_owned(),
         );
     }
@@ -614,8 +614,9 @@ fn from_cli(item: CliItem) -> OpItem {
         .unwrap_or_default()
         .into_iter()
         .filter_map(|C(u)| non_empty(u.href))
-        // `op` の出力には URL の照合方式が無いので、既定（ドメイン）とみなす。
-        .map(|u| (u, true))
+        // `op` の出力には URL の照合方式が無い。1Password で狭めていたかもしれないので、自動入力の
+        // 候補にしない（照合方式をドメインとみなすと、許していなかったホストにも候補が出る）。
+        .map(|u| (u, false))
         .collect();
     if item.files.as_ref().is_some_and(|C(f)| !f.is_empty()) {
         out.warnings
@@ -798,23 +799,63 @@ fn op_fill(op: &dyn Op, vault: &mut SourceVault, progress: bool) {
 // 1PUX
 
 #[derive(Deserialize)]
-struct PuxExport {
-    #[serde(default)]
-    accounts: Option<C<Vec<C<PuxAccount>>>>,
+struct PuxExport<'a> {
+    #[serde(default, borrow)]
+    accounts: Option<C<Vec<C<PuxAccount<'a>>>>>,
 }
 
 #[derive(Deserialize)]
-struct PuxAccount {
-    #[serde(default)]
-    vaults: Option<C<Vec<C<PuxVault>>>>,
+struct PuxAccount<'a> {
+    #[serde(default, borrow)]
+    vaults: Option<C<Vec<C<PuxVault<'a>>>>>,
 }
 
+/// アイテムは、選んだ保管庫の分だけ中身を読む（一覧では種類と状態だけを読む）。
 #[derive(Deserialize)]
-struct PuxVault {
+struct PuxVault<'a> {
     #[serde(default)]
     attrs: Option<C<PuxVaultAttrs>>,
+    #[serde(default, borrow)]
+    items: Option<C<Vec<&'a RawValue>>>,
+}
+
+/// 一覧に要る分だけのアイテム（名前・種類・状態）。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PuxHead {
+    #[serde(default, deserialize_with = "lenient_secret")]
+    state: Option<Secret>,
+    #[serde(default, deserialize_with = "lenient_secret")]
+    category_uuid: Option<Secret>,
     #[serde(default)]
-    items: Option<C<Vec<C<PuxItem>>>>,
+    overview: Option<C<PuxHeadOverview>>,
+}
+
+#[derive(Deserialize)]
+struct PuxHeadOverview {
+    #[serde(default, deserialize_with = "lenient_secret")]
+    title: Option<Secret>,
+}
+
+fn pux_head(raw: &RawValue) -> Head {
+    let head = serde_json::from_str::<C<PuxHead>>(raw.get())
+        .ok()
+        .map(|C(h)| h);
+    let category = head
+        .as_ref()
+        .and_then(|h| h.category_uuid.as_deref())
+        .map_or(Category::Unknown, |c| Category::from_uuid(c));
+    let archived = head
+        .as_ref()
+        .and_then(|h| h.state.as_deref())
+        .is_some_and(|s| s == "archived");
+    let title = head.and_then(|h| h.overview).and_then(|C(o)| o.title);
+    Head {
+        id: String::new(),
+        name: display_name(title),
+        category,
+        archived,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1230,8 +1271,9 @@ fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
 }
 
 /// 1PUX の `export.data` を読む（サーバには触れない）。
-fn pux_vaults(data: &[u8]) -> anyhow::Result<Vec<SourceVault>> {
-    let C(export): C<PuxExport> = serde_json::from_slice(data).map_err(|e| {
+/// `export.data` から保管庫を読む。アイテムの中身は `full` が真を返す保管庫（位置）の分だけ読む。
+fn pux_vaults(data: &[u8], full: &dyn Fn(usize) -> bool) -> anyhow::Result<Vec<SourceVault>> {
+    let C(export): C<PuxExport<'_>> = serde_json::from_slice(data).map_err(|e| {
         anyhow::anyhow!(
             "1PUX の export.data として読めません（{} 行 {} 列）",
             e.line(),
@@ -1249,22 +1291,27 @@ fn pux_vaults(data: &[u8]) -> anyhow::Result<Vec<SourceVault>> {
                 None => (None, None),
             };
             let name = display_name(name);
-            let items: Vec<OpItem> = vault
-                .items
-                .map(|C(i)| i)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|C(i)| from_pux(i, &name))
-                .collect();
-            let heads = items
-                .iter()
-                .map(|i| Head {
-                    id: String::new(),
-                    name: i.name.clone(),
-                    category: i.category,
-                    archived: i.archived,
-                })
-                .collect();
+            let raws = vault.items.map(|C(i)| i).unwrap_or_default();
+            let heads: Vec<Head> = raws.iter().map(|r| pux_head(r)).collect();
+            let items = if full(vaults.len()) {
+                raws.iter()
+                    .zip(&heads)
+                    .map(|(r, h)| match serde_json::from_str::<C<PuxItem>>(r.get()) {
+                        Ok(C(i)) => from_pux(i, &name),
+                        // 誤りの文は値を含みうるので出さない。
+                        Err(_) => {
+                            let mut item = OpItem::new(Some(h.name.clone()), h.category);
+                            item.archived = h.archived;
+                            item.unread = Some(
+                                "1PUX のこのアイテムを読めません（値の形式が違います）".to_owned(),
+                            );
+                            item
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             vaults.push(SourceVault {
                 id: id
                     .as_deref()
@@ -1279,11 +1326,10 @@ fn pux_vaults(data: &[u8]) -> anyhow::Result<Vec<SourceVault>> {
     Ok(vaults)
 }
 
-/// 1PUX のファイルを読む。
-fn read_1pux(path: &Path) -> anyhow::Result<Vec<SourceVault>> {
-    let data = super::zip::read_entry(path, "export.data", MAX_EXPORT)?
-        .context("1PUX のファイルではありません（export.data がありません）")?;
-    pux_vaults(&data)
+/// 1PUX のファイルから `export.data` を読む。
+fn read_1pux(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    super::zip::read_entry(path, "export.data", MAX_EXPORT)?
+        .context("1PUX のファイルではありません（export.data がありません）")
 }
 
 // ---------------------------------------------------------------------------
@@ -1451,6 +1497,8 @@ pub(crate) struct GroupResult {
     pub to: String,
     /// 取り込んだ 1Password の保管庫の名前。
     pub from: Vec<String>,
+    /// 中身を読めなかったアイテムの数（`op item get` の失敗、読めない 1PUX のアイテム）。
+    pub unread: usize,
     pub outcome: Outcome,
 }
 
@@ -1469,7 +1517,7 @@ pub(crate) struct Report {
 pub(crate) fn list(source: &Source<'_>) -> anyhow::Result<(serde_json::Value, Vec<VaultSummary>)> {
     let (vaults, from_op, name) = match source {
         Source::Op(op) => (op_vaults(*op)?, true, "op"),
-        Source::File(path) => (read_1pux(path)?, false, "1pux"),
+        Source::File(path) => (pux_vaults(&read_1pux(path)?, &|_| false)?, false, "1pux"),
     };
     let summary = summarize(&vaults, from_op);
     Ok((summary_json(name, &summary), summary))
@@ -1488,11 +1536,19 @@ pub(crate) fn import(
         !maps.is_empty(),
         "取り込む保管庫を `--map <1Password の保管庫>=<serk の Vault>` で指定してください（保管庫の一覧は `--list`）"
     );
-    let mut vaults = match source {
-        Source::Op(op) => op_vaults(*op)?,
-        Source::File(path) => read_1pux(path)?,
+    let (data, mut vaults) = match source {
+        Source::File(path) => {
+            let data = read_1pux(path)?;
+            let vaults = pux_vaults(&data, &|_| false)?;
+            (Some(data), vaults)
+        }
+        Source::Op(op) => (None, op_vaults(*op)?),
     };
     let picked = select(&vaults, maps)?;
+    // 1PUX は、選んだ保管庫の分だけアイテムの中身を読む。
+    if let Some(data) = &data {
+        vaults = pux_vaults(data, &|i| picked.contains(&i))?;
+    }
     // 書き込む前に、入れる先の Vault がすべてあるかを確かめ、ID に揃える（名前と ID で同じ Vault を
     // 指していても、1 つにまとめるため）。
     let mut targets = Vec::new();
@@ -1556,6 +1612,7 @@ pub(crate) fn import(
                 plan_item(item, folder, &mut plan);
             }
         }
+        let unread = plan.reserved.len();
         // Vault を開けないなど、送る前に止まったときも、それまでの結果と対応表は出す。
         let outcome =
             super::run(ctx, plan, Some(&vault_id), table.as_mut()).unwrap_or_else(|e| Outcome {
@@ -1567,7 +1624,12 @@ pub(crate) fn import(
                 failure: Some(e),
             });
         let stop = outcome.failure.is_some();
-        results.push(GroupResult { to, from, outcome });
+        results.push(GroupResult {
+            to,
+            from,
+            unread,
+            outcome,
+        });
         if stop {
             break;
         }
@@ -1609,6 +1671,7 @@ pub(crate) fn report_json(report: &Report, ref_map: Option<&Path>) -> serde_json
             "to": g.to,
             "vault": g.outcome.label,
             "from": g.from,
+            "unread": g.unread,
             "created": g.outcome.created,
             "renamed": g.outcome.renamed.iter().map(|(a, b)| serde_json::json!({
                 "from": a.as_str(), "to": b.as_str(),
@@ -1679,6 +1742,11 @@ pub fn onepassword(
     if let Some(e) = report.ref_failure.take() {
         return Err(e);
     }
+    let unread: usize = report.groups.iter().map(|g| g.unread).sum();
+    anyhow::ensure!(
+        unread == 0,
+        "{unread} 件のアイテムを読めなかったので、取り込んでいません（取り込めなかったアイテムの一覧を見てください）。原因を直してから流し直すと、取り込んだアイテムは飛ばして残りを取り込みます"
+    );
     if let Some(path) = file {
         super::after_file(path, clean);
     }
@@ -1929,7 +1997,8 @@ mod tests {
         assert_eq!(get(login, "username").value, "alice@example.com");
         assert_eq!(get(login, "password").value, "dummy-pass-1");
         assert_eq!(get(login, "password").field_type, FieldType::Hidden);
-        assert_eq!(get(login, "url").field_type, FieldType::Url);
+        // `op` の出力には照合方式が無いので、URL は自動入力の候補にしない。
+        assert_eq!(get(login, "url").field_type, FieldType::Text);
         assert_eq!(get(login, "url-2").value, "https://app.example.com");
         assert_eq!(get(login, "one-time-password").field_type, FieldType::Totp);
         assert_eq!(
@@ -2024,7 +2093,7 @@ mod tests {
 
     #[test]
     fn pux_items_map_to_serk_items() {
-        let vaults = pux_vaults(PUX.as_bytes()).unwrap();
+        let vaults = pux_vaults(PUX.as_bytes(), &|_| true).unwrap();
         let summary = summarize(&vaults, false);
         assert_eq!(summary[0].name, "Personal");
         assert_eq!(summary[0].id, "pv1");
@@ -2127,11 +2196,18 @@ mod tests {
             r#"{"accounts": [{"vaults": [{"items": [{"details": "SECRETVALUE"}]}]}]}"#,
             r#"{"accounts": [{"vaults": [{"items": [{"name": "SECRETVALUE"#,
         ] {
-            let err = pux_vaults(bad.as_bytes()).err().unwrap();
-            let text = format!("{err:#} {err:?}");
+            // 外側の形が違えば止まり、アイテムの形が違えばそのアイテムを「読めなかった」にする。
+            let text = match pux_vaults(bad.as_bytes(), &|_| true) {
+                Err(err) => format!("{err:#} {err:?}"),
+                Ok(vaults) => {
+                    let plan = plan_of(vaults);
+                    assert_eq!(plan.skipped.len(), 1, "{bad}");
+                    format!("{:?}", plan.skipped)
+                }
+            };
             assert!(!text.contains("SECRET"), "{bad}: {text}");
         }
-        let err = pux_vaults(br#"{"items": []}"#).err().unwrap();
+        let err = pux_vaults(br#"{"items": []}"#, &|_| true).err().unwrap();
         assert!(format!("{err:#}").contains("accounts"), "{err:#}");
     }
 
@@ -2226,7 +2302,7 @@ mod tests {
         let json = r#"{"accounts":[{"vaults":[{"attrs":{"name":"V"},"items":[{"categoryUuid":"003",
           "details":{"sections":[{"fields":[{"title":"x\u001b]52;c;AAAA\u0007","value":{"address":{"street":"s"}}}]}]},
           "overview":{"title":"N"}}]}]}]}"#;
-        let plan = plan_of(pux_vaults(json.as_bytes()).unwrap());
+        let plan = plan_of(pux_vaults(json.as_bytes(), &|_| true).unwrap());
         let reason = &plan.warnings[0].reason;
         assert!(!reason.chars().any(char::is_control), "{reason:?}");
     }
@@ -2280,6 +2356,28 @@ mod tests {
         assert_eq!(titles(true), ["Same-2", "Other"]);
     }
 
+    /// 1PUX の一覧ではアイテムの中身を読まない。中身を読めないアイテムは、選んだときだけ
+    /// 「読めなかった」に出る。
+    #[test]
+    fn pux_list_reads_only_heads() {
+        let json = r#"{"accounts":[{"vaults":[{"attrs":{"uuid":"v1","name":"V"},"items":[
+            {"state":"active","categoryUuid":"005","overview":{"title":"Odd"},
+             "details":{"loginFields":"not-a-list","password":"dummy-odd"}},
+            {"state":"active","categoryUuid":"005","overview":{"title":"Fine"},
+             "details":{"password":"dummy-fine"}}]}]}]}"#;
+        let heads = pux_vaults(json.as_bytes(), &|_| false).unwrap();
+        assert_eq!(heads[0].heads.len(), 2);
+        assert!(heads[0].items.is_empty());
+        assert_eq!(summarize(&heads, false)[0].importable, 2);
+
+        let full = pux_vaults(json.as_bytes(), &|_| true).unwrap();
+        let plan = plan_of(full);
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.reserved.len(), 1);
+        assert_eq!(plan.skipped[0].name.as_str(), "Odd");
+        assert!(!plan.skipped[0].reason.contains("dummy"));
+    }
+
     /// OpenSSH の形式で保存した鍵は、対応表に OpenSSH の形式の参照を載せる。
     #[test]
     fn openssh_keys_map_the_openssh_reference() {
@@ -2301,7 +2399,7 @@ mod tests {
         );
         assert!(refs.contains(&"op://Private/deploy key/public key"));
 
-        let vaults = pux_vaults(PUX.as_bytes()).unwrap();
+        let vaults = pux_vaults(PUX.as_bytes(), &|_| true).unwrap();
         let plan = plan_of(vaults);
         let ssh = plan
             .items
@@ -2322,6 +2420,15 @@ mod tests {
     #[test]
     fn ambiguous_references_are_dropped() {
         let mut table = crate::import::RefTable {
+            sources: [
+                "op://V/A/password",
+                "op://V/B/password",
+                "op://V/A/password",
+                "op://V/C/password",
+            ]
+            .into_iter()
+            .map(|r| Zeroizing::new(r.to_owned()))
+            .collect(),
             text: Zeroizing::new(
                 "op://V/A/password\tserk://one/A/password\n\
                  op://V/B/password\tserk://one/B/password\n\
@@ -2330,7 +2437,7 @@ mod tests {
             ),
             count: 3,
         };
-        assert_eq!(table.drop_ambiguous(), 1);
+        assert_eq!(table.drop_ambiguous(), 2);
         assert_eq!(table.count, 1);
         assert_eq!(
             table.text.as_str(),

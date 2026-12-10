@@ -767,34 +767,40 @@ impl Outcome {
 pub(crate) struct RefTable {
     pub text: Secret,
     pub count: usize,
+    /// 取り込もうとしたアイテムの元の参照のすべて（作らなかったアイテムの分も含む）。参照が 1 つの
+    /// アイテムに決まるかを、作った結果と関係なく確かめるため。
+    pub sources: Vec<Secret>,
 }
 
 impl RefTable {
-    /// 同じ `op://` の参照が 2 つ以上の行にあれば、その行をすべて外し、外した参照の数を返す
-    /// （同じ名前の保管庫やアイテムがあると、参照から取り込み先が 1 つに決まらないため）。
+    /// 同じ `op://` の参照が 2 つ以上のアイテム（作らなかったものを含む）を指していれば、その行を
+    /// 外し、外した行の数を返す（同じ名前の保管庫やアイテムがあると、参照から取り込み先が 1 つに
+    /// 決まらないため）。
     pub fn drop_ambiguous(&mut self) -> usize {
-        let source = |line: &str| line.split('\t').next().unwrap_or("").len();
         let mut seen: HashMap<&str, usize> = HashMap::new();
-        for line in self.text.lines() {
-            *seen.entry(&line[..source(line)]).or_default() += 1;
+        for source in &self.sources {
+            *seen.entry(source.as_str()).or_default() += 1;
         }
-        let ambiguous = seen.values().filter(|n| **n > 1).count();
-        if ambiguous == 0 {
-            return 0;
-        }
+        let unique = |line: &str| {
+            let source = line.split('\t').next().unwrap_or("");
+            seen.get(source).is_none_or(|n| *n == 1)
+        };
         let mut kept = Zeroizing::new(String::with_capacity(self.text.len()));
         let mut count = 0;
+        let mut dropped = 0;
         for line in self.text.lines() {
-            if seen.get(&line[..source(line)]) == Some(&1) {
+            if unique(line) {
                 kept.push_str(line);
                 kept.push('\n');
                 count += 1;
+            } else {
+                dropped += 1;
             }
         }
         drop(seen);
         self.text = kept;
         self.count = count;
-        ambiguous
+        dropped
     }
 }
 
@@ -812,6 +818,10 @@ pub(crate) fn run(
     let (account, store) = items::open_for_write(ctx)?;
     let v = store.vault(vault)?;
     let label = store.vault_label(&v)?;
+    // 対応表に Vault の名前を使うのは、その名前で同じ Vault が 1 つに決まるときだけ。
+    let unique_label = store
+        .vault(Some(&label))
+        .is_ok_and(|found| found.id == v.id);
     // Vault にあるタイトルのうち、取り込むアイテムと重なるものだけを控える（復号したほかの
     // タイトルの平文を、ゼロ化されない場所へ写さないため）。
     // 確認済みの版番号は、まとめて保存する（1 件ごとに全件を書き直さないため）。保存は同期とは
@@ -928,7 +938,12 @@ pub(crate) fn run(
     }
     if let Some(table) = refs {
         let segment = |s: &str, seg| crate::uri::validate_segment(seg, s).is_ok();
-        let vault_segment = if segment(&label, crate::uri::Segment::Vault) {
+        for item in &planned_items {
+            table
+                .sources
+                .extend(item.refs.iter().map(|(from, _)| from.clone()));
+        }
+        let vault_segment = if unique_label && segment(&label, crate::uri::Segment::Vault) {
             label.as_str()
         } else {
             v.id.as_str()
