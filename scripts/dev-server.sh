@@ -74,8 +74,9 @@ running_pid() {
   pid="$(cat "$pid_file")"
   case "$pid" in '' | *[!0-9]*) return 0 ;; esac
   # pid が使い回されていても、ほかのプロセスを自分のものとみなさない。
+  # ビルドし直すと実行ファイルが置き換わり、リンクの末尾に「 (deleted)」が付く。
   exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
-  case "$exe" in
+  case "${exe% (deleted)}" in
     */release/serk-server) printf '%s\n' "$pid" ;;
   esac
 }

@@ -159,6 +159,7 @@ fn run() -> anyhow::Result<()> {
             device_name: Some("serk-dev-seed".to_owned()),
             no_agent: true,
             timeout: DEFAULT_UNLOCK_SECS,
+            recovery_code: false,
         },
     )?;
     Ok(())
