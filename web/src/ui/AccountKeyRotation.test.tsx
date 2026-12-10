@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AccountKeyRotationProgress, Snapshot, VaultSession } from "../vault/session";
+import { StepUpUnavailableError } from "../api/stepUp";
 import { AccountKeyRow } from "./AccountKeyRotation";
 
 function stubSession(overrides: Record<string, unknown> = {}, rotation: Snapshot["accountKeyRotation"] = null) {
@@ -142,5 +143,71 @@ describe("アカウントの鍵の再生成の画面", () => {
   it("版 1 のアカウントでは出さない", () => {
     const { container } = render(<AccountKeyRow session={stubSession({ keyHierarchy: 1 })} />);
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("一部のパスキーだけを削除したら、一覧を読み直し、登録し直しの段は出さずに進める", async () => {
+    const session = stubSession({
+      api: {
+        passkeys: vi.fn(async () => [
+          { id: 7, name: "Windows Hello", created_at: 0, last_used_at: null },
+          { id: 8, name: "iPhone", created_at: 0, last_used_at: null },
+        ]),
+      },
+      beginAccountKeyRotation: vi.fn(async () => ({ passkeys: 1 })),
+    });
+    const changed = vi.fn();
+    render(<AccountKeyRow session={session} onPasskeysChanged={changed} />);
+    fireEvent.click(screen.getByRole("button", { name: "再生成" }));
+    const form = await screen.findByRole("form", { name: "アカウントの鍵を再生成しますか？" });
+    await within(form).findByText("iPhone");
+    fill("マスターパスワード", "current password!");
+    fill("Secret Key", "secret");
+    fireEvent.click(within(form).getByRole("checkbox", { name: "iPhone" }));
+    fireEvent.click(within(form).getByRole("button", { name: "再生成" }));
+    expect(await screen.findByText("アカウントの鍵を再生成しました")).toBeInTheDocument();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("パスキーがありません")).toBeNull();
+  });
+
+  it("始めるときにパスキーで確かめられなければ、［復旧コードでログイン］を出す", async () => {
+    const session = stubSession({
+      beginAccountKeyRotation: vi.fn(async () => {
+        throw new StepUpUnavailableError();
+      }),
+    });
+    const relogin = vi.fn();
+    render(<AccountKeyRow session={session} onRelogin={relogin} />);
+    fireEvent.click(screen.getByRole("button", { name: "再生成" }));
+    const form = await screen.findByRole("form", { name: "アカウントの鍵を再生成しますか？" });
+    await within(form).findByText("Windows Hello");
+    fill("マスターパスワード", "current password!");
+    fill("Secret Key", "secret");
+    fireEvent.click(within(form).getByRole("checkbox", { name: "疑わしいパスキーはない" }));
+    fireEvent.click(within(form).getByRole("button", { name: "再生成" }));
+    fireEvent.click(await screen.findByRole("button", { name: "復旧コードでログイン" }));
+    expect(relogin).toHaveBeenCalled();
+  });
+
+  it("続けるときにパスキーで確かめられなければ、［復旧コードでログイン］を出す", async () => {
+    const session = stubSession(
+      {
+        continueAccountKeyRotation: vi.fn(async () => {
+          throw new StepUpUnavailableError();
+        }),
+      },
+      { remaining: 2 },
+    );
+    const relogin = vi.fn();
+    render(<AccountKeyRow session={session} onRelogin={relogin} />);
+    fireEvent.click(screen.getByRole("button", { name: "続ける" }));
+    fireEvent.click(await screen.findByRole("button", { name: "復旧コードでログイン" }));
+    expect(relogin).toHaveBeenCalled();
+  });
+
+  it("途中の行に、漏えいに気づいたときの手順を出す", () => {
+    render(<AccountKeyRow session={stubSession({}, { remaining: 1 })} />);
+    expect(
+      screen.getByText("マスターパスワードの漏えいに気づいたら、再生成を完了してからマスターパスワードを変更し、もう一度再生成してください"),
+    ).toBeInTheDocument();
   });
 });

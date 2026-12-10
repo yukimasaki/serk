@@ -1802,6 +1802,9 @@ export class VaultSession {
   }
 
   private async runSync(epoch: number): Promise<void> {
+    // 作り直しの途中なら、ほかの端末が取りやめていないかを先に見る（取りやめでは世代が進まないので、差分同期の
+    // 世代では気づけない）。取りやめられていたら、手元の保留の鍵を捨てる（ADR 0019 の 5）。
+    if (this.master.pending) await this.followAccountKeyAbort(epoch);
     let resyncs = 0;
     let refetches = 0;
     for (;;) {
@@ -3212,7 +3215,11 @@ export class VaultSession {
     return out.value;
   }
 
-  /** 版 2 への切り替えを送る。Vault が多ければ、`switchChunk` 件ずつ同じ試みに預けてから確定する。 */
+  /**
+   * 版 2 への切り替えを送る。Vault が多ければ、`switchChunk` 件ずつ同じ試みに預けてから確定する。
+   * 利用者が頼んだ操作ではないので、パスキーの step-up は求めない（サーバが `step_up_required` を返したら
+   * 見送り、step-up の時間の内のログインでやり直す。CLI の #193 と同じ）。
+   */
   private async sendKeyHierarchySwitch(
     expectedGeneration: number,
     masterKdf: MasterKdf,
@@ -3223,15 +3230,13 @@ export class VaultSession {
   ): Promise<number> {
     const chunk = VaultSession.switchChunk;
     if (rewraps.length <= chunk) {
-      return withStepUp(this.api, () =>
-        this.api.switchKeyHierarchy(expectedGeneration, masterKdf, accountKeyId, wrapped, rewraps),
-      );
+      return this.api.switchKeyHierarchy(expectedGeneration, masterKdf, accountKeyId, wrapped, rewraps);
     }
     onStaged();
     for (let i = 0; i < rewraps.length; i += chunk) {
       await this.api.stageKeyHierarchyVaults(expectedGeneration, masterKdf, accountKeyId, rewraps.slice(i, i + chunk));
     }
-    return withStepUp(this.api, () => this.api.switchKeyHierarchy(expectedGeneration, masterKdf, accountKeyId, wrapped, []));
+    return this.api.switchKeyHierarchy(expectedGeneration, masterKdf, accountKeyId, wrapped, []);
   }
 
   /**
@@ -3575,6 +3580,19 @@ export class VaultSession {
     });
     if (epoch !== this.epoch) throw new UserError("ロックされています。");
     if (!opened) throw new UserError(ACCOUNT_KEY_UNOPENED);
+  }
+
+  /**
+   * サーバに作り直しの保留が無くなっていたら（ほかの端末が取りやめた）、手元の保留の鍵を捨てる。確定（今の
+   * Account Key が保留の ID になる）は、世代が進むので差分同期の追従（`followMasterKey`）に任せる。
+   */
+  private async followAccountKeyAbort(epoch: number): Promise<void> {
+    const pending = this.master.pending;
+    if (!pending) return;
+    const state = await readMasterState(this.api);
+    if (epoch !== this.epoch || state.pending || state.account?.id === pending.id) return;
+    if (this.master.pending?.id !== pending.id) return;
+    await this.dropNextAccountKey(epoch);
   }
 
   /** 取りやめられた作り直しの保留の鍵を捨て、その ID を受け付けない ID として覚える。 */

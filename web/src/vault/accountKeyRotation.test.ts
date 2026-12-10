@@ -536,4 +536,53 @@ describe("Account Key の作り直し", () => {
     await other.createVault("確定のあと");
     expect(requests("POST", "/vaults").at(-1)!.body).toMatchObject({ account_key_id: pending });
   });
+
+  it("ほかの端末が取りやめたら（世代は進まない）、同期で手元の保留の鍵を捨てる", async () => {
+    const { secretKey, session } = await v2Account();
+    const current = server.user(EMAIL).accountKeyId!;
+    await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    const other = await login(secretKey);
+    expect(other.getSnapshot().accountKeyRotation).toEqual({ remaining: 2 });
+    await session.abortAccountKeyRotation();
+    await other.sync();
+    expect(other.getSnapshot().accountKeyRotation).toBeNull();
+    await other.createVault("取りやめのあと");
+    expect(requests("POST", "/vaults").at(-1)!.body).toMatchObject({ account_key_id: current });
+  });
+
+  it("ほかの端末が取りやめたあとの書き込みが断られたら、取り直して保留の鍵を捨てる", async () => {
+    const { secretKey, session } = await v2Account();
+    const current = server.user(EMAIL).accountKeyId!;
+    await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    const other = await login(secretKey);
+    await session.abortAccountKeyRotation();
+    await expect(other.createVault("断られる")).rejects.toBeInstanceOf(ConflictError);
+    expect(other.getSnapshot().accountKeyRotation).toBeNull();
+    await other.createVault("やり直し");
+    expect(requests("POST", "/vaults").at(-1)!.body).toMatchObject({ account_key_id: current });
+  });
+});
+
+describe("版 2 への自動の切り替えと step-up", () => {
+  it("パスキーのあるアカウントで step-up を求められたら、パスキーを求めずに見送る", async () => {
+    const { secretKey } = await v1Account();
+    server.keyHierarchyV2 = true;
+    server.recoveryCodes.set(EMAIL, new Set(["c1"]));
+    const api = new ApiClient();
+    const session = await VaultSession.login(
+      api,
+      EMAIL,
+      PASSWORD,
+      secretKey,
+      undefined,
+      undefined,
+      (pending) => api.recoveryLogin(pending, "c1"),
+      accept,
+    );
+    expect(requests("POST", "/account/key-hierarchy")).toHaveLength(1);
+    expect(server.requests.some((r) => r.path.includes("/account/step-up"))).toBe(false);
+    expect(server.user(EMAIL).keyHierarchy).toBe(1);
+    expect(session.locked).toBe(false);
+    expect(session.keyHierarchy).toBe(1);
+  });
 });

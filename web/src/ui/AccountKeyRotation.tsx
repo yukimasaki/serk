@@ -13,7 +13,7 @@ import { useEffect, useId, useState, useSyncExternalStore, type FormEvent } from
 import { Button } from "@/components/m3e/button";
 import { Checkbox } from "@/components/m3e/checkbox";
 import type { PasskeyInfo } from "../api/client";
-import { withStepUp } from "../api/stepUp";
+import { StepUpUnavailableError, withStepUp } from "../api/stepUp";
 import { PasskeyCancelledError } from "../lib/webauthn";
 import {
   OutcomeUnknownError,
@@ -33,20 +33,45 @@ type View =
   | { kind: "running"; progress: AccountKeyRotationProgress | null }
   | { kind: "done" };
 
-/**
- * 設定の画面の［アカウントの鍵］の行。`onPasskeysChanged` は、再生成を始めてパスキーを削除したとき・
- * パスキーを登録し直したときに呼ぶ（設定の画面のパスキーの一覧を読み直す）。
- */
-export function AccountKeyRow({ session, onPasskeysChanged }: { session: VaultSession; onPasskeysChanged?: () => void }) {
-  if (session.accountId === null || session.keyHierarchy !== 2) return null;
-  return <AccountKeyRowBody session={session} onPasskeysChanged={onPasskeysChanged} />;
+type RowProps = {
+  session: VaultSession;
+  /** 再生成を始めてパスキーを削除したとき・パスキーを登録し直したときに呼ぶ（設定の画面の一覧を読み直す）。 */
+  onPasskeysChanged?: () => void;
+  /** パスキーを登録し直して復旧コードを出しているあいだ `true`（設定の画面を閉じる前に確かめる）。 */
+  onCodesShownChange?: (shown: boolean) => void;
+  /** ログアウトしてから、復旧コードでログインし直す（パスキーで step-up できなかったとき。ADR 0015 の 4）。 */
+  onRelogin?: () => void;
+};
+
+/** 設定の画面の［アカウントの鍵］の行。 */
+export function AccountKeyRow(props: RowProps) {
+  if (props.session.accountId === null || props.session.keyHierarchy !== 2) return null;
+  return <AccountKeyRowBody {...props} />;
 }
 
-function AccountKeyRowBody({ session, onPasskeysChanged }: { session: VaultSession; onPasskeysChanged?: () => void }) {
+/** step-up のパスキーで確かめられなかったときの文と［復旧コードでログイン］。 */
+function StepUpError({ message, onRelogin }: { message: string; onRelogin?: () => void }) {
+  return (
+    <div className="flex flex-col gap-2">
+      <ErrorMessage>{message}</ErrorMessage>
+      {onRelogin && (
+        <div className="flex justify-end">
+          <Button type="button" size="sm" variant="outlined" onClick={onRelogin}>
+            復旧コードでログイン
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AccountKeyRowBody({ session, onPasskeysChanged, onCodesShownChange, onRelogin }: RowProps) {
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const [view, setView] = useState<View>({ kind: "row" });
   const [state, setState] = useState<AccountKeyRotationState | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** エラーに［復旧コードでログイン］を添える（パスキーで step-up できなかった）。 */
+  const [relogin, setRelogin] = useState(false);
   const [busy, setBusy] = useState(false);
   const labelId = useId();
   const pending = snapshot.accountKeyRotation !== null;
@@ -75,6 +100,7 @@ function AccountKeyRowBody({ session, onPasskeysChanged }: { session: VaultSessi
 
   const run = async () => {
     setError(null);
+    setRelogin(false);
     setView({ kind: "running", progress: null });
     try {
       await session.continueAccountKeyRotation((progress) => setView({ kind: "running", progress }));
@@ -82,6 +108,7 @@ function AccountKeyRowBody({ session, onPasskeysChanged }: { session: VaultSessi
     } catch (err) {
       if (session.locked) return;
       setView({ kind: "row" });
+      setRelogin(err instanceof StepUpUnavailableError);
       setError(describeAccountError(err));
     }
   };
@@ -103,10 +130,12 @@ function AccountKeyRowBody({ session, onPasskeysChanged }: { session: VaultSessi
       <BeginForm
         session={session}
         onCancel={() => setView({ kind: "row" })}
-        onStarted={(removedAll) => {
-          if (removedAll) onPasskeysChanged?.();
-          // パスキーをすべて削除したら、Vault のローテーションに入る前に登録し直しを案内する（ADR 0019 の 2 の 4）。
-          if (removedAll) setView({ kind: "passkeys" });
+        onRelogin={onRelogin}
+        onStarted={(removed, passkeys) => {
+          // 1 つでも削除したら、設定の画面のパスキーの一覧を読み直す。
+          if (removed > 0) onPasskeysChanged?.();
+          // すべて削除したら、Vault のローテーションに入る前に登録し直しを案内する（ADR 0019 の 2 の 4）。
+          if (removed > 0 && passkeys === 0) setView({ kind: "passkeys" });
           else void run();
         }}
       />
@@ -116,6 +145,7 @@ function AccountKeyRowBody({ session, onPasskeysChanged }: { session: VaultSessi
     return (
       <PasskeysGone
         session={session}
+        onCodesShownChange={onCodesShownChange}
         onContinue={() => {
           onPasskeysChanged?.();
           void run();
@@ -145,7 +175,16 @@ function AccountKeyRowBody({ session, onPasskeysChanged }: { session: VaultSessi
       <SettingsRow
         label="アカウントの鍵"
         labelId={labelId}
-        note={pending ? `再生成が完了していません（残り ${remaining} 個の Vault）` : undefined}
+        note={
+          pending ? (
+            <span className="flex flex-col gap-1">
+              <span>再生成が完了していません（残り {remaining} 個の Vault）</span>
+              {/* 再生成のあいだはパスワードを変えられない。漏えいしたパスワードでは保留の鍵も取れるので、
+                  今の再生成を終えて、パスワードを変えてから、もう一度再生成する（ADR 0019 の 2）。 */}
+              <span>マスターパスワードの漏えいに気づいたら、再生成を完了してからマスターパスワードを変更し、もう一度再生成してください</span>
+            </span>
+          ) : undefined
+        }
       >
         {pending ? (
           <span className="flex flex-wrap justify-end gap-2">
@@ -174,7 +213,7 @@ function AccountKeyRowBody({ session, onPasskeysChanged }: { session: VaultSessi
       </SettingsRow>
       {error && (
         <div className="max-w-176 px-4 @min-[480px]:px-6">
-          <ErrorMessage>{error}</ErrorMessage>
+          <StepUpError message={error} onRelogin={relogin ? onRelogin : undefined} />
         </div>
       )}
     </>
@@ -189,11 +228,13 @@ function BeginForm({
   session,
   onCancel,
   onStarted,
+  onRelogin,
 }: {
   session: VaultSession;
   onCancel: () => void;
-  /** 始めた。`removedAll` は、パスキーを削除してパスキーが 0 個になった。 */
-  onStarted: (removedAll: boolean) => void;
+  /** 始めた。`removed` は削除したパスキーの数、`passkeys` は残ったパスキーの数。 */
+  onStarted: (removed: number, passkeys: number) => void;
+  onRelogin?: () => void;
 }) {
   const titleId = useId();
   const legendId = useId();
@@ -203,6 +244,7 @@ function BeginForm({
   const [secretKey, setSecretKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [relogin, setRelogin] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -229,16 +271,18 @@ function BeginForm({
   const submit = async () => {
     if (!chose || busy) return;
     setError(null);
+    setRelogin(false);
     setBusy(true);
     try {
       const remove = [...chosen].filter((k): k is number => k !== NONE);
       const started = await session.beginAccountKeyRotation(password, secretKey, remove, (run) =>
         withStepUp(session.api, run),
       );
-      onStarted(remove.length > 0 && started.passkeys === 0);
+      onStarted(remove.length, started.passkeys);
     } catch (err) {
       // 結果が分からないときは、セッションがログアウトしてログインの画面に戻る（`SignedIn` が知らせを出す）。
       if (!(err instanceof PasskeyCancelledError) && !(err instanceof OutcomeUnknownError)) {
+        setRelogin(err instanceof StepUpUnavailableError);
         setError(describeAccountError(err));
       }
       setBusy(false);
@@ -282,7 +326,7 @@ function BeginForm({
         <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
         <SecretKeyInput value={secretKey} onChange={setSecretKey} />
       </fieldset>
-      {error && <ErrorMessage>{error}</ErrorMessage>}
+      {error && <StepUpError message={error} onRelogin={relogin ? onRelogin : undefined} />}
       <div className="flex flex-wrap justify-end gap-2">
         <Button type="button" variant="text" disabled={busy} onClick={onCancel}>
           キャンセル
@@ -309,9 +353,22 @@ function PasskeyChoice({ label, checked, onChange }: { label: string; checked: b
  * パスキーをすべて削除したあと、Vault のローテーションに入る前に、パスキーの登録し直しを案内する
  * （ADR 0019 の 2 の 4）。登録はパスキーの節（`PasskeySettings`）で行い、復旧コードを出しているあいだは進めない。
  */
-function PasskeysGone({ session, onContinue }: { session: VaultSession; onContinue: () => void }) {
+function PasskeysGone({
+  session,
+  onContinue,
+  onCodesShownChange,
+}: {
+  session: VaultSession;
+  onContinue: () => void;
+  onCodesShownChange?: (shown: boolean) => void;
+}) {
   const titleId = useId();
   const [codesShown, setCodesShown] = useState(false);
+  // 復旧コードを出しているあいだは、設定の画面の［戻る］［閉じる］でも確かめる（ADR 0015 の 5）。
+  useEffect(() => {
+    onCodesShownChange?.(codesShown);
+  }, [codesShown, onCodesShownChange]);
+  useEffect(() => () => onCodesShownChange?.(false), [onCodesShownChange]);
   return (
     <section aria-labelledby={titleId} className="flex flex-col gap-2 py-2">
       <span id={titleId} className="max-w-176 px-4 text-body-large @min-[480px]:px-6">
