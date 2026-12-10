@@ -782,9 +782,14 @@ pub(crate) fn finish_login(
     ctx.home.save_session(&session)?;
     // 第 2 段のパラメータと世代を取り込む（ログインしたので、オンラインで取れなければ止める）。
     let verify = masterkdf::verify_with_first(&first);
-    // 第 2 段を知らないサーバ（404）でなければ、取り直して取り込む（取るあいだの控えの変化を見る）。
+    // 取る前の控えと照らして取り込む（第 2 段を知らないサーバ（404）なら何もしない）。
+    let seen = ctx.home.account()?.known_generations();
     let state = match fetch_master_kdf(&ctx.home, &account)? {
-        Some(_) => Some(fetch_and_reconcile(&ctx.home, Some(&verify))?),
+        Some(fetched) => Some(fetch_and_reconcile_from(
+            &ctx.home,
+            Some(&verify),
+            Some((seen, fetched)),
+        )?),
         None => None,
     };
     // ログインしたアカウントの ID を控える（ADR 0016 の 3-3）。前と同じサーバの同じアカウント
@@ -1122,10 +1127,28 @@ pub(crate) fn fetch_and_reconcile(
     home: &Home,
     verify: Option<masterkdf::Verify<'_>>,
 ) -> anyhow::Result<MasterKdfState> {
+    fetch_and_reconcile_from(home, verify, None)
+}
+
+/// [`fetch_and_reconcile`] の 1 回目に、呼び出し側が取る前に読んだ控え（`seen`）と、そのあとに取った応答を
+/// 使う（取得を 2 回に増やさない）。取り直すのは、控えが変わっていた（[`masterkdf::StaleState`]）ときだけ。
+pub(crate) fn fetch_and_reconcile_from(
+    home: &Home,
+    verify: Option<masterkdf::Verify<'_>>,
+    mut fetched: Option<(Vec<KnownMasterKdf>, MasterKdfState)>,
+) -> anyhow::Result<MasterKdfState> {
     let mut last = None;
     for _ in 0..RECONCILE_ROUNDS {
-        let seen = home.account()?.known_generations();
-        let state = with_api(home, &home.account()?, |api| api.master_kdf())?;
+        let (seen, state) = match fetched.take() {
+            Some(f) => f,
+            None => {
+                let seen = home.account()?.known_generations();
+                (
+                    seen,
+                    with_api(home, &home.account()?, |api| api.master_kdf())?,
+                )
+            }
+        };
         #[cfg(test)]
         if let Some(hook) = BEFORE_RECONCILE.with(|h| h.borrow_mut().take()) {
             hook();
@@ -1663,22 +1686,39 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     // （候補を確かめて片付けるため。ADR 0012 の 6 節）。
     // ほかの端末が作り直した Account Key は、パスワードを入れたあとに確かめてから取り込む。
     let mut deferred = false;
+    // 取る前の控えを読み、取った応答をその控えと照らして取り込む（取得は 1 回。控えが変わっていたときだけ
+    // 取り直す）。
+    let seen = ctx.home.account()?.known_generations();
     let state = if ctx.no_sync {
         None
     } else {
         match fetch_master_kdf(&ctx.home, &account) {
             Ok(Some(fetched)) => {
-                let state = match fetch_and_reconcile(&ctx.home, None) {
-                    Ok(state) => state,
+                let state = match fetch_and_reconcile_from(
+                    &ctx.home,
+                    None,
+                    Some((seen, fetched.clone())),
+                ) {
+                    Ok(state) => Some(state),
                     Err(e) if masterkdf::is_unverified(&e) => {
                         deferred = true;
-                        fetched
+                        Some(fetched)
+                    }
+                    // 取り直しが通信で落ちたときは、今までどおり手元に控えた値で解錠する。
+                    Err(e) if e.downcast_ref::<ApiError>().is_some() => {
+                        eprintln!(
+                            "警告: サーバの鍵導出のパラメータを取れなかったので、手元に控えた値で解錠します（{}）",
+                            e.root_cause()
+                        );
+                        None
                     }
                     Err(e) => return Err(e),
                 };
                 // アカウントの ID を控え、違う ID が返ったら止める（ADR 0016 の 3-3）。
-                crate::account::track_account_id(&ctx.home, false)?;
-                Some(state)
+                if state.is_some() {
+                    crate::account::track_account_id(&ctx.home, false)?;
+                }
+                state
             }
             Ok(None) => None,
             Err(e) => {

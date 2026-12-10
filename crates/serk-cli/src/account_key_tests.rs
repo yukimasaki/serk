@@ -1060,3 +1060,21 @@ fn abort_discards_the_pending_id_without_a_local_copy() {
     let err = crate::masterkdf::reconcile(&f.home, &started).unwrap_err();
     assert!(format!("{err:#}").contains("捨てた Account Key"), "{err:#}");
 }
+
+/// ふだんの解錠とログインでは、`GET /account/master-kdf` を 1 回だけ取る（取る前の控えと照らして取り込む）。
+#[test]
+fn unlock_and_login_fetch_the_master_kdf_once() {
+    let Some((f, _)) = v2_fixture() else {
+        return;
+    };
+    let calls = || crate::api::MASTER_KDF_CALLS.with(std::cell::Cell::get);
+    let before = calls();
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    assert_eq!(calls() - before, 1, "解錠");
+
+    let sk = f.sk_text();
+    let b = device(&f, "b", &[PASSWORD, &sk]);
+    let before = calls();
+    session::login(&b, args(&f.server.url)).unwrap();
+    assert_eq!(calls() - before, 1, "ログイン");
+}

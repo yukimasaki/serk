@@ -1199,6 +1199,8 @@ impl<'a> Authed<'a> {
 
     /// Master Key の世代、今の第 2 段のパラメータ、目標（`GET /account/master-kdf`）。
     pub fn master_kdf(&mut self) -> ApiResult<MasterKdfState> {
+        #[cfg(test)]
+        MASTER_KDF_CALLS.with(|c| c.set(c.get() + 1));
         let (_, body, _) = self.send(Method::Get, "/account/master-kdf", None, None)?;
         Self::json(&body, "master-kdf")
     }
@@ -1525,6 +1527,12 @@ impl<'a> Authed<'a> {
         )?;
         Ok(Self::json::<RevisionList>(&body, "revisions")?.revisions)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テストだけ：`GET /account/master-kdf` を送った回数。
+    pub(crate) static MASTER_KDF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub fn now_ms() -> i64 {
