@@ -92,20 +92,29 @@ pub fn with_api<T>(
     account: &Account,
     f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
 ) -> anyhow::Result<T> {
-    with_api_on(home, Client::new(&account.server), f)
+    with_api_on(home, &Client::new(&account.server), f)
+}
+
+/// [`with_api`] を、呼び出し側が持つクライアントで行う（続けて呼ぶとき、接続を使い回すため）。
+pub(crate) fn with_api_client<T>(
+    home: &Home,
+    client: &Client,
+    f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
+) -> anyhow::Result<T> {
+    with_api_on(home, client, f)
 }
 
 /// [`with_api`] を、渡したクライアント（時間の上限などを変えたもの）で行う。
 fn with_api_on<T>(
     home: &Home,
-    client: Client,
+    client: &Client,
     f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
 ) -> anyhow::Result<T> {
     let session = home
         .load_session()?
         .context("サーバのセッションがありません。`serk login` でログインしてください")?;
     // トークンの取り替えは、状態のフォルダのロックの中で行い、そこで保存される。
-    let mut authed = Authed::with_store(&client, session, home);
+    let mut authed = Authed::with_store(client, session, home);
     let result = f(&mut authed);
     if matches!(result, Err(ApiError::SessionExpired)) {
         home.remove_session()?;
@@ -138,9 +147,11 @@ fn sync_locked(
         None => with_api(home, account, |api| sync(api, &mut cache, &mut known))?,
         Some(budget) => {
             let deadline = std::time::Instant::now() + budget;
-            with_api_on(home, Client::with_timeout(&account.server, budget), |api| {
-                crate::sync::sync_until(api, &mut cache, &mut known, Some(deadline))
-            })?
+            with_api_on(
+                home,
+                &Client::with_timeout(&account.server, budget),
+                |api| crate::sync::sync_until(api, &mut cache, &mut known, Some(deadline)),
+            )?
         }
     };
     // 新しい世代のラップを含むキャッシュは、その世代のパラメータを `account.json` に残してから
