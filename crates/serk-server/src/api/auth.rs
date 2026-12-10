@@ -30,7 +30,7 @@ use crate::api::{ApiJson, SecretJson, SecretJsonResponse, validate_id};
 use crate::config::Argon2Cost;
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
-use crate::source::ClientSource;
+use crate::source::{ClientSource, SourceGuard};
 
 /// Auth Key の長さ（バイト）。
 const AUTH_KEY_LEN: usize = 32;
@@ -185,6 +185,7 @@ async fn compute_verifier(
     state: &AppState,
     auth_key: Zeroizing<Vec<u8>>,
     salt: Vec<u8>,
+    hold: Option<SourceGuard>,
 ) -> ApiResult<Zeroizing<[u8; VERIFIER_LEN]>> {
     let permit = state
         .kdf_slots
@@ -194,6 +195,8 @@ async fn compute_verifier(
     let layers = state.verifier_layers.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        // 送り元の同時の数も、確かめ終わるまで戻さない（接続を切られても、枠を使い続けているため。#190）。
+        let _hold = hold;
         crate::verifier::compute(&auth_key, &salt, &layers)
             .map_err(|_| ApiError::internal("検証子の計算に失敗しました"))
     })
@@ -236,6 +239,7 @@ pub(crate) struct NewVerifier {
 pub(crate) async fn new_verifier(
     state: &AppState,
     auth_key: Zeroizing<Vec<u8>>,
+    hold: Option<SourceGuard>,
 ) -> ApiResult<NewVerifier> {
     let verifier_salt = random_bytes::<VERIFIER_SALT_LEN>()?.to_vec();
     let (cost, added_layers) = match state.verifier_layers.split_first() {
@@ -245,7 +249,7 @@ pub(crate) async fn new_verifier(
         ),
         None => return Err(ApiError::internal("検証子の層の並びが空です")),
     };
-    let verifier = compute_verifier(state, auth_key, verifier_salt.clone()).await?;
+    let verifier = compute_verifier(state, auth_key, verifier_salt.clone(), hold).await?;
     Ok(NewVerifier {
         verifier,
         verifier_salt,
@@ -300,7 +304,7 @@ pub(crate) async fn verify_auth_key(
             retry_after_secs: left.as_secs() + 1,
         });
     }
-    let actual = compute_verifier(state, auth_key, salt).await?;
+    let actual = compute_verifier(state, auth_key, salt, None).await?;
     if bool::from(actual.as_slice().ct_eq(&expected)) {
         state.login_limiter.reset(&email);
         Ok(auth_epoch)
@@ -573,11 +577,11 @@ pub async fn register(
     SecretJson(req): SecretJson<RegisterRequest>,
 ) -> ApiResult<Response> {
     ensure_signups_allowed(&state)?;
-    // 送り元ごとに、同時の数と試みの数を、鍵の確かめの前で数える（#190）。登録は成功しても数える。
-    let _source = state
-        .source_limiter
-        .begin(&source, state.settings.source_limits())?;
-    state.source_limiter.record_failure(&source);
+    // 送り元ごとに、同時の数と試みの数を、鍵の確かめの前で数える（#190）。登録は、ログインとは別の
+    // 記録で、成功しても数える（ADR 0016 の 1-3）。
+    let source_guard = state
+        .register_limiter
+        .begin(&source, state.settings.register_limits())?;
     let email = normalize_email(&req.email)?;
     let salt = decode_b64(&req.kdf.salt, "invalid_kdf_params")?;
     let client_cost = Argon2Cost {
@@ -607,7 +611,7 @@ pub async fn register(
         verifier_salt,
         cost,
         added_layers,
-    } = new_verifier(&state, auth_key).await?;
+    } = new_verifier(&state, auth_key, Some(source_guard)).await?;
     // アカウントを外に示す ID（ADR 0016 の 3-3）。登録で作り、変えない。
     let public_id = random_bytes::<{ db::PUBLIC_ID_LEN }>()?;
 
@@ -794,7 +798,7 @@ pub async fn login(
     }
     // 送り元ごとに、同時に鍵を確かめている数と失敗の数を、鍵の確かめの前で数える（#190）。1 つの
     // 送り元が鍵の確かめの枠（`kdf_slots`）を占めて、ほかの利用者のログインを 503 にしないため。
-    let _source = state
+    let source_guard = state
         .source_limiter
         .begin(&source, state.settings.source_limits())?;
     let auth_key = decode_auth_key(&req.auth_key)?;
@@ -826,11 +830,10 @@ pub async fn login(
         }
         None => (None, vec![0u8; VERIFIER_LEN], dummy_salt(&state, &email), 0),
     };
-    let actual = compute_verifier(&state, auth_key, salt).await?;
+    let actual = compute_verifier(&state, auth_key, salt, Some(source_guard.clone())).await?;
     let matches: bool = actual.as_slice().ct_eq(&expected).into();
 
     let Some(user_id) = user_id.filter(|_| matches) else {
-        state.source_limiter.record_failure(&source);
         state.login_limiter.record_failure(
             &email,
             state.settings.login_max_failures,
@@ -838,6 +841,8 @@ pub async fn login(
         );
         return Err(ApiError::Unauthorized);
     };
+    // 鍵が合った。確かめる前に数えた送り元の失敗を戻す。
+    source_guard.succeeded();
     let device_name: String = req.device_name.chars().take(100).collect();
 
     // パスキーの有無の判定とセッションの作成を、同じ書き込みのトランザクションで行う。最初の

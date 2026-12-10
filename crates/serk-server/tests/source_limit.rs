@@ -98,7 +98,9 @@ fn bogus(i: usize) -> Value {
     )
 }
 
-#[tokio::test]
+// current_thread のランタイムでは、spawn した要求を順に 1 回ずつ進めるので、最初の要求の鍵の確かめが
+// 終わる前に、残りの要求が送り元の制限に達する（同時の数を確かめられる）。
+#[tokio::test(flavor = "current_thread")]
 async fn a_flood_of_concurrent_failed_logins_does_not_block_other_sources() {
     let app = app(Settings::for_tests()).await;
     let alice = account("alice@example.com");
@@ -126,7 +128,7 @@ async fn a_flood_of_concurrent_failed_logins_does_not_block_other_sources() {
     }
     let flood = statuses;
     assert_eq!(legit.await.unwrap(), StatusCode::OK);
-    // 洪水の送り元は、同時に 2 本までしか鍵の確かめに入れず、残りは 429（503 にはしない）。
+    // 洪水の送り元は、同時に 1 本までしか鍵の確かめに入れず、残りは 429（503 にはしない）。
     assert!(
         !flood.contains(&StatusCode::SERVICE_UNAVAILABLE),
         "{flood:?}"
@@ -136,7 +138,7 @@ async fn a_flood_of_concurrent_failed_logins_does_not_block_other_sources() {
             .iter()
             .filter(|s| **s == StatusCode::UNAUTHORIZED)
             .count()
-            <= 2,
+            <= 1,
         "{flood:?}"
     );
     assert!(flood.contains(&StatusCode::TOO_MANY_REQUESTS), "{flood:?}");

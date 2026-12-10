@@ -30,6 +30,8 @@ pub struct AppState {
     pub login_limiter: Arc<LoginLimiter>,
     /// 送り元ごとの、鍵の確かめの制限（#190）。
     pub source_limiter: Arc<source::SourceLimiter>,
+    /// 送り元ごとの、登録の試みの制限（ADR 0016 の 1-3）。
+    pub register_limiter: Arc<source::SourceLimiter>,
     /// 登録・ログインの Argon2id を同時に計算できる数。
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
     /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
@@ -101,6 +103,7 @@ impl AppState {
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
             source_limiter: Arc::new(source::SourceLimiter::default()),
+            register_limiter: Arc::new(source::SourceLimiter::default()),
             verifier_layers: Arc::new(layers),
             webauthn,
         })
