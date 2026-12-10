@@ -1,0 +1,4 @@
+{
+  "web": ["tailwindcss", "vite"],
+  "extension": ["tailwindcss", "wxt"]
+}

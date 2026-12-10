@@ -4,7 +4,8 @@ name: 依存の脆弱性
 #
 # - Rust（Cargo.lock）：cargo-audit が RustSec の advisory と照らす。無視する advisory は .cargo/audit.toml
 # - WebUI（web/）と Chrome 拡張（extension/）の npm のパッケージ（bun.lock）：bun audit。
-#   決まり（本番の依存はどの重さでも失敗、開発用は high 以上で失敗）と無視の一覧は scripts/bun-audit.sh
+#   決まり（配布物に入る依存はどの重さでも失敗、ほかの開発用の依存は high 以上で失敗）は scripts/bun-audit.mjs、
+#   無視の一覧は scripts/bun-audit-ignore.txt
 #
 # PR と main への push のほかに、毎日回す。依存を変えていなくても、新しく公開された advisory に気づくため。
 # poc/ は配らない試作なので、調べない。
@@ -41,6 +42,7 @@ jobs:
   npm:
     name: npm の依存（bun audit・${{ matrix.dir }}）
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -50,4 +52,4 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       # bun audit は bun.lock を読むので、bun install は要らない
       - name: bun audit
-        run: scripts/bun-audit.sh "${{ matrix.dir }}"
+        run: bun scripts/bun-audit.mjs "${{ matrix.dir }}"

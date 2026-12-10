@@ -1,0 +1,108 @@
+#!/usr/bin/env bun
+// npm 系の依存（bun.lock）の既知の脆弱性を調べる（#156）。
+//
+//   bun scripts/bun-audit.mjs <web|extension>
+//
+// - 配布物に入る依存：重さに関係なく、1 件でもあれば失敗する。本番の依存（bun audit --prod が数えるもの）と、
+//   コードがバンドルに入る開発用の依存（third-party/bundled-dev.json）がこれに当たる
+// - それ以外の開発用の依存：high と critical は失敗、moderate と low は警告だけにする
+// - bun audit そのものが失敗したとき（レジストリに届かないなど）は、脆弱性とは別のメッセージで失敗する
+//
+// 無視する advisory は scripts/bun-audit-ignore.txt に、理由と一緒に書く。
+// bun audit の --json は --ignore を見ず、重さを分けずに終了コード 1 を返すので、判定はここで行う。
+// 終了コードが 0 か 1 で、出力が JSON として読めたときだけ、監査ができたとみなす。
+
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const project = process.argv[2];
+if (!project) {
+  console.error("使い方：bun scripts/bun-audit.mjs <web|extension>");
+  process.exit(2);
+}
+const projectDir = join(ROOT, project);
+const inActions = Boolean(process.env.GITHUB_ACTIONS);
+
+function readIgnores() {
+  const file = join(ROOT, "scripts", "bun-audit-ignore.txt");
+  if (!existsSync(file)) return new Set();
+  const ids = new Set();
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    const id = line.replace(/#.*/, "").trim().split(/\s+/)[0];
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+function audit(extraArgs) {
+  const r = spawnSync("bun", ["audit", "--json", ...extraArgs], {
+    cwd: projectDir,
+    encoding: "utf8",
+    timeout: 5 * 60 * 1000,
+  });
+  let parsed = null;
+  if (r.status === 0 || r.status === 1) {
+    try {
+      parsed = JSON.parse(r.stdout);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const why = r.error ? String(r.error.message) : `終了コード ${r.status}`;
+    const cmd = ["bun audit", ...extraArgs].join(" ");
+    console.error(`${cmd} そのものが失敗しました（${why}）。脆弱性の有無は分かっていません`);
+    if (r.stderr) console.error(r.stderr.trim());
+    if (inActions) {
+      console.log(`::error title=bun audit（${project}）::bun audit そのものが失敗しました（${why}）。レジストリに届かないなどの理由で、脆弱性の有無を確かめられていません`);
+    }
+    process.exit(2);
+  }
+  return parsed;
+}
+
+function advisoryIds(a) {
+  const ids = [String(a.id)];
+  const m = /GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}/i.exec(a.url ?? "");
+  if (m) ids.push(m[0]);
+  return ids;
+}
+
+const ignores = readIgnores();
+const all = audit([]);
+const prod = audit(["--prod"]);
+const bundledDev = JSON.parse(readFileSync(join(ROOT, "third-party", "bundled-dev.json"), "utf8"))[project] ?? [];
+const shipped = new Set([...Object.keys(prod), ...bundledDev]);
+
+const failures = [];
+const warnings = [];
+let ignored = 0;
+for (const [pkg, advisories] of Object.entries(all)) {
+  for (const a of advisories) {
+    if (advisoryIds(a).some((id) => ignores.has(id))) {
+      ignored++;
+      continue;
+    }
+    const line = `${pkg}：${a.severity}：${a.title}（${a.vulnerable_versions}）${a.url}`;
+    if (shipped.has(pkg)) failures.push(`配布物に入る依存 ${line}`);
+    else if (a.severity === "high" || a.severity === "critical") failures.push(`開発用の依存 ${line}`);
+    else warnings.push(`開発用の依存 ${line}`);
+  }
+}
+
+console.log(`${project}：${Object.keys(all).length} 個のパッケージに advisory（無視 ${ignored} 件、失敗 ${failures.length} 件、警告 ${warnings.length} 件）`);
+for (const f of failures) {
+  console.log(`失敗：${f}`);
+  if (inActions) console.log(`::error title=bun audit（${project}）::${f}`);
+}
+for (const w of warnings) {
+  console.log(`警告：${w}`);
+  if (inActions) console.log(`::warning title=bun audit（${project}）::${w}`);
+}
+if (failures.length > 0) {
+  console.log("直し方：bun audit fix で上げられるか試す。上げられず影響も無いなら、理由を付けて scripts/bun-audit-ignore.txt に書く");
+  process.exit(1);
+}

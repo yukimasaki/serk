@@ -186,7 +186,8 @@ function licenseText(dir) {
 
 // バンドルにコードが入る devDependencies（ビルドの道具が出力に書き込むもの）。そのパッケージだけを数え、依存はたどらない。
 // 出力を見て確かめた：Tailwind の preflight（CSS）、WXT の content script のランタイム、Vite の modulepreload の polyfill
-const BUNDLED_DEV = { web: ["tailwindcss", "vite"], extension: ["tailwindcss", "wxt"] };
+// 一覧は third-party/bundled-dev.json に置き、脆弱性の検査（scripts/bun-audit.mjs）も同じ一覧を本番の依存として扱う
+const BUNDLED_DEV = readJson(join(ROOT, "third-party", "bundled-dev.json"));
 
 const MIT_TEXT = (author) => `MIT License
 
