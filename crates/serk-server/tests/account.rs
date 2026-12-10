@@ -876,7 +876,12 @@ fn owned_rows(table: &str) -> Option<&'static str> {
         // そのメールアドレスに宛てた未使用の招待（`users` を参照しないので、削除で消す。ADR 0016 の 5-1）。
         "invites" => "used_at IS NULL AND email = (SELECT email FROM users WHERE id = ?)",
         "vault_rotations" | "vault_rotation_items" | "vault_rotation_revisions" => BY_VAULT,
-        "server_settings" | "rate_limits" | "sqlite_sequence" | "_sqlx_migrations" => return None,
+        // 解錠のログインの challenge は、認証の前に作るのでアカウントに結び付かない（5 分で切れる）。
+        "server_settings"
+        | "rate_limits"
+        | "sqlite_sequence"
+        | "_sqlx_migrations"
+        | "passkey_unlock_challenges" => return None,
         other => panic!("テーブル {other} の持ち主を owned_rows に足してください"),
     })
 }

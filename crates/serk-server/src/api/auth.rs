@@ -959,7 +959,15 @@ pub async fn login(
     // セッションを作らない。ADR 0016 の 2-3）、ほかの失敗と同じ 401 にする。
     ensure_auth_epoch(&mut *tx, user_id, auth_epoch, ApiError::Unauthorized).await?;
     if crate::api::passkeys::passkey_count(&mut *tx, user_id).await? == 0 {
-        let tokens = insert_session(&state, &mut *tx, user_id, &device_name, None).await?;
+        let tokens = insert_session(
+            &state,
+            &mut *tx,
+            user_id,
+            &device_name,
+            None,
+            LoginInfo::AUTH_KEY,
+        )
+        .await?;
         tx.commit().await?;
         state.login_limiter.reset(&email);
         return Ok(SecretJsonResponse(tokens).into_response());
@@ -975,12 +983,46 @@ pub async fn login(
 /// 普通のセッションを作り、トークンを返す。
 ///
 /// `second_factor_at` は、2 つ目の要素を通って作るセッションなら、その時刻（ADR 0015 の 4）。
+/// セッションをどう始めたか（ADR 0017 の 4・6。`sessions.login_method`・`login_credential_id`）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoginInfo {
+    /// `auth_key`（Auth Key で始めた）か `passkey_prf`（PRF のパスキーだけで始めた）。
+    pub method: &'static str,
+    /// 始めるときに確かめたパスキー（`webauthn_credentials.id`）。復旧コードで始めた・パスキーを
+    /// 確かめていないなら `None`。
+    pub credential_id: Option<i64>,
+}
+
+impl LoginInfo {
+    pub(crate) const AUTH_KEY: Self = Self {
+        method: "auth_key",
+        credential_id: None,
+    };
+
+    /// Auth Key に加えて、パスキーで確かめて始めた。
+    pub(crate) fn with_passkey(credential_id: i64) -> Self {
+        Self {
+            method: "auth_key",
+            credential_id: Some(credential_id),
+        }
+    }
+
+    /// PRF のパスキーだけで始めた。
+    pub(crate) fn passkey_prf(credential_id: i64) -> Self {
+        Self {
+            method: "passkey_prf",
+            credential_id: Some(credential_id),
+        }
+    }
+}
+
 pub(crate) async fn insert_session<'e, E>(
     state: &AppState,
     executor: E,
     user_id: i64,
     device_name: &str,
     second_factor_at: Option<i64>,
+    login: LoginInfo,
 ) -> ApiResult<TokenResponse>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -991,8 +1033,8 @@ where
     sqlx::query(
         "INSERT INTO sessions (id, user_id, device_name, access_token_hash, access_expires_at,
                                refresh_token_hash, refresh_expires_at, created_at, last_used_at,
-                               second_factor_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               second_factor_at, login_method, login_credential_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(user_id)
@@ -1004,6 +1046,8 @@ where
     .bind(now)
     .bind(now)
     .bind(second_factor_at)
+    .bind(login.method)
+    .bind(login.credential_id)
     .execute(executor)
     .await
     .map_err(second_factor_refused)?;
@@ -1218,10 +1262,13 @@ pub async fn issue_extension_session(
             None => {}
         }
     }
+    // 元のセッションを始めたパスキーを写す（そのパスキーを消したら、拡張用のセッションも失効させる。
+    // ADR 0017 の 4）。
     sqlx::query(
         "INSERT INTO sessions (id, user_id, device_name, kind, access_token_hash, access_expires_at,
-                               refresh_token_hash, refresh_expires_at, created_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               refresh_token_hash, refresh_expires_at, created_at, last_used_at,
+                               login_credential_id)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, login_credential_id FROM sessions WHERE id = ?",
     )
     .bind(&session_id)
     .bind(user.user_id)
@@ -1233,6 +1280,7 @@ pub async fn issue_extension_session(
     .bind(tokens.refresh_expires_at)
     .bind(now)
     .bind(now)
+    .bind(&user.session_id)
     .execute(&mut *tx)
     .await?;
     for (vault_id, generation) in &scope {
@@ -1267,6 +1315,10 @@ pub struct SessionInfo {
     pub kind: String,
     pub created_at: i64,
     pub last_used_at: i64,
+    /// `auth_key`（Auth Key で始めた）か `passkey_prf`（PRF のパスキーだけで始めた。ADR 0017 の 4）。
+    pub login_method: String,
+    /// 始めるときに確かめたパスキー（`webauthn_credentials.id`）。無ければ `null`。
+    pub login_credential_id: Option<i64>,
     #[sqlx(skip)]
     pub current: bool,
 }
@@ -1277,7 +1329,8 @@ pub async fn list_sessions(
     user: AuthUser,
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut sessions: Vec<SessionInfo> = sqlx::query_as(
-        "SELECT id, device_name, kind, created_at, last_used_at FROM sessions
+        "SELECT id, device_name, kind, created_at, last_used_at, login_method, login_credential_id
+         FROM sessions
          WHERE user_id = ? AND revoked_at IS NULL AND refresh_expires_at > ?
          ORDER BY created_at",
     )
@@ -1371,7 +1424,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let tokens = insert_session(&state, &pool, 7, "test", None)
+        let tokens = insert_session(&state, &pool, 7, "test", None, LoginInfo::AUTH_KEY)
             .await
             .unwrap();
         let user = AuthUser {

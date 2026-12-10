@@ -29,6 +29,7 @@ use crate::api::auth::{
     verify_auth_key,
 };
 use crate::api::passkeys::{ensure_session, passkey_count};
+use crate::api::prf::{ensure_reauthenticated, reauthenticate_passkey_session};
 use crate::api::quota;
 use crate::api::vaults::byte_len;
 use crate::api::{ApiJson, SecretJson, SecretJsonResponse, validate_envelope, validate_id};
@@ -66,7 +67,7 @@ pub(crate) struct MasterRow {
     master_kdf_salt: Option<Vec<u8>>,
     pub(crate) key_hierarchy: i64,
     pub(crate) account_key_id: Option<String>,
-    wrapped_account_key: Option<String>,
+    pub(crate) wrapped_account_key: Option<String>,
     pub(crate) pending_account_key_id: Option<String>,
     pub(crate) pending_wrapped_account_key: Option<String>,
     pub(crate) pending_account_key_generation: Option<i64>,
@@ -81,7 +82,7 @@ impl MasterRow {
         })
     }
 
-    fn dto(&self) -> Option<MasterKdfDto> {
+    pub(crate) fn dto(&self) -> Option<MasterKdfDto> {
         use base64::Engine as _;
         let cost = self.cost()?;
         Some(MasterKdfDto {
@@ -192,7 +193,8 @@ pub struct VaultRewrap {
     pub wrapped_key: String,
 }
 
-#[derive(Debug, Deserialize)]
+// Debug を付けない（Auth Key を含みうるので、誤ってログに出さない）。
+#[derive(Deserialize)]
 pub struct SwitchMasterKdf {
     /// クライアントが見ている Master Key の世代。
     pub expected_generation: i64,
@@ -211,6 +213,9 @@ pub struct SwitchMasterKdf {
     /// 版 2：新しい Master Key で包んだ Account Key。
     #[serde(default)]
     pub wrapped_account_key: Option<String>,
+    /// パスキーだけで始めたセッション（ADR 0017 の 4）でだけ要る、今のパスワードの Auth Key。
+    #[serde(default, deserialize_with = "crate::api::passkeys::optional_secret")]
+    pub current_auth_key: Option<Zeroizing<String>>,
 }
 
 impl SwitchMasterKdf {
@@ -652,12 +657,17 @@ pub const SWITCH_BODY_LIMIT: usize = crate::api::vaults::MAX_VAULTS_PER_ACCOUNT 
 pub async fn switch_master_kdf(
     State(state): State<AppState>,
     user: AuthUser,
-    ApiJson(req): ApiJson<SwitchMasterKdf>,
+    SecretJson(req): SecretJson<SwitchMasterKdf, SWITCH_BODY_LIMIT>,
 ) -> ApiResult<Json<SwitchedMasterKdf>> {
     validate_rewraps(&req.vaults)?;
     req.hierarchy().validate()?;
+    // Master Key のラップを置き換えるので、パスキーだけで始めたセッションでは Auth Key も照らす
+    // （ADR 0017 の 4。開けないラップに置き換えて、マスターパスワードで開く道を壊させない）。
+    let epoch =
+        reauthenticate_passkey_session(&state, &user, req.current_auth_key.as_ref()).await?;
     // Vault の作成・ラップの更新と直列にする（ADR 0012 の 5-1。どれも書き込みのロックを最初に取る）。
     let mut tx = user.begin_write(&state).await?;
+    ensure_reauthenticated(&mut *tx, &user, epoch).await?;
     // 全 Vault のラップを置き換えるので、パスキーのあるアカウントには step-up を求める（盗んだアクセス
     // トークンだけで、でたらめのラップに置き換えて全データを読めなくさせない。#193、ADR 0015 の 4）。
     ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
@@ -1023,6 +1033,7 @@ pub async fn change_password(
         user.user_id,
         &device_name,
         second_factor_at,
+        crate::api::auth::LoginInfo::AUTH_KEY,
     )
     .await?;
     commit_and_checkpoint(&state, tx, "パスワードの変更").await?;
@@ -1191,13 +1202,28 @@ pub async fn get_account(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> ApiResult<Json<AccountInfo>> {
-    use base64::Engine as _;
     require_full_session(&user)?;
+    let (account_id, email, generation) = account_identity(&state, user.user_id).await?;
+    let passkeys = passkey_count(&state.pool, user.user_id).await?;
+    Ok(Json(AccountInfo {
+        account_id,
+        email,
+        master_key_generation: generation,
+        passkeys,
+    }))
+}
+
+/// アカウントの ID（`users.public_id` の base64url）、メールアドレス、Master Key の世代を読む。
+pub(crate) async fn account_identity(
+    state: &AppState,
+    user_id: i64,
+) -> ApiResult<(String, String, i64)> {
+    use base64::Engine as _;
     let read = || async {
         let row: Option<(Option<Vec<u8>>, String, i64)> = sqlx::query_as(
             "SELECT public_id, email, master_key_generation FROM users WHERE id = ?",
         )
-        .bind(user.user_id)
+        .bind(user_id)
         .fetch_optional(&state.pool)
         .await?;
         row.ok_or(ApiError::Unauthorized)
@@ -1209,21 +1235,19 @@ pub async fn get_account(
         (public_id, email, generation) = read().await?;
     }
     let public_id = public_id.ok_or(ApiError::internal("public_id がありません"))?;
-    let passkeys = passkey_count(&state.pool, user.user_id).await?;
-    Ok(Json(AccountInfo {
-        account_id: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_id),
+    Ok((
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_id),
         email,
-        master_key_generation: generation,
-        passkeys,
-    }))
+        generation,
+    ))
 }
 
 // ---------------------------------------------------------------------------
 // POST /account/key-hierarchy（ADR 0017 の 1）
 // ---------------------------------------------------------------------------
 
-/// `POST /account/key-hierarchy` の本文。
-#[derive(Debug, Deserialize)]
+/// `POST /account/key-hierarchy` の本文。Debug を付けない（Auth Key を含みうる）。
+#[derive(Deserialize)]
 pub struct SwitchKeyHierarchy {
     /// クライアントが見ている Master Key の世代。
     pub expected_generation: i64,
@@ -1239,6 +1263,9 @@ pub struct SwitchKeyHierarchy {
     /// `account_key_id` とパラメータに預けたラップとあわせて、そのユーザーの全 Vault（過不足なく）。
     #[serde(default)]
     pub vaults: Vec<VaultRewrap>,
+    /// パスキーだけで始めたセッション（ADR 0017 の 4）でだけ要る、今のパスワードの Auth Key。
+    #[serde(default, deserialize_with = "crate::api::passkeys::optional_secret")]
+    pub current_auth_key: Option<Zeroizing<String>>,
 }
 
 /// 版 2 への切り替えの応答。
@@ -1261,7 +1288,7 @@ pub struct SwitchedKeyHierarchy {
 pub async fn switch_key_hierarchy(
     State(state): State<AppState>,
     user: AuthUser,
-    ApiJson(req): ApiJson<SwitchKeyHierarchy>,
+    SecretJson(req): SecretJson<SwitchKeyHierarchy, SWITCH_BODY_LIMIT>,
 ) -> ApiResult<Json<SwitchedKeyHierarchy>> {
     require_full_session(&user)?;
     validate_rewraps(&req.vaults)?;
@@ -1271,7 +1298,11 @@ pub async fn switch_key_hierarchy(
         wrapped_account_key: Some(&req.wrapped_account_key),
     };
     hierarchy.validate()?;
+    // 第 2 段の切り替えと同じく、パスキーだけで始めたセッションでは Auth Key も照らす（ADR 0017 の 4）。
+    let epoch =
+        reauthenticate_passkey_session(&state, &user, req.current_auth_key.as_ref()).await?;
     let mut tx = user.begin_write(&state).await?;
+    ensure_reauthenticated(&mut *tx, &user, epoch).await?;
     // 第 2 段の切り替えと同じく、パスキーのあるアカウントには step-up を求める（#193）。
     ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     let generation = replace_master_key(

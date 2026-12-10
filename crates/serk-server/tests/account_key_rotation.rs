@@ -711,12 +711,40 @@ async fn passkeys_are_removed_and_step_up_counts_them_before_removal() {
         Value::Null
     );
 
+    // どのパスキーにも PRF のラップを置いておく（ADR 0017 の 6）
+    sqlx::query(
+        "UPDATE webauthn_credentials
+         SET prf_wrapped_account_key = 'w', prf_account_key_id = 'x', prf_enabled_at = 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
     // 1 つだけ消すと、復旧コードは残る
     let res = app
         .post(&a.token, ROTATION, begin_body(&a, &p, 2, &[k1]))
         .await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
     assert_eq!(res.body["passkeys"], 1);
+    // 残ったパスキーの PRF のラップは、古い Account Key を包むので消す（ADR 0019 の 2 の 4）。ほかの
+    // アカウントのラップは残る
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM webauthn_credentials w JOIN users u ON u.id = w.user_id
+             WHERE w.prf_wrapped_account_key IS NOT NULL AND u.email = 'passkeys@example.com'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM webauthn_credentials WHERE prf_wrapped_account_key IS NOT NULL"
+        )
+        .await,
+        1
+    );
     let token = res.body["session"]["access_token"]
         .as_str()
         .unwrap()
