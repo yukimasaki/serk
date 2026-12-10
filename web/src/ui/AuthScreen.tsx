@@ -308,6 +308,15 @@ function RegisterFlow({
       <section className={formClass} aria-labelledby={titleId} aria-busy="true">
         <FormTitle id={titleId}>アカウントを作成</FormTitle>
         {messages}
+        <FormActions
+          alt={
+            <Button type="button" variant="text" onClick={onSwitch}>
+              ログイン
+            </Button>
+          }
+        >
+          {null}
+        </FormActions>
       </section>
     );
   }
@@ -389,9 +398,12 @@ function RegisterFlow({
     <form className={formClass} onSubmit={next} aria-labelledby={titleId}>
       <FormTitle id={titleId}>アカウントを作成</FormTitle>
       {messages}
-      <EmailInput value={email} onChange={onEmailChange} />
-      <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="new-password" />
-      <PasswordInput label="マスターパスワード（確認）" value={confirm} onChange={setConfirm} autoComplete="new-password" />
+      {/* 確かめのあいだは入力を変えさせない（確かめる前の値で Secret Key の画面に進むため）。 */}
+      <fieldset disabled={preparing} className="contents">
+        <EmailInput value={email} onChange={onEmailChange} />
+        <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="new-password" />
+        <PasswordInput label="マスターパスワード（確認）" value={confirm} onChange={setConfirm} autoComplete="new-password" />
+      </fieldset>
       {error && <ErrorMessage>{error}</ErrorMessage>}
       <FormActions
         alt={

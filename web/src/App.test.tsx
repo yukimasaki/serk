@@ -174,6 +174,7 @@ describe("App", () => {
     const checks = () => server.requests.filter((r) => r.path.endsWith("/auth/registration-params")).length;
     const before = checks();
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(screen.getByLabelText("マスターパスワード")).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
     const shown = (await screen.findByTestId("secret-key")).textContent;
     expect(checks() - before).toBe(1);
