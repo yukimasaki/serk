@@ -164,10 +164,15 @@ export class KeyringHost {
       case "open_vault": {
         // 前の Vault Key を捨ててから開き直す。開けなければ `false`（その Vault は復号できない）。
         // ローテーション中の新しい鍵は残す（切り替えの応答の確かめに要る。ADR 0013）。
+        // 鍵の階層の版 2（Account Key を開いた鍵束）では Account Key で、版 1 では Master Key で開く。
         const [vaultId, keyEpoch, wrapped] = args as [string, number, string];
         keyring.close_vault(vaultId);
         try {
-          keyring.unlock_vault(vaultId, BigInt(keyEpoch), wrapped);
+          if (keyring.account_key_id() !== undefined) {
+            keyring.unlock_vault_with_account_key(vaultId, BigInt(keyEpoch), wrapped);
+          } else {
+            keyring.unlock_vault(vaultId, BigInt(keyEpoch), wrapped);
+          }
           return true;
         } catch {
           return false;
@@ -196,7 +201,24 @@ export class KeyringHost {
         keyring.forget_vault(args[0] as string);
         return undefined;
       case "create_vault_key":
-        return keyring.create_vault_key(args[0] as string);
+        // 版 2 では新しい Vault Key を Account Key で包む（ADR 0017 の 1）。
+        return keyring.account_key_id() !== undefined
+          ? keyring.create_vault_key_with_account_key(args[0] as string)
+          : keyring.create_vault_key(args[0] as string);
+      case "unlock_account_key": {
+        // Master Key で包んだ Account Key を開いて鍵束に入れる（鍵の階層の版 2）。開けなければ例外。
+        const [accountKeyId, wrapped] = args as [string, string];
+        keyring.unlock_account_key_with_master(accountKeyId, wrapped);
+        return undefined;
+      }
+      case "account_key_id":
+        return keyring.account_key_id() ?? null;
+      case "wrap_account_key_for": {
+        // 開いてある Account Key を、別の鍵束（第 2 段の切り替えの候補）の Master Key で包む。
+        // 包んだものを開き直して元の鍵と一致することを、Rust の側で確かめてある。
+        const candidate = this.keyring(args[0] as number);
+        return keyring.wrap_account_key_for(candidate);
+      }
       case "encrypt_vault_metadata": {
         const [vaultId, json] = args as [string, Uint8Array];
         try {

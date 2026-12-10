@@ -34,7 +34,7 @@ import {
   recordAccount,
   type AccountConfirmation,
 } from "@web/vault/accountRecords";
-import { COST_LOWERED, COST_OUT_OF_RANGE, UserError, readMasterState } from "@web/vault/kdfState";
+import { COST_LOWERED, COST_OUT_OF_RANGE, UserError, readMasterState, type AccountKeyRef } from "@web/vault/kdfState";
 import { KnownRevisions } from "@web/vault/knownRevisions";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
@@ -137,6 +137,8 @@ const DEFAULT_APPROVAL_INTERVAL_SECS = 5;
 const SESSION_APPROVAL = "approvalSince";
 export const SESSION_EXPIRED = "セッションの期限が切れました。ログインし直してください。";
 export const WRONG_PASSWORD = "マスターパスワードか Secret Key が正しくありません。";
+/** ログインは通ったが、Account Key を開けなかった（サーバの値が壊れているか、ほかの端末の変更と行き違った）。 */
+export const ACCOUNT_KEY_UNOPENED = "鍵を開けませんでした。もう一度お試しください。";
 export const KEY_ROTATED = "別の端末で Vault の鍵が変更されました。";
 export const ROLLBACK = "サーバが古いデータを返しました。";
 export const VAULT_MISSING = "選んだ Vault が見つかりません。";
@@ -851,6 +853,15 @@ export class Controller {
     return this.keyring?.has_vault(vaultId) ?? false;
   }
 
+  /**
+   * 鍵束が Master Key か Account Key を持っているか（テストで、選んだ Vault を開いたあとに両方を捨てた
+   * ことを確かめる。ADR 0014 の 2、ADR 0017 の 1）。
+   */
+  holdsAccountOrMasterKey(): boolean {
+    const keyring = this.keyring ?? this.selecting?.keyring;
+    return !!keyring && (keyring.has_master_key() || keyring.account_key_id() !== undefined);
+  }
+
   // ---- 表示 ----
 
   status(): Status {
@@ -1070,6 +1081,9 @@ export class Controller {
         return;
       }
       keyring = buildKeyring(stage, master.kdf);
+      // 鍵の階層の版 2 では、Vault Key を開く前に Account Key を開く（ADR 0017 の 1）。Account Key は、
+      // 選んだ Vault を開いたあと Master Key と一緒に捨てる（`drop_master`）。
+      if (!openAccountKey(keyring, master.account)) throw new UserError(ACCOUNT_KEY_UNOPENED);
       const account: StoredAccount = {
         ...identity,
         kdf,
@@ -1434,6 +1448,9 @@ export class Controller {
         throw new UserError(COST_LOWERED);
       }
       temp = buildKeyring(stage, master.kdf);
+      // 版 2：今の世代の Master Key で包んだ Account Key を開く。ロックの解除ではサーバに Auth Key を
+      // 送らないので、開けなければパスワードか Secret Key が違う。
+      if (!openAccountKey(temp, master.account)) throw new UserError(WRONG_PASSWORD);
       const known = await this.openKnown(account);
       const states = new Map<string, VaultView["state"]>();
       const names = new Map<string, VaultLabel | null>();
@@ -1464,7 +1481,7 @@ export class Controller {
         epochs.set(id, v.key_epoch);
         names.set(id, decryptLabel(temp, v));
       }
-      // すべての Vault の鍵が開けなかった（どれも同じ Master Key で包んである）。
+      // すべての Vault の鍵が開けなかった（どれも同じ Master Key、版 2 では同じ Account Key で包んである）。
       if (epochs.size === 0 && failed > 0) throw new UserError(WRONG_PASSWORD);
       // パスワードを確かめられる Vault が 1 つも無い（どれも削除されたか、巻き戻されている）。
       if (epochs.size === 0) throw new UserError(NO_VAULT);
@@ -2004,13 +2021,31 @@ function isKeyRollback(known: KnownRevisions, v: ServerVault): boolean {
 }
 
 /**
- * Master Key を持つ鍵束で、Vault Key を開く。確認済みの鍵の世代より古ければ開かない。
- * 開けたら（AAD の検証を通ったら）、その世代を確認済みの基準に足す。
+ * 鍵の階層の版 2 なら、Master Key で包んだ Account Key を開いて鍵束に入れる（ADR 0017 の 1）。
+ * 版 1（`account` が `null`）では何もしない。開けなければ `false`。
+ */
+function openAccountKey(keyring: Keyring, account: AccountKeyRef | null): boolean {
+  if (account === null) return true;
+  try {
+    keyring.unlock_account_key_with_master(account.id, account.wrapped);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Master Key を持つ鍵束で、Vault Key を開く（版 2 では Account Key で）。確認済みの鍵の世代より古ければ
+ * 開かない。開けたら（AAD の検証を通ったら）、その世代を確認済みの基準に足す。
  */
 function openVault(keyring: Keyring, known: KnownRevisions, v: ServerVault): boolean {
   if (isKeyRollback(known, v)) return false;
   try {
-    keyring.unlock_vault(v.id, BigInt(v.key_epoch), v.wrapped_key);
+    if (keyring.account_key_id() !== undefined) {
+      keyring.unlock_vault_with_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
+    } else {
+      keyring.unlock_vault(v.id, BigInt(v.key_epoch), v.wrapped_key);
+    }
   } catch {
     return false;
   }
