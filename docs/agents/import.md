@@ -48,7 +48,7 @@ serk login --server https://serk.example.com --email dev@example.com    # 利用
 流す順は次のとおりです。
 
 ```sh
-serk vault list                                          # 1. serk の Vault（入れる先）
+serk vault list --json                                   # 1. serk の Vault（入れる先）
 serk import 1password --list --json                      # 2. 1Password の保管庫（値は読まない）
 # 3. 利用者に、取り込む保管庫と入れる先の Vault を選んでもらう
 serk import 1password --map "<保管庫>=<Vault の ID>" \
@@ -64,10 +64,10 @@ mkdir -p -m 700 ~/serk-import && chmod 700 ~/serk-import
 
    - 利用者の端末で `op` にサインインしているなら（`op vault list` が通るなら）、`op` から直接読む。書き出しのファイルを作らずに済む。WSL で Windows の `op.exe` だけを入れていても、serk が `op.exe` を呼ぶ
    - `op` を使っていなければ、1Password の「データをエクスポート」で 1PUX（`.1pux`）を書き出してもらい、Bitwarden と同じく `~/serk-import` に置く（下の 4 の 2 と同じ扱い。暗号化されていない）。このときは、下のコマンドの `1password` のあとに `~/serk-import/<ファイル>.1pux` を付ける
-1. serk の Vault を確かめる。1 行に 1 つ、ID・名前・アイテム数・高機密の印がタブ区切りで出る
+1. serk の Vault を確かめる。`{"vaults":[{"id":…,"name":…,"items":<件数>,"sensitive":…}]}` の形で出る。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す
 
 ```sh
-serk vault list
+serk vault list --json
 ```
 
 2. 1Password の保管庫の一覧を出す。値は読まない（`op` では `op item list` だけを呼ぶ）
@@ -82,7 +82,7 @@ serk import 1password ~/serk-import/<ファイル>.1pux --list --json    # 1PUX 
 3. 2 つの一覧を利用者に見せ、選んでもらう
    - 1Password の保管庫は、名前（`name`）、アイテム数（`items`）、取り込める数（`importable`）、取り込めない種類とその数（`unsupported`。クレジットカード・個人情報など）、アーカイブしたアイテムの数（`archived`。1PUX のときだけ）を表にする
    - 保管庫ごとに、入れる先の serk の Vault か「取り込まない」を選んでもらう。選ばなかった保管庫は取り込まない。全部をまとめて取り込む既定は無い
-   - 新しい Vault が要るなら、利用者の了承を得て `serk vault create <名前>` を流し、`serk vault list` で ID を確かめる
+   - 新しい Vault が要るなら、利用者の了承を得て `serk vault create <名前>` を流し、`serk vault list --json` で `id` を確かめる
 4. 取り込む。保管庫ごとに `--map "<1Password の保管庫>=<serk の Vault の ID>"` を付ける。Vault は名前が重なることがあるので ID で指す。1Password の保管庫は名前で指し、同じ名前の保管庫が 2 つあれば一覧の `id` を使う。`--ref-map` には、所有者だけが読めるフォルダの、まだ無いファイルのパスを渡す
 
 ```sh
@@ -92,6 +92,7 @@ serk import 1password --map "Private=<Vault の ID>" --map "Engineering=<Vault �
 
 5. 結果の JSON を利用者に見せる。値は出ない
    - Vault ごとに、作った件数（`created`）、タイトルを変えたアイテム（`renamed`）、取り込めなかったアイテム（`skipped`）、注意（`warnings`）が並ぶ
+   - 取り込んだタイトルがあるかは、`serk item list --vault <Vault の ID> --json` の `items` の `title` で確かめる（フィールドの値は入らない）。一覧には前からあったアイテムも入るので、件数は取り込みの結果の `created` で伝える
    - `error` があるか、`unread`（中身を読めなかったアイテムの数）が 1 以上か、終了コードが 0 でなければ、途中までしか取り込めていない。原因を直して同じコマンドを流し直す（作ったアイテムは飛ばす）。流し直すときは `--ref-map` に別のファイル名を渡す（対応表には、その回に作ったアイテムだけが載る。既にあるファイルを渡すと、何も書き込まずに止まる）
    - 「取り込めなかったアイテム」と「注意」を、4 の 7 と同じく 1 件ずつ利用者に確かめる。1Password の添付ファイル、パスキー、アーカイブしたアイテム、ほかのアイテムへのリンクは移らない。`op` から読んだウェブサイトの URL は、自動入力の候補にしない text のフィールドで入る
 6. `.env` やテンプレートの `op://…` を `serk://…` に置き換える
