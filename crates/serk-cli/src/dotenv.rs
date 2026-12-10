@@ -333,11 +333,16 @@ fn entry_value(value: &str, spaced: bool) -> Result<&str, Problem> {
             if quote == '"' && inner.contains('\\') {
                 return Err(Problem::EscapeInDoubleQuotes);
             }
-            if quote == '\'' && !inner.contains('\r') {
-                // 単一引用符の中の LF の改行と `"` は、どの読み手もそのまま読む。
+            if !inner.contains('\r') {
+                // 引用符の中の LF の改行（と単一引用符の中の `"`）は、どの読み手もそのまま読む。
+                let mode = if quote == '\'' {
+                    Mode::SingleQuoted
+                } else {
+                    Mode::Write
+                };
                 inner
                     .split('\n')
-                    .try_for_each(|line| check(line, Mode::SingleQuoted))
+                    .try_for_each(|line| check(line, mode))
                     .map_err(Problem::Value)?;
                 return Ok(inner);
             }
@@ -614,7 +619,7 @@ mod tests {
     fn parse_reads_values_that_all_readers_agree_on() {
         let text = "\u{feff}# comment\r\n\r\nexport A=plain value  # c\r\nB='single # kept'\n\
                     C=\"double\" # c\nD=\nE=''\nF= # unset\nG=a\\b\nH=it's\nDIR=C:\\data\\\nexport =ok\nexport  X=''\n\
-                    KEY='-----BEGIN-----\nabc\n-----END-----'\nJSON='{\"a\":1}'\n";
+                    KEY='-----BEGIN-----\nabc\n-----END-----'\nCERT=\"-----BEGIN-----\nabc\n-----END-----\"\nJSON='{\"a\":1}'\n";
         assert_eq!(
             parsed(text),
             [
@@ -630,6 +635,7 @@ mod tests {
                 ("export", "ok"),
                 ("X", ""),
                 ("KEY", "-----BEGIN-----\nabc\n-----END-----"),
+                ("CERT", "-----BEGIN-----\nabc\n-----END-----"),
                 ("JSON", "{\"a\":1}"),
             ]
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -663,7 +669,11 @@ mod tests {
             ("A=SECRET#VALUE\n", 1, Problem::Hash),
             ("A=#SECRETVALUE\n", 1, Problem::Hash),
             ("A=pre$SECRETVALUE\n", 1, Problem::Value(Unsafe::Expansion)),
-            ("A=\"SECRET\nVALUE\"\n", 1, Problem::Value(Unsafe::Newline)),
+            (
+                "A=\"SECRET\r\nVALUE\"\n",
+                1,
+                Problem::Value(Unsafe::Newline),
+            ),
             ("A='SECRET\r\nVALUE'\n", 1, Problem::Value(Unsafe::Newline)),
             ("A='SECRET\n$VALUE'\n", 1, Problem::Value(Unsafe::Expansion)),
             ("A=SECRET\"VALUE\n", 1, Problem::Value(Unsafe::DoubleQuote)),
