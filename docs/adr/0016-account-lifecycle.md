@@ -107,7 +107,7 @@ CLI（`serk register`）も WebUI も、Secret Key を作って表示し、利�
 そのあと、サーバは 1 つの書き込みのトランザクション（SQLite は `BEGIN IMMEDIATE`、PostgreSQL は `users` の行の `FOR UPDATE`）で次を行う。
 
 1. 検証子の層の並びが、計算に使ったものと同じかを確かめる（`ensure_layers_current`。登録と同じ。違えば 503 `server_outdated`）。`auth_epoch` が照らし直したときの値のままかを確かめる（2-3）
-2. ADR 0012 の 5 節と同じ照合：`expected_generation`、保留中のローテーション（409 `rotation_pending`）、Vault の集合と `generation`・`version`・`key_epoch`、預けたラップ
+2. ADR 0012 の 5 節と同じ照合：`expected_generation`、保留中のローテーション（409 `rotation_pending`）、Vault の集合と `generation`・`version`・`key_epoch`、預けたラップ。鍵の階層の版 2（ADR 0017 の 1）のアカウントでは、Vault のラップを置き換えず `users.wrapped_account_key` だけを置き換えるので、`expected_generation` と `account_key_id` だけを照らし、保留中のローテーションと Vault の集合と預けたラップは照らさない（ADR 0017 の 1 の 2026-12-10 の追記、#163）
 3. 全 Vault の `wrapped_key` を置き換え、Vault ごとに変更番号を進める（ADR 0012 の 5 節）
 4. 第 2 段のパラメータを書き、`master_key_generation` を 1 増やす
 5. ロックの前に計算した新しい検証子と `verifier_salt` を書き、`auth_epoch` を 1 増やす
