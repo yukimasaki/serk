@@ -24,8 +24,9 @@ describe("importCommands", () => {
     expect(lines.slice(1)).toEqual([
       "serk status",
       "serk import 1password --list",
-      "serk import 1password --map '<1Password の保管庫>=uHDZb1UW9G1srXDbW9c5AQ'",
-      "serk import 1password '<1PUX のファイル>' --map '<1Password の保管庫>=uHDZb1UW9G1srXDbW9c5AQ'",
+      "serk import 1password --map '<1Password の保管庫>=uHDZb1UW9G1srXDbW9c5AQ' --ref-map '<対応表のファイル>'",
+      "serk import 1password '<1PUX のファイル>' --list",
+      "serk import 1password '<1PUX のファイル>' --map '<1Password の保管庫>=uHDZb1UW9G1srXDbW9c5AQ' --ref-map '<対応表のファイル>'",
       "serk import bitwarden '<書き出したファイル>' --vault uHDZb1UW9G1srXDbW9c5AQ",
       "serk import env .env --vault uHDZb1UW9G1srXDbW9c5AQ --title '<タイトル>'",
     ]);

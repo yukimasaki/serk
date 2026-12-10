@@ -43,14 +43,19 @@ serk login --server https://serk.example.com --email dev@example.com    # 利用
 serk vault list                                          # 1. serk の Vault（入れる先）
 serk import 1password --list --json                      # 2. 1Password の保管庫（値は読まない）
 # 3. 利用者に、取り込む保管庫と入れる先の Vault を選んでもらう
-serk import 1password --map "<保管庫>=<Vault の ID>" … \
-  --ref-map ~/serk-import/op-refs.tsv --json             # 4. 選んだ保管庫だけを取り込む
+serk import 1password --map "<保管庫>=<Vault の ID>" \
+  --ref-map ~/serk-import/op-refs.tsv --json             # 4. 選んだ保管庫だけを取り込む（保管庫ごとに --map を繰り返す）
 # 5. 結果を見せる　6. op:// を serk:// に置き換える
 ```
 
-0. 読み元を決める
+0. 読み元を決め、対応表を置く所有者だけが読めるフォルダを作る（`op` から読むときも作る）
+
+```sh
+mkdir -p -m 700 ~/serk-import && chmod 700 ~/serk-import
+```
+
    - 利用者の端末で `op` にサインインしているなら（`op vault list` が通るなら）、`op` から直接読む。書き出しのファイルを作らずに済む。WSL で Windows の `op.exe` だけを入れていても、serk が `op.exe` を呼ぶ
-   - `op` を使っていなければ、1Password の「データをエクスポート」で 1PUX（`.1pux`）を書き出してもらい、Bitwarden と同じく `~/serk-import` に置く（下の 4 の 1・2 と同じ扱い。暗号化されていない）。このときは、下のコマンドの `1password` のあとに `~/serk-import/<ファイル>.1pux` を付ける
+   - `op` を使っていなければ、1Password の「データをエクスポート」で 1PUX（`.1pux`）を書き出してもらい、Bitwarden と同じく `~/serk-import` に置く（下の 4 の 2 と同じ扱い。暗号化されていない）。このときは、下のコマンドの `1password` のあとに `~/serk-import/<ファイル>.1pux` を付ける
 1. serk の Vault を確かめる。1 行に 1 つ、ID・名前・アイテム数・高機密の印がタブ区切りで出る
 
 ```sh
@@ -83,8 +88,8 @@ serk import 1password --map "Private=<Vault の ID>" --map "Engineering=<Vault �
    - 「取り込めなかったアイテム」と「注意」を、4 の 7 と同じく 1 件ずつ利用者に確かめる。1Password の添付ファイル、パスキー、アーカイブしたアイテム、ほかのアイテムへのリンクは移らない。`op` から読んだウェブサイトの URL は、自動入力の候補にしない text のフィールドで入る
 6. `.env` やテンプレートの `op://…` を `serk://…` に置き換える
    - 対応表（`--ref-map` のファイル。1 行に `op://…` と `serk://…` をタブ区切りで 1 組）を見て、置き換える箇所を利用者に見せ、了承を得てから書き換える
-   - `op run --env-file` は `serk run --env-file` に、`op inject` は `serk inject` に置き換える
    - 対応表に無い参照は置き換えずに利用者に伝える。保管庫やアイテムを ID で書いていた参照、同じ `op://…` が 2 つ以上のアイテムを指す参照（結果の `ref_map.ambiguous`）が当たる。`--list` の `id` と照らして、どのアイテムかを利用者に確かめる
+   - `op run --env-file` を `serk run --env-file` に、`op inject` を `serk inject` に替えるのは、そのファイルの `op://…` がすべて `serk://…` に置き換わってから（`grep -n 'op://' <ファイル>` で何も出ないことを確かめる）。`op://…` が残ったまま替えると、`serk run` はその参照を文字のままアプリに渡し、`serk inject` は展開しない
 7. 1PUX を使ったときは、4 の 8 と同じく、利用者の了承を得て書き出したファイルを削除する。書き換えが済んだら、対応表も削除する
 
 取り込むもの・取り込まないものの一覧は [README](../../README.md#4-cli-で読む) にあります。
