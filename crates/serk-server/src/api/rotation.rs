@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
-use crate::api::account::check_wrapping_key;
+use crate::api::account::{WrapWrite, check_wrapping_key};
 use crate::api::auth::{AuthUser, new_token};
 use crate::api::items::MAX_ITEM_ENVELOPE_LEN;
 use crate::api::vaults::{byte_len, fetch_vault, vault_pk};
@@ -148,6 +148,7 @@ pub async fn begin(
     let account_key_id = check_wrapping_key(
         &mut tx,
         user.user_id,
+        WrapWrite::BeginRotation,
         req.master_key_generation,
         req.key_hierarchy,
         req.account_key_id.as_deref(),
@@ -371,11 +372,15 @@ pub async fn commit(
     // - 版 1 で始めたもの（`account_key_id` が NULL）：Master Key の世代で照らす（第 2 段の切り替えは
     //   保留中のローテーションがあれば断るので、通常は起きない。ADR 0012 の 5-2）
     // - 版 2 で始めたもの：Account Key の ID で照らす。Master Key の世代は照らさない（パスワードの変更や
-    //   第 2 段の切り替えのあとも、Account Key でラップした鍵は開ける。ADR 0017 の 1）
+    //   第 2 段の切り替えのあとも、Account Key でラップした鍵は開ける。ADR 0017 の 1）。Account Key の
+    //   作り直しのあいだは保留の ID と、作り直しの外では今の ID と照らす（ADR 0019 の 3）
     let same_master: bool = sqlx::query_scalar(
         "SELECT CASE WHEN r.account_key_id IS NULL
                      THEN r.master_key_generation = u.master_key_generation
                           AND u.key_hierarchy = 1
+                     WHEN u.pending_account_key_id IS NOT NULL
+                     THEN r.account_key_id = u.pending_account_key_id
+                          AND u.pending_account_key_generation = u.master_key_generation
                      ELSE u.account_key_id IS NOT NULL AND r.account_key_id = u.account_key_id END
          FROM vault_rotations r JOIN users u ON u.id = ? WHERE r.vault_pk = ?",
     )
@@ -428,12 +433,14 @@ pub async fn commit(
     .bind(vpk)
     .execute(&mut *tx)
     .await?;
-    // 最後に Vault の行（新しいラップ済み鍵）を、最後の番号で置き換える。
+    // 最後に Vault の行（新しいラップ済み鍵）を、最後の番号で置き換える。ラップに使った Account Key の
+    // ID（版 1 なら NULL）も、始めたときに記録したものにする（ADR 0019 の 3）。
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     sqlx::query(
         "UPDATE vaults
          SET wrapped_key = ?, encrypted_metadata = ?, key_epoch = ?, data_bytes = ?,
-             version = ?, sync_cursor = ?, updated_at = ?
+             version = ?, sync_cursor = ?, updated_at = ?,
+             account_key_id = (SELECT account_key_id FROM vault_rotations WHERE vault_pk = ?)
          WHERE pk = ?",
     )
     .bind(&p.wrapped_key)
@@ -443,6 +450,7 @@ pub async fn commit(
     .bind(seq)
     .bind(seq)
     .bind(now_ms())
+    .bind(vpk)
     .bind(vpk)
     .execute(&mut *tx)
     .await?;

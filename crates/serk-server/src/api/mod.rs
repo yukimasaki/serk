@@ -1,6 +1,7 @@
 //! `/api/v1` 配下の JSON API。
 
 pub mod account;
+pub mod account_key;
 pub mod auth;
 pub mod items;
 pub mod login;
@@ -50,6 +51,14 @@ pub fn router() -> Router<AppState> {
             post(account::stage_key_hierarchy_vaults)
                 .delete(account::clear_key_hierarchy_staged_vaults)
                 .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
+            "/account/account-key/rotation",
+            post(account_key::begin).delete(account_key::abort),
+        )
+        .route(
+            "/account/account-key/rotation/finalize",
+            post(account_key::finalize),
         )
         .route(
             "/account",
