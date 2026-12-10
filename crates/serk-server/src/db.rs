@@ -39,6 +39,64 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     Ok(pool)
 }
 
+/// 既にある DB を、作らずに、migration も当てずに開く（管理者のサブコマンド用）。
+///
+/// サーバの起動（[`connect`]）と違い、ファイルが無ければ作らずに止め（接続先の打ち間違いで空の DB を
+/// 作らない）、当たっていない migration があっても当てずに止める（動いているサーバより新しい版の
+/// バイナリで、サーバが動いたまま migration をかけない）。インメモリ DB は開かない。
+pub async fn connect_existing(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    let DbTarget::File(mut file) = DbTarget::parse(database_url)? else {
+        return Err(config_error(
+            "インメモリ DB は、管理のコマンドでは開けません（サーバのプロセスの中にしか無いため）",
+        ));
+    };
+    file.create = false;
+    if !file.path.is_file() {
+        return Err(config_error(&format!(
+            "DB のファイルがありません：{}（SERK_DATABASE_URL を確かめてください）",
+            file.path.display()
+        )));
+    }
+    file.prepare().map_err(sqlx::Error::Io)?;
+    let pool = SqlitePoolOptions::new()
+        .connect_with(file.options())
+        .await?;
+    restrict_permissions(&file.path, false).map_err(sqlx::Error::Io)?;
+    ensure_migrated(&pool).await?;
+    Ok(pool)
+}
+
+/// DB に当たっている migration が、このバイナリの migration と過不足なく同じかを確かめる。
+///
+/// 当たっていないもの・失敗したもの・中身（チェックサム）が違うもの・このバイナリが知らないもの
+/// （サーバのほうが新しい）があれば止める。
+pub async fn ensure_migrated(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let applied: Vec<(i64, Vec<u8>, bool)> =
+        sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .map_err(|_| {
+                config_error("DB に migration の記録がありません（サーバを一度起動してください）")
+            })?;
+    let known: Vec<(i64, &[u8])> = MIGRATOR
+        .iter()
+        .filter(|m| m.migration_type.is_up_migration())
+        .map(|m| (m.version, m.checksum.as_ref()))
+        .collect();
+    let matches = applied.len() == known.len()
+        && applied
+            .iter()
+            .zip(&known)
+            .all(|((v, sum, ok), (kv, ksum))| *ok && v == kv && sum.as_slice() == *ksum);
+    if matches {
+        Ok(())
+    } else {
+        Err(config_error(
+            "DB の migration が、このバイナリと合いません。動いているサーバと同じ版の serk-server で実行してください",
+        ))
+    }
+}
+
 /// インメモリ DB の接続設定。
 fn memory_options() -> Result<SqliteConnectOptions, sqlx::Error> {
     Ok(SqliteConnectOptions::from_str("sqlite::memory:")?
@@ -969,6 +1027,16 @@ const MAX_USER_ID_KEY: &str = "max_user_id";
 /// まだ誰も登録していない）では、今ある行から始める。消したアカウントの `id` を使い直さないので、
 /// アカウントを消して登録し直しても、古い要求が新しいアカウントに当たらない。
 pub async fn next_user_id(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx::Error> {
+    let next = used_user_id_max(tx)
+        .await?
+        .checked_add(1)
+        .ok_or_else(|| config_error("users.id が上限に達しました"))?;
+    write_setting(tx, MAX_USER_ID_KEY, &next.to_be_bytes()).await?;
+    Ok(next)
+}
+
+/// これまでに使った最大の `users.id`（記録と、今ある行の最大の大きいほう）。
+async fn used_user_id_max(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx::Error> {
     let recorded = read_setting(tx, MAX_USER_ID_KEY)
         .await?
         .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
@@ -976,12 +1044,86 @@ pub async fn next_user_id(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx:
     let existing: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM users")
         .fetch_one(&mut **tx)
         .await?;
-    let next = recorded
-        .max(existing)
-        .checked_add(1)
-        .ok_or_else(|| config_error("users.id が上限に達しました"))?;
-    write_setting(tx, MAX_USER_ID_KEY, &next.to_be_bytes()).await?;
-    Ok(next)
+    Ok(recorded.max(existing))
+}
+
+// ---------------------------------------------------------------------------
+// アカウントの削除（ADR 0016 の 4-2・5）
+// ---------------------------------------------------------------------------
+
+/// アカウントの行を消す（書き込みのトランザクションの中で呼ぶ）。
+///
+/// `users` を参照するテーブルは、どれも `ON DELETE CASCADE`（`foreign_keys` を有効にしてある）なので、
+/// セッション・Vault・アイテム・履歴・墓標・一時保存・パスキー・復旧コード・保留中のログインなどは
+/// この 1 文で消える。`secure_delete` で、消した行の中身は DB ファイルの中でゼロになる。呼ぶ側は
+/// 同じトランザクションで [`mark_wal_pending`] を記録し、コミットのあとに WAL を切り詰める。
+///
+/// 招待（段取り 2）を入れるときは、そのメールアドレスに宛てた未使用の招待もここで消す（招待の行は
+/// `users` を参照しないので連鎖では消えない）。
+pub async fn delete_user(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+) -> Result<(), sqlx::Error> {
+    // 消す前に、使った最大の `id` を記録する。0009 より前から使っていて、そのあと誰も登録していない
+    // DB には記録が無いので、いちばん大きい `id` の行を消すと、次の登録が同じ `id` を使い直して
+    // しまう（ADR 0016 の 2-3）。
+    let max = used_user_id_max(tx).await?.max(user_id);
+    write_setting(tx, MAX_USER_ID_KEY, &max.to_be_bytes()).await?;
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// 管理者の削除のサブコマンドで、確認の前に出すアカウント。
+#[derive(Debug, Clone)]
+pub struct AccountRef {
+    pub id: i64,
+    /// 外向きの ID（`users.public_id`）。0009 より前の行で、まだ埋めていなければ `None`。
+    pub public_id: Option<Vec<u8>>,
+    pub email: String,
+}
+
+/// 正規化したメールアドレスで、アカウントを引く。
+pub async fn find_account(
+    pool: &SqlitePool,
+    email: &str,
+) -> Result<Option<AccountRef>, sqlx::Error> {
+    let row: Option<(i64, Option<Vec<u8>>, String)> =
+        sqlx::query_as("SELECT id, public_id, email FROM users WHERE email = ?")
+            .bind(email)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(id, public_id, email)| AccountRef {
+        id,
+        public_id,
+        email,
+    }))
+}
+
+/// 管理者の削除（ADR 0016 の 4-2）。確認したときの `id`・`public_id`・メールアドレスがどれも今の行と
+/// 同じときだけ消す（確認のあいだに対象がメールアドレスを変え、別の人が元のアドレスで登録しても、
+/// 別のアカウントを消さない）。消したら `true`。消したあと WAL を切り詰める（切り詰められなければ
+/// 印が残り、サーバの起動と定期処理が切り詰め直す）。
+pub async fn delete_confirmed_account(
+    pool: &SqlitePool,
+    account: &AccountRef,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = begin_write(pool).await?;
+    let current: Option<(Option<Vec<u8>>, String)> =
+        sqlx::query_as("SELECT public_id, email FROM users WHERE id = ?")
+            .bind(account.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if current != Some((account.public_id.clone(), account.email.clone())) {
+        return Ok(false);
+    }
+    delete_user(&mut tx, account.id).await?;
+    mark_wal_pending(&mut tx).await?;
+    tx.commit().await?;
+    checkpoint_if_pending(pool, "アカウントの削除", CheckpointMode::Startup, false).await?;
+    Ok(true)
 }
 
 /// 現在時刻（UNIX エポックからのミリ秒）。

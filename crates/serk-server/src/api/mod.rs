@@ -40,7 +40,11 @@ pub fn router() -> Router<AppState> {
                 .delete(account::clear_staged_vaults)
                 .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
         )
-        .route("/account", get(account::get_account))
+        .route(
+            "/account",
+            get(account::get_account).delete(account::delete_account),
+        )
+        .route("/account/email", post(account::change_email))
         .route(
             "/account/password",
             post(account::change_password).layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),

@@ -2769,6 +2769,7 @@ dependencies = [
  "argon2 0.5.3",
  "axum",
  "base64 0.22.1",
+ "clap",
  "getrandom 0.2.17",
  "hkdf 0.12.4",
  "hmac 0.12.1",
