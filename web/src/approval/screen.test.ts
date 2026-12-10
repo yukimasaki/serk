@@ -80,6 +80,14 @@ describe("screenOf", () => {
     expect(s.details).toEqual([{ label: "Vault", value: "dev、personal（2 件）" }]);
   });
 
+  it("拡張の解錠：名前に「、」が入っていても、2 件までは名前をそのまま出す", () => {
+    const s = screenOf({
+      heading: "ブラウザ拡張を解錠しますか",
+      lines: ["渡す Vault（1 件）: web（仕事、個人）", "受取先の指紋: 0000 0000 0000 0000"],
+    });
+    expect(s.kind === "flow" && sentence(s)).toBe("プログラムが web（仕事、個人） の鍵を要求しています");
+  });
+
   it("拡張の解錠：3 件からは件数にする", () => {
     const s = screenOf({
       heading: "ブラウザ拡張を解錠しますか",

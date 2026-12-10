@@ -266,7 +266,7 @@
   /* 中段：指紋と畳んだ行 */
   .approval-mid {
     display: flex;
-    min-height: 96px;
+    min-height: 48px;
     flex: 1 1 auto;
     flex-direction: column;
     gap: 8px;
@@ -277,6 +277,10 @@
 
   .approval[data-open] .approval-mid {
     margin-top: 10px;
+  }
+
+  .approval .approval-fingerprint + .approval-mid {
+    margin-top: 8px;
   }
 
   .approval-card {
@@ -290,7 +294,9 @@
     font-family: Consolas, var(--serk-approval-font);
   }
 
+  /* 受取先の指紋は中段のスクロールの外に置き、高さを縮めない */
   .approval-fingerprint {
+    margin-top: 14px;
     display: flex;
     align-items: center;
     gap: 12px;

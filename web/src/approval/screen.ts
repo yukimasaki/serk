@@ -226,10 +226,13 @@ export function screenOf(view: ShowView): Screen {
     const count = Number(/（(\d+) 件）/.exec(passing.label)?.[1] ?? "0");
     const names = passing.value.split("、");
     // 2 件までは名前を並べ、3 件からは件数にする（名前の一覧は［詳細］）
-    const listed = count <= 2 && names.length === count;
-    const target: Segment[] = listed
-      ? names.flatMap((n, i) => [...(i > 0 ? [{ text: " と " }] : []), { text: n, strong: true }])
-      : [{ text: `Vault ${count} 件`, strong: true }];
+    // 名前に「、」が入っていて分け方が件数と合わないときは、分けずにそのまま出す
+    const listed = count <= 2;
+    const target: Segment[] = !listed
+      ? [{ text: `Vault ${count} 件`, strong: true }]
+      : names.length === count
+        ? names.flatMap((n, i) => [...(i > 0 ? [{ text: " と " }] : []), { text: n, strong: true }])
+        : [{ text: passing.value, strong: true }];
     const rows: DetailRow[] = [{ label: "Vault", value: `${passing.value}（${count} 件）` }];
     for (const f of fields) {
       if (f !== passing && f.label !== FINGERPRINT) {

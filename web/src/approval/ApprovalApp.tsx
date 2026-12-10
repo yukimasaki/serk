@@ -263,18 +263,18 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
               <span>{shape.notice}</span>
             </p>
           )}
-          <div className="approval-mid">
-            {shape.fingerprint !== null && (
-              <div className="approval-card approval-fingerprint">
-                <FingerprintIcon />
-                <div>
-                  <p id="approval-fingerprint-label">{FINGERPRINT_LABEL}</p>
-                  <p id="approval-fingerprint" className="approval-mono">
-                    {shape.fingerprint}
-                  </p>
-                </div>
+          {shape.fingerprint !== null && (
+            <div className="approval-card approval-fingerprint">
+              <FingerprintIcon />
+              <div>
+                <p id="approval-fingerprint-label">{FINGERPRINT_LABEL}</p>
+                <p id="approval-fingerprint" className="approval-mono">
+                  {shape.fingerprint}
+                </p>
               </div>
-            )}
+            </div>
+          )}
+          <div className="approval-mid">
             {shape.details.length > 0 && (
               <section className="approval-card approval-more" aria-label={DETAILS_LABEL}>
                 <button
