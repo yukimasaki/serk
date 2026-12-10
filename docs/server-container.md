@@ -56,13 +56,15 @@ mkdir -m 700 serk-data
 | `SERK_ITEM_REVISION_LIMIT` | `20` | アイテムごとの履歴の世代数 |
 | `SERK_TRASH_RETENTION_DAYS` | `30` | ゴミ箱の保持日数（`0` で自動削除しない） |
 | `SERK_TOMBSTONE_RETENTION_DAYS` | `90` | 差分同期の削除記録の保持日数 |
+| `SERK_SIGNUPS_ALLOWED` | `true` | `false` で、アカウントの登録（`/api/v1/auth/register` と `/api/v1/auth/registration-params`）を 403 `registration_closed` で断る。登録済みのアカウントのログインは変わらない |
 | `RUST_LOG` | `info` | ログの量 |
 
 公開する URL は、サーバには設定しない。WebUI は開いたページと同じオリジンの API を使い、CLI は `serk` の設定で
 サーバの URL（例 `https://serk.example.com`）を持つ。
 
-**アカウントの登録を閉じる設定は、まだ無い。** 公開しているあいだは、URL を知っている人なら誰でもアカウントを作れる
-（ほかのアカウントの中身は読めないが、DB の容量と鍵の検証の CPU を使う）。
+**登録は、既定では誰にでも開いている。** 使う人のアカウントを作ったら `SERK_SIGNUPS_ALLOWED=false` にしてコンテナを作り直し、
+登録を閉じる。開いたままだと、URL を知っている人なら誰でもアカウントを作れる（ほかのアカウントの中身は読めないが、
+DB の容量と鍵の検証の CPU を使う）。
 
 ## データとバックアップ
 
