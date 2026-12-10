@@ -75,6 +75,7 @@ ADR 0016 の 4 は、復旧キーを「E. Account Key を足す」形で別の A
 - **切り替えの時機**：パスワードでログインしたクライアントが、初回の同期のあとに行う（ADR 0012 の 6-2 の切り替えと同じ時機。どちらも要るときは 1 回の切り替えにまとめる）。保留中のローテーション（ADR 0013）があれば見送る。PRF の解錠を有効にする操作（2-1）は、版 2 のアカウントでだけ出す
 - **端末の手元の控え**：CLI はオフラインでも解錠する（ADR 0009 の 2、ADR 0012 の 6-1）。版 2 では、Master Key だけではキャッシュの Vault Key を開けない。そこで CLI は、`kdf_known` の世代ごとに、その世代の Master Key で包んだ `wrapped_account_key` と `account_key_id` を `account.json` に控え、同じ世代のキャッシュと組で保存する。世代を消すときは控えも消す。WebUI と拡張は手元のキャッシュを持たない（ADR 0014 の 5）ので、ログインとロック解除のたびにサーバから取る（5）
 - **互換**：版 2 になったアカウントは、Account Key を知らない古いクライアントでは開けない。ADR 0012 の v2 と同じく、すべてのクライアント（CLI・WebUI・拡張）が版 2 を読めるようになってから、切り替えを有効にする（9）
+- **書き込みで版を照らす**：配る版をそろえるだけでは、版 2 を知らない古いクライアントが、世代だけを付けて Master Key でラップした Vault Key を送れてしまう（既存の Vault が無いアカウントでの Vault の作成など）。Vault Key のラップを書く API（Vault の作成、ローテーション、ADR 0012 の切り替え、ADR 0016 のパスワードの変更）は、本文に `key_hierarchy` を足し、書き込みのトランザクションで、世代（ADR 0012 の 5-1）と一緒にアカウントの今の版と照らす。版 2 のアカウントで、版を送らない要求や違う版の要求は 409 `key_hierarchy_changed` で断る
 - **ADR 0016 の 2（パスワードの変更）**：版 2 のアカウントでは、全 Vault の `wrapped_key` の代わりに `wrapped_account_key` を送る。照合（世代・`auth_epoch`・セッションの失効）はそのまま。版 1 のアカウントは、今の手順のまま
 
 ADR 0012 の却下した案は、Account Key を「チームの共有を設計するときに決め直す」とした。#163 と #168 の 2 つが同じ中間の鍵を求めるので、ここで決め直す。チームの共有（X25519 の鍵の組）も、Account Key に鍵の組を結び付ける形で載せられる。
@@ -90,7 +91,7 @@ ADR 0012 の却下した案は、Account Key を「チームの共有を設計�
 - 返った PRF の値から PRF Wrap Key を作り（3）、Account Key をラップして `PUT /account/passkeys/{id}/prf`（step-up。本文 `{ "wrapped_account_key", "account_key_id" }`）で送る。サーバは `webauthn_credentials` の行に置く
 - 送る前に、作ったラップを同じ PRF Wrap Key で開き、Account Key と一致することを確かめる（ADR 0012 の 4 の手順 4 と同じ考え方）
 - `get()` の結果に PRF の値が無ければ（`prf.results` が無い）、「このパスキーはロック解除に対応していません。マスターパスワードでのログインは今までどおり使えます」と出し、有効にしない
-- 無効にするのは `DELETE /account/passkeys/{id}/prf`（step-up）。行の PRF のラップを消す
+- 無効にするのは `DELETE /account/passkeys/{id}/prf`（step-up）。行の PRF のラップを消し、同じトランザクションで、そのクレデンシャルで始めたセッション（6 のパスキーの削除と同じ範囲）を失効させる
 
 #### 2-2. どの認証器に出すか
 
@@ -130,6 +131,7 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 
 - **どの Secret Key を使うか**：メールアドレスを聞かないので、クライアントは応答の `account_id`（ADR 0016 の 3-3 の `users.public_id`）で、その端末に保存した Secret Key（#167）を引く。保存していなければ Secret Key を入力させる（マスターパスワードは聞かない）
 
+- **発行のときにクレデンシャルを照らし直す**：アサーションの検証からセッションの発行までのあいだに、別の端末でそのパスキーを削除したり PRF を無効にしたりすると、削除のトランザクションはまだ無いセッションを失効できない。そこで、セッションを作る書き込みのトランザクションの中で、クレデンシャルの行がまだあり、PRF のラップが検証のときに読んだもの（`prf_account_key_id` と `prf_enabled_at`）のままかを確かめ、違えば 401 にする（ADR 0016 の 2-3 の `auth_epoch` と同じ考え方）
 - **challenge は 1 回だけ使う**：`options` で作った challenge は、ADR 0015 の 6 の `webauthn_challenges` に `purpose = passkey_unlock` で置き、5 分で切れるようにする。`POST /auth/passkey-unlock` は、トークンを出す書き込みと同じトランザクションで challenge の行を消し、消せなかった（無い・切れた・使った）ら断る。このログインでは、アサーションの検証だけがセッションを出す条件で、署名の回数は同期するパスキーでは常に 0 なので、同じアサーションの再送を回数では見分けられない
 - **ログインの種類を足す**：PRF のラップを置いたクレデンシャルでのアサーション（user verification は `required`）は、それだけでセッションを始められる。Auth Key のログイン（ADR 0007）は経ない。ADR 0015 の却下した案「パスキーだけでのログイン」は、鍵の導出にどのみちパスワードが要るので手間が減らない、という理由だった。PRF で鍵を取り出せるので、その理由は当たらなくなる
 - **PRF のラップが無いクレデンシャルでは、セッションを始めない**（403 `prf_not_enabled`）。PRF に対応しない認証器や、有効にしていないパスキーが、パスワードの要らないログインの入口になると、データを開けないのにセッションだけ取れる道が増える。クライアントは「このパスキーではロック解除できません。マスターパスワードでログインしてください」と出し、今のログインの画面に戻す
@@ -145,7 +147,8 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 
 - WebUI のロック解除（`VaultSession.unlock`）は、今はログインのときの Auth Key のダイジェスト（`authDigest`）と照らす。PRF でログインしたセッションでは、ロック解除の画面に［パスキーでロック解除］を出し、ログインに使ったクレデンシャルを `allowCredentials` に入れた `get()` を PRF の入力付きで呼ぶ。challenge は手元で作った乱数でよい（サーバに送らない。PRF の値は challenge によらない）。PRF Wrap Key で、手元に持っている `wrapped_account_key` を開けたら解除とする。開けなければ断る
 - マスターパスワードでのロック解除も残す（パスキーを使えなくなったときのため）。PRF でログインしたセッションでは `authDigest` が無いので、入力したパスワードと Secret Key で第 1 段・第 2 段を導出し、Master Key で包んだ Account Key を開けたら解除とする。そのために、`GET /account/master-kdf`（ADR 0012 の 3。第 2 段のパラメータと世代を返す）の応答に、`key_hierarchy` と、今の世代の Master Key で包んだ `wrapped_account_key`・`account_key_id` を足す。第 1 段のパラメータは今どおり `kdf-params` で取る。WebUI は、PRF のログインの直後にこの 2 つを取ってメモリに持ち、ロックのあいだも捨てない（どちらも暗号文とパラメータで、秘密ではない）。ロック解除のときに世代が変わっていれば、取り直す
-- Account Key と PRF の値は Web Worker の WASM の鍵束にだけ持ち、ロックでゼロ化する（今の Master Key と同じ）。`prf_out` は PRF Wrap Key を作ったらすぐゼロ化する
+- Account Key と PRF Wrap Key は Web Worker の WASM の鍵束にだけ持ち、ロックでゼロ化する（今の Master Key と同じ）
+- **ブラウザ側の PRF の値**：PRF の値は、`get()`・`create()` を呼んだメインスレッドの `ArrayBuffer`（`getClientExtensionResults().prf.results.first`）に先に置かれる。この値は、1 つの関数で受け取り、`postMessage` の transfer で Worker に移す（コピーを作らない。transfer のあと、メインスレッドのバッファは長さ 0 になる）。Worker は WASM に写したら、受け取ったバッファを `fill(0)` で消す。WASM の中のコピーは PRF Wrap Key を作ったらゼロ化する。成功・失敗（ラップが開けない、選んだパスキーが違う、Worker が止まった）のどの道でも、`finally` で消す。transfer できなかったとき（Worker が無い）は、メインスレッドで `fill(0)` してから捨てる。ブラウザの内部に残るコピーは消せない（マスターパスワードの入力欄の文字列と同じ扱い）
 
 ### 6. サーバに置くものと API
 
