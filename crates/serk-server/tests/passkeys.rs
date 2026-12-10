@@ -1064,3 +1064,83 @@ async fn pending_logins_per_account_are_capped() {
     let res = anon(&app, "/api/v1/auth/login/poll", pending_ref(&first)).await;
     assert_eq!(res.status, StatusCode::GONE);
 }
+
+#[tokio::test]
+async fn a_session_picked_up_late_keeps_the_approval_time() {
+    let app = app().await;
+    let (c, mut key, _) = signup_with_passkey(&app, "a9@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let code = pending["user_code"].as_str().unwrap();
+    let lookup = anon(
+        &app,
+        "/api/v1/auth/login/approvals/lookup",
+        json!({ "user_code": code }),
+    )
+    .await;
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(lookup.body["options"].clone()).unwrap();
+    let credential = key.do_authentication(origin(), rcr).unwrap();
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/approve",
+        json!({ "user_code": code, "credential": credential }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    // 承認から 10 分たってから受け取った、とする。
+    sqlx::query("UPDATE pending_logins SET approved_at = approved_at - 600000")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let approved_at: i64 = sqlx::query_scalar("SELECT approved_at FROM pending_logins")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let res = anon(&app, "/api/v1/auth/login/poll", pending_ref(&pending)).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let token = res.body["access_token"].as_str().unwrap();
+    let at: Option<i64> = sqlx::query_scalar(
+        "SELECT second_factor_at FROM sessions ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(at, Some(approved_at));
+    // step-up の時間は過ぎているので、復旧コードの作り直しはできない。
+    let res = app
+        .post("/api/v1/account/recovery-codes", token, json!({}))
+        .await;
+    assert_eq!(res.body["error"], "step_up_required");
+}
+
+#[tokio::test]
+async fn replaced_challenges_do_not_use_up_attempts() {
+    let app = app_with(Settings {
+        second_factor_max_failures: 1,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (c, token) = signup(&app, "b1@example.com").await;
+    let mut key = SoftPasskey::new(true);
+    register_passkey(&app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
+    // 1 つ目の challenge に答えたあと、2 つ目を始めて 1 つ目を置き換える。
+    let first = app
+        .post("/api/v1/account/step-up/options", &token, json!({}))
+        .await;
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(first.body["options"].clone()).unwrap();
+    let stale = key.do_authentication(origin(), rcr).unwrap();
+    app.post("/api/v1/account/step-up/options", &token, json!({}))
+        .await;
+    let res = app
+        .post(
+            "/api/v1/account/step-up",
+            &token,
+            json!({ "challenge_id": first.body["challenge_id"], "credential": stale }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    // 上限が 1 でも、ロックされていない。
+    let res = step_up(&app, &token, &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+}

@@ -257,10 +257,13 @@ pub(crate) async fn begin_second_factor_attempt(state: &AppState, user_id: i64) 
 }
 
 /// 2 つ目の要素が通ったら、失敗の記録を消す。
-pub(crate) async fn reset_second_factor_failures(state: &AppState, user_id: i64) -> ApiResult<()> {
+pub(crate) async fn reset_second_factor_failures<'e, E>(executor: E, user_id: i64) -> ApiResult<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query("DELETE FROM second_factor_failures WHERE user_id = ?")
         .bind(user_id)
-        .execute(&state.pool)
+        .execute(executor)
         .await?;
     Ok(())
 }
@@ -774,13 +777,15 @@ pub async fn step_up(
     ApiJson(req): ApiJson<StepUpRequest>,
 ) -> ApiResult<StatusCode> {
     require_full_session(&user)?;
-    begin_second_factor_attempt(&state, user.user_id).await?;
+    // 有効な challenge を取り出してから、確かめる直前に試行の枠を取る（切れた・置き換わった
+    // challenge で枠を使わない）。
     let auth_state: PasskeyAuthentication =
         take_challenge(&state, &user, PURPOSE_STEP_UP, &req.challenge_id).await?;
+    begin_second_factor_attempt(&state, user.user_id).await?;
     if !verify_assertion(&state, user.user_id, &auth_state, &req.credential).await? {
         return Err(ApiError::Forbidden("second_factor_failed"));
     }
-    reset_second_factor_failures(&state, user.user_id).await?;
+    reset_second_factor_failures(&state.pool, user.user_id).await?;
     let updated =
         sqlx::query("UPDATE sessions SET second_factor_at = ? WHERE id = ? AND revoked_at IS NULL")
             .bind(now_ms())

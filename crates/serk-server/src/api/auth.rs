@@ -735,15 +735,21 @@ pub async fn login(
     };
     let device_name: String = req.device_name.chars().take(100).collect();
 
+    // パスキーの有無の判定とセッションの作成を、同じ書き込みのトランザクションで行う。最初の
+    // パスキーの登録（ほかのセッションを失効させる、ADR 0015 の 4）と並んでも、2 つ目の要素を
+    // 確かめていないセッションを登録のあとに残さない。
+    let mut tx = db::begin_write(&state.pool).await?;
+    if crate::api::passkeys::passkey_count(&mut *tx, user_id).await? == 0 {
+        let tokens = insert_session(&state, &mut *tx, user_id, &device_name, None).await?;
+        tx.commit().await?;
+        state.login_limiter.reset(&email);
+        return Ok(SecretJsonResponse(tokens).into_response());
+    }
+    drop(tx);
     // パスキーを登録したアカウントは、トークンを出さずに保留中のログインを返す（202、ADR 0015 の
     // 2）。メールアドレスごとの失敗の記録は、2 つ目の要素を通ってトークンを出したときに消す。
-    if crate::api::passkeys::passkey_count(&state.pool, user_id).await? > 0 {
-        let pending = crate::api::login::start_pending_login(&state, user_id, &device_name).await?;
-        return Ok((StatusCode::ACCEPTED, SecretJsonResponse(pending)).into_response());
-    }
-    state.login_limiter.reset(&email);
-    let tokens = insert_session(&state, &state.pool, user_id, &device_name, None).await?;
-    Ok(SecretJsonResponse(tokens).into_response())
+    let pending = crate::api::login::start_pending_login(&state, user_id, &device_name).await?;
+    Ok((StatusCode::ACCEPTED, SecretJsonResponse(pending)).into_response())
 }
 
 /// 普通のセッションを作り、トークンを返す。

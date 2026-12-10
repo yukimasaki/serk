@@ -72,10 +72,19 @@ CREATE TABLE pending_logins (
     failures         INTEGER NOT NULL DEFAULT 0,
     created_at       INTEGER NOT NULL,
     expires_at       INTEGER NOT NULL,
-    last_poll_at     INTEGER
+    last_poll_at     INTEGER,
+    approved_at      INTEGER
 );
 CREATE INDEX pending_logins_user ON pending_logins (user_id, created_at);
 CREATE INDEX pending_logins_expires ON pending_logins (expires_at);
+
+-- サーバ全体の試行の枠（今は承認のコードの照会の失敗だけ、ADR 0015 の 4）。同じ DB を複数の
+-- プロセスで使っても上限を保つため、DB で持つ。
+CREATE TABLE rate_limits (
+    key          TEXT PRIMARY KEY NOT NULL,
+    window_start INTEGER NOT NULL,
+    count        INTEGER NOT NULL
+);
 
 -- 最後に 2 つ目の要素（パスキー・復旧コード）を確かめた時刻。パスキーの追加・削除と復旧コードの
 -- 作り直しは、この時刻から一定の時間のあいだだけ通す（step-up、ADR 0015 の 4）。

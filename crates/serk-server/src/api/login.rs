@@ -12,9 +12,7 @@
 //! トークンを受け取れるのは、ログインした端末が持つ `poll_secret` を出した要求だけ。`poll_secret` と
 //! 承認のコードは SHA-256 だけを保存し、ログにも出さない。
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
@@ -186,10 +184,11 @@ struct PendingRow {
     created_at: i64,
     expires_at: i64,
     last_poll_at: Option<i64>,
+    approved_at: Option<i64>,
 }
 
 const PENDING_COLUMNS: &str =
-    "id, user_id, device_name, status, created_at, expires_at, last_poll_at";
+    "id, user_id, device_name, status, created_at, expires_at, last_poll_at, approved_at";
 
 /// `pending_login_id` と `poll_secret` で、切れていない保留中のログインを引く。無ければ 410
 /// `login_expired`（切れた・消された・`poll_secret` が違う、を区別しない）。
@@ -247,15 +246,21 @@ async fn record_pending_failure(state: &AppState, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// 保留中のログインを消してセッションを作り、トークンを返す。保留中のログインがもう無ければ
-/// （同時に別の要求が使った）410。
+/// 保留中のログインを消してセッションを作り、トークンを返す。保留中のログインがもう無い・切れた
+/// （同時に別の要求が使った、確かめているあいだに期限が来た）なら 410 で、呼ぶ側はコミットしない。
+///
+/// `second_factor_at` は 2 つ目の要素を確かめた時刻（承認の画面なら承認した時刻）。失敗の記録も
+/// 同じトランザクションで消し、トークンを出したあとに失敗しうる DB の処理を残さない。戻り値の
+/// メールアドレスで、コミットのあとにメモリのログインの失敗の記録を消す。
 async fn complete(
     state: &AppState,
     tx: &mut sqlx::SqliteConnection,
     pending: &PendingRow,
-) -> ApiResult<crate::api::auth::TokenResponse> {
-    let deleted = sqlx::query("DELETE FROM pending_logins WHERE id = ?")
+    second_factor_at: i64,
+) -> ApiResult<(crate::api::auth::TokenResponse, Option<String>)> {
+    let deleted = sqlx::query("DELETE FROM pending_logins WHERE id = ? AND expires_at > ?")
         .bind(&pending.id)
+        .bind(now_ms())
         .execute(&mut *tx)
         .await?;
     if deleted.rows_affected() == 0 {
@@ -266,23 +271,22 @@ async fn complete(
         &mut *tx,
         pending.user_id,
         &pending.device_name,
-        Some(now_ms()),
+        Some(second_factor_at),
     )
     .await?;
-    Ok(tokens)
+    reset_second_factor_failures(&mut *tx, pending.user_id).await?;
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+        .bind(pending.user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    Ok((tokens, email))
 }
 
-/// トークンを出したあとの後始末（失敗の記録を消す）。
-async fn after_success(state: &AppState, user_id: i64) -> ApiResult<()> {
-    reset_second_factor_failures(state, user_id).await?;
-    let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
-        .bind(user_id)
-        .fetch_optional(&state.pool)
-        .await?;
+/// コミットのあとに、メールアドレスごとのログインの失敗の記録（メモリ）を消す。
+fn after_commit(state: &AppState, email: Option<String>) {
     if let Some(email) = email {
         state.login_limiter.reset(&email);
     }
-    Ok(())
 }
 
 fn challenge_json(state: &PasskeyAuthentication) -> ApiResult<String> {
@@ -374,17 +378,17 @@ pub async fn passkey_login(
     SecretJson(req): SecretJson<PasskeyLoginRequest>,
 ) -> ApiResult<SecretJsonResponse<crate::api::auth::TokenResponse>> {
     let pending = pending_by_secret(&state.pool, &req.pending_login_id, &req.poll_secret).await?;
-    begin_second_factor_attempt(&state, pending.user_id).await?;
-    // challenge は 1 回だけ使える。
+    // challenge は 1 回だけ使える。有効な challenge を取り出してから、確かめる直前に試行の枠を取る。
     let auth_state = take_challenge(&state, &pending.id, Challenge::Inline).await?;
+    begin_second_factor_attempt(&state, pending.user_id).await?;
     if !verify_assertion(&state, pending.user_id, &auth_state, &req.credential).await? {
         record_pending_failure(&state, &pending.id).await?;
         return Err(ApiError::Forbidden("second_factor_failed"));
     }
     let mut tx = db::begin_write(&state.pool).await?;
-    let tokens = complete(&state, &mut tx, &pending).await?;
+    let (tokens, email) = complete(&state, &mut tx, &pending, now_ms()).await?;
     tx.commit().await?;
-    after_success(&state, pending.user_id).await?;
+    after_commit(&state, email);
     Ok(SecretJsonResponse(tokens))
 }
 
@@ -415,9 +419,9 @@ pub async fn recovery_login(
         record_pending_failure(&state, &pending.id).await?;
         return Err(ApiError::Forbidden("second_factor_failed"));
     }
-    let tokens = complete(&state, &mut tx, &pending).await?;
+    let (tokens, email) = complete(&state, &mut tx, &pending, now_ms()).await?;
     tx.commit().await?;
-    after_success(&state, pending.user_id).await?;
+    after_commit(&state, email);
     Ok(SecretJsonResponse(tokens))
 }
 
@@ -457,9 +461,10 @@ pub async fn poll(
         )
             .into_response());
     }
-    let tokens = complete(&state, &mut tx, &pending).await?;
+    let approved_at = pending.approved_at.unwrap_or_else(now_ms);
+    let (tokens, email) = complete(&state, &mut tx, &pending, approved_at).await?;
     tx.commit().await?;
-    after_success(&state, pending.user_id).await?;
+    after_commit(&state, email);
     Ok(SecretJsonResponse(tokens).into_response())
 }
 
@@ -467,46 +472,56 @@ pub async fn poll(
 // 承認の画面（ADR 0015 の 3-2）
 // ---------------------------------------------------------------------------
 
-/// 承認のコードの照会の失敗を、サーバ全体で数える（1 分あたりの上限）。
+/// 承認のコードの照会の枠の鍵（`rate_limits` テーブル）。
+const LOOKUP_RATE_KEY: &str = "approval_lookup";
+/// 照会の枠の窓の長さ。
+const LOOKUP_WINDOW_MS: i64 = 60_000;
+
+/// 承認のコードを照会する前に、サーバ全体の枠を 1 つ取る。1 分の窓の上限に達していれば 429。
 ///
 /// 照会で分かるのは端末の名前と時刻だけで、承認にはそのアカウントのパスキーが要る。コードの
-/// 総当たりを遅くするために数える。プロセスのメモリで持つ。
-#[derive(Debug, Default)]
-pub struct LookupLimiter {
-    failures: Mutex<VecDeque<Instant>>,
+/// 総当たりを遅くするために数える。枠は DB（`rate_limits`）で持ち、照会の前に取るので、同じ DB の
+/// 複数のプロセスでも、並んだ要求でも上限を超えない。コードが見つかったら [`release_lookup`] で
+/// 返すので、数えるのは失敗した照会だけになる。
+async fn reserve_lookup(state: &AppState) -> ApiResult<()> {
+    let limit = i64::from(state.settings.approval_lookup_failures_per_minute);
+    let mut tx = db::begin_write(&state.pool).await?;
+    let now = now_ms();
+    let row: Option<(i64, i64)> =
+        sqlx::query_as("SELECT window_start, count FROM rate_limits WHERE key = ?")
+            .bind(LOOKUP_RATE_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (window_start, count) = match row {
+        Some((start, count)) if start.saturating_add(LOOKUP_WINDOW_MS) > now => (start, count),
+        _ => (now, 0),
+    };
+    if count >= limit {
+        let left = window_start.saturating_add(LOOKUP_WINDOW_MS) - now;
+        return Err(ApiError::TooManyRequests {
+            retry_after_secs: u64::try_from(left / 1000).unwrap_or(0) + 1,
+        });
+    }
+    sqlx::query(
+        "INSERT INTO rate_limits (key, window_start, count) VALUES (?, ?, ?)
+         ON CONFLICT (key) DO UPDATE SET window_start = excluded.window_start, count = excluded.count",
+    )
+    .bind(LOOKUP_RATE_KEY)
+    .bind(window_start)
+    .bind(count + 1)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
-const LOOKUP_WINDOW: Duration = Duration::from_secs(60);
-
-impl LookupLimiter {
-    fn check(&self, per_minute: u32) -> ApiResult<()> {
-        let Ok(mut failures) = self.failures.lock() else {
-            return Err(ApiError::internal("照会の制限の状態を読めませんでした"));
-        };
-        let now = Instant::now();
-        while failures
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= LOOKUP_WINDOW)
-        {
-            failures.pop_front();
-        }
-        if failures.len() >= usize::try_from(per_minute).unwrap_or(usize::MAX) {
-            let left = failures
-                .front()
-                .map(|t| LOOKUP_WINDOW.saturating_sub(now.duration_since(*t)))
-                .unwrap_or(LOOKUP_WINDOW);
-            return Err(ApiError::TooManyRequests {
-                retry_after_secs: left.as_secs() + 1,
-            });
-        }
-        Ok(())
-    }
-
-    fn record_failure(&self) {
-        if let Ok(mut failures) = self.failures.lock() {
-            failures.push_back(Instant::now());
-        }
-    }
+/// 見つかった照会の枠を返す。
+async fn release_lookup(state: &AppState) -> ApiResult<()> {
+    sqlx::query("UPDATE rate_limits SET count = MAX(count - 1, 0) WHERE key = ?")
+        .bind(LOOKUP_RATE_KEY)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -514,18 +529,14 @@ pub struct CodeRequest {
     pub user_code: String,
 }
 
-/// 承認のコードで保留中のログインを引く。無ければ失敗を数えて 404。
+/// 承認のコードで保留中のログインを引く。無ければ 404（枠を返さないので、失敗として数える）。
 async fn pending_for_approval(state: &AppState, code: &str) -> ApiResult<PendingRow> {
-    state
-        .approval_lookups
-        .check(state.settings.approval_lookup_failures_per_minute)?;
-    match pending_by_code(&state.pool, code).await? {
-        Some(p) => Ok(p),
-        None => {
-            state.approval_lookups.record_failure();
-            Err(ApiError::NotFound)
-        }
-    }
+    reserve_lookup(state).await?;
+    let pending = pending_by_code(&state.pool, code)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    release_lookup(state).await?;
+    Ok(pending)
 }
 
 #[derive(Serialize)]
@@ -574,24 +585,30 @@ pub async fn approval_approve(
     ApiJson(req): ApiJson<ApproveRequest>,
 ) -> ApiResult<StatusCode> {
     let pending = pending_for_approval(&state, &req.user_code).await?;
-    begin_second_factor_attempt(&state, pending.user_id).await?;
     let auth_state = take_challenge(&state, &pending.id, Challenge::Approval).await?;
+    begin_second_factor_attempt(&state, pending.user_id).await?;
     if !verify_assertion(&state, pending.user_id, &auth_state, &req.credential).await? {
         record_pending_failure(&state, &pending.id).await?;
         return Err(ApiError::Forbidden("second_factor_failed"));
     }
+    // 承認した時刻を記録し、ポーリングで作るセッションの second_factor_at に使う（端末が遅れて
+    // 受け取っても、step-up の時間を延ばさない）。
+    let now = now_ms();
+    let mut tx = db::begin_write(&state.pool).await?;
     let res = sqlx::query(
-        "UPDATE pending_logins SET status = 'approved'
+        "UPDATE pending_logins SET status = 'approved', approved_at = ?
          WHERE id = ? AND status = 'pending' AND expires_at > ?",
     )
+    .bind(now)
     .bind(&pending.id)
-    .bind(now_ms())
-    .execute(&state.pool)
+    .bind(now)
+    .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::Gone("login_expired"));
     }
-    reset_second_factor_failures(&state, pending.user_id).await?;
+    reset_second_factor_failures(&mut *tx, pending.user_id).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

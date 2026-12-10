@@ -33,8 +33,6 @@ pub struct AppState {
     pub verifier_layers: Arc<Vec<Argon2Cost>>,
     /// パスキーの RP（ADR 0015）。設定が無ければ `None`（パスキーを登録できない）。
     pub webauthn: Option<Arc<webauthn_rs::Webauthn>>,
-    /// 承認の画面のコードの照会の失敗を、サーバ全体で数える（ADR 0015 の 4）。
-    pub approval_lookups: Arc<api::login::LookupLimiter>,
 }
 
 impl AppState {
@@ -96,7 +94,6 @@ impl AppState {
             login_limiter: Arc::new(LoginLimiter::default()),
             verifier_layers: Arc::new(layers),
             webauthn,
-            approval_lookups: Arc::new(api::login::LookupLimiter::default()),
         })
     }
 }
