@@ -23,6 +23,7 @@ import {
   type KdfCost,
   type KdfParams,
   type MasterKdf,
+  type PendingLogin,
   type RotationPiece,
   type ServerItem,
   type ServerVault,
@@ -31,6 +32,7 @@ import {
 } from "../api/client";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBase64Url, utf8 } from "../lib/encoding";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
+import { PasskeyCancelledError, PasskeyConfigError, PasskeyExistsError, PasskeyUnsupportedError } from "../lib/webauthn";
 import { KdfUnavailableError, WasmLoadError, generate_master_kdf_salt, generate_secret_key, loadWasm } from "../wasm";
 import type { MasterKdfArgs } from "../wasm/keyringHost";
 import { keyringClient, type KeyringClient, type RemoteFirstStage, type RemoteKeyring } from "../wasm/remoteKeyring";
@@ -158,13 +160,37 @@ function isRollback(known: Known | undefined, next: ServerItem): boolean {
   return known !== undefined && next.revision < known.revision;
 }
 
+/** パスキーと 2 段階認証の API のエラー（ADR 0015）。 */
+const PASSKEY_ERRORS: Record<string, string> = {
+  second_factor_failed: "パスキーか復旧コードが正しくありません。",
+  login_expired: "ログインの有効期限が切れました。もう一度ログインしてください。",
+  reauthentication_failed: "マスターパスワードか Secret Key が正しくありません。",
+  passkey_not_configured: "このサーバではパスキーを使えません。",
+  credential_exists: "この認証器のパスキーは登録済みです。",
+  too_many_passkeys: "登録できるパスキーの上限に達しました。",
+  registration_state_changed: "パスキーの登録状況が変わりました。もう一度お試しください。",
+  login_not_pending: "このログインは承認済みか、有効期限が切れています。",
+  invalid_challenge: "確認の有効期限が切れました。もう一度お試しください。",
+  step_up_required: "パスキーでの確認の有効期限が切れました。もう一度お試しください。",
+};
+
 /** 認証まわりの API のエラーを、利用者に見せる文にする。 */
 export function describeAuthError(err: unknown): string {
   if (err instanceof RegistrationNotSentError) return describeAuthError(err.cause);
-  if (err instanceof UserError || err instanceof WasmLoadError || err instanceof KdfUnavailableError) {
+  if (
+    err instanceof UserError ||
+    err instanceof WasmLoadError ||
+    err instanceof KdfUnavailableError ||
+    err instanceof PasskeyCancelledError ||
+    err instanceof PasskeyExistsError ||
+    err instanceof PasskeyConfigError ||
+    err instanceof PasskeyUnsupportedError
+  ) {
     return err.message;
   }
   if (err instanceof ApiError) {
+    const byCode = PASSKEY_ERRORS[err.code];
+    if (byCode !== undefined) return byCode;
     switch (err.status) {
       case 401:
         return "メールアドレス、マスターパスワード、Secret Key のいずれかが正しくありません。";
@@ -416,6 +442,16 @@ function decodeItem(bytes: Uint8Array | null | undefined): ItemPayload | null {
   }
 }
 
+/**
+ * 保留中のログイン（ADR 0015 の 3-1）を、パスキーか復旧コードで終える関数。終えたら（`ApiClient`
+ * がトークンを持ったら）解決する。利用者がやめたら例外を投げる。
+ */
+export type SecondFactor = (pending: PendingLogin) => Promise<void>;
+
+function refuseSecondFactor(): Promise<void> {
+  return Promise.reject(new UserError("このアカウントは 2 段階認証が必要です。"));
+}
+
 export class VaultSession {
   readonly api: ApiClient;
   readonly email: string;
@@ -517,6 +553,7 @@ export class VaultSession {
     secretKey: string,
     deviceName = "WebUI",
     client: KeyringClient = keyringClient(),
+    secondFactor: SecondFactor = refuseSecondFactor,
   ): Promise<VaultSession> {
     const kdf = await api.kdfParams(email);
     const stage = await deriveFirstStage(client, password, secretKey, kdf);
@@ -524,7 +561,11 @@ export class VaultSession {
     let keyring = null as RemoteKeyring | null;
     try {
       const { encoded, digest } = await takeAuthKey(stage);
-      await api.login(email, encoded, deviceName);
+      const result = await api.login(email, encoded, deviceName);
+      // パスキーを登録したアカウント：画面でパスキーか復旧コードを求め、トークンを受け取るまで待つ。
+      // 導出した鍵は、そのあいだ Worker に置いたまま（パスワードを聞き直さない）。
+      if (result.kind === "secondFactor") await secondFactor(result.pending);
+      if (!api.signedIn) throw new UserError("ログインをキャンセルしました。");
       try {
         const { generation, kdf: masterKdf } = await readMasterState(api);
         keyring = await stage.keyring(masterArgs(masterKdf));
@@ -655,6 +696,36 @@ export class VaultSession {
    * 出す前の本人の確かめ。ADR 0016 の 4-1）。第 1 段を導出して Auth Key のダイジェストをログインの
    * ときの値と比べるだけで、サーバには何も送らない。
    */
+  /**
+   * 入力したマスターパスワードと Secret Key がこのアカウントのものなら、Auth Key（base64url）を返す。
+   * 最初のパスキーの登録で、サーバに照らし直してもらう（ADR 0015 の 4）。違えば `UserError`。
+   */
+  async reauthenticate(password: string, secretKey: string): Promise<string> {
+    if (this.loggedOut) throw new UserError("ログアウトしました。");
+    if (this.client.broken) {
+      if (this.keyring !== null) this.lock();
+      throw new UserError("ロックしました。ロックを解除してから、もう一度お試しください。");
+    }
+    const epoch = this.epoch;
+    let stage: RemoteFirstStage;
+    try {
+      stage = await deriveFirstStage(this.client, password, secretKey, this.kdf);
+    } catch (err) {
+      this.lockIfWorkerBroke(epoch);
+      throw err;
+    }
+    try {
+      const { encoded, digest } = await takeAuthKey(stage);
+      if (digest !== this.authDigest) throw new UserError("マスターパスワードか Secret Key が正しくありません。");
+      return encoded;
+    } catch (err) {
+      this.lockIfWorkerBroke(epoch);
+      throw err;
+    } finally {
+      stage.free();
+    }
+  }
+
   async verifyCredentials(password: string, secretKey: string): Promise<boolean> {
     if (this.loggedOut) throw new UserError("ログアウトしました。");
     // Worker が止まっていたら、ここで作り直さない（鍵束は止まった Worker を指したままになる）。

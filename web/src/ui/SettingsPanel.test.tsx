@@ -6,10 +6,14 @@ import { loadWasm } from "../wasm";
 import { printer } from "./EmergencyKit";
 import { SettingsPanel } from "./SettingsPanel";
 
+/** パスキーを登録していないアカウント（パスキーの節は［パスキーを追加］だけを出す）。 */
+const noPasskeys = { passkeys: async () => [] };
+
 function stubSession(verify: (password: string, secretKey: string) => Promise<boolean> = async () => true) {
   return {
     email: "user@example.com",
     locked: false,
+    api: noPasskeys,
     subscribe: () => () => {},
     verifyCredentials: vi.fn(verify),
   } as unknown as VaultSession;
@@ -82,6 +86,7 @@ describe("緊急キット（#165）", () => {
     const session = {
       email: "user@example.com",
       locked: false,
+      api: noPasskeys,
       subscribe: (listener: () => void) => {
         notify = listener;
         return () => {};

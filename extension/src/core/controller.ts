@@ -764,7 +764,9 @@ export class Controller {
       stage = deriveFirstStage(req.password, secretKey, kdf);
       const auth = stage.take_auth_key();
       try {
-        await api.login(email, toBase64Url(auth), this.platform.deviceName);
+        const result = await api.login(email, toBase64Url(auth), this.platform.deviceName);
+        // パスキーを登録したアカウントの 2 つ目の要素（ADR 0015 の 3-2）は、拡張ではまだ扱わない。
+        if (result.kind !== "signedIn") throw new UserError("このアカウントは、拡張ではまだログインできません。");
       } finally {
         auth.fill(0);
       }
