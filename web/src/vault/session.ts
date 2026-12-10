@@ -156,6 +156,7 @@ function isRollback(known: Known | undefined, next: ServerItem): boolean {
 
 /** 認証まわりの API のエラーを、利用者に見せる文にする。 */
 export function describeAuthError(err: unknown): string {
+  if (err instanceof RegistrationNotSentError) return describeAuthError(err.cause);
   if (err instanceof UserError || err instanceof WasmLoadError || err instanceof KdfUnavailableError) {
     return err.message;
   }
@@ -316,6 +317,38 @@ export async function registerAccount(
   secretKey: string,
   client: KeyringClient = keyringClient(),
 ): Promise<void> {
+  // 登録の API の結果が分からない失敗と、送る前の失敗（確かめ・鍵導出など）を分ける。送る前の
+  // 失敗では、登録されていないと言えるので、画面は Secret Key を作り直せる状態に戻してよい。
+  let registering = false;
+  try {
+    await registerOnce(api, email, password, secretKey, client, () => {
+      registering = true;
+    });
+  } catch (err) {
+    if (!registering) throw new RegistrationNotSentError(err);
+    throw err;
+  }
+}
+
+/**
+ * `registerAccount` の中で、登録の API を送る前に失敗した。`cause` が元のエラー。
+ * 登録の要求は送っていないので、アカウントは作られていない。
+ */
+export class RegistrationNotSentError extends Error {
+  constructor(readonly cause: unknown) {
+    super("登録の要求を送る前に失敗しました");
+    this.name = "RegistrationNotSentError";
+  }
+}
+
+async function registerOnce(
+  api: ApiClient,
+  email: string,
+  password: string,
+  secretKey: string,
+  client: KeyringClient,
+  sending: () => void,
+): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     const defaults = await api.kdfParams(email);
     const target = await api.registrationParams();
@@ -336,6 +369,7 @@ export async function registerAccount(
       const { encoded } = await takeAuthKey(stage);
       // この端末で Master Key を導出できることを、登録の前に確かめる。
       (await stage.keyring(masterArgs(masterKdf))).free();
+      sending();
       await api.register(email, kdf, encoded, masterKdf);
       return;
     } catch (err) {

@@ -308,8 +308,18 @@ pub struct VaultRewrap {
 
 #[derive(Deserialize)]
 struct RegistrationParams {
-    #[serde(default)]
-    master_kdf_target: Option<CostDto>,
+    /// 外側の `None` は欄が無い（不正な応答）、内側の `None` は明示の `null`（目標なし）。
+    #[serde(default, deserialize_with = "present")]
+    master_kdf_target: Option<Option<CostDto>>,
+}
+
+/// 欄があれば `Some`（値が `null` でも）にする。欄が無ければ `default` で `None` になる。
+fn present<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(de).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -476,14 +486,23 @@ impl Client {
     /// 新しく登録するときの第 2 段の目標（`GET /auth/registration-params`）。`None` なら v1 で登録する。
     pub fn registration_params(&self) -> ApiResult<Option<CostDto>> {
         let res = self.agent.get(self.url("/auth/registration-params")).call();
-        // 第 2 段を知らないサーバ（404）では、今までどおり第 2 段なしで登録する。
+        // 第 2 段を知らない serk-server（知らない route に `{"error":"not_found"}` の 404 を返す）では、
+        // 今までどおり第 2 段なしで登録する。プロキシの 404（HTML など）は、登録できると確かめられた
+        // ことにしない。
         let (_, body) = match self.finish(res) {
-            Err(ApiError::Status { status: 404, .. }) => return Ok(None),
+            Err(ApiError::Status {
+                status: 404,
+                ref code,
+                ..
+            }) if code == "not_found" => return Ok(None),
             other => other?,
         };
-        serde_json::from_slice::<RegistrationParams>(&body)
-            .map(|p| p.master_kdf_target)
-            .map_err(|_| ApiError::Malformed("registration-params"))
+        // 目標の欄が無い応答（空のオブジェクトなど）は、明示の `null`（目標なし）と区別して断る。
+        let params: RegistrationParams = serde_json::from_slice(&body)
+            .map_err(|_| ApiError::Malformed("registration-params"))?;
+        params
+            .master_kdf_target
+            .ok_or(ApiError::Malformed("registration-params"))
     }
 
     pub fn register(
@@ -1026,21 +1045,43 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
-    /// Codex レビュー 1 回目 P2：第 2 段を知らないサーバ（404）では、第 2 段なしで登録する。
-    #[test]
-    fn registration_params_of_an_old_server_are_none() {
+    /// `registration-params` に決まった応答を返すサーバを立てる。
+    fn serve_registration_params(
+        status: axum::http::StatusCode,
+        body: &'static str,
+    ) -> (tokio::runtime::Runtime, String) {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
-        let url = rt.block_on(async {
+        let url = rt.block_on(async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await.unwrap() });
+            let app = axum::Router::new().fallback(move || async move { (status, body) });
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             format!("http://{addr}")
         });
+        (rt, url)
+    }
+
+    /// Codex レビュー 1 回目 P2：第 2 段を知らない serk-server（`not_found` の 404）では、第 2 段なしで
+    /// 登録する。#155：プロキシの 404（HTML）と、目標の欄が無い 200 は、登録できると確かめたことにしない。
+    #[test]
+    fn registration_params_distinguish_old_servers_from_broken_responses() {
+        use axum::http::StatusCode;
+        let (_rt, url) =
+            serve_registration_params(StatusCode::NOT_FOUND, r#"{"error":"not_found"}"#);
         assert_eq!(Client::new(&url).registration_params().unwrap(), None);
+        let (_rt, url) = serve_registration_params(StatusCode::OK, r#"{"master_kdf_target":null}"#);
+        assert_eq!(Client::new(&url).registration_params().unwrap(), None);
+        let (_rt, url) = serve_registration_params(StatusCode::NOT_FOUND, "<html>404</html>");
+        assert!(Client::new(&url).registration_params().is_err());
+        let (_rt, url) = serve_registration_params(StatusCode::OK, "{}");
+        assert!(matches!(
+            Client::new(&url).registration_params(),
+            Err(ApiError::Malformed("registration-params"))
+        ));
     }
 
     #[test]

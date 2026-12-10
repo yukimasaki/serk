@@ -18,6 +18,7 @@ import {
   describeAuthError,
   newSecretKey,
   registerAccount,
+  RegistrationNotSentError,
 } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
 
@@ -156,7 +157,9 @@ describe("鍵導出の第 2 段", () => {
   it("この端末で目標のコストを導出できなければ、アカウントを作らずに伝える", async () => {
     server.kdfTarget = UNALLOCATABLE;
     const err = await registerAccount(new ApiClient(), EMAIL, PASSWORD, newSecretKey()).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(KdfUnavailableError);
+    // 登録の要求を送る前の失敗なので、包んで投げる（元のエラーは `cause`）。
+    expect(err).toBeInstanceOf(RegistrationNotSentError);
+    expect((err as RegistrationNotSentError).cause).toBeInstanceOf(KdfUnavailableError);
     expect(describeAuthError(err)).toContain("この端末");
     expect(server.users.size).toBe(0);
   });
@@ -406,9 +409,11 @@ describe("鍵導出の第 2 段", () => {
       masterInCoreRange();
       const { secretKey, vaultId, itemId } = await v1Account();
       server.kdfTarget = { memory_kib: 2 * 1024 * 1024, iterations: 3, parallelism: 1 };
-      await expect(
-        registerAccount(new ApiClient(), "other@example.com", PASSWORD, newSecretKey()),
-      ).rejects.toBeInstanceOf(UserError);
+      const err = await registerAccount(new ApiClient(), "other@example.com", PASSWORD, newSecretKey()).catch(
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(RegistrationNotSentError);
+      expect((err as RegistrationNotSentError).cause).toBeInstanceOf(UserError);
       expect(server.users.size).toBe(1);
       const session = await login(secretKey);
       expect(switches()).toHaveLength(0);

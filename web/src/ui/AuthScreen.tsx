@@ -13,6 +13,7 @@ import {
   isRegistrationClosed,
   newSecretKey,
   registerAccount,
+  RegistrationNotSentError,
 } from "../vault/session";
 import { CopyButton } from "./CopyButton";
 
@@ -305,7 +306,10 @@ function RegisterFlow({
       } else {
         // 4xx は、サーバが登録を断ったと確定している（初回の 409 は、ほかの登録が先にある）。
         // 通信の失敗と 5xx は、登録されたかどうかが分からない。
-        const rejected = err instanceof ApiError && err.status >= 400 && err.status < 500;
+        // 登録の要求を送る前の失敗（RegistrationNotSentError）も、登録されていないと言える。
+        const rejected =
+          err instanceof RegistrationNotSentError ||
+          (err instanceof ApiError && err.status >= 400 && err.status < 500);
         if (!rejected) setUncertain(true);
         setError(describeAuthError(err));
       }

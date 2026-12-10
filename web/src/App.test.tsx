@@ -201,6 +201,23 @@ describe("App", () => {
     expect(await screen.findByTestId("secret-key")).toBeInTheDocument();
   });
 
+  it("登録の要求を送る前に失敗したときは、［戻る］で入力に戻れる", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    await screen.findByTestId("secret-key");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
+    server.failNext((_m, p) => p.endsWith("/auth/registration-params"), "server");
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByRole("alert");
+    expect(server.requests.some((r) => r.path.endsWith("/auth/register"))).toBe(false);
+    expect(screen.getByRole("button", { name: "戻る" })).toBeInTheDocument();
+  });
+
   it("登録の前に Secret Key を表示し、応答が失われても同じ Secret Key で登録をやり直せる", async () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));

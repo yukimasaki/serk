@@ -383,7 +383,9 @@ export class ApiClient {
       }
       throw new MalformedResponseError("registration-params");
     } catch (err) {
-      if (err instanceof ApiError && err.status === 404) return null;
+      // 第 2 段を知らない serk-server は、知らない route に `{"error":"not_found"}` の 404 を返す。
+      // プロキシの 404（HTML など）は、登録できると確かめたことにしない。
+      if (err instanceof ApiError && err.status === 404 && err.code === "not_found") return null;
       throw err;
     }
   }
