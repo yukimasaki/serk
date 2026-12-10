@@ -1138,7 +1138,7 @@ async fn extension_sessions_cannot_reach_rotation_routes() {
 }
 
 // ---------------------------------------------------------------------------
-// migration（0011）
+// migration（0012）
 // ---------------------------------------------------------------------------
 
 /// migration を当てていない、インメモリの DB。
@@ -1262,7 +1262,7 @@ async fn migration_keeps_staged_wraps_and_pending_rotations() {
     .await
     .unwrap();
 
-    // 0011 を当てる
+    // 0012 を当てる（main に 0011 の招待の migration があれば、それも当たる）
     db::MIGRATOR.run(&pool).await.unwrap();
     let vaults: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT id, account_key_id FROM vaults ORDER BY id")
@@ -1317,7 +1317,7 @@ async fn migration_keeps_staged_wraps_and_pending_rotations() {
 
 #[tokio::test]
 async fn migration_checks_existing_rows() {
-    // 版 2 なのに Account Key の無い行があれば、0011 は当たらない（`CHECK` を既存の行にも当てる）
+    // 版 2 なのに Account Key の無い行があれば、0012 は当たらない（`CHECK` を既存の行にも当てる）
     let pool = empty_pool().await;
     migrate_up_to(&pool, 10).await;
     let id = insert_user(&pool, "broken@example.com").await;
