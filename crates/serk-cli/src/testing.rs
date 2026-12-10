@@ -308,6 +308,7 @@ impl Fixture {
             policy_marks: None,
             account_id: None,
             finalizing_account_key_id: None,
+            discarded_account_key_ids: Default::default(),
         };
         home.save_account(&account).unwrap();
         home.save_session(&session).unwrap();

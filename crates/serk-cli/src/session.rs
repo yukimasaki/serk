@@ -282,6 +282,22 @@ fn take_new_generation(
 /// Account Key の控えを、その Vault を入れたキャッシュより先に保存する。取れなければエラーにし、呼び出し側は
 /// キャッシュを保存しない（オフラインで開けない Vault を保存しない）。
 fn take_new_account_keys(home: &Home, account: &Account, cache: &Cache) -> anyhow::Result<()> {
+    // 捨てた Account Key でラップした Vault は受け取らない（サーバの巻き戻し）。
+    let disk = home
+        .load_account()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| account.clone());
+    if let Some(v) = cache.vaults.values().find(|v| {
+        v.account_key_id
+            .as_deref()
+            .is_some_and(|id| disk.discarded_account_key_ids.contains(id))
+    }) {
+        anyhow::bail!(
+            "サーバが、捨てた Account Key でラップした Vault {} を返しました。巻き戻しの疑いがあるので、キャッシュを更新しませんでした",
+            v.id
+        );
+    }
     let missing = |home: &Home| -> bool {
         let disk = home
             .load_account()
@@ -762,6 +778,7 @@ pub(crate) fn finish_login(
         policy_marks: None,
         account_id: None,
         finalizing_account_key_id: None,
+        discarded_account_key_ids: Default::default(),
     };
     // 第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、同じアカウントなら前の値を残す。
     ctx.home.save_account(&account)?;

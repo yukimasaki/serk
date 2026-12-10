@@ -147,6 +147,10 @@ impl Home {
                 }
                 // 作り直しの確定の控えは、[`Home::update_master_kdf`] でだけ変える。
                 account.finalizing_account_key_id = disk.finalizing_account_key_id;
+                // 捨てた Account Key の ID は、手元の写しが古くても消さない。
+                account
+                    .discarded_account_key_ids
+                    .extend(disk.discarded_account_key_ids);
             }
         }
         self.write(ACCOUNT, &account)
@@ -574,7 +578,16 @@ pub struct Account {
     /// 始め直さずに、同期と手元の鍵の更新だけを済ませる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalizing_account_key_id: Option<String>,
+    /// 捨てた Account Key の ID（作り直しで今でなくなったもの、取りやめた・始め直した保留のもの）。サーバが
+    /// 出し直しても、今の・保留の Account Key として受け付けない（巻き戻しを見分けるため）。世代を片付けても
+    /// 消さない。ID は秘密ではない。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub discarded_account_key_ids: BTreeSet<String>,
 }
+
+/// [`Account::discarded_account_key_ids`] の数の上限。作り直し 1 回で多くて 2 つ増える。超えるときは古いものを
+/// 消さず、取り込みを断る（消すと、その ID の出し直しを見分けられなくなる）。
+pub const MAX_DISCARDED_ACCOUNT_KEYS: usize = 4096;
 
 /// 高機密の印から作って適用したポリシーの控え（[`Account::policy_marks`]）。
 ///
@@ -812,6 +825,19 @@ impl KdfCandidate {
 }
 
 impl Account {
+    /// 捨てた Account Key の ID に足す（[`MAX_DISCARDED_ACCOUNT_KEYS`] を超えるならエラー）。
+    pub fn discard_account_key(&mut self, id: &str) -> anyhow::Result<()> {
+        if self.discarded_account_key_ids.contains(id) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.discarded_account_key_ids.len() < MAX_DISCARDED_ACCOUNT_KEYS,
+            "捨てた Account Key の控えが上限（{MAX_DISCARDED_ACCOUNT_KEYS} 個）に達しました。`serk purge` のあと `serk login` し直してください"
+        );
+        self.discarded_account_key_ids.insert(id.to_owned());
+        Ok(())
+    }
+
     /// 第 2 段の世代を、新しい順に返す。`kdf_known` が空なら v1（世代 0）だけ。
     pub fn known_generations(&self) -> Vec<KnownMasterKdf> {
         let mut known = self.kdf_known.clone();

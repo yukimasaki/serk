@@ -678,6 +678,13 @@ pub fn reconcile_with(
     }
     let incoming = known_of(state)?;
     let (account, ()) = home.update_master_kdf(|a| {
+        // 捨てた Account Key を、今の・保留の Account Key として出し直す応答は受け付けない（巻き戻し）。
+        for id in incoming.account_key_ids() {
+            anyhow::ensure!(
+                !a.discarded_account_key_ids.contains(id),
+                "サーバが、捨てた Account Key（{id}）を出し直しました。巻き戻しの疑いがあるので受け付けません"
+            );
+        }
         let newest = a.newest_known();
         anyhow::ensure!(
             generation >= newest.generation,
@@ -724,6 +731,12 @@ pub fn reconcile_with(
             if let (Some(mine), Some(theirs)) = (newest.account_key()?, incoming.account_key()?) {
                 if mine.id != theirs.id && !verify.is_some_and(|v| v(&incoming)) {
                     return Err(anyhow::Error::new(UnverifiedAccountKey));
+                }
+            }
+            // 新しい世代で今でも保留でもなくなった Account Key は、捨てた ID に控える。
+            for old in newest.account_key_ids() {
+                if !incoming.account_key_ids().any(|x| x == old) {
+                    a.discard_account_key(old)?;
                 }
             }
             if let Some(old) = &newest.master_kdf {
@@ -775,6 +788,12 @@ fn take_pending(
         && k.pending_wrapped_account_key == incoming.pending_wrapped_account_key
     {
         return Ok(());
+    }
+    if let Some(old) = k.pending_account_key_id.as_deref() {
+        if incoming.pending_account_key_id.as_deref() != Some(old) {
+            // 取りやめた・始め直した保留の Account Key は、捨てた ID に控える。
+            a.discard_account_key(old)?;
+        }
     }
     if let (Some(old), Some(wrapped)) = (
         k.pending_account_key_id.clone(),

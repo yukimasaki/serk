@@ -923,3 +923,65 @@ fn locked_device_follows_a_rotation_by_another_device() {
     assert_rotated(&f, &old, 2);
     assert_readable(&ctx(&f, &[], false), &items);
 }
+
+/// 作り直しで捨てた Account Key（ID とラップの組）を、サーバが新しい世代として出し直しても受け付けない
+/// （今の Master Key で開けても、巻き戻し）。捨てた ID の控えは、世代を片付けても残る。
+#[test]
+fn discarded_account_key_is_not_taken_back() {
+    let Some((f, _)) = v2_fixture() else {
+        return;
+    };
+    let old_state = server_state(&f.home);
+    let old_id = old_state.account_key_id.clone().unwrap();
+    account::rotate_key(&ctx(&f, &[PASSWORD, "y"], false), false).unwrap();
+    let account = f.home.account().unwrap();
+    assert_eq!(account.kdf_known.len(), 1, "古い世代は片付けた");
+    assert!(account.discarded_account_key_ids.contains(&old_id));
+
+    let replay = MasterKdfState {
+        master_key_generation: 3,
+        ..old_state
+    };
+    let first = first_stage(&f, &account);
+    let verify = crate::masterkdf::verify_with_first(&first);
+    assert!(verify(&account.newest_known()), "確かめる鍵はある");
+    let before = account.kdf_known.clone();
+    let err = crate::masterkdf::reconcile_with(&f.home, &replay, Some(&verify)).unwrap_err();
+    assert!(format!("{err:#}").contains("捨てた Account Key"), "{err:#}");
+    assert_eq!(f.home.account().unwrap().kdf_known, before);
+}
+
+/// 取りやめた保留の Account Key を、サーバが保留や新しい今の鍵として出し直しても受け付けない。
+#[test]
+fn aborted_pending_account_key_is_not_taken_back() {
+    let Some((f, _)) = v2_fixture() else {
+        return;
+    };
+    account::STOP_ROTATION_AFTER.with(|c| c.set(Some(0)));
+    assert!(account::rotate_key(&ctx(&f, &[PASSWORD, "y"], false), false).is_err());
+    account::STOP_ROTATION_AFTER.with(|c| c.set(None));
+    let started = server_state(&f.home);
+    let p1 = started.pending_account_key_id.clone().unwrap();
+    account::rotate_key(&ctx(&f, &[], false), true).unwrap();
+    let account = f.home.account().unwrap();
+    assert!(account.discarded_account_key_ids.contains(&p1));
+    let before = account.kdf_known.clone();
+
+    let first = first_stage(&f, &account);
+    let verify = crate::masterkdf::verify_with_first(&first);
+    // 同じ世代の保留として出し直す。
+    let err = crate::masterkdf::reconcile_with(&f.home, &started, Some(&verify)).unwrap_err();
+    assert!(format!("{err:#}").contains("捨てた Account Key"), "{err:#}");
+    // 新しい世代の今の鍵として出し直す。
+    let promoted = MasterKdfState {
+        master_key_generation: started.master_key_generation + 1,
+        account_key_id: started.pending_account_key_id.clone(),
+        wrapped_account_key: started.pending_wrapped_account_key.clone(),
+        pending_account_key_id: None,
+        pending_wrapped_account_key: None,
+        ..started
+    };
+    let err = crate::masterkdf::reconcile_with(&f.home, &promoted, Some(&verify)).unwrap_err();
+    assert!(format!("{err:#}").contains("捨てた Account Key"), "{err:#}");
+    assert_eq!(f.home.account().unwrap().kdf_known, before);
+}
