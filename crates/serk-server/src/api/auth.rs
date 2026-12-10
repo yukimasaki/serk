@@ -237,6 +237,44 @@ fn decode_auth_key(value: &str) -> ApiResult<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+/// ログインしているアカウントの Auth Key を照らし直す（パスキーの最初の登録、ADR 0015 の 6）。
+///
+/// 失敗はログインと同じメールアドレスごとの制限で数え、ロック中なら 429 を返す。合わなければ
+/// 403 `reauthentication_failed`（401 にすると、クライアントがセッションの切れと取り違えるため）。
+pub(crate) async fn verify_auth_key(
+    state: &AppState,
+    user_id: i64,
+    auth_key: &str,
+) -> ApiResult<()> {
+    let auth_key = decode_auth_key(auth_key)?;
+    let mut snapshot = state.pool.begin().await?;
+    ensure_layers_current(state, &mut *snapshot).await?;
+    let row: Option<(String, Vec<u8>, Vec<u8>)> =
+        sqlx::query_as("SELECT email, verifier, verifier_salt FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *snapshot)
+            .await?;
+    snapshot.commit().await?;
+    let (email, expected, salt) = row.ok_or(ApiError::Unauthorized)?;
+    if let Some(left) = state.login_limiter.check(&email) {
+        return Err(ApiError::TooManyRequests {
+            retry_after_secs: left.as_secs() + 1,
+        });
+    }
+    let actual = compute_verifier(state, auth_key, salt).await?;
+    if bool::from(actual.as_slice().ct_eq(&expected)) {
+        state.login_limiter.reset(&email);
+        Ok(())
+    } else {
+        state.login_limiter.record_failure(
+            &email,
+            state.settings.login_max_failures,
+            state.settings.login_lockout,
+        );
+        Err(ApiError::Forbidden("reauthentication_failed"))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ログイン試行の制限
 // ---------------------------------------------------------------------------
@@ -284,7 +322,7 @@ const LIMITER_MAX_ENTRIES: usize = 10_000;
 
 impl LoginLimiter {
     /// ロック中なら残り時間を返す。
-    fn check(&self, email: &str) -> Option<Duration> {
+    pub(crate) fn check(&self, email: &str) -> Option<Duration> {
         let state = self.state.lock().ok()?;
         let now = Instant::now();
         if let Some(attempts) = state.entries.get(email) {
@@ -297,7 +335,7 @@ impl LoginLimiter {
             .and_then(|until| until.checked_duration_since(now))
     }
 
-    fn record_failure(&self, email: &str, max_failures: u32, lockout: Duration) {
+    pub(crate) fn record_failure(&self, email: &str, max_failures: u32, lockout: Duration) {
         self.record_failure_with_capacity(email, max_failures, lockout, LIMITER_MAX_ENTRIES);
     }
 
@@ -346,7 +384,7 @@ impl LoginLimiter {
         }
     }
 
-    fn reset(&self, email: &str) {
+    pub(crate) fn reset(&self, email: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.entries.remove(email);
         }
@@ -648,7 +686,7 @@ struct VerifierRow {
 pub async fn login(
     State(state): State<AppState>,
     SecretJson(req): SecretJson<LoginRequest>,
-) -> ApiResult<SecretJsonResponse<TokenResponse>> {
+) -> ApiResult<Response> {
     let email = normalize_email(&req.email)?;
     if let Some(left) = state.login_limiter.check(&email) {
         return Err(ApiError::TooManyRequests {
@@ -695,16 +733,46 @@ pub async fn login(
         );
         return Err(ApiError::Unauthorized);
     };
-    state.login_limiter.reset(&email);
-
-    let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
-    let tokens = issue_tokens(&state, session_id.clone())?;
-    let now = now_ms();
     let device_name: String = req.device_name.chars().take(100).collect();
+
+    // パスキーの有無の判定とセッションの作成を、同じ書き込みのトランザクションで行う。最初の
+    // パスキーの登録（ほかのセッションを失効させる、ADR 0015 の 4）と並んでも、2 つ目の要素を
+    // 確かめていないセッションを登録のあとに残さない。
+    let mut tx = db::begin_write(&state.pool).await?;
+    if crate::api::passkeys::passkey_count(&mut *tx, user_id).await? == 0 {
+        let tokens = insert_session(&state, &mut *tx, user_id, &device_name, None).await?;
+        tx.commit().await?;
+        state.login_limiter.reset(&email);
+        return Ok(SecretJsonResponse(tokens).into_response());
+    }
+    drop(tx);
+    // パスキーを登録したアカウントは、トークンを出さずに保留中のログインを返す（202、ADR 0015 の
+    // 2）。メールアドレスごとの失敗の記録は、2 つ目の要素を通ってトークンを出したときに消す。
+    let pending = crate::api::login::start_pending_login(&state, user_id, &device_name).await?;
+    Ok((StatusCode::ACCEPTED, SecretJsonResponse(pending)).into_response())
+}
+
+/// 普通のセッションを作り、トークンを返す。
+///
+/// `second_factor_at` は、2 つ目の要素を通って作るセッションなら、その時刻（ADR 0015 の 4）。
+pub(crate) async fn insert_session<'e, E>(
+    state: &AppState,
+    executor: E,
+    user_id: i64,
+    device_name: &str,
+    second_factor_at: Option<i64>,
+) -> ApiResult<TokenResponse>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
+    let tokens = issue_tokens(state, session_id.clone())?;
+    let now = now_ms();
     sqlx::query(
         "INSERT INTO sessions (id, user_id, device_name, access_token_hash, access_expires_at,
-                               refresh_token_hash, refresh_expires_at, created_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               refresh_token_hash, refresh_expires_at, created_at, last_used_at,
+                               second_factor_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(user_id)
@@ -715,9 +783,10 @@ pub async fn login(
     .bind(tokens.refresh_expires_at)
     .bind(now)
     .bind(now)
-    .execute(&state.pool)
+    .bind(second_factor_at)
+    .execute(executor)
     .await?;
-    Ok(SecretJsonResponse(tokens))
+    Ok(tokens)
 }
 
 fn ttl_ms(d: Duration) -> i64 {
@@ -858,10 +927,10 @@ pub async fn issue_extension_session(
     if vault_ids.is_empty() || vault_ids.len() > MAX_SCOPE_VAULTS {
         return Err(ApiError::BadRequest("invalid_vault_ids"));
     }
-    if let Some(old) = &req.replaces {
-        if old.is_empty() || old.len() > 128 {
-            return Err(ApiError::BadRequest("invalid_session_id"));
-        }
+    if let Some(old) = &req.replaces
+        && (old.is_empty() || old.len() > 128)
+    {
+        return Err(ApiError::BadRequest("invalid_session_id"));
     }
 
     let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
@@ -870,6 +939,18 @@ pub async fn issue_extension_session(
 
     let mut tx = db::begin_write(&state.pool).await?;
     let now = now_ms();
+    // 認証のあとに親のセッションが失効していれば（最初のパスキーの登録でほかのセッションを
+    // 失効させたときなど、ADR 0015 の 4）、拡張用のセッションを作らない。
+    let parent_alive: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM sessions WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+    )
+    .bind(&user.session_id)
+    .bind(user.user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if parent_alive.is_none() {
+        return Err(ApiError::Unauthorized);
+    }
     let mut scope = Vec::with_capacity(vault_ids.len());
     for id in vault_ids {
         let generation: i64 =

@@ -31,6 +31,8 @@ pub struct AppState {
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
     /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
     pub verifier_layers: Arc<Vec<Argon2Cost>>,
+    /// パスキーの RP（ADR 0015）。設定が無ければ `None`（パスキーを登録できない）。
+    pub webauthn: Option<Arc<webauthn_rs::Webauthn>>,
 }
 
 impl AppState {
@@ -45,6 +47,10 @@ impl AppState {
     /// - 全アカウントの検証子に、記録した層をすべて重ねた（[`db::apply_verifier_layers`]）。
     ///   終わるまで返らないので、そのあいだ要求を受け付けない
     pub async fn new(pool: SqlitePool, mut settings: Settings) -> anyhow::Result<Self> {
+        let webauthn = match &settings.webauthn {
+            Some(w) => Some(Arc::new(w.build()?)),
+            None => None,
+        };
         let secret = db::server_secret(&pool).await?;
         settings.default_client_kdf =
             db::pinned_client_kdf(&pool, settings.default_client_kdf).await?;
@@ -57,13 +63,13 @@ impl AppState {
                 settings.default_client_kdf
             );
         }
-        if let Some(target) = settings.kdf_target {
-            if !settings.master_cost_range.contains(&target.to_core()) {
-                anyhow::bail!(
-                    "SERK_KDF_TARGET（{target:?}）が、すべてのクライアントが導出できるコストの範囲（{:?}）の外です",
-                    settings.master_cost_range
-                );
-            }
+        if let Some(target) = settings.kdf_target
+            && !settings.master_cost_range.contains(&target.to_core())
+        {
+            anyhow::bail!(
+                "SERK_KDF_TARGET（{target:?}）が、すべてのクライアントが導出できるコストの範囲（{:?}）の外です",
+                settings.master_cost_range
+            );
         }
         // 目標を記録する前に、メモリの予算に収まるかを確かめる（記録すると下げられないため）。
         let budget = settings.kdf_memory_budget_kib;
@@ -87,6 +93,7 @@ impl AppState {
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
             verifier_layers: Arc::new(layers),
+            webauthn,
         })
     }
 }
@@ -157,6 +164,8 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
         layered > 0,
     )
     .await?;
+    api::passkeys::purge_expired_challenges(&state.pool).await?;
+    api::login::purge_expired(&state.pool).await?;
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)

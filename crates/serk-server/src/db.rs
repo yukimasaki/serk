@@ -362,8 +362,10 @@ pub async fn pinned_client_kdf(
     };
     tx.commit().await?;
     let mut fields = stored
-        .chunks_exact(4)
-        .filter_map(|b| b.try_into().ok().map(u32::from_le_bytes));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b));
     let (Some(memory_kib), Some(iterations), Some(parallelism), None, 12) = (
         fields.next(),
         fields.next(),
@@ -398,11 +400,13 @@ fn encode_cost(cost: Argon2Cost) -> Vec<u8> {
 
 /// [`encode_cost`] を並べたものを読む。長さが 12 の倍数でなければ `None`。
 fn decode_costs(bytes: &[u8]) -> Option<Vec<Argon2Cost>> {
-    if bytes.is_empty() || bytes.len() % 12 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(12) {
         return None;
     }
     bytes
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .map(|c| {
             let field = |i: usize| c.get(i..i + 4)?.try_into().ok().map(u32::from_le_bytes);
             Some(Argon2Cost {
