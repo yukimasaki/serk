@@ -15,8 +15,8 @@
 
 import { type BodyRow, groupRows, isSensitive, parseRow } from "./body";
 
-/** 1 文の一部。`strong` は太字、`mark` は高機密の琥珀の印。 */
-export type Segment = { text: string; strong?: boolean; mark?: boolean };
+/** 1 文の一部。`strong` は太字、`mark` は高機密の琥珀の印、`code` は等幅（ID）。 */
+export type Segment = { text: string; strong?: boolean; mark?: boolean; code?: boolean };
 
 /** ［詳細］の 1 行。`tag` は値の出どころ（WSL 側の申告か、Windows 側で確かめたか）。 */
 export type DetailRow = {
@@ -141,18 +141,24 @@ export function screenOf(view: ShowView): Screen {
     // 「アイテムの読み取り」なら見出しは「読み取りの承認」。「鍵の保存」はそのまま
     const short = op !== undefined && what.endsWith(op) ? op : what;
     const skip = ["Vault", ...(op !== undefined && what.endsWith(op) ? ["操作"] : [])];
+    // 「アイテムの読み取り」の「アイテム」（engine.rs の record_kind の名前）。アイテムの行の名前と同じ
+    const kind = op !== undefined && what.endsWith(`の${op}`) ? what.slice(0, -(op.length + 1)) : undefined;
+    const item = kind !== undefined ? fields.find((f) => f.label === kind) : undefined;
     return {
       kind: "flow",
       heading: `${short}の承認`,
       sensitive,
       flow: { caller: "terminal", target: "vault" },
+      // 今回のみの承認はアイテムごとに効くので、アイテムの ID（承認の対象。申告ではない）も 1 文に出す
       sentence: [
         { text: `${SUBJECT}が ` },
         sensitive ? { text: name, mark: true } : { text: name, strong: true },
-        { text: ` の${what}を要求しています` },
+        ...(item !== undefined
+          ? [{ text: ` の${kind} ` }, { text: item.value, strong: true, code: true }, { text: ` の${op ?? what}を要求しています` }]
+          : [{ text: ` の${what}を要求しています` }]),
       ],
       fingerprint: null,
-      details: details(fields, skip, ["アイテム", "鍵"]),
+      details: details(fields, [...skip, ...(item !== undefined ? [item.label] : [])], ["アイテム", "鍵"]),
       scope,
       notice: null,
     };
@@ -225,12 +231,10 @@ export function screenOf(view: ShowView): Screen {
   ) {
     const count = Number(/（(\d+) 件）/.exec(passing.label)?.[1] ?? "0");
     const names = passing.value.split("、");
-    // 2 件までは名前を並べ、3 件からは件数にする（名前の一覧は［詳細］）
-    // 名前に「、」が入っていて分け方が件数と合わないときは、分けずにそのまま出す
-    const listed = count <= 2;
-    const target: Segment[] = !listed
-      ? [{ text: `Vault ${count} 件`, strong: true }]
-      : names.length === count
+    // 渡す Vault の名前は件数にかかわらず全部出す。2 件までは「と」でつなぎ、3 件から（と、名前に「、」が
+    // 入っていて分け方が件数と合わないとき）は一覧のまま出す
+    const target: Segment[] =
+      count <= 2 && names.length === count
         ? names.flatMap((n, i) => [...(i > 0 ? [{ text: " と " }] : []), { text: n, strong: true }])
         : [{ text: passing.value, strong: true }];
     const rows: DetailRow[] = [{ label: "Vault", value: `${passing.value}（${count} 件）` }];
@@ -244,7 +248,7 @@ export function screenOf(view: ShowView): Screen {
       heading: "ブラウザ拡張の解錠",
       sensitive: false,
       flow: { caller: "extension", target: "vault" },
-      sentence: [{ text: `${SUBJECT}が ` }, ...target, { text: listed ? " の鍵を要求しています" : "の鍵を要求しています" }],
+      sentence: [{ text: `${SUBJECT}が ` }, ...target, { text: " の鍵を要求しています" }],
       fingerprint,
       details: rows,
       scope,

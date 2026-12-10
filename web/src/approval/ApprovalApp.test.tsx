@@ -221,7 +221,7 @@ describe("ApprovalApp", () => {
     const dialog = screen.getByRole("alertdialog", { name: "高機密 読み取りの承認" });
     // 時間付きの承認の範囲も説明に入れる（ボタンへ直に移っても読み上げる）
     expect(dialog).toHaveAccessibleDescription(
-      "プログラムが 本番（prod） のアイテムの読み取りを要求しています ［5 分間承認］を選ぶと: この Vault の読み取り（ほかの接続からの要求にも適用）",
+      "プログラムが 本番（prod） のアイテム 0f8c2d1e の読み取りを要求しています ［5 分間承認］を選ぶと: この Vault の読み取り（ほかの接続からの要求にも適用）",
     );
     // 申告は畳んだ［詳細］の中だけ
     expect(screen.queryByText("serk read prod/db")).not.toBeInTheDocument();
@@ -262,7 +262,14 @@ describe("ApprovalApp", () => {
     fireEvent.keyUp(window, { key: " ", code: "Space" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(chosen(sent)).toEqual([]);
+    // ［詳細］で押し始め、ほかのボタンへ移して戻してから離しても、開閉しない
     toggle.focus();
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter" });
+    screen.getByRole("button", { name: "拒否" }).focus();
+    toggle.focus();
+    fireEvent.keyUp(window, { key: "Enter", code: "Enter" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(chosen(sent)).toEqual([]);
     // 次の show で閉じる
     press("Enter");
     send({ type: "show", ...fixture.normal });

@@ -152,6 +152,10 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
     };
     // 押し始めたボタンからフォーカスが外れたら、そのボタンの押下の記録を消す
     const onFocusOut = (e: FocusEvent) => {
+      // ［詳細］からフォーカスが外れたら、そこで押し始めたキーの記録を消す
+      if (e.target instanceof Element && isToggle(e.target)) {
+        toggleKeys.current.clear();
+      }
       const left = e.target instanceof Element ? buttonOf(e.target) : null;
       if (left !== null) {
         gate.current.leave(left);
@@ -251,7 +255,9 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
               s.mark ? (
                 <mark key={i}>{s.text}</mark>
               ) : s.strong ? (
-                <b key={i}>{s.text}</b>
+                <b key={i} className={cn(s.code && "approval-mono")}>
+                  {s.text}
+                </b>
               ) : (
                 <Fragment key={i}>{s.text}</Fragment>
               ),
