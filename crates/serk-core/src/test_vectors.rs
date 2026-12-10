@@ -1331,6 +1331,7 @@ pub mod account_key_vectors {
     pub const PRF_WRAP_NONCE_START: u8 = 0xd0;
 
     pub const RECOVERY_KEY_HEX: &str = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
+    pub const SECRET_KEY_STARTING_WITH_RK: &str = "RKAAA-AAAAA-AAAAA-AAAAA-AAAAA-A";
     pub const RECOVERY_KEY_TEXT: &str = "RK-6DQ5F-Q5UUW-LIO6D-JLJFT-YLI6B-4";
     pub const RECOVERY_WRAP_KEY_HEX: &str =
         "23551266d12412ab9a024c5ef191ba772150d5c7c23d66a5b9be7185cd1bc751";
@@ -1645,6 +1646,20 @@ mod tests {
         let rk = RecoveryKey::from_slice(&decode_hex(v::RECOVERY_KEY_HEX)).unwrap();
         assert_eq!(rk.to_text().as_str(), v::RECOVERY_KEY_TEXT);
         assert_eq!(RecoveryKey::parse(v::RECOVERY_KEY_TEXT).unwrap(), rk);
+        for text in [v::RECOVERY_KEY_TEXT, "r k-6dq5f q5uuw-lio6d-jljft-yli6b-4"] {
+            assert!(crate::secret_key::has_recovery_key_format(text.chars()));
+            assert_eq!(RecoveryKey::parse(text).unwrap(), rk);
+        }
+        assert!(!crate::secret_key::has_recovery_key_format(
+            v::SECRET_KEY_STARTING_WITH_RK.chars()
+        ));
+        assert!(crate::SecretKey::parse(v::SECRET_KEY_STARTING_WITH_RK).is_ok());
+        assert!(RecoveryKey::parse(v::SECRET_KEY_STARTING_WITH_RK).is_err());
+        let same = RecoveryKey::from_array(sk.as_bytes());
+        assert!(matches!(
+            derive_recovery_keys(&same, &sk),
+            Err(crate::Error::RecoveryKeyMatchesSecretKey)
+        ));
         let keys = derive_recovery_keys(&rk, &sk).unwrap();
         assert_eq!(
             keys.wrap_key.as_bytes().to_vec(),

@@ -946,6 +946,13 @@ fn account_key_golden_vectors() {
         rk_bytes
     );
     assert!(serk_wasm::parse_recovery_key(&JsString::from(&v::RECOVERY_KEY_TEXT[3..])).is_none());
+    assert!(serk_wasm::is_recovery_key_text(&JsString::from(
+        v::RECOVERY_KEY_TEXT
+    )));
+    let secret_starting_with_rk = JsString::from(v::SECRET_KEY_STARTING_WITH_RK);
+    assert!(!serk_wasm::is_recovery_key_text(&secret_starting_with_rk));
+    assert!(serk_wasm::parse_secret_key(&secret_starting_with_rk).is_some());
+    assert!(serk_wasm::recovery_auth_key(&sk_js, &sk_js).is_err());
     assert_eq!(
         serk_wasm::recovery_auth_key(&rk_js, &sk_js)
             .unwrap()

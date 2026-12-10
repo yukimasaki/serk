@@ -106,7 +106,7 @@ key_type!(
 key_type!(
     /// マスターパスワードを忘れたときの 128bit の復旧キー（ADR 0018 の 1）。
     ///
-    /// 生成と文字表記（`generate` / `to_text` / `parse`）は [`crate::account_key`] にある。
+    /// 生成と文字表記（`generate` / `to_text` / `parse`）は [`crate::secret_key`] にある。
     RecoveryKey,
     SECRET_KEY_LEN
 );

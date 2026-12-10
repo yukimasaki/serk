@@ -56,6 +56,9 @@ pub enum Error {
     /// 入力は秘密の値そのものなので、中身は持たない。
     #[error("復旧キーの形式が正しくありません")]
     MalformedRecoveryKey,
+    /// 復旧キーと Secret Key が同じ値では、両方を要求する意味がなくなる。
+    #[error("復旧キーと Secret Key に同じ値は使えません")]
+    RecoveryKeyMatchesSecretKey,
     /// ワンタイムパスワード（TOTP）の値を読めない。
     ///
     /// 中身は読めなかった理由（固定の文）だけで、入力の値は含めない。
