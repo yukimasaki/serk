@@ -1,6 +1,6 @@
 # 0015. ログインの 2 つ目の要素にパスキー（WebAuthn）を足す
 
-- 状態: 提案（下書き）
+- 状態: 決定
 - 日付: 2026-12-10
 - 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0007](0007-server-auth-derived-auth-key.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[#154](https://github.com/yukimasaki/serk/issues/154)
 

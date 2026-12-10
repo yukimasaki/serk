@@ -18,4 +18,4 @@
 | [0012](0012-kdf-cost-upgrade-on-login.md) | 既存のアカウントの KDF のコストを、ログインのときに上げる（2 段の鍵導出） | 決定 | 2026-12-09 |
 | [0013](0013-vault-key-rotation.md) | Vault Key のローテーション | 決定 | 2026-12-09 |
 | [0014](0014-browser-extension-scope-and-threat-model.md) | ブラウザ拡張（Chrome）の守る範囲：拡張の中で復号し、ログイン情報の Vault だけを出す | 決定（一部未決） | 2026-12-09 |
-| [0015](0015-passkey-second-factor.md) | ログインの 2 つ目の要素にパスキー（WebAuthn）を足す | 提案（下書き） | 2026-12-10 |
+| [0015](0015-passkey-second-factor.md) | ログインの 2 つ目の要素にパスキー（WebAuthn）を足す | 決定 | 2026-12-10 |
