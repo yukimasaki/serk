@@ -54,6 +54,11 @@ impl Config {
     ///   `<メモリ（KiB）>,<反復回数>,<並列度>` の形（例 `262144,3,1`）。無ければ作り直さない
     /// - `SERK_SIGNUPS_ALLOWED`：`false` / `0` / `no` で、アカウントの登録を断る（既定は受け付ける）。
     ///   使う人のアカウントを作ったあとで閉じる
+    /// - `SERK_KEY_HIERARCHY_V2`：`true` / `1` / `yes` で、鍵の階層の版 2（Account Key を挟む形。
+    ///   ADR 0017 の 1）への切り替えの確定を受け付ける（既定は受け付けない）。**Account Key の作り直し
+    ///   （ADR 0017 の 1-1）が入るまで有効にしない**。版 2 では、古いパスワードと Secret Key と古い
+    ///   バックアップが漏れたときに、パスワードの変更と Vault の鍵のローテーションでは守り直せなくなる。
+    ///   また、そのサーバを使うすべてのクライアントを、版 2 を読める版に上げてから有効にする
     /// - `SERK_PUBLIC_URL`：WebUI の公開の URL（例 `https://serk.example.com`）。パスキーの
     ///   オリジンにする（ADR 0015 の 2-1）。無ければ、ループバックで待ち受けるときは
     ///   `http://localhost:<ポート>` にし、TLS 終端プロキシの背後ではパスキーを使えなくする
@@ -120,6 +125,11 @@ impl Config {
         if let Some(value) = get("SERK_SIGNUPS_ALLOWED") {
             settings.signups_allowed = parse_bool(&value).with_context(|| {
                 format!("SERK_SIGNUPS_ALLOWED の値が不正です（true か false）: {value}")
+            })?;
+        }
+        if let Some(value) = get("SERK_KEY_HIERARCHY_V2") {
+            settings.key_hierarchy_v2 = parse_bool(&value).with_context(|| {
+                format!("SERK_KEY_HIERARCHY_V2 の値が不正です（true か false）: {value}")
             })?;
         }
         if let Some(target) = get("SERK_KDF_TARGET").filter(|v| !v.trim().is_empty()) {
@@ -323,6 +333,10 @@ pub struct Settings {
     /// アカウントの登録（`/auth/register` と `/auth/registration-params`）を受け付けるか
     /// （`SERK_SIGNUPS_ALLOWED`）。`false` なら 403 `registration_closed` を返す。
     pub signups_allowed: bool,
+    /// 鍵の階層の版 2 への切り替えの確定を受け付けるか（`SERK_KEY_HIERARCHY_V2`、ADR 0017 の 1）。
+    /// `false` なら `POST /account/key-hierarchy` と一時保存を 409 `key_hierarchy_disabled` で断る。
+    /// すでに版 2 のアカウントの扱い（照合と置き換え）は、この設定によらず続ける。
+    pub key_hierarchy_v2: bool,
     /// 差分同期と一覧の 1 回の応答の本文のバイト数の上限。暗号文の大きさと、行と応答の外側に
     /// 見込む上限（`api::page`）から決めるので超えない。1 件だけで超えるときはその 1 件だけを
     /// 返す（アイテムの暗号文は 1 つ 1.5 MiB まで）。
@@ -382,6 +396,7 @@ impl Default for Settings {
             page_max_changes: 500,
             page_max_bytes: 8 * 1024 * 1024,
             signups_allowed: true,
+            key_hierarchy_v2: false,
             webauthn: None,
             second_factor_max_failures: 10,
             second_factor_lockout: Duration::from_secs(15 * 60),

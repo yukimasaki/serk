@@ -1,0 +1,802 @@
+//! 鍵の階層の版 2（ADR 0017 の 1）の統合テスト。
+//!
+//! クライアント側の鍵導出とラップは `serk-core` で実際に行う。サーバは Account Key を Master Key で
+//! 包んだもの・Account Key でラップした Vault Key（暗号文）だけを受け取り、鍵そのものは受け取らない。
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http_body_util::BodyExt as _;
+use serde_json::{Value, json};
+use serk_core::test_vectors::KDF_VECTOR;
+use serk_core::{
+    AccountKey, Envelope, KdfCost, KdfParams, MasterKdfParams, MasterKey, SecretKey, SymmetricKey,
+    VaultMetadata, derive_first_stage, encrypt_vault_metadata, generate_account_key,
+    generate_key_id, generate_vault_key, unwrap_account_key_with_master, unwrap_vault_key,
+    unwrap_vault_key_with_account_key, wrap_account_key_with_master, wrap_vault_key,
+    wrap_vault_key_with_account_key,
+};
+use serk_server::config::{Argon2Cost, Settings};
+use serk_server::{AppState, db, router};
+use sqlx::SqlitePool;
+use tower::ServiceExt as _;
+
+/// テストの目標（テスト用の範囲に収まる小さなコスト）。
+const TARGET: Argon2Cost = Argon2Cost {
+    memory_kib: 32,
+    iterations: 1,
+    parallelism: 1,
+};
+const HIGHER: Argon2Cost = Argon2Cost {
+    memory_kib: 64,
+    iterations: 2,
+    parallelism: 1,
+};
+
+fn core(c: Argon2Cost) -> KdfCost {
+    c.to_core()
+}
+
+fn settings(target: Option<Argon2Cost>) -> Settings {
+    Settings {
+        kdf_target: target,
+        key_hierarchy_v2: true,
+        ..Settings::for_tests()
+    }
+}
+
+struct TestApp {
+    router: Router,
+    pool: SqlitePool,
+}
+
+/// 同じ DB で、設定を変えてサーバを起動し直す。
+async fn start(pool: &SqlitePool, target: Option<Argon2Cost>) -> TestApp {
+    start_with_state(pool, target).await.0
+}
+
+async fn start_with_state(pool: &SqlitePool, target: Option<Argon2Cost>) -> (TestApp, AppState) {
+    let state = AppState::new(pool.clone(), settings(target)).await.unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool: pool.clone(),
+    };
+    (app, state)
+}
+
+struct Res {
+    status: StatusCode,
+    body: Value,
+    raw: String,
+}
+
+impl TestApp {
+    async fn call(
+        &self,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        if_match: Option<i64>,
+        body: Option<Value>,
+    ) -> Res {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        if let Some(v) = if_match {
+            req = req.header(header::IF_MATCH, format!("\"{v}\""));
+        }
+        let req = match body {
+            Some(b) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        };
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let raw = String::from_utf8(bytes.to_vec()).unwrap();
+        let body = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        Res { status, body, raw }
+    }
+}
+
+const PASSWORD: &[u8] = b"correct horse battery staple";
+
+/// テスト用のクライアント。パスワードから第 1 段だけを計算して持つ（Master Key はクライアントの中だけ）。
+struct Client {
+    email: String,
+    secret_key: SecretKey,
+    kdf: KdfParams,
+    auth_key_b64: String,
+}
+
+impl Client {
+    fn new(email: &str) -> Self {
+        let mut salt = vec![0u8; 16];
+        getrandom::getrandom(&mut salt).unwrap();
+        let kdf = KdfParams {
+            salt,
+            ..KDF_VECTOR.params()
+        };
+        let secret_key = SecretKey::generate().unwrap();
+        let stage = derive_first_stage(PASSWORD, &secret_key, &kdf).unwrap();
+        Self {
+            email: email.to_owned(),
+            secret_key,
+            auth_key_b64: URL_SAFE_NO_PAD.encode(stage.auth_key().unwrap().as_bytes()),
+            kdf,
+        }
+    }
+
+    fn master_v1(&self) -> MasterKey {
+        derive_first_stage(PASSWORD, &self.secret_key, &self.kdf)
+            .unwrap()
+            .master_key_v1()
+            .unwrap()
+    }
+
+    fn master_v2(&self, params: &MasterKdfParams) -> MasterKey {
+        derive_first_stage(PASSWORD, &self.secret_key, &self.kdf)
+            .unwrap()
+            .master_key_v2(params)
+            .unwrap()
+    }
+
+    fn register_body(&self, master: Option<&MasterKdfParams>) -> Value {
+        let mut body = json!({
+            "email": self.email,
+            "kdf": {
+                "memory_kib": self.kdf.memory_kib,
+                "iterations": self.kdf.iterations,
+                "parallelism": self.kdf.parallelism,
+                "salt": URL_SAFE_NO_PAD.encode(&self.kdf.salt),
+            },
+            "auth_key": self.auth_key_b64,
+        });
+        if let Some(m) = master {
+            body["master_kdf"] = master_json(m);
+        }
+        body
+    }
+}
+
+fn master_json(m: &MasterKdfParams) -> Value {
+    json!({
+        "memory_kib": m.memory_kib,
+        "iterations": m.iterations,
+        "parallelism": m.parallelism,
+        "salt": URL_SAFE_NO_PAD.encode(m.salt),
+    })
+}
+
+async fn register(app: &TestApp, c: &Client, master: Option<&MasterKdfParams>) -> Res {
+    app.call(
+        Method::POST,
+        "/api/v1/auth/register",
+        None,
+        None,
+        Some(c.register_body(master)),
+    )
+    .await
+}
+
+async fn login_status(app: &TestApp, email: &str, auth_key_b64: &str) -> Res {
+    app.call(
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        None,
+        Some(json!({ "email": email, "auth_key": auth_key_b64 })),
+    )
+    .await
+}
+
+async fn login(app: &TestApp, c: &Client) -> String {
+    let res = login_status(app, &c.email, &c.auth_key_b64).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body["access_token"].as_str().unwrap().to_owned()
+}
+
+/// Vault を作る。`generation` は付ける Master Key の世代（`None` なら付けない）。
+async fn create_vault(
+    app: &TestApp,
+    token: &str,
+    master: &MasterKey,
+    vault_id: &str,
+    generation: Option<i64>,
+) -> (Res, SymmetricKey) {
+    let vk = generate_vault_key().unwrap();
+    // 作成した Vault の鍵の世代は 1（ADR 0013）。
+    let wrapped = wrap_vault_key(master, vault_id, 1, &vk).unwrap();
+    let meta = encrypt_vault_metadata(
+        &vk,
+        vault_id,
+        &VaultMetadata {
+            name: vault_id.to_owned(),
+            description: String::new(),
+            sensitive: false,
+            extra: Default::default(),
+        },
+    )
+    .unwrap();
+    let mut body = json!({
+        "id": vault_id,
+        "encrypted_metadata": meta.to_string(),
+        "wrapped_key": wrapped.to_string(),
+    });
+    if let Some(g) = generation {
+        body["master_key_generation"] = json!(g);
+    }
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults",
+            Some(token),
+            None,
+            Some(body),
+        )
+        .await;
+    (res, vk)
+}
+
+async fn master_kdf(app: &TestApp, token: &str) -> Value {
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/account/master-kdf",
+            Some(token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body
+}
+
+async fn sync_all(app: &TestApp, token: &str) -> Value {
+    let res = app
+        .call(Method::GET, "/api/v1/sync?since=0", Some(token), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body
+}
+
+/// 差分同期の Vault の鍵の世代。
+fn epoch_of(v: &Value) -> u64 {
+    v["key_epoch"].as_u64().unwrap()
+}
+
+/// 版 2 への切り替えの本文。差分同期の Vault を、v1 の Master Key で開いて Account Key でラップし直す。
+fn hierarchy_body(
+    sync: &Value,
+    old: &MasterKey,
+    new: &MasterKey,
+    account_key: &AccountKey,
+    account_key_id: &str,
+    expected_generation: i64,
+    params: &MasterKdfParams,
+) -> Value {
+    let vaults: Vec<Value> = sync["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let id = v["id"].as_str().unwrap();
+            let epoch = epoch_of(v);
+            let wrapped: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+            let vk = unwrap_vault_key(old, id, epoch, &wrapped).unwrap();
+            let rewrapped = wrap_vault_key_with_account_key(account_key, id, epoch, &vk).unwrap();
+            json!({
+                "vault_id": id,
+                "generation": v["generation"],
+                "version": v["version"],
+                "key_epoch": v["key_epoch"],
+                "wrapped_key": rewrapped.to_string(),
+            })
+        })
+        .collect();
+    let wrapped_ak = wrap_account_key_with_master(new, account_key_id, account_key).unwrap();
+    json!({
+        "expected_generation": expected_generation,
+        "master_kdf": master_json(params),
+        "account_key_id": account_key_id,
+        "wrapped_account_key": wrapped_ak.to_string(),
+        "vaults": vaults,
+    })
+}
+
+async fn post(app: &TestApp, token: &str, uri: &str, body: Value) -> Res {
+    app.call(Method::POST, uri, Some(token), None, Some(body))
+        .await
+}
+
+/// 版 2 のアカウント（Vault を 1 つ持つ）を作る。Master Key（v2）・Account Key とその ID・トークンを返す。
+struct V2 {
+    c: Client,
+    token: String,
+    params: MasterKdfParams,
+    master: MasterKey,
+    account_key: AccountKey,
+    account_key_id: String,
+    vault_key: SymmetricKey,
+}
+
+async fn v2_account(app: &TestApp, email: &str) -> V2 {
+    let c = Client::new(email);
+    assert_eq!(register(app, &c, None).await.status, StatusCode::CREATED);
+    let token = login(app, &c).await;
+    let v1 = c.master_v1();
+    let (res, vault_key) = create_vault(app, &token, &v1, "a", None).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let sync = sync_all(app, &token).await;
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let master = c.master_v2(&params);
+    let account_key = generate_account_key().unwrap();
+    let account_key_id = generate_key_id().unwrap();
+    let res = post(
+        app,
+        &token,
+        "/api/v1/account/key-hierarchy",
+        hierarchy_body(
+            &sync,
+            &v1,
+            &master,
+            &account_key,
+            &account_key_id,
+            0,
+            &params,
+        ),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    V2 {
+        c,
+        token,
+        params,
+        master,
+        account_key,
+        account_key_id,
+        vault_key,
+    }
+}
+
+#[tokio::test]
+async fn switch_is_refused_until_enabled() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            kdf_target: Some(TARGET),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state),
+        pool: pool.clone(),
+    };
+    let c = Client::new("off@example.com");
+    assert_eq!(register(&app, &c, None).await.status, StatusCode::CREATED);
+    let token = login(&app, &c).await;
+    let sync = sync_all(&app, &token).await;
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let ak = generate_account_key().unwrap();
+    let id = generate_key_id().unwrap();
+    let body = hierarchy_body(
+        &sync,
+        &c.master_v1(),
+        &c.master_v2(&params),
+        &ak,
+        &id,
+        0,
+        &params,
+    );
+    let res = post(&app, &token, "/api/v1/account/key-hierarchy", body.clone()).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "key_hierarchy_disabled");
+    let res = post(
+        &app,
+        &token,
+        "/api/v1/account/key-hierarchy/staged-vaults",
+        body,
+    )
+    .await;
+    assert_eq!(res.body["error"], "key_hierarchy_disabled");
+    let state = master_kdf(&app, &token).await;
+    assert_eq!(state["key_hierarchy"], 1);
+    assert_eq!(state["account_key_id"], Value::Null);
+}
+
+#[tokio::test]
+async fn switch_from_v1_to_hierarchy_v2() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "v2@example.com").await;
+
+    // 版・Account Key の ID・Master Key で包んだ Account Key が返り、世代は 1 進む
+    let state = master_kdf(&app, &a.token).await;
+    assert_eq!(state["key_hierarchy"], 2);
+    assert_eq!(state["master_key_generation"], 1);
+    assert_eq!(state["account_key_id"], a.account_key_id.as_str());
+    let wrapped: Envelope = state["wrapped_account_key"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let ak = unwrap_account_key_with_master(&a.master, &a.account_key_id, &wrapped).unwrap();
+    assert_eq!(ak, a.account_key);
+    // Vault Key は Account Key で開ける（Master Key では開けない）
+    let sync = sync_all(&app, &a.token).await;
+    let v = &sync["vaults"][0];
+    let w: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        unwrap_vault_key_with_account_key(&ak, "a", epoch_of(v), &w).unwrap(),
+        a.vault_key
+    );
+    assert!(unwrap_vault_key(&a.master, "a", epoch_of(v), &w).is_err());
+
+    // もう版 2 なので、もう一度は切り替えない
+    let other_ak = generate_account_key().unwrap();
+    let other_id = generate_key_id().unwrap();
+    let res = post(
+        &app,
+        &a.token,
+        "/api/v1/account/key-hierarchy",
+        json!({
+            "expected_generation": 1,
+            "master_kdf": master_json(&a.params),
+            "account_key_id": other_id,
+            "wrapped_account_key":
+                wrap_account_key_with_master(&a.master, &other_id, &other_ak).unwrap().to_string(),
+            "vaults": [],
+        }),
+    )
+    .await;
+    assert_eq!(res.body["error"], "key_hierarchy_changed");
+}
+
+#[tokio::test]
+async fn vault_writes_check_hierarchy_and_account_key() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "writes@example.com").await;
+
+    // 版 2 を知らない古いクライアント（Master Key でラップし、版を付けない）は断る
+    let (res, _) = create_vault(&app, &a.token, &a.master, "old", Some(1)).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "key_hierarchy_changed");
+
+    let vk = generate_vault_key().unwrap();
+    let meta = encrypt_vault_metadata(
+        &vk,
+        "new",
+        &VaultMetadata {
+            name: "new".to_owned(),
+            description: String::new(),
+            sensitive: false,
+            extra: Default::default(),
+        },
+    )
+    .unwrap();
+    let wrapped = wrap_vault_key_with_account_key(&a.account_key, "new", 1, &vk).unwrap();
+    let body = |akid: &str| {
+        json!({
+            "id": "new",
+            "encrypted_metadata": meta.to_string(),
+            "wrapped_key": wrapped.to_string(),
+            "key_hierarchy": 2,
+            "account_key_id": akid,
+        })
+    };
+    // 違う Account Key の ID は断る
+    let res = post(
+        &app,
+        &a.token,
+        "/api/v1/vaults",
+        body(&generate_key_id().unwrap()),
+    )
+    .await;
+    assert_eq!(res.body["error"], "account_key_changed");
+    // Master Key の世代は照らさない（付けなくても、古い世代でも通る）
+    let res = post(&app, &a.token, "/api/v1/vaults", body(&a.account_key_id)).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+}
+
+#[tokio::test]
+async fn v1_switch_waits_for_pending_rotation() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("rot1@example.com");
+    assert_eq!(register(&app, &c, None).await.status, StatusCode::CREATED);
+    let token = login(&app, &c).await;
+    let v1 = c.master_v1();
+    let (res, _) = create_vault(&app, &token, &v1, "a", None).await;
+    assert_eq!(res.status, StatusCode::CREATED);
+    begin_rotation(&app, &token, "a", json!({ "wrapped_key": wrap_vault_key(&v1, "a", 2, &generate_vault_key().unwrap()).unwrap().to_string() })).await;
+    let sync = sync_all(&app, &token).await;
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let ak = generate_account_key().unwrap();
+    let id = generate_key_id().unwrap();
+    let res = post(
+        &app,
+        &token,
+        "/api/v1/account/key-hierarchy",
+        hierarchy_body(&sync, &v1, &c.master_v2(&params), &ak, &id, 0, &params),
+    )
+    .await;
+    assert_eq!(res.body["error"], "rotation_pending");
+}
+
+/// ローテーションを始める。`extra` に `wrapped_key` と、版 2 なら `key_hierarchy`・`account_key_id` を入れる。
+async fn begin_rotation(app: &TestApp, token: &str, vault_id: &str, extra: Value) -> Res {
+    let sync = sync_all(app, token).await;
+    let v = sync["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == vault_id)
+        .unwrap()
+        .clone();
+    let vk = generate_vault_key().unwrap();
+    let meta = encrypt_vault_metadata(
+        &vk,
+        vault_id,
+        &VaultMetadata {
+            name: vault_id.to_owned(),
+            description: String::new(),
+            sensitive: false,
+            extra: Default::default(),
+        },
+    )
+    .unwrap();
+    let mut body = json!({
+        "key_epoch": epoch_of(&v) + 1,
+        "encrypted_metadata": meta.to_string(),
+    });
+    for (k, val) in extra.as_object().unwrap() {
+        body[k] = val.clone();
+    }
+    let res = app
+        .call(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/rotation"),
+            Some(token),
+            v["version"].as_i64(),
+            Some(body),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    res
+}
+
+#[tokio::test]
+async fn v2_master_change_keeps_vault_wraps_and_pending_rotation() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "kdf2@example.com").await;
+
+    // 版 2 で始めたローテーション（新しい鍵は Account Key でラップ）
+    let new_vk = generate_vault_key().unwrap();
+    let rot = begin_rotation(
+        &app,
+        &a.token,
+        "a",
+        json!({
+            "wrapped_key": wrap_vault_key_with_account_key(&a.account_key, "a", 2, &new_vk)
+                .unwrap()
+                .to_string(),
+            "key_hierarchy": 2,
+            "account_key_id": a.account_key_id,
+        }),
+    )
+    .await;
+    let rotation_id = rot.body["rotation_id"].as_str().unwrap().to_owned();
+    let before = sync_all(&app, &a.token).await["vaults"][0]["wrapped_key"].clone();
+
+    // 目標を上げて、第 2 段を切り替える。版 2 では Account Key のラップだけを送る
+    let app = start(&pool, Some(HIGHER)).await;
+    let params = MasterKdfParams::generate(core(HIGHER)).unwrap();
+    let new_master = a.c.master_v2(&params);
+    let wrapped_ak = wrap_account_key_with_master(&new_master, &a.account_key_id, &a.account_key)
+        .unwrap()
+        .to_string();
+    let base = json!({
+        "expected_generation": 1,
+        "master_kdf": master_json(&params),
+        "key_hierarchy": 2,
+        "account_key_id": a.account_key_id,
+        "wrapped_account_key": wrapped_ak,
+    });
+    // 版を付けない（版 1 のつもりの）要求は断る
+    let mut v1_body = base.clone();
+    v1_body.as_object_mut().unwrap().remove("key_hierarchy");
+    v1_body.as_object_mut().unwrap().remove("account_key_id");
+    v1_body
+        .as_object_mut()
+        .unwrap()
+        .remove("wrapped_account_key");
+    v1_body["vaults"] = json!([]);
+    let res = post(&app, &a.token, "/api/v1/account/master-kdf", v1_body).await;
+    assert_eq!(res.body["error"], "key_hierarchy_changed");
+    // 違う Account Key の ID は断る
+    let mut wrong = base.clone();
+    wrong["account_key_id"] = json!(generate_key_id().unwrap());
+    let res = post(&app, &a.token, "/api/v1/account/master-kdf", wrong).await;
+    assert_eq!(res.body["error"], "account_key_changed");
+    // Vault のラップは送らない
+    let mut with_vaults = base.clone();
+    with_vaults["vaults"] = json!([{ "vault_id": "a", "generation": 1, "version": 1, "key_epoch": 1,
+        "wrapped_key": before.clone() }]);
+    let res = post(&app, &a.token, "/api/v1/account/master-kdf", with_vaults).await;
+    assert_eq!(res.body["error"], "unexpected_vaults");
+    // 一時保存は要らない
+    let mut stage = base.clone();
+    stage["vaults"] = json!([]);
+    let res = post(
+        &app,
+        &a.token,
+        "/api/v1/account/master-kdf/staged-vaults",
+        stage,
+    )
+    .await;
+    assert_eq!(res.body["error"], "staging_not_needed");
+    // 保留中のローテーションがあっても切り替えられる（版 2 では照らさない）
+    let res = post(&app, &a.token, "/api/v1/account/master-kdf", base).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["master_key_generation"], 2);
+
+    // Vault のラップは変わらず、新しい Master Key で Account Key を開ける
+    let after = sync_all(&app, &a.token).await;
+    assert_eq!(after["vaults"][0]["wrapped_key"], before);
+    let state = master_kdf(&app, &a.token).await;
+    let w: Envelope = state["wrapped_account_key"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unwrap_account_key_with_master(&new_master, &a.account_key_id, &w).unwrap(),
+        a.account_key
+    );
+
+    // 版 2 で始めたローテーションは、Master Key の世代が変わっても確定できる
+    let v = &after["vaults"][0];
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/a/rotation/commit",
+            Some(&a.token),
+            v["version"].as_i64(),
+            Some(json!({ "rotation_id": rotation_id })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let after = sync_all(&app, &a.token).await;
+    let v = &after["vaults"][0];
+    let w: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        unwrap_vault_key_with_account_key(&a.account_key, "a", epoch_of(v), &w).unwrap(),
+        new_vk
+    );
+}
+
+#[tokio::test]
+async fn staged_switch_attempts_do_not_mix() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("stage@example.com");
+    assert_eq!(register(&app, &c, None).await.status, StatusCode::CREATED);
+    let token = login(&app, &c).await;
+    let v1 = c.master_v1();
+    let (res, vk) = create_vault(&app, &token, &v1, "a", None).await;
+    assert_eq!(res.status, StatusCode::CREATED);
+    let sync = sync_all(&app, &token).await;
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let master = c.master_v2(&params);
+    // 2 台の端末が、別の Account Key で同時に預ける
+    let attempts: Vec<(AccountKey, String, Value)> = (0..2)
+        .map(|_| {
+            let ak = generate_account_key().unwrap();
+            let id = generate_key_id().unwrap();
+            let body = hierarchy_body(&sync, &v1, &master, &ak, &id, 0, &params);
+            (ak, id, body)
+        })
+        .collect();
+    for (_, _, body) in &attempts {
+        let res = post(
+            &app,
+            &token,
+            "/api/v1/account/key-hierarchy/staged-vaults",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        assert_eq!(res.body["staged"], 1);
+    }
+    // 1 台目が、預けたラップで確定する（本文の Vault は空）
+    let (ak0, id0, body0) = &attempts[0];
+    let mut commit = body0.clone();
+    commit["vaults"] = json!([]);
+    let res = post(&app, &token, "/api/v1/account/key-hierarchy", commit).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    // 1 台目の Account Key で開ける（2 台目のラップは混ざらない）
+    let after = sync_all(&app, &token).await;
+    let v = &after["vaults"][0];
+    let w: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        unwrap_vault_key_with_account_key(ak0, "a", epoch_of(v), &w).unwrap(),
+        vk
+    );
+    assert_eq!(
+        master_kdf(&app, &token).await["account_key_id"],
+        id0.as_str()
+    );
+    // 一時保存は試みによらずすべて消える。2 台目の確定は断る
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM master_kdf_staged_vaults")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let (_, _, body1) = &attempts[1];
+    let res = post(&app, &token, "/api/v1/account/key-hierarchy", body1.clone()).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn v2_password_change_replaces_only_the_account_key_wrap() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "pw2@example.com").await;
+    let before = sync_all(&app, &a.token).await["vaults"][0]["wrapped_key"].clone();
+
+    let new_password: &[u8] = b"another long passphrase";
+    let stage = derive_first_stage(new_password, &a.c.secret_key, &a.c.kdf).unwrap();
+    let new_auth_key = URL_SAFE_NO_PAD.encode(stage.auth_key().unwrap().as_bytes());
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let new_master = stage.master_key_v2(&params).unwrap();
+    let res = post(
+        &app,
+        &a.token,
+        "/api/v1/account/password",
+        json!({
+            "current_auth_key": a.c.auth_key_b64,
+            "new_auth_key": new_auth_key,
+            "expected_generation": 1,
+            "master_kdf": master_json(&params),
+            "key_hierarchy": 2,
+            "account_key_id": a.account_key_id,
+            "wrapped_account_key":
+                wrap_account_key_with_master(&new_master, &a.account_key_id, &a.account_key)
+                    .unwrap()
+                    .to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let token = res.body["session"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        sync_all(&app, &token).await["vaults"][0]["wrapped_key"],
+        before
+    );
+    let state = master_kdf(&app, &token).await;
+    let w: Envelope = state["wrapped_account_key"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unwrap_account_key_with_master(&new_master, &a.account_key_id, &w).unwrap(),
+        a.account_key
+    );
+    assert!(unwrap_account_key_with_master(&a.master, &a.account_key_id, &w).is_err());
+}
