@@ -188,6 +188,30 @@ fn passkey_accounts_rotate_and_purge_in_the_webui() {
     items::item_delete(&ctx, Some(&vid), &iid, false).unwrap();
 }
 
+/// パスキーで承認したばかりのセッションでも、再暗号化のあいだに step-up の時間が過ぎたら、
+/// 確定できないローテーションを残さずに取りやめる（#199）。
+#[test]
+fn rotation_is_aborted_when_the_step_up_expires_midway() {
+    let Some(f) = fixture() else { return };
+    let vid = f.create_vault("dev");
+    f.create_item(&vid, "api");
+    add_passkey(&f);
+    f.server.exec(
+        "UPDATE sessions SET second_factor_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
+        &[],
+    );
+    // 始めた直後に、step-up の時間が過ぎたことにする。
+    f.server.exec(
+        "CREATE TRIGGER expire_step_up AFTER INSERT ON vault_rotations
+         BEGIN UPDATE sessions SET second_factor_at = NULL; END",
+        &[],
+    );
+    let ctx = f.ctx(Scripted::new(&[]));
+    let err = items::vault_rotate_key(&ctx, &vid, false).unwrap_err();
+    assert!(format!("{err:#}").contains("WebUI"), "{err:#}");
+    assert_eq!(f.server.scalar("SELECT count(*) FROM vault_rotations"), 0);
+}
+
 #[test]
 fn unlock_records_the_account_id_and_stops_when_it_changes() {
     let Some(f) = fixture() else { return };

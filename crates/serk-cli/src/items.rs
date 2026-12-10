@@ -734,7 +734,14 @@ pub(crate) fn run_rotation(
                 break;
             }
             Err(e) if format!("{e:#}").contains("rotation_incomplete") => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                // パスキーのあるアカウントで、step-up の時間（5 分）が過ぎた。CLI は確かめ直せないので、
+                // 確定できないローテーションを残さずに取りやめる（取りやめには step-up が要らない。#199）。
+                if step_up_required(&e) {
+                    let _ = session::with_api(&ctx.home, account, |api| api.abort_rotation(&v.id));
+                }
+                return Err(e);
+            }
         }
     }
     let done = committed.context(
@@ -1601,4 +1608,12 @@ mod tests {
         assert_eq!(format_time(0), "1970-01-01 00:00:00 UTC");
         assert_eq!(format_time(1_796_733_876_000), "2026-12-08 12:44:36 UTC");
     }
+}
+
+/// サーバが step-up を求めて断った（パスキーのあるアカウント。ADR 0015 の 4）。
+fn step_up_required(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<crate::api::ApiError>()
+            .is_some_and(|a| a.code() == Some("step_up_required"))
+    })
 }
