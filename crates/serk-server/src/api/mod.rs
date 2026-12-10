@@ -3,7 +3,9 @@
 pub mod account;
 pub mod auth;
 pub mod items;
+pub mod login;
 mod page;
+pub mod passkeys;
 pub mod rotation;
 pub mod scope;
 pub mod sync;
@@ -38,7 +40,35 @@ pub fn router() -> Router<AppState> {
                 .delete(account::clear_staged_vaults)
                 .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
         )
+        .route(
+            "/account/passkeys",
+            get(passkeys::list).post(passkeys::register),
+        )
+        .route(
+            "/account/passkeys/registration/options",
+            post(passkeys::registration_options),
+        )
+        .route(
+            "/account/passkeys/{id}",
+            axum::routing::patch(passkeys::rename).delete(passkeys::delete),
+        )
+        .route("/account/step-up/options", post(passkeys::step_up_options))
+        .route("/account/step-up", post(passkeys::step_up))
+        .route(
+            "/account/recovery-codes",
+            get(passkeys::recovery_codes_status).post(passkeys::regenerate_recovery_codes),
+        )
         .route("/auth/login", post(auth::login))
+        .route("/auth/login/passkey/options", post(login::passkey_options))
+        .route("/auth/login/passkey", post(login::passkey_login))
+        .route("/auth/login/recovery", post(login::recovery_login))
+        .route("/auth/login/poll", post(login::poll))
+        .route("/auth/login/approvals/lookup", post(login::approval_lookup))
+        .route(
+            "/auth/login/approvals/approve",
+            post(login::approval_approve),
+        )
+        .route("/auth/login/approvals/deny", post(login::approval_deny))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/sessions", get(auth::list_sessions))

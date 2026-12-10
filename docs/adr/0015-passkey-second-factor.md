@@ -68,9 +68,9 @@ WebUI は、202 を受けたら `POST /auth/login/passkey/options`（`pending_lo
 
 CLI と拡張は、自分ではパスキーを呼ばず、WebUI の承認の画面でパスキーを確かめてもらう。形は OAuth のデバイス認可（[RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)）にならう。
 
-1. 端末は `user_code`（8 文字、`ABCD-EFGH` の形）と `verification_uri`（`https://serk.example.com/login/approve`）を出す。CLI は画面に出し、開けるならブラウザで `verification_uri_complete`（コードを入れた URL）を開く。拡張は新しいタブで開く
-2. WebUI の承認の画面は、ログインしていなくても開ける。`POST /auth/login/approvals/lookup`（`user_code`）で、保留中のログインの端末の名前・始めた時刻と、パスキーの要求のオプションを受け取る
-3. 画面は、端末の名前と `user_code` を大きく出し、「端末に出ているコードと同じか」を確かめさせてから、パスキーを求める。結果を `POST /auth/login/approvals/approve`（`user_code`、アサーション）に送ると、保留中のログインが「承認済み」になる。［拒否］なら保留中のログインを消す
+1. 端末は `user_code`（8 文字、`ABCD-EFGH` の形）と `verification_uri`（`https://serk.example.com/login/approve`）を出す。CLI は画面に出し、開けるならブラウザで `verification_uri_complete`（コードを URL のフラグメント `#code=ABCD-EFGH` に入れた URL。フラグメントはサーバのログやリファラーに残らない）を開く。拡張は新しいタブで開く
+2. WebUI の承認の画面は、ログインしていなくても開ける。`POST /auth/login/approvals/lookup`（`user_code`）で、保留中のログインの端末の名前・始めた時刻と、パスキーの要求のオプション、承認と拒否に使う操作用のトークン（`approval_token`。照会のたびに作り直す）を受け取る
+3. 画面は、端末の名前と `user_code` を大きく出し、「端末に出ているコードと同じか」を確かめさせてから、パスキーを求める。結果を `POST /auth/login/approvals/approve`（`approval_token`、アサーション）に送ると、保留中のログインが「承認済み」になる。［拒否］は `POST /auth/login/approvals/deny`（`approval_token`）で、保留中のログインを消す。承認と拒否を 40 ビットの `user_code` ではなく 256 ビットの `approval_token` で受けるので、照会の回数の制限に達していても、照会に通った画面の操作は止めない
 4. 端末は `POST /auth/login/poll`（`pending_login_id`、`poll_secret`）を `interval` 秒（既定 3 秒）おきに呼ぶ。承認されるまでは `202`、承認されたら `200` でトークン、切れた・拒否されたら `410`。間隔より早く呼んだら `429 slow_down`
 
 候補を比べた。
@@ -130,11 +130,14 @@ migration（`0008_passkeys.sql`）で次のテーブルを足す。
 |---|---|
 | `webauthn_credentials` | `user_id`、クレデンシャル ID（`credential_id`、一意）、クレートが返すパスキーの記録（公開鍵、署名の回数、バックアップのフラグ。JSON）、利用者が付けた名前（`name`）、`created_at`、`last_used_at` |
 | `recovery_codes` | `user_id`、`code_hash`（5 の SHA-256）、`created_at`。主キーは (`user_id`, `code_hash`) |
-| `pending_logins` | `id`、`user_id`、`poll_secret_hash`、`user_code_hash`、`device_name`、承認の challenge の状態（JSON）、`status`（`pending` / `approved`）、`failures`、`created_at`、`expires_at` |
-| `webauthn_challenges` | 登録と step-up の challenge の状態（`id`、`user_id`、`session_id`、`purpose`、状態の JSON、`expires_at`）。1 回使ったら消す |
+| `pending_logins` | `id`、`user_id`、`poll_secret_hash`、`user_code_hash`、`device_name`、その場の確かめと承認の画面の challenge の状態（JSON）、`approval_token_hash`、`status`（`pending` / `approved`）、試行の数（`attempts`）と確かめている途中の数（`in_flight`）、`created_at`、`expires_at`、`last_poll_at`、`approved_at` |
+| `webauthn_challenges` | 登録と step-up の challenge の状態（`id`、`user_id`、`session_id`、`purpose`、状態の JSON、`expires_at`）。1 回使ったら消す。セッションと用途ごとに 1 つだけ持つ |
+| `second_factor_failures` | アカウントごとの 2 つ目の要素の失敗の回数とロックの期限（4。複数のプロセスで数えをそろえるため DB に置く） |
+| `rate_limits` | 照会の失敗の回数（4。サーバ全体の枠） |
 
 - challenge の状態を DB に置くのは、複数のプロセスでサーバを動かしても、どのプロセスでも検証できるようにするため（今の検証子の層も、別のプロセスを考えた作りになっている）。切れた行は、今の定期処理で消す
-- `sessions` に `second_factor_at INTEGER` を足す
+- `sessions` に `second_factor_at INTEGER` を足す。`users` に WebAuthn の利用者のハンドル（`webauthn_user_handle`）を足す
+- パスキーを登録したアカウントに、`second_factor_at` の無い普通のセッション（`sessions.kind = 'full'`）を作らせないトリガー（`sessions_require_second_factor`）を置く。更新の途中に、パスキーを知らない古い版のサーバが同じ DB に残っていても、2 つ目の要素を飛ばしたログインを DB で断る。リフレッシュは行を更新するだけなので当たらない
 - **署名の回数**：クレートの検証に任せ、記録した値より小さい回数が来たら断る。同期するパスキー（スマホ、パスワードマネージャー）は常に 0 を返すので、0 のままなら比べない（WebAuthn の仕様どおり）
 - **attestation** は求めない（`none`）。利用者の確認（user verification）は `required` にする（Windows Hello、スマホ、PIN を設定したセキュリティキー）
 - パスキーの名前（`name`）は平文で持つ（`sessions.device_name` と同じ扱い）。WebUI は、名前に秘密を書かないよう、既定の名前（「Windows Hello」「iPhone」など、ブラウザの情報から作る）を入れる
@@ -145,7 +148,7 @@ API（`/api/v1` の下）：
 |---|---|---|
 | `POST /auth/login` | なし | 2 の 202 を足す |
 | `POST /auth/login/passkey/options`、`POST /auth/login/passkey` | `poll_secret` | WebUI のその場の確かめ（3-1） |
-| `POST /auth/login/approvals/lookup`、`.../approve`、`.../deny` | `user_code` とパスキー | 承認の画面（3-2） |
+| `POST /auth/login/approvals/lookup`、`.../approve`、`.../deny` | 照会は `user_code`、承認と拒否は `approval_token`（承認はパスキーも） | 承認の画面（3-2） |
 | `POST /auth/login/poll` | `poll_secret` | CLI と拡張のポーリング（3-2） |
 | `POST /auth/login/recovery` | `poll_secret` と復旧コード | 5 |
 | `GET /account/passkeys` | 普通のセッション | 一覧（名前、作った日、最後に使った日） |
