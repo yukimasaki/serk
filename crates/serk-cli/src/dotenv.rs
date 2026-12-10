@@ -146,12 +146,14 @@ pub enum Problem {
     Name,
     /// 空白とタブ以外の文字のあとにコメントを書いている（BOM や U+00A0 を名前とみなす読み手がある）。
     Comment,
-    /// Next.js が読まない変数名（`constructor` など）。
+    /// Next.js がファイルの値を使わない変数名（`constructor`、`__NEXT_PROCESSED_ENV` など）。
     IgnoredName,
     /// 引用符で囲まない値の前後に、空白とタブ以外の空白文字（U+FEFF を含む）がある。
     Whitespace,
     /// `=` のあとが空白だけ。
     BlankValue,
+    /// `export` を付けた、引用符で囲まない空の値。
+    ExportedEmpty,
 }
 
 impl std::fmt::Display for Problem {
@@ -170,7 +172,10 @@ impl std::fmt::Display for Problem {
             Self::Name => f.write_str(
                 "変数名に使えない文字を含む（使えるのは英字・数字・`_`。先頭に数字は使えない）",
             ),
-            Self::IgnoredName => f.write_str("Next.js が読まない変数名"),
+            Self::IgnoredName => f.write_str("Next.js がファイルの値を使わない変数名"),
+            Self::ExportedEmpty => {
+                f.write_str("`export` を付けた、引用符の無い空の値（`''` で囲む）")
+            }
             Self::BlankValue => f.write_str("`=` のあとが空白だけ"),
             Self::Comment => f.write_str("コメントや空行の前に、空白とタブ以外の文字を含む"),
             Self::Whitespace => {
@@ -206,15 +211,20 @@ struct Entry<'a> {
     raw: &'a str,
 }
 
+fn key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
+}
+
 fn parse_assignment(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_start_matches('\u{feff}').trim_start();
     let line = match line.strip_prefix("export") {
-        Some(rest) if rest.starts_with([' ', '\t']) => rest.trim_start(),
+        // `export =1` は `export` という変数への代入。
+        Some(rest) if rest.starts_with([' ', '\t']) && rest.trim_start().starts_with(key_char) => {
+            rest.trim_start()
+        }
         _ => line,
     };
-    let end = line
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
-        .unwrap_or(line.len());
+    let end = line.find(|c: char| !key_char(c)).unwrap_or(line.len());
     let (key, rest) = line.split_at(end);
     let rest = rest.trim_start();
     let value = rest.strip_prefix('=').or_else(|| rest.strip_prefix(": "))?;
@@ -390,14 +400,17 @@ pub fn parse(text: &str) -> Result<Vars, ParseError> {
         // `KEY: VALUE` と、タブで区切った `export` は、変数を作らない読み手や名前を変える読み手がある。
         // BOM や U+00A0 を名前に含める読み手もあるので、名前の前後は空白とタブだけを認める。
         let blank = [' ', '\t'];
+        let starts_with_key = |head: &str| {
+            head.strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start_matches(blank).starts_with('='))
+        };
         let head = entry.raw.trim_start_matches(blank);
-        let head = head
-            .strip_prefix("export ")
-            .map_or(head, |rest| rest.trim_start_matches(blank));
-        let plain = head
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.trim_start_matches(blank).starts_with('='));
-        if !plain {
+        let exported = !starts_with_key(head);
+        let head = match head.strip_prefix("export ") {
+            Some(rest) if exported => rest.trim_start_matches(blank),
+            _ => head,
+        };
+        if !starts_with_key(head) {
             return Err(fail(Problem::NotAssignment));
         }
         // `serk run --env-file` で、同じ名前のまま参照に置き換えられる名前だけを受ける。
@@ -406,8 +419,9 @@ pub fn parse(text: &str) -> Result<Vars, ParseError> {
         {
             return Err(fail(Problem::Name));
         }
-        // `@next/env` は、オブジェクトが元から持つ名前の変数を設定しない。
-        const IGNORED: [&str; 12] = [
+        // `@next/env` は、オブジェクトが元から持つ名前の変数を設定せず、処理済みの印は自分で書く。
+        const IGNORED: [&str; 13] = [
+            "__NEXT_PROCESSED_ENV",
             "__proto__",
             "__defineGetter__",
             "__defineSetter__",
@@ -429,7 +443,12 @@ pub fn parse(text: &str) -> Result<Vars, ParseError> {
         }
         let at = entry.raw.len() - value.len();
         let spaced = entry.raw[..at].ends_with([' ', '\t']);
+        let quoted = value.starts_with(['"', '\'']);
         let value = entry_value(value, spaced).map_err(fail)?;
+        // `export A=` を `export A` という名前で読む読み手がある（`export A=''` は同じに読まれる）。
+        if exported && !quoted && value.is_empty() {
+            return Err(fail(Problem::ExportedEmpty));
+        }
         vars.push((key.to_owned(), Zeroizing::new(value.to_owned())));
     }
     Ok(vars)
@@ -587,7 +606,7 @@ mod tests {
     #[test]
     fn parse_reads_values_that_all_readers_agree_on() {
         let text = "\u{feff}# comment\r\n\r\nexport A=plain value  # c\r\nB='single # kept'\n\
-                    C=\"double\" # c\nD=\nE=''\nF= # unset\nG=a\\b\nH=it's\nDIR=C:\\data\\\n\
+                    C=\"double\" # c\nD=\nE=''\nF= # unset\nG=a\\b\nH=it's\nDIR=C:\\data\\\nexport =ok\nexport  X=''\n\
                     KEY='-----BEGIN-----\nabc\n-----END-----'\nJSON='{\"a\":1}'\n";
         assert_eq!(
             parsed(text),
@@ -601,6 +620,8 @@ mod tests {
                 ("G", "a\\b"),
                 ("H", "it's"),
                 ("DIR", "C:\\data\\"),
+                ("export", "ok"),
+                ("X", ""),
                 ("KEY", "-----BEGIN-----\nabc\n-----END-----"),
                 ("JSON", "{\"a\":1}"),
             ]
@@ -651,6 +672,13 @@ mod tests {
             ("A=SECRETVALUE\u{a0}\n", 1, Problem::Whitespace),
             ("A=\u{a0}SECRETVALUE\n", 1, Problem::Whitespace),
             ("constructor=SECRETVALUE\n", 1, Problem::IgnoredName),
+            (
+                "__NEXT_PROCESSED_ENV=SECRETVALUE\n",
+                1,
+                Problem::IgnoredName,
+            ),
+            ("A=SECRETVALUE\nexport B=\n", 2, Problem::ExportedEmpty),
+            ("A=SECRETVALUE\nexport B= # c\n", 2, Problem::ExportedEmpty),
             ("A=1\n\nA=SECRETVALUE\n", 3, Problem::Duplicate),
             ("..=SECRETVALUE\n", 1, Problem::Name),
             ("APP.TOKEN=SECRETVALUE\n", 1, Problem::Name),
