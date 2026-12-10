@@ -18,7 +18,8 @@ use zeroize::Zeroizing;
 use crate::AppState;
 use crate::api::auth::{
     AuthUser, CostDto, MasterKdfDto, NewVerifier, TokenResponse, decode_auth_key,
-    ensure_auth_epoch, ensure_layers_current, insert_session, new_verifier, verify_auth_key,
+    ensure_auth_epoch, ensure_layers_current, insert_session, new_verifier, normalize_email,
+    verify_auth_key,
 };
 use crate::api::passkeys::{ensure_session, passkey_count};
 use crate::api::vaults::byte_len;
@@ -654,10 +655,7 @@ pub async fn change_password(
         ApiError::Conflict("credentials_changed"),
     )
     .await?;
-    // step-up が要るかは、確定するこの時点のパスキーの数で決める（同じセッションで最初のパスキーの
-    // 登録が並んで確定しても、取りこぼさない。ADR 0016 の 2-5）。
-    let step_up = passkey_count(&mut *tx, user.user_id).await? > 0;
-    ensure_session(&state, &mut *tx, &user, step_up).await?;
+    ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     let generation = replace_master_key(
         &state,
         &mut tx,
@@ -714,6 +712,126 @@ pub async fn change_password(
         master_key_generation: generation,
         session,
     }))
+}
+
+/// パスキーを登録したアカウントなら、このセッションの step-up を確かめる（書き込みのトランザクションの
+/// 中で呼ぶ。足りなければ 403 `step_up_required`）。
+///
+/// step-up が要るかは、確定するこの時点のパスキーの数で決める（同じセッションで最初のパスキーの
+/// 登録が並んで確定しても、取りこぼさない。ADR 0016 の 2-5）。
+async fn ensure_step_up_if_passkeys(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user: &AuthUser,
+) -> ApiResult<()> {
+    let step_up = passkey_count(&mut **tx, user.user_id).await? > 0;
+    ensure_session(state, &mut **tx, user, step_up).await
+}
+
+/// Auth Key を照らし直してから（トランザクションの外。Argon2id のあいだ書き込みのロックを持たない）、
+/// 書き込みのトランザクションを始め、照らしたあとにパスワードが変わっていないこと（409
+/// `credentials_changed`）と、パスキーがあれば step-up（403 `step_up_required`）を確かめる
+/// （ADR 0016 の 2-5。メールアドレスの変更と削除の本人の確かめ）。
+async fn begin_reauthenticated(
+    state: &AppState,
+    user: &AuthUser,
+    current_auth_key: &str,
+) -> ApiResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    require_full_session(user)?;
+    let auth_epoch = verify_auth_key(state, user.user_id, current_auth_key).await?;
+    let mut tx = user.begin_write(state).await?;
+    ensure_auth_epoch(
+        &mut *tx,
+        user.user_id,
+        auth_epoch,
+        ApiError::Conflict("credentials_changed"),
+    )
+    .await?;
+    ensure_step_up_if_passkeys(state, &mut tx, user).await?;
+    Ok(tx)
+}
+
+// ---------------------------------------------------------------------------
+// POST /account/email（ADR 0016 の 3）
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct ChangeEmail {
+    /// 今のパスワードから作った Auth Key（base64url）。照らし直す（ADR 0016 の 2-5）。
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub current_auth_key: Zeroizing<String>,
+    pub new_email: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmailChanged {
+    /// 正規化した新しいメールアドレス。
+    pub email: String,
+}
+
+/// `POST /account/email`：メールアドレスを変える（ADR 0016 の 3）。
+///
+/// メールアドレスは鍵の導出にも AAD にも入らないので、ラップと暗号文は変えない。本人の確かめは
+/// パスワードの変更と同じ（Auth Key の照らし直し、`auth_epoch`、パスキーがあれば step-up）。
+/// セッションは失効させない。ほかのアカウントが使っていれば 409 `email_taken`。
+///
+/// 古いメールアドレスに宛てた未使用の招待を消す決まり（3-1）は、招待（段取り 2）を入れるときに
+/// この関数に足す（招待のテーブルはまだ無い）。
+pub async fn change_email(
+    State(state): State<AppState>,
+    user: AuthUser,
+    SecretJson(req): SecretJson<ChangeEmail>,
+) -> ApiResult<Json<EmailChanged>> {
+    let email = normalize_email(&req.new_email)?;
+    let mut tx = begin_reauthenticated(&state, &user, &req.current_auth_key).await?;
+    let updated = sqlx::query("UPDATE users SET email = ? WHERE id = ?")
+        .bind(&email)
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await;
+    match updated {
+        Ok(_) => {}
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            return Err(ApiError::Conflict("email_taken"));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    tx.commit().await?;
+    Ok(Json(EmailChanged { email }))
+}
+
+// ---------------------------------------------------------------------------
+// DELETE /account（ADR 0016 の 5）
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct DeleteAccount {
+    /// 今のパスワードから作った Auth Key（base64url）。照らし直す（ADR 0016 の 2-5）。
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub current_auth_key: Zeroizing<String>,
+}
+
+/// `DELETE /account`：アカウントとすべてのデータを消す（ADR 0016 の 5）。204。
+///
+/// 本人の確かめはパスワードの変更と同じ。パスキーのあるアカウントは step-up も求める（復旧コードで
+/// ログインしたセッションも、2 つ目の要素を確かめた時刻を持つので通る）。`users` の行を消すと、
+/// 参照するテーブルの行は `ON DELETE CASCADE` で消える（[`crate::db::delete_user`]）。猶予の期間は
+/// 置かない。WAL の切り詰め待ちを記録してコミットし、裏で切り詰める。メモリのログインの失敗の
+/// 記録も消す。
+pub async fn delete_account(
+    State(state): State<AppState>,
+    user: AuthUser,
+    SecretJson(req): SecretJson<DeleteAccount>,
+) -> ApiResult<axum::http::StatusCode> {
+    let mut tx = begin_reauthenticated(&state, &user, &req.current_auth_key).await?;
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+        .bind(user.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    db::delete_user(&mut tx, user.user_id).await?;
+    commit_and_checkpoint(&state, tx, "アカウントの削除").await?;
+    state.login_limiter.reset(&email);
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 /// 拡張用のセッションでは呼ばせない（どの route も [`crate::api::scope`] の一覧に無いので、
