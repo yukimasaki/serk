@@ -39,6 +39,64 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     Ok(pool)
 }
 
+/// 既にある DB を、作らずに、migration も当てずに開く（管理者のサブコマンド用）。
+///
+/// サーバの起動（[`connect`]）と違い、ファイルが無ければ作らずに止め（接続先の打ち間違いで空の DB を
+/// 作らない）、当たっていない migration があっても当てずに止める（動いているサーバより新しい版の
+/// バイナリで、サーバが動いたまま migration をかけない）。インメモリ DB は開かない。
+pub async fn connect_existing(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    let DbTarget::File(mut file) = DbTarget::parse(database_url)? else {
+        return Err(config_error(
+            "インメモリ DB は、管理のコマンドでは開けません（サーバのプロセスの中にしか無いため）",
+        ));
+    };
+    file.create = false;
+    if !file.path.is_file() {
+        return Err(config_error(&format!(
+            "DB のファイルがありません：{}（SERK_DATABASE_URL を確かめてください）",
+            file.path.display()
+        )));
+    }
+    file.prepare().map_err(sqlx::Error::Io)?;
+    let pool = SqlitePoolOptions::new()
+        .connect_with(file.options())
+        .await?;
+    restrict_permissions(&file.path, false).map_err(sqlx::Error::Io)?;
+    ensure_migrated(&pool).await?;
+    Ok(pool)
+}
+
+/// DB に当たっている migration が、このバイナリの migration と過不足なく同じかを確かめる。
+///
+/// 当たっていないもの・失敗したもの・中身（チェックサム）が違うもの・このバイナリが知らないもの
+/// （サーバのほうが新しい）があれば止める。
+pub async fn ensure_migrated(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let applied: Vec<(i64, Vec<u8>, bool)> =
+        sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .map_err(|_| {
+                config_error("DB に migration の記録がありません（サーバを一度起動してください）")
+            })?;
+    let known: Vec<(i64, &[u8])> = MIGRATOR
+        .iter()
+        .filter(|m| m.migration_type.is_up_migration())
+        .map(|m| (m.version, m.checksum.as_ref()))
+        .collect();
+    let matches = applied.len() == known.len()
+        && applied
+            .iter()
+            .zip(&known)
+            .all(|((v, sum, ok), (kv, ksum))| *ok && v == kv && sum.as_slice() == *ksum);
+    if matches {
+        Ok(())
+    } else {
+        Err(config_error(
+            "DB の migration が、このバイナリと合いません。動いているサーバと同じ版の serk-server で実行してください",
+        ))
+    }
+}
+
 /// インメモリ DB の接続設定。
 fn memory_options() -> Result<SqliteConnectOptions, sqlx::Error> {
     Ok(SqliteConnectOptions::from_str("sqlite::memory:")?

@@ -1107,3 +1107,57 @@ async fn deleting_the_highest_id_without_a_record_does_not_reuse_it() {
         .unwrap();
     assert!(next > id);
 }
+
+#[tokio::test]
+async fn admin_connection_neither_creates_nor_migrates() {
+    let mut tag = [0u8; 8];
+    getrandom::getrandom(&mut tag).unwrap();
+    let dir = std::env::temp_dir().join(format!("serk-admin-{}", URL_SAFE_NO_PAD.encode(tag)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("serk.db");
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+
+    // 接続先にファイルが無ければ、`mode=rwc` でも作らずに止める。インメモリ DB も開かない。
+    assert!(db::connect_existing(&url).await.is_err());
+    assert!(!path.exists());
+    assert!(db::connect_existing("sqlite::memory:").await.is_err());
+
+    // サーバが作って migration を当てた DB は開ける。
+    db::connect(&url).await.unwrap().close().await;
+    let pool = db::connect_existing(&url).await.unwrap();
+    let count = |pool: SqlitePool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let applied = count(pool.clone()).await;
+
+    // 当たっていない migration がある（古い DB）なら、当てずに止める。
+    sqlx::query(
+        "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert!(db::connect_existing(&url).await.is_err());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    assert_eq!(count(pool.clone()).await, applied - 1);
+    pool.close().await;
+
+    // このバイナリが知らない migration が当たっている（サーバのほうが新しい）なら止める。
+    let pool = db::connect_in_memory().await.unwrap();
+    db::ensure_migrated(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum,
+                                       execution_time)
+         VALUES (99999, 'newer', CURRENT_TIMESTAMP, 1, x'00', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(db::ensure_migrated(&pool).await.is_err());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

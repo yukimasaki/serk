@@ -43,14 +43,22 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     let config = Config::from_env()?;
-    let pool = db::connect(&config.database_url)
-        .await
-        .context("データベースに接続できません")?;
     match cli.command {
-        None => serve(config, pool).await,
+        None => {
+            let pool = db::connect(&config.database_url)
+                .await
+                .context("データベースに接続できません")?;
+            serve(config, pool).await
+        }
         Some(Command::Account {
             action: AccountAction::Delete { email },
-        }) => delete_account(&config, &pool, &email).await,
+        }) => {
+            // 管理のコマンドは、DB を作らず、migration も当てない（`db::connect_existing`）。
+            let pool = db::connect_existing(&config.database_url)
+                .await
+                .context("データベースを開けません")?;
+            delete_account(&config, &pool, &email).await
+        }
     }
 }
 
