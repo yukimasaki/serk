@@ -94,3 +94,15 @@ CREATE TABLE rate_limits (
 -- 最後に 2 つ目の要素（パスキー・復旧コード）を確かめた時刻。パスキーの追加・削除と復旧コードの
 -- 作り直しは、この時刻から一定の時間のあいだだけ通す（step-up、ADR 0015 の 4）。
 ALTER TABLE sessions ADD COLUMN second_factor_at INTEGER;
+
+-- パスキーを登録したアカウントには、2 つ目の要素を確かめていない普通のセッションを作らせない。
+-- 同じ DB を使う古い版のサーバ（パスキーを知らず、Auth Key だけでセッションを作る）が更新の途中に
+-- 残っていても、2 つ目の要素を飛ばしたログインを DB で断る（ADR 0015 の 4）。拡張用のセッションは、
+-- 普通のセッションから発行するので対象にしない。
+CREATE TRIGGER sessions_require_second_factor
+BEFORE INSERT ON sessions
+WHEN NEW.kind = 'full' AND NEW.second_factor_at IS NULL
+     AND EXISTS (SELECT 1 FROM webauthn_credentials WHERE user_id = NEW.user_id)
+BEGIN
+    SELECT RAISE(ABORT, 'second_factor_required');
+END;

@@ -1289,3 +1289,93 @@ async fn approving_after_a_lookup_is_not_blocked_by_other_failed_lookups() {
     .await;
     assert_eq!(res.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn the_database_refuses_sessions_that_skip_the_second_factor() {
+    let app = app().await;
+    let (c, _key, _) = signup_with_passkey(&app, "b5@example.com").await;
+    let user_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(&c.email)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    // パスキーを知らない古い版のサーバが、Auth Key だけで作ろうとしたセッション。
+    let insert = |id: &'static str, second_factor_at: Option<i64>| {
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, access_token_hash, access_expires_at,
+                                   refresh_token_hash, refresh_expires_at, created_at,
+                                   last_used_at, second_factor_at)
+             VALUES (?, ?, ?, 0, ?, 0, 0, 0, ?)",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(format!("a-{id}").into_bytes())
+        .bind(format!("r-{id}").into_bytes())
+        .bind(second_factor_at)
+        .execute(&app.pool)
+    };
+    let err = insert("old", None).await.unwrap_err();
+    assert!(err.to_string().contains("second_factor_required"), "{err}");
+    insert("new", Some(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_older_approval_token_cannot_act_after_a_new_lookup() {
+    let app = app().await;
+    let (c, mut key, _) = signup_with_passkey(&app, "b6@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let body = json!({ "user_code": pending["user_code"] });
+    let old = anon(&app, "/api/v1/auth/login/approvals/lookup", body.clone()).await;
+    let new = anon(&app, "/api/v1/auth/login/approvals/lookup", body).await;
+    // 古いトークンに答えたアサーションでは、新しい challenge を使えない。
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(old.body["options"].clone()).unwrap();
+    let stale = key.do_authentication(origin(), rcr).unwrap();
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/approve",
+        json!({ "approval_token": old.body["approval_token"], "credential": stale }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.raw);
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/deny",
+        json!({ "approval_token": old.body["approval_token"] }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    // 新しいトークンでは承認できる。
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(new.body["options"].clone()).unwrap();
+    let credential = key.do_authentication(origin(), rcr).unwrap();
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/approve",
+        json!({ "approval_token": new.body["approval_token"], "credential": credential }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+}
+
+#[tokio::test]
+async fn picking_up_an_approved_login_keeps_later_failures() {
+    let app = app().await;
+    let (c, mut key, _) = signup_with_passkey(&app, "b7@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let (_, res) = approve(&app, pending["user_code"].as_str().unwrap(), &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    // 承認のあとに、別のログインで復旧コードを間違えた。
+    let mut body = pending_ref(&start_login(&app, &c, "web").await.body);
+    body["recovery_code"] = json!("0000-0000-0000-0000");
+    let res = anon(&app, "/api/v1/auth/login/recovery", body).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    // 端末が承認済みのログインを受け取っても、その失敗は消えない。
+    let res = anon(&app, "/api/v1/auth/login/poll", pending_ref(&pending)).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let failures: i64 = sqlx::query_scalar("SELECT failures FROM second_factor_failures")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(failures, 1);
+}

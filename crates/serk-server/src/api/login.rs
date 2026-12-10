@@ -83,24 +83,25 @@ pub(crate) async fn start_pending_login(
     user_id: i64,
     device_name: &str,
 ) -> ApiResult<PendingLoginResponse> {
+    let id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
+    let poll_secret = new_token(POLL_SECRET_PREFIX)?;
+    let keep = i64::from(state.settings.pending_login_max_per_user.max(1)) - 1;
+
+    // ロックの確認と保留中のログインの作成を 1 つの書き込みのトランザクションにする（確かめた直後に
+    // 別の要求がロックしても、ロック中に作らない・古いものを消さない）。
+    let mut tx = db::begin_write(&state.pool).await?;
+    let now = now_ms();
+    let expires_at = now.saturating_add(ttl_ms(state.settings.pending_login_ttl));
     let locked_until: Option<Option<i64>> =
         sqlx::query_scalar("SELECT locked_until FROM second_factor_failures WHERE user_id = ?")
             .bind(user_id)
-            .fetch_optional(&state.pool)
+            .fetch_optional(&mut *tx)
             .await?;
-    let now = now_ms();
     if let Some(until) = locked_until.flatten().filter(|until| *until > now) {
         return Err(ApiError::TooManyRequests {
             retry_after_secs: u64::try_from((until - now) / 1000).unwrap_or(0) + 1,
         });
     }
-
-    let id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
-    let poll_secret = new_token(POLL_SECRET_PREFIX)?;
-    let expires_at = now.saturating_add(ttl_ms(state.settings.pending_login_ttl));
-    let keep = i64::from(state.settings.pending_login_max_per_user.max(1)) - 1;
-
-    let mut tx = db::begin_write(&state.pool).await?;
     // アカウントごとの上限を超えないよう、古いものから消す。
     sqlx::query(
         "DELETE FROM pending_logins WHERE user_id = ? AND id NOT IN (
@@ -243,21 +244,25 @@ where
 async fn begin_pending_attempt(state: &AppState, pending: &PendingRow) -> ApiResult<()> {
     let max = i64::from(state.settings.pending_login_max_failures.max(1));
     let mut tx = db::begin_write(&state.pool).await?;
-    let row: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT attempts, in_flight FROM pending_logins WHERE id = ? AND expires_at > ?",
+    let row: Option<(i64, i64, String)> = sqlx::query_as(
+        "SELECT attempts, in_flight, status FROM pending_logins WHERE id = ? AND expires_at > ?",
     )
     .bind(&pending.id)
     .bind(now_ms())
     .fetch_optional(&mut *tx)
     .await?;
-    let (attempts, in_flight) = row.ok_or(ApiError::Gone("login_expired"))?;
+    let (attempts, in_flight, status) = row.ok_or(ApiError::Gone("login_expired"))?;
+    // 承認済みの行は、端末のポーリングで受け取るのを待つだけにする（試行で消さない）。
+    if status != "pending" {
+        return Err(ApiError::Conflict("login_not_pending"));
+    }
     if attempts >= max {
         if in_flight > 0 {
             return Err(ApiError::TooManyRequests {
                 retry_after_secs: 1,
             });
         }
-        sqlx::query("DELETE FROM pending_logins WHERE id = ?")
+        sqlx::query("DELETE FROM pending_logins WHERE id = ? AND status = 'pending'")
             .bind(&pending.id)
             .execute(&mut *tx)
             .await?;
@@ -276,17 +281,21 @@ async fn begin_pending_attempt(state: &AppState, pending: &PendingRow) -> ApiRes
 }
 
 /// 確かめに失敗した試行を終える。上限に達していて、途中の試行が残っていなければ消す。
+/// 並んだ別の試行で承認済みになった行は消さない。
 async fn finish_failed_attempt(state: &AppState, id: &str) -> ApiResult<()> {
     let mut tx = db::begin_write(&state.pool).await?;
     sqlx::query("UPDATE pending_logins SET in_flight = MAX(in_flight - 1, 0) WHERE id = ?")
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM pending_logins WHERE id = ? AND attempts >= ? AND in_flight = 0")
-        .bind(id)
-        .bind(i64::from(state.settings.pending_login_max_failures.max(1)))
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM pending_logins
+         WHERE id = ? AND attempts >= ? AND in_flight = 0 AND status = 'pending'",
+    )
+    .bind(id)
+    .bind(i64::from(state.settings.pending_login_max_failures.max(1)))
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -294,14 +303,17 @@ async fn finish_failed_attempt(state: &AppState, id: &str) -> ApiResult<()> {
 /// 保留中のログインを消してセッションを作り、トークンを返す。保留中のログインがもう無い・切れた
 /// （同時に別の要求が使った、確かめているあいだに期限が来た）なら 410 で、呼ぶ側はコミットしない。
 ///
-/// `second_factor_at` は 2 つ目の要素を確かめた時刻（承認の画面なら承認した時刻）。失敗の記録も
-/// 同じトランザクションで消し、トークンを出したあとに失敗しうる DB の処理を残さない。戻り値の
-/// メールアドレスで、コミットのあとにメモリのログインの失敗の記録を消す。
+/// `second_factor_at` は 2 つ目の要素を確かめた時刻（承認の画面なら承認した時刻）。
+/// `verified_now` が真（この要求で 2 つ目の要素を確かめた）なら、失敗の記録も同じトランザクションで
+/// 消し、トークンを出したあとに失敗しうる DB の処理を残さない。ポーリングで承認済みのログインを
+/// 受け取るときは偽にし、承認のあとに別のログインで記録された失敗やロックを消さない（承認のときに
+/// 消してある）。戻り値のメールアドレスで、コミットのあとにメモリのログインの失敗の記録を消す。
 async fn complete(
     state: &AppState,
     tx: &mut sqlx::SqliteConnection,
     pending: &PendingRow,
     second_factor_at: i64,
+    verified_now: bool,
 ) -> ApiResult<(crate::api::auth::TokenResponse, Option<String>)> {
     let deleted = sqlx::query("DELETE FROM pending_logins WHERE id = ? AND expires_at > ?")
         .bind(&pending.id)
@@ -319,7 +331,9 @@ async fn complete(
         Some(second_factor_at),
     )
     .await?;
-    reset_second_factor_failures(&mut *tx, pending.user_id).await?;
+    if verified_now {
+        reset_second_factor_failures(&mut *tx, pending.user_id).await?;
+    }
     let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
         .bind(pending.user_id)
         .fetch_optional(&mut *tx)
@@ -341,35 +355,57 @@ fn challenge_json(state: &PasskeyAuthentication) -> ApiResult<String> {
 
 /// 保留中のログインの challenge の置き場所。
 #[derive(Clone, Copy)]
-enum Challenge {
+enum Challenge<'a> {
     /// WebUI のその場の確かめ（`inline_state`）。
     Inline,
-    /// 承認の画面（`approval_state`）。
-    Approval,
+    /// 承認の画面（`approval_state`）。照会で出した操作用のトークン（のハッシュ）が今のものと
+    /// 同じときだけ取り出す（照会し直したあとに、古いトークンの要求が新しい challenge を使わない）。
+    Approval(&'a [u8]),
 }
 
 /// challenge の状態を取り出して消す（1 回だけ使える）。無ければ 400 `invalid_challenge`。
+/// 承認の画面の challenge は、今の操作用のトークン・未承認・切れていないことを条件に取り出す。
 async fn take_challenge(
     state: &AppState,
     id: &str,
-    which: Challenge,
+    which: Challenge<'_>,
 ) -> ApiResult<PasskeyAuthentication> {
-    let (select, clear) = match which {
-        Challenge::Inline => (
-            "SELECT inline_state FROM pending_logins WHERE id = ?",
-            "UPDATE pending_logins SET inline_state = NULL WHERE id = ?",
-        ),
-        Challenge::Approval => (
-            "SELECT approval_state FROM pending_logins WHERE id = ?",
-            "UPDATE pending_logins SET approval_state = NULL, approval_token_hash = NULL WHERE id = ?",
-        ),
-    };
     let mut tx = db::begin_write(&state.pool).await?;
-    let json: Option<Option<String>> = sqlx::query_scalar(select)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    sqlx::query(clear).bind(id).execute(&mut *tx).await?;
+    let json: Option<Option<String>> = match which {
+        Challenge::Inline => {
+            let json = sqlx::query_scalar("SELECT inline_state FROM pending_logins WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE pending_logins SET inline_state = NULL WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            json
+        }
+        Challenge::Approval(token_hash) => {
+            let now = now_ms();
+            let json = sqlx::query_scalar(
+                "SELECT approval_state FROM pending_logins
+                 WHERE id = ? AND approval_token_hash = ? AND status = 'pending' AND expires_at > ?",
+            )
+            .bind(id)
+            .bind(token_hash)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE pending_logins SET approval_state = NULL, approval_token_hash = NULL
+                 WHERE id = ? AND approval_token_hash = ? AND status = 'pending' AND expires_at > ?",
+            )
+            .bind(id)
+            .bind(token_hash)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            json
+        }
+    };
     tx.commit().await?;
     let json = json
         .flatten()
@@ -431,7 +467,7 @@ pub async fn passkey_login(
         return Err(ApiError::Forbidden("second_factor_failed"));
     }
     let mut tx = db::begin_write(&state.pool).await?;
-    let (tokens, email) = complete(&state, &mut tx, &pending, now_ms()).await?;
+    let (tokens, email) = complete(&state, &mut tx, &pending, now_ms(), true).await?;
     tx.commit().await?;
     after_commit(&state, email);
     Ok(SecretJsonResponse(tokens))
@@ -464,7 +500,7 @@ pub async fn recovery_login(
         finish_failed_attempt(&state, &pending.id).await?;
         return Err(ApiError::Forbidden("second_factor_failed"));
     }
-    let (tokens, email) = complete(&state, &mut tx, &pending, now_ms()).await?;
+    let (tokens, email) = complete(&state, &mut tx, &pending, now_ms(), true).await?;
     tx.commit().await?;
     after_commit(&state, email);
     Ok(SecretJsonResponse(tokens))
@@ -507,7 +543,7 @@ pub async fn poll(
             .into_response());
     }
     let approved_at = pending.approved_at.unwrap_or_else(now_ms);
-    let (tokens, email) = complete(&state, &mut tx, &pending, approved_at).await?;
+    let (tokens, email) = complete(&state, &mut tx, &pending, approved_at, false).await?;
     tx.commit().await?;
     after_commit(&state, email);
     Ok(SecretJsonResponse(tokens).into_response())
@@ -663,7 +699,13 @@ pub async fn approval_approve(
     SecretJson(req): SecretJson<ApproveRequest>,
 ) -> ApiResult<StatusCode> {
     let pending = pending_for_action(&state, &req.approval_token).await?;
-    let auth_state = take_challenge(&state, &pending.id, Challenge::Approval).await?;
+    let token_hash = token_hash(&req.approval_token);
+    let auth_state = take_challenge(
+        &state,
+        &pending.id,
+        Challenge::Approval(token_hash.as_slice()),
+    )
+    .await?;
     begin_pending_attempt(&state, &pending).await?;
     if !verify_assertion(&state, pending.user_id, &auth_state, &req.credential).await? {
         finish_failed_attempt(&state, &pending.id).await?;
@@ -698,10 +740,16 @@ pub async fn approval_deny(
     SecretJson(req): SecretJson<DenyRequest>,
 ) -> ApiResult<StatusCode> {
     let pending = pending_for_action(&state, &req.approval_token).await?;
-    let res = sqlx::query("DELETE FROM pending_logins WHERE id = ? AND status = 'pending'")
-        .bind(&pending.id)
-        .execute(&state.pool)
-        .await?;
+    // 照会し直して操作用のトークンが変わっていれば、古いトークンでは消さない。
+    let res = sqlx::query(
+        "DELETE FROM pending_logins
+         WHERE id = ? AND approval_token_hash = ? AND status = 'pending' AND expires_at > ?",
+    )
+    .bind(&pending.id)
+    .bind(token_hash(&req.approval_token))
+    .bind(now_ms())
+    .execute(&state.pool)
+    .await?;
     if res.rows_affected() == 0 {
         // 引いたあとで承認された・切れた。拒否できていないことを返す。
         return Err(ApiError::Conflict("login_not_pending"));
