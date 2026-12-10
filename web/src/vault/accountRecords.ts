@@ -54,10 +54,10 @@ function emptyMarkers(): Markers {
   return { v: 1, ids: [], pairs: Object.create(null) as Record<string, string> };
 }
 
-function readMarkers(storage: RecordStorage, key: string): Markers {
+function readMarkers(store: RecordStorage, key: string): Markers {
   let raw: string | null;
   try {
-    raw = storage.getItem(key);
+    raw = store.getItem(key);
   } catch {
     return emptyMarkers();
   }
@@ -77,8 +77,8 @@ function readMarkers(storage: RecordStorage, key: string): Markers {
   }
 }
 
-function writeMarkers(storage: RecordStorage, key: string, markers: Markers): void {
-  storage.setItem(key, JSON.stringify(markers));
+function writeMarkers(store: RecordStorage, key: string, markers: Markers): void {
+  store.setItem(key, JSON.stringify(markers));
 }
 
 function emailKey(email: string): string {
@@ -93,13 +93,13 @@ function emailKey(email: string): string {
  *   だけある（`other`）、無い（`none`）
  */
 export function checkAccount(
-  storage: RecordStorage,
+  store: RecordStorage,
   markersKey: string,
   email: string,
   info: AccountInfo | null,
   legacy: "this" | "other" | "none",
 ): AccountCheck {
-  const markers = readMarkers(storage, markersKey);
+  const markers = readMarkers(store, markersKey);
   if (info === null) return markers.ids.length > 0 ? { kind: "outdated" } : { kind: "legacy" };
   const accountId = info.account_id;
   const paired = markers.pairs[emailKey(email)];
@@ -112,41 +112,41 @@ export function checkAccount(
 }
 
 /** 確かめが済んだ（または要らない）アカウントを、印に残す。 */
-export function recordAccount(storage: RecordStorage, markersKey: string, email: string, accountId: string): void {
-  const markers = readMarkers(storage, markersKey);
+export function recordAccount(store: RecordStorage, markersKey: string, email: string, accountId: string): void {
+  const markers = readMarkers(store, markersKey);
   if (!markers.ids.includes(accountId)) markers.ids.push(accountId);
   markers.pairs[emailKey(email)] = accountId;
-  writeMarkers(storage, markersKey, markers);
+  writeMarkers(store, markersKey, markers);
 }
 
 /** メールアドレスを変えた。組の印を新しいメールアドレスに移す。 */
 export function renameAccount(
-  storage: RecordStorage,
+  store: RecordStorage,
   markersKey: string,
   oldEmail: string,
   newEmail: string,
   accountId: string,
 ): void {
-  const markers = readMarkers(storage, markersKey);
+  const markers = readMarkers(store, markersKey);
   if (markers.pairs[emailKey(oldEmail)] === accountId) delete markers.pairs[emailKey(oldEmail)];
   markers.pairs[emailKey(newEmail)] = accountId;
   if (!markers.ids.includes(accountId)) markers.ids.push(accountId);
-  writeMarkers(storage, markersKey, markers);
+  writeMarkers(store, markersKey, markers);
 }
 
 /**
  * アカウントを削除した（削除の 204 を受け取った）。そのアカウントの印と、確認済みの基準を消す。
  * 削除が済んだか分からないときは呼ばない（基準は、アカウントが残っていたときの巻き戻しの検出に要る）。
  */
-export function forgetAccount(storage: RecordStorage, markersKey: string, accountId: string, revisionsKey: string): void {
-  const markers = readMarkers(storage, markersKey);
+export function forgetAccount(store: RecordStorage, markersKey: string, accountId: string, revisionsKey: string): void {
+  const markers = readMarkers(store, markersKey);
   markers.ids = markers.ids.filter((id) => id !== accountId);
   for (const [email, id] of Object.entries(markers.pairs)) {
     if (id === accountId) delete markers.pairs[email];
   }
-  writeMarkers(storage, markersKey, markers);
-  if (storage.removeItem) storage.removeItem(revisionsKey);
-  else storage.setItem(revisionsKey, "");
+  writeMarkers(store, markersKey, markers);
+  if (store.removeItem) store.removeItem(revisionsKey);
+  else store.setItem(revisionsKey, "");
 }
 
 // ---- WebUI の置き場所（localStorage。配信元と同じ origin のサーバにつなぐので、サーバごとに分かれる） ----
@@ -165,13 +165,13 @@ export function webRevisionsKey(accountId: string): string {
 const WEB_LEGACY_PREFIX = "serk.knownRevisions.";
 
 /** WebUI の localStorage に、メールアドレスを鍵にした古い記録があるか。 */
-export function webLegacyRecords(storage: Storage | null, email: string): "this" | "other" | "none" {
-  if (!storage) return "none";
+export function webLegacyRecords(store: Storage | null, email: string): "this" | "other" | "none" {
+  if (!store) return "none";
   let other = false;
   try {
     const mine = WEB_LEGACY_PREFIX + email.trim().toLowerCase();
-    for (let i = 0; i < storage.length; i++) {
-      const key = storage.key(i);
+    for (let i = 0; i < store.length; i++) {
+      const key = store.key(i);
       if (key === null || !key.startsWith(WEB_LEGACY_PREFIX)) continue;
       if (key === mine) return "this";
       other = true;
