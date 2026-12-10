@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, type MasterKdf } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
 import { upgradeAccountToV2 } from "../test/keyHierarchy";
-import { HIERARCHY_UNSUPPORTED } from "./kdfState";
+import { HIERARCHY_UNSUPPORTED, KEY_SETTINGS_ROLLED_BACK } from "./kdfState";
 import { KEY_SETTINGS_CHANGED, UserError, VaultSession, newSecretKey, registerAccount } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
 
@@ -95,6 +95,22 @@ describe("鍵の階層の版 2", () => {
     await expect(session.unlock("wrong password", secretKey)).rejects.toBeInstanceOf(UserError);
     await session.unlock(PASSWORD, secretKey);
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+
+  it("ロックの解除で、サーバが版 1 に戻した・Account Key の ID を変えた応答は断る", async () => {
+    const { secretKey, accountKeyId } = await v2Account();
+    const session = await login(secretKey);
+    session.lock();
+    const user = server.user(EMAIL);
+    const saved = { keyHierarchy: user.keyHierarchy, accountKeyId: user.accountKeyId, wrappedAccountKey: user.wrappedAccountKey };
+    Object.assign(user, { keyHierarchy: 1, accountKeyId: null, wrappedAccountKey: null });
+    await expect(session.unlock(PASSWORD, secretKey)).rejects.toThrow(KEY_SETTINGS_ROLLED_BACK);
+    Object.assign(user, { ...saved, accountKeyId: "0".repeat(32) });
+    await expect(session.unlock(PASSWORD, secretKey)).rejects.toThrow(KEY_SETTINGS_ROLLED_BACK);
+    Object.assign(user, saved);
+    expect(user.accountKeyId).toBe(accountKeyId);
+    await session.unlock(PASSWORD, secretKey);
+    expect(session.getSnapshot().vaults.map((v) => v.meta?.name)).toEqual(["開発"]);
   });
 
   it("第 2 段の自動の切り替えでは、Vault のラップを送らず、新しい Master Key で包んだ Account Key を送る", async () => {

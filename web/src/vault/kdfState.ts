@@ -40,6 +40,19 @@ export function sameHierarchy(a: MasterState, b: MasterState): boolean {
 const ACCOUNT_KEY_ID = /^[0-9a-f]{32}$/;
 
 export const COST_LOWERED = "サーバが返した鍵導出のコストが、今の値より低くなっています。";
+export const KEY_SETTINGS_ROLLED_BACK =
+  "サーバが返した鍵の設定が、このセッションで確かめたものより古くなっています。サーバの管理者に確かめてください。";
+
+/**
+ * ロック解除で受け取った状態が、ロックの前に確かめた状態からの巻き戻しか（ADR 0017 の 1）。
+ * 版 2 から版 1 に戻った・Account Key の ID が変わった・Master Key の世代が下がったら巻き戻しとみなす。
+ * 版 1 から版 2 への切り替え（ほかの端末が行う）と、世代が進むことは受け入れる。
+ */
+export function isKeySettingsRollback(previous: MasterState, next: MasterState): boolean {
+  if (next.generation < previous.generation) return true;
+  if (previous.account === null) return false;
+  return next.account === null || next.account.id !== previous.account.id;
+}
 export const COST_OUT_OF_RANGE = "サーバが返した鍵導出のコストが、このクライアントが対応する範囲の外です。";
 
 export function isCost(value: unknown): value is KdfCost {

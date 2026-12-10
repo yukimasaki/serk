@@ -55,6 +55,8 @@ import {
   isCost,
   readMasterState,
   sameHierarchy,
+  isKeySettingsRollback,
+  KEY_SETTINGS_ROLLED_BACK,
   wrapBinding,
   type MasterState,
 } from "./kdfState";
@@ -1209,6 +1211,11 @@ export class VaultSession {
       // ロックの前に確かめたコストより低い第 2 段は受け付けない（目標は上がるだけ）。
       if (this.master.kdf !== null && (state.kdf === null || !atLeast(state.kdf, this.master.kdf))) {
         throw new UserError(COST_LOWERED);
+      }
+      // 版 2 から版 1 への巻き戻し・Account Key の ID の変更・世代の巻き戻しは受け付けない（CLI の
+      // `reconcile` と同じ。古いラップで古い Master Key の Vault を開かせない）。
+      if (isKeySettingsRollback(this.master, state)) {
+        throw new UserError(KEY_SETTINGS_ROLLED_BACK);
       }
       master = { generation: state.generation, kdf: state.kdf, account: state.account };
       keyring = await stage.keyring(masterArgs(master.kdf));
