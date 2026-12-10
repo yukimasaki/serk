@@ -148,9 +148,13 @@ function LoginForm({
   messages?: ReactNode;
 }) {
   const saved = useDeviceAccount();
-  /** 保存したアカウントがあっても、利用者が［別のアカウントでログイン］を選んだら、3 つとも入力させる。 */
-  const [otherAccount, setOtherAccount] = useState(showForm);
-  const quick = saved !== null && !otherAccount;
+  /**
+   * マスターパスワードだけで入るアカウント（保存したアカウントのメールアドレス）。`null` なら 3 つとも入力させる。
+   * 画面を開いたときと［戻る］を押したときに決め、ほかのタブで保存が変わっても入力中のログイン先を変えない。
+   * 利用者が［別のアカウントでログイン］を選んだときと、登録の直後は `null`。
+   */
+  const [pinned, setPinned] = useState<string | null>(() => (showForm ? null : (saved?.email ?? null)));
+  const quick = pinned !== null;
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [remember, setRemember] = useState(false);
@@ -165,8 +169,8 @@ function LoginForm({
     setError(null);
     try {
       await loadWasm();
-      const loginEmail = quick ? saved.email : email.trim();
-      const key = quick ? savedSecretKey(saved.email) : secretKey;
+      const loginEmail = pinned ?? email.trim();
+      const key = pinned !== null ? savedSecretKey(pinned) : secretKey;
       if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
       const session = await VaultSession.login(api, loginEmail, password, key);
@@ -181,8 +185,17 @@ function LoginForm({
   };
 
   const switchAccount = () => {
-    setOtherAccount(true);
+    setPinned(null);
     setPassword("");
+    setError(null);
+  };
+
+  const backToSaved = () => {
+    if (!saved) return;
+    setPinned(saved.email);
+    setPassword("");
+    setSecretKey("");
+    setRemember(false);
     setError(null);
   };
 
@@ -190,8 +203,10 @@ function LoginForm({
     <form className={formClass} onSubmit={submit} aria-labelledby={titleId}>
       <FormTitle id={titleId}>ログイン</FormTitle>
       {messages}
+      {/* ログインの処理中は、入力・保存の選択・画面の切り替えを止める（送信したときの値で進むため）。 */}
+      <fieldset disabled={busy} className="contents">
       {quick ? (
-        <AccountBadge email={saved.email} />
+        <AccountBadge email={pinned} />
       ) : (
         <EmailInput value={email} onChange={onEmailChange} />
       )}
@@ -205,6 +220,7 @@ function LoginForm({
           </label>
         </>
       )}
+      </fieldset>
       {error && <ErrorMessage>{error}</ErrorMessage>}
       <FormActions
         alt={
@@ -214,22 +230,12 @@ function LoginForm({
                 別のアカウントでログイン
               </Button>
             )}
-            {saved !== null && otherAccount && (
-              <Button
-                type="button"
-                variant="text"
-                disabled={busy}
-                onClick={() => {
-                  setOtherAccount(false);
-                  setPassword("");
-                  setSecretKey("");
-                  setError(null);
-                }}
-              >
+            {saved !== null && !quick && (
+              <Button type="button" variant="text" disabled={busy} onClick={backToSaved}>
                 戻る
               </Button>
             )}
-            <Button type="button" variant="text" onClick={onSwitch}>
+            <Button type="button" variant="text" disabled={busy} onClick={onSwitch}>
               アカウントを作成
             </Button>
           </div>

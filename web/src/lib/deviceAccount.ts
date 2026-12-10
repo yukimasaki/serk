@@ -121,14 +121,22 @@ export function saveDeviceAccount(email: string, secretKeyText: string): boolean
   }
 }
 
-/** この端末の保存を消す。 */
-export function forgetDeviceAccount(): void {
+/**
+ * この端末の保存を消す。保存しているのが `email` のアカウントでなければ（確認のあいだにほかのタブで
+ * 保存し直したなど）消さずに `false` を返す。
+ */
+export function forgetDeviceAccount(email: string): boolean {
+  if (!isDeviceAccount(getDeviceAccount(), email)) {
+    notify();
+    return false;
+  }
   try {
     storage()?.removeItem(STORAGE_KEY);
   } catch {
     // 消せない（保存もできない環境）。
   }
   notify();
+  return true;
 }
 
 function notify(): void {

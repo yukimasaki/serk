@@ -124,7 +124,8 @@ function DeviceAccountRow() {
 
   const forget = () => {
     if (!window.confirm(`${saved.email} の Secret Key をこの端末から削除しますか？`)) return;
-    forgetDeviceAccount();
+    // 確認のあいだにほかのタブで別のアカウントを保存していたら、消さない（行の表示が新しいアカウントに変わる）。
+    forgetDeviceAccount(saved.email);
   };
 
   return (

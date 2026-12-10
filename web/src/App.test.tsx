@@ -230,6 +230,25 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "戻る" }));
     expect(screen.getByText("user@example.com")).toBeInTheDocument();
     expect(screen.queryByLabelText("Secret Key")).not.toBeInTheDocument();
+    // もう一度開くと、「この端末に保存」は既定のオフに戻っている。
+    fireEvent.click(screen.getByRole("button", { name: "別のアカウントでログイン" }));
+    expect(screen.getByRole("checkbox", { name: "この端末に保存" })).not.toBeChecked();
+  });
+
+  it("入力中のログインの画面は、ほかのタブで保存しても入力欄を切り替えない", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    type("メールアドレス", "user@example.com");
+    // ほかのタブで保存した（同じ origin の localStorage に書いて storage イベントを出す）。
+    const { saveDeviceAccount } = await import("./lib/deviceAccount");
+    act(() => {
+      saveDeviceAccount("user@example.com", secretKey);
+      window.dispatchEvent(new StorageEvent("storage", { key: "serk.deviceAccount" }));
+    });
+    expect(screen.getByLabelText("メールアドレス")).toHaveValue("user@example.com");
+    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "戻る" })).toBeInTheDocument();
   });
 
   it("保存したアカウントがあっても、新規登録の直後は登録したアカウントのログインの入力欄を出す", async () => {

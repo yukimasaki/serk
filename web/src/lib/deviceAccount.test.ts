@@ -34,7 +34,9 @@ describe("deviceAccount", () => {
     expect(saveDeviceAccount("user@example.com", "not a key")).toBe(false);
     expect(localStorage.getItem(KEY)).toBeNull();
     saveDeviceAccount("user@example.com", SECRET);
-    forgetDeviceAccount();
+    expect(forgetDeviceAccount("other@example.com")).toBe(false);
+    expect(getDeviceAccount()).toEqual({ email: "user@example.com" });
+    expect(forgetDeviceAccount("USER@example.com")).toBe(true);
     expect(localStorage.getItem(KEY)).toBeNull();
     expect(getDeviceAccount()).toBeNull();
   });
