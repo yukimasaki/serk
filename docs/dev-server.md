@@ -47,6 +47,8 @@ DB・CLI の状態・ログ・Secret Key は、リポジトリの外の `${XDG_S
 - `tailscale serve` は、HTTPS のポートが空いているときだけ足す。既存の serve の設定は変えない。
   ほかのものが使っていれば止まるので、`SERK_DEV_HTTPS_PORT` で別のポートを選ぶ
 - `down` は、このスクリプトが足した serve（同じポートで同じ転送先のもの）だけを外す
+- 同じ開発用の場所に、複数の作業ツリーから同時に `up`・`down`・`reset` しない（排他していないので、pid の記録が失われることがある）
+- サーバが `down` を経ずに止まったときは、`SERK_DEV_HTTPS_PORT` を変える前に `down` する（変えて `up` すると、前のポートの serve が記録から外れ、`down` で外せなくなる。残ったら `tailscale serve --https=<ポート> off` で外す）
 
 ## 試す用のアカウントとデータ
 

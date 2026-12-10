@@ -140,8 +140,14 @@ import json, sys
 port, target = sys.argv[1], sys.argv[2]
 raw = sys.stdin.read().strip()
 d = json.loads(raw) if raw else {}
-if any(hp.rsplit(":", 1)[-1] == port and on for hp, on in (d.get("AllowFunnel") or {}).items()):
-    print("funnel"); sys.exit()
+web_all = d.get("Web") or {}
+for hp, on in (d.get("AllowFunnel") or {}).items():
+    if not on:
+        continue
+    # 指定したポートの funnel と、ほかのポートで同じ転送先を出している funnel の両方を見る。
+    handlers = (web_all.get(hp) or {}).get("Handlers") or {}
+    if hp.rsplit(":", 1)[-1] == port or any(h.get("Proxy") == target for h in handlers.values()):
+        print("funnel"); sys.exit()
 if port not in (d.get("TCP") or {}):
     print("free"); sys.exit()
 for hostport, web in (d.get("Web") or {}).items():
@@ -198,9 +204,10 @@ start_server() {
   step "serk-server を起動します（127.0.0.1:$port）"
   printf '%s\n' "$url" >"$url_file"
   (
+    # DB の URL には固定の相対パスを渡す（開発用の場所のパスを URL として解釈し直させない）。
     cd "$dev_dir"
     SERK_BIND="127.0.0.1:$port" \
-      SERK_DATABASE_URL="sqlite://$dev_dir/serk.db?mode=rwc" \
+      SERK_DATABASE_URL="sqlite://serk.db?mode=rwc" \
       SERK_PUBLIC_URL="$url" \
       setsid nohup "$target/release/serk-server" >>"$log_file" 2>&1 </dev/null &
     # setsid と nohup は、新しいプロセスを作らずに serk-server へ置き換わるので、pid は変わらない。
@@ -239,7 +246,7 @@ add_serve() {
       printf '%s %s\n' "$https_port" "$local_url" >"$serve_file"
       ts_serve --bg --https="$https_port" "$local_url"
       ;;
-    funnel) die "Tailscale の HTTPS の $https_port は funnel でインターネットに出ています。SERK_DEV_HTTPS_PORT=<別のポート> を付けて実行してください" ;;
+    funnel) die "Tailscale の HTTPS の $https_port か、127.0.0.1:$port へ転送するほかのポートが funnel でインターネットに出ています。tailscale serve status で確かめてください" ;;
     *) die "Tailscale の HTTPS の $https_port はほかのものが使っています。SERK_DEV_HTTPS_PORT=<別のポート> を付けて実行してください" ;;
   esac
 }
@@ -368,8 +375,10 @@ cmd_up() {
   # 先に、HTTPS のポートがほかのものに使われていないかを確かめる（ビルドの前に止まる）。
   if [ "$use_tailscale" != 0 ]; then
     state="$(serve_state "$https_port" "$local_url")"
+    [ "$state" != funnel ] ||
+      die "Tailscale の HTTPS の $https_port か、127.0.0.1:$port へ転送するほかのポートが funnel でインターネットに出ています。tailscale serve status で確かめてください"
     [ "$state" = free ] || [ "$state" = ours ] ||
-      die "Tailscale の HTTPS の $https_port はほかのものが使っているか、funnel で出ています。SERK_DEV_HTTPS_PORT=<別のポート> を付けて実行してください"
+      die "Tailscale の HTTPS の $https_port はほかのものが使っています。SERK_DEV_HTTPS_PORT=<別のポート> を付けて実行してください"
   fi
   build
   start_server "$target" "$url"
