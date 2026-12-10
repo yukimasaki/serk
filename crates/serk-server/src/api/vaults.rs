@@ -24,6 +24,7 @@ use crate::AppState;
 use crate::api::account::{WrapWrite, check_wrapping_key};
 use crate::api::auth::AuthUser;
 use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
+use crate::api::quota;
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -227,6 +228,7 @@ pub async fn create(
     if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_VAULTS_PER_ACCOUNT {
         return Err(ApiError::Conflict("too_many_vaults"));
     }
+    let before = quota::usage(&mut tx, user.user_id).await?;
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     let now = now_ms();
     let inserted = sqlx::query(
@@ -254,6 +256,7 @@ pub async fn create(
         }
         Err(e) => return Err(e.into()),
     }
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let vault = fetch_vault(&mut tx, user.user_id, &req.id).await?;
     tx.commit().await?;
     Ok(with_etag(vault.version, StatusCode::CREATED, vault))
@@ -336,6 +339,7 @@ pub async fn update(
         });
     }
     check_key_epoch(req.key_epoch, current.key_epoch)?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     sqlx::query(
         "UPDATE vaults
@@ -361,6 +365,7 @@ pub async fn update(
     .bind(&vault_id)
     .execute(&mut *tx)
     .await?;
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     tx.commit().await?;
     Ok(with_etag(vault.version, StatusCode::OK, vault))
@@ -422,6 +427,7 @@ pub async fn delete(
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    quota::cap_tombstones(&mut tx, user.user_id, state.settings.account_item_limit).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

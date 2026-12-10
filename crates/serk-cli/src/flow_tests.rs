@@ -2702,6 +2702,68 @@ fn bitwarden_import_creates_items_once() {
     );
 }
 
+/// 取り込みの途中でアカウントのアイテム数の上限に達したら、そこで止まり、上限に達したことと
+/// 空きを作ってから流し直せばよいことを伝える（#192）。
+#[test]
+fn bitwarden_import_stops_at_the_account_item_limit() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.restart_server_with(serk_server::config::Settings {
+        account_item_limit: 2,
+        ..serk_server::config::Settings::for_tests()
+    });
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let path = f.dir.path().join("bitwarden.json");
+    std::fs::write(&path, crate::import::SAMPLE).unwrap();
+    let err = crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("空きを作ってから流し直すと"), "{text}");
+    assert!(text.contains("アイテム数が上限に達しました"), "{text}");
+    assert_eq!(f.server_state().items_in(&vid, false).count(), 2);
+}
+
+/// 保存容量に収まらないアイテムは飛ばし、残りの小さいアイテムを取り込む（#192）。
+#[test]
+fn bitwarden_import_skips_items_that_do_not_fit_the_storage_limit() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.restart_server_with(serk_server::config::Settings {
+        account_storage_limit_bytes: 64 * 1024,
+        ..serk_server::config::Settings::for_tests()
+    });
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let path = f.dir.path().join("bitwarden.json");
+    let big = "x".repeat(200 * 1024);
+    let json = format!(
+        r#"{{"encrypted": false, "items": [
+          {{"type": 2, "name": "big", "notes": "{big}"}},
+          {{"type": 2, "name": "small", "notes": "small"}}]}}"#
+    );
+    std::fs::write(&path, json).unwrap();
+    crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap();
+    assert_eq!(f.server_state().items_in(&vid, false).count(), 1);
+}
+
 /// #169：1Password の保管庫を選んで、それぞれ別の Vault へ取り込む。選ばなかった保管庫は取り込まない。
 /// 2 回流しても重複を作らず、`op://` と `serk://` の対応表を所有者だけが読める権限で書き出す。
 #[test]

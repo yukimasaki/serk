@@ -150,12 +150,16 @@ pub fn kdf_concurrency(settings: &Settings, layers: &[Argon2Cost]) -> anyhow::Re
 }
 
 /// 定期処理を 1 回流す：保持期限を過ぎたゴミ箱のアイテムの完全削除、保持期間を過ぎた
-/// 差分同期の削除記録の削除、期限切れの継続トークンの削除、期限切れのセッション・使用済みリフレッシュトークンの記録の削除。
+/// 差分同期の削除記録の削除、アカウントごとの上限を超えた削除記録の整理、期限切れの継続トークンの削除、期限切れのセッション・使用済みリフレッシュトークンの記録の削除。
 pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
     if let Some(retention) = state.settings.trash_retention {
-        let purged = api::items::purge_expired_trash(&state.pool, retention)
-            .await
-            .map_err(|_| anyhow::anyhow!("ゴミ箱の掃除に失敗しました"))?;
+        let purged = api::items::purge_expired_trash(
+            &state.pool,
+            retention,
+            state.settings.account_item_limit,
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("ゴミ箱の掃除に失敗しました"))?;
         if purged > 0 {
             tracing::info!(purged, "保持期限を過ぎたゴミ箱のアイテムを完全削除しました");
         }
@@ -167,6 +171,15 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
         if purged > 0 {
             tracing::info!(purged, "保持期間を過ぎた差分同期の削除記録を消しました");
         }
+    }
+    let capped = api::quota::cap_all_tombstones(&state.pool, state.settings.account_item_limit)
+        .await
+        .map_err(|_| anyhow::anyhow!("削除記録の整理に失敗しました"))?;
+    if capped > 0 {
+        tracing::info!(
+            capped,
+            "削除記録が上限を超えたアカウントの、古い削除記録を消しました"
+        );
     }
     api::sync::purge_sync_bookkeeping(&state.pool).await?;
     api::account::purge_stale_staged_vaults(&state.pool).await?;

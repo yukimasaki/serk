@@ -429,6 +429,12 @@ impl Fixture {
     pub fn raise_target(&mut self, target: serk_server::config::Argon2Cost) {
         let mut settings = serk_server::config::Settings::for_tests();
         settings.kdf_target = Some(target);
+        self.restart_server_with(settings);
+    }
+
+    /// 同じ DB で、設定を変えたサーバを起動し直す。端末の `account.json` のサーバの URL を、
+    /// 新しいサーバに向け直す。
+    pub fn restart_server_with(&mut self, settings: serk_server::config::Settings) {
         self.server.restart_with(settings);
         let mut account = self.home.account().unwrap();
         account.server = self.server.url.clone();
