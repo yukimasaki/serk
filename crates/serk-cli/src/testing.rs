@@ -151,6 +151,14 @@ impl TestServer {
         });
     }
 
+    /// サーバの DB を触る入口（複製して、ほかのクロージャに持たせられる）。
+    pub fn db(&self) -> ServerDb {
+        ServerDb {
+            pool: self.pool.clone(),
+            handle: self.rt.handle().clone(),
+        }
+    }
+
     /// サーバの DB から 1 つの整数を読む。
     pub fn scalar(&self, sql: &str) -> i64 {
         self.rt.block_on(async {
@@ -169,6 +177,21 @@ impl TestServer {
                 q = q.bind(*b);
             }
             q.execute(&self.pool).await.unwrap();
+        });
+    }
+}
+
+/// テストのサーバの DB（[`TestServer::db`]）。
+#[derive(Clone)]
+pub struct ServerDb {
+    pool: sqlx::SqlitePool,
+    handle: tokio::runtime::Handle,
+}
+
+impl ServerDb {
+    pub fn exec(&self, sql: &str) {
+        self.handle.block_on(async {
+            sqlx::query(sql).execute(&self.pool).await.unwrap();
         });
     }
 }
@@ -256,7 +279,10 @@ impl Fixture {
         let auth = URL_SAFE_NO_PAD.encode(derived.auth_key.as_bytes());
         let client = Client::new(&server.url);
         client.register(EMAIL, &kdf, None, &auth).unwrap();
-        let session = client.login(EMAIL, &auth, "test").unwrap();
+        let crate::api::LoginOutcome::Signed(session) = client.login(EMAIL, &auth, "test").unwrap()
+        else {
+            panic!("パスキーの無いアカウントのログインで 202 が返った");
+        };
         let account = Account {
             tag: Account::tag_for(&server.url, EMAIL, home.dir()),
             server: server.url.clone(),
@@ -472,6 +498,7 @@ impl FakeAgent {
             &script,
             format!(
                 r#"#!/bin/sh
+[ -n "$FAKE_BRIDGE_PROBE" ] && exit 0
 # --service で起動されたらサービス（svc）、そうでなければ user モード（user）として振る舞う
 mode=user; [ "$1" = --service ] && mode=svc
 {{ [ -f '{d}/down' ] || [ -f "{d}/down-$mode" ]; }} && exit 3
@@ -556,7 +583,28 @@ done
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Self { dir, script }
+        let fake = Self { dir, script };
+        fake.wait_executable();
+        fake
+    }
+
+    /// スクリプトを書き換えたら呼ぶ。並列のほかのテストが fork したとき、書き込み中のファイルの fd が
+    /// 子に一瞬残り、実行が ETXTBSY（Text file busy）になることがある。1 回実行できれば残りは無いので、
+    /// 実行できるまで試す（`agent.rs` のテストのブリッジと同じ手当て）。
+    pub fn wait_executable(&self) {
+        for _ in 0..200 {
+            match std::process::Command::new(&self.script)
+                .env("FAKE_BRIDGE_PROBE", "1")
+                .status()
+            {
+                Ok(_) => return,
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("偽のエージェントのスクリプトを実行できません（ETXTBSY が続いた）");
     }
 
     pub fn set_plaintext(&self, item_id: &str, plaintext: &[u8]) {
