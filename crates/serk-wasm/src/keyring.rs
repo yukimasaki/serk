@@ -95,6 +95,41 @@ pub(crate) fn recovery_keys(
     serk_core::derive_recovery_keys(&recovery_key, &secret_key).map_err(to_js_error)
 }
 
+/// Account Key を Master Key で包み、開き直して元の鍵と一致することを確かめてから文字列で返す。
+fn wrap_account_key_checked(
+    master: &MasterKey,
+    id: &str,
+    key: &AccountKey,
+) -> Result<String, JsError> {
+    let wrapped = serk_core::wrap_account_key_with_master(master, id, key).map_err(to_js_error)?;
+    let reopened =
+        serk_core::unwrap_account_key_with_master(master, id, &wrapped).map_err(to_js_error)?;
+    if reopened != *key {
+        return Err(JsError::new("包んだ Account Key を確かめられませんでした"));
+    }
+    Ok(wrapped.to_string())
+}
+
+/// Vault Key を Account Key でラップし、取り出して元の鍵と一致することを確かめてから文字列で返す。
+fn rewrap_vault_checked(
+    account: &AccountKey,
+    vault_id: &str,
+    key_epoch: u64,
+    key: &SymmetricKey,
+) -> Result<String, JsError> {
+    let wrapped = serk_core::wrap_vault_key_with_account_key(account, vault_id, key_epoch, key)
+        .map_err(to_js_error)?;
+    let reopened =
+        serk_core::unwrap_vault_key_with_account_key(account, vault_id, key_epoch, &wrapped)
+            .map_err(to_js_error)?;
+    if reopened != *key {
+        return Err(JsError::new(
+            "ラップし直した Vault Key を確かめられませんでした",
+        ));
+    }
+    Ok(wrapped.to_string())
+}
+
 /// 平文の JSON を、WASM メモリのコピーをゼロ化しながら `Uint8Array` で返す。
 fn to_js_bytes(json: &Zeroizing<Vec<u8>>) -> Uint8Array {
     Uint8Array::from(json.as_slice())
@@ -329,10 +364,10 @@ impl Keyring {
     /// 新しい Account Key を作って保留に置き、その ID を返す（鍵の階層の版 2 への切り替え。ADR 0017 の 1）。
     ///
     /// Master Key を持つ鍵束でだけ使える。確定した Account Key か、保留の Account Key がすでにあれば断る。
-    /// 保留のあいだ、鍵束は版 1 のまま（Vault Key は Master Key で包む）。保留の鍵は
-    /// [`Keyring::wrap_account_key_for`] と [`Keyring::rewrap_vault_with_account_key`] で、切り替えに
-    /// 送るラップを作るのに使う。サーバが確定したら [`Keyring::commit_account_key`]、断られたら
-    /// [`Keyring::discard_account_key`] を呼ぶ。
+    /// 保留のあいだ、鍵束は版 1 のまま（Vault Key は Master Key で包む）。切り替えに送るラップは、保留の
+    /// 鍵を使う切り替え用のメソッド（[`Keyring::wrap_pending_account_key_for`] と
+    /// [`Keyring::rewrap_vault_with_pending_account_key`]）で作る。サーバが確定したら
+    /// [`Keyring::commit_account_key`]、断られたら [`Keyring::discard_account_key`] を呼ぶ。
     pub fn create_account_key(&mut self) -> Result<String, JsError> {
         self.master()?;
         if self.account.is_some() || self.pending_account.is_some() {
@@ -346,6 +381,13 @@ impl Keyring {
 
     /// 保留の Account Key を確定に移す（サーバが版 2 への切り替えを確定したあと）。`account_key_id` が
     /// 保留の ID と違えば断る（ほかの端末の切り替えが勝ったときに、自分の鍵を確定しない）。
+    ///
+    /// 確定の要求の応答が届かなかったとき（通信が切れた・時間切れ）は、確定したかどうかが分からない。
+    /// そのときは保留を捨てずに `GET /account/master-kdf` を取り直し、応答の `account_key_id` が保留の ID
+    /// （[`Keyring::pending_account_key_id`]）と同じなら、サーバは自分の切り替えを確定しているので
+    /// このメソッドを呼ぶ。違えば（版 1 のまま、またはほかの端末の Account Key）
+    /// [`Keyring::discard_account_key`] を呼ぶ。先に捨てると、確定していた場合に自分の Account Key を
+    /// 失い、版 2 の Vault を開けなくなる。
     pub fn commit_account_key(&mut self, account_key_id: &str) -> Result<(), JsError> {
         match &self.pending_account {
             Some((id, _)) if id == account_key_id => {}
@@ -360,6 +402,11 @@ impl Keyring {
 
     /// 保留の Account Key を捨てる（切り替えが断られた・ほかの端末に負けたとき）。確定した
     /// Account Key と、Master Key・開いた Vault Key はそのまま残す。
+    ///
+    /// 確定の要求の応答が届かなかったときは、すぐには呼ばない。`GET /account/master-kdf` の
+    /// `account_key_id` を取り直し、保留の ID と違うと分かってから呼ぶ（同じなら
+    /// [`Keyring::commit_account_key`]）。ほかの端末に負けたときは、このあと勝った端末の Account Key を
+    /// [`Keyring::unlock_account_key_with_master`] で開く。
     pub fn discard_account_key(&mut self) {
         self.pending_account = None;
     }
@@ -376,22 +423,23 @@ impl Keyring {
         self.set_account(account_key_id, key)
     }
 
-    /// Account Key を `target` の Master Key で包んだ暗号文を返す（版 2 への切り替え、パスワードの変更、
-    /// 第 2 段の切り替え）。`target` に自分を渡せば、今の Master Key で包む。切り替えのあいだは保留の
-    /// Account Key を、そうでなければ確定した Account Key を包む。
+    /// 確定した Account Key を `target` の Master Key で包んだ暗号文を返す（版 2 のアカウントでの
+    /// パスワードの変更、第 2 段の切り替え）。`target` に自分を渡せば、今の Master Key で包む。
+    /// 保留の Account Key は包まない（版 2 への切り替えでは [`Keyring::wrap_pending_account_key_for`]）。
     ///
     /// 包んだものを開き直し、元の Account Key と一致することを確かめてから返す。
     pub fn wrap_account_key_for(&self, target: &Keyring) -> Result<String, JsError> {
-        let (id, key) = self.account_key_or_pending()?;
-        let master = target.master()?;
-        let wrapped =
-            serk_core::wrap_account_key_with_master(master, id, key).map_err(to_js_error)?;
-        let reopened =
-            serk_core::unwrap_account_key_with_master(master, id, &wrapped).map_err(to_js_error)?;
-        if reopened != *key {
-            return Err(JsError::new("包んだ Account Key を確かめられませんでした"));
-        }
-        Ok(wrapped.to_string())
+        let (id, key) = self.account_key()?;
+        wrap_account_key_checked(target.master()?, id, key)
+    }
+
+    /// 版 2 への切り替えで作った保留の Account Key を、`target` の Master Key で包んだ暗号文を返す
+    /// （`POST /account/key-hierarchy` の `wrapped_account_key`。ADR 0017 の 1）。保留が無ければ断る。
+    ///
+    /// 包んだものを開き直し、元の Account Key と一致することを確かめてから返す。
+    pub fn wrap_pending_account_key_for(&self, target: &Keyring) -> Result<String, JsError> {
+        let (id, key) = self.pending_account_key()?;
+        wrap_account_key_checked(target.master()?, id, key)
     }
 
     /// PRF の出力と Secret Key で、開いている Account Key を包んだ暗号文を返す（ADR 0017 の 2-1）。
@@ -499,8 +547,8 @@ impl Keyring {
         Ok(wrapped.to_string())
     }
 
-    /// 開いてある Vault Key を Account Key でラップし直した暗号文を返す（版 2 への切り替え。ADR 0017 の 1）。
-    /// 切り替えのあいだは保留の Account Key で、そうでなければ確定した Account Key でラップする。
+    /// 開いてある Vault Key を、確定した Account Key でラップし直した暗号文を返す。保留の Account Key は
+    /// 使わない（版 2 への切り替えでは [`Keyring::rewrap_vault_with_pending_account_key`]）。
     ///
     /// ラップしたものを取り出し、元の Vault Key と一致することを確かめてから返す。
     pub fn rewrap_vault_with_account_key(
@@ -509,18 +557,22 @@ impl Keyring {
         key_epoch: u64,
     ) -> Result<String, JsError> {
         let key = self.vault_key(vault_id)?;
-        let (_, account) = self.account_key_or_pending()?;
-        let wrapped = serk_core::wrap_vault_key_with_account_key(account, vault_id, key_epoch, key)
-            .map_err(to_js_error)?;
-        let reopened =
-            serk_core::unwrap_vault_key_with_account_key(account, vault_id, key_epoch, &wrapped)
-                .map_err(to_js_error)?;
-        if reopened != *key {
-            return Err(JsError::new(
-                "ラップし直した Vault Key を確かめられませんでした",
-            ));
-        }
-        Ok(wrapped.to_string())
+        let (_, account) = self.account_key()?;
+        rewrap_vault_checked(account, vault_id, key_epoch, key)
+    }
+
+    /// 開いてある Vault Key を、版 2 への切り替えで作った保留の Account Key でラップし直した暗号文を
+    /// 返す（`POST /account/key-hierarchy` の各 Vault の `wrapped_key`。ADR 0017 の 1）。保留が無ければ断る。
+    ///
+    /// ラップしたものを取り出し、元の Vault Key と一致することを確かめてから返す。
+    pub fn rewrap_vault_with_pending_account_key(
+        &self,
+        vault_id: &str,
+        key_epoch: u64,
+    ) -> Result<String, JsError> {
+        let key = self.vault_key(vault_id)?;
+        let (_, account) = self.pending_account_key()?;
+        rewrap_vault_checked(account, vault_id, key_epoch, key)
     }
 
     /// ラップ済みの Vault Key を Master Key で取り出し、鍵束に入れる。
@@ -578,8 +630,10 @@ impl Keyring {
 
     /// 途中で止まったローテーションの新しい Vault Key を取り出し、`handle` で持つ。
     ///
-    /// ローテーションは、始めた端末の鍵束の版で包まれている（版 1 で始めたものは Master Key、版 2 で
-    /// 始めたものは Account Key）。確定した Account Key と Master Key の、持っているほうで順に試し、
+    /// 今の鍵束の版で決まる 1 つの包み方（確定した Account Key があれば Account Key、無ければ Master Key）
+    /// だけで開く。版 2 の鍵束では、Master Key で包んだローテーションは断る。正しいサーバでは、版 2 への
+    /// 切り替えは保留中のローテーションがあれば断られるので、版 2 のアカウントに版 1 のローテーションは
+    /// 残らない。受け付けると、サーバの不具合や改ざんで、版 2 の Vault に Master Key で包んだ鍵が確定しうる。
     /// 開けた包み方を覚えて、あとの照合（[`Keyring::rotation_matches`]）に使う。
     pub fn resume_rotation(
         &mut self,
@@ -590,7 +644,8 @@ impl Keyring {
     ) -> Result<(), JsError> {
         self.check_new_handle(handle, vault_id)?;
         let wrapped = parse_envelope(wrapped_key)?;
-        let (key, wrap) = self.open_rotation_key(vault_id, key_epoch, &wrapped)?;
+        let wrap = self.current_wrap()?;
+        let key = self.unwrap_rotation_key(wrap, vault_id, key_epoch, &wrapped)?;
         self.rotations.insert(
             handle.to_owned(),
             (vault_id.to_owned(), key_epoch, key, wrap),
@@ -705,36 +760,10 @@ impl Keyring {
         .map_err(to_js_error)
     }
 
-    /// 包み方の分からない（ほかの端末が始めた）ローテーションの鍵を、確定した Account Key、
-    /// Master Key の順に試して開く。AAD は同じなので、どちらで開けたかは AEAD の検証で決まる。
-    fn open_rotation_key(
-        &self,
-        vault_id: &str,
-        key_epoch: u64,
-        wrapped: &Envelope,
-    ) -> Result<(SymmetricKey, Wrap), JsError> {
-        let mut last = None;
-        for (wrap, present) in [
-            (Wrap::Account, self.account.is_some()),
-            (Wrap::Master, self.master.is_some()),
-        ] {
-            if !present {
-                continue;
-            }
-            match self.unwrap_rotation_key(wrap, vault_id, key_epoch, wrapped) {
-                Ok(key) => return Ok((key, wrap)),
-                Err(err) => last = Some(err),
-            }
-        }
-        Err(last.unwrap_or_else(locked))
-    }
-
-    /// 切り替えのあいだは保留の Account Key、そうでなければ確定した Account Key。
-    fn account_key_or_pending(&self) -> Result<&(String, AccountKey), JsError> {
+    fn pending_account_key(&self) -> Result<&(String, AccountKey), JsError> {
         self.pending_account
             .as_ref()
-            .or(self.account.as_ref())
-            .ok_or_else(|| JsError::new("Account Key がありません"))
+            .ok_or_else(|| JsError::new("版 2 への切り替えの Account Key がありません"))
     }
 
     fn account_key(&self) -> Result<&(String, AccountKey), JsError> {

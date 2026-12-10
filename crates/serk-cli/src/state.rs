@@ -605,7 +605,7 @@ impl MasterKdfDto {
     }
 }
 
-/// 1 つの世代の、サーバがコミットした第 2 段のパラメータ。
+/// 1 つの世代の、サーバがコミットした第 2 段のパラメータと鍵の階層（ADR 0012 の 6-1、ADR 0017 の 1）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownMasterKdf {
     /// Master Key の世代（`users.master_key_generation`）。
@@ -613,6 +613,84 @@ pub struct KnownMasterKdf {
     /// 第 2 段のパラメータ。`None` なら v1（第 2 段なし）。
     #[serde(default)]
     pub master_kdf: Option<MasterKdfDto>,
+    /// 鍵の階層の版（1 = Master Key が Vault Key を直接ラップ、2 = Account Key を挟む）。欄の無い
+    /// 古い `account.json` は 1 として読む。
+    #[serde(default = "hierarchy_v1", skip_serializing_if = "is_hierarchy_v1")]
+    pub key_hierarchy: i64,
+    /// 版 2：Account Key の ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key_id: Option<String>,
+    /// 版 2：この世代の Master Key で包んだ Account Key（エンベロープ）。オフラインでもキャッシュの
+    /// Vault Key を開けるよう、同じ世代のキャッシュと組で控える（ADR 0017 の 1「端末の手元の控え」）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_account_key: Option<String>,
+}
+
+fn hierarchy_v1() -> i64 {
+    1
+}
+
+fn is_hierarchy_v1(v: &i64) -> bool {
+    *v == 1
+}
+
+/// 版 2 の世代の Account Key の控え（[`KnownMasterKdf::account_key`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownAccountKey<'a> {
+    pub id: &'a str,
+    pub wrapped: &'a str,
+}
+
+impl KnownMasterKdf {
+    /// 版 1 の世代。
+    pub fn v1(generation: i64, master_kdf: Option<MasterKdfDto>) -> Self {
+        Self {
+            generation,
+            master_kdf,
+            key_hierarchy: 1,
+            account_key_id: None,
+            wrapped_account_key: None,
+        }
+    }
+
+    /// 版 2 の世代（`wrapped_account_key` はこの世代の Master Key で包んだ Account Key）。
+    pub fn v2(
+        generation: i64,
+        master_kdf: MasterKdfDto,
+        account_key_id: String,
+        wrapped_account_key: String,
+    ) -> Self {
+        Self {
+            generation,
+            master_kdf: Some(master_kdf),
+            key_hierarchy: 2,
+            account_key_id: Some(account_key_id),
+            wrapped_account_key: Some(wrapped_account_key),
+        }
+    }
+
+    /// 版 2 なら、Account Key の ID と包んだ Account Key。版 1 なら `None`。欄の組が合わない
+    /// （版 2 なのに ID かラップが無い、版 1 なのにある、版が 1・2 以外、版 2 なのに第 2 段が無い）
+    /// ときはエラー。
+    pub fn account_key(&self) -> anyhow::Result<Option<KnownAccountKey<'_>>> {
+        let bad = || {
+            anyhow::anyhow!(
+                "account.json の世代 {} の鍵の階層の控えが不正です。`serk login` をやり直してください",
+                self.generation
+            )
+        };
+        match (
+            self.key_hierarchy,
+            self.account_key_id.as_deref(),
+            self.wrapped_account_key.as_deref(),
+        ) {
+            (1, None, None) => Ok(None),
+            (2, Some(id), Some(wrapped)) if self.master_kdf.is_some() => {
+                Ok(Some(KnownAccountKey { id, wrapped }))
+            }
+            _ => Err(bad()),
+        }
+    }
 }
 
 /// 切り替えの候補。
@@ -628,10 +706,7 @@ impl Account {
     pub fn known_generations(&self) -> Vec<KnownMasterKdf> {
         let mut known = self.kdf_known.clone();
         if known.is_empty() {
-            known.push(KnownMasterKdf {
-                generation: 0,
-                master_kdf: None,
-            });
+            known.push(KnownMasterKdf::v1(0, None));
         }
         known.sort_by_key(|a| std::cmp::Reverse(a.generation));
         known.dedup_by_key(|k| k.generation);
