@@ -2936,6 +2936,71 @@ fn onepassword_import_maps_vaults() {
         table.contains("op://Private/deploy key/private key?ssh-format=openssh\tserk://work/deploy-key/private_key\n"),
         "{table}"
     );
+    // 形式を指定しない SSH 鍵の参照も載せる。
+    assert!(
+        table.contains("op://Private/deploy key/private key\tserk://work/deploy-key/private_key\n"),
+        "{table}"
+    );
+    assert_eq!(report.ref_ssh_plain, 1);
+    assert!(report.ref_vault_ids.is_empty());
+
+    // 対応表で .env とテンプレートを書き換え、書き換えた参照で値を読める（#214）。
+    let env = f.dir.path().join(".env");
+    std::fs::write(
+        &env,
+        "DB=op://Work/Main DB/password\nSSH=\"op://Private/deploy key/private key\"\nX=op://Work/Gone/x\nTOKEN=dummy-inline\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let results =
+        crate::import::rewrite::rewrite_files(std::slice::from_ref(&env), &refs, false).unwrap();
+    assert_eq!(results[0].counts.replaced, 2);
+    assert_eq!(results[0].counts.remaining, [3]);
+    let rewritten = std::fs::read_to_string(&env).unwrap();
+    let db_ref: crate::uri::SecretRef = rewritten
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("DB=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (_, store) = items::open_for_write(&ctx).unwrap();
+    assert_eq!(
+        store.resolve(&db_ref).unwrap().unwrap().as_str(),
+        "dummy-db-pass"
+    );
+    drop(store);
+    assert!(
+        rewritten.contains("SSH=\"serk://personal/deploy-key/private_key\"\n"),
+        "{rewritten}"
+    );
+
+    // Vault の名前が参照に使えない形（WebUI では付けられる）なら、ID を使ったことを結果に出す。
+    let spaced = f.create_vault("two words");
+    session::sync_command(&ctx).unwrap();
+    let third = f.dir.path().join("refs-3.tsv");
+    let report = crate::import::onepassword::import(
+        &ctx,
+        &source,
+        &[map("Work", &spaced)],
+        Some(&third),
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.ref_vault_ids.len(), 1, "{:?}", report.ref_vault_ids);
+    assert_eq!(report.ref_vault_ids[0].0, "two words");
+    let json = crate::import::onepassword::report_json(&report, Some(&third)).to_string();
+    assert!(json.contains("vault_ids"), "{json}");
+    let table = std::fs::read_to_string(&third).unwrap();
+    assert!(
+        table.contains(&format!("\tserk://{spaced}/Main-DB/password\n")),
+        "{table}"
+    );
+    assert!(!json.contains("dummy"), "{json}");
 }
 
 /// #179：`status`・`vault list`・`item list` の `--json` は、一覧に出ている項目だけを決まった形で出し、
