@@ -4,6 +4,7 @@ import { Button } from "@/components/m3e/button";
 import { cn } from "@/lib/m3e/cn";
 import { formatTime } from "../lib/format";
 import { groupCode, totpCode } from "../lib/totp";
+import { linkableUrl } from "../lib/url";
 import { useNowEverySecond } from "../lib/useNow";
 import type { ItemEntry } from "../vault/session";
 import { FIELD_TYPES, isSecretField, kindLabel, type Field, type ItemPayload } from "../vault/types";
@@ -303,6 +304,8 @@ function PlainFieldRow({ field }: { field: Field }) {
   const name = field.name || typeLabel(field);
   const block = field.type === "multiline" || field.type === "ssh_key";
   const masked = secret && !revealed;
+  // http・https のときだけリンクにする（ほかのスキームは文字で出す、#221）。
+  const href = field.type === "url" && !secret ? linkableUrl(field.value) : null;
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-sm px-2 py-1.5 hover:bg-surface-container-low @min-[480px]:grid-cols-[8rem_minmax(0,1fr)_auto] @min-[480px]:min-h-11">
       <dt className="col-span-full text-body-small text-on-surface-variant @min-[480px]:col-span-1 @min-[480px]:text-body-medium">
@@ -311,9 +314,9 @@ function PlainFieldRow({ field }: { field: Field }) {
       <dd className="min-w-0">
         {masked ? (
           <span className="font-mono text-body-medium tracking-[0.12em] text-on-surface-variant">{MASK}</span>
-        ) : field.type === "url" && !secret && field.value !== "" ? (
+        ) : href !== null ? (
           <a
-            href={field.value}
+            href={href}
             target="_blank"
             rel="noreferrer noopener"
             className="text-body-medium text-primary underline-offset-4 [overflow-wrap:anywhere] hover:underline"

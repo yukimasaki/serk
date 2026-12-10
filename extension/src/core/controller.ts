@@ -27,6 +27,7 @@ import {
   type SyncPage,
 } from "@web/api/client";
 import { fromBase64Url, readJsonAndWipe, toBase64Url, utf8 } from "@web/lib/encoding";
+import { linkableUrl } from "@web/lib/url";
 import { atLeast, costChecks } from "@web/vault/kdfPolicy";
 import {
   SERVER_OUTDATED,
@@ -280,17 +281,6 @@ export function describeError(err: unknown, context: "login" | "other" = "other"
   }
   if (err instanceof TypeError) return "サーバに接続できません。";
   return "エラーが発生しました。";
-}
-
-/** 表示してよい URL（http・https で、制御文字の無いもの）。でなければ `null`。 */
-function displayableUrl(url: string | null): string | null {
-  if (url === null || [...url].some((c) => c.charCodeAt(0) <= 0x20 || c.charCodeAt(0) === 0x7f)) return null;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
-  } catch {
-    return null;
-  }
 }
 
 export class Controller {
@@ -912,7 +902,7 @@ export class Controller {
             canOpen:
               approving.pending.verification_uri_complete !== null &&
               isApprovalPage(approving.signIn.serverUrl, approving.pending.verification_uri_complete),
-            pageUrl: displayableUrl(approving.pending.verification_uri),
+            pageUrl: linkableUrl(approving.pending.verification_uri),
           }
         : null,
       serverUrl: account?.serverUrl ?? null,
