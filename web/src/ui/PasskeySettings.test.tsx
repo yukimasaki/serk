@@ -111,6 +111,24 @@ describe("PasskeySettings", () => {
     expect(JSON.stringify(api.registerPasskey.mock.calls)).not.toContain("prf");
   });
 
+  it("パスキーで確認できなければ、復旧コードでログインし直す操作を出す", async () => {
+    const { api, session } = fakeSession([
+      { id: 1, name: "Windows Hello", created_at: 0, last_used_at: null },
+      { id: 2, name: "iPhone", created_at: 0, last_used_at: null },
+    ]);
+    api.deletePasskey.mockRejectedValueOnce(new ApiError(403, { error: "step_up_required" }));
+    // この端末にパスキーが無い（ブラウザが NotAllowedError を返す）。
+    vi.mocked(navigator.credentials.get).mockRejectedValueOnce(new DOMException("no passkey", "NotAllowedError"));
+    const onRelogin = vi.fn();
+    render(<PasskeySettings session={session} onRelogin={onRelogin} />);
+    fireEvent.click((await screen.findAllByRole("button", { name: "削除" }))[0]!);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "パスキーを削除" }));
+    expect(await screen.findByText("パスキーで確認できませんでした。")).toBeInTheDocument();
+    expect(api.deletePasskey).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "復旧コードでログイン" }));
+    expect(onRelogin).toHaveBeenCalledTimes(1);
+  });
+
   it("最後のパスキーの削除では、2 段階認証をオフにするかを確かめる", async () => {
     const { api, session } = fakeSession([{ id: 1, name: "Windows Hello", created_at: 0, last_used_at: null }]);
     render(<PasskeySettings session={session} />);

@@ -142,6 +142,9 @@ pub async fn begin(
     validate_envelope(&req.wrapped_key)?;
     validate_envelope(&req.encrypted_metadata)?;
     let mut tx = user.begin_write(&state).await?;
+    // 確定すると古い鍵で読めなくなるので、パスキーのあるアカウントには step-up を求める（#199、
+    // ADR 0015 の 4）。確定のときにも求めるが、始めるときにも求めて、確定できないローテーションを残さない。
+    crate::api::account::ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     // 新しい Vault Key は Master Key でラップしてあるので、Vault の作成・ラップの更新と同じく、
     // 書き込みと同じトランザクションで Master Key の世代を照らす（ADR 0012 の 5-1）。
     // 版 2 では Account Key でラップしてあるので、Account Key の ID を照らし、記録する（ADR 0017 の 1）。
@@ -353,6 +356,9 @@ pub async fn commit(
 ) -> ApiResult<Response> {
     let expected = if_match(&headers)?;
     let mut tx = user.begin_write(&state).await?;
+    // 確定で、Vault のアイテムは新しい鍵でしか読めなくなる。パスキーのあるアカウントには step-up を
+    // 求める（#199、ADR 0015 の 4）。
+    crate::api::account::ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if vault.version != expected {
         return Err(ApiError::VersionConflict {

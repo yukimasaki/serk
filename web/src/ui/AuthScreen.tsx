@@ -40,10 +40,13 @@ export function AuthScreen({
   notice,
   info = null,
   preferRecovery = false,
+  resumeEmail = null,
   onLogin,
 }: {
   api: ApiClient;
   notice: string | null;
+  /** 復旧コードでログインし直すアカウントのメールアドレス（入れておく）。 */
+  resumeEmail?: string | null;
   /** エラーではない知らせ（アカウントを削除した）。 */
   info?: string | null;
   /** 2 つ目の要素の画面を、復旧コードの入力から始める（削除のために復旧コードでログインし直す）。 */
@@ -55,7 +58,7 @@ export function AuthScreen({
   onLogin: (session: VaultSession, afterLogin?: string, openPasskeys?: boolean) => void;
 }) {
   const [mode, setMode] = useState<Mode>("login");
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(resumeEmail ?? "");
   const [registered, setRegistered] = useState(false);
 
   return (
@@ -178,7 +181,11 @@ function LoginForm({
    * 画面を開いたときと［戻る］を押したときに決め、ほかのタブで保存が変わっても入力中のログイン先を変えない。
    * 利用者が［別のアカウントでログイン］を選んだときと、登録の直後は `null`。
    */
-  const [pinned, setPinned] = useState<string | null>(() => (showForm ? null : (saved?.email ?? null)));
+  // 復旧コードでログインし直すときは、そのアカウントを保存していればマスターパスワードだけで入る。ほかの
+  // アカウントを保存していれば 3 つとも入力させ、メールアドレスはログインし直すアカウントにしておく。
+  const [pinned, setPinned] = useState<string | null>(() =>
+    showForm || (preferRecovery && email !== "" && !isDeviceAccount(saved, email)) ? null : (saved?.email ?? null),
+  );
   const quick = pinned !== null;
   /** 表示中のアカウントの Secret Key が今も保存されているか（ほかのタブで消されたら、同じアカウントのまま入力させる）。 */
   const keySaved = pinned !== null && isDeviceAccount(saved, pinned);

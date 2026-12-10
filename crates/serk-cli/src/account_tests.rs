@@ -169,6 +169,25 @@ fn passkey_accounts_are_sent_to_the_webui() {
     assert_eq!(f.server.scalar("SELECT count(*) FROM users"), 1);
 }
 
+/// パスキーのあるアカウントでは、鍵のローテーションとアイテムの完全な削除も WebUI へ案内する（#199）。
+/// ローテーションは始めるときに断られるので、確定できないローテーションを残さない。
+#[test]
+fn passkey_accounts_rotate_and_purge_in_the_webui() {
+    let Some(f) = fixture() else { return };
+    let vid = f.create_vault("dev");
+    let (iid, _) = f.create_item(&vid, "api");
+    add_passkey(&f);
+    let check = |e: anyhow::Error| assert!(format!("{e:#}").contains("WebUI"), "{e:#}");
+    let ctx = f.ctx(Scripted::new(&[]));
+
+    check(items::vault_rotate_key(&ctx, &vid, false).unwrap_err());
+    assert_eq!(f.server.scalar("SELECT count(*) FROM vault_rotations"), 0);
+    check(items::item_delete(&ctx, Some(&vid), &iid, true).unwrap_err());
+    assert_eq!(f.server.scalar("SELECT count(*) FROM items"), 1);
+    // ゴミ箱へ移すのは、今までどおりできる。
+    items::item_delete(&ctx, Some(&vid), &iid, false).unwrap();
+}
+
 #[test]
 fn unlock_records_the_account_id_and_stops_when_it_changes() {
     let Some(f) = fixture() else { return };
