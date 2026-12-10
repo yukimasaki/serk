@@ -1163,7 +1163,7 @@ export class VaultSession {
 
   /** ログインに使ったパスキーでロックを解除できるか。 */
   get canUnlockWithPasskey(): boolean {
-    return this.passkey !== null;
+    return this.passkey !== null && !this.master.pending;
   }
 
   /**
@@ -1207,8 +1207,10 @@ export class VaultSession {
       keyring = await openWithPrf(this.client, prf, secret, lock.credentialId, lock.accountKeyId, lock.wrapped);
       const state = await readMasterState(this.api);
       if (isKeySettingsRollback(this.master, state)) throw new UserError(KEY_SETTINGS_ROLLED_BACK);
-      // ロックのあいだに Account Key が作り直された（PRF のラップは消えている）。
-      if (state.account === null || state.account.id !== lock.accountKeyId) {
+      // ロックのあいだに Account Key が作り直された・作り直しが始まった（どちらも PRF のラップは消えている。
+      // 作り直しのあいだは、保留の Account Key で切り替えた Vault を PRF の鍵束では開けない。ADR 0019 の 5）。
+      if (state.account === null || state.account.id !== lock.accountKeyId || state.pending) {
+        if (this.passkey === lock) this.passkey = null;
         throw new UserError(KEY_SETTINGS_CHANGED);
       }
       master = { generation: state.generation, kdf: state.kdf, account: state.account };
@@ -3392,10 +3394,12 @@ export class VaultSession {
       throw err;
     }
     if (started.pendingAccountKeyId !== pending.id) throw new MalformedResponseError("account/account-key/rotation");
+    // サーバはパスキーの PRF のラップを消した。手元に持つ PRF のラップでのロック解除も、ロックの有無に
+    // かかわらずやめる（応答を待つあいだにロックしても、古いパスキーで開かせない。ADR 0019 の 2 の 4）。
+    this.passkey = null;
+    this.emit();
     const applied = await this.exclusive(epoch, async () => () => {
       this.master = { ...this.master, pending };
-      // サーバはパスキーの PRF のラップを消した。手元に持つ PRF のラップでのロック解除もやめる（ADR 0019 の 2 の 4）。
-      this.passkey = null;
     });
     if (!applied) throw new UserError("ロックされています。");
     return { passkeys: started.passkeys };
@@ -3519,8 +3523,21 @@ export class VaultSession {
       onProgress?.({ vaultsDone: done, vaultsTotal: total, items: null });
       for (const id of todo) {
         if (epoch !== this.epoch) throw new UserError("ロックされています。");
-        // 同期で消えた Vault は、確定の条件からも外れる。
-        if (this.vaults.has(id)) {
+        // 一覧を作ったあとに、ほかの端末がこの Vault を切り替えた・作り直しを確定したかもしれない。同期し直して、
+        // 今の状態で決める（切り替え済みの Vault をもう一度暗号化し直さない。ADR 0019 の 3・5）。
+        await this.sync();
+        if (epoch !== this.epoch) throw new UserError("ロックされています。");
+        if (this.master.account?.id === pending.id) {
+          // 同期が、ほかの端末の確定に追従した。
+          await this.finishAccountKeyRotation(epoch, await readMasterState(this.api));
+          return;
+        }
+        if (this.master.pending?.id !== pending.id) throw new UserError(ACCOUNT_KEY_ROTATION_ABORTED);
+        const current = this.vaults.get(id)?.server;
+        // 同期で消えた Vault は、確定の条件からも外れる。保留の鍵で切り替え済み（ローテーションも残っていない）なら進めない。
+        const switched =
+          current !== undefined && current.account_key_id === pending.id && (await this.api.rotation(id)) === null;
+        if (current !== undefined && !switched) {
           await this.rotateVaultKey(id, (d, t) =>
             onProgress?.({ vaultsDone: done, vaultsTotal: total, items: { done: d, total: t } }),
           );
@@ -3528,6 +3545,8 @@ export class VaultSession {
         done += 1;
         onProgress?.({ vaultsDone: done, vaultsTotal: total, items: null });
       }
+      // 最後の Vault のあとの同期を待つあいだにロックされたら、確定を送らない（画面は止まったように見えるため）。
+      if (epoch !== this.epoch) throw new UserError("ロックされています。");
       // 確定を送る前に、確定する ID を覚える（応答も状態の取り直しも届かなかったときに、次に見分ける）。
       this.finalizingAccountKey = pending.id;
       try {

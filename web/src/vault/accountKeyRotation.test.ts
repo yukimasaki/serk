@@ -586,3 +586,63 @@ describe("版 2 への自動の切り替えと step-up", () => {
     expect(session.keyHierarchy).toBe(1);
   });
 });
+
+describe("2 台で進める・ロックと重なる", () => {
+  /**
+   * `session` の 2 回目の同期の前に `then` を待つ。［続ける］は、最初の同期のあとで一覧を作り、Vault ごとの処理の
+   * 前に同期し直すので、一覧を作り終えたところに割り込める。
+   */
+  function beforeSecondSync(session: VaultSession, then: () => Promise<void>) {
+    const original = session.sync.bind(session);
+    let calls = 0;
+    vi.spyOn(session, "sync").mockImplementation(async () => {
+      if (++calls === 2) await then();
+      return original();
+    });
+  }
+
+  it("一覧を作ったあとにほかの端末が作り直しを確定したら、もう暗号化し直さずに完了とする", async () => {
+    const { secretKey, session } = await v2Account();
+    await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    const pending = server.user(EMAIL).pendingAccountKeyId!;
+    const other = await login(secretKey);
+    beforeSecondSync(other, () => session.continueAccountKeyRotation());
+    await other.continueAccountKeyRotation();
+    expect(server.user(EMAIL)).toMatchObject({ accountKeyId: pending, pendingAccountKeyId: null });
+    // 先に進めた端末の 2 回だけで、ほかの端末は暗号化し直していない。
+    expect(requests("POST", /\/vaults\/[^/]+\/rotation$/)).toHaveLength(2);
+    for (const v of server.vaults.values()) expect(v.key_epoch).toBe(2);
+    expect(other.getSnapshot().accountKeyRotation).toBeNull();
+    expect(titles(other)).toEqual(["個人のアイテム", "開発のアイテム"]);
+  });
+
+  it("一覧を作ったあとにほかの端末が切り替えた Vault は飛ばし、残りだけを進める", async () => {
+    const { secretKey, vaults, session } = await v2Account();
+    await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    const pending = server.user(EMAIL).pendingAccountKeyId!;
+    const other = await login(secretKey);
+    const sorted = [...vaults].map((v) => v.id).sort();
+    // ほかの端末が、1 つ目の Vault だけを切り替える。
+    beforeSecondSync(other, () => session.rotateVaultKey(sorted[0]!));
+    await other.continueAccountKeyRotation();
+    expect(server.user(EMAIL)).toMatchObject({ accountKeyId: pending, pendingAccountKeyId: null });
+    expect(server.vaults.get(sorted[0]!)!.key_epoch).toBe(2);
+    expect(server.vaults.get(sorted[1]!)!.key_epoch).toBe(2);
+    expect(requests("POST", /\/vaults\/[^/]+\/rotation$/)).toHaveLength(2);
+  });
+
+  it("最後の Vault のあとにロックされたら、確定を送らない", async () => {
+    const { secretKey, session } = await v2Account();
+    await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    const original = session.rotateVaultKey.bind(session);
+    let rotated = 0;
+    vi.spyOn(session, "rotateVaultKey").mockImplementation(async (id, onProgress) => {
+      await original(id, onProgress);
+      if (++rotated === 2) session.lock();
+    });
+    await expect(session.continueAccountKeyRotation()).rejects.toThrow("ロックされています。");
+    expect(requests("POST", /\/finalize$/)).toHaveLength(0);
+    expect(server.user(EMAIL).pendingAccountKeyId).not.toBeNull();
+  });
+});
+

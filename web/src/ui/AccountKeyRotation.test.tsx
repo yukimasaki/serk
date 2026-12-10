@@ -88,9 +88,10 @@ describe("アカウントの鍵の再生成の画面", () => {
     expect(session.continueAccountKeyRotation).toHaveBeenCalled();
   });
 
-  it("疑わしいパスキーはないを選んだときは、登録し直しを案内せずに進める", async () => {
+  it("疑わしいパスキーはないを選んだときは、登録し直しを案内せずに進め、パスキーの節は読み直す", async () => {
     const session = stubSession({ beginAccountKeyRotation: vi.fn(async () => ({ passkeys: 1 })) });
-    render(<AccountKeyRow session={session} />);
+    const changed = vi.fn();
+    render(<AccountKeyRow session={session} onPasskeysChanged={changed} />);
     fireEvent.click(screen.getByRole("button", { name: "再生成" }));
     const form = await screen.findByRole("form", { name: "アカウントの鍵を再生成しますか？" });
     await within(form).findByText("Windows Hello");
@@ -100,6 +101,8 @@ describe("アカウントの鍵の再生成の画面", () => {
     fireEvent.click(within(form).getByRole("button", { name: "再生成" }));
     expect(await screen.findByText("アカウントの鍵を再生成しました")).toBeInTheDocument();
     expect(screen.queryByText("パスキーがありません")).toBeNull();
+    // パスキーを削除しなくても、PRF のラップは消えるので、ロック解除の設定を取り直す。
+    expect(changed).toHaveBeenCalledTimes(1);
   });
 
   it("パスキーが無ければ、選ばずに始められる", async () => {

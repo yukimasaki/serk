@@ -8,6 +8,7 @@ import { toBase64Url } from "../lib/encoding";
 import { FakeServer } from "../test/fakeServer";
 import { upgradeAccountToV2 } from "../test/keyHierarchy";
 import {
+  KEY_SETTINGS_CHANGED,
   PASSKEY_NOT_VERIFIED,
   PRF_NOT_RETURNED,
   PRF_UNOPENED,
@@ -242,4 +243,39 @@ describe("パスキーだけのセッションからのアカウントの鍵の�
     const again = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
     expect(again.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
+
+  it("開始の応答を待つあいだにロックしても、古いパスキーでのロック解除を残さない", async () => {
+    server.accountApi = true;
+    const { secretKey, session } = await v2Session();
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    const unlocked = await VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey);
+    const release = server.hold((m, p) => m === "POST" && p === "/api/v1/account/account-key/rotation", true);
+    const beginning = unlocked.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    await vi.waitFor(() => expect(posts("/account/account-key/rotation")).toHaveLength(1));
+    unlocked.lock();
+    release();
+    await expect(beginning).rejects.toThrow("ロックされています。");
+    expect(server.user(EMAIL).pendingAccountKeyId).not.toBeNull();
+    expect(unlocked.canUnlockWithPasskey).toBe(false);
+    await expect(unlocked.unlockWithPasskey(secretKey)).rejects.toThrow(PRF_NOT_RETURNED);
+    // マスターパスワードでは開け、作り直しの続きを行える。
+    await unlocked.unlock(PASSWORD, secretKey);
+    await unlocked.continueAccountKeyRotation();
+    expect(server.user(EMAIL).pendingAccountKeyId).toBeNull();
+  });
+
+  it("作り直しの途中なら、パスキーでロックを解除しない", async () => {
+    const { secretKey, session } = await v2Session();
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    const unlocked = await VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey);
+    unlocked.lock();
+    // ほかの端末が作り直しを始めた（サーバの保留の欄だけをまねる）。
+    Object.assign(server.user(EMAIL), { pendingAccountKeyId: "f".repeat(32), pendingWrappedAccountKey: "x" });
+    await expect(unlocked.unlockWithPasskey(secretKey)).rejects.toThrow(KEY_SETTINGS_CHANGED);
+    expect(unlocked.locked).toBe(true);
+    expect(unlocked.canUnlockWithPasskey).toBe(false);
+  });
 });
+

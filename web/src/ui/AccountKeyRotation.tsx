@@ -137,8 +137,9 @@ function AccountKeyRowBody({ session, onPasskeysChanged, onCodesShownChange, onR
         onCancel={() => setView({ kind: "row" })}
         onRelogin={onRelogin}
         onStarted={(removed, passkeys) => {
-          // 1 つでも削除したら、設定の画面のパスキーの一覧を読み直す。
-          if (removed > 0) onPasskeysChanged?.();
+          // 始めたら、削除の有無にかかわらず、設定の画面のパスキーの節を読み直す（サーバはすべてのパスキーの
+          // PRF のラップを消すので、ロック解除の設定も変わる。ADR 0019 の 2 の 4）。
+          onPasskeysChanged?.();
           // すべて削除したら、Vault のローテーションに入る前に登録し直しを案内する（ADR 0019 の 2 の 4）。
           if (removed > 0 && passkeys === 0) setView({ kind: "passkeys" });
           else void run();
