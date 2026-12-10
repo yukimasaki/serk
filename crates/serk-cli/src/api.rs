@@ -107,6 +107,9 @@ pub struct VaultDto {
     pub key_epoch: i64,
     pub version: i64,
     pub sync_cursor: i64,
+    /// 版 2：Vault Key をラップした Account Key の ID（ADR 0019 の 1）。版 1 と、この欄を知らないサーバは返さない。
+    #[serde(default)]
+    pub account_key_id: Option<String>,
 }
 
 impl From<VaultDto> for CachedVault {
@@ -119,6 +122,7 @@ impl From<VaultDto> for CachedVault {
             key_epoch: v.key_epoch,
             version: v.version,
             sync_cursor: v.sync_cursor,
+            account_key_id: v.account_key_id,
         }
     }
 }
@@ -302,6 +306,12 @@ pub struct MasterKdfState {
     /// 版 2：今の世代の Master Key で包んだ Account Key。
     #[serde(default)]
     pub wrapped_account_key: Option<String>,
+    /// Account Key の作り直し（ADR 0019）の途中なら、保留の Account Key の ID。
+    #[serde(default)]
+    pub pending_account_key_id: Option<String>,
+    /// 今の世代の Master Key で包んだ、保留の Account Key。
+    #[serde(default)]
+    pub pending_wrapped_account_key: Option<String>,
 }
 
 /// Vault Key のラップを書く要求に付ける、ラップに使った鍵の印（ADR 0012 の 5-1、ADR 0017 の 1
@@ -378,6 +388,15 @@ pub struct AccountInfo {
     pub master_key_generation: i64,
     /// 登録したパスキーの数。
     pub passkeys: i64,
+}
+
+/// `POST /account/account-key/rotation` の応答。`session` は、この端末の新しいセッション（ほかの
+/// セッションと元のセッションはサーバが失効させた）。
+#[derive(Deserialize)]
+pub struct AccountKeyRotationStarted {
+    pub pending_account_key_id: String,
+    pub master_key_generation: i64,
+    pub session: Session,
 }
 
 /// `POST /account/password` の応答。`session` は、この端末の新しいセッション（元のセッションは
@@ -1289,6 +1308,76 @@ impl<'a> Authed<'a> {
             &format!("/account/key-hierarchy/staged-vaults?account_key_id={account_key_id}"),
             None,
             None,
+        )?;
+        Ok(())
+    }
+
+    /// Account Key の作り直しを始める（`POST /account/account-key/rotation`、ADR 0019 の 2）。この要求の
+    /// セッションはサーバが失効させるので、応答の新しいセッションに入れ替える。
+    pub fn begin_account_key_rotation(
+        &mut self,
+        current_auth_key: &str,
+        expected_account_key_id: &str,
+        expected_generation: i64,
+        pending: &AccountKeyRewrap,
+    ) -> ApiResult<AccountKeyRotationStarted> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+            expected_account_key_id: &'a str,
+            expected_generation: i64,
+            pending_account_key_id: &'a str,
+            pending_wrapped_account_key: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            current_auth_key,
+            expected_account_key_id,
+            expected_generation,
+            pending_account_key_id: &pending.account_key_id,
+            pending_wrapped_account_key: &pending.wrapped_account_key,
+        })
+        .map_err(|_| ApiError::Malformed("account-key"))?;
+        let (_, res, _) = self.send(
+            Method::Post,
+            "/account/account-key/rotation",
+            None,
+            Some(&body),
+        )?;
+        Self::json(&res, "account-key")
+    }
+
+    /// Account Key の作り直しを確定する（`POST /account/account-key/rotation/finalize`）。新しい世代を返す。
+    /// まだの Vault があれば 409 `account_key_rotation_incomplete`。
+    pub fn finalize_account_key_rotation(
+        &mut self,
+        pending_account_key_id: &str,
+        expected_generation: i64,
+    ) -> ApiResult<i64> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "pending_account_key_id": pending_account_key_id,
+            "expected_generation": expected_generation,
+        }))
+        .map_err(|_| ApiError::Malformed("account-key"))?;
+        let (_, res, _) = self.send(
+            Method::Post,
+            "/account/account-key/rotation/finalize",
+            None,
+            Some(&body),
+        )?;
+        Ok(Self::json::<Switched>(&res, "account-key")?.master_key_generation)
+    }
+
+    /// Account Key の作り直しを取りやめる（`DELETE /account/account-key/rotation`）。
+    pub fn abort_account_key_rotation(&mut self, pending_account_key_id: &str) -> ApiResult<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "pending_account_key_id": pending_account_key_id,
+        }))
+        .map_err(|_| ApiError::Malformed("account-key"))?;
+        self.send(
+            Method::Delete,
+            "/account/account-key/rotation",
+            None,
+            Some(&body),
         )?;
         Ok(())
     }

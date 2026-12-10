@@ -165,6 +165,12 @@ pub enum AccountCommand {
     },
     /// アカウントとすべてのデータを削除
     Delete,
+    /// Account Key を作り直す
+    RotateKey {
+        /// 途中の作り直しを取りやめる
+        #[arg(long)]
+        abort: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -506,6 +512,7 @@ fn describe(cmd: &Command) -> String {
         Command::Account(AccountCommand::Password) => "account password".to_owned(),
         Command::Account(AccountCommand::Email { .. }) => "account email".to_owned(),
         Command::Account(AccountCommand::Delete) => "account delete".to_owned(),
+        Command::Account(AccountCommand::RotateKey { .. }) => "account rotate-key".to_owned(),
     };
     let s = format!("serk {s}");
     // 承認画面の 1 行に収まる長さにし、制御文字を除く。
@@ -539,6 +546,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             account::email(&ctx, &new_email)?;
         }
         Command::Account(AccountCommand::Delete) => account::delete(&ctx)?,
+        Command::Account(AccountCommand::RotateKey { abort }) => account::rotate_key(&ctx, abort)?,
         Command::Login(o) => session::login(&ctx, login(o))?,
         Command::Logout => session::logout(&ctx)?,
         Command::Unlock(a) => session::unlock(&ctx, a.timeout, a.rekey)?,

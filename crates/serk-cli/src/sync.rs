@@ -178,6 +178,7 @@ mod tests {
             key_epoch: 1,
             version: seq,
             sync_cursor: seq,
+            account_key_id: None,
         }
     }
 

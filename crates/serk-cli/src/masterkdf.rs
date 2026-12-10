@@ -9,6 +9,9 @@
 //! - 鍵の階層の版 2（ADR 0017 の 1）の世代では、Vault Key は Account Key でラップしてある。
 //!   [`Masters`] は、その世代の Master Key で `kdf_known` に控えた Account Key を開いて持ち、Vault Key を
 //!   包む鍵（[`WrapKey`]）として、版 1 の世代は Master Key、版 2 の世代は Account Key を返す
+//! - Account Key の作り直し（ADR 0019）のあいだは、同じ世代の控えに保留の Account Key も持ち、Vault の
+//!   `account_key_id` で今か保留の Account Key を選ぶ。版 2 の候補は、候補の Master Key で包んだ
+//!   Account Key も控える（応答が届かなくても、オフラインで開ける）
 
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -205,6 +208,9 @@ struct Entry {
     generation: Option<i64>,
     master: MasterKey,
     account: AccountSlot,
+    /// Account Key の作り直しの途中（ADR 0019 の 8）：その世代の Master Key で開いた保留の Account Key と ID。
+    /// 開けなければ `None`（保留の ID でラップした Vault は開けない）。
+    pending: Option<(String, AccountKey)>,
 }
 
 /// 世代ごとの Master Key（新しい世代から順に。最後に候補）と、版 2 の世代の Account Key。
@@ -225,6 +231,7 @@ impl Masters {
                 generation: Some(generation),
                 master: key,
                 account: AccountSlot::None,
+                pending: None,
             }],
             source: None,
         }
@@ -239,10 +246,12 @@ impl Masters {
         for k in &known {
             let master = master_for(first, k.master_kdf.as_ref())?;
             let account = open_account_key(&master, k)?;
+            let pending = open_pending_account_key(&master, k)?;
             keys.push(Entry {
                 generation: Some(k.generation),
                 master,
                 account,
+                pending,
             });
         }
         if let Some(c) = &account.kdf_candidate {
@@ -251,6 +260,7 @@ impl Masters {
                 generation: None,
                 account: open_candidate_account_key(&master, c),
                 master,
+                pending: None,
             });
         }
         Ok(Self {
@@ -271,9 +281,12 @@ impl Masters {
                 };
                 continue;
             };
-            e.account = match known.iter().find(|k| k.generation == g) {
-                Some(k) => open_account_key(&e.master, k)?,
-                None => AccountSlot::None,
+            (e.account, e.pending) = match known.iter().find(|k| k.generation == g) {
+                Some(k) => (
+                    open_account_key(&e.master, k)?,
+                    open_pending_account_key(&e.master, k)?,
+                ),
+                None => (AccountSlot::None, None),
             };
         }
         Ok(self)
@@ -302,6 +315,7 @@ impl Masters {
                     Some((id, key)) => AccountSlot::Opened(id, key),
                     None => AccountSlot::None,
                 },
+                pending: None,
             },
         );
         self.source = None;
@@ -309,24 +323,45 @@ impl Masters {
     }
 
     /// Vault Key を開くときに試す順の、Vault Key を包む鍵（新しい世代から。最後に候補）。版 2 の世代は
-    /// Account Key、版 1 の世代は Master Key。候補は、Account Key を控えていればそれ、無ければ Master Key。
-    /// 候補の `generation` は -1（候補の鍵は書き込みには使わない）。
+    /// Account Key（作り直しの途中なら、今の Account Key の次に保留の Account Key）、版 1 の世代は
+    /// Master Key。候補は、Account Key を控えていればそれ、無ければ Master Key。候補の `generation` は -1
+    /// （候補の鍵は書き込みには使わない）。
     ///
     /// 版 2 の控えがあるのに Account Key を開けなかった世代は、その世代の Master Key を試す。サーバの
     /// 不具合や改ざんで、版 1 の世代に開けない版 2 の控えが入っても、手元のキャッシュ（Master Key で
     /// ラップした Vault Key）を開けなくならないように。
     pub fn wrap_keys(&self) -> impl Iterator<Item = WrapKey<'_>> {
-        self.keys.iter().map(|e| match &e.account {
-            AccountSlot::Opened(id, key) => WrapKey::Account { id, key },
-            AccountSlot::None | AccountSlot::Unopened => WrapKey::Master {
-                generation: e.generation.unwrap_or(-1),
-                key: &e.master,
-            },
+        self.keys.iter().flat_map(|e| {
+            let first = match &e.account {
+                AccountSlot::Opened(id, key) => WrapKey::Account { id, key },
+                AccountSlot::None | AccountSlot::Unopened => WrapKey::Master {
+                    generation: e.generation.unwrap_or(-1),
+                    key: &e.master,
+                },
+            };
+            let pending = e
+                .pending
+                .as_ref()
+                .map(|(id, key)| WrapKey::Account { id, key });
+            std::iter::once(first).chain(pending)
         })
     }
 
-    /// その世代で Vault Key を包む鍵（書き込み用。候補は含めない）。その世代が無ければ `None`、版 2 の
-    /// 世代で Account Key を開けていなければエラー。
+    /// [`Masters::wrap_keys`] のうち、Vault の `account_key_id`（ADR 0019 の 1）に合うもの。ID が
+    /// あれば、Account Key はその ID のものだけを試す（作り直しのあいだ、今か保留かを ID で選ぶ）。
+    /// Master Key は ID によらず試す。
+    pub fn wrap_keys_for<'a>(
+        &'a self,
+        account_key_id: Option<&'a str>,
+    ) -> impl Iterator<Item = WrapKey<'a>> + 'a {
+        self.wrap_keys().filter(move |w| match (w, account_key_id) {
+            (WrapKey::Account { id, .. }, Some(want)) => *id == want,
+            _ => true,
+        })
+    }
+
+    /// その世代で Vault Key を包む鍵（今の Account Key か Master Key。候補は含めない）。その世代が
+    /// 無ければ `None`、版 2 の世代で Account Key を開けていなければエラー。
     pub fn wrap_key(&self, generation: i64) -> anyhow::Result<Option<WrapKey<'_>>> {
         let Some(e) = self.keys.iter().find(|e| e.generation == Some(generation)) else {
             return Ok(None);
@@ -340,6 +375,25 @@ impl Masters {
             AccountSlot::Unopened => Err(anyhow::anyhow!(
                 "Account Key を開けません（マスターパスワードか Secret Key が違うか、account.json の控えが壊れています）"
             )),
+        }
+    }
+
+    /// その世代の保留の Account Key（作り直しの途中だけ）。
+    pub fn pending_key(&self, generation: i64) -> Option<WrapKey<'_>> {
+        self.keys
+            .iter()
+            .find(|e| e.generation == Some(generation))?
+            .pending
+            .as_ref()
+            .map(|(id, key)| WrapKey::Account { id, key })
+    }
+
+    /// 新しく書く Vault Key（Vault の作成・ローテーション）を包む鍵。作り直しの途中なら保留の
+    /// Account Key（ADR 0019 の 3）、そうでなければ [`Masters::wrap_key`]。
+    pub fn write_key(&self, generation: i64) -> anyhow::Result<Option<WrapKey<'_>>> {
+        match self.pending_key(generation) {
+            Some(w) => Ok(Some(w)),
+            None => self.wrap_key(generation),
         }
     }
 
@@ -395,6 +449,7 @@ impl Masters {
                 generation,
                 master: MasterKey::from_slice(&chunk[9..]).map_err(|_| bad())?,
                 account: AccountSlot::None,
+                pending: None,
             });
         }
         Ok(Self { keys, source: None })
@@ -416,6 +471,17 @@ fn open_account_key(master: &MasterKey, known: &KnownMasterKdf) -> anyhow::Resul
             Err(_) => AccountSlot::Unopened,
         },
     )
+}
+
+/// `known` に保留の Account Key（作り直しの途中）を控えていれば、その世代の Master Key で開く。
+fn open_pending_account_key(
+    master: &MasterKey,
+    known: &KnownMasterKdf,
+) -> anyhow::Result<Option<(String, AccountKey)>> {
+    let Some(k) = known.pending_account_key()? else {
+        return Ok(None);
+    };
+    Ok(open_wrapped(master, k).map(|key| (k.id.to_owned(), key)))
 }
 
 /// 候補に控えた Account Key（版 2 の切り替え・パスワードの変更で、応答が届かなかったとき）を、候補の
@@ -457,33 +523,56 @@ pub fn rewrap_account_key(
     })
 }
 
+/// Account Key の ID（16 バイトの乱数の小文字の 16 進、32 文字）か。
+fn is_account_key_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// サーバの応答の鍵の階層を、`account.json` に控える形にする。形が合わなければエラー。
 fn known_of(state: &MasterKdfState) -> anyhow::Result<KnownMasterKdf> {
     let bad = || anyhow::anyhow!("サーバの応答が不正です（鍵の階層の欄の組が合いません）");
-    match (
+    let known = match (
         state.key_hierarchy.unwrap_or(1),
         state.account_key_id.as_deref(),
         state.wrapped_account_key.as_deref(),
         &state.master_kdf,
     ) {
-        (1, None, None, kdf) => Ok(KnownMasterKdf::v1(state.master_key_generation, kdf.clone())),
+        (1, None, None, kdf) => KnownMasterKdf::v1(state.master_key_generation, kdf.clone()),
         (2, Some(id), Some(wrapped), Some(kdf)) => {
             anyhow::ensure!(
-                id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                is_account_key_id(id),
                 "サーバの応答が不正です（Account Key の ID の形が違います）"
             );
             wrapped.parse::<Envelope>().map_err(|_| {
                 anyhow::anyhow!("サーバの応答が不正です（包んだ Account Key の形が違います）")
             })?;
-            Ok(KnownMasterKdf::v2(
+            KnownMasterKdf::v2(
                 state.master_key_generation,
                 kdf.clone(),
                 id.to_owned(),
                 wrapped.to_owned(),
-            ))
+            )
         }
-        _ => Err(bad()),
-    }
+        _ => return Err(bad()),
+    };
+    let pending = match (
+        state.pending_account_key_id.as_deref(),
+        state.pending_wrapped_account_key.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(id), Some(wrapped)) if known.key_hierarchy == 2 => {
+            anyhow::ensure!(
+                is_account_key_id(id) && known.account_key_id.as_deref() != Some(id),
+                "サーバの応答が不正です（保留の Account Key の ID の形が違います）"
+            );
+            wrapped.parse::<Envelope>().map_err(|_| {
+                anyhow::anyhow!("サーバの応答が不正です（包んだ保留の Account Key の形が違います）")
+            })?;
+            Some((id.to_owned(), wrapped.to_owned()))
+        }
+        _ => return Err(bad()),
+    };
+    Ok(known.with_pending(pending))
 }
 
 /// サーバの第 2 段の状態を `account.json` に取り込む（ADR 0012 の 6・6-1）。
@@ -531,10 +620,14 @@ pub fn reconcile(home: &Home, state: &MasterKdfState) -> anyhow::Result<Account>
                         *k = incoming.clone();
                     }
                 }
-                (Some(mine), Some(theirs)) => anyhow::ensure!(
-                    mine.id == theirs.id,
-                    "サーバが返した Account Key の ID が、同じ世代（{generation}）で手元に控えたものと違うので受け付けません"
-                ),
+                (Some(mine), Some(theirs)) => {
+                    anyhow::ensure!(
+                        mine.id == theirs.id,
+                        "サーバが返した Account Key の ID が、同じ世代（{generation}）で手元に控えたものと違うので受け付けません"
+                    );
+                    // 作り直しの保留（ADR 0019）は、始める・取りやめるときに世代を変えずに変わる。
+                    take_pending(home, a, generation, &incoming)?;
+                }
                 (Some(_), None) => anyhow::bail!(
                     "サーバが返した鍵の階層が、同じ世代（{generation}）で手元に控えた版 2 から版 1 に戻っているので受け付けません"
                 ),
@@ -544,15 +637,9 @@ pub fn reconcile(home: &Home, state: &MasterKdfState) -> anyhow::Result<Account>
                 newest.account_key()?.is_none() || incoming.account_key()?.is_some(),
                 "サーバが鍵の階層を版 2 から版 1 に戻しました。受け付けません"
             );
-            // 版 2 になったあと Account Key の ID が変わるのは、Account Key の作り直し（ADR 0019）だけで、
-            // まだクライアントは対応していない。世代が進んでも、手元の ID と違う ID は受け付けない
-            // （開けない控えで、手元の Account Key を置き換えない）。
-            if let (Some(mine), Some(theirs)) = (newest.account_key()?, incoming.account_key()?) {
-                anyhow::ensure!(
-                    mine.id == theirs.id,
-                    "サーバが返した Account Key の ID が、手元に控えたものと違うので受け付けません"
-                );
-            }
+            // 版 2 になったあと世代が進んで Account Key の ID が変わるのは、Account Key の作り直しの確定
+            // （ADR 0019 の 1）。手元の世代は残す（キャッシュを保存して消すまで、古い Account Key で
+            // ラップした Vault を開ける。ADR 0012 の 6-1）。
             if let Some(old) = &newest.master_kdf {
                 let new = state
                     .master_kdf
@@ -582,6 +669,44 @@ pub fn reconcile(home: &Home, state: &MasterKdfState) -> anyhow::Result<Account>
         Ok(())
     })?;
     Ok(account)
+}
+
+/// 同じ世代の保留の Account Key（作り直しの途中）を、サーバの値に合わせる。手元の保留の ID でラップした
+/// Vault がキャッシュにあるのに、その保留を消す・替える応答は受け付けない（オフラインで開けなくなる。
+/// 作り直しは、1 つでも Vault を切り替えたら取りやめられない。ADR 0019 の 5）。
+fn take_pending(
+    home: &Home,
+    a: &mut Account,
+    generation: i64,
+    incoming: &KnownMasterKdf,
+) -> anyhow::Result<()> {
+    let mut known = a.known_generations();
+    let Some(k) = known.iter_mut().find(|k| k.generation == generation) else {
+        return Ok(());
+    };
+    if k.pending_account_key_id == incoming.pending_account_key_id
+        && k.pending_wrapped_account_key == incoming.pending_wrapped_account_key
+    {
+        return Ok(());
+    }
+    if let Some(old) = k.pending_account_key_id.as_deref() {
+        if incoming.pending_account_key_id.as_deref() != Some(old) {
+            let cache = home.load_cache()?;
+            anyhow::ensure!(
+                !cache
+                    .vaults
+                    .values()
+                    .any(|v| v.account_key_id.as_deref() == Some(old)),
+                "サーバが、作り直しの途中の Account Key を取り消しました。手元のキャッシュはその鍵で開くので受け付けません"
+            );
+        }
+    }
+    k.pending_account_key_id
+        .clone_from(&incoming.pending_account_key_id);
+    k.pending_wrapped_account_key
+        .clone_from(&incoming.pending_wrapped_account_key);
+    a.kdf_known = known;
+    Ok(())
 }
 
 /// 差分同期を最後のページまで取り、キャッシュを保存したあとに呼ぶ。最後のページの世代が
@@ -614,6 +739,7 @@ mod tests {
             generation,
             master: MasterKey::from_bytes([byte; 32]),
             account: AccountSlot::None,
+            pending: None,
         };
         let m = Masters {
             keys: vec![entry(Some(3), 3), entry(Some(2), 2), entry(None, 9)],

@@ -393,15 +393,8 @@ fn reconcile_refuses_to_go_back_from_v2() {
         },
         "別の Account Key",
     );
-    // 新しい世代で別の Account Key（作り直しはまだクライアントが対応していない）
-    check(
-        MasterKdfState {
-            master_key_generation: 2,
-            account_key_id: Some("0".repeat(32)),
-            ..good.clone()
-        },
-        "新しい世代で別の Account Key",
-    );
+    // 新しい世代で別の Account Key は受け付ける（Account Key の作り直しの確定。ADR 0019 の 1。
+    // `account_key_tests` で確かめる）。
     // 版 2 なのに包んだ Account Key が無い
     check(
         MasterKdfState {

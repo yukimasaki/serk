@@ -299,6 +299,7 @@ mod tests {
                     key_epoch: 1,
                     version: 1,
                     sync_cursor: 1,
+                    account_key_id: None,
                 },
             );
         }

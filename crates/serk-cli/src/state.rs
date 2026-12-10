@@ -624,6 +624,13 @@ pub struct KnownMasterKdf {
     /// Vault Key を開けるよう、同じ世代のキャッシュと組で控える（ADR 0017 の 1「端末の手元の控え」）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_account_key: Option<String>,
+    /// 版 2 で Account Key の作り直しの途中（ADR 0019 の 8）：保留の Account Key の ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_account_key_id: Option<String>,
+    /// 保留の Account Key を、この世代の Master Key で包んだもの。保留の ID でラップした Vault を
+    /// キャッシュに入れる前に控える（オフラインでもその Vault を開けるように）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_wrapped_account_key: Option<String>,
 }
 
 fn hierarchy_v1() -> i64 {
@@ -650,6 +657,8 @@ impl KnownMasterKdf {
             key_hierarchy: 1,
             account_key_id: None,
             wrapped_account_key: None,
+            pending_account_key_id: None,
+            pending_wrapped_account_key: None,
         }
     }
 
@@ -666,7 +675,21 @@ impl KnownMasterKdf {
             key_hierarchy: 2,
             account_key_id: Some(account_key_id),
             wrapped_account_key: Some(wrapped_account_key),
+            pending_account_key_id: None,
+            pending_wrapped_account_key: None,
         }
+    }
+
+    /// 保留の Account Key（作り直しの途中）を付ける。
+    pub fn with_pending(mut self, pending: Option<(String, String)>) -> Self {
+        (
+            self.pending_account_key_id,
+            self.pending_wrapped_account_key,
+        ) = match pending {
+            Some((id, wrapped)) => (Some(id), Some(wrapped)),
+            None => (None, None),
+        };
+        self
     }
 
     /// 版 2 なら、Account Key の ID と包んだ Account Key。版 1 なら `None`。欄の組が合わない
@@ -690,6 +713,33 @@ impl KnownMasterKdf {
             }
             _ => Err(bad()),
         }
+    }
+
+    /// 作り直しの途中なら、保留の Account Key の ID と包んだもの。欄の組が合わない（片方だけ、版 1 に
+    /// ある、今の ID と同じ）ときはエラー。
+    pub fn pending_account_key(&self) -> anyhow::Result<Option<KnownAccountKey<'_>>> {
+        let current = self.account_key()?;
+        match (
+            self.pending_account_key_id.as_deref(),
+            self.pending_wrapped_account_key.as_deref(),
+        ) {
+            (None, None) => Ok(None),
+            (Some(id), Some(wrapped)) if current.is_some_and(|c| c.id != id) => {
+                Ok(Some(KnownAccountKey { id, wrapped }))
+            }
+            _ => Err(anyhow::anyhow!(
+                "account.json の世代 {} の保留の Account Key の控えが不正です。`serk login` をやり直してください",
+                self.generation
+            )),
+        }
+    }
+
+    /// この世代で Vault Key を包む Account Key の ID（今と保留）。
+    pub fn account_key_ids(&self) -> impl Iterator<Item = &str> {
+        self.account_key_id
+            .as_deref()
+            .into_iter()
+            .chain(self.pending_account_key_id.as_deref())
     }
 }
 
@@ -839,6 +889,10 @@ pub struct CachedVault {
     pub key_epoch: i64,
     pub version: i64,
     pub sync_cursor: i64,
+    /// 鍵の階層の版 2：Vault Key をラップした Account Key の ID（ADR 0019 の 1）。作り直しのあいだは、
+    /// 今か保留の Account Key のどちらでラップしたかを、この ID で選ぶ。版 1 なら `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key_id: Option<String>,
 }
 
 /// キャッシュしたアイテム（暗号文のまま）。
@@ -1075,6 +1129,7 @@ mod tests {
             key_epoch: 1,
             version,
             sync_cursor: version,
+            account_key_id: None,
         };
         let mut cache = Cache::default();
         for x in [

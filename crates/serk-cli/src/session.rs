@@ -166,6 +166,7 @@ fn sync_locked(
     if let Some(generation) = outcome.master_key_generation {
         take_new_generation(home, account, generation)?;
     }
+    take_new_account_keys(home, account, &cache)?;
     home.save_known(&known)?;
     home.save_cache(&cache)?;
     if let Some(generation) = outcome.master_key_generation {
@@ -244,6 +245,39 @@ fn take_new_generation(home: &Home, account: &Account, generation: i64) -> anyho
     anyhow::ensure!(
         has(home),
         "同期したキャッシュの鍵導出の世代（{generation}）のパラメータが手元に無いので、キャッシュを更新しませんでした。もう一度実行してください"
+    );
+    Ok(())
+}
+
+/// キャッシュの Vault の `account_key_id` が `account.json` の控え（どの世代の今か保留の Account Key）に
+/// 無ければ（ほかの端末が Account Key の作り直しを始めた。ADR 0019 の 8）、サーバの状態を取り込み、保留の
+/// Account Key の控えを、その Vault を入れたキャッシュより先に保存する。取れなければエラーにし、呼び出し側は
+/// キャッシュを保存しない（オフラインで開けない Vault を保存しない）。
+fn take_new_account_keys(home: &Home, account: &Account, cache: &Cache) -> anyhow::Result<()> {
+    let missing = |home: &Home| -> bool {
+        let disk = home
+            .load_account()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| account.clone());
+        let known = disk.known_generations();
+        cache
+            .vaults
+            .values()
+            .filter_map(|v| v.account_key_id.as_deref())
+            .any(|id| !known.iter().any(|k| k.account_key_ids().any(|x| x == id)))
+    };
+    if !missing(home) {
+        return Ok(());
+    }
+    with_api(home, account, |api| api.master_kdf())
+        .and_then(|state| masterkdf::reconcile(home, &state))
+        .context(
+            "ほかの端末で作り直した Account Key を取り込めなかったので、キャッシュを更新しませんでした",
+        )?;
+    anyhow::ensure!(
+        !missing(home),
+        "同期したキャッシュの Vault を開く Account Key が手元に無いので、キャッシュを更新しませんでした。もう一度実行してください"
     );
     Ok(())
 }
@@ -886,6 +920,10 @@ pub(crate) fn upgrade_master_kdf(
 ) -> anyhow::Result<Option<Cache>> {
     let home = &ctx.home;
     for _ in 0..SWITCH_ROUNDS {
+        // Account Key の作り直しのあいだは、Master Key を替えない（ADR 0019 の 4。今のコストのまま使う）。
+        if state.pending_account_key_id.is_some() {
+            return Ok(None);
+        }
         let Some(target) = state.master_kdf_target.map(|t| t.cost()) else {
             return Ok(None);
         };
@@ -985,6 +1023,10 @@ pub(crate) fn upgrade_master_kdf(
                         | "key_hierarchy_changed"
                         | "account_key_changed",
                     ) => {}
+                    Some("account_key_rotation_pending") => {
+                        refresh_master_kdf(home)?;
+                        return Ok(None);
+                    }
                     Some("rotation_pending") => {
                         // 保留中の Vault Key のローテーションは、この端末からは終えも取りやめもしない
                         // （ほかの端末が進めているかもしれない）。切り替えを見送り、案内する。
@@ -1470,9 +1512,10 @@ pub struct CurrentMaster {
 }
 
 impl CurrentMaster {
-    /// 今の世代で Vault Key を包む鍵（版 1 は Master Key、版 2 は Account Key。ADR 0017 の 1）。
+    /// 今の世代で新しく書く Vault Key を包む鍵（版 1 は Master Key、版 2 は Account Key。ADR 0017 の 1。
+    /// Account Key の作り直しの途中なら保留の Account Key。ADR 0019 の 3）。
     pub fn wrap_key(&self) -> anyhow::Result<WrapKey<'_>> {
-        self.masters.wrap_key(self.generation)?.context(
+        self.masters.write_key(self.generation)?.context(
             "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してください",
         )
     }

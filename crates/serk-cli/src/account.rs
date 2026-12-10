@@ -433,3 +433,192 @@ pub fn track_account_id(home: &Home, fresh: bool) -> anyhow::Result<()> {
     })?;
     Ok(())
 }
+
+#[cfg(test)]
+thread_local! {
+    /// テストだけ：Account Key の作り直しで、この数の Vault をローテーションしたら止める（途中で止まった）。
+    pub(crate) static STOP_ROTATION_AFTER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `serk account rotate-key`：Account Key を作り直す（ADR 0019）。`abort` なら取りやめる。
+///
+/// 1. 始める：新しい Account Key（保留）を今の Master Key で包んで送る。本人の確かめに今の Auth Key を
+///    送る。パスキーのあるアカウントは step-up が要るので、WebUI に案内して止める（ADR 0016 の 5-3）
+/// 2. 全 Vault の鍵をローテーションし（ADR 0013）、新しい Vault Key を保留の Account Key で包む。Vault
+///    ごとの保留中のローテーションは続きから行う
+/// 3. 確定する。確定で世代が進むので、新しい世代の控えに移り、キャッシュを保存したら古い控えを消す
+///
+/// 途中で止まったら、次の実行で `GET /account/master-kdf` の保留の欄から続ける。
+pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
+    ensure_online(ctx)?;
+    let home = &ctx.home;
+    let account = home.account()?;
+    account.ensure_logged_in()?;
+    masterkdf::check_base(&account.kdf_params()?)?;
+    let state = session::refresh_master_kdf(home)?;
+    anyhow::ensure!(
+        state.key_hierarchy == Some(2),
+        "このアカウントはまだ Account Key を使っていません"
+    );
+    if abort {
+        let id = state
+            .pending_account_key_id
+            .context("Account Key の作り直しは途中ではありません")?;
+        session::with_api(home, &home.account()?, |api| {
+            api.abort_account_key_rotation(&id)
+        })
+        .map_err(|e| match status_code(&e) {
+            Some((409, code)) if code == "account_key_rotation_started" => anyhow::anyhow!(
+                "Vault の切り替えが始まっているので取りやめられません。`serk account rotate-key` で最後まで進めてください"
+            ),
+            _ => e,
+        })?;
+        session::refresh_master_kdf(home)?;
+        println!("Account Key の作り直しを取りやめました。");
+        return Ok(());
+    }
+    if state.pending_account_key_id.is_none() {
+        let info = session::with_api(home, &home.account()?, |api| api.account())?;
+        anyhow::ensure!(info.passkeys == 0, USE_WEBUI);
+    }
+    let (cache, _) = session::sync_now(home, &home.account()?)?;
+    let account = home.account()?;
+    let (first, _, _, _) = current_keys(ctx, &account, cache)?;
+    let state = match state.pending_account_key_id {
+        Some(_) => {
+            eprintln!("途中で止まった Account Key の作り直しを続けます。");
+            state
+        }
+        None => begin_rotation(ctx, &first, &state)?,
+    };
+    let pending = state
+        .pending_account_key_id
+        .clone()
+        .context("サーバに保留の Account Key がありません")?;
+    let generation = state.master_key_generation;
+    // 保留の Account Key は、今の世代の控え（`account.json`）から開く。
+    let masters = Masters::derive(&first, &home.account()?)?;
+    let wrap = masters
+        .pending_key(generation)
+        .filter(|w| matches!(w, WrapKey::Account { id, .. } if *id == pending))
+        .context("保留の Account Key を開けません")?;
+    let mut done = None;
+    #[cfg(test)]
+    let mut rotated = 0usize;
+    for _ in 0..ROUNDS {
+        let (cache, _) = session::sync_now(home, &home.account()?)?;
+        let account = home.account()?;
+        for v in cache.vaults.values() {
+            let rotating = session::with_api(home, &account, |api| api.rotation(&v.id))?;
+            if v.account_key_id.as_deref() == Some(pending.as_str()) && rotating.is_none() {
+                continue;
+            }
+            #[cfg(test)]
+            if STOP_ROTATION_AFTER.with(std::cell::Cell::get) == Some(rotated) {
+                anyhow::bail!("テストで止めた");
+            }
+            let old = crate::keys::open_vault_key_any(Some(home), &masters, v)?;
+            crate::items::rotate_vault(ctx, &account, wrap, v, &old)?;
+            // 切り替えた Vault をキャッシュに入れる（途中で止まっても、オフラインで新しい鍵を開ける）。
+            session::sync_now(home, &account)?;
+            #[cfg(test)]
+            {
+                rotated += 1;
+            }
+        }
+        match session::with_api(home, &account, |api| {
+            api.finalize_account_key_rotation(&pending, generation)
+        }) {
+            Ok(g) => {
+                done = Some(g);
+                break;
+            }
+            // 切り替えのあいだに、ほかの端末が Vault を足した・ローテーションを始めた。残りを進める。
+            Err(e) if matches!(status_code(&e), Some((409, c)) if c == "account_key_rotation_incomplete") =>
+                {}
+            Err(e) if uncertain(&e) => {
+                // 応答が届かなかった。サーバの今の Account Key が保留の ID なら確定している。
+                let s = session::refresh_master_kdf(home).map_err(|_| e)?;
+                anyhow::ensure!(
+                    s.account_key_id.as_deref() == Some(pending.as_str()),
+                    "Account Key の作り直しを確定できませんでした。もう一度実行してください"
+                );
+                done = Some(s.master_key_generation);
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    done.context(
+        "ほかの端末の変更が続いたので、Account Key の作り直しを確定できませんでした。もう一度実行してください（続きから行います）",
+    )?;
+    finish_rotation(ctx, &first)?;
+    println!("Account Key を作り直しました。");
+    Ok(())
+}
+
+/// 作り直しを始める（ADR 0019 の 2）。新しい Account Key を今の世代の Master Key で包み、開いて確かめてから
+/// 送る。サーバはこの端末のセッションも失効させるので、応答の新しいセッションに入れ替える。サーバの状態
+/// （保留の欄を含む）を取り込んで返す。
+fn begin_rotation(
+    ctx: &Ctx,
+    first: &FirstStage,
+    state: &crate::api::MasterKdfState,
+) -> anyhow::Result<crate::api::MasterKdfState> {
+    let home = &ctx.home;
+    let generation = state.master_key_generation;
+    let current = state
+        .account_key_id
+        .as_deref()
+        .context("サーバの応答に Account Key の ID がありません")?;
+    let masters = Masters::derive(first, &home.account()?)?;
+    let master = masters
+        .get(generation)
+        .context("今の世代の鍵がありません。`serk unlock` で解錠し直してください")?;
+    let key = serk_core::generate_account_key().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let id = serk_core::generate_key_id().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let pending = masterkdf::rewrap_account_key(master, &id, &key)?;
+    drop(key);
+    let auth = session::auth_key_b64(first)?;
+    let account = home.account()?;
+    let started = session::with_api(home, &account, |api| {
+        api.begin_account_key_rotation(&auth, current, generation, &pending)
+    })
+    .map_err(|e| match status_code(&e) {
+        Some((409, code)) if code == "rotation_pending" => anyhow::anyhow!(
+            "Vault の鍵のローテーションが途中です。`serk vault rotate-key <vault>` で終えるか `--abort` で取りやめてから、もう一度実行してください"
+        ),
+        _ if uncertain(&e) => e.context(
+            "作り直しを始められたか確かめられませんでした。`serk login` でログインし直してから、もう一度実行してください（続きから行います）",
+        ),
+        _ => reauthentication_error(e),
+    })?;
+    // 元のセッションはサーバが失効させた。受け取った新しいセッションに入れ替える。
+    home.save_session(&started.session)?;
+    anyhow::ensure!(
+        started.pending_account_key_id == id,
+        "サーバの応答の保留の Account Key の ID が、送ったものと違います"
+    );
+    eprintln!("Account Key の作り直しを始めました。ほかの端末はログインし直しになります。");
+    session::refresh_master_kdf(home)
+}
+
+/// 作り直しの確定のあと：新しい世代の控えを取り込み、キャッシュを保存して古い世代の控えを消す。鍵束には
+/// 新しい世代の鍵を置き、エージェントの方式では新しい Vault Key を預け直す。
+fn finish_rotation(ctx: &Ctx, first: &FirstStage) -> anyhow::Result<()> {
+    let home = &ctx.home;
+    session::refresh_master_kdf(home)?;
+    let (cache, _) = session::sync_now(home, &home.account()?)?;
+    let mut account = home.account()?;
+    let masters = Masters::derive(first, &account)?;
+    match account.mode {
+        Mode::Keyring => keyring::put(
+            &keyring::name(&account.tag, session::MASTER),
+            &masters.encode(),
+            Some(session::DEFAULT_UNLOCK_SECS),
+        )?,
+        Mode::Agent => session::deposit_vault_keys(ctx, &mut account, &masters, &cache)?,
+    }
+    Ok(())
+}

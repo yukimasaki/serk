@@ -1054,6 +1054,7 @@ fn committed_vault_must_match_the_requested_rotation() {
             key_epoch: epoch,
             version: 9,
             sync_cursor: 9,
+            account_key_id: None,
         }
     };
     let dir = crate::testing::TempDir::new();
