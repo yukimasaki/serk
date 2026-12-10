@@ -66,15 +66,18 @@ describe("credentialBody", () => {
 
 describe("オプションの変換", () => {
   it("base64url の文字列をバイト列にする", () => {
-    const create = creationOptions({
-      publicKey: {
-        rp: { id: "localhost", name: "serk" },
-        user: { id: "AQID", name: "a@example.com", displayName: "a@example.com" },
-        challenge: "BAUG",
-        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-        excludeCredentials: [{ type: "public-key", id: "Bwg" }],
+    const create = creationOptions(
+      {
+        publicKey: {
+          rp: { id: "localhost", name: "serk" },
+          user: { id: "AQID", name: "a@example.com", displayName: "a@example.com" },
+          challenge: "BAUG",
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          excludeCredentials: [{ type: "public-key", id: "Bwg" }],
+        },
       },
-    });
+      new Uint8Array(32),
+    );
     expect(new Uint8Array(create.challenge as ArrayBuffer)).toEqual(new Uint8Array([4, 5, 6]));
     expect(new Uint8Array(create.user.id as ArrayBuffer)).toEqual(new Uint8Array([1, 2, 3]));
     expect(new Uint8Array(create.excludeCredentials?.[0]?.id as ArrayBuffer)).toEqual(new Uint8Array([7, 8]));
@@ -84,6 +87,30 @@ describe("オプションの変換", () => {
     });
     expect(get.rpId).toBe("localhost");
     expect(new Uint8Array(get.allowCredentials?.[0]?.id as ArrayBuffer)).toEqual(new Uint8Array([7, 8]));
+  });
+});
+
+describe("登録で PRF を求める（ADR 0017 の 3、#205）", () => {
+  it("登録のオプションに、PRF の入力を prf.eval.first で入れ、サーバの拡張はそのまま残す", () => {
+    const input = new Uint8Array(32).map((_, i) => i);
+    const create = creationOptions(
+      {
+        publicKey: {
+          rp: { id: "localhost", name: "serk" },
+          user: { id: "AQID", name: "a@example.com", displayName: "a@example.com" },
+          challenge: "BAUG",
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          extensions: { credProps: true },
+        },
+      },
+      input,
+    );
+    const ext = create.extensions as { credProps: boolean; prf: { eval: { first: ArrayBuffer } } };
+    expect(ext.credProps).toBe(true);
+    expect(new Uint8Array(ext.prf.eval.first)).toEqual(input);
+    // 渡したバイト列とは別の写し（呼び出し元が埋めても、渡した値は変わらない）。
+    input.fill(0);
+    expect(new Uint8Array(ext.prf.eval.first)[1]).toBe(1);
   });
 });
 

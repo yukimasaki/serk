@@ -6,6 +6,7 @@ import type { ApiClient, PasskeyInfo } from "../api/client";
 import { withStepUp } from "../api/stepUp";
 import { formatTime } from "../lib/format";
 import { PasskeyCancelledError, createPasskey, defaultPasskeyName } from "../lib/webauthn";
+import { loadWasm, prf_unlock_input } from "../wasm";
 import { describeAuthError, type VaultSession } from "../vault/session";
 import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
 import { CopyButton } from "./CopyButton";
@@ -323,7 +324,9 @@ function AddPasskeyForm({
     try {
       const authKey = first ? await session.reauthenticate(password, secretKey) : null;
       const { challenge_id, options } = await withStepUp(api, () => api.passkeyRegistrationOptions(authKey));
-      const credential = await createPasskey(options);
+      // 登録で PRF を求めておく（あとでパスキーだけで開くのに使う。ADR 0017 の 3・#205）。
+      await loadWasm();
+      const credential = await createPasskey(options, prf_unlock_input());
       const result = await api.registerPasskey(challenge_id, credential, name.trim());
       setPassword("");
       setSecretKey("");

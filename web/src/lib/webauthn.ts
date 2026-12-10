@@ -3,6 +3,9 @@
  *
  * - サーバ（`webauthn-rs`）は、要求のオプションのバイト列を base64url（パディングなし）の文字列で
  *   返す。ブラウザの `navigator.credentials` は `ArrayBuffer` を求めるので、ここで変える
+ * - 登録（`create()`）では、いつも PRF の入力（ADR 0017 の 3）を `prf.eval` で渡す。Windows Hello などは、
+ *   登録のときに PRF を求めないと、あとから PRF に対応しないことがある（#205）。PRF に対応しない認証器は
+ *   拡張を無視するので、登録は今どおり通る
  * - サーバに送る本文は、`credentialBody` 1 つで組み立てる。`PublicKeyCredential.toJSON()` を
  *   使わず、検証に要るフィールドと、許した拡張の結果だけを手で写す。PRF の値
  *   （`getClientExtensionResults().prf`）は、どの操作でも本文に入れない
@@ -75,15 +78,20 @@ function descriptors(list: unknown): PublicKeyCredentialDescriptor[] | undefined
   })) as PublicKeyCredentialDescriptor[];
 }
 
-/** サーバの登録のオプションを、`navigator.credentials.create` に渡す形にする。 */
-export function creationOptions(server: ServerCreationOptions): PublicKeyCredentialCreationOptions {
+/**
+ * サーバの登録のオプションを、`navigator.credentials.create` に渡す形にする。`prfInput` は PRF の入力
+ * （serk-wasm の `prf_unlock_input`、ADR 0017 の 3）で、`extensions.prf.eval.first` に入れる。
+ */
+export function creationOptions(server: ServerCreationOptions, prfInput: Uint8Array): PublicKeyCredentialCreationOptions {
   const pk = server.publicKey;
   const user = pk.user as Json;
+  const extensions = typeof pk.extensions === "object" && pk.extensions !== null ? (pk.extensions as Json) : {};
   return {
     ...(pk as object),
     challenge: bytes(pk.challenge, "challenge"),
     user: { ...(user as object), id: bytes(user.id, "user.id") },
     excludeCredentials: descriptors(pk.excludeCredentials),
+    extensions: { ...extensions, prf: { eval: { first: prfInput.slice().buffer } } },
   } as PublicKeyCredentialCreationOptions;
 }
 
@@ -144,12 +152,19 @@ function mapError(err: unknown): unknown {
   return err;
 }
 
-/** パスキーを作り、サーバに送る本文を返す。 */
-export async function createPasskey(server: ServerCreationOptions, signal?: AbortSignal): Promise<CredentialBody> {
+/**
+ * パスキーを作り、サーバに送る本文を返す。`prfInput` は PRF の入力（ADR 0017 の 3）。返ってきた PRF の値は
+ * 本文に入れない（`credentialBody`）。
+ */
+export async function createPasskey(
+  server: ServerCreationOptions,
+  prfInput: Uint8Array,
+  signal?: AbortSignal,
+): Promise<CredentialBody> {
   if (!supported()) throw new PasskeyUnsupportedError();
   let credential: Credential | null;
   try {
-    credential = await navigator.credentials.create({ publicKey: creationOptions(server), signal });
+    credential = await navigator.credentials.create({ publicKey: creationOptions(server, prfInput), signal });
   } catch (err) {
     throw mapError(err);
   }
