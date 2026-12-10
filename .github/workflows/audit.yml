@@ -9,11 +9,32 @@ name: 依存の脆弱性
 #
 # PR と main への push のほかに、毎日回す。依存を変えていなくても、新しく公開された advisory に気づくため。
 # poc/ は配らない試作なので、調べない。
+#
+# runner は ci.yml と同じ（self-hosted、変数 CI_RUNS_ON で切り替え、fork からの PR は hosted）。毎日の定期の実行は、
+# self-hosted の runner のマシンを毎朝起こさないよう hosted で動かす。
 
 on:
   push:
     branches: [main]
+    # 依存が変わるときだけ流す。新しく公開された advisory は、毎日の実行で拾う（#207）
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - ".cargo/audit.toml"
+      - "**/bun.lock"
+      - "**/package.json"
+      - "scripts/bun-audit*"
+      - ".github/workflows/audit.yml"
   pull_request:
+    # 依存が変わるときだけ流す。新しく公開された advisory は、毎日の実行で拾う（#207）
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - ".cargo/audit.toml"
+      - "**/bun.lock"
+      - "**/package.json"
+      - "scripts/bun-audit*"
+      - ".github/workflows/audit.yml"
   schedule:
     # 毎日 21:17 UTC（日本時間 6:17）
     - cron: "17 21 * * *"
@@ -29,19 +50,21 @@ concurrency:
 jobs:
   rust:
     name: Rust の依存（cargo audit）
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'schedule' || github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit@0.23.0
       # 既知の脆弱性（vulnerability）は失敗にする。保守されていない（unmaintained）などの警告は一覧に出すだけ
+      # self-hosted の runner には cargo が無いので、cargo のサブコマンドとしてではなく実行ファイルを直接呼ぶ
+      # （--file で Cargo.lock を読むだけなので、Rust の toolchain は要らない）
       - name: cargo audit
-        run: cargo audit --file Cargo.lock
+        run: cargo-audit audit --file Cargo.lock
 
   npm:
     name: npm の依存（bun audit・${{ matrix.dir }}）
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'schedule' || github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
