@@ -99,7 +99,7 @@ ADR 0012 の却下した案は、Account Key を「チームの共有を設計�
 - 有効にするには、ログインして Account Key を開いた状態（パスワードでも PRF でもよい）で、`allowCredentials` を空にした `get()` を、PRF の入力（3）を付けて呼ぶ。利用者が選んだクレデンシャルの ID が、有効にしようとしたものと同じかを確かめる。違えば「選んだパスキーが違います」と出してやり直させる。この `get()` を step-up（ADR 0015 の 4）にも使う
 - **サーバでも対象のパスキーを確かめる**：この `get()` の challenge は、`POST /account/passkeys/{id}/prf/options`（普通のセッション。step-up は求めない。このアサーションが step-up になるため）でサーバが作り、`webauthn_challenges` に `purpose = prf_enable`、セッション、対象のクレデンシャル ID と一緒に置く。`PUT /account/passkeys/{id}/prf` は、本文のアサーションを検証し、署名したクレデンシャルが route の `{id}` と同じで、challenge がこのセッションと `{id}` のものであることを確かめ、このアサーションで step-up を満たしたものとする（`second_factor_at` を入れる）。同じトランザクションで、本文の `account_key_id` が今の `users.account_key_id` と同じかを確かめ（違えば 409 `account_key_changed`。別の端末が Account Key を作り直したあとに、古い Account Key のラップを書かせないため。クライアントは同期し直してやり直す）、challenge を消してラップを書く。ほかのパスキーで step-up しただけのセッションで、対象のパスキーを確かめずにラップを書き換えさせないため
 - `allowCredentials` を空にするのは、4 のログインと同じ呼び方で値が返ることを確かめるため。ADR 0015 の段階で登録したパスキーには、discoverable でないもの（`residentKey` を求めずに作ったセキュリティキーのクレデンシャルなど）がありうる。クレデンシャルを指定した `get()` では PRF の値が取れても、指定しないログインでは認証器がそのパスキーを出せない。空の `get()` でそのクレデンシャルが選べなければ、「このパスキーはロック解除に使えません。登録し直すと使えることがあります」と出し、有効にしない
-- 返った PRF の値から PRF Wrap Key を作り（3）、Account Key をラップして `PUT /account/passkeys/{id}/prf`（step-up。本文 `{ "wrapped_account_key", "account_key_id" }`）で送る。サーバは `webauthn_credentials` の行に置く
+- 返った PRF の値から PRF Wrap Key を作り（3）、Account Key をラップして `PUT /account/passkeys/{id}/prf`（普通のセッション。本文 `{ "challenge_id", "assertion", "prf_wrapped_account_key", "account_key_id" }`。`challenge_id` は `options` が返した値、`assertion` は 6 のとおり PRF の値を除いて組み立てたもの）で送る。サーバは `webauthn_credentials` の行に置く
 - 送る前に、作ったラップを同じ PRF Wrap Key で開き、Account Key と一致することを確かめる（ADR 0012 の 4 の手順 4 と同じ考え方）
 - `get()` の結果に PRF の値が無ければ（`prf.results` が無い）、「このパスキーはロック解除に対応していません。マスターパスワードでのログインは今までどおり使えます」と出し、有効にしない
 - 無効にするのは `DELETE /account/passkeys/{id}/prf`（step-up）。行の PRF のラップを消し、同じトランザクションで、そのクレデンシャルで始めたセッション（6 のパスキーの削除と同じ範囲）を失効させ、WAL の切り詰め待ちを記録する（`db::mark_wal_pending`）。コミットのあとに WAL のチェックポイントを行う（ADR 0012 の 8。古いラップを WAL に残さない）
@@ -135,10 +135,12 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
   │ POST /auth/passkey-unlock（アサーション）        │ userHandle でアカウントとクレデンシャルを引き、
   │───────────────────────────────────────────────▶│ 署名・UV・回数を確かめる
   │                                               │ PRF のラップが無い → 403 prf_not_enabled
-  │◀───────────────────────────────────────────────│ ある → 200 トークン、wrapped_account_key、
+  │◀───────────────────────────────────────────────│ ある → 200 トークン、prf_wrapped_account_key、
   │                                               │   key_hierarchy・世代、kdf の情報（ADR 0012）
   │ prf_out（+ Secret Key）で Account Key を開き、Vault Key を開く
 ```
+
+- 応答の `prf_wrapped_account_key` は、そのクレデンシャルの PRF のラップ（6 の `webauthn_credentials.prf_wrapped_account_key`）で、PRF Wrap Key で開く。Master Key で包んだ `wrapped_account_key`（1）とは別のもので、パスワードでのロック解除と緊急キットの印刷（5）にだけ使う。パスキーでのロック解除（5）は、ログインで受け取った `prf_wrapped_account_key` を使う
 
 - **どの Secret Key を使うか**：メールアドレスを聞かないので、クライアントは応答の `account_id`（ADR 0016 の 3-3 の `users.public_id`）で、その端末に保存した Secret Key（#167）を引く。保存していなければ Secret Key を入力させる（マスターパスワードは聞かない）
 
@@ -183,10 +185,11 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 |---|---|---|
 | `POST /auth/passkey-unlock/options`、`POST /auth/passkey-unlock` | なし（アサーション） | 4 |
 | `PUT /account/passkeys/{id}/prf`、`DELETE /account/passkeys/{id}/prf` | step-up | 2-1 |
-| `POST /account/key-hierarchy`、`POST`/`DELETE /account/key-hierarchy/staged-vaults` | 普通のセッション | 1 の版 2 への切り替え（ADR 0012 の `master-kdf` と共通の関数で） |
+| `POST /account/key-hierarchy`、`POST`/`DELETE /account/key-hierarchy/staged-vaults` | 普通のセッション（PRF のセッションでは Auth Key も） | 1 の版 2 への切り替え（ADR 0012 の `master-kdf` と共通の関数で）。サーバの設定 `SERK_KEY_HIERARCHY_V2`（既定は無効）が有効になるまで、確定を 409 `key_hierarchy_disabled` で断る。管理者は、そのサーバを使うすべてのクライアントを版 2 を読める版に上げてから有効にする（ADR 0012 の 7 の目標の設定と同じ考え方）。クライアントの側で切り替えを止めるだけでは、先に上げた端末が確定し、古い CLI や拡張で開けなくなるため |
 
 - **PRF の値を送らない**：ブラウザは PRF の値を、アサーションと登録の結果（`getClientExtensionResults().prf.results`）に入れて返す。`PublicKeyCredential.toJSON()` などで結果を丸ごと文字列にすると、PRF の値がサーバへの本文に入る。WebUI は、登録・step-up・ログイン・有効にする操作のどれでも、サーバの検証に要るフィールド（`id`、`rawId`、`type`、`response` の各値、PRF 以外の拡張の結果）だけを手で組み立てて送り、`prf` の結果は本文に入れない。共通の関数を 1 つにし、本文に `prf` の鍵が無いことを単体テストで確かめる。サーバも、受け取った `clientExtensionResults` に `prf.results` があれば、ログに残さず 400 で断る（クライアントの誤りを早く見つけるため）
 - **ゼロ知識の境界**：サーバが受け取るのは、PRF Wrap Key で包んだ Account Key（AEAD の暗号文）と、Master Key で包んだ Account Key だけで、`prf_out`・PRF Wrap Key・Account Key・Secret Key は受け取らない。`prf_out` は 256 ビットの値で、サーバの DB が漏れても、PRF のラップからは総当たりで開けない
+- **承認したあとのポーリングでも照らし直す**：ADR 0015 の CLI と拡張のログイン（3-2）は、パスキーでの承認とポーリングでの発行が別の要求で、そのあいだにパスキーを削除すると、削除はまだ無いセッションを失効できない。保留中のログイン（`pending_logins`）に承認に使ったクレデンシャル ID を記録し、ポーリングでトークンを出す書き込みのトランザクションの中で、そのクレデンシャルの行がまだあることを確かめる。無ければ保留中のログインを消して 410 にする。作ったセッションの `login_credential_id` にも、その ID を入れる
 - **パスキーの削除**（ADR 0015 の 6 の `DELETE /account/passkeys/{id}`）：行と一緒に PRF のラップも消える。同じトランザクションで、そのクレデンシャルで始めたセッション（`login_credential_id` が一致するもの。拡張用のセッションとリフレッシュトークンを含む）を失効させる。盗まれたと気づく前にそのパスキーでログインされていても、削除のあとに使い続けさせないため（ADR 0015 の 4 のとおり、リフレッシュではパスキーを求めない）。`secure_delete` と WAL のチェックポイント（ADR 0012 の 8）を、パスワードの変更と同じく削除のあとにも行う
 - **マスターパスワードの変更**（ADR 0016 の 2）：版 2 のアカウントでは Account Key は変わらないので、PRF のラップは作り直さない。パスワードの変更の画面に「パスキーでのロック解除は、パスワードを変えても使えます。パスキーを無くした・盗まれた疑いがあれば、パスキーを削除してください」と出す
 - **メールアドレスの変更**（ADR 0016 の 3）：鍵に関わらないので、PRF のラップも変わらない
