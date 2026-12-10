@@ -50,6 +50,49 @@ mkdir -m 700 serk-data
 
 プロキシからは `http://serk:8080` に転送し、外には `https://serk.example.com` のように HTTPS で出す。
 
+### プロキシで付けるもの
+
+serk-server は、すべての応答に `Content-Security-Policy`（埋め込みの禁止 `frame-ancestors 'none'` を含む）・
+`X-Content-Type-Options`・`Referrer-Policy`・`Permissions-Policy`・`X-Frame-Options` を付ける。プロキシでこれらを消したり
+上書きしたりしない。TLS を知っているのはプロキシなので、次の 2 つはプロキシで付ける。
+
+- **HSTS**：`Strict-Transport-Security: max-age=31536000; includeSubDomains`。一度 HTTPS で開いたブラウザが、以後 HTTP で
+  つながないようにする（WebUI はブラウザの中で復号するので、平文の HTTP で画面を差し替えられると守れない）。
+  同じドメインの下に HTTP だけのサービスがあるなら、`includeSubDomains` を外す
+- **接続のタイムアウト**：ヘッダーと本文を読む時間と、何も送らない接続を閉じるまでの時間を、数十秒に絞る。
+  serk-server は要求を読む時間を区切らないので、ゆっくり送る接続を多く張られると、待ち受けを使い切られる
+
+Caddy の例：
+
+```caddyfile
+{
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 60s
+		}
+	}
+}
+
+serk.example.com {
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	reverse_proxy serk:8080
+}
+```
+
+nginx の例（`server` の中）：
+
+```nginx
+add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+client_header_timeout 10s;
+client_body_timeout 30s;
+keepalive_timeout 60s;
+send_timeout 30s;
+```
+
+Cloudflare Tunnel で出すときは、Cloudflare の SSL/TLS の設定で HSTS を有効にする。
+
 ## 設定（環境変数）
 
 | 変数 | イメージの既定 | 意味 |

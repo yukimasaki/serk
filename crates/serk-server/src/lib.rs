@@ -7,6 +7,7 @@ pub mod api;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod security_headers;
 pub mod verifier;
 pub mod web;
 
@@ -187,9 +188,12 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
 ///
 /// - `/api/v1/*`：JSON API
 /// - それ以外：埋め込んだ WebUI（`web/dist`）の静的配信と SPA フォールバック
+///
+/// すべての応答に CSP などのセキュリティヘッダーを付ける（[`security_headers`]）。
 pub fn router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1", api::router())
         .fallback(web::serve)
         .with_state(state)
+        .layer(axum::middleware::from_fn(security_headers::add))
 }

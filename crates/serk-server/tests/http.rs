@@ -124,3 +124,76 @@ fn assert_owner_only(dir: &std::path::Path) {
     }
     assert!(seen >= 2, "DB と WAL があるはず");
 }
+
+async fn headers_of(req: Request<Body>) -> (StatusCode, axum::http::HeaderMap) {
+    let res = app().await.oneshot(req).await.unwrap();
+    (res.status(), res.headers().clone())
+}
+
+fn assert_common_security_headers(h: &axum::http::HeaderMap) {
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["referrer-policy"], "no-referrer");
+    assert_eq!(h["x-frame-options"], "DENY");
+    let pp = h["permissions-policy"].to_str().unwrap();
+    assert!(pp.contains("publickey-credentials-get=(self)"), "{pp}");
+    assert!(pp.contains("publickey-credentials-create=(self)"), "{pp}");
+    let csp = h["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert!(csp.contains("base-uri 'none'"), "{csp}");
+    assert!(!csp.contains("unsafe-inline"), "{csp}");
+}
+
+/// WebUI の画面（SPA の route と静的ファイル）に、WebUI の CSP とほかのセキュリティヘッダーが付く（#191）。
+#[tokio::test]
+async fn web_responses_carry_security_headers() {
+    // 存在しない静的ファイルも SPA のフォールバックで index.html になる。Worker のスクリプトの
+    // 応答にも同じ CSP（'wasm-unsafe-eval'）が付くことを、`/assets/` の URL でも確かめる
+    for path in [
+        "/",
+        "/vaults/abc",
+        "/login/approve",
+        "/assets/keyring.worker.js",
+    ] {
+        let (status, h) = headers_of(Request::get(path).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_common_security_headers(&h);
+        assert_eq!(
+            h["content-security-policy"],
+            serk_server::security_headers::WEB_CSP
+        );
+        let csp = h["content-security-policy"].to_str().unwrap();
+        assert!(
+            csp.contains("script-src 'self' 'wasm-unsafe-eval'"),
+            "{csp}"
+        );
+        assert!(csp.contains("connect-src 'self'"), "{csp}");
+    }
+}
+
+/// API の応答（成功・404・405・JSON の誤り）に、何も読み込ませない CSP とほかのヘッダーが付く（#191）。
+#[tokio::test]
+async fn api_responses_carry_security_headers() {
+    let reqs = [
+        Request::get("/api/v1/health").body(Body::empty()).unwrap(),
+        Request::get("/api/v1/does-not-exist")
+            .body(Body::empty())
+            .unwrap(),
+        Request::delete("/api/v1/health")
+            .body(Body::empty())
+            .unwrap(),
+        Request::post("/api/v1/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from("{"))
+            .unwrap(),
+    ];
+    for req in reqs {
+        let uri = req.uri().clone();
+        let (status, h) = headers_of(req).await;
+        assert_common_security_headers(&h);
+        assert_eq!(
+            h["content-security-policy"],
+            serk_server::security_headers::API_CSP,
+            "{uri} {status}"
+        );
+    }
+}
