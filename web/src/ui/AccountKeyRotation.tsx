@@ -182,14 +182,7 @@ function AccountKeyRowBody({ session, onPasskeysChanged, onCodesShownChange, onR
         label="アカウントの鍵"
         labelId={labelId}
         note={
-          pending ? (
-            <span className="flex flex-col gap-1">
-              <span>再生成が完了していません（残り {remaining} 個の Vault）</span>
-              {/* 再生成のあいだはパスワードを変えられない。漏えいしたパスワードでは保留の鍵も取れるので、
-                  今の再生成を終えて、パスワードを変えてから、もう一度再生成する（ADR 0019 の 2）。 */}
-              <span>マスターパスワードの漏えいに気づいたら、再生成を完了してからマスターパスワードを変更し、もう一度再生成してください</span>
-            </span>
-          ) : undefined
+          pending ? <span>再生成が完了していません（残り {remaining} 個の Vault）</span> : undefined
         }
       >
         {pending ? (

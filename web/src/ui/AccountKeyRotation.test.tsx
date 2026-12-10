@@ -203,11 +203,4 @@ describe("アカウントの鍵の再生成の画面", () => {
     fireEvent.click(await screen.findByRole("button", { name: "復旧コードでログイン" }));
     expect(relogin).toHaveBeenCalled();
   });
-
-  it("途中の行に、漏えいに気づいたときの手順を出す", () => {
-    render(<AccountKeyRow session={stubSession({}, { remaining: 1 })} />);
-    expect(
-      screen.getByText("マスターパスワードの漏えいに気づいたら、再生成を完了してからマスターパスワードを変更し、もう一度再生成してください"),
-    ).toBeInTheDocument();
-  });
 });
