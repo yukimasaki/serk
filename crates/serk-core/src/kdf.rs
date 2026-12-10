@@ -264,7 +264,7 @@ fn alloc_blocks(count: usize) -> Result<Zeroizing<Vec<Block>>> {
 }
 
 /// `HKDF-Extract(salt = Secret Key, IKM = ikm)` の PRK を返す。
-fn extract(secret_key: &SecretKey, ikm: &[u8; KEY_LEN]) -> Zeroizing<[u8; KEY_LEN]> {
+pub(crate) fn extract(secret_key: &SecretKey, ikm: &[u8]) -> Zeroizing<[u8; KEY_LEN]> {
     let (mut prk, _) = Hkdf::<Sha256>::extract(Some(secret_key.as_bytes()), ikm);
     let mut out = Zeroizing::new([0u8; KEY_LEN]);
     out.copy_from_slice(&prk);
@@ -273,7 +273,7 @@ fn extract(secret_key: &SecretKey, ikm: &[u8; KEY_LEN]) -> Zeroizing<[u8; KEY_LE
 }
 
 /// `HKDF-Expand(prk, label)` で 32 バイトを作る。
-fn expand(prk: &[u8; KEY_LEN], label: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+pub(crate) fn expand(prk: &[u8; KEY_LEN], label: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     let hk = Hkdf::<Sha256>::from_prk(prk).map_err(|_| Error::KeyDerivation)?;
     let mut out = Zeroizing::new([0u8; KEY_LEN]);
     hk.expand(label, out.as_mut())
@@ -319,7 +319,7 @@ impl FirstStage {
         let seed = expand(&self.prk, MASTER_KDF_INPUT_LABEL)?;
         let mut s2 = Zeroizing::new([0u8; KEY_LEN]);
         argon2id_into(seed.as_ref(), &params.salt, &params.cost(), &mut s2)?;
-        let prk2 = extract(&self.secret_key, &s2);
+        let prk2 = extract(&self.secret_key, s2.as_slice());
         Ok(MasterKey::from_array(&*expand(&prk2, MASTER_KEY_V2_LABEL)?))
     }
 }
@@ -339,7 +339,7 @@ pub fn derive_first_stage(
     let mut s1 = Zeroizing::new([0u8; KEY_LEN]);
     argon2id_into(password, &params.salt, &params.cost(), &mut s1)?;
     Ok(FirstStage {
-        prk: extract(secret_key, &s1),
+        prk: extract(secret_key, s1.as_slice()),
         secret_key: secret_key.clone(),
     })
 }

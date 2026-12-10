@@ -237,7 +237,7 @@ pub async fn create(
     validate_item_envelope(&req.encrypted_payload)?;
     check_revision(req.revision, 1)?;
 
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     let (vpk, generation, key_epoch) = vault_key_state(&mut tx, user.user_id, &vault_id).await?;
     if generation != req.vault_generation {
         // Vault が作り直されている。同期して新しい Vault Key で暗号化し直してもらう。
@@ -312,7 +312,7 @@ pub async fn update(
     validate_item_envelope(&req.encrypted_payload)?;
     validate_item_envelope(&req.encrypted_revision)?;
 
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     let (vpk, _, key_epoch) = vault_key_state(&mut tx, user.user_id, &vault_id).await?;
     let st = item_state(&mut tx, vpk, &item_id).await?;
     check_version(&st, expected)?;
@@ -387,7 +387,7 @@ pub async fn delete(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let expected = if_match(&headers)?;
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     let st = item_state(&mut tx, vpk, &item_id).await?;
     check_version(&st, expected)?;
@@ -423,7 +423,7 @@ pub async fn restore(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let expected = if_match(&headers)?;
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     let st = item_state(&mut tx, vpk, &item_id).await?;
     check_version(&st, expected)?;

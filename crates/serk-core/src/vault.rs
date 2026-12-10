@@ -17,7 +17,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::envelope::{Aad, Envelope, RecordKind, decrypt, encrypt};
 use crate::error::{Error, Result};
 use crate::json::{RawObject, UnknownFields, unescape};
-use crate::keys::{MasterKey, SymmetricKey};
+use crate::keys::{AccountKey, MasterKey, SymmetricKey};
 
 /// Vault Key とメタデータの AAD で `item_id` の位置に置く値（空文字列）。
 const NO_ITEM: &str = "";
@@ -63,6 +63,38 @@ pub fn unwrap_vault_key(
 ) -> Result<SymmetricKey> {
     let plaintext = decrypt(
         &master_key.as_symmetric_key(),
+        wrapped,
+        &wrap_aad(vault_id, key_epoch),
+    )?;
+    SymmetricKey::from_slice(plaintext.as_bytes())
+}
+
+/// Vault Key を Account Key でラップする（鍵の階層の版 2。ADR 0017 の 1）。
+///
+/// AAD は Master Key でラップするとき（[`wrap_vault_key`]）と同じ。どちらの鍵でラップしたかは、
+/// アカウントの鍵の階層の版で決める。
+pub fn wrap_vault_key_with_account_key(
+    account_key: &AccountKey,
+    vault_id: &str,
+    key_epoch: u64,
+    vault_key: &SymmetricKey,
+) -> Result<Envelope> {
+    encrypt(
+        &account_key.as_symmetric_key(),
+        vault_key.as_bytes(),
+        &wrap_aad(vault_id, key_epoch),
+    )
+}
+
+/// Account Key でラップした Vault Key を取り出す（鍵の階層の版 2）。
+pub fn unwrap_vault_key_with_account_key(
+    account_key: &AccountKey,
+    vault_id: &str,
+    key_epoch: u64,
+    wrapped: &Envelope,
+) -> Result<SymmetricKey> {
+    let plaintext = decrypt(
+        &account_key.as_symmetric_key(),
         wrapped,
         &wrap_aad(vault_id, key_epoch),
     )?;

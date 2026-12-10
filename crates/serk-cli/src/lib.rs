@@ -8,6 +8,7 @@
 //!
 //! 秘密の値をコマンドライン引数で受け取らない（値は端末・標準入力・生成・Vault から得る）。
 
+pub mod account;
 pub mod agent;
 pub mod api;
 pub mod dotenv;
@@ -33,9 +34,15 @@ pub mod sync;
 pub mod uri;
 
 #[cfg(test)]
+mod account_tests;
+#[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
 mod kdf_tests;
+#[cfg(test)]
+mod key_hierarchy_tests;
+#[cfg(test)]
+mod second_factor_tests;
 #[cfg(test)]
 mod testing;
 
@@ -109,6 +116,9 @@ pub enum Command {
     Agent(AgentCommand),
     /// この端末のローカルキャッシュ・設定・セッションと、保存した鍵を消去する。
     Purge(PurgeArgs),
+    /// アカウント（マスターパスワード・メールアドレス・削除）
+    #[command(subcommand)]
+    Account(AccountCommand),
 }
 
 #[derive(Debug, Args)]
@@ -128,6 +138,9 @@ pub struct LoginOpts {
     /// 鍵束で解錠したときの有効時間（秒）。
     #[arg(long, default_value_t = DEFAULT_UNLOCK_SECS)]
     pub timeout: u64,
+    /// 2 段階認証を、パスキーの代わりに復旧コードで通す（コードは端末で聞く）。
+    #[arg(long)]
+    pub recovery_code: bool,
 }
 
 #[derive(Debug, Args)]
@@ -138,6 +151,19 @@ pub struct UnlockArgs {
     /// Secret Key も聞き直し、エージェントにすべての Vault の鍵を預け直す。
     #[arg(long)]
     pub rekey: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AccountCommand {
+    /// マスターパスワードを変更
+    Password,
+    /// メールアドレスを変更
+    Email {
+        /// 新しいメールアドレス
+        new_email: String,
+    },
+    /// アカウントとすべてのデータを削除
+    Delete,
 }
 
 #[derive(Debug, Subcommand)]
@@ -476,6 +502,9 @@ fn describe(cmd: &Command) -> String {
         Command::Agent(AgentCommand::Migrate { .. }) => "agent migrate".to_owned(),
         Command::Agent(_) => "agent".to_owned(),
         Command::Purge(_) => "purge".to_owned(),
+        Command::Account(AccountCommand::Password) => "account password".to_owned(),
+        Command::Account(AccountCommand::Email { .. }) => "account email".to_owned(),
+        Command::Account(AccountCommand::Delete) => "account delete".to_owned(),
     };
     let s = format!("serk {s}");
     // 承認画面の 1 行に収まる長さにし、制御文字を除く。
@@ -500,9 +529,15 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         device_name: o.device_name,
         no_agent: o.no_agent,
         timeout: o.timeout,
+        recovery_code: o.recovery_code,
     };
     match cli.command {
         Command::Register(o) => session::register(&ctx, login(o))?,
+        Command::Account(AccountCommand::Password) => account::password(&ctx)?,
+        Command::Account(AccountCommand::Email { new_email }) => {
+            account::email(&ctx, &new_email)?;
+        }
+        Command::Account(AccountCommand::Delete) => account::delete(&ctx)?,
         Command::Login(o) => session::login(&ctx, login(o))?,
         Command::Logout => session::logout(&ctx)?,
         Command::Unlock(a) => session::unlock(&ctx, a.timeout, a.rekey)?,

@@ -20,9 +20,12 @@ import {
   ApiClient,
   ApiError,
   MalformedResponseError,
+  type AccountInfo,
   type KdfCost,
   type KdfParams,
   type MasterKdf,
+  type PasswordChange,
+  type PendingLogin,
   type RotationPiece,
   type ServerItem,
   type ServerVault,
@@ -30,8 +33,17 @@ import {
   type VaultRewrap,
 } from "../api/client";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBase64Url, utf8 } from "../lib/encoding";
+import { forgetDeviceAccount, renameDeviceAccount } from "../lib/deviceAccount";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
-import { KdfUnavailableError, WasmLoadError, generate_master_kdf_salt, generate_secret_key, loadWasm } from "../wasm";
+import { PasskeyCancelledError, PasskeyConfigError, PasskeyExistsError, PasskeyUnsupportedError } from "../lib/webauthn";
+import {
+  KdfUnavailableError,
+  WasmLoadError,
+  generate_master_kdf_salt,
+  generate_secret_key,
+  loadWasm,
+  master_kdf_cost_min,
+} from "../wasm";
 import type { MasterKdfArgs } from "../wasm/keyringHost";
 import { keyringClient, type KeyringClient, type RemoteFirstStage, type RemoteKeyring } from "../wasm/remoteKeyring";
 import { atLeast, costChecks, sameCost } from "./kdfPolicy";
@@ -46,6 +58,19 @@ import {
 } from "./kdfState";
 
 export { UserError, type MasterState };
+import {
+  SERVER_OUTDATED,
+  WEB_MARKERS_KEY,
+  checkAccount,
+  forgetAccount,
+  recordAccount,
+  renameAccount,
+  webLegacyRecords,
+  webRevisionsKey,
+  webStorage,
+  type AccountConfirmation,
+  type RecordStorage,
+} from "./accountRecords";
 import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
 import { RotationBatcher } from "./rotationBatch";
 import { searchableText } from "./search";
@@ -158,13 +183,37 @@ function isRollback(known: Known | undefined, next: ServerItem): boolean {
   return known !== undefined && next.revision < known.revision;
 }
 
+/** パスキーと 2 段階認証の API のエラー（ADR 0015）。 */
+const PASSKEY_ERRORS: Record<string, string> = {
+  second_factor_failed: "パスキーか復旧コードが正しくありません。",
+  login_expired: "ログインの有効期限が切れました。もう一度ログインしてください。",
+  reauthentication_failed: "マスターパスワードか Secret Key が正しくありません。",
+  passkey_not_configured: "このサーバではパスキーを使えません。",
+  credential_exists: "この認証器のパスキーは登録済みです。",
+  too_many_passkeys: "登録できるパスキーの上限に達しました。",
+  registration_state_changed: "パスキーの登録状況が変わりました。もう一度お試しください。",
+  login_not_pending: "このログインは承認済みか、有効期限が切れています。",
+  invalid_challenge: "確認の有効期限が切れました。もう一度お試しください。",
+  step_up_required: "パスキーでの確認の有効期限が切れました。もう一度お試しください。",
+};
+
 /** 認証まわりの API のエラーを、利用者に見せる文にする。 */
 export function describeAuthError(err: unknown): string {
   if (err instanceof RegistrationNotSentError) return describeAuthError(err.cause);
-  if (err instanceof UserError || err instanceof WasmLoadError || err instanceof KdfUnavailableError) {
+  if (
+    err instanceof UserError ||
+    err instanceof WasmLoadError ||
+    err instanceof KdfUnavailableError ||
+    err instanceof PasskeyCancelledError ||
+    err instanceof PasskeyExistsError ||
+    err instanceof PasskeyConfigError ||
+    err instanceof PasskeyUnsupportedError
+  ) {
     return err.message;
   }
   if (err instanceof ApiError) {
+    const byCode = PASSKEY_ERRORS[err.code];
+    if (byCode !== undefined) return byCode;
     switch (err.status) {
       case 401:
         return "メールアドレス、マスターパスワード、Secret Key のいずれかが正しくありません。";
@@ -239,6 +288,26 @@ async function takeAuthKey(stage: RemoteFirstStage): Promise<{ encoded: string; 
 
 
 
+
+/**
+ * パスワードの変更での新しい第 2 段のパラメータ（ADR 0016 の 2-2 の表）。ソルトは必ず新しく作る。
+ * コストは、目標があれば目標、無ければ今のコスト、v1 なら `serk-core` の第 2 段の下限。
+ */
+function passwordMasterKdf(state: { kdf: MasterKdf | null; target: KdfCost | null }): MasterKdf {
+  let cost: KdfCost;
+  if (state.target !== null) cost = state.target;
+  else if (state.kdf !== null) cost = state.kdf;
+  else {
+    const [memory_kib, iterations, parallelism] = master_kdf_cost_min();
+    cost = { memory_kib: memory_kib!, iterations: iterations!, parallelism: parallelism! };
+  }
+  return {
+    memory_kib: cost.memory_kib,
+    iterations: cost.iterations,
+    parallelism: cost.parallelism,
+    salt: toBase64Url(generate_master_kdf_salt()),
+  };
+}
 
 function masterArgs(kdf: MasterKdf | null): MasterKdfArgs {
   if (kdf === null) return null;
@@ -416,9 +485,151 @@ function decodeItem(bytes: Uint8Array | null | undefined): ItemPayload | null {
   }
 }
 
+/**
+ * 保留中のログイン（ADR 0015 の 3-1）を、パスキーか復旧コードで終える関数。終えたら（`ApiClient`
+ * がトークンを持ったら）解決する。利用者がやめたら例外を投げる。
+ */
+export type SecondFactor = (pending: PendingLogin) => Promise<void>;
+
+function refuseSecondFactor(): Promise<void> {
+  return Promise.reject(new UserError("このアカウントは 2 段階認証が必要です。"));
+}
+
+/**
+ * 同期を始める前に、利用者に確かめる関数（ADR 0016 の 3-3）。続けるなら `true`。
+ * 既定は確かめずに断る（画面の無い呼び出し元）。
+ */
+export type ConfirmAccount = (kind: AccountConfirmation) => Promise<boolean>;
+
+function refuseConfirmation(): Promise<boolean> {
+  return Promise.resolve(false);
+}
+
+/** ログインしたアカウントの、端末の記録の扱い。 */
+type ResolvedAccount = {
+  /** サーバが返した `account_id`。`GET /account` の無い古いサーバでは `null`。 */
+  accountId: string | null;
+  /** サーバの今のメールアドレス（古いサーバでは入力した値）。 */
+  email: string;
+  /** 確認済みの基準の置き場所。 */
+  revisionsKey: string;
+};
+
+/** localStorage を使えないときの、そのページの中だけの置き場所。 */
+function memoryStorage(): RecordStorage {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key) => map.get(key) ?? null,
+    setItem: (key, value) => void map.set(key, value),
+    removeItem: (key) => void map.delete(key),
+  };
+}
+
+let recordStorage: RecordStorage | null = null;
+
+function records(): RecordStorage {
+  recordStorage ??= webStorage() ?? memoryStorage();
+  return recordStorage;
+}
+
+/**
+ * 初回の同期が済んだアカウントを印に残す（ADR 0016 の 3-3）。確かめに答えたあとにログインが失敗したら残さず、
+ * 次のログインでも確かめる（残すと、確かめずに空の基準で始まり、巻き戻しの検出が抜ける）。
+ */
+function recordResolved(account: ResolvedAccount): void {
+  if (account.accountId !== null) recordAccount(records(), WEB_MARKERS_KEY, account.email, account.accountId);
+}
+
+/**
+ * 認証のあと、初回の同期より前に `GET /account` を呼び、確認済みの基準をどのアカウントの記録で引くかを
+ * 決める（ADR 0016 の 3-3）。確かめが要るときは `confirm` に聞き、断られたら `UserError`。
+ */
+async function resolveAccount(api: ApiClient, email: string, confirm: ConfirmAccount): Promise<ResolvedAccount> {
+  const info: AccountInfo | null = await api.account();
+  const storage = records();
+  const check = checkAccount(storage, WEB_MARKERS_KEY, email, info, webLegacyRecords(webStorage(), email));
+  switch (check.kind) {
+    case "legacy":
+      return { accountId: null, email, revisionsKey: storageKey(email) };
+    case "outdated":
+      throw new UserError(SERVER_OUTDATED);
+    case "rebuild":
+    case "newAccount":
+    case "changed":
+      if (!(await confirm(check.kind))) throw new UserError("ログインをキャンセルしました。");
+      break;
+    case "known":
+    case "first":
+      break;
+  }
+  return { accountId: check.accountId, email: info!.email, revisionsKey: webRevisionsKey(check.accountId) };
+}
+
+/**
+ * アカウントの操作（パスワード・メールアドレスの変更、削除）で、step-up が要ったときにパスキーで確かめて
+ * やり直す関数（画面が `withStepUp` を渡す）。既定はそのまま送る。
+ */
+export type StepUp = <T>(run: () => Promise<T>) => Promise<T>;
+
+const noStepUp: StepUp = (run) => run();
+
+/** 送ったが、サーバで確定したかを確かめられなかった（通信の切断、5xx）。 */
+export class OutcomeUnknownError extends UserError {
+  constructor(message: string) {
+    super(message);
+    this.name = "OutcomeUnknownError";
+  }
+}
+
+/** パスワードを変えた。変えたあとの緊急キットの印刷に、入力した Secret Key を使う。 */
+export const PASSWORD_OUTCOME_UNKNOWN =
+  "パスワードを変更できたか確認できません。新しいパスワードでログインし、通らなければ前のパスワードでログインしてください。";
+
+export const DELETE_OUTCOME_UNKNOWN = "削除できたか確認できません";
+
+/** パスキーで確かめられず、削除に要る step-up ができない（ADR 0016 の 5-1）。 */
+export const DELETE_NEEDS_RECOVERY = "パスキーで確認できませんでした";
+
+/** 結果が分からない失敗か（送ったあとの通信の切断、5xx）。 */
+function outcomeUnknown(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status >= 500;
+  return err instanceof TypeError || err instanceof MalformedResponseError;
+}
+
+/** アカウントの操作の、本人の確かめとサーバの断りの文。 */
+export function describeAccountError(err: unknown): string {
+  if (err instanceof ApiError) {
+    switch (err.code) {
+      case "reauthentication_failed":
+        return "マスターパスワードか Secret Key が正しくありません。";
+      case "credentials_changed":
+        return "ほかの端末でパスワードが変わりました。もう一度入力してください。";
+      case "email_taken":
+        return "このメールアドレスは使われています。";
+      case "invalid_email":
+        return "メールアドレスの形式が正しくありません。";
+      case "step_up_required":
+        return "パスキーで確認できませんでした。";
+      case "rotation_pending":
+        return ROTATION_PENDING_NOTICE;
+    }
+    if (err.status === 429) return "試行回数が上限に達しました。しばらくしてからやり直してください。";
+  }
+  return describeAuthError(err);
+}
+
+/** 1 回のパスワードの変更で、同期し直してやり直す回数の上限。 */
+const PASSWORD_CHANGE_ROUNDS = 3;
+
 export class VaultSession {
   readonly api: ApiClient;
-  readonly email: string;
+  /** サーバの今のメールアドレス（このセッションで変えたら新しい値）。 */
+  private currentEmail: string;
+  /**
+   * サーバが返した `account_id`（ADR 0016 の 3-3）。`GET /account` の無い古いサーバでは `null` で、
+   * アカウントの機能（パスワード・メールアドレスの変更、削除）は出さない。
+   */
+  readonly accountId: string | null;
   private keyring: RemoteKeyring | null;
   /**
    * 鍵導出の第 1 段の結果（Worker の中。パスワードは持たない）。ログインとロック解除の処理のあいだ
@@ -438,7 +649,12 @@ export class VaultSession {
   /** 第 2 段の切り替えのあいだに Worker が止まった。このセッションでは、もう切り替えない。 */
   private upgradeBrokeWorker = false;
   private readonly kdf: KdfParams;
-  private readonly authDigest: string;
+  /** ロック解除の照合に使う Auth Key のダイジェスト。パスワードを変えたら新しい値に入れ替える。 */
+  private authDigest: string;
+  /** パスワードの変更のあいだ、同期を止める（ADR 0016 の 2-6）。 */
+  private hold: Promise<void> | null = null;
+  /** 結果の分からない操作のあとに鍵を捨ててログアウトした理由（画面がログインの画面に戻して出す）。 */
+  abandonedReason: string | null = null;
   private vaults = new Map<string, VaultEntry>();
   private items = new Map<string, ItemEntry>();
   /**
@@ -483,7 +699,7 @@ export class VaultSession {
 
   private constructor(
     api: ApiClient,
-    email: string,
+    account: ResolvedAccount,
     kdf: KdfParams,
     client: KeyringClient,
     stage: RemoteFirstStage,
@@ -492,7 +708,8 @@ export class VaultSession {
     authDigest: string,
   ) {
     this.api = api;
-    this.email = email;
+    this.currentEmail = account.email;
+    this.accountId = account.accountId;
     this.kdf = kdf;
     this.client = client;
     this.stage = stage;
@@ -500,7 +717,11 @@ export class VaultSession {
     this.master = master;
     this.authDigest = authDigest;
     // 初回の同期より前に、前回までに確認した版番号を読む。
-    this.knownRevisions = new KnownRevisions(storageKey(email));
+    this.knownRevisions = new KnownRevisions(account.revisionsKey);
+  }
+
+  get email(): string {
+    return this.currentEmail;
   }
 
   /**
@@ -517,18 +738,26 @@ export class VaultSession {
     secretKey: string,
     deviceName = "WebUI",
     client: KeyringClient = keyringClient(),
+    secondFactor: SecondFactor = refuseSecondFactor,
+    confirmAccount: ConfirmAccount = refuseConfirmation,
   ): Promise<VaultSession> {
     const kdf = await api.kdfParams(email);
     const stage = await deriveFirstStage(client, password, secretKey, kdf);
     let session: VaultSession;
+    let account!: ResolvedAccount;
     let keyring = null as RemoteKeyring | null;
     try {
       const { encoded, digest } = await takeAuthKey(stage);
-      await api.login(email, encoded, deviceName);
+      const result = await api.login(email, encoded, deviceName);
+      // パスキーを登録したアカウント：画面でパスキーか復旧コードを求め、トークンを受け取るまで待つ。
+      // 導出した鍵は、そのあいだ Worker に置いたまま（パスワードを聞き直さない）。
+      if (result.kind === "secondFactor") await secondFactor(result.pending);
+      if (!api.signedIn) throw new UserError("ログインをキャンセルしました。");
       try {
+        account = await resolveAccount(api, email, confirmAccount);
         const { generation, kdf: masterKdf } = await readMasterState(api);
         keyring = await stage.keyring(masterArgs(masterKdf));
-        session = new VaultSession(api, email, kdf, client, stage, keyring, { generation, kdf: masterKdf }, digest);
+        session = new VaultSession(api, account, kdf, client, stage, keyring, { generation, kdf: masterKdf }, digest);
       } catch (err) {
         await api.logout().catch(() => undefined);
         throw err;
@@ -540,6 +769,7 @@ export class VaultSession {
     }
     try {
       await session.sync();
+      recordResolved(account);
     } catch (err) {
       await session.logout();
       throw err;
@@ -655,6 +885,36 @@ export class VaultSession {
    * 出す前の本人の確かめ。ADR 0016 の 4-1）。第 1 段を導出して Auth Key のダイジェストをログインの
    * ときの値と比べるだけで、サーバには何も送らない。
    */
+  /**
+   * 入力したマスターパスワードと Secret Key がこのアカウントのものなら、Auth Key（base64url）を返す。
+   * 最初のパスキーの登録で、サーバに照らし直してもらう（ADR 0015 の 4）。違えば `UserError`。
+   */
+  async reauthenticate(password: string, secretKey: string): Promise<string> {
+    if (this.loggedOut) throw new UserError("ログアウトしました。");
+    if (this.client.broken) {
+      if (this.keyring !== null) this.lock();
+      throw new UserError("ロックしました。ロックを解除してから、もう一度お試しください。");
+    }
+    const epoch = this.epoch;
+    let stage: RemoteFirstStage;
+    try {
+      stage = await deriveFirstStage(this.client, password, secretKey, this.kdf);
+    } catch (err) {
+      this.lockIfWorkerBroke(epoch);
+      throw err;
+    }
+    try {
+      const { encoded, digest } = await takeAuthKey(stage);
+      if (digest !== this.authDigest) throw new UserError("マスターパスワードか Secret Key が正しくありません。");
+      return encoded;
+    } catch (err) {
+      this.lockIfWorkerBroke(epoch);
+      throw err;
+    } finally {
+      stage.free();
+    }
+  }
+
   async verifyCredentials(password: string, secretKey: string): Promise<boolean> {
     if (this.loggedOut) throw new UserError("ログアウトしました。");
     // Worker が止まっていたら、ここで作り直さない（鍵束は止まった Worker を指したままになる）。
@@ -680,6 +940,220 @@ export class VaultSession {
     } finally {
       stage.free();
     }
+  }
+
+  // ---- アカウントの操作（ADR 0016 の 2・3・5） ----
+
+  /** アカウントの操作を始めてよいかを確かめる。 */
+  private ensureAccountOperation(): void {
+    if (this.loggedOut) throw new UserError("ログアウトしました。");
+    if (this.accountId === null) throw new UserError("このサーバでは使えません。");
+    if (this.client.broken) {
+      if (this.keyring !== null) this.lock();
+      throw new UserError("ロックしました。ロックを解除してから、もう一度お試しください。");
+    }
+    this.requireKeyring();
+  }
+
+  /**
+   * マスターパスワードを変える（ADR 0016 の 2）。
+   *
+   * 今のパスワードと Secret Key を手元で照らしてから、新しいパスワードで第 1 段と第 2 段を導出し、全 Vault の
+   * Vault Key を新しい Master Key でラップし直して送る（Vault Key は変えない）。送るあいだは同期を止め、
+   * 確定したら、鍵束の Master Key・世代と第 2 段のパラメータ・ロック解除の照合の値を入れ替えてから同期を
+   * 再開する。サーバはこのセッションも失効させるので、返ったトークンに入れ替える。
+   *
+   * 結果が分からない（送ったあとの切断、5xx）ときは、鍵と平文を捨ててログアウトし、`OutcomeUnknownError`。
+   */
+  async changePassword(currentPassword: string, secretKey: string, newPassword: string, stepUp: StepUp = noStepUp): Promise<void> {
+    this.ensureAccountOperation();
+    const accountId = this.accountId!;
+    const epoch = this.epoch;
+    const cancelled = () => new UserError("ロックされたため、取り消しました。");
+    let current: RemoteFirstStage | null = null;
+    let next: RemoteFirstStage | null = null;
+    try {
+      current = await deriveFirstStage(this.client, currentPassword, secretKey, this.kdf);
+      const cur = await takeAuthKey(current);
+      if (cur.digest !== this.authDigest) throw new UserError("マスターパスワードか Secret Key が正しくありません。");
+      // 第 1 段のソルトとコストは変えない（ADR 0016 の 2-1）。
+      next = await deriveFirstStage(this.client, newPassword, secretKey, this.kdf);
+      const nxt = await takeAuthKey(next);
+      for (let round = 0; ; round++) {
+        if (epoch !== this.epoch || this.accountId !== accountId) throw cancelled();
+        // 手元を最新にしてから（進行中の同期を待ち、取り直す）ラップし直す。
+        await this.syncing?.catch(() => undefined);
+        await this.sync();
+        // ここから確定まで、同期を止める（同期を終えてから止めるまでに await を挟まない）。
+        let adopted = false;
+        let candidate: RemoteKeyring | null = null;
+        let release = () => {};
+        this.hold = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let committed: { generation: number; masterKdf: MasterKdf; keyring: RemoteKeyring } | null = null;
+        try {
+          const state = await readMasterState(this.api);
+          if (epoch !== this.epoch) throw cancelled();
+          if (state.generation !== this.master.generation) {
+            if (round + 1 >= PASSWORD_CHANGE_ROUNDS) throw new UserError("ほかの端末の変更と重なりました。もう一度お試しください。");
+            continue;
+          }
+          const masterKdf = passwordMasterKdf(state);
+          if (!costChecks().master(masterKdf)) throw new UserError(COST_OUT_OF_RANGE);
+          candidate = await next.keyring(masterArgs(masterKdf));
+          if (!this.track(epoch, candidate)) {
+            candidate = null;
+            throw cancelled();
+          }
+          const rewraps = await this.rewrapAll(epoch, candidate);
+          if (epoch !== this.epoch) throw cancelled();
+          if (rewraps === null) throw new UserError("開けない Vault があるため、パスワードを変更できません。");
+          let generation: number;
+          try {
+            generation = await this.sendPasswordChange(
+              {
+                current_auth_key: cur.encoded,
+                new_auth_key: nxt.encoded,
+                expected_generation: state.generation,
+                master_kdf: masterKdf,
+                vaults: rewraps,
+              },
+              stepUp,
+            );
+          } catch (err) {
+            if (
+              err instanceof ApiError &&
+              err.status === 409 &&
+              ["version_conflict", "master_key_changed", "kdf_target_changed"].includes(err.code) &&
+              round + 1 < PASSWORD_CHANGE_ROUNDS
+            ) {
+              continue;
+            }
+            if (outcomeUnknown(err)) {
+              this.abandon(PASSWORD_OUTCOME_UNKNOWN);
+              throw new OutcomeUnknownError(PASSWORD_OUTCOME_UNKNOWN);
+            }
+            throw err;
+          }
+          // 確定した。ロック解除は新しいパスワードで照らす。ロックされていても、次のロック解除のために入れ替える。
+          this.authDigest = nxt.digest;
+          this.master = { generation, kdf: masterKdf };
+          committed = { generation, masterKdf, keyring: candidate };
+          try {
+            const target = candidate;
+            await this.exclusive(epoch, async (keyring) => {
+              adopted = true;
+              await keyring.adoptMaster(target);
+              return () => undefined;
+            });
+          } catch {
+            // サーバでは変わったので、失敗にしない。鍵束を入れ替えられなかったので、ロックして新しいパスワードで
+            // 開き直してもらう（Worker が止まった、など）。
+            if (epoch === this.epoch && this.keyring !== null) this.lock();
+          }
+        } finally {
+          this.hold = null;
+          release();
+          if (candidate) {
+            this.candidates.delete(candidate);
+            if (!adopted) candidate.free();
+          }
+        }
+        if (committed && !this.locked) await this.syncAfterChange();
+        return;
+      }
+    } catch (err) {
+      this.lockIfWorkerBroke(epoch);
+      throw err;
+    } finally {
+      current?.free();
+      next?.free();
+    }
+  }
+
+  /** パスワードの変更を送る。Vault が多ければ、`switchChunk` 件ずつ預けてから確定する。 */
+  private async sendPasswordChange(body: PasswordChange, stepUp: StepUp): Promise<number> {
+    const chunk = VaultSession.switchChunk;
+    let sent = body;
+    if (body.vaults.length > chunk) {
+      // 預けるだけではサーバの状態は変わらないので、ここの切断や 5xx は「結果が分からない」にしない。
+      try {
+        for (let i = 0; i < body.vaults.length; i += chunk) {
+          await this.api.stagePasswordVaults(body.expected_generation, body.master_kdf, body.vaults.slice(i, i + chunk));
+        }
+      } catch (err) {
+        if (outcomeUnknown(err)) throw new UserError("送信に失敗しました");
+        throw err;
+      }
+      sent = { ...body, vaults: [] };
+    }
+    return stepUp(() => this.api.changePassword(sent));
+  }
+
+  /**
+   * メールアドレスを変える（ADR 0016 の 3）。鍵とラップは変わらない。マスターパスワードと Secret Key を
+   * 照らし直し、確定したら、この端末の記録（アカウントの印、保存したアカウント）を新しいメールアドレスに移す。
+   * 正規化した新しいメールアドレスを返す。
+   */
+  async changeEmail(password: string, secretKey: string, newEmail: string, stepUp: StepUp = noStepUp): Promise<string> {
+    this.ensureAccountOperation();
+    const accountId = this.accountId!;
+    const authKey = await this.reauthenticate(password, secretKey);
+    let email: string;
+    try {
+      email = await stepUp(() => this.api.changeEmail(authKey, newEmail));
+    } catch (err) {
+      if (!outcomeUnknown(err)) throw err;
+      // 結果が分からない。サーバの今のメールアドレスで確かめる。
+      const info = await this.api.account().catch(() => null);
+      if (!info || info.account_id !== accountId || info.email.toLowerCase() !== newEmail.trim().toLowerCase()) {
+        throw new UserError("メールアドレスを変更できたか確認できません");
+      }
+      email = info.email;
+    }
+    const old = this.currentEmail;
+    this.currentEmail = email;
+    renameAccount(records(), WEB_MARKERS_KEY, old, email, accountId);
+    await renameDeviceAccount(old, email);
+    this.emit();
+    return email;
+  }
+
+  /**
+   * アカウントとすべてのデータを削除する（ADR 0016 の 5）。削除の 204 を受け取ったら、この端末のその
+   * アカウントの記録（確認済みの基準、印、保存した Secret Key）を消し、鍵を捨ててログアウトの状態にする。
+   * 結果が分からないときは `OutcomeUnknownError`（何も消さない。`forgetKeys` で鍵だけを捨てる）。
+   */
+  async deleteAccount(password: string, secretKey: string, stepUp: StepUp = noStepUp): Promise<void> {
+    this.ensureAccountOperation();
+    const accountId = this.accountId!;
+    const authKey = await this.reauthenticate(password, secretKey);
+    try {
+      await stepUp(() => this.api.deleteAccount(authKey));
+    } catch (err) {
+      if (outcomeUnknown(err)) throw new OutcomeUnknownError(DELETE_OUTCOME_UNKNOWN);
+      throw err;
+    }
+    const email = this.currentEmail;
+    this.abandon();
+    forgetAccount(records(), WEB_MARKERS_KEY, accountId, webRevisionsKey(accountId));
+    await forgetDeviceAccount(email);
+  }
+
+  /**
+   * 鍵と平文を捨て、トークンも捨てる（サーバには送らない）。確認済みの基準は残す。結果の分からない
+   * パスワードの変更・削除のあとに使う（元のセッションはサーバで失効しているかもしれない）。
+   */
+  forgetKeys(): void {
+    this.abandon();
+  }
+
+  private abandon(reason: string | null = null): void {
+    this.abandonedReason = reason;
+    this.loggedOut = true;
+    this.lock();
+    this.api.clearTokens();
   }
 
   /**
@@ -799,6 +1273,9 @@ export class VaultSession {
     let resyncs = 0;
     let refetches = 0;
     for (;;) {
+      // パスワードの変更のあいだは、同期と鍵束の入れ替えを重ねない（ADR 0016 の 2-6）。
+      while (this.hold) await this.hold;
+      if (epoch !== this.epoch) return;
       let page: SyncPage;
       try {
         page = await this.api.sync(this.cursor, this.continuation);

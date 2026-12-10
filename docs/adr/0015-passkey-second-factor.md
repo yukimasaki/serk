@@ -70,7 +70,7 @@ CLI と拡張は、自分ではパスキーを呼ばず、WebUI の承認の画�
 
 1. 端末は `user_code`（8 文字、`ABCD-EFGH` の形）と `verification_uri`（`https://serk.example.com/login/approve`）を出す。CLI は画面に出し、開けるならブラウザで `verification_uri_complete`（コードを URL のフラグメント `#code=ABCD-EFGH` に入れた URL。フラグメントはサーバのログやリファラーに残らない）を開く。拡張は新しいタブで開く
 2. WebUI の承認の画面は、ログインしていなくても開ける。`POST /auth/login/approvals/lookup`（`user_code`）で、保留中のログインの端末の名前・始めた時刻と、パスキーの要求のオプション、承認と拒否に使う操作用のトークン（`approval_token`。照会のたびに作り直す）を受け取る
-3. 画面は、端末の名前と `user_code` を大きく出し、「端末に出ているコードと同じか」を確かめさせてから、パスキーを求める。結果を `POST /auth/login/approvals/approve`（`approval_token`、アサーション）に送ると、保留中のログインが「承認済み」になる。［拒否］は `POST /auth/login/approvals/deny`（`approval_token`）で、保留中のログインを消す。承認と拒否を 40 ビットの `user_code` ではなく 256 ビットの `approval_token` で受けるので、照会の回数の制限に達していても、照会に通った画面の操作は止めない
+3. 画面は、端末の名前と `user_code` を大きく出し、「端末に出ているコードと同じか」を確かめさせてから、パスキーを求める。結果を `POST /auth/login/approvals/approve`（`approval_token`、アサーション）に送ると、保留中のログインが「承認済み」になる。［拒否］は `POST /auth/login/approvals/deny`（`approval_token`）で、保留中のログインを消す。承認と拒否を 40 ビットの `user_code` ではなく 256 ビットの `approval_token` で受けるので、照会の回数の制限に達していても、照会に通った画面の操作は止めない。パスキーの確かめに失敗しても `approval_token` は残り、`POST /auth/login/approvals/options`（`approval_token`）で challenge を取り直して再試行するか、拒否できる
 4. 端末は `POST /auth/login/poll`（`pending_login_id`、`poll_secret`）を `interval` 秒（既定 3 秒）おきに呼ぶ。承認されるまでは `202`、承認されたら `200` でトークン、切れた・拒否されたら `410`。間隔より早く呼んだら `429 slow_down`
 
 候補を比べた。
@@ -89,7 +89,7 @@ A の弱いところと、その手当て。
 
 - **承認の画面のフィッシング**：Auth Key を知った攻撃者が、自分の端末で始めたログインの `verification_uri_complete` を利用者に送り、承認させるおそれがある（RFC 8628 の 5.4 と同じ）。承認の画面に端末の名前・始めた時刻を出し、端末に出ているコードと同じかを確かめさせる。それでも残る危険として 7 に書く。攻撃者は先に Auth Key（マスターパスワードと Secret Key）を手に入れている必要がある
 - **`user_code` の推測**：`user_code` は 40 ビット（Crockford の base32 で 8 文字）で、10 分で切れる。当てても見えるのは端末の名前と時刻だけで、承認にはそのアカウントのパスキーが要る。`lookup` は、サーバ全体で失敗の回数を数えて絞る（4）
-- **拡張の service worker が止まる**：保留中のログインの `pending_login_id` と `poll_secret` は `chrome.storage.session`（`setAccessLevel` で `TRUSTED_CONTEXTS` に絞る。ADR 0014 の 5）に置き、起き直したらポーリングを続ける
+- **拡張の service worker が止まる**：承認を待つあいだ、導出した鍵（第 1 段）と保留中のログインは service worker のメモリにだけ置く。問い合わせのたびに拡張の API（`chrome.storage.session` の印）を呼び、問い合わせの間隔を 25 秒までにして、ポップアップを閉じても止めさせない。それでも止まったら、鍵を持ち越せないので取りやめ、起き直したときに「もう一度ログインしてください」と知らせる（保留中のログインはサーバで期限切れになる）。`poll_secret` は保存場所に置かない
 
 ADR 0014 の「つなぐ形」（常駐エージェントにつなぐ）でも、拡張でのログインは同じ形で 2 つ目の要素を求める。ADR 0014 の未決の 1（拡張でのログインを無くすか）は、この ADR では決めない。
 
@@ -149,6 +149,7 @@ API（`/api/v1` の下）：
 | `POST /auth/login` | なし | 2 の 202 を足す |
 | `POST /auth/login/passkey/options`、`POST /auth/login/passkey` | `poll_secret` | WebUI のその場の確かめ（3-1） |
 | `POST /auth/login/approvals/lookup`、`.../approve`、`.../deny` | 照会は `user_code`、承認と拒否は `approval_token`（承認はパスキーも） | 承認の画面（3-2） |
+| `POST /auth/login/approvals/options` | `approval_token` | 承認の画面で確かめに失敗したあと、同じ `approval_token` でパスキーの要求のオプションを取り直す（3-2）。照会の回数の制限では数えない |
 | `POST /auth/login/poll` | `poll_secret` | CLI と拡張のポーリング（3-2） |
 | `POST /auth/login/recovery` | `poll_secret` と復旧コード | 5 |
 | `GET /account/passkeys` | 普通のセッション | 一覧（名前、作った日、最後に使った日） |

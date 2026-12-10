@@ -36,6 +36,8 @@ type User = {
   /** 第 2 段のパラメータ（`null` は v1）と Master Key の世代。 */
   masterKdf: MasterKdf | null;
   masterGeneration: number;
+  /** `GET /account` の `account_id`（`users.public_id`）。 */
+  accountId: string;
 };
 
 const sameCost = (a: KdfCost | null, b: KdfCost | null) =>
@@ -52,11 +54,45 @@ export class FakeServer {
   signupsAllowed = true;
   /** 第 2 段の目標（`SERK_KDF_TARGET`）。`null` は設定なし。 */
   kdfTarget: KdfCost | null = null;
+  /**
+   * アカウントの API（ADR 0016：`GET`/`DELETE /account`、パスワードとメールアドレスの変更）があるか。
+   * `false` は、それを知らない古いサーバ（`{"error":"not_found"}` の 404）。
+   */
+  accountApi = false;
+  /** パスワードの変更で預けたラップ（Vault の ID ごと）。 */
+  stagedPassword = new Map<string, VaultRewrap & { master_kdf: MasterKdf }>();
+  /** step-up を済ませたセッション（パスキーのあるアカウントの、アカウントの操作で求める）。 */
+  steppedUp = new Set<string>();
+  /** 第 2 段の下限（`serk-core` の `MASTER_COST_MIN`）。 */
+  masterCostMin: KdfCost = { memory_kib: 65536, iterations: 3, parallelism: 1 };
+  private accountCounter = 0;
   /** 切り替えで預けたラップ（Vault の ID ごと。預けたときのパラメータと一緒に持つ）。 */
   staged = new Map<string, VaultRewrap & { master_kdf: MasterKdf }>();
   /** アクセストークンとリフレッシュトークンの持ち主（メールアドレス）。 */
   private tokenOwner = new Map<string, string>();
   pageSize = 100;
+  /**
+   * パスキーを登録したアカウントの復旧コード（メールアドレスごと、ADR 0015）。入っていれば、
+   * ログインは保留中のログイン（202）を返し、復旧コードで終える。
+   */
+  recoveryCodes = new Map<string, Set<string>>();
+  private pendingLogins = new Map<string, { email: string; secret: string; approved: boolean }>();
+  /** 承認の画面の origin（`SERK_PUBLIC_URL`）。 */
+  publicUrl = "http://localhost";
+  /** 次の問い合わせを `slow_down`（429）で断る。 */
+  slowDownNext = false;
+  /** 問い合わせ（`/auth/login/poll`）を受けた回数。 */
+  polls = 0;
+
+  /** 保留中のログインをすべて承認する（承認の画面でパスキーで承認した、の代わり）。 */
+  approvePendingLogins(): void {
+    for (const p of this.pendingLogins.values()) p.approved = true;
+  }
+
+  /** 保留中のログインをすべて消す（拒否した・期限が切れた）。 */
+  dropPendingLogins(): void {
+    this.pendingLogins.clear();
+  }
   users = new Map<string, User>();
   vaults = new Map<string, ServerVault>();
   items = new Map<string, ServerItem>();
@@ -236,13 +272,49 @@ export class FakeServer {
         authKey: String(b.auth_key),
         masterKdf: master,
         masterGeneration: master === null ? 0 : 1,
+        accountId: `acct-${++this.accountCounter}`,
       });
       return json(201, { status: "registered" });
     }
     if (path === "/auth/login" && method === "POST") {
       const user = this.users.get(String(b.email));
       if (!user || user.authKey !== b.auth_key) return json(401, { error: "unauthorized" });
+      if (this.recoveryCodes.has(user.email)) {
+        const id = `pl-${this.next()}`;
+        const secret = `serk_pl_${id}`;
+        this.pendingLogins.set(id, { email: user.email, secret, approved: false });
+        return json(202, {
+          status: "second_factor_required",
+          pending_login_id: id,
+          poll_secret: secret,
+          user_code: "ABCD-EFGH",
+          verification_uri: `${this.publicUrl}/login/approve`,
+          verification_uri_complete: `${this.publicUrl}/login/approve#code=ABCD-EFGH`,
+          expires_at: Date.now() + 600_000,
+          interval: 3,
+        });
+      }
       return json(200, this.issueTokens(user.email));
+    }
+    if (path === "/auth/login/poll" && method === "POST") {
+      this.polls += 1;
+      const pending = this.pendingLogins.get(String(b.pending_login_id));
+      if (!pending || pending.secret !== b.poll_secret) return json(410, { error: "login_expired" });
+      if (this.slowDownNext) {
+        this.slowDownNext = false;
+        return json(429, { error: "slow_down" });
+      }
+      if (!pending.approved) return json(202, { status: "pending" });
+      this.pendingLogins.delete(String(b.pending_login_id));
+      return json(200, this.issueTokens(pending.email));
+    }
+    if (path === "/auth/login/recovery" && method === "POST") {
+      const pending = this.pendingLogins.get(String(b.pending_login_id));
+      if (!pending || pending.secret !== b.poll_secret) return json(410, { error: "login_expired" });
+      const codes = this.recoveryCodes.get(pending.email);
+      if (!codes?.delete(String(b.recovery_code))) return json(403, { error: "second_factor_failed" });
+      this.pendingLogins.delete(String(b.pending_login_id));
+      return json(200, this.issueTokens(pending.email));
     }
     if (path === "/auth/refresh" && method === "POST") {
       const token = String(b.refresh_token);
@@ -267,10 +339,21 @@ export class FakeServer {
     if (session.revoked) return json(401, { error: "unauthorized" });
     const user = this.user(this.tokenOwner.get(auth)!);
 
+    if (path === "/account/passkeys" && method === "GET") {
+      return json(200, { passkeys: this.recoveryCodes.has(user.email) ? [{ id: 1, name: "Windows Hello", created_at: 0, last_used_at: null }] : [] });
+    }
+    if (path === "/account/recovery-codes" && method === "GET") {
+      return json(200, { remaining: this.recoveryCodes.get(user.email)?.size ?? 0 });
+    }
     if (path === "/auth/logout" && method === "POST") {
       this.access.delete(auth);
       session.revoked = true;
       return new Response(null, { status: 204 });
+    }
+
+    // アカウントの API を知らない古いサーバでは、route が無いので、範囲の照合より前に 404 になる。
+    if (!this.accountApi && (path === "/account" || path.startsWith("/account/password") || path === "/account/email")) {
+      return json(404, { error: "not_found" });
     }
 
     // ---- 拡張用のセッション（ADR 0014 の 2） ----
@@ -294,6 +377,101 @@ export class FakeServer {
         old.revoked = true;
       }
       return json(201, this.issueTokens(user.email, null, ids));
+    }
+
+    // ---- アカウント（ADR 0016） ----
+    if (this.accountApi && (path === "/account" || path.startsWith("/account/password") || path === "/account/email")) {
+      if (path === "/account" && method === "GET") {
+        return json(200, {
+          account_id: user.accountId,
+          email: user.email,
+          master_key_generation: user.masterGeneration,
+          passkeys: this.recoveryCodes.has(user.email) ? 1 : 0,
+        });
+      }
+      const sessionId = this.tokenSession.get(auth)!;
+      const reauth = () => {
+        if (b.current_auth_key !== user.authKey) return json(403, { error: "reauthentication_failed" });
+        if (this.recoveryCodes.has(user.email) && !this.steppedUp.has(sessionId)) {
+          return json(403, { error: "step_up_required" });
+        }
+        return null;
+      };
+      const expectedCost = () => this.kdfTarget ?? user.masterKdf ?? this.masterCostMin;
+      if (path === "/account/password/staged-vaults" && method === "POST") {
+        const master = b.master_kdf as MasterKdf;
+        if (b.expected_generation !== user.masterGeneration) return json(409, { error: "master_key_changed" });
+        if (!sameCost(master, expectedCost())) return json(409, { error: "kdf_target_changed" });
+        for (const [id, v] of this.stagedPassword) if (v.master_kdf.salt !== master.salt) this.stagedPassword.delete(id);
+        for (const v of b.vaults as VaultRewrap[]) {
+          if (!this.vaults.has(v.vault_id)) return json(409, { error: "version_conflict" });
+          this.stagedPassword.set(v.vault_id, { ...v, master_kdf: master });
+        }
+        return json(200, { staged: this.stagedPassword.size });
+      }
+      if (path === "/account/password" && method === "POST") {
+        const denied = reauth();
+        if (denied) return denied;
+        const master = b.master_kdf as MasterKdf;
+        if (b.expected_generation !== user.masterGeneration) return json(409, { error: "master_key_changed" });
+        if (!sameCost(master, expectedCost())) return json(409, { error: "kdf_target_changed" });
+        const all = new Map<string, VaultRewrap>();
+        for (const v of this.stagedPassword.values()) if (v.master_kdf.salt === master.salt) all.set(v.vault_id, v);
+        for (const v of b.vaults as VaultRewrap[]) all.set(v.vault_id, v);
+        if (all.size !== this.vaults.size) return json(409, { error: "version_conflict" });
+        for (const vault of this.vaults.values()) {
+          const v = all.get(vault.id);
+          if (!v || v.generation !== vault.generation || v.version !== vault.version || v.key_epoch !== vault.key_epoch) {
+            return json(409, { error: "version_conflict" });
+          }
+        }
+        for (const vault of [...this.vaults.values()].sort((a, c) => (a.id < c.id ? -1 : 1))) {
+          const seq = this.next();
+          Object.assign(vault, { wrapped_key: all.get(vault.id)!.wrapped_key, version: seq, sync_cursor: seq });
+        }
+        user.masterKdf = master;
+        user.masterGeneration += 1;
+        user.authKey = String(b.new_auth_key);
+        this.stagedPassword.clear();
+        this.staged.clear();
+        // この要求のセッションも含めて、すべて失効させ、この端末に新しいセッションを出す。
+        for (const s of this.sessions.values()) if (s.email === user.email) s.revoked = true;
+        const stepped = this.steppedUp.has(sessionId);
+        const issued = this.issueTokens(user.email);
+        if (stepped) this.steppedUp.add(issued.session_id);
+        return json(200, { master_key_generation: user.masterGeneration, session: issued });
+      }
+      if (path === "/account/email" && method === "POST") {
+        const denied = reauth();
+        if (denied) return denied;
+        const email = String(b.new_email).trim().toLowerCase();
+        if (email !== user.email && this.users.has(email)) return json(409, { error: "email_taken" });
+        const old = user.email;
+        this.users.delete(old);
+        user.email = email;
+        this.users.set(email, user);
+        for (const [token, owner] of this.tokenOwner) if (owner === old) this.tokenOwner.set(token, email);
+        for (const s of this.sessions.values()) if (s.email === old) s.email = email;
+        const codes = this.recoveryCodes.get(old);
+        if (codes) {
+          this.recoveryCodes.delete(old);
+          this.recoveryCodes.set(email, codes);
+        }
+        return json(200, { email });
+      }
+      if (path === "/account" && method === "DELETE") {
+        const denied = reauth();
+        if (denied) return denied;
+        this.users.delete(user.email);
+        for (const s of this.sessions.values()) if (s.email === user.email) s.revoked = true;
+        this.vaults.clear();
+        this.items.clear();
+        return new Response(null, { status: 204 });
+      }
+    }
+    if (path === "/account/step-up" && method === "POST") {
+      this.steppedUp.add(this.tokenSession.get(auth)!);
+      return new Response(null, { status: 204 });
     }
 
     // ---- 鍵導出の第 2 段（ADR 0012） ----

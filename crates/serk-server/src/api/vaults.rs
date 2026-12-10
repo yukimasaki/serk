@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
-use crate::api::account::check_master_key_generation;
+use crate::api::account::check_wrapping_key;
 use crate::api::auth::AuthUser;
 use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
@@ -186,9 +186,15 @@ pub struct CreateVault {
     pub encrypted_metadata: String,
     pub wrapped_key: String,
     /// ラップに使った Master Key の世代（ADR 0012）。付けなければ、v1（世代 0）のアカウントの
-    /// ときだけ受け付ける。
+    /// ときだけ受け付ける。鍵の階層の版 2 では照らさない。
     #[serde(default)]
     pub master_key_generation: Option<i64>,
+    /// ラップに使った鍵の階層の版（ADR 0017 の 1）。付けなければ 1。
+    #[serde(default)]
+    pub key_hierarchy: Option<i64>,
+    /// 版 2：ラップに使った Account Key の ID。
+    #[serde(default)]
+    pub account_key_id: Option<String>,
 }
 
 pub async fn create(
@@ -201,8 +207,15 @@ pub async fn create(
     validate_envelope(&req.wrapped_key)?;
 
     // 世代の照合は、書き込みと同じトランザクションの中で行う（切り替えと直列にする。ADR 0012 の 5-1）。
-    let mut tx = db::begin_write(&state.pool).await?;
-    check_master_key_generation(&mut tx, user.user_id, req.master_key_generation).await?;
+    let mut tx = user.begin_write(&state).await?;
+    check_wrapping_key(
+        &mut tx,
+        user.user_id,
+        req.master_key_generation,
+        req.key_hierarchy,
+        req.account_key_id.as_deref(),
+    )
+    .await?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM vaults WHERE user_id = ?")
         .bind(user.user_id)
         .fetch_one(&mut *tx)
@@ -271,6 +284,12 @@ pub struct UpdateVault {
     /// 照合する。付けなければ、v1（世代 0）のアカウントのときだけ受け付ける。
     #[serde(default)]
     pub master_key_generation: Option<i64>,
+    /// `wrapped_key` のラップに使った鍵の階層の版（ADR 0017 の 1）。付けなければ 1。
+    #[serde(default)]
+    pub key_hierarchy: Option<i64>,
+    /// 版 2：`wrapped_key` のラップに使った Account Key の ID。
+    #[serde(default)]
+    pub account_key_id: Option<String>,
     /// 暗号化・ラップに使った鍵の世代。今の `key_epoch` と違えば 409。
     pub key_epoch: i64,
 }
@@ -293,9 +312,16 @@ pub async fn update(
         validate_envelope(value)?;
     }
 
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     if req.wrapped_key.is_some() {
-        check_master_key_generation(&mut tx, user.user_id, req.master_key_generation).await?;
+        check_wrapping_key(
+            &mut tx,
+            user.user_id,
+            req.master_key_generation,
+            req.key_hierarchy,
+            req.account_key_id.as_deref(),
+        )
+        .await?;
     }
     let current = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if current.version != expected {
@@ -356,7 +382,7 @@ pub async fn delete(
     let expected_cursor = q
         .sync_cursor
         .ok_or(ApiError::BadRequest("sync_cursor_required"))?;
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     let current = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if current.version != expected || current.sync_cursor != expected_cursor {
         return Err(ApiError::VaultConflict {

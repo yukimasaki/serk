@@ -17,7 +17,7 @@ use serk_core::{Envelope, ItemPayload, MasterKey, SymmetricKey};
 use zeroize::Zeroizing;
 
 use crate::agent::{AgentError, Kind, Link};
-use crate::masterkdf::Masters;
+use crate::masterkdf::{Masters, WrapKey};
 use crate::state::{AgentConfig, CachedVault, Home, StoredVault};
 
 /// エージェントの端末鍵の `key_id`。
@@ -195,7 +195,8 @@ impl LocalKeys {
 ///
 /// 1. 確認済みの鍵の世代（`known-revisions.json`。同期・ログイン・ローテーション・ほかのプロセスが
 ///    残したもの）をその場で読み、`vault` の鍵の世代がそれより古ければ断る（[`check_vault_epoch`]）
-/// 2. ラップ済み鍵を Master Key で取り出す（AAD に入っている鍵の世代を確かめる）
+/// 2. ラップ済み鍵を、Vault Key を包む鍵（版 1 は Master Key、版 2 は Account Key。ADR 0017 の 1）で
+///    取り出す（AAD に入っている鍵の世代を確かめる）
 /// 3. 取り出せたら、その鍵の世代を確認済みとして残す
 ///
 /// キャッシュ（`cache.json`）の鍵を使うとき、エージェントに預けるとき、ログインと解錠で
@@ -203,22 +204,22 @@ impl LocalKeys {
 /// これを通す。経路ごとに照合を書くと、照合の漏れる経路が出るため。
 pub fn open_vault_key(
     home: Option<&Home>,
-    master: &MasterKey,
+    wrap: WrapKey<'_>,
     vault: &CachedVault,
 ) -> anyhow::Result<SymmetricKey> {
     check_vault_epoch(home, vault)?;
-    let key = unwrap_vault_key(master, vault)?;
+    let key = unwrap_vault_key(wrap, vault)?;
     // 名前を見るだけの Vault（アイテムが無い・復号しない）でも、鍵の世代を確かめたことを
     // 残す。残さないと、そのあとの同期で古い世代の鍵を断れない。
     note_vault_epoch(home, vault);
     Ok(key)
 }
 
-/// [`open_vault_key`] を、世代ごとの Master Key で順に試す（ADR 0012 の 6-1）。
+/// [`open_vault_key`] を、世代ごとの Vault Key を包む鍵で順に試す（ADR 0012 の 6-1）。
 ///
-/// 切り替えをまたいだ同期で、キャッシュの Vault ごとに、どの世代の Master Key でラップしたものかが
-/// 違いうる。新しい世代から順に試し、どれでも取り出せなければ候補を試す。照合と記録は
-/// [`open_vault_key`] と同じ。
+/// 切り替えをまたいだ同期で、キャッシュの Vault ごとに、どの世代の鍵でラップしたものかが違いうる
+/// （版 2 への切り替えの前後では、Master Key と Account Key が混ざる）。新しい世代から順に試し、
+/// どれでも取り出せなければ候補を試す。照合と記録は [`open_vault_key`] と同じ。
 pub fn open_vault_key_any(
     home: Option<&Home>,
     masters: &Masters,
@@ -226,8 +227,8 @@ pub fn open_vault_key_any(
 ) -> anyhow::Result<SymmetricKey> {
     check_vault_epoch(home, vault)?;
     let mut last = None;
-    for master in masters.iter() {
-        match unwrap_vault_key(master, vault) {
+    for wrap in masters.wrap_keys() {
+        match unwrap_vault_key(wrap, vault) {
             Ok(key) => {
                 note_vault_epoch(home, vault);
                 return Ok(key);
@@ -254,12 +255,12 @@ pub fn check_vault_epoch(home: Option<&Home>, vault: &CachedVault) -> anyhow::Re
 /// 同期でサーバの今の鍵を古いとして断ってしまうため）。
 pub fn accept_committed_key(
     home: Option<&Home>,
-    master: &MasterKey,
+    wrap: WrapKey<'_>,
     vault: &CachedVault,
     expected: &SymmetricKey,
 ) -> anyhow::Result<()> {
     check_vault_epoch(home, vault)?;
-    let key = unwrap_vault_key(master, vault)?;
+    let key = unwrap_vault_key(wrap, vault)?;
     anyhow::ensure!(
         key == *expected,
         "切り替えの応答の鍵が、今回作った鍵と違います"
@@ -304,14 +305,14 @@ fn note_vault_epoch(home: Option<&Home>, vault: &CachedVault) {
     }
 }
 
-/// Master Key で Vault Key を取り出す（照合と記録は [`open_vault_key`] が行う）。
-fn unwrap_vault_key(master: &MasterKey, vault: &CachedVault) -> anyhow::Result<SymmetricKey> {
+/// Vault Key を包む鍵で Vault Key を取り出す（照合と記録は [`open_vault_key`] が行う）。
+fn unwrap_vault_key(wrap: WrapKey<'_>, vault: &CachedVault) -> anyhow::Result<SymmetricKey> {
     let wrapped: Envelope = vault
         .wrapped_key
         .parse()
         .context("Vault のラップ済みの鍵の形式が不正です")?;
     let epoch = u64::try_from(vault.key_epoch).unwrap_or(0);
-    serk_core::unwrap_vault_key(master, &vault.id, epoch, &wrapped).map_err(|_| {
+    wrap.unwrap_vault_key(&vault.id, epoch, &wrapped).map_err(|_| {
         anyhow::anyhow!(
             "Vault {} の鍵を取り出せません（マスターパスワードか Secret Key が違うか、データが壊れています）",
             vault.id
@@ -325,7 +326,23 @@ pub(crate) fn unwrap_vault_key_unchecked(
     master: &MasterKey,
     vault: &CachedVault,
 ) -> anyhow::Result<SymmetricKey> {
-    unwrap_vault_key(master, vault)
+    unwrap_vault_key(
+        WrapKey::Master {
+            generation: 0,
+            key: master,
+        },
+        vault,
+    )
+}
+
+/// テストだけ：照合も記録もせずに、Account Key でラップした Vault Key を取り出す（版 2）。
+#[cfg(test)]
+pub(crate) fn unwrap_vault_key_with_account_key_unchecked(
+    id: &str,
+    key: &serk_core::AccountKey,
+    vault: &CachedVault,
+) -> anyhow::Result<SymmetricKey> {
+    unwrap_vault_key(WrapKey::Account { id, key }, vault)
 }
 
 /// Vault のメタデータ（名前・説明・高機密の印）を Vault Key で復号する。

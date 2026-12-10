@@ -27,7 +27,7 @@ pub const SECRET_KEY_TEXT_LEN: usize = SECRET_KEY_CHARS + (SECRET_KEY_CHARS - 1)
 ///
 /// Rust の `char::is_whitespace`（Unicode の White_Space）に、JavaScript の `\s` が含む U+FEFF を足す。
 /// 変更前の WebUI（`\s`）と CLI（`is_whitespace`）のどちらで読めた入力も読めるようにするため。
-fn is_separator(c: char) -> bool {
+pub(crate) fn is_separator(c: char) -> bool {
     c == '-' || c.is_whitespace() || c == '\u{feff}'
 }
 

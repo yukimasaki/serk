@@ -78,9 +78,13 @@ pub struct PendingLoginResponse {
 }
 
 /// 保留中のログインを作る。アカウントの 2 つ目の要素がロック中なら 429（作らない）。
+///
+/// `auth_epoch` は Auth Key を照らしたときの認証の鍵の世代。照らしたあとにパスワードが変わって
+/// いれば 401 で作らない。作った行に残し、トークンを出すときにも今の値と照らす（ADR 0016 の 2-3）。
 pub(crate) async fn start_pending_login(
     state: &AppState,
     user_id: i64,
+    auth_epoch: i64,
     device_name: &str,
 ) -> ApiResult<PendingLoginResponse> {
     let id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
@@ -92,6 +96,8 @@ pub(crate) async fn start_pending_login(
     let mut tx = db::begin_write(&state.pool).await?;
     let now = now_ms();
     let expires_at = now.saturating_add(ttl_ms(state.settings.pending_login_ttl));
+    crate::api::auth::ensure_auth_epoch(&mut *tx, user_id, auth_epoch, ApiError::Unauthorized)
+        .await?;
     let locked_until: Option<Option<i64>> =
         sqlx::query_scalar("SELECT locked_until FROM second_factor_failures WHERE user_id = ?")
             .bind(user_id)
@@ -119,8 +125,9 @@ pub(crate) async fn start_pending_login(
         let code = encode_crockford(bytes.as_slice());
         let inserted = sqlx::query(
             "INSERT OR IGNORE INTO pending_logins
-                 (id, user_id, poll_secret_hash, user_code_hash, device_name, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (id, user_id, poll_secret_hash, user_code_hash, device_name, created_at, expires_at,
+                  auth_epoch)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(user_id)
@@ -129,6 +136,7 @@ pub(crate) async fn start_pending_login(
         .bind(device_name)
         .bind(now)
         .bind(expires_at)
+        .bind(auth_epoch)
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 1 {
@@ -189,10 +197,12 @@ struct PendingRow {
     expires_at: i64,
     last_poll_at: Option<i64>,
     approved_at: Option<i64>,
+    /// 作ったときの認証の鍵の世代（ADR 0016 の 2-3）。
+    auth_epoch: i64,
 }
 
-const PENDING_COLUMNS: &str =
-    "id, user_id, device_name, status, created_at, expires_at, last_poll_at, approved_at";
+const PENDING_COLUMNS: &str = "id, user_id, device_name, status, created_at, expires_at, \
+     last_poll_at, approved_at, auth_epoch";
 
 /// `pending_login_id` と `poll_secret` で、切れていない保留中のログインを引く。無ければ 410
 /// `login_expired`（切れた・消された・`poll_secret` が違う、を区別しない）。
@@ -323,6 +333,16 @@ async fn complete(
     if deleted.rows_affected() == 0 {
         return Err(ApiError::Gone("login_expired"));
     }
+    // 作ったあとにパスワードが変わっていれば、古いパスワードで始めたログインからセッションを
+    // 作らない（ADR 0016 の 2-3）。パスワードの変更は同じトランザクションで保留中のログインを
+    // 消すので、ここで違うのは、その順序の守りが崩れたときだけ。
+    crate::api::auth::ensure_auth_epoch(
+        &mut *tx,
+        pending.user_id,
+        pending.auth_epoch,
+        ApiError::Gone("login_expired"),
+    )
+    .await?;
     let tokens = insert_session(
         state,
         &mut *tx,
@@ -394,8 +414,10 @@ async fn take_challenge(
             .bind(now)
             .fetch_optional(&mut *tx)
             .await?;
+            // 操作用のトークンは残す（確かめに失敗しても、同じ画面で challenge を取り直して再試行や
+            // 拒否ができるように。照会の枠を使い切られていても止めない、ADR 0015 の 3-2）。
             sqlx::query(
-                "UPDATE pending_logins SET approval_state = NULL, approval_token_hash = NULL
+                "UPDATE pending_logins SET approval_state = NULL
                  WHERE id = ? AND approval_token_hash = ? AND status = 'pending' AND expires_at > ?",
             )
             .bind(id)
@@ -692,8 +714,43 @@ pub struct DenyRequest {
     pub approval_token: Zeroizing<String>,
 }
 
+#[derive(Deserialize)]
+pub struct ApprovalOptionsRequest {
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub approval_token: Zeroizing<String>,
+}
+
+/// `POST /auth/login/approvals/options`：照会で出した操作用のトークンで、パスキーの要求の
+/// オプションを作り直す（確かめに失敗したあとの再試行。照会の枠では数えない）。
+pub async fn approval_options(
+    State(state): State<AppState>,
+    SecretJson(req): SecretJson<ApprovalOptionsRequest>,
+) -> ApiResult<Json<OptionsResponse>> {
+    let pending = pending_for_action(&state, &req.approval_token).await?;
+    let passkeys = load_passkeys(&state.pool, pending.user_id).await?;
+    if passkeys.is_empty() {
+        return Err(ApiError::Conflict("no_passkeys"));
+    }
+    let (options, auth_state) = start_authentication(&state, &passkeys)?;
+    let res = sqlx::query(
+        "UPDATE pending_logins SET approval_state = ?
+         WHERE id = ? AND approval_token_hash = ? AND status = 'pending' AND expires_at > ?",
+    )
+    .bind(challenge_json(&auth_state)?)
+    .bind(&pending.id)
+    .bind(token_hash(&req.approval_token))
+    .bind(now_ms())
+    .execute(&state.pool)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(OptionsResponse { options }))
+}
+
 /// `POST /auth/login/approvals/approve`：パスキーで確かめ、保留中のログインを承認済みにする（204）。
-/// 端末は次のポーリングでトークンを受け取る。合わなければ 403 `second_factor_failed`。
+/// 端末は次のポーリングでトークンを受け取る。合わなければ 403 `second_factor_failed`。操作用の
+/// トークンは残るので、`approvals/options` で challenge を取り直して再試行するか、拒否できる。
 pub async fn approval_approve(
     State(state): State<AppState>,
     SecretJson(req): SecretJson<ApproveRequest>,

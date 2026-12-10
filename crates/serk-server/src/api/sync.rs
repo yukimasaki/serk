@@ -435,43 +435,50 @@ pub async fn sync(
     let deleted: Vec<Deleted> = deleted_query.fetch_all(&mut *tx).await?;
     tx.commit().await?;
 
-    if let Some(hash) = used_token {
-        // 使った継続トークンを消す。
-        sqlx::query("DELETE FROM sync_continuations WHERE token_hash = ?")
-            .bind(hash)
-            .execute(&state.pool)
-            .await?;
-    }
+    // 継続トークンの削除と発行は、セッションで認証した書き込み（ADR 0016 の 2-3）。認証のあとに
+    // セッションが失効していれば、ここで断る（失効したセッションに継続トークンを残さない）。
+    let next_started = full_sync_started_at.filter(|_| has_more && upto < floor);
     let mut continuation = None;
-    if let Some(started) = full_sync_started_at.filter(|_| has_more && upto < floor) {
-        let token = new_token("")?;
-        sqlx::query(
-            "INSERT INTO sync_continuations
-                 (token_hash, session_id, cursor, full_sync_started_at, created_at, vault_filter)
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(token_hash(&token))
-        .bind(&user.session_id)
-        .bind(upto)
-        .bind(started)
-        .bind(now)
-        .bind(&filter_key)
-        .execute(&state.pool)
-        .await?;
-        // 新しいものから決まった件数だけ残す。
-        sqlx::query(
-            "DELETE FROM sync_continuations
-             WHERE session_id = ? AND rowid NOT IN (
-                 SELECT rowid FROM sync_continuations WHERE session_id = ?
-                 ORDER BY created_at DESC, rowid DESC LIMIT ?
-             )",
-        )
-        .bind(&user.session_id)
-        .bind(&user.session_id)
-        .bind(MAX_CONTINUATIONS_PER_SESSION)
-        .execute(&state.pool)
-        .await?;
-        continuation = Some(token.to_string());
+    if used_token.is_some() || next_started.is_some() {
+        let mut tx = user.begin_write(&state).await?;
+        if let Some(hash) = used_token {
+            // 使った継続トークンを消す。
+            sqlx::query("DELETE FROM sync_continuations WHERE token_hash = ?")
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some(started) = next_started {
+            let token = new_token("")?;
+            sqlx::query(
+                "INSERT INTO sync_continuations
+                     (token_hash, session_id, cursor, full_sync_started_at, created_at, vault_filter)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(token_hash(&token))
+            .bind(&user.session_id)
+            .bind(upto)
+            .bind(started)
+            .bind(now)
+            .bind(&filter_key)
+            .execute(&mut *tx)
+            .await?;
+            // 新しいものから決まった件数だけ残す。
+            sqlx::query(
+                "DELETE FROM sync_continuations
+                 WHERE session_id = ? AND rowid NOT IN (
+                     SELECT rowid FROM sync_continuations WHERE session_id = ?
+                     ORDER BY created_at DESC, rowid DESC LIMIT ?
+                 )",
+            )
+            .bind(&user.session_id)
+            .bind(&user.session_id)
+            .bind(MAX_CONTINUATIONS_PER_SESSION)
+            .execute(&mut *tx)
+            .await?;
+            continuation = Some(token.to_string());
+        }
+        tx.commit().await?;
     }
 
     Ok(Json(SyncResponse {

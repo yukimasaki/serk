@@ -52,6 +52,11 @@ impl AppState {
             None => None,
         };
         let secret = db::server_secret(&pool).await?;
+        // 0009 の migration より前からある行に、アカウントの外向きの ID を入れる（ADR 0016 の 3-3）。
+        let filled = db::backfill_public_ids(&pool, &secret).await?;
+        if filled > 0 {
+            tracing::info!(filled, "アカウントの外向きの ID（public_id）を入れました");
+        }
         settings.default_client_kdf =
             db::pinned_client_kdf(&pool, settings.default_client_kdf).await?;
         if !settings
