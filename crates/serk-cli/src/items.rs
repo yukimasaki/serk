@@ -1114,13 +1114,13 @@ pub fn item_import_env(
     let created = send_new_item(ctx, &account, &store, &v, &payload)?;
     println!("アイテムを作りました: {title}（{}）", created.id);
     println!("{}", field_names(&payload));
-    // アイテムに入れただけでは、アプリはまだ元のファイルを読む。
     let path = source
         .filter(|p| *p != Path::new("-"))
         .map(|p| format!("（{}）", p.display()))
         .unwrap_or_default();
+    // アイテムに入れただけでは、アプリはまだ元のファイルを読み、書き忘れた変数を補ってしまう。
     println!(
-        "アプリを `serk run` や `serk inject` での起動に切り替えて動作を確認したら、元のファイル{path}を削除してください"
+        "元のファイル{path}の名前を変え、アプリが `serk run` や `serk inject` で動くことを確かめてから削除してください"
     );
     Ok(())
 }

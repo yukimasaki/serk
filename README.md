@@ -70,7 +70,7 @@ serk item import-env --vault dev --title app .env
 serk read serk://dev/app/DATABASE_URL
 ```
 
-`item import-env` は、読み手（Next.js・Bun・Node.js）で解釈が割れる行（引用符の閉じ忘れ、`$NAME` の展開、`"` の中のバックスラッシュなど）が 1 つでもあれば、行の番号と理由だけを出し、アイテムを作りません。アプリを `serk run`（`--env-file` に参照を書く）や `serk inject` での起動に切り替えて動作を確認したら、元の `.env` を削除してください。
+`item import-env` は、読み手（Next.js・Bun・Node.js）で解釈が割れる行（引用符の閉じ忘れ、`$NAME` の展開、`"` の中のバックスラッシュなど）が 1 つでもあれば、行の番号と理由だけを出し、アイテムを作りません。取り込んだら、元の `.env` の名前を変えて Next.js や Bun が読まない状態にし、アプリが `serk run`（`--env-file` に参照を書く）や `serk inject` で動くことを確かめてから削除してください。
 
 ワンタイムパスワード（型 `totp`）のフィールドには、サービスが発行したセットアップキー（Base32 の文字列か `otpauth://` の URI）を入れます。今のコードは `serk item get <アイテム> --vault <Vault> --otp` で読めます（標準出力にはコードだけを出します。フィールドが 2 つ以上あるときは `--field` で選びます）。WebUI では、アイテムの詳細に今のコードと残りの秒数が出ます。
 
