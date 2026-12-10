@@ -46,7 +46,7 @@ use serde::Deserialize;
 use serde::de::{Deserializer, Error as _, IgnoredAny};
 use serde_json::value::RawValue;
 use serk_core::{Field, FieldType, ItemPayload, Section};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::api::ItemDto;
 use crate::items::{self, KIND_LOGIN};
@@ -185,21 +185,25 @@ pub enum DefaultMatch {
 
 /// 取り込むアイテム（タイトルはまだ決めていない）。
 pub(crate) struct Planned {
-    /// Bitwarden での名前。
-    pub name: String,
+    /// Bitwarden での名前（表示用。ドロップ時にゼロ化する）。
+    pub name: Secret,
+    /// フォルダ（[`Plan::folders`] の位置）。タグは送る直前に付ける（フォルダの名前を全件に写さないため）。
+    pub folder: Option<usize>,
     pub payload: ItemPayload,
 }
 
 /// アイテムごとの「取り込めなかった」「注意」の 1 行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Note {
-    pub name: String,
+    pub name: Secret,
     pub reason: String,
 }
 
 /// 書き出しを読んだ結果。
 pub(crate) struct Plan {
     pub items: Vec<Planned>,
+    /// フォルダの名前。
+    pub folders: Vec<Secret>,
     pub skipped: Vec<Note>,
     pub warnings: Vec<Note>,
 }
@@ -262,7 +266,7 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
     let C(items) = export
         .items
         .context("Bitwarden の書き出し（JSON）ではありません（items がありません）")?;
-    let folders: Vec<(Secret, Secret)> = export
+    let folder_list: Vec<(Secret, Secret)> = export
         .folders
         .map(|C(f)| f)
         .unwrap_or_default()
@@ -272,6 +276,7 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
 
     let mut out = Plan {
         items: Vec::new(),
+        folders: Vec::new(),
         skipped: Vec::new(),
         warnings: Vec::new(),
     };
@@ -282,6 +287,7 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "（名前なし）".to_owned());
+        let name = Zeroizing::new(name);
         let skip = |reason: &str| Note {
             name: name.clone(),
             reason: reason.to_owned(),
@@ -351,11 +357,10 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
         if let Some(notes) = &item.notes {
             payload.notes = notes.as_str().to_owned();
         }
-        if let Some(fid) = &item.folder_id
-            && let Some((_, folder)) = folders.iter().find(|(id, _)| id == fid)
-        {
-            payload.tags.push(folder.as_str().to_owned());
-        }
+        let folder = item
+            .folder_id
+            .as_ref()
+            .and_then(|fid| folder_list.iter().position(|(id, _)| id == fid));
         if !fields.is_empty() {
             payload.sections.push(Section {
                 name: String::new(),
@@ -363,8 +368,13 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
                 extra: Default::default(),
             });
         }
-        out.items.push(Planned { name, payload });
+        out.items.push(Planned {
+            name,
+            folder,
+            payload,
+        });
     }
+    out.folders = folder_list.into_iter().map(|(_, n)| n).collect();
     Ok(out)
 }
 
@@ -427,7 +437,7 @@ fn login_fields(
     }
     if narrowed {
         warnings.push(Note {
-            name: name.to_owned(),
+            name: Zeroizing::new(name.to_owned()),
             reason: "URL の照合方式がドメイン以外なので、その URL は text のフィールドで取り込みました（自動入力の候補に使いません）"
                 .to_owned(),
         });
@@ -439,7 +449,7 @@ fn login_fields(
             // Steam のコードなど、serk でコードを作れない値。値は失わずに隠して持つ。
             fields.push(field("otp", totp, FieldType::Hidden));
             warnings.push(Note {
-                name: name.to_owned(),
+                name: Zeroizing::new(name.to_owned()),
                 reason: "ワンタイムパスワードの形式を読めないので、hidden のフィールド otp で取り込みました"
                     .to_owned(),
             });
@@ -451,7 +461,7 @@ fn login_fields(
         .is_some_and(|C(c)| !c.is_empty())
     {
         warnings.push(Note {
-            name: name.to_owned(),
+            name: Zeroizing::new(name.to_owned()),
             reason: "パスキーは取り込んでいません".to_owned(),
         });
     }
@@ -544,17 +554,54 @@ impl Namer {
 ///
 /// Vault にあるタイトルは見ない（見ると、Vault の中身によって同じアイテムに付くタイトルが変わり、
 /// 流し直したときに重複を作る）。
-pub(crate) fn assign_titles(items: &mut [Planned]) -> Vec<(String, String)> {
+pub(crate) fn assign_titles(items: &mut [Planned]) -> Vec<(Secret, Secret)> {
     let mut namer = Namer::default();
     let mut renamed = Vec::new();
     for item in items {
         let title = namer.pick(&sanitize(&item.name, "item"));
-        if title != item.name {
-            renamed.push((item.name.clone(), title.clone()));
+        if title != item.name.as_str() {
+            renamed.push((item.name.clone(), Zeroizing::new(title.clone())));
         }
         item.payload.title = title;
     }
     renamed
+}
+
+/// 1 件を暗号化して作り、応答の版番号を確かめる（確認済みの版番号の保存は呼び出し側）。
+fn send_one(
+    ctx: &Ctx,
+    store: &crate::store::Store,
+    client: &crate::api::Client,
+    v: &crate::state::CachedVault,
+    payload: &ItemPayload,
+) -> anyhow::Result<crate::state::Verified> {
+    // 暗号文がサーバとエージェントの上限を超えるアイテムは、送る前に断る（サーバは上限を超える
+    // 本文で接続を切ることがあり、413 を受け取れないため）。
+    let size = serk_core::json::to_vec_zeroizing(payload).map_or(usize::MAX, |b| b.len());
+    if size > crate::agent::MAX_PLAINTEXT {
+        return Err(crate::agent::AgentError::TooLarge.into());
+    }
+    let id = items::new_id()?;
+    let env = store.keys().encrypt_item(v, &id, 1, payload)?;
+    let done: ItemDto = session::with_api_client(&ctx.home, client, |api| {
+        api.create_item(&v.id, &id, &env, v.generation, v.key_epoch)
+    })?;
+    items::check_revision(1, &done)
+}
+
+/// アイテムが大きすぎて保存できないエラーか（サーバの 413、エージェントの上限。古いエージェントは
+/// 1 行の上限で断る）。
+fn too_large(e: &anyhow::Error) -> bool {
+    use crate::agent::AgentError;
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<crate::api::ApiError>(),
+            Some(crate::api::ApiError::Status { status: 413, .. })
+        ) || matches!(
+            c.downcast_ref::<AgentError>(),
+            Some(AgentError::TooLarge | AgentError::LineTooLong)
+        )
+    })
 }
 
 /// `serk import bitwarden <ファイル> [--vault <Vault>]`。
@@ -574,20 +621,22 @@ pub fn bitwarden(
     let label = store.vault_label(&v)?;
     // Vault にあるタイトルのうち、取り込むアイテムと重なるものだけを控える（復号したほかの
     // タイトルの平文を、ゼロ化されない場所へ写さないため）。
-    let planned: HashSet<&str> = plan
-        .items
-        .iter()
-        .map(|i| i.payload.title.as_str())
-        .collect();
-    let mut existing: HashSet<&str> = HashSet::new();
-    for (_, p) in store.items(&v, false)? {
-        if let Some(t) = planned.get(p.title.as_str()) {
-            existing.insert(t);
+    let mut existing = vec![false; plan.items.len()];
+    {
+        let planned: HashMap<&str, usize> = plan
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.payload.title.as_str(), i))
+            .collect();
+        for (_, p) in store.items(&v, false)? {
+            if let Some(&i) = planned.get(p.title.as_str()) {
+                existing[i] = true;
+            }
         }
     }
     let client = crate::api::Client::new(&account.server);
 
-    let mut skipped = plan.skipped;
     let mut created = 0usize;
     let mut failure = None;
     // 確認済みの版番号は、まとめて保存する（1 件ごとに全件を書き直さないため）。保存は同期とは
@@ -598,9 +647,15 @@ pub fn bitwarden(
         verified.clear();
         r
     };
-    for item in &plan.items {
-        if existing.contains(item.payload.title.as_str()) {
-            skipped.push(Note {
+    let Plan {
+        items: mut planned_items,
+        folders,
+        skipped: mut skipped_list,
+        warnings,
+    } = plan;
+    for (item, exists) in planned_items.iter_mut().zip(existing) {
+        if exists {
+            skipped_list.push(Note {
                 name: item.name.clone(),
                 reason: format!(
                     "同じタイトルのアイテム {} が Vault にあります",
@@ -609,28 +664,13 @@ pub fn bitwarden(
             });
             continue;
         }
-        // 暗号文がサーバ（とエージェント）の上限を超えるアイテムは、送る前に飛ばす。流し直しても
-        // 同じなので、止まらずに残りを続ける。
-        let size = serk_core::json::to_vec_zeroizing(&item.payload).map_or(usize::MAX, |v| v.len());
-        if size > crate::agent::MAX_PLAINTEXT {
-            skipped.push(Note {
-                name: item.name.clone(),
-                reason: format!(
-                    "大きすぎて保存できません（{} バイトまで）",
-                    crate::agent::MAX_PLAINTEXT
-                ),
-            });
-            continue;
+        // フォルダのタグは送る直前に付け、送ったら消す。
+        if let Some(i) = item.folder {
+            item.payload.tags.push(folders[i].as_str().to_owned());
         }
-        let result = (|| {
-            let id = items::new_id()?;
-            let env = store.keys().encrypt_item(&v, &id, 1, &item.payload)?;
-            let done: ItemDto = session::with_api_client(&ctx.home, &client, |api| {
-                api.create_item(&v.id, &id, &env, v.generation, v.key_epoch)
-            })?;
-            items::check_revision(1, &done)
-        })();
-        match result {
+        let outcome = send_one(ctx, &store, &client, &v, &item.payload);
+        item.payload.tags.zeroize();
+        match outcome {
             Ok(record) => {
                 created += 1;
                 verified.push(record);
@@ -641,16 +681,14 @@ pub fn bitwarden(
                     break;
                 }
             }
-            // サーバの暗号文の上限を超えたアイテムは飛ばし、残りを続ける（流し直しても同じなので）。
-            Err(e)
-                if matches!(
-                    e.downcast_ref::<crate::api::ApiError>(),
-                    Some(crate::api::ApiError::Status { status: 413, .. })
-                ) =>
-            {
-                skipped.push(Note {
+            // 上限を超えたアイテムは飛ばし、残りを続ける（流し直しても同じなので）。
+            Err(e) if too_large(&e) => {
+                skipped_list.push(Note {
                     name: item.name.clone(),
-                    reason: "大きすぎて保存できません（暗号文の上限を超えています）".to_owned(),
+                    reason: format!(
+                        "大きすぎて保存できません（{} バイトまで）",
+                        crate::agent::MAX_PLAINTEXT
+                    ),
                 });
             }
             Err(e) => {
@@ -662,7 +700,7 @@ pub fn bitwarden(
     if let Err(e) = flush(&mut verified)
         && failure.is_none()
     {
-        failure = Some((String::new(), e));
+        failure = Some((Zeroizing::new(String::new()), e));
     }
     drop(store);
     if created > 0 {
@@ -673,18 +711,18 @@ pub fn bitwarden(
     if !renamed.is_empty() {
         println!("タイトルを変えたアイテム: {} 件", renamed.len());
         for (from, to) in &renamed {
-            println!("  {} → {to}", shown(from));
+            println!("  {} → {}", shown(from), to.as_str());
         }
     }
-    if !skipped.is_empty() {
-        println!("取り込めなかったアイテム: {} 件", skipped.len());
-        for n in &skipped {
+    if !skipped_list.is_empty() {
+        println!("取り込めなかったアイテム: {} 件", skipped_list.len());
+        for n in &skipped_list {
             println!("  {}: {}", shown(&n.name), n.reason);
         }
     }
-    if !plan.warnings.is_empty() {
-        println!("注意: {} 件", plan.warnings.len());
-        for n in &plan.warnings {
+    if !warnings.is_empty() {
+        println!("注意: {} 件", warnings.len());
+        for n in &warnings {
             println!("  {}: {}", shown(&n.name), n.reason);
         }
     }
@@ -697,7 +735,7 @@ pub fn bitwarden(
             shown(&name)
         )));
     }
-    if skipped.is_empty() && plan.warnings.is_empty() {
+    if skipped_list.is_empty() && warnings.is_empty() {
         eprintln!("書き出したファイルを削除してください: {}", path.display());
     } else {
         eprintln!(
@@ -770,12 +808,20 @@ mod tests {
             ]
         );
         assert_eq!(renamed.len(), 3);
-        assert!(renamed.contains(&("Example Site".into(), "Example-Site-2".into())));
+        assert!(
+            renamed
+                .iter()
+                .any(|(a, b)| a.as_str() == "Example Site" && b.as_str() == "Example-Site-2")
+        );
 
         let login = &plan.items[0].payload;
         assert_eq!(login.kind, "login");
         assert_eq!(login.notes, "memo\nline2");
-        assert_eq!(login.tags, ["Work"]);
+        // フォルダはタグとして送る直前に付ける。計画ではフォルダの位置だけを持つ。
+        assert!(login.tags.is_empty());
+        let folder = plan.items[0].folder.unwrap();
+        assert_eq!(plan.folders[folder].as_str(), "Work");
+        assert!(plan.items[1].folder.is_none());
         assert_eq!(get(login, "username").value, "alice@example.com");
         assert_eq!(get(login, "username").field_type, FieldType::Text);
         assert_eq!(get(login, "password").value, "dummy-pass-1");
@@ -913,7 +959,8 @@ mod tests {
         let mut items: Vec<Planned> = ["a b", "a-b", "a b", "a-b-2", "a b"]
             .iter()
             .map(|n| Planned {
-                name: (*n).to_owned(),
+                name: Zeroizing::new((*n).to_owned()),
+                folder: None,
                 payload: ItemPayload::new("login", String::new()),
             })
             .collect();

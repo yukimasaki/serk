@@ -2453,6 +2453,7 @@ fn bitwarden_import_creates_items_once() {
     );
     let site = &first[0].1;
     assert_eq!(site.kind, "login");
+    assert_eq!(site.tags, ["Work"]);
     assert_eq!(site.field("", "password").unwrap().value, "dummy-pass-1");
     let code = items::otp_code(site, None, 59).unwrap();
     assert_eq!(code.code().len(), 6);
