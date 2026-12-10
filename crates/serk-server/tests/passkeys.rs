@@ -1379,3 +1379,39 @@ async fn picking_up_an_approved_login_keeps_later_failures() {
         .unwrap();
     assert_eq!(failures, 1);
 }
+
+#[tokio::test]
+async fn the_registering_session_keeps_refreshing_after_the_first_passkey() {
+    let app = app().await;
+    let (c, body) = new_client("b8@example.com");
+    app.call(Method::POST, "/api/v1/auth/register", None, Some(body))
+        .await;
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({ "email": c.email, "auth_key": c.auth_key_b64 })),
+        )
+        .await;
+    let token = res.body["access_token"].as_str().unwrap().to_owned();
+    let refresh = res.body["refresh_token"].clone();
+    let mut key = SoftPasskey::new(true);
+    let res = register_passkey(&app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    // リフレッシュはセッションの行を更新するだけなので、DB のトリガーには当たらない。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/refresh",
+            None,
+            Some(json!({ "refresh_token": refresh })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let token = res.body["access_token"].as_str().unwrap();
+    assert_eq!(
+        app.get("/api/v1/account/passkeys", token).await.status,
+        StatusCode::OK
+    );
+}

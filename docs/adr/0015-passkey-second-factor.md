@@ -137,6 +137,7 @@ migration（`0008_passkeys.sql`）で次のテーブルを足す。
 
 - challenge の状態を DB に置くのは、複数のプロセスでサーバを動かしても、どのプロセスでも検証できるようにするため（今の検証子の層も、別のプロセスを考えた作りになっている）。切れた行は、今の定期処理で消す
 - `sessions` に `second_factor_at INTEGER` を足す。`users` に WebAuthn の利用者のハンドル（`webauthn_user_handle`）を足す
+- パスキーを登録したアカウントに、`second_factor_at` の無い普通のセッション（`sessions.kind = 'full'`）を作らせないトリガー（`sessions_require_second_factor`）を置く。更新の途中に、パスキーを知らない古い版のサーバが同じ DB に残っていても、2 つ目の要素を飛ばしたログインを DB で断る。リフレッシュは行を更新するだけなので当たらない
 - **署名の回数**：クレートの検証に任せ、記録した値より小さい回数が来たら断る。同期するパスキー（スマホ、パスワードマネージャー）は常に 0 を返すので、0 のままなら比べない（WebAuthn の仕様どおり）
 - **attestation** は求めない（`none`）。利用者の確認（user verification）は `required` にする（Windows Hello、スマホ、PIN を設定したセキュリティキー）
 - パスキーの名前（`name`）は平文で持つ（`sessions.device_name` と同じ扱い）。WebUI は、名前に秘密を書かないよう、既定の名前（「Windows Hello」「iPhone」など、ブラウザの情報から作る）を入れる
