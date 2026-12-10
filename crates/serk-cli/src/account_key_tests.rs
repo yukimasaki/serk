@@ -1,0 +1,538 @@
+//! 版 1 から版 2 への自動の切り替え（ADR 0017 の 1）と、Account Key の作り直し（ADR 0019）の通しのテスト。
+//! 実際のサーバ（インメモリ DB）を、版 2 への切り替えを有効にして起動し直して使う。
+
+use serk_server::config::Argon2Cost;
+
+use crate::api::MasterKdfState;
+use crate::masterkdf::{Masters, WrapKey};
+use crate::session::{self, Ctx, LoginArgs};
+use crate::state::{Account, Home, Mode};
+use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted};
+use crate::{account, items, key_hierarchy};
+
+/// テストの目標（テストのサーバの範囲に収まる小さなコスト）。
+const TARGET: Argon2Cost = Argon2Cost {
+    memory_kib: 128,
+    iterations: 1,
+    parallelism: 1,
+};
+
+/// 鍵束で解錠した端末。`v2` なら版 2 への切り替えを有効にしたサーバ、そうでなければ目標だけを
+/// 上げたサーバ。鍵束が使えなければ `None`。
+fn fixture(v2: bool) -> Option<Fixture> {
+    if crate::keyring::keyring_unavailable() {
+        return None;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    if v2 {
+        f.enable_key_hierarchy_v2(TARGET);
+    } else {
+        f.raise_target(TARGET);
+    }
+    f.unlock_keyring();
+    Some(f)
+}
+
+fn ctx(f: &Fixture, answers: &[&str], no_sync: bool) -> Ctx {
+    Ctx {
+        home: f.home.clone(),
+        caller: Default::default(),
+        no_sync,
+        prompter: Box::new(Scripted::new(answers)),
+    }
+}
+
+/// 同じアカウントの別の端末（状態のフォルダが別）。
+fn device(f: &Fixture, name: &str, answers: &[&str]) -> Ctx {
+    Ctx {
+        home: Home::new(f.dir.path().join(name)),
+        caller: Default::default(),
+        no_sync: false,
+        prompter: Box::new(Scripted::new(answers)),
+    }
+}
+
+fn args(url: &str) -> LoginArgs {
+    LoginArgs {
+        server: url.to_owned(),
+        email: Some(EMAIL.into()),
+        device_name: None,
+        no_agent: true,
+        timeout: 300,
+        recovery_code: false,
+    }
+}
+
+fn read_title(ctx: &Ctx, vault: &str, item: &str) -> anyhow::Result<String> {
+    let (_, store) = items::open_store(ctx)?;
+    let v = store.vault(Some(vault))?;
+    Ok(store.item(&v, item, false)?.payload.title.clone())
+}
+
+fn server_state(home: &Home) -> MasterKdfState {
+    let account = home.account().unwrap();
+    session::with_api(home, &account, |api| api.master_kdf()).unwrap()
+}
+
+/// 2 つの Vault（`dev`・`ops`）と、それぞれのアイテム 1 つ（ID を返す）。
+fn two_vaults(f: &Fixture) -> [(String, String); 2] {
+    ["dev", "ops"].map(|name| {
+        let vid = f.create_vault(name);
+        let (iid, _) = f.create_item(&vid, name);
+        (vid, iid)
+    })
+}
+
+/// 2 つの Vault のアイテムを読める。
+fn assert_readable(ctx: &Ctx, items: &[(String, String); 2]) {
+    for ((_, iid), name) in items.iter().zip(["dev", "ops"]) {
+        assert_eq!(read_title(ctx, name, iid).unwrap(), name);
+    }
+}
+
+fn first_stage(f: &Fixture, account: &Account) -> serk_core::FirstStage {
+    serk_core::derive_first_stage(PASSWORD.as_bytes(), &f.sk, &account.kdf_params().unwrap())
+        .unwrap()
+}
+
+/// その世代の今の Account Key（ID と鍵）。
+fn current_account_key(f: &Fixture, generation: i64) -> (String, serk_core::AccountKey) {
+    let account = f.home.account().unwrap();
+    let masters = Masters::derive(&first_stage(f, &account), &account).unwrap();
+    match masters.wrap_key(generation).unwrap() {
+        Some(WrapKey::Account { id, key }) => (id.to_owned(), key.clone()),
+        _ => panic!("版 2 の世代ではありません"),
+    }
+}
+
+/// サーバの Vault を差分同期の 1 ページ目から取る（キャッシュには入れない）。
+fn server_vaults(home: &Home) -> Vec<crate::state::CachedVault> {
+    let account = home.account().unwrap();
+    session::with_api(home, &account, |api| api.sync(0, None))
+        .unwrap()
+        .vaults
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+/// 版 1 のアカウントは、パスワードで解錠したあとに自動で版 2 になる。第 2 段も目標になり、全 Vault は
+/// Account Key でラップし直され、オンラインでもオフラインでも開ける。
+#[test]
+fn v1_account_switches_to_v2_after_the_password() {
+    let Some(f) = fixture(true) else { return };
+    let items = two_vaults(&f);
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+
+    let state = server_state(&f.home);
+    assert_eq!(state.key_hierarchy, Some(2));
+    assert_eq!(state.master_key_generation, 1);
+    assert_eq!(
+        state.master_kdf.as_ref().unwrap().memory_kib,
+        TARGET.memory_kib
+    );
+    let id = state.account_key_id.clone().unwrap();
+    let account = f.home.account().unwrap();
+    assert_eq!(account.kdf_candidate, None);
+    assert_eq!(account.kdf_known.len(), 1, "旧い世代は消す");
+    let newest = account.newest_known();
+    assert_eq!(newest.generation, 1);
+    assert_eq!(newest.account_key_id.as_deref(), Some(id.as_str()));
+    assert_eq!(newest.wrapped_account_key, state.wrapped_account_key);
+    assert_eq!(
+        f.server
+            .scalar("SELECT COUNT(*) FROM master_kdf_staged_vaults"),
+        0
+    );
+    // 全 Vault が Account Key でラップしてあり、v1 の Master Key では開けない。
+    let (_, key) = current_account_key(&f, 1);
+    for v in f.home.load_cache().unwrap().vaults.values() {
+        assert_eq!(v.account_key_id.as_deref(), Some(id.as_str()));
+        crate::keys::unwrap_vault_key_with_account_key_unchecked(&id, &key, v).unwrap();
+        assert!(crate::keys::unwrap_vault_key_unchecked(&f.master, v).is_err());
+    }
+
+    assert_readable(&ctx(&f, &[], false), &items);
+    session::lock(&ctx(&f, &[], true)).unwrap();
+    session::unlock(&ctx(&f, &[PASSWORD], true), 300, false).unwrap();
+    assert_readable(&ctx(&f, &[], true), &items);
+
+    // もう版 2 なので、次の解錠では切り替えない。
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    assert_eq!(server_state(&f.home).master_key_generation, 1);
+}
+
+/// 版 2 への切り替えが無効なサーバでは、鍵の階層は変わらない（第 2 段の切り替えは今までどおり）。
+#[test]
+fn disabled_server_keeps_version_1() {
+    let Some(f) = fixture(false) else { return };
+    let items = two_vaults(&f);
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+
+    let state = server_state(&f.home);
+    assert_eq!(state.key_hierarchy, Some(1));
+    assert_eq!(state.account_key_id, None);
+    assert_eq!(state.master_key_generation, 1, "第 2 段は目標に切り替える");
+    let account = f.home.account().unwrap();
+    assert_eq!(account.kdf_candidate, None);
+    assert_eq!(account.newest_known().key_hierarchy, 1);
+    assert_eq!(
+        f.server
+            .scalar("SELECT COUNT(*) FROM master_kdf_staged_vaults"),
+        0
+    );
+    assert!(
+        f.home
+            .load_cache()
+            .unwrap()
+            .vaults
+            .values()
+            .all(|v| v.account_key_id.is_none())
+    );
+    assert_readable(&ctx(&f, &[], false), &items);
+}
+
+/// 2 台が同時に切り替えると、後から送った端末は 409 で負け、自分の Account Key を捨てて、勝った端末の
+/// Account Key で開く。
+#[test]
+fn losing_a_concurrent_switch_opens_the_winners_account_key() {
+    let Some(f) = fixture(true) else { return };
+    let items = two_vaults(&f);
+    let sk = f.sk_text();
+    // 端末 A が送る直前に、端末 B がログインして先に切り替える。
+    let b = device(&f, "b", &[PASSWORD, &sk]);
+    let url = f.server.url.clone();
+    let b_home = b.home.clone();
+    key_hierarchy::BEFORE_SEND.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            session::login(&b, args(&url)).unwrap();
+        }));
+    });
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    assert!(
+        key_hierarchy::BEFORE_SEND.with(|h| h.borrow().is_none()),
+        "A は切り替えを送ろうとした"
+    );
+
+    let state = server_state(&f.home);
+    assert_eq!(state.key_hierarchy, Some(2));
+    assert_eq!(state.master_key_generation, 1);
+    let winner = b_home.account().unwrap().newest_known();
+    assert_eq!(winner.account_key_id, state.account_key_id);
+    let account = f.home.account().unwrap();
+    assert_eq!(account.kdf_candidate, None);
+    assert_eq!(account.newest_known().account_key_id, state.account_key_id);
+    assert_eq!(
+        f.server
+            .scalar("SELECT COUNT(*) FROM master_kdf_staged_vaults"),
+        0
+    );
+    assert_readable(&ctx(&f, &[], false), &items);
+    session::lock(&ctx(&f, &[], true)).unwrap();
+    session::unlock(&ctx(&f, &[PASSWORD], true), 300, false).unwrap();
+    assert_readable(&ctx(&f, &[], true), &items);
+}
+
+/// 確定の応答が届かなくても、`GET /account/master-kdf` の Account Key の ID が自分のものなら確定として採る。
+#[test]
+fn lost_response_is_taken_when_the_server_has_our_account_key() {
+    let Some(f) = fixture(true) else { return };
+    let items = two_vaults(&f);
+    key_hierarchy::LOSE_RESPONSE.with(|c| c.set(1));
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    key_hierarchy::LOSE_RESPONSE.with(|c| c.set(0));
+
+    let state = server_state(&f.home);
+    assert_eq!(state.key_hierarchy, Some(2));
+    let account = f.home.account().unwrap();
+    assert_eq!(account.kdf_candidate, None);
+    assert_eq!(account.newest_known().generation, 1);
+    assert_eq!(account.newest_known().account_key_id, state.account_key_id);
+    assert_readable(&ctx(&f, &[], false), &items);
+}
+
+/// 確定の応答も、サーバの状態も取れなかったときは、候補（第 2 段と包んだ Account Key）を残す。候補の
+/// Account Key で、サーバが切り替えた Vault Key をオフラインでも開け、オンラインになったら確定として採る。
+#[test]
+fn lost_response_keeps_the_candidate_with_the_account_key() {
+    let Some(f) = fixture(true) else { return };
+    let items = two_vaults(&f);
+    key_hierarchy::LOSE_RESPONSE.with(|c| c.set(2));
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    key_hierarchy::LOSE_RESPONSE.with(|c| c.set(0));
+
+    let state = server_state(&f.home);
+    assert_eq!(state.key_hierarchy, Some(2));
+    let account = f.home.account().unwrap();
+    assert_eq!(account.newest_known().generation, 0, "まだ取り込んでいない");
+    let candidate = account.kdf_candidate.clone().unwrap();
+    assert_eq!(candidate.account_key_id, state.account_key_id);
+    // 候補の Account Key で、サーバの（版 2 の）ラップを開ける。
+    let masters = Masters::derive(&first_stage(&f, &account), &account).unwrap();
+    for v in server_vaults(&f.home) {
+        crate::keys::open_vault_key_any(None, &masters, &v).unwrap();
+    }
+    // 手元のキャッシュ（版 1 のラップ）も、オフラインで開ける。
+    session::lock(&ctx(&f, &[], true)).unwrap();
+    session::unlock(&ctx(&f, &[PASSWORD], true), 300, false).unwrap();
+    assert_readable(&ctx(&f, &[], true), &items);
+
+    // オンラインになると、サーバの Account Key の ID が候補と同じなので、確定として採る。
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    let account = f.home.account().unwrap();
+    assert_eq!(account.kdf_candidate, None);
+    assert_eq!(account.newest_known().account_key_id, state.account_key_id);
+    assert_readable(&ctx(&f, &[], false), &items);
+}
+
+/// 保留中の Vault Key のローテーションがあれば、切り替えを見送る（解錠は通る）。
+#[test]
+fn pending_rotation_postpones_the_switch() {
+    let Some(f) = fixture(true) else { return };
+    let items = two_vaults(&f);
+    let v = f.home.load_cache().unwrap().vaults[&items[0].0].clone();
+    let key = serk_core::generate_vault_key().unwrap();
+    let wrapped = serk_core::wrap_vault_key(&f.master, &v.id, 2, &key).unwrap();
+    session::with_api(&f.home, &f.account, |api| {
+        api.begin_rotation(
+            &v.id,
+            v.version,
+            2,
+            &wrapped.to_string(),
+            &v.encrypted_metadata,
+            &crate::api::WrapBinding::Master { generation: 0 },
+        )
+    })
+    .unwrap();
+
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    let state = server_state(&f.home);
+    assert_eq!(state.key_hierarchy, Some(1));
+    assert_eq!(state.master_key_generation, 0);
+    assert_eq!(f.server.scalar("SELECT COUNT(*) FROM vault_rotations"), 1);
+    assert_eq!(f.home.account().unwrap().kdf_candidate, None);
+    assert_readable(&ctx(&f, &[], false), &items);
+}
+
+/// 版 2 になった端末（自動の切り替えのあと）。
+fn v2_fixture() -> Option<(Fixture, [(String, String); 2])> {
+    let f = fixture(true)?;
+    let items = two_vaults(&f);
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    assert_eq!(server_state(&f.home).key_hierarchy, Some(2));
+    Some((f, items))
+}
+
+/// 作り直したあとのサーバと端末：新しい Account Key で全 Vault をラップし、古い Account Key では開けない。
+fn assert_rotated(f: &Fixture, old: &(String, serk_core::AccountKey), generation: i64) {
+    let state = server_state(&f.home);
+    assert_eq!(state.master_key_generation, generation);
+    assert_eq!(state.pending_account_key_id, None);
+    let id = state.account_key_id.clone().unwrap();
+    assert_ne!(id, old.0);
+    let account = f.home.account().unwrap();
+    assert_eq!(account.kdf_known.len(), 1, "古い世代の控えは消す");
+    assert_eq!(account.newest_known().generation, generation);
+    assert_eq!(
+        account.newest_known().account_key_id.as_deref(),
+        Some(id.as_str())
+    );
+    assert_eq!(account.newest_known().pending_account_key_id, None);
+    let (_, key) = current_account_key(f, generation);
+    for v in f.home.load_cache().unwrap().vaults.values() {
+        assert_eq!(v.account_key_id.as_deref(), Some(id.as_str()));
+        assert_eq!(v.key_epoch, 2);
+        crate::keys::unwrap_vault_key_with_account_key_unchecked(&id, &key, v).unwrap();
+        assert!(
+            crate::keys::unwrap_vault_key_with_account_key_unchecked(&old.0, &old.1, v).is_err()
+        );
+    }
+    assert_eq!(f.server.scalar("SELECT COUNT(*) FROM vault_rotations"), 0);
+}
+
+/// 作り直し：始める → 全 Vault のローテーション → 確定。確定で世代が進み、古い控えは消える。
+#[test]
+fn rotate_key_replaces_the_account_key() {
+    let Some((f, items)) = v2_fixture() else {
+        return;
+    };
+    let old = current_account_key(&f, 1);
+    account::rotate_key(&ctx(&f, &[PASSWORD], false), false).unwrap();
+    assert_rotated(&f, &old, 2);
+    // 鍵束はそのまま使え、ロックしてからオフラインで解錠できる。
+    assert_readable(&ctx(&f, &[], false), &items);
+    session::lock(&ctx(&f, &[], true)).unwrap();
+    session::unlock(&ctx(&f, &[PASSWORD], true), 300, false).unwrap();
+    assert_readable(&ctx(&f, &[], true), &items);
+}
+
+/// 途中で止まっても、作り直しのあいだはオンラインでもオフラインでも開け（Vault ごとに今か保留の
+/// Account Key を選ぶ）、次の実行で続きから行う。
+#[test]
+fn interrupted_rotation_opens_offline_and_resumes() {
+    let Some((f, items)) = v2_fixture() else {
+        return;
+    };
+    let old = current_account_key(&f, 1);
+    account::STOP_ROTATION_AFTER.with(|c| c.set(Some(1)));
+    let err = account::rotate_key(&ctx(&f, &[PASSWORD], false), false).unwrap_err();
+    account::STOP_ROTATION_AFTER.with(|c| c.set(None));
+    assert!(format!("{err:#}").contains("テストで止めた"), "{err:#}");
+
+    let state = server_state(&f.home);
+    let pending = state.pending_account_key_id.clone().unwrap();
+    assert_eq!(state.account_key_id.as_deref(), Some(old.0.as_str()));
+    let account = f.home.account().unwrap();
+    assert_eq!(
+        account.newest_known().pending_account_key_id.as_deref(),
+        Some(pending.as_str())
+    );
+    let cache = f.home.load_cache().unwrap();
+    let mut ids: Vec<_> = cache
+        .vaults
+        .values()
+        .map(|v| v.account_key_id.clone().unwrap())
+        .collect();
+    ids.sort_unstable();
+    let mut want = vec![old.0.clone(), pending.clone()];
+    want.sort_unstable();
+    assert_eq!(
+        ids, want,
+        "1 つは保留の Account Key、もう 1 つは今の Account Key"
+    );
+
+    // 作り直しのあいだ：鍵束のまま読め、ロックしてからオフラインで解錠して読める。
+    assert_readable(&ctx(&f, &[], false), &items);
+    session::lock(&ctx(&f, &[], true)).unwrap();
+    session::unlock(&ctx(&f, &[PASSWORD], true), 300, false).unwrap();
+    assert_readable(&ctx(&f, &[], true), &items);
+    // 作り直しのあいだの解錠（オンライン）でも、第 2 段の切り替えや版の切り替えはしない。
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    assert_eq!(server_state(&f.home).master_key_generation, 1);
+
+    // 続きから行い、確定する。
+    account::rotate_key(&ctx(&f, &[PASSWORD], false), false).unwrap();
+    assert_rotated(&f, &old, 2);
+    assert_eq!(
+        server_state(&f.home).account_key_id.as_deref(),
+        Some(pending.as_str())
+    );
+    assert_readable(&ctx(&f, &[], false), &items);
+}
+
+/// 1 つも Vault を切り替える前なら、取りやめられる。
+#[test]
+fn rotation_can_be_aborted_before_any_vault() {
+    let Some((f, items)) = v2_fixture() else {
+        return;
+    };
+    let old = current_account_key(&f, 1);
+    account::STOP_ROTATION_AFTER.with(|c| c.set(Some(0)));
+    assert!(account::rotate_key(&ctx(&f, &[PASSWORD], false), false).is_err());
+    account::STOP_ROTATION_AFTER.with(|c| c.set(None));
+    assert!(server_state(&f.home).pending_account_key_id.is_some());
+
+    account::rotate_key(&ctx(&f, &[], false), true).unwrap();
+    let state = server_state(&f.home);
+    assert_eq!(state.pending_account_key_id, None);
+    assert_eq!(state.account_key_id.as_deref(), Some(old.0.as_str()));
+    assert_eq!(
+        f.home
+            .account()
+            .unwrap()
+            .newest_known()
+            .pending_account_key_id,
+        None
+    );
+    assert_readable(&ctx(&f, &[], false), &items);
+}
+
+/// パスキーのあるアカウントでは、CLI から step-up できないので WebUI に案内して止める（パスワードも聞かない）。
+#[test]
+fn passkey_account_is_sent_to_the_webui() {
+    let Some((f, _)) = v2_fixture() else {
+        return;
+    };
+    f.server.exec(
+        "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
+         SELECT id, randomblob(16), '{}', 'key', 0 FROM users",
+        &[],
+    );
+    let err = account::rotate_key(&ctx(&f, &[], false), false).unwrap_err();
+    assert!(format!("{err:#}").contains("WebUI"), "{err:#}");
+    assert_eq!(server_state(&f.home).pending_account_key_id, None);
+}
+
+/// 版 2 のパスワードの変更で応答が届かなかったとき：候補に新しい Master Key で包んだ Account Key を控えて
+/// あるので、オフラインでも新しいパスワードで開ける。オンラインになったら確定として採る。
+#[test]
+fn v2_password_change_candidate_opens_offline_with_the_new_password() {
+    const NEW_PASSWORD: &str = "a brand new passphrase";
+    let Some((f, items)) = v2_fixture() else {
+        return;
+    };
+    let account = f.home.account().unwrap();
+    let (id, key) = current_account_key(&f, 1);
+    let new_first = serk_core::derive_first_stage(
+        NEW_PASSWORD.as_bytes(),
+        &f.sk,
+        &account.kdf_params().unwrap(),
+    )
+    .unwrap();
+    let params = serk_core::MasterKdfParams::generate(serk_core::KdfCost {
+        memory_kib: TARGET.memory_kib,
+        iterations: TARGET.iterations,
+        parallelism: TARGET.parallelism,
+    })
+    .unwrap();
+    let new_master = new_first.master_key_v2(&params).unwrap();
+    let rewrap = crate::masterkdf::rewrap_account_key(&new_master, &id, &key).unwrap();
+    let dto = crate::masterkdf::dto_of(&params);
+    // `serk account password` の手順 3・4 の途中まで：候補を書いて送り、確定した。結果は受け取っていない。
+    f.home
+        .update_master_kdf(|a| {
+            a.kdf_candidate = Some(
+                crate::state::KdfCandidate::v1(1, dto.clone()).with_account_key(Some(&rewrap)),
+            );
+            Ok(())
+        })
+        .unwrap();
+    let old_auth = session::auth_key_b64(&first_stage(&f, &account)).unwrap();
+    let new_auth = session::auth_key_b64(&new_first).unwrap();
+    let changed = session::with_api(&f.home, &account, |api| {
+        api.change_password(&old_auth, &new_auth, 1, &dto, &[], Some(&rewrap))
+    })
+    .unwrap();
+    f.home.save_session(&changed.session).unwrap();
+
+    session::lock(&ctx(&f, &[], true)).unwrap();
+    session::unlock(&ctx(&f, &[NEW_PASSWORD], true), 300, false).unwrap();
+    assert_readable(&ctx(&f, &[], true), &items);
+
+    session::unlock(&ctx(&f, &[NEW_PASSWORD], false), 300, false).unwrap();
+    let account = f.home.account().unwrap();
+    assert_eq!(account.kdf_candidate, None);
+    assert_eq!(account.newest_known().generation, 2);
+    assert_readable(&ctx(&f, &[], false), &items);
+}
+
+/// エージェントの方式でも、版 1 のアカウントで切り替えられるサーバなら、解錠でパスワードを聞いて版 2 に
+/// 切り替える。Vault Key は変わらないので、預けた鍵はそのまま使う。
+#[test]
+fn agent_mode_unlock_switches_to_v2() {
+    let Some(mut f) = fixture(true) else { return };
+    let items = two_vaults(&f);
+    let fake = f.use_fake_agent();
+    fake.clear_log();
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    assert_eq!(server_state(&f.home).key_hierarchy, Some(2));
+    assert!(
+        !fake.key_log().iter().any(|l| l.starts_with("store_key")),
+        "{:?}",
+        fake.key_log()
+    );
+    let account = f.home.account().unwrap();
+    let cache = f.home.load_cache().unwrap();
+    assert!(account.agent.unwrap().stale_vaults(&cache).is_empty());
+    assert_eq!(cache.vaults.len(), items.len());
+}
