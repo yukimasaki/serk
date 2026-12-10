@@ -288,6 +288,10 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
     let mut sections: Vec<(String, Vec<serk_core::Field>)> = Vec::new();
     let mut refs = Vec::new();
 
+    if !urls.is_empty() {
+        // カスタムフィールドに、ウェブサイトの URL と同じ名前を付けない。
+        namer.reserve("url");
+    }
     let mut narrowed = false;
     for (i, (url, domain)) in urls.iter().enumerate() {
         let n = if i == 0 {
@@ -632,7 +636,7 @@ fn from_cli(item: CliItem) -> OpItem {
             "REFERENCE" => {
                 out.warnings.push(format!(
                     "ほかのアイテムへのリンク {} は取り込んでいません",
-                    label.as_str()
+                    super::shown(&label)
                 ));
                 continue;
             }
@@ -1177,11 +1181,11 @@ fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
                 }
                 None if v.reference.is_some() => out.warnings.push(format!(
                     "ほかのアイテムへのリンク {} は取り込んでいません",
-                    label.as_str()
+                    super::shown(&label)
                 )),
                 None => out.warnings.push(format!(
                     "値の形式に対応していないフィールド {} は取り込んでいません",
-                    label.as_str()
+                    super::shown(&label)
                 )),
             }
         }
@@ -1432,8 +1436,8 @@ pub(crate) fn list(source: &Source<'_>) -> anyhow::Result<(serde_json::Value, Ve
     Ok((summary_json(name, &summary), summary))
 }
 
-/// 選んだ保管庫を、指定した Vault へ取り込む。途中で止まったら、それまでの結果を返したうえで
-/// 誤りを `Report` の最後のグループに持たせる。
+/// 選んだ保管庫を、指定した Vault へ取り込む。取り込みを始めてから止まったら、それまでの結果を
+/// 返したうえで、誤りを `Report` の最後のグループに持たせる（後ろのグループは取り込まない）。
 pub(crate) fn import(
     ctx: &Ctx,
     source: &Source<'_>,
@@ -1450,27 +1454,30 @@ pub(crate) fn import(
         Source::File(path) => read_1pux(path)?,
     };
     let picked = select(&vaults, maps)?;
-    // 書き込む前に、入れる先の Vault がすべてあるかを確かめる。
+    // 書き込む前に、入れる先の Vault がすべてあるかを確かめ、ID に揃える（名前と ID で同じ Vault を
+    // 指していても、1 つにまとめるため）。
+    let mut targets = Vec::new();
     {
         let (_, store) = crate::items::open_for_write(ctx)?;
         for m in maps {
-            store
+            let v = store
                 .vault(Some(&m.to))
                 .with_context(|| format!("serk の Vault {} がありません", m.to))?;
+            targets.push(v.id);
         }
     }
 
     // 入れる先ごとにまとめる（同じ Vault に入れる保管庫どうしで、タイトルを重ねない）。
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for (m, &i) in maps.iter().zip(&picked) {
-        match groups.iter_mut().find(|(to, _)| *to == m.to) {
-            Some((_, list)) => list.push(i),
-            None => groups.push((m.to.clone(), vec![i])),
+    let mut groups: Vec<(String, String, Vec<usize>)> = Vec::new();
+    for ((m, id), &i) in maps.iter().zip(targets).zip(&picked) {
+        match groups.iter_mut().find(|(g, _, _)| *g == id) {
+            Some((_, _, list)) => list.push(i),
+            None => groups.push((id, m.to.clone(), vec![i])),
         }
     }
     let mut table = ref_map.map(|_| RefTable::default());
     let mut results = Vec::new();
-    for (to, members) in groups {
+    for (vault_id, to, members) in groups {
         let mut plan = Plan {
             items: Vec::new(),
             folders: Vec::new(),
@@ -1490,7 +1497,16 @@ pub(crate) fn import(
                 plan_item(item, folder, &mut plan);
             }
         }
-        let outcome = super::run(ctx, plan, Some(&to), table.as_mut())?;
+        // Vault を開けないなど、送る前に止まったときも、それまでの結果と対応表は出す。
+        let outcome =
+            super::run(ctx, plan, Some(&vault_id), table.as_mut()).unwrap_or_else(|e| Outcome {
+                label: to.clone(),
+                created: 0,
+                renamed: Vec::new(),
+                skipped: Vec::new(),
+                warnings: Vec::new(),
+                failure: Some(e),
+            });
         let stop = outcome.failure.is_some();
         results.push(GroupResult { to, from, outcome });
         if stop {
@@ -1564,7 +1580,8 @@ pub fn onepassword(
         println!("{}", report_json(&report, ref_map));
     } else {
         for g in &report.groups {
-            println!("{} → {}", g.from.join("、"), g.to);
+            let from: Vec<String> = g.from.iter().map(|n| super::shown(n)).collect();
+            println!("{} → {}", from.join("、"), super::shown(&g.to));
             g.outcome.print();
         }
         if let (Some(path), Some(n)) = (ref_map, report.ref_count) {
@@ -2095,6 +2112,38 @@ mod tests {
             ],
         );
         assert!(twice.is_err());
+    }
+
+    #[test]
+    fn url_names_do_not_collide_and_labels_are_escaped() {
+        let mut item = OpItem::new(Some(Zeroizing::new("Box".to_owned())), Category::Server);
+        item.urls
+            .push((Zeroizing::new("https://a.example.com".to_owned()), true));
+        item.urls
+            .push((Zeroizing::new("https://b.example.com".to_owned()), true));
+        item.fields.push(OpField {
+            section: None,
+            label: Zeroizing::new("url".to_owned()),
+            fixed: None,
+            value: Zeroizing::new("custom".to_owned()),
+            field_type: FieldType::Text,
+            reference: Some(Zeroizing::new("op://V/Box/url".to_owned())),
+        });
+        let mut plan = plan_of(Vec::new());
+        plan_item(item, 0, &mut plan);
+        let p = &plan.items[0].payload;
+        assert_eq!(get(p, "url").value, "https://a.example.com");
+        assert_eq!(get(p, "url-2").value, "https://b.example.com");
+        assert_eq!(get(p, "url-3").value, "custom");
+        assert_eq!(plan.items[0].refs[0].1.as_str(), "url-3");
+
+        // 取り込み元のラベルの制御文字は、理由に生のまま入れない。
+        let json = r#"{"accounts":[{"vaults":[{"attrs":{"name":"V"},"items":[{"categoryUuid":"003",
+          "details":{"sections":[{"fields":[{"title":"x\u001b]52;c;AAAA\u0007","value":{"address":{"street":"s"}}}]}]},
+          "overview":{"title":"N"}}]}]}]}"#;
+        let plan = plan_of(pux_vaults(json.as_bytes()).unwrap());
+        let reason = &plan.warnings[0].reason;
+        assert!(!reason.chars().any(char::is_control), "{reason:?}");
     }
 
     #[test]

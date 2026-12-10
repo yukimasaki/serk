@@ -2751,4 +2751,23 @@ fn onepassword_import_maps_vaults() {
     let json = crate::import::onepassword::report_json(&report, None).to_string();
     assert!(json.contains("同じタイトル"), "{json}");
     assert!(!json.contains("dummy"), "{json}");
+
+    // 同じ Vault を名前と ID で指しても 1 つにまとめる。取り込まなかったアイテムは対応表に載せない。
+    let again = f.dir.path().join("refs-2.tsv");
+    let report = crate::import::onepassword::import(
+        &ctx,
+        &source,
+        &[map("Private", "work"), map("Work", &work)],
+        Some(&again),
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].from, ["Private", "Work"]);
+    let table = std::fs::read_to_string(&again).unwrap();
+    assert!(!table.contains("op://Work/"), "{table}");
+    assert!(
+        table.contains("op://Private/deploy key/private key\tserk://work/deploy-key/private_key\n"),
+        "{table}"
+    );
 }

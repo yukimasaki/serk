@@ -711,7 +711,8 @@ impl Outcome {
     pub fn print(&self) {
         println!(
             "取り込みました: {} 件（Vault {}）",
-            self.created, self.label
+            self.created,
+            shown(&self.label)
         );
         if !self.renamed.is_empty() {
             println!("タイトルを変えたアイテム: {} 件", self.renamed.len());
@@ -722,13 +723,13 @@ impl Outcome {
         if !self.skipped.is_empty() {
             println!("取り込めなかったアイテム: {} 件", self.skipped.len());
             for n in &self.skipped {
-                println!("  {}: {}", shown(&n.name), n.reason);
+                println!("  {}: {}", shown(&n.name), shown(&n.reason));
             }
         }
         if !self.warnings.is_empty() {
             println!("注意: {} 件", self.warnings.len());
             for n in &self.warnings {
-                println!("  {}: {}", shown(&n.name), n.reason);
+                println!("  {}: {}", shown(&n.name), shown(&n.reason));
             }
         }
     }
@@ -751,7 +752,7 @@ pub(crate) struct RefTable {
 
 /// 計画したアイテムを Vault に作る（結果は出さずに返す）。
 ///
-/// `refs` を渡すと、作ったアイテムと、同じタイトルで Vault にあったアイテムの参照を足す。
+/// `refs` を渡すと、作ったアイテムの参照を足す。
 pub(crate) fn run(
     ctx: &Ctx,
     mut plan: Plan,
@@ -813,7 +814,8 @@ pub(crate) fn run(
 
     let mut created = 0usize;
     let mut failure = None;
-    // 対応表に載せるアイテム（作ったもの、同じタイトルで Vault にあったもの）。
+    // 対応表に載せるアイテム（今回作ったもの。同じタイトルの既存のアイテムは、別物かもしれないので
+    // 載せない）。
     let mut mapped = vec![false; plan.items.len()];
     let Plan {
         items: mut planned_items,
@@ -823,7 +825,6 @@ pub(crate) fn run(
     } = plan;
     for ((item, exists), mapped) in planned_items.iter_mut().zip(existing).zip(&mut mapped) {
         if exists {
-            *mapped = true;
             skipped_list.push(Note {
                 name: item.name.clone(),
                 reason: format!(
