@@ -1,0 +1,122 @@
+/**
+ * 鍵の階層の版 2（ADR 0017 の 1）：拡張だけで解錠する形（ADR 0014 の 2・5）で、Master Key で Account Key を
+ * 開いてから選んだ Vault の Vault Key を開き、開いたら Account Key も Master Key と一緒に捨てる。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FakeServer } from "@web/test/fakeServer";
+import { fakePlatform, type FakePlatform } from "../test/fakeChrome";
+import { seedAccount, type Seeded } from "../test/seed";
+import { ACCOUNT_KEY_UNOPENED, Controller, WRONG_PASSWORD } from "./controller";
+import type { Request, Response } from "./messages";
+
+const BASE = "http://127.0.0.1:8080";
+const EMAIL = "user@example.com";
+const PASSWORD = "correct horse battery staple";
+
+let server: FakeServer;
+let seeded: Seeded;
+let platform: FakePlatform;
+
+async function seed(keyHierarchy: 1 | 2): Promise<void> {
+  server.kdfTarget = { memory_kib: 128, iterations: 1, parallelism: 1 };
+  seeded = await seedAccount(
+    BASE,
+    EMAIL,
+    PASSWORD,
+    [
+      { name: "ログイン情報", items: [{ title: "Example", username: "alice", password: "site-password-1" }] },
+      { name: "本番の API キー", items: [{ title: "Prod key", username: "ops", password: "prod-secret-1" }] },
+    ],
+    { keyHierarchy },
+  );
+}
+
+beforeEach(() => {
+  server = new FakeServer();
+  server.install();
+  platform = fakePlatform();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+const loginVault = () => seeded.vaults[0]!;
+const call = (c: Controller, req: Request): Promise<Response> => c.handle(req);
+const loginRequest = (): Request => ({
+  type: "login",
+  serverUrl: BASE,
+  email: EMAIL,
+  password: PASSWORD,
+  secretKey: seeded.secretKey,
+  storeSecretKey: true,
+  reselect: true,
+});
+
+async function signIn(c: Controller): Promise<Response> {
+  const res = await call(c, loginRequest());
+  expect(res.ok).toBe(true);
+  return call(c, { type: "select", vaultIds: [loginVault().id] });
+}
+
+describe("鍵の階層の版 2", () => {
+  it("ログインで Account Key を開いて Vault の名前を出し、選んだ Vault を開いたら Account Key も Master Key も捨てる", async () => {
+    await seed(2);
+    expect(server.user(EMAIL)).toMatchObject({ keyHierarchy: 2 });
+    const c = new Controller(platform);
+    const login = await call(c, loginRequest());
+    expect(login.view.candidates.map((v) => v.name).sort()).toEqual(["ログイン情報", "本番の API キー"]);
+    // 選ぶ画面のあいだは、Master Key と Account Key を持つ。
+    expect(c.holdsAccountOrMasterKey()).toBe(true);
+
+    const res = await call(c, { type: "select", vaultIds: [loginVault().id] });
+    expect(res.view.status).toBe("unlocked");
+    expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+    expect(c.holdsVaultKey(seeded.vaults[1]!.id)).toBe(false);
+    expect(c.holdsAccountOrMasterKey()).toBe(false);
+  });
+
+  it("ロックの解除で Account Key を開き直し、開いたら捨てる。パスワードが違えば断る", async () => {
+    await seed(2);
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    const wrong = await call(c, { type: "unlock", password: "wrong", secretKey: null });
+    expect(wrong).toMatchObject({ ok: false, error: WRONG_PASSWORD });
+    const ok = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(ok.view.status).toBe("unlocked");
+    expect(ok.view.items.map((i) => i.title)).toEqual(["Example"]);
+    expect(c.holdsAccountOrMasterKey()).toBe(false);
+  });
+
+  it("ほかの端末が Vault Key をローテーションしたら、ロックの解除で新しい鍵（Account Key で包んだもの）を開く", async () => {
+    await seed(2);
+    const c = new Controller(platform);
+    await signIn(c);
+    await seeded.other.rotate(loginVault().id);
+    expect(server.vaults.get(loginVault().id)!.key_epoch).toBe(2);
+    await call(c, { type: "lock" });
+    const ok = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(ok.view.items.map((i) => i.title)).toEqual(["Example"]);
+    expect(ok.view.vaults[0]).toMatchObject({ state: "ok" });
+  });
+
+  it("包んだ Account Key を開けなければ、ログインを失敗にする", async () => {
+    await seed(2);
+    server.user(EMAIL).accountKeyId = "0".repeat(32);
+    const c = new Controller(platform);
+    const res = await call(c, loginRequest());
+    expect(res).toMatchObject({ ok: false, error: ACCOUNT_KEY_UNOPENED });
+    expect(c.holdsAccountOrMasterKey()).toBe(false);
+  });
+
+  it("版 1 のアカウントは今どおり Master Key で開き、Account Key を持たない", async () => {
+    await seed(1);
+    expect(server.user(EMAIL)).toMatchObject({ keyHierarchy: 1 });
+    const c = new Controller(platform);
+    const res = await signIn(c);
+    expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
+    expect(c.holdsAccountOrMasterKey()).toBe(false);
+  });
+});
