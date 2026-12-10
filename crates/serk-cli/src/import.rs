@@ -559,12 +559,15 @@ impl Namer {
     }
 
     fn pick(&mut self, base: &str) -> String {
+        // 連番の分まで先に確保し、ゼロ化する領域へ直接書く（確保し直さない）。
         let candidate = |n: u64| {
-            Zeroizing::new(if n == 1 {
-                base.to_owned()
-            } else {
-                format!("{base}-{n}")
-            })
+            let mut out = Zeroizing::new(String::with_capacity(base.len() + 21));
+            out.push_str(base);
+            if n != 1 {
+                use std::fmt::Write as _;
+                let _ = write!(out, "-{n}");
+            }
+            out
         };
         let mut n = self.next.get(base).copied().unwrap_or(1);
         while self.taken.contains(candidate(n).as_str()) {
@@ -673,11 +676,20 @@ pub fn bitwarden(
         // 既存のアイテムは 1 件ずつ復号し、タイトルを照らしたら中身を捨てる（全件の平文を
         // 持たない。復号の結果を Store に残さない）。復号できた版番号は確認済みとして残す。
         for cached in store.cache.items_in(&v.id, false) {
-            let revision = u64::try_from(cached.revision).context("版の番号が不正です")?;
-            let p =
-                store
-                    .keys()
-                    .decrypt_item(&v, &cached.id, revision, &cached.encrypted_payload)?;
+            let p = match u64::try_from(cached.revision)
+                .context("版の番号が不正です")
+                .and_then(|revision| {
+                    store
+                        .keys()
+                        .decrypt_item(&v, &cached.id, revision, &cached.encrypted_payload)
+                }) {
+                Ok(p) => p,
+                Err(e) => {
+                    // それまでに確かめた版番号は残してから止まる。
+                    let _ = flush(&mut verified);
+                    return Err(e);
+                }
+            };
             verified.push(crate::state::Verified {
                 vault_id: v.id.clone(),
                 item_id: cached.id.clone(),
