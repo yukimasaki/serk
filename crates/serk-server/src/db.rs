@@ -1283,14 +1283,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 0011 まで当たった DB に 0012（#192 の保存の上限）を当てると、既存の行から量を数え直す。
+    /// 0012 まで当たった DB に 0013（#192 の保存の上限）を当てると、既存の行から量を数え直す。
     #[tokio::test]
     async fn storage_quota_migration_counts_existing_rows() {
         let pool = memory_pool_options()
             .connect_with(memory_options().unwrap())
             .await
             .unwrap();
-        for m in MIGRATOR.iter().filter(|m| m.version < 12) {
+        for m in MIGRATOR.iter().filter(|m| m.version < 13) {
             sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
         }
         sqlx::raw_sql(
@@ -1322,7 +1322,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let m = MIGRATOR.iter().find(|m| m.version == 12).unwrap();
+        let m = MIGRATOR.iter().find(|m| m.version == 13).unwrap();
         sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
 
         let usage: Vec<(i64, i64, i64)> =
