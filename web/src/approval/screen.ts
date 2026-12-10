@@ -1,0 +1,245 @@
+// 承認の画面の組み立て（#149）。Rust の `show`（見出しと「名前: 値」の行）から、短い見出し・呼び出し元から
+// Vault へのつながり・1 文・畳んだ［詳細］を作る。
+//
+// - 1 文には、Windows 側で確かめた値と、承認する操作そのもの（Vault・操作・鍵の数）だけを書く。WSL 側の
+//   申告（コマンド、理由、WSL 側の pid）は［詳細］の中に「申告」の印を付けて出す。接続元が WSL の
+//   プログラムか、ブラウザ拡張のネイティブホストかは、Windows 側では確かめていない（パイプの相手は
+//   同じユーザーのプロセスであることと PID だけを確かめる。ADR 0011・ADR 0014 の 7）ので、1 文の主語は
+//   「プログラム」にする
+// - 行は全部［詳細］に残す（1 文と重なる Vault・操作の行だけを除く）。知らない形の見出しは、今までの
+//   表のまま全部を出す（`kind: "table"`）
+// - Rust の書き方（engine.rs の `vault_lines`・`device_lines`・`forget_prompt_text`・`caller_lines`・
+//   `ConfirmText::unlock`・`ConfirmText::extension_unlock`）を変えたら、ここも直す。見本は
+//   screens.fixture.json（Rust のテストが書き出し、食い違えば落ちる）
+// - 高機密の判定（`isSensitive`）と表への分け方（`groupRows`）は body.ts のまま使う
+
+import { type BodyRow, groupRows, isSensitive, parseRow } from "./body";
+
+/** 1 文の一部。`strong` は太字、`mark` は高機密の琥珀の印。 */
+export type Segment = { text: string; strong?: boolean; mark?: boolean };
+
+/** ［詳細］の 1 行。`tag` は値の出どころ（WSL 側の申告か、Windows 側で確かめたか）。 */
+export type DetailRow = {
+  label: string;
+  value: string;
+  tag?: "declared" | "verified";
+  /** 値を等幅で出す（コマンド、ID）。 */
+  code?: boolean;
+};
+
+/** つながりの左右のアイコン。 */
+export type Flow = { caller: "terminal" | "extension"; target: "vault" | "key" };
+
+export type Screen =
+  | {
+      kind: "flow";
+      heading: string;
+      sensitive: boolean;
+      flow: Flow;
+      sentence: Segment[];
+      /** 拡張の解錠の受取先の指紋（畳まない）。 */
+      fingerprint: string | null;
+      details: DetailRow[];
+      /** 時間付きの承認の範囲の 1 行。 */
+      scope: string | null;
+    }
+  | { kind: "table"; heading: string; sensitive: boolean; groups: BodyRow[][] };
+
+export type ShowView = { heading: string; lines: readonly string[] };
+
+const SUBJECT = "プログラム";
+const CALLER = "呼び出し元（WSL 側の申告・未確認）";
+const INTENT = "理由（申告）";
+const PEER = "接続元（Windows 側で確認）";
+const FINGERPRINT = "受取先の指紋";
+const UNLOCK_AGENT_TOO = "常駐エージェントも解錠します";
+
+type Field = { label: string; value: string };
+
+/** 行を「名前: 値」と文に分け、時間付きの範囲の行（「［…］を選ぶと: …」）を抜き出す。 */
+function split(lines: readonly string[]): { fields: Field[]; texts: string[]; scope: string | null } {
+  const fields: Field[] = [];
+  const texts: string[] = [];
+  let scope: string | null = null;
+  for (const line of lines) {
+    if (line.trim() === "") {
+      continue;
+    }
+    const row = parseRow(line);
+    if (row.kind === "text") {
+      texts.push(row.text);
+    } else if (row.label.startsWith("［") && row.label.endsWith("を選ぶと")) {
+      // 「［5 分間承認］を選ぶと: 5 分間、この Vault の…」の値の頭の時間は、ボタンの名前と重なるので外す
+      const duration = /^［(.+)承認］を選ぶと$/.exec(row.label)?.[1];
+      const value =
+        duration !== undefined && row.value.startsWith(`${duration}、`)
+          ? row.value.slice(duration.length + 1)
+          : row.value;
+      scope = `${row.label}: ${value}`;
+    } else {
+      fields.push({ label: row.label, value: row.value });
+    }
+  }
+  return { fields, texts, scope };
+}
+
+/** 呼び出し元・理由・接続元の行を［詳細］の行にする。ほかの行はそのまま。 */
+function detailOf(f: Field, codeLabels: readonly string[]): DetailRow[] {
+  switch (f.label) {
+    case CALLER: {
+      // `pid N / コマンド`・`pid N`・`コマンド`・`不明（申告なし）`（engine.rs の caller_lines）
+      const m = /^pid (\d+)(?: \/ (.+))?$/.exec(f.value);
+      if (m === null) {
+        return [{ label: "呼び出し元", value: f.value, tag: "declared", code: !f.value.startsWith("不明") }];
+      }
+      const rows: DetailRow[] = [];
+      if (m[2] !== undefined) {
+        rows.push({ label: "コマンド", value: m[2], tag: "declared", code: true });
+      }
+      rows.push({ label: "WSL 側の pid", value: m[1] ?? "", tag: "declared" });
+      return rows;
+    }
+    case INTENT:
+      return [{ label: "理由", value: f.value, tag: "declared" }];
+    case PEER:
+      return [{ label: "接続元", value: f.value, tag: "verified" }];
+    default:
+      return [{ label: f.label, value: f.value, code: codeLabels.includes(f.label) }];
+  }
+}
+
+/** 呼び出し元・理由・接続元は、そのほかの行のあとに、この順で並べる。 */
+function details(fields: Field[], skip: readonly string[], codeLabels: readonly string[]): DetailRow[] {
+  const order = (f: Field) => [CALLER, INTENT, PEER].indexOf(f.label);
+  const own = fields.filter((f) => !skip.includes(f.label) && order(f) < 0);
+  const caller = fields.filter((f) => order(f) >= 0).sort((a, b) => order(a) - order(b));
+  // 申告（コマンド・理由）を先に、確かめた接続元を最後に
+  return [...caller.filter((f) => f.label !== PEER), ...own, ...caller.filter((f) => f.label === PEER)].flatMap(
+    (f) => detailOf(f, codeLabels),
+  );
+}
+
+const value = (fields: Field[], label: string) => fields.find((f) => f.label === label)?.value;
+
+/** 画面の形を決める。 */
+export function screenOf(view: ShowView): Screen {
+  const sensitive = isSensitive(view.heading);
+  const { fields, texts, scope } = split(view.lines);
+  const table = (): Screen => ({ kind: "table", heading: view.heading, sensitive, groups: groupRows(view.lines) });
+
+  // Vault の操作（engine.rs の vault_lines）：「(高機密 )Vault の(種別の)操作を承認しますか」
+  const vault = /^(?:高機密 )?Vault の(.+)を承認しますか$/.exec(view.heading);
+  if (vault?.[1] !== undefined && texts.length === 0) {
+    const what = vault[1];
+    const name = value(fields, "Vault");
+    const op = value(fields, "操作");
+    if (name === undefined) {
+      return table();
+    }
+    // 「アイテムの読み取り」なら見出しは「読み取りの承認」。「鍵の保存」はそのまま
+    const short = op !== undefined && what.endsWith(op) ? op : what;
+    const skip = ["Vault", ...(op !== undefined && what.endsWith(op) ? ["操作"] : [])];
+    return {
+      kind: "flow",
+      heading: `${short}の承認`,
+      sensitive,
+      flow: { caller: "terminal", target: "vault" },
+      sentence: [
+        { text: `${SUBJECT}が ` },
+        sensitive ? { text: name, mark: true } : { text: name, strong: true },
+        { text: ` の${what}を要求しています` },
+      ],
+      fingerprint: null,
+      details: details(fields, skip, ["アイテム", "鍵"]),
+      scope,
+    };
+  }
+
+  // CLI の端末鍵の操作（engine.rs の device_lines）：「端末鍵…を承認しますか」
+  const device = /^(端末鍵.+)を承認しますか$/.exec(view.heading);
+  if (device?.[1] !== undefined && texts.length === 0) {
+    const what = device[1];
+    const op = value(fields, "操作");
+    return {
+      kind: "flow",
+      heading: `${what}の承認`,
+      sensitive,
+      flow: { caller: "terminal", target: "key" },
+      sentence: [{ text: `${SUBJECT}が ` }, { text: what, strong: true }, { text: "を要求しています" }],
+      fingerprint: null,
+      details: details(fields, op !== undefined && what.endsWith(op) ? ["操作"] : [], ["端末鍵の ID", "鍵"]),
+      scope,
+    };
+  }
+
+  // 預けた鍵の削除（engine.rs の forget_prompt_text）
+  if (view.heading === "預けた鍵の削除を承認しますか" && texts.length === 0) {
+    const count = value(fields, "消す鍵の数");
+    if (count === undefined) {
+      return table();
+    }
+    return {
+      kind: "flow",
+      heading: "鍵の削除の承認",
+      sensitive,
+      flow: { caller: "terminal", target: "key" },
+      sentence: [{ text: `${SUBJECT}が 鍵 ` }, { text: `${count} 件`, strong: true }, { text: "の削除を要求しています" }],
+      fingerprint: null,
+      details: details(fields, ["消す鍵の数"], ["鍵"]),
+      scope,
+    };
+  }
+
+  // 常駐エージェントだけの解錠（ConfirmText::unlock。本文は無い）
+  if (view.heading === "エージェントを解錠しますか" && fields.length === 0 && texts.length === 0) {
+    return {
+      kind: "flow",
+      heading: "常駐エージェントの解錠",
+      sensitive: false,
+      flow: { caller: "terminal", target: "vault" },
+      sentence: [{ text: `${SUBJECT}が ` }, { text: "常駐エージェント", strong: true }, { text: "の解錠を要求しています" }],
+      fingerprint: null,
+      details: [],
+      scope,
+    };
+  }
+
+  // ブラウザ拡張への鍵の受け渡し（ConfirmText::extension_unlock）
+  const passing = fields.find((f) => /^渡す Vault（\d+ 件）$/.test(f.label));
+  const fingerprint = value(fields, FINGERPRINT);
+  if (
+    view.heading === "ブラウザ拡張を解錠しますか" &&
+    passing !== undefined &&
+    fingerprint !== undefined &&
+    texts.every((t) => t === UNLOCK_AGENT_TOO)
+  ) {
+    const count = Number(/（(\d+) 件）/.exec(passing.label)?.[1] ?? "0");
+    const names = passing.value.split("、");
+    // 2 件までは名前を並べ、3 件からは件数にする（名前の一覧は［詳細］）
+    const listed = count <= 2 && names.length === count;
+    const target: Segment[] = listed
+      ? names.flatMap((n, i) => [...(i > 0 ? [{ text: " と " }] : []), { text: n, strong: true }])
+      : [{ text: `Vault ${count} 件`, strong: true }];
+    const rows: DetailRow[] = [{ label: "Vault", value: `${passing.value}（${count} 件）` }];
+    if (texts.length > 0) {
+      rows.push({ label: "常駐エージェント", value: "解錠する" });
+    }
+    for (const f of fields) {
+      if (f !== passing && f.label !== FINGERPRINT) {
+        rows.push({ label: f.label, value: f.value });
+      }
+    }
+    return {
+      kind: "flow",
+      heading: "ブラウザ拡張の解錠",
+      sensitive: false,
+      flow: { caller: "extension", target: "vault" },
+      sentence: [{ text: `${SUBJECT}が ` }, ...target, { text: listed ? " の鍵を要求しています" : "の鍵を要求しています" }],
+      fingerprint,
+      details: rows,
+      scope,
+    };
+  }
+
+  return table();
+}

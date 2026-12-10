@@ -1,0 +1,150 @@
+import fixture from "./screens.fixture.json";
+import { type Screen, type ShowView, screenOf } from "./screen";
+
+// 見本は Rust のテスト（engine.rs の approval_screen_fixture_matches_the_confirm_texts）が書き出したもの
+const views = fixture as Record<string, ShowView>;
+
+function view(name: string): ShowView {
+  const v = views[name];
+  if (v === undefined) {
+    throw new Error(`見本に ${name} がありません`);
+  }
+  return v;
+}
+
+function flow(name: string): Extract<Screen, { kind: "flow" }> {
+  const s = screenOf(view(name));
+  if (s.kind !== "flow") {
+    throw new Error(`${name} がつながりの形になりません`);
+  }
+  return s;
+}
+
+const sentence = (s: Extract<Screen, { kind: "flow" }>) => s.sentence.map((p) => p.text).join("");
+
+describe("screenOf", () => {
+  it("通常の読み取り：短い見出しと、確かめた値だけの 1 文。申告は［詳細］に印付きで出す", () => {
+    const s = flow("normal");
+    expect(s.heading).toBe("読み取りの承認");
+    expect(s.sensitive).toBe(false);
+    expect(sentence(s)).toBe("プログラムが dev のアイテムの読み取りを要求しています");
+    expect(s.sentence.find((p) => p.text === "dev")).toEqual({ text: "dev", strong: true });
+    expect(s.details).toEqual([
+      { label: "コマンド", value: "serk read dev/github-token", tag: "declared", code: true },
+      { label: "WSL 側の pid", value: "31337", tag: "declared" },
+      { label: "理由", value: "GitHub の API の動作確認", tag: "declared" },
+      { label: "アイテム", value: "0f8c2d1e", code: true },
+      { label: "ポリシー", value: "未承認", code: false },
+      { label: "接続元", value: "pid 4242", tag: "verified" },
+    ]);
+    expect(s.scope).toBeNull();
+  });
+
+  it("1 文と見出しには、WSL 側の申告（コマンド・理由・WSL の pid）を入れない", () => {
+    for (const name of ["normal", "sensitive", "store", "device", "forget", "extension", "unlock"]) {
+      const s = flow(name);
+      const text = `${s.heading} ${sentence(s)}`;
+      for (const declared of ["serk", "31337", "31338", "31339", "マイグレーション", "GitHub", "ログアウト", "WSL"]) {
+        expect(text, name).not.toContain(declared);
+      }
+    }
+  });
+
+  it("高機密の読み取り：琥珀の印を付け、時間付きの範囲の 1 行を残す", () => {
+    const s = flow("sensitive");
+    expect(s.heading).toBe("読み取りの承認");
+    expect(s.sensitive).toBe(true);
+    expect(s.sentence.find((p) => p.text === "本番（prod）")).toEqual({ text: "本番（prod）", mark: true });
+    expect(s.scope).toBe(
+      "［5 分間承認］を選ぶと: この Vault の読み取り（ほかの接続からの要求にも適用）",
+    );
+    expect(s.details.map((r) => r.label)).toEqual(["コマンド", "WSL 側の pid", "理由", "アイテム", "接続元"]);
+  });
+
+  it("鍵の保存：見出しは操作の名前、操作の行は［詳細］に残す", () => {
+    const s = flow("store");
+    expect(s.heading).toBe("鍵の保存の承認");
+    expect(s.sensitive).toBe(true);
+    expect(sentence(s)).toBe("プログラムが 本番（prod） の鍵の保存を要求しています");
+    expect(s.details).toContainEqual({ label: "操作", value: "エージェントに Vault の鍵を保存", code: false });
+    expect(s.details).toContainEqual({ label: "呼び出し元", value: "不明（申告なし）", tag: "declared", code: false });
+  });
+
+  it("拡張の解錠：主語は確かめていないので「プログラム」。指紋は畳まない", () => {
+    const s = flow("extension");
+    expect(s.heading).toBe("ブラウザ拡張の解錠");
+    expect(sentence(s)).toBe("プログラムが dev と personal の鍵を要求しています");
+    expect(s.fingerprint).toBe("d19b f3f0 8278 2c87");
+    expect(s.details).toEqual([
+      { label: "Vault", value: "dev、personal（2 件）" },
+      { label: "常駐エージェント", value: "解錠する" },
+    ]);
+  });
+
+  it("拡張の解錠：3 件からは件数にする", () => {
+    const s = screenOf({
+      heading: "ブラウザ拡張を解錠しますか",
+      lines: ["渡す Vault（3 件）: a、b、c", "受取先の指紋: 0000 0000 0000 0000"],
+    });
+    expect(s.kind === "flow" && sentence(s)).toBe("プログラムが Vault 3 件の鍵を要求しています");
+  });
+
+  it("常駐エージェントだけの解錠・鍵の削除・端末鍵も、同じ形にする", () => {
+    const unlock = flow("unlock");
+    expect(unlock.heading).toBe("常駐エージェントの解錠");
+    expect(unlock.details).toEqual([]);
+    const forget = flow("forget");
+    expect(forget.heading).toBe("鍵の削除の承認");
+    expect(sentence(forget)).toBe("プログラムが 鍵 2 件の削除を要求しています");
+    expect(forget.details.map((r) => r.label)).toEqual([
+      "コマンド",
+      "WSL 側の pid",
+      "理由",
+      "承認が要る Vault",
+      "鍵",
+      "操作",
+      "接続元",
+    ]);
+    const device = flow("device");
+    expect(device.heading).toBe("端末鍵での復号の承認");
+    expect(device.flow.target).toBe("key");
+    expect(device.details.map((r) => r.label)).not.toContain("操作");
+  });
+
+  it("知らない形（ポリシーの承認など）は、見出しも行もそのまま表で出す", () => {
+    const s = screenOf(view("policy"));
+    expect(s.kind).toBe("table");
+    expect(s.heading).toBe(view("policy").heading);
+  });
+
+  it("見本の行は、1 文と重なる Vault・操作のほかは全部［詳細］か 1 文か指紋か範囲に出る", () => {
+    for (const [name, v] of Object.entries(views)) {
+      const s = screenOf(v);
+      if (s.kind !== "flow") {
+        continue;
+      }
+      const shown = [
+        sentence(s),
+        s.fingerprint ?? "",
+        s.scope ?? "",
+        ...s.details.map((r) => r.value),
+      ].join("\n");
+      for (const line of v.lines.filter((l) => l.trim() !== "")) {
+        const at = line.indexOf(": ");
+        const value = at > 0 ? line.slice(at + 2) : line;
+        if (line.startsWith("Vault: ") || line.startsWith("操作: ") || line === "常駐エージェントも解錠します") {
+          continue;
+        }
+        // 時間付きの範囲の行は、上のテストで確かめる
+        if (line.startsWith("［")) {
+          expect(s.scope, name).not.toBeNull();
+          continue;
+        }
+        // 呼び出し元の申告は、コマンドと pid に分けて出す
+        for (const part of value.replace(/^pid /, "").split(" / ")) {
+          expect(shown, `${name}: ${line}`).toContain(part.replace(/^pid /, ""));
+        }
+      }
+    }
+  });
+});
