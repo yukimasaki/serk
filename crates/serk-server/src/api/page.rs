@@ -132,6 +132,7 @@ mod tests {
             sync_cursor: n,
             created_at: n,
             updated_at: n,
+            account_key_id: Some("f".repeat(32)),
         };
         let deleted = Deleted {
             vault_id: long_id(),

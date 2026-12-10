@@ -41,7 +41,7 @@ const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// パスキーの名前の上限（文字数）。
 const NAME_MAX_CHARS: usize = 100;
 /// 1 つのアカウントに登録できるパスキーの数の上限。
-const MAX_PASSKEYS: i64 = 20;
+pub(crate) const MAX_PASSKEYS: i64 = 20;
 
 const PURPOSE_REGISTER: &str = "register";
 const PURPOSE_STEP_UP: &str = "step_up";
