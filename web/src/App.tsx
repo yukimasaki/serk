@@ -13,6 +13,7 @@ export function App() {
   const api = useMemo(() => new ApiClient(), []);
   const [session, setSession] = useState<VaultSession | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
 
   useEffect(
     () =>
@@ -28,13 +29,14 @@ export function App() {
   return (
     <>
       {session ? (
-        <SignedIn session={session} onLogout={() => setSession(null)} />
+        <SignedIn session={session} loginNotice={loginNotice} onLogout={() => setSession(null)} />
       ) : (
         <AuthScreen
           api={api}
           notice={notice}
-          onLogin={(s) => {
+          onLogin={(s, afterLogin) => {
             setNotice(null);
+            setLoginNotice(afterLogin ?? null);
             setSession(s);
           }}
         />
@@ -44,7 +46,15 @@ export function App() {
   );
 }
 
-function SignedIn({ session, onLogout }: { session: VaultSession; onLogout: () => void }) {
+function SignedIn({
+  session,
+  loginNotice,
+  onLogout,
+}: {
+  session: VaultSession;
+  loginNotice: string | null;
+  onLogout: () => void;
+}) {
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const { autoLockMinutes } = useSettings();
 
@@ -72,5 +82,5 @@ function SignedIn({ session, onLogout }: { session: VaultSession; onLogout: () =
   if (snapshot.locked) {
     return <UnlockScreen session={session} onLogout={logout} />;
   }
-  return <VaultScreen session={session} snapshot={snapshot} onLogout={logout} />;
+  return <VaultScreen session={session} snapshot={snapshot} onLogout={logout} initialNotice={loginNotice} />;
 }

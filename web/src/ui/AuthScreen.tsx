@@ -30,7 +30,8 @@ export function AuthScreen({
 }: {
   api: ApiClient;
   notice: string | null;
-  onLogin: (session: VaultSession) => void;
+  /** `afterLogin` はログインの直後に Vault の画面で出すエラー。 */
+  onLogin: (session: VaultSession, afterLogin?: string) => void;
 }) {
   const [mode, setMode] = useState<Mode>("login");
   const [email, setEmail] = useState("");
@@ -44,6 +45,7 @@ export function AuthScreen({
           email={email}
           onEmailChange={setEmail}
           onLogin={onLogin}
+          showForm={registered}
           onSwitch={() => {
             setRegistered(false);
             setMode("register");
@@ -132,19 +134,22 @@ function LoginForm({
   email,
   onEmailChange,
   onLogin,
+  showForm,
   onSwitch,
   messages,
 }: {
   api: ApiClient;
   email: string;
   onEmailChange: (email: string) => void;
-  onLogin: (session: VaultSession) => void;
+  onLogin: (session: VaultSession, afterLogin?: string) => void;
+  /** 保存したアカウントがあっても、3 つとも入力させる（登録の直後。登録したアカウントでログインするため）。 */
+  showForm: boolean;
   onSwitch: () => void;
   messages?: ReactNode;
 }) {
   const saved = useDeviceAccount();
   /** 保存したアカウントがあっても、利用者が［別のアカウントでログイン］を選んだら、3 つとも入力させる。 */
-  const [otherAccount, setOtherAccount] = useState(false);
+  const [otherAccount, setOtherAccount] = useState(showForm);
   const quick = saved !== null && !otherAccount;
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
@@ -165,10 +170,10 @@ function LoginForm({
       if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
       const session = await VaultSession.login(api, loginEmail, password, key);
-      if (!quick && remember) saveDeviceAccount(loginEmail, key);
+      const saveFailed = !quick && remember && !saveDeviceAccount(loginEmail, key);
       setPassword("");
       setSecretKey("");
-      onLogin(session);
+      onLogin(session, saveFailed ? "この端末に保存できませんでした。" : undefined);
     } catch (err) {
       setError(describeAuthError(err));
       setBusy(false);
@@ -205,7 +210,7 @@ function LoginForm({
         alt={
           <div className="flex flex-wrap justify-center gap-2">
             {quick && (
-              <Button type="button" variant="text" onClick={switchAccount}>
+              <Button type="button" variant="text" disabled={busy} onClick={switchAccount}>
                 別のアカウントでログイン
               </Button>
             )}
@@ -213,6 +218,7 @@ function LoginForm({
               <Button
                 type="button"
                 variant="text"
+                disabled={busy}
                 onClick={() => {
                   setOtherAccount(false);
                   setPassword("");

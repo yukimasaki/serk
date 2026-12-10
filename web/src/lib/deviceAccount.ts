@@ -65,18 +65,16 @@ function readRaw(): string | null {
   }
 }
 
-let cachedRaw: string | null | undefined;
+/** 前に返した値。同じメールアドレスなら同じオブジェクトを返す（Secret Key を含む値はモジュールに残さない）。 */
 let cached: DeviceAccount | null = null;
 const listeners = new Set<() => void>();
 
 /** 保存したアカウント（Secret Key を除く）。無ければ `null`。 */
 export function getDeviceAccount(): DeviceAccount | null {
-  const raw = readRaw();
-  if (raw !== cachedRaw) {
-    cachedRaw = raw;
-    const stored = parse(raw);
-    cached = stored ? { email: stored.email } : null;
-  }
+  const stored = parse(readRaw());
+  const email = stored?.email ?? null;
+  if (stored) stored.secretKey.fill(0);
+  if (email !== (cached?.email ?? null)) cached = email === null ? null : { email };
   return cached;
 }
 
@@ -93,6 +91,7 @@ export function savedSecretKey(email: string): string | null {
   const stored = parse(readRaw());
   if (!stored || stored.email.toLowerCase() !== email.trim().toLowerCase()) return null;
   const bytes = Uint8Array.from(stored.secretKey);
+  stored.secretKey.fill(0);
   try {
     return formatSecretKey(bytes);
   } finally {
