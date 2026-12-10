@@ -1,0 +1,156 @@
+/**
+ * この端末に保存したアカウント（メールアドレスと Secret Key、#167、ADR 0003 の 2-2）。
+ *
+ * - 利用者がログインのときに「この端末に保存」を選んだときだけ置く。消すのは設定の画面の明示の操作だけで、
+ *   ログアウトでは消さない
+ * - 置き場所は localStorage の `serk.deviceAccount`。形は Chrome 拡張の `StoredAccount`
+ *   （`extension/src/core/storage.ts`）にそろえ、`{ v, serverUrl, email, secretKey }`（Secret Key は
+ *   16 バイトを数の配列で）にする。WebUI は配信元と同じ origin のサーバにつなぐので、localStorage は
+ *   サーバの公開 URL ごとに分かれる。`serverUrl` に保存したときの origin を入れ、今の origin と違えば読まない
+ * - マスターパスワード・Master Key・Vault Key・復号した平文は置かない（`vault/session.ts` の冒頭）
+ */
+import { useSyncExternalStore } from "react";
+import { formatSecretKey, parseSecretKey } from "./secretKey";
+
+const STORAGE_KEY = "serk.deviceAccount";
+
+type Stored = {
+  v: 1;
+  /** 保存したときの origin（サーバの公開 URL）。 */
+  serverUrl: string;
+  email: string;
+  /** Secret Key（16 バイトを数の配列で）。 */
+  secretKey: number[];
+};
+
+/** 画面に渡す形。Secret Key は含めない（使う直前に `savedSecretKey` で読む）。 */
+export type DeviceAccount = { email: string };
+
+function storage(): Storage | null {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function currentOrigin(): string {
+  return globalThis.location?.origin ?? "";
+}
+
+function isByteArray(value: unknown, length: number): value is number[] {
+  return Array.isArray(value) && value.length === length && value.every((b) => Number.isInteger(b) && b >= 0 && b <= 255);
+}
+
+/** 読んだ値の形を確かめる。違えば `null`（壊れた値・ほかの origin の値は使わない）。 */
+function parse(raw: string | null): Stored | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as Record<string, unknown> | null;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+    if (value.v !== 1 || value.serverUrl !== currentOrigin()) return null;
+    if (typeof value.email !== "string" || value.email === "") return null;
+    if (!isByteArray(value.secretKey, 16)) return null;
+    return value as unknown as Stored;
+  } catch {
+    return null;
+  }
+}
+
+function readRaw(): string | null {
+  try {
+    return storage()?.getItem(STORAGE_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+let cachedRaw: string | null | undefined;
+let cached: DeviceAccount | null = null;
+const listeners = new Set<() => void>();
+
+/** 保存したアカウント（Secret Key を除く）。無ければ `null`。 */
+export function getDeviceAccount(): DeviceAccount | null {
+  const raw = readRaw();
+  if (raw !== cachedRaw) {
+    cachedRaw = raw;
+    const stored = parse(raw);
+    cached = stored ? { email: stored.email } : null;
+  }
+  return cached;
+}
+
+/** メールアドレスが保存したアカウントと同じか（大文字と小文字を区別しない）。 */
+export function isDeviceAccount(account: DeviceAccount | null, email: string): boolean {
+  return account !== null && account.email.toLowerCase() === email.trim().toLowerCase();
+}
+
+/**
+ * 保存した Secret Key を、ログインとロックの解除に渡す表記で返す。`email` のアカウントのものが無ければ `null`。
+ * 呼ぶ前に `loadWasm()` で WASM を読み込んでおくこと。
+ */
+export function savedSecretKey(email: string): string | null {
+  const stored = parse(readRaw());
+  if (!stored || stored.email.toLowerCase() !== email.trim().toLowerCase()) return null;
+  const bytes = Uint8Array.from(stored.secretKey);
+  try {
+    return formatSecretKey(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+/**
+ * メールアドレスと Secret Key をこの端末に保存する。ほかのアカウントを保存していれば置き換える。
+ * 保存できなければ（プライベートブラウズなど）`false`。呼ぶ前に `loadWasm()` で WASM を読み込んでおくこと。
+ */
+export function saveDeviceAccount(email: string, secretKeyText: string): boolean {
+  const bytes = parseSecretKey(secretKeyText);
+  if (!bytes) return false;
+  const stored: Stored = { v: 1, serverUrl: currentOrigin(), email: email.trim(), secretKey: Array.from(bytes) };
+  bytes.fill(0);
+  try {
+    const s = storage();
+    if (!s) return false;
+    s.setItem(STORAGE_KEY, JSON.stringify(stored));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    stored.secretKey.fill(0);
+    notify();
+  }
+}
+
+/** この端末の保存を消す。 */
+export function forgetDeviceAccount(): void {
+  try {
+    storage()?.removeItem(STORAGE_KEY);
+  } catch {
+    // 消せない（保存もできない環境）。
+  }
+  notify();
+}
+
+function notify(): void {
+  for (const l of listeners) l();
+}
+
+/** ほかのタブで保存・削除したら（`storage` イベント）知らせる。 */
+function onStorage(event: StorageEvent): void {
+  if (event.key !== STORAGE_KEY && event.key !== null) return;
+  notify();
+}
+
+function subscribe(listener: () => void): () => void {
+  if (listeners.size === 0) globalThis.addEventListener?.("storage", onStorage);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) globalThis.removeEventListener?.("storage", onStorage);
+  };
+}
+
+export function useDeviceAccount(): DeviceAccount | null {
+  return useSyncExternalStore(subscribe, getDeviceAccount);
+}

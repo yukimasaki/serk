@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEven
 import { Button } from "@/components/m3e/button";
 import { NativeSelect, NativeSelectOption } from "@/components/m3e/native-select";
 import { clipboardGuard, clipboardReadPermission } from "../lib/clipboard";
+import { forgetDeviceAccount, useDeviceAccount } from "../lib/deviceAccount";
 import { AUTO_LOCK_CHOICES, CLIPBOARD_CLEAR_CHOICES, updateSettings, useSettings } from "../lib/settings";
 import { UserError, describeAuthError, normalizeSecretKey, type VaultSession } from "../vault/session";
 import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
@@ -95,6 +96,7 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
         </SettingsRow>
         <ClipboardReadRow />
         <EmergencyKitRow session={session} />
+        <DeviceAccountRow />
         <SettingsRow label="ライセンス">
           {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
           <a
@@ -108,6 +110,29 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
         </SettingsRow>
       </div>
     </section>
+  );
+}
+
+/**
+ * この端末に保存したアカウント（メールアドレスと Secret Key）。保存していなければ出さない。
+ * 消すのはこの操作だけで、ログアウトでは消さない。
+ */
+function DeviceAccountRow() {
+  const saved = useDeviceAccount();
+  const labelId = useId();
+  if (!saved) return null;
+
+  const forget = () => {
+    if (!window.confirm(`${saved.email} の Secret Key をこの端末から削除しますか？`)) return;
+    forgetDeviceAccount();
+  };
+
+  return (
+    <SettingsRow label="この端末に保存" labelId={labelId} note={saved.email}>
+      <Button variant="tonal" size="sm" aria-describedby={labelId} onClick={forget}>
+        削除
+      </Button>
+    </SettingsRow>
   );
 }
 

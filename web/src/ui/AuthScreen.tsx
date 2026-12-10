@@ -5,6 +5,7 @@ import { Card } from "@/components/m3e/card";
 import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
 import { ApiError, type ApiClient } from "../api/client";
+import { isDeviceAccount, saveDeviceAccount, savedSecretKey, useDeviceAccount } from "../lib/deviceAccount";
 import { loadWasm } from "../wasm";
 import {
   VaultSession,
@@ -15,6 +16,7 @@ import {
   newSecretKey,
   registerAccount,
   RegistrationNotSentError,
+  UserError,
 } from "../vault/session";
 import { CopyButton } from "./CopyButton";
 import { PrintCancelledError, PrintNotOpenedError, printEmergencyKit } from "./EmergencyKit";
@@ -140,19 +142,30 @@ function LoginForm({
   onSwitch: () => void;
   messages?: ReactNode;
 }) {
+  const saved = useDeviceAccount();
+  /** 保存したアカウントがあっても、利用者が［別のアカウントでログイン］を選んだら、3 つとも入力させる。 */
+  const [otherAccount, setOtherAccount] = useState(false);
+  const quick = saved !== null && !otherAccount;
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
+  const [remember, setRemember] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleId = useId();
+  const rememberId = useId();
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
+      await loadWasm();
+      const loginEmail = quick ? saved.email : email.trim();
+      const key = quick ? savedSecretKey(saved.email) : secretKey;
+      if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
-      const session = await VaultSession.login(api, email.trim(), password, secretKey);
+      const session = await VaultSession.login(api, loginEmail, password, key);
+      if (!quick && remember) saveDeviceAccount(loginEmail, key);
       setPassword("");
       setSecretKey("");
       onLogin(session);
@@ -162,19 +175,44 @@ function LoginForm({
     }
   };
 
+  const switchAccount = () => {
+    setOtherAccount(true);
+    setPassword("");
+    setError(null);
+  };
+
   return (
     <form className={formClass} onSubmit={submit} aria-labelledby={titleId}>
       <FormTitle id={titleId}>ログイン</FormTitle>
       {messages}
-      <EmailInput value={email} onChange={onEmailChange} />
+      {quick ? (
+        <AccountBadge email={saved.email} />
+      ) : (
+        <EmailInput value={email} onChange={onEmailChange} />
+      )}
       <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
-      <SecretKeyInput value={secretKey} onChange={setSecretKey} />
+      {!quick && (
+        <>
+          <SecretKeyInput value={secretKey} onChange={setSecretKey} />
+          <label htmlFor={rememberId} className="flex cursor-pointer items-center gap-4 py-2 pl-[11px] text-body-large">
+            <Checkbox id={rememberId} checked={remember} onCheckedChange={(checked) => setRemember(checked)} />
+            この端末に保存
+          </label>
+        </>
+      )}
       {error && <ErrorMessage>{error}</ErrorMessage>}
       <FormActions
         alt={
-          <Button type="button" variant="text" onClick={onSwitch}>
-            アカウントを作成
-          </Button>
+          <div className="flex flex-wrap justify-center gap-2">
+            {quick && (
+              <Button type="button" variant="text" onClick={switchAccount}>
+                別のアカウントでログイン
+              </Button>
+            )}
+            <Button type="button" variant="text" onClick={onSwitch}>
+              アカウントを作成
+            </Button>
+          </div>
         }
       >
         <Button type="submit" className="w-full" disabled={busy}>
@@ -182,6 +220,21 @@ function LoginForm({
         </Button>
       </FormActions>
     </form>
+  );
+}
+
+/** 保存したアカウント・ロック中のアカウントの表示（頭文字とメールアドレス）。 */
+function AccountBadge({ email }: { email: string }) {
+  return (
+    <div className="mb-2 flex items-center gap-3">
+      <span
+        aria-hidden="true"
+        className="grid size-10 shrink-0 place-items-center rounded-full bg-primary-container text-title-medium text-on-primary-container uppercase"
+      >
+        {email.slice(0, 1)}
+      </span>
+      <span className="min-w-0 truncate text-title-medium">{email}</span>
+    </div>
   );
 }
 
@@ -512,6 +565,8 @@ function RegisterFlow({
 
 export function UnlockScreen({ session, onLogout }: { session: VaultSession; onLogout: () => void }) {
   const { lockReason } = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  // この端末に保存したアカウントなら、Secret Key を聞かない。
+  const keySaved = isDeviceAccount(useDeviceAccount(), session.email);
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -523,7 +578,10 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
     setBusy(true);
     setError(null);
     try {
-      await session.unlock(password, secretKey);
+      await loadWasm();
+      const key = keySaved ? savedSecretKey(session.email) : secretKey;
+      if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
+      await session.unlock(password, key);
     } catch (err) {
       setError(describeAuthError(err));
       setBusy(false);
@@ -536,18 +594,10 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
         <h1 id={titleId} className="sr-only">
           ロック中
         </h1>
-        <div className="mb-2 flex items-center gap-3">
-          <span
-            aria-hidden="true"
-            className="grid size-10 shrink-0 place-items-center rounded-full bg-primary-container text-title-medium text-on-primary-container uppercase"
-          >
-            {session.email.slice(0, 1)}
-          </span>
-          <span className="min-w-0 truncate text-title-medium">{session.email}</span>
-        </div>
+        <AccountBadge email={session.email} />
         {lockReason && <InfoMessage>{lockReason}</InfoMessage>}
         <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
-        <SecretKeyInput value={secretKey} onChange={setSecretKey} />
+        {!keySaved && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
         {error && <ErrorMessage>{error}</ErrorMessage>}
         <FormActions
           alt={

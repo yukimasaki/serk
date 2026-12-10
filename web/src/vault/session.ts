@@ -4,7 +4,10 @@
  * - 鍵は Web Worker の WASM の `Keyring` の中にだけある（`RemoteKeyring` が呼び出しを送る）。
  *   鍵の導出・暗号化・復号は Worker で行うので、画面のスレッドは止まらない。ロックとログアウトでは
  *   鍵束をゼロ化して捨て、復号した平文（Vault の名前、アイテム）もメモリから外す
- * - 平文や鍵を Web Storage・IndexedDB に置かない。リロードすればログインからやり直しになる
+ * - 平文や鍵を Web Storage・IndexedDB に置かない。リロードすればログインからやり直しになる。
+ *   例外は Secret Key だけで、利用者がログインのときに「この端末に保存」を選んだら、メールアドレスと
+ *   一緒に localStorage に置く（`lib/deviceAccount.ts`、ADR 0003 の 2-2）。マスターパスワード・Master Key・
+ *   Vault Key・復号した平文は、どこにも置かない
  * - 同期は `GET /api/v1/sync` を `has_more` が `false` になるまで呼び、各ページで
  *   `deleted` → `vaults` → `items` の順に当てる。応答に継続トークン（`continuation`）があれば、
  *   続きのページで送る。410 を受けたら全件を取り直し、取り直しの途中の 410 では最初から
