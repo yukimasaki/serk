@@ -16,6 +16,12 @@ pub const DEFAULT_ITEM_REVISION_LIMIT: u32 = 20;
 
 /// ゴミ箱の既定の保持期間（ADR 0008）。
 pub const DEFAULT_TRASH_RETENTION_DAYS: u64 = 30;
+/// アカウントごとのアイテムの数の上限の既定（#192）。ほかのパスワードマネージャから数千件を
+/// 取り込んでも十分に余る数にしてある。
+pub const DEFAULT_ACCOUNT_ITEM_LIMIT: u64 = 100_000;
+/// アカウントごとに保存できる暗号文の大きさの上限の既定（MiB、#192）。ログインのアイテムの暗号文は
+/// 1 件数 KB なので、1 万件のアイテムに履歴を 20 世代ずつ持っても収まる。
+pub const DEFAULT_ACCOUNT_STORAGE_LIMIT_MIB: u64 = 1024;
 
 /// 差分同期の削除記録の既定の保持期間（ADR 0009）。
 pub const DEFAULT_TOMBSTONE_RETENTION_DAYS: u64 = 90;
@@ -46,6 +52,10 @@ impl Config {
     /// - `SERK_BEHIND_TLS_PROXY`：`1` / `true` なら、ループバック以外での待ち受けを許す
     /// - `SERK_ITEM_REVISION_LIMIT`：アイテムごとの履歴の世代数（既定 20）
     /// - `SERK_TRASH_RETENTION_DAYS`：ゴミ箱の保持日数（既定 30、`0` で自動削除しない）
+    /// - `SERK_ACCOUNT_ITEM_LIMIT`：アカウントごとのアイテムの数の上限（ゴミ箱のものを含む。
+    ///   既定 100000、`0` で上限なし）
+    /// - `SERK_ACCOUNT_STORAGE_LIMIT_MIB`：アカウントごとに保存できる暗号文の大きさの上限（MiB。
+    ///   Vault・アイテム・ゴミ箱・履歴の合計。既定 1024、`0` で上限なし）
     /// - `SERK_TOMBSTONE_RETENTION_DAYS`：差分同期の削除記録の保持日数（既定 90、`0` で消さない）
     /// - `SERK_MAX_CONCURRENT_KDF`：登録・ログインの鍵検証を同時に計算する数（既定 4）
     /// - `SERK_KDF_MEMORY_BUDGET_MIB`：登録・ログインの鍵検証の作業領域に使ってよいメモリの合計
@@ -108,6 +118,21 @@ impl Config {
         }
         if let Some(days) = get("SERK_TRASH_RETENTION_DAYS") {
             settings.trash_retention = days_or_never("SERK_TRASH_RETENTION_DAYS", &days)?;
+        }
+        if let Some(n) = get("SERK_ACCOUNT_ITEM_LIMIT") {
+            settings.account_item_limit = n
+                .trim()
+                .parse()
+                .with_context(|| format!("SERK_ACCOUNT_ITEM_LIMIT の値が不正です: {n}"))?;
+        }
+        if let Some(mib) = get("SERK_ACCOUNT_STORAGE_LIMIT_MIB") {
+            settings.account_storage_limit_bytes = mib
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(1024 * 1024))
+                .filter(|n| i64::try_from(*n).is_ok())
+                .with_context(|| format!("SERK_ACCOUNT_STORAGE_LIMIT_MIB の値が不正です: {mib}"))?;
         }
         if let Some(days) = get("SERK_TOMBSTONE_RETENTION_DAYS") {
             settings.tombstone_retention = days_or_never("SERK_TOMBSTONE_RETENTION_DAYS", &days)?;
@@ -327,6 +352,10 @@ pub struct Settings {
     pub master_cost_range: KdfCostRange,
     /// アイテムごとに保持する履歴の世代数。
     pub item_revision_limit: u32,
+    /// アカウントごとのアイテムの数の上限（ゴミ箱のものを含む）。`0` なら上限なし（`api::quota`）。
+    pub account_item_limit: u64,
+    /// アカウントごとに保存できる暗号文のバイト数の上限。`0` なら上限なし（`api::quota`）。
+    pub account_storage_limit_bytes: u64,
     pub access_token_ttl: Duration,
     pub refresh_token_ttl: Duration,
     /// 連続でログインに失敗してよい回数。超えたら `login_lockout` のあいだ 429 を返す。
@@ -432,6 +461,8 @@ impl Default for Settings {
             base_cost_range: BASE_COST_RANGE,
             master_cost_range: MASTER_COST_RANGE,
             item_revision_limit: DEFAULT_ITEM_REVISION_LIMIT,
+            account_item_limit: DEFAULT_ACCOUNT_ITEM_LIMIT,
+            account_storage_limit_bytes: DEFAULT_ACCOUNT_STORAGE_LIMIT_MIB * 1024 * 1024,
             access_token_ttl: Duration::from_secs(15 * 60),
             refresh_token_ttl: Duration::from_secs(30 * 24 * 60 * 60),
             login_max_failures: 5,
@@ -626,6 +657,44 @@ mod tests {
             );
         }
         assert!(Config::from_lookup(lookup(&[("SERK_MAX_CONCURRENT_KDF", "0")])).is_err());
+    }
+
+    #[test]
+    fn reads_account_limits() {
+        let config = Config::from_lookup(lookup(&[])).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.settings.account_item_limit, 100_000);
+        assert_eq!(
+            config.settings.account_storage_limit_bytes,
+            1024 * 1024 * 1024
+        );
+        let config = Config::from_lookup(lookup(&[
+            ("SERK_ACCOUNT_ITEM_LIMIT", "500"),
+            ("SERK_ACCOUNT_STORAGE_LIMIT_MIB", "64"),
+        ]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.settings.account_item_limit, 500);
+        assert_eq!(
+            config.settings.account_storage_limit_bytes,
+            64 * 1024 * 1024
+        );
+        let config = Config::from_lookup(lookup(&[
+            ("SERK_ACCOUNT_ITEM_LIMIT", "0"),
+            ("SERK_ACCOUNT_STORAGE_LIMIT_MIB", "0"),
+        ]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.settings.account_item_limit, 0);
+        assert_eq!(config.settings.account_storage_limit_bytes, 0);
+        for (key, bad) in [
+            ("SERK_ACCOUNT_ITEM_LIMIT", "-1"),
+            ("SERK_ACCOUNT_ITEM_LIMIT", "x"),
+            ("SERK_ACCOUNT_STORAGE_LIMIT_MIB", "1.5"),
+            ("SERK_ACCOUNT_STORAGE_LIMIT_MIB", "18446744073709551615"),
+        ] {
+            assert!(
+                Config::from_lookup(lookup(&[(key, bad)])).is_err(),
+                "{key}={bad}"
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod login;
 mod page;
 pub mod passkeys;
 pub mod prf;
+pub mod quota;
 pub mod rotation;
 pub mod scope;
 pub mod sync;

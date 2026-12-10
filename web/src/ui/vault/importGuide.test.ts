@@ -23,6 +23,10 @@ describe("importCommands", () => {
     const lines = importCommands("uHDZb1UW9G1srXDbW9c5AQ").split("\n");
     expect(lines.slice(1)).toEqual([
       "serk status",
+      "serk import 1password --list",
+      "serk import 1password --map '<1Password の保管庫>=uHDZb1UW9G1srXDbW9c5AQ' --ref-map '<対応表のファイル>'",
+      "serk import 1password '<1PUX のファイル>' --list",
+      "serk import 1password '<1PUX のファイル>' --map '<1Password の保管庫>=uHDZb1UW9G1srXDbW9c5AQ' --ref-map '<対応表のファイル>'",
       "serk import bitwarden '<書き出したファイル>' --vault uHDZb1UW9G1srXDbW9c5AQ",
       "serk import env .env --vault uHDZb1UW9G1srXDbW9c5AQ --title '<タイトル>'",
     ]);
@@ -30,6 +34,7 @@ describe("importCommands", () => {
 
   it("Vault が決まっていなければ '<Vault>' にする", () => {
     expect(importCommands(null)).toContain("--vault '<Vault>'");
+    expect(importCommands(null)).toContain("--map '<1Password の保管庫>=<Vault>'");
   });
 
   it("置き換える箇所を引用符で囲まずに < > を書かない", () => {

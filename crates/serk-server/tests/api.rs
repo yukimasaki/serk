@@ -301,6 +301,21 @@ async fn put_item(
     if_match: Option<i64>,
     secret: &str,
 ) -> Res {
+    put_item_at(app, token, vk, vault_id, item_id, if_match, secret, 1).await
+}
+
+/// [`put_item`] を、鍵の世代 `key_epoch` の Vault Key で行う。
+#[allow(clippy::too_many_arguments)]
+async fn put_item_at(
+    app: &TestApp,
+    token: &str,
+    vk: &SymmetricKey,
+    vault_id: &str,
+    item_id: &str,
+    if_match: Option<i64>,
+    secret: &str,
+    key_epoch: i64,
+) -> Res {
     // クライアントの手順：いまの中身を履歴用（版番号は更新前の revision）に暗号化し直し、
     // 新しい中身を次の版番号（更新前の revision + 1）で暗号化して一緒に送る。
     let uri = format!("/api/v1/vaults/{vault_id}/items/{item_id}");
@@ -327,7 +342,7 @@ async fn put_item(
             "encrypted_payload": env.to_string(),
             "revision": next,
             "encrypted_revision": revision.to_string(),
-            "key_epoch": 1,
+            "key_epoch": key_epoch,
         })),
     )
     .await
@@ -1508,6 +1523,7 @@ async fn expired_trash_is_purged_and_synced() {
     let purged = serk_server::api::items::purge_expired_trash(
         &app.pool,
         std::time::Duration::from_secs(30 * 24 * 60 * 60),
+        0,
     )
     .await
     .unwrap();
@@ -1861,10 +1877,12 @@ async fn maintenance_removes_revoked_sessions() {
     let count = |table: &'static str| {
         let pool = app.pool.clone();
         async move {
-            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
-                .fetch_one(&pool)
-                .await
-                .unwrap()
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table}"
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
         }
     };
     assert_eq!(count("sessions").await, 0);
@@ -4552,4 +4570,451 @@ async fn open_server_ignores_invite_codes_and_purges_old_invites() {
         .await
         .unwrap();
     assert_eq!(purged, 1);
+}
+
+// ---- アカウントごとの保存の上限（#192） ----
+
+/// トリガーで持っている量が、テーブルから数え直した量と合うかを確かめる。
+async fn assert_usage_matches_tables(app: &TestApp, email: &str) -> (i64, i64, i64) {
+    let kept: (i64, i64, i64) =
+        sqlx::query_as("SELECT item_count, stored_bytes, staged_bytes FROM users WHERE email = ?")
+            .bind(email)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    let counted: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+             (SELECT count(*) FROM items i WHERE i.user_id = u.id),
+             (SELECT coalesce(sum(v.data_bytes), 0) FROM vaults v WHERE v.user_id = u.id)
+             + (SELECT coalesce(sum(i.payload_bytes), 0) FROM items i WHERE i.user_id = u.id)
+             + (SELECT coalesce(sum(length(CAST(r.encrypted_payload AS BLOB))), 0)
+                FROM item_revisions r JOIN items i ON i.pk = r.item_pk WHERE i.user_id = u.id),
+             (SELECT coalesce(sum(length(CAST(r.wrapped_key AS BLOB))
+                                  + length(CAST(r.encrypted_metadata AS BLOB))), 0)
+                FROM vault_rotations r JOIN vaults v ON v.pk = r.vault_pk WHERE v.user_id = u.id)
+             + (SELECT coalesce(sum(length(CAST(s.encrypted_payload AS BLOB))), 0)
+                FROM vault_rotation_items s JOIN items i ON i.pk = s.item_pk WHERE i.user_id = u.id)
+             + (SELECT coalesce(sum(length(CAST(s.encrypted_payload AS BLOB))), 0)
+                FROM vault_rotation_revisions s JOIN items i ON i.pk = s.item_pk
+                WHERE i.user_id = u.id)
+             + (SELECT coalesce(sum(length(CAST(m.wrapped_key AS BLOB))
+                                    + length(CAST(m.vault_id AS BLOB))
+                                    + length(CAST(m.attempt_id AS BLOB))
+                                    + length(m.master_kdf_salt)), 0)
+                FROM master_kdf_staged_vaults m WHERE m.user_id = u.id)
+         FROM users u WHERE u.email = ?",
+    )
+    .bind(email)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, counted, "保持している量とテーブルの量が違う");
+    kept
+}
+
+fn limited(items: u64, bytes: u64) -> Settings {
+    Settings {
+        account_item_limit: items,
+        account_storage_limit_bytes: bytes,
+        ..Settings::for_tests()
+    }
+}
+
+async fn purge(app: &TestApp, token: &str, vault_id: &str, item_id: &str) -> Res {
+    let version = item_version(app, token, vault_id, item_id).await;
+    app.call(
+        Method::DELETE,
+        &format!("/api/v1/vaults/{vault_id}/items/{item_id}?purge=true"),
+        Some(token),
+        Some(version),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn item_count_is_limited_per_account_including_trash() {
+    let app = app_with(limited(3, 0)).await;
+    let (c, token) = signup(&app, "count@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for id in ["a", "b", "c"] {
+        let res = create_item(&app, &token, &vk, "v", id, "s").await;
+        assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    }
+    // 上限ちょうどまでは作れ、超える 1 件は断る。書いた分は残らない。
+    let res = create_item(&app, &token, &vk, "v", "d", "s").await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "item_limit_exceeded");
+    assert_eq!(res.body["limit"], 3);
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/vaults/v/items/d",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        assert_usage_matches_tables(&app, "count@example.com")
+            .await
+            .0,
+        3
+    );
+
+    // 上限に達していても、更新はできる（数は増えない）。
+    let v = item_version(&app, &token, "v", "a").await;
+    let res = put_item(&app, &token, &vk, "v", "a", Some(v), "s2").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    // ゴミ箱に入れても数は空かない（ディスクを使い続けるため）。
+    let v = item_version(&app, &token, "v", "a").await;
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/v/items/a",
+            Some(&token),
+            Some(v),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let res = create_item(&app, &token, &vk, "v", "d", "s").await;
+    assert_eq!(res.body["error"], "item_limit_exceeded");
+    // 復元も数を変えないのでできる。
+    let v = item_version(&app, &token, "v", "a").await;
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/v/items/a/restore",
+            Some(&token),
+            Some(v),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    // 完全に削除すると空き、もう 1 件作れる。
+    let res = purge(&app, &token, "v", "a").await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    let res = create_item(&app, &token, &vk, "v", "d", "s").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+
+    // 上限はアカウントごと。ほかのアカウントは影響を受けない。
+    let (c2, token2) = signup(&app, "other@example.com").await;
+    let vk2 = create_vault(&app, &c2, &token2, "v").await;
+    let res = create_item(&app, &token2, &vk2, "v", "a", "s").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    assert_usage_matches_tables(&app, "count@example.com").await;
+    assert_usage_matches_tables(&app, "other@example.com").await;
+}
+
+/// Vault 1 つとアイテム 1 件（作るたびに同じ大きさの暗号文）で使うバイト数を量る。
+async fn bytes_of_vault_and_one_item() -> i64 {
+    let app = app().await;
+    let (c, token) = signup(&app, "measure@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &vk, "v", "a", "s1").await;
+    assert_usage_matches_tables(&app, "measure@example.com")
+        .await
+        .1
+}
+
+#[tokio::test]
+async fn stored_bytes_are_limited_per_account_including_history() {
+    let limit = bytes_of_vault_and_one_item().await;
+    let app = app_with(limited(0, u64::try_from(limit).unwrap())).await;
+    let (c, token) = signup(&app, "bytes@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    // 上限ちょうどまでは保存できる。
+    let res = create_item(&app, &token, &vk, "v", "a", "s1").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    assert_eq!(
+        assert_usage_matches_tables(&app, "bytes@example.com")
+            .await
+            .1,
+        limit
+    );
+
+    // 超える作成は断る。
+    let res = create_item(&app, &token, &vk, "v", "b", "s1").await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "storage_limit_exceeded");
+    assert_eq!(res.body["limit"], limit);
+    // 更新は履歴を 1 世代増やすので、同じ大きさの中身でも断る（履歴も数える）。
+    let v = item_version(&app, &token, "v", "a").await;
+    let res = put_item(&app, &token, &vk, "v", "a", Some(v), "s2").await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "storage_limit_exceeded");
+    // 断った更新は何も残さない。
+    assert_eq!(item_version(&app, &token, "v", "a").await, v);
+    assert_eq!(
+        assert_usage_matches_tables(&app, "bytes@example.com")
+            .await
+            .1,
+        limit
+    );
+
+    // 完全に削除すると空き、もう一度保存できる。
+    let res = purge(&app, &token, "v", "a").await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    let res = create_item(&app, &token, &vk, "v", "b", "s1").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    assert_usage_matches_tables(&app, "bytes@example.com").await;
+}
+
+#[tokio::test]
+async fn concurrent_creates_do_not_pass_the_limit() {
+    let app = app_with(limited(5, 0)).await;
+    let (c, token) = signup(&app, "race@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let generation = vault_info(&app, &token, "v").await["generation"].clone();
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..12 {
+        let id = format!("i{n}");
+        let env = encrypt_item(&vk, "v", &id, 1, &payload("t", "s")).unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/vaults/v/items")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "id": id,
+                    "encrypted_payload": env.to_string(),
+                    "revision": 1,
+                    "vault_generation": generation,
+                    "key_epoch": 1,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let router = app.router.clone();
+        tasks.spawn(async move { router.oneshot(req).await.unwrap().status() });
+    }
+    let mut created = 0;
+    let mut refused = 0;
+    while let Some(status) = tasks.join_next().await {
+        match status.unwrap() {
+            StatusCode::CREATED => created += 1,
+            StatusCode::CONFLICT => refused += 1,
+            other => panic!("{other}"),
+        }
+    }
+    assert_eq!((created, refused), (5, 7));
+    assert_eq!(
+        assert_usage_matches_tables(&app, "race@example.com")
+            .await
+            .0,
+        5
+    );
+}
+
+/// ローテーションの一時保存は、保存している量とは別に数える。上限の近くのアカウントも
+/// 鍵をローテーションでき、切り替え・取りやめ・Vault の削除のあとも数が合う。
+#[tokio::test]
+async fn rotation_staging_is_counted_separately_and_usage_stays_consistent() {
+    let limit = bytes_of_vault_and_one_item().await;
+    let app = app_with(limited(0, u64::try_from(limit).unwrap())).await;
+    let email = "rotate-quota@example.com";
+    let (c, token) = signup(&app, email).await;
+    let old = create_vault(&app, &c, &token, "v").await;
+    let res = create_item(&app, &token, &old, "v", "a", "s1").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+
+    let (new, res) = begin_rotation(&app, &c, &token, "v", 2).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let res = stage_item(&app, &token, &old, &new, "v", "a").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    // 同じかけらを送り直しても、一時保存の量は増えない（置き換え）。
+    let (_, _, staged) = assert_usage_matches_tables(&app, email).await;
+    assert!(staged > 0);
+    let res = stage_item(&app, &token, &old, &new, "v", "a").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(assert_usage_matches_tables(&app, email).await.2, staged);
+    let res = commit_rotation(&app, &token, "v").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let (_, stored, staged) = assert_usage_matches_tables(&app, email).await;
+    assert_eq!((stored, staged), (limit, 0));
+
+    // 取りやめても一時保存の分は消える。
+    let (_, res) = begin_rotation(&app, &c, &token, "v", 3).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/v/rotation",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert!(res.status.is_success(), "{}", res.raw);
+    assert_eq!(assert_usage_matches_tables(&app, email).await.2, 0);
+
+    // 履歴と一時保存のある Vault を消すと、すべて 0 に戻る（上限を外した設定で履歴を足す）。
+    let unlimited = TestApp {
+        router: router(
+            AppState::new(app.pool.clone(), limited(0, 0))
+                .await
+                .unwrap(),
+        ),
+        pool: app.pool.clone(),
+    };
+    let v = item_version(&unlimited, &token, "v", "a").await;
+    let res = put_item_at(&unlimited, &token, &new, "v", "a", Some(v), "s2", 2).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let (newer, res) = begin_rotation(&unlimited, &c, &token, "v", 3).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let res = stage_item(&unlimited, &token, &new, &newer, "v", "a").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let (_, stored, staged) = assert_usage_matches_tables(&app, email).await;
+    assert!(stored > limit && staged > 0);
+    let info = vault_info(&app, &token, "v").await;
+    let res = delete_vault(
+        &app,
+        &token,
+        "v",
+        info["version"].as_i64(),
+        info["sync_cursor"].as_i64(),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    assert_eq!(assert_usage_matches_tables(&app, email).await, (0, 0, 0));
+}
+
+/// 上限を下げて超えているアカウントも、更新・削除はでき、増やす書き込みだけを断る。
+#[tokio::test]
+async fn accounts_over_a_lowered_limit_can_still_update_and_delete() {
+    let app = app().await;
+    let (c, token) = signup(&app, "lowered@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for id in ["a", "b", "c"] {
+        create_item(&app, &token, &vk, "v", id, "s").await;
+    }
+    // 同じ DB のまま、上限を 1 件に下げて起動し直す。
+    let app = TestApp {
+        router: router(
+            AppState::new(app.pool.clone(), limited(1, 0))
+                .await
+                .unwrap(),
+        ),
+        pool: app.pool.clone(),
+    };
+    let res = create_item(&app, &token, &vk, "v", "d", "s").await;
+    assert_eq!(res.body["error"], "item_limit_exceeded", "{}", res.raw);
+    let v = item_version(&app, &token, "v", "a").await;
+    let res = put_item(&app, &token, &vk, "v", "a", Some(v), "s2").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let v = item_version(&app, &token, "v", "a").await;
+    let res = app
+        .call(
+            Method::DELETE,
+            "/api/v1/vaults/v/items/a",
+            Some(&token),
+            Some(v),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let res = purge(&app, &token, "v", "a").await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    assert_eq!(
+        assert_usage_matches_tables(&app, "lowered@example.com")
+            .await
+            .0,
+        2
+    );
+}
+
+/// 削除記録はアイテムの数の上限までにし、超えたら古いものから消して差分同期の下限を上げる。
+/// 下限より前のカーソルの差分同期は 410 になり、全件を取り直す。
+#[tokio::test]
+async fn tombstones_are_capped_at_the_item_limit() {
+    let app = app_with(limited(2, 0)).await;
+    let email = "tombstones@example.com";
+    let (c, token) = signup(&app, email).await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let start = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+    for id in ["a", "b", "c", "d"] {
+        let res = create_item(&app, &token, &vk, "v", id, "s").await;
+        assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+        let res = purge(&app, &token, "v", id).await;
+        assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    }
+    let (kept, count, floor): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM tombstones t WHERE t.user_id = u.id), tombstone_count,
+                tombstone_floor
+         FROM users u WHERE email = ?",
+    )
+    .bind(email)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!((kept, count), (2, 2));
+    assert!(floor > start);
+    // 消した記録より前から差分同期していた端末は、全件を取り直す。
+    assert_eq!(sync(&app, &token, start).await.status, StatusCode::GONE);
+    let ids: Vec<String> = sqlx::query_scalar("SELECT item_id FROM tombstones ORDER BY change_seq")
+        .fetch_all(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, ["c", "d"]);
+}
+
+/// 一時保存の上限は、保存容量とは別のコードで断る（アイテムを消しても空かないため）。
+#[tokio::test]
+async fn rotation_staging_over_the_limit_has_its_own_code() {
+    let limit = bytes_of_vault_and_one_item().await;
+    let app = app_with(limited(0, u64::try_from(limit).unwrap())).await;
+    let (c, token) = signup(&app, "staging@example.com").await;
+    let old = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &old, "v", "a", "s1").await;
+    let (new, res) = begin_rotation(&app, &c, &token, "v", 2).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    // 一時保存を上限ぎりぎりまで埋めた状態を、もう 1 つの Vault で作る代わりに、上限を
+    // 一時保存の量より小さくした設定で起動し直す。
+    let staged = assert_usage_matches_tables(&app, "staging@example.com")
+        .await
+        .2;
+    let small = TestApp {
+        router: router(
+            AppState::new(app.pool.clone(), limited(0, u64::try_from(staged).unwrap()))
+                .await
+                .unwrap(),
+        ),
+        pool: app.pool.clone(),
+    };
+    let res = stage_item(&small, &token, &old, &new, "v", "a").await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "staging_limit_exceeded");
+}
+
+/// 定期処理は、上限を超えた削除記録を、新しい完全削除が無いアカウントでも整理する。
+#[tokio::test]
+async fn maintenance_caps_tombstones_of_existing_accounts() {
+    let app = app().await;
+    let email = "old-tombstones@example.com";
+    let (c, token) = signup(&app, email).await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for id in ["a", "b", "c", "d"] {
+        create_item(&app, &token, &vk, "v", id, "s").await;
+        purge(&app, &token, "v", id).await;
+    }
+    let capped = serk_server::api::quota::cap_all_tombstones(&app.pool, 2)
+        .await
+        .unwrap();
+    assert_eq!(capped, 1);
+    let ids: Vec<String> = sqlx::query_scalar("SELECT item_id FROM tombstones ORDER BY change_seq")
+        .fetch_all(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, ["c", "d"]);
+    assert_eq!(
+        serk_server::api::quota::cap_all_tombstones(&app.pool, 2)
+            .await
+            .unwrap(),
+        0
+    );
 }

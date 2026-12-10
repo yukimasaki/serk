@@ -203,7 +203,7 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 - **アカウントの削除**（ADR 0016 の 5）：`webauthn_credentials` は `ON DELETE CASCADE` なので、PRF のラップも消える
 - **パスキーを全部消したとき**（ADR 0015 の 5）：PRF のラップも全部消える。マスターパスワードでのログインだけになる
 - **実装に合わせた追記**（2026-12-10、段取り 6 のサーバ）：
-  - migration は `0013_passkey_prf.sql`。`sessions.login_method` の値は `auth_key` と `passkey_prf` で、Auth Key のログインにパスキーを足したセッション（ADR 0015 の WebUI のその場の確かめ、承認の画面）は `auth_key` のまま `login_credential_id` だけを入れる。`login_credential_id` は外部キーにしない（パスキーの行を消す前に、同じトランザクションでセッションを失効させるため）。保留中のログインには、承認に使ったパスキーを `pending_logins.approved_credential_id` に記録する
+  - migration は `0014_passkey_prf.sql`。`sessions.login_method` の値は `auth_key` と `passkey_prf` で、Auth Key のログインにパスキーを足したセッション（ADR 0015 の WebUI のその場の確かめ、承認の画面）は `auth_key` のまま `login_credential_id` だけを入れる。`login_credential_id` は外部キーにしない（パスキーの行を消す前に、同じトランザクションでセッションを失効させるため）。保留中のログインには、承認に使ったパスキーを `pending_logins.approved_credential_id` に記録する
   - 解錠のログインの challenge は、アカウントにもセッションにも結び付かないので、`webauthn_challenges` ではなく `passkey_unlock_challenges` に置く。有効にする操作の challenge は `webauthn_challenges` に `purpose = prf_enable` で置く（用途の `CHECK` を広げるため、テーブルを作り直した）
   - 有効にする操作と解錠のログインの options は、webauthn-rs の discoverable の認証（`conditional-ui` の feature）で作り、`allowCredentials` を空で、`mediation` を付けずに返す。登録の options の `residentKey` は `preferred` にする
   - 有効にする操作で、選んだクレデンシャルが `{id}` と違えば 400 `wrong_passkey`、challenge が別のパスキーのものなら 400 `invalid_challenge`。解錠のログインの失敗（challenge が無い・使った、`userHandle` でパスキーを引けない、署名が合わない、確かめたあとにパスキーや PRF のラップが変わった）は、どれも 401 にする

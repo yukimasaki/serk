@@ -146,6 +146,24 @@ export const MAX_FULL_RESYNCS = 3;
 
 
 /** 保存しようとした版が古かった（ほかの端末で変更された）。最新の内容は取り直してある。 */
+/**
+ * アカウントの保存の上限（#192）で断られたときの文言。ほかのエラーなら `null`。
+ * ゴミ箱のアイテムも数えるので、空けるには完全に削除する。
+ */
+export function quotaMessage(err: unknown): string | null {
+  if (!(err instanceof ApiError && err.status === 409)) return null;
+  if (err.code === "item_limit_exceeded") {
+    return "アイテム数が上限に達しました。不要なアイテムを完全に削除してください。";
+  }
+  if (err.code === "storage_limit_exceeded") {
+    return "保存容量が上限に達しました。不要なアイテムを完全に削除してください。";
+  }
+  if (err.code === "staging_limit_exceeded") {
+    return "一時保存の容量が上限に達しました。途中の鍵のローテーションやパスワードの変更を完了するか、キャンセルしてください。";
+  }
+  return null;
+}
+
 export class ConflictError extends UserError {
   constructor(message: string) {
     super(message);
@@ -1795,6 +1813,8 @@ export class VaultSession {
 
   /** 変更の API の 409 を扱う。最新の内容を取り直してから、利用者向けのエラーにする。 */
   private async conflict(err: unknown): Promise<never> {
+    const quota = quotaMessage(err);
+    if (quota) throw new UserError(quota);
     if (err instanceof ApiError && err.status === 409) {
       await this.syncAfterChange();
       if (err.code === "vault_generation_mismatch") {
@@ -1843,6 +1863,8 @@ export class VaultSession {
       this.openedAs.delete(id);
       // ほかの端末が第 2 段や鍵の階層を切り替えていた。同期で気づいてロックし、`ConflictError` にする。
       if (err instanceof ApiError && KEY_CHANGED_CODES.has(err.code)) return this.conflict(err);
+      const quota = quotaMessage(err);
+      if (quota) throw new UserError(quota);
       throw err;
     }
     await this.exclusive(this.epoch, async (k) => {
@@ -2064,12 +2086,15 @@ export class VaultSession {
         const binding = wrapBinding(this.master);
         const wrapped = await keyring.beginRotation(handle, vaultId, nextEpoch);
         const metadata = await keyring.reencryptVaultMetadata(handle, base.encrypted_metadata);
-        const begun = await this.api.beginRotation(vaultId, base.version, {
-          key_epoch: nextEpoch,
-          wrapped_key: wrapped,
-          encrypted_metadata: metadata,
-          ...binding,
-        });
+        // 確定すると古い鍵で読めなくなるので、パスキーのあるアカウントには step-up を求める（ADR 0015 の 4）。
+        const begun = await withStepUp(this.api, () =>
+          this.api.beginRotation(vaultId, base.version, {
+            key_epoch: nextEpoch,
+            wrapped_key: wrapped,
+            encrypted_metadata: metadata,
+            ...binding,
+          }),
+        );
         rotationId = begun.rotation_id;
       }
       for (let round = 0; round < ROTATION_ROUNDS && !done; round++) {
@@ -2085,7 +2110,8 @@ export class VaultSession {
         }
         await this.stageRotation(keyring, handle, base, rotationId, status.missing, onProgress);
         try {
-          done = await this.api.commitRotation(vaultId, base.version, rotationId);
+          // 始めてから 5 分を過ぎていれば、確定の前にもう一度パスキーで確かめる。
+          done = await withStepUp(this.api, () => this.api.commitRotation(vaultId, base.version, rotationId));
         } catch (err) {
           if (!(err instanceof ApiError && err.code === "rotation_incomplete")) throw err;
         }
@@ -2105,6 +2131,10 @@ export class VaultSession {
         throw new UserError("鍵のローテーションに失敗しました。");
       }
       this.knownRevisions.noteVault(vaultId, nextEpoch, done.version);
+    } catch (err) {
+      const quota = quotaMessage(err);
+      if (quota) throw new UserError(quota);
+      throw err;
     } finally {
       if (this.keyring === keyring) await keyring.forgetRotation(handle).catch(() => undefined);
     }
@@ -2454,7 +2484,7 @@ export class VaultSession {
     const current = this.item(vaultId, itemId);
     if (!current) throw new UserError("アイテムが見つかりません。");
     try {
-      await this.api.deleteItem(vaultId, itemId, current.server.version, true);
+      await withStepUp(this.api, () => this.api.deleteItem(vaultId, itemId, current.server.version, true));
     } catch (err) {
       return this.conflict(err);
     }

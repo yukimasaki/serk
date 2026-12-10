@@ -25,6 +25,8 @@ base64.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# 1Password の書き出し（1PUX、zip）の展開
+miniz_oxide = { version = "0.9", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -970,17 +970,21 @@ async fn table_counts(pool: &SqlitePool, uid: i64) -> Vec<(String, i64, Option<i
             .unwrap();
     let mut out = Vec::new();
     for table in tables {
-        let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM \"{table}\""))
-            .fetch_one(pool)
-            .await
-            .unwrap();
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM \"{table}\""
+        )))
+        .fetch_one(pool)
+        .await
+        .unwrap();
         let owned = match owned_rows(&table) {
             Some(cond) => Some(
-                sqlx::query_scalar(&format!("SELECT count(*) FROM \"{table}\" WHERE {cond}"))
-                    .bind(uid)
-                    .fetch_one(pool)
-                    .await
-                    .unwrap(),
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT count(*) FROM \"{table}\" WHERE {cond}"
+                )))
+                .bind(uid)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
             ),
             None => None,
         };

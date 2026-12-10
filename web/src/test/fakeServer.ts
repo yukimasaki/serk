@@ -66,6 +66,8 @@ export class FakeServer {
   invites = new Map<string, { email: string | null; used: boolean }>();
   /** 第 2 段の目標（`SERK_KDF_TARGET`）。`null` は設定なし。 */
   kdfTarget: KdfCost | null = null;
+  /** アイテムの数の上限（`SERK_ACCOUNT_ITEM_LIMIT`、ゴミ箱のものを含む）。`null` は上限なし。 */
+  itemLimit: number | null = null;
   /**
    * アカウントの API（ADR 0016：`GET`/`DELETE /account`、パスワードとメールアドレスの変更）があるか。
    * `false` は、それを知らない古いサーバ（`{"error":"not_found"}` の 404）。
@@ -839,6 +841,9 @@ export class FakeServer {
         if (b.revision !== 1) return json(409, { error: "revision_mismatch" });
         const key = `${vaultId}/${String(b.id)}`;
         if (this.items.has(key)) return json(409, { error: "item_exists" });
+        if (this.itemLimit !== null && this.items.size >= this.itemLimit) {
+          return json(409, { error: "item_limit_exceeded", limit: this.itemLimit });
+        }
         const seq = touch();
         const item: ServerItem = {
           id: String(b.id),
