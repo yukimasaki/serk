@@ -32,7 +32,7 @@ import {
 } from "../api/client";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBase64Url, utf8 } from "../lib/encoding";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
-import { PasskeyCancelledError, PasskeyExistsError, PasskeyUnsupportedError } from "../lib/webauthn";
+import { PasskeyCancelledError, PasskeyConfigError, PasskeyExistsError, PasskeyUnsupportedError } from "../lib/webauthn";
 import { KdfUnavailableError, WasmLoadError, generate_master_kdf_salt, generate_secret_key, loadWasm } from "../wasm";
 import type { MasterKdfArgs } from "../wasm/keyringHost";
 import { keyringClient, type KeyringClient, type RemoteFirstStage, type RemoteKeyring } from "../wasm/remoteKeyring";
@@ -171,6 +171,7 @@ const PASSKEY_ERRORS: Record<string, string> = {
   registration_state_changed: "パスキーの登録状況が変わりました。もう一度お試しください。",
   login_not_pending: "このログインは承認済みか、有効期限が切れています。",
   invalid_challenge: "確認の有効期限が切れました。もう一度お試しください。",
+  step_up_required: "パスキーでの確認の有効期限が切れました。もう一度お試しください。",
 };
 
 /** 認証まわりの API のエラーを、利用者に見せる文にする。 */
@@ -182,6 +183,7 @@ export function describeAuthError(err: unknown): string {
     err instanceof KdfUnavailableError ||
     err instanceof PasskeyCancelledError ||
     err instanceof PasskeyExistsError ||
+    err instanceof PasskeyConfigError ||
     err instanceof PasskeyUnsupportedError
   ) {
     return err.message;

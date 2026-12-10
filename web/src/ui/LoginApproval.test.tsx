@@ -95,6 +95,16 @@ describe("LoginApproval", () => {
     expect(api.approve).toHaveBeenCalledTimes(2);
   });
 
+  it("保留中のログインが切れていたら、コードの入力に戻す", async () => {
+    const api = fakeApi();
+    api.approve.mockRejectedValueOnce(new ApiError(404, { error: "not_found" }));
+    open(api);
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    fireEvent.click(await screen.findByRole("button", { name: "パスキーで承認" }));
+    expect(await screen.findByText("ログインの有効期限が切れました。端末でもう一度ログインしてください。")).toBeInTheDocument();
+    expect(screen.getByLabelText("コード")).toBeInTheDocument();
+  });
+
   it("拒否する", async () => {
     const api = fakeApi();
     open(api);

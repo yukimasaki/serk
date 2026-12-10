@@ -25,6 +25,14 @@ export class PasskeyUnsupportedError extends Error {
   }
 }
 
+/** RP ID とオリジンが合わない（`SecurityError`。サーバの `SERK_PUBLIC_URL`・`SERK_WEBAUTHN_RP_ID` の誤り）。 */
+export class PasskeyConfigError extends Error {
+  constructor() {
+    super("このサーバのパスキーの設定が、開いている URL と合っていません。");
+    this.name = "PasskeyConfigError";
+  }
+}
+
 /** 登録しようとした認証器に、このアカウントのパスキーがもうある（`InvalidStateError`）。 */
 export class PasskeyExistsError extends Error {
   constructor() {
@@ -130,7 +138,8 @@ function mapError(err: unknown): unknown {
   if (err instanceof DOMException) {
     if (err.name === "NotAllowedError" || err.name === "AbortError") return new PasskeyCancelledError();
     if (err.name === "InvalidStateError") return new PasskeyExistsError();
-    if (err.name === "NotSupportedError" || err.name === "SecurityError") return new PasskeyUnsupportedError();
+    if (err.name === "NotSupportedError") return new PasskeyUnsupportedError();
+    if (err.name === "SecurityError") return new PasskeyConfigError();
   }
   return err;
 }

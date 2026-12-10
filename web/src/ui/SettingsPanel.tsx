@@ -53,10 +53,16 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
   const clipId = useId();
   const clipNoteId = useId();
   const autoClearBlocked = useSyncExternalStore(clipboardGuard.subscribe, clipboardGuard.getAutoClearBlocked);
+  const [codesShown, setCodesShown] = useState(false);
+  // 一度しか出ない復旧コードを、保管したと確かめる前に閉じさせない（ADR 0015 の 5）。
+  const close = () => {
+    if (codesShown && !window.confirm("復旧コードを保管していません。閉じますか？")) return;
+    onClose();
+  };
 
   return (
     <section className="@container flex min-h-full flex-col" aria-labelledby={titleId}>
-      <PaneTopBar onBack={onClose} onClose={onClose} />
+      <PaneTopBar onBack={close} onClose={close} />
       <h2 id={titleId} className="px-4 pt-1 pb-3 text-title-large @min-[480px]:px-6">
         設定
       </h2>
@@ -98,7 +104,7 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
         <ClipboardReadRow />
         <EmergencyKitRow session={session} />
         <DeviceAccountRow />
-        <PasskeySettings session={session} />
+        <PasskeySettings session={session} onCodesShownChange={setCodesShown} />
         <SettingsRow label="ライセンス">
           {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
           <a

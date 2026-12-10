@@ -1,7 +1,7 @@
 import { useId, useMemo, useState, type FormEvent } from "react";
 import { Button } from "@/components/m3e/button";
 import { TextField } from "@/components/m3e/text-field";
-import { ApiClient, type ApprovalLookup } from "../api/client";
+import { ApiClient, ApiError, type ApprovalLookup } from "../api/client";
 import { formatTime } from "../lib/format";
 import { PasskeyCancelledError, getPasskey, type ServerRequestOptions } from "../lib/webauthn";
 import { describeAuthError } from "../vault/session";
@@ -86,10 +86,18 @@ export function LoginApproval({ api: given, initialCode = "" }: { api?: ApiClien
       await api.approve(found.approval_token, credential);
       setStep({ kind: "approved" });
     } catch (err) {
-      if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
+      if (expired(err)) restart();
+      else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
     } finally {
       setBusy(false);
     }
+  };
+  /** 保留中のログインが切れた・消えた・承認済みになった。コードの入力に戻す。 */
+  const expired = (err: unknown) =>
+    err instanceof ApiError && (err.status === 404 || err.status === 410 || err.code === "login_not_pending");
+  const restart = () => {
+    setStep({ kind: "code" });
+    setError("ログインの有効期限が切れました。端末でもう一度ログインしてください。");
   };
   const deny = async () => {
     setBusy(true);
@@ -98,7 +106,8 @@ export function LoginApproval({ api: given, initialCode = "" }: { api?: ApiClien
       await api.deny(found.approval_token);
       setStep({ kind: "denied" });
     } catch (err) {
-      setError(describeAuthError(err));
+      if (expired(err)) restart();
+      else setError(describeAuthError(err));
     } finally {
       setBusy(false);
     }

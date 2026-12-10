@@ -357,6 +357,14 @@ export function SecondFactorForm({
 }) {
   const [mode, setMode] = useState<"passkey" | "recovery">("passkey");
   const [code, setCode] = useState("");
+  // 保留中のログインの期限が来たら、ログインの画面に戻す（導出した鍵を Worker に残し続けない）。
+  useEffect(() => {
+    const t = setTimeout(
+      () => onCancel(new UserError("ログインの有効期限が切れました。もう一度ログインしてください。")),
+      Math.max(0, pending.expires_at - Date.now()),
+    );
+    return () => clearTimeout(t);
+  }, [pending, onCancel]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleId = useId();

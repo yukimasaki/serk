@@ -20,13 +20,23 @@ async function loadPasskeys(api: ApiClient): Promise<Loaded> {
 }
 
 /** 設定の画面のパスキーと復旧コード（ADR 0015 の 5・6）。 */
-export function PasskeySettings({ session }: { session: VaultSession }) {
+export function PasskeySettings({
+  session,
+  onCodesShownChange,
+}: {
+  session: VaultSession;
+  /** 復旧コードを出しているあいだ `true`（設定の画面を閉じる前に確かめる）。 */
+  onCodesShownChange?: (shown: boolean) => void;
+}) {
   const api = session.api;
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** 一度だけ見せる復旧コード（最初の登録と作り直しのあと）。 */
   const [codes, setCodes] = useState<string[] | null>(null);
   const [adding, setAdding] = useState(false);
+  useEffect(() => {
+    onCodesShownChange?.(codes !== null);
+  }, [codes, onCodesShownChange]);
 
   /** 読み直しの合図（進めると、一覧と残りの数を取り直す）。 */
   const [version, setVersion] = useState(0);
@@ -103,11 +113,12 @@ export function PasskeySettings({ session }: { session: VaultSession }) {
           <Button
             size="sm"
             variant="outlined"
-            onClick={() =>
-              run(async () => {
+            onClick={() => {
+              if (!window.confirm("今の復旧コードは使えなくなります。再生成しますか？")) return;
+              void run(async () => {
                 setCodes(await withStepUp(api, () => api.regenerateRecoveryCodes()));
-              })
-            }
+              });
+            }}
           >
             復旧コードを再生成
           </Button>
@@ -249,11 +260,11 @@ function AddPasskeyForm({
     setError(null);
     try {
       const authKey = first ? await session.reauthenticate(password, secretKey) : null;
-      setPassword("");
-      setSecretKey("");
       const { challenge_id, options } = await withStepUp(api, () => api.passkeyRegistrationOptions(authKey));
       const credential = await createPasskey(options);
       const result = await api.registerPasskey(challenge_id, credential, name.trim());
+      setPassword("");
+      setSecretKey("");
       onAdded(result.recovery_codes ?? null);
     } catch (err) {
       if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
@@ -296,6 +307,13 @@ function AddPasskeyForm({
 /** 復旧コードを一度だけ見せる。保管したことを確かめるまで閉じさせない（ADR 0015 の 5）。 */
 export function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void }) {
   const [stored, setStored] = useState(false);
+  // 保管したと確かめるまでは、ページを閉じる・再読み込みする前にブラウザに確かめさせる。
+  useEffect(() => {
+    if (stored) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [stored]);
   const titleId = useId();
   const checkId = useId();
   return (
