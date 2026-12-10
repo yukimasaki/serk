@@ -387,6 +387,10 @@ pub async fn delete(
 ) -> ApiResult<Response> {
     let expected = if_match(&headers)?;
     let mut tx = user.begin_write(&state).await?;
+    if q.purge {
+        // ゴミ箱を通らず、履歴ごと消す。パスキーのあるアカウントには step-up を求める（#199、ADR 0015 の 4）。
+        crate::api::account::ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
+    }
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     let st = item_state(&mut tx, vpk, &item_id).await?;
     check_version(&st, expected)?;

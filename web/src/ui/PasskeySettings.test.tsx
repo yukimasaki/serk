@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type PasskeyInfo } from "../api/client";
 import type { VaultSession } from "../vault/session";
+import { prf_unlock_input } from "../wasm";
 import { PasskeySettings } from "./PasskeySettings";
 
 const creationOptions = {
@@ -89,6 +90,11 @@ describe("PasskeySettings", () => {
     expect(within(section).getAllByRole("listitem")).toHaveLength(10);
     expect(session.reauthenticate).toHaveBeenCalledWith("correct horse battery", "AAAAA");
     expect(api.passkeyRegistrationOptions).toHaveBeenCalledWith("auth-key");
+    // 登録で PRF を求める（serk-wasm の PRF の入力、ADR 0017 の 3・#205）。返った PRF の値は本文に入れない。
+    const created = vi.mocked(navigator.credentials.create).mock.calls[0]![0] as CredentialCreationOptions;
+    const prf = (created.publicKey!.extensions as { prf: { eval: { first: ArrayBuffer } } }).prf;
+    expect(new Uint8Array(prf.eval.first)).toEqual(prf_unlock_input());
+    expect(JSON.stringify(api.registerPasskey.mock.calls)).not.toContain("prf");
     const done = within(section).getByRole("button", { name: "完了" });
     expect(done).toBeDisabled();
     fireEvent.click(within(section).getByRole("checkbox", { name: "復旧コードを保管しました" }));
@@ -109,6 +115,24 @@ describe("PasskeySettings", () => {
     expect(api.passkeyRegistrationOptions).toHaveBeenLastCalledWith(null);
     expect(api.registerPasskey).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(api.registerPasskey.mock.calls)).not.toContain("prf");
+  });
+
+  it("パスキーで確認できなければ、復旧コードでログインし直す操作を出す", async () => {
+    const { api, session } = fakeSession([
+      { id: 1, name: "Windows Hello", created_at: 0, last_used_at: null },
+      { id: 2, name: "iPhone", created_at: 0, last_used_at: null },
+    ]);
+    api.deletePasskey.mockRejectedValueOnce(new ApiError(403, { error: "step_up_required" }));
+    // この端末にパスキーが無い（ブラウザが NotAllowedError を返す）。
+    vi.mocked(navigator.credentials.get).mockRejectedValueOnce(new DOMException("no passkey", "NotAllowedError"));
+    const onRelogin = vi.fn();
+    render(<PasskeySettings session={session} onRelogin={onRelogin} />);
+    fireEvent.click((await screen.findAllByRole("button", { name: "削除" }))[0]!);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "パスキーを削除" }));
+    expect(await screen.findByText("パスキーで確認できませんでした。")).toBeInTheDocument();
+    expect(api.deletePasskey).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "復旧コードでログイン" }));
+    expect(onRelogin).toHaveBeenCalledTimes(1);
   });
 
   it("最後のパスキーの削除では、2 段階認証をオフにするかを確かめる", async () => {

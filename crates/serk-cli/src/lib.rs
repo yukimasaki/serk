@@ -361,6 +361,24 @@ pub enum ImportCommand {
         #[arg(long, value_enum, default_value_t = import::DefaultMatch::Domain)]
         default_match: import::DefaultMatch,
     },
+    /// 1Password から取り込む（サインイン済みの `op`、または 1PUX の書き出し）。
+    #[command(name = "1password")]
+    OnePassword {
+        /// 1Password の書き出し（.1pux）。省略すると `op`（1Password CLI）から読む。
+        file: Option<PathBuf>,
+        /// 保管庫ごとのアイテム数と、取り込めない種類の数を出す（取り込まない）。
+        #[arg(long, conflicts_with_all = ["map", "ref_map"])]
+        list: bool,
+        /// 取り込む保管庫と入れる先の Vault（`<1Password の保管庫>=<serk の Vault>`、名前か ID）。繰り返せる。
+        #[arg(long, value_name = "保管庫=VAULT")]
+        map: Vec<import::onepassword::VaultMap>,
+        /// `op://` の参照と `serk://` の参照の対応表を書き出すファイル。
+        #[arg(long, value_name = "ファイル")]
+        ref_map: Option<PathBuf>,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -496,6 +514,7 @@ fn describe(cmd: &Command) -> String {
         },
         Command::Import(ImportCommand::Env { title, .. }) => format!("import env {title}"),
         Command::Import(ImportCommand::Bitwarden { .. }) => "import bitwarden".to_owned(),
+        Command::Import(ImportCommand::OnePassword { .. }) => "import 1password".to_owned(),
         Command::Read(a) => format!("read {}", a.reference),
         Command::Run(a) => {
             // 子のコマンドの引数には何が入るか分からないので、プログラム名だけを出す。
@@ -587,6 +606,20 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             vault,
             default_match,
         }) => import::bitwarden(&ctx, &file, vault.as_deref(), default_match)?,
+        Command::Import(ImportCommand::OnePassword {
+            file,
+            list,
+            map,
+            ref_map,
+            json,
+        }) => import::onepassword::onepassword(
+            &ctx,
+            file.as_deref(),
+            list,
+            &map,
+            ref_map.as_deref(),
+            json,
+        )?,
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
         Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
         Command::Inject(a) => exec::inject(
