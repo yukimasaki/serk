@@ -6,8 +6,8 @@
 //! 1Password CLI が参照として読む場所と同じ 2 つだけを見る。
 //!
 //! - `.env` の値：`KEY=op://…`、`export KEY=op://…`、引用符で囲んだ値（`"op://…"`・`'op://…'`）。
-//!   値は `serk run --env-file` と同じく行の終わりまで（行末のコメントは値に含まれるので、コメントの
-//!   ある行は置き換えずに残す）
+//!   行は `serk run --env-file` と同じ関数（[`crate::exec::env_line`]）で読み、`serk run` が読めない行は
+//!   置き換えない。値は行の終わりまでなので、行末にコメントのある行も置き換えずに残す
 //! - テンプレートの `{{ op://… }}`（中の前後の空白は残す）
 //!
 //! その場所の参照が、対応表の左の列と 1 文字も違わずに同じときだけ置き換える（大文字と小文字も
@@ -117,57 +117,11 @@ fn trim(s: &[u8]) -> (usize, usize) {
     (start, end.max(start))
 }
 
-/// `.env` の行の値のうち、参照として読む部分（行の中の位置）。
-fn env_value(line: &[u8]) -> Vec<(usize, usize)> {
-    let (s, e) = trim(line);
-    let body = &line[s..e];
-    if body.is_empty() || body[0] == b'#' {
-        return Vec::new();
-    }
-    let mut key_start = 0;
-    if let Some(rest) = body.strip_prefix(b"export") {
-        if rest.first().is_some_and(|b| is_space(*b)) {
-            key_start = 6 + rest
-                .iter()
-                .position(|b| !is_space(*b))
-                .unwrap_or(rest.len());
-        }
-    }
-    let Some(eq) = body[key_start..].iter().position(|b| *b == b'=') else {
-        return Vec::new();
-    };
-    let key = &body[key_start..key_start + eq];
-    let (ks, ke) = trim(key);
-    let key = &key[ks..ke];
-    // `serk run --env-file` が読める変数名だけ。
-    if key.is_empty()
-        || key[0].is_ascii_digit()
-        || !key.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-    {
-        return Vec::new();
-    }
-    let value_start = s + key_start + eq + 1;
-    let value = &line[value_start..e];
-    let lead = value
-        .iter()
-        .position(|b| !is_space(*b))
-        .unwrap_or(value.len());
-    let value = &value[lead..];
-    let at = value_start + lead;
-    match value.first() {
-        Some(&q @ (b'"' | b'\'')) => {
-            let Some(close) = value[1..].iter().position(|b| *b == q) else {
-                return Vec::new();
-            };
-            // 閉じたあとには何も置かない（`serk run` は値の両端の引用符だけを外す）。
-            if close + 2 != value.len() {
-                return Vec::new();
-            }
-            vec![(at + 1, at + 1 + close)]
-        }
-        Some(_) => vec![(at, at + value.len())],
-        None => Vec::new(),
-    }
+/// `.env` の行の値の、行の中での位置（`serk run --env-file` と同じ読み方。読めない行は `None`）。
+fn env_value(line: &[u8]) -> Option<(usize, usize)> {
+    let line = std::str::from_utf8(line).ok()?;
+    let (_, range) = crate::exec::env_line(line).ok()??;
+    Some((range.start, range.end))
 }
 
 /// 1 行の中の置き換える箇所を探す。
@@ -178,7 +132,7 @@ fn find_in_line<'m>(
     out: &mut Vec<Span<'m>>,
 ) {
     let first = out.len();
-    for (s, e) in env_value(line) {
+    if let Some((s, e)) = env_value(line) {
         let candidate = &line[s..e];
         if candidate.starts_with(OP_SCHEME) {
             if let Some(to) = map.get(candidate) {
@@ -187,7 +141,6 @@ fn find_in_line<'m>(
                     end: offset + e,
                     to,
                 });
-                break;
             }
         }
     }
@@ -288,26 +241,34 @@ fn rewrite_file(
     map: &HashMap<&[u8], &[u8]>,
     dry_run: bool,
 ) -> anyhow::Result<(Counts, bool)> {
-    if dry_run {
-        let existing = crate::output::read_existing_unlocked(path)
-            .map_err(anyhow::Error::new)?
-            .with_context(|| format!("{} がありません", path.display()))?;
-        let (_, counts) = rewrite(&existing.content, map);
-        return Ok((counts, false));
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
+    let too_large = |len: u64| {
         anyhow::ensure!(
-            meta.len() <= super::MAX_EXPORT,
+            len <= super::MAX_EXPORT,
             "{} が大きすぎます（{} MiB まで）",
             path.display(),
             super::MAX_EXPORT / 1024 / 1024
         );
+        Ok(())
+    };
+    // 読む前に大きさを確かめる（`--dry-run` でも同じ）。
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        too_large(meta.len())?;
+    }
+    if dry_run {
+        let existing = crate::output::read_existing_unlocked(path)
+            .map_err(anyhow::Error::new)?
+            .with_context(|| format!("{} がありません", path.display()))?;
+        // 確かめたあとに大きくなっていれば、置き換えない。
+        too_large(u64::try_from(existing.content.len()).unwrap_or(u64::MAX))?;
+        let (_, counts) = rewrite(&existing.content, map);
+        return Ok((counts, false));
     }
     let file = SecretFile::lock(path).map_err(anyhow::Error::new)?;
     let existing = file
         .read_existing()
         .map_err(anyhow::Error::new)?
         .with_context(|| format!("{} がありません", path.display()))?;
+    too_large(u64::try_from(existing.content.len()).unwrap_or(u64::MAX))?;
     let (out, counts) = rewrite(&existing.content, map);
     let written = match out {
         Some(out) => {
@@ -470,6 +431,21 @@ mod tests {
         );
     }
 
+    /// 置き換えた行は、`serk run --env-file` の読み方でそのまま参照として読める。
+    #[test]
+    fn rewritten_env_lines_parse_as_serk_references() {
+        let (out, c) = run(concat!(
+            "STRIPE=op://Dev/Stripe/secret key\n",
+            "export DB = \"op://Dev/Db/password\"  \n",
+            "SINGLE='op://Dev/Db/password'\r\n",
+        ));
+        assert_eq!(c.replaced, 3);
+        for line in out.lines() {
+            let (_, range) = crate::exec::env_line(line).unwrap().unwrap();
+            line[range].parse::<SecretRef>().unwrap();
+        }
+    }
+
     #[test]
     fn leaves_partial_and_unknown_references() {
         let (out, c) = run(concat!(
@@ -480,6 +456,9 @@ mod tests {
             "E=\"op://Dev/Db/password\" trailing\n",
             "G=op://Dev/Db/password # comment\n",
             "H=\"op://Dev/Db/password\" # comment\n",
+            // serk run --env-file が読めない行（export のあとがタブ、変数名が数字で始まる）。
+            "export\tTAB=op://Dev/Db/password\n",
+            "1BAD=op://Dev/Db/password\n",
             "url: https://example.com/op://Dev/Db/password\n",
             "F=op://Dev/Db/password\n",
         ));
@@ -488,7 +467,7 @@ mod tests {
             c,
             Counts {
                 replaced: 1,
-                remaining: vec![1, 2, 3, 4, 5, 6, 7, 8]
+                remaining: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
             }
         );
     }

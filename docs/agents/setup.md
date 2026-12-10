@@ -132,18 +132,25 @@ serk vault list --json    # "vaults" に "name":"dev" があること
 
 本番の値を入れる Vault には `--sensitive` を付けると、高機密の印が付きます。印は表示と、ポリシーを作る元に使うだけで、印を付けただけでは承認の扱いは変わりません。Windows Hello を使う WSL で、印の付いた Vault を読むたびに承認を求めるには、元にするポリシー（`policy.json`）を指定して `serk agent set-policy <policy.json> --from-marks --dry-run` で中身を確かめてから、`--dry-run` を外して流し、承認の画面で利用者が Windows Hello で承認します（[ADR 0004 の 6](../adr/0004-windows-hello-wsl-ipc-and-approval.md)）。
 
-元にするポリシーは、次の順に決めます。`--from-marks` が書き換えるのは、このアカウントの Vault の `require_prompt_every_time` だけで、ほかの欄と元のファイルはそのまま残します。
+元にするポリシーは、次のどちらかだけを使います。`--from-marks` は、元にしたファイルから作ったポリシーの全体を送ります（書き換えるのはこのアカウントの Vault の `require_prompt_every_time` だけで、ほかの欄は元のファイルのまま）。サービスのポリシーは利用者からもエージェントからも読めないので、元にしたファイルが今のポリシーと違うと、送ったときにほかの Vault の毎回の承認や `default_vault` などの設定が、そのファイルの内容に戻ります。
 
-- 前に `serk agent set-policy` で送ったファイルや、`serk-win-agent.exe enroll --policy` で置いたファイルが利用者の手元にあれば、それを使う（サービスモードのポリシーは利用者から読めないので、手元の写しを元にする）
-- サービスモードに移る前のポリシー（Windows の `%LOCALAPPDATA%\serk\agent\policy.json`）があれば、利用者の了承を得て WSL の側に写して使う
-- どちらも無く、`serk agent status` の `policy_version=` が `0` で、`serk-win-agent.exe enroll --policy` も使っていないときだけ、`{}` だけを書いたファイルを作って使う（一番上の設定は既定のまま。書式は [serk-win-agent の README のポリシーの節](../../crates/serk-win-agent/README.md)）
-- `policy_version=` が `1` 以上なのに手元に写しが無いときは、ここで止めて利用者に伝える。サービスのポリシーは利用者から読めないので、`{}` から作ると、送ったときにサービスの一番上の設定（`default_vault` の毎回の承認など）とほかの Vault の扱いが既定に戻る
+まず `serk agent status` の `policy_version=` を見ます。
+
+- **`policy_version=0` で、`serk-win-agent.exe enroll --policy` を使っていない**（サービスにまだポリシーが無い）：`{}` だけを書いたファイルを作って使う（一番上の設定は既定のまま。書式は [serk-win-agent の README のポリシーの節](../../crates/serk-win-agent/README.md)）
+- **それ以外**：最後にポリシーを送ったときのファイルを、利用者が確かめられるときだけ使う。確かめることは 3 つ
+  - そのファイルを、最後に `serk agent set-policy`（`--from-marks` を付けたときを含む）か `serk agent migrate`（`--policy` を省いたときは、user モードの `%LOCALAPPDATA%\serk\agent\policy.json`）に渡した。`policy_version=0` のままなら、`serk-win-agent.exe enroll --policy` に渡した
+  - そのとき出た「ポリシーを適用しました（版 N）」か「ポリシーをサービスに移しました（版 N）」の N が、今の `policy_version=` と同じ（`enroll --policy` のときは 0）
+  - そのあと、ファイルを書き換えていない
+
+3 つのどれかを確かめられなければ、ここで止めて利用者に伝え、`set-policy` を流さない。古い写しや `{}` で代わりにしない。止めても、高機密の印が承認に効かないだけで、今のポリシーはそのまま残ります。
 
 ```sh
-serk agent status                      # policy_version=0 のときだけ、次の行から進める
-printf '{}\n' > ~/serk-policy.json
+serk agent status                      # policy_version= を見る
+printf '{}\n' > ~/serk-policy.json    # policy_version=0 で enroll --policy を使っていないときだけ
 serk agent set-policy ~/serk-policy.json --from-marks --dry-run
 ```
+
+送ったら、次に使えるよう、元にしたファイルのパスと、出た版の番号を利用者に控えてもらいます。
 
 ## 8. 移行する
 
