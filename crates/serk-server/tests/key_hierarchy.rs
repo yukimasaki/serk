@@ -758,6 +758,7 @@ async fn staged_switch_attempts_do_not_mix() {
     let (_, _, body1) = &attempts[1];
     let res = post(&app, &token, "/api/v1/account/key-hierarchy", body1.clone()).await;
     assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "key_hierarchy_changed");
 }
 
 #[tokio::test]
@@ -810,4 +811,148 @@ async fn v2_password_change_replaces_only_the_account_key_wrap() {
         a.account_key
     );
     assert!(unwrap_account_key_with_master(&a.master, &a.account_key_id, &w).is_err());
+}
+
+#[tokio::test]
+async fn v2_patch_and_rotation_check_hierarchy_and_account_key() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "patch2@example.com").await;
+    let sync = sync_all(&app, &a.token).await;
+    let v = sync["vaults"][0].clone();
+    let rewrapped =
+        wrap_vault_key_with_account_key(&a.account_key, "a", epoch_of(&v), &a.vault_key)
+            .unwrap()
+            .to_string();
+    let patch = |body: Value| {
+        let app = &app;
+        let token = a.token.clone();
+        let version = v["version"].as_i64();
+        async move {
+            app.call(
+                Method::PATCH,
+                "/api/v1/vaults/a",
+                Some(&token),
+                version,
+                Some(body),
+            )
+            .await
+        }
+    };
+    // 版を付けない古いクライアントのラップの更新は断る
+    let res = patch(
+        json!({ "wrapped_key": rewrapped, "key_epoch": v["key_epoch"],
+        "master_key_generation": 2 }),
+    )
+    .await;
+    assert_eq!(res.body["error"], "key_hierarchy_changed");
+    // 違う Account Key の ID は断る
+    let res = patch(
+        json!({ "wrapped_key": rewrapped, "key_epoch": v["key_epoch"],
+        "key_hierarchy": 2, "account_key_id": generate_key_id().unwrap() }),
+    )
+    .await;
+    assert_eq!(res.body["error"], "account_key_changed");
+    // 範囲の外の版は 400
+    let res = patch(
+        json!({ "wrapped_key": rewrapped, "key_epoch": v["key_epoch"],
+        "key_hierarchy": 5 }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    // 正しい版と ID なら通る
+    let res = patch(
+        json!({ "wrapped_key": rewrapped, "key_epoch": v["key_epoch"],
+        "key_hierarchy": 2, "account_key_id": a.account_key_id }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    // ローテーションの開始も、版と Account Key の ID を照らす
+    let sync = sync_all(&app, &a.token).await;
+    let v = sync["vaults"][0].clone();
+    let begin = |extra: Value| {
+        let app = &app;
+        let token = a.token.clone();
+        let version = v["version"].as_i64();
+        let epoch = epoch_of(&v);
+        async move {
+            let mut body = json!({ "key_epoch": epoch + 1, "encrypted_metadata": "v1:xchacha20poly1305:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA" });
+            for (k, val) in extra.as_object().unwrap() {
+                body[k] = val.clone();
+            }
+            app.call(
+                Method::POST,
+                "/api/v1/vaults/a/rotation",
+                Some(&token),
+                version,
+                Some(body),
+            )
+            .await
+        }
+    };
+    let new_wrap = wrap_vault_key_with_account_key(
+        &a.account_key,
+        "a",
+        epoch_of(&v) + 1,
+        &generate_vault_key().unwrap(),
+    )
+    .unwrap()
+    .to_string();
+    let res = begin(json!({ "wrapped_key": new_wrap, "master_key_generation": 2 })).await;
+    assert_eq!(res.body["error"], "key_hierarchy_changed");
+    let res = begin(json!({ "wrapped_key": new_wrap, "key_hierarchy": 2,
+        "account_key_id": generate_key_id().unwrap() }))
+    .await;
+    assert_eq!(res.body["error"], "account_key_changed");
+}
+
+#[tokio::test]
+async fn clearing_a_staged_attempt_keeps_other_attempts() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("clear@example.com");
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    assert_eq!(
+        register(&app, &c, Some(&params)).await.status,
+        StatusCode::CREATED
+    );
+    let token = login(&app, &c).await;
+    let master = c.master_v2(&params);
+    let (res, _) = create_vault(&app, &token, &master, "a", Some(1)).await;
+    assert_eq!(res.status, StatusCode::CREATED);
+    let sync = sync_all(&app, &token).await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let ak = generate_account_key().unwrap();
+        let id = generate_key_id().unwrap();
+        let body = hierarchy_body(&sync, &master, &master, &ak, &id, 1, &params);
+        let res = post(
+            &app,
+            &token,
+            "/api/v1/account/key-hierarchy/staged-vaults",
+            body,
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        ids.push(id);
+    }
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!(
+                "/api/v1/account/key-hierarchy/staged-vaults?account_key_id={}",
+                ids[0]
+            ),
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    let left: Vec<String> = sqlx::query_scalar("SELECT attempt_id FROM master_kdf_staged_vaults")
+        .fetch_all(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, vec![ids[1].clone()]);
 }

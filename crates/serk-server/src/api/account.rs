@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 
 use zeroize::Zeroizing;
@@ -1225,13 +1225,34 @@ pub async fn stage_key_hierarchy_vaults(
         .map(Json)
 }
 
-/// `DELETE /account/key-hierarchy/staged-vaults`：版 2 への切り替えのために預けたラップを消す。
+/// `DELETE /account/key-hierarchy/staged-vaults?account_key_id=...` の問い合わせ。
+#[derive(Debug, Deserialize)]
+pub struct ClearAttempt {
+    /// 取りやめる試み（新しい Account Key の ID）。
+    pub account_key_id: String,
+}
+
+/// `DELETE /account/key-hierarchy/staged-vaults?account_key_id=...`：版 2 への切り替えのために預けた
+/// ラップのうち、その試みの分だけを消す（ほかの端末の試みは残す。ADR 0017 の 1）。
 pub async fn clear_key_hierarchy_staged_vaults(
     State(state): State<AppState>,
     user: AuthUser,
+    Query(q): Query<ClearAttempt>,
 ) -> ApiResult<axum::http::StatusCode> {
     require_full_session(&user)?;
-    clear_staged(&state, &user, Purpose::KeyHierarchy).await
+    validate_account_key_id(&q.account_key_id)?;
+    let mut tx = user.begin_write(&state).await?;
+    sqlx::query(
+        "DELETE FROM master_kdf_staged_vaults
+         WHERE user_id = ? AND purpose = ? AND attempt_id = ?",
+    )
+    .bind(user.user_id)
+    .bind(Purpose::KeyHierarchy.as_str())
+    .bind(&q.account_key_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 /// Vault Key のラップを書き込むトランザクションの中で、ラップに使った鍵を照らす（ADR 0012 の 5-1、
@@ -1252,6 +1273,12 @@ pub(crate) async fn check_wrapping_key(
     key_hierarchy: Option<i64>,
     account_key_id: Option<&str>,
 ) -> ApiResult<Option<String>> {
+    Hierarchy {
+        key_hierarchy,
+        account_key_id,
+        wrapped_account_key: None,
+    }
+    .validate()?;
     let (current_generation, current_hierarchy, current_account_key_id): (
         i64,
         i64,
