@@ -2629,3 +2629,33 @@ fn bitwarden_import_creates_items_once() {
         "{err:#}"
     );
 }
+
+/// 取り込みの途中でアカウントのアイテム数の上限に達したら、そこで止まり、上限に達したことと
+/// 空きを作ってから流し直せばよいことを伝える（#192）。
+#[test]
+fn bitwarden_import_stops_at_the_account_item_limit() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.restart_server_with(serk_server::config::Settings {
+        account_item_limit: 2,
+        ..serk_server::config::Settings::for_tests()
+    });
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let path = f.dir.path().join("bitwarden.json");
+    std::fs::write(&path, crate::import::SAMPLE).unwrap();
+    let err = crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("空きを作ってから流し直すと"), "{text}");
+    assert!(text.contains("アイテム数が上限に達しています"), "{text}");
+    assert_eq!(f.server_state().items_in(&vid, false).count(), 2);
+}

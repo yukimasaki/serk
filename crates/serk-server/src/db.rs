@@ -1275,4 +1275,71 @@ mod tests {
         assert_eq!(mode, 0o644);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// 0010 まで当たった DB に 0011（#192 の保存の上限）を当てると、既存の行から量を数え直す。
+    #[tokio::test]
+    async fn storage_quota_migration_counts_existing_rows() {
+        let pool = memory_pool_options()
+            .connect_with(memory_options().unwrap())
+            .await
+            .unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < 11) {
+            sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO users (id, email, kdf_memory_kib, kdf_iterations, kdf_parallelism,
+                                kdf_salt, verifier, verifier_salt, verifier_memory_kib,
+                                verifier_iterations, verifier_parallelism, created_at)
+             VALUES (1, 'a@example.com', 8, 1, 1, x'00', x'00', x'00', 8, 1, 1, 0),
+                    (2, 'b@example.com', 8, 1, 1, x'00', x'00', x'00', 8, 1, 1, 0);
+             INSERT INTO vaults (pk, user_id, id, encrypted_metadata, wrapped_key, generation,
+                                 version, sync_cursor, data_bytes, created_at, updated_at)
+             VALUES (1, 1, 'v', 'mmmm', 'kk', 1, 1, 1, 6, 0, 0),
+                    (2, 2, 'v', 'm', 'k', 1, 1, 1, 2, 0, 0);
+             INSERT INTO items (pk, vault_pk, user_id, id, encrypted_payload, payload_bytes,
+                                version, created_at, updated_at, deleted_at)
+             VALUES (1, 1, 1, 'a', 'pppppppppp', 10, 2, 0, 0, NULL),
+                    (2, 1, 1, 'b', 'ppppp', 5, 3, 0, 0, 1),
+                    (3, 2, 2, 'a', 'p', 1, 2, 0, 0, NULL);
+             INSERT INTO item_revisions (item_pk, revision_number, encrypted_payload, created_at)
+             VALUES (1, 1, 'rrr', 0), (2, 1, 'rr', 0);
+             INSERT INTO vault_rotations (vault_pk, rotation_id, key_epoch, wrapped_key,
+                                          encrypted_metadata, base_version, created_at)
+             VALUES (1, 'rot', 2, 'KK', 'MMM', 1, 0);
+             INSERT INTO vault_rotation_items (vault_pk, item_pk, item_version, encrypted_payload)
+             VALUES (1, 1, 2, 'ssssssss');
+             INSERT INTO vault_rotation_revisions
+                 (vault_pk, item_pk, revision_number, item_version, encrypted_payload)
+             VALUES (1, 1, 1, 2, 'ssss');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let m = MIGRATOR.iter().find(|m| m.version == 11).unwrap();
+        sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
+
+        let usage: Vec<(i64, i64, i64)> =
+            sqlx::query_as("SELECT item_count, stored_bytes, staged_bytes FROM users ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        // 1 人目：Vault 6 + アイテム 10 + 5（ゴミ箱）+ 履歴 3 + 2。一時保存は 2 + 3 + 8 + 4。
+        assert_eq!(usage, [(2, 26, 17), (1, 3, 0)]);
+
+        // 当てたあとの変更はトリガーが追う。
+        sqlx::raw_sql(
+            "DELETE FROM vault_rotations WHERE vault_pk = 1;
+             DELETE FROM items WHERE pk = 2;
+             UPDATE items SET encrypted_payload = 'pp', payload_bytes = 2 WHERE pk = 1;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let usage: (i64, i64, i64) =
+            sqlx::query_as("SELECT item_count, stored_bytes, staged_bytes FROM users WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(usage, (1, 6 + 2 + 3, 0));
+    }
 }

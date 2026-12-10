@@ -80,6 +80,12 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
         (Some(404), _) => Some(
             "サーバにありません（ほかの端末で削除された可能性があります。`serk sync` で取り直してください）",
         ),
+        (Some(409), Some("item_limit_exceeded")) => Some(
+            "アイテム数が上限に達しています。`serk item delete --purge` で不要なアイテムを完全に削除してください（ゴミ箱のアイテムも数えます）",
+        ),
+        (Some(409), Some("storage_limit_exceeded")) => Some(
+            "保存容量が上限に達しています。`serk item delete --purge` で不要なアイテムを完全に削除してください（ゴミ箱のアイテムと履歴も数えます）",
+        ),
         (Some(413), _) => Some("アイテムが大きすぎます"),
         _ => None,
     };

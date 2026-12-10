@@ -12,6 +12,7 @@ import {
   checkSignupsOpen,
   describeAuthError,
   newSecretKey,
+  quotaMessage,
   registerAccount,
 } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
@@ -90,6 +91,27 @@ describe("VaultSession", () => {
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub トークン");
     const create = server.requests.find((r) => r.method === "POST" && r.path.endsWith("/items"))!;
     expect((create.body as { vault_generation: number }).vault_generation).toBe(server.vaults.get(vaultId)!.generation);
+  });
+
+  it("アカウントのアイテム数の上限で断られたら、完全に削除すれば空くことを伝える", async () => {
+    const { session } = await signUp();
+    const vaultId = await session.createVault("開発");
+    server.itemLimit = 1;
+    await session.createItem(vaultId, payload("1 件目", "a"));
+    const err = await session.createItem(vaultId, payload("2 件目", "b")).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UserError);
+    expect(err).not.toBeInstanceOf(ConflictError);
+    expect((err as Error).message).toBe(
+      "アイテム数が上限に達しています。不要なアイテムを完全に削除してください（ゴミ箱のアイテムも数えます）。",
+    );
+  });
+
+  it("保存容量の上限で断られたときの文言", () => {
+    expect(quotaMessage(new ApiError(409, { error: "storage_limit_exceeded", limit: 1 }))).toBe(
+      "保存容量が上限に達しています。不要なアイテムを完全に削除してください（ゴミ箱のアイテムと履歴も数えます）。",
+    );
+    expect(quotaMessage(new ApiError(409, { error: "version_conflict" }))).toBeNull();
+    expect(quotaMessage(new Error("x"))).toBeNull();
   });
 
   it("差分同期を has_more が false になるまで続け、別の端末でも同じ内容を復号できる", async () => {

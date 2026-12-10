@@ -640,6 +640,17 @@ fn too_large(e: &anyhow::Error) -> bool {
     })
 }
 
+/// アカウントの保存の上限（アイテム数・容量）で断られたか。流し直しても続きを取り込めない。
+fn quota_exceeded(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<crate::api::ApiError>(),
+            Some(crate::api::ApiError::Status { status: 409, code, .. })
+                if code == "item_limit_exceeded" || code == "storage_limit_exceeded"
+        )
+    })
+}
+
 /// `serk import bitwarden <ファイル> [--vault <Vault>]`。
 pub fn bitwarden(
     ctx: &Ctx,
@@ -787,6 +798,12 @@ pub fn bitwarden(
     if let Some((name, e)) = failure {
         if name.is_empty() {
             return Err(e.context("確認済みの版番号を保存できませんでした"));
+        }
+        if quota_exceeded(&e) {
+            return Err(e.context(format!(
+                "{} で止まりました。空きを作ってから流し直すと、取り込んだアイテムは飛ばして残りを取り込みます",
+                shown(&name)
+            )));
         }
         return Err(e.context(format!(
             "{} で止まりました。流し直すと、取り込んだアイテムは飛ばして残りを取り込みます",

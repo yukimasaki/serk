@@ -62,6 +62,8 @@ mkdir -m 700 serk-data
 | `SERK_KDF_TARGET` | （無し） | 鍵導出の第 2 段の目標のコスト（ADR 0012） |
 | `SERK_ITEM_REVISION_LIMIT` | `20` | アイテムごとの履歴の世代数 |
 | `SERK_TRASH_RETENTION_DAYS` | `30` | ゴミ箱の保持日数（`0` で自動削除しない） |
+| `SERK_ACCOUNT_ITEM_LIMIT` | `100000` | アカウントごとのアイテムの数の上限（ゴミ箱のものを含む。`0` で上限なし）。超えると 409 `item_limit_exceeded`（ADR 0008 の 2.1） |
+| `SERK_ACCOUNT_STORAGE_LIMIT_MIB` | `1024` | アカウントごとに保存できる暗号文の大きさの上限（MiB。Vault・アイテム・ゴミ箱・履歴の合計。`0` で上限なし）。超えると 409 `storage_limit_exceeded`（ADR 0008 の 2.1） |
 | `SERK_TOMBSTONE_RETENTION_DAYS` | `90` | 差分同期の削除記録の保持日数 |
 | `SERK_SIGNUPS_ALLOWED` | `true` | `false` で、アカウントの登録（`/api/v1/auth/register` と `/api/v1/auth/registration-params`）を 403 `registration_closed` で断る。登録済みのアカウントのログインは変わらない |
 | `RUST_LOG` | `info` | ログの量 |

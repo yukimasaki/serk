@@ -15,6 +15,8 @@
 //!   同じ ID で作り直した Vault（別の Vault Key）に、古い鍵で暗号化したアイテムを入れさせない
 //! - 作成と更新では、暗号化に使った鍵の世代（`key_epoch`）も照合する。ローテーションで
 //!   替わる前の Vault Key で暗号化したアイテムを入れさせない（ADR 0013）
+//! - 作成と更新は、アカウントの保存の上限（アイテムの数・バイト数）を照らす（[`quota`]、#192）。
+//!   超えれば 409（`item_limit_exceeded` / `storage_limit_exceeded`）
 //! - 暗号文は 1 つにつき [`MAX_ITEM_ENVELOPE_LEN`] まで。更新は暗号文を 2 つ送るので、
 //!   本文の上限を作成の倍にしてある（[`CREATE_BODY_LIMIT`] / [`UPDATE_BODY_LIMIT`]）
 
@@ -28,6 +30,7 @@ use sqlx::{Sqlite, Transaction};
 use crate::AppState;
 use crate::api::auth::AuthUser;
 use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
+use crate::api::quota;
 use crate::api::vaults::{byte_len, check_key_epoch, vault_key_state, vault_pk};
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
@@ -244,6 +247,7 @@ pub async fn create(
     }
     // 鍵がローテーションされている。同期して新しい Vault Key で暗号化し直してもらう。
     check_key_epoch(req.key_epoch, key_epoch)?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     let seq = touch(&mut tx, user.user_id, vpk).await?;
     let now = now_ms();
     let inserted = sqlx::query_scalar::<_, i64>(
@@ -269,6 +273,7 @@ pub async fn create(
         }
         Err(e) => return Err(e.into()),
     };
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let item = fetch_item(&mut tx, pk).await?;
     tx.commit().await?;
     Ok(with_etag(item.version, StatusCode::CREATED, item))
@@ -320,6 +325,7 @@ pub async fn update(
     }
     check_revision(req.revision, st.revision + 1)?;
     check_key_epoch(req.key_epoch, key_epoch)?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     let now = now_ms();
 
     // 更新前の中身を履歴に残す（revision_number は更新前の revision）。
@@ -366,6 +372,8 @@ pub async fn update(
     .bind(st.pk)
     .execute(&mut *tx)
     .await?;
+    // 履歴が 1 世代増えるので、中身が同じ大きさでも増えることがある。
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let item = fetch_item(&mut tx, st.pk).await?;
     tx.commit().await?;
     Ok(with_etag(item.version, StatusCode::OK, item))
