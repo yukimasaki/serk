@@ -8,8 +8,17 @@ const url = (value: string) => ({ name: "url", value, type: "url", protected: fa
 describe("FieldRow の URL", () => {
   it("値があれば、リンクにする", () => {
     render(<FieldRow field={url("https://example.com")} />);
-    expect(screen.getByRole("link", { name: "https://example.com" })).toHaveAttribute("href", "https://example.com");
+    expect(screen.getByRole("link", { name: "https://example.com" })).toHaveAttribute("href", "https://example.com/");
   });
+
+  it.each(["ms-settings:privacy", "javascript:alert(1)", "file:///etc/hosts", "example.com"])(
+    "http・https 以外の %s はリンクにせず、文字で出す（#221）",
+    (value) => {
+      const { container } = render(<FieldRow field={url(value)} />);
+      expect(container.querySelector("a")).toBeNull();
+      expect(screen.getByText(value)).toBeInTheDocument();
+    },
+  );
 
   it("値が空なら、リンクにしない", () => {
     const { container } = render(<FieldRow field={url("")} />);

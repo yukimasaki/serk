@@ -393,17 +393,17 @@ function LoginForm(props: {
   return (
     <form onSubmit={submit} aria-label="ログイン">
       <Field label="サーバの URL">
-        <input className={input} value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} autoComplete="url" required />
+        <input className={input} spellCheck={false} value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} autoComplete="url" required />
       </Field>
       {serverUrl !== "" && !origin && <p className="mb-2 text-xs text-red-800">https の URL を入力してください（http は localhost だけ）。</p>}
       <Field label="メールアドレス">
-        <input className={input} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" required />
+        <input className={input} spellCheck={false} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" required />
       </Field>
       <Field label="マスターパスワード">
-        <input className={input} type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
+        <input className={input} spellCheck={false} type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
       </Field>
       <Field label={sameAccount ? "Secret Key（保存済み）" : "Secret Key"}>
-        <input className={input} type="password" value={secretKey} onChange={(e) => setSecretKey(e.target.value)} autoComplete="off" required={!sameAccount} />
+        <input className={input} spellCheck={false} type="password" value={secretKey} onChange={(e) => setSecretKey(e.target.value)} autoComplete="off" required={!sameAccount} />
       </Field>
       <label className="mb-3 flex items-center gap-2 text-sm">
         <input type="checkbox" checked={storeSecretKey} onChange={(e) => setStoreSecretKey(e.target.checked)} />
@@ -527,11 +527,11 @@ function UnlockForm(props: { view: View; busy: boolean; onSubmit: (password: str
     >
       <p className="mb-2 text-sm">{props.view.email}</p>
       <Field label="マスターパスワード">
-        <input className={input} type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
+        <input className={input} spellCheck={false} type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
       </Field>
       {!props.view.secretKeyStored && (
         <Field label="Secret Key">
-          <input className={input} type="password" value={secretKey} onChange={(e) => setSecretKey(e.target.value)} autoComplete="off" required />
+          <input className={input} spellCheck={false} type="password" value={secretKey} onChange={(e) => setSecretKey(e.target.value)} autoComplete="off" required />
         </Field>
       )}
       <button className={button} type="submit" disabled={props.busy}>

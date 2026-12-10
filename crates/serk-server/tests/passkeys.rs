@@ -840,6 +840,26 @@ async fn login_returns_a_pending_login_once_a_passkey_is_registered() {
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
 }
 
+/// 保留中のログインには、制御文字と書式文字を取り除いた端末の名前が渡り、承認の画面の照会に
+/// そのまま出る（#221）。
+#[tokio::test]
+async fn approval_lookup_shows_the_normalized_device_name() {
+    let app = app().await;
+    let (c, _key, _) = signup_with_passkey(&app, "a2n@example.com").await;
+    let pending = start_login(&app, &c, "\u{202E}work\u{200D} laptop\u{2066}\t")
+        .await
+        .body;
+    let code = pending["user_code"].as_str().unwrap().to_owned();
+    let lookup = anon(
+        &app,
+        "/api/v1/auth/login/approvals/lookup",
+        json!({ "user_code": code }),
+    )
+    .await;
+    assert_eq!(lookup.status, StatusCode::OK, "{}", lookup.raw);
+    assert_eq!(lookup.body["device_name"], "work laptop");
+}
+
 #[tokio::test]
 async fn cli_login_is_approved_on_the_approval_page_and_picked_up_by_polling() {
     let app = app().await;
@@ -1826,6 +1846,26 @@ async fn a_prf_passkey_alone_starts_a_session_and_returns_the_prf_wrap() {
     // 同じ challenge は 2 回使えない。
     let res = anon(&app, "/api/v1/auth/passkey-unlock", body).await;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.raw);
+}
+
+/// パスキーでのログインも、端末の名前から制御文字と書式文字を取り除いて保存する（#221）。
+#[tokio::test]
+async fn a_prf_passkey_login_stores_the_normalized_device_name() {
+    let app = prf_app().await;
+    let (_c, token, mut key, id) = prf_account(&app, "p1n@example.com").await;
+    let res = enable_prf(&app, &token, id, &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+
+    let mut body = unlock_body(&app, &mut key, id).await;
+    body["device_name"] = json!("\u{202E}Web\u{200B}UI\r\n");
+    let res = anon(&app, "/api/v1/auth/passkey-unlock", body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let name: String = sqlx::query_scalar("SELECT device_name FROM sessions WHERE id = ?")
+        .bind(res.body["session_id"].as_str().unwrap())
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "WebUI");
 }
 
 #[tokio::test]

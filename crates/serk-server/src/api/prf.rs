@@ -572,7 +572,7 @@ pub async fn unlock(
     if still != Some((prf_key_id.clone(), prf_enabled_at)) {
         return Err(ApiError::Unauthorized);
     }
-    let device_name: String = req.device_name.chars().take(100).collect();
+    let device_name = crate::api::auth::normalize_device_name(&req.device_name);
     let now = now_ms();
     let tokens = insert_session(
         &state,

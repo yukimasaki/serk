@@ -949,7 +949,7 @@ pub async fn login(
     };
     // 鍵が合った。確かめる前に数えた送り元の失敗を戻す。
     source_guard.succeeded();
-    let device_name: String = req.device_name.chars().take(100).collect();
+    let device_name = normalize_device_name(&req.device_name);
 
     // パスキーの有無の判定とセッションの作成を、同じ書き込みのトランザクションで行う。最初の
     // パスキーの登録（ほかのセッションを失効させる、ADR 0015 の 4）と並んでも、2 つ目の要素を
@@ -978,6 +978,32 @@ pub async fn login(
     let pending =
         crate::api::login::start_pending_login(&state, user_id, auth_epoch, &device_name).await?;
     Ok((StatusCode::ACCEPTED, SecretJsonResponse(pending)).into_response())
+}
+
+/// 端末の名前の文字数の上限（Unicode のコードポイントで数える）。
+pub const DEVICE_NAME_MAX_CHARS: usize = 100;
+
+/// 端末の名前が空のときに使う名前。WebUI の表示（`web/src/lib/deviceName.ts`）と同じ文字列にする。
+pub const DEFAULT_DEVICE_NAME: &str = "不明な端末";
+
+/// 端末の名前を、保存して承認の画面に出せる形にそろえる（#221）。
+///
+/// 制御文字（Unicode の Cc）と書式文字（Cf。U+202E などの双方向の制御、ゼロ幅の文字）を取り除き、
+/// 前後の空白を削り、[`DEVICE_NAME_MAX_CHARS`] 文字に切り、切ったあとの末尾の空白を削る。残りが空なら
+/// [`DEFAULT_DEVICE_NAME`] にする。断らない（400 にしない）のは、古い CLI や拡張が送る名前でも
+/// ログインを止めないため。WebUI の `normalizeDeviceName` と同じ規則にする。
+pub fn normalize_device_name(raw: &str) -> String {
+    let kept: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() && !is_format_char(c))
+        .collect();
+    let cut: String = kept.trim().chars().take(DEVICE_NAME_MAX_CHARS).collect();
+    let cut = cut.trim_end();
+    if cut.is_empty() {
+        DEFAULT_DEVICE_NAME.to_owned()
+    } else {
+        cut.to_owned()
+    }
 }
 
 /// 普通のセッションを作り、トークンを返す。
@@ -1212,7 +1238,7 @@ pub async fn issue_extension_session(
 
     let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
     let tokens = issue_tokens(&state, session_id.clone())?;
-    let device_name: String = req.device_name.chars().take(100).collect();
+    let device_name = normalize_device_name(&req.device_name);
 
     let mut tx = db::begin_write(&state.pool).await?;
     let now = now_ms();
@@ -1372,6 +1398,43 @@ async fn revoke(state: &AppState, user_id: i64, session_id: &str) -> ApiResult<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 端末の名前から制御文字と書式文字を取り除き、空白を削って 100 文字に切る（#221）。
+    #[test]
+    fn device_names_are_normalized() {
+        // 文字の並びを逆に見せる U+202E とゼロ幅の文字を取り除く。
+        assert_eq!(normalize_device_name("my\u{202E}gpj.exe"), "mygpj.exe");
+        assert_eq!(
+            normalize_device_name("lap\u{200B}top\u{FEFF}\u{2066}"),
+            "laptop"
+        );
+        // 改行やタブ（Cc）も取り除く。
+        assert_eq!(normalize_device_name("a\nb\tc\u{7F}\u{85}"), "abc");
+        // 前後の空白を削る。取り除いたあとに残った空白も削る。
+        assert_eq!(
+            normalize_device_name("  \u{200B} serk-cli (host) \u{3000}"),
+            "serk-cli (host)"
+        );
+        // 空や、取り除くと空になる名前は、既定の名前にする。
+        assert_eq!(normalize_device_name(""), DEFAULT_DEVICE_NAME);
+        assert_eq!(
+            normalize_device_name(" \u{202E}\u{200D}\n "),
+            DEFAULT_DEVICE_NAME
+        );
+        // 100 文字（コードポイント）に切り、切ったあとの末尾の空白を削る。
+        let long = format!("{} {}", "あ".repeat(99), "い".repeat(10));
+        assert_eq!(normalize_device_name(&long), "あ".repeat(99));
+        let emoji = "😀".repeat(150);
+        assert_eq!(
+            normalize_device_name(&emoji).chars().count(),
+            DEVICE_NAME_MAX_CHARS
+        );
+        // 取り除くのは切る前なので、書式文字で 100 文字を埋めても名前は残る。
+        let padded = format!("{}name", "\u{200B}".repeat(200));
+        assert_eq!(normalize_device_name(&padded), "name");
+        // 絵文字の結合（ZWJ は Cf）は崩れるが、文字そのものは残す。
+        assert_eq!(normalize_device_name("👩\u{200D}💻"), "👩💻");
+    }
 
     /// DB のトリガーに止められたセッションの作成は、409 `second_factor_required` にする。
     #[tokio::test]

@@ -160,6 +160,7 @@ export function ItemEditor({
           label="タイトル"
           required
           autoComplete="off"
+          spellCheck={false}
           supportingText="必須"
           error={!!errors.title}
           errorText={errors.title?.message}
@@ -214,6 +215,7 @@ export function ItemEditor({
                 placeholder="セクション名（任意）"
                 data-slot="section-name"
                 autoComplete="off"
+                spellCheck={false}
                 className="min-w-0 flex-1 border-b border-transparent bg-transparent px-1 py-1 text-title-small text-on-surface-variant outline-none placeholder:text-on-surface-variant/70 hover:border-outline-variant focus-visible:border-b-2 focus-visible:border-primary"
                 {...register(`sections.${si}.name`)}
               />
@@ -277,6 +279,7 @@ export function ItemEditor({
             label="タグ"
             placeholder="Enter で追加"
             autoComplete="off"
+            spellCheck={false}
             value={tagInput}
             onChange={(e) => setTagInput(e.target.value)}
             onKeyDown={(e) => {
@@ -288,7 +291,7 @@ export function ItemEditor({
           />
         </div>
 
-        <TextField label="メモ" multiline rows={4} {...register("notes")} />
+        <TextField label="メモ" multiline rows={4} spellCheck={false} {...register("notes")} />
       </fieldset>
     </form>
   );
@@ -380,6 +383,7 @@ function FieldsEditor({
               label="フィールド名"
               aria-label={`フィールド ${fi + 1} の名前`}
               autoComplete="off"
+              spellCheck={false}
               containerClassName="col-span-1"
               {...register(`sections.${si}.fields.${fi}.name`)}
             />

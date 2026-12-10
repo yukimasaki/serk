@@ -51,6 +51,7 @@ export function VaultHeader({
           label="Vault 名"
           required
           autoFocus
+          spellCheck={false}
           containerClassName="w-auto min-w-0 flex-1"
           value={editing.name}
           onChange={(e) => setEditing({ ...editing, name: e.target.value })}
