@@ -134,8 +134,17 @@ fn with_api_on<T>(
 /// 読み込みから保存までを `cache.lock` で直列にする。並んで同期したとき、先に古い応答を
 /// 受けた処理が、あとから新しいキャッシュを古いもので上書きしないように。
 pub fn sync_now(home: &Home, account: &Account) -> anyhow::Result<(Cache, SyncOutcome)> {
+    sync_now_with(home, account, None)
+}
+
+/// [`sync_now`] に、ほかの端末が作り直した Account Key を確かめる鍵（[`masterkdf::Verify`]）を渡す。
+pub(crate) fn sync_now_with(
+    home: &Home,
+    account: &Account,
+    verify: Option<masterkdf::Verify<'_>>,
+) -> anyhow::Result<(Cache, SyncOutcome)> {
     let guard = home.lock_cache()?;
-    sync_locked(home, account, guard, None)
+    sync_locked(home, account, guard, None, verify)
 }
 
 /// [`sync_now`] の本体（`cache.lock` を取ったあと）。
@@ -146,6 +155,7 @@ fn sync_locked(
     account: &Account,
     _guard: crate::state::DirLock,
     budget: Option<std::time::Duration>,
+    verify: Option<masterkdf::Verify<'_>>,
 ) -> anyhow::Result<(Cache, SyncOutcome)> {
     let mut cache = home.load_cache()?;
     let mut known = home.load_known()?;
@@ -164,7 +174,7 @@ fn sync_locked(
     // 新しい世代のラップを含むキャッシュは、その世代のパラメータを `account.json` に残してから
     // 保存する（取れなければ前のキャッシュのまま残し、開けなくならないようにする）。
     if let Some(generation) = outcome.master_key_generation {
-        take_new_generation(home, account, generation)?;
+        take_new_generation(home, account, generation, verify)?;
     }
     take_new_account_keys(home, account, &cache)?;
     home.save_known(&known)?;
@@ -224,7 +234,12 @@ fn newest_generation(home: &Home, account: &Account) -> i64 {
 /// 差分同期の最後のページの世代が手元の最も新しい世代より新しければ（ほかの端末が切り替えた）、
 /// サーバのパラメータを取って `kdf_known` に足す（旧い世代は残す。ADR 0012 の 6・6-1）。
 /// 取れなければエラーにし、呼び出し側はキャッシュを保存しない（前のキャッシュは開けるまま残る）。
-fn take_new_generation(home: &Home, account: &Account, generation: i64) -> anyhow::Result<()> {
+fn take_new_generation(
+    home: &Home,
+    account: &Account,
+    generation: i64,
+    verify: Option<masterkdf::Verify<'_>>,
+) -> anyhow::Result<()> {
     let has = |home: &Home| -> bool {
         home.load_account()
             .ok()
@@ -240,11 +255,18 @@ fn take_new_generation(home: &Home, account: &Account, generation: i64) -> anyho
     // 手元に無い世代：新しい世代ならサーバから取り込む。古い世代（サーバを古いバックアップに戻した、
     // 消したあとの世代）なら、そのキャッシュは開けないので保存しない。
     if generation > newest_generation(home, account) {
-        with_api(home, account, |api| api.master_kdf())
-            .and_then(|state| masterkdf::reconcile(home, &state))
-            .context(
-                "ほかの端末で切り替わった鍵導出のパラメータを取り込めなかったので、キャッシュを更新しませんでした",
-            )?;
+        let state = with_api(home, account, |api| api.master_kdf())?;
+        // 確かめる鍵を渡されていなければ、解錠してある鍵束の Master Key で確かめる。
+        let disk = home.account()?;
+        let keyring = match verify {
+            None if disk.mode == Mode::Keyring => keyring_masters(&disk).ok(),
+            _ => None,
+        };
+        let from_keyring = keyring.as_ref().map(|m| m.verifier(&disk));
+        let verify = verify.or(from_keyring.as_ref().map(|v| v as masterkdf::Verify<'_>));
+        masterkdf::reconcile_with(home, &state, verify).context(
+            "ほかの端末で切り替わった鍵導出のパラメータを取り込めなかったので、キャッシュを更新しませんでした",
+        )?;
     }
     // 同期したページの世代そのもののパラメータが手元に無ければ（取り込むあいだにさらに切り替わった
     // など）、開けないキャッシュを保存しない。
@@ -330,7 +352,7 @@ fn cache_for_unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<(Cache, bool
     // ほかのプロセスの同期を待つのは、決まった時間まで（手元のキャッシュで開ける状態で、
     // パスワードの入力を長く待たせない）。
     let synced = match ctx.home.lock_cache_within(UNLOCK_LOCK_WAIT)? {
-        Some(guard) => sync_locked(&ctx.home, account, guard, Some(UNLOCK_SYNC_BUDGET)),
+        Some(guard) => sync_locked(&ctx.home, account, guard, Some(UNLOCK_SYNC_BUDGET), None),
         None => Err(anyhow::anyhow!(
             "ほかの serk の同期が {} 秒で終わりませんでした",
             UNLOCK_LOCK_WAIT.as_secs()
@@ -746,8 +768,9 @@ pub(crate) fn finish_login(
     ctx.home.save_session(&session)?;
     // 第 2 段のパラメータと世代を取り込む（ログインしたので、オンラインで取れなければ止める）。
     let state = fetch_master_kdf(&ctx.home, &account)?;
+    let verify = masterkdf::verify_with_first(&first);
     if let Some(state) = &state {
-        masterkdf::reconcile(&ctx.home, state)?;
+        masterkdf::reconcile_with(&ctx.home, state, Some(&verify))?;
     }
     // ログインしたアカウントの ID を控える（ADR 0016 の 3-3）。前と同じサーバの同じアカウント
     // （ID が一致する）なら、`tag`（鍵束とエージェントの鍵の名前）は前のものを引き継ぐ。メールアドレスを
@@ -765,7 +788,8 @@ pub(crate) fn finish_login(
     // （`known-revisions.json`、巻き戻しを比べる基準）は残す。別のアカウントでログインするには
     // `serk purge` が要り、そのときに消える（ADR 0006 の 2.1）。
     ctx.home.save_cache(&Cache::default())?;
-    let (cache, outcome) = sync_now(&ctx.home, &account)?;
+    let (cache, outcome) = sync_now_with(&ctx.home, &account, Some(&verify))?;
+    drop(verify);
     let masters = Masters::derive(&first, &ctx.home.account()?)?;
     // 鍵を取り出して確かめた Vault の鍵の世代は、エージェントに預けるかどうかにかかわらず残す。
     verify_master(&ctx.home, &masters, &cache)?;
@@ -1065,9 +1089,17 @@ pub(crate) fn upgrade_master_kdf(
 
 /// サーバの第 2 段の状態を取り直し、`account.json` に取り込む。
 pub(crate) fn refresh_master_kdf(home: &Home) -> anyhow::Result<MasterKdfState> {
+    refresh_master_kdf_with(home, None)
+}
+
+/// [`refresh_master_kdf`] に、作り直した Account Key を確かめる鍵を渡す。
+pub(crate) fn refresh_master_kdf_with(
+    home: &Home,
+    verify: Option<masterkdf::Verify<'_>>,
+) -> anyhow::Result<MasterKdfState> {
     let account = home.account()?;
     let state = with_api(home, &account, |api| api.master_kdf())?;
-    masterkdf::reconcile(home, &state)?;
+    masterkdf::reconcile_with(home, &state, verify)?;
     Ok(state)
 }
 
@@ -1584,12 +1616,19 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     let (cache, synced) = cache_for_unlock(ctx, &account)?;
     // 第 2 段の今の値（オフラインなら、控えた値のまま開く）。同期だけが失敗しても取りに行く
     // （候補を確かめて片付けるため。ADR 0012 の 6 節）。
+    // ほかの端末が作り直した Account Key は、パスワードを入れたあとに確かめてから取り込む。
+    let mut deferred = false;
     let state = if ctx.no_sync {
         None
     } else {
         match fetch_master_kdf(&ctx.home, &account) {
             Ok(Some(state)) => {
-                masterkdf::reconcile(&ctx.home, &state)?;
+                match masterkdf::reconcile(&ctx.home, &state) {
+                    Err(e) if masterkdf::is_unverified(&e) => deferred = true,
+                    r => {
+                        r?;
+                    }
+                }
                 // アカウントの ID を控え、違う ID が返ったら止める（ADR 0016 の 3-3）。
                 crate::account::track_account_id(&ctx.home, false)?;
                 Some(state)
@@ -1620,6 +1659,9 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             drop(password);
             let masters = Masters::derive(&first, &account)?;
             let (masters, cache) = verify_derived_fresh(ctx, &account, &first, masters, cache)?;
+            if deferred {
+                take_deferred(ctx, &first, state.as_ref())?;
+            }
             let (masters, _) = upgrade_after_password(ctx, &first, state, cache, masters);
             drop(first);
             keyring_unlock(&account, &masters, &sk, timeout)?;
@@ -1638,10 +1680,11 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             let needs_marks = !cfg.sealed_marks && !cache.vaults.is_empty();
             // 第 2 段を目標に上げる・鍵の階層を版 2 に切り替えるには、マスターパスワードが要る
             // （ADR 0012 の 2 節、ADR 0017 の 1）。
-            let switch = state.as_ref().is_some_and(|s| {
-                masterkdf::wants_switch(s)
-                    || crate::key_hierarchy::can_switch(&ctx.home, &account, s)
-            });
+            let switch = deferred
+                || state.as_ref().is_some_and(|s| {
+                    masterkdf::wants_switch(s)
+                        || crate::key_hierarchy::can_switch(&ctx.home, &account, s)
+                });
             // 切り替えだけが理由か（預けた鍵も名前も、Secret Key の控えもそのまま使える）。
             let only_switch =
                 !rekey && stale.is_empty() && !needs_marks && cfg.sealed_secret_key.is_some();
@@ -1668,6 +1711,9 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                 }
                 let (first, masters, sk, cache) =
                     agent_master(ctx, &mut link, &account, cache, rekey)?;
+                if deferred {
+                    take_deferred(ctx, &first, state.as_ref())?;
+                }
                 let (masters, cache) = upgrade_after_password(ctx, &first, state, cache, masters);
                 drop(first);
                 let mut account = ctx.home.account()?;
@@ -1706,6 +1752,20 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// 解錠の前に確かめられなかった、ほかの端末が作り直した Account Key を、パスワードから導出した鍵で
+/// 確かめてから取り込み、同期し直す（[`masterkdf::UnverifiedAccountKey`]）。
+fn take_deferred(
+    ctx: &Ctx,
+    first: &FirstStage,
+    state: Option<&MasterKdfState>,
+) -> anyhow::Result<()> {
+    let Some(state) = state else { return Ok(()) };
+    let verify = masterkdf::verify_with_first(first);
+    masterkdf::reconcile_with(&ctx.home, state, Some(&verify))?;
+    sync_now_with(&ctx.home, &ctx.home.account()?, Some(&verify))?;
     Ok(())
 }
 

@@ -458,7 +458,9 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
     let account = home.account()?;
     account.ensure_logged_in()?;
     masterkdf::check_base(&account.kdf_params()?)?;
-    let state = session::refresh_master_kdf(home)?;
+    // ほかの端末が作り直した Account Key は、パスワードから導出した鍵で確かめてから取り込むので、ここでは
+    // サーバの状態を読むだけにする。
+    let state = session::with_api(home, &account, |api| api.master_kdf())?;
     anyhow::ensure!(
         state.key_hierarchy == Some(2),
         "このアカウントはまだ Account Key を使っていません"
@@ -467,26 +469,32 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
         let id = state
             .pending_account_key_id
             .context("Account Key の作り直しは途中ではありません")?;
-        session::with_api(home, &home.account()?, |api| {
-            api.abort_account_key_rotation(&id)
-        })
-        .map_err(|e| match status_code(&e) {
-            Some((409, code)) if code == "account_key_rotation_started" => anyhow::anyhow!(
-                "Vault の切り替えが始まっているので取りやめられません。`serk account rotate-key` で最後まで進めてください"
-            ),
-            _ => e,
-        })?;
+        session::with_api(home, &account, |api| api.abort_account_key_rotation(&id)).map_err(
+            |e| match status_code(&e) {
+                Some((409, code)) if code == "account_key_rotation_started" => anyhow::anyhow!(
+                    "Vault の切り替えが始まっているので取りやめられません。`serk account rotate-key` で最後まで進めてください"
+                ),
+                _ => e,
+            },
+        )?;
         session::refresh_master_kdf(home)?;
         println!("Account Key の作り直しを取りやめました。");
         return Ok(());
     }
-    // 前の実行で確定を送ったが、結果を確かめられなかった。その ID が今の Account Key なら確定している
-    // ので、作り直しを始め直さずに、同期と手元の鍵の更新だけを済ませる。
-    let finalizing = home.account()?.finalizing_account_key_id;
-    if let (Some(id), None) = (&finalizing, &state.pending_account_key_id) {
-        if state.account_key_id.as_deref() == Some(id.as_str()) {
-            let (cache, _) = session::sync_now(home, &home.account()?)?;
-            let (first, _, _, _) = current_keys(ctx, &home.account()?, cache)?;
+    let finalizing = account.finalizing_account_key_id.clone();
+    let finished = finalizing.is_some() && state.account_key_id == finalizing;
+    // 始めるときは、パスワードを聞く前に、パスキーの有無（WebUI に案内する）を確かめる。
+    if !finished && state.pending_account_key_id.is_none() {
+        let info = session::with_api(home, &account, |api| api.account())?;
+        anyhow::ensure!(info.passkeys == 0, USE_WEBUI);
+    }
+    let (first, _, _, _) = current_keys(ctx, &account, home.load_cache()?)?;
+    let verify = masterkdf::verify_with_first(&first);
+    let state = session::refresh_master_kdf_with(home, Some(&verify))?;
+    // 前の実行で確定を送ったが、結果を確かめられなかった。サーバの今の Account Key がその ID なら確定して
+    // いるので、手元の状態の更新だけで終える（ほかの端末がもう次の作り直しを始めていても、それは進めない）。
+    if finalizing.is_some() {
+        if state.account_key_id == finalizing {
             finish_rotation(ctx, &first)?;
             println!("Account Key を作り直しました。");
             return Ok(());
@@ -496,19 +504,32 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
             Ok(())
         })?;
     }
-    if state.pending_account_key_id.is_none() {
-        let info = session::with_api(home, &home.account()?, |api| api.account())?;
-        anyhow::ensure!(info.passkeys == 0, USE_WEBUI);
-    }
-    let (cache, _) = session::sync_now(home, &home.account()?)?;
+    let (cache, _) = session::sync_now_with(home, &home.account()?, Some(&verify))?;
     let account = home.account()?;
-    let (first, _, _, _) = current_keys(ctx, &account, cache)?;
+    // エージェントの方式では、Vault ごとのローテーションを、単独の Vault のローテーションと同じく
+    // 書き込みとして承認させる（拒否されたら止める）。
+    let mut approver = match account.mode {
+        Mode::Agent => Some(session::open_keys(ctx, &account)?),
+        Mode::Keyring => None,
+    };
+    let mut approved = None;
     let state = match state.pending_account_key_id {
         Some(_) => {
             eprintln!("途中で止まった Account Key の作り直しを続けます。");
             state
         }
-        None => begin_rotation(ctx, &first, &state)?,
+        None => {
+            // 始める API は取り消せないこと（ほかの端末のログアウト、PRF・復旧キーのラップの削除）を
+            // 起こすので、送る前に承認を取る。エージェントの方式では、最初の Vault の書き込みの承認も先に取る。
+            let info = session::with_api(home, &account, |api| api.account())?;
+            anyhow::ensure!(info.passkeys == 0, USE_WEBUI);
+            confirm_rotation(ctx)?;
+            if let (Some(keys), Some(v)) = (approver.as_mut(), cache.vaults.values().next()) {
+                keys.authorize_new_vault(&v.id)?;
+                approved = Some(v.id.clone());
+            }
+            begin_rotation(ctx, &first, &state)?
+        }
     };
     let pending = state
         .pending_account_key_id
@@ -521,12 +542,6 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
         .pending_key(generation)
         .filter(|w| matches!(w, WrapKey::Account { id, .. } if *id == pending))
         .context("保留の Account Key を開けません")?;
-    // エージェントの方式では、Vault ごとのローテーションを、単独の Vault のローテーションと同じく
-    // 書き込みとして承認させる（拒否されたら止める）。
-    let mut approver = match account.mode {
-        Mode::Agent => Some(session::open_keys(ctx, &home.account()?)?),
-        Mode::Keyring => None,
-    };
     let mut done = None;
     #[cfg(test)]
     let mut rotated = 0usize;
@@ -542,7 +557,10 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
             if STOP_ROTATION_AFTER.with(std::cell::Cell::get) == Some(rotated) {
                 anyhow::bail!("テストで止めた");
             }
-            if let Some(keys) = approver.as_mut() {
+            // 始める前に承認を取った Vault は、もう一度は聞かない。
+            if approved.as_deref() == Some(v.id.as_str()) {
+                approved = None;
+            } else if let Some(keys) = approver.as_mut() {
                 keys.authorize_new_vault(&v.id)?;
             }
             let old = crate::keys::open_vault_key_any(Some(home), &masters, v)?;
@@ -585,7 +603,7 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
                 if LOSE_FINALIZE.with(std::cell::Cell::get) == 2 {
                     return Err(e);
                 }
-                let s = session::refresh_master_kdf(home).map_err(|_| e)?;
+                let s = session::refresh_master_kdf_with(home, Some(&verify)).map_err(|_| e)?;
                 anyhow::ensure!(
                     s.account_key_id.as_deref() == Some(pending.as_str()),
                     "Account Key の作り直しを確定できませんでした。もう一度実行してください"
@@ -601,6 +619,19 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
     )?;
     finish_rotation(ctx, &first)?;
     println!("Account Key を作り直しました。");
+    Ok(())
+}
+
+/// 作り直しを始める前に、起きることを示して確かめる。
+fn confirm_rotation(ctx: &Ctx) -> anyhow::Result<()> {
+    eprintln!(
+        "作り直しを始めると、ほかの端末はログアウトし、パスキーでのロック解除と復旧キーは使えなくなります。"
+    );
+    let answer = ctx.prompter.visible("続けますか？ (y/N): ")?;
+    anyhow::ensure!(
+        matches!(answer.trim(), "y" | "Y" | "yes"),
+        "作り直しを始めませんでした"
+    );
     Ok(())
 }
 
@@ -654,8 +685,9 @@ fn begin_rotation(
 /// 新しい世代の鍵を置き、エージェントの方式では新しい Vault Key を預け直す。
 fn finish_rotation(ctx: &Ctx, first: &FirstStage) -> anyhow::Result<()> {
     let home = &ctx.home;
-    session::refresh_master_kdf(home)?;
-    let (cache, _) = session::sync_now(home, &home.account()?)?;
+    let verify = masterkdf::verify_with_first(first);
+    session::refresh_master_kdf_with(home, Some(&verify))?;
+    let (cache, _) = session::sync_now_with(home, &home.account()?, Some(&verify))?;
     let mut account = home.account()?;
     let masters = Masters::derive(first, &account)?;
     match account.mode {

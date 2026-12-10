@@ -756,13 +756,14 @@ impl KnownMasterKdf {
         }
     }
 
-    /// この世代で Vault Key を包む Account Key の ID（今と保留）。
+    /// この世代で Vault Key を包む Account Key の ID（今と保留）。消えた保留の鍵の控え
+    /// （`retired_account_keys`）は含めない（オフラインで手元のキャッシュを開くためだけに使い、同期で
+    /// 受け取る Vault には当てない）。
     pub fn account_key_ids(&self) -> impl Iterator<Item = &str> {
         self.account_key_id
             .as_deref()
             .into_iter()
             .chain(self.pending_account_key_id.as_deref())
-            .chain(self.retired_account_keys.iter().map(|r| r.id.as_str()))
     }
 }
 

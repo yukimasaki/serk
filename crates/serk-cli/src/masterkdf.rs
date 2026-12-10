@@ -408,6 +408,19 @@ impl Masters {
         }
     }
 
+    /// 鍵束の Master Key で確かめる [`Verify`]。`account` の控えで、同じ第 2 段のパラメータの世代の
+    /// Master Key を使う（作り直しの確定は Master Key を変えない）。
+    pub fn verifier<'a>(&'a self, account: &'a Account) -> impl Fn(&KnownMasterKdf) -> bool + 'a {
+        move |k| {
+            account
+                .known_generations()
+                .iter()
+                .filter(|g| g.master_kdf == k.master_kdf)
+                .filter_map(|g| self.get(g.generation))
+                .any(|m| matches!(open_account_key(m, k), Ok(AccountSlot::Opened(..))))
+        }
+    }
+
     /// その世代の Master Key（候補は含めない）。
     pub fn get(&self, generation: i64) -> Option<&MasterKey> {
         self.keys
@@ -612,6 +625,43 @@ fn known_of(state: &MasterKdfState) -> anyhow::Result<KnownMasterKdf> {
 ///   範囲の外のコストは、取り込まずにエラーにする（サーバが値を下げて弱い鍵を作らせない）
 /// - 候補は、サーバのパラメータ（ソルトを含む）と同じなら `kdf_known` に移り、違えば捨てる
 pub fn reconcile(home: &Home, state: &MasterKdfState) -> anyhow::Result<Account> {
+    reconcile_with(home, state, None)
+}
+
+/// 新しい世代の版 2 の控えの Account Key を、その世代の Master Key で開けるか（[`reconcile_with`] に渡す）。
+pub type Verify<'a> = &'a dyn Fn(&KnownMasterKdf) -> bool;
+
+/// 版 2 で世代が進んで Account Key の ID が変わる応答を、新しい Account Key を開いて確かめられなかった
+/// （鍵が無い・開けない）。マスターパスワードを入れたあとに、確かめてから取り込む。
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "サーバが返した新しい Account Key を、この端末の鍵で確かめられないので受け付けません。`serk unlock` で解錠し直してください"
+)]
+pub struct UnverifiedAccountKey;
+
+/// エラーが [`UnverifiedAccountKey`] か。
+pub fn is_unverified(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<UnverifiedAccountKey>())
+}
+
+/// 第 1 段から、その世代の Master Key を導出して確かめる [`Verify`]。
+pub fn verify_with_first(first: &FirstStage) -> impl Fn(&KnownMasterKdf) -> bool + '_ {
+    move |k| {
+        master_for(first, k.master_kdf.as_ref())
+            .ok()
+            .is_some_and(|m| matches!(open_account_key(&m, k), Ok(AccountSlot::Opened(..))))
+    }
+}
+
+/// [`reconcile`] に、版 2 で世代が進んで Account Key の ID が変わる応答（作り直しの確定）を確かめる
+/// `verify` を渡す。確かめるのは、新しい Account Key のラップを、その世代の Master Key で開けること
+/// （サーバが作った鍵は開けない）。`verify` が無い・開けなければ [`UnverifiedAccountKey`] で断り、控えは
+/// 変えない。
+pub fn reconcile_with(
+    home: &Home,
+    state: &MasterKdfState,
+    verify: Option<Verify<'_>>,
+) -> anyhow::Result<Account> {
     let generation = state.master_key_generation;
     match &state.master_kdf {
         None => anyhow::ensure!(
@@ -668,8 +718,14 @@ pub fn reconcile(home: &Home, state: &MasterKdfState) -> anyhow::Result<Account>
                 "サーバが鍵の階層を版 2 から版 1 に戻しました。受け付けません"
             );
             // 版 2 になったあと世代が進んで Account Key の ID が変わるのは、Account Key の作り直しの確定
-            // （ADR 0019 の 1）。手元の世代は残す（キャッシュを保存して消すまで、古い Account Key で
-            // ラップした Vault を開ける。ADR 0012 の 6-1）。
+            // （ADR 0019 の 1）。新しい Account Key をその世代の Master Key で開けたときだけ受け付ける。手元の
+            // 世代は残す（キャッシュを保存して消すまで、古い Account Key でラップした Vault を開ける。
+            // ADR 0012 の 6-1）。
+            if let (Some(mine), Some(theirs)) = (newest.account_key()?, incoming.account_key()?) {
+                if mine.id != theirs.id && !verify.is_some_and(|v| v(&incoming)) {
+                    return Err(anyhow::Error::new(UnverifiedAccountKey));
+                }
+            }
             if let Some(old) = &newest.master_kdf {
                 let new = state
                     .master_kdf
