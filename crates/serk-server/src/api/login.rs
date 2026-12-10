@@ -204,10 +204,10 @@ async fn pending_by_secret<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PENDING_COLUMNS} FROM pending_logins
          WHERE id = ? AND poll_secret_hash = ? AND expires_at > ?"
-    ))
+    )))
     .bind(pending_login_id)
     .bind(token_hash(poll_secret))
     .bind(now_ms())
@@ -224,10 +224,10 @@ where
     let Some(normalized) = normalize_code(code, USER_CODE_LEN) else {
         return Ok(None);
     };
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PENDING_COLUMNS} FROM pending_logins
          WHERE user_code_hash = ? AND expires_at > ? AND status = 'pending'"
-    ))
+    )))
     .bind(user_code_hash(&normalized))
     .bind(now_ms())
     .fetch_optional(executor)
@@ -628,10 +628,10 @@ async fn pending_for_lookup(state: &AppState, code: &str) -> ApiResult<PendingRo
 /// 無ければ 404。トークンは 256 ビットの乱数なので、照会の枠では数えない（照会の失敗が上限に
 /// 達していても、照会に通って画面を開いている利用者の承認と拒否を止めない）。
 async fn pending_for_action(state: &AppState, approval_token: &str) -> ApiResult<PendingRow> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PENDING_COLUMNS} FROM pending_logins
          WHERE approval_token_hash = ? AND expires_at > ? AND status = 'pending'"
-    ))
+    )))
     .bind(token_hash(approval_token))
     .bind(now_ms())
     .fetch_optional(&state.pool)

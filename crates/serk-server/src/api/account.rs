@@ -68,12 +68,12 @@ async fn master_row<'e, E>(executor: E, user_id: i64) -> ApiResult<MasterRow>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    Ok(
-        sqlx::query_as(&format!("SELECT {MASTER_COLUMNS} FROM users WHERE id = ?"))
-            .bind(user_id)
-            .fetch_one(executor)
-            .await?,
-    )
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {MASTER_COLUMNS} FROM users WHERE id = ?"
+    )))
+    .bind(user_id)
+    .fetch_one(executor)
+    .await?)
 }
 
 /// `GET /account/master-kdf`：Master Key の世代、今の第 2 段のパラメータ、目標を返す。

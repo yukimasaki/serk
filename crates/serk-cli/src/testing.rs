@@ -154,7 +154,7 @@ impl TestServer {
     /// サーバの DB から 1 つの整数を読む。
     pub fn scalar(&self, sql: &str) -> i64 {
         self.rt.block_on(async {
-            sqlx::query_scalar::<_, i64>(sql)
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
                 .fetch_one(&self.pool)
                 .await
                 .unwrap()
@@ -164,7 +164,7 @@ impl TestServer {
     /// サーバの DB に SQL を直接流す（悪意のあるサーバを真似るテスト用）。
     pub fn exec(&self, sql: &str, binds: &[&str]) {
         self.rt.block_on(async {
-            let mut q = sqlx::query(sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
             for b in binds {
                 q = q.bind(*b);
             }

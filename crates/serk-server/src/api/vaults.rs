@@ -100,9 +100,9 @@ pub(crate) async fn fetch_vault(
     user_id: i64,
     vault_id: &str,
 ) -> ApiResult<Vault> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {VAULT_COLUMNS} FROM vaults WHERE user_id = ? AND id = ?"
-    ))
+    )))
     .bind(user_id)
     .bind(vault_id)
     .fetch_optional(&mut **tx)
@@ -162,10 +162,10 @@ pub async fn list(
     let upto = plan_page(&candidates, false, max_changes, max_bytes);
     let last = upto.or(candidates.last().map(|c| c.seq)).unwrap_or(q.after);
 
-    let vaults: Vec<Vault> = sqlx::query_as(&format!(
+    let vaults: Vec<Vault> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {VAULT_COLUMNS} FROM vaults
          WHERE user_id = ? AND sync_cursor > ? AND sync_cursor <= ? ORDER BY sync_cursor"
-    ))
+    )))
     .bind(user.user_id)
     .bind(q.after)
     .bind(last)
@@ -399,15 +399,17 @@ mod tests {
     #[tokio::test]
     async fn list_boundary_query_reads_only_the_covering_index() {
         let pool = crate::db::connect_in_memory().await.unwrap();
-        let plan: Vec<(i64, i64, i64, String)> =
-            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", list_boundary_query()))
-                .bind(ROW_OVERHEAD)
-                .bind(1)
-                .bind(0)
-                .bind(10)
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {}",
+            list_boundary_query()
+        )))
+        .bind(ROW_OVERHEAD)
+        .bind(1)
+        .bind(0)
+        .bind(10)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
         assert!(
             detail
