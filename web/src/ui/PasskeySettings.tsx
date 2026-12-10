@@ -3,7 +3,7 @@ import { Button } from "@/components/m3e/button";
 import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
 import type { ApiClient, PasskeyInfo } from "../api/client";
-import { withStepUp } from "../api/stepUp";
+import { StepUpUnavailableError, withStepUp } from "../api/stepUp";
 import { formatTime } from "../lib/format";
 import { PasskeyCancelledError, createPasskey, defaultPasskeyName } from "../lib/webauthn";
 import { loadWasm, prf_unlock_input } from "../wasm";
@@ -24,9 +24,12 @@ async function loadPasskeys(api: ApiClient): Promise<Loaded> {
 export function PasskeySettings({
   session,
   onCodesShownChange,
+  onRelogin,
   focus = false,
 }: {
   session: VaultSession;
+  /** ログアウトしてから、復旧コードでログインし直す（step-up のパスキーで確かめられなかったとき）。 */
+  onRelogin?: () => void;
   /** 復旧コードを出しているあいだ `true`（設定の画面を閉じる前に確かめる）。 */
   onCodesShownChange?: (shown: boolean) => void;
   /** 読み込んだら、パスキーの節まで送る（復旧コードでログインした直後）。 */
@@ -35,6 +38,8 @@ export function PasskeySettings({
   const api = session.api;
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** エラーに、復旧コードでログインし直す操作を添える。 */
+  const [relogin, setRelogin] = useState(false);
   /** 一度だけ見せる復旧コード（最初の登録と作り直しのあと）。 */
   const [codes, setCodes] = useState<string[] | null>(null);
   const [adding, setAdding] = useState(false);
@@ -69,10 +74,12 @@ export function PasskeySettings({
 
   const run = async (action: () => Promise<void>) => {
     setError(null);
+    setRelogin(false);
     try {
       await action();
     } catch (err) {
       if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
+      setRelogin(err instanceof StepUpUnavailableError);
     }
     reload();
   };
@@ -95,6 +102,7 @@ export function PasskeySettings({
         <AddPasskeyForm
           session={session}
           first={first}
+          onRelogin={onRelogin}
           onCancel={() => setAdding(false)}
           onAdded={(recoveryCodes) => {
             setAdding(false);
@@ -139,8 +147,13 @@ export function PasskeySettings({
           </SettingsRow>
         ))}
       {error && (
-        <div className="max-w-176 px-4 py-2 @min-[480px]:px-6">
+        <div className="flex max-w-176 flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 @min-[480px]:px-6">
           <ErrorMessage>{error}</ErrorMessage>
+          {relogin && onRelogin && (
+            <Button size="sm" variant="outlined" onClick={onRelogin}>
+              復旧コードでログイン
+            </Button>
+          )}
         </div>
       )}
     </div>
@@ -294,11 +307,13 @@ function AddPasskeyForm({
   first,
   onCancel,
   onAdded,
+  onRelogin,
 }: {
   session: VaultSession;
   first: boolean;
   onCancel: () => void;
   onAdded: (recoveryCodes: string[] | null) => void;
+  onRelogin?: () => void;
 }) {
   const api = session.api;
   const [password, setPassword] = useState("");
@@ -306,6 +321,7 @@ function AddPasskeyForm({
   const [name, setName] = useState(defaultPasskeyName);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [relogin, setRelogin] = useState(false);
   /** 最初の登録で、ほかの端末をログアウトしてよいかを聞いているあいだ。 */
   const [confirming, setConfirming] = useState(false);
   const titleId = useId();
@@ -321,6 +337,7 @@ function AddPasskeyForm({
     setConfirming(false);
     setBusy(true);
     setError(null);
+    setRelogin(false);
     try {
       const authKey = first ? await session.reauthenticate(password, secretKey) : null;
       const { challenge_id, options } = await withStepUp(api, () => api.passkeyRegistrationOptions(authKey));
@@ -333,6 +350,7 @@ function AddPasskeyForm({
       onAdded(result.recovery_codes ?? null);
     } catch (err) {
       if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
+      setRelogin(err instanceof StepUpUnavailableError);
       setBusy(false);
     }
   };
@@ -355,7 +373,16 @@ function AddPasskeyForm({
           </>
         )}
       </fieldset>
-      {error && <ErrorMessage>{error}</ErrorMessage>}
+      {error && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <ErrorMessage>{error}</ErrorMessage>
+          {relogin && onRelogin && (
+            <Button type="button" size="sm" variant="outlined" onClick={onRelogin}>
+              復旧コードでログイン
+            </Button>
+          )}
+        </div>
+      )}
       {confirming ? (
         <div role="alertdialog" aria-labelledby={confirmId} className="flex flex-wrap items-center justify-between gap-2">
           <span id={confirmId} className="text-body-large">

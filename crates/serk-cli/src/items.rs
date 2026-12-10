@@ -599,7 +599,7 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
     // 暗号文と保留中の鍵を捨てる書き込みなので、同じく承認させる。
     store.keys().authorize_new_vault(&v.id)?;
     if abort {
-        session::with_api(&ctx.home, &account, |api| api.abort_rotation(&v.id))?;
+        session::with_api(&ctx.home, &account, |api| api.abort_rotation(&v.id, None))?;
         println!("Vault {label} の鍵のローテーションを取りやめました");
         return Ok(());
     }
@@ -734,7 +734,16 @@ pub(crate) fn run_rotation(
                 break;
             }
             Err(e) if format!("{e:#}").contains("rotation_incomplete") => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                // パスキーのあるアカウントで、step-up の時間（5 分）が過ぎた。CLI は確かめ直せないので、
+                // 確定できないローテーションを残さずに取りやめる（取りやめには step-up が要らない。#199）。
+                if step_up_required(&e) {
+                    let _ = session::with_api(&ctx.home, account, |api| {
+                        api.abort_rotation(&v.id, Some(&rotation_id))
+                    });
+                }
+                return Err(e);
+            }
         }
     }
     let done = committed.context(
@@ -1471,6 +1480,14 @@ pub fn item_restore(
         }
     }
     Ok(())
+}
+
+/// サーバが step-up を求めて断った（パスキーのあるアカウント。ADR 0015 の 4）。
+fn step_up_required(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<crate::api::ApiError>()
+            .is_some_and(|a| a.code() == Some("step_up_required"))
+    })
 }
 
 #[cfg(test)]

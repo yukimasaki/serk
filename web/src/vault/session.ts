@@ -2064,12 +2064,15 @@ export class VaultSession {
         const binding = wrapBinding(this.master);
         const wrapped = await keyring.beginRotation(handle, vaultId, nextEpoch);
         const metadata = await keyring.reencryptVaultMetadata(handle, base.encrypted_metadata);
-        const begun = await this.api.beginRotation(vaultId, base.version, {
-          key_epoch: nextEpoch,
-          wrapped_key: wrapped,
-          encrypted_metadata: metadata,
-          ...binding,
-        });
+        // 確定すると古い鍵で読めなくなるので、パスキーのあるアカウントには step-up を求める（ADR 0015 の 4）。
+        const begun = await withStepUp(this.api, () =>
+          this.api.beginRotation(vaultId, base.version, {
+            key_epoch: nextEpoch,
+            wrapped_key: wrapped,
+            encrypted_metadata: metadata,
+            ...binding,
+          }),
+        );
         rotationId = begun.rotation_id;
       }
       for (let round = 0; round < ROTATION_ROUNDS && !done; round++) {
@@ -2085,7 +2088,8 @@ export class VaultSession {
         }
         await this.stageRotation(keyring, handle, base, rotationId, status.missing, onProgress);
         try {
-          done = await this.api.commitRotation(vaultId, base.version, rotationId);
+          // 始めてから 5 分を過ぎていれば、確定の前にもう一度パスキーで確かめる。
+          done = await withStepUp(this.api, () => this.api.commitRotation(vaultId, base.version, rotationId));
         } catch (err) {
           if (!(err instanceof ApiError && err.code === "rotation_incomplete")) throw err;
         }
@@ -2454,7 +2458,7 @@ export class VaultSession {
     const current = this.item(vaultId, itemId);
     if (!current) throw new UserError("アイテムが見つかりません。");
     try {
-      await this.api.deleteItem(vaultId, itemId, current.server.version, true);
+      await withStepUp(this.api, () => this.api.deleteItem(vaultId, itemId, current.server.version, true));
     } catch (err) {
       return this.conflict(err);
     }

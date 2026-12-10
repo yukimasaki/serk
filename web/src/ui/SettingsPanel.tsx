@@ -61,12 +61,15 @@ export type AccountExit = {
 export function SettingsPanel({
   session,
   onClose,
+  onRelogin,
   focusPasskeys = false,
   focusDelete = false,
   accountExit,
 }: {
   session: VaultSession;
   onClose: () => void;
+  /** ログアウトしてから、復旧コードでログインし直す（ADR 0015 の 4）。 */
+  onRelogin?: () => void;
   /** パスキーの節まで送る（復旧コードでログインした直後）。 */
   focusPasskeys?: boolean;
   /** アカウントの削除を開いて送る（削除のために復旧コードでログインし直した直後）。 */
@@ -131,7 +134,12 @@ export function SettingsPanel({
         <AccountRows session={session} />
         <EmergencyKitRow session={session} />
         <DeviceAccountRow />
-        <PasskeySettings session={session} onCodesShownChange={setCodesShown} focus={focusPasskeys} />
+        <PasskeySettings
+          session={session}
+          onCodesShownChange={setCodesShown}
+          onRelogin={onRelogin}
+          focus={focusPasskeys}
+        />
         <SettingsRow label="ライセンス">
           {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
           <a
