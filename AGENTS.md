@@ -33,6 +33,7 @@
 - [ADR 0012](docs/adr/0012-kdf-cost-upgrade-on-login.md)：既存のアカウントの KDF のコストをログインのときに上げる（2 段の鍵導出）
 - [ADR 0013](docs/adr/0013-vault-key-rotation.md)：Vault Key のローテーション（鍵の世代 `key_epoch` をラップの AAD に入れる、サーバで一時保存してから一度に切り替える）
 - [ADR 0014](docs/adr/0014-browser-extension-scope-and-threat-model.md)：ブラウザ拡張（Chrome）の守る範囲（拡張の中で `serk-wasm` で復号し、選んだログイン情報の Vault の鍵だけを持つ、URL の照合、ネイティブメッセージングのなりすまし）
+- [ADR 0015](docs/adr/0015-passkey-second-factor.md)：ログインの 2 つ目の要素にパスキー（WebAuthn）を足す（認証だけに使い鍵の導出には使わない、CLI と拡張は WebUI の承認の画面に回す、使い捨ての復旧コード 10 個）
 
 ## セキュリティ・暗号実装の原則
 
