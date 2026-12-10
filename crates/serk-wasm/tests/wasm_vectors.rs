@@ -1320,3 +1320,123 @@ fn pending_account_key_survives_adopt_master_and_is_dropped_by_clear() {
         .unwrap();
     assert!(serk_core::unwrap_vault_key_with_account_key(&ak, "vault", 1, &rewrapped).is_ok());
 }
+
+/// Account Key の作り直し（ADR 0019）：保留の Account Key を作って包み、作り直しのあいだは保留の鍵で
+/// ローテーションと Vault の作成を包み、Vault ごとに今か保留の鍵で開き、確定で保留を今に移す。
+#[wasm_bindgen_test]
+fn account_key_rotation_keeps_two_account_keys_until_committed() {
+    let master = master_key(KDF_V2_VECTOR.master_key_hex);
+    let m = KDF_V2_VECTOR.master_params();
+    let stage = first_stage();
+    let keyring = || {
+        stage
+            .keyring_v2(
+                m.memory_kib,
+                m.iterations,
+                m.parallelism,
+                &Uint8Array::from(m.salt.as_slice()),
+            )
+            .unwrap()
+    };
+    // 版 2 のアカウント：今の Account Key と、それでラップした Vault
+    let mut kr = keyring();
+    let current = kr.create_account_key().unwrap();
+    kr.commit_account_key(&current).unwrap();
+    let current_wrap = kr.wrap_account_key_for(&kr).unwrap();
+    let vault_wrap = kr.create_vault_key_with_account_key("vault").unwrap();
+    // Master Key か Account Key が無ければ作れない
+    assert!(
+        serk_wasm::Keyring::empty()
+            .create_next_account_key()
+            .is_err()
+    );
+
+    let next = kr.create_next_account_key().unwrap();
+    assert_ne!(next, current);
+    assert!(kr.create_next_account_key().is_err());
+    assert_eq!(kr.next_account_key_id().as_deref(), Some(next.as_str()));
+    assert_eq!(kr.account_key_id().as_deref(), Some(current.as_str()));
+    let next_wrap = kr.wrap_next_account_key_for(&kr).unwrap();
+    let next_env: Envelope = next_wrap.parse().unwrap();
+    let next_ak = serk_core::unwrap_account_key_with_master(&master, &next, &next_env).unwrap();
+
+    // 作り直しのあいだのローテーションと Vault の作成は、保留の鍵で包む
+    let rot: Envelope = kr.begin_rotation("r", "vault", 2).unwrap().parse().unwrap();
+    assert!(serk_core::unwrap_vault_key_with_account_key(&next_ak, "vault", 2, &rot).is_ok());
+    assert!(
+        kr.rotation_matches("r", "vault", 2, &rot.to_string())
+            .unwrap()
+    );
+    let created: Envelope = kr
+        .create_vault_key_with_next_account_key("vault-new")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        serk_core::unwrap_vault_key_with_account_key(&next_ak, "vault-new", 1, &created).is_ok()
+    );
+
+    // 確定の照合：違う ID・保留の鍵と違うラップは断る
+    assert!(kr.commit_next_account_key(&current, &current_wrap).is_err());
+    assert!(kr.commit_next_account_key(&next, &current_wrap).is_err());
+    assert_eq!(kr.account_key_id().as_deref(), Some(current.as_str()));
+
+    // 作り直しの途中でログインした端末：今と保留の 2 つを開き、Vault ごとに選んで開く
+    let mut other = keyring();
+    other
+        .unlock_account_key_with_master(&current, &current_wrap)
+        .unwrap();
+    // 今の鍵と同じ ID は、保留として受け付けない
+    assert!(
+        other
+            .unlock_next_account_key_with_master(&current, &current_wrap)
+            .is_err()
+    );
+    other
+        .unlock_next_account_key_with_master(&next, &next_wrap)
+        .unwrap();
+    other
+        .unlock_vault_with_account_key("vault", 1, &vault_wrap)
+        .unwrap();
+    other
+        .unlock_vault_with_next_account_key("vault", 2, &rot.to_string())
+        .unwrap();
+    assert!(
+        other
+            .unlock_vault_with_next_account_key("vault", 1, &vault_wrap)
+            .is_err()
+    );
+    // 途中で止まったローテーションの続きは、保留の鍵で開く
+    other
+        .resume_rotation("r", "vault", 2, &rot.to_string())
+        .unwrap();
+    // 取りやめ：保留の鍵と、その鍵で包んだローテーションの鍵を捨てる。今の鍵はそのまま
+    other.discard_next_account_key();
+    assert!(other.next_account_key_id().is_none());
+    assert!(
+        other
+            .rotation_matches("r", "vault", 2, &rot.to_string())
+            .is_err()
+    );
+    assert!(
+        other
+            .unlock_vault_with_next_account_key("vault", 2, &rot.to_string())
+            .is_err()
+    );
+    assert_eq!(other.account_key_id().as_deref(), Some(current.as_str()));
+    other.clear();
+
+    // 確定：保留を今に移す。古い鍵では開けなくなる
+    kr.commit_next_account_key(&next, &next_wrap).unwrap();
+    assert_eq!(kr.account_key_id().as_deref(), Some(next.as_str()));
+    assert!(kr.next_account_key_id().is_none());
+    kr.unlock_vault_with_account_key("vault", 2, &rot.to_string())
+        .unwrap();
+    assert!(
+        kr.unlock_vault_with_account_key("vault", 1, &vault_wrap)
+            .is_err()
+    );
+    // ラップした鍵を Vault Key だけの鍵束に持ち込まない
+    kr.drop_master().unwrap();
+    assert!(kr.next_account_key_id().is_none());
+}
