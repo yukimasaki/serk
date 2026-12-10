@@ -238,14 +238,13 @@ export function screenOf(view: ShowView): Screen {
     texts.every((t) => t === UNLOCK_AGENT_TOO)
   ) {
     const count = Number(/（(\d+) 件）/.exec(passing.label)?.[1] ?? "0");
-    const names = passing.value.split("、");
-    // 渡す Vault の名前は件数にかかわらず全部出す。2 件までは「と」でつなぎ、3 件から（と、名前に「、」が
-    // 入っていて分け方が件数と合わないとき）は件数と一覧を出す
-    const target: Segment[] =
-      count <= 2 && names.length === count
-        ? names.flatMap((n, i) => [...(i > 0 ? [{ text: " と " }] : []), { text: n, strong: true }])
-        : // 件数を先に出す（一覧が長く、1 文の中をスクロールしても、全部で何件かが分かる）
-          [{ text: `Vault ${count} 件（` }, { text: passing.value, strong: true }, { text: "）" }];
+    // 渡す Vault は、件数を先に出し、名前を全部続ける（一覧が長く、1 文の中をスクロールしても、全部で何件かが
+    // 分かる）。名前に「、」が入っていても分けない
+    const target: Segment[] = [
+      { text: `Vault ${count} 件（` },
+      { text: passing.value, strong: true },
+      { text: "）" },
+    ];
     const rows: DetailRow[] = [{ label: "Vault", value: `${passing.value}（${count} 件）` }];
     for (const f of fields) {
       if (f !== passing && f.label !== FINGERPRINT) {

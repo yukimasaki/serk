@@ -5,7 +5,7 @@
 // 窓を閉じるかは Rust が決める。キーの扱いは keys.ts（設計書の 7-1）、画面の組み立ては screen.ts、
 // 知らない形の本文の表は body.ts。
 
-import { Fragment, type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, type MouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button as M3Button } from "@/components/m3e/button";
 import { Card } from "@/components/m3e/card";
 import { cn } from "@/lib/m3e/cn";
@@ -58,6 +58,17 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   const onToggle = useCallback(() => setOpen((o) => !o), []);
   // ［詳細］にフォーカスがあるときに押し始めたキー（物理キー `event.code`）
   const toggleKeys = useRef(new Set<string>());
+  const denyRef = useRef<HTMLButtonElement>(null);
+
+  // show を受けるたびに、最初のフォーカスを［拒否］に置く。窓が小さくページがスクロールするときも、
+  // フォーカスでページを下へずらさず、見出しを見せたままにする
+  useLayoutEffect(() => {
+    if (shown === 0) {
+      return;
+    }
+    denyRef.current?.focus({ preventScroll: true });
+    document.scrollingElement?.scrollTo({ top: 0 });
+  }, [shown]);
   const gate = useRef(new KeyGate());
   // キーとクリックのハンドラーが読む、今の表示と状態（知らせを受けたときに、state と一緒に書く）
   const current = useRef<{ view: View | null; verifying: boolean }>({ view: null, verifying: false });
@@ -321,10 +332,10 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
         )}
         <M3Button
           key={shown}
+          ref={denyRef}
           variant="outlined"
           data-button="deny"
           disabled={verifying}
-          autoFocus
           onClick={onClick}
         >
           {DENY_LABEL}

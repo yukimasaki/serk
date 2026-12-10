@@ -71,14 +71,14 @@ describe("screenOf", () => {
   it("拡張の解錠：主語は確かめていないので「プログラム」。指紋は畳まない", () => {
     const s = flow("extension");
     expect(s.heading).toBe("ブラウザ拡張の解錠");
-    expect(sentence(s)).toBe("プログラムが dev と personal の鍵を要求しています");
+    expect(sentence(s)).toBe("プログラムが Vault 2 件（dev、personal） の鍵を要求しています");
     expect(s.fingerprint).toBe("d19b f3f0 8278 2c87");
     // 常駐エージェントも解錠することは、［詳細］に畳まずに出す
     expect(s.notice).toBe("常駐エージェントも解錠します");
     expect(s.details).toEqual([{ label: "Vault", value: "dev、personal（2 件）" }]);
   });
 
-  it("拡張の解錠：名前に「、」が入っていても、2 件までは名前をそのまま出す", () => {
+  it("拡張の解錠：名前に「、」が入っていても、名前をそのまま出す", () => {
     const s = screenOf({
       heading: "ブラウザ拡張を解錠しますか",
       lines: ["渡す Vault（1 件）: web（仕事、個人）", "受取先の指紋: 0000 0000 0000 0000"],

@@ -284,7 +284,7 @@ describe("ApprovalApp", () => {
     expect(screen.getByText("d19b f3f0 8278 2c87")).toBeVisible();
     expect(screen.getByText("拡張のポップアップの指紋と照合")).toBeInTheDocument();
     expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(
-      "プログラムが dev と personal の鍵を要求しています 常駐エージェントも解錠します 拡張のポップアップの指紋と照合 d19b f3f0 8278 2c87",
+      "プログラムが Vault 2 件（dev、personal） の鍵を要求しています 常駐エージェントも解錠します 拡張のポップアップの指紋と照合 d19b f3f0 8278 2c87",
     );
     expect(screen.getByRole("button", { name: "解錠" })).toBeInTheDocument();
   });
