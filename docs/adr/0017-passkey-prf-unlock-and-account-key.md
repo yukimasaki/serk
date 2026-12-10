@@ -70,7 +70,7 @@ ADR 0016 の 4 は、復旧キーを「E. Account Key を足す」形で別の A
 - **Account Key**：アカウントごとに 1 つの 32 バイトの乱数。クライアントが作り、サーバには送らない。Vault Key は Account Key でラップする
 - **Master Key のラップ**：`users.wrapped_account_key`（Master Key で Account Key を包んだエンベロープ）。パスワードの変更と第 2 段の切り替えは、このラップ 1 つを作り直すだけになり、全 Vault のラップし直しは要らなくなる
 - **AAD**：`record_kind` に `account_key`（Master Key のラップ）と `account_key_prf`（PRF のラップ。`item_id` にクレデンシャル ID を入れ、別のクレデンシャルのラップへの差し替えを見つける）を足す。`vault_id` は空にする。Vault Key のラップ（`vault-key`）の AAD は変えない。どの鍵でラップしたかは、アカウントの鍵の階層の版（下）で決める
-- **鍵の階層の版**：`users.key_hierarchy`（`1` = Master Key が Vault Key を直接ラップ、`2` = Account Key を挟む）。版 2 への切り替えは、ADR 0012 の第 2 段の切り替えと同じ仕組み（全 Vault のラップを 1 つのトランザクションで置き換える、預けたラップの一時保存、`master_key_generation` を 1 増やしてほかの端末に知らせる）で行う。一時保存の `purpose` に `account_key` を足す（ADR 0016 の 2-4）
+- **鍵の階層の版**：`users.key_hierarchy`（`1` = Master Key が Vault Key を直接ラップ、`2` = Account Key を挟む）。版 2 への切り替えは、ADR 0012 の第 2 段の切り替えと同じ仕組み（全 Vault のラップを 1 つのトランザクションで置き換える、預けたラップの一時保存、`master_key_generation` を 1 増やしてほかの端末に知らせる）で行う。一時保存の `purpose` に `account_key` を足す（ADR 0016 の 2-4）。2 台の端末が同時に切り替えると、それぞれ別の Account Key を作るので、`purpose` と世代だけでは預けたラップを見分けられない。そこで、クライアントが切り替えのたびに乱数の `attempt_id` を作り、預けるラップと確定の要求の両方に付ける。一時保存の主キーに `attempt_id` を入れ、確定では同じ `attempt_id` の行だけを使う。確定したら、そのユーザーの一時保存を `attempt_id` によらずすべて消す（負けた端末の確定は世代が合わず 409 になる）
 - **版 2 は第 2 段（ADR 0012 の v2）の上にだけ置く**：CLI（`masterkdf.rs` の `reconcile`）と WebUI は「第 2 段が無ければ世代 0」を前提にしている（ADR 0012 の 3、ADR 0016 の 2-2）。v1 のアカウント（世代 0）で鍵の階層だけを変えて世代を進めると、この前提が崩れる。そこで、v1 のアカウントを版 2 にする切り替えは、同じトランザクションで第 2 段も入れて v2 にする。第 2 段のコストは ADR 0016 の 2-2 の表と同じ（目標があれば目標、無ければ `MASTER_COST_MIN`）。版 2 のアカウントは必ず v2 で、世代は 1 以上になる
 - **切り替えの時機**：パスワードでログインしたクライアントが、初回の同期のあとに行う（ADR 0012 の 6-2 の切り替えと同じ時機。どちらも要るときは 1 回の切り替えにまとめる）。保留中のローテーション（ADR 0013）があれば見送る。PRF の解錠を有効にする操作（2-1）は、版 2 のアカウントでだけ出す
 - **端末の手元の控え**：CLI はオフラインでも解錠する（ADR 0009 の 2、ADR 0012 の 6-1）。版 2 では、Master Key だけではキャッシュの Vault Key を開けない。そこで CLI は、`kdf_known` の世代ごとに、その世代の Master Key で包んだ `wrapped_account_key` と `account_key_id` を `account.json` に控え、同じ世代のキャッシュと組で保存する。世代を消すときは控えも消す。WebUI と拡張は手元のキャッシュを持たない（ADR 0014 の 5）ので、ログインとロック解除のたびにサーバから取る（5）
@@ -91,7 +91,7 @@ ADR 0012 の却下した案は、Account Key を「チームの共有を設計�
 - 返った PRF の値から PRF Wrap Key を作り（3）、Account Key をラップして `PUT /account/passkeys/{id}/prf`（step-up。本文 `{ "wrapped_account_key", "account_key_id" }`）で送る。サーバは `webauthn_credentials` の行に置く
 - 送る前に、作ったラップを同じ PRF Wrap Key で開き、Account Key と一致することを確かめる（ADR 0012 の 4 の手順 4 と同じ考え方）
 - `get()` の結果に PRF の値が無ければ（`prf.results` が無い）、「このパスキーはロック解除に対応していません。マスターパスワードでのログインは今までどおり使えます」と出し、有効にしない
-- 無効にするのは `DELETE /account/passkeys/{id}/prf`（step-up）。行の PRF のラップを消し、同じトランザクションで、そのクレデンシャルで始めたセッション（6 のパスキーの削除と同じ範囲）を失効させる
+- 無効にするのは `DELETE /account/passkeys/{id}/prf`（step-up）。行の PRF のラップを消し、同じトランザクションで、そのクレデンシャルで始めたセッション（6 のパスキーの削除と同じ範囲）を失効させ、WAL の切り詰め待ちを記録する（`db::mark_wal_pending`）。コミットのあとに WAL のチェックポイントを行う（ADR 0012 の 8。古いラップを WAL に残さない）
 
 #### 2-2. どの認証器に出すか
 
@@ -136,7 +136,7 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 - **challenge は 1 回だけ使う**：`options` で作った challenge は、ADR 0015 の 6 の `webauthn_challenges` に `purpose = passkey_unlock` で置き、5 分で切れるようにする。`POST /auth/passkey-unlock` は、トークンを出す書き込みと同じトランザクションで challenge の行を消し、消せなかった（無い・切れた・使った）ら断る。このログインでは、アサーションの検証だけがセッションを出す条件で、署名の回数は同期するパスキーでは常に 0 なので、同じアサーションの再送を回数では見分けられない
 - **ログインの種類を足す**：PRF のラップを置いたクレデンシャルでのアサーション（user verification は `required`）は、それだけでセッションを始められる。Auth Key のログイン（ADR 0007）は経ない。ADR 0015 の却下した案「パスキーだけでのログイン」は、鍵の導出にどのみちパスワードが要るので手間が減らない、という理由だった。PRF で鍵を取り出せるので、その理由は当たらなくなる
 - **PRF のラップが無いクレデンシャルでは、セッションを始めない**（403 `prf_not_enabled`）。PRF に対応しない認証器や、有効にしていないパスキーが、パスワードの要らないログインの入口になると、データを開けないのにセッションだけ取れる道が増える。クライアントは「このパスキーではロック解除できません。マスターパスワードでログインしてください」と出し、今のログインの画面に戻す
-- **メールアドレスを聞かない**：`allowCredentials` を空にし、認証器にクレデンシャルを選ばせる。メールアドレスを先に聞いて `allowCredentials` を返す形にすると、メールアドレスごとの応答の違いから、登録済みかとパスキーの有無が分かる（ADR 0012 の合格ライン 3 と同じ問題）。ADR 0015 の登録は `residentKey` を `required` にする（Windows Hello と同期するパスキーは、もともと discoverable）。webauthn-rs の discoverable の認証の API を使う。0.6 での API の形は実装の PR で確かめる
+- **メールアドレスを聞かない**：`allowCredentials` を空にし、認証器にクレデンシャルを選ばせる。メールアドレスを先に聞いて `allowCredentials` を返す形にすると、メールアドレスごとの応答の違いから、登録済みかとパスキーの有無が分かる（ADR 0012 の合格ライン 3 と同じ問題）。ADR 0015 の登録は `residentKey` を `preferred` にする（Windows Hello と同期するパスキーは、もともと discoverable）。`required` にはしない。discoverable なクレデンシャルを作れないセキュリティキーや、保存の枠が埋まったキーを、2 つ目の要素として登録できなくなるため。discoverable であることは、PRF の解錠を有効にする条件（2-1）でだけ求める。webauthn-rs の discoverable の認証の API を使う。0.6 での API の形は実装の PR で確かめる
 - **セッション**：作るセッションは普通のセッション（ADR 0007）で、`second_factor_at` を入れる（パスキーの確かめを通ったため。ADR 0015 の 4）。`login_method = passkey_prf` と、使ったクレデンシャル（`login_credential_id`）をセッションに記録し、セッションの一覧に出す。このセッションから発行した拡張用のセッション（ADR 0014 の 2）にも、同じクレデンシャルを写す
 - **認証の設定を変える操作には Auth Key も求める**：パスキーの追加・削除・PRF の有効と無効（2-1）・復旧コードの作り直し（ADR 0015 の 4 と 6 の step-up の操作）は、`login_method = passkey_prf` のセッションでは、step-up に加えて `current_auth_key` の照らし直し（ADR 0016 の 2-5 と同じ。`auth_epoch` も照らす）を求める。同期するパスキーだけが漏れた人が、パスキーだけで始めたセッションから、本来の利用者のパスキーを消したり復旧コードを作り直したりして、マスターパスワードと Secret Key を持つ本人を締め出すのを防ぐため
 - **Master Key のラップを置き換える操作にも Auth Key を求める**：第 2 段の切り替え（ADR 0012 の `POST /account/master-kdf`）と鍵の階層の切り替え（`POST /account/key-hierarchy`）は、ADR 0012 では普通のセッションで呼べる。`login_method = passkey_prf` のセッションから呼べると、開けないラップで `users.wrapped_account_key` を置き換え、パスキーを無くしたあとにマスターパスワードで開く道を壊せる。そこで、このセッションでは、どちらの API も `current_auth_key` の照らし直しを求める（WebUI は、PRF でログインしたセッションではそもそも切り替えを行わない。4 の「鍵の世代の追従」）
@@ -212,7 +212,7 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 | 3 | **サーバ：鍵の階層の版 2** | migration（`users.key_hierarchy`・`wrapped_account_key`・`account_key_id`、一時保存の `purpose`）、`POST /account/key-hierarchy`、Vault の作成・ローテーション・パスワードの変更・第 2 段の切り替えの版 2 の扱い | 2、ADR 0016 のサーバの PR |
 | 4 | **CLI・WebUI・拡張：版 2 を読む** | Account Key を開いてから Vault Key を開く。切り替えはまだ有効にしない | 3 |
 | 5 | **CLI・WebUI：版 2 への切り替えを有効にする** | ログインのあとの切り替え（ADR 0012 の 6 と同じ時機） | 4 がすべてのクライアントに入った版 |
-| 6 | **サーバ：PRF** | migration（`webauthn_credentials` の PRF の列、`sessions.login_method`）、`passkey-unlock`、`passkeys/{id}/prf`、登録の `residentKey` を `required` に、制限 | 3、#154 のサーバの PR |
+| 6 | **サーバ：PRF** | migration（`webauthn_credentials` の PRF の列、`sessions.login_method`・`login_credential_id`）、`passkey-unlock`、`passkeys/{id}/prf`、登録の `residentKey` を `preferred` に、制限 | 3、#154 のサーバの PR |
 | 7 | **WebUI：PRF** | パスキーの一覧の切り替え、ログインの画面の［パスキーでログイン］、ロック解除、送る本文から PRF の値を除く共通の関数、e2e（Chrome DevTools Protocol の仮想の認証器。PRF に対応するかは実装の PR で確かめる）。e2e には、パスキーをすべて無くした場合として、サーバの登録は残したまま仮想の認証器からクレデンシャルを消し、マスターパスワード・Secret Key・未使用の復旧コードでログインして全 Vault を開けることを入れる（サーバから最後のパスキーを消すと復旧コードも消えるので、消す操作では無くした場合を確かめられない） | 5・6、#154 の WebUI の PR。PIN だけで開くには #167 |
 
 - 復旧キー（#163）は、3 のあとに別の ADR と PR で足せる（Account Key に復旧キーのラップを 1 つ足す）
