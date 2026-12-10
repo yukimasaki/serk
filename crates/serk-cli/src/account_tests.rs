@@ -289,3 +289,150 @@ fn login_after_an_email_change_keeps_the_key_names() {
     assert_eq!(acc.email, "renamed@example.com");
     assert_eq!(acc.tag, tag);
 }
+
+/// 知らせた文の一覧を取り出して空にする。
+fn take_notices() -> Vec<String> {
+    session::NOTICES.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
+/// 2026-01-02 03:04:05 UTC（ミリ秒）。
+const RECOVERED_AT: i64 = 1_767_323_045_000;
+
+#[test]
+fn recovery_is_notified_once_per_account_on_this_device() {
+    let Some(f) = fixture() else { return };
+    f.create_vault("dev");
+    take_notices();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    assert_eq!(take_notices(), Vec::<String>::new());
+    let id = f.home.account().unwrap().account_id.unwrap();
+
+    // ほかのアカウントの控え（より新しい時刻）は、このアカウントの知らせを止めない。
+    f.home
+        .update_master_kdf(|a| {
+            a.recovery_notified
+                .insert("another-account".into(), RECOVERED_AT + 1);
+            Ok(())
+        })
+        .unwrap();
+    // 端末の名前の制御文字は落として出す。
+    f.server.exec(
+        &format!(
+            "UPDATE users SET recovery_used_at = {RECOVERED_AT}, recovery_used_device = 'laptop' || char(27) || '[31m'"
+        ),
+        &[],
+    );
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    assert_eq!(
+        take_notices(),
+        vec![
+            "2026-01-02 03:04:05 UTC に laptop[31m から、復旧キーでマスターパスワードが再設定されました。"
+                .to_owned()
+        ]
+    );
+    let acc = f.home.account().unwrap();
+    assert_eq!(acc.recovery_notified.get(&id), Some(&RECOVERED_AT));
+    assert_eq!(
+        acc.recovery_notified.get("another-account"),
+        Some(&(RECOVERED_AT + 1))
+    );
+
+    // 同じ時刻は、解錠し直しても、ログインし直しても、もう知らせない。
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    let sk = f.sk_text();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, &sk]));
+    session::login(
+        &ctx,
+        session::LoginArgs {
+            server: f.server.url.clone(),
+            email: Some(EMAIL.into()),
+            device_name: None,
+            no_agent: true,
+            timeout: 300,
+            recovery_code: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(take_notices(), Vec::<String>::new());
+
+    // 新しく再設定されたら、また知らせる（端末の名前が無ければ省く）。
+    f.server.exec(
+        &format!(
+            "UPDATE users SET recovery_used_at = {}, recovery_used_device = NULL",
+            RECOVERED_AT + 60_000
+        ),
+        &[],
+    );
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    assert_eq!(
+        take_notices(),
+        vec![
+            "2026-01-02 03:05:05 UTC に、復旧キーでマスターパスワードが再設定されました。"
+                .to_owned()
+        ]
+    );
+}
+
+/// サーバがこの端末のセッションを、理由を付けて失効させた。
+fn revoke_sessions(f: &Fixture, reason: &str) {
+    f.server.exec(
+        &format!("UPDATE sessions SET revoked_at = {RECOVERED_AT}, revoked_reason = '{reason}'"),
+        &[],
+    );
+}
+
+#[test]
+fn revoked_session_explains_recovery_before_asking_the_password() {
+    let Some(f) = fixture() else { return };
+    f.create_vault("dev");
+    revoke_sessions(&f, "recovery");
+    take_notices();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let err = session::sync_command(&ctx).unwrap_err();
+    assert!(format!("{err:#}").contains("`serk login`"), "{err:#}");
+    assert_eq!(
+        take_notices(),
+        vec![
+            "2026-01-02 03:04:05 UTC に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。"
+                .to_owned()
+        ]
+    );
+    // セッションは消え、ログインし直しになる。
+    assert!(f.home.load_session().unwrap().is_none());
+}
+
+#[test]
+fn login_explains_a_revoked_session_before_asking_the_password() {
+    let Some(f) = fixture() else { return };
+    // アクセストークンは切れている：リフレッシュトークンの要求で失効の理由を受け取る。
+    let mut s = f.home.load_session().unwrap().unwrap();
+    s.access_expires_at = 0;
+    f.home.save_session(&s).unwrap();
+    revoke_sessions(&f, "password_changed");
+    take_notices();
+    // パスワードに答えない：案内は、パスワードを聞く前に出ている。
+    let prompter = Scripted::new(&[]);
+    let ctx = f.ctx(prompter.clone());
+    session::login(
+        &ctx,
+        session::LoginArgs {
+            server: f.server.url.clone(),
+            email: Some(EMAIL.into()),
+            device_name: None,
+            no_agent: true,
+            timeout: 300,
+            recovery_code: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(prompter.asked.borrow().len(), 1);
+    assert_eq!(
+        take_notices(),
+        vec!["2026-01-02 03:04:05 UTC に、マスターパスワードが変更されました。".to_owned()]
+    );
+    assert!(f.home.load_session().unwrap().is_none());
+}

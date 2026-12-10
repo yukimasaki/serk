@@ -145,6 +145,11 @@ export function accountKnownKey(serverUrl: string, accountId: string): string {
   return `known:${serverUrl}|${accountId}`;
 }
 
+/** この拡張で知らせた、復旧キーでの再設定の時刻（`GET /account` の `recovery_used_at`）を置くキー（ADR 0018 の 6）。 */
+export function recoveryNoticeKey(serverUrl: string, accountId: string): string {
+  return `recoveryNotice:${serverUrl}|${accountId}`;
+}
+
 /** アカウントの印（`account_id` の一覧と、メールアドレスごとの `account_id`）を置くキー（サーバごと）。 */
 export function accountMarkersKey(serverUrl: string): string {
   return `accounts:${serverUrl}`;

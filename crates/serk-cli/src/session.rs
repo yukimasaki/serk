@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 use crate::agent::{self, AgentError, Caller, Link};
 use crate::api::{
     AccountKeyRewrap, ApiError, Authed, Client, LoginOutcome, MasterKdfState, PendingLogin,
-    PollOutcome, VaultRewrap, normalize_server,
+    PollOutcome, RevokedReason, VaultRewrap, normalize_server,
 };
 use crate::keyring;
 use crate::keys::{self, Keys, LocalKeys};
@@ -134,13 +134,57 @@ fn with_api_on<T>(
     // トークンの取り替えは、状態のフォルダのロックの中で行い、そこで保存される。
     let mut authed = Authed::with_store(client, session, home);
     let result = f(&mut authed);
-    if matches!(result, Err(ApiError::SessionExpired)) {
+    if let Err(ApiError::SessionRevoked { reason, at }) = &result {
+        // パスワードを聞く前に、なぜログインし直しになったかを出す（ADR 0018 の 6）。
+        notify(&revoked_notice(*reason, *at));
+    }
+    if matches!(
+        result,
+        Err(ApiError::SessionExpired | ApiError::SessionRevoked { .. })
+    ) {
         // 失敗した要求に使ったセッションが、ディスクの今のセッションのときだけ消す。同じフォルダで
         // 別のコマンドがパスワードを変え、新しいセッションを先に保存していれば、それを消さない
         // （ADR 0016 の 2-4 の 6）。
         home.remove_session_if(&used)?;
     }
     result.map_err(api_error)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テストだけ：[`notify`] で出した知らせ。
+    pub(crate) static NOTICES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 利用者への知らせを標準エラーに出す（復旧キーでの再設定、セッションの失効の理由）。
+pub(crate) fn notify(text: &str) {
+    eprintln!("{text}");
+    #[cfg(test)]
+    NOTICES.with(|n| n.borrow_mut().push(text.to_owned()));
+}
+
+/// セッションが失効させられた理由の案内（WebUI と同じ文言）。
+pub(crate) fn revoked_notice(reason: RevokedReason, at: i64) -> String {
+    let at = crate::items::format_time(at);
+    match reason {
+        RevokedReason::Recovery => format!(
+            "{at} に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。"
+        ),
+        RevokedReason::PasswordChanged => {
+            format!("{at} に、マスターパスワードが変更されました。")
+        }
+    }
+}
+
+/// ログインでパスワードを聞く前に、同じサーバの前のセッションを確かめる。失効させられていれば、その理由を
+/// 出す（[`with_api`] が出し、セッションを消す）。ほかの失敗は、ログインを止めない。
+fn check_previous_session(home: &Home, server: &str) {
+    if let (Ok(Some(_)), Ok(Some(old))) = (home.load_session(), home.load_account()) {
+        if old.server == server {
+            let _ = with_api(home, &old, |api| api.account());
+        }
+    }
 }
 
 /// サーバと同期してキャッシュを保存する。
@@ -770,6 +814,7 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     let params = kdf_from(&dto)?;
     // 範囲の外のコストなら、パスワードを聞く前に止める。
     masterkdf::check_base(&params)?;
+    check_previous_session(&ctx.home, &server);
     let password = read_password(ctx, false)?;
     let sk = read_secret_key(ctx)?;
     let first = first_stage(&params, &password, &sk)?;
@@ -823,6 +868,7 @@ pub(crate) fn finish_login(
         account_id: None,
         finalizing_account_key_id: None,
         discarded_account_key_ids: Default::default(),
+        recovery_notified: Default::default(),
     };
     // 第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、同じアカウントなら前の値を残す。
     ctx.home.save_account(&account)?;

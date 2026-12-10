@@ -19,10 +19,12 @@
 import {
   ApiClient,
   ApiError,
+  type AccountInfo,
   type KdfParams,
   type LoginResult,
   type PendingLogin,
   type ServerVault,
+  type SessionRevocation,
   type SessionTokens,
   type SyncPage,
 } from "@web/api/client";
@@ -66,6 +68,7 @@ import {
   accountMarkersKey,
   knownKey,
   knownKeyOf,
+  recoveryNoticeKey,
   parseAccount,
   parseItemOptions,
   parseRevocations,
@@ -145,6 +148,29 @@ const DEFAULT_APPROVAL_INTERVAL_SECS = 5;
  */
 const SESSION_APPROVAL = "approvalSince";
 export const SESSION_EXPIRED = "セッションの期限が切れました。ログインし直してください。";
+
+/** サーバがセッションを失効させた理由の案内（401 `session_revoked`。WebUI と同じ文言）。 */
+export function revokedNotice(revocation: SessionRevocation): string {
+  const at = new Date(revocation.at).toLocaleString("ja-JP");
+  return revocation.reason === "recovery"
+    ? `${at} に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。`
+    : `${at} に、マスターパスワードが変更されました。ログインし直してください。`;
+}
+
+/** ログインのあとの、復旧キーで再設定されたことの知らせ（WebUI と同じ文言）。 */
+export function recoveryNotice(event: RecoveryEvent): string {
+  const device = event.device ? ` ${event.device} から` : "";
+  return `${new Date(event.at).toLocaleString("ja-JP")} に${device}、復旧キーでマスターパスワードが再設定されました。`;
+}
+
+type RecoveryEvent = { at: number; device: string | null };
+
+/** `GET /account` の `recovery_used_at`・`recovery_used_device`（WebUI と同じ確かめ）。 */
+function recoveryEventOf(info: AccountInfo | null): RecoveryEvent | undefined {
+  const at = info?.recovery_used_at;
+  if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0 || at > 8_640_000_000_000_000) return undefined;
+  return { at, device: typeof info?.recovery_used_device === "string" ? info.recovery_used_device : null };
+}
 export const WRONG_PASSWORD = "マスターパスワードか Secret Key が正しくありません。";
 /** ログインは通ったが、Account Key を開けなかった（サーバの値が壊れているか、ほかの端末の変更と行き違った）。 */
 export const ACCOUNT_KEY_UNOPENED = "鍵を開けませんでした。もう一度お試しください。";
@@ -306,7 +332,7 @@ export class Controller {
    */
   private accountConfirm: { signIn: SignIn; kind: AccountConfirmation } | null = null;
   /** ログインで確かめた、まだ印に残していないアカウント（初回の同期が済んだら残す。ADR 0016 の 3-3）。 */
-  private pendingRecord: { serverUrl: string; email: string; accountId: string } | null = null;
+  private pendingRecord: { serverUrl: string; email: string; accountId: string; recovery?: RecoveryEvent } | null = null;
   private knownStore: ChromeKnownStorage | null = null;
   private knownKeyName: string | null = null;
 
@@ -807,7 +833,7 @@ export class Controller {
     }
     // 印は、このアカウントの初回の同期が済んでから残す（`syncNow` の終わり）。確かめに答えたあとにログインが
     // 失敗したら残さず、次のログインでも確かめる。
-    this.pendingRecord = { serverUrl, email: info!.email, accountId: check.accountId };
+    this.pendingRecord = { serverUrl, email: info!.email, accountId: check.accountId, recovery: recoveryEventOf(info) };
     return { accountId: check.accountId, email: info!.email };
   }
 
@@ -1562,6 +1588,7 @@ export class Controller {
       const store = await ChromeKnownStorage.open(this.platform.local, markersKey);
       recordAccount(store, markersKey, pending.email, pending.accountId);
       await store.flush();
+      if (pending.recovery) await this.noticeRecovery(pending.serverUrl, pending.accountId, pending.recovery);
     }
   }
 
@@ -1768,7 +1795,7 @@ export class Controller {
       credentials: "omit",
       onTokens: (tokens) => this.persistTokens(api, tokens),
     });
-    api.setExpiredHandler(() => void this.onExpired(api));
+    api.setExpiredHandler((revocation) => void this.onExpired(api, revocation));
     return api;
   }
 
@@ -1785,12 +1812,15 @@ export class Controller {
       });
   }
 
-  /** 拡張用のセッションが失効した（リフレッシュにも失敗した）。ロックして、ログインし直してもらう。 */
-  private async onExpired(api: ApiClient): Promise<void> {
+  /**
+   * 拡張用のセッションが失効した（リフレッシュにも失敗した）。ロックして、ログインし直してもらう。サーバが失効の
+   * 理由を返したら、パスワードを聞く前に案内する（ADR 0018 の 6）。
+   */
+  private async onExpired(api: ApiClient, revocation?: SessionRevocation): Promise<void> {
     if (api !== this.api || !this.account) return;
     this.account = { ...this.account, refreshToken: null };
     await this.saveAccount();
-    await this.lock(SESSION_EXPIRED);
+    await this.lock(revocation ? revokedNotice(revocation) : SESSION_EXPIRED);
   }
 
   private async saveAccount(): Promise<void> {
@@ -1929,6 +1959,16 @@ export class Controller {
       });
     this.revoking = run;
     return run.catch(() => undefined);
+  }
+
+  /** まだこの拡張で知らせていない、復旧キーでの再設定を知らせる（ADR 0018 の 6）。 */
+  private async noticeRecovery(serverUrl: string, accountId: string, event: RecoveryEvent): Promise<void> {
+    const key = recoveryNoticeKey(serverUrl, accountId);
+    const got = await this.platform.local.get([key]);
+    const seen = got[key];
+    if (typeof seen === "number" && seen >= event.at) return;
+    this.addNotice(recoveryNotice(event));
+    await this.platform.local.set({ [key]: event.at });
   }
 
   private addNotice(text: string): void {
