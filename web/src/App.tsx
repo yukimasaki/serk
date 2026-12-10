@@ -5,6 +5,7 @@ import { watchIdle } from "./lib/idle";
 import { useSettings } from "./lib/settings";
 import { AuthScreen, UnlockScreen } from "./ui/AuthScreen";
 import { ClipboardNotice } from "./ui/ClipboardNotice";
+import { discardEmergencyKits } from "./ui/EmergencyKit";
 import { VaultScreen } from "./ui/VaultScreen";
 import type { VaultSession } from "./vault/session";
 
@@ -53,10 +54,15 @@ function SignedIn({ session, onLogout }: { session: VaultSession; onLogout: () =
     return watchIdle({ timeoutMs: autoLockMinutes * 60_000, onIdle: () => session.lock() });
   }, [session, snapshot.locked, autoLockMinutes]);
 
-  // ロックしたら、コピーした値をその場でクリップボードから消す。
+  // ロックしたら、コピーした値をその場でクリップボードから消し、印刷中の緊急キット（Secret Key）も
+  // 印刷の画面を閉じるのを待たずに取り除く。ログアウト（この画面を離れる）でも取り除く。
   useEffect(() => {
-    if (snapshot.locked) void clipboardGuard.expire();
+    if (snapshot.locked) {
+      void clipboardGuard.expire();
+      discardEmergencyKits();
+    }
   }, [snapshot.locked]);
+  useEffect(() => discardEmergencyKits, []);
 
   const logout = async () => {
     await session.logout();

@@ -1,9 +1,11 @@
+import { StrictMode } from "react";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { ApiClient } from "./api/client";
 import { resetSettingsForTest } from "./lib/settings";
 import { FakeServer } from "./test/fakeServer";
+import { printer } from "./ui/EmergencyKit";
 import { VaultSession } from "./vault/session";
 import { emptyPayload } from "./vault/types";
 
@@ -41,6 +43,8 @@ async function registerAndLogin(): Promise<string> {
   expect(secretKey).toMatch(/^[A-Z2-7]{5}-/);
   fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
   fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+  await screen.findByRole("heading", { name: "アカウントを作成しました" });
+  fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
   await screen.findByRole("heading", { name: "ログイン" });
 
   expect(screen.getByLabelText("メールアドレス")).toHaveValue("user@example.com");
@@ -216,6 +220,80 @@ describe("App", () => {
     await screen.findByRole("alert");
     expect(server.requests.some((r) => r.path.endsWith("/auth/register"))).toBe(false);
     expect(screen.getByRole("button", { name: "戻る" })).toBeInTheDocument();
+  });
+
+  it("登録の完了の画面から、Secret Key の入った緊急キットを印刷できる（#165）", async () => {
+    // 開発版と同じく StrictMode で描く（マウントの直後の片付けで、印刷が取り消されないこと）。
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    const secretKey = (await screen.findByTestId("secret-key")).textContent ?? "";
+    fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    // 登録の応答を待つあいだは戻れない（戻って別の Secret Key を作ると、控えと登録が食い違う）。
+    expect(screen.getByRole("button", { name: "戻る" })).toBeDisabled();
+    await screen.findByRole("heading", { name: "アカウントを作成しました" });
+
+    let sheet = "";
+    vi.spyOn(printer, "print").mockImplementation((frame) => {
+      sheet = frame.document.querySelector(".serk-print-sheet")?.textContent ?? "";
+      // 元のページには紙面を入れない。
+      expect(document.body.textContent).not.toContain("serk 緊急キット");
+      // Chrome と同じく、印刷の画面を閉じたら afterprint が来る。
+      frame.dispatchEvent(new Event("afterprint"));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "緊急キットを印刷" }));
+    await vi.waitFor(() => expect(sheet).toContain(secretKey));
+    expect(sheet).toContain("user@example.com");
+    expect(sheet).toContain(window.location.origin);
+    expect(sheet).not.toContain("correct horse battery");
+    expect(server.requests.some((r) => JSON.stringify(r.body ?? "").includes(secretKey))).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    expect(await screen.findByRole("heading", { name: "ログイン" })).toBeInTheDocument();
+  });
+
+  it("ロックしたら、印刷の画面を閉じるのを待たずに緊急キットを取り除く（#165）", async () => {
+    const secretKey = await registerAndLogin();
+    vi.spyOn(printer, "print").mockImplementation((frame) => frame.dispatchEvent(new Event("beforeprint")));
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    fireEvent.click(await screen.findByRole("button", { name: "緊急キットを印刷" }));
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "印刷" }));
+    await vi.waitFor(() => expect(document.querySelector("iframe.serk-print-frame")).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "ロック" }));
+    await screen.findByRole("button", { name: "ロックを解除" });
+    expect(document.querySelector("iframe.serk-print-frame")).toBeNull();
+  });
+
+  it("緊急キットの準備中に登録の完了の画面を離れたら、印刷しない（#165）", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    await screen.findByTestId("secret-key");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByRole("heading", { name: "アカウントを作成しました" });
+    const print = vi.spyOn(printer, "print").mockImplementation(() => {});
+    fireEvent.click(screen.getByRole("button", { name: "緊急キットを印刷" }));
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(print).not.toHaveBeenCalled();
+    expect(document.querySelector("iframe.serk-print-frame")).toBeNull();
   });
 
   it("登録の前に Secret Key を表示し、応答が失われても同じ Secret Key で登録をやり直せる", async () => {
@@ -470,6 +548,8 @@ describe("App", () => {
     await screen.findByTestId("secret-key");
     fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByRole("heading", { name: "アカウントを作成しました" });
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     expect(await screen.findByText("登録しました。")).toBeInTheDocument();
   });
 

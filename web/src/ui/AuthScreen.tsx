@@ -17,6 +17,7 @@ import {
   RegistrationNotSentError,
 } from "../vault/session";
 import { CopyButton } from "./CopyButton";
+import { PrintCancelledError, PrintNotOpenedError, printEmergencyKit } from "./EmergencyKit";
 
 type Mode = "login" | "register";
 
@@ -96,7 +97,7 @@ function FormTitle({ id, children }: { id: string; children: ReactNode }) {
   );
 }
 
-function ErrorMessage({ children }: { children: ReactNode }) {
+export function ErrorMessage({ children }: { children: ReactNode }) {
   return (
     <Alert variant="destructive" className="py-3">
       {children}
@@ -215,6 +216,22 @@ function RegisterFlow({
    */
   const [uncertain, setUncertain] = useState(false);
   const [alreadyRegistered, setAlreadyRegistered] = useState(false);
+  /**
+   * 登録が済んだメールアドレスと Secret Key。緊急キットを出せる画面を出す（この画面を離れるまで持つ）。
+   * 登録の要求に使った値を持ち、そのあとの画面の状態からは取らない。
+   */
+  const [registered, setRegistered] = useState<{ email: string; secretKey: string } | null>(null);
+  const [printError, setPrintError] = useState<string | null>(null);
+  /** 緊急キットの印刷の準備中。もう一度押させない。 */
+  const [printing, setPrinting] = useState(false);
+  /** 登録の完了の画面を離れたら送る、準備中の印刷の取り消しの合図。 */
+  const leave = useRef(new AbortController());
+  useEffect(() => {
+    // StrictMode は開発版で、マウントの直後に片付けと設定をもう一度行う。設定のたびに作り直す。
+    const controller = new AbortController();
+    leave.current = controller;
+    return () => controller.abort();
+  }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /**
@@ -289,17 +306,18 @@ function RegisterFlow({
 
   const register = async (e: FormEvent) => {
     e.preventDefault();
-    if (!secretKey) return;
+    if (!secretKey || busy) return;
+    const sent = { email: email.trim(), secretKey };
     setBusy(true);
     setError(null);
     // 前の試みの結果が分からないときだけ、409 を「前回の登録が済んでいたかもしれない」と読む
     // （送る前に失敗した試みや、断られたと分かっている試みのあとの 409 は、ほかのアカウントの重複）。
     const retry = uncertain;
     try {
-      await registerAccount(api, email.trim(), password, secretKey);
+      await registerAccount(api, sent.email, password, sent.secretKey);
       setPassword("");
       setConfirm("");
-      onRegistered();
+      setRegistered(sent);
     } catch (err) {
       if (retry && err instanceof ApiError && err.status === 409) {
         // 前回の登録がサーバで完了していた可能性がある。その場合はこの Secret Key で入れる。
@@ -318,6 +336,57 @@ function RegisterFlow({
       setBusy(false);
     }
   };
+
+  if (registered) {
+    return (
+      <section className={formClass} aria-labelledby={titleId}>
+        <FormTitle id={titleId}>アカウントを作成しました</FormTitle>
+        <Button
+          type="button"
+          variant="tonal"
+          className="w-full"
+          disabled={printing}
+          onClick={() => {
+            setPrintError(null);
+            setPrinting(true);
+            printEmergencyKit(
+              {
+              serverUrl: window.location.origin,
+              email: registered.email,
+              secretKey: registered.secretKey,
+              createdAt: new Date(),
+              },
+              { cancelled: () => leave.current.signal.aborted, signal: leave.current.signal },
+            )
+              .catch((err: unknown) => {
+                if (err instanceof PrintCancelledError) return;
+                setPrintError(
+                  err instanceof PrintNotOpenedError ? "印刷の画面を開けませんでした。もう一度お試しください。" : "緊急キットを印刷できませんでした。",
+                );
+              })
+              .finally(() => {
+                if (!leave.current.signal.aborted) setPrinting(false);
+              });
+          }}
+        >
+          緊急キットを印刷
+        </Button>
+        {printError && <ErrorMessage>{printError}</ErrorMessage>}
+        <FormActions>
+          <Button
+            type="button"
+            className="w-full"
+            onClick={() => {
+              leave.current.abort();
+              onRegistered();
+            }}
+          >
+            ログイン
+          </Button>
+        </FormActions>
+      </section>
+    );
+  }
 
   if (signups === "checking" && !secretKey) {
     return (
@@ -387,6 +456,9 @@ function RegisterFlow({
               <Button
                 type="button"
                 variant="text"
+                // 登録の要求の応答を待つあいだは戻らせない（戻って別の Secret Key を作ったあとに
+                // 最初の登録が通ると、控えた Secret Key と登録した Secret Key が食い違う）。
+                disabled={busy}
                 onClick={() => {
                   setSecretKey(null);
                   setStored(false);
@@ -507,7 +579,7 @@ function EmailInput({ value, onChange }: { value: string; onChange: (v: string) 
   );
 }
 
-function PasswordInput({
+export function PasswordInput({
   label,
   value,
   onChange,
@@ -530,7 +602,7 @@ function PasswordInput({
   );
 }
 
-function SecretKeyInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+export function SecretKeyInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   return (
     <TextField
       label="Secret Key"

@@ -247,6 +247,17 @@ function masterArgs(kdf: MasterKdf | null): MasterKdfArgs {
   };
 }
 
+/** 入力された Secret Key を、表記の形（`XXXXX-…`）にそろえる。形が違えば `null`。WASM を読み込んでから呼ぶ。 */
+export function normalizeSecretKey(text: string): string | null {
+  const bytes = parseSecretKey(text);
+  if (!bytes) return null;
+  try {
+    return formatSecretKey(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
 /** 新しい Secret Key を作り、表記した文字列で返す（登録の前に利用者に保管してもらう）。 */
 export function newSecretKey(): string {
   const bytes = generate_secret_key();
@@ -634,6 +645,38 @@ export class VaultSession {
     this.syncing = null;
     this.syncFailed = false;
     this.emit();
+  }
+
+  /**
+   * 入力したマスターパスワードと Secret Key が、このアカウントのものかを手元で確かめる（緊急キットを
+   * 出す前の本人の確かめ。ADR 0016 の 4-1）。第 1 段を導出して Auth Key のダイジェストをログインの
+   * ときの値と比べるだけで、サーバには何も送らない。
+   */
+  async verifyCredentials(password: string, secretKey: string): Promise<boolean> {
+    if (this.loggedOut) throw new UserError("ログアウトしました。");
+    // Worker が止まっていたら、ここで作り直さない（鍵束は止まった Worker を指したままになる）。
+    // ほかの経路と同じくロックし、ロックの解除で鍵束ごと作り直す（ADR 0012 の 6-2）。
+    if (this.client.broken) {
+      if (this.keyring !== null) this.lock();
+      throw new UserError("ロックしました。ロックを解除してから、もう一度お試しください。");
+    }
+    const epoch = this.epoch;
+    let stage: RemoteFirstStage;
+    try {
+      stage = await deriveFirstStage(this.client, password, secretKey, this.kdf);
+    } catch (err) {
+      // 鍵導出のあいだに Worker が止まったら、ほかの経路と同じくロックする。
+      this.lockIfWorkerBroke(epoch);
+      throw err;
+    }
+    try {
+      return (await takeAuthKey(stage)).digest === this.authDigest;
+    } catch (err) {
+      this.lockIfWorkerBroke(epoch);
+      throw err;
+    } finally {
+      stage.free();
+    }
   }
 
   /**
