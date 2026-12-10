@@ -1,4 +1,5 @@
-//! 鍵導出の第 2 段のパラメータと、その切り替え（ADR 0012 の 3・5 節）。
+//! 鍵導出の第 2 段のパラメータと、その切り替え（ADR 0012 の 3・5 節）。マスターパスワードの変更と
+//! アカウントの情報（ADR 0016 の 2・3-3）。
 //!
 //! 第 2 段のパラメータと Master Key の世代は、ログインしたセッションにだけ返す（ログインの前に
 //! 返すと、応答が変わったかどうかで登録済みかが分かるため）。
@@ -12,10 +13,16 @@ use axum::Json;
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
 
+use zeroize::Zeroizing;
+
 use crate::AppState;
-use crate::api::auth::{AuthUser, CostDto, MasterKdfDto, ensure_layers_current};
+use crate::api::auth::{
+    AuthUser, CostDto, MasterKdfDto, NewVerifier, TokenResponse, decode_auth_key,
+    ensure_auth_epoch, ensure_layers_current, insert_session, new_verifier, verify_auth_key,
+};
+use crate::api::passkeys::{ensure_session, passkey_count};
 use crate::api::vaults::byte_len;
-use crate::api::{ApiJson, validate_envelope, validate_id};
+use crate::api::{ApiJson, SecretJson, SecretJsonResponse, validate_envelope, validate_id};
 use crate::config::Argon2Cost;
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -147,6 +154,28 @@ pub struct StagedVaults {
     pub staged: i64,
 }
 
+/// 預けたラップの用途（`master_kdf_staged_vaults.purpose`、ADR 0016 の 2-4）。
+///
+/// 第 2 段の切り替えとパスワードの変更は、どちらも全 Vault のラップを新しい Master Key のものに
+/// 置き換える。照合・置き換え・一時保存の扱いは同じで、違うのは第 2 段のコストの決まりだけ
+/// （[`check_switch_preconditions`]）。互いの一時保存を上書きしないよう、用途ごとに分けて預ける。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// 第 2 段の切り替え（ADR 0012 の 5 節）。
+    Kdf,
+    /// マスターパスワードの変更（ADR 0016 の 2）。
+    Password,
+}
+
+impl Purpose {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Kdf => "kdf",
+            Self::Password => "password",
+        }
+    }
+}
+
 /// `POST /account/master-kdf/staged-vaults`：切り替えで送るラップの一部を預ける（ADR 0012 の 5 節）。
 ///
 /// 全 Vault のラップが 1 つの要求の本文（[`SWITCH_BODY_LIMIT`]）に収まらないアカウントのため。
@@ -158,28 +187,55 @@ pub async fn stage_vaults(
     user: AuthUser,
     ApiJson(req): ApiJson<StageVaults>,
 ) -> ApiResult<Json<StagedVaults>> {
+    stage(&state, &user, Purpose::Kdf, &req).await.map(Json)
+}
+
+/// `POST /account/password/staged-vaults`：パスワードの変更で送るラップの一部を預ける
+/// （ADR 0016 の 2-4）。中身は第 2 段の切り替えと同じで、第 2 段のコストは 2-2 の表で照らす。
+/// 預けただけでは何も変わらないので、本人の確かめ（Auth Key の照らし直し）は確定のときに行う。
+pub async fn stage_password_vaults(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiJson(req): ApiJson<StageVaults>,
+) -> ApiResult<Json<StagedVaults>> {
+    require_full_session(&user)?;
+    stage(&state, &user, Purpose::Password, &req)
+        .await
+        .map(Json)
+}
+
+/// ラップを `purpose` の用途で預ける（[`stage_vaults`] と [`stage_password_vaults`] の中身）。
+async fn stage(
+    state: &AppState,
+    user: &AuthUser,
+    purpose: Purpose,
+    req: &StageVaults,
+) -> ApiResult<StagedVaults> {
     let salt = req.master_kdf.salt_bytes()?;
     validate_rewraps(&req.vaults)?;
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(state).await?;
     // 確定と同じ照合を、預けるのと同じトランザクションで行う。遅れて届いた分（別の端末がもう
     // 切り替えた・目標が変わった）を預けて残さない。
     check_switch_preconditions(
-        &state,
+        state,
         &mut tx,
         user.user_id,
+        purpose,
         req.expected_generation,
         &req.master_kdf,
     )
     .await?;
-    // 違うパラメータ（ソルトかコスト）で預けてあったものは消す（違う Master Key のラップを混ぜない）。
+    // 同じ用途で、違うパラメータ（ソルトかコスト）で預けてあったものは消す（違う Master Key の
+    // ラップを混ぜない）。ほかの用途で預けたものは残す（別の端末の切り替えを壊さない）。
     let cost = req.master_kdf.cost();
     sqlx::query(
         "DELETE FROM master_kdf_staged_vaults
-         WHERE user_id = ?
+         WHERE user_id = ? AND purpose = ?
            AND NOT (master_kdf_salt = ? AND master_kdf_memory_kib = ?
                     AND master_kdf_iterations = ? AND master_kdf_parallelism = ?)",
     )
     .bind(user.user_id)
+    .bind(purpose.as_str())
     .bind(&salt)
     .bind(cost.memory_kib)
     .bind(cost.iterations)
@@ -190,15 +246,17 @@ pub async fn stage_vaults(
     for v in &req.vaults {
         let inserted = sqlx::query(
             "INSERT INTO master_kdf_staged_vaults
-                 (user_id, vault_id, master_kdf_salt, master_kdf_memory_kib, master_kdf_iterations,
-                  master_kdf_parallelism, generation, version, key_epoch, wrapped_key, created_at)
-             SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM vaults WHERE user_id = ? AND id = ?
-             ON CONFLICT (user_id, vault_id) DO UPDATE SET
+                 (user_id, purpose, vault_id, master_kdf_salt, master_kdf_memory_kib,
+                  master_kdf_iterations, master_kdf_parallelism, generation, version, key_epoch,
+                  wrapped_key, created_at)
+             SELECT ?, ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM vaults WHERE user_id = ? AND id = ?
+             ON CONFLICT (user_id, purpose, vault_id) DO UPDATE SET
                  generation = excluded.generation, version = excluded.version,
                  key_epoch = excluded.key_epoch,
                  wrapped_key = excluded.wrapped_key, created_at = excluded.created_at",
         )
         .bind(user.user_id)
+        .bind(purpose.as_str())
         .bind(&salt)
         .bind(cost.memory_kib)
         .bind(cost.iterations)
@@ -216,26 +274,33 @@ pub async fn stage_vaults(
             return Err(ApiError::Conflict("version_conflict"));
         }
     }
-    let staged: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM master_kdf_staged_vaults WHERE user_id = ?")
-            .bind(user.user_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let staged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM master_kdf_staged_vaults WHERE user_id = ? AND purpose = ?",
+    )
+    .bind(user.user_id)
+    .bind(purpose.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(Json(StagedVaults { staged }))
+    Ok(StagedVaults { staged })
 }
 
 /// 切り替えとラップを預けるときの照合（同じ書き込みのトランザクションの中で行う）。
 ///
 /// - 同じ DB を使う別のプロセスが目標を上げていれば（層が 1 つ増える）、このプロセスの目標は古い。
 ///   古い目標で、もう高いコストに切り替えたアカウントを低いコストに戻さないよう 503 で断る
+/// - 保留中の Vault Key のローテーションがあれば 409 `rotation_pending`
 /// - 世代が `expected_generation` と違えば 409 `master_key_changed`
-/// - 目標の設定が無い・コストが目標と違えば 409 `kdf_target_changed`。今の値がもう目標なら
-///   409 `kdf_up_to_date`
+/// - 第 2 段のコストを、用途ごとの決まりで照らす（[`expected_master_cost`]）。違えば 409
+///   `kdf_target_changed`。第 2 段の切り替えで、今の値がもう目標なら 409 `kdf_up_to_date`
+///
+/// 鍵の階層の版 2（ADR 0017 の 1）を入れるときは、版 2 のアカウントではローテーションと Vault の
+/// 集合を照らさず、`account_key_id` を照らす形をここに足す。
 async fn check_switch_preconditions(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     user_id: i64,
+    purpose: Purpose,
     expected_generation: i64,
     master_kdf: &MasterKdfDto,
 ) -> ApiResult<()> {
@@ -257,20 +322,64 @@ async fn check_switch_preconditions(
     if current.master_key_generation != expected_generation {
         return Err(ApiError::Conflict("master_key_changed"));
     }
-    master_kdf.check_against_target(state)?;
-    if current.cost() == state.settings.kdf_target {
+    master_kdf.salt_bytes()?;
+    if master_kdf.cost() != expected_master_cost(state, purpose, &current)? {
+        return Err(ApiError::Conflict("kdf_target_changed"));
+    }
+    if purpose == Purpose::Kdf && current.cost() == state.settings.kdf_target {
         return Err(ApiError::Conflict("kdf_up_to_date"));
     }
     Ok(())
 }
 
-/// `DELETE /account/master-kdf/staged-vaults`：預けたラップを消す。
+/// 新しい第 2 段のコストの決まり。
+///
+/// - 第 2 段の切り替え（ADR 0012 の 5 節）：サーバの目標。目標が無ければ切り替えられない
+/// - パスワードの変更（ADR 0016 の 2-2 の表）：目標があれば目標。無ければ、v2 のアカウントは今の
+///   コスト、v1 のアカウントは `serk-core` の第 2 段の下限。変えたあとは必ず v2 になる
+fn expected_master_cost(
+    state: &AppState,
+    purpose: Purpose,
+    current: &MasterRow,
+) -> ApiResult<Argon2Cost> {
+    if let Some(target) = state.settings.kdf_target {
+        return Ok(target);
+    }
+    match purpose {
+        Purpose::Kdf => Err(ApiError::Conflict("kdf_target_changed")),
+        Purpose::Password => Ok(current.cost().unwrap_or(Argon2Cost {
+            memory_kib: serk_core::kdf::MASTER_COST_MIN.memory_kib,
+            iterations: serk_core::kdf::MASTER_COST_MIN.iterations,
+            parallelism: serk_core::kdf::MASTER_COST_MIN.parallelism,
+        })),
+    }
+}
+
+/// `DELETE /account/master-kdf/staged-vaults`：第 2 段の切り替えのために預けたラップを消す。
 pub async fn clear_staged_vaults(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> ApiResult<axum::http::StatusCode> {
-    sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ?")
-        .bind(user.user_id)
+    clear_staged(&state, user.user_id, Purpose::Kdf).await
+}
+
+/// `DELETE /account/password/staged-vaults`：パスワードの変更のために預けたラップを消す。
+pub async fn clear_password_staged_vaults(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<axum::http::StatusCode> {
+    require_full_session(&user)?;
+    clear_staged(&state, user.user_id, Purpose::Password).await
+}
+
+async fn clear_staged(
+    state: &AppState,
+    user_id: i64,
+    purpose: Purpose,
+) -> ApiResult<axum::http::StatusCode> {
+    sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ? AND purpose = ?")
+        .bind(user_id)
+        .bind(purpose.as_str())
         .execute(&state.pool)
         .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
@@ -319,19 +428,44 @@ pub async fn switch_master_kdf(
     user: AuthUser,
     ApiJson(req): ApiJson<SwitchMasterKdf>,
 ) -> ApiResult<Json<SwitchedMasterKdf>> {
-    let salt = req.master_kdf.salt_bytes()?;
     validate_rewraps(&req.vaults)?;
-
     // Vault の作成・ラップの更新と直列にする（ADR 0012 の 5-1。どれも書き込みのロックを最初に取る）。
-    let mut tx = db::begin_write(&state.pool).await?;
-    check_switch_preconditions(
+    let mut tx = user.begin_write(&state).await?;
+    let generation = replace_master_key(
         &state,
         &mut tx,
         user.user_id,
+        Purpose::Kdf,
         req.expected_generation,
         &req.master_kdf,
+        &req.vaults,
     )
     .await?;
+    commit_and_checkpoint(&state, tx, "第 2 段の切り替え").await?;
+    Ok(Json(SwitchedMasterKdf {
+        master_key_generation: generation,
+    }))
+}
+
+/// 全 Vault のラップを新しい Master Key のものに置き換え、第 2 段のパラメータを書いて世代を 1 進める
+/// （第 2 段の切り替えとパスワードの変更の共通の中身。ADR 0012 の 5 節、ADR 0016 の 2-4 の 2〜4）。
+///
+/// 書き込みのトランザクションの中で呼ぶ。照合（[`check_switch_preconditions`]）、同じ用途で同じ
+/// パラメータで預けたラップと本文のラップを合わせた全 Vault との照合、置き換えを行い、そのユーザーの
+/// 一時保存を用途によらずすべて消す（ほかの用途で預けたラップは、古い Master Key のもの。確定したあとの
+/// DB に残さない）。新しい世代を返す。
+async fn replace_master_key(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: i64,
+    purpose: Purpose,
+    expected_generation: i64,
+    master_kdf: &MasterKdfDto,
+    vaults: &[VaultRewrap],
+) -> ApiResult<i64> {
+    let salt = master_kdf.salt_bytes()?;
+    check_switch_preconditions(state, tx, user_id, purpose, expected_generation, master_kdf)
+        .await?;
 
     // メタデータは中身を読まず、バイト数だけを SQLite に数えさせる（大きなメタデータの Vault が
     // 多くても、切り替えでメモリに読み込まない）。
@@ -339,27 +473,29 @@ pub async fn switch_master_kdf(
         "SELECT id, generation, version, key_epoch, octet_length(encrypted_metadata)
          FROM vaults WHERE user_id = ?",
     )
-    .bind(user.user_id)
-    .fetch_all(&mut *tx)
+    .bind(user_id)
+    .fetch_all(&mut **tx)
     .await?;
-    // 同じパラメータ（ソルトとコスト）で預けたラップと、本文のラップをあわせる。両方にある Vault は 400。
-    let cost = req.master_kdf.cost();
+    // 同じ用途・同じパラメータ（ソルトとコスト）で預けたラップと、本文のラップをあわせる。
+    // 両方にある Vault は 400。
+    let cost = master_kdf.cost();
     let staged: Vec<VaultRewrap> = sqlx::query_as(
         "SELECT vault_id, generation, version, key_epoch, wrapped_key FROM master_kdf_staged_vaults
-         WHERE user_id = ? AND master_kdf_salt = ? AND master_kdf_memory_kib = ?
+         WHERE user_id = ? AND purpose = ? AND master_kdf_salt = ? AND master_kdf_memory_kib = ?
            AND master_kdf_iterations = ? AND master_kdf_parallelism = ?",
     )
-    .bind(user.user_id)
+    .bind(user_id)
+    .bind(purpose.as_str())
     .bind(&salt)
     .bind(cost.memory_kib)
     .bind(cost.iterations)
     .bind(cost.parallelism)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
-    validate_rewraps(staged.iter().chain(&req.vaults))?;
+    validate_rewraps(staged.iter().chain(vaults))?;
     let sent: HashMap<&str, &VaultRewrap> = staged
         .iter()
-        .chain(&req.vaults)
+        .chain(vaults)
         .map(|v| (v.vault_id.as_str(), v))
         .collect();
     if existing.len() != sent.len() {
@@ -380,7 +516,7 @@ pub async fn switch_master_kdf(
 
     let now = now_ms();
     for (id, data_bytes, v) in &rewraps {
-        let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
+        let seq = db::next_sync_seq(tx, user_id).await?;
         sqlx::query(
             "UPDATE vaults SET wrapped_key = ?, data_bytes = ?, version = ?, sync_cursor = ?,
                                updated_at = ?
@@ -391,12 +527,11 @@ pub async fn switch_master_kdf(
         .bind(seq)
         .bind(seq)
         .bind(now)
-        .bind(user.user_id)
+        .bind(user_id)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
-    let cost = req.master_kdf.cost();
     let generation: i64 = sqlx::query_scalar(
         "UPDATE users
          SET master_kdf_memory_kib = ?, master_kdf_iterations = ?, master_kdf_parallelism = ?,
@@ -408,36 +543,229 @@ pub async fn switch_master_kdf(
     .bind(cost.iterations)
     .bind(cost.parallelism)
     .bind(&salt)
-    .bind(user.user_id)
-    .fetch_one(&mut *tx)
+    .bind(user_id)
+    .fetch_one(&mut **tx)
     .await?;
     sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(generation)
+}
+
+/// 古いラップ（と検証子）を置き換えたトランザクションに WAL の切り詰め待ちを記録してコミットし、
+/// 裏で WAL を切り詰める（ADR 0012 の 8 節、ADR 0016 の 2-4 の 7）。
+async fn commit_and_checkpoint(
+    state: &AppState,
+    mut tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+    what: &'static str,
+) -> ApiResult<()> {
+    // 置き換えたのと同じトランザクションで、WAL を切り詰める印を書く（コミットの直後に落ちても、
+    // 次の起動で切り詰める）。
+    db::mark_wal_pending(&mut tx).await?;
+    tx.commit().await?;
+    // 古い値を WAL のファイルに残さない。読み取り中の接続があると待つので、応答を待たせないよう
+    // 裏で流す。もうコミットしたので、切り詰められなくても応答は成功にし、ログに残す（定期処理が
+    // 切り詰め直す）。
+    let pool = state.pool.clone();
+    tokio::spawn(async move {
+        if let Err(err) =
+            db::checkpoint_if_pending(&pool, what, db::CheckpointMode::Running, false).await
+        {
+            tracing::warn!(error = %err, what, "置き換えのあとの WAL の切り詰めに失敗しました");
+        }
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// POST /account/password（ADR 0016 の 2）
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct ChangePassword {
+    /// 今のパスワードから作った Auth Key（base64url）。照らし直す（ADR 0016 の 2-5）。
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub current_auth_key: Zeroizing<String>,
+    /// 新しいパスワードから作った Auth Key（base64url）。
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub new_auth_key: Zeroizing<String>,
+    /// クライアントが見ている Master Key の世代。
+    pub expected_generation: i64,
+    /// 新しい第 2 段のパラメータ（ソルトは新しく作る。コストは ADR 0016 の 2-2 の表）。
+    pub master_kdf: MasterKdfDto,
+    /// 新しいラップ。`POST /account/password/staged-vaults` で同じパラメータに預けたラップと
+    /// あわせて、そのユーザーの全 Vault（過不足なく）。
+    #[serde(default)]
+    pub vaults: Vec<VaultRewrap>,
+}
+
+/// パスワードの変更の応答。この要求のセッションは失効させたので、`session` のトークンに入れ替える。
+#[derive(Serialize)]
+pub struct PasswordChanged {
+    pub master_key_generation: i64,
+    pub session: TokenResponse,
+}
+
+/// `POST /account/password`：マスターパスワードを変える（ADR 0016 の 2）。
+///
+/// Vault Key は変えず、全 Vault のラップと Auth Key の検証子を 1 つのトランザクションで入れ替える。
+///
+/// 1. 今の Auth Key を照らし直す（合わなければ 403 `reauthentication_failed`、ロック中は 429）
+/// 2. 新しい検証子を、書き込みのロックを取る**前**に計算する
+/// 3. 書き込みのトランザクションで、セッションが有効か（401）、照らし直したあとにパスワードが
+///    変わっていないか（409 `credentials_changed`）、パスキーのあるアカウントなら step-up が
+///    足りるか（403 `step_up_required`。パスキーの数はこの時点で数える）を確かめる
+/// 4. 第 2 段の切り替えと同じ照合と置き換え（[`replace_master_key`]）
+/// 5. 検証子を書き、`auth_epoch` を 1 進める
+/// 6. そのユーザーのセッションをすべて失効させ（拡張用も）、この端末のために新しいセッションを作る
+///    （`device_name` と `second_factor_at` は元のセッションから写す）。保留中のログインも消す
+/// 7. WAL の切り詰め待ちを記録してコミットし、裏で切り詰める
+pub async fn change_password(
+    State(state): State<AppState>,
+    user: AuthUser,
+    SecretJson(req): SecretJson<ChangePassword, SWITCH_BODY_LIMIT>,
+) -> ApiResult<SecretJsonResponse<PasswordChanged>> {
+    require_full_session(&user)?;
+    req.master_kdf.salt_bytes()?;
+    validate_rewraps(&req.vaults)?;
+    let new_auth_key = decode_auth_key(&req.new_auth_key)?;
+    // 本人の確かめは、重いラップの検査より前に、トランザクションの外で行う（Argon2id のあいだ
+    // 書き込みのロックを持たない）。
+    let auth_epoch = verify_auth_key(&state, user.user_id, &req.current_auth_key).await?;
+    let NewVerifier {
+        verifier,
+        verifier_salt,
+        cost,
+        added_layers,
+    } = new_verifier(&state, new_auth_key).await?;
+
+    let mut tx = user.begin_write(&state).await?;
+    ensure_auth_epoch(
+        &mut *tx,
+        user.user_id,
+        auth_epoch,
+        ApiError::Conflict("credentials_changed"),
+    )
+    .await?;
+    // step-up が要るかは、確定するこの時点のパスキーの数で決める（同じセッションで最初のパスキーの
+    // 登録が並んで確定しても、取りこぼさない。ADR 0016 の 2-5）。
+    let step_up = passkey_count(&mut *tx, user.user_id).await? > 0;
+    ensure_session(&state, &mut *tx, &user, step_up).await?;
+    let generation = replace_master_key(
+        &state,
+        &mut tx,
+        user.user_id,
+        Purpose::Password,
+        req.expected_generation,
+        &req.master_kdf,
+        &req.vaults,
+    )
+    .await?;
+    // 検証子の層の並びは、`replace_master_key` の照合（`ensure_layers_current`）で、計算に使った
+    // ものと同じだと確かめてある。
+    sqlx::query(
+        "UPDATE users
+         SET verifier = ?, verifier_salt = ?, verifier_memory_kib = ?, verifier_iterations = ?,
+             verifier_parallelism = ?, verifier_layers = ?, auth_epoch = auth_epoch + 1
+         WHERE id = ?",
+    )
+    .bind(verifier.as_slice())
+    .bind(&verifier_salt)
+    .bind(cost.memory_kib)
+    .bind(cost.iterations)
+    .bind(cost.parallelism)
+    .bind(added_layers)
+    .bind(user.user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let (device_name, second_factor_at): (String, Option<i64>) =
+        sqlx::query_as("SELECT device_name, second_factor_at FROM sessions WHERE id = ?")
+            .bind(&user.session_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    sqlx::query("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
+        .bind(now_ms())
         .bind(user.user_id)
         .execute(&mut *tx)
         .await?;
-    // 旧いラップを置き換えたのと同じトランザクションで、WAL を切り詰める印を書く（コミットの直後に
-    // 落ちても、次の起動で切り詰める）。
-    db::mark_wal_pending(&mut tx).await?;
-    tx.commit().await?;
-
-    // 旧いラップを WAL のファイルに残さない（ADR 0012 の 8 節）。読み取り中の接続があると待つので、
-    // 応答を待たせないよう裏で流す。切り替えはもうコミットしたので、切り詰められなくても応答は
-    // 成功にし、ログに残す（定期処理が切り詰め直す）。
-    let pool = state.pool.clone();
-    tokio::spawn(async move {
-        if let Err(err) = db::checkpoint_if_pending(
-            &pool,
-            "第 2 段の切り替え",
-            db::CheckpointMode::Running,
-            false,
-        )
-        .await
-        {
-            tracing::warn!(error = %err, "切り替えのあとの WAL の切り詰めに失敗しました");
-        }
-    });
-    Ok(Json(SwitchedMasterKdf {
+    // 古いパスワードを知った人が始めたログインを、変えたあとで承認させない。
+    sqlx::query("DELETE FROM pending_logins WHERE user_id = ?")
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await?;
+    let session = insert_session(
+        &state,
+        &mut *tx,
+        user.user_id,
+        &device_name,
+        second_factor_at,
+    )
+    .await?;
+    commit_and_checkpoint(&state, tx, "パスワードの変更").await?;
+    Ok(SecretJsonResponse(PasswordChanged {
         master_key_generation: generation,
+        session,
+    }))
+}
+
+/// 拡張用のセッションでは呼ばせない（どの route も [`crate::api::scope`] の一覧に無いので、
+/// 認証の段で 403 になっている。ここでも確かめる）。
+fn require_full_session(user: &AuthUser) -> ApiResult<()> {
+    if user.scope.is_some() {
+        return Err(ApiError::Forbidden("out_of_scope"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GET /account（ADR 0016 の 3-3）
+// ---------------------------------------------------------------------------
+
+/// `GET /account` の応答。
+#[derive(Debug, Serialize)]
+pub struct AccountInfo {
+    /// アカウントを外に示す ID（`users.public_id`、16 バイトの base64url）。登録で作り、変えない。
+    pub account_id: String,
+    pub email: String,
+    pub master_key_generation: i64,
+    /// 登録したパスキーの数。
+    pub passkeys: i64,
+}
+
+/// `GET /account`：アカウントの ID・メールアドレス・Master Key の世代・パスキーの数を返す。
+///
+/// 端末は `account_id` で、手元の記録（確認済みの版番号など）が同じアカウントのものかを決める
+/// （ADR 0016 の 3-3）。普通のセッションだけで呼べる（拡張用のセッションの範囲には入れない）。
+pub async fn get_account(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<AccountInfo>> {
+    use base64::Engine as _;
+    require_full_session(&user)?;
+    let read = || async {
+        let row: Option<(Option<Vec<u8>>, String, i64)> = sqlx::query_as(
+            "SELECT public_id, email, master_key_generation FROM users WHERE id = ?",
+        )
+        .bind(user.user_id)
+        .fetch_optional(&state.pool)
+        .await?;
+        row.ok_or(ApiError::Unauthorized)
+    };
+    let (mut public_id, mut email, mut generation) = read().await?;
+    if public_id.is_none() {
+        // `public_id` を知らない古い版のプロセスが登録した行。起動のときと同じ値を入れてから読み直す。
+        db::backfill_public_ids(&state.pool, &state.server_secret).await?;
+        (public_id, email, generation) = read().await?;
+    }
+    let public_id = public_id.ok_or(ApiError::internal("public_id がありません"))?;
+    let passkeys = passkey_count(&state.pool, user.user_id).await?;
+    Ok(Json(AccountInfo {
+        account_id: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_id),
+        email,
+        master_key_generation: generation,
+        passkeys,
     }))
 }
 

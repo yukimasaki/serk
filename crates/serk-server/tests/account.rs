@@ -1,0 +1,696 @@
+//! アカウントの基本機能（ADR 0016 の 2・3-3）の統合テスト：`GET /account`、マスターパスワードの変更、
+//! 認証の鍵の世代（`auth_epoch`）、`users.id` を使い直さないこと。
+//!
+//! クライアント側の鍵導出とラップは `serk-core` で実際に行う。サーバは Auth Key と第 2 段の
+//! パラメータとラップした Vault Key（暗号文）だけを受け取る。
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http_body_util::BodyExt as _;
+use serde_json::{Value, json};
+use serk_core::test_vectors::KDF_VECTOR;
+use serk_core::{
+    Envelope, KdfParams, MasterKdfParams, MasterKey, SecretKey, SymmetricKey, VaultMetadata,
+    derive_first_stage, encrypt_vault_metadata, generate_vault_key, unwrap_vault_key,
+    wrap_vault_key,
+};
+use serk_server::config::{Argon2Cost, Settings};
+use serk_server::{AppState, db, router};
+use sqlx::SqlitePool;
+use tower::ServiceExt as _;
+
+/// テストの目標（テスト用の範囲に収まる小さなコスト）。
+const TARGET: Argon2Cost = Argon2Cost {
+    memory_kib: 32,
+    iterations: 1,
+    parallelism: 1,
+};
+
+const OLD_PASSWORD: &[u8] = b"correct horse battery staple";
+const NEW_PASSWORD: &[u8] = b"a new and different passphrase";
+
+struct TestApp {
+    router: Router,
+}
+
+async fn start(pool: &SqlitePool, target: Option<Argon2Cost>) -> TestApp {
+    let settings = Settings {
+        kdf_target: target,
+        ..Settings::for_tests()
+    };
+    let state = AppState::new(pool.clone(), settings).await.unwrap();
+    TestApp {
+        router: router(state),
+    }
+}
+
+struct Res {
+    status: StatusCode,
+    body: Value,
+    raw: String,
+}
+
+impl TestApp {
+    async fn call(
+        &self,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> Res {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let req = match body {
+            Some(b) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        };
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let raw = String::from_utf8(bytes.to_vec()).unwrap();
+        let body = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        Res { status, body, raw }
+    }
+}
+
+/// テスト用のクライアント。第 1 段のソルトと Secret Key は、パスワードを変えても同じ。
+struct Client {
+    email: String,
+    secret_key: SecretKey,
+    kdf: KdfParams,
+}
+
+impl Client {
+    fn new(email: &str) -> Self {
+        let mut salt = vec![0u8; 16];
+        getrandom::getrandom(&mut salt).unwrap();
+        Self {
+            email: email.to_owned(),
+            secret_key: SecretKey::generate().unwrap(),
+            kdf: KdfParams {
+                salt,
+                ..KDF_VECTOR.params()
+            },
+        }
+    }
+
+    fn auth_key(&self, password: &[u8]) -> String {
+        let stage = derive_first_stage(password, &self.secret_key, &self.kdf).unwrap();
+        URL_SAFE_NO_PAD.encode(stage.auth_key().unwrap().as_bytes())
+    }
+
+    fn master_v1(&self, password: &[u8]) -> MasterKey {
+        derive_first_stage(password, &self.secret_key, &self.kdf)
+            .unwrap()
+            .master_key_v1()
+            .unwrap()
+    }
+
+    fn master_v2(&self, password: &[u8], params: &MasterKdfParams) -> MasterKey {
+        derive_first_stage(password, &self.secret_key, &self.kdf)
+            .unwrap()
+            .master_key_v2(params)
+            .unwrap()
+    }
+
+    fn register_body(&self, master: Option<&MasterKdfParams>) -> Value {
+        let mut body = json!({
+            "email": self.email,
+            "kdf": {
+                "memory_kib": self.kdf.memory_kib,
+                "iterations": self.kdf.iterations,
+                "parallelism": self.kdf.parallelism,
+                "salt": URL_SAFE_NO_PAD.encode(&self.kdf.salt),
+            },
+            "auth_key": self.auth_key(OLD_PASSWORD),
+        });
+        if let Some(m) = master {
+            body["master_kdf"] = master_json(m);
+        }
+        body
+    }
+}
+
+fn master_json(m: &MasterKdfParams) -> Value {
+    json!({
+        "memory_kib": m.memory_kib,
+        "iterations": m.iterations,
+        "parallelism": m.parallelism,
+        "salt": URL_SAFE_NO_PAD.encode(m.salt),
+    })
+}
+
+fn params(cost: Argon2Cost) -> MasterKdfParams {
+    MasterKdfParams::generate(cost.to_core()).unwrap()
+}
+
+async fn register(app: &TestApp, c: &Client, master: Option<&MasterKdfParams>) {
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            Some(c.register_body(master)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+}
+
+async fn login_with(app: &TestApp, c: &Client, password: &[u8]) -> Res {
+    app.call(
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "email": c.email, "auth_key": c.auth_key(password), "device_name": "test" })),
+    )
+    .await
+}
+
+async fn login(app: &TestApp, c: &Client) -> String {
+    let res = login_with(app, c, OLD_PASSWORD).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body["access_token"].as_str().unwrap().to_owned()
+}
+
+async fn create_vault(
+    app: &TestApp,
+    token: &str,
+    master: &MasterKey,
+    vault_id: &str,
+    generation: i64,
+) -> SymmetricKey {
+    let vk = generate_vault_key().unwrap();
+    let wrapped = wrap_vault_key(master, vault_id, 1, &vk).unwrap();
+    let meta = encrypt_vault_metadata(
+        &vk,
+        vault_id,
+        &VaultMetadata {
+            name: vault_id.to_owned(),
+            description: String::new(),
+            sensitive: false,
+            extra: Default::default(),
+        },
+    )
+    .unwrap();
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults",
+            Some(token),
+            Some(json!({
+                "id": vault_id,
+                "encrypted_metadata": meta.to_string(),
+                "wrapped_key": wrapped.to_string(),
+                "master_key_generation": generation,
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    vk
+}
+
+async fn sync_all(app: &TestApp, token: &str) -> Value {
+    let res = app
+        .call(Method::GET, "/api/v1/sync?since=0", Some(token), None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body
+}
+
+/// 差分同期の Vault を、新しい Master Key でラップし直した並び。
+fn rewraps(sync: &Value, old: &MasterKey, new: &MasterKey) -> Vec<Value> {
+    sync["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let id = v["id"].as_str().unwrap();
+            let epoch = v["key_epoch"].as_u64().unwrap();
+            let wrapped: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+            let vk = unwrap_vault_key(old, id, epoch, &wrapped).unwrap();
+            let rewrapped = wrap_vault_key(new, id, epoch, &vk).unwrap();
+            json!({
+                "vault_id": id,
+                "generation": v["generation"],
+                "version": v["version"],
+                "key_epoch": v["key_epoch"],
+                "wrapped_key": rewrapped.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn password_body(
+    c: &Client,
+    expected_generation: i64,
+    params: &MasterKdfParams,
+    vaults: Vec<Value>,
+) -> Value {
+    json!({
+        "current_auth_key": c.auth_key(OLD_PASSWORD),
+        "new_auth_key": c.auth_key(NEW_PASSWORD),
+        "expected_generation": expected_generation,
+        "master_kdf": master_json(params),
+        "vaults": vaults,
+    })
+}
+
+async fn change_password(app: &TestApp, token: &str, body: Value) -> Res {
+    app.call(
+        Method::POST,
+        "/api/v1/account/password",
+        Some(token),
+        Some(body),
+    )
+    .await
+}
+
+async fn auth_epoch(pool: &SqlitePool, email: &str) -> i64 {
+    sqlx::query_scalar("SELECT auth_epoch FROM users WHERE email = ?")
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn change_password_rewraps_vaults_and_replaces_the_verifier() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("change@example.com");
+    let first = params(TARGET);
+    register(&app, &c, Some(&first)).await;
+    let token = login(&app, &c).await;
+    let other_device = login(&app, &c).await;
+    let old_master = c.master_v2(OLD_PASSWORD, &first);
+    let mut keys = Vec::new();
+    for id in ["a", "b"] {
+        keys.push((id, create_vault(&app, &token, &old_master, id, 1).await));
+    }
+    // 拡張用のセッションも失効させる対象に入る。
+    let ext = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/extension-sessions",
+            Some(&token),
+            Some(json!({ "vault_ids": ["a"] })),
+        )
+        .await;
+    assert_eq!(ext.status, StatusCode::CREATED, "{}", ext.raw);
+    let ext_token = ext.body["access_token"].as_str().unwrap().to_owned();
+
+    let next = params(TARGET);
+    let new_master = c.master_v2(NEW_PASSWORD, &next);
+    let sync = sync_all(&app, &token).await;
+    let res = change_password(
+        &app,
+        &token,
+        password_body(&c, 1, &next, rewraps(&sync, &old_master, &new_master)),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["master_key_generation"], 2);
+    let new_token = res.body["session"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(res.body["session"]["refresh_token"].is_string());
+    assert_eq!(auth_epoch(&pool, &c.email).await, 1);
+
+    // この要求のセッションも含め、拡張用を含むすべてのセッションが失効した。
+    for t in [&token, &other_device, &ext_token] {
+        let res = app.call(Method::GET, "/api/v1/vaults", Some(t), None).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.raw);
+    }
+    // 新しいセッションは、元のセッションの端末名を引き継ぐ。
+    let device: String = sqlx::query_scalar(
+        "SELECT device_name FROM sessions WHERE revoked_at IS NULL AND user_id =
+             (SELECT id FROM users WHERE email = ?)",
+    )
+    .bind(&c.email)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(device, "test");
+
+    // 新しいセッションで、新しい Master Key で全 Vault の Vault Key を取り出せる（Vault Key は同じ）。
+    let sync = sync_all(&app, &new_token).await;
+    assert_eq!(sync["master_key_generation"], 2);
+    for (id, vk) in &keys {
+        let v = sync["vaults"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == *id)
+            .unwrap();
+        let wrapped: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+        assert_eq!(&unwrap_vault_key(&new_master, id, 1, &wrapped).unwrap(), vk);
+    }
+    // 古いパスワードではログインできず、新しいパスワードでログインできる。第 1 段のパラメータは同じ。
+    assert_eq!(
+        login_with(&app, &c, OLD_PASSWORD).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        login_with(&app, &c, NEW_PASSWORD).await.status,
+        StatusCode::OK
+    );
+    let kdf = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/kdf-params",
+            None,
+            Some(json!({ "email": c.email })),
+        )
+        .await;
+    assert_eq!(kdf.body["salt"], URL_SAFE_NO_PAD.encode(&c.kdf.salt));
+}
+
+#[tokio::test]
+async fn change_password_checks_the_current_key_and_preconditions() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("checks@example.com");
+    let first = params(TARGET);
+    register(&app, &c, Some(&first)).await;
+    let token = login(&app, &c).await;
+    let old_master = c.master_v2(OLD_PASSWORD, &first);
+    create_vault(&app, &token, &old_master, "a", 1).await;
+    let next = params(TARGET);
+    let new_master = c.master_v2(NEW_PASSWORD, &next);
+    let sync = sync_all(&app, &token).await;
+    let body = password_body(&c, 1, &next, rewraps(&sync, &old_master, &new_master));
+
+    // 今のパスワードが違えば、403（401 ではない）で何も変えない。
+    let mut wrong = body.clone();
+    wrong["current_auth_key"] = json!(c.auth_key(b"not the password"));
+    let res = change_password(&app, &token, wrong).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body["error"], "reauthentication_failed");
+
+    // 世代が違えば 409 `master_key_changed`。
+    let mut stale = body.clone();
+    stale["expected_generation"] = json!(0);
+    let res = change_password(&app, &token, stale).await;
+    assert_eq!(res.body["error"], "master_key_changed", "{}", res.raw);
+
+    // 第 2 段のコストが目標と違えば 409 `kdf_target_changed`。
+    let mut cost = body.clone();
+    cost["master_kdf"]["memory_kib"] = json!(64);
+    let res = change_password(&app, &token, cost).await;
+    assert_eq!(res.body["error"], "kdf_target_changed", "{}", res.raw);
+
+    // Vault が欠けていれば 409 `version_conflict`。
+    let mut missing = body.clone();
+    missing["vaults"] = json!([]);
+    let res = change_password(&app, &token, missing).await;
+    assert_eq!(res.body["error"], "version_conflict", "{}", res.raw);
+
+    // どれも何も変えていない。
+    assert_eq!(auth_epoch(&pool, &c.email).await, 0);
+    let res = change_password(&app, &token, body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+}
+
+#[tokio::test]
+async fn change_password_follows_the_cost_table_without_a_target() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let c = Client::new("v1@example.com");
+    register(&app, &c, None).await;
+    let token = login(&app, &c).await;
+    let v1 = c.master_v1(OLD_PASSWORD);
+    create_vault(&app, &token, &v1, "a", 0).await;
+    let sync = sync_all(&app, &token).await;
+
+    // v1 で目標が無ければ、`serk-core` の第 2 段の下限で v2 になる。下限のコストの導出は重いので、
+    // ラップには小さなコストで導出した鍵を使う（サーバはラップの中身を確かめられない）。
+    let small = params(TARGET);
+    let new_master = c.master_v2(NEW_PASSWORD, &small);
+    let mut minimum = params(TARGET);
+    let min = serk_core::kdf::MASTER_COST_MIN;
+    (minimum.memory_kib, minimum.iterations, minimum.parallelism) =
+        (min.memory_kib, min.iterations, min.parallelism);
+
+    let res = change_password(
+        &app,
+        &token,
+        password_body(&c, 0, &small, rewraps(&sync, &v1, &new_master)),
+    )
+    .await;
+    assert_eq!(res.body["error"], "kdf_target_changed", "{}", res.raw);
+
+    let res = change_password(
+        &app,
+        &token,
+        password_body(&c, 0, &minimum, rewraps(&sync, &v1, &new_master)),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["master_key_generation"], 1);
+    let token = res.body["session"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // v2 で目標が無ければ、今のコストのまま（ソルトは新しく作る）。
+    let sync = sync_all(&app, &token).await;
+    let mut again = params(TARGET);
+    (again.memory_kib, again.iterations, again.parallelism) =
+        (min.memory_kib, min.iterations, min.parallelism);
+    let mut body = password_body(&c, 1, &again, rewraps(&sync, &new_master, &new_master));
+    body["current_auth_key"] = json!(c.auth_key(NEW_PASSWORD));
+    let res = change_password(&app, &token, body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["master_key_generation"], 2);
+}
+
+#[tokio::test]
+async fn change_password_requires_step_up_when_passkeys_exist() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("stepup@example.com");
+    let first = params(TARGET);
+    register(&app, &c, Some(&first)).await;
+    let token = login(&app, &c).await;
+    // ログインしたあとにパスキーが登録された（step-up の時刻は無い）。中身はこのテストでは使わない。
+    sqlx::query(
+        "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
+         SELECT id, x'01', '{}', 'key', 0 FROM users WHERE email = ?",
+    )
+    .bind(&c.email)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let next = params(TARGET);
+    let body = password_body(&c, 1, &next, vec![]);
+    let res = change_password(&app, &token, body.clone()).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body["error"], "step_up_required");
+
+    // step-up を通ったセッションなら変えられ、新しいセッションは step-up の時刻を引き継ぐ。
+    let at = db::now_ms();
+    sqlx::query("UPDATE sessions SET second_factor_at = ?")
+        .bind(at)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = change_password(&app, &token, body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let copied: Option<i64> =
+        sqlx::query_scalar("SELECT second_factor_at FROM sessions WHERE revoked_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(copied, Some(at));
+}
+
+#[tokio::test]
+async fn password_staging_is_separate_from_the_kdf_switch() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("staged@example.com");
+    let first = params(TARGET);
+    register(&app, &c, Some(&first)).await;
+    let token = login(&app, &c).await;
+    let old_master = c.master_v2(OLD_PASSWORD, &first);
+    for id in ["a", "b"] {
+        create_vault(&app, &token, &old_master, id, 1).await;
+    }
+    let next = params(TARGET);
+    let new_master = c.master_v2(NEW_PASSWORD, &next);
+    let sync = sync_all(&app, &token).await;
+    let wraps = rewraps(&sync, &old_master, &new_master);
+
+    // 別の端末が第 2 段の切り替えのために預けた行（古い Master Key で開けるラップとみなす）。
+    sqlx::query(
+        "INSERT INTO master_kdf_staged_vaults
+             (user_id, purpose, vault_id, master_kdf_salt, master_kdf_memory_kib,
+              master_kdf_iterations, master_kdf_parallelism, key_epoch, generation, version,
+              wrapped_key, created_at)
+         SELECT user_id, 'kdf', id, x'00000000000000000000000000000000', 32, 1, 1, key_epoch,
+                generation, version, wrapped_key, 0
+         FROM vaults WHERE id = 'a'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let stage = app
+        .call(
+            Method::POST,
+            "/api/v1/account/password/staged-vaults",
+            Some(&token),
+            Some(json!({
+                "expected_generation": 1,
+                "master_kdf": master_json(&next),
+                "vaults": [wraps[0].clone()],
+            })),
+        )
+        .await;
+    assert_eq!(stage.status, StatusCode::OK, "{}", stage.raw);
+    // 数えるのは同じ用途の行だけ。
+    assert_eq!(stage.body["staged"], 1);
+    let count = |purpose: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM master_kdf_staged_vaults WHERE purpose = ?",
+            )
+            .bind(purpose)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(count("kdf").await, 1);
+
+    // 確定は、預けたパスワードの変更の行と本文をあわせて全 Vault にし、一時保存を用途によらず消す。
+    let res = change_password(
+        &app,
+        &token,
+        password_body(&c, 1, &next, vec![wraps[1].clone()]),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(count("kdf").await, 0);
+    assert_eq!(count("password").await, 0);
+}
+
+#[tokio::test]
+async fn extension_sessions_cannot_reach_account_routes() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("ext@example.com");
+    let first = params(TARGET);
+    register(&app, &c, Some(&first)).await;
+    let token = login(&app, &c).await;
+    create_vault(&app, &token, &c.master_v2(OLD_PASSWORD, &first), "a", 1).await;
+    let ext = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/extension-sessions",
+            Some(&token),
+            Some(json!({ "vault_ids": ["a"] })),
+        )
+        .await;
+    let ext_token = ext.body["access_token"].as_str().unwrap().to_owned();
+    let next = params(TARGET);
+    for (method, uri, body) in [
+        (Method::GET, "/api/v1/account", None),
+        (
+            Method::POST,
+            "/api/v1/account/password",
+            Some(password_body(&c, 1, &next, vec![])),
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/account/password/staged-vaults",
+            None,
+        ),
+    ] {
+        let res = app.call(method, uri, Some(&ext_token), body).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{uri}: {}", res.raw);
+    }
+}
+
+#[tokio::test]
+async fn get_account_returns_a_stable_account_id() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let c = Client::new("Account@Example.com");
+    register(&app, &c, None).await;
+    let token = login(&app, &c).await;
+    let res = app
+        .call(Method::GET, "/api/v1/account", Some(&token), None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["email"], "account@example.com");
+    assert_eq!(res.body["master_key_generation"], 0);
+    assert_eq!(res.body["passkeys"], 0);
+    let id = res.body["account_id"].as_str().unwrap().to_owned();
+    assert_eq!(URL_SAFE_NO_PAD.decode(&id).unwrap().len(), 16);
+    // 応答に整数の `users.id` は出さない。
+    assert!(res.body.get("id").is_none());
+
+    // 0009 より前からある行（`public_id` が無い）は、サーバの秘密と行の値から決まる値で埋める。
+    // 起動し直しても同じ値になる。
+    sqlx::query("UPDATE users SET public_id = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = app
+        .call(Method::GET, "/api/v1/account", Some(&token), None)
+        .await;
+    let derived = res.body["account_id"].as_str().unwrap().to_owned();
+    assert_ne!(derived, id);
+    sqlx::query("UPDATE users SET public_id = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = start(&pool, None).await;
+    let res = app
+        .call(Method::GET, "/api/v1/account", Some(&token), None)
+        .await;
+    assert_eq!(res.body["account_id"], derived);
+}
+
+#[tokio::test]
+async fn user_ids_are_not_reused_after_deletion() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let a = Client::new("a@example.com");
+    let b = Client::new("b@example.com");
+    register(&app, &a, None).await;
+    register(&app, &b, None).await;
+    let id_of = |email: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE email = ?")
+                .bind(email)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let b_id = id_of("b@example.com").await;
+    // いちばん大きい `id` の行を消す（SQLite の `INTEGER PRIMARY KEY` なら、次の挿入で使い直す）。
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(b_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let again = Client::new("b@example.com");
+    register(&app, &again, None).await;
+    assert!(id_of("b@example.com").await > b_id);
+}
