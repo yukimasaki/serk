@@ -29,11 +29,20 @@ impl std::fmt::Display for Unsafe {
 
 /// `.env` に書き出して、どの読み手でも同じ値になるかを確かめる。
 pub fn check_value(value: &str) -> Result<(), Unsafe> {
-    check(value, false)
+    check(value, Mode::Write)
 }
 
-/// `double_quote_ok` は、単一引用符で囲んだ値を読むとき（`"` がそのまま読まれる）に立てる。
-fn check(value: &str, double_quote_ok: bool) -> Result<(), Unsafe> {
+/// 値を書き出すのか、どの形の値を読むのか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Write,
+    /// 単一引用符の中（`"` はそのまま読まれる）。
+    SingleQuoted,
+    /// 引用符の外（バックスラッシュはそのまま読まれる）。
+    Unquoted,
+}
+
+fn check(value: &str, mode: Mode) -> Result<(), Unsafe> {
     // 既存ファイルの解析（`scan`）と同じく、U+2028 / U+2029 も改行とみなす。
     if value.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
         return Err(Unsafe::Newline);
@@ -41,7 +50,7 @@ fn check(value: &str, double_quote_ok: bool) -> Result<(), Unsafe> {
     if value.chars().any(|c| c.is_control() && c != '\t') {
         return Err(Unsafe::ControlCharacter);
     }
-    if !double_quote_ok && value.contains('"') {
+    if mode != Mode::SingleQuoted && value.contains('"') {
         return Err(Unsafe::DoubleQuote);
     }
     let expands = value.as_bytes().windows(2).any(|pair| {
@@ -52,7 +61,10 @@ fn check(value: &str, double_quote_ok: bool) -> Result<(), Unsafe> {
     if expands || value.contains("\\$") {
         return Err(Unsafe::Expansion);
     }
-    if value.ends_with('\\') || (value.contains('\'') && value.contains('\\')) {
+    // 書き出すときは引用符で囲むので、囲めない組み合わせを断る。
+    if mode != Mode::Unquoted
+        && (value.ends_with('\\') || (value.contains('\'') && value.contains('\\')))
+    {
         return Err(Unsafe::Backslash);
     }
     Ok(())
@@ -134,8 +146,10 @@ pub enum Problem {
     Name,
     /// Next.js が読まない変数名（`constructor` など）。
     IgnoredName,
-    /// 引用符で囲まない値の前後に、空白とタブ以外の空白文字がある。
+    /// 引用符で囲まない値の前後に、空白とタブ以外の空白文字（U+FEFF を含む）がある。
     Whitespace,
+    /// `=` のあとが空白だけ。
+    BlankValue,
 }
 
 impl std::fmt::Display for Problem {
@@ -155,6 +169,7 @@ impl std::fmt::Display for Problem {
                 f.write_str("変数名をフィールド名に使えない（使えるのは文字・数字・`-`・`_`・`.`）")
             }
             Self::IgnoredName => f.write_str("Next.js が読まない変数名"),
+            Self::BlankValue => f.write_str("`=` のあとが空白だけ"),
             Self::Whitespace => {
                 f.write_str("引用符で囲まない値の前後に、空白とタブ以外の空白文字を含む")
             }
@@ -295,6 +310,11 @@ fn entry_value(value: &str, spaced: bool) -> Result<&str, Problem> {
             // `scan` が閉じの引用符を確かめている。
             let inner = &value[1..];
             let inner = &inner[..inner.find(quote).ok_or(Problem::Unterminated)?];
+            // 閉じの引用符と改行・コメントのあいだに置けるのは、空白とタブだけ。
+            let after = value[1 + inner.len() + 1..].trim_start_matches([' ', '\t']);
+            if !(after.is_empty() || after.starts_with(['#', '\n']) || after.starts_with("\r\n")) {
+                return Err(Problem::TextAfterQuote);
+            }
             if quote == '"' && inner.contains('\\') {
                 return Err(Problem::EscapeInDoubleQuotes);
             }
@@ -302,14 +322,19 @@ fn entry_value(value: &str, spaced: bool) -> Result<&str, Problem> {
                 // 単一引用符の中の LF の改行と `"` は、どの読み手もそのまま読む。
                 inner
                     .split('\n')
-                    .try_for_each(|line| check(line, true))
+                    .try_for_each(|line| check(line, Mode::SingleQuoted))
                     .map_err(Problem::Value)?;
                 return Ok(inner);
             }
+            check(inner, Mode::Write).map_err(Problem::Value)?;
             inner
         }
         _ => {
             let line = value.trim_end_matches(['\n', '\r']);
+            // `A=` のあとが空白だけの行は、次の行を値とみなす読み手がある。
+            if line.is_empty() && spaced {
+                return Err(Problem::BlankValue);
+            }
             let line = match line.find('#') {
                 None => line,
                 Some(0) if spaced => "",
@@ -318,13 +343,14 @@ fn entry_value(value: &str, spaced: bool) -> Result<&str, Problem> {
             };
             let line = line.trim_end_matches([' ', '\t']);
             // U+00A0 などを値から除く読み手と、残す読み手がある。
-            if line.trim() != line {
+            let edge = |c: char| c.is_whitespace() || c == '\u{feff}';
+            if line.trim_matches(edge) != line {
                 return Err(Problem::Whitespace);
             }
+            check(line, Mode::Unquoted).map_err(Problem::Value)?;
             line
         }
     };
-    check_value(value).map_err(Problem::Value)?;
     Ok(value)
 }
 
@@ -541,7 +567,7 @@ mod tests {
     #[test]
     fn parse_reads_values_that_all_readers_agree_on() {
         let text = "\u{feff}# comment\r\n\r\nexport A=plain value  # c\r\nB='single # kept'\n\
-                    C=\"double\" # c\nD=\nE=''\nF= # unset\nG=a\\b\nH=it's\n\
+                    C=\"double\" # c\nD=\nE=''\nF= # unset\nG=a\\b\nH=it's\nDIR=C:\\data\\\n\
                     KEY='-----BEGIN-----\nabc\n-----END-----'\nJSON='{\"a\":1}'\n";
         assert_eq!(
             parsed(text),
@@ -554,6 +580,7 @@ mod tests {
                 ("F", ""),
                 ("G", "a\\b"),
                 ("H", "it's"),
+                ("DIR", "C:\\data\\"),
                 ("KEY", "-----BEGIN-----\nabc\n-----END-----"),
                 ("JSON", "{\"a\":1}"),
             ]
@@ -592,6 +619,10 @@ mod tests {
             ("A='SECRET\r\nVALUE'\n", 1, Problem::Value(Unsafe::Newline)),
             ("A='SECRET\n$VALUE'\n", 1, Problem::Value(Unsafe::Expansion)),
             ("A=SECRET\"VALUE\n", 1, Problem::Value(Unsafe::DoubleQuote)),
+            ("A=  \nB=SECRETVALUE\n", 1, Problem::BlankValue),
+            ("A=SECRETVALUE\u{feff}\n", 1, Problem::Whitespace),
+            ("A='SECRETVALUE'\u{85}\n", 1, Problem::TextAfterQuote),
+            ("A='SECRET\\VALUE\\'\n", 1, Problem::EscapedQuote),
             ("A: SECRETVALUE\n", 1, Problem::NotAssignment),
             ("export\tA=SECRETVALUE\n", 1, Problem::NotAssignment),
             ("# c\n\u{feff}A=SECRETVALUE\n", 2, Problem::NotAssignment),

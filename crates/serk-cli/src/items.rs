@@ -6,7 +6,7 @@
 //! 秘密の値は引数で受け取らない。フィールドの値は、端末なら画面に出さずに聞き、
 //! 端末でなければ標準入力から読む（値が 1 つなら全体、2 つ以上なら 1 行ずつ）。
 
-use std::io::{IsTerminal as _, Read as _, Write};
+use std::io::{IsTerminal as _, Write};
 use std::path::Path;
 
 use anyhow::Context as _;
@@ -147,13 +147,19 @@ pub fn read_limited(
     mut input: impl std::io::Read,
     limit: usize,
 ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    let mut all = Zeroizing::new(Vec::with_capacity(limit + 1));
-    let cap = all.capacity();
-    (&mut input)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut all)
-        .context("標準入力を読めません")?;
-    debug_assert_eq!(all.capacity(), cap);
+    // `read_to_end` は末尾をスタックの一時バッファに読むことがあるので、ゼロ化する領域へ直接読む。
+    let mut all = Zeroizing::new(vec![0u8; limit + 1]);
+    let mut filled = 0;
+    while filled < all.len() {
+        match input.read(&mut all[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e).context("標準入力を読めません"),
+        }
+    }
+    // 読んでいない部分はゼロのままなので、切り詰めても値は残らない。
+    all.truncate(filled);
     anyhow::ensure!(
         all.len() <= limit,
         "標準入力の値が大きすぎます（{limit} バイトまで）。何も保存していません"
