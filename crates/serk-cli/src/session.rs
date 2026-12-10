@@ -672,6 +672,7 @@ pub(crate) fn finish_login(
     } else {
         Mode::Keyring
     };
+    let previous = ctx.home.load_account().ok().flatten();
     let account = Account {
         tag: Account::tag_for(&server, &email, ctx.home.dir()),
         server,
@@ -694,8 +695,18 @@ pub(crate) fn finish_login(
     if let Some(state) = &state {
         masterkdf::reconcile(&ctx.home, state)?;
     }
-    // ログインしたアカウントの ID を控える（ADR 0016 の 3-3）。
+    // ログインしたアカウントの ID を控える（ADR 0016 の 3-3）。前と同じサーバの同じアカウント
+    // （ID が一致する）なら、`tag`（鍵束とエージェントの鍵の名前）は前のものを引き継ぐ。メールアドレスを
+    // 変えたあとにログインし直しても、前の名前の鍵を残さない。
     crate::account::track_account_id(&ctx.home, true)?;
+    if let Some(prev) = previous.filter(|p| p.server == account.server && p.account_id.is_some()) {
+        ctx.home.update_master_kdf(|a| {
+            if a.account_id == prev.account_id {
+                a.tag = prev.tag.clone();
+            }
+            Ok(())
+        })?;
+    }
     // 前のアカウントのキャッシュは使わない（同じアカウントでも取り直す）。確認済みの版番号
     // （`known-revisions.json`、巻き戻しを比べる基準）は残す。別のアカウントでログインするには
     // `serk purge` が要り、そのときに消える（ADR 0006 の 2.1）。

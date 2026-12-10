@@ -352,7 +352,10 @@ pub fn delete(ctx: &Ctx) -> anyhow::Result<()> {
             Ok(())
         }
         Err(e) if uncertain(&e) => Err(e.context(
-            "アカウントの削除が済んだか確かめられませんでした。サーバに残っていれば、もう一度 `serk account delete` を実行できます",
+            "アカウントの削除が済んだか確かめられませんでした。消えていなければ、もう一度 `serk account delete` を実行できます。\
+             ログインやこの操作が 401 で断られても、削除が済んだ根拠にはなりません。\
+             この端末のセッションと鍵だけを消すには `serk logout` を実行してください（データの巻き戻しを見つける記録は残ります。\
+             `serk purge` はその記録も消します）",
         )),
         Err(e) => Err(reauthentication_error(e)),
     }
@@ -370,7 +373,14 @@ pub fn track_account_id(home: &Home, fresh: bool) -> anyhow::Result<()> {
     let info = match session::with_api(home, &account, |api| api.account()) {
         Ok(info) => info,
         Err(e) if matches!(status_code(&e), Some((404, _))) => return Ok(()),
-        Err(e) => return Err(e),
+        // 一時的な失敗では止めない（違う ID が返ったときだけ止める）。
+        Err(e) => {
+            eprintln!(
+                "警告: サーバのアカウントの情報を取れませんでした（{}）",
+                e.root_cause()
+            );
+            return Ok(());
+        }
     };
     home.update_master_kdf(|a| {
         match &a.account_id {

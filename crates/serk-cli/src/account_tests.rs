@@ -198,3 +198,33 @@ fn unlock_records_the_account_id_and_stops_when_it_changes() {
         Some(id.as_str())
     );
 }
+
+#[test]
+fn login_after_an_email_change_keeps_the_key_names() {
+    let Some(f) = fixture() else { return };
+    f.create_vault("dev");
+    // 一度オンラインで解錠して、アカウントの ID を控える。
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    session::unlock(&ctx, 300, false).unwrap();
+    let tag = f.home.account().unwrap().tag;
+    let ctx = f.ctx(Scripted::new(&[PASSWORD]));
+    account::email(&ctx, "renamed@example.com").unwrap();
+
+    // 新しいメールアドレスでログインし直しても、鍵束とエージェントの鍵の名前は前のまま。
+    let sk = f.sk_text();
+    let ctx = f.ctx(Scripted::new(&[PASSWORD, &sk]));
+    session::login(
+        &ctx,
+        session::LoginArgs {
+            server: f.server.url.clone(),
+            email: Some("renamed@example.com".into()),
+            device_name: None,
+            no_agent: true,
+            timeout: 300,
+        },
+    )
+    .unwrap();
+    let acc = f.home.account().unwrap();
+    assert_eq!(acc.email, "renamed@example.com");
+    assert_eq!(acc.tag, tag);
+}
