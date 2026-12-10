@@ -64,7 +64,9 @@ git clone https://github.com/yukimasaki/serk.git && cd serk
 
 ### 3-c. 常設する
 
-[serk-server をコンテナで動かす](../server-container.md) に沿って、イメージを作り、TLS 終端のプロキシの後ろに置きます。プロキシの設定とドメインは利用者の環境で違うので、置き方は利用者に確かめながら進めてください。登録が済んだら、`SERK_SIGNUPS_ALLOWED=false` で登録を閉じるよう勧めます。
+[serk-server をコンテナで動かす](../server-container.md) に沿って、イメージを作り、TLS 終端のプロキシの後ろに置きます。プロキシの設定とドメインは利用者の環境で違うので、置き方は利用者に確かめながら進めてください。
+
+その文書の例は、登録を閉じた（`SERK_SIGNUPS_ALLOWED=false`）まま起動します。新しく立てたサーバでは、6 の登録の前に `true` にしてコンテナを作り直し、登録が済んだらすぐ `false` に戻して、`/api/v1/auth/registration-params` が 403 を返すことを確かめます（[登録は、既定では…](../server-container.md#設定環境変数) の手順）。
 
 ## 4. CLI を入れる（Linux と WSL）
 
