@@ -410,6 +410,13 @@ async fn change_password_checks_the_current_key_and_preconditions() {
     let res = change_password(&app, &token, cost).await;
     assert_eq!(res.body["error"], "kdf_target_changed", "{}", res.raw);
 
+    // 第 2 段のソルトが今と同じなら 400（必ず新しく作る）。
+    let mut same_salt = body.clone();
+    same_salt["master_kdf"]["salt"] = json!(URL_SAFE_NO_PAD.encode(first.salt));
+    let res = change_password(&app, &token, same_salt).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    assert_eq!(res.body["error"], "invalid_master_kdf");
+
     // Vault が欠けていれば 409 `version_conflict`。
     let mut missing = body.clone();
     missing["vaults"] = json!([]);

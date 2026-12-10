@@ -322,7 +322,11 @@ async fn check_switch_preconditions(
     if current.master_key_generation != expected_generation {
         return Err(ApiError::Conflict("master_key_changed"));
     }
-    master_kdf.salt_bytes()?;
+    let salt = master_kdf.salt_bytes()?;
+    // パスワードの変更では、第 2 段のソルトを必ず新しく作る（ADR 0016 の 2-2）。
+    if purpose == Purpose::Password && current.master_kdf_salt.as_deref() == Some(salt.as_slice()) {
+        return Err(ApiError::BadRequest("invalid_master_kdf"));
+    }
     if master_kdf.cost() != expected_master_cost(state, purpose, &current)? {
         return Err(ApiError::Conflict("kdf_target_changed"));
     }
@@ -360,7 +364,7 @@ pub async fn clear_staged_vaults(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> ApiResult<axum::http::StatusCode> {
-    clear_staged(&state, user.user_id, Purpose::Kdf).await
+    clear_staged(&state, &user, Purpose::Kdf).await
 }
 
 /// `DELETE /account/password/staged-vaults`：パスワードの変更のために預けたラップを消す。
@@ -369,19 +373,21 @@ pub async fn clear_password_staged_vaults(
     user: AuthUser,
 ) -> ApiResult<axum::http::StatusCode> {
     require_full_session(&user)?;
-    clear_staged(&state, user.user_id, Purpose::Password).await
+    clear_staged(&state, &user, Purpose::Password).await
 }
 
 async fn clear_staged(
     state: &AppState,
-    user_id: i64,
+    user: &AuthUser,
     purpose: Purpose,
 ) -> ApiResult<axum::http::StatusCode> {
+    let mut tx = user.begin_write(state).await?;
     sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ? AND purpose = ?")
-        .bind(user_id)
+        .bind(user.user_id)
         .bind(purpose.as_str())
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
