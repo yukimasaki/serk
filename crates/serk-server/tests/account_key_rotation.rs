@@ -1827,3 +1827,76 @@ async fn account_key_rotation_clears_recovery_key_pending_key_and_attempt() {
         .unwrap();
     assert_eq!(attempt_count, 0);
 }
+
+#[tokio::test]
+async fn recovery_revocation_notice_outlives_the_original_token_expiry() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            kdf_target: Some(TARGET),
+            key_hierarchy_v2: true,
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+    };
+    let a = v2_account(&app, "offline-recovery@example.com", &[]).await;
+    let old = recovery_request(
+        &app,
+        "/api/v1/auth/login",
+        json!({"email": a.c.email, "auth_key": a.c.auth_key_b64}),
+    )
+    .await;
+    assert_eq!(old.status, StatusCode::OK, "{}", old.raw);
+    let access = old.body["access_token"].as_str().unwrap();
+    let refresh = json!({"refresh_token": old.body["refresh_token"]});
+    let id = old.body["session_id"].as_str().unwrap();
+
+    let (key, _) = setup_recovery_key(&app, &a).await;
+    let started = recovery_request(&app, RECOVERY_START, recovery_start_body(&a, &key)).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.raw);
+    let (complete, _) = recovery_completion(&a, &started.body);
+    let finished = recovery_request(&app, RECOVERY_COMPLETE, complete).await;
+    assert_eq!(finished.status, StatusCode::OK, "{}", finished.raw);
+
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    let revoked_at = db::now_ms() - 29 * DAY_MS;
+    sqlx::query(
+        "UPDATE sessions SET access_expires_at = ?, refresh_expires_at = ?, revoked_at = ?
+         WHERE id = ?",
+    )
+    .bind(revoked_at)
+    .bind(revoked_at)
+    .bind(revoked_at)
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+    let expired_access = app
+        .call(Method::GET, "/api/v1/account", Some(access), None, None)
+        .await;
+    let expired_refresh = recovery_request(&app, "/api/v1/auth/refresh", refresh.clone()).await;
+    for notice in [expired_access, expired_refresh] {
+        assert_eq!(notice.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            notice.body,
+            json!({"error": "session_revoked", "reason": "recovery", "at": revoked_at})
+        );
+    }
+
+    sqlx::query("UPDATE sessions SET revoked_at = ? WHERE id = ?")
+        .bind(revoked_at - 2 * DAY_MS)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+    let purged = recovery_request(&app, "/api/v1/auth/refresh", refresh).await;
+    assert_eq!(purged.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(purged.body, json!({"error": "unauthorized"}));
+}

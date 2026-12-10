@@ -149,6 +149,9 @@ pub fn kdf_concurrency(settings: &Settings, layers: &[Argon2Cost]) -> anyhow::Re
     Ok(slots)
 }
 
+/// 失効理由をオフライン端末にも返せるように記録を残す期間（ADR 0018 の 6）。
+const SESSION_REVOCATION_NOTICE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 /// 定期処理を 1 回流す：保持期限を過ぎたゴミ箱のアイテムの完全削除、保持期間を過ぎた
 /// 差分同期の削除記録の削除、アカウントごとの上限を超えた削除記録の整理、期限切れの継続トークンの削除、期限切れのセッション・使用済みリフレッシュトークンの記録の削除。
 pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
@@ -211,9 +214,11 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
         .await?;
     sqlx::query(
         "DELETE FROM sessions
-         WHERE refresh_expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_reason IS NULL)",
+         WHERE (revoked_reason IS NULL AND (refresh_expires_at <= ? OR revoked_at IS NOT NULL))
+            OR (revoked_reason IS NOT NULL AND revoked_at <= ?)",
     )
     .bind(now)
+    .bind(now.saturating_sub(SESSION_REVOCATION_NOTICE_RETENTION_MS))
     .execute(&state.pool)
     .await?;
     Ok(())
