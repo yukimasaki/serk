@@ -872,7 +872,7 @@ pub async fn checkpoint(pool: &SqlitePool, mode: CheckpointMode) -> Result<bool,
         CheckpointMode::Running => (1, Some(RUNNING_BUSY_TIMEOUT_MS)),
     };
     if let Some(ms) = busy_timeout_ms {
-        sqlx::query(&format!("PRAGMA busy_timeout = {ms}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA busy_timeout = {ms}")))
             .execute(&mut *conn)
             .await?;
     }
@@ -899,9 +899,11 @@ pub async fn checkpoint(pool: &SqlitePool, mode: CheckpointMode) -> Result<bool,
     }
     if busy_timeout_ms.is_some() {
         // 接続はプールに戻るので、待ち時間を既定に戻す。
-        sqlx::query(&format!("PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS}"))
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS}"
+        )))
+        .execute(&mut *conn)
+        .await?;
     }
     result
 }

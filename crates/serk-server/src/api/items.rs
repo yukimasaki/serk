@@ -92,9 +92,9 @@ async fn item_state(
 }
 
 async fn fetch_item(tx: &mut Transaction<'_, Sqlite>, item_pk: i64) -> ApiResult<Item> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ITEM_COLUMNS} FROM items i JOIN vaults v ON v.pk = i.vault_pk WHERE i.pk = ?"
-    ))
+    )))
     .bind(item_pk)
     .fetch_optional(&mut **tx)
     .await?
@@ -185,21 +185,22 @@ pub async fn list(
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     // 索引（`items_vault_version`）だけからページの終わりを決める。
     let limit = i64::try_from(max_changes.saturating_add(1)).unwrap_or(i64::MAX);
-    let candidates: Vec<Candidate> = sqlx::query_as(&list_boundary_query(filter))
-        .bind(ROW_OVERHEAD)
-        .bind(vpk)
-        .bind(q.after)
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await?;
+    let candidates: Vec<Candidate> =
+        sqlx::query_as(sqlx::AssertSqlSafe(list_boundary_query(filter)))
+            .bind(ROW_OVERHEAD)
+            .bind(vpk)
+            .bind(q.after)
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await?;
     let upto = plan_page(&candidates, false, max_changes, max_bytes);
     let last = upto.or(candidates.last().map(|c| c.seq)).unwrap_or(q.after);
 
-    let items: Vec<Item> = sqlx::query_as(&format!(
+    let items: Vec<Item> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ITEM_COLUMNS} FROM items i JOIN vaults v ON v.pk = i.vault_pk
          WHERE i.vault_pk = ? AND i.version > ? AND i.version <= ?{filter}
          ORDER BY i.version"
-    ))
+    )))
     .bind(vpk)
     .bind(q.after)
     .bind(last)
@@ -589,14 +590,15 @@ mod tests {
     #[tokio::test]
     async fn pruning_staged_revisions_searches_by_primary_key() {
         let pool = crate::db::connect_in_memory().await.unwrap();
-        let plan: Vec<(i64, i64, i64, String)> =
-            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {PRUNE_STAGED_REVISIONS}"))
-                .bind(1)
-                .bind(1)
-                .bind(1)
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {PRUNE_STAGED_REVISIONS}"
+        )))
+        .bind(1)
+        .bind(1)
+        .bind(1)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         let detail: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
         assert!(
             detail
@@ -618,9 +620,9 @@ mod tests {
     async fn staged_rotation_rows_are_found_by_item() {
         let pool = crate::db::connect_in_memory().await.unwrap();
         for table in ["vault_rotation_items", "vault_rotation_revisions"] {
-            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE item_pk = ?"
-            ))
+            )))
             .bind(1)
             .fetch_all(&pool)
             .await
@@ -643,7 +645,7 @@ mod tests {
         for filter in ["", " AND deleted_at IS NULL"] {
             let sql = list_boundary_query(filter);
             let plan: Vec<(i64, i64, i64, String)> =
-                sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                     .bind(ROW_OVERHEAD)
                     .bind(1)
                     .bind(0)

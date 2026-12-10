@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::signature::Verifier;
@@ -334,7 +334,8 @@ fn message_with(domain: &[u8], canonical: &[u8], choice: &str) -> Vec<u8> {
 /// 登録した承認の鍵（公開鍵）。
 #[derive(Clone)]
 pub struct ApprovalKey {
-    verifying: VerifyingKey<Sha256>,
+    // rsa 0.10 は sha2 0.11 の型でハッシュを指す。署名の対象を作る所（sha2 0.10）と同じ SHA-256
+    verifying: VerifyingKey<rsa::sha2::Sha256>,
 }
 
 impl std::fmt::Debug for ApprovalKey {
@@ -348,9 +349,9 @@ impl ApprovalKey {
     ///
     /// Windows Hello の `RetrievePublicKey` の既定の形（`X509SubjectPublicKeyInfo`）と同じ。
     pub fn from_spki_der(der: &[u8]) -> Result<Self, String> {
-        let key = RsaPublicKey::from_public_key_der(der)
+        let key = PublicKey::from_public_key_der(der)
             .map_err(|_| "公開鍵を RSA の SubjectPublicKeyInfo として読めません".to_string())?;
-        let bits = key.n().bits();
+        let bits = key.n().bit_width() as usize;
         if bits < MIN_RSA_BITS {
             return Err(format!(
                 "公開鍵が {bits} ビットで短すぎます（{MIN_RSA_BITS} ビット以上）"
@@ -639,11 +640,12 @@ pub fn verify(
 pub mod testing {
     use std::sync::OnceLock;
 
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use rsa::pkcs1v15::SigningKey;
     use rsa::pkcs8::EncodePublicKey;
+    use rsa::rand_core::{TryCryptoRng, TryRng};
+    use rsa::sha2::Sha256;
     use rsa::signature::{SignatureEncoding, Signer};
-    use sha2::Sha256;
 
     use super::{
         ApprovalChallenge, ApprovalKey, ApprovalProof, request_format, signed_message_for,
@@ -651,13 +653,38 @@ pub mod testing {
 
     /// テストの中で作る鍵。秘密鍵はリポジトリに置かない。
     pub struct TestKey {
-        private: RsaPrivateKey,
+        private: PrivateKey,
     }
 
+    /// `getrandom` を、rsa が受け取る RNG にする。
+    struct OsRng;
+
+    impl TryRng for OsRng {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            let mut b = [0u8; 4];
+            self.try_fill_bytes(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            let mut b = [0u8; 8];
+            self.try_fill_bytes(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            getrandom::getrandom(dst).unwrap();
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for OsRng {}
+
     fn generate(bits: usize) -> TestKey {
-        let mut rng = rand_core::OsRng;
         TestKey {
-            private: RsaPrivateKey::new(&mut rng, bits).unwrap(),
+            private: PrivateKey::new(&mut OsRng, bits).unwrap(),
         }
     }
 
@@ -898,6 +925,52 @@ mod tests {
         assert!(ApprovalKey::from_spki_der(&weak_key().spki_der()).is_err());
         assert!(ApprovalKey::from_spki_der(b"not a key").is_err());
         assert!(ApprovalKey::from_spki_der(&key().spki_der()).is_ok());
+    }
+
+    /// 別の実装（OpenSSL の `openssl dgst -sha256 -sign`）で作った、2048 ビットの公開鍵（SPKI の DER）と
+    /// RSASSA-PKCS1-v1_5・SHA-256 の署名。rsa の版を上げても、確かめる中身（鍵の形式・パディング・
+    /// ハッシュ）が変わらないことを見る（#161）。秘密鍵は作ったあと捨てた。
+    const VECTOR_SPKI_HEX: &[&str] = &[
+        "30820122300d06092a864886f70d01010105000382010f003082010a02820101",
+        "00a492220a785de0000bd5b220db024eb459e7cb7936615e40e9d7d86c93ac71",
+        "4f2e5b914fe00389d03ca511d407b03bdd79f00737704b9db541da8ece67bc5a",
+        "3155146b564b29272a01db9629b1bd4d87836c35b134595ea04367de68d68978",
+        "43b096453c98d83c3711e4f2107031b9d6e19c3f8c78bd8e0fc4357390d8e2e2",
+        "856d37eef51d8555ec95b2055308e6a855ff132331071aedb976189954fe5a3c",
+        "cd2628d42935698f1b9c5fa55ab33726eb724094c50972ac5a7962f300dc6f6e",
+        "db963124f65952931cfba9b2de102a73e6756fab456985d0b6d65efc2bcd5c54",
+        "e128f1aa364ef1878c17f5673d4062c1a81354c6c4da7291a32039375d53415e",
+        "070203010001",
+    ];
+    const VECTOR_MESSAGE: &[u8] = b"serk approval vector";
+    const VECTOR_SIGNATURE_HEX: &[&str] = &[
+        "963b2bb1758b3f82f829ec8b22fcb1bd696d20ebd87993dd8a94663052fa5434",
+        "aee9b6a12d76281b0a16f20c66e67c8203541913488467d757194bbdb71f589d",
+        "72ea1bbb76f1811ba87ed35af122667aa945f3703c9ae269a6bacec82e17a89e",
+        "66de5885b795776135e9018b0509ca7f2ddf240743b59423f2388bae95299d23",
+        "2a8572d4d68127aebf7c4f2afe9a4b733bfb124d2db7b09230b1ed0863860faf",
+        "045e75c12bed7515f4861599e97baf8eb8b5e4d7cfbf8069b201239e7d9d4e4c",
+        "6ff6a7634fe7da33eee49bc01785a19601afa44bb3658a72e0ca9b23b161ae18",
+        "6b4b0f7f0f101f7f7faaabb57ec099dcb0d4c3f601fbe14fc05c1ab6ed9bff2b",
+    ];
+
+    fn unhex(parts: &[&str]) -> Vec<u8> {
+        let s = parts.concat();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn signature_made_by_another_implementation_is_accepted() {
+        let key = ApprovalKey::from_spki_der(&unhex(VECTOR_SPKI_HEX)).unwrap();
+        let sig = unhex(VECTOR_SIGNATURE_HEX);
+        assert!(key.verify(VECTOR_MESSAGE, &sig));
+        assert!(!key.verify(b"serk approval vectors", &sig));
+        let mut bad = sig.clone();
+        bad[0] ^= 1;
+        assert!(!key.verify(VECTOR_MESSAGE, &bad));
     }
 
     #[test]

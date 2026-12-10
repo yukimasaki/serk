@@ -3,8 +3,8 @@ name = "serk-server"
 description = "serk の HTTP API サーバと WebUI の静的配信（暗号文と同期メタデータだけを扱う）"
 version.workspace = true
 edition.workspace = true
-# webauthn-rs（ADR 0015 の 8）が 1.89 以上を求めるので、サーバだけ上げる。サーバは Docker のイメージで配り、ビルドの道具をこちらで選べるため
-rust-version = "1.89"
+# sqlx 0.9（#161）が 1.94 以上を求めるので、サーバだけ上げる。サーバは Docker のイメージで配り、ビルドの道具をこちらで選べるため
+rust-version = "1.94"
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -14,6 +14,9 @@ serk-core.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 sqlx = { workspace = true, features = ["migrate"] }
+# sqlx が使う SQLite の版の下限（RUSTSEC-2026-0459 が直った 0.39 以上。#161）。コードからは使わない。
+# ワークスペースの既定の rust-version（1.87）に合わせて版を選ぶ resolver は、無いと 0.38 を選ぶ
+libsqlite3-sys = { version = "0.39", default-features = false }
 argon2.workspace = true
 sha2.workspace = true
 hmac.workspace = true
