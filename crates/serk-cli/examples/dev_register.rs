@@ -93,18 +93,41 @@ fn parse_args() -> anyhow::Result<Args> {
 }
 
 /// 標準入力の 1 行目（マスターパスワード）を読む。
+///
+/// `std::io::stdin()` は読んだ内容をゼロ化されない共有のバッファに写すので、標準入力の fd を
+/// 写した `File` から、大きさを決めたゼロ化するバッファへ直接読む。
 fn read_password() -> anyhow::Result<Zeroizing<String>> {
-    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_INPUT));
-    std::io::stdin()
-        .lock()
-        .take(MAX_INPUT as u64 + 1)
-        .read_to_end(&mut buf)
-        .context("標準入力を読めません")?;
-    anyhow::ensure!(buf.len() <= MAX_INPUT, "マスターパスワードが長すぎます");
-    let text = std::str::from_utf8(&buf).context("マスターパスワードが UTF-8 ではありません")?;
-    let line = text.lines().next().unwrap_or_default();
+    #[cfg(unix)]
+    let owned = {
+        use std::os::fd::AsFd as _;
+        std::io::stdin().as_fd().try_clone_to_owned()
+    };
+    #[cfg(windows)]
+    let owned = {
+        use std::os::windows::io::AsHandle as _;
+        std::io::stdin().as_handle().try_clone_to_owned()
+    };
+    let mut file = std::fs::File::from(owned.context("標準入力を読めません")?);
+    let mut buf = Zeroizing::new([0u8; MAX_INPUT + 1]);
+    let mut len = 0;
+    loop {
+        let n = file.read(&mut buf[len..]).context("標準入力を読めません")?;
+        if n == 0 {
+            break;
+        }
+        len += n;
+        if buf[..len].contains(&b'\n') || len == buf.len() {
+            break;
+        }
+    }
+    let line = buf[..len].split(|b| *b == b'\n').next().unwrap_or_default();
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    anyhow::ensure!(line.len() <= MAX_INPUT, "マスターパスワードが長すぎます");
     anyhow::ensure!(!line.is_empty(), "標準入力にマスターパスワードがありません");
-    Ok(Zeroizing::new(line.to_owned()))
+    let text = std::str::from_utf8(line).context("マスターパスワードが UTF-8 ではありません")?;
+    let mut out = Zeroizing::new(String::with_capacity(text.len()));
+    out.push_str(text);
+    Ok(out)
 }
 
 /// Secret Key を所有者だけが読めるファイルに書く。既にあれば上書きしない。

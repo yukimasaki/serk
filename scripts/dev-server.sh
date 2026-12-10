@@ -23,6 +23,8 @@ shopt -s inherit_errexit
 
 root_dir="$(cd "$(dirname "$0")/.." && pwd)"
 dev_dir="${SERK_DEV_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/serk-dev}"
+# 相対パスでも、サーバを起こすサブシェル（cd する）から同じ場所を指すようにする。
+dev_dir="$(realpath -m -- "$dev_dir")"
 port="${SERK_DEV_PORT:-8185}"
 https_port="${SERK_DEV_HTTPS_PORT:-9185}"
 use_tailscale="${SERK_DEV_TAILSCALE:-1}"
@@ -67,17 +69,31 @@ json_get() {
   python3 -I -c "$code" "$@"
 }
 
+# プロセスの開始時刻（/proc/<pid>/stat の 22 番目。起動からの clock tick）。無ければ空。
+start_time() {
+  local stat
+  stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
+  # 2 番目（コマンド名）は空白や括弧を含みうるので、最後の「)」の後ろから数える。
+  stat="${stat##*) }"
+  # shellcheck disable=SC2086 # 空白で分ける
+  set -- $stat
+  printf '%s\n' "${20:-}"
+}
+
 # このスクリプトが起こした serk-server の pid。動いていなければ空。
 running_pid() {
-  local pid exe
+  local pid started exe
   [ -f "$pid_file" ] || return 0
-  pid="$(cat "$pid_file")"
+  read -r pid started <"$pid_file" || true
   case "$pid" in '' | *[!0-9]*) return 0 ;; esac
-  # pid が使い回されていても、ほかのプロセスを自分のものとみなさない。
+  # pid が使い回されていても、ほかのプロセスを自分のものとみなさない（開始時刻と実行ファイルで確かめる）。
+  if [ -z "$started" ] || [ "$(start_time "$pid")" != "$started" ]; then
+    return 0
+  fi
   # ビルドし直すと実行ファイルが置き換わり、リンクの末尾に「 (deleted)」が付く。
   exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
   case "${exe% (deleted)}" in
-    */release/serk-server) printf '%s\n' "$pid" ;;
+    "$target_release/serk-server") printf '%s\n' "$pid" ;;
   esac
 }
 
@@ -88,7 +104,9 @@ port_in_use() {
 
 # tailnet の中でのこの端末の名前（<host>.<tailnet>.ts.net）。
 tailnet_host() {
-  tailscale status --json | json_get '
+  local json
+  json="$(tailscale status --json)" || die "tailscale status を読めません"
+  printf '%s' "$json" | json_get '
 import json, sys
 d = json.load(sys.stdin)
 if d.get("BackendState") != "Running":
@@ -99,15 +117,19 @@ if not name:
 print(name)'
 }
 
-# HTTPS のポートの serve の設定を調べる。
-#   free：使われていない / ours：このサーバへ転送している / other：ほかのものが使っている
+# HTTPS のポート（$1）の serve の設定を、転送先（$2）と比べて調べる。
+#   free：使われていない / ours：その転送先へ tailnet の中だけで転送している
+#   funnel：funnel でインターネットに出している / other：ほかのものが使っている
 serve_state() {
-  local state
-  state="$(tailscale serve status --json | json_get '
+  local json state
+  json="$(tailscale serve status --json)" || die "tailscale serve status を読めません"
+  state="$(printf '%s' "$json" | json_get '
 import json, sys
 port, target = sys.argv[1], sys.argv[2]
 raw = sys.stdin.read().strip()
 d = json.loads(raw) if raw else {}
+if any(hp.rsplit(":", 1)[-1] == port and on for hp, on in (d.get("AllowFunnel") or {}).items()):
+    print("funnel"); sys.exit()
 if port not in (d.get("TCP") or {}):
     print("free"); sys.exit()
 for hostport, web in (d.get("Web") or {}).items():
@@ -115,9 +137,9 @@ for hostport, web in (d.get("Web") or {}).items():
         handlers = web.get("Handlers") or {}
         if list(handlers) == ["/"] and handlers["/"].get("Proxy") == target:
             print("ours"); sys.exit()
-print("other")' "$https_port" "$local_url")" || true
+print("other")' "$1" "$2")" || true
   case "$state" in
-    free | ours | other) printf '%s\n' "$state" ;;
+    free | ours | other | funnel) printf '%s\n' "$state" ;;
     *) die "tailscale serve status を読めません" ;;
   esac
 }
@@ -169,13 +191,19 @@ start_server() {
       SERK_DATABASE_URL="sqlite://$dev_dir/serk.db?mode=rwc" \
       SERK_PUBLIC_URL="$url" \
       setsid nohup "$target/release/serk-server" >>"$log_file" 2>&1 </dev/null &
-    printf '%s\n' "$!" >"$pid_file"
+    # setsid と nohup は、新しいプロセスを作らずに serk-server へ置き換わるので、pid は変わらない。
+    printf '%s %s\n' "$!" "$(start_time "$!")" >"$pid_file"
   )
+  read -r pid _ <"$pid_file"
   for i in $(seq 1 60); do
     if curl -fsS -o /dev/null "$local_url/api/v1/health" 2>/dev/null; then
+      # 応答したのが、自分の起こしたプロセスであることを確かめる。
+      [ -n "$(running_pid)" ] ||
+        die "127.0.0.1:$port で応答したのは、起こした serk-server ではありません。ログを見てください：$log_file"
       return
     fi
-    [ -n "$(running_pid)" ] || die "serk-server が止まりました。ログを見てください：$log_file"
+    # 置き換わる前（setsid・nohup のあいだ）でも、プロセスが終わっていなければ待つ。
+    [ -d "/proc/$pid" ] || die "serk-server が止まりました。ログを見てください：$log_file"
     [ "$i" -lt 60 ] && sleep 0.5
   done
   die "serk-server が 30 秒たっても応答しません。ログを見てください：$log_file"
@@ -184,27 +212,41 @@ start_server() {
 add_serve() {
   local state
   [ "$use_tailscale" = 0 ] && return
-  state="$(serve_state)"
+  state="$(serve_state "$https_port" "$local_url")"
   case "$state" in
-    ours) step "Tailscale の serve は設定済みです（HTTPS の $https_port → 127.0.0.1:$port）" ;;
+    ours)
+      printf '%s %s\n' "$https_port" "$local_url" >"$serve_file"
+      step "Tailscale の serve は設定済みです（HTTPS の $https_port → 127.0.0.1:$port）" ;;
     free)
       step "Tailscale の serve を足します（HTTPS の $https_port → 127.0.0.1:$port、tailnet の中だけ）"
+      # 足す前に記録する（足したあとで止まっても、down で外せるように）。
+      printf '%s %s\n' "$https_port" "$local_url" >"$serve_file"
       ts_serve --bg --https="$https_port" "$local_url"
-      printf '%s\n' "$https_port" >"$serve_file"
       ;;
+    funnel) die "Tailscale の HTTPS の $https_port は funnel でインターネットに出ています。SERK_DEV_HTTPS_PORT=<別のポート> を付けて実行してください" ;;
     *) die "Tailscale の HTTPS の $https_port はほかのものが使っています。SERK_DEV_HTTPS_PORT=<別のポート> を付けて実行してください" ;;
   esac
 }
 
+# up で足した serve を、そのとき記録したポートと転送先で外す（いまの環境変数は見ない）。
 remove_serve() {
-  local hp state
+  local hp to state
   [ -f "$serve_file" ] || return 0
-  hp="$(cat "$serve_file")"
-  state="$(serve_state)"
-  if [ "$hp" = "$https_port" ] && [ "$state" = ours ]; then
-    step "Tailscale の serve（HTTPS の $hp）を外します"
-    ts_serve --https="$hp" off
+  read -r hp to <"$serve_file" || true
+  if [ -z "$hp" ] || [ -z "$to" ]; then
+    die "$serve_file の形が違います。tailscale serve status で確かめてから消してください"
   fi
+  state="$(serve_state "$hp" "$to")"
+  case "$state" in
+    ours | funnel)
+      step "Tailscale の serve（HTTPS の $hp → $to）を外します"
+      ts_serve --https="$hp" off
+      ;;
+    free) ;;
+    *)
+      printf '注意: Tailscale の HTTPS の %s は、ほかの転送先に変わっているので外しません\n' "$hp" >&2
+      ;;
+  esac
   rm -f "$serve_file"
 }
 
@@ -257,12 +299,11 @@ seed() {
 }
 
 summary() {
-  local url pid state target
+  local url pid state
   url="$(cat "$url_file" 2>/dev/null || true)"
   pid="$(running_pid)"
   state="止まっています"
   [ -z "$pid" ] || state="動いています（pid $pid）"
-  target="$(target_dir)"
   cat <<EOF
 
 ------------------------------------------------------------
@@ -305,12 +346,11 @@ cmd_up() {
   url="$(public_url)"
   # 先に、HTTPS のポートがほかのものに使われていないかを確かめる（ビルドの前に止まる）。
   if [ "$use_tailscale" != 0 ]; then
-    state="$(serve_state)"
-    [ "$state" != other ] ||
-      die "Tailscale の HTTPS の $https_port はほかのものが使っています。SERK_DEV_HTTPS_PORT=<別のポート> を付けて実行してください"
+    state="$(serve_state "$https_port" "$local_url")"
+    [ "$state" = free ] || [ "$state" = ours ] ||
+      die "Tailscale の HTTPS の $https_port はほかのものが使っているか、funnel で出ています。SERK_DEV_HTTPS_PORT=<別のポート> を付けて実行してください"
   fi
   build
-  target="$(target_dir)"
   start_server "$target" "$url"
   add_serve
   seed "$target"
@@ -338,7 +378,6 @@ cmd_down() {
 cmd_reset() {
   [ ! -d "$dev_dir" ] || [ -f "$marker" ] ||
     die "$dev_dir は、このスクリプトが作った場所ではないので消しません"
-  target="$(target_dir)"
   # サーバが動いているうちに消す（サーバのセッションも失効させる）。
   if [ -d "$cli_home" ] && [ -x "$target/release/serk" ]; then
     step "開発用の CLI の状態と鍵束の鍵を消します"
@@ -350,7 +389,8 @@ cmd_reset() {
   cmd_up
 }
 
-target=""
+target="$(target_dir)"
+target_release="$target/release"
 case "${1:-}" in
   up) cmd_up ;;
   down) cmd_down ;;
