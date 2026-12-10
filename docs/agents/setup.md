@@ -115,9 +115,11 @@ serk register --server https://serk.example.com --email dev@example.com
 利用者が終わったと言ったら、エージェントが確かめます。
 
 ```sh
-serk status
+serk status --json   # "logged_in":true で、"server" と "email" が利用者の言ったものと同じこと
 serk agent status    # Windows Hello を使う WSL だけ。サービスモードになっていること
 ```
+
+`serk status --json` が `--json` を知らないと言って失敗したら、`--json` に対応する前の CLI です。新しいリリースに上げるか、このリポジトリからビルドし直します。
 
 ## 7. Vault を作る
 
@@ -125,7 +127,7 @@ serk agent status    # Windows Hello を使う WSL だけ。サービスモー�
 
 ```sh
 serk vault create dev
-serk vault list
+serk vault list --json    # "vaults" に "name":"dev" があること
 ```
 
 本番の値を入れる Vault には `--sensitive` を付けると、高機密の印が付きます。印は表示と、ポリシーを作る元に使うだけで、印を付けただけでは承認の扱いは変わりません。Windows Hello を使う WSL で、印の付いた Vault を読むたびに承認を求めるには、元にするポリシー（`policy.json`）を指定して `serk agent set-policy <policy.json> --from-marks --dry-run` で中身を確かめてから、`--dry-run` を外して流し、承認の画面で利用者が Windows Hello で承認します（[ADR 0004 の 6](../adr/0004-windows-hello-wsl-ipc-and-approval.md)）。

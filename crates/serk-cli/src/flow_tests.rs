@@ -404,6 +404,7 @@ fn register_shows_and_confirms_the_secret_key_before_registering() {
             &kdf,
             None,
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            None,
         )
         .unwrap();
 }
@@ -437,6 +438,59 @@ fn register_stops_before_the_secret_key_when_signups_are_closed() {
     );
     assert!(p.shown.borrow().is_empty());
     assert_eq!(server.scalar("SELECT COUNT(*) FROM users"), 0);
+}
+
+/// #155：招待制のサーバでは、招待コードを聞いて確かめてから Secret Key を作り、同じコードで登録する。
+/// 無効なコードなら、パスワードを聞く前、Secret Key を作って出す前に止める。
+#[test]
+fn register_asks_for_an_invite_code_on_invite_only_servers() {
+    let mut settings = serk_server::config::Settings::for_tests();
+    settings.invite_only = true;
+    let server = crate::testing::TestServer::start_with(settings);
+    let dir = crate::testing::TempDir::new();
+    let args = || LoginArgs {
+        server: server.url.clone(),
+        email: Some(EMAIL.into()),
+        device_name: None,
+        no_agent: true,
+        timeout: 60,
+        recovery_code: false,
+    };
+    let ctx_with = |p: std::rc::Rc<Scripted>| session::Ctx {
+        home: crate::state::Home::new(dir.path().join("home")),
+        caller: Default::default(),
+        no_sync: false,
+        prompter: Box::new(p),
+    };
+
+    let p = Scripted::new(&["AAAA-AAAA-AAAA-AAAA"]);
+    let err = session::register(&ctx_with(p.clone()), args()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("招待コードが正しくありません"),
+        "{err:#}"
+    );
+    assert!(p.shown.borrow().is_empty());
+
+    // ほかのメールアドレスに宛てた招待も、同じく断る。
+    let other = server.invite(Some("other@example.com"));
+    let p = Scripted::new(&[other.as_str()]);
+    let err = session::register(&ctx_with(p.clone()), args()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("招待コードが正しくありません"),
+        "{err:#}"
+    );
+    assert_eq!(server.scalar("SELECT COUNT(*) FROM users"), 0);
+
+    // 有効なコードなら登録でき、コードは使用済みになる。Secret Key を控えた入力は、表示したものを返す。
+    let code = server.invite(None);
+    let p = Scripted::new(&[code.as_str(), PASSWORD, PASSWORD]);
+    p.echo_shown_secret_key.set(true);
+    session::register(&ctx_with(p), args()).unwrap();
+    assert_eq!(server.scalar("SELECT COUNT(*) FROM users"), 1);
+    assert_eq!(
+        server.scalar("SELECT COUNT(*) FROM invites WHERE used_at IS NOT NULL"),
+        1
+    );
 }
 
 /// P2：`item edit` で、同じ Vault の別のアイテムのタイトルには変えられない。
@@ -1013,7 +1067,7 @@ fn unwrapping_a_vault_key_records_its_epoch() {
     f.home
         .save_known(&crate::state::KnownRevisions::default())
         .unwrap();
-    items::vault_list(&ctx).unwrap();
+    items::vault_list(&ctx, false).unwrap();
     assert_eq!(
         f.home
             .load_known()
@@ -2646,4 +2700,91 @@ fn bitwarden_import_creates_items_once() {
         format!("{err:#}").contains("暗号化された書き出し"),
         "{err:#}"
     );
+}
+
+/// #179：`status`・`vault list`・`item list` の `--json` は、一覧に出ている項目だけを決まった形で出し、
+/// フィールドの値・メモ・鍵を出さない。
+#[test]
+fn list_json_has_fixed_keys_and_no_secret_values() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    assert_eq!(
+        session::status_json(None),
+        serde_json::json!({ "logged_in": false })
+    );
+    let f = Fixture::new(Mode::Keyring);
+    let dev = f.create_vault("dev");
+    let (a, _) = f.create_item(&dev, "a");
+    let (b, _) = f.create_item(&dev, "b");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    items::vault_create(&ctx, "prod", "", true).unwrap();
+    let opts = EditOptions {
+        tags: Some(vec!["ci".into()]),
+        ..no_edit()
+    };
+    items::item_edit(&ctx, Some(&dev), &a, &opts).unwrap();
+    items::item_delete(&ctx, Some(&dev), &b, false).unwrap();
+
+    let status = session::status_json(session::status_view(&ctx, true).unwrap().as_ref());
+    assert_eq!(status["logged_in"], true);
+    assert_eq!(status["server"], f.account.server.as_str());
+    assert_eq!(status["email"], EMAIL);
+    assert_eq!(status["session"], true);
+    assert_eq!(status["unlock_method"], "keyring");
+    assert_eq!(status["unlocked"], true);
+    assert_eq!(status["policy"], serde_json::Value::Null);
+    assert_eq!(status["cache"]["vaults"], 2);
+    assert_eq!(status["cache"]["items"], 2);
+
+    let vaults = items::vault_list_json(&items::vault_rows(&ctx).unwrap());
+    let mut list = vaults["vaults"].as_array().unwrap().clone();
+    list.sort_by_key(|v| v["name"].as_str().unwrap().to_owned());
+    assert_eq!(list[0]["id"], dev.as_str());
+    assert_eq!(list[0]["name"], "dev");
+    assert_eq!(list[0]["items"], 1);
+    assert_eq!(list[0]["sensitive"], false);
+    assert_eq!(list[1]["name"], "prod");
+    assert_eq!(list[1]["items"], 0);
+    assert_eq!(list[1]["sensitive"], true);
+    for v in &list {
+        let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["id", "items", "name", "sensitive"]);
+    }
+
+    let live = items::item_list_json(&items::item_rows(&ctx, None, false).unwrap());
+    assert_eq!(
+        live,
+        serde_json::json!({ "items": [{
+            "id": a,
+            "vault_id": dev,
+            "vault": "dev",
+            "title": "a",
+            "kind": "secret_bundle",
+            "tags": ["ci"],
+            "deleted_at": null,
+        }]})
+    );
+    let trash = items::item_list_json(&items::item_rows(&ctx, Some("dev"), true).unwrap());
+    let trash = trash["items"].as_array().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0]["id"], b.as_str());
+    assert_eq!(trash[0]["title"], "b");
+    assert!(trash[0]["deleted_at"].as_i64().unwrap() > 0);
+
+    for out in [&status, &vaults, &live] {
+        let text = out.to_string();
+        for secret in ["a-token", "b-token", PASSWORD, f.sk_text().as_str()] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+    let text = serde_json::Value::Array(trash.clone()).to_string();
+    assert!(!text.contains("b-token"), "{text}");
+
+    // ログアウトしたあとは account.json が残っていても、ログインしていない扱い。
+    session::logout(&ctx).unwrap();
+    let status = session::status_json(session::status_view(&ctx, true).unwrap().as_ref());
+    assert_eq!(status, serde_json::json!({ "logged_in": false }));
 }
