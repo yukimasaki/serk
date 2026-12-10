@@ -219,6 +219,27 @@ export class RemoteKeyring {
     return this.call("rewrap_vaults", [target.handleForWorker(), list]);
   }
 
+  /**
+   * Master Key で包んだ Account Key を開き、鍵束に入れる（鍵の階層の版 2。ADR 0017 の 1）。開けなければ
+   * 例外。入れたあとは、Vault Key を Account Key で開き・包む。
+   */
+  unlockAccountKey(accountKeyId: string, wrapped: string): Promise<void> {
+    return this.call("unlock_account_key", [accountKeyId, wrapped]);
+  }
+
+  /** 開いてある Account Key の ID（版 1 の鍵束では `null`）。 */
+  accountKeyId(): Promise<string | null> {
+    return this.call("account_key_id");
+  }
+
+  /**
+   * 開いてある Account Key を、`target`（第 2 段の切り替えの候補）の Master Key で包む。候補の
+   * Master Key で開き直し、元の鍵と一致することを確かめたものだけを返す。
+   */
+  wrapAccountKeyFor(target: RemoteKeyring): Promise<string> {
+    return this.call("wrap_account_key_for", [target.handleForWorker()]);
+  }
+
   /** `source` の Master Key をこの鍵束に移す（`source` は Worker で捨てる）。Vault Key はそのまま。 */
   async adoptMaster(source: RemoteKeyring): Promise<void> {
     const handle = source.handleForWorker();

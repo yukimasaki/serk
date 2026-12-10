@@ -4,9 +4,11 @@ import { NativeSelect, NativeSelectOption } from "@/components/m3e/native-select
 import { clipboardGuard, clipboardReadPermission } from "../lib/clipboard";
 import { FORGET_FAILED, forgetDeviceAccount, forgetPrompt, useDeviceAccount } from "../lib/deviceAccount";
 import { AUTO_LOCK_CHOICES, CLIPBOARD_CLEAR_CHOICES, updateSettings, useSettings } from "../lib/settings";
-import { UserError, describeAuthError, normalizeSecretKey, type VaultSession } from "../vault/session";
+import { describeAccountError, normalizeSecretKey, type VaultSession } from "../vault/session";
 import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
-import { PrintCancelledError, PrintNotOpenedError, printEmergencyKit } from "./EmergencyKit";
+import { AccountRows, DeleteAccountRow } from "./AccountSettings";
+import { printAccountKit } from "./accountKit";
+import { PrintCancelledError } from "./EmergencyKit";
 import { PaneTopBar } from "./ItemDetail";
 import { PasskeySettings } from "./PasskeySettings";
 
@@ -46,15 +48,30 @@ export function SettingsRow({
   );
 }
 
+/** アカウントを削除したあとの扱い（`DeleteAccountRow`）。 */
+export type AccountExit = {
+  /** 削除した。 */
+  onDeleted: () => void;
+  /** 復旧コードでログインし直して、削除の行に戻る。 */
+  onRecoveryLogin: () => void;
+  /** 削除が済んだか分からない。この端末の鍵だけを捨ててログインの画面に戻す。 */
+  onForget: () => void;
+};
+
 export function SettingsPanel({
   session,
   onClose,
   focusPasskeys = false,
+  focusDelete = false,
+  accountExit,
 }: {
   session: VaultSession;
   onClose: () => void;
   /** パスキーの節まで送る（復旧コードでログインした直後）。 */
   focusPasskeys?: boolean;
+  /** アカウントの削除を開いて送る（削除のために復旧コードでログインし直した直後）。 */
+  focusDelete?: boolean;
+  accountExit?: AccountExit;
 }) {
   const settings = useSettings();
   const titleId = useId();
@@ -111,6 +128,7 @@ export function SettingsPanel({
           </NativeSelect>
         </SettingsRow>
         <ClipboardReadRow />
+        <AccountRows session={session} />
         <EmergencyKitRow session={session} />
         <DeviceAccountRow />
         <PasskeySettings session={session} onCodesShownChange={setCodesShown} focus={focusPasskeys} />
@@ -125,6 +143,7 @@ export function SettingsPanel({
             第三者ライセンス
           </a>
         </SettingsRow>
+        {accountExit && <DeleteAccountRow session={session} focus={focusDelete} {...accountExit} />}
       </div>
     </section>
   );
@@ -277,29 +296,15 @@ function EmergencyKitRow({ session }: { session: VaultSession }) {
         setError("Secret Key の形式が正しくありません。");
         return;
       }
-      await printEmergencyKit(
-        {
-        serverUrl: window.location.origin,
-        // ADR 0016 の 4-1 は、印刷の直前に `GET /api/v1/account` で今のメールアドレスを取るとする。
-        // その API とメールアドレスの変更は、まだ無い（ADR 0016 の段取りの PR 4）。今はログインの
-        // ときの値が今の値と同じなので、それを使う。API ができたら、そちらに替える。
-        email: session.email,
-        secretKey: formatted,
-        createdAt: new Date(),
-        },
-        { cancelled: stale, signal: controller.signal },
-      ).catch((err: unknown) => {
-        if (err instanceof PrintCancelledError) throw err;
-        // 入力は閉じずに残し、そのままやり直せるようにする。
-        if (err instanceof PrintNotOpenedError) throw new UserError("印刷の画面を開けませんでした。もう一度お試しください。");
-        throw new UserError("緊急キットを印刷できませんでした。もう一度お試しください。");
-      });
+      // メールアドレスは、印刷の直前に `GET /account` で取った今の値にする（ADR 0016 の 4-1）。失敗したら、
+      // 入力は閉じずに残し、そのままやり直せるようにする。
+      await printAccountKit(session, formatted, { cancelled: stale, signal: controller.signal });
       // 印刷を始めたあとは取り消さない（印刷の画面を出したまま戻るブラウザで、紙面を消さない）。
       request.current = null;
       close();
     } catch (err) {
       if (err instanceof PrintCancelledError) return;
-      if (current()) setError(describeAuthError(err));
+      if (current()) setError(describeAccountError(err));
     } finally {
       window.removeEventListener("pagehide", onPageHide);
       if (current()) {

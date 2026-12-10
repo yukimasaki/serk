@@ -81,10 +81,14 @@ async fn serve(config: Config, pool: sqlx::SqlitePool) -> anyhow::Result<()> {
             }
         }
     });
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("サーバが異常終了しました")
+    // 送り元ごとの制限（#190）のため、接続元のアドレスを要求に付ける。
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("サーバが異常終了しました")
 }
 
 /// `serk-server account delete --email <アドレス>`（ADR 0016 の 4-2）。

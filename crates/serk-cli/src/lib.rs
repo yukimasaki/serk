@@ -40,6 +40,8 @@ mod flow_tests;
 #[cfg(test)]
 mod kdf_tests;
 #[cfg(test)]
+mod key_hierarchy_tests;
+#[cfg(test)]
 mod second_factor_tests;
 #[cfg(test)]
 mod testing;

@@ -11,6 +11,7 @@ import init, {
   format_secret_key,
   generate_master_kdf_salt,
   generate_secret_key,
+  master_kdf_cost_min,
   parse_secret_key,
   totp_code,
 } from "./pkg/serk_wasm.js";
@@ -23,6 +24,7 @@ export {
   format_secret_key,
   generate_master_kdf_salt,
   generate_secret_key,
+  master_kdf_cost_min,
   parse_secret_key,
   totp_code,
 };

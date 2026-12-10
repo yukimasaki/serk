@@ -427,10 +427,10 @@ pub fn vault_create(
     let cache = store.cache.clone();
     drop(store);
     let current = session::master_key(ctx, &mut account, &cache)?;
-    let master = current.key()?;
+    // 版 1 は Master Key、版 2 は Account Key でラップする（ADR 0017 の 1）。
+    let wrap = current.wrap_key()?;
     let vk = serk_core::generate_vault_key().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let wrapped =
-        serk_core::wrap_vault_key(master, &id, 1, &vk).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let wrapped = wrap.wrap_vault_key(&id, 1, &vk)?;
     let meta = serk_core::encrypt_vault_metadata(
         &vk,
         &id,
@@ -447,7 +447,7 @@ pub fn vault_create(
             &id,
             &meta.to_string(),
             &wrapped.to_string(),
-            current.generation,
+            &wrap.binding(),
         )
     })?;
     after_write(ctx, &account);
@@ -501,8 +501,7 @@ pub fn vault_edit(
     let cache = store.cache.clone();
     drop(store);
     let current = session::master_key(ctx, &mut account, &cache)?;
-    let master = current.key()?.clone();
-    let key = crate::keys::open_vault_key(Some(&ctx.home), &master, &v)?;
+    let key = crate::keys::open_vault_key(Some(&ctx.home), current.wrap_key()?, &v)?;
     let mut meta = crate::keys::decrypt_vault_meta(&key, &v)?;
     let mark_changed = sensitive.is_some_and(|s| s != meta.sensitive);
     if new_name.is_none_or(|n| n == meta.name) && !mark_changed {
@@ -560,8 +559,9 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
     let cache = store.cache.clone();
     drop(store);
     let current = session::master_key(ctx, &mut account, &cache)?;
-    let master = current.key()?.clone();
-    let old = crate::keys::open_vault_key(Some(&ctx.home), &master, &v)?;
+    // 新しい鍵は、今の世代の包み方（版 1 は Master Key、版 2 は Account Key）だけで包み、開く。
+    let wrap = current.wrap_key()?;
+    let old = crate::keys::open_vault_key(Some(&ctx.home), wrap, &v)?;
     let next_epoch = v.key_epoch.checked_add(1).context("鍵の世代が不正です")?;
     let next_epoch_u = u64::try_from(next_epoch).context("鍵の世代が不正です")?;
 
@@ -573,7 +573,8 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
                 .wrapped_key
                 .parse()
                 .context("保留中のラップ済み鍵の形式が不正です")?;
-            let key = serk_core::unwrap_vault_key(&master, &v.id, next_epoch_u, &wrapped)
+            let key = wrap
+                .unwrap_vault_key(&v.id, next_epoch_u, &wrapped)
                 .map_err(|_| anyhow::anyhow!("保留中の新しい鍵を取り出せません"))?;
             eprintln!(
                 "途中で止まったローテーションを続けます（残り {} 件）",
@@ -583,8 +584,7 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
         }
         _ => {
             let key = serk_core::generate_vault_key().map_err(|e| anyhow::anyhow!("{e}"))?;
-            let wrapped = serk_core::wrap_vault_key(&master, &v.id, next_epoch_u, &key)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let wrapped = wrap.wrap_vault_key(&v.id, next_epoch_u, &key)?;
             let meta_env: serk_core::Envelope = v
                 .encrypted_metadata
                 .parse()
@@ -600,7 +600,7 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
                     next_epoch,
                     &wrapped.to_string(),
                     &meta.to_string(),
-                    current.generation,
+                    &wrap.binding(),
                 )
             })?;
             (key, begun.rotation_id)
@@ -610,7 +610,7 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
     let done = run_rotation(
         ctx,
         &account,
-        &master,
+        wrap,
         &v,
         &old,
         &new,
@@ -642,7 +642,7 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
 pub(crate) fn run_rotation(
     ctx: &Ctx,
     account: &Account,
-    master: &serk_core::MasterKey,
+    wrap: crate::masterkdf::WrapKey<'_>,
     v: &CachedVault,
     old: &serk_core::SymmetricKey,
     new: &serk_core::SymmetricKey,
@@ -694,7 +694,7 @@ pub(crate) fn run_rotation(
         "ローテーションのあいだにアイテムが変わり続けたので、切り替えられませんでした。もう一度実行してください（続きから行います）",
     )?;
     // 応答を確かめ、鍵の世代を確認済みとして残す（このあとの同期の成否にかかわらない）。
-    check_committed(&ctx.home, &done, &v.id, next_epoch, master, new)?;
+    check_committed(&ctx.home, &done, &v.id, next_epoch, wrap, new)?;
     Ok(done)
 }
 
@@ -706,7 +706,7 @@ pub(crate) fn check_committed(
     done: &crate::api::VaultDto,
     vault_id: &str,
     next_epoch: i64,
-    master: &serk_core::MasterKey,
+    wrap: crate::masterkdf::WrapKey<'_>,
     new: &serk_core::SymmetricKey,
 ) -> anyhow::Result<()> {
     let bad = || {
@@ -719,7 +719,7 @@ pub(crate) fn check_committed(
         return Err(bad());
     }
     let committed = CachedVault::from(done.clone());
-    crate::keys::accept_committed_key(Some(home), master, &committed, new).map_err(|_| bad())
+    crate::keys::accept_committed_key(Some(home), wrap, &committed, new).map_err(|_| bad())
 }
 
 /// 足りないアイテムの現行と履歴を、古い鍵で復号して新しい鍵で暗号化し直し、送る。

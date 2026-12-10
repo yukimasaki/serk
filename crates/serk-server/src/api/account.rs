@@ -897,7 +897,7 @@ pub async fn change_password(
         verifier_salt,
         cost,
         added_layers,
-    } = new_verifier(&state, new_auth_key).await?;
+    } = new_verifier(&state, new_auth_key, None).await?;
 
     let mut tx = user.begin_write(&state).await?;
     ensure_auth_epoch(

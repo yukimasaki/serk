@@ -93,10 +93,7 @@ fn login_switches_to_the_target_and_items_stay_readable() {
     let account = f.home.account().unwrap();
     assert_eq!(
         account.kdf_known,
-        vec![KnownMasterKdf {
-            generation: 1,
-            master_kdf: Some(master_kdf.clone()),
-        }],
+        vec![KnownMasterKdf::v1(1, Some(master_kdf.clone()))],
         "新しいキャッシュを保存したので、旧い世代は消える"
     );
     assert_eq!(account.kdf_candidate, None);
@@ -224,7 +221,7 @@ fn committed_candidate_opens_the_cache_offline_after_a_crash() {
         })
         .unwrap();
     session::with_api(&f.home, &f.account, |api| {
-        api.switch_master_kdf(0, &dto, &rewraps)
+        api.switch_master_kdf(0, &dto, &rewraps, None)
     })
     .unwrap();
     // ほかのプロセスが、世代を取り込まずに新しいラップのキャッシュを保存した。
@@ -258,10 +255,7 @@ fn committed_candidate_opens_the_cache_offline_after_a_crash() {
     assert_eq!(account.kdf_candidate, None);
     assert_eq!(
         account.known_generations(),
-        vec![KnownMasterKdf {
-            generation: 1,
-            master_kdf: Some(dto),
-        }]
+        vec![KnownMasterKdf::v1(1, Some(dto))]
     );
 }
 
@@ -321,6 +315,7 @@ fn master_kdf_values_are_checked_before_use() {
             salt: "AAAAAAAAAAAAAAAAAAAAAA".into(),
         }),
         master_kdf_target: None,
+        ..Default::default()
     };
     masterkdf::reconcile(&f.home, &base(2, 256)).unwrap();
     let known = f.home.account().unwrap().known_generations();
@@ -348,6 +343,7 @@ fn master_kdf_values_are_checked_before_use() {
             master_key_generation: 3,
             master_kdf: None,
             master_kdf_target: None,
+            ..Default::default()
         },
         "不正",
     );
@@ -371,6 +367,7 @@ fn out_of_range_target_is_not_used_for_a_switch() {
             iterations: 1,
             parallelism: 1,
         }),
+        ..Default::default()
     };
     let out = session::upgrade_master_kdf(&ctx, &first, state, session::SWITCH_BODY_LIMIT).unwrap();
     assert!(out.is_none());
@@ -395,18 +392,9 @@ fn old_generations_are_pruned_only_for_the_newest_generation() {
     f.home
         .update_master_kdf(|a| {
             a.kdf_known = vec![
-                KnownMasterKdf {
-                    generation: 2,
-                    master_kdf: Some(dto(256)),
-                },
-                KnownMasterKdf {
-                    generation: 1,
-                    master_kdf: Some(dto(128)),
-                },
-                KnownMasterKdf {
-                    generation: 0,
-                    master_kdf: None,
-                },
+                KnownMasterKdf::v1(2, Some(dto(256))),
+                KnownMasterKdf::v1(1, Some(dto(128))),
+                KnownMasterKdf::v1(0, None),
             ];
             Ok(())
         })
@@ -443,6 +431,7 @@ fn saving_a_stale_account_keeps_the_generations_on_disk() {
                 salt: "AAAAAAAAAAAAAAAAAAAAAA".into(),
             }),
             master_kdf_target: None,
+            ..Default::default()
         },
     )
     .unwrap();
