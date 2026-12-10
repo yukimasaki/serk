@@ -102,16 +102,16 @@ describe("VaultSession", () => {
     expect(err).toBeInstanceOf(UserError);
     expect(err).not.toBeInstanceOf(ConflictError);
     expect((err as Error).message).toBe(
-      "アイテム数が上限に達しています。不要なアイテムを完全に削除してください（ゴミ箱のアイテムも数えます）。",
+      "アイテム数が上限に達しました。不要なアイテムを完全に削除してください。",
     );
   });
 
   it("保存容量の上限で断られたときの文言", () => {
     expect(quotaMessage(new ApiError(409, { error: "storage_limit_exceeded", limit: 1 }))).toBe(
-      "保存容量が上限に達しています。不要なアイテムを完全に削除してください（ゴミ箱のアイテムと履歴も数えます）。",
+      "保存容量が上限に達しました。不要なアイテムを完全に削除してください。",
     );
     expect(quotaMessage(new ApiError(409, { error: "staging_limit_exceeded", limit: 1 }))).toBe(
-      "鍵のローテーションの一時保存が上限に達しています。途中のローテーションを完了するか、キャンセルしてください（今のローテーションのキャンセルでも空きます）。",
+      "一時保存の容量が上限に達しました。途中の鍵のローテーションやパスワードの変更を完了するか、キャンセルしてください。",
     );
     expect(quotaMessage(new ApiError(409, { error: "version_conflict" }))).toBeNull();
     expect(quotaMessage(new Error("x"))).toBeNull();

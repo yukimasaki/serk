@@ -81,13 +81,13 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
             "サーバにありません（ほかの端末で削除された可能性があります。`serk sync` で取り直してください）",
         ),
         (Some(409), Some("item_limit_exceeded")) => Some(
-            "アイテム数が上限に達しています。`serk item delete --purge` で不要なアイテムを完全に削除してください（ゴミ箱のアイテムも数えます）",
+            "アイテム数が上限に達しました。不要なアイテムを `serk item delete --purge` で完全に削除してください",
         ),
         (Some(409), Some("storage_limit_exceeded")) => Some(
-            "保存容量が上限に達しています。`serk item delete --purge` で不要なアイテムを完全に削除してください（ゴミ箱のアイテムと履歴も数えます）",
+            "保存容量が上限に達しました。不要なアイテムを `serk item delete --purge` で完全に削除してください",
         ),
         (Some(409), Some("staging_limit_exceeded")) => Some(
-            "鍵のローテーションの一時保存が上限に達しています。途中のローテーションを `serk vault rotate-key` で終えるか、`--abort` で取りやめてください（今のローテーションを取りやめても空きます）",
+            "一時保存の容量が上限に達しました。途中の鍵のローテーションを `serk vault rotate-key` で、パスワードの変更を `serk account password` で完了するか、`serk vault rotate-key --abort` でキャンセルしてください",
         ),
         (Some(413), _) => Some("アイテムが大きすぎます"),
         _ => None,

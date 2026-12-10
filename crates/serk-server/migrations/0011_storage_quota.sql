@@ -33,18 +33,23 @@ ALTER TABLE items ADD COLUMN staged_bytes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE vaults ADD COLUMN staged_bytes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN tombstone_count INTEGER NOT NULL DEFAULT 0;
 
--- 既存の行の数を入れる（トリガーを作る前に行い、二重に数えない）。
+-- 既存の行の数を入れる（トリガーを作る前に行い、二重に数えない）。履歴か一時保存のある行だけを
+-- 書き直す（ほかの行は既定の 0 のままでよい。大きな DB で、全行を書き直して WAL を増やさない）。
 UPDATE items SET
     revision_bytes = (SELECT coalesce(sum(length(CAST(r.encrypted_payload AS BLOB))), 0)
                       FROM item_revisions r WHERE r.item_pk = items.pk),
     staged_bytes = (SELECT coalesce(sum(length(CAST(s.encrypted_payload AS BLOB))), 0)
                     FROM vault_rotation_items s WHERE s.item_pk = items.pk)
                  + (SELECT coalesce(sum(length(CAST(s.encrypted_payload AS BLOB))), 0)
-                    FROM vault_rotation_revisions s WHERE s.item_pk = items.pk);
+                    FROM vault_rotation_revisions s WHERE s.item_pk = items.pk)
+WHERE pk IN (SELECT item_pk FROM item_revisions
+             UNION SELECT item_pk FROM vault_rotation_items
+             UNION SELECT item_pk FROM vault_rotation_revisions);
 UPDATE vaults SET
     staged_bytes = (SELECT coalesce(sum(length(CAST(r.wrapped_key AS BLOB))
                                         + length(CAST(r.encrypted_metadata AS BLOB))), 0)
-                    FROM vault_rotations r WHERE r.vault_pk = vaults.pk);
+                    FROM vault_rotations r WHERE r.vault_pk = vaults.pk)
+WHERE pk IN (SELECT vault_pk FROM vault_rotations);
 UPDATE users SET
     item_count = (SELECT count(*) FROM items i WHERE i.user_id = users.id),
     stored_bytes = (SELECT coalesce(sum(v.data_bytes), 0) FROM vaults v WHERE v.user_id = users.id)

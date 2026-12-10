@@ -2656,7 +2656,7 @@ fn bitwarden_import_stops_at_the_account_item_limit() {
     .unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains("空きを作ってから流し直すと"), "{text}");
-    assert!(text.contains("アイテム数が上限に達しています"), "{text}");
+    assert!(text.contains("アイテム数が上限に達しました"), "{text}");
     assert_eq!(f.server_state().items_in(&vid, false).count(), 2);
 }
 

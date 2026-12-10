@@ -118,13 +118,13 @@ export const MAX_FULL_RESYNCS = 3;
 export function quotaMessage(err: unknown): string | null {
   if (!(err instanceof ApiError && err.status === 409)) return null;
   if (err.code === "item_limit_exceeded") {
-    return "アイテム数が上限に達しています。不要なアイテムを完全に削除してください（ゴミ箱のアイテムも数えます）。";
+    return "アイテム数が上限に達しました。不要なアイテムを完全に削除してください。";
   }
   if (err.code === "storage_limit_exceeded") {
-    return "保存容量が上限に達しています。不要なアイテムを完全に削除してください（ゴミ箱のアイテムと履歴も数えます）。";
+    return "保存容量が上限に達しました。不要なアイテムを完全に削除してください。";
   }
   if (err.code === "staging_limit_exceeded") {
-    return "鍵のローテーションの一時保存が上限に達しています。途中のローテーションを完了するか、キャンセルしてください（今のローテーションのキャンセルでも空きます）。";
+    return "一時保存の容量が上限に達しました。途中の鍵のローテーションやパスワードの変更を完了するか、キャンセルしてください。";
   }
   return null;
 }
