@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use serk_core::kdf::{BASE_COST_RANGE, KdfCost, KdfCostRange, MASTER_COST_RANGE};
+use webauthn_rs::prelude::Url;
 
 /// 既定の待ち受けアドレス（ローカルホストのみ）。
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
@@ -53,6 +54,11 @@ impl Config {
     ///   `<メモリ（KiB）>,<反復回数>,<並列度>` の形（例 `262144,3,1`）。無ければ作り直さない
     /// - `SERK_SIGNUPS_ALLOWED`：`false` / `0` / `no` で、アカウントの登録を断る（既定は受け付ける）。
     ///   使う人のアカウントを作ったあとで閉じる
+    /// - `SERK_PUBLIC_URL`：WebUI の公開の URL（例 `https://serk.example.com`）。パスキーの
+    ///   オリジンにする（ADR 0015 の 2-1）。無ければ、ループバックで待ち受けるときは
+    ///   `http://localhost:<ポート>` にし、TLS 終端プロキシの背後ではパスキーを使えなくする
+    /// - `SERK_WEBAUTHN_RP_ID`：パスキーの RP ID（任意）。既定は `SERK_PUBLIC_URL` のホスト名。
+    ///   親のドメイン（`example.com`）を指定できる
     pub fn from_env() -> anyhow::Result<Self> {
         // UTF-8 として読めない値は、未設定とみなさず、不正な値として起動を断る
         // （`SERK_SIGNUPS_ALLOWED` が読めずに、登録を開いたまま起動しないように）。
@@ -123,6 +129,11 @@ impl Config {
                 )
             })?);
         }
+        settings.webauthn = webauthn_settings(
+            bind,
+            get("SERK_PUBLIC_URL").filter(|v| !v.trim().is_empty()),
+            get("SERK_WEBAUTHN_RP_ID").filter(|v| !v.trim().is_empty()),
+        )?;
         Ok(Self {
             bind,
             database_url,
@@ -138,6 +149,82 @@ fn parse_bool(value: &str) -> Option<bool> {
         "1" | "true" | "yes" => Some(true),
         "0" | "false" | "no" => Some(false),
         _ => None,
+    }
+}
+
+/// パスキーのオリジンと RP ID を決める（ADR 0015 の 2-1）。
+fn webauthn_settings(
+    bind: SocketAddr,
+    public_url: Option<String>,
+    rp_id: Option<String>,
+) -> anyhow::Result<Option<WebauthnSettings>> {
+    let Some(public_url) = public_url else {
+        if rp_id.is_some() {
+            anyhow::bail!("SERK_WEBAUTHN_RP_ID を使うには、SERK_PUBLIC_URL も設定してください");
+        }
+        if !bind.ip().is_loopback() {
+            return Ok(None);
+        }
+        let origin = Url::parse(&format!("http://localhost:{}", bind.port()))
+            .context("パスキーの既定のオリジンを作れません")?;
+        return Ok(Some(WebauthnSettings::new(origin, "localhost".to_owned())?));
+    };
+    let url = Url::parse(public_url.trim())
+        .with_context(|| format!("SERK_PUBLIC_URL の値が不正です: {public_url}"))?;
+    let host = url
+        .domain()
+        .with_context(|| format!("SERK_PUBLIC_URL にはドメイン名を書いてください: {public_url}"))?
+        .to_owned();
+    let secure = url.scheme() == "https" || (url.scheme() == "http" && host == "localhost");
+    if !secure {
+        anyhow::bail!(
+            "SERK_PUBLIC_URL は https で書いてください（http は localhost だけ）: {public_url}"
+        );
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        anyhow::bail!("SERK_PUBLIC_URL にはパスやクエリを付けないでください: {public_url}");
+    }
+    let origin = Url::parse(&url.origin().ascii_serialization())
+        .with_context(|| format!("SERK_PUBLIC_URL の値が不正です: {public_url}"))?;
+    let rp_id = rp_id.map_or(host, |v| v.trim().to_ascii_lowercase());
+    Ok(Some(WebauthnSettings::new(origin, rp_id)?))
+}
+
+/// パスキー（WebAuthn）の RP の設定（ADR 0015 の 2-1）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebauthnSettings {
+    /// 受け付けるオリジン（WebUI のオリジン）。承認の画面の URL もここから作る。
+    pub origin: Url,
+    /// RP ID。`origin` のホスト名か、その親のドメイン。
+    pub rp_id: String,
+}
+
+impl WebauthnSettings {
+    /// 組み合わせを確かめて作る（RP ID が、オリジンのホスト名かその親のドメインでなければ断る）。
+    pub fn new(origin: Url, rp_id: String) -> anyhow::Result<Self> {
+        let settings = Self { origin, rp_id };
+        settings.build().with_context(|| {
+            format!(
+                "SERK_WEBAUTHN_RP_ID（{}）が、SERK_PUBLIC_URL（{}）のホスト名か、その親のドメインではありません",
+                settings.rp_id, settings.origin
+            )
+        })?;
+        Ok(settings)
+    }
+
+    /// `webauthn-rs` の RP を作る。
+    pub fn build(&self) -> anyhow::Result<webauthn_rs::Webauthn> {
+        webauthn_rs::WebauthnBuilder::new(&self.rp_id, &self.origin)
+            .and_then(|b| b.rp_name("serk").build())
+            .map_err(|e| anyhow::anyhow!("パスキーの設定を作れません: {e:?}"))
+    }
+
+    /// テスト用（`http://localhost:8080`、RP ID は `localhost`）。
+    pub fn for_tests() -> Self {
+        Self {
+            origin: Url::parse("http://localhost:8080").unwrap_or_else(|_| unreachable!()),
+            rp_id: "localhost".to_owned(),
+        }
     }
 }
 
@@ -223,6 +310,16 @@ pub struct Settings {
     /// 見込む上限（`api::page`）から決めるので超えない。1 件だけで超えるときはその 1 件だけを
     /// 返す（アイテムの暗号文は 1 つ 1.5 MiB まで）。
     pub page_max_bytes: usize,
+    /// パスキーの RP の設定（ADR 0015 の 2-1）。`None` ならパスキーを登録できない。
+    pub webauthn: Option<WebauthnSettings>,
+    /// 2 つ目の要素（パスキー・復旧コード）の失敗を、アカウントごとに数える上限（ADR 0015 の 4）。
+    pub second_factor_max_failures: u32,
+    /// 上の上限を超えたときに断る時間。
+    pub second_factor_lockout: Duration,
+    /// パスキーの追加・削除、復旧コードの作り直しに要る、2 つ目の要素を確かめてからの時間（step-up）。
+    pub step_up_window: Duration,
+    /// 登録と step-up の challenge の有効期間。
+    pub webauthn_challenge_ttl: Duration,
 }
 
 impl Default for Settings {
@@ -258,6 +355,11 @@ impl Default for Settings {
             page_max_changes: 500,
             page_max_bytes: 8 * 1024 * 1024,
             signups_allowed: true,
+            webauthn: None,
+            second_factor_max_failures: 10,
+            second_factor_lockout: Duration::from_secs(15 * 60),
+            step_up_window: Duration::from_secs(5 * 60),
+            webauthn_challenge_ttl: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -294,6 +396,7 @@ impl Settings {
                 min: TEST_COST_MIN,
                 ..MASTER_COST_RANGE
             },
+            webauthn: Some(WebauthnSettings::for_tests()),
             ..Self::default()
         }
     }
@@ -381,6 +484,57 @@ mod tests {
             );
         }
         assert!(Config::from_lookup(lookup(&[("SERK_MAX_CONCURRENT_KDF", "0")])).is_err());
+    }
+
+    #[test]
+    fn reads_webauthn_settings() {
+        // ループバックで設定が無ければ localhost。
+        let c = Config::from_lookup(lookup(&[("SERK_BIND", "127.0.0.1:9000")]))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let w = c
+            .settings
+            .webauthn
+            .unwrap_or_else(|| panic!("localhost の既定が無い"));
+        assert_eq!(w.origin.as_str(), "http://localhost:9000/");
+        assert_eq!(w.rp_id, "localhost");
+
+        // TLS 終端プロキシの背後で設定が無ければ、パスキーを使えない。
+        let c = Config::from_lookup(lookup(&[
+            ("SERK_BIND", "0.0.0.0:8080"),
+            ("SERK_BEHIND_TLS_PROXY", "1"),
+        ]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(c.settings.webauthn.is_none());
+
+        // 公開の URL から、オリジンと RP ID を作る。親のドメインも指定できる。
+        let c = Config::from_lookup(lookup(&[("SERK_PUBLIC_URL", "https://serk.example.com/")]))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let w = c.settings.webauthn.unwrap_or_else(|| panic!("設定が無い"));
+        assert_eq!(w.origin.as_str(), "https://serk.example.com/");
+        assert_eq!(w.rp_id, "serk.example.com");
+        let c = Config::from_lookup(lookup(&[
+            ("SERK_PUBLIC_URL", "https://serk.example.com"),
+            ("SERK_WEBAUTHN_RP_ID", "example.com"),
+        ]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            c.settings.webauthn.map(|w| w.rp_id).as_deref(),
+            Some("example.com")
+        );
+
+        for bad in [
+            &[("SERK_PUBLIC_URL", "http://serk.example.com")][..],
+            &[("SERK_PUBLIC_URL", "https://serk.example.com/app")],
+            &[("SERK_PUBLIC_URL", "https://192.0.2.1")],
+            &[("SERK_PUBLIC_URL", "not a url")],
+            &[("SERK_WEBAUTHN_RP_ID", "example.com")],
+            &[
+                ("SERK_PUBLIC_URL", "https://serk.example.com"),
+                ("SERK_WEBAUTHN_RP_ID", "other.example"),
+            ],
+        ] {
+            assert!(Config::from_lookup(lookup(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

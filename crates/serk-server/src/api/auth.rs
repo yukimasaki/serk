@@ -237,6 +237,44 @@ fn decode_auth_key(value: &str) -> ApiResult<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+/// ログインしているアカウントの Auth Key を照らし直す（パスキーの最初の登録、ADR 0015 の 6）。
+///
+/// 失敗はログインと同じメールアドレスごとの制限で数え、ロック中なら 429 を返す。合わなければ
+/// 403 `reauthentication_failed`（401 にすると、クライアントがセッションの切れと取り違えるため）。
+pub(crate) async fn verify_auth_key(
+    state: &AppState,
+    user_id: i64,
+    auth_key: &str,
+) -> ApiResult<()> {
+    let auth_key = decode_auth_key(auth_key)?;
+    let mut snapshot = state.pool.begin().await?;
+    ensure_layers_current(state, &mut *snapshot).await?;
+    let row: Option<(String, Vec<u8>, Vec<u8>)> =
+        sqlx::query_as("SELECT email, verifier, verifier_salt FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *snapshot)
+            .await?;
+    snapshot.commit().await?;
+    let (email, expected, salt) = row.ok_or(ApiError::Unauthorized)?;
+    if let Some(left) = state.login_limiter.check(&email) {
+        return Err(ApiError::TooManyRequests {
+            retry_after_secs: left.as_secs() + 1,
+        });
+    }
+    let actual = compute_verifier(state, auth_key, salt).await?;
+    if bool::from(actual.as_slice().ct_eq(&expected)) {
+        state.login_limiter.reset(&email);
+        Ok(())
+    } else {
+        state.login_limiter.record_failure(
+            &email,
+            state.settings.login_max_failures,
+            state.settings.login_lockout,
+        );
+        Err(ApiError::Forbidden("reauthentication_failed"))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ログイン試行の制限
 // ---------------------------------------------------------------------------
@@ -284,7 +322,7 @@ const LIMITER_MAX_ENTRIES: usize = 10_000;
 
 impl LoginLimiter {
     /// ロック中なら残り時間を返す。
-    fn check(&self, email: &str) -> Option<Duration> {
+    pub(crate) fn check(&self, email: &str) -> Option<Duration> {
         let state = self.state.lock().ok()?;
         let now = Instant::now();
         if let Some(attempts) = state.entries.get(email) {
@@ -297,7 +335,7 @@ impl LoginLimiter {
             .and_then(|until| until.checked_duration_since(now))
     }
 
-    fn record_failure(&self, email: &str, max_failures: u32, lockout: Duration) {
+    pub(crate) fn record_failure(&self, email: &str, max_failures: u32, lockout: Duration) {
         self.record_failure_with_capacity(email, max_failures, lockout, LIMITER_MAX_ENTRIES);
     }
 
@@ -346,7 +384,7 @@ impl LoginLimiter {
         }
     }
 
-    fn reset(&self, email: &str) {
+    pub(crate) fn reset(&self, email: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.entries.remove(email);
         }
@@ -858,10 +896,10 @@ pub async fn issue_extension_session(
     if vault_ids.is_empty() || vault_ids.len() > MAX_SCOPE_VAULTS {
         return Err(ApiError::BadRequest("invalid_vault_ids"));
     }
-    if let Some(old) = &req.replaces {
-        if old.is_empty() || old.len() > 128 {
-            return Err(ApiError::BadRequest("invalid_session_id"));
-        }
+    if let Some(old) = &req.replaces
+        && (old.is_empty() || old.len() > 128)
+    {
+        return Err(ApiError::BadRequest("invalid_session_id"));
     }
 
     let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);

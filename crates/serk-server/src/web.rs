@@ -30,7 +30,6 @@ const PLACEHOLDER_HTML: &str = r#"<!doctype html>
 pub async fn serve(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
 
-    // `if let ... && let` は Rust 1.88 以降の構文なので、rust-version（1.85）に合わせて入れ子にする。
     if let Some(file) = Assets::get(path).filter(|_| !path.is_empty()) {
         let mime = mime_guess::from_path(path).first_or_octet_stream();
         let cache = if path.starts_with("assets/") {

@@ -1,0 +1,48 @@
+-- パスキー（WebAuthn）による 2 つ目の要素（ADR 0015、#154）。
+--
+-- パスキーを 1 つ以上登録したアカウントだけに、ログインで 2 つ目の要素を求める。パスキーは認証だけに
+-- 使い、鍵の導出には関わらない（ゼロ知識の境界は変えない）。
+
+-- WebAuthn のユーザーハンドル（認証器に入る、アカウントを指す値）。メールアドレスや行の ID を
+-- 認証器に入れないよう、アカウントごとに乱数で作る。最初のパスキーの登録で入れる。
+ALTER TABLE users ADD COLUMN webauthn_user_handle BLOB;
+CREATE UNIQUE INDEX users_webauthn_user_handle ON users (webauthn_user_handle)
+    WHERE webauthn_user_handle IS NOT NULL;
+
+-- 登録したパスキー。`passkey` は webauthn-rs の記録（公開鍵、署名の回数、バックアップのフラグ）の
+-- JSON。秘密の値は入らない。`name` は利用者が付けた名前で、平文で持つ（`sessions.device_name` と同じ）。
+CREATE TABLE webauthn_credentials (
+    id            INTEGER PRIMARY KEY,
+    user_id       INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    credential_id BLOB NOT NULL UNIQUE,
+    passkey       TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    last_used_at  INTEGER
+);
+CREATE INDEX webauthn_credentials_user ON webauthn_credentials (user_id);
+
+-- 復旧コード（ADR 0015 の 5）。アカウントの ID を前に付けた SHA-256 だけを持つ。使ったら消す。
+CREATE TABLE recovery_codes (
+    user_id    INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    code_hash  BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, code_hash)
+);
+
+-- 登録と step-up の challenge の状態（webauthn-rs の状態の JSON）。複数のプロセスで動かしても
+-- どのプロセスでも検証できるよう、DB に置く。1 回使ったら消し、切れたものは定期処理で消す。
+-- `session_id` は challenge を始めたセッションで、ほかのセッションからは使えない。
+CREATE TABLE webauthn_challenges (
+    id         TEXT PRIMARY KEY NOT NULL,
+    user_id    INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+    purpose    TEXT NOT NULL CHECK (purpose IN ('register', 'step_up')),
+    state      TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX webauthn_challenges_expires ON webauthn_challenges (expires_at);
+
+-- 最後に 2 つ目の要素（パスキー・復旧コード）を確かめた時刻。パスキーの追加・削除と復旧コードの
+-- 作り直しは、この時刻から一定の時間のあいだだけ通す（step-up、ADR 0015 の 4）。
+ALTER TABLE sessions ADD COLUMN second_factor_at INTEGER;

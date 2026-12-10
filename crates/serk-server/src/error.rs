@@ -45,6 +45,8 @@ pub enum ApiError {
     /// 同じ DB を使う別のプロセスが鍵導出の目標を上げ、このプロセスの検証子の層の並びが古い
     /// （ADR 0012 の 2-1）。このプロセスを起動し直すまで、登録とログインを断る。
     ServerOutdated,
+    /// 設定が無くて使えない機能（パスキーの RP の設定が無いなど）。
+    Unavailable(&'static str),
     Internal,
 }
 
@@ -145,6 +147,10 @@ impl IntoResponse for ApiError {
             Self::ServerOutdated => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 serde_json::json!({ "error": "server_outdated" }),
+            ),
+            Self::Unavailable(code) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "error": code }),
             ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
