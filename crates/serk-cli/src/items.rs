@@ -140,6 +140,23 @@ pub fn random_value(len: usize) -> anyhow::Result<Zeroizing<String>> {
 /// 標準入力から読む値の合計の上限（バイト）。
 pub const MAX_STDIN: usize = 1024 * 1024;
 
+/// 標準入力を、プロセスで共有するバッファを通さずに読むためのハンドル。
+///
+/// `std::io::stdin()` は読んだ内容を内部のバッファに写し、そのバッファはゼロ化されない。
+fn unbuffered_stdin() -> anyhow::Result<std::fs::File> {
+    #[cfg(unix)]
+    let owned = {
+        use std::os::fd::AsFd as _;
+        std::io::stdin().as_fd().try_clone_to_owned()
+    };
+    #[cfg(windows)]
+    let owned = {
+        use std::os::windows::io::AsHandle as _;
+        std::io::stdin().as_handle().try_clone_to_owned()
+    };
+    Ok(std::fs::File::from(owned.context("標準入力を読めません")?))
+}
+
 /// `limit` バイトまで読む。超えていれば、何も返さずにエラーにする（切り詰めて保存しないため）。
 ///
 /// 上限より 1 バイト多く読んで確かめる。バッファは先に `limit + 1` を確保し、確保し直さない。
@@ -178,7 +195,7 @@ fn read_values(ctx: &Ctx, specs: &[FieldSpec]) -> anyhow::Result<Vec<Zeroizing<S
             .map(|s| Ok(ctx.prompter.hidden(&format!("{} の値: ", s.name))?))
             .collect();
     }
-    let all = read_limited(std::io::stdin().lock(), MAX_STDIN)?;
+    let all = read_limited(unbuffered_stdin()?, MAX_STDIN)?;
     let text = std::str::from_utf8(&all)
         .map_err(|_| anyhow::anyhow!("標準入力が UTF-8 ではありません"))?;
     if specs.len() == 1 {
@@ -1044,7 +1061,7 @@ fn read_env_source(source: Option<&Path>) -> anyhow::Result<Zeroizing<Vec<u8>>> 
                 !std::io::stdin().is_terminal(),
                 "ファイルを指定するか、標準入力に渡してください"
             );
-            read_limited(std::io::stdin().lock(), MAX_STDIN)
+            read_limited(unbuffered_stdin()?, MAX_STDIN)
         }
     }
 }

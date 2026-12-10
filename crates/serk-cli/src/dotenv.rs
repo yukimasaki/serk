@@ -142,8 +142,10 @@ pub enum Problem {
     Value(Unsafe),
     /// 同じ名前の変数が前の行にもある。
     Duplicate,
-    /// 変数名を、`serk://` の参照のフィールド名に使えない。
+    /// 変数名を、`serk run --env-file` と `serk://` の参照のフィールド名に使えない。
     Name,
+    /// 空白とタブ以外の文字のあとにコメントを書いている（BOM や U+00A0 を名前とみなす読み手がある）。
+    Comment,
     /// Next.js が読まない変数名（`constructor` など）。
     IgnoredName,
     /// 引用符で囲まない値の前後に、空白とタブ以外の空白文字（U+FEFF を含む）がある。
@@ -165,11 +167,12 @@ impl std::fmt::Display for Problem {
             Self::Hash => f.write_str("引用符で囲まない値に `#` を含む"),
             Self::Value(why) => write!(f, "値が{why}"),
             Self::Duplicate => f.write_str("同じ変数が前の行にもある"),
-            Self::Name => {
-                f.write_str("変数名をフィールド名に使えない（使えるのは文字・数字・`-`・`_`・`.`）")
-            }
+            Self::Name => f.write_str(
+                "変数名に使えない文字を含む（使えるのは英字・数字・`_`。先頭に数字は使えない）",
+            ),
             Self::IgnoredName => f.write_str("Next.js が読まない変数名"),
             Self::BlankValue => f.write_str("`=` のあとが空白だけ"),
+            Self::Comment => f.write_str("コメントや空行の前に、空白とタブ以外の文字を含む"),
             Self::Whitespace => {
                 f.write_str("引用符で囲まない値の前後に、空白とタブ以外の空白文字を含む")
             }
@@ -363,8 +366,21 @@ pub type Vars = Vec<(String, Zeroizing<String>)>;
 pub fn parse(text: &str) -> Result<Vars, ParseError> {
     let mut vars: Vars = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for entry in scan(text)? {
+    for (index, entry) in scan(text)?.into_iter().enumerate() {
         let (Some(key), Some(value)) = (entry.key, entry.value) else {
+            // コメントと空行の前に置けるのは、空白とタブだけ（ファイルの先頭の BOM は、
+            // 代入と読まれうる `=` が無い行に限る）。
+            let mut rest = entry.raw;
+            if index == 0 && !rest.contains('=') {
+                rest = rest.trim_start_matches('\u{feff}');
+            }
+            let rest = rest.trim_start_matches([' ', '\t']);
+            if !(rest.is_empty() || rest.starts_with(['#', '\n']) || rest.starts_with("\r\n")) {
+                return Err(ParseError {
+                    line: entry.line,
+                    problem: Problem::Comment,
+                });
+            }
             continue;
         };
         let fail = |problem| ParseError {
@@ -384,8 +400,12 @@ pub fn parse(text: &str) -> Result<Vars, ParseError> {
         if !plain {
             return Err(fail(Problem::NotAssignment));
         }
-        crate::uri::validate_segment(crate::uri::Segment::Field, key)
-            .map_err(|_| fail(Problem::Name))?;
+        // `serk run --env-file` で、同じ名前のまま参照に置き換えられる名前だけを受ける。
+        if !crate::manifest::is_var_name(key)
+            || crate::uri::validate_segment(crate::uri::Segment::Field, key).is_err()
+        {
+            return Err(fail(Problem::Name));
+        }
         // `@next/env` は、オブジェクトが元から持つ名前の変数を設定しない。
         const IGNORED: [&str; 12] = [
             "__proto__",
@@ -633,6 +653,12 @@ mod tests {
             ("constructor=SECRETVALUE\n", 1, Problem::IgnoredName),
             ("A=1\n\nA=SECRETVALUE\n", 3, Problem::Duplicate),
             ("..=SECRETVALUE\n", 1, Problem::Name),
+            ("APP.TOKEN=SECRETVALUE\n", 1, Problem::Name),
+            ("APP-TOKEN=SECRETVALUE\n", 1, Problem::Name),
+            ("1A=SECRETVALUE\n", 1, Problem::Name),
+            ("A=1\n\u{a0}# B=SECRETVALUE\n", 2, Problem::Comment),
+            ("A=1\n\u{feff}# B=SECRETVALUE\n", 2, Problem::Comment),
+            ("\u{feff}# B=SECRETVALUE\n", 1, Problem::Comment),
         ];
         for (text, line, problem) in cases {
             let err = parse(text).unwrap_err();
