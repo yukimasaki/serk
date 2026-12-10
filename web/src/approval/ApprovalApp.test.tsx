@@ -281,6 +281,19 @@ describe("ApprovalApp", () => {
     expect(screen.getByRole("button", { name: "詳細" })).toHaveAttribute("aria-expanded", "false");
   });
 
+  it("長い 1 文にフォーカスがあるときは、スペースを止めず、承認も拒否も送らない", () => {
+    const { bridge, sent, send } = fakeBridge();
+    render(<ApprovalApp bridge={bridge} />);
+    send({ type: "show", ...fixture.normal });
+    send({ type: "armed", gen: 1 });
+    const say = document.getElementById("approval-sentence");
+    say?.focus();
+    expect(fireEvent.keyDown(window, { key: " ", code: "Space" })).toBe(true);
+    fireEvent.keyUp(window, { key: " ", code: "Space" });
+    press("Escape");
+    expect(chosen(sent)).toEqual([{ type: "choose", button: "deny", gen: 1 }]);
+  });
+
   it("拡張の解錠は、受取先の指紋を畳まずに出す", () => {
     const { bridge, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);

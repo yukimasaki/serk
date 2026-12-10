@@ -36,6 +36,11 @@ const FINGERPRINT_LABEL = "拡張のポップアップの指紋と照合";
 
 type View = { heading: string; lines: string[]; approve: string; timed: string | null };
 
+/** 長い 1 文などの、キーボードでスクロールする領域か。 */
+function isScrollRegion(el: Element | null): boolean {
+  return el instanceof HTMLElement && el.dataset.scroll !== undefined;
+}
+
 /** ［詳細］の開閉のボタンか。 */
 function isToggle(el: Element | null): boolean {
   return el instanceof HTMLElement && el.dataset.toggle === "details";
@@ -60,7 +65,8 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   const denyRef = useRef<HTMLButtonElement>(null);
 
   // show を受けるたびに、最初のフォーカスを［拒否］に置く。窓が小さくページがスクロールするときも、
-  // フォーカスでページを下へずらさず、見出しを見せたままにする
+  // フォーカスでページを下へずらさず、見出しを見せたままにする（ボタンの列は窓の下に貼り付けてあるので、
+  // ［拒否］とフォーカスの輪も見える。approval.css）
   useLayoutEffect(() => {
     if (shown === 0) {
       return;
@@ -124,6 +130,10 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // スクロールの領域（長い 1 文など）では、スペースでのページ送りを通す（承認にも拒否にも関わらない）
+      if (e.key === " " && isScrollRegion(document.activeElement)) {
+        return;
+      }
       // ［詳細］にフォーカスがあるときに押し始めたキーだけを、開閉に使う
       if ((e.key === "Enter" || e.key === " ") && !e.repeat && isToggle(document.activeElement)) {
         toggleKeys.current.add(e.code);
@@ -133,6 +143,9 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === " " && isScrollRegion(document.activeElement)) {
+        return;
+      }
       const focused = buttonOf(document.activeElement);
       const action = gate.current.keyup(e.key, e.code, focused);
       if (action === null) {
@@ -262,7 +275,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
           </div>
           {/* 長い 1 文はこの中だけでスクロールするので、キーボードでもスクロールできるようにフォーカスを取れる
               ようにする（スクロールの領域を自動で Tab の順に入れない WebView2 のため） */}
-          <p id="approval-sentence" className="approval-say" tabIndex={0}>
+          <p id="approval-sentence" className="approval-say" tabIndex={0} data-scroll="">
             {shape.sentence.map((s, i) =>
               s.mark ? (
                 <mark key={i}>{s.text}</mark>
@@ -279,7 +292,9 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
             <p id="approval-notice" className="approval-notice">
               <VaultIcon />
               {/* 長い一覧はこの中だけでスクロールする（1 文と同じく、キーボードでもスクロールできる） */}
-              <span tabIndex={0}>{shape.notice}</span>
+              <span tabIndex={0} data-scroll="">
+                {shape.notice}
+              </span>
             </p>
           )}
           {shape.fingerprint !== null && (
