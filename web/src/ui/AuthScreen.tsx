@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { Alert } from "@/components/m3e/alert";
 import { Button } from "@/components/m3e/button";
 import { Card } from "@/components/m3e/card";
@@ -217,8 +217,16 @@ function RegisterFlow({
   const [alreadyRegistered, setAlreadyRegistered] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** サーバが登録を閉じている（403 `registration_closed`）。入力欄を出さない。 */
-  const [closed, setClosed] = useState(false);
+  /**
+   * 登録できるか。`checking` は画面を開いたときの確認の応答待ちで、入力欄を出さない。`closed` は
+   * サーバが登録を閉じている（403 `registration_closed`）。確かめられなかった（通信の失敗など）ときは
+   * `open` にして入力欄を出し、［次へ］でもう一度確かめる。
+   */
+  const [signups, setSignups] = useState<"checking" | "open" | "closed">("checking");
+  /** ［次へ］の処理中（確認から Secret Key の表示まで）。多重に始めない。 */
+  const [preparing, setPreparing] = useState(false);
+  /** 同じ描画のあいだに 2 回押されても、2 回目を止める（state は次の描画まで変わらないため）。 */
+  const preparingRef = useRef(false);
   const titleId = useId();
   const storedId = useId();
 
@@ -226,9 +234,14 @@ function RegisterFlow({
   // 出しておき、［次へ］でもう一度確かめる。
   useEffect(() => {
     let active = true;
-    checkSignupsOpen(api).catch((err: unknown) => {
-      if (active && isRegistrationClosed(err)) setClosed(true);
-    });
+    checkSignupsOpen(api).then(
+      () => {
+        if (active) setSignups("open");
+      },
+      (err: unknown) => {
+        if (active) setSignups(isRegistrationClosed(err) ? "closed" : "open");
+      },
+    );
     return () => {
       active = false;
     };
@@ -236,6 +249,7 @@ function RegisterFlow({
 
   const next = async (e: FormEvent) => {
     e.preventDefault();
+    if (preparingRef.current) return;
     if (password.length < MIN_PASSWORD_LENGTH) {
       setError(`マスターパスワードは ${MIN_PASSWORD_LENGTH} 文字以上にしてください。`);
       return;
@@ -245,14 +259,19 @@ function RegisterFlow({
       return;
     }
     setError(null);
+    preparingRef.current = true;
+    setPreparing(true);
     try {
       // Secret Key を作る前に、登録できるかを確かめ直す（画面を開いたあとに閉じられたときのため）。
       await checkSignupsOpen(api);
       await loadWasm();
       setSecretKey(newSecretKey());
     } catch (err) {
-      if (isRegistrationClosed(err)) setClosed(true);
+      if (isRegistrationClosed(err)) setSignups("closed");
       else setError(describeAuthError(err));
+    } finally {
+      preparingRef.current = false;
+      setPreparing(false);
     }
   };
 
@@ -284,7 +303,16 @@ function RegisterFlow({
     }
   };
 
-  if (closed && !secretKey) {
+  if (signups === "checking" && !secretKey) {
+    return (
+      <section className={formClass} aria-labelledby={titleId} aria-busy="true">
+        <FormTitle id={titleId}>アカウントを作成</FormTitle>
+        {messages}
+      </section>
+    );
+  }
+
+  if (signups === "closed" && !secretKey) {
     return (
       <section className={formClass} aria-labelledby={titleId}>
         <FormTitle id={titleId}>アカウントを作成</FormTitle>
@@ -372,7 +400,7 @@ function RegisterFlow({
           </Button>
         }
       >
-        <Button type="submit" className="w-full">
+        <Button type="submit" className="w-full" disabled={preparing}>
           次へ
         </Button>
       </FormActions>

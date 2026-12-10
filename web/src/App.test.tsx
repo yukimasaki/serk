@@ -32,6 +32,7 @@ function type(label: string | RegExp, value: string) {
 async function registerAndLogin(): Promise<string> {
   render(<App />);
   fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+  await screen.findByLabelText("メールアドレス");
   type("メールアドレス", "user@example.com");
   type("マスターパスワード", "correct horse battery");
   type("マスターパスワード（確認）", "correct horse battery");
@@ -153,6 +154,7 @@ describe("App", () => {
   it("画面を開いたあとに登録が閉じられたら、［次へ］で確かめ直して Secret Key を作らない", async () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
     type("メールアドレス", "user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("マスターパスワード（確認）", "correct horse battery");
@@ -162,9 +164,29 @@ describe("App", () => {
     expect(screen.queryByTestId("secret-key")).not.toBeInTheDocument();
   });
 
+  it("［次へ］を続けて押しても、確かめと Secret Key の作成は 1 回だけ", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    const checks = () => server.requests.filter((r) => r.path.endsWith("/auth/registration-params")).length;
+    const before = checks();
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    const shown = (await screen.findByTestId("secret-key")).textContent;
+    expect(checks() - before).toBe(1);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("secret-key").textContent).toBe(shown);
+  });
+
   it("登録できるかを確かめられなかったときは、Secret Key を作らずにエラーを出す", async () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
     type("メールアドレス", "user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("マスターパスワード（確認）", "correct horse battery");
@@ -179,6 +201,7 @@ describe("App", () => {
   it("登録の前に Secret Key を表示し、応答が失われても同じ Secret Key で登録をやり直せる", async () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
     type("メールアドレス", "user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("マスターパスワード（確認）", "correct horse battery");
@@ -411,6 +434,7 @@ describe("App", () => {
   it("登録されなかったと確定した失敗（400）では、入力画面に戻ってメールアドレスを直せる", async () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
     type("メールアドレス", `${"a".repeat(250)}@example.com`);
     type("マスターパスワード", "correct horse battery");
     type("マスターパスワード（確認）", "correct horse battery");
