@@ -37,7 +37,7 @@ serk の作り（Account Key を復旧キーで包み、所持を示す値を別
 ### 1. 復旧キーの形
 
 - 128 ビットの乱数をクライアントが作る。サーバには送らない
-- 表記は Secret Key と同じ規則（ADR 0003 の 2-1。RFC 4648 の base32 で 26 文字、5 文字ずつ `-` で区切る）にし、先頭に種類を示す `RK-` を付ける（`RK-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X`）。読むときは `RK-` の有無を問わないが、Secret Key の入力欄に `RK-` で始まる値を入れたら「これは復旧キーです」と出す（取り違えを見つけるため）。`serk-core` の `secret_key` モジュールの base32 の読み書きを共通にして使う
+- 表記は Secret Key と同じ規則（ADR 0003 の 2-1。RFC 4648 の base32 で 26 文字、5 文字ずつ `-` で区切る）にし、先頭に種類を示す `RK-` を付ける（`RK-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X`）。`R` と `K` は base32 の文字なので、読むときは「空白と `-` を除いた 28 文字の先頭が `RK`」のときだけ先頭の 2 文字を外し、残りを Secret Key と同じ規則で読む。復旧キーの欄では `RK` を必須にし、無ければ「Secret Key ではなく、復旧キーを入れてください」と出す。Secret Key の入力欄に `RK` で始まる 28 文字を入れたら「これは復旧キーです」と出す。復旧の画面で 2 つの欄が同じ値なら、送らずに知らせる。外す規則は `serk-core` の `secret_key` モジュールの読み書きと共通の関数にし、golden vector に入れる
 - 強さ：復旧キーのラップは、復旧キー（128 ビット）と Secret Key（128 ビット）の両方から作った鍵で包む（2）。サーバの DB が漏れても、総当たりは現実的でない。Argon2id のような重い導出は要らない（ADR 0015 の 5 の復旧コードと同じ考え方）
 - 1 つのアカウントに有効な復旧キーは 1 つだけ。作り直すと前のものは使えなくなる
 
@@ -74,12 +74,14 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
 | メソッドと route | 認証 | すること |
 |---|---|---|
 | `GET /account/recovery-key` | 普通のセッション | 有無、作った日、最後に使った日 |
-| `PUT /account/recovery-key` | 普通のセッション＋本人の確かめ | 作る・作り直す。本文（`SecretJson`）は `{ "current_auth_key", "recovery_key_id", "recovery_wrapped_account_key", "account_key_id", "recovery_auth_key" }` |
+| `PUT /account/recovery-key` | 普通のセッション＋本人の確かめ | 作る・作り直す（保留）。本文（`SecretJson`）は `{ "current_auth_key", "expected_recovery_key_id", "recovery_key_id", "recovery_wrapped_account_key", "account_key_id", "recovery_auth_key" }`。保留の列（`recovery_pending_*`）に置くだけで、今の復旧キーは使えるまま |
+| `POST /account/recovery-key/confirm` | 普通のセッション | 本文 `{ "recovery_key_id" }`。保留のものを今の復旧キーに切り替える |
 | `DELETE /account/recovery-key` | 普通のセッション＋本人の確かめ | 無効にする。列を NULL にする |
 
 - **本人の確かめ**：ADR 0016 の 2-5 と同じ（`current_auth_key` の照らし直し、パスキーがあれば step-up、`auth_epoch` の照合）。PRF でログインしたセッション（ADR 0017 の 4）でも Auth Key を求める。復旧キーは、パスワードを飛ばしてアカウントを取り戻す手段なので、パスワードを知る人にだけ作り替えさせる
 - **Account Key の ID を照らす**：書き込みのトランザクションで、本文の `account_key_id` が今の `users.account_key_id` と同じかを確かめる（ADR 0017 の 2-1 と同じ。違えば 409 `account_key_changed`）
-- **作る手順（WebUI）**：Account Key を開いた状態で、復旧キーを作り、2 の導出でラップと Recovery Auth Key を作る。送る前に、作ったラップを開けることを確かめる。成功したら復旧キーを一度だけ出し、利用者が控えたことを確かめるまで画面を閉じさせない（ADR 0015 の 5 の復旧コードと同じ）。控えの方法は 7
+- **作る手順（WebUI）**：Account Key を開いた状態で、復旧キーを作り、2 の導出でラップと Recovery Auth Key を作る。送る前に、作ったラップを開けることを確かめる。`PUT` は保留として置くだけなので、控える前に画面を閉じたりタブが落ちたりしても、前に控えた復旧キーは使えるまま残る。WebUI は復旧キーを一度だけ出し（ADR 0015 の 5 の復旧コードと同じく、控えたことを確かめるまで画面を閉じさせない。控えの方法は 7）、利用者が控えたと確かめたら `confirm` を送る。`confirm` は、保留の `recovery_key_id` が本文と同じで、`account_key_id` が今の値と同じときだけ、1 つのトランザクションで保留を今の列に移す。保留は 30 分で切れ、定期処理で消す
+- **並んだ作り直し**：`PUT` の `expected_recovery_key_id`（今の復旧キーの ID。無ければ null）が今の値と違えば 409 `recovery_key_changed` で断る。保留は 1 つだけ持ち、新しい `PUT` は前の保留を置き換える。`confirm` は保留の ID と照らすので、2 つのタブで同時に作り直しても、控えたほうのキーだけが有効になる
 - 置き換えと削除のあとは、WAL の切り詰め待ちを記録し、コミットのあとにチェックポイントを行う（ADR 0012 の 8。古いラップを WAL に残さない）
 - CLI は作らない・作り直さない（WebUI に案内する）。控える画面と印刷を WebUI に 1 つにするため
 - **Account Key の作り直し**（ADR 0017 の 1-1）では、復旧キーのラップを消す。WebUI は作り直しのあとに「復旧キーが無効になりました。作り直してください」と出す
@@ -93,34 +95,39 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
   │                                                  合わない・アカウントが無い → 401（同じ応答）
   │                                                  パスキーが無い → 200 recovery_id, recovery_secret,
   │                                                    recovery_wrapped_account_key, kdf の情報
-  │                                                  パスキーがある → 202 保留（ADR 0015 の 2 と同じ形）
-  │（202 なら、パスキーか復旧コードで 2 つ目の要素を通す）
+  │                                                  パスキーがある → 202 second_factor_required
+  │（202 なら、POST /auth/recovery/second-factor でパスキーか復旧コードを通し、200 の中身を受け取る）
   │ Account Key を開き、新しいパスワードで Master Key を作り、Account Key を包み直す
-  │ 新しい復旧キーを作り、包む
   │ POST /auth/recovery/complete ──────────────────▶ 1 つのトランザクションで入れ替え
   │◀─────────────────────────────────────────────── 新しいセッションのトークン
-  │ 新しい復旧キーを出す
+  │ 新しい復旧キーを作る画面に進む（4）
 ```
 
-- **始める**：`POST /auth/recovery/start`（認証なし。本文は `{ "email", "recovery_auth_key" }`、`SecretJson`）。メールアドレスの無いアカウント、復旧キーの無いアカウント、合わない値には、同じ 401 を返す。照合は SHA-256 1 回なので、アカウントの有無で処理時間はほとんど変わらないが、無いアカウントでもダミーの値で同じ計算をする。失敗は、メールアドレスごと（ログインの `LoginLimiter` と同じ枠）とサーバ全体で数えて絞る
-- **2 つ目の要素**：パスキーを登録したアカウントでは、ログインと同じく 2 つ目の要素（パスキーか、ADR 0015 の 5 の復旧コード）を求める（ADR 0015 の 2 の保留中のログインと同じ仕組みに `purpose = recovery` を足す）。復旧キーと Secret Key だけで 2 段階認証を飛ばせると、緊急キットと復旧キーを手に入れた人が、パスキーを持たずにアカウントを取れる。パスキーも復旧コードも無くした利用者は、復旧キーでも取り戻せない（ADR 0016 の 4-2 の消して作り直す道になる）
-- **応答**：通ったら、`recovery_wrapped_account_key`、第 1 段の情報（`kdf-params` と同じ）、今の第 2 段の目標、`master_key_generation`、`account_key_id` と、この復旧だけに使う `recovery_id`・`recovery_secret` を返す。トークンはまだ出さない
+- **始める**：`POST /auth/recovery/start`（認証なし。本文は `{ "email", "recovery_auth_key", "device_name" }`、`SecretJson`）。メールアドレスの無いアカウント、復旧キーの無いアカウント、合わない値には、同じ 401 を返す。照合は SHA-256 1 回なので、アカウントの有無で処理時間はほとんど変わらないが、無いアカウントでもダミーの値で同じ計算をする。失敗は、メールアドレスごと（ログインの `LoginLimiter` と同じ枠）と送信元ごと（ADR 0016 の 1-2 と同じ仕組み）で数えて絞る。サーバ全体の枠は置かない（Recovery Auth Key は 256 ビットで推測への守りを足さず、誤った値を送り続けるだけで全員の復旧を止められるため。ADR 0016 の 1-2 の招待のコードと同じ理由）。ADR 0015 の 4 のアカウントの 2 つ目の要素のロックのあいだは 429 を返す
+- **試みの置き場所**：通ったら、`recovery_attempts` テーブル（`id`、`user_id`（`users` への `ON DELETE CASCADE`。ADR 0016 の 5-1 の結合テストの対象に入れる）、`secret_hash`、`recovery_key_id`・`account_key_id`・`auth_epoch`（始めたときの値）、`second_factor_required`、`second_factor_passed_at`、`used_recovery_code_hash`、`device_name`、`created_at`、`expires_at`（10 分））に行を作り、`recovery_id` と `recovery_secret` を返す。1 つのアカウントに未完の試みは 1 つだけで、新しい `start` は前の試みを消す。最初のパスキーの登録とパスキーの全削除（ADR 0015 の 4・5）は、同じトランザクションで未完の試みを消す
+- **2 つ目の要素**：パスキーを登録したアカウントでは、ログインと同じく 2 つ目の要素（パスキーか、ADR 0015 の 5 の復旧コード）を求める。復旧キーと Secret Key だけで 2 段階認証を飛ばせると、緊急キットと復旧キットを手に入れた人が、パスキーを持たずにアカウントを取れる。パスキーも復旧コードも無くした利用者は、復旧キーでも取り戻せない（ADR 0016 の 4-2 の消して作り直す道になる）
+  - ADR 0015 の保留中のログイン（`pending_logins`）は使わない。そこで 2 つ目の要素を終える API（`/auth/login/passkey`、`/auth/login/recovery`、`/auth/login/poll`）はトークンを出すので、乗せると、パスワードを変えずに復旧キーを残したままセッションが取れてしまう
+  - 専用の `POST /auth/recovery/second-factor/options` と `POST /auth/recovery/second-factor`（`recovery_id`、`recovery_secret` と、アサーションか復旧コード）を置く。WebUI のその場の確かめ（ADR 0015 の 3-1）と同じ呼び方だけを受け付け、承認の画面（ADR 0015 の 3-2）は使わない。承認の画面に回すと、攻撃者が始めた復旧を利用者に承認させられ、パスワードの再設定まで進むため
+  - パスキーで通ったら `second_factor_passed_at` を入れる。復旧コードで通ったら、そのコードはまだ消さず、ハッシュを `used_recovery_code_hash` に控える（`complete` のトランザクションで消す。`complete` が 409 で失敗したときにコードだけ失われないように）。通ったら、下の「応答」の中身を返す。失敗は ADR 0015 の 4 の 2 つ目の要素の失敗として数える
+- **応答**：パスキーが無いアカウントでは `start` の 200 で、パスキーのあるアカウントでは `second-factor` の 200 で、`recovery_wrapped_account_key`、`account_key_id`、第 1 段の情報（`kdf-params` と同じ）、今の第 2 段の目標、`master_key_generation` を返す。トークンは出さない。第 2 段の目標が変わって `complete` が 409 `kdf_target_changed` になったときは、`POST /auth/recovery/params`（`recovery_id`、`recovery_secret`）で目標と世代を取り直す
 - **新しいパスワード**：クライアントは Account Key を開き、新しいマスターパスワードで第 1 段・第 2 段を導出する（`kdf_salt` と `base_cost` は変えない。第 2 段は ADR 0016 の 2-2 の表のとおり）。新しい Master Key で Account Key を包み直し、送る前に開けることを確かめる
-- **復旧キーは使い捨て**：同じ要求の中で新しい復旧キーを作って包み、古いものと置き換える。使った復旧キーを残すと、印刷した紙を見た人が、次の忘れたときまで使い続けられるため。新しい復旧キーは、完了のあとに一度だけ出す（4 の作る手順と同じ画面）。利用者が控える前に画面を閉じても、復旧はもう済んでいるので、「新しい復旧キーを控えないと、次にパスワードを忘れたときに使えません」と出し、設定の画面から作り直せるようにする
-- **完了**：`POST /auth/recovery/complete`（本文は `{ "recovery_id", "recovery_secret", "new_auth_key", "master_kdf", "expected_generation", "wrapped_account_key", "account_key_id", "new_recovery": { "recovery_key_id", "recovery_wrapped_account_key", "recovery_auth_key" } }`）。サーバは、新しい検証子を書き込みのロックの前に計算し（ADR 0016 の 2-4）、1 つのトランザクションで次を行う
-  1. 復旧が有効（10 分で切れる、1 回だけ）で、検証子が始めたときのまま（`recovery_key_id` が同じ）かを確かめる
-  2. ADR 0016 の 2-4 の 1〜7 のうち、本人の確かめ以外をすべて行う（検証子の層の照合、`auth_epoch` を 1 増やす、`users.wrapped_account_key` を置き換える、第 2 段のパラメータを書いて世代を 1 増やす、すべてのセッションと保留中のログインを失効させる、WAL の切り詰め待ちを記録する）。版 2 では Vault のラップは変わらない
-  3. 復旧キーの列を新しいものに置き換え、`recovery_used_at` と `recovery_used_device` を書く
+- **復旧キーは使い捨て**：`complete` で、今の復旧キーの列（と保留の列）を NULL にする。使った復旧キーを残すと、印刷した紙を見た人が、次の忘れたときまで使い続けられるため。新しい復旧キーは、`complete` の中では作らず、完了のあとの画面で 4 の手順（`PUT` と `confirm`）で作らせる。クライアントは新しいパスワードの Auth Key をまだメモリに持っているので、`current_auth_key` に使える。控える前に画面を閉じても、復旧キーが無い状態がはっきりするだけで、誰も知らないキーがサーバに残ることは無い。設定の画面は「復旧キーがありません」と出して作るよう促す
+- **完了**：`POST /auth/recovery/complete`（本文は `{ "recovery_id", "recovery_secret", "new_auth_key", "master_kdf", "expected_generation", "wrapped_account_key", "account_key_id" }`）。認証なしで呼べるので、サーバはまず軽い照合（`recovery_secret` のハッシュ、期限、2 つ目の要素を通したか）を行い、通ってから新しい検証子の Argon2id を、書き込みのロックの前に計算する（ADR 0016 の 2-4）。計算は、ADR 0016 の 1-2 の登録と同じく、ログインのための枠を空けておく同時実行の上限に入れる。そのあと 1 つのトランザクションで次を行う
+  1. 試みが有効（期限内、未使用）で、`recovery_key_id`・`account_key_id`・`auth_epoch` が始めたときのままかを確かめる。本文の `account_key_id` が `users.account_key_id` と `users.recovery_account_key_id` の両方と同じで、`key_hierarchy` が 2 かを確かめる（違えば 409 `account_key_changed`）。この時点のパスキーの数を数え、1 以上なのに 2 つ目の要素を通していなければ断る（ADR 0016 の 2-5 の最後の項と同じく、要るかどうかを確定のトランザクションの中で決める）
+  2. ADR 0016 の 2-4 の 1〜7 のうち、本人の確かめと Vault のラップに関わるもの以外を行う（検証子の層の照合、`auth_epoch` を 1 増やす、`users.wrapped_account_key` を置き換える、第 2 段のパラメータを書いて世代を 1 増やす、すべてのセッションと保留中のログインを失効させる、WAL の切り詰め待ちを記録する）。版 2 では Vault のラップは変わらないので、ADR 0016 の 2-4 の 2 の Vault の集合の照合と 409 `rotation_pending` は行わない。パスワードを忘れた利用者は、保留中のローテーション（ADR 0013）を確定も取りやめもできないため。保留中のローテーションは、Vault Key を Account Key でラップしているので、Master Key の世代が変わっても続けられる（ADR 0012 の 5-2 の照合を、版 2 では Master Key の世代に結び付けない。ADR 0017 の 1 に足す注記として、実装の前に直す）
+  3. 復旧キーの列と保留の列を NULL にし、`recovery_used_at` と `recovery_used_device` を書く。`used_recovery_code_hash` があれば、その復旧コード（ADR 0015 の 5）を消す。試みの行を消す。`LoginLimiter` のそのメールアドレスの記録をリセットする（ADR 0015 の 4 のリセットの時点に合わせる）
   4. 新しいセッションを作り、トークンを返す（`second_factor_at` は、2 つ目の要素を通したときに入れる）
-- **途中で止まったとき**：完了のコミットの前なら、何も変わっていない（古いパスワードはまだ忘れたまま、復旧キーも使える）。コミットのあと応答を受け取れなかったら、新しいパスワードでログインし直す。新しい復旧キーは受け取れていないので、設定の画面で作り直す
+- **途中で止まったとき**：完了のコミットの前なら、何も変わっていない（古いパスワードはまだ忘れたまま、復旧キーも使える）。コミットのあと応答を受け取れなかったら、新しいパスワードでログインし直し、設定の画面で復旧キーを作る
 - **CLI**：`serk login` の 401 の案内（ADR 0016 の 4-1）に、WebUI の復旧の画面を足す。CLI からは復旧しない。復旧したあとは、CLI もログインし直しになる（すべてのセッションを失効させるため）
 
 ### 6. 使ったことを知らせる
 
-serk はメールを送らない（ADR 0016 の 3-1）。サーバに記録し、ログインしたクライアントが出す。
+serk はメールを送らない（ADR 0016 の 3-1）。サーバに記録し、クライアントが出す。攻撃者が復旧したときは、本来の利用者は新しいパスワードを知らず、ログインできない。そこで、ログインのあとの知らせに加えて、失効したセッションを持っていた端末にも知らせる。
 
 - `GET /account`（ADR 0016 の 3-3）の応答に `recovery_used_at` と `recovery_used_device` を足す
-- WebUI・CLI・拡張は、ログインしたあと、まだこの端末で知らせていない `recovery_used_at` があれば、「<日時> に <端末の名前> から、復旧キーでマスターパスワードが再設定されました。心当たりが無ければ、すぐにパスワードを変え、復旧キーを作り直してください」と出す。知らせた時刻は、ADR 0016 の 3-3 の確認済みの版番号と同じく `account_id` を鍵にして端末に残す
+- **ログインできる人への知らせ**：WebUI・CLI・拡張は、ログインしたあと、まだこの端末で知らせていない `recovery_used_at` があれば、「<日時> に <端末の名前> から、復旧キーでマスターパスワードが再設定されました」と出す。知らせた時刻は、ADR 0016 の 3-3 の確認済みの版番号と同じく `account_id` を鍵にして端末に残す
+- **失効したセッションを持っていた端末への知らせ**：復旧で失効させたセッション（`sessions.revoked_reason = recovery`、`revoked_at`）のアクセストークンやリフレッシュトークンを後から出した端末には、401 に `{"error": "session_revoked", "reason": "recovery", "at": <時刻>}` を返す。トークンを持っていた端末にだけ見えるので、アカウントの有無は漏れない。端末は、パスワードを聞く前に「<日時> に、復旧キーでこのアカウントのマスターパスワードが再設定されました。あなたがしたのでなければ、アカウントは乗っ取られています。サーバの管理者に連絡してください」と出す。乗っ取られたとき、利用者は自分でパスワードを変えられないので、案内は実際にできることにする。管理者は、ADR 0016 の 4-2 のサブコマンドでアカウントを消せる
+- 失効の理由は、パスワードの変更（ADR 0016 の 2-4）でも同じ形で `password_changed` を返す（ほかの端末が、なぜログインし直しになったかを知るため）
 - 復旧ではすべてのセッションを失効させるので、ほかの端末は次の要求でログインし直しになり、そのときにこの知らせを見る
 - セッションの一覧に、復旧で作ったセッションを `login_method = recovery_key` として出す（ADR 0017 の `sessions.login_method`）
 
