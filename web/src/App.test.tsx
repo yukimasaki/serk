@@ -143,6 +143,8 @@ describe("App", () => {
     server.signupsAllowed = false;
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    expect(screen.getByRole("status")).toHaveTextContent("確認中…");
+    expect(screen.getByRole("button", { name: "ログイン" })).toBeEnabled();
     expect(await screen.findByText("このサーバはアカウントの登録を受け付けていません。")).toBeInTheDocument();
     expect(screen.queryByLabelText("マスターパスワード")).not.toBeInTheDocument();
     expect(screen.queryByTestId("secret-key")).not.toBeInTheDocument();
@@ -175,7 +177,7 @@ describe("App", () => {
     const before = checks();
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
     expect(screen.getByLabelText("マスターパスワード")).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    fireEvent.click(screen.getByRole("button", { name: "確認中…" }));
     const shown = (await screen.findByTestId("secret-key")).textContent;
     expect(checks() - before).toBe(1);
     await act(async () => {

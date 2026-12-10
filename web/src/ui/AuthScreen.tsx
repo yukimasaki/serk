@@ -318,6 +318,9 @@ function RegisterFlow({
       <section className={formClass} aria-labelledby={titleId} aria-busy="true">
         <FormTitle id={titleId}>アカウントを作成</FormTitle>
         {messages}
+        <p role="status" className="text-body-large text-on-surface-variant">
+          確認中…
+        </p>
         <FormActions
           alt={
             <Button type="button" variant="text" onClick={onSwitch}>
@@ -423,7 +426,7 @@ function RegisterFlow({
         }
       >
         <Button type="submit" className="w-full" disabled={preparing}>
-          次へ
+          {preparing ? "確認中…" : "次へ"}
         </Button>
       </FormActions>
     </form>
