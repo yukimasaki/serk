@@ -66,7 +66,7 @@ export function App({ forgot = false }: { forgot?: boolean } = {}) {
         setNotice(revocation?.reason === "recovery"
           ? `${new Date(revocation.at).toLocaleString("ja-JP")} に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。`
           : revocation?.reason === "password_changed"
-            ? "マスターパスワードが変更されました。ログインし直してください。"
+            ? `${new Date(revocation.at).toLocaleString("ja-JP")} に、マスターパスワードが変更されました。`
             : "セッションの有効期限が切れました。");
       }),
     [api, session],
