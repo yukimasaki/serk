@@ -211,7 +211,7 @@ function NewVaultForm({ onCreate }: { onCreate: (name: string, sensitive: boolea
   };
   return (
     <form className="mt-2 flex flex-col gap-2 px-1" onSubmit={submit}>
-      <TextField label="Vault 名" required autoFocus value={name} onChange={(e) => setName(e.target.value)} />
+      <TextField label="Vault 名" required autoFocus spellCheck={false} value={name} onChange={(e) => setName(e.target.value)} />
       <SensitiveCheckbox id={sensitiveId} checked={sensitive} onChange={setSensitive} />
       <div className="flex gap-2">
         <Button type="submit" size="sm" disabled={busy || name.trim() === ""}>

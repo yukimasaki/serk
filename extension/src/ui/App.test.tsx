@@ -128,6 +128,20 @@ describe("App", () => {
     expect(await screen.findByRole("list", { name: "Vault" })).not.toHaveTextContent("高機密");
   });
 
+  it("ログインとロックの解除の画面の入力欄は、どれもスペルチェックを無効にする（#221）", async () => {
+    for (const v of [view({}), view({ status: "locked", email: "user@example.com" })]) {
+      const b = bridge(() => ({ ok: true, view: v }));
+      const { container, unmount } = render(<App bridge={b} />);
+      await screen.findByLabelText("マスターパスワード");
+      const fields = [...container.querySelectorAll<HTMLElement>("input, textarea")].filter(
+        (el) => !(el instanceof HTMLInputElement && el.type === "checkbox"),
+      );
+      expect(fields.length).toBeGreaterThan(0);
+      expect(fields.filter((el) => el.getAttribute("spellcheck") !== "false")).toEqual([]);
+      unmount();
+    }
+  });
+
   it("ロック中は、Secret Key を置いていればマスターパスワードだけを聞く", async () => {
     const b = bridge(() => ({ ok: true, view: view({ status: "locked", email: "user@example.com", secretKeyStored: true }) }));
     render(<App bridge={b} />);

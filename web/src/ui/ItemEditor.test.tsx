@@ -204,3 +204,22 @@ describe("ItemEditor の知らない欄（#143）", () => {
     expect(saved.sections[0]!.fields[0]).toMatchObject({ value: "t", expires_at: "2027-01-01" });
   });
 });
+
+describe("ItemEditor のスペルチェック（#221）", () => {
+  it("文字を入れる欄（タイトル・セクション名・フィールドの名前と値・タグ・メモ）は、どれもスペルチェックを無効にする", () => {
+    renderEditor(vi.fn());
+    fireEvent.change(screen.getByLabelText("種類"), { target: { value: "login" } });
+    // 複数行のフィールドとセクションも足し、textarea と input の両方を並べて調べる。
+    fireEvent.change(screen.getByLabelText("フィールド 1 の種類"), { target: { value: "multiline" } });
+    fireEvent.click(screen.getByRole("button", { name: "セクションを追加" }));
+    const fields = [...document.querySelectorAll<HTMLElement>("input, textarea")].filter(
+      (el) => !(el instanceof HTMLInputElement && ["checkbox", "radio", "hidden", "file"].includes(el.type)),
+    );
+    expect(fields.some((el) => el instanceof HTMLTextAreaElement)).toBe(true);
+    expect(fields.length).toBeGreaterThanOrEqual(8);
+    const missing = fields
+      .filter((el) => el.getAttribute("spellcheck") !== "false")
+      .map((el) => el.getAttribute("aria-label") ?? el.id);
+    expect(missing).toEqual([]);
+  });
+});
