@@ -20,12 +20,12 @@ use zeroize::Zeroizing;
 
 use crate::agent::{self, AgentError, Caller, Link};
 use crate::api::{
-    ApiError, Authed, Client, LoginOutcome, MasterKdfState, PendingLogin, PollOutcome, VaultRewrap,
-    normalize_server,
+    AccountKeyRewrap, ApiError, Authed, Client, LoginOutcome, MasterKdfState, PendingLogin,
+    PollOutcome, VaultRewrap, normalize_server,
 };
 use crate::keyring;
 use crate::keys::{self, Keys, LocalKeys};
-use crate::masterkdf::{self, Masters};
+use crate::masterkdf::{self, Masters, WrapKey};
 use crate::prompt::Prompter;
 use crate::secret_key;
 use crate::state::{
@@ -354,12 +354,14 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
     account.ensure_logged_in()?;
     match account.mode {
         Mode::Keyring => {
-            let masters = keyring_masters(account)?;
             // 同期で、ほかの端末が切り替えた世代を取り込んでいるかもしれない（ディスクを読み直す）。
-            let newest = ctx
+            let disk = ctx
                 .home
                 .load_account()?
-                .map_or_else(|| account.newest_known(), |a| a.newest_known());
+                .filter(|d| d.tag == account.tag)
+                .unwrap_or_else(|| account.clone());
+            let masters = keyring_masters(&disk)?;
+            let newest = disk.newest_known();
             let stale = masters.get(newest.generation).is_none();
             Ok(Keys::Local(
                 LocalKeys::from_masters(masters)
@@ -401,11 +403,12 @@ pub(crate) fn read_secret_key(ctx: &Ctx) -> anyhow::Result<SecretKey> {
     )
 }
 
-/// 鍵束の Master Key（世代ごと）。
+/// 鍵束の Master Key（世代ごと）と、`account` の `kdf_known` に控えた版 2 の世代の Account Key
+/// （ADR 0017 の 1。鍵束には Account Key を置かず、控えから開き直す）。
 fn keyring_masters(account: &Account) -> anyhow::Result<Masters> {
     let raw = keyring::get(&keyring::name(&account.tag, MASTER))?
         .context("ロックされています。`serk unlock` を実行してください")?;
-    Masters::decode(&raw)
+    Masters::decode(&raw)?.with_account_keys(account)
 }
 
 /// 第 1 段を計算する。コストを範囲で検査してから導出する（ADR 0012 の 4 節）。
@@ -854,7 +857,9 @@ pub(crate) const SWITCH_BODY_LIMIT: usize = 4 * 1024 * 1024;
 ///
 /// 1. 目標を範囲で検査する。今の値より低い目標では切り替えない
 /// 2. 最後のページまで同期し、新しいソルトと目標のコストで新しい Master Key を導出する
-/// 3. 全 Vault の Vault Key を新しい Master Key でラップし直し、取り出して確かめる
+/// 3. 全 Vault の Vault Key を新しい Master Key でラップし直し、取り出して確かめる。鍵の階層の版 2 の
+///    アカウントでは、Vault のラップは送らず、Account Key を新しい Master Key で包み直して送る
+///    （ADR 0017 の 1。一時保存は使わない）
 /// 4. 候補を `account.json` に書いてから送る。成功したら候補を `kdf_known` に移す
 /// 5. 409 でコミットされなかったら、候補を捨ててサーバの値を取り直し（ほかの端末が先に切り替えて
 ///    いれば追従する）、やり直す。保留中の Vault Key のローテーションがあれば、片付けてからやり直す
@@ -895,9 +900,10 @@ pub(crate) fn upgrade_master_kdf(
         let new_master = first
             .master_key_v2(&params)
             .map_err(|e| anyhow::anyhow!("鍵を導出できません: {e}"))?;
-        let rewraps = rewrap_vaults(home, &masters, &new_master, &cache)?;
-        let dto = masterkdf::dto_of(&params);
         let expected = state.master_key_generation;
+        let (rewraps, account_key) =
+            rewrap_for_new_master(home, &masters, expected, &new_master, &cache)?;
+        let dto = masterkdf::dto_of(&params);
         // 送る前に候補を書く（送ったあとに落ちても、次の解錠で候補を試せる）。旧い世代は残す。
         home.update_master_kdf(|a| {
             a.kdf_candidate = Some(KdfCandidate {
@@ -910,7 +916,15 @@ pub(crate) fn upgrade_master_kdf(
         if let Some(hook) = BEFORE_SWITCH.with(|h| h.borrow_mut().take()) {
             hook();
         }
-        match send_switch(home, &account, expected, &dto, &rewraps, body_limit) {
+        match send_switch(
+            home,
+            &account,
+            expected,
+            &dto,
+            &rewraps,
+            account_key.as_ref(),
+            body_limit,
+        ) {
             Ok(generation) => {
                 anyhow::ensure!(
                     generation == expected + 1,
@@ -918,10 +932,11 @@ pub(crate) fn upgrade_master_kdf(
                 );
                 home.update_master_kdf(|a| {
                     a.kdf_known = a.known_generations();
-                    a.kdf_known.push(KnownMasterKdf {
+                    a.kdf_known.push(new_generation(
                         generation,
-                        master_kdf: Some(dto.clone()),
-                    });
+                        dto.clone(),
+                        account_key.as_ref(),
+                    ));
                     a.kdf_known.sort_by_key(|x| std::cmp::Reverse(x.generation));
                     a.kdf_candidate = None;
                     Ok(())
@@ -950,8 +965,12 @@ pub(crate) fn upgrade_master_kdf(
                 match code.as_deref() {
                     // コミットされなかった。サーバの値を取り直す（候補は捨てる）。
                     Some(
-                        "master_key_changed" | "kdf_up_to_date" | "kdf_target_changed"
-                        | "version_conflict",
+                        "master_key_changed"
+                        | "kdf_up_to_date"
+                        | "kdf_target_changed"
+                        | "version_conflict"
+                        | "key_hierarchy_changed"
+                        | "account_key_changed",
                     ) => {}
                     Some("rotation_pending") => {
                         // 保留中の Vault Key のローテーションは、この端末からは終えも取りやめもしない
@@ -983,6 +1002,48 @@ pub(crate) fn refresh_master_kdf(home: &Home) -> anyhow::Result<MasterKdfState> 
     let state = with_api(home, &account, |api| api.master_kdf())?;
     masterkdf::reconcile(home, &state)?;
     Ok(state)
+}
+
+/// Master Key を変える確定（第 2 段の切り替え・パスワードの変更）で送るもの。`expected` の世代が
+/// 版 1 なら、全 Vault の Vault Key を新しい Master Key でラップし直したもの（[`rewrap_vaults`]）。
+/// 版 2 なら、Vault のラップは空にし、その世代の Account Key を新しい Master Key で包み直したもの
+/// （ADR 0017 の 1。Vault Key は Account Key でラップしてあり、Master Key が変わっても変わらない）。
+pub(crate) fn rewrap_for_new_master(
+    home: &Home,
+    masters: &Masters,
+    expected: i64,
+    new_master: &MasterKey,
+    cache: &Cache,
+) -> anyhow::Result<(Vec<VaultRewrap>, Option<AccountKeyRewrap>)> {
+    match masters.wrap_key(expected)? {
+        Some(WrapKey::Account { id, key }) => Ok((
+            Vec::new(),
+            Some(masterkdf::rewrap_account_key(new_master, id, key)?),
+        )),
+        Some(WrapKey::Master { .. }) => {
+            Ok((rewrap_vaults(home, masters, new_master, cache)?, None))
+        }
+        None => Err(anyhow::anyhow!(
+            "サーバの今の世代（{expected}）の鍵がありません。`serk unlock` で解錠し直してください"
+        )),
+    }
+}
+
+/// 確定した Master Key の世代の、`account.json` に控える形（版 2 なら、送った Account Key の控えを付ける）。
+pub(crate) fn new_generation(
+    generation: i64,
+    dto: MasterKdfDto,
+    account_key: Option<&AccountKeyRewrap>,
+) -> KnownMasterKdf {
+    match account_key {
+        Some(a) => KnownMasterKdf::v2(
+            generation,
+            dto,
+            a.account_key_id.clone(),
+            a.wrapped_account_key.clone(),
+        ),
+        None => KnownMasterKdf::v1(generation, Some(dto)),
+    }
 }
 
 /// 全 Vault の Vault Key を新しい Master Key でラップし直し、送る前に取り出して確かめる
@@ -1046,12 +1107,14 @@ pub(crate) fn split_rewraps(
 }
 
 /// 切り替えを送る。1 つの本文に収まらなければ、先のまとまりを預けてから、最後のまとまりで確定する。
+/// 版 2（`account_key` がある）では Vault のラップが無いので、預けずに確定だけを送る。
 fn send_switch(
     home: &Home,
     account: &Account,
     expected: i64,
     dto: &MasterKdfDto,
     rewraps: &[VaultRewrap],
+    account_key: Option<&AccountKeyRewrap>,
     limit: usize,
 ) -> anyhow::Result<i64> {
     let chunks = split_rewraps(rewraps, limit)?;
@@ -1062,7 +1125,7 @@ fn send_switch(
         })?;
     }
     with_api(home, account, |api| {
-        api.switch_master_kdf(expected, dto, last)
+        api.switch_master_kdf(expected, dto, last, account_key)
     })
 }
 
@@ -1365,15 +1428,16 @@ fn is_missing_key(e: &anyhow::Error) -> bool {
     )
 }
 
-/// 書き込みに使う Master Key：サーバの今の世代（手元の最も新しい世代）の鍵と、世代ごとの鍵の組。
+/// 書き込みに使う鍵：サーバの今の世代（手元の最も新しい世代）と、世代ごとの鍵の組。
 pub struct CurrentMaster {
     pub generation: i64,
     pub masters: Masters,
 }
 
 impl CurrentMaster {
-    pub fn key(&self) -> anyhow::Result<&MasterKey> {
-        self.masters.get(self.generation).context(
+    /// 今の世代で Vault Key を包む鍵（版 1 は Master Key、版 2 は Account Key。ADR 0017 の 1）。
+    pub fn wrap_key(&self) -> anyhow::Result<WrapKey<'_>> {
+        self.masters.wrap_key(self.generation)?.context(
             "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してください",
         )
     }
@@ -1388,9 +1452,10 @@ pub fn master_key(
 ) -> anyhow::Result<CurrentMaster> {
     account.ensure_logged_in()?;
     // 同期で取り込んだ世代を含める（ディスクを読み直す）。
-    let generation = ctx.home.account()?.newest_known().generation;
+    let disk = ctx.home.account()?;
+    let generation = disk.newest_known().generation;
     let masters = match account.mode {
-        Mode::Keyring => keyring_masters(account)?,
+        Mode::Keyring => keyring_masters(&disk)?,
         Mode::Agent => {
             let mut link = link_for(ctx, account)?;
             agent_master(ctx, &mut link, account, cache.clone(), false)?.1
@@ -1400,7 +1465,7 @@ pub fn master_key(
         generation,
         masters,
     };
-    current.key()?;
+    current.wrap_key()?;
     Ok(current)
 }
 
