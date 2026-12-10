@@ -17,6 +17,7 @@ import {
   ApiClient,
   ApiError,
   MalformedResponseError,
+  type KdfCost,
   type KdfParams,
   type MasterKdf,
   type RotationPiece,
@@ -266,7 +267,7 @@ export function newSecretKey(): string {
 export async function checkSignupsOpen(
   api: ApiClient,
   { signal, timeoutMs = SIGNUPS_CHECK_TIMEOUT_MS }: { signal?: AbortSignal; timeoutMs?: number } = {},
-): Promise<void> {
+): Promise<KdfCost | null> {
   // 応答が返らないまま待ち続けると、利用者は登録の画面でやり直せない。時間で切り、通信も中止する
   // （残った通信が同じオリジンの接続の枠を使い続けないように）。呼び出し元の中止（画面を離れた）にも従う。
   const controller = new AbortController();
@@ -279,7 +280,7 @@ export async function checkSignupsOpen(
     controller.abort();
   }, timeoutMs);
   try {
-    await api.registrationParams(controller.signal);
+    return await api.registrationParams(controller.signal);
   } catch (err) {
     if (timedOut) throw new UserError(SIGNUPS_CHECK_TIMEOUT);
     throw err;
@@ -292,6 +293,14 @@ export async function checkSignupsOpen(
 /** 登録できるかの確かめを待つ上限。 */
 export const SIGNUPS_CHECK_TIMEOUT_MS = 15_000;
 const SIGNUPS_CHECK_TIMEOUT = "サーバから応答がありません。しばらくしてからやり直してください。";
+
+/**
+ * 登録の第 2 段の目標が、serk-core の範囲に入っているかを確かめる（ADR 0012 の 2-2）。範囲の外なら
+ * `UserError`。WASM を読み込んだあとに呼ぶ。
+ */
+export function checkRegistrationTarget(target: KdfCost | null): void {
+  if (target !== null && (!isCost(target) || !costChecks().master(target))) throw new UserError(COST_OUT_OF_RANGE);
+}
 
 /** 登録を閉じたサーバの断り（403 `registration_closed`）か。 */
 export function isRegistrationClosed(err: unknown): boolean {
@@ -355,7 +364,7 @@ async function registerOnce(
     await loadWasm();
     let masterKdf: MasterKdf | null = null;
     if (target !== null) {
-      if (!isCost(target) || !costChecks().master(target)) throw new UserError(COST_OUT_OF_RANGE);
+      checkRegistrationTarget(target);
       masterKdf = {
         memory_kib: target.memory_kib,
         iterations: target.iterations,

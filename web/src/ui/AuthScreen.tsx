@@ -8,6 +8,7 @@ import { ApiError, type ApiClient } from "../api/client";
 import { loadWasm } from "../wasm";
 import {
   VaultSession,
+  checkRegistrationTarget,
   checkSignupsOpen,
   describeAuthError,
   isRegistrationClosed,
@@ -208,8 +209,6 @@ function RegisterFlow({
   const [confirm, setConfirm] = useState("");
   const [secretKey, setSecretKey] = useState<string | null>(null);
   const [stored, setStored] = useState(false);
-  /** 登録を一度でも送った。 */
-  const [attempted, setAttempted] = useState(false);
   /**
    * 登録されたかどうかが分からない失敗（通信の失敗・サーバのエラー）があった。この Secret Key で
    * 登録が済んでいるかもしれないので、入力画面に戻して Secret Key を作り直させない。
@@ -273,9 +272,11 @@ function RegisterFlow({
     setPreparing(true);
     try {
       // Secret Key を作る前に、登録できるかを確かめ直す（画面を開いたあとに閉じられたときのため）。
-      await checkSignupsOpen(api, { signal: unmounted.current.signal });
+      const target = await checkSignupsOpen(api, { signal: unmounted.current.signal });
       if (unmounted.current.signal.aborted) return;
       await loadWasm();
+      // 第 2 段の目標がこの端末で扱える範囲かも、Secret Key を作る前に確かめる（登録の直前にも確かめ直す）。
+      checkRegistrationTarget(target);
       setSecretKey(newSecretKey());
     } catch (err) {
       if (isRegistrationClosed(err)) setSignups("closed");
@@ -291,8 +292,9 @@ function RegisterFlow({
     if (!secretKey) return;
     setBusy(true);
     setError(null);
-    const retry = attempted;
-    setAttempted(true);
+    // 前の試みの結果が分からないときだけ、409 を「前回の登録が済んでいたかもしれない」と読む
+    // （送る前に失敗した試みや、断られたと分かっている試みのあとの 409 は、ほかのアカウントの重複）。
+    const retry = uncertain;
     try {
       await registerAccount(api, email.trim(), password, secretKey);
       setPassword("");
@@ -388,7 +390,6 @@ function RegisterFlow({
                 onClick={() => {
                   setSecretKey(null);
                   setStored(false);
-                  setAttempted(false);
                   setError(null);
                 }}
               >

@@ -526,8 +526,10 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     let client = Client::new(&server);
     // 登録を閉じたサーバ（403 `registration_closed`）なら、パスワードを聞く前、Secret Key を作る前に
     // 止める。控えた Secret Key が使えないまま残らないように（ADR 0016 の 1-1）。第 2 段の目標は
-    // 登録の直前に取り直すので、ここでは登録できるかだけを見る。
-    client.registration_params().map_err(api_error)?;
+    // 登録の直前に取り直すが、範囲の外の目標なら、ここで止める（登録の直前にも確かめ直す）。
+    if let Some(t) = client.registration_params().map_err(api_error)? {
+        masterkdf::check_master(&t.cost())?;
+    }
     let mode = choose_mode(args.no_agent);
     let agent = prepare_agent(ctx, mode)?;
     let password = read_password(ctx, true)?;

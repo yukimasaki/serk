@@ -498,7 +498,13 @@ impl Client {
             other => other?,
         };
         // 目標の欄が無い応答（空のオブジェクトなど）は、明示の `null`（目標なし）と区別して断る。
-        let params: RegistrationParams = serde_json::from_slice(&body)
+        // serde は配列（`[null]`）も構造体として読むので、先に JSON のオブジェクトであることを確かめる。
+        let value: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| ApiError::Malformed("registration-params"))?;
+        if !value.is_object() {
+            return Err(ApiError::Malformed("registration-params"));
+        }
+        let params: RegistrationParams = serde_json::from_value(value)
             .map_err(|_| ApiError::Malformed("registration-params"))?;
         params
             .master_kdf_target
@@ -1076,6 +1082,8 @@ mod tests {
         let (_rt, url) = serve_registration_params(StatusCode::OK, r#"{"master_kdf_target":null}"#);
         assert_eq!(Client::new(&url).registration_params().unwrap(), None);
         let (_rt, url) = serve_registration_params(StatusCode::NOT_FOUND, "<html>404</html>");
+        assert!(Client::new(&url).registration_params().is_err());
+        let (_rt, url) = serve_registration_params(StatusCode::OK, "[null]");
         assert!(Client::new(&url).registration_params().is_err());
         let (_rt, url) = serve_registration_params(StatusCode::OK, "{}");
         assert!(matches!(
