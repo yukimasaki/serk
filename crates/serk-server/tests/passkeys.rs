@@ -1502,3 +1502,154 @@ async fn approving_clears_earlier_second_factor_failures() {
     assert_eq!(res.status, StatusCode::NO_CONTENT);
     assert_eq!(failures().await.unwrap(), None);
 }
+
+/// データを読めなくしうる操作（Vault の完全な削除、全 Vault のラップの置き換え）は、パスキーのある
+/// アカウントでは step-up を求める（#193）。
+/// `If-Match: "1"` を付けて送り、状態と本文を返す。
+async fn send_raw(
+    app: &TestApp,
+    token: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, String) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::IF_MATCH, "\"1\"");
+    let body = match body {
+        Some(v) => {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let res = app
+        .router
+        .clone()
+        .oneshot(req.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// 取り消せない操作：Vault の削除、アイテムの完全な削除、鍵のローテーションの開始と確定（#193、#199）。
+/// 存在しない Vault に送るので、step-up を通れば 404 になる。
+async fn destructive(app: &TestApp, token: &str) -> Vec<(&'static str, (StatusCode, String))> {
+    let envelope = "v1:xchacha20poly1305:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA";
+    let begin = json!({
+        "key_epoch": 2,
+        "wrapped_key": envelope,
+        "encrypted_metadata": envelope,
+        "master_key_generation": 0,
+    });
+    let commit = json!({ "rotation_id": "r-missing" });
+    vec![
+        (
+            "vault delete",
+            send_raw(
+                app,
+                token,
+                Method::DELETE,
+                "/api/v1/vaults/v-missing?sync_cursor=0",
+                None,
+            )
+            .await,
+        ),
+        (
+            "item purge",
+            send_raw(
+                app,
+                token,
+                Method::DELETE,
+                "/api/v1/vaults/v-missing/items/i-missing?purge=true",
+                None,
+            )
+            .await,
+        ),
+        (
+            "rotation begin",
+            send_raw(
+                app,
+                token,
+                Method::POST,
+                "/api/v1/vaults/v-missing/rotation",
+                Some(begin),
+            )
+            .await,
+        ),
+        (
+            "rotation commit",
+            send_raw(
+                app,
+                token,
+                Method::POST,
+                "/api/v1/vaults/v-missing/rotation/commit",
+                Some(commit),
+            )
+            .await,
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn destructive_operations_need_a_step_up_with_passkeys() {
+    let app = app().await;
+    let (c, token) = signup(&app, "d1@example.com").await;
+    let mut key = SoftPasskey::new(true);
+    register_passkey(&app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
+    forget_second_factor(&app).await;
+
+    let switch = json!({
+        "expected_generation": 0,
+        "master_kdf": { "memory_kib": 8, "iterations": 1, "parallelism": 1, "salt": "AAAAAAAAAAAAAAAAAAAAAA" },
+        "vaults": [],
+    });
+    for (what, (status, raw)) in destructive(&app, &token).await {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {raw}");
+        assert!(raw.contains("step_up_required"), "{what}: {raw}");
+    }
+    let res = app
+        .post("/api/v1/account/master-kdf", &token, switch.clone())
+        .await;
+    assert_eq!(res.body["error"], "step_up_required", "{}", res.raw);
+    // ゴミ箱へ移す削除と、ローテーションの取りやめには求めない（取り消せる・確定できないものを残さない）。
+    for (what, (status, raw)) in [
+        (
+            "item delete",
+            send_raw(
+                &app,
+                &token,
+                Method::DELETE,
+                "/api/v1/vaults/v-missing/items/i-missing",
+                None,
+            )
+            .await,
+        ),
+        (
+            "rotation abort",
+            send_raw(
+                &app,
+                &token,
+                Method::DELETE,
+                "/api/v1/vaults/v-missing/rotation",
+                None,
+            )
+            .await,
+        ),
+    ] {
+        assert!(!raw.contains("step_up_required"), "{what}: {status} {raw}");
+    }
+
+    // step-up のあとは、確かめを通って次の検査に進む。
+    let res = step_up(&app, &token, &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    for (what, (status, raw)) in destructive(&app, &token).await {
+        assert_eq!(status, StatusCode::NOT_FOUND, "{what}: {raw}");
+    }
+    let res = app.post("/api/v1/account/master-kdf", &token, switch).await;
+    assert_ne!(res.body["error"], "step_up_required", "{}", res.raw);
+}

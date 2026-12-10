@@ -94,7 +94,7 @@ pub enum Command {
     /// サーバとローカルの暗号化キャッシュを同期する。
     Sync,
     /// ログイン・解錠・キャッシュの状態を表示する。
-    Status,
+    Status(JsonArgs),
     /// Vault を一覧・作成する。
     #[command(subcommand)]
     Vault(VaultCommand),
@@ -156,6 +156,13 @@ pub struct UnlockArgs {
     pub rekey: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct JsonArgs {
+    /// 結果を JSON で出す。
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum AccountCommand {
     /// マスターパスワードを変更
@@ -178,7 +185,7 @@ pub enum AccountCommand {
 #[derive(Debug, Subcommand)]
 pub enum VaultCommand {
     /// Vault を一覧する。
-    List,
+    List(JsonArgs),
     /// Vault を作成する。
     Create {
         /// Vault の名前。
@@ -295,6 +302,9 @@ pub enum ItemCommand {
         /// ゴミ箱のアイテムを一覧する。
         #[arg(long)]
         trash: bool,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
     },
     /// アイテムを作成する（値は端末で聞くか、標準入力から読む）。
     Create {
@@ -359,6 +369,24 @@ pub enum ImportCommand {
         /// Bitwarden の既定の照合方式（設定の「既定の URI 一致検出」）。ドメイン以外に変えていたら other。
         #[arg(long, value_enum, default_value_t = import::DefaultMatch::Domain)]
         default_match: import::DefaultMatch,
+    },
+    /// 1Password から取り込む（サインイン済みの `op`、または 1PUX の書き出し）。
+    #[command(name = "1password")]
+    OnePassword {
+        /// 1Password の書き出し（.1pux）。省略すると `op`（1Password CLI）から読む。
+        file: Option<PathBuf>,
+        /// 保管庫ごとのアイテム数と、取り込めない種類の数を出す（取り込まない）。
+        #[arg(long, conflicts_with_all = ["map", "ref_map"])]
+        list: bool,
+        /// 取り込む保管庫と入れる先の Vault（`<1Password の保管庫>=<serk の Vault>`、名前か ID）。繰り返せる。
+        #[arg(long, value_name = "保管庫=VAULT")]
+        map: Vec<import::onepassword::VaultMap>,
+        /// `op://` の参照と `serk://` の参照の対応表を書き出すファイル。
+        #[arg(long, value_name = "ファイル")]
+        ref_map: Option<PathBuf>,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -477,8 +505,8 @@ fn describe(cmd: &Command) -> String {
         Command::Unlock(_) => "unlock".to_owned(),
         Command::Lock => "lock".to_owned(),
         Command::Sync => "sync".to_owned(),
-        Command::Status => "status".to_owned(),
-        Command::Vault(VaultCommand::List) => "vault list".to_owned(),
+        Command::Status(_) => "status".to_owned(),
+        Command::Vault(VaultCommand::List(_)) => "vault list".to_owned(),
         Command::Vault(VaultCommand::Create { name, .. }) => format!("vault create {name}"),
         Command::Vault(VaultCommand::Edit { vault, .. }) => format!("vault edit {vault}"),
         Command::Vault(VaultCommand::RotateKey { vault, .. }) => {
@@ -495,6 +523,7 @@ fn describe(cmd: &Command) -> String {
         },
         Command::Import(ImportCommand::Env { title, .. }) => format!("import env {title}"),
         Command::Import(ImportCommand::Bitwarden { .. }) => "import bitwarden".to_owned(),
+        Command::Import(ImportCommand::OnePassword { .. }) => "import 1password".to_owned(),
         Command::Read(a) => format!("read {}", a.reference),
         Command::Run(a) => {
             // 子のコマンドの引数には何が入るか分からないので、プログラム名だけを出す。
@@ -554,8 +583,8 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Unlock(a) => session::unlock(&ctx, a.timeout, a.rekey)?,
         Command::Lock => session::lock(&ctx)?,
         Command::Sync => session::sync_command(&ctx)?,
-        Command::Status => session::status(&ctx)?,
-        Command::Vault(VaultCommand::List) => items::vault_list(&ctx)?,
+        Command::Status(a) => session::status(&ctx, a.json)?,
+        Command::Vault(VaultCommand::List(a)) => items::vault_list(&ctx, a.json)?,
         Command::Vault(VaultCommand::Create {
             name,
             description,
@@ -588,6 +617,20 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             vault,
             default_match,
         }) => import::bitwarden(&ctx, &file, vault.as_deref(), default_match)?,
+        Command::Import(ImportCommand::OnePassword {
+            file,
+            list,
+            map,
+            ref_map,
+            json,
+        }) => import::onepassword::onepassword(
+            &ctx,
+            file.as_deref(),
+            list,
+            &map,
+            ref_map.as_deref(),
+            json,
+        )?,
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
         Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
         Command::Inject(a) => exec::inject(
@@ -660,7 +703,9 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
                 otp,
             },
         ),
-        ItemCommand::List { vault, trash } => items::item_list(ctx, vault.as_deref(), trash),
+        ItemCommand::List { vault, trash, json } => {
+            items::item_list(ctx, vault.as_deref(), trash, json)
+        }
         ItemCommand::Create { target, edit: e } => items::item_create(
             ctx,
             target.vault.as_deref(),

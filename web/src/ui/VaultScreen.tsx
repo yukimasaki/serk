@@ -16,6 +16,7 @@ import { emptyPayload, isSensitiveVault, type ItemPayload } from "../vault/types
 import { HistoryPanel } from "./HistoryPanel";
 import { ItemDetail } from "./ItemDetail";
 import { ItemEditor } from "./ItemEditor";
+import { StepUpUnavailableError } from "../api/stepUp";
 import { NoticeBar } from "./NoticeBar";
 import { SettingsPanel, type AccountExit } from "./SettingsPanel";
 import { AppShell } from "./shell/AppShell";
@@ -34,7 +35,8 @@ type Panel =
   | { kind: "settings" }
   | { kind: "import" };
 
-type Notice = { tone: "info" | "error"; text: string } | null;
+/** `relogin` は、復旧コードでログインし直す操作を添える（step-up のパスキーで確かめられなかった）。 */
+type Notice = { tone: "info" | "error"; text: string; relogin?: boolean } | null;
 
 function errorText(err: unknown): string {
   if (err instanceof UserError) return err.message;
@@ -49,12 +51,15 @@ export function VaultScreen({
   initialNotice = null,
   initialPanel = null,
   accountExit,
+  onRelogin,
 }: {
   session: VaultSession;
   snapshot: Snapshot;
   onLogout: () => void;
   /** アカウントの削除のあとの扱い（設定の画面に渡す）。 */
   accountExit?: AccountExit;
+  /** ログアウトしてから、復旧コードでログインし直す（ADR 0015 の 4）。 */
+  onRelogin?: () => void;
   /** ログインの直後に出すエラー（この端末に保存できなかった、など）。 */
   initialNotice?: string | null;
   /**
@@ -152,7 +157,7 @@ export function VaultScreen({
       if (done) setNotice({ tone: "info", text: done });
       return true;
     } catch (err) {
-      setNotice({ tone: "error", text: errorText(err) });
+      setNotice({ tone: "error", text: errorText(err), relogin: err instanceof StepUpUnavailableError });
       if (err instanceof ConflictError && from && (from.kind === "edit" || from.kind === "history")) {
         replacePanel(from, { kind: "view", vaultId: from.vaultId, itemId: from.itemId });
       }
@@ -244,7 +249,17 @@ export function VaultScreen({
             </NoticeBar>
           )}
           {notice && (
-            <NoticeBar tone={notice.tone} onDismiss={() => setNotice(null)}>
+            <NoticeBar
+              tone={notice.tone}
+              onDismiss={() => setNotice(null)}
+              action={
+                notice.relogin && onRelogin ? (
+                  <Button variant="text" size="sm" className="text-current" onClick={onRelogin}>
+                    復旧コードでログイン
+                  </Button>
+                ) : undefined
+              }
+            >
               {notice.text}
             </NoticeBar>
           )}
@@ -367,6 +382,7 @@ export function VaultScreen({
               focusPasskeys={initialPanel === "passkeys"}
               focusDelete={initialPanel === "delete"}
               accountExit={accountExit}
+              onRelogin={onRelogin}
             />
           )}
           {panel.kind === "import" && (

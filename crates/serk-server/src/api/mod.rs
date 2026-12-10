@@ -3,10 +3,12 @@
 pub mod account;
 pub mod account_key;
 pub mod auth;
+pub mod invites;
 pub mod items;
 pub mod login;
 mod page;
 pub mod passkeys;
+pub mod quota;
 pub mod rotation;
 pub mod scope;
 pub mod sync;
@@ -28,7 +30,10 @@ pub fn router() -> Router<AppState> {
         .route("/health", get(health))
         .route("/auth/register", post(auth::register))
         .route("/auth/kdf-params", post(auth::kdf_params))
-        .route("/auth/registration-params", get(auth::registration_params))
+        .route(
+            "/auth/registration-params",
+            get(auth::registration_params).post(invites::check_registration),
+        )
         .route(
             "/account/master-kdf",
             get(account::get_master_kdf)

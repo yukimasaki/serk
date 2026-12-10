@@ -10,10 +10,11 @@ import { VaultScreen } from "./ui/VaultScreen";
 import { PASSWORD_OUTCOME_UNKNOWN, type VaultSession } from "./vault/session";
 
 /**
- * アカウントの削除のために復旧コードでログインし直す（ADR 0016 の 5-1）。ログインのあとに削除の行を開く。
- * ページの中だけで持ち、保存しない。
+ * 復旧コードでログインし直す理由。ページの中だけで持ち、保存しない。
+ * - `delete`：アカウントの削除（ADR 0016 の 5-1）。ログインのあとに削除の行を開く
+ * - `relogin`：step-up のパスキーで確かめられなかった（ADR 0015 の 4）。ログインのあとは Vault の画面に戻る
  */
-type Resume = "delete" | null;
+type Resume = "delete" | "relogin" | null;
 
 export function App() {
   const api = useMemo(() => new ApiClient(), []);
@@ -25,6 +26,8 @@ export function App() {
   /** ログインのあとに戻す操作（削除のために復旧コードでログインし直すとき）。 */
   const [resume, setResume] = useState<Resume>(null);
   const [openDelete, setOpenDelete] = useState(false);
+  /** 復旧コードでログインし直すアカウントのメールアドレス（ログインの画面に入れておく）。 */
+  const [resumeEmail, setResumeEmail] = useState<string | null>(null);
   const clearLoginNotice = useCallback(() => {
     setLoginNotice(null);
     setOpenPasskeys(false);
@@ -33,13 +36,17 @@ export function App() {
   /** ログインの画面に戻した理由のうち、エラーではない知らせ（アカウントを削除した）。 */
   const [info, setInfo] = useState<string | null>(null);
   /** ログインの画面に戻す（`message` はログインの画面に出す）。 */
-  const signOut = useCallback((message: string | null, next: Resume = null, tone: "error" | "info" = "error") => {
+  const signOut = useCallback(
+    (message: string | null, next: Resume = null, tone: "error" | "info" = "error", email: string | null = null) => {
     void clipboardGuard.expire();
     setResume(next);
+    setResumeEmail(next === null ? null : email);
     setNotice(tone === "error" ? message : null);
     setInfo(tone === "info" ? message : null);
     setSession(null);
-  }, []);
+    },
+    [],
+  );
 
   useEffect(
     () =>
@@ -69,8 +76,10 @@ export function App() {
           api={api}
           notice={notice}
           info={info}
-          preferRecovery={resume === "delete"}
+          preferRecovery={resume !== null}
+          resumeEmail={resumeEmail}
           onLogin={(s, afterLogin, passkeys) => {
+            setResumeEmail(null);
             setOpenPasskeys(passkeys === true && resume === null);
             setOpenDelete(resume === "delete");
             setResume(null);
@@ -100,7 +109,7 @@ function SignedIn({
   openPasskeys: boolean;
   openDelete: boolean;
   /** アカウントの削除・結果の分からない変更のあと、ログインの画面に戻す。 */
-  onSignedOut: (message: string | null, resume?: Resume, tone?: "error" | "info") => void;
+  onSignedOut: (message: string | null, resume?: Resume, tone?: "error" | "info", email?: string | null) => void;
   /** Vault の画面を閉じた（ロックした）ら呼ぶ。ログインの直後の知らせを、ロックの解除で出し直さない。 */
   onLoginNoticeShown: () => void;
   onLogout: () => void;
@@ -150,12 +159,15 @@ function SignedIn({
       session={session}
       snapshot={snapshot}
       onLogout={logout}
+      onRelogin={() => {
+        void session.logout().finally(() => onSignedOut(null, "relogin", "error", session.email));
+      }}
       initialNotice={loginNotice}
       initialPanel={openDelete ? "delete" : openPasskeys ? "passkeys" : null}
       accountExit={{
         onDeleted: () => onSignedOut("アカウントを削除しました。", null, "info"),
         onRecoveryLogin: () => {
-          void session.logout().finally(() => onSignedOut(null, "delete"));
+          void session.logout().finally(() => onSignedOut(null, "delete", "error", session.email));
         },
         onForget: () => {
           session.forgetKeys();

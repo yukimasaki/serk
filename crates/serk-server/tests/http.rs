@@ -124,3 +124,151 @@ fn assert_owner_only(dir: &std::path::Path) {
     }
     assert!(seen >= 2, "DB と WAL があるはず");
 }
+
+async fn headers_of(req: Request<Body>) -> (StatusCode, axum::http::HeaderMap) {
+    let res = app().await.oneshot(req).await.unwrap();
+    (res.status(), res.headers().clone())
+}
+
+fn assert_common_security_headers(h: &axum::http::HeaderMap) {
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["referrer-policy"], "no-referrer");
+    assert_eq!(h["x-frame-options"], "DENY");
+    let pp = h["permissions-policy"].to_str().unwrap();
+    assert!(pp.contains("publickey-credentials-get=(self)"), "{pp}");
+    assert!(pp.contains("publickey-credentials-create=(self)"), "{pp}");
+    let csp = h["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert!(csp.contains("base-uri 'none'"), "{csp}");
+    assert!(!csp.contains("unsafe-inline"), "{csp}");
+}
+
+/// WebUI の画面（SPA の route と静的ファイル）に、WebUI の CSP とほかのセキュリティヘッダーが付く（#191）。
+#[tokio::test]
+async fn web_responses_carry_security_headers() {
+    for path in ["/", "/vaults/abc", "/login/approve"] {
+        let (status, h) = headers_of(Request::get(path).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_common_security_headers(&h);
+        assert_eq!(
+            h["content-security-policy"],
+            serk_server::security_headers::WEB_CSP
+        );
+        let csp = h["content-security-policy"].to_str().unwrap();
+        assert!(
+            csp.contains("script-src 'self' 'wasm-unsafe-eval'"),
+            "{csp}"
+        );
+        assert!(csp.contains("connect-src 'self'"), "{csp}");
+    }
+}
+
+/// API の応答（成功・404・405・JSON の誤り）に、何も読み込ませない CSP とほかのヘッダーが付く（#191）。
+#[tokio::test]
+async fn api_responses_carry_security_headers() {
+    let reqs = [
+        Request::get("/api/v1/health").body(Body::empty()).unwrap(),
+        Request::get("/api/v1/does-not-exist")
+            .body(Body::empty())
+            .unwrap(),
+        Request::delete("/api/v1/health")
+            .body(Body::empty())
+            .unwrap(),
+        Request::post("/api/v1/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from("{"))
+            .unwrap(),
+    ];
+    for req in reqs {
+        let uri = req.uri().clone();
+        let (status, h) = headers_of(req).await;
+        assert_common_security_headers(&h);
+        assert_eq!(
+            h["content-security-policy"],
+            serk_server::security_headers::API_CSP,
+            "{uri} {status}"
+        );
+    }
+}
+
+/// 静的ファイル（JavaScript）の応答にも WebUI の CSP が付く（#191）。鍵を持つ Worker は、自分の
+/// スクリプトの応答の CSP で動くので、`'wasm-unsafe-eval'` が無いと WASM を読めない。
+/// ビルドの出力はハッシュ付きの名前で、未ビルドでもテストを通すため、同じ層を掛けた route で確かめる。
+#[tokio::test]
+async fn static_script_responses_carry_web_csp() {
+    let app = axum::Router::new()
+        .route(
+            "/assets/keyring.worker-abc123.js",
+            axum::routing::get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    "self.onmessage=null;",
+                )
+            }),
+        )
+        .layer(axum::middleware::from_fn(
+            serk_server::security_headers::add,
+        ));
+    let res = app
+        .oneshot(
+            Request::get("/assets/keyring.worker-abc123.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let h = res.headers();
+    assert_eq!(h["content-type"], "text/javascript");
+    assert_common_security_headers(h);
+    assert_eq!(
+        h["content-security-policy"],
+        serk_server::security_headers::WEB_CSP
+    );
+    assert!(
+        h["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self' 'wasm-unsafe-eval'")
+    );
+}
+
+/// ビルドした WebUI（`web/dist`）の Worker のスクリプトを、本番のルーターで取る（#191）。
+/// JavaScript の型（`nosniff` で断られない）と、WASM を読むための CSP が付くこと。
+/// `web/dist` が無いときは確かめない。CI の WebUI のジョブはビルドのあとに
+/// `SERK_REQUIRE_WEB_DIST=1` で流し、無ければ失敗させる。
+#[tokio::test]
+async fn built_worker_script_carries_web_csp() {
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/dist/assets");
+    let worker = std::fs::read_dir(&assets).ok().and_then(|dir| {
+        dir.filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("keyring.worker-") && n.ends_with(".js"))
+    });
+    let Some(worker) = worker else {
+        assert!(
+            std::env::var_os("SERK_REQUIRE_WEB_DIST").is_none(),
+            "web/dist に Worker のスクリプトがありません"
+        );
+        eprintln!("web/dist が無いので、ビルドした Worker の確かめを飛ばす");
+        return;
+    };
+    let res = app()
+        .await
+        .oneshot(
+            Request::get(format!("/assets/{worker}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let h = res.headers();
+    let ct = h["content-type"].to_str().unwrap();
+    assert!(ct.contains("javascript"), "{ct}");
+    assert_common_security_headers(h);
+    assert_eq!(
+        h["content-security-policy"],
+        serk_server::security_headers::WEB_CSP
+    );
+}

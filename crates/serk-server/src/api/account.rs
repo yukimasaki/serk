@@ -25,10 +25,11 @@ use zeroize::Zeroizing;
 use crate::AppState;
 use crate::api::auth::{
     AuthUser, CostDto, MasterKdfDto, NewVerifier, TokenResponse, decode_auth_key,
-    ensure_auth_epoch, ensure_layers_current, insert_session, new_verifier, normalize_email,
+    ensure_auth_epoch, ensure_layers_current, insert_session, new_verifier, normalize_new_email,
     verify_auth_key,
 };
 use crate::api::passkeys::{ensure_session, passkey_count};
+use crate::api::quota;
 use crate::api::vaults::byte_len;
 use crate::api::{ApiJson, SecretJson, SecretJsonResponse, validate_envelope, validate_id};
 use crate::config::Argon2Cost;
@@ -101,12 +102,12 @@ pub(crate) async fn master_row<'e, E>(executor: E, user_id: i64) -> ApiResult<Ma
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    Ok(
-        sqlx::query_as(&format!("SELECT {MASTER_COLUMNS} FROM users WHERE id = ?"))
-            .bind(user_id)
-            .fetch_one(executor)
-            .await?,
-    )
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {MASTER_COLUMNS} FROM users WHERE id = ?"
+    )))
+    .bind(user_id)
+    .fetch_one(executor)
+    .await?)
 }
 
 /// `GET /account/master-kdf`：Master Key の世代、今の第 2 段のパラメータ、目標を返す。
@@ -329,6 +330,7 @@ async fn stage(
     hierarchy.validate()?;
     let attempt = attempt_id(purpose, &hierarchy)?;
     let mut tx = user.begin_write(state).await?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     // 確定と同じ照合を、預けるのと同じトランザクションで行う。遅れて届いた分（別の端末がもう
     // 切り替えた・目標が変わった）を預けて残さない。
     let current = check_switch_preconditions(
@@ -400,6 +402,8 @@ async fn stage(
             return Err(ApiError::Conflict("version_conflict"));
         }
     }
+    // 預けたラップは一時保存として数える（版 2 への切り替えは試みごとに別に残るため、#192）。
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let staged: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM master_kdf_staged_vaults
          WHERE user_id = ? AND purpose = ? AND attempt_id = ?",
@@ -654,6 +658,9 @@ pub async fn switch_master_kdf(
     req.hierarchy().validate()?;
     // Vault の作成・ラップの更新と直列にする（ADR 0012 の 5-1。どれも書き込みのロックを最初に取る）。
     let mut tx = user.begin_write(&state).await?;
+    // 全 Vault のラップを置き換えるので、パスキーのあるアカウントには step-up を求める（盗んだアクセス
+    // トークンだけで、でたらめのラップに置き換えて全データを読めなくさせない。#193、ADR 0015 の 4）。
+    ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     let generation = replace_master_key(
         &state,
         &mut tx,
@@ -796,6 +803,7 @@ async fn replace_master_key(
     }
     rewraps.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let before = quota::usage(tx, user_id).await?;
     let now = now_ms();
     for (id, data_bytes, v) in &rewraps {
         let seq = db::next_sync_seq(tx, user_id).await?;
@@ -817,6 +825,8 @@ async fn replace_master_key(
         .execute(&mut **tx)
         .await?;
     }
+    // ラップし直した鍵が大きければ、保存している量が増える（#192）。
+    quota::check(&state.settings, tx, user_id, &before).await?;
     // 版 2 への切り替えでは、同じ書き込みで版と Account Key のラップを入れる。
     let (key_hierarchy, account_key_id, wrapped_account_key) = match new_account_key {
         Some((id, wrapped)) => (2_i64, Some(id), Some(wrapped)),
@@ -952,7 +962,7 @@ pub async fn change_password(
         verifier_salt,
         cost,
         added_layers,
-    } = new_verifier(&state, new_auth_key).await?;
+    } = new_verifier(&state, new_auth_key, None).await?;
 
     let mut tx = user.begin_write(&state).await?;
     ensure_auth_epoch(
@@ -1083,15 +1093,19 @@ pub struct EmailChanged {
 /// パスワードの変更と同じ（Auth Key の照らし直し、`auth_epoch`、パスキーがあれば step-up）。
 /// セッションは失効させない。ほかのアカウントが使っていれば 409 `email_taken`。
 ///
-/// 古いメールアドレスに宛てた未使用の招待を消す決まり（3-1）は、招待（段取り 2）を入れるときに
-/// この関数に足す（招待のテーブルはまだ無い）。
+/// 同じトランザクションで、古いメールアドレスに宛てた未使用の招待を消す（3-1。招待の行にアドレスを
+/// 残さず、そのアドレスで使える招待も残さない）。
 pub async fn change_email(
     State(state): State<AppState>,
     user: AuthUser,
     SecretJson(req): SecretJson<ChangeEmail>,
 ) -> ApiResult<Json<EmailChanged>> {
-    let email = normalize_email(&req.new_email)?;
+    let email = normalize_new_email(&req.new_email)?;
     let mut tx = begin_reauthenticated(&state, &user, &req.current_auth_key).await?;
+    let old: String = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+        .bind(user.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
     let updated = sqlx::query("UPDATE users SET email = ? WHERE id = ?")
         .bind(&email)
         .bind(user.user_id)
@@ -1103,6 +1117,9 @@ pub async fn change_email(
             return Err(ApiError::Conflict("email_taken"));
         }
         Err(e) => return Err(e.into()),
+    }
+    if old != email {
+        crate::api::invites::delete_unused_for(&mut tx, &old).await?;
     }
     tx.commit().await?;
     Ok(Json(EmailChanged { email }))
@@ -1255,6 +1272,8 @@ pub async fn switch_key_hierarchy(
     };
     hierarchy.validate()?;
     let mut tx = user.begin_write(&state).await?;
+    // 第 2 段の切り替えと同じく、パスキーのあるアカウントには step-up を求める（#193）。
+    ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     let generation = replace_master_key(
         &state,
         &mut tx,

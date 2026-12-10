@@ -71,6 +71,8 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
         (Some(403), Some("registration_closed")) => {
             Some("このサーバはアカウントの登録を受け付けていません")
         }
+        (Some(403), Some("invite_invalid")) => Some("招待コードが正しくありません"),
+        (Some(403), Some("invite_required")) => Some("招待コードが必要です"),
         (Some(409), Some("master_key_changed")) => Some(
             "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してから、もう一度実行してください",
         ),
@@ -80,7 +82,19 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
         (Some(404), _) => Some(
             "サーバにありません（ほかの端末で削除された可能性があります。`serk sync` で取り直してください）",
         ),
+        (Some(409), Some("item_limit_exceeded")) => Some(
+            "アイテム数が上限に達しました。不要なアイテムを `serk item delete --purge` で完全に削除してください",
+        ),
+        (Some(409), Some("storage_limit_exceeded")) => Some(
+            "保存容量が上限に達しました。不要なアイテムを `serk item delete --purge` で完全に削除してください",
+        ),
+        (Some(409), Some("staging_limit_exceeded")) => Some(
+            "一時保存の容量が上限に達しました。途中の鍵のローテーションを `serk vault rotate-key` で、パスワードの変更を `serk account password` で完了するか、`serk vault rotate-key --abort` でキャンセルしてください",
+        ),
         (Some(413), _) => Some("アイテムが大きすぎます"),
+        (Some(403), Some("step_up_required")) => {
+            Some("この操作には、パスキーでの確認が要ります。WebUI で行ってください")
+        }
         _ => None,
     };
     match hint {
@@ -614,9 +628,32 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     // 登録を閉じたサーバ（403 `registration_closed`）なら、パスワードを聞く前、Secret Key を作る前に
     // 止める。控えた Secret Key が使えないまま残らないように（ADR 0016 の 1-1）。第 2 段の目標は
     // 登録の直前に取り直すが、範囲の外の目標なら、ここで止める（登録の直前にも確かめ直す）。
-    if let Some(t) = client.registration_params().map_err(api_error)? {
-        masterkdf::check_master(&t.cost())?;
-    }
+    //
+    // 招待制のサーバ（403 `invite_required`）では、招待コードを聞いて確かめる（ADR 0016 の 1-2）。
+    // 確かめたコードは、登録の直前の取り直しと登録にも使う。
+    let invite = match client.registration_params() {
+        Ok(target) => {
+            if let Some(t) = target {
+                masterkdf::check_master(&t.cost())?;
+            }
+            None
+        }
+        Err(ApiError::Status {
+            status: 403,
+            ref code,
+            ..
+        }) if code == "invite_required" => {
+            let code = ctx.prompter.hidden("招待コード: ")?;
+            if let Some(t) = client
+                .registration_params_with_invite(&code, &email)
+                .map_err(api_error)?
+            {
+                masterkdf::check_master(&t.cost())?;
+            }
+            Some(code)
+        }
+        Err(e) => return Err(api_error(e)),
+    };
     let mode = choose_mode(args.no_agent);
     let agent = prepare_agent(ctx, mode)?;
     let password = read_password(ctx, true)?;
@@ -639,7 +676,11 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     let mut tries = 0;
     loop {
         tries += 1;
-        let target = client.registration_params().map_err(api_error)?;
+        let target = match &invite {
+            Some(code) => client.registration_params_with_invite(code, &email),
+            None => client.registration_params(),
+        }
+        .map_err(api_error)?;
         let master_kdf = match target {
             Some(t) => {
                 masterkdf::check_master(&t.cost())?;
@@ -648,7 +689,13 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
             }
             None => None,
         };
-        match client.register(&email, &dto, master_kdf.as_ref(), &auth) {
+        match client.register(
+            &email,
+            &dto,
+            master_kdf.as_ref(),
+            &auth,
+            invite.as_deref().map(String::as_str),
+        ) {
             Ok(()) => break,
             Err(ApiError::Status {
                 status: 409,
@@ -910,9 +957,17 @@ pub(crate) fn upgrade_after_password(
     };
     if let Some(state) = state {
         if let Err(e) = upgrade_master_kdf(ctx, first, state, SWITCH_BODY_LIMIT) {
-            eprintln!(
-                "警告: 鍵導出のコストを上げられませんでした（{e:#}）。今のパラメータのまま使います。次にマスターパスワードを入力したときにやり直します"
-            );
+            // パスキーのあるアカウントで、step-up の時間を過ぎていれば断られる（#193）。利用者が頼んだ操作では
+            // ないので知らせず、次にパスキーで確かめたあとのログインでやり直す。
+            let step_up = e.chain().any(|c| {
+                c.downcast_ref::<ApiError>()
+                    .is_some_and(|a| a.code() == Some("step_up_required"))
+            });
+            if !step_up {
+                eprintln!(
+                    "警告: 鍵導出のコストを上げられませんでした（{e:#}）。今のパラメータのまま使います。次にマスターパスワードを入力したときにやり直します"
+                );
+            }
         }
     }
     // 切り替えの中の同期（追従した・やり直した）で、ディスクのキャッシュが新しくなっていることがある。
@@ -2751,38 +2806,127 @@ pub(crate) fn purge_steps(
 }
 
 /// `serk status`。
-pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
+/// `serk status` で見せる状態。文と JSON の両方をここから出す。
+pub(crate) struct StatusView {
+    account: Account,
+    session: bool,
+    unlock: UnlockState,
+    vaults: usize,
+    items: usize,
+    cursor: i64,
+}
+
+enum UnlockState {
+    Keyring {
+        unlocked: bool,
+    },
+    /// つなぐ準備（ブリッジの用意など）の失敗も、つないだあとの失敗も、理由の文で持つ。
+    Agent(Result<agent::Status, String>),
+}
+
+/// ログインしていなければ `None`。`json` のときは、ログアウトしたあと（account.json が残っている）も
+/// 鍵束やエージェントを見ずに `None` を返し、エージェントにつなぐ準備の失敗も結果に入れて返す。
+/// 文の出力では、つなぐ準備の失敗をエラーにする（終了コードで分かるように）。
+pub(crate) fn status_view(ctx: &Ctx, json: bool) -> anyhow::Result<Option<StatusView>> {
     let Some(account) = ctx.home.load_account()? else {
+        return Ok(None);
+    };
+    if json && account.logged_out {
+        return Ok(None);
+    }
+    let cache = ctx.home.load_cache()?;
+    let session = ctx.home.load_session()?.is_some();
+    let unlock = match account.mode {
+        Mode::Keyring => UnlockState::Keyring {
+            unlocked: keyring::get(&keyring::name(&account.tag, MASTER))?.is_some(),
+        },
+        Mode::Agent => UnlockState::Agent(match link_for(ctx, &account) {
+            Ok(mut link) => link.status().map_err(|e| e.to_string()),
+            Err(e) if json => Err(format!("{e:#}")),
+            Err(e) => return Err(e),
+        }),
+    };
+    Ok(Some(StatusView {
+        session,
+        unlock,
+        vaults: cache.vaults.len(),
+        items: cache.items.values().map(|m| m.len()).sum(),
+        cursor: cache.cursor,
+        account,
+    }))
+}
+
+/// `serk status --json` の形。ログインしていなければ `{"logged_in": false}` だけ。
+pub(crate) fn status_json(view: Option<&StatusView>) -> serde_json::Value {
+    let Some(v) = view else {
+        return serde_json::json!({ "logged_in": false });
+    };
+    let (method, unlocked, policy, agent_error) = match &v.unlock {
+        UnlockState::Keyring { unlocked } => ("keyring", Some(*unlocked), None, None),
+        UnlockState::Agent(Ok(s)) => (
+            "agent",
+            Some(!s.locked),
+            Some(match s.policy_trusted {
+                Some(true) => "approved",
+                Some(false) => "unapproved",
+                None => "unknown",
+            }),
+            None,
+        ),
+        UnlockState::Agent(Err(e)) => ("agent", None, None, Some(e.clone())),
+    };
+    serde_json::json!({
+        "logged_in": true,
+        "server": v.account.server,
+        "email": v.account.email,
+        "session": v.session,
+        "unlock_method": method,
+        "unlocked": unlocked,
+        "policy": policy,
+        "agent_error": agent_error,
+        "cache": {
+            "vaults": v.vaults,
+            "items": v.items,
+            "cursor": v.cursor,
+        },
+    })
+}
+
+pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
+    let view = status_view(ctx, json)?;
+    if json {
+        println!("{}", status_json(view.as_ref()));
+        return Ok(());
+    }
+    let Some(view) = view else {
         println!("ログインしていません。");
         return Ok(());
     };
-    let cache = ctx.home.load_cache()?;
-    println!("サーバ:       {}", account.server);
-    println!("アカウント:   {}", account.email);
+    println!("サーバ:       {}", view.account.server);
+    println!("アカウント:   {}", view.account.email);
     println!(
         "セッション:   {}",
-        if ctx.home.load_session()?.is_some() {
+        if view.session {
             "あり"
         } else {
             "なし（`serk login`）"
         }
     );
-    match account.mode {
-        Mode::Keyring => {
-            let unlocked = keyring::get(&keyring::name(&account.tag, MASTER))?.is_some();
+    match &view.unlock {
+        UnlockState::Keyring { unlocked } => {
             println!("解錠の方式:   この端末の鍵束（Linux）");
             println!(
                 "状態:         {}",
-                if unlocked {
+                if *unlocked {
                     "解錠中"
                 } else {
                     "ロック中"
                 }
             );
         }
-        Mode::Agent => {
+        UnlockState::Agent(status) => {
             println!("解錠の方式:   Windows のエージェント");
-            match link_for(ctx, &account)?.status() {
+            match status {
                 Ok(s) => {
                     println!(
                         "状態:         {}",
@@ -2807,9 +2951,7 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
     }
     println!(
         "キャッシュ:   Vault {} 個・アイテム {} 件（カーソル {}）",
-        cache.vaults.len(),
-        cache.items.values().map(|m| m.len()).sum::<usize>(),
-        cache.cursor
+        view.vaults, view.items, view.cursor
     );
     Ok(())
 }

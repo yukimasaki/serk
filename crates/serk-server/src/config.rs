@@ -16,6 +16,12 @@ pub const DEFAULT_ITEM_REVISION_LIMIT: u32 = 20;
 
 /// ゴミ箱の既定の保持期間（ADR 0008）。
 pub const DEFAULT_TRASH_RETENTION_DAYS: u64 = 30;
+/// アカウントごとのアイテムの数の上限の既定（#192）。ほかのパスワードマネージャから数千件を
+/// 取り込んでも十分に余る数にしてある。
+pub const DEFAULT_ACCOUNT_ITEM_LIMIT: u64 = 100_000;
+/// アカウントごとに保存できる暗号文の大きさの上限の既定（MiB、#192）。ログインのアイテムの暗号文は
+/// 1 件数 KB なので、1 万件のアイテムに履歴を 20 世代ずつ持っても収まる。
+pub const DEFAULT_ACCOUNT_STORAGE_LIMIT_MIB: u64 = 1024;
 
 /// 差分同期の削除記録の既定の保持期間（ADR 0009）。
 pub const DEFAULT_TOMBSTONE_RETENTION_DAYS: u64 = 90;
@@ -46,6 +52,10 @@ impl Config {
     /// - `SERK_BEHIND_TLS_PROXY`：`1` / `true` なら、ループバック以外での待ち受けを許す
     /// - `SERK_ITEM_REVISION_LIMIT`：アイテムごとの履歴の世代数（既定 20）
     /// - `SERK_TRASH_RETENTION_DAYS`：ゴミ箱の保持日数（既定 30、`0` で自動削除しない）
+    /// - `SERK_ACCOUNT_ITEM_LIMIT`：アカウントごとのアイテムの数の上限（ゴミ箱のものを含む。
+    ///   既定 100000、`0` で上限なし）
+    /// - `SERK_ACCOUNT_STORAGE_LIMIT_MIB`：アカウントごとに保存できる暗号文の大きさの上限（MiB。
+    ///   Vault・アイテム・ゴミ箱・履歴の合計。既定 1024、`0` で上限なし）
     /// - `SERK_TOMBSTONE_RETENTION_DAYS`：差分同期の削除記録の保持日数（既定 90、`0` で消さない）
     /// - `SERK_MAX_CONCURRENT_KDF`：登録・ログインの鍵検証を同時に計算する数（既定 4）
     /// - `SERK_KDF_MEMORY_BUDGET_MIB`：登録・ログインの鍵検証の作業領域に使ってよいメモリの合計
@@ -53,7 +63,8 @@ impl Config {
     /// - `SERK_KDF_TARGET`：鍵導出の第 2 段と検証子の目標のコスト（ADR 0012）。
     ///   `<メモリ（KiB）>,<反復回数>,<並列度>` の形（例 `262144,3,1`）。無ければ作り直さない
     /// - `SERK_SIGNUPS_ALLOWED`：`false` / `0` / `no` で、アカウントの登録を断る（既定は受け付ける）。
-    ///   使う人のアカウントを作ったあとで閉じる
+    ///   使う人のアカウントを作ったあとで閉じる。`invite` なら、招待コード（`serk-server invite create`）を
+    ///   持つ人だけを登録させる（ADR 0016 の 1-2）
     /// - `SERK_KEY_HIERARCHY_V2`：`true` / `1` / `yes` で、鍵の階層の版 2（Account Key を挟む形。
     ///   ADR 0017 の 1）への切り替えの確定を受け付ける（既定は受け付けない）。**Account Key の作り直し
     ///   （ADR 0017 の 1-1）が入るまで有効にしない**。版 2 では、古いパスワードと Secret Key と古い
@@ -104,6 +115,21 @@ impl Config {
         if let Some(days) = get("SERK_TRASH_RETENTION_DAYS") {
             settings.trash_retention = days_or_never("SERK_TRASH_RETENTION_DAYS", &days)?;
         }
+        if let Some(n) = get("SERK_ACCOUNT_ITEM_LIMIT") {
+            settings.account_item_limit = n
+                .trim()
+                .parse()
+                .with_context(|| format!("SERK_ACCOUNT_ITEM_LIMIT の値が不正です: {n}"))?;
+        }
+        if let Some(mib) = get("SERK_ACCOUNT_STORAGE_LIMIT_MIB") {
+            settings.account_storage_limit_bytes = mib
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(1024 * 1024))
+                .filter(|n| i64::try_from(*n).is_ok())
+                .with_context(|| format!("SERK_ACCOUNT_STORAGE_LIMIT_MIB の値が不正です: {mib}"))?;
+        }
         if let Some(days) = get("SERK_TOMBSTONE_RETENTION_DAYS") {
             settings.tombstone_retention = days_or_never("SERK_TOMBSTONE_RETENTION_DAYS", &days)?;
         }
@@ -123,9 +149,14 @@ impl Config {
                 .with_context(|| format!("SERK_KDF_MEMORY_BUDGET_MIB の値が不正です: {mib}"))?;
         }
         if let Some(value) = get("SERK_SIGNUPS_ALLOWED") {
-            settings.signups_allowed = parse_bool(&value).with_context(|| {
-                format!("SERK_SIGNUPS_ALLOWED の値が不正です（true か false）: {value}")
-            })?;
+            if value.trim().eq_ignore_ascii_case("invite") {
+                settings.signups_allowed = true;
+                settings.invite_only = true;
+            } else {
+                settings.signups_allowed = parse_bool(&value).with_context(|| {
+                    format!("SERK_SIGNUPS_ALLOWED の値が不正です（true、false か invite）: {value}")
+                })?;
+            }
         }
         if let Some(value) = get("SERK_KEY_HIERARCHY_V2") {
             settings.key_hierarchy_v2 = parse_bool(&value).with_context(|| {
@@ -139,6 +170,7 @@ impl Config {
                 )
             })?);
         }
+        settings.trust_forwarded_for = behind_tls_proxy;
         settings.webauthn = webauthn_settings(
             bind,
             behind_tls_proxy,
@@ -311,6 +343,10 @@ pub struct Settings {
     pub master_cost_range: KdfCostRange,
     /// アイテムごとに保持する履歴の世代数。
     pub item_revision_limit: u32,
+    /// アカウントごとのアイテムの数の上限（ゴミ箱のものを含む）。`0` なら上限なし（`api::quota`）。
+    pub account_item_limit: u64,
+    /// アカウントごとに保存できる暗号文のバイト数の上限。`0` なら上限なし（`api::quota`）。
+    pub account_storage_limit_bytes: u64,
     pub access_token_ttl: Duration,
     pub refresh_token_ttl: Duration,
     /// 連続でログインに失敗してよい回数。超えたら `login_lockout` のあいだ 429 を返す。
@@ -333,6 +369,15 @@ pub struct Settings {
     /// アカウントの登録（`/auth/register` と `/auth/registration-params`）を受け付けるか
     /// （`SERK_SIGNUPS_ALLOWED`）。`false` なら 403 `registration_closed` を返す。
     pub signups_allowed: bool,
+    /// 招待コードを持つ人だけを登録させるか（`SERK_SIGNUPS_ALLOWED=invite`、ADR 0016 の 1-2）。
+    /// 真なら `signups_allowed` も真。`GET /auth/registration-params` は 403 `invite_required` を返す。
+    pub invite_only: bool,
+    /// 送り元ごとに、無効な招待コード（`invite_invalid`）を `invite_failure_window` のあいだに許す回数。
+    /// 超えたら 429。
+    pub invite_failures_per_source: u32,
+    pub invite_failure_window: Duration,
+    /// 使った招待と期限が切れた招待を、消すまで残す期間。
+    pub invite_retention: Duration,
     /// 鍵の階層の版 2 への切り替えの確定を受け付けるか（`SERK_KEY_HIERARCHY_V2`、ADR 0017 の 1）。
     /// `false` なら `POST /account/key-hierarchy` と一時保存を 409 `key_hierarchy_disabled` で断る。
     /// すでに版 2 のアカウントの扱い（照合と置き換え）は、この設定によらず続ける。
@@ -361,6 +406,19 @@ pub struct Settings {
     pub pending_login_poll_interval: Duration,
     /// 承認の画面のコードの照会の失敗を、サーバ全体で 1 分に何回まで許すか。
     pub approval_lookup_failures_per_minute: u32,
+    /// 1 つの送り元の、承認のコードの照会の失敗の 1 分あたりの上限（#193）。
+    pub approval_lookup_failures_per_source: u32,
+    /// 送り元を `X-Forwarded-For` のいちばん右の値で決める（`SERK_BEHIND_TLS_PROXY` のとき。#190）。
+    /// 前に置いた 1 台のプロキシが、そのプロキシへの接続元を右に足す前提。
+    pub trust_forwarded_for: bool,
+    /// 1 つの送り元が同時に鍵を確かめてよい数（ログイン・登録。#190）。
+    pub source_max_in_flight: u32,
+    /// 1 つの送り元が `source_window` のあいだに失敗してよいログインの数。
+    pub source_max_failures: u32,
+    pub source_window: Duration,
+    /// 1 つの送り元が `register_window` のあいだに試してよい登録の数（成功も数える。ADR 0016 の 1-3）。
+    pub register_max_attempts: u32,
+    pub register_window: Duration,
 }
 
 impl Default for Settings {
@@ -382,6 +440,8 @@ impl Default for Settings {
             base_cost_range: BASE_COST_RANGE,
             master_cost_range: MASTER_COST_RANGE,
             item_revision_limit: DEFAULT_ITEM_REVISION_LIMIT,
+            account_item_limit: DEFAULT_ACCOUNT_ITEM_LIMIT,
+            account_storage_limit_bytes: DEFAULT_ACCOUNT_STORAGE_LIMIT_MIB * 1024 * 1024,
             access_token_ttl: Duration::from_secs(15 * 60),
             refresh_token_ttl: Duration::from_secs(30 * 24 * 60 * 60),
             login_max_failures: 5,
@@ -396,6 +456,10 @@ impl Default for Settings {
             page_max_changes: 500,
             page_max_bytes: 8 * 1024 * 1024,
             signups_allowed: true,
+            invite_only: false,
+            invite_failures_per_source: 10,
+            invite_failure_window: Duration::from_secs(15 * 60),
+            invite_retention: Duration::from_secs(30 * DAY_SECS),
             key_hierarchy_v2: false,
             webauthn: None,
             second_factor_max_failures: 10,
@@ -406,7 +470,14 @@ impl Default for Settings {
             pending_login_max_failures: 5,
             pending_login_max_per_user: 5,
             pending_login_poll_interval: Duration::from_secs(3),
-            approval_lookup_failures_per_minute: 100,
+            approval_lookup_failures_per_minute: 1000,
+            approval_lookup_failures_per_source: 20,
+            trust_forwarded_for: false,
+            source_max_in_flight: 1,
+            source_max_failures: 30,
+            source_window: Duration::from_secs(60),
+            register_max_attempts: 10,
+            register_window: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -419,6 +490,33 @@ const TEST_COST_MIN: KdfCost = KdfCost {
 };
 
 impl Settings {
+    /// 送り元ごとの制限（#190）。
+    pub fn source_limits(&self) -> crate::source::SourceLimits {
+        crate::source::SourceLimits {
+            max_in_flight: self.source_max_in_flight.max(1),
+            max_failures: self.source_max_failures.max(1),
+            window: self.source_window,
+        }
+    }
+
+    /// 送り元ごとの、無効な招待コードの制限（ADR 0016 の 1-2）。
+    pub fn invite_limits(&self) -> crate::source::SourceLimits {
+        crate::source::SourceLimits {
+            max_in_flight: self.source_max_in_flight.max(1),
+            max_failures: self.invite_failures_per_source.max(1),
+            window: self.invite_failure_window,
+        }
+    }
+
+    /// 送り元ごとの、登録の制限（ADR 0016 の 1-3）。
+    pub fn register_limits(&self) -> crate::source::SourceLimits {
+        crate::source::SourceLimits {
+            max_in_flight: self.source_max_in_flight.max(1),
+            max_failures: self.register_max_attempts.max(1),
+            window: self.register_window,
+        }
+    }
+
     /// テスト用（Argon2id を最小コストにして速くする）。
     ///
     /// コストの範囲の下限も最小にする（本番の下限の 64 MiB では、デバッグビルドのテストが遅いため）。
@@ -500,6 +598,8 @@ mod tests {
         let config = Config::from_lookup(lookup(&[("SERK_SIGNUPS_ALLOWED", "true")]));
         assert!(config.is_ok_and(|c| c.settings.signups_allowed));
         assert!(Config::from_lookup(lookup(&[("SERK_SIGNUPS_ALLOWED", "closed")])).is_err());
+        let invite = Config::from_lookup(lookup(&[("SERK_SIGNUPS_ALLOWED", "Invite")]));
+        assert!(invite.is_ok_and(|c| c.settings.signups_allowed && c.settings.invite_only));
     }
 
     #[test]
@@ -531,6 +631,44 @@ mod tests {
             );
         }
         assert!(Config::from_lookup(lookup(&[("SERK_MAX_CONCURRENT_KDF", "0")])).is_err());
+    }
+
+    #[test]
+    fn reads_account_limits() {
+        let config = Config::from_lookup(lookup(&[])).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.settings.account_item_limit, 100_000);
+        assert_eq!(
+            config.settings.account_storage_limit_bytes,
+            1024 * 1024 * 1024
+        );
+        let config = Config::from_lookup(lookup(&[
+            ("SERK_ACCOUNT_ITEM_LIMIT", "500"),
+            ("SERK_ACCOUNT_STORAGE_LIMIT_MIB", "64"),
+        ]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.settings.account_item_limit, 500);
+        assert_eq!(
+            config.settings.account_storage_limit_bytes,
+            64 * 1024 * 1024
+        );
+        let config = Config::from_lookup(lookup(&[
+            ("SERK_ACCOUNT_ITEM_LIMIT", "0"),
+            ("SERK_ACCOUNT_STORAGE_LIMIT_MIB", "0"),
+        ]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.settings.account_item_limit, 0);
+        assert_eq!(config.settings.account_storage_limit_bytes, 0);
+        for (key, bad) in [
+            ("SERK_ACCOUNT_ITEM_LIMIT", "-1"),
+            ("SERK_ACCOUNT_ITEM_LIMIT", "x"),
+            ("SERK_ACCOUNT_STORAGE_LIMIT_MIB", "1.5"),
+            ("SERK_ACCOUNT_STORAGE_LIMIT_MIB", "18446744073709551615"),
+        ] {
+            assert!(
+                Config::from_lookup(lookup(&[(key, bad)])).is_err(),
+                "{key}={bad}"
+            );
+        }
     }
 
     #[test]

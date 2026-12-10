@@ -50,28 +50,28 @@ jobs:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
   msrv:
-    name: 最低 Rust バージョン（rust-version = 1.85、serk-server は 1.89）でのビルド
+    name: 最低 Rust バージョン（rust-version = 1.87、serk-server は 1.94）でのビルド
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          # Cargo.toml の workspace.package.rust-version と合わせる
-          toolchain: "1.85"
+          # Cargo.toml の workspace.package.rust-version と合わせる（rsa 0.10 が 1.87 以上を求める）
+          toolchain: "1.87"
       - uses: dtolnay/rust-toolchain@master
         with:
-          # crates/serk-server/Cargo.toml の rust-version と合わせる（webauthn-rs が 1.89 以上を求める。
+          # crates/serk-server/Cargo.toml の rust-version と合わせる（sqlx 0.9 が 1.94 以上を求める。
           # サーバは Docker のイメージで配り、ビルドの道具をこちらで選べるため、サーバだけ上げた）
-          toolchain: "1.89"
+          toolchain: "1.94"
       - uses: Swatinem/rust-cache@v2
-      # serk-cli のテストは serk-server を dev-dependency で使うので、1.85 では serk-cli のライブラリと
-      # 実行ファイルだけを見て、テストは 1.89 で見る
-      - name: cargo check（1.85、serk-server と serk-cli のテストを除く）
+      # serk-cli のテストは serk-server と sqlx を dev-dependency で使うので、1.87 では serk-cli のライブラリと
+      # 実行ファイルだけを見て、テストは 1.94 で見る
+      - name: cargo check（1.87、serk-server と serk-cli のテストを除く）
         run: |
-          cargo +1.85 check --workspace --all-targets --exclude serk-server --exclude serk-cli
-          cargo +1.85 check -p serk-cli --lib --bins
-      - name: cargo check（1.89、serk-server と serk-cli のテスト）
-        run: cargo +1.89 check -p serk-server -p serk-cli --all-targets
+          cargo +1.87 check --workspace --all-targets --exclude serk-server --exclude serk-cli
+          cargo +1.87 check -p serk-cli --lib --bins
+      - name: cargo check（1.94、serk-server と serk-cli のテスト）
+        run: cargo +1.94 check -p serk-server -p serk-cli --all-targets
 
   web:
     name: WebUI（typecheck・lint・test・build）
@@ -123,6 +123,10 @@ jobs:
       - name: cargo test（serk-win-agent、feature webview-ui）
         working-directory: .
         run: cargo test --locked -p serk-win-agent --lib --features webview-ui
+      # serk-server が埋め込んだ WebUI を配るとき、Worker のスクリプトにも CSP と JavaScript の型が付くか（#191）
+      - name: cargo test（serk-server、埋め込んだ WebUI の配信）
+        working-directory: .
+        run: SERK_REQUIRE_WEB_DIST=1 cargo test --locked -p serk-server --test http built_
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist

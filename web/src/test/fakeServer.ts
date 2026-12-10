@@ -8,6 +8,10 @@
  * - `If-Match` の 428 / 409、`vault_generation` の 409、履歴、トークンのローテーション
  * - 鍵導出の第 2 段（ADR 0012）：登録の目標、`GET`/`POST /account/master-kdf`、ラップを預ける API、
  *   Vault の作成とローテーションの開始での Master Key の世代の照合、差分同期の `master_key_generation`
+ * - 鍵の階層の版 2（ADR 0017 の 1）：`POST /account/key-hierarchy`（預けずに 1 回で切り替える形だけ）、
+ *   `GET /account/master-kdf` の `key_hierarchy`・`account_key_id`・`wrapped_account_key`、版 2 の第 2 段の
+ *   切り替え（Vault のラップの代わりに `wrapped_account_key`）、Vault の作成とローテーションの開始での
+ *   版と Account Key の ID の照合
  * - 拡張用のセッション（ADR 0014 の 2）：発行（`replaces` で古いセッションを失効）、範囲の照合
  *   （範囲の Vault の取得・`vault_ids` で絞った差分同期・`master-kdf`・ログアウトだけを通す）、
  *   リフレッシュで範囲を引き継ぐこと。Vault の一覧（`GET /vaults`）と取得（`GET /vaults/{id}`）
@@ -38,6 +42,10 @@ type User = {
   masterGeneration: number;
   /** `GET /account` の `account_id`（`users.public_id`）。 */
   accountId: string;
+  /** 鍵の階層の版（ADR 0017 の 1）と、版 2 の Account Key の ID・Master Key で包んだ Account Key。 */
+  keyHierarchy: 1 | 2;
+  accountKeyId: string | null;
+  wrappedAccountKey: string | null;
 };
 
 const sameCost = (a: KdfCost | null, b: KdfCost | null) =>
@@ -52,8 +60,14 @@ export class FakeServer {
   kdf = { memory_kib: 64, iterations: 1, parallelism: 1 };
   /** 登録を受け付けるか（`SERK_SIGNUPS_ALLOWED`）。 */
   signupsAllowed = true;
+  /** 招待制か（`SERK_SIGNUPS_ALLOWED=invite`、ADR 0016 の 1-2）。 */
+  inviteOnly = false;
+  /** 招待コード（区切りなしの大文字）→ 宛先のメールアドレス（`null` は誰でも）と使用済みか。 */
+  invites = new Map<string, { email: string | null; used: boolean }>();
   /** 第 2 段の目標（`SERK_KDF_TARGET`）。`null` は設定なし。 */
   kdfTarget: KdfCost | null = null;
+  /** アイテムの数の上限（`SERK_ACCOUNT_ITEM_LIMIT`、ゴミ箱のものを含む）。`null` は上限なし。 */
+  itemLimit: number | null = null;
   /**
    * アカウントの API（ADR 0016：`GET`/`DELETE /account`、パスワードとメールアドレスの変更）があるか。
    * `false` は、それを知らない古いサーバ（`{"error":"not_found"}` の 404）。
@@ -255,8 +269,24 @@ export class FakeServer {
     if ((path === "/auth/registration-params" || path === "/auth/register") && !this.signupsAllowed) {
       return json(403, { error: "registration_closed" });
     }
+    const inviteOk = (code: unknown, email: unknown) => {
+      const invite = this.invites.get(String(code).toUpperCase().replaceAll("-", ""));
+      return !!invite && !invite.used && (invite.email === null || invite.email === String(email).toLowerCase());
+    };
     if (path === "/auth/registration-params" && method === "GET") {
+      if (this.inviteOnly) return json(403, { error: "invite_required" });
       return json(200, { master_kdf_target: this.kdfTarget });
+    }
+    if (path === "/auth/registration-params" && method === "POST") {
+      if (this.inviteOnly && !inviteOk(b.invite_code, b.email)) return json(403, { error: "invite_invalid" });
+      return json(200, { master_kdf_target: this.kdfTarget });
+    }
+    if (path === "/auth/register" && method === "POST" && this.inviteOnly) {
+      if (b.invite_code === undefined) return json(403, { error: "invite_required" });
+      if (!inviteOk(b.invite_code, b.email)) return json(403, { error: "invite_invalid" });
+      if (!this.users.has(String(b.email))) {
+        this.invites.get(String(b.invite_code).toUpperCase().replaceAll("-", ""))!.used = true;
+      }
     }
     if (path === "/auth/register" && method === "POST") {
       const email = String(b.email);
@@ -273,6 +303,9 @@ export class FakeServer {
         masterKdf: master,
         masterGeneration: master === null ? 0 : 1,
         accountId: `acct-${++this.accountCounter}`,
+        keyHierarchy: 1,
+        accountKeyId: null,
+        wrappedAccountKey: null,
       });
       return json(201, { status: "registered" });
     }
@@ -415,6 +448,26 @@ export class FakeServer {
         const master = b.master_kdf as MasterKdf;
         if (b.expected_generation !== user.masterGeneration) return json(409, { error: "master_key_changed" });
         if (!sameCost(master, expectedCost())) return json(409, { error: "kdf_target_changed" });
+        // 鍵の階層の版 2（ADR 0017 の 1）：Vault のラップは送らず、新しい Master Key で包んだ Account Key だけを置き換える。
+        if (((b.key_hierarchy as number | undefined) ?? 1) !== user.keyHierarchy) {
+          return json(409, { error: "key_hierarchy_changed" });
+        }
+        if (user.keyHierarchy === 2) {
+          if (b.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
+          if ((b.vaults as VaultRewrap[]).length > 0) return json(400, { error: "unexpected_vaults" });
+          if (typeof b.wrapped_account_key !== "string") return json(400, { error: "missing_wrapped_account_key" });
+          user.wrappedAccountKey = b.wrapped_account_key;
+          user.masterKdf = master;
+          user.masterGeneration += 1;
+          user.authKey = String(b.new_auth_key);
+          this.stagedPassword.clear();
+          this.staged.clear();
+          for (const s of this.sessions.values()) if (s.email === user.email) s.revoked = true;
+          const stepped2 = this.steppedUp.has(sessionId);
+          const issued2 = this.issueTokens(user.email);
+          if (stepped2) this.steppedUp.add(issued2.session_id);
+          return json(200, { master_key_generation: user.masterGeneration, session: issued2 });
+        }
         const all = new Map<string, VaultRewrap>();
         for (const v of this.stagedPassword.values()) if (v.master_kdf.salt === master.salt) all.set(v.vault_id, v);
         for (const v of b.vaults as VaultRewrap[]) all.set(v.vault_id, v);
@@ -480,7 +533,34 @@ export class FakeServer {
         master_key_generation: user.masterGeneration,
         master_kdf: user.masterKdf,
         master_kdf_target: this.kdfTarget,
+        key_hierarchy: user.keyHierarchy,
+        account_key_id: user.accountKeyId,
+        wrapped_account_key: user.wrappedAccountKey,
       });
+    }
+    // 版 2 への切り替え（実物の `switch_key_hierarchy`。預ける形は使わない）。
+    if (path === "/account/key-hierarchy" && method === "POST") {
+      if (user.keyHierarchy === 2) return json(409, { error: "key_hierarchy_changed" });
+      if (this.rotations.size > 0) return json(409, { error: "rotation_pending" });
+      if (b.expected_generation !== user.masterGeneration) return json(409, { error: "master_key_changed" });
+      const sent = new Map((b.vaults as VaultRewrap[]).map((v) => [v.vault_id, v]));
+      if (sent.size !== this.vaults.size) return json(409, { error: "version_conflict" });
+      for (const vault of this.vaults.values()) {
+        const v = sent.get(vault.id);
+        if (!v || v.generation !== vault.generation || v.version !== vault.version || v.key_epoch !== vault.key_epoch) {
+          return json(409, { error: "version_conflict" });
+        }
+      }
+      for (const vault of [...this.vaults.values()].sort((a, c) => (a.id < c.id ? -1 : 1))) {
+        const seq = this.next();
+        Object.assign(vault, { wrapped_key: sent.get(vault.id)!.wrapped_key, version: seq, sync_cursor: seq });
+      }
+      user.masterKdf = b.master_kdf as MasterKdf;
+      user.masterGeneration += 1;
+      user.keyHierarchy = 2;
+      user.accountKeyId = String(b.account_key_id);
+      user.wrappedAccountKey = String(b.wrapped_account_key);
+      return json(200, { master_key_generation: user.masterGeneration, key_hierarchy: 2, account_key_id: user.accountKeyId });
     }
     if (path.startsWith("/account/master-kdf")) {
       if (path === "/account/master-kdf/staged-vaults" && method === "DELETE") {
@@ -488,12 +568,25 @@ export class FakeServer {
         return new Response(null, { status: 204 });
       }
       const master = b.master_kdf as MasterKdf;
-      // 実物と同じ照合（`check_switch_preconditions`）。
-      if (this.rotations.size > 0) return json(409, { error: "rotation_pending" });
+      // 実物と同じ照合（`check_switch_preconditions`）。版 2 では、ローテーションの照合を外す（ADR 0017 の 1）。
+      if (((b.key_hierarchy as number | undefined) ?? 1) !== user.keyHierarchy) {
+        return json(409, { error: "key_hierarchy_changed" });
+      }
+      if (user.keyHierarchy === 1 && this.rotations.size > 0) return json(409, { error: "rotation_pending" });
       if (b.expected_generation !== user.masterGeneration) return json(409, { error: "master_key_changed" });
       if (!sameCost(master, this.kdfTarget)) return json(409, { error: "kdf_target_changed" });
       if (sameCost(user.masterKdf, this.kdfTarget)) return json(409, { error: "kdf_up_to_date" });
       const sent = b.vaults as VaultRewrap[];
+      if (user.keyHierarchy === 2) {
+        // 版 2 は Vault のラップを置き換えず、Master Key で包んだ Account Key だけを置き換える。
+        if (path !== "/account/master-kdf" || method !== "POST") return json(400, { error: "staging_not_needed" });
+        if (b.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
+        if (sent.length > 0 || typeof b.wrapped_account_key !== "string") return json(400, { error: "invalid_vaults" });
+        user.masterKdf = master;
+        user.masterGeneration += 1;
+        user.wrappedAccountKey = b.wrapped_account_key;
+        return json(200, { master_key_generation: user.masterGeneration });
+      }
       const sameParams = (m: MasterKdf) => sameCost(m, master) && m.salt === master.salt;
       if (path === "/account/master-kdf/staged-vaults" && method === "POST") {
         for (const [id, v] of this.staged) if (!sameParams(v.master_kdf)) this.staged.delete(id);
@@ -569,9 +662,16 @@ export class FakeServer {
 
     // ---- Vault ----
     // 世代を付けない要求は、v1（世代 0）のときだけ受け付ける（実物の `check_master_key_generation`）。
-    const generationMatches = () => ((b.master_key_generation as number | undefined) ?? 0) === user.masterGeneration;
+    // 版 2 では、世代の代わりに版と Account Key の ID を照らす（実物の `check_wrapping_key`）。
+    const wrappingConflict = (): string | null => {
+      const sent = (b.key_hierarchy as number | undefined) ?? 1;
+      if (sent !== user.keyHierarchy) return "key_hierarchy_changed";
+      if (user.keyHierarchy === 2) return b.account_key_id === user.accountKeyId ? null : "account_key_changed";
+      return ((b.master_key_generation as number | undefined) ?? 0) === user.masterGeneration ? null : "master_key_changed";
+    };
     if (path === "/vaults" && method === "POST") {
-      if (!generationMatches()) return json(409, { error: "master_key_changed" });
+      const conflict = wrappingConflict();
+      if (conflict !== null) return json(409, { error: conflict });
       const seq = this.next();
       const vault: ServerVault = {
         id: String(b.id),
@@ -661,7 +761,8 @@ export class FakeServer {
           return json(409, { error: "version_conflict", current_version: vault.version });
         }
         if (b.key_epoch !== vault.key_epoch + 1) return json(409, { error: "vault_key_changed" });
-        if (!generationMatches()) return json(409, { error: "master_key_changed" });
+        const conflict = wrappingConflict();
+        if (conflict !== null) return json(409, { error: conflict });
         this.rotations.set(vaultId, {
           rotation_id: `rot_${++this.rotationCounter}`,
           key_epoch: Number(b.key_epoch),
@@ -740,6 +841,9 @@ export class FakeServer {
         if (b.revision !== 1) return json(409, { error: "revision_mismatch" });
         const key = `${vaultId}/${String(b.id)}`;
         if (this.items.has(key)) return json(409, { error: "item_exists" });
+        if (this.itemLimit !== null && this.items.size >= this.itemLimit) {
+          return json(409, { error: "item_limit_exceeded", limit: this.itemLimit });
+        }
         const seq = touch();
         const item: ServerItem = {
           id: String(b.id),
