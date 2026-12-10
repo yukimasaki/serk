@@ -27,8 +27,8 @@ export type DetailRow = {
   code?: boolean;
 };
 
-/** つながりの左右のアイコン。 */
-export type Flow = { caller: "terminal" | "extension"; target: "vault" | "key" };
+/** つながりの右のアイコン（左の呼び出し元は、確かめていないので、どの画面でも汎用のアイコン）。 */
+export type Flow = { target: "vault" | "key" };
 
 export type Screen =
   | {
@@ -139,7 +139,7 @@ export function screenOf(view: ShowView): Screen {
       kind: "flow",
       heading: `${short}の承認`,
       sensitive,
-      flow: { caller: "terminal", target: "vault" },
+      flow: { target: "vault" },
       // 今回のみの承認はアイテムごとに効くので、アイテムの ID（承認の対象。申告ではない）も 1 文に出す
       sentence: [
         { text: `${SUBJECT}が ` },
@@ -166,7 +166,7 @@ export function screenOf(view: ShowView): Screen {
       kind: "flow",
       heading: `${what}の承認`,
       sensitive,
-      flow: { caller: "terminal", target: "key" },
+      flow: { target: "key" },
       // 時間付きの承認は端末鍵の ID ごとに効くので、どのアカウントの端末鍵かを 1 文に出す
       // 同じ端末鍵で何を扱うか（Secret Key か Vault の名前の一覧か）も見分けられるよう、対象も出す
       sentence: [
@@ -190,6 +190,7 @@ export function screenOf(view: ShowView): Screen {
   if (view.heading === "預けた鍵の削除を承認しますか" && texts.length === 0) {
     const count = value(fields, "消す鍵の数");
     const guarded = value(fields, "承認が要る Vault");
+    const keys = value(fields, "鍵");
     if (count === undefined) {
       return table();
     }
@@ -197,17 +198,19 @@ export function screenOf(view: ShowView): Screen {
       kind: "flow",
       heading: "鍵の削除の承認",
       sensitive,
-      flow: { caller: "terminal", target: "key" },
+      flow: { target: "key" },
       // 承認が要るのは高機密の Vault の鍵を消すときなので、その Vault の名前も出す
       sentence: [
         { text: `${SUBJECT}が ` },
         ...(guarded !== undefined ? [{ text: guarded, strong: true }, { text: " を含む " }] : []),
         { text: "鍵 " },
         { text: `${count} 件`, strong: true },
+        // どの鍵か（ID か「… で始まるもの」）。同じ Vault・同じ件数の別の要求と見分ける
+        ...(keys !== undefined ? [{ text: "（" }, { text: keys, strong: true, code: true }, { text: "）" }] : []),
         { text: "の削除を要求しています" },
       ],
       fingerprint: null,
-      details: details(fields, ["消す鍵の数", "承認が要る Vault"], ["鍵"]),
+      details: details(fields, ["消す鍵の数", "承認が要る Vault", "鍵"], []),
       scope,
       notice: null,
     };
@@ -219,7 +222,7 @@ export function screenOf(view: ShowView): Screen {
       kind: "flow",
       heading: "常駐エージェントの解錠",
       sensitive: false,
-      flow: { caller: "terminal", target: "vault" },
+      flow: { target: "vault" },
       sentence: [{ text: `${SUBJECT}が ` }, { text: "常駐エージェント", strong: true }, { text: "の解錠を要求しています" }],
       fingerprint: null,
       details: [],
@@ -255,7 +258,8 @@ export function screenOf(view: ShowView): Screen {
       kind: "flow",
       heading: "ブラウザ拡張の解錠",
       sensitive: false,
-      flow: { caller: "extension", target: "vault" },
+      // 要求元が正規の拡張かは確かめていないので、呼び出し元は汎用のアイコンにする（拡張は見出しと指紋で示す）
+      flow: { target: "vault" },
       sentence: [{ text: `${SUBJECT}が ` }, ...target, { text: " の鍵を要求しています" }],
       fingerprint,
       details: rows,

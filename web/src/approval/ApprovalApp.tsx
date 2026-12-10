@@ -14,7 +14,6 @@ import {
   ArrowIcon,
   ChevronIcon,
   ClockIcon,
-  ExtensionIcon,
   FingerprintIcon,
   HelloIcon,
   KeyIcon,
@@ -245,7 +244,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
         <>
           <div className="approval-flow" aria-hidden="true">
             <div className="approval-tile approval-tile-caller">
-              {shape.flow.caller === "extension" ? <ExtensionIcon /> : <TerminalIcon />}
+              <TerminalIcon />
             </div>
             <div className="approval-link">
               <span>

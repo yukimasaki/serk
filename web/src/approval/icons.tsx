@@ -19,15 +19,6 @@ export function TerminalIcon({ className }: IconProps) {
   );
 }
 
-/** ブラウザ拡張の解錠（パズルのピース）。 */
-export function ExtensionIcon({ className }: IconProps) {
-  return (
-    <svg viewBox="0 0 32 32" aria-hidden="true" className={className} {...stroke} strokeWidth={2}>
-      <path d="M7 11h5.2a3 3 0 1 1 5.6 0H23v5.2a3 3 0 1 1 0 5.6V26H17.8a3 3 0 1 0-5.6 0H7v-5.2a3 3 0 1 0 0-5.6z" />
-    </svg>
-  );
-}
-
 /** Vault（金庫）。 */
 export function VaultIcon({ className }: IconProps) {
   return (
