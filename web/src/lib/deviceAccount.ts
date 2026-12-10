@@ -186,6 +186,32 @@ function forgetNow(email: string): "removed" | "changed" | "failed" {
   }
 }
 
+/**
+ * メールアドレスを変えたので、保存したアカウントのメールアドレスを書き換える（ADR 0016 の 3）。
+ * 保存しているのが `oldEmail` のアカウントでなければ何もしない。Secret Key は変えない。
+ */
+export function renameDeviceAccount(oldEmail: string, newEmail: string): Promise<"renamed" | "unchanged" | "failed"> {
+  return exclusive(() => renameNow(oldEmail, newEmail), "failed");
+}
+
+function renameNow(oldEmail: string, newEmail: string): "renamed" | "unchanged" | "failed" {
+  let stored: Stored | null = null;
+  try {
+    const s = storage();
+    if (!s) return "unchanged";
+    stored = parse(s.getItem(STORAGE_KEY));
+    if (!stored || stored.email.toLowerCase() !== oldEmail.trim().toLowerCase()) return "unchanged";
+    stored.email = newEmail.trim();
+    s.setItem(STORAGE_KEY, JSON.stringify(stored));
+    return "renamed";
+  } catch {
+    return "failed";
+  } finally {
+    stored?.secretKey.fill(0);
+    notify();
+  }
+}
+
 /** 確認のダイアログの文。 */
 export function forgetPrompt(email: string): string {
   return `${email} の Secret Key をこの端末から削除しますか？`;

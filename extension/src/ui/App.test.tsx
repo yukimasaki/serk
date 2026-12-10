@@ -9,6 +9,7 @@ function view(patch: Partial<View>): View {
   return {
     status: "signedOut",
     approval: null,
+    accountConfirm: null,
     serverUrl: null,
     email: null,
     secretKeyStored: false,

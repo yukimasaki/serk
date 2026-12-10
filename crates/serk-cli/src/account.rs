@@ -11,11 +11,11 @@ use anyhow::Context as _;
 use serk_core::{FirstStage, MasterKdfParams, SecretKey};
 use zeroize::Zeroizing;
 
-use crate::api::{ApiError, PasswordChanged, VaultRewrap};
+use crate::api::{AccountKeyRewrap, ApiError, PasswordChanged, VaultRewrap};
 use crate::keyring;
-use crate::masterkdf::{self, Masters};
+use crate::masterkdf::{self, Masters, WrapKey};
 use crate::session::{self, Ctx};
-use crate::state::{Account, Cache, Home, KdfCandidate, KnownMasterKdf, MasterKdfDto, Mode};
+use crate::state::{Account, Cache, Home, KdfCandidate, MasterKdfDto, Mode};
 
 /// パスキーを登録したアカウントで、サーバが step-up を求めたときの案内（ADR 0016 の 5-3）。
 const USE_WEBUI: &str =
@@ -130,6 +130,7 @@ fn new_master_cost(state: &crate::api::MasterKdfState) -> anyhow::Result<serk_co
 }
 
 /// パスワードの変更を送る。1 つの本文に収まらなければ、先のまとまりを預けてから確定する。
+/// 版 2（`account_key` がある）では Vault のラップが無いので、預けずに確定だけを送る。
 fn send_change(
     home: &Home,
     account: &Account,
@@ -137,6 +138,7 @@ fn send_change(
     expected: i64,
     dto: &MasterKdfDto,
     rewraps: &[VaultRewrap],
+    account_key: Option<&AccountKeyRewrap>,
 ) -> anyhow::Result<PasswordChanged> {
     let chunks = session::split_rewraps(rewraps, session::SWITCH_BODY_LIMIT)?;
     let (last, staged) = chunks.split_last().context("変更の本文を作れません")?;
@@ -146,7 +148,7 @@ fn send_change(
         })?;
     }
     session::with_api(home, account, |api| {
-        api.change_password(keys.0, keys.1, expected, dto, last)
+        api.change_password(keys.0, keys.1, expected, dto, last, account_key)
     })
 }
 
@@ -154,7 +156,8 @@ fn send_change(
 ///
 /// 1. 最後のページまで同期し、今のパスワードで全 Vault の Vault Key を取り出せることを確かめる
 /// 2. 新しいパスワード（2 回）で第 1 段と、2-2 の第 2 段を導出し、全 Vault の Vault Key をラップし直して
-///    取り出して確かめる
+///    取り出して確かめる。鍵の階層の版 2 のアカウントでは、Vault のラップは送らず、Account Key を
+///    新しい Master Key で包み直して確かめる（ADR 0017 の 1。一時保存は使わない）
 /// 3. 新しい第 2 段のパラメータを `kdf_candidate` に書いてから送る（パスワードはどこにも書かない）
 /// 4. 成功したら、新しいセッションに入れ替え、候補を `kdf_known` に新しい世代として移す。鍵束には、
 ///    新しい世代の Master Key を足し、古い世代の Master Key はキャッシュを保存するまで残す。同期して
@@ -182,9 +185,16 @@ pub fn password(ctx: &Ctx) -> anyhow::Result<()> {
         let new_master = new_first
             .master_key_v2(&params)
             .map_err(|e| anyhow::anyhow!("鍵を導出できません: {e}"))?;
-        let rewraps = session::rewrap_vaults(home, &masters, &new_master, &cache)?;
-        let dto = masterkdf::dto_of(&params);
         let expected = state.master_key_generation;
+        let (rewraps, account_key) =
+            session::rewrap_for_new_master(home, &masters, expected, &new_master, &cache)?;
+        // 版 2 では、新しい世代の鍵束に入れる Account Key の写しを、送る前に取っておく（確定のあとに
+        // 失敗しないように）。
+        let new_account = match (&account_key, masters.wrap_key(expected)?) {
+            (Some(_), Some(WrapKey::Account { id, key })) => Some((id.to_owned(), key.clone())),
+            _ => None,
+        };
+        let dto = masterkdf::dto_of(&params);
         // 送る前に候補を書く（送ったあとに落ちても、次の解錠で候補を試せる。ADR 0012 の 6-1）。
         home.update_master_kdf(|a| {
             a.kdf_candidate = Some(KdfCandidate {
@@ -201,10 +211,19 @@ pub fn password(ctx: &Ctx) -> anyhow::Result<()> {
             expected,
             &dto,
             &rewraps,
+            account_key.as_ref(),
         ) {
             Ok(changed) => {
                 return finish_password(
-                    ctx, &account, changed, expected, dto, new_master, masters, &new_first,
+                    ctx,
+                    &account,
+                    changed,
+                    expected,
+                    dto,
+                    account_key,
+                    (new_master, new_account),
+                    masters,
+                    &new_first,
                 );
             }
             Err(e) => match status_code(&e) {
@@ -212,7 +231,11 @@ pub fn password(ctx: &Ctx) -> anyhow::Result<()> {
                 Some((409, code))
                     if matches!(
                         code.as_str(),
-                        "version_conflict" | "master_key_changed" | "kdf_target_changed"
+                        "version_conflict"
+                            | "master_key_changed"
+                            | "kdf_target_changed"
+                            | "key_hierarchy_changed"
+                            | "account_key_changed"
                     ) =>
                 {
                     state = session::refresh_master_kdf(home)?;
@@ -252,7 +275,11 @@ fn finish_password(
     changed: PasswordChanged,
     expected: i64,
     dto: MasterKdfDto,
-    new_master: serk_core::MasterKey,
+    account_key: Option<AccountKeyRewrap>,
+    (new_master, new_account): (
+        serk_core::MasterKey,
+        Option<(String, serk_core::AccountKey)>,
+    ),
     old_masters: Masters,
     new_first: &FirstStage,
 ) -> anyhow::Result<()> {
@@ -264,12 +291,14 @@ fn finish_password(
         generation == expected + 1,
         "サーバの応答の世代（{generation}）が、送った世代（{expected}）の次ではありません"
     );
+    // 版 2 では、新しい世代の Master Key で包んだ Account Key も控える（オフラインで開くため）。
     home.update_master_kdf(|a| {
         a.kdf_known = a.known_generations();
-        a.kdf_known.push(KnownMasterKdf {
+        a.kdf_known.push(session::new_generation(
             generation,
-            master_kdf: Some(dto),
-        });
+            dto,
+            account_key.as_ref(),
+        ));
         a.kdf_known.sort_by_key(|x| std::cmp::Reverse(x.generation));
         a.kdf_candidate = None;
         Ok(())
@@ -287,7 +316,7 @@ fn finish_password(
         }
         Ok(())
     };
-    put(&old_masters.with_newer(generation, new_master))?;
+    put(&old_masters.with_newer(generation, new_master, new_account))?;
     println!("マスターパスワードを変更しました。");
     println!("{KIT_OUTDATED}");
     // 新しいラップのキャッシュを保存し、保存できたら古い世代を消す（`sync_now`）。

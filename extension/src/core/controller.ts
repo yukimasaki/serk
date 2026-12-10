@@ -28,7 +28,13 @@ import {
 } from "@web/api/client";
 import { fromBase64Url, readJsonAndWipe, toBase64Url, utf8 } from "@web/lib/encoding";
 import { atLeast, costChecks } from "@web/vault/kdfPolicy";
-import { COST_LOWERED, COST_OUT_OF_RANGE, UserError, readMasterState } from "@web/vault/kdfState";
+import {
+  SERVER_OUTDATED,
+  checkAccount,
+  recordAccount,
+  type AccountConfirmation,
+} from "@web/vault/accountRecords";
+import { COST_LOWERED, COST_OUT_OF_RANGE, UserError, readMasterState, type AccountKeyRef } from "@web/vault/kdfState";
 import { KnownRevisions } from "@web/vault/knownRevisions";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
@@ -48,7 +54,9 @@ import {
   SESSION_ACCESS_TOKEN,
   SESSION_LAST_ACTIVE,
   SESSION_UNLOCK,
+  accountMarkersKey,
   knownKey,
+  knownKeyOf,
   parseAccount,
   parseItemOptions,
   parseRevocations,
@@ -129,6 +137,8 @@ const DEFAULT_APPROVAL_INTERVAL_SECS = 5;
 const SESSION_APPROVAL = "approvalSince";
 export const SESSION_EXPIRED = "セッションの期限が切れました。ログインし直してください。";
 export const WRONG_PASSWORD = "マスターパスワードか Secret Key が正しくありません。";
+/** ログインは通ったが、Account Key を開けなかった（サーバの値が壊れているか、ほかの端末の変更と行き違った）。 */
+export const ACCOUNT_KEY_UNOPENED = "鍵を開けませんでした。もう一度お試しください。";
 export const KEY_ROTATED = "別の端末で Vault の鍵が変更されました。";
 export const ROLLBACK = "サーバが古いデータを返しました。";
 export const VAULT_MISSING = "選んだ Vault が見つかりません。";
@@ -143,6 +153,38 @@ export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault �
 export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してください。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
+/** この版より前にログインし、サーバが `account_id` を返す版になった（ADR 0016 の 3-3）。 */
+export const RELOGIN_FOR_ACCOUNT_ID = "ログインし直してください。";
+
+/** 同期を始める前の確かめの題（WebUI と同じ。ADR 0016 の 3-3）。 */
+export const ACCOUNT_CONFIRM_TITLES: Record<AccountConfirmation, string> = {
+  rebuild: "今回の同期では、サーバのデータが古い状態に戻されていても検出できません。続けますか？",
+  newAccount: "この拡張で初めてのアカウントです。続けますか？",
+  changed: "前にログインしたアカウントと違います。別のアカウントとして使いますか？",
+};
+
+/** ログインを続ける前に、利用者に確かめる（ポップアップは答えを付けて送り直す）。 */
+class AccountConfirmRequired extends UserError {
+  constructor(readonly kind: AccountConfirmation) {
+    super(ACCOUNT_CONFIRM_TITLES[kind]);
+    this.name = "AccountConfirmRequired";
+  }
+}
+
+/**
+ * 前のアカウントと同じか（ADR 0016 の 3-3）。どちらかが `account_id` を持てば `account_id` で、どちらも持たない
+ * （`GET /account` の無い古いサーバ）ならサーバの URL とメールアドレスで決める。
+ */
+function sameAccount(
+  prev: StoredAccount | null,
+  next: Pick<StoredAccount, "serverUrl" | "email" | "accountId">,
+): StoredAccount | null {
+  if (!prev || prev.serverUrl !== next.serverUrl) return null;
+  if (typeof prev.accountId === "string" || typeof next.accountId === "string") {
+    return prev.accountId === next.accountId ? prev : null;
+  }
+  return prev.email.toLowerCase() === next.email.toLowerCase() ? prev : null;
+}
 
 type Selecting = {
   api: ApiClient;
@@ -173,6 +215,8 @@ type SignIn = {
   storeSecretKey: boolean;
   reselect: boolean;
   epoch: number;
+  /** 同期を始める前の確かめ（ADR 0016 の 3-3）に、利用者が答えたもの。 */
+  confirmAccount?: AccountConfirmation;
 };
 
 /** 2 段階認証の承認を待っているログイン（ADR 0015 の 3-2）。service worker のメモリにだけ持つ。 */
@@ -258,6 +302,13 @@ export class Controller {
   /** 拡張用のセッションのクライアント。 */
   private api: ApiClient | null = null;
   private known: KnownRevisions | null = null;
+  /**
+   * 同期を始める前の確かめ（ADR 0016 の 3-3）を待っているログイン。認証は済んでいるので、普通のセッションと
+   * 導出した鍵をメモリに持ち、答え（`confirmAccount`）で続けるか捨てる。
+   */
+  private accountConfirm: { signIn: SignIn; kind: AccountConfirmation } | null = null;
+  /** ログインで確かめた、まだ印に残していないアカウント（初回の同期が済んだら残す。ADR 0016 の 3-3）。 */
+  private pendingRecord: { serverUrl: string; email: string; accountId: string } | null = null;
   private knownStore: ChromeKnownStorage | null = null;
   private knownKeyName: string | null = null;
 
@@ -431,6 +482,9 @@ export class Controller {
         case "cancelSelect":
           await this.cancelSelecting();
           break;
+        case "confirmAccount":
+          await this.enqueue(() => this.answerAccountConfirm(req.answer));
+          break;
         case "unlock":
           await this.enqueue(() => this.unlock(req.password, req.secretKey));
           break;
@@ -467,6 +521,8 @@ export class Controller {
       }
       return { ok: true, view: this.view() };
     } catch (err) {
+      // 確かめを待つ状態にした（`view().accountConfirm`）。失敗ではない。
+      if (err instanceof AccountConfirmRequired) return { ok: true, view: this.view() };
       const context = req.type === "login" || req.type === "recoveryLogin" ? "login" : "other";
       return { ok: false, error: describeError(err, context), view: this.view() };
     }
@@ -552,19 +608,19 @@ export class Controller {
   private async loginWithAgent(args: {
     api: ApiClient;
     fullTokens: Selecting["fullTokens"];
-    base: Pick<StoredAccount, "serverUrl" | "email" | "kdf" | "masterKdf">;
+    base: Pick<StoredAccount, "serverUrl" | "email" | "kdf" | "masterKdf" | "accountId">;
     status: AgentStatus;
     epoch: number;
   }): Promise<void> {
     const { api, fullTokens, base, status, epoch } = args;
     const prev = this.account;
     const prevApi = this.api;
-    const same = !!prev && prev.serverUrl === base.serverUrl && prev.email.toLowerCase() === base.email.toLowerCase();
+    const same = sameAccount(prev, base);
     const onServer = new Set((await listVaults(api)).map((v) => v.id));
     this.check(epoch);
     const ids = status.extensionVaults.filter((id) => onServer.has(id)).slice(0, MAX_SCOPE_VAULTS);
     if (ids.length === 0) throw new UserError(AGENT_NO_VAULT);
-    const issued = await api.issueExtensionSession(ids, this.platform.deviceName, same ? prev.sessionId : null);
+    const issued = await api.issueExtensionSession(ids, this.platform.deviceName, same ? same.sessionId : null);
     void this.discardSession(base.serverUrl, api, fullTokens.current, false);
     const account: StoredAccount = {
       ...base,
@@ -616,6 +672,8 @@ export class Controller {
       const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
       api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
     }
+    await this.ensureMigrated(account, api);
+    this.check(epoch);
     const known = await this.openKnown(account);
     const states = new Map<string, VaultView["state"]>();
     const servers = new Map<string, ServerVault>();
@@ -711,6 +769,68 @@ export class Controller {
     await this.syncNow(this.epoch);
   }
 
+  /**
+   * 認証のあと（普通のセッションで）`GET /account` を呼び、確認済みの基準をどのアカウントの記録で引くかを決める
+   * （ADR 0016 の 3-3）。確かめが要り、利用者がまだ答えていなければ `AccountConfirmRequired`。
+   */
+  private async resolveAccount(
+    api: ApiClient,
+    serverUrl: string,
+    email: string,
+    answered: AccountConfirmation | undefined,
+    prev: StoredAccount | null,
+  ): Promise<{ accountId: string | null; email: string }> {
+    const info = await api.account();
+    const markersKey = accountMarkersKey(serverUrl);
+    const store = await ChromeKnownStorage.open(this.platform.local, markersKey);
+    const legacyKey = knownKey(serverUrl, email);
+    const got = await this.platform.local.get([legacyKey]);
+    // メールアドレスの鍵の古い記録。ほかのメールアドレスのものは、前のアカウントのものだけを見る。
+    const legacy =
+      got[legacyKey] !== undefined
+        ? "this"
+        : prev && prev.serverUrl === serverUrl && typeof prev.accountId !== "string"
+          ? "other"
+          : "none";
+    const check = checkAccount(store, markersKey, email, info, legacy);
+    switch (check.kind) {
+      case "legacy":
+        return { accountId: null, email };
+      case "outdated":
+        throw new UserError(SERVER_OUTDATED);
+      case "rebuild":
+      case "newAccount":
+      case "changed":
+        if (answered !== check.kind) throw new AccountConfirmRequired(check.kind);
+        break;
+      case "known":
+      case "first":
+        break;
+    }
+    // 印は、このアカウントの初回の同期が済んでから残す（`syncNow` の終わり）。確かめに答えたあとにログインが
+    // 失敗したら残さず、次のログインでも確かめる。
+    this.pendingRecord = { serverUrl, email: info!.email, accountId: check.accountId };
+    return { accountId: check.accountId, email: info!.email };
+  }
+
+  /**
+   * この版より前にログインし、まだ `account_id` の記録に移していない（拡張用のセッションしか持たない）。サーバが
+   * `GET /account` を持つ版になっていれば、拡張用のセッションでは呼べない（範囲の外で 403）ので、一度ログインし
+   * 直してもらう。古いサーバ（404）なら今のまま使う（ADR 0016 の 3-3）。
+   */
+  private async ensureMigrated(account: StoredAccount, api: ApiClient): Promise<void> {
+    if (typeof account.accountId === "string") return;
+    let legacy = false;
+    try {
+      legacy = (await api.account()) === null;
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 403)) throw err;
+    }
+    if (legacy) return;
+    await this.expireForRelogin(RELOGIN_FOR_ACCOUNT_ID);
+    throw new UserError(RELOGIN_FOR_ACCOUNT_ID);
+  }
+
   /** 拡張用のセッションを失効させ、ログインし直してもらう（アカウントの設定は残す）。 */
   private async expireForRelogin(reason: string): Promise<void> {
     const account = this.account;
@@ -731,6 +851,15 @@ export class Controller {
   /** 鍵束がその Vault の Vault Key を持っているか（テストで、選ばなかった Vault の鍵を捨てたことを確かめる）。 */
   holdsVaultKey(vaultId: string): boolean {
     return this.keyring?.has_vault(vaultId) ?? false;
+  }
+
+  /**
+   * 鍵束が Master Key か Account Key を持っているか（テストで、選んだ Vault を開いたあとに両方を捨てた
+   * ことを確かめる。ADR 0014 の 2、ADR 0017 の 1）。
+   */
+  holdsAccountOrMasterKey(): boolean {
+    const keyring = this.keyring ?? this.selecting?.keyring;
+    return !!keyring && (keyring.has_master_key() || keyring.account_key_id() !== undefined);
   }
 
   // ---- 表示 ----
@@ -798,6 +927,9 @@ export class Controller {
       matches: this.keyring ? this.autofill.matches() : [],
       agent: account?.agent ? (this.link?.connected ? "connected" : "disconnected") : null,
       agentFingerprint: this.agentFingerprint,
+      accountConfirm: this.accountConfirm
+        ? { kind: this.accountConfirm.kind, title: ACCOUNT_CONFIRM_TITLES[this.accountConfirm.kind] }
+        : null,
     };
   }
 
@@ -846,9 +978,12 @@ export class Controller {
     if (email === "") throw new UserError("メールアドレスを入力してください。");
     if (req.password === "") throw new UserError("マスターパスワードを入力してください。");
     const prev = this.account;
-    const same = !!prev && prev.serverUrl === serverUrl && prev.email.toLowerCase() === email.toLowerCase();
-    const secretKey = this.secretKeyFrom(req.secretKey, same ? prev : null);
+    // 認証の前は、置いてある Secret Key を使ってよいかだけをサーバの URL とメールアドレスで決める（違えば認証で断られる）。
+    // 前のアカウントと同じか（第 2 段の下限、Vault の選択、セッション）は、認証のあとに `account_id` で決める。
+    const sameLogin = !!prev && prev.serverUrl === serverUrl && prev.email.toLowerCase() === email.toLowerCase();
+    const secretKey = this.secretKeyFrom(req.secretKey, sameLogin ? prev : null);
     await this.cancelSelecting();
+    await this.dropAccountConfirm();
     const epoch = this.epoch;
 
     const fullTokens: Selecting["fullTokens"] = { current: null };
@@ -880,7 +1015,7 @@ export class Controller {
         serverUrl,
         email,
         kdf,
-        same,
+        same: sameLogin,
         prev,
         storeSecretKey: req.storeSecretKey,
         reselect: req.reselect,
@@ -895,7 +1030,7 @@ export class Controller {
       }
       await this.afterSignIn(signIn);
     } finally {
-      if (!handedOver) {
+      if (!handedOver && (stage === null || this.accountConfirm?.signIn.stage !== stage)) {
         stage?.clear();
         stage?.free();
         secretKey.fill(0);
@@ -908,11 +1043,28 @@ export class Controller {
    * につなぐか、鍵束を作って Vault を選ぶ画面にする。失敗したら、受け取った普通のセッションを失効させる。
    */
   private async afterSignIn(signIn: SignIn): Promise<void> {
-    const { api, fullTokens, stage, secretKey, serverUrl, email, kdf, same, prev, epoch } = signIn;
+    const { api, fullTokens, stage, secretKey, serverUrl, email, kdf, same: sameLogin, prev, epoch } = signIn;
     let keyring: Keyring | null = null;
     try {
+      let resolved: { accountId: string | null; email: string };
+      try {
+        resolved = await this.resolveAccount(api, serverUrl, email, signIn.confirmAccount, prev);
+      } catch (err) {
+        if (err instanceof AccountConfirmRequired) {
+          // 答えを待つ。セッションと鍵は、答えるか取りやめるまで持つ（呼び出し元は鍵を消さない）。
+          this.accountConfirm = { signIn, kind: err.kind };
+        }
+        throw err;
+      }
+      this.check(epoch);
+      const identity = { serverUrl, email: resolved.email, accountId: resolved.accountId };
+      const same = sameAccount(prev, identity);
       const master = await readMasterState(api);
-      if (same && prev && prev.masterKdf !== null && (master.kdf === null || !atLeast(master.kdf, prev.masterKdf))) {
+      // 第 2 段の下限は、同じアカウントのほか、まだ account_id を控えていない前の記録でサーバの URL とメールアドレスが
+      // 同じときにも当てる（新しい版に上げて最初のログインで、下限の確かめが外れる窓を作らない）。Vault の選択と
+      // セッションは、ID で確かめられないので引き継がない。
+      const floor = same ?? (sameLogin && prev && typeof prev.accountId !== "string" ? prev : null);
+      if (floor && floor.masterKdf !== null && (master.kdf === null || !atLeast(master.kdf, floor.masterKdf))) {
         throw new UserError(COST_LOWERED);
       }
       // Windows の常駐エージェントがあり、拡張に出す Vault をポリシーで決めていれば、つなぐ形にする（ADR 0014 の 2・6）
@@ -922,22 +1074,24 @@ export class Controller {
         await this.loginWithAgent({
           api,
           fullTokens,
-          base: { serverUrl, email, kdf, masterKdf: master.kdf },
+          base: { ...identity, kdf, masterKdf: master.kdf },
           status: agentStatus,
           epoch,
         });
         return;
       }
       keyring = buildKeyring(stage, master.kdf);
+      // 鍵の階層の版 2 では、Vault Key を開く前に Account Key を開く（ADR 0017 の 1）。Account Key は、
+      // 選んだ Vault を開いたあと Master Key と一緒に捨てる（`drop_master`）。
+      if (!openAccountKey(keyring, master.account)) throw new UserError(ACCOUNT_KEY_UNOPENED);
       const account: StoredAccount = {
-        serverUrl,
-        email,
+        ...identity,
         kdf,
         masterKdf: master.kdf,
         secretKey: signIn.storeSecretKey ? Array.from(secretKey) : null,
-        refreshToken: same && prev ? prev.refreshToken : null,
-        sessionId: same && prev ? prev.sessionId : null,
-        vaultIds: same && prev ? [...prev.vaultIds] : [],
+        refreshToken: same ? same.refreshToken : null,
+        sessionId: same ? same.sessionId : null,
+        vaultIds: same ? [...same.vaultIds] : [],
       };
       const knownState = await this.knownOf(account);
       const known = knownState.known;
@@ -968,9 +1122,45 @@ export class Controller {
     } catch (err) {
       keyring?.clear();
       keyring?.free();
-      if (this.selecting?.api !== api) await this.discardSession(serverUrl, api, fullTokens.current, false);
+      if (this.selecting?.api !== api && this.accountConfirm?.signIn.api !== api) {
+        await this.discardSession(serverUrl, api, fullTokens.current, false);
+      }
       throw err;
     }
+  }
+
+  /** 確かめに答えた。続けるなら、答えを付けてログインの続きを行う。 */
+  private async answerAccountConfirm(answer: boolean): Promise<void> {
+    const pending = this.accountConfirm;
+    if (!pending) throw new UserError("ログインし直してください。");
+    this.accountConfirm = null;
+    if (!answer) {
+      await this.releaseSignIn(pending.signIn, true);
+      return;
+    }
+    try {
+      await this.afterSignIn({ ...pending.signIn, confirmAccount: pending.kind, epoch: this.epoch });
+    } finally {
+      // 続けた結果、また確かめを待つことになったら（ほかの種類）、鍵はそのまま持つ。
+      const again = this.accountConfirm as { signIn: SignIn } | null;
+      if (again?.signIn.stage !== pending.signIn.stage) await this.releaseSignIn(pending.signIn, false);
+    }
+  }
+
+  /** 確かめを待っているログインを捨てる（ロック・新しいログイン）。 */
+  private async dropAccountConfirm(): Promise<void> {
+    const pending = this.accountConfirm;
+    if (!pending) return;
+    this.accountConfirm = null;
+    await this.releaseSignIn(pending.signIn, true);
+  }
+
+  /** ログインの途中の鍵を消す。`discard` なら、受け取った普通のセッションも失効させる。 */
+  private async releaseSignIn(signIn: SignIn, discard: boolean): Promise<void> {
+    signIn.stage.clear();
+    signIn.stage.free();
+    signIn.secretKey.fill(0);
+    if (discard) await this.discardSession(signIn.serverUrl, signIn.api, signIn.fullTokens.current, false);
   }
 
   // ---- 2 段階認証の承認（ADR 0015 の 3-2） ----
@@ -1067,9 +1257,11 @@ export class Controller {
       await this.afterSignIn({ ...signIn, epoch: this.epoch });
     } finally {
       if (this.approving === approving) this.approving = null;
-      signIn.stage.clear();
-      signIn.stage.free();
-      signIn.secretKey.fill(0);
+      if (this.accountConfirm?.signIn.stage !== signIn.stage) {
+        signIn.stage.clear();
+        signIn.stage.free();
+        signIn.secretKey.fill(0);
+      }
       await this.platform.session.remove([SESSION_APPROVAL]).catch(() => undefined);
     }
   }
@@ -1135,10 +1327,10 @@ export class Controller {
     const epoch = this.epoch;
     const prev = this.account;
     const prevApi = this.api;
-    const same = !!prev && prev.serverUrl === sel.account.serverUrl && prev.email.toLowerCase() === sel.account.email.toLowerCase();
+    const same = sameAccount(prev, sel.account);
     // 同じアカウントの古い拡張用のセッションは、発行と同じトランザクションでサーバが失効させる。
     // 201 が返るまで、新しい範囲の鍵を使い始めない。
-    const issued = await sel.api.issueExtensionSession(ids, this.platform.deviceName, same ? prev.sessionId : null);
+    const issued = await sel.api.issueExtensionSession(ids, this.platform.deviceName, same ? same.sessionId : null);
     // 普通のセッションは、すぐにログアウトして捨てる。
     void this.discardSession(sel.account.serverUrl, sel.api, sel.fullTokens.current, false);
     const account: StoredAccount = {
@@ -1247,6 +1439,8 @@ export class Controller {
         const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
         api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
       }
+      await this.ensureMigrated(account, api);
+      this.check(epoch);
       const master = await readMasterState(api);
       this.check(epoch);
       // 確かめたコストより低い第 2 段は受け付けない（サーバが下げて弱い鍵を作らせない）。
@@ -1254,6 +1448,9 @@ export class Controller {
         throw new UserError(COST_LOWERED);
       }
       temp = buildKeyring(stage, master.kdf);
+      // 版 2：今の世代の Master Key で包んだ Account Key を開く。ロックの解除ではサーバに Auth Key を
+      // 送らないので、開けなければパスワードか Secret Key が違う。
+      if (!openAccountKey(temp, master.account)) throw new UserError(WRONG_PASSWORD);
       const known = await this.openKnown(account);
       const states = new Map<string, VaultView["state"]>();
       const names = new Map<string, VaultLabel | null>();
@@ -1284,7 +1481,7 @@ export class Controller {
         epochs.set(id, v.key_epoch);
         names.set(id, decryptLabel(temp, v));
       }
-      // すべての Vault の鍵が開けなかった（どれも同じ Master Key で包んである）。
+      // すべての Vault の鍵が開けなかった（どれも同じ Master Key、版 2 では同じ Account Key で包んである）。
       if (epochs.size === 0 && failed > 0) throw new UserError(WRONG_PASSWORD);
       // パスワードを確かめられる Vault が 1 つも無い（どれも削除されたか、巻き戻されている）。
       if (epochs.size === 0) throw new UserError(NO_VAULT);
@@ -1354,6 +1551,14 @@ export class Controller {
     this.cursor = since;
     this.lastSyncAt = this.platform.now();
     await this.knownStore?.flush();
+    const pending = this.pendingRecord;
+    if (pending && pending.serverUrl === account.serverUrl && pending.accountId === account.accountId) {
+      this.pendingRecord = null;
+      const markersKey = accountMarkersKey(pending.serverUrl);
+      const store = await ChromeKnownStorage.open(this.platform.local, markersKey);
+      recordAccount(store, markersKey, pending.email, pending.accountId);
+      await store.flush();
+    }
   }
 
   private async applyPage(page: SyncPage, items: Map<string, ItemEntry>, account: StoredAccount): Promise<void> {
@@ -1455,6 +1660,7 @@ export class Controller {
     void this.cancelSelecting();
     // 承認を待っているログインも取りやめ、導出した鍵を消す。
     this.endApproval(null);
+    void this.dropAccountConfirm();
     this.notices = reason ? [reason] : [];
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
@@ -1622,7 +1828,7 @@ export class Controller {
 
   /** アカウントの基準。今のアカウントなら今のものを、別のアカウントなら新しく読んで返す（入れ替えない）。 */
   private async knownOf(account: StoredAccount): Promise<OpenedKnown> {
-    const key = knownKey(account.serverUrl, account.email);
+    const key = knownKeyOf(account);
     if (this.known && this.knownStore && this.knownKeyName === key) {
       return { key, store: this.knownStore, known: this.known };
     }
@@ -1815,13 +2021,31 @@ function isKeyRollback(known: KnownRevisions, v: ServerVault): boolean {
 }
 
 /**
- * Master Key を持つ鍵束で、Vault Key を開く。確認済みの鍵の世代より古ければ開かない。
- * 開けたら（AAD の検証を通ったら）、その世代を確認済みの基準に足す。
+ * 鍵の階層の版 2 なら、Master Key で包んだ Account Key を開いて鍵束に入れる（ADR 0017 の 1）。
+ * 版 1（`account` が `null`）では何もしない。開けなければ `false`。
+ */
+function openAccountKey(keyring: Keyring, account: AccountKeyRef | null): boolean {
+  if (account === null) return true;
+  try {
+    keyring.unlock_account_key_with_master(account.id, account.wrapped);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Master Key を持つ鍵束で、Vault Key を開く（版 2 では Account Key で）。確認済みの鍵の世代より古ければ
+ * 開かない。開けたら（AAD の検証を通ったら）、その世代を確認済みの基準に足す。
  */
 function openVault(keyring: Keyring, known: KnownRevisions, v: ServerVault): boolean {
   if (isKeyRollback(known, v)) return false;
   try {
-    keyring.unlock_vault(v.id, BigInt(v.key_epoch), v.wrapped_key);
+    if (keyring.account_key_id() !== undefined) {
+      keyring.unlock_vault_with_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
+    } else {
+      keyring.unlock_vault(v.id, BigInt(v.key_epoch), v.wrapped_key);
+    }
   } catch {
     return false;
   }
