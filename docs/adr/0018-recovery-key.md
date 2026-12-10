@@ -76,7 +76,7 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
 
 | メソッドと route | 認証 | すること |
 |---|---|---|
-| `GET /account/recovery-key` | 普通のセッション | 有無、作った日、最後に使った日 |
+| `GET /account/recovery-key` | 普通のセッション | 復旧キーの ID（`recovery_key_id`。無ければ null）、作った日、最後に使った日 |
 | `PUT /account/recovery-key` | 普通のセッション＋本人の確かめ | 作る・作り直す（保留）。本文（`SecretJson`）は `{ "current_auth_key", "expected_recovery_key_id", "recovery_key_id", "recovery_wrapped_account_key", "account_key_id", "recovery_auth_key" }`。保留の列（`recovery_pending_*`）に置くだけで、今の復旧キーは使えるまま |
 | `POST /account/recovery-key/confirm` | 普通のセッション | 本文 `{ "recovery_key_id" }`。保留のものを今の復旧キーに切り替える |
 | `DELETE /account/recovery-key` | 普通のセッション＋本人の確かめ | 無効にする。列を NULL にする |
@@ -112,7 +112,7 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
   - ADR 0015 の保留中のログイン（`pending_logins`）は使わない。そこで 2 つ目の要素を終える API（`/auth/login/passkey`、`/auth/login/recovery`、`/auth/login/poll`）はトークンを出すので、乗せると、パスワードを変えずに復旧キーを残したままセッションが取れてしまう
   - 専用の `POST /auth/recovery/second-factor/options` と `POST /auth/recovery/second-factor`（`recovery_id`、`recovery_secret` と、アサーションか復旧コード）を置く。WebUI のその場の確かめ（ADR 0015 の 3-1）と同じ呼び方だけを受け付け、承認の画面（ADR 0015 の 3-2）は使わない。承認の画面に回すと、攻撃者が始めた復旧を利用者に承認させられ、パスワードの再設定まで進むため
   - パスキーで通ったら `second_factor_passed_at` を入れる。復旧コードで通ったら、そのコードはまだ消さず、ハッシュを `used_recovery_code_hash` に控える（`complete` のトランザクションで消す。`complete` が 409 で失敗したときにコードだけ失われないように）。通ったら、下の「応答」の中身を返す。失敗は ADR 0015 の 4 の 2 つ目の要素の失敗として数える
-- **応答**：パスキーが無いアカウントでは `start` の 200 で、パスキーのあるアカウントでは `second-factor` の 200 で、`recovery_wrapped_account_key`、`account_key_id`、第 1 段の情報（`kdf-params` と同じ）、今の第 2 段の目標、`master_key_generation` を返す。トークンは出さない。第 2 段の目標が変わって `complete` が 409 `kdf_target_changed` になったときは、`POST /auth/recovery/params`（`recovery_id`、`recovery_secret`）で目標と世代を取り直す
+- **応答**：パスキーが無いアカウントでは `start` の 200 で、パスキーのあるアカウントでは `second-factor` の 200 で、`recovery_wrapped_account_key`、復旧キーの ID（`recovery_key_id`。復号時の AAD の `item_id`）、`account_key_id`、第 1 段の情報（`kdf-params` と同じ）、今の第 2 段の目標、`master_key_generation` を返す。トークンは出さない。第 2 段の目標が変わって `complete` が 409 `kdf_target_changed` になったときは、`POST /auth/recovery/params`（`recovery_id`、`recovery_secret`）で目標と世代を取り直す
 - **新しいパスワード**：クライアントは Account Key を開き、新しいマスターパスワードで第 1 段・第 2 段を導出する（`kdf_salt` と `base_cost` は変えない。第 2 段は ADR 0016 の 2-2 の表のとおり）。新しい Master Key で Account Key を包み直し、送る前に開けることを確かめる
 - **復旧キーは使い捨て**：`complete` で、今の復旧キーの列（と保留の列）を NULL にする。使った復旧キーを残すと、印刷した紙を見た人が、次の忘れたときまで使い続けられるため。新しい復旧キーは、`complete` の中では作らず、完了のあとの画面で 4 の手順（`PUT` と `confirm`）で作らせる。クライアントは新しいパスワードの Auth Key をまだメモリに持っているので、`current_auth_key` に使える。控える前に画面を閉じても、復旧キーが無い状態がはっきりするだけで、誰も知らないキーがサーバに残ることは無い。設定の画面は「復旧キーがありません」と出して作るよう促す
 - **完了**：`POST /auth/recovery/complete`（本文は `{ "recovery_id", "recovery_secret", "new_auth_key", "master_kdf", "expected_generation", "wrapped_account_key", "account_key_id" }`）。認証なしで呼べるので、サーバはまず軽い照合（`recovery_secret` のハッシュ、期限、2 つ目の要素を通したか）を行い、通ってから新しい検証子の Argon2id を、書き込みのロックの前に計算する（ADR 0016 の 2-4）。計算は、ADR 0016 の 1-2 の登録と同じく、ログインのための枠を空けておく同時実行の上限に入れる。そのあと 1 つのトランザクションで次を行う

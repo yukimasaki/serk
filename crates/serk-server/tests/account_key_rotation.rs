@@ -17,18 +17,22 @@ use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use serk_core::test_vectors::KDF_VECTOR;
 use serk_core::{
-    AccountKey, Envelope, KdfCost, KdfParams, MasterKdfParams, MasterKey, SecretKey, SymmetricKey,
-    VaultMetadata, derive_first_stage, encrypt_vault_metadata, generate_account_key,
-    generate_key_id, generate_vault_key, unwrap_account_key_with_master, unwrap_vault_key,
-    unwrap_vault_key_with_account_key, wrap_account_key_with_master, wrap_vault_key,
+    AccountKey, Envelope, KdfCost, KdfParams, MasterKdfParams, MasterKey, RecoveryKey, SecretKey,
+    SymmetricKey, VaultMetadata, derive_first_stage, derive_recovery_keys, encrypt_vault_metadata,
+    generate_account_key, generate_key_id, generate_vault_key, unwrap_account_key_with_master,
+    unwrap_account_key_with_recovery, unwrap_vault_key, unwrap_vault_key_with_account_key,
+    wrap_account_key_with_master, wrap_account_key_with_recovery, wrap_vault_key,
     wrap_vault_key_with_account_key,
 };
-use serk_server::config::{Argon2Cost, Settings};
+use serk_server::config::{Argon2Cost, Settings, WebauthnSettings};
 use serk_server::{AppState, db, router};
 use sqlx::SqlitePool;
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tower::ServiceExt as _;
+use webauthn_authenticator_rs::WebauthnAuthenticator as _;
+use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
 
 const TARGET: Argon2Cost = Argon2Cost {
     memory_kib: 32,
@@ -1411,4 +1415,415 @@ async fn users_check_refuses_inconsistent_updates() {
     .execute(&pool)
     .await
     .unwrap();
+}
+
+const RECOVERY_KEY: &str = "/api/v1/account/recovery-key";
+const RECOVERY_START: &str = "/api/v1/auth/recovery/start";
+const RECOVERY_COMPLETE: &str = "/api/v1/auth/recovery/complete";
+const RECOVERY_SECOND_FACTOR: &str = "/api/v1/auth/recovery/second-factor";
+
+async fn recovery_request(app: &TestApp, path: &str, body: Value) -> Res {
+    app.call(Method::POST, path, None, None, Some(body)).await
+}
+
+fn recovery_key_body(a: &V2, expected: Option<&Value>) -> (Value, RecoveryKey) {
+    let id = generate_key_id().unwrap();
+    let key = RecoveryKey::generate().unwrap();
+    let keys = derive_recovery_keys(&key, &a.c.secret_key).unwrap();
+    let body = json!({
+        "current_auth_key": a.c.auth_key_b64,
+        "expected_recovery_key_id": expected,
+        "recovery_key_id": id,
+        "recovery_wrapped_account_key":
+            wrap_account_key_with_recovery(&keys.wrap_key, &id, &a.account_key).unwrap().to_string(),
+        "account_key_id": a.account_key_id,
+        "recovery_auth_key": URL_SAFE_NO_PAD.encode(keys.auth_key.as_bytes()),
+    });
+    (body, key)
+}
+
+async fn setup_recovery_key(app: &TestApp, a: &V2) -> (Value, RecoveryKey) {
+    let (body, key) = recovery_key_body(a, None);
+    let put = app
+        .call(
+            Method::PUT,
+            RECOVERY_KEY,
+            Some(&a.token),
+            None,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.raw);
+    let confirm = app
+        .post(
+            &a.token,
+            "/api/v1/account/recovery-key/confirm",
+            json!({"recovery_key_id": body["recovery_key_id"]}),
+        )
+        .await;
+    assert_eq!(confirm.status, StatusCode::NO_CONTENT, "{}", confirm.raw);
+    (body, key)
+}
+
+fn recovery_start_body(a: &V2, key: &Value) -> Value {
+    json!({
+        "email": a.c.email,
+        "recovery_auth_key": key["recovery_auth_key"],
+        "device_name": "Recovery test",
+    })
+}
+
+fn recovery_attempt_ref(attempt: &Value) -> Value {
+    json!({
+        "recovery_id": attempt["recovery_id"],
+        "recovery_secret": attempt["recovery_secret"],
+    })
+}
+
+fn recovery_completion(a: &V2, attempt: &Value) -> (Value, MasterKey) {
+    let stage = derive_first_stage(b"new test password", &a.c.secret_key, &a.c.kdf).unwrap();
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    let master = stage.master_key_v2(&params).unwrap();
+    let mut body = recovery_attempt_ref(attempt);
+    body["master_kdf"] = master_json(&params);
+    body["expected_generation"] = json!(2);
+    body["account_key_id"] = json!(a.account_key_id);
+    body["new_auth_key"] = json!(URL_SAFE_NO_PAD.encode(stage.auth_key().unwrap().as_bytes()));
+    body["wrapped_account_key"] = json!(
+        wrap_account_key_with_master(&master, &a.account_key_id, &a.account_key)
+            .unwrap()
+            .to_string()
+    );
+    (body, master)
+}
+
+#[tokio::test]
+async fn recovery_keeps_the_vault_and_consumes_the_key_and_old_sessions() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "recovery@example.com", &["v"]).await;
+    let (key_body, key) = setup_recovery_key(&app, &a).await;
+    let status = app
+        .call(Method::GET, RECOVERY_KEY, Some(&a.token), None, None)
+        .await;
+    assert_eq!(status.body["recovery_key_id"], key_body["recovery_key_id"]);
+    let (replacement, _) = recovery_key_body(&a, Some(&status.body["recovery_key_id"]));
+    let put = app
+        .call(
+            Method::PUT,
+            RECOVERY_KEY,
+            Some(&a.token),
+            None,
+            Some(replacement.clone()),
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::NO_CONTENT);
+
+    let old = recovery_request(
+        &app,
+        "/api/v1/auth/login",
+        json!({"email": a.c.email, "auth_key": a.c.auth_key_b64}),
+    )
+    .await;
+    let started = recovery_request(&app, RECOVERY_START, recovery_start_body(&a, &key_body)).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.raw);
+    let keys = derive_recovery_keys(&key, &a.c.secret_key).unwrap();
+    let wrapped: Envelope = started.body["recovery_wrapped_account_key"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let opened = unwrap_account_key_with_recovery(
+        &keys.wrap_key,
+        started.body["recovery_key_id"].as_str().unwrap(),
+        &wrapped,
+    )
+    .unwrap();
+    assert_eq!(opened, a.account_key);
+    assert!(started.body.get("session").is_none());
+    let (complete, master) = recovery_completion(&a, &started.body);
+    let finished = recovery_request(&app, RECOVERY_COMPLETE, complete.clone()).await;
+    assert_eq!(finished.status, StatusCode::OK, "{}", finished.raw);
+    assert_eq!(finished.body["master_key_generation"], 3);
+    let recovered = finished.body["session"]["access_token"].as_str().unwrap();
+
+    let master_state = app
+        .call(
+            Method::GET,
+            "/api/v1/account/master-kdf",
+            Some(recovered),
+            None,
+            None,
+        )
+        .await;
+    let stored: Envelope = master_state.body["wrapped_account_key"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unwrap_account_key_with_master(&master, &a.account_key_id, &stored).unwrap(),
+        opened
+    );
+    let v = vault_row(&app, recovered, "v").await;
+    let stored: Envelope = v["wrapped_key"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        unwrap_vault_key_with_account_key(&opened, "v", epoch_of(&v), &stored).unwrap(),
+        a.vault_keys[0].1
+    );
+    let info = app
+        .call(Method::GET, "/api/v1/account", Some(recovered), None, None)
+        .await;
+    assert_eq!(info.body["recovery_used_device"], "Recovery test");
+    assert!(info.body["recovery_used_at"].is_number());
+
+    let old_access = app
+        .call(Method::GET, "/api/v1/account", Some(&a.token), None, None)
+        .await;
+    let old_refresh = recovery_request(
+        &app,
+        "/api/v1/auth/refresh",
+        json!({"refresh_token": old.body["refresh_token"]}),
+    )
+    .await;
+    for revoked in [old_access, old_refresh] {
+        assert_eq!(revoked.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(revoked.body["error"], "session_revoked");
+        assert_eq!(revoked.body["reason"], "recovery");
+        assert!(revoked.body["at"].is_number());
+    }
+    assert_eq!(
+        recovery_request(&app, RECOVERY_COMPLETE, complete)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    for body in [key_body, replacement] {
+        assert_eq!(
+            recovery_request(&app, RECOVERY_START, recovery_start_body(&a, &body))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
+#[tokio::test]
+async fn recovery_requires_passkey_or_code_and_consumes_code_only_at_completion() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "second-factor@example.com", &[]).await;
+    let (key_body, _) = setup_recovery_key(&app, &a).await;
+
+    let before_registration =
+        recovery_request(&app, RECOVERY_START, recovery_start_body(&a, &key_body)).await;
+    assert_eq!(before_registration.status, StatusCode::OK);
+    let origin = WebauthnSettings::for_tests().origin;
+    let mut authenticator = SoftPasskey::new(true);
+    let options = app
+        .post(
+            &a.token,
+            "/api/v1/account/passkeys/registration/options",
+            json!({"auth_key": a.c.auth_key_b64}),
+        )
+        .await;
+    let challenge: CreationChallengeResponse =
+        serde_json::from_value(options.body["options"].clone()).unwrap();
+    let credential = authenticator
+        .do_registration(origin.clone(), challenge)
+        .unwrap();
+    let registered = app.post(&a.token, "/api/v1/account/passkeys", json!({
+        "challenge_id": options.body["challenge_id"], "credential": credential, "name": "Test authenticator",
+    })).await;
+    assert_eq!(registered.status, StatusCode::CREATED, "{}", registered.raw);
+    let (pre_registration, _) = recovery_completion(&a, &before_registration.body);
+    assert_eq!(
+        recovery_request(&app, RECOVERY_COMPLETE, pre_registration)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let started = recovery_request(&app, RECOVERY_START, recovery_start_body(&a, &key_body)).await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.raw);
+    assert_eq!(started.body["second_factor_required"], true);
+    assert!(started.body.get("recovery_wrapped_account_key").is_none());
+    let (complete, _) = recovery_completion(&a, &started.body);
+    assert_eq!(
+        recovery_request(&app, RECOVERY_COMPLETE, complete)
+            .await
+            .body["error"],
+        "second_factor_required"
+    );
+
+    let mut proof = recovery_attempt_ref(&started.body);
+    let options = recovery_request(
+        &app,
+        "/api/v1/auth/recovery/second-factor/options",
+        proof.clone(),
+    )
+    .await;
+    assert_eq!(options.status, StatusCode::OK, "{}", options.raw);
+    let challenge: RequestChallengeResponse =
+        serde_json::from_value(options.body["options"].clone()).unwrap();
+    proof["credential"] = json!(authenticator.do_authentication(origin, challenge).unwrap());
+    let verified = recovery_request(&app, RECOVERY_SECOND_FACTOR, proof).await;
+    assert_eq!(verified.status, StatusCode::OK, "{}", verified.raw);
+    assert_eq!(
+        verified.body["recovery_key_id"],
+        key_body["recovery_key_id"]
+    );
+    assert!(verified.body.get("session").is_none());
+
+    let started = recovery_request(&app, RECOVERY_START, recovery_start_body(&a, &key_body)).await;
+    let mut proof = recovery_attempt_ref(&started.body);
+    proof["recovery_code"] = registered.body["recovery_codes"][0].clone();
+    let verified = recovery_request(&app, RECOVERY_SECOND_FACTOR, proof).await;
+    assert_eq!(verified.status, StatusCode::OK, "{}", verified.raw);
+
+    let count_codes =
+        || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM recovery_codes").fetch_one(&pool);
+    let before = count_codes().await.unwrap();
+    let (mut complete, _) = recovery_completion(&a, &started.body);
+    complete["expected_generation"] = json!(1);
+    assert_eq!(
+        recovery_request(&app, RECOVERY_COMPLETE, complete.clone())
+            .await
+            .body["error"],
+        "master_key_changed"
+    );
+    assert_eq!(count_codes().await.unwrap(), before);
+    complete["expected_generation"] = json!(2);
+    let finished = recovery_request(&app, RECOVERY_COMPLETE, complete).await;
+    assert_eq!(finished.status, StatusCode::OK, "{}", finished.raw);
+    assert_eq!(count_codes().await.unwrap(), before - 1);
+    let token = finished.body["session"]["access_token"].as_str().unwrap();
+    let sessions = app
+        .call(
+            Method::GET,
+            "/api/v1/auth/sessions",
+            Some(token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(sessions.body["sessions"][0]["login_method"], "recovery_key");
+}
+
+#[tokio::test]
+async fn recovery_migration_preserves_existing_sessions_and_their_children() {
+    let pool = empty_pool().await;
+    migrate_up_to(&pool, 14).await;
+    let user_id = insert_user(&pool, "existing@example.com").await;
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, access_token_hash, access_expires_at,
+                               refresh_token_hash, refresh_expires_at, created_at, last_used_at)
+         VALUES ('s', ?, randomblob(32), 100, randomblob(32), 200, 0, 0)",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO webauthn_challenges (id, user_id, session_id, purpose, state, expires_at)
+         VALUES ('challenge', ?, 's', 'step_up', '{}', 100)",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for statement in [
+        "INSERT INTO used_refresh_tokens VALUES (randomblob(32), 's', 100)",
+        "INSERT INTO sync_continuations VALUES (randomblob(32), 's', 0, 0, 0, NULL)",
+        "INSERT INTO session_vault_scopes VALUES ('s', 'v', 1)",
+        "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
+         SELECT user_id, randomblob(32), '{}', 'test', 0 FROM sessions WHERE id = 's'",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    migrate_up_to(&pool, 15).await;
+    for statement in [
+        "SELECT count(*) FROM sessions WHERE id = 's' AND login_method = 'auth_key'",
+        "SELECT count(*) FROM used_refresh_tokens WHERE session_id = 's'",
+        "SELECT count(*) FROM sync_continuations WHERE session_id = 's'",
+        "SELECT count(*) FROM session_vault_scopes WHERE session_id = 's'",
+        "SELECT count(*) FROM webauthn_challenges WHERE session_id = 's'",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(statement))
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "{statement}",
+        );
+    }
+    let result = sqlx::query(
+        "INSERT INTO sessions (id, user_id, access_token_hash, access_expires_at,
+                               refresh_token_hash, refresh_expires_at, created_at, last_used_at,
+                               login_method)
+         VALUES ('no-second-factor', ?, randomblob(32), 100, randomblob(32), 200, 0, 0, 'recovery_key')",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("second_factor_required")
+    );
+}
+
+#[tokio::test]
+async fn account_key_rotation_clears_recovery_key_pending_key_and_attempt() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "rotation-recovery@example.com", &[]).await;
+    let (key_body, _) = setup_recovery_key(&app, &a).await;
+    let started = recovery_request(&app, RECOVERY_START, recovery_start_body(&a, &key_body)).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.raw);
+    let (pending, _) = recovery_key_body(&a, Some(&key_body["recovery_key_id"]));
+    let put = app
+        .call(
+            Method::PUT,
+            RECOVERY_KEY,
+            Some(&a.token),
+            None,
+            Some(pending.clone()),
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::NO_CONTENT);
+    let token = begin(&app, &a.token, begin_body(&a, &Pending::new(), 2, &[])).await;
+    let status = app
+        .call(Method::GET, RECOVERY_KEY, Some(&token), None, None)
+        .await;
+    assert_eq!(status.body["recovery_key_id"], Value::Null);
+    let rejected = app
+        .post(
+            &token,
+            "/api/v1/account/recovery-key/confirm",
+            json!({"recovery_key_id": pending["recovery_key_id"]}),
+        )
+        .await;
+    assert_eq!(rejected.status, StatusCode::CONFLICT);
+    assert_eq!(
+        recovery_request(
+            &app,
+            "/api/v1/auth/recovery/params",
+            recovery_attempt_ref(&started.body)
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let attempt_count: i64 = sqlx::query_scalar("SELECT count(*) FROM recovery_attempts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(attempt_count, 0);
 }

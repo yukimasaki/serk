@@ -10,6 +10,7 @@ mod page;
 pub mod passkeys;
 pub mod prf;
 pub mod quota;
+pub(crate) mod recovery;
 pub mod rotation;
 pub mod scope;
 pub mod sync;
@@ -70,6 +71,24 @@ pub fn router() -> Router<AppState> {
             "/account",
             get(account::get_account).delete(account::delete_account),
         )
+        .route(
+            "/account/recovery-key",
+            get(recovery::status)
+                .put(recovery::put)
+                .delete(recovery::delete),
+        )
+        .route("/account/recovery-key/confirm", post(recovery::confirm))
+        .route("/auth/recovery/start", post(recovery::start))
+        .route(
+            "/auth/recovery/second-factor/options",
+            post(recovery::options),
+        )
+        .route(
+            "/auth/recovery/second-factor",
+            post(recovery::second_factor),
+        )
+        .route("/auth/recovery/params", post(recovery::params))
+        .route("/auth/recovery/complete", post(recovery::complete))
         .route("/account/email", post(account::change_email))
         .route(
             "/account/password",
