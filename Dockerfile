@@ -2,7 +2,10 @@
 #
 # serk-server（WebUI を埋め込んだもの）のコンテナイメージ。使い方は docs/server-container.md。
 #
-#   docker build -t serk-server .
+#   git archive --format=tar HEAD | docker build -t serk-server -
+#
+# git archive で、コミット済みのファイルだけをビルドに送る（チェックアウトに置いた DB・鍵・下書きを送らない）。
+# `docker build .` でもビルドできるが、そのときは .dockerignore の許可リストだけが頼りになる。
 #
 # 1. build：WebUI（web/dist。serk-wasm を含む）と第三者ライセンスの一覧を作り、serk-server を release でビルドする
 # 2. runtime：distroless の cc（glibc と CA 証明書だけ）に serk-server と LICENSE を置く。root では動かさない

@@ -3,8 +3,11 @@
 リポジトリ直下の `Dockerfile` は、WebUI（`web/dist`）を埋め込んだ `serk-server` のイメージを作る。
 
 ```bash
-docker build -t serk-server .
+git archive --format=tar HEAD | docker build -t serk-server -
 ```
+
+`git archive` で、コミット済みのファイルだけをビルドに送る。チェックアウトに置いた DB・鍵・下書き（`web/public/` に置いたファイルは
+WebUI としてそのまま配信される）をビルダーに送らないため。`docker build .` でもビルドできるが、そのときは `.dockerignore` の許可リストだけで守る。
 
 - ビルドの段で、`serk-wasm`・WebUI・第三者ライセンスの一覧（`server` のプロファイル）を作り、`serk-server` を release でビルドする
 - 実行の段は `gcr.io/distroless/cc-debian12:nonroot`。シェルも `curl` も入らない。`nonroot`（uid 65532）で動く
@@ -21,6 +24,7 @@ serk-server は TLS を終端しない。必ず TLS 終端プロキシ（リバ�
 services:
   serk:
     image: serk-server
+    container_name: serk
     restart: always
     # バインドマウントのフォルダの持ち主に合わせる（名前付きボリュームなら要らない）
     user: "1000:1000"
@@ -78,9 +82,11 @@ DB の容量と鍵の検証の CPU を使う）。
   書き出し先は、毎回、その uid だけが書ける新しいフォルダにする（前の写しやフォルダの権限を引き継がないため）
 
   ```bash
-  uid="$(docker inspect -f '{{.Config.User}}' serk)"   # 例 1000:1000。空ならイメージの nonroot（65532）
-  docker run --rm --volumes-from serk --user "${uid:-65532:65532}" -v "<その uid だけが書ける新しいフォルダ>:/backup" \
+  # --volumes-from には動いているコンテナ（上の例の container_name: serk）を、--user には compose の user と同じ数値の uid:gid を渡す
+  # （名前付きボリュームで user を書いていなければ、イメージの nonroot の 65532:65532）
+  docker run --rm --volumes-from serk --user 1000:1000 -v "<その uid だけが書ける新しいフォルダ>:/backup" \
     <sqlite3 の入ったイメージ> sh -c 'test -s /data/serk.db && umask 077 && sqlite3 /data/serk.db ".backup /backup/serk.db"'
   ```
+- 上の `/data/serk.db` は、`SERK_DATABASE_URL` が既定のときの DB。変えたときは、その接続先のファイルを指定する
 - 写しには、ログインの検証子とサーバ固有の秘密が入る。暗号化してから外へ出す
 - 戻すときは、サーバを止めて `serk.db` を置き換え、`serk.db-wal`・`serk.db-shm` を消してから起動する
