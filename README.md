@@ -64,7 +64,13 @@ API_TOKEN=serk://dev/api/token serk run -- sh -c 'echo "API_TOKEN は ${#API_TOK
 
 # CLI で作ったアイテムは、WebUI の「同期」で表示される
 serk item create db --vault dev --generate password
+
+# .env の変数を、1 つのアイテムの hidden のフィールドにまとめて入れる（標準入力なら `-`）
+serk item import-env --vault dev --title app .env
+serk read serk://dev/app/DATABASE_URL
 ```
+
+`item import-env` は、読み手（Next.js・Bun・Node.js）で解釈が割れる行（引用符の閉じ忘れ、`$NAME` の展開、`"` の中のバックスラッシュなど）が 1 つでもあれば、行の番号と理由だけを出し、アイテムを作りません。取り込んだら、元の `.env` を削除してください。
 
 ワンタイムパスワード（型 `totp`）のフィールドには、サービスが発行したセットアップキー（Base32 の文字列か `otpauth://` の URI）を入れます。今のコードは `serk item get <アイテム> --vault <Vault> --otp` で読めます（標準出力にはコードだけを出します。フィールドが 2 つ以上あるときは `--field` で選びます）。WebUI では、アイテムの詳細に今のコードと残りの秒数が出ます。
 

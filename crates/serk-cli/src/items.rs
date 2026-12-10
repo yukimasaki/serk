@@ -7,6 +7,7 @@
 //! 端末でなければ標準入力から読む（値が 1 つなら全体、2 つ以上なら 1 行ずつ）。
 
 use std::io::{IsTerminal as _, Read as _, Write};
+use std::path::Path;
 
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -1001,14 +1002,79 @@ pub fn item_create(
         payload.tags = tags.clone();
     }
     apply_fields(ctx, &mut payload, &fields, &opts.generate)?;
+    let created = send_new_item(ctx, &account, &store, &v, &payload)?;
+    println!("アイテムを作りました: {title}（{}）", created.id);
+    Ok(())
+}
+
+/// 新しいアイテムを暗号化して送り、キャッシュを合わせる。
+fn send_new_item(
+    ctx: &Ctx,
+    account: &Account,
+    store: &Store,
+    v: &CachedVault,
+    payload: &ItemPayload,
+) -> anyhow::Result<ItemDto> {
     let id = new_id()?;
-    let env = store.keys().encrypt_item(&v, &id, 1, &payload)?;
-    let created: ItemDto = session::with_api(&ctx.home, &account, |api| {
+    let env = store.keys().encrypt_item(v, &id, 1, payload)?;
+    let created: ItemDto = session::with_api(&ctx.home, account, |api| {
         api.create_item(&v.id, &id, &env, v.generation, v.key_epoch)
     })?;
     check_response(ctx, 1, &created)?;
-    after_write(ctx, &account);
+    after_write(ctx, account);
+    Ok(created)
+}
+
+/// `.env` の形の内容を読む（`source` が無いか `-` なら標準入力）。
+fn read_env_source(source: Option<&Path>) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    match source {
+        Some(path) if path != Path::new("-") => {
+            let file = std::fs::File::open(path)
+                .with_context(|| format!("{} を開けません", path.display()))?;
+            read_limited(file, MAX_STDIN)
+        }
+        _ => {
+            anyhow::ensure!(
+                !std::io::stdin().is_terminal(),
+                "ファイルを指定するか、標準入力に渡してください"
+            );
+            read_limited(std::io::stdin().lock(), MAX_STDIN)
+        }
+    }
+}
+
+/// `serk item import-env`：`.env` の形の内容から、変数ごとに隠したフィールドを持つアイテムを 1 つ作る。
+///
+/// 読めない行が 1 つでもあれば、行の番号と理由だけを出し、何も作らない。
+pub fn item_import_env(
+    ctx: &Ctx,
+    vault: Option<&str>,
+    title: &str,
+    source: Option<&Path>,
+) -> anyhow::Result<()> {
+    crate::uri::validate_segment(crate::uri::Segment::Item, title)
+        .map_err(|e| anyhow::anyhow!("アイテムのタイトル: {e}"))?;
+    let bytes = read_env_source(source)?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| anyhow::anyhow!("内容が UTF-8 ではありません"))?;
+    let vars =
+        crate::dotenv::parse(text).map_err(|e| anyhow::anyhow!("{e}。何も保存していません"))?;
+    anyhow::ensure!(!vars.is_empty(), "変数がありません。何も保存していません");
+    let (account, store) = open_for_write(ctx)?;
+    let v = store.vault(vault)?;
+    ensure_title_free(&store, &v, title, None)?;
+    let mut payload = ItemPayload::new("secret_bundle".to_owned(), title);
+    for (name, value) in &vars {
+        set_field(&mut payload, name, value, Some(FieldType::Hidden));
+    }
+    drop(vars);
+    let created = send_new_item(ctx, &account, &store, &v, &payload)?;
     println!("アイテムを作りました: {title}（{}）", created.id);
+    println!("{}", field_names(&payload));
+    match source.filter(|p| *p != Path::new("-")) {
+        Some(path) => println!("元のファイルを削除してください: {}", path.display()),
+        None => println!("元のファイルを削除してください"),
+    }
     Ok(())
 }
 

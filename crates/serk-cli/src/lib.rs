@@ -277,6 +277,17 @@ pub enum ItemCommand {
         #[arg(long)]
         title: Option<String>,
     },
+    /// `.env` の形のファイルから、変数ごとに hidden のフィールドを持つアイテムを作る。
+    ImportEnv {
+        /// アイテムのタイトル。
+        #[arg(long)]
+        title: String,
+        /// 対象の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
+        #[arg(long)]
+        vault: Option<String>,
+        /// `.env` の形のファイル（省略か `-` で標準入力）。
+        file: Option<PathBuf>,
+    },
     /// アイテムをゴミ箱へ移す（--purge で完全に削除する）。
     Delete {
         #[command(flatten)]
@@ -424,6 +435,7 @@ fn describe(cmd: &Command) -> String {
             ItemCommand::List { .. } => "item list".to_owned(),
             ItemCommand::Create { target, .. } => format!("item create {}", target.item),
             ItemCommand::Edit { target, .. } => format!("item edit {}", target.item),
+            ItemCommand::ImportEnv { title, .. } => format!("item import-env {title}"),
             ItemCommand::Delete { target, .. } => format!("item delete {}", target.item),
             ItemCommand::History(t) => format!("item history {}", t.item),
             ItemCommand::Restore { target, .. } => format!("item restore {}", target.item),
@@ -592,6 +604,9 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
             &target.item,
             &edit(e, remove, title),
         ),
+        ItemCommand::ImportEnv { title, vault, file } => {
+            items::item_import_env(ctx, vault.as_deref(), &title, file.as_deref())
+        }
         ItemCommand::Delete { target, purge } => {
             items::item_delete(ctx, target.vault.as_deref(), &target.item, purge)
         }
@@ -643,7 +658,14 @@ mod tests {
             .render_help()
             .to_string();
         for op in [
-            "get", "list", "create", "edit", "delete", "history", "restore",
+            "get",
+            "list",
+            "create",
+            "edit",
+            "import-env",
+            "delete",
+            "history",
+            "restore",
         ] {
             assert!(help.contains(op), "{op}");
         }

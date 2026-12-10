@@ -2389,3 +2389,84 @@ fn unlock_reseals_names_without_marks_once() {
     session::unlock(&f.ctx(p.clone()), 300, false).unwrap();
     assert!(p.asked.borrow().is_empty());
 }
+
+/// #150：`.env` の形のファイルから作ったアイテムは、`serk read` と `serk run` で同じ値を返す。
+/// 読めない行のあるファイルや、使われているタイトルでは、アイテムを作らない。
+#[test]
+fn import_env_creates_one_item_readable_by_read_and_run() {
+    use crate::resolver::SecretResolver as _;
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let dir = crate::testing::TempDir::new();
+    let env = dir.path().join(".env");
+    std::fs::write(
+        &env,
+        "# app\nexport API_TOKEN='tok # en'\nDATABASE_URL=\"postgres://u@h/db\"\nEMPTY=\n",
+    )
+    .unwrap();
+
+    let count = || f.server_state().items.get(&vid).map_or(0, |m| m.len());
+    items::item_import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap();
+    assert_eq!(count(), 1);
+
+    let (_, store) = items::open_store(&ctx).unwrap();
+    let read = |field: &str| {
+        store
+            .resolve(&format!("serk://dev/app/{field}").parse().unwrap())
+            .unwrap()
+            .map(|v| v.as_str().to_owned())
+    };
+    assert_eq!(read("API_TOKEN").as_deref(), Some("tok # en"));
+    assert_eq!(read("DATABASE_URL").as_deref(), Some("postgres://u@h/db"));
+    assert_eq!(read("EMPTY").as_deref(), Some(""));
+    let found = store
+        .item(&store.vault(Some("dev")).unwrap(), "app", false)
+        .unwrap();
+    assert!(
+        found
+            .payload
+            .sections
+            .iter()
+            .flat_map(|s| &s.fields)
+            .all(|f| f.field_type == serk_core::FieldType::Hidden)
+    );
+
+    #[cfg(unix)]
+    {
+        let refs = dir.path().join("refs.env");
+        std::fs::write(
+            &refs,
+            "API_TOKEN=serk://dev/app/API_TOKEN\nDATABASE_URL=serk://dev/app/DATABASE_URL\n",
+        )
+        .unwrap();
+        let check = |script: &str| {
+            let argv = ["sh", "-c", script].map(str::to_owned);
+            crate::exec::run(&ctx, Some(&refs), &argv).unwrap()
+        };
+        let same = r#"[ "$API_TOKEN" = 'tok # en' ] && [ "$DATABASE_URL" = 'postgres://u@h/db' ]"#;
+        assert_eq!(check(same), std::process::ExitCode::SUCCESS);
+        assert_ne!(
+            check(r#"[ "$API_TOKEN" = 'other' ]"#),
+            std::process::ExitCode::SUCCESS
+        );
+    }
+
+    // 読めない行があれば、行の番号と理由だけを出し、何も作らない。
+    std::fs::write(&env, "A=1\nB=\"SECRETVALUE\n").unwrap();
+    let err = items::item_import_env(&ctx, Some("dev"), "app2", Some(&env)).unwrap_err();
+    let shown = format!("{err:#}");
+    assert!(shown.contains("2 行目"), "{shown}");
+    assert!(!shown.contains("SECRETVALUE"), "{shown}");
+    assert_eq!(count(), 1);
+
+    // 同じタイトルのアイテムがあれば作らない。
+    std::fs::write(&env, "A=1\n").unwrap();
+    let err = items::item_import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap_err();
+    assert!(err.to_string().contains("同じタイトル"), "{err:#}");
+    assert_eq!(count(), 1);
+}
