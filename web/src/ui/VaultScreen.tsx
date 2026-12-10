@@ -46,10 +46,13 @@ export function VaultScreen({
   session,
   snapshot,
   onLogout,
+  initialNotice = null,
 }: {
   session: VaultSession;
   snapshot: Snapshot;
   onLogout: () => void;
+  /** ログインの直後に出すエラー（この端末に保存できなかった、など）。 */
+  initialNotice?: string | null;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [tag, setTag] = useState<string | null>(null);
@@ -60,7 +63,7 @@ export function VaultScreen({
   useEffect(() => {
     panelRef.current = panel;
   }, [panel]);
-  const [notice, setNotice] = useState<Notice>(null);
+  const [notice, setNotice] = useState<Notice>(initialNotice ? { tone: "error", text: initialNotice } : null);
   const [syncing, setSyncing] = useState(false);
   /** 詳細を閉じたときに、一覧の起点の行へフォーカスを戻す合図 */
   const [focusSignal, setFocusSignal] = useState(0);
