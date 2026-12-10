@@ -204,6 +204,11 @@ jobs:
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
+      # 2 段階認証の e2e は、serk-server が配る WebUI の承認の画面（/login/approve）で承認する（ADR 0015 の 3-2）
+      - name: WebUI をビルドする（承認の画面のため）
+        if: steps.e2e.outputs.run == 'true'
+        working-directory: web
+        run: bunx vite build
       - name: cargo build -p serk-server
         if: steps.e2e.outputs.run == 'true'
         working-directory: .

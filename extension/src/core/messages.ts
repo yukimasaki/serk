@@ -7,6 +7,8 @@
  * content script にだけ渡す（`core/autofill`）。
  */
 
+import type { AccountConfirmation } from "@web/vault/accountRecords";
+
 export type LoginRequest = {
   type: "login";
   serverUrl: string;
@@ -24,7 +26,15 @@ export type Request =
   | { type: "getState" }
   | LoginRequest
   | { type: "select"; vaultIds: string[] }
+  /** 2 段階認証の承認の画面を、もう一度タブで開く（ADR 0015 の 3-2）。 */
+  | { type: "openApproval" }
+  /** 承認の代わりに、復旧コードでログインを終える。 */
+  | { type: "recoveryLogin"; code: string }
+  /** 承認を待つのをやめる。 */
+  | { type: "cancelApproval" }
   | { type: "cancelSelect" }
+  /** 同期を始める前の確かめ（ADR 0016 の 3-3、`View.accountConfirm`）に答える。 */
+  | { type: "confirmAccount"; answer: boolean }
   | { type: "unlock"; password: string; secretKey: string | null }
   /** 常駐エージェント（Windows Hello）でロックを解除する（ADR 0014 の 6）。 */
   | { type: "unlockAgent" }
@@ -38,7 +48,7 @@ export type Request =
   | { type: "fill"; candidateId: string }
   | { type: "setItemOptions"; vaultId: string; itemId: string; fillOnly: boolean; hostOnly: boolean };
 
-export type Status = "signedOut" | "needsLogin" | "locked" | "selecting" | "unlocked";
+export type Status = "signedOut" | "needsLogin" | "approving" | "locked" | "selecting" | "unlocked";
 
 export type VaultView = {
   id: string;
@@ -84,6 +94,12 @@ export type CandidateView = {
 
 export type View = {
   status: Status;
+  /**
+   * 2 段階認証の承認を待っているログイン（`approving` のときだけ）。`userCode` は承認の画面に出るコード、
+   * `pageUrl` は承認の画面の URL（サーバにパスキーの設定が無ければ `null` で、復旧コードだけで通る）、
+   * `canOpen` は拡張がその画面をタブで開けるか（ログイン先のサーバと同じオリジンのときだけ）。
+   */
+  approval: { userCode: string; canOpen: boolean; pageUrl: string | null } | null;
   serverUrl: string | null;
   email: string | null;
   secretKeyStored: boolean;
@@ -105,6 +121,8 @@ export type View = {
    * 見比べてもらう（#135）。求めていなければ `null`。
    */
   agentFingerprint: string | null;
+  /** 同期を始める前の確かめ（ADR 0016 の 3-3）を待っていれば、その種類と問い。 */
+  accountConfirm: { kind: AccountConfirmation; title: string } | null;
 };
 
 export type Response =
@@ -131,6 +149,8 @@ export function parseRequest(value: unknown): Request | null {
   const strOrNull = (v: unknown) => v === null || typeof v === "string";
   switch (r.type) {
     case "getState":
+    case "openApproval":
+    case "cancelApproval":
     case "cancelSelect":
     case "unlockAgent":
     case "lock":
@@ -141,6 +161,12 @@ export function parseRequest(value: unknown): Request | null {
       if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
       if (typeof r.storeSecretKey !== "boolean" || typeof r.reselect !== "boolean") return null;
       return r as unknown as LoginRequest;
+    case "recoveryLogin":
+      if (!str(r.code)) return null;
+      return { type: "recoveryLogin", code: r.code as string };
+    case "confirmAccount":
+      if (typeof r.answer !== "boolean") return null;
+      return { type: "confirmAccount", answer: r.answer };
     case "select":
       if (!Array.isArray(r.vaultIds) || !r.vaultIds.every(str)) return null;
       return { type: "select", vaultIds: r.vaultIds as string[] };
