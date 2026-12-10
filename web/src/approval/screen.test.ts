@@ -115,6 +115,14 @@ describe("screenOf", () => {
     expect(device.details.map((r) => r.label)).not.toContain("操作");
   });
 
+  it("端末鍵の保存：保存先の鍵の ID も 1 文に出す", () => {
+    const s = screenOf({
+      heading: "端末鍵の保存を承認しますか",
+      lines: ["端末鍵の ID: serk:acc", "鍵: acc:d:2", "操作: エージェントに端末鍵を保存", "接続元（Windows 側で確認）: pid 1"],
+    });
+    expect(s.kind === "flow" && sentence(s)).toBe("プログラムが serk:acc の端末鍵の保存（鍵 acc:d:2）を要求しています");
+  });
+
   it("知らない形（ポリシーの承認など）は、見出しも行もそのまま表で出す", () => {
     const s = screenOf(view("policy"));
     expect(s.kind).toBe("table");

@@ -293,10 +293,6 @@
     margin-top: 10px;
   }
 
-  .approval .approval-fingerprint + .approval-mid {
-    margin-top: 8px;
-  }
-
   .approval-card {
     flex-shrink: 0;
     border: 1px solid var(--md-sys-color-outline-variant);
@@ -308,9 +304,9 @@
     font-family: Consolas, var(--serk-approval-font);
   }
 
-  /* 受取先の指紋は中段のスクロールの外に置き、高さを縮めない */
+  /* 受取先の指紋は、下の帯（ボタンの列の上）に置き、高さを縮めない */
   .approval-fingerprint {
-    margin-top: 14px;
+    margin-top: 10px;
     display: flex;
     align-items: center;
     gap: 12px;
@@ -455,20 +451,27 @@
     color: var(--approval-sensitive);
   }
 
-  /* 窓が小さくページがスクロールするときも、ボタンの列（最初のフォーカスの［拒否］）は窓の下に見せる */
-  .approval-actions {
+  /* 受取先の指紋・時間付きの範囲・ボタンの列。窓が小さくページがスクロールするときも、窓の下に見せる
+     （最初のフォーカスの［拒否］と、押す前に確かめる指紋と範囲） */
+  .approval-foot {
     position: sticky;
     bottom: 0;
     z-index: 1;
+    display: flex;
+    flex-shrink: 0;
+    flex-direction: column;
+    margin-top: auto;
     margin-bottom: -16px;
     padding-bottom: 16px;
     background: var(--md-sys-color-surface-container-low);
+  }
+
+  .approval-actions {
     display: flex;
     flex-shrink: 0;
     flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
-    margin-top: auto;
     padding-top: 12px;
   }
 

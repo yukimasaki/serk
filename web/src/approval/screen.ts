@@ -170,6 +170,8 @@ export function screenOf(view: ShowView): Screen {
     const op = value(fields, "操作");
     const id = value(fields, "端末鍵の ID");
     const target = value(fields, "対象");
+    // 端末鍵の保存は、保存先が鍵の ID で決まる（端末鍵の ID は所属先）ので、鍵の ID も出す
+    const key = value(fields, "鍵");
     return {
       kind: "flow",
       heading: `${what}の承認`,
@@ -181,13 +183,14 @@ export function screenOf(view: ShowView): Screen {
         { text: `${SUBJECT}が ` },
         ...(id !== undefined ? [{ text: id, strong: true, code: true }, { text: ` の${what}` }] : [{ text: what, strong: true }]),
         ...(target !== undefined ? [{ text: "（" }, { text: target, strong: true }, { text: "）" }] : []),
-        { text: id !== undefined && target === undefined ? " を要求しています" : "を要求しています" },
+        ...(key !== undefined ? [{ text: "（鍵 " }, { text: key, strong: true, code: true }, { text: "）" }] : []),
+        { text: id !== undefined && target === undefined && key === undefined ? " を要求しています" : "を要求しています" },
       ],
       fingerprint: null,
       details: details(
         fields,
-        ["端末鍵の ID", "対象", ...(op !== undefined && what.endsWith(op) ? ["操作"] : [])],
-        ["鍵"],
+        ["端末鍵の ID", "対象", "鍵", ...(op !== undefined && what.endsWith(op) ? ["操作"] : [])],
+        [],
       ),
       scope,
       notice: null,

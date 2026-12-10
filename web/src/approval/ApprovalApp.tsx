@@ -297,17 +297,6 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
               </span>
             </p>
           )}
-          {shape.fingerprint !== null && (
-            <div className="approval-card approval-fingerprint">
-              <FingerprintIcon />
-              <div>
-                <p id="approval-fingerprint-label">{FINGERPRINT_LABEL}</p>
-                <p id="approval-fingerprint" className="approval-mono">
-                  {shape.fingerprint}
-                </p>
-              </div>
-            </div>
-          )}
           <div className="approval-mid">
             {shape.details.length > 0 && (
               <section className="approval-card approval-more" aria-label={DETAILS_LABEL}>
@@ -325,38 +314,53 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
               </section>
             )}
           </div>
-          {shape.scope !== null && (
-            <p className="approval-scope">
-              <ClockIcon />
-              <span id="approval-scope">{shape.scope}</span>
-            </p>
-          )}
         </>
       ) : (
         shape.groups.length > 0 && (
           <Body groups={shape.groups} framed={shape.groups.some((g) => g.some((r) => r.kind === "field"))} sensitive={shape.sensitive} />
         )
       )}
-      <div className="approval-actions">
-        <M3Button variant="filled" data-button="approve" disabled={verifying} onClick={onClick}>
-          <HelloIcon />
-          {view.approve}
-        </M3Button>
-        {view.timed !== null && (
-          <M3Button variant="tonal" data-button="timed" disabled={verifying} onClick={onClick}>
-            {view.timed}
-          </M3Button>
+      {/* 受取先の指紋・時間付きの範囲・ボタンは、窓の下に一緒に貼り付ける。窓が小さくページがスクロールする
+          ときも、押す前に指紋と範囲が見える（approval.css） */}
+      <div className="approval-foot">
+        {shape.kind === "flow" && shape.fingerprint !== null && (
+          <div className="approval-card approval-fingerprint">
+            <FingerprintIcon />
+            <div>
+              <p id="approval-fingerprint-label">{FINGERPRINT_LABEL}</p>
+              <p id="approval-fingerprint" className="approval-mono">
+                {shape.fingerprint}
+              </p>
+            </div>
+          </div>
         )}
-        <M3Button
-          key={shown}
-          ref={denyRef}
-          variant="outlined"
-          data-button="deny"
-          disabled={verifying}
-          onClick={onClick}
-        >
-          {DENY_LABEL}
-        </M3Button>
+        {shape.kind === "flow" && shape.scope !== null && (
+          <p className="approval-scope">
+            <ClockIcon />
+            <span id="approval-scope">{shape.scope}</span>
+          </p>
+        )}
+        <div className="approval-actions">
+          <M3Button variant="filled" data-button="approve" disabled={verifying} onClick={onClick}>
+            <HelloIcon />
+            {view.approve}
+          </M3Button>
+          {view.timed !== null && (
+            <M3Button variant="tonal" data-button="timed" disabled={verifying} onClick={onClick}>
+        {view.timed}
+            </M3Button>
+          )}
+          <M3Button
+            key={shown}
+            ref={denyRef}
+            variant="outlined"
+            data-button="deny"
+            disabled={verifying}
+            onClick={onClick}
+          >
+            {DENY_LABEL}
+          </M3Button>
+        </div>
       </div>
     </div>
   );
