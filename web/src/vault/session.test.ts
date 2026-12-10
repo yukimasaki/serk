@@ -9,6 +9,7 @@ import {
   ROTATION_REVISIONS_PAGE,
   UserError,
   VaultSession,
+  checkSignupsOpen,
   describeAuthError,
   newSecretKey,
   registerAccount,
@@ -1230,5 +1231,30 @@ describe("describeAuthError", () => {
   it("登録を閉じたサーバの 403 を、登録を受け付けていないと伝える", () => {
     const err = new ApiError(403, { error: "registration_closed" });
     expect(describeAuthError(err)).toBe("このサーバはアカウントの登録を受け付けていません。");
+  });
+});
+
+describe("checkSignupsOpen", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("応答が返らなければ、時間で切ってエラーにする", async () => {
+    vi.useFakeTimers();
+    const api = { registrationParams: () => new Promise<never>(() => undefined) } as unknown as ApiClient;
+    const check = checkSignupsOpen(api, 1000);
+    const assertion = expect(check).rejects.toThrow(UserError);
+    await vi.advanceTimersByTimeAsync(1000);
+    await assertion;
+    expect(describeAuthError(await check.catch((e: unknown) => e))).toContain("応答がありません");
+  });
+
+  it("古いサーバ（404）は登録できるものとして扱い、閉じたサーバ（403）は投げる", async () => {
+    const notFound = { registrationParams: () => Promise.reject(new ApiError(404, { error: "not_found" })) } as unknown as ApiClient;
+    await expect(checkSignupsOpen(notFound)).resolves.toBeUndefined();
+    const closed = {
+      registrationParams: () => Promise.reject(new ApiError(403, { error: "registration_closed" })),
+    } as unknown as ApiClient;
+    await expect(checkSignupsOpen(closed)).rejects.toMatchObject({ status: 403, code: "registration_closed" });
   });
 });

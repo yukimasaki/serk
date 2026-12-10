@@ -259,14 +259,25 @@ export function newSecretKey(): string {
  * 登録を閉じたサーバは 403 `registration_closed` を返すので、そのまま投げる。`registration-params` を
  * 知らない古いサーバ（404）は、登録できるものとして扱う（登録の API が断れば、そのとき分かる）。
  */
-export async function checkSignupsOpen(api: ApiClient): Promise<void> {
+export async function checkSignupsOpen(api: ApiClient, timeoutMs = SIGNUPS_CHECK_TIMEOUT_MS): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // 応答が返らないまま待ち続けると、利用者は登録の画面でやり直せない。時間で切ってエラーにする。
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new UserError(SIGNUPS_CHECK_TIMEOUT)), timeoutMs);
+  });
   try {
-    await api.registrationParams();
+    await Promise.race([api.registrationParams(), timeout]);
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) return;
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
+
+/** 登録できるかの確かめを待つ上限。 */
+export const SIGNUPS_CHECK_TIMEOUT_MS = 15_000;
+const SIGNUPS_CHECK_TIMEOUT = "サーバから応答がありません。しばらくしてからやり直してください。";
 
 /** 登録を閉じたサーバの断り（403 `registration_closed`）か。 */
 export function isRegistrationClosed(err: unknown): boolean {
