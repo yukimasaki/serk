@@ -389,6 +389,9 @@ pub async fn delete(
         .sync_cursor
         .ok_or(ApiError::BadRequest("sync_cursor_required"))?;
     let mut tx = user.begin_write(&state).await?;
+    // 中のアイテムと履歴ごと完全に消す（ゴミ箱を通らない）ので、パスキーのあるアカウントには step-up を
+    // 求める（#193、ADR 0015 の 4）。
+    crate::api::account::ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     let current = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if current.version != expected || current.sync_cursor != expected_cursor {
         return Err(ApiError::VaultConflict {

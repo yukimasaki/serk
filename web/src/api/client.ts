@@ -41,6 +41,28 @@ export type MasterKdfState = {
   master_kdf: MasterKdf | null;
   /** サーバの目標。設定が無ければ `null`。 */
   master_kdf_target: KdfCost | null;
+  /** 鍵の階層の版（1 か 2。ADR 0017 の 1）。版を返さない古いサーバでは無い（1 として読む）。 */
+  key_hierarchy?: number;
+  /** Account Key の ID。版 1 なら `null`。 */
+  account_key_id?: string | null;
+  /** 今の世代の Master Key で包んだ Account Key。版 1 なら `null`。 */
+  wrapped_account_key?: string | null;
+};
+
+/**
+ * Vault Key のラップを書く要求の本文に足す、包んだ鍵の欄（ADR 0012 の 5-1、ADR 0017 の 1）。
+ * 版 1 は Master Key の世代、版 2 は鍵の階層の版と Account Key の ID。
+ */
+export type WrapBinding =
+  | { master_key_generation: number }
+  | { key_hierarchy: 2; account_key_id: string };
+
+/** 版 2 のアカウントで、第 2 段の切り替えに Vault のラップの代わりに送るもの（ADR 0017 の 1）。 */
+export type AccountKeyRewrap = {
+  key_hierarchy: 2;
+  account_key_id: string;
+  /** 新しい Master Key で包んだ Account Key。 */
+  wrapped_account_key: string;
 };
 
 /** 第 2 段の切り替えで送る、1 つの Vault の新しいラップ。 */
@@ -197,8 +219,9 @@ export type PasswordChange = {
   new_auth_key: string;
   expected_generation: number;
   master_kdf: MasterKdf;
+  /** 版 2 のアカウントでは空にし、下の Account Key の欄を送る（ADR 0017 の 1）。 */
   vaults: VaultRewrap[];
-};
+} & Partial<AccountKeyRewrap>;
 
 export type SessionTokens = {
   accessToken: string;
@@ -260,6 +283,27 @@ function pendingRef(pending: PendingLogin): { pending_login_id: string; poll_sec
 
 /** 全件の取り直しの続きのトークンを送るヘッダー。URL に入れるとプロキシのアクセスログに残るため。 */
 export const CONTINUATION_HEADER = "X-Serk-Sync-Continuation";
+
+/**
+ * `registration-params` の応答から第 2 段の目標を読む。200 でも、目標（明示の `null` か、コストの形）が
+ * 入っていなければ、登録できると確かめられたとはみなさない（プロキシが HTML を返したときなど。本文は空の
+ * オブジェクトとして読まれる）。
+ */
+function readRegistrationTarget(res: unknown): KdfCost | null {
+  const target =
+    typeof res === "object" && res !== null && "master_kdf_target" in res
+      ? (res as { master_kdf_target: unknown }).master_kdf_target
+      : undefined;
+  if (target === null) return null;
+  if (
+    typeof target === "object" &&
+    target !== null &&
+    ["memory_kib", "iterations", "parallelism"].every((k) => Number.isInteger((target as Record<string, unknown>)[k]))
+  ) {
+    return target as KdfCost;
+  }
+  throw new MalformedResponseError("registration-params");
+}
 
 export class ApiClient {
   private readonly baseUrl: string;
@@ -430,23 +474,7 @@ export class ApiClient {
         anonymous: true,
         signal,
       });
-      // 200 でも、目標（明示の `null` か、コストの形）が入っていなければ、登録できると確かめられたとは
-      // みなさない（プロキシが HTML を返したときなど。本文は空のオブジェクトとして読まれる）。
-      const target =
-        typeof res === "object" && res !== null && "master_kdf_target" in res
-          ? (res as { master_kdf_target: unknown }).master_kdf_target
-          : undefined;
-      if (target === null) return null;
-      if (
-        typeof target === "object" &&
-        target !== null &&
-        ["memory_kib", "iterations", "parallelism"].every((k) =>
-          Number.isInteger((target as Record<string, unknown>)[k]),
-        )
-      ) {
-        return target as KdfCost;
-      }
-      throw new MalformedResponseError("registration-params");
+      return readRegistrationTarget(res);
     } catch (err) {
       // 第 2 段を知らない serk-server は、知らない route に `{"error":"not_found"}` の 404 を返す。
       // プロキシの 404（HTML など）は、登録できると確かめたことにしない。
@@ -455,13 +483,38 @@ export class ApiClient {
     }
   }
 
-  /** `masterKdf` はサーバに目標があるときだけ付ける（無ければ v1 で作る）。 */
-  register(email: string, kdf: KdfParams, authKey: string, masterKdf: MasterKdf | null = null): Promise<unknown> {
+  /**
+   * 招待制のサーバ（`GET` が 403 `invite_required`）で、招待コードを確かめて第 2 段の目標を取る
+   * （ADR 0016 の 1-2）。コードは URL に入れず、本文で送る。無効なら 403 `invite_invalid`。
+   */
+  async registrationParamsWithInvite(inviteCode: string, email: string, signal?: AbortSignal): Promise<KdfCost | null> {
+    const res = await this.request<unknown>("POST", "/auth/registration-params", {
+      body: { invite_code: inviteCode, email },
+      anonymous: true,
+      signal,
+    });
+    return readRegistrationTarget(res);
+  }
+
+  /**
+   * `masterKdf` はサーバに目標があるときだけ付ける（無ければ v1 で作る）。`inviteCode` は招待制のサーバで
+   * 付ける（ADR 0016 の 1-2）。
+   */
+  register(
+    email: string,
+    kdf: KdfParams,
+    authKey: string,
+    masterKdf: MasterKdf | null = null,
+    inviteCode: string | null = null,
+  ): Promise<unknown> {
     return this.request("POST", "/auth/register", {
-      body:
-        masterKdf === null
-          ? { email, kdf, auth_key: authKey }
-          : { email, kdf, master_kdf: masterKdf, auth_key: authKey },
+      body: {
+        email,
+        kdf,
+        ...(masterKdf === null ? {} : { master_kdf: masterKdf }),
+        auth_key: authKey,
+        ...(inviteCode === null ? {} : { invite_code: inviteCode }),
+      },
       anonymous: true,
     });
   }
@@ -625,10 +678,19 @@ export class ApiClient {
     return this.request("GET", "/account/master-kdf");
   }
 
-  /** 第 2 段を切り替える。`vaults` は預けたラップとあわせて全 Vault。成功したら新しい世代を返す。 */
-  async switchMasterKdf(expectedGeneration: number, masterKdf: MasterKdf, vaults: VaultRewrap[]): Promise<number> {
+  /**
+   * 第 2 段を切り替える。`vaults` は預けたラップとあわせて全 Vault。成功したら新しい世代を返す。
+   * 版 2 のアカウントでは `vaults` を空にし、`account` に新しい Master Key で包んだ Account Key を渡す
+   * （ADR 0017 の 1）。
+   */
+  async switchMasterKdf(
+    expectedGeneration: number,
+    masterKdf: MasterKdf,
+    vaults: VaultRewrap[],
+    account: AccountKeyRewrap | null = null,
+  ): Promise<number> {
     const res = await this.request<{ master_key_generation: number }>("POST", "/account/master-kdf", {
-      body: { expected_generation: expectedGeneration, master_kdf: masterKdf, vaults },
+      body: { expected_generation: expectedGeneration, master_kdf: masterKdf, vaults, ...account },
     });
     return res.master_key_generation;
   }
@@ -742,13 +804,14 @@ export class ApiClient {
     });
   }
 
-  /** `master_key_generation` は、ラップに使った Master Key の世代（ADR 0012 の 5-1）。 */
-  createVault(body: {
-    id: string;
-    encrypted_metadata: string;
-    wrapped_key: string;
-    master_key_generation: number;
-  }): Promise<ServerVault> {
+  /** ラップに使った鍵を `WrapBinding` の欄で付ける（ADR 0012 の 5-1、ADR 0017 の 1）。 */
+  createVault(
+    body: {
+      id: string;
+      encrypted_metadata: string;
+      wrapped_key: string;
+    } & WrapBinding,
+  ): Promise<ServerVault> {
     return this.request("POST", "/vaults", { body });
   }
 
@@ -808,7 +871,7 @@ export class ApiClient {
   beginRotation(
     vaultId: string,
     version: number,
-    body: { key_epoch: number; wrapped_key: string; encrypted_metadata: string; master_key_generation: number },
+    body: { key_epoch: number; wrapped_key: string; encrypted_metadata: string } & WrapBinding,
   ): Promise<ServerRotation> {
     return this.request("POST", `/vaults/${enc(vaultId)}/rotation`, { body, ifMatch: version });
   }

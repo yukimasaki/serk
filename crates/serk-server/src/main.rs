@@ -21,6 +21,47 @@ enum Command {
         #[command(subcommand)]
         action: AccountAction,
     },
+    /// 招待コードを管理する（`SERK_SIGNUPS_ALLOWED=invite` のサーバ。DB に直接書く。ADR 0016 の 1-2）。
+    Invite {
+        #[command(subcommand)]
+        action: InviteAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum InviteAction {
+    /// 招待コードを発行する。コードはこのときに一度だけ表示する。
+    Create {
+        /// このメールアドレスでだけ使える招待にする。
+        #[arg(long)]
+        email: Option<String>,
+        /// 有効期限（`7d`・`12h`・`30m`）。既定は 7 日。
+        #[arg(long, default_value = "7d", value_parser = parse_expires)]
+        expires: std::time::Duration,
+    },
+    /// 招待の一覧（コードは出さない）。
+    List,
+    /// 未使用の招待を取り消す。
+    Revoke {
+        /// `invite list` の ID。
+        id: i64,
+    },
+}
+
+/// `7d`・`12h`・`30m` の形の期間を読む。
+fn parse_expires(value: &str) -> Result<std::time::Duration, String> {
+    let value = value.trim();
+    let bad = || format!("期間の形が正しくありません（例 7d・12h・30m）: {value}");
+    let (num, unit_secs) = [("d", 24 * 60 * 60), ("h", 60 * 60), ("m", 60)]
+        .into_iter()
+        .find_map(|(suffix, secs)| value.strip_suffix(suffix).map(|n| (n, secs)))
+        .ok_or_else(bad)?;
+    let n: u64 = num.parse().map_err(|_| bad())?;
+    let secs = n
+        .checked_mul(unit_secs)
+        .filter(|s| *s > 0)
+        .ok_or_else(bad)?;
+    Ok(std::time::Duration::from_secs(secs))
 }
 
 #[derive(Subcommand)]
@@ -59,7 +100,82 @@ async fn main() -> anyhow::Result<()> {
                 .context("データベースを開けません")?;
             delete_account(&config, &pool, &email).await
         }
+        Some(Command::Invite { action }) => {
+            let pool = db::connect_existing(&config.database_url)
+                .await
+                .context("データベースを開けません")?;
+            invite(&config, &pool, action).await
+        }
     }
+}
+
+/// `serk-server invite create|list|revoke`（ADR 0016 の 1-2）。
+async fn invite(
+    config: &Config,
+    pool: &sqlx::SqlitePool,
+    action: InviteAction,
+) -> anyhow::Result<()> {
+    match action {
+        InviteAction::Create { email, expires } => {
+            if !config.settings.invite_only {
+                eprintln!(
+                    "SERK_SIGNUPS_ALLOWED が invite ではありません。招待コードは登録で使われません"
+                );
+            }
+            let (id, code) =
+                serk_server::api::invites::create(pool, email.as_deref(), expires).await?;
+            println!("ID {id}");
+            println!("{}", code.as_str());
+        }
+        InviteAction::List => {
+            let now = db::now_ms();
+            for row in serk_server::api::invites::list(pool).await? {
+                let state = if row.used_at.is_some() {
+                    "使用済み"
+                } else if row.expires_at <= now {
+                    "期限切れ"
+                } else {
+                    "未使用"
+                };
+                println!(
+                    "{}\t{}\t{}\t期限 {}",
+                    row.id,
+                    state,
+                    row.email.as_deref().unwrap_or("-"),
+                    format_ms(row.expires_at),
+                );
+            }
+        }
+        InviteAction::Revoke { id } => {
+            if !serk_server::api::invites::revoke(pool, id).await? {
+                anyhow::bail!("ID {id} の未使用の招待はありません");
+            }
+            println!("ID {id} の招待を取り消しました");
+        }
+    }
+    Ok(())
+}
+
+/// ミリ秒の時刻を UTC の `YYYY-MM-DD HH:MM` で表す。
+fn format_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // 1970-01-01 からの日数を暦の日付にする（Howard Hinnant の civil_from_days）。
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60
+    )
 }
 
 async fn serve(config: Config, pool: sqlx::SqlitePool) -> anyhow::Result<()> {
@@ -81,10 +197,14 @@ async fn serve(config: Config, pool: sqlx::SqlitePool) -> anyhow::Result<()> {
             }
         }
     });
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("サーバが異常終了しました")
+    // 送り元ごとの制限（#190）のため、接続元のアドレスを要求に付ける。
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("サーバが異常終了しました")
 }
 
 /// `serk-server account delete --email <アドレス>`（ADR 0016 の 4-2）。
@@ -120,6 +240,10 @@ async fn delete_account(
         println!(
             "このサーバは登録を閉じている（SERK_SIGNUPS_ALLOWED=false）ので、このままでは同じメールアドレスで作り直せません。"
         );
+    } else if config.settings.invite_only {
+        println!(
+            "このサーバは招待制（SERK_SIGNUPS_ALLOWED=invite）なので、作り直すには新しい招待コード（serk-server invite create）が要ります。"
+        );
     }
     println!(
         "動いているサーバのログインの制限（メモリの記録）は消せません。消す前にログインに失敗し続けていた場合、作り直した直後のログインが最長 {} 秒断られます。",
@@ -148,5 +272,20 @@ async fn shutdown_signal() {
     if tokio::signal::ctrl_c().await.is_err() {
         tracing::warn!("Ctrl+C の待ち受けに失敗しました");
         std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_expires;
+
+    #[test]
+    fn expires_accepts_days_hours_minutes_and_rejects_others() {
+        assert_eq!(parse_expires("7d").unwrap().as_secs(), 7 * 24 * 60 * 60);
+        assert_eq!(parse_expires("12h").unwrap().as_secs(), 12 * 60 * 60);
+        assert_eq!(parse_expires(" 30m ").unwrap().as_secs(), 30 * 60);
+        for bad in ["7日", "0d", "d", "7", "x7d", ""] {
+            assert!(parse_expires(bad).is_err(), "{bad}");
+        }
     }
 }

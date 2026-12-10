@@ -4,8 +4,9 @@
  *
  * 「別の端末」の操作（アイテムの更新、Vault Key のローテーション）も、ここから普通のセッションで行う。
  */
-import { ApiClient, type ServerItem, type ServerVault } from "@web/api/client";
+import { ApiClient, type ServerItem, type ServerVault, type WrapBinding } from "@web/api/client";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, toBase64Url, utf8 } from "@web/lib/encoding";
+import { switchToKeyHierarchyV2 } from "@web/test/keyHierarchy";
 import type { ItemPayload } from "@web/vault/types";
 import { KdfFirstStage, format_secret_key, generate_master_kdf_salt, generate_secret_key, type Keyring } from "@web/wasm";
 
@@ -48,7 +49,8 @@ export class OtherDevice {
   constructor(
     readonly api: ApiClient,
     readonly keyring: Keyring,
-    private readonly masterGeneration: number,
+    /** Vault Key のラップを書く要求に付ける欄（版 1 は Master Key の世代、版 2 は Account Key の ID）。 */
+    private readonly binding: WrapBinding,
   ) {}
 
   async vault(id: string): Promise<ServerVault> {
@@ -99,7 +101,7 @@ export class OtherDevice {
       key_epoch: next,
       wrapped_key: wrapped,
       encrypted_metadata: metadata,
-      master_key_generation: this.masterGeneration,
+      ...this.binding,
     });
     const items = new Map((await this.items(vaultId)).map((i) => [i.id, i]));
     const pieces = begun.missing.map((id) => {
@@ -121,7 +123,11 @@ export class OtherDevice {
     // 自分の鍵束も新しい鍵に切り替える。
     this.keyring.close_vault(vaultId);
     const after = await this.vault(vaultId);
-    this.keyring.unlock_vault(vaultId, BigInt(after.key_epoch), after.wrapped_key);
+    if (this.keyring.account_key_id() !== undefined) {
+      this.keyring.unlock_vault_with_account_key(vaultId, BigInt(after.key_epoch), after.wrapped_key);
+    } else {
+      this.keyring.unlock_vault(vaultId, BigInt(after.key_epoch), after.wrapped_key);
+    }
     this.keyring.forget_rotation(handle);
     return next;
   }
@@ -152,9 +158,16 @@ export class OtherDevice {
 
 /**
  * アカウントを登録し、Vault とアイテムを作る。サーバに第 2 段の目標があれば、第 2 段を持つ
- * アカウントにする（WebUI の登録と同じ）。
+ * アカウントにする（WebUI の登録と同じ）。`keyHierarchy: 2` なら、作ったあとで鍵の階層を版 2 に
+ * 切り替える（CLI の切り替えの代わり。サーバに第 2 段の目標が要る）。
  */
-export async function seedAccount(baseUrl: string, email: string, password: string, vaults: SeedVault[]): Promise<Seeded> {
+export async function seedAccount(
+  baseUrl: string,
+  email: string,
+  password: string,
+  vaults: SeedVault[],
+  options: { keyHierarchy?: 1 | 2 } = {},
+): Promise<Seeded> {
   const api = new ApiClient({ baseUrl, credentials: "omit" });
   const cost = await api.kdfParams(email);
   const kdf = { memory_kib: cost.memory_kib, iterations: cost.iterations, parallelism: cost.parallelism, salt: toBase64Url(randomBytes(16)) };
@@ -210,9 +223,16 @@ export async function seedAccount(baseUrl: string, email: string, password: stri
     }
     created.push({ id, name: spec.name, items });
   }
+  let binding: WrapBinding = { master_key_generation: generation };
+  if (options.keyHierarchy === 2) {
+    if (masterKdf === null) throw new Error("版 2 には第 2 段の目標が要ります");
+    const servers = await Promise.all(created.map((v) => api.vault(v.id)));
+    const accountKeyId = await switchToKeyHierarchyV2(api, keyring, servers, generation, masterKdf);
+    binding = { key_hierarchy: 2, account_key_id: accountKeyId };
+  }
   exporter.drop_master();
   const vaultKeys: Record<string, Uint8Array> = {};
   for (const v of created) vaultKeys[v.id] = exporter.export_vault_key(v.id);
   exporter.free();
-  return { email, password, secretKey, vaults: created, other: new OtherDevice(api, keyring, generation), vaultKeys };
+  return { email, password, secretKey, vaults: created, other: new OtherDevice(api, keyring, binding), vaultKeys };
 }
