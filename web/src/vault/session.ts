@@ -257,7 +257,8 @@ export function newSecretKey(): string {
  * このサーバで新しいアカウントを登録できるかを、Secret Key を作る前に確かめる（ADR 0016 の 1-1）。
  *
  * 登録を閉じたサーバは 403 `registration_closed` を返すので、そのまま投げる。`registration-params` を
- * 知らない古いサーバ（404）は、登録できるものとして扱う（登録の API が断れば、そのとき分かる）。
+ * 知らない古いサーバ（404）は、`ApiClient.registrationParams` が第 2 段なしとして返すので、登録できる
+ * ものとして扱う（`registerAccount` も同じ扱いで登録する）。
  */
 export async function checkSignupsOpen(
   api: ApiClient,
@@ -278,7 +279,6 @@ export async function checkSignupsOpen(
     await api.registrationParams(controller.signal);
   } catch (err) {
     if (timedOut) throw new UserError(SIGNUPS_CHECK_TIMEOUT);
-    if (err instanceof ApiError && err.status === 404) return;
     throw err;
   } finally {
     clearTimeout(timer);

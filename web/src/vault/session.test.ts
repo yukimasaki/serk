@@ -1258,8 +1258,12 @@ describe("checkSignupsOpen", () => {
   });
 
   it("古いサーバ（404）は登録できるものとして扱い、閉じたサーバ（403）は投げる", async () => {
-    const notFound = { registrationParams: () => Promise.reject(new ApiError(404, { error: "not_found" })) } as unknown as ApiClient;
-    await expect(checkSignupsOpen(notFound)).resolves.toBeUndefined();
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(JSON.stringify({ error: "not_found" }), { status: 404 })));
+    const api = new ApiClient();
+    await expect(checkSignupsOpen(api)).resolves.toBeUndefined();
+    // 登録も、古いサーバでは第 2 段なしで進める（事前の確かめと同じ扱い）。
+    await expect(api.registrationParams()).resolves.toBeNull();
+    vi.unstubAllGlobals();
     const closed = {
       registrationParams: () => Promise.reject(new ApiError(403, { error: "registration_closed" })),
     } as unknown as ApiClient;

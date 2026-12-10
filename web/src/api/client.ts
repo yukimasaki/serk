@@ -347,12 +347,21 @@ export class ApiClient {
   }
 
   /** 新しく登録するときの第 2 段の目標（設定が無ければ `null`）。 */
+  /**
+   * 新しく登録するときの第 2 段の目標。`registration-params` を知らない古いサーバ（404）では、CLI と
+   * 同じく第 2 段なし（`null`）として扱う（事前の確かめと登録で、古いサーバの扱いをそろえる）。
+   */
   async registrationParams(signal?: AbortSignal): Promise<KdfCost | null> {
-    const res = await this.request<{ master_kdf_target: KdfCost | null }>("GET", "/auth/registration-params", {
-      anonymous: true,
-      signal,
-    });
-    return res.master_kdf_target ?? null;
+    try {
+      const res = await this.request<{ master_kdf_target: KdfCost | null }>("GET", "/auth/registration-params", {
+        anonymous: true,
+        signal,
+      });
+      return res.master_kdf_target ?? null;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
+    }
   }
 
   /** `masterKdf` はサーバに目標があるときだけ付ける（無ければ v1 で作る）。 */
