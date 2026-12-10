@@ -1170,14 +1170,21 @@ fn account_key_switch_keeps_version_1_until_committed() {
         .parse()
         .unwrap();
     assert!(serk_core::unwrap_vault_key(&master, "vault-2", 2, &rot_mid).is_ok());
-    // 切り替えに送るラップは保留の Account Key で作れる
-    let ak_wrap: Envelope = kr.wrap_account_key_for(&kr).unwrap().parse().unwrap();
-    let pending_ak = serk_core::unwrap_account_key_with_master(&master, &id, &ak_wrap).unwrap();
-    let rewrapped: Envelope = kr
-        .rewrap_vault_with_account_key("vault", 1)
+    // 切り替えに送るラップは、切り替え用のメソッドで保留の Account Key から作る
+    let ak_wrap: Envelope = kr
+        .wrap_pending_account_key_for(&kr)
         .unwrap()
         .parse()
         .unwrap();
+    let pending_ak = serk_core::unwrap_account_key_with_master(&master, &id, &ak_wrap).unwrap();
+    let rewrapped: Envelope = kr
+        .rewrap_vault_with_pending_account_key("vault", 1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // 確定した鍵だけを使うメソッドは、保留の鍵を黙って使わない
+    assert!(kr.wrap_account_key_for(&kr).is_err());
+    assert!(kr.rewrap_vault_with_account_key("vault", 1).is_err());
     assert!(
         serk_core::unwrap_vault_key_with_account_key(&pending_ak, "vault", 1, &rewrapped).is_ok()
     );
@@ -1221,13 +1228,17 @@ fn account_key_switch_keeps_version_1_until_committed() {
         kr.rotation_matches("r1", "vault", 2, &rot_v1.to_string())
             .unwrap()
     );
-    // 確定したあとに再開しても、Master Key で包んだローテーションを開ける
+    // 確定したあと（版 2 の鍵束）に再開するときは、Master Key で包んだローテーションを断る
     kr.forget_rotation("r1");
-    kr.resume_rotation("r1", "vault", 2, &rot_v1.to_string())
-        .unwrap();
     assert!(
-        kr.rotation_matches("r1", "vault", 2, &rot_v1.to_string())
-            .unwrap()
+        kr.resume_rotation("r1", "vault", 2, &rot_v1.to_string())
+            .is_err()
+    );
+    // 確定したあとは、切り替え用のメソッドは使えず、確定した鍵のメソッドで包む
+    assert!(kr.wrap_pending_account_key_for(&kr).is_err());
+    assert!(
+        kr.rewrap_vault_with_pending_account_key("vault", 1)
+            .is_err()
     );
     // 確定したあとに始めるローテーションは Account Key で包む
     let ak_wrap: Envelope = kr.wrap_account_key_for(&kr).unwrap().parse().unwrap();
@@ -1240,4 +1251,72 @@ fn account_key_switch_keeps_version_1_until_committed() {
     assert!(serk_core::unwrap_vault_key_with_account_key(&ak, "vault", 3, &rot_v2).is_ok());
     assert!(serk_core::unwrap_vault_key(&master, "vault", 3, &rot_v2).is_err());
     assert!(kr.create_vault_key("vault-4").is_err());
+    // 版 2 の鍵束では、Account Key で包んだローテーションを再開できる
+    kr.forget_rotation("r3");
+    kr.resume_rotation("r3", "vault", 3, &rot_v2.to_string())
+        .unwrap();
+    assert!(
+        kr.rotation_matches("r3", "vault", 3, &rot_v2.to_string())
+            .unwrap()
+    );
+}
+
+/// 版 2 への切り替えの保留のあいだに、鍵束を捨てる・Vault Key だけにする・第 2 段の Master Key に
+/// 移る（ADR 0017 の 1、ADR 0012 の 6）。
+#[wasm_bindgen_test]
+fn pending_account_key_survives_adopt_master_and_is_dropped_by_clear() {
+    let m = KDF_V2_VECTOR.master_params();
+    let stage = first_stage();
+    let v2 = || {
+        stage
+            .keyring_v2(
+                m.memory_kib,
+                m.iterations,
+                m.parallelism,
+                &Uint8Array::from(m.salt.as_slice()),
+            )
+            .unwrap()
+    };
+
+    // clear() は保留の Account Key も捨てる
+    let mut kr = v2();
+    kr.create_account_key().unwrap();
+    kr.clear();
+    assert!(kr.pending_account_key_id().is_none());
+    assert!(kr.wrap_pending_account_key_for(&v2()).is_err());
+
+    // drop_master() は保留の Account Key も捨て、確定できなくなる
+    let mut kr = v2();
+    kr.create_vault_key("vault").unwrap();
+    let id = kr.create_account_key().unwrap();
+    kr.drop_master().unwrap();
+    assert!(kr.is_vault_only());
+    assert!(kr.pending_account_key_id().is_none());
+    assert!(kr.commit_account_key(&id).is_err());
+    assert!(kr.account_key_id().is_none());
+
+    // 保留のあいだに第 2 段の Master Key へ移っても、保留はそのままで、確定できる。
+    // 確定したあとの Account Key は、移った先の Master Key で包める
+    let mut kr = stage.keyring_v1().unwrap();
+    kr.create_vault_key("vault").unwrap();
+    let id = kr.create_account_key().unwrap();
+    let mut candidate = v2();
+    kr.adopt_master(&mut candidate).unwrap();
+    assert_eq!(kr.pending_account_key_id().as_deref(), Some(id.as_str()));
+    let ak_wrap: Envelope = kr
+        .wrap_pending_account_key_for(&kr)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let new_master = master_key(KDF_V2_VECTOR.master_key_hex);
+    let ak = serk_core::unwrap_account_key_with_master(&new_master, &id, &ak_wrap).unwrap();
+    kr.commit_account_key(&id).unwrap();
+    assert_eq!(kr.account_key_id().as_deref(), Some(id.as_str()));
+    assert!(kr.pending_account_key_id().is_none());
+    let rewrapped: Envelope = kr
+        .rewrap_vault_with_account_key("vault", 1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::unwrap_vault_key_with_account_key(&ak, "vault", 1, &rewrapped).is_ok());
 }

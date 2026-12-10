@@ -14,7 +14,12 @@ export type EmergencyKitData = {
 
 const FRAME_CLASS = "serk-print-frame";
 const SHEET_CLASS = "serk-print-sheet";
-/** 印刷専用の iframe にだけ置く、用紙と背景の指定（ふつうの WebUI の印刷には当てない）。 */
+/**
+ * 印刷専用の iframe にだけ置く、用紙と背景の指定（ふつうの WebUI の印刷には当てない）。
+ *
+ * サーバの CSP（`style-src 'self'`）は `<style>` の要素を止めるので、iframe には構築したスタイルシート
+ * （`adoptedStyleSheets`）で渡す。構築したスタイルシートは CSP の対象にならない。
+ */
 const PRINT_STYLE = "@page{size:A4;margin:0}html,body{background:#fff!important;color-scheme:light}";
 /** 印刷用のスタイルと書体の読み込みを待つ上限。 */
 const LOAD_TIMEOUT_MS = 15_000;
@@ -133,25 +138,36 @@ export async function printEmergencyKit(
     );
     fdoc.close();
     // 画面と同じ書体にするため、元のページのスタイルを写す。読み込みを待ってから描く（上限つき）。
+    // `<link>` は要素を写し（同じ origin のファイルなので CSP に止められない）、`<style>` は中身を構築した
+    // スタイルシートにして渡す（`<style>` の要素は CSP に止められる）。
     const loads: Promise<unknown>[] = [];
+    // 構築したスタイルシートは、それを使う文書の `CSSStyleSheet` で作る（ほかの文書のものは渡せない）。
+    const FrameSheet = (fwin as unknown as typeof globalThis).CSSStyleSheet;
+    const adopted: CSSStyleSheet[] = [];
+    const sheetOf = (text: string) => {
+      const sheet = new FrameSheet();
+      sheet.replaceSync(text);
+      return sheet;
+    };
     for (const node of doc.querySelectorAll('style, link[rel="stylesheet"]')) {
-      const copy = node.cloneNode(true) as HTMLElement;
-      if (copy.tagName === "LINK") {
-        loads.push(
-          new Promise((resolve, reject) => {
-            copy.addEventListener("load", resolve, { once: true });
-            // スタイルが無いと、紙面が崩れる（手で書く欄の大きさなど）。印刷せずにエラーにする。
-            copy.addEventListener("error", () => reject(new Error("印刷用のスタイルを読み込めませんでした")), {
-              once: true,
-            });
-          }),
-        );
+      if (node.tagName === "STYLE") {
+        adopted.push(sheetOf(node.textContent ?? ""));
+        continue;
       }
+      const copy = node.cloneNode(true) as HTMLElement;
+      loads.push(
+        new Promise((resolve, reject) => {
+          copy.addEventListener("load", resolve, { once: true });
+          // スタイルが無いと、紙面が崩れる（手で書く欄の大きさなど）。印刷せずにエラーにする。
+          copy.addEventListener("error", () => reject(new Error("印刷用のスタイルを読み込めませんでした")), {
+            once: true,
+          });
+        }),
+      );
       fdoc.head.append(copy);
     }
-    const page = fdoc.createElement("style");
-    page.textContent = PRINT_STYLE;
-    fdoc.head.append(page);
+    adopted.push(sheetOf(PRINT_STYLE));
+    fdoc.adoptedStyleSheets = [...fdoc.adoptedStyleSheets, ...adopted];
     if (stop()) throw new PrintCancelledError();
     await wait(Promise.all(loads));
     if (stop()) throw new PrintCancelledError();

@@ -15,7 +15,9 @@ import {
   savedSecretKey,
   useDeviceAccount,
 } from "../lib/deviceAccount";
+import { FORGOT_PASSWORD_PATH } from "../lib/forgotPassword";
 import { PasskeyCancelledError, getPasskey } from "../lib/webauthn";
+import type { AccountConfirmation } from "../vault/accountRecords";
 import { loadWasm } from "../wasm";
 import {
   VaultSession,
@@ -36,10 +38,16 @@ type Mode = "login" | "register";
 export function AuthScreen({
   api,
   notice,
+  info = null,
+  preferRecovery = false,
   onLogin,
 }: {
   api: ApiClient;
   notice: string | null;
+  /** エラーではない知らせ（アカウントを削除した）。 */
+  info?: string | null;
+  /** 2 つ目の要素の画面を、復旧コードの入力から始める（削除のために復旧コードでログインし直す）。 */
+  preferRecovery?: boolean;
   /**
    * `afterLogin` はログインの直後に Vault の画面で出すエラー。`openPasskeys` は、復旧コードで
    * ログインしたので、ログインの直後に設定のパスキーの節を開く（ADR 0015 の 5）。
@@ -58,6 +66,7 @@ export function AuthScreen({
           email={email}
           onEmailChange={setEmail}
           onLogin={onLogin}
+          preferRecovery={preferRecovery}
           showForm={registered}
           onSwitch={() => {
             setRegistered(false);
@@ -66,6 +75,7 @@ export function AuthScreen({
           messages={
             <>
               {notice && <ErrorMessage>{notice}</ErrorMessage>}
+              {info && <InfoMessage>{info}</InfoMessage>}
               {registered && <InfoMessage>登録しました。</InfoMessage>}
             </>
           }
@@ -147,6 +157,7 @@ function LoginForm({
   email,
   onEmailChange,
   onLogin,
+  preferRecovery = false,
   showForm,
   onSwitch,
   messages,
@@ -155,6 +166,7 @@ function LoginForm({
   email: string;
   onEmailChange: (email: string) => void;
   onLogin: (session: VaultSession, afterLogin?: string, openPasskeys?: boolean) => void;
+  preferRecovery?: boolean;
   /** 保存したアカウントがあっても、3 つとも入力させる（登録の直後。登録したアカウントでログインするため）。 */
   showForm: boolean;
   onSwitch: () => void;
@@ -176,6 +188,8 @@ function LoginForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [factor, setFactor] = useState<PendingFactor | null>(null);
+  /** 同期を始める前の確かめ（ADR 0016 の 3-3）。 */
+  const [confirming, setConfirming] = useState<PendingConfirm | null>(null);
   const titleId = useId();
   const rememberId = useId();
 
@@ -203,13 +217,24 @@ function LoginForm({
           reject,
         }),
       );
+    const confirmAccount = (kind: AccountConfirmation) =>
+      new Promise<boolean>((resolve) => setConfirming({ kind, resolve }));
     try {
       await loadWasm();
       const loginEmail = pinned ?? email.trim();
       const key = keySaved ? savedSecretKey(pinned) : secretKey;
       if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
-      const session = await VaultSession.login(api, loginEmail, password, key, undefined, undefined, secondFactor);
+      const session = await VaultSession.login(
+        api,
+        loginEmail,
+        password,
+        key,
+        undefined,
+        undefined,
+        secondFactor,
+        confirmAccount,
+      );
       const stored = !quick && remember ? await saveDeviceAccount(loginEmail, key, expected) : "saved";
       setPassword("");
       setSecretKey("");
@@ -227,6 +252,7 @@ function LoginForm({
       setBusy(false);
     } finally {
       setFactor(null);
+      setConfirming(null);
     }
   };
 
@@ -258,10 +284,23 @@ function LoginForm({
     setError(null);
   };
 
+  if (confirming) {
+    return (
+      <AccountConfirmForm
+        kind={confirming.kind}
+        onAnswer={(ok) => {
+          setConfirming(null);
+          confirming.resolve(ok);
+        }}
+      />
+    );
+  }
+
   if (factor) {
     return (
       <SecondFactorForm
         api={api}
+        initialMode={preferRecovery ? "recovery" : "passkey"}
         pending={factor.pending}
         onDone={factor.resolve}
         onCancel={(err) => factor.reject(err ?? new UserError("ログインをキャンセルしました。"))}
@@ -322,6 +361,13 @@ function LoginForm({
             <Button type="button" variant="text" disabled={busy} onClick={onSwitch}>
               アカウントを作成
             </Button>
+            <a
+              href={FORGOT_PASSWORD_PATH}
+              className="inline-flex h-10 items-center px-3 text-label-large text-primary"
+              aria-disabled={busy || undefined}
+            >
+              マスターパスワードを忘れた場合
+            </a>
           </div>
         }
       >
@@ -357,6 +403,40 @@ type PendingFactor = {
   reject: (err: unknown) => void;
 };
 
+type PendingConfirm = { kind: AccountConfirmation; resolve: (ok: boolean) => void };
+
+/** 確かめの題と、続けるボタンの名前（ADR 0016 の 3-3）。 */
+const CONFIRM_TEXT: Record<AccountConfirmation, { title: string; action: string }> = {
+  rebuild: { title: "今回の同期では、サーバのデータが古い状態に戻されていても検出できません。続けますか？", action: "続ける" },
+  newAccount: { title: "このブラウザで初めてのアカウントです。続けますか？", action: "続ける" },
+  changed: { title: "前にログインしたアカウントと違います。別のアカウントとして使いますか？", action: "別のアカウントとして使う" },
+};
+
+/**
+ * 同期を始める前の確かめ。この端末に、このアカウントの巻き戻しの検出の記録が無いまま始めるときと、前に
+ * ログインしたアカウントと違う `account_id` が返ったときに出す（ADR 0016 の 3-3）。
+ */
+function AccountConfirmForm({ kind, onAnswer }: { kind: AccountConfirmation; onAnswer: (ok: boolean) => void }) {
+  const titleId = useId();
+  const text = CONFIRM_TEXT[kind];
+  return (
+    <div className={formClass} role="alertdialog" aria-labelledby={titleId}>
+      <FormTitle id={titleId}>{text.title}</FormTitle>
+      <FormActions
+        alt={
+          <Button type="button" variant="text" onClick={() => onAnswer(false)}>
+            キャンセル
+          </Button>
+        }
+      >
+        <Button type="button" className="w-full" onClick={() => onAnswer(true)}>
+          {text.action}
+        </Button>
+      </FormActions>
+    </div>
+  );
+}
+
 /**
  * ログインの 2 つ目の要素（ADR 0015 の 3-1）。パスキーで確かめるか、復旧コードを入れる。
  * 終えたら `ApiClient` がトークンを持ち、`onDone` を呼ぶ。
@@ -364,15 +444,18 @@ type PendingFactor = {
 export function SecondFactorForm({
   api,
   pending,
+  initialMode = "passkey",
   onDone,
   onCancel,
 }: {
   api: ApiClient;
   pending: PendingLogin;
+  /** 最初に出す方法（削除のために復旧コードでログインし直すときは `recovery`）。 */
+  initialMode?: "passkey" | "recovery";
   onDone: (method: FactorMethod) => void;
   onCancel: (err?: unknown) => void;
 }) {
-  const [mode, setMode] = useState<"passkey" | "recovery">("passkey");
+  const [mode, setMode] = useState<"passkey" | "recovery">(initialMode);
   const [code, setCode] = useState("");
   // 保留中のログインの期限が来たら、ログインの画面に戻す（導出した鍵を Worker に残し続けない）。
   useEffect(() => {
@@ -499,7 +582,7 @@ export function SecondFactorForm({
   );
 }
 
-const MIN_PASSWORD_LENGTH = 12;
+export const MIN_PASSWORD_LENGTH = 12;
 
 /**
  * 新規登録。Secret Key は登録の API を呼ぶ前に作って表示し、利用者が保管したことを確かめてから登録する。
