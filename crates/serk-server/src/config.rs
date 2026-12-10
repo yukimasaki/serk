@@ -54,7 +54,13 @@ impl Config {
     /// - `SERK_SIGNUPS_ALLOWED`：`false` / `0` / `no` で、アカウントの登録を断る（既定は受け付ける）。
     ///   使う人のアカウントを作ったあとで閉じる
     pub fn from_env() -> anyhow::Result<Self> {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        // UTF-8 として読めない値は、未設定とみなさず、不正な値として起動を断る
+        // （`SERK_SIGNUPS_ALLOWED` が読めずに、登録を開いたまま起動しないように）。
+        Self::from_lookup(|key| match std::env::var(key) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => Some("\u{fffd}".to_owned()),
+        })
     }
 
     /// 値の取り出し方を渡して読む（テスト用）。
