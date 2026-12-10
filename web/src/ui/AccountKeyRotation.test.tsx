@@ -16,7 +16,7 @@ function stubSession(overrides: Record<string, unknown> = {}, rotation: Snapshot
     continueAccountKeyRotation: vi.fn(async (onProgress: (p: AccountKeyRotationProgress) => void) => {
       onProgress({ vaultsDone: 1, vaultsTotal: 2, items: { done: 3, total: 10 } });
     }),
-    accountKeyRotationState: vi.fn(async () => ({ pendingId: "a".repeat(32), switched: 0, total: 2 })),
+    accountKeyRotationState: vi.fn(async () => ({ pendingId: "a".repeat(32), switched: 0, total: 2, started: false })),
     abortAccountKeyRotation: vi.fn(async () => {}),
     ...overrides,
   } as unknown as VaultSession;

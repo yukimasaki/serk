@@ -128,7 +128,7 @@ function AccountKeyRowBody({ session }: { session: VaultSession }) {
       >
         {pending ? (
           <span className="flex flex-wrap justify-end gap-2">
-            {pending && !snapshot.locked && state !== null && state.switched === 0 && (
+            {pending && !snapshot.locked && state !== null && !state.started && (
               <Button size="sm" variant="text" disabled={busy} onClick={() => void cancelRotation()}>
                 キャンセル
               </Button>

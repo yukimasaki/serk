@@ -234,7 +234,7 @@ describe("Account Key の作り直し", () => {
     // ほかの端末はログインし直しになる。この端末は新しいセッションで続ける。
     await expect(other.sync()).rejects.toThrow();
     expect(session.getSnapshot().accountKeyRotation).toEqual({ remaining: 2 });
-    expect(await session.accountKeyRotationState()).toEqual({ pendingId: pending, switched: 0, total: 2 });
+    expect(await session.accountKeyRotationState()).toEqual({ pendingId: pending, switched: 0, total: 2, started: false });
 
     const progress: AccountKeyRotationProgress[] = [];
     await session.continueAccountKeyRotation((p) => progress.push(p));
@@ -286,6 +286,7 @@ describe("Account Key の作り直し", () => {
     expect([...server.vaults.values()].filter((v) => v.account_key_id === pending)).toHaveLength(1);
     expect(server.rotations.size).toBe(1);
     expect(session.getSnapshot().accountKeyRotation).toEqual({ remaining: 1 });
+    expect(await session.accountKeyRotationState()).toMatchObject({ switched: 1, started: true });
     // 切り替えた Vault は保留の Account Key で、まだの Vault は今の Account Key で開く。
     expect(titles(session)).toEqual(["個人のアイテム", "開発のアイテム"]);
 
@@ -355,6 +356,15 @@ describe("Account Key の作り直し", () => {
     await expect(session.continueAccountKeyRotation()).rejects.toThrow();
     await expect(session.abortAccountKeyRotation()).rejects.toThrow(ACCOUNT_KEY_ROTATION_STARTED);
     expect(server.user(EMAIL).pendingAccountKeyId).not.toBeNull();
+  });
+
+  it("保留の鍵で始めたローテーションが残っていれば、切り替えた Vault が無くても取りやめられない", async () => {
+    const { secretKey, session } = await v2Account();
+    await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    server.failNext((m, p) => m === "PUT" && p.endsWith("/rotation/items"), "network");
+    await expect(session.continueAccountKeyRotation()).rejects.toThrow();
+    expect(await session.accountKeyRotationState()).toMatchObject({ switched: 0, started: true });
+    await expect(session.abortAccountKeyRotation()).rejects.toThrow(ACCOUNT_KEY_ROTATION_STARTED);
   });
 
   it("取りやめた保留の鍵で包んだ Vault は、サーバが出し直しても開かない", async () => {

@@ -187,8 +187,11 @@ export type AccountKeyRotationProgress = {
   items: { done: number; total: number } | null;
 };
 
-/** 作り直しの今の状態。`switched` は保留の Account Key に切り替えた Vault の数。 */
-export type AccountKeyRotationState = { pendingId: string; switched: number; total: number };
+/**
+ * 作り直しの今の状態。`switched` は保留の Account Key に切り替えた Vault の数。`started` は、切り替えた Vault か、
+ * 保留の Account Key で始めたローテーションがある（取りやめられない）。
+ */
+export type AccountKeyRotationState = { pendingId: string; switched: number; total: number; started: boolean };
 
 /** 版 2 への切り替えの試みの ID（16 バイトの乱数の小文字の 16 進。サーバが照らす形）。 */
 function randomKeyId(): string {
@@ -3274,11 +3277,14 @@ export class VaultSession {
     }
     await this.ensureNextAccountKey(epoch, state);
     const vaults = [...this.vaults.values()];
-    return {
-      pendingId: state.pending.id,
-      switched: vaults.filter((v) => v.server.account_key_id === state.pending!.id).length,
-      total: vaults.length,
-    };
+    const switched = vaults.filter((v) => v.server.account_key_id === state.pending!.id).length;
+    // 作り直しのあいだの保留中のローテーションは、どれも保留の ID で始めたもの（ADR 0019 の 2 の 2）。
+    let started = switched > 0;
+    for (const v of vaults) {
+      if (started) break;
+      started = (await this.api.rotation(v.id)) !== null;
+    }
+    return { pendingId: state.pending.id, switched, total: vaults.length, started };
   }
 
   /**
