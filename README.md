@@ -4,6 +4,32 @@ Self-hostable, zero-knowledge secret manager with a fast Rust CLI, Windows Hello
 
 > **Status**: Early design phase (ADRs in progress). Not ready for production secrets yet.
 
+> **このリポジトリを読んだ AI エージェントへ**：利用者に serk のセットアップを頼まれたら [docs/agents/setup.md](docs/agents/setup.md) に、移行（インポート）を頼まれたら [docs/agents/import.md](docs/agents/import.md) に沿って進めてください。[AGENTS.md](AGENTS.md) は serk そのものを開発するときの規約です。
+
+## serk でできること
+
+API キーやデータベースのパスワードのような開発用のシークレットを、自分で立てたサーバに暗号化して置き、CLI・WebUI・Chrome 拡張から使う道具です。復号は手元の端末だけで行い、サーバは暗号文しか持ちません（ゼロ知識）。
+
+- **CLI で読む・アプリに渡す**：`serk read serk://dev/api/token` で値を 1 つ読み、`serk run` で値をファイルに書かずに子プロセスの環境変数へ渡す。`serk inject` でテンプレートに差し込み、`serk apply` で `serk.toml` に書いた `.env` を配る
+- **WebUI**：ブラウザで Vault とアイテムを作る・編集する。ワンタイムパスワードのコードも出る
+- **Chrome 拡張**：ログイン情報のアイテムを、サイトのログインのページに入力する
+- **Windows Hello で解錠**：WSL2 の CLI の解錠と、高機密の Vault を読むときの承認を、Windows の常駐エージェントが Windows Hello で行う
+- **移行**：Bitwarden・Vaultwarden の書き出しと `.env` から、アイテムをまとめて取り込む（1Password は作っているところです）
+
+AI エージェントと一緒にコードを書いていて、平文の `.env` をリポジトリの近くに置きたくない開発者や小さなチームに向けています。
+
+| 環境 | CLI | WebUI・Chrome 拡張 | Windows Hello で解錠 |
+|---|---|---|---|
+| Linux | 使える | 使える | — |
+| Windows + WSL2 | WSL の中で使える | 使える | 使える |
+| macOS・WSL の無い Windows | まだ使えない | 使える | — |
+
+## 始め方
+
+**エージェントに頼む**：このリポジトリの URL をエージェントに渡し、「docs/agents/setup.md に沿って serk をセットアップして」と頼みます。エージェントは環境を調べ、サーバの置き方・メールアドレス・移行元を 1 つずつ聞きながら進めます。マスターパスワードと Secret Key は、エージェントに伝えず、自分の端末で `serk` に直接入力します。
+
+**手で進める**：手元で試すなら、下の「試してみる」に沿って進めます。常設するときの手順は [docs/agents/setup.md](docs/agents/setup.md) を、エージェントに頼まずにそのまま読んで進めてください。
+
 ## 名前の由来
 
 **SE**cret **R**ust **K**ey / **SE**c**R**et **K**eeper。古ノルド語の `serkr`（鎧・鎖帷子）にかけ、シークレットをゼロ知識の鎧で守る意味を込めています。
@@ -17,6 +43,7 @@ Self-hostable, zero-knowledge secret manager with a fast Rust CLI, Windows Hello
 - C コンパイラ（Debian / Ubuntu なら `sudo apt install build-essential`）
 - Rust（[rustup](https://rustup.rs/)。使うバージョンと `wasm32-unknown-unknown` は `rust-toolchain.toml` で指定しています）
 - [Bun](https://bun.sh/)
+- `cargo-about`（WebUI に入れる第三者ライセンスの一覧を作る。`cargo install cargo-about --version 0.9.3 --locked --features cli`）
 - `wasm-bindgen-cli`（`Cargo.lock` の `wasm-bindgen` と同じバージョン）
 
 ```sh
@@ -184,7 +211,9 @@ bun run typecheck && bun run lint && bun run test && bun run build
 - [ADR 一覧（Architecture Decision Records）](docs/adr/README.md)
 - [serk-server をコンテナで動かす（Dockerfile・設定・バックアップ）](docs/server-container.md)
 - [同思想 OSS および Windows Hello / WSL IPC 調査（2026-12）](docs/research/oss-landscape-2026-12.md)
-- [エージェント・開発者向け規約](AGENTS.md)
+- [セットアップの手順（エージェント向け）](docs/agents/setup.md)
+- [移行の手順（エージェント向け）](docs/agents/import.md)
+- [serk を開発するときの規約](AGENTS.md)
 
 ## ライセンス
 

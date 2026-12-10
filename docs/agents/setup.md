@@ -1,0 +1,154 @@
+# serk のセットアップ（エージェント向けの手順）
+
+利用者に「serk をセットアップして」と頼まれた AI エージェントが、上から順に進める手順です。手で進める人も、そのまま読めます。
+serk が何かを説明するときは、[README](../../README.md) の冒頭を使ってください。今使っているシークレットマネージャーや `.env` からの移行は、[import.md](import.md) にあります。
+
+## 最初に守ること
+
+1. **秘密の値を会話に出さない。** マスターパスワード、Secret Key、取り込むシークレットの値を、利用者に貼らせない・聞かない。コマンドの引数、環境変数、ファイルにも書かない
+2. **マスターパスワードと Secret Key を聞くコマンドは、利用者に流してもらう。** `serk register`・`serk login`・`serk unlock` は、制御端末（`/dev/tty`）から直接読みます。エージェントのシェルには端末が無いので、`端末（/dev/tty）を開けません` で止まります。利用者に、自分の端末でコマンドを流すよう頼んでください。`script`・`expect` などで端末を作り、代わりに入力しないでください
+3. **解錠のあとは、エージェントが流してよい。** 利用者が解錠すると（Linux と `--no-agent` の WSL は、カーネルの鍵束に 15 分）、同じ OS のユーザーで動くエージェントのシェルから、`serk status`・`serk vault ...`・`serk import ...`・`serk item list` を流せます。切れたら、利用者に `serk unlock` を頼みます
+4. **取り込み元のファイルの中身を読まない。** Bitwarden の書き出しや `.env` を `cat`・`head`・エディタで開かず、パスを CLI に渡すだけにします
+5. **利用者には、決めることだけを 1 つずつ聞く。** 調べれば分かること（OS、入っているコマンド）は聞きません
+
+## 1. 環境を調べる（聞かずに調べる）
+
+```sh
+uname -s                                   # Linux / Darwin
+grep -qi microsoft /proc/version && echo WSL
+command -v serk && serk --version
+command -v cc cargo bun docker
+```
+
+| 環境 | CLI | WebUI・Chrome 拡張 | Windows Hello で解錠 |
+|---|---|---|---|
+| Linux | 使える | 使える | — |
+| Windows + WSL2 | WSL の中で使える | 使える | 使える（Windows の常駐エージェント） |
+| macOS | まだ使えない | 使える | — |
+| Windows（WSL なし） | まだ使えない | 使える | — |
+
+CLI は、端末からのパスワードの入力と、解錠した鍵の置き場所（カーネルの鍵束）が、今は Linux だけに対応しています。macOS と WSL の無い Windows では、そのことを利用者に伝え、サーバと WebUI だけを用意します（下の 2・3 と 6 の WebUI での登録）。
+
+## 2. 聞くこと（この順に、1 つずつ）
+
+1. **サーバ**：次のどれにするか
+   - a. すでに動いている serk のサーバを使う → URL を聞く
+   - b. この PC で試す（本物のシークレットは入れない。Linux と WSL だけ） → 3-b
+   - c. 常設する（Docker で動かし、TLS 終端のプロキシの後ろに置く） → 3-c
+2. **メールアドレス**（ログインに使う。秘密の値ではないので会話で聞いてよい）
+3. **WSL のときだけ：Windows Hello で解錠するか**（使うなら 5。使わないなら、以下のコマンドに `--no-agent` を付ける）
+4. **移行するか**：1Password、Bitwarden・Vaultwarden、`.env` のどれから移すか → [import.md](import.md)
+
+## 3. サーバを用意する
+
+### 3-a. すでにあるサーバ
+
+```sh
+curl -fsS https://serk.example.com/api/v1/health    # {"status":"ok",...} が返れば届いている
+```
+
+CLI が受け付けるサーバの URL は `https://` だけです（`127.0.0.1` などのループバックだけ `http://` も使えます）。
+
+### 3-b. この PC で試す（Linux と WSL）
+
+起動用のスクリプトは GNU の道具（`find -printf` など）を使うので、Linux と WSL でだけ動きます。macOS と WSL の無い Windows では、すでにあるサーバを使うか、3-c の Docker のイメージで試してください。
+
+このリポジトリを取得し、[README の「試してみる」](../../README.md#試してみる) の前提を入れてから、起動用のスクリプトを流します。サーバは前面で動き続けるので、バックグラウンドで流すか、利用者に別の端末で流してもらいます。
+
+```sh
+git clone https://github.com/yukimasaki/serk.git && cd serk
+./scripts/dev-up.sh
+```
+
+スクリプトは、開く URL（既定は `http://127.0.0.1:8080`）と、CLI を使うための `export` の 2 行を出します。以下のコマンドは、その 2 行を流したシェルで流してください（利用者の端末にも、同じ 2 行を流してもらいます）。
+
+### 3-c. 常設する
+
+[serk-server をコンテナで動かす](../server-container.md) に沿って、イメージを作り、TLS 終端のプロキシの後ろに置きます。プロキシの設定とドメインは利用者の環境で違うので、置き方は利用者に確かめながら進めてください。
+
+その文書の例は、登録を閉じた（`SERK_SIGNUPS_ALLOWED=false`）まま起動します。新しく立てたサーバでは、6 の登録の前に `true` にしてコンテナを作り直し、登録が済んだらすぐ `false` に戻して、`/api/v1/auth/registration-params` が 403 を返すことを確かめます（[登録は、既定では…](../server-container.md#設定環境変数) の手順）。
+
+## 4. CLI を入れる（Linux と WSL）
+
+3-b で試すときは、スクリプトが CLI もビルドするので、この節は飛ばします。
+
+[Releases](https://github.com/yukimasaki/serk/releases) に `serk-<版>-x86_64-linux.tar.gz` があれば、それを展開して `serk` を `PATH` の通ったディレクトリに置きます。無いときは、このリポジトリからビルドします（C コンパイラと [rustup](https://rustup.rs/) が要ります）。
+
+```sh
+cargo build --release --locked -p serk-cli
+mkdir -p ~/.local/bin
+install -m 0755 target/release/serk ~/.local/bin/serk
+command -v serk && serk --version
+```
+
+`command -v serk` で見つからなければ、`~/.local/bin` が `PATH` に入っていません。利用者のシェルの設定（`~/.bashrc` など）に足してよいかを聞いてから足します。エージェントのシェルでは `export PATH="$HOME/.local/bin:$PATH"` を流してから続けます。
+
+## 5. Windows の常駐エージェントを入れる（WSL で Windows Hello を使うときだけ）
+
+Windows の側で、利用者に `serk-setup-<版>.exe` を流してもらいます。手順は [README の「入れる」](../../README.md#入れる) です。UAC と Windows Hello の確認は、利用者が画面で応じます。サービスモードになっているかは、6 でログインしたあとに `serk agent status` で確かめます（ログインする前は確かめられません）。
+
+Releases に `serk-setup-<版>.exe` が無いときは、利用者にそう伝え、`--no-agent`（カーネルの鍵束で解錠する）で進めます。あとから常駐エージェントに切り替えるときは、`serk logout` のあとで `--no-agent` を付けずに `serk login` し直します。
+
+## 6. アカウントを作り、ログインする（利用者の端末で）
+
+利用者に、次のコマンドを自分の端末で流すよう頼みます。URL とメールアドレスは、2 で決めた値に置き換えて渡します。
+
+```sh
+# Linux と、Windows Hello を使わない WSL
+serk register --server https://serk.example.com --email dev@example.com --no-agent
+
+# Windows Hello を使う WSL（5 で常駐エージェントを入れたあと。--no-agent を付けない）
+serk register --server https://serk.example.com --email dev@example.com
+```
+
+利用者に、先に次のことを伝えます。
+
+- マスターパスワード（12 文字以上）を 2 回聞かれる
+- Secret Key が表示される。パスワードとは別の安全な場所に控え、確認のためにもう一度入力する。**Secret Key は、あとから表示できず、会話にも貼らない**
+- 終わると、そのままログインと解錠が済む
+
+`このメールアドレスは登録済みです` で止まったときや、すでにアカウントがあるときは、`serk register` の代わりに `serk login`（引数は同じ）を頼みます。WebUI（サーバの URL をブラウザで開き［新規登録］）で作ってから `serk login` してもかまいません。macOS と WSL の無い Windows では、WebUI で登録して終わりです。
+
+`このサーバはアカウントの登録を受け付けていません` で止まったら、そのサーバは登録を閉じています。サーバの管理者に開けてもらうよう、利用者に伝えます。
+
+利用者が終わったと言ったら、エージェントが確かめます。
+
+```sh
+serk status
+serk agent status    # Windows Hello を使う WSL だけ。サービスモードになっていること
+```
+
+## 7. Vault を作る
+
+利用者に Vault の名前を聞き（例：`dev`、`personal`）、エージェントが作ります。
+
+```sh
+serk vault create dev
+serk vault list
+```
+
+本番の値を入れる Vault には `--sensitive` を付けると、高機密の印が付きます。印は表示と、ポリシーを作る元に使うだけで、印を付けただけでは承認の扱いは変わりません。Windows Hello を使う WSL で、印の付いた Vault を読むたびに承認を求めるには、元にするポリシー（`policy.json`）を指定して `serk agent set-policy <policy.json> --from-marks --dry-run` で中身を確かめてから、`--dry-run` を外して流し、承認の画面で利用者が Windows Hello で承認します（[ADR 0004 の 6](../adr/0004-windows-hello-wsl-ipc-and-approval.md)）。
+
+## 8. 移行する
+
+移す元があれば、[import.md](import.md) に進みます。
+
+## 9. 使い方を伝える
+
+最後に、利用者に次のことを伝えます。
+
+- 値を 1 つ読む：`serk read serk://<Vault>/<アイテム>/<フィールド>`
+- 値をファイルに書かずにアプリへ渡す：`serk run --env-file .env.serk -- <コマンド>`（`.env.serk` には `API_TOKEN=serk://dev/api/token` のように参照だけを書く）
+- テンプレートに差し込む：`serk inject -i config.tpl -o config.yaml`
+- 解錠は 15 分で切れる。切れたら `serk unlock`
+- WebUI は、サーバの URL をブラウザで開く
+
+## 困ったとき
+
+| 出たもの | 原因と対処 |
+|---|---|
+| `端末（/dev/tty）を開けません` | エージェントのシェルで、パスワードを聞くコマンドを流した。利用者に自分の端末で流してもらう |
+| `カーネルの鍵束を使えません（この OS には対応していません）` | macOS か、WSL の無い Windows で CLI を流した。CLI はまだ使えない |
+| `このサーバはアカウントの登録を受け付けていません` | サーバが登録を閉じている。サーバの管理者に頼む |
+| ``ロックされています。`serk unlock` を実行してください`` | 解錠が切れた。利用者に自分の端末で `serk unlock` を流してもらう |
+| サーバに届かない | `curl -fsS <URL>/api/v1/health` で確かめる。http の URL は、ループバックのときしか使えない |

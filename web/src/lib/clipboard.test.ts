@@ -105,6 +105,24 @@ function setup(
 }
 
 describe("ClipboardGuard", () => {
+  it("消さない値をコピーしたら、前の秘密の値の消す予定を外し、新しい値を消さない", async () => {
+    const t = setup({ canRead: false });
+    await t.guard.copy("s3cret", 30_000);
+    await t.guard.copyPlain("エージェントへの指示");
+    expect(t.guard.hasPending).toBe(false);
+    await t.advance(30_000);
+    expect(t.content).toBe("エージェントへの指示");
+  });
+
+  it("消さない値の書き込みが断られたら、前の値の消す予定を残す", async () => {
+    const t = setup({ canRead: false });
+    await t.guard.copy("s3cret", 30_000);
+    t.rejectNextWrite();
+    await expect(t.guard.copyPlain("エージェントへの指示")).rejects.toThrow();
+    await t.advance(30_000);
+    expect(t.content).toBe("");
+  });
+
   it("決めた時間のあとに、コピーした値を消す", async () => {
     const t = setup();
     await t.guard.copy("s3cret", 30_000);

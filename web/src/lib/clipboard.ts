@@ -108,6 +108,18 @@ export class ClipboardGuard {
     this.schedule(copy.deadline - this.deps.now());
   }
 
+  /**
+   * 秘密でない値（エージェントへの指示など）をコピーし、消す予定は入れない。
+   * 書き込みが成功したら、前のコピーの消す予定を外す（新しい値まで消さないように）。
+   * 断られたら、クリップボードには前の値が残っているので、前の予定のままにする。
+   */
+  async copyPlain(value: string): Promise<void> {
+    await this.deps.clipboard().writeText(value);
+    if (this.pending) this.finish(this.pending);
+    this.pending = null;
+    this.setManual(false);
+  }
+
   /** 予定を早め、いますぐ消す（ロック・ログアウトのとき）。書き込み中のコピーは、書き込みが終わったらすぐ消す。 */
   expire(): Promise<void> {
     for (const copy of this.writing) copy.expireOnWrite = true;
