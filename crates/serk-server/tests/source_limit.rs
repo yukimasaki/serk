@@ -98,11 +98,16 @@ fn bogus(i: usize) -> Value {
     )
 }
 
-// current_thread のランタイムでは、spawn した要求を順に 1 回ずつ進めるので、最初の要求の鍵の確かめが
-// 終わる前に、残りの要求が送り元の制限に達する（同時の数を確かめられる）。
-#[tokio::test(flavor = "current_thread")]
+// 要求がどの順で進んでも決まる形で確かめる。失敗は鍵の確かめに入る前に数えるので、洪水の送り元が
+// 確かめに入れるのは、失敗の上限の数までになる（同時に確かめる数の 1 本は、`source` の単体テストで確かめる）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flood_of_concurrent_failed_logins_does_not_block_other_sources() {
-    let app = app(Settings::for_tests()).await;
+    const MAX_FAILURES: usize = 3;
+    let app = app(Settings {
+        source_max_failures: MAX_FAILURES as u32,
+        ..Settings::for_tests()
+    })
+    .await;
     let alice = account("alice@example.com");
     register(&app, &alice).await;
 
@@ -128,20 +133,18 @@ async fn a_flood_of_concurrent_failed_logins_does_not_block_other_sources() {
     }
     let flood = statuses;
     assert_eq!(legit.await.unwrap(), StatusCode::OK);
-    // 洪水の送り元は、同時に 1 本までしか鍵の確かめに入れず、残りは 429（503 にはしない）。
-    assert!(
-        !flood.contains(&StatusCode::SERVICE_UNAVAILABLE),
-        "{flood:?}"
-    );
+    // 洪水の送り元は、失敗の上限の数までしか鍵の確かめに入れず、残りは 429（503 にはしない）。
+    let checked = flood
+        .iter()
+        .filter(|s| **s == StatusCode::UNAUTHORIZED)
+        .count();
+    assert!((1..=MAX_FAILURES).contains(&checked), "{flood:?}");
     assert!(
         flood
             .iter()
-            .filter(|s| **s == StatusCode::UNAUTHORIZED)
-            .count()
-            <= 1,
+            .all(|s| *s == StatusCode::UNAUTHORIZED || *s == StatusCode::TOO_MANY_REQUESTS),
         "{flood:?}"
     );
-    assert!(flood.contains(&StatusCode::TOO_MANY_REQUESTS), "{flood:?}");
 }
 
 #[tokio::test]
@@ -226,4 +229,81 @@ async fn behind_a_proxy_the_rightmost_forwarded_address_is_the_source() {
         .await,
         StatusCode::OK
     );
+}
+
+/// 承認のコードの照会の失敗は、送り元ごとに数える。1 つの送り元が無効な照会を続けても、ほかの
+/// 送り元の照会は止まらない（#193）。
+#[tokio::test]
+async fn approval_lookups_are_limited_per_source() {
+    let app = app(Settings {
+        approval_lookup_failures_per_source: 3,
+        ..Settings::for_tests()
+    })
+    .await;
+    let lookup = json!({ "user_code": "AAAA-AAAA" });
+    for _ in 0..3 {
+        assert_eq!(
+            post(
+                &app,
+                "203.0.113.7",
+                "/api/v1/auth/login/approvals/lookup",
+                lookup.clone(),
+                None
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        post(
+            &app,
+            "203.0.113.7",
+            "/api/v1/auth/login/approvals/lookup",
+            lookup.clone(),
+            None
+        )
+        .await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // 別の送り元は、まだ照会できる（サーバ全体の枠を使い切っていない）。
+    assert_eq!(
+        post(
+            &app,
+            "198.51.100.20",
+            "/api/v1/auth/login/approvals/lookup",
+            lookup,
+            None
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// 制御文字や書式文字を含むメールアドレスは登録できない（#193）。
+#[tokio::test]
+async fn emails_with_control_characters_are_refused() {
+    let app = app(Settings::for_tests()).await;
+    for email in [
+        "a\u{1b}[31m@example.com",
+        "a\u{202e}b@example.com",
+        "a@b@example.com",
+    ] {
+        let mut a = account("x@example.com");
+        a.email = email.to_owned();
+        let body = json!({
+            "email": a.email,
+            "kdf": {
+                "memory_kib": a.kdf.memory_kib,
+                "iterations": a.kdf.iterations,
+                "parallelism": a.kdf.parallelism,
+                "salt": URL_SAFE_NO_PAD.encode(&a.kdf.salt),
+            },
+            "auth_key": a.auth_key_b64,
+        });
+        assert_eq!(
+            post(&app, "192.0.2.10", "/api/v1/auth/register", body, None).await,
+            StatusCode::BAD_REQUEST,
+            "{email:?}"
+        );
+    }
 }

@@ -1502,3 +1502,49 @@ async fn approving_clears_earlier_second_factor_failures() {
     assert_eq!(res.status, StatusCode::NO_CONTENT);
     assert_eq!(failures().await.unwrap(), None);
 }
+
+/// データを読めなくしうる操作（Vault の完全な削除、全 Vault のラップの置き換え）は、パスキーのある
+/// アカウントでは step-up を求める（#193）。
+#[tokio::test]
+async fn destructive_operations_need_a_step_up_with_passkeys() {
+    let app = app().await;
+    let (c, token) = signup(&app, "d1@example.com").await;
+    let mut key = SoftPasskey::new(true);
+    register_passkey(&app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
+    forget_second_factor(&app).await;
+
+    let delete_vault = || async {
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/vaults/v-missing?sync_cursor=0")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::IF_MATCH, "\"1\"")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+    let switch = json!({
+        "expected_generation": 0,
+        "master_kdf": { "memory_kib": 8, "iterations": 1, "parallelism": 1, "salt": "AAAAAAAAAAAAAAAAAAAAAA" },
+        "vaults": [],
+    });
+
+    let (status, raw) = delete_vault().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{raw}");
+    assert!(raw.contains("step_up_required"), "{raw}");
+    let res = app
+        .post("/api/v1/account/master-kdf", &token, switch.clone())
+        .await;
+    assert_eq!(res.body["error"], "step_up_required", "{}", res.raw);
+
+    // step-up のあとは、確かめを通って次の検査に進む。
+    let res = step_up(&app, &token, &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    let (status, raw) = delete_vault().await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{raw}");
+    let res = app.post("/api/v1/account/master-kdf", &token, switch).await;
+    assert_ne!(res.body["error"], "step_up_required", "{}", res.raw);
+}

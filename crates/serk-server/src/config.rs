@@ -362,6 +362,8 @@ pub struct Settings {
     pub pending_login_poll_interval: Duration,
     /// 承認の画面のコードの照会の失敗を、サーバ全体で 1 分に何回まで許すか。
     pub approval_lookup_failures_per_minute: u32,
+    /// 1 つの送り元の、承認のコードの照会の失敗の 1 分あたりの上限（#193）。
+    pub approval_lookup_failures_per_source: u32,
     /// 送り元を `X-Forwarded-For` のいちばん右の値で決める（`SERK_BEHIND_TLS_PROXY` のとき。#190）。
     /// 前に置いた 1 台のプロキシが、そのプロキシへの接続元を右に足す前提。
     pub trust_forwarded_for: bool,
@@ -418,7 +420,8 @@ impl Default for Settings {
             pending_login_max_failures: 5,
             pending_login_max_per_user: 5,
             pending_login_poll_interval: Duration::from_secs(3),
-            approval_lookup_failures_per_minute: 100,
+            approval_lookup_failures_per_minute: 1000,
+            approval_lookup_failures_per_source: 20,
             trust_forwarded_for: false,
             source_max_in_flight: 1,
             source_max_failures: 30,
