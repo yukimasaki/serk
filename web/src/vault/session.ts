@@ -225,6 +225,8 @@ function isRollback(known: Known | undefined, next: ServerItem): boolean {
 
 /** 認証器が PRF の値を返さなかった（このブラウザ・端末では、このパスキーでロック解除できない）。 */
 export const PRF_NOT_RETURNED = "このパスキーではロック解除できません。";
+/** サーバがパスキーを確かめられなかった（パスキーだけのログイン）。 */
+export const PASSKEY_NOT_VERIFIED = "パスキーを確認できませんでした。";
 /** PRF のラップを開けなかった（PRF の値が変わった・Secret Key が違う）。 */
 export const PRF_UNOPENED = "このパスキーではロック解除できませんでした。";
 
@@ -1012,6 +1014,8 @@ export class VaultSession {
       result = await api.passkeyUnlock(challenge_id, assertion.body, deviceName);
     } catch (err) {
       wipeBytes(prf);
+      // サーバがパスキーを確かめられなかった（challenge が切れた・登録の無いパスキー）。
+      if (err instanceof ApiError && err.status === 401) throw new UserError(PASSKEY_NOT_VERIFIED);
       throw err;
     }
     let keyring: RemoteKeyring | null = null;
@@ -1056,6 +1060,8 @@ export class VaultSession {
     }
     try {
       await session.sync();
+      // 初回の同期を終えられなかった（同期のあいだに鍵の設定が変わり、ロックした）なら、ログインを失敗にする。
+      if (session.locked) throw new UserError(KEY_SETTINGS_CHANGED);
       recordResolved(account);
     } catch (err) {
       await session.logout();
@@ -1775,6 +1781,19 @@ export class VaultSession {
    */
   private async followMasterKey(epoch: number): Promise<boolean> {
     if (epoch !== this.epoch) return false;
+    if (this.keyringViaPrf) {
+      // PRF で開いた鍵束は Master Key を持たず、Vault Key を Account Key で開く。Account Key が同じなら、
+      // 世代（ほかの端末のパスワードの変更・第 2 段の切り替え）だけを追いかけて同期を続ける。
+      const state = await readMasterState(this.api);
+      if (epoch !== this.epoch) return false;
+      if (state.generation <= this.master.generation) return true;
+      if (!sameHierarchy(state, this.master)) {
+        this.lock(KEY_SETTINGS_CHANGED);
+        return false;
+      }
+      this.master = { generation: state.generation, kdf: state.kdf, account: state.account };
+      return true;
+    }
     const stage = this.stage;
     if (!stage) {
       // 第 1 段を持っていない（ログイン・ロック解除の処理のあと）。パスワードを聞き直すため、

@@ -8,6 +8,7 @@ import { toBase64Url } from "../lib/encoding";
 import { FakeServer } from "../test/fakeServer";
 import { upgradeAccountToV2 } from "../test/keyHierarchy";
 import {
+  PASSKEY_NOT_VERIFIED,
   PRF_NOT_RETURNED,
   PRF_UNOPENED,
   UserError,
@@ -189,5 +190,26 @@ describe("パスキーの PRF で開く", () => {
     unlocked.lock();
     await unlocked.unlock("a brand new passphrase", secretKey);
     expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+
+  it("ほかの端末が世代だけを進めても、パスキーで開いたセッションは同期を続ける", async () => {
+    const { secretKey, session, vaultId, itemId } = await v2Session();
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    const unlocked = await VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey);
+    server.user(EMAIL).masterGeneration += 1;
+    await unlocked.sync();
+    expect(unlocked.locked).toBe(false);
+    expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+
+  it("サーバがパスキーを確かめられなければ、パスキーを確認できなかったと伝える", async () => {
+    const { secretKey, session } = await v2Session();
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    server.prfWraps.clear();
+    await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey)).rejects.toThrow(
+      PASSKEY_NOT_VERIFIED,
+    );
   });
 });
