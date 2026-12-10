@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AccountKeyRotationProgress, Snapshot, VaultSession } from "../vault/session";
 import { StepUpUnavailableError } from "../api/stepUp";
-import { AccountKeyRow } from "./AccountKeyRotation";
+import { ACCOUNT_KEY_HELP_URL, AccountKeyRow } from "./AccountKeyRotation";
 
 function stubSession(overrides: Record<string, unknown> = {}, rotation: Snapshot["accountKeyRotation"] = null) {
   const snapshot = { locked: false, accountKeyRotation: rotation } as Snapshot;
@@ -30,6 +30,18 @@ function fill(label: string, value: string) {
 }
 
 describe("アカウントの鍵の再生成の画面", () => {
+  it("行に、漏えいを疑ったときの手順へのリンク（ヘルプ）を出す", () => {
+    render(<AccountKeyRow session={stubSession()} />);
+    const link = screen.getByRole("link", { name: "ヘルプ" });
+    expect(link).toHaveAttribute("href", ACCOUNT_KEY_HELP_URL);
+    expect(ACCOUNT_KEY_HELP_URL).toMatch(/docs\/help\/account-key-rotation\.md$/);
+  });
+
+  it("途中の行にも、ヘルプのリンクを出す", () => {
+    render(<AccountKeyRow session={stubSession({}, { remaining: 1 })} />);
+    expect(screen.getByRole("link", { name: "ヘルプ" })).toHaveAttribute("href", ACCOUNT_KEY_HELP_URL);
+  });
+
   it("起きることを示し、パスキーを選ぶまで始めない。選んだら始めて、Vault ごとに進めて完了を出す", async () => {
     const session = stubSession();
     render(<AccountKeyRow session={session} />);
