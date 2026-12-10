@@ -82,14 +82,14 @@ serk.example.com {
 		max_size 6MiB
 	}
 	reverse_proxy serk:8080 {
-		request_buffers 6MiB
+		request_buffers 7MiB
 	}
 }
 ```
 
 Caddy の `read_header` と `read_body` は、ヘッダーと本文のそれぞれを読み切るまでの時間の上限になる。`reverse_proxy` は既定では
 本文を受けながら転送するので、`request_buffers` で本文を読み切ってから送り、`request_body` の `max_size` でそれより大きい要求を
-転送の前に断る。
+転送の前に断る。`request_buffers` は `max_size` より大きくする。同じ値にすると、長さの分からない本文（chunked）は、バッファが満ちた時点で終わりを確かめずに転送が始まり、上限を超える要求が serk-server に届く。
 
 nginx の例（`server` の中）：
 
