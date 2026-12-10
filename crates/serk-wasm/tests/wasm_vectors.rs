@@ -859,3 +859,194 @@ fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
             .is_err()
     );
 }
+
+/// Account Key と、それを包む 3 つの鍵（ADR 0017・0018）。ネイティブと同じ golden vector を、
+/// `serk-core` の関数と WebUI に出した関数（鍵束）の両方で確かめる。
+#[wasm_bindgen_test]
+fn account_key_golden_vectors() {
+    use serk_core::envelope::{Aad, RecordKind, encrypt_with_nonce};
+    use serk_core::test_vectors::account_key_vectors as v;
+    use serk_core::{AccountKey, PrfOutput, RecoveryKey};
+
+    let sk_bytes = decode_hex(KDF_VECTOR.secret_key_hex);
+    let sk = SecretKey::from_slice(&sk_bytes).unwrap();
+    let master = master_key(KDF_V2_VECTOR.master_key_hex);
+    let ak = AccountKey::from_slice(&decode_hex(v::ACCOUNT_KEY_HEX)).unwrap();
+
+    // serk-core の関数が WASM でもネイティブと同じ値になる
+    let again = encrypt_with_nonce(
+        &master.as_symmetric_key(),
+        &v::nonce(v::MASTER_WRAP_NONCE_START),
+        ak.as_bytes(),
+        &Aad::new("", v::ACCOUNT_KEY_ID, RecordKind::AccountKeyWrap),
+    )
+    .unwrap();
+    assert_eq!(again.to_string(), v::MASTER_WRAP);
+    assert_eq!(
+        serk_core::prf_unlock_input().to_vec(),
+        decode_hex(v::PRF_UNLOCK_INPUT_HEX)
+    );
+    let cred = decode_hex(v::CREDENTIAL_ID_HEX);
+    let prf_bytes = decode_hex(v::PRF_OUTPUT_HEX);
+    let wk =
+        serk_core::derive_prf_wrap_key(&PrfOutput::from_slice(&prf_bytes).unwrap(), &sk, &cred)
+            .unwrap();
+    assert_eq!(wk.as_bytes().to_vec(), decode_hex(v::PRF_WRAP_KEY_HEX));
+    let rk_bytes = decode_hex(v::RECOVERY_KEY_HEX);
+    let rk = RecoveryKey::from_slice(&rk_bytes).unwrap();
+    let keys = serk_core::derive_recovery_keys(&rk, &sk).unwrap();
+    assert_eq!(
+        keys.wrap_key.as_bytes().to_vec(),
+        decode_hex(v::RECOVERY_WRAP_KEY_HEX)
+    );
+    assert_eq!(
+        keys.auth_key.as_bytes().to_vec(),
+        decode_hex(v::RECOVERY_AUTH_KEY_HEX)
+    );
+
+    // WebUI に出した関数
+    assert_eq!(
+        serk_wasm::prf_unlock_input().to_vec(),
+        decode_hex(v::PRF_UNLOCK_INPUT_HEX)
+    );
+    let rk_js = Uint8Array::from(rk_bytes.as_slice());
+    let sk_js = Uint8Array::from(sk_bytes.as_slice());
+    let text = serk_wasm::format_recovery_key(&rk_js).unwrap();
+    assert_eq!(String::from(text), v::RECOVERY_KEY_TEXT);
+    assert_eq!(
+        serk_wasm::parse_recovery_key(&JsString::from(v::RECOVERY_KEY_TEXT))
+            .unwrap()
+            .to_vec(),
+        rk_bytes
+    );
+    assert!(serk_wasm::parse_recovery_key(&JsString::from(&v::RECOVERY_KEY_TEXT[3..])).is_none());
+    assert_eq!(
+        serk_wasm::recovery_auth_key(&rk_js, &sk_js)
+            .unwrap()
+            .to_vec(),
+        decode_hex(v::RECOVERY_AUTH_KEY_HEX)
+    );
+    assert_eq!(serk_wasm::generate_key_id().unwrap().len(), 32);
+
+    // 鍵束：v2 の Master Key で包んだ Account Key を開き、Account Key でラップした Vault Key を開く
+    let m = KDF_V2_VECTOR.master_params();
+    let stage = first_stage();
+    let mut kr = stage
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    kr.unlock_account_key_with_master(v::ACCOUNT_KEY_ID, v::MASTER_WRAP)
+        .unwrap();
+    assert_eq!(kr.account_key_id().as_deref(), Some(v::ACCOUNT_KEY_ID));
+    kr.unlock_vault_with_account_key(v::VAULT_ID, v::KEY_EPOCH, v::VAULT_WRAP)
+        .unwrap();
+    assert!(
+        kr.unlock_vault_with_account_key(v::VAULT_ID, v::KEY_EPOCH + 1, v::VAULT_WRAP)
+            .is_err()
+    );
+
+    // 鍵束で包み直したものを、ネイティブの関数で開ける
+    let cred_js = Uint8Array::from(cred.as_slice());
+    let prf_js = Uint8Array::from(prf_bytes.as_slice());
+    let prf_wrapped: Envelope = kr
+        .wrap_account_key_with_prf(&prf_js, &sk_js, &cred_js)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        serk_core::unwrap_account_key_with_prf(&wk, &cred, &prf_wrapped).unwrap(),
+        ak
+    );
+    let rec_wrapped: Envelope = kr
+        .wrap_account_key_with_recovery(&rk_js, &sk_js, v::RECOVERY_KEY_ID)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        serk_core::unwrap_account_key_with_recovery(
+            &keys.wrap_key,
+            v::RECOVERY_KEY_ID,
+            &rec_wrapped
+        )
+        .unwrap(),
+        ak
+    );
+    let master_wrapped: Envelope = kr.wrap_account_key_for(&kr).unwrap().parse().unwrap();
+    assert_eq!(
+        serk_core::unwrap_account_key_with_master(&master, v::ACCOUNT_KEY_ID, &master_wrapped)
+            .unwrap(),
+        ak
+    );
+    let vault_rewrapped: Envelope = kr
+        .rewrap_vault_with_account_key(v::VAULT_ID, v::KEY_EPOCH)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        serk_core::unwrap_vault_key_with_account_key(
+            &ak,
+            v::VAULT_ID,
+            v::KEY_EPOCH,
+            &vault_rewrapped
+        )
+        .unwrap()
+        .as_bytes(),
+        v::VAULT_KEY
+    );
+
+    // Master Key の無い鍵束で、PRF と復旧キーから Account Key を開き、Vault を開ける
+    let mut by_prf = serk_wasm::Keyring::empty();
+    assert!(!by_prf.is_unlocked());
+    by_prf
+        .unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, v::ACCOUNT_KEY_ID, v::PRF_WRAP)
+        .unwrap();
+    assert!(by_prf.is_unlocked());
+    by_prf
+        .unlock_vault_with_account_key(v::VAULT_ID, v::KEY_EPOCH, v::VAULT_WRAP)
+        .unwrap();
+    // 別のクレデンシャル ID では開けない
+    let mut other = serk_wasm::Keyring::empty();
+    assert!(
+        other
+            .unlock_account_key_with_prf(
+                &prf_js,
+                &sk_js,
+                &Uint8Array::from(&b"other"[..]),
+                v::ACCOUNT_KEY_ID,
+                v::PRF_WRAP
+            )
+            .is_err()
+    );
+    let mut by_rec = serk_wasm::Keyring::empty();
+    by_rec
+        .unlock_account_key_with_recovery(
+            &rk_js,
+            &sk_js,
+            v::RECOVERY_KEY_ID,
+            v::ACCOUNT_KEY_ID,
+            v::RECOVERY_WRAP,
+        )
+        .unwrap();
+    by_rec
+        .unlock_vault_with_account_key(v::VAULT_ID, v::KEY_EPOCH, v::VAULT_WRAP)
+        .unwrap();
+    by_rec.clear();
+    assert!(!by_rec.is_unlocked());
+    assert!(by_rec.account_key_id().is_none());
+
+    // 汎用の encrypt は Account Key のラップの種類を受け付けない
+    assert!(
+        serk_wasm::encrypt(
+            &Uint8Array::from(&[0u8; 32][..]),
+            &Uint8Array::from(&b"x"[..]),
+            "",
+            "id",
+            "account_key"
+        )
+        .is_err()
+    );
+}

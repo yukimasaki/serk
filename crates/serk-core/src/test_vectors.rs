@@ -1294,6 +1294,63 @@ pub mod key_transfer {
     pub const WRAPPED: &str = "v1:x25519-xchacha20poly1305:D6poTtKIZ7l_Smot7l34zpdOdrcBjj8iocTPJnhXDyA:MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz:7Uu6eh2jIliiXgmfnOKctTrusasPRsiZvfAmdMQpei3iHHdgKY4Nj6dC2JodGtZs";
 }
 
+/// Account Key と、それを包む 3 つの鍵（[`crate::account_key`]。ADR 0017・0018）。
+///
+/// 鍵の導出（PRF Wrap Key、Recovery Wrap Key、Recovery Auth Key、PRF の入力）と復旧キーの表記の期待値は、
+/// Rust の実装とは別に、Python の `hmac`・`hashlib`・`base64` で書いた HKDF-SHA256 と base32 で計算した。
+/// エンベロープは決まった nonce で暗号化した値で、ネイティブと WASM で同じになることを確かめる。
+pub mod account_key_vectors {
+    /// Master Key は [`super::KDF_V2_VECTOR`] の値。
+    pub const ACCOUNT_KEY_HEX: &str =
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf";
+    pub const ACCOUNT_KEY_ID: &str = "00112233445566778899aabbccddeeff";
+    /// Master Key で包んだ Account Key（nonce は `b0`〜`c7`）。
+    pub const MASTER_WRAP: &str = "v1:xchacha20poly1305:sLGys7S1tre4ubq7vL2-v8DBwsPExcbH:hSQKoyS186PCEvaLQvl5YInUNALhDrHHRwaRGv24MGLGrovM8Z3YiJlVckrTJY37";
+    pub const MASTER_WRAP_NONCE_START: u8 = 0xb0;
+
+    /// Account Key でラップした Vault Key（nonce は `c0`〜`d7`）。Vault Key は [`super::VAULT_KEY_VECTOR`] の平文。
+    pub const VAULT_ID: &str = "vault-0001";
+    pub const KEY_EPOCH: u64 = 3;
+    pub const VAULT_KEY: &[u8; 32] = b"serk vault key vector 32 bytes!!";
+    pub const VAULT_WRAP: &str = "v1:xchacha20poly1305:wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX:zEwL7126wfLLPCL0hEUUXNvlGs_1PxP9B35OmwT_Rger78JklnnQYutuLab4N3Ta";
+    pub const VAULT_WRAP_NONCE_START: u8 = 0xc0;
+
+    /// `SHA-256("serk/v1/prf-unlock")`。
+    pub const PRF_UNLOCK_INPUT_HEX: &str =
+        "ec57631b8eed14de005e483802481efc7bd883ae6f6041d7b57ede1c0d7e3a00";
+    /// PRF の出力（`01`〜`20`）。Secret Key は [`super::KDF_VECTOR`] の値。
+    pub const PRF_OUTPUT_HEX: &str =
+        "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+    pub const CREDENTIAL_ID_HEX: &str = "c0ffee00112233445566778899aabbcc";
+    /// クレデンシャル ID の base64url（AAD の `item_id`）。
+    pub const CREDENTIAL_ID_B64: &str = "wP_uABEiM0RVZneImaq7zA";
+    pub const PRF_WRAP_KEY_HEX: &str =
+        "06746be8a4807c7080338029f18850757e15494ac951f243e369b3b109018b23";
+    /// PRF Wrap Key で包んだ Account Key（nonce は `d0`〜`e7`）。
+    pub const PRF_WRAP: &str = "v1:xchacha20poly1305:0NHS09TV1tfY2drb3N3e3-Dh4uPk5ebn:uuXrXuHjQWqF_hIl3uDdnKo3U1vCsxBGgUIDU1S6hHqlosHfXhkIpZgZJu1OyXYR";
+    pub const PRF_WRAP_NONCE_START: u8 = 0xd0;
+
+    pub const RECOVERY_KEY_HEX: &str = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
+    pub const RECOVERY_KEY_TEXT: &str = "RK-6DQ5F-Q5UUW-LIO6D-JLJFT-YLI6B-4";
+    pub const RECOVERY_WRAP_KEY_HEX: &str =
+        "23551266d12412ab9a024c5ef191ba772150d5c7c23d66a5b9be7185cd1bc751";
+    pub const RECOVERY_AUTH_KEY_HEX: &str =
+        "811ee7fd6dd38c300101ba887d359549c39c7d9b23664209112d393f592e5a48";
+    pub const RECOVERY_KEY_ID: &str = "ffeeddccbbaa99887766554433221100";
+    /// Recovery Wrap Key で包んだ Account Key（nonce は `e0`〜`f7`）。
+    pub const RECOVERY_WRAP: &str = "v1:xchacha20poly1305:4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3:IOKESz7wjz87xa9JbfBSUZJBsN_hpmdM5xBBBAzmbt3CamG3ehmBK_inU59ehMxc";
+    pub const RECOVERY_WRAP_NONCE_START: u8 = 0xe0;
+
+    /// `start` から 1 ずつ増える 24 バイトの nonce。
+    pub fn nonce(start: u8) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = start.wrapping_add(i as u8);
+        }
+        out
+    }
+}
+
 /// 16 進文字列をバイト列にする（golden vector の定数専用。不正な入力は空のバイトとして扱う）。
 pub fn decode_hex(s: &str) -> Vec<u8> {
     s.as_bytes()
@@ -1514,5 +1571,93 @@ mod tests {
     #[test]
     fn decode_hex_works() {
         assert_eq!(decode_hex("00ff10"), vec![0x00, 0xff, 0x10]);
+    }
+
+    #[test]
+    fn account_key_golden_vectors() {
+        use super::account_key_vectors as v;
+        use crate::account_key::*;
+        use crate::envelope::{Aad, RecordKind, encrypt_with_nonce};
+        use crate::keys::{AccountKey, MasterKey, PrfOutput, RecoveryKey};
+
+        let master = MasterKey::from_slice(&decode_hex(KDF_V2_VECTOR.master_key_hex)).unwrap();
+        let ak = AccountKey::from_slice(&decode_hex(v::ACCOUNT_KEY_HEX)).unwrap();
+        let sk = SecretKey::from_slice(&decode_hex(KDF_VECTOR.secret_key_hex)).unwrap();
+
+        // Master Key のラップ
+        let wrapped: Envelope = v::MASTER_WRAP.parse().unwrap();
+        assert_eq!(
+            unwrap_account_key_with_master(&master, v::ACCOUNT_KEY_ID, &wrapped).unwrap(),
+            ak
+        );
+        let again = encrypt_with_nonce(
+            &master.as_symmetric_key(),
+            &v::nonce(v::MASTER_WRAP_NONCE_START),
+            ak.as_bytes(),
+            &Aad::new("", v::ACCOUNT_KEY_ID, RecordKind::AccountKeyWrap),
+        )
+        .unwrap();
+        assert_eq!(again.to_string(), v::MASTER_WRAP);
+
+        // Account Key でラップした Vault Key
+        let vault: Envelope = v::VAULT_WRAP.parse().unwrap();
+        let vk =
+            crate::vault::unwrap_vault_key_with_account_key(&ak, v::VAULT_ID, v::KEY_EPOCH, &vault)
+                .unwrap();
+        assert_eq!(vk.as_bytes(), v::VAULT_KEY);
+        assert!(
+            crate::vault::unwrap_vault_key_with_account_key(
+                &ak,
+                v::VAULT_ID,
+                v::KEY_EPOCH + 1,
+                &vault
+            )
+            .is_err()
+        );
+        assert!(
+            crate::vault::unwrap_vault_key(&master, v::VAULT_ID, v::KEY_EPOCH, &vault).is_err()
+        );
+
+        // PRF
+        assert_eq!(
+            prf_unlock_input().to_vec(),
+            decode_hex(v::PRF_UNLOCK_INPUT_HEX)
+        );
+        let cred = decode_hex(v::CREDENTIAL_ID_HEX);
+        let prf = PrfOutput::from_slice(&decode_hex(v::PRF_OUTPUT_HEX)).unwrap();
+        let wk = derive_prf_wrap_key(&prf, &sk, &cred).unwrap();
+        assert_eq!(wk.as_bytes().to_vec(), decode_hex(v::PRF_WRAP_KEY_HEX));
+        let wrapped: Envelope = v::PRF_WRAP.parse().unwrap();
+        assert_eq!(
+            unwrap_account_key_with_prf(&wk, &cred, &wrapped).unwrap(),
+            ak
+        );
+        let again = encrypt_with_nonce(
+            &wk,
+            &v::nonce(v::PRF_WRAP_NONCE_START),
+            ak.as_bytes(),
+            &Aad::new("", v::CREDENTIAL_ID_B64, RecordKind::AccountKeyPrfWrap),
+        )
+        .unwrap();
+        assert_eq!(again.to_string(), v::PRF_WRAP);
+
+        // 復旧キー
+        let rk = RecoveryKey::from_slice(&decode_hex(v::RECOVERY_KEY_HEX)).unwrap();
+        assert_eq!(rk.to_text().as_str(), v::RECOVERY_KEY_TEXT);
+        assert_eq!(RecoveryKey::parse(v::RECOVERY_KEY_TEXT).unwrap(), rk);
+        let keys = derive_recovery_keys(&rk, &sk).unwrap();
+        assert_eq!(
+            keys.wrap_key.as_bytes().to_vec(),
+            decode_hex(v::RECOVERY_WRAP_KEY_HEX)
+        );
+        assert_eq!(
+            keys.auth_key.as_bytes().to_vec(),
+            decode_hex(v::RECOVERY_AUTH_KEY_HEX)
+        );
+        let wrapped: Envelope = v::RECOVERY_WRAP.parse().unwrap();
+        assert_eq!(
+            unwrap_account_key_with_recovery(&keys.wrap_key, v::RECOVERY_KEY_ID, &wrapped).unwrap(),
+            ak
+        );
     }
 }

@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 
 use js_sys::Uint8Array;
 use serk_core::{
-    AuthKey, Envelope, ItemPayload, KdfParams, MasterKey, SecretKey, SymmetricKey, VaultMetadata,
+    AccountKey, AuthKey, Envelope, ItemPayload, KdfParams, MasterKey, PrfOutput, RecoveryKey,
+    SecretKey, SymmetricKey, VaultMetadata,
 };
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
@@ -32,6 +33,8 @@ pub struct Keyring {
     rotations: BTreeMap<String, (String, u64, SymmetricKey)>,
     /// Master Key を捨て、Vault Key だけで動く鍵束（ブラウザ拡張。ADR 0014 の 2・5）。
     vault_only: bool,
+    /// 開いた Account Key と、その ID（鍵の階層の版 2。ADR 0017 の 1）。
+    account: Option<(String, AccountKey)>,
 }
 
 fn locked() -> JsError {
@@ -44,6 +47,38 @@ fn unknown_vault() -> JsError {
 
 fn parse_envelope(value: &str) -> Result<Envelope, JsError> {
     value.parse::<Envelope>().map_err(to_js_error)
+}
+
+fn secret_key_from(bytes: &Uint8Array) -> Result<SecretKey, JsError> {
+    let bytes = copy_in(bytes);
+    SecretKey::from_slice(&bytes).map_err(to_js_error)
+}
+
+/// PRF の出力・Secret Key・クレデンシャル ID から PRF Wrap Key を作る。写しはドロップ時にゼロ化する。
+fn prf_wrap_key(
+    prf_output: &Uint8Array,
+    secret_key: &Uint8Array,
+    credential_id: &[u8],
+) -> Result<SymmetricKey, JsError> {
+    let prf = {
+        let bytes = copy_in(prf_output);
+        PrfOutput::from_slice(&bytes).map_err(to_js_error)?
+    };
+    let secret_key = secret_key_from(secret_key)?;
+    serk_core::derive_prf_wrap_key(&prf, &secret_key, credential_id).map_err(to_js_error)
+}
+
+/// 復旧キーと Secret Key から Recovery Wrap Key と Recovery Auth Key を作る。
+pub(crate) fn recovery_keys(
+    recovery_key: &Uint8Array,
+    secret_key: &Uint8Array,
+) -> Result<serk_core::RecoveryKeys, JsError> {
+    let recovery_key = {
+        let bytes = copy_in(recovery_key);
+        RecoveryKey::from_slice(&bytes).map_err(to_js_error)?
+    };
+    let secret_key = secret_key_from(secret_key)?;
+    serk_core::derive_recovery_keys(&recovery_key, &secret_key).map_err(to_js_error)
 }
 
 /// 平文の JSON を、WASM メモリのコピーをゼロ化しながら `Uint8Array` で返す。
@@ -68,7 +103,7 @@ impl Keyring {
     }
 
     fn vault_key(&self, vault_id: &str) -> Result<&SymmetricKey, JsError> {
-        if self.master.is_none() && !self.vault_only {
+        if self.master.is_none() && self.account.is_none() && !self.vault_only {
             return Err(locked());
         }
         self.vaults.get(vault_id).ok_or_else(unknown_vault)
@@ -85,6 +120,7 @@ impl Keyring {
             vaults: BTreeMap::new(),
             rotations: BTreeMap::new(),
             vault_only: false,
+            account: None,
         }
     }
 
@@ -96,6 +132,7 @@ impl Keyring {
             vaults: BTreeMap::new(),
             rotations: BTreeMap::new(),
             vault_only: false,
+            account: None,
         }
     }
 }
@@ -140,9 +177,9 @@ impl Keyring {
         Ok(Uint8Array::from(key.as_bytes().as_slice()))
     }
 
-    /// 鍵束がロックされていない（Master Key を持っている）。
+    /// 鍵束がロックされていない（Master Key か Account Key を持っている）。
     pub fn is_unlocked(&self) -> bool {
-        self.master.is_some()
+        self.master.is_some() || self.account.is_some()
     }
 
     /// すべての鍵をゼロ化して捨てる。このあとの操作はエラーになる。
@@ -152,6 +189,7 @@ impl Keyring {
         self.vaults.clear();
         self.rotations.clear();
         self.vault_only = false;
+        self.account = None;
     }
 
     /// 開いた Vault Key だけを残し、Master Key・Auth Key・ローテーション中の鍵をゼロ化して捨てる
@@ -165,6 +203,7 @@ impl Keyring {
         self.master = None;
         self.auth = None;
         self.rotations.clear();
+        self.account = None;
         self.vault_only = true;
         Ok(())
     }
@@ -178,6 +217,7 @@ impl Keyring {
             vaults: BTreeMap::new(),
             rotations: BTreeMap::new(),
             vault_only: true,
+            account: None,
         }
     }
 
@@ -241,6 +281,198 @@ impl Keyring {
         .map_err(to_js_error)?;
         self.vaults.insert(vault_id.to_owned(), key);
         Ok(())
+    }
+
+    /// 鍵を何も持たない鍵束を作る（パスキーの PRF や復旧キーで Account Key を開くため。ADR 0017 の 4、
+    /// ADR 0018 の 5）。
+    pub fn empty() -> Keyring {
+        Self {
+            master: None,
+            auth: None,
+            vaults: BTreeMap::new(),
+            rotations: BTreeMap::new(),
+            vault_only: false,
+            account: None,
+        }
+    }
+
+    /// 開いている Account Key の ID。無ければ `undefined`。
+    pub fn account_key_id(&self) -> Option<String> {
+        self.account.as_ref().map(|(id, _)| id.clone())
+    }
+
+    /// 新しい Account Key を作って鍵束に入れ、その ID を返す（鍵の階層の版 2 への切り替え。ADR 0017 の 1）。
+    ///
+    /// Master Key を持つ鍵束でだけ使える。すでに Account Key があれば断る（置き換えない）。
+    pub fn create_account_key(&mut self) -> Result<String, JsError> {
+        self.master()?;
+        if self.account.is_some() {
+            return Err(JsError::new("Account Key はすでにあります"));
+        }
+        let key = serk_core::generate_account_key().map_err(to_js_error)?;
+        let id = serk_core::generate_key_id().map_err(to_js_error)?;
+        self.account = Some((id.clone(), key));
+        Ok(id)
+    }
+
+    /// Master Key で包んだ Account Key を取り出し、鍵束に入れる。
+    pub fn unlock_account_key_with_master(
+        &mut self,
+        account_key_id: &str,
+        wrapped: &str,
+    ) -> Result<(), JsError> {
+        let env = parse_envelope(wrapped)?;
+        let key = serk_core::unwrap_account_key_with_master(self.master()?, account_key_id, &env)
+            .map_err(to_js_error)?;
+        self.account = Some((account_key_id.to_owned(), key));
+        Ok(())
+    }
+
+    /// 開いている Account Key を `target` の Master Key で包んだ暗号文を返す（版 2 への切り替え、
+    /// パスワードの変更、第 2 段の切り替え）。`target` に自分を渡せば、今の Master Key で包む。
+    ///
+    /// 包んだものを開き直し、元の Account Key と一致することを確かめてから返す。
+    pub fn wrap_account_key_for(&self, target: &Keyring) -> Result<String, JsError> {
+        let (id, key) = self.account_key()?;
+        let master = target.master()?;
+        let wrapped =
+            serk_core::wrap_account_key_with_master(master, id, key).map_err(to_js_error)?;
+        let reopened =
+            serk_core::unwrap_account_key_with_master(master, id, &wrapped).map_err(to_js_error)?;
+        if reopened != *key {
+            return Err(JsError::new("包んだ Account Key を確かめられませんでした"));
+        }
+        Ok(wrapped.to_string())
+    }
+
+    /// PRF の出力と Secret Key で、開いている Account Key を包んだ暗号文を返す（ADR 0017 の 2-1）。
+    ///
+    /// `prf_output`（32 バイト）と `secret_key`（16 バイト）は、呼び出し側で使い終わったら `fill(0)` すること。
+    pub fn wrap_account_key_with_prf(
+        &self,
+        prf_output: &Uint8Array,
+        secret_key: &Uint8Array,
+        credential_id: &Uint8Array,
+    ) -> Result<String, JsError> {
+        let (_, key) = self.account_key()?;
+        let credential_id = credential_id.to_vec();
+        let wrap_key = prf_wrap_key(prf_output, secret_key, &credential_id)?;
+        let wrapped = serk_core::wrap_account_key_with_prf(&wrap_key, &credential_id, key)
+            .map_err(to_js_error)?;
+        let reopened = serk_core::unwrap_account_key_with_prf(&wrap_key, &credential_id, &wrapped)
+            .map_err(to_js_error)?;
+        if reopened != *key {
+            return Err(JsError::new("包んだ Account Key を確かめられませんでした"));
+        }
+        Ok(wrapped.to_string())
+    }
+
+    /// PRF の出力と Secret Key で、包んだ Account Key を取り出して鍵束に入れる（ADR 0017 の 4・5）。
+    pub fn unlock_account_key_with_prf(
+        &mut self,
+        prf_output: &Uint8Array,
+        secret_key: &Uint8Array,
+        credential_id: &Uint8Array,
+        account_key_id: &str,
+        wrapped: &str,
+    ) -> Result<(), JsError> {
+        let env = parse_envelope(wrapped)?;
+        let credential_id = credential_id.to_vec();
+        let wrap_key = prf_wrap_key(prf_output, secret_key, &credential_id)?;
+        let key = serk_core::unwrap_account_key_with_prf(&wrap_key, &credential_id, &env)
+            .map_err(to_js_error)?;
+        self.account = Some((account_key_id.to_owned(), key));
+        Ok(())
+    }
+
+    /// 復旧キーと Secret Key で、開いている Account Key を包んだ暗号文を返す（ADR 0018 の 4）。
+    ///
+    /// `recovery_key`（16 バイト）と `secret_key` は、呼び出し側で使い終わったら `fill(0)` すること。
+    pub fn wrap_account_key_with_recovery(
+        &self,
+        recovery_key: &Uint8Array,
+        secret_key: &Uint8Array,
+        recovery_key_id: &str,
+    ) -> Result<String, JsError> {
+        let (_, key) = self.account_key()?;
+        let keys = recovery_keys(recovery_key, secret_key)?;
+        let wrapped =
+            serk_core::wrap_account_key_with_recovery(&keys.wrap_key, recovery_key_id, key)
+                .map_err(to_js_error)?;
+        let reopened =
+            serk_core::unwrap_account_key_with_recovery(&keys.wrap_key, recovery_key_id, &wrapped)
+                .map_err(to_js_error)?;
+        if reopened != *key {
+            return Err(JsError::new("包んだ Account Key を確かめられませんでした"));
+        }
+        Ok(wrapped.to_string())
+    }
+
+    /// 復旧キーと Secret Key で、包んだ Account Key を取り出して鍵束に入れる（ADR 0018 の 5）。
+    pub fn unlock_account_key_with_recovery(
+        &mut self,
+        recovery_key: &Uint8Array,
+        secret_key: &Uint8Array,
+        recovery_key_id: &str,
+        account_key_id: &str,
+        wrapped: &str,
+    ) -> Result<(), JsError> {
+        let env = parse_envelope(wrapped)?;
+        let keys = recovery_keys(recovery_key, secret_key)?;
+        let key =
+            serk_core::unwrap_account_key_with_recovery(&keys.wrap_key, recovery_key_id, &env)
+                .map_err(to_js_error)?;
+        self.account = Some((account_key_id.to_owned(), key));
+        Ok(())
+    }
+
+    /// Account Key でラップした Vault Key を取り出し、鍵束に入れる（鍵の階層の版 2）。
+    pub fn unlock_vault_with_account_key(
+        &mut self,
+        vault_id: &str,
+        key_epoch: u64,
+        wrapped_key: &str,
+    ) -> Result<(), JsError> {
+        let wrapped = parse_envelope(wrapped_key)?;
+        let (_, account) = self.account_key()?;
+        let key =
+            serk_core::unwrap_vault_key_with_account_key(account, vault_id, key_epoch, &wrapped)
+                .map_err(to_js_error)?;
+        self.vaults.insert(vault_id.to_owned(), key);
+        Ok(())
+    }
+
+    /// 新しい Vault Key を作って鍵束に入れ、Account Key でラップした暗号文を返す（鍵の世代は 1）。
+    pub fn create_vault_key_with_account_key(&mut self, vault_id: &str) -> Result<String, JsError> {
+        let key = serk_core::generate_vault_key().map_err(to_js_error)?;
+        let (_, account) = self.account_key()?;
+        let wrapped = serk_core::wrap_vault_key_with_account_key(account, vault_id, 1, &key)
+            .map_err(to_js_error)?;
+        self.vaults.insert(vault_id.to_owned(), key);
+        Ok(wrapped.to_string())
+    }
+
+    /// 開いてある Vault Key を Account Key でラップし直した暗号文を返す（版 2 への切り替え。ADR 0017 の 1）。
+    ///
+    /// ラップしたものを取り出し、元の Vault Key と一致することを確かめてから返す。
+    pub fn rewrap_vault_with_account_key(
+        &self,
+        vault_id: &str,
+        key_epoch: u64,
+    ) -> Result<String, JsError> {
+        let key = self.vault_key(vault_id)?;
+        let (_, account) = self.account_key()?;
+        let wrapped = serk_core::wrap_vault_key_with_account_key(account, vault_id, key_epoch, key)
+            .map_err(to_js_error)?;
+        let reopened =
+            serk_core::unwrap_vault_key_with_account_key(account, vault_id, key_epoch, &wrapped)
+                .map_err(to_js_error)?;
+        if reopened != *key {
+            return Err(JsError::new(
+                "ラップし直した Vault Key を確かめられませんでした",
+            ));
+        }
+        Ok(wrapped.to_string())
     }
 
     /// ラップ済みの Vault Key を Master Key で取り出し、鍵束に入れる。
@@ -329,6 +561,12 @@ impl Keyring {
             serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, &wrapped)
                 .is_ok_and(|k| k == *key),
         )
+    }
+
+    fn account_key(&self) -> Result<&(String, AccountKey), JsError> {
+        self.account
+            .as_ref()
+            .ok_or_else(|| JsError::new("Account Key がありません"))
     }
 
     fn check_new_handle(&self, handle: &str, vault_id: &str) -> Result<(), JsError> {
