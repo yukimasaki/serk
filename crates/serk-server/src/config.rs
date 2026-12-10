@@ -139,6 +139,7 @@ impl Config {
                 )
             })?);
         }
+        settings.trust_forwarded_for = behind_tls_proxy;
         settings.webauthn = webauthn_settings(
             bind,
             behind_tls_proxy,
@@ -361,6 +362,17 @@ pub struct Settings {
     pub pending_login_poll_interval: Duration,
     /// 承認の画面のコードの照会の失敗を、サーバ全体で 1 分に何回まで許すか。
     pub approval_lookup_failures_per_minute: u32,
+    /// 送り元を `X-Forwarded-For` のいちばん右の値で決める（`SERK_BEHIND_TLS_PROXY` のとき。#190）。
+    /// 前に置いた 1 台のプロキシが、そのプロキシへの接続元を右に足す前提。
+    pub trust_forwarded_for: bool,
+    /// 1 つの送り元が同時に鍵を確かめてよい数（ログイン・登録。#190）。
+    pub source_max_in_flight: u32,
+    /// 1 つの送り元が `source_window` のあいだに失敗してよいログインの数。
+    pub source_max_failures: u32,
+    pub source_window: Duration,
+    /// 1 つの送り元が `register_window` のあいだに試してよい登録の数（成功も数える。ADR 0016 の 1-3）。
+    pub register_max_attempts: u32,
+    pub register_window: Duration,
 }
 
 impl Default for Settings {
@@ -407,6 +419,12 @@ impl Default for Settings {
             pending_login_max_per_user: 5,
             pending_login_poll_interval: Duration::from_secs(3),
             approval_lookup_failures_per_minute: 100,
+            trust_forwarded_for: false,
+            source_max_in_flight: 1,
+            source_max_failures: 30,
+            source_window: Duration::from_secs(60),
+            register_max_attempts: 10,
+            register_window: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -419,6 +437,24 @@ const TEST_COST_MIN: KdfCost = KdfCost {
 };
 
 impl Settings {
+    /// 送り元ごとの制限（#190）。
+    pub fn source_limits(&self) -> crate::source::SourceLimits {
+        crate::source::SourceLimits {
+            max_in_flight: self.source_max_in_flight.max(1),
+            max_failures: self.source_max_failures.max(1),
+            window: self.source_window,
+        }
+    }
+
+    /// 送り元ごとの、登録の制限（ADR 0016 の 1-3）。
+    pub fn register_limits(&self) -> crate::source::SourceLimits {
+        crate::source::SourceLimits {
+            max_in_flight: self.source_max_in_flight.max(1),
+            max_failures: self.register_max_attempts.max(1),
+            window: self.register_window,
+        }
+    }
+
     /// テスト用（Argon2id を最小コストにして速くする）。
     ///
     /// コストの範囲の下限も最小にする（本番の下限の 64 MiB では、デバッグビルドのテストが遅いため）。
