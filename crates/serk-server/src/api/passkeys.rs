@@ -165,16 +165,32 @@ async fn take_challenge<T: for<'de> Deserialize<'de>>(
         .map_err(|_| ApiError::internal("challenge の状態を読めませんでした"))
 }
 
-/// このセッションが、step-up の時間のうちに 2 つ目の要素を確かめたか。だめなら 403
+/// このセッションがまだ有効で、`step_up` なら step-up の時間のうちに 2 つ目の要素を確かめたかを
+/// 確かめる。書き込みのトランザクションの中で呼び、認証のあとに失効したセッションや、step-up の
+/// 時間が過ぎたセッションで書き込まない。失効していれば 401、step-up が足りなければ 403
 /// `step_up_required`。
-async fn require_step_up(state: &AppState, user: &AuthUser) -> ApiResult<()> {
-    let at: Option<i64> =
-        sqlx::query_scalar("SELECT second_factor_at FROM sessions WHERE id = ? AND user_id = ?")
-            .bind(&user.session_id)
-            .bind(user.user_id)
-            .fetch_optional(&state.pool)
-            .await?
-            .flatten();
+async fn ensure_session<'e, E>(
+    state: &AppState,
+    executor: E,
+    user: &AuthUser,
+    step_up: bool,
+) -> ApiResult<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let row: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT second_factor_at FROM sessions
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND access_expires_at > ?",
+    )
+    .bind(&user.session_id)
+    .bind(user.user_id)
+    .bind(now_ms())
+    .fetch_optional(executor)
+    .await?;
+    let at = row.ok_or(ApiError::Unauthorized)?;
+    if !step_up {
+        return Ok(());
+    }
     let since = now_ms().saturating_sub(ttl_ms(state.settings.step_up_window));
     match at {
         Some(at) if at > since => Ok(()),
@@ -231,6 +247,13 @@ pub(crate) async fn verify_assertion(
         // 確かめているあいだに消されたパスキー。
         return Ok(false);
     };
+    // challenge を始めたときの記録ではなく、DB の最新の記録と署名の回数を比べる（同じパスキーの
+    // 確かめが並んでも、巻き戻った回数を通さない）。どちらも 0 なら比べない（同期するパスキー）。
+    let stored_counter = webauthn_rs::prelude::Credential::from(entry.passkey.clone()).counter;
+    if (result.counter() > 0 || stored_counter > 0) && result.counter() <= stored_counter {
+        tracing::warn!("署名の回数が巻き戻ったパスキーのアサーションを断りました");
+        return Ok(false);
+    }
     entry.passkey.update_credential(&result);
     let json = serde_json::to_string(&entry.passkey)
         .map_err(|_| ApiError::internal("パスキーの記録を保存できませんでした"))?;
@@ -372,6 +395,14 @@ where
     serk_core::json::secret_zeroizing_string(d).map(Some)
 }
 
+/// 登録の challenge に保存するもの。`first` は、始めたときに最初の登録として Auth Key を
+/// 照らし直したか（確定のときの状態と違えば、やり直させる）。
+#[derive(Serialize, Deserialize)]
+struct RegistrationChallenge {
+    first: bool,
+    state: PasskeyRegistration,
+}
+
 #[derive(Serialize)]
 pub struct RegistrationOptions {
     pub challenge_id: String,
@@ -390,13 +421,14 @@ pub async fn registration_options(
     require_full_session(&user)?;
     let webauthn = webauthn(&state)?;
     let existing = load_passkeys(&state.pool, user.user_id).await?;
-    if existing.is_empty() {
+    let first = existing.is_empty();
+    if first {
         let auth_key = req
             .auth_key
             .ok_or(ApiError::Forbidden("reauthentication_required"))?;
         verify_auth_key(&state, user.user_id, &auth_key).await?;
     } else {
-        require_step_up(&state, &user).await?;
+        ensure_session(&state, &state.pool, &user, true).await?;
         if i64::try_from(existing.len()).unwrap_or(i64::MAX) >= MAX_PASSKEYS {
             return Err(ApiError::Conflict("too_many_passkeys"));
         }
@@ -410,7 +442,16 @@ pub async fn registration_options(
     let (options, reg_state) = webauthn
         .start_passkey_registration(handle, &email, &email, Some(exclude))
         .map_err(|_| ApiError::internal("パスキーの登録を始められませんでした"))?;
-    let challenge_id = store_challenge(&state, &user, PURPOSE_REGISTER, &reg_state).await?;
+    let challenge_id = store_challenge(
+        &state,
+        &user,
+        PURPOSE_REGISTER,
+        &RegistrationChallenge {
+            first,
+            state: reg_state,
+        },
+    )
+    .await?;
     Ok(Json(RegistrationOptions {
         challenge_id,
         options,
@@ -481,29 +522,27 @@ pub async fn register(
     require_full_session(&user)?;
     let name = passkey_name(&req.name)?;
     let webauthn = webauthn(&state)?;
-    let reg_state: PasskeyRegistration =
+    let challenge: RegistrationChallenge =
         take_challenge(&state, &user, PURPOSE_REGISTER, &req.challenge_id).await?;
     let passkey = webauthn
-        .finish_passkey_registration(&req.credential, &reg_state)
+        .finish_passkey_registration(&req.credential, &challenge.state)
         .map_err(|_| ApiError::BadRequest("invalid_credential"))?;
     let json = serde_json::to_string(&passkey)
         .map_err(|_| ApiError::internal("パスキーの記録を保存できませんでした"))?;
 
     let mut tx = db::begin_write(&state.pool).await?;
     let now = now_ms();
-    let first = passkey_count(&mut *tx, user.user_id).await? == 0;
-    if !first {
-        // 始めたあとで別の端末が最初のパスキーを登録したなら、このセッションの step-up を求める。
-        let at: Option<i64> =
-            sqlx::query_scalar("SELECT second_factor_at FROM sessions WHERE id = ?")
-                .bind(&user.session_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .flatten();
-        let since = now.saturating_sub(ttl_ms(state.settings.step_up_window));
-        if !at.is_some_and(|at| at > since) {
-            return Err(ApiError::Forbidden("step_up_required"));
-        }
+    let count = passkey_count(&mut *tx, user.user_id).await?;
+    let first = count == 0;
+    // 始めたときと、最初の登録かどうかが変わった（そのあいだに最後のパスキーが消された、別の端末が
+    // 最初のパスキーを登録した）なら、やり直させる。最初の登録は Auth Key を照らし直した challenge
+    // だけで通し、2 つ目からは step-up を書き込みの直前に確かめ直す。
+    if first != challenge.first {
+        return Err(ApiError::Conflict("registration_state_changed"));
+    }
+    ensure_session(&state, &mut *tx, &user, !first).await?;
+    if count >= MAX_PASSKEYS {
+        return Err(ApiError::Conflict("too_many_passkeys"));
     }
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
@@ -597,8 +636,8 @@ pub async fn delete(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     require_full_session(&user)?;
-    require_step_up(&state, &user).await?;
     let mut tx = db::begin_write(&state.pool).await?;
+    ensure_session(&state, &mut *tx, &user, true).await?;
     let res = sqlx::query("DELETE FROM webauthn_credentials WHERE id = ? AND user_id = ?")
         .bind(id)
         .bind(user.user_id)
@@ -670,11 +709,15 @@ pub async fn step_up(
     state
         .second_factor_limiter
         .reset(&second_factor_key(user.user_id));
-    sqlx::query("UPDATE sessions SET second_factor_at = ? WHERE id = ?")
-        .bind(now_ms())
-        .bind(&user.session_id)
-        .execute(&state.pool)
-        .await?;
+    let updated =
+        sqlx::query("UPDATE sessions SET second_factor_at = ? WHERE id = ? AND revoked_at IS NULL")
+            .bind(now_ms())
+            .bind(&user.session_id)
+            .execute(&state.pool)
+            .await?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::Unauthorized);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -693,8 +736,8 @@ pub async fn regenerate_recovery_codes(
     user: AuthUser,
 ) -> ApiResult<SecretJsonResponse<RecoveryCodes>> {
     require_full_session(&user)?;
-    require_step_up(&state, &user).await?;
     let mut tx = db::begin_write(&state.pool).await?;
+    ensure_session(&state, &mut *tx, &user, true).await?;
     if passkey_count(&mut *tx, user.user_id).await? == 0 {
         return Err(ApiError::Conflict("no_passkeys"));
     }

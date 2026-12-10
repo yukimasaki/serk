@@ -22,7 +22,9 @@ base64.workspace = true
 zeroize = { workspace = true, features = ["serde"] }
 subtle = "2"
 # パスキー（WebAuthn）の登録と検証（ADR 0015 の 8）
-webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation"] }
+# danger-allow-state-serialisation：challenge の状態を DB に置く（複数のプロセスで検証するため）
+# danger-credential-internals：署名の回数を DB の最新の値と比べるため、記録の中身を読む
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation", "danger-credential-internals"] }
 http-body-util = "0.1"
 rust-embed.workspace = true
 mime_guess.workspace = true

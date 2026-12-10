@@ -557,3 +557,79 @@ async fn passkeys_of_other_accounts_cannot_be_touched() {
     let list = app.get("/api/v1/account/passkeys", &token_a).await;
     assert_eq!(list.body["passkeys"][0]["name"], "k");
 }
+
+#[tokio::test]
+async fn registration_restarts_when_the_first_passkey_state_changes() {
+    let app = app().await;
+    let (c, token) = signup(&app, "judy@example.com").await;
+    let mut first = SoftPasskey::new(true);
+    let res = register_passkey(&app, &token, Some(&c.auth_key_b64), &mut first, "first").await;
+    let first_id = res.body["passkey"]["id"].as_i64().unwrap();
+
+    // 2 つ目として始めたあと、最後のパスキーが消された。Auth Key を照らし直していない challenge
+    // では、最初の登録（復旧コード、ほかのセッションの失効）にしない。
+    let options = app
+        .post(
+            "/api/v1/account/passkeys/registration/options",
+            &token,
+            json!({}),
+        )
+        .await;
+    assert_eq!(options.status, StatusCode::OK, "{}", options.raw);
+    let res = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/account/passkeys/{first_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let ccr: CreationChallengeResponse =
+        serde_json::from_value(options.body["options"].clone()).unwrap();
+    let mut second = SoftPasskey::new(true);
+    let credential = second.do_registration(origin(), ccr).unwrap();
+    let res = app
+        .post(
+            "/api/v1/account/passkeys",
+            &token,
+            json!({ "challenge_id": options.body["challenge_id"], "credential": credential }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "registration_state_changed");
+    let list = app.get("/api/v1/account/passkeys", &token).await;
+    assert_eq!(list.body["passkeys"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn assertions_with_a_stale_signature_counter_are_rejected() {
+    let app = app().await;
+    let (c, token) = signup(&app, "mallory@example.com").await;
+    let mut key = SoftPasskey::new(true);
+    let res = register_passkey(&app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
+    assert_eq!(res.status, StatusCode::CREATED);
+
+    // 2 つの challenge に続けて答え（回数は 1 つ目が小さい）、新しい方から送る。
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let options = app
+            .post("/api/v1/account/step-up/options", &token, json!({}))
+            .await;
+        let rcr: RequestChallengeResponse =
+            serde_json::from_value(options.body["options"].clone()).unwrap();
+        let credential = key.do_authentication(origin(), rcr).unwrap();
+        answers.push(
+            json!({ "challenge_id": options.body["challenge_id"], "credential": credential }),
+        );
+    }
+    let res = app
+        .post("/api/v1/account/step-up", &token, answers[1].clone())
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    let res = app
+        .post("/api/v1/account/step-up", &token, answers[0].clone())
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body["error"], "second_factor_failed");
+}

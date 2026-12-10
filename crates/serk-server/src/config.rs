@@ -131,6 +131,7 @@ impl Config {
         }
         settings.webauthn = webauthn_settings(
             bind,
+            behind_tls_proxy,
             get("SERK_PUBLIC_URL").filter(|v| !v.trim().is_empty()),
             get("SERK_WEBAUTHN_RP_ID").filter(|v| !v.trim().is_empty()),
         )?;
@@ -153,8 +154,11 @@ fn parse_bool(value: &str) -> Option<bool> {
 }
 
 /// パスキーのオリジンと RP ID を決める（ADR 0015 の 2-1）。
+///
+/// エラーの文に設定の値を入れない（URL にトークンなどを貼ってしまっても、標準エラーに出さない）。
 fn webauthn_settings(
     bind: SocketAddr,
+    behind_tls_proxy: bool,
     public_url: Option<String>,
     rp_id: Option<String>,
 ) -> anyhow::Result<Option<WebauthnSettings>> {
@@ -162,30 +166,35 @@ fn webauthn_settings(
         if rp_id.is_some() {
             anyhow::bail!("SERK_WEBAUTHN_RP_ID を使うには、SERK_PUBLIC_URL も設定してください");
         }
-        if !bind.ip().is_loopback() {
+        // TLS 終端プロキシの背後では、ループバックで待ち受けていても公開のオリジンが分からない。
+        if behind_tls_proxy || !bind.ip().is_loopback() {
             return Ok(None);
         }
         let origin = Url::parse(&format!("http://localhost:{}", bind.port()))
             .context("パスキーの既定のオリジンを作れません")?;
         return Ok(Some(WebauthnSettings::new(origin, "localhost".to_owned())?));
     };
-    let url = Url::parse(public_url.trim())
-        .with_context(|| format!("SERK_PUBLIC_URL の値が不正です: {public_url}"))?;
+    let invalid = || anyhow::anyhow!("SERK_PUBLIC_URL の値が URL として読めません");
+    let url = Url::parse(public_url.trim()).map_err(|_| invalid())?;
     let host = url
         .domain()
-        .with_context(|| format!("SERK_PUBLIC_URL にはドメイン名を書いてください: {public_url}"))?
+        .context("SERK_PUBLIC_URL のホストには、IP アドレスではなくドメイン名を書いてください")?
         .to_owned();
     let secure = url.scheme() == "https" || (url.scheme() == "http" && host == "localhost");
     if !secure {
+        anyhow::bail!("SERK_PUBLIC_URL は https で書いてください（http は localhost だけ）");
+    }
+    if !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         anyhow::bail!(
-            "SERK_PUBLIC_URL は https で書いてください（http は localhost だけ）: {public_url}"
+            "SERK_PUBLIC_URL には、スキーム・ホスト・ポートだけを書いてください（パス・クエリ・ユーザー名を付けない）"
         );
     }
-    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
-        anyhow::bail!("SERK_PUBLIC_URL にはパスやクエリを付けないでください: {public_url}");
-    }
-    let origin = Url::parse(&url.origin().ascii_serialization())
-        .with_context(|| format!("SERK_PUBLIC_URL の値が不正です: {public_url}"))?;
+    let origin = Url::parse(&url.origin().ascii_serialization()).map_err(|_| invalid())?;
     let rp_id = rp_id.map_or(host, |v| v.trim().to_ascii_lowercase());
     Ok(Some(WebauthnSettings::new(origin, rp_id)?))
 }
@@ -201,14 +210,22 @@ pub struct WebauthnSettings {
 
 impl WebauthnSettings {
     /// 組み合わせを確かめて作る（RP ID が、オリジンのホスト名かその親のドメインでなければ断る）。
+    ///
+    /// RP ID が公開サフィックス（`com`、`co.jp` など）なら断る（ブラウザが登録を断るため、
+    /// 利用者が登録するまで設定の誤りに気づけない）。`localhost` は認める。
     pub fn new(origin: Url, rp_id: String) -> anyhow::Result<Self> {
         let settings = Self { origin, rp_id };
-        settings.build().with_context(|| {
-            format!(
-                "SERK_WEBAUTHN_RP_ID（{}）が、SERK_PUBLIC_URL（{}）のホスト名か、その親のドメインではありません",
-                settings.rp_id, settings.origin
-            )
-        })?;
+        let registrable = settings.rp_id == "localhost"
+            || serk_core::registrable_domain(&settings.rp_id)
+                .is_some_and(|d| settings.rp_id == d || settings.rp_id.ends_with(&format!(".{d}")));
+        if !registrable {
+            anyhow::bail!(
+                "SERK_WEBAUTHN_RP_ID が公開サフィックス（com など）です。登録できるドメイン（example.com など）か、そのサブドメインを書いてください"
+            );
+        }
+        settings.build().context(
+            "SERK_WEBAUTHN_RP_ID が、SERK_PUBLIC_URL のホスト名か、その親のドメインではありません",
+        )?;
         Ok(settings)
     }
 
@@ -532,9 +549,31 @@ mod tests {
                 ("SERK_PUBLIC_URL", "https://serk.example.com"),
                 ("SERK_WEBAUTHN_RP_ID", "other.example"),
             ],
+            &[
+                ("SERK_PUBLIC_URL", "https://serk.example.com"),
+                ("SERK_WEBAUTHN_RP_ID", "com"),
+            ],
+            &[
+                ("SERK_PUBLIC_URL", "https://serk.example.co.jp"),
+                ("SERK_WEBAUTHN_RP_ID", "co.jp"),
+            ],
+            &[("SERK_PUBLIC_URL", "https://serk.example.com/?token=secret")],
+            &[("SERK_PUBLIC_URL", "https://user:pass@serk.example.com")],
         ] {
-            assert!(Config::from_lookup(lookup(bad)).is_err(), "{bad:?}");
+            match Config::from_lookup(lookup(bad)) {
+                Ok(_) => panic!("{bad:?}"),
+                // 設定の値をエラーの文に出さない。
+                Err(e) => assert!(!format!("{e:#}").contains("secret"), "{e:#}"),
+            }
         }
+
+        // TLS 終端プロキシの背後なら、ループバックで待ち受けていても localhost にしない。
+        let c = Config::from_lookup(lookup(&[
+            ("SERK_BIND", "127.0.0.1:8080"),
+            ("SERK_BEHIND_TLS_PROXY", "1"),
+        ]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(c.settings.webauthn.is_none());
     }
 
     #[test]
