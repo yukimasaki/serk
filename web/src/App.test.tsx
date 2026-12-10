@@ -1,5 +1,5 @@
 import { StrictMode } from "react";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { ApiClient } from "./api/client";
@@ -132,6 +132,267 @@ describe("App", () => {
     await screen.findByText("復元しました。", { exact: false });
     fireEvent.click(screen.getByRole("button", { name: "v" }));
     expect(await screen.findByRole("button", { name: /旧タイトル/ })).toBeInTheDocument();
+  });
+
+  it("ログインの「この端末に保存」は既定でオフで、選ばなければ Secret Key を保存しない", async () => {
+    await registerAndLogin();
+    expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
+  });
+
+  it("「この端末に保存」を選ぶと、次からマスターパスワードだけでログインとロックの解除ができ、設定から削除できる", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+
+    type("メールアドレス", "user@example.com");
+    const remember = screen.getByRole("checkbox", { name: "この端末に保存" });
+    expect(remember).not.toBeChecked();
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(remember);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    const stored = JSON.parse(localStorage.getItem("serk.deviceAccount")!) as Record<string, unknown>;
+    expect(stored).toMatchObject({ v: 1, serverUrl: location.origin, email: "user@example.com" });
+    expect(stored.secretKey).toHaveLength(16);
+    expect(localStorage.getItem("serk.deviceAccount")).not.toContain("correct horse battery");
+
+    // ページを読み込み直しても、マスターパスワードだけで入れる。
+    cleanup();
+    render(<App />);
+    await screen.findByRole("heading", { name: "ログイン" });
+    expect(screen.getByText("user@example.com")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Secret Key")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("メールアドレス")).not.toBeInTheDocument();
+    type("マスターパスワード", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+
+    // ロックの解除でも Secret Key を聞かない。
+    fireEvent.click(screen.getByRole("button", { name: "ロック" }));
+    await screen.findByRole("heading", { name: "ロック中" });
+    expect(screen.queryByLabelText("Secret Key")).not.toBeInTheDocument();
+    type("マスターパスワード", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+
+    // ログアウトでは消さない。
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    expect(screen.getByText("user@example.com")).toBeInTheDocument();
+    type("マスターパスワード", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+
+    // 設定の画面から消す。確認で取り消したら消さない。
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    fireEvent.click(await screen.findByRole("button", { name: "削除" }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("user@example.com"));
+    expect(localStorage.getItem("serk.deviceAccount")).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "削除" }));
+    expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
+    expect(screen.queryByRole("button", { name: "削除" })).not.toBeInTheDocument();
+
+    // 消したあとのロックの解除では Secret Key を聞く。
+    fireEvent.click(screen.getByRole("button", { name: "ロック" }));
+    await screen.findByRole("heading", { name: "ロック中" });
+    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
+  });
+
+  it("保存したアカウントがあっても、［別のアカウントでログイン］で 3 つとも入力でき、保存は残す", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    const saved = localStorage.getItem("serk.deviceAccount");
+
+    fireEvent.click(screen.getByRole("button", { name: "別のアカウントでログイン" }));
+    expect(screen.getByLabelText("メールアドレス")).toBeInTheDocument();
+    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
+    type("メールアドレス", "nobody@example.com");
+    type("マスターパスワード", "whatever password");
+    type("Secret Key", "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A");
+    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("いずれかが正しくありません");
+    // 失敗したログインでは保存を書き換えない。
+    expect(localStorage.getItem("serk.deviceAccount")).toBe(saved);
+
+    // ［戻る］で保存したアカウントのログインに戻る。
+    fireEvent.click(screen.getByRole("button", { name: "戻る" }));
+    expect(screen.getByText("user@example.com")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Secret Key")).not.toBeInTheDocument();
+    // もう一度開くと、「この端末に保存」は既定のオフに戻っている。
+    fireEvent.click(screen.getByRole("button", { name: "別のアカウントでログイン" }));
+    expect(screen.getByRole("checkbox", { name: "この端末に保存" })).not.toBeChecked();
+  });
+
+  it("ログインの画面からも、保存したアカウントをこの端末から削除できる", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    expect(await screen.findByLabelText("メールアドレス")).toBeInTheDocument();
+    expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
+    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "戻る" })).not.toBeInTheDocument();
+  });
+
+  it("表示中のアカウントの保存がほかのタブで消されたら、同じアカウントのまま Secret Key を入力させる", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    const { saveDeviceAccount } = await import("./lib/deviceAccount");
+    await act(async () => {
+      await saveDeviceAccount("user@example.com", secretKey);
+    });
+    cleanup();
+    render(<App />);
+    await screen.findByRole("heading", { name: "ログイン" });
+    expect(screen.queryByLabelText("Secret Key")).not.toBeInTheDocument();
+    act(() => {
+      localStorage.removeItem("serk.deviceAccount");
+      window.dispatchEvent(new StorageEvent("storage", { key: "serk.deviceAccount" }));
+    });
+    expect(screen.getByText("user@example.com")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "この端末から削除" })).not.toBeInTheDocument();
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+  });
+
+  it("ほかのアカウントの保存を置き換える前に確かめ、取り消したらログインしない", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    const { saveDeviceAccount } = await import("./lib/deviceAccount");
+    await act(async () => {
+      await saveDeviceAccount("other@example.com", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-A");
+    });
+    // 入力中の画面は、ほかのタブの保存では切り替わらない。
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("other@example.com"));
+    expect(screen.getByRole("button", { name: "ログイン" })).toBeEnabled();
+    expect(JSON.parse(localStorage.getItem("serk.deviceAccount")!)).toMatchObject({ email: "other@example.com" });
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    expect(JSON.parse(localStorage.getItem("serk.deviceAccount")!)).toMatchObject({ email: "user@example.com" });
+  });
+
+  it("ロックの解除では、保存した Secret Key の代わりに手で入力できる（保存は消さない）", async () => {
+    const secretKey = await registerAndLogin();
+    const { saveDeviceAccount } = await import("./lib/deviceAccount");
+    await act(async () => {
+      // 作り直す前のアカウントの、古い Secret Key が残っている。
+      await saveDeviceAccount("user@example.com", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-A");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "ロック" }));
+    await screen.findByRole("heading", { name: "ロック中" });
+    type("マスターパスワード", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Secret Key を入力" }));
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    expect(localStorage.getItem("serk.deviceAccount")).not.toBeNull();
+  });
+
+  it("入力中のログインの画面は、ほかのタブで保存しても入力欄を切り替えない", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    type("メールアドレス", "user@example.com");
+    // ほかのタブで保存した（同じ origin の localStorage に書いて storage イベントを出す）。
+    const { saveDeviceAccount } = await import("./lib/deviceAccount");
+    await act(async () => {
+      await saveDeviceAccount("user@example.com", secretKey);
+      window.dispatchEvent(new StorageEvent("storage", { key: "serk.deviceAccount" }));
+    });
+    expect(screen.getByLabelText("メールアドレス")).toHaveValue("user@example.com");
+    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "戻る" })).toBeInTheDocument();
+  });
+
+  it("保存したアカウントがあっても、新規登録の直後は登録したアカウントのログインの入力欄を出す", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("メールアドレス");
+    type("メールアドレス", "second@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    await screen.findByTestId("secret-key");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByRole("heading", { name: "アカウントを作成しました" });
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    expect(screen.getByLabelText("メールアドレス")).toHaveValue("second@example.com");
+    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "戻る" })).toBeInTheDocument();
+  });
+
+  it("この端末に保存できなかったときは、ログインしたうえで知らせる", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("quota", "QuotaExceededError");
+    });
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    expect(screen.getByText("この端末に保存できませんでした。")).toBeInTheDocument();
+    expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
+    vi.mocked(Storage.prototype.setItem).mockRestore();
+    // ロックを解除しても出し直さない。
+    fireEvent.click(screen.getByRole("button", { name: "ロック" }));
+    await screen.findByRole("heading", { name: "ロック中" });
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    expect(screen.queryByText("この端末に保存できませんでした。")).not.toBeInTheDocument();
   });
 
   it("ログインに失敗したらエラーを表示する", async () => {
