@@ -60,6 +60,23 @@ describe("ApiClient", () => {
     expect(api.signedIn).toBe(true);
   });
 
+  it.each(["access", "refresh"])("復旧による失効理由を %s の 401 から通知する", async (source) => {
+    const revoked = { error: "session_revoked", reason: "recovery", at: 1_800_000_000_000 };
+    const fetchMock = vi.fn(async (url: string) => {
+      return json(401, source === "access" || url.endsWith("/auth/refresh") ? revoked : { error: "unauthorized" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const api = new ApiClient();
+    api.restoreTokens({ accessToken: "old-access", refreshToken: "old-refresh" });
+    const expired = vi.fn();
+    api.setExpiredHandler(expired);
+
+    await expect(api.request("GET", "/account")).rejects.toMatchObject({ status: 401 });
+    expect(expired).toHaveBeenCalledExactlyOnceWith({ reason: "recovery", at: revoked.at });
+    expect(api.signedIn).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(source === "access" ? 1 : 2);
+  });
+
   it("ログアウトして別のアカウントでログインしたあとに届いた古い 401 では、送り直し・更新・通知をしない", async () => {
     const pending: Pending[] = [];
     const fetchMock = vi.fn((path: string, init: RequestInit) => {

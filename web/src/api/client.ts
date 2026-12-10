@@ -240,6 +240,8 @@ export type AccountInfo = {
   master_key_generation: number;
   /** 登録したパスキーの数。 */
   passkeys: number;
+  recovery_used_at?: number | null;
+  recovery_used_device?: string | null;
 };
 
 /** パスワードの変更で送る値（ADR 0016 の 2-4）。Auth Key は秘密の値。 */
@@ -300,6 +302,18 @@ export class ApiError extends Error {
   }
 }
 
+export type SessionRevocation = { reason: "recovery" | "password_changed"; at: number };
+
+async function readRevocation(response: Response): Promise<SessionRevocation | undefined> {
+  if (response.status !== 401) return;
+  const raw: unknown = await response.clone().json().catch(() => null);
+  if (typeof raw !== "object" || raw === null || !("error" in raw) || raw.error !== "session_revoked") return;
+  if (!("reason" in raw) || (raw.reason !== "recovery" && raw.reason !== "password_changed")) return;
+  if (!("at" in raw) || typeof raw.at !== "number" || !Number.isSafeInteger(raw.at) ||
+      raw.at < 0 || raw.at > 8_640_000_000_000_000) return;
+  return { reason: raw.reason, at: raw.at };
+}
+
 type RequestOptions = {
   body?: unknown;
   ifMatch?: number;
@@ -348,10 +362,10 @@ export class ApiClient {
   private readonly onTokens: ((tokens: SessionTokens | null) => void) | null;
   private accessToken: string | null = null;
   private refreshToken: string | null = null;
-  private refreshing: Promise<boolean> | null = null;
+  private refreshing: Promise<boolean | SessionRevocation> | null = null;
   /** ログインセッションの世代。ログインとログアウトのたびに進める（トークンの更新では進めない）。 */
   private generation = 0;
-  private expiredHandler: (() => void) | null = null;
+  private expiredHandler: ((revocation?: SessionRevocation) => void) | null = null;
 
   constructor(options: ApiClientOptions = {}) {
     this.baseUrl = options.baseUrl ?? "";
@@ -369,7 +383,7 @@ export class ApiClient {
   }
 
   /** リフレッシュにも失敗して、ログインし直す必要があるときに呼ぶ関数を登録する。解除する関数を返す。 */
-  setExpiredHandler(handler: () => void): () => void {
+  setExpiredHandler(handler: (revocation?: SessionRevocation) => void): () => void {
     this.expiredHandler = handler;
     return () => {
       if (this.expiredHandler === handler) this.expiredHandler = null;
@@ -431,10 +445,10 @@ export class ApiClient {
    * リフレッシュトークンでトークンを取り替える。失敗したら `false`。
    * 取り替えのあいだにログアウトや別のログインがあったら、受け取ったトークンは使わない。
    */
-  private refresh(): Promise<boolean> {
+  private refresh(): Promise<boolean | SessionRevocation> {
     if (!this.refreshing) {
       const generation = this.generation;
-      const run: Promise<boolean> = (async () => {
+      const run: Promise<boolean | SessionRevocation> = (async () => {
         const token = this.refreshToken;
         if (!token) return false;
         try {
@@ -442,7 +456,7 @@ export class ApiClient {
             body: { refresh_token: token },
             anonymous: true,
           });
-          if (!res.ok) return false;
+          if (!res.ok) return (await readRevocation(res)) ?? false;
           const tokens = (await res.json()) as TokenResponse;
           if (generation !== this.generation) return false;
           this.accessToken = tokens.access_token;
@@ -469,13 +483,20 @@ export class ApiClient {
     if (res.status === 401 && !opts.anonymous && generation === this.generation) {
       // 送ったあとにほかのリクエストがトークンを取り替えていたら、もう一度取り替えずに送り直す
       // （取り替えるたびに、ひとつ前のアクセストークンは使えなくなる）。
-      const rotated = this.accessToken !== null && this.accessToken !== sentWith;
-      if (rotated || (await this.refresh())) {
-        if (generation === this.generation) res = await this.send(method, path, opts);
+      let revocation = await readRevocation(res);
+      if (generation === this.generation && !revocation) {
+        const rotated = this.accessToken !== null && this.accessToken !== sentWith;
+        const refreshed = rotated || (await this.refresh());
+        if (generation === this.generation && refreshed === true) {
+          res = await this.send(method, path, opts);
+          revocation = await readRevocation(res);
+        } else if (typeof refreshed === "object") {
+          revocation = refreshed;
+        }
       }
       if (res.status === 401 && generation === this.generation) {
         this.clearTokens();
-        this.expiredHandler?.();
+        this.expiredHandler?.(revocation);
       }
     }
     if (res.status === 204) return undefined as T;

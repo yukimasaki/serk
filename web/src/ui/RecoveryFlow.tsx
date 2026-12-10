@@ -1,0 +1,256 @@
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { Button } from "@/components/m3e/button";
+import { TextField } from "@/components/m3e/text-field";
+import { ApiError, type ApiClient } from "../api/client";
+import {
+  recoveryOptions, startRecovery, verifyRecovery,
+  type RecoveryAttempt, type RecoveryMaterial,
+} from "../api/recovery";
+import { getPasskey, PasskeyCancelledError } from "../lib/webauthn";
+import type { AccountConfirmation } from "../vault/accountRecords";
+import { describeAuthError, openRecoveryKey, recoveryAuthKey, RECOVERY_OUTCOME_UNKNOWN, VaultSession } from "../vault/session";
+import {
+  AccountConfirmForm, AuthLayout, EmailInput, ErrorMessage, FormTitle, MIN_PASSWORD_LENGTH, PasswordInput, SecretKeyInput,
+} from "./AuthScreen";
+
+type OpenedRecovery = Awaited<ReturnType<typeof openRecoveryKey>>;
+type Step =
+  | { kind: "keys" }
+  | { kind: "secondFactor"; ref: RecoveryAttempt }
+  | { kind: "password"; ref: RecoveryAttempt; material: RecoveryMaterial; opened: OpenedRecovery }
+  | { kind: "relogin" };
+
+const ATTEMPT_MS = 10 * 60_000;
+const formClass = "flex flex-col gap-4";
+
+export function RecoveryFlow({ api, onBack, onRecovered }: {
+  api: ApiClient;
+  onBack: () => void;
+  onRecovered: (session: VaultSession) => void;
+}) {
+  const [step, setStep] = useState<Step>({ kind: "keys" });
+  const [email, setEmail] = useState("");
+  const [recoveryKey, setRecoveryKey] = useState("");
+  const [secretKey, setSecretKey] = useState("");
+  const [factor, setFactor] = useState<"passkey" | "code">("passkey");
+  const [code, setCode] = useState("");
+  const [password, setPassword] = useState("");
+  const [repeat, setRepeat] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<{ kind: AccountConfirmation; answer: (ok: boolean) => void } | null>(null);
+  const confirmation = useRef<((ok: boolean) => void) | null>(null);
+  const opened = useRef<OpenedRecovery | null>(null);
+  const run = useRef<AbortController | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const deadline = useRef(0);
+  const title = useId();
+
+  const discard = () => {
+    run.current?.abort();
+    run.current = null;
+    opened.current?.keyring.free();
+    opened.current = null;
+    confirmation.current?.(false);
+    confirmation.current = null;
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = null;
+  };
+  useEffect(() => discard, []);
+
+  const clearFields = () => {
+    setRecoveryKey("");
+    setSecretKey("");
+    setPassword("");
+    setRepeat("");
+    setCode("");
+  };
+
+  const restart = (message: string | null = null) => {
+    discard();
+    clearFields();
+    setConfirming(null);
+    setBusy(false);
+    setFactor("passkey");
+    setStep({ kind: "keys" });
+    setError(message);
+  };
+
+  const open = async (ref: RecoveryAttempt, material: RecoveryMaterial, signal: AbortSignal) => {
+    const keyring = await openRecoveryKey({ recoveryKey, secretKey }, material, signal);
+    opened.current = keyring;
+    setRecoveryKey("");
+    setCode("");
+    setStep({ kind: "password", ref, material, opened: keyring });
+  };
+
+  const start = async (event: FormEvent) => {
+    event.preventDefault();
+    if (run.current !== null) return;
+    const controller = new AbortController();
+    run.current = controller;
+    setBusy(true);
+    setError(null);
+    try {
+      const proof = await recoveryAuthKey({ recoveryKey, secretKey });
+      const result = await startRecovery(api, email.trim(), proof, "WebUI", controller.signal);
+      controller.signal.throwIfAborted();
+      deadline.current = Date.now() + ATTEMPT_MS;
+      timer.current = setTimeout(() => restart("復旧セッションの有効期限が切れました。"), ATTEMPT_MS);
+      if (result.kind === "secondFactor") setStep(result);
+      else await open(result.ref, result.material, controller.signal);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      discard();
+      setBusy(false);
+      setError(err instanceof ApiError && err.status === 401
+        ? "メールアドレス、復旧キー、Secret Key を確認してください。"
+        : describeAuthError(err));
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  };
+
+  const verify = async (ref: RecoveryAttempt) => {
+    const signal = run.current?.signal;
+    if (!signal || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const proof = factor === "passkey"
+        ? { credential: await getPasskey(await recoveryOptions(api, ref, signal), signal) }
+        : { recovery_code: code.trim() };
+      const material = await verifyRecovery(api, ref, proof, signal);
+      signal.throwIfAborted();
+      try {
+        await open(ref, material, signal);
+      } catch (err) {
+        if (!signal.aborted) restart(describeAuthError(err));
+      }
+    } catch (err) {
+      if (signal.aborted || err instanceof PasskeyCancelledError) return;
+      if (err instanceof ApiError && err.status === 401) restart("復旧セッションの有効期限が切れました。");
+      else setError(describeAuthError(err));
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  };
+
+  const submitPassword = async (event: FormEvent, pending: Extract<Step, { kind: "password" }>) => {
+    event.preventDefault();
+    const signal = run.current?.signal;
+    if (!signal || busy) return;
+    if ([...password].length < MIN_PASSWORD_LENGTH) {
+      setError(`マスターパスワードは ${MIN_PASSWORD_LENGTH} 文字以上で入力してください。`);
+      return;
+    }
+    if (password !== repeat) {
+      setError("マスターパスワードが一致しません。");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    // 完了の送信中は期限切れの表示に戻さない。サーバの結果で次の画面を決める。
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = null;
+    try {
+      const session = await VaultSession.recover(api, {
+        ...pending,
+        email: email.trim(),
+        password,
+        secretKey,
+        signal,
+        confirmAccount: (kind) => new Promise((answer) => {
+          if (signal.aborted) return answer(false);
+          confirmation.current = answer;
+          setConfirming({ kind, answer });
+        }),
+      });
+      if (signal.aborted) {
+        await session.logout();
+        return;
+      }
+      discard();
+      clearFields();
+      onRecovered(session);
+    } catch (err) {
+      if (signal.aborted) return;
+      if (err instanceof Error && err.message === RECOVERY_OUTCOME_UNKNOWN) {
+        discard();
+        clearFields();
+        setStep({ kind: "relogin" });
+        setError(RECOVERY_OUTCOME_UNKNOWN);
+        setBusy(false);
+      } else if (err instanceof ApiError && err.status === 401) {
+        restart("復旧セッションの有効期限が切れました。");
+      } else {
+        setError(describeAuthError(err));
+        setBusy(false);
+        timer.current = setTimeout(() => restart("復旧セッションの有効期限が切れました。"),
+          Math.max(0, deadline.current - Date.now()));
+      }
+    }
+  };
+
+  const back = <Button type="button" variant="text" disabled={busy} onClick={
+    step.kind === "keys" ? onBack : () => restart()
+  }>戻る</Button>;
+
+  return (
+    <AuthLayout>
+      {confirming ? (
+        <AccountConfirmForm kind={confirming.kind} onAnswer={(ok) => {
+          confirmation.current = null;
+          setConfirming(null);
+          confirming.answer(ok);
+        }} />
+      ) : step.kind === "keys" ? (
+        <form className={formClass} onSubmit={start} aria-labelledby={title}>
+          <FormTitle id={title}>復旧キーを使用</FormTitle>
+          <fieldset className="contents" disabled={busy}>
+            <EmailInput value={email} onChange={setEmail} />
+            <TextField label="復旧キー" type="password" value={recoveryKey} onChange={(e) => setRecoveryKey(e.target.value)}
+              required autoComplete="off" spellCheck={false} placeholder="RK-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X" className="font-mono" />
+            <SecretKeyInput value={secretKey} onChange={setSecretKey} />
+          </fieldset>
+          {error && <ErrorMessage>{error}</ErrorMessage>}
+          <Button type="submit" disabled={busy}>{busy ? "確認中…" : "続行"}</Button>
+          {back}
+        </form>
+      ) : step.kind === "secondFactor" ? (
+        <form className={formClass} onSubmit={(e) => { e.preventDefault(); void verify(step.ref); }} aria-labelledby={title}>
+          <FormTitle id={title}>2 段階認証</FormTitle>
+          {factor === "code" && (
+            <TextField label="復旧コード" value={code} onChange={(e) => setCode(e.target.value)} required
+              disabled={busy} spellCheck={false} autoComplete="one-time-code" className="font-mono" />
+          )}
+          {error && <ErrorMessage>{error}</ErrorMessage>}
+          <Button type="submit" disabled={busy}>{busy ? "認証中…" : factor === "passkey" ? "パスキーで認証" : "復旧コードで認証"}</Button>
+          <Button type="button" variant="text" disabled={busy} onClick={() => {
+            setError(null);
+            setCode("");
+            setFactor(factor === "passkey" ? "code" : "passkey");
+          }}>{factor === "passkey" ? "復旧コードを使用" : "パスキーを使用"}</Button>
+          {back}
+        </form>
+      ) : step.kind === "password" ? (
+        <form className={formClass} onSubmit={(e) => void submitPassword(e, step)} aria-labelledby={title}>
+          <FormTitle id={title}>マスターパスワードを再設定</FormTitle>
+          <fieldset disabled={busy} className="contents">
+            <PasswordInput label="新しいマスターパスワード" value={password} onChange={setPassword} autoComplete="new-password" />
+            <PasswordInput label="新しいマスターパスワード（確認）" value={repeat} onChange={setRepeat} autoComplete="new-password" />
+          </fieldset>
+          {error && <ErrorMessage>{error}</ErrorMessage>}
+          <Button type="submit" disabled={busy}>{busy ? "再設定中…" : "再設定"}</Button>
+          {back}
+        </form>
+      ) : (
+        <section className={formClass} aria-labelledby={title}>
+          <FormTitle id={title}>マスターパスワードを再設定</FormTitle>
+          {error && <ErrorMessage>{error}</ErrorMessage>}
+          <Button type="button" onClick={() => window.location.assign("/")}>ログインに戻る</Button>
+        </section>
+      )}
+    </AuthLayout>
+  );
+}

@@ -33,6 +33,7 @@ import {
   type VaultRewrap,
   type WrapBinding,
 } from "../api/client";
+import { completeRecovery, recoveryParams, stageRecoveryKey, type RecoveryAttempt, type RecoveryMaterial } from "../api/recovery";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBase64Url, utf8 } from "../lib/encoding";
 import { forgetDeviceAccount, renameDeviceAccount, savedSecretKey } from "../lib/deviceAccount";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
@@ -51,6 +52,12 @@ import {
   WasmLoadError,
   generate_master_kdf_salt,
   generate_secret_key,
+  format_recovery_key,
+  generate_key_id,
+  generate_recovery_key,
+  is_recovery_key_text,
+  parse_recovery_key,
+  recovery_auth_key,
   loadWasm,
   master_kdf_cost_min,
   prf_unlock_input,
@@ -387,7 +394,7 @@ async function deriveFirstStage(
   await loadWasm();
   if (!costChecks().base(kdf)) throw new UserError(COST_OUT_OF_RANGE);
   const secretKey = parseSecretKey(secretKeyText);
-  if (!secretKey) throw new UserError("Secret Key の形式が正しくありません。");
+  if (!secretKey) throw new UserError(is_recovery_key_text(secretKeyText) ? "これは復旧キーです。" : "Secret Key の形式が正しくありません。");
   const passwordBytes = utf8(password);
   try {
     return await client.deriveFirstStage(passwordBytes, secretKey, kdf, fromBase64Url(kdf.salt));
@@ -746,6 +753,64 @@ function refuseConfirmation(): Promise<boolean> {
   return Promise.resolve(false);
 }
 
+export const RECOVERY_OUTCOME_UNKNOWN = "再設定の結果を確認できませんでした。新しいマスターパスワードでログインしてください。";
+
+export type RecoveryKeyDraft = { id: string; text: string; createdAt: Date };
+
+type RecoveryCredentials = { recoveryKey: string; secretKey: string };
+
+function parseRecoveryKeys(credentials: RecoveryCredentials) {
+  const recovery = parse_recovery_key(credentials.recoveryKey);
+  if (!recovery) throw new UserError("復旧キーを入力してください（RK- で始まるキー）。");
+  const secret = parseSecretKey(credentials.secretKey);
+  if (!secret) {
+    recovery.fill(0);
+    throw new UserError(is_recovery_key_text(credentials.secretKey) ? "これは復旧キーです。" : "Secret Key の形式が正しくありません。");
+  }
+  if (recovery.every((value, index) => value === secret[index])) {
+    recovery.fill(0);
+    secret.fill(0);
+    throw new UserError("復旧キーと Secret Key に同じ値は使えません。");
+  }
+  return { recovery, secret };
+}
+
+export async function recoveryAuthKey(credentials: RecoveryCredentials): Promise<string> {
+  await loadWasm();
+  const { recovery, secret } = parseRecoveryKeys(credentials);
+  let auth: Uint8Array | undefined;
+  try {
+    auth = recovery_auth_key(recovery, secret);
+    return toBase64Url(auth);
+  } finally {
+    recovery.fill(0);
+    secret.fill(0);
+    auth?.fill(0);
+  }
+}
+
+export async function openRecoveryKey(credentials: RecoveryCredentials, material: RecoveryMaterial, signal: AbortSignal): Promise<{ keyring: RemoteKeyring; client: KeyringClient }> {
+  await loadWasm();
+  const { recovery, secret } = parseRecoveryKeys(credentials);
+  let keyring: RemoteKeyring | undefined;
+  try {
+    signal.throwIfAborted();
+    const client = keyringClient();
+    keyring = await client.empty();
+    await keyring.unlockAccountKeyWithRecovery(recovery, secret, material.recovery_key_id,
+      material.account_key_id, material.recovery_wrapped_account_key);
+    signal.throwIfAborted();
+    return { keyring, client };
+  } catch (err) {
+    keyring?.free();
+    if (signal.aborted || err instanceof WasmLoadError) throw err;
+    throw new UserError("復旧キーか Secret Key を確認してください。");
+  } finally {
+    wipeBytes(recovery);
+    wipeBytes(secret);
+  }
+}
+
 /** ログインしたアカウントの、端末の記録の扱い。 */
 type ResolvedAccount = {
   /** サーバが返した `account_id`。`GET /account` の無い古いサーバでは `null`。 */
@@ -754,6 +819,7 @@ type ResolvedAccount = {
   email: string;
   /** 確認済みの基準の置き場所。 */
   revisionsKey: string;
+  recovery?: { at: number; device: string | null };
 };
 
 /** localStorage を使えないときの、そのページの中だけの置き場所。 */
@@ -803,7 +869,16 @@ async function resolveAccount(api: ApiClient, email: string, confirm: ConfirmAcc
     case "first":
       break;
   }
-  return { accountId: check.accountId, email: info!.email, revisionsKey: webRevisionsKey(check.accountId) };
+  if (info === null) throw new MalformedResponseError("account");
+  const at = info.recovery_used_at;
+  return {
+    accountId: check.accountId,
+    email: info.email,
+    revisionsKey: webRevisionsKey(check.accountId),
+    recovery: typeof at === "number" && Number.isSafeInteger(at) && at >= 0 && at <= 8_640_000_000_000_000
+      ? { at, device: typeof info.recovery_used_device === "string" ? info.recovery_used_device : null }
+      : undefined,
+  };
 }
 
 /**
@@ -868,6 +943,8 @@ export class VaultSession {
   readonly api: ApiClient;
   /** サーバの今のメールアドレス（このセッションで変えたら新しい値）。 */
   private currentEmail: string;
+  private recoveryEvent: ResolvedAccount["recovery"];
+  private recoverySetup: { authKey: string; secretKey: string } | null = null;
   /**
    * サーバが返した `account_id`（ADR 0016 の 3-3）。`GET /account` の無い古いサーバでは `null` で、
    * アカウントの機能（パスワード・メールアドレスの変更、削除）は出さない。
@@ -979,6 +1056,7 @@ export class VaultSession {
     this.api = api;
     this.currentEmail = account.email;
     this.accountId = account.accountId;
+    this.recoveryEvent = account.recovery;
     this.kdf = kdf;
     this.client = client;
     this.stage = stage;
@@ -1065,6 +1143,79 @@ export class VaultSession {
       }
     }
     return session;
+  }
+
+  static async recover(
+    api: ApiClient,
+    request: {
+      email: string;
+      password: string;
+      secretKey: string;
+      ref: RecoveryAttempt;
+      material: RecoveryMaterial;
+      opened: Awaited<ReturnType<typeof openRecoveryKey>>;
+      signal: AbortSignal;
+      confirmAccount: ConfirmAccount;
+    },
+  ): Promise<VaultSession> {
+    const { email, password, secretKey, ref, material, opened, signal, confirmAccount } = request;
+    const { client, keyring } = opened;
+    const stage = await deriveFirstStage(client, password, secretKey, material.kdf);
+    let candidate: RemoteKeyring | undefined;
+    let completed = false;
+    try {
+      const { encoded, digest } = await takeAuthKey(stage);
+      let params = material;
+      for (let attempt = 0; ; attempt++) {
+        const cost = params.master_kdf_target ?? params.master_kdf_cost;
+        if (!cost || !costChecks().master(cost)) throw new UserError(COST_OUT_OF_RANGE);
+        const kdf = { ...cost, salt: toBase64Url(generate_master_kdf_salt()) };
+        candidate = await stage.keyring(masterArgs(kdf));
+        const wrapped = await keyring.wrapAccountKeyFor(candidate);
+        signal.throwIfAborted();
+        try {
+          const result = await completeRecovery(api, {
+            ...ref,
+            new_auth_key: encoded,
+            expected_generation: params.master_key_generation,
+            master_kdf: kdf,
+            wrapped_account_key: wrapped,
+            account_key_id: material.account_key_id,
+          }, signal);
+          completed = true;
+          api.restoreTokens({ accessToken: result.session.access_token, refreshToken: result.session.refresh_token });
+          signal.throwIfAborted();
+          const account = await resolveAccount(api, email, confirmAccount);
+          const master = await readMasterState(api);
+          if (master.generation !== result.master_key_generation || master.account?.id !== material.account_key_id ||
+              master.account.wrapped !== wrapped) throw new UserError(ACCOUNT_KEY_CONFLICT);
+          await openAccountKey(candidate, master);
+          const session = new VaultSession(api, account, material.kdf, client, null, candidate, master, digest);
+          await session.sync();
+          signal.throwIfAborted();
+          recordResolved(account);
+          session.recoverySetup = { authKey: encoded, secretKey };
+          candidate = undefined;
+          return session;
+        } catch (err) {
+          if (!completed && attempt === 0 && err instanceof ApiError &&
+              (err.code === "kdf_target_changed" || err.code === "master_key_changed")) {
+            candidate?.free();
+            candidate = undefined;
+            params = { ...material, ...await recoveryParams(api, ref, signal) };
+            continue;
+          }
+          if (completed || !(err instanceof ApiError) || err.status >= 500) throw new UserError(RECOVERY_OUTCOME_UNKNOWN);
+          throw err;
+        }
+      }
+    } finally {
+      stage.free();
+      if (candidate) {
+        candidate.free();
+        if (completed) await api.logout().catch(() => undefined);
+      }
+    }
   }
 
   /**
@@ -1283,6 +1434,85 @@ export class VaultSession {
     );
   }
 
+  /** 版 2 のアカウントだけが復旧キーを作成できる。 */
+  get recoveryKeyAvailable(): boolean {
+    return this.accountId !== null && this.master.account !== null && this.master.pending === null;
+  }
+
+  get hasRecoverySetup(): boolean {
+    return this.recoverySetup !== null;
+  }
+
+  discardRecoverySetup(): void {
+    this.recoverySetup = null;
+  }
+
+  async prepareRecoveryKey(
+    expectedId: string | null,
+    entered: { password: string; secretKey: string } | null,
+    signal: AbortSignal,
+  ): Promise<RecoveryKeyDraft> {
+    this.ensureAccountOperation();
+    const accountId = this.master.account?.id;
+    if (!accountId || this.master.pending) throw new UserError(ACCOUNT_KEY_ROTATION_IN_PROGRESS);
+    const epoch = this.epoch;
+    const recovered = this.recoverySetup;
+    const secretText = entered?.secretKey ?? recovered?.secretKey;
+    const authKey = entered ? await this.reauthenticate(entered.password, entered.secretKey) : recovered?.authKey;
+    if (!secretText || !authKey) throw new UserError("マスターパスワードと Secret Key を入力してください。");
+    this.discardRecoverySetup();
+    signal.throwIfAborted();
+    if (epoch !== this.epoch) throw new UserError("ロックされています。");
+    const keyring = this.requireKeyring();
+    if (await keyring.accountKeyId() !== accountId) throw new UserError(ACCOUNT_KEY_CONFLICT);
+    const secret = parseSecretKey(secretText);
+    if (!secret) throw new UserError("Secret Key の形式が正しくありません。");
+    let recovery: Uint8Array | undefined;
+    let auth: Uint8Array | undefined;
+    try {
+      recovery = generate_recovery_key();
+      const id = generate_key_id();
+      const text = format_recovery_key(recovery);
+      auth = recovery_auth_key(recovery, secret);
+      const encoded = toBase64Url(auth);
+      auth.fill(0);
+      const wrapped = await keyring.wrapAccountKeyWithRecovery(recovery, secret, id);
+      await withStepUp(this.api, () => {
+        signal.throwIfAborted();
+        if (epoch !== this.epoch) throw new UserError("ロックされています。");
+        return stageRecoveryKey(this.api, {
+          current_auth_key: authKey,
+          expected_recovery_key_id: expectedId,
+          recovery_key_id: id,
+          recovery_wrapped_account_key: wrapped,
+          account_key_id: accountId,
+          recovery_auth_key: encoded,
+        }, signal);
+      });
+      return { id, text, createdAt: new Date() };
+    } finally {
+      wipeBytes(recovery);
+      wipeBytes(secret);
+      wipeBytes(auth);
+    }
+  }
+
+  takeRecoveryNotice(): string | null {
+    const event = this.recoveryEvent;
+    this.recoveryEvent = undefined;
+    if (!event || !this.accountId) return null;
+    const key = "serk.recoveryNotice." + this.accountId;
+    try {
+      const storage = records();
+      if (Number(storage.getItem(key) ?? -1) >= event.at) return null;
+      storage.setItem(key, String(event.at));
+    } catch {
+      // 保存できないブラウザでも通知する。
+    }
+    const device = event.device ? ` ${event.device} から` : "";
+    return `${new Date(event.at).toLocaleString("ja-JP")} に${device}、復旧キーでマスターパスワードが再設定されました。`;
+  }
+
   // ---- 状態の購読（`useSyncExternalStore` 用） ----
 
   subscribe = (listener: () => void): (() => void) => {
@@ -1348,6 +1578,7 @@ export class VaultSession {
    * 進行中の同期の応答は捨て、ロック解除ではカーソル 0 から同期し直す。
    */
   lock(reason: string | null = null): void {
+    this.discardRecoverySetup();
     this.lockReason = reason;
     this.kdfNotice = null;
     this.epoch += 1;

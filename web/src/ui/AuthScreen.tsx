@@ -494,7 +494,7 @@ const CONFIRM_TEXT: Record<AccountConfirmation, { title: string; action: string 
  * 同期を始める前の確かめ。この端末に、このアカウントの巻き戻しの検出の記録が無いまま始めるときと、前に
  * ログインしたアカウントと違う `account_id` が返ったときに出す（ADR 0016 の 3-3）。
  */
-function AccountConfirmForm({ kind, onAnswer }: { kind: AccountConfirmation; onAnswer: (ok: boolean) => void }) {
+export function AccountConfirmForm({ kind, onAnswer }: { kind: AccountConfirmation; onAnswer: (ok: boolean) => void }) {
   const titleId = useId();
   const text = CONFIRM_TEXT[kind];
   return (
@@ -1113,7 +1113,7 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
   );
 }
 
-function EmailInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+export function EmailInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   return (
     <TextField
       label="メールアドレス"

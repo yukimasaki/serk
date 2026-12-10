@@ -6,6 +6,8 @@ import { useSettings } from "./lib/settings";
 import { AuthScreen, UnlockScreen } from "./ui/AuthScreen";
 import { ClipboardNotice } from "./ui/ClipboardNotice";
 import { discardEmergencyKits } from "./ui/EmergencyKit";
+import { ForgotPassword } from "./ui/ForgotPassword";
+import { RecoveryFlow } from "./ui/RecoveryFlow";
 import { VaultScreen } from "./ui/VaultScreen";
 import { ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, type VaultSession } from "./vault/session";
 
@@ -16,8 +18,11 @@ import { ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, type Va
  */
 type Resume = "delete" | "relogin" | null;
 
-export function App() {
+export function App({ forgot = false }: { forgot?: boolean } = {}) {
   const api = useMemo(() => new ApiClient(), []);
+  const [route, setRoute] = useState<"app" | "help" | "recovery">(forgot ? "help" : "app");
+  const [openRecovery, setOpenRecovery] = useState(false);
+  const [securityNotice, setSecurityNotice] = useState<string | null>(null);
   const [session, setSession] = useState<VaultSession | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
@@ -32,6 +37,8 @@ export function App() {
     setLoginNotice(null);
     setOpenPasskeys(false);
     setOpenDelete(false);
+    setOpenRecovery(false);
+    setSecurityNotice(null);
   }, []);
   /** ログインの画面に戻した理由のうち、エラーではない知らせ（アカウントを削除した）。 */
   const [info, setInfo] = useState<string | null>(null);
@@ -50,14 +57,27 @@ export function App() {
 
   useEffect(
     () =>
-      api.setExpiredHandler(() => {
+      api.setExpiredHandler((revocation) => {
         session?.lock();
         void clipboardGuard.expire();
         setSession(null);
-        setNotice("セッションの有効期限が切れました。");
+        setNotice(revocation?.reason === "recovery"
+          ? `${new Date(revocation.at).toLocaleString("ja-JP")} に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。`
+          : revocation?.reason === "password_changed"
+            ? "マスターパスワードが変更されました。ログインし直してください。"
+            : "セッションの有効期限が切れました。");
       }),
     [api, session],
   );
+
+  if (route === "help") return <ForgotPassword api={api} onRecover={() => setRoute("recovery")} />;
+  if (route === "recovery") return <RecoveryFlow api={api} onBack={() => setRoute("help")} onRecovered={(recovered) => {
+    window.history.replaceState(null, "", "/");
+    setRoute("app");
+    setOpenRecovery(true);
+    setSecurityNotice(recovered.takeRecoveryNotice() ?? "マスターパスワードを再設定しました。");
+    setSession(recovered);
+  }} />;
 
   return (
     <>
@@ -67,6 +87,8 @@ export function App() {
           loginNotice={loginNotice}
           openPasskeys={openPasskeys}
           openDelete={openDelete}
+          openRecovery={openRecovery}
+          securityNotice={securityNotice}
           onLoginNoticeShown={clearLoginNotice}
           onLogout={() => setSession(null)}
           onSignedOut={signOut}
@@ -86,6 +108,7 @@ export function App() {
             setNotice(null);
             setInfo(null);
             setLoginNotice(afterLogin ?? null);
+            setSecurityNotice(s.takeRecoveryNotice?.() ?? null);
             setSession(s);
           }}
         />
@@ -100,6 +123,8 @@ function SignedIn({
   loginNotice,
   openPasskeys,
   openDelete,
+  openRecovery,
+  securityNotice,
   onLoginNoticeShown,
   onLogout,
   onSignedOut,
@@ -108,6 +133,8 @@ function SignedIn({
   loginNotice: string | null;
   openPasskeys: boolean;
   openDelete: boolean;
+  openRecovery: boolean;
+  securityNotice: string | null;
   /** アカウントの削除・結果の分からない変更のあと、ログインの画面に戻す。 */
   onSignedOut: (message: string | null, resume?: Resume, tone?: "error" | "info", email?: string | null) => void;
   /** Vault の画面を閉じた（ロックした）ら呼ぶ。ログインの直後の知らせを、ロックの解除で出し直さない。 */
@@ -165,7 +192,8 @@ function SignedIn({
         void session.logout().finally(() => onSignedOut(null, "relogin", "error", session.email));
       }}
       initialNotice={loginNotice}
-      initialPanel={openDelete ? "delete" : openPasskeys ? "passkeys" : null}
+      securityNotice={securityNotice}
+      initialPanel={openRecovery ? "recovery" : openDelete ? "delete" : openPasskeys ? "passkeys" : null}
       accountExit={{
         onDeleted: () => onSignedOut("アカウントを削除しました。", null, "info"),
         onRecoveryLogin: () => {
