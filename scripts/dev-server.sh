@@ -39,6 +39,7 @@ log_file="$dev_dir/server.log"
 url_file="$dev_dir/public-url"
 serve_file="$dev_dir/tailscale-serve"
 seeded_file="$dev_dir/seeded"
+cli_server_file="$dev_dir/cli-server"
 cli_home="$dev_dir/cli"
 sk_file="$dev_dir/secret-key"
 local_url="http://127.0.0.1:$port"
@@ -82,19 +83,30 @@ start_time() {
 
 # このスクリプトが起こした serk-server の pid。動いていなければ空。
 running_pid() {
-  local pid started exe
+  local pid started recorded exe
   [ -f "$pid_file" ] || return 0
-  read -r pid started <"$pid_file" || true
+  read -r pid started recorded <"$pid_file" || true
   case "$pid" in '' | *[!0-9]*) return 0 ;; esac
   # pid が使い回されていても、ほかのプロセスを自分のものとみなさない（開始時刻と実行ファイルで確かめる）。
   if [ -z "$started" ] || [ "$(start_time "$pid")" != "$started" ]; then
     return 0
   fi
   # ビルドし直すと実行ファイルが置き換わり、リンクの末尾に「 (deleted)」が付く。
+  # 起こした実行ファイルのパスを記録しておき、それと比べる（別の worktree から起こしたサーバも見つける）。
   exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
   case "${exe% (deleted)}" in
-    "$target_release/serk-server") printf '%s\n' "$pid" ;;
+    */release/serk-server) [ "${exe% (deleted)}" = "${recorded:-}" ] && printf '%s\n' "$pid" ;;
   esac
+  return 0
+}
+
+# pid ファイルの pid が、まだ動いているか（自分のサーバと確かめられなくても）。
+recorded_pid_alive() {
+  local pid started
+  [ -f "$pid_file" ] || return 1
+  read -r pid started _ <"$pid_file" || true
+  case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+  [ -n "$started" ] && [ "$(start_time "$pid")" = "$started" ]
 }
 
 port_in_use() {
@@ -192,7 +204,7 @@ start_server() {
       SERK_PUBLIC_URL="$url" \
       setsid nohup "$target/release/serk-server" >>"$log_file" 2>&1 </dev/null &
     # setsid と nohup は、新しいプロセスを作らずに serk-server へ置き換わるので、pid は変わらない。
-    printf '%s %s\n' "$!" "$(start_time "$!")" >"$pid_file"
+    printf '%s %s %s\n' "$!" "$(start_time "$!")" "$target_release/serk-server" >"$pid_file"
   )
   read -r pid _ <"$pid_file"
   for i in $(seq 1 60); do
@@ -215,7 +227,11 @@ add_serve() {
   state="$(serve_state "$https_port" "$local_url")"
   case "$state" in
     ours)
-      printf '%s %s\n' "$https_port" "$local_url" >"$serve_file"
+      # 自分で足したものでなければ記録しない（down で外さない）。
+      if [ "$(cat "$serve_file" 2>/dev/null)" != "$https_port $local_url" ]; then
+        step "Tailscale の serve（HTTPS の $https_port → 127.0.0.1:$port）は前からあるものを使います（down では外しません）"
+        return
+      fi
       step "Tailscale の serve は設定済みです（HTTPS の $https_port → 127.0.0.1:$port）" ;;
     free)
       step "Tailscale の serve を足します（HTTPS の $https_port → 127.0.0.1:$port、tailnet の中だけ）"
@@ -238,13 +254,13 @@ remove_serve() {
   fi
   state="$(serve_state "$hp" "$to")"
   case "$state" in
-    ours | funnel)
+    ours)
       step "Tailscale の serve（HTTPS の $hp → $to）を外します"
       ts_serve --https="$hp" off
       ;;
     free) ;;
     *)
-      printf '注意: Tailscale の HTTPS の %s は、ほかの転送先に変わっているので外しません\n' "$hp" >&2
+      printf '注意: Tailscale の HTTPS の %s は、ほかの転送先か funnel に変わっているので外しません\n' "$hp" >&2
       ;;
   esac
   rm -f "$serve_file"
@@ -266,6 +282,7 @@ seed() {
   fi
 
   step "試す用のアカウントを登録します（$dev_email）"
+  printf '%s\n' "$local_url" >"$cli_server_file"
   printf '%s\n' "$dev_password" |
     SERK_HOME="$cli_home" "$target/release/examples/dev_register" \
       --server "$local_url" --email "$dev_email" --secret-key-out "$sk_file"
@@ -343,6 +360,10 @@ cmd_up() {
     command -v python3 >/dev/null 2>&1 || die "python3 がありません（Tailscale の設定を読むのに使います）"
   fi
   prepare_dir
+  # seed した CLI の状態は、そのときのサーバの URL を持つ。ポートを変えたら作り直しが要る。
+  if [ -f "$seeded_file" ] && [ "$(cat "$cli_server_file" 2>/dev/null)" != "$local_url" ]; then
+    die "seed したときと SERK_DEV_PORT が違います（CLI の接続先が合いません）。同じポートで up するか、scripts/dev-server.sh reset で作り直してください"
+  fi
   url="$(public_url)"
   # 先に、HTTPS のポートがほかのものに使われていないかを確かめる（ビルドの前に止まる）。
   if [ "$use_tailscale" != 0 ]; then
@@ -368,11 +389,15 @@ cmd_down() {
       [ "$i" -lt 40 ] && sleep 0.25
     done
     [ -d "/proc/$pid" ] && die "serk-server（pid $pid）が止まりません"
+  elif recorded_pid_alive; then
+    # 記録した pid は動いているのに自分のサーバと確かめられない。DB を消す前に止まる。
+    die "$pid_file の pid は動いていますが、記録した serk-server と確かめられません。手で確かめてから止めてください"
   else
     step "serk-server は動いていません"
   fi
   rm -f "$pid_file"
-  [ "$use_tailscale" = 0 ] || remove_serve
+  # SERK_DEV_TAILSCALE ではなく、up で足したときの記録に従って外す。
+  remove_serve
 }
 
 cmd_reset() {

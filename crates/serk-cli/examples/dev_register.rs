@@ -152,6 +152,15 @@ fn write_secret_key(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
 }
 
 fn run() -> anyhow::Result<()> {
+    // Secret Key のファイルを所有者だけが読める権限（0600）で作れるのは Unix だけ。ほかでは登録しない。
+    #[cfg(not(unix))]
+    anyhow::bail!("この道具は Linux（WSL2 を含む）で実行してください");
+    #[cfg(unix)]
+    run_unix()
+}
+
+#[cfg(unix)]
+fn run_unix() -> anyhow::Result<()> {
     let args = parse_args()?;
     // パスワードを読む前に確かめる（書くのは Secret Key が作られたとき）。
     anyhow::ensure!(
