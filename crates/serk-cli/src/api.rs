@@ -1149,11 +1149,25 @@ impl<'a> Authed<'a> {
         Self::json(&res, "vault")
     }
 
-    /// 保留中のローテーションを取りやめる。
-    pub fn abort_rotation(&mut self, vault_id: &str) -> ApiResult<()> {
+    /// 保留中のローテーションを取りやめる。`rotation_id` を渡すと、そのローテーションのときだけ取りやめる
+    /// （ほかの端末が始め直したものは消さない）。
+    pub fn abort_rotation(&mut self, vault_id: &str, rotation_id: Option<&str>) -> ApiResult<()> {
+        let query = match rotation_id {
+            // サーバが出す ID は base64url。ほかの文字を含むなら、クエリに入れずに断る。
+            Some(id)
+                if !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+            {
+                format!("?rotation_id={id}")
+            }
+            Some(_) => return Err(ApiError::Malformed("rotation_id")),
+            None => String::new(),
+        };
         self.send(
             Method::Delete,
-            &format!("/vaults/{vault_id}/rotation"),
+            &format!("/vaults/{vault_id}/rotation{query}"),
             None,
             None,
         )?;

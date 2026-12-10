@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PasskeyCancelledError } from "../lib/webauthn";
+import { PasskeyCancelledError, PasskeyConfigError } from "../lib/webauthn";
 import { ApiError, type ApiClient } from "./client";
 import { StepUpUnavailableError, withStepUp } from "./stepUp";
 
@@ -32,6 +32,9 @@ describe("withStepUp", () => {
   it("パスキーで確かめられなければ StepUpUnavailableError にし、やり直さない", async () => {
     for (const failure of [
       () => getPasskey.mockRejectedValueOnce(new PasskeyCancelledError()),
+      () => getPasskey.mockRejectedValueOnce(new PasskeyConfigError()),
+      (api: ReturnType<typeof fakeApi>) =>
+        api.stepUpOptions.mockRejectedValueOnce(new ApiError(503, { error: "passkey_not_configured" })),
       (api: ReturnType<typeof fakeApi>) => {
         getPasskey.mockResolvedValueOnce({ id: "c" });
         api.stepUp.mockRejectedValueOnce(new ApiError(403, { error: "second_factor_failed" }));

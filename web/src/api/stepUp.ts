@@ -1,4 +1,4 @@
-import { getPasskey, PasskeyCancelledError, PasskeyUnsupportedError } from "../lib/webauthn";
+import { getPasskey, PasskeyCancelledError, PasskeyConfigError, PasskeyUnsupportedError } from "../lib/webauthn";
 import { UserError } from "../vault/kdfState";
 import { ApiError, type ApiClient } from "./client";
 
@@ -13,12 +13,16 @@ export class StepUpUnavailableError extends UserError {
   }
 }
 
-/** パスキーの側で確かめられなかった失敗（通信やサーバの混雑は含めない）。 */
+/**
+ * パスキーで確かめられなかった失敗（通信やサーバの混雑は含めない）。サーバかブラウザの WebAuthn の設定の
+ * 誤りも含める（そのあいだのログインは復旧コードで行う。ADR 0015 の 2）。
+ */
 function passkeyFailed(err: unknown): boolean {
   return (
     err instanceof PasskeyCancelledError ||
     err instanceof PasskeyUnsupportedError ||
-    (err instanceof ApiError && err.code === "second_factor_failed")
+    err instanceof PasskeyConfigError ||
+    (err instanceof ApiError && (err.code === "second_factor_failed" || err.code === "passkey_not_configured"))
   );
 }
 
