@@ -14,7 +14,7 @@ API キーやデータベースのパスワードのような開発用のシー�
 - **WebUI**：ブラウザで Vault とアイテムを作る・編集する。ワンタイムパスワードのコードも出る
 - **Chrome 拡張**：ログイン情報のアイテムを、サイトのログインのページに入力する
 - **Windows Hello で解錠**：WSL2 の CLI の解錠と、高機密の Vault を読むときの承認を、Windows の常駐エージェントが Windows Hello で行う
-- **移行**：Bitwarden・Vaultwarden の書き出しと `.env` から、アイテムをまとめて取り込む（1Password は作っているところです）
+- **移行**：1Password（`op` か 1PUX の書き出し）、Bitwarden・Vaultwarden の書き出し、`.env` から、アイテムをまとめて取り込む
 
 AI エージェントと一緒にコードを書いていて、平文の `.env` をリポジトリの近くに置きたくない開発者や小さなチームに向けています。
 
@@ -92,6 +92,11 @@ API_TOKEN=serk://dev/api/token serk run -- sh -c 'echo "API_TOKEN は ${#API_TOK
 # CLI で作ったアイテムは、WebUI の「同期」で表示される
 serk item create db --vault dev --generate password
 
+# 状態と一覧を JSON で読む（エージェントやスクリプトから使う。フィールドの値は出ない）
+serk status --json
+serk vault list --json
+serk item list --vault dev --json
+
 # .env の変数を、1 つのアイテムの hidden のフィールドにまとめて入れる（標準入力なら `-`）
 serk import env .env --vault dev --title app
 serk read serk://dev/app/DATABASE_URL
@@ -115,6 +120,25 @@ serk import bitwarden bitwarden_export.json --vault dev
 - マスターパスワードの再確認は引き継がない。再確認を付けていたアイテムは「注意」に出す
 - タイトルに使えない文字（空白や記号）は `-` に置き換える。Vault に同じタイトルのアイテムがあれば作らないので、同じファイルを 2 回流しても重複はできない
 - 暗号化した書き出しは読めない。取り込んだら、書き出したファイルを削除する
+
+1Password から乗り換えるときは、サインインした 1Password CLI（`op`）から直接読むか、1Password の「データをエクスポート」で書き出した 1PUX（`.1pux`）を読みます。どちらも、まず保管庫の一覧を出し、取り込む保管庫と、入れる先の serk の Vault を `--map` で 1 つずつ指定します。指定しなかった保管庫は取り込みません。
+
+```sh
+serk import 1password --list                # op から。1PUX なら serk import 1password export.1pux --list
+serk import 1password --map "Private=personal" --map "Engineering=work" --ref-map op-refs.tsv
+```
+
+- `--list` は、保管庫ごとの名前・ID・アイテム数・取り込める数と、取り込めない種類とその数を出す。値は読まない（`op` では `op item list` だけを呼ぶ）
+- `--map` の左は 1Password の保管庫の名前か ID、右は serk の Vault の名前か ID。同じ名前の保管庫が 2 つあるときは ID で指定する。入れる先の Vault は先に `serk vault create` で作っておく
+- `--json` を付けると、一覧と結果を JSON で出す
+- 取り込むもの：ログイン（ユーザー名・パスワード・ウェブサイト・ワンタイムパスワード）、パスワード、API 認証情報、セキュアメモ、SSH 鍵（OpenSSH の形式）、データベース、サーバー。セクションとカスタムフィールド、タグ。保管庫の名前はタグになる
+- 取り込まないもの：ほかの種類（クレジットカード・個人情報など）、アーカイブしたアイテム、添付ファイル、パスキー、パスワードの履歴、ほかのアイテムへのリンク。アイテムごとに「取り込めなかったアイテム」か「注意」に名前と理由を出す
+- フィールドの名前はアイテムの中で重ならないようにする（`password-2` など）。タイトルの決め方と、2 回流しても重複を作らないことは Bitwarden と同じ
+- ウェブサイトの URL は、1PUX では 1Password の照合方式がドメインのものだけを自動入力の候補にする。`op` の出力には照合方式が無いので、`op` から読んだ URL は自動入力の候補に使わない text のフィールドで取り込む（1Password で照合を狭めていた URL を、ほかのホストに出さないため）
+- `op item get` で中身を読めなかったアイテムがあると、ほかのアイテムを取り込んだうえで、0 以外の終了コードで止まる。流し直すと、取り込んだアイテムは飛ばして残りを取り込む
+- WSL で Windows の `op.exe` だけを入れているときは、`op.exe` を呼ぶ。`op` が見つからない、サインインしていないときは、何をすればよいかを出して止まる
+
+`.env` やテンプレートに書いていた `op://保管庫/アイテム/フィールド` の参照は、`--ref-map` で書き出した対応表（1 行に `op://…` と `serk://…` をタブ区切りで 1 組。所有者だけが読める権限で書く）を見て、`serk://…` に書き換えます。`op run --env-file` は `serk run --env-file` に、`op inject` は `serk inject` に置き換えます。対応表の `op://…` は、`op` から読んだときは `op` が返す参照、1PUX のときは名前から組み立てた参照です。保管庫やアイテムを ID で書いていた参照は対応表に載らないので、`--list` の ID と照らして書き換えてください。対応表に載るのは、その回に作ったアイテムだけです（同じタイトルのアイテムが Vault に先にあって取り込まなかったものは載りません）。既にあるファイルは上書きせずに止まるので、流し直すときは別のファイル名を指定してください。同じ `op://…` が 2 つ以上のアイテムを指すとき（同じ名前の保管庫を別々の Vault に取り込んだときなど）は、どちらを指すか決まらないので、その参照は対応表に載せません。serk の Vault の名前が重なるときは、`serk://` の参照に Vault の ID を使います。SSH 鍵は OpenSSH の形式で取り込み、対応表には `?ssh-format=openssh` の付いた参照を載せます。
 
 - `--no-agent` は、Windows の常駐エージェントを使わず、Linux カーネルの鍵束で解錠する指定です。WSL2 では必ず付けてください
 - 解錠は 15 分で切れます。切れたら `serk unlock` を実行してください
@@ -208,10 +232,13 @@ bun run typecheck && bun run lint && bun run test && bun run build
 
 `serk-server` は `web/dist` を release ビルドに埋め込みます。待ち受けアドレスと DB は環境変数 `SERK_BIND`（既定 `127.0.0.1:8080`）と `SERK_DATABASE_URL`（既定はカレントディレクトリの `sqlite://serk.db?mode=rwc`）で変えられます。差分同期の削除記録は 90 日で消えます（`SERK_TOMBSTONE_RETENTION_DAYS` で日数を変えられます。`0` なら消しません。それより長く同期していなかった端末は、次の同期で全件を取り直します）。使う人のアカウントを作ったあとは、`SERK_SIGNUPS_ALLOWED=false` でアカウントの登録を閉じられます（既定は開いています）。WebUI の開発サーバ（`bun run dev`）は `/api` を `serk-server` へプロキシします。
 
+パスキーや Chrome 拡張をほかの端末から HTTPS で試すときは、`./scripts/dev-server.sh up` で、試す用のアカウントとデータの入った開発用のサーバを Tailscale の HTTPS（tailnet の中だけ）で立ち上げられます。手順は [docs/dev-server.md](docs/dev-server.md) にあります。
+
 ## ドキュメント
 
 - [ADR 一覧（Architecture Decision Records）](docs/adr/README.md)
 - [serk-server をコンテナで動かす（Dockerfile・設定・バックアップ）](docs/server-container.md)
+- [開発用のサーバ（試す用のアカウントの seed と Tailscale の HTTPS）](docs/dev-server.md)
 - [同思想 OSS および Windows Hello / WSL IPC 調査（2026-12）](docs/research/oss-landscape-2026-12.md)
 - [セットアップの手順（エージェント向け）](docs/agents/setup.md)
 - [移行の手順（エージェント向け）](docs/agents/import.md)

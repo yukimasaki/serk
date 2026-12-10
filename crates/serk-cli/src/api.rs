@@ -558,18 +558,26 @@ impl Client {
             }) if code == "not_found" => return Ok(None),
             other => other?,
         };
-        // 目標の欄が無い応答（空のオブジェクトなど）は、明示の `null`（目標なし）と区別して断る。
-        // serde は配列（`[null]`）も構造体として読むので、先に JSON のオブジェクトであることを確かめる。
-        let value: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|_| ApiError::Malformed("registration-params"))?;
-        if !value.is_object() {
-            return Err(ApiError::Malformed("registration-params"));
+        parse_registration_params(&body)
+    }
+
+    /// 招待制のサーバ（`GET` が 403 `invite_required`）で、招待コードを確かめて第 2 段の目標を取る
+    /// （`POST /auth/registration-params`、ADR 0016 の 1-2）。コードは URL に入れず、本文で送る。
+    /// 無効なら 403 `invite_invalid`。
+    pub fn registration_params_with_invite(
+        &self,
+        invite_code: &str,
+        email: &str,
+    ) -> ApiResult<Option<CostDto>> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            invite_code: &'a str,
+            email: &'a str,
         }
-        let params: RegistrationParams = serde_json::from_value(value)
+        let body = serk_core::json::to_vec_zeroizing(&Req { invite_code, email })
             .map_err(|_| ApiError::Malformed("registration-params"))?;
-        params
-            .master_kdf_target
-            .ok_or(ApiError::Malformed("registration-params"))
+        let (_, res) = self.post_json("/auth/registration-params", &body)?;
+        parse_registration_params(&res)
     }
 
     pub fn register(
@@ -578,6 +586,7 @@ impl Client {
         kdf: &KdfDto,
         master_kdf: Option<&MasterKdfDto>,
         auth_key: &str,
+        invite_code: Option<&str>,
     ) -> ApiResult<()> {
         #[derive(Serialize)]
         struct Req<'a> {
@@ -586,18 +595,39 @@ impl Client {
             #[serde(skip_serializing_if = "Option::is_none")]
             master_kdf: Option<&'a MasterKdfDto>,
             auth_key: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            invite_code: Option<&'a str>,
         }
         let body = serk_core::json::to_vec_zeroizing(&Req {
             email,
             kdf,
             master_kdf,
             auth_key,
+            invite_code,
         })
         .map_err(|_| ApiError::Malformed("register"))?;
         self.post_json("/auth/register", &body)?;
         Ok(())
     }
+}
 
+/// `registration-params` の応答を読む。
+fn parse_registration_params(body: &[u8]) -> ApiResult<Option<CostDto>> {
+    // 目標の欄が無い応答（空のオブジェクトなど）は、明示の `null`（目標なし）と区別して断る。
+    // serde は配列（`[null]`）も構造体として読むので、先に JSON のオブジェクトであることを確かめる。
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| ApiError::Malformed("registration-params"))?;
+    if !value.is_object() {
+        return Err(ApiError::Malformed("registration-params"));
+    }
+    let params: RegistrationParams =
+        serde_json::from_value(value).map_err(|_| ApiError::Malformed("registration-params"))?;
+    params
+        .master_kdf_target
+        .ok_or(ApiError::Malformed("registration-params"))
+}
+
+impl Client {
     /// Auth Key でログインする。パスキーを登録したアカウントは、トークンの代わりに保留中のログイン
     /// （202）を返すので、[`Client::poll_login`] か [`Client::recovery_login`] で終える（ADR 0015 の 3-2）。
     pub fn login(&self, email: &str, auth_key: &str, device_name: &str) -> ApiResult<LoginOutcome> {

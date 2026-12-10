@@ -53,7 +53,7 @@ mkdir -m 700 serk-data
 ### 送り元のアドレス（`X-Forwarded-For`）
 
 ログインは、送り元ごとに、同時に鍵を確かめる数（1）と、1 分あたりの失敗の数（30）を数え、超えたら 429 で断る。
-登録は、送り元ごとに 1 時間に 10 回まで。1 つの送り元が失敗のログインを流し続けても、ほかの利用者のログインを
+登録は、送り元ごとに 1 時間に 10 回まで。招待制のサーバの無効な招待コードは、送り元ごとに 15 分に 10 回まで。1 つの送り元が失敗のログインを流し続けても、ほかの利用者のログインを
 止めさせないため（#190）。
 
 `SERK_BEHIND_TLS_PROXY=1` で、接続元が同じホストか私設網（ループバック・10/8・172.16/12・192.168/16・fc00::/7・
@@ -86,7 +86,7 @@ IPv6 の送り元は、/56 をまとめて 1 つに数える。多くのアド�
 | `SERK_ACCOUNT_ITEM_LIMIT` | `100000` | アカウントごとのアイテムの数の上限（ゴミ箱のものを含む。`0` で上限なし）。超えると 409 `item_limit_exceeded`（ADR 0008 の 2.1） |
 | `SERK_ACCOUNT_STORAGE_LIMIT_MIB` | `1024` | アカウントごとに保存できる暗号文の大きさの上限（MiB。Vault・アイテム・ゴミ箱・履歴の合計。`0` で上限なし）。超えると 409 `storage_limit_exceeded`（ADR 0008 の 2.1） |
 | `SERK_TOMBSTONE_RETENTION_DAYS` | `90` | 差分同期の削除記録の保持日数 |
-| `SERK_SIGNUPS_ALLOWED` | `true` | `false` で、アカウントの登録（`/api/v1/auth/register` と `/api/v1/auth/registration-params`）を 403 `registration_closed` で断る。登録済みのアカウントのログインは変わらない |
+| `SERK_SIGNUPS_ALLOWED` | `true` | `false` で、アカウントの登録（`/api/v1/auth/register` と `/api/v1/auth/registration-params`）を 403 `registration_closed` で断る。`invite` で、招待コードを持つ人だけを登録させる（下の「招待制」）。登録済みのアカウントのログインは変わらない |
 | `RUST_LOG` | `info` | ログの量 |
 
 公開する URL は、サーバには設定しない。WebUI は開いたページと同じオリジンの API を使い、CLI は `serk` の設定で
@@ -99,6 +99,21 @@ IPv6 の送り元は、/56 をまとめて 1 つに数える。多くのアド�
 2. 使う人のアカウントを作るときだけ、`true` にしてコンテナを作り直す（できればプロキシで接続元も絞る）
 3. 登録が済んだらすぐ `false` に戻し、`/api/v1/auth/registration-params` が 403 `registration_closed` を返すことを確かめる
 4. DB の `users` テーブルに、作ったアカウントだけがあることを確かめる
+
+### 招待制
+
+`SERK_SIGNUPS_ALLOWED=invite` で起動すると、招待コードを持つ人だけが登録できる（ADR 0016 の 1-2）。コードは、
+動いているコンテナでサブコマンドを打って発行する（DB に直接書く。サーバを止めなくてよい）。
+
+```bash
+docker exec serk serk-server invite create --email user@example.com --expires 7d   # コードはこのときに一度だけ出る
+docker exec serk serk-server invite list
+docker exec serk serk-server invite revoke <ID>
+```
+
+- `--email` を付けると、そのメールアドレスでだけ使える。付けなければ誰でも 1 回だけ使える
+- コードは SHA-256 だけを DB に置く。使ったコードは使い回せない
+- 無効なコードは、送り元ごとに 15 分に 10 回まで（超えたら 429）。送り元の取り方は「送り元のアドレス」の節と同じ
 
 ## データとバックアップ
 
@@ -127,4 +142,4 @@ IPv6 の送り元は、/56 をまとめて 1 つに数える。多くのアド�
 2. 同じ DB を使う serk-server のプロセスを、すべて止める
 3. 新しい版を 1 つだけ起動し、migration が当たってから、ほかのプロセスを新しい版で起動する
 
-止めずに 1 つずつ入れ替えると、旧い版のプロセスが新しい版の DB に書き込む。例えば migration 0011（アカウントごとの保存の上限、ADR 0008 の 2.1）のあとに旧い版が書くと、上限を照らさずに保存し、ローテーションの一時保存の量を多く数えたまま残す（空きがあっても `staging_limit_exceeded` で断る）。
+止めずに 1 つずつ入れ替えると、旧い版のプロセスが新しい版の DB に書き込む。例えば migration 0012（アカウントごとの保存の上限、ADR 0008 の 2.1）のあとに旧い版が書くと、上限を照らさずに保存し、ローテーションの一時保存の量を多く数えたまま残す（空きがあっても `staging_limit_exceeded` で断る）。

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type PasskeyInfo } from "../api/client";
 import type { VaultSession } from "../vault/session";
+import { prf_unlock_input } from "../wasm";
 import { PasskeySettings } from "./PasskeySettings";
 
 const creationOptions = {
@@ -89,6 +90,11 @@ describe("PasskeySettings", () => {
     expect(within(section).getAllByRole("listitem")).toHaveLength(10);
     expect(session.reauthenticate).toHaveBeenCalledWith("correct horse battery", "AAAAA");
     expect(api.passkeyRegistrationOptions).toHaveBeenCalledWith("auth-key");
+    // 登録で PRF を求める（serk-wasm の PRF の入力、ADR 0017 の 3・#205）。返った PRF の値は本文に入れない。
+    const created = vi.mocked(navigator.credentials.create).mock.calls[0]![0] as CredentialCreationOptions;
+    const prf = (created.publicKey!.extensions as { prf: { eval: { first: ArrayBuffer } } }).prf;
+    expect(new Uint8Array(prf.eval.first)).toEqual(prf_unlock_input());
+    expect(JSON.stringify(api.registerPasskey.mock.calls)).not.toContain("prf");
     const done = within(section).getByRole("button", { name: "完了" });
     expect(done).toBeDisabled();
     fireEvent.click(within(section).getByRole("checkbox", { name: "復旧コードを保管しました" }));

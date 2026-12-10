@@ -451,6 +451,33 @@ describe("App", () => {
     expect(await screen.findByRole("heading", { name: "ログイン" })).toBeInTheDocument();
   });
 
+  it("招待制のサーバでは、招待コードを確かめてから Secret Key を作り、同じコードで登録する", async () => {
+    server.inviteOnly = true;
+    server.invites.set("ABCDEFGHJKMNPQRS", { email: null, used: false });
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByLabelText("招待コード");
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    type("招待コード", "zzzz-zzzz-zzzz-zzzz");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("招待コードが正しくありません");
+    expect(screen.queryByTestId("secret-key")).not.toBeInTheDocument();
+
+    type("招待コード", "abcd-efgh-jkmn-pqrs");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    await screen.findByTestId("secret-key");
+    // コードは URL に入れず、本文で送る。
+    expect(server.requests.some((r) => r.path.includes("invite"))).toBe(false);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Secret Key を保管しました" }));
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    await screen.findByRole("heading", { name: "アカウントを作成しました" });
+    const sent = server.requests.find((r) => r.path.endsWith("/auth/register"))!.body as { invite_code: string };
+    expect(sent.invite_code).toBe("abcd-efgh-jkmn-pqrs");
+    expect(server.invites.get("ABCDEFGHJKMNPQRS")!.used).toBe(true);
+  });
+
   it("画面を開いたあとに登録が閉じられたら、［次へ］で確かめ直して Secret Key を作らない", async () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));

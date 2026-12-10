@@ -36,6 +36,7 @@ import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBas
 import { forgetDeviceAccount, renameDeviceAccount } from "../lib/deviceAccount";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
 import { PasskeyCancelledError, PasskeyConfigError, PasskeyExistsError, PasskeyUnsupportedError } from "../lib/webauthn";
+import { withStepUp } from "../api/stepUp";
 import {
   KdfUnavailableError,
   WasmLoadError,
@@ -250,6 +251,8 @@ export function describeAuthError(err: unknown): string {
         if (err.code === "registration_closed") {
           return "このサーバはアカウントの登録を受け付けていません。";
         }
+        if (err.code === "invite_invalid") return "招待コードが正しくありません。";
+        if (err.code === "invite_required") return "招待コードが必要です。";
         return `サーバでエラーが発生しました（${err.code}）。`;
       case 409:
         if (err.code === "kdf_target_changed") {
@@ -395,7 +398,16 @@ export function newSecretKey(): string {
  */
 export async function checkSignupsOpen(
   api: ApiClient,
-  { signal, timeoutMs = SIGNUPS_CHECK_TIMEOUT_MS }: { signal?: AbortSignal; timeoutMs?: number } = {},
+  {
+    signal,
+    timeoutMs = SIGNUPS_CHECK_TIMEOUT_MS,
+    invite = null,
+  }: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    /** 招待制のサーバ（ADR 0016 の 1-2）で確かめる招待コードとメールアドレス。 */
+    invite?: { code: string; email: string } | null;
+  } = {},
 ): Promise<KdfCost | null> {
   // 応答が返らないまま待ち続けると、利用者は登録の画面でやり直せない。時間で切り、通信も中止する
   // （残った通信が同じオリジンの接続の枠を使い続けないように）。呼び出し元の中止（画面を離れた）にも従う。
@@ -409,7 +421,9 @@ export async function checkSignupsOpen(
     controller.abort();
   }, timeoutMs);
   try {
-    return await api.registrationParams(controller.signal);
+    return invite === null
+      ? await api.registrationParams(controller.signal)
+      : await api.registrationParamsWithInvite(invite.code, invite.email, controller.signal);
   } catch (err) {
     if (timedOut) throw new UserError(SIGNUPS_CHECK_TIMEOUT);
     throw err;
@@ -429,6 +443,11 @@ const SIGNUPS_CHECK_TIMEOUT = "サーバから応答がありません。しば�
  */
 export function checkRegistrationTarget(target: KdfCost | null): void {
   if (target !== null && (!isCost(target) || !costChecks().master(target))) throw new UserError(COST_OUT_OF_RANGE);
+}
+
+/** 招待制のサーバの断り（403 `invite_required`。招待コードを聞く）か。 */
+export function isInviteRequired(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 403 && err.code === "invite_required";
 }
 
 /** 登録を閉じたサーバの断り（403 `registration_closed`）か。 */
@@ -454,12 +473,13 @@ export async function registerAccount(
   password: string,
   secretKey: string,
   client: KeyringClient = keyringClient(),
+  inviteCode: string | null = null,
 ): Promise<void> {
   // 登録の API の結果が分からない失敗と、送る前の失敗（確かめ・鍵導出など）を分ける。送る前の
   // 失敗では、登録されていないと言えるので、画面は Secret Key を作り直せる状態に戻してよい。
   let registering = false;
   try {
-    await registerOnce(api, email, password, secretKey, client, () => {
+    await registerOnce(api, email, password, secretKey, client, inviteCode, () => {
       registering = true;
     });
   } catch (err) {
@@ -485,11 +505,16 @@ async function registerOnce(
   password: string,
   secretKey: string,
   client: KeyringClient,
+  inviteCode: string | null,
   sending: () => void,
 ): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     const defaults = await api.kdfParams(email);
-    const target = await api.registrationParams();
+    // 招待制のサーバでは、登録の直前の取り直しも招待コードで確かめる（ADR 0016 の 1-2）。
+    const target =
+      inviteCode === null
+        ? await api.registrationParams()
+        : await api.registrationParamsWithInvite(inviteCode, email);
     await loadWasm();
     let masterKdf: MasterKdf | null = null;
     if (target !== null) {
@@ -508,7 +533,7 @@ async function registerOnce(
       // この端末で Master Key を導出できることを、登録の前に確かめる。
       (await stage.keyring(masterArgs(masterKdf))).free();
       sending();
-      await api.register(email, kdf, encoded, masterKdf);
+      await api.register(email, kdf, encoded, masterKdf, inviteCode);
       return;
     } catch (err) {
       if (attempt === 0 && err instanceof ApiError && err.code === "kdf_target_changed") continue;
@@ -1939,7 +1964,8 @@ export class VaultSession {
       throw new UserError("同期に失敗したため、削除できませんでした。もう一度お試しください。");
     }
     try {
-      await this.api.deleteVault(vaultId, target.version, target.syncCursor);
+      // パスキーのあるアカウントでは、完全な削除に step-up が要る（#193）。求められたらパスキーで確かめる。
+      await withStepUp(this.api, () => this.api.deleteVault(vaultId, target.version, target.syncCursor));
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         // ほかの端末ですでに消されていた。同期で削除を取り込む。

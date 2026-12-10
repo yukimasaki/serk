@@ -1058,8 +1058,8 @@ async fn used_user_id_max(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx:
 /// この 1 文で消える。`secure_delete` で、消した行の中身は DB ファイルの中でゼロになる。呼ぶ側は
 /// 同じトランザクションで [`mark_wal_pending`] を記録し、コミットのあとに WAL を切り詰める。
 ///
-/// 招待（段取り 2）を入れるときは、そのメールアドレスに宛てた未使用の招待もここで消す（招待の行は
-/// `users` を参照しないので連鎖では消えない）。
+/// そのメールアドレスに宛てた未使用の招待もここで消す（招待の行は `users` を参照しないので連鎖では
+/// 消えない。ADR 0016 の 5-1）。本人の削除でも、管理者のサブコマンドの削除でも同じ。
 pub async fn delete_user(
     tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
@@ -1069,6 +1069,13 @@ pub async fn delete_user(
     // しまう（ADR 0016 の 2-3）。
     let max = used_user_id_max(tx).await?.max(user_id);
     write_setting(tx, MAX_USER_ID_KEY, &max.to_be_bytes()).await?;
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if let Some(email) = email {
+        crate::api::invites::delete_unused_for(tx, &email).await?;
+    }
     sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(user_id)
         .execute(&mut **tx)
@@ -1276,14 +1283,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 0010 まで当たった DB に 0011（#192 の保存の上限）を当てると、既存の行から量を数え直す。
+    /// 0011 まで当たった DB に 0012（#192 の保存の上限）を当てると、既存の行から量を数え直す。
     #[tokio::test]
     async fn storage_quota_migration_counts_existing_rows() {
         let pool = memory_pool_options()
             .connect_with(memory_options().unwrap())
             .await
             .unwrap();
-        for m in MIGRATOR.iter().filter(|m| m.version < 11) {
+        for m in MIGRATOR.iter().filter(|m| m.version < 12) {
             sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
         }
         sqlx::raw_sql(
@@ -1315,7 +1322,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let m = MIGRATOR.iter().find(|m| m.version == 11).unwrap();
+        let m = MIGRATOR.iter().find(|m| m.version == 12).unwrap();
         sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
 
         let usage: Vec<(i64, i64, i64)> =

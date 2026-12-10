@@ -4323,6 +4323,253 @@ async fn filtered_sync_delivers_the_rotated_key() {
     assert_eq!(secret_of_item(&new_a, &res.body["items"][0]), "secret-a");
 }
 
+// ---------------------------------------------------------------------------
+// 招待（ADR 0016 の 1-2）
+// ---------------------------------------------------------------------------
+
+fn invite_settings() -> Settings {
+    Settings {
+        invite_only: true,
+        ..Settings::for_tests()
+    }
+}
+
+async fn new_invite(app: &TestApp, email: Option<&str>) -> String {
+    let (_, code) =
+        serk_server::api::invites::create(&app.pool, email, std::time::Duration::from_secs(3600))
+            .await
+            .unwrap();
+    code.as_str().to_owned()
+}
+
+fn register_with_invite(c: &Client, code: &str) -> Value {
+    let mut body = register_body(c);
+    body["invite_code"] = json!(code);
+    body
+}
+
+async fn check_invite(app: &TestApp, code: &str, email: &str) -> Res {
+    app.call(
+        Method::POST,
+        "/api/v1/auth/registration-params",
+        None,
+        None,
+        Some(json!({ "invite_code": code, "email": email })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn invite_only_server_registers_only_with_a_valid_code() {
+    let app = app_with(invite_settings()).await;
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/auth/registration-params",
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body, json!({ "error": "invite_required" }));
+
+    let c = new_client("invited@example.com");
+    // コードの無い登録と、無効なコードは断る。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_body(&c)),
+        )
+        .await;
+    assert_eq!(
+        res.body,
+        json!({ "error": "invite_required" }),
+        "{}",
+        res.raw
+    );
+    let res = check_invite(&app, "AAAA-AAAA-AAAA-AAAA", &c.email).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body, json!({ "error": "invite_invalid" }));
+
+    // 有効なコードは、表記の揺れ（小文字・区切りなし）でも通り、GET と同じ応答を返す。
+    let code = new_invite(&app, None).await;
+    let res = check_invite(&app, &code.to_lowercase().replace('-', ""), &c.email).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body, json!({ "master_kdf_target": null }));
+    // コードは保存しない（ハッシュだけ）。
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT code_hash FROM invites")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_ne!(stored, code.as_bytes());
+
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_with_invite(&c, &code)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    // 使ったコードは使い回せない。
+    let again = new_client("second@example.com");
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_with_invite(&again, &code)),
+        )
+        .await;
+    assert_eq!(
+        res.body,
+        json!({ "error": "invite_invalid" }),
+        "{}",
+        res.raw
+    );
+    let used: (Option<i64>, Option<String>) = sqlx::query_as("SELECT used_at, email FROM invites")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(used.0.is_some());
+}
+
+#[tokio::test]
+async fn invite_bound_to_an_address_and_kept_when_email_is_taken() {
+    let app = app_with(invite_settings()).await;
+    let first = new_client("first@example.com");
+    let code = new_invite(&app, None).await;
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_with_invite(&first, &code)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+
+    // メールアドレスを付けた招待は、そのアドレスでだけ通る。違えば無効なコードと同じ応答。
+    let bound = new_invite(&app, Some("Bound@Example.com")).await;
+    let res = check_invite(&app, &bound, "other@example.com").await;
+    assert_eq!(
+        res.body,
+        json!({ "error": "invite_invalid" }),
+        "{}",
+        res.raw
+    );
+    let res = check_invite(&app, &bound, "bound@example.com").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    // 登録済みのアドレスで登録すると 409 で、コードは使われずに残る。
+    let taken = new_invite(&app, None).await;
+    let dup = new_client("first@example.com");
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            None,
+            Some(register_with_invite(&dup, &taken)),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    let res = check_invite(&app, &taken, "someone@example.com").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    // 取り消した招待は使えない。使用済みの招待は取り消せない。
+    let rows = serk_server::api::invites::list(&app.pool).await.unwrap();
+    let used_id = rows.iter().find(|r| r.used_at.is_some()).unwrap().id;
+    assert!(
+        !serk_server::api::invites::revoke(&app.pool, used_id)
+            .await
+            .unwrap()
+    );
+    let taken_id = rows
+        .iter()
+        .find(|r| r.used_at.is_none() && r.email.is_none())
+        .unwrap()
+        .id;
+    assert!(
+        serk_server::api::invites::revoke(&app.pool, taken_id)
+            .await
+            .unwrap()
+    );
+    let res = check_invite(&app, &taken, "someone@example.com").await;
+    assert_eq!(
+        res.body,
+        json!({ "error": "invite_invalid" }),
+        "{}",
+        res.raw
+    );
+}
+
+/// 無効なコードは、送り元（#190 の `ClientSource`）ごとに数えて絞る。テストのルーターには接続元が無いので、
+/// プロキシの背後（`trust_forwarded_for`）として `X-Forwarded-For` で送り元を分ける。
+#[tokio::test]
+async fn invalid_invite_codes_are_limited_per_source() {
+    let app = app_with(Settings {
+        invite_failures_per_source: 2,
+        trust_forwarded_for: true,
+        ..invite_settings()
+    })
+    .await;
+    let check_from = |source: &'static str, code: String| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/registration-params")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", source)
+            .body(Body::from(
+                json!({ "invite_code": code, "email": "a@example.com" }).to_string(),
+            ))
+            .unwrap();
+        app.send(req)
+    };
+    for _ in 0..2 {
+        let res = check_from("198.51.100.1", "AAAA-AAAA-AAAA-AAAA".into()).await;
+        assert_eq!(res.body["error"], "invite_invalid", "{}", res.raw);
+    }
+    // 回数に達した送り元は、有効なコードでも 429。ほかの送り元は止めない。
+    let code = new_invite(&app, None).await;
+    let res = check_from("198.51.100.1", code.clone()).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.raw);
+    let res = check_from("198.51.100.2", code.clone()).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    // 合ったコードは失敗に数えない（同じ送り元で続けて確かめられる）。
+    for _ in 0..3 {
+        let res = check_from("198.51.100.3", code.clone()).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    }
+}
+
+#[tokio::test]
+async fn open_server_ignores_invite_codes_and_purges_old_invites() {
+    let app = app_with(Settings::for_tests()).await;
+    let res = check_invite(&app, "not-a-code", "a@example.com").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    // 期限が切れてから保存の期間を過ぎた招待は、定期処理で消す。
+    sqlx::query(
+        "INSERT INTO invites (code_hash, email, created_at, expires_at) VALUES (x'01', NULL, 0, 1)",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    new_invite(&app, None).await;
+    let purged = serk_server::api::invites::purge(&app.pool, std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(purged, 1);
+}
+
 // ---- アカウントごとの保存の上限（#192） ----
 
 /// トリガーで持っている量が、テーブルから数え直した量と合うかを確かめる。

@@ -52,6 +52,9 @@ use crate::api::ItemDto;
 use crate::items::{self, KIND_LOGIN};
 use crate::session::{self, Ctx};
 
+pub mod onepassword;
+mod zip;
+
 /// 確認済みの版番号を、まとめて保存する件数。
 const VERIFIED_BATCH: usize = 100;
 
@@ -67,6 +70,18 @@ fn opt_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Secret>, D::Erro
         Some(raw) => serk_core::json::secret_zeroizing_string(raw)
             .map(Some)
             .map_err(|_| D::Error::custom("文字列ではありません")),
+    }
+}
+
+/// 文字列を、ゼロ化される型へ展開して読む（配列の要素など）。
+pub(crate) struct S(pub Secret);
+
+impl<'de> Deserialize<'de> for S {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = <&'de RawValue>::deserialize(d)?;
+        serk_core::json::secret_zeroizing_string(raw)
+            .map(S)
+            .map_err(|_| D::Error::custom("文字列ではありません"))
     }
 }
 
@@ -185,11 +200,13 @@ pub enum DefaultMatch {
 
 /// 取り込むアイテム（タイトルはまだ決めていない）。
 pub(crate) struct Planned {
-    /// Bitwarden での名前（表示用。ドロップ時にゼロ化する）。
+    /// 取り込み元での名前（表示用。ドロップ時にゼロ化する）。
     pub name: Secret,
-    /// フォルダ（[`Plan::folders`] の位置）。タグは送る直前に付ける（フォルダの名前を全件に写さないため）。
+    /// フォルダ・保管庫（[`Plan::folders`] の位置）。タグは送る直前に付ける（名前を全件に写さないため）。
     pub folder: Option<usize>,
     pub payload: ItemPayload,
+    /// 取り込み元の参照（`op://…`）と、それが指すフィールドの名前。
+    pub refs: Vec<(Secret, Secret)>,
 }
 
 /// アイテムごとの「取り込めなかった」「注意」の 1 行。
@@ -206,10 +223,12 @@ pub(crate) struct Plan {
     pub folders: Vec<Secret>,
     pub skipped: Vec<Note>,
     pub warnings: Vec<Note>,
+    /// 読めなかったアイテムの名前と、`items` の中で入るはずだった位置。タイトルの割り当てだけに使う。
+    pub reserved: Vec<(usize, Secret)>,
 }
 
 /// 書き出しのファイルを、ゼロ化するバッファへ読む。
-fn read_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn read_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     // 開く前に種類を確かめる（書き込み側の無い名前付きパイプは、開くところで止まるため）。
     let before = std::fs::metadata(path)
         .with_context(|| format!("ファイルを開けません: {}", path.display()))?;
@@ -285,6 +304,7 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
         folders: Vec::new(),
         skipped: Vec::new(),
         warnings: Vec::new(),
+        reserved: Vec::new(),
     };
     for C(item) in items {
         let name = item
@@ -380,13 +400,14 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
             name,
             folder,
             payload,
+            refs: Vec::new(),
         });
     }
     out.folders = folder_list.into_iter().map(|(_, n)| n).collect();
     Ok(out)
 }
 
-fn field(name: &str, value: &str, field_type: FieldType) -> Field {
+pub(crate) fn field(name: &str, value: &str, field_type: FieldType) -> Field {
     Field {
         name: sanitize(name, "field"),
         value: value.to_owned(),
@@ -514,7 +535,7 @@ pub(crate) fn sanitize(name: &str, fallback: &str) -> String {
 }
 
 /// 端末に出す名前。制御文字（改行やエスケープシーケンス）はエスケープして出す。
-fn shown(name: &str) -> String {
+pub(crate) fn shown(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_control() {
@@ -589,10 +610,26 @@ impl Namer {
 ///
 /// Vault にあるタイトルは見ない（見ると、Vault の中身によって同じアイテムに付くタイトルが変わり、
 /// 流し直したときに重複を作る）。
+#[cfg(test)]
 pub(crate) fn assign_titles(items: &mut [Planned]) -> Vec<(Secret, Secret)> {
+    assign_titles_with(items, &[])
+}
+
+/// `reserved` の名前を、その位置にあるものとしてタイトルを割り当てる（作らないが、名前は取る）。
+/// 読めなかったアイテムがあっても、読めたときと同じタイトルが付く。
+pub(crate) fn assign_titles_with(
+    items: &mut [Planned],
+    reserved: &[(usize, Secret)],
+) -> Vec<(Secret, Secret)> {
     let mut namer = Namer::default();
     let mut renamed = Vec::new();
-    for item in items {
+    let mut pending = reserved.iter().peekable();
+    for (i, item) in items.iter_mut().enumerate() {
+        while let Some((_, name)) = pending.next_if(|(at, _)| *at <= i) {
+            drop(Zeroizing::new(
+                namer.pick(&Zeroizing::new(sanitize(name, "item"))),
+            ));
+        }
         let base = Zeroizing::new(sanitize(&item.name, "item"));
         let title = namer.pick(&base);
         if title != item.name.as_str() {
@@ -663,13 +700,143 @@ pub fn bitwarden(
     default_match: DefaultMatch,
 ) -> anyhow::Result<()> {
     let json = read_file(path)?;
-    let mut plan = plan(&json, default_match)?;
+    let plan = plan(&json, default_match)?;
     drop(json);
-    let renamed = assign_titles(&mut plan.items);
+    let outcome = run(ctx, plan, vault, None)?;
+    outcome.print();
+    let clean = outcome.clean();
+    outcome.into_result()?;
+    after_file(path, clean);
+    Ok(())
+}
+
+/// 書き出したファイルを消すよう案内する。
+pub(crate) fn after_file(path: &Path, clean: bool) {
+    if clean {
+        eprintln!("書き出したファイルを削除してください: {}", path.display());
+    } else {
+        eprintln!(
+            "取り込めなかったアイテムと注意を確かめてから、書き出したファイルを削除してください: {}",
+            path.display()
+        );
+    }
+}
+
+/// 取り込みの結果（1 つの Vault の分）。
+pub(crate) struct Outcome {
+    /// 取り込んだ先の Vault の名前。
+    pub label: String,
+    pub created: usize,
+    /// タイトルを変えたアイテム（元の名前、タイトル）。
+    pub renamed: Vec<(Secret, Secret)>,
+    pub skipped: Vec<Note>,
+    pub warnings: Vec<Note>,
+    /// 途中で止まったときの誤り（それまでの分は作ってある）。
+    pub failure: Option<anyhow::Error>,
+}
+
+impl Outcome {
+    /// 取り込めなかったアイテムも注意も無いか。
+    pub fn clean(&self) -> bool {
+        self.skipped.is_empty() && self.warnings.is_empty() && self.failure.is_none()
+    }
+
+    /// 結果を端末に出す。
+    pub fn print(&self) {
+        println!(
+            "取り込みました: {} 件（Vault {}）",
+            self.created,
+            shown(&self.label)
+        );
+        if !self.renamed.is_empty() {
+            println!("タイトルを変えたアイテム: {} 件", self.renamed.len());
+            for (from, to) in &self.renamed {
+                println!("  {} → {}", shown(from), to.as_str());
+            }
+        }
+        if !self.skipped.is_empty() {
+            println!("取り込めなかったアイテム: {} 件", self.skipped.len());
+            for n in &self.skipped {
+                println!("  {}: {}", shown(&n.name), shown(&n.reason));
+            }
+        }
+        if !self.warnings.is_empty() {
+            println!("注意: {} 件", self.warnings.len());
+            for n in &self.warnings {
+                println!("  {}: {}", shown(&n.name), shown(&n.reason));
+            }
+        }
+    }
+
+    /// 途中で止まっていれば、その誤りを返す。
+    pub fn into_result(self) -> anyhow::Result<()> {
+        match self.failure {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+/// 取り込み元の参照と serk の参照の対応表（1 行に `<元の参照>\t<serk の参照>`）。
+#[derive(Default)]
+pub(crate) struct RefTable {
+    pub text: Secret,
+    pub count: usize,
+    /// 取り込もうとしたアイテムの元の参照のすべて（作らなかったアイテムの分も含む）。参照が 1 つの
+    /// アイテムに決まるかを、作った結果と関係なく確かめるため。
+    pub sources: Vec<Secret>,
+}
+
+impl RefTable {
+    /// 同じ `op://` の参照が 2 つ以上のアイテム（作らなかったものを含む）を指していれば、その行を
+    /// 外し、外した行の数を返す（同じ名前の保管庫やアイテムがあると、参照から取り込み先が 1 つに
+    /// 決まらないため）。
+    pub fn drop_ambiguous(&mut self) -> usize {
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for source in &self.sources {
+            *seen.entry(source.as_str()).or_default() += 1;
+        }
+        let unique = |line: &str| {
+            let source = line.split('\t').next().unwrap_or("");
+            seen.get(source).is_none_or(|n| *n == 1)
+        };
+        let mut kept = Zeroizing::new(String::with_capacity(self.text.len()));
+        let mut count = 0;
+        let mut dropped = 0;
+        for line in self.text.lines() {
+            if unique(line) {
+                kept.push_str(line);
+                kept.push('\n');
+                count += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        drop(seen);
+        self.text = kept;
+        self.count = count;
+        dropped
+    }
+}
+
+/// 計画したアイテムを Vault に作る（結果は出さずに返す）。
+///
+/// `refs` を渡すと、作ったアイテムの参照を足す。
+pub(crate) fn run(
+    ctx: &Ctx,
+    mut plan: Plan,
+    vault: Option<&str>,
+    refs: Option<&mut RefTable>,
+) -> anyhow::Result<Outcome> {
+    let renamed = assign_titles_with(&mut plan.items, &plan.reserved);
 
     let (account, store) = items::open_for_write(ctx)?;
     let v = store.vault(vault)?;
     let label = store.vault_label(&v)?;
+    // 対応表に Vault の名前を使うのは、その名前で同じ Vault が 1 つに決まるときだけ。
+    let unique_label = store
+        .vault(Some(&label))
+        .is_ok_and(|found| found.id == v.id);
     // Vault にあるタイトルのうち、取り込むアイテムと重なるものだけを控える（復号したほかの
     // タイトルの平文を、ゼロ化されない場所へ写さないため）。
     // 確認済みの版番号は、まとめて保存する（1 件ごとに全件を書き直さないため）。保存は同期とは
@@ -720,13 +887,17 @@ pub fn bitwarden(
 
     let mut created = 0usize;
     let mut failure = None;
+    // 対応表に載せるアイテム（今回作ったもの。同じタイトルの既存のアイテムは、別物かもしれないので
+    // 載せない）。
+    let mut mapped = vec![false; plan.items.len()];
     let Plan {
         items: mut planned_items,
         folders,
         skipped: mut skipped_list,
         warnings,
+        reserved: _,
     } = plan;
-    for (item, exists) in planned_items.iter_mut().zip(existing) {
+    for ((item, exists), mapped) in planned_items.iter_mut().zip(existing).zip(&mut mapped) {
         if exists {
             skipped_list.push(Note {
                 name: item.name.clone(),
@@ -746,6 +917,7 @@ pub fn bitwarden(
         match outcome {
             Ok(record) => {
                 created += 1;
+                *mapped = true;
                 verified.push(record);
                 if verified.len() >= VERIFIED_BATCH {
                     if let Err(e) = flush(&mut verified) {
@@ -787,50 +959,61 @@ pub fn bitwarden(
     if created > 0 {
         items::after_write(ctx, &account);
     }
-
-    println!("取り込みました: {created} 件（Vault {label}）");
-    if !renamed.is_empty() {
-        println!("タイトルを変えたアイテム: {} 件", renamed.len());
-        for (from, to) in &renamed {
-            println!("  {} → {}", shown(from), to.as_str());
+    if let Some(table) = refs {
+        let segment = |s: &str, seg| crate::uri::validate_segment(seg, s).is_ok();
+        for item in &planned_items {
+            table
+                .sources
+                .extend(item.refs.iter().map(|(from, _)| from.clone()));
+        }
+        let vault_segment = if unique_label && segment(&label, crate::uri::Segment::Vault) {
+            label.as_str()
+        } else {
+            v.id.as_str()
+        };
+        for (item, _) in planned_items.iter().zip(&mapped).filter(|(_, m)| **m) {
+            for (from, field) in &item.refs {
+                if !segment(field, crate::uri::Segment::Field) || from.contains(['\t', '\n', '\r'])
+                {
+                    continue;
+                }
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    table.text,
+                    "{}\t{}{}/{}/{}",
+                    from.as_str(),
+                    crate::uri::SCHEME,
+                    vault_segment,
+                    item.payload.title,
+                    field.as_str()
+                );
+                table.count += 1;
+            }
         }
     }
-    if !skipped_list.is_empty() {
-        println!("取り込めなかったアイテム: {} 件", skipped_list.len());
-        for n in &skipped_list {
-            println!("  {}: {}", shown(&n.name), n.reason);
-        }
-    }
-    if !warnings.is_empty() {
-        println!("注意: {} 件", warnings.len());
-        for n in &warnings {
-            println!("  {}: {}", shown(&n.name), n.reason);
-        }
-    }
-    if let Some((name, e)) = failure {
+    let failure = failure.map(|(name, e)| {
         if name.is_empty() {
-            return Err(e.context("確認済みの版番号を保存できませんでした"));
-        }
-        if quota_exceeded(&e) {
-            return Err(e.context(format!(
+            e.context("確認済みの版番号を保存できませんでした")
+        } else if quota_exceeded(&e) {
+            e.context(format!(
                 "{} で止まりました。空きを作ってから流し直すと、取り込んだアイテムは飛ばして残りを取り込みます",
                 shown(&name)
-            )));
+            ))
+        } else {
+            e.context(format!(
+                "{} で止まりました。流し直すと、取り込んだアイテムは飛ばして残りを取り込みます",
+                shown(&name)
+            ))
         }
-        return Err(e.context(format!(
-            "{} で止まりました。流し直すと、取り込んだアイテムは飛ばして残りを取り込みます",
-            shown(&name)
-        )));
-    }
-    if skipped_list.is_empty() && warnings.is_empty() {
-        eprintln!("書き出したファイルを削除してください: {}", path.display());
-    } else {
-        eprintln!(
-            "取り込めなかったアイテムと注意を確かめてから、書き出したファイルを削除してください: {}",
-            path.display()
-        );
-    }
-    Ok(())
+    });
+    Ok(Outcome {
+        label,
+        created,
+        renamed,
+        skipped: skipped_list,
+        warnings,
+        failure,
+    })
 }
 
 /// 実在しないダミーの書き出し（値はすべて作ったもの）。テストで使う。
@@ -1049,6 +1232,7 @@ mod tests {
                 name: Zeroizing::new((*n).to_owned()),
                 folder: None,
                 payload: ItemPayload::new("login", String::new()),
+                refs: Vec::new(),
             })
             .collect();
         assign_titles(&mut items);

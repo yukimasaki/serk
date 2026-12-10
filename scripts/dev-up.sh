@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 手元で serk を試すためのスクリプト。WASM → WebUI → serk-server → serk CLI の順にビルドし、
 # serk-server をフォアグラウンドで起動する（Ctrl+C で止まる）。
+# --build-only を付けると、ビルドだけして終わる（scripts/dev-server.sh が使う）。
 #
 # 環境変数：
 #   SERK_BIND          待ち受けアドレス（既定 127.0.0.1:8080）
@@ -10,6 +11,15 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "$0")/.." && pwd)"
 web_dir="$root_dir/web"
 bind="${SERK_BIND:-127.0.0.1:8080}"
+build_only=false
+case "${1:-}" in
+  "") ;;
+  --build-only) build_only=true ;;
+  *)
+    printf 'エラー: 知らない引数です: %s\n' "$1" >&2
+    exit 2
+    ;;
+esac
 
 step() { printf '\n==> %s\n' "$1"; }
 die() {
@@ -96,7 +106,7 @@ check_port() {
 trap 'exit 130' INT
 
 check_prerequisites
-check_port
+"$build_only" || check_port
 
 target_dir="$(cd "$root_dir" && cargo metadata --format-version 1 --no-deps |
   sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
@@ -122,6 +132,10 @@ step "serk-server をビルドします（初回は数分かかります）"
 
 step "serk CLI をビルドします"
 (cd "$root_dir" && cargo build --release -p serk-cli)
+
+if "$build_only"; then
+  exit 0
+fi
 
 # DB には暗号文しか入らないが、ほかの利用者から読めないようにする。
 umask 077
