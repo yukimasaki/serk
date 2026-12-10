@@ -58,8 +58,11 @@ CREATE INDEX webauthn_challenges_expires ON webauthn_challenges (expires_at);
 -- 保留中のログイン（ADR 0015 の 2・3）。Auth Key が合ったパスキーのあるアカウントのログインで作り、
 -- 2 つ目の要素を通ったらセッションを作って消す。`poll_secret_hash` はログインした端末だけが持つ秘密の
 -- SHA-256、`user_code_hash` は承認の画面で入れるコードの SHA-256。`inline_state` は WebUI のその場の
--- 確かめの、`approval_state` は承認の画面の challenge の状態。`status` が `approved` になったら、
--- 端末のポーリングでセッションを作る。
+-- 確かめの、`approval_state` は承認の画面の challenge の状態。`approval_token_hash` は、承認の画面の
+-- 照会に通ったときに出す操作用のトークン（承認と拒否に使う）の SHA-256。`status` が `approved` に
+-- なったら、端末のポーリングでセッションを作る。`attempts` は 2 つ目の要素の試行の数（確かめる前に
+-- 数える）、`in_flight` はそのうち確かめている途中の数（上限に達しても、途中の試行が残るあいだは
+-- 消さない）。
 CREATE TABLE pending_logins (
     id               TEXT PRIMARY KEY NOT NULL,
     user_id          INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -69,7 +72,9 @@ CREATE TABLE pending_logins (
     status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved')),
     inline_state     TEXT,
     approval_state   TEXT,
-    failures         INTEGER NOT NULL DEFAULT 0,
+    approval_token_hash BLOB,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    in_flight        INTEGER NOT NULL DEFAULT 0,
     created_at       INTEGER NOT NULL,
     expires_at       INTEGER NOT NULL,
     last_poll_at     INTEGER,

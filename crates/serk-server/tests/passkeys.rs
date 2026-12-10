@@ -809,7 +809,7 @@ async fn login_returns_a_pending_login_once_a_passkey_is_registered() {
     );
     assert_eq!(
         body["verification_uri_complete"],
-        format!("http://localhost:8080/login/approve?code={code}")
+        format!("http://localhost:8080/login/approve#code={code}")
     );
     assert_eq!(body["interval"], 3);
     assert!(
@@ -875,10 +875,18 @@ async fn cli_login_is_approved_on_the_approval_page_and_picked_up_by_polling() {
     let res = anon(
         &app,
         "/api/v1/auth/login/approvals/approve",
-        json!({ "user_code": code, "credential": credential }),
+        json!({ "approval_token": lookup.body["approval_token"], "credential": credential }),
     )
     .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    // 同じ操作用のトークンでは、もう承認も拒否もできない。
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/deny",
+        json!({ "approval_token": lookup.body["approval_token"] }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
 
     // poll_secret が違えば、承認済みでも受け取れない。
     allow_next_poll(&app).await;
@@ -913,10 +921,24 @@ async fn denied_logins_cannot_be_picked_up() {
     let app = app().await;
     let (c, _key, _) = signup_with_passkey(&app, "a3@example.com").await;
     let pending = start_login(&app, &c, "cli").await.body;
+    // 承認のコードだけでは拒否できない（照会で出した操作用のトークンが要る）。
     let res = anon(
         &app,
         "/api/v1/auth/login/approvals/deny",
         json!({ "user_code": pending["user_code"] }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    let lookup = anon(
+        &app,
+        "/api/v1/auth/login/approvals/lookup",
+        json!({ "user_code": pending["user_code"] }),
+    )
+    .await;
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/deny",
+        json!({ "approval_token": lookup.body["approval_token"] }),
     )
     .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT);
@@ -1083,7 +1105,7 @@ async fn a_session_picked_up_late_keeps_the_approval_time() {
     let res = anon(
         &app,
         "/api/v1/auth/login/approvals/approve",
-        json!({ "user_code": code, "credential": credential }),
+        json!({ "approval_token": lookup.body["approval_token"], "credential": credential }),
     )
     .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT);
@@ -1145,8 +1167,8 @@ async fn replaced_challenges_do_not_use_up_attempts() {
     assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
 }
 
-/// 承認の画面で、照会してからパスキーで承認する。
-async fn approve(app: &TestApp, code: &str, key: &mut SoftPasskey) -> Res {
+/// 承認の画面で、照会してからパスキーで承認する。照会で受け取った操作用のトークンも返す。
+async fn approve(app: &TestApp, code: &str, key: &mut SoftPasskey) -> (Value, Res) {
     let lookup = anon(
         app,
         "/api/v1/auth/login/approvals/lookup",
@@ -1157,12 +1179,14 @@ async fn approve(app: &TestApp, code: &str, key: &mut SoftPasskey) -> Res {
     let rcr: RequestChallengeResponse =
         serde_json::from_value(lookup.body["options"].clone()).unwrap();
     let credential = key.do_authentication(origin(), rcr).unwrap();
-    anon(
+    let token = lookup.body["approval_token"].clone();
+    let res = anon(
         app,
         "/api/v1/auth/login/approvals/approve",
-        json!({ "user_code": code, "credential": credential }),
+        json!({ "approval_token": token, "credential": credential }),
     )
-    .await
+    .await;
+    (token, res)
 }
 
 #[tokio::test]
@@ -1170,7 +1194,7 @@ async fn re_registering_drops_earlier_approved_logins() {
     let app = app().await;
     let (c, mut key, codes) = signup_with_passkey(&app, "b2@example.com").await;
     let pending = start_login(&app, &c, "cli").await.body;
-    let res = approve(&app, pending["user_code"].as_str().unwrap(), &mut key).await;
+    let (_, res) = approve(&app, pending["user_code"].as_str().unwrap(), &mut key).await;
     assert_eq!(res.status, StatusCode::NO_CONTENT);
 
     // 別の端末で、パスキーを全部消して登録し直す。
@@ -1206,15 +1230,13 @@ async fn deny_after_approval_reports_that_it_did_not_deny() {
     let (c, mut key, _) = signup_with_passkey(&app, "b3@example.com").await;
     let pending = start_login(&app, &c, "cli").await.body;
     let code = pending["user_code"].as_str().unwrap();
-    assert_eq!(
-        approve(&app, code, &mut key).await.status,
-        StatusCode::NO_CONTENT
-    );
+    let (token, res) = approve(&app, code, &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
     // 承認済みは引けないので、拒否は 404（拒否したことにしない）。
     let res = anon(
         &app,
         "/api/v1/auth/login/approvals/deny",
-        json!({ "user_code": code }),
+        json!({ "approval_token": token }),
     )
     .await;
     assert_ne!(res.status, StatusCode::NO_CONTENT);
@@ -1254,16 +1276,16 @@ async fn approving_after_a_lookup_is_not_blocked_by_other_failed_lookups() {
     let res = anon(
         &app,
         "/api/v1/auth/login/approvals/approve",
-        json!({ "user_code": code, "credential": credential }),
+        json!({ "approval_token": lookup.body["approval_token"], "credential": credential }),
     )
     .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
-    // 無いコードでの承認は、照会の失敗として数える（上限に達しているので 429）。
+    // 無い操作用のトークンは 404（照会の枠では数えない）。
     let res = anon(
         &app,
         "/api/v1/auth/login/approvals/deny",
-        json!({ "user_code": "YYYY-YYYY" }),
+        json!({ "approval_token": "serk_ap_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
     )
     .await;
-    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
 }
