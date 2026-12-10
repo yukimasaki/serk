@@ -1,7 +1,7 @@
 /**
  * 鍵導出の第 2 段の状態（`GET /account/master-kdf`）の検査（ADR 0012）。WebUI とブラウザ拡張で共有する。
  */
-import type { ApiClient, KdfCost, MasterKdf } from "../api/client";
+import type { ApiClient, KdfCost, MasterKdf, WrapBinding } from "../api/client";
 import { fromBase64Url } from "../lib/encoding";
 import { costChecks } from "./kdfPolicy";
 
@@ -15,7 +15,29 @@ export class UserError extends Error {
 
 export const SALT_BYTES = 16;
 
-export type MasterState = { generation: number; kdf: MasterKdf | null };
+/**
+ * 鍵の階層の版 2 の Account Key（ADR 0017 の 1・5）。`wrapped` は今の世代の Master Key で包んだ暗号文。
+ * どちらも秘密ではない（鍵そのものは Worker の WASM の鍵束にだけ置く）。
+ */
+export type AccountKeyRef = { id: string; wrapped: string };
+
+/** Master Key の世代と第 2 段のパラメータ。`account` は版 2 の Account Key（版 1 は `null`）。 */
+export type MasterState = { generation: number; kdf: MasterKdf | null; account: AccountKeyRef | null };
+
+/** Vault Key のラップを書く要求に付ける欄（版 1 は世代、版 2 は Account Key の ID）。 */
+export function wrapBinding(master: MasterState): WrapBinding {
+  return master.account === null
+    ? { master_key_generation: master.generation }
+    : { key_hierarchy: 2, account_key_id: master.account.id };
+}
+
+/** 同じ鍵の階層（版と Account Key の ID）か。 */
+export function sameHierarchy(a: MasterState, b: MasterState): boolean {
+  return (a.account?.id ?? null) === (b.account?.id ?? null);
+}
+
+/** Account Key の ID（16 バイトの乱数の小文字の 16 進）の形。 */
+const ACCOUNT_KEY_ID = /^[0-9a-f]{32}$/;
 
 export const COST_LOWERED = "サーバが返した鍵導出のコストが、今の値より低くなっています。";
 export const COST_OUT_OF_RANGE = "サーバが返した鍵導出のコストが、このクライアントが対応する範囲の外です。";
@@ -52,5 +74,29 @@ export async function readMasterState(api: ApiClient): Promise<MasterState & { t
   }
   const target =
     isCost(res.master_kdf_target) && costChecks().master(res.master_kdf_target) ? res.master_kdf_target : null;
-  return { generation, kdf: res.master_kdf, target };
+  return { generation, kdf: res.master_kdf, target, account: readAccountKey(res, generation) };
 }
+
+/** 鍵の階層の版（ADR 0017 の 1）。版を返さない古いサーバは版 1。版 2 は第 2 段の上にだけ置く（世代 1 以上）。 */
+function readAccountKey(
+  res: { key_hierarchy?: number; account_key_id?: string | null; wrapped_account_key?: string | null },
+  generation: number,
+): AccountKeyRef | null {
+  const version = res.key_hierarchy ?? 1;
+  if (version === 1) return null;
+  const id = res.account_key_id;
+  const wrapped = res.wrapped_account_key;
+  if (
+    version !== 2 ||
+    generation < 1 ||
+    typeof id !== "string" ||
+    !ACCOUNT_KEY_ID.test(id) ||
+    typeof wrapped !== "string" ||
+    wrapped === ""
+  ) {
+    throw new UserError(HIERARCHY_UNSUPPORTED);
+  }
+  return { id, wrapped };
+}
+
+export const HIERARCHY_UNSUPPORTED = "サーバが返した鍵の設定を、このクライアントでは読めません。";
