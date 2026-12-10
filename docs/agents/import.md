@@ -13,12 +13,20 @@ WebUI の［インポート］からこの文書に来たときも、ここか�
 ## 1. 前提を確かめる
 
 ```sh
-command -v serk && serk status
+command -v serk && serk status --json
 ```
 
-- `serk` が無い、ログインしていない → [setup.md](setup.md) から進める
-- 解錠が切れている → 利用者に、自分の端末で `serk unlock` を流してもらう
-- `serk status` の「サーバ」と「アカウント」を利用者に見せ、取り込みたい先と同じかを確かめる。WebUI の［インポート］から来たときは、1 行の指示に入っているサーバの URL と比べる。同じサーバでも、WebUI と CLI で別のアカウントにログインしていることがある
+`serk status --json` は、次の形の JSON を 1 行で出します（値は例）。文の出力（`--json` なし）は人が読むためのもので、言い回しが変わるので解釈しない。
+
+```json
+{"logged_in":true,"server":"https://serk.example.com","email":"dev@example.com","session":true,"unlock_method":"keyring","unlocked":true,"policy":null,"agent_error":null,"cache":{"vaults":2,"items":14,"cursor":31}}
+```
+
+- `serk` が無い、`logged_in` が `false`（ログアウトしたあとも `false`）→ [setup.md](setup.md) から進める
+- `serk status --json` が `--json` を知らないと言って失敗する → `--json` に対応する前の CLI なので、新しいリリースに上げるか、このリポジトリからビルドし直してから流し直す（[setup.md](setup.md)）
+- `session` が `false` → サーバのセッションが切れている。取り込みの書き込みが失敗するので、利用者に、自分の端末で同じサーバとメールアドレスの `serk login` を流してもらう
+- `unlocked` が `false` → 利用者に、自分の端末で `serk unlock` を流してもらう。`unlocked` が `null` なら Windows のエージェントにつながっていないので、`agent_error` を利用者に見せる
+- `server` と `email` を利用者に見せ、取り込みたい先と同じかを確かめる。WebUI の［インポート］から来たときは、1 行の指示に入っているサーバの URL と比べる。同じサーバでも、WebUI と CLI で別のアカウントにログインしていることがある
 - 違っていたら、今の CLI の状態を消さずに、別の状態のディレクトリでログインしてもらう。以下のコマンドは、すべて同じ `SERK_HOME` を付けて流す
 
 ```sh
@@ -31,7 +39,7 @@ serk login --server https://serk.example.com --email dev@example.com    # 利用
 ## 2. 聞くこと（この順に、1 つずつ）
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
-2. **どの Vault に入れるか**：`serk vault list` の結果を見せて選んでもらう。新しく作るなら名前を聞き、`serk vault create <名前>` を流す
+2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、`serk vault create <名前>` を流す
 
 ## 3. 1Password から移す
 
@@ -116,8 +124,8 @@ serk run --env-file .env.serk -- bun run dev
 ## 6. 終わったら
 
 ```sh
-serk vault list
-serk item list --vault <Vault>
+serk vault list --json
+serk item list --vault <Vault> --json
 ```
 
-取り込んだ件数を利用者に伝え、WebUI で［同期］を押すと取り込んだアイテムが出ることを伝えます。
+`serk vault list --json` は `{"vaults":[{"id":…,"name":…,"items":<件数>,"sensitive":…}]}`、`serk item list --json` は `{"items":[{"id":…,"vault_id":…,"vault":…,"title":…,"kind":…,"tags":[…],"deleted_at":null}]}` の形です。フィールドの値は入りません。一覧には前からあったアイテムも入るので、取り込んだ件数は `serk import` の結果の件数で伝え、一覧は取り込んだタイトルがあるかの確かめに使います。そのうえで、WebUI で［同期］を押すと取り込んだアイテムが出ることを伝えます。
