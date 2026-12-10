@@ -98,11 +98,16 @@ fn bogus(i: usize) -> Value {
     )
 }
 
-// current_thread のランタイムでは、spawn した要求を順に 1 回ずつ進めるので、最初の要求の鍵の確かめが
-// 終わる前に、残りの要求が送り元の制限に達する（同時の数を確かめられる）。
-#[tokio::test(flavor = "current_thread")]
+// 要求がどの順で進んでも決まる形で確かめる。失敗は鍵の確かめに入る前に数えるので、洪水の送り元が
+// 確かめに入れるのは、失敗の上限の数までになる（同時に確かめる数の 1 本は、`source` の単体テストで確かめる）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flood_of_concurrent_failed_logins_does_not_block_other_sources() {
-    let app = app(Settings::for_tests()).await;
+    const MAX_FAILURES: usize = 3;
+    let app = app(Settings {
+        source_max_failures: MAX_FAILURES as u32,
+        ..Settings::for_tests()
+    })
+    .await;
     let alice = account("alice@example.com");
     register(&app, &alice).await;
 
@@ -128,20 +133,18 @@ async fn a_flood_of_concurrent_failed_logins_does_not_block_other_sources() {
     }
     let flood = statuses;
     assert_eq!(legit.await.unwrap(), StatusCode::OK);
-    // 洪水の送り元は、同時に 1 本までしか鍵の確かめに入れず、残りは 429（503 にはしない）。
-    assert!(
-        !flood.contains(&StatusCode::SERVICE_UNAVAILABLE),
-        "{flood:?}"
-    );
+    // 洪水の送り元は、失敗の上限の数までしか鍵の確かめに入れず、残りは 429（503 にはしない）。
+    let checked = flood
+        .iter()
+        .filter(|s| **s == StatusCode::UNAUTHORIZED)
+        .count();
+    assert!((1..=MAX_FAILURES).contains(&checked), "{flood:?}");
     assert!(
         flood
             .iter()
-            .filter(|s| **s == StatusCode::UNAUTHORIZED)
-            .count()
-            <= 1,
+            .all(|s| *s == StatusCode::UNAUTHORIZED || *s == StatusCode::TOO_MANY_REQUESTS),
         "{flood:?}"
     );
-    assert!(flood.contains(&StatusCode::TOO_MANY_REQUESTS), "{flood:?}");
 }
 
 #[tokio::test]
