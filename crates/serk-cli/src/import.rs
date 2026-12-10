@@ -18,7 +18,10 @@
 //!
 //! URL の照合方式がドメイン（既定）以外（ホスト・前方一致・完全一致・正規表現・一致させない）の URL は、
 //! 型 url ではなく text にする。serk の拡張はドメインで照合するので、url にすると Bitwarden では
-//! 出さなかったページにも候補を出すため。
+//! 出さなかったページにも候補を出すため。照合方式を指定していない URL（Bitwarden の既定に従う）は、
+//! 既定ではドメインとして扱い、`--default-match other` のときは text にする。
+//!
+//! マスターパスワードの再確認（`reprompt`）は引き継がず、そのアイテムを「注意」に出す。
 //!
 //! パスワードの履歴、パスキー、添付ファイル（JSON に入らない）は取り込まない。
 //!
@@ -64,14 +67,31 @@ fn opt_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Secret>, D::Erro
     }
 }
 
+/// 文字列でない値（数・真偽値・配列・オブジェクト）を、生の JSON のまま型を確かめてから読む。
+///
+/// 文字列が来た位置で型の誤りを `serde_json` に作らせると、エラーのためにその文字列をゼロ化されない
+/// 作業用バッファへ展開する。文字列はここで値を読まずに断る。
+struct C<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for C<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = <&'de RawValue>::deserialize(d)?;
+        let bad = || D::Error::custom("値の型が違います");
+        if raw.get().starts_with('"') {
+            return Err(bad());
+        }
+        serde_json::from_str(raw.get()).map(C).map_err(|_| bad())
+    }
+}
+
 #[derive(Deserialize)]
 struct Export {
     #[serde(default)]
-    encrypted: Option<bool>,
+    encrypted: Option<C<bool>>,
     #[serde(default)]
-    folders: Option<Vec<Folder>>,
+    folders: Option<C<Vec<C<Folder>>>>,
     #[serde(default)]
-    items: Option<Vec<BwItem>>,
+    items: Option<C<Vec<C<BwItem>>>>,
 }
 
 #[derive(Deserialize)]
@@ -86,19 +106,22 @@ struct Folder {
 #[serde(rename_all = "camelCase")]
 struct BwItem {
     #[serde(rename = "type")]
-    kind: u8,
+    kind: C<u8>,
     #[serde(default, deserialize_with = "opt_secret")]
     name: Option<Secret>,
     #[serde(default, deserialize_with = "opt_secret")]
     notes: Option<Secret>,
+    /// マスターパスワードの再確認（0 なし・1 あり）。
+    #[serde(default)]
+    reprompt: Option<C<u8>>,
     #[serde(default, deserialize_with = "opt_secret")]
     folder_id: Option<Secret>,
     #[serde(default)]
-    fields: Option<Vec<BwField>>,
+    fields: Option<C<Vec<C<BwField>>>>,
     #[serde(default)]
-    login: Option<Login>,
+    login: Option<C<Login>>,
     #[serde(default)]
-    ssh_key: Option<SshKey>,
+    ssh_key: Option<C<SshKey>>,
 }
 
 #[derive(Deserialize)]
@@ -111,9 +134,9 @@ struct Login {
     #[serde(default, deserialize_with = "opt_secret")]
     totp: Option<Secret>,
     #[serde(default)]
-    uris: Option<Vec<Uri>>,
+    uris: Option<C<Vec<C<Uri>>>>,
     #[serde(default)]
-    fido2_credentials: Option<Vec<IgnoredAny>>,
+    fido2_credentials: Option<C<Vec<IgnoredAny>>>,
 }
 
 #[derive(Deserialize)]
@@ -123,7 +146,7 @@ struct Uri {
     /// 照合方式。`null`（既定）・0（ドメイン）・1（ホスト）・2（前方一致）・3（完全一致）・
     /// 4（正規表現）・5（一致させない）。
     #[serde(rename = "match", default)]
-    match_kind: Option<u8>,
+    match_kind: Option<C<u8>>,
 }
 
 #[derive(Deserialize)]
@@ -133,7 +156,7 @@ struct BwField {
     #[serde(default, deserialize_with = "opt_secret")]
     value: Option<Secret>,
     #[serde(rename = "type", default)]
-    kind: u8,
+    kind: Option<C<u8>>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +168,16 @@ struct SshKey {
     public_key: Option<Secret>,
     #[serde(default, deserialize_with = "opt_secret")]
     key_fingerprint: Option<Secret>,
+}
+
+/// 照合方式を指定していない（Bitwarden の既定に従う）URL の扱い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum DefaultMatch {
+    /// Bitwarden の既定の照合方式がドメイン（ベースドメイン）のまま。型 url にする
+    #[default]
+    Domain,
+    /// 既定の照合方式をドメイン以外に変えていた。text にし、自動入力の候補に使わない
+    Other,
 }
 
 /// 取り込むアイテム（タイトルはまだ決めていない）。
@@ -170,6 +203,10 @@ pub(crate) struct Plan {
 
 /// 書き出しのファイルを、ゼロ化するバッファへ読む。
 fn read_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    // 開く前に種類を確かめる（書き込み側の無い名前付きパイプは、開くところで止まるため）。
+    let before = std::fs::metadata(path)
+        .with_context(|| format!("ファイルを開けません: {}", path.display()))?;
+    anyhow::ensure!(before.is_file(), "通常のファイルを指定してください");
     let mut file = std::fs::File::open(path)
         .with_context(|| format!("ファイルを開けません: {}", path.display()))?;
     let meta = file
@@ -209,8 +246,8 @@ const ENCRYPTED: &str = "暗号化された書き出しは読めません。Bitw
 形式に「.json」（暗号化なし）を選んで書き出し直してください（CLI では `bw export --format json`）";
 
 /// 書き出しの JSON を読み、取り込むアイテムに変える（サーバには触れない）。
-pub(crate) fn plan(json: &[u8]) -> anyhow::Result<Plan> {
-    let export: Export = serde_json::from_slice(json).map_err(|e| {
+pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<Plan> {
+    let C(export): C<Export> = serde_json::from_slice(json).map_err(|e| {
         // serde_json のメッセージは値を含むことがあるので、位置だけを出す。
         anyhow::anyhow!(
             "Bitwarden の書き出し（JSON）として読めません（{} 行 {} 列）",
@@ -218,15 +255,16 @@ pub(crate) fn plan(json: &[u8]) -> anyhow::Result<Plan> {
             e.column()
         )
     })?;
-    anyhow::ensure!(export.encrypted != Some(true), ENCRYPTED);
-    let items = export
+    anyhow::ensure!(!export.encrypted.is_some_and(|C(e)| e), ENCRYPTED);
+    let C(items) = export
         .items
         .context("Bitwarden の書き出し（JSON）ではありません（items がありません）")?;
     let folders: Vec<(Secret, Secret)> = export
         .folders
+        .map(|C(f)| f)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|f| Some((f.id?, f.name?)))
+        .filter_map(|C(f)| Some((f.id?, f.name?)))
         .collect();
 
     let mut out = Plan {
@@ -234,7 +272,7 @@ pub(crate) fn plan(json: &[u8]) -> anyhow::Result<Plan> {
         skipped: Vec::new(),
         warnings: Vec::new(),
     };
-    for item in items {
+    for C(item) in items {
         let name = item
             .name
             .as_deref()
@@ -245,10 +283,10 @@ pub(crate) fn plan(json: &[u8]) -> anyhow::Result<Plan> {
             name: name.clone(),
             reason: reason.to_owned(),
         };
-        let (kind, mut fields, reserved): (_, _, &[&str]) = match item.kind {
+        let (kind, mut fields, reserved): (_, _, &[&str]) = match item.kind.0 {
             1 => (
                 KIND_LOGIN,
-                login_fields(&item, &name, &mut out.warnings),
+                login_fields(&item, &name, default_match, &mut out.warnings),
                 &["username", "password", "url", "otp"],
             ),
             2 => ("secret_bundle", Vec::new(), &[]),
@@ -277,8 +315,14 @@ pub(crate) fn plan(json: &[u8]) -> anyhow::Result<Plan> {
         // 選ぶので、カスタムフィールドの値をログインのパスワードとして入れないため）。
         let mut taken: HashSet<String> = reserved.iter().map(|n| (*n).to_owned()).collect();
         taken.extend(fields.iter().map(|f| f.name.clone()));
-        for f in item.fields.iter().flatten() {
-            let field_type = match f.kind {
+        if item.reprompt.as_ref().is_some_and(|C(r)| *r != 0) {
+            out.warnings.push(Note {
+                name: name.clone(),
+                reason: "マスターパスワードの再確認は引き継げません".to_owned(),
+            });
+        }
+        for C(f) in item.fields.iter().flat_map(|C(v)| v) {
+            let field_type = match f.kind.as_ref().map_or(0, |C(k)| *k) {
                 0 | 2 => FieldType::Text,
                 1 => FieldType::Hidden,
                 // linked（3）はほかのフィールドを指すだけで、値を持たない。
@@ -330,9 +374,14 @@ fn non_empty(v: &Option<Secret>) -> Option<&str> {
     v.as_deref().map(String::as_str).filter(|s| !s.is_empty())
 }
 
-fn login_fields(item: &BwItem, name: &str, warnings: &mut Vec<Note>) -> Vec<Field> {
+fn login_fields(
+    item: &BwItem,
+    name: &str,
+    default_match: DefaultMatch,
+    warnings: &mut Vec<Note>,
+) -> Vec<Field> {
     let mut fields = Vec::new();
-    let Some(login) = &item.login else {
+    let Some(C(login)) = &item.login else {
         return fields;
     };
     if let Some(u) = non_empty(&login.username) {
@@ -344,8 +393,8 @@ fn login_fields(item: &BwItem, name: &str, warnings: &mut Vec<Note>) -> Vec<Fiel
     let uris = login
         .uris
         .iter()
-        .flatten()
-        .filter_map(|u| Some((non_empty(&u.uri)?, u.match_kind)));
+        .flat_map(|C(v)| v)
+        .filter_map(|C(u)| Some((non_empty(&u.uri)?, u.match_kind.as_ref().map(|C(m)| *m))));
     let mut narrowed = false;
     for (i, (uri, match_kind)) in uris.enumerate() {
         let n = if i == 0 {
@@ -356,7 +405,11 @@ fn login_fields(item: &BwItem, name: &str, warnings: &mut Vec<Note>) -> Vec<Fiel
         // serk の拡張はドメイン（登録可能ドメイン）で照合する。それより狭い照合方式の URL を
         // 型 url にすると、Bitwarden では出さなかったページにも候補を出すので、text にして
         // 候補に使わない。
-        let field_type = if matches!(match_kind, None | Some(0)) {
+        let domain = match match_kind {
+            None => default_match == DefaultMatch::Domain,
+            Some(m) => m == 0,
+        };
+        let field_type = if domain {
             FieldType::Url
         } else {
             narrowed = true;
@@ -387,7 +440,7 @@ fn login_fields(item: &BwItem, name: &str, warnings: &mut Vec<Note>) -> Vec<Fiel
     if login
         .fido2_credentials
         .as_ref()
-        .is_some_and(|c| !c.is_empty())
+        .is_some_and(|C(c)| !c.is_empty())
     {
         warnings.push(Note {
             name: name.to_owned(),
@@ -399,7 +452,7 @@ fn login_fields(item: &BwItem, name: &str, warnings: &mut Vec<Note>) -> Vec<Fiel
 
 fn ssh_fields(item: &BwItem) -> Vec<Field> {
     let mut fields = Vec::new();
-    let Some(key) = &item.ssh_key else {
+    let Some(C(key)) = &item.ssh_key else {
         return fields;
     };
     if let Some(v) = non_empty(&key.private_key) {
@@ -433,6 +486,19 @@ pub(crate) fn sanitize(name: &str, fallback: &str) -> String {
     }
 }
 
+/// 端末に出す名前。制御文字（改行やエスケープシーケンス）はエスケープして出す。
+fn shown(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 /// `base`、`base-2`、`base-3`… のうち、`taken` に無い最初のもの。
 fn first_free(base: &str, taken: &HashSet<String>) -> String {
     if !taken.contains(base) {
@@ -463,9 +529,14 @@ pub(crate) fn assign_titles(items: &mut [Planned]) -> Vec<(String, String)> {
 }
 
 /// `serk import bitwarden <ファイル> [--vault <Vault>]`。
-pub fn bitwarden(ctx: &Ctx, path: &Path, vault: Option<&str>) -> anyhow::Result<()> {
+pub fn bitwarden(
+    ctx: &Ctx,
+    path: &Path,
+    vault: Option<&str>,
+    default_match: DefaultMatch,
+) -> anyhow::Result<()> {
     let json = read_file(path)?;
-    let mut plan = plan(&json)?;
+    let mut plan = plan(&json, default_match)?;
     drop(json);
     let renamed = assign_titles(&mut plan.items);
 
@@ -517,24 +588,25 @@ pub fn bitwarden(ctx: &Ctx, path: &Path, vault: Option<&str>) -> anyhow::Result<
     if !renamed.is_empty() {
         println!("タイトルを変えたアイテム: {} 件", renamed.len());
         for (from, to) in &renamed {
-            println!("  {from} → {to}");
+            println!("  {} → {to}", shown(from));
         }
     }
     if !skipped.is_empty() {
         println!("取り込めなかったアイテム: {} 件", skipped.len());
         for n in &skipped {
-            println!("  {}: {}", n.name, n.reason);
+            println!("  {}: {}", shown(&n.name), n.reason);
         }
     }
     if !plan.warnings.is_empty() {
         println!("注意: {} 件", plan.warnings.len());
         for n in &plan.warnings {
-            println!("  {}: {}", n.name, n.reason);
+            println!("  {}: {}", shown(&n.name), n.reason);
         }
     }
     if let Some((name, e)) = failure {
         return Err(e.context(format!(
-            "{name} で止まりました。流し直すと、取り込んだアイテムは飛ばして残りを取り込みます"
+            "{} で止まりました。流し直すと、取り込んだアイテムは飛ばして残りを取り込みます",
+            shown(&name)
         )));
     }
     if skipped.is_empty() && plan.warnings.is_empty() {
@@ -592,7 +664,7 @@ mod tests {
 
     #[test]
     fn maps_items_fields_and_reasons() {
-        let mut plan = plan(SAMPLE.as_bytes()).unwrap();
+        let mut plan = plan(SAMPLE.as_bytes(), DefaultMatch::Domain).unwrap();
         let renamed = assign_titles(&mut plan.items);
         let titles: Vec<&str> = plan
             .items
@@ -676,22 +748,76 @@ mod tests {
             r#"{"encrypted": true, "passwordProtected": true, "salt": "x", "data": "2.dummy"}"#,
             r#"{"encrypted": true, "encKeyValidation_DO_NOT_EDIT": "2.x", "folders": [], "items": []}"#,
         ] {
-            let err = plan(encrypted.as_bytes()).err().unwrap();
+            let err = plan(encrypted.as_bytes(), DefaultMatch::Domain)
+                .err()
+                .unwrap();
             assert!(format!("{err}").contains("暗号化された書き出し"), "{err}");
             assert!(format!("{err}").contains("bw export --format json"));
         }
-        let err = plan(br#"{"version": 1}"#).err().unwrap();
+        let err = plan(br#"{"version": 1}"#, DefaultMatch::Domain)
+            .err()
+            .unwrap();
         assert!(format!("{err}").contains("items"), "{err}");
 
         // 型の誤りのメッセージに値を出さない（serde_json は値を含めることがある）。
         let bad = r#"{"encrypted": false, "items": [{"type": "SECRETVALUE", "name": "x"}]}"#;
-        let err = plan(bad.as_bytes()).err().unwrap();
+        let err = plan(bad.as_bytes(), DefaultMatch::Domain).err().unwrap();
         let shown = format!("{err:#} {err:?}");
         assert!(!shown.contains("SECRETVALUE"), "{shown}");
         assert!(shown.contains("行"), "{shown}");
         let broken = r#"{"items": [{"type": 1, "name": "SECRETVALUE"#;
-        let shown = format!("{:#}", plan(broken.as_bytes()).err().unwrap());
+        let shown = format!(
+            "{:#}",
+            plan(broken.as_bytes(), DefaultMatch::Domain).err().unwrap()
+        );
         assert!(!shown.contains("SECRETVALUE"), "{shown}");
+    }
+
+    #[test]
+    fn reprompt_default_match_and_shown_names() {
+        let json = r#"{"encrypted": false, "items": [
+          {"type": 1, "name": "bad\u001b[2Kname\n", "reprompt": 1,
+           "login": {"password": "dummy", "uris": [{"uri": "https://x.example.com", "match": null},
+                                                    {"uri": "https://y.example.com", "match": 0}]}}]}"#;
+        let p = plan(json.as_bytes(), DefaultMatch::Domain).unwrap();
+        let item = &p.items[0].payload;
+        assert_eq!(get(item, "url").field_type, FieldType::Url);
+        assert!(p.warnings.iter().any(|n| n.reason.contains("再確認")));
+        assert!(!p.warnings.iter().any(|n| n.reason.contains("照合方式")));
+
+        // 既定の照合方式を変えていたなら、指定の無い URL だけを text にする。
+        let p = plan(json.as_bytes(), DefaultMatch::Other).unwrap();
+        let item = &p.items[0].payload;
+        assert_eq!(get(item, "url").field_type, FieldType::Text);
+        assert_eq!(get(item, "url-2").field_type, FieldType::Url);
+        assert!(p.warnings.iter().any(|n| n.reason.contains("照合方式")));
+
+        // 端末に出す名前は制御文字をエスケープする。タイトルには使えない文字を残さない。
+        let shown_name = shown(&p.items[0].name);
+        assert!(!shown_name.chars().any(char::is_control), "{shown_name:?}");
+        assert!(shown_name.contains("\\u{1b}"), "{shown_name:?}");
+        let mut items = p.items;
+        assign_titles(&mut items);
+        crate::uri::validate_segment(crate::uri::Segment::Item, &items[0].payload.title).unwrap();
+    }
+
+    /// 数・配列・オブジェクトの位置に文字列が来ても、値を読まずに断る。
+    #[test]
+    fn strings_in_non_string_positions_are_refused() {
+        for bad in [
+            r#""SECRET\nVALUE""#,
+            r#"{"encrypted": "SECRET\nVALUE", "items": []}"#,
+            r#"{"items": "SECRET\nVALUE"}"#,
+            r#"{"items": ["SECRET\nVALUE"]}"#,
+            r#"{"items": [{"type": 1, "login": "SECRET\nVALUE"}]}"#,
+            r#"{"items": [{"type": 1, "login": {"uris": ["SECRET\nVALUE"]}}]}"#,
+            r#"{"items": [{"type": 1, "fields": [{"type": "SECRET\nVALUE"}]}]}"#,
+            r#"{"items": [{"type": 1, "reprompt": "SECRET\nVALUE"}]}"#,
+        ] {
+            let err = plan(bad.as_bytes(), DefaultMatch::Domain).err().unwrap();
+            let text = format!("{err:#} {err:?}");
+            assert!(!text.contains("SECRET"), "{bad}: {text}");
+        }
     }
 
     #[test]

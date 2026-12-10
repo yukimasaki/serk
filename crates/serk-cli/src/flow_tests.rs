@@ -2426,7 +2426,13 @@ fn bitwarden_import_creates_items_once() {
         out
     };
 
-    crate::import::bitwarden(&ctx, &path, Some("dev")).unwrap();
+    crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap();
     let first = titles();
     let names: Vec<&str> = first.iter().map(|(_, p)| p.title.as_str()).collect();
     assert_eq!(
@@ -2452,7 +2458,13 @@ fn bitwarden_import_creates_items_once() {
     assert_eq!(code.code().len(), 6);
 
     // 2 回目は何も作らない。
-    crate::import::bitwarden(&ctx, &path, Some("dev")).unwrap();
+    crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap();
     let second = titles();
     assert_eq!(
         first.iter().map(|(id, _)| id).collect::<Vec<_>>(),
@@ -2461,7 +2473,13 @@ fn bitwarden_import_creates_items_once() {
 
     // 暗号化された書き出しは、サーバに触れる前に断る。
     std::fs::write(&path, r#"{"encrypted": true, "data": "2.x"}"#).unwrap();
-    let err = crate::import::bitwarden(&ctx, &path, Some("dev")).unwrap_err();
+    let err = crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap_err();
     assert!(
         format!("{err:#}").contains("暗号化された書き出し"),
         "{err:#}"

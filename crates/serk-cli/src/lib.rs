@@ -310,6 +310,9 @@ pub enum ImportCommand {
         /// 取り込む先の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
         #[arg(long)]
         vault: Option<String>,
+        /// Bitwarden の既定の照合方式（設定の「既定の URI 一致検出」）。ドメイン以外に変えていたら other。
+        #[arg(long, value_enum, default_value_t = import::DefaultMatch::Domain)]
+        default_match: import::DefaultMatch,
     },
 }
 
@@ -519,9 +522,11 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             items::vault_rotate_key(&ctx, &vault, abort)?;
         }
         Command::Item(c) => item(&ctx, c)?,
-        Command::Import(ImportCommand::Bitwarden { file, vault }) => {
-            import::bitwarden(&ctx, &file, vault.as_deref())?
-        }
+        Command::Import(ImportCommand::Bitwarden {
+            file,
+            vault,
+            default_match,
+        }) => import::bitwarden(&ctx, &file, vault.as_deref(), default_match)?,
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
         Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
         Command::Inject(a) => exec::inject(
