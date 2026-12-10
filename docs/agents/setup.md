@@ -127,7 +127,7 @@ serk vault create dev
 serk vault list
 ```
 
-本番の値を入れる Vault には `--sensitive` を付けると、高機密の印が付きます（WSL の常駐エージェントでは、`serk agent set-policy --from-marks` で、この印から都度承認のポリシーを作れます）。
+本番の値を入れる Vault には `--sensitive` を付けると、高機密の印が付きます。印は表示と、ポリシーを作る元に使うだけで、印を付けただけでは承認の扱いは変わりません。Windows Hello を使う WSL で、印の付いた Vault を読むたびに承認を求めるには、元にするポリシー（`policy.json`）を指定して `serk agent set-policy <policy.json> --from-marks --dry-run` で中身を確かめてから、`--dry-run` を外して流し、承認の画面で利用者が Windows Hello で承認します（[ADR 0004 の 6](../adr/0004-windows-hello-wsl-ipc-and-approval.md)）。
 
 ## 8. 移行する
 
