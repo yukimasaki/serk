@@ -76,6 +76,8 @@ async function v2Session(): Promise<{ secretKey: string; session: VaultSession; 
   const vaultId = await session.createVault("開発");
   const itemId = await session.createItem(vaultId, { ...emptyPayload(), title: "GitHub" });
   await session.logout();
+  // 版 2 への切り替えを受け付けるサーバにしてから、別の端末で切り替える（WebUI は版 1 のあいだ切り替えない）。
+  server.keyHierarchyV2 = true;
   await upgradeAccountToV2(EMAIL, PASSWORD, secretKey);
   session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
   return { secretKey, session, vaultId, itemId };
@@ -211,5 +213,33 @@ describe("パスキーの PRF で開く", () => {
     await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey)).rejects.toThrow(
       PASSKEY_NOT_VERIFIED,
     );
+  });
+});
+
+describe("パスキーだけのセッションからのアカウントの鍵の再生成（ADR 0019）", () => {
+  it("入力したマスターパスワードと Secret Key から Master Key を導出し、Account Key を開けてから始める", async () => {
+    server.accountApi = true;
+    const { secretKey, session, vaultId, itemId } = await v2Session();
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    const unlocked = await VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey);
+    expect(unlocked.isPasskeySession).toBe(true);
+
+    await expect(unlocked.beginAccountKeyRotation("wrong password", secretKey, [])).rejects.toThrow(
+      "マスターパスワードか Secret Key が正しくありません。",
+    );
+    expect(posts("/account/account-key/rotation")).toHaveLength(0);
+
+    await unlocked.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    const pending = server.user(EMAIL).pendingAccountKeyId!;
+    expect(pending).toMatch(/^[0-9a-f]{32}$/);
+    // サーバは PRF のラップを消すので、手元の PRF のラップでのロック解除もやめる。
+    expect(unlocked.canUnlockWithPasskey).toBe(false);
+    await unlocked.continueAccountKeyRotation();
+    expect(server.user(EMAIL)).toMatchObject({ accountKeyId: pending, pendingAccountKeyId: null });
+    expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    // パスワードでログインし直しても開ける。
+    const again = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    expect(again.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
 });
