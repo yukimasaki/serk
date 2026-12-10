@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
-use crate::api::account::check_master_key_generation;
+use crate::api::account::check_wrapping_key;
 use crate::api::auth::{AuthUser, new_token};
 use crate::api::items::MAX_ITEM_ENVELOPE_LEN;
 use crate::api::vaults::{byte_len, fetch_vault, vault_pk};
@@ -119,9 +119,15 @@ pub struct BeginRotation {
     /// 新しい Vault Key で暗号化し直したメタデータ。
     pub encrypted_metadata: String,
     /// 新しい Vault Key のラップに使った Master Key の世代（ADR 0012）。付けなければ、v1（世代 0）の
-    /// アカウントのときだけ受け付ける。
+    /// アカウントのときだけ受け付ける。鍵の階層の版 2 では照らさない。
     #[serde(default)]
     pub master_key_generation: Option<i64>,
+    /// 新しい Vault Key のラップに使った鍵の階層の版（ADR 0017 の 1）。付けなければ 1。
+    #[serde(default)]
+    pub key_hierarchy: Option<i64>,
+    /// 版 2：新しい Vault Key のラップに使った Account Key の ID。
+    #[serde(default)]
+    pub account_key_id: Option<String>,
 }
 
 /// 保留中のローテーションを始める（あれば置き換える）。
@@ -138,7 +144,15 @@ pub async fn begin(
     let mut tx = user.begin_write(&state).await?;
     // 新しい Vault Key は Master Key でラップしてあるので、Vault の作成・ラップの更新と同じく、
     // 書き込みと同じトランザクションで Master Key の世代を照らす（ADR 0012 の 5-1）。
-    check_master_key_generation(&mut tx, user.user_id, req.master_key_generation).await?;
+    // 版 2 では Account Key でラップしてあるので、Account Key の ID を照らし、記録する（ADR 0017 の 1）。
+    let account_key_id = check_wrapping_key(
+        &mut tx,
+        user.user_id,
+        req.master_key_generation,
+        req.key_hierarchy,
+        req.account_key_id.as_deref(),
+    )
+    .await?;
     let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if vault.version != expected {
         return Err(ApiError::VersionConflict {
@@ -158,8 +172,8 @@ pub async fn begin(
     sqlx::query(
         "INSERT INTO vault_rotations
              (vault_pk, rotation_id, key_epoch, wrapped_key, encrypted_metadata, base_version,
-              created_at, master_key_generation)
-         VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT master_key_generation FROM users WHERE id = ?))",
+              created_at, master_key_generation, account_key_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT master_key_generation FROM users WHERE id = ?), ?)",
     )
     .bind(vpk)
     .bind(rotation_id.as_str())
@@ -169,6 +183,7 @@ pub async fn begin(
     .bind(vault.version)
     .bind(now_ms())
     .bind(user.user_id)
+    .bind(&account_key_id)
     .execute(&mut *tx)
     .await?;
     let p = pending(&mut tx, vpk).await?.ok_or(ApiError::NotFound)?;
@@ -352,11 +367,16 @@ pub async fn commit(
     if p.base_version != vault.version || p.key_epoch != vault.key_epoch + 1 {
         return Err(ApiError::Conflict("rotation_stale"));
     }
-    // 始めたあとに Master Key の世代が変わった（第 2 段を切り替えた）。新しい Vault Key は旧い Master Key
-    // でラップしてあるので、入れずに始め直してもらう（ADR 0012。切り替えは保留中のローテーションが
-    // あれば断るので、通常は起きない）。
+    // 始めたあとに、新しい Vault Key のラップに使った鍵が変わった。入れずに始め直してもらう。
+    // - 版 1 で始めたもの（`account_key_id` が NULL）：Master Key の世代で照らす（第 2 段の切り替えは
+    //   保留中のローテーションがあれば断るので、通常は起きない。ADR 0012 の 5-2）
+    // - 版 2 で始めたもの：Account Key の ID で照らす。Master Key の世代は照らさない（パスワードの変更や
+    //   第 2 段の切り替えのあとも、Account Key でラップした鍵は開ける。ADR 0017 の 1）
     let same_master: bool = sqlx::query_scalar(
-        "SELECT r.master_key_generation = u.master_key_generation
+        "SELECT CASE WHEN r.account_key_id IS NULL
+                     THEN r.master_key_generation = u.master_key_generation
+                          AND u.key_hierarchy = 1
+                     ELSE u.account_key_id IS NOT NULL AND r.account_key_id = u.account_key_id END
          FROM vault_rotations r JOIN users u ON u.id = ? WHERE r.vault_pk = ?",
     )
     .bind(user.user_id)
