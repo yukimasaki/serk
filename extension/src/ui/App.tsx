@@ -48,7 +48,9 @@ export function App({ bridge }: { bridge: Bridge }) {
   // ［解錠］を押したポップアップのほか、待つあいだに開き直したポップアップ（指紋が出ている）でも読み直す。
   const [waitingAgent, setWaitingAgent] = useState(false);
   const showsFingerprint = view?.agentFingerprint != null;
-  const polling = waitingAgent || showsFingerprint;
+  // 2 段階認証の承認を待っているあいだも、承認されたか（Vault を選ぶ画面になったか）を読み直す。
+  const approving = view?.status === "approving";
+  const polling = waitingAgent || showsFingerprint || approving;
   useEffect(() => {
     if (!polling) return;
     let active = true;
@@ -165,6 +167,16 @@ export function App({ bridge }: { bridge: Bridge }) {
         }}
       />
     );
+  } else if (view.status === "approving" && view.approval) {
+    body = (
+      <ApprovalWait
+        approval={view.approval}
+        busy={busy}
+        onOpen={() => void send({ type: "openApproval" })}
+        onRecoveryCode={(code) => send({ type: "recoveryLogin", code })}
+        onCancel={() => void send({ type: "cancelApproval" })}
+      />
+    );
   } else if (view.status === "selecting") {
     body = <SelectForm view={view} busy={busy} onSubmit={(ids) => void send({ type: "select", vaultIds: ids })} onCancel={() => void send({ type: "cancelSelect" })} />;
   } else if (view.status === "locked") {
@@ -240,6 +252,70 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
       <span className="mb-1 block">{label}</span>
       {children}
     </label>
+  );
+}
+
+/** 2 段階認証の承認を待つ画面（ADR 0015 の 3-2）。承認の画面はタブで開く。復旧コードでも通れる。 */
+function ApprovalWait(props: {
+  approval: NonNullable<View["approval"]>;
+  busy: boolean;
+  onOpen: () => void;
+  onRecoveryCode: (code: string) => Promise<boolean>;
+  onCancel: () => void;
+}) {
+  const { approval, busy } = props;
+  const [code, setCode] = useState("");
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (await props.onRecoveryCode(code)) setCode("");
+  };
+  return (
+    <section aria-labelledby="approval-title">
+      <h2 id="approval-title" className="mb-2 text-sm font-semibold">
+        2 段階認証
+      </h2>
+      {approval.pageUrl !== null && (
+        <div className="mb-3">
+          <p className="text-xs text-gray-600">承認の画面のコード</p>
+          <p className="mb-2 font-mono text-lg" data-testid="approval-code">
+            {approval.userCode}
+          </p>
+          <p className="mb-2 text-sm" role="status">
+            承認を待っています…
+          </p>
+          {approval.canOpen ? (
+            <button type="button" className={subtle} disabled={busy} onClick={props.onOpen}>
+              承認の画面を開く
+            </button>
+          ) : (
+            <p className="text-sm">
+              <span className="block text-xs text-gray-600">承認の画面</span>
+              <span className="break-all font-mono select-all">{approval.pageUrl}</span>
+            </p>
+          )}
+        </div>
+      )}
+      <form onSubmit={(e) => void submit(e)}>
+        <Field label="復旧コード">
+          <input
+            className={`${input} font-mono`}
+            autoComplete="one-time-code"
+            spellCheck={false}
+            placeholder="XXXX-XXXX-XXXX-XXXX"
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+          />
+        </Field>
+        <div className="flex gap-2">
+          <button type="submit" className={button} disabled={busy || code.trim() === ""}>
+            ログイン
+          </button>
+          <button type="button" className={subtle} disabled={busy} onClick={props.onCancel}>
+            キャンセル
+          </button>
+        </div>
+      </form>
+    </section>
   );
 }
 

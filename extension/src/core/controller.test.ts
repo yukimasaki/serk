@@ -6,6 +6,8 @@ import { loginPayload, seedAccount, type Seeded } from "../test/seed";
 import { FakeAgent, type FakeAgentState } from "../test/fakeAgent";
 import { jsonBytes } from "@web/lib/encoding";
 import {
+  APPROVAL_EXPIRED,
+  APPROVAL_INTERRUPTED,
   AGENT_DISCONNECTED,
   AGENT_HELLO_ONLY,
   AGENT_KEY_STALE,
@@ -1018,5 +1020,145 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     const c2 = new Controller(fakePlatform());
     c2["platform"].connectNative = agent.connect;
     expect((await call(c2, loginRequest())).view.status).toBe("selecting");
+  });
+});
+
+describe("2 段階認証（ADR 0015 の 3-2）", () => {
+  let opened: string[];
+
+  beforeEach(() => {
+    server.recoveryCodes.set(EMAIL, new Set(["AAAA-BBBB-CCCC-DDDD"]));
+    server.publicUrl = "http://localhost:8080";
+    opened = [];
+    platform.openTab = async (url) => {
+      opened.push(url);
+    };
+  });
+
+  async function startLogin(c: Controller): Promise<Response> {
+    const res = await call(c, loginRequest());
+    expect(res.ok).toBe(true);
+    expect(res.view.status).toBe("approving");
+    return res;
+  }
+
+  /** 問い合わせの間隔だけ時計を進め、問い合わせの処理を終わらせる。 */
+  async function advance(seconds: number): Promise<void> {
+    await vi.advanceTimersByTimeAsync(seconds * 1000);
+  }
+
+  it("承認の画面をタブで開き、承認されたら Vault を選ぶ画面にする", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const c = new Controller(platform);
+    const res = await startLogin(c);
+    expect(res.view.approval).toEqual({
+      userCode: "ABCD-EFGH",
+      canOpen: true,
+      pageUrl: "http://localhost:8080/login/approve",
+    });
+    expect(opened).toEqual(["http://localhost:8080/login/approve#code=ABCD-EFGH"]);
+    // 承認されるまでは待つ。
+    await advance(3);
+    expect(c.view().status).toBe("approving");
+    server.approvePendingLogins();
+    await advance(3);
+    await vi.waitFor(() => expect(c.view().status).toBe("selecting"));
+    const selected = await call(c, { type: "select", vaultIds: [loginVault().id] });
+    expect(selected.view.status).toBe("unlocked");
+    // 承認を待つ印は残さない。
+    expect(await platform.session.get(["approvalSince"])).toEqual({});
+  });
+
+  it("slow_down なら間隔を 5 秒延ばす", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const c = new Controller(platform);
+    await startLogin(c);
+    server.slowDownNext = true;
+    await advance(3);
+    await vi.waitFor(() => expect(server.polls).toBe(1));
+    server.approvePendingLogins();
+    // 次の問い合わせは 8 秒後（3 秒＋5 秒）。3 秒では問い合わせない。
+    await advance(3);
+    expect(server.polls).toBe(1);
+    await advance(5);
+    await vi.waitFor(() => expect(server.polls).toBe(2));
+    await vi.waitFor(() => expect(c.view().status).toBe("selecting"));
+  });
+
+  it("拒否されたら待つのをやめ、知らせる", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const c = new Controller(platform);
+    await startLogin(c);
+    server.dropPendingLogins();
+    await advance(3);
+    const v = c.view();
+    expect(v.status).toBe("signedOut");
+    expect(v.notices).toContain(APPROVAL_EXPIRED);
+  });
+
+  it("復旧コードでもログインを終えられる", async () => {
+    const c = new Controller(platform);
+    await startLogin(c);
+    const wrong = await call(c, { type: "recoveryLogin", code: "ZZZZ-ZZZZ-ZZZZ-ZZZZ" });
+    expect(wrong).toMatchObject({ ok: false, error: "復旧コードが正しくありません。" });
+    expect(wrong.view.status).toBe("approving");
+    const right = await call(c, { type: "recoveryLogin", code: "AAAA-BBBB-CCCC-DDDD" });
+    expect(right.ok).toBe(true);
+    expect(right.view.status).toBe("selecting");
+  });
+
+  it("キャンセル・ロックで待つのをやめる", async () => {
+    const c = new Controller(platform);
+    await startLogin(c);
+    expect((await call(c, { type: "cancelApproval" })).view.status).toBe("signedOut");
+    await startLogin(c);
+    await c.onDeviceLocked();
+    expect(c.view().status).toBe("signedOut");
+  });
+
+  it("ほかのオリジンの承認の画面は開かない", async () => {
+    server.publicUrl = "https://serk.example.com";
+    const c = new Controller(platform);
+    const res = await startLogin(c);
+    expect(opened).toEqual([]);
+    // 開けないときも、承認の画面の URL を出す（利用者が自分で開く）。
+    expect(res.view.approval).toEqual({
+      userCode: "ABCD-EFGH",
+      canOpen: false,
+      pageUrl: "https://serk.example.com/login/approve",
+    });
+    await call(c, { type: "cancelApproval" });
+  });
+
+  it("承認のあとの続きの途中でキャンセルしたら、その結果を使わない", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const c = new Controller(platform);
+    await startLogin(c);
+    server.approvePendingLogins();
+    // 続きの処理（第 2 段のパラメータの読み込み）を止めておき、そのあいだにキャンセルする。
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      if (String(input).endsWith("/account/master-kdf")) await gate;
+      return realFetch(input, init);
+    });
+    await advance(3);
+    await vi.waitFor(() => expect(server.polls).toBe(1));
+    expect(c.view().status).toBe("approving");
+    await call(c, { type: "cancelApproval" });
+    release();
+    await vi.waitFor(() => expect(c.view().status).toBe("signedOut"));
+    expect(c.view().notices).toEqual([]);
+  });
+
+  it("service worker が承認を待つあいだに止まったら、起き直したときに知らせる", async () => {
+    const c = new Controller(platform);
+    await startLogin(c);
+    const restarted = new Controller(fakePlatform(platform.local, platform.session));
+    const res = await call(restarted, { type: "getState" });
+    expect(res.view.status).toBe("signedOut");
+    expect(res.view.notices).toContain(APPROVAL_INTERRUPTED);
+    await call(c, { type: "cancelApproval" });
   });
 });

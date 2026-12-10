@@ -16,7 +16,16 @@
  * 秘密の値（マスターパスワード、Secret Key、鍵、アイテムの値、トークン）は、ログ・エラーの文・
  * 応答に出さない。
  */
-import { ApiClient, ApiError, type ServerVault, type SessionTokens, type SyncPage } from "@web/api/client";
+import {
+  ApiClient,
+  ApiError,
+  type KdfParams,
+  type LoginResult,
+  type PendingLogin,
+  type ServerVault,
+  type SessionTokens,
+  type SyncPage,
+} from "@web/api/client";
 import { fromBase64Url, readJsonAndWipe, toBase64Url, utf8 } from "@web/lib/encoding";
 import { atLeast, costChecks } from "@web/vault/kdfPolicy";
 import { COST_LOWERED, COST_OUT_OF_RANGE, UserError, readMasterState } from "@web/vault/kdfState";
@@ -29,7 +38,7 @@ import { Autofill, type FillableItem, type ItemSource, type Pages } from "./auto
 import { loginValues } from "./autofill/match";
 import { ChromeKnownStorage } from "./knownStore";
 import type { CandidateView, ItemView, LoginRequest, Request, Response, Status, VaultView, View } from "./messages";
-import { normalizeServerUrl } from "./serverUrl";
+import { isApprovalPage, normalizeServerUrl } from "./serverUrl";
 import {
   AUTO_LOCK_CHOICES,
   LOCAL_ACCOUNT,
@@ -72,6 +81,8 @@ export type Platform = {
   newId?: () => string;
   /** 常駐エージェントのホストにつなぐ（`chrome.runtime.connectNative`。ADR 0014 の 6）。無ければつながない。 */
   connectNative?: () => NativePort;
+  /** 新しいタブで開く（`chrome.tabs.create`。2 段階認証の承認の画面、ADR 0015 の 3-2）。 */
+  openTab?: (url: string) => Promise<void>;
 };
 
 const NO_PAGES: Pages = {
@@ -98,6 +109,24 @@ const MAX_SCOPE_VAULTS = 100;
 
 export const LOCKED_IDLE = "操作が無いまま時間が経ったため、ロックしました。";
 export const LOCKED_DEVICE = "端末がロックされたため、ロックしました。";
+/** 承認を待つあいだに、拒否された・期限が切れた（ADR 0015 の 3-2）。 */
+export const APPROVAL_EXPIRED = "ログインが拒否されたか、有効期限が切れました。もう一度ログインしてください。";
+/** 承認を待つあいだに service worker が止まり、ログインを取りやめた。 */
+export const APPROVAL_INTERRUPTED = "拡張が再起動したため、ログインを取りやめました。もう一度ログインしてください。";
+/** 承認を待つ時間の上限（手元の経過時間。期限そのものはサーバが 410 で知らせる）。 */
+export const APPROVAL_WAIT_MS = 15 * 60 * 1000;
+/**
+ * 承認の問い合わせの間隔の上限（秒）。問い合わせのたびに拡張の API を呼んで service worker を起こしておくので、
+ * MV3 が止める 30 秒より短くする。
+ */
+const MAX_APPROVAL_INTERVAL_SECS = 25;
+/** サーバの間隔が読めないときの間隔（秒。RFC 8628 の既定）。 */
+const DEFAULT_APPROVAL_INTERVAL_SECS = 5;
+/**
+ * 承認を待っていることの印（`chrome.storage.session`）。問い合わせのたびに書き、拡張の API を呼ぶことで
+ * ポップアップを閉じても service worker を止めさせない。秘密の値は入れない。
+ */
+const SESSION_APPROVAL = "approvalSince";
 export const SESSION_EXPIRED = "セッションの期限が切れました。ログインし直してください。";
 export const WRONG_PASSWORD = "マスターパスワードか Secret Key が正しくありません。";
 export const KEY_ROTATED = "別の端末で Vault の鍵が変更されました。";
@@ -126,6 +155,43 @@ type Selecting = {
   /** ログインしたアカウントの確認済みの基準（確定するまで、今のアカウントの基準とは別に持つ）。 */
   known: OpenedKnown;
   timer: ReturnType<typeof setTimeout>;
+};
+
+/** Auth Key でログインしたあと、ログインを終えるのに要るもの（2 段階認証を待つあいだも持つ）。 */
+type SignIn = {
+  api: ApiClient;
+  fullTokens: Selecting["fullTokens"];
+  /** 鍵導出の第 1 段。終えるか取りやめたら消す。 */
+  stage: KdfFirstStage;
+  /** Secret Key のバイト列。終えるか取りやめたら 0 で埋める。 */
+  secretKey: Uint8Array;
+  serverUrl: string;
+  email: string;
+  kdf: KdfParams;
+  same: boolean;
+  prev: StoredAccount | null;
+  storeSecretKey: boolean;
+  reselect: boolean;
+  epoch: number;
+};
+
+/** 2 段階認証の承認を待っているログイン（ADR 0015 の 3-2）。service worker のメモリにだけ持つ。 */
+type Approving = {
+  signIn: SignIn;
+  pending: PendingLogin;
+  startedAt: number;
+  /** 問い合わせの間隔（秒）。 */
+  interval: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  /** 復旧コードを送っているあいだ。問い合わせの結果で取りやめない（送った復旧コードで保留中のログインが消える）。 */
+  recovering: boolean;
+  /**
+   * 承認されて、ログインの続き（`afterSignIn`）を行っているあいだ。終わるまで状態は `approving` のままにし、
+   * ポップアップに読み直しを続けさせる。取りやめても、鍵は続きの処理が終わってから消す。
+   */
+  completing: boolean;
+  /** 復旧コードを送っているあいだに、問い合わせで承認を受け取った（トークンは `api` に入っている）。 */
+  approvedByPoll: boolean;
 };
 
 type Revocation = { entry: PendingRevocation; accessToken: string; persist: boolean };
@@ -172,6 +238,17 @@ export function describeError(err: unknown, context: "login" | "other" = "other"
   return "エラーが発生しました。";
 }
 
+/** 表示してよい URL（http・https で、制御文字の無いもの）。でなければ `null`。 */
+function displayableUrl(url: string | null): string | null {
+  if (url === null || [...url].some((c) => c.charCodeAt(0) <= 0x20 || c.charCodeAt(0) === 0x7f)) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export class Controller {
   private readonly platform: Platform;
   private ready: Promise<void> | null = null;
@@ -199,6 +276,7 @@ export class Controller {
   private pendingSyncs = 0;
 
   private selecting: Selecting | null = null;
+  private approving: Approving | null = null;
   private notices: string[] = [];
   /** ロック・ログアウト・選び直しのたびに進める。途中の処理は、進んでいたら結果を捨てる。 */
   private epoch = 0;
@@ -263,7 +341,12 @@ export class Controller {
       await this.openKnown(this.account);
       this.api = this.makeApi(this.account);
     }
-    const s = await session.get([SESSION_UNLOCK, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE]);
+    const s = await session.get([SESSION_UNLOCK, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_APPROVAL]);
+    // 承認を待っているあいだに service worker が止まった。導出した鍵は持ち越せないので、取りやめたと知らせる。
+    if (s[SESSION_APPROVAL] !== undefined) {
+      await session.remove([SESSION_APPROVAL]);
+      this.addNotice(APPROVAL_INTERRUPTED);
+    }
     const unlock = parseUnlock(s[SESSION_UNLOCK]);
     const lastActiveAt = typeof s[SESSION_LAST_ACTIVE] === "number" ? s[SESSION_LAST_ACTIVE] : 0;
     const account = this.account;
@@ -336,6 +419,15 @@ export class Controller {
         case "select":
           await this.enqueue(() => this.commitSelection(req.vaultIds));
           break;
+        case "openApproval":
+          await this.openApproval();
+          break;
+        case "recoveryLogin":
+          await this.enqueue(() => this.recoveryLogin(req.code));
+          break;
+        case "cancelApproval":
+          this.endApproval(null);
+          break;
         case "cancelSelect":
           await this.cancelSelecting();
           break;
@@ -375,7 +467,8 @@ export class Controller {
       }
       return { ok: true, view: this.view() };
     } catch (err) {
-      return { ok: false, error: describeError(err, req.type === "login" ? "login" : "other"), view: this.view() };
+      const context = req.type === "login" || req.type === "recoveryLogin" ? "login" : "other";
+      return { ok: false, error: describeError(err, context), view: this.view() };
     }
   }
 
@@ -644,6 +737,7 @@ export class Controller {
 
   status(): Status {
     if (this.selecting) return "selecting";
+    if (this.approving) return "approving";
     if (!this.account) return "signedOut";
     if (this.account.refreshToken === null) return "needsLogin";
     return this.keyring ? "unlocked" : "locked";
@@ -680,8 +774,18 @@ export class Controller {
             state: this.vaultStates.get(id) ?? "needsUnlock",
           }))
         : [];
+    const approving = this.approving;
     return {
       status: this.status(),
+      approval: approving
+        ? {
+            userCode: approving.pending.user_code,
+            canOpen:
+              approving.pending.verification_uri_complete !== null &&
+              isApprovalPage(approving.signIn.serverUrl, approving.pending.verification_uri_complete),
+            pageUrl: displayableUrl(approving.pending.verification_uri),
+          }
+        : null,
       serverUrl: account?.serverUrl ?? null,
       email: account?.email ?? null,
       secretKeyStored: account?.secretKey != null,
@@ -756,23 +860,59 @@ export class Controller {
       },
     });
     let stage: KdfFirstStage | null = null;
-    let keyring: Keyring | null = null;
-    let loggedIn = false;
+    let handedOver = false;
     try {
       const kdf = await api.kdfParams(email);
       if (!costChecks().base(kdf)) throw new UserError(COST_OUT_OF_RANGE);
       stage = deriveFirstStage(req.password, secretKey, kdf);
       const auth = stage.take_auth_key();
+      let result: LoginResult;
       try {
-        const result = await api.login(email, toBase64Url(auth), this.platform.deviceName);
-        // パスキーを登録したアカウントの 2 つ目の要素（ADR 0015 の 3-2）は、拡張ではまだ扱わない。
-        if (result.kind !== "signedIn") throw new UserError("このアカウントは、拡張ではまだログインできません。");
+        result = await api.login(email, toBase64Url(auth), this.platform.deviceName);
       } finally {
         auth.fill(0);
       }
-      loggedIn = true;
+      const signIn: SignIn = {
+        api,
+        fullTokens,
+        stage,
+        secretKey,
+        serverUrl,
+        email,
+        kdf,
+        same,
+        prev,
+        storeSecretKey: req.storeSecretKey,
+        reselect: req.reselect,
+        epoch,
+      };
+      if (result.kind === "secondFactor") {
+        // パスキーを登録したアカウント：承認の画面をタブで開き、承認されるまで裏で問い合わせる。
+        this.check(epoch);
+        handedOver = true;
+        await this.startApproval(signIn, result.pending);
+        return;
+      }
+      await this.afterSignIn(signIn);
+    } finally {
+      if (!handedOver) {
+        stage?.clear();
+        stage?.free();
+        secretKey.fill(0);
+      }
+    }
+  }
+
+  /**
+   * Auth Key でログインしたあと（2 段階認証を通ったあと）の続き。第 2 段のパラメータを読み、常駐エージェント
+   * につなぐか、鍵束を作って Vault を選ぶ画面にする。失敗したら、受け取った普通のセッションを失効させる。
+   */
+  private async afterSignIn(signIn: SignIn): Promise<void> {
+    const { api, fullTokens, stage, secretKey, serverUrl, email, kdf, same, prev, epoch } = signIn;
+    let keyring: Keyring | null = null;
+    try {
       const master = await readMasterState(api);
-      if (same && prev.masterKdf !== null && (master.kdf === null || !atLeast(master.kdf, prev.masterKdf))) {
+      if (same && prev && prev.masterKdf !== null && (master.kdf === null || !atLeast(master.kdf, prev.masterKdf))) {
         throw new UserError(COST_LOWERED);
       }
       // Windows の常駐エージェントがあり、拡張に出す Vault をポリシーで決めていれば、つなぐ形にする（ADR 0014 の 2・6）
@@ -794,10 +934,10 @@ export class Controller {
         email,
         kdf,
         masterKdf: master.kdf,
-        secretKey: req.storeSecretKey ? Array.from(secretKey) : null,
-        refreshToken: same ? prev.refreshToken : null,
-        sessionId: same ? prev.sessionId : null,
-        vaultIds: same ? [...prev.vaultIds] : [],
+        secretKey: signIn.storeSecretKey ? Array.from(secretKey) : null,
+        refreshToken: same && prev ? prev.refreshToken : null,
+        sessionId: same && prev ? prev.sessionId : null,
+        vaultIds: same && prev ? [...prev.vaultIds] : [],
       };
       const knownState = await this.knownOf(account);
       const known = knownState.known;
@@ -822,19 +962,164 @@ export class Controller {
       this.selecting = selecting;
       // 選び直しでなく、選んである Vault がすべて開けたら、選ぶ画面を出さずに発行し直す
       // （リフレッシュトークンが失効したあとのログイン）。
-      if (!req.reselect && account.vaultIds.length > 0 && account.vaultIds.every((id) => opened.has(id))) {
+      if (!signIn.reselect && account.vaultIds.length > 0 && account.vaultIds.every((id) => opened.has(id))) {
         await this.commitSelection(account.vaultIds);
       }
     } catch (err) {
       keyring?.clear();
       keyring?.free();
-      if (loggedIn && this.selecting?.api !== api) await this.discardSession(serverUrl, api, fullTokens.current, false);
+      if (this.selecting?.api !== api) await this.discardSession(serverUrl, api, fullTokens.current, false);
       throw err;
-    } finally {
-      stage?.clear();
-      stage?.free();
-      secretKey.fill(0);
     }
+  }
+
+  // ---- 2 段階認証の承認（ADR 0015 の 3-2） ----
+
+  /**
+   * 承認を待ち始める。承認の画面を新しいタブで開き、サーバの間隔で問い合わせる。待つあいだは、導出した
+   * 鍵を service worker のメモリに置く。ポップアップを閉じても待ちは続き、service worker が止まったら
+   * 取りやめになる（鍵を持ち越せないため。保留中のログインはサーバで期限切れになる）。
+   */
+  private async startApproval(signIn: SignIn, pending: PendingLogin): Promise<void> {
+    this.endApproval(null);
+    const approving: Approving = {
+      signIn,
+      pending,
+      startedAt: this.platform.now(),
+      interval: Number.isFinite(pending.interval)
+        ? Math.min(Math.max(pending.interval, 1), MAX_APPROVAL_INTERVAL_SECS)
+        : DEFAULT_APPROVAL_INTERVAL_SECS,
+      timer: null,
+      recovering: false,
+      completing: false,
+      approvedByPoll: false,
+    };
+    this.approving = approving;
+    // 待っていることの印（service worker が止まって起き直したときに、取りやめたと知らせるため）。
+    await this.platform.session.set({ [SESSION_APPROVAL]: this.platform.now() }).catch(() => undefined);
+    await this.openApproval();
+    this.scheduleApproval(approving);
+  }
+
+  /** 承認の画面をタブで開く。ログイン先のサーバの承認の画面のときだけ開く（`isApprovalPage`）。 */
+  private async openApproval(): Promise<void> {
+    const approving = this.approving;
+    if (!approving) throw new UserError("ログインし直してください。");
+    const url = approving.pending.verification_uri_complete;
+    if (url === null || !isApprovalPage(approving.signIn.serverUrl, url) || !this.platform.openTab) return;
+    await this.platform.openTab(url).catch(() => undefined);
+  }
+
+  private scheduleApproval(approving: Approving): void {
+    approving.timer = setTimeout(() => void this.pollApproval(approving), approving.interval * 1000);
+  }
+
+  /** 承認を 1 回問い合わせる。通信の失敗とサーバの 5xx は、次の間隔で問い合わせ直す。 */
+  private async pollApproval(approving: Approving): Promise<void> {
+    approving.timer = null;
+    if (this.approving !== approving || approving.recovering || approving.completing) return;
+    if (this.platform.now() - approving.startedAt >= APPROVAL_WAIT_MS) {
+      this.endApproval(APPROVAL_EXPIRED);
+      return;
+    }
+    let outcome: "pending" | "slowDown" | "approved";
+    try {
+      outcome = await approving.signIn.api.pollLogin(approving.pending);
+    } catch (err) {
+      if (this.approving !== approving || approving.recovering) return;
+      if (err instanceof ApiError && err.status < 500) {
+        this.endApproval(err.status === 410 ? APPROVAL_EXPIRED : describeError(err, "login"));
+        return;
+      }
+      outcome = "pending";
+    }
+    if (outcome === "approved") {
+      if (approving.recovering) {
+        // 復旧コードの処理が、410 を受けたあとにこの承認で続きを行う。
+        approving.approvedByPoll = true;
+        return;
+      }
+      await this.enqueue(() => this.completeApproval(approving)).catch((err: unknown) => {
+        // 利用者が取りやめた・ロックした（`Cancelled`）なら、知らせは出さない。
+        if (!(err instanceof Cancelled)) this.addNotice(describeError(err, "login"));
+      });
+      return;
+    }
+    if (this.approving !== approving || approving.recovering) return;
+    if (outcome === "slowDown") approving.interval = Math.min(approving.interval + 5, MAX_APPROVAL_INTERVAL_SECS);
+    // 拡張の API を呼び、ポップアップを閉じていても service worker を止めさせない。
+    await this.platform.session.set({ [SESSION_APPROVAL]: this.platform.now() }).catch(() => undefined);
+    if (this.approving === approving && approving.timer === null) this.scheduleApproval(approving);
+  }
+
+  /** 承認された（または復旧コードで通った）。ログインの続きを行う。 */
+  private async completeApproval(approving: Approving): Promise<void> {
+    const { signIn } = approving;
+    if (this.approving !== approving) {
+      // 取りやめたあとに承認が届いた。受け取ったセッションは使わずに失効させる。
+      await this.discardSession(signIn.serverUrl, signIn.api, signIn.fullTokens.current, false);
+      return;
+    }
+    if (approving.timer) clearTimeout(approving.timer);
+    approving.timer = null;
+    approving.completing = true;
+    try {
+      await this.afterSignIn({ ...signIn, epoch: this.epoch });
+    } finally {
+      if (this.approving === approving) this.approving = null;
+      signIn.stage.clear();
+      signIn.stage.free();
+      signIn.secretKey.fill(0);
+      await this.platform.session.remove([SESSION_APPROVAL]).catch(() => undefined);
+    }
+  }
+
+  /** 復旧コードでログインを終える（コードはポップアップで聞く。ADR 0015 の 5）。 */
+  private async recoveryLogin(code: string): Promise<void> {
+    const approving = this.approving;
+    if (!approving || approving.completing) throw new UserError("ログインし直してください。");
+    const trimmed = code.trim();
+    if (trimmed === "") throw new UserError("復旧コードを入力してください。");
+    if (approving.timer) clearTimeout(approving.timer);
+    approving.timer = null;
+    approving.recovering = true;
+    try {
+      await approving.signIn.api.recoveryLogin(approving.pending, trimmed);
+    } catch (err) {
+      approving.recovering = false;
+      // 送っているあいだに、問い合わせで承認を受け取っていた（保留中のログインはもう無い）。
+      if (approving.approvedByPoll && this.approving === approving) {
+        await this.completeApproval(approving);
+        return;
+      }
+      if (err instanceof ApiError && (err.status === 410 || err.status === 429)) {
+        this.endApproval(null);
+        throw new UserError(err.status === 410 ? APPROVAL_EXPIRED : describeError(err, "login"));
+      }
+      if (this.approving === approving) this.scheduleApproval(approving);
+      if (err instanceof ApiError && err.status === 403) throw new UserError("復旧コードが正しくありません。");
+      throw err;
+    }
+    await this.completeApproval(approving);
+  }
+
+  /** 承認を待つのをやめ、導出した鍵を消す。`notice` があればポップアップに出す。 */
+  private endApproval(notice: string | null): void {
+    const approving = this.approving;
+    if (!approving) return;
+    this.approving = null;
+    if (approving.timer) clearTimeout(approving.timer);
+    // 続きの処理の途中なら、世代を進めて結果を使わせない（受け取った普通のセッションは続きの処理が失効させる）。
+    // 鍵は、その処理が終わってから消す。
+    if (approving.completing) {
+      this.epoch += 1;
+      return;
+    }
+    approving.signIn.stage.clear();
+    approving.signIn.stage.free();
+    approving.signIn.secretKey.fill(0);
+    void this.platform.session.remove([SESSION_APPROVAL]).catch(() => undefined);
+    if (notice) this.addNotice(notice);
   }
 
   /** 選んだ Vault で拡張用のセッションを発行し、解錠した状態にする。 */
@@ -1168,6 +1453,8 @@ export class Controller {
     this.resetUnlocked();
     // 選ぶ画面の鍵はすぐ捨てる。普通のセッションのログアウトは、鍵を消すのを待たせない。
     void this.cancelSelecting();
+    // 承認を待っているログインも取りやめ、導出した鍵を消す。
+    this.endApproval(null);
     this.notices = reason ? [reason] : [];
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
