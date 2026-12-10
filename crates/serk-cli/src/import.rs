@@ -53,6 +53,7 @@ use crate::items::{self, KIND_LOGIN};
 use crate::session::{self, Ctx};
 
 pub mod onepassword;
+pub mod rewrite;
 mod zip;
 
 /// 確認済みの版番号を、まとめて保存する件数。
@@ -207,6 +208,37 @@ pub(crate) struct Planned {
     pub payload: ItemPayload,
     /// 取り込み元の参照（`op://…`）と、それが指すフィールドの名前。
     pub refs: Vec<(Secret, Secret)>,
+    /// 参照を組み立てられなかったフィールドの理由。
+    pub ref_dropped: Vec<RefDrop>,
+}
+
+/// 対応表に載せなかった参照の理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefDrop {
+    /// 1PUX の名前に、1Password の参照に書けない文字がある（1Password では ID で指す）。
+    PuxCharacters,
+    /// 1PUX の名前の前後に空白がある。
+    PuxSpaces,
+    /// 1PUX の名前が無い。
+    PuxUnnamed,
+    /// フィールドの名前が `serk://` の参照に使えない。
+    Field,
+    /// 元の参照にタブか改行がある（対応表の 1 行に書けない）。
+    Control,
+}
+
+impl RefDrop {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::PuxCharacters => {
+                "1Password の参照に書けない文字（英数字・空白・`-`・`_`・`.` 以外）が名前にあります。1Password ではこの参照を ID で書くので、1PUX の名前からは作れません"
+            }
+            Self::PuxSpaces => "名前の前後に空白があります",
+            Self::PuxUnnamed => "名前の無い保管庫・アイテム・フィールドです",
+            Self::Field => "フィールドの名前が serk:// の参照に使えない形です",
+            Self::Control => "元の参照にタブか改行があります",
+        }
+    }
 }
 
 /// アイテムごとの「取り込めなかった」「注意」の 1 行。
@@ -401,6 +433,7 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
             folder,
             payload,
             refs: Vec::new(),
+            ref_dropped: Vec::new(),
         });
     }
     out.folders = folder_list.into_iter().map(|(_, n)| n).collect();
@@ -785,9 +818,39 @@ pub(crate) struct RefTable {
     /// 取り込もうとしたアイテムの元の参照のすべて（作らなかったアイテムの分も含む）。参照が 1 つの
     /// アイテムに決まるかを、作った結果と関係なく確かめるため。
     pub sources: Vec<Secret>,
+    /// 作ったアイテムのうち、対応表に載せなかった参照の理由と数。
+    pub dropped: Vec<(RefDrop, usize)>,
+    /// `serk://` の参照に、名前ではなく ID を使った Vault（Vault の名前、理由）。
+    pub vault_ids: Vec<(String, &'static str)>,
 }
 
 impl RefTable {
+    /// 対応表に残った行のうち、SSH 鍵の形式を指定しない参照で、形式を指定した参照と同じフィールドに
+    /// 対応させた数。
+    pub fn ssh_plain(&self) -> usize {
+        let lines: HashMap<&str, &str> = self
+            .text
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .collect();
+        lines
+            .iter()
+            .filter(|(from, to)| {
+                !from.contains('?')
+                    && lines
+                        .get(format!("{from}?ssh-format=openssh").as_str())
+                        .is_some_and(|t| t == *to)
+            })
+            .count()
+    }
+
+    fn drop_one(&mut self, reason: RefDrop) {
+        match self.dropped.iter_mut().find(|(r, _)| *r == reason) {
+            Some((_, n)) => *n += 1,
+            None => self.dropped.push((reason, 1)),
+        }
+    }
+
     /// 同じ `op://` の参照が 2 つ以上のアイテム（作らなかったものを含む）を指していれば、その行を
     /// 外し、外した行の数を返す（同じ名前の保管庫やアイテムがあると、参照から取り込み先が 1 つに
     /// 決まらないため）。
@@ -966,15 +1029,35 @@ pub(crate) fn run(
                 .sources
                 .extend(item.refs.iter().map(|(from, _)| from.clone()));
         }
-        let vault_segment = if unique_label && segment(&label, crate::uri::Segment::Vault) {
+        let named = segment(&label, crate::uri::Segment::Vault);
+        let vault_segment = if unique_label && named {
             label.as_str()
         } else {
+            let reason = if named {
+                "同じ名前の Vault があるので、serk:// の参照に Vault の ID を使いました"
+            } else {
+                "Vault の名前が serk:// の参照に使えない形なので、Vault の ID を使いました"
+            };
+            let any_refs = planned_items
+                .iter()
+                .zip(&mapped)
+                .any(|(item, m)| *m && !item.refs.is_empty());
+            if any_refs && !table.vault_ids.iter().any(|(l, _)| *l == label) {
+                table.vault_ids.push((label.clone(), reason));
+            }
             v.id.as_str()
         };
         for (item, _) in planned_items.iter().zip(&mapped).filter(|(_, m)| **m) {
+            for reason in &item.ref_dropped {
+                table.drop_one(*reason);
+            }
             for (from, field) in &item.refs {
-                if !segment(field, crate::uri::Segment::Field) || from.contains(['\t', '\n', '\r'])
-                {
+                if !segment(field, crate::uri::Segment::Field) {
+                    table.drop_one(RefDrop::Field);
+                    continue;
+                }
+                if from.contains(['\t', '\n', '\r']) {
+                    table.drop_one(RefDrop::Control);
                     continue;
                 }
                 use std::fmt::Write as _;
@@ -1233,6 +1316,7 @@ mod tests {
                 folder: None,
                 payload: ItemPayload::new("login", String::new()),
                 refs: Vec::new(),
+                ref_dropped: Vec::new(),
             })
             .collect();
         assign_titles(&mut items);

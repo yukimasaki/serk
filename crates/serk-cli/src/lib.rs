@@ -388,6 +388,25 @@ pub enum ImportCommand {
         #[arg(long)]
         json: bool,
     },
+    /// ファイルの `op://` の参照を、対応表（`--ref-map`）の `serk://` の参照に置き換える。
+    ///
+    /// `.env` の値と、テンプレートの `{{ op://… }}` のうち、対応表と同じ参照だけを置き換える。
+    /// 出すのは件数と、`op://` が残っている行の番号だけ。
+    #[command(name = "rewrite-refs")]
+    RewriteRefs {
+        /// 書き換えるファイル（`.env`、テンプレートなど）。
+        #[arg(required = true, value_name = "ファイル")]
+        files: Vec<PathBuf>,
+        /// 対応表（`serk import 1password --ref-map` で書き出したファイル）。
+        #[arg(long, value_name = "ファイル")]
+        ref_map: PathBuf,
+        /// 書き換えずに、件数と残る行だけを出す。
+        #[arg(long)]
+        dry_run: bool,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -524,6 +543,7 @@ fn describe(cmd: &Command) -> String {
         Command::Import(ImportCommand::Env { title, .. }) => format!("import env {title}"),
         Command::Import(ImportCommand::Bitwarden { .. }) => "import bitwarden".to_owned(),
         Command::Import(ImportCommand::OnePassword { .. }) => "import 1password".to_owned(),
+        Command::Import(ImportCommand::RewriteRefs { .. }) => "import rewrite-refs".to_owned(),
         Command::Read(a) => format!("read {}", a.reference),
         Command::Run(a) => {
             // 子のコマンドの引数には何が入るか分からないので、プログラム名だけを出す。
@@ -631,6 +651,12 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             ref_map.as_deref(),
             json,
         )?,
+        Command::Import(ImportCommand::RewriteRefs {
+            files,
+            ref_map,
+            dry_run,
+            json,
+        }) => import::rewrite::rewrite_refs(&files, &ref_map, dry_run, json)?,
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
         Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
         Command::Inject(a) => exec::inject(

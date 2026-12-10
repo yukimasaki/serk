@@ -37,37 +37,67 @@ enum EnvValue {
     Literal(String),
 }
 
+/// `--env-file` の 1 行の誤り（値を含めないので、行の番号と合わせて出す）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnvLineError {
+    /// `KEY=VALUE` の形ではない。
+    Form,
+    /// 変数名が不正。
+    Name,
+}
+
+/// `--env-file` の 1 行を読み、変数名と、値（両端の引用符を外したもの）の行の中での位置を返す。
+/// 空行と `#` で始まる行は `None`。`serk import rewrite-refs` も、この読み方で値を探す。
+pub(crate) fn env_line(line: &str) -> Result<Option<(&str, std::ops::Range<usize>)>, EnvLineError> {
+    let lead = line.len() - line.trim_start().len();
+    let body = line.trim();
+    if body.is_empty() || body.starts_with('#') {
+        return Ok(None);
+    }
+    let (body, offset) = match body.strip_prefix("export ") {
+        Some(rest) => (rest, lead + "export ".len()),
+        None => (body, lead),
+    };
+    let (key, raw) = body.split_once('=').ok_or(EnvLineError::Form)?;
+    let key = key.trim();
+    if !is_var_name(key) {
+        return Err(EnvLineError::Name);
+    }
+    let value_lead = raw.len() - raw.trim_start().len();
+    let value = raw.trim();
+    let start = offset + body.len() - raw.len() + value_lead;
+    let mut range = start..start + value.len();
+    if ['"', '\''].iter().any(|q| {
+        value
+            .strip_prefix(*q)
+            .and_then(|v| v.strip_suffix(*q))
+            .is_some()
+    }) {
+        range = range.start + 1..range.end - 1;
+    }
+    Ok(Some((key, range)))
+}
+
 /// `--env-file` を読む（`KEY=VALUE`。`#` で始まる行と空行は飛ばす。値は引用符で囲んでもよい）。
 fn parse_env_file(path: &Path) -> anyhow::Result<Vec<(String, EnvValue)>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("{} を読めません", path.display()))?;
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line);
         // 値は秘密を含みうるので、エラーには行番号だけを出す。
-        let (key, value) = line.split_once('=').with_context(|| {
-            format!(
+        let (key, range) = match env_line(line) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(EnvLineError::Form) => anyhow::bail!(
                 "{}:{} は KEY=VALUE の形ではありません",
                 path.display(),
                 n + 1
-            )
-        })?;
-        let key = key.trim();
-        anyhow::ensure!(
-            is_var_name(key),
-            "{}:{} の変数名が不正です",
-            path.display(),
-            n + 1
-        );
-        let value = value.trim();
-        let value = ['"', '\'']
-            .iter()
-            .find_map(|q| value.strip_prefix(*q).and_then(|v| v.strip_suffix(*q)))
-            .unwrap_or(value);
+            ),
+            Err(EnvLineError::Name) => {
+                anyhow::bail!("{}:{} の変数名が不正です", path.display(), n + 1)
+            }
+        };
+        let value = &line[range];
         let parsed = if value.starts_with(SCHEME) {
             EnvValue::Ref(
                 value
