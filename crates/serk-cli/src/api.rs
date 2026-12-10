@@ -1237,6 +1237,18 @@ impl<'a> Authed<'a> {
         Ok(Self::json::<Switched>(&res, "master-kdf")?.master_key_generation)
     }
 
+    /// テストだけ：Vault を消す（`DELETE /vaults/{id}`。ほかのクライアントが消した、の代わり）。
+    #[cfg(test)]
+    pub fn delete_vault(&mut self, id: &str, version: i64, sync_cursor: i64) -> ApiResult<()> {
+        self.send(
+            Method::Delete,
+            &format!("/vaults/{id}?sync_cursor={sync_cursor}"),
+            Some(version),
+            None,
+        )?;
+        Ok(())
+    }
+
     /// テストだけ：本文をそのまま送って、鍵の階層を版 2 に切り替える（ほかのクライアントの切り替えの
     /// 代わり）。新しい Master Key の世代を返す。
     #[cfg(test)]

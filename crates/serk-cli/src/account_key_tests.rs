@@ -536,3 +536,229 @@ fn agent_mode_unlock_switches_to_v2() {
     assert!(account.agent.unwrap().stale_vaults(&cache).is_empty());
     assert_eq!(cache.vaults.len(), items.len());
 }
+
+/// サーバの目標が、サーバの今のコストか手元に控えた今のコストより低ければ、版 2 に切り替えない
+/// （第 2 段を下げない。テストのサーバは目標を下げて起動できないので、応答を作って確かめる）。
+#[test]
+fn lower_target_does_not_switch_to_v2() {
+    let Some(f) = fixture(false) else { return };
+    two_vaults(&f);
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    let account = f.home.account().unwrap();
+    let state = server_state(&f.home);
+    assert_eq!(
+        state.master_kdf.as_ref().unwrap().memory_kib,
+        TARGET.memory_kib
+    );
+    let cost = |memory_kib| crate::api::CostDto {
+        memory_kib,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let lower = MasterKdfState {
+        master_kdf_target: Some(cost(64)),
+        ..state.clone()
+    };
+    assert!(
+        key_hierarchy::target_cost(&lower, &account)
+            .unwrap()
+            .is_none()
+    );
+    // サーバが今のコストを返さなくても、手元に控えたコストより低ければ切り替えない。
+    let hidden = MasterKdfState {
+        master_kdf: None,
+        ..lower
+    };
+    assert!(
+        key_hierarchy::target_cost(&hidden, &account)
+            .unwrap()
+            .is_none()
+    );
+    let higher = MasterKdfState {
+        master_kdf_target: Some(cost(256)),
+        ..state
+    };
+    assert_eq!(
+        key_hierarchy::target_cost(&higher, &account)
+            .unwrap()
+            .unwrap()
+            .memory_kib,
+        256
+    );
+}
+
+/// 作り直しの確定の応答が届かなくても、サーバの今の Account Key が保留の ID なら確定として済ませる。
+#[test]
+fn lost_finalize_response_is_taken_from_the_server() {
+    let Some((f, items)) = v2_fixture() else {
+        return;
+    };
+    let old = current_account_key(&f, 1);
+    account::LOSE_FINALIZE.with(|c| c.set(1));
+    let r = account::rotate_key(&ctx(&f, &[PASSWORD], false), false);
+    account::LOSE_FINALIZE.with(|c| c.set(0));
+    r.unwrap();
+    assert_rotated(&f, &old, 2);
+    assert_eq!(f.home.account().unwrap().finalizing_account_key_id, None);
+    assert_readable(&ctx(&f, &[], false), &items);
+}
+
+/// 確定の応答も、状態の取り直しも届かなかったときは、確定した ID の控えから、次の実行で作り直しを
+/// 始め直さずに、同期と手元の鍵の更新だけを済ませる。
+#[test]
+fn lost_finalize_and_refresh_is_finished_on_the_next_run() {
+    let Some((f, items)) = v2_fixture() else {
+        return;
+    };
+    let old = current_account_key(&f, 1);
+    account::LOSE_FINALIZE.with(|c| c.set(2));
+    let r = account::rotate_key(&ctx(&f, &[PASSWORD], false), false);
+    account::LOSE_FINALIZE.with(|c| c.set(0));
+    assert!(r.is_err());
+    let finalized = server_state(&f.home).account_key_id.unwrap();
+    assert_eq!(
+        f.home
+            .account()
+            .unwrap()
+            .finalizing_account_key_id
+            .as_deref(),
+        Some(finalized.as_str())
+    );
+
+    account::rotate_key(&ctx(&f, &[PASSWORD], false), false).unwrap();
+    assert_rotated(&f, &old, 2);
+    let state = server_state(&f.home);
+    assert_eq!(state.account_key_id.as_deref(), Some(finalized.as_str()));
+    assert_eq!(f.home.account().unwrap().finalizing_account_key_id, None);
+    assert_readable(&ctx(&f, &[], false), &items);
+    session::lock(&ctx(&f, &[], true)).unwrap();
+    session::unlock(&ctx(&f, &[PASSWORD], true), 300, false).unwrap();
+    assert_readable(&ctx(&f, &[], true), &items);
+}
+
+/// エージェントの方式では、作り直しの Vault ごとのローテーションを、書き込みとして承認させる。拒否
+/// されたら止め、承認されれば続きから行う。
+#[test]
+fn agent_mode_rotation_asks_for_approval_per_vault() {
+    let Some((mut f, items)) = v2_fixture() else {
+        return;
+    };
+    let old = current_account_key(&f, 1);
+    let fake = f.use_fake_agent();
+    fake.deny(true);
+    let err = account::rotate_key(&ctx(&f, &[PASSWORD], false), false).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("承認されませんでした"),
+        "{err:#}"
+    );
+    assert!(
+        f.home
+            .load_cache()
+            .unwrap()
+            .vaults
+            .values()
+            .all(|v| v.account_key_id.as_deref() == Some(old.0.as_str())),
+        "拒否されたら Vault をローテーションしない"
+    );
+    fake.deny(false);
+    fake.clear_log();
+    account::rotate_key(&ctx(&f, &[PASSWORD], false), false).unwrap();
+    let approvals = fake
+        .log()
+        .iter()
+        .filter(|l| l.starts_with("authorize"))
+        .count();
+    assert_eq!(approvals, items.len());
+    assert_rotated(&f, &old, 2);
+}
+
+/// 保留の Account Key に切り替えた唯一の Vault をほかの端末が消し、作り直しを取りやめて同じ世代で始め
+/// 直しても、消す前のキャッシュが残る端末は同期でき、続きから作り直しを終えられる。古い保留の鍵の
+/// 控えは、削除を当てたキャッシュを保存するまで残す。
+#[test]
+fn restarted_rotation_after_deleting_the_moved_vault_keeps_syncing() {
+    let Some((f, items)) = v2_fixture() else {
+        return;
+    };
+    let old = current_account_key(&f, 1);
+    account::STOP_ROTATION_AFTER.with(|c| c.set(Some(1)));
+    assert!(account::rotate_key(&ctx(&f, &[PASSWORD], false), false).is_err());
+    account::STOP_ROTATION_AFTER.with(|c| c.set(None));
+    let p1 = server_state(&f.home).pending_account_key_id.unwrap();
+    let cache = f.home.load_cache().unwrap();
+    let moved = cache
+        .vaults
+        .values()
+        .find(|v| v.account_key_id.as_deref() == Some(p1.as_str()))
+        .unwrap()
+        .clone();
+    let (kept_vault, kept_item) = items
+        .iter()
+        .find(|(vid, _)| *vid != moved.id)
+        .unwrap()
+        .clone();
+    let kept_name = if kept_vault == items[0].0 {
+        "dev"
+    } else {
+        "ops"
+    };
+
+    // 端末 B：ログインし、切り替えた Vault を消し、取りやめて始め直す（Vault は切り替えない）。
+    let sk = f.sk_text();
+    let b = device(&f, "b", &[PASSWORD, &sk]);
+    session::login(&b, args(&f.server.url)).unwrap();
+    let b_moved = b.home.load_cache().unwrap().vaults[&moved.id].clone();
+    session::with_api(&b.home, &b.home.account().unwrap(), |api| {
+        api.delete_vault(&b_moved.id, b_moved.version, b_moved.sync_cursor)
+    })
+    .unwrap();
+    account::rotate_key(&device(&f, "b", &[]), true).unwrap();
+    account::STOP_ROTATION_AFTER.with(|c| c.set(Some(0)));
+    assert!(account::rotate_key(&device(&f, "b", &[PASSWORD]), false).is_err());
+    account::STOP_ROTATION_AFTER.with(|c| c.set(None));
+    let p2 = server_state(&b.home).pending_account_key_id.unwrap();
+    assert_ne!(p1, p2);
+
+    // 端末 A：B の開始でセッションが失効したので、キャッシュを残したままセッションだけ取り直す。
+    let account = f.home.account().unwrap();
+    let auth = session::auth_key_b64(&first_stage(&f, &account)).unwrap();
+    let crate::api::LoginOutcome::Signed(s) = crate::api::Client::new(&f.server.url)
+        .login(EMAIL, &auth, "test")
+        .unwrap()
+    else {
+        panic!("パスキーの無いアカウントのログインで 202 が返った");
+    };
+    f.home.save_session(&s).unwrap();
+
+    // 消す前のキャッシュのまま状態を取り込める。古い保留の鍵は、キャッシュが使うので控えに残す。
+    crate::masterkdf::reconcile(&f.home, &server_state(&f.home)).unwrap();
+    let newest = f.home.account().unwrap().newest_known();
+    assert_eq!(newest.pending_account_key_id.as_deref(), Some(p2.as_str()));
+    assert_eq!(newest.retired_account_keys.len(), 1);
+    assert_eq!(newest.retired_account_keys[0].id, p1);
+    // 同期で削除を当てたキャッシュを保存したら、古い保留の鍵の控えを消す。
+    session::sync_now(&f.home, &f.home.account().unwrap()).unwrap();
+    assert!(
+        f.home
+            .account()
+            .unwrap()
+            .newest_known()
+            .retired_account_keys
+            .is_empty()
+    );
+    assert_eq!(
+        read_title(&ctx(&f, &[], false), kept_name, &kept_item).unwrap(),
+        kept_name
+    );
+
+    // 続きから作り直しを終えられる。
+    account::rotate_key(&ctx(&f, &[PASSWORD], false), false).unwrap();
+    let state = server_state(&f.home);
+    assert_eq!(state.account_key_id.as_deref(), Some(p2.as_str()));
+    assert_eq!(state.pending_account_key_id, None);
+    assert_ne!(p2, old.0);
+    assert_eq!(
+        read_title(&ctx(&f, &[], false), kept_name, &kept_item).unwrap(),
+        kept_name
+    );
+}
