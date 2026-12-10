@@ -1,0 +1,97 @@
+# serk-server をコンテナで動かす
+
+リポジトリ直下の `Dockerfile` は、WebUI（`web/dist`）を埋め込んだ `serk-server` のイメージを作る。
+
+```bash
+git archive --format=tar HEAD | docker build -t serk-server -
+```
+
+`git archive` で、コミット済みのファイルだけをビルドに送る。チェックアウトに置いた DB・鍵・下書き（`web/public/` に置いたファイルは
+WebUI としてそのまま配信される）をビルダーに送らないため。チェックアウトをそのままコンテキストにして（`docker build .`）ビルドしない。`.dockerignore` は、まちがえて渡したときの守り。
+
+- ビルドの段で、`serk-wasm`・WebUI・第三者ライセンスの一覧（`server` のプロファイル）を作り、`serk-server` を release でビルドする
+- 実行の段は `gcr.io/distroless/cc-debian12:nonroot`。シェルも `curl` も入らない。`nonroot`（uid 65532）で動く
+- `docker stop` では SIGINT を送る（`STOPSIGNAL`）。serk-server は処理中の要求を終えてから止まる
+- serk の `LICENSE` は `/usr/share/doc/serk/LICENSE`、第三者ライセンスの一覧は WebUI の `/THIRD-PARTY-NOTICES.txt`
+- 遅い PC に置くときは、別の PC でビルドしてから `docker save serk-server | ssh <ホスト> docker load` で運べばよい
+
+## 置き方
+
+serk-server は TLS を終端しない。必ず TLS 終端プロキシ（リバースプロキシ、Cloudflare Tunnel など）の背後に置き、
+コンテナのポートをホストや外へ直接公開しない。
+
+```yaml
+services:
+  serk:
+    image: serk-server
+    container_name: serk
+    restart: always
+    # バインドマウントのフォルダの持ち主に合わせる（名前付きボリュームなら要らない）
+    user: "1000:1000"
+    volumes:
+      - ./serk-data:/data
+    environment:
+      - SERK_BEHIND_TLS_PROXY=1
+      - SERK_SIGNUPS_ALLOWED=false   # 登録は閉じて起動する（下の「登録は、既定では…」）
+    networks:
+      - proxy-net   # プロキシと同じネットワーク。ports は書かない
+
+networks:
+  proxy-net:
+    external: true  # プロキシのコンテナも、このネットワークにつなぐ
+```
+
+バインドマウントのフォルダは、最初に起動する前に、`user` に書いた uid の持ち物で作っておく。
+無いまま起動すると Docker が root の持ち物で作り、サーバが DB を作れずに止まる。
+
+```bash
+mkdir -m 700 serk-data
+```
+
+プロキシからは `http://serk:8080` に転送し、外には `https://serk.example.com` のように HTTPS で出す。
+
+## 設定（環境変数）
+
+| 変数 | イメージの既定 | 意味 |
+|---|---|---|
+| `SERK_BIND` | `0.0.0.0:8080` | 待ち受けのアドレス |
+| `SERK_BEHIND_TLS_PROXY` | （無し） | `1` で、ループバック以外での待ち受けを許す。**イメージには入れていない。** 付けないと起動しない（平文の HTTP で外へ公開する事故を防ぐため） |
+| `SERK_DATABASE_URL` | `sqlite:///data/serk.db?mode=rwc` | DB。`/data` をボリュームにする |
+| `SERK_MAX_CONCURRENT_KDF` | `4` | 登録・ログインの鍵の検証（Argon2id）を同時に計算する数。コアの少ない PC では下げる |
+| `SERK_KDF_MEMORY_BUDGET_MIB` | `1024` | 鍵の検証の作業領域に使ってよいメモリの合計 |
+| `SERK_KDF_TARGET` | （無し） | 鍵導出の第 2 段の目標のコスト（ADR 0012） |
+| `SERK_ITEM_REVISION_LIMIT` | `20` | アイテムごとの履歴の世代数 |
+| `SERK_TRASH_RETENTION_DAYS` | `30` | ゴミ箱の保持日数（`0` で自動削除しない） |
+| `SERK_TOMBSTONE_RETENTION_DAYS` | `90` | 差分同期の削除記録の保持日数 |
+| `SERK_SIGNUPS_ALLOWED` | `true` | `false` で、アカウントの登録（`/api/v1/auth/register` と `/api/v1/auth/registration-params`）を 403 `registration_closed` で断る。登録済みのアカウントのログインは変わらない |
+| `RUST_LOG` | `info` | ログの量 |
+
+公開する URL は、サーバには設定しない。WebUI は開いたページと同じオリジンの API を使い、CLI は `serk` の設定で
+サーバの URL（例 `https://serk.example.com`）を持つ。
+
+**登録は、既定では誰にでも開いている。** 開いたまま外へ公開すると、URL を知っている人なら誰でもアカウントを作れ、
+あとで登録を閉じても、作られたアカウントはログインできる。外へ公開するサーバは、次の順で動かす。
+
+1. `SERK_SIGNUPS_ALLOWED=false` で起動してから、プロキシで外へ公開する
+2. 使う人のアカウントを作るときだけ、`true` にしてコンテナを作り直す（できればプロキシで接続元も絞る）
+3. 登録が済んだらすぐ `false` に戻し、`/api/v1/auth/registration-params` が 403 `registration_closed` を返すことを確かめる
+4. DB の `users` テーブルに、作ったアカウントだけがあることを確かめる
+
+## データとバックアップ
+
+データは `/data/serk.db`（SQLite、WAL、0600）1 つだけ。サーバ固有の秘密も DB に入るので、DB を失うとサーバは戻せない。
+
+- サーバを止めずに一貫した写しを取るには、SQLite のオンラインバックアップを使う。イメージには `sqlite3` が無いので、
+  `sqlite3` の入った使い捨てのコンテナに、動いているコンテナと同じボリュームを `--volumes-from` でつなぎ、同じ uid で動かす。
+  DB が無ければ止める（`sqlite3` が空の DB を作って成功したことにしないため）。`.backup` の写しは元の DB の 0600 を引き継がないので、`umask 077` で作る。
+  書き出し先は、毎回、その uid だけが書ける新しいフォルダにする（前の写しやフォルダの権限を引き継がないため）
+
+  ```bash
+  # --volumes-from には動いているコンテナ（上の例の container_name: serk）を、--user には compose の user と同じ数値の uid:gid を渡す
+  # （名前付きボリュームで user を書いていなければ、イメージの nonroot の 65532:65532）
+  docker run --rm --volumes-from serk --user 1000:1000 -v "<その uid だけが書ける新しいフォルダ>:/backup" \
+    <sqlite3 の入ったイメージ> sh -c 'test -s /data/serk.db && umask 077 && sqlite3 /data/serk.db ".backup /backup/serk.db"'
+  ```
+- 上の `/data/serk.db` は、`SERK_DATABASE_URL` が既定のときの DB。変えたときは、その接続先のファイルを指定する
+- 写しには、ログインの検証子とサーバ固有の秘密が入る。暗号化してから外へ出す
+- 戻すときは、サーバを止めて `serk.db` を置き換え、`serk.db-wal`・`serk.db-shm` を消し、`serk.db` をコンテナの実行の uid の持ち物で 0600 にしてから起動する

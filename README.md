@@ -158,11 +158,12 @@ bun install --frozen-lockfile
 bun run typecheck && bun run lint && bun run test && bun run build
 ```
 
-`serk-server` は `web/dist` を release ビルドに埋め込みます。待ち受けアドレスと DB は環境変数 `SERK_BIND`（既定 `127.0.0.1:8080`）と `SERK_DATABASE_URL`（既定はカレントディレクトリの `sqlite://serk.db?mode=rwc`）で変えられます。差分同期の削除記録は 90 日で消えます（`SERK_TOMBSTONE_RETENTION_DAYS` で日数を変えられます。`0` なら消しません。それより長く同期していなかった端末は、次の同期で全件を取り直します）。WebUI の開発サーバ（`bun run dev`）は `/api` を `serk-server` へプロキシします。
+`serk-server` は `web/dist` を release ビルドに埋め込みます。待ち受けアドレスと DB は環境変数 `SERK_BIND`（既定 `127.0.0.1:8080`）と `SERK_DATABASE_URL`（既定はカレントディレクトリの `sqlite://serk.db?mode=rwc`）で変えられます。差分同期の削除記録は 90 日で消えます（`SERK_TOMBSTONE_RETENTION_DAYS` で日数を変えられます。`0` なら消しません。それより長く同期していなかった端末は、次の同期で全件を取り直します）。使う人のアカウントを作ったあとは、`SERK_SIGNUPS_ALLOWED=false` でアカウントの登録を閉じられます（既定は開いています）。WebUI の開発サーバ（`bun run dev`）は `/api` を `serk-server` へプロキシします。
 
 ## ドキュメント
 
 - [ADR 一覧（Architecture Decision Records）](docs/adr/README.md)
+- [serk-server をコンテナで動かす（Dockerfile・設定・バックアップ）](docs/server-container.md)
 - [同思想 OSS および Windows Hello / WSL IPC 調査（2026-12）](docs/research/oss-landscape-2026-12.md)
 - [エージェント・開発者向け規約](AGENTS.md)
 

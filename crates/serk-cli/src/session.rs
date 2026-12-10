@@ -65,6 +65,9 @@ fn api_error(e: ApiError) -> anyhow::Error {
             "Vault の鍵がほかの端末でローテーションされています。`serk sync` で取り直してから、もう一度実行してください",
         ),
         (Some(409), Some("email_taken")) => Some("このメールアドレスは登録済みです"),
+        (Some(403), Some("registration_closed")) => {
+            Some("このサーバはアカウントの登録を受け付けていません")
+        }
         (Some(409), Some("master_key_changed")) => Some(
             "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してから、もう一度実行してください",
         ),
