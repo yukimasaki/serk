@@ -221,6 +221,7 @@ describe("App", () => {
     type("マスターパスワード", "whatever password");
     type("Secret Key", "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A");
     fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("いずれかが正しくありません");
     // 失敗したログインでは保存を書き換えない。
@@ -278,6 +279,48 @@ describe("App", () => {
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("button", { name: "新規 Vault" });
+  });
+
+  it("ほかのアカウントの保存を置き換える前に確かめ、取り消したらログインしない", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    const { saveDeviceAccount } = await import("./lib/deviceAccount");
+    act(() => {
+      saveDeviceAccount("other@example.com", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-A");
+    });
+    // 入力中の画面は、ほかのタブの保存では切り替わらない。
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("other@example.com"));
+    expect(screen.getByRole("button", { name: "ログイン" })).toBeEnabled();
+    expect(JSON.parse(localStorage.getItem("serk.deviceAccount")!)).toMatchObject({ email: "other@example.com" });
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    expect(JSON.parse(localStorage.getItem("serk.deviceAccount")!)).toMatchObject({ email: "user@example.com" });
+  });
+
+  it("ロックの解除では、保存した Secret Key の代わりに手で入力できる（保存は消さない）", async () => {
+    const secretKey = await registerAndLogin();
+    const { saveDeviceAccount } = await import("./lib/deviceAccount");
+    act(() => {
+      // 作り直す前のアカウントの、古い Secret Key が残っている。
+      saveDeviceAccount("user@example.com", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-A");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "ロック" }));
+    await screen.findByRole("heading", { name: "ロック中" });
+    type("マスターパスワード", "correct horse battery");
+    fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Secret Key を入力" }));
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+    expect(localStorage.getItem("serk.deviceAccount")).not.toBeNull();
   });
 
   it("入力中のログインの画面は、ほかのタブで保存しても入力欄を切り替えない", async () => {

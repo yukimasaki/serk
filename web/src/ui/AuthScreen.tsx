@@ -175,6 +175,10 @@ function LoginForm({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    // ほかのアカウントを保存していれば、置き換える前に確かめる（保存を消すのは利用者が選んだときだけ）。
+    if (!quick && remember && saved !== null && !isDeviceAccount(saved, email)) {
+      if (!window.confirm(`${saved.email} の Secret Key をこの端末から削除し、${email.trim()} を保存しますか？`)) return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -628,8 +632,11 @@ function RegisterFlow({
 
 export function UnlockScreen({ session, onLogout }: { session: VaultSession; onLogout: () => void }) {
   const { lockReason } = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  /** 利用者が［Secret Key を入力］を選んだ（保存した Secret Key が古いときなど。保存は消さない）。 */
+  const [manualKey, setManualKey] = useState(false);
   // この端末に保存したアカウントなら、Secret Key を聞かない。
-  const keySaved = isDeviceAccount(useDeviceAccount(), session.email);
+  const saved = useDeviceAccount();
+  const keySaved = !manualKey && isDeviceAccount(saved, session.email);
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -664,9 +671,24 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
         {error && <ErrorMessage>{error}</ErrorMessage>}
         <FormActions
           alt={
-            <Button type="button" variant="text" onClick={onLogout}>
-              ログアウト
-            </Button>
+            <div className="flex flex-wrap justify-center gap-2">
+              {keySaved && (
+                <Button
+                  type="button"
+                  variant="text"
+                  disabled={busy}
+                  onClick={() => {
+                    setManualKey(true);
+                    setError(null);
+                  }}
+                >
+                  Secret Key を入力
+                </Button>
+              )}
+              <Button type="button" variant="text" onClick={onLogout}>
+                ログアウト
+              </Button>
+            </div>
           }
         >
           <Button type="submit" className="w-full" disabled={busy}>

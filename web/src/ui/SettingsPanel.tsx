@@ -120,13 +120,16 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
 function DeviceAccountRow() {
   const saved = useDeviceAccount();
   const labelId = useId();
-  const [failed, setFailed] = useState(false);
-  if (!saved) return null;
+  /** 削除できなかったアカウント。保存を読めなくなっても、行を残して知らせる。 */
+  const [failedEmail, setFailedEmail] = useState<string | null>(null);
+  const email = saved?.email ?? failedEmail;
+  if (email === null) return null;
+  const failed = failedEmail !== null;
 
   const forget = () => {
-    if (!window.confirm(forgetPrompt(saved.email))) return;
+    if (!window.confirm(forgetPrompt(email))) return;
     // 確認のあいだにほかのタブで別のアカウントを保存していたら、消さない（行の表示が新しいアカウントに変わる）。
-    setFailed(forgetDeviceAccount(saved.email) === "failed");
+    setFailedEmail(forgetDeviceAccount(email) === "failed" ? email : null);
   };
 
   return (
@@ -135,7 +138,7 @@ function DeviceAccountRow() {
       labelId={labelId}
       note={
         <>
-          {saved.email}
+          {email}
           {failed && (
             <span role="alert" className="block text-error">
               {FORGET_FAILED}
