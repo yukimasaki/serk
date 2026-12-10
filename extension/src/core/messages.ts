@@ -24,6 +24,12 @@ export type Request =
   | { type: "getState" }
   | LoginRequest
   | { type: "select"; vaultIds: string[] }
+  /** 2 段階認証の承認の画面を、もう一度タブで開く（ADR 0015 の 3-2）。 */
+  | { type: "openApproval" }
+  /** 承認の代わりに、復旧コードでログインを終える。 */
+  | { type: "recoveryLogin"; code: string }
+  /** 承認を待つのをやめる。 */
+  | { type: "cancelApproval" }
   | { type: "cancelSelect" }
   | { type: "unlock"; password: string; secretKey: string | null }
   /** 常駐エージェント（Windows Hello）でロックを解除する（ADR 0014 の 6）。 */
@@ -38,7 +44,7 @@ export type Request =
   | { type: "fill"; candidateId: string }
   | { type: "setItemOptions"; vaultId: string; itemId: string; fillOnly: boolean; hostOnly: boolean };
 
-export type Status = "signedOut" | "needsLogin" | "locked" | "selecting" | "unlocked";
+export type Status = "signedOut" | "needsLogin" | "approving" | "locked" | "selecting" | "unlocked";
 
 export type VaultView = {
   id: string;
@@ -84,6 +90,11 @@ export type CandidateView = {
 
 export type View = {
   status: Status;
+  /**
+   * 2 段階認証の承認を待っているログイン（`approving` のときだけ）。`userCode` は承認の画面に出るコード、
+   * `canOpen` は承認の画面をタブで開けるか（サーバにパスキーの設定が無ければ、復旧コードだけで通る）。
+   */
+  approval: { userCode: string; canOpen: boolean } | null;
   serverUrl: string | null;
   email: string | null;
   secretKeyStored: boolean;
@@ -131,6 +142,8 @@ export function parseRequest(value: unknown): Request | null {
   const strOrNull = (v: unknown) => v === null || typeof v === "string";
   switch (r.type) {
     case "getState":
+    case "openApproval":
+    case "cancelApproval":
     case "cancelSelect":
     case "unlockAgent":
     case "lock":
@@ -141,6 +154,9 @@ export function parseRequest(value: unknown): Request | null {
       if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
       if (typeof r.storeSecretKey !== "boolean" || typeof r.reselect !== "boolean") return null;
       return r as unknown as LoginRequest;
+    case "recoveryLogin":
+      if (!str(r.code)) return null;
+      return { type: "recoveryLogin", code: r.code as string };
     case "select":
       if (!Array.isArray(r.vaultIds) || !r.vaultIds.every(str)) return null;
       return { type: "select", vaultIds: r.vaultIds as string[] };
