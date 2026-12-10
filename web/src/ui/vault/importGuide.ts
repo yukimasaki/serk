@@ -27,14 +27,20 @@ export function loginCommand(serverUrl: string, email: string): string {
 
 /**
  * 手で進める人のための取り込みのコマンド。先に `serk status` でサーバとアカウントを確かめる。
+ * 1Password は `op` から読む形を先に、書き出した 1PUX から読む形をあとに置く。
  * Vault は名前が重なることがあるので ID で指す。決まっていなければ置き換える箇所にする。
  * 置き換える箇所は引用符で囲み、貼ってもシェルのリダイレクトにならないようにする。
  */
 export function importCommands(vaultId: string | null): string {
   const vault = vaultId === null ? "'<Vault>'" : shellQuote(vaultId);
+  // 1Password は保管庫ごとに入れる先を指す。一覧で保管庫の名前を確かめてから流す。
+  const map = shellQuote(`<1Password の保管庫>=${vaultId ?? "<Vault>"}`);
   return [
     "# サーバとアカウントが合っていることを確かめてから、' ' の中を置き換えて流す",
     "serk status",
+    "serk import 1password --list",
+    `serk import 1password --map ${map}`,
+    `serk import 1password '<1PUX のファイル>' --map ${map}`,
     `serk import bitwarden '<書き出したファイル>' --vault ${vault}`,
     `serk import env .env --vault ${vault} --title '<タイトル>'`,
   ].join("\n");
