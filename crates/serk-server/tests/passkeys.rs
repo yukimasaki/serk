@@ -142,6 +142,61 @@ async fn login(app: &TestApp, c: &Client) -> String {
     res.body["access_token"].as_str().unwrap().to_owned()
 }
 
+/// Auth Key でログインし、202 の保留中のログインを返す。
+async fn start_login(app: &TestApp, c: &Client, device_name: &str) -> Res {
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(
+                json!({ "email": c.email, "auth_key": c.auth_key_b64, "device_name": device_name }),
+            ),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.raw);
+    res
+}
+
+fn pending_ref(pending: &Value) -> Value {
+    json!({
+        "pending_login_id": pending["pending_login_id"],
+        "poll_secret": pending["poll_secret"],
+    })
+}
+
+/// パスキーを登録したアカウントに、WebUI の形（その場でパスキー）でログインする。
+async fn login_with_passkey(app: &TestApp, c: &Client, key: &mut SoftPasskey) -> String {
+    let pending = start_login(app, c, "web").await.body;
+    let options = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login/passkey/options",
+            None,
+            Some(pending_ref(&pending)),
+        )
+        .await;
+    assert_eq!(options.status, StatusCode::OK, "{}", options.raw);
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(options.body["options"].clone()).unwrap();
+    let credential = key.do_authentication(origin(), rcr).unwrap();
+    let mut body = pending_ref(&pending);
+    body["credential"] = serde_json::to_value(credential).unwrap();
+    let res = app
+        .call(Method::POST, "/api/v1/auth/login/passkey", None, Some(body))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body["access_token"].as_str().unwrap().to_owned()
+}
+
+/// すべてのセッションの「2 つ目の要素を確かめた時刻」を消す（step-up の時間が過ぎた古いセッション）。
+async fn forget_second_factor(app: &TestApp) {
+    sqlx::query("UPDATE sessions SET second_factor_at = NULL")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
 fn origin() -> Url {
     WebauthnSettings::for_tests().origin
 }
@@ -289,8 +344,9 @@ async fn adding_and_removing_passkeys_requires_a_recent_step_up() {
     assert_eq!(res.body["revoked_sessions"], 0);
     let second_id = res.body["passkey"]["id"].as_i64().unwrap();
 
-    // 新しいセッション（このブランチではログインに 2 つ目の要素をまだ求めない）は step-up が要る。
-    let fresh = login(&app, &c).await;
+    // step-up の時間が過ぎたセッションでは、step-up が要る。
+    let fresh = login_with_passkey(&app, &c, &mut first).await;
+    forget_second_factor(&app).await;
     let mut third = SoftPasskey::new(true);
     let res = register_passkey(&app, &fresh, None, &mut third, "third").await;
     assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
@@ -479,6 +535,7 @@ async fn challenges_are_single_use_and_bound_to_the_session() {
     let res = register_passkey(&app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
     assert_eq!(res.status, StatusCode::CREATED);
 
+    let other = login_with_passkey(&app, &c, &mut key).await;
     let options = app
         .post("/api/v1/account/step-up/options", &token, json!({}))
         .await;
@@ -488,7 +545,6 @@ async fn challenges_are_single_use_and_bound_to_the_session() {
     let body = json!({ "challenge_id": options.body["challenge_id"], "credential": credential });
 
     // 別のセッションからは使えない。
-    let other = login(&app, &c).await;
     let res = app
         .post("/api/v1/account/step-up", &other, body.clone())
         .await;
@@ -612,7 +668,7 @@ async fn assertions_with_a_stale_signature_counter_are_rejected() {
 
     // 同じアカウントの 2 つのセッションで challenge を作って続けて答え（回数は 1 つ目が小さい）、
     // 新しい方から送る。
-    let other = login(&app, &c).await;
+    let other = login_with_passkey(&app, &c, &mut key).await;
     let sessions = [token.clone(), other];
     let mut answers = Vec::new();
     for t in &sessions {
@@ -703,4 +759,308 @@ async fn second_factor_failures_are_kept_in_the_database() {
     };
     let res = step_up(&second, &token, &mut key).await;
     assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+// ---------------------------------------------------------------------------
+// ログインでの 2 つ目の要素（ADR 0015 の 2・3・5）
+// ---------------------------------------------------------------------------
+
+/// 登録してパスキーを 1 つ登録し、クライアント・認証器・復旧コードを返す。
+async fn signup_with_passkey(app: &TestApp, email: &str) -> (Client, SoftPasskey, Vec<String>) {
+    let (c, token) = signup(app, email).await;
+    let mut key = SoftPasskey::new(true);
+    let res = register_passkey(app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let codes = res.body["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    (c, key, codes)
+}
+
+async fn anon(app: &TestApp, uri: &str, body: Value) -> Res {
+    app.call(Method::POST, uri, None, Some(body)).await
+}
+
+/// 次のポーリングをすぐ通せるよう、前のポーリングの時刻を消す。
+async fn allow_next_poll(app: &TestApp) {
+    sqlx::query("UPDATE pending_logins SET last_poll_at = NULL")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn login_returns_a_pending_login_once_a_passkey_is_registered() {
+    let app = app().await;
+    let (c, _key, _) = signup_with_passkey(&app, "a1@example.com").await;
+    let res = start_login(&app, &c, "cli").await;
+    let body = &res.body;
+    assert_eq!(body["status"], "second_factor_required");
+    assert!(body.get("access_token").is_none());
+    let code = body["user_code"].as_str().unwrap();
+    assert_eq!(code.len(), 9);
+    assert_eq!(&code[4..5], "-");
+    assert_eq!(
+        body["verification_uri"],
+        "http://localhost:8080/login/approve"
+    );
+    assert_eq!(
+        body["verification_uri_complete"],
+        format!("http://localhost:8080/login/approve?code={code}")
+    );
+    assert_eq!(body["interval"], 3);
+    assert!(
+        body["poll_secret"]
+            .as_str()
+            .unwrap()
+            .starts_with("serk_pl_")
+    );
+    // サーバには poll_secret と承認のコードのハッシュだけを置く。
+    let (secret_hash, code_hash): (Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT poll_secret_hash, user_code_hash FROM pending_logins")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(secret_hash.len(), 32);
+    assert_eq!(code_hash.len(), 32);
+
+    // Auth Key が違えば、今までどおり 401（保留中のログインを作らない）。
+    let (wrong, _) = new_client("a1@example.com");
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({ "email": c.email, "auth_key": wrong.auth_key_b64 })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cli_login_is_approved_on_the_approval_page_and_picked_up_by_polling() {
+    let app = app().await;
+    let (c, mut key, _) = signup_with_passkey(&app, "a2@example.com").await;
+    let pending = start_login(&app, &c, "work laptop (cli)").await.body;
+    let poll = pending_ref(&pending);
+
+    // 承認されるまでは 202。間隔より早いポーリングは 429 slow_down。
+    let res = anon(&app, "/api/v1/auth/login/poll", poll.clone()).await;
+    assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.raw);
+    assert_eq!(res.body["status"], "pending");
+    let res = anon(&app, "/api/v1/auth/login/poll", poll.clone()).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.body["error"], "slow_down");
+
+    // 承認の画面：コード（小文字・区切りなしでもよい）で端末の名前を出し、パスキーで承認する。
+    let code = pending["user_code"]
+        .as_str()
+        .unwrap()
+        .replace('-', "")
+        .to_lowercase();
+    let lookup = anon(
+        &app,
+        "/api/v1/auth/login/approvals/lookup",
+        json!({ "user_code": code }),
+    )
+    .await;
+    assert_eq!(lookup.status, StatusCode::OK, "{}", lookup.raw);
+    assert_eq!(lookup.body["device_name"], "work laptop (cli)");
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(lookup.body["options"].clone()).unwrap();
+    let credential = key.do_authentication(origin(), rcr).unwrap();
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/approve",
+        json!({ "user_code": code, "credential": credential }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+
+    // poll_secret が違えば、承認済みでも受け取れない。
+    allow_next_poll(&app).await;
+    let mut forged = poll.clone();
+    forged["poll_secret"] = json!("serk_pl_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let res = anon(&app, "/api/v1/auth/login/poll", forged).await;
+    assert_eq!(res.status, StatusCode::GONE);
+
+    // 端末はポーリングでトークンを受け取る。1 回だけ。
+    let res = anon(&app, "/api/v1/auth/login/poll", poll.clone()).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let token = res.body["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        app.get("/api/v1/account/passkeys", &token).await.status,
+        StatusCode::OK
+    );
+    allow_next_poll(&app).await;
+    let res = anon(&app, "/api/v1/auth/login/poll", poll).await;
+    assert_eq!(res.status, StatusCode::GONE);
+    // 承認したコードは、もう引けない。
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/lookup",
+        json!({ "user_code": code }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn denied_logins_cannot_be_picked_up() {
+    let app = app().await;
+    let (c, _key, _) = signup_with_passkey(&app, "a3@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/deny",
+        json!({ "user_code": pending["user_code"] }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let res = anon(&app, "/api/v1/auth/login/poll", pending_ref(&pending)).await;
+    assert_eq!(res.status, StatusCode::GONE);
+    assert_eq!(res.body["error"], "login_expired");
+}
+
+#[tokio::test]
+async fn recovery_codes_log_in_once_each() {
+    let app = app().await;
+    let (c, _key, codes) = signup_with_passkey(&app, "a4@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let mut body = pending_ref(&pending);
+
+    body["recovery_code"] = json!("0000-0000-0000-0000");
+    let res = anon(&app, "/api/v1/auth/login/recovery", body.clone()).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.body["error"], "second_factor_failed");
+
+    body["recovery_code"] = json!(codes[0].to_lowercase());
+    let res = anon(&app, "/api/v1/auth/login/recovery", body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let token = res.body["access_token"].as_str().unwrap().to_owned();
+    // 復旧コードで入ったセッションは、続けて新しいパスキーを登録できる。
+    let mut replacement = SoftPasskey::new(true);
+    let res = register_passkey(&app, &token, None, &mut replacement, "new").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let remaining = app.get("/api/v1/account/recovery-codes", &token).await;
+    assert_eq!(remaining.body["remaining"], 9);
+
+    // 使ったコードは、次のログインでは使えない。
+    let pending = start_login(&app, &c, "cli").await.body;
+    let mut body = pending_ref(&pending);
+    body["recovery_code"] = json!(codes[0]);
+    let res = anon(&app, "/api/v1/auth/login/recovery", body).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_pending_login_is_dropped_after_too_many_failures() {
+    let app = app_with(Settings {
+        pending_login_max_failures: 2,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (c, _key, codes) = signup_with_passkey(&app, "a5@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let mut body = pending_ref(&pending);
+    body["recovery_code"] = json!("0000-0000-0000-0000");
+    for _ in 0..2 {
+        let res = anon(&app, "/api/v1/auth/login/recovery", body.clone()).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN);
+    }
+    // 消えたので、正しいコードでも通らない。
+    body["recovery_code"] = json!(codes[0]);
+    let res = anon(&app, "/api/v1/auth/login/recovery", body).await;
+    assert_eq!(res.status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn second_factor_lockout_stops_new_pending_logins() {
+    let app = app_with(Settings {
+        second_factor_max_failures: 2,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (c, _key, codes) = signup_with_passkey(&app, "a6@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    let mut body = pending_ref(&pending);
+    body["recovery_code"] = json!("0000-0000-0000-0000");
+    assert_eq!(
+        anon(&app, "/api/v1/auth/login/recovery", body.clone())
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        anon(&app, "/api/v1/auth/login/recovery", body.clone())
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    // 上限に達したので、正しいコードも、新しい保留中のログインも断る。
+    body["recovery_code"] = json!(codes[0]);
+    assert_eq!(
+        anon(&app, "/api/v1/auth/login/recovery", body).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({ "email": c.email, "auth_key": c.auth_key_b64 })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn approval_code_lookups_are_limited_across_the_server() {
+    let app = app_with(Settings {
+        approval_lookup_failures_per_minute: 2,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (c, _key, _) = signup_with_passkey(&app, "a7@example.com").await;
+    let pending = start_login(&app, &c, "cli").await.body;
+    for code in ["AAAA-AAAA", "not a code"] {
+        let res = anon(
+            &app,
+            "/api/v1/auth/login/approvals/lookup",
+            json!({ "user_code": code }),
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND);
+    }
+    // 上限に達したら、正しいコードでも断る。
+    let res = anon(
+        &app,
+        "/api/v1/auth/login/approvals/lookup",
+        json!({ "user_code": pending["user_code"] }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn pending_logins_per_account_are_capped() {
+    let app = app_with(Settings {
+        pending_login_max_per_user: 2,
+        ..Settings::for_tests()
+    })
+    .await;
+    let (c, _key, _) = signup_with_passkey(&app, "a8@example.com").await;
+    let first = start_login(&app, &c, "1").await.body;
+    start_login(&app, &c, "2").await;
+    start_login(&app, &c, "3").await;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_logins")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    let res = anon(&app, "/api/v1/auth/login/poll", pending_ref(&first)).await;
+    assert_eq!(res.status, StatusCode::GONE);
 }

@@ -686,7 +686,7 @@ struct VerifierRow {
 pub async fn login(
     State(state): State<AppState>,
     SecretJson(req): SecretJson<LoginRequest>,
-) -> ApiResult<SecretJsonResponse<TokenResponse>> {
+) -> ApiResult<Response> {
     let email = normalize_email(&req.email)?;
     if let Some(left) = state.login_limiter.check(&email) {
         return Err(ApiError::TooManyRequests {
@@ -733,16 +733,40 @@ pub async fn login(
         );
         return Err(ApiError::Unauthorized);
     };
-    state.login_limiter.reset(&email);
-
-    let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
-    let tokens = issue_tokens(&state, session_id.clone())?;
-    let now = now_ms();
     let device_name: String = req.device_name.chars().take(100).collect();
+
+    // パスキーを登録したアカウントは、トークンを出さずに保留中のログインを返す（202、ADR 0015 の
+    // 2）。メールアドレスごとの失敗の記録は、2 つ目の要素を通ってトークンを出したときに消す。
+    if crate::api::passkeys::passkey_count(&state.pool, user_id).await? > 0 {
+        let pending = crate::api::login::start_pending_login(&state, user_id, &device_name).await?;
+        return Ok((StatusCode::ACCEPTED, SecretJsonResponse(pending)).into_response());
+    }
+    state.login_limiter.reset(&email);
+    let tokens = insert_session(&state, &state.pool, user_id, &device_name, None).await?;
+    Ok(SecretJsonResponse(tokens).into_response())
+}
+
+/// 普通のセッションを作り、トークンを返す。
+///
+/// `second_factor_at` は、2 つ目の要素を通って作るセッションなら、その時刻（ADR 0015 の 4）。
+pub(crate) async fn insert_session<'e, E>(
+    state: &AppState,
+    executor: E,
+    user_id: i64,
+    device_name: &str,
+    second_factor_at: Option<i64>,
+) -> ApiResult<TokenResponse>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
+    let tokens = issue_tokens(state, session_id.clone())?;
+    let now = now_ms();
     sqlx::query(
         "INSERT INTO sessions (id, user_id, device_name, access_token_hash, access_expires_at,
-                               refresh_token_hash, refresh_expires_at, created_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               refresh_token_hash, refresh_expires_at, created_at, last_used_at,
+                               second_factor_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(user_id)
@@ -753,9 +777,10 @@ pub async fn login(
     .bind(tokens.refresh_expires_at)
     .bind(now)
     .bind(now)
-    .execute(&state.pool)
+    .bind(second_factor_at)
+    .execute(executor)
     .await?;
-    Ok(SecretJsonResponse(tokens))
+    Ok(tokens)
 }
 
 fn ttl_ms(d: Duration) -> i64 {
@@ -908,6 +933,18 @@ pub async fn issue_extension_session(
 
     let mut tx = db::begin_write(&state.pool).await?;
     let now = now_ms();
+    // 認証のあとに親のセッションが失効していれば（最初のパスキーの登録でほかのセッションを
+    // 失効させたときなど、ADR 0015 の 4）、拡張用のセッションを作らない。
+    let parent_alive: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM sessions WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+    )
+    .bind(&user.session_id)
+    .bind(user.user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if parent_alive.is_none() {
+        return Err(ApiError::Unauthorized);
+    }
     let mut scope = Vec::with_capacity(vault_ids.len());
     for id in vault_ids {
         let generation: i64 =

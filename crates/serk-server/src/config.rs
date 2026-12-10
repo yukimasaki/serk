@@ -337,6 +337,16 @@ pub struct Settings {
     pub step_up_window: Duration,
     /// 登録と step-up の challenge の有効期間。
     pub webauthn_challenge_ttl: Duration,
+    /// 保留中のログインの有効期間（ADR 0015 の 2）。
+    pub pending_login_ttl: Duration,
+    /// 保留中のログインごとの、2 つ目の要素の失敗の上限。超えたら保留中のログインを消す。
+    pub pending_login_max_failures: u32,
+    /// アカウントごとに持つ保留中のログインの上限。超えたら古いものから消す。
+    pub pending_login_max_per_user: u32,
+    /// CLI と拡張のポーリングの間隔。これより短い間隔は 429 `slow_down`。
+    pub pending_login_poll_interval: Duration,
+    /// 承認の画面のコードの照会の失敗を、サーバ全体で 1 分に何回まで許すか。
+    pub approval_lookup_failures_per_minute: u32,
 }
 
 impl Default for Settings {
@@ -377,6 +387,11 @@ impl Default for Settings {
             second_factor_lockout: Duration::from_secs(15 * 60),
             step_up_window: Duration::from_secs(5 * 60),
             webauthn_challenge_ttl: Duration::from_secs(5 * 60),
+            pending_login_ttl: Duration::from_secs(10 * 60),
+            pending_login_max_failures: 5,
+            pending_login_max_per_user: 5,
+            pending_login_poll_interval: Duration::from_secs(3),
+            approval_lookup_failures_per_minute: 100,
         }
     }
 }

@@ -1,0 +1,620 @@
+//! 2 段のログイン：保留中のログインと、2 つ目の要素の確かめ（ADR 0015 の 2・3・5）。
+//!
+//! パスキーを登録したアカウントは、Auth Key が合っても `POST /auth/login` がトークンを出さず、
+//! 202 で保留中のログインを返す。保留中のログインは、次のどれかで 2 つ目の要素を通るとセッションに
+//! なる。
+//!
+//! - WebUI：その場でパスキーを確かめる（`/auth/login/passkey/options`、`/auth/login/passkey`）
+//! - CLI と拡張：WebUI の承認の画面（`/auth/login/approvals/*`）でパスキーを確かめてもらい、端末は
+//!   ポーリング（`/auth/login/poll`）でトークンを受け取る（RFC 8628 のデバイス認可の形）
+//! - どこからでも：復旧コード（`/auth/login/recovery`）
+//!
+//! トークンを受け取れるのは、ログインした端末が持つ `poll_secret` を出した要求だけ。`poll_secret` と
+//! 承認のコードは SHA-256 だけを保存し、ログにも出さない。
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use webauthn_rs::prelude::{PasskeyAuthentication, PublicKeyCredential, RequestChallengeResponse};
+use zeroize::Zeroizing;
+
+use crate::AppState;
+use crate::api::auth::{insert_session, new_token, token_hash};
+use crate::api::passkeys::{
+    begin_second_factor_attempt, consume_recovery_code, display_code, encode_crockford,
+    load_passkeys, normalize_code, reset_second_factor_failures, start_authentication,
+    verify_assertion,
+};
+use crate::api::{ApiJson, SecretJson, SecretJsonResponse};
+use crate::db::{self, now_ms};
+use crate::error::{ApiError, ApiResult};
+
+const POLL_SECRET_PREFIX: &str = "serk_pl_";
+/// 承認のコードの乱数の長さ（バイト）。40 ビット。
+const USER_CODE_BYTES: usize = 5;
+/// 承認のコードの文字数（Crockford の base32、区切りを除く）。
+const USER_CODE_LEN: usize = 8;
+/// 承認の画面の route（WebUI の SPA の route）。
+const APPROVAL_PATH: &str = "login/approve";
+
+fn ttl_ms(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn user_code_hash(normalized: &str) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"serk-user-code-v1\0");
+    hasher.update(normalized.as_bytes());
+    hasher.finalize().to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// 保留中のログインを作る（POST /auth/login の 202）
+// ---------------------------------------------------------------------------
+
+/// `POST /auth/login` の 202 の本文。
+#[derive(Serialize)]
+pub struct PendingLoginResponse {
+    pub status: &'static str,
+    pub pending_login_id: String,
+    pub poll_secret: Zeroizing<String>,
+    /// 承認の画面で確かめるコード（`ABCD-EFGH` の形）。
+    pub user_code: Zeroizing<String>,
+    /// 承認の画面の URL。パスキーの RP の設定が無ければ `null`（復旧コードだけで通れる）。
+    pub verification_uri: Option<String>,
+    /// コードを入れた承認の画面の URL。
+    pub verification_uri_complete: Option<String>,
+    pub expires_at: i64,
+    /// ポーリングの間隔（秒）。
+    pub interval: u64,
+}
+
+/// 保留中のログインを作る。アカウントの 2 つ目の要素がロック中なら 429（作らない）。
+pub(crate) async fn start_pending_login(
+    state: &AppState,
+    user_id: i64,
+    device_name: &str,
+) -> ApiResult<PendingLoginResponse> {
+    let locked_until: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT locked_until FROM second_factor_failures WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let now = now_ms();
+    if let Some(until) = locked_until.flatten().filter(|until| *until > now) {
+        return Err(ApiError::TooManyRequests {
+            retry_after_secs: u64::try_from((until - now) / 1000).unwrap_or(0) + 1,
+        });
+    }
+
+    let id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
+    let poll_secret = new_token(POLL_SECRET_PREFIX)?;
+    let expires_at = now.saturating_add(ttl_ms(state.settings.pending_login_ttl));
+    let keep = i64::from(state.settings.pending_login_max_per_user.max(1)) - 1;
+
+    let mut tx = db::begin_write(&state.pool).await?;
+    // アカウントごとの上限を超えないよう、古いものから消す。
+    sqlx::query(
+        "DELETE FROM pending_logins WHERE user_id = ? AND id NOT IN (
+             SELECT id FROM pending_logins WHERE user_id = ?
+             ORDER BY created_at DESC, id LIMIT ?)",
+    )
+    .bind(user_id)
+    .bind(user_id)
+    .bind(keep)
+    .execute(&mut *tx)
+    .await?;
+    // 承認のコードは全体で一意にする（重なったら作り直す）。
+    let user_code = loop {
+        let bytes = Zeroizing::new(random_bytes::<USER_CODE_BYTES>()?);
+        let code = encode_crockford(bytes.as_slice());
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO pending_logins
+                 (id, user_id, poll_secret_hash, user_code_hash, device_name, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(token_hash(&poll_secret))
+        .bind(user_code_hash(&code))
+        .bind(device_name)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 1 {
+            break display_code(&code);
+        }
+    };
+    tx.commit().await?;
+
+    let verification_uri = state
+        .settings
+        .webauthn
+        .as_ref()
+        .and_then(|w| w.origin.join(APPROVAL_PATH).ok());
+    let verification_uri_complete = verification_uri.as_ref().map(|u| {
+        let mut u = u.clone();
+        u.query_pairs_mut().append_pair("code", &user_code);
+        u.to_string()
+    });
+    Ok(PendingLoginResponse {
+        status: "second_factor_required",
+        pending_login_id: id,
+        poll_secret,
+        user_code,
+        verification_uri: verification_uri.map(|u| u.to_string()),
+        verification_uri_complete,
+        expires_at,
+        interval: state.settings.pending_login_poll_interval.as_secs().max(1),
+    })
+}
+
+fn random_bytes<const N: usize>() -> ApiResult<[u8; N]> {
+    let mut out = [0u8; N];
+    getrandom::getrandom(&mut out).map_err(|_| ApiError::internal("乱数の取得に失敗しました"))?;
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 共通の部品
+// ---------------------------------------------------------------------------
+
+/// 保留中のログインを指す要求（`pending_login_id` と `poll_secret`）。
+#[derive(Deserialize)]
+pub struct PendingRef {
+    pub pending_login_id: String,
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub poll_secret: Zeroizing<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingRow {
+    id: String,
+    user_id: i64,
+    device_name: String,
+    status: String,
+    created_at: i64,
+    expires_at: i64,
+    last_poll_at: Option<i64>,
+}
+
+const PENDING_COLUMNS: &str =
+    "id, user_id, device_name, status, created_at, expires_at, last_poll_at";
+
+/// `pending_login_id` と `poll_secret` で、切れていない保留中のログインを引く。無ければ 410
+/// `login_expired`（切れた・消された・`poll_secret` が違う、を区別しない）。
+async fn pending_by_secret<'e, E>(
+    executor: E,
+    pending_login_id: &str,
+    poll_secret: &str,
+) -> ApiResult<PendingRow>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query_as(&format!(
+        "SELECT {PENDING_COLUMNS} FROM pending_logins
+         WHERE id = ? AND poll_secret_hash = ? AND expires_at > ?"
+    ))
+    .bind(pending_login_id)
+    .bind(token_hash(poll_secret))
+    .bind(now_ms())
+    .fetch_optional(executor)
+    .await?
+    .ok_or(ApiError::Gone("login_expired"))
+}
+
+/// 承認のコードで、切れていない未承認の保留中のログインを引く。
+async fn pending_by_code<'e, E>(executor: E, code: &str) -> ApiResult<Option<PendingRow>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let Some(normalized) = normalize_code(code, USER_CODE_LEN) else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_as(&format!(
+        "SELECT {PENDING_COLUMNS} FROM pending_logins
+         WHERE user_code_hash = ? AND expires_at > ? AND status = 'pending'"
+    ))
+    .bind(user_code_hash(&normalized))
+    .bind(now_ms())
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// 保留中のログインの 2 つ目の要素の失敗を数え、上限に達したら消す。
+async fn record_pending_failure(state: &AppState, id: &str) -> ApiResult<()> {
+    let mut tx = db::begin_write(&state.pool).await?;
+    sqlx::query("UPDATE pending_logins SET failures = failures + 1 WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM pending_logins WHERE id = ? AND failures >= ?")
+        .bind(id)
+        .bind(i64::from(state.settings.pending_login_max_failures.max(1)))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 保留中のログインを消してセッションを作り、トークンを返す。保留中のログインがもう無ければ
+/// （同時に別の要求が使った）410。
+async fn complete(
+    state: &AppState,
+    tx: &mut sqlx::SqliteConnection,
+    pending: &PendingRow,
+) -> ApiResult<crate::api::auth::TokenResponse> {
+    let deleted = sqlx::query("DELETE FROM pending_logins WHERE id = ?")
+        .bind(&pending.id)
+        .execute(&mut *tx)
+        .await?;
+    if deleted.rows_affected() == 0 {
+        return Err(ApiError::Gone("login_expired"));
+    }
+    let tokens = insert_session(
+        state,
+        &mut *tx,
+        pending.user_id,
+        &pending.device_name,
+        Some(now_ms()),
+    )
+    .await?;
+    Ok(tokens)
+}
+
+/// トークンを出したあとの後始末（失敗の記録を消す）。
+async fn after_success(state: &AppState, user_id: i64) -> ApiResult<()> {
+    reset_second_factor_failures(state, user_id).await?;
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    if let Some(email) = email {
+        state.login_limiter.reset(&email);
+    }
+    Ok(())
+}
+
+fn challenge_json(state: &PasskeyAuthentication) -> ApiResult<String> {
+    serde_json::to_string(state)
+        .map_err(|_| ApiError::internal("challenge の状態を保存できませんでした"))
+}
+
+/// 保留中のログインの challenge の置き場所。
+#[derive(Clone, Copy)]
+enum Challenge {
+    /// WebUI のその場の確かめ（`inline_state`）。
+    Inline,
+    /// 承認の画面（`approval_state`）。
+    Approval,
+}
+
+/// challenge の状態を取り出して消す（1 回だけ使える）。無ければ 400 `invalid_challenge`。
+async fn take_challenge(
+    state: &AppState,
+    id: &str,
+    which: Challenge,
+) -> ApiResult<PasskeyAuthentication> {
+    let (select, clear) = match which {
+        Challenge::Inline => (
+            "SELECT inline_state FROM pending_logins WHERE id = ?",
+            "UPDATE pending_logins SET inline_state = NULL WHERE id = ?",
+        ),
+        Challenge::Approval => (
+            "SELECT approval_state FROM pending_logins WHERE id = ?",
+            "UPDATE pending_logins SET approval_state = NULL WHERE id = ?",
+        ),
+    };
+    let mut tx = db::begin_write(&state.pool).await?;
+    let json: Option<Option<String>> = sqlx::query_scalar(select)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    sqlx::query(clear).bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let json = json
+        .flatten()
+        .ok_or(ApiError::BadRequest("invalid_challenge"))?;
+    serde_json::from_str(&json)
+        .map_err(|_| ApiError::internal("challenge の状態を読めませんでした"))
+}
+
+#[derive(Serialize)]
+pub struct OptionsResponse {
+    pub options: RequestChallengeResponse,
+}
+
+// ---------------------------------------------------------------------------
+// WebUI：その場で確かめる（ADR 0015 の 3-1）
+// ---------------------------------------------------------------------------
+
+/// `POST /auth/login/passkey/options`：パスキーの要求のオプションを返す。
+pub async fn passkey_options(
+    State(state): State<AppState>,
+    SecretJson(req): SecretJson<PendingRef>,
+) -> ApiResult<Json<OptionsResponse>> {
+    let pending = pending_by_secret(&state.pool, &req.pending_login_id, &req.poll_secret).await?;
+    let passkeys = load_passkeys(&state.pool, pending.user_id).await?;
+    if passkeys.is_empty() {
+        return Err(ApiError::Conflict("no_passkeys"));
+    }
+    let (options, auth_state) = start_authentication(&state, &passkeys)?;
+    sqlx::query("UPDATE pending_logins SET inline_state = ? WHERE id = ?")
+        .bind(challenge_json(&auth_state)?)
+        .bind(&pending.id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(OptionsResponse { options }))
+}
+
+// 秘密のフィールドを `#[serde(flatten)]` で読むと、serde が値を途中のバッファに写す（ゼロ化されない）
+// ので、`PendingRef` のフィールドを並べて書く。
+#[derive(Deserialize)]
+pub struct PasskeyLoginRequest {
+    pub pending_login_id: String,
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub poll_secret: Zeroizing<String>,
+    pub credential: PublicKeyCredential,
+}
+
+/// `POST /auth/login/passkey`：パスキーで確かめ、セッションを作る。合わなければ 403
+/// `second_factor_failed`。
+pub async fn passkey_login(
+    State(state): State<AppState>,
+    SecretJson(req): SecretJson<PasskeyLoginRequest>,
+) -> ApiResult<SecretJsonResponse<crate::api::auth::TokenResponse>> {
+    let pending = pending_by_secret(&state.pool, &req.pending_login_id, &req.poll_secret).await?;
+    begin_second_factor_attempt(&state, pending.user_id).await?;
+    // challenge は 1 回だけ使える。
+    let auth_state = take_challenge(&state, &pending.id, Challenge::Inline).await?;
+    if !verify_assertion(&state, pending.user_id, &auth_state, &req.credential).await? {
+        record_pending_failure(&state, &pending.id).await?;
+        return Err(ApiError::Forbidden("second_factor_failed"));
+    }
+    let mut tx = db::begin_write(&state.pool).await?;
+    let tokens = complete(&state, &mut tx, &pending).await?;
+    tx.commit().await?;
+    after_success(&state, pending.user_id).await?;
+    Ok(SecretJsonResponse(tokens))
+}
+
+// ---------------------------------------------------------------------------
+// どこからでも：復旧コード（ADR 0015 の 5）
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct RecoveryLoginRequest {
+    pub pending_login_id: String,
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub poll_secret: Zeroizing<String>,
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub recovery_code: Zeroizing<String>,
+}
+
+/// `POST /auth/login/recovery`：復旧コードで通る。使ったコードは、セッションを作るのと同じ
+/// トランザクションで消す。合わなければ 403 `second_factor_failed`。
+pub async fn recovery_login(
+    State(state): State<AppState>,
+    SecretJson(req): SecretJson<RecoveryLoginRequest>,
+) -> ApiResult<SecretJsonResponse<crate::api::auth::TokenResponse>> {
+    let pending = pending_by_secret(&state.pool, &req.pending_login_id, &req.poll_secret).await?;
+    begin_second_factor_attempt(&state, pending.user_id).await?;
+    let mut tx = db::begin_write(&state.pool).await?;
+    if !consume_recovery_code(&mut tx, pending.user_id, &req.recovery_code).await? {
+        drop(tx);
+        record_pending_failure(&state, &pending.id).await?;
+        return Err(ApiError::Forbidden("second_factor_failed"));
+    }
+    let tokens = complete(&state, &mut tx, &pending).await?;
+    tx.commit().await?;
+    after_success(&state, pending.user_id).await?;
+    Ok(SecretJsonResponse(tokens))
+}
+
+// ---------------------------------------------------------------------------
+// CLI と拡張：ポーリング（ADR 0015 の 3-2）
+// ---------------------------------------------------------------------------
+
+/// `POST /auth/login/poll`：承認されていればセッションを作って 200、まだなら 202
+/// `{"status":"pending"}`、切れた・拒否された・`poll_secret` が違うなら 410 `login_expired`。
+/// 前のポーリングから `interval` 秒たっていなければ 429 `slow_down`。
+pub async fn poll(
+    State(state): State<AppState>,
+    SecretJson(req): SecretJson<PendingRef>,
+) -> ApiResult<Response> {
+    let mut tx = db::begin_write(&state.pool).await?;
+    let pending = pending_by_secret(&mut *tx, &req.pending_login_id, &req.poll_secret).await?;
+    let now = now_ms();
+    let interval = ttl_ms(state.settings.pending_login_poll_interval);
+    if let Some(last) = pending.last_poll_at {
+        let next = last.saturating_add(interval);
+        if next > now {
+            return Err(ApiError::SlowDown {
+                retry_after_secs: u64::try_from((next - now) / 1000).unwrap_or(0) + 1,
+            });
+        }
+    }
+    if pending.status != "approved" {
+        sqlx::query("UPDATE pending_logins SET last_poll_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(&pending.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "status": "pending" })),
+        )
+            .into_response());
+    }
+    let tokens = complete(&state, &mut tx, &pending).await?;
+    tx.commit().await?;
+    after_success(&state, pending.user_id).await?;
+    Ok(SecretJsonResponse(tokens).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// 承認の画面（ADR 0015 の 3-2）
+// ---------------------------------------------------------------------------
+
+/// 承認のコードの照会の失敗を、サーバ全体で数える（1 分あたりの上限）。
+///
+/// 照会で分かるのは端末の名前と時刻だけで、承認にはそのアカウントのパスキーが要る。コードの
+/// 総当たりを遅くするために数える。プロセスのメモリで持つ。
+#[derive(Debug, Default)]
+pub struct LookupLimiter {
+    failures: Mutex<VecDeque<Instant>>,
+}
+
+const LOOKUP_WINDOW: Duration = Duration::from_secs(60);
+
+impl LookupLimiter {
+    fn check(&self, per_minute: u32) -> ApiResult<()> {
+        let Ok(mut failures) = self.failures.lock() else {
+            return Err(ApiError::internal("照会の制限の状態を読めませんでした"));
+        };
+        let now = Instant::now();
+        while failures
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= LOOKUP_WINDOW)
+        {
+            failures.pop_front();
+        }
+        if failures.len() >= usize::try_from(per_minute).unwrap_or(usize::MAX) {
+            let left = failures
+                .front()
+                .map(|t| LOOKUP_WINDOW.saturating_sub(now.duration_since(*t)))
+                .unwrap_or(LOOKUP_WINDOW);
+            return Err(ApiError::TooManyRequests {
+                retry_after_secs: left.as_secs() + 1,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_failure(&self) {
+        if let Ok(mut failures) = self.failures.lock() {
+            failures.push_back(Instant::now());
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CodeRequest {
+    pub user_code: String,
+}
+
+/// 承認のコードで保留中のログインを引く。無ければ失敗を数えて 404。
+async fn pending_for_approval(state: &AppState, code: &str) -> ApiResult<PendingRow> {
+    state
+        .approval_lookups
+        .check(state.settings.approval_lookup_failures_per_minute)?;
+    match pending_by_code(&state.pool, code).await? {
+        Some(p) => Ok(p),
+        None => {
+            state.approval_lookups.record_failure();
+            Err(ApiError::NotFound)
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct LookupResponse {
+    pub device_name: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub options: RequestChallengeResponse,
+}
+
+/// `POST /auth/login/approvals/lookup`：承認のコードで、端末の名前・始めた時刻と、パスキーの
+/// 要求のオプションを返す（ログインしていなくても呼べる）。
+pub async fn approval_lookup(
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CodeRequest>,
+) -> ApiResult<Json<LookupResponse>> {
+    let pending = pending_for_approval(&state, &req.user_code).await?;
+    let passkeys = load_passkeys(&state.pool, pending.user_id).await?;
+    if passkeys.is_empty() {
+        return Err(ApiError::Conflict("no_passkeys"));
+    }
+    let (options, auth_state) = start_authentication(&state, &passkeys)?;
+    sqlx::query("UPDATE pending_logins SET approval_state = ? WHERE id = ?")
+        .bind(challenge_json(&auth_state)?)
+        .bind(&pending.id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(LookupResponse {
+        device_name: pending.device_name,
+        created_at: pending.created_at,
+        expires_at: pending.expires_at,
+        options,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct ApproveRequest {
+    pub user_code: String,
+    pub credential: PublicKeyCredential,
+}
+
+/// `POST /auth/login/approvals/approve`：パスキーで確かめ、保留中のログインを承認済みにする（204）。
+/// 端末は次のポーリングでトークンを受け取る。合わなければ 403 `second_factor_failed`。
+pub async fn approval_approve(
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<ApproveRequest>,
+) -> ApiResult<StatusCode> {
+    let pending = pending_for_approval(&state, &req.user_code).await?;
+    begin_second_factor_attempt(&state, pending.user_id).await?;
+    let auth_state = take_challenge(&state, &pending.id, Challenge::Approval).await?;
+    if !verify_assertion(&state, pending.user_id, &auth_state, &req.credential).await? {
+        record_pending_failure(&state, &pending.id).await?;
+        return Err(ApiError::Forbidden("second_factor_failed"));
+    }
+    let res = sqlx::query(
+        "UPDATE pending_logins SET status = 'approved'
+         WHERE id = ? AND status = 'pending' AND expires_at > ?",
+    )
+    .bind(&pending.id)
+    .bind(now_ms())
+    .execute(&state.pool)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::Gone("login_expired"));
+    }
+    reset_second_factor_failures(&state, pending.user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /auth/login/approvals/deny`：保留中のログインを消す（204）。端末のポーリングは 410 になる。
+pub async fn approval_deny(
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CodeRequest>,
+) -> ApiResult<StatusCode> {
+    let pending = pending_for_approval(&state, &req.user_code).await?;
+    sqlx::query("DELETE FROM pending_logins WHERE id = ? AND status = 'pending'")
+        .bind(&pending.id)
+        .execute(&state.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 切れた保留中のログインを消す（定期処理）。
+pub async fn purge_expired(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> {
+    Ok(
+        sqlx::query("DELETE FROM pending_logins WHERE expires_at <= ?")
+            .bind(now_ms())
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
+}

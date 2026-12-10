@@ -45,6 +45,10 @@ pub enum ApiError {
     /// 同じ DB を使う別のプロセスが鍵導出の目標を上げ、このプロセスの検証子の層の並びが古い
     /// （ADR 0012 の 2-1）。このプロセスを起動し直すまで、登録とログインを断る。
     ServerOutdated,
+    /// ポーリングの間隔が短すぎる（ADR 0015 の 3-2、RFC 8628 の `slow_down`）。
+    SlowDown {
+        retry_after_secs: u64,
+    },
     /// 設定が無くて使えない機能（パスキーの RP の設定が無いなど）。
     Unavailable(&'static str),
     Internal,
@@ -127,6 +131,17 @@ impl IntoResponse for ApiError {
                 let mut res = (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(serde_json::json!({ "error": "too_many_attempts" })),
+                )
+                    .into_response();
+                if let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+                    res.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+                return res;
+            }
+            Self::SlowDown { retry_after_secs } => {
+                let mut res = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({ "error": "slow_down" })),
                 )
                     .into_response();
                 if let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {

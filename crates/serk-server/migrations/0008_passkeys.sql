@@ -55,6 +55,28 @@ CREATE TABLE webauthn_challenges (
 );
 CREATE INDEX webauthn_challenges_expires ON webauthn_challenges (expires_at);
 
+-- 保留中のログイン（ADR 0015 の 2・3）。Auth Key が合ったパスキーのあるアカウントのログインで作り、
+-- 2 つ目の要素を通ったらセッションを作って消す。`poll_secret_hash` はログインした端末だけが持つ秘密の
+-- SHA-256、`user_code_hash` は承認の画面で入れるコードの SHA-256。`inline_state` は WebUI のその場の
+-- 確かめの、`approval_state` は承認の画面の challenge の状態。`status` が `approved` になったら、
+-- 端末のポーリングでセッションを作る。
+CREATE TABLE pending_logins (
+    id               TEXT PRIMARY KEY NOT NULL,
+    user_id          INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    poll_secret_hash BLOB NOT NULL,
+    user_code_hash   BLOB NOT NULL UNIQUE,
+    device_name      TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved')),
+    inline_state     TEXT,
+    approval_state   TEXT,
+    failures         INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL,
+    last_poll_at     INTEGER
+);
+CREATE INDEX pending_logins_user ON pending_logins (user_id, created_at);
+CREATE INDEX pending_logins_expires ON pending_logins (expires_at);
+
 -- 最後に 2 つ目の要素（パスキー・復旧コード）を確かめた時刻。パスキーの追加・削除と復旧コードの
 -- 作り直しは、この時刻から一定の時間のあいだだけ通す（step-up、ADR 0015 の 4）。
 ALTER TABLE sessions ADD COLUMN second_factor_at INTEGER;

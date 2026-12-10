@@ -207,29 +207,16 @@ where
     }
 }
 
-/// 2 つ目の要素の失敗の制限にかかっていれば 429。
+/// 2 つ目の要素（パスキー・復旧コード）を確かめる前に、試行の枠を 1 つ取る。上限に達して
+/// いれば 429。
 ///
-/// 失敗の回数は DB（`second_factor_failures`）で持つ。同じ DB を複数のプロセスで使っても、
-/// プロセスを起動し直しても、アカウントごとの上限が保たれる（ADR 0015 の 4）。
-pub(crate) async fn check_second_factor_limit(state: &AppState, user_id: i64) -> ApiResult<()> {
-    let locked_until: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT locked_until FROM second_factor_failures WHERE user_id = ?")
-            .bind(user_id)
-            .fetch_optional(&state.pool)
-            .await?;
-    let now = now_ms();
-    match locked_until.flatten() {
-        Some(until) if until > now => Err(ApiError::TooManyRequests {
-            retry_after_secs: u64::try_from((until - now) / 1000).unwrap_or(0) + 1,
-        }),
-        _ => Ok(()),
-    }
-}
-
-/// 2 つ目の要素の失敗を数え、上限に達したらロックする。
+/// 試行の回数は DB（`second_factor_failures`）で持ち、確かめる前に数える。ロックの判定と枠の確保を
+/// 1 つの書き込みのトランザクションで行うので、同じアカウントの確かめが並んでも、上限を超えて
+/// 確かめない（ADR 0015 の 4）。通ったら [`reset_second_factor_failures`] で消すので、残るのは
+/// 失敗した試行だけになる。複数のプロセスで同じ DB を使っても、起動し直しても上限を保つ。
 ///
-/// ロックが切れたもの、ロックされずに最後の失敗からロックの時間が過ぎたものは、数え直す。
-pub(crate) async fn record_second_factor_failure(state: &AppState, user_id: i64) -> ApiResult<()> {
+/// ロックが切れたもの、ロックされずに最後の試行からロックの時間が過ぎたものは、数え直す。
+pub(crate) async fn begin_second_factor_attempt(state: &AppState, user_id: i64) -> ApiResult<()> {
     let lockout = ttl_ms(state.settings.second_factor_lockout);
     let max = i64::from(state.settings.second_factor_max_failures.max(1));
     let mut tx = db::begin_write(&state.pool).await?;
@@ -241,13 +228,16 @@ pub(crate) async fn record_second_factor_failure(state: &AppState, user_id: i64)
     .fetch_optional(&mut *tx)
     .await?;
     let previous = match row {
-        Some((_, _, Some(until))) if until <= now => 0,
+        Some((_, _, Some(until))) if until > now => {
+            return Err(ApiError::TooManyRequests {
+                retry_after_secs: u64::try_from((until - now) / 1000).unwrap_or(0) + 1,
+            });
+        }
         Some((failures, last, None)) if last.saturating_add(lockout) > now => failures,
-        Some((failures, _, Some(_))) => failures,
         _ => 0,
     };
-    let failures = previous + 1;
-    let locked_until = (failures >= max).then(|| now.saturating_add(lockout));
+    let attempts = previous + 1;
+    let locked_until = (attempts >= max).then(|| now.saturating_add(lockout));
     sqlx::query(
         "INSERT INTO second_factor_failures (user_id, failures, last_failure_at, locked_until)
          VALUES (?, ?, ?, ?)
@@ -257,7 +247,7 @@ pub(crate) async fn record_second_factor_failure(state: &AppState, user_id: i64)
              locked_until = excluded.locked_until",
     )
     .bind(user_id)
-    .bind(failures)
+    .bind(attempts)
     .bind(now)
     .bind(locked_until)
     .execute(&mut *tx)
@@ -332,9 +322,28 @@ pub(crate) fn start_authentication(
 // 復旧コード（ADR 0015 の 5）
 // ---------------------------------------------------------------------------
 
-/// 80 ビットの乱数を、Crockford の base32 で 16 文字にする（区切りなし）。
-fn encode_recovery_code(bytes: &[u8; RECOVERY_CODE_BYTES]) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(RECOVERY_CODE_LEN));
+/// 入力されたコード（復旧コード、承認のコード）を、比べる形（大文字、区切りなし、Crockford の
+/// 読み替え）にそろえる。`len` 文字の Crockford の base32 にならなければ `None`。
+pub(crate) fn normalize_code(input: &str, len: usize) -> Option<Zeroizing<String>> {
+    let mut out = Zeroizing::new(String::with_capacity(len));
+    for c in input.chars() {
+        let c = match c.to_ascii_uppercase() {
+            '-' | ' ' => continue,
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        };
+        if !c.is_ascii() || !CROCKFORD.contains(&(c as u8)) || out.len() >= len {
+            return None;
+        }
+        out.push(c);
+    }
+    (out.len() == len).then_some(out)
+}
+
+/// 乱数を Crockford の base32 にする（5 ビットずつ。`bytes` のビット数は 5 の倍数にする）。
+pub(crate) fn encode_crockford(bytes: &[u8]) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 8 / 5));
     let mut acc: u32 = 0;
     let mut bits = 0;
     for &b in bytes {
@@ -349,9 +358,9 @@ fn encode_recovery_code(bytes: &[u8; RECOVERY_CODE_BYTES]) -> Zeroizing<String> 
     out
 }
 
-/// 区切りを入れた表示の形（`XXXX-XXXX-XXXX-XXXX`）。
-fn display_recovery_code(code: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(RECOVERY_CODE_LEN + 3));
+/// 4 文字ごとに `-` で区切った表示の形。
+pub(crate) fn display_code(code: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(code.len() + code.len() / 4));
     for (i, c) in code.chars().enumerate() {
         if i > 0 && i % 4 == 0 {
             out.push('-');
@@ -359,6 +368,23 @@ fn display_recovery_code(code: &str) -> Zeroizing<String> {
         out.push(c);
     }
     out
+}
+
+/// 復旧コードを使う。合えば消して `true`（呼ぶ側が、同じトランザクションでトークンを出す）。
+pub(crate) async fn consume_recovery_code(
+    tx: &mut sqlx::SqliteConnection,
+    user_id: i64,
+    input: &str,
+) -> ApiResult<bool> {
+    let Some(normalized) = normalize_code(input, RECOVERY_CODE_LEN) else {
+        return Ok(false);
+    };
+    let res = sqlx::query("DELETE FROM recovery_codes WHERE user_id = ? AND code_hash = ?")
+        .bind(user_id)
+        .bind(recovery_code_hash(user_id, &normalized))
+        .execute(&mut *tx)
+        .await?;
+    Ok(res.rows_affected() == 1)
 }
 
 /// 保存する形（アカウントの ID を前に付けた SHA-256）。
@@ -383,7 +409,7 @@ async fn replace_recovery_codes(
     let mut codes = Vec::with_capacity(RECOVERY_CODE_COUNT);
     while codes.len() < RECOVERY_CODE_COUNT {
         let bytes = Zeroizing::new(random_bytes::<RECOVERY_CODE_BYTES>()?);
-        let code = encode_recovery_code(&bytes);
+        let code = encode_crockford(bytes.as_slice());
         let inserted = sqlx::query(
             "INSERT OR IGNORE INTO recovery_codes (user_id, code_hash, created_at) VALUES (?, ?, ?)",
         )
@@ -393,7 +419,7 @@ async fn replace_recovery_codes(
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 1 {
-            codes.push(display_recovery_code(&code));
+            codes.push(display_code(&code));
         }
     }
     Ok(codes)
@@ -722,7 +748,6 @@ pub async fn step_up_options(
     user: AuthUser,
 ) -> ApiResult<Json<AuthenticationOptions>> {
     require_full_session(&user)?;
-    check_second_factor_limit(&state, user.user_id).await?;
     let passkeys = load_passkeys(&state.pool, user.user_id).await?;
     if passkeys.is_empty() {
         return Err(ApiError::Conflict("no_passkeys"));
@@ -749,11 +774,10 @@ pub async fn step_up(
     ApiJson(req): ApiJson<StepUpRequest>,
 ) -> ApiResult<StatusCode> {
     require_full_session(&user)?;
-    check_second_factor_limit(&state, user.user_id).await?;
+    begin_second_factor_attempt(&state, user.user_id).await?;
     let auth_state: PasskeyAuthentication =
         take_challenge(&state, &user, PURPOSE_STEP_UP, &req.challenge_id).await?;
     if !verify_assertion(&state, user.user_id, &auth_state, &req.credential).await? {
-        record_second_factor_failure(&state, user.user_id).await?;
         return Err(ApiError::Forbidden("second_factor_failed"));
     }
     reset_second_factor_failures(&state, user.user_id).await?;
@@ -825,14 +849,48 @@ mod tests {
 
     #[test]
     fn recovery_codes_are_crockford_base32_in_groups_of_four() {
-        let code = encode_recovery_code(&[0xff; RECOVERY_CODE_BYTES]);
+        let code = encode_crockford(&[0xff; RECOVERY_CODE_BYTES]);
         assert_eq!(code.as_str(), "ZZZZZZZZZZZZZZZZ");
-        let code = encode_recovery_code(&[0; RECOVERY_CODE_BYTES]);
+        let code = encode_crockford(&[0; RECOVERY_CODE_BYTES]);
         assert_eq!(code.as_str(), "0000000000000000");
         // 0x01 0x02 ... を 5 ビットずつ読む。
-        let code = encode_recovery_code(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let code = encode_crockford(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         assert_eq!(code.as_str(), "041061050R3GG28A");
-        assert_eq!(display_recovery_code(&code).as_str(), "0410-6105-0R3G-G28A");
+        assert_eq!(display_code(&code).as_str(), "0410-6105-0R3G-G28A");
+    }
+
+    #[test]
+    fn codes_are_normalized_for_comparison() {
+        let code = encode_crockford(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let shown = display_code(&code).to_lowercase();
+        assert_eq!(
+            normalize_code(&shown, RECOVERY_CODE_LEN)
+                .as_deref()
+                .map(String::as_str),
+            Some(code.as_str())
+        );
+        // 紛らわしい文字は読み替える。
+        assert_eq!(
+            normalize_code("oooo-iiii-llll-0000", 16)
+                .as_deref()
+                .map(String::as_str),
+            Some("0000111111110000")
+        );
+        for bad in [
+            "",
+            "0000-0000-0000-000",
+            "0000-0000-0000-00000",
+            "UUUU-0000-0000-0000",
+            "\u{ff10}000-0000-0000-000",
+        ] {
+            assert!(normalize_code(bad, 16).is_none(), "{bad}");
+        }
+        assert_eq!(
+            normalize_code("abcd-efgh", 8)
+                .as_deref()
+                .map(String::as_str),
+            Some("ABCDEFGH")
+        );
     }
 
     #[test]
