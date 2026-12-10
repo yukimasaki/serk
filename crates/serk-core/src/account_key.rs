@@ -14,6 +14,10 @@
 //! - 復旧キーの表記は Secret Key と同じ base32 の前に `RK-` を付ける。読むときは `RK` を必須にする
 //!
 //! エラーには入力を含めない（入力は秘密の値そのもの）。
+//!
+//! Account Key を開く関数に渡す ID（`account_key_id`）は、サーバが返した `users.account_key_id` の値を
+//! そのまま渡す。PRF と復旧キーのラップの AAD には Account Key の ID が入らないので、ID とラップの組は
+//! ここでは確かめられない（取り違えると、あとで Master Key のラップを作り直すときに別の ID が入る）。
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -268,7 +272,7 @@ impl RecoveryKey {
         out
     }
 
-    /// 文字列の表記を解釈する。形が違えば [`Error::MalformedSecretKey`]。
+    /// 文字列の表記を解釈する。形が違えば [`Error::MalformedRecoveryKey`]。
     pub fn parse(text: &str) -> Result<Self> {
         Self::parse_chars(text.chars())
     }
@@ -283,10 +287,10 @@ impl RecoveryKey {
         for expected in ['R', 'K'] {
             match iter.next() {
                 Some(c) if c.eq_ignore_ascii_case(&expected) => {}
-                _ => return Err(Error::MalformedSecretKey),
+                _ => return Err(Error::MalformedRecoveryKey),
             }
         }
-        let body = SecretKey::parse_chars(iter)?;
+        let body = SecretKey::parse_chars(iter).map_err(|_| Error::MalformedRecoveryKey)?;
         Ok(Self::from_array(body.as_bytes()))
     }
 }

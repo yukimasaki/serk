@@ -324,8 +324,7 @@ impl Keyring {
         let env = parse_envelope(wrapped)?;
         let key = serk_core::unwrap_account_key_with_master(self.master()?, account_key_id, &env)
             .map_err(to_js_error)?;
-        self.account = Some((account_key_id.to_owned(), key));
-        Ok(())
+        self.set_account(account_key_id, key)
     }
 
     /// 開いている Account Key を `target` の Master Key で包んだ暗号文を返す（版 2 への切り替え、
@@ -381,8 +380,7 @@ impl Keyring {
         let wrap_key = prf_wrap_key(prf_output, secret_key, &credential_id)?;
         let key = serk_core::unwrap_account_key_with_prf(&wrap_key, &credential_id, &env)
             .map_err(to_js_error)?;
-        self.account = Some((account_key_id.to_owned(), key));
-        Ok(())
+        self.set_account(account_key_id, key)
     }
 
     /// 復旧キーと Secret Key で、開いている Account Key を包んだ暗号文を返す（ADR 0018 の 4）。
@@ -422,8 +420,7 @@ impl Keyring {
         let key =
             serk_core::unwrap_account_key_with_recovery(&keys.wrap_key, recovery_key_id, &env)
                 .map_err(to_js_error)?;
-        self.account = Some((account_key_id.to_owned(), key));
-        Ok(())
+        self.set_account(account_key_id, key)
     }
 
     /// Account Key でラップした Vault Key を取り出し、鍵束に入れる（鍵の階層の版 2）。
@@ -492,15 +489,19 @@ impl Keyring {
     }
 
     /// 新しい Vault Key を作って鍵束に入れ、Master Key でラップした暗号文を返す（鍵の世代は 1）。
+    ///
+    /// Account Key を持つ鍵束（版 2）では断る。[`Keyring::create_vault_key_with_account_key`] を使う。
     pub fn create_vault_key(&mut self, vault_id: &str) -> Result<String, JsError> {
         let key = serk_core::generate_vault_key().map_err(to_js_error)?;
-        let wrapped =
-            serk_core::wrap_vault_key(self.master()?, vault_id, 1, &key).map_err(to_js_error)?;
+        let wrapped = serk_core::wrap_vault_key(self.master_for_vault_wrap()?, vault_id, 1, &key)
+            .map_err(to_js_error)?;
         self.vaults.insert(vault_id.to_owned(), key);
         Ok(wrapped.to_string())
     }
 
     /// ローテーションを始める。新しい Vault Key を作り、`key_epoch` でラップした暗号文を返す。
+    ///
+    /// Account Key を持つ鍵束（版 2）では Account Key で、そうでなければ Master Key でラップする。
     ///
     /// 新しい鍵は、呼び出し側が決めた `handle`（ローテーションごとに別の値）で持つ。同じ Vault の
     /// ローテーションが重なっても、ほかのローテーションの鍵で暗号化し直すことはない。
@@ -513,8 +514,7 @@ impl Keyring {
     ) -> Result<String, JsError> {
         self.check_new_handle(handle, vault_id)?;
         let key = serk_core::generate_vault_key().map_err(to_js_error)?;
-        let wrapped = serk_core::wrap_vault_key(self.master()?, vault_id, key_epoch, &key)
-            .map_err(to_js_error)?;
+        let wrapped = self.wrap_rotation_key(vault_id, key_epoch, &key)?;
         self.rotations
             .insert(handle.to_owned(), (vault_id.to_owned(), key_epoch, key));
         Ok(wrapped.to_string())
@@ -530,8 +530,7 @@ impl Keyring {
     ) -> Result<(), JsError> {
         self.check_new_handle(handle, vault_id)?;
         let wrapped = parse_envelope(wrapped_key)?;
-        let key = serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, &wrapped)
-            .map_err(to_js_error)?;
+        let key = self.unwrap_rotation_key(vault_id, key_epoch, &wrapped)?;
         self.rotations
             .insert(handle.to_owned(), (vault_id.to_owned(), key_epoch, key));
         Ok(())
@@ -557,10 +556,68 @@ impl Keyring {
         let Ok(wrapped) = wrapped_key.parse::<Envelope>() else {
             return Ok(false);
         };
-        Ok(
-            serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, &wrapped)
-                .is_ok_and(|k| k == *key),
-        )
+        Ok(self
+            .unwrap_rotation_key(vault_id, key_epoch, &wrapped)
+            .is_ok_and(|k| k == *key))
+    }
+
+    /// Vault Key を Master Key で包む操作の前に呼ぶ。Account Key を持つ鍵束（鍵の階層の版 2）では、
+    /// Vault Key は Account Key で包むので断る（ADR 0017 の 1）。
+    fn master_for_vault_wrap(&self) -> Result<&MasterKey, JsError> {
+        if self.account.is_some() {
+            return Err(JsError::new(
+                "Account Key を持つ鍵束では、Vault Key を Account Key で包む操作を使ってください",
+            ));
+        }
+        self.master()
+    }
+
+    /// Account Key を鍵束に入れる。違う ID の Account Key がすでにあれば断る（開いた Vault Key が
+    /// 2 つの Account Key のものに混ざらないように）。Vault Key だけの鍵束には入れない。
+    fn set_account(&mut self, id: &str, key: AccountKey) -> Result<(), JsError> {
+        if self.vault_only {
+            return Err(JsError::new("この鍵束には Account Key を入れられません"));
+        }
+        if let Some((current, _)) = &self.account {
+            if current != id {
+                return Err(JsError::new("別の Account Key がすでにあります"));
+            }
+        }
+        self.account = Some((id.to_owned(), key));
+        Ok(())
+    }
+
+    /// ローテーションの新しい Vault Key を包む。Account Key を持つ鍵束（版 2）では Account Key で、
+    /// そうでなければ Master Key で包む（ADR 0017 の 1。版 2 の保留中のローテーションは、Master Key が
+    /// 変わっても開けるように Account Key で包む）。
+    fn wrap_rotation_key(
+        &self,
+        vault_id: &str,
+        key_epoch: u64,
+        key: &SymmetricKey,
+    ) -> Result<Envelope, JsError> {
+        match &self.account {
+            Some((_, account)) => {
+                serk_core::wrap_vault_key_with_account_key(account, vault_id, key_epoch, key)
+            }
+            None => serk_core::wrap_vault_key(self.master()?, vault_id, key_epoch, key),
+        }
+        .map_err(to_js_error)
+    }
+
+    fn unwrap_rotation_key(
+        &self,
+        vault_id: &str,
+        key_epoch: u64,
+        wrapped: &Envelope,
+    ) -> Result<SymmetricKey, JsError> {
+        match &self.account {
+            Some((_, account)) => {
+                serk_core::unwrap_vault_key_with_account_key(account, vault_id, key_epoch, wrapped)
+            }
+            None => serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, wrapped),
+        }
+        .map_err(to_js_error)
     }
 
     fn account_key(&self) -> Result<&(String, AccountKey), JsError> {
@@ -652,6 +709,7 @@ impl Keyring {
         key_epoch: u64,
     ) -> Result<String, JsError> {
         let key = self.vault_key(vault_id)?;
+        self.master_for_vault_wrap()?;
         let new_master = target.master()?;
         let wrapped =
             serk_core::wrap_vault_key(new_master, vault_id, key_epoch, key).map_err(to_js_error)?;
@@ -681,7 +739,14 @@ impl Keyring {
 
     /// Vault Key を持っている。
     pub fn has_vault(&self, vault_id: &str) -> bool {
-        (self.master.is_some() || self.vault_only) && self.vaults.contains_key(vault_id)
+        (self.master.is_some() || self.account.is_some() || self.vault_only)
+            && self.vaults.contains_key(vault_id)
+    }
+
+    /// Master Key を持っている（パスワードから開いた鍵束）。PRF や復旧キーで Account Key だけを開いた
+    /// 鍵束は [`Keyring::is_unlocked`] が真でも、これは偽になる。Master Key が要る操作の前に見る。
+    pub fn has_master_key(&self) -> bool {
+        self.master.is_some()
     }
 
     /// 今の Vault Key だけを捨てる（同期で開き直す前）。ローテーション中の新しい鍵は残す。

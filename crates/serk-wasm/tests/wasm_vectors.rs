@@ -882,6 +882,32 @@ fn account_key_golden_vectors() {
     )
     .unwrap();
     assert_eq!(again.to_string(), v::MASTER_WRAP);
+    for (key, nonce, plaintext, aad, expected) in [
+        (
+            ak.as_symmetric_key(),
+            v::VAULT_WRAP_NONCE_START,
+            v::VAULT_KEY.to_vec(),
+            Aad::vault_key(v::VAULT_ID, v::KEY_EPOCH),
+            v::VAULT_WRAP,
+        ),
+        (
+            serk_core::SymmetricKey::from_slice(&decode_hex(v::PRF_WRAP_KEY_HEX)).unwrap(),
+            v::PRF_WRAP_NONCE_START,
+            ak.as_bytes().to_vec(),
+            Aad::new("", v::CREDENTIAL_ID_B64, RecordKind::AccountKeyPrfWrap),
+            v::PRF_WRAP,
+        ),
+        (
+            serk_core::SymmetricKey::from_slice(&decode_hex(v::RECOVERY_WRAP_KEY_HEX)).unwrap(),
+            v::RECOVERY_WRAP_NONCE_START,
+            ak.as_bytes().to_vec(),
+            Aad::new("", v::RECOVERY_KEY_ID, RecordKind::AccountKeyRecoveryWrap),
+            v::RECOVERY_WRAP,
+        ),
+    ] {
+        let env = encrypt_with_nonce(&key, &v::nonce(nonce), &plaintext, &aad).unwrap();
+        assert_eq!(env.to_string(), expected);
+    }
     assert_eq!(
         serk_core::prf_unlock_input().to_vec(),
         decode_hex(v::PRF_UNLOCK_INPUT_HEX)
@@ -1037,6 +1063,60 @@ fn account_key_golden_vectors() {
     by_rec.clear();
     assert!(!by_rec.is_unlocked());
     assert!(by_rec.account_key_id().is_none());
+
+    assert!(by_prf.has_vault(v::VAULT_ID));
+    assert!(!by_prf.has_master_key());
+    // 違う recovery_key_id では開けない
+    assert!(
+        serk_wasm::Keyring::empty()
+            .unlock_account_key_with_recovery(
+                &rk_js,
+                &sk_js,
+                v::ACCOUNT_KEY_ID,
+                v::ACCOUNT_KEY_ID,
+                v::RECOVERY_WRAP,
+            )
+            .is_err()
+    );
+    // 別の ID の Account Key には置き換えない
+    assert!(
+        by_prf
+            .unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, "other-id", v::PRF_WRAP)
+            .is_err()
+    );
+
+    // 版 2 の鍵束（Account Key を持つ）では、Vault Key を Master Key で包む操作を断り、
+    // ローテーションの新しい鍵は Account Key で包む
+    assert!(kr.create_vault_key("vault-new").is_err());
+    assert!(kr.rewrap_vault_for(&kr, v::VAULT_ID, v::KEY_EPOCH).is_err());
+    let rot: Envelope = kr
+        .begin_rotation("h1", v::VAULT_ID, v::KEY_EPOCH + 1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        serk_core::unwrap_vault_key_with_account_key(&ak, v::VAULT_ID, v::KEY_EPOCH + 1, &rot)
+            .is_ok()
+    );
+    assert!(serk_core::unwrap_vault_key(&master, v::VAULT_ID, v::KEY_EPOCH + 1, &rot).is_err());
+    assert!(
+        kr.rotation_matches("h1", v::VAULT_ID, v::KEY_EPOCH + 1, &rot.to_string())
+            .unwrap()
+    );
+    let created: Envelope = kr
+        .create_vault_key_with_account_key("vault-new")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::unwrap_vault_key_with_account_key(&ak, "vault-new", 1, &created).is_ok());
+
+    // Vault Key だけの鍵束にしたら Account Key も捨てる
+    kr.drop_master().unwrap();
+    assert!(kr.account_key_id().is_none());
+    assert!(
+        kr.unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, v::ACCOUNT_KEY_ID, v::PRF_WRAP)
+            .is_err()
+    );
 
     // 汎用の encrypt は Account Key のラップの種類を受け付けない
     assert!(

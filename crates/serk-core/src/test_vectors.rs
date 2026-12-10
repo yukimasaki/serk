@@ -1659,5 +1659,25 @@ mod tests {
             unwrap_account_key_with_recovery(&keys.wrap_key, v::RECOVERY_KEY_ID, &wrapped).unwrap(),
             ak
         );
+        let again = encrypt_with_nonce(
+            &keys.wrap_key,
+            &v::nonce(v::RECOVERY_WRAP_NONCE_START),
+            ak.as_bytes(),
+            &Aad::new("", v::RECOVERY_KEY_ID, RecordKind::AccountKeyRecoveryWrap),
+        )
+        .unwrap();
+        assert_eq!(again.to_string(), v::RECOVERY_WRAP);
+        let again = encrypt_with_nonce(
+            &ak.as_symmetric_key(),
+            &v::nonce(v::VAULT_WRAP_NONCE_START),
+            v::VAULT_KEY,
+            &Aad::vault_key(v::VAULT_ID, v::KEY_EPOCH),
+        )
+        .unwrap();
+        assert_eq!(again.to_string(), v::VAULT_WRAP);
+        assert_eq!(
+            RecoveryKey::parse(&v::RECOVERY_KEY_TEXT[3..]),
+            Err(crate::error::Error::MalformedRecoveryKey)
+        );
     }
 }
