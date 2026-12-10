@@ -41,6 +41,17 @@ pub fn router() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
         )
         .route(
+            "/account/key-hierarchy",
+            post(account::switch_key_hierarchy)
+                .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
+            "/account/key-hierarchy/staged-vaults",
+            post(account::stage_key_hierarchy_vaults)
+                .delete(account::clear_key_hierarchy_staged_vaults)
+                .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
             "/account",
             get(account::get_account).delete(account::delete_account),
         )
@@ -84,6 +95,10 @@ pub fn router() -> Router<AppState> {
             post(login::approval_approve),
         )
         .route("/auth/login/approvals/deny", post(login::approval_deny))
+        .route(
+            "/auth/login/approvals/options",
+            post(login::approval_options),
+        )
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/sessions", get(auth::list_sessions))

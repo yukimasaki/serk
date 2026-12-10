@@ -160,6 +160,7 @@ fn logout_blocks_unlock_and_decryption_until_login() {
             device_name: None,
             no_agent: true,
             timeout: 60,
+            recovery_code: false,
         },
     )
     .unwrap();
@@ -364,6 +365,7 @@ fn register_shows_and_confirms_the_secret_key_before_registering() {
         device_name: None,
         no_agent: true,
         timeout: 60,
+        recovery_code: false,
     };
     let ctx_with = |p: std::rc::Rc<Scripted>| session::Ctx {
         home: crate::state::Home::new(dir.path().join("home")),
@@ -426,6 +428,7 @@ fn register_stops_before_the_secret_key_when_signups_are_closed() {
         device_name: None,
         no_agent: true,
         timeout: 60,
+        recovery_code: false,
     };
     let err = session::register(&ctx, args).unwrap_err();
     assert!(
@@ -1325,6 +1328,7 @@ fn login_records_the_key_epoch_it_verified() {
             device_name: None,
             no_agent: true,
             timeout: 60,
+            recovery_code: false,
         },
     )
     .unwrap();
@@ -1694,6 +1698,7 @@ fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
             device_name: None,
             no_agent: false,
             timeout: 300,
+            recovery_code: false,
         };
         let result = session::finish_login(
             &f.ctx(Scripted::new(&[])),
@@ -2123,6 +2128,7 @@ fn migrate_does_not_undo_a_logout_made_meanwhile() {
             .unwrap()
             .replacen("  case \"$cmd\" in\n", &hook, 1);
     std::fs::write(&fake.script, script).unwrap();
+    fake.wait_executable();
     let ctx = f.ctx(Scripted::new(&[PASSWORD]));
     let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
     assert!(format!("{e:#}").contains("ログアウト"), "{e:#}");
@@ -2153,6 +2159,7 @@ fn migrate_does_not_touch_another_account_logged_in_meanwhile() {
             .unwrap()
             .replacen("  case \"$cmd\" in\n", &hook, 1);
     std::fs::write(&fake.script, script).unwrap();
+    fake.wait_executable();
     let ctx = f.ctx(Scripted::new(&[PASSWORD]));
     let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
     assert!(format!("{e:#}").contains("別のアカウント"), "{e:#}");

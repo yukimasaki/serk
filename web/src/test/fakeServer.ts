@@ -57,6 +57,12 @@ export class FakeServer {
   /** アクセストークンとリフレッシュトークンの持ち主（メールアドレス）。 */
   private tokenOwner = new Map<string, string>();
   pageSize = 100;
+  /**
+   * パスキーを登録したアカウントの復旧コード（メールアドレスごと、ADR 0015）。入っていれば、
+   * ログインは保留中のログイン（202）を返し、復旧コードで終える。
+   */
+  recoveryCodes = new Map<string, Set<string>>();
+  private pendingLogins = new Map<string, { email: string; secret: string }>();
   users = new Map<string, User>();
   vaults = new Map<string, ServerVault>();
   items = new Map<string, ServerItem>();
@@ -242,7 +248,30 @@ export class FakeServer {
     if (path === "/auth/login" && method === "POST") {
       const user = this.users.get(String(b.email));
       if (!user || user.authKey !== b.auth_key) return json(401, { error: "unauthorized" });
+      if (this.recoveryCodes.has(user.email)) {
+        const id = `pl-${this.next()}`;
+        const secret = `serk_pl_${id}`;
+        this.pendingLogins.set(id, { email: user.email, secret });
+        return json(202, {
+          status: "second_factor_required",
+          pending_login_id: id,
+          poll_secret: secret,
+          user_code: "ABCD-EFGH",
+          verification_uri: "http://localhost/login/approve",
+          verification_uri_complete: "http://localhost/login/approve#code=ABCD-EFGH",
+          expires_at: Date.now() + 600_000,
+          interval: 3,
+        });
+      }
       return json(200, this.issueTokens(user.email));
+    }
+    if (path === "/auth/login/recovery" && method === "POST") {
+      const pending = this.pendingLogins.get(String(b.pending_login_id));
+      if (!pending || pending.secret !== b.poll_secret) return json(410, { error: "login_expired" });
+      const codes = this.recoveryCodes.get(pending.email);
+      if (!codes?.delete(String(b.recovery_code))) return json(403, { error: "second_factor_failed" });
+      this.pendingLogins.delete(String(b.pending_login_id));
+      return json(200, this.issueTokens(pending.email));
     }
     if (path === "/auth/refresh" && method === "POST") {
       const token = String(b.refresh_token);
@@ -267,6 +296,12 @@ export class FakeServer {
     if (session.revoked) return json(401, { error: "unauthorized" });
     const user = this.user(this.tokenOwner.get(auth)!);
 
+    if (path === "/account/passkeys" && method === "GET") {
+      return json(200, { passkeys: this.recoveryCodes.has(user.email) ? [{ id: 1, name: "Windows Hello", created_at: 0, last_used_at: null }] : [] });
+    }
+    if (path === "/account/recovery-codes" && method === "GET") {
+      return json(200, { remaining: this.recoveryCodes.get(user.email)?.size ?? 0 });
+    }
     if (path === "/auth/logout" && method === "POST") {
       this.access.delete(auth);
       session.revoked = true;

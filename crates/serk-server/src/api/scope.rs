@@ -8,7 +8,11 @@
 //! - 範囲の Vault の行とラップ済み鍵（`GET /vaults/{vault_id}`）
 //! - 範囲の Vault に絞った差分同期（`GET /sync?vault_ids=...`。`vault_ids` は必須で、範囲に
 //!   含まれる ID だけ）
-//! - 第 2 段の鍵導出のパラメータ（`GET /account/master-kdf`）
+//! - 第 2 段の鍵導出のパラメータ（`GET /account/master-kdf`）。鍵の階層の版 2（ADR 0017 の 1）では、
+//!   Master Key で包んだ Account Key（暗号文）と Account Key の ID も含む。開くには Master Key（マスター
+//!   パスワードと Secret Key）が要る。拡張だけで解錠するときは、解錠のあいだだけ Master Key と Account Key を
+//!   持ち、範囲の Vault Key を開いたら捨てる（ADR 0014 の 2）。範囲の外の Vault のラップは、拡張用の
+//!   セッションでは取れない
 //! - 自分のログアウト（`POST /auth/logout`）。リフレッシュは `AuthUser` を使わず、
 //!   リフレッシュトークンで同じセッションの行を更新するので、範囲はそのまま引き継がれる
 

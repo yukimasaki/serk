@@ -6,11 +6,17 @@
 //!
 //! サーバは送られたラップが正しいかを確かめられない（ゼロ知識）。クライアントは送る前に、新しい
 //! Master Key で取り出して確かめる（ADR 0012 の 4 節の手順 4）。
+//!
+//! 鍵の階層の版 2（ADR 0017 の 1）：Vault Key は Account Key でラップし、Account Key を Master Key で
+//! 包んで `users.wrapped_account_key` に置く。版 2 のアカウントでは、第 2 段の切り替えとパスワードの
+//! 変更は Account Key のラップ 1 つを置き換えるだけで、Vault のラップと保留中のローテーションは
+//! 照らさない。版 1 から版 2 への切り替えは `POST /account/key-hierarchy` で、全 Vault のラップを
+//! 1 つのトランザクションで置き換える（`SERK_KEY_HIERARCHY_V2` が有効なときだけ）。
 
 use std::collections::{HashMap, HashSet};
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 
 use zeroize::Zeroizing;
@@ -36,6 +42,13 @@ pub struct MasterKdfState {
     pub master_kdf: Option<MasterKdfDto>,
     /// サーバの目標（`SERK_KDF_TARGET`）。設定が無ければ `null`。
     pub master_kdf_target: Option<CostDto>,
+    /// 鍵の階層の版（1 か 2。ADR 0017 の 1）。
+    pub key_hierarchy: i64,
+    /// Account Key の ID。版 1 なら `null`。
+    pub account_key_id: Option<String>,
+    /// 今の世代の Master Key で包んだ Account Key。版 1 なら `null`（ADR 0017 の 5。PRF でログインした
+    /// セッションが、パスワードでのロック解除に使う）。
+    pub wrapped_account_key: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -45,6 +58,9 @@ struct MasterRow {
     master_kdf_iterations: Option<u32>,
     master_kdf_parallelism: Option<u32>,
     master_kdf_salt: Option<Vec<u8>>,
+    key_hierarchy: i64,
+    account_key_id: Option<String>,
+    wrapped_account_key: Option<String>,
 }
 
 impl MasterRow {
@@ -70,7 +86,7 @@ impl MasterRow {
 }
 
 const MASTER_COLUMNS: &str = "master_key_generation, master_kdf_memory_kib, master_kdf_iterations,
-     master_kdf_parallelism, master_kdf_salt";
+     master_kdf_parallelism, master_kdf_salt, key_hierarchy, account_key_id, wrapped_account_key";
 
 async fn master_row<'e, E>(executor: E, user_id: i64) -> ApiResult<MasterRow>
 where
@@ -94,7 +110,59 @@ pub async fn get_master_kdf(
         master_key_generation: row.master_key_generation,
         master_kdf: row.dto(),
         master_kdf_target: state.settings.kdf_target.map(CostDto::from),
+        key_hierarchy: row.key_hierarchy,
+        account_key_id: row.account_key_id,
+        wrapped_account_key: row.wrapped_account_key,
     }))
+}
+
+/// 鍵の階層の版 2 で、Master Key を変える確定に添える値（ADR 0017 の 1）。
+///
+/// - `key_hierarchy`：クライアントが見ている版。付けなければ 1。アカウントの今の版と違えば 409
+///   `key_hierarchy_changed`
+/// - `account_key_id`：包み直した Account Key の ID。版 2 では今の `users.account_key_id` と照らす
+///   （違えば 409 `account_key_changed`）。版 1 から版 2 への切り替えでは新しい Account Key の ID
+/// - `wrapped_account_key`：新しい Master Key で包んだ Account Key
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Hierarchy<'a> {
+    pub key_hierarchy: Option<i64>,
+    pub account_key_id: Option<&'a str>,
+    pub wrapped_account_key: Option<&'a str>,
+}
+
+impl Hierarchy<'_> {
+    /// 形を確かめる（ID は 32 文字の小文字の 16 進、ラップはエンベロープ）。
+    fn validate(&self) -> ApiResult<()> {
+        if let Some(v) = self.key_hierarchy
+            && v != 1
+            && v != 2
+        {
+            return Err(ApiError::BadRequest("invalid_key_hierarchy"));
+        }
+        if let Some(id) = self.account_key_id {
+            validate_account_key_id(id)?;
+        }
+        if let Some(w) = self.wrapped_account_key {
+            if w.len() > MAX_REWRAPPED_KEY_LEN {
+                return Err(ApiError::BadRequest("invalid_envelope"));
+            }
+            validate_envelope(w)?;
+        }
+        Ok(())
+    }
+}
+
+/// Account Key の ID（16 バイトの乱数の小文字の 16 進、32 文字）か。
+pub(crate) fn validate_account_key_id(id: &str) -> ApiResult<()> {
+    if id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest("invalid_account_key_id"))
+    }
 }
 
 /// 切り替えで送る、1 つの Vault の新しいラップ。
@@ -119,9 +187,28 @@ pub struct SwitchMasterKdf {
     /// 新しい第 2 段のパラメータ（コストはサーバの目標と同じ、ソルトは 16 バイト）。
     pub master_kdf: MasterKdfDto,
     /// 新しいラップ。[`stage_vaults`] で同じソルトに預けたラップとあわせて、そのユーザーの全 Vault
-    /// （過不足なく）。全部を預けたなら空でよい。
+    /// （過不足なく）。全部を預けたなら空でよい。版 2 のアカウントでは空にする。
     #[serde(default)]
     pub vaults: Vec<VaultRewrap>,
+    /// 鍵の階層の版（[`Hierarchy`]）。版 2 のアカウントでは 2 を付ける。
+    #[serde(default)]
+    pub key_hierarchy: Option<i64>,
+    /// 版 2：今の Account Key の ID。
+    #[serde(default)]
+    pub account_key_id: Option<String>,
+    /// 版 2：新しい Master Key で包んだ Account Key。
+    #[serde(default)]
+    pub wrapped_account_key: Option<String>,
+}
+
+impl SwitchMasterKdf {
+    fn hierarchy(&self) -> Hierarchy<'_> {
+        Hierarchy {
+            key_hierarchy: self.key_hierarchy,
+            account_key_id: self.account_key_id.as_deref(),
+            wrapped_account_key: self.wrapped_account_key.as_deref(),
+        }
+    }
 }
 
 /// 送られたラップの形を確かめる（ID、長さ、エンベロープ、同じ Vault が 2 回ないこと）。
@@ -147,6 +234,12 @@ pub struct StageVaults {
     /// 確定で送るのと同じ、新しい第 2 段のパラメータ（コストはサーバの目標と同じ）。
     pub master_kdf: MasterKdfDto,
     pub vaults: Vec<VaultRewrap>,
+    /// 確定で送るのと同じ鍵の階層の版（[`Hierarchy`]）。
+    #[serde(default)]
+    pub key_hierarchy: Option<i64>,
+    /// 版 2 への切り替え：確定で送るのと同じ、新しい Account Key の ID（試みを見分けるのに使う）。
+    #[serde(default)]
+    pub account_key_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -166,6 +259,8 @@ pub(crate) enum Purpose {
     Kdf,
     /// マスターパスワードの変更（ADR 0016 の 2）。
     Password,
+    /// 鍵の階層の版 1 から版 2 への切り替え（ADR 0017 の 1）。
+    KeyHierarchy,
 }
 
 impl Purpose {
@@ -173,6 +268,7 @@ impl Purpose {
         match self {
             Self::Kdf => "kdf",
             Self::Password => "password",
+            Self::KeyHierarchy => "key_hierarchy",
         }
     }
 }
@@ -214,29 +310,43 @@ async fn stage(
 ) -> ApiResult<StagedVaults> {
     let salt = req.master_kdf.salt_bytes()?;
     validate_rewraps(&req.vaults)?;
+    let hierarchy = Hierarchy {
+        key_hierarchy: req.key_hierarchy,
+        account_key_id: req.account_key_id.as_deref(),
+        wrapped_account_key: None,
+    };
+    hierarchy.validate()?;
+    let attempt = attempt_id(purpose, &hierarchy)?;
     let mut tx = user.begin_write(state).await?;
     // 確定と同じ照合を、預けるのと同じトランザクションで行う。遅れて届いた分（別の端末がもう
     // 切り替えた・目標が変わった）を預けて残さない。
-    check_switch_preconditions(
+    let current = check_switch_preconditions(
         state,
         &mut tx,
         user.user_id,
         purpose,
         req.expected_generation,
         &req.master_kdf,
+        &hierarchy,
     )
     .await?;
+    // 版 2 のアカウントは Vault のラップを置き換えないので、預けるものが無い。
+    if current.key_hierarchy == 2 {
+        return Err(ApiError::BadRequest("staging_not_needed"));
+    }
     // 同じ用途で、違うパラメータ（ソルトかコスト）で預けてあったものは消す（違う Master Key の
     // ラップを混ぜない）。ほかの用途で預けたものは残す（別の端末の切り替えを壊さない）。
+    // 版 2 への切り替えでは、同じ試み（`attempt_id`）の中だけで消す（ほかの端末の試みは残す）。
     let cost = req.master_kdf.cost();
     sqlx::query(
         "DELETE FROM master_kdf_staged_vaults
-         WHERE user_id = ? AND purpose = ?
+         WHERE user_id = ? AND purpose = ? AND attempt_id = ?
            AND NOT (master_kdf_salt = ? AND master_kdf_memory_kib = ?
                     AND master_kdf_iterations = ? AND master_kdf_parallelism = ?)",
     )
     .bind(user.user_id)
     .bind(purpose.as_str())
+    .bind(attempt)
     .bind(&salt)
     .bind(cost.memory_kib)
     .bind(cost.iterations)
@@ -247,17 +357,18 @@ async fn stage(
     for v in &req.vaults {
         let inserted = sqlx::query(
             "INSERT INTO master_kdf_staged_vaults
-                 (user_id, purpose, vault_id, master_kdf_salt, master_kdf_memory_kib,
+                 (user_id, purpose, attempt_id, vault_id, master_kdf_salt, master_kdf_memory_kib,
                   master_kdf_iterations, master_kdf_parallelism, generation, version, key_epoch,
                   wrapped_key, created_at)
-             SELECT ?, ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM vaults WHERE user_id = ? AND id = ?
-             ON CONFLICT (user_id, purpose, vault_id) DO UPDATE SET
+             SELECT ?, ?, ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM vaults WHERE user_id = ? AND id = ?
+             ON CONFLICT (user_id, purpose, attempt_id, vault_id) DO UPDATE SET
                  generation = excluded.generation, version = excluded.version,
                  key_epoch = excluded.key_epoch,
                  wrapped_key = excluded.wrapped_key, created_at = excluded.created_at",
         )
         .bind(user.user_id)
         .bind(purpose.as_str())
+        .bind(attempt)
         .bind(&salt)
         .bind(cost.memory_kib)
         .bind(cost.iterations)
@@ -276,27 +387,45 @@ async fn stage(
         }
     }
     let staged: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM master_kdf_staged_vaults WHERE user_id = ? AND purpose = ?",
+        "SELECT count(*) FROM master_kdf_staged_vaults
+         WHERE user_id = ? AND purpose = ? AND attempt_id = ?",
     )
     .bind(user.user_id)
     .bind(purpose.as_str())
+    .bind(attempt)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(StagedVaults { staged })
 }
 
-/// 切り替えとラップを預けるときの照合（同じ書き込みのトランザクションの中で行う）。
+/// 預けたラップの試みの ID。版 2 への切り替えでは、新しい Account Key の ID（端末ごとの試みごとに
+/// 別の乱数）。ほかの用途では空文字列。
+fn attempt_id<'a>(purpose: Purpose, hierarchy: &Hierarchy<'a>) -> ApiResult<&'a str> {
+    match purpose {
+        Purpose::KeyHierarchy => hierarchy
+            .account_key_id
+            .ok_or(ApiError::BadRequest("invalid_account_key_id")),
+        Purpose::Kdf | Purpose::Password => Ok(""),
+    }
+}
+
+/// 切り替えとラップを預けるときの照合（同じ書き込みのトランザクションの中で行う）。今の行を返す。
 ///
 /// - 同じ DB を使う別のプロセスが目標を上げていれば（層が 1 つ増える）、このプロセスの目標は古い。
 ///   古い目標で、もう高いコストに切り替えたアカウントを低いコストに戻さないよう 503 で断る
-/// - 保留中の Vault Key のローテーションがあれば 409 `rotation_pending`
+/// - 鍵の階層の版（ADR 0017 の 1）：
+///   - 版 2 への切り替え：`SERK_KEY_HIERARCHY_V2` が無効なら 409 `key_hierarchy_disabled`。
+///     アカウントがもう版 2 なら 409 `key_hierarchy_changed`
+///   - 第 2 段の切り替えとパスワードの変更：送られた版（無ければ 1）が今の版と違えば 409
+///     `key_hierarchy_changed`。版 2 なら、送られた `account_key_id` が今の値と違えば 409
+///     `account_key_changed`
+/// - 版 1 のアカウント（版 2 への切り替えを含む）で、保留中の Vault Key のローテーションがあれば
+///   409 `rotation_pending`。版 2 のアカウントでは照らさない（保留中のローテーションの新しい鍵は
+///   Account Key でラップしてあり、Master Key が変わっても開ける。ADR 0017 の 1 の 2026-12-10 の追記）
 /// - 世代が `expected_generation` と違えば 409 `master_key_changed`
 /// - 第 2 段のコストを、用途ごとの決まりで照らす（[`expected_master_cost`]）。違えば 409
 ///   `kdf_target_changed`。第 2 段の切り替えで、今の値がもう目標なら 409 `kdf_up_to_date`
-///
-/// 鍵の階層の版 2（ADR 0017 の 1）を入れるときは、版 2 のアカウントではローテーションと Vault の
-/// 集合を照らさず、`account_key_id` を照らす形をここに足す。
 async fn check_switch_preconditions(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -304,22 +433,48 @@ async fn check_switch_preconditions(
     purpose: Purpose,
     expected_generation: i64,
     master_kdf: &MasterKdfDto,
-) -> ApiResult<()> {
+    hierarchy: &Hierarchy<'_>,
+) -> ApiResult<MasterRow> {
     ensure_layers_current(state, &mut **tx).await?;
-    // 保留中の Vault Key のローテーション（ADR 0013）は、新しい Vault Key を今の Master Key で
-    // ラップして持っている。切り替えると、そのラップは新しい Master Key で開けなくなるので、
-    // ローテーションを確定するか取りやめるまで切り替えない。
-    let rotating: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM vault_rotations r JOIN vaults v ON v.pk = r.vault_pk
-                        WHERE v.user_id = ?)",
-    )
-    .bind(user_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    if rotating {
-        return Err(ApiError::Conflict("rotation_pending"));
-    }
     let current = master_row(&mut **tx, user_id).await?;
+    match purpose {
+        Purpose::KeyHierarchy => {
+            if !state.settings.key_hierarchy_v2 {
+                return Err(ApiError::Conflict("key_hierarchy_disabled"));
+            }
+            if current.key_hierarchy != 1 {
+                return Err(ApiError::Conflict("key_hierarchy_changed"));
+            }
+        }
+        Purpose::Kdf | Purpose::Password => {
+            if hierarchy.key_hierarchy.unwrap_or(1) != current.key_hierarchy {
+                return Err(ApiError::Conflict("key_hierarchy_changed"));
+            }
+            if current.key_hierarchy == 2 {
+                if hierarchy.account_key_id != current.account_key_id.as_deref() {
+                    return Err(ApiError::Conflict("account_key_changed"));
+                }
+            } else if hierarchy.account_key_id.is_some() || hierarchy.wrapped_account_key.is_some()
+            {
+                return Err(ApiError::BadRequest("unexpected_account_key"));
+            }
+        }
+    }
+    if current.key_hierarchy == 1 {
+        // 保留中の Vault Key のローテーション（ADR 0013）は、新しい Vault Key を今の Master Key で
+        // ラップして持っている。切り替えると、そのラップは新しい Master Key で開けなくなるので、
+        // ローテーションを確定するか取りやめるまで切り替えない。
+        let rotating: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM vault_rotations r JOIN vaults v ON v.pk = r.vault_pk
+                            WHERE v.user_id = ?)",
+        )
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if rotating {
+            return Err(ApiError::Conflict("rotation_pending"));
+        }
+    }
     if current.master_key_generation != expected_generation {
         return Err(ApiError::Conflict("master_key_changed"));
     }
@@ -334,14 +489,15 @@ async fn check_switch_preconditions(
     if purpose == Purpose::Kdf && current.cost() == state.settings.kdf_target {
         return Err(ApiError::Conflict("kdf_up_to_date"));
     }
-    Ok(())
+    Ok(current)
 }
 
 /// 新しい第 2 段のコストの決まり。
 ///
 /// - 第 2 段の切り替え（ADR 0012 の 5 節）：サーバの目標。目標が無ければ切り替えられない
-/// - パスワードの変更（ADR 0016 の 2-2 の表）：目標があれば目標。無ければ、v2 のアカウントは今の
-///   コスト、v1 のアカウントは `serk-core` の第 2 段の下限。変えたあとは必ず v2 になる
+/// - パスワードの変更（ADR 0016 の 2-2 の表）と鍵の階層の版 2 への切り替え（ADR 0017 の 1。版 2 は
+///   第 2 段の上にだけ置く）：目標があれば目標。無ければ、v2 のアカウントは今のコスト、v1 のアカウントは
+///   `serk-core` の第 2 段の下限。変えたあとは必ず v2 になる
 fn expected_master_cost(
     state: &AppState,
     purpose: Purpose,
@@ -352,7 +508,7 @@ fn expected_master_cost(
     }
     match purpose {
         Purpose::Kdf => Err(ApiError::Conflict("kdf_target_changed")),
-        Purpose::Password => Ok(current.cost().unwrap_or(Argon2Cost {
+        Purpose::Password | Purpose::KeyHierarchy => Ok(current.cost().unwrap_or(Argon2Cost {
             memory_kib: serk_core::kdf::MASTER_COST_MIN.memory_kib,
             iterations: serk_core::kdf::MASTER_COST_MIN.iterations,
             parallelism: serk_core::kdf::MASTER_COST_MIN.parallelism,
@@ -436,6 +592,7 @@ pub async fn switch_master_kdf(
     ApiJson(req): ApiJson<SwitchMasterKdf>,
 ) -> ApiResult<Json<SwitchedMasterKdf>> {
     validate_rewraps(&req.vaults)?;
+    req.hierarchy().validate()?;
     // Vault の作成・ラップの更新と直列にする（ADR 0012 の 5-1。どれも書き込みのロックを最初に取る）。
     let mut tx = user.begin_write(&state).await?;
     let generation = replace_master_key(
@@ -446,6 +603,7 @@ pub async fn switch_master_kdf(
         req.expected_generation,
         &req.master_kdf,
         &req.vaults,
+        &req.hierarchy(),
     )
     .await?;
     commit_and_checkpoint(&state, tx, "第 2 段の切り替え").await?;
@@ -461,6 +619,9 @@ pub async fn switch_master_kdf(
 /// パラメータで預けたラップと本文のラップを合わせた全 Vault との照合、置き換えを行い、そのユーザーの
 /// 一時保存を用途によらずすべて消す（ほかの用途で預けたラップは、古い Master Key のもの。確定したあとの
 /// DB に残さない）。新しい世代を返す。
+// 照合に要る値（用途・世代・パラメータ・ラップ・版）をそのまま受ける。まとめた型を作ると、3 つの
+// 呼び出し元がそれぞれ組み立てるだけになる。
+#[allow(clippy::too_many_arguments)]
 async fn replace_master_key(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -469,10 +630,64 @@ async fn replace_master_key(
     expected_generation: i64,
     master_kdf: &MasterKdfDto,
     vaults: &[VaultRewrap],
+    hierarchy: &Hierarchy<'_>,
 ) -> ApiResult<i64> {
     let salt = master_kdf.salt_bytes()?;
-    check_switch_preconditions(state, tx, user_id, purpose, expected_generation, master_kdf)
+    let current = check_switch_preconditions(
+        state,
+        tx,
+        user_id,
+        purpose,
+        expected_generation,
+        master_kdf,
+        hierarchy,
+    )
+    .await?;
+    let cost = master_kdf.cost();
+
+    if current.key_hierarchy == 2 {
+        // 版 2：Vault Key は Account Key でラップしてあり、Master Key が変わっても変わらない。
+        // Master Key で包んだ Account Key 1 つを置き換える（ADR 0017 の 1）。
+        if !vaults.is_empty() {
+            return Err(ApiError::BadRequest("unexpected_vaults"));
+        }
+        let wrapped = hierarchy
+            .wrapped_account_key
+            .ok_or(ApiError::BadRequest("missing_wrapped_account_key"))?;
+        let generation: i64 = sqlx::query_scalar(
+            "UPDATE users
+             SET master_kdf_memory_kib = ?, master_kdf_iterations = ?, master_kdf_parallelism = ?,
+                 master_kdf_salt = ?, master_key_generation = master_key_generation + 1,
+                 wrapped_account_key = ?
+             WHERE id = ?
+             RETURNING master_key_generation",
+        )
+        .bind(cost.memory_kib)
+        .bind(cost.iterations)
+        .bind(cost.parallelism)
+        .bind(&salt)
+        .bind(wrapped)
+        .bind(user_id)
+        .fetch_one(&mut **tx)
         .await?;
+        sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(generation);
+    }
+    let attempt = attempt_id(purpose, hierarchy)?;
+    let new_account_key = match purpose {
+        Purpose::KeyHierarchy => Some((
+            hierarchy
+                .account_key_id
+                .ok_or(ApiError::BadRequest("invalid_account_key_id"))?,
+            hierarchy
+                .wrapped_account_key
+                .ok_or(ApiError::BadRequest("missing_wrapped_account_key"))?,
+        )),
+        Purpose::Kdf | Purpose::Password => None,
+    };
 
     // メタデータは中身を読まず、バイト数だけを SQLite に数えさせる（大きなメタデータの Vault が
     // 多くても、切り替えでメモリに読み込まない）。
@@ -483,16 +698,17 @@ async fn replace_master_key(
     .bind(user_id)
     .fetch_all(&mut **tx)
     .await?;
-    // 同じ用途・同じパラメータ（ソルトとコスト）で預けたラップと、本文のラップをあわせる。
+    // 同じ用途・同じ試み・同じパラメータ（ソルトとコスト）で預けたラップと、本文のラップをあわせる。
     // 両方にある Vault は 400。
-    let cost = master_kdf.cost();
     let staged: Vec<VaultRewrap> = sqlx::query_as(
         "SELECT vault_id, generation, version, key_epoch, wrapped_key FROM master_kdf_staged_vaults
-         WHERE user_id = ? AND purpose = ? AND master_kdf_salt = ? AND master_kdf_memory_kib = ?
-           AND master_kdf_iterations = ? AND master_kdf_parallelism = ?",
+         WHERE user_id = ? AND purpose = ? AND attempt_id = ? AND master_kdf_salt = ?
+           AND master_kdf_memory_kib = ? AND master_kdf_iterations = ?
+           AND master_kdf_parallelism = ?",
     )
     .bind(user_id)
     .bind(purpose.as_str())
+    .bind(attempt)
     .bind(&salt)
     .bind(cost.memory_kib)
     .bind(cost.iterations)
@@ -539,10 +755,16 @@ async fn replace_master_key(
         .execute(&mut **tx)
         .await?;
     }
+    // 版 2 への切り替えでは、同じ書き込みで版と Account Key のラップを入れる。
+    let (key_hierarchy, account_key_id, wrapped_account_key) = match new_account_key {
+        Some((id, wrapped)) => (2_i64, Some(id), Some(wrapped)),
+        None => (1, None, None),
+    };
     let generation: i64 = sqlx::query_scalar(
         "UPDATE users
          SET master_kdf_memory_kib = ?, master_kdf_iterations = ?, master_kdf_parallelism = ?,
-             master_kdf_salt = ?, master_key_generation = master_key_generation + 1
+             master_kdf_salt = ?, master_key_generation = master_key_generation + 1,
+             key_hierarchy = ?, account_key_id = ?, wrapped_account_key = ?
          WHERE id = ?
          RETURNING master_key_generation",
     )
@@ -550,6 +772,9 @@ async fn replace_master_key(
     .bind(cost.iterations)
     .bind(cost.parallelism)
     .bind(&salt)
+    .bind(key_hierarchy)
+    .bind(account_key_id)
+    .bind(wrapped_account_key)
     .bind(user_id)
     .fetch_one(&mut **tx)
     .await?;
@@ -602,9 +827,28 @@ pub struct ChangePassword {
     /// 新しい第 2 段のパラメータ（ソルトは新しく作る。コストは ADR 0016 の 2-2 の表）。
     pub master_kdf: MasterKdfDto,
     /// 新しいラップ。`POST /account/password/staged-vaults` で同じパラメータに預けたラップと
-    /// あわせて、そのユーザーの全 Vault（過不足なく）。
+    /// あわせて、そのユーザーの全 Vault（過不足なく）。版 2 のアカウントでは空にする。
     #[serde(default)]
     pub vaults: Vec<VaultRewrap>,
+    /// 鍵の階層の版（[`Hierarchy`]）。版 2 のアカウントでは 2 を付ける。
+    #[serde(default)]
+    pub key_hierarchy: Option<i64>,
+    /// 版 2：今の Account Key の ID。
+    #[serde(default)]
+    pub account_key_id: Option<String>,
+    /// 版 2：新しい Master Key で包んだ Account Key。
+    #[serde(default)]
+    pub wrapped_account_key: Option<String>,
+}
+
+impl ChangePassword {
+    fn hierarchy(&self) -> Hierarchy<'_> {
+        Hierarchy {
+            key_hierarchy: self.key_hierarchy,
+            account_key_id: self.account_key_id.as_deref(),
+            wrapped_account_key: self.wrapped_account_key.as_deref(),
+        }
+    }
 }
 
 /// パスワードの変更の応答。この要求のセッションは失効させたので、`session` のトークンに入れ替える。
@@ -636,6 +880,7 @@ pub async fn change_password(
     require_full_session(&user)?;
     req.master_kdf.salt_bytes()?;
     validate_rewraps(&req.vaults)?;
+    req.hierarchy().validate()?;
     let new_auth_key = decode_auth_key(&req.new_auth_key)?;
     // 本人の確かめは、重いラップの検査より前に、トランザクションの外で行う（Argon2id のあいだ
     // 書き込みのロックを持たない）。
@@ -664,6 +909,7 @@ pub async fn change_password(
         req.expected_generation,
         &req.master_kdf,
         &req.vaults,
+        &req.hierarchy(),
     )
     .await?;
     // 検証子の層の並びは、`replace_master_key` の照合（`ensure_layers_current`）で、計算に使った
@@ -893,21 +1139,170 @@ pub async fn get_account(
     }))
 }
 
-/// Vault を書き込むトランザクションの中で、Master Key の世代を照らす（ADR 0012 の 5-1・6 節）。
+// ---------------------------------------------------------------------------
+// POST /account/key-hierarchy（ADR 0017 の 1）
+// ---------------------------------------------------------------------------
+
+/// `POST /account/key-hierarchy` の本文。
+#[derive(Debug, Deserialize)]
+pub struct SwitchKeyHierarchy {
+    /// クライアントが見ている Master Key の世代。
+    pub expected_generation: i64,
+    /// 切り替えたあとの第 2 段のパラメータ。版 2 は第 2 段の上にだけ置く（ADR 0017 の 1）。コストは
+    /// パスワードの変更と同じ表（目標があれば目標、無ければ今のコスト、v1 なら第 2 段の下限）。v2 の
+    /// アカウントで今と同じパラメータなら、Master Key は変わらない。
+    pub master_kdf: MasterKdfDto,
+    /// 新しい Account Key の ID（クライアントが作る 16 バイトの乱数の小文字の 16 進）。
+    pub account_key_id: String,
+    /// 新しい第 2 段の Master Key で包んだ Account Key。
+    pub wrapped_account_key: String,
+    /// Account Key でラップし直した Vault Key。`POST /account/key-hierarchy/staged-vaults` で同じ
+    /// `account_key_id` とパラメータに預けたラップとあわせて、そのユーザーの全 Vault（過不足なく）。
+    #[serde(default)]
+    pub vaults: Vec<VaultRewrap>,
+}
+
+/// 版 2 への切り替えの応答。
+#[derive(Debug, Serialize)]
+pub struct SwitchedKeyHierarchy {
+    pub master_key_generation: i64,
+    pub key_hierarchy: i64,
+    pub account_key_id: String,
+}
+
+/// `POST /account/key-hierarchy`：鍵の階層を版 1 から版 2 に切り替える（ADR 0017 の 1）。
 ///
-/// `sent` はクライアントが付けた世代。付けていない要求は、アカウントが v1（世代 0）のときだけ
-/// 受け付ける。違えば 409 `master_key_changed`（旧い Master Key でラップした Vault を混ぜない）。
-pub(crate) async fn check_master_key_generation(
+/// 全 Vault のラップを Account Key でラップしたものに置き換え、第 2 段のパラメータ・版・Account Key の
+/// ID と Master Key で包んだ Account Key を書き、世代を 1 進める（ほかの端末に知らせる）。照合と
+/// 置き換えは第 2 段の切り替えと同じ（[`replace_master_key`]）。
+///
+/// - `SERK_KEY_HIERARCHY_V2` が無効なら 409 `key_hierarchy_disabled`
+/// - もう版 2 なら 409 `key_hierarchy_changed`
+/// - 保留中のローテーションがあれば 409 `rotation_pending`
+pub async fn switch_key_hierarchy(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiJson(req): ApiJson<SwitchKeyHierarchy>,
+) -> ApiResult<Json<SwitchedKeyHierarchy>> {
+    require_full_session(&user)?;
+    validate_rewraps(&req.vaults)?;
+    let hierarchy = Hierarchy {
+        key_hierarchy: Some(2),
+        account_key_id: Some(&req.account_key_id),
+        wrapped_account_key: Some(&req.wrapped_account_key),
+    };
+    hierarchy.validate()?;
+    let mut tx = user.begin_write(&state).await?;
+    let generation = replace_master_key(
+        &state,
+        &mut tx,
+        user.user_id,
+        Purpose::KeyHierarchy,
+        req.expected_generation,
+        &req.master_kdf,
+        &req.vaults,
+        &hierarchy,
+    )
+    .await?;
+    commit_and_checkpoint(&state, tx, "鍵の階層の版 2 への切り替え").await?;
+    Ok(Json(SwitchedKeyHierarchy {
+        master_key_generation: generation,
+        key_hierarchy: 2,
+        account_key_id: req.account_key_id,
+    }))
+}
+
+/// `POST /account/key-hierarchy/staged-vaults`：版 2 への切り替えで送るラップの一部を預ける。
+/// 本文の `account_key_id` で試みを分け、ほかの端末の試みの一時保存を上書きしない（ADR 0017 の 1）。
+pub async fn stage_key_hierarchy_vaults(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiJson(req): ApiJson<StageVaults>,
+) -> ApiResult<Json<StagedVaults>> {
+    require_full_session(&user)?;
+    stage(&state, &user, Purpose::KeyHierarchy, &req)
+        .await
+        .map(Json)
+}
+
+/// `DELETE /account/key-hierarchy/staged-vaults?account_key_id=...` の問い合わせ。
+#[derive(Debug, Deserialize)]
+pub struct ClearAttempt {
+    /// 取りやめる試み（新しい Account Key の ID）。
+    pub account_key_id: String,
+}
+
+/// `DELETE /account/key-hierarchy/staged-vaults?account_key_id=...`：版 2 への切り替えのために預けた
+/// ラップのうち、その試みの分だけを消す（ほかの端末の試みは残す。ADR 0017 の 1）。
+pub async fn clear_key_hierarchy_staged_vaults(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(q): Query<ClearAttempt>,
+) -> ApiResult<axum::http::StatusCode> {
+    require_full_session(&user)?;
+    validate_account_key_id(&q.account_key_id)?;
+    let mut tx = user.begin_write(&state).await?;
+    sqlx::query(
+        "DELETE FROM master_kdf_staged_vaults
+         WHERE user_id = ? AND purpose = ? AND attempt_id = ?",
+    )
+    .bind(user.user_id)
+    .bind(Purpose::KeyHierarchy.as_str())
+    .bind(&q.account_key_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// Vault Key のラップを書き込むトランザクションの中で、ラップに使った鍵を照らす（ADR 0012 の 5-1、
+/// ADR 0017 の 1 の「書き込みで版を照らす」）。
+///
+/// - `key_hierarchy`（付けなければ 1）が今の版と違えば 409 `key_hierarchy_changed`（版 2 を知らない
+///   古いクライアントが、Master Key でラップした Vault Key を版 2 のアカウントに入れないように）
+/// - 版 1：`generation`（付けなければ 0）が今の Master Key の世代と違えば 409 `master_key_changed`。
+///   `account_key_id` を付けたら 400
+/// - 版 2：`account_key_id` が今の Account Key の ID と違えば 409 `account_key_changed`。Master Key の
+///   世代は照らさない（ほかの端末がパスワードを変えて世代が進んでも、Vault Key のラップは変わらない）
+///
+/// 版 2 なら、今の Account Key の ID を返す。
+pub(crate) async fn check_wrapping_key(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     user_id: i64,
-    sent: Option<i64>,
-) -> ApiResult<()> {
-    let current: i64 = sqlx::query_scalar("SELECT master_key_generation FROM users WHERE id = ?")
-        .bind(user_id)
-        .fetch_one(&mut **tx)
-        .await?;
-    if sent.unwrap_or(0) == current {
-        Ok(())
+    generation: Option<i64>,
+    key_hierarchy: Option<i64>,
+    account_key_id: Option<&str>,
+) -> ApiResult<Option<String>> {
+    Hierarchy {
+        key_hierarchy,
+        account_key_id,
+        wrapped_account_key: None,
+    }
+    .validate()?;
+    let (current_generation, current_hierarchy, current_account_key_id): (
+        i64,
+        i64,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT master_key_generation, key_hierarchy, account_key_id FROM users WHERE id = ?",
+    )
+    .bind(user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if key_hierarchy.unwrap_or(1) != current_hierarchy {
+        return Err(ApiError::Conflict("key_hierarchy_changed"));
+    }
+    if current_hierarchy == 2 {
+        if account_key_id != current_account_key_id.as_deref() {
+            return Err(ApiError::Conflict("account_key_changed"));
+        }
+        return Ok(current_account_key_id);
+    }
+    if account_key_id.is_some() {
+        return Err(ApiError::BadRequest("unexpected_account_key"));
+    }
+    if generation.unwrap_or(0) == current_generation {
+        Ok(None)
     } else {
         Err(ApiError::Conflict("master_key_changed"))
     }
