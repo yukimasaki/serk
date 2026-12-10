@@ -906,10 +906,9 @@ pub(crate) fn upgrade_master_kdf(
         let dto = masterkdf::dto_of(&params);
         // 送る前に候補を書く（送ったあとに落ちても、次の解錠で候補を試せる）。旧い世代は残す。
         home.update_master_kdf(|a| {
-            a.kdf_candidate = Some(KdfCandidate {
-                expected_generation: expected,
-                master_kdf: dto.clone(),
-            });
+            a.kdf_candidate = Some(
+                KdfCandidate::v1(expected, dto.clone()).with_account_key(account_key.as_ref()),
+            );
             Ok(())
         })?;
         #[cfg(test)]

@@ -197,10 +197,11 @@ pub fn password(ctx: &Ctx) -> anyhow::Result<()> {
         let dto = masterkdf::dto_of(&params);
         // 送る前に候補を書く（送ったあとに落ちても、次の解錠で候補を試せる。ADR 0012 の 6-1）。
         home.update_master_kdf(|a| {
-            a.kdf_candidate = Some(KdfCandidate {
-                expected_generation: expected,
-                master_kdf: dto.clone(),
-            });
+            // 版 2 では、新しい Master Key で包んだ Account Key も控える（応答が届かなくても、オフラインで
+            // 新しいパスワードから Account Key を開けるように）。
+            a.kdf_candidate = Some(
+                KdfCandidate::v1(expected, dto.clone()).with_account_key(account_key.as_ref()),
+            );
             Ok(())
         })?;
         let account = home.account()?;
@@ -292,6 +293,7 @@ fn finish_password(
         "サーバの応答の世代（{generation}）が、送った世代（{expected}）の次ではありません"
     );
     // 版 2 では、新しい世代の Master Key で包んだ Account Key も控える（オフラインで開くため）。
+    let v2 = account_key.is_some();
     home.update_master_kdf(|a| {
         a.kdf_known = a.known_generations();
         a.kdf_known.push(session::new_generation(
@@ -322,6 +324,12 @@ fn finish_password(
     // 新しいラップのキャッシュを保存し、保存できたら古い世代を消す（`sync_now`）。
     match session::sync_now(home, &home.account()?) {
         Ok(_) => put(&Masters::derive(new_first, &home.account()?)?)?,
+        // 版 2 では、Vault のラップは変わらず、新しい世代の控えで Account Key を開けるので、オフラインでも
+        // 新しいパスワードで開ける（古い世代の控えが残るあいだは、変更する前のパスワードでも開く）。
+        Err(e) if v2 => eprintln!(
+            "警告: 変更のあとの同期に失敗しました（{}）。`serk sync` を実行してください",
+            e.root_cause()
+        ),
         Err(e) => eprintln!(
             "警告: サーバではパスワードを変えました。この端末のキャッシュは、次の同期で新しくなります。それまでオフラインでは変更する前のパスワードで開きます（{}）",
             e.root_cause()

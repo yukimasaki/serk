@@ -1568,10 +1568,10 @@ fn unlock_does_not_wait_long_for_another_sync_and_still_checks_the_candidate() {
     .unwrap();
     f.home
         .update_master_kdf(|a| {
-            a.kdf_candidate = Some(crate::state::KdfCandidate {
-                expected_generation: 0,
-                master_kdf: crate::masterkdf::dto_of(&params),
-            });
+            a.kdf_candidate = Some(crate::state::KdfCandidate::v1(
+                0,
+                crate::masterkdf::dto_of(&params),
+            ));
             Ok(())
         })
         .unwrap();

@@ -699,6 +699,42 @@ pub struct KdfCandidate {
     /// 切り替えを送ったときの世代（コミットされれば、新しい世代はこれに 1 を足したもの）。
     pub expected_generation: i64,
     pub master_kdf: MasterKdfDto,
+    /// 鍵の階層の版 2（版 2 への切り替え・版 2 のパスワードの変更と第 2 段の切り替え）：候補の Master Key で
+    /// 包んだ Account Key の ID。応答が届かなくても、オフラインで候補の Master Key から Account Key を開く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key_id: Option<String>,
+    /// 候補の Master Key で包んだ Account Key。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_account_key: Option<String>,
+}
+
+impl KdfCandidate {
+    /// 版 1 の候補（Account Key を包まない）。
+    pub fn v1(expected_generation: i64, master_kdf: MasterKdfDto) -> Self {
+        Self {
+            expected_generation,
+            master_kdf,
+            account_key_id: None,
+            wrapped_account_key: None,
+        }
+    }
+
+    /// 版 2 の候補（`account_key` は候補の Master Key で包んだ Account Key）。
+    pub fn with_account_key(mut self, account_key: Option<&crate::api::AccountKeyRewrap>) -> Self {
+        if let Some(a) = account_key {
+            self.account_key_id = Some(a.account_key_id.clone());
+            self.wrapped_account_key = Some(a.wrapped_account_key.clone());
+        }
+        self
+    }
+
+    /// 候補の Account Key の控え。
+    pub fn account_key(&self) -> Option<KnownAccountKey<'_>> {
+        Some(KnownAccountKey {
+            id: self.account_key_id.as_deref()?,
+            wrapped: self.wrapped_account_key.as_deref()?,
+        })
+    }
 }
 
 impl Account {

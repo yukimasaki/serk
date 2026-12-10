@@ -20,7 +20,7 @@ use serk_core::{
 use zeroize::Zeroizing;
 
 use crate::api::{AccountKeyRewrap, MasterKdfState, WrapBinding};
-use crate::state::{Account, Home, KdfCandidate, KnownMasterKdf, MasterKdfDto};
+use crate::state::{Account, Home, KdfCandidate, KnownAccountKey, KnownMasterKdf, MasterKdfDto};
 
 /// テストだけで使う下限（テストのサーバと同じく、Argon2id を最小のコストにして速くする）。
 #[cfg(test)]
@@ -246,10 +246,11 @@ impl Masters {
             });
         }
         if let Some(c) = &account.kdf_candidate {
+            let master = master_for(first, Some(&c.master_kdf))?;
             keys.push(Entry {
                 generation: None,
-                master: master_for(first, Some(&c.master_kdf))?,
-                account: AccountSlot::None,
+                account: open_candidate_account_key(&master, c),
+                master,
             });
         }
         Ok(Self {
@@ -263,7 +264,13 @@ impl Masters {
     pub fn with_account_keys(mut self, account: &Account) -> anyhow::Result<Self> {
         let known = account.known_generations();
         for e in &mut self.keys {
-            let Some(g) = e.generation else { continue };
+            let Some(g) = e.generation else {
+                e.account = match &account.kdf_candidate {
+                    Some(c) => open_candidate_account_key(&e.master, c),
+                    None => AccountSlot::None,
+                };
+                continue;
+            };
             e.account = match known.iter().find(|k| k.generation == g) {
                 Some(k) => open_account_key(&e.master, k)?,
                 None => AccountSlot::None,
@@ -302,8 +309,8 @@ impl Masters {
     }
 
     /// Vault Key を開くときに試す順の、Vault Key を包む鍵（新しい世代から。最後に候補）。版 2 の世代は
-    /// Account Key、版 1 の世代と候補は Master Key。候補の `generation` は -1（候補の鍵は書き込みには
-    /// 使わない）。
+    /// Account Key、版 1 の世代は Master Key。候補は、Account Key を控えていればそれ、無ければ Master Key。
+    /// 候補の `generation` は -1（候補の鍵は書き込みには使わない）。
     ///
     /// 版 2 の控えがあるのに Account Key を開けなかった世代は、その世代の Master Key を試す。サーバの
     /// 不具合や改ざんで、版 1 の世代に開けない版 2 の控えが入っても、手元のキャッシュ（Master Key で
@@ -409,6 +416,23 @@ fn open_account_key(master: &MasterKey, known: &KnownMasterKdf) -> anyhow::Resul
             Err(_) => AccountSlot::Unopened,
         },
     )
+}
+
+/// 候補に控えた Account Key（版 2 の切り替え・パスワードの変更で、応答が届かなかったとき）を、候補の
+/// Master Key で開く。控えが無ければ [`AccountSlot::None`]（候補の Master Key で Vault Key を試す）。
+fn open_candidate_account_key(master: &MasterKey, candidate: &KdfCandidate) -> AccountSlot {
+    match candidate.account_key() {
+        None => AccountSlot::None,
+        Some(k) => match open_wrapped(master, k) {
+            Some(key) => AccountSlot::Opened(k.id.to_owned(), key),
+            None => AccountSlot::Unopened,
+        },
+    }
+}
+
+fn open_wrapped(master: &MasterKey, k: KnownAccountKey<'_>) -> Option<AccountKey> {
+    let env = k.wrapped.parse::<Envelope>().ok()?;
+    serk_core::unwrap_account_key_with_master(master, k.id, &env).ok()
 }
 
 /// Account Key を `new_master` で包み直し、開き直して元の鍵と一致することを確かめてから返す
