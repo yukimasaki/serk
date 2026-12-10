@@ -135,7 +135,7 @@ pub async fn begin(
     let expected = if_match(&headers)?;
     validate_envelope(&req.wrapped_key)?;
     validate_envelope(&req.encrypted_metadata)?;
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     // 新しい Vault Key は Master Key でラップしてあるので、Vault の作成・ラップの更新と同じく、
     // 書き込みと同じトランザクションで Master Key の世代を照らす（ADR 0012 の 5-1）。
     check_master_key_generation(&mut tx, user.user_id, req.master_key_generation).await?;
@@ -197,7 +197,7 @@ pub async fn abort(
     user: AuthUser,
     Path(vault_id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     sqlx::query("DELETE FROM vault_rotations WHERE vault_pk = ?")
         .bind(vpk)
@@ -257,7 +257,7 @@ pub async fn stage(
         }
         validate_envelope(&p.encrypted_payload)?;
     }
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     check_rotation_id(pending(&mut tx, vpk).await?.as_ref(), &req.rotation_id)?;
     let mut stale: Vec<String> = Vec::new();
@@ -337,7 +337,7 @@ pub async fn commit(
     ApiJson(req): ApiJson<CommitRotation>,
 ) -> ApiResult<Response> {
     let expected = if_match(&headers)?;
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if vault.version != expected {
         return Err(ApiError::VersionConflict {

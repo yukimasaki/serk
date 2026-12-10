@@ -78,9 +78,13 @@ pub struct PendingLoginResponse {
 }
 
 /// 保留中のログインを作る。アカウントの 2 つ目の要素がロック中なら 429（作らない）。
+///
+/// `auth_epoch` は Auth Key を照らしたときの認証の鍵の世代。照らしたあとにパスワードが変わって
+/// いれば 401 で作らない。作った行に残し、トークンを出すときにも今の値と照らす（ADR 0016 の 2-3）。
 pub(crate) async fn start_pending_login(
     state: &AppState,
     user_id: i64,
+    auth_epoch: i64,
     device_name: &str,
 ) -> ApiResult<PendingLoginResponse> {
     let id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
@@ -92,6 +96,8 @@ pub(crate) async fn start_pending_login(
     let mut tx = db::begin_write(&state.pool).await?;
     let now = now_ms();
     let expires_at = now.saturating_add(ttl_ms(state.settings.pending_login_ttl));
+    crate::api::auth::ensure_auth_epoch(&mut *tx, user_id, auth_epoch, ApiError::Unauthorized)
+        .await?;
     let locked_until: Option<Option<i64>> =
         sqlx::query_scalar("SELECT locked_until FROM second_factor_failures WHERE user_id = ?")
             .bind(user_id)
@@ -119,8 +125,9 @@ pub(crate) async fn start_pending_login(
         let code = encode_crockford(bytes.as_slice());
         let inserted = sqlx::query(
             "INSERT OR IGNORE INTO pending_logins
-                 (id, user_id, poll_secret_hash, user_code_hash, device_name, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (id, user_id, poll_secret_hash, user_code_hash, device_name, created_at, expires_at,
+                  auth_epoch)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(user_id)
@@ -129,6 +136,7 @@ pub(crate) async fn start_pending_login(
         .bind(device_name)
         .bind(now)
         .bind(expires_at)
+        .bind(auth_epoch)
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 1 {
@@ -189,10 +197,12 @@ struct PendingRow {
     expires_at: i64,
     last_poll_at: Option<i64>,
     approved_at: Option<i64>,
+    /// 作ったときの認証の鍵の世代（ADR 0016 の 2-3）。
+    auth_epoch: i64,
 }
 
-const PENDING_COLUMNS: &str =
-    "id, user_id, device_name, status, created_at, expires_at, last_poll_at, approved_at";
+const PENDING_COLUMNS: &str = "id, user_id, device_name, status, created_at, expires_at, \
+     last_poll_at, approved_at, auth_epoch";
 
 /// `pending_login_id` と `poll_secret` で、切れていない保留中のログインを引く。無ければ 410
 /// `login_expired`（切れた・消された・`poll_secret` が違う、を区別しない）。
@@ -323,6 +333,16 @@ async fn complete(
     if deleted.rows_affected() == 0 {
         return Err(ApiError::Gone("login_expired"));
     }
+    // 作ったあとにパスワードが変わっていれば、古いパスワードで始めたログインからセッションを
+    // 作らない（ADR 0016 の 2-3）。パスワードの変更は同じトランザクションで保留中のログインを
+    // 消すので、ここで違うのは、その順序の守りが崩れたときだけ。
+    crate::api::auth::ensure_auth_epoch(
+        &mut *tx,
+        pending.user_id,
+        pending.auth_epoch,
+        ApiError::Gone("login_expired"),
+    )
+    .await?;
     let tokens = insert_session(
         state,
         &mut *tx,
