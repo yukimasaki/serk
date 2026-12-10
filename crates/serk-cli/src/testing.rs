@@ -191,7 +191,11 @@ pub struct ServerDb {
 impl ServerDb {
     pub fn exec(&self, sql: &str) {
         self.handle.block_on(async {
-            sqlx::query(sql).execute(&self.pool).await.unwrap();
+            // テストが渡す固定の SQL だけを流す。
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+                .execute(&self.pool)
+                .await
+                .unwrap();
         });
     }
 }
