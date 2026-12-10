@@ -1056,10 +1056,9 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
     setBusy(true);
     setError(null);
     try {
-      await session.unlockWithPasskey(async () => {
-        if (secretKey.trim() === "") throw new UserError("Secret Key を入力してください。");
-        return secretKey;
-      });
+      // 保存した Secret Key を使わないとき（保存していない、［Secret Key を入力］を選んだ）は、入力した値で開く。
+      if (!keySaved && secretKey.trim() === "") throw new UserError("Secret Key を入力してください。");
+      await session.unlockWithPasskey(keySaved ? null : secretKey);
     } catch (err) {
       if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
       setBusy(false);
@@ -1103,7 +1102,7 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
             <LockIcon />
             {busy ? "ロックを解除中…" : "ロックを解除"}
           </Button>
-          {session.isPasskeySession && (
+          {session.canUnlockWithPasskey && (
             <Button type="button" variant="outlined" className="w-full" disabled={busy} onClick={() => void passkeyUnlock()}>
               パスキーでロックを解除
             </Button>

@@ -150,7 +150,7 @@ describe("パスキーの PRF で開く", () => {
     unlocked.lock();
     expect(unlocked.getSnapshot().items).toEqual([]);
     const challenges = posts("/auth/passkey-unlock/options").length;
-    await unlocked.unlockWithPasskey(async () => secretKey);
+    await unlocked.unlockWithPasskey(secretKey);
     expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
     // ロックの解除では、サーバに challenge を取りに行かない。
     expect(posts("/auth/passkey-unlock/options").length).toBe(challenges);
@@ -161,5 +161,33 @@ describe("パスキーの PRF で開く", () => {
     expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
     // マスターパスワードを確かめたあとは、Auth Key を作れる（認証の設定を変える操作に使う）。
     await expect(unlocked.reauthenticate(PASSWORD, secretKey)).resolves.toBe(server.user(EMAIL).authKey);
+  });
+
+  it("ロック解除を無効にしたパスキーでは、このセッションでもロックを解除しない", async () => {
+    const { secretKey, session } = await v2Session();
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    const unlocked = await VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey);
+    expect(unlocked.canUnlockWithPasskey).toBe(true);
+    unlocked.forgetPasskeyUnlock(1);
+    expect(unlocked.canUnlockWithPasskey).toBe(false);
+    // 認証の設定を変える操作には、今までどおりマスターパスワードを求める。
+    expect(unlocked.isPasskeySession).toBe(true);
+    unlocked.lock();
+    await expect(unlocked.unlockWithPasskey(secretKey)).rejects.toThrow(PRF_NOT_RETURNED);
+  });
+
+  it("パスキーだけのセッションでパスワードを変えても、鍵束はそのまま使える", async () => {
+    server.accountApi = true;
+    const { secretKey, session, vaultId, itemId } = await v2Session();
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    const unlocked = await VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey);
+    await unlocked.changePassword(PASSWORD, secretKey, "a brand new passphrase");
+    expect(unlocked.locked).toBe(false);
+    expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    unlocked.lock();
+    await unlocked.unlock("a brand new passphrase", secretKey);
+    expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
 });

@@ -97,8 +97,10 @@ export function PasskeySettings({
     needSecretKey: boolean,
     action: (authKey: string | null, secretKey: string | null) => Promise<void>,
   ) => {
-    const password = session.isPasskeySession;
-    const secretKey = (password || needSecretKey) && !session.hasSavedSecretKey;
+    // 保存していない端末で Secret Key を入れるときは、マスターパスワードも入れてもらい、このアカウントの
+    // ものかを手元で照らす（ほかのアカウントの Secret Key で包んだラップを置かない）。
+    const secretKey = (session.isPasskeySession || needSecretKey) && !session.hasSavedSecretKey;
+    const password = session.isPasskeySession || secretKey;
     if (!password && !secretKey) return run(() => action(null, null));
     setGate({ title, confirmLabel, password, secretKey, action });
     return Promise.resolve();
@@ -158,9 +160,10 @@ export function PasskeySettings({
           last={loaded.passkeys.length === 1}
           onRename={(name) => run(() => api.renamePasskey(p.id, name))}
           onDelete={() =>
-            guarded(`${p.name} を削除しますか？`, "パスキーを削除", false, (authKey) =>
-              withStepUp(api, () => api.deletePasskey(p.id, authKey)),
-            )
+            guarded(`${p.name} を削除しますか？`, "パスキーを削除", false, async (authKey) => {
+              await withStepUp(api, () => api.deletePasskey(p.id, authKey));
+              session.forgetPasskeyUnlock(p.id);
+            })
           }
           unlock={p.prf_enabled === undefined || !session.hasAccountKey ? null : p.prf_enabled}
           onUnlockChange={(enable) =>
@@ -168,9 +171,10 @@ export function PasskeySettings({
               ? guarded("ロック解除を有効にしますか？", "有効にする", true, (authKey, secretKey) =>
                   session.enablePasskeyUnlock(p.id, secretKey, authKey),
                 )
-              : guarded("ロック解除を無効にしますか？", "無効にする", false, (authKey) =>
-                  withStepUp(api, () => api.disablePrf(p.id, authKey)),
-                )
+              : guarded("ロック解除を無効にしますか？", "無効にする", false, async (authKey) => {
+                  await withStepUp(api, () => api.disablePrf(p.id, authKey));
+                  session.forgetPasskeyUnlock(p.id);
+                })
           }
         />
       ))}

@@ -111,6 +111,11 @@ export function checkAccount(
   return { kind: "first", accountId };
 }
 
+/** このメールアドレスで最後に確かめたアカウントの ID（無ければ `null`）。 */
+export function pairedAccountId(store: RecordStorage, markersKey: string, email: string): string | null {
+  return readMarkers(store, markersKey).pairs[emailKey(email)] ?? null;
+}
+
 /** 確かめが済んだ（または要らない）アカウントを、印に残す。 */
 export function recordAccount(store: RecordStorage, markersKey: string, email: string, accountId: string): void {
   const markers = readMarkers(store, markersKey);
