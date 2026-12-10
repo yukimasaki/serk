@@ -108,12 +108,15 @@ where
     let Some(normalized) = normalize_code(code, INVITE_LEN) else {
         return Ok(false);
     };
-    let found: Option<i64> = sqlx::query_scalar(&format!("SELECT id FROM invites WHERE {VALID}"))
-        .bind(invite_hash(&normalized))
-        .bind(now_ms())
-        .bind(email)
-        .fetch_optional(executor)
-        .await?;
+    // 埋め込むのは固定の条件 `VALID` だけで、利用者の値はバインドで渡す。
+    let found: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM invites WHERE {VALID}"
+    )))
+    .bind(invite_hash(&normalized))
+    .bind(now_ms())
+    .bind(email)
+    .fetch_optional(executor)
+    .await?;
     Ok(found.is_some())
 }
 
@@ -128,9 +131,10 @@ pub(crate) async fn consume(
         return Ok(false);
     };
     let now = now_ms();
-    let res = sqlx::query(&format!(
+    // 埋め込むのは固定の条件 `VALID` だけで、利用者の値はバインドで渡す。
+    let res = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE invites SET used_at = ?, email = NULL WHERE {VALID}"
-    ))
+    )))
     .bind(now)
     .bind(invite_hash(&normalized))
     .bind(now)
