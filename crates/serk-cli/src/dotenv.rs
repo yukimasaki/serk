@@ -29,6 +29,20 @@ impl std::fmt::Display for Unsafe {
 
 /// `.env` に書き出して、どの読み手でも同じ値になるかを確かめる。
 pub fn check_value(value: &str) -> Result<(), Unsafe> {
+    check(value, Mode::Write)
+}
+
+/// 値を書き出すのか、どの形の値を読むのか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Write,
+    /// 単一引用符の中（`"` はそのまま読まれる）。
+    SingleQuoted,
+    /// 引用符の外（バックスラッシュはそのまま読まれる）。
+    Unquoted,
+}
+
+fn check(value: &str, mode: Mode) -> Result<(), Unsafe> {
     // 既存ファイルの解析（`scan`）と同じく、U+2028 / U+2029 も改行とみなす。
     if value.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
         return Err(Unsafe::Newline);
@@ -36,7 +50,7 @@ pub fn check_value(value: &str) -> Result<(), Unsafe> {
     if value.chars().any(|c| c.is_control() && c != '\t') {
         return Err(Unsafe::ControlCharacter);
     }
-    if value.contains('"') {
+    if mode != Mode::SingleQuoted && value.contains('"') {
         return Err(Unsafe::DoubleQuote);
     }
     let expands = value.as_bytes().windows(2).any(|pair| {
@@ -47,7 +61,11 @@ pub fn check_value(value: &str) -> Result<(), Unsafe> {
     if expands || value.contains("\\$") {
         return Err(Unsafe::Expansion);
     }
-    if value.ends_with('\\') || (value.contains('\'') && value.contains('\\')) {
+    // 書き出すときは引用符で囲むので、囲めない組み合わせを断る（読むときは、単一引用符の中も
+    // 外もバックスラッシュがそのまま読まれ、閉じの引用符の直前のものは `scan` が断っている）。
+    if mode == Mode::Write
+        && (value.ends_with('\\') || (value.contains('\'') && value.contains('\\')))
+    {
         return Err(Unsafe::Backslash);
     }
     Ok(())
@@ -102,22 +120,114 @@ pub fn render(vars: &[(&str, &str)]) -> Result<Zeroizing<String>, Rejected> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unparseable;
 
+/// 読めない行の理由。値そのものは保持しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    /// コメント・空行・代入のどれでもない。
+    NotAssignment,
+    /// 引用符が閉じていない。
+    Unterminated,
+    /// 閉じの引用符の直前にバックスラッシュがある。
+    EscapedQuote,
+    /// 閉じの引用符の後ろに、コメント以外の文字がある。
+    TextAfterQuote,
+    /// 単独の CR、または U+2028 / U+2029 がある。
+    LineSeparator,
+    /// `` ` `` で囲んだ値。
+    Backtick,
+    /// `"` で囲んだ値にバックスラッシュがある（`\n` を改行に変える読み手がある）。
+    EscapeInDoubleQuotes,
+    /// 引用符で囲まない値の `#` の直前に空白がない。
+    Hash,
+    /// 値が読み手で変わりうる。
+    Value(Unsafe),
+    /// 同じ名前の変数が前の行にもある。
+    Duplicate,
+    /// 変数名を、`serk run --env-file` と `serk://` の参照のフィールド名に使えない。
+    Name,
+    /// コメントの前に BOM や U+00A0 がある、または `=` を含むコメントを字下げしている（代入と読む読み手がある）。
+    Comment,
+    /// Next.js がファイルの値を使わない変数名（`constructor`、`__NEXT_PROCESSED_ENV` など）。
+    IgnoredName,
+    /// 引用符で囲まない値の前後に、空白とタブ以外の空白文字（U+FEFF を含む）がある。
+    Whitespace,
+    /// `=` のあとが空白だけ。
+    BlankValue,
+    /// `export` を付けた、引用符で囲まない空の値。
+    ExportedEmpty,
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAssignment => f.write_str("`KEY=VALUE` の形ではない"),
+            Self::Unterminated => f.write_str("引用符が閉じていない"),
+            Self::EscapedQuote => f.write_str("閉じの引用符の直前にバックスラッシュがある"),
+            Self::TextAfterQuote => f.write_str("閉じの引用符の後ろに文字がある"),
+            Self::LineSeparator => f.write_str("単独の CR か U+2028 / U+2029 を含む"),
+            Self::Backtick => f.write_str("値を `` ` `` で囲んでいる"),
+            Self::EscapeInDoubleQuotes => f.write_str("`\"` で囲んだ値にバックスラッシュを含む"),
+            Self::Hash => f.write_str("引用符で囲まない値に `#` を含む"),
+            Self::Value(why) => write!(f, "値が{why}"),
+            Self::Duplicate => f.write_str("同じ変数が前の行にもある"),
+            Self::Name => f.write_str(
+                "変数名に使えない文字を含む（使えるのは英字・数字・`_`。先頭に数字は使えない）",
+            ),
+            Self::IgnoredName => f.write_str("Next.js がファイルの値を使わない変数名"),
+            Self::ExportedEmpty => {
+                f.write_str("`export` を付けた、引用符の無い空の値（`''` で囲む）")
+            }
+            Self::BlankValue => f.write_str("`=` のあとが空白だけ"),
+            Self::Comment => f.write_str(
+                "コメントの前に BOM や U+00A0 がある、または `=` を含むコメントを字下げしている",
+            ),
+            Self::Whitespace => {
+                f.write_str("引用符で囲まない値の前後に、空白とタブ以外の空白文字を含む")
+            }
+        }
+    }
+}
+
+/// 読めない行の番号（1 から）と理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseError {
+    pub line: usize,
+    pub problem: Problem,
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} 行目: {}", self.line, self.problem)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
 struct Entry<'a> {
     /// 代入でない行（コメントや空行）は `None`。
     key: Option<&'a str>,
+    /// 代入の値（`=` のあとの空白を除いた所から、この代入の終わりまで。改行を含む）。
+    value: Option<&'a str>,
+    /// 代入が始まる行の番号（1 から）。
+    line: usize,
     /// 改行を含む元の文字列。複数行の値は 1 つにまとめる。
     raw: &'a str,
+}
+
+fn key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
 }
 
 fn parse_assignment(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_start_matches('\u{feff}').trim_start();
     let line = match line.strip_prefix("export") {
-        Some(rest) if rest.starts_with([' ', '\t']) => rest.trim_start(),
+        // `export =1` は `export` という変数への代入。
+        Some(rest) if rest.starts_with([' ', '\t']) && rest.trim_start().starts_with(key_char) => {
+            rest.trim_start()
+        }
         _ => line,
     };
-    let end = line
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
-        .unwrap_or(line.len());
+    let end = line.find(|c: char| !key_char(c)).unwrap_or(line.len());
     let (key, rest) = line.split_at(end);
     let rest = rest.trim_start();
     let value = rest.strip_prefix('=').or_else(|| rest.strip_prefix(": "))?;
@@ -127,60 +237,78 @@ fn parse_assignment(line: &str) -> Option<(&str, &str)> {
 /// 閉じの引用符を探す。見つかれば、その後ろの文字列を返す。
 ///
 /// 直前がバックスラッシュの引用符は、そこで閉じる読み手と閉じない読み手があるので判定しない。
-fn after_close(text: &str, quote: char) -> Result<Option<&str>, Unparseable> {
+fn after_close(text: &str, quote: char) -> Result<Option<&str>, Problem> {
     match text.find(quote) {
         None => Ok(None),
-        Some(at) if text[..at].ends_with('\\') => Err(Unparseable),
+        Some(at) if text[..at].ends_with('\\') => Err(Problem::EscapedQuote),
         Some(at) => Ok(Some(&text[at + 1..])),
     }
 }
 
 /// 閉じの引用符の後ろに置けるのは、空白とコメントだけ。
-fn require_end(rest: &str) -> Result<(), Unparseable> {
+fn require_end(rest: &str, problem: Problem) -> Result<(), Problem> {
     let rest = rest.trim_start();
     if rest.is_empty() || rest.starts_with('#') {
         Ok(())
     } else {
-        Err(Unparseable)
+        Err(problem)
     }
 }
 
 /// 行をコメント・空行・代入に分ける。どれでもない行があるファイルは判定しない
 /// （読み手によって、前後の行とつなげて代入とみなすことがある）。
-fn scan(text: &str) -> Result<Vec<Entry<'_>>, Unparseable> {
+fn scan(text: &str) -> Result<Vec<Entry<'_>>, ParseError> {
+    let line_of = |at: usize| text[..at].matches('\n').count() + 1;
     // 単独の CR や U+2028 / U+2029 を改行とみなす読み手がある。
-    let lone_cr = text
+    let separator = text
         .match_indices('\r')
-        .any(|(at, _)| !text[at + 1..].starts_with('\n'));
-    if lone_cr || text.contains(['\u{2028}', '\u{2029}']) {
-        return Err(Unparseable);
+        .find(|(at, _)| !text[at + 1..].starts_with('\n'))
+        .map(|(at, _)| at)
+        .into_iter()
+        .chain(text.find(['\u{2028}', '\u{2029}']))
+        .min();
+    if let Some(at) = separator {
+        return Err(ParseError {
+            line: line_of(at),
+            problem: Problem::LineSeparator,
+        });
     }
     let mut entries = Vec::new();
     let mut lines = text.split_inclusive('\n');
     let mut start = 0;
+    let mut line_no = 0;
     while let Some(line) = lines.next() {
+        line_no += 1;
+        let first = line_no;
+        let fail = |line, problem| ParseError { line, problem };
         let mut end = start + line.len();
         let assignment = parse_assignment(line);
         match assignment {
-            None => require_end(line.trim_start_matches('\u{feff}'))?,
+            None => require_end(line.trim_start_matches('\u{feff}'), Problem::NotAssignment)
+                .map_err(|p| fail(line_no, p))?,
             Some((_, value)) => {
                 let quote = value
                     .chars()
                     .next()
                     .filter(|c| matches!(c, '"' | '\'' | '`'));
                 if let Some(quote) = quote {
-                    let mut rest = after_close(&value[1..], quote)?;
+                    let mut rest = after_close(&value[1..], quote).map_err(|p| fail(line_no, p))?;
                     while rest.is_none() {
-                        let next = lines.next().ok_or(Unparseable)?;
+                        let next = lines.next().ok_or(fail(first, Problem::Unterminated))?;
+                        line_no += 1;
                         end += next.len();
-                        rest = after_close(next, quote)?;
+                        rest = after_close(next, quote).map_err(|p| fail(line_no, p))?;
                     }
-                    require_end(rest.unwrap_or_default())?;
+                    require_end(rest.unwrap_or_default(), Problem::TextAfterQuote)
+                        .map_err(|p| fail(line_no, p))?;
                 }
             }
         }
         entries.push(Entry {
             key: assignment.map(|(key, _)| key),
+            // 値は行の末尾の部分なので、行の長さとの差から始まりの位置が分かる。
+            value: assignment.map(|(_, value)| &text[start + line.len() - value.len()..end]),
+            line: first,
             raw: &text[start..end],
         });
         start = end;
@@ -188,9 +316,166 @@ fn scan(text: &str) -> Result<Vec<Entry<'_>>, Unparseable> {
     Ok(entries)
 }
 
+/// 代入の値を、どの読み手でも同じになる場合だけ取り出す。
+///
+/// `spaced` は、`=` と値のあいだに空白があったか（`A= # c` は空の値とコメントになる）。
+fn entry_value(value: &str, spaced: bool) -> Result<Zeroizing<String>, Problem> {
+    let value = match value.chars().next() {
+        Some('`') => return Err(Problem::Backtick),
+        Some(quote @ ('"' | '\'')) => {
+            // `scan` が閉じの引用符を確かめている。
+            let inner = &value[1..];
+            let inner = &inner[..inner.find(quote).ok_or(Problem::Unterminated)?];
+            // 閉じの引用符と改行・コメントのあいだに置けるのは、空白とタブだけ。
+            let after = value[1 + inner.len() + 1..].trim_start_matches([' ', '\t']);
+            if !(after.is_empty() || after.starts_with(['#', '\n']) || after.starts_with("\r\n")) {
+                return Err(Problem::TextAfterQuote);
+            }
+            if quote == '"' && inner.contains('\\') {
+                return Err(Problem::EscapeInDoubleQuotes);
+            }
+            // 引用符の中の改行（と単一引用符の中の `"`）は、どの読み手もそのまま読む。
+            // CRLF は LF にして読む（単独の CR は `scan` が断っている）。
+            let mode = if quote == '\'' {
+                Mode::SingleQuoted
+            } else {
+                Mode::Write
+            };
+            let mut out = Zeroizing::new(String::with_capacity(inner.len()));
+            for (i, line) in inner.split('\n').enumerate() {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                check(line, mode).map_err(Problem::Value)?;
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str(line);
+            }
+            return Ok(out);
+        }
+        _ => {
+            let line = value.trim_end_matches(['\n', '\r']);
+            // `A=` のあとが空白だけの行は、次の行を値とみなす読み手がある。
+            if line.is_empty() && spaced {
+                return Err(Problem::BlankValue);
+            }
+            let line = match line.find('#') {
+                None => line,
+                Some(0) if spaced => "",
+                Some(at) if at > 0 && line[..at].ends_with([' ', '\t']) => &line[..at],
+                Some(_) => return Err(Problem::Hash),
+            };
+            let line = line.trim_end_matches([' ', '\t']);
+            // U+00A0 などを値から除く読み手と、残す読み手がある。
+            let edge = |c: char| c.is_whitespace() || c == '\u{feff}';
+            if line.trim_matches(edge) != line {
+                return Err(Problem::Whitespace);
+            }
+            check(line, Mode::Unquoted).map_err(Problem::Value)?;
+            line
+        }
+    };
+    Ok(Zeroizing::new(value.to_owned()))
+}
+
+/// 取り込んだ変数（名前と値）の並び。
+pub type Vars = Vec<(String, Zeroizing<String>)>;
+
+/// `.env` の内容から、変数をファイルの順に取り出す。
+///
+/// 読み手で解釈が割れる行が 1 つでもあれば、その行の番号と理由だけを返す（値は返さない）。
+/// 行の区切り（引用符の閉じ忘れなど）の誤りを先に調べ、無ければ最初の誤った代入を返す。
+pub fn parse(text: &str) -> Result<Vars, ParseError> {
+    let mut vars: Vars = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (index, entry) in scan(text)?.into_iter().enumerate() {
+        let (Some(key), Some(value)) = (entry.key, entry.value) else {
+            // コメントと空行の前に置けるのは、空白とタブだけ（ファイルの先頭の BOM は、
+            // 代入と読まれうる `=` が無い行に限る）。
+            let mut rest = entry.raw;
+            if index == 0 && !rest.contains('=') {
+                rest = rest.trim_start_matches('\u{feff}');
+            }
+            let trimmed = rest.trim_start_matches([' ', '\t']);
+            // 字下げしたコメントの `# A=1` を代入と読む読み手がある。
+            let indented = trimmed.len() != rest.len() && trimmed.contains('=');
+            let rest = trimmed;
+            if indented
+                || !(rest.is_empty() || rest.starts_with(['#', '\n']) || rest.starts_with("\r\n"))
+            {
+                return Err(ParseError {
+                    line: entry.line,
+                    problem: Problem::Comment,
+                });
+            }
+            continue;
+        };
+        let fail = |problem| ParseError {
+            line: entry.line,
+            problem,
+        };
+        // `KEY: VALUE` と、タブで区切った `export` は、変数を作らない読み手や名前を変える読み手がある。
+        // BOM や U+00A0 を名前に含める読み手もあるので、名前の前後は空白とタブだけを認める。
+        let blank = [' ', '\t'];
+        let starts_with_key = |head: &str| {
+            head.strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start_matches(blank).starts_with('='))
+        };
+        let head = entry.raw.trim_start_matches(blank);
+        let exported = !starts_with_key(head);
+        let head = match head.strip_prefix("export ") {
+            Some(rest) if exported => rest.trim_start_matches(blank),
+            _ => head,
+        };
+        if !starts_with_key(head) {
+            return Err(fail(Problem::NotAssignment));
+        }
+        // `serk run --env-file` で、同じ名前のまま参照に置き換えられる名前だけを受ける。
+        if !crate::manifest::is_var_name(key)
+            || crate::uri::validate_segment(crate::uri::Segment::Field, key).is_err()
+        {
+            return Err(fail(Problem::Name));
+        }
+        // `@next/env` は、オブジェクトが元から持つ名前の変数を設定せず、処理済みの印は自分で書く。
+        const IGNORED: [&str; 13] = [
+            "__NEXT_PROCESSED_ENV",
+            "__proto__",
+            "__defineGetter__",
+            "__defineSetter__",
+            "__lookupGetter__",
+            "__lookupSetter__",
+            "constructor",
+            "hasOwnProperty",
+            "isPrototypeOf",
+            "propertyIsEnumerable",
+            "toLocaleString",
+            "toString",
+            "valueOf",
+        ];
+        if IGNORED.contains(&key) {
+            return Err(fail(Problem::IgnoredName));
+        }
+        if !seen.insert(key) {
+            return Err(fail(Problem::Duplicate));
+        }
+        let at = entry.raw.len() - value.len();
+        let spaced = entry.raw[..at].ends_with([' ', '\t']);
+        let quoted = value.starts_with(['"', '\'']);
+        let value = entry_value(value, spaced).map_err(fail)?;
+        // `export A=` を `export A` という名前で読む読み手がある（`export A=''` は同じに読まれる）。
+        if exported && !quoted && value.is_empty() {
+            return Err(fail(Problem::ExportedEmpty));
+        }
+        vars.push((key.to_owned(), value));
+    }
+    Ok(vars)
+}
+
 /// 既存の内容に `name` の代入があるかを返す。
 pub fn contains_key(text: &str, name: &str) -> Result<bool, Unparseable> {
-    Ok(scan(text)?.iter().any(|e| e.key == Some(name)))
+    Ok(scan(text)
+        .map_err(|_| Unparseable)?
+        .iter()
+        .any(|e| e.key == Some(name)))
 }
 
 #[derive(Debug)]
@@ -202,7 +487,7 @@ pub enum MergeError {
 /// `vars` の行だけを差し替え、ほかの行はそのまま残す。無い変数は末尾に足す。
 pub fn merge(existing: &str, vars: &[(&str, &str)]) -> Result<Zeroizing<String>, MergeError> {
     check_all(vars).map_err(MergeError::Rejected)?;
-    let entries = scan(existing).map_err(|Unparseable| MergeError::Unparseable)?;
+    let entries = scan(existing).map_err(|_| MergeError::Unparseable)?;
     let capacity = existing.len() + lines_len(vars) + 1;
     let mut out = Zeroizing::new(String::with_capacity(capacity));
     let mut written = vec![false; vars.len()];
@@ -324,5 +609,123 @@ mod tests {
             merge("A='open\n", &[("B", "1")]),
             Err(MergeError::Unparseable)
         ));
+    }
+
+    fn parsed(text: &str) -> Vec<(String, String)> {
+        parse(text)
+            .unwrap()
+            .into_iter()
+            .map(|(k, v)| (k, v.as_str().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_reads_values_that_all_readers_agree_on() {
+        let text = "\u{feff}# comment\r\n\r\nexport A=plain value  # c\r\nB='single # kept'\n\
+                    C=\"double\" # c\nD=\nE=''\nF= # unset\nG=a\\b\nH=it's\nDIR=C:\\data\\\nexport =ok\nexport  X=''\n\
+                    KEY='-----BEGIN-----\nabc\n-----END-----'\nBS='a\\\nb'\nCERT=\"-----BEGIN-----\nabc\n-----END-----\"\nJSON='{\"a\":1}'\n";
+        assert_eq!(
+            parsed(text),
+            [
+                ("A", "plain value"),
+                ("B", "single # kept"),
+                ("C", "double"),
+                ("D", ""),
+                ("E", ""),
+                ("F", ""),
+                ("G", "a\\b"),
+                ("H", "it's"),
+                ("DIR", "C:\\data\\"),
+                ("export", "ok"),
+                ("X", ""),
+                ("KEY", "-----BEGIN-----\nabc\n-----END-----"),
+                ("BS", "a\\\nb"),
+                ("CERT", "-----BEGIN-----\nabc\n-----END-----"),
+                ("JSON", "{\"a\":1}"),
+            ]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        );
+    }
+
+    #[test]
+    fn parse_reads_crlf_inside_quotes_as_lf() {
+        let text = "A='x\r\ny'\r\nB=\"p\r\nq\"\r\n";
+        assert_eq!(
+            parsed(text),
+            [("A", "x\ny"), ("B", "p\nq")].map(|(k, v)| (k.to_owned(), v.to_owned()))
+        );
+    }
+
+    #[test]
+    fn rendered_files_parse_back_to_the_same_values() {
+        let vars = [("A", "abc # x"), ("B", "it's"), ("C", r"a\nb"), ("D", "")];
+        let out = render(&vars).unwrap();
+        assert_eq!(
+            parsed(&out),
+            vars.map(|(k, v)| (k.to_owned(), v.to_owned()))
+        );
+    }
+
+    #[test]
+    fn parse_reports_the_line_and_reason_without_the_value() {
+        let cases = [
+            ("A=1\nB=\"SECRETVALUE\nC=2\n", 2, Problem::Unterminated),
+            (
+                "A=1\nnot an assignment SECRETVALUE\n",
+                2,
+                Problem::NotAssignment,
+            ),
+            ("A=\"SECRETVALUE\\\"\nB=1\"\n", 1, Problem::EscapedQuote),
+            ("A=\"x\nSECRETVALUE\" junk\n", 2, Problem::TextAfterQuote),
+            ("A=1\nB=SECRET\rVALUE\n", 2, Problem::LineSeparator),
+            ("A=`SECRETVALUE`\n", 1, Problem::Backtick),
+            ("A=\"SECRET\\nVALUE\"\n", 1, Problem::EscapeInDoubleQuotes),
+            ("A=SECRET#VALUE\n", 1, Problem::Hash),
+            ("A=#SECRETVALUE\n", 1, Problem::Hash),
+            ("A=pre$SECRETVALUE\n", 1, Problem::Value(Unsafe::Expansion)),
+            ("A=\"SECRET\rVALUE\"\n", 1, Problem::LineSeparator),
+            (
+                "A='SECRET\r\n$VALUE'\n",
+                1,
+                Problem::Value(Unsafe::Expansion),
+            ),
+            ("A='SECRET\n$VALUE'\n", 1, Problem::Value(Unsafe::Expansion)),
+            ("A=SECRET\"VALUE\n", 1, Problem::Value(Unsafe::DoubleQuote)),
+            ("A=  \nB=SECRETVALUE\n", 1, Problem::BlankValue),
+            ("A=SECRETVALUE\u{feff}\n", 1, Problem::Whitespace),
+            ("A='SECRETVALUE'\u{85}\n", 1, Problem::TextAfterQuote),
+            ("A='SECRET\\VALUE\\'\n", 1, Problem::EscapedQuote),
+            ("A: SECRETVALUE\n", 1, Problem::NotAssignment),
+            ("export\tA=SECRETVALUE\n", 1, Problem::NotAssignment),
+            ("# c\n\u{feff}A=SECRETVALUE\n", 2, Problem::NotAssignment),
+            ("A\u{a0}=SECRETVALUE\n", 1, Problem::NotAssignment),
+            ("\u{a0}A=SECRETVALUE\n", 1, Problem::NotAssignment),
+            ("A=SECRETVALUE\u{a0}\n", 1, Problem::Whitespace),
+            ("A=\u{a0}SECRETVALUE\n", 1, Problem::Whitespace),
+            ("constructor=SECRETVALUE\n", 1, Problem::IgnoredName),
+            (
+                "__NEXT_PROCESSED_ENV=SECRETVALUE\n",
+                1,
+                Problem::IgnoredName,
+            ),
+            ("A=SECRETVALUE\nexport B=\n", 2, Problem::ExportedEmpty),
+            ("A=SECRETVALUE\nexport B= # c\n", 2, Problem::ExportedEmpty),
+            ("A=1\n\nA=SECRETVALUE\n", 3, Problem::Duplicate),
+            ("..=SECRETVALUE\n", 1, Problem::Name),
+            ("APP.TOKEN=SECRETVALUE\n", 1, Problem::Name),
+            ("APP-TOKEN=SECRETVALUE\n", 1, Problem::Name),
+            ("1A=SECRETVALUE\n", 1, Problem::Name),
+            ("A=1\n\u{a0}# B=SECRETVALUE\n", 2, Problem::Comment),
+            ("A=1\n\u{feff}# B=SECRETVALUE\n", 2, Problem::Comment),
+            ("\u{feff}# B=SECRETVALUE\n", 1, Problem::Comment),
+            ("A='x'\n  # B=SECRETVALUE\n", 2, Problem::Comment),
+        ];
+        for (text, line, problem) in cases {
+            let err = parse(text).unwrap_err();
+            assert_eq!(err, ParseError { line, problem }, "{text:?}");
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains("SECRET"), "{shown}");
+            assert!(shown.contains(&format!("{line} 行目")), "{shown}");
+        }
     }
 }

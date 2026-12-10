@@ -6,7 +6,8 @@
 //! 秘密の値は引数で受け取らない。フィールドの値は、端末なら画面に出さずに聞き、
 //! 端末でなければ標準入力から読む（値が 1 つなら全体、2 つ以上なら 1 行ずつ）。
 
-use std::io::{IsTerminal as _, Read as _, Write};
+use std::io::{IsTerminal as _, Write};
+use std::path::Path;
 
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -139,6 +140,23 @@ pub fn random_value(len: usize) -> anyhow::Result<Zeroizing<String>> {
 /// 標準入力から読む値の合計の上限（バイト）。
 pub const MAX_STDIN: usize = 1024 * 1024;
 
+/// 標準入力を、プロセスで共有するバッファを通さずに読むためのハンドル。
+///
+/// `std::io::stdin()` は読んだ内容を内部のバッファに写し、そのバッファはゼロ化されない。
+fn unbuffered_stdin() -> anyhow::Result<std::fs::File> {
+    #[cfg(unix)]
+    let owned = {
+        use std::os::fd::AsFd as _;
+        std::io::stdin().as_fd().try_clone_to_owned()
+    };
+    #[cfg(windows)]
+    let owned = {
+        use std::os::windows::io::AsHandle as _;
+        std::io::stdin().as_handle().try_clone_to_owned()
+    };
+    Ok(std::fs::File::from(owned.context("標準入力を読めません")?))
+}
+
 /// `limit` バイトまで読む。超えていれば、何も返さずにエラーにする（切り詰めて保存しないため）。
 ///
 /// 上限より 1 バイト多く読んで確かめる。バッファは先に `limit + 1` を確保し、確保し直さない。
@@ -146,13 +164,19 @@ pub fn read_limited(
     mut input: impl std::io::Read,
     limit: usize,
 ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    let mut all = Zeroizing::new(Vec::with_capacity(limit + 1));
-    let cap = all.capacity();
-    (&mut input)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut all)
-        .context("標準入力を読めません")?;
-    debug_assert_eq!(all.capacity(), cap);
+    // `read_to_end` は末尾をスタックの一時バッファに読むことがあるので、ゼロ化する領域へ直接読む。
+    let mut all = Zeroizing::new(vec![0u8; limit + 1]);
+    let mut filled = 0;
+    while filled < all.len() {
+        match input.read(&mut all[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e).context("標準入力を読めません"),
+        }
+    }
+    // 読んでいない部分はゼロのままなので、切り詰めても値は残らない。
+    all.truncate(filled);
     anyhow::ensure!(
         all.len() <= limit,
         "標準入力の値が大きすぎます（{limit} バイトまで）。何も保存していません"
@@ -171,7 +195,7 @@ fn read_values(ctx: &Ctx, specs: &[FieldSpec]) -> anyhow::Result<Vec<Zeroizing<S
             .map(|s| Ok(ctx.prompter.hidden(&format!("{} の値: ", s.name))?))
             .collect();
     }
-    let all = read_limited(std::io::stdin().lock(), MAX_STDIN)?;
+    let all = read_limited(unbuffered_stdin()?, MAX_STDIN)?;
     let text = std::str::from_utf8(&all)
         .map_err(|_| anyhow::anyhow!("標準入力が UTF-8 ではありません"))?;
     if specs.len() == 1 {
@@ -1006,14 +1030,103 @@ pub fn item_create(
         payload.tags = tags.clone();
     }
     apply_fields(ctx, &mut payload, &fields, &opts.generate)?;
+    let created = send_new_item(ctx, &account, &store, &v, &payload)?;
+    println!("アイテムを作りました: {title}（{}）", created.id);
+    Ok(())
+}
+
+/// 新しいアイテムを暗号化して送り、キャッシュを合わせる。
+fn send_new_item(
+    ctx: &Ctx,
+    account: &Account,
+    store: &Store,
+    v: &CachedVault,
+    payload: &ItemPayload,
+) -> anyhow::Result<ItemDto> {
     let id = new_id()?;
-    let env = store.keys().encrypt_item(&v, &id, 1, &payload)?;
-    let created: ItemDto = session::with_api(&ctx.home, &account, |api| {
+    let env = store.keys().encrypt_item(v, &id, 1, payload)?;
+    // サーバの上限（1 件の暗号文の大きさ）を超えるなら、送らずに止める。
+    anyhow::ensure!(
+        env.len() <= crate::agent::MAX_ENVELOPE,
+        "アイテムが大きすぎます（暗号文が {} バイトまで）。複数のアイテムに分けてください。何も保存していません",
+        crate::agent::MAX_ENVELOPE
+    );
+    let created: ItemDto = session::with_api(&ctx.home, account, |api| {
         api.create_item(&v.id, &id, &env, v.generation, v.key_epoch)
     })?;
     check_response(ctx, 1, &created)?;
-    after_write(ctx, &account);
+    after_write(ctx, account);
+    Ok(created)
+}
+
+/// `.env` の形の内容を読む（`source` が無いか `-` なら標準入力）。
+fn read_env_source(source: Option<&Path>) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    match source {
+        Some(path) if path != Path::new("-") => {
+            let file = std::fs::File::open(path)
+                .with_context(|| format!("{} を開けません", path.display()))?;
+            read_limited(file, MAX_STDIN)
+        }
+        _ => {
+            anyhow::ensure!(
+                !std::io::stdin().is_terminal(),
+                "ファイルを指定するか、標準入力に渡してください"
+            );
+            read_limited(unbuffered_stdin()?, MAX_STDIN)
+        }
+    }
+}
+
+/// `serk import env`：`.env` の形の内容から、変数ごとに隠したフィールドを持つアイテムを 1 つ作る。
+///
+/// 読めない行が 1 つでもあれば、行の番号と理由だけを出し、何も作らない。
+pub fn import_env(
+    ctx: &Ctx,
+    vault: Option<&str>,
+    title: &str,
+    source: Option<&Path>,
+) -> anyhow::Result<()> {
+    crate::uri::validate_segment(crate::uri::Segment::Item, title)
+        .map_err(|e| anyhow::anyhow!("アイテムのタイトル: {e}"))?;
+    // 元の内容は、同期や承認を待つ前にゼロ化して捨てる。
+    let vars = {
+        let bytes = read_env_source(source)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| anyhow::anyhow!("内容が UTF-8 ではありません"))?;
+        crate::dotenv::parse(text).map_err(|e| anyhow::anyhow!("{e}。何も保存していません"))?
+    };
+    anyhow::ensure!(!vars.is_empty(), "変数がありません。何も保存していません");
+    let (account, store) = open_for_write(ctx)?;
+    let v = store.vault(vault)?;
+    ensure_title_free(&store, &v, title, None)?;
+    let mut payload = ItemPayload::new("secret_bundle".to_owned(), title);
+    // 名前の重なりは `parse` が断っているので、検索せずに並べる。
+    payload.sections.push(Section {
+        name: String::new(),
+        fields: vars
+            .iter()
+            .map(|(name, value)| Field {
+                name: name.clone(),
+                value: value.as_str().to_owned(),
+                field_type: FieldType::Hidden,
+                protected: false,
+                extra: Default::default(),
+            })
+            .collect(),
+        extra: Default::default(),
+    });
+    drop(vars);
+    let created = send_new_item(ctx, &account, &store, &v, &payload)?;
     println!("アイテムを作りました: {title}（{}）", created.id);
+    println!("{}", field_names(&payload));
+    let path = source
+        .filter(|p| *p != Path::new("-"))
+        .map(|p| format!("（{}）", p.display()))
+        .unwrap_or_default();
+    // アイテムに入れただけでは、アプリはまだ元のファイルを読み、書き忘れた変数を補ってしまう。
+    println!(
+        "元のファイル{path}の名前を変え、アプリが `serk run` や `serk inject` で動くことを確かめてから削除してください"
+    );
     Ok(())
 }
 

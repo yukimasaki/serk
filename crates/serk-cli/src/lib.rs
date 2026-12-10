@@ -303,6 +303,17 @@ pub enum ItemCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ImportCommand {
+    /// `.env` の形のファイルから、変数ごとに hidden のフィールドを持つアイテムを 1 つ作る。
+    Env {
+        /// `.env` の形のファイル（省略か `-` で標準入力）。
+        file: Option<PathBuf>,
+        /// アイテムのタイトル。
+        #[arg(long)]
+        title: String,
+        /// 取り込む先の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
+        #[arg(long)]
+        vault: Option<String>,
+    },
     /// Bitwarden の書き出し（暗号化なしの .json。`bw export --format json`）から取り込む。
     Bitwarden {
         /// 書き出したファイル。
@@ -447,6 +458,7 @@ fn describe(cmd: &Command) -> String {
             ItemCommand::History(t) => format!("item history {}", t.item),
             ItemCommand::Restore { target, .. } => format!("item restore {}", target.item),
         },
+        Command::Import(ImportCommand::Env { title, .. }) => format!("import env {title}"),
         Command::Import(ImportCommand::Bitwarden { .. }) => "import bitwarden".to_owned(),
         Command::Read(a) => format!("read {}", a.reference),
         Command::Run(a) => {
@@ -522,6 +534,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             items::vault_rotate_key(&ctx, &vault, abort)?;
         }
         Command::Item(c) => item(&ctx, c)?,
+        Command::Import(ImportCommand::Env { file, title, vault }) => {
+            items::import_env(&ctx, vault.as_deref(), &title, file.as_deref())?;
+        }
         Command::Import(ImportCommand::Bitwarden {
             file,
             vault,
@@ -723,6 +738,22 @@ mod tests {
         assert!(
             Cli::try_parse_from(["serk", "item", "create", "api", "--field", "a:bad"]).is_err()
         );
+    }
+
+    #[test]
+    fn import_env_takes_a_file_or_stdin() {
+        let cli = Cli::try_parse_from(["serk", "import", "env", ".env", "--title", "app"]).unwrap();
+        let Command::Import(ImportCommand::Env { file, title, vault }) = cli.command else {
+            panic!("import env として解釈されていません");
+        };
+        assert_eq!(file.as_deref(), Some(std::path::Path::new(".env")));
+        assert_eq!((title.as_str(), vault), ("app", None));
+        let cli = Cli::try_parse_from(["serk", "import", "env", "--title", "app"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Import(ImportCommand::Env { file: None, .. })
+        ));
+        assert!(Cli::try_parse_from(["serk", "import", "env", ".env"]).is_err());
     }
 
     #[test]
