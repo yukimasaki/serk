@@ -372,24 +372,71 @@ fn format_time(ms: i64) -> String {
 ///
 /// 印の列は、印があれば `高機密`、無ければ空、分からなければ（エージェントの方式で、名前を控えた
 /// あとに Vault が変わった）`?`。
-pub fn vault_list(ctx: &Ctx) -> anyhow::Result<()> {
+/// `serk vault list` の 1 行。
+pub(crate) struct VaultRow {
+    id: String,
+    /// 名前が読めなければ `None`。
+    name: Option<String>,
+    label: String,
+    items: usize,
+    /// 高機密の印が分からなければ `None`。
+    sensitive: Option<bool>,
+}
+
+pub(crate) fn vault_rows(ctx: &Ctx) -> anyhow::Result<Vec<VaultRow>> {
     let (_, store) = open_store(ctx)?;
-    let mut unknown = 0;
+    let mut rows = Vec::new();
     for v in store.cache.vaults.values() {
-        let count = store.cache.items_in(&v.id, false).count();
-        let mark = match store.keys().vault_sensitive(v)? {
-            Some(true) => "高機密",
-            Some(false) => "",
-            None => {
-                unknown += 1;
-                "?"
-            }
-        };
-        println!("{}\t{}\t{count} 件\t{mark}", v.id, store.vault_label(v)?);
+        // `keys()` の借用は文の終わりまで続くので、1 つずつ別の文で読む。
+        let name = store.keys().vault_name(v)?;
+        let label = store.vault_label(v)?;
+        let sensitive = store.keys().vault_sensitive(v)?;
+        rows.push(VaultRow {
+            id: v.id.clone(),
+            name,
+            label,
+            items: store.cache.items_in(&v.id, false).count(),
+            sensitive,
+        });
+    }
+    Ok(rows)
+}
+
+/// `serk vault list --json` の形。
+pub(crate) fn vault_list_json(rows: &[VaultRow]) -> serde_json::Value {
+    serde_json::json!({
+        "vaults": rows.iter().map(|v| serde_json::json!({
+            "id": v.id,
+            "name": v.name,
+            "items": v.items,
+            "sensitive": v.sensitive,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub fn vault_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
+    let rows = vault_rows(ctx)?;
+    let unknown = rows.iter().filter(|v| v.sensitive.is_none()).count();
+    if json {
+        println!("{}", vault_list_json(&rows));
+    } else {
+        for v in &rows {
+            let mark = match v.sensitive {
+                Some(true) => "高機密",
+                Some(false) => "",
+                None => "?",
+            };
+            println!("{}\t{}\t{} 件\t{mark}", v.id, v.label, v.items);
+        }
     }
     if unknown > 0 {
         eprintln!(
-            "高機密の印が分からない Vault が {unknown} 個あります（? の行）。`serk unlock` で読み直してください"
+            "高機密の印が分からない Vault が {unknown} 個あります（{}）。`serk unlock` で読み直してください",
+            if json {
+                "\"sensitive\": null"
+            } else {
+                "? の行"
+            }
         );
     }
     Ok(())
@@ -977,20 +1024,75 @@ pub(crate) fn item_get_to(
     Ok(())
 }
 
-pub fn item_list(ctx: &Ctx, vault: Option<&str>, trash: bool) -> anyhow::Result<()> {
+/// `serk item list` の 1 行。フィールドの値やメモは持たない。
+pub(crate) struct ItemRow {
+    id: String,
+    vault_id: String,
+    /// Vault の名前が読めなければ `None`。
+    vault: Option<String>,
+    vault_label: String,
+    title: String,
+    kind: String,
+    tags: Vec<String>,
+    deleted_at: Option<i64>,
+}
+
+pub(crate) fn item_rows(
+    ctx: &Ctx,
+    vault: Option<&str>,
+    trash: bool,
+) -> anyhow::Result<Vec<ItemRow>> {
     let (_, store) = open_store(ctx)?;
     let vaults: Vec<CachedVault> = match vault {
         Some(v) => vec![store.vault(Some(v))?],
         None => store.cache.vaults.values().cloned().collect(),
     };
+    let mut rows = Vec::new();
     for v in vaults {
+        let name = store.keys().vault_name(&v)?;
         let label = store.vault_label(&v)?;
         for (item, payload) in store.items(&v, trash)? {
             if trash != item.deleted_at.is_some() {
                 continue;
             }
-            println!("{}\t{label}\t{}", item.id, payload.title);
+            rows.push(ItemRow {
+                id: item.id.clone(),
+                vault_id: v.id.clone(),
+                vault: name.clone(),
+                vault_label: label.clone(),
+                title: payload.title.clone(),
+                kind: payload.kind.clone(),
+                tags: payload.tags.clone(),
+                deleted_at: item.deleted_at,
+            });
         }
+    }
+    Ok(rows)
+}
+
+/// `serk item list --json` の形。
+pub(crate) fn item_list_json(rows: &[ItemRow]) -> serde_json::Value {
+    serde_json::json!({
+        "items": rows.iter().map(|i| serde_json::json!({
+            "id": i.id,
+            "vault_id": i.vault_id,
+            "vault": i.vault,
+            "title": i.title,
+            "kind": i.kind,
+            "tags": i.tags,
+            "deleted_at": i.deleted_at,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub fn item_list(ctx: &Ctx, vault: Option<&str>, trash: bool, json: bool) -> anyhow::Result<()> {
+    let rows = item_rows(ctx, vault, trash)?;
+    if json {
+        println!("{}", item_list_json(&rows));
+        return Ok(());
+    }
+    for i in &rows {
+        println!("{}\t{}\t{}", i.id, i.vault_label, i.title);
     }
     Ok(())
 }
