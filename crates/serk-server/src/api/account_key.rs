@@ -208,6 +208,13 @@ pub async fn begin(
         .bind(user.user_id)
         .execute(&mut *tx)
         .await?;
+    // 認証の世代を進める（ADR 0016 の 2-3）。作り直しを始める前に Auth Key を照らしたログインが、この
+    // あとで保留中のログインやセッションを作れないようにする（消したパスキーで 2 つ目の要素を求める
+    // 保留中のログインが、消したあとに作られるのを防ぐ）。
+    sqlx::query("UPDATE users SET auth_epoch = auth_epoch + 1 WHERE id = ?")
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await?;
     // 復旧の試み（ADR 0018 の `recovery_attempts`）も、そのテーブルを入れるときに、ここで消す。
     let session = insert_session(
         &state,

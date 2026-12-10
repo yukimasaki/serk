@@ -419,25 +419,14 @@ pub const MAX_KEY_HIERARCHY_ATTEMPTS: usize = 3;
 /// 版 2 への切り替えで、新しい試み（`attempt`）のラップを預ける前に、ほかの試みを
 /// [`MAX_KEY_HIERARCHY_ATTEMPTS`] − 1 個までに減らす。いちばん古い試み（行の `created_at` の最小）から
 /// 消す（ADR 0019 の 6）。断る形にすると、止まった試みが [`STAGED_TTL_MS`] のあいだ残るあいだ、
-/// その利用者が切り替えられなくなるため。もう預けてある試みの続きなら、何も消さない。
+/// その利用者が切り替えられなくなるため。もう預けてある試みの続きでも、上限を超えていれば（上限を
+/// 入れる前の版で預けた試みが残っているとき）、古い試みを消す。
 async fn evict_old_attempts(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     user_id: i64,
     attempt: &str,
 ) -> ApiResult<()> {
     let purpose = Purpose::KeyHierarchy.as_str();
-    let known: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM master_kdf_staged_vaults
-                        WHERE user_id = ? AND purpose = ? AND attempt_id = ?)",
-    )
-    .bind(user_id)
-    .bind(purpose)
-    .bind(attempt)
-    .fetch_one(&mut **tx)
-    .await?;
-    if known {
-        return Ok(());
-    }
     let others: Vec<String> = sqlx::query_scalar(
         "SELECT attempt_id FROM master_kdf_staged_vaults
          WHERE user_id = ? AND purpose = ? AND attempt_id <> ?
