@@ -184,7 +184,9 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 | メソッドと route | 認証 | すること |
 |---|---|---|
 | `POST /auth/passkey-unlock/options`、`POST /auth/passkey-unlock` | なし（アサーション） | 4 |
-| `PUT /account/passkeys/{id}/prf`、`DELETE /account/passkeys/{id}/prf` | step-up | 2-1 |
+| `POST /account/passkeys/{id}/prf/options` | 普通のセッション | 2-1 |
+| `PUT /account/passkeys/{id}/prf` | 普通のセッション（本文のアサーションで step-up を満たす） | 2-1 |
+| `DELETE /account/passkeys/{id}/prf` | step-up | 2-1 |
 | `POST /account/key-hierarchy`、`POST`/`DELETE /account/key-hierarchy/staged-vaults` | 普通のセッション（PRF のセッションでは Auth Key も） | 1 の版 2 への切り替え（ADR 0012 の `master-kdf` と共通の関数で）。サーバの設定 `SERK_KEY_HIERARCHY_V2`（既定は無効）が有効になるまで、確定を 409 `key_hierarchy_disabled` で断る。管理者は、そのサーバを使うすべてのクライアントを版 2 を読める版に上げてから有効にする（ADR 0012 の 7 の目標の設定と同じ考え方）。クライアントの側で切り替えを止めるだけでは、先に上げた端末が確定し、古い CLI や拡張で開けなくなるため |
 
 - **PRF の値を送らない**：ブラウザは PRF の値を、アサーションと登録の結果（`getClientExtensionResults().prf.results`）に入れて返す。`PublicKeyCredential.toJSON()` などで結果を丸ごと文字列にすると、PRF の値がサーバへの本文に入る。WebUI は、登録・step-up・ログイン・有効にする操作のどれでも、サーバの検証に要るフィールド（`id`、`rawId`、`type`、`response` の各値、PRF 以外の拡張の結果）だけを手で組み立てて送り、`prf` の結果は本文に入れない。共通の関数を 1 つにし、本文に `prf` の鍵が無いことを単体テストで確かめる。サーバも、受け取った `clientExtensionResults` に `prf.results` があれば、ログに残さず 400 で断る（クライアントの誤りを早く見つけるため）
