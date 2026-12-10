@@ -2243,8 +2243,11 @@ pub(crate) struct StatusView {
 }
 
 enum UnlockState {
-    Keyring { unlocked: bool },
-    Agent(Result<agent::Status, AgentError>),
+    Keyring {
+        unlocked: bool,
+    },
+    /// つなぐ準備（ブリッジの用意など）の失敗も、つないだあとの失敗も、理由の文で持つ。
+    Agent(Result<agent::Status, String>),
 }
 
 /// ログインしていなければ `None`。
@@ -2258,7 +2261,10 @@ pub(crate) fn status_view(ctx: &Ctx) -> anyhow::Result<Option<StatusView>> {
         Mode::Keyring => UnlockState::Keyring {
             unlocked: keyring::get(&keyring::name(&account.tag, MASTER))?.is_some(),
         },
-        Mode::Agent => UnlockState::Agent(link_for(ctx, &account)?.status()),
+        Mode::Agent => UnlockState::Agent(match link_for(ctx, &account) {
+            Ok(mut link) => link.status().map_err(|e| e.to_string()),
+            Err(e) => Err(format!("{e:#}")),
+        }),
     };
     Ok(Some(StatusView {
         session,
@@ -2287,10 +2293,11 @@ pub(crate) fn status_json(view: Option<&StatusView>) -> serde_json::Value {
             }),
             None,
         ),
-        UnlockState::Agent(Err(e)) => ("agent", None, None, Some(e.to_string())),
+        UnlockState::Agent(Err(e)) => ("agent", None, None, Some(e.clone())),
     };
     serde_json::json!({
-        "logged_in": true,
+        // `serk logout` は account.json を残し、ログアウトの印を立てる。
+        "logged_in": !v.account.logged_out,
         "server": v.account.server,
         "email": v.account.email,
         "session": v.session,

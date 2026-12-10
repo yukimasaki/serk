@@ -2703,4 +2703,9 @@ fn list_json_has_fixed_keys_and_no_secret_values() {
     }
     let text = serde_json::Value::Array(trash.clone()).to_string();
     assert!(!text.contains("b-token"), "{text}");
+
+    // ログアウトしたあとは account.json が残っていても、ログインしていない扱い。
+    session::logout(&ctx).unwrap();
+    let status = session::status_json(session::status_view(&ctx).unwrap().as_ref());
+    assert_eq!(status["logged_in"], false);
 }
