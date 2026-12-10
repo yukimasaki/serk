@@ -348,7 +348,7 @@ export function VaultScreen({
       }
       detail={
         <section className="h-full overflow-y-auto" aria-label="詳細">
-          {panel.kind === "settings" && <SettingsPanel onClose={closeDetail} />}
+          {panel.kind === "settings" && <SettingsPanel session={session} onClose={closeDetail} />}
           {panel.kind === "import" && (
             <ImportPanel
               serverUrl={window.location.origin}
