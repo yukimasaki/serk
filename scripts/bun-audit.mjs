@@ -26,15 +26,47 @@ if (!project) {
 const projectDir = join(ROOT, project);
 const inActions = Boolean(process.env.GITHUB_ACTIONS);
 
+function configError(message) {
+  console.error(message);
+  if (inActions) console.log(`::error title=bun audit（${project}）::${message}`);
+  process.exit(2);
+}
+
+// 1 行に 1 つ、「GHSA の ID（か数字の ID）  # 理由」。理由の無い行と、形の違う行は設定の誤りとして止める
 function readIgnores() {
   const file = join(ROOT, "scripts", "bun-audit-ignore.txt");
   if (!existsSync(file)) return new Set();
   const ids = new Set();
-  for (const line of readFileSync(file, "utf8").split("\n")) {
-    const id = line.replace(/#.*/, "").trim().split(/\s+/)[0];
-    if (id) ids.add(id);
-  }
+  readFileSync(file, "utf8")
+    .split("\n")
+    .forEach((line, i) => {
+      const text = line.trim();
+      if (text === "" || text.startsWith("#")) return;
+      const m = /^(GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|[0-9]+)\s+#\s*(\S.*)$/i.exec(text);
+      if (!m) {
+        configError(`scripts/bun-audit-ignore.txt の ${i + 1} 行目：「GHSA の ID  # 理由」の形で書いてください（理由が要ります）`);
+      }
+      ids.add(m[1]);
+    });
   return ids;
+}
+
+const SEVERITIES = new Set(["low", "moderate", "high", "critical"]);
+
+// 判定に要る形（パッケージごとに advisory の配列があり、どれにも ID と既知の重さがある）かを確かめる
+function isAuditResult(parsed) {
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  return Object.values(parsed).every(
+    (list) =>
+      Array.isArray(list) &&
+      list.every(
+        (a) =>
+          a !== null &&
+          typeof a === "object" &&
+          (typeof a.id === "number" || typeof a.id === "string") &&
+          SEVERITIES.has(a.severity),
+      ),
+  );
 }
 
 function audit(extraArgs) {
@@ -51,13 +83,17 @@ function audit(extraArgs) {
       parsed = null;
     }
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    const why = r.error ? String(r.error.message) : `終了コード ${r.status}`;
+  if (!isAuditResult(parsed)) {
+    const why = r.error
+      ? String(r.error.message)
+      : parsed === null
+        ? `終了コード ${r.status}`
+        : "応答の形が想定と違う（ID か重さが無い）";
     const cmd = ["bun audit", ...extraArgs].join(" ");
     console.error(`${cmd} そのものが失敗しました（${why}）。脆弱性の有無は分かっていません`);
     if (r.stderr) console.error(r.stderr.trim());
     if (inActions) {
-      console.log(`::error title=bun audit（${project}）::bun audit そのものが失敗しました（${why}）。レジストリに届かないなどの理由で、脆弱性の有無を確かめられていません`);
+      console.log(`::error title=bun audit（${project}）::bun audit そのものが失敗しました（${why}）。脆弱性の有無を確かめられていません`);
     }
     process.exit(2);
   }
