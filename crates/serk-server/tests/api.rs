@@ -699,6 +699,71 @@ async fn refresh_rotates_tokens_and_detects_reuse() {
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
 }
 
+/// 端末の名前から制御文字と書式文字を取り除いて保存し、空なら既定の名前にする（#221）。
+/// パスワードでのログインと拡張用のセッションの両方で確かめる。
+#[tokio::test]
+async fn device_names_are_normalized_before_they_are_stored() {
+    let app = app().await;
+    let c = new_client("names@example.com");
+    register(&app, &c).await;
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({
+                "email": c.email,
+                "auth_key": c.auth_key_b64,
+                "device_name": " \u{202E}lap\u{200B}top\n ",
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let token = res.body["access_token"].as_str().unwrap().to_owned();
+    // device_name を付けないログインは、既定の名前にする。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({ "email": c.email, "auth_key": c.auth_key_b64 })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    create_vault(&app, &c, &token, "v").await;
+    // 拡張用のセッションの device_name は serde(default) で、付けなければ空になる。
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/auth/extension-sessions",
+            Some(&token),
+            None,
+            Some(json!({ "vault_ids": ["v"] })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/auth/sessions",
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+    let mut names: Vec<&str> = res.body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["device_name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["laptop", "不明な端末", "不明な端末"]);
+}
+
 #[tokio::test]
 async fn sessions_can_be_listed_and_revoked_per_device() {
     let app = app().await;

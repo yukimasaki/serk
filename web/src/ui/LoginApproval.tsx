@@ -2,6 +2,7 @@ import { useId, useMemo, useState, type FormEvent } from "react";
 import { Button } from "@/components/m3e/button";
 import { TextField } from "@/components/m3e/text-field";
 import { ApiClient, ApiError, type ApprovalLookup } from "../api/client";
+import { normalizeDeviceName } from "../lib/deviceName";
 import { formatTime } from "../lib/format";
 import { PasskeyCancelledError, getPasskey, type ServerRequestOptions } from "../lib/webauthn";
 import { describeAuthError } from "../vault/session";
@@ -119,7 +120,7 @@ export function LoginApproval({ api: given, initialCode = "" }: { api?: ApiClien
         <FormTitle id={titleId}>ログインの承認</FormTitle>
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-body-large">
           <dt className="text-on-surface-variant">端末</dt>
-          <dd className="min-w-0 break-words">{found.device_name || "—"}</dd>
+          <dd className="min-w-0 break-words">{normalizeDeviceName(found.device_name)}</dd>
           <dt className="text-on-surface-variant">開始</dt>
           <dd>{formatTime(found.created_at)}</dd>
           <dt className="col-span-2 text-on-surface-variant">端末に表示されたコード</dt>
