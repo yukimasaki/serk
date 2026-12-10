@@ -20,10 +20,6 @@ export type LoginRequest = {
   storeSecretKey: boolean;
   /** 出す Vault を選び直す（`false` なら、選んである Vault で拡張用のセッションを発行し直す）。 */
   reselect: boolean;
-  /**
-   * 同期を始める前の確かめ（ADR 0016 の 3-3）に、利用者が答えた。前の応答の `confirm` と同じ値を付けて送り直す。
-   */
-  confirmAccount?: AccountConfirmation;
 };
 
 export type Request =
@@ -37,6 +33,8 @@ export type Request =
   /** 承認を待つのをやめる。 */
   | { type: "cancelApproval" }
   | { type: "cancelSelect" }
+  /** 同期を始める前の確かめ（ADR 0016 の 3-3、`View.accountConfirm`）に答える。 */
+  | { type: "confirmAccount"; answer: boolean }
   | { type: "unlock"; password: string; secretKey: string | null }
   /** 常駐エージェント（Windows Hello）でロックを解除する（ADR 0014 の 6）。 */
   | { type: "unlockAgent" }
@@ -123,12 +121,13 @@ export type View = {
    * 見比べてもらう（#135）。求めていなければ `null`。
    */
   agentFingerprint: string | null;
+  /** 同期を始める前の確かめ（ADR 0016 の 3-3）を待っていれば、その種類と問い。 */
+  accountConfirm: { kind: AccountConfirmation; title: string } | null;
 };
 
 export type Response =
   | { ok: true; view: View; message?: string; done?: boolean }
-  /** `confirm` は、ログインを続ける前に利用者に確かめること（答えたら `confirmAccount` を付けて送り直す）。 */
-  | { ok: false; error: string; view: View; confirm?: AccountConfirmation };
+  | { ok: false; error: string; view: View };
 
 /** メッセージの送り手が、この拡張のページ（ポップアップ）か。 */
 export function isTrustedSender(
@@ -161,13 +160,13 @@ export function parseRequest(value: unknown): Request | null {
     case "login":
       if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
       if (typeof r.storeSecretKey !== "boolean" || typeof r.reselect !== "boolean") return null;
-      if (r.confirmAccount !== undefined && !["rebuild", "newAccount", "changed"].includes(r.confirmAccount as string)) {
-        return null;
-      }
       return r as unknown as LoginRequest;
     case "recoveryLogin":
       if (!str(r.code)) return null;
       return { type: "recoveryLogin", code: r.code as string };
+    case "confirmAccount":
+      if (typeof r.answer !== "boolean") return null;
+      return { type: "confirmAccount", answer: r.answer };
     case "select":
       if (!Array.isArray(r.vaultIds) || !r.vaultIds.every(str)) return null;
       return { type: "select", vaultIds: r.vaultIds as string[] };

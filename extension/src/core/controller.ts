@@ -300,6 +300,11 @@ export class Controller {
   /** 拡張用のセッションのクライアント。 */
   private api: ApiClient | null = null;
   private known: KnownRevisions | null = null;
+  /**
+   * 同期を始める前の確かめ（ADR 0016 の 3-3）を待っているログイン。認証は済んでいるので、普通のセッションと
+   * 導出した鍵をメモリに持ち、答え（`confirmAccount`）で続けるか捨てる。
+   */
+  private accountConfirm: { signIn: SignIn; kind: AccountConfirmation } | null = null;
   /** ログインで確かめた、まだ印に残していないアカウント（初回の同期が済んだら残す。ADR 0016 の 3-3）。 */
   private pendingRecord: { serverUrl: string; email: string; accountId: string } | null = null;
   private knownStore: ChromeKnownStorage | null = null;
@@ -475,6 +480,9 @@ export class Controller {
         case "cancelSelect":
           await this.cancelSelecting();
           break;
+        case "confirmAccount":
+          await this.enqueue(() => this.answerAccountConfirm(req.answer));
+          break;
         case "unlock":
           await this.enqueue(() => this.unlock(req.password, req.secretKey));
           break;
@@ -511,7 +519,8 @@ export class Controller {
       }
       return { ok: true, view: this.view() };
     } catch (err) {
-      if (err instanceof AccountConfirmRequired) return { ok: false, error: err.message, view: this.view(), confirm: err.kind };
+      // 確かめを待つ状態にした（`view().accountConfirm`）。失敗ではない。
+      if (err instanceof AccountConfirmRequired) return { ok: true, view: this.view() };
       const context = req.type === "login" || req.type === "recoveryLogin" ? "login" : "other";
       return { ok: false, error: describeError(err, context), view: this.view() };
     }
@@ -907,6 +916,9 @@ export class Controller {
       matches: this.keyring ? this.autofill.matches() : [],
       agent: account?.agent ? (this.link?.connected ? "connected" : "disconnected") : null,
       agentFingerprint: this.agentFingerprint,
+      accountConfirm: this.accountConfirm
+        ? { kind: this.accountConfirm.kind, title: ACCOUNT_CONFIRM_TITLES[this.accountConfirm.kind] }
+        : null,
     };
   }
 
@@ -960,6 +972,7 @@ export class Controller {
     const sameLogin = !!prev && prev.serverUrl === serverUrl && prev.email.toLowerCase() === email.toLowerCase();
     const secretKey = this.secretKeyFrom(req.secretKey, sameLogin ? prev : null);
     await this.cancelSelecting();
+    await this.dropAccountConfirm();
     const epoch = this.epoch;
 
     const fullTokens: Selecting["fullTokens"] = { current: null };
@@ -993,7 +1006,6 @@ export class Controller {
         kdf,
         same: sameLogin,
         prev,
-        confirmAccount: req.confirmAccount,
         storeSecretKey: req.storeSecretKey,
         reselect: req.reselect,
         epoch,
@@ -1007,7 +1019,7 @@ export class Controller {
       }
       await this.afterSignIn(signIn);
     } finally {
-      if (!handedOver) {
+      if (!handedOver && (stage === null || this.accountConfirm?.signIn.stage !== stage)) {
         stage?.clear();
         stage?.free();
         secretKey.fill(0);
@@ -1023,7 +1035,16 @@ export class Controller {
     const { api, fullTokens, stage, secretKey, serverUrl, email, kdf, same: sameLogin, prev, epoch } = signIn;
     let keyring: Keyring | null = null;
     try {
-      const resolved = await this.resolveAccount(api, serverUrl, email, signIn.confirmAccount, prev);
+      let resolved: { accountId: string | null; email: string };
+      try {
+        resolved = await this.resolveAccount(api, serverUrl, email, signIn.confirmAccount, prev);
+      } catch (err) {
+        if (err instanceof AccountConfirmRequired) {
+          // 答えを待つ。セッションと鍵は、答えるか取りやめるまで持つ（呼び出し元は鍵を消さない）。
+          this.accountConfirm = { signIn, kind: err.kind };
+        }
+        throw err;
+      }
       this.check(epoch);
       const identity = { serverUrl, email: resolved.email, accountId: resolved.accountId };
       const same = sameAccount(prev, identity);
@@ -1087,9 +1108,45 @@ export class Controller {
     } catch (err) {
       keyring?.clear();
       keyring?.free();
-      if (this.selecting?.api !== api) await this.discardSession(serverUrl, api, fullTokens.current, false);
+      if (this.selecting?.api !== api && this.accountConfirm?.signIn.api !== api) {
+        await this.discardSession(serverUrl, api, fullTokens.current, false);
+      }
       throw err;
     }
+  }
+
+  /** 確かめに答えた。続けるなら、答えを付けてログインの続きを行う。 */
+  private async answerAccountConfirm(answer: boolean): Promise<void> {
+    const pending = this.accountConfirm;
+    if (!pending) throw new UserError("ログインし直してください。");
+    this.accountConfirm = null;
+    if (!answer) {
+      await this.releaseSignIn(pending.signIn, true);
+      return;
+    }
+    try {
+      await this.afterSignIn({ ...pending.signIn, confirmAccount: pending.kind, epoch: this.epoch });
+    } finally {
+      // 続けた結果、また確かめを待つことになったら（ほかの種類）、鍵はそのまま持つ。
+      const again = this.accountConfirm as { signIn: SignIn } | null;
+      if (again?.signIn.stage !== pending.signIn.stage) await this.releaseSignIn(pending.signIn, false);
+    }
+  }
+
+  /** 確かめを待っているログインを捨てる（ロック・新しいログイン）。 */
+  private async dropAccountConfirm(): Promise<void> {
+    const pending = this.accountConfirm;
+    if (!pending) return;
+    this.accountConfirm = null;
+    await this.releaseSignIn(pending.signIn, true);
+  }
+
+  /** ログインの途中の鍵を消す。`discard` なら、受け取った普通のセッションも失効させる。 */
+  private async releaseSignIn(signIn: SignIn, discard: boolean): Promise<void> {
+    signIn.stage.clear();
+    signIn.stage.free();
+    signIn.secretKey.fill(0);
+    if (discard) await this.discardSession(signIn.serverUrl, signIn.api, signIn.fullTokens.current, false);
   }
 
   // ---- 2 段階認証の承認（ADR 0015 の 3-2） ----
@@ -1186,9 +1243,11 @@ export class Controller {
       await this.afterSignIn({ ...signIn, epoch: this.epoch });
     } finally {
       if (this.approving === approving) this.approving = null;
-      signIn.stage.clear();
-      signIn.stage.free();
-      signIn.secretKey.fill(0);
+      if (this.accountConfirm?.signIn.stage !== signIn.stage) {
+        signIn.stage.clear();
+        signIn.stage.free();
+        signIn.secretKey.fill(0);
+      }
       await this.platform.session.remove([SESSION_APPROVAL]).catch(() => undefined);
     }
   }
@@ -1584,6 +1643,7 @@ export class Controller {
     void this.cancelSelecting();
     // 承認を待っているログインも取りやめ、導出した鍵を消す。
     this.endApproval(null);
+    void this.dropAccountConfirm();
     this.notices = reason ? [reason] : [];
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);

@@ -18,8 +18,6 @@ export function App({ bridge }: { bridge: Bridge }) {
   const [busy, setBusy] = useState(false);
   const [reselect, setReselect] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  /** ログインを続ける前の確かめ（ADR 0016 の 3-3）。答えたら、同じ要求に答えを付けて送り直す。 */
-  const [confirming, setConfirming] = useState<{ req: LoginRequest; kind: AccountConfirmation; title: string } | null>(null);
 
   // 承認を待つあいだの読み直しを続けてよいか。応答が返ったら、表示を変える前に同じ処理の中で偽にし、
   // あとから届いた読み直しの古い応答（ロック中・指紋あり）で上書きしない（#135）
@@ -154,27 +152,18 @@ export function App({ bridge }: { bridge: Bridge }) {
   if (!view) return <Shell>{error ? <p role="alert">{error}</p> : <p>読み込み中…</p>}</Shell>;
 
   const login = async (req: LoginRequest) => {
-    const res = await sendFull(req);
-    if (res && !res.ok && res.confirm) {
-      setError(null);
-      setConfirming({ req, kind: res.confirm, title: res.error });
-      return;
-    }
-    if (res?.ok) setReselect(false);
+    if (await send(req)) setReselect(false);
   };
 
   let body: ReactNode;
-  if (confirming) {
+  if (view.accountConfirm) {
+    // パスワードでも、パスキーの承認や復旧コードでも、ログインのあとに確かめを待つ（答えは service worker が受ける）。
     body = (
       <AccountConfirm
-        title={confirming.title}
-        kind={confirming.kind}
+        title={view.accountConfirm.title}
+        kind={view.accountConfirm.kind}
         busy={busy}
-        onAnswer={(ok) => {
-          const { req, kind } = confirming;
-          setConfirming(null);
-          if (ok) void login({ ...req, confirmAccount: kind });
-        }}
+        onAnswer={(answer) => void send({ type: "confirmAccount", answer })}
       />
     );
   } else if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
