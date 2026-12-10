@@ -219,8 +219,9 @@ export type PasswordChange = {
   new_auth_key: string;
   expected_generation: number;
   master_kdf: MasterKdf;
+  /** 版 2 のアカウントでは空にし、下の Account Key の欄を送る（ADR 0017 の 1）。 */
   vaults: VaultRewrap[];
-};
+} & Partial<AccountKeyRewrap>;
 
 export type SessionTokens = {
   accessToken: string;

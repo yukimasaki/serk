@@ -58,6 +58,7 @@ import {
   isKeySettingsRollback,
   KEY_SETTINGS_ROLLED_BACK,
   wrapBinding,
+  type AccountKeyRef,
   type MasterState,
 } from "./kdfState";
 
@@ -1036,26 +1037,52 @@ export class VaultSession {
             candidate = null;
             throw cancelled();
           }
-          const rewraps = await this.rewrapAll(epoch, candidate);
-          if (epoch !== this.epoch) throw cancelled();
-          if (rewraps === null) throw new UserError("開けない Vault があるため、パスワードを変更できません。");
+          // 鍵の階層が、このセッションで確かめたものから変わっていたら（ほかの端末が版 2 にした）、同期で
+          // 気づいてロックする今の作りに任せ、ここでは送らない。
+          if (!sameHierarchy(state, this.master)) {
+            if (round + 1 >= PASSWORD_CHANGE_ROUNDS) throw new UserError("ほかの端末の変更と重なりました。もう一度お試しください。");
+            continue;
+          }
+          // 版 1 は全 Vault をラップし直す。版 2 は Vault のラップを変えず、新しい Master Key で包み直した
+          // Account Key だけを送る（ADR 0017 の 1、ADR 0016 の 2-4）。
+          let body: PasswordChange;
+          let nextAccount: AccountKeyRef | null = null;
+          if (state.account === null) {
+            const rewraps = await this.rewrapAll(epoch, candidate);
+            if (epoch !== this.epoch) throw cancelled();
+            if (rewraps === null) throw new UserError("開けない Vault があるため、パスワードを変更できません。");
+            body = {
+              current_auth_key: cur.encoded,
+              new_auth_key: nxt.encoded,
+              expected_generation: state.generation,
+              master_kdf: masterKdf,
+              vaults: rewraps,
+            };
+          } else {
+            const wrapped = await this.wrapAccountKeyFor(epoch, candidate);
+            if (epoch !== this.epoch || wrapped === null) throw cancelled();
+            nextAccount = { id: state.account.id, wrapped };
+            body = {
+              current_auth_key: cur.encoded,
+              new_auth_key: nxt.encoded,
+              expected_generation: state.generation,
+              master_kdf: masterKdf,
+              vaults: [],
+              key_hierarchy: 2,
+              account_key_id: state.account.id,
+              wrapped_account_key: wrapped,
+            };
+          }
           let generation: number;
           try {
-            generation = await this.sendPasswordChange(
-              {
-                current_auth_key: cur.encoded,
-                new_auth_key: nxt.encoded,
-                expected_generation: state.generation,
-                master_kdf: masterKdf,
-                vaults: rewraps,
-              },
-              stepUp,
-            );
+            generation = await this.sendPasswordChange(body, stepUp);
           } catch (err) {
             if (
               err instanceof ApiError &&
               err.status === 409 &&
-              ["version_conflict", "master_key_changed", "kdf_target_changed"].includes(err.code) &&
+              ["version_conflict", "master_key_changed", "kdf_target_changed", "key_hierarchy_changed", "account_key_changed"].includes(
+                err.code,
+              ) &&
               round + 1 < PASSWORD_CHANGE_ROUNDS
             ) {
               continue;
@@ -1068,7 +1095,7 @@ export class VaultSession {
           }
           // 確定した。ロック解除は新しいパスワードで照らす。ロックされていても、次のロック解除のために入れ替える。
           this.authDigest = nxt.digest;
-          this.master = { generation, kdf: masterKdf };
+          this.master = { generation, kdf: masterKdf, account: nextAccount };
           committed = { generation, masterKdf, keyring: candidate };
           try {
             const target = candidate;

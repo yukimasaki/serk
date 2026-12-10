@@ -426,6 +426,26 @@ export class FakeServer {
         const master = b.master_kdf as MasterKdf;
         if (b.expected_generation !== user.masterGeneration) return json(409, { error: "master_key_changed" });
         if (!sameCost(master, expectedCost())) return json(409, { error: "kdf_target_changed" });
+        // 鍵の階層の版 2（ADR 0017 の 1）：Vault のラップは送らず、新しい Master Key で包んだ Account Key だけを置き換える。
+        if (((b.key_hierarchy as number | undefined) ?? 1) !== user.keyHierarchy) {
+          return json(409, { error: "key_hierarchy_changed" });
+        }
+        if (user.keyHierarchy === 2) {
+          if (b.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
+          if ((b.vaults as VaultRewrap[]).length > 0) return json(400, { error: "unexpected_vaults" });
+          if (typeof b.wrapped_account_key !== "string") return json(400, { error: "missing_wrapped_account_key" });
+          user.wrappedAccountKey = b.wrapped_account_key;
+          user.masterKdf = master;
+          user.masterGeneration += 1;
+          user.authKey = String(b.new_auth_key);
+          this.stagedPassword.clear();
+          this.staged.clear();
+          for (const s of this.sessions.values()) if (s.email === user.email) s.revoked = true;
+          const stepped2 = this.steppedUp.has(sessionId);
+          const issued2 = this.issueTokens(user.email);
+          if (stepped2) this.steppedUp.add(issued2.session_id);
+          return json(200, { master_key_generation: user.masterGeneration, session: issued2 });
+        }
         const all = new Map<string, VaultRewrap>();
         for (const v of this.stagedPassword.values()) if (v.master_kdf.salt === master.salt) all.set(v.vault_id, v);
         for (const v of b.vaults as VaultRewrap[]) all.set(v.vault_id, v);

@@ -229,3 +229,37 @@ describe("鍵の階層の版 2", () => {
     await expect(login(secretKey)).rejects.toBeInstanceOf(UserError);
   });
 });
+
+describe("鍵の階層の版 2 のパスワードの変更", () => {
+  const NEW_PASSWORD = "another long passphrase";
+
+  it("Vault のラップを送らず、新しい Master Key で包んだ Account Key を送り、新しいパスワードで開ける", async () => {
+    const { secretKey, vaultId, itemId, accountKeyId } = await v2Account();
+    server.accountApi = true;
+    const accept = async () => true;
+    const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, undefined, undefined, undefined, accept);
+    const before = server.vaults.get(vaultId)!.wrapped_key;
+    await session.changePassword(PASSWORD, secretKey, NEW_PASSWORD);
+    const sent = posts("/account/password");
+    expect(sent).toHaveLength(1);
+    const body = sent[0]!.body as Record<string, unknown>;
+    expect(body.vaults).toEqual([]);
+    expect(body.key_hierarchy).toBe(2);
+    expect(body.account_key_id).toBe(accountKeyId);
+    expect(typeof body.wrapped_account_key).toBe("string");
+    expect(posts("/account/password/staged-vaults")).toHaveLength(0);
+    // Vault のラップは変わらない
+    expect(server.vaults.get(vaultId)!.wrapped_key).toBe(before);
+    expect(server.user(EMAIL)).toMatchObject({ accountKeyId, wrappedAccountKey: body.wrapped_account_key });
+    // 同じセッションのまま読め、ロックの解除も新しいパスワードで通る
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    session.lock();
+    await expect(session.unlock(PASSWORD, secretKey)).rejects.toBeInstanceOf(UserError);
+    await session.unlock(NEW_PASSWORD, secretKey);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    // 別の端末も新しいパスワードで開ける
+    await session.logout();
+    const other = await VaultSession.login(new ApiClient(), EMAIL, NEW_PASSWORD, secretKey, undefined, undefined, undefined, accept);
+    expect(other.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+  });
+});
