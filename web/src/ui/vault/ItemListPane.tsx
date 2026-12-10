@@ -4,7 +4,7 @@ import { cn } from "@/lib/m3e/cn";
 import { isEditable } from "../../lib/dom";
 import { useMediaQuery } from "../../lib/useMediaQuery";
 import type { ItemEntry } from "../../vault/session";
-import { ChevronDownIcon, CopyIcon, KindIcon, PlusIcon, SearchIcon, SyncIcon } from "../icons";
+import { ChevronDownIcon, CopyIcon, ImportIcon, KindIcon, PlusIcon, SearchIcon, SyncIcon } from "../icons";
 import { ONE_PANE_QUERY, useShellNav } from "../shell/AppShell";
 import { VirtualList } from "../VirtualList";
 import { SensitiveMark } from "../SensitiveMark";
@@ -38,6 +38,7 @@ export function ItemListPane({
   syncing,
   onSync,
   onNew,
+  onImport,
   onOpen,
   onCopy,
   focusSignal = 0,
@@ -64,6 +65,8 @@ export function ItemListPane({
   onSync: () => void;
   /** 新規アイテム。作る先の Vault が決まらない表示（すべて・タグ・ゴミ箱）では渡さない */
   onNew?: () => void;
+  /** インポートの画面を開く。ゴミ箱では渡さない */
+  onImport?: () => void;
   onOpen: (item: ItemEntry) => void;
   onCopy: (item: ItemEntry) => void;
   /** 増えるたびに、起点の行を見える位置までスクロールしてフォーカスを移す（詳細を閉じたとき） */
@@ -178,7 +181,7 @@ export function ItemListPane({
           <span className="truncate">{title}</span>
           <ChevronDownIcon data-icon="inline-end" />
         </Button>
-        <label className="relative order-last basis-full min-[1100px]:order-first min-[1100px]:max-w-[560px] min-[1100px]:flex-1 min-[1100px]:basis-auto">
+        <label className="relative order-last basis-full min-[1100px]:order-first min-[1100px]:max-w-[560px] min-[1100px]:min-w-48 min-[1100px]:flex-1 min-[1100px]:basis-0">
           <SearchIcon className="pointer-events-none absolute top-1/2 left-4 size-5 -translate-y-1/2 text-on-surface-variant" />
           <input
             ref={searchRef}
@@ -203,6 +206,17 @@ export function ItemListPane({
         <Button variant="ghost" size="icon" aria-label="同期" disabled={syncing} onClick={onSync}>
           <SyncIcon className={cn(syncing && "animate-spin")} />
         </Button>
+        {onImport && (
+          <Button
+            variant="outlined"
+            aria-label="インポート"
+            className="max-[1099px]:w-10 max-[1099px]:px-0"
+            onClick={onImport}
+          >
+            <ImportIcon data-icon="inline-start" />
+            <span className="max-[1099px]:sr-only">インポート</span>
+          </Button>
+        )}
         {onNew && (
           <Button aria-label="新規アイテム" className="max-[1099px]:w-10 max-[1099px]:px-0" onClick={onNew}>
             <PlusIcon data-icon="inline-start" />
@@ -232,9 +246,19 @@ export function ItemListPane({
 
       <div ref={listRef} className="min-h-0 flex-1">
         {items.length === 0 ? (
-          <p className="px-6 py-6 text-body-medium text-on-surface-variant">
-            {query.trim() !== "" ? "一致するアイテムがありません" : "アイテムはありません"}
-          </p>
+          query.trim() === "" && onImport ? (
+            <div className="flex flex-col items-start gap-4 px-6 py-6">
+              <p className="text-body-medium text-on-surface-variant">アイテムはありません</p>
+              <Button onClick={onImport}>
+                <ImportIcon data-icon="inline-start" />
+                インポート
+              </Button>
+            </div>
+          ) : (
+            <p className="px-6 py-6 text-body-medium text-on-surface-variant">
+              {query.trim() !== "" ? "一致するアイテムがありません" : "アイテムはありません"}
+            </p>
+          )
         ) : (
           <VirtualList
             label={title}

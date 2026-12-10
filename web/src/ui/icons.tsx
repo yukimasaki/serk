@@ -55,6 +55,12 @@ export const SyncIcon = (p: P) => (
   </Icon>
 );
 
+export const ImportIcon = (p: P) => (
+  <Icon {...p}>
+    <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />
+  </Icon>
+);
+
 export const PlusIcon = (p: P) => (
   <Icon {...p}>
     <path d="M12 5v14M5 12h14" />
