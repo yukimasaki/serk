@@ -239,8 +239,11 @@ describe("ApprovalApp", () => {
     send({ type: "armed", gen: 1 });
     fireEvent.click(screen.getByRole("button", { name: "詳細" }));
     expect(screen.getByRole("button", { name: "詳細" })).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByText("pid 31337 / serk read dev/github-token").parentElement).toHaveTextContent(/申告$/);
-    expect(screen.getByText("pid 4242").parentElement).toHaveTextContent(/Windows で確認$/);
+    // 出どころの印は項目名（dt）に付ける
+    expect(screen.getByText("pid 31337 / serk read dev/github-token").closest("dd")?.previousElementSibling).toHaveTextContent(
+      /^呼び出し元申告$/,
+    );
+    expect(screen.getByText("pid 4242").closest("dd")?.previousElementSibling).toHaveTextContent(/^接続元Windows で確認$/);
     // 開閉は承認にも拒否にもならない
     expect(chosen(sent)).toEqual([]);
   });

@@ -410,7 +410,25 @@
     line-height: 20px;
   }
 
+  .approval-notice span {
+    max-height: 40px;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    scrollbar-width: thin;
+  }
+
+  .approval-notice span:focus {
+    outline: none;
+  }
+
+  .approval-notice span:focus-visible {
+    border-radius: 4px;
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
+  }
+
   .approval-notice svg {
+    flex-shrink: 0;
     width: 16px;
     height: 16px;
     color: var(--md-sys-color-primary);

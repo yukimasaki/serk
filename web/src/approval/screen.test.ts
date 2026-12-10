@@ -100,7 +100,8 @@ describe("screenOf", () => {
     expect(unlock.details).toEqual([]);
     const forget = flow("forget");
     expect(forget.heading).toBe("鍵の削除の承認");
-    expect(sentence(forget)).toBe("プログラムが 本番（prod） を含む 鍵 2 件（acc: で始まるもの）の削除を要求しています");
+    expect(forget.notice).toBe("承認が要る Vault: 本番（prod）");
+    expect(sentence(forget)).toBe("プログラムが 鍵 2 件（acc: で始まるもの）の削除を要求しています");
     expect(forget.details.map((r) => r.label)).toEqual([
       "呼び出し元",
       "理由",

@@ -199,20 +199,17 @@ export function screenOf(view: ShowView): Screen {
       heading: "鍵の削除の承認",
       sensitive,
       flow: { target: "key" },
-      // 承認が要るのは高機密の Vault の鍵を消すときなので、その Vault の名前も出す
+      // 件数と鍵の指定（ID か「… で始まるもの」）を先に出す。承認が要る Vault の一覧は、長くなり得るので下の行
       sentence: [
-        { text: `${SUBJECT}が ` },
-        ...(guarded !== undefined ? [{ text: guarded, strong: true }, { text: " を含む " }] : []),
-        { text: "鍵 " },
+        { text: `${SUBJECT}が 鍵 ` },
         { text: `${count} 件`, strong: true },
-        // どの鍵か（ID か「… で始まるもの」）。同じ Vault・同じ件数の別の要求と見分ける
         ...(keys !== undefined ? [{ text: "（" }, { text: keys, strong: true, code: true }, { text: "）" }] : []),
         { text: "の削除を要求しています" },
       ],
       fingerprint: null,
       details: details(fields, ["消す鍵の数", "承認が要る Vault", "鍵"], []),
       scope,
-      notice: null,
+      notice: guarded !== undefined ? `承認が要る Vault: ${guarded}` : null,
     };
   }
 

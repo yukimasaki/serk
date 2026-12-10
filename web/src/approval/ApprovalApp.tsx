@@ -278,7 +278,8 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
           {shape.notice !== null && (
             <p id="approval-notice" className="approval-notice">
               <VaultIcon />
-              <span>{shape.notice}</span>
+              {/* 長い一覧はこの中だけでスクロールする（1 文と同じく、キーボードでもスクロールできる） */}
+              <span tabIndex={0}>{shape.notice}</span>
             </p>
           )}
           {shape.fingerprint !== null && (
@@ -346,18 +347,21 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   );
 }
 
-/** ［詳細］の中身。申告の値には「申告」、Windows 側で確かめた値には「Windows で確認」の印を付ける。 */
+/** ［詳細］の中身。申告の項目には「申告」、Windows 側で確かめた項目には「Windows で確認」の印を付ける。 */
 function Details({ id, rows }: { id: string; rows: DetailRow[] }) {
   return (
     <dl id={id}>
       {rows.map((r, i) => (
         <div key={i} className="contents">
-          <dt>{r.label}</dt>
-          <dd>
-            <span className={cn(r.code && "approval-mono")}>{r.value}</span>
+          {/* 出どころの印は項目名に付ける（値が長く折り返しても、読み始めで申告か確かめた値かが分かる） */}
+          <dt>
+            {r.label}
             {r.tag !== undefined && (
               <span className="approval-tag">{r.tag === "declared" ? DECLARED_TAG : VERIFIED_TAG}</span>
             )}
+          </dt>
+          <dd>
+            <span className={cn(r.code && "approval-mono")}>{r.value}</span>
           </dd>
         </div>
       ))}
