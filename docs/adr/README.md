@@ -20,3 +20,4 @@
 | [0014](0014-browser-extension-scope-and-threat-model.md) | ブラウザ拡張（Chrome）の守る範囲：拡張の中で復号し、ログイン情報の Vault だけを出す | 決定（一部未決） | 2026-12-09 |
 | [0015](0015-passkey-second-factor.md) | ログインの 2 つ目の要素にパスキー（WebAuthn）を足す | 決定 | 2026-12-10 |
 | [0016](0016-account-lifecycle.md) | アカウントの基本機能（登録の事前の確認と招待、マスターパスワードとメールアドレスの変更、忘れたときの道、削除） | 決定 | 2026-12-10 |
+| [0017](0017-passkey-prf-unlock-and-account-key.md) | パスキーの PRF 拡張で、マスターパスワードなしにデータを開く（Account Key を足す） | 提案 | 2026-12-10 |

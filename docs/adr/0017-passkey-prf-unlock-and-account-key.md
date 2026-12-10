@@ -1,0 +1,233 @@
+# 0017. パスキーの PRF 拡張で、マスターパスワードなしにデータを開く（Account Key を足す）
+
+- 状態: 提案（下書き）
+- 日付: 2026-12-10
+- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0016](0016-account-lifecycle.md)、[#168](https://github.com/yukimasaki/serk/issues/168)、[#163](https://github.com/yukimasaki/serk/issues/163)、[#154](https://github.com/yukimasaki/serk/issues/154)、[#167](https://github.com/yukimasaki/serk/issues/167)
+
+## 背景
+
+ADR 0015 で足すパスキーは、ログインの 2 つ目の確かめにだけ使い、鍵の導出には関わらない（ADR 0015 の 1）。そのため、パスキーを登録しても、データを開くにはマスターパスワードと Secret Key が要る。ADR 0015 は、PRF 拡張で鍵を包む案を「却下した案」に置き、「今後」に別の ADR で決めるとした。#168 の合格ラインは次のとおり。
+
+- PRF に対応したパスキーを登録したブラウザでは、マスターパスワードを入れずに、パスキーだけでログインしてデータを開ける
+- パスキーを無くしても、マスターパスワードと Secret Key でこれまでどおり開ける
+- サーバは、パスキーが無いとデータを読めない（ゼロ知識の境界を崩さない）
+- PRF に対応しない認証器では、今までどおりマスターパスワードを求める
+
+利用者が目指す使い方は、Windows 11 の Chrome で WebUI を開き、Windows Hello の PIN だけでログインしてデータを開くこと（#154・#167・#168 がそろった形）。
+
+### PRF 拡張
+
+WebAuthn の PRF 拡張（[Web Authentication Level 3 の 10.1.4](https://www.w3.org/TR/webauthn-3/#prf-extension)）は、認証器が持つクレデンシャルごとの秘密と、RP が渡した入力（salt）から、32 バイトの値を返す。CTAP の `hmac-secret` 拡張の上に作られている。同じクレデンシャルと同じ入力なら、何度呼んでも同じ値が返り、クレデンシャルの外では値を作れない。この値から鍵を作り、データの鍵を包んでおけば、パスキーで確かめるだけで鍵を取り出せる。
+
+### 認証器とブラウザの対応（2026-12-10 に確かめた状態）
+
+| 認証器 | PRF | 条件・版 | 確かさ |
+|---|---|---|---|
+| Windows Hello × Chrome（認証） | 使える | Windows 11 24H2・25H2 の 2026 年 2 月の更新（ビルド 26x00.7840）以降と報告がある。Microsoft の文書・リリースノートに PRF の記述は無い | 推測（利用者の報告と、Bitwarden の開発者が PR に書いた「Windows Hello supports PRF」） |
+| Windows Hello × Chrome（登録） | 使える | Chrome 147 以上で、Windows の WebAuthn API が v8 以上（`pPRFGlobalEval`）。登録の `create()` で `prf.eval` を渡さないと、Windows Hello は PRF に対応していると返さない | API と Chrome のコードは確かめた。Windows Hello の挙動は Bitwarden の PR による |
+| Windows Hello（23H2、Windows 10） | 不明 | 資料が無い | 未確認 |
+| Google パスワード マネージャー | 使える | Android は 2023 年より前から。デスクトップの Chrome もクライアントのコードが PRF を返す（版は不明） | Android は確かめた。デスクトップは推測 |
+| スマホ（ハイブリッド）：iPhone | 使える | iOS 18.4 以上。18.0〜18.3 で作った値は 18.4 以降で戻せない。2026 年 4 月にも値がずれた報告がある | Apple の回答で確かめた。残るずれは未確認 |
+| スマホ（ハイブリッド）：Windows の Chrome から | Windows 次第 | Windows の API が v7 以上なら、Chrome はハイブリッドを Windows に任せる | 振り分けはコードで確かめた。PRF が通るかは推測 |
+| セキュリティキー（YubiKey 5・Bio など hmac-secret 対応） | 使える | Chrome 116 以上。Windows では Windows の API を通す | 確かめた |
+| Chrome 拡張のページから Web の RP ID で呼ぶ | 呼べる | Chrome 122 以上で、`https://<RP ID>` へのホスト権限を持つ拡張 | RP ID はコードで確かめた。PRF も通るかは推測 |
+
+ここから、この ADR は次を前提にする。
+
+- 利用者の使い方（Windows 11 の Chrome と Windows Hello）は、Windows と Chrome を新しくすれば動く見込みが高いが、Microsoft が約束した機能ではない。PRF が使えない環境でも、今のログインがそのまま使えることを崩さない
+- 同じ種類の認証器でも、OS とブラウザの版で PRF が使えるかが変わる。使えるかは、実際に呼んで値が返ったかで決める（2-2）
+- 同じクレデンシャルでも、PRF の値が変わる不具合が報告されている（iPhone のハイブリッド）。値が変わると PRF のラップは開けなくなるので、マスターパスワードの道を必ず残す（4）
+
+Bitwarden の「パスキーでログイン」は、PRF の値から作った対称鍵で PRF 用の秘密鍵を包み、その公開鍵で User Key（アカウントの鍵）を包む。サーバには、公開鍵で包んだ User Key、対称鍵で包んだ秘密鍵、User Key で包んだ公開鍵を置く。User Key をローテーションするときは、PRF を有効にしたすべてのパスキーについて、公開鍵で包み直したものを求める。PRF に対応しないパスキーでもログインはでき、そのあとマスターパスワードで解錠する。
+
+### 今の鍵の階層
+
+- 第 1 段 `prk1 = HKDF-Extract(salt = Secret Key, IKM = Argon2id(マスターパスワード, kdf_salt, base_cost))` から Auth Key を、第 2 段から Master Key を作る（ADR 0012 の 1）
+- Vault Key は Vault ごとに Master Key で直接ラップする（`vaults.wrapped_key`）。Account Key のような中間の鍵は無い（ADR 0012 の却下した案）
+- Master Key は、マスターパスワードの変更（ADR 0016 の 2）と第 2 段の切り替え（ADR 0012）のたびに変わり、そのたびに全 Vault のラップを作り直す
+
+### #163 との重なり
+
+ADR 0016 の 4 は、復旧キーを「E. Account Key を足す」形で別の ADR に決めるとした（#163）。復旧キーも PRF も「パスワードを知らない利用者が、別の秘密で鍵を取り出す」仕組みで、同じ問題を抱える。
+
+- Master Key を直接包むと、Master Key が変わるたびに包み直しが要る。包み直すには、その秘密（復旧キー、パスキーの PRF の出力）がその場に要る。パスワードの変更は利用者の操作だが、第 2 段の切り替えはログインのときに自動で起きる（ADR 0012）。登録したすべてのパスキーをその場にそろえることはできない（ADR 0016 の 4 の C が採れない理由と同じ）
+- パスワードの変更と第 2 段の切り替えで変わらない中間の鍵（Account Key）を置き、それを Master Key・復旧キー・PRF のそれぞれで包めば、この問題は消える
+
+そこでこの ADR は、#163 と #168 の両方の土台として Account Key を足し（決定の 1）、その上に PRF による解錠を載せる（決定の 2〜8）。復旧キー（#163）は、この ADR の Account Key に復旧キーのラップを 1 つ足す形で、別の ADR に書く。
+
+## 決定
+
+### 1. Account Key を足す（#163 と共通の土台）
+
+```text
+マスターパスワード + Secret Key ─(第 1 段・第 2 段)─▶ Master Key ─┐
+パスキーの PRF の出力（+ Secret Key。3）──────────▶ PRF Wrap Key ─┼─ ラップ ─▶ Account Key ─ ラップ ─▶ Vault Key ─▶ アイテム
+復旧キー（#163。別の ADR）─────────────────────────▶ Recovery Wrap Key ─┘
+```
+
+- **Account Key**：アカウントごとに 1 つの 32 バイトの乱数。クライアントが作り、サーバには送らない。Vault Key は Account Key でラップする
+- **Master Key のラップ**：`users.wrapped_account_key`（Master Key で Account Key を包んだエンベロープ）。パスワードの変更と第 2 段の切り替えは、このラップ 1 つを作り直すだけになり、全 Vault のラップし直しは要らなくなる
+- **AAD**：`record_kind` に `account_key`（Master Key のラップ）と `account_key_prf`（PRF のラップ。`item_id` にクレデンシャル ID を入れ、別のクレデンシャルのラップへの差し替えを見つける）を足す。`vault_id` は空にする。Vault Key のラップ（`vault-key`）の AAD は変えない。どの鍵でラップしたかは、アカウントの鍵の階層の版（下）で決める
+- **鍵の階層の版**：`users.key_hierarchy`（`1` = Master Key が Vault Key を直接ラップ、`2` = Account Key を挟む）。版 2 への切り替えは、ADR 0012 の第 2 段の切り替えと同じ仕組み（全 Vault のラップを 1 つのトランザクションで置き換える、預けたラップの一時保存、`master_key_generation` を 1 増やしてほかの端末に知らせる）で行う。一時保存の `purpose` に `account_key` を足す（ADR 0016 の 2-4）
+- **切り替えの時機**：パスワードでログインしたクライアントが、初回の同期のあとに行う（ADR 0012 の 6-2 の切り替えと同じ時機。どちらも要るときは 1 回の切り替えにまとめる）。保留中のローテーション（ADR 0013）があれば見送る。PRF の解錠を有効にする操作（2-1）は、版 2 のアカウントでだけ出す
+- **互換**：版 2 になったアカウントは、Account Key を知らない古いクライアントでは開けない。ADR 0012 の v2 と同じく、すべてのクライアント（CLI・WebUI・拡張）が版 2 を読めるようになってから、切り替えを有効にする（9）
+- **ADR 0016 の 2（パスワードの変更）**：版 2 のアカウントでは、全 Vault の `wrapped_key` の代わりに `wrapped_account_key` を送る。照合（世代・`auth_epoch`・セッションの失効）はそのまま。版 1 のアカウントは、今の手順のまま
+
+ADR 0012 の却下した案は、Account Key を「チームの共有を設計するときに決め直す」とした。#163 と #168 の 2 つが同じ中間の鍵を求めるので、ここで決め直す。チームの共有（X25519 の鍵の組）も、Account Key に鍵の組を結び付ける形で載せられる。
+
+### 2. PRF の解錠を有効にする（パスキーごと）
+
+#### 2-1. 有効にする手順
+
+- 登録（ADR 0015 の 6）の `create()` には、いつも `prf: { eval: { first: <3 の入力> } }` を付ける。Windows Hello は、登録のときに `eval` を渡さないと PRF に対応していると返さない（背景の表）。結果の `prf.enabled` と、値が返れば `prf.results` を、登録の画面で使う
+- WebUI のパスキーの一覧に、パスキーごとに［このパスキーでロック解除］の切り替えを出す（登録の画面では、`prf.enabled` が真なら既定で入れておく）。登録とは別の操作として持つのは、登録の `create()` で PRF の値が返るかが認証器とブラウザで違い、返らないときにもう一度 `get()` を呼ぶことになるため
+- 有効にするには、ログインして Account Key を開いた状態（パスワードでも PRF でもよい）で、そのクレデンシャルを `allowCredentials` に入れた `get()` を、PRF の入力（3）を付けて呼ぶ。この `get()` を step-up（ADR 0015 の 4）にも使う
+- 返った PRF の値から PRF Wrap Key を作り（3）、Account Key をラップして `PUT /account/passkeys/{id}/prf`（step-up。本文 `{ "wrapped_account_key", "account_key_id" }`）で送る。サーバは `webauthn_credentials` の行に置く
+- 送る前に、作ったラップを同じ PRF Wrap Key で開き、Account Key と一致することを確かめる（ADR 0012 の 4 の手順 4 と同じ考え方）
+- `get()` の結果に PRF の値が無ければ（`prf.results` が無い）、「このパスキーはロック解除に対応していません。マスターパスワードでのログインは今までどおり使えます」と出し、有効にしない
+- 無効にするのは `DELETE /account/passkeys/{id}/prf`（step-up）。行の PRF のラップを消す
+
+#### 2-2. どの認証器に出すか
+
+- 有効にできるかは、実際に `get()` を呼んで PRF の値が返ったかで決める。ブラウザや OS の版、認証器の種類から推し量って、切り替えを隠したり出したりしない（背景の表のとおり、同じ種類の認証器でも版で変わる）
+- PRF の値はクレデンシャルごとに決まる。同期するパスキー（Google パスワード マネージャー、iCloud キーチェーン）は、同期した先の端末でも同じ値を返す。セキュリティキーと、同期しない Windows Hello のパスキーは、その認証器でだけ値を作れる
+
+### 3. PRF の入力と、PRF Wrap Key の作り方
+
+```text
+PRF の入力（salt） = SHA-256("serk/v1/prf-unlock")         … サービス全体で 1 つの定数
+prf_out           = 認証器が返す 32 バイト
+PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v1/prf-wrap-key" ‖ クレデンシャル ID)
+```
+
+- **入力を定数にする理由**：解錠のログイン（4）は、メールアドレスを聞かずに認証器にクレデンシャルを選ばせる（discoverable credential）。どのクレデンシャルが選ばれるかが分からないので、クレデンシャルごとの入力（`evalByCredential`）は使えない。PRF の値は RP ID とクレデンシャルごとに違うので、入力が定数でも、クレデンシャルの間で値が同じになることは無い。WebAuthn の仕様も、ブラウザが入力に `"WebAuthn PRF"` の前置きを付けてハッシュするので、ほかの用途の `hmac-secret` の値とは混ざらない
+- **Secret Key を混ぜる**（推す案。この ADR が提案のあいだは未決）：PRF Wrap Key の HKDF の salt に Secret Key を入れる。Secret Key は ADR 0003 の 2 のとおり、端末にあってサーバには無い値で、次を守る
+  - 同期するパスキーが、パスキーの同期先のアカウント（Google、Apple）ごと盗まれても、Secret Key が無ければデータは開けない（ログインのセッションは作れる。7）
+  - サーバの DB が漏れたときの守りは、PRF の値（256 ビット）だけで足りる。Secret Key は、この点では守りを足さない
+  - 代わりに、PIN だけで開くには、その端末に Secret Key が保存されている必要がある。WebUI では #167（Secret Key をこの端末に覚えさせる）が要る。保存していない端末では、PRF の解錠でも Secret Key を聞く（マスターパスワードは聞かない）
+- Secret Key を混ぜない案は、7 と却下した案に書く
+
+### 4. PRF の解錠でログインする
+
+```text
+クライアント（WebUI）                         サーバ
+  │ POST /auth/passkey-unlock/options              │ challenge を作る（allowCredentials は空）
+  │◀───────────────────────────────────────────────│
+  │ navigator.credentials.get({ challenge, userVerification: "required",
+  │   extensions: { prf: { eval: { first: 定数 } } } })
+  │ POST /auth/passkey-unlock（アサーション）        │ userHandle でアカウントとクレデンシャルを引き、
+  │───────────────────────────────────────────────▶│ 署名・UV・回数を確かめる
+  │                                               │ PRF のラップが無い → 403 prf_not_enabled
+  │◀───────────────────────────────────────────────│ ある → 200 トークン、wrapped_account_key、
+  │                                               │   key_hierarchy・世代、kdf の情報（ADR 0012）
+  │ prf_out（+ Secret Key）で Account Key を開き、Vault Key を開く
+```
+
+- **どの Secret Key を使うか**：メールアドレスを聞かないので、クライアントは応答の `account_id`（ADR 0016 の 3-3 の `users.public_id`）で、その端末に保存した Secret Key（#167）を引く。保存していなければ Secret Key を入力させる（マスターパスワードは聞かない）
+
+- **ログインの種類を足す**：PRF のラップを置いたクレデンシャルでのアサーション（user verification は `required`）は、それだけでセッションを始められる。Auth Key のログイン（ADR 0007）は経ない。ADR 0015 の却下した案「パスキーだけでのログイン」は、鍵の導出にどのみちパスワードが要るので手間が減らない、という理由だった。PRF で鍵を取り出せるので、その理由は当たらなくなる
+- **PRF のラップが無いクレデンシャルでは、セッションを始めない**（403 `prf_not_enabled`）。PRF に対応しない認証器や、有効にしていないパスキーが、パスワードの要らないログインの入口になると、データを開けないのにセッションだけ取れる道が増える。クライアントは「このパスキーではロック解除できません。マスターパスワードでログインしてください」と出し、今のログインの画面に戻す
+- **メールアドレスを聞かない**：`allowCredentials` を空にし、認証器にクレデンシャルを選ばせる。メールアドレスを先に聞いて `allowCredentials` を返す形にすると、メールアドレスごとの応答の違いから、登録済みかとパスキーの有無が分かる（ADR 0012 の合格ライン 3 と同じ問題）。ADR 0015 の登録は `residentKey` を `required` にする（Windows Hello と同期するパスキーは、もともと discoverable）。webauthn-rs の discoverable の認証の API を使う。0.6 での API の形は実装の PR で確かめる
+- **セッション**：作るセッションは普通のセッション（ADR 0007）で、`second_factor_at` を入れる（パスキーの確かめを通ったため。ADR 0015 の 4）。`login_method = passkey_prf` をセッションに記録し、セッションの一覧に出す
+- **総当たりの制限**：アサーションの失敗は、クレデンシャル ID ごとと、サーバ全体で数える（ADR 0015 の 4 の `lookup` と同じ形）。アカウントの 2 つ目の要素のロック（ADR 0015 の 4）のあいだは、PRF のログインも断る
+- **PRF のラップが開けなかったとき**：同じクレデンシャルでも PRF の値が変わることがある（背景の表の iPhone のハイブリッド）。Account Key を開けなければ、取ったセッションをログアウトして捨て、「このパスキーではロック解除できませんでした。マスターパスワードでログインし、パスキーのロック解除を設定し直してください」と出す。サーバに失敗を知らせる API は置かない（サーバには、開けたかどうかが分からない）
+- **鍵の世代の追従**：応答の `key_hierarchy`・`master_key_generation` は、ADR 0012 の差分同期の世代の照合に使う。PRF のログインでは第 1 段の結果が無いので、第 2 段の切り替え（ADR 0012 の 6-2）は行わない。版 1 のアカウントには PRF のラップが無いので、このログインは起きない
+- **Auth Key が要る操作**：パスワードの変更・メールアドレスの変更・削除・最初のパスキーの登録（ADR 0015 の 6、ADR 0016 の 2-5）は、今どおり `current_auth_key` を求める。PRF でログインしたセッションでも、これらの操作ではマスターパスワードを聞く
+
+### 5. WebUI のロックと解除
+
+- WebUI のロック解除（`VaultSession.unlock`）は、今はログインのときの Auth Key のダイジェスト（`authDigest`）と照らす。PRF でログインしたセッションでは、ロック解除の画面に［パスキーでロック解除］を出し、ログインに使ったクレデンシャルを `allowCredentials` に入れた `get()` を PRF の入力付きで呼ぶ。challenge は手元で作った乱数でよい（サーバに送らない。PRF の値は challenge によらない）。PRF Wrap Key で、手元に持っている `wrapped_account_key` を開けたら解除とする。開けなければ断る
+- マスターパスワードでのロック解除も残す（PRF でログインしたセッションでは `authDigest` が無いので、ロック解除で Auth Key を導出したあと、`POST /auth/reauth` 相当でサーバに照らすか、`wrapped_account_key` の Master Key のラップを開けるかで確かめる。実装の PR で、サーバへの往復の無い後者を推す）
+- Account Key と PRF の値は Web Worker の WASM の鍵束にだけ持ち、ロックでゼロ化する（今の Master Key と同じ）。`prf_out` は PRF Wrap Key を作ったらすぐゼロ化する
+
+### 6. サーバに置くものと API
+
+`webauthn_credentials` に列を足す（新しい migration。#154 の `0008_passkeys.sql`、ADR 0016 の `0009` 以降のあと）。
+
+| カラム | 中身 |
+|---|---|
+| `webauthn_credentials.prf_wrapped_account_key` | PRF Wrap Key で Account Key を包んだエンベロープ。NULL なら PRF の解錠は無効 |
+| `webauthn_credentials.prf_account_key_id` | 包んだ Account Key の ID（Account Key を作り直したとき、古いラップを見分けるため） |
+| `webauthn_credentials.prf_enabled_at` | 有効にした時刻 |
+| `users.key_hierarchy` | 1 の鍵の階層の版 |
+| `users.wrapped_account_key`、`users.account_key_id` | Master Key で包んだ Account Key と、その ID |
+| `sessions.login_method` | `auth_key` / `passkey_prf` |
+
+| メソッドと route | 認証 | すること |
+|---|---|---|
+| `POST /auth/passkey-unlock/options`、`POST /auth/passkey-unlock` | なし（アサーション） | 4 |
+| `PUT /account/passkeys/{id}/prf`、`DELETE /account/passkeys/{id}/prf` | step-up | 2-1 |
+| `POST /account/key-hierarchy`、`POST`/`DELETE /account/key-hierarchy/staged-vaults` | 普通のセッション | 1 の版 2 への切り替え（ADR 0012 の `master-kdf` と共通の関数で） |
+
+- **ゼロ知識の境界**：サーバが受け取るのは、PRF Wrap Key で包んだ Account Key（AEAD の暗号文）と、Master Key で包んだ Account Key だけで、`prf_out`・PRF Wrap Key・Account Key・Secret Key は受け取らない。`prf_out` は 256 ビットの値で、サーバの DB が漏れても、PRF のラップからは総当たりで開けない
+- **パスキーの削除**（ADR 0015 の 6 の `DELETE /account/passkeys/{id}`）：行と一緒に PRF のラップも消える。`secure_delete` と WAL のチェックポイント（ADR 0012 の 8）を、パスワードの変更と同じく削除のあとにも行う
+- **マスターパスワードの変更**（ADR 0016 の 2）：版 2 のアカウントでは Account Key は変わらないので、PRF のラップは作り直さない。パスワードの変更の画面に「パスキーでのロック解除は、パスワードを変えても使えます。パスキーを無くした・盗まれた疑いがあれば、パスキーを削除してください」と出す
+- **メールアドレスの変更**（ADR 0016 の 3）：鍵に関わらないので、PRF のラップも変わらない
+- **アカウントの削除**（ADR 0016 の 5）：`webauthn_credentials` は `ON DELETE CASCADE` なので、PRF のラップも消える
+- **パスキーを全部消したとき**（ADR 0015 の 5）：PRF のラップも全部消える。マスターパスワードでのログインだけになる
+
+### 7. 守るものと、守らないもの
+
+守るもの：
+
+- サーバの DB とバックアップが漏れても、PRF のラップは、パスキー（認証器の秘密）が無ければ開けない
+- パスキーを無くしても、マスターパスワードと Secret Key で開ける（Master Key のラップは今どおり残る）
+- Secret Key を混ぜる案（3）なら、同期するパスキーの同期先のアカウントを乗っ取られても、Secret Key が無ければデータは開けない
+
+守らないもの、変わるもの：
+
+- **ログインの要素が減る**：PRF のラップを置いたパスキーは、それだけでセッションを始められる。Auth Key（マスターパスワードと Secret Key）とパスキーの 2 つを求める ADR 0015 の形より、ログインに要るものは少ない。パスキーの user verification（PIN・生体認証）を `required` にし、端末を持つことと PIN を知ることの 2 つを求める形として受け入れる。セッションでできること（Vault の削除など。ADR 0015 の背景）は、パスキーを盗まれたときにできるようになる
+- **端末と PIN を取られたとき**：Windows Hello の PIN を知られ、端末を使われると、データを開かれる。マスターパスワードで守っていたときより弱い。Windows Hello の PIN の試行の制限（TPM のロックアウト）に頼る
+- **削除したパスキーと、削除する前のバックアップ**：パスキーを削除しても、削除する前のバックアップには PRF のラップが残る。盗まれた認証器とそのバックアップがそろうと、Account Key を取り出せる。Account Key は変えないので、取り出された Account Key は、そのあとのデータも開ける。Account Key の作り直しは「今後」に置き、それまでは、盗まれた疑いがあれば、パスキーを削除し、各 Vault の鍵をローテーションする（ADR 0013）だけでは足りないことを、運用の文書に書く
+- **WebUI を配るサーバを乗っ取られたとき**：書き換えた WebUI の JavaScript が `get()` を呼べば PRF の値を取れる。マスターパスワードを打たせて盗むのと同じで、ADR 0003 の WebUI の前提（サーバが配る JavaScript を信じる）は変わらない
+
+### 8. CLI と Chrome 拡張では使わない
+
+- **CLI**：CLI はブラウザを持たず、自分では WebAuthn を呼べない。ADR 0015 の 3-2 のように WebUI の承認の画面に回す形にすると、WebUI が開いた Account Key（か PRF の値）を、サーバを通して CLI に渡すことになる。CLI の一時的な公開鍵で封じればサーバには読まれないが、デバイス認可の形では、攻撃者が自分の CLI で始めた要求を利用者に承認させると、攻撃者に Account Key が渡る（ADR 0015 の 7 のフィッシングは、攻撃者が先に Auth Key を持っている必要があったが、こちらは何も要らない）。CLI は、Windows では常駐エージェントの Windows Hello で Vault Key を開く形（ADR 0004）が既にあり、PIN だけで使うという目的はそちらで満たせる。CLI では PRF の解錠を使わない
+- **Chrome 拡張**：Chrome 122 から、`https://<RP ID>` へのホスト権限を持つ拡張のページは、その RP ID でパスキーを呼べる（背景の表。ADR 0015 の 3-2 の C は、確かめていない案だった）。ただし、拡張がそのホスト権限を持つには、利用者が拡張に WebUI のサーバのホストを許す必要があり、拡張の ID はストアと開発用の入れ方で変わる。PRF も通るかは試していない。拡張は、Windows では常駐エージェントにつなぐ形（ADR 0014 の 6）で Windows Hello を使え、つながない形では Secret Key を保存してマスターパスワードだけを聞く（ADR 0014 の 5）。拡張での PRF の解錠は「今後」に置き、拡張のページから PRF の値が取れることを e2e で確かめてから、別の Issue で決める
+
+### 9. 実装の段取り
+
+#154 のサーバと WebUI の PR のあとに置く。ADR 0016 のサーバの PR（パスワードの変更）とは `api/account.rs` が重なるので、その PR のあとにする。
+
+| 順 | PR | 触るもの | 前に要るもの |
+|---|---|---|---|
+| 1 | **ADR 0017**（この文書） | `docs/adr` | — |
+| 2 | **serk-core・serk-wasm：Account Key** | ラップと AAD の `record_kind`（`account_key`・`account_key_prf`）、PRF Wrap Key の導出、golden vector（ネイティブと WASM） | 1 |
+| 3 | **サーバ：鍵の階層の版 2** | migration（`users.key_hierarchy`・`wrapped_account_key`・`account_key_id`、一時保存の `purpose`）、`POST /account/key-hierarchy`、Vault の作成・ローテーション・パスワードの変更・第 2 段の切り替えの版 2 の扱い | 2、ADR 0016 のサーバの PR |
+| 4 | **CLI・WebUI・拡張：版 2 を読む** | Account Key を開いてから Vault Key を開く。切り替えはまだ有効にしない | 3 |
+| 5 | **CLI・WebUI：版 2 への切り替えを有効にする** | ログインのあとの切り替え（ADR 0012 の 6 と同じ時機） | 4 がすべてのクライアントに入った版 |
+| 6 | **サーバ：PRF** | migration（`webauthn_credentials` の PRF の列、`sessions.login_method`）、`passkey-unlock`、`passkeys/{id}/prf`、登録の `residentKey` を `required` に、制限 | 3、#154 のサーバの PR |
+| 7 | **WebUI：PRF** | パスキーの一覧の切り替え、ログインの画面の［パスキーでログイン］、ロック解除、e2e（Chrome DevTools Protocol の仮想の認証器。PRF に対応するかは背景の表） | 5・6、#154 の WebUI の PR。PIN だけで開くには #167 |
+
+- 復旧キー（#163）は、3 のあとに別の ADR と PR で足せる（Account Key に復旧キーのラップを 1 つ足す）
+- 4 と 5 を分けるのは、版 2 に切り替わったアカウントを、版 2 を読めない古いクライアントで開けなくなるのを避けるため（ADR 0012 の 7、ADR 0016 の 2-2 と同じ）
+
+## 却下した案
+
+- **PRF の値で Master Key を直接包む**：Master Key はパスワードの変更と第 2 段の切り替え（ログインのときに自動で起きる）のたびに変わる。そのたびに、登録したすべてのパスキーで PRF の値を取り直さないと包み直せない。復旧キーで Master Key を包む案（ADR 0016 の 4 の C）と同じ理由で採れない
+- **Master Key を、パスキーごとの公開鍵（PRF の値から作る X25519 の鍵の組）に封じる**：パスワードを変えたクライアントが、パスキーなしで新しい Master Key を各パスキーの公開鍵に封じ直せる（Bitwarden の PRF の形に近い）。Account Key を足さずに済むが、パスワードの変更と第 2 段の切り替えの API に、パスキーの数だけ封じ直しを足すことになり、#163 の復旧キーでも同じことをもう一度作ることになる。Account Key なら、どちらもラップを 1 つ足すだけで済む
+- **PRF Wrap Key に Secret Key を混ぜない**：Secret Key を保存していない端末でも PIN だけで開ける（#167 が要らない）。しかし、同期するパスキーでは、同期先のアカウント（Google、Apple）を乗っ取った人が、パスキーだけでログインしてデータまで開ける。ADR 0003 の二要素の鍵導出（サーバの外にある Secret Key で守る）の考え方から外れる
+- **メールアドレスを先に聞き、`allowCredentials` を返す**：Secret Key を混ぜない形ならクレデンシャルごとの PRF の入力を使える。しかし、メールアドレスごとの応答から、登録済みかとパスキーの有無が分かる。存在しないアカウントにダミーのクレデンシャル ID を返す手もあるが、時間を追って問い合わせると、パスキーを足した・消したことが分かる（ADR 0012 の合格ライン 3 と同じ問題）
+- **PRF に対応しないパスキーでも、パスキーだけでログインできるようにする**：ログインしてもデータを開けず、パスワードを聞くことになる。セッションだけ取れる入口が増え、手間は減らない
+- **PRF で開いた利用者が、今のパスワードなしでマスターパスワードを変えられるようにする（パスワードを忘れたときの道にする）**：パスキーを持つ利用者は Account Key を開けるので、技術的には新しいパスワードで Account Key を包み直せる。しかし、パスキー（特に同期するパスキー）を盗んだ人が、パスワードを変えて本来の利用者を締め出せる。パスワードを忘れたときの道は #163 の復旧キーで決める
+- **CLI で、WebUI の承認の画面を通して Account Key を受け取る**：8 のとおり、承認させる攻撃で Account Key が渡る
+
+## 今後
+
+- 復旧キー（#163）：Account Key に復旧キーのラップを足す。別の ADR
+- Account Key の作り直し（盗まれた疑いがあるとき。全 Vault・Master Key・復旧キー・PRF のラップを作り直す）
+- Chrome 拡張での PRF の解錠（Chrome 122 からの、ホスト権限で Web の RP ID を名乗る仕組みで、PRF の値が取れるかを確かめてから）
+- 同期するパスキーと同期しないパスキーを、サーバの側で見分けて扱いを変える（WebAuthn の backup eligible のフラグ。たとえば、同期するパスキーでは PRF を有効にさせない設定）
+
+## 参考
+
+- [W3C: Web Authentication Level 3（PRF 拡張）](https://www.w3.org/TR/webauthn-3/#prf-extension)
+- [FIDO Alliance: CTAP 2.1（hmac-secret 拡張）](https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html#sctn-hmac-secret-extension)
+- [microsoft/webauthn: webauthn.h（Windows の WebAuthn API。v6 の `bEnablePrf`、v8 の `pPRFGlobalEval`）](https://github.com/microsoft/webauthn/blob/master/webauthn.h)
+- [Chromium Issue 446157741: Use new Windows platform API support for PRF at MakeCredential time](https://issues.chromium.org/issues/446157741)（Chrome 147 で既定で有効）
+- [bitwarden/clients#21998](https://github.com/bitwarden/clients/pull/21998)（Windows Hello は、登録のときに PRF の入力を渡さないと対応を返さない）
+- [Apple Developer Forums: PRF の値がハイブリッドでずれる件](https://developer.apple.com/forums/thread/764730)
+- [Yubico: A Developer's Guide to Deriving Keys with WebAuthn PRF](https://developers.yubico.com/WebAuthn/Concepts/PRF_Extension/Developers_Guide_to_PRF.html)
+- [Bitwarden: Log in & Unlock with Passkeys](https://bitwarden.com/help/login-with-passkeys/)、[Bitwarden Security Whitepaper](https://bitwarden.com/help/bitwarden-security-white-paper/)、[bitwarden/server: WebAuthnCredential.cs](https://github.com/bitwarden/server/blob/main/src/Core/Auth/Entities/WebAuthnCredential.cs)
+- [public-webauthn: 拡張のページが RP ID を名乗れるようになる告知（Chrome 122）](https://lists.w3.org/Archives/Public/public-webauthn/2023Dec/0078.html)
