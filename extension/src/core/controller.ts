@@ -142,6 +142,10 @@ export const APPROVAL_WAIT_MS = 15 * 60 * 1000;
  * MV3 が止める 30 秒より短くする。
  */
 const MAX_APPROVAL_INTERVAL_SECS = 25;
+/** ロック中にポップアップを開いたとき、セッションの確かめを繰り返さない間隔（ポップアップの読み直しのため）。 */
+const SESSION_CHECK_INTERVAL_MS = 10_000;
+/** パスワードの入力欄を出す前に、セッションの確かめを待つ時間。 */
+const SESSION_CHECK_WAIT_MS = 3_000;
 /** サーバの間隔が読めないときの間隔（秒。RFC 8628 の既定）。 */
 const DEFAULT_APPROVAL_INTERVAL_SECS = 5;
 /**
@@ -349,7 +353,7 @@ export class Controller {
   private items = new Map<string, ItemEntry>();
   private cursor = 0;
   private lastSyncAt = 0;
-  /** ロック中にセッションを最後に確かめた時刻（`requestSessionCheck`）。 */
+  /** ロック中にセッションを最後に確かめた時刻（`checkSession`）。 */
   private lastSessionCheck = Number.NEGATIVE_INFINITY;
   /** 裏で走らせた同期のうち、終わっていない数。 */
   private pendingSyncs = 0;
@@ -469,14 +473,15 @@ export class Controller {
 
   /**
    * ロック中に、パスワードを聞く前に拡張用のセッションが生きているかを確かめる（鍵は開かない）。失効していれば、
-   * `onExpired` が理由を出してログインし直しにする（ADR 0018 の 6）。終わるまで `view().syncing` を `true` にする。
+   * `onExpired` が理由を出してログインし直しにする（ADR 0018 の 6）。`SESSION_CHECK_WAIT_MS` を過ぎたら待たずに
+   * 返し（確かめは続け、終わるまで `view().syncing` を `true` にする）、ポップアップの読み直しで結果を出す。
    */
-  private requestSessionCheck(): void {
+  private async checkSession(): Promise<void> {
     const now = this.platform.now();
-    if (now - this.lastSessionCheck < SYNC_INTERVAL_MS) return;
+    if (now - this.lastSessionCheck < SESSION_CHECK_INTERVAL_MS) return;
     this.lastSessionCheck = now;
     this.pendingSyncs += 1;
-    void this.enqueue(async () => {
+    const run = this.enqueue(async () => {
       const account = this.account;
       const api = this.api;
       if (!account || !api || account.refreshToken === null || this.keyring) return;
@@ -491,6 +496,9 @@ export class Controller {
       .finally(() => {
         this.pendingSyncs -= 1;
       });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([run, new Promise((r) => (timer = setTimeout(r, SESSION_CHECK_WAIT_MS)))]);
+    clearTimeout(timer);
   }
 
   /** 裏で同期する。終わるまで `view().syncing` を `true` にする（ポップアップが読み直すため）。 */
@@ -522,7 +530,8 @@ export class Controller {
           if (this.keyring && this.pendingSyncs === 0 && this.platform.now() - this.lastSyncAt >= SYNC_INTERVAL_MS) {
             this.requestSync();
           } else if (this.status() === "locked" && this.pendingSyncs === 0) {
-            this.requestSessionCheck();
+            // パスワードの入力欄を出す前に、決まった時間まで確かめを待つ。
+            await this.checkSession();
           }
           break;
         case "login":

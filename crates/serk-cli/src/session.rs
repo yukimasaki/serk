@@ -133,7 +133,13 @@ fn with_api_on<T>(
     let used = session.session_id.clone();
     // トークンの取り替えは、状態のフォルダのロックの中で行い、そこで保存される。
     let mut authed = Authed::with_store(client, session, home);
-    let result = f(&mut authed);
+    let mut result = f(&mut authed);
+    // 手元で期限が切れた・理由の無い 401 でも、サーバが失効の理由を保持していれば、それを出す。
+    if matches!(result, Err(ApiError::SessionExpired)) {
+        if let Some((reason, at)) = authed.revocation() {
+            result = Err(ApiError::SessionRevoked { reason, at });
+        }
+    }
     if let Err(ApiError::SessionRevoked { reason, at }) = &result {
         // パスワードを聞く前に、なぜログインし直しになったかを出す（ADR 0018 の 6）。
         notify(&revoked_notice(*reason, *at));
@@ -180,21 +186,19 @@ pub(crate) fn revoked_notice(reason: RevokedReason, at: i64) -> String {
 /// ログインでパスワードを聞く前に、同じサーバの前のセッションを確かめる。失効させられていれば、その理由を
 /// 出す（[`with_api`] が出し、セッションを消す）。ほかの失敗は、ログインを止めない。
 fn check_previous_session(home: &Home, server: &str) {
-    let (Ok(Some(session)), Ok(Some(old))) = (home.load_session(), home.load_account()) else {
-        return;
-    };
-    if old.server != server {
-        return;
+    if let (Ok(Some(_)), Ok(Some(old))) = (home.load_session(), home.load_account()) {
+        if old.server == server {
+            let _ = with_api(home, &old, |api| api.account());
+        }
     }
-    if session.refresh_expires_at > crate::api::now_ms() {
-        let _ = with_api(home, &old, |api| api.account());
-        return;
-    }
-    // 手元では期限が切れていても、サーバは失効の理由を保持している（[`Client::revocation_of_expired`]）。
-    if let Some((reason, at)) = Client::new(server).revocation_of_expired(&session) {
-        notify(&revoked_notice(reason, at));
-        let _ = home.remove_session_if(&session.session_id);
-    }
+}
+
+/// サーバがセッションを失効させたと明示したエラーか（通信の失敗とは分けて、解錠を止める）。
+fn is_revoked(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<ApiError>(),
+        Some(ApiError::SessionRevoked { .. })
+    )
 }
 
 /// サーバと同期してキャッシュを保存する。
@@ -441,6 +445,8 @@ fn cache_for_unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<(Cache, bool
     };
     match synced {
         Ok((cache, _)) => Ok((cache, true)),
+        // サーバが失効させたと明示したら、古いキャッシュを開かずにログインし直しにする（ADR 0018 の 6）。
+        Err(e) if is_revoked(&e) => Err(e),
         Err(e) => {
             eprintln!(
                 "警告: 同期できなかったので、ローカルのキャッシュで解錠します（{}）。{hint}",

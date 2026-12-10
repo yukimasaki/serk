@@ -471,3 +471,37 @@ fn login_explains_a_revoked_session_whose_tokens_expired_locally() {
     );
     assert!(f.home.load_session().unwrap().is_none());
 }
+
+/// 2 回目のレビューの P2：手元でトークンの期限が切れたあとの同期でも、サーバが保持する失効の理由を出す。
+#[test]
+fn sync_explains_a_revoked_session_whose_tokens_expired_locally() {
+    let Some(f) = fixture() else { return };
+    let mut s = f.home.load_session().unwrap().unwrap();
+    s.access_expires_at = 0;
+    s.refresh_expires_at = 0;
+    f.home.save_session(&s).unwrap();
+    revoke_sessions(&f, "password_changed");
+    take_notices();
+    let ctx = f.ctx(Scripted::new(&[]));
+    session::sync_command(&ctx).unwrap_err();
+    assert_eq!(
+        take_notices(),
+        vec!["2026-01-02 03:04:05 UTC に、マスターパスワードが変更されました。".to_owned()]
+    );
+    assert!(f.home.load_session().unwrap().is_none());
+}
+
+/// 2 回目のレビューの P2：サーバが失効させたと明示したら、古いキャッシュを開かず、パスワードも聞かない。
+#[test]
+fn unlock_stops_when_the_server_revoked_the_session() {
+    let Some(f) = fixture() else { return };
+    f.create_vault("dev");
+    revoke_sessions(&f, "recovery");
+    take_notices();
+    let prompter = Scripted::new(&[PASSWORD]);
+    let ctx = f.ctx(prompter.clone());
+    let err = session::unlock(&ctx, 300, false).unwrap_err();
+    assert!(format!("{err:#}").contains("`serk login`"), "{err:#}");
+    assert!(prompter.asked.borrow().is_empty());
+    assert_eq!(take_notices().len(), 1);
+}

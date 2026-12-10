@@ -769,11 +769,17 @@ impl Client {
         serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("recovery"))
     }
 
-    /// 手元で期限の切れたセッションを、サーバが理由を付けて失効させたか（ADR 0018 の 6。サーバは失効から
-    /// 30 日間、トークンの期限を過ぎても理由を返す）。期限の切れたリフレッシュトークンはサーバが取り替えないので、
-    /// 送っても新しいトークンは出ない。理由が無い・通信できないときは `None`。
-    pub fn revocation_of_expired(&self, session: &Session) -> Option<(RevokedReason, i64)> {
-        match self.refresh(session) {
+    /// アクセストークンのセッションを、サーバが理由を付けて失効させたか（ADR 0018 の 6）。サーバは失効から
+    /// 30 日間、トークンの期限を過ぎても理由を返す。トークンを取り替えない要求（`GET /account`）で確かめる。
+    /// 理由が無い・通信できないときは `None`。
+    pub fn revocation_of(&self, access_token: &str) -> Option<(RevokedReason, i64)> {
+        let auth = Zeroizing::new(format!("Bearer {access_token}"));
+        let res = self
+            .agent
+            .get(self.url("/account"))
+            .header("Authorization", auth.as_str())
+            .call();
+        match self.finish(res) {
             Err(ApiError::SessionRevoked { reason, at }) => Some((reason, at)),
             _ => None,
         }
@@ -999,6 +1005,11 @@ impl<'a> Authed<'a> {
             Err(ApiError::Status { status: 401, .. }) => Err(ApiError::SessionExpired),
             other => other,
         }
+    }
+
+    /// このセッションを、サーバが理由を付けて失効させたか（[`Client::revocation_of`]）。
+    pub fn revocation(&self) -> Option<(RevokedReason, i64)> {
+        self.client.revocation_of(&self.session.access_token)
     }
 
     fn refresh(&mut self) -> ApiResult<()> {

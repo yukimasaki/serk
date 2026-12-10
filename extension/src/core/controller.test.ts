@@ -1369,14 +1369,9 @@ describe("復旧キーでの再設定（1 回目のレビューの指摘）", ()
     await signIn(c);
     await call(c, { type: "lock" });
     server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "password_changed", at: AT };
-    await call(c, { type: "getState" });
-    // 確かめは裏で走る。終わるまで読み直す（ポップアップと同じ）。
-    let view = c.view();
-    for (let i = 0; i < 50 && view.syncing; i++) {
-      await new Promise((r) => setTimeout(r, 0));
-      view = c.view();
-    }
-    expect(view.status).toBe("needsLogin");
-    expect(view.notices).toEqual([revokedNotice({ reason: "password_changed", at: AT })]);
+    // 確かめを待ってから応答する（パスワードの入力欄を出す前に）。
+    const res = await call(c, { type: "getState" });
+    expect(res.view.status).toBe("needsLogin");
+    expect(res.view.notices).toEqual([revokedNotice({ reason: "password_changed", at: AT })]);
   });
 });
