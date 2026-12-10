@@ -20,6 +20,7 @@ import { NoticeBar } from "./NoticeBar";
 import { SettingsPanel } from "./SettingsPanel";
 import { AppShell } from "./shell/AppShell";
 import { VaultHeader } from "./VaultHeader";
+import { ImportPanel } from "./ImportPanel";
 import { ItemListPane } from "./vault/ItemListPane";
 import { primaryCopyField, tagCounts } from "./vault/itemSummary";
 import { ALL, TRASH, VaultNav } from "./vault/VaultNav";
@@ -30,7 +31,8 @@ type Panel =
   | { kind: "edit"; vaultId: string; itemId: string; baseVersion: number }
   | { kind: "new"; vaultId: string }
   | { kind: "history"; vaultId: string; itemId: string }
-  | { kind: "settings" };
+  | { kind: "settings" }
+  | { kind: "import" };
 
 type Notice = { tone: "info" | "error"; text: string } | null;
 
@@ -160,7 +162,7 @@ export function VaultScreen({
     void run(() => clipboardGuard.copy(field.value, getSettings().clipboardClearSeconds * 1000), `${name}をコピーしました`);
   };
 
-  // Esc で詳細（表示・履歴・設定）を閉じ、一覧の行に戻る。入力中と、編集・作成の画面では閉じない（入力を失わない）。
+  // Esc で詳細（表示・履歴・設定・インポート）を閉じ、一覧の行に戻る。入力中と、編集・作成の画面では閉じない（入力を失わない）。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // IME の変換の取り消しの Esc では閉じない
@@ -169,7 +171,8 @@ export function VaultScreen({
       const inSearch =
         document.activeElement instanceof HTMLElement && document.activeElement.dataset.slot === "search-input";
       if (isEditable(document.activeElement) && !inSearch) return;
-      if (panel.kind !== "view" && panel.kind !== "history" && panel.kind !== "settings") return;
+      if (panel.kind !== "view" && panel.kind !== "history" && panel.kind !== "settings" && panel.kind !== "import")
+        return;
       e.preventDefault();
       setPanel({ kind: "none" });
       if (!inSearch) setFocusSignal((n) => n + 1);
@@ -179,7 +182,7 @@ export function VaultScreen({
   }, [panel.kind]);
 
   const current =
-    panel.kind === "none" || panel.kind === "new" || panel.kind === "settings"
+    panel.kind === "none" || panel.kind === "new" || panel.kind === "settings" || panel.kind === "import"
       ? undefined
       : session.item(panel.vaultId, panel.itemId);
   const activeKey = "itemId" in panel ? `${panel.vaultId}/${panel.itemId}` : null;
@@ -205,7 +208,8 @@ export function VaultScreen({
         (panel.kind === "view" && !!current) ||
         ((panel.kind === "history" || panel.kind === "edit") && !!current?.payload) ||
         panel.kind === "new" ||
-        panel.kind === "settings"
+        panel.kind === "settings" ||
+        panel.kind === "import"
       }
       onBack={closeDetail}
       banner={
@@ -337,6 +341,7 @@ export function VaultScreen({
                   })
               : undefined
           }
+          onImport={inTrash ? undefined : () => setPanel({ kind: "import" })}
           onOpen={(item) => setPanel({ kind: "view", vaultId: item.vaultId, itemId: item.id })}
           onCopy={copyFromRow}
         />
@@ -344,6 +349,14 @@ export function VaultScreen({
       detail={
         <section className="h-full overflow-y-auto" aria-label="詳細">
           {panel.kind === "settings" && <SettingsPanel onClose={closeDetail} />}
+          {panel.kind === "import" && (
+            <ImportPanel
+              serverUrl={window.location.origin}
+              email={session.email}
+              vaultName={vault?.meta?.name ?? null}
+              onClose={closeDetail}
+            />
+          )}
           {panel.kind === "new" && (
             <ItemEditor
               key={`new/${panel.vaultId}`}

@@ -131,3 +131,28 @@ describe("ItemListPane のキーボード操作", () => {
     expect(screen.queryByRole("button", { name: "新規アイテム" })).not.toBeInTheDocument();
   });
 });
+
+describe("ItemListPane の［インポート］", () => {
+  it("アイテムがあっても上のバーに出し、押すと onImport を呼ぶ", () => {
+    const props = renderPane({ onImport: vi.fn() });
+    const buttons = screen.getAllByRole("button", { name: "インポート" });
+    expect(buttons).toHaveLength(1);
+    fireEvent.click(buttons[0]!);
+    expect(props.onImport).toHaveBeenCalledTimes(1);
+  });
+
+  it("アイテムが無ければ、一覧の場所にも出す", () => {
+    const props = renderPane({ items: [], onImport: vi.fn() });
+    expect(screen.getByText("アイテムはありません")).toBeInTheDocument();
+    const buttons = screen.getAllByRole("button", { name: "インポート" });
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons[1]!);
+    expect(props.onImport).toHaveBeenCalledTimes(1);
+  });
+
+  it("検索で一致しないときは出さない", () => {
+    renderPane({ items: [], query: "zzz", onImport: vi.fn() });
+    expect(screen.getByText("一致するアイテムがありません")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "インポート" })).toHaveLength(1);
+  });
+});

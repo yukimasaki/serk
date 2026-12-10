@@ -10,8 +10,19 @@ import { CheckIcon, CopyIcon } from "./icons";
  * 値はボタンの属性に入れず、押したときだけ読む。
  *
  * `icon` のときはアイコンだけのボタンにし、「コピーしました」は画面に出さない読み上げの領域で知らせる。
+ * `keep` のときは、秘密でない値（エージェントへの指示など）として、クリップボードから消さない。
  */
-export function CopyButton({ value, label, icon = false }: { value: string; label: string; icon?: boolean }) {
+export function CopyButton({
+  value,
+  label,
+  icon = false,
+  keep = false,
+}: {
+  value: string;
+  label: string;
+  icon?: boolean;
+  keep?: boolean;
+}) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   useEffect(() => {
     if (state === "idle") return;
@@ -20,7 +31,8 @@ export function CopyButton({ value, label, icon = false }: { value: string; labe
   }, [state]);
   const copy = async () => {
     try {
-      await clipboardGuard.copy(value, getSettings().clipboardClearSeconds * 1000);
+      if (keep) await clipboardGuard.copyPlain(value);
+      else await clipboardGuard.copy(value, getSettings().clipboardClearSeconds * 1000);
       setState("copied");
     } catch {
       // 失敗の理由（ブラウザの例外）は値を含みうるので出さず、失敗したことだけを画面に出す
