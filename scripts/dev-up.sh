@@ -27,6 +27,8 @@ check_prerequisites() {
     missing+=("Rust（cargo）：https://rustup.rs/")
   command -v bun >/dev/null 2>&1 ||
     missing+=("Bun：https://bun.sh/")
+  command -v cargo-about >/dev/null 2>&1 ||
+    missing+=("cargo-about（WebUI に入れる第三者ライセンスの一覧を作る）：cargo install cargo-about --version 0.9.3 --locked --features cli")
 
   locked="$(grep -A1 '^name = "wasm-bindgen"$' "$root_dir/Cargo.lock" |
     sed -n 's/^version = "\(.*\)"$/\1/p')"
@@ -106,7 +108,10 @@ if [ -f "$web_dir/dist/index.html" ] && [ -f "$stamp" ] &&
   step "WebUI は変わっていないので、ビルドを飛ばします"
 else
   step "WASM と WebUI をビルドします"
-  (cd "$web_dir" && bun install --frozen-lockfile && bun run build)
+  (cd "$web_dir" && bun install --frozen-lockfile)
+  # WebUI のビルドは、埋め込む第三者ライセンスの一覧が無いと止まる（docs/release.md）。
+  (cd "$root_dir" && bun third-party/generate.mjs --profile server --out "$web_dir/public/THIRD-PARTY-NOTICES.txt")
+  (cd "$web_dir" && bun run build)
   mkdir -p "$target_dir"
   web_build_record "$fingerprint" >"$stamp"
 fi
