@@ -21,14 +21,24 @@ export const SALT_BYTES = 16;
  */
 export type AccountKeyRef = { id: string; wrapped: string };
 
-/** Master Key の世代と第 2 段のパラメータ。`account` は版 2 の Account Key（版 1 は `null`）。 */
-export type MasterState = { generation: number; kdf: MasterKdf | null; account: AccountKeyRef | null };
+/**
+ * Master Key の世代と第 2 段のパラメータ。`account` は版 2 の Account Key（版 1 は `null`）。`pending` は
+ * Account Key の作り直し（ADR 0019）の保留の Account Key（作り直しの途中でなければ `null` か無し）。
+ */
+export type MasterState = {
+  generation: number;
+  kdf: MasterKdf | null;
+  account: AccountKeyRef | null;
+  pending?: AccountKeyRef | null;
+};
 
-/** Vault Key のラップを書く要求に付ける欄（版 1 は世代、版 2 は Account Key の ID）。 */
+/**
+ * Vault Key のラップを書く要求に付ける欄（版 1 は世代、版 2 は Account Key の ID）。作り直しのあいだは、
+ * サーバは保留の Account Key の ID だけを受け付ける（ADR 0019 の 3）。
+ */
 export function wrapBinding(master: MasterState): WrapBinding {
-  return master.account === null
-    ? { master_key_generation: master.generation }
-    : { key_hierarchy: 2, account_key_id: master.account.id };
+  if (master.account === null) return { master_key_generation: master.generation };
+  return { key_hierarchy: 2, account_key_id: (master.pending ?? master.account).id };
 }
 
 /** 同じ鍵の階層（版と Account Key の ID）か。 */
@@ -46,12 +56,14 @@ export const KEY_SETTINGS_ROLLED_BACK =
 /**
  * ロック解除で受け取った状態が、ロックの前に確かめた状態からの巻き戻しか（ADR 0017 の 1）。
  * 版 2 から版 1 に戻った・Account Key の ID が変わった・Master Key の世代が下がったら巻き戻しとみなす。
- * 版 1 から版 2 への切り替え（ほかの端末が行う）と、世代が進むことは受け入れる。
+ * 版 1 から版 2 への切り替え（ほかの端末が行う）と、世代が進むことは受け入れる。Account Key の ID は、
+ * ロックの前に見ていた作り直しの保留の ID に変わる（作り直しが確定した。ADR 0019 の 5）ときだけ受け入れる。
  */
 export function isKeySettingsRollback(previous: MasterState, next: MasterState): boolean {
   if (next.generation < previous.generation) return true;
   if (previous.account === null) return false;
-  return next.account === null || next.account.id !== previous.account.id;
+  if (next.account === null) return true;
+  return next.account.id !== previous.account.id && next.account.id !== previous.pending?.id;
 }
 export const COST_OUT_OF_RANGE = "サーバが返した鍵導出のコストが、このクライアントが対応する範囲の外です。";
 
@@ -87,7 +99,32 @@ export async function readMasterState(api: ApiClient): Promise<MasterState & { t
   }
   const target =
     isCost(res.master_kdf_target) && costChecks().master(res.master_kdf_target) ? res.master_kdf_target : null;
-  return { generation, kdf: res.master_kdf, target, account: readAccountKey(res, generation) };
+  const account = readAccountKey(res, generation);
+  return { generation, kdf: res.master_kdf, target, account, pending: readPendingAccountKey(res, account) };
+}
+
+/**
+ * Account Key の作り直しの保留の Account Key（ADR 0019 の 5）。版 2 のアカウントでだけ受け付け、ID は今の
+ * Account Key と違う。作り直しを返さない古いサーバでは `null`。
+ */
+function readPendingAccountKey(
+  res: { pending_account_key_id?: string | null; pending_wrapped_account_key?: string | null },
+  account: AccountKeyRef | null,
+): AccountKeyRef | null {
+  const id = res.pending_account_key_id ?? null;
+  const wrapped = res.pending_wrapped_account_key ?? null;
+  if (id === null && wrapped === null) return null;
+  if (
+    account === null ||
+    typeof id !== "string" ||
+    !ACCOUNT_KEY_ID.test(id) ||
+    id === account.id ||
+    typeof wrapped !== "string" ||
+    wrapped === ""
+  ) {
+    throw new UserError(HIERARCHY_UNSUPPORTED);
+  }
+  return { id, wrapped };
 }
 
 /** 鍵の階層の版（ADR 0017 の 1）。版を返さない古いサーバは版 1。版 2 は第 2 段の上にだけ置く（世代 1 以上）。 */

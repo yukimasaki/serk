@@ -47,6 +47,10 @@ export type MasterKdfState = {
   account_key_id?: string | null;
   /** 今の世代の Master Key で包んだ Account Key。版 1 なら `null`。 */
   wrapped_account_key?: string | null;
+  /** Account Key の作り直し（ADR 0019）の保留の Account Key の ID。作り直しの途中でなければ `null`。 */
+  pending_account_key_id?: string | null;
+  /** 今の世代の Master Key で包んだ、保留の Account Key。作り直しの途中でなければ `null`。 */
+  pending_wrapped_account_key?: string | null;
 };
 
 /**
@@ -94,6 +98,11 @@ export type ServerVault = {
   sync_cursor: number;
   created_at: number;
   updated_at: number;
+  /**
+   * その Vault の Vault Key をラップした Account Key の ID（版 2。ADR 0019 の 1）。版 1 の Vault と、
+   * 列を返さない古いサーバでは無い。
+   */
+  account_key_id?: string | null;
 };
 
 export type ServerItem = {
@@ -769,6 +778,102 @@ export class ApiClient {
       body: { expected_generation: expectedGeneration, master_kdf: masterKdf, vaults },
     });
     return res.staged;
+  }
+
+  // ---- 鍵の階層の版 2 への切り替え（ADR 0017 の 1） ----
+
+  /**
+   * 版 2 への切り替えで送るラップの一部を預ける。`vaults` を空にすると、切り替えられるかをサーバに
+   * 照らさせるだけになる（何も預けない）。`accountKeyId` は試みを見分ける新しい Account Key の ID。
+   */
+  async stageKeyHierarchyVaults(
+    expectedGeneration: number,
+    masterKdf: MasterKdf,
+    accountKeyId: string,
+    vaults: VaultRewrap[],
+  ): Promise<number> {
+    const res = await this.request<{ staged: number }>("POST", "/account/key-hierarchy/staged-vaults", {
+      body: {
+        expected_generation: expectedGeneration,
+        master_kdf: masterKdf,
+        key_hierarchy: 2,
+        account_key_id: accountKeyId,
+        vaults,
+      },
+    });
+    return res.staged;
+  }
+
+  /** 鍵の階層を版 2 に切り替える。`vaults` は、同じ試みで預けたラップとあわせて全 Vault。新しい世代を返す。 */
+  async switchKeyHierarchy(
+    expectedGeneration: number,
+    masterKdf: MasterKdf,
+    accountKeyId: string,
+    wrappedAccountKey: string,
+    vaults: VaultRewrap[],
+  ): Promise<number> {
+    const res = await this.request<{ master_key_generation: number }>("POST", "/account/key-hierarchy", {
+      body: {
+        expected_generation: expectedGeneration,
+        master_kdf: masterKdf,
+        account_key_id: accountKeyId,
+        wrapped_account_key: wrappedAccountKey,
+        vaults,
+      },
+    });
+    if (!Number.isInteger(res?.master_key_generation)) throw new MalformedResponseError("account/key-hierarchy");
+    return res.master_key_generation;
+  }
+
+  /** 版 2 への切り替えのために預けたラップのうち、その試みの分だけを消す。 */
+  clearKeyHierarchyAttempt(accountKeyId: string): Promise<void> {
+    return this.request("DELETE", `/account/key-hierarchy/staged-vaults?account_key_id=${enc(accountKeyId)}`);
+  }
+
+  // ---- Account Key の作り直し（ADR 0019） ----
+
+  /**
+   * 作り直しを始める。サーバはこのセッションも失効させるので、返ったトークンに入れ替える。消したあとに
+   * 残ったパスキーの数を返す。`current_auth_key` は秘密の値。
+   */
+  async beginAccountKeyRotation(body: {
+    current_auth_key: string;
+    expected_account_key_id: string;
+    expected_generation: number;
+    remove_passkeys: number[];
+    pending_account_key_id: string;
+    pending_wrapped_account_key: string;
+  }): Promise<{ pendingAccountKeyId: string; passkeys: number }> {
+    const res = await this.request<{
+      pending_account_key_id: string;
+      passkeys: number;
+      session: TokenResponse;
+    }>("POST", "/account/account-key/rotation", { body });
+    if (
+      typeof res?.pending_account_key_id !== "string" ||
+      !Number.isInteger(res.passkeys) ||
+      typeof res.session?.access_token !== "string"
+    ) {
+      throw new MalformedResponseError("account/account-key/rotation");
+    }
+    this.setTokens(res.session);
+    return { pendingAccountKeyId: res.pending_account_key_id, passkeys: res.passkeys };
+  }
+
+  /** 作り直しを確定する。新しい世代を返す。 */
+  async finalizeAccountKeyRotation(pendingAccountKeyId: string, expectedGeneration: number): Promise<number> {
+    const res = await this.request<{ master_key_generation: number }>("POST", "/account/account-key/rotation/finalize", {
+      body: { pending_account_key_id: pendingAccountKeyId, expected_generation: expectedGeneration },
+    });
+    if (!Number.isInteger(res?.master_key_generation)) throw new MalformedResponseError("account/account-key/rotation");
+    return res.master_key_generation;
+  }
+
+  /** 作り直しを取りやめる（1 つも Vault を切り替えていないときだけ）。 */
+  abortAccountKeyRotation(pendingAccountKeyId: string): Promise<void> {
+    return this.request("DELETE", "/account/account-key/rotation", {
+      body: { pending_account_key_id: pendingAccountKeyId },
+    });
   }
 
   // ---- アカウント（ADR 0016） ----

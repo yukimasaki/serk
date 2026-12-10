@@ -47,6 +47,8 @@ async function v2Account(): Promise<{ secretKey: string; vaultId: string; itemId
   const vaultId = await session.createVault("開発");
   const itemId = await session.createItem(vaultId, payload("GitHub", "ghp_xxx"));
   await session.logout();
+  // 版 2 への切り替えを受け付けるサーバにしてから、別の端末で切り替える（WebUI は版 1 のあいだ切り替えない）。
+  server.keyHierarchyV2 = true;
   const accountKeyId = await upgradeAccountToV2(EMAIL, PASSWORD, secretKey);
   expect(server.user(EMAIL)).toMatchObject({ keyHierarchy: 2, accountKeyId, masterGeneration: 2 });
   return { secretKey, vaultId, itemId, accountKeyId };
@@ -192,6 +194,7 @@ describe("鍵の階層の版 2", () => {
     expect(v1Create).toMatchObject({ master_key_generation: 1 });
     expect(v1Create).not.toHaveProperty("key_hierarchy");
 
+    server.keyHierarchyV2 = true;
     const accountKeyId = await upgradeAccountToV2(EMAIL, PASSWORD, secretKey);
     await session.sync();
     expect(session.locked).toBe(true);
@@ -208,6 +211,7 @@ describe("鍵の階層の版 2", () => {
     await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);
     const session = await login(secretKey);
     await session.createVault("開発");
+    server.keyHierarchyV2 = true;
     await upgradeAccountToV2(EMAIL, PASSWORD, secretKey);
     await expect(session.createVault("断られる")).rejects.toBeInstanceOf(UserError);
     const res = posts("/vaults");

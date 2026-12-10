@@ -170,10 +170,17 @@ export class KeyringHost {
         // 前の Vault Key を捨ててから開き直す。開けなければ `false`（その Vault は復号できない）。
         // ローテーション中の新しい鍵は残す（切り替えの応答の確かめに要る。ADR 0013）。
         // 鍵の階層の版 2（Account Key を開いた鍵束）では Account Key で、版 1 では Master Key で開く。
-        const [vaultId, keyEpoch, wrapped] = args as [string, number, string];
+        // Account Key の作り直しのあいだは、Vault ごとの `account_key_id` で、今か保留の Account Key を
+        // 選ぶ（ADR 0019 の 5）。どちらの ID でもない Vault は開かない（取りやめた保留の鍵の Vault など）。
+        const [vaultId, keyEpoch, wrapped, accountKeyId] = args as [string, number, string, string | null | undefined];
         keyring.close_vault(vaultId);
         try {
-          if (keyring.account_key_id() !== undefined) {
+          const next = keyring.next_account_key_id();
+          const current = keyring.account_key_id();
+          if (next !== undefined && accountKeyId === next) {
+            keyring.unlock_vault_with_next_account_key(vaultId, BigInt(keyEpoch), wrapped);
+          } else if (current !== undefined) {
+            if (accountKeyId != null && accountKeyId !== current) return false;
             keyring.unlock_vault_with_account_key(vaultId, BigInt(keyEpoch), wrapped);
           } else {
             keyring.unlock_vault(vaultId, BigInt(keyEpoch), wrapped);
@@ -206,10 +213,55 @@ export class KeyringHost {
         keyring.forget_vault(args[0] as string);
         return undefined;
       case "create_vault_key":
-        // 版 2 では新しい Vault Key を Account Key で包む（ADR 0017 の 1）。
+        // 版 2 では新しい Vault Key を Account Key で包む（ADR 0017 の 1）。作り直しのあいだは保留の
+        // Account Key で包む（サーバは保留の ID だけを受け付ける。ADR 0019 の 3）。
+        if (keyring.next_account_key_id() !== undefined) {
+          return keyring.create_vault_key_with_next_account_key(args[0] as string);
+        }
         return keyring.account_key_id() !== undefined
           ? keyring.create_vault_key_with_account_key(args[0] as string)
           : keyring.create_vault_key(args[0] as string);
+      // ---- 版 2 への切り替え（ADR 0017 の 1） ----
+      case "create_account_key":
+        return keyring.create_account_key();
+      case "pending_account_key_id":
+        return keyring.pending_account_key_id() ?? null;
+      case "wrap_pending_account_key_for":
+        // 保留の Account Key を、別の鍵束（切り替えの第 2 段の候補）か自分の Master Key で包む。
+        return keyring.wrap_pending_account_key_for(args[0] === null ? keyring : this.keyring(args[0] as number));
+      case "rewrap_vaults_with_pending_account_key": {
+        // 開いてある Vault Key を保留の Account Key でラップし直す（取り出して一致を Rust の側で確かめる）。
+        const list = args[0] as { vaultId: string; keyEpoch: number }[];
+        return list.map(({ vaultId, keyEpoch }) =>
+          keyring.rewrap_vault_with_pending_account_key(vaultId, BigInt(keyEpoch)),
+        );
+      }
+      case "commit_account_key":
+        keyring.commit_account_key(args[0] as string);
+        return undefined;
+      case "discard_account_key":
+        keyring.discard_account_key();
+        return undefined;
+      // ---- Account Key の作り直し（ADR 0019） ----
+      case "next_account_key_id":
+        return keyring.next_account_key_id() ?? null;
+      case "create_next_account_key":
+        return keyring.create_next_account_key();
+      case "wrap_next_account_key":
+        return keyring.wrap_next_account_key_for(keyring);
+      case "unlock_next_account_key": {
+        const [accountKeyId, wrapped] = args as [string, string];
+        keyring.unlock_next_account_key_with_master(accountKeyId, wrapped);
+        return undefined;
+      }
+      case "commit_next_account_key": {
+        const [accountKeyId, wrapped] = args as [string, string];
+        keyring.commit_next_account_key(accountKeyId, wrapped);
+        return undefined;
+      }
+      case "discard_next_account_key":
+        keyring.discard_next_account_key();
+        return undefined;
       case "unlock_account_key": {
         // Master Key で包んだ Account Key を開いて鍵束に入れる（鍵の階層の版 2）。開けなければ例外。
         const [accountKeyId, wrapped] = args as [string, string];

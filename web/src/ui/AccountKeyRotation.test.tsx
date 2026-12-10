@@ -1,0 +1,101 @@
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AccountKeyRotationProgress, Snapshot, VaultSession } from "../vault/session";
+import { AccountKeyRow } from "./AccountKeyRotation";
+
+function stubSession(overrides: Record<string, unknown> = {}, rotation: Snapshot["accountKeyRotation"] = null) {
+  const snapshot = { locked: false, accountKeyRotation: rotation } as Snapshot;
+  return {
+    accountId: "acct-1",
+    keyHierarchy: 2,
+    locked: false,
+    api: { passkeys: vi.fn(async () => [{ id: 7, name: "Windows Hello", created_at: 0, last_used_at: null }]) },
+    subscribe: () => () => {},
+    getSnapshot: () => snapshot,
+    beginAccountKeyRotation: vi.fn(async () => ({ passkeys: 0 })),
+    continueAccountKeyRotation: vi.fn(async (onProgress: (p: AccountKeyRotationProgress) => void) => {
+      onProgress({ vaultsDone: 1, vaultsTotal: 2, items: { done: 3, total: 10 } });
+    }),
+    accountKeyRotationState: vi.fn(async () => ({ pendingId: "a".repeat(32), switched: 0, total: 2 })),
+    abortAccountKeyRotation: vi.fn(async () => {}),
+    ...overrides,
+  } as unknown as VaultSession;
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+function fill(label: string, value: string) {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+
+describe("アカウントの鍵の再生成の画面", () => {
+  it("起きることを示し、パスキーを選ぶまで始めない。選んだら始めて、Vault ごとに進めて完了を出す", async () => {
+    const session = stubSession();
+    render(<AccountKeyRow session={session} />);
+    fireEvent.click(screen.getByRole("button", { name: "再生成" }));
+    const form = await screen.findByRole("form", { name: "アカウントの鍵を再生成しますか？" });
+    expect(within(form).getByText("ほかの端末はログアウトします")).toBeInTheDocument();
+    expect(within(form).getByText("パスキーでのロック解除と復旧キーは使えなくなります")).toBeInTheDocument();
+    await within(form).findByText("Windows Hello");
+    fill("マスターパスワード", "current password!");
+    fill("Secret Key", "secret");
+    const submit = within(form).getByRole("button", { name: "再生成" });
+    // 削除するパスキーか「疑わしいパスキーはない」を選ぶまでは始められない。
+    expect(submit).toBeDisabled();
+    fireEvent.click(within(form).getByRole("checkbox", { name: "Windows Hello" }));
+    expect(submit).toBeEnabled();
+    // 「疑わしいパスキーはない」を選ぶと、ほかの選択は外れる。
+    fireEvent.click(within(form).getByRole("checkbox", { name: "疑わしいパスキーはない" }));
+    expect(within(form).getByRole("checkbox", { name: "Windows Hello" })).not.toBeChecked();
+    fireEvent.click(within(form).getByRole("checkbox", { name: "Windows Hello" }));
+    expect(session.beginAccountKeyRotation).not.toHaveBeenCalled();
+    fireEvent.click(submit);
+
+    expect(await screen.findByText("アカウントの鍵を再生成しました")).toBeInTheDocument();
+    expect(session.beginAccountKeyRotation).toHaveBeenCalledWith("current password!", "secret", [7], expect.any(Function));
+    expect(session.continueAccountKeyRotation).toHaveBeenCalled();
+  });
+
+  it("パスキーが無ければ、選ばずに始められる", async () => {
+    const session = stubSession({ api: { passkeys: vi.fn(async () => []) } });
+    render(<AccountKeyRow session={session} />);
+    fireEvent.click(screen.getByRole("button", { name: "再生成" }));
+    const form = await screen.findByRole("form", { name: "アカウントの鍵を再生成しますか？" });
+    await vi.waitFor(() => expect(within(form).getByRole("button", { name: "再生成" })).toBeEnabled());
+    expect(within(form).queryByText("削除するパスキー")).toBeNull();
+  });
+
+  it("途中で止まっていれば［続ける］を出し、1 つも切り替えていなければ［キャンセル］も出す", async () => {
+    const session = stubSession({}, { remaining: 2 });
+    render(<AccountKeyRow session={session} />);
+    expect(screen.getByText("再生成が完了していません（残り 2 個の Vault）")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "キャンセル" }));
+    await vi.waitFor(() => expect(session.abortAccountKeyRotation).toHaveBeenCalled());
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "続ける" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "続ける" }));
+    expect(await screen.findByText("アカウントの鍵を再生成しました")).toBeInTheDocument();
+  });
+
+  it("進み具合を Vault の数とアイテムの数で出す", async () => {
+    let release = () => {};
+    const session = stubSession({
+      continueAccountKeyRotation: vi.fn(async (onProgress: (p: AccountKeyRotationProgress) => void) => {
+        onProgress({ vaultsDone: 1, vaultsTotal: 2, items: { done: 3, total: 10 } });
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }),
+    }, { remaining: 1 });
+    render(<AccountKeyRow session={session} />);
+    fireEvent.click(screen.getByRole("button", { name: "続ける" }));
+    expect(await screen.findByText("Vault 1 / 2 ・ アイテム 3 / 10")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "1");
+    release();
+    expect(await screen.findByText("アカウントの鍵を再生成しました")).toBeInTheDocument();
+  });
+
+  it("版 1 のアカウントでは出さない", () => {
+    const { container } = render(<AccountKeyRow session={stubSession({ keyHierarchy: 1 })} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+});

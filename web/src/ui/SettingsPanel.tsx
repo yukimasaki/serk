@@ -6,6 +6,7 @@ import { FORGET_FAILED, forgetDeviceAccount, forgetPrompt, useDeviceAccount } fr
 import { AUTO_LOCK_CHOICES, CLIPBOARD_CLEAR_CHOICES, updateSettings, useSettings } from "../lib/settings";
 import { describeAccountError, normalizeSecretKey, type VaultSession } from "../vault/session";
 import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
+import { AccountKeyRow } from "./AccountKeyRotation";
 import { AccountRows, DeleteAccountRow } from "./AccountSettings";
 import { printAccountKit } from "./accountKit";
 import { PrintCancelledError } from "./EmergencyKit";
@@ -132,6 +133,7 @@ export function SettingsPanel({
         </SettingsRow>
         <ClipboardReadRow />
         <AccountRows session={session} />
+        <AccountKeyRow session={session} />
         <EmergencyKitRow session={session} />
         <DeviceAccountRow />
         <PasskeySettings
