@@ -144,7 +144,7 @@ pub enum Problem {
     Duplicate,
     /// 変数名を、`serk run --env-file` と `serk://` の参照のフィールド名に使えない。
     Name,
-    /// 空白とタブ以外の文字のあとにコメントを書いている（BOM や U+00A0 を名前とみなす読み手がある）。
+    /// コメントの前に BOM や U+00A0 がある、または `=` を含むコメントを字下げしている（代入と読む読み手がある）。
     Comment,
     /// Next.js がファイルの値を使わない変数名（`constructor`、`__NEXT_PROCESSED_ENV` など）。
     IgnoredName,
@@ -177,7 +177,9 @@ impl std::fmt::Display for Problem {
                 f.write_str("`export` を付けた、引用符の無い空の値（`''` で囲む）")
             }
             Self::BlankValue => f.write_str("`=` のあとが空白だけ"),
-            Self::Comment => f.write_str("コメントや空行の前に、空白とタブ以外の文字を含む"),
+            Self::Comment => f.write_str(
+                "コメントの前に BOM や U+00A0 がある、または `=` を含むコメントを字下げしている",
+            ),
             Self::Whitespace => {
                 f.write_str("引用符で囲まない値の前後に、空白とタブ以外の空白文字を含む")
             }
@@ -384,8 +386,13 @@ pub fn parse(text: &str) -> Result<Vars, ParseError> {
             if index == 0 && !rest.contains('=') {
                 rest = rest.trim_start_matches('\u{feff}');
             }
-            let rest = rest.trim_start_matches([' ', '\t']);
-            if !(rest.is_empty() || rest.starts_with(['#', '\n']) || rest.starts_with("\r\n")) {
+            let trimmed = rest.trim_start_matches([' ', '\t']);
+            // 字下げしたコメントの `# A=1` を代入と読む読み手がある。
+            let indented = trimmed.len() != rest.len() && trimmed.contains('=');
+            let rest = trimmed;
+            if indented
+                || !(rest.is_empty() || rest.starts_with(['#', '\n']) || rest.starts_with("\r\n"))
+            {
                 return Err(ParseError {
                     line: entry.line,
                     problem: Problem::Comment,
@@ -687,6 +694,7 @@ mod tests {
             ("A=1\n\u{a0}# B=SECRETVALUE\n", 2, Problem::Comment),
             ("A=1\n\u{feff}# B=SECRETVALUE\n", 2, Problem::Comment),
             ("\u{feff}# B=SECRETVALUE\n", 1, Problem::Comment),
+            ("A='x'\n  # B=SECRETVALUE\n", 2, Problem::Comment),
         ];
         for (text, line, problem) in cases {
             let err = parse(text).unwrap_err();
