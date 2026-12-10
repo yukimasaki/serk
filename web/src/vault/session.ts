@@ -124,7 +124,7 @@ export function quotaMessage(err: unknown): string | null {
     return "保存容量が上限に達しています。不要なアイテムを完全に削除してください（ゴミ箱のアイテムと履歴も数えます）。";
   }
   if (err.code === "staging_limit_exceeded") {
-    return "鍵のローテーションの一時保存が上限に達しています。ほかの Vault の途中のローテーションを完了するか、キャンセルしてください。";
+    return "鍵のローテーションの一時保存が上限に達しています。途中のローテーションを完了するか、キャンセルしてください（今のローテーションのキャンセルでも空きます）。";
   }
   return null;
 }

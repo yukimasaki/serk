@@ -124,6 +124,25 @@ pub async fn cap_tombstones(
     Ok(())
 }
 
+/// 削除記録が `cap` 件を超えているアカウントすべてに [`cap_tombstones`] を当てる（定期処理）。
+///
+/// 上限を下げたときと、この上限が入る前からの削除記録に当てるため。整理したアカウントの数を返す。
+pub async fn cap_all_tombstones(pool: &sqlx::SqlitePool, cap: u64) -> ApiResult<u64> {
+    if cap == 0 {
+        return Ok(0);
+    }
+    let mut tx = crate::db::begin_write(pool).await?;
+    let users: Vec<i64> = sqlx::query_scalar("SELECT id FROM users WHERE tombstone_count > ?")
+        .bind(i64::try_from(cap).unwrap_or(i64::MAX))
+        .fetch_all(&mut *tx)
+        .await?;
+    for &user_id in &users {
+        cap_tombstones(&mut tx, user_id, cap).await?;
+    }
+    tx.commit().await?;
+    Ok(users.len() as u64)
+}
+
 /// 消す削除記録（変更番号の小さい `?` 件）の番号と時刻の最大値まで、下限を上げる。
 const CAP_FLOOR_QUERY: &str = "WITH old AS (
          SELECT change_seq, deleted_at FROM tombstones WHERE user_id = ?

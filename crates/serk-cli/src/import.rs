@@ -640,15 +640,19 @@ fn too_large(e: &anyhow::Error) -> bool {
     })
 }
 
-/// アカウントの保存の上限（アイテム数・容量）で断られたか。流し直しても続きを取り込めない。
-fn quota_exceeded(e: &anyhow::Error) -> bool {
+/// サーバが `code` の 409 で断ったか。
+fn refused_with(e: &anyhow::Error, code: &str) -> bool {
     e.chain().any(|c| {
         matches!(
             c.downcast_ref::<crate::api::ApiError>(),
-            Some(crate::api::ApiError::Status { status: 409, code, .. })
-                if code == "item_limit_exceeded" || code == "storage_limit_exceeded"
+            Some(crate::api::ApiError::Status { status: 409, code: got, .. }) if got == code
         )
     })
+}
+
+/// アカウントの保存の上限（アイテム数・容量）で断られたか。空きを作るまで続きを取り込めない。
+fn quota_exceeded(e: &anyhow::Error) -> bool {
+    refused_with(e, "item_limit_exceeded") || refused_with(e, "storage_limit_exceeded")
 }
 
 /// `serk import bitwarden <ファイル> [--vault <Vault>]`。
@@ -751,6 +755,14 @@ pub fn bitwarden(
                 }
             }
             // 上限を超えたアイテムは飛ばし、残りを続ける（流し直しても同じなので）。
+            // 保存容量に収まらないアイテムは飛ばし、残りを続ける（小さいアイテムは収まることがある。
+            // 容量の上限を小さくしたサーバでは、1 件だけで収まらないこともある）。数の上限では止まる。
+            Err(e) if refused_with(&e, "storage_limit_exceeded") => {
+                skipped_list.push(Note {
+                    name: item.name.clone(),
+                    reason: "アカウントの保存容量の上限に収まりません".to_owned(),
+                });
+            }
             Err(e) if too_large(&e) => {
                 skipped_list.push(Note {
                     name: item.name.clone(),

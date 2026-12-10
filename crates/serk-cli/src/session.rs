@@ -87,7 +87,7 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
             "保存容量が上限に達しています。`serk item delete --purge` で不要なアイテムを完全に削除してください（ゴミ箱のアイテムと履歴も数えます）",
         ),
         (Some(409), Some("staging_limit_exceeded")) => Some(
-            "鍵のローテーションの一時保存が上限に達しています。ほかの Vault の途中のローテーションを `serk vault rotate-key` で終えるか、`--abort` で取りやめてください",
+            "鍵のローテーションの一時保存が上限に達しています。途中のローテーションを `serk vault rotate-key` で終えるか、`--abort` で取りやめてください（今のローテーションを取りやめても空きます）",
         ),
         (Some(413), _) => Some("アイテムが大きすぎます"),
         _ => None,

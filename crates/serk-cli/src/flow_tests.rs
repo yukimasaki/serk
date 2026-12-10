@@ -2659,3 +2659,35 @@ fn bitwarden_import_stops_at_the_account_item_limit() {
     assert!(text.contains("アイテム数が上限に達しています"), "{text}");
     assert_eq!(f.server_state().items_in(&vid, false).count(), 2);
 }
+
+/// 保存容量に収まらないアイテムは飛ばし、残りの小さいアイテムを取り込む（#192）。
+#[test]
+fn bitwarden_import_skips_items_that_do_not_fit_the_storage_limit() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.restart_server_with(serk_server::config::Settings {
+        account_storage_limit_bytes: 64 * 1024,
+        ..serk_server::config::Settings::for_tests()
+    });
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let path = f.dir.path().join("bitwarden.json");
+    let big = "x".repeat(200 * 1024);
+    let json = format!(
+        r#"{{"encrypted": false, "items": [
+          {{"type": 2, "name": "big", "notes": "{big}"}},
+          {{"type": 2, "name": "small", "notes": "small"}}]}}"#
+    );
+    std::fs::write(&path, json).unwrap();
+    crate::import::bitwarden(
+        &ctx,
+        &path,
+        Some("dev"),
+        crate::import::DefaultMatch::Domain,
+    )
+    .unwrap();
+    assert_eq!(f.server_state().items_in(&vid, false).count(), 1);
+}

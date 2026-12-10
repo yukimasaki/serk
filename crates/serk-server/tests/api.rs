@@ -4741,3 +4741,31 @@ async fn rotation_staging_over_the_limit_has_its_own_code() {
     assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
     assert_eq!(res.body["error"], "staging_limit_exceeded");
 }
+
+/// 定期処理は、上限を超えた削除記録を、新しい完全削除が無いアカウントでも整理する。
+#[tokio::test]
+async fn maintenance_caps_tombstones_of_existing_accounts() {
+    let app = app().await;
+    let email = "old-tombstones@example.com";
+    let (c, token) = signup(&app, email).await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for id in ["a", "b", "c", "d"] {
+        create_item(&app, &token, &vk, "v", id, "s").await;
+        purge(&app, &token, "v", id).await;
+    }
+    let capped = serk_server::api::quota::cap_all_tombstones(&app.pool, 2)
+        .await
+        .unwrap();
+    assert_eq!(capped, 1);
+    let ids: Vec<String> = sqlx::query_scalar("SELECT item_id FROM tombstones ORDER BY change_seq")
+        .fetch_all(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, ["c", "d"]);
+    assert_eq!(
+        serk_server::api::quota::cap_all_tombstones(&app.pool, 2)
+            .await
+            .unwrap(),
+        0
+    );
+}
