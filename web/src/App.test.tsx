@@ -138,6 +138,44 @@ describe("App", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("いずれかが正しくありません");
   });
 
+  it("登録を閉じたサーバでは、登録の画面を開いた時点で入力欄を出さず、Secret Key を作らない", async () => {
+    server.signupsAllowed = false;
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    expect(await screen.findByText("このサーバはアカウントの登録を受け付けていません。")).toBeInTheDocument();
+    expect(screen.queryByLabelText("マスターパスワード")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("secret-key")).not.toBeInTheDocument();
+    expect(server.requests.some((r) => r.path.endsWith("/auth/register"))).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    expect(await screen.findByRole("heading", { name: "ログイン" })).toBeInTheDocument();
+  });
+
+  it("画面を開いたあとに登録が閉じられたら、［次へ］で確かめ直して Secret Key を作らない", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    server.signupsAllowed = false;
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(await screen.findByText("このサーバはアカウントの登録を受け付けていません。")).toBeInTheDocument();
+    expect(screen.queryByTestId("secret-key")).not.toBeInTheDocument();
+  });
+
+  it("登録できるかを確かめられなかったときは、Secret Key を作らずにエラーを出す", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
+    type("メールアドレス", "user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("マスターパスワード（確認）", "correct horse battery");
+    server.failNext((_m, p) => p.endsWith("/auth/registration-params"), "network");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("サーバに接続できません");
+    expect(screen.queryByTestId("secret-key")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(await screen.findByTestId("secret-key")).toBeInTheDocument();
+  });
+
   it("登録の前に Secret Key を表示し、応答が失われても同じ Secret Key で登録をやり直せる", async () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));

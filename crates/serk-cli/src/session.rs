@@ -523,6 +523,11 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     keyring::check_timeout(Some(args.timeout))?;
     let email = read_email(ctx, args.email.clone())?;
     check_other_account(&ctx.home, &server, &email)?;
+    let client = Client::new(&server);
+    // 登録を閉じたサーバ（403 `registration_closed`）なら、パスワードを聞く前、Secret Key を作る前に
+    // 止める。控えた Secret Key が使えないまま残らないように（ADR 0016 の 1-1）。第 2 段の目標は
+    // 登録の直前に取り直すので、ここでは登録できるかだけを見る。
+    client.registration_params().map_err(api_error)?;
     let mode = choose_mode(args.no_agent);
     let agent = prepare_agent(ctx, mode)?;
     let password = read_password(ctx, true)?;
@@ -539,7 +544,6 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     };
     let first = first_stage(&params, &password, &sk)?;
     drop(password);
-    let client = Client::new(&server);
     let auth = auth_key_b64(&first)?;
     // サーバに第 2 段の目標があれば、最初から目標のコストで登録する（ADR 0012 の 7 節）。目標が
     // 登録のあいだに変わった（409 `kdf_target_changed`）ら、取り直して 1 回だけやり直す。

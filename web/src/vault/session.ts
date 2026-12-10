@@ -254,6 +254,26 @@ export function newSecretKey(): string {
 }
 
 /**
+ * このサーバで新しいアカウントを登録できるかを、Secret Key を作る前に確かめる（ADR 0016 の 1-1）。
+ *
+ * 登録を閉じたサーバは 403 `registration_closed` を返すので、そのまま投げる。`registration-params` を
+ * 知らない古いサーバ（404）は、登録できるものとして扱う（登録の API が断れば、そのとき分かる）。
+ */
+export async function checkSignupsOpen(api: ApiClient): Promise<void> {
+  try {
+    await api.registrationParams();
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return;
+    throw err;
+  }
+}
+
+/** 登録を閉じたサーバの断り（403 `registration_closed`）か。 */
+export function isRegistrationClosed(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 403 && err.code === "registration_closed";
+}
+
+/**
  * 利用者が保管した Secret Key で、新しいアカウントを登録する。
  *
  * 第 1 段の KDF のコストは、サーバが `kdf-params` で返す既定の値に合わせ、ソルトはここで新しく作る。

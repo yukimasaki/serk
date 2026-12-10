@@ -406,6 +406,36 @@ fn register_shows_and_confirms_the_secret_key_before_registering() {
         .unwrap();
 }
 
+/// #155：登録を閉じたサーバでは、パスワードを聞く前、Secret Key を作って出す前に止める。
+#[test]
+fn register_stops_before_the_secret_key_when_signups_are_closed() {
+    let mut settings = serk_server::config::Settings::for_tests();
+    settings.signups_allowed = false;
+    let server = crate::testing::TestServer::start_with(settings);
+    let dir = crate::testing::TempDir::new();
+    let p = Scripted::new(&[]);
+    let ctx = session::Ctx {
+        home: crate::state::Home::new(dir.path().join("home")),
+        caller: Default::default(),
+        no_sync: false,
+        prompter: Box::new(p.clone()),
+    };
+    let args = LoginArgs {
+        server: server.url.clone(),
+        email: Some(EMAIL.into()),
+        device_name: None,
+        no_agent: true,
+        timeout: 60,
+    };
+    let err = session::register(&ctx, args).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("登録を受け付けていません"),
+        "{err:#}"
+    );
+    assert!(p.shown.borrow().is_empty());
+    assert_eq!(server.scalar("SELECT COUNT(*) FROM users"), 0);
+}
+
 /// P2：`item edit` で、同じ Vault の別のアイテムのタイトルには変えられない。
 #[test]
 fn edit_refuses_a_title_used_by_another_item() {

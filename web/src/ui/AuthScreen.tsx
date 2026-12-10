@@ -1,4 +1,4 @@
-import { useId, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { Alert } from "@/components/m3e/alert";
 import { Button } from "@/components/m3e/button";
 import { Card } from "@/components/m3e/card";
@@ -6,7 +6,14 @@ import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
 import { ApiError, type ApiClient } from "../api/client";
 import { loadWasm } from "../wasm";
-import { VaultSession, describeAuthError, newSecretKey, registerAccount } from "../vault/session";
+import {
+  VaultSession,
+  checkSignupsOpen,
+  describeAuthError,
+  isRegistrationClosed,
+  newSecretKey,
+  registerAccount,
+} from "../vault/session";
 import { CopyButton } from "./CopyButton";
 
 type Mode = "login" | "register";
@@ -210,8 +217,22 @@ function RegisterFlow({
   const [alreadyRegistered, setAlreadyRegistered] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** サーバが登録を閉じている（403 `registration_closed`）。入力欄を出さない。 */
+  const [closed, setClosed] = useState(false);
   const titleId = useId();
   const storedId = useId();
+
+  // 画面を開いたときに、登録できるかを確かめる。確かめられなかった（通信の失敗など）ときは入力欄を
+  // 出しておき、［次へ］でもう一度確かめる。
+  useEffect(() => {
+    let active = true;
+    checkSignupsOpen(api).catch((err: unknown) => {
+      if (active && isRegistrationClosed(err)) setClosed(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [api]);
 
   const next = async (e: FormEvent) => {
     e.preventDefault();
@@ -225,10 +246,13 @@ function RegisterFlow({
     }
     setError(null);
     try {
+      // Secret Key を作る前に、登録できるかを確かめ直す（画面を開いたあとに閉じられたときのため）。
+      await checkSignupsOpen(api);
       await loadWasm();
       setSecretKey(newSecretKey());
     } catch (err) {
-      setError(describeAuthError(err));
+      if (isRegistrationClosed(err)) setClosed(true);
+      else setError(describeAuthError(err));
     }
   };
 
@@ -259,6 +283,21 @@ function RegisterFlow({
       setBusy(false);
     }
   };
+
+  if (closed && !secretKey) {
+    return (
+      <section className={formClass} aria-labelledby={titleId}>
+        <FormTitle id={titleId}>アカウントを作成</FormTitle>
+        {messages}
+        <ErrorMessage>このサーバはアカウントの登録を受け付けていません。</ErrorMessage>
+        <FormActions>
+          <Button type="button" className="w-full" onClick={onSwitch}>
+            ログイン
+          </Button>
+        </FormActions>
+      </section>
+    );
+  }
 
   if (secretKey) {
     return (
