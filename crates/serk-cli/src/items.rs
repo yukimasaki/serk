@@ -281,6 +281,11 @@ pub(crate) fn open_for_write(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
 /// 応答の版番号が違えば、サーバが巻き戻した疑いがあるのでエラーにする。保存は同期とは別に
 /// 行うので、このあとの同期に失敗しても基準は進む（ADR 0006 の 2.1）。
 pub(crate) fn check_response(ctx: &Ctx, expected: i64, item: &ItemDto) -> anyhow::Result<()> {
+    ctx.home.note_verified(&[check_revision(expected, item)?])
+}
+
+/// 応答の版番号を照らし合わせ、確認済みとして残す版番号を返す（保存は呼び出し側が行う）。
+pub(crate) fn check_revision(expected: i64, item: &ItemDto) -> anyhow::Result<Verified> {
     anyhow::ensure!(
         item.revision == expected,
         "サーバの応答のアイテム {} の版番号が {} でした（期待したのは {expected}）。\
@@ -288,12 +293,12 @@ pub(crate) fn check_response(ctx: &Ctx, expected: i64, item: &ItemDto) -> anyhow
         item.id,
         item.revision
     );
-    ctx.home.note_verified(&[Verified {
+    Ok(Verified {
         vault_id: item.vault_id.clone(),
         item_id: item.id.clone(),
         revision: item.revision,
         seq: item.version,
-    }])
+    })
 }
 
 pub(crate) fn new_id() -> anyhow::Result<String> {

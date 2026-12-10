@@ -52,6 +52,9 @@ use crate::api::ItemDto;
 use crate::items::{self, KIND_LOGIN};
 use crate::session::{self, Ctx};
 
+/// 確認済みの版番号を、まとめて保存する件数。
+const VERIFIED_BATCH: usize = 100;
+
 /// 読む書き出しのファイルの大きさの上限（バイト）。
 pub const MAX_EXPORT: u64 = 64 * 1024 * 1024;
 
@@ -567,6 +570,14 @@ pub fn bitwarden(
     let mut skipped = plan.skipped;
     let mut created = 0usize;
     let mut failure = None;
+    // 確認済みの版番号は、まとめて保存する（1 件ごとに全件を書き直さないため）。保存は同期とは
+    // 別に行い、途中で止まっても、それまでの分は残す（ADR 0006 の 2.1）。
+    let mut verified = Vec::new();
+    let flush = |verified: &mut Vec<crate::state::Verified>| {
+        let r = ctx.home.note_verified(verified);
+        verified.clear();
+        r
+    };
     for item in &plan.items {
         if existing.contains(&item.payload.title) {
             skipped.push(Note {
@@ -578,16 +589,38 @@ pub fn bitwarden(
             });
             continue;
         }
+        // 暗号文がサーバ（とエージェント）の上限を超えるアイテムは、送る前に飛ばす。流し直しても
+        // 同じなので、止まらずに残りを続ける。
+        let size = serk_core::json::to_vec_zeroizing(&item.payload).map_or(usize::MAX, |v| v.len());
+        if size > crate::agent::MAX_PLAINTEXT {
+            skipped.push(Note {
+                name: item.name.clone(),
+                reason: format!(
+                    "大きすぎて保存できません（{} バイトまで）",
+                    crate::agent::MAX_PLAINTEXT
+                ),
+            });
+            continue;
+        }
         let result = (|| {
             let id = items::new_id()?;
             let env = store.keys().encrypt_item(&v, &id, 1, &item.payload)?;
             let done: ItemDto = session::with_api(&ctx.home, &account, |api| {
                 api.create_item(&v.id, &id, &env, v.generation, v.key_epoch)
             })?;
-            items::check_response(ctx, 1, &done)
+            items::check_revision(1, &done)
         })();
         match result {
-            Ok(()) => created += 1,
+            Ok(record) => {
+                created += 1;
+                verified.push(record);
+                if verified.len() >= VERIFIED_BATCH
+                    && let Err(e) = flush(&mut verified)
+                {
+                    failure = Some((item.name.clone(), e));
+                    break;
+                }
+            }
             // サーバの暗号文の上限を超えたアイテムは飛ばし、残りを続ける（流し直しても同じなので）。
             Err(e)
                 if matches!(
@@ -605,6 +638,11 @@ pub fn bitwarden(
                 break;
             }
         }
+    }
+    if let Err(e) = flush(&mut verified)
+        && failure.is_none()
+    {
+        failure = Some((String::new(), e));
     }
     drop(store);
     if created > 0 {
@@ -631,6 +669,9 @@ pub fn bitwarden(
         }
     }
     if let Some((name, e)) = failure {
+        if name.is_empty() {
+            return Err(e.context("確認済みの版番号を保存できませんでした"));
+        }
         return Err(e.context(format!(
             "{} で止まりました。流し直すと、取り込んだアイテムは飛ばして残りを取り込みます",
             shown(&name)
