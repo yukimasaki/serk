@@ -179,6 +179,8 @@ type RequestOptions = {
   continuation?: string;
   /** 認証が要らない API（登録・ログインなど）。 */
   anonymous?: boolean;
+  /** 通信を中止するためのシグナル。 */
+  signal?: AbortSignal;
 };
 
 const API = "/api/v1";
@@ -267,6 +269,7 @@ export class ApiClient {
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
       cache: "no-store",
       credentials: this.credentials,
+      signal: opts.signal,
     });
   }
 
@@ -344,9 +347,10 @@ export class ApiClient {
   }
 
   /** 新しく登録するときの第 2 段の目標（設定が無ければ `null`）。 */
-  async registrationParams(): Promise<KdfCost | null> {
+  async registrationParams(signal?: AbortSignal): Promise<KdfCost | null> {
     const res = await this.request<{ master_kdf_target: KdfCost | null }>("GET", "/auth/registration-params", {
       anonymous: true,
+      signal,
     });
     return res.master_kdf_target ?? null;
   }

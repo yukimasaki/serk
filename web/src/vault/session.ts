@@ -259,19 +259,30 @@ export function newSecretKey(): string {
  * 登録を閉じたサーバは 403 `registration_closed` を返すので、そのまま投げる。`registration-params` を
  * 知らない古いサーバ（404）は、登録できるものとして扱う（登録の API が断れば、そのとき分かる）。
  */
-export async function checkSignupsOpen(api: ApiClient, timeoutMs = SIGNUPS_CHECK_TIMEOUT_MS): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  // 応答が返らないまま待ち続けると、利用者は登録の画面でやり直せない。時間で切ってエラーにする。
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new UserError(SIGNUPS_CHECK_TIMEOUT)), timeoutMs);
-  });
+export async function checkSignupsOpen(
+  api: ApiClient,
+  { signal, timeoutMs = SIGNUPS_CHECK_TIMEOUT_MS }: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<void> {
+  // 応答が返らないまま待ち続けると、利用者は登録の画面でやり直せない。時間で切り、通信も中止する
+  // （残った通信が同じオリジンの接続の枠を使い続けないように）。呼び出し元の中止（画面を離れた）にも従う。
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  signal?.addEventListener("abort", abort);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
-    await Promise.race([api.registrationParams(), timeout]);
+    await api.registrationParams(controller.signal);
   } catch (err) {
+    if (timedOut) throw new UserError(SIGNUPS_CHECK_TIMEOUT);
     if (err instanceof ApiError && err.status === 404) return;
     throw err;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
 }
 

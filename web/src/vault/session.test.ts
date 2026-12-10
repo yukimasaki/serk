@@ -1241,11 +1241,19 @@ describe("checkSignupsOpen", () => {
 
   it("応答が返らなければ、時間で切ってエラーにする", async () => {
     vi.useFakeTimers();
-    const api = { registrationParams: () => new Promise<never>(() => undefined) } as unknown as ApiClient;
-    const check = checkSignupsOpen(api, 1000);
+    let sent: AbortSignal | undefined;
+    const api = {
+      registrationParams: (signal?: AbortSignal) =>
+        new Promise<never>((_, reject) => {
+          sent = signal;
+          signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        }),
+    } as unknown as ApiClient;
+    const check = checkSignupsOpen(api, { timeoutMs: 1000 });
     const assertion = expect(check).rejects.toThrow(UserError);
     await vi.advanceTimersByTimeAsync(1000);
     await assertion;
+    expect(sent?.aborted).toBe(true);
     expect(describeAuthError(await check.catch((e: unknown) => e))).toContain("応答がありません");
   });
 

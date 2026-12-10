@@ -227,6 +227,13 @@ function RegisterFlow({
   const [preparing, setPreparing] = useState(false);
   /** 同じ描画のあいだに 2 回押されても、2 回目を止める（state は次の描画まで変わらないため）。 */
   const preparingRef = useRef(false);
+  /** 画面を離れたら、確かめの通信を中止する。 */
+  const unmounted = useRef(new AbortController());
+  useEffect(() => {
+    const controller = new AbortController();
+    unmounted.current = controller;
+    return () => controller.abort();
+  }, []);
   const titleId = useId();
   const storedId = useId();
 
@@ -234,7 +241,8 @@ function RegisterFlow({
   // 出しておき、［次へ］でもう一度確かめる。
   useEffect(() => {
     let active = true;
-    checkSignupsOpen(api).then(
+    const controller = new AbortController();
+    checkSignupsOpen(api, { signal: controller.signal }).then(
       () => {
         if (active) setSignups("open");
       },
@@ -244,6 +252,7 @@ function RegisterFlow({
     );
     return () => {
       active = false;
+      controller.abort();
     };
   }, [api]);
 
@@ -263,7 +272,8 @@ function RegisterFlow({
     setPreparing(true);
     try {
       // Secret Key を作る前に、登録できるかを確かめ直す（画面を開いたあとに閉じられたときのため）。
-      await checkSignupsOpen(api);
+      await checkSignupsOpen(api, { signal: unmounted.current.signal });
+      if (unmounted.current.signal.aborted) return;
       await loadWasm();
       setSecretKey(newSecretKey());
     } catch (err) {
