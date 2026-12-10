@@ -1066,9 +1066,21 @@ pub fn item_import_env(
     let v = store.vault(vault)?;
     ensure_title_free(&store, &v, title, None)?;
     let mut payload = ItemPayload::new("secret_bundle".to_owned(), title);
-    for (name, value) in &vars {
-        set_field(&mut payload, name, value, Some(FieldType::Hidden));
-    }
+    // 名前の重なりは `parse` が断っているので、検索せずに並べる。
+    payload.sections.push(Section {
+        name: String::new(),
+        fields: vars
+            .iter()
+            .map(|(name, value)| Field {
+                name: name.clone(),
+                value: value.as_str().to_owned(),
+                field_type: FieldType::Hidden,
+                protected: false,
+                extra: Default::default(),
+            })
+            .collect(),
+        extra: Default::default(),
+    });
     drop(vars);
     let created = send_new_item(ctx, &account, &store, &v, &payload)?;
     println!("アイテムを作りました: {title}（{}）", created.id);

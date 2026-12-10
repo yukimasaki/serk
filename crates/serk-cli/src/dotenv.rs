@@ -132,6 +132,10 @@ pub enum Problem {
     Duplicate,
     /// 変数名を、`serk://` の参照のフィールド名に使えない。
     Name,
+    /// Next.js が読まない変数名（`constructor` など）。
+    IgnoredName,
+    /// 引用符で囲まない値の前後に、空白とタブ以外の空白文字がある。
+    Whitespace,
 }
 
 impl std::fmt::Display for Problem {
@@ -149,6 +153,10 @@ impl std::fmt::Display for Problem {
             Self::Duplicate => f.write_str("同じ変数が前の行にもある"),
             Self::Name => {
                 f.write_str("変数名をフィールド名に使えない（使えるのは文字・数字・`-`・`_`・`.`）")
+            }
+            Self::IgnoredName => f.write_str("Next.js が読まない変数名"),
+            Self::Whitespace => {
+                f.write_str("引用符で囲まない値の前後に、空白とタブ以外の空白文字を含む")
             }
         }
     }
@@ -308,7 +316,12 @@ fn entry_value(value: &str, spaced: bool) -> Result<&str, Problem> {
                 Some(at) if at > 0 && line[..at].ends_with([' ', '\t']) => &line[..at],
                 Some(_) => return Err(Problem::Hash),
             };
-            line.trim_end_matches([' ', '\t'])
+            let line = line.trim_end_matches([' ', '\t']);
+            // U+00A0 などを値から除く読み手と、残す読み手がある。
+            if line.trim() != line {
+                return Err(Problem::Whitespace);
+            }
+            line
         }
     };
     check_value(value).map_err(Problem::Value)?;
@@ -323,6 +336,7 @@ pub type Vars = Vec<(String, Zeroizing<String>)>;
 /// 読み手で解釈が割れる行が 1 つでもあれば、最初のその行の番号と理由だけを返す（値は返さない）。
 pub fn parse(text: &str) -> Result<Vars, ParseError> {
     let mut vars: Vars = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for entry in scan(text)? {
         let (Some(key), Some(value)) = (entry.key, entry.value) else {
             continue;
@@ -332,14 +346,39 @@ pub fn parse(text: &str) -> Result<Vars, ParseError> {
             problem,
         };
         // `KEY: VALUE` と、タブで区切った `export` は、変数を作らない読み手や名前を変える読み手がある。
-        let head = entry.raw.trim_start_matches('\u{feff}').trim_start();
-        let head = head.strip_prefix("export ").map_or(head, str::trim_start);
-        if head.starts_with("export\t") || !head[key.len()..].trim_start().starts_with('=') {
+        // BOM や U+00A0 を名前に含める読み手もあるので、名前の前後は空白とタブだけを認める。
+        let blank = [' ', '\t'];
+        let head = entry.raw.trim_start_matches(blank);
+        let head = head
+            .strip_prefix("export ")
+            .map_or(head, |rest| rest.trim_start_matches(blank));
+        let plain = head
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start_matches(blank).starts_with('='));
+        if !plain {
             return Err(fail(Problem::NotAssignment));
         }
         crate::uri::validate_segment(crate::uri::Segment::Field, key)
             .map_err(|_| fail(Problem::Name))?;
-        if vars.iter().any(|(name, _)| name == key) {
+        // `@next/env` は、オブジェクトが元から持つ名前の変数を設定しない。
+        const IGNORED: [&str; 12] = [
+            "__proto__",
+            "__defineGetter__",
+            "__defineSetter__",
+            "__lookupGetter__",
+            "__lookupSetter__",
+            "constructor",
+            "hasOwnProperty",
+            "isPrototypeOf",
+            "propertyIsEnumerable",
+            "toLocaleString",
+            "toString",
+            "valueOf",
+        ];
+        if IGNORED.contains(&key) {
+            return Err(fail(Problem::IgnoredName));
+        }
+        if !seen.insert(key) {
             return Err(fail(Problem::Duplicate));
         }
         let at = entry.raw.len() - value.len();
@@ -555,6 +594,12 @@ mod tests {
             ("A=SECRET\"VALUE\n", 1, Problem::Value(Unsafe::DoubleQuote)),
             ("A: SECRETVALUE\n", 1, Problem::NotAssignment),
             ("export\tA=SECRETVALUE\n", 1, Problem::NotAssignment),
+            ("# c\n\u{feff}A=SECRETVALUE\n", 2, Problem::NotAssignment),
+            ("A\u{a0}=SECRETVALUE\n", 1, Problem::NotAssignment),
+            ("\u{a0}A=SECRETVALUE\n", 1, Problem::NotAssignment),
+            ("A=SECRETVALUE\u{a0}\n", 1, Problem::Whitespace),
+            ("A=\u{a0}SECRETVALUE\n", 1, Problem::Whitespace),
+            ("constructor=SECRETVALUE\n", 1, Problem::IgnoredName),
             ("A=1\n\nA=SECRETVALUE\n", 3, Problem::Duplicate),
             ("..=SECRETVALUE\n", 1, Problem::Name),
         ];
