@@ -198,7 +198,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       ? [
           "approval-sentence",
           ...(shape.notice !== null ? ["approval-notice"] : []),
-          ...(shape.fingerprint !== null ? ["approval-fingerprint"] : []),
+          ...(shape.fingerprint !== null ? ["approval-fingerprint-label", "approval-fingerprint"] : []),
           ...(shape.scope !== null ? ["approval-scope"] : []),
         ].join(" ")
       : shape.groups.length > 0
@@ -210,14 +210,14 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
     // してボタンに届く（approval.css）
     <div
       role="alertdialog"
-      aria-labelledby="approval-heading"
+      aria-labelledby={shape.sensitive ? "approval-chip approval-heading" : "approval-heading"}
       aria-describedby={described}
       data-open={open ? "" : undefined}
-      className={cn("approval", shape.kind === "table" && "approval-table")}
+      className="approval"
     >
       <header className="approval-head">
         {shape.sensitive && (
-          <p className="approval-chip bg-sensitive-container text-on-sensitive-container">
+          <p id="approval-chip" className="approval-chip bg-sensitive-container text-on-sensitive-container">
             <ShieldIcon />
             高機密
           </p>
@@ -268,7 +268,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
               <div className="approval-card approval-fingerprint">
                 <FingerprintIcon />
                 <div>
-                  <p>{FINGERPRINT_LABEL}</p>
+                  <p id="approval-fingerprint-label">{FINGERPRINT_LABEL}</p>
                   <p id="approval-fingerprint" className="approval-mono">
                     {shape.fingerprint}
                   </p>

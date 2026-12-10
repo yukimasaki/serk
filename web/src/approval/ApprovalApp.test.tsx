@@ -217,7 +217,8 @@ describe("ApprovalApp", () => {
     expect(screen.getByRole("heading")).toHaveTextContent(/^読み取りの承認$/);
     expect(screen.getByText("高機密")).toHaveClass("bg-sensitive-container");
     expect(screen.getByText("本番（prod）").tagName).toBe("MARK");
-    const dialog = screen.getByRole("alertdialog", { name: "読み取りの承認" });
+    // 高機密の印もダイアログの名前に入れる
+    const dialog = screen.getByRole("alertdialog", { name: "高機密 読み取りの承認" });
     // 時間付きの承認の範囲も説明に入れる（ボタンへ直に移っても読み上げる）
     expect(dialog).toHaveAccessibleDescription(
       "プログラムが 本番（prod） のアイテムの読み取りを要求しています ［5 分間承認］を選ぶと: この Vault の読み取り（ほかの接続からの要求にも適用）",
@@ -276,7 +277,7 @@ describe("ApprovalApp", () => {
     expect(screen.getByText("d19b f3f0 8278 2c87")).toBeVisible();
     expect(screen.getByText("拡張のポップアップの指紋と照合")).toBeInTheDocument();
     expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(
-      "プログラムが dev と personal の鍵を要求しています 常駐エージェントも解錠します d19b f3f0 8278 2c87",
+      "プログラムが dev と personal の鍵を要求しています 常駐エージェントも解錠します 拡張のポップアップの指紋と照合 d19b f3f0 8278 2c87",
     );
     expect(screen.getByRole("button", { name: "解錠" })).toBeInTheDocument();
   });

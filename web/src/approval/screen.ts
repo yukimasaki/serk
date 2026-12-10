@@ -163,12 +163,16 @@ export function screenOf(view: ShowView): Screen {
   if (device?.[1] !== undefined && texts.length === 0) {
     const what = device[1];
     const op = value(fields, "操作");
+    const id = value(fields, "端末鍵の ID");
     return {
       kind: "flow",
       heading: `${what}の承認`,
       sensitive,
       flow: { caller: "terminal", target: "key" },
-      sentence: [{ text: `${SUBJECT}が ` }, { text: what, strong: true }, { text: "を要求しています" }],
+      // 時間付きの承認は端末鍵の ID ごとに効くので、どのアカウントの端末鍵かを 1 文に出す
+      sentence: id !== undefined
+        ? [{ text: `${SUBJECT}が ` }, { text: id, strong: true }, { text: ` の${what}を要求しています` }]
+        : [{ text: `${SUBJECT}が ` }, { text: what, strong: true }, { text: "を要求しています" }],
       fingerprint: null,
       details: details(fields, op !== undefined && what.endsWith(op) ? ["操作"] : [], ["端末鍵の ID", "鍵"]),
       scope,

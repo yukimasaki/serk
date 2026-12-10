@@ -44,7 +44,7 @@ describe("screenOf", () => {
     for (const name of ["normal", "sensitive", "store", "device", "forget", "extension", "unlock"]) {
       const s = flow(name);
       const text = `${s.heading} ${sentence(s)}`;
-      for (const declared of ["serk", "31337", "31338", "31339", "マイグレーション", "GitHub", "ログアウト", "WSL"]) {
+      for (const declared of ["serk read", "serk unlock", "serk logout", "31337", "31338", "31339", "マイグレーション", "GitHub", "ログアウト", "WSL"]) {
         expect(text, name).not.toContain(declared);
       }
     }
@@ -106,6 +106,7 @@ describe("screenOf", () => {
     ]);
     const device = flow("device");
     expect(device.heading).toBe("端末鍵での復号の承認");
+    expect(sentence(device)).toBe("プログラムが serk:acc の端末鍵での復号を要求しています");
     expect(device.flow.target).toBe("key");
     expect(device.details.map((r) => r.label)).not.toContain("操作");
   });
