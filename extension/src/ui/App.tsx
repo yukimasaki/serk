@@ -274,7 +274,7 @@ function ApprovalWait(props: {
       <h2 id="approval-title" className="mb-2 text-sm font-semibold">
         2 段階認証
       </h2>
-      {approval.canOpen && (
+      {approval.pageUrl !== null && (
         <div className="mb-3">
           <p className="text-xs text-gray-600">承認の画面のコード</p>
           <p className="mb-2 font-mono text-lg" data-testid="approval-code">
@@ -283,9 +283,16 @@ function ApprovalWait(props: {
           <p className="mb-2 text-sm" role="status">
             承認を待っています…
           </p>
-          <button type="button" className={subtle} disabled={busy} onClick={props.onOpen}>
-            承認の画面を開く
-          </button>
+          {approval.canOpen ? (
+            <button type="button" className={subtle} disabled={busy} onClick={props.onOpen}>
+              承認の画面を開く
+            </button>
+          ) : (
+            <p className="text-sm">
+              <span className="block text-xs text-gray-600">承認の画面</span>
+              <span className="break-all font-mono select-all">{approval.pageUrl}</span>
+            </p>
+          )}
         </div>
       )}
       <form onSubmit={(e) => void submit(e)}>

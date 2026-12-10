@@ -111,10 +111,17 @@ export const LOCKED_IDLE = "操作が無いまま時間が経ったため、ロ�
 export const LOCKED_DEVICE = "端末がロックされたため、ロックしました。";
 /** 承認を待つあいだに、拒否された・期限が切れた（ADR 0015 の 3-2）。 */
 export const APPROVAL_EXPIRED = "ログインが拒否されたか、有効期限が切れました。もう一度ログインしてください。";
+/** 承認を待つあいだに service worker が止まり、ログインを取りやめた。 */
+export const APPROVAL_INTERRUPTED = "拡張が再起動したため、ログインを取りやめました。もう一度ログインしてください。";
 /** 承認を待つ時間の上限（手元の経過時間。期限そのものはサーバが 410 で知らせる）。 */
 export const APPROVAL_WAIT_MS = 15 * 60 * 1000;
-/** 承認の問い合わせの間隔の上限（秒）。 */
-const MAX_APPROVAL_INTERVAL_SECS = 60;
+/**
+ * 承認の問い合わせの間隔の上限（秒）。問い合わせのたびに拡張の API を呼んで service worker を起こしておくので、
+ * MV3 が止める 30 秒より短くする。
+ */
+const MAX_APPROVAL_INTERVAL_SECS = 25;
+/** サーバの間隔が読めないときの間隔（秒。RFC 8628 の既定）。 */
+const DEFAULT_APPROVAL_INTERVAL_SECS = 5;
 /**
  * 承認を待っていることの印（`chrome.storage.session`）。問い合わせのたびに書き、拡張の API を呼ぶことで
  * ポップアップを閉じても service worker を止めさせない。秘密の値は入れない。
@@ -183,6 +190,8 @@ type Approving = {
    * ポップアップに読み直しを続けさせる。取りやめても、鍵は続きの処理が終わってから消す。
    */
   completing: boolean;
+  /** 復旧コードを送っているあいだに、問い合わせで承認を受け取った（トークンは `api` に入っている）。 */
+  approvedByPoll: boolean;
 };
 
 type Revocation = { entry: PendingRevocation; accessToken: string; persist: boolean };
@@ -227,6 +236,17 @@ export function describeError(err: unknown, context: "login" | "other" = "other"
   }
   if (err instanceof TypeError) return "サーバに接続できません。";
   return "エラーが発生しました。";
+}
+
+/** 表示してよい URL（http・https で、制御文字の無いもの）。でなければ `null`。 */
+function displayableUrl(url: string | null): string | null {
+  if (url === null || [...url].some((c) => c.charCodeAt(0) <= 0x20 || c.charCodeAt(0) === 0x7f)) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
 }
 
 export class Controller {
@@ -321,7 +341,12 @@ export class Controller {
       await this.openKnown(this.account);
       this.api = this.makeApi(this.account);
     }
-    const s = await session.get([SESSION_UNLOCK, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE]);
+    const s = await session.get([SESSION_UNLOCK, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_APPROVAL]);
+    // 承認を待っているあいだに service worker が止まった。導出した鍵は持ち越せないので、取りやめたと知らせる。
+    if (s[SESSION_APPROVAL] !== undefined) {
+      await session.remove([SESSION_APPROVAL]);
+      this.addNotice(APPROVAL_INTERRUPTED);
+    }
     const unlock = parseUnlock(s[SESSION_UNLOCK]);
     const lastActiveAt = typeof s[SESSION_LAST_ACTIVE] === "number" ? s[SESSION_LAST_ACTIVE] : 0;
     const account = this.account;
@@ -758,6 +783,7 @@ export class Controller {
             canOpen:
               approving.pending.verification_uri_complete !== null &&
               isApprovalPage(approving.signIn.serverUrl, approving.pending.verification_uri_complete),
+            pageUrl: displayableUrl(approving.pending.verification_uri),
           }
         : null,
       serverUrl: account?.serverUrl ?? null,
@@ -960,12 +986,17 @@ export class Controller {
       signIn,
       pending,
       startedAt: this.platform.now(),
-      interval: Math.min(Math.max(pending.interval, 1), MAX_APPROVAL_INTERVAL_SECS),
+      interval: Number.isFinite(pending.interval)
+        ? Math.min(Math.max(pending.interval, 1), MAX_APPROVAL_INTERVAL_SECS)
+        : DEFAULT_APPROVAL_INTERVAL_SECS,
       timer: null,
       recovering: false,
       completing: false,
+      approvedByPoll: false,
     };
     this.approving = approving;
+    // 待っていることの印（service worker が止まって起き直したときに、取りやめたと知らせるため）。
+    await this.platform.session.set({ [SESSION_APPROVAL]: this.platform.now() }).catch(() => undefined);
     await this.openApproval();
     this.scheduleApproval(approving);
   }
@@ -1003,8 +1034,14 @@ export class Controller {
       outcome = "pending";
     }
     if (outcome === "approved") {
+      if (approving.recovering) {
+        // 復旧コードの処理が、410 を受けたあとにこの承認で続きを行う。
+        approving.approvedByPoll = true;
+        return;
+      }
       await this.enqueue(() => this.completeApproval(approving)).catch((err: unknown) => {
-        this.addNotice(describeError(err, "login"));
+        // 利用者が取りやめた・ロックした（`Cancelled`）なら、知らせは出さない。
+        if (!(err instanceof Cancelled)) this.addNotice(describeError(err, "login"));
       });
       return;
     }
@@ -1050,6 +1087,11 @@ export class Controller {
       await approving.signIn.api.recoveryLogin(approving.pending, trimmed);
     } catch (err) {
       approving.recovering = false;
+      // 送っているあいだに、問い合わせで承認を受け取っていた（保留中のログインはもう無い）。
+      if (approving.approvedByPoll && this.approving === approving) {
+        await this.completeApproval(approving);
+        return;
+      }
       if (err instanceof ApiError && (err.status === 410 || err.status === 429)) {
         this.endApproval(null);
         throw new UserError(err.status === 410 ? APPROVAL_EXPIRED : describeError(err, "login"));
@@ -1067,8 +1109,12 @@ export class Controller {
     if (!approving) return;
     this.approving = null;
     if (approving.timer) clearTimeout(approving.timer);
-    // 続きの処理の途中なら、鍵はその処理が終わってから消す（ロックは世代で、続きの処理に結果を使わせない）。
-    if (approving.completing) return;
+    // 続きの処理の途中なら、世代を進めて結果を使わせない（受け取った普通のセッションは続きの処理が失効させる）。
+    // 鍵は、その処理が終わってから消す。
+    if (approving.completing) {
+      this.epoch += 1;
+      return;
+    }
     approving.signIn.stage.clear();
     approving.signIn.stage.free();
     approving.signIn.secretKey.fill(0);

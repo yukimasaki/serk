@@ -92,9 +92,10 @@ export type View = {
   status: Status;
   /**
    * 2 段階認証の承認を待っているログイン（`approving` のときだけ）。`userCode` は承認の画面に出るコード、
-   * `canOpen` は承認の画面をタブで開けるか（サーバにパスキーの設定が無ければ、復旧コードだけで通る）。
+   * `pageUrl` は承認の画面の URL（サーバにパスキーの設定が無ければ `null` で、復旧コードだけで通る）、
+   * `canOpen` は拡張がその画面をタブで開けるか（ログイン先のサーバと同じオリジンのときだけ）。
    */
-  approval: { userCode: string; canOpen: boolean } | null;
+  approval: { userCode: string; canOpen: boolean; pageUrl: string | null } | null;
   serverUrl: string | null;
   email: string | null;
   secretKeyStored: boolean;
