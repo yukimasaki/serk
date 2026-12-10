@@ -221,6 +221,7 @@ fn login_after_an_email_change_keeps_the_key_names() {
             device_name: None,
             no_agent: true,
             timeout: 300,
+            recovery_code: false,
         },
     )
     .unwrap();
