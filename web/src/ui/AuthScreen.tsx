@@ -5,6 +5,16 @@ import { Card } from "@/components/m3e/card";
 import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
 import { ApiError, type ApiClient } from "../api/client";
+import {
+  FORGET_FAILED,
+  forgetDeviceAccount,
+  forgetPrompt,
+  getDeviceAccount,
+  isDeviceAccount,
+  saveDeviceAccount,
+  savedSecretKey,
+  useDeviceAccount,
+} from "../lib/deviceAccount";
 import { loadWasm } from "../wasm";
 import {
   VaultSession,
@@ -15,6 +25,7 @@ import {
   newSecretKey,
   registerAccount,
   RegistrationNotSentError,
+  UserError,
 } from "../vault/session";
 import { CopyButton } from "./CopyButton";
 import { PrintCancelledError, PrintNotOpenedError, printEmergencyKit } from "./EmergencyKit";
@@ -28,7 +39,8 @@ export function AuthScreen({
 }: {
   api: ApiClient;
   notice: string | null;
-  onLogin: (session: VaultSession) => void;
+  /** `afterLogin` はログインの直後に Vault の画面で出すエラー。 */
+  onLogin: (session: VaultSession, afterLogin?: string) => void;
 }) {
   const [mode, setMode] = useState<Mode>("login");
   const [email, setEmail] = useState("");
@@ -42,6 +54,7 @@ export function AuthScreen({
           email={email}
           onEmailChange={setEmail}
           onLogin={onLogin}
+          showForm={registered}
           onSwitch={() => {
             setRegistered(false);
             setMode("register");
@@ -130,51 +143,154 @@ function LoginForm({
   email,
   onEmailChange,
   onLogin,
+  showForm,
   onSwitch,
   messages,
 }: {
   api: ApiClient;
   email: string;
   onEmailChange: (email: string) => void;
-  onLogin: (session: VaultSession) => void;
+  onLogin: (session: VaultSession, afterLogin?: string) => void;
+  /** 保存したアカウントがあっても、3 つとも入力させる（登録の直後。登録したアカウントでログインするため）。 */
+  showForm: boolean;
   onSwitch: () => void;
   messages?: ReactNode;
 }) {
+  const saved = useDeviceAccount();
+  /**
+   * マスターパスワードだけで入るアカウント（保存したアカウントのメールアドレス）。`null` なら 3 つとも入力させる。
+   * 画面を開いたときと［戻る］を押したときに決め、ほかのタブで保存が変わっても入力中のログイン先を変えない。
+   * 利用者が［別のアカウントでログイン］を選んだときと、登録の直後は `null`。
+   */
+  const [pinned, setPinned] = useState<string | null>(() => (showForm ? null : (saved?.email ?? null)));
+  const quick = pinned !== null;
+  /** 表示中のアカウントの Secret Key が今も保存されているか（ほかのタブで消されたら、同じアカウントのまま入力させる）。 */
+  const keySaved = pinned !== null && isDeviceAccount(saved, pinned);
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
+  const [remember, setRemember] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleId = useId();
+  const rememberId = useId();
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    // 今の保存を読み、確かめる文と書く直前の照合に同じ値を使う（ログインのあいだや確かめのあいだに
+    // ほかのタブで変わったら、上書きしない）。
+    const expected = getDeviceAccount()?.email ?? null;
+    // ほかのアカウントを保存していれば、置き換える前に確かめる（保存を消すのは利用者が選んだときだけ）。
+    if (!quick && remember && expected !== null && !isDeviceAccount({ email: expected }, email)) {
+      if (!window.confirm(`${expected} の Secret Key をこの端末から削除し、${email.trim()} を保存しますか？`)) return;
+    }
     setBusy(true);
     setError(null);
     try {
+      await loadWasm();
+      const loginEmail = pinned ?? email.trim();
+      const key = keySaved ? savedSecretKey(pinned) : secretKey;
+      if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
-      const session = await VaultSession.login(api, email.trim(), password, secretKey);
+      const session = await VaultSession.login(api, loginEmail, password, key);
+      const stored = !quick && remember ? await saveDeviceAccount(loginEmail, key, expected) : "saved";
       setPassword("");
       setSecretKey("");
-      onLogin(session);
+      onLogin(
+        session,
+        stored === "failed"
+          ? "この端末に保存できませんでした。"
+          : stored === "changed"
+            ? "ほかのタブで別のアカウントが保存されたため、この端末に保存しませんでした。"
+            : undefined,
+      );
     } catch (err) {
       setError(describeAuthError(err));
       setBusy(false);
     }
   };
 
+  const switchAccount = () => {
+    setPinned(null);
+    setPassword("");
+    setError(null);
+  };
+
+  /** マスターパスワードが分からない・サーバにつながらないときでも、保存を消せるようにする。 */
+  const forgetSaved = async () => {
+    if (pinned === null || !window.confirm(forgetPrompt(pinned))) return;
+    const result = await forgetDeviceAccount(pinned);
+    if (result === "failed") {
+      setError(FORGET_FAILED);
+      return;
+    }
+    setPinned(null);
+    setPassword("");
+    setError(null);
+  };
+
+  const backToSaved = () => {
+    if (!saved) return;
+    setPinned(saved.email);
+    setPassword("");
+    setSecretKey("");
+    setRemember(false);
+    setError(null);
+  };
+
   return (
     <form className={formClass} onSubmit={submit} aria-labelledby={titleId}>
       <FormTitle id={titleId}>ログイン</FormTitle>
       {messages}
-      <EmailInput value={email} onChange={onEmailChange} />
+      {/* ログインの処理中は、入力・保存の選択・画面の切り替えを止める（送信したときの値で進むため）。 */}
+      <fieldset disabled={busy} className="contents">
+      {quick ? (
+        <AccountBadge email={pinned} />
+      ) : (
+        <EmailInput value={email} onChange={onEmailChange} />
+      )}
       <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
-      <SecretKeyInput value={secretKey} onChange={setSecretKey} />
+      {!keySaved && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
+      {!quick && (
+        <>
+          <label htmlFor={rememberId} className="flex cursor-pointer items-center gap-4 py-2 pl-[11px] text-body-large">
+            <Checkbox
+              id={rememberId}
+              checked={remember}
+              disabled={busy}
+              onCheckedChange={(checked) => {
+                if (!busy) setRemember(checked);
+              }}
+            />
+            この端末に保存
+          </label>
+        </>
+      )}
+      </fieldset>
       {error && <ErrorMessage>{error}</ErrorMessage>}
       <FormActions
         alt={
-          <Button type="button" variant="text" onClick={onSwitch}>
-            アカウントを作成
-          </Button>
+          <div className="flex flex-wrap justify-center gap-2">
+            {quick && (
+              <>
+                <Button type="button" variant="text" disabled={busy} onClick={switchAccount}>
+                  別のアカウントでログイン
+                </Button>
+                {keySaved && (
+                  <Button type="button" variant="text" disabled={busy} onClick={() => void forgetSaved()}>
+                    この端末から削除
+                  </Button>
+                )}
+              </>
+            )}
+            {saved !== null && !quick && (
+              <Button type="button" variant="text" disabled={busy} onClick={backToSaved}>
+                戻る
+              </Button>
+            )}
+            <Button type="button" variant="text" disabled={busy} onClick={onSwitch}>
+              アカウントを作成
+            </Button>
+          </div>
         }
       >
         <Button type="submit" className="w-full" disabled={busy}>
@@ -182,6 +298,21 @@ function LoginForm({
         </Button>
       </FormActions>
     </form>
+  );
+}
+
+/** 保存したアカウント・ロック中のアカウントの表示（頭文字とメールアドレス）。 */
+function AccountBadge({ email }: { email: string }) {
+  return (
+    <div className="mb-2 flex items-center gap-3">
+      <span
+        aria-hidden="true"
+        className="grid size-10 shrink-0 place-items-center rounded-full bg-primary-container text-title-medium text-on-primary-container uppercase"
+      >
+        {email.slice(0, 1)}
+      </span>
+      <span className="min-w-0 truncate text-title-medium">{email}</span>
+    </div>
   );
 }
 
@@ -512,6 +643,11 @@ function RegisterFlow({
 
 export function UnlockScreen({ session, onLogout }: { session: VaultSession; onLogout: () => void }) {
   const { lockReason } = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  /** 利用者が［Secret Key を入力］を選んだ（保存した Secret Key が古いときなど。保存は消さない）。 */
+  const [manualKey, setManualKey] = useState(false);
+  // この端末に保存したアカウントなら、Secret Key を聞かない。
+  const saved = useDeviceAccount();
+  const keySaved = !manualKey && isDeviceAccount(saved, session.email);
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -523,7 +659,10 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
     setBusy(true);
     setError(null);
     try {
-      await session.unlock(password, secretKey);
+      await loadWasm();
+      const key = keySaved ? savedSecretKey(session.email) : secretKey;
+      if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
+      await session.unlock(password, key);
     } catch (err) {
       setError(describeAuthError(err));
       setBusy(false);
@@ -536,24 +675,31 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
         <h1 id={titleId} className="sr-only">
           ロック中
         </h1>
-        <div className="mb-2 flex items-center gap-3">
-          <span
-            aria-hidden="true"
-            className="grid size-10 shrink-0 place-items-center rounded-full bg-primary-container text-title-medium text-on-primary-container uppercase"
-          >
-            {session.email.slice(0, 1)}
-          </span>
-          <span className="min-w-0 truncate text-title-medium">{session.email}</span>
-        </div>
+        <AccountBadge email={session.email} />
         {lockReason && <InfoMessage>{lockReason}</InfoMessage>}
         <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
-        <SecretKeyInput value={secretKey} onChange={setSecretKey} />
+        {!keySaved && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
         {error && <ErrorMessage>{error}</ErrorMessage>}
         <FormActions
           alt={
-            <Button type="button" variant="text" onClick={onLogout}>
-              ログアウト
-            </Button>
+            <div className="flex flex-wrap justify-center gap-2">
+              {keySaved && (
+                <Button
+                  type="button"
+                  variant="text"
+                  disabled={busy}
+                  onClick={() => {
+                    setManualKey(true);
+                    setError(null);
+                  }}
+                >
+                  Secret Key を入力
+                </Button>
+              )}
+              <Button type="button" variant="text" onClick={onLogout}>
+                ログアウト
+              </Button>
+            </div>
           }
         >
           <Button type="submit" className="w-full" disabled={busy}>

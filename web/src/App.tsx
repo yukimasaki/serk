@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ApiClient } from "./api/client";
 import { clipboardGuard } from "./lib/clipboard";
 import { watchIdle } from "./lib/idle";
@@ -13,6 +13,8 @@ export function App() {
   const api = useMemo(() => new ApiClient(), []);
   const [session, setSession] = useState<VaultSession | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const clearLoginNotice = useCallback(() => setLoginNotice(null), []);
 
   useEffect(
     () =>
@@ -28,13 +30,14 @@ export function App() {
   return (
     <>
       {session ? (
-        <SignedIn session={session} onLogout={() => setSession(null)} />
+        <SignedIn session={session} loginNotice={loginNotice} onLoginNoticeShown={clearLoginNotice} onLogout={() => setSession(null)} />
       ) : (
         <AuthScreen
           api={api}
           notice={notice}
-          onLogin={(s) => {
+          onLogin={(s, afterLogin) => {
             setNotice(null);
+            setLoginNotice(afterLogin ?? null);
             setSession(s);
           }}
         />
@@ -44,7 +47,18 @@ export function App() {
   );
 }
 
-function SignedIn({ session, onLogout }: { session: VaultSession; onLogout: () => void }) {
+function SignedIn({
+  session,
+  loginNotice,
+  onLoginNoticeShown,
+  onLogout,
+}: {
+  session: VaultSession;
+  loginNotice: string | null;
+  /** Vault の画面を閉じた（ロックした）ら呼ぶ。ログインの直後の知らせを、ロックの解除で出し直さない。 */
+  onLoginNoticeShown: () => void;
+  onLogout: () => void;
+}) {
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const { autoLockMinutes } = useSettings();
 
@@ -53,6 +67,11 @@ function SignedIn({ session, onLogout }: { session: VaultSession; onLogout: () =
     if (snapshot.locked) return;
     return watchIdle({ timeoutMs: autoLockMinutes * 60_000, onIdle: () => session.lock() });
   }, [session, snapshot.locked, autoLockMinutes]);
+
+  useEffect(() => {
+    if (snapshot.locked) return;
+    return onLoginNoticeShown;
+  }, [snapshot.locked, onLoginNoticeShown]);
 
   // ロックしたら、コピーした値をその場でクリップボードから消し、印刷中の緊急キット（Secret Key）も
   // 印刷の画面を閉じるのを待たずに取り除く。ログアウト（この画面を離れる）でも取り除く。
@@ -72,5 +91,5 @@ function SignedIn({ session, onLogout }: { session: VaultSession; onLogout: () =
   if (snapshot.locked) {
     return <UnlockScreen session={session} onLogout={logout} />;
   }
-  return <VaultScreen session={session} snapshot={snapshot} onLogout={logout} />;
+  return <VaultScreen session={session} snapshot={snapshot} onLogout={logout} initialNotice={loginNotice} />;
 }

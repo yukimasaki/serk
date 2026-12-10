@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEven
 import { Button } from "@/components/m3e/button";
 import { NativeSelect, NativeSelectOption } from "@/components/m3e/native-select";
 import { clipboardGuard, clipboardReadPermission } from "../lib/clipboard";
+import { FORGET_FAILED, forgetDeviceAccount, forgetPrompt, useDeviceAccount } from "../lib/deviceAccount";
 import { AUTO_LOCK_CHOICES, CLIPBOARD_CLEAR_CHOICES, updateSettings, useSettings } from "../lib/settings";
 import { UserError, describeAuthError, normalizeSecretKey, type VaultSession } from "../vault/session";
 import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
@@ -95,6 +96,7 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
         </SettingsRow>
         <ClipboardReadRow />
         <EmergencyKitRow session={session} />
+        <DeviceAccountRow />
         <SettingsRow label="ライセンス">
           {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
           <a
@@ -108,6 +110,47 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
         </SettingsRow>
       </div>
     </section>
+  );
+}
+
+/**
+ * この端末に保存したアカウント（メールアドレスと Secret Key）。保存していなければ出さない。
+ * 消すのはこの操作だけで、ログアウトでは消さない。
+ */
+function DeviceAccountRow() {
+  const saved = useDeviceAccount();
+  const labelId = useId();
+  /** 削除できなかったアカウント。保存を読めなくなっても、行を残して知らせる。 */
+  const [failedEmail, setFailedEmail] = useState<string | null>(null);
+  const email = saved?.email ?? failedEmail;
+  if (email === null) return null;
+  const failed = failedEmail !== null;
+
+  const forget = async () => {
+    if (!window.confirm(forgetPrompt(email))) return;
+    // 確認のあいだにほかのタブで別のアカウントを保存していたら、消さない（行の表示が新しいアカウントに変わる）。
+    setFailedEmail((await forgetDeviceAccount(email)) === "failed" ? email : null);
+  };
+
+  return (
+    <SettingsRow
+      label="この端末に保存"
+      labelId={labelId}
+      note={
+        <>
+          {email}
+          {failed && (
+            <span role="alert" className="block text-error">
+              {FORGET_FAILED}
+            </span>
+          )}
+        </>
+      }
+    >
+      <Button variant="tonal" size="sm" aria-describedby={labelId} onClick={() => void forget()}>
+        削除
+      </Button>
+    </SettingsRow>
   );
 }
 
@@ -153,8 +196,9 @@ function ClipboardReadRow() {
 }
 
 /**
- * 緊急キットの印刷。WebUI は Secret Key を保存していないので、マスターパスワードと Secret Key を
- * 入力させ、このアカウントのものだと手元で確かめてから印刷する（ADR 0016 の 4-1）。
+ * 緊急キットの印刷。マスターパスワードと Secret Key を入力させ、このアカウントのものだと手元で
+ * 確かめてから印刷する（ADR 0016 の 4-1）。この端末に Secret Key を保存していても、保存した値は使わない
+ * （取り違えた値を紙に写さないため）。
  */
 function EmergencyKitRow({ session }: { session: VaultSession }) {
   const labelId = useId();
