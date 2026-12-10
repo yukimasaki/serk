@@ -99,7 +99,7 @@ impl SecretKey {
                 }
                 // 変更前の WebUI は入力全体に `toUpperCase()` をかけてから読んでいたので、同じ大文字化を
                 // してから読む（`ß` は 2 文字の `SS` になる）。
-                let mut buf = [0u8; 4];
+                let mut buf = Zeroizing::new([0u8; 4]);
                 for upper in uppercase(c, &mut buf).chars() {
                     let v = decode_upper(upper).ok_or(Error::MalformedSecretKey)?;
                     count += 1;
@@ -169,11 +169,22 @@ fn take_recovery_prefix(chars: &mut impl Iterator<Item = char>) -> bool {
     })
 }
 
-/// 区切りを除くと 28 文字で、先頭が `RK` かを判定する（ADR 0018 の 1）。
+/// 区切りを除き、読み取りと同じ大文字化をすると 28 文字で、先頭が `RK` かを判定する（ADR 0018 の 1）。
 /// 26 文字の Secret Key は、同じ 2 文字から始まっても復旧キーとして扱わない。
 pub fn has_recovery_key_format(chars: impl IntoIterator<Item = char>) -> bool {
     let mut chars = chars.into_iter().filter(|c| !is_separator(*c));
-    take_recovery_prefix(&mut chars) && chars.take(SECRET_KEY_CHARS + 1).count() == SECRET_KEY_CHARS
+    if !take_recovery_prefix(&mut chars) {
+        return false;
+    }
+    let mut count = 0;
+    let mut buf = Zeroizing::new([0u8; 4]);
+    for c in chars {
+        count += uppercase(c, &mut buf).chars().count();
+        if count > SECRET_KEY_CHARS {
+            return false;
+        }
+    }
+    count == SECRET_KEY_CHARS
 }
 
 impl RecoveryKey {
