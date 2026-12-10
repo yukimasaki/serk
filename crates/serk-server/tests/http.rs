@@ -146,14 +146,7 @@ fn assert_common_security_headers(h: &axum::http::HeaderMap) {
 /// WebUI の画面（SPA の route と静的ファイル）に、WebUI の CSP とほかのセキュリティヘッダーが付く（#191）。
 #[tokio::test]
 async fn web_responses_carry_security_headers() {
-    // 存在しない静的ファイルも SPA のフォールバックで index.html になる。Worker のスクリプトの
-    // 応答にも同じ CSP（'wasm-unsafe-eval'）が付くことを、`/assets/` の URL でも確かめる
-    for path in [
-        "/",
-        "/vaults/abc",
-        "/login/approve",
-        "/assets/keyring.worker.js",
-    ] {
+    for path in ["/", "/vaults/abc", "/login/approve"] {
         let (status, h) = headers_of(Request::get(path).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         assert_common_security_headers(&h);
@@ -196,4 +189,46 @@ async fn api_responses_carry_security_headers() {
             "{uri} {status}"
         );
     }
+}
+
+/// 静的ファイル（JavaScript）の応答にも WebUI の CSP が付く（#191）。鍵を持つ Worker は、自分の
+/// スクリプトの応答の CSP で動くので、`'wasm-unsafe-eval'` が無いと WASM を読めない。
+/// ビルドの出力はハッシュ付きの名前で、未ビルドでもテストを通すため、同じ層を掛けた route で確かめる。
+#[tokio::test]
+async fn static_script_responses_carry_web_csp() {
+    let app = axum::Router::new()
+        .route(
+            "/assets/keyring.worker-abc123.js",
+            axum::routing::get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    "self.onmessage=null;",
+                )
+            }),
+        )
+        .layer(axum::middleware::from_fn(
+            serk_server::security_headers::add,
+        ));
+    let res = app
+        .oneshot(
+            Request::get("/assets/keyring.worker-abc123.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let h = res.headers();
+    assert_eq!(h["content-type"], "text/javascript");
+    assert_common_security_headers(h);
+    assert_eq!(
+        h["content-security-policy"],
+        serk_server::security_headers::WEB_CSP
+    );
+    assert!(
+        h["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self' 'wasm-unsafe-eval'")
+    );
 }

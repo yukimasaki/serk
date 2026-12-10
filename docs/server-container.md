@@ -59,8 +59,9 @@ serk-server は、すべての応答に `Content-Security-Policy`（埋め込み
 - **HSTS**：`Strict-Transport-Security: max-age=31536000; includeSubDomains`。一度 HTTPS で開いたブラウザが、以後 HTTP で
   つながないようにする（WebUI はブラウザの中で復号するので、平文の HTTP で画面を差し替えられると守れない）。
   同じドメインの下に HTTP だけのサービスがあるなら、`includeSubDomains` を外す
-- **接続のタイムアウト**：ヘッダーと本文を読む時間と、何も送らない接続を閉じるまでの時間を、数十秒に絞る。
-  serk-server は要求を読む時間を区切らないので、ゆっくり送る接続を多く張られると、待ち受けを使い切られる
+- **接続のタイムアウトと、要求を読み切ってから転送すること**：serk-server は要求を読む時間を区切らないので、
+  ゆっくり送る接続がそのまま届くと、待ち受けを使い切られる。プロキシで、要求のヘッダーと本文を読む時間と、
+  何も送らない接続を閉じるまでの時間を数十秒に絞り、本文を読み切ってから serk-server に転送する
 
 Caddy の例：
 
@@ -81,6 +82,8 @@ serk.example.com {
 }
 ```
 
+Caddy の `read_header` と `read_body` は、ヘッダーと本文のそれぞれを読み切るまでの時間の上限になる。
+
 nginx の例（`server` の中）：
 
 ```nginx
@@ -89,7 +92,16 @@ client_header_timeout 10s;
 client_body_timeout 30s;
 keepalive_timeout 60s;
 send_timeout 30s;
+proxy_request_buffering on;   # 既定。本文を読み切ってから serk-server に送る
+
+location / {
+	proxy_pass http://serk:8080;
+}
 ```
+
+nginx の `client_header_timeout`・`client_body_timeout` は、続けて読むあいだの無通信の時間の上限で、本文全体を読む時間の上限ではない。
+少しずつ送り続ける接続は 30 秒を超えて nginx に残る。`proxy_request_buffering on`（既定）なら、その接続は nginx の中で止まり、
+serk-server の待ち受けは使われない。nginx 自身の接続を守るには、`limit_conn` で接続元ごとの同時の接続の数を絞る。
 
 Cloudflare Tunnel で出すときは、Cloudflare の SSL/TLS の設定で HSTS を有効にする。
 
