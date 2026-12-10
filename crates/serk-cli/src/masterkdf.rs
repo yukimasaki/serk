@@ -6,14 +6,20 @@
 //! - 世代ごとの Master Key は [`Masters`] にまとめ、Vault ごとに新しい世代から順に試し、どれでも
 //!   取り出せなければ候補を試す（6-1）
 //! - サーバの今の値は [`reconcile`] で取り込む。手元に控えた値より古い世代・低いコストは断る
+//! - 鍵の階層の版 2（ADR 0017 の 1）の世代では、Vault Key は Account Key でラップしてある。
+//!   [`Masters`] は、その世代の Master Key で `kdf_known` に控えた Account Key を開いて持ち、Vault Key を
+//!   包む鍵（[`WrapKey`]）として、版 1 の世代は Master Key、版 2 の世代は Account Key を返す
 
 use anyhow::Context as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serk_core::{FirstStage, KdfCost, KdfCostRange, MasterKdfParams, MasterKey};
+use serk_core::{
+    AccountKey, Envelope, FirstStage, KdfCost, KdfCostRange, MasterKdfParams, MasterKey,
+    SymmetricKey,
+};
 use zeroize::Zeroizing;
 
-use crate::api::MasterKdfState;
+use crate::api::{AccountKeyRewrap, MasterKdfState, WrapBinding};
 use crate::state::{Account, Home, KdfCandidate, KnownMasterKdf, MasterKdfDto};
 
 /// テストだけで使う下限（テストのサーバと同じく、Argon2id を最小のコストにして速くする）。
@@ -122,10 +128,88 @@ fn source_of(account: &Account) -> (Vec<KnownMasterKdf>, Option<KdfCandidate>) {
     (account.known_generations(), account.kdf_candidate.clone())
 }
 
-/// 世代ごとの Master Key（新しい世代から順に。最後に候補）。
+/// Vault Key を包む鍵（ADR 0017 の 1）。版 1 の世代は Master Key、版 2 の世代は Account Key。
+///
+/// どちらでも AEAD と AAD（`record_kind = vault-key`、`vault_id`、鍵の世代）は同じで、どの鍵で
+/// 包んだかはアカウントの版で決まる。Master Key の型に Account Key を入れないよう、別の型で持つ。
+#[derive(Clone, Copy)]
+pub enum WrapKey<'a> {
+    /// 版 1：Master Key（世代）。
+    Master { generation: i64, key: &'a MasterKey },
+    /// 版 2：Account Key（ID）。
+    Account { id: &'a str, key: &'a AccountKey },
+}
+
+impl WrapKey<'_> {
+    /// Vault Key を包む。
+    pub fn wrap_vault_key(
+        &self,
+        vault_id: &str,
+        key_epoch: u64,
+        vault_key: &SymmetricKey,
+    ) -> anyhow::Result<Envelope> {
+        match self {
+            Self::Master { key, .. } => {
+                serk_core::wrap_vault_key(key, vault_id, key_epoch, vault_key)
+            }
+            Self::Account { key, .. } => {
+                serk_core::wrap_vault_key_with_account_key(key, vault_id, key_epoch, vault_key)
+            }
+        }
+        .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// 包んだ Vault Key を開く。鍵・AAD・暗号文のどれかが違えば [`serk_core::Error::Decryption`]。
+    pub fn unwrap_vault_key(
+        &self,
+        vault_id: &str,
+        key_epoch: u64,
+        wrapped: &Envelope,
+    ) -> serk_core::Result<SymmetricKey> {
+        match self {
+            Self::Master { key, .. } => {
+                serk_core::unwrap_vault_key(key, vault_id, key_epoch, wrapped)
+            }
+            Self::Account { key, .. } => {
+                serk_core::unwrap_vault_key_with_account_key(key, vault_id, key_epoch, wrapped)
+            }
+        }
+    }
+
+    /// Vault Key のラップを書く要求に付ける印（版 1 は世代、版 2 は Account Key の ID）。
+    pub fn binding(&self) -> WrapBinding {
+        match self {
+            Self::Master { generation, .. } => WrapBinding::Master {
+                generation: *generation,
+            },
+            Self::Account { id, .. } => WrapBinding::Account {
+                account_key_id: (*id).to_owned(),
+            },
+        }
+    }
+}
+
+/// 1 つの世代の Account Key（版 2 の世代だけ）。
+enum AccountSlot {
+    /// 版 1 の世代（Vault Key は Master Key で包む）。
+    None,
+    /// 版 2 の世代で、その世代の Master Key で開いた Account Key と ID。
+    Opened(String, AccountKey),
+    /// 版 2 の世代だが、控えた Account Key をその世代の Master Key で開けなかった（パスワードが違う、
+    /// 控えが壊れている）。Vault Key を包む鍵には使わない。
+    Unopened,
+}
+
+struct Entry {
+    /// 世代（候補なら `None`）。
+    generation: Option<i64>,
+    master: MasterKey,
+    account: AccountSlot,
+}
+
+/// 世代ごとの Master Key（新しい世代から順に。最後に候補）と、版 2 の世代の Account Key。
 pub struct Masters {
-    /// 世代（候補なら `None`）と鍵。
-    keys: Vec<(Option<i64>, MasterKey)>,
+    keys: Vec<Entry>,
     /// 導出に使った `kdf_known` と候補（[`Masters::derive`] で作ったときだけ）。
     source: Option<Box<(Vec<KnownMasterKdf>, Option<KdfCandidate>)>>,
 }
@@ -134,28 +218,39 @@ pub struct Masters {
 const MAGIC: &[u8; 4] = b"SMK2";
 
 impl Masters {
-    /// 1 つの世代だけ。
+    /// 1 つの世代だけ（版 1）。
     pub fn single(generation: i64, key: MasterKey) -> Self {
         Self {
-            keys: vec![(Some(generation), key)],
+            keys: vec![Entry {
+                generation: Some(generation),
+                master: key,
+                account: AccountSlot::None,
+            }],
             source: None,
         }
     }
 
-    /// `account` の `kdf_known` の各世代と候補の Master Key を作る。
+    /// `account` の `kdf_known` の各世代と候補の Master Key を作り、版 2 の世代の Account Key を開く。
     pub fn derive(first: &FirstStage, account: &Account) -> anyhow::Result<Self> {
         let known = account.known_generations();
         // 鍵を入れる前に要る容量を取る（伸ばすときの再確保で、移動前の領域に鍵を残さない）。
         let mut keys =
             Vec::with_capacity(known.len() + usize::from(account.kdf_candidate.is_some()));
-        for k in known {
-            keys.push((
-                Some(k.generation),
-                master_for(first, k.master_kdf.as_ref())?,
-            ));
+        for k in &known {
+            let master = master_for(first, k.master_kdf.as_ref())?;
+            let account = open_account_key(&master, k)?;
+            keys.push(Entry {
+                generation: Some(k.generation),
+                master,
+                account,
+            });
         }
         if let Some(c) = &account.kdf_candidate {
-            keys.push((None, master_for(first, Some(&c.master_kdf))?));
+            keys.push(Entry {
+                generation: None,
+                master: master_for(first, Some(&c.master_kdf))?,
+                account: AccountSlot::None,
+            });
         }
         Ok(Self {
             keys,
@@ -163,37 +258,107 @@ impl Masters {
         })
     }
 
+    /// 鍵束から読んだ組（[`Masters::decode`]）に、`account` の `kdf_known` に控えた版 2 の世代の
+    /// Account Key を開いて足す。鍵束に無い世代は、控えがあっても足さない。
+    pub fn with_account_keys(mut self, account: &Account) -> anyhow::Result<Self> {
+        let known = account.known_generations();
+        for e in &mut self.keys {
+            let Some(g) = e.generation else { continue };
+            e.account = match known.iter().find(|k| k.generation == g) {
+                Some(k) => open_account_key(&e.master, k)?,
+                None => AccountSlot::None,
+            };
+        }
+        Ok(self)
+    }
+
     /// `account` の `kdf_known` と候補から導出したものか（同じなら導出し直さなくてよい）。
     pub fn derived_from(&self, account: &Account) -> bool {
         self.source.as_deref() == Some(&source_of(account))
     }
 
-    /// 試す順の Master Key。
-    pub fn iter(&self) -> impl Iterator<Item = &MasterKey> {
-        self.keys.iter().map(|(_, k)| k)
+    /// 新しい世代の鍵を先頭に足す（パスワードの変更で、古い世代は古いパスワードから、新しい世代は
+    /// 新しいパスワードから導出した組を作るため。ADR 0016 の 2-6）。版 2 のアカウントでは、その世代の
+    /// Account Key と ID も渡す。導出の元は持たない。
+    pub fn with_newer(
+        mut self,
+        generation: i64,
+        key: MasterKey,
+        account: Option<(String, AccountKey)>,
+    ) -> Self {
+        self.keys.insert(
+            0,
+            Entry {
+                generation: Some(generation),
+                master: key,
+                account: match account {
+                    Some((id, key)) => AccountSlot::Opened(id, key),
+                    None => AccountSlot::None,
+                },
+            },
+        );
+        self.source = None;
+        self
+    }
+
+    /// Vault Key を開くときに試す順の、Vault Key を包む鍵（新しい世代から。最後に候補）。版 2 の世代は
+    /// Account Key、版 1 の世代と候補は Master Key。候補の `generation` は -1（候補の鍵は書き込みには
+    /// 使わない）。
+    ///
+    /// 版 2 の控えがあるのに Account Key を開けなかった世代は、その世代の Master Key を試す。サーバの
+    /// 不具合や改ざんで、版 1 の世代に開けない版 2 の控えが入っても、手元のキャッシュ（Master Key で
+    /// ラップした Vault Key）を開けなくならないように。
+    pub fn wrap_keys(&self) -> impl Iterator<Item = WrapKey<'_>> {
+        self.keys.iter().map(|e| match &e.account {
+            AccountSlot::Opened(id, key) => WrapKey::Account { id, key },
+            AccountSlot::None | AccountSlot::Unopened => WrapKey::Master {
+                generation: e.generation.unwrap_or(-1),
+                key: &e.master,
+            },
+        })
+    }
+
+    /// その世代で Vault Key を包む鍵（書き込み用。候補は含めない）。その世代が無ければ `None`、版 2 の
+    /// 世代で Account Key を開けていなければエラー。
+    pub fn wrap_key(&self, generation: i64) -> anyhow::Result<Option<WrapKey<'_>>> {
+        let Some(e) = self.keys.iter().find(|e| e.generation == Some(generation)) else {
+            return Ok(None);
+        };
+        match &e.account {
+            AccountSlot::None => Ok(Some(WrapKey::Master {
+                generation,
+                key: &e.master,
+            })),
+            AccountSlot::Opened(id, key) => Ok(Some(WrapKey::Account { id, key })),
+            AccountSlot::Unopened => Err(anyhow::anyhow!(
+                "Account Key を開けません（マスターパスワードか Secret Key が違うか、account.json の控えが壊れています）"
+            )),
+        }
     }
 
     /// その世代の Master Key（候補は含めない）。
     pub fn get(&self, generation: i64) -> Option<&MasterKey> {
         self.keys
             .iter()
-            .find(|(g, _)| *g == Some(generation))
-            .map(|(_, k)| k)
+            .find(|e| e.generation == Some(generation))
+            .map(|e| &e.master)
     }
 
     /// 鍵束に置く形（`SMK2`、続けて 1 つごとに「世代あり 1 / 候補 0」の 1 バイト・世代 8 バイト・鍵 32 バイト）。
+    /// Account Key は置かない（読むときに `account.json` の控えから開き直す。[`Masters::with_account_keys`]）。
     pub fn encode(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(4 + self.keys.len() * 41));
         out.extend_from_slice(MAGIC);
-        for (g, k) in &self.keys {
-            out.push(u8::from(g.is_some()));
-            out.extend_from_slice(&g.unwrap_or(0).to_be_bytes());
-            out.extend_from_slice(k.as_bytes());
+        for e in &self.keys {
+            out.push(u8::from(e.generation.is_some()));
+            out.extend_from_slice(&e.generation.unwrap_or(0).to_be_bytes());
+            out.extend_from_slice(e.master.as_bytes());
         }
         out
     }
 
-    /// 鍵束の値を読む。32 バイトだけなら、古い版が置いた v1（世代 0）の Master Key。
+    /// 鍵束の値を読む。32 バイトだけなら、古い版が置いた v1（世代 0）の Master Key。版 2 の世代の
+    /// Account Key は持たないので、[`Masters::with_account_keys`] で足す。
     pub fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
         let bad = || {
             anyhow::anyhow!(
@@ -219,12 +384,81 @@ impl Masters {
                 0 => None,
                 _ => return Err(bad()),
             };
-            keys.push((
+            keys.push(Entry {
                 generation,
-                MasterKey::from_slice(&chunk[9..]).map_err(|_| bad())?,
-            ));
+                master: MasterKey::from_slice(&chunk[9..]).map_err(|_| bad())?,
+                account: AccountSlot::None,
+            });
         }
         Ok(Self { keys, source: None })
+    }
+}
+
+/// `known` が版 2 の世代なら、控えた Account Key をその世代の Master Key で開く。開けなければ
+/// [`AccountSlot::Unopened`]（パスワードの誤りは、Vault Key を開くときの確かめで知らせる）。
+fn open_account_key(master: &MasterKey, known: &KnownMasterKdf) -> anyhow::Result<AccountSlot> {
+    let Some(k) = known.account_key()? else {
+        return Ok(AccountSlot::None);
+    };
+    let Ok(env) = k.wrapped.parse::<Envelope>() else {
+        return Ok(AccountSlot::Unopened);
+    };
+    Ok(
+        match serk_core::unwrap_account_key_with_master(master, k.id, &env) {
+            Ok(key) => AccountSlot::Opened(k.id.to_owned(), key),
+            Err(_) => AccountSlot::Unopened,
+        },
+    )
+}
+
+/// Account Key を `new_master` で包み直し、開き直して元の鍵と一致することを確かめてから返す
+/// （版 2 のパスワードの変更と第 2 段の切り替え。ADR 0017 の 1。サーバは送られたラップが正しいかを
+/// 確かめられないため）。
+pub fn rewrap_account_key(
+    new_master: &MasterKey,
+    id: &str,
+    key: &AccountKey,
+) -> anyhow::Result<AccountKeyRewrap> {
+    let wrapped = serk_core::wrap_account_key_with_master(new_master, id, key)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let back = serk_core::unwrap_account_key_with_master(new_master, id, &wrapped)
+        .map_err(|_| anyhow::anyhow!("包み直した Account Key を取り出せません"))?;
+    anyhow::ensure!(
+        back == *key,
+        "包み直した Account Key が元の鍵と一致しません"
+    );
+    Ok(AccountKeyRewrap {
+        account_key_id: id.to_owned(),
+        wrapped_account_key: wrapped.to_string(),
+    })
+}
+
+/// サーバの応答の鍵の階層を、`account.json` に控える形にする。形が合わなければエラー。
+fn known_of(state: &MasterKdfState) -> anyhow::Result<KnownMasterKdf> {
+    let bad = || anyhow::anyhow!("サーバの応答が不正です（鍵の階層の欄の組が合いません）");
+    match (
+        state.key_hierarchy.unwrap_or(1),
+        state.account_key_id.as_deref(),
+        state.wrapped_account_key.as_deref(),
+        &state.master_kdf,
+    ) {
+        (1, None, None, kdf) => Ok(KnownMasterKdf::v1(state.master_key_generation, kdf.clone())),
+        (2, Some(id), Some(wrapped), Some(kdf)) => {
+            anyhow::ensure!(
+                id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "サーバの応答が不正です（Account Key の ID の形が違います）"
+            );
+            wrapped.parse::<Envelope>().map_err(|_| {
+                anyhow::anyhow!("サーバの応答が不正です（包んだ Account Key の形が違います）")
+            })?;
+            Ok(KnownMasterKdf::v2(
+                state.master_key_generation,
+                kdf.clone(),
+                id.to_owned(),
+                wrapped.to_owned(),
+            ))
+        }
+        _ => Err(bad()),
     }
 }
 
@@ -249,6 +483,7 @@ pub fn reconcile(home: &Home, state: &MasterKdfState) -> anyhow::Result<Account>
             params_of(dto)?;
         }
     }
+    let incoming = known_of(state)?;
     let (account, ()) = home.update_master_kdf(|a| {
         let newest = a.newest_known();
         anyhow::ensure!(
@@ -262,7 +497,38 @@ pub fn reconcile(home: &Home, state: &MasterKdfState) -> anyhow::Result<Account>
                 newest.master_kdf == state.master_kdf,
                 "サーバが返した鍵導出のパラメータが、同じ世代（{generation}）で手元に控えたものと違うので受け付けません"
             );
+            match (newest.account_key()?, incoming.account_key()?) {
+                (None, None) => {}
+                // 版 2 の Account Key を控えていない（版を知らない CLI が書いた `account.json`）。サーバの
+                // 控えを足す。包んだ Account Key は、この世代の Master Key でしか開けない（サーバには作れない）。
+                (None, Some(_)) => {
+                    a.kdf_known = a.known_generations();
+                    if let Some(k) = a.kdf_known.iter_mut().find(|k| k.generation == generation) {
+                        *k = incoming.clone();
+                    }
+                }
+                (Some(mine), Some(theirs)) => anyhow::ensure!(
+                    mine.id == theirs.id,
+                    "サーバが返した Account Key の ID が、同じ世代（{generation}）で手元に控えたものと違うので受け付けません"
+                ),
+                (Some(_), None) => anyhow::bail!(
+                    "サーバが返した鍵の階層が、同じ世代（{generation}）で手元に控えた版 2 から版 1 に戻っているので受け付けません"
+                ),
+            }
         } else {
+            anyhow::ensure!(
+                newest.account_key()?.is_none() || incoming.account_key()?.is_some(),
+                "サーバが鍵の階層を版 2 から版 1 に戻しました。受け付けません"
+            );
+            // 版 2 になったあと Account Key の ID が変わるのは、Account Key の作り直し（ADR 0019）だけで、
+            // まだクライアントは対応していない。世代が進んでも、手元の ID と違う ID は受け付けない
+            // （開けない控えで、手元の Account Key を置き換えない）。
+            if let (Some(mine), Some(theirs)) = (newest.account_key()?, incoming.account_key()?) {
+                anyhow::ensure!(
+                    mine.id == theirs.id,
+                    "サーバが返した Account Key の ID が、手元に控えたものと違うので受け付けません"
+                );
+            }
             if let Some(old) = &newest.master_kdf {
                 let new = state
                     .master_kdf
@@ -282,10 +548,7 @@ pub fn reconcile(home: &Home, state: &MasterKdfState) -> anyhow::Result<Account>
             }
             // 空（v1 だけとみなしていた）なら、v1 の世代を書き出してから足す（キャッシュを開くのに要る）。
             a.kdf_known = a.known_generations();
-            a.kdf_known.push(KnownMasterKdf {
-                generation,
-                master_kdf: state.master_kdf.clone(),
-            });
+            a.kdf_known.push(incoming.clone());
             a.kdf_known
                 .sort_by_key(|x| std::cmp::Reverse(x.generation));
         }
@@ -323,19 +586,23 @@ mod tests {
 
     #[test]
     fn masters_round_trip_through_the_keyring_format() {
+        let entry = |generation, byte| Entry {
+            generation,
+            master: MasterKey::from_bytes([byte; 32]),
+            account: AccountSlot::None,
+        };
         let m = Masters {
-            keys: vec![
-                (Some(3), MasterKey::from_bytes([3u8; 32])),
-                (Some(2), MasterKey::from_bytes([2u8; 32])),
-                (None, MasterKey::from_bytes([9u8; 32])),
-            ],
+            keys: vec![entry(Some(3), 3), entry(Some(2), 2), entry(None, 9)],
             source: None,
         };
         let back = Masters::decode(&m.encode()).unwrap();
         assert_eq!(back.keys.len(), 3);
         assert_eq!(back.get(2).unwrap().as_bytes(), &[2u8; 32]);
         assert!(back.get(9).is_none());
-        assert_eq!(back.iter().last().unwrap().as_bytes(), &[9u8; 32]);
+        assert!(matches!(
+            back.wrap_keys().last(),
+            Some(WrapKey::Master { key, .. }) if key.as_bytes() == &[9u8; 32]
+        ));
         // 古い版の 32 バイトは、世代 0 の鍵として読む。
         let old = Masters::decode(&[7u8; 32]).unwrap();
         assert_eq!(old.get(0).unwrap().as_bytes(), &[7u8; 32]);

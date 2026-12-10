@@ -2,11 +2,15 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEven
 import { Button } from "@/components/m3e/button";
 import { NativeSelect, NativeSelectOption } from "@/components/m3e/native-select";
 import { clipboardGuard, clipboardReadPermission } from "../lib/clipboard";
+import { FORGET_FAILED, forgetDeviceAccount, forgetPrompt, useDeviceAccount } from "../lib/deviceAccount";
 import { AUTO_LOCK_CHOICES, CLIPBOARD_CLEAR_CHOICES, updateSettings, useSettings } from "../lib/settings";
-import { UserError, describeAuthError, normalizeSecretKey, type VaultSession } from "../vault/session";
+import { describeAccountError, normalizeSecretKey, type VaultSession } from "../vault/session";
 import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
-import { PrintCancelledError, PrintNotOpenedError, printEmergencyKit } from "./EmergencyKit";
+import { AccountRows, DeleteAccountRow } from "./AccountSettings";
+import { printAccountKit } from "./accountKit";
+import { PrintCancelledError } from "./EmergencyKit";
 import { PaneTopBar } from "./ItemDetail";
+import { PasskeySettings } from "./PasskeySettings";
 
 function minutesLabel(m: number): string {
   return m % 60 === 0 ? `${m / 60} 時間` : `${m} 分`;
@@ -19,7 +23,7 @@ function secondsLabel(s: number): string {
 /**
  * 設定の 1 行。狭い幅では折り返し、注記は操作の下の行に置く。操作は行の幅を超えない（幅 320px でもはみ出さない）。
  */
-function SettingsRow({
+export function SettingsRow({
   label,
   labelId,
   note,
@@ -44,17 +48,47 @@ function SettingsRow({
   );
 }
 
-export function SettingsPanel({ session, onClose }: { session: VaultSession; onClose: () => void }) {
+/** アカウントを削除したあとの扱い（`DeleteAccountRow`）。 */
+export type AccountExit = {
+  /** 削除した。 */
+  onDeleted: () => void;
+  /** 復旧コードでログインし直して、削除の行に戻る。 */
+  onRecoveryLogin: () => void;
+  /** 削除が済んだか分からない。この端末の鍵だけを捨ててログインの画面に戻す。 */
+  onForget: () => void;
+};
+
+export function SettingsPanel({
+  session,
+  onClose,
+  focusPasskeys = false,
+  focusDelete = false,
+  accountExit,
+}: {
+  session: VaultSession;
+  onClose: () => void;
+  /** パスキーの節まで送る（復旧コードでログインした直後）。 */
+  focusPasskeys?: boolean;
+  /** アカウントの削除を開いて送る（削除のために復旧コードでログインし直した直後）。 */
+  focusDelete?: boolean;
+  accountExit?: AccountExit;
+}) {
   const settings = useSettings();
   const titleId = useId();
   const lockId = useId();
   const clipId = useId();
   const clipNoteId = useId();
   const autoClearBlocked = useSyncExternalStore(clipboardGuard.subscribe, clipboardGuard.getAutoClearBlocked);
+  const [codesShown, setCodesShown] = useState(false);
+  // 一度しか出ない復旧コードを、保管したと確かめる前に閉じさせない（ADR 0015 の 5）。
+  const close = () => {
+    if (codesShown && !window.confirm("復旧コードを保管せずに閉じますか？")) return;
+    onClose();
+  };
 
   return (
     <section className="@container flex min-h-full flex-col" aria-labelledby={titleId}>
-      <PaneTopBar onBack={onClose} onClose={onClose} />
+      <PaneTopBar onBack={close} onClose={close} />
       <h2 id={titleId} className="px-4 pt-1 pb-3 text-title-large @min-[480px]:px-6">
         設定
       </h2>
@@ -94,7 +128,10 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
           </NativeSelect>
         </SettingsRow>
         <ClipboardReadRow />
+        <AccountRows session={session} />
         <EmergencyKitRow session={session} />
+        <DeviceAccountRow />
+        <PasskeySettings session={session} onCodesShownChange={setCodesShown} focus={focusPasskeys} />
         <SettingsRow label="ライセンス">
           {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
           <a
@@ -106,8 +143,50 @@ export function SettingsPanel({ session, onClose }: { session: VaultSession; onC
             第三者ライセンス
           </a>
         </SettingsRow>
+        {accountExit && <DeleteAccountRow session={session} focus={focusDelete} {...accountExit} />}
       </div>
     </section>
+  );
+}
+
+/**
+ * この端末に保存したアカウント（メールアドレスと Secret Key）。保存していなければ出さない。
+ * 消すのはこの操作だけで、ログアウトでは消さない。
+ */
+function DeviceAccountRow() {
+  const saved = useDeviceAccount();
+  const labelId = useId();
+  /** 削除できなかったアカウント。保存を読めなくなっても、行を残して知らせる。 */
+  const [failedEmail, setFailedEmail] = useState<string | null>(null);
+  const email = saved?.email ?? failedEmail;
+  if (email === null) return null;
+  const failed = failedEmail !== null;
+
+  const forget = async () => {
+    if (!window.confirm(forgetPrompt(email))) return;
+    // 確認のあいだにほかのタブで別のアカウントを保存していたら、消さない（行の表示が新しいアカウントに変わる）。
+    setFailedEmail((await forgetDeviceAccount(email)) === "failed" ? email : null);
+  };
+
+  return (
+    <SettingsRow
+      label="この端末に保存"
+      labelId={labelId}
+      note={
+        <>
+          {email}
+          {failed && (
+            <span role="alert" className="block text-error">
+              {FORGET_FAILED}
+            </span>
+          )}
+        </>
+      }
+    >
+      <Button variant="tonal" size="sm" aria-describedby={labelId} onClick={() => void forget()}>
+        削除
+      </Button>
+    </SettingsRow>
   );
 }
 
@@ -153,8 +232,9 @@ function ClipboardReadRow() {
 }
 
 /**
- * 緊急キットの印刷。WebUI は Secret Key を保存していないので、マスターパスワードと Secret Key を
- * 入力させ、このアカウントのものだと手元で確かめてから印刷する（ADR 0016 の 4-1）。
+ * 緊急キットの印刷。マスターパスワードと Secret Key を入力させ、このアカウントのものだと手元で
+ * 確かめてから印刷する（ADR 0016 の 4-1）。この端末に Secret Key を保存していても、保存した値は使わない
+ * （取り違えた値を紙に写さないため）。
  */
 function EmergencyKitRow({ session }: { session: VaultSession }) {
   const labelId = useId();
@@ -216,29 +296,15 @@ function EmergencyKitRow({ session }: { session: VaultSession }) {
         setError("Secret Key の形式が正しくありません。");
         return;
       }
-      await printEmergencyKit(
-        {
-        serverUrl: window.location.origin,
-        // ADR 0016 の 4-1 は、印刷の直前に `GET /api/v1/account` で今のメールアドレスを取るとする。
-        // その API とメールアドレスの変更は、まだ無い（ADR 0016 の段取りの PR 4）。今はログインの
-        // ときの値が今の値と同じなので、それを使う。API ができたら、そちらに替える。
-        email: session.email,
-        secretKey: formatted,
-        createdAt: new Date(),
-        },
-        { cancelled: stale, signal: controller.signal },
-      ).catch((err: unknown) => {
-        if (err instanceof PrintCancelledError) throw err;
-        // 入力は閉じずに残し、そのままやり直せるようにする。
-        if (err instanceof PrintNotOpenedError) throw new UserError("印刷の画面を開けませんでした。もう一度お試しください。");
-        throw new UserError("緊急キットを印刷できませんでした。もう一度お試しください。");
-      });
+      // メールアドレスは、印刷の直前に `GET /account` で取った今の値にする（ADR 0016 の 4-1）。失敗したら、
+      // 入力は閉じずに残し、そのままやり直せるようにする。
+      await printAccountKit(session, formatted, { cancelled: stale, signal: controller.signal });
       // 印刷を始めたあとは取り消さない（印刷の画面を出したまま戻るブラウザで、紙面を消さない）。
       request.current = null;
       close();
     } catch (err) {
       if (err instanceof PrintCancelledError) return;
-      if (current()) setError(describeAuthError(err));
+      if (current()) setError(describeAccountError(err));
     } finally {
       window.removeEventListener("pagehide", onPageHide);
       if (current()) {

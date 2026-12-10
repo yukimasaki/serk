@@ -67,6 +67,12 @@ pub enum RecordKind {
     VaultKeyWrap,
     /// Vault の暗号化メタデータ（名前・説明）。
     VaultMetadata,
+    /// Master Key で包んだ Account Key（ADR 0017 の 1）。`item_id` は Account Key の ID。
+    AccountKeyWrap,
+    /// PRF Wrap Key で包んだ Account Key（ADR 0017 の 1）。`item_id` はクレデンシャル ID。
+    AccountKeyPrfWrap,
+    /// 復旧キーの鍵で包んだ Account Key（ADR 0018 の 2）。`item_id` は復旧キーの ID。
+    AccountKeyRecoveryWrap,
 }
 
 impl RecordKind {
@@ -76,6 +82,9 @@ impl RecordKind {
             Self::ItemRevision => "item_revision",
             Self::VaultKeyWrap => "vault-key",
             Self::VaultMetadata => "vault-meta",
+            Self::AccountKeyWrap => "account_key",
+            Self::AccountKeyPrfWrap => "account_key_prf",
+            Self::AccountKeyRecoveryWrap => "account_key_recovery",
         }
     }
 }
@@ -89,6 +98,9 @@ impl FromStr for RecordKind {
             "item_revision" => Ok(Self::ItemRevision),
             "vault-key" => Ok(Self::VaultKeyWrap),
             "vault-meta" => Ok(Self::VaultMetadata),
+            "account_key" => Ok(Self::AccountKeyWrap),
+            "account_key_prf" => Ok(Self::AccountKeyPrfWrap),
+            "account_key_recovery" => Ok(Self::AccountKeyRecoveryWrap),
             _ => Err(Error::MalformedEnvelope("record_kind が不明です")),
         }
     }

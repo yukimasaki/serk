@@ -51,6 +51,12 @@ export type StoredAccount = {
    * ロックの解除のときにポリシーの一覧と比べ、変わっていればログインし直してもらう。
    */
   agentScope?: string[];
+  /**
+   * ログインのときにサーバの `GET /account` で取った `account_id`（ADR 0016 の 3-3）。確認済みの基準の置き場所と、
+   * 前のアカウントと同じかの判定に使う。`null` は `GET /account` の無い古いサーバ。無ければ（この版より前に
+   * ログインした）まだ移していない。
+   */
+  accountId?: string | null;
 };
 
 /** `chrome.storage.session` の `unlock`（拡張だけで解錠した形）。 */
@@ -115,9 +121,29 @@ export const SESSION_ACCESS_TOKEN = "accessToken";
 /** 最後に操作した時刻（ミリ秒）。ロックの期限は、これと設定の分数で決める。 */
 export const SESSION_LAST_ACTIVE = "lastActiveAt";
 
-/** 確認済みの基準を置くキー（サーバとメールアドレスごと）。 */
+/**
+ * メールアドレスを鍵にした確認済みの基準の置き場所（`GET /account` の無い古いサーバと、この版より前の記録）。
+ * 新しいサーバでは `accountKnownKey` を使い、ここの古い記録は写さずに残す（ADR 0016 の 3-3）。
+ */
 export function knownKey(serverUrl: string, email: string): string {
   return `known:${serverUrl}|${email.toLowerCase()}`;
+}
+
+/** 確認済みの基準を置くキー（サーバと `account_id` ごと。`account_id` は base64url なので `@` を含まない）。 */
+export function accountKnownKey(serverUrl: string, accountId: string): string {
+  return `known:${serverUrl}|${accountId}`;
+}
+
+/** アカウントの印（`account_id` の一覧と、メールアドレスごとの `account_id`）を置くキー（サーバごと）。 */
+export function accountMarkersKey(serverUrl: string): string {
+  return `accounts:${serverUrl}`;
+}
+
+/** アカウントの基準のキー。 */
+export function knownKeyOf(account: Pick<StoredAccount, "serverUrl" | "email" | "accountId">): string {
+  return typeof account.accountId === "string"
+    ? accountKnownKey(account.serverUrl, account.accountId)
+    : knownKey(account.serverUrl, account.email);
 }
 
 /**
@@ -153,6 +179,7 @@ export function parseAccount(value: unknown): StoredAccount | null {
   if (a.agentScope !== undefined && (!Array.isArray(a.agentScope) || !a.agentScope.every((id) => typeof id === "string"))) {
     return null;
   }
+  if (a.accountId !== undefined && a.accountId !== null && (typeof a.accountId !== "string" || a.accountId === "")) return null;
   return a as unknown as StoredAccount;
 }
 

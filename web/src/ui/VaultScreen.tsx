@@ -17,7 +17,7 @@ import { HistoryPanel } from "./HistoryPanel";
 import { ItemDetail } from "./ItemDetail";
 import { ItemEditor } from "./ItemEditor";
 import { NoticeBar } from "./NoticeBar";
-import { SettingsPanel } from "./SettingsPanel";
+import { SettingsPanel, type AccountExit } from "./SettingsPanel";
 import { AppShell } from "./shell/AppShell";
 import { VaultHeader } from "./VaultHeader";
 import { ImportPanel } from "./ImportPanel";
@@ -46,21 +46,33 @@ export function VaultScreen({
   session,
   snapshot,
   onLogout,
+  initialNotice = null,
+  initialPanel = null,
+  accountExit,
 }: {
   session: VaultSession;
   snapshot: Snapshot;
   onLogout: () => void;
+  /** アカウントの削除のあとの扱い（設定の画面に渡す）。 */
+  accountExit?: AccountExit;
+  /** ログインの直後に出すエラー（この端末に保存できなかった、など）。 */
+  initialNotice?: string | null;
+  /**
+   * ログインの直後に開くもの（`passkeys`：設定のパスキーの節。復旧コードでログインしたとき。`delete`：
+   * 設定のアカウントの削除。削除のために復旧コードでログインし直したとき）。
+   */
+  initialPanel?: "passkeys" | "delete" | null;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [tag, setTag] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [panel, setPanel] = useState<Panel>({ kind: "none" });
+  const [panel, setPanel] = useState<Panel>(initialPanel !== null ? { kind: "settings" } : { kind: "none" });
   /** 非同期の操作のあとで、いま表示している画面を見るための参照 */
   const panelRef = useRef(panel);
   useEffect(() => {
     panelRef.current = panel;
   }, [panel]);
-  const [notice, setNotice] = useState<Notice>(null);
+  const [notice, setNotice] = useState<Notice>(initialNotice ? { tone: "error", text: initialNotice } : null);
   const [syncing, setSyncing] = useState(false);
   /** 詳細を閉じたときに、一覧の起点の行へフォーカスを戻す合図 */
   const [focusSignal, setFocusSignal] = useState(0);
@@ -348,7 +360,15 @@ export function VaultScreen({
       }
       detail={
         <section className="h-full overflow-y-auto" aria-label="詳細">
-          {panel.kind === "settings" && <SettingsPanel session={session} onClose={closeDetail} />}
+          {panel.kind === "settings" && (
+            <SettingsPanel
+              session={session}
+              onClose={closeDetail}
+              focusPasskeys={initialPanel === "passkeys"}
+              focusDelete={initialPanel === "delete"}
+              accountExit={accountExit}
+            />
+          )}
           {panel.kind === "import" && (
             <ImportPanel
               serverUrl={window.location.origin}

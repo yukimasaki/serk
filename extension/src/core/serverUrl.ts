@@ -26,3 +26,29 @@ export function hostPermission(origin: string): string {
   const url = new URL(origin);
   return `${url.protocol}//${url.hostname}/*`;
 }
+
+/**
+ * `url` が、ログイン先のサーバ（`serverOrigin`）の承認の画面（`/login/approve`、ADR 0015 の 3-2）か。
+ * サーバが返した URL のうち、これを満たすものだけをタブで開く（偽のサーバに任意のページを開かせない）。
+ * ループバックの名前どうし（`localhost` と `127.0.0.1` など）は、スキームとポートが同じなら同じとみなす
+ * （サーバの既定の公開名は `localhost`、拡張に入れる URL は `127.0.0.1` のことがあるため）。
+ */
+export function isApprovalPage(serverOrigin: string, url: string): boolean {
+  let page: URL;
+  let server: URL;
+  try {
+    page = new URL(url);
+    server = new URL(serverOrigin);
+  } catch {
+    return false;
+  }
+  if (page.username !== "" || page.password !== "") return false;
+  if (page.pathname !== "/login/approve" || page.search !== "") return false;
+  if (page.origin === server.origin) return true;
+  return (
+    page.protocol === server.protocol &&
+    page.port === server.port &&
+    LOOPBACK.has(page.hostname) &&
+    LOOPBACK.has(server.hostname)
+  );
+}
