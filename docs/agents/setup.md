@@ -119,6 +119,8 @@ serk status --json   # "logged_in":true で、"server" と "email" が利用者�
 serk agent status    # Windows Hello を使う WSL だけ。サービスモードになっていること
 ```
 
+`serk status --json` が `--json` を知らないと言って失敗したら、`--json` に対応する前の CLI です。新しいリリースに上げるか、このリポジトリからビルドし直します。
+
 ## 7. Vault を作る
 
 利用者に Vault の名前を聞き（例：`dev`、`personal`）、エージェントが作ります。

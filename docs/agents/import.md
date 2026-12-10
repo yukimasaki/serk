@@ -23,6 +23,8 @@ command -v serk && serk status --json
 ```
 
 - `serk` が無い、`logged_in` が `false`（ログアウトしたあとも `false`）→ [setup.md](setup.md) から進める
+- `serk status --json` が `--json` を知らないと言って失敗する → `--json` に対応する前の CLI なので、新しいリリースに上げるか、このリポジトリからビルドし直してから流し直す（[setup.md](setup.md)）
+- `session` が `false` → サーバのセッションが切れている。取り込みの書き込みが失敗するので、利用者に、自分の端末で同じサーバとメールアドレスの `serk login` を流してもらう
 - `unlocked` が `false` → 利用者に、自分の端末で `serk unlock` を流してもらう。`unlocked` が `null` なら Windows のエージェントにつながっていないので、`agent_error` を利用者に見せる
 - `server` と `email` を利用者に見せ、取り込みたい先と同じかを確かめる。WebUI の［インポート］から来たときは、1 行の指示に入っているサーバの URL と比べる。同じサーバでも、WebUI と CLI で別のアカウントにログインしていることがある
 - 違っていたら、今の CLI の状態を消さずに、別の状態のディレクトリでログインしてもらう。以下のコマンドは、すべて同じ `SERK_HOME` を付けて流す

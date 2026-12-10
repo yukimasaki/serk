@@ -2673,7 +2673,7 @@ fn list_json_has_fixed_keys_and_no_secret_values() {
     items::item_edit(&ctx, Some(&dev), &a, &opts).unwrap();
     items::item_delete(&ctx, Some(&dev), &b, false).unwrap();
 
-    let status = session::status_json(session::status_view(&ctx).unwrap().as_ref());
+    let status = session::status_json(session::status_view(&ctx, true).unwrap().as_ref());
     assert_eq!(status["logged_in"], true);
     assert_eq!(status["server"], f.account.server.as_str());
     assert_eq!(status["email"], EMAIL);
@@ -2731,6 +2731,6 @@ fn list_json_has_fixed_keys_and_no_secret_values() {
 
     // ログアウトしたあとは account.json が残っていても、ログインしていない扱い。
     session::logout(&ctx).unwrap();
-    let status = session::status_json(session::status_view(&ctx).unwrap().as_ref());
-    assert_eq!(status["logged_in"], false);
+    let status = session::status_json(session::status_view(&ctx, true).unwrap().as_ref());
+    assert_eq!(status, serde_json::json!({ "logged_in": false }));
 }

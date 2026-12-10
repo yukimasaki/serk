@@ -2531,11 +2531,16 @@ enum UnlockState {
     Agent(Result<agent::Status, String>),
 }
 
-/// ログインしていなければ `None`。
-pub(crate) fn status_view(ctx: &Ctx) -> anyhow::Result<Option<StatusView>> {
+/// ログインしていなければ `None`。`json` のときは、ログアウトしたあと（account.json が残っている）も
+/// 鍵束やエージェントを見ずに `None` を返し、エージェントにつなぐ準備の失敗も結果に入れて返す。
+/// 文の出力では、つなぐ準備の失敗をエラーにする（終了コードで分かるように）。
+pub(crate) fn status_view(ctx: &Ctx, json: bool) -> anyhow::Result<Option<StatusView>> {
     let Some(account) = ctx.home.load_account()? else {
         return Ok(None);
     };
+    if json && account.logged_out {
+        return Ok(None);
+    }
     let cache = ctx.home.load_cache()?;
     let session = ctx.home.load_session()?.is_some();
     let unlock = match account.mode {
@@ -2544,7 +2549,8 @@ pub(crate) fn status_view(ctx: &Ctx) -> anyhow::Result<Option<StatusView>> {
         },
         Mode::Agent => UnlockState::Agent(match link_for(ctx, &account) {
             Ok(mut link) => link.status().map_err(|e| e.to_string()),
-            Err(e) => Err(format!("{e:#}")),
+            Err(e) if json => Err(format!("{e:#}")),
+            Err(e) => return Err(e),
         }),
     };
     Ok(Some(StatusView {
@@ -2577,8 +2583,7 @@ pub(crate) fn status_json(view: Option<&StatusView>) -> serde_json::Value {
         UnlockState::Agent(Err(e)) => ("agent", None, None, Some(e.clone())),
     };
     serde_json::json!({
-        // `serk logout` は account.json を残し、ログアウトの印を立てる。
-        "logged_in": !v.account.logged_out,
+        "logged_in": true,
         "server": v.account.server,
         "email": v.account.email,
         "session": v.session,
@@ -2595,7 +2600,7 @@ pub(crate) fn status_json(view: Option<&StatusView>) -> serde_json::Value {
 }
 
 pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
-    let view = status_view(ctx)?;
+    let view = status_view(ctx, json)?;
     if json {
         println!("{}", status_json(view.as_ref()));
         return Ok(());
