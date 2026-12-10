@@ -91,7 +91,7 @@ pub enum Command {
     /// サーバとローカルの暗号化キャッシュを同期する。
     Sync,
     /// ログイン・解錠・キャッシュの状態を表示する。
-    Status,
+    Status(JsonArgs),
     /// Vault を一覧・作成する。
     #[command(subcommand)]
     Vault(VaultCommand),
@@ -153,6 +153,13 @@ pub struct UnlockArgs {
     pub rekey: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct JsonArgs {
+    /// 結果を JSON で出す。
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum AccountCommand {
     /// マスターパスワードを変更
@@ -169,7 +176,7 @@ pub enum AccountCommand {
 #[derive(Debug, Subcommand)]
 pub enum VaultCommand {
     /// Vault を一覧する。
-    List,
+    List(JsonArgs),
     /// Vault を作成する。
     Create {
         /// Vault の名前。
@@ -286,6 +293,9 @@ pub enum ItemCommand {
         /// ゴミ箱のアイテムを一覧する。
         #[arg(long)]
         trash: bool,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
     },
     /// アイテムを作成する（値は端末で聞くか、標準入力から読む）。
     Create {
@@ -486,8 +496,8 @@ fn describe(cmd: &Command) -> String {
         Command::Unlock(_) => "unlock".to_owned(),
         Command::Lock => "lock".to_owned(),
         Command::Sync => "sync".to_owned(),
-        Command::Status => "status".to_owned(),
-        Command::Vault(VaultCommand::List) => "vault list".to_owned(),
+        Command::Status(_) => "status".to_owned(),
+        Command::Vault(VaultCommand::List(_)) => "vault list".to_owned(),
         Command::Vault(VaultCommand::Create { name, .. }) => format!("vault create {name}"),
         Command::Vault(VaultCommand::Edit { vault, .. }) => format!("vault edit {vault}"),
         Command::Vault(VaultCommand::RotateKey { vault, .. }) => {
@@ -562,8 +572,8 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Unlock(a) => session::unlock(&ctx, a.timeout, a.rekey)?,
         Command::Lock => session::lock(&ctx)?,
         Command::Sync => session::sync_command(&ctx)?,
-        Command::Status => session::status(&ctx)?,
-        Command::Vault(VaultCommand::List) => items::vault_list(&ctx)?,
+        Command::Status(a) => session::status(&ctx, a.json)?,
+        Command::Vault(VaultCommand::List(a)) => items::vault_list(&ctx, a.json)?,
         Command::Vault(VaultCommand::Create {
             name,
             description,
@@ -682,7 +692,9 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
                 otp,
             },
         ),
-        ItemCommand::List { vault, trash } => items::item_list(ctx, vault.as_deref(), trash),
+        ItemCommand::List { vault, trash, json } => {
+            items::item_list(ctx, vault.as_deref(), trash, json)
+        }
         ItemCommand::Create { target, edit: e } => items::item_create(
             ctx,
             target.vault.as_deref(),
