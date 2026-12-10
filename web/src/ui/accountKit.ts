@@ -2,7 +2,7 @@ import { UserError, type VaultSession } from "../vault/session";
 import { PrintCancelledError, PrintNotOpenedError, printEmergencyKit } from "./EmergencyKit";
 
 /** 変更のあと、前の緊急キットが古くなったことの知らせ。 */
-export const KIT_OUTDATED = "前に印刷した緊急キットは古くなりました。新しく印刷し、古いものは処分してください。";
+export const KIT_OUTDATED = "前の緊急キットは使えません";
 
 /**
  * 緊急キットを印刷する。メールアドレスは、ログインのときの値ではなく、印刷の直前に `GET /account` で
@@ -19,7 +19,7 @@ export async function printAccountKit(
   if (session.accountId !== null) {
     const info = await session.api.account().catch(() => null);
     if (!info || info.account_id !== session.accountId) {
-      throw new UserError("メールアドレスを確認できなかったため、印刷しませんでした。もう一度お試しください。");
+      throw new UserError("メールアドレスを確認できませんでした");
     }
     email = info.email;
   }

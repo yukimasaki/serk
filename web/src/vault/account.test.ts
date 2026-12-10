@@ -107,6 +107,24 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
     expect(localStorage.getItem(webRevisionsKey(accountId))).not.toContain("x/y");
   });
 
+  it("確かめに答えたあとに初回の同期が失敗したら、印を残さず、次のログインでも確かめる", async () => {
+    localStorage.setItem(storageKey(EMAIL), JSON.stringify({ v: 1, items: {} }));
+    const api = new ApiClient();
+    const secretKey = newSecretKey();
+    await registerAccount(api, EMAIL, PASSWORD, secretKey);
+    const asked: AccountConfirmation[] = [];
+    const confirm: ConfirmAccount = async (kind) => {
+      asked.push(kind);
+      return true;
+    };
+    server.failNext((m, p) => m === "GET" && p.endsWith("/sync"), "server");
+    await expect(VaultSession.login(api, EMAIL, PASSWORD, secretKey, undefined, undefined, undefined, confirm)).rejects.toBeTruthy();
+    expect(localStorage.getItem(WEB_MARKERS_KEY)).toBeNull();
+    await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, undefined, undefined, undefined, confirm);
+    expect(asked).toEqual(["rebuild", "rebuild"]);
+    expect(localStorage.getItem(WEB_MARKERS_KEY)).toContain(server.user(EMAIL).accountId);
+  });
+
   it("確かめを断ったら、ログインせずにセッションを失効させる", async () => {
     localStorage.setItem(storageKey(EMAIL), JSON.stringify({ v: 1, items: {} }));
     await expect(signUp(async () => false)).rejects.toBeInstanceOf(UserError);

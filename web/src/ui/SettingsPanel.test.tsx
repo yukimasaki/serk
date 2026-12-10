@@ -149,7 +149,7 @@ describe("緊急キット（#165）", () => {
     const print = vi.spyOn(printer, "print").mockImplementation(() => {});
     const api = { ...noPasskeys, account: async () => Promise.reject(new TypeError("offline")) };
     await open(stubSession(async () => true, api), newSecretKey());
-    expect(await screen.findByRole("alert")).toHaveTextContent("メールアドレスを確認できなかった");
+    expect(await screen.findByRole("alert")).toHaveTextContent("メールアドレスを確認できませんでした");
     expect(print).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "印刷" })).toBeEnabled();
   });

@@ -533,6 +533,14 @@ function records(): RecordStorage {
 }
 
 /**
+ * 初回の同期が済んだアカウントを印に残す（ADR 0016 の 3-3）。確かめに答えたあとにログインが失敗したら残さず、
+ * 次のログインでも確かめる（残すと、確かめずに空の基準で始まり、巻き戻しの検出が抜ける）。
+ */
+function recordResolved(account: ResolvedAccount): void {
+  if (account.accountId !== null) recordAccount(records(), WEB_MARKERS_KEY, account.email, account.accountId);
+}
+
+/**
  * 認証のあと、初回の同期より前に `GET /account` を呼び、確認済みの基準をどのアカウントの記録で引くかを
  * 決める（ADR 0016 の 3-3）。確かめが要るときは `confirm` に聞き、断られたら `UserError`。
  */
@@ -554,7 +562,6 @@ async function resolveAccount(api: ApiClient, email: string, confirm: ConfirmAcc
     case "first":
       break;
   }
-  recordAccount(storage, WEB_MARKERS_KEY, info!.email, check.accountId);
   return { accountId: check.accountId, email: info!.email, revisionsKey: webRevisionsKey(check.accountId) };
 }
 
@@ -576,12 +583,12 @@ export class OutcomeUnknownError extends UserError {
 
 /** パスワードを変えた。変えたあとの緊急キットの印刷に、入力した Secret Key を使う。 */
 export const PASSWORD_OUTCOME_UNKNOWN =
-  "パスワードの変更が済んだか確かめられませんでした。新しいパスワードでログインし、通らなければ変更する前のパスワードでログインしてください。";
+  "パスワードを変更できたか確認できません。新しいパスワードでログインし、通らなければ前のパスワードでログインしてください。";
 
-export const DELETE_OUTCOME_UNKNOWN = "アカウントの削除が済んだか確かめられませんでした。";
+export const DELETE_OUTCOME_UNKNOWN = "削除できたか確認できません";
 
 /** パスキーで確かめられず、削除に要る step-up ができない（ADR 0016 の 5-1）。 */
-export const DELETE_NEEDS_RECOVERY = "復旧コードでログインし直してから、5 分以内に削除してください。";
+export const DELETE_NEEDS_RECOVERY = "パスキーで確認できませんでした";
 
 /** 結果が分からない失敗か（送ったあとの通信の切断、5xx）。 */
 function outcomeUnknown(err: unknown): boolean {
@@ -604,7 +611,7 @@ export function describeAccountError(err: unknown): string {
       case "step_up_required":
         return "パスキーで確認できませんでした。";
       case "rotation_pending":
-        return "Vault の鍵のローテーションが途中です。ローテーションを完了するか中止してから、パスワードを変更してください。";
+        return ROTATION_PENDING_NOTICE;
     }
     if (err.status === 429) return "試行回数が上限に達しました。しばらくしてからやり直してください。";
   }
@@ -737,6 +744,7 @@ export class VaultSession {
     const kdf = await api.kdfParams(email);
     const stage = await deriveFirstStage(client, password, secretKey, kdf);
     let session: VaultSession;
+    let account!: ResolvedAccount;
     let keyring = null as RemoteKeyring | null;
     try {
       const { encoded, digest } = await takeAuthKey(stage);
@@ -746,7 +754,7 @@ export class VaultSession {
       if (result.kind === "secondFactor") await secondFactor(result.pending);
       if (!api.signedIn) throw new UserError("ログインをキャンセルしました。");
       try {
-        const account = await resolveAccount(api, email, confirmAccount);
+        account = await resolveAccount(api, email, confirmAccount);
         const { generation, kdf: masterKdf } = await readMasterState(api);
         keyring = await stage.keyring(masterArgs(masterKdf));
         session = new VaultSession(api, account, kdf, client, stage, keyring, { generation, kdf: masterKdf }, digest);
@@ -761,6 +769,7 @@ export class VaultSession {
     }
     try {
       await session.sync();
+      recordResolved(account);
     } catch (err) {
       await session.logout();
       throw err;
@@ -1074,7 +1083,7 @@ export class VaultSession {
           await this.api.stagePasswordVaults(body.expected_generation, body.master_kdf, body.vaults.slice(i, i + chunk));
         }
       } catch (err) {
-        if (outcomeUnknown(err)) throw new UserError("サーバに送れませんでした。もう一度お試しください。");
+        if (outcomeUnknown(err)) throw new UserError("送信に失敗しました");
         throw err;
       }
       sent = { ...body, vaults: [] };
@@ -1099,7 +1108,7 @@ export class VaultSession {
       // 結果が分からない。サーバの今のメールアドレスで確かめる。
       const info = await this.api.account().catch(() => null);
       if (!info || info.account_id !== accountId || info.email.toLowerCase() !== newEmail.trim().toLowerCase()) {
-        throw new UserError("メールアドレスの変更が済んだか確かめられませんでした。もう一度お試しください。");
+        throw new UserError("メールアドレスを変更できたか確認できません");
       }
       email = info.email;
     }

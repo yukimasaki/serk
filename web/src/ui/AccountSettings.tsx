@@ -4,7 +4,7 @@
  * - メールアドレスとマスターパスワードの変更、アカウントの削除。どれもマスターパスワードと Secret Key を
  *   入力させる（この端末に Secret Key を保存していても入力させる。ADR 0003 の 2-2）。パスキーのある
  *   アカウントは、サーバが求めたら step-up する（`withStepUp`）
- * - 変えたあとは、前に印刷した緊急キットが古くなったことを出し、［緊急キットを印刷］を置く（#165）
+ * - 変えたあとは、前の緊急キットが使えないことと［緊急キットを印刷］を出す（#165）
  * - `GET /account` の無い古いサーバ（`session.accountId === null`）では出さない（ADR 0016 の 3-3）
  */
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
@@ -70,7 +70,7 @@ function stepUpWith(session: VaultSession): StepUp {
 }
 
 /**
- * 変えたあとの完了の表示。前に印刷した緊急キットが古くなったことを出し、入力された Secret Key で
+ * 変えたあとの完了の表示。前の緊急キットが使えないことを出し、入力された Secret Key で
  * ［緊急キットを印刷］できるようにする。閉じたら Secret Key を捨てる。
  */
 function ChangedNotice({

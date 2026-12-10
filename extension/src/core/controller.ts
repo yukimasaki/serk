@@ -152,11 +152,11 @@ export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してくだ
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
 /** この版より前にログインし、サーバが `account_id` を返す版になった（ADR 0016 の 3-3）。 */
-export const RELOGIN_FOR_ACCOUNT_ID = "サーバが新しい版になりました。ログインし直してください。";
+export const RELOGIN_FOR_ACCOUNT_ID = "ログインし直してください。";
 
 /** 同期を始める前の確かめの題（WebUI と同じ。ADR 0016 の 3-3）。 */
 export const ACCOUNT_CONFIRM_TITLES: Record<AccountConfirmation, string> = {
-  rebuild: "巻き戻しの検出に使う記録を作り直しますか？",
+  rebuild: "今回の同期では、サーバのデータが古い状態に戻されていても検出できません。続けますか？",
   newAccount: "この拡張で初めてのアカウントです。続けますか？",
   changed: "前にログインしたアカウントと違います。別のアカウントとして使いますか？",
 };
@@ -300,6 +300,8 @@ export class Controller {
   /** 拡張用のセッションのクライアント。 */
   private api: ApiClient | null = null;
   private known: KnownRevisions | null = null;
+  /** ログインで確かめた、まだ印に残していないアカウント（初回の同期が済んだら残す。ADR 0016 の 3-3）。 */
+  private pendingRecord: { serverUrl: string; email: string; accountId: string } | null = null;
   private knownStore: ChromeKnownStorage | null = null;
   private knownKeyName: string | null = null;
 
@@ -794,8 +796,9 @@ export class Controller {
       case "first":
         break;
     }
-    recordAccount(store, markersKey, info!.email, check.accountId);
-    await store.flush();
+    // 印は、このアカウントの初回の同期が済んでから残す（`syncNow` の終わり）。確かめに答えたあとにログインが
+    // 失敗したら残さず、次のログインでも確かめる。
+    this.pendingRecord = { serverUrl, email: info!.email, accountId: check.accountId };
     return { accountId: check.accountId, email: info!.email };
   }
 
@@ -1472,6 +1475,14 @@ export class Controller {
     this.cursor = since;
     this.lastSyncAt = this.platform.now();
     await this.knownStore?.flush();
+    const pending = this.pendingRecord;
+    if (pending && pending.serverUrl === account.serverUrl && pending.accountId === account.accountId) {
+      this.pendingRecord = null;
+      const markersKey = accountMarkersKey(pending.serverUrl);
+      const store = await ChromeKnownStorage.open(this.platform.local, markersKey);
+      recordAccount(store, markersKey, pending.email, pending.accountId);
+      await store.flush();
+    }
   }
 
   private async applyPage(page: SyncPage, items: Map<string, ItemEntry>, account: StoredAccount): Promise<void> {

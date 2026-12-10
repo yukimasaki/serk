@@ -1239,4 +1239,15 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     expect(res.ok).toBe(false);
     expect(res.ok === false && res.error).toMatch(/コスト/);
   });
+
+  it("確かめに答えたあと、初回の同期の前に止まったら、印を残さず次のログインでも確かめる", async () => {
+    await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: {} }) });
+    const c = new Controller(platform);
+    expect((await call(c, loginRequest({ confirmAccount: "rebuild" }))).ok).toBe(true);
+    // 選ぶ画面で取りやめた（初回の同期をしていない）。
+    await call(c, { type: "cancelSelect" });
+    expect(platform.local.read(`accounts:${BASE}`)).toBeUndefined();
+    const again = await call(c, loginRequest());
+    expect(again.ok === false && again.confirm).toBe("rebuild");
+  });
 });

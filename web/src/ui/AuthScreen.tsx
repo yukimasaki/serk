@@ -407,7 +407,7 @@ type PendingConfirm = { kind: AccountConfirmation; resolve: (ok: boolean) => voi
 
 /** 確かめの題と、続けるボタンの名前（ADR 0016 の 3-3）。 */
 const CONFIRM_TEXT: Record<AccountConfirmation, { title: string; action: string }> = {
-  rebuild: { title: "巻き戻しの検出に使う記録を作り直しますか？", action: "作り直す" },
+  rebuild: { title: "今回の同期では、サーバのデータが古い状態に戻されていても検出できません。続けますか？", action: "続ける" },
   newAccount: { title: "このブラウザで初めてのアカウントです。続けますか？", action: "続ける" },
   changed: { title: "前にログインしたアカウントと違います。別のアカウントとして使いますか？", action: "別のアカウントとして使う" },
 };

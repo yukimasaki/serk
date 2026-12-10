@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { newSecretKey, OutcomeUnknownError, type VaultSession } from "../vault/session";
+import { DELETE_OUTCOME_UNKNOWN, newSecretKey, OutcomeUnknownError, type VaultSession } from "../vault/session";
 import { loadWasm } from "../wasm";
 import { AccountRows, DeleteAccountRow } from "./AccountSettings";
 import { KIT_OUTDATED } from "./accountKit";
@@ -98,7 +98,7 @@ describe("アカウントの削除の画面", () => {
   it("結果が分からなければ［ログアウト］を出し、再試行もできる", async () => {
     const session = stubSession({
       deleteAccount: vi.fn(async () => {
-        throw new OutcomeUnknownError("アカウントの削除が済んだか確かめられませんでした。");
+        throw new OutcomeUnknownError(DELETE_OUTCOME_UNKNOWN);
       }),
     });
     const exit = exits();
@@ -108,7 +108,7 @@ describe("アカウントの削除の画面", () => {
     fill("マスターパスワード", "pw");
     fill("Secret Key", "sk");
     fireEvent.click(screen.getByRole("button", { name: "アカウントを削除" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("確かめられませんでした");
+    expect(await screen.findByRole("alert")).toHaveTextContent(DELETE_OUTCOME_UNKNOWN);
     expect(screen.getByRole("button", { name: "再試行" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     expect(exit.onForget).toHaveBeenCalled();

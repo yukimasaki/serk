@@ -265,7 +265,7 @@ export function App({ bridge }: { bridge: Bridge }) {
 
 /** 確かめで続けるボタンの名前（WebUI と同じ）。 */
 const CONFIRM_ACTIONS: Record<AccountConfirmation, string> = {
-  rebuild: "作り直す",
+  rebuild: "続ける",
   newAccount: "続ける",
   changed: "別のアカウントとして使う",
 };

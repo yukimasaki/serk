@@ -1,17 +1,19 @@
 import { useEffect, useId, useMemo, useState } from "react";
+import { Button } from "@/components/m3e/button";
 import { ApiClient } from "../api/client";
 import { checkSignupsOpen, isRegistrationClosed } from "../vault/session";
-import { AuthLayout, FormTitle } from "./AuthScreen";
+import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
 
 /**
  * マスターパスワードを忘れたときの画面（ADR 0016 の 4-1・4-2）。ログインしていなくても開ける。
- *
- * serk もサーバの管理者もパスワードを戻せないので、取り戻せる場合と、アカウントを削除して作り直す道を
- * 並べる。登録を閉じたサーバでは、作り直せないことも出す（`registration-params` で見る）。
+ * 利用者が取れる道（緊急キットでログインする、アカウントを作り直す）だけを並べる。登録を閉じたサーバでは、
+ * 作り直せないことを 1 行で出す（`registration-params` で見る）。
  */
 export function ForgotPassword({ api: given }: { api?: ApiClient }) {
   const api = useMemo(() => given ?? new ApiClient(), [given]);
   const titleId = useId();
+  const kitId = useId();
+  const recreateId = useId();
   const [closed, setClosed] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
@@ -26,24 +28,25 @@ export function ForgotPassword({ api: given }: { api?: ApiClient }) {
 
   return (
     <AuthLayout>
-      <section aria-labelledby={titleId} className="flex flex-col gap-4">
-        <FormTitle id={titleId}>マスターパスワードを忘れた場合</FormTitle>
-        <ul className="flex list-disc flex-col gap-3 pl-5 text-body-medium">
-          <li>serk もサーバの管理者も、マスターパスワードを戻せません。</li>
-          <li>緊急キットにマスターパスワードを書いていれば、それと Secret Key でログインできます。</li>
-          <li>パスキーを登録したアカウントは、パスキーか未使用の復旧コードも要ります。</li>
-          <li>
-            どれも無ければ、管理者にアカウントの削除を頼み、作り直します。すべての Vault・アイテム・履歴は消えます。
-          </li>
-          <li>ロックしていない端末があれば、削除の前に、そこで要るアイテムを控えてください。</li>
-          {closed && <li>このサーバは登録を閉じているので、このままでは作り直せません。</li>}
-        </ul>
-        <p className="text-body-small text-on-surface-variant">
-          管理者の削除：<code className="font-mono break-all">serk-server account delete --email &lt;メールアドレス&gt;</code>
-        </p>
-        <a href="/" className="self-center px-3 py-2 text-label-large text-primary">
-          ログインに戻る
-        </a>
+      <section aria-labelledby={titleId} className="flex flex-col gap-6">
+        <h1 id={titleId} className="sr-only">
+          マスターパスワードを忘れた場合
+        </h1>
+        <section aria-labelledby={kitId} className="flex flex-col gap-4">
+          <FormTitle id={kitId}>緊急キットでログイン</FormTitle>
+          <Button type="button" className="w-full" onClick={() => window.location.assign("/")}>
+            ログインに戻る
+          </Button>
+        </section>
+        <section aria-labelledby={recreateId} className="flex flex-col gap-3">
+          <h2 id={recreateId} className="text-title-medium">
+            アカウントを作り直す（すべてのデータを削除）
+          </h2>
+          {closed && <ErrorMessage>このサーバは登録を受け付けていません</ErrorMessage>}
+          <code className="rounded-md bg-surface-container-highest px-4 py-3 font-mono text-body-small break-all">
+            serk-server account delete --email &lt;メールアドレス&gt;
+          </code>
+        </section>
       </section>
     </AuthLayout>
   );
