@@ -1,6 +1,6 @@
 # 0017. パスキーの PRF 拡張で、マスターパスワードなしにデータを開く（Account Key を足す）
 
-- 状態: 提案（下書き）
+- 状態: 決定
 - 日付: 2026-12-10
 - 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0016](0016-account-lifecycle.md)、[#168](https://github.com/yukimasaki/serk/issues/168)、[#163](https://github.com/yukimasaki/serk/issues/163)、[#154](https://github.com/yukimasaki/serk/issues/154)、[#167](https://github.com/yukimasaki/serk/issues/167)
 
@@ -118,10 +118,10 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 ```
 
 - **入力を定数にする理由**：解錠のログイン（4）は、メールアドレスを聞かずに認証器にクレデンシャルを選ばせる（discoverable credential）。どのクレデンシャルが選ばれるかが分からないので、クレデンシャルごとの入力（`evalByCredential`）は使えない。PRF の値は RP ID とクレデンシャルごとに違うので、入力が定数でも、クレデンシャルの間で値が同じになることは無い。WebAuthn の仕様も、ブラウザが入力に `"WebAuthn PRF"` の前置きを付けてハッシュするので、ほかの用途の `hmac-secret` の値とは混ざらない
-- **Secret Key を混ぜる**（推す案。この ADR が提案のあいだは未決）：PRF Wrap Key の HKDF の salt に Secret Key を入れる。Secret Key は ADR 0003 の 2 のとおり、端末にあってサーバには無い値で、次を守る
+- **Secret Key を混ぜる**（採る）：PRF Wrap Key の HKDF の salt に Secret Key を入れる。Secret Key は ADR 0003 の 2 のとおり、端末にあってサーバには無い値で、次を守る
   - 同期するパスキーが、パスキーの同期先のアカウント（Google、Apple）ごと盗まれても、Secret Key が無ければデータは開けない（ログインのセッションは作れる。7）
   - サーバの DB が漏れたときの守りは、PRF の値（256 ビット）だけで足りる。Secret Key は、この点では守りを足さない
-  - 代わりに、PIN だけで開くには、その端末に Secret Key が保存されている必要がある。WebUI では #167（Secret Key をこの端末に覚えさせる）が要る。保存していない端末では、PRF の解錠でも Secret Key を聞く（マスターパスワードは聞かない）
+  - 代わりに、PIN だけで開くには、その端末に Secret Key が保存されている必要がある。WebUI では #167（Secret Key をこの端末に覚えさせる）が要る。#167 は入れると決めた。保存していない端末では、PRF の解錠でも Secret Key を聞く（マスターパスワードは聞かない）
 - Secret Key を混ぜない案は、7 と却下した案に書く
 
 ### 4. PRF の解錠でログインする
