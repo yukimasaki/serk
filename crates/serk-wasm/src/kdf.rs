@@ -41,6 +41,16 @@ pub fn check_master_kdf_cost(
     check(&MASTER_COST_RANGE, memory_kib, iterations, parallelism).map_err(to_js_error)
 }
 
+/// 第 2 段の下限のコスト（`[memory_kib, iterations, parallelism]`）。
+///
+/// 目標の無いサーバで v1 のアカウントのパスワードを変えるときの第 2 段のコスト（ADR 0016 の 2-2 の表）。
+/// サーバも同じ `serk-core` の定数と照らす。
+#[wasm_bindgen]
+pub fn master_kdf_cost_min() -> Vec<u32> {
+    let min = MASTER_COST_RANGE.min;
+    vec![min.memory_kib, min.iterations, min.parallelism]
+}
+
 /// 第 2 段の新しいソルト（16 バイト）を CSPRNG で作る。ソルトは秘密ではない。
 #[wasm_bindgen]
 pub fn generate_master_kdf_salt() -> Result<Uint8Array, JsError> {

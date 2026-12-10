@@ -6,14 +6,24 @@ import { loadWasm } from "../wasm";
 import { printer } from "./EmergencyKit";
 import { SettingsPanel } from "./SettingsPanel";
 
-/** パスキーを登録していないアカウント（パスキーの節は［パスキーを追加］だけを出す）。 */
-const noPasskeys = { passkeys: async () => [] };
+/**
+ * パスキーを登録していないアカウント（パスキーの節は［パスキーを追加］だけを出す）。`GET /account` は、
+ * ほかの端末でメールアドレスを変えたあとの今の値を返す。
+ */
+const noPasskeys = {
+  passkeys: async () => [],
+  account: async () => ({ account_id: "acct-1", email: "now@example.com", master_key_generation: 0, passkeys: 0 }),
+};
 
-function stubSession(verify: (password: string, secretKey: string) => Promise<boolean> = async () => true) {
+function stubSession(
+  verify: (password: string, secretKey: string) => Promise<boolean> = async () => true,
+  api: Record<string, unknown> = noPasskeys,
+) {
   return {
     email: "user@example.com",
+    accountId: "acct-1",
     locked: false,
-    api: noPasskeys,
+    api,
     subscribe: () => () => {},
     verifyCredentials: vi.fn(verify),
   } as unknown as VaultSession;
@@ -134,6 +144,16 @@ describe("緊急キット（#165）", () => {
     }
   });
 
+  it("今のメールアドレスを取れなければ、印刷しない", async () => {
+    await loadWasm();
+    const print = vi.spyOn(printer, "print").mockImplementation(() => {});
+    const api = { ...noPasskeys, account: async () => Promise.reject(new TypeError("offline")) };
+    await open(stubSession(async () => true, api), newSecretKey());
+    expect(await screen.findByRole("alert")).toHaveTextContent("メールアドレスを確認できなかった");
+    expect(print).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "印刷" })).toBeEnabled();
+  });
+
   it("マスターパスワードと Secret Key が合わなければ、印刷しない", async () => {
     const print = vi.spyOn(printer, "print").mockImplementation(() => {});
     await open(stubSession(async () => false), "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A");
@@ -157,7 +177,9 @@ describe("緊急キット（#165）", () => {
     await screen.findByRole("button", { name: "緊急キットを印刷" });
     expect(session.verifyCredentials).toHaveBeenCalledWith("correct horse battery", sk.toLowerCase().replaceAll("-", ""));
     expect(sheet).toContain(sk);
-    expect(sheet).toContain("user@example.com");
+    // ログインのときの値ではなく、印刷の直前に `GET /account` で取った今の値（ADR 0016 の 4-1）。
+    expect(sheet).toContain("now@example.com");
+    expect(sheet).not.toContain("user@example.com");
     expect(sheet).not.toContain("correct horse battery");
     expect(document.querySelector(".serk-print-sheet")).toBeNull();
     expect(screen.queryByLabelText("マスターパスワード")).not.toBeInTheDocument();
