@@ -414,8 +414,10 @@ async fn take_challenge(
             .bind(now)
             .fetch_optional(&mut *tx)
             .await?;
+            // 操作用のトークンは残す（確かめに失敗しても、同じ画面で challenge を取り直して再試行や
+            // 拒否ができるように。照会の枠を使い切られていても止めない、ADR 0015 の 3-2）。
             sqlx::query(
-                "UPDATE pending_logins SET approval_state = NULL, approval_token_hash = NULL
+                "UPDATE pending_logins SET approval_state = NULL
                  WHERE id = ? AND approval_token_hash = ? AND status = 'pending' AND expires_at > ?",
             )
             .bind(id)
@@ -712,8 +714,43 @@ pub struct DenyRequest {
     pub approval_token: Zeroizing<String>,
 }
 
+#[derive(Deserialize)]
+pub struct ApprovalOptionsRequest {
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub approval_token: Zeroizing<String>,
+}
+
+/// `POST /auth/login/approvals/options`：照会で出した操作用のトークンで、パスキーの要求の
+/// オプションを作り直す（確かめに失敗したあとの再試行。照会の枠では数えない）。
+pub async fn approval_options(
+    State(state): State<AppState>,
+    SecretJson(req): SecretJson<ApprovalOptionsRequest>,
+) -> ApiResult<Json<OptionsResponse>> {
+    let pending = pending_for_action(&state, &req.approval_token).await?;
+    let passkeys = load_passkeys(&state.pool, pending.user_id).await?;
+    if passkeys.is_empty() {
+        return Err(ApiError::Conflict("no_passkeys"));
+    }
+    let (options, auth_state) = start_authentication(&state, &passkeys)?;
+    let res = sqlx::query(
+        "UPDATE pending_logins SET approval_state = ?
+         WHERE id = ? AND approval_token_hash = ? AND status = 'pending' AND expires_at > ?",
+    )
+    .bind(challenge_json(&auth_state)?)
+    .bind(&pending.id)
+    .bind(token_hash(&req.approval_token))
+    .bind(now_ms())
+    .execute(&state.pool)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(OptionsResponse { options }))
+}
+
 /// `POST /auth/login/approvals/approve`：パスキーで確かめ、保留中のログインを承認済みにする（204）。
-/// 端末は次のポーリングでトークンを受け取る。合わなければ 403 `second_factor_failed`。
+/// 端末は次のポーリングでトークンを受け取る。合わなければ 403 `second_factor_failed`。操作用の
+/// トークンは残るので、`approvals/options` で challenge を取り直して再試行するか、拒否できる。
 pub async fn approval_approve(
     State(state): State<AppState>,
     SecretJson(req): SecretJson<ApproveRequest>,
