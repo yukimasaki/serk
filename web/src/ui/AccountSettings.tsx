@@ -124,7 +124,7 @@ function ChangedNotice({
               onDone();
             }}
           >
-            閉じる
+            完了
           </Button>
           <Button type="button" disabled={busy} onClick={() => void run()}>
             {busy ? "準備中…" : "緊急キットを印刷"}
