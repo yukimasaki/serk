@@ -7,7 +7,7 @@ import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
 /**
  * マスターパスワードを忘れたときの画面（ADR 0016 の 4-1・4-2）。ログインしていなくても開ける。
  * 利用者が取れる道（緊急キットでログインする、アカウントを作り直す）だけを並べる。登録を閉じたサーバでは、
- * 作り直せないこと、招待制のサーバでは新しい招待のコードが要ることを 1 行で出す（`registration-params` で見る）。
+ * 作り直せないこと、招待制のサーバでは新しい招待コードが要ることを 1 行で出す（`registration-params` で見る）。
  */
 export function ForgotPassword({ api: given }: { api?: ApiClient }) {
   const api = useMemo(() => given ?? new ApiClient(), [given]);
@@ -46,7 +46,7 @@ export function ForgotPassword({ api: given }: { api?: ApiClient }) {
             アカウントを作り直す（すべてのデータを削除）
           </h2>
           {signups === "closed" && <ErrorMessage>このサーバは登録を受け付けていません</ErrorMessage>}
-          {signups === "invite" && <ErrorMessage>新しい招待のコードが必要です</ErrorMessage>}
+          {signups === "invite" && <ErrorMessage>新しい招待コードが必要です</ErrorMessage>}
           <code className="rounded-md bg-surface-container-highest px-4 py-3 font-mono text-body-small break-all">
             serk-server account delete --email &lt;メールアドレス&gt;
           </code>

@@ -1,6 +1,6 @@
-//! 招待のコード（ADR 0016 の 1-2）。
+//! 招待コード（ADR 0016 の 1-2）。
 //!
-//! `SERK_SIGNUPS_ALLOWED=invite` のサーバは、招待のコードを持つ人だけを登録させる。コードは管理者の
+//! `SERK_SIGNUPS_ALLOWED=invite` のサーバは、招待コードを持つ人だけを登録させる。コードは管理者の
 //! サブコマンド（`serk-server invite create`）が DB に直接書き、標準出力に一度だけ出す。サーバは
 //! SHA-256 だけを持つ。
 //!
@@ -24,9 +24,9 @@ use crate::db::now_ms;
 use crate::error::{ApiError, ApiResult};
 use crate::source::ClientSource;
 
-/// 招待のコードの乱数の長さ（バイト）。80 ビット。
+/// 招待コードの乱数の長さ（バイト）。80 ビット。
 const INVITE_BYTES: usize = 10;
-/// 招待のコードの文字数（Crockford の base32、区切りを除く）。
+/// 招待コードの文字数（Crockford の base32、区切りを除く）。
 const INVITE_LEN: usize = 16;
 
 /// 保存する形（用途の印を前に付けた SHA-256）。
@@ -37,7 +37,7 @@ fn invite_hash(normalized: &str) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
-/// 招待のコードを作って保存し、行の ID と表示の形のコードを返す（管理者のサブコマンド）。
+/// 招待コードを作って保存し、行の ID と表示の形のコードを返す（管理者のサブコマンド）。
 pub async fn create(
     pool: &sqlx::SqlitePool,
     email: Option<&str>,
@@ -167,7 +167,7 @@ pub async fn purge(
         .map(|r| r.rows_affected())
 }
 
-/// 招待のコードを確かめる（ADR 0016 の 1-2）。送り元ごとに、無効なコードを `invite_failure_window` のあいだ
+/// 招待コードを確かめる（ADR 0016 の 1-2）。送り元ごとに、無効なコードを `invite_failure_window` のあいだ
 /// `invite_failures_per_source` 回まで許し、超えたら 429。送り元の取り方は [`ClientSource`]（#190）。
 /// 合えば `true`。合わなければ無効なコードとして数えたまま `false`。
 pub(crate) async fn verify<'e, E>(
@@ -198,7 +198,7 @@ pub struct InviteCheck {
     pub email: String,
 }
 
-/// `POST /auth/registration-params`：招待のコードを確かめ、通れば `GET` と同じ応答を返す（ADR 0016 の 1-2）。
+/// `POST /auth/registration-params`：招待コードを確かめ、通れば `GET` と同じ応答を返す（ADR 0016 の 1-2）。
 ///
 /// 招待制でないサーバでは、コードを見ずに `GET` と同じ扱いにする（閉じていれば 403
 /// `registration_closed`）。メールアドレスは、メールアドレスを付けた招待との一致を確かめるためだけに使い、

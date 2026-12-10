@@ -606,7 +606,7 @@ function RegisterFlow({
 }) {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
-  /** 招待のコード（招待制のサーバ。ADR 0016 の 1-2）。確かめたコードで登録する。 */
+  /** 招待コード（招待制のサーバ。ADR 0016 の 1-2）。確かめたコードで登録する。 */
   const [inviteCode, setInviteCode] = useState("");
   const [secretKey, setSecretKey] = useState<string | null>(null);
   const [stored, setStored] = useState(false);
@@ -689,7 +689,7 @@ function RegisterFlow({
     setPreparing(true);
     try {
       // Secret Key を作る前に、登録できるかを確かめ直す（画面を開いたあとに閉じられたときのため）。
-      // 招待制のサーバでは、招待のコードとメールアドレスの組を確かめる（違うアドレスで Secret Key を作らない）。
+      // 招待制のサーバでは、招待コードとメールアドレスの組を確かめる（違うアドレスで Secret Key を作らない）。
       const invite = signups === "invite" ? { code: inviteCode.trim(), email: email.trim() } : null;
       const target = await checkSignupsOpen(api, { signal: unmounted.current.signal, invite });
       if (unmounted.current.signal.aborted) return;
@@ -700,7 +700,7 @@ function RegisterFlow({
     } catch (err) {
       if (isRegistrationClosed(err)) setSignups("closed");
       else if (isInviteRequired(err)) {
-        // 画面を開いたあとに招待制になった。招待のコードを入力させる。
+        // 画面を開いたあとに招待制になった。招待コードを入力させる。
         setSignups("invite");
         setError(describeAuthError(err));
       } else setError(describeAuthError(err));
@@ -741,10 +741,10 @@ function RegisterFlow({
       if (retry && ((err instanceof ApiError && err.status === 409) || inviteUsed)) {
         // 前回の登録がサーバで完了していた可能性がある。その場合はこの Secret Key で入れる。
         setAlreadyRegistered(true);
-        // 招待のコードが使えなくなっただけ（取り消し・期限切れ）のこともあるので、登録済みとは言い切らない。
+        // 招待コードが使えなくなっただけ（取り消し・期限切れ）のこともあるので、登録済みとは言い切らない。
         setError(
           inviteUsed
-            ? "招待のコードが使えません。前回の登録が完了していれば、この Secret Key でログインできます。"
+            ? "招待コードが使えません。前回の登録が完了していれば、この Secret Key でログインできます。"
             : "このメールアドレスは登録済みです。前回の登録が完了していれば、この Secret Key でログインできます。",
         );
       } else {
@@ -919,7 +919,7 @@ function RegisterFlow({
         <PasswordInput label="マスターパスワード（確認）" value={confirm} onChange={setConfirm} autoComplete="new-password" />
         {signups === "invite" && (
           <TextField
-            label="招待のコード"
+            label="招待コード"
             required
             autoComplete="off"
             spellCheck={false}

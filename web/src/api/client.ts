@@ -461,7 +461,7 @@ export class ApiClient {
   }
 
   /**
-   * 招待制のサーバ（`GET` が 403 `invite_required`）で、招待のコードを確かめて第 2 段の目標を取る
+   * 招待制のサーバ（`GET` が 403 `invite_required`）で、招待コードを確かめて第 2 段の目標を取る
    * （ADR 0016 の 1-2）。コードは URL に入れず、本文で送る。無効なら 403 `invite_invalid`。
    */
   async registrationParamsWithInvite(inviteCode: string, email: string, signal?: AbortSignal): Promise<KdfCost | null> {

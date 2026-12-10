@@ -53,7 +53,7 @@ impl Config {
     /// - `SERK_KDF_TARGET`：鍵導出の第 2 段と検証子の目標のコスト（ADR 0012）。
     ///   `<メモリ（KiB）>,<反復回数>,<並列度>` の形（例 `262144,3,1`）。無ければ作り直さない
     /// - `SERK_SIGNUPS_ALLOWED`：`false` / `0` / `no` で、アカウントの登録を断る（既定は受け付ける）。
-    ///   使う人のアカウントを作ったあとで閉じる。`invite` なら、招待のコード（`serk-server invite create`）を
+    ///   使う人のアカウントを作ったあとで閉じる。`invite` なら、招待コード（`serk-server invite create`）を
     ///   持つ人だけを登録させる（ADR 0016 の 1-2）
     /// - `SERK_KEY_HIERARCHY_V2`：`true` / `1` / `yes` で、鍵の階層の版 2（Account Key を挟む形。
     ///   ADR 0017 の 1）への切り替えの確定を受け付ける（既定は受け付けない）。**Account Key の作り直し
@@ -340,10 +340,10 @@ pub struct Settings {
     /// アカウントの登録（`/auth/register` と `/auth/registration-params`）を受け付けるか
     /// （`SERK_SIGNUPS_ALLOWED`）。`false` なら 403 `registration_closed` を返す。
     pub signups_allowed: bool,
-    /// 招待のコードを持つ人だけを登録させるか（`SERK_SIGNUPS_ALLOWED=invite`、ADR 0016 の 1-2）。
+    /// 招待コードを持つ人だけを登録させるか（`SERK_SIGNUPS_ALLOWED=invite`、ADR 0016 の 1-2）。
     /// 真なら `signups_allowed` も真。`GET /auth/registration-params` は 403 `invite_required` を返す。
     pub invite_only: bool,
-    /// 送り元ごとに、無効な招待のコード（`invite_invalid`）を `invite_failure_window` のあいだに許す回数。
+    /// 送り元ごとに、無効な招待コード（`invite_invalid`）を `invite_failure_window` のあいだに許す回数。
     /// 超えたら 429。
     pub invite_failures_per_source: u32,
     pub invite_failure_window: Duration,
@@ -465,7 +465,7 @@ impl Settings {
         }
     }
 
-    /// 送り元ごとの、無効な招待のコードの制限（ADR 0016 の 1-2）。
+    /// 送り元ごとの、無効な招待コードの制限（ADR 0016 の 1-2）。
     pub fn invite_limits(&self) -> crate::source::SourceLimits {
         crate::source::SourceLimits {
             max_in_flight: self.source_max_in_flight.max(1),

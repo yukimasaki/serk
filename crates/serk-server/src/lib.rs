@@ -37,7 +37,7 @@ pub struct AppState {
     /// 検証子の計算の枠のうち、登録が同時に使える数（ADR 0016 の 1-2）。枠が 2 つ以上なら半分にし、残りを
     /// ログインのために空けておく。枠が 1 つなら `None`（取り置けないので、上限を置かない）。
     pub registration_slots: Option<Arc<tokio::sync::Semaphore>>,
-    /// 送り元ごとの、無効な招待のコードの数（ADR 0016 の 1-2。送り元は [`source::ClientSource`]）。
+    /// 送り元ごとの、無効な招待コードの数（ADR 0016 の 1-2。送り元は [`source::ClientSource`]）。
     pub invite_limiter: Arc<source::SourceLimiter>,
     /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
     pub verifier_layers: Arc<Vec<Argon2Cost>>,

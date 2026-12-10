@@ -54,7 +54,7 @@ export class FakeServer {
   signupsAllowed = true;
   /** 招待制か（`SERK_SIGNUPS_ALLOWED=invite`、ADR 0016 の 1-2）。 */
   inviteOnly = false;
-  /** 招待のコード（区切りなしの大文字）→ 宛先のメールアドレス（`null` は誰でも）と使用済みか。 */
+  /** 招待コード（区切りなしの大文字）→ 宛先のメールアドレス（`null` は誰でも）と使用済みか。 */
   invites = new Map<string, { email: string | null; used: boolean }>();
   /** 第 2 段の目標（`SERK_KDF_TARGET`）。`null` は設定なし。 */
   kdfTarget: KdfCost | null = null;

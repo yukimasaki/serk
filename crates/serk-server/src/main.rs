@@ -21,7 +21,7 @@ enum Command {
         #[command(subcommand)]
         action: AccountAction,
     },
-    /// 招待のコードを管理する（`SERK_SIGNUPS_ALLOWED=invite` のサーバ。DB に直接書く。ADR 0016 の 1-2）。
+    /// 招待コードを管理する（`SERK_SIGNUPS_ALLOWED=invite` のサーバ。DB に直接書く。ADR 0016 の 1-2）。
     Invite {
         #[command(subcommand)]
         action: InviteAction,
@@ -30,7 +30,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum InviteAction {
-    /// 招待のコードを発行する。コードはこのときに一度だけ表示する。
+    /// 招待コードを発行する。コードはこのときに一度だけ表示する。
     Create {
         /// このメールアドレスでだけ使える招待にする。
         #[arg(long)]
@@ -119,7 +119,7 @@ async fn invite(
         InviteAction::Create { email, expires } => {
             if !config.settings.invite_only {
                 eprintln!(
-                    "SERK_SIGNUPS_ALLOWED が invite ではありません。招待のコードは登録で使われません"
+                    "SERK_SIGNUPS_ALLOWED が invite ではありません。招待コードは登録で使われません"
                 );
             }
             let (id, code) =
@@ -242,7 +242,7 @@ async fn delete_account(
         );
     } else if config.settings.invite_only {
         println!(
-            "このサーバは招待制（SERK_SIGNUPS_ALLOWED=invite）なので、作り直すには新しい招待のコード（serk-server invite create）が要ります。"
+            "このサーバは招待制（SERK_SIGNUPS_ALLOWED=invite）なので、作り直すには新しい招待コード（serk-server invite create）が要ります。"
         );
     }
     println!(

@@ -221,8 +221,8 @@ export function describeAuthError(err: unknown): string {
         if (err.code === "registration_closed") {
           return "このサーバはアカウントの登録を受け付けていません。";
         }
-        if (err.code === "invite_invalid") return "招待のコードが正しくありません。";
-        if (err.code === "invite_required") return "招待のコードが必要です。";
+        if (err.code === "invite_invalid") return "招待コードが正しくありません。";
+        if (err.code === "invite_required") return "招待コードが必要です。";
         return `サーバでエラーが発生しました（${err.code}）。`;
       case 409:
         if (err.code === "kdf_target_changed") {
@@ -358,7 +358,7 @@ export async function checkSignupsOpen(
   }: {
     signal?: AbortSignal;
     timeoutMs?: number;
-    /** 招待制のサーバ（ADR 0016 の 1-2）で確かめる招待のコードとメールアドレス。 */
+    /** 招待制のサーバ（ADR 0016 の 1-2）で確かめる招待コードとメールアドレス。 */
     invite?: { code: string; email: string } | null;
   } = {},
 ): Promise<KdfCost | null> {
@@ -398,7 +398,7 @@ export function checkRegistrationTarget(target: KdfCost | null): void {
   if (target !== null && (!isCost(target) || !costChecks().master(target))) throw new UserError(COST_OUT_OF_RANGE);
 }
 
-/** 招待制のサーバの断り（403 `invite_required`。招待のコードを聞く）か。 */
+/** 招待制のサーバの断り（403 `invite_required`。招待コードを聞く）か。 */
 export function isInviteRequired(err: unknown): boolean {
   return err instanceof ApiError && err.status === 403 && err.code === "invite_required";
 }
@@ -463,7 +463,7 @@ async function registerOnce(
 ): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     const defaults = await api.kdfParams(email);
-    // 招待制のサーバでは、登録の直前の取り直しも招待のコードで確かめる（ADR 0016 の 1-2）。
+    // 招待制のサーバでは、登録の直前の取り直しも招待コードで確かめる（ADR 0016 の 1-2）。
     const target =
       inviteCode === null
         ? await api.registrationParams()

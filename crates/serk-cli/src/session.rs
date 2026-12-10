@@ -71,8 +71,8 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
         (Some(403), Some("registration_closed")) => {
             Some("このサーバはアカウントの登録を受け付けていません")
         }
-        (Some(403), Some("invite_invalid")) => Some("招待のコードが正しくありません"),
-        (Some(403), Some("invite_required")) => Some("招待のコードが必要です"),
+        (Some(403), Some("invite_invalid")) => Some("招待コードが正しくありません"),
+        (Some(403), Some("invite_required")) => Some("招待コードが必要です"),
         (Some(409), Some("master_key_changed")) => Some(
             "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してから、もう一度実行してください",
         ),
@@ -542,7 +542,7 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     // 止める。控えた Secret Key が使えないまま残らないように（ADR 0016 の 1-1）。第 2 段の目標は
     // 登録の直前に取り直すが、範囲の外の目標なら、ここで止める（登録の直前にも確かめ直す）。
     //
-    // 招待制のサーバ（403 `invite_required`）では、招待のコードを聞いて確かめる（ADR 0016 の 1-2）。
+    // 招待制のサーバ（403 `invite_required`）では、招待コードを聞いて確かめる（ADR 0016 の 1-2）。
     // 確かめたコードは、登録の直前の取り直しと登録にも使う。
     let invite = match client.registration_params() {
         Ok(target) => {
@@ -556,7 +556,7 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
             ref code,
             ..
         }) if code == "invite_required" => {
-            let code = ctx.prompter.hidden("招待のコード: ")?;
+            let code = ctx.prompter.hidden("招待コード: ")?;
             if let Some(t) = client
                 .registration_params_with_invite(&code, &email)
                 .map_err(api_error)?

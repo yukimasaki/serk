@@ -440,7 +440,7 @@ fn register_stops_before_the_secret_key_when_signups_are_closed() {
     assert_eq!(server.scalar("SELECT COUNT(*) FROM users"), 0);
 }
 
-/// #155：招待制のサーバでは、招待のコードを聞いて確かめてから Secret Key を作り、同じコードで登録する。
+/// #155：招待制のサーバでは、招待コードを聞いて確かめてから Secret Key を作り、同じコードで登録する。
 /// 無効なコードなら、パスワードを聞く前、Secret Key を作って出す前に止める。
 #[test]
 fn register_asks_for_an_invite_code_on_invite_only_servers() {
@@ -466,7 +466,7 @@ fn register_asks_for_an_invite_code_on_invite_only_servers() {
     let p = Scripted::new(&["AAAA-AAAA-AAAA-AAAA"]);
     let err = session::register(&ctx_with(p.clone()), args()).unwrap_err();
     assert!(
-        format!("{err:#}").contains("招待のコードが正しくありません"),
+        format!("{err:#}").contains("招待コードが正しくありません"),
         "{err:#}"
     );
     assert!(p.shown.borrow().is_empty());
@@ -476,7 +476,7 @@ fn register_asks_for_an_invite_code_on_invite_only_servers() {
     let p = Scripted::new(&[other.as_str()]);
     let err = session::register(&ctx_with(p.clone()), args()).unwrap_err();
     assert!(
-        format!("{err:#}").contains("招待のコードが正しくありません"),
+        format!("{err:#}").contains("招待コードが正しくありません"),
         "{err:#}"
     );
     assert_eq!(server.scalar("SELECT COUNT(*) FROM users"), 0);

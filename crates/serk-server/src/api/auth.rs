@@ -570,7 +570,7 @@ pub struct RegisterRequest {
     /// base64url の Auth Key（32 バイト）。
     #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
     pub auth_key: Zeroizing<String>,
-    /// 招待のコード（招待制のサーバで必須。ADR 0016 の 1-2）。
+    /// 招待コード（招待制のサーバで必須。ADR 0016 の 1-2）。
     #[serde(default, deserialize_with = "optional_secret")]
     pub invite_code: Option<Zeroizing<String>>,
 }
@@ -733,7 +733,7 @@ pub struct RegistrationParams {
 ///
 /// サーバ全体で 1 つの値で、メールアドレスを受け取らないので、アカウントの有無とは関係が無い。
 ///
-/// 招待制のサーバでは 403 `invite_required` を返す。クライアントは招待のコードを聞き、
+/// 招待制のサーバでは 403 `invite_required` を返す。クライアントは招待コードを聞き、
 /// `POST /auth/registration-params` で確かめる（[`invites::check_registration`]）。
 pub async fn registration_params(
     State(state): State<AppState>,

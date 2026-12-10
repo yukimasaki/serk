@@ -159,7 +159,7 @@ impl TestServer {
         }
     }
 
-    /// 招待のコードを発行する（管理者の `serk-server invite create`）。表示の形のコードを返す。
+    /// 招待コードを発行する（管理者の `serk-server invite create`）。表示の形のコードを返す。
     pub fn invite(&self, email: Option<&str>) -> String {
         self.rt.block_on(async {
             let (_, code) = serk_server::api::invites::create(

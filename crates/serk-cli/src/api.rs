@@ -561,7 +561,7 @@ impl Client {
         parse_registration_params(&body)
     }
 
-    /// 招待制のサーバ（`GET` が 403 `invite_required`）で、招待のコードを確かめて第 2 段の目標を取る
+    /// 招待制のサーバ（`GET` が 403 `invite_required`）で、招待コードを確かめて第 2 段の目標を取る
     /// （`POST /auth/registration-params`、ADR 0016 の 1-2）。コードは URL に入れず、本文で送る。
     /// 無効なら 403 `invite_invalid`。
     pub fn registration_params_with_invite(

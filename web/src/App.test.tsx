@@ -451,21 +451,21 @@ describe("App", () => {
     expect(await screen.findByRole("heading", { name: "ログイン" })).toBeInTheDocument();
   });
 
-  it("招待制のサーバでは、招待のコードを確かめてから Secret Key を作り、同じコードで登録する", async () => {
+  it("招待制のサーバでは、招待コードを確かめてから Secret Key を作り、同じコードで登録する", async () => {
     server.inviteOnly = true;
     server.invites.set("ABCDEFGHJKMNPQRS", { email: null, used: false });
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
-    await screen.findByLabelText("招待のコード");
+    await screen.findByLabelText("招待コード");
     type("メールアドレス", "user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("マスターパスワード（確認）", "correct horse battery");
-    type("招待のコード", "zzzz-zzzz-zzzz-zzzz");
+    type("招待コード", "zzzz-zzzz-zzzz-zzzz");
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("招待のコードが正しくありません");
+    expect(await screen.findByRole("alert")).toHaveTextContent("招待コードが正しくありません");
     expect(screen.queryByTestId("secret-key")).not.toBeInTheDocument();
 
-    type("招待のコード", "abcd-efgh-jkmn-pqrs");
+    type("招待コード", "abcd-efgh-jkmn-pqrs");
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
     await screen.findByTestId("secret-key");
     // コードは URL に入れず、本文で送る。
