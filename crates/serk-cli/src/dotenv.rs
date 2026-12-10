@@ -318,7 +318,7 @@ fn scan(text: &str) -> Result<Vec<Entry<'_>>, ParseError> {
 /// 代入の値を、どの読み手でも同じになる場合だけ取り出す。
 ///
 /// `spaced` は、`=` と値のあいだに空白があったか（`A= # c` は空の値とコメントになる）。
-fn entry_value(value: &str, spaced: bool) -> Result<&str, Problem> {
+fn entry_value(value: &str, spaced: bool) -> Result<Zeroizing<String>, Problem> {
     let value = match value.chars().next() {
         Some('`') => return Err(Problem::Backtick),
         Some(quote @ ('"' | '\'')) => {
@@ -333,21 +333,23 @@ fn entry_value(value: &str, spaced: bool) -> Result<&str, Problem> {
             if quote == '"' && inner.contains('\\') {
                 return Err(Problem::EscapeInDoubleQuotes);
             }
-            if !inner.contains('\r') {
-                // 引用符の中の LF の改行（と単一引用符の中の `"`）は、どの読み手もそのまま読む。
-                let mode = if quote == '\'' {
-                    Mode::SingleQuoted
-                } else {
-                    Mode::Write
-                };
-                inner
-                    .split('\n')
-                    .try_for_each(|line| check(line, mode))
-                    .map_err(Problem::Value)?;
-                return Ok(inner);
+            // 引用符の中の改行（と単一引用符の中の `"`）は、どの読み手もそのまま読む。
+            // CRLF は LF にして読む（単独の CR は `scan` が断っている）。
+            let mode = if quote == '\'' {
+                Mode::SingleQuoted
+            } else {
+                Mode::Write
+            };
+            let mut out = Zeroizing::new(String::with_capacity(inner.len()));
+            for (i, line) in inner.split('\n').enumerate() {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                check(line, mode).map_err(Problem::Value)?;
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str(line);
             }
-            check(inner, Mode::Write).map_err(Problem::Value)?;
-            inner
+            return Ok(out);
         }
         _ => {
             let line = value.trim_end_matches(['\n', '\r']);
@@ -371,7 +373,7 @@ fn entry_value(value: &str, spaced: bool) -> Result<&str, Problem> {
             line
         }
     };
-    Ok(value)
+    Ok(Zeroizing::new(value.to_owned()))
 }
 
 /// 取り込んだ変数（名前と値）の並び。
@@ -379,7 +381,8 @@ pub type Vars = Vec<(String, Zeroizing<String>)>;
 
 /// `.env` の内容から、変数をファイルの順に取り出す。
 ///
-/// 読み手で解釈が割れる行が 1 つでもあれば、最初のその行の番号と理由だけを返す（値は返さない）。
+/// 読み手で解釈が割れる行が 1 つでもあれば、その行の番号と理由だけを返す（値は返さない）。
+/// 行の区切り（引用符の閉じ忘れなど）の誤りを先に調べ、無ければ最初の誤った代入を返す。
 pub fn parse(text: &str) -> Result<Vars, ParseError> {
     let mut vars: Vars = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -461,7 +464,7 @@ pub fn parse(text: &str) -> Result<Vars, ParseError> {
         if exported && !quoted && value.is_empty() {
             return Err(fail(Problem::ExportedEmpty));
         }
-        vars.push((key.to_owned(), Zeroizing::new(value.to_owned())));
+        vars.push((key.to_owned(), value));
     }
     Ok(vars)
 }
@@ -643,6 +646,15 @@ mod tests {
     }
 
     #[test]
+    fn parse_reads_crlf_inside_quotes_as_lf() {
+        let text = "A='x\r\ny'\r\nB=\"p\r\nq\"\r\n";
+        assert_eq!(
+            parsed(text),
+            [("A", "x\ny"), ("B", "p\nq")].map(|(k, v)| (k.to_owned(), v.to_owned()))
+        );
+    }
+
+    #[test]
     fn rendered_files_parse_back_to_the_same_values() {
         let vars = [("A", "abc # x"), ("B", "it's"), ("C", r"a\nb"), ("D", "")];
         let out = render(&vars).unwrap();
@@ -669,12 +681,12 @@ mod tests {
             ("A=SECRET#VALUE\n", 1, Problem::Hash),
             ("A=#SECRETVALUE\n", 1, Problem::Hash),
             ("A=pre$SECRETVALUE\n", 1, Problem::Value(Unsafe::Expansion)),
+            ("A=\"SECRET\rVALUE\"\n", 1, Problem::LineSeparator),
             (
-                "A=\"SECRET\r\nVALUE\"\n",
+                "A='SECRET\r\n$VALUE'\n",
                 1,
-                Problem::Value(Unsafe::Newline),
+                Problem::Value(Unsafe::Expansion),
             ),
-            ("A='SECRET\r\nVALUE'\n", 1, Problem::Value(Unsafe::Newline)),
             ("A='SECRET\n$VALUE'\n", 1, Problem::Value(Unsafe::Expansion)),
             ("A=SECRET\"VALUE\n", 1, Problem::Value(Unsafe::DoubleQuote)),
             ("A=  \nB=SECRETVALUE\n", 1, Problem::BlankValue),
