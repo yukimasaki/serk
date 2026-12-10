@@ -636,7 +636,7 @@ fn passkey_name(name: &str) -> ApiResult<String> {
 pub async fn register(
     State(state): State<AppState>,
     user: AuthUser,
-    ApiJson(req): ApiJson<RegisterRequest>,
+    SecretJson(req): SecretJson<RegisterRequest>,
 ) -> ApiResult<(StatusCode, SecretJsonResponse<RegisterResponse>)> {
     require_full_session(&user)?;
     let name = passkey_name(&req.name)?;
@@ -879,7 +879,7 @@ pub struct StepUpRequest {
 pub async fn step_up(
     State(state): State<AppState>,
     user: AuthUser,
-    ApiJson(req): ApiJson<StepUpRequest>,
+    SecretJson(req): SecretJson<StepUpRequest>,
 ) -> ApiResult<StatusCode> {
     require_full_session(&user)?;
     // 有効な challenge を取り出してから、確かめる直前に試行の枠を取る（切れた・置き換わった

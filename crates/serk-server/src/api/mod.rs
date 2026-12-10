@@ -322,6 +322,10 @@ where
 /// 読まずに断る（400 `invalid_json`。ログにも残さない）。PRF の値はサーバに送らない決まりで（ADR 0017 の
 /// 6）、クライアントの誤りを早く見つけるため。webauthn-rs の型は知らない拡張を黙って捨てるので、
 /// 型に読む前に確かめる。
+///
+/// 確かめるときに PRF の値を写さないよう、クレデンシャルの JSON は本文のバッファから借りたまま
+/// （`RawValue`）読み、値は読み飛ばす（`IgnoredAny`）。本文から借りるので、[`SecretJson`]（ゼロ化する
+/// バッファから `from_slice` で読む）の中でだけ使う。
 pub struct ClientCredential<T>(pub T);
 
 impl<T> std::ops::Deref for ClientCredential<T> {
@@ -334,17 +338,38 @@ impl<T> std::ops::Deref for ClientCredential<T> {
 
 impl<'de, T: DeserializeOwned> serde::Deserialize<'de> for ClientCredential<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::Error as _;
-        let value = serde_json::Value::deserialize(d)?;
-        let has_prf_results = ["clientExtensionResults", "extensions"]
-            .iter()
-            .filter_map(|k| value.get(k))
-            .filter_map(|ext| ext.get("prf"))
-            .any(|prf| prf.get("results").is_some());
+        use serde::de::{Error as _, IgnoredAny};
+
+        #[derive(serde::Deserialize)]
+        struct Prf {
+            #[serde(default)]
+            results: Option<IgnoredAny>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Extensions {
+            #[serde(default)]
+            prf: Option<Prf>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Probe {
+            #[serde(default, rename = "clientExtensionResults")]
+            client: Option<Extensions>,
+            #[serde(default)]
+            extensions: Option<Extensions>,
+        }
+
+        let raw: &'de serde_json::value::RawValue = serde::Deserialize::deserialize(d)?;
+        let probe: Probe =
+            serde_json::from_str(raw.get()).map_err(|_| D::Error::custom("invalid_credential"))?;
+        let has_prf_results = [probe.client, probe.extensions]
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.prf)
+            .any(|p| p.results.is_some());
         if has_prf_results {
             return Err(D::Error::custom("prf_results"));
         }
-        serde_json::from_value(value)
+        serde_json::from_str(raw.get())
             .map(Self)
             .map_err(|_| D::Error::custom("invalid_credential"))
     }

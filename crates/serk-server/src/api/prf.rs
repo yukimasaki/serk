@@ -31,7 +31,7 @@ use crate::api::auth::{
     AuthUser, KdfParamsDto, LoginInfo, MasterKdfDto, TokenResponse, ensure_auth_epoch,
     insert_session, verify_auth_key,
 };
-use crate::api::login::{release_lookup, reserve_lookup};
+use crate::api::login::{release_lookup, reserve_lookup, reserve_window};
 use crate::api::passkeys::{
     AuthenticationOptions, ReauthBody, begin_second_factor_attempt, ensure_session,
     optional_secret, random_bytes, record_assertion, require_full_session,
@@ -39,8 +39,7 @@ use crate::api::passkeys::{
     store_challenge, take_challenge, ttl_ms, webauthn,
 };
 use crate::api::{
-    ApiJson, ClientCredential, OptionalSecretJson, SecretJson, SecretJsonResponse,
-    validate_envelope,
+    ClientCredential, OptionalSecretJson, SecretJson, SecretJsonResponse, validate_envelope,
 };
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -429,15 +428,6 @@ pub struct UnlockResponse {
     pub wrapped_account_key: Option<String>,
 }
 
-/// 確かめに失敗した。challenge を消し、試行の枠はそのままにする（失敗として数える）。
-async fn unlock_failed(state: &AppState, challenge_id: &str) -> ApiResult<ApiError> {
-    sqlx::query("DELETE FROM passkey_unlock_challenges WHERE id = ?")
-        .bind(challenge_id)
-        .execute(&state.pool)
-        .await?;
-    Ok(ApiError::Unauthorized)
-}
-
 #[derive(sqlx::FromRow)]
 struct UnlockCredential {
     id: i64,
@@ -450,90 +440,89 @@ struct UnlockCredential {
 
 /// `POST /auth/passkey-unlock`：PRF のラップのあるパスキーのアサーションだけで、セッションを始める。
 ///
-/// 1. challenge を読み（無い・切れたら 401）、`userHandle` でアカウントとクレデンシャルを引く（無ければ 401）
-/// 2. 確かめる前に、クレデンシャルごとと、サーバ全体の失敗の枠と、アカウントの 2 つ目の要素の枠を取る
-///    （上限なら 429。アカウントのロックのあいだも断る）
-/// 3. 署名・user verification・署名の回数を確かめる（合わなければ challenge を消して 401）
+/// 1. `userHandle` でアカウントとクレデンシャルを引く
+/// 2. 1 つの書き込みのトランザクションで、challenge を取り出して消し（無い・切れた・使ったなら 401）、
+///    アカウントの 2 つ目の要素の枠（ロック中なら 429）、クレデンシャルごとと、サーバ全体の失敗の枠
+///    （上限なら 429）を取る。どれかで断ったら、challenge も枠もまとめて戻す。challenge を取り出せた
+///    1 つの要求だけが確かめに進むので、同じ challenge への並んだ要求で失敗を重ねて数えない
+/// 3. 署名・user verification・署名の回数を確かめる（合わなければ 401。枠は失敗として残す）
 /// 4. PRF のラップが無ければ 403 `prf_not_enabled`
-/// 5. 書き込みのトランザクションで challenge を消し（消せなければ 401）、クレデンシャルと PRF のラップが
-///    確かめたときのままで、アカウントの今の Account Key のものかを照らし直し（違えば 401）、
-///    `login_method = passkey_prf` のセッションを作る
+/// 5. 書き込みのトランザクションで、クレデンシャルと PRF のラップが確かめたときのままで、アカウントの今の
+///    Account Key のものかを照らし直し（違えば 401）、`login_method = passkey_prf` のセッションを作る。
+///    応答に要るものを読み終えてからコミットする
+///
+/// challenge は、トークンを出すトランザクションより前（2）で消す。取り出せた要求が 1 つだけなので、1 回
+/// だけ使える性質（ADR 0017 の 4）は変わらない。
 pub async fn unlock(
     State(state): State<AppState>,
-    ApiJson(req): ApiJson<UnlockRequest>,
+    SecretJson(req): SecretJson<UnlockRequest>,
 ) -> ApiResult<SecretJsonResponse<UnlockResponse>> {
     let webauthn = webauthn(&state)?;
-    let auth_state: String = sqlx::query_scalar(
-        "SELECT state FROM passkey_unlock_challenges WHERE id = ? AND expires_at > ?",
+    let identified = webauthn.identify_discoverable_authentication(&req.credential);
+    let found: Option<UnlockCredential> = match &identified {
+        Ok((handle, cred_id)) => sqlx::query_as(
+            "SELECT c.id, c.user_id, c.passkey, c.prf_wrapped_account_key, c.prf_account_key_id,
+                        c.prf_enabled_at
+                 FROM webauthn_credentials c JOIN users u ON u.id = c.user_id
+                 WHERE u.webauthn_user_handle = ? AND c.credential_id = ?",
+        )
+        .bind(handle.as_bytes().as_slice())
+        .bind(*cred_id)
+        .fetch_optional(&state.pool)
+        .await?,
+        Err(_) => None,
+    };
+
+    let mut tx = db::begin_write(&state.pool).await?;
+    let auth_state: Option<String> = sqlx::query_scalar(
+        "DELETE FROM passkey_unlock_challenges WHERE id = ? AND expires_at > ? RETURNING state",
     )
     .bind(&req.challenge_id)
     .bind(now_ms())
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(ApiError::Unauthorized)?;
-    let auth_state: DiscoverableAuthentication = serde_json::from_str(&auth_state)
-        .map_err(|_| ApiError::internal("challenge の状態を読めませんでした"))?;
-
-    let Ok((handle, cred_id)) = webauthn.identify_discoverable_authentication(&req.credential)
-    else {
-        return Err(unlock_failed(&state, &req.challenge_id).await?);
-    };
-    let found: Option<UnlockCredential> = sqlx::query_as(
-        "SELECT c.id, c.user_id, c.passkey, c.prf_wrapped_account_key, c.prf_account_key_id,
-                c.prf_enabled_at
-         FROM webauthn_credentials c JOIN users u ON u.id = c.user_id
-         WHERE u.webauthn_user_handle = ? AND c.credential_id = ?",
-    )
-    .bind(handle.as_bytes().as_slice())
-    .bind(cred_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    let Some(found) = found else {
-        return Err(unlock_failed(&state, &req.challenge_id).await?);
+    let Some(auth_state) = auth_state else {
+        return Err(ApiError::Unauthorized);
     };
-
-    // 確かめる前に枠を取る（並んだ要求でも上限を超えない）。通ったら失敗の枠を返す。
+    let Some(found) = found else {
+        // 引けないクレデンシャル。challenge は使ったものとして消す。
+        tx.commit().await?;
+        return Err(ApiError::Unauthorized);
+    };
+    let cred_id = identified.as_ref().map(|(_, c)| *c).unwrap_or_default();
     let credential_key = format!(
         "{UNLOCK_FAILURES_CREDENTIAL_PREFIX}{}",
         URL_SAFE_NO_PAD.encode(cred_id)
     );
-    let credential_window = reserve_lookup(
-        &state,
+    reserve_second_factor_attempt(&state, &mut tx, found.user_id).await?;
+    let credential_window = reserve_window(
+        &mut tx,
         &credential_key,
         state.settings.passkey_unlock_failures_per_credential,
     )
     .await?;
-    let global_window = match reserve_lookup(
-        &state,
+    let global_window = reserve_window(
+        &mut tx,
         UNLOCK_FAILURES_KEY,
         state.settings.passkey_unlock_failures_per_minute,
     )
-    .await
-    {
-        Ok(w) => w,
-        Err(err) => {
-            release_lookup(&state, &credential_key, credential_window).await?;
-            return Err(err);
-        }
-    };
-    {
-        let mut tx = db::begin_write(&state.pool).await?;
-        reserve_second_factor_attempt(&state, &mut tx, found.user_id).await?;
-        tx.commit().await?;
-    }
+    .await?;
+    tx.commit().await?;
 
+    let auth_state: DiscoverableAuthentication = serde_json::from_str(&auth_state)
+        .map_err(|_| ApiError::internal("challenge の状態を読めませんでした"))?;
     let passkey: Passkey = serde_json::from_str(&found.passkey)
         .map_err(|_| ApiError::internal("パスキーの記録を読めませんでした"))?;
     let Ok(result) =
         webauthn.finish_discoverable_authentication_v2(&req.credential, auth_state, &passkey)
     else {
-        return Err(unlock_failed(&state, &req.challenge_id).await?);
+        return Err(ApiError::Unauthorized);
     };
     if record_assertion(&state, found.user_id, &result)
         .await?
         .is_none()
     {
-        return Err(unlock_failed(&state, &req.challenge_id).await?);
+        return Err(ApiError::Unauthorized);
     }
     // パスキーは確かめられた（失敗ではない）。
     release_lookup(&state, &credential_key, credential_window).await?;
@@ -544,23 +533,12 @@ pub async fn unlock(
         found.prf_account_key_id,
         found.prf_enabled_at,
     ) else {
-        sqlx::query("DELETE FROM passkey_unlock_challenges WHERE id = ?")
-            .bind(&req.challenge_id)
-            .execute(&state.pool)
-            .await?;
         return Err(ApiError::Forbidden("prf_not_enabled"));
     };
+    // 古い版のプロセスが登録した行には `public_id` が無いことがある。トランザクションの前に入れておく。
+    account_identity(&state, found.user_id).await?;
 
     let mut tx = db::begin_write(&state.pool).await?;
-    let taken =
-        sqlx::query("DELETE FROM passkey_unlock_challenges WHERE id = ? AND expires_at > ?")
-            .bind(&req.challenge_id)
-            .bind(now_ms())
-            .execute(&mut *tx)
-            .await?;
-    if taken.rows_affected() == 0 {
-        return Err(ApiError::Unauthorized);
-    }
     // 確かめているあいだに、パスキーが消された・PRF が無効にされた・有効にし直された・Account Key が
     // 作り直されたなら、セッションを出さない（消す側は、まだ無いセッションを失効できない）。
     let still: Option<(String, i64)> = sqlx::query_as(
@@ -589,19 +567,26 @@ pub async fn unlock(
     )
     .await?;
     let row = master_row(&mut *tx, found.user_id).await?;
-    let (kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt): (u32, u32, u32, Vec<u8>) =
-        sqlx::query_as(
-            "SELECT kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt
-             FROM users WHERE id = ?",
-        )
-        .bind(found.user_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    #[allow(clippy::type_complexity)]
+    let (public_id, email, kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt): (
+        Option<Vec<u8>>,
+        String,
+        u32,
+        u32,
+        u32,
+        Vec<u8>,
+    ) = sqlx::query_as(
+        "SELECT public_id, email, kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt
+         FROM users WHERE id = ?",
+    )
+    .bind(found.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let public_id = public_id.ok_or(ApiError::internal("public_id がありません"))?;
     tx.commit().await?;
-    let (account_id, email, _) = account_identity(&state, found.user_id).await?;
     Ok(SecretJsonResponse(UnlockResponse {
         tokens,
-        account_id,
+        account_id: URL_SAFE_NO_PAD.encode(public_id),
         email,
         passkey_id: found.id,
         prf_wrapped_account_key: prf_wrapped,

@@ -337,6 +337,19 @@ async fn complete(
     if deleted.rows_affected() == 0 {
         return Err(ApiError::Gone("login_expired"));
     }
+    // 確かめたパスキーが、確かめたあとに消されていれば、セッションを出さない（ADR 0017 の 6。消す側は、
+    // まだ無いセッションを失効できない）。
+    if let Some(id) = login.credential_id {
+        let alive: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM webauthn_credentials WHERE id = ? AND user_id = ?")
+                .bind(id)
+                .bind(pending.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if alive.is_none() {
+            return Err(ApiError::Gone("login_expired"));
+        }
+    }
     // 作ったあとにパスワードが変わっていれば、古いパスワードで始めたログインからセッションを
     // 作らない（ADR 0016 の 2-3）。パスワードの変更は同じトランザクションで保留中のログインを
     // 消すので、ここで違うのは、その順序の守りが崩れたときだけ。
@@ -637,8 +650,20 @@ const LOOKUP_SOURCE_PREFIX: &str = "approval_lookup:";
 /// 複数のプロセスでも、並んだ要求でも上限を超えない。コードが見つかったら [`release_lookup`] で
 /// 返すので、数えるのは失敗した照会だけになる。
 pub(crate) async fn reserve_lookup(state: &AppState, key: &str, limit: u32) -> ApiResult<i64> {
-    let limit = i64::from(limit);
     let mut tx = db::begin_write(&state.pool).await?;
+    let window_start = reserve_window(&mut tx, key, limit).await?;
+    tx.commit().await?;
+    Ok(window_start)
+}
+
+/// [`reserve_lookup`] の中身。呼ぶ側の書き込みのトランザクションで枠を取る（ほかの枠と一緒に取り、
+/// どれかで断ったら、まとめて戻すため）。
+pub(crate) async fn reserve_window(
+    tx: &mut sqlx::SqliteConnection,
+    key: &str,
+    limit: u32,
+) -> ApiResult<i64> {
+    let limit = i64::from(limit);
     let now = now_ms();
     let row: Option<(i64, i64)> =
         sqlx::query_as("SELECT window_start, count FROM rate_limits WHERE key = ?")
@@ -664,7 +689,6 @@ pub(crate) async fn reserve_lookup(state: &AppState, key: &str, limit: u32) -> A
     .bind(count + 1)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(window_start)
 }
 

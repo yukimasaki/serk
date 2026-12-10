@@ -1315,6 +1315,10 @@ pub struct SessionInfo {
     pub kind: String,
     pub created_at: i64,
     pub last_used_at: i64,
+    /// `auth_key`（Auth Key で始めた）か `passkey_prf`（PRF のパスキーだけで始めた。ADR 0017 の 4）。
+    pub login_method: String,
+    /// 始めるときに確かめたパスキー（`webauthn_credentials.id`）。無ければ `null`。
+    pub login_credential_id: Option<i64>,
     #[sqlx(skip)]
     pub current: bool,
 }
@@ -1325,7 +1329,8 @@ pub async fn list_sessions(
     user: AuthUser,
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut sessions: Vec<SessionInfo> = sqlx::query_as(
-        "SELECT id, device_name, kind, created_at, last_used_at FROM sessions
+        "SELECT id, device_name, kind, created_at, last_used_at, login_method, login_credential_id
+         FROM sessions
          WHERE user_id = ? AND revoked_at IS NULL AND refresh_expires_at > ?
          ORDER BY created_at",
     )
