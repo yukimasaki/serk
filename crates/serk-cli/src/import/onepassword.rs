@@ -13,7 +13,7 @@
 //! ## 保管庫の選び方
 //!
 //! `--list` で保管庫ごとのアイテム数と、取り込めない種類の数を出す（値は読まない。`op` では
-//! `op item list` だけを呼ぶ）。取り込むときは `--map <1Password の保管庫>=<serk の Vault>` で
+//! `op vault list` と保管庫ごとの `op item list` を呼び、`op item get` は呼ばない）。取り込むときは `--map <1Password の保管庫>=<serk の Vault>` で
 //! 保管庫を 1 つずつ選ぶ。選ばなかった保管庫は取り込まない。保管庫の名前はタグとして付ける。
 //!
 //! ## 取り込む内容
@@ -42,6 +42,13 @@
 //! `--ref-map <ファイル>` を付けると、`op://保管庫/アイテム/[セクション/]フィールド` と、取り込んだ先の
 //! `serk://…` の対応表（1 行に 1 組、タブ区切り）を、所有者だけが読める権限で書き出す。`op` から
 //! 読んだときは `op` が返す参照を、1PUX のときは名前から組み立てた参照を使う。
+//!
+//! - 1Password の参照に名前のまま書けない名前（英数字・空白・`-`・`_`・`.` 以外を含む、前後に空白が
+//!   ある、名前が無い）は、1PUX からは参照を組み立てず、載せなかった数と理由を結果に出す（1Password
+//!   ではそうした参照を ID で書くので、名前から組み立てた参照は `.env` の参照と合わない）
+//! - SSH 鍵は、`?ssh-format=openssh` を付けた参照と付けない参照の両方を、OpenSSH の形式で保存した
+//!   フィールドに対応させる
+//! - 対応表は `serk import rewrite-refs`（[`super::rewrite`]）が読む
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -53,7 +60,9 @@ use serde_json::value::RawValue;
 use serk_core::{FieldType, ItemPayload, Section};
 use zeroize::Zeroizing;
 
-use super::{C, MAX_EXPORT, Namer, Note, Outcome, Plan, Planned, RefTable, S, Secret, opt_secret};
+use super::{
+    C, MAX_EXPORT, Namer, Note, Outcome, Plan, Planned, RefDrop, RefTable, S, Secret, opt_secret,
+};
 use crate::items::KIND_LOGIN;
 use crate::session::Ctx;
 
@@ -187,8 +196,10 @@ struct OpField {
     fixed: Option<&'static str>,
     value: Secret,
     field_type: FieldType,
-    /// `op://…` の参照。
-    reference: Option<Secret>,
+    /// このフィールドを指す `op://…` の参照（SSH 鍵は、形式を指定したものとしないものの 2 つ）。
+    references: Vec<Secret>,
+    /// 参照を組み立てられなかった理由（1PUX）。
+    ref_dropped: Option<RefDrop>,
 }
 
 /// 読み元に依らない、1 件のアイテム。
@@ -298,6 +309,7 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
     let mut default_fields = Vec::new();
     let mut sections: Vec<(String, Vec<serk_core::Field>)> = Vec::new();
     let mut refs = Vec::new();
+    let mut ref_dropped = Vec::new();
 
     if !urls.is_empty() {
         // カスタムフィールドに、ウェブサイトの URL と同じ名前を付けない。
@@ -334,7 +346,8 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
             fixed,
             value,
             mut field_type,
-            reference,
+            references,
+            ref_dropped: dropped,
         } = f;
         let name = match fixed {
             Some(n) if !used_fixed.contains(&n) => {
@@ -358,9 +371,10 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
             ));
         }
         let field = super::field(&name, &value, field_type);
-        if let Some(r) = reference {
+        for r in references {
             refs.push((r, Zeroizing::new(field.name.clone())));
         }
+        ref_dropped.extend(dropped);
         let section_name = match (&section, fixed) {
             (Some(s), None) => super::sanitize(s, "section"),
             _ => String::new(),
@@ -404,6 +418,7 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
         folder: Some(folder),
         payload,
         refs,
+        ref_dropped,
     });
 }
 
@@ -638,11 +653,19 @@ fn from_cli(item: CliItem) -> OpItem {
         } else {
             None
         };
-        // 対応表には、保存した値と同じ形式の参照を載せる。
-        let reference = if openssh.is_some() {
-            f.reference.map(openssh_ref)
-        } else {
-            f.reference
+        // 対応表には、保存した値と同じ形式を指定した参照と、形式を指定しない元の参照の両方を載せる
+        // （`.env` に `?ssh-format=openssh` を付けずに書いていることがあるため）。
+        let references = match f.reference {
+            Some(r) if openssh.is_some() => {
+                let o = openssh_ref(r.clone());
+                if o.as_str() == r.as_str() {
+                    vec![r]
+                } else {
+                    vec![o, r]
+                }
+            }
+            Some(r) => vec![r],
+            None => Vec::new(),
         };
         let Some(value) = openssh.or_else(|| non_empty(f.value)) else {
             continue;
@@ -680,7 +703,8 @@ fn from_cli(item: CliItem) -> OpItem {
             fixed,
             value,
             field_type,
-            reference,
+            references,
+            ref_dropped: None,
         });
     }
     out
@@ -1035,8 +1059,34 @@ fn ymd(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// `op://保管庫/アイテム/[セクション/]フィールド` を名前から組み立てる。
-fn pux_ref(vault: &str, item: &str, section: Option<&str>, field: &str) -> Secret {
+/// 1Password の参照に名前のまま書けるか（英数字・`-`・`_`・`.`・空白。1Password CLI の文書の
+/// 「Secret reference syntax」）。書けない名前は、1Password では ID で指すので、1PUX の名前からは組み立てない。
+fn op_segment(name: Option<&str>) -> Result<&str, RefDrop> {
+    let name = name.filter(|n| !n.is_empty()).ok_or(RefDrop::PuxUnnamed)?;
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+    {
+        return Err(RefDrop::PuxCharacters);
+    }
+    // 前後の空白を 1Password がどう読むかは確かめていないので、組み立てない。
+    if name.starts_with(' ') || name.ends_with(' ') {
+        return Err(RefDrop::PuxSpaces);
+    }
+    Ok(name)
+}
+
+/// `op://保管庫/アイテム/[セクション/]フィールド` を名前（書き出しにあるままの名前）から組み立てる。
+fn pux_ref(
+    vault: Option<&str>,
+    item: Option<&str>,
+    section: Option<&str>,
+    field: &str,
+) -> Result<Secret, RefDrop> {
+    let vault = op_segment(vault)?;
+    let item = op_segment(item)?;
+    let section = section.map(|s| op_segment(Some(s))).transpose()?;
+    let field = op_segment(Some(field))?;
     let mut r = Zeroizing::new(String::with_capacity(
         vault.len() + item.len() + field.len() + 16 + section.map_or(0, str::len),
     ));
@@ -1050,11 +1100,19 @@ fn pux_ref(vault: &str, item: &str, section: Option<&str>, field: &str) -> Secre
         r.push('/');
     }
     r.push_str(field);
-    r
+    Ok(r)
+}
+
+/// 組み立てた参照を、フィールドの参照の一覧と、載せなかった理由にする。
+fn ref_parts(r: Result<Secret, RefDrop>) -> (Vec<Secret>, Option<RefDrop>) {
+    match r {
+        Ok(r) => (vec![r], None),
+        Err(d) => (Vec::new(), Some(d)),
+    }
 }
 
 /// 1PUX の 1 件を、読み元に依らない形にする。
-fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
+fn from_pux(item: PuxItem, vault_name: Option<&str>) -> OpItem {
     let category = item
         .category_uuid
         .as_deref()
@@ -1064,6 +1122,7 @@ fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
         Some(o) => (o.title, o.url, o.urls, o.tags),
         None => (None, None, None, None),
     };
+    let raw_title = title.clone();
     let mut out = OpItem::new(title, category);
     out.archived = item.state.as_deref().is_some_and(|s| s == "archived");
     out.tags = tags
@@ -1097,9 +1156,15 @@ fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
     if category.kind().is_none() || out.archived {
         return out;
     }
-    let item_name = out.name.clone();
-    let reference =
-        |section: Option<&str>, field: &str| pux_ref(vault_name, &item_name, section, field);
+    let item_name = raw_title;
+    let reference = |section: Option<&str>, field: &str| {
+        pux_ref(
+            vault_name,
+            item_name.as_deref().map(|n| n.as_str()),
+            section,
+            field,
+        )
+    };
     out.notes = non_empty(details.notes_plain);
     if details.passkey.is_some() {
         out.warnings.push("パスキーは取り込んでいません".to_owned());
@@ -1118,23 +1183,28 @@ fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
             // チェックボックス・ボタンなど、フォームの操作だけのフィールド。
             _ => continue,
         };
+        let (references, ref_dropped) =
+            fixed.map_or((Vec::new(), None), |n| ref_parts(reference(None, n)));
         out.fields.push(OpField {
             section: None,
             label: f.name.unwrap_or_default(),
             fixed,
             value,
             field_type,
-            reference: fixed.map(|n| reference(None, n)),
+            references,
+            ref_dropped,
         });
     }
     if let Some(p) = non_empty(details.password) {
+        let (references, ref_dropped) = ref_parts(reference(None, "password"));
         out.fields.push(OpField {
             section: None,
             label: Zeroizing::new("password".to_owned()),
             fixed: Some("password"),
             value: p,
             field_type: FieldType::Hidden,
-            reference: Some(reference(None, "password")),
+            references,
+            ref_dropped,
         });
     }
     for C(section) in details.sections.map(|C(s)| s).unwrap_or_default() {
@@ -1144,18 +1214,16 @@ fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
                 .or_else(|| f.id.clone())
                 .unwrap_or_default();
             let Some(C(v)) = f.value else { continue };
-            let field_ref = Some(reference(
-                section_title.as_deref().map(|s| s.as_str()),
-                &label,
-            ));
+            let field_ref = reference(section_title.as_deref().map(|s| s.as_str()), &label);
             let push = |out: &mut OpItem,
                         value: Secret,
                         field_type: FieldType,
                         fixed: Option<&'static str>,
-                        reference: Option<Secret>| {
+                        reference: Result<Secret, RefDrop>| {
                 if value.is_empty() {
                     return;
                 }
+                let (references, ref_dropped) = ref_parts(reference);
                 out.fields.push(OpField {
                     section: if fixed.is_some() {
                         None
@@ -1166,7 +1234,8 @@ fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
                     fixed,
                     value,
                     field_type,
-                    reference,
+                    references,
+                    ref_dropped,
                 });
             };
             if let Some(C(key)) = v.ssh_key {
@@ -1185,12 +1254,17 @@ fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
                 let fixed = (category == Category::SshKey && section_title.is_none())
                     .then_some("private_key");
                 if let Some(k) = private {
-                    let r = if k.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
-                        field_ref.clone().map(openssh_ref)
-                    } else {
-                        field_ref.clone()
-                    };
-                    push(&mut out, k, FieldType::SshKey, fixed, r);
+                    let openssh = k.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----");
+                    let before = out.fields.len();
+                    push(&mut out, k, FieldType::SshKey, fixed, field_ref.clone());
+                    // 形式を指定した参照も載せる（形式を指定しない参照は上で載せた）。
+                    if let (true, Ok(r), Some(last)) = (
+                        openssh && out.fields.len() > before,
+                        &field_ref,
+                        out.fields.last_mut(),
+                    ) {
+                        last.references.insert(0, openssh_ref(r.clone()));
+                    }
                 }
                 if let (Some(m), Some(_)) = (meta, fixed) {
                     for (n, v) in [
@@ -1199,13 +1273,15 @@ fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
                         ("key_type", m.key_type),
                     ] {
                         if let Some(v) = non_empty(v) {
+                            let (references, ref_dropped) = ref_parts(reference(None, n));
                             out.fields.push(OpField {
                                 section: None,
                                 label: Zeroizing::new(n.to_owned()),
                                 fixed: Some(n),
                                 value: v,
                                 field_type: FieldType::Text,
-                                reference: Some(reference(None, n)),
+                                references,
+                                ref_dropped,
                             });
                         }
                     }
@@ -1286,18 +1362,18 @@ fn pux_vaults(data: &[u8], full: &dyn Fn(usize) -> bool) -> anyhow::Result<Vec<S
     let mut vaults = Vec::new();
     for C(account) in accounts.0 {
         for C(vault) in account.vaults.map(|C(v)| v).unwrap_or_default() {
-            let (id, name) = match vault.attrs {
+            let (id, raw_name) = match vault.attrs {
                 Some(C(a)) => (a.uuid, a.name),
                 None => (None, None),
             };
-            let name = display_name(name);
+            let name = display_name(raw_name.clone());
             let raws = vault.items.map(|C(i)| i).unwrap_or_default();
             let heads: Vec<Head> = raws.iter().map(|r| pux_head(r)).collect();
             let items = if full(vaults.len()) {
                 raws.iter()
                     .zip(&heads)
                     .map(|(r, h)| match serde_json::from_str::<C<PuxItem>>(r.get()) {
-                        Ok(C(i)) => from_pux(i, &name),
+                        Ok(C(i)) => from_pux(i, raw_name.as_deref().map(|n| n.as_str())),
                         // 誤りの文は値を含みうるので出さない。
                         Err(_) => {
                             let mut item = OpItem::new(Some(h.name.clone()), h.category);
@@ -1509,6 +1585,12 @@ pub(crate) struct Report {
     pub ref_count: Option<usize>,
     /// 2 つ以上のアイテムを指すので、対応表から外した `op://` の参照の数。
     pub ref_ambiguous: usize,
+    /// ほかの理由で対応表に載せなかった参照の理由と数。
+    pub ref_dropped: Vec<(RefDrop, usize)>,
+    /// `serk://` の参照に ID を使った Vault（名前、理由）。
+    pub ref_vault_ids: Vec<(String, &'static str)>,
+    /// SSH 鍵の、形式を指定しない参照を対応表に載せた数。
+    pub ref_ssh_plain: usize,
     /// 対応表を書き出せなかった誤り（取り込みの結果は残す）。
     pub ref_failure: Option<anyhow::Error>,
 }
@@ -1638,10 +1720,16 @@ pub(crate) fn import(
         groups: results,
         ref_count: None,
         ref_ambiguous: 0,
+        ref_dropped: Vec::new(),
+        ref_vault_ids: Vec::new(),
+        ref_ssh_plain: 0,
         ref_failure: None,
     };
     if let (Some((path, file)), Some(mut table)) = (ref_file, table) {
         report.ref_ambiguous = table.drop_ambiguous();
+        report.ref_dropped = std::mem::take(&mut table.dropped);
+        report.ref_vault_ids = std::mem::take(&mut table.vault_ids);
+        report.ref_ssh_plain = table.ssh_plain();
         match file.replace(
             table.text.as_bytes(),
             0o600,
@@ -1684,6 +1772,13 @@ pub(crate) fn report_json(report: &Report, ref_map: Option<&Path>) -> serde_json
             "path": p.display().to_string(),
             "count": report.ref_count,
             "ambiguous": report.ref_ambiguous,
+            "dropped": report.ref_dropped.iter().map(|(r, n)| serde_json::json!({
+                "reason": r.reason(), "count": n,
+            })).collect::<Vec<_>>(),
+            "vault_ids": report.ref_vault_ids.iter().map(|(v, r)| serde_json::json!({
+                "vault": v, "reason": r,
+            })).collect::<Vec<_>>(),
+            "ssh_plain": report.ref_ssh_plain,
             "error": report.ref_failure.as_ref().map(|e| format!("{e:#}")),
         })),
     })
@@ -1728,6 +1823,18 @@ pub fn onepassword(
             println!(
                 "同じ op:// の参照が 2 つ以上のアイテムを指すので、{} 件を対応表に載せていません",
                 report.ref_ambiguous
+            );
+        }
+        for (reason, n) in &report.ref_dropped {
+            println!("対応表に載せていない参照: {n} 件（{}）", reason.reason());
+        }
+        for (vault, reason) in &report.ref_vault_ids {
+            println!("Vault {}: {reason}", super::shown(vault));
+        }
+        if report.ref_ssh_plain > 0 {
+            println!(
+                "SSH 鍵の、形式を指定しない op:// の参照 {} 件も、OpenSSH の形式で保存したフィールドに対応させました",
+                report.ref_ssh_plain
             );
         }
     }
@@ -2288,7 +2395,8 @@ mod tests {
             fixed: None,
             value: Zeroizing::new("custom".to_owned()),
             field_type: FieldType::Text,
-            reference: Some(Zeroizing::new("op://V/Box/url".to_owned())),
+            references: vec![Zeroizing::new("op://V/Box/url".to_owned())],
+            ref_dropped: None,
         });
         let mut plan = plan_of(Vec::new());
         plan_item(item, 0, &mut plan);
@@ -2327,7 +2435,8 @@ mod tests {
                 fixed: Some("password"),
                 value: Zeroizing::new("dummy".to_owned()),
                 field_type: FieldType::Hidden,
-                reference: None,
+                references: Vec::new(),
+                ref_dropped: None,
             });
             i
         };
@@ -2416,6 +2525,83 @@ mod tests {
         );
     }
 
+    /// SSH 鍵は、形式を指定した参照と指定しない参照の両方を同じフィールドに対応させる（op から）。
+    #[test]
+    fn openssh_keys_also_map_the_plain_reference() {
+        let op = sample();
+        let mut vaults = op_vaults(&op).unwrap();
+        for v in &mut vaults {
+            op_fill(&op, v, false);
+        }
+        let plan = plan_of(vaults);
+        let ssh = plan
+            .items
+            .iter()
+            .find(|i| i.payload.kind == "ssh_key")
+            .unwrap();
+        let fields: Vec<(&str, &str)> = ssh
+            .refs
+            .iter()
+            .map(|(a, f)| (a.as_str(), f.as_str()))
+            .collect();
+        for r in [
+            "op://Private/deploy key/private key?ssh-format=openssh",
+            "op://Private/deploy key/private key",
+        ] {
+            assert!(fields.contains(&(r, "private_key")), "{fields:?}");
+        }
+    }
+
+    /// 1PUX の名前が 1Password の参照に書けない形なら、参照を組み立てずに理由を残す。
+    #[test]
+    fn pux_names_that_references_cannot_spell_are_dropped() {
+        let item = |vault: &str, title: &str, field: &str| {
+            format!(
+                r#"{{"attrs":{{"name":"{vault}"}},"items":[{{"categoryUuid":"005",
+                  "details":{{"password":"dummy-pw","sections":[{{"title":"S","fields":[
+                    {{"title":"{field}","value":{{"concealed":"dummy-c"}}}}]}}]}},
+                  "overview":{{"title":"{title}"}}}}]}}"#
+            )
+        };
+        let cases = [
+            ("Dev", "a/b", "token", RefDrop::PuxCharacters, false),
+            ("開発", "Api", "token", RefDrop::PuxCharacters, false),
+            ("Dev", " Api", "token", RefDrop::PuxSpaces, false),
+            ("Dev", "Api", "to/ken", RefDrop::PuxCharacters, true),
+        ];
+        // 間の空白は書ける。
+        let json = format!(
+            r#"{{"accounts":[{{"vaults":[{}]}}]}}"#,
+            item("My Dev", "Api key", "token key")
+        );
+        let plan = plan_of(pux_vaults(json.as_bytes(), &|_| true).unwrap());
+        let refs: Vec<&str> = plan.items[0].refs.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(
+            refs,
+            [
+                "op://My Dev/Api key/password",
+                "op://My Dev/Api key/S/token key"
+            ]
+        );
+        assert!(plan.items[0].ref_dropped.is_empty());
+        for (vault, title, field, reason, password_ok) in cases {
+            let json = format!(
+                r#"{{"accounts":[{{"vaults":[{}]}}]}}"#,
+                item(vault, title, field)
+            );
+            let plan = plan_of(pux_vaults(json.as_bytes(), &|_| true).unwrap());
+            let p = &plan.items[0];
+            let refs: Vec<&str> = p.refs.iter().map(|(a, _)| a.as_str()).collect();
+            if password_ok {
+                assert_eq!(refs, [format!("op://{vault}/{title}/password")], "{title}");
+                assert_eq!(p.ref_dropped, [reason], "{field}");
+            } else {
+                assert!(refs.is_empty(), "{refs:?}");
+                assert_eq!(p.ref_dropped, [reason, reason], "{title}");
+            }
+        }
+    }
+
     /// 同じ op:// の参照が 2 つ以上のアイテムを指すときは、対応表に載せない。
     #[test]
     fn ambiguous_references_are_dropped() {
@@ -2436,6 +2622,7 @@ mod tests {
                     .to_owned(),
             ),
             count: 3,
+            ..Default::default()
         };
         assert_eq!(table.drop_ambiguous(), 2);
         assert_eq!(table.count, 1);
