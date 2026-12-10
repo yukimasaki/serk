@@ -439,6 +439,8 @@ thread_local! {
     /// テストだけ：Account Key の作り直しで、この数の Vault をローテーションしたら止める（途中で止まった）。
     pub(crate) static STOP_ROTATION_AFTER: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    /// テストだけ：作り直しの確定の応答を捨てる（1 = 捨てて状態は取り直せる、2 = 取り直しも失敗する）。
+    pub(crate) static LOSE_FINALIZE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// `serk account rotate-key`：Account Key を作り直す（ADR 0019）。`abort` なら取りやめる。
@@ -478,6 +480,22 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
         println!("Account Key の作り直しを取りやめました。");
         return Ok(());
     }
+    // 前の実行で確定を送ったが、結果を確かめられなかった。その ID が今の Account Key なら確定している
+    // ので、作り直しを始め直さずに、同期と手元の鍵の更新だけを済ませる。
+    let finalizing = home.account()?.finalizing_account_key_id;
+    if let (Some(id), None) = (&finalizing, &state.pending_account_key_id) {
+        if state.account_key_id.as_deref() == Some(id.as_str()) {
+            let (cache, _) = session::sync_now(home, &home.account()?)?;
+            let (first, _, _, _) = current_keys(ctx, &home.account()?, cache)?;
+            finish_rotation(ctx, &first)?;
+            println!("Account Key を作り直しました。");
+            return Ok(());
+        }
+        home.update_master_kdf(|a| {
+            a.finalizing_account_key_id = None;
+            Ok(())
+        })?;
+    }
     if state.pending_account_key_id.is_none() {
         let info = session::with_api(home, &home.account()?, |api| api.account())?;
         anyhow::ensure!(info.passkeys == 0, USE_WEBUI);
@@ -503,6 +521,12 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
         .pending_key(generation)
         .filter(|w| matches!(w, WrapKey::Account { id, .. } if *id == pending))
         .context("保留の Account Key を開けません")?;
+    // エージェントの方式では、Vault ごとのローテーションを、単独の Vault のローテーションと同じく
+    // 書き込みとして承認させる（拒否されたら止める）。
+    let mut approver = match account.mode {
+        Mode::Agent => Some(session::open_keys(ctx, &home.account()?)?),
+        Mode::Keyring => None,
+    };
     let mut done = None;
     #[cfg(test)]
     let mut rotated = 0usize;
@@ -518,6 +542,9 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
             if STOP_ROTATION_AFTER.with(std::cell::Cell::get) == Some(rotated) {
                 anyhow::bail!("テストで止めた");
             }
+            if let Some(keys) = approver.as_mut() {
+                keys.authorize_new_vault(&v.id)?;
+            }
             let old = crate::keys::open_vault_key_any(Some(home), &masters, v)?;
             crate::items::rotate_vault(ctx, &account, wrap, v, &old)?;
             // 切り替えた Vault をキャッシュに入れる（途中で止まっても、オフラインで新しい鍵を開ける）。
@@ -527,9 +554,24 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
                 rotated += 1;
             }
         }
-        match session::with_api(home, &account, |api| {
+        // 確定を送る前に、確定する ID を控える（応答も状態の取り直しも届かなかったときに、次の実行で
+        // 確定していたかを見分ける）。
+        home.update_master_kdf(|a| {
+            a.finalizing_account_key_id = Some(pending.clone());
+            Ok(())
+        })?;
+        let finalized = session::with_api(home, &account, |api| {
             api.finalize_account_key_rotation(&pending, generation)
-        }) {
+        });
+        #[cfg(test)]
+        let finalized = match (finalized, LOSE_FINALIZE.with(std::cell::Cell::get)) {
+            (Ok(_), 1 | 2) => Err(anyhow::Error::new(ApiError::Connect {
+                server: account.server.clone(),
+                reason: "テストで応答を捨てた".into(),
+            })),
+            (r, _) => r,
+        };
+        match finalized {
             Ok(g) => {
                 done = Some(g);
                 break;
@@ -539,6 +581,10 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
                 {}
             Err(e) if uncertain(&e) => {
                 // 応答が届かなかった。サーバの今の Account Key が保留の ID なら確定している。
+                #[cfg(test)]
+                if LOSE_FINALIZE.with(std::cell::Cell::get) == 2 {
+                    return Err(e);
+                }
                 let s = session::refresh_master_kdf(home).map_err(|_| e)?;
                 anyhow::ensure!(
                     s.account_key_id.as_deref() == Some(pending.as_str()),
@@ -620,5 +666,10 @@ fn finish_rotation(ctx: &Ctx, first: &FirstStage) -> anyhow::Result<()> {
         )?,
         Mode::Agent => session::deposit_vault_keys(ctx, &mut account, &masters, &cache)?,
     }
+    // 終えたので、確定の控えは要らない（ここまでに止まれば、次の実行で続きを済ませる）。
+    home.update_master_kdf(|a| {
+        a.finalizing_account_key_id = None;
+        Ok(())
+    })?;
     Ok(())
 }

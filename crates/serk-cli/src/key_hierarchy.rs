@@ -46,28 +46,42 @@ thread_local! {
 }
 
 /// 切り替えの第 2 段のコスト（ADR 0017 の 1。パスワードの変更と同じ表）：目標があれば目標、無ければ
-/// 今のコスト、v1 なら `serk-core` の第 2 段の下限。
-fn target_cost(state: &MasterKdfState) -> anyhow::Result<serk_core::KdfCost> {
+/// 今のコスト、v1 なら `serk-core` の第 2 段の下限。サーバの今のコストか、`account.json` に控えた今のコスト
+/// より低ければ `None`（切り替えない。第 2 段の切り替えと同じ守り。ADR 0012 の 4）。
+pub(crate) fn target_cost(
+    state: &MasterKdfState,
+    account: &Account,
+) -> anyhow::Result<Option<serk_core::KdfCost>> {
     let cost = match (&state.master_kdf_target, &state.master_kdf) {
         (Some(target), _) => target.cost(),
         (None, Some(current)) => current.cost(),
         (None, None) => serk_core::kdf::MASTER_COST_MIN,
     };
     masterkdf::check_master(&cost)?;
-    Ok(cost)
+    let local = account.newest_known().master_kdf;
+    let lower = [state.master_kdf.as_ref(), local.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|c| !cost.at_least(&c.cost()));
+    Ok((!lower).then_some(cost))
 }
 
 /// 切り替えの第 2 段のパラメータ。今のパラメータがもう目標のコストなら、それをそのまま使う（Master Key
-/// は変わらない）。2 つ目は、今のパラメータを使うか。
-fn switch_params(state: &MasterKdfState) -> anyhow::Result<(MasterKdfParams, bool)> {
-    let cost = target_cost(state)?;
-    match &state.master_kdf {
-        Some(current) if current.cost() == cost => Ok((masterkdf::params_of(current)?, true)),
-        _ => Ok((
+/// は変わらない）。2 つ目は、今のパラメータを使うか。目標が今のコストより低ければ `None`。
+fn switch_params(
+    state: &MasterKdfState,
+    account: &Account,
+) -> anyhow::Result<Option<(MasterKdfParams, bool)>> {
+    let Some(cost) = target_cost(state, account)? else {
+        return Ok(None);
+    };
+    Ok(Some(match &state.master_kdf {
+        Some(current) if current.cost() == cost => (masterkdf::params_of(current)?, true),
+        _ => (
             MasterKdfParams::generate(cost).map_err(|e| anyhow::anyhow!("{e}"))?,
             false,
-        )),
-    }
+        ),
+    }))
 }
 
 fn conflict_code(e: &anyhow::Error) -> Option<String> {
@@ -95,7 +109,7 @@ pub(crate) fn can_switch(home: &Home, account: &Account, state: &MasterKdfState)
     if state.key_hierarchy != Some(1) {
         return false;
     }
-    let Ok((params, _)) = switch_params(state) else {
+    let Ok(Some((params, _))) = switch_params(state, account) else {
         return false;
     };
     match probe(home, account, state, &masterkdf::dto_of(&params)) {
@@ -125,7 +139,10 @@ pub(crate) fn switch_after_password(
         if state.key_hierarchy != Some(1) {
             return Ok(Outcome::Skipped(state));
         }
-        let (params, reuse) = switch_params(&state)?;
+        // 目標が今のコストより低ければ切り替えない（第 2 段の切り替えの側で案内する）。
+        let Some((params, reuse)) = switch_params(&state, &home.account()?)? else {
+            return Ok(Outcome::Skipped(state));
+        };
         let dto = masterkdf::dto_of(&params);
         let expected = state.master_key_generation;
         match probe(home, &home.account()?, &state, &dto) {

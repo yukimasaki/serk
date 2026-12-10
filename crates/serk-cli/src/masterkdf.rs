@@ -23,7 +23,9 @@ use serk_core::{
 use zeroize::Zeroizing;
 
 use crate::api::{AccountKeyRewrap, MasterKdfState, WrapBinding};
-use crate::state::{Account, Home, KdfCandidate, KnownAccountKey, KnownMasterKdf, MasterKdfDto};
+use crate::state::{
+    Account, Home, KdfCandidate, KnownAccountKey, KnownMasterKdf, MasterKdfDto, RetiredAccountKey,
+};
 
 /// テストだけで使う下限（テストのサーバと同じく、Argon2id を最小のコストにして速くする）。
 #[cfg(test)]
@@ -211,6 +213,8 @@ struct Entry {
     /// Account Key の作り直しの途中（ADR 0019 の 8）：その世代の Master Key で開いた保留の Account Key と ID。
     /// 開けなければ `None`（保留の ID でラップした Vault は開けない）。
     pending: Option<(String, AccountKey)>,
+    /// 取りやめ・始め直しで消えたが、手元のキャッシュがまだ使う保留の Account Key（開けたものだけ）。
+    retired: Vec<(String, AccountKey)>,
 }
 
 /// 世代ごとの Master Key（新しい世代から順に。最後に候補）と、版 2 の世代の Account Key。
@@ -232,6 +236,7 @@ impl Masters {
                 master: key,
                 account: AccountSlot::None,
                 pending: None,
+                retired: Vec::new(),
             }],
             source: None,
         }
@@ -247,11 +252,13 @@ impl Masters {
             let master = master_for(first, k.master_kdf.as_ref())?;
             let account = open_account_key(&master, k)?;
             let pending = open_pending_account_key(&master, k)?;
+            let retired = open_retired_account_keys(&master, k);
             keys.push(Entry {
                 generation: Some(k.generation),
                 master,
                 account,
                 pending,
+                retired,
             });
         }
         if let Some(c) = &account.kdf_candidate {
@@ -261,6 +268,7 @@ impl Masters {
                 account: open_candidate_account_key(&master, c),
                 master,
                 pending: None,
+                retired: Vec::new(),
             });
         }
         Ok(Self {
@@ -281,12 +289,13 @@ impl Masters {
                 };
                 continue;
             };
-            (e.account, e.pending) = match known.iter().find(|k| k.generation == g) {
+            (e.account, e.pending, e.retired) = match known.iter().find(|k| k.generation == g) {
                 Some(k) => (
                     open_account_key(&e.master, k)?,
                     open_pending_account_key(&e.master, k)?,
+                    open_retired_account_keys(&e.master, k),
                 ),
-                None => (AccountSlot::None, None),
+                None => (AccountSlot::None, None, Vec::new()),
             };
         }
         Ok(self)
@@ -316,6 +325,7 @@ impl Masters {
                     None => AccountSlot::None,
                 },
                 pending: None,
+                retired: Vec::new(),
             },
         );
         self.source = None;
@@ -339,11 +349,12 @@ impl Masters {
                     key: &e.master,
                 },
             };
-            let pending = e
+            let extra = e
                 .pending
-                .as_ref()
+                .iter()
+                .chain(&e.retired)
                 .map(|(id, key)| WrapKey::Account { id, key });
-            std::iter::once(first).chain(pending)
+            std::iter::once(first).chain(extra)
         })
     }
 
@@ -450,6 +461,7 @@ impl Masters {
                 master: MasterKey::from_slice(&chunk[9..]).map_err(|_| bad())?,
                 account: AccountSlot::None,
                 pending: None,
+                retired: Vec::new(),
             });
         }
         Ok(Self { keys, source: None })
@@ -482,6 +494,24 @@ fn open_pending_account_key(
         return Ok(None);
     };
     Ok(open_wrapped(master, k).map(|key| (k.id.to_owned(), key)))
+}
+
+/// `known` に控えた、消えた保留の Account Key を開く（開けないものは飛ばす）。
+fn open_retired_account_keys(
+    master: &MasterKey,
+    known: &KnownMasterKdf,
+) -> Vec<(String, AccountKey)> {
+    known
+        .retired_account_keys
+        .iter()
+        .filter_map(|r| {
+            let k = KnownAccountKey {
+                id: &r.id,
+                wrapped: &r.wrapped,
+            };
+            open_wrapped(master, k).map(|key| (r.id.clone(), key))
+        })
+        .collect()
 }
 
 /// 候補に控えた Account Key（版 2 の切り替え・パスワードの変更で、応答が届かなかったとき）を、候補の
@@ -671,9 +701,10 @@ pub fn reconcile(home: &Home, state: &MasterKdfState) -> anyhow::Result<Account>
     Ok(account)
 }
 
-/// 同じ世代の保留の Account Key（作り直しの途中）を、サーバの値に合わせる。手元の保留の ID でラップした
-/// Vault がキャッシュにあるのに、その保留を消す・替える応答は受け付けない（オフラインで開けなくなる。
-/// 作り直しは、1 つでも Vault を切り替えたら取りやめられない。ADR 0019 の 5）。
+/// 同じ世代の保留の Account Key（作り直しの途中）を、サーバの値に合わせる。取りやめ・始め直しで消えた
+/// 保留の Account Key は、手元のキャッシュの Vault がまだその ID でラップしてあれば、消えた鍵として控えに
+/// 残す（そのキャッシュをオフラインで開けるように。ほかの端末がその Vault を消してから取りやめると起きる）。
+/// 要るかどうかは、削除を当てた新しいキャッシュを保存したあとに決め直す（[`prune_retired`]）。
 fn take_pending(
     home: &Home,
     a: &mut Account,
@@ -689,16 +720,21 @@ fn take_pending(
     {
         return Ok(());
     }
-    if let Some(old) = k.pending_account_key_id.as_deref() {
-        if incoming.pending_account_key_id.as_deref() != Some(old) {
-            let cache = home.load_cache()?;
-            anyhow::ensure!(
-                !cache
-                    .vaults
-                    .values()
-                    .any(|v| v.account_key_id.as_deref() == Some(old)),
-                "サーバが、作り直しの途中の Account Key を取り消しました。手元のキャッシュはその鍵で開くので受け付けません"
-            );
+    if let (Some(old), Some(wrapped)) = (
+        k.pending_account_key_id.clone(),
+        k.pending_wrapped_account_key.clone(),
+    ) {
+        let in_use = home
+            .load_cache()?
+            .vaults
+            .values()
+            .any(|v| v.account_key_id.as_deref() == Some(old.as_str()));
+        if in_use
+            && incoming.pending_account_key_id.as_deref() != Some(old.as_str())
+            && !k.retired_account_keys.iter().any(|r| r.id == old)
+        {
+            k.retired_account_keys
+                .push(RetiredAccountKey { id: old, wrapped });
         }
     }
     k.pending_account_key_id
@@ -706,6 +742,34 @@ fn take_pending(
     k.pending_wrapped_account_key
         .clone_from(&incoming.pending_wrapped_account_key);
     a.kdf_known = known;
+    Ok(())
+}
+
+/// キャッシュを保存したあとに呼ぶ。消えた保留の Account Key のうち、保存したキャッシュのどの Vault も
+/// 使っていないものを控えから消す。
+pub fn prune_retired(home: &Home, cache: &crate::state::Cache) -> anyhow::Result<()> {
+    let Some(account) = home.load_account()? else {
+        return Ok(());
+    };
+    let used = |id: &str| {
+        cache
+            .vaults
+            .values()
+            .any(|v| v.account_key_id.as_deref() == Some(id))
+    };
+    if account
+        .kdf_known
+        .iter()
+        .all(|k| k.retired_account_keys.iter().all(|r| used(&r.id)))
+    {
+        return Ok(());
+    }
+    home.update_master_kdf(|a| {
+        for k in &mut a.kdf_known {
+            k.retired_account_keys.retain(|r| used(&r.id));
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -740,6 +804,7 @@ mod tests {
             master: MasterKey::from_bytes([byte; 32]),
             account: AccountSlot::None,
             pending: None,
+            retired: Vec::new(),
         };
         let m = Masters {
             keys: vec![entry(Some(3), 3), entry(Some(2), 2), entry(None, 9)],

@@ -145,6 +145,8 @@ impl Home {
                 if account.account_id.is_none() {
                     account.account_id = disk.account_id;
                 }
+                // 作り直しの確定の控えは、[`Home::update_master_kdf`] でだけ変える。
+                account.finalizing_account_key_id = disk.finalizing_account_key_id;
             }
         }
         self.write(ACCOUNT, &account)
@@ -567,6 +569,11 @@ pub struct Account {
     /// したときに控え、違う ID が返ったら同期を止める。`GET /account` の無いサーバでは `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// Account Key の作り直し（ADR 0019）で、確定を送った保留の Account Key の ID。確定の応答も、その
+    /// あとの状態の取り直しも届かなかったとき、次の実行でこの ID が今の Account Key なら、作り直しを
+    /// 始め直さずに、同期と手元の鍵の更新だけを済ませる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalizing_account_key_id: Option<String>,
 }
 
 /// 高機密の印から作って適用したポリシーの控え（[`Account::policy_marks`]）。
@@ -631,6 +638,19 @@ pub struct KnownMasterKdf {
     /// キャッシュに入れる前に控える（オフラインでもその Vault を開けるように）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_wrapped_account_key: Option<String>,
+    /// 取りやめ・始め直しで消えた保留の Account Key のうち、手元のキャッシュの Vault がまだその ID で
+    /// ラップしてあるもの。削除を当てた新しいキャッシュを保存して、要らなくなったら消す
+    /// （[`crate::masterkdf::prune_retired`]）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_account_keys: Vec<RetiredAccountKey>,
+}
+
+/// 消えた保留の Account Key の控え（[`KnownMasterKdf::retired_account_keys`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredAccountKey {
+    pub id: String,
+    /// その世代の Master Key で包んだもの。
+    pub wrapped: String,
 }
 
 fn hierarchy_v1() -> i64 {
@@ -659,6 +679,7 @@ impl KnownMasterKdf {
             wrapped_account_key: None,
             pending_account_key_id: None,
             pending_wrapped_account_key: None,
+            retired_account_keys: Vec::new(),
         }
     }
 
@@ -677,6 +698,7 @@ impl KnownMasterKdf {
             wrapped_account_key: Some(wrapped_account_key),
             pending_account_key_id: None,
             pending_wrapped_account_key: None,
+            retired_account_keys: Vec::new(),
         }
     }
 
@@ -740,6 +762,7 @@ impl KnownMasterKdf {
             .as_deref()
             .into_iter()
             .chain(self.pending_account_key_id.as_deref())
+            .chain(self.retired_account_keys.iter().map(|r| r.id.as_str()))
     }
 }
 

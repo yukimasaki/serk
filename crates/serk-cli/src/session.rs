@@ -172,6 +172,12 @@ fn sync_locked(
     if let Some(generation) = outcome.master_key_generation {
         prune_generations(home, account, generation);
     }
+    if let Err(e) = masterkdf::prune_retired(home, &cache) {
+        eprintln!(
+            "警告: 使わなくなった Account Key の控えを片付けられませんでした（{}）",
+            e.root_cause()
+        );
+    }
     Ok((cache, outcome))
 }
 
@@ -733,6 +739,7 @@ pub(crate) fn finish_login(
         kdf_candidate: None,
         policy_marks: None,
         account_id: None,
+        finalizing_account_key_id: None,
     };
     // 第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、同じアカウントなら前の値を残す。
     ctx.home.save_account(&account)?;
