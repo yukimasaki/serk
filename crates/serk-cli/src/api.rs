@@ -327,6 +327,25 @@ struct Switched {
     master_key_generation: i64,
 }
 
+/// `GET /account` の応答（ADR 0016 の 3-3）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccountInfo {
+    /// アカウントの外向きの ID（16 バイトの base64url）。登録で作られ、変わらない。
+    pub account_id: String,
+    pub email: String,
+    pub master_key_generation: i64,
+    /// 登録したパスキーの数。
+    pub passkeys: i64,
+}
+
+/// `POST /account/password` の応答。`session` は、この端末の新しいセッション（元のセッションは
+/// サーバが失効させた）。
+#[derive(Deserialize)]
+pub struct PasswordChanged {
+    pub master_key_generation: i64,
+    pub session: Session,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RevisionDto {
     pub revision_number: i64,
@@ -622,6 +641,20 @@ impl<'a> Authed<'a> {
         let auth = Zeroizing::new(format!("Bearer {}", self.session.access_token.as_str()));
         let etag = if_match.map(|v| format!("\"{v}\""));
         let res = match method {
+            Method::Delete if body.is_some() => {
+                // 本文を送る DELETE（`DELETE /account`。Auth Key を照らし直すため）。
+                let mut req = self
+                    .client
+                    .agent
+                    .delete(&url)
+                    .force_send_body()
+                    .header("Authorization", auth.as_str())
+                    .content_type("application/json");
+                if let Some((name, value)) = extra {
+                    req = req.header(name, value);
+                }
+                req.send(body.unwrap_or(b"{}"))
+            }
             Method::Get | Method::Delete => {
                 let mut req = match method {
                     Method::Get => self.client.agent.get(&url),
@@ -1026,6 +1059,96 @@ impl<'a> Authed<'a> {
             None,
             Some(&body),
         )?;
+        Ok(())
+    }
+
+    /// アカウントの ID・メールアドレス・Master Key の世代・パスキーの数（`GET /account`）。
+    pub fn account(&mut self) -> ApiResult<AccountInfo> {
+        let (_, body, _) = self.send(Method::Get, "/account", None, None)?;
+        Self::json(&body, "account")
+    }
+
+    /// マスターパスワードを変える（`POST /account/password`、ADR 0016 の 2-4）。`vaults` は、同じ
+    /// パラメータで預けたラップとあわせて全 Vault。
+    pub fn change_password(
+        &mut self,
+        current_auth_key: &str,
+        new_auth_key: &str,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<PasswordChanged> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+            new_auth_key: &'a str,
+            expected_generation: i64,
+            master_kdf: &'a MasterKdfDto,
+            vaults: &'a [VaultRewrap],
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            current_auth_key,
+            new_auth_key,
+            expected_generation,
+            master_kdf,
+            vaults,
+        })
+        .map_err(|_| ApiError::Malformed("password"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/password", None, Some(&body))?;
+        Self::json(&res, "password")
+    }
+
+    /// パスワードの変更で送るラップの一部を預ける（`POST /account/password/staged-vaults`）。
+    pub fn stage_password_vaults(
+        &mut self,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "expected_generation": expected_generation,
+            "master_kdf": master_kdf,
+            "vaults": vaults,
+        }))
+        .map_err(|_| ApiError::Malformed("password"))?;
+        self.send(
+            Method::Post,
+            "/account/password/staged-vaults",
+            None,
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    /// メールアドレスを変える（`POST /account/email`、ADR 0016 の 3-1）。正規化した新しいアドレスを返す。
+    pub fn change_email(&mut self, current_auth_key: &str, new_email: &str) -> ApiResult<String> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+            new_email: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct Res {
+            email: String,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            current_auth_key,
+            new_email,
+        })
+        .map_err(|_| ApiError::Malformed("email"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/email", None, Some(&body))?;
+        Ok(Self::json::<Res>(&res, "email")?.email)
+    }
+
+    /// アカウントとすべてのデータを消す（`DELETE /account`、ADR 0016 の 5-1）。
+    pub fn delete_account(&mut self, current_auth_key: &str) -> ApiResult<()> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req { current_auth_key })
+            .map_err(|_| ApiError::Malformed("account"))?;
+        self.send(Method::Delete, "/account", None, Some(&body))?;
         Ok(())
     }
 
