@@ -283,7 +283,7 @@ impl CostDto {
 }
 
 /// `GET /account/master-kdf` の応答（ADR 0012 の 3 節）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct MasterKdfState {
     /// Master Key の世代。0 は v1（第 2 段なし）。
     pub master_key_generation: i64,
@@ -293,6 +293,48 @@ pub struct MasterKdfState {
     /// サーバの目標。設定が無ければ `null`。
     #[serde(default)]
     pub master_kdf_target: Option<CostDto>,
+    /// 鍵の階層の版（ADR 0017 の 1）。版を知らないサーバは返さない（1 として読む）。
+    #[serde(default)]
+    pub key_hierarchy: Option<i64>,
+    /// 版 2：Account Key の ID。
+    #[serde(default)]
+    pub account_key_id: Option<String>,
+    /// 版 2：今の世代の Master Key で包んだ Account Key。
+    #[serde(default)]
+    pub wrapped_account_key: Option<String>,
+}
+
+/// Vault Key のラップを書く要求に付ける、ラップに使った鍵の印（ADR 0012 の 5-1、ADR 0017 の 1
+/// 「書き込みで版を照らす」）。サーバはアカウントの今の版・世代・Account Key の ID と照らす。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrapBinding {
+    /// 版 1：`wrapped_key` をラップした Master Key の世代。
+    Master { generation: i64 },
+    /// 版 2：`wrapped_key` をラップした Account Key の ID。
+    Account { account_key_id: String },
+}
+
+impl WrapBinding {
+    /// 本文に足す欄（版 1 は `master_key_generation`、版 2 は `key_hierarchy` と `account_key_id`）。
+    fn extend(&self, body: &mut serde_json::Map<String, serde_json::Value>) {
+        match self {
+            Self::Master { generation } => {
+                body.insert("master_key_generation".into(), (*generation).into());
+            }
+            Self::Account { account_key_id } => {
+                body.insert("key_hierarchy".into(), 2.into());
+                body.insert("account_key_id".into(), account_key_id.clone().into());
+            }
+        }
+    }
+}
+
+/// 版 2 のアカウントで、Master Key を変える確定（第 2 段の切り替え・パスワードの変更）に付ける、
+/// 新しい Master Key で包み直した Account Key（ADR 0017 の 1）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountKeyRewrap {
+    pub account_key_id: String,
+    pub wrapped_account_key: String,
 }
 
 /// 第 2 段の切り替えで送る、1 つの Vault の新しいラップ。
@@ -325,6 +367,25 @@ where
 #[derive(Deserialize)]
 struct Switched {
     master_key_generation: i64,
+}
+
+/// `GET /account` の応答（ADR 0016 の 3-3）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccountInfo {
+    /// アカウントの外向きの ID（16 バイトの base64url）。登録で作られ、変わらない。
+    pub account_id: String,
+    pub email: String,
+    pub master_key_generation: i64,
+    /// 登録したパスキーの数。
+    pub passkeys: i64,
+}
+
+/// `POST /account/password` の応答。`session` は、この端末の新しいセッション（元のセッションは
+/// サーバが失効させた）。
+#[derive(Deserialize)]
+pub struct PasswordChanged {
+    pub master_key_generation: i64,
+    pub session: Session,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -537,7 +598,9 @@ impl Client {
         Ok(())
     }
 
-    pub fn login(&self, email: &str, auth_key: &str, device_name: &str) -> ApiResult<Session> {
+    /// Auth Key でログインする。パスキーを登録したアカウントは、トークンの代わりに保留中のログイン
+    /// （202）を返すので、[`Client::poll_login`] か [`Client::recovery_login`] で終える（ADR 0015 の 3-2）。
+    pub fn login(&self, email: &str, auth_key: &str, device_name: &str) -> ApiResult<LoginOutcome> {
         #[derive(Serialize)]
         struct Req<'a> {
             email: &'a str,
@@ -550,8 +613,62 @@ impl Client {
             device_name,
         })
         .map_err(|_| ApiError::Malformed("login"))?;
-        let (_, res) = self.post_json("/auth/login", &body)?;
-        serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("login"))
+        let (status, res) = match self.post_json("/auth/login", &body) {
+            // 最初のパスキーの登録と並び、2 つ目の要素の無いセッションをサーバが断った。やり直すと 202。
+            Err(ApiError::Status {
+                status: 409,
+                ref code,
+                ..
+            }) if code == "second_factor_required" => self.post_json("/auth/login", &body)?,
+            other => other?,
+        };
+        if status == 202 {
+            let pending: PendingLogin =
+                serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("login"))?;
+            return Ok(LoginOutcome::SecondFactor(pending));
+        }
+        serde_json::from_slice(&res)
+            .map(LoginOutcome::Signed)
+            .map_err(|_| ApiError::Malformed("login"))
+    }
+
+    /// 保留中のログインの承認を 1 回問い合わせる（`POST /auth/login/poll`）。拒否・期限切れは 410。
+    pub fn poll_login(&self, pending: &PendingLogin) -> ApiResult<PollOutcome> {
+        let body = pending.reference("poll")?;
+        match self.post_json("/auth/login/poll", &body) {
+            Ok((202, _)) => Ok(PollOutcome::Pending),
+            Ok((_, res)) => serde_json::from_slice(&res)
+                .map(PollOutcome::Approved)
+                .map_err(|_| ApiError::Malformed("poll")),
+            Err(ApiError::Status {
+                status: 429,
+                ref code,
+                ..
+            }) if code == "slow_down" => Ok(PollOutcome::SlowDown),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 復旧コードで保留中のログインを終える（`POST /auth/login/recovery`）。
+    pub fn recovery_login(
+        &self,
+        pending: &PendingLogin,
+        recovery_code: &str,
+    ) -> ApiResult<Session> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            pending_login_id: &'a str,
+            poll_secret: &'a str,
+            recovery_code: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            pending_login_id: &pending.pending_login_id,
+            poll_secret: &pending.poll_secret,
+            recovery_code,
+        })
+        .map_err(|_| ApiError::Malformed("recovery"))?;
+        let (_, res) = self.post_json("/auth/login/recovery", &body)?;
+        serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("recovery"))
     }
 
     fn refresh(&self, session: &Session) -> ApiResult<Session> {
@@ -571,6 +688,72 @@ impl Client {
             Err(e) => Err(e),
         }
     }
+}
+
+/// ログインの結果。
+pub enum LoginOutcome {
+    Signed(Session),
+    /// パスキーを登録したアカウント：2 つ目の要素を求められた（ADR 0015 の 2）。
+    SecondFactor(PendingLogin),
+}
+
+/// 保留中のログイン（`POST /auth/login` の 202）。`poll_secret` と承認のコードは秘密として扱う。
+#[derive(Deserialize)]
+pub struct PendingLogin {
+    pub pending_login_id: String,
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub poll_secret: Zeroizing<String>,
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+    pub user_code: Zeroizing<String>,
+    /// 承認の画面の URL。サーバにパスキーの設定が無ければ `None`（復旧コードだけで通れる）。
+    pub verification_uri: Option<String>,
+    /// 承認のコードを URL のフラグメントに入れた承認の画面の URL。
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub verification_uri_complete: Option<Zeroizing<String>>,
+    /// 期限（UNIX ミリ秒）。
+    pub expires_at: i64,
+    /// ポーリングの間隔（秒）。
+    pub interval: u64,
+}
+
+fn optional_secret<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(|v| v.map(Zeroizing::new))
+}
+
+impl PendingLogin {
+    /// 保留中のログインを指す本文（`pending_login_id` と `poll_secret`）。
+    fn reference(&self, what: &'static str) -> ApiResult<Zeroizing<Vec<u8>>> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            pending_login_id: &'a str,
+            poll_secret: &'a str,
+        }
+        serk_core::json::to_vec_zeroizing(&Req {
+            pending_login_id: &self.pending_login_id,
+            poll_secret: &self.poll_secret,
+        })
+        .map_err(|_| ApiError::Malformed(what))
+    }
+}
+
+impl std::fmt::Debug for PendingLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingLogin")
+            .field("expires_at", &self.expires_at)
+            .field("interval", &self.interval)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 承認の問い合わせの結果。
+pub enum PollOutcome {
+    /// まだ承認されていない。
+    Pending,
+    /// 間隔より早く問い合わせた（`slow_down`）。間隔を延ばす。
+    SlowDown,
+    Approved(Session),
 }
 
 /// HTTP のメソッド。
@@ -622,6 +805,20 @@ impl<'a> Authed<'a> {
         let auth = Zeroizing::new(format!("Bearer {}", self.session.access_token.as_str()));
         let etag = if_match.map(|v| format!("\"{v}\""));
         let res = match method {
+            Method::Delete if body.is_some() => {
+                // 本文を送る DELETE（`DELETE /account`。Auth Key を照らし直すため）。
+                let mut req = self
+                    .client
+                    .agent
+                    .delete(&url)
+                    .force_send_body()
+                    .header("Authorization", auth.as_str())
+                    .content_type("application/json");
+                if let Some((name, value)) = extra {
+                    req = req.header(name, value);
+                }
+                req.send(body.unwrap_or(b"{}"))
+            }
             Method::Get | Method::Delete => {
                 let mut req = match method {
                     Method::Get => self.client.agent.get(&url),
@@ -741,22 +938,21 @@ impl<'a> Authed<'a> {
         Self::json(&body, "sync")
     }
 
-    /// Vault を作る。`master_key_generation` は、`wrapped_key` をラップした Master Key の世代
-    /// （ADR 0012 の 5-1。サーバの今の世代と違えば 409 `master_key_changed`）。
+    /// Vault を作る。`binding` は、`wrapped_key` をラップした鍵（版 1 は Master Key の世代、版 2 は
+    /// Account Key の ID。ADR 0012 の 5-1、ADR 0017 の 1。サーバの今の値と違えば 409）。
     pub fn create_vault(
         &mut self,
         id: &str,
         encrypted_metadata: &str,
         wrapped_key: &str,
-        master_key_generation: i64,
+        binding: &WrapBinding,
     ) -> ApiResult<VaultDto> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "id": id,
-            "encrypted_metadata": encrypted_metadata,
-            "wrapped_key": wrapped_key,
-            "master_key_generation": master_key_generation,
-        }))
-        .map_err(|_| ApiError::Malformed("vault"))?;
+        let mut body = serde_json::Map::new();
+        body.insert("id".into(), id.into());
+        body.insert("encrypted_metadata".into(), encrypted_metadata.into());
+        body.insert("wrapped_key".into(), wrapped_key.into());
+        binding.extend(&mut body);
+        let body = serde_json::to_vec(&body).map_err(|_| ApiError::Malformed("vault"))?;
         let (_, res, _) = self.send(Method::Post, "/vaults", None, Some(&body))?;
         Self::json(&res, "vault")
     }
@@ -889,8 +1085,8 @@ impl<'a> Authed<'a> {
         }
     }
 
-    /// ローテーションを始める（保留中のものがあれば置き換える）。`master_key_generation` は、
-    /// 新しい鍵をラップした Master Key の世代（ADR 0012 の 5-2）。
+    /// ローテーションを始める（保留中のものがあれば置き換える）。`binding` は、新しい鍵をラップした
+    /// 鍵（版 1 は Master Key の世代、版 2 は Account Key の ID。ADR 0012 の 5-2、ADR 0017 の 1）。
     pub fn begin_rotation(
         &mut self,
         vault_id: &str,
@@ -898,15 +1094,14 @@ impl<'a> Authed<'a> {
         key_epoch: i64,
         wrapped_key: &str,
         encrypted_metadata: &str,
-        master_key_generation: i64,
+        binding: &WrapBinding,
     ) -> ApiResult<RotationDto> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "key_epoch": key_epoch,
-            "wrapped_key": wrapped_key,
-            "encrypted_metadata": encrypted_metadata,
-            "master_key_generation": master_key_generation,
-        }))
-        .map_err(|_| ApiError::Malformed("rotation"))?;
+        let mut body = serde_json::Map::new();
+        body.insert("key_epoch".into(), key_epoch.into());
+        body.insert("wrapped_key".into(), wrapped_key.into());
+        body.insert("encrypted_metadata".into(), encrypted_metadata.into());
+        binding.extend(&mut body);
+        let body = serde_json::to_vec(&body).map_err(|_| ApiError::Malformed("rotation"))?;
         let (_, res, _) = self.send(
             Method::Post,
             &format!("/vaults/{vault_id}/rotation"),
@@ -991,20 +1186,45 @@ impl<'a> Authed<'a> {
 
     /// 第 2 段を切り替える（`POST /account/master-kdf`）。`vaults` は、同じパラメータで預けた
     /// ラップとあわせて全 Vault。新しい Master Key の世代を返す。
+    ///
+    /// 版 2 のアカウントでは `vaults` を空にし、`account_key` に新しい Master Key で包んだ Account Key を
+    /// 渡す（`key_hierarchy: 2` を付ける。ADR 0017 の 1）。
     pub fn switch_master_kdf(
         &mut self,
         expected_generation: i64,
         master_kdf: &MasterKdfDto,
         vaults: &[VaultRewrap],
+        account_key: Option<&AccountKeyRewrap>,
     ) -> ApiResult<i64> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "expected_generation": expected_generation,
-            "master_kdf": master_kdf,
-            "vaults": vaults,
-        }))
+        #[derive(Serialize)]
+        struct Req<'a> {
+            expected_generation: i64,
+            master_kdf: &'a MasterKdfDto,
+            vaults: &'a [VaultRewrap],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            key_hierarchy: Option<i64>,
+            #[serde(flatten, skip_serializing_if = "Option::is_none")]
+            account_key: Option<&'a AccountKeyRewrap>,
+        }
+        let body = serde_json::to_vec(&Req {
+            expected_generation,
+            master_kdf,
+            vaults,
+            key_hierarchy: account_key.map(|_| 2),
+            account_key,
+        })
         .map_err(|_| ApiError::Malformed("master-kdf"))?;
         let (_, res, _) = self.send(Method::Post, "/account/master-kdf", None, Some(&body))?;
         Ok(Self::json::<Switched>(&res, "master-kdf")?.master_key_generation)
+    }
+
+    /// テストだけ：鍵の階層を版 2 に切り替える（`POST /account/key-hierarchy`）。クライアントからの
+    /// 切り替えはまだ呼ばない（ADR 0017 の 9 の段取り 5）。新しい Master Key の世代を返す。
+    #[cfg(test)]
+    pub fn switch_key_hierarchy(&mut self, body: &serde_json::Value) -> ApiResult<i64> {
+        let body = serde_json::to_vec(body).map_err(|_| ApiError::Malformed("key-hierarchy"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/key-hierarchy", None, Some(&body))?;
+        Ok(Self::json::<Switched>(&res, "key-hierarchy")?.master_key_generation)
     }
 
     /// 切り替えで送るラップの一部を預ける（`POST /account/master-kdf/staged-vaults`）。
@@ -1026,6 +1246,106 @@ impl<'a> Authed<'a> {
             None,
             Some(&body),
         )?;
+        Ok(())
+    }
+
+    /// アカウントの ID・メールアドレス・Master Key の世代・パスキーの数（`GET /account`）。
+    pub fn account(&mut self) -> ApiResult<AccountInfo> {
+        let (_, body, _) = self.send(Method::Get, "/account", None, None)?;
+        Self::json(&body, "account")
+    }
+
+    /// マスターパスワードを変える（`POST /account/password`、ADR 0016 の 2-4）。`vaults` は、同じ
+    /// パラメータで預けたラップとあわせて全 Vault。
+    ///
+    /// 版 2 のアカウントでは `vaults` を空にし、`account_key` に新しい Master Key で包んだ Account Key を
+    /// 渡す（`key_hierarchy: 2` を付ける。ADR 0017 の 1）。一時保存は使わない。
+    pub fn change_password(
+        &mut self,
+        current_auth_key: &str,
+        new_auth_key: &str,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        vaults: &[VaultRewrap],
+        account_key: Option<&AccountKeyRewrap>,
+    ) -> ApiResult<PasswordChanged> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+            new_auth_key: &'a str,
+            expected_generation: i64,
+            master_kdf: &'a MasterKdfDto,
+            vaults: &'a [VaultRewrap],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            key_hierarchy: Option<i64>,
+            #[serde(flatten, skip_serializing_if = "Option::is_none")]
+            account_key: Option<&'a AccountKeyRewrap>,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            current_auth_key,
+            new_auth_key,
+            expected_generation,
+            master_kdf,
+            vaults,
+            key_hierarchy: account_key.map(|_| 2),
+            account_key,
+        })
+        .map_err(|_| ApiError::Malformed("password"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/password", None, Some(&body))?;
+        Self::json(&res, "password")
+    }
+
+    /// パスワードの変更で送るラップの一部を預ける（`POST /account/password/staged-vaults`）。
+    pub fn stage_password_vaults(
+        &mut self,
+        expected_generation: i64,
+        master_kdf: &MasterKdfDto,
+        vaults: &[VaultRewrap],
+    ) -> ApiResult<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "expected_generation": expected_generation,
+            "master_kdf": master_kdf,
+            "vaults": vaults,
+        }))
+        .map_err(|_| ApiError::Malformed("password"))?;
+        self.send(
+            Method::Post,
+            "/account/password/staged-vaults",
+            None,
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    /// メールアドレスを変える（`POST /account/email`、ADR 0016 の 3-1）。正規化した新しいアドレスを返す。
+    pub fn change_email(&mut self, current_auth_key: &str, new_email: &str) -> ApiResult<String> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+            new_email: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct Res {
+            email: String,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req {
+            current_auth_key,
+            new_email,
+        })
+        .map_err(|_| ApiError::Malformed("email"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/email", None, Some(&body))?;
+        Ok(Self::json::<Res>(&res, "email")?.email)
+    }
+
+    /// アカウントとすべてのデータを消す（`DELETE /account`、ADR 0016 の 5-1）。
+    pub fn delete_account(&mut self, current_auth_key: &str) -> ApiResult<()> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            current_auth_key: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Req { current_auth_key })
+            .map_err(|_| ApiError::Malformed("account"))?;
+        self.send(Method::Delete, "/account", None, Some(&body))?;
         Ok(())
     }
 

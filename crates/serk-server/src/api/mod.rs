@@ -3,7 +3,9 @@
 pub mod account;
 pub mod auth;
 pub mod items;
+pub mod login;
 mod page;
+pub mod passkeys;
 pub mod rotation;
 pub mod scope;
 pub mod sync;
@@ -38,7 +40,65 @@ pub fn router() -> Router<AppState> {
                 .delete(account::clear_staged_vaults)
                 .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
         )
+        .route(
+            "/account/key-hierarchy",
+            post(account::switch_key_hierarchy)
+                .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
+            "/account/key-hierarchy/staged-vaults",
+            post(account::stage_key_hierarchy_vaults)
+                .delete(account::clear_key_hierarchy_staged_vaults)
+                .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
+            "/account",
+            get(account::get_account).delete(account::delete_account),
+        )
+        .route("/account/email", post(account::change_email))
+        .route(
+            "/account/password",
+            post(account::change_password).layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
+            "/account/password/staged-vaults",
+            post(account::stage_password_vaults)
+                .delete(account::clear_password_staged_vaults)
+                .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
+            "/account/passkeys",
+            get(passkeys::list).post(passkeys::register),
+        )
+        .route(
+            "/account/passkeys/registration/options",
+            post(passkeys::registration_options),
+        )
+        .route(
+            "/account/passkeys/{id}",
+            axum::routing::patch(passkeys::rename).delete(passkeys::delete),
+        )
+        .route("/account/step-up/options", post(passkeys::step_up_options))
+        .route("/account/step-up", post(passkeys::step_up))
+        .route(
+            "/account/recovery-codes",
+            get(passkeys::recovery_codes_status).post(passkeys::regenerate_recovery_codes),
+        )
         .route("/auth/login", post(auth::login))
+        .route("/auth/login/passkey/options", post(login::passkey_options))
+        .route("/auth/login/passkey", post(login::passkey_login))
+        .route("/auth/login/recovery", post(login::recovery_login))
+        .route("/auth/login/poll", post(login::poll))
+        .route("/auth/login/approvals/lookup", post(login::approval_lookup))
+        .route(
+            "/auth/login/approvals/approve",
+            post(login::approval_approve),
+        )
+        .route("/auth/login/approvals/deny", post(login::approval_deny))
+        .route(
+            "/auth/login/approvals/options",
+            post(login::approval_options),
+        )
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/sessions", get(auth::list_sessions))
@@ -145,8 +205,8 @@ where
     }
 }
 
-/// 秘密の値（Auth Key・リフレッシュトークン）を含む認証リクエストの本文の上限。
-const SECRET_BODY_LIMIT: usize = 64 * 1024;
+/// 秘密の値（Auth Key・リフレッシュトークン）を含む認証リクエストの本文の上限（既定）。
+pub const SECRET_BODY_LIMIT: usize = 64 * 1024;
 
 /// 秘密の値を含む JSON の本文（登録・ログイン・トークン更新）。
 ///
@@ -159,9 +219,13 @@ const SECRET_BODY_LIMIT: usize = 64 * 1024;
 /// 秘密のフィールド（Auth Key・リフレッシュトークン）は `serk_core::json::secret_zeroizing_string`
 /// で読む。`serde_json` の作業用バッファを使わずに本文から借用して展開するので、エスケープを
 /// 含む表記でも、ゼロ化されないコピーは残らない。
-pub struct SecretJson<T>(pub T);
+///
+/// `LIMIT` は本文の上限（バイト）。既定は [`SECRET_BODY_LIMIT`]。全 Vault のラップを載せる
+/// パスワードの変更のように大きな本文を受けるときだけ、上げる（上限ぶんを最初に確保するので、
+/// 認証の前に受ける要求では上げない）。
+pub struct SecretJson<T, const LIMIT: usize = SECRET_BODY_LIMIT>(pub T);
 
-impl<S, T> FromRequest<S> for SecretJson<T>
+impl<S, T, const LIMIT: usize> FromRequest<S> for SecretJson<T, LIMIT>
 where
     T: DeserializeOwned,
     S: Send + Sync,
@@ -176,13 +240,13 @@ where
             return Err(ApiError::UnsupportedMediaType);
         }
         let mut body = req.into_body();
-        let mut buf = Zeroizing::new(Vec::with_capacity(SECRET_BODY_LIMIT));
+        let mut buf = Zeroizing::new(Vec::with_capacity(LIMIT));
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|_| ApiError::BadRequest("invalid_body"))?;
             let Ok(data) = frame.into_data() else {
                 continue;
             };
-            let fits = buf.len() + data.len() <= SECRET_BODY_LIMIT;
+            let fits = buf.len() + data.len() <= LIMIT;
             if fits {
                 buf.extend_from_slice(&data);
             }

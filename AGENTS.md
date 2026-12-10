@@ -37,6 +37,9 @@ serk を使う側の手順（利用者に頼まれてセットアップや移行
 - [ADR 0014](docs/adr/0014-browser-extension-scope-and-threat-model.md)：ブラウザ拡張（Chrome）の守る範囲（拡張の中で `serk-wasm` で復号し、選んだログイン情報の Vault の鍵だけを持つ、URL の照合、ネイティブメッセージングのなりすまし）
 - [ADR 0015](docs/adr/0015-passkey-second-factor.md)：ログインの 2 つ目の要素にパスキー（WebAuthn）を足す（認証だけに使い鍵の導出には使わない、CLI と拡張は WebUI の承認の画面に回す、使い捨ての復旧コード 10 個）
 - [ADR 0016](docs/adr/0016-account-lifecycle.md)：アカウントの基本機能。登録できるかを Secret Key を作る前に確かめる・招待のコード、マスターパスワードの変更（Vault Key はそのまま全 Vault をラップし直す）、メールアドレスの変更（鍵の導出に関わらない）、忘れたときの道（緊急キットと、消して作り直す道）、アカウントの削除
+- [ADR 0017](docs/adr/0017-passkey-prf-unlock-and-account-key.md)：パスキーの PRF 拡張で、マスターパスワードなしにデータを開く。#163 と共通の土台として Account Key を足し、PRF の値（と Secret Key）から作った鍵で Account Key を包む
+- [ADR 0018](docs/adr/0018-recovery-key.md)：マスターパスワードを忘れたときの復旧キー。復旧キーと Secret Key から作った鍵で ADR 0017 の Account Key を包み、使ったら作り直す
+- [ADR 0019](docs/adr/0019-account-key-rotation.md)：Account Key の作り直し。保留の Account Key を置き、Vault ごとのローテーション（ADR 0013）で新しい Vault Key を保留の Account Key でラップし、全 Vault がそろったら確定する
 
 ## セキュリティ・暗号実装の原則
 

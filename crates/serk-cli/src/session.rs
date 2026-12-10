@@ -19,10 +19,13 @@ use serk_core::{FirstStage, MasterKdfParams, MasterKey, SecretKey, SymmetricKey}
 use zeroize::Zeroizing;
 
 use crate::agent::{self, AgentError, Caller, Link};
-use crate::api::{ApiError, Authed, Client, MasterKdfState, VaultRewrap, normalize_server};
+use crate::api::{
+    AccountKeyRewrap, ApiError, Authed, Client, LoginOutcome, MasterKdfState, PendingLogin,
+    PollOutcome, VaultRewrap, normalize_server,
+};
 use crate::keyring;
 use crate::keys::{self, Keys, LocalKeys};
-use crate::masterkdf::{self, Masters};
+use crate::masterkdf::{self, Masters, WrapKey};
 use crate::prompt::Prompter;
 use crate::secret_key;
 use crate::state::{
@@ -46,10 +49,10 @@ pub struct Ctx {
     pub prompter: Box<dyn Prompter>,
 }
 
-const MASTER: &str = "master-key";
-const SECRET: &str = "secret-key";
+pub(crate) const MASTER: &str = "master-key";
+pub(crate) const SECRET: &str = "secret-key";
 
-fn api_error(e: ApiError) -> anyhow::Error {
+pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
     let hint = match (e.status(), e.code()) {
         (Some(401), _) => {
             Some("メールアドレス・マスターパスワード・Secret Key のいずれかが違います")
@@ -113,11 +116,15 @@ fn with_api_on<T>(
     let session = home
         .load_session()?
         .context("サーバのセッションがありません。`serk login` でログインしてください")?;
+    let used = session.session_id.clone();
     // トークンの取り替えは、状態のフォルダのロックの中で行い、そこで保存される。
     let mut authed = Authed::with_store(client, session, home);
     let result = f(&mut authed);
     if matches!(result, Err(ApiError::SessionExpired)) {
-        home.remove_session()?;
+        // 失敗した要求に使ったセッションが、ディスクの今のセッションのときだけ消す。同じフォルダで
+        // 別のコマンドがパスワードを変え、新しいセッションを先に保存していれば、それを消さない
+        // （ADR 0016 の 2-4 の 6）。
+        home.remove_session_if(&used)?;
     }
     result.map_err(api_error)
 }
@@ -322,7 +329,7 @@ pub fn cache_for_read(ctx: &Ctx, account: &Account) -> anyhow::Result<Cache> {
     }
 }
 
-fn link_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
+pub(crate) fn link_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
     let cfg = account.agent.as_ref().context(
         "account.json にエージェントの設定がありません。`serk login` をやり直してください",
     )?;
@@ -347,12 +354,14 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
     account.ensure_logged_in()?;
     match account.mode {
         Mode::Keyring => {
-            let masters = keyring_masters(account)?;
             // 同期で、ほかの端末が切り替えた世代を取り込んでいるかもしれない（ディスクを読み直す）。
-            let newest = ctx
+            let disk = ctx
                 .home
                 .load_account()?
-                .map_or_else(|| account.newest_known(), |a| a.newest_known());
+                .filter(|d| d.tag == account.tag)
+                .unwrap_or_else(|| account.clone());
+            let masters = keyring_masters(&disk)?;
+            let newest = disk.newest_known();
             let stale = masters.get(newest.generation).is_none();
             Ok(Keys::Local(
                 LocalKeys::from_masters(masters)
@@ -377,7 +386,7 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
     }
 }
 
-fn read_password(ctx: &Ctx, confirm: bool) -> anyhow::Result<Zeroizing<String>> {
+pub(crate) fn read_password(ctx: &Ctx, confirm: bool) -> anyhow::Result<Zeroizing<String>> {
     let pw = ctx.prompter.hidden("マスターパスワード: ")?;
     anyhow::ensure!(!pw.is_empty(), "マスターパスワードが空です");
     if confirm {
@@ -387,22 +396,23 @@ fn read_password(ctx: &Ctx, confirm: bool) -> anyhow::Result<Zeroizing<String>> 
     Ok(pw)
 }
 
-fn read_secret_key(ctx: &Ctx) -> anyhow::Result<SecretKey> {
+pub(crate) fn read_secret_key(ctx: &Ctx) -> anyhow::Result<SecretKey> {
     let text = ctx.prompter.hidden("Secret Key: ")?;
     secret_key::parse(&text).context(
         "Secret Key の形が違います（`XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X` の 26 文字。区切りと小文字は省いてもよい）",
     )
 }
 
-/// 鍵束の Master Key（世代ごと）。
+/// 鍵束の Master Key（世代ごと）と、`account` の `kdf_known` に控えた版 2 の世代の Account Key
+/// （ADR 0017 の 1。鍵束には Account Key を置かず、控えから開き直す）。
 fn keyring_masters(account: &Account) -> anyhow::Result<Masters> {
     let raw = keyring::get(&keyring::name(&account.tag, MASTER))?
         .context("ロックされています。`serk unlock` を実行してください")?;
-    Masters::decode(&raw)
+    Masters::decode(&raw)?.with_account_keys(account)
 }
 
 /// 第 1 段を計算する。コストを範囲で検査してから導出する（ADR 0012 の 4 節）。
-fn first_stage(
+pub(crate) fn first_stage(
     kdf: &serk_core::KdfParams,
     password: &str,
     sk: &SecretKey,
@@ -412,7 +422,7 @@ fn first_stage(
         .map_err(|e| anyhow::anyhow!("鍵を導出できません: {e}"))
 }
 
-fn auth_key_b64(first: &FirstStage) -> anyhow::Result<Zeroizing<String>> {
+pub(crate) fn auth_key_b64(first: &FirstStage) -> anyhow::Result<Zeroizing<String>> {
     let auth = first
         .auth_key()
         .map_err(|e| anyhow::anyhow!("鍵を導出できません: {e}"))?;
@@ -451,6 +461,8 @@ pub struct LoginArgs {
     pub device_name: Option<String>,
     pub no_agent: bool,
     pub timeout: u64,
+    /// 2 段階認証を、パスキーの代わりに復旧コードで通す（`--recovery-code`）。
+    pub recovery_code: bool,
 }
 
 fn choose_mode(no_agent: bool) -> Mode {
@@ -656,9 +668,14 @@ pub(crate) fn finish_login(
     args: &LoginArgs,
 ) -> anyhow::Result<()> {
     let device = device_name(args.device_name.clone());
-    let session = client
-        .login(&email, &auth_key_b64(&first)?, &device)
-        .map_err(api_error)?;
+    let session = sign_in(
+        ctx,
+        client,
+        &email,
+        &auth_key_b64(&first)?,
+        &device,
+        args.recovery_code,
+    )?;
     // 以前のセッションが残っていれば失効させる（ベストエフォート）。
     if let (Ok(Some(_)), Ok(Some(old))) = (ctx.home.load_session(), ctx.home.load_account()) {
         let _ = with_api(&ctx.home, &old, |api| api.logout());
@@ -668,6 +685,7 @@ pub(crate) fn finish_login(
     } else {
         Mode::Keyring
     };
+    let previous = ctx.home.load_account().ok().flatten();
     let account = Account {
         tag: Account::tag_for(&server, &email, ctx.home.dir()),
         server,
@@ -680,6 +698,7 @@ pub(crate) fn finish_login(
         kdf_known: Vec::new(),
         kdf_candidate: None,
         policy_marks: None,
+        account_id: None,
     };
     // 第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、同じアカウントなら前の値を残す。
     ctx.home.save_account(&account)?;
@@ -688,6 +707,18 @@ pub(crate) fn finish_login(
     let state = fetch_master_kdf(&ctx.home, &account)?;
     if let Some(state) = &state {
         masterkdf::reconcile(&ctx.home, state)?;
+    }
+    // ログインしたアカウントの ID を控える（ADR 0016 の 3-3）。前と同じサーバの同じアカウント
+    // （ID が一致する）なら、`tag`（鍵束とエージェントの鍵の名前）は前のものを引き継ぐ。メールアドレスを
+    // 変えたあとにログインし直しても、前の名前の鍵を残さない。
+    crate::account::track_account_id(&ctx.home, true)?;
+    if let Some(prev) = previous.filter(|p| p.server == account.server && p.account_id.is_some()) {
+        ctx.home.update_master_kdf(|a| {
+            if a.account_id == prev.account_id {
+                a.tag = prev.tag.clone();
+            }
+            Ok(())
+        })?;
     }
     // 前のアカウントのキャッシュは使わない（同じアカウントでも取り直す）。確認済みの版番号
     // （`known-revisions.json`、巻き戻しを比べる基準）は残す。別のアカウントでログインするには
@@ -826,7 +857,9 @@ pub(crate) const SWITCH_BODY_LIMIT: usize = 4 * 1024 * 1024;
 ///
 /// 1. 目標を範囲で検査する。今の値より低い目標では切り替えない
 /// 2. 最後のページまで同期し、新しいソルトと目標のコストで新しい Master Key を導出する
-/// 3. 全 Vault の Vault Key を新しい Master Key でラップし直し、取り出して確かめる
+/// 3. 全 Vault の Vault Key を新しい Master Key でラップし直し、取り出して確かめる。鍵の階層の版 2 の
+///    アカウントでは、Vault のラップは送らず、Account Key を新しい Master Key で包み直して送る
+///    （ADR 0017 の 1。一時保存は使わない）
 /// 4. 候補を `account.json` に書いてから送る。成功したら候補を `kdf_known` に移す
 /// 5. 409 でコミットされなかったら、候補を捨ててサーバの値を取り直し（ほかの端末が先に切り替えて
 ///    いれば追従する）、やり直す。保留中の Vault Key のローテーションがあれば、片付けてからやり直す
@@ -867,9 +900,10 @@ pub(crate) fn upgrade_master_kdf(
         let new_master = first
             .master_key_v2(&params)
             .map_err(|e| anyhow::anyhow!("鍵を導出できません: {e}"))?;
-        let rewraps = rewrap_vaults(home, &masters, &new_master, &cache)?;
-        let dto = masterkdf::dto_of(&params);
         let expected = state.master_key_generation;
+        let (rewraps, account_key) =
+            rewrap_for_new_master(home, &masters, expected, &new_master, &cache)?;
+        let dto = masterkdf::dto_of(&params);
         // 送る前に候補を書く（送ったあとに落ちても、次の解錠で候補を試せる）。旧い世代は残す。
         home.update_master_kdf(|a| {
             a.kdf_candidate = Some(KdfCandidate {
@@ -882,7 +916,15 @@ pub(crate) fn upgrade_master_kdf(
         if let Some(hook) = BEFORE_SWITCH.with(|h| h.borrow_mut().take()) {
             hook();
         }
-        match send_switch(home, &account, expected, &dto, &rewraps, body_limit) {
+        match send_switch(
+            home,
+            &account,
+            expected,
+            &dto,
+            &rewraps,
+            account_key.as_ref(),
+            body_limit,
+        ) {
             Ok(generation) => {
                 anyhow::ensure!(
                     generation == expected + 1,
@@ -890,10 +932,11 @@ pub(crate) fn upgrade_master_kdf(
                 );
                 home.update_master_kdf(|a| {
                     a.kdf_known = a.known_generations();
-                    a.kdf_known.push(KnownMasterKdf {
+                    a.kdf_known.push(new_generation(
                         generation,
-                        master_kdf: Some(dto.clone()),
-                    });
+                        dto.clone(),
+                        account_key.as_ref(),
+                    ));
                     a.kdf_known.sort_by_key(|x| std::cmp::Reverse(x.generation));
                     a.kdf_candidate = None;
                     Ok(())
@@ -922,8 +965,12 @@ pub(crate) fn upgrade_master_kdf(
                 match code.as_deref() {
                     // コミットされなかった。サーバの値を取り直す（候補は捨てる）。
                     Some(
-                        "master_key_changed" | "kdf_up_to_date" | "kdf_target_changed"
-                        | "version_conflict",
+                        "master_key_changed"
+                        | "kdf_up_to_date"
+                        | "kdf_target_changed"
+                        | "version_conflict"
+                        | "key_hierarchy_changed"
+                        | "account_key_changed",
                     ) => {}
                     Some("rotation_pending") => {
                         // 保留中の Vault Key のローテーションは、この端末からは終えも取りやめもしない
@@ -950,11 +997,53 @@ pub(crate) fn upgrade_master_kdf(
 }
 
 /// サーバの第 2 段の状態を取り直し、`account.json` に取り込む。
-fn refresh_master_kdf(home: &Home) -> anyhow::Result<MasterKdfState> {
+pub(crate) fn refresh_master_kdf(home: &Home) -> anyhow::Result<MasterKdfState> {
     let account = home.account()?;
     let state = with_api(home, &account, |api| api.master_kdf())?;
     masterkdf::reconcile(home, &state)?;
     Ok(state)
+}
+
+/// Master Key を変える確定（第 2 段の切り替え・パスワードの変更）で送るもの。`expected` の世代が
+/// 版 1 なら、全 Vault の Vault Key を新しい Master Key でラップし直したもの（[`rewrap_vaults`]）。
+/// 版 2 なら、Vault のラップは空にし、その世代の Account Key を新しい Master Key で包み直したもの
+/// （ADR 0017 の 1。Vault Key は Account Key でラップしてあり、Master Key が変わっても変わらない）。
+pub(crate) fn rewrap_for_new_master(
+    home: &Home,
+    masters: &Masters,
+    expected: i64,
+    new_master: &MasterKey,
+    cache: &Cache,
+) -> anyhow::Result<(Vec<VaultRewrap>, Option<AccountKeyRewrap>)> {
+    match masters.wrap_key(expected)? {
+        Some(WrapKey::Account { id, key }) => Ok((
+            Vec::new(),
+            Some(masterkdf::rewrap_account_key(new_master, id, key)?),
+        )),
+        Some(WrapKey::Master { .. }) => {
+            Ok((rewrap_vaults(home, masters, new_master, cache)?, None))
+        }
+        None => Err(anyhow::anyhow!(
+            "サーバの今の世代（{expected}）の鍵がありません。`serk unlock` で解錠し直してください"
+        )),
+    }
+}
+
+/// 確定した Master Key の世代の、`account.json` に控える形（版 2 なら、送った Account Key の控えを付ける）。
+pub(crate) fn new_generation(
+    generation: i64,
+    dto: MasterKdfDto,
+    account_key: Option<&AccountKeyRewrap>,
+) -> KnownMasterKdf {
+    match account_key {
+        Some(a) => KnownMasterKdf::v2(
+            generation,
+            dto,
+            a.account_key_id.clone(),
+            a.wrapped_account_key.clone(),
+        ),
+        None => KnownMasterKdf::v1(generation, Some(dto)),
+    }
 }
 
 /// 全 Vault の Vault Key を新しい Master Key でラップし直し、送る前に取り出して確かめる
@@ -1018,12 +1107,14 @@ pub(crate) fn split_rewraps(
 }
 
 /// 切り替えを送る。1 つの本文に収まらなければ、先のまとまりを預けてから、最後のまとまりで確定する。
+/// 版 2（`account_key` がある）では Vault のラップが無いので、預けずに確定だけを送る。
 fn send_switch(
     home: &Home,
     account: &Account,
     expected: i64,
     dto: &MasterKdfDto,
     rewraps: &[VaultRewrap],
+    account_key: Option<&AccountKeyRewrap>,
     limit: usize,
 ) -> anyhow::Result<i64> {
     let chunks = split_rewraps(rewraps, limit)?;
@@ -1034,13 +1125,17 @@ fn send_switch(
         })?;
     }
     with_api(home, account, |api| {
-        api.switch_master_kdf(expected, dto, last)
+        api.switch_master_kdf(expected, dto, last, account_key)
     })
 }
 
 /// 保留中の Vault Key のローテーションがあるので切り替えを見送ったことと、次にすることの案内
 /// （ADR 0012 の 5-2。サーバは保留中のあいだ切り替えを断る）。
-fn pending_rotations_error(home: &Home, account: &Account, cache: &Cache) -> anyhow::Error {
+pub(crate) fn pending_rotations_error(
+    home: &Home,
+    account: &Account,
+    cache: &Cache,
+) -> anyhow::Error {
     let pending: Vec<&str> = cache
         .vaults
         .values()
@@ -1254,7 +1349,7 @@ fn deposit_keys(
 }
 
 /// エージェントの方式で Master Key を作る（マスターパスワードを聞き、Secret Key は端末鍵で戻す）。
-fn agent_master(
+pub(crate) fn agent_master(
     ctx: &Ctx,
     link: &mut Link,
     account: &Account,
@@ -1279,7 +1374,7 @@ fn agent_master(
 }
 
 /// マスターパスワードと Secret Key から Master Key を作り、キャッシュの鍵で確かめる。
-fn masters_from(
+pub(crate) fn masters_from(
     ctx: &Ctx,
     account: &Account,
     cache: Cache,
@@ -1333,15 +1428,16 @@ fn is_missing_key(e: &anyhow::Error) -> bool {
     )
 }
 
-/// 書き込みに使う Master Key：サーバの今の世代（手元の最も新しい世代）の鍵と、世代ごとの鍵の組。
+/// 書き込みに使う鍵：サーバの今の世代（手元の最も新しい世代）と、世代ごとの鍵の組。
 pub struct CurrentMaster {
     pub generation: i64,
     pub masters: Masters,
 }
 
 impl CurrentMaster {
-    pub fn key(&self) -> anyhow::Result<&MasterKey> {
-        self.masters.get(self.generation).context(
+    /// 今の世代で Vault Key を包む鍵（版 1 は Master Key、版 2 は Account Key。ADR 0017 の 1）。
+    pub fn wrap_key(&self) -> anyhow::Result<WrapKey<'_>> {
+        self.masters.wrap_key(self.generation)?.context(
             "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してください",
         )
     }
@@ -1356,9 +1452,10 @@ pub fn master_key(
 ) -> anyhow::Result<CurrentMaster> {
     account.ensure_logged_in()?;
     // 同期で取り込んだ世代を含める（ディスクを読み直す）。
-    let generation = ctx.home.account()?.newest_known().generation;
+    let disk = ctx.home.account()?;
+    let generation = disk.newest_known().generation;
     let masters = match account.mode {
-        Mode::Keyring => keyring_masters(account)?,
+        Mode::Keyring => keyring_masters(&disk)?,
         Mode::Agent => {
             let mut link = link_for(ctx, account)?;
             agent_master(ctx, &mut link, account, cache.clone(), false)?.1
@@ -1368,7 +1465,7 @@ pub fn master_key(
         generation,
         masters,
     };
-    current.key()?;
+    current.wrap_key()?;
     Ok(current)
 }
 
@@ -1408,6 +1505,8 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
         match fetch_master_kdf(&ctx.home, &account) {
             Ok(Some(state)) => {
                 masterkdf::reconcile(&ctx.home, &state)?;
+                // アカウントの ID を控え、違う ID が返ったら止める（ADR 0016 の 3-3）。
+                crate::account::track_account_id(&ctx.home, false)?;
                 Some(state)
             }
             Ok(None) => None,
@@ -1521,12 +1620,194 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Auth Key でログインする。パスキーを登録したアカウントなら、2 つ目の要素を終えてからセッションを
+/// 返す（ADR 0015 の 3-2）。承認の画面の URL とコードを出し、ブラウザで開いて、承認されるまで問い合わせる。
+/// `recovery_code` か、サーバにパスキーの設定が無いときは、復旧コードを端末で聞く（引数では受け取らない）。
+/// 案内は標準エラーに出す（標準出力にデータを出すコマンドの途中で呼ばれても混ざらないように）。
+fn sign_in(
+    ctx: &Ctx,
+    client: &Client,
+    email: &str,
+    auth_key: &str,
+    device: &str,
+    recovery_code: bool,
+) -> anyhow::Result<crate::state::Session> {
+    let pending = match client.login(email, auth_key, device).map_err(api_error)? {
+        LoginOutcome::Signed(session) => return Ok(session),
+        LoginOutcome::SecondFactor(pending) => pending,
+    };
+    let page = match &pending.verification_uri {
+        Some(uri) if !recovery_code => uri.as_str(),
+        _ => {
+            let code = ctx.prompter.hidden("復旧コード: ")?;
+            return client
+                .recovery_login(&pending, code.trim())
+                .map_err(second_factor_error);
+        }
+    };
+    // サーバが返した値は、決まった形のときだけ表示する（端末の表示を書き換える文字を出さない）。
+    // ブラウザで開くのは、ログイン先のサーバと同じオリジンの承認の画面だけ（偽のサーバに、任意の
+    // URL やプログラムを開かせない）。
+    anyhow::ensure!(
+        normalize_server(page).is_ok()
+            && !page.chars().any(|c| c.is_control() || c.is_whitespace())
+            && valid_user_code(&pending.user_code),
+        "サーバが返した承認の画面の URL かコードが不正です"
+    );
+    eprintln!("承認の画面: {page}");
+    eprintln!("コード: {}", pending.user_code.as_str());
+    if let Some(complete) = pending
+        .verification_uri_complete
+        .as_deref()
+        .filter(|u| approval_page(client.server(), u))
+    {
+        open_browser(complete);
+    }
+    eprintln!("承認を待っています…");
+    wait_for_approval(client, &pending)
+}
+
+/// `url` が、ログイン先のサーバ（`normalize_server` を通したもの）と同じオリジンの承認の画面か。
+/// ループバックの名前（`localhost`・`127.0.0.1`・`[::1]`）どうしは、スキームとポートが同じなら同じとみなす
+/// （サーバの既定の公開名は `localhost`、接続先は `127.0.0.1` のことが多いため）。
+fn approval_page(server: &str, url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some((origin, path)) = url.split_once("://").and_then(|(scheme, rest)| {
+        let at = rest.find('/')?;
+        Some(((scheme, &rest[..at]), &rest[at..]))
+    }) else {
+        return false;
+    };
+    let Some((scheme, host)) = server.split_once("://") else {
+        return false;
+    };
+    let loopback = |h: &str| {
+        let (name, port) = h
+            .rsplit_once(':')
+            .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or((h, ""));
+        matches!(name, "localhost" | "127.0.0.1" | "[::1]").then_some(port.to_owned())
+    };
+    let same_host = origin.1.eq_ignore_ascii_case(host)
+        || loopback(origin.1).is_some_and(|p| loopback(host) == Some(p));
+    origin.0.eq_ignore_ascii_case(scheme) && same_host && path.starts_with("/login/approve")
+}
+
+#[cfg(test)]
+pub(crate) fn approval_page_for_tests(server: &str, url: &str) -> bool {
+    approval_page(server, url)
+}
+
+/// 承認のコードの形（Crockford の base32 とハイフン）。
+fn valid_user_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 16
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b == b'-')
+}
+
+const LOGIN_EXPIRED: &str =
+    "ログインが拒否されたか、有効期限が切れました。もう一度 `serk login` を実行してください";
+
+/// 承認を待つ時間の上限（手元の時計で数える。期限はサーバが 410 で知らせる）。
+const APPROVAL_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// 問い合わせの間隔の上限。
+const MAX_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 承認されるまで、サーバの間隔を守って問い合わせる。`slow_down` なら間隔を 5 秒延ばす（RFC 8628 の
+/// 3.5）。拒否・期限切れ（410）なら止める。通信の失敗とサーバの 5xx は、待つ時間の上限まで問い合わせ
+/// 直す。Ctrl+C で止めたら、保留中のログインはサーバで期限切れになる。
+fn wait_for_approval(
+    client: &Client,
+    pending: &PendingLogin,
+) -> anyhow::Result<crate::state::Session> {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let mut interval =
+        Duration::from_secs(pending.interval).clamp(Duration::from_secs(1), MAX_POLL_INTERVAL);
+    loop {
+        let waited = started.elapsed();
+        anyhow::ensure!(waited < APPROVAL_WAIT_LIMIT, LOGIN_EXPIRED);
+        pause(interval.min(APPROVAL_WAIT_LIMIT - waited));
+        match client.poll_login(pending) {
+            Ok(PollOutcome::Pending) => {}
+            Ok(PollOutcome::SlowDown) => {
+                interval = (interval + Duration::from_secs(5)).min(MAX_POLL_INTERVAL);
+            }
+            Ok(PollOutcome::Approved(session)) => return Ok(session),
+            Err(ApiError::Connect { .. }) => {}
+            Err(ApiError::Status { status, .. }) if status >= 500 => {}
+            Err(e) => return Err(second_factor_error(e)),
+        }
+    }
+}
+
+/// 2 つ目の要素の API の失敗を、利用者に見せる文にする（コードやトークンは入れない）。
+fn second_factor_error(e: ApiError) -> anyhow::Error {
+    let hint = match (e.status(), e.code()) {
+        (Some(410), _) => LOGIN_EXPIRED,
+        (Some(403), Some("second_factor_failed")) => "復旧コードが正しくありません",
+        (Some(429), _) => "2 段階認証の失敗が続いたため、しばらくログインできません",
+        _ => return api_error(e),
+    };
+    anyhow::Error::new(e).context(hint)
+}
+
+/// 問い合わせのあいだ待つ（テストでは差し替える）。
+#[cfg(not(test))]
+fn pause(d: std::time::Duration) {
+    std::thread::sleep(d);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テストで、問い合わせのあいだの待ちの代わりに呼ぶ関数（待った時間を記録し、承認などを起こす）。
+    pub(crate) static PAUSE: std::cell::RefCell<Box<dyn FnMut(std::time::Duration)>> =
+        std::cell::RefCell::new(Box::new(|_| {}));
+}
+
+#[cfg(test)]
+fn pause(d: std::time::Duration) {
+    PAUSE.with(|p| (p.borrow_mut())(d));
+}
+
+/// 承認の画面をブラウザで開く（開けなければ何もしない。URL は表示してある）。
+#[cfg(not(test))]
+fn open_browser(url: &str) {
+    use std::process::{Command, Stdio};
+    let mut cmd = if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(windows) {
+        // URL は `approval_page` で確かめた https（ループバックなら http）のものだけを渡す。
+        Command::new("explorer.exe")
+    } else {
+        Command::new("xdg-open")
+    };
+    let _ = cmd
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(test)]
+fn open_browser(_url: &str) {}
+
 /// サーバにログインし直して資格を確かめ、新しいセッションに入れ替える。
 fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyhow::Result<()> {
     let client = Client::new(&account.server);
-    let session = client
-        .login(&account.email, &auth_key_b64(first)?, &account.device_name)
-        .map_err(api_error)?;
+    let session = sign_in(
+        ctx,
+        &client,
+        &account.email,
+        &auth_key_b64(first)?,
+        &account.device_name,
+        false,
+    )?;
     let _ = with_api(&ctx.home, account, |api| api.logout());
     ctx.home.save_session(&session)
 }

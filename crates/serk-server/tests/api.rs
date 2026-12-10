@@ -3696,6 +3696,8 @@ async fn extension_session_is_limited_to_its_vaults_and_read_routes() {
                 "/api/v1/sync?vault_ids=a,b",
                 "/api/v1/sync?vault_ids=b",
                 "/api/v1/auth/sessions",
+                "/api/v1/account/passkeys",
+                "/api/v1/account/recovery-codes",
             ] {
                 assert_eq!(get(uri).await, StatusCode::FORBIDDEN, "{uri}");
             }
@@ -3712,6 +3714,16 @@ async fn extension_session_is_limited_to_its_vaults_and_read_routes() {
                 (Method::DELETE, "/api/v1/account/master-kdf/staged-vaults"),
                 (Method::POST, "/api/v1/auth/extension-sessions"),
                 (Method::DELETE, "/api/v1/auth/sessions/whatever"),
+                (Method::POST, "/api/v1/account/passkeys"),
+                (
+                    Method::POST,
+                    "/api/v1/account/passkeys/registration/options",
+                ),
+                (Method::PATCH, "/api/v1/account/passkeys/1"),
+                (Method::DELETE, "/api/v1/account/passkeys/1"),
+                (Method::POST, "/api/v1/account/step-up/options"),
+                (Method::POST, "/api/v1/account/step-up"),
+                (Method::POST, "/api/v1/account/recovery-codes"),
             ] {
                 let res = app
                     .call(method.clone(), uri, Some(&token), Some(1), Some(json!({})))

@@ -7,6 +7,7 @@ pub mod api;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod source;
 pub mod verifier;
 pub mod web;
 
@@ -27,10 +28,16 @@ pub struct AppState {
     /// 存在しないアカウント向けのダミー値を作るための、サーバ固有の秘密。
     pub server_secret: Arc<Zeroizing<[u8; 32]>>,
     pub login_limiter: Arc<LoginLimiter>,
+    /// 送り元ごとの、鍵の確かめの制限（#190）。
+    pub source_limiter: Arc<source::SourceLimiter>,
+    /// 送り元ごとの、登録の試みの制限（ADR 0016 の 1-3）。
+    pub register_limiter: Arc<source::SourceLimiter>,
     /// 登録・ログインの Argon2id を同時に計算できる数。
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
     /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
     pub verifier_layers: Arc<Vec<Argon2Cost>>,
+    /// パスキーの RP（ADR 0015）。設定が無ければ `None`（パスキーを登録できない）。
+    pub webauthn: Option<Arc<webauthn_rs::Webauthn>>,
 }
 
 impl AppState {
@@ -45,7 +52,16 @@ impl AppState {
     /// - 全アカウントの検証子に、記録した層をすべて重ねた（[`db::apply_verifier_layers`]）。
     ///   終わるまで返らないので、そのあいだ要求を受け付けない
     pub async fn new(pool: SqlitePool, mut settings: Settings) -> anyhow::Result<Self> {
+        let webauthn = match &settings.webauthn {
+            Some(w) => Some(Arc::new(w.build()?)),
+            None => None,
+        };
         let secret = db::server_secret(&pool).await?;
+        // 0009 の migration より前からある行に、アカウントの外向きの ID を入れる（ADR 0016 の 3-3）。
+        let filled = db::backfill_public_ids(&pool, &secret).await?;
+        if filled > 0 {
+            tracing::info!(filled, "アカウントの外向きの ID（public_id）を入れました");
+        }
         settings.default_client_kdf =
             db::pinned_client_kdf(&pool, settings.default_client_kdf).await?;
         if !settings
@@ -57,13 +73,13 @@ impl AppState {
                 settings.default_client_kdf
             );
         }
-        if let Some(target) = settings.kdf_target {
-            if !settings.master_cost_range.contains(&target.to_core()) {
-                anyhow::bail!(
-                    "SERK_KDF_TARGET（{target:?}）が、すべてのクライアントが導出できるコストの範囲（{:?}）の外です",
-                    settings.master_cost_range
-                );
-            }
+        if let Some(target) = settings.kdf_target
+            && !settings.master_cost_range.contains(&target.to_core())
+        {
+            anyhow::bail!(
+                "SERK_KDF_TARGET（{target:?}）が、すべてのクライアントが導出できるコストの範囲（{:?}）の外です",
+                settings.master_cost_range
+            );
         }
         // 目標を記録する前に、メモリの予算に収まるかを確かめる（記録すると下げられないため）。
         let budget = settings.kdf_memory_budget_kib;
@@ -86,7 +102,10 @@ impl AppState {
             settings: Arc::new(settings),
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
+            source_limiter: Arc::new(source::SourceLimiter::default()),
+            register_limiter: Arc::new(source::SourceLimiter::default()),
             verifier_layers: Arc::new(layers),
+            webauthn,
         })
     }
 }
@@ -157,6 +176,8 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
         layered > 0,
     )
     .await?;
+    api::passkeys::purge_expired_challenges(&state.pool).await?;
+    api::login::purge_expired(&state.pool).await?;
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)

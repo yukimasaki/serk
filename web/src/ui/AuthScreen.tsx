@@ -4,7 +4,20 @@ import { Button } from "@/components/m3e/button";
 import { Card } from "@/components/m3e/card";
 import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
-import { ApiError, type ApiClient } from "../api/client";
+import { ApiError, type ApiClient, type PendingLogin } from "../api/client";
+import {
+  FORGET_FAILED,
+  forgetDeviceAccount,
+  forgetPrompt,
+  getDeviceAccount,
+  isDeviceAccount,
+  saveDeviceAccount,
+  savedSecretKey,
+  useDeviceAccount,
+} from "../lib/deviceAccount";
+import { FORGOT_PASSWORD_PATH } from "../lib/forgotPassword";
+import { PasskeyCancelledError, getPasskey } from "../lib/webauthn";
+import type { AccountConfirmation } from "../vault/accountRecords";
 import { loadWasm } from "../wasm";
 import {
   VaultSession,
@@ -15,19 +28,31 @@ import {
   newSecretKey,
   registerAccount,
   RegistrationNotSentError,
+  UserError,
 } from "../vault/session";
 import { CopyButton } from "./CopyButton";
+import { PrintCancelledError, PrintNotOpenedError, printEmergencyKit } from "./EmergencyKit";
 
 type Mode = "login" | "register";
 
 export function AuthScreen({
   api,
   notice,
+  info = null,
+  preferRecovery = false,
   onLogin,
 }: {
   api: ApiClient;
   notice: string | null;
-  onLogin: (session: VaultSession) => void;
+  /** エラーではない知らせ（アカウントを削除した）。 */
+  info?: string | null;
+  /** 2 つ目の要素の画面を、復旧コードの入力から始める（削除のために復旧コードでログインし直す）。 */
+  preferRecovery?: boolean;
+  /**
+   * `afterLogin` はログインの直後に Vault の画面で出すエラー。`openPasskeys` は、復旧コードで
+   * ログインしたので、ログインの直後に設定のパスキーの節を開く（ADR 0015 の 5）。
+   */
+  onLogin: (session: VaultSession, afterLogin?: string, openPasskeys?: boolean) => void;
 }) {
   const [mode, setMode] = useState<Mode>("login");
   const [email, setEmail] = useState("");
@@ -41,6 +66,8 @@ export function AuthScreen({
           email={email}
           onEmailChange={setEmail}
           onLogin={onLogin}
+          preferRecovery={preferRecovery}
+          showForm={registered}
           onSwitch={() => {
             setRegistered(false);
             setMode("register");
@@ -48,6 +75,7 @@ export function AuthScreen({
           messages={
             <>
               {notice && <ErrorMessage>{notice}</ErrorMessage>}
+              {info && <InfoMessage>{info}</InfoMessage>}
               {registered && <InfoMessage>登録しました。</InfoMessage>}
             </>
           }
@@ -70,7 +98,7 @@ export function AuthScreen({
 }
 
 /** ログイン・新規登録・ロックの解除の画面の枠。ワイヤーフレームの「ログイン」の画面（#93）。 */
-function AuthLayout({ children }: { children: ReactNode }) {
+export function AuthLayout({ children }: { children: ReactNode }) {
   return (
     <div className="grid min-h-dvh grid-rows-[auto_1fr] bg-surface-container max-[700px]:bg-surface">
       <header className="px-7 py-6 max-[700px]:p-5">
@@ -88,7 +116,7 @@ function AuthLayout({ children }: { children: ReactNode }) {
   );
 }
 
-function FormTitle({ id, children }: { id: string; children: ReactNode }) {
+export function FormTitle({ id, children }: { id: string; children: ReactNode }) {
   return (
     <h1 id={id} className="mb-6 text-headline-small">
       {children}
@@ -96,7 +124,7 @@ function FormTitle({ id, children }: { id: string; children: ReactNode }) {
   );
 }
 
-function ErrorMessage({ children }: { children: ReactNode }) {
+export function ErrorMessage({ children }: { children: ReactNode }) {
   return (
     <Alert variant="destructive" className="py-3">
       {children}
@@ -129,51 +157,218 @@ function LoginForm({
   email,
   onEmailChange,
   onLogin,
+  preferRecovery = false,
+  showForm,
   onSwitch,
   messages,
 }: {
   api: ApiClient;
   email: string;
   onEmailChange: (email: string) => void;
-  onLogin: (session: VaultSession) => void;
+  onLogin: (session: VaultSession, afterLogin?: string, openPasskeys?: boolean) => void;
+  preferRecovery?: boolean;
+  /** 保存したアカウントがあっても、3 つとも入力させる（登録の直後。登録したアカウントでログインするため）。 */
+  showForm: boolean;
   onSwitch: () => void;
   messages?: ReactNode;
 }) {
+  const saved = useDeviceAccount();
+  /**
+   * マスターパスワードだけで入るアカウント（保存したアカウントのメールアドレス）。`null` なら 3 つとも入力させる。
+   * 画面を開いたときと［戻る］を押したときに決め、ほかのタブで保存が変わっても入力中のログイン先を変えない。
+   * 利用者が［別のアカウントでログイン］を選んだときと、登録の直後は `null`。
+   */
+  const [pinned, setPinned] = useState<string | null>(() => (showForm ? null : (saved?.email ?? null)));
+  const quick = pinned !== null;
+  /** 表示中のアカウントの Secret Key が今も保存されているか（ほかのタブで消されたら、同じアカウントのまま入力させる）。 */
+  const keySaved = pinned !== null && isDeviceAccount(saved, pinned);
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
+  const [remember, setRemember] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [factor, setFactor] = useState<PendingFactor | null>(null);
+  /** 同期を始める前の確かめ（ADR 0016 の 3-3）。 */
+  const [confirming, setConfirming] = useState<PendingConfirm | null>(null);
   const titleId = useId();
+  const rememberId = useId();
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    // 今の保存を読み、確かめる文と書く直前の照合に同じ値を使う（ログインのあいだや確かめのあいだに
+    // ほかのタブで変わったら、上書きしない）。
+    const expected = getDeviceAccount()?.email ?? null;
+    // ほかのアカウントを保存していれば、置き換える前に確かめる（保存を消すのは利用者が選んだときだけ）。
+    if (!quick && remember && expected !== null && !isDeviceAccount({ email: expected }, email)) {
+      if (!window.confirm(`${expected} の Secret Key をこの端末から削除し、${email.trim()} を保存しますか？`)) return;
+    }
     setBusy(true);
     setError(null);
+    // パスキーを登録したアカウントは、2 つ目の要素の画面を出し、終えるかキャンセルするまで待つ。
+    let viaRecoveryCode = false;
+    const secondFactor = (pending: PendingLogin) =>
+      new Promise<void>((resolve, reject) =>
+        setFactor({
+          pending,
+          resolve: (method) => {
+            viaRecoveryCode = method === "recovery";
+            resolve();
+          },
+          reject,
+        }),
+      );
+    const confirmAccount = (kind: AccountConfirmation) =>
+      new Promise<boolean>((resolve) => setConfirming({ kind, resolve }));
     try {
+      await loadWasm();
+      const loginEmail = pinned ?? email.trim();
+      const key = keySaved ? savedSecretKey(pinned) : secretKey;
+      if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
-      const session = await VaultSession.login(api, email.trim(), password, secretKey);
+      const session = await VaultSession.login(
+        api,
+        loginEmail,
+        password,
+        key,
+        undefined,
+        undefined,
+        secondFactor,
+        confirmAccount,
+      );
+      const stored = !quick && remember ? await saveDeviceAccount(loginEmail, key, expected) : "saved";
       setPassword("");
       setSecretKey("");
-      onLogin(session);
+      onLogin(
+        session,
+        stored === "failed"
+          ? "この端末に保存できませんでした。"
+          : stored === "changed"
+            ? "ほかのタブで別のアカウントが保存されたため、この端末に保存しませんでした。"
+            : undefined,
+        viaRecoveryCode,
+      );
     } catch (err) {
       setError(describeAuthError(err));
       setBusy(false);
+    } finally {
+      setFactor(null);
+      setConfirming(null);
     }
   };
+
+  const switchAccount = () => {
+    setPinned(null);
+    setPassword("");
+    setError(null);
+  };
+
+  /** マスターパスワードが分からない・サーバにつながらないときでも、保存を消せるようにする。 */
+  const forgetSaved = async () => {
+    if (pinned === null || !window.confirm(forgetPrompt(pinned))) return;
+    const result = await forgetDeviceAccount(pinned);
+    if (result === "failed") {
+      setError(FORGET_FAILED);
+      return;
+    }
+    setPinned(null);
+    setPassword("");
+    setError(null);
+  };
+
+  const backToSaved = () => {
+    if (!saved) return;
+    setPinned(saved.email);
+    setPassword("");
+    setSecretKey("");
+    setRemember(false);
+    setError(null);
+  };
+
+  if (confirming) {
+    return (
+      <AccountConfirmForm
+        kind={confirming.kind}
+        onAnswer={(ok) => {
+          setConfirming(null);
+          confirming.resolve(ok);
+        }}
+      />
+    );
+  }
+
+  if (factor) {
+    return (
+      <SecondFactorForm
+        api={api}
+        initialMode={preferRecovery ? "recovery" : "passkey"}
+        pending={factor.pending}
+        onDone={factor.resolve}
+        onCancel={(err) => factor.reject(err ?? new UserError("ログインをキャンセルしました。"))}
+      />
+    );
+  }
 
   return (
     <form className={formClass} onSubmit={submit} aria-labelledby={titleId}>
       <FormTitle id={titleId}>ログイン</FormTitle>
       {messages}
-      <EmailInput value={email} onChange={onEmailChange} />
+      {/* ログインの処理中は、入力・保存の選択・画面の切り替えを止める（送信したときの値で進むため）。 */}
+      <fieldset disabled={busy} className="contents">
+      {quick ? (
+        <AccountBadge email={pinned} />
+      ) : (
+        <EmailInput value={email} onChange={onEmailChange} />
+      )}
       <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
-      <SecretKeyInput value={secretKey} onChange={setSecretKey} />
+      {!keySaved && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
+      {!quick && (
+        <>
+          <label htmlFor={rememberId} className="flex cursor-pointer items-center gap-4 py-2 pl-[11px] text-body-large">
+            <Checkbox
+              id={rememberId}
+              checked={remember}
+              disabled={busy}
+              onCheckedChange={(checked) => {
+                if (!busy) setRemember(checked);
+              }}
+            />
+            この端末に保存
+          </label>
+        </>
+      )}
+      </fieldset>
       {error && <ErrorMessage>{error}</ErrorMessage>}
       <FormActions
         alt={
-          <Button type="button" variant="text" onClick={onSwitch}>
-            アカウントを作成
-          </Button>
+          <div className="flex flex-wrap justify-center gap-2">
+            {quick && (
+              <>
+                <Button type="button" variant="text" disabled={busy} onClick={switchAccount}>
+                  別のアカウントでログイン
+                </Button>
+                {keySaved && (
+                  <Button type="button" variant="text" disabled={busy} onClick={() => void forgetSaved()}>
+                    この端末から削除
+                  </Button>
+                )}
+              </>
+            )}
+            {saved !== null && !quick && (
+              <Button type="button" variant="text" disabled={busy} onClick={backToSaved}>
+                戻る
+              </Button>
+            )}
+            <Button type="button" variant="text" disabled={busy} onClick={onSwitch}>
+              アカウントを作成
+            </Button>
+            <a
+              href={FORGOT_PASSWORD_PATH}
+              className="inline-flex h-10 items-center px-3 text-label-large text-primary"
+              aria-disabled={busy || undefined}
+            >
+              マスターパスワードを忘れた場合
+            </a>
+          </div>
         }
       >
         <Button type="submit" className="w-full" disabled={busy}>
@@ -184,7 +379,210 @@ function LoginForm({
   );
 }
 
-const MIN_PASSWORD_LENGTH = 12;
+/** 保存したアカウント・ロック中のアカウントの表示（頭文字とメールアドレス）。 */
+function AccountBadge({ email }: { email: string }) {
+  return (
+    <div className="mb-2 flex items-center gap-3">
+      <span
+        aria-hidden="true"
+        className="grid size-10 shrink-0 place-items-center rounded-full bg-primary-container text-title-medium text-on-primary-container uppercase"
+      >
+        {email.slice(0, 1)}
+      </span>
+      <span className="min-w-0 truncate text-title-medium">{email}</span>
+    </div>
+  );
+}
+
+/** 2 つ目の要素をどちらで通ったか。 */
+type FactorMethod = "passkey" | "recovery";
+
+type PendingFactor = {
+  pending: PendingLogin;
+  resolve: (method: FactorMethod) => void;
+  reject: (err: unknown) => void;
+};
+
+type PendingConfirm = { kind: AccountConfirmation; resolve: (ok: boolean) => void };
+
+/** 確かめの題と、続けるボタンの名前（ADR 0016 の 3-3）。 */
+const CONFIRM_TEXT: Record<AccountConfirmation, { title: string; action: string }> = {
+  rebuild: { title: "今回の同期では、サーバのデータが古い状態に戻されていても検出できません。続けますか？", action: "続ける" },
+  newAccount: { title: "このブラウザで初めてのアカウントです。続けますか？", action: "続ける" },
+  changed: { title: "前にログインしたアカウントと違います。別のアカウントとして使いますか？", action: "別のアカウントとして使う" },
+};
+
+/**
+ * 同期を始める前の確かめ。この端末に、このアカウントの巻き戻しの検出の記録が無いまま始めるときと、前に
+ * ログインしたアカウントと違う `account_id` が返ったときに出す（ADR 0016 の 3-3）。
+ */
+function AccountConfirmForm({ kind, onAnswer }: { kind: AccountConfirmation; onAnswer: (ok: boolean) => void }) {
+  const titleId = useId();
+  const text = CONFIRM_TEXT[kind];
+  return (
+    <div className={formClass} role="alertdialog" aria-labelledby={titleId}>
+      <FormTitle id={titleId}>{text.title}</FormTitle>
+      <FormActions
+        alt={
+          <Button type="button" variant="text" onClick={() => onAnswer(false)}>
+            キャンセル
+          </Button>
+        }
+      >
+        <Button type="button" className="w-full" onClick={() => onAnswer(true)}>
+          {text.action}
+        </Button>
+      </FormActions>
+    </div>
+  );
+}
+
+/**
+ * ログインの 2 つ目の要素（ADR 0015 の 3-1）。パスキーで確かめるか、復旧コードを入れる。
+ * 終えたら `ApiClient` がトークンを持ち、`onDone` を呼ぶ。
+ */
+export function SecondFactorForm({
+  api,
+  pending,
+  initialMode = "passkey",
+  onDone,
+  onCancel,
+}: {
+  api: ApiClient;
+  pending: PendingLogin;
+  /** 最初に出す方法（削除のために復旧コードでログインし直すときは `recovery`）。 */
+  initialMode?: "passkey" | "recovery";
+  onDone: (method: FactorMethod) => void;
+  onCancel: (err?: unknown) => void;
+}) {
+  const [mode, setMode] = useState<"passkey" | "recovery">(initialMode);
+  const [code, setCode] = useState("");
+  // 保留中のログインの期限が来たら、ログインの画面に戻す（導出した鍵を Worker に残し続けない）。
+  useEffect(() => {
+    const t = setTimeout(
+      () => onCancel(new UserError("ログインの有効期限が切れました。もう一度ログインしてください。")),
+      Math.max(0, pending.expires_at - Date.now()),
+    );
+    return () => clearTimeout(t);
+  }, [pending, onCancel]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const titleId = useId();
+
+  const fail = (err: unknown) => {
+    // 保留中のログインが切れた・消えたら、ログインの画面に戻す。
+    if (err instanceof ApiError && (err.status === 410 || err.status === 429)) {
+      onCancel(err);
+      return;
+    }
+    if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
+    setBusy(false);
+  };
+
+  const verifyPasskey = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const options = await api.passkeyLoginOptions(pending);
+      const credential = await getPasskey(options);
+      await api.passkeyLogin(pending, credential);
+      onDone("passkey");
+    } catch (err) {
+      fail(err);
+    }
+  };
+
+  const submitRecoveryCode = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await api.recoveryLogin(pending, code.trim());
+      setCode("");
+      onDone("recovery");
+    } catch (err) {
+      fail(err);
+    }
+  };
+
+  const cancel = (
+    <Button type="button" variant="text" onClick={() => onCancel()} disabled={busy}>
+      キャンセル
+    </Button>
+  );
+
+  if (mode === "recovery") {
+    return (
+      <form className={formClass} onSubmit={submitRecoveryCode} aria-labelledby={titleId}>
+        <FormTitle id={titleId}>2 段階認証</FormTitle>
+        <TextField
+          label="復旧コード"
+          required
+          autoComplete="one-time-code"
+          spellCheck={false}
+          placeholder="XXXX-XXXX-XXXX-XXXX"
+          className="font-mono"
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+        />
+        {error && <ErrorMessage>{error}</ErrorMessage>}
+        <FormActions
+          alt={
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button
+                type="button"
+                variant="text"
+                disabled={busy}
+                onClick={() => {
+                  setError(null);
+                  setMode("passkey");
+                }}
+              >
+                パスキーを使用
+              </Button>
+              {cancel}
+            </div>
+          }
+        >
+          <Button type="submit" className="w-full" disabled={busy}>
+            {busy ? "ログイン中…" : "ログイン"}
+          </Button>
+        </FormActions>
+      </form>
+    );
+  }
+
+  return (
+    <div className={formClass} role="group" aria-labelledby={titleId}>
+      <FormTitle id={titleId}>2 段階認証</FormTitle>
+      {error && <ErrorMessage>{error}</ErrorMessage>}
+      <FormActions
+        alt={
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button
+              type="button"
+              variant="text"
+              disabled={busy}
+              onClick={() => {
+                setError(null);
+                setMode("recovery");
+              }}
+            >
+              復旧コードを使用
+            </Button>
+            {cancel}
+          </div>
+        }
+      >
+        <Button type="button" className="w-full" disabled={busy} onClick={verifyPasskey}>
+          {busy ? "認証中…" : "パスキーで認証"}
+        </Button>
+      </FormActions>
+    </div>
+  );
+}
+
+export const MIN_PASSWORD_LENGTH = 12;
 
 /**
  * 新規登録。Secret Key は登録の API を呼ぶ前に作って表示し、利用者が保管したことを確かめてから登録する。
@@ -215,6 +613,22 @@ function RegisterFlow({
    */
   const [uncertain, setUncertain] = useState(false);
   const [alreadyRegistered, setAlreadyRegistered] = useState(false);
+  /**
+   * 登録が済んだメールアドレスと Secret Key。緊急キットを出せる画面を出す（この画面を離れるまで持つ）。
+   * 登録の要求に使った値を持ち、そのあとの画面の状態からは取らない。
+   */
+  const [registered, setRegistered] = useState<{ email: string; secretKey: string } | null>(null);
+  const [printError, setPrintError] = useState<string | null>(null);
+  /** 緊急キットの印刷の準備中。もう一度押させない。 */
+  const [printing, setPrinting] = useState(false);
+  /** 登録の完了の画面を離れたら送る、準備中の印刷の取り消しの合図。 */
+  const leave = useRef(new AbortController());
+  useEffect(() => {
+    // StrictMode は開発版で、マウントの直後に片付けと設定をもう一度行う。設定のたびに作り直す。
+    const controller = new AbortController();
+    leave.current = controller;
+    return () => controller.abort();
+  }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /**
@@ -289,17 +703,18 @@ function RegisterFlow({
 
   const register = async (e: FormEvent) => {
     e.preventDefault();
-    if (!secretKey) return;
+    if (!secretKey || busy) return;
+    const sent = { email: email.trim(), secretKey };
     setBusy(true);
     setError(null);
     // 前の試みの結果が分からないときだけ、409 を「前回の登録が済んでいたかもしれない」と読む
     // （送る前に失敗した試みや、断られたと分かっている試みのあとの 409 は、ほかのアカウントの重複）。
     const retry = uncertain;
     try {
-      await registerAccount(api, email.trim(), password, secretKey);
+      await registerAccount(api, sent.email, password, sent.secretKey);
       setPassword("");
       setConfirm("");
-      onRegistered();
+      setRegistered(sent);
     } catch (err) {
       if (retry && err instanceof ApiError && err.status === 409) {
         // 前回の登録がサーバで完了していた可能性がある。その場合はこの Secret Key で入れる。
@@ -318,6 +733,57 @@ function RegisterFlow({
       setBusy(false);
     }
   };
+
+  if (registered) {
+    return (
+      <section className={formClass} aria-labelledby={titleId}>
+        <FormTitle id={titleId}>アカウントを作成しました</FormTitle>
+        <Button
+          type="button"
+          variant="tonal"
+          className="w-full"
+          disabled={printing}
+          onClick={() => {
+            setPrintError(null);
+            setPrinting(true);
+            printEmergencyKit(
+              {
+              serverUrl: window.location.origin,
+              email: registered.email,
+              secretKey: registered.secretKey,
+              createdAt: new Date(),
+              },
+              { cancelled: () => leave.current.signal.aborted, signal: leave.current.signal },
+            )
+              .catch((err: unknown) => {
+                if (err instanceof PrintCancelledError) return;
+                setPrintError(
+                  err instanceof PrintNotOpenedError ? "印刷の画面を開けませんでした。もう一度お試しください。" : "緊急キットを印刷できませんでした。",
+                );
+              })
+              .finally(() => {
+                if (!leave.current.signal.aborted) setPrinting(false);
+              });
+          }}
+        >
+          緊急キットを印刷
+        </Button>
+        {printError && <ErrorMessage>{printError}</ErrorMessage>}
+        <FormActions>
+          <Button
+            type="button"
+            className="w-full"
+            onClick={() => {
+              leave.current.abort();
+              onRegistered();
+            }}
+          >
+            ログイン
+          </Button>
+        </FormActions>
+      </section>
+    );
+  }
 
   if (signups === "checking" && !secretKey) {
     return (
@@ -387,6 +853,9 @@ function RegisterFlow({
               <Button
                 type="button"
                 variant="text"
+                // 登録の要求の応答を待つあいだは戻らせない（戻って別の Secret Key を作ったあとに
+                // 最初の登録が通ると、控えた Secret Key と登録した Secret Key が食い違う）。
+                disabled={busy}
                 onClick={() => {
                   setSecretKey(null);
                   setStored(false);
@@ -440,6 +909,11 @@ function RegisterFlow({
 
 export function UnlockScreen({ session, onLogout }: { session: VaultSession; onLogout: () => void }) {
   const { lockReason } = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  /** 利用者が［Secret Key を入力］を選んだ（保存した Secret Key が古いときなど。保存は消さない）。 */
+  const [manualKey, setManualKey] = useState(false);
+  // この端末に保存したアカウントなら、Secret Key を聞かない。
+  const saved = useDeviceAccount();
+  const keySaved = !manualKey && isDeviceAccount(saved, session.email);
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -451,7 +925,10 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
     setBusy(true);
     setError(null);
     try {
-      await session.unlock(password, secretKey);
+      await loadWasm();
+      const key = keySaved ? savedSecretKey(session.email) : secretKey;
+      if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
+      await session.unlock(password, key);
     } catch (err) {
       setError(describeAuthError(err));
       setBusy(false);
@@ -464,24 +941,31 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
         <h1 id={titleId} className="sr-only">
           ロック中
         </h1>
-        <div className="mb-2 flex items-center gap-3">
-          <span
-            aria-hidden="true"
-            className="grid size-10 shrink-0 place-items-center rounded-full bg-primary-container text-title-medium text-on-primary-container uppercase"
-          >
-            {session.email.slice(0, 1)}
-          </span>
-          <span className="min-w-0 truncate text-title-medium">{session.email}</span>
-        </div>
+        <AccountBadge email={session.email} />
         {lockReason && <InfoMessage>{lockReason}</InfoMessage>}
         <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
-        <SecretKeyInput value={secretKey} onChange={setSecretKey} />
+        {!keySaved && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
         {error && <ErrorMessage>{error}</ErrorMessage>}
         <FormActions
           alt={
-            <Button type="button" variant="text" onClick={onLogout}>
-              ログアウト
-            </Button>
+            <div className="flex flex-wrap justify-center gap-2">
+              {keySaved && (
+                <Button
+                  type="button"
+                  variant="text"
+                  disabled={busy}
+                  onClick={() => {
+                    setManualKey(true);
+                    setError(null);
+                  }}
+                >
+                  Secret Key を入力
+                </Button>
+              )}
+              <Button type="button" variant="text" onClick={onLogout}>
+                ログアウト
+              </Button>
+            </div>
           }
         >
           <Button type="submit" className="w-full" disabled={busy}>
@@ -507,7 +991,7 @@ function EmailInput({ value, onChange }: { value: string; onChange: (v: string) 
   );
 }
 
-function PasswordInput({
+export function PasswordInput({
   label,
   value,
   onChange,
@@ -530,7 +1014,7 @@ function PasswordInput({
   );
 }
 
-function SecretKeyInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+export function SecretKeyInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   return (
     <TextField
       label="Secret Key"

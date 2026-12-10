@@ -859,3 +859,464 @@ fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
             .is_err()
     );
 }
+
+/// Account Key と、それを包む 3 つの鍵（ADR 0017・0018）。ネイティブと同じ golden vector を、
+/// `serk-core` の関数と WebUI に出した関数（鍵束）の両方で確かめる。
+#[wasm_bindgen_test]
+fn account_key_golden_vectors() {
+    use serk_core::envelope::{Aad, RecordKind, encrypt_with_nonce};
+    use serk_core::test_vectors::account_key_vectors as v;
+    use serk_core::{AccountKey, PrfOutput, RecoveryKey};
+
+    let sk_bytes = decode_hex(KDF_VECTOR.secret_key_hex);
+    let sk = SecretKey::from_slice(&sk_bytes).unwrap();
+    let master = master_key(KDF_V2_VECTOR.master_key_hex);
+    let ak = AccountKey::from_slice(&decode_hex(v::ACCOUNT_KEY_HEX)).unwrap();
+
+    // serk-core の関数が WASM でもネイティブと同じ値になる
+    let again = encrypt_with_nonce(
+        &master.as_symmetric_key(),
+        &v::nonce(v::MASTER_WRAP_NONCE_START),
+        ak.as_bytes(),
+        &Aad::new("", v::ACCOUNT_KEY_ID, RecordKind::AccountKeyWrap),
+    )
+    .unwrap();
+    assert_eq!(again.to_string(), v::MASTER_WRAP);
+    for (key, nonce, plaintext, aad, expected) in [
+        (
+            ak.as_symmetric_key(),
+            v::VAULT_WRAP_NONCE_START,
+            v::VAULT_KEY.to_vec(),
+            Aad::vault_key(v::VAULT_ID, v::KEY_EPOCH),
+            v::VAULT_WRAP,
+        ),
+        (
+            serk_core::SymmetricKey::from_slice(&decode_hex(v::PRF_WRAP_KEY_HEX)).unwrap(),
+            v::PRF_WRAP_NONCE_START,
+            ak.as_bytes().to_vec(),
+            Aad::new("", v::CREDENTIAL_ID_B64, RecordKind::AccountKeyPrfWrap),
+            v::PRF_WRAP,
+        ),
+        (
+            serk_core::SymmetricKey::from_slice(&decode_hex(v::RECOVERY_WRAP_KEY_HEX)).unwrap(),
+            v::RECOVERY_WRAP_NONCE_START,
+            ak.as_bytes().to_vec(),
+            Aad::new("", v::RECOVERY_KEY_ID, RecordKind::AccountKeyRecoveryWrap),
+            v::RECOVERY_WRAP,
+        ),
+    ] {
+        let env = encrypt_with_nonce(&key, &v::nonce(nonce), &plaintext, &aad).unwrap();
+        assert_eq!(env.to_string(), expected);
+    }
+    assert_eq!(
+        serk_core::prf_unlock_input().to_vec(),
+        decode_hex(v::PRF_UNLOCK_INPUT_HEX)
+    );
+    let cred = decode_hex(v::CREDENTIAL_ID_HEX);
+    let prf_bytes = decode_hex(v::PRF_OUTPUT_HEX);
+    let wk =
+        serk_core::derive_prf_wrap_key(&PrfOutput::from_slice(&prf_bytes).unwrap(), &sk, &cred)
+            .unwrap();
+    assert_eq!(wk.as_bytes().to_vec(), decode_hex(v::PRF_WRAP_KEY_HEX));
+    let rk_bytes = decode_hex(v::RECOVERY_KEY_HEX);
+    let rk = RecoveryKey::from_slice(&rk_bytes).unwrap();
+    let keys = serk_core::derive_recovery_keys(&rk, &sk).unwrap();
+    assert_eq!(
+        keys.wrap_key.as_bytes().to_vec(),
+        decode_hex(v::RECOVERY_WRAP_KEY_HEX)
+    );
+    assert_eq!(
+        keys.auth_key.as_bytes().to_vec(),
+        decode_hex(v::RECOVERY_AUTH_KEY_HEX)
+    );
+
+    // WebUI に出した関数
+    assert_eq!(
+        serk_wasm::prf_unlock_input().to_vec(),
+        decode_hex(v::PRF_UNLOCK_INPUT_HEX)
+    );
+    let rk_js = Uint8Array::from(rk_bytes.as_slice());
+    let sk_js = Uint8Array::from(sk_bytes.as_slice());
+    let text = serk_wasm::format_recovery_key(&rk_js).unwrap();
+    assert_eq!(String::from(text), v::RECOVERY_KEY_TEXT);
+    assert_eq!(
+        serk_wasm::parse_recovery_key(&JsString::from(v::RECOVERY_KEY_TEXT))
+            .unwrap()
+            .to_vec(),
+        rk_bytes
+    );
+    assert!(serk_wasm::parse_recovery_key(&JsString::from(&v::RECOVERY_KEY_TEXT[3..])).is_none());
+    assert_eq!(
+        serk_wasm::recovery_auth_key(&rk_js, &sk_js)
+            .unwrap()
+            .to_vec(),
+        decode_hex(v::RECOVERY_AUTH_KEY_HEX)
+    );
+    assert_eq!(serk_wasm::generate_key_id().unwrap().len(), 32);
+
+    // 鍵束：v2 の Master Key で包んだ Account Key を開き、Account Key でラップした Vault Key を開く
+    let m = KDF_V2_VECTOR.master_params();
+    let stage = first_stage();
+    let mut kr = stage
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    kr.unlock_account_key_with_master(v::ACCOUNT_KEY_ID, v::MASTER_WRAP)
+        .unwrap();
+    assert_eq!(kr.account_key_id().as_deref(), Some(v::ACCOUNT_KEY_ID));
+    kr.unlock_vault_with_account_key(v::VAULT_ID, v::KEY_EPOCH, v::VAULT_WRAP)
+        .unwrap();
+    assert!(
+        kr.unlock_vault_with_account_key(v::VAULT_ID, v::KEY_EPOCH + 1, v::VAULT_WRAP)
+            .is_err()
+    );
+
+    // 鍵束で包み直したものを、ネイティブの関数で開ける
+    let cred_js = Uint8Array::from(cred.as_slice());
+    let prf_js = Uint8Array::from(prf_bytes.as_slice());
+    let prf_wrapped: Envelope = kr
+        .wrap_account_key_with_prf(&prf_js, &sk_js, &cred_js)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        serk_core::unwrap_account_key_with_prf(&wk, &cred, &prf_wrapped).unwrap(),
+        ak
+    );
+    let rec_wrapped: Envelope = kr
+        .wrap_account_key_with_recovery(&rk_js, &sk_js, v::RECOVERY_KEY_ID)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        serk_core::unwrap_account_key_with_recovery(
+            &keys.wrap_key,
+            v::RECOVERY_KEY_ID,
+            &rec_wrapped
+        )
+        .unwrap(),
+        ak
+    );
+    let master_wrapped: Envelope = kr.wrap_account_key_for(&kr).unwrap().parse().unwrap();
+    assert_eq!(
+        serk_core::unwrap_account_key_with_master(&master, v::ACCOUNT_KEY_ID, &master_wrapped)
+            .unwrap(),
+        ak
+    );
+    let vault_rewrapped: Envelope = kr
+        .rewrap_vault_with_account_key(v::VAULT_ID, v::KEY_EPOCH)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        serk_core::unwrap_vault_key_with_account_key(
+            &ak,
+            v::VAULT_ID,
+            v::KEY_EPOCH,
+            &vault_rewrapped
+        )
+        .unwrap()
+        .as_bytes(),
+        v::VAULT_KEY
+    );
+
+    // Master Key の無い鍵束で、PRF と復旧キーから Account Key を開き、Vault を開ける
+    let mut by_prf = serk_wasm::Keyring::empty();
+    assert!(!by_prf.is_unlocked());
+    by_prf
+        .unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, v::ACCOUNT_KEY_ID, v::PRF_WRAP)
+        .unwrap();
+    assert!(by_prf.is_unlocked());
+    by_prf
+        .unlock_vault_with_account_key(v::VAULT_ID, v::KEY_EPOCH, v::VAULT_WRAP)
+        .unwrap();
+    // 別のクレデンシャル ID では開けない
+    let mut other = serk_wasm::Keyring::empty();
+    assert!(
+        other
+            .unlock_account_key_with_prf(
+                &prf_js,
+                &sk_js,
+                &Uint8Array::from(&b"other"[..]),
+                v::ACCOUNT_KEY_ID,
+                v::PRF_WRAP
+            )
+            .is_err()
+    );
+    let mut by_rec = serk_wasm::Keyring::empty();
+    by_rec
+        .unlock_account_key_with_recovery(
+            &rk_js,
+            &sk_js,
+            v::RECOVERY_KEY_ID,
+            v::ACCOUNT_KEY_ID,
+            v::RECOVERY_WRAP,
+        )
+        .unwrap();
+    by_rec
+        .unlock_vault_with_account_key(v::VAULT_ID, v::KEY_EPOCH, v::VAULT_WRAP)
+        .unwrap();
+    by_rec.clear();
+    assert!(!by_rec.is_unlocked());
+    assert!(by_rec.account_key_id().is_none());
+
+    assert!(by_prf.has_vault(v::VAULT_ID));
+    assert!(!by_prf.has_master_key());
+    // 違う recovery_key_id では開けない
+    assert!(
+        serk_wasm::Keyring::empty()
+            .unlock_account_key_with_recovery(
+                &rk_js,
+                &sk_js,
+                v::ACCOUNT_KEY_ID,
+                v::ACCOUNT_KEY_ID,
+                v::RECOVERY_WRAP,
+            )
+            .is_err()
+    );
+    // 別の ID の Account Key には置き換えない
+    assert!(
+        by_prf
+            .unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, "other-id", v::PRF_WRAP)
+            .is_err()
+    );
+
+    // 版 2 の鍵束（Account Key を持つ）では、Vault Key を Master Key で包む操作を断り、
+    // ローテーションの新しい鍵は Account Key で包む
+    assert!(kr.create_vault_key("vault-new").is_err());
+    assert!(kr.rewrap_vault_for(&kr, v::VAULT_ID, v::KEY_EPOCH).is_err());
+    let rot: Envelope = kr
+        .begin_rotation("h1", v::VAULT_ID, v::KEY_EPOCH + 1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        serk_core::unwrap_vault_key_with_account_key(&ak, v::VAULT_ID, v::KEY_EPOCH + 1, &rot)
+            .is_ok()
+    );
+    assert!(serk_core::unwrap_vault_key(&master, v::VAULT_ID, v::KEY_EPOCH + 1, &rot).is_err());
+    assert!(
+        kr.rotation_matches("h1", v::VAULT_ID, v::KEY_EPOCH + 1, &rot.to_string())
+            .unwrap()
+    );
+    let created: Envelope = kr
+        .create_vault_key_with_account_key("vault-new")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::unwrap_vault_key_with_account_key(&ak, "vault-new", 1, &created).is_ok());
+
+    // Vault Key だけの鍵束にしたら Account Key も捨てる
+    kr.drop_master().unwrap();
+    assert!(kr.account_key_id().is_none());
+    assert!(
+        kr.unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, v::ACCOUNT_KEY_ID, v::PRF_WRAP)
+            .is_err()
+    );
+
+    // 汎用の encrypt は Account Key のラップの種類を受け付けない
+    assert!(
+        serk_wasm::encrypt(
+            &Uint8Array::from(&[0u8; 32][..]),
+            &Uint8Array::from(&b"x"[..]),
+            "",
+            "id",
+            "account_key"
+        )
+        .is_err()
+    );
+}
+
+/// 版 1 → 版 2 の切り替えの途中（Master Key と保留の Account Key を持ち、Vault は Master Key で
+/// ラップされたまま）と、切り替えに失敗したあと・確定したあとの鍵束（ADR 0017 の 1）。
+#[wasm_bindgen_test]
+fn account_key_switch_keeps_version_1_until_committed() {
+    let master = master_key(KDF_V2_VECTOR.master_key_hex);
+    let m = KDF_V2_VECTOR.master_params();
+    let stage = first_stage();
+    let mut kr = stage
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    // 版 1 の Vault と、版 1 で始めたローテーション
+    let v1_wrapped = kr.create_vault_key("vault").unwrap();
+    let rot_v1: Envelope = kr
+        .begin_rotation("r1", "vault", 2)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::unwrap_vault_key(&master, "vault", 2, &rot_v1).is_ok());
+
+    // 切り替えを始める：Account Key は保留で、鍵束は版 1 のまま
+    let id = kr.create_account_key().unwrap();
+    assert!(kr.create_account_key().is_err());
+    assert_eq!(kr.pending_account_key_id().as_deref(), Some(id.as_str()));
+    assert!(kr.account_key_id().is_none());
+    // 保留のあいだも、Master Key で包む操作は使える
+    let other: Envelope = kr.create_vault_key("vault-2").unwrap().parse().unwrap();
+    assert!(serk_core::unwrap_vault_key(&master, "vault-2", 1, &other).is_ok());
+    assert!(kr.rewrap_vault_for(&kr, "vault", 1).is_ok());
+    let rot_mid: Envelope = kr
+        .begin_rotation("r2", "vault-2", 2)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::unwrap_vault_key(&master, "vault-2", 2, &rot_mid).is_ok());
+    // 切り替えに送るラップは、切り替え用のメソッドで保留の Account Key から作る
+    let ak_wrap: Envelope = kr
+        .wrap_pending_account_key_for(&kr)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let pending_ak = serk_core::unwrap_account_key_with_master(&master, &id, &ak_wrap).unwrap();
+    let rewrapped: Envelope = kr
+        .rewrap_vault_with_pending_account_key("vault", 1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // 確定した鍵だけを使うメソッドは、保留の鍵を黙って使わない
+    assert!(kr.wrap_account_key_for(&kr).is_err());
+    assert!(kr.rewrap_vault_with_account_key("vault", 1).is_err());
+    assert!(
+        serk_core::unwrap_vault_key_with_account_key(&pending_ak, "vault", 1, &rewrapped).is_ok()
+    );
+    // 保留のあいだは、別の Account Key を開かない
+    assert!(
+        kr.unlock_account_key_with_master(&id, &ak_wrap.to_string())
+            .is_err()
+    );
+
+    // 切り替えが断られた：保留だけを捨て、clear() なしで版 1 のまま続けられる
+    assert!(kr.commit_account_key("other-id").is_err());
+    kr.discard_account_key();
+    assert!(kr.pending_account_key_id().is_none());
+    assert!(kr.is_unlocked());
+    assert!(kr.create_vault_key("vault-3").is_ok());
+    // ほかの端末が勝った：その端末の Account Key を開ける
+    kr.unlock_account_key_with_master(&id, &ak_wrap.to_string())
+        .unwrap();
+    assert_eq!(kr.account_key_id().as_deref(), Some(id.as_str()));
+    kr.clear();
+
+    // 確定する流れ：作る → 確定 → 版 2
+    let mut kr = stage
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    kr.unlock_vault("vault", 1, &v1_wrapped).unwrap();
+    // ほかの端末が版 1 で始めたローテーションを、版 1 のうちに再開する
+    kr.resume_rotation("r1", "vault", 2, &rot_v1.to_string())
+        .unwrap();
+    let id = kr.create_account_key().unwrap();
+    kr.commit_account_key(&id).unwrap();
+    assert_eq!(kr.account_key_id().as_deref(), Some(id.as_str()));
+    assert!(kr.pending_account_key_id().is_none());
+    // 版 1 で始めたローテーションは、確定したあとも始めたときの包み方（Master Key）で照らす
+    assert!(
+        kr.rotation_matches("r1", "vault", 2, &rot_v1.to_string())
+            .unwrap()
+    );
+    // 確定したあと（版 2 の鍵束）に再開するときは、Master Key で包んだローテーションを断る
+    kr.forget_rotation("r1");
+    assert!(
+        kr.resume_rotation("r1", "vault", 2, &rot_v1.to_string())
+            .is_err()
+    );
+    // 確定したあとは、切り替え用のメソッドは使えず、確定した鍵のメソッドで包む
+    assert!(kr.wrap_pending_account_key_for(&kr).is_err());
+    assert!(
+        kr.rewrap_vault_with_pending_account_key("vault", 1)
+            .is_err()
+    );
+    // 確定したあとに始めるローテーションは Account Key で包む
+    let ak_wrap: Envelope = kr.wrap_account_key_for(&kr).unwrap().parse().unwrap();
+    let ak = serk_core::unwrap_account_key_with_master(&master, &id, &ak_wrap).unwrap();
+    let rot_v2: Envelope = kr
+        .begin_rotation("r3", "vault", 3)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::unwrap_vault_key_with_account_key(&ak, "vault", 3, &rot_v2).is_ok());
+    assert!(serk_core::unwrap_vault_key(&master, "vault", 3, &rot_v2).is_err());
+    assert!(kr.create_vault_key("vault-4").is_err());
+    // 版 2 の鍵束では、Account Key で包んだローテーションを再開できる
+    kr.forget_rotation("r3");
+    kr.resume_rotation("r3", "vault", 3, &rot_v2.to_string())
+        .unwrap();
+    assert!(
+        kr.rotation_matches("r3", "vault", 3, &rot_v2.to_string())
+            .unwrap()
+    );
+}
+
+/// 版 2 への切り替えの保留のあいだに、鍵束を捨てる・Vault Key だけにする・第 2 段の Master Key に
+/// 移る（ADR 0017 の 1、ADR 0012 の 6）。
+#[wasm_bindgen_test]
+fn pending_account_key_survives_adopt_master_and_is_dropped_by_clear() {
+    let m = KDF_V2_VECTOR.master_params();
+    let stage = first_stage();
+    let v2 = || {
+        stage
+            .keyring_v2(
+                m.memory_kib,
+                m.iterations,
+                m.parallelism,
+                &Uint8Array::from(m.salt.as_slice()),
+            )
+            .unwrap()
+    };
+
+    // clear() は保留の Account Key も捨てる
+    let mut kr = v2();
+    kr.create_account_key().unwrap();
+    kr.clear();
+    assert!(kr.pending_account_key_id().is_none());
+    assert!(kr.wrap_pending_account_key_for(&v2()).is_err());
+
+    // drop_master() は保留の Account Key も捨て、確定できなくなる
+    let mut kr = v2();
+    kr.create_vault_key("vault").unwrap();
+    let id = kr.create_account_key().unwrap();
+    kr.drop_master().unwrap();
+    assert!(kr.is_vault_only());
+    assert!(kr.pending_account_key_id().is_none());
+    assert!(kr.commit_account_key(&id).is_err());
+    assert!(kr.account_key_id().is_none());
+
+    // 保留のあいだに第 2 段の Master Key へ移っても、保留はそのままで、確定できる。
+    // 確定したあとの Account Key は、移った先の Master Key で包める
+    let mut kr = stage.keyring_v1().unwrap();
+    kr.create_vault_key("vault").unwrap();
+    let id = kr.create_account_key().unwrap();
+    let mut candidate = v2();
+    kr.adopt_master(&mut candidate).unwrap();
+    assert_eq!(kr.pending_account_key_id().as_deref(), Some(id.as_str()));
+    let ak_wrap: Envelope = kr
+        .wrap_pending_account_key_for(&kr)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let new_master = master_key(KDF_V2_VECTOR.master_key_hex);
+    let ak = serk_core::unwrap_account_key_with_master(&new_master, &id, &ak_wrap).unwrap();
+    kr.commit_account_key(&id).unwrap();
+    assert_eq!(kr.account_key_id().as_deref(), Some(id.as_str()));
+    assert!(kr.pending_account_key_id().is_none());
+    let rewrapped: Envelope = kr
+        .rewrap_vault_with_account_key("vault", 1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(serk_core::unwrap_vault_key_with_account_key(&ak, "vault", 1, &rewrapped).is_ok());
+}

@@ -151,6 +151,14 @@ impl TestServer {
         });
     }
 
+    /// サーバの DB を触る入口（複製して、ほかのクロージャに持たせられる）。
+    pub fn db(&self) -> ServerDb {
+        ServerDb {
+            pool: self.pool.clone(),
+            handle: self.rt.handle().clone(),
+        }
+    }
+
     /// サーバの DB から 1 つの整数を読む。
     pub fn scalar(&self, sql: &str) -> i64 {
         self.rt.block_on(async {
@@ -169,6 +177,21 @@ impl TestServer {
                 q = q.bind(*b);
             }
             q.execute(&self.pool).await.unwrap();
+        });
+    }
+}
+
+/// テストのサーバの DB（[`TestServer::db`]）。
+#[derive(Clone)]
+pub struct ServerDb {
+    pool: sqlx::SqlitePool,
+    handle: tokio::runtime::Handle,
+}
+
+impl ServerDb {
+    pub fn exec(&self, sql: &str) {
+        self.handle.block_on(async {
+            sqlx::query(sql).execute(&self.pool).await.unwrap();
         });
     }
 }
@@ -218,6 +241,17 @@ impl Prompter for Rc<Scripted> {
     }
 }
 
+/// 版 1 の世代 0 の Master Key でラップした、という印（Vault の作成とローテーションの開始）。
+pub const V1_GEN0: crate::api::WrapBinding = crate::api::WrapBinding::Master { generation: 0 };
+
+/// 版 1 の世代 0 の Master Key を、Vault Key を包む鍵として使う。
+pub fn v1_wrap(master: &MasterKey) -> crate::masterkdf::WrapKey<'_> {
+    crate::masterkdf::WrapKey::Master {
+        generation: 0,
+        key: master,
+    }
+}
+
 pub const PASSWORD: &str = "correct horse battery";
 pub const EMAIL: &str = "dev@example.com";
 
@@ -256,7 +290,10 @@ impl Fixture {
         let auth = URL_SAFE_NO_PAD.encode(derived.auth_key.as_bytes());
         let client = Client::new(&server.url);
         client.register(EMAIL, &kdf, None, &auth).unwrap();
-        let session = client.login(EMAIL, &auth, "test").unwrap();
+        let crate::api::LoginOutcome::Signed(session) = client.login(EMAIL, &auth, "test").unwrap()
+        else {
+            panic!("パスキーの無いアカウントのログインで 202 が返った");
+        };
         let account = Account {
             tag: Account::tag_for(&server.url, EMAIL, home.dir()),
             server: server.url.clone(),
@@ -269,6 +306,7 @@ impl Fixture {
             kdf_known: Vec::new(),
             kdf_candidate: None,
             policy_marks: None,
+            account_id: None,
         };
         home.save_account(&account).unwrap();
         home.save_session(&session).unwrap();
@@ -313,7 +351,7 @@ impl Fixture {
         )
         .unwrap();
         crate::session::with_api(&self.home, &self.account, |api| {
-            api.create_vault(&id, &meta.to_string(), &wrapped.to_string(), 0)
+            api.create_vault(&id, &meta.to_string(), &wrapped.to_string(), &V1_GEN0)
         })
         .unwrap();
         crate::session::sync_now(&self.home, &self.account).unwrap();
@@ -373,6 +411,88 @@ impl Fixture {
         self.account = account;
     }
 
+    /// 管理者が版 2 への切り替え（`SERK_KEY_HIERARCHY_V2`）を有効にし、第 2 段の目標を `target` にして
+    /// サーバを起動し直した。端末の `account.json` のサーバの URL を、新しいサーバに向け直す。
+    pub fn enable_key_hierarchy_v2(&mut self, target: serk_server::config::Argon2Cost) {
+        let mut settings = serk_server::config::Settings::for_tests();
+        settings.kdf_target = Some(target);
+        settings.key_hierarchy_v2 = true;
+        self.server.restart_with(settings);
+        let mut account = self.home.account().unwrap();
+        account.server = self.server.url.clone();
+        self.home.save_account(&account).unwrap();
+        self.account = account;
+    }
+
+    /// サーバの `POST /account/key-hierarchy` を直接呼んで、版 1（世代 0）のアカウントを版 2 にする
+    /// （ほかのクライアントが切り替えた、の代わり。CLI からの切り替えは ADR 0017 の段取り 5）。
+    ///
+    /// 第 2 段は `target` のコストで新しく入れる。全 Vault の Vault Key を v1 の Master Key で開き、
+    /// 新しい Account Key でラップし直して送る。
+    pub fn switch_to_v2(&self, target: serk_server::config::Argon2Cost) -> V2Keys {
+        let cache = self.server_state();
+        let first = serk_core::derive_first_stage(
+            PASSWORD.as_bytes(),
+            &self.sk,
+            &self.home.account().unwrap().kdf_params().unwrap(),
+        )
+        .unwrap();
+        let params = serk_core::MasterKdfParams::generate(serk_core::KdfCost {
+            memory_kib: target.memory_kib,
+            iterations: target.iterations,
+            parallelism: target.parallelism,
+        })
+        .unwrap();
+        let master = first.master_key_v2(&params).unwrap();
+        let account_key = serk_core::generate_account_key().unwrap();
+        let account_key_id = serk_core::generate_key_id().unwrap();
+        let wrapped =
+            serk_core::wrap_account_key_with_master(&master, &account_key_id, &account_key)
+                .unwrap();
+        let vaults: Vec<crate::api::VaultRewrap> = cache
+            .vaults
+            .values()
+            .map(|v| {
+                let vk = crate::keys::unwrap_vault_key_unchecked(&self.master, v).unwrap();
+                let epoch = u64::try_from(v.key_epoch).unwrap();
+                crate::api::VaultRewrap {
+                    vault_id: v.id.clone(),
+                    generation: v.generation,
+                    version: v.version,
+                    key_epoch: v.key_epoch,
+                    wrapped_key: serk_core::wrap_vault_key_with_account_key(
+                        &account_key,
+                        &v.id,
+                        epoch,
+                        &vk,
+                    )
+                    .unwrap()
+                    .to_string(),
+                }
+            })
+            .collect();
+        let dto = crate::masterkdf::dto_of(&params);
+        let body = serde_json::json!({
+            "expected_generation": 0,
+            "master_kdf": dto,
+            "account_key_id": account_key_id,
+            "wrapped_account_key": wrapped.to_string(),
+            "vaults": vaults,
+        });
+        let generation =
+            crate::session::with_api(&self.home, &self.home.account().unwrap(), |api| {
+                api.switch_key_hierarchy(&body)
+            })
+            .unwrap();
+        assert_eq!(generation, 1);
+        V2Keys {
+            account_key_id,
+            account_key,
+            master,
+            master_kdf: dto,
+        }
+    }
+
     /// Secret Key を、入力するときの文字列で。
     pub fn sk_text(&self) -> String {
         crate::secret_key::format(&self.sk).to_string()
@@ -426,6 +546,15 @@ impl Fixture {
     }
 }
 
+/// [`Fixture::switch_to_v2`] で作った鍵（テストで暗号文を確かめるため）。
+pub struct V2Keys {
+    pub account_key_id: String,
+    pub account_key: serk_core::AccountKey,
+    /// 切り替えで入れた第 2 段（世代 1）の Master Key。
+    pub master: MasterKey,
+    pub master_kdf: crate::state::MasterKdfDto,
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         for what in ["master-key", "secret-key"] {
@@ -471,6 +600,7 @@ impl FakeAgent {
             &script,
             format!(
                 r#"#!/bin/sh
+[ -n "$FAKE_BRIDGE_PROBE" ] && exit 0
 # --service で起動されたらサービス（svc）、そうでなければ user モード（user）として振る舞う
 mode=user; [ "$1" = --service ] && mode=svc
 {{ [ -f '{d}/down' ] || [ -f "{d}/down-$mode" ]; }} && exit 3
@@ -555,7 +685,28 @@ done
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Self { dir, script }
+        let fake = Self { dir, script };
+        fake.wait_executable();
+        fake
+    }
+
+    /// スクリプトを書き換えたら呼ぶ。並列のほかのテストが fork したとき、書き込み中のファイルの fd が
+    /// 子に一瞬残り、実行が ETXTBSY（Text file busy）になることがある。1 回実行できれば残りは無いので、
+    /// 実行できるまで試す（`agent.rs` のテストのブリッジと同じ手当て）。
+    pub fn wait_executable(&self) {
+        for _ in 0..200 {
+            match std::process::Command::new(&self.script)
+                .env("FAKE_BRIDGE_PROBE", "1")
+                .status()
+            {
+                Ok(_) => return,
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("偽のエージェントのスクリプトを実行できません（ETXTBSY が続いた）");
     }
 
     pub fn set_plaintext(&self, item_id: &str, plaintext: &[u8]) {

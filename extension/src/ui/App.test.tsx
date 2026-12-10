@@ -8,6 +8,8 @@ import type { Bridge } from "./bridge";
 function view(patch: Partial<View>): View {
   return {
     status: "signedOut",
+    approval: null,
+    accountConfirm: null,
     serverUrl: null,
     email: null,
     secretKeyStored: false,
@@ -57,6 +59,43 @@ describe("App", () => {
     expect(b.sent.find((r) => r.type === "login")).toMatchObject({ serverUrl: "https://serk.example.com", reselect: true });
     // 高機密の Vault を選ばないよう示す。
     expect(screen.getByText(/ログイン情報の Vault だけを選択/)).toBeInTheDocument();
+  });
+
+  it("2 段階認証の承認を待つあいだ、コードを出し、承認の画面を開き直せ、復旧コードでも通れる", async () => {
+    const approving = view({ status: "approving", approval: { userCode: "ABCD-EFGH", canOpen: true, pageUrl: "https://serk.example.com/login/approve" } });
+    const b = bridge((req) =>
+      req.type === "recoveryLogin"
+        ? { ok: true, view: view({ status: "selecting", candidates: [] }) }
+        : { ok: true, view: approving },
+    );
+    render(<App bridge={b} />);
+    expect(await screen.findByTestId("approval-code")).toHaveTextContent("ABCD-EFGH");
+    expect(screen.getByRole("status")).toHaveTextContent("承認を待っています…");
+    fireEvent.click(screen.getByRole("button", { name: "承認の画面を開く" }));
+    await waitFor(() => expect(b.sent.some((r) => r.type === "openApproval")).toBe(true));
+    fireEvent.change(screen.getByLabelText("復旧コード"), { target: { value: "AAAA-BBBB-CCCC-DDDD" } });
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await waitFor(() =>
+      expect(b.sent.find((r) => r.type === "recoveryLogin")).toEqual({ type: "recoveryLogin", code: "AAAA-BBBB-CCCC-DDDD" }),
+    );
+  });
+
+  it("承認の画面を開けないときは、URL を出して自分で開いてもらう", async () => {
+    const pageUrl = "https://serk.example.com/login/approve";
+    const b = bridge(() => ({ ok: true, view: view({ status: "approving", approval: { userCode: "ABCD-EFGH", canOpen: false, pageUrl } }) }));
+    render(<App bridge={b} />);
+    expect(await screen.findByText(pageUrl)).toBeInTheDocument();
+    expect(screen.getByTestId("approval-code")).toHaveTextContent("ABCD-EFGH");
+    expect(screen.queryByRole("button", { name: "承認の画面を開く" })).not.toBeInTheDocument();
+  });
+
+  it("サーバにパスキーの設定が無ければ、復旧コードだけを聞く", async () => {
+    const b = bridge(() => ({ ok: true, view: view({ status: "approving", approval: { userCode: "ABCD-EFGH", canOpen: false, pageUrl: null } }) }));
+    render(<App bridge={b} />);
+    expect(await screen.findByLabelText("復旧コード")).toBeInTheDocument();
+    expect(screen.queryByTestId("approval-code")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    await waitFor(() => expect(b.sent.some((r) => r.type === "cancelApproval")).toBe(true));
   });
 
   it("選ぶ画面で、選んだ Vault の ID を送る", async () => {
