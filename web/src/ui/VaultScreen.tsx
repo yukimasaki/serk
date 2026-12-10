@@ -47,17 +47,20 @@ export function VaultScreen({
   snapshot,
   onLogout,
   initialNotice = null,
+  initialPanel = null,
 }: {
   session: VaultSession;
   snapshot: Snapshot;
   onLogout: () => void;
   /** ログインの直後に出すエラー（この端末に保存できなかった、など）。 */
   initialNotice?: string | null;
+  /** ログインの直後に開くもの（`passkeys`：設定のパスキーの節。復旧コードでログインしたとき）。 */
+  initialPanel?: "passkeys" | null;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [tag, setTag] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [panel, setPanel] = useState<Panel>({ kind: "none" });
+  const [panel, setPanel] = useState<Panel>(initialPanel === "passkeys" ? { kind: "settings" } : { kind: "none" });
   /** 非同期の操作のあとで、いま表示している画面を見るための参照 */
   const panelRef = useRef(panel);
   useEffect(() => {
@@ -351,7 +354,7 @@ export function VaultScreen({
       }
       detail={
         <section className="h-full overflow-y-auto" aria-label="詳細">
-          {panel.kind === "settings" && <SettingsPanel session={session} onClose={closeDetail} />}
+          {panel.kind === "settings" && <SettingsPanel session={session} onClose={closeDetail} focusPasskeys={initialPanel === "passkeys"} />}
           {panel.kind === "import" && (
             <ImportPanel
               serverUrl={window.location.origin}

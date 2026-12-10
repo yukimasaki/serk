@@ -14,7 +14,12 @@ export function App() {
   const [session, setSession] = useState<VaultSession | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
-  const clearLoginNotice = useCallback(() => setLoginNotice(null), []);
+  /** 復旧コードでログインした（ログインの直後に設定のパスキーの節を開く、ADR 0015 の 5）。 */
+  const [openPasskeys, setOpenPasskeys] = useState(false);
+  const clearLoginNotice = useCallback(() => {
+    setLoginNotice(null);
+    setOpenPasskeys(false);
+  }, []);
 
   useEffect(
     () =>
@@ -30,12 +35,19 @@ export function App() {
   return (
     <>
       {session ? (
-        <SignedIn session={session} loginNotice={loginNotice} onLoginNoticeShown={clearLoginNotice} onLogout={() => setSession(null)} />
+        <SignedIn
+          session={session}
+          loginNotice={loginNotice}
+          openPasskeys={openPasskeys}
+          onLoginNoticeShown={clearLoginNotice}
+          onLogout={() => setSession(null)}
+        />
       ) : (
         <AuthScreen
           api={api}
           notice={notice}
-          onLogin={(s, afterLogin) => {
+          onLogin={(s, afterLogin, passkeys) => {
+            setOpenPasskeys(passkeys === true);
             setNotice(null);
             setLoginNotice(afterLogin ?? null);
             setSession(s);
@@ -50,11 +62,13 @@ export function App() {
 function SignedIn({
   session,
   loginNotice,
+  openPasskeys,
   onLoginNoticeShown,
   onLogout,
 }: {
   session: VaultSession;
   loginNotice: string | null;
+  openPasskeys: boolean;
   /** Vault の画面を閉じた（ロックした）ら呼ぶ。ログインの直後の知らせを、ロックの解除で出し直さない。 */
   onLoginNoticeShown: () => void;
   onLogout: () => void;
@@ -91,5 +105,5 @@ function SignedIn({
   if (snapshot.locked) {
     return <UnlockScreen session={session} onLogout={logout} />;
   }
-  return <VaultScreen session={session} snapshot={snapshot} onLogout={logout} initialNotice={loginNotice} />;
+  return <VaultScreen session={session} snapshot={snapshot} onLogout={logout} initialNotice={loginNotice} initialPanel={openPasskeys ? "passkeys" : null} />;
 }
