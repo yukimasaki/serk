@@ -7,8 +7,11 @@
 -- - `users.item_count`：アイテムの数（ゴミ箱のものを含む）
 -- - `users.stored_bytes`：保存している暗号文のバイト数。Vault（`vaults.data_bytes`）、アイテム
 --   （`items.payload_bytes`、ゴミ箱のものを含む）、履歴（`items.revision_bytes`）の合計
--- - `users.staged_bytes`：Vault Key のローテーションの一時保存（ADR 0013）のバイト数。切り替えか
---   取りやめで消えるので、`stored_bytes` とは別に数える
+-- - `users.staged_bytes`：一時保存のバイト数。Vault Key のローテーションの一時保存（ADR 0013）と、
+--   第 2 段の切り替え・パスワードの変更・版 2 への切り替えで預けたラップ（`master_kdf_staged_vaults`、
+--   ADR 0012・0016・0017）。確定か取りやめか期限で消えるので、`stored_bytes` とは別に数える
+-- - `users.tombstone_count`：差分同期の削除記録（`tombstones`）の数。完全削除で増えるので、上限を
+--   超えたら古いものから消し、差分同期の下限（`tombstone_floor`）を上げる（`api::quota`）
 -- - `items.revision_bytes`：そのアイテムの履歴（`item_revisions.encrypted_payload`）のバイト数の合計
 -- - `items.staged_bytes`：そのアイテムの一時保存（`vault_rotation_items` と
 --   `vault_rotation_revisions`）のバイト数の合計
@@ -28,6 +31,7 @@ ALTER TABLE users ADD COLUMN staged_bytes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE items ADD COLUMN revision_bytes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE items ADD COLUMN staged_bytes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE vaults ADD COLUMN staged_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN tombstone_count INTEGER NOT NULL DEFAULT 0;
 
 -- 既存の行の数を入れる（トリガーを作る前に行い、二重に数えない）。
 UPDATE items SET
@@ -47,7 +51,13 @@ UPDATE users SET
                  + (SELECT coalesce(sum(i.payload_bytes + i.revision_bytes), 0)
                     FROM items i WHERE i.user_id = users.id),
     staged_bytes = (SELECT coalesce(sum(v.staged_bytes), 0) FROM vaults v WHERE v.user_id = users.id)
-                 + (SELECT coalesce(sum(i.staged_bytes), 0) FROM items i WHERE i.user_id = users.id);
+                 + (SELECT coalesce(sum(i.staged_bytes), 0) FROM items i WHERE i.user_id = users.id)
+                 + (SELECT coalesce(sum(length(CAST(m.wrapped_key AS BLOB))
+                                        + length(CAST(m.vault_id AS BLOB))
+                                        + length(CAST(m.attempt_id AS BLOB))
+                                        + length(m.master_kdf_salt)), 0)
+                    FROM master_kdf_staged_vaults m WHERE m.user_id = users.id),
+    tombstone_count = (SELECT count(*) FROM tombstones t WHERE t.user_id = users.id);
 
 -- ---- アイテム → アカウント ----
 
@@ -192,4 +202,52 @@ BEGIN
     UPDATE vaults SET staged_bytes = staged_bytes - length(CAST(OLD.wrapped_key AS BLOB))
                                    - length(CAST(OLD.encrypted_metadata AS BLOB))
     WHERE pk = OLD.vault_pk;
+END;
+
+-- ---- 預けたラップ → アカウント ----
+-- ラップ済み鍵のほか、行ごとに変わる長さの列（Vault の ID・試みの ID・ソルト）も数える。
+
+CREATE TRIGGER master_kdf_staged_vaults_quota_insert AFTER INSERT ON master_kdf_staged_vaults
+BEGIN
+    UPDATE users SET staged_bytes = staged_bytes + length(CAST(NEW.wrapped_key AS BLOB))
+                                  + length(CAST(NEW.vault_id AS BLOB))
+                                  + length(CAST(NEW.attempt_id AS BLOB))
+                                  + length(NEW.master_kdf_salt)
+    WHERE id = NEW.user_id;
+END;
+
+CREATE TRIGGER master_kdf_staged_vaults_quota_update
+AFTER UPDATE OF wrapped_key, vault_id, attempt_id, master_kdf_salt ON master_kdf_staged_vaults
+BEGIN
+    UPDATE users SET staged_bytes = staged_bytes
+                                  + length(CAST(NEW.wrapped_key AS BLOB))
+                                  + length(CAST(NEW.vault_id AS BLOB))
+                                  + length(CAST(NEW.attempt_id AS BLOB))
+                                  + length(NEW.master_kdf_salt)
+                                  - length(CAST(OLD.wrapped_key AS BLOB))
+                                  - length(CAST(OLD.vault_id AS BLOB))
+                                  - length(CAST(OLD.attempt_id AS BLOB))
+                                  - length(OLD.master_kdf_salt)
+    WHERE id = NEW.user_id;
+END;
+
+CREATE TRIGGER master_kdf_staged_vaults_quota_delete AFTER DELETE ON master_kdf_staged_vaults
+BEGIN
+    UPDATE users SET staged_bytes = staged_bytes - length(CAST(OLD.wrapped_key AS BLOB))
+                                  - length(CAST(OLD.vault_id AS BLOB))
+                                  - length(CAST(OLD.attempt_id AS BLOB))
+                                  - length(OLD.master_kdf_salt)
+    WHERE id = OLD.user_id;
+END;
+
+-- ---- 削除記録 → アカウント ----
+
+CREATE TRIGGER tombstones_quota_insert AFTER INSERT ON tombstones
+BEGIN
+    UPDATE users SET tombstone_count = tombstone_count + 1 WHERE id = NEW.user_id;
+END;
+
+CREATE TRIGGER tombstones_quota_delete AFTER DELETE ON tombstones
+BEGIN
+    UPDATE users SET tombstone_count = tombstone_count - 1 WHERE id = OLD.user_id;
 END;

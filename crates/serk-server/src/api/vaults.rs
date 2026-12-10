@@ -418,6 +418,7 @@ pub async fn delete(
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    quota::cap_tombstones(&mut tx, user.user_id, state.settings.account_item_limit).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -123,6 +123,9 @@ export function quotaMessage(err: unknown): string | null {
   if (err.code === "storage_limit_exceeded") {
     return "保存容量が上限に達しています。不要なアイテムを完全に削除してください（ゴミ箱のアイテムと履歴も数えます）。";
   }
+  if (err.code === "staging_limit_exceeded") {
+    return "鍵のローテーションの一時保存が上限に達しています。ほかの Vault の途中のローテーションを完了するか、キャンセルしてください。";
+  }
   return null;
 }
 
@@ -1348,6 +1351,8 @@ export class VaultSession {
       this.openedAs.delete(id);
       // ほかの端末が第 2 段を切り替えていた。同期で気づいてロックし、`ConflictError` にする。
       if (err instanceof ApiError && err.code === "master_key_changed") return this.conflict(err);
+      const quota = quotaMessage(err);
+      if (quota) throw new UserError(quota);
       throw err;
     }
     await this.exclusive(this.epoch, async (k) => {

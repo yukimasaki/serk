@@ -403,6 +403,7 @@ pub async fn delete(
 
     if q.purge {
         purge_item(&mut tx, user.user_id, &vault_id, &item_id, st.pk, seq).await?;
+        quota::cap_tombstones(&mut tx, user.user_id, state.settings.account_item_limit).await?;
         tx.commit().await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
@@ -488,9 +489,12 @@ struct ExpiredItem {
 /// ゴミ箱に入れてから `retention` を過ぎたアイテムを完全削除する（ADR 0008）。
 ///
 /// 明示的な完全削除と同じく、差分同期用の削除記録を残す。消した件数を返す。
+///
+/// `tombstone_cap` はアカウントごとの削除記録の上限（[`quota::cap_tombstones`]、0 なら上限なし）。
 pub async fn purge_expired_trash(
     pool: &sqlx::SqlitePool,
     retention: std::time::Duration,
+    tombstone_cap: u64,
 ) -> ApiResult<u64> {
     let cutoff = now_ms().saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
     let mut tx = db::begin_write(pool).await?;
@@ -514,6 +518,12 @@ pub async fn purge_expired_trash(
             seq,
         )
         .await?;
+    }
+    let mut users: Vec<i64> = expired.iter().map(|i| i.user_id).collect();
+    users.sort_unstable();
+    users.dedup();
+    for user_id in users {
+        quota::cap_tombstones(&mut tx, user_id, tombstone_cap).await?;
     }
     tx.commit().await?;
     Ok(expired.len() as u64)

@@ -137,9 +137,13 @@ pub fn kdf_concurrency(settings: &Settings, layers: &[Argon2Cost]) -> anyhow::Re
 /// 差分同期の削除記録の削除、期限切れの継続トークンの削除、期限切れのセッション・使用済みリフレッシュトークンの記録の削除。
 pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
     if let Some(retention) = state.settings.trash_retention {
-        let purged = api::items::purge_expired_trash(&state.pool, retention)
-            .await
-            .map_err(|_| anyhow::anyhow!("ゴミ箱の掃除に失敗しました"))?;
+        let purged = api::items::purge_expired_trash(
+            &state.pool,
+            retention,
+            state.settings.account_item_limit,
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("ゴミ箱の掃除に失敗しました"))?;
         if purged > 0 {
             tracing::info!(purged, "保持期限を過ぎたゴミ箱のアイテムを完全削除しました");
         }

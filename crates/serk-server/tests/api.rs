@@ -1523,6 +1523,7 @@ async fn expired_trash_is_purged_and_synced() {
     let purged = serk_server::api::items::purge_expired_trash(
         &app.pool,
         std::time::Duration::from_secs(30 * 24 * 60 * 60),
+        0,
     )
     .await
     .unwrap();
@@ -4347,6 +4348,11 @@ async fn assert_usage_matches_tables(app: &TestApp, email: &str) -> (i64, i64, i
              + (SELECT coalesce(sum(length(CAST(s.encrypted_payload AS BLOB))), 0)
                 FROM vault_rotation_revisions s JOIN items i ON i.pk = s.item_pk
                 WHERE i.user_id = u.id)
+             + (SELECT coalesce(sum(length(CAST(m.wrapped_key AS BLOB))
+                                    + length(CAST(m.vault_id AS BLOB))
+                                    + length(CAST(m.attempt_id AS BLOB))
+                                    + length(m.master_kdf_salt)), 0)
+                FROM master_kdf_staged_vaults m WHERE m.user_id = u.id)
          FROM users u WHERE u.email = ?",
     )
     .bind(email)
@@ -4671,4 +4677,67 @@ async fn accounts_over_a_lowered_limit_can_still_update_and_delete() {
             .0,
         2
     );
+}
+
+/// 削除記録はアイテムの数の上限までにし、超えたら古いものから消して差分同期の下限を上げる。
+/// 下限より前のカーソルの差分同期は 410 になり、全件を取り直す。
+#[tokio::test]
+async fn tombstones_are_capped_at_the_item_limit() {
+    let app = app_with(limited(2, 0)).await;
+    let email = "tombstones@example.com";
+    let (c, token) = signup(&app, email).await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    let start = sync(&app, &token, 0).await.body["cursor"].as_i64().unwrap();
+    for id in ["a", "b", "c", "d"] {
+        let res = create_item(&app, &token, &vk, "v", id, "s").await;
+        assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+        let res = purge(&app, &token, "v", id).await;
+        assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    }
+    let (kept, count, floor): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM tombstones t WHERE t.user_id = u.id), tombstone_count,
+                tombstone_floor
+         FROM users u WHERE email = ?",
+    )
+    .bind(email)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!((kept, count), (2, 2));
+    assert!(floor > start);
+    // 消した記録より前から差分同期していた端末は、全件を取り直す。
+    assert_eq!(sync(&app, &token, start).await.status, StatusCode::GONE);
+    let ids: Vec<String> = sqlx::query_scalar("SELECT item_id FROM tombstones ORDER BY change_seq")
+        .fetch_all(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, ["c", "d"]);
+}
+
+/// 一時保存の上限は、保存容量とは別のコードで断る（アイテムを消しても空かないため）。
+#[tokio::test]
+async fn rotation_staging_over_the_limit_has_its_own_code() {
+    let limit = bytes_of_vault_and_one_item().await;
+    let app = app_with(limited(0, u64::try_from(limit).unwrap())).await;
+    let (c, token) = signup(&app, "staging@example.com").await;
+    let old = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &old, "v", "a", "s1").await;
+    let (new, res) = begin_rotation(&app, &c, &token, "v", 2).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    // 一時保存を上限ぎりぎりまで埋めた状態を、もう 1 つの Vault で作る代わりに、上限を
+    // 一時保存の量より小さくした設定で起動し直す。
+    let staged = assert_usage_matches_tables(&app, "staging@example.com")
+        .await
+        .2;
+    let small = TestApp {
+        router: router(
+            AppState::new(app.pool.clone(), limited(0, u64::try_from(staged).unwrap()))
+                .await
+                .unwrap(),
+        ),
+        pool: app.pool.clone(),
+    };
+    let res = stage_item(&small, &token, &old, &new, "v", "a").await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "staging_limit_exceeded");
 }

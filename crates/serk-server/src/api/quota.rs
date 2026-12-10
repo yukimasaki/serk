@@ -13,9 +13,10 @@
 //!
 //! - アイテムの数：ゴミ箱のものを含む。ゴミ箱のものも、自動で消えるまでディスクを使うため
 //! - バイト数：Vault のメタデータとラップ済み鍵、アイテム（ゴミ箱のものを含む）、履歴の合計
-//! - ローテーションの一時保存（ADR 0013）：切り替えるまで、暗号化し直した分が今の分と並んで残る。
-//!   バイト数とは別に数え、同じ上限で照らす。一時保存を数えに入れると、上限の近くのアカウントが
-//!   鍵をローテーションできなくなるため
+//! - 一時保存（ローテーションの暗号文 ADR 0013、預けたラップ ADR 0012・0016・0017）：確定するまで、
+//!   今の分と並んで残る。バイト数とは別に数え、同じ上限で照らす（超えたら `staging_limit_exceeded`）。
+//!   一時保存を合計に入れると、上限の近くのアカウントが鍵をローテーションできなくなるため
+//! - 差分同期の削除記録：アイテムの数の上限までにし、超えたら古いものから消す（[`cap_tombstones`]）
 
 use sqlx::{Sqlite, Transaction};
 
@@ -66,16 +67,72 @@ fn judge(settings: &Settings, before: &Usage, after: &Usage) -> ApiResult<()> {
         });
     }
     let bytes = settings.account_storage_limit_bytes;
-    if exceeds(bytes, before.stored_bytes, after.stored_bytes)
-        || exceeds(bytes, before.staged_bytes, after.staged_bytes)
-    {
+    if exceeds(bytes, before.stored_bytes, after.stored_bytes) {
         return Err(ApiError::QuotaExceeded {
             code: "storage_limit_exceeded",
             limit: bytes,
         });
     }
+    // 一時保存は、確定するか取りやめれば空く（アイテムを消しても空かない）ので、別のコードにする。
+    if exceeds(bytes, before.staged_bytes, after.staged_bytes) {
+        return Err(ApiError::QuotaExceeded {
+            code: "staging_limit_exceeded",
+            limit: bytes,
+        });
+    }
     Ok(())
 }
+
+/// 差分同期の削除記録が `cap` 件を超えていたら、古いもの（変更番号の小さいもの）から消し、
+/// 差分同期の下限（`tombstone_floor`・`tombstone_floor_at`）を上げる。`cap` が 0 なら何もしない。
+///
+/// 削除記録は完全削除のたびに 1 行増え、保持期間（既定 90 日）まで残る。作っては完全に削除する
+/// ことを繰り返すと、アイテムの上限の中でディスクを使い続けられるため、アカウントごとの件数を
+/// アイテムの数の上限までにする。下限より前のカーソルの差分同期は 410 になり、クライアントは
+/// 全件を取り直す（期限で消したときと同じ。ADR 0009）。
+pub async fn cap_tombstones(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    cap: u64,
+) -> ApiResult<()> {
+    if cap == 0 {
+        return Ok(());
+    }
+    let count: i64 = sqlx::query_scalar("SELECT tombstone_count FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(0);
+    let excess = count.saturating_sub(i64::try_from(cap).unwrap_or(i64::MAX));
+    if excess <= 0 {
+        return Ok(());
+    }
+    sqlx::query(CAP_FLOOR_QUERY)
+        .bind(user_id)
+        .bind(excess)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "DELETE FROM tombstones WHERE pk IN (
+             SELECT pk FROM tombstones WHERE user_id = ? ORDER BY change_seq LIMIT ?)",
+    )
+    .bind(user_id)
+    .bind(excess)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// 消す削除記録（変更番号の小さい `?` 件）の番号と時刻の最大値まで、下限を上げる。
+const CAP_FLOOR_QUERY: &str = "WITH old AS (
+         SELECT change_seq, deleted_at FROM tombstones WHERE user_id = ?
+         ORDER BY change_seq LIMIT ?
+     )
+     UPDATE users
+     SET tombstone_floor = max(tombstone_floor, (SELECT max(change_seq) FROM old)),
+         tombstone_floor_at = max(tombstone_floor_at, (SELECT max(deleted_at) FROM old))
+     WHERE id = ?";
 
 #[cfg(test)]
 mod tests {
@@ -124,7 +181,7 @@ mod tests {
         assert!(matches!(
             judge(&s, &usage(1, 100, 100), &usage(1, 100, 101)),
             Err(ApiError::QuotaExceeded {
-                code: "storage_limit_exceeded",
+                code: "staging_limit_exceeded",
                 ..
             })
         ));
