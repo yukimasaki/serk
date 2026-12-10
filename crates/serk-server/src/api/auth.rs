@@ -134,7 +134,7 @@ impl MasterKdfDto {
     }
 }
 
-fn normalize_email(email: &str) -> ApiResult<String> {
+pub fn normalize_email(email: &str) -> ApiResult<String> {
     let email = email.trim().to_lowercase();
     let valid = email.len() <= 254
         && email

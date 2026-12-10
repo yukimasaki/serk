@@ -701,3 +701,383 @@ async fn user_ids_are_not_reused_after_deletion() {
     register(&app, &again, None).await;
     assert!(id_of("b@example.com").await > b_id);
 }
+
+// ---------------------------------------------------------------------------
+// メールアドレスの変更（ADR 0016 の 3）
+// ---------------------------------------------------------------------------
+
+async fn change_email(app: &TestApp, token: &str, current: &str, new_email: &str) -> Res {
+    app.call(
+        Method::POST,
+        "/api/v1/account/email",
+        Some(token),
+        Some(json!({ "current_auth_key": current, "new_email": new_email })),
+    )
+    .await
+}
+
+async fn kdf_salt(app: &TestApp, email: &str) -> Value {
+    app.call(
+        Method::POST,
+        "/api/v1/auth/kdf-params",
+        None,
+        Some(json!({ "email": email })),
+    )
+    .await
+    .body["salt"]
+        .clone()
+}
+
+#[tokio::test]
+async fn change_email_keeps_keys_and_sessions() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let c = Client::new("before@example.com");
+    register(&app, &c, None).await;
+    let other = Client::new("taken@example.com");
+    register(&app, &other, None).await;
+    let token = login(&app, &c).await;
+    let other_device = login(&app, &c).await;
+    let account = app
+        .call(Method::GET, "/api/v1/account", Some(&token), None)
+        .await;
+
+    // 今のパスワードが違えば 403、ほかのアカウントのアドレスなら 409。
+    let res = change_email(
+        &app,
+        &token,
+        &c.auth_key(b"wrong password"),
+        "after@example.com",
+    )
+    .await;
+    assert_eq!(res.body["error"], "reauthentication_failed", "{}", res.raw);
+    let res = change_email(&app, &token, &c.auth_key(OLD_PASSWORD), "Taken@Example.com").await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "email_taken");
+    let res = change_email(&app, &token, &c.auth_key(OLD_PASSWORD), "not an address").await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+
+    let res = change_email(
+        &app,
+        &token,
+        &c.auth_key(OLD_PASSWORD),
+        " After@Example.com ",
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["email"], "after@example.com");
+
+    // セッションは失効させず、アカウントの ID と鍵は変わらない。
+    for t in [&token, &other_device] {
+        let res = app
+            .call(Method::GET, "/api/v1/account", Some(t), None)
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        assert_eq!(res.body["email"], "after@example.com");
+        assert_eq!(res.body["account_id"], account.body["account_id"]);
+    }
+    // 新しいアドレスの `kdf-params` は本物のソルトを返し、同じ Auth Key でログインできる。
+    // 古いアドレスはダミーの値に変わる。
+    assert_eq!(
+        kdf_salt(&app, "after@example.com").await,
+        json!(URL_SAFE_NO_PAD.encode(&c.kdf.salt))
+    );
+    assert_ne!(
+        kdf_salt(&app, "before@example.com").await,
+        json!(URL_SAFE_NO_PAD.encode(&c.kdf.salt))
+    );
+    let moved = Client {
+        email: "after@example.com".to_owned(),
+        ..c
+    };
+    assert_eq!(
+        login_with(&app, &moved, OLD_PASSWORD).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn change_email_and_delete_require_step_up_with_passkeys() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let c = Client::new("stepup-email@example.com");
+    register(&app, &c, None).await;
+    let token = login(&app, &c).await;
+    sqlx::query(
+        "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
+         SELECT id, x'02', '{}', 'key', 0 FROM users",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let current = c.auth_key(OLD_PASSWORD);
+    let res = change_email(&app, &token, &current, "new@example.com").await;
+    assert_eq!(res.body["error"], "step_up_required", "{}", res.raw);
+    let res = delete_account(&app, &token, &current).await;
+    assert_eq!(res.body["error"], "step_up_required", "{}", res.raw);
+
+    sqlx::query("UPDATE sessions SET second_factor_at = ?")
+        .bind(db::now_ms())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = change_email(&app, &token, &current, "new@example.com").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let res = delete_account(&app, &token, &current).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+}
+
+// ---------------------------------------------------------------------------
+// アカウントの削除（ADR 0016 の 4-2・5）
+// ---------------------------------------------------------------------------
+
+async fn delete_account(app: &TestApp, token: &str, current: &str) -> Res {
+    app.call(
+        Method::DELETE,
+        "/api/v1/account",
+        Some(token),
+        Some(json!({ "current_auth_key": current })),
+    )
+    .await
+}
+
+/// テーブルごとに、ユーザー `?` に直接・間接に属する行を選ぶ条件。サーバ共通の行のテーブルは
+/// `None`。あとからテーブルを足したら、ここに足さないと [`deletion_cascades_to_every_table`] が
+/// 落ちる（連鎖の漏れを見つけるため。ADR 0016 の 5-1）。
+fn owned_rows(table: &str) -> Option<&'static str> {
+    const BY_SESSION: &str = "session_id IN (SELECT id FROM sessions WHERE user_id = ?)";
+    const BY_VAULT: &str = "vault_pk IN (SELECT pk FROM vaults WHERE user_id = ?)";
+    Some(match table {
+        "users" => "id = ?",
+        "sessions"
+        | "vaults"
+        | "items"
+        | "tombstones"
+        | "master_kdf_staged_vaults"
+        | "webauthn_credentials"
+        | "recovery_codes"
+        | "second_factor_failures"
+        | "webauthn_challenges"
+        | "pending_logins" => "user_id = ?",
+        "used_refresh_tokens" | "sync_continuations" | "session_vault_scopes" => BY_SESSION,
+        "item_revisions" => "item_pk IN (SELECT pk FROM items WHERE user_id = ?)",
+        "vault_rotations" | "vault_rotation_items" | "vault_rotation_revisions" => BY_VAULT,
+        "server_settings" | "rate_limits" | "sqlite_sequence" | "_sqlx_migrations" => return None,
+        other => panic!("テーブル {other} の持ち主を owned_rows に足してください"),
+    })
+}
+
+/// ユーザーに、すべてのテーブルの行を作る（HTTP で作れない行は SQL で入れる。中身の形は問わない）。
+async fn seed_every_table(pool: &SqlitePool, email: &str, base: i64) {
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let session: String =
+        sqlx::query_scalar("SELECT id FROM sessions WHERE user_id = ? ORDER BY created_at LIMIT 1")
+            .bind(uid)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let (vault_pk, item_pk) = (base + 1, base + 2);
+    let statements = [
+        "INSERT INTO vaults (pk, user_id, id, encrypted_metadata, wrapped_key, generation, version,
+                             sync_cursor, data_bytes, created_at, updated_at, key_epoch)
+         VALUES (?2, ?1, 'v', 'm', 'w', 1, 1, 1, 2, 0, 0, 1)",
+        "INSERT INTO items (pk, vault_pk, user_id, id, encrypted_payload, payload_bytes, version,
+                            created_at, updated_at, revision)
+         VALUES (?3, ?2, ?1, 'i', 'p', 1, 2, 0, 0, 2)",
+        "INSERT INTO item_revisions (item_pk, revision_number, encrypted_payload, created_at)
+         VALUES (?3, 1, 'old', 0)",
+        "INSERT INTO tombstones (user_id, vault_id, item_id, change_seq, deleted_at)
+         VALUES (?1, 'v', 'gone', 3, 0)",
+        "INSERT INTO used_refresh_tokens (token_hash, session_id, expires_at)
+         VALUES (randomblob(32), ?4, 9999999999999)",
+        "INSERT INTO sync_continuations (token_hash, session_id, cursor, full_sync_started_at,
+                                         created_at, vault_filter)
+         VALUES (randomblob(32), ?4, 1, 0, 0, '')",
+        "INSERT INTO session_vault_scopes (session_id, vault_id, generation) VALUES (?4, 'v', 1)",
+        "INSERT INTO vault_rotations (vault_pk, rotation_id, key_epoch, wrapped_key,
+                                      encrypted_metadata, base_version, created_at)
+         VALUES (?2, 'r', 2, 'w2', 'm2', 1, 0)",
+        "INSERT INTO vault_rotation_items (vault_pk, item_pk, item_version, encrypted_payload)
+         VALUES (?2, ?3, 2, 'p2')",
+        "INSERT INTO vault_rotation_revisions (vault_pk, item_pk, revision_number, item_version,
+                                               encrypted_payload)
+         VALUES (?2, ?3, 1, 2, 'old2')",
+        "INSERT INTO master_kdf_staged_vaults (user_id, purpose, vault_id, master_kdf_salt,
+             master_kdf_memory_kib, master_kdf_iterations, master_kdf_parallelism, key_epoch,
+             generation, version, wrapped_key, created_at)
+         VALUES (?1, 'password', 'v', zeroblob(16), 32, 1, 1, 1, 1, 1, 'w', 0)",
+        "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
+         VALUES (?1, randomblob(16), '{}', 'k', 0)",
+        "INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES (?1, randomblob(32), 0)",
+        "INSERT INTO second_factor_failures (user_id, failures, last_failure_at)
+         VALUES (?1, 1, 0)",
+        "INSERT INTO webauthn_challenges (id, user_id, session_id, purpose, state, expires_at)
+         VALUES (hex(randomblob(8)), ?1, ?4, 'step_up', '{}', 9999999999999)",
+        "INSERT INTO pending_logins (id, user_id, poll_secret_hash, user_code_hash, created_at,
+                                     expires_at)
+         VALUES (hex(randomblob(8)), ?1, randomblob(32), randomblob(32), 0, 9999999999999)",
+        "INSERT INTO rate_limits (key, window_start, count) VALUES ('test-' || ?1, 0, 1)",
+    ];
+    for sql in statements {
+        sqlx::query(sql)
+            .bind(uid)
+            .bind(vault_pk)
+            .bind(item_pk)
+            .bind(&session)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    // パスキーの行を入れたので、削除の step-up を通しておく。
+    sqlx::query("UPDATE sessions SET second_factor_at = ? WHERE user_id = ?")
+        .bind(db::now_ms())
+        .bind(uid)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn table_counts(pool: &SqlitePool, uid: i64) -> Vec<(String, i64, Option<i64>)> {
+    let tables: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let mut out = Vec::new();
+    for table in tables {
+        let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM \"{table}\""))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let owned = match owned_rows(&table) {
+            Some(cond) => Some(
+                sqlx::query_scalar(&format!("SELECT count(*) FROM \"{table}\" WHERE {cond}"))
+                    .bind(uid)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap(),
+            ),
+            None => None,
+        };
+        out.push((table, total, owned));
+    }
+    out
+}
+
+#[tokio::test]
+async fn deletion_cascades_to_every_table() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let gone = Client::new("gone@example.com");
+    let kept = Client::new("kept@example.com");
+    register(&app, &gone, None).await;
+    register(&app, &kept, None).await;
+    let token = login(&app, &gone).await;
+    login(&app, &kept).await;
+    seed_every_table(&pool, &gone.email, 100).await;
+    seed_every_table(&pool, &kept.email, 200).await;
+    let id_of = |email: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE email = ?")
+                .bind(email)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let (gone_id, kept_id) = (
+        id_of("gone@example.com").await,
+        id_of("kept@example.com").await,
+    );
+    let before_gone = table_counts(&pool, gone_id).await;
+    let before_kept = table_counts(&pool, kept_id).await;
+    // どのユーザーのテーブルにも、消す側の行がある（テストが何も確かめないまま通らないように）。
+    for (table, _, owned) in &before_gone {
+        if let Some(n) = owned {
+            assert!(*n > 0, "{table} に消す側の行がありません");
+        }
+    }
+
+    // 今のパスワードが違えば消さない。
+    let res = delete_account(&app, &token, &gone.auth_key(b"wrong password")).await;
+    assert_eq!(res.body["error"], "reauthentication_failed", "{}", res.raw);
+
+    let res = delete_account(&app, &token, &gone.auth_key(OLD_PASSWORD)).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+
+    let fk: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(fk.is_empty(), "{fk:?}");
+    let after_gone = table_counts(&pool, gone_id).await;
+    let after_kept = table_counts(&pool, kept_id).await;
+    for (((table, before, _), (_, after, owned_after)), (_, _, kept_after)) in
+        before_gone.iter().zip(&after_gone).zip(&after_kept)
+    {
+        match owned_after {
+            // 消した側の行は 0、残す側の行の数は変わらない。
+            Some(n) => {
+                assert_eq!(*n, 0, "{table} に消したユーザーの行が残っています");
+                let kept_before = before_kept.iter().find(|t| &t.0 == table).unwrap().2;
+                assert_eq!(
+                    *kept_after, kept_before,
+                    "{table} の残す側の行の数が変わりました"
+                );
+            }
+            // サーバ共通の行は、消したあとも残る（使った最大の `id` の記録を含む）。
+            None => assert_eq!(after, before, "{table} の行の数が変わりました"),
+        }
+    }
+    // セッションは使えない。同じメールアドレスで登録し直すと、使った `id` より大きい値になる。
+    let res = app
+        .call(Method::GET, "/api/v1/account", Some(&token), None)
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    register(&app, &Client::new("gone@example.com"), None).await;
+    assert!(id_of("gone@example.com").await > kept_id);
+}
+
+#[tokio::test]
+async fn admin_deletion_checks_the_confirmed_account() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let c = Client::new("admin@example.com");
+    register(&app, &c, None).await;
+    let account = db::find_account(&pool, "admin@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(account.public_id.is_some());
+
+    // 確認のあいだに対象がメールアドレスを変え、別の人が元のアドレスで登録した。
+    sqlx::query("UPDATE users SET email = 'moved@example.com'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    register(&app, &Client::new("admin@example.com"), None).await;
+    assert!(!db::delete_confirmed_account(&pool, &account).await.unwrap());
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(users, 2);
+
+    // 確認したときと同じなら消す。
+    let account = db::find_account(&pool, "admin@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db::delete_confirmed_account(&pool, &account).await.unwrap());
+    assert!(
+        db::find_account(&pool, "admin@example.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

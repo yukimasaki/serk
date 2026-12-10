@@ -1,8 +1,37 @@
-//! `serk-server` の起動。
+//! `serk-server` の起動と、管理者のサブコマンド。
 
 use anyhow::Context as _;
+use base64::Engine as _;
+use clap::{Parser, Subcommand};
 use serk_server::{AppState, config::Config, db, router};
 use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(name = "serk-server", version, about = "serk のサーバ")]
+struct Cli {
+    /// 省くと、サーバを起動する。
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// アカウントを管理する（DB に直接書く。サーバを止めずに使える）。
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountAction {
+    /// アカウントとすべてのデータを削除する（マスターパスワードを忘れた利用者のため。ADR 0016 の 4-2）。
+    Delete {
+        /// 削除するアカウントのメールアドレス。
+        #[arg(long)]
+        email: String,
+    },
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -12,11 +41,20 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    let cli = Cli::parse();
     let config = Config::from_env()?;
     let pool = db::connect(&config.database_url)
         .await
         .context("データベースに接続できません")?;
+    match cli.command {
+        None => serve(config, pool).await,
+        Some(Command::Account {
+            action: AccountAction::Delete { email },
+        }) => delete_account(&config, &pool, &email).await,
+    }
+}
 
+async fn serve(config: Config, pool: sqlx::SqlitePool) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("{} で待ち受けできません", config.bind))?;
@@ -39,6 +77,60 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("サーバが異常終了しました")
+}
+
+/// `serk-server account delete --email <アドレス>`（ADR 0016 の 4-2）。
+///
+/// 消す前に、対象のアカウントと、作り直せるか（登録の設定）を出し、メールアドレスをもう一度打たせて
+/// 確かめる。削除は、確かめたときの `id`・`public_id`・メールアドレスが今の行と同じときだけ行う。
+async fn delete_account(
+    config: &Config,
+    pool: &sqlx::SqlitePool,
+    email: &str,
+) -> anyhow::Result<()> {
+    let email = serk_server::api::auth::normalize_email(email)
+        .map_err(|_| anyhow::anyhow!("メールアドレスの形が正しくありません"))?;
+    let Some(account) = db::find_account(pool, &email).await? else {
+        anyhow::bail!("{email} のアカウントはありません");
+    };
+    let account_id = account.public_id.as_deref().map_or_else(
+        || "（未設定）".to_owned(),
+        |id| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id),
+    );
+    println!("削除するアカウント");
+    println!("  メールアドレス：{}", account.email);
+    println!("  account_id：{account_id}");
+    println!("  users.id：{}", account.id);
+    println!();
+    println!(
+        "アカウントと、すべての Vault・アイテム・履歴を削除します。元に戻せません。ロックしていない端末が残っていれば、消す前にそこで要るアイテムを控えてください。"
+    );
+    if !config.settings.signups_allowed {
+        println!(
+            "このサーバは登録を閉じている（SERK_SIGNUPS_ALLOWED=false）ので、このままでは同じメールアドレスで作り直せません。"
+        );
+    }
+    println!(
+        "動いているサーバのログインの制限（メモリの記録）は消せません。消す前にログインに失敗し続けていた場合、作り直した直後のログインが最長 {} 秒断られます。",
+        config.settings.login_lockout.as_secs()
+    );
+    print!("確認のため、メールアドレスをもう一度入力してください：");
+    std::io::Write::flush(&mut std::io::stdout())?;
+    let mut typed = String::new();
+    std::io::stdin()
+        .read_line(&mut typed)
+        .context("入力を読めませんでした")?;
+    let typed = serk_server::api::auth::normalize_email(&typed).unwrap_or_default();
+    if typed != account.email {
+        anyhow::bail!("メールアドレスが一致しないので、削除しませんでした");
+    }
+    if !db::delete_confirmed_account(pool, &account).await? {
+        anyhow::bail!(
+            "確認のあいだにアカウントが変わったので、削除しませんでした。もう一度実行してください"
+        );
+    }
+    println!("{} のアカウントを削除しました。", account.email);
+    Ok(())
 }
 
 async fn shutdown_signal() {

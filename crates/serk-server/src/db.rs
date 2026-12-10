@@ -984,6 +984,80 @@ pub async fn next_user_id(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx:
     Ok(next)
 }
 
+// ---------------------------------------------------------------------------
+// アカウントの削除（ADR 0016 の 4-2・5）
+// ---------------------------------------------------------------------------
+
+/// アカウントの行を消す（書き込みのトランザクションの中で呼ぶ）。
+///
+/// `users` を参照するテーブルは、どれも `ON DELETE CASCADE`（`foreign_keys` を有効にしてある）なので、
+/// セッション・Vault・アイテム・履歴・墓標・一時保存・パスキー・復旧コード・保留中のログインなどは
+/// この 1 文で消える。`secure_delete` で、消した行の中身は DB ファイルの中でゼロになる。呼ぶ側は
+/// 同じトランザクションで [`mark_wal_pending`] を記録し、コミットのあとに WAL を切り詰める。
+///
+/// 招待（段取り 2）を入れるときは、そのメールアドレスに宛てた未使用の招待もここで消す（招待の行は
+/// `users` を参照しないので連鎖では消えない）。
+pub async fn delete_user(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// 管理者の削除のサブコマンドで、確認の前に出すアカウント。
+#[derive(Debug, Clone)]
+pub struct AccountRef {
+    pub id: i64,
+    /// 外向きの ID（`users.public_id`）。0009 より前の行で、まだ埋めていなければ `None`。
+    pub public_id: Option<Vec<u8>>,
+    pub email: String,
+}
+
+/// 正規化したメールアドレスで、アカウントを引く。
+pub async fn find_account(
+    pool: &SqlitePool,
+    email: &str,
+) -> Result<Option<AccountRef>, sqlx::Error> {
+    let row: Option<(i64, Option<Vec<u8>>, String)> =
+        sqlx::query_as("SELECT id, public_id, email FROM users WHERE email = ?")
+            .bind(email)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(id, public_id, email)| AccountRef {
+        id,
+        public_id,
+        email,
+    }))
+}
+
+/// 管理者の削除（ADR 0016 の 4-2）。確認したときの `id`・`public_id`・メールアドレスがどれも今の行と
+/// 同じときだけ消す（確認のあいだに対象がメールアドレスを変え、別の人が元のアドレスで登録しても、
+/// 別のアカウントを消さない）。消したら `true`。消したあと WAL を切り詰める（切り詰められなければ
+/// 印が残り、サーバの起動と定期処理が切り詰め直す）。
+pub async fn delete_confirmed_account(
+    pool: &SqlitePool,
+    account: &AccountRef,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = begin_write(pool).await?;
+    let current: Option<(Option<Vec<u8>>, String)> =
+        sqlx::query_as("SELECT public_id, email FROM users WHERE id = ?")
+            .bind(account.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if current != Some((account.public_id.clone(), account.email.clone())) {
+        return Ok(false);
+    }
+    delete_user(&mut tx, account.id).await?;
+    mark_wal_pending(&mut tx).await?;
+    tx.commit().await?;
+    checkpoint_if_pending(pool, "アカウントの削除", CheckpointMode::Startup, false).await?;
+    Ok(true)
+}
+
 /// 現在時刻（UNIX エポックからのミリ秒）。
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
