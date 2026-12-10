@@ -393,6 +393,15 @@ fn reconcile_refuses_to_go_back_from_v2() {
         },
         "別の Account Key",
     );
+    // 新しい世代で別の Account Key（作り直しはまだクライアントが対応していない）
+    check(
+        MasterKdfState {
+            master_key_generation: 2,
+            account_key_id: Some("0".repeat(32)),
+            ..good.clone()
+        },
+        "新しい世代で別の Account Key",
+    );
     // 版 2 なのに包んだ Account Key が無い
     check(
         MasterKdfState {
@@ -435,4 +444,39 @@ fn known_generations_without_the_fields_are_version_1() {
     let broken: KnownMasterKdf =
         serde_json::from_str(r#"{"generation":1,"master_kdf":null,"key_hierarchy":2}"#).unwrap();
     assert!(broken.account_key().is_err());
+}
+
+/// 版 1 の世代に開けない版 2 の控えが入っても（サーバの不具合や改ざん）、その世代の Master Key で
+/// 手元のキャッシュの Vault Key を開ける。
+#[test]
+fn unopenable_v2_entry_falls_back_to_the_master_key() {
+    let Some(f) = fixture(Mode::Keyring) else {
+        return;
+    };
+    f.create_vault("dev");
+    session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
+    let good = server_state(&f.home);
+    // 同じ世代を版 2 と偽る（中身は開けない値）
+    let bogus = MasterKdfState {
+        key_hierarchy: Some(2),
+        account_key_id: Some("ab".repeat(16)),
+        wrapped_account_key: Some(
+            "v1:xchacha20poly1305:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA".into(),
+        ),
+        ..good.clone()
+    };
+    masterkdf::reconcile(&f.home, &bogus).unwrap();
+    let account = f.home.account().unwrap();
+    let first =
+        serk_core::derive_first_stage(PASSWORD.as_bytes(), &f.sk, &account.kdf_params().unwrap())
+            .unwrap();
+    let masters = Masters::derive(&first, &account).unwrap();
+    // Account Key は開けないが、Vault Key を開く鍵の候補には、その世代の Master Key が入る
+    assert!(
+        masters
+            .wrap_keys()
+            .any(|k| matches!(k, masterkdf::WrapKey::Master { .. }))
+    );
+    // オフラインで（同期せずに）キャッシュのアイテムを読める
+    assert!(session::unlock(&ctx(&f, &[PASSWORD], true), 300, false).is_ok());
 }

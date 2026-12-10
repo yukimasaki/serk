@@ -302,16 +302,19 @@ impl Masters {
     }
 
     /// Vault Key を開くときに試す順の、Vault Key を包む鍵（新しい世代から。最後に候補）。版 2 の世代は
-    /// Account Key（開けなかった世代は飛ばす）、版 1 の世代と候補は Master Key。候補の `generation` は -1
-    /// （候補の鍵は書き込みには使わない）。
+    /// Account Key、版 1 の世代と候補は Master Key。候補の `generation` は -1（候補の鍵は書き込みには
+    /// 使わない）。
+    ///
+    /// 版 2 の控えがあるのに Account Key を開けなかった世代は、その世代の Master Key を試す。サーバの
+    /// 不具合や改ざんで、版 1 の世代に開けない版 2 の控えが入っても、手元のキャッシュ（Master Key で
+    /// ラップした Vault Key）を開けなくならないように。
     pub fn wrap_keys(&self) -> impl Iterator<Item = WrapKey<'_>> {
-        self.keys.iter().filter_map(|e| match &e.account {
-            AccountSlot::None => Some(WrapKey::Master {
+        self.keys.iter().map(|e| match &e.account {
+            AccountSlot::Opened(id, key) => WrapKey::Account { id, key },
+            AccountSlot::None | AccountSlot::Unopened => WrapKey::Master {
                 generation: e.generation.unwrap_or(-1),
                 key: &e.master,
-            }),
-            AccountSlot::Opened(id, key) => Some(WrapKey::Account { id, key }),
-            AccountSlot::Unopened => None,
+            },
         })
     }
 
@@ -517,6 +520,15 @@ pub fn reconcile(home: &Home, state: &MasterKdfState) -> anyhow::Result<Account>
                 newest.account_key()?.is_none() || incoming.account_key()?.is_some(),
                 "サーバが鍵の階層を版 2 から版 1 に戻しました。受け付けません"
             );
+            // 版 2 になったあと Account Key の ID が変わるのは、Account Key の作り直し（ADR 0019）だけで、
+            // まだクライアントは対応していない。世代が進んでも、手元の ID と違う ID は受け付けない
+            // （開けない控えで、手元の Account Key を置き換えない）。
+            if let (Some(mine), Some(theirs)) = (newest.account_key()?, incoming.account_key()?) {
+                anyhow::ensure!(
+                    mine.id == theirs.id,
+                    "サーバが返した Account Key の ID が、手元に控えたものと違うので受け付けません"
+                );
+            }
             if let Some(old) = &newest.master_kdf {
                 let new = state
                     .master_kdf
