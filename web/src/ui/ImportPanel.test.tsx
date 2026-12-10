@@ -12,7 +12,7 @@ describe("ImportPanel", () => {
   it("エージェントへの 1 行に、サーバの URL と手順の場所を入れて出し、［コピー］で写せる", async () => {
     const writeText = vi.spyOn(clipboardGuard, "copyPlain").mockResolvedValue(undefined);
     render(
-      <ImportPanel serverUrl="https://serk.example.com" email="dev@example.com" vaultName="dev" onClose={vi.fn()} />,
+      <ImportPanel serverUrl="https://serk.example.com" email="dev@example.com" vaultId="uHDZb1UW9G1srXDbW9c5AQ" onClose={vi.fn()} />,
     );
     expect(screen.getByRole("heading", { name: "インポート" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "エージェントへの指示をコピー" }));
@@ -25,9 +25,9 @@ describe("ImportPanel", () => {
 
   it("CLI のコマンドを並べ、手順へのリンクを出す", () => {
     render(
-      <ImportPanel serverUrl="https://serk.example.com" email="dev@example.com" vaultName="dev" onClose={vi.fn()} />,
+      <ImportPanel serverUrl="https://serk.example.com" email="dev@example.com" vaultId="uHDZb1UW9G1srXDbW9c5AQ" onClose={vi.fn()} />,
     );
-    expect(screen.getByText(/serk import bitwarden <書き出したファイル> --vault dev/)).toBeInTheDocument();
+    expect(screen.getByText(/serk import bitwarden '<書き出したファイル>' --vault uHDZb1UW9G1srXDbW9c5AQ/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "手順" })).toHaveAttribute("href", IMPORT_GUIDE_URL);
   });
 });

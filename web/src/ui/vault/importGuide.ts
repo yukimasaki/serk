@@ -14,12 +14,28 @@ export function agentPrompt(serverUrl: string): string {
   return `serk のサーバ ${serverUrl} に、今使っているシークレットマネージャーや .env からインポートしてください。手順：${IMPORT_GUIDE_URL}`;
 }
 
-/** 手で進める人のための CLI のコマンド。Vault が決まっていなければ `<Vault>` のままにする。 */
-export function importCommands(serverUrl: string, email: string, vaultName: string | null): string {
-  const vault = vaultName === null ? "<Vault>" : shellQuote(vaultName);
+/**
+ * 手で進める人のための CLI のログイン。貼ってそのまま流せる形にする。
+ * WSL の CLI は既定で Windows の常駐エージェントを使うので、使わないときの指定をコメントで添える。
+ */
+export function loginCommand(serverUrl: string, email: string): string {
   return [
+    "# WSL で Windows Hello を使わないときは --no-agent を付ける",
     `serk login --server ${shellQuote(serverUrl)} --email ${shellQuote(email)}`,
-    `serk import bitwarden <書き出したファイル> --vault ${vault}`,
-    `serk import env .env --vault ${vault} --title <タイトル>`,
+  ].join("\n");
+}
+
+/**
+ * 手で進める人のための取り込みのコマンド。先に `serk status` でサーバとアカウントを確かめる。
+ * Vault は名前が重なることがあるので ID で指す。決まっていなければ置き換える箇所にする。
+ * 置き換える箇所は引用符で囲み、貼ってもシェルのリダイレクトにならないようにする。
+ */
+export function importCommands(vaultId: string | null): string {
+  const vault = vaultId === null ? "'<Vault>'" : shellQuote(vaultId);
+  return [
+    "# サーバとアカウントが合っていることを確かめてから、' ' の中を置き換えて流す",
+    "serk status",
+    `serk import bitwarden '<書き出したファイル>' --vault ${vault}`,
+    `serk import env .env --vault ${vault} --title '<タイトル>'`,
   ].join("\n");
 }

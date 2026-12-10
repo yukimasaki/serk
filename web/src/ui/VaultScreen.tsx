@@ -353,7 +353,7 @@ export function VaultScreen({
             <ImportPanel
               serverUrl={window.location.origin}
               email={session.email}
-              vaultName={vault?.meta?.name ?? null}
+              vaultId={vault?.meta ? vault.id : null}
               onClose={closeDetail}
             />
           )}

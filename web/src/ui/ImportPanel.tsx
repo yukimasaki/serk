@@ -2,7 +2,7 @@ import { useId } from "react";
 import { cn } from "@/lib/m3e/cn";
 import { CopyButton } from "./CopyButton";
 import { PaneTopBar } from "./ItemDetail";
-import { IMPORT_GUIDE_URL, agentPrompt, importCommands } from "./vault/importGuide";
+import { IMPORT_GUIDE_URL, agentPrompt, importCommands, loginCommand } from "./vault/importGuide";
 
 /** 貼り付ける文字列の 1 区切り（見出し・中身・［コピー］）。 */
 function CopyBlock({
@@ -45,13 +45,13 @@ function CopyBlock({
 export function ImportPanel({
   serverUrl,
   email,
-  vaultName,
+  vaultId,
   onClose,
 }: {
   serverUrl: string;
   email: string;
-  /** 選んでいる Vault の名前（すべて・タグ・ゴミ箱の表示では `null`） */
-  vaultName: string | null;
+  /** 選んでいる Vault の ID（すべて・タグ・ゴミ箱の表示では `null`）。名前は重なることがあるので ID で指す */
+  vaultId: string | null;
   onClose: () => void;
 }) {
   const titleId = useId();
@@ -63,7 +63,8 @@ export function ImportPanel({
       </h2>
       <div className="flex flex-col pb-6">
         <CopyBlock title="エージェントに貼る" value={agentPrompt(serverUrl)} copyLabel="エージェントへの指示をコピー" wrap />
-        <CopyBlock title="CLI" value={importCommands(serverUrl, email, vaultName)} copyLabel="コマンドをコピー" wrap={false} />
+        <CopyBlock title="CLI でログイン" value={loginCommand(serverUrl, email)} copyLabel="ログインのコマンドをコピー" wrap={false} />
+        <CopyBlock title="CLI でインポート" value={importCommands(vaultId)} copyLabel="インポートのコマンドをコピー" wrap={false} />
         <p className="px-4 py-2 text-body-medium @min-[480px]:px-6">
           <a className="text-primary underline underline-offset-4" href={IMPORT_GUIDE_URL} target="_blank" rel="noreferrer">
             手順

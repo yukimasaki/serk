@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { IMPORT_GUIDE_URL, agentPrompt, importCommands, shellQuote } from "./importGuide";
+import { IMPORT_GUIDE_URL, agentPrompt, importCommands, loginCommand, shellQuote } from "./importGuide";
 
 describe("agentPrompt", () => {
   it("サーバの URL と手順の場所を 1 行に入れる", () => {
@@ -10,23 +10,30 @@ describe("agentPrompt", () => {
   });
 });
 
+describe("loginCommand", () => {
+  it("サーバとメールアドレスを入れ、--no-agent の注記を添える", () => {
+    const text = loginCommand("https://serk.example.com", "dev@example.com");
+    expect(text).toContain("serk login --server https://serk.example.com --email dev@example.com");
+    expect(text).toContain("--no-agent");
+  });
+});
+
 describe("importCommands", () => {
-  it("サーバ・メールアドレス・Vault を入れたコマンドを並べる", () => {
-    expect(importCommands("https://serk.example.com", "dev@example.com", "dev").split("\n")).toEqual([
-      "serk login --server https://serk.example.com --email dev@example.com",
-      "serk import bitwarden <書き出したファイル> --vault dev",
-      "serk import env .env --vault dev --title <タイトル>",
+  it("serk status のあとに、Vault を ID で指した取り込みのコマンドを並べる", () => {
+    const lines = importCommands("uHDZb1UW9G1srXDbW9c5AQ").split("\n");
+    expect(lines.slice(1)).toEqual([
+      "serk status",
+      "serk import bitwarden '<書き出したファイル>' --vault uHDZb1UW9G1srXDbW9c5AQ",
+      "serk import env .env --vault uHDZb1UW9G1srXDbW9c5AQ --title '<タイトル>'",
     ]);
   });
 
-  it("Vault が決まっていなければ <Vault> のままにする", () => {
-    expect(importCommands("https://serk.example.com", "dev@example.com", null)).toContain("--vault <Vault>");
+  it("Vault が決まっていなければ '<Vault>' にする", () => {
+    expect(importCommands(null)).toContain("--vault '<Vault>'");
   });
 
-  it("空白や引用符を含む Vault 名は、シェルに貼れる形にする", () => {
-    expect(importCommands("https://serk.example.com", "dev@example.com", "it's mine")).toContain(
-      `--vault 'it'\\''s mine'`,
-    );
+  it("置き換える箇所を引用符で囲まずに < > を書かない", () => {
+    expect(importCommands(null)).not.toMatch(/ <[^']/);
   });
 });
 
