@@ -35,6 +35,11 @@ pub enum ApiError {
     },
     /// 本文が大きすぎる。
     PayloadTooLarge,
+    /// アカウントの保存の上限（アイテムの数・バイト数）を超える（#192）。`limit` は超えた上限。
+    QuotaExceeded {
+        code: &'static str,
+        limit: u64,
+    },
     /// 本文が JSON ではない（`Content-Type`）。
     UnsupportedMediaType,
     /// 差分同期のカーソルがサーバの値より先にある（全件を取り直す）。
@@ -128,6 +133,10 @@ impl IntoResponse for ApiError {
             Self::PayloadTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 serde_json::json!({ "error": "payload_too_large" }),
+            ),
+            Self::QuotaExceeded { code, limit } => (
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": code, "limit": limit }),
             ),
             Self::UnsupportedMediaType => (
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,

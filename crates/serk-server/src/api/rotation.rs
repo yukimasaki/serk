@@ -35,6 +35,7 @@ use crate::AppState;
 use crate::api::account::{WrapWrite, check_wrapping_key};
 use crate::api::auth::{AuthUser, new_token};
 use crate::api::items::MAX_ITEM_ENVELOPE_LEN;
+use crate::api::quota;
 use crate::api::vaults::{byte_len, fetch_vault, vault_pk};
 use crate::api::{ApiJson, if_match, validate_envelope, with_etag};
 use crate::db::{self, now_ms};
@@ -167,6 +168,7 @@ pub async fn begin(
         return Err(ApiError::Conflict("vault_key_changed"));
     }
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     // 置き換えるときは、前の鍵で暗号化し直したかけらも消す（外部キーで一緒に消える）。
     sqlx::query("DELETE FROM vault_rotations WHERE vault_pk = ?")
         .bind(vpk)
@@ -190,6 +192,7 @@ pub async fn begin(
     .bind(&account_key_id)
     .execute(&mut *tx)
     .await?;
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let p = pending(&mut tx, vpk).await?.ok_or(ApiError::NotFound)?;
     let out = status(&mut tx, vpk, p).await?;
     tx.commit().await?;
@@ -291,6 +294,7 @@ pub async fn stage(
     let mut tx = user.begin_write(&state).await?;
     let vpk = vault_pk(&mut tx, user.user_id, &vault_id).await?;
     check_rotation_id(pending(&mut tx, vpk).await?.as_ref(), &req.rotation_id)?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     let mut stale: Vec<String> = Vec::new();
     for p in &req.pieces {
         let current: Option<(i64, i64)> =
@@ -308,9 +312,12 @@ pub async fn stage(
         match p.revision_number {
             None => {
                 sqlx::query(
-                    "INSERT OR REPLACE INTO vault_rotation_items
+                    "INSERT INTO vault_rotation_items
                          (vault_pk, item_pk, item_version, encrypted_payload)
-                     VALUES (?, ?, ?, ?)",
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT (vault_pk, item_pk) DO UPDATE SET
+                         item_version = excluded.item_version,
+                         encrypted_payload = excluded.encrypted_payload",
                 )
                 .bind(vpk)
                 .bind(item_pk)
@@ -335,9 +342,12 @@ pub async fn stage(
                     continue;
                 }
                 sqlx::query(
-                    "INSERT OR REPLACE INTO vault_rotation_revisions
+                    "INSERT INTO vault_rotation_revisions
                          (vault_pk, item_pk, revision_number, item_version, encrypted_payload)
-                     VALUES (?, ?, ?, ?, ?)",
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT (vault_pk, item_pk, revision_number) DO UPDATE SET
+                         item_version = excluded.item_version,
+                         encrypted_payload = excluded.encrypted_payload",
                 )
                 .bind(vpk)
                 .bind(item_pk)
@@ -349,6 +359,7 @@ pub async fn stage(
             }
         }
     }
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     tx.commit().await?;
     Ok(Json(StageResult { stale }))
 }
@@ -413,6 +424,7 @@ pub async fn commit(
     if !missing.is_empty() {
         return Err(ApiError::RotationIncomplete { missing });
     }
+    let before = quota::usage(&mut tx, user.user_id).await?;
 
     // 現行のアイテムを置き換える（アイテムごとに同期の変更番号を進める）。
     let item_pks: Vec<i64> =
@@ -476,6 +488,8 @@ pub async fn commit(
         .bind(vpk)
         .execute(&mut *tx)
         .await?;
+    // 暗号化し直した暗号文が今のものより大きければ、保存している量が増える。
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     tx.commit().await?;
     Ok(with_etag(vault.version, StatusCode::OK, vault))

@@ -8,6 +8,7 @@ pub mod items;
 pub mod login;
 mod page;
 pub mod passkeys;
+pub mod quota;
 pub mod rotation;
 pub mod scope;
 pub mod sync;

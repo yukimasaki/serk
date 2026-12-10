@@ -176,7 +176,7 @@ impl TestServer {
     /// サーバの DB から 1 つの整数を読む。
     pub fn scalar(&self, sql: &str) -> i64 {
         self.rt.block_on(async {
-            sqlx::query_scalar::<_, i64>(sql)
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
                 .fetch_one(&self.pool)
                 .await
                 .unwrap()
@@ -186,7 +186,7 @@ impl TestServer {
     /// サーバの DB に SQL を直接流す（悪意のあるサーバを真似るテスト用）。
     pub fn exec(&self, sql: &str, binds: &[&str]) {
         self.rt.block_on(async {
-            let mut q = sqlx::query(sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
             for b in binds {
                 q = q.bind(*b);
             }
@@ -205,7 +205,11 @@ pub struct ServerDb {
 impl ServerDb {
     pub fn exec(&self, sql: &str) {
         self.handle.block_on(async {
-            sqlx::query(sql).execute(&self.pool).await.unwrap();
+            // テストが渡す固定の SQL だけを流す。
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+                .execute(&self.pool)
+                .await
+                .unwrap();
         });
     }
 }
@@ -425,6 +429,12 @@ impl Fixture {
     pub fn raise_target(&mut self, target: serk_server::config::Argon2Cost) {
         let mut settings = serk_server::config::Settings::for_tests();
         settings.kdf_target = Some(target);
+        self.restart_server_with(settings);
+    }
+
+    /// 同じ DB で、設定を変えたサーバを起動し直す。端末の `account.json` のサーバの URL を、
+    /// 新しいサーバに向け直す。
+    pub fn restart_server_with(&mut self, settings: serk_server::config::Settings) {
         self.server.restart_with(settings);
         let mut account = self.home.account().unwrap();
         account.server = self.server.url.clone();

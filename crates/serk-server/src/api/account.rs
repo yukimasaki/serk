@@ -29,6 +29,7 @@ use crate::api::auth::{
     verify_auth_key,
 };
 use crate::api::passkeys::{ensure_session, passkey_count};
+use crate::api::quota;
 use crate::api::vaults::byte_len;
 use crate::api::{ApiJson, SecretJson, SecretJsonResponse, validate_envelope, validate_id};
 use crate::config::Argon2Cost;
@@ -101,12 +102,12 @@ pub(crate) async fn master_row<'e, E>(executor: E, user_id: i64) -> ApiResult<Ma
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    Ok(
-        sqlx::query_as(&format!("SELECT {MASTER_COLUMNS} FROM users WHERE id = ?"))
-            .bind(user_id)
-            .fetch_one(executor)
-            .await?,
-    )
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {MASTER_COLUMNS} FROM users WHERE id = ?"
+    )))
+    .bind(user_id)
+    .fetch_one(executor)
+    .await?)
 }
 
 /// `GET /account/master-kdf`：Master Key の世代、今の第 2 段のパラメータ、目標を返す。
@@ -329,6 +330,7 @@ async fn stage(
     hierarchy.validate()?;
     let attempt = attempt_id(purpose, &hierarchy)?;
     let mut tx = user.begin_write(state).await?;
+    let before = quota::usage(&mut tx, user.user_id).await?;
     // 確定と同じ照合を、預けるのと同じトランザクションで行う。遅れて届いた分（別の端末がもう
     // 切り替えた・目標が変わった）を預けて残さない。
     let current = check_switch_preconditions(
@@ -400,6 +402,8 @@ async fn stage(
             return Err(ApiError::Conflict("version_conflict"));
         }
     }
+    // 預けたラップは一時保存として数える（版 2 への切り替えは試みごとに別に残るため、#192）。
+    quota::check(&state.settings, &mut tx, user.user_id, &before).await?;
     let staged: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM master_kdf_staged_vaults
          WHERE user_id = ? AND purpose = ? AND attempt_id = ?",
@@ -799,6 +803,7 @@ async fn replace_master_key(
     }
     rewraps.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let before = quota::usage(tx, user_id).await?;
     let now = now_ms();
     for (id, data_bytes, v) in &rewraps {
         let seq = db::next_sync_seq(tx, user_id).await?;
@@ -820,6 +825,8 @@ async fn replace_master_key(
         .execute(&mut **tx)
         .await?;
     }
+    // ラップし直した鍵が大きければ、保存している量が増える（#192）。
+    quota::check(&state.settings, tx, user_id, &before).await?;
     // 版 2 への切り替えでは、同じ書き込みで版と Account Key のラップを入れる。
     let (key_hierarchy, account_key_id, wrapped_account_key) = match new_account_key {
         Some((id, wrapped)) => (2_i64, Some(id), Some(wrapped)),

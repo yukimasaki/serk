@@ -50,9 +50,6 @@ webview-ui = ["dep:webview2-com", "dep:windows-wv"]
 # 承認の画面（feature webview-ui）の Vite のマニフェストを読む（build.rs）
 serde_json.workspace = true
 
-[dev-dependencies]
-rand_core = { version = "0.6", features = ["getrandom"] }
-
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
     "Foundation",
