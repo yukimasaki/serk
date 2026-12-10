@@ -295,6 +295,7 @@ impl Fixture {
             kdf_known: Vec::new(),
             kdf_candidate: None,
             policy_marks: None,
+            account_id: None,
         };
         home.save_account(&account).unwrap();
         home.save_session(&session).unwrap();

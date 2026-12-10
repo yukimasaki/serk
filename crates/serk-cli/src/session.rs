@@ -49,10 +49,10 @@ pub struct Ctx {
     pub prompter: Box<dyn Prompter>,
 }
 
-const MASTER: &str = "master-key";
-const SECRET: &str = "secret-key";
+pub(crate) const MASTER: &str = "master-key";
+pub(crate) const SECRET: &str = "secret-key";
 
-fn api_error(e: ApiError) -> anyhow::Error {
+pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
     let hint = match (e.status(), e.code()) {
         (Some(401), _) => {
             Some("メールアドレス・マスターパスワード・Secret Key のいずれかが違います")
@@ -116,11 +116,15 @@ fn with_api_on<T>(
     let session = home
         .load_session()?
         .context("サーバのセッションがありません。`serk login` でログインしてください")?;
+    let used = session.session_id.clone();
     // トークンの取り替えは、状態のフォルダのロックの中で行い、そこで保存される。
     let mut authed = Authed::with_store(client, session, home);
     let result = f(&mut authed);
     if matches!(result, Err(ApiError::SessionExpired)) {
-        home.remove_session()?;
+        // 失敗した要求に使ったセッションが、ディスクの今のセッションのときだけ消す。同じフォルダで
+        // 別のコマンドがパスワードを変え、新しいセッションを先に保存していれば、それを消さない
+        // （ADR 0016 の 2-4 の 6）。
+        home.remove_session_if(&used)?;
     }
     result.map_err(api_error)
 }
@@ -325,7 +329,7 @@ pub fn cache_for_read(ctx: &Ctx, account: &Account) -> anyhow::Result<Cache> {
     }
 }
 
-fn link_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
+pub(crate) fn link_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
     let cfg = account.agent.as_ref().context(
         "account.json にエージェントの設定がありません。`serk login` をやり直してください",
     )?;
@@ -380,7 +384,7 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
     }
 }
 
-fn read_password(ctx: &Ctx, confirm: bool) -> anyhow::Result<Zeroizing<String>> {
+pub(crate) fn read_password(ctx: &Ctx, confirm: bool) -> anyhow::Result<Zeroizing<String>> {
     let pw = ctx.prompter.hidden("マスターパスワード: ")?;
     anyhow::ensure!(!pw.is_empty(), "マスターパスワードが空です");
     if confirm {
@@ -390,7 +394,7 @@ fn read_password(ctx: &Ctx, confirm: bool) -> anyhow::Result<Zeroizing<String>> 
     Ok(pw)
 }
 
-fn read_secret_key(ctx: &Ctx) -> anyhow::Result<SecretKey> {
+pub(crate) fn read_secret_key(ctx: &Ctx) -> anyhow::Result<SecretKey> {
     let text = ctx.prompter.hidden("Secret Key: ")?;
     secret_key::parse(&text).context(
         "Secret Key の形が違います（`XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X` の 26 文字。区切りと小文字は省いてもよい）",
@@ -405,7 +409,7 @@ fn keyring_masters(account: &Account) -> anyhow::Result<Masters> {
 }
 
 /// 第 1 段を計算する。コストを範囲で検査してから導出する（ADR 0012 の 4 節）。
-fn first_stage(
+pub(crate) fn first_stage(
     kdf: &serk_core::KdfParams,
     password: &str,
     sk: &SecretKey,
@@ -415,7 +419,7 @@ fn first_stage(
         .map_err(|e| anyhow::anyhow!("鍵を導出できません: {e}"))
 }
 
-fn auth_key_b64(first: &FirstStage) -> anyhow::Result<Zeroizing<String>> {
+pub(crate) fn auth_key_b64(first: &FirstStage) -> anyhow::Result<Zeroizing<String>> {
     let auth = first
         .auth_key()
         .map_err(|e| anyhow::anyhow!("鍵を導出できません: {e}"))?;
@@ -678,6 +682,7 @@ pub(crate) fn finish_login(
     } else {
         Mode::Keyring
     };
+    let previous = ctx.home.load_account().ok().flatten();
     let account = Account {
         tag: Account::tag_for(&server, &email, ctx.home.dir()),
         server,
@@ -690,6 +695,7 @@ pub(crate) fn finish_login(
         kdf_known: Vec::new(),
         kdf_candidate: None,
         policy_marks: None,
+        account_id: None,
     };
     // 第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、同じアカウントなら前の値を残す。
     ctx.home.save_account(&account)?;
@@ -698,6 +704,18 @@ pub(crate) fn finish_login(
     let state = fetch_master_kdf(&ctx.home, &account)?;
     if let Some(state) = &state {
         masterkdf::reconcile(&ctx.home, state)?;
+    }
+    // ログインしたアカウントの ID を控える（ADR 0016 の 3-3）。前と同じサーバの同じアカウント
+    // （ID が一致する）なら、`tag`（鍵束とエージェントの鍵の名前）は前のものを引き継ぐ。メールアドレスを
+    // 変えたあとにログインし直しても、前の名前の鍵を残さない。
+    crate::account::track_account_id(&ctx.home, true)?;
+    if let Some(prev) = previous.filter(|p| p.server == account.server && p.account_id.is_some()) {
+        ctx.home.update_master_kdf(|a| {
+            if a.account_id == prev.account_id {
+                a.tag = prev.tag.clone();
+            }
+            Ok(())
+        })?;
     }
     // 前のアカウントのキャッシュは使わない（同じアカウントでも取り直す）。確認済みの版番号
     // （`known-revisions.json`、巻き戻しを比べる基準）は残す。別のアカウントでログインするには
@@ -960,7 +978,7 @@ pub(crate) fn upgrade_master_kdf(
 }
 
 /// サーバの第 2 段の状態を取り直し、`account.json` に取り込む。
-fn refresh_master_kdf(home: &Home) -> anyhow::Result<MasterKdfState> {
+pub(crate) fn refresh_master_kdf(home: &Home) -> anyhow::Result<MasterKdfState> {
     let account = home.account()?;
     let state = with_api(home, &account, |api| api.master_kdf())?;
     masterkdf::reconcile(home, &state)?;
@@ -1050,7 +1068,11 @@ fn send_switch(
 
 /// 保留中の Vault Key のローテーションがあるので切り替えを見送ったことと、次にすることの案内
 /// （ADR 0012 の 5-2。サーバは保留中のあいだ切り替えを断る）。
-fn pending_rotations_error(home: &Home, account: &Account, cache: &Cache) -> anyhow::Error {
+pub(crate) fn pending_rotations_error(
+    home: &Home,
+    account: &Account,
+    cache: &Cache,
+) -> anyhow::Error {
     let pending: Vec<&str> = cache
         .vaults
         .values()
@@ -1264,7 +1286,7 @@ fn deposit_keys(
 }
 
 /// エージェントの方式で Master Key を作る（マスターパスワードを聞き、Secret Key は端末鍵で戻す）。
-fn agent_master(
+pub(crate) fn agent_master(
     ctx: &Ctx,
     link: &mut Link,
     account: &Account,
@@ -1289,7 +1311,7 @@ fn agent_master(
 }
 
 /// マスターパスワードと Secret Key から Master Key を作り、キャッシュの鍵で確かめる。
-fn masters_from(
+pub(crate) fn masters_from(
     ctx: &Ctx,
     account: &Account,
     cache: Cache,
@@ -1418,6 +1440,8 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
         match fetch_master_kdf(&ctx.home, &account) {
             Ok(Some(state)) => {
                 masterkdf::reconcile(&ctx.home, &state)?;
+                // アカウントの ID を控え、違う ID が返ったら止める（ADR 0016 の 3-3）。
+                crate::account::track_account_id(&ctx.home, false)?;
                 Some(state)
             }
             Ok(None) => None,
