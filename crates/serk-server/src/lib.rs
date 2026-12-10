@@ -7,6 +7,7 @@ pub mod api;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod source;
 pub mod verifier;
 pub mod web;
 
@@ -27,6 +28,8 @@ pub struct AppState {
     /// 存在しないアカウント向けのダミー値を作るための、サーバ固有の秘密。
     pub server_secret: Arc<Zeroizing<[u8; 32]>>,
     pub login_limiter: Arc<LoginLimiter>,
+    /// 送り元ごとの、鍵の確かめの制限（#190）。
+    pub source_limiter: Arc<source::SourceLimiter>,
     /// 登録・ログインの Argon2id を同時に計算できる数。
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
     /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
@@ -97,6 +100,7 @@ impl AppState {
             settings: Arc::new(settings),
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
+            source_limiter: Arc::new(source::SourceLimiter::default()),
             verifier_layers: Arc::new(layers),
             webauthn,
         })

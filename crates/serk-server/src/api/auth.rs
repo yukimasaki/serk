@@ -30,6 +30,7 @@ use crate::api::{ApiJson, SecretJson, SecretJsonResponse, validate_id};
 use crate::config::Argon2Cost;
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
+use crate::source::ClientSource;
 
 /// Auth Key の長さ（バイト）。
 const AUTH_KEY_LEN: usize = 32;
@@ -357,8 +358,6 @@ pub struct LoginLimiter {
 #[derive(Debug, Default)]
 struct LimiterState {
     entries: HashMap<String, Attempts>,
-    /// 記録が満杯のあいだ、記録の無いメールアドレスを断る期限。
-    saturated_until: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -386,13 +385,10 @@ impl LoginLimiter {
     pub(crate) fn check(&self, email: &str) -> Option<Duration> {
         let state = self.state.lock().ok()?;
         let now = Instant::now();
-        if let Some(attempts) = state.entries.get(email) {
-            return attempts
-                .locked_until
-                .and_then(|until| until.checked_duration_since(now));
-        }
         state
-            .saturated_until
+            .entries
+            .get(email)
+            .and_then(|attempts| attempts.locked_until)
             .and_then(|until| until.checked_duration_since(now))
     }
 
@@ -414,16 +410,19 @@ impl LoginLimiter {
         if !state.entries.contains_key(email) && state.entries.len() >= capacity {
             state.entries.retain(|_, a| !a.expired(now, lockout));
             if state.entries.len() >= capacity {
-                // 数えている記録は消さず、記録の無いメールアドレスをまとめて止める。
-                state.saturated_until = Some(now + lockout);
-                tracing::warn!(
-                    "ログイン失敗の記録が上限に達したため、新しい試行を一時的に断ります"
-                );
-                return;
+                // 記録の無いメールアドレスをまとめて止めると、失敗を流し続ける誰かが全員のログインを
+                // 止められる（#190）。ロックされていない記録のうち、最後の失敗が古いものから消す。
+                // それでも空かなければ（全部ロック中）、最後の失敗が古いロックから消す。
+                let victim = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, a)| (a.locked_until.is_some(), a.last_failure))
+                    .map(|(k, _)| k.clone());
+                if let Some(victim) = victim {
+                    state.entries.remove(&victim);
+                }
+                tracing::warn!("ログイン失敗の記録が上限に達したため、古い記録を消しました");
             }
-        }
-        if state.saturated_until.is_some_and(|t| t <= now) {
-            state.saturated_until = None;
         }
         let entry = state.entries.entry(email.to_owned()).or_insert(Attempts {
             failures: 0,
@@ -570,9 +569,15 @@ pub struct RegisterRequest {
 
 pub async fn register(
     State(state): State<AppState>,
+    source: ClientSource,
     SecretJson(req): SecretJson<RegisterRequest>,
 ) -> ApiResult<Response> {
     ensure_signups_allowed(&state)?;
+    // 送り元ごとに、同時の数と試みの数を、鍵の確かめの前で数える（#190）。登録は成功しても数える。
+    let _source = state
+        .source_limiter
+        .begin(&source, state.settings.source_limits())?;
+    state.source_limiter.record_failure(&source);
     let email = normalize_email(&req.email)?;
     let salt = decode_b64(&req.kdf.salt, "invalid_kdf_params")?;
     let client_cost = Argon2Cost {
@@ -778,6 +783,7 @@ struct VerifierRow {
 
 pub async fn login(
     State(state): State<AppState>,
+    source: ClientSource,
     SecretJson(req): SecretJson<LoginRequest>,
 ) -> ApiResult<Response> {
     let email = normalize_email(&req.email)?;
@@ -786,6 +792,11 @@ pub async fn login(
             retry_after_secs: left.as_secs() + 1,
         });
     }
+    // 送り元ごとに、同時に鍵を確かめている数と失敗の数を、鍵の確かめの前で数える（#190）。1 つの
+    // 送り元が鍵の確かめの枠（`kdf_slots`）を占めて、ほかの利用者のログインを 503 にしないため。
+    let _source = state
+        .source_limiter
+        .begin(&source, state.settings.source_limits())?;
     let auth_key = decode_auth_key(&req.auth_key)?;
     // 層の並びの確認と検証子の読み出しを、同じ読み取りの断面で行う（間に別のプロセスが層を
     // 重ねても、古い並びで新しい検証子を照らさない）。
@@ -819,6 +830,7 @@ pub async fn login(
     let matches: bool = actual.as_slice().ct_eq(&expected).into();
 
     let Some(user_id) = user_id.filter(|_| matches) else {
+        state.source_limiter.record_failure(&source);
         state.login_limiter.record_failure(
             &email,
             state.settings.login_max_failures,
@@ -1322,12 +1334,18 @@ mod tests {
         }
         let entries = limiter.state.lock().unwrap().entries.len();
         assert!(entries <= cap, "{entries}");
-        // 記録の無いメールアドレスは、満杯のあいだ止まる。
-        assert!(limiter.check("new@example.com").is_some());
-        // 数えている途中の記録は消えておらず、次の失敗でロックされる。
-        assert!(limiter.check("victim@example.com").is_none());
-        limiter.record_failure_with_capacity("victim@example.com", 3, lockout, cap);
-        assert!(limiter.check("victim@example.com").is_some());
+        // 記録の無いメールアドレスを、満杯でもまとめて止めない（#190）。
+        assert!(limiter.check("new@example.com").is_none());
+        // 消すのは最後の失敗が古い記録から。
+        limiter.record_failure_with_capacity("a@example.com", 3, lockout, cap);
+        limiter.record_failure_with_capacity("a@example.com", 3, lockout, cap);
+        limiter.record_failure_with_capacity("a@example.com", 3, lockout, cap);
+        assert!(limiter.check("a@example.com").is_some());
+        for i in 10..20 {
+            limiter.record_failure_with_capacity(&format!("x{i}@example.com"), 3, lockout, cap);
+        }
+        // ロック中の記録は、ロックされていない記録より後に消す。
+        assert!(limiter.check("a@example.com").is_some());
     }
 
     #[test]
@@ -1340,6 +1358,5 @@ mod tests {
         let state = limiter.state.lock().unwrap();
         assert!(state.entries.contains_key("new@example.com"));
         assert!(!state.entries.contains_key("old@example.com"));
-        assert!(state.saturated_until.is_none());
     }
 }
