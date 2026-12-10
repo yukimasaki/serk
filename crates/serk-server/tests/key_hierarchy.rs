@@ -134,13 +134,6 @@ impl Client {
         }
     }
 
-    fn master_v1(&self) -> MasterKey {
-        derive_first_stage(PASSWORD, &self.secret_key, &self.kdf)
-            .unwrap()
-            .master_key_v1()
-            .unwrap()
-    }
-
     fn master_v2(&self, params: &MasterKdfParams) -> MasterKey {
         derive_first_stage(PASSWORD, &self.secret_key, &self.kdf)
             .unwrap()
@@ -328,15 +321,20 @@ struct V2 {
 }
 
 async fn v2_account(app: &TestApp, email: &str) -> V2 {
+    // 目標のあるサーバでは、新しいアカウントは第 2 段つき（世代 1）で登録する（ADR 0012 の 7）。
+    // 版 2 は第 2 段の上に置くので、同じパラメータのまま切り替える（Master Key は変わらない）。
     let c = Client::new(email);
-    assert_eq!(register(app, &c, None).await.status, StatusCode::CREATED);
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    assert_eq!(
+        register(app, &c, Some(&params)).await.status,
+        StatusCode::CREATED
+    );
     let token = login(app, &c).await;
-    let v1 = c.master_v1();
-    let (res, vault_key) = create_vault(app, &token, &v1, "a", None).await;
+    let master = c.master_v2(&params);
+    let v1 = master.clone();
+    let (res, vault_key) = create_vault(app, &token, &master, "a", Some(1)).await;
     assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
     let sync = sync_all(app, &token).await;
-    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
-    let master = c.master_v2(&params);
     let account_key = generate_account_key().unwrap();
     let account_key_id = generate_key_id().unwrap();
     let res = post(
@@ -349,7 +347,7 @@ async fn v2_account(app: &TestApp, email: &str) -> V2 {
             &master,
             &account_key,
             &account_key_id,
-            0,
+            1,
             &params,
         ),
     )
@@ -383,21 +381,17 @@ async fn switch_is_refused_until_enabled() {
         pool: pool.clone(),
     };
     let c = Client::new("off@example.com");
-    assert_eq!(register(&app, &c, None).await.status, StatusCode::CREATED);
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    assert_eq!(
+        register(&app, &c, Some(&params)).await.status,
+        StatusCode::CREATED
+    );
     let token = login(&app, &c).await;
     let sync = sync_all(&app, &token).await;
-    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
     let ak = generate_account_key().unwrap();
     let id = generate_key_id().unwrap();
-    let body = hierarchy_body(
-        &sync,
-        &c.master_v1(),
-        &c.master_v2(&params),
-        &ak,
-        &id,
-        0,
-        &params,
-    );
+    let master = c.master_v2(&params);
+    let body = hierarchy_body(&sync, &master, &master, &ak, &id, 1, &params);
     let res = post(&app, &token, "/api/v1/account/key-hierarchy", body.clone()).await;
     assert_eq!(res.status, StatusCode::CONFLICT);
     assert_eq!(res.body["error"], "key_hierarchy_disabled");
@@ -423,7 +417,7 @@ async fn switch_from_v1_to_hierarchy_v2() {
     // 版・Account Key の ID・Master Key で包んだ Account Key が返り、世代は 1 進む
     let state = master_kdf(&app, &a.token).await;
     assert_eq!(state["key_hierarchy"], 2);
-    assert_eq!(state["master_key_generation"], 1);
+    assert_eq!(state["master_key_generation"], 2);
     assert_eq!(state["account_key_id"], a.account_key_id.as_str());
     let wrapped: Envelope = state["wrapped_account_key"]
         .as_str()
@@ -450,7 +444,7 @@ async fn switch_from_v1_to_hierarchy_v2() {
         &a.token,
         "/api/v1/account/key-hierarchy",
         json!({
-            "expected_generation": 1,
+            "expected_generation": 2,
             "master_kdf": master_json(&a.params),
             "account_key_id": other_id,
             "wrapped_account_key":
@@ -469,7 +463,7 @@ async fn vault_writes_check_hierarchy_and_account_key() {
     let a = v2_account(&app, "writes@example.com").await;
 
     // 版 2 を知らない古いクライアント（Master Key でラップし、版を付けない）は断る
-    let (res, _) = create_vault(&app, &a.token, &a.master, "old", Some(1)).await;
+    let (res, _) = create_vault(&app, &a.token, &a.master, "old", Some(2)).await;
     assert_eq!(res.status, StatusCode::CONFLICT);
     assert_eq!(res.body["error"], "key_hierarchy_changed");
 
@@ -514,21 +508,35 @@ async fn v1_switch_waits_for_pending_rotation() {
     let pool = db::connect_in_memory().await.unwrap();
     let app = start(&pool, Some(TARGET)).await;
     let c = Client::new("rot1@example.com");
-    assert_eq!(register(&app, &c, None).await.status, StatusCode::CREATED);
-    let token = login(&app, &c).await;
-    let v1 = c.master_v1();
-    let (res, _) = create_vault(&app, &token, &v1, "a", None).await;
-    assert_eq!(res.status, StatusCode::CREATED);
-    begin_rotation(&app, &token, "a", json!({ "wrapped_key": wrap_vault_key(&v1, "a", 2, &generate_vault_key().unwrap()).unwrap().to_string() })).await;
-    let sync = sync_all(&app, &token).await;
     let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    assert_eq!(
+        register(&app, &c, Some(&params)).await.status,
+        StatusCode::CREATED
+    );
+    let token = login(&app, &c).await;
+    let master = c.master_v2(&params);
+    let (res, _) = create_vault(&app, &token, &master, "a", Some(1)).await;
+    assert_eq!(res.status, StatusCode::CREATED);
+    begin_rotation(
+        &app,
+        &token,
+        "a",
+        json!({
+            "wrapped_key": wrap_vault_key(&master, "a", 2, &generate_vault_key().unwrap())
+                .unwrap()
+                .to_string(),
+            "master_key_generation": 1,
+        }),
+    )
+    .await;
+    let sync = sync_all(&app, &token).await;
     let ak = generate_account_key().unwrap();
     let id = generate_key_id().unwrap();
     let res = post(
         &app,
         &token,
         "/api/v1/account/key-hierarchy",
-        hierarchy_body(&sync, &v1, &c.master_v2(&params), &ak, &id, 0, &params),
+        hierarchy_body(&sync, &master, &master, &ak, &id, 1, &params),
     )
     .await;
     assert_eq!(res.body["error"], "rotation_pending");
@@ -608,7 +616,7 @@ async fn v2_master_change_keeps_vault_wraps_and_pending_rotation() {
         .unwrap()
         .to_string();
     let base = json!({
-        "expected_generation": 1,
+        "expected_generation": 2,
         "master_kdf": master_json(&params),
         "key_hierarchy": 2,
         "account_key_id": a.account_key_id,
@@ -650,7 +658,7 @@ async fn v2_master_change_keeps_vault_wraps_and_pending_rotation() {
     // 保留中のローテーションがあっても切り替えられる（版 2 では照らさない）
     let res = post(&app, &a.token, "/api/v1/account/master-kdf", base).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
-    assert_eq!(res.body["master_key_generation"], 2);
+    assert_eq!(res.body["master_key_generation"], 3);
 
     // Vault のラップは変わらず、新しい Master Key で Account Key を開ける
     let after = sync_all(&app, &a.token).await;
@@ -692,20 +700,23 @@ async fn staged_switch_attempts_do_not_mix() {
     let pool = db::connect_in_memory().await.unwrap();
     let app = start(&pool, Some(TARGET)).await;
     let c = Client::new("stage@example.com");
-    assert_eq!(register(&app, &c, None).await.status, StatusCode::CREATED);
+    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
+    assert_eq!(
+        register(&app, &c, Some(&params)).await.status,
+        StatusCode::CREATED
+    );
     let token = login(&app, &c).await;
-    let v1 = c.master_v1();
-    let (res, vk) = create_vault(&app, &token, &v1, "a", None).await;
+    let master = c.master_v2(&params);
+    let v1 = master.clone();
+    let (res, vk) = create_vault(&app, &token, &v1, "a", Some(1)).await;
     assert_eq!(res.status, StatusCode::CREATED);
     let sync = sync_all(&app, &token).await;
-    let params = MasterKdfParams::generate(core(TARGET)).unwrap();
-    let master = c.master_v2(&params);
     // 2 台の端末が、別の Account Key で同時に預ける
     let attempts: Vec<(AccountKey, String, Value)> = (0..2)
         .map(|_| {
             let ak = generate_account_key().unwrap();
             let id = generate_key_id().unwrap();
-            let body = hierarchy_body(&sync, &v1, &master, &ak, &id, 0, &params);
+            let body = hierarchy_body(&sync, &v1, &master, &ak, &id, 1, &params);
             (ak, id, body)
         })
         .collect();
@@ -768,9 +779,9 @@ async fn v2_password_change_replaces_only_the_account_key_wrap() {
         json!({
             "current_auth_key": a.c.auth_key_b64,
             "new_auth_key": new_auth_key,
-            "expected_generation": 1,
-            "master_kdf": master_json(&params),
-            "key_hierarchy": 2,
+            "expected_generation": 2,
+        "master_kdf": master_json(&params),
+        "key_hierarchy": 2,
             "account_key_id": a.account_key_id,
             "wrapped_account_key":
                 wrap_account_key_with_master(&new_master, &a.account_key_id, &a.account_key)
