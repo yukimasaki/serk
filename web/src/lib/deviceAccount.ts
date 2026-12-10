@@ -77,8 +77,8 @@ const LOCK_NAME = "serk.deviceAccount";
  */
 async function exclusive<T>(fn: () => T, onError: T): Promise<T> {
   const locks = (globalThis.navigator as Navigator | undefined)?.locks;
-  if (!locks) return fn();
   try {
+    if (!locks) return fn();
     return await locks.request(LOCK_NAME, () => fn());
   } catch {
     return onError;

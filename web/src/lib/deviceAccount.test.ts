@@ -12,7 +12,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("deviceAccount", async () => {
+describe("deviceAccount", () => {
   it("保存したメールアドレスと Secret Key を読み、メールアドレスは大文字と小文字を区別しない", async () => {
     expect(await saveDeviceAccount(" User@Example.com ", SECRET)).toBe("saved");
     expect(getDeviceAccount()).toEqual({ email: "User@Example.com" });
