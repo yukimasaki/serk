@@ -12,6 +12,7 @@
 //! トークンを受け取れるのは、ログインした端末が持つ `poll_secret` を出した要求だけ。`poll_secret` と
 //! 承認のコードは SHA-256 だけを保存し、ログにも出さない。
 
+use crate::source::ClientSource;
 use std::time::Duration;
 
 use axum::Json;
@@ -580,19 +581,22 @@ const LOOKUP_RATE_KEY: &str = "approval_lookup";
 /// 照会の枠の窓の長さ。
 const LOOKUP_WINDOW_MS: i64 = 60_000;
 
-/// 承認のコードを照会する前に、サーバ全体の枠を 1 つ取る。1 分の窓の上限に達していれば 429。
+/// 1 つの送り元の、照会の失敗の枠の鍵の前置き（`rate_limits` テーブル。#193）。
+const LOOKUP_SOURCE_PREFIX: &str = "approval_lookup:";
+
+/// 照会の枠を 1 つ取る。窓の上限に達していれば 429。取った窓の始まりを返す。
 ///
 /// 照会で分かるのは端末の名前と時刻だけで、承認にはそのアカウントのパスキーが要る。コードの
 /// 総当たりを遅くするために数える。枠は DB（`rate_limits`）で持ち、照会の前に取るので、同じ DB の
 /// 複数のプロセスでも、並んだ要求でも上限を超えない。コードが見つかったら [`release_lookup`] で
 /// 返すので、数えるのは失敗した照会だけになる。
-async fn reserve_lookup(state: &AppState) -> ApiResult<i64> {
-    let limit = i64::from(state.settings.approval_lookup_failures_per_minute);
+async fn reserve_lookup(state: &AppState, key: &str, limit: u32) -> ApiResult<i64> {
+    let limit = i64::from(limit);
     let mut tx = db::begin_write(&state.pool).await?;
     let now = now_ms();
     let row: Option<(i64, i64)> =
         sqlx::query_as("SELECT window_start, count FROM rate_limits WHERE key = ?")
-            .bind(LOOKUP_RATE_KEY)
+            .bind(key)
             .fetch_optional(&mut *tx)
             .await?;
     let (window_start, count) = match row {
@@ -609,7 +613,7 @@ async fn reserve_lookup(state: &AppState) -> ApiResult<i64> {
         "INSERT INTO rate_limits (key, window_start, count) VALUES (?, ?, ?)
          ON CONFLICT (key) DO UPDATE SET window_start = excluded.window_start, count = excluded.count",
     )
-    .bind(LOOKUP_RATE_KEY)
+    .bind(key)
     .bind(window_start)
     .bind(count + 1)
     .execute(&mut *tx)
@@ -619,11 +623,11 @@ async fn reserve_lookup(state: &AppState) -> ApiResult<i64> {
 }
 
 /// 見つかった照会の枠を返す。枠を取った窓がまだ続いているときだけ減らす（次の窓の失敗を減らさない）。
-async fn release_lookup(state: &AppState, window_start: i64) -> ApiResult<()> {
+async fn release_lookup(state: &AppState, key: &str, window_start: i64) -> ApiResult<()> {
     sqlx::query(
         "UPDATE rate_limits SET count = MAX(count - 1, 0) WHERE key = ? AND window_start = ?",
     )
-    .bind(LOOKUP_RATE_KEY)
+    .bind(key)
     .bind(window_start)
     .execute(&state.pool)
     .await?;
@@ -635,14 +639,45 @@ pub struct CodeRequest {
     pub user_code: String,
 }
 
-/// 承認のコードで保留中のログインを引く（照会）。照会の前にサーバ全体の枠を取り、見つかれば返す。
-/// 無ければ 404（枠を返さないので、失敗として数える）。
-async fn pending_for_lookup(state: &AppState, code: &str) -> ApiResult<PendingRow> {
-    let window = reserve_lookup(state).await?;
+/// 承認のコードで保留中のログインを引く（照会）。照会の前に、送り元ごとの枠と、サーバ全体の枠を
+/// 取り、見つかれば返す。無ければ 404（枠を返さないので、失敗として数える）。
+///
+/// 送り元ごとの枠（`approval_lookup_failures_per_source`）を先に取るので、1 つの送り元が無効な照会を
+/// 続けても、サーバ全体の枠（`approval_lookup_failures_per_minute`）を使い切れず、ほかの利用者の承認を
+/// 止められない（#193）。サーバ全体の枠は、多くの送り元に分けた総当たりを遅くするために残す。
+async fn pending_for_lookup(
+    state: &AppState,
+    source: &ClientSource,
+    code: &str,
+) -> ApiResult<PendingRow> {
+    let per_source = source
+        .0
+        .as_ref()
+        .map(|s| format!("{LOOKUP_SOURCE_PREFIX}{s}"));
+    let source_window = match &per_source {
+        Some(key) => Some(
+            reserve_lookup(
+                state,
+                key,
+                state.settings.approval_lookup_failures_per_source,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let window = reserve_lookup(
+        state,
+        LOOKUP_RATE_KEY,
+        state.settings.approval_lookup_failures_per_minute,
+    )
+    .await?;
     let pending = pending_by_code(&state.pool, code)
         .await?
         .ok_or(ApiError::NotFound)?;
-    release_lookup(state, window).await?;
+    release_lookup(state, LOOKUP_RATE_KEY, window).await?;
+    if let (Some(key), Some(w)) = (&per_source, source_window) {
+        release_lookup(state, key, w).await?;
+    }
     Ok(pending)
 }
 
@@ -675,9 +710,10 @@ pub struct LookupResponse {
 /// 要求のオプションを返す（ログインしていなくても呼べる）。
 pub async fn approval_lookup(
     State(state): State<AppState>,
+    source: ClientSource,
     ApiJson(req): ApiJson<CodeRequest>,
 ) -> ApiResult<SecretJsonResponse<LookupResponse>> {
-    let pending = pending_for_lookup(&state, &req.user_code).await?;
+    let pending = pending_for_lookup(&state, &source, &req.user_code).await?;
     let passkeys = load_passkeys(&state.pool, pending.user_id).await?;
     if passkeys.is_empty() {
         return Err(ApiError::Conflict("no_passkeys"));
@@ -816,9 +852,15 @@ pub async fn approval_deny(
 
 /// 切れた保留中のログインを消す（定期処理）。
 pub async fn purge_expired(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> {
+    let now = now_ms();
+    // 窓の終わった照会の枠（送り元ごとの行が増え続けないように）。
+    sqlx::query("DELETE FROM rate_limits WHERE window_start <= ?")
+        .bind(now.saturating_sub(LOOKUP_WINDOW_MS))
+        .execute(pool)
+        .await?;
     Ok(
         sqlx::query("DELETE FROM pending_logins WHERE expires_at <= ?")
-            .bind(now_ms())
+            .bind(now)
             .execute(pool)
             .await?
             .rows_affected(),

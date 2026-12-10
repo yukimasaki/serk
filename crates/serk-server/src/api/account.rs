@@ -595,6 +595,9 @@ pub async fn switch_master_kdf(
     req.hierarchy().validate()?;
     // Vault の作成・ラップの更新と直列にする（ADR 0012 の 5-1。どれも書き込みのロックを最初に取る）。
     let mut tx = user.begin_write(&state).await?;
+    // 全 Vault のラップを置き換えるので、パスキーのあるアカウントには step-up を求める（盗んだアクセス
+    // トークンだけで、でたらめのラップに置き換えて全データを読めなくさせない。#193、ADR 0015 の 4）。
+    ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     let generation = replace_master_key(
         &state,
         &mut tx,
@@ -965,7 +968,7 @@ pub async fn change_password(
 ///
 /// step-up が要るかは、確定するこの時点のパスキーの数で決める（同じセッションで最初のパスキーの
 /// 登録が並んで確定しても、取りこぼさない。ADR 0016 の 2-5）。
-async fn ensure_step_up_if_passkeys(
+pub(crate) async fn ensure_step_up_if_passkeys(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     user: &AuthUser,
@@ -1193,6 +1196,8 @@ pub async fn switch_key_hierarchy(
     };
     hierarchy.validate()?;
     let mut tx = user.begin_write(&state).await?;
+    // 第 2 段の切り替えと同じく、パスキーのあるアカウントには step-up を求める（#193）。
+    ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
     let generation = replace_master_key(
         &state,
         &mut tx,

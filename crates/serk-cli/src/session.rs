@@ -81,6 +81,9 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
             "サーバにありません（ほかの端末で削除された可能性があります。`serk sync` で取り直してください）",
         ),
         (Some(413), _) => Some("アイテムが大きすぎます"),
+        (Some(403), Some("step_up_required")) => {
+            Some("この操作には、パスキーでの確認が要ります。WebUI で行ってください")
+        }
         _ => None,
     };
     match hint {

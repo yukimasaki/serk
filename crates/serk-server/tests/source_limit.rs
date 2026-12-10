@@ -227,3 +227,80 @@ async fn behind_a_proxy_the_rightmost_forwarded_address_is_the_source() {
         StatusCode::OK
     );
 }
+
+/// 承認のコードの照会の失敗は、送り元ごとに数える。1 つの送り元が無効な照会を続けても、ほかの
+/// 送り元の照会は止まらない（#193）。
+#[tokio::test]
+async fn approval_lookups_are_limited_per_source() {
+    let app = app(Settings {
+        approval_lookup_failures_per_source: 3,
+        ..Settings::for_tests()
+    })
+    .await;
+    let lookup = json!({ "user_code": "AAAA-AAAA" });
+    for _ in 0..3 {
+        assert_eq!(
+            post(
+                &app,
+                "203.0.113.7",
+                "/api/v1/auth/login/approvals/lookup",
+                lookup.clone(),
+                None
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        post(
+            &app,
+            "203.0.113.7",
+            "/api/v1/auth/login/approvals/lookup",
+            lookup.clone(),
+            None
+        )
+        .await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // 別の送り元は、まだ照会できる（サーバ全体の枠を使い切っていない）。
+    assert_eq!(
+        post(
+            &app,
+            "198.51.100.20",
+            "/api/v1/auth/login/approvals/lookup",
+            lookup,
+            None
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// 制御文字や書式文字を含むメールアドレスは登録できない（#193）。
+#[tokio::test]
+async fn emails_with_control_characters_are_refused() {
+    let app = app(Settings::for_tests()).await;
+    for email in [
+        "a\u{1b}[31m@example.com",
+        "a\u{202e}b@example.com",
+        "a@b@example.com",
+    ] {
+        let mut a = account("x@example.com");
+        a.email = email.to_owned();
+        let body = json!({
+            "email": a.email,
+            "kdf": {
+                "memory_kib": a.kdf.memory_kib,
+                "iterations": a.kdf.iterations,
+                "parallelism": a.kdf.parallelism,
+                "salt": URL_SAFE_NO_PAD.encode(&a.kdf.salt),
+            },
+            "auth_key": a.auth_key_b64,
+        });
+        assert_eq!(
+            post(&app, "192.0.2.10", "/api/v1/auth/register", body, None).await,
+            StatusCode::BAD_REQUEST,
+            "{email:?}"
+        );
+    }
+}

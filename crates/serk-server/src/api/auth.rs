@@ -137,11 +137,20 @@ impl MasterKdfDto {
 
 pub fn normalize_email(email: &str) -> ApiResult<String> {
     let email = email.trim().to_lowercase();
+    // 制御文字（端末のエスケープシーケンス）と、表示の向きや幅を変える書式文字は断る。管理者の
+    // サブコマンドが端末に出し、パスキーの認証器の画面にも出るため（#193）。
+    let invisible = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
     let valid = email.len() <= 254
-        && email
-            .split_once('@')
-            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
-        && !email.chars().any(char::is_whitespace);
+        && email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.contains('@')
+                && domain.split('.').all(|label| !label.is_empty())
+        })
+        && !email.chars().any(|c| c.is_whitespace() || invisible(c));
     if valid {
         Ok(email)
     } else {
@@ -1305,7 +1314,19 @@ mod tests {
             normalize_email("  Alice@Example.COM ").ok().as_deref(),
             Some("alice@example.com")
         );
-        for bad in ["", "alice", "@example.com", "alice@", "a b@example.com"] {
+        for bad in [
+            "",
+            "alice",
+            "@example.com",
+            "alice@",
+            "a b@example.com",
+            "a\u{1b}[31m@example.com",
+            "a\u{0}b@example.com",
+            "a\u{202e}b@example.com",
+            "a@b@example.com",
+            "a@example..com",
+            "a@.example.com",
+        ] {
             assert!(normalize_email(bad).is_err(), "{bad}");
         }
     }
