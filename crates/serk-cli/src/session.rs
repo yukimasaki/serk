@@ -19,7 +19,10 @@ use serk_core::{FirstStage, MasterKdfParams, MasterKey, SecretKey, SymmetricKey}
 use zeroize::Zeroizing;
 
 use crate::agent::{self, AgentError, Caller, Link};
-use crate::api::{ApiError, Authed, Client, MasterKdfState, VaultRewrap, normalize_server};
+use crate::api::{
+    ApiError, Authed, Client, LoginOutcome, MasterKdfState, PendingLogin, PollOutcome, VaultRewrap,
+    normalize_server,
+};
 use crate::keyring;
 use crate::keys::{self, Keys, LocalKeys};
 use crate::masterkdf::{self, Masters};
@@ -451,6 +454,8 @@ pub struct LoginArgs {
     pub device_name: Option<String>,
     pub no_agent: bool,
     pub timeout: u64,
+    /// 2 段階認証を、パスキーの代わりに復旧コードで通す（`--recovery-code`）。
+    pub recovery_code: bool,
 }
 
 fn choose_mode(no_agent: bool) -> Mode {
@@ -656,9 +661,14 @@ pub(crate) fn finish_login(
     args: &LoginArgs,
 ) -> anyhow::Result<()> {
     let device = device_name(args.device_name.clone());
-    let session = client
-        .login(&email, &auth_key_b64(&first)?, &device)
-        .map_err(api_error)?;
+    let session = sign_in(
+        ctx,
+        client,
+        &email,
+        &auth_key_b64(&first)?,
+        &device,
+        args.recovery_code,
+    )?;
     // 以前のセッションが残っていれば失効させる（ベストエフォート）。
     if let (Ok(Some(_)), Ok(Some(old))) = (ctx.home.load_session(), ctx.home.load_account()) {
         let _ = with_api(&ctx.home, &old, |api| api.logout());
@@ -1521,12 +1531,123 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Auth Key でログインする。パスキーを登録したアカウントなら、2 つ目の要素を終えてからセッションを
+/// 返す（ADR 0015 の 3-2）。承認の URL とコードを出し、ブラウザで開いて、承認されるまで問い合わせる。
+/// `recovery_code` か、サーバにパスキーの設定が無いときは、復旧コードを端末で聞く（引数では受け取らない）。
+fn sign_in(
+    ctx: &Ctx,
+    client: &Client,
+    email: &str,
+    auth_key: &str,
+    device: &str,
+    recovery_code: bool,
+) -> anyhow::Result<crate::state::Session> {
+    let pending = match client.login(email, auth_key, device).map_err(api_error)? {
+        LoginOutcome::Signed(session) => return Ok(session),
+        LoginOutcome::SecondFactor(pending) => pending,
+    };
+    let uri = match &pending.verification_uri_complete {
+        Some(uri) if !recovery_code => uri,
+        _ => {
+            let code = ctx.prompter.hidden("復旧コード: ")?;
+            return client
+                .recovery_login(&pending, code.trim())
+                .map_err(second_factor_error);
+        }
+    };
+    println!("承認の URL: {}", uri.as_str());
+    println!("コード: {}", pending.user_code.as_str());
+    open_browser(uri);
+    eprintln!("承認を待っています…");
+    wait_for_approval(client, &pending)
+}
+
+const LOGIN_EXPIRED: &str =
+    "ログインが拒否されたか、有効期限が切れました。もう一度 `serk login` を実行してください";
+
+/// 承認されるまで、サーバの間隔を守って問い合わせる。`slow_down` なら間隔を 5 秒延ばす（RFC 8628 の
+/// 3.5）。拒否・期限切れなら止める。Ctrl+C で止めたら、保留中のログインはサーバで期限切れになる。
+fn wait_for_approval(
+    client: &Client,
+    pending: &PendingLogin,
+) -> anyhow::Result<crate::state::Session> {
+    let mut interval = std::time::Duration::from_secs(pending.interval.max(1));
+    loop {
+        anyhow::ensure!(crate::api::now_ms() < pending.expires_at, LOGIN_EXPIRED);
+        pause(interval);
+        match client.poll_login(pending) {
+            Ok(PollOutcome::Pending) => {}
+            Ok(PollOutcome::SlowDown) => interval += std::time::Duration::from_secs(5),
+            Ok(PollOutcome::Approved(session)) => return Ok(session),
+            Err(e) => return Err(second_factor_error(e)),
+        }
+    }
+}
+
+/// 2 つ目の要素の API の失敗を、利用者に見せる文にする（コードやトークンは入れない）。
+fn second_factor_error(e: ApiError) -> anyhow::Error {
+    let hint = match (e.status(), e.code()) {
+        (Some(410), _) => LOGIN_EXPIRED,
+        (Some(403), Some("second_factor_failed")) => "復旧コードが正しくありません",
+        (Some(429), _) => "2 段階認証の失敗が続いたため、しばらくログインできません",
+        _ => return api_error(e),
+    };
+    anyhow::Error::new(e).context(hint)
+}
+
+/// 問い合わせのあいだ待つ（テストでは差し替える）。
+#[cfg(not(test))]
+fn pause(d: std::time::Duration) {
+    std::thread::sleep(d);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テストで、問い合わせのあいだの待ちの代わりに呼ぶ関数（待った時間を記録し、承認などを起こす）。
+    pub(crate) static PAUSE: std::cell::RefCell<Box<dyn FnMut(std::time::Duration)>> =
+        std::cell::RefCell::new(Box::new(|_| {}));
+}
+
+#[cfg(test)]
+fn pause(d: std::time::Duration) {
+    PAUSE.with(|p| (p.borrow_mut())(d));
+}
+
+/// 承認の画面をブラウザで開く（開けなければ何もしない。URL は表示してある）。
+#[cfg(not(test))]
+fn open_browser(url: &str) {
+    use std::process::{Command, Stdio};
+    let mut cmd = if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(windows) {
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        Command::new("xdg-open")
+    };
+    let _ = cmd
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(test)]
+fn open_browser(_url: &str) {}
+
 /// サーバにログインし直して資格を確かめ、新しいセッションに入れ替える。
 fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyhow::Result<()> {
     let client = Client::new(&account.server);
-    let session = client
-        .login(&account.email, &auth_key_b64(first)?, &account.device_name)
-        .map_err(api_error)?;
+    let session = sign_in(
+        ctx,
+        &client,
+        &account.email,
+        &auth_key_b64(first)?,
+        &account.device_name,
+        false,
+    )?;
     let _ = with_api(&ctx.home, account, |api| api.logout());
     ctx.home.save_session(&session)
 }

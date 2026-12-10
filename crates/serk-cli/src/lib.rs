@@ -37,6 +37,8 @@ mod flow_tests;
 #[cfg(test)]
 mod kdf_tests;
 #[cfg(test)]
+mod second_factor_tests;
+#[cfg(test)]
 mod testing;
 
 use std::io::Write;
@@ -128,6 +130,9 @@ pub struct LoginOpts {
     /// 鍵束で解錠したときの有効時間（秒）。
     #[arg(long, default_value_t = DEFAULT_UNLOCK_SECS)]
     pub timeout: u64,
+    /// 2 段階認証を、パスキーの代わりに復旧コードで通す（コードは端末で聞く）。
+    #[arg(long)]
+    pub recovery_code: bool,
 }
 
 #[derive(Debug, Args)]
@@ -500,6 +505,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         device_name: o.device_name,
         no_agent: o.no_agent,
         timeout: o.timeout,
+        recovery_code: o.recovery_code,
     };
     match cli.command {
         Command::Register(o) => session::register(&ctx, login(o))?,
