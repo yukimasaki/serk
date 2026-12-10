@@ -2232,38 +2232,115 @@ pub(crate) fn purge_steps(
 }
 
 /// `serk status`。
-pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
+/// `serk status` で見せる状態。文と JSON の両方をここから出す。
+pub(crate) struct StatusView {
+    account: Account,
+    session: bool,
+    unlock: UnlockState,
+    vaults: usize,
+    items: usize,
+    cursor: i64,
+}
+
+enum UnlockState {
+    Keyring { unlocked: bool },
+    Agent(Result<agent::Status, AgentError>),
+}
+
+/// ログインしていなければ `None`。
+pub(crate) fn status_view(ctx: &Ctx) -> anyhow::Result<Option<StatusView>> {
     let Some(account) = ctx.home.load_account()? else {
+        return Ok(None);
+    };
+    let cache = ctx.home.load_cache()?;
+    let session = ctx.home.load_session()?.is_some();
+    let unlock = match account.mode {
+        Mode::Keyring => UnlockState::Keyring {
+            unlocked: keyring::get(&keyring::name(&account.tag, MASTER))?.is_some(),
+        },
+        Mode::Agent => UnlockState::Agent(link_for(ctx, &account)?.status()),
+    };
+    Ok(Some(StatusView {
+        session,
+        unlock,
+        vaults: cache.vaults.len(),
+        items: cache.items.values().map(|m| m.len()).sum(),
+        cursor: cache.cursor,
+        account,
+    }))
+}
+
+/// `serk status --json` の形。ログインしていなければ `{"logged_in": false}` だけ。
+pub(crate) fn status_json(view: Option<&StatusView>) -> serde_json::Value {
+    let Some(v) = view else {
+        return serde_json::json!({ "logged_in": false });
+    };
+    let (method, unlocked, policy, agent_error) = match &v.unlock {
+        UnlockState::Keyring { unlocked } => ("keyring", Some(*unlocked), None, None),
+        UnlockState::Agent(Ok(s)) => (
+            "agent",
+            Some(!s.locked),
+            Some(match s.policy_trusted {
+                Some(true) => "approved",
+                Some(false) => "unapproved",
+                None => "unknown",
+            }),
+            None,
+        ),
+        UnlockState::Agent(Err(e)) => ("agent", None, None, Some(e.to_string())),
+    };
+    serde_json::json!({
+        "logged_in": true,
+        "server": v.account.server,
+        "email": v.account.email,
+        "session": v.session,
+        "unlock_method": method,
+        "unlocked": unlocked,
+        "policy": policy,
+        "agent_error": agent_error,
+        "cache": {
+            "vaults": v.vaults,
+            "items": v.items,
+            "cursor": v.cursor,
+        },
+    })
+}
+
+pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
+    let view = status_view(ctx)?;
+    if json {
+        println!("{}", status_json(view.as_ref()));
+        return Ok(());
+    }
+    let Some(view) = view else {
         println!("ログインしていません。");
         return Ok(());
     };
-    let cache = ctx.home.load_cache()?;
-    println!("サーバ:       {}", account.server);
-    println!("アカウント:   {}", account.email);
+    println!("サーバ:       {}", view.account.server);
+    println!("アカウント:   {}", view.account.email);
     println!(
         "セッション:   {}",
-        if ctx.home.load_session()?.is_some() {
+        if view.session {
             "あり"
         } else {
             "なし（`serk login`）"
         }
     );
-    match account.mode {
-        Mode::Keyring => {
-            let unlocked = keyring::get(&keyring::name(&account.tag, MASTER))?.is_some();
+    match &view.unlock {
+        UnlockState::Keyring { unlocked } => {
             println!("解錠の方式:   この端末の鍵束（Linux）");
             println!(
                 "状態:         {}",
-                if unlocked {
+                if *unlocked {
                     "解錠中"
                 } else {
                     "ロック中"
                 }
             );
         }
-        Mode::Agent => {
+        UnlockState::Agent(status) => {
             println!("解錠の方式:   Windows のエージェント");
-            match link_for(ctx, &account)?.status() {
+            match status {
                 Ok(s) => {
                     println!(
                         "状態:         {}",
@@ -2288,9 +2365,7 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
     }
     println!(
         "キャッシュ:   Vault {} 個・アイテム {} 件（カーソル {}）",
-        cache.vaults.len(),
-        cache.items.values().map(|m| m.len()).sum::<usize>(),
-        cache.cursor
+        view.vaults, view.items, view.cursor
     );
     Ok(())
 }
