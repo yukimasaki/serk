@@ -180,10 +180,20 @@ pub(crate) fn revoked_notice(reason: RevokedReason, at: i64) -> String {
 /// ログインでパスワードを聞く前に、同じサーバの前のセッションを確かめる。失効させられていれば、その理由を
 /// 出す（[`with_api`] が出し、セッションを消す）。ほかの失敗は、ログインを止めない。
 fn check_previous_session(home: &Home, server: &str) {
-    if let (Ok(Some(_)), Ok(Some(old))) = (home.load_session(), home.load_account()) {
-        if old.server == server {
-            let _ = with_api(home, &old, |api| api.account());
-        }
+    let (Ok(Some(session)), Ok(Some(old))) = (home.load_session(), home.load_account()) else {
+        return;
+    };
+    if old.server != server {
+        return;
+    }
+    if session.refresh_expires_at > crate::api::now_ms() {
+        let _ = with_api(home, &old, |api| api.account());
+        return;
+    }
+    // 手元では期限が切れていても、サーバは失効の理由を保持している（[`Client::revocation_of_expired`]）。
+    if let Some((reason, at)) = Client::new(server).revocation_of_expired(&session) {
+        notify(&revoked_notice(reason, at));
+        let _ = home.remove_session_if(&session.session_id);
     }
 }
 

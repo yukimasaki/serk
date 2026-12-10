@@ -127,6 +127,20 @@ export function parseRevocations(value: unknown): PendingRevocation[] {
       typeof r.addedAt === "number",
   );
 }
+/** サーバが拡張用のセッションを失効させた理由（401 `session_revoked`）。ログインし直すまで残す（ADR 0018 の 6）。 */
+export const LOCAL_REVOKED = "revoked";
+
+export type StoredRevoked = { serverUrl: string; reason: "recovery" | "password_changed"; at: number };
+
+export function parseRevoked(value: unknown): StoredRevoked | null {
+  if (typeof value !== "object" || value === null) return null;
+  const v = value as Record<string, unknown>;
+  if (typeof v.serverUrl !== "string") return null;
+  if (v.reason !== "recovery" && v.reason !== "password_changed") return null;
+  if (typeof v.at !== "number" || !Number.isSafeInteger(v.at) || v.at < 0 || v.at > 8_640_000_000_000_000) return null;
+  return { serverUrl: v.serverUrl, reason: v.reason, at: v.at };
+}
+
 export const SESSION_UNLOCK = "unlock";
 export const SESSION_ACCESS_TOKEN = "accessToken";
 /** 最後に操作した時刻（ミリ秒）。ロックの期限は、これと設定の分数で決める。 */

@@ -436,3 +436,38 @@ fn login_explains_a_revoked_session_before_asking_the_password() {
     );
     assert!(f.home.load_session().unwrap().is_none());
 }
+
+/// 1 回目のレビューの P2：手元でリフレッシュトークンの期限も切れていても、サーバが保持する失効の理由を出す。
+#[test]
+fn login_explains_a_revoked_session_whose_tokens_expired_locally() {
+    let Some(f) = fixture() else { return };
+    let mut s = f.home.load_session().unwrap().unwrap();
+    s.access_expires_at = 0;
+    s.refresh_expires_at = 0;
+    f.home.save_session(&s).unwrap();
+    revoke_sessions(&f, "recovery");
+    take_notices();
+    let prompter = Scripted::new(&[]);
+    let ctx = f.ctx(prompter.clone());
+    session::login(
+        &ctx,
+        session::LoginArgs {
+            server: f.server.url.clone(),
+            email: Some(EMAIL.into()),
+            device_name: None,
+            no_agent: true,
+            timeout: 300,
+            recovery_code: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(prompter.asked.borrow().len(), 1);
+    assert_eq!(
+        take_notices(),
+        vec![
+            "2026-01-02 03:04:05 UTC に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。"
+                .to_owned()
+        ]
+    );
+    assert!(f.home.load_session().unwrap().is_none());
+}

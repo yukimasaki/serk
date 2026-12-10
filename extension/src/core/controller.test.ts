@@ -1328,3 +1328,55 @@ describe("復旧キーでの再設定（ADR 0018 の 6）", () => {
     expect(c.view().notices).toEqual([notice]);
   });
 });
+
+describe("復旧キーでの再設定（1 回目のレビューの指摘）", () => {
+  const AT = 1_767_323_045_000;
+
+  it("常駐エージェントにつなぐ形でも、解錠を待たずにログインのときに知らせる", async () => {
+    server.accountApi = true;
+    server.user(EMAIL).recoveryUsedAt = AT;
+    platform.connectNative = new FakeAgent(
+      { locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [loginVault().id] },
+      seeded.vaultKeys,
+    ).connect;
+    const c = new Controller(platform);
+    const login = await call(c, loginRequest({ reselect: false }));
+    expect(login.view.status).toBe("locked");
+    expect(login.view.notices).toEqual([recoveryNotice({ at: AT, device: null })]);
+    expect(platform.local.read(`recoveryNotice:${BASE}|${server.user(EMAIL).accountId}`)).toBe(AT);
+  });
+
+  it("裏で受け取った失効の理由は、service worker が止まっても次に開いたときに出し、ログインし直したら消す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "recovery", at: AT };
+    await call(c, { type: "sync" });
+    // 別の service worker（止まって起き直した）。
+    const restarted = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    const res = await call(restarted, { type: "getState" });
+    expect(res.view.status).toBe("needsLogin");
+    expect(res.view.notices).toEqual([revokedNotice({ reason: "recovery", at: AT })]);
+
+    const again = await call(restarted, loginRequest({ secretKey: null, reselect: false }));
+    expect(again.view.status).toBe("unlocked");
+    expect(platform.local.read("revoked")).toBeUndefined();
+    const later = await call(new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock)), { type: "getState" });
+    expect(later.view.notices).toEqual([]);
+  });
+
+  it("ロック中にポップアップを開いたら、パスワードを聞く前にセッションの失効を確かめる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "password_changed", at: AT };
+    await call(c, { type: "getState" });
+    // 確かめは裏で走る。終わるまで読み直す（ポップアップと同じ）。
+    let view = c.view();
+    for (let i = 0; i < 50 && view.syncing; i++) {
+      await new Promise((r) => setTimeout(r, 0));
+      view = c.view();
+    }
+    expect(view.status).toBe("needsLogin");
+    expect(view.notices).toEqual([revokedNotice({ reason: "password_changed", at: AT })]);
+  });
+});
