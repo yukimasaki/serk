@@ -273,9 +273,14 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
               )}
             </div>
           </div>
-          {/* 長い 1 文はこの中だけでスクロールするので、キーボードでもスクロールできるようにフォーカスを取れる
-              ようにする（スクロールの領域を自動で Tab の順に入れない WebView2 のため） */}
-          <p id="approval-sentence" className="approval-say" tabIndex={0} data-scroll="">
+          {/* 拡張の解錠の長い Vault の一覧はこの中だけでスクロールするので、キーボードでもスクロールできるように
+              フォーカスを取れるようにする（スクロールの領域を自動で Tab の順に入れない WebView2 のため） */}
+          <p
+            id="approval-sentence"
+            className={cn("approval-say", shape.fingerprint !== null && "approval-say-list")}
+            tabIndex={0}
+            data-scroll=""
+          >
             {shape.sentence.map((s, i) =>
               s.mark ? (
                 <mark key={i}>{s.text}</mark>

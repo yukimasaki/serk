@@ -32,6 +32,7 @@ describe("screenOf", () => {
     expect(s.details).toEqual([
       { label: "呼び出し元", value: "pid 31337 / serk read dev/github-token", tag: "declared", code: true },
       { label: "理由", value: "GitHub の API の動作確認", tag: "declared" },
+      { label: "アイテム", value: "0f8c2d1e", code: true },
       { label: "ポリシー", value: "未承認", code: false },
       { label: "接続元", value: "pid 4242", tag: "verified" },
     ]);
@@ -56,7 +57,7 @@ describe("screenOf", () => {
     expect(s.scope).toBe(
       "［5 分間承認］を選ぶと: この Vault の読み取り（ほかの接続からの要求にも適用）",
     );
-    expect(s.details.map((r) => r.label)).toEqual(["呼び出し元", "理由", "接続元"]);
+    expect(s.details.map((r) => r.label)).toEqual(["呼び出し元", "理由", "アイテム", "接続元"]);
   });
 
   it("鍵の保存：見出しは操作の名前、操作の行は［詳細］に残す", () => {
@@ -105,6 +106,8 @@ describe("screenOf", () => {
     expect(forget.details.map((r) => r.label)).toEqual([
       "呼び出し元",
       "理由",
+      "承認が要る Vault",
+      "鍵",
       "操作",
       "接続元",
     ]);

@@ -235,18 +235,21 @@
   }
 
   /* 何が起きるかの 1 文 */
-  /* 長い 1 文（渡す Vault が多いなど）は、見出しとボタンを押し出さず、この中だけをスクロールする */
   .approval-say {
     flex-shrink: 0;
-    max-height: 66px;
-    overflow-y: auto;
-    scrollbar-width: thin;
     margin: 10px 0 0;
     color: var(--md-sys-color-on-surface-variant);
     font-size: 14.5px;
     line-height: 22px;
     text-align: center;
     overflow-wrap: anywhere;
+  }
+
+  /* 拡張の解錠で渡す Vault が多いときは、見出しとボタンを押し出さず、この中だけをスクロールする（件数は先頭） */
+  .approval-say-list {
+    max-height: 66px;
+    overflow-y: auto;
+    scrollbar-width: thin;
   }
 
   .approval-say:focus {

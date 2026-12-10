@@ -153,11 +153,8 @@ export function screenOf(view: ShowView): Screen {
             : [{ text: ` の${what}を要求しています` }]),
       ],
       fingerprint: null,
-      details: details(
-        fields,
-        [...skip, ...(item !== undefined ? [item.label] : []), ...(item === undefined && key !== undefined && what.startsWith("鍵の") ? ["鍵"] : [])],
-        ["アイテム", "鍵"],
-      ),
+      // アイテムと鍵の ID は、1 文に出したうえで［詳細］にも残す
+      details: details(fields, skip, ["アイテム", "鍵"]),
       scope,
       notice: null,
     };
@@ -189,8 +186,8 @@ export function screenOf(view: ShowView): Screen {
       fingerprint: null,
       details: details(
         fields,
-        ["端末鍵の ID", "対象", "鍵", ...(op !== undefined && what.endsWith(op) ? ["操作"] : [])],
-        [],
+        [...(op !== undefined && what.endsWith(op) ? ["操作"] : [])],
+        ["端末鍵の ID", "鍵"],
       ),
       scope,
       notice: null,
@@ -218,7 +215,7 @@ export function screenOf(view: ShowView): Screen {
         { text: "の削除を要求しています" },
       ],
       fingerprint: null,
-      details: details(fields, ["消す鍵の数", "承認が要る Vault", "鍵"], []),
+      details: details(fields, ["消す鍵の数"], ["鍵"]),
       scope,
       notice: guarded !== undefined ? `承認が要る Vault: ${guarded}` : null,
     };
