@@ -163,6 +163,8 @@ function LoginForm({
    */
   const [pinned, setPinned] = useState<string | null>(() => (showForm ? null : (saved?.email ?? null)));
   const quick = pinned !== null;
+  /** 表示中のアカウントの Secret Key が今も保存されているか（ほかのタブで消されたら、同じアカウントのまま入力させる）。 */
+  const keySaved = pinned !== null && isDeviceAccount(saved, pinned);
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [remember, setRemember] = useState(false);
@@ -178,7 +180,7 @@ function LoginForm({
     try {
       await loadWasm();
       const loginEmail = pinned ?? email.trim();
-      const key = pinned !== null ? savedSecretKey(pinned) : secretKey;
+      const key = keySaved ? savedSecretKey(pinned) : secretKey;
       if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
       const session = await VaultSession.login(api, loginEmail, password, key);
@@ -232,9 +234,9 @@ function LoginForm({
         <EmailInput value={email} onChange={onEmailChange} />
       )}
       <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
+      {!keySaved && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
       {!quick && (
         <>
-          <SecretKeyInput value={secretKey} onChange={setSecretKey} />
           <label htmlFor={rememberId} className="flex cursor-pointer items-center gap-4 py-2 pl-[11px] text-body-large">
             <Checkbox
               id={rememberId}
@@ -258,9 +260,11 @@ function LoginForm({
                 <Button type="button" variant="text" disabled={busy} onClick={switchAccount}>
                   別のアカウントでログイン
                 </Button>
-                <Button type="button" variant="text" disabled={busy} onClick={forgetSaved}>
-                  この端末から削除
-                </Button>
+                {keySaved && (
+                  <Button type="button" variant="text" disabled={busy} onClick={forgetSaved}>
+                    この端末から削除
+                  </Button>
+                )}
               </>
             )}
             {saved !== null && !quick && (

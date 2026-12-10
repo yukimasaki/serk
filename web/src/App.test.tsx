@@ -256,6 +256,30 @@ describe("App", () => {
     expect(screen.queryByRole("button", { name: "戻る" })).not.toBeInTheDocument();
   });
 
+  it("表示中のアカウントの保存がほかのタブで消されたら、同じアカウントのまま Secret Key を入力させる", async () => {
+    const secretKey = await registerAndLogin();
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    const { saveDeviceAccount } = await import("./lib/deviceAccount");
+    act(() => {
+      saveDeviceAccount("user@example.com", secretKey);
+    });
+    cleanup();
+    render(<App />);
+    await screen.findByRole("heading", { name: "ログイン" });
+    expect(screen.queryByLabelText("Secret Key")).not.toBeInTheDocument();
+    act(() => {
+      localStorage.removeItem("serk.deviceAccount");
+      window.dispatchEvent(new StorageEvent("storage", { key: "serk.deviceAccount" }));
+    });
+    expect(screen.getByText("user@example.com")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "この端末から削除" })).not.toBeInTheDocument();
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByRole("button", { name: "新規 Vault" });
+  });
+
   it("入力中のログインの画面は、ほかのタブで保存しても入力欄を切り替えない", async () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));

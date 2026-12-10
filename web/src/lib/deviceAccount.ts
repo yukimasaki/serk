@@ -127,9 +127,13 @@ export function saveDeviceAccount(email: string, secretKeyText: string): boolean
  */
 export function forgetDeviceAccount(email: string): "removed" | "changed" | "failed" {
   try {
-    if (!isDeviceAccount(getDeviceAccount(), email)) return "changed";
     const s = storage();
     if (!s) return "failed";
+    // 読み取りの失敗（例外）は `failed`。読めて違うアカウントなら、ほかのタブで保存が変わった。
+    const stored = parse(s.getItem(STORAGE_KEY));
+    const same = stored !== null && stored.email.toLowerCase() === email.trim().toLowerCase();
+    if (stored) stored.secretKey.fill(0);
+    if (!same) return "changed";
     s.removeItem(STORAGE_KEY);
     return s.getItem(STORAGE_KEY) === null ? "removed" : "failed";
   } catch {

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetDeviceAccount, getDeviceAccount, isDeviceAccount, saveDeviceAccount, savedSecretKey } from "./deviceAccount";
 
 const KEY = "serk.deviceAccount";
@@ -6,6 +6,10 @@ const SECRET = "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-A";
 
 beforeEach(() => {
   localStorage.clear();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe("deviceAccount", () => {
@@ -39,5 +43,13 @@ describe("deviceAccount", () => {
     expect(forgetDeviceAccount("USER@example.com")).toBe("removed");
     expect(localStorage.getItem(KEY)).toBeNull();
     expect(getDeviceAccount()).toBeNull();
+  });
+
+  it("保存を読み取れなければ、削除できなかったと返す（ほかのタブで変わったとは扱わない）", () => {
+    saveDeviceAccount("user@example.com", SECRET);
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+    expect(forgetDeviceAccount("user@example.com")).toBe("failed");
   });
 });
