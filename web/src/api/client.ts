@@ -157,6 +157,14 @@ export type ApiClientOptions = {
   onTokens?: (tokens: SessionTokens | null) => void;
 };
 
+/** サーバの応答の形が、期待したものと違う（プロキシのエラーの画面など）。 */
+export class MalformedResponseError extends Error {
+  constructor(what: string) {
+    super(`サーバの応答（${what}）の形が違います`);
+    this.name = "MalformedResponseError";
+  }
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -353,11 +361,27 @@ export class ApiClient {
    */
   async registrationParams(signal?: AbortSignal): Promise<KdfCost | null> {
     try {
-      const res = await this.request<{ master_kdf_target: KdfCost | null }>("GET", "/auth/registration-params", {
+      const res = await this.request<unknown>("GET", "/auth/registration-params", {
         anonymous: true,
         signal,
       });
-      return res.master_kdf_target ?? null;
+      // 200 でも、目標（明示の `null` か、コストの形）が入っていなければ、登録できると確かめられたとは
+      // みなさない（プロキシが HTML を返したときなど。本文は空のオブジェクトとして読まれる）。
+      const target =
+        typeof res === "object" && res !== null && "master_kdf_target" in res
+          ? (res as { master_kdf_target: unknown }).master_kdf_target
+          : undefined;
+      if (target === null) return null;
+      if (
+        typeof target === "object" &&
+        target !== null &&
+        ["memory_kib", "iterations", "parallelism"].every((k) =>
+          Number.isInteger((target as Record<string, unknown>)[k]),
+        )
+      ) {
+        return target as KdfCost;
+      }
+      throw new MalformedResponseError("registration-params");
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) return null;
       throw err;

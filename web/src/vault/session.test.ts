@@ -1270,3 +1270,20 @@ describe("checkSignupsOpen", () => {
     await expect(checkSignupsOpen(closed)).rejects.toMatchObject({ status: 403, code: "registration_closed" });
   });
 });
+
+describe("registrationParams の応答の形", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("200 でも目標が入っていなければ、登録できると確かめられたとみなさない", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response("<html>maintenance</html>", { status: 200 })));
+    const err = await checkSignupsOpen(new ApiClient()).catch((e: unknown) => e);
+    expect(describeAuthError(err)).toContain("想定しない応答");
+  });
+
+  it("明示の null は第 2 段なし", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(JSON.stringify({ master_kdf_target: null }), { status: 200 })));
+    await expect(new ApiClient().registrationParams()).resolves.toBeNull();
+  });
+});

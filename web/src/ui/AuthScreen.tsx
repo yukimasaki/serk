@@ -315,7 +315,7 @@ function RegisterFlow({
 
   if (signups === "checking" && !secretKey) {
     return (
-      <section className={formClass} aria-labelledby={titleId} aria-busy="true">
+      <section className={formClass} aria-labelledby={titleId}>
         <FormTitle id={titleId}>アカウントを作成</FormTitle>
         {messages}
         <p role="status" className="text-body-large text-on-surface-variant">

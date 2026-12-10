@@ -16,6 +16,7 @@
 import {
   ApiClient,
   ApiError,
+  MalformedResponseError,
   type KdfParams,
   type MasterKdf,
   type RotationPiece,
@@ -181,6 +182,7 @@ export function describeAuthError(err: unknown): string {
     }
   }
   if (err instanceof TypeError) return "サーバに接続できません。";
+  if (err instanceof MalformedResponseError) return "サーバから想定しない応答が返りました。しばらくしてからやり直してください。";
   return "エラーが発生しました。";
 }
 
