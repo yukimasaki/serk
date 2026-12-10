@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/m3e/button";
 import { Checkbox } from "@/components/m3e/checkbox";
 import { Alert } from "@/components/m3e/alert";
@@ -74,6 +74,32 @@ export function RecoveryKeySettings({ session, refresh, focus, onRelogin }: {
     setError(null);
     setRelogin(false);
   };
+
+  const leavePage = useEffectEvent(() => {
+    if (!modal && !session.hasRecoverySetup) return;
+    op.current?.abort();
+    op.current = null;
+    dialog.current?.close();
+    session.discardRecoverySetup();
+    wipeForm();
+    setStored(false);
+    setBusy(false);
+    setPrinting(false);
+    setModal(null);
+    setReload((n) => n + 1);
+  });
+  useEffect(() => {
+    const onPageHide = () => leavePage();
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) leavePage();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, []);
 
   const close = () => {
     if (busy || printing || modal?.kind === "draft") return;

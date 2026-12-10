@@ -1,36 +1,36 @@
-import { z } from "zod";
+import * as z from "zod/mini";
 import { ApiError, MalformedResponseError, type ApiClient, type MasterKdf } from "./client";
 import type { CredentialBody, ServerRequestOptions } from "../lib/webauthn";
 
-const keyId = z.string().regex(/^[0-9a-f]{32}$/);
-const millis = z.int().nonnegative().max(8_640_000_000_000_000);
-const cost = z.object({ memory_kib: z.int().positive(), iterations: z.int().positive(), parallelism: z.int().positive() });
+const keyId = z.string().check(z.regex(/^[0-9a-f]{32}$/));
+const millis = z.int().check(z.nonnegative(), z.maximum(8_640_000_000_000_000));
+const cost = z.object({ memory_kib: z.int().check(z.positive()), iterations: z.int().check(z.positive()), parallelism: z.int().check(z.positive()) });
 const params = z.object({
-  master_key_generation: z.int().nonnegative(),
-  master_kdf_target: cost.nullable(),
-  master_kdf_cost: cost.nullable(),
+  master_key_generation: z.int().check(z.nonnegative()),
+  master_kdf_target: z.nullable(cost),
+  master_kdf_cost: z.nullable(cost),
 });
-const material = params.extend({
-  recovery_wrapped_account_key: z.string().min(1),
+const material = z.extend(params, {
+  recovery_wrapped_account_key: z.string().check(z.minLength(1)),
   recovery_key_id: keyId,
   account_key_id: keyId,
-  kdf: cost.extend({ salt: z.string().regex(/^[A-Za-z0-9_-]{22}$/) }),
+  kdf: z.extend(cost, { salt: z.string().check(z.regex(/^[A-Za-z0-9_-]{22}$/)) }),
 });
-const attempt = z.object({ recovery_id: keyId, recovery_secret: z.string().min(1) });
+const attempt = z.object({ recovery_id: keyId, recovery_secret: z.string().check(z.minLength(1)) });
 const startResult = z.discriminatedUnion("second_factor_required", [
-  attempt.extend({ second_factor_required: z.literal(true) }),
-  attempt.extend(material.shape).extend({ second_factor_required: z.literal(false) }),
+  z.extend(attempt, { second_factor_required: z.literal(true) }),
+  z.extend(attempt, { ...material.shape, second_factor_required: z.literal(false) }),
 ]);
 const status = z.object({
-  recovery_key_id: keyId.nullable(),
-  recovery_created_at: millis.nullable(),
-  recovery_used_at: millis.nullable(),
+  recovery_key_id: z.nullable(keyId),
+  recovery_created_at: z.nullable(millis),
+  recovery_used_at: z.nullable(millis),
 });
 const completed = z.object({
-  master_key_generation: z.int().positive(),
+  master_key_generation: z.int().check(z.positive()),
   session: z.object({
-    access_token: z.string().min(1),
-    refresh_token: z.string().min(1),
+    access_token: z.string().check(z.minLength(1)),
+    refresh_token: z.string().check(z.minLength(1)),
   }),
 });
 
@@ -38,7 +38,7 @@ export type RecoveryAttempt = z.infer<typeof attempt>;
 export type RecoveryMaterial = z.infer<typeof material>;
 export type RecoveryKeyStatus = z.infer<typeof status>;
 
-function parse<T>(schema: z.ZodType<T>, value: unknown, path: string): T {
+function parse<T>(schema: z.ZodMiniType<T>, value: unknown, path: string): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) throw new MalformedResponseError(path);
   return parsed.data;

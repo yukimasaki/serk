@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/m3e/button";
 import { TextField } from "@/components/m3e/text-field";
 import { ApiError, type ApiClient } from "../api/client";
@@ -56,7 +56,6 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = null;
   };
-  useEffect(() => discard, []);
 
   const clearFields = () => {
     setRecoveryKey("");
@@ -75,6 +74,21 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
     setStep({ kind: "keys" });
     setError(message);
   };
+
+  const leavePage = useEffectEvent(() => restart());
+  useEffect(() => {
+    const onPageHide = () => leavePage();
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) leavePage();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+      discard();
+    };
+  }, []);
 
   const open = async (ref: RecoveryAttempt, material: RecoveryMaterial, signal: AbortSignal) => {
     const keyring = await openRecoveryKey({ recoveryKey, secretKey }, material, signal);
@@ -129,8 +143,11 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
       }
     } catch (err) {
       if (signal.aborted || err instanceof PasskeyCancelledError) return;
-      if (err instanceof ApiError && err.status === 401) restart("復旧セッションの有効期限が切れました。");
-      else setError(describeAuthError(err));
+      if (err instanceof ApiError && err.code === "second_factor_not_pending") {
+        restart("認証結果を確認できませんでした。復旧キーを入力してやり直してください。");
+      } else if (err instanceof ApiError && err.status === 401) {
+        restart("復旧セッションの有効期限が切れました。");
+      } else setError(describeAuthError(err));
     } finally {
       if (!signal.aborted) setBusy(false);
     }
