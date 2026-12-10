@@ -225,6 +225,11 @@ describe("App", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("いずれかが正しくありません");
     // 失敗したログインでは保存を書き換えない。
     expect(localStorage.getItem("serk.deviceAccount")).toBe(saved);
+
+    // ［戻る］で保存したアカウントのログインに戻る。
+    fireEvent.click(screen.getByRole("button", { name: "戻る" }));
+    expect(screen.getByText("user@example.com")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Secret Key")).not.toBeInTheDocument();
   });
 
   it("ログインに失敗したらエラーを表示する", async () => {

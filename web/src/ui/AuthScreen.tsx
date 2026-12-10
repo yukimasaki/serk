@@ -209,6 +209,20 @@ function LoginForm({
                 別のアカウントでログイン
               </Button>
             )}
+            {saved !== null && otherAccount && (
+              <Button
+                type="button"
+                variant="text"
+                onClick={() => {
+                  setOtherAccount(false);
+                  setPassword("");
+                  setSecretKey("");
+                  setError(null);
+                }}
+              >
+                戻る
+              </Button>
+            )}
             <Button type="button" variant="text" onClick={onSwitch}>
               アカウントを作成
             </Button>
