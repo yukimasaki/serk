@@ -33,10 +33,11 @@ describe("screenOf", () => {
       { label: "呼び出し元", value: "pid 31337 / serk read dev/github-token", tag: "declared", code: true },
       { label: "理由", value: "GitHub の API の動作確認", tag: "declared" },
       { label: "アイテム", value: "0f8c2d1e", code: true },
-      { label: "ポリシー", value: "未承認", code: false },
       { label: "接続元", value: "pid 4242", tag: "verified" },
     ]);
     expect(s.scope).toBeNull();
+    // ポリシーが未承認なことは畳まずに出す
+    expect(s.notice).toBe("ポリシー: 未承認");
   });
 
   it("1 文と見出しには、WSL 側の申告（コマンド・理由・WSL の pid）を入れない", () => {

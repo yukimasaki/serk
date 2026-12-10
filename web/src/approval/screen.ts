@@ -136,6 +136,7 @@ export function screenOf(view: ShowView): Screen {
     const kind = op !== undefined && what.endsWith(`の${op}`) ? what.slice(0, -(op.length + 1)) : undefined;
     const item = kind !== undefined ? fields.find((f) => f.label === kind) : undefined;
     const key = value(fields, "鍵");
+    const policy = value(fields, "ポリシー");
     return {
       kind: "flow",
       heading: `${short}の承認`,
@@ -154,9 +155,10 @@ export function screenOf(view: ShowView): Screen {
       ],
       fingerprint: null,
       // アイテムと鍵の ID は、1 文に出したうえで［詳細］にも残す
-      details: details(fields, skip, ["アイテム", "鍵"]),
+      details: details(fields, [...skip, ...(policy !== undefined ? ["ポリシー"] : [])], ["アイテム", "鍵"]),
       scope,
-      notice: null,
+      // ポリシーが未承認なら、Vault の名前はまだ承認していないポリシーのもの。［詳細］に畳まずに出す
+      notice: policy !== undefined ? `ポリシー: ${policy}` : null,
     };
   }
 
