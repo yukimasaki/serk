@@ -105,6 +105,9 @@ async fn delete_account(
     println!(
         "アカウントと、すべての Vault・アイテム・履歴を削除します。元に戻せません。ロックしていない端末が残っていれば、消す前にそこで要るアイテムを控えてください。"
     );
+    println!(
+        "登録の設定は、このコマンドを実行した環境の SERK_SIGNUPS_ALLOWED で見ています。サーバと同じ環境変数で実行してください。"
+    );
     if !config.settings.signups_allowed {
         println!(
             "このサーバは登録を閉じている（SERK_SIGNUPS_ALLOWED=false）ので、このままでは同じメールアドレスで作り直せません。"

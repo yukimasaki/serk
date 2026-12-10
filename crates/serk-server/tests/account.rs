@@ -1081,3 +1081,29 @@ async fn admin_deletion_checks_the_confirmed_account() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn deleting_the_highest_id_without_a_record_does_not_reuse_it() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let c = Client::new("last@example.com");
+    register(&app, &c, None).await;
+    let token = login(&app, &c).await;
+    let id: i64 = sqlx::query_scalar("SELECT id FROM users")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // 0009 より前から使っていて、そのあと誰も登録していない DB（記録が無い）。
+    sqlx::query("DELETE FROM server_settings WHERE key = 'max_user_id'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = delete_account(&app, &token, &c.auth_key(OLD_PASSWORD)).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    register(&app, &Client::new("next@example.com"), None).await;
+    let next: i64 = sqlx::query_scalar("SELECT id FROM users")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(next > id);
+}

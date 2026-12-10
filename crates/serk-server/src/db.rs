@@ -969,6 +969,16 @@ const MAX_USER_ID_KEY: &str = "max_user_id";
 /// まだ誰も登録していない）では、今ある行から始める。消したアカウントの `id` を使い直さないので、
 /// アカウントを消して登録し直しても、古い要求が新しいアカウントに当たらない。
 pub async fn next_user_id(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx::Error> {
+    let next = used_user_id_max(tx)
+        .await?
+        .checked_add(1)
+        .ok_or_else(|| config_error("users.id が上限に達しました"))?;
+    write_setting(tx, MAX_USER_ID_KEY, &next.to_be_bytes()).await?;
+    Ok(next)
+}
+
+/// これまでに使った最大の `users.id`（記録と、今ある行の最大の大きいほう）。
+async fn used_user_id_max(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx::Error> {
     let recorded = read_setting(tx, MAX_USER_ID_KEY)
         .await?
         .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
@@ -976,12 +986,7 @@ pub async fn next_user_id(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx:
     let existing: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM users")
         .fetch_one(&mut **tx)
         .await?;
-    let next = recorded
-        .max(existing)
-        .checked_add(1)
-        .ok_or_else(|| config_error("users.id が上限に達しました"))?;
-    write_setting(tx, MAX_USER_ID_KEY, &next.to_be_bytes()).await?;
-    Ok(next)
+    Ok(recorded.max(existing))
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,6 +1006,11 @@ pub async fn delete_user(
     tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
 ) -> Result<(), sqlx::Error> {
+    // 消す前に、使った最大の `id` を記録する。0009 より前から使っていて、そのあと誰も登録していない
+    // DB には記録が無いので、いちばん大きい `id` の行を消すと、次の登録が同じ `id` を使い直して
+    // しまう（ADR 0016 の 2-3）。
+    let max = used_user_id_max(tx).await?.max(user_id);
+    write_setting(tx, MAX_USER_ID_KEY, &max.to_be_bytes()).await?;
     sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(user_id)
         .execute(&mut **tx)
