@@ -249,6 +249,16 @@
     overflow-wrap: anywhere;
   }
 
+  .approval-say:focus {
+    outline: none;
+  }
+
+  .approval-say:focus-visible {
+    border-radius: 4px;
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
+  }
+
   .approval[data-open] .approval-say {
     margin-top: 8px;
   }

@@ -228,6 +228,8 @@ describe("ApprovalApp", () => {
     expect(screen.getByText(/^［5 分間承認］を選ぶと/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "詳細" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByRole("button", { name: "拒否" })).toHaveFocus();
+    // 長い 1 文をキーボードでスクロールできるよう、1 文はフォーカスを取れる
+    expect(document.getElementById("approval-sentence")).toHaveAttribute("tabindex", "0");
   });
 
   it("［詳細］はクリックで開き、申告と Windows で確認した値に印を付ける", () => {

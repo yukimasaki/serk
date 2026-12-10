@@ -261,7 +261,9 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
               )}
             </div>
           </div>
-          <p id="approval-sentence" className="approval-say">
+          {/* 長い 1 文はこの中だけでスクロールするので、キーボードでもスクロールできるようにフォーカスを取れる
+              ようにする（スクロールの領域を自動で Tab の順に入れない WebView2 のため） */}
+          <p id="approval-sentence" className="approval-say" tabIndex={0}>
             {shape.sentence.map((s, i) =>
               s.mark ? (
                 <mark key={i}>{s.text}</mark>
