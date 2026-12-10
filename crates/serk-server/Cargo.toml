@@ -16,6 +16,7 @@ tokio = { workspace = true, features = ["sync", "time"] }
 sqlx = { workspace = true, features = ["migrate"] }
 argon2.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 hkdf.workspace = true
 getrandom.workspace = true
 base64.workspace = true

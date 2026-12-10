@@ -201,7 +201,7 @@ pub async fn create(
     validate_envelope(&req.wrapped_key)?;
 
     // 世代の照合は、書き込みと同じトランザクションの中で行う（切り替えと直列にする。ADR 0012 の 5-1）。
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     check_master_key_generation(&mut tx, user.user_id, req.master_key_generation).await?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM vaults WHERE user_id = ?")
         .bind(user.user_id)
@@ -293,7 +293,7 @@ pub async fn update(
         validate_envelope(value)?;
     }
 
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     if req.wrapped_key.is_some() {
         check_master_key_generation(&mut tx, user.user_id, req.master_key_generation).await?;
     }
@@ -356,7 +356,7 @@ pub async fn delete(
     let expected_cursor = q
         .sync_cursor
         .ok_or(ApiError::BadRequest("sync_cursor_required"))?;
-    let mut tx = db::begin_write(&state.pool).await?;
+    let mut tx = user.begin_write(&state).await?;
     let current = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
     if current.version != expected || current.sync_cursor != expected_cursor {
         return Err(ApiError::VaultConflict {

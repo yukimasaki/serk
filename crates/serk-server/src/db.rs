@@ -897,6 +897,93 @@ where
     Ok(stored.map(|v| v.len() / 12))
 }
 
+// ---------------------------------------------------------------------------
+// アカウントの外向きの ID と、使った最大の `users.id`（ADR 0016 の 2-3・3-3）
+// ---------------------------------------------------------------------------
+
+/// `users.public_id` の長さ（バイト）。
+pub const PUBLIC_ID_LEN: usize = 16;
+
+const PUBLIC_ID_LABEL: &[u8] = b"serk/v1/account-public-id";
+
+/// 0009 の migration より前からある行に入れる `public_id`。サーバの秘密と、行の `id`・`created_at`・
+/// `kdf_salt` から HMAC-SHA256 で決まる（バックアップを戻して migration をかけ直しても同じ値になる）。
+pub fn derived_public_id(
+    server_secret: &[u8; 32],
+    id: i64,
+    created_at: i64,
+    kdf_salt: &[u8],
+) -> Result<[u8; PUBLIC_ID_LEN], sqlx::Error> {
+    use hmac::{Hmac, Mac as _};
+    // HMAC は鍵の長さを問わないので、ここでは失敗しない。
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(server_secret)
+        .map_err(|_| config_error("HMAC の鍵を作れませんでした"))?;
+    mac.update(PUBLIC_ID_LABEL);
+    mac.update(&id.to_be_bytes());
+    mac.update(&created_at.to_be_bytes());
+    mac.update(
+        &u64::try_from(kdf_salt.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    mac.update(kdf_salt);
+    let digest = mac.finalize().into_bytes();
+    let mut out = [0u8; PUBLIC_ID_LEN];
+    out.copy_from_slice(&digest[..PUBLIC_ID_LEN]);
+    Ok(out)
+}
+
+/// `public_id` の無い行に、[`derived_public_id`] の値を入れる（起動のときと `GET /account`）。
+///
+/// 0009 の migration より前からある行と、`public_id` を知らない古い版のプロセスが登録した行が対象。
+/// 入れた行の数を返す。
+pub async fn backfill_public_ids(
+    pool: &SqlitePool,
+    server_secret: &[u8; 32],
+) -> Result<u64, sqlx::Error> {
+    let mut tx = begin_write(pool).await?;
+    let rows: Vec<(i64, i64, Vec<u8>)> =
+        sqlx::query_as("SELECT id, created_at, kdf_salt FROM users WHERE public_id IS NULL")
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut filled = 0;
+    for (id, created_at, salt) in rows {
+        let public_id = derived_public_id(server_secret, id, created_at, &salt)?;
+        filled += sqlx::query("UPDATE users SET public_id = ? WHERE id = ? AND public_id IS NULL")
+            .bind(public_id.as_slice())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    }
+    tx.commit().await?;
+    Ok(filled)
+}
+
+const MAX_USER_ID_KEY: &str = "max_user_id";
+
+/// 新しいアカウントの `users.id` を決め、使った最大の値として記録する（挿入と同じ書き込みの
+/// トランザクションで呼ぶ）。
+///
+/// 記録と、今ある行の最大の `id` の大きいほうに 1 を足す。記録の無い DB（0009 の前から使っている、
+/// まだ誰も登録していない）では、今ある行から始める。消したアカウントの `id` を使い直さないので、
+/// アカウントを消して登録し直しても、古い要求が新しいアカウントに当たらない。
+pub async fn next_user_id(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx::Error> {
+    let recorded = read_setting(tx, MAX_USER_ID_KEY)
+        .await?
+        .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
+        .map_or(0, i64::from_be_bytes);
+    let existing: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM users")
+        .fetch_one(&mut **tx)
+        .await?;
+    let next = recorded
+        .max(existing)
+        .checked_add(1)
+        .ok_or_else(|| config_error("users.id が上限に達しました"))?;
+    write_setting(tx, MAX_USER_ID_KEY, &next.to_be_bytes()).await?;
+    Ok(next)
+}
+
 /// 現在時刻（UNIX エポックからのミリ秒）。
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()

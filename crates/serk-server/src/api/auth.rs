@@ -220,11 +220,44 @@ where
     }
 }
 
+/// 新しく作った検証子と、書き込むときに一緒に入れる値（登録とパスワードの変更）。
+pub(crate) struct NewVerifier {
+    pub verifier: Zeroizing<[u8; VERIFIER_LEN]>,
+    pub verifier_salt: Vec<u8>,
+    /// 1 層目のコスト（`users.verifier_*_kib` などに入れる）。
+    pub cost: Argon2Cost,
+    /// 1 層目の上に重ねた層の数（`users.verifier_layers`）。
+    pub added_layers: i64,
+}
+
+/// Auth Key から、新しい `verifier_salt` で検証子を作る（重いので、書き込みのロックを取る**前**に
+/// 呼ぶ。書き込みのトランザクションでは [`ensure_layers_current`] で層の並びを確かめ直す）。
+pub(crate) async fn new_verifier(
+    state: &AppState,
+    auth_key: Zeroizing<Vec<u8>>,
+) -> ApiResult<NewVerifier> {
+    let verifier_salt = random_bytes::<VERIFIER_SALT_LEN>()?.to_vec();
+    let (cost, added_layers) = match state.verifier_layers.split_first() {
+        Some((first, rest)) => (
+            *first,
+            i64::try_from(rest.len()).map_err(ApiError::internal)?,
+        ),
+        None => return Err(ApiError::internal("検証子の層の並びが空です")),
+    };
+    let verifier = compute_verifier(state, auth_key, verifier_salt.clone()).await?;
+    Ok(NewVerifier {
+        verifier,
+        verifier_salt,
+        cost,
+        added_layers,
+    })
+}
+
 /// base64url の Auth Key を、先に確保したゼロ化されるバッファへ直接デコードする。
 ///
 /// 途中まで正しい表記でデコードに失敗しても、書きかけのバイト列はこのバッファごと消える。
 /// バッファは余裕を持たせて確保し（デコーダは出力の長さを多めに見積もる）、32 バイトでなければ断る。
-fn decode_auth_key(value: &str) -> ApiResult<Zeroizing<Vec<u8>>> {
+pub(crate) fn decode_auth_key(value: &str) -> ApiResult<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(vec![0u8; AUTH_KEY_LEN + 3]);
     let written = URL_SAFE_NO_PAD
         .decode_slice(value, bytes.as_mut_slice())
@@ -237,25 +270,30 @@ fn decode_auth_key(value: &str) -> ApiResult<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
-/// ログインしているアカウントの Auth Key を照らし直す（パスキーの最初の登録、ADR 0015 の 6）。
+/// ログインしているアカウントの Auth Key を照らし直す（パスキーの最初の登録、ADR 0015 の 6。
+/// パスワードの変更の本人の確かめ、ADR 0016 の 2-5）。
 ///
 /// 失敗はログインと同じメールアドレスごとの制限で数え、ロック中なら 429 を返す。合わなければ
 /// 403 `reauthentication_failed`（401 にすると、クライアントがセッションの切れと取り違えるため）。
+///
+/// 合えば、照らした検証子と同じ断面で読んだ認証の鍵の世代（`users.auth_epoch`）を返す。照らした
+/// 結果をあとの書き込みで使う処理は、書き込みのトランザクションでこの値と今の値を
+/// [`ensure_auth_epoch`] で照らす（照らしたあとにパスワードが変わっていれば断る。ADR 0016 の 2-3）。
 pub(crate) async fn verify_auth_key(
     state: &AppState,
     user_id: i64,
     auth_key: &str,
-) -> ApiResult<()> {
+) -> ApiResult<i64> {
     let auth_key = decode_auth_key(auth_key)?;
     let mut snapshot = state.pool.begin().await?;
     ensure_layers_current(state, &mut *snapshot).await?;
-    let row: Option<(String, Vec<u8>, Vec<u8>)> =
-        sqlx::query_as("SELECT email, verifier, verifier_salt FROM users WHERE id = ?")
+    let row: Option<(String, Vec<u8>, Vec<u8>, i64)> =
+        sqlx::query_as("SELECT email, verifier, verifier_salt, auth_epoch FROM users WHERE id = ?")
             .bind(user_id)
             .fetch_optional(&mut *snapshot)
             .await?;
     snapshot.commit().await?;
-    let (email, expected, salt) = row.ok_or(ApiError::Unauthorized)?;
+    let (email, expected, salt, auth_epoch) = row.ok_or(ApiError::Unauthorized)?;
     if let Some(left) = state.login_limiter.check(&email) {
         return Err(ApiError::TooManyRequests {
             retry_after_secs: left.as_secs() + 1,
@@ -264,7 +302,7 @@ pub(crate) async fn verify_auth_key(
     let actual = compute_verifier(state, auth_key, salt).await?;
     if bool::from(actual.as_slice().ct_eq(&expected)) {
         state.login_limiter.reset(&email);
-        Ok(())
+        Ok(auth_epoch)
     } else {
         state.login_limiter.record_failure(
             &email,
@@ -272,6 +310,29 @@ pub(crate) async fn verify_auth_key(
             state.settings.login_lockout,
         );
         Err(ApiError::Forbidden("reauthentication_failed"))
+    }
+}
+
+/// 認証の鍵の世代（`users.auth_epoch`）が、Auth Key を照らしたときの値のままかを確かめる
+/// （書き込みのトランザクションの中で呼ぶ。ADR 0016 の 2-3）。違えば（照らしたあとにパスワードが
+/// 変わった）`changed` のエラーを返す。アカウントが無ければ 401。
+pub(crate) async fn ensure_auth_epoch<'e, E>(
+    executor: E,
+    user_id: i64,
+    expected: i64,
+    changed: ApiError,
+) -> ApiResult<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let current: Option<i64> = sqlx::query_scalar("SELECT auth_epoch FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(executor)
+        .await?;
+    match current {
+        Some(current) if current == expected => Ok(()),
+        Some(_) => Err(changed),
+        None => Err(ApiError::Unauthorized),
     }
 }
 
@@ -461,6 +522,35 @@ where
     }
 }
 
+impl AuthUser {
+    /// このセッションで認証した書き込みのトランザクションを始める（ADR 0016 の 2-3）。
+    ///
+    /// 書き込みのロックを取ってから、セッションが失効しておらず期限内であることを確かめる。
+    /// セッションは要求の初めに確かめただけなので、そのあとにパスワードの変更や最初のパスキーの
+    /// 登録がセッションを一括で失効させても、ここで断る（401）。SQLite は書き込みを 1 つずつ通すので、
+    /// 一括の失効より後に始まった書き込みは必ず断られる。セッションで認証した書き込みは、どれも
+    /// この関数で始める（個々の handler で確かめない）。
+    pub(crate) async fn begin_write(
+        &self,
+        state: &AppState,
+    ) -> ApiResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        let mut tx = db::begin_write(&state.pool).await?;
+        let alive: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sessions
+             WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND access_expires_at > ?",
+        )
+        .bind(&self.session_id)
+        .bind(self.user_id)
+        .bind(now_ms())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if alive.is_none() {
+            return Err(ApiError::Unauthorized);
+        }
+        Ok(tx)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // POST /auth/register
 // ---------------------------------------------------------------------------
@@ -507,30 +597,32 @@ pub async fn register(
         _ => return Err(ApiError::Conflict("kdf_target_changed")),
     };
     let auth_key = decode_auth_key(&req.auth_key)?;
-
-    let verifier_salt = random_bytes::<VERIFIER_SALT_LEN>()?.to_vec();
-    let layers = state.verifier_layers.clone();
-    let (cost, added_layers) = match layers.split_first() {
-        Some((first, rest)) => (
-            *first,
-            i64::try_from(rest.len()).map_err(ApiError::internal)?,
-        ),
-        None => return Err(ApiError::internal("検証子の層の並びが空です")),
-    };
-    let verifier = compute_verifier(&state, auth_key, verifier_salt.clone()).await?;
+    let NewVerifier {
+        verifier,
+        verifier_salt,
+        cost,
+        added_layers,
+    } = new_verifier(&state, auth_key).await?;
+    // アカウントを外に示す ID（ADR 0016 の 3-3）。登録で作り、変えない。
+    let public_id = random_bytes::<{ db::PUBLIC_ID_LEN }>()?;
 
     // 層の並びを確かめるのと挿入を、同じ書き込みのトランザクションで行う。目標を上げて層を足す
     // 処理（`db::pinned_verifier_layers`）と直列になり、古い並びの検証子を挿入しない。
     let mut tx = db::begin_write(&state.pool).await?;
     ensure_layers_current(&state, &mut *tx).await?;
+    // 消したアカウントの `id` を使い直さない（ADR 0016 の 2-3）。メールアドレスが重なって挿入に
+    // 失敗したら、記録ごと巻き戻る。
+    let user_id = db::next_user_id(&mut tx).await?;
     let result = sqlx::query(
-        "INSERT INTO users (email, kdf_memory_kib, kdf_iterations, kdf_parallelism, kdf_salt,
-                            verifier, verifier_salt, verifier_memory_kib, verifier_iterations,
-                            verifier_parallelism, verifier_layers, master_kdf_memory_kib,
-                            master_kdf_iterations, master_kdf_parallelism, master_kdf_salt,
-                            master_key_generation, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO users (id, public_id, email, kdf_memory_kib, kdf_iterations, kdf_parallelism,
+                            kdf_salt, verifier, verifier_salt, verifier_memory_kib,
+                            verifier_iterations, verifier_parallelism, verifier_layers,
+                            master_kdf_memory_kib, master_kdf_iterations, master_kdf_parallelism,
+                            master_kdf_salt, master_key_generation, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
+    .bind(user_id)
+    .bind(public_id.as_slice())
     .bind(&email)
     .bind(client_cost.memory_kib)
     .bind(client_cost.iterations)
@@ -681,6 +773,7 @@ struct VerifierRow {
     verifier: Vec<u8>,
     verifier_salt: Vec<u8>,
     verifier_layers: i64,
+    auth_epoch: i64,
 }
 
 pub async fn login(
@@ -699,7 +792,7 @@ pub async fn login(
     let mut snapshot = state.pool.begin().await?;
     ensure_layers_current(&state, &mut *snapshot).await?;
     let row: Option<VerifierRow> = sqlx::query_as(
-        "SELECT id, verifier, verifier_salt, verifier_layers FROM users WHERE email = ?",
+        "SELECT id, verifier, verifier_salt, verifier_layers, auth_epoch FROM users WHERE email = ?",
     )
     .bind(&email)
     .fetch_optional(&mut *snapshot)
@@ -709,7 +802,7 @@ pub async fn login(
     // アカウントが無くても、記録した層の並びをすべて計算する。同じコストの Argon2id を同じ回数
     // 回すので、処理時間からアカウントの有無が分からない（ADR 0012 の 2-1）。全アカウントの層の数は
     // 起動のときにそろえてある。
-    let (user_id, expected, salt) = match row {
+    let (user_id, expected, salt, auth_epoch) = match row {
         Some(r) => {
             if usize::try_from(r.verifier_layers).ok() != Some(state.verifier_layers.len() - 1) {
                 // 層を知らない旧い版のプロセスが、目標を上げたあとに登録した行。定期処理が層を
@@ -718,9 +811,9 @@ pub async fn login(
                     "検証子の層が足りないアカウントがあります（定期処理で層を重ねます）"
                 );
             }
-            (Some(r.id), r.verifier, r.verifier_salt)
+            (Some(r.id), r.verifier, r.verifier_salt, r.auth_epoch)
         }
-        None => (None, vec![0u8; VERIFIER_LEN], dummy_salt(&state, &email)),
+        None => (None, vec![0u8; VERIFIER_LEN], dummy_salt(&state, &email), 0),
     };
     let actual = compute_verifier(&state, auth_key, salt).await?;
     let matches: bool = actual.as_slice().ct_eq(&expected).into();
@@ -739,6 +832,9 @@ pub async fn login(
     // パスキーの登録（ほかのセッションを失効させる、ADR 0015 の 4）と並んでも、2 つ目の要素を
     // 確かめていないセッションを登録のあとに残さない。
     let mut tx = db::begin_write(&state.pool).await?;
+    // 照らしたあと、発行の前にパスワードが変わっていれば（一括の失効のあとに古いパスワードの
+    // セッションを作らない。ADR 0016 の 2-3）、ほかの失敗と同じ 401 にする。
+    ensure_auth_epoch(&mut *tx, user_id, auth_epoch, ApiError::Unauthorized).await?;
     if crate::api::passkeys::passkey_count(&mut *tx, user_id).await? == 0 {
         let tokens = insert_session(&state, &mut *tx, user_id, &device_name, None).await?;
         tx.commit().await?;
@@ -748,7 +844,8 @@ pub async fn login(
     drop(tx);
     // パスキーを登録したアカウントは、トークンを出さずに保留中のログインを返す（202、ADR 0015 の
     // 2）。メールアドレスごとの失敗の記録は、2 つ目の要素を通ってトークンを出したときに消す。
-    let pending = crate::api::login::start_pending_login(&state, user_id, &device_name).await?;
+    let pending =
+        crate::api::login::start_pending_login(&state, user_id, auth_epoch, &device_name).await?;
     Ok((StatusCode::ACCEPTED, SecretJsonResponse(pending)).into_response())
 }
 
@@ -1086,6 +1183,57 @@ async fn revoke(state: &AppState, user_id: i64, session_id: &str) -> ApiResult<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 認証の鍵の世代と、セッションで認証した書き込みの確かめ（ADR 0016 の 2-3）。要求の初めの認証の
+    /// あとに失効した・パスワードが変わった場合は、HTTP では並べられないので、ここで直接確かめる。
+    #[tokio::test]
+    async fn writes_and_issuance_recheck_after_authentication() {
+        let pool = db::connect_in_memory().await.unwrap();
+        let state = AppState::new(pool.clone(), crate::config::Settings::for_tests())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, email, kdf_memory_kib, kdf_iterations, kdf_parallelism,
+                                kdf_salt, verifier, verifier_salt, verifier_memory_kib,
+                                verifier_iterations, verifier_parallelism, created_at)
+             VALUES (7, 'a@example.com', 8, 1, 1, x'00', x'00', x'00', 8, 1, 1, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let tokens = insert_session(&state, &pool, 7, "test", None)
+            .await
+            .unwrap();
+        let user = AuthUser {
+            user_id: 7,
+            session_id: tokens.session_id.clone(),
+            scope: None,
+        };
+
+        // 照らしたときの世代のままなら通り、変わっていれば渡したエラーで断る。
+        ensure_auth_epoch(&pool, 7, 0, ApiError::Unauthorized)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET auth_epoch = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = ensure_auth_epoch(&pool, 7, 0, ApiError::Conflict("credentials_changed"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Conflict("credentials_changed")));
+
+        // 書き込みは、認証のあとにセッションが失効していれば断る。
+        drop(user.begin_write(&state).await.unwrap());
+        sqlx::query("UPDATE sessions SET revoked_at = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            user.begin_write(&state).await,
+            Err(ApiError::Unauthorized)
+        ));
+    }
 
     #[test]
     fn normalize_email_lowercases_and_validates() {
