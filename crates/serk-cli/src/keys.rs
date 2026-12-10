@@ -335,6 +335,16 @@ pub(crate) fn unwrap_vault_key_unchecked(
     )
 }
 
+/// テストだけ：照合も記録もせずに、Account Key でラップした Vault Key を取り出す（版 2）。
+#[cfg(test)]
+pub(crate) fn unwrap_vault_key_with_account_key_unchecked(
+    id: &str,
+    key: &serk_core::AccountKey,
+    vault: &CachedVault,
+) -> anyhow::Result<SymmetricKey> {
+    unwrap_vault_key(WrapKey::Account { id, key }, vault)
+}
+
 /// Vault のメタデータ（名前・説明・高機密の印）を Vault Key で復号する。
 pub fn decrypt_vault_meta(
     key: &SymmetricKey,

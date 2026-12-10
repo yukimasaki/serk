@@ -1218,6 +1218,15 @@ impl<'a> Authed<'a> {
         Ok(Self::json::<Switched>(&res, "master-kdf")?.master_key_generation)
     }
 
+    /// テストだけ：鍵の階層を版 2 に切り替える（`POST /account/key-hierarchy`）。クライアントからの
+    /// 切り替えはまだ呼ばない（ADR 0017 の 9 の段取り 5）。新しい Master Key の世代を返す。
+    #[cfg(test)]
+    pub fn switch_key_hierarchy(&mut self, body: &serde_json::Value) -> ApiResult<i64> {
+        let body = serde_json::to_vec(body).map_err(|_| ApiError::Malformed("key-hierarchy"))?;
+        let (_, res, _) = self.send(Method::Post, "/account/key-hierarchy", None, Some(&body))?;
+        Ok(Self::json::<Switched>(&res, "key-hierarchy")?.master_key_generation)
+    }
+
     /// 切り替えで送るラップの一部を預ける（`POST /account/master-kdf/staged-vaults`）。
     pub fn stage_master_kdf_vaults(
         &mut self,
