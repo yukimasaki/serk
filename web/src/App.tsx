@@ -37,9 +37,9 @@ export function App({ forgot = false }: { forgot?: boolean } = {}) {
     setLoginNotice(null);
     setOpenPasskeys(false);
     setOpenDelete(false);
-    setOpenRecovery(false);
     setSecurityNotice(null);
   }, []);
+  const clearRecoveryFocus = useCallback(() => setOpenRecovery(false), []);
   /** ログインの画面に戻した理由のうち、エラーではない知らせ（アカウントを削除した）。 */
   const [info, setInfo] = useState<string | null>(null);
   /** ログインの画面に戻す（`message` はログインの画面に出す）。 */
@@ -50,6 +50,7 @@ export function App({ forgot = false }: { forgot?: boolean } = {}) {
     setResumeEmail(next === null ? null : email);
     setNotice(tone === "error" ? message : null);
     setInfo(tone === "info" ? message : null);
+    setOpenRecovery(false);
     setSession(null);
     },
     [],
@@ -61,6 +62,7 @@ export function App({ forgot = false }: { forgot?: boolean } = {}) {
         session?.lock();
         void clipboardGuard.expire();
         setSession(null);
+        setOpenRecovery(false);
         setNotice(revocation?.reason === "recovery"
           ? `${new Date(revocation.at).toLocaleString("ja-JP")} に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。`
           : revocation?.reason === "password_changed"
@@ -88,9 +90,13 @@ export function App({ forgot = false }: { forgot?: boolean } = {}) {
           openPasskeys={openPasskeys}
           openDelete={openDelete}
           openRecovery={openRecovery}
+          onRecoveryFocused={clearRecoveryFocus}
           securityNotice={securityNotice}
           onLoginNoticeShown={clearLoginNotice}
-          onLogout={() => setSession(null)}
+          onLogout={() => {
+            setOpenRecovery(false);
+            setSession(null);
+          }}
           onSignedOut={signOut}
         />
       ) : (
@@ -101,6 +107,7 @@ export function App({ forgot = false }: { forgot?: boolean } = {}) {
           preferRecovery={resume !== null}
           resumeEmail={resumeEmail}
           onLogin={(s, afterLogin, passkeys) => {
+            setOpenRecovery(false);
             setResumeEmail(null);
             setOpenPasskeys(passkeys === true && resume === null);
             setOpenDelete(resume === "delete");
@@ -124,6 +131,7 @@ function SignedIn({
   openPasskeys,
   openDelete,
   openRecovery,
+  onRecoveryFocused,
   securityNotice,
   onLoginNoticeShown,
   onLogout,
@@ -134,6 +142,7 @@ function SignedIn({
   openPasskeys: boolean;
   openDelete: boolean;
   openRecovery: boolean;
+  onRecoveryFocused: () => void;
   securityNotice: string | null;
   /** アカウントの削除・結果の分からない変更のあと、ログインの画面に戻す。 */
   onSignedOut: (message: string | null, resume?: Resume, tone?: "error" | "info", email?: string | null) => void;
@@ -193,6 +202,7 @@ function SignedIn({
       }}
       initialNotice={loginNotice}
       securityNotice={securityNotice}
+      onRecoveryFocused={onRecoveryFocused}
       initialPanel={openRecovery ? "recovery" : openDelete ? "delete" : openPasskeys ? "passkeys" : null}
       accountExit={{
         onDeleted: () => onSignedOut("アカウントを削除しました。", null, "info"),

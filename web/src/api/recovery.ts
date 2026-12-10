@@ -46,6 +46,7 @@ function parse<T>(schema: z.ZodMiniType<T>, value: unknown, path: string): T {
 
 const accountPath = "/account/recovery-key";
 const authPath = "/auth/recovery";
+const COMPLETE_TIMEOUT_MS = 30_000;
 
 export async function recoveryKeyStatus(api: ApiClient, signal?: AbortSignal): Promise<RecoveryKeyStatus | null> {
   try {
@@ -116,5 +117,14 @@ export async function completeRecovery(api: ApiClient, body: RecoveryAttempt & {
   account_key_id: string;
 }, signal: AbortSignal) {
   const path = authPath + "/complete";
-  return parse(completed, await api.request("POST", path, { body, anonymous: true, signal }), path);
+  const deadline = new AbortController();
+  const requestSignal = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(), COMPLETE_TIMEOUT_MS);
+  try {
+    const response = await api.request("POST", path, { body, anonymous: true, signal: requestSignal });
+    requestSignal.throwIfAborted();
+    return parse(completed, response, path);
+  } finally {
+    clearTimeout(timer);
+  }
 }

@@ -755,6 +755,12 @@ function refuseConfirmation(): Promise<boolean> {
 
 export const RECOVERY_OUTCOME_UNKNOWN = "再設定の結果を確認できませんでした。新しいマスターパスワードでログインしてください。";
 
+export class RecoverySignInError extends UserError {
+  constructor() {
+    super("マスターパスワードを再設定しました。");
+  }
+}
+
 export type RecoveryKeyDraft = { id: string; text: string; createdAt: Date };
 
 type RecoveryCredentials = { recoveryKey: string; secretKey: string };
@@ -1183,8 +1189,8 @@ export class VaultSession {
             account_key_id: material.account_key_id,
           }, signal);
           completed = true;
-          api.restoreTokens({ accessToken: result.session.access_token, refreshToken: result.session.refresh_token });
           signal.throwIfAborted();
+          api.restoreTokens({ accessToken: result.session.access_token, refreshToken: result.session.refresh_token });
           const account = await resolveAccount(api, email, confirmAccount);
           const master = await readMasterState(api);
           if (master.generation !== result.master_key_generation || master.account?.id !== material.account_key_id ||
@@ -1205,7 +1211,8 @@ export class VaultSession {
             params = { ...material, ...await recoveryParams(api, ref, signal) };
             continue;
           }
-          if (completed || !(err instanceof ApiError) || err.status >= 500) throw new UserError(RECOVERY_OUTCOME_UNKNOWN);
+          if (completed) throw new RecoverySignInError();
+          if (!(err instanceof ApiError) || err.status >= 500) throw new UserError(RECOVERY_OUTCOME_UNKNOWN);
           throw err;
         }
       }
@@ -1213,7 +1220,7 @@ export class VaultSession {
       stage.free();
       if (candidate) {
         candidate.free();
-        if (completed) await api.logout().catch(() => undefined);
+        if (completed && api.signedIn) await api.logout(AbortSignal.timeout(5_000)).catch(() => undefined);
       }
     }
   }

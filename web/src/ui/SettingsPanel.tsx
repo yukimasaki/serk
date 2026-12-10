@@ -67,6 +67,7 @@ export function SettingsPanel({
   focusPasskeys = false,
   focusDelete = false,
   focusRecovery = false,
+  onRecoveryFocused,
   accountExit,
 }: {
   session: VaultSession;
@@ -78,6 +79,7 @@ export function SettingsPanel({
   /** アカウントの削除を開いて送る（削除のために復旧コードでログインし直した直後）。 */
   focusDelete?: boolean;
   focusRecovery?: boolean;
+  onRecoveryFocused?: () => void;
   accountExit?: AccountExit;
 }) {
   const settings = useSettings();
@@ -150,7 +152,13 @@ export function SettingsPanel({
           onPasskeyStepChange={setPasskeyStep}
         />
         <EmergencyKitRow session={session} />
-        <RecoveryKeySettings session={session} refresh={passkeysVersion} focus={focusRecovery} onRelogin={onRelogin} />
+        <RecoveryKeySettings
+          session={session}
+          refresh={passkeysVersion}
+          focus={focusRecovery}
+          onFocused={onRecoveryFocused}
+          onRelogin={onRelogin}
+        />
         <DeviceAccountRow />
         {!passkeyStep && (
           <PasskeySettings

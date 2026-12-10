@@ -8,7 +8,7 @@ import {
 } from "../api/recovery";
 import { getPasskey, PasskeyCancelledError } from "../lib/webauthn";
 import type { AccountConfirmation } from "../vault/accountRecords";
-import { describeAuthError, openRecoveryKey, recoveryAuthKey, RECOVERY_OUTCOME_UNKNOWN, VaultSession } from "../vault/session";
+import { describeAuthError, openRecoveryKey, recoveryAuthKey, RECOVERY_OUTCOME_UNKNOWN, RecoverySignInError, VaultSession } from "../vault/session";
 import {
   AccountConfirmForm, AuthLayout, EmailInput, ErrorMessage, FormTitle, MIN_PASSWORD_LENGTH, PasswordInput, SecretKeyInput,
 } from "./AuthScreen";
@@ -18,7 +18,7 @@ type Step =
   | { kind: "keys" }
   | { kind: "secondFactor"; ref: RecoveryAttempt }
   | { kind: "password"; ref: RecoveryAttempt; material: RecoveryMaterial; opened: OpenedRecovery }
-  | { kind: "relogin" };
+  | { kind: "relogin"; completed: boolean };
 
 const ATTEMPT_MS = 10 * 60_000;
 const formClass = "flex flex-col gap-4";
@@ -192,12 +192,15 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
       onRecovered(session);
     } catch (err) {
       if (signal.aborted) return;
-      if (err instanceof Error && err.message === RECOVERY_OUTCOME_UNKNOWN) {
+      if (err instanceof RecoverySignInError || (err instanceof Error && err.message === RECOVERY_OUTCOME_UNKNOWN)) {
+        const completed = err instanceof RecoverySignInError;
         discard();
         clearFields();
-        setStep({ kind: "relogin" });
-        setError(RECOVERY_OUTCOME_UNKNOWN);
+        setStep({ kind: "relogin", completed });
+        setError(completed ? null : RECOVERY_OUTCOME_UNKNOWN);
         setBusy(false);
+      } else if (err instanceof ApiError && err.code === "second_factor_failed") {
+        restart("2 段階認証をやり直してください。");
       } else if (err instanceof ApiError && err.status === 401) {
         restart("復旧セッションの有効期限が切れました。");
       } else {
@@ -216,7 +219,7 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
   return (
     <AuthLayout>
       {confirming ? (
-        <AccountConfirmForm kind={confirming.kind} onAnswer={(ok) => {
+        <AccountConfirmForm kind={confirming.kind} afterRecovery onAnswer={(ok) => {
           confirmation.current = null;
           setConfirming(null);
           confirming.answer(ok);
@@ -231,7 +234,7 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
             <SecretKeyInput value={secretKey} onChange={setSecretKey} />
           </fieldset>
           {error && <ErrorMessage>{error}</ErrorMessage>}
-          <Button type="submit" disabled={busy}>{busy ? "確認中…" : "続行"}</Button>
+          <Button type="submit" disabled={busy}>{busy ? "確認中…" : "次へ"}</Button>
           {back}
         </form>
       ) : step.kind === "secondFactor" ? (
@@ -263,7 +266,9 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
         </form>
       ) : (
         <section className={formClass} aria-labelledby={title}>
-          <FormTitle id={title}>マスターパスワードを再設定</FormTitle>
+          <FormTitle id={title}>
+            {step.completed ? "マスターパスワードを再設定しました" : "マスターパスワードを再設定"}
+          </FormTitle>
           {error && <ErrorMessage>{error}</ErrorMessage>}
           <Button type="button" onClick={() => window.location.assign("/")}>ログインに戻る</Button>
         </section>

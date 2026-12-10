@@ -51,6 +51,7 @@ export function VaultScreen({
   initialNotice = null,
   securityNotice = null,
   initialPanel = null,
+  onRecoveryFocused,
   accountExit,
   onRelogin,
 }: {
@@ -69,6 +70,7 @@ export function VaultScreen({
    * 設定のアカウントの削除。削除のために復旧コードでログインし直したとき）。
    */
   initialPanel?: "passkeys" | "delete" | "recovery" | null;
+  onRecoveryFocused?: () => void;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [tag, setTag] = useState<string | null>(null);
@@ -398,6 +400,7 @@ export function VaultScreen({
               focusPasskeys={initialPanel === "passkeys"}
               focusDelete={initialPanel === "delete"}
               focusRecovery={initialPanel === "recovery"}
+              onRecoveryFocused={onRecoveryFocused}
               accountExit={accountExit}
               onRelogin={onRelogin}
             />

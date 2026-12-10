@@ -11,8 +11,8 @@ import { PrintCancelledError, printRecoveryKit } from "./EmergencyKit";
 
 type DialogState = { kind: "create" } | { kind: "delete" } | { kind: "draft"; draft: RecoveryKeyDraft };
 
-export function RecoveryKeySettings({ session, refresh, focus, onRelogin }: {
-  session: VaultSession; refresh: number; focus: boolean; onRelogin?: () => void;
+export function RecoveryKeySettings({ session, refresh, focus, onFocused, onRelogin }: {
+  session: VaultSession; refresh: number; focus: boolean; onFocused?: () => void; onRelogin?: () => void;
 }) {
   const title = useId();
   const dialogTitle = useId();
@@ -58,8 +58,11 @@ export function RecoveryKeySettings({ session, refresh, focus, onRelogin }: {
     if (modal && !dialog.current?.open) dialog.current?.showModal();
   }, [modal]);
   useEffect(() => {
-    if (focus && status) root.current?.scrollIntoView?.({ block: "nearest" });
-  }, [focus, status]);
+    if (focus && status && root.current) {
+      root.current.scrollIntoView({ block: "nearest" });
+      onFocused?.();
+    }
+  }, [focus, status, onFocused]);
 
   useEffect(() => {
     if (modal?.kind !== "draft" || stored) return;

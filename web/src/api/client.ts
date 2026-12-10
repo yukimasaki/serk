@@ -770,9 +770,9 @@ export class ApiClient {
     return res.recovery_codes;
   }
 
-  async logout(): Promise<void> {
+  async logout(signal?: AbortSignal): Promise<void> {
     try {
-      if (this.accessToken) await this.request("POST", "/auth/logout");
+      if (this.accessToken) await this.request("POST", "/auth/logout", { signal });
     } finally {
       this.clearTokens();
     }
