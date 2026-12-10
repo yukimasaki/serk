@@ -75,7 +75,10 @@ const ignores = readIgnores();
 const all = audit([]);
 const prod = audit(["--prod"]);
 const bundledDev = JSON.parse(readFileSync(join(ROOT, "third-party", "bundled-dev.json"), "utf8"))[project] ?? [];
-const shipped = new Set([...Object.keys(prod), ...bundledDev]);
+// 同じパッケージの別の版が本番と開発用の両方にあると、パッケージの名前だけでは分けられないので、
+// 本番の依存は、パッケージの名前と advisory の ID の組で照らす
+const prodKeys = new Set(Object.entries(prod).flatMap(([pkg, list]) => list.map((a) => `${pkg}\0${a.id}`)));
+const isShipped = (pkg, a) => bundledDev.includes(pkg) || prodKeys.has(`${pkg}\0${a.id}`);
 
 const failures = [];
 const warnings = [];
@@ -87,7 +90,7 @@ for (const [pkg, advisories] of Object.entries(all)) {
       continue;
     }
     const line = `${pkg}：${a.severity}：${a.title}（${a.vulnerable_versions}）${a.url}`;
-    if (shipped.has(pkg)) failures.push(`配布物に入る依存 ${line}`);
+    if (isShipped(pkg, a)) failures.push(`配布物に入る依存 ${line}`);
     else if (a.severity === "high" || a.severity === "critical") failures.push(`開発用の依存 ${line}`);
     else warnings.push(`開発用の依存 ${line}`);
   }
