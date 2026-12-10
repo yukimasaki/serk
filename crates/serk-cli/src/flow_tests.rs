@@ -2752,6 +2752,29 @@ fn onepassword_import_maps_vaults() {
     assert!(json.contains("同じタイトル"), "{json}");
     assert!(!json.contains("dummy"), "{json}");
 
+    // 対応表の出力先が既にあるとき・作れないときは、書き込む前に止まる。
+    let original = std::fs::read(&refs).unwrap();
+    for (path, expect) in [
+        (refs.clone(), "既にあります"),
+        (
+            f.dir.path().join("missing").join("refs.tsv"),
+            "対応表を書き出せません",
+        ),
+    ] {
+        let err = crate::import::onepassword::import(
+            &ctx,
+            &source,
+            &[map("Private", "work")],
+            Some(&path),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{err:#}").contains(expect), "{err:#}");
+    }
+    assert_eq!(std::fs::read(&refs).unwrap(), original);
+    assert_eq!(decrypt(&work).len(), 3);
+
     // 同じ Vault を名前と ID で指しても 1 つにまとめる。取り込まなかったアイテムは対応表に載せない。
     let again = f.dir.path().join("refs-2.tsv");
     let report = crate::import::onepassword::import(
@@ -2767,7 +2790,7 @@ fn onepassword_import_maps_vaults() {
     let table = std::fs::read_to_string(&again).unwrap();
     assert!(!table.contains("op://Work/"), "{table}");
     assert!(
-        table.contains("op://Private/deploy key/private key\tserk://work/deploy-key/private_key\n"),
+        table.contains("op://Private/deploy key/private key?ssh-format=openssh\tserk://work/deploy-key/private_key\n"),
         "{table}"
     );
 }

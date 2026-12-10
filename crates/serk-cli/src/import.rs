@@ -223,6 +223,8 @@ pub(crate) struct Plan {
     pub folders: Vec<Secret>,
     pub skipped: Vec<Note>,
     pub warnings: Vec<Note>,
+    /// 読めなかったアイテムの名前と、`items` の中で入るはずだった位置。タイトルの割り当てだけに使う。
+    pub reserved: Vec<(usize, Secret)>,
 }
 
 /// 書き出しのファイルを、ゼロ化するバッファへ読む。
@@ -302,6 +304,7 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
         folders: Vec::new(),
         skipped: Vec::new(),
         warnings: Vec::new(),
+        reserved: Vec::new(),
     };
     for C(item) in items {
         let name = item
@@ -607,10 +610,26 @@ impl Namer {
 ///
 /// Vault にあるタイトルは見ない（見ると、Vault の中身によって同じアイテムに付くタイトルが変わり、
 /// 流し直したときに重複を作る）。
+#[cfg(test)]
 pub(crate) fn assign_titles(items: &mut [Planned]) -> Vec<(Secret, Secret)> {
+    assign_titles_with(items, &[])
+}
+
+/// `reserved` の名前を、その位置にあるものとしてタイトルを割り当てる（作らないが、名前は取る）。
+/// 読めなかったアイテムがあっても、読めたときと同じタイトルが付く。
+pub(crate) fn assign_titles_with(
+    items: &mut [Planned],
+    reserved: &[(usize, Secret)],
+) -> Vec<(Secret, Secret)> {
     let mut namer = Namer::default();
     let mut renamed = Vec::new();
-    for item in items {
+    let mut pending = reserved.iter().peekable();
+    for (i, item) in items.iter_mut().enumerate() {
+        while let Some((_, name)) = pending.next_if(|(at, _)| *at <= i) {
+            drop(Zeroizing::new(
+                namer.pick(&Zeroizing::new(sanitize(name, "item"))),
+            ));
+        }
         let base = Zeroizing::new(sanitize(&item.name, "item"));
         let title = namer.pick(&base);
         if title != item.name.as_str() {
@@ -750,6 +769,35 @@ pub(crate) struct RefTable {
     pub count: usize,
 }
 
+impl RefTable {
+    /// 同じ `op://` の参照が 2 つ以上の行にあれば、その行をすべて外し、外した参照の数を返す
+    /// （同じ名前の保管庫やアイテムがあると、参照から取り込み先が 1 つに決まらないため）。
+    pub fn drop_ambiguous(&mut self) -> usize {
+        let source = |line: &str| line.split('\t').next().unwrap_or("").len();
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for line in self.text.lines() {
+            *seen.entry(&line[..source(line)]).or_default() += 1;
+        }
+        let ambiguous = seen.values().filter(|n| **n > 1).count();
+        if ambiguous == 0 {
+            return 0;
+        }
+        let mut kept = Zeroizing::new(String::with_capacity(self.text.len()));
+        let mut count = 0;
+        for line in self.text.lines() {
+            if seen.get(&line[..source(line)]) == Some(&1) {
+                kept.push_str(line);
+                kept.push('\n');
+                count += 1;
+            }
+        }
+        drop(seen);
+        self.text = kept;
+        self.count = count;
+        ambiguous
+    }
+}
+
 /// 計画したアイテムを Vault に作る（結果は出さずに返す）。
 ///
 /// `refs` を渡すと、作ったアイテムの参照を足す。
@@ -759,7 +807,7 @@ pub(crate) fn run(
     vault: Option<&str>,
     refs: Option<&mut RefTable>,
 ) -> anyhow::Result<Outcome> {
-    let renamed = assign_titles(&mut plan.items);
+    let renamed = assign_titles_with(&mut plan.items, &plan.reserved);
 
     let (account, store) = items::open_for_write(ctx)?;
     let v = store.vault(vault)?;
@@ -822,6 +870,7 @@ pub(crate) fn run(
         folders,
         skipped: mut skipped_list,
         warnings,
+        reserved: _,
     } = plan;
     for ((item, exists), mapped) in planned_items.iter_mut().zip(existing).zip(&mut mapped) {
         if exists {

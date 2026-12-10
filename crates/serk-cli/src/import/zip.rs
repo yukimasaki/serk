@@ -48,7 +48,8 @@ struct Entry {
 fn find(file: &mut std::fs::File, len: u64, name: &str) -> anyhow::Result<Option<Entry>> {
     // 終端レコードは、末尾から最大 64 KiB のコメントの手前にある。
     let tail_len = len.min((EOCD_LEN + 0xffff) as u64);
-    let mut tail = vec![0u8; usize::try_from(tail_len).map_err(|_| broken())?];
+    // 無圧縮の 1PUX では、末尾に値が入りうるので、ゼロ化する領域へ読む。
+    let mut tail = Zeroizing::new(vec![0u8; usize::try_from(tail_len).map_err(|_| broken())?]);
     read_at(file, len - tail_len, &mut tail)?;
     let eocd = (0..=tail.len().saturating_sub(EOCD_LEN))
         .rev()
@@ -62,26 +63,28 @@ fn find(file: &mut std::fs::File, len: u64, name: &str) -> anyhow::Result<Option
         "ZIP64 の 1PUX には対応していません"
     );
     anyhow::ensure!(u64::from(cd_offset) + u64::from(cd_size) <= len, broken());
-    // 中央ディレクトリはファイルの名前と位置だけを持つ（値を含まない）。
-    let mut cd = vec![0u8; cd_size as usize];
-    read_at(file, u64::from(cd_offset), &mut cd)?;
-    let mut at = 0usize;
+    // 中央ディレクトリは、固定の大きさのバッファで 1 件ずつ読む（記録された大きさで一度に
+    // 確保しない）。名前と位置だけを持ち、値を含まない。
+    file.seek(SeekFrom::Start(u64::from(cd_offset)))?;
+    let mut cd = std::io::BufReader::with_capacity(8 * 1024, (&mut *file).take(u64::from(cd_size)));
+    let mut header = [0u8; CDH_LEN];
+    let mut entry_name = Vec::new();
     for _ in 0..entries {
-        anyhow::ensure!(u32_at(&cd, at) == Some(CDH_SIG), broken());
-        let field = |off| u16_at(&cd, at + off).ok_or_else(broken);
-        let field32 = |off| u32_at(&cd, at + off).ok_or_else(broken);
+        cd.read_exact(&mut header).map_err(|_| broken())?;
+        anyhow::ensure!(u32_at(&header, 0) == Some(CDH_SIG), broken());
+        let field = |off| u16_at(&header, off).ok_or_else(broken);
+        let field32 = |off| u32_at(&header, off).ok_or_else(broken);
         let flags = field(8)?;
         let method = field(10)?;
         let crc = field32(16)?;
         let compressed = field32(20)?;
         let size = field32(24)?;
         let name_len = usize::from(field(28)?);
-        let extra_len = usize::from(field(30)?);
-        let comment_len = usize::from(field(32)?);
+        let extra_len = u64::from(field(30)?);
+        let comment_len = u64::from(field(32)?);
         let local = field32(42)?;
-        let entry_name = cd
-            .get(at + CDH_LEN..at + CDH_LEN + name_len)
-            .ok_or_else(broken)?;
+        entry_name.resize(name_len, 0);
+        cd.read_exact(&mut entry_name).map_err(|_| broken())?;
         if entry_name == name.as_bytes() {
             anyhow::ensure!(flags & 1 == 0, "暗号化された 1PUX は読めません");
             anyhow::ensure!(
@@ -96,7 +99,9 @@ fn find(file: &mut std::fs::File, len: u64, name: &str) -> anyhow::Result<Option
                 local: u64::from(local),
             }));
         }
-        at += CDH_LEN + name_len + extra_len + comment_len;
+        let skip = extra_len + comment_len;
+        let skipped = std::io::copy(&mut (&mut cd).take(skip), &mut std::io::sink())?;
+        anyhow::ensure!(skipped == skip, broken());
     }
     Ok(None)
 }

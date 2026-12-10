@@ -203,6 +203,8 @@ struct OpItem {
     fields: Vec<OpField>,
     /// アイテムごとの注意（取り込まなかったフィールドなど）。
     warnings: Vec<String>,
+    /// 中身を読めなかった理由（`op item get` の失敗）。読めなくても、タイトルの割り当ては残す。
+    unread: Option<String>,
 }
 
 impl OpItem {
@@ -216,6 +218,7 @@ impl OpItem {
             urls: Vec::new(),
             fields: Vec::new(),
             warnings: Vec::new(),
+            unread: None,
         }
     }
 }
@@ -261,7 +264,15 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
         urls,
         fields: source_fields,
         warnings,
+        unread,
     } = item;
+    if let Some(reason) = unread {
+        // 読めたときと同じタイトルを割り当てるため、位置を取っておく（流し直したときに、後ろの
+        // 同じ名前のアイテムの枝番が変わって重複を作らないように）。
+        plan.reserved.push((plan.items.len(), name.clone()));
+        plan.skipped.push(Note { name, reason });
+        return;
+    }
     if archived {
         plan.skipped.push(Note {
             name,
@@ -619,13 +630,20 @@ fn from_cli(item: CliItem) -> OpItem {
             continue;
         }
         // SSH 鍵は OpenSSH の形式を選ぶ（`value` は PKCS #8 のことがある）。
-        let openssh = f
-            .ssh_formats
-            .and_then(|C(s)| s.openssh)
-            .and_then(|C(o)| non_empty(o.value));
-        let Some(value) =
-            (if kind == "SSHKEY" { openssh } else { None }).or_else(|| non_empty(f.value))
-        else {
+        let openssh = if kind == "SSHKEY" {
+            f.ssh_formats
+                .and_then(|C(s)| s.openssh)
+                .and_then(|C(o)| non_empty(o.value))
+        } else {
+            None
+        };
+        // 対応表には、保存した値と同じ形式の参照を載せる。
+        let reference = if openssh.is_some() {
+            f.reference.map(openssh_ref)
+        } else {
+            f.reference
+        };
+        let Some(value) = openssh.or_else(|| non_empty(f.value)) else {
             continue;
         };
         let field_type = match kind {
@@ -661,9 +679,20 @@ fn from_cli(item: CliItem) -> OpItem {
             fixed,
             value,
             field_type,
-            reference: f.reference,
+            reference,
         });
     }
+    out
+}
+
+/// OpenSSH の形式を指す参照にする（`?ssh-format=openssh`）。
+fn openssh_ref(r: Secret) -> Secret {
+    if r.contains('?') {
+        return r;
+    }
+    let mut out = Zeroizing::new(String::with_capacity(r.len() + 19));
+    out.push_str(&r);
+    out.push_str("?ssh-format=openssh");
     out
 }
 
@@ -725,7 +754,7 @@ fn op_error(what: &str, e: OpError) -> anyhow::Error {
 }
 
 /// 選んだ保管庫のアイテムの中身を `op item get` で読む。取り込まない種類は読まない。
-fn op_fill(op: &dyn Op, vault: &mut SourceVault, plan: &mut Plan, progress: bool) {
+fn op_fill(op: &dyn Op, vault: &mut SourceVault, progress: bool) {
     let total = vault.heads.len();
     for (i, head) in vault.heads.iter().enumerate() {
         if head.category.kind().is_none() {
@@ -753,10 +782,11 @@ fn op_fill(op: &dyn Op, vault: &mut SourceVault, plan: &mut Plan, progress: bool
             });
         match read {
             Ok(item) => vault.items.push(item),
-            Err(e) => plan.skipped.push(Note {
-                name: head.name.clone(),
-                reason: format!("{e:#}"),
-            }),
+            Err(e) => {
+                let mut item = OpItem::new(Some(head.name.clone()), head.category);
+                item.unread = Some(format!("{e:#}"));
+                vault.items.push(item);
+            }
         }
     }
     if progress && total > 0 {
@@ -1114,7 +1144,12 @@ fn from_pux(item: PuxItem, vault_name: &str) -> OpItem {
                 let fixed = (category == Category::SshKey && section_title.is_none())
                     .then_some("private_key");
                 if let Some(k) = private {
-                    push(&mut out, k, FieldType::SshKey, fixed, field_ref.clone());
+                    let r = if k.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
+                        field_ref.clone().map(openssh_ref)
+                    } else {
+                        field_ref.clone()
+                    };
+                    push(&mut out, k, FieldType::SshKey, fixed, r);
                 }
                 if let (Some(m), Some(_)) = (meta, fixed) {
                     for (n, v) in [
@@ -1424,6 +1459,10 @@ pub(crate) struct Report {
     pub groups: Vec<GroupResult>,
     /// 書き出した対応表の件数。
     pub ref_count: Option<usize>,
+    /// 2 つ以上のアイテムを指すので、対応表から外した `op://` の参照の数。
+    pub ref_ambiguous: usize,
+    /// 対応表を書き出せなかった誤り（取り込みの結果は残す）。
+    pub ref_failure: Option<anyhow::Error>,
 }
 
 /// 保管庫の一覧を出す（取り込まない）。
@@ -1466,6 +1505,25 @@ pub(crate) fn import(
             targets.push(v.id);
         }
     }
+    // 対応表の出力先は、書き込む前に空のファイルとして作って押さえる。既にあるファイルは
+    // 上書きしない（取り込み元の 1PUX や、前の回の対応表を消さないため）。
+    let ref_file = match ref_map {
+        Some(path) => {
+            let fail = |e: crate::output::OutputError| {
+                anyhow::Error::new(e).context(format!("対応表を書き出せません: {}", path.display()))
+            };
+            anyhow::ensure!(
+                std::fs::symlink_metadata(path).is_err(),
+                "対応表の出力先が既にあります。別のファイル名を指定してください: {}",
+                path.display()
+            );
+            let file = crate::output::SecretFile::lock(path).map_err(fail)?;
+            file.replace(b"", 0o600, crate::output::Expect::Absent)
+                .map_err(fail)?;
+            Some((path, file))
+        }
+        None => None,
+    };
 
     // 入れる先ごとにまとめる（同じ Vault に入れる保管庫どうしで、タイトルを重ねない）。
     let mut groups: Vec<(String, String, Vec<usize>)> = Vec::new();
@@ -1483,11 +1541,12 @@ pub(crate) fn import(
             folders: Vec::new(),
             skipped: Vec::new(),
             warnings: Vec::new(),
+            reserved: Vec::new(),
         };
         let mut from = Vec::new();
         for i in members {
             if let Source::Op(op) = source {
-                op_fill(*op, &mut vaults[i], &mut plan, progress);
+                op_fill(*op, &mut vaults[i], progress);
             }
             let vault = &mut vaults[i];
             let folder = plan.folders.len();
@@ -1513,16 +1572,29 @@ pub(crate) fn import(
             break;
         }
     }
-    let mut ref_count = None;
-    if let (Some(path), Some(table)) = (ref_map, &table) {
-        crate::output::write_secret_file(path, table.text.as_bytes(), 0o600)
-            .with_context(|| format!("対応表を書き出せません: {}", path.display()))?;
-        ref_count = Some(table.count);
-    }
-    Ok(Report {
+    let mut report = Report {
         groups: results,
-        ref_count,
-    })
+        ref_count: None,
+        ref_ambiguous: 0,
+        ref_failure: None,
+    };
+    if let (Some((path, file)), Some(mut table)) = (ref_file, table) {
+        report.ref_ambiguous = table.drop_ambiguous();
+        match file.replace(
+            table.text.as_bytes(),
+            0o600,
+            crate::output::Expect::Content(b""),
+        ) {
+            Ok(()) => report.ref_count = Some(table.count),
+            Err(e) => {
+                report.ref_failure = Some(
+                    anyhow::Error::new(e)
+                        .context(format!("対応表を書き出せません: {}", path.display())),
+                );
+            }
+        }
+    }
+    Ok(report)
 }
 
 fn notes_json(list: &[Note]) -> Vec<serde_json::Value> {
@@ -1545,9 +1617,11 @@ pub(crate) fn report_json(report: &Report, ref_map: Option<&Path>) -> serde_json
             "warnings": notes_json(&g.outcome.warnings),
             "error": g.outcome.failure.as_ref().map(|e| format!("{e:#}")),
         })).collect::<Vec<_>>(),
-        "ref_map": ref_map.zip(report.ref_count).map(|(p, n)| serde_json::json!({
+        "ref_map": ref_map.map(|p| serde_json::json!({
             "path": p.display().to_string(),
-            "count": n,
+            "count": report.ref_count,
+            "ambiguous": report.ref_ambiguous,
+            "error": report.ref_failure.as_ref().map(|e| format!("{e:#}")),
         })),
     })
 }
@@ -1587,6 +1661,12 @@ pub fn onepassword(
         if let (Some(path), Some(n)) = (ref_map, report.ref_count) {
             println!("参照の対応表: {n} 件（{}）", path.display());
         }
+        if report.ref_ambiguous > 0 {
+            println!(
+                "同じ op:// の参照が 2 つ以上のアイテムを指すので、{} 件を対応表に載せていません",
+                report.ref_ambiguous
+            );
+        }
     }
     let clean = report.groups.iter().all(|g| g.outcome.clean());
     if let Some(e) = report
@@ -1594,6 +1674,9 @@ pub fn onepassword(
         .iter_mut()
         .find_map(|g| g.outcome.failure.take())
     {
+        return Err(e);
+    }
+    if let Some(e) = report.ref_failure.take() {
         return Err(e);
     }
     if let Some(path) = file {
@@ -1763,6 +1846,7 @@ mod tests {
             folders: Vec::new(),
             skipped: Vec::new(),
             warnings: Vec::new(),
+            reserved: Vec::new(),
         };
         for mut v in vaults {
             let folder = plan.folders.len();
@@ -1805,9 +1889,10 @@ mod tests {
             folders: Vec::new(),
             skipped: Vec::new(),
             warnings: Vec::new(),
+            reserved: Vec::new(),
         };
         for v in &mut vaults {
-            op_fill(&op, v, &mut plan, false);
+            op_fill(&op, v, false);
         }
         // クレジットカードは中身を読まない。
         assert!(!op.calls.borrow().iter().any(|c| c.contains("i-card")));
@@ -2152,6 +2237,105 @@ mod tests {
         assert_eq!(ymd(19_675), (2023, 11, 14));
         assert_eq!(ymd(-1), (1969, 12, 31));
         assert_eq!(ymd(11_016), (2000, 2, 29));
+    }
+
+    /// `op item get` に失敗したアイテムがあっても、読めたときと同じタイトルを割り当てる
+    /// （流し直したときに、後ろの同じ名前のアイテムが二重に作られないように）。
+    #[test]
+    fn unread_items_keep_their_title_slot() {
+        let item = |name: &str| {
+            let mut i = OpItem::new(Some(Zeroizing::new(name.to_owned())), Category::Password);
+            i.fields.push(OpField {
+                section: None,
+                label: Zeroizing::new("password".to_owned()),
+                fixed: Some("password"),
+                value: Zeroizing::new("dummy".to_owned()),
+                field_type: FieldType::Hidden,
+                reference: None,
+            });
+            i
+        };
+        let titles = |first_unread: bool| {
+            let mut plan = Plan {
+                items: Vec::new(),
+                folders: vec![Zeroizing::new("V".to_owned())],
+                skipped: Vec::new(),
+                warnings: Vec::new(),
+                reserved: Vec::new(),
+            };
+            let mut first = item("Same");
+            if first_unread {
+                first.unread = Some("読めません".to_owned());
+            }
+            for i in [first, item("Same"), item("Other")] {
+                plan_item(i, 0, &mut plan);
+            }
+            super::super::assign_titles_with(&mut plan.items, &plan.reserved);
+            plan.items
+                .iter()
+                .map(|i| i.payload.title.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles(false), ["Same", "Same-2", "Other"]);
+        assert_eq!(titles(true), ["Same-2", "Other"]);
+    }
+
+    /// OpenSSH の形式で保存した鍵は、対応表に OpenSSH の形式の参照を載せる。
+    #[test]
+    fn openssh_keys_map_the_openssh_reference() {
+        let op = sample();
+        let mut vaults = op_vaults(&op).unwrap();
+        for v in &mut vaults {
+            op_fill(&op, v, false);
+        }
+        let plan = plan_of(vaults);
+        let ssh = plan
+            .items
+            .iter()
+            .find(|i| i.payload.kind == "ssh_key")
+            .unwrap();
+        let refs: Vec<&str> = ssh.refs.iter().map(|(a, _)| a.as_str()).collect();
+        assert!(
+            refs.contains(&"op://Private/deploy key/private key?ssh-format=openssh"),
+            "{refs:?}"
+        );
+        assert!(refs.contains(&"op://Private/deploy key/public key"));
+
+        let vaults = pux_vaults(PUX.as_bytes()).unwrap();
+        let plan = plan_of(vaults);
+        let ssh = plan
+            .items
+            .iter()
+            .find(|i| i.payload.kind == "ssh_key")
+            .unwrap();
+        let key = ssh.refs.iter().find(|(_, f)| f.as_str() == "private_key");
+        let (r, _) = key.unwrap();
+        // 1PUX の鍵が OpenSSH の形式でなければ、既定の参照のまま。
+        let stored = get(&ssh.payload, "private_key").value.as_str();
+        assert_eq!(
+            r.ends_with("?ssh-format=openssh"),
+            stored.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+        );
+    }
+
+    /// 同じ op:// の参照が 2 つ以上のアイテムを指すときは、対応表に載せない。
+    #[test]
+    fn ambiguous_references_are_dropped() {
+        let mut table = crate::import::RefTable {
+            text: Zeroizing::new(
+                "op://V/A/password\tserk://one/A/password\n\
+                 op://V/B/password\tserk://one/B/password\n\
+                 op://V/A/password\tserk://two/A/password\n"
+                    .to_owned(),
+            ),
+            count: 3,
+        };
+        assert_eq!(table.drop_ambiguous(), 1);
+        assert_eq!(table.count, 1);
+        assert_eq!(
+            table.text.as_str(),
+            "op://V/B/password\tserk://one/B/password\n"
+        );
     }
 
     #[test]
