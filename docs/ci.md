@@ -17,7 +17,8 @@ runner は、ジョブの `runs-on` の式で決まる。
 runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
 ```
 
-- self-hosted の runner には sudo が無い。Rust の toolchain（rustup）、Bun、Playwright の Chromium の本体はジョブが毎回入れる。C のツール（`build-essential`）と、Chromium が要るシステムのライブラリは runner の側に入れてある。ジョブに新しいシステムのパッケージが要るときは、runner の側に足してもらう
+- fork からの PR を hosted に回す式は、PR の側でワークフローを書き換えれば外せる。fork のジョブを self-hosted の runner で動かさない守りの本体は runner の側にあり、runner を登録する仕組みが、fork からの PR の run（`head_repository` がこのリポジトリと違う run）のジョブを受け取らない。式は、fork の PR が self-hosted の runner を待ち続けないためのもの
+- self-hosted の runner には sudo が無い。Rust の toolchain（rustup）、Bun、Playwright の Chromium の本体はジョブが毎回入れる。C のツール（`build-essential`・`pkg-config`）、Node.js（`wasm-bindgen-test-runner` が WASM のテストを Node.js で動かす）、Git、Chromium が要るシステムのライブラリは runner の側に入れてある。runner を用意し直すときも、これらを入れる。ジョブに新しいシステムのパッケージが要るときは、runner の側に足してもらう
 - self-hosted の runner は 1 度に 1 本のジョブしか動かさない。1 回の CI の 9 本のジョブは順に動くので、hosted より結果が出るまでが長い
 
 ## hosted に戻す
@@ -39,7 +40,7 @@ gh variable delete CI_RUNS_ON
 
 ## 公開するとき
 
-public のリポジトリでは、誰でも fork から PR を出せる。self-hosted の runner でそのジョブを流すと、他人のコードが runner のマシンで動く。ワークフローは fork からの PR を hosted に回すが、それだけに頼らない。公開の前に次をする。
+public のリポジトリでは、誰でも fork から PR を出せる。self-hosted の runner でそのジョブを流すと、他人のコードが runner のマシンで動く。ワークフローの式は PR の側で書き換えられ、runner の側の検査も 1 段だけなので、それらに頼らない。公開の前に次をする。
 
 1. ワークフローの既定（`'["self-hosted","linux","x64","ci"]'`）を `'"ubuntu-latest"'` に変え、`CI` と `依存の脆弱性` を hosted に戻す。public のリポジトリでは、hosted の runner の分数は数えられない
 2. self-hosted の runner の登録の対象から、このリポジトリを外してもらう
