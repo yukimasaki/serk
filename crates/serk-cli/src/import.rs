@@ -1,0 +1,649 @@
+//! `serk import bitwarden`：Bitwarden のクライアントが書き出す、暗号化していない JSON から
+//! アイテムをまとめて作る（#151）。
+//!
+//! 作り方は `serk item create` と同じ（アイテムごとに Vault Key で暗号化して送る）。暗号の形式・AAD・
+//! サーバの API は変えない。
+//!
+//! ## 取り込む内容
+//!
+//! | Bitwarden | serk |
+//! |---|---|
+//! | ログイン（type 1） | 種類 `login`。`username`（text）・`password`（hidden）・`url`・`url-2`…（url）・`otp`（totp） |
+//! | セキュアメモ（type 2） | 種類 `secret_bundle`。本文はメモ |
+//! | SSH 鍵（type 5） | 種類 `ssh_key`。`private_key`（ssh_key）・`public_key`・`fingerprint`（text） |
+//! | カード（type 3）・ID（type 4） | 取り込まない（serk に種類が無い） |
+//! | カスタムフィールド | text・hidden はそのまま、boolean は text（`true`・`false`）。linked は値が無いので取り込まない |
+//! | メモ | メモ |
+//! | フォルダ | タグ（フォルダの名前） |
+//!
+//! パスワードの履歴、パスキー、添付ファイル（JSON に入らない）は取り込まない。
+//!
+//! ## タイトル
+//!
+//! serk のタイトルは `serk://` の参照に使うので、文字・数字・`-`・`_`・`.` だけにする。使えない文字は
+//! `-` に置き換え、ファイルの中で重なれば `-2`・`-3` を付ける。Vault に同じタイトルのアイテムが
+//! あれば作らずに「取り込めなかった」に出す。このため、同じファイルを 2 回流しても重複は作らない
+//! （途中で止まったときは、流し直せば残りだけを作る）。
+//!
+//! ## 秘密の値の扱い
+//!
+//! ファイルはゼロ化するバッファへ読み、文字列は入力から借用したまま、ゼロ化される型へ展開する
+//! （`serk_core::json`）。JSON の誤りは位置だけを出し、値を含む `serde_json` のメッセージは出さない。
+
+use std::collections::HashSet;
+use std::io::Read as _;
+use std::path::Path;
+
+use anyhow::Context as _;
+use serde::Deserialize;
+use serde::de::{Deserializer, Error as _, IgnoredAny};
+use serde_json::value::RawValue;
+use serk_core::{Field, FieldType, ItemPayload, Section};
+use zeroize::Zeroizing;
+
+use crate::api::ItemDto;
+use crate::items::{self, KIND_LOGIN};
+use crate::session::{self, Ctx};
+
+/// 読む書き出しのファイルの大きさの上限（バイト）。
+pub const MAX_EXPORT: u64 = 64 * 1024 * 1024;
+
+type Secret = Zeroizing<String>;
+
+/// 省略・`null` を `None` にし、文字列はゼロ化される型へ展開する。
+fn opt_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Secret>, D::Error> {
+    match Option::<&'de RawValue>::deserialize(d)? {
+        None => Ok(None),
+        Some(raw) => serk_core::json::secret_zeroizing_string(raw)
+            .map(Some)
+            .map_err(|_| D::Error::custom("文字列ではありません")),
+    }
+}
+
+#[derive(Deserialize)]
+struct Export {
+    #[serde(default)]
+    encrypted: Option<bool>,
+    #[serde(default)]
+    folders: Option<Vec<Folder>>,
+    #[serde(default)]
+    items: Option<Vec<BwItem>>,
+}
+
+#[derive(Deserialize)]
+struct Folder {
+    #[serde(default, deserialize_with = "opt_secret")]
+    id: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    name: Option<Secret>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BwItem {
+    #[serde(rename = "type")]
+    kind: u8,
+    #[serde(default, deserialize_with = "opt_secret")]
+    name: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    notes: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    folder_id: Option<Secret>,
+    #[serde(default)]
+    fields: Option<Vec<BwField>>,
+    #[serde(default)]
+    login: Option<Login>,
+    #[serde(default)]
+    ssh_key: Option<SshKey>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Login {
+    #[serde(default, deserialize_with = "opt_secret")]
+    username: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    password: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    totp: Option<Secret>,
+    #[serde(default)]
+    uris: Option<Vec<Uri>>,
+    #[serde(default)]
+    fido2_credentials: Option<Vec<IgnoredAny>>,
+}
+
+#[derive(Deserialize)]
+struct Uri {
+    #[serde(default, deserialize_with = "opt_secret")]
+    uri: Option<Secret>,
+}
+
+#[derive(Deserialize)]
+struct BwField {
+    #[serde(default, deserialize_with = "opt_secret")]
+    name: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    value: Option<Secret>,
+    #[serde(rename = "type", default)]
+    kind: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SshKey {
+    #[serde(default, deserialize_with = "opt_secret")]
+    private_key: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    public_key: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    key_fingerprint: Option<Secret>,
+}
+
+/// 取り込むアイテム（タイトルはまだ決めていない）。
+pub(crate) struct Planned {
+    /// Bitwarden での名前。
+    pub name: String,
+    pub payload: ItemPayload,
+}
+
+/// アイテムごとの「取り込めなかった」「注意」の 1 行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Note {
+    pub name: String,
+    pub reason: String,
+}
+
+/// 書き出しを読んだ結果。
+pub(crate) struct Plan {
+    pub items: Vec<Planned>,
+    pub skipped: Vec<Note>,
+    pub warnings: Vec<Note>,
+}
+
+/// 書き出しのファイルを、ゼロ化するバッファへ読む。
+fn read_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("ファイルを開けません: {}", path.display()))?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    anyhow::ensure!(
+        len <= MAX_EXPORT,
+        "ファイルが大きすぎます（{} MiB まで）",
+        MAX_EXPORT / 1024 / 1024
+    );
+    let cap = usize::try_from(len.min(MAX_EXPORT) + 1).unwrap_or(0);
+    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
+    file.take(MAX_EXPORT + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("ファイルを読めません: {}", path.display()))?;
+    anyhow::ensure!(
+        buf.len() as u64 <= MAX_EXPORT,
+        "ファイルが大きすぎます（{} MiB まで）",
+        MAX_EXPORT / 1024 / 1024
+    );
+    Ok(buf)
+}
+
+const ENCRYPTED: &str = "暗号化された書き出しは読めません。Bitwarden の「保管庫をエクスポート」で、\
+形式に「.json」（暗号化なし）を選んで書き出し直してください（CLI では `bw export --format json`）";
+
+/// 書き出しの JSON を読み、取り込むアイテムに変える（サーバには触れない）。
+pub(crate) fn plan(json: &[u8]) -> anyhow::Result<Plan> {
+    let export: Export = serde_json::from_slice(json).map_err(|e| {
+        // serde_json のメッセージは値を含むことがあるので、位置だけを出す。
+        anyhow::anyhow!(
+            "Bitwarden の書き出し（JSON）として読めません（{} 行 {} 列）",
+            e.line(),
+            e.column()
+        )
+    })?;
+    anyhow::ensure!(export.encrypted != Some(true), ENCRYPTED);
+    let items = export
+        .items
+        .context("Bitwarden の書き出し（JSON）ではありません（items がありません）")?;
+    let folders: Vec<(Secret, Secret)> = export
+        .folders
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|f| Some((f.id?, f.name?)))
+        .collect();
+
+    let mut out = Plan {
+        items: Vec::new(),
+        skipped: Vec::new(),
+        warnings: Vec::new(),
+    };
+    for item in items {
+        let name = item
+            .name
+            .as_deref()
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "（名前なし）".to_owned());
+        let skip = |reason: &str| Note {
+            name: name.clone(),
+            reason: reason.to_owned(),
+        };
+        let (kind, mut fields) = match item.kind {
+            1 => (KIND_LOGIN, login_fields(&item, &name, &mut out.warnings)),
+            2 => ("secret_bundle", Vec::new()),
+            3 => {
+                out.skipped
+                    .push(skip("カードは serk のアイテムの種類にありません"));
+                continue;
+            }
+            4 => {
+                out.skipped
+                    .push(skip("ID は serk のアイテムの種類にありません"));
+                continue;
+            }
+            5 => ("ssh_key", ssh_fields(&item)),
+            n => {
+                out.skipped
+                    .push(skip(&format!("対応していない種類です（type {n}）")));
+                continue;
+            }
+        };
+        for f in item.fields.iter().flatten() {
+            let field_type = match f.kind {
+                0 | 2 => FieldType::Text,
+                1 => FieldType::Hidden,
+                // linked（3）はほかのフィールドを指すだけで、値を持たない。
+                _ => continue,
+            };
+            let raw_name = f.name.as_deref().map(String::as_str).unwrap_or_default();
+            fields.push(field(
+                raw_name,
+                f.value.as_deref().map(String::as_str).unwrap_or_default(),
+                field_type,
+            ));
+        }
+        dedupe_field_names(&mut fields);
+
+        let mut payload = ItemPayload::new(kind, String::new());
+        if let Some(notes) = &item.notes {
+            payload.notes = notes.as_str().to_owned();
+        }
+        if let Some(fid) = &item.folder_id
+            && let Some((_, folder)) = folders.iter().find(|(id, _)| id == fid)
+        {
+            payload.tags.push(folder.as_str().to_owned());
+        }
+        if !fields.is_empty() {
+            payload.sections.push(Section {
+                name: String::new(),
+                fields,
+                extra: Default::default(),
+            });
+        }
+        out.items.push(Planned { name, payload });
+    }
+    Ok(out)
+}
+
+fn field(name: &str, value: &str, field_type: FieldType) -> Field {
+    Field {
+        name: sanitize(name, "field"),
+        value: value.to_owned(),
+        field_type,
+        protected: false,
+        extra: Default::default(),
+    }
+}
+
+fn non_empty(v: &Option<Secret>) -> Option<&str> {
+    v.as_deref().map(String::as_str).filter(|s| !s.is_empty())
+}
+
+fn login_fields(item: &BwItem, name: &str, warnings: &mut Vec<Note>) -> Vec<Field> {
+    let mut fields = Vec::new();
+    let Some(login) = &item.login else {
+        return fields;
+    };
+    if let Some(u) = non_empty(&login.username) {
+        fields.push(field("username", u, FieldType::Text));
+    }
+    if let Some(p) = non_empty(&login.password) {
+        fields.push(field("password", p, FieldType::Hidden));
+    }
+    let uris = login
+        .uris
+        .iter()
+        .flatten()
+        .filter_map(|u| non_empty(&u.uri));
+    for (i, uri) in uris.enumerate() {
+        let n = if i == 0 {
+            "url".to_owned()
+        } else {
+            format!("url-{}", i + 1)
+        };
+        fields.push(field(&n, uri, FieldType::Url));
+    }
+    if let Some(totp) = non_empty(&login.totp) {
+        if serk_core::Totp::parse(totp).is_ok() {
+            fields.push(field("otp", totp, FieldType::Totp));
+        } else {
+            // Steam のコードなど、serk でコードを作れない値。値は失わずに隠して持つ。
+            fields.push(field("otp", totp, FieldType::Hidden));
+            warnings.push(Note {
+                name: name.to_owned(),
+                reason: "ワンタイムパスワードの形式を読めないので、hidden のフィールド otp で取り込みました"
+                    .to_owned(),
+            });
+        }
+    }
+    if login
+        .fido2_credentials
+        .as_ref()
+        .is_some_and(|c| !c.is_empty())
+    {
+        warnings.push(Note {
+            name: name.to_owned(),
+            reason: "パスキーは取り込んでいません".to_owned(),
+        });
+    }
+    fields
+}
+
+fn ssh_fields(item: &BwItem) -> Vec<Field> {
+    let mut fields = Vec::new();
+    let Some(key) = &item.ssh_key else {
+        return fields;
+    };
+    if let Some(v) = non_empty(&key.private_key) {
+        fields.push(field("private_key", v, FieldType::SshKey));
+    }
+    if let Some(v) = non_empty(&key.public_key) {
+        fields.push(field("public_key", v, FieldType::Text));
+    }
+    if let Some(v) = non_empty(&key.key_fingerprint) {
+        fields.push(field("fingerprint", v, FieldType::Text));
+    }
+    fields
+}
+
+/// 名前を `serk://` の参照に使える形にする（使えない文字は `-`、続く `-` は 1 つ、両端の `-` は除く）。
+pub(crate) fn sanitize(name: &str, fallback: &str) -> String {
+    let allowed = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut out = String::with_capacity(name.len());
+    for c in name.trim().chars() {
+        let c = if allowed(c) { c } else { '-' };
+        if c == '-' && out.ends_with('-') {
+            continue;
+        }
+        out.push(c);
+    }
+    let out = out.trim_matches('-');
+    if out.is_empty() || out == "." || out == ".." {
+        fallback.to_owned()
+    } else {
+        out.to_owned()
+    }
+}
+
+/// `base`、`base-2`、`base-3`… のうち、`taken` に無い最初のもの。
+fn first_free(base: &str, taken: &HashSet<String>) -> String {
+    if !taken.contains(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|c| !taken.contains(c))
+        .unwrap_or_default()
+}
+
+fn dedupe_field_names(fields: &mut [Field]) {
+    let mut taken = HashSet::new();
+    for f in fields {
+        let name = first_free(&f.name, &taken);
+        taken.insert(name.clone());
+        f.name = name;
+    }
+}
+
+/// アイテムごとに、ファイルの中で重ならないタイトルを決める。
+///
+/// Vault にあるタイトルは見ない（見ると、Vault の中身によって同じアイテムに付くタイトルが変わり、
+/// 流し直したときに重複を作る）。
+pub(crate) fn assign_titles(items: &mut [Planned]) -> Vec<(String, String)> {
+    let mut taken = HashSet::new();
+    let mut renamed = Vec::new();
+    for item in items {
+        let title = first_free(&sanitize(&item.name, "item"), &taken);
+        taken.insert(title.clone());
+        if title != item.name {
+            renamed.push((item.name.clone(), title.clone()));
+        }
+        item.payload.title = title;
+    }
+    renamed
+}
+
+/// `serk import bitwarden <ファイル> [--vault <Vault>]`。
+pub fn bitwarden(ctx: &Ctx, path: &Path, vault: Option<&str>) -> anyhow::Result<()> {
+    let json = read_file(path)?;
+    let mut plan = plan(&json)?;
+    drop(json);
+    let renamed = assign_titles(&mut plan.items);
+
+    let (account, store) = items::open_for_write(ctx)?;
+    let v = store.vault(vault)?;
+    let label = store.vault_label(&v)?;
+    let existing: HashSet<String> = store
+        .items(&v, false)?
+        .into_iter()
+        .map(|(_, p)| p.title.clone())
+        .collect();
+
+    let mut skipped = plan.skipped;
+    let mut created = 0usize;
+    let mut failure = None;
+    for item in &plan.items {
+        if existing.contains(&item.payload.title) {
+            skipped.push(Note {
+                name: item.name.clone(),
+                reason: format!(
+                    "同じタイトルのアイテム {} が Vault にあります",
+                    item.payload.title
+                ),
+            });
+            continue;
+        }
+        let result = (|| {
+            let id = items::new_id()?;
+            let env = store.keys().encrypt_item(&v, &id, 1, &item.payload)?;
+            let done: ItemDto = session::with_api(&ctx.home, &account, |api| {
+                api.create_item(&v.id, &id, &env, v.generation, v.key_epoch)
+            })?;
+            items::check_response(ctx, 1, &done)
+        })();
+        match result {
+            Ok(()) => created += 1,
+            Err(e) => {
+                failure = Some((item.name.clone(), e));
+                break;
+            }
+        }
+    }
+    drop(store);
+    if created > 0 {
+        items::after_write(ctx, &account);
+    }
+
+    println!("取り込みました: {created} 件（Vault {label}）");
+    if !renamed.is_empty() {
+        println!("タイトルを変えたアイテム: {} 件", renamed.len());
+        for (from, to) in &renamed {
+            println!("  {from} → {to}");
+        }
+    }
+    if !skipped.is_empty() {
+        println!("取り込めなかったアイテム: {} 件", skipped.len());
+        for n in &skipped {
+            println!("  {}: {}", n.name, n.reason);
+        }
+    }
+    if !plan.warnings.is_empty() {
+        println!("注意: {} 件", plan.warnings.len());
+        for n in &plan.warnings {
+            println!("  {}: {}", n.name, n.reason);
+        }
+    }
+    if let Some((name, e)) = failure {
+        return Err(e.context(format!(
+            "{name} で止まりました。流し直すと、取り込んだアイテムは飛ばして残りを取り込みます"
+        )));
+    }
+    eprintln!("書き出したファイルを削除してください: {}", path.display());
+    Ok(())
+}
+
+/// 実在しないダミーの書き出し（値はすべて作ったもの）。テストで使う。
+#[cfg(test)]
+pub(crate) const SAMPLE: &str = r#"{
+      "encrypted": false,
+      "folders": [{"id": "f-1", "name": "Work"}],
+      "items": [
+        {"id": "1", "type": 1, "name": "Example Site", "notes": "memo\nline2", "folderId": "f-1",
+         "favorite": false, "reprompt": 0,
+         "fields": [
+           {"name": "PIN code", "value": "dummy-pin-0000", "type": 1, "linkedId": null},
+           {"name": "region", "value": "eu", "type": 0, "linkedId": null},
+           {"name": "beta", "value": "true", "type": 2, "linkedId": null},
+           {"name": "linked", "value": null, "type": 3, "linkedId": 100},
+           {"name": "password", "value": "dummy-extra", "type": 1, "linkedId": null}
+         ],
+         "login": {"username": "alice@example.com", "password": "dummy-pass-1",
+           "totp": "JBSWY3DPEHPK3PXP",
+           "uris": [{"match": null, "uri": "https://example.com/login"},
+                    {"match": null, "uri": "https://app.example.com"}],
+           "fido2Credentials": []},
+         "collectionIds": null, "passwordHistory": [{"lastUsedDate": "2020-01-01T00:00:00.000Z", "password": "old-dummy"}]},
+        {"id": "2", "type": 2, "name": "Note", "notes": "secret \"note\" あ", "secureNote": {"type": 0}, "folderId": null},
+        {"id": "3", "type": 3, "name": "My Card", "card": {"number": "4111111111111111"}},
+        {"id": "4", "type": 4, "name": "Me", "identity": {"firstName": "Taro"}},
+        {"id": "5", "type": 5, "name": "deploy key", "sshKey": {"privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----", "publicKey": "ssh-ed25519 AAAA dummy", "keyFingerprint": "SHA256:dummy"}},
+        {"id": "6", "type": 1, "name": "Example Site", "login": {"username": "bob", "password": "dummy-pass-2", "totp": "steam://ABCDEF", "uris": null, "fido2Credentials": [{"credentialId": "x"}]}},
+        {"id": "7", "type": 9, "name": "Future"}
+      ]
+    }"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get<'a>(p: &'a ItemPayload, name: &str) -> &'a Field {
+        p.field("", name).unwrap_or_else(|| panic!("{name}"))
+    }
+
+    #[test]
+    fn maps_items_fields_and_reasons() {
+        let mut plan = plan(SAMPLE.as_bytes()).unwrap();
+        let renamed = assign_titles(&mut plan.items);
+        let titles: Vec<&str> = plan
+            .items
+            .iter()
+            .map(|i| i.payload.title.as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            ["Example-Site", "Note", "deploy-key", "Example-Site-2"]
+        );
+        assert_eq!(renamed.len(), 3);
+        assert!(renamed.contains(&("Example Site".into(), "Example-Site-2".into())));
+
+        let login = &plan.items[0].payload;
+        assert_eq!(login.kind, "login");
+        assert_eq!(login.notes, "memo\nline2");
+        assert_eq!(login.tags, ["Work"]);
+        assert_eq!(get(login, "username").value, "alice@example.com");
+        assert_eq!(get(login, "username").field_type, FieldType::Text);
+        assert_eq!(get(login, "password").value, "dummy-pass-1");
+        assert_eq!(get(login, "password").field_type, FieldType::Hidden);
+        assert_eq!(get(login, "url").value, "https://example.com/login");
+        assert_eq!(get(login, "url-2").field_type, FieldType::Url);
+        assert_eq!(get(login, "otp").field_type, FieldType::Totp);
+        assert_eq!(get(login, "PIN-code").field_type, FieldType::Hidden);
+        assert_eq!(get(login, "region").field_type, FieldType::Text);
+        assert_eq!(get(login, "beta").value, "true");
+        // カスタムフィールドの名前が既定のフィールドと重なれば、番号を付ける。
+        assert_eq!(get(login, "password-2").value, "dummy-extra");
+        assert!(login.field("", "linked").is_none());
+        // パスワードの履歴は取り込まない。
+        let json =
+            String::from_utf8(serk_core::json::to_vec_zeroizing(login).unwrap().to_vec()).unwrap();
+        assert!(!json.contains("old-dummy"));
+
+        let note = &plan.items[1].payload;
+        assert_eq!(note.kind, "secret_bundle");
+        assert_eq!(note.notes, "secret \"note\" あ");
+        assert!(note.sections.is_empty());
+
+        let ssh = &plan.items[2].payload;
+        assert_eq!(ssh.kind, "ssh_key");
+        assert_eq!(get(ssh, "private_key").field_type, FieldType::SshKey);
+        assert_eq!(get(ssh, "public_key").value, "ssh-ed25519 AAAA dummy");
+
+        let second = &plan.items[3].payload;
+        assert_eq!(get(second, "otp").field_type, FieldType::Hidden);
+        assert!(second.field("", "url").is_none());
+
+        let skipped: Vec<&str> = plan.skipped.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(skipped, ["My Card", "Me", "Future"]);
+        assert!(plan.skipped[0].reason.contains("カード"));
+        assert!(plan.skipped[2].reason.contains("type 9"));
+        let warnings: Vec<&str> = plan.warnings.iter().map(|n| n.reason.as_str()).collect();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("otp"));
+        assert!(warnings[1].contains("パスキー"));
+        // カードの値は読まない（理由にも出ない）。
+        assert!(!format!("{:?}", plan.skipped).contains("4111"));
+    }
+
+    #[test]
+    fn refuses_encrypted_and_other_files_without_echoing_values() {
+        for encrypted in [
+            r#"{"encrypted": true, "passwordProtected": true, "salt": "x", "data": "2.dummy"}"#,
+            r#"{"encrypted": true, "encKeyValidation_DO_NOT_EDIT": "2.x", "folders": [], "items": []}"#,
+        ] {
+            let err = plan(encrypted.as_bytes()).err().unwrap();
+            assert!(format!("{err}").contains("暗号化された書き出し"), "{err}");
+            assert!(format!("{err}").contains("bw export --format json"));
+        }
+        let err = plan(br#"{"version": 1}"#).err().unwrap();
+        assert!(format!("{err}").contains("items"), "{err}");
+
+        // 型の誤りのメッセージに値を出さない（serde_json は値を含めることがある）。
+        let bad = r#"{"encrypted": false, "items": [{"type": "SECRETVALUE", "name": "x"}]}"#;
+        let err = plan(bad.as_bytes()).err().unwrap();
+        let shown = format!("{err:#} {err:?}");
+        assert!(!shown.contains("SECRETVALUE"), "{shown}");
+        assert!(shown.contains("行"), "{shown}");
+        let broken = r#"{"items": [{"type": 1, "name": "SECRETVALUE"#;
+        let shown = format!("{:#}", plan(broken.as_bytes()).err().unwrap());
+        assert!(!shown.contains("SECRETVALUE"), "{shown}");
+    }
+
+    #[test]
+    fn sanitizes_names() {
+        assert_eq!(sanitize("  GitHub (work) ", "item"), "GitHub-work");
+        assert_eq!(sanitize("a/b\\c", "item"), "a-b-c");
+        assert_eq!(sanitize("日本語 の 名前", "item"), "日本語-の-名前");
+        assert_eq!(sanitize("..", "item"), "item");
+        assert_eq!(sanitize("!!!", "item"), "item");
+        assert_eq!(sanitize("api.v1_x", "item"), "api.v1_x");
+        for s in ["GitHub (work)", "a/b", "日本語 の 名前", "", "-x-"] {
+            let out = sanitize(s, "item");
+            crate::uri::validate_segment(crate::uri::Segment::Item, &out).unwrap();
+        }
+    }
+
+    #[test]
+    fn reads_files_within_the_limit() {
+        let dir = crate::testing::TempDir::new();
+        let path = dir.path().join("export.json");
+        std::fs::write(&path, SAMPLE).unwrap();
+        assert_eq!(read_file(&path).unwrap().as_slice(), SAMPLE.as_bytes());
+        let missing = dir.path().join("none.json");
+        assert!(read_file(&missing).is_err());
+    }
+}

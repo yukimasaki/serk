@@ -267,7 +267,7 @@ pub fn open_store(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
 }
 
 /// 書き込み用：先に同期してから Store を開く。
-fn open_for_write(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
+pub(crate) fn open_for_write(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
     let account = ctx.home.account()?;
     let (cache, _) = session::sync_now(&ctx.home, &account)?;
     let keys = session::open_keys(ctx, &account)?;
@@ -280,7 +280,7 @@ fn open_for_write(ctx: &Ctx) -> anyhow::Result<(Account, Store)> {
 /// （ゴミ箱への移動・復元。中身は変わらない）なので、AAD の検証を通った番号として扱える。
 /// 応答の版番号が違えば、サーバが巻き戻した疑いがあるのでエラーにする。保存は同期とは別に
 /// 行うので、このあとの同期に失敗しても基準は進む（ADR 0006 の 2.1）。
-fn check_response(ctx: &Ctx, expected: i64, item: &ItemDto) -> anyhow::Result<()> {
+pub(crate) fn check_response(ctx: &Ctx, expected: i64, item: &ItemDto) -> anyhow::Result<()> {
     anyhow::ensure!(
         item.revision == expected,
         "サーバの応答のアイテム {} の版番号が {} でした（期待したのは {expected}）。\
@@ -296,13 +296,13 @@ fn check_response(ctx: &Ctx, expected: i64, item: &ItemDto) -> anyhow::Result<()
     }])
 }
 
-fn new_id() -> anyhow::Result<String> {
+pub(crate) fn new_id() -> anyhow::Result<String> {
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).map_err(|_| anyhow::anyhow!("乱数を取れません"))?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
 }
 
-fn after_write(ctx: &Ctx, account: &Account) {
+pub(crate) fn after_write(ctx: &Ctx, account: &Account) {
     if let Err(e) = session::sync_now(&ctx.home, account) {
         eprintln!(
             "警告: 書き込みのあとの同期に失敗しました（{}）。`serk sync` を実行してください",

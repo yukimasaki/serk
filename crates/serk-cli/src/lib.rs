@@ -13,6 +13,7 @@ pub mod api;
 pub mod dotenv;
 pub mod engine;
 pub mod exec;
+pub mod import;
 pub mod inject;
 pub mod items;
 pub mod json;
@@ -100,6 +101,9 @@ pub enum Command {
     Check(CheckArgs),
     /// マニフェスト（`serk.toml`）のターゲットへ配布する。
     Apply(ApplyArgs),
+    /// ほかのパスワードマネージャーの書き出しから、アイテムをまとめて作成する。
+    #[command(subcommand)]
+    Import(ImportCommand),
     /// Windows のエージェントの状態を見る・ポリシーを承認する。
     #[command(subcommand)]
     Agent(AgentCommand),
@@ -297,6 +301,18 @@ pub enum ItemCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum ImportCommand {
+    /// Bitwarden の書き出し（暗号化なしの .json。`bw export --format json`）から取り込む。
+    Bitwarden {
+        /// 書き出したファイル。
+        file: PathBuf,
+        /// 取り込む先の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
+        #[arg(long)]
+        vault: Option<String>,
+    },
+}
+
 #[derive(Debug, Args)]
 pub struct ItemRef {
     /// アイテムのタイトルまたは ID。
@@ -428,6 +444,7 @@ fn describe(cmd: &Command) -> String {
             ItemCommand::History(t) => format!("item history {}", t.item),
             ItemCommand::Restore { target, .. } => format!("item restore {}", target.item),
         },
+        Command::Import(ImportCommand::Bitwarden { .. }) => "import bitwarden".to_owned(),
         Command::Read(a) => format!("read {}", a.reference),
         Command::Run(a) => {
             // 子のコマンドの引数には何が入るか分からないので、プログラム名だけを出す。
@@ -502,6 +519,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             items::vault_rotate_key(&ctx, &vault, abort)?;
         }
         Command::Item(c) => item(&ctx, c)?,
+        Command::Import(ImportCommand::Bitwarden { file, vault }) => {
+            import::bitwarden(&ctx, &file, vault.as_deref())?
+        }
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
         Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
         Command::Inject(a) => exec::inject(
@@ -618,7 +638,7 @@ mod tests {
         assert!(help.contains("Usage: serk"));
         for sub in [
             "register", "login", "logout", "unlock", "lock", "sync", "status", "vault", "item",
-            "read", "run", "inject", "check", "apply", "agent", "purge",
+            "import", "read", "run", "inject", "check", "apply", "agent", "purge",
         ] {
             assert!(help.contains(sub), "--help に {sub} がありません:\n{help}");
         }
