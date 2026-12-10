@@ -95,8 +95,14 @@ fn slow_down_lengthens_the_interval() {
     }
     let f = Fixture::new(Mode::Keyring);
     with_passkey(&f);
-    // 待ちを飛ばすので、2 回目の問い合わせは間隔より早く `slow_down` になる。
+    // 2 回目の問い合わせの前に、前の問い合わせを「今」にして、間隔より早い問い合わせにする。
     let pauses = on_pause(f.server.db(), |n, db| {
+        if n == 2 {
+            db.exec(
+                "UPDATE pending_logins
+                 SET last_poll_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
+            );
+        }
         if n == 3 {
             db.exec(ALLOW_NEXT_POLL);
             db.exec(APPROVE);
@@ -196,4 +202,38 @@ fn accounts_without_passkeys_log_in_as_before() {
     let sk = crate::secret_key::format(&f.sk);
     login(&f, false, &[PASSWORD, &sk]).unwrap();
     assert!(pauses.borrow().is_empty());
+}
+
+#[test]
+fn only_the_approval_page_of_the_same_server_is_opened() {
+    let open = session::approval_page_for_tests;
+    assert!(open(
+        "https://serk.example.com",
+        "https://serk.example.com/login/approve#code=ABCD-EFGH"
+    ));
+    assert!(open(
+        "http://127.0.0.1:8080",
+        "http://localhost:8080/login/approve#code=ABCD-EFGH"
+    ));
+    assert!(!open(
+        "http://127.0.0.1:8080",
+        "http://localhost:9090/login/approve"
+    ));
+    assert!(!open(
+        "https://serk.example.com",
+        "https://evil.example.com/login/approve"
+    ));
+    assert!(!open("https://serk.example.com", "file:///C:/evil.exe"));
+    assert!(!open(
+        "https://serk.example.com",
+        "https://serk.example.com/other"
+    ));
+    assert!(!open(
+        "https://serk.example.com",
+        "https://serk.example.com/login/approve\x1b[2J"
+    ));
+    assert!(!open(
+        "https://serk.example.com",
+        "https://serk.example.com.evil.example/login/approve"
+    ));
 }

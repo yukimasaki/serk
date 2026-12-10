@@ -1532,8 +1532,9 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
 }
 
 /// Auth Key でログインする。パスキーを登録したアカウントなら、2 つ目の要素を終えてからセッションを
-/// 返す（ADR 0015 の 3-2）。承認の URL とコードを出し、ブラウザで開いて、承認されるまで問い合わせる。
+/// 返す（ADR 0015 の 3-2）。承認の画面の URL とコードを出し、ブラウザで開いて、承認されるまで問い合わせる。
 /// `recovery_code` か、サーバにパスキーの設定が無いときは、復旧コードを端末で聞く（引数では受け取らない）。
+/// 案内は標準エラーに出す（標準出力にデータを出すコマンドの途中で呼ばれても混ざらないように）。
 fn sign_in(
     ctx: &Ctx,
     client: &Client,
@@ -1546,8 +1547,8 @@ fn sign_in(
         LoginOutcome::Signed(session) => return Ok(session),
         LoginOutcome::SecondFactor(pending) => pending,
     };
-    let uri = match &pending.verification_uri_complete {
-        Some(uri) if !recovery_code => uri,
+    let page = match &pending.verification_uri {
+        Some(uri) if !recovery_code => uri.as_str(),
         _ => {
             let code = ctx.prompter.hidden("復旧コード: ")?;
             return client
@@ -1555,30 +1556,101 @@ fn sign_in(
                 .map_err(second_factor_error);
         }
     };
-    println!("承認の URL: {}", uri.as_str());
-    println!("コード: {}", pending.user_code.as_str());
-    open_browser(uri);
+    // サーバが返した値は、決まった形のときだけ表示する（端末の表示を書き換える文字を出さない）。
+    // ブラウザで開くのは、ログイン先のサーバと同じオリジンの承認の画面だけ（偽のサーバに、任意の
+    // URL やプログラムを開かせない）。
+    anyhow::ensure!(
+        normalize_server(page).is_ok()
+            && !page.chars().any(|c| c.is_control() || c.is_whitespace())
+            && valid_user_code(&pending.user_code),
+        "サーバが返した承認の画面の URL かコードが不正です"
+    );
+    eprintln!("承認の画面: {page}");
+    eprintln!("コード: {}", pending.user_code.as_str());
+    if let Some(complete) = pending
+        .verification_uri_complete
+        .as_deref()
+        .filter(|u| approval_page(client.server(), u))
+    {
+        open_browser(complete);
+    }
     eprintln!("承認を待っています…");
     wait_for_approval(client, &pending)
+}
+
+/// `url` が、ログイン先のサーバ（`normalize_server` を通したもの）と同じオリジンの承認の画面か。
+/// ループバックの名前（`localhost`・`127.0.0.1`・`[::1]`）どうしは、スキームとポートが同じなら同じとみなす
+/// （サーバの既定の公開名は `localhost`、接続先は `127.0.0.1` のことが多いため）。
+fn approval_page(server: &str, url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some((origin, path)) = url.split_once("://").and_then(|(scheme, rest)| {
+        let at = rest.find('/')?;
+        Some(((scheme, &rest[..at]), &rest[at..]))
+    }) else {
+        return false;
+    };
+    let Some((scheme, host)) = server.split_once("://") else {
+        return false;
+    };
+    let loopback = |h: &str| {
+        let (name, port) = h
+            .rsplit_once(':')
+            .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or((h, ""));
+        matches!(name, "localhost" | "127.0.0.1" | "[::1]").then_some(port.to_owned())
+    };
+    let same_host = origin.1.eq_ignore_ascii_case(host)
+        || loopback(origin.1).is_some_and(|p| loopback(host) == Some(p));
+    origin.0.eq_ignore_ascii_case(scheme) && same_host && path.starts_with("/login/approve")
+}
+
+#[cfg(test)]
+pub(crate) fn approval_page_for_tests(server: &str, url: &str) -> bool {
+    approval_page(server, url)
+}
+
+/// 承認のコードの形（Crockford の base32 とハイフン）。
+fn valid_user_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 16
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b == b'-')
 }
 
 const LOGIN_EXPIRED: &str =
     "ログインが拒否されたか、有効期限が切れました。もう一度 `serk login` を実行してください";
 
+/// 承認を待つ時間の上限（手元の時計で数える。期限はサーバが 410 で知らせる）。
+const APPROVAL_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// 問い合わせの間隔の上限。
+const MAX_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// 承認されるまで、サーバの間隔を守って問い合わせる。`slow_down` なら間隔を 5 秒延ばす（RFC 8628 の
-/// 3.5）。拒否・期限切れなら止める。Ctrl+C で止めたら、保留中のログインはサーバで期限切れになる。
+/// 3.5）。拒否・期限切れ（410）なら止める。通信の失敗とサーバの 5xx は、待つ時間の上限まで問い合わせ
+/// 直す。Ctrl+C で止めたら、保留中のログインはサーバで期限切れになる。
 fn wait_for_approval(
     client: &Client,
     pending: &PendingLogin,
 ) -> anyhow::Result<crate::state::Session> {
-    let mut interval = std::time::Duration::from_secs(pending.interval.max(1));
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let mut interval =
+        Duration::from_secs(pending.interval).clamp(Duration::from_secs(1), MAX_POLL_INTERVAL);
     loop {
-        anyhow::ensure!(crate::api::now_ms() < pending.expires_at, LOGIN_EXPIRED);
-        pause(interval);
+        let waited = started.elapsed();
+        anyhow::ensure!(waited < APPROVAL_WAIT_LIMIT, LOGIN_EXPIRED);
+        pause(interval.min(APPROVAL_WAIT_LIMIT - waited));
         match client.poll_login(pending) {
             Ok(PollOutcome::Pending) => {}
-            Ok(PollOutcome::SlowDown) => interval += std::time::Duration::from_secs(5),
+            Ok(PollOutcome::SlowDown) => {
+                interval = (interval + Duration::from_secs(5)).min(MAX_POLL_INTERVAL);
+            }
             Ok(PollOutcome::Approved(session)) => return Ok(session),
+            Err(ApiError::Connect { .. }) => {}
+            Err(ApiError::Status { status, .. }) if status >= 500 => {}
             Err(e) => return Err(second_factor_error(e)),
         }
     }
@@ -1620,9 +1692,8 @@ fn open_browser(url: &str) {
     let mut cmd = if cfg!(target_os = "macos") {
         Command::new("open")
     } else if cfg!(windows) {
-        let mut c = Command::new("rundll32");
-        c.arg("url.dll,FileProtocolHandler");
-        c
+        // URL は `approval_page` で確かめた https（ループバックなら http）のものだけを渡す。
+        Command::new("explorer.exe")
     } else {
         Command::new("xdg-open")
     };
