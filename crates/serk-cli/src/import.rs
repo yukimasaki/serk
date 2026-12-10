@@ -274,6 +274,12 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
         .filter_map(|C(f)| Some((f.id?, f.name?)))
         .collect();
 
+    // フォルダ ID からフォルダの位置を引く索引（アイテムごとに一覧を先頭から探さない）。
+    let folder_index: HashMap<&str, usize> = folder_list
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| (id.as_str(), i))
+        .collect();
     let mut out = Plan {
         items: Vec::new(),
         folders: Vec::new(),
@@ -362,7 +368,7 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
         let folder = item
             .folder_id
             .as_ref()
-            .and_then(|fid| folder_list.iter().position(|(id, _)| id == fid));
+            .and_then(|fid| folder_index.get(fid.as_str()).copied());
         if !fields.is_empty() {
             payload.sections.push(Section {
                 name: String::new(),
@@ -490,7 +496,8 @@ fn ssh_fields(item: &BwItem) -> Vec<Field> {
 /// 名前を `serk://` の参照に使える形にする（使えない文字は `-`、続く `-` は 1 つ、両端の `-` は除く）。
 pub(crate) fn sanitize(name: &str, fallback: &str) -> String {
     let allowed = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
-    let mut out = String::with_capacity(name.len());
+    // 置き換えた `-` は 1 バイトなので、元の長さを超えない（作業用の領域は確保し直さない）。
+    let mut out = Zeroizing::new(String::with_capacity(name.len()));
     for c in name.trim().chars() {
         let c = if allowed(c) { c } else { '-' };
         if c == '-' && out.ends_with('-') {
@@ -647,6 +654,14 @@ pub fn bitwarden(
     let label = store.vault_label(&v)?;
     // Vault にあるタイトルのうち、取り込むアイテムと重なるものだけを控える（復号したほかの
     // タイトルの平文を、ゼロ化されない場所へ写さないため）。
+    // 確認済みの版番号は、まとめて保存する（1 件ごとに全件を書き直さないため）。保存は同期とは
+    // 別に行い、途中で止まっても、それまでの分は残す（ADR 0006 の 2.1）。
+    let mut verified = Vec::new();
+    let flush = |verified: &mut Vec<crate::state::Verified>| {
+        let r = ctx.home.note_verified(verified);
+        verified.clear();
+        r
+    };
     let mut existing = vec![false; plan.items.len()];
     {
         let planned: HashMap<&str, usize> = plan
@@ -655,7 +670,20 @@ pub fn bitwarden(
             .enumerate()
             .map(|(i, p)| (p.payload.title.as_str(), i))
             .collect();
-        for (_, p) in store.items(&v, false)? {
+        // 既存のアイテムは 1 件ずつ復号し、タイトルを照らしたら中身を捨てる（全件の平文を
+        // 持たない。復号の結果を Store に残さない）。復号できた版番号は確認済みとして残す。
+        for cached in store.cache.items_in(&v.id, false) {
+            let revision = u64::try_from(cached.revision).context("版の番号が不正です")?;
+            let p =
+                store
+                    .keys()
+                    .decrypt_item(&v, &cached.id, revision, &cached.encrypted_payload)?;
+            verified.push(crate::state::Verified {
+                vault_id: v.id.clone(),
+                item_id: cached.id.clone(),
+                revision: cached.revision,
+                seq: cached.version,
+            });
             if let Some(&i) = planned.get(p.title.as_str()) {
                 existing[i] = true;
             }
@@ -665,14 +693,6 @@ pub fn bitwarden(
 
     let mut created = 0usize;
     let mut failure = None;
-    // 確認済みの版番号は、まとめて保存する（1 件ごとに全件を書き直さないため）。保存は同期とは
-    // 別に行い、途中で止まっても、それまでの分は残す（ADR 0006 の 2.1）。
-    let mut verified = Vec::new();
-    let flush = |verified: &mut Vec<crate::state::Verified>| {
-        let r = ctx.home.note_verified(verified);
-        verified.clear();
-        r
-    };
     let Plan {
         items: mut planned_items,
         folders,
