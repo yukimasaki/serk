@@ -92,6 +92,11 @@ API_TOKEN=serk://dev/api/token serk run -- sh -c 'echo "API_TOKEN は ${#API_TOK
 # CLI で作ったアイテムは、WebUI の「同期」で表示される
 serk item create db --vault dev --generate password
 
+# 状態と一覧を JSON で読む（エージェントやスクリプトから使う。フィールドの値は出ない）
+serk status --json
+serk vault list --json
+serk item list --vault dev --json
+
 # .env の変数を、1 つのアイテムの hidden のフィールドにまとめて入れる（標準入力なら `-`）
 serk import env .env --vault dev --title app
 serk read serk://dev/app/DATABASE_URL
