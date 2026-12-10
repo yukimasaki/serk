@@ -34,6 +34,11 @@ pub struct AppState {
     pub register_limiter: Arc<source::SourceLimiter>,
     /// 登録・ログインの Argon2id を同時に計算できる数。
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
+    /// 検証子の計算の枠のうち、登録が同時に使える数（ADR 0016 の 1-2）。枠が 2 つ以上なら半分にし、残りを
+    /// ログインのために空けておく。枠が 1 つなら `None`（取り置けないので、上限を置かない）。
+    pub registration_slots: Option<Arc<tokio::sync::Semaphore>>,
+    /// 送り元ごとの、無効な招待のコードの数（ADR 0016 の 1-2。送り元は [`source::ClientSource`]）。
+    pub invite_limiter: Arc<source::SourceLimiter>,
     /// 検証子の層のコストの並び（ADR 0012 の 2-1。DB に記録した値）。空ではない。
     pub verifier_layers: Arc<Vec<Argon2Cost>>,
     /// パスキーの RP（ADR 0015）。設定が無ければ `None`（パスキーを登録できない）。
@@ -99,6 +104,9 @@ impl AppState {
         Ok(Self {
             pool,
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(kdf_slots)),
+            registration_slots: (kdf_slots >= 2)
+                .then(|| Arc::new(tokio::sync::Semaphore::new(kdf_slots / 2))),
+            invite_limiter: Arc::new(source::SourceLimiter::default()),
             settings: Arc::new(settings),
             server_secret: Arc::new(Zeroizing::new(secret)),
             login_limiter: Arc::new(LoginLimiter::default()),
@@ -178,6 +186,7 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
     .await?;
     api::passkeys::purge_expired_challenges(&state.pool).await?;
     api::login::purge_expired(&state.pool).await?;
+    api::invites::purge(&state.pool, state.settings.invite_retention).await?;
     let now = db::now_ms();
     sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
         .bind(now)

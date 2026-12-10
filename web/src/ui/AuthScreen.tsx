@@ -24,6 +24,7 @@ import {
   checkRegistrationTarget,
   checkSignupsOpen,
   describeAuthError,
+  isInviteRequired,
   isRegistrationClosed,
   newSecretKey,
   registerAccount,
@@ -605,6 +606,8 @@ function RegisterFlow({
 }) {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  /** 招待のコード（招待制のサーバ。ADR 0016 の 1-2）。確かめたコードで登録する。 */
+  const [inviteCode, setInviteCode] = useState("");
   const [secretKey, setSecretKey] = useState<string | null>(null);
   const [stored, setStored] = useState(false);
   /**
@@ -636,7 +639,7 @@ function RegisterFlow({
    * サーバが登録を閉じている（403 `registration_closed`）。確かめられなかった（通信の失敗など）ときは
    * `open` にして入力欄を出し、［次へ］でもう一度確かめる。
    */
-  const [signups, setSignups] = useState<"checking" | "open" | "closed">("checking");
+  const [signups, setSignups] = useState<"checking" | "open" | "invite" | "closed">("checking");
   /** ［次へ］の処理中（確認から Secret Key の表示まで）。多重に始めない。 */
   const [preparing, setPreparing] = useState(false);
   /** 同じ描画のあいだに 2 回押されても、2 回目を止める（state は次の描画まで変わらないため）。 */
@@ -661,7 +664,7 @@ function RegisterFlow({
         if (active) setSignups("open");
       },
       (err: unknown) => {
-        if (active) setSignups(isRegistrationClosed(err) ? "closed" : "open");
+        if (active) setSignups(isRegistrationClosed(err) ? "closed" : isInviteRequired(err) ? "invite" : "open");
       },
     );
     return () => {
@@ -686,7 +689,9 @@ function RegisterFlow({
     setPreparing(true);
     try {
       // Secret Key を作る前に、登録できるかを確かめ直す（画面を開いたあとに閉じられたときのため）。
-      const target = await checkSignupsOpen(api, { signal: unmounted.current.signal });
+      // 招待制のサーバでは、招待のコードとメールアドレスの組を確かめる（違うアドレスで Secret Key を作らない）。
+      const invite = signups === "invite" ? { code: inviteCode.trim(), email: email.trim() } : null;
+      const target = await checkSignupsOpen(api, { signal: unmounted.current.signal, invite });
       if (unmounted.current.signal.aborted) return;
       await loadWasm();
       // 第 2 段の目標がこの端末で扱える範囲かも、Secret Key を作る前に確かめる（登録の直前にも確かめ直す）。
@@ -694,7 +699,11 @@ function RegisterFlow({
       setSecretKey(newSecretKey());
     } catch (err) {
       if (isRegistrationClosed(err)) setSignups("closed");
-      else setError(describeAuthError(err));
+      else if (isInviteRequired(err)) {
+        // 画面を開いたあとに招待制になった。招待のコードを入力させる。
+        setSignups("invite");
+        setError(describeAuthError(err));
+      } else setError(describeAuthError(err));
     } finally {
       preparingRef.current = false;
       setPreparing(false);
@@ -711,15 +720,33 @@ function RegisterFlow({
     // （送る前に失敗した試みや、断られたと分かっている試みのあとの 409 は、ほかのアカウントの重複）。
     const retry = uncertain;
     try {
-      await registerAccount(api, sent.email, password, sent.secretKey);
+      await registerAccount(
+        api,
+        sent.email,
+        password,
+        sent.secretKey,
+        undefined,
+        signups === "invite" ? inviteCode.trim() : null,
+      );
       setPassword("");
       setConfirm("");
       setRegistered(sent);
     } catch (err) {
-      if (retry && err instanceof ApiError && err.status === 409) {
+      // 招待制のサーバでは、前回の登録が済んでいればコードは使用済みなので、やり直しは 409 ではなく
+      // `invite_invalid` で断られる。これも、前回の登録が済んでいたかもしれないと読む。
+      const inviteUsed =
+        err instanceof RegistrationNotSentError &&
+        err.cause instanceof ApiError &&
+        err.cause.code === "invite_invalid";
+      if (retry && ((err instanceof ApiError && err.status === 409) || inviteUsed)) {
         // 前回の登録がサーバで完了していた可能性がある。その場合はこの Secret Key で入れる。
         setAlreadyRegistered(true);
-        setError("このメールアドレスは登録済みです。前回の登録が完了していれば、この Secret Key でログインできます。");
+        // 招待のコードが使えなくなっただけ（取り消し・期限切れ）のこともあるので、登録済みとは言い切らない。
+        setError(
+          inviteUsed
+            ? "招待のコードが使えません。前回の登録が完了していれば、この Secret Key でログインできます。"
+            : "このメールアドレスは登録済みです。前回の登録が完了していれば、この Secret Key でログインできます。",
+        );
       } else {
         // 4xx は、サーバが登録を断ったと確定している（初回の 409 は、ほかの登録が先にある）。
         // 通信の失敗と 5xx は、登録されたかどうかが分からない。
@@ -890,6 +917,18 @@ function RegisterFlow({
         <EmailInput value={email} onChange={onEmailChange} />
         <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="new-password" />
         <PasswordInput label="マスターパスワード（確認）" value={confirm} onChange={setConfirm} autoComplete="new-password" />
+        {signups === "invite" && (
+          <TextField
+            label="招待のコード"
+            required
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="XXXX-XXXX-XXXX-XXXX"
+            className="font-mono"
+            value={inviteCode}
+            onChange={(e) => setInviteCode(e.target.value)}
+          />
+        )}
       </fieldset>
       {error && <ErrorMessage>{error}</ErrorMessage>}
       <FormActions

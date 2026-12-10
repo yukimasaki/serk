@@ -404,6 +404,7 @@ fn register_shows_and_confirms_the_secret_key_before_registering() {
             &kdf,
             None,
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            None,
         )
         .unwrap();
 }
@@ -437,6 +438,59 @@ fn register_stops_before_the_secret_key_when_signups_are_closed() {
     );
     assert!(p.shown.borrow().is_empty());
     assert_eq!(server.scalar("SELECT COUNT(*) FROM users"), 0);
+}
+
+/// #155：招待制のサーバでは、招待のコードを聞いて確かめてから Secret Key を作り、同じコードで登録する。
+/// 無効なコードなら、パスワードを聞く前、Secret Key を作って出す前に止める。
+#[test]
+fn register_asks_for_an_invite_code_on_invite_only_servers() {
+    let mut settings = serk_server::config::Settings::for_tests();
+    settings.invite_only = true;
+    let server = crate::testing::TestServer::start_with(settings);
+    let dir = crate::testing::TempDir::new();
+    let args = || LoginArgs {
+        server: server.url.clone(),
+        email: Some(EMAIL.into()),
+        device_name: None,
+        no_agent: true,
+        timeout: 60,
+        recovery_code: false,
+    };
+    let ctx_with = |p: std::rc::Rc<Scripted>| session::Ctx {
+        home: crate::state::Home::new(dir.path().join("home")),
+        caller: Default::default(),
+        no_sync: false,
+        prompter: Box::new(p),
+    };
+
+    let p = Scripted::new(&["AAAA-AAAA-AAAA-AAAA"]);
+    let err = session::register(&ctx_with(p.clone()), args()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("招待のコードが正しくありません"),
+        "{err:#}"
+    );
+    assert!(p.shown.borrow().is_empty());
+
+    // ほかのメールアドレスに宛てた招待も、同じく断る。
+    let other = server.invite(Some("other@example.com"));
+    let p = Scripted::new(&[other.as_str()]);
+    let err = session::register(&ctx_with(p.clone()), args()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("招待のコードが正しくありません"),
+        "{err:#}"
+    );
+    assert_eq!(server.scalar("SELECT COUNT(*) FROM users"), 0);
+
+    // 有効なコードなら登録でき、コードは使用済みになる。Secret Key を控えた入力は、表示したものを返す。
+    let code = server.invite(None);
+    let p = Scripted::new(&[code.as_str(), PASSWORD, PASSWORD]);
+    p.echo_shown_secret_key.set(true);
+    session::register(&ctx_with(p), args()).unwrap();
+    assert_eq!(server.scalar("SELECT COUNT(*) FROM users"), 1);
+    assert_eq!(
+        server.scalar("SELECT COUNT(*) FROM invites WHERE used_at IS NOT NULL"),
+        1
+    );
 }
 
 /// P2：`item edit` で、同じ Vault の別のアイテムのタイトルには変えられない。

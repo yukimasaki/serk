@@ -71,6 +71,8 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
         (Some(403), Some("registration_closed")) => {
             Some("このサーバはアカウントの登録を受け付けていません")
         }
+        (Some(403), Some("invite_invalid")) => Some("招待のコードが正しくありません"),
+        (Some(403), Some("invite_required")) => Some("招待のコードが必要です"),
         (Some(409), Some("master_key_changed")) => Some(
             "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してから、もう一度実行してください",
         ),
@@ -539,9 +541,32 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     // 登録を閉じたサーバ（403 `registration_closed`）なら、パスワードを聞く前、Secret Key を作る前に
     // 止める。控えた Secret Key が使えないまま残らないように（ADR 0016 の 1-1）。第 2 段の目標は
     // 登録の直前に取り直すが、範囲の外の目標なら、ここで止める（登録の直前にも確かめ直す）。
-    if let Some(t) = client.registration_params().map_err(api_error)? {
-        masterkdf::check_master(&t.cost())?;
-    }
+    //
+    // 招待制のサーバ（403 `invite_required`）では、招待のコードを聞いて確かめる（ADR 0016 の 1-2）。
+    // 確かめたコードは、登録の直前の取り直しと登録にも使う。
+    let invite = match client.registration_params() {
+        Ok(target) => {
+            if let Some(t) = target {
+                masterkdf::check_master(&t.cost())?;
+            }
+            None
+        }
+        Err(ApiError::Status {
+            status: 403,
+            ref code,
+            ..
+        }) if code == "invite_required" => {
+            let code = ctx.prompter.hidden("招待のコード: ")?;
+            if let Some(t) = client
+                .registration_params_with_invite(&code, &email)
+                .map_err(api_error)?
+            {
+                masterkdf::check_master(&t.cost())?;
+            }
+            Some(code)
+        }
+        Err(e) => return Err(api_error(e)),
+    };
     let mode = choose_mode(args.no_agent);
     let agent = prepare_agent(ctx, mode)?;
     let password = read_password(ctx, true)?;
@@ -564,7 +589,11 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     let mut tries = 0;
     loop {
         tries += 1;
-        let target = client.registration_params().map_err(api_error)?;
+        let target = match &invite {
+            Some(code) => client.registration_params_with_invite(code, &email),
+            None => client.registration_params(),
+        }
+        .map_err(api_error)?;
         let master_kdf = match target {
             Some(t) => {
                 masterkdf::check_master(&t.cost())?;
@@ -573,7 +602,13 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
             }
             None => None,
         };
-        match client.register(&email, &dto, master_kdf.as_ref(), &auth) {
+        match client.register(
+            &email,
+            &dto,
+            master_kdf.as_ref(),
+            &auth,
+            invite.as_deref().map(String::as_str),
+        ) {
             Ok(()) => break,
             Err(ApiError::Status {
                 status: 409,

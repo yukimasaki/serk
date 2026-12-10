@@ -159,6 +159,20 @@ impl TestServer {
         }
     }
 
+    /// 招待のコードを発行する（管理者の `serk-server invite create`）。表示の形のコードを返す。
+    pub fn invite(&self, email: Option<&str>) -> String {
+        self.rt.block_on(async {
+            let (_, code) = serk_server::api::invites::create(
+                &self.pool,
+                email,
+                std::time::Duration::from_secs(3600),
+            )
+            .await
+            .unwrap();
+            code.as_str().to_owned()
+        })
+    }
+
     /// サーバの DB から 1 つの整数を読む。
     pub fn scalar(&self, sql: &str) -> i64 {
         self.rt.block_on(async {
@@ -203,6 +217,8 @@ pub struct Scripted {
     pub asked: RefCell<Vec<String>>,
     pub shown: RefCell<Vec<String>>,
     pub fail_show: bool,
+    /// 表示した Secret Key を、次の入力の答えにする（控えた Secret Key の確かめを通す）。
+    pub echo_shown_secret_key: std::cell::Cell<bool>,
 }
 
 impl Scripted {
@@ -237,6 +253,11 @@ impl Prompter for Rc<Scripted> {
             return Err(PromptError::NoTty);
         }
         self.shown.borrow_mut().push(text.to_owned());
+        if self.echo_shown_secret_key.get() {
+            if let Some(sk) = text.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+                self.answers.borrow_mut().push_front(sk.to_owned());
+            }
+        }
         Ok(())
     }
 }
@@ -289,7 +310,7 @@ impl Fixture {
         let derived = serk_core::derive_keys(PASSWORD.as_bytes(), &sk, &params).unwrap();
         let auth = URL_SAFE_NO_PAD.encode(derived.auth_key.as_bytes());
         let client = Client::new(&server.url);
-        client.register(EMAIL, &kdf, None, &auth).unwrap();
+        client.register(EMAIL, &kdf, None, &auth, None).unwrap();
         let crate::api::LoginOutcome::Signed(session) = client.login(EMAIL, &auth, "test").unwrap()
         else {
             panic!("パスキーの無いアカウントのログインで 202 が返った");

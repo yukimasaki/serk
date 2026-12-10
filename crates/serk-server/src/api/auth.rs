@@ -25,6 +25,7 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::AppState;
+use crate::api::invites;
 use crate::api::scope::{self, MAX_SCOPE_VAULTS, ScopedVault};
 use crate::api::{ApiJson, SecretJson, SecretJsonResponse, validate_id};
 use crate::config::Argon2Cost;
@@ -569,8 +570,31 @@ pub struct RegisterRequest {
     /// base64url の Auth Key（32 バイト）。
     #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
     pub auth_key: Zeroizing<String>,
+    /// 招待のコード（招待制のサーバで必須。ADR 0016 の 1-2）。
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub invite_code: Option<Zeroizing<String>>,
 }
 
+/// 省いてよい秘密の文字列（読んだバッファを残さない）。
+fn optional_secret<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Secret(
+        #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")] Zeroizing<String>,
+    );
+    Ok(Option::<Secret>::deserialize(deserializer)?.map(|s| s.0))
+}
+
+/// `POST /auth/register`。
+///
+/// 登録の試みは、送り元ごとに数えて絞る（#190 の `register_limiter`）。
+///
+/// 招待制のサーバ（ADR 0016 の 1-2）では、検証子の計算の**前**に、送り元ごとの無効なコードの回数と
+/// コードが有効かを確かめ（合わなければ 403 `invite_invalid`）、ユーザーを挿入するのと同じ書き込みの
+/// トランザクションでもう一度確かめて使用済みにする。メールアドレスの重複（409 `email_taken`）で
+/// 戻したときは、コードも使われないまま残る。検証子の計算の枠のうち、登録が同時に使える数にも上限を
+/// 置く（ログインのための枠を空けておく）。
 pub async fn register(
     State(state): State<AppState>,
     source: ClientSource,
@@ -606,12 +630,34 @@ pub async fn register(
         _ => return Err(ApiError::Conflict("kdf_target_changed")),
     };
     let auth_key = decode_auth_key(&req.auth_key)?;
+    let invite_code = if state.settings.invite_only {
+        let Some(code) = req.invite_code.as_ref() else {
+            return Err(ApiError::Forbidden("invite_required"));
+        };
+        if !invites::verify(&state, &source, &state.pool, code, &email).await? {
+            return Err(ApiError::Forbidden("invite_invalid"));
+        }
+        Some(code)
+    } else {
+        None
+    };
+    // 登録が同時に使える計算の枠（ログインのための枠を空けておく。ADR 0016 の 1-2）。空きが無ければ 503。
+    let registration_permit = match &state.registration_slots {
+        Some(slots) => Some(
+            slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ApiError::Busy)?,
+        ),
+        None => None,
+    };
     let NewVerifier {
         verifier,
         verifier_salt,
         cost,
         added_layers,
     } = new_verifier(&state, auth_key, Some(source_guard)).await?;
+    drop(registration_permit);
     // アカウントを外に示す ID（ADR 0016 の 3-3）。登録で作り、変えない。
     let public_id = random_bytes::<{ db::PUBLIC_ID_LEN }>()?;
 
@@ -619,6 +665,12 @@ pub async fn register(
     // 処理（`db::pinned_verifier_layers`）と直列になり、古い並びの検証子を挿入しない。
     let mut tx = db::begin_write(&state.pool).await?;
     ensure_layers_current(&state, &mut *tx).await?;
+    // 確かめたあとに使われた・取り消された・期限が切れたコードを通さない。
+    if let Some(code) = invite_code
+        && !invites::consume(&mut tx, code, &email).await?
+    {
+        return Err(ApiError::Forbidden("invite_invalid"));
+    }
     // 消したアカウントの `id` を使い直さない（ADR 0016 の 2-3）。メールアドレスが重なって挿入に
     // 失敗したら、記録ごと巻き戻る。
     let user_id = db::next_user_id(&mut tx).await?;
@@ -680,10 +732,16 @@ pub struct RegistrationParams {
 /// 新しく登録するときの第 2 段の目標を返す（ADR 0012 の 3 節）。
 ///
 /// サーバ全体で 1 つの値で、メールアドレスを受け取らないので、アカウントの有無とは関係が無い。
+///
+/// 招待制のサーバでは 403 `invite_required` を返す。クライアントは招待のコードを聞き、
+/// `POST /auth/registration-params` で確かめる（[`invites::check_registration`]）。
 pub async fn registration_params(
     State(state): State<AppState>,
 ) -> ApiResult<Json<RegistrationParams>> {
     ensure_signups_allowed(&state)?;
+    if state.settings.invite_only {
+        return Err(ApiError::Forbidden("invite_required"));
+    }
     Ok(Json(RegistrationParams {
         master_kdf_target: state.settings.kdf_target.map(CostDto::from),
     }))
@@ -691,7 +749,7 @@ pub async fn registration_params(
 
 /// 登録を閉じている（`SERK_SIGNUPS_ALLOWED=false`）なら、403 `registration_closed` で断る。
 /// 鍵の検証（Argon2id）やメールアドレスの検査より前に断り、登録済みかどうかも答えない。
-fn ensure_signups_allowed(state: &AppState) -> ApiResult<()> {
+pub(crate) fn ensure_signups_allowed(state: &AppState) -> ApiResult<()> {
     if state.settings.signups_allowed {
         Ok(())
     } else {

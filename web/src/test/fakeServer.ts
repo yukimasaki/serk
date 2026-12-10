@@ -52,6 +52,10 @@ export class FakeServer {
   kdf = { memory_kib: 64, iterations: 1, parallelism: 1 };
   /** 登録を受け付けるか（`SERK_SIGNUPS_ALLOWED`）。 */
   signupsAllowed = true;
+  /** 招待制か（`SERK_SIGNUPS_ALLOWED=invite`、ADR 0016 の 1-2）。 */
+  inviteOnly = false;
+  /** 招待のコード（区切りなしの大文字）→ 宛先のメールアドレス（`null` は誰でも）と使用済みか。 */
+  invites = new Map<string, { email: string | null; used: boolean }>();
   /** 第 2 段の目標（`SERK_KDF_TARGET`）。`null` は設定なし。 */
   kdfTarget: KdfCost | null = null;
   /**
@@ -255,8 +259,24 @@ export class FakeServer {
     if ((path === "/auth/registration-params" || path === "/auth/register") && !this.signupsAllowed) {
       return json(403, { error: "registration_closed" });
     }
+    const inviteOk = (code: unknown, email: unknown) => {
+      const invite = this.invites.get(String(code).toUpperCase().replaceAll("-", ""));
+      return !!invite && !invite.used && (invite.email === null || invite.email === String(email).toLowerCase());
+    };
     if (path === "/auth/registration-params" && method === "GET") {
+      if (this.inviteOnly) return json(403, { error: "invite_required" });
       return json(200, { master_kdf_target: this.kdfTarget });
+    }
+    if (path === "/auth/registration-params" && method === "POST") {
+      if (this.inviteOnly && !inviteOk(b.invite_code, b.email)) return json(403, { error: "invite_invalid" });
+      return json(200, { master_kdf_target: this.kdfTarget });
+    }
+    if (path === "/auth/register" && method === "POST" && this.inviteOnly) {
+      if (b.invite_code === undefined) return json(403, { error: "invite_required" });
+      if (!inviteOk(b.invite_code, b.email)) return json(403, { error: "invite_invalid" });
+      if (!this.users.has(String(b.email))) {
+        this.invites.get(String(b.invite_code).toUpperCase().replaceAll("-", ""))!.used = true;
+      }
     }
     if (path === "/auth/register" && method === "POST") {
       const email = String(b.email);

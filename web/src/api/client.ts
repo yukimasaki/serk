@@ -261,6 +261,27 @@ function pendingRef(pending: PendingLogin): { pending_login_id: string; poll_sec
 /** 全件の取り直しの続きのトークンを送るヘッダー。URL に入れるとプロキシのアクセスログに残るため。 */
 export const CONTINUATION_HEADER = "X-Serk-Sync-Continuation";
 
+/**
+ * `registration-params` の応答から第 2 段の目標を読む。200 でも、目標（明示の `null` か、コストの形）が
+ * 入っていなければ、登録できると確かめられたとはみなさない（プロキシが HTML を返したときなど。本文は空の
+ * オブジェクトとして読まれる）。
+ */
+function readRegistrationTarget(res: unknown): KdfCost | null {
+  const target =
+    typeof res === "object" && res !== null && "master_kdf_target" in res
+      ? (res as { master_kdf_target: unknown }).master_kdf_target
+      : undefined;
+  if (target === null) return null;
+  if (
+    typeof target === "object" &&
+    target !== null &&
+    ["memory_kib", "iterations", "parallelism"].every((k) => Number.isInteger((target as Record<string, unknown>)[k]))
+  ) {
+    return target as KdfCost;
+  }
+  throw new MalformedResponseError("registration-params");
+}
+
 export class ApiClient {
   private readonly baseUrl: string;
   private readonly credentials: RequestCredentials;
@@ -430,23 +451,7 @@ export class ApiClient {
         anonymous: true,
         signal,
       });
-      // 200 でも、目標（明示の `null` か、コストの形）が入っていなければ、登録できると確かめられたとは
-      // みなさない（プロキシが HTML を返したときなど。本文は空のオブジェクトとして読まれる）。
-      const target =
-        typeof res === "object" && res !== null && "master_kdf_target" in res
-          ? (res as { master_kdf_target: unknown }).master_kdf_target
-          : undefined;
-      if (target === null) return null;
-      if (
-        typeof target === "object" &&
-        target !== null &&
-        ["memory_kib", "iterations", "parallelism"].every((k) =>
-          Number.isInteger((target as Record<string, unknown>)[k]),
-        )
-      ) {
-        return target as KdfCost;
-      }
-      throw new MalformedResponseError("registration-params");
+      return readRegistrationTarget(res);
     } catch (err) {
       // 第 2 段を知らない serk-server は、知らない route に `{"error":"not_found"}` の 404 を返す。
       // プロキシの 404（HTML など）は、登録できると確かめたことにしない。
@@ -455,13 +460,38 @@ export class ApiClient {
     }
   }
 
-  /** `masterKdf` はサーバに目標があるときだけ付ける（無ければ v1 で作る）。 */
-  register(email: string, kdf: KdfParams, authKey: string, masterKdf: MasterKdf | null = null): Promise<unknown> {
+  /**
+   * 招待制のサーバ（`GET` が 403 `invite_required`）で、招待のコードを確かめて第 2 段の目標を取る
+   * （ADR 0016 の 1-2）。コードは URL に入れず、本文で送る。無効なら 403 `invite_invalid`。
+   */
+  async registrationParamsWithInvite(inviteCode: string, email: string, signal?: AbortSignal): Promise<KdfCost | null> {
+    const res = await this.request<unknown>("POST", "/auth/registration-params", {
+      body: { invite_code: inviteCode, email },
+      anonymous: true,
+      signal,
+    });
+    return readRegistrationTarget(res);
+  }
+
+  /**
+   * `masterKdf` はサーバに目標があるときだけ付ける（無ければ v1 で作る）。`inviteCode` は招待制のサーバで
+   * 付ける（ADR 0016 の 1-2）。
+   */
+  register(
+    email: string,
+    kdf: KdfParams,
+    authKey: string,
+    masterKdf: MasterKdf | null = null,
+    inviteCode: string | null = null,
+  ): Promise<unknown> {
     return this.request("POST", "/auth/register", {
-      body:
-        masterKdf === null
-          ? { email, kdf, auth_key: authKey }
-          : { email, kdf, master_kdf: masterKdf, auth_key: authKey },
+      body: {
+        email,
+        kdf,
+        ...(masterKdf === null ? {} : { master_kdf: masterKdf }),
+        auth_key: authKey,
+        ...(inviteCode === null ? {} : { invite_code: inviteCode }),
+      },
       anonymous: true,
     });
   }
