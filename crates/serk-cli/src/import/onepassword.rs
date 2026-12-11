@@ -513,8 +513,9 @@ fn read_limited(r: &mut impl std::io::Read, max: u64) -> Result<Zeroizing<Vec<u8
 }
 
 const OP_MISSING: &str = "1Password CLI（op）が見つかりません。1Password CLI をインストールしてから、もう一度実行してください";
-const OP_SIGNIN: &str =
-    "1Password CLI（op）にサインインしてから、もう一度実行してください（`eval $(op signin)`）";
+/// 流しているシェルと、利用者がサインインするシェルは違うことがある（エージェントは bash、利用者は fish など）ので、
+/// シェルを見て出し分けず、両方の書き方を出す。
+const OP_SIGNIN: &str = "1Password CLI（op）にサインインしてから、もう一度実行してください（bash・zsh：`eval $(op signin)`、fish：`eval (op signin)`）";
 
 fn op_json<'a, T: Deserialize<'a>>(out: &'a [u8], what: &str) -> anyhow::Result<T> {
     serde_json::from_slice(out).map_err(|e| {
@@ -2187,7 +2188,9 @@ mod tests {
         assert!(format!("{err:#}").contains("見つかりません"), "{err:#}");
         let op = FakeOp::default();
         let err = list(&Source::Op(&op)).err().unwrap();
-        assert!(format!("{err:#}").contains("op signin"), "{err:#}");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("eval $(op signin)"), "{msg}");
+        assert!(msg.contains("eval (op signin)"), "{msg}");
         // 壊れた出力は、値を出さずに位置だけを出す。
         let mut op = FakeOp::default();
         op.outputs.insert(
