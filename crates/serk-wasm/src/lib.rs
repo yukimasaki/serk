@@ -12,6 +12,7 @@
 //! 成功時もエラー時もドロップ時にゼロ化する。
 //! JavaScript 側に返した平文の `Uint8Array` は、使い終わったら呼び出し側で `fill(0)` すること。
 
+mod account_encryption;
 mod account_key;
 mod first_stage;
 mod kdf;
@@ -21,6 +22,7 @@ mod totp;
 mod transfer;
 mod url_match;
 
+pub use account_encryption::{AccountEncryptionBinding, AccountEncryptionKeyRecord};
 pub use account_key::{
     format_recovery_key, generate_key_id, generate_recovery_key, parse_recovery_key,
     prf_unlock_input, recovery_auth_key,
