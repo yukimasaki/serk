@@ -873,7 +873,8 @@ fn owned_rows(table: &str) -> Option<&'static str> {
         | "second_factor_failures"
         | "webauthn_challenges"
         | "recovery_attempts"
-        | "pending_logins" => "user_id = ?",
+        | "pending_logins"
+        | "cli_approval_requests" => "user_id = ?",
         "used_refresh_tokens" | "sync_continuations" | "session_vault_scopes" => BY_SESSION,
         "item_revisions" => "item_pk IN (SELECT pk FROM items WHERE user_id = ?)",
         // そのメールアドレスに宛てた未使用の招待（`users` を参照しないので、削除で消す。ADR 0016 の 5-1）。
@@ -947,6 +948,12 @@ async fn seed_every_table(pool: &SqlitePool, email: &str, base: i64) {
         "INSERT INTO pending_logins (id, user_id, poll_secret_hash, user_code_hash, created_at,
                                      expires_at)
          VALUES (hex(randomblob(8)), ?1, randomblob(32), randomblob(32), 0, 9999999999999)",
+        "INSERT INTO cli_approval_requests
+             (id, user_id, credential_id, auth_epoch, poll_secret_hash, user_code_hash,
+              expected_email_hash, device_name, created_at, expires_at)
+         SELECT hex(randomblob(8)), user_id, id, 0, randomblob(32), randomblob(32),
+                randomblob(32), 'test CLI', 0, 9999999999999
+         FROM webauthn_credentials WHERE user_id = ?1",
         "INSERT INTO recovery_attempts (id, user_id, secret_hash, recovery_key_id, account_key_id,
                                          auth_epoch, second_factor_required, device_name,
                                          created_at, expires_at)

@@ -49,7 +49,9 @@ export function VaultScreen({
   snapshot,
   onLogout,
   initialNotice = null,
+  securityNotice = null,
   initialPanel = null,
+  onRecoveryFocused,
   accountExit,
   onRelogin,
 }: {
@@ -62,11 +64,13 @@ export function VaultScreen({
   onRelogin?: () => void;
   /** ログインの直後に出すエラー（この端末に保存できなかった、など）。 */
   initialNotice?: string | null;
+  securityNotice?: string | null;
   /**
    * ログインの直後に開くもの（`passkeys`：設定のパスキーの節。復旧コードでログインしたとき。`delete`：
    * 設定のアカウントの削除。削除のために復旧コードでログインし直したとき）。
    */
-  initialPanel?: "passkeys" | "delete" | null;
+  initialPanel?: "passkeys" | "delete" | "recovery" | null;
+  onRecoveryFocused?: () => void;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [tag, setTag] = useState<string | null>(null);
@@ -76,8 +80,9 @@ export function VaultScreen({
   const panelRef = useRef(panel);
   useEffect(() => {
     panelRef.current = panel;
-  }, [panel]);
-  const [notice, setNotice] = useState<Notice>(initialNotice ? { tone: "error", text: initialNotice } : null);
+    if (panel.kind !== "settings") session.discardRecoverySetup?.();
+  }, [panel, session]);
+  const [notice, setNotice] = useState<Notice>(initialNotice ? { tone: "error", text: securityNotice ? initialNotice + " " + securityNotice : initialNotice } : securityNotice ? { tone: "info", text: securityNotice } : null);
   const [syncing, setSyncing] = useState(false);
   /** 詳細を閉じたときに、一覧の起点の行へフォーカスを戻す合図 */
   const [focusSignal, setFocusSignal] = useState(0);
@@ -183,7 +188,8 @@ export function VaultScreen({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // IME の変換の取り消しの Esc では閉じない
-      if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (document.querySelector("dialog[open]")) return;
       // 検索欄の Esc は、検索語を消したあと（空のとき）だけここに届く。そのときは詳細を閉じ、フォーカスは検索欄に残す
       const inSearch =
         document.activeElement instanceof HTMLElement && document.activeElement.dataset.slot === "search-input";
@@ -393,6 +399,8 @@ export function VaultScreen({
               onClose={closeDetail}
               focusPasskeys={initialPanel === "passkeys"}
               focusDelete={initialPanel === "delete"}
+              focusRecovery={initialPanel === "recovery"}
+              onRecoveryFocused={onRecoveryFocused}
               accountExit={accountExit}
               onRelogin={onRelogin}
             />

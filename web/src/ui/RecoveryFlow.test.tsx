@@ -1,0 +1,171 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { ApiClient } from "../api/client";
+import { WEB_MARKERS_KEY } from "../vault/accountRecords";
+import { generate_key_id, KdfFirstStage, parse_recovery_key, parse_secret_key } from "../wasm";
+import { RecoveryFlow } from "./RecoveryFlow";
+
+const recoveryKey = "RK-6DQ5F-Q5UUW-LIO6D-JLJFT-YLI6B-4";
+const secretKey = "AAAQE-AYEAU-DAOCA-JBIFQ-YDIOB-4";
+
+function enterKeys() {
+  fireEvent.change(screen.getByLabelText("メールアドレス"), { target: { value: "recovery@example.com" } });
+  fireEvent.change(screen.getByLabelText("復旧キー"), { target: { value: recoveryKey } });
+  fireEvent.change(screen.getByLabelText("Secret Key"), { target: { value: secretKey } });
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  localStorage.removeItem(WEB_MARKERS_KEY);
+});
+
+it("ページを離れて戻ったら、入力した復旧キーと Secret Key を表示しない", async () => {
+  render(<RecoveryFlow api={new ApiClient()} onBack={vi.fn()} onRecovered={vi.fn()} />);
+  enterKeys();
+  fireEvent(window, new Event("pagehide"));
+  fireEvent(window, new PageTransitionEvent("pageshow", { persisted: true }));
+  expect(screen.getByLabelText("復旧キー")).toHaveValue("");
+  expect(screen.getByLabelText("Secret Key")).toHaveValue("");
+});
+
+it("2 段階認証の応答を失った試行は、キーの入力からやり直せる", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    if (path.endsWith("/start")) {
+      return Response.json({
+        recovery_id: "0123456789abcdef0123456789abcdef",
+        recovery_secret: "test-session-secret",
+        second_factor_required: true,
+      }, { status: 202 });
+    }
+    return Response.json({ error: "second_factor_not_pending" }, { status: 409 });
+  }));
+  render(<RecoveryFlow api={new ApiClient()} onBack={vi.fn()} onRecovered={vi.fn()} />);
+  enterKeys();
+  fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+  fireEvent.click(await screen.findByRole("button", { name: "復旧コードを使用" }));
+  fireEvent.change(screen.getByLabelText("復旧コード"), { target: { value: "1234-5678-90AB-CDEF" } });
+  fireEvent.click(screen.getByRole("button", { name: "復旧コードで認証" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("認証結果を確認できませんでした");
+  expect(screen.getByLabelText("復旧キー")).toHaveValue("");
+  expect(screen.getByLabelText("Secret Key")).toHaveValue("");
+});
+
+function recoveryFixture() {
+  const key = parse_secret_key(secretKey);
+  const recovery = parse_recovery_key(recoveryKey);
+  if (!key || !recovery) throw new Error("テスト用のキーが不正です");
+  const salt = new Uint8Array(16);
+  const stage = KdfFirstStage.derive(new Uint8Array([1]), key, 64, 1, 1, salt);
+  const keyring = stage.keyring_v1();
+  try {
+    const accountId = keyring.create_account_key();
+    keyring.commit_account_key(accountId);
+    const recoveryId = generate_key_id();
+    const cost = { memory_kib: 64, iterations: 1, parallelism: 1 };
+    return {
+      recovery_id: generate_key_id(),
+      recovery_secret: "test-session-secret",
+      second_factor_required: false,
+      recovery_key_id: recoveryId,
+      account_key_id: accountId,
+      recovery_wrapped_account_key: keyring.wrap_account_key_with_recovery(recovery, key, recoveryId),
+      kdf: { ...cost, salt: "AAAAAAAAAAAAAAAAAAAAAA" },
+      master_key_generation: 2,
+      master_kdf_target: cost,
+      master_kdf_cost: cost,
+    };
+  } finally {
+    key.fill(0);
+    recovery.fill(0);
+    keyring.free();
+    stage.free();
+  }
+}
+
+function enterPassword() {
+  const password = "a new test password";
+  fireEvent.change(screen.getByLabelText("新しいマスターパスワード", { exact: true }), { target: { value: password } });
+  fireEvent.change(screen.getByLabelText("新しいマスターパスワード（確認）"), { target: { value: password } });
+  fireEvent.click(screen.getByRole("button", { name: "再設定" }));
+}
+
+it("確定後にログインをキャンセルしても、再設定済みと表示する", async () => {
+  const fixture = recoveryFixture();
+  localStorage.setItem(WEB_MARKERS_KEY, JSON.stringify({ v: 1, ids: ["different-account"], pairs: {} }));
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path.endsWith("/start")) return Response.json(fixture);
+    if (path.endsWith("/complete")) {
+      return Response.json({ master_key_generation: 3, session: { access_token: "access", refresh_token: "refresh" } });
+    }
+    if (path.endsWith("/account")) {
+      return Response.json({ account_id: "account", email: "recovery@example.com", master_key_generation: 3, passkeys: 0 });
+    }
+    return new Response(null, { status: 204 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const api = new ApiClient();
+  render(<RecoveryFlow api={api} onBack={vi.fn()} onRecovered={vi.fn()} />);
+  enterKeys();
+  fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+  await screen.findByRole("heading", { name: "マスターパスワードを再設定" });
+  enterPassword();
+
+  expect(await screen.findByRole("alertdialog")).toHaveAccessibleName(
+    "マスターパスワードを再設定しました。このブラウザで初めてのアカウントです。続けますか？",
+  );
+  expect(screen.getByRole("button", { name: "ログインして同期" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "ログインをキャンセル" }));
+  await screen.findByRole("heading", { name: "マスターパスワードを再設定しました" });
+  expect(api.signedIn).toBe(false);
+  expect(fetchMock.mock.calls.some(([path]) => path.includes("/sync"))).toBe(false);
+});
+
+it("確定時に復旧コードが無効になったら、復旧キーの入力からやり直す", async () => {
+  const fixture = recoveryFixture();
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    if (path.endsWith("/start")) return Response.json({ ...fixture, second_factor_required: true }, { status: 202 });
+    if (path.endsWith("/second-factor")) return Response.json(fixture);
+    return Response.json({ error: "second_factor_failed" }, { status: 403 });
+  }));
+  render(<RecoveryFlow api={new ApiClient()} onBack={vi.fn()} onRecovered={vi.fn()} />);
+  enterKeys();
+  fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+  fireEvent.click(await screen.findByRole("button", { name: "復旧コードを使用" }));
+  fireEvent.change(screen.getByLabelText("復旧コード"), { target: { value: "1234-5678-90AB-CDEF" } });
+  fireEvent.click(screen.getByRole("button", { name: "復旧コードで認証" }));
+  await screen.findByRole("heading", { name: "マスターパスワードを再設定" });
+  enterPassword();
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("2 段階認証をやり直してください");
+  expect(screen.getByLabelText("復旧キー")).toHaveValue("");
+});
+
+it("確定の応答が来ないときは、上限で待機を止めてログインを案内する", async () => {
+  vi.useFakeTimers();
+  const fixture = recoveryFixture();
+  let markSent: () => void = () => undefined;
+  const sent = new Promise<void>((resolve) => { markSent = resolve; });
+  vi.stubGlobal("fetch", vi.fn(async (path: string, request: RequestInit) => {
+    if (path.endsWith("/start")) return Response.json(fixture);
+    markSent();
+    return new Promise<Response>((_, reject) => {
+      request.signal?.addEventListener("abort", () => reject(request.signal?.reason), { once: true });
+    });
+  }));
+  render(<RecoveryFlow api={new ApiClient()} onBack={vi.fn()} onRecovered={vi.fn()} />);
+  enterKeys();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  await act(async () => {
+    enterPassword();
+    await sent;
+  });
+
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  expect(screen.getByRole("alert")).toHaveTextContent("新しいマスターパスワードでログインしてください");
+  expect(screen.getByRole("button", { name: "ログインに戻る" })).toBeEnabled();
+});
