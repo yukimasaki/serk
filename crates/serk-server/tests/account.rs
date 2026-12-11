@@ -899,6 +899,7 @@ fn owned_rows(table: &str) -> Option<&'static str> {
         "users" => "id = ?",
         "sessions"
         | "vaults"
+        | "account_encryption_keys"
         | "items"
         | "tombstones"
         | "master_kdf_staged_vaults"
@@ -938,6 +939,9 @@ async fn seed_every_table(pool: &SqlitePool, email: &str, base: i64) {
             .unwrap();
     let (vault_pk, item_pk) = (base + 1, base + 2);
     let statements = [
+        "INSERT INTO account_encryption_keys
+            (user_id, account_key_id, key_id, generation, public_key, wrapped_private_key, public_key_mac)
+         VALUES (?1, 'a', '0123456789abcdef0123456789abcdef', 1, 'p', 'w', 'm')",
         "INSERT INTO vaults (pk, user_id, id, encrypted_metadata, wrapped_key, generation, version,
                              sync_cursor, data_bytes, created_at, updated_at, key_epoch)
          VALUES (?2, ?1, 'v', 'm', 'w', 1, 1, 1, 2, 0, 0, 1)",

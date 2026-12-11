@@ -140,6 +140,18 @@ pub async fn begin(
     if current.master_key_generation != req.expected_generation {
         return Err(ApiError::Conflict("master_key_changed"));
     }
+    // 公開鍵ラップを保留の公開鍵へ移す手順は ADR 0020 の段取り 8 で接続する。
+    let uses_public_wrap: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM vaults WHERE user_id = ? AND key_wrap_kind = 'hpke')",
+    )
+    .bind(user.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if uses_public_wrap {
+        return Err(ApiError::Conflict(
+            "account_encryption_rotation_unsupported",
+        ));
+    }
     // 保留中の Vault Key のローテーションは、新しい Vault Key を今の Account Key でラップして持っている。
     // 確定するか取りやめてから始める（ADR 0019 の 2 の 2）。こうしておくと、作り直しのあいだの保留中の
     // ローテーションは、どれも保留の Account Key のものになる。
@@ -315,6 +327,11 @@ pub async fn finalize(
     .await?;
     // 一時保存は前の世代のもの。確定したあとの DB に残さない。
     sqlx::query("DELETE FROM master_kdf_staged_vaults WHERE user_id = ?")
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await?;
+    // 封印は古い Account Key に結び付いている。登録した世代の最大値だけを維持する。
+    sqlx::query("DELETE FROM account_encryption_keys WHERE user_id = ?")
         .bind(user.user_id)
         .execute(&mut *tx)
         .await?;

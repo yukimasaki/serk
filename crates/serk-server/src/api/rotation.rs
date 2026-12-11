@@ -470,7 +470,8 @@ pub async fn commit(
         "UPDATE vaults
          SET wrapped_key = ?, encrypted_metadata = ?, key_epoch = ?, data_bytes = ?,
              version = ?, sync_cursor = ?, updated_at = ?,
-             account_key_id = (SELECT account_key_id FROM vault_rotations WHERE vault_pk = ?)
+             account_key_id = (SELECT account_key_id FROM vault_rotations WHERE vault_pk = ?),
+             key_wrap_kind = 'symmetric', recipient_key_id = NULL, recipient_key_generation = NULL
          WHERE pk = ?",
     )
     .bind(&p.wrapped_key)
