@@ -1,0 +1,453 @@
+//! ペアリング済みの WebUI と Windows サービスのローカル登録（ADR 0021 §3）。
+//!
+//! ペアリング鍵は端末のセットアップで独立に照合・登録する。通常のログインと中継先には渡さない。
+//! 要求と応答を別の HMAC ドメインで認証し、応答の平文はサービスが要求のたびに生成する X25519 鍵に封じる。
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac as _};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use crate::error::{Error, Result};
+use crate::transfer::TransferSecret;
+
+pub const MAX_REQUEST_AGE_MS: u64 = 180_000;
+const MAX_PAYLOAD: usize = 4096;
+const PAIRING_LEN: usize = 32;
+const NONCE_LEN: usize = 24;
+const TAG_LEN: usize = 16;
+
+const SERVICE_DOMAIN: &[u8] = b"serk/v1/web-local-service\0";
+const REQUEST_DOMAIN: &[u8] = b"serk/v1/web-local-request\0";
+const RESPONSE_DOMAIN: &[u8] = b"serk/v1/web-local-response\0";
+const CIPHER_DOMAIN: &[u8] = b"serk/v1/web-local-payload\0";
+
+#[derive(ZeroizeOnDrop)]
+pub struct PairingKey([u8; PAIRING_LEN]);
+
+impl PairingKey {
+    pub fn generate() -> Result<Self> {
+        Ok(Self(random()?))
+    }
+
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        Ok(Self(bytes.try_into().map_err(|_| {
+            Error::InvalidLength {
+                what: "pairing key",
+                expected: PAIRING_LEN,
+            }
+        })?))
+    }
+
+    /// 初回のペアリングでだけ渡す値。
+    pub fn as_bytes(&self) -> &[u8; PAIRING_LEN] {
+        &self.0
+    }
+
+    pub fn service_id(&self, origin: &str, account_id: &str) -> Result<String> {
+        let scope =
+            serde_json::to_vec(&(origin, account_id)).map_err(|_| Error::MalformedPayload)?;
+        self.tag(SERVICE_DOMAIN, &scope, &[])
+    }
+
+    fn mac(&self, domain: &[u8], request: &[u8], payload: &[u8]) -> Result<Hmac<Sha256>> {
+        let mut mac = <Hmac<Sha256> as hmac::Mac>::new_from_slice(&self.0)
+            .map_err(|_| Error::KeyDerivation)?;
+        mac.update(domain);
+        mac.update(&(request.len() as u64).to_be_bytes());
+        mac.update(request);
+        mac.update(payload);
+        Ok(mac)
+    }
+
+    fn tag(&self, domain: &[u8], request: &[u8], payload: &[u8]) -> Result<String> {
+        Ok(B64.encode(self.mac(domain, request, payload)?.finalize().into_bytes()))
+    }
+
+    fn verify(&self, domain: &[u8], request: &[u8], payload: &[u8], tag: &str) -> Result<()> {
+        self.mac(domain, request, payload)?
+            .verify_slice(&decode::<32>(tag)?)
+            .map_err(|_| Error::Decryption)
+    }
+}
+
+/// 用途を変更すると要求と応答の認証に失敗する。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "purpose", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Subject {
+    VaultKey {
+        vault_id: String,
+        generation: u64,
+        key_epoch: u64,
+    },
+    CreatorCheckpoint,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scope {
+    pub origin: String,
+    pub account_id: String,
+    pub account_key_id: String,
+    pub subject: Subject,
+}
+
+impl Scope {
+    pub fn validate(&self) -> Result<()> {
+        let origin = url::Url::parse(&self.origin).map_err(|_| Error::MalformedPayload)?;
+        let allowed_scheme = origin.scheme() == "https"
+            || (origin.scheme() == "http"
+                && matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
+        if !allowed_scheme
+            || origin.origin().ascii_serialization() != self.origin
+            || self.origin.len() > 512
+            || decode::<16>(&self.account_id).is_err()
+            || self.account_key_id.len() != 32
+            || !self
+                .account_key_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Error::MalformedPayload);
+        }
+        if let Subject::VaultKey {
+            vault_id,
+            generation,
+            key_epoch,
+        } = &self.subject
+        {
+            if vault_id.is_empty()
+                || vault_id.len() > 128
+                || !vault_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                || *generation == 0
+                || *key_epoch == 0
+                || *generation > i64::MAX as u64
+                || *key_epoch > i64::MAX as u64
+            {
+                return Err(Error::MalformedPayload);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 中継先は公開情報と認証タグを受け取る。要求に復号鍵は含めない。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Offer {
+    pub request: Request,
+    pub authentication: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub scope: Scope,
+    pub service_id: String,
+    pub request_id: String,
+    pub expires_at_ms: u64,
+    pub recipient: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub request_id: String,
+    pub sender: String,
+    pub nonce: String,
+    pub ciphertext: String,
+    pub authentication: String,
+}
+
+/// サービスだけが所持する一時受取鍵。受領側は対応した要求を使い切ってから保存する。
+pub struct Pending {
+    offer: Offer,
+    recipient: TransferSecret,
+}
+
+fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = Zeroizing::new([0; N]);
+    getrandom::getrandom(bytes.as_mut()).map_err(|_| Error::Random)?;
+    Ok(*bytes)
+}
+
+fn decode<const N: usize>(text: &str) -> Result<[u8; N]> {
+    if text.len() != (N * 4).div_ceil(3) {
+        return Err(Error::MalformedPayload);
+    }
+    let mut bytes = [0; N];
+    let n = B64
+        .decode_slice(text, &mut bytes)
+        .map_err(|_| Error::MalformedPayload)?;
+    if n != N {
+        return Err(Error::MalformedPayload);
+    }
+    Ok(bytes)
+}
+
+impl Request {
+    pub fn validate(&self, now_ms: u64) -> Result<()> {
+        self.scope.validate()?;
+        decode::<32>(&self.service_id)?;
+        decode::<16>(&self.request_id)?;
+        decode::<32>(&self.recipient)?;
+        if self.expires_at_ms <= now_ms
+            || self.expires_at_ms.saturating_sub(now_ms) > MAX_REQUEST_AGE_MS
+        {
+            return Err(Error::MalformedPayload);
+        }
+        Ok(())
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|_| Error::MalformedPayload)
+    }
+}
+
+impl Offer {
+    /// ブラウザはユーザーが選択した用途と対象を expected として独立に渡す。
+    pub fn verify(&self, pairing: &PairingKey, expected: &Scope, now_ms: u64) -> Result<()> {
+        self.request.validate(now_ms)?;
+        if &self.request.scope != expected {
+            return Err(Error::Decryption);
+        }
+        pairing.verify(
+            SERVICE_DOMAIN,
+            &serde_json::to_vec(&(&expected.origin, &expected.account_id))
+                .map_err(|_| Error::MalformedPayload)?,
+            &[],
+            &self.request.service_id,
+        )?;
+        pairing.verify(
+            REQUEST_DOMAIN,
+            &self.request.bytes()?,
+            &[],
+            &self.authentication,
+        )
+    }
+
+    pub fn respond(
+        &self,
+        pairing: &PairingKey,
+        expected: &Scope,
+        now_ms: u64,
+        payload: &[u8],
+    ) -> Result<Reply> {
+        self.verify(pairing, expected, now_ms)?;
+        checked_payload_len(payload.len())?;
+        let recipient = decode::<32>(&self.request.recipient)?;
+        let sender = TransferSecret::generate()?;
+        let sender_public = sender.public_key();
+        let nonce = random::<NONCE_LEN>()?;
+        let request = self.request.bytes()?;
+        let aad = cipher_binding(&request, &sender_public, &recipient);
+        let shared = sender.agree(&recipient)?;
+        let key = derive_key(&shared, &aad)?;
+        let ciphertext = XChaCha20Poly1305::new(key.as_ref().into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: payload,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| Error::Encryption)?;
+        let proof = response_bytes(&sender_public, &nonce, &ciphertext);
+        Ok(Reply {
+            request_id: self.request.request_id.clone(),
+            sender: B64.encode(sender_public),
+            nonce: B64.encode(nonce),
+            ciphertext: B64.encode(ciphertext),
+            authentication: pairing.tag(RESPONSE_DOMAIN, &request, &proof)?,
+        })
+    }
+}
+
+impl Pending {
+    pub fn begin(scope: Scope, pairing: &PairingKey, now_ms: u64) -> Result<Self> {
+        let recipient = TransferSecret::generate()?;
+        let request = Request {
+            service_id: pairing.service_id(&scope.origin, &scope.account_id)?,
+            scope,
+            request_id: B64.encode(random::<16>()?),
+            expires_at_ms: now_ms
+                .checked_add(MAX_REQUEST_AGE_MS)
+                .ok_or(Error::MalformedPayload)?,
+            recipient: B64.encode(recipient.public_key()),
+        };
+        request.validate(now_ms)?;
+        let authentication = pairing.tag(REQUEST_DOMAIN, &request.bytes()?, &[])?;
+        Ok(Self {
+            recipient,
+            offer: Offer {
+                request,
+                authentication,
+            },
+        })
+    }
+
+    pub fn offer(&self) -> &Offer {
+        &self.offer
+    }
+
+    /// 認証・復号には手元に保持した要求を使う。中継先から要求の差し替えを受け付けない。
+    pub fn receive(
+        self,
+        pairing: &PairingKey,
+        reply: &Reply,
+        now_ms: u64,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.offer
+            .verify(pairing, &self.offer.request.scope, now_ms)?;
+        if reply.request_id != self.offer.request.request_id
+            || reply.ciphertext.len() > ((MAX_PAYLOAD + TAG_LEN) * 4).div_ceil(3)
+        {
+            return Err(Error::Decryption);
+        }
+        let sender = decode::<32>(&reply.sender)?;
+        let nonce = decode::<NONCE_LEN>(&reply.nonce)?;
+        let ciphertext = B64
+            .decode(&reply.ciphertext)
+            .map_err(|_| Error::MalformedPayload)?;
+        checked_payload_len(ciphertext.len().saturating_sub(TAG_LEN))?;
+        let request = self.offer.request.bytes()?;
+        pairing.verify(
+            RESPONSE_DOMAIN,
+            &request,
+            &response_bytes(&sender, &nonce, &ciphertext),
+            &reply.authentication,
+        )?;
+        let shared = self.recipient.agree(&sender)?;
+        let aad = cipher_binding(&request, &sender, &self.recipient.public_key());
+        let key = derive_key(&shared, &aad)?;
+        XChaCha20Poly1305::new(key.as_ref().into())
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map(Zeroizing::new)
+            .map_err(|_| Error::Decryption)
+    }
+}
+
+fn checked_payload_len(len: usize) -> Result<()> {
+    if (1..=MAX_PAYLOAD).contains(&len) {
+        return Ok(());
+    }
+    Err(Error::MalformedPayload)
+}
+
+fn cipher_binding(request: &[u8], sender: &[u8; 32], recipient: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(CIPHER_DOMAIN)
+        .chain_update(Sha256::digest(request))
+        .chain_update(sender)
+        .chain_update(recipient)
+        .finalize()
+        .into()
+}
+
+fn derive_key(shared: &[u8; 32], binding: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0; 32]);
+    Hkdf::<Sha256>::new(Some(binding), shared)
+        .expand(CIPHER_DOMAIN, key.as_mut())
+        .map_err(|_| Error::KeyDerivation)?;
+    Ok(key)
+}
+
+fn response_bytes(sender: &[u8; 32], nonce: &[u8; NONCE_LEN], ciphertext: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(sender.len() + nonce.len() + ciphertext.len());
+    bytes.extend_from_slice(sender);
+    bytes.extend_from_slice(nonce);
+    bytes.extend_from_slice(ciphertext);
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope() -> Scope {
+        Scope {
+            origin: "https://example.com".into(),
+            account_id: B64.encode([1; 16]),
+            account_key_id: "ab".repeat(16),
+            subject: Subject::VaultKey {
+                vault_id: "v1".into(),
+                generation: 2,
+                key_epoch: 3,
+            },
+        }
+    }
+
+    #[test]
+    fn paired_webui_and_service_exchange_an_authenticated_payload() {
+        let pairing = PairingKey::generate().unwrap();
+        let scope = scope();
+        let pending = Pending::begin(scope.clone(), &pairing, 10).unwrap();
+        let offer = serde_json::to_string(pending.offer()).unwrap();
+        let offer: Offer = serde_json::from_str(&offer).unwrap();
+        let reply = offer.respond(&pairing, &scope, 11, &[42; 32]).unwrap();
+        let plaintext = pending.receive(&pairing, &reply, 12).unwrap();
+        assert_eq!(&*plaintext, &[42; 32]);
+    }
+
+    #[test]
+    fn modified_recipient_scope_and_expired_offers_are_rejected() {
+        let pairing = PairingKey::generate().unwrap();
+        let wrong_pairing = PairingKey::generate().unwrap();
+        let scope = scope();
+        let pending = Pending::begin(scope.clone(), &pairing, 10).unwrap();
+        let offer = pending.offer();
+        assert!(offer.verify(&wrong_pairing, &scope, 11).is_err());
+        assert!(
+            offer
+                .verify(&pairing, &scope, 10 + MAX_REQUEST_AGE_MS)
+                .is_err()
+        );
+        let mut spoofed = offer.clone();
+        spoofed.request.recipient = B64.encode(TransferSecret::generate().unwrap().public_key());
+        assert!(spoofed.verify(&pairing, &scope, 11).is_err());
+        let mut checkpoint = offer.clone();
+        checkpoint.request.scope.subject = Subject::CreatorCheckpoint;
+        assert!(
+            checkpoint
+                .verify(&pairing, &checkpoint.request.scope, 11)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn forged_and_cross_request_responses_are_rejected() {
+        let pairing = PairingKey::generate().unwrap();
+        let wrong_pairing = PairingKey::generate().unwrap();
+        let scope = scope();
+        let pending = Pending::begin(scope.clone(), &pairing, 10).unwrap();
+        let other = Pending::begin(scope.clone(), &pairing, 11).unwrap();
+        let mut reply = pending
+            .offer()
+            .respond(&pairing, &scope, 11, b"test")
+            .unwrap();
+        reply
+            .request_id
+            .clone_from(&other.offer().request.request_id);
+        assert!(other.receive(&pairing, &reply, 12).is_err());
+        reply
+            .request_id
+            .clone_from(&pending.offer().request.request_id);
+        reply.authentication = wrong_pairing
+            .tag(RESPONSE_DOMAIN, b"other", b"other")
+            .unwrap();
+        assert!(pending.receive(&pairing, &reply, 12).is_err());
+    }
+}

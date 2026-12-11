@@ -25,6 +25,7 @@ pub mod item;
 pub mod json;
 pub mod kdf;
 pub mod keys;
+pub mod local_transfer;
 mod random;
 pub mod secret_key;
 pub mod test_vectors;

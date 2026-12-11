@@ -99,6 +99,14 @@ impl TransferSecret {
         Self(StaticSecret::from(bytes))
     }
 
+    pub(crate) fn agree(&self, peer: &[u8; PUBLIC_KEY_LEN]) -> Result<Zeroizing<[u8; 32]>> {
+        let shared = self.0.diffie_hellman(&PublicKey::from(*peer));
+        if !shared.was_contributory() {
+            return Err(Error::Decryption);
+        }
+        Ok(Zeroizing::new(*shared.as_bytes()))
+    }
+
     /// 公開鍵。
     pub fn public_key(&self) -> [u8; PUBLIC_KEY_LEN] {
         PublicKey::from(&self.0).to_bytes()
