@@ -172,14 +172,14 @@ fn reportable_reference(candidate: &[u8]) -> Option<&str> {
 fn remaining_line(
     line: &[u8],
     number: usize,
-    in_multiline_value: bool,
+    uncertain_boundary: bool,
     is_env_file: bool,
 ) -> RemainingLine {
-    if in_multiline_value {
+    if uncertain_boundary {
         return RemainingLine {
             line: number,
             references: Vec::new(),
-            reason: "複数行の値に含まれている",
+            reason: "値の境界を確定できない",
         };
     }
     let mut references = Vec::new();
@@ -231,32 +231,94 @@ fn remaining_line(
     }
 }
 
-/// 行頭のキーに続く引用符が、次の行以降まで開いているかを調べる。
-/// 引用符の中にある参照らしい文字列は、値の一部かもしれない。
-fn multiline_value(line: &[u8], open_quote: &mut Option<u8>) -> bool {
-    let was_open = open_quote.is_some();
-    let quoted = match *open_quote {
-        Some(quote) => Some((quote, line)),
-        None => env_value(line).and_then(|(start, end)| {
-            if start > 0 && matches!(line[start - 1], b'"' | b'\'') {
-                // serk run が両端の引用符を外していても、閉じの直前のバックスラッシュは曖昧。
-                if line[..end].ends_with(b"\\") {
-                    return Some((line[start - 1], &b""[..]));
-                }
-                return None;
+/// 参照の候補を表示する前に値の境界を確認する。
+/// 不正な閉じ引用符などで境界が不明になった場合は、後続行でも候補を表示しない。
+#[derive(Default)]
+enum ValueBoundary {
+    #[default]
+    BetweenEntries,
+    Quoted(char),
+    Unknown,
+}
+
+impl ValueBoundary {
+    fn scan_line(&mut self, line: &[u8], is_env_file: bool) -> bool {
+        if matches!(self, Self::Unknown) {
+            return false;
+        }
+        let Ok(line) = std::str::from_utf8(line) else {
+            *self = Self::Unknown;
+            return false;
+        };
+        if line.contains(['\r', '\u{2028}', '\u{2029}']) {
+            *self = Self::Unknown;
+            return false;
+        }
+        if let Self::Quoted(quote) = *self {
+            *self = Self::quoted_body(line, quote);
+            return false;
+        }
+        let head = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if head.is_empty() {
+            return true;
+        }
+        if head.starts_with('#') {
+            // 字下げされたコメント内の `=` を代入とみなす読み手がある。
+            if head.len() != line.len() && head.contains('=') {
+                *self = Self::Unknown;
+                return false;
             }
-            let (&quote, rest) = line[start..].split_first()?;
-            matches!(quote, b'"' | b'\'' | b'`').then_some((quote, rest))
-        }),
-    };
-    *open_quote = quoted.and_then(|(quote, rest)| {
-        let closed = rest
-            .iter()
-            .enumerate()
-            .any(|(index, &byte)| byte == quote && (index == 0 || rest[index - 1] != b'\\'));
-        (!closed).then_some(quote)
-    });
-    was_open || open_quote.is_some()
+            return true;
+        }
+        if let Some((key, value)) = crate::dotenv::parse_assignment(head) {
+            if crate::dotenv::has_blank_value(line, value)
+                || crate::dotenv::has_ambiguous_value_whitespace(value)
+            {
+                *self = Self::Unknown;
+                return false;
+            }
+            if let Some(quote @ ('"' | '\'' | '`')) = value.chars().next() {
+                *self = Self::quoted_body(&value[1..], quote);
+            }
+            let assignment_prefix = &head[..head.len() - value.len()];
+            if (is_env_file
+                || assignment_prefix.contains('=')
+                || !matches!(self, Self::BetweenEntries))
+                && (crate::dotenv::assignment_form(line, key).is_none()
+                    || !crate::manifest::is_var_name(key))
+            {
+                *self = Self::Unknown;
+                return false;
+            }
+            return matches!(self, Self::BetweenEntries);
+        }
+        let body = line.split_once('#').map_or(line, |(body, _)| body);
+        if is_env_file
+            || body.contains(['\u{feff}', '\0'])
+            || ['"', '\'', '`']
+                .iter()
+                .any(|&quote| !body.matches(quote).count().is_multiple_of(2))
+            || body
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'"' | b'\'' | b'`'))
+        {
+            *self = Self::Unknown;
+            return false;
+        }
+        true
+    }
+
+    fn quoted_body(body: &str, quote: char) -> Self {
+        let Some(end) = body.find(quote) else {
+            return Self::Quoted(quote);
+        };
+        let tail = body[end + 1..].trim_start_matches([' ', '\t']);
+        if body[..end].ends_with('\\') || !(tail.is_empty() || tail.starts_with('#')) {
+            return Self::Unknown;
+        }
+        Self::BetweenEntries
+    }
 }
 
 /// 重なった `{{` も調べる。
@@ -313,6 +375,12 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+fn line_body(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line)
+}
+
 /// 中身の参照を置き換える。置き換える箇所が無ければ、中身は `None`。
 pub(crate) fn rewrite(
     content: &[u8],
@@ -346,15 +414,18 @@ pub(crate) fn rewrite(
         Some(out)
     };
     let after: &[u8] = out.as_deref().map_or(content, |o| o.as_slice());
-    let mut open_quote = None;
+    let mut boundary = ValueBoundary::default();
+    let mut original_boundary = ValueBoundary::default();
     let details: Vec<_> = after
-        .split(|b| *b == b'\n')
+        .split_inclusive(|b| *b == b'\n')
+        .zip(content.split_inclusive(|b| *b == b'\n'))
         .enumerate()
-        .filter_map(|(index, line)| {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let in_multiline_value = multiline_value(line, &mut open_quote);
-            find(line, OP_SCHEME)
-                .map(|_| remaining_line(line, index + 1, in_multiline_value, is_env_file))
+        .filter_map(|(index, (line, original))| {
+            let body = line_body(line);
+            let was_certain = original_boundary.scan_line(line_body(original), is_env_file);
+            let is_certain = boundary.scan_line(body, is_env_file);
+            find(body, OP_SCHEME)
+                .map(|_| remaining_line(body, index + 1, !(was_certain && is_certain), is_env_file))
         })
         .collect();
     (
@@ -724,6 +795,69 @@ mod tests {
             counts.details[2].references,
             ["op://My Vault/Item/field name"]
         );
+    }
+
+    #[test]
+    fn multiline_boundaries_hide_reference_shaped_values() {
+        let input = b"TEXT='opening\nINNER=op://Private/Multiline/field\nclosing'\nREF=op://Dev/Item/password\n";
+        for is_env_file in [true, false] {
+            let (_, counts) = rewrite(input, &HashMap::new(), is_env_file);
+            assert_eq!(counts.remaining, [2, 4]);
+            assert!(counts.details[0].references.is_empty());
+            assert_eq!(counts.details[0].reason, "値の境界を確定できない");
+            assert_eq!(counts.details[1].references, ["op://Dev/Item/password"]);
+        }
+    }
+
+    #[test]
+    fn ambiguous_assignment_forms_do_not_resume_candidate_output() {
+        for prefix in ["\u{feff}TEXT='", "export\tTEXT='", "TEXT: '"] {
+            let input = format!(
+                "{prefix}opening\nINNER=op://Private/Multiline/field\nclosing'\nREF=op://Dev/Item/password\n"
+            );
+            for is_env_file in [true, false] {
+                let (_, counts) = rewrite(input.as_bytes(), &HashMap::new(), is_env_file);
+                assert_eq!(counts.remaining, [2, 4]);
+                assert!(
+                    counts
+                        .details
+                        .iter()
+                        .all(|detail| detail.references.is_empty())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_whitespace_is_not_removed_to_make_a_reference_candidate() {
+        for text in [
+            "REF=\u{a0}op://Dev/Item/password",
+            "REF=op://Dev/Item/password\u{a0}",
+        ] {
+            let (_, counts) = rewrite(text.as_bytes(), &HashMap::new(), true);
+            assert_eq!(counts.remaining, [1]);
+            assert!(counts.details[0].references.is_empty());
+            assert_eq!(counts.details[0].reason, "値の境界を確定できない");
+        }
+    }
+
+    #[test]
+    fn uncertain_boundaries_keep_later_candidates_hidden() {
+        for prefix in [
+            "\u{feff}TEXT='opening",
+            "TEXT='ambiguous\\'",
+            "TEXT= \t",
+            "  # TEXT='unknown",
+            "TEXT='closed' extra",
+        ] {
+            let input =
+                format!("REF=op://Dev/Item/first\n{prefix}\nINNER=op://Private/Multiline/field\n");
+            let (_, counts) = rewrite(input.as_bytes(), &HashMap::new(), true);
+            assert_eq!(counts.remaining, [1, 3]);
+            assert_eq!(counts.details[0].references, ["op://Dev/Item/first"]);
+            assert!(counts.details[1].references.is_empty());
+            assert_eq!(counts.details[1].reason, "値の境界を確定できない");
+        }
     }
 
     #[cfg(target_os = "linux")]

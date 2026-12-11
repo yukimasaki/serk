@@ -159,6 +159,7 @@ pub enum Problem {
     ExportedEmpty,
     MissingLine,
     PartialMultiline,
+    AmbiguousBoundary,
 }
 
 impl std::fmt::Display for Problem {
@@ -184,6 +185,9 @@ impl std::fmt::Display for Problem {
             Self::MissingLine => f.write_str("除外する行がファイルにありません"),
             Self::PartialMultiline => {
                 f.write_str("複数行の値は、代入の全行をまとめて除外してください")
+            }
+            Self::AmbiguousBoundary => {
+                f.write_str("`=` のあとが空白だけなので、次の行との境界を確定できない")
             }
             Self::BlankValue => f.write_str("`=` のあとが空白だけ"),
             Self::Comment => f.write_str(
@@ -226,7 +230,7 @@ fn key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
 }
 
-fn parse_assignment(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_assignment(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_start_matches('\u{feff}').trim_start();
     let line = match line.strip_prefix("export") {
         // `export =1` は `export` という変数への代入。
@@ -242,6 +246,33 @@ fn parse_assignment(line: &str) -> Option<(&str, &str)> {
     (!key.is_empty()).then(|| (key, value.trim_start_matches([' ', '\t'])))
 }
 
+/// 読み手間で一致する代入形式と、export の有無を返す。
+pub(crate) fn assignment_form(line: &str, key: &str) -> Option<bool> {
+    let blank = [' ', '\t'];
+    let starts_with_key = |head: &str| {
+        head.strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start_matches(blank).starts_with('='))
+    };
+    let head = line.trim_start_matches(blank);
+    if starts_with_key(head) {
+        return Some(false);
+    }
+    let head = head.strip_prefix("export ")?.trim_start_matches(blank);
+    starts_with_key(head).then_some(true)
+}
+
+/// 引用符で囲まない値の前後で、解釈が一致する空白は ASCII のスペースとタブだけ。
+pub(crate) fn has_ambiguous_value_whitespace(value: &str) -> bool {
+    let value = value.trim_matches([' ', '\t']);
+    value.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') != value
+}
+
+/// 値の前の空白しかない代入を判定する。
+pub(crate) fn has_blank_value(line: &str, value: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    value.trim_end_matches(['\r', '\n']).is_empty() && line.ends_with([' ', '\t'])
+}
+
 /// 閉じの引用符を探す。見つかれば、その後ろの文字列を返す。
 ///
 /// 直前がバックスラッシュの引用符は、そこで閉じる読み手と閉じない読み手があるので判定しない。
@@ -255,9 +286,14 @@ fn after_close(text: &str, quote: char) -> Result<Option<&str>, Problem> {
 
 /// 除外する値は、バックスラッシュでエスケープされた引用符も値に含めて区切る。
 fn after_unescaped_close(text: &str, quote: char) -> Option<&str> {
-    text.match_indices(quote)
-        .find(|(index, _)| !text[..*index].ends_with('\\'))
-        .map(|(index, _)| &text[index + 1..])
+    let mut escaped = false;
+    for (index, c) in text.char_indices() {
+        if !escaped && c == quote {
+            return Some(&text[index + 1..]);
+        }
+        escaped = !escaped && c == '\\';
+    }
+    None
 }
 
 /// 閉じの引用符の後ろに置けるのは、空白とコメントだけ。
@@ -300,6 +336,9 @@ fn scan<'a>(text: &'a str, skip: &BTreeSet<usize>) -> Result<Vec<Entry<'a>>, Par
             None => require_end(line.trim_start_matches('\u{feff}'), Problem::NotAssignment)
                 .map_err(|p| fail(line_no, p))?,
             Some((_, value)) => {
+                if excluded && has_blank_value(line, value) && lines.clone().next().is_some() {
+                    return Err(fail(first, Problem::AmbiguousBoundary));
+                }
                 let quote = value
                     .chars()
                     .next()
@@ -402,8 +441,7 @@ fn entry_value(value: &str, spaced: bool) -> Result<Zeroizing<String>, Problem> 
             };
             let line = line.trim_end_matches([' ', '\t']);
             // U+00A0 などを値から除く読み手と、残す読み手がある。
-            let edge = |c: char| c.is_whitespace() || c == '\u{feff}';
-            if line.trim_matches(edge) != line {
+            if has_ambiguous_value_whitespace(line) {
                 return Err(Problem::Whitespace);
             }
             check(line, Mode::Unquoted).map_err(Problem::Value)?;
@@ -460,20 +498,8 @@ pub fn parse_skipping(text: &str, skip: &BTreeSet<usize>) -> Result<Vars, ParseE
         };
         // `KEY: VALUE` と、タブで区切った `export` は、変数を作らない読み手や名前を変える読み手がある。
         // BOM や U+00A0 を名前に含める読み手もあるので、名前の前後は空白とタブだけを認める。
-        let blank = [' ', '\t'];
-        let starts_with_key = |head: &str| {
-            head.strip_prefix(key)
-                .is_some_and(|rest| rest.trim_start_matches(blank).starts_with('='))
-        };
-        let head = entry.raw.trim_start_matches(blank);
-        let exported = !starts_with_key(head);
-        let head = match head.strip_prefix("export ") {
-            Some(rest) if exported => rest.trim_start_matches(blank),
-            _ => head,
-        };
-        if !starts_with_key(head) {
-            return Err(fail(Problem::NotAssignment));
-        }
+        let exported =
+            assignment_form(entry.raw, key).ok_or_else(|| fail(Problem::NotAssignment))?;
         // `serk run --env-file` で、同じ名前のまま参照に置き換えられる名前だけを受ける。
         if !crate::manifest::is_var_name(key)
             || crate::uri::validate_segment(crate::uri::Segment::Field, key).is_err()
@@ -765,6 +791,29 @@ mod tests {
     #[test]
     fn excluded_quoted_lines_do_not_consume_later_assignments() {
         let text = "BAD=\"token\\\"dummy\"\nKEEP=ok\n";
+        let vars = parse_skipping(text, &[1].into()).unwrap();
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].0, "KEEP");
+    }
+
+    #[test]
+    fn excluding_blank_value_refuses_an_ambiguous_following_line() {
+        for text in ["BAD=  \nKEEP=ok\n", "BAD=\t\r\nKEEP=ok\r\n"] {
+            let err = parse_skipping(text, &[1].into()).unwrap_err();
+            assert_eq!(
+                err,
+                ParseError {
+                    line: 1,
+                    problem: Problem::AmbiguousBoundary
+                }
+            );
+        }
+        assert!(parse_skipping("KEEP=ok\nBAD=  \n", &[2].into()).is_ok());
+    }
+
+    #[test]
+    fn excluded_quoted_value_closes_after_even_backslashes() {
+        let text = concat!(r#"BAD="value\\""#, "\nKEEP=ok\n");
         let vars = parse_skipping(text, &[1].into()).unwrap();
         assert_eq!(vars.len(), 1);
         assert_eq!(vars[0].0, "KEEP");
