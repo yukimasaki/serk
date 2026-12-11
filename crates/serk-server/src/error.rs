@@ -4,8 +4,22 @@
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
+use axum::extract::{MatchedPath, Request};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use tracing::Instrument as _;
+
+/// 内部エラーに route のパターンを付ける。URL のパラメータやクエリは記録しない。
+pub(crate) async fn trace_request(request: Request, next: Next) -> Response {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("<unmatched>", MatchedPath::as_str);
+    // エラーだけを出すログ設定でも、内部エラーに route を付ける。
+    let span = tracing::error_span!("http_request", method = %request.method(), route);
+    next.run(request).instrument(span).await
+}
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -205,3 +219,66 @@ impl IntoResponse for ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use axum::{Router, body::Body, middleware::from_fn, routing::get};
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+    use tower::ServiceExt as _;
+    use tracing::instrument::WithSubscriber as _;
+
+    #[derive(Default)]
+    struct LogBuffer(Mutex<Vec<u8>>);
+
+    impl io::Write for &LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_errors_log_the_matched_route_at_error_level() {
+        let output = Arc::new(LogBuffer::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer(output.clone())
+            .finish();
+        let app = Router::new()
+            .nest(
+                "/api/v1",
+                Router::new().route(
+                    "/probe/{id}",
+                    get(|| async { ApiError::internal("test error") }),
+                ),
+            )
+            .layer(from_fn(trace_request));
+        let request = Request::builder()
+            .uri("/api/v1/probe/example-id?query=example-value")
+            .body(Body::empty())
+            .unwrap();
+        let response = app
+            .oneshot(request)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let output = output.0.lock().unwrap();
+        let log = std::str::from_utf8(&output).unwrap();
+        assert!(log.contains("route=\"/api/v1/probe/{id}\""), "{log}");
+        assert!(log.contains("method=GET"), "{log}");
+        assert!(!log.contains("example-id"), "{log}");
+        assert!(!log.contains("example-value"), "{log}");
+    }
+}
