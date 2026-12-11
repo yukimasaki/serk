@@ -20,6 +20,8 @@ use crate::svcdata::{
     POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE, decode_service_unlock_key,
     encode_policy_version, encode_service_unlock_key,
 };
+use serk_core::creator::CreatorRegistryPin;
+use serk_core::local_transfer::Scope;
 
 fn internal(m: impl Into<String>) -> PlatformError {
     PlatformError::new(ErrorCode::Internal, m)
@@ -46,7 +48,40 @@ impl ServicePlatform {
     }
 }
 
+fn checkpoint_file(scope: &Scope) -> Result<String, PlatformError> {
+    let identity = serde_json::to_vec(&(&scope.origin, &scope.account_id, &scope.account_key_id))
+        .map_err(|err| internal(err.to_string()))?;
+    Ok(format!("checkpoint-{:x}.json", Sha256::digest(identity)))
+}
+
 impl Platform for ServicePlatform {
+    fn load_creator_checkpoint(
+        &self,
+        scope: &Scope,
+    ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
+        let Some(bytes) = self.read(&checkpoint_file(scope)?)? else {
+            return Ok(None);
+        };
+        let corrupt = || internal("署名鍵一覧の確認値を読み込めません");
+        let pin: CreatorRegistryPin = serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
+        if pin.validate().is_err()
+            || pin.account_id != scope.account_id
+            || pin.account_key_id != scope.account_key_id
+        {
+            return Err(corrupt());
+        }
+        Ok(Some(pin))
+    }
+
+    fn save_creator_checkpoint(
+        &self,
+        scope: &Scope,
+        pin: &CreatorRegistryPin,
+    ) -> Result<(), PlatformError> {
+        let body = serde_json::to_vec(pin).map_err(|err| internal(err.to_string()))?;
+        self.write(&checkpoint_file(scope)?, &body)
+    }
+
     /// 署名を確かめたあとに呼ばれる。画面は出さない。
     fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError> {
         let unavailable = |m: &str| {

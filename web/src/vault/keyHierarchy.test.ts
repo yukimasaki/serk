@@ -3,7 +3,7 @@
  * 欄を付けること。版 2 への切り替えは別の端末（`upgradeAccountToV2`）が行う。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiClient, type MasterKdf } from "../api/client";
+import { ApiClient, ApiError, type MasterKdf } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
 import { upgradeAccountToV2 } from "../test/keyHierarchy";
 import { addPublicVaultWrap } from "../test/publicVault";
@@ -65,6 +65,52 @@ describe("鍵の階層の版 2", () => {
     const all = JSON.stringify(server.requests.map((r) => r.body));
     expect(all).not.toContain(PASSWORD);
     expect(all).not.toContain("ghp_xxx");
+  });
+
+  it("初回のログインで、Account Key で封印した秘密鍵と公開鍵の MAC を登録する", async () => {
+    server.accountApi = true;
+    const { secretKey, accountKeyId } = await v2Account();
+    const initial = await login(secretKey);
+    const state = server.accountEncryption.get(EMAIL)!;
+    expect(state).toMatchObject({ last_generation: 1, key: { account_key_id: accountKeyId, generation: 1 } });
+    await initial.logout();
+    const puts = () => server.requests.filter((r) => r.method === "PUT" && r.path === "/api/v1/account/encryption-key");
+    expect(puts()).toHaveLength(1);
+    expect(Object.keys(state.key!).sort()).toEqual([
+      "account_key_id", "generation", "key_id", "public_key", "public_key_mac", "wrapped_private_key",
+    ]);
+
+    const api = new ApiClient();
+    const read = vi.spyOn(api, "accountEncryptionKey").mockResolvedValueOnce({ ...state, last_generation: 0, key: null });
+    const put = vi.spyOn(api, "putAccountEncryptionKey").mockRejectedValueOnce(
+      new ApiError(409, { error: "account_encryption_key_exists" }),
+    );
+    // 別の端末が先に登録したレコードを、MAC と封印の照合を経て採用する。
+    const next = await VaultSession.login(api, EMAIL, PASSWORD, secretKey);
+    expect(read).toHaveBeenCalledTimes(2);
+    await expect(next.prepareAccountEncryptionKey()).resolves.toEqual(state.key);
+
+    server.accountEncryption.set(EMAIL, {
+      ...state, key: { ...state.key!, wrapped_private_key: "invalid" },
+    });
+    await expect(next.prepareAccountEncryptionKey()).rejects.toThrow("公開鍵を確認できません");
+    expect(put).toHaveBeenCalledTimes(1);
+    await next.logout();
+  });
+
+  it("確認値のエクスポートは、ローカルの控えと一覧の MAC を検証できた場合だけ行う", async () => {
+    server.accountApi = true;
+    const { secretKey, vaultId } = await v2Account();
+    await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId);
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    localStorage.clear();
+    const session = await login(secretKey);
+    await expect(session.verifiedCreatorCheckpoint()).rejects.toThrow("インポートしてください");
+    await session.importCreatorCheckpoint(JSON.stringify(pin));
+    await expect(session.verifiedCreatorCheckpoint()).resolves.toEqual(pin);
+    server.creatorRegistries.get(EMAIL)!.mac = "invalid";
+    await expect(session.verifiedCreatorCheckpoint()).rejects.toThrow("検証できません");
+    await session.logout();
   });
 
   it("差分同期の公開鍵ラップを開き、別アカウント・別世代・不正な MAC は拒否する", async () => {

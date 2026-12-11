@@ -977,6 +977,14 @@ export class ApiClient {
     return result;
   }
 
+  async putAccountEncryptionKey(key: AccountEncryptionKey, authKey?: string): Promise<AccountEncryptionState> {
+    const result = await this.request<unknown>("PUT", "/account/encryption-key", {
+      body: { key, current_auth_key: authKey },
+    });
+    if (!isAccountEncryptionState(result)) throw new MalformedResponseError("account encryption key");
+    return result;
+  }
+
   /** パスワードを変える。サーバはこのセッションも失効させるので、返ったトークンに入れ替える。 */
   async changePassword(body: PasswordChange): Promise<number> {
     const res = await this.request<{ master_key_generation: number; session: TokenResponse }>(

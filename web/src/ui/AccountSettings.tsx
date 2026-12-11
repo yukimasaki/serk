@@ -15,6 +15,7 @@ import { PasskeyCancelledError, PasskeyConfigError, PasskeyUnsupportedError } fr
 import {
   DELETE_NEEDS_RECOVERY,
   OutcomeUnknownError,
+  UserError,
   describeAccountError,
   normalizeSecretKey,
   type StepUp,
@@ -213,6 +214,26 @@ function CreatorCheckpointRow({ session }: { session: VaultSession }) {
       setBusy(false);
     }
   };
+  const download = async () => {
+    setBusy(true);
+    setStatus(null);
+    try {
+      const pin = await session.verifiedCreatorCheckpoint();
+      const url = URL.createObjectURL(new Blob([JSON.stringify(pin)], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "serk-creator-checkpoint.json";
+      try {
+        link.click();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch (err) {
+      setStatus(err instanceof UserError ? err.message : "署名鍵の確認値をエクスポートできませんでした。");
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <SettingsRow label="署名鍵の確認値" labelId={label} note="信頼済みの端末から受け取ったファイルを指定してください。">
       <input
@@ -227,6 +248,9 @@ function CreatorCheckpointRow({ session }: { session: VaultSession }) {
           if (file) void load(file);
         }}
       />
+      <Button variant="outlined" disabled={busy} onClick={() => void download()}>
+        エクスポート
+      </Button>
       {status && <span role="status">{status}</span>}
     </SettingsRow>
   );

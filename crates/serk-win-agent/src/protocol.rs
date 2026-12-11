@@ -233,6 +233,10 @@ pub enum Command {
     Status,
     /// サービス内の署名公開鍵と、登録専用チャレンジへの署名を返す。
     CreatorEnrollment { account_id: String, nonce: [u8; 32] },
+    /// サービスが登録した署名鍵一覧の確認値を読む。
+    CreatorCheckpoint {
+        scope: serk_core::local_transfer::Scope,
+    },
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を DPAPI から取り出して解錠する。
     Unlock,
     /// ロックし、メモリ上の鍵とグラントをゼロ化する。
@@ -446,6 +450,8 @@ struct RawRequest<'a> {
     cmd: String,
     #[serde(default)]
     account_id: Option<String>,
+    #[serde(default)]
+    checkpoint_scope: Option<serk_core::local_transfer::Scope>,
     #[serde(default)]
     vault_id: Option<String>,
     #[serde(default)]
@@ -992,6 +998,9 @@ impl Command {
         Ok(match r.cmd.as_str() {
             "ping" => Command::Ping,
             "status" => Command::Status,
+            "creator_checkpoint" => Command::CreatorCheckpoint {
+                scope: required(r.checkpoint_scope, "checkpoint_scope")?,
+            },
             "creator_enrollment" => {
                 use base64::Engine as _;
                 let text = required(r.request_nonce, "request_nonce")?;
@@ -1090,6 +1099,14 @@ impl Command {
             | Command::Lock
             | Command::Shutdown
             | Command::ExtensionStatus => Ok(()),
+            Command::CreatorCheckpoint { scope } => {
+                if scope.subject != serk_core::local_transfer::Subject::CreatorCheckpoint {
+                    return Err("invalid checkpoint purpose".into());
+                }
+                scope
+                    .validate()
+                    .map_err(|_| "invalid checkpoint scope".into())
+            }
             Command::CreatorEnrollment { account_id, .. } => {
                 if !account_id.is_empty()
                     && account_id.len() <= 128

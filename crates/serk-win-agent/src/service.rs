@@ -32,6 +32,8 @@ use std::time::Instant;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
+use serk_core::creator::CreatorRegistryPin;
+use serk_core::local_transfer::{Scope, Subject as TransferSubject};
 use serk_core::{Envelope, SymmetricKey};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -114,6 +116,26 @@ pub trait Platform: Send + Sync {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
             "署名鍵の登録はサービスモードで行います",
+        ))
+    }
+
+    fn load_creator_checkpoint(
+        &self,
+        _scope: &Scope,
+    ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "確認値の登録はサービスモードで行います",
+        ))
+    }
+    fn save_creator_checkpoint(
+        &self,
+        _scope: &Scope,
+        _pin: &CreatorRegistryPin,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "確認値の登録はサービスモードで行います",
         ))
     }
 
@@ -538,6 +560,7 @@ impl<P: Platform> Service<P> {
             Command::CreatorEnrollment { account_id, nonce } => {
                 self.creator_enrollment(id, &account_id, &nonce, proof)
             }
+            Command::CreatorCheckpoint { scope } => self.creator_checkpoint(id, &scope),
             Command::Status => self.status(id),
             Command::Unlock => self.unlock(id, proof),
             Command::Lock => {
@@ -1405,6 +1428,55 @@ impl<P: Platform> Service<P> {
             .map_err(|e| engine_err(id, &e))
     }
 
+    fn creator_checkpoint(&self, id: Option<u64>, scope: &Scope) -> Response {
+        if self.signed().is_none() {
+            return Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "サービスモードで確認値を取得してください",
+            );
+        }
+        match self.platform.load_creator_checkpoint(scope) {
+            Ok(pin) => Response::ok(id, json!(pin)),
+            Err(err) => platform_err(id, err),
+        }
+    }
+
+    /// 呼び出し元は、専用の要求を Windows Hello で承認し、応答を認証して使い切る。
+    pub fn accept_creator_checkpoint(
+        &self,
+        scope: &Scope,
+        payload: &[u8],
+    ) -> Result<(), PlatformError> {
+        let invalid = || PlatformError::new(ErrorCode::BadRequest, "署名鍵一覧の確認値が不正です");
+        if self.signed().is_none()
+            || scope.subject != TransferSubject::CreatorCheckpoint
+            || scope.validate().is_err()
+        {
+            return Err(invalid());
+        }
+        let pin: CreatorRegistryPin = serde_json::from_slice(payload).map_err(|_| invalid())?;
+        if pin.validate().is_err()
+            || pin.account_id != scope.account_id
+            || pin.account_key_id != scope.account_key_id
+        {
+            return Err(invalid());
+        }
+        let _guard = lock_ignoring_poison(&self.creator_lock);
+        if let Some(old) = self.platform.load_creator_checkpoint(scope)? {
+            if old == pin {
+                return Ok(());
+            }
+            if old.version >= pin.version {
+                return Err(PlatformError::new(
+                    ErrorCode::BadRequest,
+                    "署名鍵一覧の確認値が巻き戻されています",
+                ));
+            }
+        }
+        self.platform.save_creator_checkpoint(scope, &pin)
+    }
+
     fn creator_enrollment(
         &self,
         id: Option<u64>,
@@ -1826,6 +1898,7 @@ mod tests {
     #[derive(Default)]
     struct MockState {
         creators: std::collections::BTreeMap<String, serk_core::creator::CreatorSigningKey>,
+        checkpoints: std::collections::BTreeMap<(String, String, String), CreatorRegistryPin>,
         approvals: Vec<Approval>,
         prompts: Vec<PromptText>,
         unlock_calls: usize,
@@ -1894,6 +1967,30 @@ mod tests {
                 public_key: key.public_key(),
                 proof: key.prove_possession(account_id, nonce).unwrap(),
             })
+        }
+        fn load_creator_checkpoint(
+            &self,
+            scope: &Scope,
+        ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
+            let identity = (
+                scope.origin.clone(),
+                scope.account_id.clone(),
+                scope.account_key_id.clone(),
+            );
+            Ok(self.st().checkpoints.get(&identity).cloned())
+        }
+        fn save_creator_checkpoint(
+            &self,
+            scope: &Scope,
+            pin: &CreatorRegistryPin,
+        ) -> Result<(), PlatformError> {
+            let identity = (
+                scope.origin.clone(),
+                scope.account_id.clone(),
+                scope.account_key_id.clone(),
+            );
+            self.st().checkpoints.insert(identity, pin.clone());
+            Ok(())
         }
         fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
             let hook = self.st().on_approve.take();
@@ -3064,6 +3161,66 @@ mod tests {
         serk_core::encrypt(&k, pt, &Aad::item("prod", item, 1))
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn keeps_checkpoint_version_for_each_server_and_account_key() {
+        let signed = Signed::new();
+        let scope = Scope {
+            origin: "https://example.com".into(),
+            account_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+            account_key_id: "0123456789abcdef0123456789abcdef".into(),
+            subject: TransferSubject::CreatorCheckpoint,
+        };
+        let mut pin = CreatorRegistryPin {
+            account_id: scope.account_id.clone(),
+            account_key_id: scope.account_key_id.clone(),
+            version: 2,
+            digest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        };
+        let load = |scope: &Scope| {
+            signed.send(
+                &json!({
+                    "v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope,
+                })
+                .to_string(),
+            )["result"]
+                .clone()
+        };
+        assert_eq!(load(&scope), Value::Null);
+        let install = |scope: &Scope, pin: &CreatorRegistryPin| {
+            signed
+                .svc
+                .accept_creator_checkpoint(scope, &serde_json::to_vec(pin).unwrap())
+        };
+        install(&scope, &pin).unwrap();
+        install(&scope, &pin).unwrap();
+        assert_eq!(load(&scope), json!(pin));
+        assert_eq!(
+            load(&Scope {
+                origin: "https://other.example.com".into(),
+                ..scope.clone()
+            }),
+            Value::Null
+        );
+        assert_eq!(
+            load(&Scope {
+                account_key_id: "11111111111111111111111111111111".into(),
+                ..scope.clone()
+            }),
+            Value::Null
+        );
+
+        pin.digest.replace_range(..1, "B");
+        assert!(install(&scope, &pin).is_err());
+        pin.version = 1;
+        assert!(install(&scope, &pin).is_err());
+        pin.version = 3;
+        pin.account_id = "AQAAAAAAAAAAAAAAAAAAAA".into();
+        assert!(install(&scope, &pin).is_err());
+        pin.account_id = scope.account_id.clone();
+        install(&scope, &pin).unwrap();
+        assert_eq!(load(&scope), json!(pin));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import type { CreatorRegistry, CreatorRegistryPin } from "../api/client";
+import type { AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin } from "../api/client";
 import type { PublicVaultRecipient } from "./publicVaultWrap";
 /**
  * 鍵束（`Keyring`）を Web Worker の中に置き、画面のスレッドからは呼び出しを送るだけにする。
@@ -317,6 +317,14 @@ export class RemoteKeyring {
     vaultId: string, keyEpoch: number, wrappedKey: string, accountKeyId: string | null = null,
   ): Promise<boolean> {
     return this.call("open_vault", [vaultId, keyEpoch, wrappedKey, accountKeyId]);
+  }
+
+  createAccountEncryptionKey(accountId: string, accountKeyId: string, generation: number): Promise<AccountEncryptionKey> {
+    return this.call("create_account_encryption_key", [accountId, accountKeyId, generation]);
+  }
+
+  verifyAccountEncryptionKey(accountId: string, key: AccountEncryptionKey): Promise<boolean> {
+    return this.call("verify_account_encryption_key", [accountId, key]);
   }
 
   verifyCreatorRegistry(accountId: string, registry: CreatorRegistry, pin: CreatorRegistryPin): Promise<string | null> {

@@ -1481,6 +1481,26 @@ impl<'a> Authed<'a> {
         Self::json(&body, "account encryption key")
     }
 
+    pub fn put_account_encryption(
+        &mut self,
+        key: &crate::state::AccountEncryptionKey,
+        current_auth_key: &str,
+    ) -> ApiResult<AccountEncryptionState> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            key: &'a crate::state::AccountEncryptionKey,
+            current_auth_key: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Request {
+            key,
+            current_auth_key,
+        })
+        .map_err(|_| ApiError::Malformed("account encryption key"))?;
+        let (_, response, _) =
+            self.send(Method::Put, "/account/encryption-key", None, Some(&body))?;
+        Self::json(&response, "account encryption key")
+    }
+
     pub fn creator_registry(&mut self) -> ApiResult<Option<serk_core::creator::CreatorRegistry>> {
         let (_, body, _) = self.send(Method::Get, "/account/creator-keys", None, None)?;
         Self::json(&body, "creator registry")

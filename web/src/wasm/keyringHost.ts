@@ -6,8 +6,9 @@
  * Vault Key を開けたかどうかだけ。受け取ったパスワード・Secret Key・平文のバイト列は、使い終わったら
  * ゼロで埋める。
  */
-import { KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, loadWasm } from "./index";
-import type { CreatorRegistry, CreatorRegistryPin } from "../api/client";
+import { AccountEncryptionBinding, generate_key_id, KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, loadWasm } from "./index";
+import { fromBase64Url, toBase64Url } from "../lib/encoding";
+import type { AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin } from "../api/client";
 import { openPublicVault, type PublicVaultRecipient } from "./publicVaultWrap";
 
 export type KeyringRequest = { id: number; op: string; handle?: number; args: unknown[] };
@@ -190,6 +191,44 @@ export class KeyringHost {
           return true;
         } catch {
           return false;
+        }
+      }
+      case "create_account_encryption_key": {
+        const [accountId, accountKeyId, generation] = args as [string, string, number];
+        if (keyring.account_key_id() !== accountKeyId) throw new Error("Account Key ID が一致しません");
+        const keyId = generate_key_id();
+        const binding = new AccountEncryptionBinding(accountId, keyId, BigInt(generation));
+        try {
+          const record = keyring.create_account_encryption_key(binding);
+          try {
+            return {
+              account_key_id: accountKeyId,
+              key_id: keyId,
+              generation,
+              public_key: toBase64Url(record.public_key),
+              wrapped_private_key: record.wrapped_private_key,
+              public_key_mac: record.public_key_mac,
+            } satisfies AccountEncryptionKey;
+          } finally {
+            record.free();
+          }
+        } finally {
+          binding.free();
+        }
+      }
+      case "verify_account_encryption_key": {
+        const [accountId, key] = args as [string, AccountEncryptionKey];
+        if (keyring.account_key_id() !== key.account_key_id) return false;
+        const binding = new AccountEncryptionBinding(accountId, key.key_id, BigInt(key.generation));
+        try {
+          const publicKey = fromBase64Url(key.public_key);
+          keyring.verify_account_encryption_public_key(binding, publicKey, key.public_key_mac);
+          keyring.verify_account_encryption_keypair(binding, publicKey, key.wrapped_private_key);
+          return true;
+        } catch {
+          return false;
+        } finally {
+          binding.free();
         }
       }
       case "verify_creator_registry": {

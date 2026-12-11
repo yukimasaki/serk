@@ -279,6 +279,8 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     account_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_scope: Option<&'a serk_core::local_transfer::Scope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_nonce: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_id: Option<&'a str>,
@@ -348,6 +350,7 @@ impl<'a> Req<'a> {
             id: 0,
             cmd,
             account_id: None,
+            checkpoint_scope: None,
             request_nonce: None,
             key_id: None,
             vault_id: None,
@@ -692,6 +695,18 @@ impl Link {
         let mut req = Req::new("creator_enrollment");
         req.account_id = Some(account_id);
         req.request_nonce = Some(&encoded);
+        self.typed(req)
+    }
+
+    pub fn creator_checkpoint(
+        &mut self,
+        scope: &serk_core::local_transfer::Scope,
+    ) -> Result<Option<serk_core::creator::CreatorRegistryPin>, AgentError> {
+        if !self.service {
+            return Err(AgentError::NotEnrolled);
+        }
+        let mut req = Req::new("creator_checkpoint");
+        req.checkpoint_scope = Some(scope);
         self.typed(req)
     }
 
