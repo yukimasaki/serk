@@ -222,6 +222,9 @@ pub enum VaultCommand {
         /// 高機密の印を付ける（表示と、`serk agent set-policy --from-marks` でポリシーを作る元）。
         #[arg(long)]
         sensitive: bool,
+        /// Windows Hello による作成が使えなければ終了する。
+        #[arg(long)]
+        require_windows_hello: bool,
     },
     /// Vault の名前と高機密の印を変える。
     Edit {
@@ -664,8 +667,15 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             name,
             description,
             sensitive,
+            require_windows_hello,
         }) => {
-            items::vault_create(&ctx, &name, &description, sensitive)?;
+            items::vault_create_with_approval(
+                &ctx,
+                &name,
+                &description,
+                sensitive,
+                require_windows_hello,
+            )?;
         }
         Command::Vault(VaultCommand::Edit {
             vault,
