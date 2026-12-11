@@ -698,6 +698,58 @@ impl Client {
         }
     }
 
+    pub(crate) fn start_cli_approval(
+        &self,
+        email: &str,
+        device_name: &str,
+    ) -> ApiResult<(PendingLogin, String)> {
+        #[derive(Deserialize)]
+        struct Device {
+            device_name: String,
+        }
+
+        let body = serde_json::json!({ "email": email, "device_name": device_name });
+        let (_, res) = self.post_json("/auth/cli-approval/start", body.to_string().as_bytes())?;
+        let pending =
+            serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("cli-approval/start"))?;
+        let device: Device =
+            serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("cli-approval/start"))?;
+        Ok((pending, device.device_name))
+    }
+
+    pub(crate) fn poll_cli_approval(
+        &self,
+        pending: &PendingLogin,
+    ) -> ApiResult<PollOutcome<ApprovedCliLogin>> {
+        #[derive(Deserialize)]
+        struct Identity {
+            account_id: String,
+            email: String,
+        }
+
+        let body = pending.reference("cli-approval/poll")?;
+        match self.post_json("/auth/cli-approval/poll", &body) {
+            Ok((202, _)) => Ok(PollOutcome::Pending),
+            Ok((200, res)) => {
+                // トークンは Session に直接読み込み、serde の中間表現に平文で保持しない。
+                let session = serde_json::from_slice(&res)
+                    .map_err(|_| ApiError::Malformed("cli-approval/poll"))?;
+                let identity: Identity = serde_json::from_slice(&res)
+                    .map_err(|_| ApiError::Malformed("cli-approval/poll"))?;
+                Ok(PollOutcome::Approved(ApprovedCliLogin {
+                    session,
+                    account_id: identity.account_id,
+                    email: identity.email,
+                }))
+            }
+            Ok(_) => Err(ApiError::Malformed("cli-approval/poll")),
+            Err(e) if e.status() == Some(429) && e.code() == Some("slow_down") => {
+                Ok(PollOutcome::SlowDown)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// 復旧コードで保留中のログインを終える（`POST /auth/login/recovery`）。
     pub fn recovery_login(
         &self,
@@ -797,12 +849,18 @@ impl std::fmt::Debug for PendingLogin {
 }
 
 /// 承認の問い合わせの結果。
-pub enum PollOutcome {
+pub enum PollOutcome<T = Session> {
     /// まだ承認されていない。
     Pending,
     /// 間隔より早く問い合わせた（`slow_down`）。間隔を延ばす。
     SlowDown,
-    Approved(Session),
+    Approved(T),
+}
+
+pub(crate) struct ApprovedCliLogin {
+    pub session: Session,
+    pub account_id: String,
+    pub email: String,
 }
 
 /// HTTP のメソッド。

@@ -168,6 +168,7 @@ pub fn password(ctx: &Ctx) -> anyhow::Result<()> {
     let home = &ctx.home;
     let account = home.account()?;
     account.ensure_logged_in()?;
+    anyhow::ensure!(!account.approval_login, "{}", session::USE_WEBUI);
     masterkdf::check_base(&account.kdf_params()?)?;
     let mut state = session::refresh_master_kdf(home)?;
     let (cache, _) = session::sync_now(home, &home.account()?)?;
@@ -344,6 +345,7 @@ pub fn email(ctx: &Ctx, new_email: &str) -> anyhow::Result<()> {
     let home = &ctx.home;
     let account = home.account()?;
     account.ensure_logged_in()?;
+    anyhow::ensure!(!account.approval_login, "{}", session::USE_WEBUI);
     let auth = current_auth_key(ctx, &account)?;
     let email = session::with_api(home, &account, |api| api.change_email(&auth, new_email))
         .map_err(reauthentication_error)?;
@@ -365,6 +367,7 @@ pub fn delete(ctx: &Ctx) -> anyhow::Result<()> {
     let home = &ctx.home;
     let account = home.account()?;
     account.ensure_logged_in()?;
+    anyhow::ensure!(!account.approval_login, "{}", session::USE_WEBUI);
     eprintln!(
         "アカウント {} と、すべての Vault・アイテム・履歴を削除します。元に戻せません。",
         account.email
@@ -457,6 +460,7 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
     let home = &ctx.home;
     let account = home.account()?;
     account.ensure_logged_in()?;
+    anyhow::ensure!(abort || !account.approval_login, "{}", session::USE_WEBUI);
     masterkdf::check_base(&account.kdf_params()?)?;
     // ほかの端末が作り直した Account Key は、パスワードから導出した鍵で確かめてから取り込むので、ここでは
     // サーバの状態を読むだけにする。
