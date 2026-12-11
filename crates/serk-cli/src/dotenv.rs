@@ -253,6 +253,13 @@ fn after_close(text: &str, quote: char) -> Result<Option<&str>, Problem> {
     }
 }
 
+/// 除外する値は、バックスラッシュでエスケープされた引用符も値に含めて区切る。
+fn after_unescaped_close(text: &str, quote: char) -> Option<&str> {
+    text.match_indices(quote)
+        .find(|(index, _)| !text[..*index].ends_with('\\'))
+        .map(|(index, _)| &text[index + 1..])
+}
+
 /// 閉じの引用符の後ろに置けるのは、空白とコメントだけ。
 fn require_end(rest: &str, problem: Problem) -> Result<(), Problem> {
     let rest = rest.trim_start();
@@ -270,7 +277,7 @@ fn scan<'a>(text: &'a str, skip: &BTreeSet<usize>) -> Result<Vec<Entry<'a>>, Par
     for (index, line) in text.split_inclusive('\n').enumerate() {
         let number = index + 1;
         let body = line.strip_suffix("\r\n").unwrap_or(line);
-        if !skip.contains(&number) && body.contains(['\r', '\u{2028}', '\u{2029}']) {
+        if body.contains(['\r', '\u{2028}', '\u{2029}']) {
             return Err(ParseError {
                 line: number,
                 problem: Problem::LineSeparator,
@@ -298,7 +305,14 @@ fn scan<'a>(text: &'a str, skip: &BTreeSet<usize>) -> Result<Vec<Entry<'a>>, Par
                     .next()
                     .filter(|c| matches!(c, '"' | '\'' | '`'));
                 if let Some(quote) = quote {
-                    let mut rest = after_close(&value[1..], quote);
+                    let close = |value| {
+                        if excluded {
+                            Ok(after_unescaped_close(value, quote))
+                        } else {
+                            after_close(value, quote)
+                        }
+                    };
+                    let mut rest = close(&value[1..]);
                     while matches!(rest, Ok(None)) {
                         let Some(next) = lines.next() else {
                             if excluded {
@@ -311,19 +325,12 @@ fn scan<'a>(text: &'a str, skip: &BTreeSet<usize>) -> Result<Vec<Entry<'a>>, Par
                         if excluded != skip.contains(&line_no) {
                             return Err(fail(first, Problem::PartialMultiline));
                         }
-                        rest = after_close(next, quote);
+                        rest = close(next);
                     }
                     match rest {
                         Ok(Some(rest)) if !excluded => require_end(rest, Problem::TextAfterQuote)
                             .map_err(|problem| fail(line_no, problem))?,
-                        Err(problem) if !excluded => return Err(fail(line_no, problem)),
-                        // 曖昧な閉じ引用符の後ろも値の一部かもしれない。
-                        Err(_)
-                            if (line_no + 1..=line_no + lines.clone().count())
-                                .any(|line| !skip.contains(&line)) =>
-                        {
-                            return Err(fail(first, Problem::PartialMultiline));
-                        }
+                        Err(problem) => return Err(fail(line_no, problem)),
                         _ => {}
                     }
                 }
@@ -753,6 +760,26 @@ mod tests {
             Problem::PartialMultiline
         );
         assert!(parse_skipping(text, &[2, 3].into()).is_ok());
+    }
+
+    #[test]
+    fn excluded_quoted_lines_do_not_consume_later_assignments() {
+        let text = "BAD=\"token\\\"dummy\"\nKEEP=ok\n";
+        let vars = parse_skipping(text, &[1].into()).unwrap();
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].0, "KEEP");
+    }
+
+    #[test]
+    fn ambiguous_line_endings_are_rejected_even_on_excluded_lines() {
+        let text = "BAD=a\rBLOCK='opening\nINSIDE=private\n# closing'\n";
+        assert_eq!(
+            parse_skipping(text, &[1].into()).unwrap_err(),
+            ParseError {
+                line: 1,
+                problem: Problem::LineSeparator
+            },
+        );
     }
 
     #[test]

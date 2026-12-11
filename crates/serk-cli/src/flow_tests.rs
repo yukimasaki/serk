@@ -817,7 +817,32 @@ fn shown_revisions_match_history_and_restore() {
     }
     let f = Fixture::new(Mode::Keyring);
     let vid = f.create_vault("dev");
-    let (iid, _) = f.create_item(&vid, "db");
+    let (iid, _) = f.create_item_with_fields(
+        &vid,
+        "db",
+        vec![
+            ("username", "dummy-private-text", serk_core::FieldType::Text),
+            (
+                "endpoint",
+                "https://example.com/dummy-private-path",
+                serk_core::FieldType::Url,
+            ),
+            (
+                "password",
+                "dummy-private-password",
+                serk_core::FieldType::Hidden,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, value, field_type)| serk_core::Field {
+            name: name.into(),
+            value: value.into(),
+            field_type,
+            protected: false,
+            extra: Default::default(),
+        })
+        .collect(),
+    );
     f.unlock_keyring();
     let ctx = f.ctx(Scripted::new(&[]));
     for t in ["db2", "db3"] {
@@ -835,6 +860,7 @@ fn shown_revisions_match_history_and_restore() {
 
     let mut out = Vec::new();
     let opts = items::GetOptions {
+        field_names: false,
         field: None,
         reveal: false,
         include_deleted: false,
@@ -843,6 +869,15 @@ fn shown_revisions_match_history_and_restore() {
     items::item_get_to(&mut out, &ctx, Some(&vid), &iid, &opts).unwrap();
     let shown = String::from_utf8(out).unwrap();
     assert!(shown.contains("版:        3\n"), "{shown}");
+
+    let mut out = Vec::new();
+    let opts = items::GetOptions {
+        field_names: true,
+        ..opts
+    };
+    items::item_get_to(&mut out, &ctx, Some(&vid), &iid, &opts).unwrap();
+    let shown = String::from_utf8(out).unwrap();
+    assert_eq!(shown, "フィールド: username, endpoint, password\n");
 
     let mut out = Vec::new();
     items::item_history_to(&mut out, &ctx, Some(&vid), &iid).unwrap();
@@ -912,6 +947,7 @@ fn rotate_key_reencrypts_items_and_other_devices_follow() {
     assert!(history.contains("タイトル: b"), "{history}");
     let mut out = Vec::new();
     let get = items::GetOptions {
+        field_names: false,
         field: None,
         reveal: false,
         include_deleted: false,
@@ -1333,6 +1369,7 @@ fn cached_vault_key_older_than_the_verified_epoch_is_not_used() {
     let mut ctx = f.ctx(Scripted::new(&[]));
     ctx.no_sync = true;
     let opts = items::GetOptions {
+        field_names: false,
         field: None,
         reveal: true,
         include_deleted: false,
@@ -1512,6 +1549,7 @@ fn decrypting_an_item_alone_does_not_record_the_key_epoch() {
         .unwrap();
     let ctx = f.ctx(Scripted::new(&[]));
     let opts = items::GetOptions {
+        field_names: false,
         field: None,
         reveal: true,
         include_deleted: false,
@@ -2267,6 +2305,7 @@ fn item_get_otp_prints_only_the_current_code() {
     let ctx = f.ctx(Scripted::new(&[]));
     let get = |item: &str, field: Option<&str>| {
         let opts = items::GetOptions {
+            field_names: false,
             field: field.map(str::to_owned),
             reveal: false,
             include_deleted: false,
@@ -2295,6 +2334,7 @@ fn item_get_otp_prints_only_the_current_code() {
     // 表示では、コードの出し方を案内する。セットアップキーは伏せたまま。
     let mut out = Vec::new();
     let opts = items::GetOptions {
+        field_names: false,
         field: None,
         reveal: false,
         include_deleted: false,

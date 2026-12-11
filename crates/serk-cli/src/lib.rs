@@ -287,6 +287,9 @@ pub enum ItemCommand {
         /// 隠したフィールドの値も表示する。
         #[arg(long)]
         reveal: bool,
+        /// フィールド名だけを出力する。
+        #[arg(long, conflicts_with_all = ["field", "reveal", "otp"])]
+        field_names: bool,
         /// ワンタイムパスワード（totp）のフィールドの、今のコードだけを出力する（フィールドが複数あれば --field で選ぶ）。
         #[arg(long, conflicts_with = "reveal")]
         otp: bool,
@@ -737,6 +740,7 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
             target,
             field,
             reveal,
+            field_names,
             otp,
             include_deleted,
         } => items::item_get(
@@ -746,6 +750,7 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
             &GetOptions {
                 field,
                 reveal,
+                field_names,
                 include_deleted,
                 otp,
             },
@@ -967,6 +972,15 @@ mod tests {
         assert!(otp);
         assert_eq!(field.as_deref(), Some("otp"));
         assert!(Cli::try_parse_from(["serk", "item", "get", "site", "--otp", "--reveal"]).is_err());
+    }
+
+    #[test]
+    fn item_get_field_names_conflicts_with_value_output() {
+        let args = ["serk", "item", "get", "example", "--field-names"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        for extra in [&["--reveal"][..], &["--otp"], &["--field", "username"]] {
+            assert!(Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).is_err());
+        }
     }
 
     #[test]

@@ -890,6 +890,7 @@ pub(crate) fn stage_items(
 pub struct GetOptions {
     pub field: Option<String>,
     pub reveal: bool,
+    pub field_names: bool,
     pub include_deleted: bool,
     /// ワンタイムパスワード（型 `totp`）のフィールドの、今のコードだけを出力する。
     pub otp: bool,
@@ -962,6 +963,10 @@ pub(crate) fn item_get_to(
     let (_, store) = open_store(ctx)?;
     let v = store.vault(vault)?;
     let found = store.item(&v, name, opts.include_deleted)?;
+    if opts.field_names {
+        writeln!(out, "{}", field_names(&found.payload))?;
+        return Ok(());
+    }
     if opts.otp {
         let code = otp_code(&found.payload, opts.field.as_deref(), unix_now()?)?;
         out.write_all(code.code().as_bytes())?;

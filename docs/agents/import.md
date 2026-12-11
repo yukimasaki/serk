@@ -149,7 +149,7 @@ serk import 1password --map "Private=<Vault の ID>" --map "Engineering=<Vault �
 
    4. 件数と残る行の番号を利用者に見せる。置き換え候補が残った場合は 6 で対応を決める。実際の書き換えは、利用者の了承を得てから `--dry-run` を外して実行する。`written` が `true` のファイルを書き換えた
    5. CLI は `.env` の値と、テンプレートの `{{ op://… }}` の中で、対応表の左の列と完全に一致する参照を置き換える。大文字と小文字も区別する。`.env` は `serk run --env-file` と同じ規則で読むため、値の後ろにコメントがある行は理由を出して残す
-   6. エージェントはファイルを開かず、`remaining_details` の参照と `serk item list --vault <Vault の ID> --json` の候補を利用者に見せる。フィールドの名前は、必要に応じて `serk item get <タイトル> --vault <Vault の ID>` で確かめる（`--reveal` は付けない）。利用者が会話で選んだ置き換えを `--replace` で追加し、同じファイルと対応表でプレビューし直す。指定は参照ごとに繰り返せる。対応表が無い場合は `--dry-run --json` で候補を確認し、選んだ `--replace` だけで置き換えられる
+   6. エージェントはファイルを開かず、`remaining_details` の参照と `serk item list --vault <Vault の ID> --json` の候補を利用者に見せる。フィールドの名前は、必要に応じて フィールド名だけを表示する `serk item get <タイトル> --vault <Vault の ID> --field-names` で確かめる。利用者が会話で選んだ置き換えを `--replace` で追加し、同じファイルと対応表でプレビューし直す。指定は参照ごとに繰り返せる。対応表が無い場合は `--dry-run --json` で候補を確認し、選んだ `--replace` だけで置き換えられる
 
       ```sh
       serk import rewrite-refs .env --ref-map ~/serk-import/op-refs.tsv \
@@ -215,9 +215,9 @@ serk import env .env --vault <Vault> --title <タイトル>
    serk import env .env --vault <Vault> --title <タイトル> --skip-line 4 --skip-line 7
    ```
 
-   取り込みが成功すると、除外した行番号が出ます。複数行にわたる値の一部だけを除外すると CLI は停止します。行の範囲や除外後にアプリが動くかを利用者が判断できなければ、そのファイルの切り替えを保留してください
+   取り込みが成功すると、除外した行番号が出ます。複数行にわたる値の一部だけを除外すると CLI は停止します。読み手によって改行の位置が変わるファイルも停止します。行の範囲や除外後にアプリが動くかを利用者が判断できなければ、そのファイルの切り替えを保留してください
 
-4. 値の代わりに参照を書いたファイル（例：`.env.serk`）を作る。変数の名前は `serk item get <タイトル> --vault <Vault>` で確かめる（`--reveal` を付けなければ値は出ません）
+4. 値の代わりに参照を書いたファイル（例：`.env.serk`）を作る。変数の名前は、取り込み結果の「フィールド」か `serk item get <タイトル> --vault <Vault> --field-names` で確かめる
 
 ```sh
 # .env.serk（値は書かない。参照だけ）
@@ -225,7 +225,7 @@ DATABASE_URL=serk://dev/app/DATABASE_URL
 API_TOKEN=serk://dev/app/API_TOKEN
 ```
 
-5. 取り込んだ変数の名前（`serk item get` の「フィールド」）が、すべて `.env.serk` にあるかを照合する
+5. 取り込んだ変数の名前（`--field-names` の「フィールド」）が、すべて `.env.serk` にあるかを照合する
 6. 利用者の了承を得て、元の `.env` を Next.js や Bun が読まない、まだ無い名前に退避する。`.env.local`・`.env.development` など、アプリが読むほかの `.env` のファイルがあれば、そのファイルにしか無い変数や、環境ごとに上書きしている値があるかもしれない。ファイルごとに 3〜5 と同じように取り込み（タイトルは `app-local` など）、参照のファイルを作ってから退避し、そのファイルを使う環境でも動くことを確かめる（変数の名前だけを見る：`grep -o '^[A-Za-z_][A-Za-z0-9_]*=' .env.local`）。親のシェルで同じ変数を `export` していないかも確かめる。元のファイルが残っていると、`.env.serk` に変数が抜けていてもアプリがそちらから読むので、移行できたように見えてしまう
 
 ```sh

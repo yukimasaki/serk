@@ -169,7 +169,12 @@ fn reportable_reference(candidate: &[u8]) -> Option<&str> {
     (3..=4).contains(&count).then_some(reference)
 }
 
-fn remaining_line(line: &[u8], number: usize, in_multiline_value: bool) -> RemainingLine {
+fn remaining_line(
+    line: &[u8],
+    number: usize,
+    in_multiline_value: bool,
+    is_env_file: bool,
+) -> RemainingLine {
     if in_multiline_value {
         return RemainingLine {
             line: number,
@@ -182,10 +187,7 @@ fn remaining_line(line: &[u8], number: usize, in_multiline_value: bool) -> Remai
         let quoted = start > 0 && matches!(line[start - 1], b'"' | b'\'');
         (&line[start..end], quoted)
     });
-    if let Some((value, quoted)) = value
-        && let Some(reference) = reportable_reference(value)
-        && (quoted || !reference.contains(' '))
-    {
+    if let Some(reference) = value.and_then(|(value, _)| reportable_reference(value)) {
         references.push(reference.to_owned());
     }
     let comment_after_ref = value.is_some_and(|(value, quoted)| {
@@ -206,8 +208,10 @@ fn remaining_line(line: &[u8], number: usize, in_multiline_value: bool) -> Remai
             })
         })
     });
-    if !comment_after_ref && !line.trim_ascii_start().starts_with(b"#") {
-        for (start, end) in template_bodies(line) {
+    if !is_env_file && !line.trim_ascii_start().starts_with(b"#") {
+        // テンプレートと代入が混在するファイルでも、コメント部は候補に含めない。
+        let template = line.split(|byte| *byte == b'#').next().unwrap_or_default();
+        for (start, end) in template_bodies(template) {
             if let Some(reference) = reportable_reference(&line[start..end]) {
                 references.push(reference.to_owned());
             }
@@ -233,8 +237,12 @@ fn multiline_value(line: &[u8], open_quote: &mut Option<u8>) -> bool {
     let was_open = open_quote.is_some();
     let quoted = match *open_quote {
         Some(quote) => Some((quote, line)),
-        None => env_value(line).and_then(|(start, _)| {
+        None => env_value(line).and_then(|(start, end)| {
             if start > 0 && matches!(line[start - 1], b'"' | b'\'') {
+                // serk run が両端の引用符を外していても、閉じの直前のバックスラッシュは曖昧。
+                if line[..end].ends_with(b"\\") {
+                    return Some((line[start - 1], &b""[..]));
+                }
                 return None;
             }
             let (&quote, rest) = line[start..].split_first()?;
@@ -242,14 +250,11 @@ fn multiline_value(line: &[u8], open_quote: &mut Option<u8>) -> bool {
         }),
     };
     *open_quote = quoted.and_then(|(quote, rest)| {
-        let mut escaped = false;
-        for &byte in rest {
-            if !escaped && byte == quote {
-                return None;
-            }
-            escaped = !escaped && byte == b'\\';
-        }
-        Some(quote)
+        let closed = rest
+            .iter()
+            .enumerate()
+            .any(|(index, &byte)| byte == quote && (index == 0 || rest[index - 1] != b'\\'));
+        (!closed).then_some(quote)
     });
     was_open || open_quote.is_some()
 }
@@ -312,6 +317,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 pub(crate) fn rewrite(
     content: &[u8],
     map: &HashMap<&[u8], &[u8]>,
+    is_env_file: bool,
 ) -> (Option<Zeroizing<Vec<u8>>>, Counts) {
     let mut spans = Vec::new();
     let mut offset = 0;
@@ -347,7 +353,8 @@ pub(crate) fn rewrite(
         .filter_map(|(index, line)| {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let in_multiline_value = multiline_value(line, &mut open_quote);
-            find(line, OP_SCHEME).map(|_| remaining_line(line, index + 1, in_multiline_value))
+            find(line, OP_SCHEME)
+                .map(|_| remaining_line(line, index + 1, in_multiline_value, is_env_file))
         })
         .collect();
     (
@@ -390,6 +397,10 @@ fn rewrite_file(
         );
         Ok(())
     };
+    let is_env_file = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".env") || name.starts_with(".env."));
     // 読む前に大きさを確かめる（`--dry-run` でも同じ）。
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         too_large(meta.len())?;
@@ -400,7 +411,7 @@ fn rewrite_file(
             .with_context(|| format!("{} がありません", path.display()))?;
         // 確かめたあとに大きくなっていれば、置き換えない。
         too_large(u64::try_from(existing.content.len()).unwrap_or(u64::MAX))?;
-        let (_, counts) = rewrite(&existing.content, map);
+        let (_, counts) = rewrite(&existing.content, map, is_env_file);
         return Ok((counts, false));
     }
     let file = SecretFile::lock(path).map_err(anyhow::Error::new)?;
@@ -409,7 +420,7 @@ fn rewrite_file(
         .map_err(anyhow::Error::new)?
         .with_context(|| format!("{} がありません", path.display()))?;
     too_large(u64::try_from(existing.content.len()).unwrap_or(u64::MAX))?;
-    let (out, counts) = rewrite(&existing.content, map);
+    let (out, counts) = rewrite(&existing.content, map, is_env_file);
     let written = match out {
         Some(out) => {
             file.replace_existing(&out, &existing)
@@ -553,7 +564,7 @@ mod tests {
 
     fn run(content: &str) -> (String, Counts) {
         let map = parse_map(MAP.as_bytes()).unwrap();
-        let (out, counts) = rewrite(content.as_bytes(), &map);
+        let (out, counts) = rewrite(content.as_bytes(), &map, false);
         let out = out.map_or_else(
             || content.to_owned(),
             |o| String::from_utf8(o.to_vec()).unwrap(),
@@ -656,14 +667,15 @@ mod tests {
             "URL=https://example.com/op://URL/literal/password\n",
             "# {{op://Private/Comment/password}}\n",
             "QUERY=op://Dev/Db/password?other=private-query\n",
-            "SUFFIX=op://Dev/Db/password trailing-literal\n",
+            "SUFFIX=op://Dev/Db/password;trailing-literal\n",
+            "PLAIN=ordinary # {{op://Private/Comment/password}}\n",
             "TEXT='opening\n",
             "INNER=op://Plaintext/Multiline/passphrase\n",
             "last'\n",
         ));
         let json = results_json(
             &[FileResult {
-                path: PathBuf::from(".env"),
+                path: PathBuf::from("config.tpl"),
                 counts,
                 written: false,
                 error: None,
@@ -699,6 +711,19 @@ mod tests {
         ] {
             assert!(!shown.contains(forbidden), "{shown}");
         }
+    }
+
+    #[test]
+    fn env_diagnostics_only_report_complete_reference_values() {
+        let input = b"A=ordinary # {{op://Private/Comment/password}}\nB='{{op://Private/Literal/password}}'\nC=op://My Vault/Item/field name\n";
+        let (_, counts) = rewrite(input, &HashMap::new(), true);
+        assert_eq!(counts.remaining, [1, 2, 3]);
+        assert!(counts.details[0].references.is_empty());
+        assert!(counts.details[1].references.is_empty());
+        assert_eq!(
+            counts.details[2].references,
+            ["op://My Vault/Item/field name"]
+        );
     }
 
     #[cfg(target_os = "linux")]
