@@ -4,7 +4,7 @@ Self-hostable, zero-knowledge secret manager with a fast Rust CLI, Windows Hello
 
 > **Status**: Early design phase (ADRs in progress). Not ready for production secrets yet.
 
-> **このリポジトリを読んだ AI エージェントへ**：利用者に serk のセットアップを頼まれたら [docs/agents/setup.md](docs/agents/setup.md) に、移行（インポート）を頼まれたら [docs/agents/import.md](docs/agents/import.md) に沿って進めてください。[AGENTS.md](AGENTS.md) は serk そのものを開発するときの規約です。
+> **このリポジトリを読んだ AI エージェントへ**：利用者に serk のセットアップを頼まれたら [docs/agents/setup.md](docs/agents/setup.md) に、移行（インポート）を頼まれたら [docs/agents/import.md](docs/agents/import.md) に、アカウントの鍵の再生成を頼まれたら [docs/agents/account-key-rotation.md](docs/agents/account-key-rotation.md) に沿って進めてください。[AGENTS.md](AGENTS.md) は serk そのものを開発するときの規約です。
 
 ## serk でできること
 
@@ -261,6 +261,8 @@ bun run typecheck && bun run lint && bun run test && bun run build
 - [同思想 OSS および Windows Hello / WSL IPC 調査（2026-12）](docs/research/oss-landscape-2026-12.md)
 - [セットアップの手順（エージェント向け）](docs/agents/setup.md)
 - [移行の手順（エージェント向け）](docs/agents/import.md)
+- [アカウントの鍵の再生成（漏えいを疑ったときの手順）](docs/help/account-key-rotation.md)
+- [アカウントの鍵の再生成の手順（エージェント向け）](docs/agents/account-key-rotation.md)
 - [serk を開発するときの規約](AGENTS.md)
 
 ## ライセンス

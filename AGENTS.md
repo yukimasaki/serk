@@ -2,7 +2,7 @@
 
 `serk` リポジトリで作業するエージェントおよび開発者向けの規約。
 
-serk を使う側の手順（利用者に頼まれてセットアップや移行を進める）は、この文書ではなく [docs/agents/setup.md](docs/agents/setup.md) と [docs/agents/import.md](docs/agents/import.md) にある。
+serk を使う側の手順（利用者に頼まれてセットアップや移行を進める）は、この文書ではなく [docs/agents/setup.md](docs/agents/setup.md)、[docs/agents/import.md](docs/agents/import.md)、[docs/agents/account-key-rotation.md](docs/agents/account-key-rotation.md) にある。
 
 ## 最重要：公開前提の情報管理（厳守）
 
