@@ -14,7 +14,6 @@ export function ForgotPassword({ api: given, onRecover }: { api?: ApiClient; onR
   const api = useMemo(() => given ?? new ApiClient(), [given]);
   const titleId = useId();
   const kitId = useId();
-  const kitRequirementsId = useId();
   const recreateId = useId();
   /** 作り直すのに要るもの（登録を閉じている・招待制）。 */
   const [signups, setSignups] = useState<"open" | "closed" | "invite">("open");
@@ -56,14 +55,7 @@ export function ForgotPassword({ api: given, onRecover }: { api?: ApiClient; onR
           )}
           <section aria-labelledby={kitId} className="flex flex-col gap-3">
             <h2 id={kitId} className="text-title-medium">緊急キット</h2>
-            <div id={kitRequirementsId} className="space-y-2 text-body-small text-on-surface-variant">
-              <p>記入したマスターパスワードと Secret Key</p>
-              <dl>
-                <dt>パスキー登録済みの場合</dt>
-                <dd>パスキーまたは未使用の復旧コード</dd>
-              </dl>
-            </div>
-            <a href="/" aria-describedby={kitRequirementsId} className={cn(buttonVariants({ variant: "outlined" }), actionClass)}>
+            <a href="/" className={cn(buttonVariants({ variant: "outlined" }), actionClass)}>
               緊急キットでログイン
             </a>
           </section>

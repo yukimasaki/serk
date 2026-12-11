@@ -27,7 +27,7 @@ describe("マスターパスワードを忘れた場合の画面（ADR 0016 の 
     const kit = screen.getByRole("region", { name: "緊急キット" });
     const kitLogin = within(kit).getByRole("link", { name: "緊急キットでログイン" });
     expect(kitLogin).toHaveAttribute("href", "/");
-    expect(kitLogin).toHaveAccessibleDescription(/記入したマスターパスワードと Secret Key.*パスキー登録済みの場合.*パスキーまたは未使用の復旧コード/);
+    expect(kit).toHaveTextContent(/^緊急キット\s*緊急キットでログイン$/);
     expect(within(kit).queryByRole("link", { name: "ログインに戻る" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "ログインに戻る" })).toHaveAttribute("href", "/");
   });
