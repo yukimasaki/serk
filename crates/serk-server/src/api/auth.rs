@@ -249,10 +249,10 @@ async fn compute_verifier(
         // 送り元の同時の数も、確かめ終わるまで戻さない（接続を切られても、枠を使い続けているため。#190）。
         let _hold = hold;
         crate::verifier::compute(&auth_key, &salt, &layers)
-            .map_err(|_| ApiError::internal("検証子の計算に失敗しました"))
     })
     .await
     .map_err(ApiError::internal)?
+    .map_err(|_| ApiError::internal("検証子の計算に失敗しました"))
 }
 
 /// このプロセスが起動のときに読んだ検証子の層の並びが、DB の記録と同じことを確かめる。
