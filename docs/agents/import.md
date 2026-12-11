@@ -39,7 +39,9 @@ serk login --server https://serk.example.com --email dev@example.com    # 利用
 ## 2. 聞くこと（この順に、1 つずつ）
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
-2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、`serk vault create <名前>` を流す
+2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、`serk vault create <名前>` を流す（常駐エージェントの方式では、[3 の 3](#新しい-vault-を作る) のとおり利用者に流してもらう）
+
+Windows の常駐サービスを使って高機密の Vault に取り込むときは、取り込み前に `serk agent set-policy --from-marks --vault <VaultのID>` を実行します。利用者が Windows Hello で承認し、CLI でポリシーの反映を確認してから取り込みます。利用者が承認しなかった場合や反映に失敗した場合は、その Vault への取り込みを保留します。 [高機密の印をポリシーに反映する手順](setup.md#7-vault-を作る)
 
 ## 3. 1Password から移す
 
@@ -64,10 +66,32 @@ serk import rewrite-refs <ファイル>… --ref-map ~/serk-import/op-refs.tsv -
 mkdir -p -m 700 ~/serk-import && chmod 700 ~/serk-import
 ```
 
-   - 利用者が 1Password CLI（`op`）を使っているなら、`op` から直接読む。書き出しのファイルを作らずに済む。serk は `op` を探し、無ければ `op.exe` を呼ぶ（WSL で Windows の `op.exe` だけを入れているとき）
+   - 利用者が 1Password CLI（`op`）を使っているなら、`op` から直接読む。書き出しのファイルを作らずに済む。serk は PATH の `op`、無ければ `op.exe` を呼ぶ。WSL では `op.exe` を先に呼ぶ。`--op <パス>` を付けると、そのプログラムだけを呼ぶ
+   - **WSL のときは、先に利用者に聞く**：「Windows Hello（Windows の 1Password アプリとの連携）でサインインするか、手でサインインするか」
+     - **Windows Hello**：Windows の `op.exe` を使う。WSL の `op` はこの連携を使えない。利用者に、1Password アプリの 設定 → 開発者 →「1Password CLI と連携」がオンであることを確かめる。`op.exe` は次の順で探し、下の 2・4 のコマンドに `--op "<見つけたパス>"` を付ける。見つからなければ、Windows に 1Password CLI を入れてもらう
+
+       ```sh
+       command -v op.exe
+       ls /mnt/c/Users/*/AppData/Local/Microsoft/WinGet/Packages/AgileBits.1Password.CLI_*/op.exe   # PATH に無いとき（WinGet で入れた場合）
+       ```
+
+     - **手でサインイン**：WSL の `op` を使う。`op.exe` が PATH にあると serk はそちらを先に呼ぶので、下の 1 行の `serk import 1password` に `--op "$(command -v op)"`（fish は `--op (command -v op)`）を付ける
    - `op` のサインインは利用者が自分の端末で行う。エージェントは `op signin` を流さず、サインインのコマンドを代わりに入力しない。エージェントのシェルで `op` が使えるかは、サインインのしかたで決まる（1Password の文書「1Password app integration security」「Sign in manually」による）
-     - **1Password のデスクトップアプリと連携しているとき**（アプリの設定の「開発者」で「1Password CLI と連携」をオンにしている）：エージェントのシェルから `op` を呼ぶと、利用者の画面に承認（指紋、Windows Hello、OS のパスワード）が出る。承認は端末のセッションごとで、使わずに 10 分たつと切れる（長くても 12 時間）。下の 2 を流す前に、承認が出たら確かめて承認するよう利用者に伝える。Windows では、別のプロセスから流したコマンドは別に承認が要ると 1Password の文書にある。WSL から `op.exe` を呼んだときに、`op item get` のたびに承認が出るかは確かめていない。何度も出るようなら、1PUX に切り替える
-     - **`eval $(op signin)` で手でサインインしているとき**：セッションは利用者のシェルの環境変数（`OP_SESSION` で始まるもの）にあり、エージェントのシェルには引き継がれない。下の 2 は「サインインしてから」と出て止まる。そのときは、利用者に、下の 2 と 4 のコマンドを自分の端末（サインインしたシェル）で流し、出た JSON を貼ってもらう（値は出ない）。または 1PUX を使う
+     - **1Password のデスクトップアプリと連携しているとき**（アプリの設定の「開発者」で「1Password CLI と連携」をオンにしている。WSL では上の Windows Hello）：エージェントのシェルから `op`（WSL では `op.exe`）を呼ぶと、利用者の画面に承認（指紋、Windows Hello、OS のパスワード）が出る。承認は端末のセッションごとで、使わずに 10 分たつと切れる（長くても 12 時間）。下の 2 を流す前に、承認が出たら確かめて承認するよう利用者に伝える。Windows では、別のプロセスから流したコマンドは別に承認が要ると 1Password の文書にある。WSL から `op.exe` を呼んだときに、`op item get` のたびに承認が出るかは確かめていない。何度も出るようなら、1PUX に切り替える
+     - **`op signin` で手でサインインしているとき**：セッションは利用者のシェルの環境変数（`OP_SESSION` で始まるもの）にあり、エージェントのシェルには引き継がれない。下の 2 は「サインインしてから」と出て止まる。そのときは、サインインと下の 2・4 のコマンドをつないだ 1 行を組み立てて利用者に見せ、自分の端末で流して、出た JSON を貼ってもらう（値は出ない）。または 1PUX を使う
+       - サインインが失敗した（キャンセルした）ときに取り込みを流さないよう、下の形をそのまま使う。`eval $(op signin) && …` は、`op signin` が失敗しても後ろが実行される
+       - サインインの書き方はシェルで違う。利用者のログインシェル（`getent passwd "$USER" | cut -d: -f7`。エージェントのシェルとは違うことがある）を見て、合う方の 1 行だけを見せる。分からなければ両方を見せる
+       - 4 の 1 行は、3 で決めた `--map` と `--ref-map` を埋めてから見せる。利用者にコマンドを書き足させない
+
+```sh
+# bash・zsh（WSL で op.exe が PATH にあるときは、`serk import 1password` に --op "$(command -v op)" を付ける）
+signin=$(op signin) && eval "$signin" && serk import 1password --list --json
+signin=$(op signin) && eval "$signin" && serk import 1password --map "Private=<Vault の ID>" --ref-map ~/serk-import/op-refs.tsv --json
+# fish（同じく、--op (command -v op) を付ける）
+set signin (op signin) && eval $signin && serk import 1password --list --json
+set signin (op signin) && eval $signin && serk import 1password --map "Private=<Vault の ID>" --ref-map ~/serk-import/op-refs.tsv --json
+```
+
      - サインインできているかは、エージェントが下の 2 を流して確かめる。止まったら、出た文を利用者に伝える
    - `op` を使っていなければ、1Password の「データをエクスポート」で 1PUX（`.1pux`）を書き出してもらい、Bitwarden と同じく `~/serk-import` に置く（下の 4 の 2 と同じ扱い。暗号化されていない）。このときは、下のコマンドの `1password` のあとに `~/serk-import/<ファイル>.1pux` を付ける
 1. serk の Vault を確かめる。`{"vaults":[{"id":…,"name":…,"items":<件数>,"sensitive":…}]}` の形で出る。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す
@@ -88,7 +112,12 @@ serk import 1password ~/serk-import/<ファイル>.1pux --list --json    # 1PUX 
 3. 2 つの一覧を利用者に見せ、選んでもらう
    - 1Password の保管庫は、名前（`name`）、アイテム数（`items`）、取り込める数（`importable`）、取り込めない種類とその数（`unsupported`。クレジットカード・個人情報など）、アーカイブしたアイテムの数（`archived`。1PUX のときだけ）を表にする
    - 保管庫ごとに、入れる先の serk の Vault か「取り込まない」を選んでもらう。選ばなかった保管庫は取り込まない。全部をまとめて取り込む既定は無い
-   - 新しい Vault が要るなら、利用者の了承を得て `serk vault create <名前>` を流し、`serk vault list --json` で `id` を確かめる
+   - <a id="新しい-vault-を作る"></a>新しい Vault が要るなら、利用者の了承を得て `serk vault create <名前>` を流し、`serk vault list --json` で `id` を確かめる
+     - **常駐エージェントの方式**（1 の `serk status --json` の `unlock_method` が `agent`）では、`serk vault create` がマスターパスワードを聞くので、エージェントは流さない。利用者に次の 1 行を自分の端末で流してもらい、出た JSON を貼ってもらう（[#234](https://github.com/yukimasaki/serk/issues/234) を直すまでの案内）
+
+       ```sh
+       serk vault create <名前> && serk vault list --json
+       ```
 4. 取り込む。保管庫ごとに `--map "<1Password の保管庫>=<serk の Vault の ID>"` を付ける。Vault は名前が重なることがあるので ID で指す。1Password の保管庫は名前で指し、同じ名前の保管庫が 2 つあれば一覧の `id` を使う。`--ref-map` には、所有者だけが読めるフォルダの、まだ無いファイルのパスを渡す
    - `--map` は最後の `=` で左右に分け、それぞれの前後の空白を削る。左は一覧の `id` と比べ、合うものが無ければ `name` と比べる。どちらも 1 文字も違わずに同じときだけ合う（大文字と小文字を区別し、Unicode の正規化はしない）。一覧の `name` をそのまま写す
 

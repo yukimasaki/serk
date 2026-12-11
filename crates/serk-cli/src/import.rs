@@ -259,6 +259,17 @@ pub(crate) struct Plan {
     pub reserved: Vec<(usize, Secret)>,
 }
 
+// WebUI のタグ入力（MAX_TAG_LENGTH）と同じく、UTF-8 のバイト数でなく Unicode スカラー値を数える。
+pub(crate) const MAX_TAG_LENGTH: usize = 80;
+
+fn tag_fits(tag: &str) -> bool {
+    tag.chars().nth(MAX_TAG_LENGTH).is_none()
+}
+
+fn tag_limit_warning(omitted: usize) -> String {
+    format!("{MAX_TAG_LENGTH} 文字を超えるタグ {omitted} 件を取り込みませんでした")
+}
+
 /// 書き出しのファイルを、ゼロ化するバッファへ読む。
 pub(crate) fn read_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     // 開く前に種類を確かめる（書き込み側の無い名前付きパイプは、開くところで止まるため）。
@@ -957,7 +968,7 @@ pub(crate) fn run(
         items: mut planned_items,
         folders,
         skipped: mut skipped_list,
-        warnings,
+        mut warnings,
         reserved: _,
     } = plan;
     for ((item, exists), mapped) in planned_items.iter_mut().zip(existing).zip(&mut mapped) {
@@ -971,9 +982,17 @@ pub(crate) fn run(
             });
             continue;
         }
-        // フォルダのタグは送る直前に付け、送ったら消す。
-        if let Some(i) = item.folder {
-            item.payload.tags.push(folders[i].as_str().to_owned());
+        // フォルダや保管庫の名前をタグとして付ける。上限を超える名前は複製しない。
+        let folder_tag = item.folder.map(|i| folders[i].as_str());
+        if let Some(tag) = folder_tag {
+            if tag_fits(tag) {
+                item.payload.tags.push(tag.to_owned());
+            } else {
+                warnings.push(Note {
+                    name: item.name.clone(),
+                    reason: tag_limit_warning(1),
+                });
+            }
         }
         let outcome = send_one(ctx, &store, &client, &v, &item.payload);
         item.payload.tags.zeroize();

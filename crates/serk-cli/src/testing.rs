@@ -334,6 +334,7 @@ impl Fixture {
             account_id: None,
             finalizing_account_key_id: None,
             discarded_account_key_ids: Default::default(),
+            recovery_notified: Default::default(),
         };
         home.save_account(&account).unwrap();
         home.save_session(&session).unwrap();
@@ -657,7 +658,9 @@ while IFS= read -r line; do
   fi
   case "$cmd" in
     ping)
-      if [ "$mode" = svc ] && [ -f '{d}/not-enrolled' ]; then
+      if [ -f '{d}/vault-edit-envelope' ] && [ ! -f '{d}/old' ]; then
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"vault_metadata":true}}}}\n' "$id"
+      elif [ "$mode" = svc ] && [ -f '{d}/not-enrolled' ]; then
         printf '{{"v":2,"id":%s,"ok":true,"result":{{"enrolled":false}}}}\n' "$id"
       else
         printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id"
@@ -705,7 +708,35 @@ while IFS= read -r line; do
         printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"not_found","message":"x"}}}}\n' "$id"
       fi ;;
     encrypt)
-      printf '{{"v":1,"id":%s,"ok":true,"result":{{"envelope":"sealed"}}}}\n' "$id" ;;
+      envelope=sealed
+      if [ -f '{d}/vault-edit-envelope' ]; then
+        plaintext=$(printf '%s' "$line" | sed -n 's/.*"plaintext":"\([^"]*\)".*/\1/p')
+        if [ "$item" = vault-names ]; then
+          if [ -f '{d}/deny-vault-names' ]; then
+            printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"denied","message":"denied"}}}}\n' "$id"
+            continue
+          fi
+          printf '%s' "$plaintext" > '{d}/pt-vault-names'
+        elif [ -z "$item" ]; then
+          printf '%s' "$plaintext" > '{d}/vault-edit-plaintext'
+          envelope=$(cat '{d}/vault-edit-envelope')
+        fi
+      fi
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"envelope":"%s"}}}}\n' "$id" "$envelope" ;;
+    set_policy_from_marks)
+      printf '%s\n' "$line" > '{d}/mark-policy-req'
+      if [ -f '{d}/old' ]; then
+        printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
+      else
+        printf '%s\n' "$line" >> '{d}/mark-policy-requests'
+        prev=$(wc -l < '{d}/mark-policy-requests')
+        if [ -f '{d}/skip-mark-version-at' ] && [ "$prev" = "$(cat '{d}/skip-mark-version-at')" ]; then
+          prev=$((prev + 1))
+        fi
+        inherited='[]'
+        [ -f '{d}/inherited-mark-policy-vaults' ] && inherited=$(cat '{d}/inherited-mark-policy-vaults')
+        printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"previous_policy_version":%s,"policy_version":%s,"inherited_vaults":%s}}}}\n' "$id" "$prev" "$((prev + 1))" "$inherited"
+      fi ;;
     set_policy)
       printf '%s\n' "$line" > '{d}/set-policy-req'
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"policy_version":2}}}}\n' "$id" ;;

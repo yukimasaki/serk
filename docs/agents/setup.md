@@ -125,32 +125,20 @@ serk agent status    # Windows Hello を使う WSL だけ。サービスモー�
 
 利用者に Vault の名前を聞き（例：`dev`、`personal`）、エージェントが作ります。名前は `serk://<Vault>/<アイテム>/<フィールド>` の参照に使うので、文字・数字・`-`・`_`・`.` だけにします（空白や `/` は使えない。`serk vault create` はほかの文字があると作らずに止まる）。同じ名前の Vault は作れません。
 
+Windows Hello を使う WSL（常駐エージェントの方式）では、`serk vault create` がマスターパスワードを聞くので、エージェントは流しません。利用者に `serk vault create <名前> && serk vault list --json` を自分の端末で流してもらい、出た JSON を貼ってもらいます（[#234](https://github.com/yukimasaki/serk/issues/234) を直すまでの案内）。
+
 ```sh
 serk vault create dev
 serk vault list --json    # "vaults" に "name":"dev" があること
 ```
 
-本番の値を入れる Vault には `--sensitive` を付けると、高機密の印が付きます。印は表示と、ポリシーを作る元に使うだけで、印を付けただけでは承認の扱いは変わりません。Windows Hello を使う WSL で、印の付いた Vault を読むたびに承認を求めるには、元にするポリシー（`policy.json`）を指定して `serk agent set-policy <policy.json> --from-marks --dry-run` で中身を確かめてから、`--dry-run` を外して流し、承認の画面で利用者が Windows Hello で承認します（[ADR 0004 の 6](../adr/0004-windows-hello-wsl-ipc-and-approval.md)）。
-
-元にするポリシーは、次のどちらかだけを使います。`--from-marks` は、元にしたファイルから作ったポリシーの全体を送ります（書き換えるのはこのアカウントの Vault の `require_prompt_every_time` だけで、ほかの欄は元のファイルのまま）。サービスのポリシーは利用者からもエージェントからも読めないので、元にしたファイルが今のポリシーと違うと、送ったときにほかの Vault の毎回の承認や `default_vault` などの設定が、そのファイルの内容に戻ります。
-
-まず `serk agent status` の `policy_version=` を見ます。
-
-- **`policy_version=0` で、`serk-win-agent.exe enroll --policy` を使っていない**（サービスにまだポリシーが無い）：`{}` だけを書いたファイルを作って使う（一番上の設定は既定のまま。書式は [serk-win-agent の README のポリシーの節](../../crates/serk-win-agent/README.md)）
-- **それ以外**：最後にポリシーを送ったときのファイルを、利用者が確かめられるときだけ使う。確かめることは 3 つ
-  - そのファイルを、最後に `serk agent set-policy`（`--from-marks` を付けたときを含む）か `serk agent migrate`（`--policy` を省いたときは、user モードの `%LOCALAPPDATA%\serk\agent\policy.json`）に渡した。`policy_version=0` のままなら、`serk-win-agent.exe enroll --policy` に渡した
-  - そのとき出た「ポリシーを適用しました（版 N）」か「ポリシーをサービスに移しました（版 N）」の N が、今の `policy_version=` と同じ（`enroll --policy` のときは 0）
-  - そのあと、ファイルを書き換えていない
-
-3 つのどれかを確かめられなければ、ここで止めて利用者に伝え、`set-policy` を流さない。古い写しや `{}` で代わりにしない。止めても、高機密の印が承認に効かないだけで、今のポリシーはそのまま残ります。
+本番の値を入れる Vault には `--sensitive` を付けます。Windows の常駐サービスで毎回の承認を有効にするには、エージェントが対象を指定して次のコマンドを実行します。
 
 ```sh
-serk agent status                      # policy_version= を見る
-printf '{}\n' > ~/serk-policy.json    # policy_version=0 で enroll --policy を使っていないときだけ
-serk agent set-policy ~/serk-policy.json --from-marks --dry-run
+serk agent set-policy --from-marks --vault <VaultのID>
 ```
 
-送ったら、次に使えるよう、元にしたファイルのパスと、出た版の番号を利用者に控えてもらいます。
+利用者は対象の Vault、外れる時間付きの許可、ブラウザ拡張への公開範囲を承認画面で確認し、Windows Hello で承認します。複数の対象に変更がある場合は、最大 20 件ずつ承認画面が開きます。途中で別のポリシーが適用された場合は、取り込む前に同じコマンドで全対象を確認し直します。エージェントは、適用されたか、すでに毎回の承認になっていることを確認してから、高機密の Vault への取り込みを始めます。反映に失敗した場合や、利用者が承認しなかった場合は、その Vault への取り込みを保留します。 [ADR 0004 の 6](../adr/0004-windows-hello-wsl-ipc-and-approval.md#6-高機密の印からポリシーを作る125)
 
 ## 8. 移行する
 
