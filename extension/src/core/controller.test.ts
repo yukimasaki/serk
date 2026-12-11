@@ -1098,17 +1098,15 @@ describe("2 段階認証（ADR 0015 の 3-2）", () => {
     expect(v.notices).toContain(APPROVAL_EXPIRED);
   });
 
-  it("2 段階認証を終えたあとでも、同期を始める前の確かめ（ADR 0016 の 3-3）に答えて続けられる", async () => {
+  it("2 段階認証を終えたあとも、前の版の記録から作り直すときは確かめずに続ける（ADR 0016 の 3-3）", async () => {
     server.accountApi = true;
     await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: {} }) });
     const c = new Controller(platform);
     await startLogin(c);
     const right = await call(c, { type: "recoveryLogin", code: "AAAA-BBBB-CCCC-DDDD" });
     expect(right.ok).toBe(true);
-    expect(right.view.accountConfirm?.kind).toBe("rebuild");
-    const answered = await call(c, { type: "confirmAccount", answer: true });
-    expect(answered.ok).toBe(true);
-    expect(answered.view.status).toBe("selecting");
+    expect(right.view.accountChanged).toBeNull();
+    expect(right.view.status).toBe("selecting");
   });
 
   it("復旧コードでもログインを終えられる", async () => {
@@ -1187,9 +1185,8 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: { "x/y": [9, 9] } }) });
     const c = new Controller(platform);
     const first = await call(c, loginRequest());
-    // 新しい版で最初のログイン：記録を作り直すと確かめてから続ける。
-    expect(first.view.accountConfirm?.kind).toBe("rebuild");
-    expect((await call(c, { type: "confirmAccount", answer: true })).view.status).toBe("selecting");
+    // 新しい版で最初のログイン：確かめずに、空の基準で始める。
+    expect(first.view.status).toBe("selecting");
     await call(c, { type: "select", vaultIds: [loginVault().id] });
     const accountId = server.user(EMAIL).accountId;
     expect(stored().account.accountId).toBe(accountId);
@@ -1197,25 +1194,54 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     expect(known).toContain(loginVault().id);
     expect(known).not.toContain("x/y");
     expect(String(platform.local.read(`known:${BASE}|${EMAIL}`))).toContain("x/y");
-    // 2 回目からは確かめない。
     await call(c, { type: "lock" });
     expect((await call(c, loginRequest())).ok).toBe(true);
   });
 
-  it("同じメールアドレスでも account_id が違えば止め、選んだときだけ別のアカウントとして使い、前の下限と選択を当てない", async () => {
+  it("同じメールアドレスでも account_id が違えば止め、［この端末から削除］のあとは前の下限と選択を当てずにログインし直せる", async () => {
     const c = new Controller(platform);
     await signIn(c);
     const before = stored().account;
+    const oldId = before.accountId as string;
+    expect(platform.local.read(`known:${BASE}|${oldId}`)).toBeDefined();
     // アカウントを消して、同じメールアドレスで作り直したことにする（account_id が変わる）。
     server.user(EMAIL).accountId = "acct-recreated";
     const res = await call(c, loginRequest());
-    expect(res.view.accountConfirm?.kind).toBe("changed");
-    const again = await call(c, { type: "confirmAccount", answer: true });
+    expect(res.ok).toBe(true);
+    expect(res.view.accountChanged).toEqual({ email: EMAIL });
+    expect(res.view.status).not.toBe("selecting");
+    // 置いているアカウントは、［この端末から削除］を選ぶまで変えない。
+    expect(stored().account.accountId).toBe(oldId);
+
+    const forgot = await call(c, { type: "forgetChangedAccount" });
+    expect(forgot.ok).toBe(true);
+    expect(forgot.view.accountChanged).toBeNull();
+    expect(forgot.view.status).toBe("signedOut");
+    expect(platform.local.read("account")).toBeUndefined();
+    expect(platform.local.read(`known:${BASE}|${oldId}`)).toBeUndefined();
+    expect(String(platform.local.read(`accounts:${BASE}`))).not.toContain(oldId);
+
+    const again = await call(c, loginRequest());
     expect(again.ok).toBe(true);
+    expect(again.view.accountChanged).toBeNull();
     expect(again.view.candidates.every((v) => !v.selected)).toBe(true);
     await call(c, { type: "select", vaultIds: [loginVault().id] });
     expect(stored().account.accountId).toBe("acct-recreated");
     expect(stored().account.sessionId).not.toBe(before.sessionId);
+  });
+
+  it("2 段階認証を終えたあとに前と違うアカウントと分かったら、知らせを重ねずに止める", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    server.user(EMAIL).accountId = "acct-recreated";
+    server.recoveryCodes.set(EMAIL, new Set(["AAAA-BBBB-CCCC-DDDD"]));
+    await call(c, { type: "lock" });
+    const started = await call(c, loginRequest());
+    expect(started.view.status).toBe("approving");
+    const res = await call(c, { type: "recoveryLogin", code: "AAAA-BBBB-CCCC-DDDD" });
+    expect(res.ok).toBe(true);
+    expect(res.view.accountChanged).toEqual({ email: EMAIL });
+    expect(res.view.notices).toEqual([]);
   });
 
   it("この版より前にログインした拡張は、サーバが account_id を返す版なら、ロックの解除でログインし直してもらう", async () => {
@@ -1249,26 +1275,20 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     await platform.local.set({ account: { ...account, accountId: undefined, masterKdf: { memory_kib: 1 << 20, iterations: 9, parallelism: 4, salt: "AAAAAAAAAAAAAAAAAAAAAA" } } });
     server.accountApi = true;
     const c2 = new Controller(platform);
-    expect((await call(c2, loginRequest())).view.accountConfirm?.kind).toBe("rebuild");
-    const res = await call(c2, { type: "confirmAccount", answer: true });
+    const res = await call(c2, loginRequest());
     expect(res.ok).toBe(false);
     expect(res.ok === false && res.error).toMatch(/コスト/);
   });
 
-  it("確かめに答えたあと、初回の同期の前に止まったら、印を残さず次のログインでも確かめる", async () => {
+  it("初回の同期の前に止まったら、印を残さない", async () => {
     await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: {} }) });
     const c = new Controller(platform);
-    expect((await call(c, loginRequest())).view.accountConfirm?.kind).toBe("rebuild");
-    expect((await call(c, { type: "confirmAccount", answer: true })).ok).toBe(true);
+    expect((await call(c, loginRequest())).view.status).toBe("selecting");
     // 選ぶ画面で取りやめた（初回の同期をしていない）。
     await call(c, { type: "cancelSelect" });
     expect(platform.local.read(`accounts:${BASE}`)).toBeUndefined();
-    const again = await call(c, loginRequest());
-    expect(again.view.accountConfirm?.kind).toBe("rebuild");
-    // 断ったら、受け取った普通のセッションを失効させ、確かめを閉じる。
-    const declined = await call(c, { type: "confirmAccount", answer: false });
-    expect(declined.view.accountConfirm).toBeNull();
   });
+
 });
 
 describe("復旧キーでの再設定（ADR 0018 の 6）", () => {

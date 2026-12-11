@@ -113,6 +113,8 @@ export class FakeServer {
   prfWraps = new Map<string, { credentialId: string; wrapped: string; accountKeyId: string }>();
   /** パスキーだけのログイン（`SERK_PASSKEY_UNLOCK`）を受け付けるか。 */
   passkeyUnlock = true;
+  /** パスキーだけのログインで、ラップの無いパスキー（ロック解除が無効）として 403 `prf_not_enabled` を返す。 */
+  prfNotEnabled = false;
   private pendingLogins = new Map<string, { email: string; secret: string; approved: boolean }>();
   /** 承認の画面の origin（`SERK_PUBLIC_URL`）。 */
   publicUrl = "http://localhost";
@@ -383,6 +385,7 @@ export class FakeServer {
       if (!this.passkeyUnlock) return json(503, { error: "passkey_unlock_disabled" });
       const credential = (b.credential ?? {}) as Record<string, unknown>;
       if (JSON.stringify(credential).includes('"prf"')) return json(400, { error: "invalid_json" });
+      if (this.prfNotEnabled) return json(403, { error: "prf_not_enabled" });
       const entry = [...this.prfWraps.entries()].find(([, w]) => w.credentialId === credential.rawId);
       if (!entry) return json(401, { error: "unauthorized" });
       const [email, wrap] = entry;

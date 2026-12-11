@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
 import type { Request, Response, View } from "../core/messages";
 import { App } from "./App";
 import type { Bridge } from "./bridge";
@@ -9,7 +10,7 @@ function view(patch: Partial<View>): View {
   return {
     status: "signedOut",
     approval: null,
-    accountConfirm: null,
+    accountChanged: null,
     serverUrl: null,
     email: null,
     secretKeyStored: false,
@@ -46,6 +47,21 @@ function bridge(responses: (req: Request) => Response): Bridge & { sent: Request
 }
 
 describe("App", () => {
+  it("前と違うアカウントで止めたら、文と［この端末から削除］を出し、押すと消してログインの画面に戻る", async () => {
+    let changed = true;
+    const b = bridge((req) => {
+      if (req.type === "forgetChangedAccount") changed = false;
+      return { ok: true, view: view({ accountChanged: changed ? { email: "user@example.com" } : null }) };
+    });
+    render(<App bridge={b} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(ACCOUNT_CHANGED);
+    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(b.sent.map((r) => r.type)).toContain("forgetChangedAccount");
+    expect(screen.getByLabelText("メールアドレス")).toBeInTheDocument();
+  });
+
   it("ログインの前に、サーバの origin へのアクセスを求める", async () => {
     const b = bridge((req) => ({ ok: true, view: view(req.type === "login" ? { status: "selecting", candidates: [{ id: "v1", name: "ログイン情報", sensitive: false, selected: false }] } : {}) }));
     render(<App bridge={b} />);

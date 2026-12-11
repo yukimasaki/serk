@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { AccountConfirmation } from "@web/vault/accountRecords";
+import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
 import type { LoginRequest, MatchView, Request, Response, View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
@@ -156,17 +156,7 @@ export function App({ bridge }: { bridge: Bridge }) {
   };
 
   let body: ReactNode;
-  if (view.accountConfirm) {
-    // パスワードでも、パスキーの承認や復旧コードでも、ログインのあとに確かめを待つ（答えは service worker が受ける）。
-    body = (
-      <AccountConfirm
-        title={view.accountConfirm.title}
-        kind={view.accountConfirm.kind}
-        busy={busy}
-        onAnswer={(answer) => void send({ type: "confirmAccount", answer })}
-      />
-    );
-  } else if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
+  if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
     body = (
       <LoginForm
         view={view}
@@ -247,31 +237,17 @@ export function App({ bridge }: { bridge: Bridge }) {
           {message}
         </p>
       )}
+      {view.accountChanged && (
+        // パスワードでも、パスキーの承認や復旧コードでも、ログインのあとに止めたら出す（ADR 0016 の 3-3）。
+        <div className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800" role="alert">
+          <p className="mb-2">{ACCOUNT_CHANGED}</p>
+          <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "forgetChangedAccount" })}>
+            この端末から削除
+          </button>
+        </div>
+      )}
       {body}
     </Shell>
-  );
-}
-
-/** 確かめで続けるボタンの名前（WebUI と同じ）。 */
-const CONFIRM_ACTIONS: Record<AccountConfirmation, string> = {
-  rebuild: "続ける",
-  newAccount: "続ける",
-  changed: "別のアカウントとして使う",
-};
-
-function AccountConfirm(props: { title: string; kind: AccountConfirmation; busy: boolean; onAnswer: (ok: boolean) => void }) {
-  return (
-    <div role="alertdialog" aria-label={props.title}>
-      <p className="mb-3 text-sm font-semibold">{props.title}</p>
-      <div className="flex gap-2">
-        <button type="button" className={button} disabled={props.busy} onClick={() => props.onAnswer(true)}>
-          {CONFIRM_ACTIONS[props.kind]}
-        </button>
-        <button type="button" className={subtle} disabled={props.busy} onClick={() => props.onAnswer(false)}>
-          キャンセル
-        </button>
-      </div>
-    </div>
   );
 }
 

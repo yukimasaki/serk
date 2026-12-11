@@ -7,10 +7,15 @@ import {
   type RecoveryAttempt, type RecoveryMaterial,
 } from "../api/recovery";
 import { getPasskey, PasskeyCancelledError } from "../lib/webauthn";
-import type { AccountConfirmation } from "../vault/accountRecords";
-import { describeAuthError, openRecoveryKey, recoveryAuthKey, RECOVERY_OUTCOME_UNKNOWN, RecoverySignInError, VaultSession } from "../vault/session";
+import { FORGET_FAILED } from "../lib/deviceAccount";
+import { ACCOUNT_CHANGED } from "../vault/accountRecords";
 import {
-  AccountConfirmForm, AuthLayout, EmailInput, ErrorMessage, FormTitle, MIN_PASSWORD_LENGTH, PasswordInput, SecretKeyInput,
+  AccountChangedError, describeAuthError, forgetChangedAccount, openRecoveryKey, recoveryAuthKey, RECOVERY_OUTCOME_UNKNOWN,
+  RecoverySignInError, VaultSession,
+} from "../vault/session";
+import {
+  AccountBadge, AuthLayout, EmailInput, ErrorMessage, ErrorWithAction, FormTitle, MIN_PASSWORD_LENGTH, PasswordInput,
+  SecretKeyInput,
 } from "./AuthScreen";
 
 type OpenedRecovery = Awaited<ReturnType<typeof openRecoveryKey>>;
@@ -18,7 +23,11 @@ type Step =
   | { kind: "keys" }
   | { kind: "secondFactor"; ref: RecoveryAttempt }
   | { kind: "password"; ref: RecoveryAttempt; material: RecoveryMaterial; opened: OpenedRecovery }
-  | { kind: "relogin"; completed: boolean };
+  /**
+   * 再設定のあと、ログインの画面に戻す。`changed` は、前と違うアカウントなので同期せずに止めた（ADR 0016 の 3-3）。
+   * そのメールアドレス。［この端末から削除］を出す。
+   */
+  | { kind: "relogin"; completed: boolean; changed?: { email: string } };
 
 const ATTEMPT_MS = 10 * 60_000;
 const formClass = "flex flex-col gap-4";
@@ -38,8 +47,6 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
   const [repeat, setRepeat] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState<{ kind: AccountConfirmation; answer: (ok: boolean) => void } | null>(null);
-  const confirmation = useRef<((ok: boolean) => void) | null>(null);
   const opened = useRef<OpenedRecovery | null>(null);
   const run = useRef<AbortController | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -51,8 +58,6 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
     run.current = null;
     opened.current?.keyring.free();
     opened.current = null;
-    confirmation.current?.(false);
-    confirmation.current = null;
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = null;
   };
@@ -68,7 +73,6 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
   const restart = (message: string | null = null) => {
     discard();
     clearFields();
-    setConfirming(null);
     setBusy(false);
     setFactor("passkey");
     setStep({ kind: "keys" });
@@ -177,11 +181,6 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
         password,
         secretKey,
         signal,
-        confirmAccount: (kind) => new Promise((answer) => {
-          if (signal.aborted) return answer(false);
-          confirmation.current = answer;
-          setConfirming({ kind, answer });
-        }),
       });
       if (signal.aborted) {
         await session.logout();
@@ -192,7 +191,13 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
       onRecovered(session);
     } catch (err) {
       if (signal.aborted) return;
-      if (err instanceof RecoverySignInError || (err instanceof Error && err.message === RECOVERY_OUTCOME_UNKNOWN)) {
+      if (err instanceof AccountChangedError) {
+        discard();
+        clearFields();
+        setStep({ kind: "relogin", completed: true, changed: { email: err.email } });
+        setError(null);
+        setBusy(false);
+      } else if (err instanceof RecoverySignInError || (err instanceof Error && err.message === RECOVERY_OUTCOME_UNKNOWN)) {
         const completed = err instanceof RecoverySignInError;
         discard();
         clearFields();
@@ -212,19 +217,22 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
     }
   };
 
+  /** ［この端末から削除］：前と違うアカウントの、このブラウザの記録を消す。失敗したら、押し直せるように残す。 */
+  const forgetChanged = async (changed: { email: string }) => {
+    setBusy(true);
+    setError(null);
+    if ((await forgetChangedAccount(changed.email)) === "failed") setError(FORGET_FAILED);
+    else setStep({ kind: "relogin", completed: true });
+    setBusy(false);
+  };
+
   const back = <Button type="button" variant="text" disabled={busy} onClick={
     step.kind === "keys" ? onBack : () => restart()
   }>戻る</Button>;
 
   return (
     <AuthLayout>
-      {confirming ? (
-        <AccountConfirmForm kind={confirming.kind} afterRecovery onAnswer={(ok) => {
-          confirmation.current = null;
-          setConfirming(null);
-          confirming.answer(ok);
-        }} />
-      ) : step.kind === "keys" ? (
+      {step.kind === "keys" ? (
         <form className={formClass} onSubmit={start} aria-labelledby={title}>
           <FormTitle id={title}>復旧キーを使用</FormTitle>
           <fieldset className="contents" disabled={busy}>
@@ -240,12 +248,13 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
       ) : step.kind === "secondFactor" ? (
         <form className={formClass} onSubmit={(e) => { e.preventDefault(); void verify(step.ref); }} aria-labelledby={title}>
           <FormTitle id={title}>2 段階認証</FormTitle>
+          <AccountBadge email={email.trim()} />
           {factor === "code" && (
             <TextField label="復旧コード" value={code} onChange={(e) => setCode(e.target.value)} required
               disabled={busy} spellCheck={false} autoComplete="one-time-code" className="font-mono" />
           )}
           {error && <ErrorMessage>{error}</ErrorMessage>}
-          <Button type="submit" disabled={busy}>{busy ? "認証中…" : factor === "passkey" ? "パスキーで認証" : "復旧コードで認証"}</Button>
+          <Button type="submit" disabled={busy}>{busy ? "認証中…" : factor === "passkey" ? "パスキーを使用" : "復旧コードで認証"}</Button>
           <Button type="button" variant="text" disabled={busy} onClick={() => {
             setError(null);
             setCode("");
@@ -269,8 +278,14 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
           <FormTitle id={title}>
             {step.completed ? "マスターパスワードを再設定しました" : "マスターパスワードを再設定"}
           </FormTitle>
+          {step.changed && (
+            <ErrorWithAction action="この端末から削除" onAction={() => void forgetChanged(step.changed!)}>
+              <span className="block font-medium">{step.changed.email}</span>
+              {ACCOUNT_CHANGED}
+            </ErrorWithAction>
+          )}
           {error && <ErrorMessage>{error}</ErrorMessage>}
-          <Button type="button" onClick={() => window.location.assign("/")}>ログインに戻る</Button>
+          <Button type="button" disabled={busy} onClick={() => window.location.assign("/")}>ログインに戻る</Button>
         </section>
       )}
     </AuthLayout>

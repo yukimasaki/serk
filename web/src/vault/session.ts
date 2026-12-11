@@ -83,6 +83,7 @@ import {
 
 export { UserError, type MasterState };
 import {
+  ACCOUNT_CHANGED,
   SERVER_OUTDATED,
   WEB_MARKERS_KEY,
   checkAccount,
@@ -93,7 +94,6 @@ import {
   webLegacyRecords,
   webRevisionsKey,
   webStorage,
-  type AccountConfirmation,
   type RecordStorage,
 } from "./accountRecords";
 import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
@@ -299,6 +299,8 @@ function isRollback(known: Known | undefined, next: ServerItem): boolean {
 
 /** 認証器が PRF の値を返さなかった（このブラウザ・端末では、このパスキーでロック解除できない）。 */
 export const PRF_NOT_RETURNED = "このパスキーではロック解除できません。";
+/** サーバにこのパスキーの PRF のラップが無い（ロック解除を有効にしていない。`prf_not_enabled`）。 */
+export const PRF_NOT_ENABLED = "このパスキーはロック解除が無効です。";
 /** サーバがパスキーを確かめられなかった（パスキーだけのログイン）。 */
 export const PASSKEY_NOT_VERIFIED = "パスキーを確認できませんでした。";
 /** PRF のラップを開けなかった（PRF の値が変わった・Secret Key が違う）。 */
@@ -313,7 +315,7 @@ const PASSKEY_ERRORS: Record<string, string> = {
   passkey_unlock_disabled: "このサーバではパスキーでログインできません。",
   key_hierarchy_disabled: "このサーバではパスキーでログインできません。",
   wrong_passkey: "選んだパスキーが違います。",
-  prf_not_enabled: PRF_NOT_RETURNED,
+  prf_not_enabled: PRF_NOT_ENABLED,
   reauthentication_required: "マスターパスワードを入力してください。",
   account_key_changed: "ほかの端末で鍵の設定が変わりました。もう一度お試しください。",
   credential_exists: "この認証器のパスキーは登録済みです。",
@@ -744,13 +746,14 @@ function refuseSecondFactor(): Promise<void> {
 }
 
 /**
- * 同期を始める前に、利用者に確かめる関数（ADR 0016 の 3-3）。続けるなら `true`。
- * 既定は確かめずに断る（画面の無い呼び出し元）。
+ * このメールアドレスで前にログインしたアカウントと、違う `account_id` が返った（ADR 0016 の 3-3 の `changed`）。
+ * 同期を始めずにログインを止める。`forgetChangedAccount` で前のアカウントの記録を消すと、ログインし直せる。
  */
-export type ConfirmAccount = (kind: AccountConfirmation) => Promise<boolean>;
-
-function refuseConfirmation(): Promise<boolean> {
-  return Promise.resolve(false);
+export class AccountChangedError extends UserError {
+  constructor(readonly email: string) {
+    super(ACCOUNT_CHANGED);
+    this.name = "AccountChangedError";
+  }
 }
 
 export const RECOVERY_OUTCOME_UNKNOWN = "再設定の結果を確認できませんでした。新しいマスターパスワードでログインしてください。";
@@ -846,8 +849,8 @@ function records(): RecordStorage {
 }
 
 /**
- * 初回の同期が済んだアカウントを印に残す（ADR 0016 の 3-3）。確かめに答えたあとにログインが失敗したら残さず、
- * 次のログインでも確かめる（残すと、確かめずに空の基準で始まり、巻き戻しの検出が抜ける）。
+ * 初回の同期が済んだアカウントを印に残す（ADR 0016 の 3-3）。初回の同期の前にログインが失敗したら残さない
+ * （次のログインも、印の無いアカウントとして始める）。
  */
 function recordResolved(account: ResolvedAccount): void {
   if (account.accountId !== null) recordAccount(records(), WEB_MARKERS_KEY, account.email, account.accountId);
@@ -855,9 +858,9 @@ function recordResolved(account: ResolvedAccount): void {
 
 /**
  * 認証のあと、初回の同期より前に `GET /account` を呼び、確認済みの基準をどのアカウントの記録で引くかを
- * 決める（ADR 0016 の 3-3）。確かめが要るときは `confirm` に聞き、断られたら `UserError`。
+ * 決める（ADR 0016 の 3-3）。前と違うアカウント（`changed`）なら `AccountChangedError`。
  */
-async function resolveAccount(api: ApiClient, email: string, confirm: ConfirmAccount): Promise<ResolvedAccount> {
+async function resolveAccount(api: ApiClient, email: string): Promise<ResolvedAccount> {
   const info: AccountInfo | null = await api.account();
   const storage = records();
   const check = checkAccount(storage, WEB_MARKERS_KEY, email, info, webLegacyRecords(webStorage(), email));
@@ -866,11 +869,12 @@ async function resolveAccount(api: ApiClient, email: string, confirm: ConfirmAcc
       return { accountId: null, email, revisionsKey: storageKey(email) };
     case "outdated":
       throw new UserError(SERVER_OUTDATED);
+    case "changed":
+      throw new AccountChangedError(email);
+    // 前の版の記録から作り直す・このブラウザで初めてのアカウントは、確かめずに空の基準で始める（ADR 0016 の
+    // 3-3。最初の同期で 1 回だけ巻き戻しを見逃しうる）。
     case "rebuild":
     case "newAccount":
-    case "changed":
-      if (!(await confirm(check.kind))) throw new UserError("ログインをキャンセルしました。");
-      break;
     case "known":
     case "first":
       break;
@@ -885,6 +889,23 @@ async function resolveAccount(api: ApiClient, email: string, confirm: ConfirmAcc
       ? { at, device: typeof info.recovery_used_device === "string" ? info.recovery_used_device : null }
       : undefined,
   };
+}
+
+/**
+ * `changed` で止めたアカウントの、このブラウザの記録を消す（［この端末から削除］）。このメールアドレスで前に
+ * 確かめたアカウントの印と確認済みの基準、このメールアドレスで保存した Secret Key を消す。消したあとの
+ * ログインは、印の無いアカウントとして（`newAccount` か `first`）始まる。
+ */
+export async function forgetChangedAccount(email: string): Promise<"removed" | "failed"> {
+  try {
+    const store = records();
+    const accountId = pairedAccountId(store, WEB_MARKERS_KEY, email);
+    if (accountId !== null) forgetAccount(store, WEB_MARKERS_KEY, accountId, webRevisionsKey(accountId));
+  } catch {
+    return "failed";
+  }
+  // 保存しているのが別のアカウント（`changed`）なら、そのまま残す。
+  return (await forgetDeviceAccount(email)) === "failed" ? "failed" : "removed";
 }
 
 /**
@@ -1095,7 +1116,6 @@ export class VaultSession {
     deviceName = "WebUI",
     client: KeyringClient = keyringClient(),
     secondFactor: SecondFactor = refuseSecondFactor,
-    confirmAccount: ConfirmAccount = refuseConfirmation,
   ): Promise<VaultSession> {
     const kdf = await api.kdfParams(email);
     const stage = await deriveFirstStage(client, password, secretKey, kdf);
@@ -1110,7 +1130,7 @@ export class VaultSession {
       if (result.kind === "secondFactor") await secondFactor(result.pending);
       if (!api.signedIn) throw new UserError("ログインをキャンセルしました。");
       try {
-        account = await resolveAccount(api, email, confirmAccount);
+        account = await resolveAccount(api, email);
         const { generation, kdf: masterKdf, account: accountKey, pending } = await readMasterState(api);
         const master: MasterState = { generation, kdf: masterKdf, account: accountKey, pending };
         keyring = await stage.keyring(masterArgs(masterKdf));
@@ -1161,10 +1181,9 @@ export class VaultSession {
       material: RecoveryMaterial;
       opened: Awaited<ReturnType<typeof openRecoveryKey>>;
       signal: AbortSignal;
-      confirmAccount: ConfirmAccount;
     },
   ): Promise<VaultSession> {
-    const { email, password, secretKey, ref, material, opened, signal, confirmAccount } = request;
+    const { email, password, secretKey, ref, material, opened, signal } = request;
     const { client, keyring } = opened;
     const stage = await deriveFirstStage(client, password, secretKey, material.kdf);
     let candidate: RemoteKeyring | undefined;
@@ -1191,7 +1210,9 @@ export class VaultSession {
           completed = true;
           signal.throwIfAborted();
           api.restoreTokens({ accessToken: result.session.access_token, refreshToken: result.session.refresh_token });
-          const account = await resolveAccount(api, email, confirmAccount);
+          // 前の版の記録から作り直す・このブラウザで初めてのアカウントは、確かめずに始める。前と違うアカウント
+          // （`changed`）は `AccountChangedError` で止める（ADR 0016 の 3-3）。
+          const account = await resolveAccount(api, email);
           const master = await readMasterState(api);
           if (master.generation !== result.master_key_generation || master.account?.id !== material.account_key_id ||
               master.account.wrapped !== wrapped) throw new UserError(ACCOUNT_KEY_CONFLICT);
@@ -1211,7 +1232,8 @@ export class VaultSession {
             params = { ...material, ...await recoveryParams(api, ref, signal) };
             continue;
           }
-          if (completed) throw new RecoverySignInError();
+          // 再設定は済んだ。前と違うアカウントなら、その理由のまま返す（画面が［この端末から削除］を出す）。
+          if (completed) throw err instanceof AccountChangedError ? err : new RecoverySignInError();
           if (!(err instanceof ApiError) || err.status >= 500) throw new UserError(RECOVERY_OUTCOME_UNKNOWN);
           throw err;
         }
@@ -1241,7 +1263,6 @@ export class VaultSession {
     askSecretKey: AskSecretKey,
     deviceName = "WebUI",
     client: KeyringClient = keyringClient(),
-    confirmAccount: ConfirmAccount = refuseConfirmation,
   ): Promise<VaultSession> {
     await loadWasm();
     const { challenge_id, options } = await api.passkeyUnlockOptions();
@@ -1276,7 +1297,7 @@ export class VaultSession {
         result.prf_account_key_id,
         result.prf_wrapped_account_key,
       );
-      account = await resolveAccount(api, result.email, confirmAccount);
+      account = await resolveAccount(api, result.email);
       const state = await readMasterState(api);
       // PRF で開いた Account Key が、アカウントの今の Account Key か。
       if (state.account === null || state.account.id !== result.prf_account_key_id) {

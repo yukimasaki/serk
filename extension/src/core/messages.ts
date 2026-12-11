@@ -7,8 +7,6 @@
  * content script にだけ渡す（`core/autofill`）。
  */
 
-import type { AccountConfirmation } from "@web/vault/accountRecords";
-
 export type LoginRequest = {
   type: "login";
   serverUrl: string;
@@ -33,8 +31,8 @@ export type Request =
   /** 承認を待つのをやめる。 */
   | { type: "cancelApproval" }
   | { type: "cancelSelect" }
-  /** 同期を始める前の確かめ（ADR 0016 の 3-3、`View.accountConfirm`）に答える。 */
-  | { type: "confirmAccount"; answer: boolean }
+  /** 前と違うアカウントで止めたとき（`View.accountChanged`）、前のアカウントの記録をこの拡張から消す。 */
+  | { type: "forgetChangedAccount" }
   | { type: "unlock"; password: string; secretKey: string | null }
   /** 常駐エージェント（Windows Hello）でロックを解除する（ADR 0014 の 6）。 */
   | { type: "unlockAgent" }
@@ -121,8 +119,11 @@ export type View = {
    * 見比べてもらう（#135）。求めていなければ `null`。
    */
   agentFingerprint: string | null;
-  /** 同期を始める前の確かめ（ADR 0016 の 3-3）を待っていれば、その種類と問い。 */
-  accountConfirm: { kind: AccountConfirmation; title: string } | null;
+  /**
+   * 前にログインしたアカウントと違うので、ログインを止めた（ADR 0016 の 3-3 の `changed`）。そのメールアドレス。
+   * ポップアップは文と［この端末から削除］（`forgetChangedAccount`）を出す。
+   */
+  accountChanged: { email: string } | null;
 };
 
 export type Response =
@@ -156,6 +157,7 @@ export function parseRequest(value: unknown): Request | null {
     case "lock":
     case "sync":
     case "logout":
+    case "forgetChangedAccount":
       return { type: r.type };
     case "login":
       if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
@@ -164,9 +166,6 @@ export function parseRequest(value: unknown): Request | null {
     case "recoveryLogin":
       if (!str(r.code)) return null;
       return { type: "recoveryLogin", code: r.code as string };
-    case "confirmAccount":
-      if (typeof r.answer !== "boolean") return null;
-      return { type: "confirmAccount", answer: r.answer };
     case "select":
       if (!Array.isArray(r.vaultIds) || !r.vaultIds.every(str)) return null;
       return { type: "select", vaultIds: r.vaultIds as string[] };
