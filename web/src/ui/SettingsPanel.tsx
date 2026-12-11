@@ -13,6 +13,7 @@ import { RecoveryKeySettings } from "./RecoveryKeySettings";
 import { PrintCancelledError } from "./EmergencyKit";
 import { PaneTopBar } from "./ItemDetail";
 import { PasskeySettings } from "./PasskeySettings";
+import { SessionSettings } from "./SessionSettings";
 
 function minutesLabel(m: number): string {
   return m % 60 === 0 ? `${m / 60} 時間` : `${m} 分`;
@@ -169,6 +170,7 @@ export function SettingsPanel({
             focus={focusPasskeys}
           />
         )}
+        <SessionSettings api={session.api} />
         <SettingsRow label="ライセンス">
           {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
           <a
