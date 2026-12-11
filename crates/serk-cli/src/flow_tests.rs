@@ -2349,6 +2349,107 @@ fn vault_marks_are_set_and_cleared_through_the_metadata() {
     assert!(items::vault_edit(&ctx, "dev", Some("production"), None).is_err());
 }
 
+#[test]
+fn vault_edit_uses_only_the_target_agent_key_and_refreshes_sealed_names_and_marks() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let mut f = Fixture::new(Mode::Keyring);
+    let target = f.create_vault("dev");
+    let other = f.create_vault("other");
+    let fake = f.use_fake_agent();
+    let mut account = f.home.account().unwrap();
+    let config = account.agent.as_mut().unwrap();
+    let other_stored = config.stored[&other].clone();
+    config.sealed_vault_names = Some("sealed".into());
+    // 古い控えで対象だけを編集しても、別 Vault の印を「高機密ではない」と推測しない。
+    config.sealed_marks = false;
+    f.home.save_account(&account).unwrap();
+    fake.set_plaintext(
+        crate::keys::SEALED_VAULT_NAMES,
+        &serde_json::to_vec(&serde_json::json!({
+            (&target): "dev",
+            (&other): "other",
+        }))
+        .unwrap(),
+    );
+
+    let before = f.server_state().vaults[&target].clone();
+    let vault_key = crate::keys::unwrap_vault_key_unchecked(&f.master, &before).unwrap();
+    let before_meta = crate::keys::decrypt_vault_meta(&vault_key, &before).unwrap();
+    fake.set_plaintext("", &serde_json::to_vec(&before_meta).unwrap());
+    let mut expected = before_meta;
+    "renamed".clone_into(&mut expected.name);
+    expected.sensitive = true;
+    let env = serk_core::encrypt_vault_metadata(&vault_key, &target, &expected).unwrap();
+    std::fs::write(fake.dir.join("vault-edit-envelope"), env.to_string()).unwrap();
+
+    let prompt = Scripted::new(&[]);
+    let ctx = f.ctx(prompt.clone());
+    fake.flag("old", true);
+    let err = items::vault_edit(&ctx, &target, None, Some(true)).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<crate::agent::AgentError>(),
+        Some(crate::agent::AgentError::Unsupported("Vault の編集"))
+    ));
+    assert_eq!(f.server_state().vaults[&target], before);
+    fake.flag("old", false);
+
+    fake.fail("user", "encrypt", Some("denied"));
+    assert!(items::vault_edit(&ctx, "dev", Some("renamed"), Some(true)).is_err());
+    assert_eq!(f.server_state().vaults[&target], before);
+    fake.fail("user", "encrypt", None);
+
+    fake.flag("deny-vault-names", true);
+    let err = items::vault_edit(&ctx, "dev", Some("renamed"), Some(true)).unwrap_err();
+    assert!(format!("{err:#}").contains("名前と高機密の印を保存できませんでした"));
+    let sent: serk_core::VaultMetadata = serde_json::from_slice(
+        &STANDARD
+            .decode(std::fs::read(fake.dir.join("vault-edit-plaintext")).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sent, expected);
+    let after = f.server_state().vaults[&target].clone();
+    assert_eq!(after.wrapped_key, before.wrapped_key);
+    assert_eq!(after.key_epoch, before.key_epoch);
+    assert_eq!(
+        crate::keys::decrypt_vault_meta(&vault_key, &after).unwrap(),
+        expected
+    );
+
+    // サーバでの変更を繰り返さず、保存できなかった端末の控えだけを復旧する。
+    let account = f.home.account().unwrap();
+    assert!(account.agent.as_ref().unwrap().stored[&target].matches(&before));
+    fake.flag("deny-vault-names", false);
+    fake.set_plaintext("", &serde_json::to_vec(&expected).unwrap());
+    items::vault_edit(&ctx, &target, Some("renamed"), Some(true)).unwrap();
+    assert_eq!(f.server_state().vaults[&target].version, after.version);
+
+    let saved = f.home.account().unwrap().agent.unwrap();
+    assert!(saved.stored[&target].matches(&after));
+    assert_eq!(saved.stored[&other], other_stored);
+    assert!(!saved.sealed_marks);
+    let (_, store) = items::open_store(&ctx).unwrap();
+    assert_eq!(store.vault(Some("renamed")).unwrap().id, target);
+    assert_eq!(store.keys().vault_sensitive(&after).unwrap(), Some(true));
+    let other = store.vault(Some("other")).unwrap();
+    assert_eq!(store.keys().vault_sensitive(&other).unwrap(), None);
+    drop(store);
+
+    assert!(prompt.asked.borrow().is_empty());
+    let log = fake.log();
+    assert!(
+        !log.iter()
+            .any(|line| line.starts_with("store_key") || line == "decrypt secret-key")
+    );
+    let target_key = crate::keys::vault_key_id(&account.tag, &before);
+    let device_key = crate::keys::device_key_id(&account.tag);
+    for line in fake.key_log() {
+        let (_, key) = line.split_once(' ').unwrap();
+        assert!(key == target_key || key == device_key, "{line}");
+    }
+}
+
 /// #125：エージェントの方式では、印を Vault の名前の一覧と同じ封印から読む。印のキーの無い一覧
 /// （印を足す前の CLI が封印したもの）と、控えたあとに変わった Vault では、印は分からない。
 #[test]
