@@ -217,12 +217,44 @@ pub async fn lookup(
     }))
 }
 
+/// 無効な要求が、有効な承認の試行枠を消費しないようにする。
+async fn reject_approval<T>(
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    state: &AppState,
+    source: &ClientSource,
+    error: ApiError,
+) -> ApiResult<T> {
+    reserve(
+        &mut tx,
+        "invalid_approval",
+        source,
+        state.settings.approval_lookup_failures_per_minute,
+        state.settings.approval_lookup_failures_per_source,
+    )
+    .await?;
+    tx.commit().await?;
+    Err(error)
+}
+
 pub async fn options(
     State(state): State<AppState>,
     source: ClientSource,
     SecretJson(req): SecretJson<ApprovalOptionsRequest>,
 ) -> ApiResult<Json<OptionsResponse>> {
     let mut tx = db::begin_write(&state.pool).await?;
+    let token = token_hash(&req.approval_token);
+    let now = now_ms();
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM cli_approval_requests
+         WHERE approval_token_hash = ? AND expires_at > ? AND user_id IS NULL",
+    )
+    .bind(&token)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = id else {
+        return reject_approval(tx, &state, &source, ApiError::NotFound).await;
+    };
     reserve(
         &mut tx,
         "options",
@@ -231,22 +263,16 @@ pub async fn options(
         START_SOURCE_LIMIT,
     )
     .await?;
-    tx.commit().await?;
     let (options, auth) = challenge(&state)?;
-    let now = now_ms();
-    let res = sqlx::query(
-        "UPDATE cli_approval_requests SET challenge_state = ?, challenge_expires_at = ?
-         WHERE approval_token_hash = ? AND expires_at > ? AND user_id IS NULL",
+    sqlx::query(
+        "UPDATE cli_approval_requests SET challenge_state = ?, challenge_expires_at = ? WHERE id = ?",
     )
     .bind(auth)
     .bind(now.saturating_add(ttl_ms(state.settings.webauthn_challenge_ttl)))
-    .bind(token_hash(&req.approval_token))
-    .bind(now)
-    .execute(&state.pool)
+    .bind(id)
+    .execute(&mut *tx)
     .await?;
-    if res.rows_affected() != 1 {
-        return Err(ApiError::NotFound);
-    }
+    tx.commit().await?;
     Ok(Json(OptionsResponse { options }))
 }
 
@@ -265,6 +291,7 @@ struct CredentialRow {
     id: i64,
     user_id: i64,
     passkey: String,
+    prf_enabled_at: Option<i64>,
     auth_epoch: i64,
     email: String,
 }
@@ -287,14 +314,6 @@ pub async fn approve(
     let webauthn = webauthn(&state)?;
     let token = token_hash(&req.approval_token);
     let mut tx = db::begin_write(&state.pool).await?;
-    reserve(
-        &mut tx,
-        "approve",
-        &source,
-        state.settings.passkey_unlock_failures_per_minute,
-        state.settings.passkey_unlock_failures_per_credential,
-    )
-    .await?;
     let now = now_ms();
     let pending: Option<ConfirmationRow> = sqlx::query_as(
         "SELECT id, user_code_hash, expected_email_hash, device_name, challenge_state, challenge_expires_at
@@ -305,23 +324,40 @@ pub async fn approve(
     .fetch_optional(&mut *tx)
     .await?;
     let Some(pending) = pending else {
-        tx.commit().await?;
-        return Err(ApiError::NotFound);
+        return reject_approval(tx, &state, &source, ApiError::NotFound).await;
     };
     let confirmed = normalize_code(&req.user_code, CODE_LEN)
         .is_some_and(|code| user_code_hash(&code) == pending.user_code_hash);
     if !confirmed || req.confirmed_device_name != pending.device_name {
-        tx.commit().await?;
-        return Err(ApiError::Forbidden("cli_approval_confirmation_mismatch"));
+        return reject_approval(
+            tx,
+            &state,
+            &source,
+            ApiError::Forbidden("cli_approval_confirmation_mismatch"),
+        )
+        .await;
     }
     let Some(auth) = pending.challenge_state.filter(|_| {
         pending
             .challenge_expires_at
             .is_some_and(|expires| expires > now)
     }) else {
-        tx.commit().await?;
-        return Err(ApiError::BadRequest("invalid_challenge"));
+        return reject_approval(
+            tx,
+            &state,
+            &source,
+            ApiError::BadRequest("invalid_challenge"),
+        )
+        .await;
     };
+    reserve(
+        &mut tx,
+        "approve",
+        &source,
+        state.settings.passkey_unlock_failures_per_minute,
+        state.settings.passkey_unlock_failures_per_credential,
+    )
+    .await?;
     let id = pending.id;
     // challenge を使えるのはこの要求だけ。後続の照会が approval token を変えたら承認できない。
     sqlx::query("UPDATE cli_approval_requests SET challenge_state = NULL, challenge_expires_at = NULL WHERE id = ?")
@@ -334,7 +370,7 @@ pub async fn approve(
         .identify_discoverable_authentication(&req.credential)
         .map_err(|_| ApiError::Unauthorized)?;
     let found: CredentialRow = sqlx::query_as(
-        "SELECT c.id, c.user_id, c.passkey, u.auth_epoch, u.email
+        "SELECT c.id, c.user_id, c.passkey, c.prf_enabled_at, u.auth_epoch, u.email
          FROM webauthn_credentials c JOIN users u ON u.id = c.user_id
          WHERE u.webauthn_user_handle = ? AND c.credential_id = ?
            AND u.key_hierarchy = 2 AND u.pending_account_key_id IS NULL",
@@ -368,6 +404,7 @@ pub async fn approve(
          WHERE id = ? AND approval_token_hash = ? AND expires_at > ? AND user_id IS NULL
            AND EXISTS (SELECT 1 FROM users u JOIN webauthn_credentials c ON c.user_id = u.id
                        WHERE u.id = ? AND c.id = ? AND u.auth_epoch = ? AND u.email = ?
+                         AND c.prf_enabled_at IS ?
                          AND u.key_hierarchy = 2 AND u.pending_account_key_id IS NULL)",
     )
     .bind(found.user_id)
@@ -380,6 +417,7 @@ pub async fn approve(
     .bind(found.id)
     .bind(found.auth_epoch)
     .bind(&found.email)
+    .bind(found.prf_enabled_at)
     .execute(&mut *tx)
     .await?;
     if res.rows_affected() != 1 {

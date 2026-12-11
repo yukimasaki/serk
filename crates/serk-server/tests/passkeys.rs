@@ -2368,6 +2368,7 @@ async fn cli_approval_app() -> TestApp {
     app_with(Settings {
         key_hierarchy_v2: true,
         pending_login_poll_interval: Duration::ZERO,
+        passkey_unlock_failures_per_minute: 1,
         ..Settings::for_tests()
     })
     .await
@@ -2426,6 +2427,12 @@ async fn cli_approval_issues_one_session_after_endpoint_confirmation_and_passkey
     );
     let body = cli_approval_proof(&app, &pending, &mut key, credential).await;
     let approve_path = "/api/v1/auth/cli-approval/approve";
+    let mut invalid_token = body.clone();
+    invalid_token["approval_token"] = json!("unknown");
+    assert_eq!(
+        anon(&app, approve_path, invalid_token).await.status,
+        StatusCode::NOT_FOUND
+    );
     for (field, wrong) in [
         ("user_code", json!("1234")),
         ("confirmed_device_name", json!("other CLI")),
@@ -2536,6 +2543,29 @@ async fn cli_approval_issues_one_session_after_endpoint_confirmation_and_passkey
         )
         .await;
     assert_eq!(written.status, StatusCode::CREATED, "{}", written.raw);
+    let update = "/api/v1/vaults/cli-written";
+    let (status, raw) = send_raw(
+        &app,
+        token,
+        Method::PATCH,
+        update,
+        Some(json!({
+            "wrapped_key": PRF_WRAP, "key_epoch": 1, "key_hierarchy": 2, "account_key_id": AK_ID,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{raw}");
+    assert!(raw.contains("step_up_required"), "{raw}");
+    let (status, raw) = send_raw(
+        &app,
+        token,
+        Method::PATCH,
+        update,
+        Some(json!({"encrypted_metadata": PRF_WRAP, "key_epoch": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+
     // ソフトデリートは step-up を求めず、対象の有無を確認する段まで進む。
     let (status, raw) = send_raw(
         &app,
@@ -2665,4 +2695,32 @@ async fn cli_approval_never_issues_a_session_for_a_different_email() {
     .await;
     assert_eq!(poll.status, StatusCode::ACCEPTED);
     assert!(poll.body.get("access_token").is_none());
+}
+
+#[tokio::test]
+async fn cli_approval_prf_disable_removes_an_already_approved_request() {
+    let app = prf_app().await;
+    let (owner, web, mut key, credential) = prf_account(&app, "cli-prf@example.com").await;
+    let enabled = enable_prf(&app, &web, credential, &mut key).await;
+    assert_eq!(enabled.status, StatusCode::NO_CONTENT, "{}", enabled.raw);
+    let request = start_cli_approval(&app, &owner.email).await;
+    let proof = cli_approval_proof(&app, &request, &mut key, credential).await;
+    let approved = anon(&app, "/api/v1/auth/cli-approval/approve", proof).await;
+    assert_eq!(approved.status, StatusCode::NO_CONTENT, "{}", approved.raw);
+    let disabled = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/account/passkeys/{credential}/prf"),
+            Some(&web),
+            None,
+        )
+        .await;
+    assert_eq!(disabled.status, StatusCode::NO_CONTENT, "{}", disabled.raw);
+    let rejected = anon(
+        &app,
+        "/api/v1/auth/cli-approval/poll",
+        pending_ref(&request),
+    )
+    .await;
+    assert_eq!(rejected.status, StatusCode::GONE, "{}", rejected.raw);
 }

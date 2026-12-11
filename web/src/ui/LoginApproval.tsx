@@ -4,7 +4,7 @@ import { TextField } from "@/components/m3e/text-field";
 import { ApiClient, ApiError, type ApprovalLookup } from "../api/client";
 import { normalizeDeviceName } from "../lib/deviceName";
 import { formatTime } from "../lib/format";
-import { PasskeyCancelledError, getPasskey, type ServerRequestOptions } from "../lib/webauthn";
+import { PasskeyCancelledError, PasskeyUnsupportedError, getPasskey, type ServerRequestOptions } from "../lib/webauthn";
 import { describeAuthError } from "../vault/session";
 import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
 
@@ -110,6 +110,8 @@ export function LoginApproval({
       if (expired(err)) restart();
       else if (err instanceof ApiError && err.code === "cli_approval_confirmation_mismatch") {
         setError("端末名とコードが一致するか確認してください。");
+      } else if (cli && (err instanceof PasskeyCancelledError || err instanceof PasskeyUnsupportedError)) {
+        setError("パスキーが表示されない場合は、CLI でパスワードを使ってログインしてください。");
       } else if (cli && err instanceof ApiError && err.status === 401) {
         setError("パスキーを確認できませんでした。");
       } else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));

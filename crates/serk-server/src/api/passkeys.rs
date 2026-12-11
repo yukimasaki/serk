@@ -856,6 +856,11 @@ pub(crate) async fn revoke_sessions_of_credential(
         .bind(credential_row_id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM cli_approval_requests WHERE user_id = ? AND credential_id = ?")
+        .bind(user_id)
+        .bind(credential_row_id)
+        .execute(&mut *tx)
+        .await?;
     Ok(())
 }
 

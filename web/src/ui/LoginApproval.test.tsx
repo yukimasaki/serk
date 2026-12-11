@@ -149,6 +149,22 @@ describe("LoginApproval", () => {
     );
   });
 
+  it("検出可能なパスキーを使えない場合は CLI でのパスワードログインを案内する", async () => {
+    const api = {
+      cliApprovalLookup: vi.fn(async () => lookup),
+      approveCli: vi.fn(async () => undefined),
+    };
+    get.mockRejectedValueOnce(new DOMException("No credential", "NotAllowedError"));
+    render(<LoginApproval api={api as unknown as ApiClient} initialCode="ABCD-EFGH" cli />);
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    const approve = await screen.findByRole("button", { name: "パスキーで承認" });
+    fireEvent.change(screen.getByLabelText("CLI に表示された端末名"), { target: { value: lookup.device_name } });
+    fireEvent.change(screen.getByLabelText("CLI に表示されたコード"), { target: { value: "ABCD-EFGH" } });
+    fireEvent.click(approve);
+    expect(await screen.findByText(/CLI でパスワードを使ってログイン/)).toBeInTheDocument();
+    expect(api.approveCli).not.toHaveBeenCalled();
+  });
+
   it("拒否する", async () => {
     const api = fakeApi();
     open(api);
