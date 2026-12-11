@@ -1260,7 +1260,7 @@ pub(crate) async fn account_identity(
         db::backfill_public_ids(&state.pool, &state.server_secret).await?;
         (public_id, email, generation) = read().await?;
     }
-    let public_id = public_id.ok_or(ApiError::internal("public_id がありません"))?;
+    let public_id = public_id.ok_or_else(|| ApiError::internal("public_id がありません"))?;
     Ok((
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_id),
         email,

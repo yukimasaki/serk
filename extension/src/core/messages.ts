@@ -24,6 +24,7 @@ export type LoginRequest = {
 
 export type Request =
   | { type: "getState" }
+  | { type: "acknowledgeRecoveryNotice"; id: string }
   | LoginRequest
   | { type: "select"; vaultIds: string[] }
   /** 2 段階認証の承認の画面を、もう一度タブで開く（ADR 0015 の 3-2）。 */
@@ -109,6 +110,7 @@ export type View = {
   vaults: VaultView[];
   items: ItemView[];
   notices: string[];
+  recoveryNotice: { id: string; text: string } | null;
   syncing: boolean;
   /** 最後に求めたタブの候補。 */
   matches: MatchView[];
@@ -126,7 +128,7 @@ export type View = {
 };
 
 export type Response =
-  | { ok: true; view: View; message?: string; done?: boolean }
+  | { ok: true; view: View; message?: string; done?: boolean; acknowledgedRecoveryNotice?: boolean }
   | { ok: false; error: string; view: View };
 
 /** メッセージの送り手が、この拡張のページ（ポップアップ）か。 */
@@ -161,6 +163,9 @@ export function parseRequest(value: unknown): Request | null {
       if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
       if (typeof r.storeSecretKey !== "boolean" || typeof r.reselect !== "boolean") return null;
       return r as unknown as LoginRequest;
+    case "acknowledgeRecoveryNotice":
+      if (typeof r.id !== "string" || r.id.length === 0) return null;
+      return { type: "acknowledgeRecoveryNotice", id: r.id };
     case "recoveryLogin":
       if (!str(r.code)) return null;
       return { type: "recoveryLogin", code: r.code as string };

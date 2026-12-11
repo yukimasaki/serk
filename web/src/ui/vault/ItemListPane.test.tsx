@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ItemEntry } from "../../vault/session";
 import { emptyPayload } from "../../vault/types";
@@ -61,6 +61,26 @@ function renderPane(over: Partial<Parameters<typeof ItemListPane>[0]> = {}) {
   render(<ItemListPane {...props} />);
   return props;
 }
+
+describe("ItemListPane の列とタグ", () => {
+  it("一覧の列を表示し、すべてのアイテムの表示では Vault 列を含む", () => {
+    renderPane({ showVault: true });
+    const headings = within(screen.getByRole("group", { name: "列の見出し" }));
+    for (const label of ["種類", "タイトル", "Vault", "タグ", "更新日"]) {
+      expect(headings.getByText(label)).toBeVisible();
+    }
+  });
+
+  it("タグを別々のチップにし、長いタグは省略して全文を参照できる", () => {
+    const grapheme = "👩‍💻";
+    const longTag = grapheme.repeat(17);
+    const item = items[0]!;
+    renderPane({ items: [{ ...item, payload: { ...item.payload!, tags: ["db", longTag] } }] });
+    expect(screen.getByTitle("db")).toHaveTextContent(/^db$/);
+    expect(screen.getByTitle(longTag)).toHaveTextContent(`${grapheme.repeat(16)}…`);
+    expect(screen.getByRole("button", { name: "A" })).toHaveAccessibleDescription(new RegExp(longTag));
+  });
+});
 
 describe("ItemListPane のキーボード操作", () => {
   it("/ で検索へ、検索の ↓ で一覧へ、↑↓ で行を移り、先頭の ↑ で検索に戻る", () => {

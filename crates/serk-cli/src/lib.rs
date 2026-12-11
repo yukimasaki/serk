@@ -379,6 +379,9 @@ pub enum ImportCommand {
     OnePassword {
         /// 1Password の書き出し（.1pux）。省略すると `op`（1Password CLI）から読む。
         file: Option<PathBuf>,
+        /// 呼ぶ 1Password CLI。省略すると PATH の `op`、`op.exe`（WSL では `op.exe` が先）。
+        #[arg(long, value_name = "パス", conflicts_with = "file")]
+        op: Option<PathBuf>,
         /// 保管庫ごとのアイテム数と、取り込めない種類の数を出す（取り込まない）。
         #[arg(long, conflicts_with_all = ["map", "ref_map"])]
         list: bool,
@@ -643,6 +646,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }) => import::bitwarden(&ctx, &file, vault.as_deref(), default_match)?,
         Command::Import(ImportCommand::OnePassword {
             file,
+            op,
             list,
             map,
             ref_map,
@@ -650,6 +654,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }) => import::onepassword::onepassword(
             &ctx,
             file.as_deref(),
+            op.as_deref(),
             list,
             &map,
             ref_map.as_deref(),
