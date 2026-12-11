@@ -1,6 +1,7 @@
 //! `/api/v1` 配下の JSON API。
 
 pub mod account;
+pub(crate) mod account_encryption;
 pub mod account_key;
 pub mod auth;
 pub mod invites;
@@ -58,6 +59,10 @@ pub fn router() -> Router<AppState> {
             post(account::stage_key_hierarchy_vaults)
                 .delete(account::clear_key_hierarchy_staged_vaults)
                 .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
+            "/account/encryption-key",
+            get(account_encryption::get).put(account_encryption::put),
         )
         .route(
             "/account/account-key/rotation",

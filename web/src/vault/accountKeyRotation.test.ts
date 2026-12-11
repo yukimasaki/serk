@@ -20,7 +20,6 @@ import {
   newSecretKey,
   registerAccount,
   type AccountKeyRotationProgress,
-  type ConfirmAccount,
   type StepUp,
 } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
@@ -52,9 +51,8 @@ function payload(title: string): ItemPayload {
   };
 }
 
-const accept: ConfirmAccount = async () => true;
 const login = (secretKey: string) =>
-  VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, undefined, undefined, undefined, accept);
+  VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
 const requests = (method: string, path: string | RegExp) =>
   server.requests.filter(
     (r) => r.method === method && (typeof path === "string" ? r.path === `/api/v1${path}` : path.test(r.path)),
@@ -577,7 +575,6 @@ describe("版 2 への自動の切り替えと step-up", () => {
       undefined,
       undefined,
       (pending) => api.recoveryLogin(pending, "c1"),
-      accept,
     );
     expect(requests("POST", "/account/key-hierarchy")).toHaveLength(1);
     expect(server.requests.some((r) => r.path.includes("/account/step-up"))).toBe(false);
