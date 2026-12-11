@@ -3499,8 +3499,8 @@ mod tests {
         let write =
             r#"{"v":2,"cmd":"authorize","vault_id":"prod","operation":"write","grant_secs":60}"#;
         assert_eq!(
-            f.approved(read, key(), "grant:60")["result"]["via"],
-            "grant"
+            f.approved(read, key(), "grant:60")["result"]["grant_expires_in_secs"],
+            60
         );
         let pending_write = f.challenge(write);
 
