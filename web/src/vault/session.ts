@@ -1,5 +1,8 @@
 import { localCheckpointTransport } from "../lib/creatorCheckpointTransfer";
-import { readLocalPairing, saveLocalPairing, type LocalTransferOffer, type LocalTransferScope } from "./localTransfer";
+import {
+  readLocalPairing, readLocalPairingDraft, saveLocalPairing, saveLocalPairingDraft,
+  type LocalTransferOffer, type LocalTransferScope,
+} from "./localTransfer";
 /**
  * ログインしているあいだの、鍵・同期・暗号化・編集をまとめるセッション。
  *
@@ -1465,7 +1468,14 @@ export class VaultSession {
 
   async prepareLocalPairing(): Promise<{ code: string; sealed: string }> {
     const { keyring, accountId } = this.localTransferAccount();
-    return keyring.prepareLocalPairing(window.location.origin, accountId);
+    const origin = window.location.origin;
+    const sealed = readLocalPairing(accountId) ?? readLocalPairingDraft(accountId);
+    const draft = sealed === null
+      ? await keyring.prepareLocalPairing(origin, accountId)
+      : { code: await keyring.resumeLocalPairing(origin, accountId, sealed), sealed };
+    if (keyring !== this.keyring) throw new UserError("登録中にロックされました。");
+    saveLocalPairingDraft(accountId, draft.sealed);
+    return draft;
   }
 
   async saveLocalPairing(sealed: string, receipt: string): Promise<void> {

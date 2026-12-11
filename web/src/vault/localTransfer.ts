@@ -31,4 +31,18 @@ export function readLocalPairing(accountId: string): string | null {
 
 export function saveLocalPairing(accountId: string, sealed: string): void {
   localStorage.setItem(pairingStorageKey(accountId), sealed);
+  clearLocalPairingDraft(accountId);
+}
+
+
+export function readLocalPairingDraft(accountId: string): string | null {
+  return localStorage.getItem(pairingStorageKey(accountId) + ".draft");
+}
+
+export function saveLocalPairingDraft(accountId: string, sealed: string): void {
+  localStorage.setItem(pairingStorageKey(accountId) + ".draft", sealed);
+}
+
+export function clearLocalPairingDraft(accountId: string): void {
+  localStorage.removeItem(pairingStorageKey(accountId) + ".draft");
 }

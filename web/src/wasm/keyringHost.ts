@@ -172,6 +172,15 @@ export class KeyringHost {
         const [code, sealed] = readJsonAndWipe<[string, string]>(this.keyring(handle).prepare_local_pairing(origin, accountId));
         return { code, sealed };
       }
+      case "resume_local_pairing": {
+        const [origin, accountId, sealed] = args as [string, string, string];
+        const value = this.keyring(handle).resume_local_pairing(origin, accountId, sealed);
+        try {
+          return new TextDecoder().decode(value);
+        } finally {
+          value.fill(0);
+        }
+      }
       case "verify_local_pairing": {
         const [origin, accountId, sealed, receipt] = args as [string, string, string, string];
         return this.keyring(handle).verify_local_pairing(origin, accountId, sealed, receipt);

@@ -325,6 +325,17 @@ impl Keyring {
         Ok(Uint8Array::from(bytes.as_slice()))
     }
 
+    /// 途中で閉じた初回登録を、同じペアリングコードで再開する。
+    pub fn resume_local_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+        sealed: &str,
+    ) -> Result<Uint8Array, JsError> {
+        let code = self.web_pairing(origin, account_id, sealed)?.code();
+        Ok(Uint8Array::from(code.as_bytes()))
+    }
+
     pub fn verify_local_pairing(
         &self,
         origin: &str,
