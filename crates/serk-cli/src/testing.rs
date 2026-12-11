@@ -705,7 +705,17 @@ while IFS= read -r line; do
         printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"not_found","message":"x"}}}}\n' "$id"
       fi ;;
     encrypt)
-      printf '{{"v":1,"id":%s,"ok":true,"result":{{"envelope":"sealed"}}}}\n' "$id" ;;
+      envelope=sealed
+      if [ -f '{d}/vault-edit-envelope' ]; then
+        plaintext=$(printf '%s' "$line" | sed -n 's/.*"plaintext":"\([^"]*\)".*/\1/p')
+        if [ "$item" = vault-names ]; then
+          printf '%s' "$plaintext" > '{d}/pt-vault-names'
+        elif [ -z "$item" ]; then
+          printf '%s' "$plaintext" > '{d}/vault-edit-plaintext'
+          envelope=$(cat '{d}/vault-edit-envelope')
+        fi
+      fi
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"envelope":"%s"}}}}\n' "$id" "$envelope" ;;
     set_policy)
       printf '%s\n' "$line" > '{d}/set-policy-req'
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"policy_version":2}}}}\n' "$id" ;;

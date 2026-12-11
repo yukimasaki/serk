@@ -5,10 +5,9 @@
 //! - [`Keys::Agent`]（WSL2）：Vault Key は Windows のエージェントに預けてあり、このプロセスは
 //!   鍵を持たない。1 つずつのエンベロープの暗号化・復号をエージェントに頼む（承認はエージェントが出す）
 //!
-//! エージェントの方式では、Vault の名前（`vault-meta`）をエージェントで復号できない（受け付ける
-//! 種別がアイテムと履歴だけのため）。そこで、解錠のときに Master Key で名前を復号し、その一覧を
-//! エージェントの端末鍵（[`device_key_id`]）で暗号化して `account.json` に置く。Secret Key も
-//! 同じ端末鍵で暗号化して置く（新しい Vault の鍵を預けるときに、マスターパスワードだけで済むように）。
+//! Vault の名前と高機密の印は、一覧を端末鍵（[`device_key_id`]）で封印して `account.json` に置く。
+//! Vault の編集では預けた対象 Vault の鍵でメタデータを暗号化・復号し、一覧の対象 Vault だけを更新する。
+//! Secret Key も同じ端末鍵で封印する（新しい Vault の鍵を預けるときにマスターパスワードだけで済むように）。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -18,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::agent::{AgentError, Kind, Link};
 use crate::masterkdf::{Masters, WrapKey};
-use crate::state::{AgentConfig, CachedVault, Home, StoredVault};
+use crate::state::{Account, AgentConfig, CachedVault, Home, Mode, StoredVault};
 
 /// エージェントの端末鍵の `key_id`。
 pub fn device_key_id(tag: &str) -> String {
@@ -64,6 +63,11 @@ pub const SEALED_VAULT_NAMES: &str = "vault-names";
 /// 名前と同じ封印に入れるのは、端末鍵での復号（承認が要ることがある）を増やさないため。このキーが
 /// 無い一覧（印を足す前の CLI が封印したもの）では、印は分からないものとして扱う。
 pub const SEALED_MARKS_KEY: &str = "serk:sensitive";
+
+/// 印の一覧が無い旧形式では、編集した Vault の印だけを個別に控える。
+fn vault_mark_key(vault_id: &str) -> String {
+    format!("{SEALED_MARKS_KEY}:{vault_id}")
+}
 
 /// 鍵の持ち方。
 pub enum Keys {
@@ -435,6 +439,122 @@ impl AgentKeys {
         Ok(())
     }
 
+    /// Vault の版だけが変わっていても、同じ Vault Key ならメタデータを編集できる。
+    fn metadata_key_id(&mut self, vault: &CachedVault) -> anyhow::Result<String> {
+        self.check_epoch(vault)?;
+        anyhow::ensure!(
+            self.stored
+                .get(&vault.id)
+                .is_some_and(|stored| stored.same_key(vault)),
+            "Vault {} の現行の鍵がエージェントにありません。`serk unlock` で預け直してください",
+            vault.id
+        );
+        Ok(vault_key_id(&self.tag, vault))
+    }
+
+    pub fn decrypt_vault_metadata(
+        &mut self,
+        vault: &CachedVault,
+    ) -> anyhow::Result<serk_core::VaultMetadata> {
+        let key = self.metadata_key_id(vault)?;
+        let plaintext =
+            self.link
+                .decrypt(&key, "", Kind::VaultMetadata, &vault.encrypted_metadata)?;
+        serde_json::from_slice(plaintext.as_bytes())
+            .map_err(|_| anyhow::anyhow!("Vault のメタデータの形式が不正です"))
+    }
+
+    pub fn encrypt_vault_metadata(
+        &mut self,
+        vault: &CachedVault,
+        metadata: &serk_core::VaultMetadata,
+    ) -> anyhow::Result<String> {
+        let key = self.metadata_key_id(vault)?;
+        let json = serk_core::json::to_vec_zeroizing(metadata)
+            .map_err(|_| anyhow::anyhow!("Vault のメタデータを書き出せません"))?;
+        Ok(self.link.encrypt(&key, "", Kind::VaultMetadata, &json)?)
+    }
+
+    /// 承認を待つ間はアカウントをロックせず、保存時に読み取った控えと照合する。
+    pub fn remember_vault_metadata(
+        &mut self,
+        home: &Home,
+        account: &Account,
+        vault: &CachedVault,
+        metadata: &serk_core::VaultMetadata,
+    ) -> anyhow::Result<()> {
+        let config = |disk: &Account| -> anyhow::Result<()> {
+            disk.ensure_logged_in()?;
+            anyhow::ensure!(
+                disk.mode == Mode::Agent
+                    && disk.tag == account.tag
+                    && (disk.account_id == account.account_id || account.account_id.is_none()),
+                "ログイン先が変わりました"
+            );
+            Ok(())
+        };
+        for _ in 0..3 {
+            self.check_epoch(vault)?;
+            let disk = home.account()?;
+            config(&disk)?;
+            let before = disk.agent.context("エージェントの設定がありません")?;
+            let stored = before
+                .stored
+                .get(&vault.id)
+                .filter(|s| s.same_key(vault))
+                .context("エージェントに預けた鍵が変わりました")?;
+            if stored.version > vault.version {
+                return Ok(());
+            }
+            let mut names = self.read_names(before.sealed_vault_names.as_deref())?;
+            let mark = sensitive_mark(&names, &vault.id);
+            if stored.matches(vault)
+                && names.get(&vault.id) == Some(&metadata.name)
+                && mark == Some(metadata.sensitive)
+            {
+                return Ok(());
+            }
+            names.insert(vault.id.clone(), metadata.name.clone());
+            if let Some(marks) = names.get(SEALED_MARKS_KEY) {
+                let mut marks: BTreeSet<String> = marks
+                    .split(',')
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if metadata.sensitive {
+                    marks.insert(vault.id.clone());
+                } else {
+                    marks.remove(&vault.id);
+                }
+                add_marks_to_names(&mut names, &marks);
+            } else {
+                names.insert(vault_mark_key(&vault.id), metadata.sensitive.to_string());
+            }
+            let json = serk_core::json::to_vec_zeroizing(&names)
+                .map_err(|_| anyhow::anyhow!("Vault の名前の一覧を書き出せません"))?;
+            let sealed = seal(&mut self.link, &self.tag, SEALED_VAULT_NAMES, &json)?;
+            let saved = home.update_account(|disk| {
+                config(disk)?;
+                let current = disk
+                    .agent
+                    .as_mut()
+                    .context("エージェントの設定がありません")?;
+                if *current != before {
+                    return Ok(false);
+                }
+                current.sealed_vault_names = Some(sealed);
+                current
+                    .stored
+                    .insert(vault.id.clone(), StoredVault::of(vault));
+                Ok(true)
+            })?;
+            if saved.context("ログイン先が変わりました")? {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Vault の名前の一覧が同時に更新されました")
+    }
+
     /// 預けたときから世代・版が変わっていない Vault の名前。
     fn current_name(&mut self, vault: &CachedVault) -> anyhow::Result<Option<String>> {
         if !self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)) {
@@ -449,32 +569,33 @@ impl AgentKeys {
         if !self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)) {
             return Ok(None);
         }
-        Ok(self
-            .names()?
-            .get(SEALED_MARKS_KEY)
-            .map(|ids| ids.split(',').any(|id| id == vault.id)))
+        Ok(sensitive_mark(self.names()?, &vault.id))
+    }
+
+    fn read_names(&mut self, sealed: Option<&str>) -> anyhow::Result<BTreeMap<String, String>> {
+        let Some(sealed) = sealed else {
+            return Ok(BTreeMap::new());
+        };
+        let pt = unseal(&mut self.link, &self.tag, SEALED_VAULT_NAMES, sealed)?;
+        serde_json::from_slice(pt.as_bytes())
+            .map_err(|_| anyhow::anyhow!("Vault の名前の一覧の形式が不正です"))
     }
 
     fn names(&mut self) -> anyhow::Result<&BTreeMap<String, String>> {
         if self.names.is_none() {
-            let names = match &self.sealed_names {
-                Some(sealed) => {
-                    let pt = self.link.decrypt(
-                        &device_key_id(&self.tag),
-                        SEALED_VAULT_NAMES,
-                        Kind::Item(DEVICE_SEALED_REVISION),
-                        sealed,
-                    )?;
-                    serde_json::from_slice(pt.as_bytes())
-                        .map_err(|_| anyhow::anyhow!("Vault の名前の一覧の形式が不正です"))?
-                }
-                None => BTreeMap::new(),
-            };
-            self.names = Some(names);
+            let sealed = self.sealed_names.clone();
+            self.names = Some(self.read_names(sealed.as_deref())?);
         }
         self.names
             .as_ref()
             .context("Vault の名前の一覧を読めません")
+    }
+}
+
+fn sensitive_mark(names: &BTreeMap<String, String>, vault_id: &str) -> Option<bool> {
+    match names.get(SEALED_MARKS_KEY) {
+        Some(ids) => Some(ids.split(',').any(|id| id == vault_id)),
+        None => names.get(&vault_mark_key(vault_id))?.parse().ok(),
     }
 }
 

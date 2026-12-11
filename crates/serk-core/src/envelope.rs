@@ -143,6 +143,11 @@ impl Aad {
         }
     }
 
+    /// Vault のメタデータはアイテム ID も版番号も持たない。
+    pub fn vault_metadata(vault_id: &str) -> Self {
+        Self::new(vault_id, "", RecordKind::VaultMetadata)
+    }
+
     /// ラップ済みの Vault Key 用の AAD（`record_kind = vault-key` と鍵の世代 `key_epoch`）。
     ///
     /// 鍵の世代は Vault の作成で 1、ローテーションのたびに 1 増える（ADR 0013）。サーバが古い

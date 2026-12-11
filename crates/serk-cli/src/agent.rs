@@ -255,6 +255,8 @@ pub enum Kind {
     Item(u64),
     /// 履歴（`revision_number`）。
     History(u64),
+    /// Vault のメタデータ（アイテム ID と版番号は持たない）。
+    VaultMetadata,
 }
 
 #[derive(Serialize)]
@@ -360,6 +362,7 @@ impl<'a> Req<'a> {
         let (record_kind, revision) = match kind {
             Kind::Item(rev) => ("item", rev),
             Kind::History(rev) => ("history", rev),
+            Kind::VaultMetadata => ("vault_metadata", 0),
         };
         self.record_kind = Some(record_kind);
         self.revision = Some(revision);

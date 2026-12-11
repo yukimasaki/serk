@@ -442,7 +442,7 @@ fn default_true() -> bool {
 }
 
 /// エージェント連携の設定。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConfig {
     /// NTFS 上に置いたブリッジ（`serk-wsl-bridge.exe`）の、WSL から見たパス。
     pub bridge: PathBuf,

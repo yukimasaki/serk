@@ -129,6 +129,7 @@ pub enum RecordKind {
     #[default]
     Item,
     History,
+    VaultMetadata,
 }
 
 impl RecordKind {
@@ -138,6 +139,7 @@ impl RecordKind {
         match self {
             RecordKind::Item => serk_core::Aad::item(vault_id, item_id, revision),
             RecordKind::History => serk_core::Aad::revision(vault_id, item_id, revision),
+            RecordKind::VaultMetadata => serk_core::Aad::vault_metadata(vault_id),
         }
     }
 
@@ -145,6 +147,7 @@ impl RecordKind {
         match self {
             RecordKind::Item => "アイテム",
             RecordKind::History => "アイテムの履歴",
+            RecordKind::VaultMetadata => "メタデータ",
         }
     }
 }
@@ -1193,12 +1196,13 @@ impl Command {
             Command::Decrypt {
                 key_id,
                 item_id,
+                record_kind,
+                revision,
                 envelope,
                 ctx,
-                ..
             } => {
                 check_id("key_id", key_id)?;
-                check_item_id(item_id)?;
+                check_crypto_target(*record_kind, item_id, *revision)?;
                 if envelope.is_empty() || envelope.len() > MAX_ENVELOPE_LEN {
                     return Err(format!("envelope must be 1-{MAX_ENVELOPE_LEN} bytes"));
                 }
@@ -1207,12 +1211,13 @@ impl Command {
             Command::Encrypt {
                 key_id,
                 item_id,
+                record_kind,
+                revision,
                 plaintext,
                 ctx,
-                ..
             } => {
                 check_id("key_id", key_id)?;
-                check_item_id(item_id)?;
+                check_crypto_target(*record_kind, item_id, *revision)?;
                 if plaintext.expose().len() > base64_len(MAX_PLAINTEXT_LEN) {
                     return Err(format!(
                         "plaintext must be base64 of at most {MAX_PLAINTEXT_LEN} bytes"
@@ -1267,6 +1272,18 @@ fn check_item_id(s: &str) -> Result<(), String> {
         ))
     } else {
         Ok(())
+    }
+}
+
+fn check_crypto_target(kind: RecordKind, item_id: &str, revision: u64) -> Result<(), String> {
+    if kind == RecordKind::VaultMetadata {
+        if item_id.is_empty() && revision == 0 {
+            Ok(())
+        } else {
+            Err("vault_metadata requires an empty item_id and revision 0".to_owned())
+        }
+    } else {
+        check_item_id(item_id)
     }
 }
 
