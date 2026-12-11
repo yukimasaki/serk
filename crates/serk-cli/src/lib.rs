@@ -640,7 +640,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             account::register_creator(&ctx, initialize)?
         }
         Command::Account(AccountCommand::RegisterVaultCreator { initialize }) => {
-            account::register_vault_creator(&ctx, initialize)?
+            local_transfer::register_vault_creator(&ctx, initialize)?
         }
         Command::Account(AccountCommand::RevokeCreatorKey { signer_id }) => {
             account::revoke_creator(&ctx, &signer_id)?

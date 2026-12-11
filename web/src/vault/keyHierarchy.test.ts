@@ -2,6 +2,7 @@
  * 鍵の階層の版 2（ADR 0017 の 1・5）：WebUI が、Account Key を挟んだアカウントを開き、書き込みに版 2 の
  * 欄を付けること。版 2 への切り替えは別の端末（`upgradeAccountToV2`）が行う。
  */
+import { createHash, createHmac, generateKeyPairSync } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, ApiError, type CreatorRegistry, type MasterKdf } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
@@ -9,6 +10,7 @@ import { upgradeAccountToV2 } from "../test/keyHierarchy";
 import { addPublicVaultWrap } from "../test/publicVault";
 import { HIERARCHY_UNSUPPORTED, KEY_SETTINGS_ROLLED_BACK } from "./kdfState";
 import { KEY_SETTINGS_CHANGED, UserError, VaultSession, newSecretKey, registerAccount } from "./session";
+import type { LocalTransferOffer, LocalTransferScope } from "./localTransfer";
 import { emptyPayload, type ItemPayload } from "./types";
 
 const EMAIL = "user@example.com";
@@ -97,6 +99,88 @@ describe("鍵の階層の版 2", () => {
     await expect(next.prepareAccountEncryptionKey()).rejects.toThrow("公開鍵を確認できません");
     expect(put).toHaveBeenCalledTimes(1);
     await next.logout();
+  });
+
+  it("公開鍵ラップの Vault を新しい Account Key に移し、受取先と署名鍵一覧を切り替える", async () => {
+    server.accountApi = true;
+    const { secretKey, vaultId, itemId, accountKeyId } = await v2Account();
+    await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId);
+    const session = await login(secretKey);
+    await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
+    await session.continueAccountKeyRotation();
+    const vault = server.vaults.get(vaultId)!;
+    expect(vault.account_key_id).not.toBe(accountKeyId);
+    expect(vault.key_wrap_kind).toBe("symmetric");
+    expect(server.accountEncryption.get(EMAIL)).toMatchObject({
+      last_generation: 2, key: { generation: 2, account_key_id: vault.account_key_id },
+    });
+    expect(server.creatorRegistries.get(EMAIL)).toMatchObject({
+      account_key_id: vault.account_key_id, version: 1, signers: [],
+    });
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    await expect(session.prepareAccountEncryptionKey()).resolves.toMatchObject({ generation: 2 });
+    await expect(session.verifiedCreatorCheckpoint()).resolves.toMatchObject({ version: 1 });
+    await session.logout();
+  });
+
+  it("作り直しを始める操作では、以前の控えより新しい旧鍵の署名鍵一覧を採用しない", async () => {
+    server.accountApi = true;
+    const { secretKey, vaultId } = await v2Account();
+    const newer: CreatorRegistry[] = [];
+    await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId, newer);
+    const session = await login(secretKey);
+    server.creatorRegistries.set(EMAIL, newer[0]!);
+    await expect(session.beginAccountKeyRotation(PASSWORD, secretKey, []))
+      .rejects.toThrow("署名を確認できません");
+    expect(posts("/account/account-key/rotation")).toHaveLength(0);
+    await session.logout();
+  });
+
+  it("ログイン済みの鍵束はペアリングの照合を経た署名鍵だけを登録する", async () => {
+    server.accountApi = true;
+    const accountId = "AAAAAAAAAAAAAAAAAAAAAA";
+    const { secretKey, accountKeyId } = await v2Account(accountId);
+    const session = await VaultSession.login(
+      new ApiClient(), EMAIL, PASSWORD, secretKey, undefined, undefined, undefined, undefined, true,
+    );
+    const { code, sealed } = await session.prepareLocalPairing();
+    const origin = window.location.origin;
+    const mac = (domain: string, message: string) => {
+      const length = Buffer.alloc(8);
+      length.writeBigUInt64BE(BigInt(Buffer.byteLength(message)));
+      return createHmac("sha256", Buffer.from(code, "base64url"))
+        .update(domain).update(length).update(message).digest("base64url");
+    };
+    const serviceScope = JSON.stringify([origin, accountId]);
+    const slot = createHash("sha256").update(serviceScope).digest("base64url");
+    await session.saveLocalPairing(sealed, mac("serk/v1/web-local-paired\0", slot));
+    const signingKey = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x!;
+    const signerId = createHash("sha256").update(Buffer.from(signingKey, "base64url")).digest("hex").slice(0, 32);
+    const scope: LocalTransferScope = {
+      origin, account_id: accountId, account_key_id: accountKeyId,
+      subject: { purpose: "creator_registration", account_tag: "001122334455",
+        signer_id: signerId, service_id: "ab".repeat(16), public_key: signingKey, initialize: true },
+    };
+    const request = {
+      scope,
+      service_id: mac("serk/v1/web-local-service\0", serviceScope),
+      request_id: "AQEBAQEBAQEBAQEBAQEBAQ",
+      expires_at_ms: Date.now() + 60_000,
+      recipient: generateKeyPairSync("x25519").publicKey.export({ format: "jwk" }).x!,
+    };
+    const offer: LocalTransferOffer = {
+      request, authentication: mac("serk/v1/web-local-request\0", JSON.stringify(request)),
+    };
+    const sendMessage = vi.fn(async () => ({ ok: true, result: { stored: true } }));
+    vi.stubGlobal("chrome", { runtime: { sendMessage } });
+    await expect(session.registerLocalCreator({ ...offer, authentication: "A".repeat(43) })).rejects.toThrow();
+    expect(server.creatorRegistries.has(EMAIL)).toBe(false);
+    await session.registerLocalCreator(offer);
+    expect(server.creatorRegistries.get(EMAIL)?.signers).toEqual([{
+      signer_id: signerId, service_id: "ab".repeat(16), public_key: signingKey, revoked: false,
+    }]);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    await session.logout();
   });
 
   it("確認値のエクスポートは、ローカルの控えと一覧の MAC を検証できた場合だけ行う", async () => {

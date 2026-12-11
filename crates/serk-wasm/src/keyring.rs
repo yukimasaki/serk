@@ -326,6 +326,31 @@ impl Keyring {
     }
 
     /// 途中で閉じた初回登録を、同じペアリングコードで再開する。
+    pub fn rewrap_local_pairing_for_rotation(
+        &self,
+        origin: &str,
+        account_id: &str,
+        wrapped: &str,
+        expected: &str,
+    ) -> Result<String, JsError> {
+        let (current_id, current) = self.account_key()?;
+        let (next_id, next) = self
+            .next_account
+            .as_ref()
+            .filter(|(id, _)| id == expected)
+            .ok_or_else(locked)?;
+        let slot = pairing_slot(origin, account_id).map_err(to_js_error)?;
+        let aad = serk_core::Aad::new(&slot, current_id, serk_core::RecordKind::WebPairing);
+        let payload =
+            serk_core::decrypt(&current.as_symmetric_key(), &parse_envelope(wrapped)?, &aad)
+                .map_err(to_js_error)?;
+        let pairing = PairingKey::from_slice(payload.as_bytes()).map_err(to_js_error)?;
+        let aad = serk_core::Aad::new(slot, next_id, serk_core::RecordKind::WebPairing);
+        serk_core::encrypt(&next.as_symmetric_key(), pairing.as_bytes(), &aad)
+            .map(|sealed| sealed.to_string())
+            .map_err(to_js_error)
+    }
+
     pub fn resume_local_pairing(
         &self,
         origin: &str,
@@ -348,6 +373,80 @@ impl Keyring {
             .map_err(|_| JsError::new("Windows サービスの登録確認コードが一致しません"))
     }
 
+    /// 相互認証した登録要求が指定するサービスだけを、Account Key で認証した一覧に追加する。
+    pub fn prepare_local_creator_registry(
+        &self,
+        offer_json: &str,
+        expected_json: &str,
+        sealed: &str,
+        previous: Option<String>,
+        checkpoint: Option<String>,
+        now_ms: u64,
+    ) -> Result<String, JsError> {
+        use serk_core::creator::{CreatorRegistry, CreatorRegistryPin, CreatorSigner};
+        let malformed = || to_js_error(serk_core::Error::MalformedPayload);
+        let invalid = || to_js_error(serk_core::Error::Decryption);
+        let expected: Scope = serde_json::from_str(expected_json).map_err(|_| malformed())?;
+        let Subject::CreatorRegistration {
+            signer_id,
+            service_id,
+            public_key,
+            initialize,
+            ..
+        } = &expected.subject
+        else {
+            return Err(malformed());
+        };
+        self.verify_local_offer(offer_json, expected_json, sealed, now_ms)?;
+        let (id, key) = self.account_key()?;
+        if self.next_account.is_some() || *id != expected.account_key_id {
+            return Err(invalid());
+        }
+        let mut registry = match (previous, checkpoint) {
+            (Some(previous), Some(pin)) => {
+                let registry: CreatorRegistry =
+                    serde_json::from_str(&previous).map_err(|_| malformed())?;
+                let pin: CreatorRegistryPin =
+                    serde_json::from_str(&pin).map_err(|_| malformed())?;
+                registry
+                    .verify(key, &expected.account_id, id, &pin)
+                    .map_err(to_js_error)?;
+                registry
+            }
+            (None, None) if *initialize => CreatorRegistry {
+                account_id: expected.account_id.clone(),
+                account_key_id: id.clone(),
+                version: 0,
+                signers: Vec::new(),
+                mac: String::new(),
+            },
+            _ => return Err(invalid()),
+        };
+        let signer = CreatorSigner {
+            signer_id: signer_id.clone(),
+            service_id: service_id.clone(),
+            public_key: public_key.clone(),
+            revoked: false,
+        };
+        match registry
+            .signers
+            .iter()
+            .find(|entry| entry.signer_id == *signer_id)
+        {
+            Some(entry) if entry == &signer => {}
+            Some(_) => return Err(invalid()),
+            None => {
+                registry.signers.push(signer);
+                registry
+                    .signers
+                    .sort_by(|a, b| a.signer_id.cmp(&b.signer_id));
+                registry.version = registry.version.checked_add(1).ok_or_else(malformed)?;
+            }
+        }
+        let pin = registry.authenticate(key).map_err(to_js_error)?;
+        serde_json::to_string(&(registry, pin)).map_err(|_| malformed())
+    }
+
     /// WebUI が検証済みの確認値を、確認値専用の要求に応じて封じる。
     pub fn seal_local_checkpoint(
         &self,
@@ -361,7 +460,7 @@ impl Keyring {
             .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
         let scope: Scope = serde_json::from_str(expected_json)
             .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
-        if scope.subject != Subject::CreatorCheckpoint {
+        if !scope.subject.is_creator_transfer() {
             return Err(JsError::new("確認値の登録要求が必要です"));
         }
         let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
@@ -792,6 +891,26 @@ impl Keyring {
         binding: &AccountEncryptionBinding,
     ) -> Result<AccountEncryptionKeyRecord, JsError> {
         let (_, account) = self.account_key()?;
+        Self::make_account_encryption_key(binding, account)
+    }
+
+    pub fn create_next_account_encryption_key(
+        &self,
+        binding: &AccountEncryptionBinding,
+        expected: &str,
+    ) -> Result<AccountEncryptionKeyRecord, JsError> {
+        let (_, account) = self
+            .next_account
+            .as_ref()
+            .filter(|(id, _)| id == expected)
+            .ok_or_else(locked)?;
+        Self::make_account_encryption_key(binding, account)
+    }
+
+    fn make_account_encryption_key(
+        binding: &AccountEncryptionBinding,
+        account: &AccountKey,
+    ) -> Result<AccountEncryptionKeyRecord, JsError> {
         let binding = binding.as_core();
         let secret = AccountEncryptionSecret::generate().map_err(to_js_error)?;
         Ok(AccountEncryptionKeyRecord {
@@ -919,6 +1038,29 @@ impl Keyring {
         if registry.account_key_id != *id {
             return Err(to_js_error(serk_core::Error::Decryption));
         }
+        let pin = registry.authenticate(account).map_err(to_js_error)?;
+        serde_json::to_string(&(registry, pin))
+            .map_err(|_| JsError::new("署名鍵一覧を保存できません"))
+    }
+
+    /// 新しい Account Key の署名鍵一覧を初期化する。各サービスは信頼済みの接続から再登録する。
+    pub fn initialize_next_creator_registry(
+        &self,
+        account_id: &str,
+        expected: &str,
+    ) -> Result<String, JsError> {
+        let (id, account) = self
+            .next_account
+            .as_ref()
+            .filter(|(id, _)| id == expected)
+            .ok_or_else(locked)?;
+        let mut registry = serk_core::creator::CreatorRegistry {
+            account_id: account_id.into(),
+            account_key_id: id.clone(),
+            version: 1,
+            signers: Vec::new(),
+            mac: String::new(),
+        };
         let pin = registry.authenticate(account).map_err(to_js_error)?;
         serde_json::to_string(&(registry, pin))
             .map_err(|_| JsError::new("署名鍵一覧を保存できません"))

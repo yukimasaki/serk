@@ -36,6 +36,10 @@ serk login --server https://serk.example.com --email dev@example.com    # 利用
 
   `--no-agent` は、Windows Hello を使わない（Linux、または Windows Hello を使わないと決めた WSL）ときだけ付ける。Windows Hello を使う WSL で付けると、鍵が Windows のサービスではなく Linux の鍵束に置かれ、高機密の Vault の承認も効かない
 
+新しい通常 Vault が必要な Windows 端末では、移行前にパスキーで WebUI を解錠でき、Chrome 拡張と Windows サービスのペアリングが済んでいることを確かめます。Vault 作成用の登録が初回なら、エージェントが `serk account register-vault-creator --initialize` を実行します。署名鍵一覧がすでにあるアカウントでは、信頼済みの確認値を用意し、エージェントが `serk account register-vault-creator` を実行します。CLI が WebUI を開き、利用者はパスキー認証と Windows Hello の承認を行います。
+
+移行先の Vault を新しく作るときは、エージェントが `serk vault create <名前>` を実行し、利用者が Windows Hello で承認します。この経路には公開鍵ラップによる作成が有効なサーバが必要です。登録不足やサーバ未対応の場合は、移行を止めて準備の状況を伝えます。
+
 ## 2. 聞くこと（この順に、1 つずつ）
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）

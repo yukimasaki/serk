@@ -59,6 +59,9 @@ pub struct BeginAccountKeyRotation {
     pub pending_account_key_id: String,
     /// 今の Master Key で包んだ新しい Account Key。
     pub pending_wrapped_account_key: String,
+    /// 公開鍵ラップを検証してから保留側の対称ラップに移せるクライアント。
+    #[serde(default)]
+    pub migrate_public_wraps: bool,
 }
 
 /// 作り直しを始めたときの応答。この要求のセッションは失効させたので、`session` のトークンに入れ替える。
@@ -140,14 +143,13 @@ pub async fn begin(
     if current.master_key_generation != req.expected_generation {
         return Err(ApiError::Conflict("master_key_changed"));
     }
-    // 公開鍵ラップを保留の公開鍵へ移す手順は ADR 0020 の段取り 8 で接続する。
-    let uses_public_wrap: bool = sqlx::query_scalar(
+    let public_wrap: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM vaults WHERE user_id = ? AND key_wrap_kind = 'hpke')",
     )
     .bind(user.user_id)
     .fetch_one(&mut *tx)
     .await?;
-    if uses_public_wrap {
+    if public_wrap && !req.migrate_public_wraps {
         return Err(ApiError::Conflict(
             "account_encryption_rotation_unsupported",
         ));
@@ -169,11 +171,12 @@ pub async fn begin(
     sqlx::query(
         "UPDATE users
          SET pending_account_key_id = ?, pending_wrapped_account_key = ?,
-             pending_account_key_generation = master_key_generation
+             pending_account_key_generation = master_key_generation, pending_public_wrap_rotation = ?
          WHERE id = ?",
     )
     .bind(&req.pending_account_key_id)
     .bind(&req.pending_wrapped_account_key)
+    .bind(public_wrap)
     .bind(user.user_id)
     .execute(&mut *tx)
     .await?;
@@ -261,6 +264,13 @@ pub struct FinalizeAccountKeyRotation {
     pub pending_account_key_id: String,
     /// クライアントが見ている Master Key の世代。
     pub expected_generation: i64,
+    pub encryption: Option<RotationEncryption>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RotationEncryption {
+    key: super::account_encryption::AccountEncryptionKey,
+    registry: serk_core::creator::CreatorRegistry,
 }
 
 #[derive(Debug, Serialize)]
@@ -288,6 +298,15 @@ pub async fn finalize(
 ) -> ApiResult<Json<AccountKeyRotationFinalized>> {
     require_full_session(&user)?;
     validate_account_key_id(&req.pending_account_key_id)?;
+    let account_id = if req.encryption.is_some() {
+        Some(
+            super::account::account_identity(&state, user.user_id)
+                .await?
+                .0,
+        )
+    } else {
+        None
+    };
     let mut tx = user.begin_write(&state).await?;
     let current = master_row(&mut *tx, user.user_id).await?;
     if current.pending_account_key_id.as_deref() != Some(req.pending_account_key_id.as_str()) {
@@ -302,6 +321,7 @@ pub async fn finalize(
         "SELECT v.id FROM vaults v
          WHERE v.user_id = ?
            AND (v.account_key_id IS NOT ?
+                OR v.key_wrap_kind != 'symmetric'
                 OR EXISTS (SELECT 1 FROM vault_rotations r WHERE r.vault_pk = v.pk))
          ORDER BY v.id",
     )
@@ -312,12 +332,22 @@ pub async fn finalize(
     if !remaining.is_empty() {
         return Err(ApiError::AccountKeyRotationIncomplete { remaining });
     }
+    let requires_encryption: bool =
+        sqlx::query_scalar("SELECT pending_public_wrap_rotation FROM users WHERE id = ?")
+            .bind(user.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if requires_encryption && req.encryption.is_none() {
+        return Err(ApiError::Conflict(
+            "account_encryption_rotation_unsupported",
+        ));
+    }
     let generation: i64 = sqlx::query_scalar(
         "UPDATE users
          SET account_key_id = pending_account_key_id,
              wrapped_account_key = pending_wrapped_account_key,
              pending_account_key_id = NULL, pending_wrapped_account_key = NULL,
-             pending_account_key_generation = NULL,
+             pending_account_key_generation = NULL, pending_public_wrap_rotation = 0,
              master_key_generation = master_key_generation + 1
          WHERE id = ?
          RETURNING master_key_generation",
@@ -339,6 +369,34 @@ pub async fn finalize(
         .bind(user.user_id)
         .execute(&mut *tx)
         .await?;
+    if let (Some(account_id), Some(encryption)) = (account_id, req.encryption) {
+        let next = &req.pending_account_key_id;
+        encryption.key.validate()?;
+        let registry = encryption.registry;
+        registry
+            .validate_format()
+            .map_err(|_| ApiError::BadRequest("invalid_creator_registry"))?;
+        let last_generation: i64 =
+            sqlx::query_scalar("SELECT account_encryption_generation FROM users WHERE id = ?")
+                .bind(user.user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if encryption.key.account_key_id != *next
+            || last_generation.checked_add(1) != Some(encryption.key.generation)
+            || registry.account_id != account_id
+            || registry.account_key_id != *next
+            || registry.version != 1
+            || !registry.signers.is_empty()
+        {
+            return Err(ApiError::Conflict("invalid_account_encryption_transition"));
+        }
+        super::account_encryption::store_key(&mut tx, user.user_id, &encryption.key).await?;
+        let encoded = serde_json::to_string(&registry)
+            .map_err(|_| ApiError::internal("署名鍵一覧を保存できません"))?;
+        sqlx::query("INSERT INTO creator_registries (user_id, account_key_id, version, registry_json) VALUES (?, ?, ?, ?)")
+            .bind(user.user_id).bind(next).bind(registry.version as i64).bind(encoded)
+            .execute(&mut *tx).await?;
+    }
     commit_and_checkpoint(&state, tx, "Account Key の作り直しの確定").await?;
     Ok(Json(AccountKeyRotationFinalized {
         master_key_generation: generation,
@@ -392,7 +450,7 @@ pub async fn abort(
     sqlx::query(
         "UPDATE users
          SET pending_account_key_id = NULL, pending_wrapped_account_key = NULL,
-             pending_account_key_generation = NULL
+             pending_account_key_generation = NULL, pending_public_wrap_rotation = 0
          WHERE id = ?",
     )
     .bind(user.user_id)

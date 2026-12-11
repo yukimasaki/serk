@@ -1237,7 +1237,10 @@ impl Command {
                         return Err("invalid checkpoint request".into());
                     }
                 }
-                if scope.subject != serk_core::local_transfer::Subject::CreatorCheckpoint {
+                if !scope.subject.is_creator_transfer()
+                    || (request_id.is_none()
+                        && scope.subject != serk_core::local_transfer::Subject::CreatorCheckpoint)
+                {
                     return Err("invalid checkpoint purpose".into());
                 }
                 scope

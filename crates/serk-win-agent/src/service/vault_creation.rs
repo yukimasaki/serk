@@ -122,6 +122,46 @@ impl<P: Platform> Service<P> {
         }
     }
 
+    pub(super) fn install_verified_creator(
+        &self,
+        id: Option<u64>,
+        setup: &CreatorSetup,
+        generation: u64,
+    ) -> Response {
+        let _serial = lock_ignoring_poison(&self.creator_lock);
+        if recipient(setup).is_none() {
+            return bad(id, "invalid creator setup");
+        }
+        match self.platform.load_creator_setup(&setup.service_account()) {
+            Ok(Some(old)) if is_rollback(&old, setup) => {
+                return bad(id, "受取先鍵または署名鍵一覧が以前の版です");
+            }
+            Ok(_) => {}
+            Err(err) => return platform_err(id, err),
+        }
+        if let Err(response) = self.check_creator_checkpoint(id, setup) {
+            return response;
+        }
+        match self.platform.creator_signing_key(&setup.scope.account_id) {
+            Ok((key, _)) if key.signer_id() == setup.signer_id => {}
+            Ok(_) => return bad(id, "署名鍵が一致しません"),
+            Err(err) => return platform_err(id, err),
+        }
+        {
+            let mut core = self.core();
+            if core.generation(self.now()).ok() != Some(generation) {
+                return engine_err(id, &EngineError::SessionChanged);
+            }
+            if let Err(err) = self.platform.save_creator_setup(setup) {
+                return platform_err(id, err);
+            }
+        }
+        match self.accept_creator_checkpoint_locked(&setup.scope, generation, &setup.checkpoint) {
+            Ok(()) => Response::ok(id, json!({"stored": true})),
+            Err(err) => platform_err(id, err),
+        }
+    }
+
     pub(super) fn begin_vault_creation(
         &self,
         id: Option<u64>,

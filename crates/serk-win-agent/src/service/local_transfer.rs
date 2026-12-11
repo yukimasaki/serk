@@ -117,12 +117,32 @@ impl<P: Platform> Service<P> {
         let Some(signed) = self.signed() else {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
         };
-        if scope.subject != TransferSubject::CreatorCheckpoint {
+        if !scope.subject.is_creator_transfer() {
             return Response::err(
                 id,
                 ErrorCode::Unsupported,
                 "この登録の用途には対応していません",
             );
+        }
+        if let TransferSubject::CreatorRegistration {
+            account_tag: expected,
+            signer_id,
+            service_id,
+            public_key,
+            ..
+        } = &scope.subject
+        {
+            let (signer, service) = match self.platform.creator_signing_key(&scope.account_id) {
+                Ok(pair) => pair,
+                Err(err) => return platform_err(id, err),
+            };
+            if *expected != account_tag
+                || signer.signer_id() != *signer_id
+                || service != *service_id
+                || signer.public_key() != *public_key
+            {
+                return bad(id, "invalid creator signer");
+            }
         }
         let Ok(slot) = pairing_slot(&scope.origin, &scope.account_id, &account_tag) else {
             return bad(id, "invalid pairing scope");
@@ -186,7 +206,7 @@ impl<P: Platform> Service<P> {
         };
         let offer = transfer.pending.offer();
         if offer.request.scope.origin != origin
-            || offer.request.scope.subject != TransferSubject::CreatorCheckpoint
+            || !offer.request.scope.subject.is_creator_transfer()
             || offer.request.expires_at_ms <= now_ms()
             || transfer.lock_epoch != self.core().lock_epoch()
         {
@@ -226,9 +246,7 @@ impl<P: Platform> Service<P> {
         };
         let request = &transfer.pending.offer().request;
         if let Some(origin) = checkpoint_origin {
-            if request.scope.origin != origin
-                || request.scope.subject != TransferSubject::CreatorCheckpoint
-            {
+            if request.scope.origin != origin || !request.scope.subject.is_creator_transfer() {
                 return bad(id, "invalid checkpoint request");
             }
         }
@@ -251,7 +269,15 @@ impl<P: Platform> Service<P> {
             return bad(id, "invalid transfer");
         };
         let prompt = ConfirmText {
-            heading: "署名鍵の確認値をこの端末に登録しますか".into(),
+            heading: if matches!(
+                request.scope.subject,
+                TransferSubject::CreatorRegistration { .. }
+            ) {
+                "Vault 作成用の公開鍵を登録しますか"
+            } else {
+                "署名鍵の確認値をこの端末に登録しますか"
+            }
+            .into(),
             body: format!(
                 "サーバ\n{}\n\nアカウント ID\n{}",
                 request.scope.origin, request.scope.account_id
@@ -282,7 +308,7 @@ impl<P: Platform> Service<P> {
             Err(_) => return Response::err(id, ErrorCode::Denied, "WebUI の応答を確認できません"),
         };
         let result = self.install_local_transfer(id, &scope, transfer.generation, &plaintext);
-        if result.body.is_ok() && scope.subject == TransferSubject::CreatorCheckpoint {
+        if result.body.is_ok() && scope.subject.is_creator_transfer() {
             transfers
                 .1
                 .insert(reply.request_id.clone(), (scope, expiry));
@@ -297,6 +323,28 @@ impl<P: Platform> Service<P> {
         session_generation: u64,
         plaintext: &[u8],
     ) -> Response {
+        if let TransferSubject::CreatorRegistration {
+            account_tag,
+            signer_id,
+            ..
+        } = &scope.subject
+        {
+            let Ok(setup) =
+                serde_json::from_slice::<serk_core::vault_creation::CreatorSetup>(plaintext)
+            else {
+                return bad(id, "invalid creator setup");
+            };
+            if setup.account_tag != *account_tag
+                || setup.signer_id != *signer_id
+                || setup.scope.subject != TransferSubject::CreatorCheckpoint
+                || setup.scope.origin != scope.origin
+                || setup.scope.account_id != scope.account_id
+                || setup.scope.account_key_id != scope.account_key_id
+            {
+                return bad(id, "creator setup does not match the approved transfer");
+            }
+            return self.install_verified_creator(id, &setup, session_generation);
+        }
         match self.accept_creator_checkpoint(scope, session_generation, plaintext) {
             Ok(()) => Response::ok(id, serde_json::json!({"stored": true})),
             Err(err) => platform_err(id, err),

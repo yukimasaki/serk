@@ -1555,7 +1555,9 @@ impl<P: Platform> Service<P> {
         if request_id.is_some_and(|request_id| !self.checkpoint_completed(scope, request_id)) {
             return Response::ok(id, Value::Null);
         }
-        match self.platform.load_creator_checkpoint(scope) {
+        let mut checkpoint_scope = scope.clone();
+        checkpoint_scope.subject = TransferSubject::CreatorCheckpoint;
+        match self.platform.load_creator_checkpoint(&checkpoint_scope) {
             Ok(pin) => Response::ok(id, json!(pin)),
             Err(err) => platform_err(id, err),
         }
@@ -1583,6 +1585,15 @@ impl<P: Platform> Service<P> {
             return Err(invalid());
         }
         let _guard = lock_ignoring_poison(&self.creator_lock);
+        self.accept_creator_checkpoint_locked(scope, session_generation, &pin)
+    }
+
+    fn accept_creator_checkpoint_locked(
+        &self,
+        scope: &Scope,
+        session_generation: u64,
+        pin: &CreatorRegistryPin,
+    ) -> Result<(), PlatformError> {
         let mut core = self.core();
         if core.generation(self.now()).ok() != Some(session_generation) {
             return Err(PlatformError::new(
@@ -1591,7 +1602,7 @@ impl<P: Platform> Service<P> {
             ));
         }
         if let Some(old) = self.platform.load_creator_checkpoint(scope)? {
-            if old == pin {
+            if old == *pin {
                 return Ok(());
             }
             if old.version >= pin.version {
@@ -1601,7 +1612,7 @@ impl<P: Platform> Service<P> {
                 ));
             }
         }
-        self.platform.save_creator_checkpoint(scope, &pin)
+        self.platform.save_creator_checkpoint(scope, pin)
     }
 
     fn creator_enrollment(
@@ -3550,6 +3561,106 @@ mod tests {
         pin.account_id = scope.account_id.clone();
         install(&scope, &pin).unwrap();
         assert_eq!(load(&scope), json!(pin));
+    }
+
+    #[test]
+    fn creator_registration_requires_paired_browser_and_registers_exact_signer() {
+        use serk_core::account_encryption::AccountEncryptionSecret;
+        use serk_core::local_transfer::{Offer, PairingKey};
+        use serk_core::vault_creation::{VaultReceiptKey, VaultRecipient};
+
+        let signed = Signed::new();
+        signed.unlock();
+        let account_id = "AAAAAAAAAAAAAAAAAAAAAA";
+        let tag = "001122334455";
+        let origin = "https://example.com";
+        let enrolled = signed
+            .mock
+            .creator_enrollment(account_id, &[3; 32], true)
+            .unwrap();
+        let pairing = PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": origin, "transfer_account_id": account_id,
+            "transfer_account_tag": tag, "material": B64.encode(pairing.as_bytes()),
+        });
+        assert_eq!(
+            signed.approved(&pair.to_string(), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let scope = Scope {
+            origin: origin.into(),
+            account_id: account_id.into(),
+            account_key_id: "11".repeat(16),
+            subject: TransferSubject::CreatorRegistration {
+                account_tag: tag.into(),
+                signer_id: enrolled.signer_id.clone(),
+                service_id: enrolled.service_id.clone(),
+                public_key: enrolled.public_key.clone(),
+                initialize: true,
+            },
+        };
+        let request = json!({"v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope, "transfer_account_tag": tag});
+        let response = signed.send(&request.to_string());
+        let offer: Offer = serde_json::from_value(response["result"]["offer"].clone()).unwrap();
+        let recipient = AccountEncryptionSecret::generate().unwrap();
+        let pin = CreatorRegistryPin {
+            account_id: account_id.into(),
+            account_key_id: scope.account_key_id.clone(),
+            version: 1,
+            digest: "A".repeat(43),
+        };
+        let setup = CreatorSetup {
+            scope: Scope {
+                subject: TransferSubject::CreatorCheckpoint,
+                ..scope.clone()
+            },
+            account_tag: tag.into(),
+            checkpoint: pin.clone(),
+            signer_id: enrolled.signer_id,
+            recipient: VaultRecipient {
+                key_id: "22".repeat(16),
+                generation: 1,
+                public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(recipient.public_key()),
+            },
+            receipt_public_key: VaultReceiptKey::derive(&[4; 32]).unwrap().public_key(),
+        };
+        let finish = |setup: &CreatorSetup| {
+            let reply = offer
+                .respond(
+                    &pairing,
+                    &scope,
+                    offer.request.expires_at_ms - 1,
+                    &serde_json::to_vec(setup).unwrap(),
+                )
+                .unwrap();
+            json!({"v": 2, "cmd": "local_checkpoint_finish", "transfer_origin": origin, "transfer_reply": reply}).to_string()
+        };
+        let good = finish(&setup);
+        assert_eq!(code(&signed.send(&good)), "approval_required");
+        assert!(
+            signed
+                .mock
+                .load_creator_setup(&setup.service_account())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            signed.approved(&good, key(), CHOICE_ONCE)["result"]["stored"],
+            true
+        );
+        assert_eq!(
+            signed
+                .mock
+                .load_creator_setup(&setup.service_account())
+                .unwrap()
+                .unwrap(),
+            setup
+        );
+        let receipt = json!({"v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope,
+            "request_nonce": offer.request.request_id});
+        assert_eq!(signed.send(&receipt.to_string())["result"], json!(pin));
+        assert_eq!(code(&signed.send(&good)), "not_found");
     }
 
     #[test]

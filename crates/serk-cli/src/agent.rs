@@ -287,8 +287,6 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     creator_account: Option<&'a serk_core::vault_creation::CreatorServiceAccount>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    creator_setup: Option<&'a serk_core::vault_creation::CreatorSetup>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     vault_creation: Option<&'a serk_core::vault_creation::VaultCreationRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_existing: Option<bool>,
@@ -379,7 +377,6 @@ impl<'a> Req<'a> {
             cmd,
             account_id: None,
             creator_account: None,
-            creator_setup: None,
             vault_creation: None,
             resume_existing: None,
             created_vault: None,
@@ -728,15 +725,6 @@ impl Link {
         let mut req = Req::new("creator_setup");
         req.creator_account = Some(account);
         self.typed(req)
-    }
-
-    pub(crate) fn register_vault_creator(
-        &mut self,
-        setup: &serk_core::vault_creation::CreatorSetup,
-    ) -> Result<(), AgentError> {
-        let mut req = Req::new("register_vault_creator");
-        req.creator_setup = Some(setup);
-        self.roundtrip(req).map(drop)
     }
 
     pub(crate) fn begin_vault_creation(
