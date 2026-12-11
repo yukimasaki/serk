@@ -573,6 +573,7 @@ pub struct AgentConfig {
 pub(crate) struct PendingVaultCreation {
     pub account: serk_core::vault_creation::CreatorServiceAccount,
     pub id: String,
+    pub request_digest: String,
     pub draft: Option<serk_core::vault_creation::CreatedVault>,
 }
 

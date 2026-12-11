@@ -929,11 +929,12 @@ impl AgentCore {
     pub fn created_vault_metadata(
         &mut self,
         now: Instant,
+        generation: u64,
         key_id: &str,
+        vault_id: &str,
         envelope: &str,
     ) -> Result<serk_core::VaultMetadata, EngineError> {
-        let active = self.active(now).ok_or(EngineError::Locked)?;
-        let entry = active.keys.get(key_id).ok_or(EngineError::NotFound)?;
+        let entry = self.key_in(now, generation, key_id, vault_id)?;
         let envelope: Envelope = envelope.parse().map_err(|_| EngineError::Crypto)?;
         serk_core::decrypt_vault_metadata(&entry.key, &entry.vault_id, &envelope)
             .map_err(|_| EngineError::Crypto)

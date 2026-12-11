@@ -9,7 +9,7 @@ use serk_core::account_encryption::{
 use serk_core::local_transfer::{Subject as TransferSubject, created_vault_key_id, pairing_slot};
 use serk_core::transfer::is_usable_recipient;
 use serk_core::vault_creation::{
-    CreatedVault, CreatorServiceAccount, CreatorSetup, VaultCreationRequest,
+    CreatedVault, CreatorServiceAccount, CreatorSetup, VaultCreationRequest, VaultReceiptVerifier,
 };
 use serk_core::{VaultMetadata, encrypt_vault_metadata, generate_vault_key};
 
@@ -33,8 +33,9 @@ pub(super) struct PendingVault {
 }
 
 impl<P: Platform> Service<P> {
-    pub(super) fn expire_vault_drafts(&self, now: Instant, locked: bool) {
-        lock_ignoring_poison(&self.vault_drafts).retain(|_, entry| !locked && entry.until > now);
+    pub(super) fn expire_vault_drafts(&self, now: Instant, generation: Option<u64>) {
+        lock_ignoring_poison(&self.vault_drafts)
+            .retain(|_, entry| generation == Some(entry.generation) && entry.until > now);
     }
 
     pub(super) fn creator_setup(
@@ -294,6 +295,7 @@ impl<P: Platform> Service<P> {
         account: &CreatorServiceAccount,
         draft: &CreatedVault,
         server_generation: i64,
+        receipt: &str,
         conn: &ConnectionInfo,
     ) -> Response {
         let _serial = lock_ignoring_poison(&self.creator_lock);
@@ -312,6 +314,11 @@ impl<P: Platform> Service<P> {
         }
         if let Err(response) = self.check_registered_creator(id, &pending.setup) {
             return response;
+        }
+        let verified = VaultReceiptVerifier::parse(&pending.setup.receipt_public_key)
+            .and_then(|key| key.verify(&account.account_id, server_generation, draft, receipt));
+        if verified.is_err() {
+            return bad(id, "サーバの Vault 作成の証跡を確認できません");
         }
         let key_id = created_vault_key_id(
             &account.account_tag,
@@ -350,11 +357,14 @@ impl<P: Platform> Service<P> {
         }
     }
 
-    pub(super) fn created_vault_metadata(
+    pub(super) fn read_created_vault_metadata(
         &self,
         id: Option<u64>,
-        key_id: &str,
+        conn: &ConnectionInfo,
+        key_id: String,
         envelope: &str,
+        ctx: CallerContext,
+        proof: Option<&ApprovalProof>,
     ) -> Response {
         if self.signed().is_none() {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
@@ -365,10 +375,36 @@ impl<P: Platform> Service<P> {
         if !canonical_hex(tag, 12) || !canonical_hex(digest, 32) {
             return bad(id, "invalid created Vault key ID");
         }
-        match self
-            .core()
-            .created_vault_metadata(self.now(), key_id, envelope)
-        {
+        let (vault_id, generation) = match self.lookup(id, &key_id) {
+            Ok((Some(vault), generation)) => (vault, generation),
+            Ok((None, _)) => return engine_err(id, &EngineError::NotFound),
+            Err(response) => return response,
+        };
+        let req = access(
+            Action::Decrypt,
+            vault_id.clone(),
+            None,
+            Some(key_id.clone()),
+            None,
+            Operation::Read,
+            ctx,
+            conn,
+            Some(generation),
+        );
+        let bind = Bind {
+            payload_sha256: Some(payload_digest("vault-metadata", envelope.as_bytes())),
+            ..Bind::default()
+        };
+        if let Err(response) = self.authorize(id, &req, bind, proof) {
+            return response;
+        }
+        match self.core().created_vault_metadata(
+            self.now(),
+            generation,
+            &key_id,
+            &vault_id,
+            envelope,
+        ) {
             Ok(meta) => Response::ok(id, json!({"name": meta.name, "sensitive": meta.sensitive})),
             Err(err) => engine_err(id, &err),
         }
@@ -468,6 +504,7 @@ fn canonical_hex(value: &str, len: usize) -> bool {
 fn recipient(setup: &CreatorSetup) -> Option<[u8; 32]> {
     if setup.scope.subject != TransferSubject::CreatorCheckpoint
         || setup.scope.validate().is_err()
+        || VaultReceiptVerifier::parse(&setup.receipt_public_key).is_err()
         || !canonical_hex(&setup.account_tag, 12)
         || setup.checkpoint.validate().is_err()
         || setup.checkpoint.account_id != setup.scope.account_id

@@ -297,6 +297,8 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     server_generation: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    vault_receipt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint_scope: Option<&'a serk_core::local_transfer::Scope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_scope: Option<&'a serk_core::local_transfer::Scope>,
@@ -382,6 +384,7 @@ impl<'a> Req<'a> {
             resume_existing: None,
             created_vault: None,
             server_generation: None,
+            vault_receipt: None,
             checkpoint_scope: None,
             transfer_scope: None,
             request_nonce: None,
@@ -752,11 +755,13 @@ impl Link {
         account: &serk_core::vault_creation::CreatorServiceAccount,
         draft: &serk_core::vault_creation::CreatedVault,
         server_generation: i64,
+        receipt: &str,
     ) -> Result<(), AgentError> {
         let mut req = Req::new("commit_vault_creation");
         req.creator_account = Some(account);
         req.created_vault = Some(draft);
         req.server_generation = Some(server_generation);
+        req.vault_receipt = Some(receipt);
         self.roundtrip(req).map(drop)
     }
 

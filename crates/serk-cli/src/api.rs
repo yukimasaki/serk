@@ -134,6 +134,12 @@ impl From<VaultDto> for CachedVault {
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct VaultCreationCapabilities {
+    pub public_key_wrap: bool,
+    pub receipt_public_key: String,
+}
+
 /// 保留中の Vault Key のローテーション（ADR 0013）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct RotationDto {
@@ -1011,6 +1017,25 @@ impl<'a> Authed<'a> {
         let body = serde_json::to_vec(&body).map_err(|_| ApiError::Malformed("vault"))?;
         let (_, res, _) = self.send(Method::Post, "/vaults", None, Some(&body))?;
         Self::json(&res, "vault")
+    }
+
+    pub(crate) fn vault_creation_capabilities(&mut self) -> ApiResult<VaultCreationCapabilities> {
+        let (_, body, _) = self.send(Method::Get, "/account/vault-creation", None, None)?;
+        Self::json(&body, "vault creation capabilities")
+    }
+
+    pub(crate) fn vault_creation_receipt(&mut self, id: &str) -> ApiResult<String> {
+        #[derive(Deserialize)]
+        struct Receipt {
+            signature: String,
+        }
+        let (_, body, _) = self.send(
+            Method::Get,
+            &format!("/vaults/{id}/creation-receipt"),
+            None,
+            None,
+        )?;
+        Ok(Self::json::<Receipt>(&body, "vault creation receipt")?.signature)
     }
 
     pub(crate) fn create_signed_vault(

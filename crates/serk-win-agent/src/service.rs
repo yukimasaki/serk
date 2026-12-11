@@ -559,8 +559,11 @@ impl<P: Platform> Service<P> {
     /// 期限を過ぎていればロックしてゼロ化する。定期的に呼ぶ。いまロックしたなら真。
     pub fn tick(&self) -> bool {
         let now = self.now();
-        let locked = self.core().tick(now);
-        self.expire_vault_drafts(now, locked);
+        let (locked, generation) = {
+            let mut core = self.core();
+            (core.tick(now), core.generation(now).ok())
+        };
+        self.expire_vault_drafts(now, generation);
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).purge(now);
             let mut transfers = lock_ignoring_poison(&s.local_transfers);
@@ -591,6 +594,9 @@ impl<P: Platform> Service<P> {
     pub fn handle(&self, req: Request, conn: &ConnectionInfo) -> (Response, Control) {
         let id = req.id;
         let proof = req.approval.as_ref();
+        let now = self.now();
+        let generation = self.core().generation(now).ok();
+        self.expire_vault_drafts(now, generation);
         if proof.is_some() && self.signed().is_none() {
             // user モードは署名での承認を受け付けない（v1 の解釈でも断っている）
             return (
@@ -630,10 +636,15 @@ impl<P: Platform> Service<P> {
                 account,
                 draft,
                 server_generation,
-            } => self.commit_vault_creation(id, &account, &draft, server_generation, conn),
-            Command::CreatedVaultMetadata { key_id, envelope } => {
-                self.created_vault_metadata(id, &key_id, &envelope)
+                receipt,
+            } => {
+                self.commit_vault_creation(id, &account, &draft, server_generation, &receipt, conn)
             }
+            Command::CreatedVaultMetadata {
+                key_id,
+                envelope,
+                ctx,
+            } => self.read_created_vault_metadata(id, conn, key_id, &envelope, ctx, proof),
             Command::CreatorEnrollment { account_id, nonce } => {
                 self.creator_enrollment(id, &account_id, &nonce, proof)
             }
@@ -3548,8 +3559,8 @@ mod tests {
             AccountEncryptionBinding, AccountEncryptionSecret, PublicVaultKeyBinding,
         };
         use serk_core::creator::{CreatorRegistry, CreatorSigner, SignedVaultWrap};
-        use serk_core::vault_creation::{CreatedVault, VaultRecipient};
-        let signed = Signed::new();
+        use serk_core::vault_creation::{CreatedVault, VaultReceiptKey, VaultRecipient};
+        let signed = Signed::with_unlock_timeout(60);
         signed.unlock();
         let account_id = URL_SAFE_NO_PAD.encode([2; 16]);
         let account_key_id = "11".repeat(16);
@@ -3573,6 +3584,7 @@ mod tests {
         };
         let checkpoint = registry.authenticate(&account_key).unwrap();
         let recipient = AccountEncryptionSecret::generate().unwrap();
+        let server_key = VaultReceiptKey::derive(&[9; 32]).unwrap();
         let setup = CreatorSetup {
             scope: Scope {
                 origin: "https://example.com".into(),
@@ -3588,6 +3600,7 @@ mod tests {
             },
             checkpoint: checkpoint.clone(),
             signer_id: enrolled.signer_id,
+            receipt_public_key: server_key.public_key(),
         };
         let register =
             json!({"v": 2, "cmd": "register_vault_creator", "creator_setup": setup}).to_string();
@@ -3655,7 +3668,17 @@ mod tests {
             serk_core::local_transfer::created_vault_key_id(&setup.account_tag, "new-vault", 42, 1);
         let query = json!({"v":2, "cmd":"created_vault_metadata", "key_id":stored_key, "envelope":draft.encrypted_metadata});
         assert_eq!(code(&signed.send(&query.to_string())), "not_found");
-        let commit = json!({"v":2, "cmd":"commit_vault_creation", "creator_account":setup.service_account(), "created_vault":draft, "server_generation":42});
+        let receipt = server_key.issue(&account_id, 42, &draft).unwrap();
+        let commit = json!({"v":2, "cmd":"commit_vault_creation", "creator_account":setup.service_account(), "created_vault":draft, "server_generation":42, "vault_receipt":receipt});
+        let mut forged = commit.clone();
+        forged["vault_receipt"] = json!(
+            VaultReceiptKey::derive(&[7; 32])
+                .unwrap()
+                .issue(&account_id, 42, &draft)
+                .unwrap()
+        );
+        assert_eq!(code(&signed.send(&forged.to_string())), "bad_request");
+        assert_eq!(code(&signed.send(&query.to_string())), "not_found");
         let mut substituted = commit.clone();
         substituted["created_vault"]["wrapped_key"] = json!("different");
         assert_eq!(code(&signed.send(&substituted.to_string())), "bad_request");
@@ -3692,6 +3715,17 @@ mod tests {
         let opened =
             serk_core::decrypt(&plain, &envelope, &Aad::item("new-vault", "new-item", 1)).unwrap();
         assert_eq!(opened.as_bytes(), b"imported data");
+        let mut restricted = PolicyConfig::default();
+        restricted.default_vault.require_prompt_every_time = true;
+        signed
+            .svc
+            .core()
+            .replace_config(signed.svc.now(), restricted);
+        assert_eq!(signed.challenge(&query.to_string()).choices, [CHOICE_ONCE]);
+        assert_eq!(
+            signed.approved(&query.to_string(), key(), CHOICE_ONCE)["result"]["name"],
+            "Development"
+        );
         assert!(
             signed
                 .mock
@@ -3702,6 +3736,18 @@ mod tests {
                 .keys
                 .contains_key(&stored_key)
         );
+        let mut next = begin;
+        next["vault_creation"]["id"] = json!("another-vault");
+        assert_eq!(
+            signed.approved(&next.to_string(), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        assert!(lock_ignoring_poison(&signed.svc.vault_drafts).contains_key("another-vault"));
+        signed.advance(61);
+        // ほかの要求が先に期限切れを検出しても、定期処理は保留鍵を捨てる。
+        assert!(signed.svc.core().generation(signed.svc.now()).is_err());
+        assert!(!signed.svc.tick());
+        assert!(lock_ignoring_poison(&signed.svc.vault_drafts).is_empty());
     }
 
     #[test]

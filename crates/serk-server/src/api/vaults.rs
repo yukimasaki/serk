@@ -379,6 +379,71 @@ pub async fn get_one(
     Ok(with_etag(vault.version, StatusCode::OK, vault))
 }
 
+/// 旧式の Vault 作成を引き続き使えるよう、承認を始める前に作成方式を知らせる。
+pub async fn creation_capabilities(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    super::account::require_full_session(&user)?;
+    let key = vault_receipt_key(&state)?;
+    Ok(Json(serde_json::json!({
+        "public_key_wrap": state.settings.public_vault_wrap,
+        "receipt_public_key": key.public_key(),
+    })))
+}
+
+/// 作成が確定したデータベースの行を読み、サービスが検証できる証跡を返す。
+pub async fn creation_receipt(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(vault_id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    use base64::Engine as _;
+    use serk_core::vault_creation::CreatedVault;
+
+    super::account::require_full_session(&user)?;
+    let mut tx = state.pool.begin().await?;
+    let vault = fetch_vault(&mut tx, user.user_id, &vault_id).await?;
+    let account_id: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT public_id FROM users WHERE id = ?")
+            .bind(user.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    if vault.key_wrap_kind != KeyWrapKind::Hpke || vault.key_epoch != 1 {
+        return Err(ApiError::Conflict("invalid_vault_creation_receipt"));
+    }
+    let (Some(key_id), Some(account_key_id), Some(generation)) = (
+        vault.recipient_key_id,
+        vault.account_key_id,
+        vault
+            .recipient_key_generation
+            .and_then(|value| u64::try_from(value).ok()),
+    ) else {
+        return Err(ApiError::internal("Vault の受取先鍵がありません"));
+    };
+    let account_id =
+        account_id.ok_or_else(|| ApiError::internal("公開アカウント ID がありません"))?;
+    let account_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(account_id);
+    let draft = CreatedVault {
+        id: vault.id,
+        account_key_id,
+        key_id,
+        recipient_generation: generation,
+        encrypted_metadata: vault.encrypted_metadata,
+        wrapped_key: vault.wrapped_key,
+    };
+    let signature = vault_receipt_key(&state)?
+        .issue(&account_id, vault.generation, &draft)
+        .map_err(|_| ApiError::internal("Vault 作成の証跡を署名できません"))?;
+    Ok(Json(serde_json::json!({"signature": signature})))
+}
+
+fn vault_receipt_key(state: &AppState) -> ApiResult<serk_core::vault_creation::VaultReceiptKey> {
+    serk_core::vault_creation::VaultReceiptKey::derive(&state.server_secret)
+        .map_err(|_| ApiError::internal("Vault 作成の証跡を署名する鍵を用意できません"))
+}
+
 #[derive(Deserialize)]
 pub struct UpdateVault {
     pub encrypted_metadata: Option<String>,

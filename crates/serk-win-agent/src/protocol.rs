@@ -245,10 +245,12 @@ pub enum Command {
         account: serk_core::vault_creation::CreatorServiceAccount,
         draft: Box<serk_core::vault_creation::CreatedVault>,
         server_generation: i64,
+        receipt: String,
     },
     CreatedVaultMetadata {
         key_id: String,
         envelope: String,
+        ctx: CallerContext,
     },
     /// サービス内の署名公開鍵と、登録専用チャレンジへの署名を返す。
     CreatorEnrollment {
@@ -503,6 +505,8 @@ struct RawRequest<'a> {
     created_vault: Option<Box<serk_core::vault_creation::CreatedVault>>,
     #[serde(default)]
     server_generation: Option<i64>,
+    #[serde(default)]
+    vault_receipt: Option<String>,
     #[serde(default)]
     checkpoint_scope: Option<serk_core::local_transfer::Scope>,
     #[serde(default)]
@@ -1076,10 +1080,12 @@ impl Command {
                 account: required(r.creator_account, "creator_account")?,
                 draft: required(r.created_vault, "created_vault")?,
                 server_generation: required(r.server_generation, "server_generation")?,
+                receipt: required(r.vault_receipt, "vault_receipt")?,
             },
             "created_vault_metadata" => Command::CreatedVaultMetadata {
                 key_id: required(r.key_id, "key_id")?,
                 envelope: required(r.envelope, "envelope")?,
+                ctx,
             },
             "creator_checkpoint" => Command::CreatorCheckpoint {
                 scope: required(r.checkpoint_scope, "checkpoint_scope")?,
@@ -1215,7 +1221,9 @@ impl Command {
             | Command::RegisterVaultCreator { .. }
             | Command::BeginVaultCreation { .. }
             | Command::CommitVaultCreation { .. } => Ok(()),
-            Command::CreatedVaultMetadata { key_id, envelope } => {
+            Command::CreatedVaultMetadata {
+                key_id, envelope, ..
+            } => {
                 check_id("key_id", key_id)?;
                 if envelope.len() > MAX_ENVELOPE_LEN {
                     return Err("envelope too long".into());
