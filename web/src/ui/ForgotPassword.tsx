@@ -9,7 +9,7 @@ import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
  * 利用者が取れる道（緊急キットでログインする、アカウントを作り直す）だけを並べる。登録を閉じたサーバでは、
  * 作り直せないこと、招待制のサーバでは新しい招待コードが要ることを 1 行で出す（`registration-params` で見る）。
  */
-export function ForgotPassword({ api: given }: { api?: ApiClient }) {
+export function ForgotPassword({ api: given, onRecover }: { api?: ApiClient; onRecover?: () => void }) {
   const api = useMemo(() => given ?? new ApiClient(), [given]);
   const titleId = useId();
   const kitId = useId();
@@ -35,9 +35,15 @@ export function ForgotPassword({ api: given }: { api?: ApiClient }) {
         <h1 id={titleId} className="sr-only">
           マスターパスワードを忘れた場合
         </h1>
+        {onRecover && (
+          <section className="flex flex-col gap-4">
+            <FormTitle id={titleId + "-recover"}>マスターパスワードを忘れた場合</FormTitle>
+            <Button type="button" className="w-full" onClick={onRecover}>復旧キーを使用</Button>
+          </section>
+        )}
         <section aria-labelledby={kitId} className="flex flex-col gap-4">
           <FormTitle id={kitId}>緊急キットでログイン</FormTitle>
-          <Button type="button" className="w-full" onClick={() => window.location.assign("/")}>
+          <Button type="button" variant={onRecover ? "tonal" : "filled"} className="w-full" onClick={() => window.location.assign("/")}>
             ログインに戻る
           </Button>
         </section>

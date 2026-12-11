@@ -24,6 +24,8 @@ import {
   SELECTING_TIMEOUT_MS,
   SESSION_EXPIRED,
   WRONG_PASSWORD,
+  recoveryNotice,
+  revokedNotice,
 } from "./controller";
 import type { Request, Response } from "./messages";
 import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_UNLOCK, parseAccount, parseUnlock } from "./storage";
@@ -1266,5 +1268,110 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     // 断ったら、受け取った普通のセッションを失効させ、確かめを閉じる。
     const declined = await call(c, { type: "confirmAccount", answer: false });
     expect(declined.view.accountConfirm).toBeNull();
+  });
+});
+
+describe("復旧キーでの再設定（ADR 0018 の 6）", () => {
+  const AT = 1_767_323_045_000;
+
+  it("ログインのあとに 1 回だけ知らせ、ほかのアカウントの控えでは止めない", async () => {
+    server.accountApi = true;
+    const user = server.user(EMAIL);
+    user.recoveryUsedAt = AT;
+    user.recoveryUsedDevice = "laptop";
+    await platform.local.set({ [`recoveryNotice:${BASE}|another-account`]: AT + 1 });
+    const c = new Controller(platform);
+    const res = await signIn(c);
+    expect(res.view.notices).toEqual([recoveryNotice({ at: AT, device: "laptop" })]);
+    expect(res.view.notices[0]).toContain(" laptop から、復旧キーでマスターパスワードが再設定されました。");
+    expect(platform.local.read(`recoveryNotice:${BASE}|${user.accountId}`)).toBe(AT);
+    expect(platform.local.read(`recoveryNotice:${BASE}|another-account`)).toBe(AT + 1);
+
+    // 同じ時刻は、ログインし直しても知らせない。
+    await call(c, { type: "logout" });
+    const again = await signIn(new Controller(platform));
+    expect(again.view.notices).toEqual([]);
+
+    // 新しく再設定されたら、また知らせる（端末の名前が無ければ省く）。
+    user.recoveryUsedAt = AT + 60_000;
+    user.recoveryUsedDevice = null;
+    await call(c, { type: "logout" });
+    const next = await signIn(new Controller(platform));
+    expect(next.view.notices).toEqual([recoveryNotice({ at: AT + 60_000, device: null })]);
+    expect(next.view.notices[0]).toMatch(/ に、復旧キーでマスターパスワードが再設定されました。$/);
+  });
+
+  it("拡張用のセッションが復旧で失効したら、理由を出してロックする", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "recovery", at: AT };
+    const res = await call(c, { type: "sync" });
+    expect(res.ok).toBe(false);
+    expect(c.status()).toBe("needsLogin");
+    const notice = revokedNotice({ reason: "recovery", at: AT });
+    expect(notice).toMatch(/ に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。$/);
+    expect(c.view().notices).toEqual([notice]);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+  });
+
+  it("リフレッシュトークンの要求でパスワードの変更による失効を受けたら、理由を出してロックする", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "password_changed", at: AT };
+    // アクセストークンは切れている：リフレッシュの 401 から理由を読む。
+    server.access.clear();
+    const res = await call(c, { type: "sync" });
+    expect(res.ok).toBe(false);
+    expect(c.status()).toBe("needsLogin");
+    const notice = revokedNotice({ reason: "password_changed", at: AT });
+    expect(notice).toMatch(/ に、マスターパスワードが変更されました。ログインし直してください。$/);
+    expect(c.view().notices).toEqual([notice]);
+  });
+});
+
+describe("復旧キーでの再設定（1 回目のレビューの指摘）", () => {
+  const AT = 1_767_323_045_000;
+
+  it("常駐エージェントにつなぐ形でも、解錠を待たずにログインのときに知らせる", async () => {
+    server.accountApi = true;
+    server.user(EMAIL).recoveryUsedAt = AT;
+    platform.connectNative = new FakeAgent(
+      { locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [loginVault().id] },
+      seeded.vaultKeys,
+    ).connect;
+    const c = new Controller(platform);
+    const login = await call(c, loginRequest({ reselect: false }));
+    expect(login.view.status).toBe("locked");
+    expect(login.view.notices).toEqual([recoveryNotice({ at: AT, device: null })]);
+    expect(platform.local.read(`recoveryNotice:${BASE}|${server.user(EMAIL).accountId}`)).toBe(AT);
+  });
+
+  it("裏で受け取った失効の理由は、service worker が止まっても次に開いたときに出し、ログインし直したら消す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "recovery", at: AT };
+    await call(c, { type: "sync" });
+    // 別の service worker（止まって起き直した）。
+    const restarted = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    const res = await call(restarted, { type: "getState" });
+    expect(res.view.status).toBe("needsLogin");
+    expect(res.view.notices).toEqual([revokedNotice({ reason: "recovery", at: AT })]);
+
+    const again = await call(restarted, loginRequest({ secretKey: null, reselect: false }));
+    expect(again.view.status).toBe("unlocked");
+    expect(platform.local.read("revoked")).toBeUndefined();
+    const later = await call(new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock)), { type: "getState" });
+    expect(later.view.notices).toEqual([]);
+  });
+
+  it("ロック中にポップアップを開いたら、パスワードを聞く前にセッションの失効を確かめる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "password_changed", at: AT };
+    // 確かめを待ってから応答する（パスワードの入力欄を出す前に）。
+    const res = await call(c, { type: "getState" });
+    expect(res.view.status).toBe("needsLogin");
+    expect(res.view.notices).toEqual([revokedNotice({ reason: "password_changed", at: AT })]);
   });
 });

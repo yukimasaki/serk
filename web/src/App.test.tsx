@@ -57,6 +57,27 @@ async function registerAndLogin(beforeLogin?: () => Promise<void> | void): Promi
 }
 
 describe("App", () => {
+  it("パスワード変更で失効したら、ログイン画面に変更日時を表示する", async () => {
+    await registerAndLogin();
+    const at = Date.UTC(2026, 11, 10, 12, 34, 56);
+    const fetchBeforeRevocation = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith("/api/v1/sync?")) {
+        return Promise.resolve(Response.json(
+          { error: "session_revoked", reason: "password_changed", at },
+          { status: 401 },
+        ));
+      }
+      return fetchBeforeRevocation(input, init);
+    }));
+
+    fireEvent.click(screen.getByRole("button", { name: "同期" }));
+    await screen.findByRole("heading", { name: "ログイン" });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      `${new Date(at).toLocaleString("ja-JP")} に、マスターパスワードが変更されました。`,
+    );
+  });
+
   it("パスキーを登録したアカウントは、復旧コードでログインを終えられる", async () => {
     server.recoveryCodes.set("user@example.com", new Set(["AAAA-BBBB-CCCC-DDDD"]));
     await registerAndLogin(async () => {

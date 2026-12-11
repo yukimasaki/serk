@@ -125,6 +125,8 @@ serk agent status    # Windows Hello を使う WSL だけ。サービスモー�
 
 利用者に Vault の名前を聞き（例：`dev`、`personal`）、エージェントが作ります。名前は `serk://<Vault>/<アイテム>/<フィールド>` の参照に使うので、文字・数字・`-`・`_`・`.` だけにします（空白や `/` は使えない。`serk vault create` はほかの文字があると作らずに止まる）。同じ名前の Vault は作れません。
 
+Windows Hello を使う WSL（常駐エージェントの方式）では、`serk vault create` がマスターパスワードを聞くので、エージェントは流しません。利用者に `serk vault create <名前> && serk vault list --json` を自分の端末で流してもらい、出た JSON を貼ってもらいます（[#234](https://github.com/yukimasaki/serk/issues/234) を直すまでの案内）。
+
 ```sh
 serk vault create dev
 serk vault list --json    # "vaults" に "name":"dev" があること
