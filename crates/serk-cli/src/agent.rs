@@ -39,8 +39,8 @@ pub const BRIDGE_EXE: &str = "serk-wsl-bridge.exe";
 pub const SERVICE_NAME: &str = "serk-agent";
 /// エンベロープの上限（サーバがアイテムの暗号文に受け付ける 1.5 MiB。エージェントも同じ）。
 pub const MAX_ENVELOPE: usize = 1536 * 1024;
-/// 1 行の上限（エージェントと同じ。エンベロープの上限 + 16 KiB）。
-const MAX_LINE: usize = MAX_ENVELOPE + 16 * 1024;
+/// 1 行の上限（エージェントと同じ。Vault メタデータのエンベロープの上限 + 16 KiB）。
+const MAX_LINE: usize = serk_core::envelope::MAX_VAULT_METADATA_ENVELOPE_LEN + 16 * 1024;
 /// `encrypt` で送れる平文の上限（エージェントの上限）。暗号化したエンベロープが
 /// [`MAX_ENVELOPE`] に収まる最大の大きさ。
 pub const MAX_PLAINTEXT: usize = 1_179_591;
@@ -110,6 +110,8 @@ pub enum AgentError {
     Malformed,
     #[error("暗号化する中身が大きすぎます（エージェント経由では {MAX_PLAINTEXT} バイトまで）")]
     TooLarge,
+    #[error("Vault のメタデータがエージェントのサイズ上限を超えています")]
+    VaultMetadataTooLarge,
     #[error(
         "要求がエージェントの 1 行の上限を超えました。Windows のエージェント（serk-win-agent.exe）か\
          ブリッジ（serk-wsl-bridge.exe）が古い可能性があります。serk と同じ版に入れ替えてください"
@@ -384,6 +386,7 @@ pub struct Link {
     service: bool,
     /// サービスが `not_enrolled` を返したときに、user モードに切り替えてよいか（[`Link::pin_service_mode`]）。
     user_fallback: bool,
+    vault_metadata: bool,
 }
 
 struct Proc {
@@ -413,6 +416,7 @@ impl Link {
             version: 1,
             service: false,
             user_fallback: true,
+            vault_metadata: false,
         }
     }
 
@@ -455,6 +459,7 @@ impl Link {
         self.proc = None;
         self.service = false;
         self.version = 1;
+        self.vault_metadata = false;
         eprintln!(
             "注意: Windows のサービス（serk-agent）に、この Windows ユーザーの承認の鍵が登録されていないので、\
              user モードのエージェント（同じユーザーのコードからは守られていません）を使います"
@@ -657,13 +662,30 @@ impl Link {
     /// 疎通を確かめる。サービスモードで、サービスが `enrolled: false`（この利用者は登録されていない）と
     /// 答えたら、user モードに切り替えて確かめ直す（ADR 0011 の 7）。
     pub fn ping(&mut self) -> Result<(), AgentError> {
-        let pong = self.roundtrip(Req::new("ping"))?;
+        let mut pong = self.roundtrip(Req::new("ping"))?;
         if self.service && not_enrolled_pong(&pong) {
             if !self.user_fallback {
                 return Err(AgentError::NotEnrolled);
             }
             self.leave_service_mode();
-            self.roundtrip(Req::new("ping"))?;
+            pong = self.roundtrip(Req::new("ping"))?;
+        }
+        #[derive(Deserialize)]
+        struct Capabilities {
+            #[serde(default)]
+            vault_metadata: bool,
+        }
+        self.vault_metadata =
+            serde_json::from_slice::<Capabilities>(&pong).is_ok_and(|r| r.vault_metadata);
+        Ok(())
+    }
+
+    fn require_vault_metadata(&mut self, kind: Kind) -> Result<(), AgentError> {
+        if kind == Kind::VaultMetadata && !self.vault_metadata {
+            self.ping()?;
+            if !self.vault_metadata {
+                return Err(AgentError::Unsupported("Vault の編集"));
+            }
         }
         Ok(())
     }
@@ -779,6 +801,7 @@ impl Link {
             #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
             plaintext: Zeroizing<String>,
         }
+        self.require_vault_metadata(kind)?;
         let mut req = Req::new("decrypt").kind(kind);
         req.key_id = Some(key_id);
         req.item_id = Some(item_id);
@@ -802,7 +825,15 @@ impl Link {
         struct R {
             envelope: String,
         }
-        if plaintext.len() > MAX_PLAINTEXT {
+        self.require_vault_metadata(kind)?;
+        if kind == Kind::VaultMetadata {
+            let max = serk_core::envelope::max_plaintext_for_envelope(
+                serk_core::envelope::MAX_VAULT_METADATA_ENVELOPE_LEN,
+            );
+            if plaintext.len() > max {
+                return Err(AgentError::VaultMetadataTooLarge);
+            }
+        } else if plaintext.len() > MAX_PLAINTEXT {
             return Err(AgentError::TooLarge);
         }
         let mut b64 = Zeroizing::new(String::with_capacity(plaintext.len().div_ceil(3) * 4));

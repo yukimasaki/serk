@@ -2,7 +2,7 @@
 //!
 //! # フレーミング
 //!
-//! NDJSON（1 行 = 1 つの JSON）。1 行の上限は [`MAX_LINE_BYTES`]（1.5 MiB + 16 KiB）。上限を超えた行は
+//! NDJSON（1 行 = 1 つの JSON）。1 行の上限は [`MAX_LINE_BYTES`]（2 MiB + 16 KiB）。上限を超えた行は
 //! 改行まで読み捨て、その行にだけ `bad_request` を 1 回返す（[`crate::framing`]）。
 //!
 //! # 版
@@ -48,6 +48,9 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
+use serk_core::envelope::MAX_VAULT_METADATA_ENVELOPE_LEN;
+pub use serk_core::envelope::{envelope_len, max_plaintext_for_envelope};
+
 use crate::approval::{
     ApprovalChallenge, ApprovalProof, MAX_CHOICE_LEN, MAX_SIGNATURE_LEN, NONCE_LEN,
 };
@@ -67,7 +70,8 @@ pub const LINE_OVERHEAD: usize = 16 * 1024;
 ///
 /// 最大のエンベロープ（`decrypt` の要求と `encrypt` の応答）と、最大の平文の base64
 /// （`encrypt` の要求と `decrypt` の応答。エンベロープより短い）が 1 行に収まる大きさ。
-pub const MAX_LINE_BYTES: usize = MAX_ENVELOPE_LEN + LINE_OVERHEAD;
+pub const MAX_LINE_BYTES: usize = MAX_VAULT_METADATA_ENVELOPE_LEN + LINE_OVERHEAD;
+const MAX_ITEM_LINE_BYTES: usize = MAX_ENVELOPE_LEN + LINE_OVERHEAD;
 /// `vault_id`・`key_id` の上限（バイト）。
 pub const MAX_ID_LEN: usize = 128;
 /// `item_id` の上限（バイト）。
@@ -85,21 +89,6 @@ pub const MAX_FORGET_KEY_IDS: usize = 1024;
 /// base64（パディングあり）にしたときの長さ。
 pub const fn base64_len(n: usize) -> usize {
     n.div_ceil(3) * 4
-}
-
-/// エンベロープの、暗号文以外の部分の長さ（`v1:xchacha20poly1305:` と nonce の base64 と `:`）。
-const ENVELOPE_FIXED_LEN: usize = "v1:xchacha20poly1305:".len() + (24usize * 4).div_ceil(3) + 1;
-/// Poly1305 の認証タグの長さ。
-const TAG_LEN: usize = 16;
-
-/// 平文 `n` バイトを暗号化したエンベロープの長さ（暗号文は URL セーフ・パディングなしの base64）。
-pub const fn envelope_len(n: usize) -> usize {
-    ENVELOPE_FIXED_LEN + ((n + TAG_LEN) * 4).div_ceil(3)
-}
-
-/// エンベロープが `max` バイトに収まる、最大の平文の長さ。
-pub const fn max_plaintext_for_envelope(max: usize) -> usize {
-    (max - ENVELOPE_FIXED_LEN) * 3 / 4 - TAG_LEN
 }
 
 /// 承認を求める操作の種別。承認ダイアログに表示する。
@@ -133,6 +122,17 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
+    pub const fn max_envelope_len(self) -> usize {
+        match self {
+            Self::VaultMetadata => MAX_VAULT_METADATA_ENVELOPE_LEN,
+            Self::Item | Self::History => MAX_ENVELOPE_LEN,
+        }
+    }
+
+    pub const fn max_plaintext_len(self) -> usize {
+        max_plaintext_for_envelope(self.max_envelope_len())
+    }
+
     /// 暗号化と復号に使う AAD。現行のアイテムも履歴も版番号を含める
     /// （ADR 0006 / 0008、serk-core の `Aad::item` / `Aad::revision`）。
     pub fn aad(self, vault_id: &str, item_id: &str, revision: u64) -> serk_core::Aad {
@@ -957,6 +957,20 @@ pub fn parse_request_version(line: &[u8], version: u32) -> Result<Request, Respo
         ),
     };
     let command = Command::from_raw(raw).map_err(|m| bad(id, &format!("invalid request: {m}")))?;
+    if text.len() > MAX_ITEM_LINE_BYTES
+        && !matches!(
+            command,
+            Command::Encrypt {
+                record_kind: RecordKind::VaultMetadata,
+                ..
+            } | Command::Decrypt {
+                record_kind: RecordKind::VaultMetadata,
+                ..
+            }
+        )
+    {
+        return Err(bad(id, "line too long"));
+    }
     command
         .validate()
         .map_err(|m| bad(id, &format!("invalid request: {m}")))?;
@@ -1203,8 +1217,9 @@ impl Command {
             } => {
                 check_id("key_id", key_id)?;
                 check_crypto_target(*record_kind, item_id, *revision)?;
-                if envelope.is_empty() || envelope.len() > MAX_ENVELOPE_LEN {
-                    return Err(format!("envelope must be 1-{MAX_ENVELOPE_LEN} bytes"));
+                let max = record_kind.max_envelope_len();
+                if envelope.is_empty() || envelope.len() > max {
+                    return Err(format!("envelope must be 1-{max} bytes"));
                 }
                 check_ctx(ctx)
             }
@@ -1218,10 +1233,9 @@ impl Command {
             } => {
                 check_id("key_id", key_id)?;
                 check_crypto_target(*record_kind, item_id, *revision)?;
-                if plaintext.expose().len() > base64_len(MAX_PLAINTEXT_LEN) {
-                    return Err(format!(
-                        "plaintext must be base64 of at most {MAX_PLAINTEXT_LEN} bytes"
-                    ));
+                let max = record_kind.max_plaintext_len();
+                if plaintext.expose().len() > base64_len(max) {
+                    return Err(format!("plaintext must be base64 of at most {max} bytes"));
                 }
                 check_ctx(ctx)
             }

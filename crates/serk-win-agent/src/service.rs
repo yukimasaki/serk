@@ -507,6 +507,7 @@ impl<P: Platform> Service<P> {
                     // 受け付ける平文と 1 行の上限（古いエージェントには無い）
                     "max_plaintext_bytes": MAX_PLAINTEXT_LEN,
                     "max_line_bytes": MAX_LINE_BYTES,
+                    "vault_metadata": true,
                     "agent_pid": self.agent_pid,
                     // パイプの相手（WSL から使うときは Windows 側のブリッジ）の PID。
                     // WSL 側で要求を出したプロセスの PID ではない
@@ -1555,11 +1556,12 @@ impl<P: Platform> Service<P> {
             Ok(p) => p,
             Err(e) => return engine_err(id, &e),
         };
-        if plaintext.as_bytes().len() > MAX_PLAINTEXT_LEN {
+        let max = kind.max_plaintext_len();
+        if plaintext.as_bytes().len() > max {
             return Response::err(
                 id,
                 ErrorCode::BadRequest,
-                format!("平文が {MAX_PLAINTEXT_LEN} バイトを超えるので返せません"),
+                format!("平文が {max} バイトを超えるので返せません"),
             );
         }
         let mut b64 = Zeroizing::new(String::with_capacity(base64_len(
@@ -1591,11 +1593,11 @@ impl<P: Platform> Service<P> {
         ctx: CallerContext,
         proof: Option<&ApprovalProof>,
     ) -> Response {
-        let Some(pt) = decode_secret(plaintext.expose()).filter(|p| p.len() <= MAX_PLAINTEXT_LEN)
-        else {
+        let max = kind.max_plaintext_len();
+        let Some(pt) = decode_secret(plaintext.expose()).filter(|p| p.len() <= max) else {
             return bad(
                 id,
-                &format!("plaintext must be base64 of at most {MAX_PLAINTEXT_LEN} bytes"),
+                &format!("plaintext must be base64 of at most {max} bytes"),
             );
         };
         drop(plaintext);
@@ -2271,11 +2273,17 @@ mod tests {
         let key = SymmetricKey::from_bytes([1; 32]);
         let meta = serk_core::VaultMetadata {
             name: "production".into(),
-            description: String::new(),
+            description: "x".repeat(MAX_PLAINTEXT_LEN + 1024),
             sensitive: true,
             extra: Default::default(),
         };
         let envelope = serk_core::encrypt_vault_metadata(&key, "prod", &meta).unwrap();
+        let envelope = envelope.to_string();
+        assert!(envelope.len() > crate::protocol::MAX_ENVELOPE_LEN);
+        let item_result = f.call(&format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"vault","item_id":"item","revision":1,"envelope":"{envelope}"}}"#
+        ));
+        assert_eq!(code(&item_result), "bad_request");
         let decrypt = |key, item, revision| {
             f.call(&format!(
                 r#"{{"v":1,"cmd":"decrypt","key_id":"{key}","item_id":"{item}","revision":{revision},"record_kind":"vault_metadata","envelope":"{envelope}"}}"#

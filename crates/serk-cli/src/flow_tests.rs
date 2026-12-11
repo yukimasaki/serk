@@ -2385,6 +2385,15 @@ fn vault_edit_uses_only_the_target_agent_key_and_refreshes_sealed_names_and_mark
 
     let prompt = Scripted::new(&[]);
     let ctx = f.ctx(prompt.clone());
+    fake.flag("old", true);
+    let err = items::vault_edit(&ctx, &target, None, Some(true)).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<crate::agent::AgentError>(),
+        Some(crate::agent::AgentError::Unsupported("Vault の編集"))
+    ));
+    assert_eq!(f.server_state().vaults[&target], before);
+    fake.flag("old", false);
+
     fake.fail("user", "encrypt", Some("denied"));
     assert!(items::vault_edit(&ctx, "dev", Some("renamed"), Some(true)).is_err());
     assert_eq!(f.server_state().vaults[&target], before);

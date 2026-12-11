@@ -657,7 +657,9 @@ while IFS= read -r line; do
   fi
   case "$cmd" in
     ping)
-      if [ "$mode" = svc ] && [ -f '{d}/not-enrolled' ]; then
+      if [ -f '{d}/vault-edit-envelope' ] && [ ! -f '{d}/old' ]; then
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"vault_metadata":true}}}}\n' "$id"
+      elif [ "$mode" = svc ] && [ -f '{d}/not-enrolled' ]; then
         printf '{{"v":2,"id":%s,"ok":true,"result":{{"enrolled":false}}}}\n' "$id"
       else
         printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id"
