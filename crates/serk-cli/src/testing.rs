@@ -711,6 +711,10 @@ while IFS= read -r line; do
       if [ -f '{d}/vault-edit-envelope' ]; then
         plaintext=$(printf '%s' "$line" | sed -n 's/.*"plaintext":"\([^"]*\)".*/\1/p')
         if [ "$item" = vault-names ]; then
+          if [ -f '{d}/deny-vault-names' ]; then
+            printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"denied","message":"denied"}}}}\n' "$id"
+            continue
+          fi
           printf '%s' "$plaintext" > '{d}/pt-vault-names'
         elif [ -z "$item" ]; then
           printf '%s' "$plaintext" > '{d}/vault-edit-plaintext'

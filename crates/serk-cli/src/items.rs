@@ -605,14 +605,18 @@ pub fn vault_edit(
     // サーバ側は更新できても端末の控えは保存できないことがある。同じ編集を ID でやり直せば
     // サーバへの書き込みは繰り返さず、控えだけを更新できる。
     if let EditKey::Agent(agent) = &mut key {
-        agent
+        let remembered = agent
             .remember_vault_metadata(&ctx.home, &account, &updated, &meta)
             .with_context(|| {
                 format!(
                     "サーバには変更が反映されていますが、この端末に名前と高機密の印を保存できませんでした。Vault ID {} で同じ編集をやり直してください",
                     updated.id
                 )
-            })?;
+            });
+        if remembered.is_err() && mark_changed {
+            policy_hint();
+        }
+        remembered?;
     }
     if !changed {
         println!("変更はありません。");

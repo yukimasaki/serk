@@ -2399,7 +2399,9 @@ fn vault_edit_uses_only_the_target_agent_key_and_refreshes_sealed_names_and_mark
     assert_eq!(f.server_state().vaults[&target], before);
     fake.fail("user", "encrypt", None);
 
-    items::vault_edit(&ctx, "dev", Some("renamed"), Some(true)).unwrap();
+    fake.flag("deny-vault-names", true);
+    let err = items::vault_edit(&ctx, "dev", Some("renamed"), Some(true)).unwrap_err();
+    assert!(format!("{err:#}").contains("名前と高機密の印を保存できませんでした"));
     let sent: serk_core::VaultMetadata = serde_json::from_slice(
         &STANDARD
             .decode(std::fs::read(fake.dir.join("vault-edit-plaintext")).unwrap())
@@ -2415,6 +2417,14 @@ fn vault_edit_uses_only_the_target_agent_key_and_refreshes_sealed_names_and_mark
         expected
     );
 
+    // サーバでの変更を繰り返さず、保存できなかった端末の控えだけを復旧する。
+    let account = f.home.account().unwrap();
+    assert!(account.agent.as_ref().unwrap().stored[&target].matches(&before));
+    fake.flag("deny-vault-names", false);
+    fake.set_plaintext("", &serde_json::to_vec(&expected).unwrap());
+    items::vault_edit(&ctx, &target, Some("renamed"), Some(true)).unwrap();
+    assert_eq!(f.server_state().vaults[&target].version, after.version);
+
     let saved = f.home.account().unwrap().agent.unwrap();
     assert!(saved.stored[&target].matches(&after));
     assert_eq!(saved.stored[&other], other_stored);
@@ -2426,19 +2436,6 @@ fn vault_edit_uses_only_the_target_agent_key_and_refreshes_sealed_names_and_mark
     assert_eq!(store.keys().vault_sensitive(&other).unwrap(), None);
     drop(store);
 
-    // サーバでは変更済みだが端末の控えを保存できなかった場合も、同じ編集で控えだけ修復する。
-    let mut account = f.home.account().unwrap();
-    account
-        .agent
-        .as_mut()
-        .unwrap()
-        .stored
-        .insert(target.clone(), crate::state::StoredVault::of(&before));
-    f.home.save_account(&account).unwrap();
-    fake.set_plaintext("", &serde_json::to_vec(&expected).unwrap());
-    items::vault_edit(&ctx, &target, Some("renamed"), Some(true)).unwrap();
-    assert_eq!(f.server_state().vaults[&target].version, after.version);
-    assert!(f.home.account().unwrap().agent.unwrap().stored[&target].matches(&after));
     assert!(prompt.asked.borrow().is_empty());
     let log = fake.log();
     assert!(

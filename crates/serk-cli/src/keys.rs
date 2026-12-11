@@ -370,9 +370,29 @@ pub fn decrypt_vault_name(key: &SymmetricKey, vault: &CachedVault) -> anyhow::Re
 
 /// 封印する Vault の名前の一覧に、高機密の印を付けた Vault の ID を足す（[`SEALED_MARKS_KEY`]）。
 pub fn add_marks_to_names(names: &mut BTreeMap<String, String>, sensitive: &BTreeSet<String>) {
-    let ids: Vec<&str> = sensitive.iter().map(String::as_str).collect();
-    names.insert(SEALED_MARKS_KEY.to_owned(), ids.join(","));
+    names.insert(
+        SEALED_MARKS_KEY.to_owned(),
+        pack_marks(sensitive.iter().map(String::as_str)),
+    );
 }
+
+fn pack_marks<'a>(ids: impl Iterator<Item = &'a str>) -> String {
+    ids.collect::<Vec<_>>().join(",")
+}
+
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct VaultNameValue(
+    #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")] Zeroizing<String>,
+);
+
+impl serde::Serialize for VaultNameValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+type VaultNames = BTreeMap<String, VaultNameValue>;
 
 pub struct AgentKeys {
     pub link: Link,
@@ -382,7 +402,7 @@ pub struct AgentKeys {
     /// 使う前の照合のたびに読む確認済みの鍵の世代。
     known: KnownEpochs,
     sealed_names: Option<String>,
-    names: Option<BTreeMap<String, String>>,
+    names: Option<VaultNames>,
     /// 名前の一覧を作ったときの Vault の世代・版。今のキャッシュと違う Vault の名前は使わない。
     stored: BTreeMap<String, StoredVault>,
 }
@@ -509,26 +529,30 @@ impl AgentKeys {
             let mut names = self.read_names(before.sealed_vault_names.as_deref())?;
             let mark = sensitive_mark(&names, &vault.id);
             if stored.matches(vault)
-                && names.get(&vault.id) == Some(&metadata.name)
+                && names.get(&vault.id).map(|name| name.0.as_str()) == Some(&metadata.name)
                 && mark == Some(metadata.sensitive)
             {
                 return Ok(());
             }
-            names.insert(vault.id.clone(), metadata.name.clone());
+            names.insert(
+                vault.id.clone(),
+                VaultNameValue(Zeroizing::new(metadata.name.clone())),
+            );
             if let Some(marks) = names.get(SEALED_MARKS_KEY) {
-                let mut marks: BTreeSet<String> = marks
-                    .split(',')
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned)
-                    .collect();
+                let mut marks: BTreeSet<&str> =
+                    marks.0.split(',').filter(|id| !id.is_empty()).collect();
                 if metadata.sensitive {
-                    marks.insert(vault.id.clone());
+                    marks.insert(vault.id.as_str());
                 } else {
-                    marks.remove(&vault.id);
+                    marks.remove(vault.id.as_str());
                 }
-                add_marks_to_names(&mut names, &marks);
+                let packed = VaultNameValue(Zeroizing::new(pack_marks(marks.into_iter())));
+                names.insert(SEALED_MARKS_KEY.to_owned(), packed);
             } else {
-                names.insert(vault_mark_key(&vault.id), metadata.sensitive.to_string());
+                names.insert(
+                    vault_mark_key(&vault.id),
+                    VaultNameValue(Zeroizing::new(metadata.sensitive.to_string())),
+                );
             }
             let json = serk_core::json::to_vec_zeroizing(&names)
                 .map_err(|_| anyhow::anyhow!("Vault の名前の一覧を書き出せません"))?;
@@ -560,7 +584,7 @@ impl AgentKeys {
         if !self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)) {
             return Ok(None);
         }
-        Ok(self.names()?.get(&vault.id).cloned())
+        Ok(self.names()?.get(&vault.id).map(|name| name.0.to_string()))
     }
 
     /// 預けたときから世代・版が変わっていない Vault の高機密の印。分からなければ `None`
@@ -572,7 +596,7 @@ impl AgentKeys {
         Ok(sensitive_mark(self.names()?, &vault.id))
     }
 
-    fn read_names(&mut self, sealed: Option<&str>) -> anyhow::Result<BTreeMap<String, String>> {
+    fn read_names(&mut self, sealed: Option<&str>) -> anyhow::Result<VaultNames> {
         let Some(sealed) = sealed else {
             return Ok(BTreeMap::new());
         };
@@ -581,7 +605,7 @@ impl AgentKeys {
             .map_err(|_| anyhow::anyhow!("Vault の名前の一覧の形式が不正です"))
     }
 
-    fn names(&mut self) -> anyhow::Result<&BTreeMap<String, String>> {
+    fn names(&mut self) -> anyhow::Result<&VaultNames> {
         if self.names.is_none() {
             let sealed = self.sealed_names.clone();
             self.names = Some(self.read_names(sealed.as_deref())?);
@@ -592,10 +616,10 @@ impl AgentKeys {
     }
 }
 
-fn sensitive_mark(names: &BTreeMap<String, String>, vault_id: &str) -> Option<bool> {
+fn sensitive_mark(names: &VaultNames, vault_id: &str) -> Option<bool> {
     match names.get(SEALED_MARKS_KEY) {
-        Some(ids) => Some(ids.split(',').any(|id| id == vault_id)),
-        None => names.get(&vault_mark_key(vault_id))?.parse().ok(),
+        Some(ids) => Some(ids.0.split(',').any(|id| id == vault_id)),
+        None => names.get(&vault_mark_key(vault_id))?.0.parse().ok(),
     }
 }
 
