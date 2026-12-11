@@ -6,7 +6,7 @@ serk が何かを説明するときは、[README](../../README.md) の冒頭を�
 ## 最初に守ること
 
 1. **秘密の値を会話に出さない。** マスターパスワード、Secret Key、取り込むシークレットの値を、利用者に貼らせない・聞かない。コマンドの引数、環境変数、ファイルにも書かない
-2. **マスターパスワードと Secret Key を聞くコマンドは、利用者に流してもらう。** `serk register`・`serk login`・`serk unlock` は、制御端末（`/dev/tty`）から直接読みます。エージェントのシェルには端末が無いので、`端末（/dev/tty）を開けません` で止まります。利用者に、自分の端末でコマンドを流すよう頼んでください。`script`・`expect` などで端末を作り、代わりに入力しないでください
+2. **ログインと解錠は [#235](https://github.com/yukimasaki/serk/issues/235) を直すまで、利用者に実行してもらう。** `serk register`・`serk login`・`serk unlock` は、制御端末（`/dev/tty`）から直接読みます。エージェントのシェルには端末が無いので、`端末（/dev/tty）を開けません` で止まります。利用者に、自分の端末でコマンドを流すよう頼んでください。`script`・`expect` などで端末を作り、代わりに入力しないでください
    - パスキーを登録したアカウントでは、`serk login` が承認の URL とコードを出して待ちます。利用者に、ブラウザの承認の画面でコードを確かめてパスキーで承認してもらってください。パスキーが手元に無ければ、`--recovery-code` を付けて流し直してもらい、復旧コードを入れてもらいます
 3. **解錠のあとは、エージェントが流してよい。** 利用者が解錠すると（Linux と `--no-agent` の WSL は、カーネルの鍵束に 15 分）、同じ OS のユーザーで動くエージェントのシェルから、`serk status`・`serk vault ...`・`serk import ...`・`serk item list` を流せます。切れたら、利用者に `serk unlock` を頼みます
 4. **取り込み元のファイルの中身を読まない。** Bitwarden の書き出しや `.env` を `cat`・`head`・エディタで開かず、パスを CLI に渡すだけにします
@@ -54,7 +54,7 @@ CLI が受け付けるサーバの URL は `https://` だけです（`127.0.0.1`
 
 起動用のスクリプトは GNU の道具（`find -printf` など）を使うので、Linux と WSL でだけ動きます。macOS と WSL の無い Windows では、すでにあるサーバを使うか、3-c の Docker のイメージで試してください。
 
-このリポジトリを取得し、[README の「試してみる」](../../README.md#試してみる) の前提を入れてから、起動用のスクリプトを流します。サーバは前面で動き続けるので、バックグラウンドで流すか、利用者に別の端末で流してもらいます。
+このリポジトリを取得し、[README の「試してみる」](../../README.md#試してみる) の前提を入れてから、起動用のスクリプトを流します。サーバは前面で動き続けるので、エージェントがバックグラウンドで起動します。
 
 ```sh
 git clone https://github.com/yukimasaki/serk.git && cd serk
@@ -86,13 +86,22 @@ command -v serk && serk --version
 
 ## 5. Windows の常駐エージェントを入れる（WSL で Windows Hello を使うときだけ）
 
-Windows の側で、利用者に `serk-setup-<版>.exe` を流してもらいます。手順は [README の「入れる」](../../README.md#入れる) です。UAC と Windows Hello の確認は、利用者が画面で応じます。サービスモードになっているかは、6 でログインしたあとに `serk agent status` で確かめます（ログインする前は確かめられません）。
+1. エージェントが [Releases](https://github.com/yukimasaki/serk/releases) で使うバージョンを確かめ、同じリリースの `serk-setup-<版>.exe` と `SHA256SUMS` の公開 URL から、WSL の `curl -fL` で取得します。リリースへの認証が必要なら、WSL で同じタグを指定して `gh release download` を使います。`sha256sum` でインストーラーの SHA-256 を計算し、`SHA256SUMS` の同名ファイルの値と一致することを確認してから、Windows の一時フォルダに置きます。一時フォルダは WSL から `powershell.exe -NoProfile -Command '[System.IO.Path]::GetTempPath()'` で取得し、末尾の CR/LF を除き、`wslpath -u` で変換します
+2. エージェントが、次のように WSL からインストーラーを起動します。`setup_path` は配置したファイルの WSL 側の絶対パスです。`WSLENV` の `/p` で Windows のパスに変換して渡します
+
+   ```sh
+   SERK_SETUP_EXE="$setup_path" WSLENV="${WSLENV:+$WSLENV:}SERK_SETUP_EXE/p" \
+     powershell.exe -NoProfile -Command 'Start-Process -FilePath $env:SERK_SETUP_EXE'
+   ```
+
+   [WSL から Windows の実行ファイルを起動する方法](https://learn.microsoft.com/en-us/windows/wsl/filesystems)・[PowerShell の Start-Process](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.management/start-process?view=powershell-5.1)
+3. UAC と Windows Hello の確認には、利用者が画面で応じます。SmartScreen が表示された場合の画面操作は [README の「入れる」](../../README.md#入れる) にあります。6 でログインしたあとに、エージェントが `serk agent status` でサービスモードを確認します
 
 Releases に `serk-setup-<版>.exe` が無いときは、利用者にそう伝え、`--no-agent`（カーネルの鍵束で解錠する）で進めます。あとから常駐エージェントに切り替えるときは、`serk logout` のあとで `--no-agent` を付けずに `serk login` し直します。
 
 ## 6. アカウントを作り、ログインする（利用者の端末で）
 
-利用者に、次のコマンドを自分の端末で流すよう頼みます。URL とメールアドレスは、2 で決めた値に置き換えて渡します。
+[#235](https://github.com/yukimasaki/serk/issues/235) を直すまで、利用者に次のコマンドを自分の端末で流すよう頼みます。URL とメールアドレスは、2 で決めた値に置き換えて渡します。
 
 ```sh
 # Linux と、Windows Hello を使わない WSL

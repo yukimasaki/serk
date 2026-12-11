@@ -15,8 +15,8 @@
 //!
 //! ## 出すもの
 //!
-//! ファイルごとに、置き換えた件数と、置き換えたあとも `op://` を含む行の番号だけを出す。値・参照の
-//! 文字列・行の中身は出さない。
+//! ファイルごとに、置き換えた件数と、置き換えたあとも `op://` を含む行の番号を出す。
+//! JSON には参照として認識できた文字列と、置き換え対象外の理由も出す。値や行の全文は出さない。
 //!
 //! ## 書き込み
 //!
@@ -95,6 +95,14 @@ pub(crate) struct Counts {
     pub replaced: usize,
     /// 置き換えたあとも `op://` を含む行の番号（1 から）。
     pub remaining: Vec<usize>,
+    details: Vec<RemainingLine>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct RemainingLine {
+    line: usize,
+    references: Vec<String>,
+    reason: &'static str,
 }
 
 /// 置き換える箇所（バイトの位置）と、置き換えたあとの参照。
@@ -124,6 +132,144 @@ fn env_value(line: &[u8]) -> Option<(usize, usize)> {
     Some((range.start, range.end))
 }
 
+/// JSON に出す参照は、対応する位置にあり、既知の参照構文に合うものに限る。
+fn reportable_reference(candidate: &[u8]) -> Option<&str> {
+    let reference = std::str::from_utf8(candidate).ok()?;
+    let body = reference.strip_prefix("op://")?;
+    let path = match body.split_once('?') {
+        Some((path, query)) => {
+            let known_attribute = query
+                .strip_prefix("attribute=")
+                .or_else(|| query.strip_prefix("attr="))
+                .is_some_and(|attribute| {
+                    matches!(
+                        attribute,
+                        "type" | "value" | "id" | "purpose" | "otp" | "content" | "size" | "name"
+                    )
+                });
+            if query != "ssh-format=openssh" && !known_attribute {
+                return None;
+            }
+            path
+        }
+        None => body,
+    };
+    let mut count = 0;
+    for segment in path.split('/') {
+        if segment.is_empty()
+            || segment.trim() != segment
+            || !segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+        {
+            return None;
+        }
+        count += 1;
+    }
+    (3..=4).contains(&count).then_some(reference)
+}
+
+fn remaining_line(line: &[u8], number: usize, in_multiline_value: bool) -> RemainingLine {
+    if in_multiline_value {
+        return RemainingLine {
+            line: number,
+            references: Vec::new(),
+            reason: "複数行の値に含まれている",
+        };
+    }
+    let mut references = Vec::new();
+    let value = env_value(line).map(|(start, end)| {
+        let quoted = start > 0 && matches!(line[start - 1], b'"' | b'\'');
+        (&line[start..end], quoted)
+    });
+    if let Some((value, quoted)) = value
+        && let Some(reference) = reportable_reference(value)
+        && (quoted || !reference.contains(' '))
+    {
+        references.push(reference.to_owned());
+    }
+    let comment_after_ref = value.is_some_and(|(value, quoted)| {
+        if quoted {
+            return false;
+        }
+        std::str::from_utf8(value).ok().is_some_and(|value| {
+            value.split_once('#').is_some_and(|(before, _)| {
+                if !before.ends_with([' ', '\t', '"', '\'']) {
+                    return false;
+                }
+                let before = before.trim_end();
+                let candidate = ['"', '\'']
+                    .iter()
+                    .find_map(|q| before.strip_prefix(*q)?.strip_suffix(*q))
+                    .unwrap_or(before);
+                reportable_reference(candidate.as_bytes()).is_some()
+            })
+        })
+    });
+    if !comment_after_ref && !line.trim_ascii_start().starts_with(b"#") {
+        for (start, end) in template_bodies(line) {
+            if let Some(reference) = reportable_reference(&line[start..end]) {
+                references.push(reference.to_owned());
+            }
+        }
+    }
+    let reason = if comment_after_ref {
+        "値の後ろにコメントがある"
+    } else if references.is_empty() {
+        "置き換え対象の位置または参照の形式に該当しない"
+    } else {
+        "対応表に無い参照がある"
+    };
+    RemainingLine {
+        line: number,
+        references,
+        reason,
+    }
+}
+
+/// 行頭のキーに続く引用符が、次の行以降まで開いているかを調べる。
+/// 引用符の中にある参照らしい文字列は、値の一部かもしれない。
+fn multiline_value(line: &[u8], open_quote: &mut Option<u8>) -> bool {
+    let was_open = open_quote.is_some();
+    let quoted = match *open_quote {
+        Some(quote) => Some((quote, line)),
+        None => env_value(line).and_then(|(start, _)| {
+            if start > 0 && matches!(line[start - 1], b'"' | b'\'') {
+                return None;
+            }
+            let (&quote, rest) = line[start..].split_first()?;
+            matches!(quote, b'"' | b'\'' | b'`').then_some((quote, rest))
+        }),
+    };
+    *open_quote = quoted.and_then(|(quote, rest)| {
+        let mut escaped = false;
+        for &byte in rest {
+            if !escaped && byte == quote {
+                return None;
+            }
+            escaped = !escaped && byte == b'\\';
+        }
+        Some(quote)
+    });
+    was_open || open_quote.is_some()
+}
+
+/// 重なった `{{` も調べる。
+fn template_bodies(line: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut from = 0;
+    let mut body_end = 0;
+    std::iter::from_fn(move || {
+        let open = from + find(&line[from..], b"{{")?;
+        let body_start = open + 2;
+        if body_end < body_start {
+            body_end = body_start + find(&line[body_start..], b"}}")?;
+        }
+        let (start, end) = trim(&line[body_start..body_end]);
+        from = open + 1;
+        Some((body_start + start, body_start + end))
+    })
+}
+
 /// 1 行の中の置き換える箇所を探す。
 fn find_in_line<'m>(
     line: &[u8],
@@ -144,28 +290,17 @@ fn find_in_line<'m>(
             }
         }
     }
-    // `{{ … }}`。`{{{ op://… }}}` のような重なりを見落とさないよう、1 文字ずつ進める。
-    let mut from = 0;
-    while let Some(open) = find(&line[from..], b"{{") {
-        let body_start = from + open + 2;
-        let Some(close) = find(&line[body_start..], b"}}") else {
-            break;
-        };
-        let body = &line[body_start..body_start + close];
-        let (s, e) = trim(body);
-        let candidate = &body[s..e];
-        let (start, end) = (offset + body_start + s, offset + body_start + e);
+    for (s, e) in template_bodies(line) {
+        let candidate = &line[s..e];
+        let (start, end) = (offset + s, offset + e);
         let overlaps = out[first..]
             .iter()
             .any(|sp| start < sp.end && sp.start < end);
         if !overlaps && candidate.starts_with(OP_SCHEME) {
             if let Some(to) = map.get(candidate) {
                 out.push(Span { start, end, to });
-                from = body_start + close + 2;
-                continue;
             }
         }
-        from += open + 1;
     }
 }
 
@@ -205,17 +340,22 @@ pub(crate) fn rewrite(
         Some(out)
     };
     let after: &[u8] = out.as_deref().map_or(content, |o| o.as_slice());
-    let remaining = after
+    let mut open_quote = None;
+    let details: Vec<_> = after
         .split(|b| *b == b'\n')
         .enumerate()
-        .filter(|(_, l)| find(l, OP_SCHEME).is_some())
-        .map(|(i, _)| i + 1)
+        .filter_map(|(index, line)| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let in_multiline_value = multiline_value(line, &mut open_quote);
+            find(line, OP_SCHEME).map(|_| remaining_line(line, index + 1, in_multiline_value))
+        })
         .collect();
     (
         out,
         Counts {
             replaced,
-            remaining,
+            remaining: details.iter().map(|detail| detail.line).collect(),
+            details,
         },
     )
 }
@@ -284,14 +424,32 @@ fn rewrite_file(
 /// ファイルを順に書き換える。1 つのファイルで止まっても、ほかのファイルは続ける。
 pub(crate) fn rewrite_files(
     files: &[PathBuf],
-    ref_map: &Path,
+    ref_map: Option<&Path>,
+    replacements: &[String],
     dry_run: bool,
 ) -> anyhow::Result<Vec<FileResult>> {
-    let text = read_map(ref_map)?;
-    let map = parse_map(&text)?;
+    let text = ref_map.map(read_map).transpose()?.unwrap_or_default();
+    let mut map = parse_map(&text)?;
+    for (index, replacement) in replacements.iter().enumerate() {
+        let number = index + 1;
+        let bad = || {
+            anyhow::anyhow!("--replace の {number} 件目は `op://…=serk://…` の形で指定してください")
+        };
+        let (from, to) = replacement.rsplit_once('=').ok_or_else(bad)?;
+        anyhow::ensure!(
+            reportable_reference(from.as_bytes()).is_some() && to.parse::<SecretRef>().is_ok(),
+            bad()
+        );
+        if let Some(previous) = map.insert(from.as_bytes(), to.as_bytes()) {
+            anyhow::ensure!(
+                previous == to.as_bytes(),
+                "--replace の {number} 件目の参照には異なる置き換え先が指定されています"
+            );
+        }
+    }
     let mut results = Vec::new();
     for path in files {
-        let outcome = if same_file(path, ref_map) {
+        let outcome = if ref_map.is_some_and(|map| same_file(path, map)) {
             Err(anyhow::anyhow!(
                 "{} は対応表なので書き換えません",
                 path.display()
@@ -334,22 +492,24 @@ pub(crate) fn results_json(results: &[FileResult], dry_run: bool) -> serde_json:
             "replaced": r.counts.replaced,
             "remaining": r.counts.remaining.len(),
             "remaining_lines": r.counts.remaining,
+            "remaining_details": r.counts.details,
             "written": r.written,
             "error": r.error.as_ref().map(|e| format!("{e:#}")),
         })).collect::<Vec<_>>(),
     })
 }
 
-/// `serk import rewrite-refs <ファイル>… --ref-map <対応表> [--dry-run] [--json]`。
+/// ファイルの参照を、対応表と追加指定に従って置き換える。
 ///
 /// 書き換えられなかったファイルがあるか、`op://` が残っていれば、結果を出したあとに誤りを返す。
 pub fn rewrite_refs(
     files: &[PathBuf],
-    ref_map: &Path,
+    ref_map: Option<&Path>,
+    replacements: &[String],
     dry_run: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let results = rewrite_files(files, ref_map, dry_run)?;
+    let results = rewrite_files(files, ref_map, replacements, dry_run)?;
     if json {
         println!("{}", results_json(&results, dry_run));
     } else {
@@ -422,13 +582,8 @@ mod tests {
                 "TOKEN=dummy-token-value\n",
             )
         );
-        assert_eq!(
-            c,
-            Counts {
-                replaced: 5,
-                remaining: vec![]
-            }
-        );
+        assert_eq!(c.replaced, 5);
+        assert!(c.remaining.is_empty());
     }
 
     /// 置き換えた行は、`serk run --env-file` の読み方でそのまま参照として読める。
@@ -463,13 +618,8 @@ mod tests {
             "F=op://Dev/Db/password\n",
         ));
         assert!(out.ends_with("F=serk://dev/Db/password\n"), "{out}");
-        assert_eq!(
-            c,
-            Counts {
-                replaced: 1,
-                remaining: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-            }
-        );
+        assert_eq!(c.replaced, 1);
+        assert_eq!(c.remaining, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     #[test]
@@ -491,12 +641,100 @@ mod tests {
                 "VAR={{ serk://dev/Db/password }}\n",
             )
         );
+        assert_eq!(c.replaced, 5);
+        assert_eq!(c.remaining, vec![4]);
+    }
+
+    #[test]
+    fn remaining_json_contains_reference_operands_but_not_other_file_text() {
+        let (_, counts) = run(concat!(
+            "DUMMY_KEY=private-literal\n",
+            "REFERENCE=\"op://Dev/Test Item/login\"\n",
+            "template-prefix {{op://Dev/One/login}} tail {{op://Dev/Two/secret?ssh-format=openssh}} template-suffix\n",
+            "ENV=op://Dev/Db/password # comment-literal {{op://Private/Comment/password}}\n",
+            "OTHER=\"op://Dev/Db/password\" # quoted-comment-literal\n",
+            "URL=https://example.com/op://URL/literal/password\n",
+            "# {{op://Private/Comment/password}}\n",
+            "QUERY=op://Dev/Db/password?other=private-query\n",
+            "SUFFIX=op://Dev/Db/password trailing-literal\n",
+            "TEXT='opening\n",
+            "INNER=op://Plaintext/Multiline/passphrase\n",
+            "last'\n",
+        ));
+        let json = results_json(
+            &[FileResult {
+                path: PathBuf::from(".env"),
+                counts,
+                written: false,
+                error: None,
+            }],
+            true,
+        );
+        let details = &json["files"][0]["remaining_details"];
+        assert_eq!(details[0]["line"], 2);
         assert_eq!(
-            c,
-            Counts {
-                replaced: 5,
-                remaining: vec![4]
-            }
+            details[0]["references"],
+            serde_json::json!(["op://Dev/Test Item/login"])
+        );
+        assert_eq!(
+            details[1]["references"],
+            serde_json::json!([
+                "op://Dev/One/login",
+                "op://Dev/Two/secret?ssh-format=openssh"
+            ])
+        );
+        for index in 2..=3 {
+            assert_eq!(details[index]["reason"], "値の後ろにコメントがある");
+            assert_eq!(details[index]["references"], serde_json::json!([]));
+        }
+        let shown = json.to_string();
+        for forbidden in [
+            "DUMMY_KEY",
+            "literal",
+            "template-prefix",
+            "template-suffix",
+            "Private/Comment",
+            "private-query",
+            "Plaintext/Multiline",
+        ] {
+            assert!(!shown.contains(forbidden), "{shown}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_replacements_follow_the_map_rules() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testing::TempDir::new();
+        let file = dir.path().join(".env");
+        let original = "KEY='op://Dev/Deploy/private key?ssh-format=openssh'\nALT={{op://Dev/DB/password}}\nMISS=op://Dev/db/password\n";
+        std::fs::write(&file, original).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let files = [file];
+        let options = [
+            "op://Dev/Deploy/private key?ssh-format=openssh=serk://dev/ssh/key",
+            "op://Dev/DB/password=serk://dev/db/password",
+        ]
+        .map(str::to_owned);
+        let results = rewrite_files(&files, None, &options, true).unwrap();
+        assert_eq!(results[0].counts.replaced, 2);
+        assert!(!results[0].written);
+        assert_eq!(dir.read(".env"), original);
+
+        let mut conflict = options.to_vec();
+        conflict.push("op://Dev/DB/password=serk://dev/db/other".to_owned());
+        let Err(err) = rewrite_files(&files, None, &conflict, false) else {
+            panic!("置き換え先の競合を受け付けた");
+        };
+        assert!(!err.to_string().contains("op://Dev/DB"));
+        assert_eq!(dir.read(".env"), original);
+
+        let results = rewrite_files(&files, None, &options, false).unwrap();
+        assert!(results[0].written);
+        assert_eq!(results[0].counts.remaining, [3]);
+        assert_eq!(
+            dir.read(".env"),
+            "KEY='serk://dev/ssh/key'\nALT={{serk://dev/db/password}}\nMISS=op://Dev/db/password\n"
         );
     }
 
@@ -559,17 +797,13 @@ mod tests {
                 link.clone(),
                 hard.clone(),
             ],
-            &map,
+            Some(&map),
+            &[],
             true,
         )
         .unwrap();
-        assert_eq!(
-            r[0].counts,
-            Counts {
-                replaced: 1,
-                remaining: vec![2]
-            }
-        );
+        assert_eq!(r[0].counts.replaced, 1);
+        assert_eq!(r[0].counts.remaining, vec![2]);
         assert!(!r[0].written && r[0].error.is_none());
         assert!(dir.read(".env").starts_with("DB=op://"));
         assert!(dir.path().join("..env.serk-tmp-123").exists());
@@ -581,7 +815,8 @@ mod tests {
 
         let r = rewrite_files(
             &[env.clone(), tpl.clone(), open, link, hard, map.clone()],
-            &map,
+            Some(&map),
+            &[],
             false,
         )
         .unwrap();
@@ -608,10 +843,8 @@ mod tests {
         assert_eq!(dir.read("open.env"), "DB=op://Dev/Db/password\n");
 
         let json = results_json(&r, false).to_string();
-        assert!(
-            !json.contains("op://") && !json.contains("serk://"),
-            "{json}"
-        );
+        assert!(json.contains("op://Dev/Other/x"), "{json}");
+        assert!(!json.contains("serk://"), "{json}");
         assert!(!json.contains("dummy"), "{json}");
     }
 }

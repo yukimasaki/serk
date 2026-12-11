@@ -3,6 +3,8 @@
 //! 読み手（Next.js の `@next/env`、Bun、Node.js の `parseEnv`）の間で解釈が割れる値は書き出さない。
 //! 値は原則として単一引用符で囲む（引用符内のバックスラッシュや `#` がそのまま読まれる）。
 
+use std::collections::BTreeSet;
+
 use zeroize::Zeroizing;
 
 /// 値を安全に書き出せない理由。値そのものは保持しない。
@@ -155,6 +157,8 @@ pub enum Problem {
     BlankValue,
     /// `export` を付けた、引用符で囲まない空の値。
     ExportedEmpty,
+    MissingLine,
+    PartialMultiline,
 }
 
 impl std::fmt::Display for Problem {
@@ -176,6 +180,10 @@ impl std::fmt::Display for Problem {
             Self::IgnoredName => f.write_str("Next.js がファイルの値を使わない変数名"),
             Self::ExportedEmpty => {
                 f.write_str("`export` を付けた、引用符の無い空の値（`''` で囲む）")
+            }
+            Self::MissingLine => f.write_str("除外する行がファイルにありません"),
+            Self::PartialMultiline => {
+                f.write_str("複数行の値は、代入の全行をまとめて除外してください")
             }
             Self::BlankValue => f.write_str("`=` のあとが空白だけ"),
             Self::Comment => f.write_str(
@@ -257,21 +265,17 @@ fn require_end(rest: &str, problem: Problem) -> Result<(), Problem> {
 
 /// 行をコメント・空行・代入に分ける。どれでもない行があるファイルは判定しない
 /// （読み手によって、前後の行とつなげて代入とみなすことがある）。
-fn scan(text: &str) -> Result<Vec<Entry<'_>>, ParseError> {
-    let line_of = |at: usize| text[..at].matches('\n').count() + 1;
+fn scan<'a>(text: &'a str, skip: &BTreeSet<usize>) -> Result<Vec<Entry<'a>>, ParseError> {
     // 単独の CR や U+2028 / U+2029 を改行とみなす読み手がある。
-    let separator = text
-        .match_indices('\r')
-        .find(|(at, _)| !text[at + 1..].starts_with('\n'))
-        .map(|(at, _)| at)
-        .into_iter()
-        .chain(text.find(['\u{2028}', '\u{2029}']))
-        .min();
-    if let Some(at) = separator {
-        return Err(ParseError {
-            line: line_of(at),
-            problem: Problem::LineSeparator,
-        });
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let number = index + 1;
+        let body = line.strip_suffix("\r\n").unwrap_or(line);
+        if !skip.contains(&number) && body.contains(['\r', '\u{2028}', '\u{2029}']) {
+            return Err(ParseError {
+                line: number,
+                problem: Problem::LineSeparator,
+            });
+        }
     }
     let mut entries = Vec::new();
     let mut lines = text.split_inclusive('\n');
@@ -283,7 +287,9 @@ fn scan(text: &str) -> Result<Vec<Entry<'_>>, ParseError> {
         let fail = |line, problem| ParseError { line, problem };
         let mut end = start + line.len();
         let assignment = parse_assignment(line);
+        let excluded = skip.contains(&first);
         match assignment {
+            None if excluded => {}
             None => require_end(line.trim_start_matches('\u{feff}'), Problem::NotAssignment)
                 .map_err(|p| fail(line_no, p))?,
             Some((_, value)) => {
@@ -292,17 +298,40 @@ fn scan(text: &str) -> Result<Vec<Entry<'_>>, ParseError> {
                     .next()
                     .filter(|c| matches!(c, '"' | '\'' | '`'));
                 if let Some(quote) = quote {
-                    let mut rest = after_close(&value[1..], quote).map_err(|p| fail(line_no, p))?;
-                    while rest.is_none() {
-                        let next = lines.next().ok_or(fail(first, Problem::Unterminated))?;
+                    let mut rest = after_close(&value[1..], quote);
+                    while matches!(rest, Ok(None)) {
+                        let Some(next) = lines.next() else {
+                            if excluded {
+                                break;
+                            }
+                            return Err(fail(first, Problem::Unterminated));
+                        };
                         line_no += 1;
                         end += next.len();
-                        rest = after_close(next, quote).map_err(|p| fail(line_no, p))?;
+                        if excluded != skip.contains(&line_no) {
+                            return Err(fail(first, Problem::PartialMultiline));
+                        }
+                        rest = after_close(next, quote);
                     }
-                    require_end(rest.unwrap_or_default(), Problem::TextAfterQuote)
-                        .map_err(|p| fail(line_no, p))?;
+                    match rest {
+                        Ok(Some(rest)) if !excluded => require_end(rest, Problem::TextAfterQuote)
+                            .map_err(|problem| fail(line_no, problem))?,
+                        Err(problem) if !excluded => return Err(fail(line_no, problem)),
+                        // 曖昧な閉じ引用符の後ろも値の一部かもしれない。
+                        Err(_)
+                            if (line_no + 1..=line_no + lines.clone().count())
+                                .any(|line| !skip.contains(&line)) =>
+                        {
+                            return Err(fail(first, Problem::PartialMultiline));
+                        }
+                        _ => {}
+                    }
                 }
             }
+        }
+        if excluded {
+            start = end;
+            continue;
         }
         entries.push(Entry {
             key: assignment.map(|(key, _)| key),
@@ -383,16 +412,25 @@ pub type Vars = Vec<(String, Zeroizing<String>)>;
 /// `.env` の内容から、変数をファイルの順に取り出す。
 ///
 /// 読み手で解釈が割れる行が 1 つでもあれば、その行の番号と理由だけを返す（値は返さない）。
+/// 選択された元の行番号の代入は読み飛ばす。複数行の代入の一部だけの除外は受け付けない。
 /// 行の区切り（引用符の閉じ忘れなど）の誤りを先に調べ、無ければ最初の誤った代入を返す。
-pub fn parse(text: &str) -> Result<Vars, ParseError> {
+pub fn parse_skipping(text: &str, skip: &BTreeSet<usize>) -> Result<Vars, ParseError> {
+    if let Some(&line) = skip.last()
+        && line > text.lines().count()
+    {
+        return Err(ParseError {
+            line,
+            problem: Problem::MissingLine,
+        });
+    }
     let mut vars: Vars = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for (index, entry) in scan(text)?.into_iter().enumerate() {
+    for entry in scan(text, skip)? {
         let (Some(key), Some(value)) = (entry.key, entry.value) else {
             // コメントと空行の前に置けるのは、空白とタブだけ（ファイルの先頭の BOM は、
             // 代入と読まれうる `=` が無い行に限る）。
             let mut rest = entry.raw;
-            if index == 0 && !rest.contains('=') {
+            if entry.line == 1 && !rest.contains('=') {
                 rest = rest.trim_start_matches('\u{feff}');
             }
             let trimmed = rest.trim_start_matches([' ', '\t']);
@@ -472,7 +510,7 @@ pub fn parse(text: &str) -> Result<Vars, ParseError> {
 
 /// 既存の内容に `name` の代入があるかを返す。
 pub fn contains_key(text: &str, name: &str) -> Result<bool, Unparseable> {
-    Ok(scan(text)
+    Ok(scan(text, &Default::default())
         .map_err(|_| Unparseable)?
         .iter()
         .any(|e| e.key == Some(name)))
@@ -487,7 +525,7 @@ pub enum MergeError {
 /// `vars` の行だけを差し替え、ほかの行はそのまま残す。無い変数は末尾に足す。
 pub fn merge(existing: &str, vars: &[(&str, &str)]) -> Result<Zeroizing<String>, MergeError> {
     check_all(vars).map_err(MergeError::Rejected)?;
-    let entries = scan(existing).map_err(|_| MergeError::Unparseable)?;
+    let entries = scan(existing, &Default::default()).map_err(|_| MergeError::Unparseable)?;
     let capacity = existing.len() + lines_len(vars) + 1;
     let mut out = Zeroizing::new(String::with_capacity(capacity));
     let mut written = vec![false; vars.len()];
@@ -519,6 +557,10 @@ pub fn merge(existing: &str, vars: &[(&str, &str)]) -> Result<Zeroizing<String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(text: &str) -> Result<Vars, ParseError> {
+        parse_skipping(text, &Default::default())
+    }
 
     #[test]
     fn rejects_values_that_readers_disagree_on() {
@@ -664,6 +706,53 @@ mod tests {
             parsed(&out),
             vars.map(|(k, v)| (k.to_owned(), v.to_owned()))
         );
+    }
+
+    #[test]
+    fn skips_selected_original_lines_and_reports_the_next_error_safely() {
+        let text = "GOOD=kept\r\nBAD=token#private\r\nGOOD=duplicate-private\r\nOTHER=ok\r\n";
+        let err = parse_skipping(text, &[2].into()).unwrap_err();
+        assert_eq!(
+            err,
+            ParseError {
+                line: 3,
+                problem: Problem::Duplicate
+            }
+        );
+        assert!(!err.to_string().contains("private"));
+        let vars = parse_skipping(text, &[2, 3].into()).unwrap();
+        assert_eq!(
+            vars.iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            [("GOOD", "kept"), ("OTHER", "ok")]
+        );
+        assert_eq!(
+            parse_skipping(text, &[5].into()).unwrap_err().problem,
+            Problem::MissingLine
+        );
+    }
+
+    #[test]
+    fn skipping_a_multiline_value_requires_its_complete_range() {
+        let text = "GOOD=kept\nBLOCK='open\nINSIDE=private\n'\nOTHER=ok\n";
+        for skip in [[2], [3], [4]] {
+            assert_eq!(
+                parse_skipping(text, &skip.into()).unwrap_err().problem,
+                Problem::PartialMultiline
+            );
+        }
+        let vars = parse_skipping(text, &[2, 3, 4].into()).unwrap();
+        assert_eq!(
+            vars.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
+            ["GOOD", "OTHER"]
+        );
+        let text = "GOOD=kept\nBLOCK='open\nINSIDE=private\n";
+        assert_eq!(
+            parse_skipping(text, &[2].into()).unwrap_err().problem,
+            Problem::PartialMultiline
+        );
+        assert!(parse_skipping(text, &[2, 3].into()).is_ok());
     }
 
     #[test]

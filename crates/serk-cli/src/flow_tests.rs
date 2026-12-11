@@ -2521,7 +2521,7 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
     .unwrap();
 
     let count = || f.server_state().items.get(&vid).map_or(0, |m| m.len());
-    items::import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap();
+    items::import_env(&ctx, Some("dev"), "app", Some(&env), &[]).unwrap();
     assert_eq!(count(), 1);
 
     let (_, store) = items::open_store(&ctx).unwrap();
@@ -2568,7 +2568,7 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
 
     // 読めない行があれば、行の番号と理由だけを出し、何も作らない。
     std::fs::write(&env, "A=1\nB=\"SECRETVALUE\n").unwrap();
-    let err = items::import_env(&ctx, Some("dev"), "app2", Some(&env)).unwrap_err();
+    let err = items::import_env(&ctx, Some("dev"), "app2", Some(&env), &[]).unwrap_err();
     let shown = format!("{err:#}");
     assert!(shown.contains("2 行目"), "{shown}");
     assert!(!shown.contains("SECRETVALUE"), "{shown}");
@@ -2576,15 +2576,26 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
 
     // 暗号文がサーバの上限を超えるなら、送らずに止める（入力は 1 MiB の上限の内側）。
     std::fs::write(&env, format!("BIG={}\n", "\\".repeat(700 * 1024))).unwrap();
-    let err = items::import_env(&ctx, Some("dev"), "big", Some(&env)).unwrap_err();
+    let err = items::import_env(&ctx, Some("dev"), "big", Some(&env), &[]).unwrap_err();
     assert!(err.to_string().contains("大きすぎます"), "{err:#}");
     assert_eq!(count(), 1);
 
     // 同じタイトルのアイテムがあれば作らない。
     std::fs::write(&env, "A=1\n").unwrap();
-    let err = items::import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap_err();
+    let err = items::import_env(&ctx, Some("dev"), "app", Some(&env), &[]).unwrap_err();
     assert!(err.to_string().contains("同じタイトル"), "{err:#}");
     assert_eq!(count(), 1);
+
+    std::fs::write(&env, "KEEP=retained\nBAD=ambiguous#private\n").unwrap();
+    let skip = [std::num::NonZeroUsize::new(2).unwrap()];
+    items::import_env(&ctx, Some("dev"), "app2", Some(&env), &skip).unwrap();
+    assert_eq!(count(), 2);
+    let (_, store) = items::open_store(&ctx).unwrap();
+    let found = store
+        .item(&store.vault(Some("dev")).unwrap(), "app2", false)
+        .unwrap();
+    assert_eq!(found.payload.sections[0].fields.len(), 1);
+    assert_eq!(found.payload.sections[0].fields[0].name, "KEEP");
 }
 
 /// #151：Bitwarden の書き出しから取り込み、同じファイルを 2 回流しても重複を作らない。
@@ -2957,7 +2968,8 @@ fn onepassword_import_maps_vaults() {
         std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     let results =
-        crate::import::rewrite::rewrite_files(std::slice::from_ref(&env), &refs, false).unwrap();
+        crate::import::rewrite::rewrite_files(std::slice::from_ref(&env), Some(&refs), &[], false)
+            .unwrap();
     assert_eq!(results[0].counts.replaced, 2);
     assert_eq!(results[0].counts.remaining, [3]);
     let rewritten = std::fs::read_to_string(&env).unwrap();

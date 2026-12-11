@@ -358,6 +358,9 @@ pub enum ImportCommand {
         /// 取り込む先の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
         #[arg(long)]
         vault: Option<String>,
+        /// 取り込まない元ファイルの行番号（1 から。繰り返し指定できる）。
+        #[arg(long, value_name = "行番号")]
+        skip_line: Vec<std::num::NonZeroUsize>,
     },
     /// Bitwarden の書き出し（暗号化なしの .json。`bw export --format json`）から取り込む。
     Bitwarden {
@@ -394,7 +397,7 @@ pub enum ImportCommand {
     /// ファイルの `op://` の参照を、対応表（`--ref-map`）の `serk://` の参照に置き換える。
     ///
     /// `.env` の値と、テンプレートの `{{ op://… }}` のうち、対応表と同じ参照だけを置き換える。
-    /// 出すのは件数と、`op://` が残っている行の番号だけ。
+    /// JSON では、残った行の番号と置き換え候補の参照も出す。
     #[command(name = "rewrite-refs")]
     RewriteRefs {
         /// 書き換えるファイル（`.env`、テンプレートなど）。
@@ -402,7 +405,14 @@ pub enum ImportCommand {
         files: Vec<PathBuf>,
         /// 対応表（`serk import 1password --ref-map` で書き出したファイル）。
         #[arg(long, value_name = "ファイル")]
-        ref_map: PathBuf,
+        ref_map: Option<PathBuf>,
+        /// 対応表に足す参照の組（繰り返し指定できる）。
+        #[arg(
+            long,
+            value_name = "op://…=serk://…",
+            required_unless_present_any = ["ref_map", "dry_run"]
+        )]
+        replace: Vec<String>,
         /// 書き換えずに、件数と残る行だけを出す。
         #[arg(long)]
         dry_run: bool,
@@ -632,8 +642,13 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             items::vault_rotate_key(&ctx, &vault, abort)?;
         }
         Command::Item(c) => item(&ctx, c)?,
-        Command::Import(ImportCommand::Env { file, title, vault }) => {
-            items::import_env(&ctx, vault.as_deref(), &title, file.as_deref())?;
+        Command::Import(ImportCommand::Env {
+            file,
+            title,
+            vault,
+            skip_line,
+        }) => {
+            items::import_env(&ctx, vault.as_deref(), &title, file.as_deref(), &skip_line)?;
         }
         Command::Import(ImportCommand::Bitwarden {
             file,
@@ -659,9 +674,10 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Import(ImportCommand::RewriteRefs {
             files,
             ref_map,
+            replace,
             dry_run,
             json,
-        }) => import::rewrite::rewrite_refs(&files, &ref_map, dry_run, json)?,
+        }) => import::rewrite::rewrite_refs(&files, ref_map.as_deref(), &replace, dry_run, json)?,
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
         Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
         Command::Inject(a) => exec::inject(
@@ -863,9 +879,72 @@ mod tests {
     }
 
     #[test]
+    fn import_cli_accepts_multiple_replacements_and_skip_lines() {
+        let cli = Cli::try_parse_from([
+            "serk",
+            "import",
+            "rewrite-refs",
+            ".env",
+            "--replace",
+            "op://v/i/f=serk://v/i/f",
+            "--replace",
+            "op://v/i/g=serk://v/i/g",
+        ])
+        .unwrap();
+        let Command::Import(ImportCommand::RewriteRefs {
+            ref_map, replace, ..
+        }) = cli.command
+        else {
+            panic!("rewrite-refs として解釈されていません");
+        };
+        assert!(ref_map.is_none());
+        assert_eq!(replace.len(), 2);
+        assert!(
+            Cli::try_parse_from(["serk", "import", "rewrite-refs", ".env", "--dry-run"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["serk", "import", "rewrite-refs", ".env"]).is_err());
+        let cli = Cli::try_parse_from([
+            "serk",
+            "import",
+            "env",
+            ".env",
+            "--title",
+            "app",
+            "--skip-line",
+            "4",
+            "--skip-line",
+            "7",
+        ])
+        .unwrap();
+        let Command::Import(ImportCommand::Env { skip_line, .. }) = cli.command else {
+            panic!("import env として解釈されていません");
+        };
+        assert_eq!(
+            skip_line.iter().map(|line| line.get()).collect::<Vec<_>>(),
+            [4, 7]
+        );
+        assert!(
+            Cli::try_parse_from([
+                "serk",
+                "import",
+                "env",
+                ".env",
+                "--title",
+                "app",
+                "--skip-line",
+                "0"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn import_env_takes_a_file_or_stdin() {
         let cli = Cli::try_parse_from(["serk", "import", "env", ".env", "--title", "app"]).unwrap();
-        let Command::Import(ImportCommand::Env { file, title, vault }) = cli.command else {
+        let Command::Import(ImportCommand::Env {
+            file, title, vault, ..
+        }) = cli.command
+        else {
             panic!("import env として解釈されていません");
         };
         assert_eq!(file.as_deref(), Some(std::path::Path::new(".env")));
