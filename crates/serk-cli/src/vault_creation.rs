@@ -6,7 +6,7 @@ use serk_core::creator::{CreatorRegistry, SignedVaultWrap, verify_enrollment_pro
 use serk_core::local_transfer::{Scope, Subject};
 use serk_core::vault_creation::{
     CreatedVault, CreatorServiceAccount, CreatorSetup, VaultCreationRequest, VaultReceiptVerifier,
-    VaultRecipient,
+    VaultRecipient, valid_vault_text,
 };
 
 use crate::agent::AgentError;
@@ -104,7 +104,6 @@ pub(crate) fn register(
 pub(crate) fn create_if_supported(
     ctx: &Ctx,
     account: &Account,
-    store: &Store,
     name: &str,
     description: &str,
     sensitive: bool,
@@ -112,6 +111,7 @@ pub(crate) fn create_if_supported(
     if sensitive || account.mode != Mode::Agent {
         return Ok(false);
     }
+    account.ensure_logged_in()?;
     let mut link = session::link_for(ctx, account)?;
     if !link.is_service() {
         return Ok(false);
@@ -120,26 +120,77 @@ pub(crate) fn create_if_supported(
     if !link.is_service() {
         return Ok(false);
     }
-    let _guard = ctx.home.lock_vault_creation()?;
-    let capabilities =
-        match session::with_api(&ctx.home, account, |api| api.vault_creation_capabilities()) {
-            Ok(capabilities) if capabilities.public_key_wrap => capabilities,
-            Ok(_) => {
-                anyhow::ensure!(
-                    ctx.home.pending_vault_creation()?.is_none(),
-                    "公開鍵ラップが無効です。保留中の Vault 作成は再開できません"
-                );
-                return Ok(false);
+    let capabilities = match session::with_api(&ctx.home, account, |api| {
+        api.vault_creation_capabilities()
+    }) {
+        Ok(capabilities) if capabilities.public_key_wrap => Some(capabilities),
+        Ok(_) => None,
+        Err(err) if err.downcast_ref::<ApiError>().and_then(ApiError::status) == Some(404) => None,
+        Err(err) => return Err(err),
+    };
+    let mut previous = ctx.home.pending_vault_creation()?;
+    if capabilities.is_none() && previous.is_none() {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        valid_vault_text(name, description),
+        "Vault の名前か説明が長すぎるか、名前に使えない文字があります"
+    );
+    // 先行の作成が保存した Vault と預託記録を、作成ロックの中で取り直す。
+    let (cache, _) = session::sync_now(&ctx.home, account)?;
+    let current = ctx.home.account()?;
+    let identity = service_account(&current)?;
+    anyhow::ensure!(
+        identity == service_account(account)?,
+        "ログイン中のアカウントが変わりました"
+    );
+    let account = &current;
+    if let Some(pending) = previous.as_ref() {
+        anyhow::ensure!(
+            pending.account == identity,
+            "保留中の Vault 作成のアカウントが一致しません"
+        );
+        let same_request = pending.request_digest == request_digest(&pending.id, name, description);
+        let stored = account
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.stored.get(&pending.id));
+        match cache
+            .vaults
+            .get(&pending.id)
+            .and_then(|vault| recovered_vault(stored, pending, vault))
+        {
+            Some(Recovery::Stored) => {
+                ctx.home.clear_pending_vault_creation()?;
+                if same_request {
+                    println!("Vault は作成済みです（{}）", pending.id);
+                    return Ok(true);
+                }
+                previous = None;
             }
-            Err(err) if err.downcast_ref::<ApiError>().and_then(ApiError::status) == Some(404) => {
-                anyhow::ensure!(
-                    ctx.home.pending_vault_creation()?.is_none(),
-                    "公開鍵ラップが利用できません。保留中の Vault 作成は再開できません"
-                );
-                return Ok(false);
+            Some(Recovery::Edited) => {
+                ctx.home.clear_pending_vault_creation()?;
+                if same_request {
+                    anyhow::bail!(
+                        "Vault {} は作成後に編集されました。解錠して現在の鍵を預け直してください",
+                        pending.id
+                    );
+                }
+                previous = None;
             }
-            Err(err) => return Err(err),
-        };
+            None => anyhow::ensure!(
+                same_request,
+                "保留中の Vault は別の名前か説明で作成されています。同じ名前と説明で再実行してください"
+            ),
+        }
+    }
+    let Some(capabilities) = capabilities else {
+        anyhow::ensure!(
+            previous.is_none(),
+            "公開鍵ラップが無効です。保留中の Vault 作成は再開できません"
+        );
+        return Ok(false);
+    };
     let master = session::fetch_master_kdf(&ctx.home, account)?;
     let legacy = account.newest_known().account_key_id.is_none()
         && master
@@ -149,7 +200,6 @@ pub(crate) fn create_if_supported(
     if legacy && account.account_id.is_none() {
         return Ok(false);
     }
-    let identity = service_account(account)?;
     let setup = match link.creator_setup(&identity) {
         Ok(None) | Err(AgentError::Unsupported(_)) if legacy => return Ok(false),
         result => result?.context(
@@ -169,20 +219,6 @@ pub(crate) fn create_if_supported(
     );
     let registry = current_registry(ctx, account, &setup)?;
 
-    let mut previous = ctx.home.pending_vault_creation()?;
-    if let Some(pending) = previous.as_ref() {
-        anyhow::ensure!(
-            pending.account == identity,
-            "保留中の Vault 作成のアカウントが一致しません"
-        );
-        if pending.request_digest != request_digest(&pending.id, name, description) {
-            anyhow::ensure!(
-                clear_completed_request(ctx, account, pending, &registry)?,
-                "保留中の Vault は別の名前か説明で作成されています。同じ名前と説明で再実行してください"
-            );
-            previous = None;
-        }
-    }
     let mut pending = match previous {
         Some(pending) => pending,
         None => {
@@ -192,14 +228,16 @@ pub(crate) fn create_if_supported(
                 account: identity,
                 id,
                 request_digest: digest,
+                server_generation: None,
                 draft: None,
             }
         }
     };
-    crate::items::ensure_vault_name_free(store, name, Some(&pending.id))?;
-    let new_request = pending.draft.is_none();
-    ctx.home.save_pending_vault_creation(&pending)?;
     link.unlock()?;
+    let keys = session::open_keys(ctx, account)?;
+    let store = Store::new(cache, keys).with_home(ctx.home.clone());
+    crate::items::ensure_vault_name_free(&store, name, Some(&pending.id))?;
+    let new_request = pending.draft.is_none();
     let request = VaultCreationRequest {
         setup,
         id: pending.id.clone(),
@@ -222,37 +260,32 @@ pub(crate) fn create_if_supported(
                     ctx.home.clear_pending_vault_creation()?;
                     anyhow::bail!("保留中の Vault の鍵は期限切れです。もう一度作成してください");
                 }
-                if let (Ok(reply), Some(draft)) = (result, pending.draft.as_ref()) {
-                    if same_created_binding(&reply, draft)
-                        && reply.encrypted_metadata != draft.encrypted_metadata
-                    {
-                        ctx.home.clear_pending_vault_creation()?;
-                        anyhow::bail!(
-                            "Vault {} は作成後に編集されました。解錠して現在の鍵を預け直してください",
-                            draft.id
-                        );
-                    }
-                    let mut vault = checked_created_vault(reply, draft)?;
+                if let Ok(reply) = result {
+                    let mut vault = CachedVault::from(reply);
                     vault.creator_registry = Some(registry.clone().into());
-                    if account
+                    let stored = account
                         .agent
                         .as_ref()
-                        .and_then(|agent| agent.stored.get(&vault.id))
-                        .is_some_and(|stored| stored.same_key(&vault))
-                    {
-                        ctx.home.clear_pending_vault_creation()?;
-                        println!("Vault は作成済みです（{}）", vault.id);
-                        return Ok(true);
+                        .and_then(|agent| agent.stored.get(&vault.id));
+                    match recovered_vault(stored, &pending, &vault) {
+                        Some(Recovery::Stored) => {
+                            ctx.home.clear_pending_vault_creation()?;
+                            println!("Vault は作成済みです（{}）", vault.id);
+                            return Ok(true);
+                        }
+                        Some(Recovery::Edited) => {
+                            ctx.home.clear_pending_vault_creation()?;
+                            anyhow::bail!(
+                                "Vault {} は作成後に編集されました。解錠して現在の鍵を預け直してください",
+                                vault.id
+                            );
+                        }
+                        None => anyhow::bail!(
+                            "Vault {} はサーバに作成済みです。解錠してローカルの鍵を預け直してください",
+                            vault.id
+                        ),
                     }
-                    anyhow::bail!(
-                        "Vault {} はサーバに作成済みです。解錠してローカルの鍵を預け直してください",
-                        vault.id
-                    );
                 }
-            }
-            if new_request && matches!(err, AgentError::Denied { .. } | AgentError::Unsupported(_))
-            {
-                ctx.home.clear_pending_vault_creation()?;
             }
             return Err(anyhow::Error::from(err)
                 .context(format!("Vault {} の作成を開始できません", pending.id)));
@@ -283,19 +316,41 @@ pub(crate) fn create_if_supported(
             )));
         }
     };
-    if same_created_binding(&reply, &draft) && reply.encrypted_metadata != draft.encrypted_metadata
-    {
+    let mut returned = CachedVault::from(reply);
+    returned.creator_registry = Some(registry.clone().into());
+    if let Some(outcome) = recovered_vault(
+        account
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.stored.get(&returned.id)),
+        &pending,
+        &returned,
+    ) {
         ctx.home.clear_pending_vault_creation()?;
-        anyhow::bail!(
-            "Vault {} は作成後に編集されました。解錠して現在の鍵を預け直してください",
-            draft.id
-        );
+        match outcome {
+            Recovery::Stored => {
+                println!("Vault は作成済みです（{}）", returned.id);
+                return Ok(true);
+            }
+            Recovery::Edited => anyhow::bail!(
+                "Vault {} は作成後に編集されました。解錠して現在の鍵を預け直してください",
+                draft.id
+            ),
+        }
     }
-    let mut vault = checked_created_vault(reply, &draft)?;
+    let mut vault = checked_created_vault(returned, &draft)?;
     crate::keys::check_vault_epoch(Some(&ctx.home), &vault)?;
     let receipt = session::with_api(&ctx.home, account, |api| {
         api.vault_creation_receipt(&draft.id)
     })?;
+    VaultReceiptVerifier::parse(&request.setup.receipt_public_key)?.verify(
+        &pending.account.account_id,
+        vault.generation,
+        &draft,
+        &receipt,
+    )?;
+    pending.server_generation = Some(vault.generation);
+    ctx.home.save_pending_vault_creation(&pending)?;
     link.commit_vault_creation(&pending.account, &draft, vault.generation, &receipt)
         .with_context(|| {
             format!(
@@ -421,7 +476,7 @@ fn submit(
     })
 }
 
-fn same_created_binding(response: &VaultDto, draft: &CreatedVault) -> bool {
+fn same_created_binding(response: &CachedVault, draft: &CreatedVault) -> bool {
     response.id == draft.id
         && response.key_epoch == 1
         && response.generation > 0
@@ -434,13 +489,16 @@ fn same_created_binding(response: &VaultDto, draft: &CreatedVault) -> bool {
         && response.wrapping.recipient_key_generation == Some(draft.recipient_generation)
 }
 
-fn checked_created_vault(response: VaultDto, draft: &CreatedVault) -> anyhow::Result<CachedVault> {
+fn checked_created_vault(
+    response: CachedVault,
+    draft: &CreatedVault,
+) -> anyhow::Result<CachedVault> {
     anyhow::ensure!(
         same_created_binding(&response, draft)
             && response.encrypted_metadata == draft.encrypted_metadata,
         "サーバの確定応答が作成時の暗号文と一致しません"
     );
-    Ok(response.into())
+    Ok(response)
 }
 
 fn request_digest(id: &str, name: &str, description: &str) -> String {
@@ -454,43 +512,80 @@ fn request_digest(id: &str, name: &str, description: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash.finalize())
 }
 
-fn clear_completed_request(
-    ctx: &Ctx,
-    account: &Account,
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    Stored,
+    Edited,
+}
+
+fn recovered_vault(
+    stored: Option<&StoredVault>,
     pending: &PendingVaultCreation,
-    registry: &CreatorRegistry,
-) -> anyhow::Result<bool> {
-    let Some(draft) = pending.draft.as_ref() else {
-        return Ok(false);
-    };
-    let reply = match session::with_api(&ctx.home, account, |api| api.get_vault(&draft.id)) {
-        Ok(reply) => reply,
-        Err(err) if err.downcast_ref::<ApiError>().and_then(ApiError::status) == Some(404) => {
-            return Ok(false);
-        }
-        Err(err) => return Err(err),
-    };
-    if !same_created_binding(&reply, draft) {
-        return Ok(false);
+    vault: &CachedVault,
+) -> Option<Recovery> {
+    let draft = pending.draft.as_ref()?;
+    if vault.id != draft.id
+        || pending
+            .server_generation
+            .is_some_and(|generation| generation != vault.generation)
+    {
+        return None;
     }
-    let edited = reply.encrypted_metadata != draft.encrypted_metadata;
-    let mut vault = CachedVault::from(reply);
-    vault.creator_registry = Some(registry.clone().into());
-    let stored = account
-        .agent
-        .as_ref()
-        .and_then(|agent| agent.stored.get(&vault.id))
-        .is_some_and(|stored| stored.same_key(&vault));
-    if edited || stored {
-        ctx.home.clear_pending_vault_creation()?;
-        return Ok(true);
+    let same = same_created_binding(vault, draft);
+    if stored.is_some_and(|stored| stored.same_key(vault)) && (same || vault.key_epoch > 1) {
+        return Some(Recovery::Stored);
     }
-    Ok(false)
+    if same && vault.encrypted_metadata != draft.encrypted_metadata {
+        return Some(Recovery::Edited);
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovers_rotated_vault_only_with_the_current_deposited_key() {
+        let pending = PendingVaultCreation {
+            account: CreatorServiceAccount {
+                origin: "https://example.com".into(),
+                account_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                account_tag: "001122334455".into(),
+            },
+            id: "new-vault".into(),
+            request_digest: request_digest("new-vault", "Development", "first description"),
+            server_generation: Some(7),
+            draft: Some(CreatedVault {
+                id: "new-vault".into(),
+                account_key_id: "aa".repeat(16),
+                key_id: "bb".repeat(16),
+                recipient_generation: 2,
+                encrypted_metadata: "created meta".into(),
+                wrapped_key: "created wrap".into(),
+            }),
+        };
+        assert_ne!(
+            pending.request_digest,
+            request_digest(&pending.id, "Development", "changed")
+        );
+        let rotated = CachedVault::from(serde_json::from_value::<VaultDto>(serde_json::json!({
+            "id": pending.id, "generation": 7, "key_epoch": 2, "version": 9, "sync_cursor": 9,
+            "account_key_id": "aa".repeat(16), "encrypted_metadata": "rotated meta", "wrapped_key": "rotated wrap",
+        })).unwrap());
+        assert_eq!(recovered_vault(None, &pending, &rotated), None);
+        let stored = StoredVault::of(&rotated);
+        assert_eq!(
+            recovered_vault(Some(&stored), &pending, &rotated),
+            Some(Recovery::Stored)
+        );
+        let mut replaced = rotated;
+        replaced.generation = 8;
+        assert_eq!(
+            recovered_vault(Some(&StoredVault::of(&replaced)), &pending, &replaced),
+            None
+        );
+    }
 
     #[test]
     fn rejects_changed_create_responses_before_the_key_can_be_committed() {
@@ -508,7 +603,7 @@ mod tests {
             "recipient_key_id": draft.key_id, "recipient_key_generation": draft.recipient_generation,
             "encrypted_metadata": draft.encrypted_metadata, "wrapped_key": draft.wrapped_key,
         });
-        let decode = |value| serde_json::from_value(value).unwrap();
+        let decode = |value| CachedVault::from(serde_json::from_value::<VaultDto>(value).unwrap());
         assert_eq!(
             checked_created_vault(decode(response.clone()), &draft)
                 .unwrap()

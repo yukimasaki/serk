@@ -10,6 +10,7 @@ use serk_core::local_transfer::{Subject as TransferSubject, created_vault_key_id
 use serk_core::transfer::is_usable_recipient;
 use serk_core::vault_creation::{
     CreatedVault, CreatorServiceAccount, CreatorSetup, VaultCreationRequest, VaultReceiptVerifier,
+    valid_vault_text,
 };
 use serk_core::{VaultMetadata, encrypt_vault_metadata, generate_vault_key};
 
@@ -137,10 +138,7 @@ impl<P: Platform> Service<P> {
         };
         if conn.pipe_client_pid == 0
             || !valid_vault_id(&req.id)
-            || req.name.trim().is_empty()
-            || req.name.len() > 128
-            || req.name.chars().any(char::is_control)
-            || req.description.len() > 4096
+            || !valid_vault_text(&req.name, &req.description)
         {
             return bad(id, "invalid new Vault");
         }
@@ -160,7 +158,7 @@ impl<P: Platform> Service<P> {
             Err(err) => return engine_err(id, &err),
         };
         drafts.retain(|_, entry| entry.until > now && entry.generation == generation);
-        let at_capacity = drafts.len() >= MAX_DRAFTS;
+        let at_capacity = drafts.values().filter(|entry| entry.key.is_some()).count() >= MAX_DRAFTS;
         let existing = drafts.get_mut(&req.id);
         if let Some(old) = existing.as_ref() {
             if old.request_digest != digest {

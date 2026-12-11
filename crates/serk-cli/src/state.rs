@@ -574,6 +574,7 @@ pub(crate) struct PendingVaultCreation {
     pub account: serk_core::vault_creation::CreatorServiceAccount,
     pub id: String,
     pub request_digest: String,
+    pub server_generation: Option<i64>,
     pub draft: Option<serk_core::vault_creation::CreatedVault>,
 }
 

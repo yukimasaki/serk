@@ -469,17 +469,17 @@ pub fn vault_create(
 ) -> anyhow::Result<()> {
     crate::uri::validate_segment(crate::uri::Segment::Vault, name)
         .map_err(|e| anyhow::anyhow!("Vault の名前: {e}"))?;
-    let (mut account, store) = open_for_write(ctx)?;
+    let _creation_guard = ctx.home.lock_vault_creation()?;
     if crate::vault_creation::create_if_supported(
         ctx,
-        &account,
-        &store,
+        &ctx.home.account()?,
         name,
         description,
         sensitive,
     )? {
         return Ok(());
     }
+    let (mut account, store) = open_for_write(ctx)?;
     ensure_vault_name_free(&store, name, None)?;
     let id = new_id()?;
     // エージェントの方式では、サーバに作る前に、新しい Vault への書き込みを承認させる

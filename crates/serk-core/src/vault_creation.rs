@@ -41,6 +41,13 @@ pub struct VaultCreationRequest {
     pub description: String,
 }
 
+pub fn valid_vault_text(name: &str, description: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 128
+        && !name.chars().any(char::is_control)
+        && description.len() <= 4096
+}
+
 impl Drop for VaultCreationRequest {
     fn drop(&mut self) {
         use zeroize::Zeroize as _;
