@@ -26,6 +26,9 @@ import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
 import { PasskeySettings } from "./PasskeySettings";
 import { SettingsRow } from "./SettingsPanel";
 
+/** 利用者向けの再生成の手順（リポジトリの docs/help/account-key-rotation.md）。 */
+export const ACCOUNT_KEY_HELP_URL = "https://github.com/yukimasaki/serk/blob/main/docs/help/account-key-rotation.md";
+
 type View =
   | { kind: "row" }
   | { kind: "confirm" }
@@ -186,6 +189,10 @@ function AccountKeyRowBody({ session, onPasskeysChanged, onCodesShownChange, onR
           pending ? <span>再生成が完了していません（残り {remaining} 個の Vault）</span> : undefined
         }
       >
+        <span className="flex flex-wrap items-center justify-end gap-2">
+          <a className="text-label-large text-primary underline underline-offset-4" href={ACCOUNT_KEY_HELP_URL} target="_blank" rel="noreferrer">
+            ヘルプ
+          </a>
         {pending ? (
           <span className="flex flex-wrap justify-end gap-2">
             {pending && !snapshot.locked && state !== null && !state.started && (
@@ -210,6 +217,7 @@ function AccountKeyRowBody({ session, onPasskeysChanged, onCodesShownChange, onR
             再生成
           </Button>
         )}
+        </span>
       </SettingsRow>
       {error && (
         <div className="max-w-176 px-4 @min-[480px]:px-6">
