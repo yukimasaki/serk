@@ -15,6 +15,9 @@
 #   SERK_DEV_PUBLIC_URL   公開の URL を自分で決める（既定は tailscale status から
 #                         https://<host>.<tailnet>.ts.net:<SERK_DEV_HTTPS_PORT> を作る）
 #   SERK_DEV_TAILSCALE    0 なら Tailscale を使わない（http://localhost:<ポート> だけで開く）
+#   SERK_KEY_HIERARCHY_V2 1 なら、serk-server で鍵の階層の版 2 への切り替えを受け付ける（既定 0）
+#   SERK_PASSKEY_UNLOCK   1 なら、serk-server でパスキーの PRF で開く操作を受け付ける（既定 0）
+#                         この 2 つは serk-server と同じ名前で、動いているサーバと違えば up が止まる
 #
 # funnel は使わない（インターネットには出さない）。既存の serve の設定は変えない。
 set -euo pipefail
@@ -28,6 +31,8 @@ dev_dir="$(realpath -m -- "$dev_dir")"
 port="${SERK_DEV_PORT:-8185}"
 https_port="${SERK_DEV_HTTPS_PORT:-9185}"
 use_tailscale="${SERK_DEV_TAILSCALE:-1}"
+# serk-server に渡す機能の設定。値は 1 か 0 にそろえる。
+server_flags=(SERK_KEY_HIERARCHY_V2 SERK_PASSKEY_UNLOCK)
 
 # 試す用のアカウント。値はダミーで、開発用のサーバだけで使う。
 dev_email="dev@example.com"
@@ -79,6 +84,32 @@ start_time() {
   # shellcheck disable=SC2086 # 空白で分ける
   set -- $stat
   printf '%s\n' "${20:-}"
+}
+
+# 機能の設定の値を 1 か 0 にそろえる（serk-server の parse_bool と同じ語を受ける）。空なら 0。
+flag_value() {
+  case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" in
+    '' | 0 | false | no) printf '0\n' ;;
+    1 | true | yes) printf '1\n' ;;
+    *) die "$1 の値が不正です（1 か 0）: $2" ;;
+  esac
+}
+
+# 呼んだときに指定された機能の設定（`名前=値` を 1 行ずつ）。
+requested_flags() {
+  local name
+  for name in "${server_flags[@]}"; do
+    printf '%s=%s\n' "$name" "$(flag_value "$name" "${!name:-}")"
+  done
+}
+
+# 動いている serk-server の機能の設定（`名前=値` を 1 行ずつ）。読めなければ空。
+running_flags() {
+  local pid="$1" name env
+  env="$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null)" || return 0
+  for name in "${server_flags[@]}"; do
+    printf '%s=%s\n' "$name" "$(flag_value "$name" "$(printf '%s\n' "$env" | sed -n "s/^$name=//p" | tail -1)")"
+  done
 }
 
 # このスクリプトが起こした serk-server の pid。動いていなければ空。
@@ -195,6 +226,11 @@ start_server() {
     if [ "$(cat "$url_file" 2>/dev/null)" != "$url" ]; then
       die "動いているサーバ（pid $pid）の公開の URL が違います。scripts/dev-server.sh down で止めてから up してください"
     fi
+    local running
+    running="$(running_flags "$pid")"
+    if [ -n "$running" ] && [ "$running" != "$(requested_flags)" ]; then
+      die "動いているサーバ（pid $pid）の機能の設定が違います（$(printf '%s' "$running" | tr '\n' ' ')）。scripts/dev-server.sh down で止めてから、設定を付けて up してください"
+    fi
     step "serk-server は動いています（pid $pid）"
     return
   fi
@@ -206,6 +242,11 @@ start_server() {
   (
     # DB の URL には固定の相対パスを渡す（開発用の場所のパスを URL として解釈し直させない）。
     cd "$dev_dir"
+    # 機能の設定は、呼んだシェルの値によらず、1 か 0 にそろえて渡す。
+    local name
+    for name in "${server_flags[@]}"; do
+      export "$name=$(flag_value "$name" "${!name:-}")"
+    done
     SERK_BIND="127.0.0.1:$port" \
       SERK_DATABASE_URL="sqlite://serk.db?mode=rwc" \
       SERK_PUBLIC_URL="$url" \
@@ -323,11 +364,14 @@ seed() {
 }
 
 summary() {
-  local url pid state
+  local url pid state flags=""
   url="$(cat "$url_file" 2>/dev/null || true)"
   pid="$(running_pid)"
   state="止まっています"
-  [ -z "$pid" ] || state="動いています（pid $pid）"
+  if [ -n "$pid" ]; then
+    state="動いています（pid $pid）"
+    flags="$(running_flags "$pid" | sed 's/^/  /; s/=1$/: 有効/; s/=0$/: 無効/')"
+  fi
   cat <<EOF
 
 ------------------------------------------------------------
@@ -335,7 +379,9 @@ serk-server：$state
   WebUI（tailnet の端末から）: ${url:-（未設定）}
   WebUI（この端末から）      : $local_url
   ログ                       : $log_file
-
+${flags:+機能の設定：
+$flags
+}
 試す用のアカウント：
   メールアドレス     : $dev_email
   マスターパスワード : $dev_password
@@ -422,6 +468,11 @@ cmd_reset() {
   rm -rf -- "$dev_dir"
   cmd_up
 }
+
+# 機能の設定の値を、どのコマンドでも先に確かめる（不正な値で止める）。
+for flag in "${server_flags[@]}"; do
+  flag_value "$flag" "${!flag:-}" >/dev/null
+done
 
 target="$(target_dir)"
 target_release="$target/release"
