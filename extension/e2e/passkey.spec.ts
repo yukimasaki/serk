@@ -65,6 +65,7 @@ test("パスキーを登録したアカウントは、承認の画面で承認�
       const { cdp, authenticatorId } = await virtualAuthenticator(context, page);
       await page.goto(web);
       await page.getByLabel("メールアドレス", { exact: true }).fill(EMAIL);
+      await page.getByRole("button", { name: "次へ" }).click();
       await page.getByLabel("マスターパスワード", { exact: true }).fill(PASSWORD);
       await page.getByLabel("Secret Key", { exact: true }).fill(seeded.secretKey);
       await page.getByRole("button", { name: "ログイン", exact: true }).click();

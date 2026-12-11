@@ -32,10 +32,12 @@ import { fromBase64Url, readJsonAndWipe, toBase64Url, utf8 } from "@web/lib/enco
 import { linkableUrl } from "@web/lib/url";
 import { atLeast, costChecks } from "@web/vault/kdfPolicy";
 import {
+  ACCOUNT_CHANGED,
   SERVER_OUTDATED,
   checkAccount,
+  forgetChangedPair,
+  pairedAccountId,
   recordAccount,
-  type AccountConfirmation,
 } from "@web/vault/accountRecords";
 import {
   COST_LOWERED,
@@ -66,6 +68,7 @@ import {
   SESSION_ACCESS_TOKEN,
   SESSION_LAST_ACTIVE,
   SESSION_UNLOCK,
+  accountKnownKey,
   accountMarkersKey,
   knownKey,
   knownKeyOf,
@@ -204,18 +207,17 @@ export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張�
 /** この版より前にログインし、サーバが `account_id` を返す版になった（ADR 0016 の 3-3）。 */
 export const RELOGIN_FOR_ACCOUNT_ID = "ログインし直してください。";
 
-/** 同期を始める前の確かめの題（WebUI と同じ。ADR 0016 の 3-3）。 */
-export const ACCOUNT_CONFIRM_TITLES: Record<AccountConfirmation, string> = {
-  rebuild: "今回の同期では、サーバのデータが古い状態に戻されていても検出できません。続けますか？",
-  newAccount: "この拡張で初めてのアカウントです。続けますか？",
-  changed: "前にログインしたアカウントと違います。別のアカウントとして使いますか？",
-};
+/** ［この端末から削除］で、記録を消し切れなかった（WebUI の `FORGET_FAILED` と同じ文）。 */
+export const FORGET_CHANGED_FAILED = "この端末から削除できませんでした。";
 
-/** ログインを続ける前に、利用者に確かめる（ポップアップは答えを付けて送り直す）。 */
-class AccountConfirmRequired extends UserError {
-  constructor(readonly kind: AccountConfirmation) {
-    super(ACCOUNT_CONFIRM_TITLES[kind]);
-    this.name = "AccountConfirmRequired";
+/**
+ * このメールアドレスで前にログインしたアカウントと違う `account_id` が返った（ADR 0016 の 3-3 の `changed`）。
+ * 同期を始めずにログインを止め、ポップアップに文と［この端末から削除］を出す（`View.accountChanged`）。
+ */
+class AccountChanged extends UserError {
+  constructor() {
+    super(ACCOUNT_CHANGED);
+    this.name = "AccountChanged";
   }
 }
 
@@ -263,8 +265,6 @@ type SignIn = {
   storeSecretKey: boolean;
   reselect: boolean;
   epoch: number;
-  /** 同期を始める前の確かめ（ADR 0016 の 3-3）に、利用者が答えたもの。 */
-  confirmAccount?: AccountConfirmation;
 };
 
 /** 2 段階認証の承認を待っているログイン（ADR 0015 の 3-2）。service worker のメモリにだけ持つ。 */
@@ -340,10 +340,17 @@ export class Controller {
   private api: ApiClient | null = null;
   private known: KnownRevisions | null = null;
   /**
-   * 同期を始める前の確かめ（ADR 0016 の 3-3）を待っているログイン。認証は済んでいるので、普通のセッションと
-   * 導出した鍵をメモリに持ち、答え（`confirmAccount`）で続けるか捨てる。
+   * 前にログインしたアカウントと違うので止めたログイン（ADR 0016 の 3-3 の `changed`）。サーバとメールアドレスと、
+   * 止めたときにこのメールアドレスと組だった前の `account_id`。［この端末から削除］（`forgetChangedAccount`）で、
+   * この ID の記録を消す。消し終えるまで持ち、途中で失敗したらやり直せるようにする。
    */
-  private accountConfirm: { signIn: SignIn; kind: AccountConfirmation } | null = null;
+  private accountChanged: {
+    serverUrl: string;
+    email: string;
+    previousId: string;
+    /** 対象のアカウントを置いていた。セッションの領域のアクセストークンも消し切るまで、やり直しで消す。 */
+    clearSession?: boolean;
+  } | null = null;
   /** ログインで確かめた、まだ印に残していないアカウント（初回の同期が済んだら残す。ADR 0016 の 3-3）。 */
   private pendingRecord: { serverUrl: string; email: string; accountId: string; recovery?: RecoveryEvent } | null = null;
   private knownStore: ChromeKnownStorage | null = null;
@@ -567,8 +574,8 @@ export class Controller {
         case "cancelSelect":
           await this.cancelSelecting();
           break;
-        case "confirmAccount":
-          await this.enqueue(() => this.answerAccountConfirm(req.answer));
+        case "forgetChangedAccount":
+          await this.enqueue(() => this.forgetChangedAccount(req.previousId));
           break;
         case "unlock":
           await this.enqueue(() => this.unlock(req.password, req.secretKey));
@@ -586,6 +593,7 @@ export class Controller {
           await this.enqueue(() => this.syncNow(this.epoch));
           break;
         case "logout":
+          this.accountChanged = null;
           await this.logout();
           break;
         case "setAutoLock":
@@ -606,8 +614,8 @@ export class Controller {
       }
       return { ok: true, view: this.view() };
     } catch (err) {
-      // 確かめを待つ状態にした（`view().accountConfirm`）。失敗ではない。
-      if (err instanceof AccountConfirmRequired) return { ok: true, view: this.view() };
+      // 止めた理由と次の操作は、ポップアップが `view().accountChanged` で出す。
+      if (err instanceof AccountChanged) return { ok: true, view: this.view() };
       const context = req.type === "login" || req.type === "recoveryLogin" ? "login" : "other";
       return { ok: false, error: describeError(err, context), view: this.view() };
     }
@@ -858,13 +866,12 @@ export class Controller {
 
   /**
    * 認証のあと（普通のセッションで）`GET /account` を呼び、確認済みの基準をどのアカウントの記録で引くかを決める
-   * （ADR 0016 の 3-3）。確かめが要り、利用者がまだ答えていなければ `AccountConfirmRequired`。
+   * （ADR 0016 の 3-3）。前にログインしたアカウントと違えば `AccountChanged`。
    */
   private async resolveAccount(
     api: ApiClient,
     serverUrl: string,
     email: string,
-    answered: AccountConfirmation | undefined,
     prev: StoredAccount | null,
   ): Promise<{ accountId: string | null; email: string }> {
     const info = await api.account();
@@ -885,17 +892,19 @@ export class Controller {
         return { accountId: null, email };
       case "outdated":
         throw new UserError(SERVER_OUTDATED);
+      case "changed":
+        this.accountChanged = { serverUrl, email, previousId: pairedAccountId(store, markersKey, email)! };
+        throw new AccountChanged();
+      // 前の版の記録から作り直す・この拡張で初めてのアカウントは、確かめずに空の基準で始める（ADR 0016 の
+      // 3-3。最初の同期で 1 回だけ巻き戻しを見逃しうる）。
       case "rebuild":
       case "newAccount":
-      case "changed":
-        if (answered !== check.kind) throw new AccountConfirmRequired(check.kind);
-        break;
       case "known":
       case "first":
         break;
     }
-    // 印は、このアカウントの初回の同期が済んでから残す（`syncNow` の終わり）。確かめに答えたあとにログインが
-    // 失敗したら残さず、次のログインでも確かめる。
+    // 印は、このアカウントの初回の同期が済んでから残す（`syncNow` の終わり）。初回の同期の前にログインが
+    // 失敗したら残さない。
     this.pendingRecord = { serverUrl, email: info!.email, accountId: check.accountId, recovery: recoveryEventOf(info) };
     return { accountId: check.accountId, email: info!.email };
   }
@@ -1016,8 +1025,8 @@ export class Controller {
       matches: this.keyring ? this.autofill.matches() : [],
       agent: account?.agent ? (this.link?.connected ? "connected" : "disconnected") : null,
       agentFingerprint: this.agentFingerprint,
-      accountConfirm: this.accountConfirm
-        ? { kind: this.accountConfirm.kind, title: ACCOUNT_CONFIRM_TITLES[this.accountConfirm.kind] }
+      accountChanged: this.accountChanged
+        ? { email: this.accountChanged.email, previousId: this.accountChanged.previousId }
         : null,
     };
   }
@@ -1072,7 +1081,7 @@ export class Controller {
     const sameLogin = !!prev && prev.serverUrl === serverUrl && prev.email.toLowerCase() === email.toLowerCase();
     const secretKey = this.secretKeyFrom(req.secretKey, sameLogin ? prev : null);
     await this.cancelSelecting();
-    await this.dropAccountConfirm();
+    this.accountChanged = null;
     const epoch = this.epoch;
 
     const fullTokens: Selecting["fullTokens"] = { current: null };
@@ -1119,7 +1128,7 @@ export class Controller {
       }
       await this.afterSignIn(signIn);
     } finally {
-      if (!handedOver && (stage === null || this.accountConfirm?.signIn.stage !== stage)) {
+      if (!handedOver) {
         stage?.clear();
         stage?.free();
         secretKey.fill(0);
@@ -1135,16 +1144,7 @@ export class Controller {
     const { api, fullTokens, stage, secretKey, serverUrl, email, kdf, same: sameLogin, prev, epoch } = signIn;
     let keyring: Keyring | null = null;
     try {
-      let resolved: { accountId: string | null; email: string };
-      try {
-        resolved = await this.resolveAccount(api, serverUrl, email, signIn.confirmAccount, prev);
-      } catch (err) {
-        if (err instanceof AccountConfirmRequired) {
-          // 答えを待つ。セッションと鍵は、答えるか取りやめるまで持つ（呼び出し元は鍵を消さない）。
-          this.accountConfirm = { signIn, kind: err.kind };
-        }
-        throw err;
-      }
+      const resolved = await this.resolveAccount(api, serverUrl, email, prev);
       this.check(epoch);
       const identity = { serverUrl, email: resolved.email, accountId: resolved.accountId };
       const same = sameAccount(prev, identity);
@@ -1215,45 +1215,97 @@ export class Controller {
     } catch (err) {
       keyring?.clear();
       keyring?.free();
-      if (this.selecting?.api !== api && this.accountConfirm?.signIn.api !== api) {
+      if (this.selecting?.api !== api) {
         await this.discardSession(serverUrl, api, fullTokens.current, false);
       }
       throw err;
     }
   }
 
-  /** 確かめに答えた。続けるなら、答えを付けてログインの続きを行う。 */
-  private async answerAccountConfirm(answer: boolean): Promise<void> {
-    const pending = this.accountConfirm;
-    if (!pending) throw new UserError("ログインし直してください。");
-    this.accountConfirm = null;
-    if (!answer) {
-      await this.releaseSignIn(pending.signIn, true);
-      return;
-    }
+  /**
+   * ［この端末から削除］：`changed` で止めたアカウントの、この拡張の記録を消す。このメールアドレスと止めたときの
+   * 前の `account_id` の組を外し、その ID をほかのメールアドレスで使っていなければ、ID の印と確認済みの基準も消す
+   * （`forgetChangedPair`）。置いているアカウント（保存領域の `account`）がその ID なら、ログアウトして消す
+   * （Secret Key・Vault の選択・セッション）。消したあとのログインは、印の無いアカウントとして始まる。
+   *
+   * 保存領域を読み直して、対象が残っていないことを確かめてから成功にする。途中で失敗したら `accountChanged` を
+   * 残す（もう一度押すと、同じ ID で続きから消す）。どの手順も前の ID だけを対象にするので、やり直しても新しい
+   * アカウントの記録には触れない。
+   */
+  private async forgetChangedAccount(target: string): Promise<void> {
+    const changed = this.accountChanged;
+    // 押したポップアップが出していた対象と、今の対象が違えば消さない（ほかのポップアップで別のログインが止まった）。
+    if (!changed || changed.previousId !== target) return;
+    const { serverUrl, email, previousId } = changed;
+    const markersKey = accountMarkersKey(serverUrl);
+    const knownKeyName = accountKnownKey(serverUrl, previousId);
+    const isTarget = (a: StoredAccount | null) => !!a && a.serverUrl === serverUrl && a.accountId === previousId;
+    let pending: Revocation | null = null;
     try {
-      await this.afterSignIn({ ...pending.signIn, confirmAccount: pending.kind, epoch: this.epoch });
-    } finally {
-      // 続けた結果、また確かめを待つことになったら（ほかの種類）、鍵はそのまま持つ。
-      const again = this.accountConfirm as { signIn: SignIn } | null;
-      if (again?.signIn.stage !== pending.signIn.stage) await this.releaseSignIn(pending.signIn, false);
+      const got = await this.platform.local.get([markersKey, LOCAL_ACCOUNT]);
+      // 印の計算は手元の写しで行い、書き込みは待って失敗を確かめる（`ChromeKnownStorage` は失敗を返さない）。
+      const values = new Map<string, string>();
+      const removed = new Set<string>();
+      if (typeof got[markersKey] === "string") values.set(markersKey, got[markersKey]);
+      forgetChangedPair(
+        {
+          getItem: (k) => values.get(k) ?? null,
+          setItem: (k, v) => void values.set(k, v),
+          removeItem: (k) => void removed.add(k),
+        },
+        markersKey,
+        email,
+        previousId,
+        knownKeyName,
+      );
+      const markers = values.get(markersKey);
+      if (markers !== undefined) await this.platform.local.set({ [markersKey]: markers });
+      // 基準は、ほかのメールアドレスがこの ID を指していないときだけ消す（`forgetChangedPair` が消すと決めた）。
+      if (removed.has(knownKeyName)) await this.platform.local.remove([knownKeyName]);
+
+      // 置いているアカウントがその ID なら、ログアウトと同じ形で消す。メモリに無くても（前の試みの途中で失敗した）、
+      // 保存領域に残っていれば消す。失効の要求を記録してから、アカウントを消す（あいだで止まってもトークンを失わない）。
+      const inMemory = isTarget(this.account);
+      const stored = parseAccount(got[LOCAL_ACCOUNT]);
+      const account = inMemory ? this.account : isTarget(stored) ? stored : null;
+      if (account) {
+        changed.clearSession = true;
+        if (inMemory) {
+          const api = this.api;
+          await this.lock(null);
+          this.api = null;
+          this.account = null;
+          api?.clearTokens();
+          await this.persisting.catch(() => undefined);
+          this.itemOptions = new Map();
+          this.link?.close();
+        }
+        const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
+        const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
+        if (account.refreshToken) {
+          const token = account.refreshToken;
+          pending = await this.addRevocation(account.serverUrl, { accessToken: access, refreshToken: token }, true);
+          // `updateRevocations` は書き込みの失敗を返さないので、読み直して記録できたかを確かめてから消す。
+          const recorded = parseRevocations((await this.platform.local.get([LOCAL_REVOCATIONS]))[LOCAL_REVOCATIONS]);
+          if (!recorded.some((r) => r.refreshToken === token)) throw new Error("revocation not recorded");
+        }
+        await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS, LOCAL_REVOKED]);
+      }
+      if (changed.clearSession) await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
+
+      // 読み直して、対象が残っていないことを確かめる。
+      const after = await this.platform.local.get([LOCAL_ACCOUNT, markersKey]);
+      if (isTarget(parseAccount(after[LOCAL_ACCOUNT]))) throw new Error("account remains");
+      const afterStore = { getItem: (k: string) => (typeof after[k] === "string" ? (after[k] as string) : null), setItem: () => undefined };
+      if (pairedAccountId(afterStore, markersKey, email) === previousId) throw new Error("pair remains");
+      if (changed.clearSession && (await this.platform.session.get([SESSION_ACCESS_TOKEN]))[SESSION_ACCESS_TOKEN] !== undefined) {
+        throw new Error("session remains");
+      }
+    } catch {
+      throw new UserError(FORGET_CHANGED_FAILED);
     }
-  }
-
-  /** 確かめを待っているログインを捨てる（ロック・新しいログイン）。 */
-  private async dropAccountConfirm(): Promise<void> {
-    const pending = this.accountConfirm;
-    if (!pending) return;
-    this.accountConfirm = null;
-    await this.releaseSignIn(pending.signIn, true);
-  }
-
-  /** ログインの途中の鍵を消す。`discard` なら、受け取った普通のセッションも失効させる。 */
-  private async releaseSignIn(signIn: SignIn, discard: boolean): Promise<void> {
-    signIn.stage.clear();
-    signIn.stage.free();
-    signIn.secretKey.fill(0);
-    if (discard) await this.discardSession(signIn.serverUrl, signIn.api, signIn.fullTokens.current, false);
+    if (this.accountChanged === changed) this.accountChanged = null;
+    if (pending) await this.sendOne(pending).catch(() => undefined);
   }
 
   // ---- 2 段階認証の承認（ADR 0015 の 3-2） ----
@@ -1324,7 +1376,8 @@ export class Controller {
       }
       await this.enqueue(() => this.completeApproval(approving)).catch((err: unknown) => {
         // 利用者が取りやめた・ロックした（`Cancelled`）なら、知らせは出さない。
-        if (!(err instanceof Cancelled)) this.addNotice(describeError(err, "login"));
+        // `changed` は、ポップアップが文と［この端末から削除］を出す（`view().accountChanged`）。
+        if (!(err instanceof Cancelled) && !(err instanceof AccountChanged)) this.addNotice(describeError(err, "login"));
       });
       return;
     }
@@ -1350,11 +1403,9 @@ export class Controller {
       await this.afterSignIn({ ...signIn, epoch: this.epoch });
     } finally {
       if (this.approving === approving) this.approving = null;
-      if (this.accountConfirm?.signIn.stage !== signIn.stage) {
-        signIn.stage.clear();
-        signIn.stage.free();
-        signIn.secretKey.fill(0);
-      }
+      signIn.stage.clear();
+      signIn.stage.free();
+      signIn.secretKey.fill(0);
       await this.platform.session.remove([SESSION_APPROVAL]).catch(() => undefined);
     }
   }
@@ -1759,7 +1810,6 @@ export class Controller {
     void this.cancelSelecting();
     // 承認を待っているログインも取りやめ、導出した鍵を消す。
     this.endApproval(null);
-    void this.dropAccountConfirm();
     this.notices = reason ? [reason] : [];
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
