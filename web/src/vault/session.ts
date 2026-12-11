@@ -1889,7 +1889,7 @@ export class VaultSession {
     return this.verifyCreatorCheckpoint(pin);
   }
 
-  async sendCreatorCheckpoint(requestId: string): Promise<void> {
+  async sendCreatorCheckpoint(offer: LocalTransferOffer): Promise<void> {
     const keyring = this.requireKeyring();
     const epoch = this.epoch;
     const pin = await this.verifiedCreatorCheckpoint();
@@ -1902,8 +1902,6 @@ export class VaultSession {
       subject: { purpose: "creator_checkpoint" },
     };
     const transport = localCheckpointTransport();
-    const offer = await transport.offer(requestId) as LocalTransferOffer;
-    if (offer.request?.request_id !== requestId) throw new UserError("Windows サービスの要求が一致しません。");
     const reply = await keyring.sealLocalCheckpoint(
       JSON.stringify(offer), JSON.stringify(expected), pairing, JSON.stringify(pin),
     );
