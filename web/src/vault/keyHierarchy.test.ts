@@ -113,6 +113,18 @@ describe("鍵の階層の版 2", () => {
     await session.logout();
   });
 
+  it("初回ペアリングの確認をやり直しても、同じ封印済みの下書きを使う", async () => {
+    server.accountApi = true;
+    const { secretKey } = await v2Account();
+    const first = await login(secretKey);
+    const draft = await first.prepareLocalPairing();
+    await expect(first.saveLocalPairing(draft.sealed, "A".repeat(43))).rejects.toThrow();
+    await first.logout();
+    const resumed = await login(secretKey);
+    await expect(resumed.prepareLocalPairing()).resolves.toEqual(draft);
+    await resumed.logout();
+  });
+
   it("確認値のエクスポートで署名鍵の失効を確認したら、Vault の平文を破棄する", async () => {
     server.accountApi = true;
     const { secretKey, vaultId, itemId } = await v2Account();

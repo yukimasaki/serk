@@ -34,7 +34,6 @@ export function saveLocalPairing(accountId: string, sealed: string): void {
   clearLocalPairingDraft(accountId);
 }
 
-
 export function readLocalPairingDraft(accountId: string): string | null {
   return localStorage.getItem(pairingStorageKey(accountId) + ".draft");
 }
