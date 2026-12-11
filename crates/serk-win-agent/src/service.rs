@@ -1965,7 +1965,6 @@ mod tests {
     struct MockState {
         creators: std::collections::BTreeMap<String, serk_core::creator::CreatorSigningKey>,
         checkpoints: std::collections::BTreeMap<(String, String, String), CreatorRegistryPin>,
-        web_pairings: std::collections::BTreeMap<String, serk_core::local_transfer::PairingKey>,
         approvals: Vec<Approval>,
         prompts: Vec<PromptText>,
         unlock_calls: usize,
@@ -2001,26 +2000,6 @@ mod tests {
     }
 
     impl Platform for Mock {
-        fn load_web_pairing(
-            &self,
-            slot: &str,
-        ) -> Result<Option<serk_core::local_transfer::PairingKey>, PlatformError> {
-            Ok(self.st().web_pairings.get(slot).map(|key| {
-                serk_core::local_transfer::PairingKey::from_slice(key.as_bytes()).unwrap()
-            }))
-        }
-        fn save_web_pairing(
-            &self,
-            slot: &str,
-            key: &serk_core::local_transfer::PairingKey,
-        ) -> Result<(), PlatformError> {
-            self.st().web_pairings.insert(
-                slot.into(),
-                serk_core::local_transfer::PairingKey::from_slice(key.as_bytes()).unwrap(),
-            );
-            Ok(())
-        }
-
         fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError> {
             let hook = {
                 let mut st = self.st();
@@ -3359,13 +3338,13 @@ mod tests {
         use base64::Engine as _;
         let pairing = PairingKey::generate().unwrap();
         let pair = json!({"v": 2, "cmd": "local_pair", "transfer_origin": scope.origin,
-            "transfer_account_id": account_id, "material": base64::engine::general_purpose::STANDARD.encode(pairing.as_bytes())
+            "transfer_account_id": account_id, "transfer_account_tag": "001122334455", "material": base64::engine::general_purpose::STANDARD.encode(pairing.as_bytes())
         });
         assert_eq!(
             signed.approved(&pair.to_string(), key(), CHOICE_ONCE)["ok"],
             true
         );
-        let start = json!({"v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope, "transfer_account_tag": ""});
+        let start = json!({"v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope, "transfer_account_tag": "001122334455"});
         let result = signed.send(&start.to_string());
         let offer: Offer = serde_json::from_value(result["result"]["offer"].clone()).unwrap();
         let pin = CreatorRegistryPin {

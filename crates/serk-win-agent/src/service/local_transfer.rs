@@ -216,9 +216,10 @@ impl<P: Platform> Service<P> {
                 return bad(id, "invalid checkpoint request");
             }
         }
-        let Ok(slot) = serk_core::local_transfer::pairing_slot(
+        let Ok(slot) = pairing_slot(
             &request.scope.origin,
             &request.scope.account_id,
+            &transfer.account_tag,
         ) else {
             return bad(id, "invalid pairing scope");
         };
