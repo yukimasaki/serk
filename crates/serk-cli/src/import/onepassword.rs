@@ -432,7 +432,8 @@ pub(crate) trait Op {
     /// `op <args>` を実行し、標準出力を返す。
     fn run(&self, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, OpError>;
 
-    /// 直前に呼んだプログラムの種類（止まるときの文を選ぶのに使う）。
+    /// 直前に呼んだプログラムの種類（止まるときの文を選ぶのに使う）。何も起動できていなければ、
+    /// WSL では [`OpFlavor::WslLinux`]。
     fn flavor(&self) -> OpFlavor {
         OpFlavor::Plain
     }
@@ -490,9 +491,16 @@ pub(crate) struct OpCli {
 impl OpCli {
     pub(crate) fn new(program: Option<&Path>, wsl: bool) -> Self {
         Self {
-            program: program.map(Path::to_path_buf),
+            // 区切りの無い値は、`Command` が PATH から探してしまうので、今のフォルダのパスにする。
+            program: program.map(|p| {
+                if p.parent().is_some_and(|d| d.as_os_str().is_empty()) {
+                    Path::new(".").join(p)
+                } else {
+                    p.to_path_buf()
+                }
+            }),
             wsl,
-            flavor: Cell::new(OpFlavor::Plain),
+            flavor: Cell::new(OpFlavor::of(Path::new("op"), wsl)),
         }
     }
 
@@ -846,6 +854,10 @@ fn op_vaults(op: &dyn Op) -> anyhow::Result<Vec<SourceVault>> {
     let out = op
         .run(&["vault", "list", "--format", "json"])
         .map_err(|e| match e {
+            // WinGet で入れた `op.exe` は PATH に無いことがある。
+            OpError::Missing if op.flavor() == OpFlavor::WslLinux => {
+                anyhow::anyhow!("{OP_MISSING}{OP_WSL_HELLO}")
+            }
             OpError::Failed(_) => anyhow::anyhow!(signin_message(op.flavor(), op.specified())),
             other => op_error("op vault list", other),
         })?;
@@ -2177,6 +2189,35 @@ mod tests {
         for wsl in [true, false] {
             assert_eq!(OpCli::new(Some(path), wsl).candidates(), [path]);
         }
+    }
+
+    #[test]
+    fn op_option_without_separator_is_not_searched_in_path() {
+        let program = |p: &str| {
+            let op = OpCli::new(Some(Path::new(p)), false);
+            op.specified().unwrap().as_os_str().to_owned()
+        };
+        assert_eq!(program("op"), "./op");
+        assert_eq!(program("./op"), "./op");
+        assert_eq!(program("bin/op"), "bin/op");
+        assert_eq!(program("/usr/bin/op"), "/usr/bin/op");
+    }
+
+    #[test]
+    fn missing_op_in_wsl_mentions_the_op_option() {
+        let message = |flavor| {
+            let op = FakeOp {
+                missing: true,
+                flavor: Some(flavor),
+                ..FakeOp::default()
+            };
+            list(&Source::Op(&op)).unwrap_err().to_string()
+        };
+        assert!(!message(OpFlavor::Plain).contains("--op"));
+        let wsl = message(OpFlavor::WslLinux);
+        assert!(wsl.contains("インストール"), "{wsl}");
+        assert!(wsl.contains("--op"), "{wsl}");
+        assert!(wsl.contains("op.exe"), "{wsl}");
     }
 
     #[test]
