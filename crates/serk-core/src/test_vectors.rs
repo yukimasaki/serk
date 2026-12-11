@@ -1274,6 +1274,35 @@ pub const TOTP_REJECTED: &[(&str, &str)] = &[
     ),
 ];
 
+/// ADR 0020 の公開鍵ラップ。RFC 9180 の手順を Python と libsodium で別に実行して照合した値。
+pub mod account_encryption {
+    use crate::account_encryption::{AccountEncryptionBinding, PublicVaultKeyBinding};
+
+    pub const ACCOUNT_ID: &str = "42";
+    pub const KEY_ID: &str = "0123456789abcdef0123456789abcdef";
+    pub const GENERATION: u64 = 3;
+    pub const VAULT_ID: &str = "vault-α";
+    pub const KEY_EPOCH: u64 = 7;
+    pub const VAULT_KEY: [u8; 32] = [0x56; 32];
+    pub const PRIVATE_WRAP: &str = "v1:account-private-key:xchacha20poly1305:AAECAwQFBgcICQoLDA0ODxAREhMUFRYX:k1G15eY9a1Jzd9ULLaLdxKlcGXDnJ8XQKmaFhDXJa_aFk0pvfMHPaSHknzVf005k";
+    pub const PUBLIC_MAC: &str =
+        "v1:account-public-key:hmac-sha256:lMC5peD8p9ywM-zzXjCQ6j4pacH5kqDOuYE1V097oO8";
+    pub const VAULT_WRAP: &str = "v1:vault-key:hpke-x25519-hkdf-sha256-chacha20poly1305:0123456789abcdef0123456789abcdef:CaJkmkt7eYo-MF73qky8PRAJgxhvjQwMHiBT_jEKy2k:XGvmhIRNpqDFptNVt7JARRWV6ZkLOKmrw5rzWvbTSybYfK1tj5zUY0b1XFKLl0wY";
+    pub const PUBLIC_KEY_HEX: &str =
+        "2a082bd0a097bda77158deadbecf043d15e5d09845bf8cfcd2d294d0b0a4ed04";
+
+    pub const RECIPIENT: AccountEncryptionBinding<'static> = AccountEncryptionBinding {
+        account_id: ACCOUNT_ID,
+        key_id: KEY_ID,
+        generation: GENERATION,
+    };
+    pub const VAULT: PublicVaultKeyBinding<'static> = PublicVaultKeyBinding {
+        recipient: RECIPIENT,
+        vault_id: VAULT_ID,
+        key_epoch: KEY_EPOCH,
+    };
+}
+
 /// 常駐エージェントから拡張へ Vault Key を渡すときの包み方（[`crate::transfer`]。ADR 0014 の 6）。
 /// ネイティブ（常駐エージェント）と WASM（拡張）で同じ値になることを確かめる。
 pub mod key_transfer {

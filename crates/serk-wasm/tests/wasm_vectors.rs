@@ -1569,3 +1569,97 @@ fn adopt_master_verified_into_prf_keyring() {
             .is_err()
     );
 }
+
+#[wasm_bindgen_test]
+fn public_vault_wrap_golden_vectors_in_keyring() {
+    use serk_core::test_vectors::{account_encryption as v, account_key_vectors as old};
+    use serk_wasm::AccountEncryptionBinding;
+
+    let m = KDF_V2_VECTOR.master_params();
+    let mut keyring = first_stage()
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    keyring
+        .unlock_account_key_with_master(old::ACCOUNT_KEY_ID, old::MASTER_WRAP)
+        .unwrap();
+    let binding =
+        AccountEncryptionBinding::new(v::ACCOUNT_ID.into(), v::KEY_ID.into(), v::GENERATION);
+    let public_key = Uint8Array::from(decode_hex(v::PUBLIC_KEY_HEX).as_slice());
+    keyring
+        .verify_account_encryption_public_key(&binding, &public_key, v::PUBLIC_MAC)
+        .unwrap();
+    keyring
+        .verify_account_encryption_keypair(&binding, &public_key, v::PRIVATE_WRAP)
+        .unwrap();
+    keyring
+        .unlock_vault_with_account_encryption_key(
+            &binding,
+            v::VAULT_ID,
+            v::KEY_EPOCH,
+            &public_key,
+            v::PRIVATE_WRAP,
+            v::VAULT_WRAP,
+        )
+        .unwrap();
+    assert_eq!(
+        keyring.export_vault_key(v::VAULT_ID).unwrap().to_vec(),
+        v::VAULT_KEY
+    );
+
+    for (vault_id, epoch, wrapped) in [
+        (v::VAULT_ID, v::KEY_EPOCH + 1, v::VAULT_WRAP),
+        ("other", v::KEY_EPOCH, v::VAULT_WRAP),
+        (v::VAULT_ID, v::KEY_EPOCH, old::VAULT_WRAP),
+    ] {
+        assert!(
+            keyring
+                .unlock_vault_with_account_encryption_key(
+                    &binding,
+                    vault_id,
+                    epoch,
+                    &public_key,
+                    v::PRIVATE_WRAP,
+                    wrapped,
+                )
+                .is_err()
+        );
+    }
+    assert!(keyring.export_vault_key("other").is_err());
+    assert_eq!(
+        keyring.export_vault_key(v::VAULT_ID).unwrap().to_vec(),
+        v::VAULT_KEY
+    );
+
+    let fresh = keyring.create_account_encryption_key(&binding).unwrap();
+    let fresh_public = fresh.public_key();
+    keyring
+        .verify_account_encryption_public_key(&binding, &fresh_public, &fresh.public_key_mac())
+        .unwrap();
+    let wrapped = keyring
+        .wrap_vault_key_for_account(&binding, v::VAULT_ID, v::KEY_EPOCH, &fresh_public)
+        .unwrap();
+    keyring
+        .unlock_vault_with_account_encryption_key(
+            &binding,
+            v::VAULT_ID,
+            v::KEY_EPOCH,
+            &fresh_public,
+            &fresh.wrapped_private_key(),
+            &wrapped,
+        )
+        .unwrap();
+    assert_eq!(
+        keyring.export_vault_key(v::VAULT_ID).unwrap().to_vec(),
+        v::VAULT_KEY
+    );
+    assert!(
+        keyring
+            .verify_account_encryption_keypair(&binding, &fresh_public, v::PRIVATE_WRAP)
+            .is_err()
+    );
+}
