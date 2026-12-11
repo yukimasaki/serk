@@ -40,10 +40,11 @@ const login = (secretKey: string) => VaultSession.login(new ApiClient(), EMAIL, 
 const posts = (path: string) => server.requests.filter((r) => r.method === "POST" && r.path === `/api/v1${path}`);
 
 /** 第 2 段を持つアカウントに Vault とアイテムを作り、別の端末で版 2 に切り替える。 */
-async function v2Account(): Promise<{ secretKey: string; vaultId: string; itemId: string; accountKeyId: string }> {
+async function v2Account(accountId?: string): Promise<{ secretKey: string; vaultId: string; itemId: string; accountKeyId: string }> {
   server.kdfTarget = TARGET;
   const secretKey = newSecretKey();
   await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);
+  if (accountId) server.user(EMAIL).accountId = accountId;
   const session = await login(secretKey);
   const vaultId = await session.createVault("開発");
   const itemId = await session.createItem(vaultId, payload("GitHub", "ghp_xxx"));
@@ -115,7 +116,7 @@ describe("鍵の階層の版 2", () => {
 
   it("初回ペアリングの確認をやり直しても、同じ封印済みの下書きを使う", async () => {
     server.accountApi = true;
-    const { secretKey } = await v2Account();
+    const { secretKey } = await v2Account("AAAAAAAAAAAAAAAAAAAAAA");
     const first = await login(secretKey);
     const draft = await first.prepareLocalPairing();
     await expect(first.saveLocalPairing(draft.sealed, "A".repeat(43))).rejects.toThrow();
