@@ -1756,7 +1756,15 @@ async fn signed_vault_rotation_publishes_new_encryption_key_and_registry_atomica
     let status = app
         .call(Method::GET, ROTATION, Some(&token), None, None)
         .await;
-    assert_eq!(status.body["requires_webui"], false);
+    assert_eq!(status.body["requires_webui"], true);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM users WHERE pending_public_wrap_rotation != 0"
+        )
+        .await,
+        0
+    );
     let published: CreatorRegistry = serde_json::from_value(state.body).unwrap();
     assert!(
         published
