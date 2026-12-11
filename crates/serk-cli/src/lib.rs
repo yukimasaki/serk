@@ -234,11 +234,15 @@ pub enum AgentCommand {
     /// サービスモードのエージェントのポリシーを、指定した policy.json に変える（承認の画面で要約を確かめ、
     /// Windows Hello で承認する）。
     ///
-    /// `--from-marks` を付けると、指定したファイルを元に、このアカウントの Vault の毎回の承認
-    /// （`require_prompt_every_time`）を高機密の印から作って送る。ファイルは書き換えない。
+    /// `--from-marks` だけなら、サービスの現行ポリシーで高機密の Vault を毎回の承認にする。
+    /// ファイルも指定した場合は、そのファイルを元にポリシー全体を作り直す。
     SetPolicy {
         /// 新しいポリシー（policy.json）のパス。64 KiB まで。`--from-marks` では元にするファイル。
-        path: std::path::PathBuf,
+        #[arg(required_unless_present = "from_marks")]
+        path: Option<std::path::PathBuf>,
+        /// 現行ポリシーに反映する Vault の名前または ID。複数指定できる。
+        #[arg(long, requires = "from_marks", conflicts_with = "path")]
+        vault: Vec<String>,
         /// 新しい版番号。省略すると、いまの版 + 1。
         #[arg(long)]
         version: Option<u64>,
@@ -674,18 +678,33 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session::agent_migrate(&ctx, policy.as_deref(), no_policy)?
         }
         Command::Agent(AgentCommand::SetPolicy {
-            path,
+            path: Some(path),
             version,
             from_marks: false,
             ..
         }) => session::agent_set_policy(&ctx, &path, version)?,
         Command::Agent(AgentCommand::SetPolicy {
-            path,
+            path: Some(path),
             version,
             from_marks: true,
             dry_run,
             allow_downgrade,
+            ..
         }) => session::agent_set_policy_from_marks(&ctx, &path, version, dry_run, allow_downgrade)?,
+        Command::Agent(AgentCommand::SetPolicy {
+            path: None,
+            from_marks: true,
+            vault,
+            version,
+            dry_run,
+            allow_downgrade,
+        }) => {
+            anyhow::ensure!(
+                version.is_none() && !dry_run && !allow_downgrade,
+                "--version・--dry-run・--allow-downgrade を使うにはポリシーのファイルを指定してください"
+            );
+            session::agent_apply_policy_marks(&ctx, &vault)?;
+        }
         Command::Agent(a) => session::agent_command(
             &ctx,
             match a {

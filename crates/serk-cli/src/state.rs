@@ -595,6 +595,9 @@ pub const MAX_DISCARDED_ACCOUNT_KEYS: usize = 4096;
 /// 毎回の承認になる、このアカウントの Vault を控えておき、サービスの版番号と今の印に照らす。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyMarks {
+    /// 対象 Vault の強化だけを確認した控え。ほかの Vault のポリシーは分からない。
+    #[serde(default)]
+    pub partial: bool,
     /// サービスが適用した版番号。
     pub version: u64,
     /// このアカウントの Vault のうち、ポリシーの `vaults` で毎回の承認（`require_prompt_every_time: true`）に

@@ -124,6 +124,7 @@ pub fn apply_marks(base: &str, marks: &[(String, bool)]) -> anyhow::Result<Marke
         changes,
         record: PolicyMarks {
             version: 0,
+            partial: false,
             prompt,
             no_prompt,
             default_prompt,
@@ -138,6 +139,8 @@ pub enum Drift {
     NotApplied { marked: usize },
     /// 印から作ったあとに、ポリシーが変わった（ほかの `set-policy` など）。照らせない。
     PolicyChanged { recorded: u64, current: u64 },
+    /// 印があるが、部分更新の結果から承認ポリシーを確かめられない Vault。
+    Unverified(Vec<String>),
     /// 印があるのに、ポリシーでは毎回の承認にならない（守りが印より弱い）。
     MarkedButNotPrompted(Vec<String>),
     /// 印が無いのに、ポリシーで毎回の承認にしている（守りが印より強い）。
@@ -168,10 +171,12 @@ pub fn drift(
         Some(r) => {
             let mut weak = Vec::new();
             let mut strong = Vec::new();
+            let mut unverified = Vec::new();
             for (id, mark) in marks {
                 let prompted =
                     r.prompt.contains(id) || (r.default_prompt && !r.no_prompt.contains(id));
                 match mark {
+                    Some(true) if !prompted && r.partial => unverified.push(id.clone()),
                     Some(true) if !prompted => weak.push(id.clone()),
                     // default_vault による毎回の承認は、利用者が決めた安全側の設定なので、ずれにしない
                     Some(false) if r.prompt.contains(id) => strong.push(id.clone()),
@@ -180,6 +185,9 @@ pub fn drift(
             }
             if !weak.is_empty() {
                 out.push(Drift::MarkedButNotPrompted(weak));
+            }
+            if !unverified.is_empty() {
+                out.push(Drift::Unverified(unverified));
             }
             if !strong.is_empty() {
                 out.push(Drift::PromptedButNotMarked(strong));
@@ -276,6 +284,7 @@ mod tests {
     #[test]
     fn drift_reports_each_kind() {
         let record = PolicyMarks {
+            partial: false,
             version: 3,
             prompt: BTreeSet::from(["prod".into(), "old".into()]),
             no_prompt: BTreeSet::from(["dev".into()]),

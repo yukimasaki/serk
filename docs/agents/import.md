@@ -41,6 +41,8 @@ serk login --server https://serk.example.com --email dev@example.com    # 利用
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
 2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、`serk vault create <名前>` を流す
 
+Windows の常駐サービスを使って高機密の Vault に取り込むときは、取り込み前に `serk agent set-policy --from-marks --vault <VaultのID>` を実行します。利用者が Windows Hello で承認し、CLI でポリシーの反映を確認してから取り込みます。利用者が承認しなかった場合や反映に失敗した場合は、その Vault への取り込みを保留します。 [高機密の印をポリシーに反映する手順](setup.md#7-vault-を作る)
+
 ## 3. 1Password から移す
 
 `serk import 1password` で取り込みます。保管庫の一覧を見せて、取り込む保管庫と入れる先の Vault を利用者に選んでもらい、選んだものだけを取り込みます。何をどう変えるかは CLI が決めるので、エージェントは一覧を見せ、コマンドを流し、結果を伝えます。

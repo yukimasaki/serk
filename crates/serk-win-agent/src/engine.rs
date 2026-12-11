@@ -592,6 +592,52 @@ impl AgentCore {
         Ok((s.keys.get(key_id).map(|k| k.vault_id.clone()), s.generation))
     }
 
+    /// 現行の Vault Key が預託済みかを確かめ、承認に結び付ける鍵 ID を返す。
+    /// ポリシーは Vault ID 単位なので、別のアカウントと ID が重複していれば断る。
+    pub fn policy_mark_keys(
+        &mut self,
+        now: Instant,
+        account_tag: &str,
+        vaults: &[crate::protocol::ExtensionVaultRef],
+    ) -> Result<(u64, Vec<String>), EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        let prefix = format!("{account_tag}:v:");
+        let mut targets = Vec::new();
+        for vault in vaults {
+            let expected = format!(
+                "{account_tag}{}",
+                extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch),
+            );
+            if session
+                .keys
+                .get(&expected)
+                .is_none_or(|key| key.vault_id != vault.vault_id)
+            {
+                return Err(EngineError::NotFound);
+            }
+            targets.push(expected);
+            for (id, vault_id) in session
+                .keys
+                .iter()
+                .map(|(id, key)| (id, &key.vault_id))
+                .chain(
+                    session
+                        .unrestored
+                        .iter()
+                        .map(|(id, key)| (id, &key.vault_id)),
+                )
+            {
+                if vault_id == &vault.vault_id {
+                    if !id.starts_with(&prefix) {
+                        return Err(EngineError::KeyConflict);
+                    }
+                    targets.push(id.clone());
+                }
+            }
+        }
+        Ok((session.generation, targets))
+    }
+
     /// 操作を許可するか、承認ダイアログが要るかを決める。
     pub fn evaluate(&mut self, now: Instant, req: &AccessRequest) -> Decision {
         let Some(session) = self.active(now) else {

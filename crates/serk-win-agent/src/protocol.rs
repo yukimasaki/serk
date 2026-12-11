@@ -302,6 +302,11 @@ pub enum Command {
         policy: String,
         version: Option<u64>,
     },
+    /// 指定された Vault を、現在のポリシーの上で都度承認にする（サービスモードだけ）。
+    SetPolicyFromMarks {
+        account_tag: String,
+        vaults: Vec<ExtensionVaultRef>,
+    },
     /// ブラウザ拡張のための状態（サービスモードだけ。ADR 0014 の 6）：ロックしているか、ロックと解錠の
     /// 世代、ポリシーの版、拡張に出す Vault の ID。承認は求めない（秘密の値を含まない）。
     ExtensionStatus,
@@ -337,6 +342,8 @@ pub struct ExtensionVaultRef {
 
 /// `set_policy` の本文の上限（バイト）。
 pub const MAX_POLICY_LEN: usize = 64 * 1024;
+/// 1 回の承認画面で全件を表示できる Vault 数。
+pub const MAX_POLICY_MARK_VAULTS: usize = 20;
 /// `set_policy` の版番号の上限（JSON の数として、どの実装でも正確に読める範囲）。
 pub const MAX_POLICY_VERSION: u64 = (1 << 53) - 1;
 
@@ -481,6 +488,8 @@ struct RawRequest<'a> {
     policy: Option<String>,
     #[serde(default)]
     policy_version: Option<u64>,
+    #[serde(default)]
+    account_tag: Option<String>,
     #[serde(default)]
     recipient: Option<String>,
     #[serde(default)]
@@ -1015,6 +1024,10 @@ impl Command {
                 request_nonce: required(r.request_nonce, "request_nonce")?,
                 vaults: required(r.vaults, "vaults")?,
             },
+            "set_policy_from_marks" => Command::SetPolicyFromMarks {
+                account_tag: required(r.account_tag, "account_tag")?,
+                vaults: required(r.vaults, "vaults")?,
+            },
             "set_policy" => Command::SetPolicy {
                 policy: required(r.policy, "policy")?,
                 version: r.policy_version,
@@ -1103,6 +1116,41 @@ impl Command {
                     }
                     if !seen.insert(v.vault_id.as_str()) {
                         return Err("vaults must not repeat a vault_id".into());
+                    }
+                }
+                Ok(())
+            }
+            Command::SetPolicyFromMarks {
+                account_tag,
+                vaults,
+            } => {
+                if account_tag.len() != 12
+                    || !account_tag
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err("account_tag must be 12 lowercase hex digits".into());
+                }
+                if vaults.is_empty() || vaults.len() > MAX_POLICY_MARK_VAULTS {
+                    return Err(format!(
+                        "vaults must have 1-{MAX_POLICY_MARK_VAULTS} entries"
+                    ));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for v in vaults {
+                    check_id("vaults.vault_id", &v.vault_id)?;
+                    if !v
+                        .vault_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    {
+                        return Err("invalid server vault_id".into());
+                    }
+                    if !(1..=MAX_POLICY_VERSION).contains(&v.generation)
+                        || !(1..=MAX_POLICY_VERSION).contains(&v.key_epoch)
+                        || !seen.insert(v.vault_id.as_str())
+                    {
+                        return Err("vaults must have unique IDs and valid generations".into());
                     }
                 }
                 Ok(())

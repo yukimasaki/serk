@@ -3134,6 +3134,100 @@ pub fn agent_set_policy_from_marks(
     Ok(())
 }
 
+/// ファイルや版を受け取らず、対象 Vault の毎回の承認をサービスで有効にする。
+pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Result<()> {
+    let mut link = agent::open_link(ctx.caller.clone(), None, || {
+        Err(AgentError::ServiceModeOnly("高機密の印の反映").into())
+    })?;
+    let (account, store) = crate::items::open_for_write(ctx)?;
+    let vaults = if selected.is_empty() {
+        store.cache.vaults.values().cloned().collect::<Vec<_>>()
+    } else {
+        selected
+            .iter()
+            .map(|target| store.vault(Some(target)))
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+    let mut targets = BTreeMap::new();
+    let mut unknown = 0;
+    for vault in vaults {
+        match store.keys().vault_sensitive(&vault)? {
+            Some(true) => {
+                crate::keys::check_vault_epoch(Some(&ctx.home), &vault)?;
+                let target = agent::PolicyMarkVault {
+                    vault_id: vault.id.clone(),
+                    generation: u64::try_from(vault.generation)?,
+                    key_epoch: u64::try_from(vault.key_epoch)?,
+                };
+                targets.insert(vault.id, target);
+            }
+            mark if !selected.is_empty() => {
+                let problem = if mark.is_none() {
+                    "高機密の印を確認できません"
+                } else {
+                    "高機密の印がありません"
+                };
+                anyhow::bail!("Vault {}: {problem}", vault.id);
+            }
+            None => unknown += 1,
+            Some(false) => {}
+        }
+    }
+    if unknown > 0 {
+        eprintln!(
+            "高機密の印を確認できない Vault が {unknown} 件あります。反映の対象から除外しました。"
+        );
+    }
+    if targets.is_empty() {
+        anyhow::ensure!(unknown == 0, "反映できる Vault がありません");
+        println!("高機密の印が付いた Vault はありません。");
+        return Ok(());
+    }
+    let targets: Vec<_> = targets.into_values().collect();
+    let applied = link.set_policy_from_marks(&account.tag, &targets)?;
+    let saved = ctx.home.update_account(|disk| {
+        disk.ensure_logged_in()?;
+        anyhow::ensure!(disk.tag == account.tag, "ログイン先が変わりました");
+        if disk
+            .policy_marks
+            .as_ref()
+            .is_some_and(|r| r.version > applied.policy_version)
+        {
+            return Ok(());
+        }
+        let mut record = disk
+            .policy_marks
+            .take()
+            .filter(|r| {
+                r.version == applied.previous_policy_version || r.version == applied.policy_version
+            })
+            .unwrap_or_else(|| crate::state::PolicyMarks {
+                version: applied.policy_version,
+                partial: true,
+                prompt: Default::default(),
+                no_prompt: Default::default(),
+                default_prompt: false,
+            });
+        record.version = applied.policy_version;
+        for target in &targets {
+            record.no_prompt.remove(&target.vault_id);
+            record.prompt.insert(target.vault_id.clone());
+        }
+        disk.policy_marks = Some(record);
+        Ok(())
+    })?;
+    anyhow::ensure!(saved.is_some(), "ログイン先が変わりました");
+    if applied.applied {
+        println!(
+            "高機密の印をポリシーに反映しました（{} 件）。",
+            targets.len()
+        );
+    } else {
+        println!("対象の Vault はすべて毎回の承認になっています。");
+    }
+    Ok(())
+}
+
 /// 印とポリシーのずれを、利用者に出す文にする（[`crate::policy_marks::drift`]）。
 fn policy_drift_lines(
     record: Option<&crate::state::PolicyMarks>,
@@ -3154,7 +3248,7 @@ fn policy_drift_lines(
             .collect::<Vec<_>>()
             .join("、")
     };
-    const FIX: &str = "`serk agent set-policy --from-marks <policy.json>` でそろえてください";
+    const FIX: &str = "`serk agent set-policy --from-marks` で反映してください";
     crate::policy_marks::drift(record, current_version, &marks)
         .into_iter()
         .map(|d| match d {
@@ -3164,6 +3258,10 @@ fn policy_drift_lines(
             Drift::PolicyChanged { recorded, current } => format!(
                 "注意: 印からポリシーを作った版 {recorded} のあとに、ポリシーが変わりました（今は版 {current}）。\
                  印とそろっているかは確かめられません。{FIX}"
+            ),
+            Drift::Unverified(ids) => format!(
+                "注意: 高機密の印がある Vault の承認設定を確認できません: {}。{FIX}",
+                names(&ids)
             ),
             Drift::MarkedButNotPrompted(ids) => format!(
                 "注意: 高機密の印があるのに、ポリシーで毎回の承認になっていない Vault があります: {}。{FIX}",

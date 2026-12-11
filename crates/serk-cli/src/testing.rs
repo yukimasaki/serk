@@ -706,6 +706,13 @@ while IFS= read -r line; do
       fi ;;
     encrypt)
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"envelope":"sealed"}}}}\n' "$id" ;;
+    set_policy_from_marks)
+      printf '%s\n' "$line" > '{d}/mark-policy-req'
+      if [ -f '{d}/old' ]; then
+        printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
+      else
+        printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"previous_policy_version":1,"policy_version":2}}}}\n' "$id"
+      fi ;;
     set_policy)
       printf '%s\n' "$line" > '{d}/set-policy-req'
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"policy_version":2}}}}\n' "$id" ;;
