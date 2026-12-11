@@ -167,6 +167,23 @@ export class KeyringHost {
 
     const keyring = this.keyring(handle);
     switch (op) {
+      case "prepare_local_pairing": {
+        const [origin, accountId] = args as [string, string];
+        const [code, sealed] = JSON.parse(this.keyring(handle).prepare_local_pairing(origin, accountId)) as [string, string];
+        return { code, sealed };
+      }
+      case "verify_local_offer": {
+        const [offer, expected, sealed, now] = args as [string, string, string, number];
+        return this.keyring(handle).verify_local_offer(offer, expected, sealed, BigInt(now));
+      }
+      case "seal_local_vault": {
+        const [offer, expected, sealed, now] = args as [string, string, string, number];
+        return this.keyring(handle).seal_local_vault(offer, expected, sealed, BigInt(now));
+      }
+      case "seal_local_checkpoint": {
+        const [offer, expected, sealed, checkpoint, now] = args as [string, string, string, string, number];
+        return this.keyring(handle).seal_local_checkpoint(offer, expected, sealed, checkpoint, BigInt(now));
+      }
       case "take_auth_key":
         return keyring.take_auth_key();
       case "open_vault": {

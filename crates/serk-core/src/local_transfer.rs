@@ -49,6 +49,11 @@ impl PairingKey {
         &self.0
     }
 
+    /// 利用者が WebUI から初回セットアップへ渡すコード。
+    pub fn code(&self) -> Zeroizing<String> {
+        Zeroizing::new(B64.encode(self.0))
+    }
+
     pub fn service_id(&self, origin: &str, account_id: &str) -> Result<String> {
         let scope =
             serde_json::to_vec(&(origin, account_id)).map_err(|_| Error::MalformedPayload)?;

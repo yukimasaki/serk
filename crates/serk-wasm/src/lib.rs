@@ -77,6 +77,9 @@ fn aad(vault_id: &str, item_id: &str, record_kind: &str) -> Result<Aad, serk_cor
         | RecordKind::AccountKeyRecoveryWrap => Err(serk_core::Error::MalformedEnvelope(
             "Account Key のラップは Keyring の Account Key の操作を使ってください",
         )),
+        RecordKind::WebPairing => Err(serk_core::Error::MalformedEnvelope(
+            "ペアリングには専用の Keyring の操作を使ってください",
+        )),
         kind @ (RecordKind::VaultKeyWrap | RecordKind::VaultMetadata) => {
             Ok(Aad::new(vault_id, item_id, kind))
         }

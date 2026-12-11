@@ -212,6 +212,22 @@ export class RemoteKeyring {
     void this.client.call("free", this.handle, []).catch(() => undefined);
   }
 
+  prepareLocalPairing(origin: string, accountId: string): Promise<{ code: string; sealed: string }> {
+    return this.call("prepare_local_pairing", [origin, accountId]);
+  }
+
+  verifyLocalOffer(offer: string, expected: string, sealed: string): Promise<void> {
+    return this.call("verify_local_offer", [offer, expected, sealed, Date.now()]);
+  }
+
+  sealLocalVault(offer: string, expected: string, sealed: string): Promise<string> {
+    return this.call("seal_local_vault", [offer, expected, sealed, Date.now()]);
+  }
+
+  sealLocalCheckpoint(offer: string, expected: string, sealed: string, checkpoint: string): Promise<string> {
+    return this.call("seal_local_checkpoint", [offer, expected, sealed, checkpoint, Date.now()]);
+  }
+
   /** Auth Key を一度だけ取り出す。 */
   takeAuthKey(): Promise<Uint8Array> {
     return this.call("take_auth_key");
