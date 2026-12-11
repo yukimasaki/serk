@@ -1900,3 +1900,101 @@ async fn recovery_revocation_notice_outlives_the_original_token_expiry() {
     assert_eq!(purged.status, StatusCode::UNAUTHORIZED);
     assert_eq!(purged.body, json!({"error": "unauthorized"}));
 }
+
+#[tokio::test]
+async fn account_key_rotation_discards_the_recipient_key_without_rolling_back_its_generation() {
+    use serk_core::account_encryption::{AccountEncryptionBinding, AccountEncryptionSecret};
+
+    const KEY_ROUTE: &str = "/api/v1/account/encryption-key";
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "recipient@example.com", &[]).await;
+    let res = app
+        .call(Method::GET, KEY_ROUTE, Some(&a.token), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let account_id = res.body["account_id"].as_str().unwrap();
+    let record = |key_id: &str, generation: u64, account_key_id: &str, account_key: &AccountKey| {
+        let binding = AccountEncryptionBinding {
+            account_id,
+            key_id,
+            generation,
+        };
+        let key = AccountEncryptionSecret::generate().unwrap();
+        json!({
+            "account_key_id": account_key_id,
+            "generation": generation,
+            "key_id": key_id,
+            "public_key": URL_SAFE_NO_PAD.encode(key.public_key()),
+            "wrapped_private_key": key.seal(account_key, &binding).unwrap(),
+            "public_key_mac": key.authenticate_public_key(account_key, &binding).unwrap(),
+        })
+    };
+    let old = record(
+        &generate_key_id().unwrap(),
+        1,
+        &a.account_key_id,
+        &a.account_key,
+    );
+    let res = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&a.token),
+            None,
+            Some(old.clone()),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    let p = Pending::new();
+    let token = begin(&app, &a.token, begin_body(&a, &p, 2, &[])).await;
+    let res = app
+        .call(Method::GET, KEY_ROUTE, Some(&token), None, None)
+        .await;
+    assert_eq!(res.body["key"], old);
+    let new_id = generate_key_id().unwrap();
+    let next = record(&new_id, 2, &p.id, &p.account_key);
+    let res = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&token),
+            None,
+            Some(next.clone()),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "account_key_rotation_pending");
+
+    let res = finalize(&app, &token, &p, 2).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let res = app
+        .call(Method::GET, KEY_ROUTE, Some(&token), None, None)
+        .await;
+    assert!(res.body["key"].is_null());
+    assert_eq!(res.body["last_generation"], 1);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM account_encryption_keys").await,
+        0
+    );
+
+    let stale = record(&new_id, 1, &p.id, &p.account_key);
+    let res = app
+        .call(Method::PUT, KEY_ROUTE, Some(&token), None, Some(stale))
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "recipient_key_changed");
+    let res = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&token),
+            None,
+            Some(next.clone()),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["last_generation"], 2);
+    assert_eq!(res.body["key"], next);
+}
