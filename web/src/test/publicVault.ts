@@ -1,6 +1,8 @@
-import { ApiClient, type AccountEncryptionState, type ServerVault } from "../api/client";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { ApiClient, type AccountEncryptionState, type CreatorRegistry, type CreatorRegistryPin, type ServerVault } from "../api/client";
 import { fromBase64Url, toBase64Url, utf8 } from "../lib/encoding";
 import { AccountEncryptionBinding, KdfFirstStage, generate_key_id, parse_secret_key } from "../wasm/pkg/serk_wasm.js";
+import { saveBrowserCreatorPin } from "../wasm/creatorPin";
 import type { FakeServer } from "./fakeServer";
 
 /** 版 2 の Vault の鍵を保ったまま、テストサーバへ公開鍵ラップを置く。 */
@@ -46,11 +48,36 @@ export async function addPublicVaultWrap(
             public_key_mac: record.public_key_mac,
           },
         };
+        const signerId = generate_key_id();
+        const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+        const pub = publicKey.export({ format: "jwk" }).x!;
+        const draft: CreatorRegistry = {
+          account_id: info.account_id, account_key_id, version: 1, mac: "",
+          signers: [{ signer_id: signerId, service_id: generate_key_id(), public_key: pub, revoked: false }],
+        };
+        const [registry, pin] = JSON.parse(ring.authenticate_creator_registry(JSON.stringify(draft))) as [CreatorRegistry, CreatorRegistryPin];
+        const hpke = ring.wrap_vault_key_for_account(binding, vault.id, BigInt(vault.key_epoch), record.public_key, record.public_key_mac);
+        const prefix = "v1:creator-signed:ed25519:";
+        const num = (value: number) => {
+          const bytes = Buffer.alloc(8);
+          bytes.writeBigUInt64BE(BigInt(value));
+          return bytes;
+        };
+        const message = Buffer.concat([
+          prefix, info.account_id, account_key_id, vault.id, num(vault.key_epoch), keyId, num(1), signerId, hpke,
+        ].flatMap((part) => {
+          const bytes = Buffer.from(part);
+          return [num(bytes.length), bytes];
+        }));
+        const signature = sign(null, message, privateKey).toString("base64url");
+        server.creatorRegistries.set(email, registry);
+        server.creatorCheckpoints.set(email, pin);
+        if (typeof localStorage !== "undefined") saveBrowserCreatorPin(pin);
         const patch: Partial<ServerVault> = {
           key_wrap_kind: "hpke",
           recipient_key_id: keyId,
           recipient_key_generation: 1,
-          wrapped_key: ring.wrap_vault_key_for_account(binding, vault.id, BigInt(vault.key_epoch), record.public_key, record.public_key_mac),
+          wrapped_key: `${prefix}${signerId}:${signature}:${hpke}`,
         };
         Object.assign(vault, patch);
         server.accountEncryption.set(email, state);

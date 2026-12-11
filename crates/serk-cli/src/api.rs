@@ -129,6 +129,7 @@ impl From<VaultDto> for CachedVault {
             account_key_id: v.account_key_id,
             wrapping: v.wrapping,
             account_encryption: None,
+            creator_registry: None,
         }
     }
 }
@@ -1478,6 +1479,31 @@ impl<'a> Authed<'a> {
     pub fn account_encryption(&mut self) -> ApiResult<AccountEncryptionState> {
         let (_, body, _) = self.send(Method::Get, "/account/encryption-key", None, None)?;
         Self::json(&body, "account encryption key")
+    }
+
+    pub fn creator_registry(&mut self) -> ApiResult<Option<serk_core::creator::CreatorRegistry>> {
+        let (_, body, _) = self.send(Method::Get, "/account/creator-keys", None, None)?;
+        Self::json(&body, "creator registry")
+    }
+
+    pub fn put_creator_registry(
+        &mut self,
+        registry: &serk_core::creator::CreatorRegistry,
+        current_auth_key: &str,
+    ) -> ApiResult<serk_core::creator::CreatorRegistry> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            registry: &'a serk_core::creator::CreatorRegistry,
+            current_auth_key: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Request {
+            registry,
+            current_auth_key,
+        })
+        .map_err(|_| ApiError::Malformed("creator registry"))?;
+        let (_, response, _) =
+            self.send(Method::Put, "/account/creator-keys", None, Some(&body))?;
+        Self::json(&response, "creator registry")
     }
 
     /// マスターパスワードを変える（`POST /account/password`、ADR 0016 の 2-4）。`vaults` は、同じ

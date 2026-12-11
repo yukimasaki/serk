@@ -335,6 +335,10 @@ pub async fn finalize(
         .bind(user.user_id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM creator_registries WHERE user_id = ?")
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await?;
     commit_and_checkpoint(&state, tx, "Account Key の作り直しの確定").await?;
     Ok(Json(AccountKeyRotationFinalized {
         master_key_generation: generation,

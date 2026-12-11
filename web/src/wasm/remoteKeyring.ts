@@ -1,3 +1,4 @@
+import type { CreatorRegistry, CreatorRegistryPin } from "../api/client";
 import type { PublicVaultRecipient } from "./publicVaultWrap";
 /**
  * 鍵束（`Keyring`）を Web Worker の中に置き、画面のスレッドからは呼び出しを送るだけにする。
@@ -314,9 +315,19 @@ export class RemoteKeyring {
    */
   openVault(
     vaultId: string, keyEpoch: number, wrappedKey: string, accountKeyId: string | null = null,
-    recipient?: PublicVaultRecipient,
   ): Promise<boolean> {
-    return this.call("open_vault", [vaultId, keyEpoch, wrappedKey, accountKeyId, recipient]);
+    return this.call("open_vault", [vaultId, keyEpoch, wrappedKey, accountKeyId]);
+  }
+
+  verifyCreatorRegistry(accountId: string, registry: CreatorRegistry, pin: CreatorRegistryPin): Promise<string | null> {
+    return this.call("verify_creator_registry", [accountId, registry, pin]);
+  }
+
+  openPublicVault(
+    vaultId: string, epoch: number, wrapped: string, recipient: PublicVaultRecipient,
+    registry: CreatorRegistry, pin: CreatorRegistryPin,
+  ): Promise<string | null> {
+    return this.call("open_public_vault", [vaultId, epoch, wrapped, recipient, registry, pin]);
   }
 
   // ---- 版 2 への切り替え（ADR 0017 の 1） ----

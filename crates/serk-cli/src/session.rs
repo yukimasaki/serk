@@ -143,6 +143,44 @@ fn with_api_on<T>(
     result.map_err(api_error)
 }
 
+pub fn trust_creator_checkpoint(ctx: &Ctx, file: &std::path::Path) -> anyhow::Result<()> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)?
+        .take(4097)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= 4096, "署名鍵一覧の確認値が大きすぎます");
+    let pin: serk_core::creator::CreatorRegistryPin =
+        serde_json::from_slice(&bytes).context("署名鍵一覧の確認値の形式が不正です")?;
+    pin.validate()?;
+    let account = ctx.home.account()?;
+    account.ensure_logged_in()?;
+    anyhow::ensure!(
+        account.account_id.as_deref() == Some(pin.account_id.as_str())
+            && account.newest_known().account_key_id.as_deref()
+                == Some(pin.account_key_id.as_str()),
+        "署名鍵一覧の確認値のアカウントが一致しません"
+    );
+    ctx.home.save_creator_pin(&pin, true)
+}
+
+pub fn show_creator_checkpoint(ctx: &Ctx) -> anyhow::Result<()> {
+    let account = ctx.home.account()?;
+    let pin = ctx
+        .home
+        .creator_pin()?
+        .context("署名鍵一覧の確認値がありません")?;
+    anyhow::ensure!(
+        account.account_id.as_deref() == Some(pin.account_id.as_str())
+            && account.newest_known().account_key_id.as_deref()
+                == Some(pin.account_key_id.as_str()),
+        "署名鍵一覧の確認値のアカウントが一致しません"
+    );
+    println!("{}", serde_json::to_string(&pin)?);
+    Ok(())
+}
+
 /// サーバと同期してキャッシュを保存する。
 ///
 /// 読み込みから保存までを `cache.lock` で直列にする。並んで同期したとき、先に古い応答を
@@ -362,6 +400,7 @@ fn take_account_encryption_key(
         .peekable();
     if vaults.peek().is_none() {
         cache.account_encryption = None;
+        cache.creator_registry = None;
         return Ok(());
     }
     let disk = home.account()?;
@@ -397,6 +436,13 @@ fn take_account_encryption_key(
         anyhow::ensure!(matches(&state), "公開鍵ラップの受取先を確認できません");
         cache.account_encryption = Some(state);
     }
+    let registry = with_sync_budget(home, account, deadline, |api| api.creator_registry())?
+        .context("署名鍵一覧が登録されていません")?;
+    anyhow::ensure!(
+        registry.account_id == account_id,
+        "署名鍵一覧のアカウントが一致しません"
+    );
+    cache.creator_registry = Some(registry);
     cache.attach_account_encryption();
     Ok(())
 }

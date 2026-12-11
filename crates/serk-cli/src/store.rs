@@ -302,6 +302,7 @@ mod tests {
                     account_key_id: None,
                     wrapping: Default::default(),
                     account_encryption: None,
+                    creator_registry: None,
                 },
             );
         }

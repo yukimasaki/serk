@@ -1,4 +1,4 @@
-import type { AccountEncryptionKey, AccountEncryptionState, ServerVault } from "../api/client";
+import type { AccountEncryptionKey, AccountEncryptionState, CreatorRegistry, CreatorRegistryPin, ServerVault } from "../api/client";
 import { fromBase64Url } from "../lib/encoding";
 import { AccountEncryptionBinding, type Keyring } from "./index";
 
@@ -39,16 +39,17 @@ export function openPublicVault(
   keyEpoch: number,
   wrapped: string,
   recipient: PublicVaultRecipient,
-): boolean {
+  registry: CreatorRegistry,
+  pin: CreatorRegistryPin,
+): string | null {
   const { key, accountId } = recipient;
-  if (keyring.account_key_id() !== key.account_key_id) return false;
+  if (keyring.account_key_id() !== key.account_key_id) return null;
   const binding = new AccountEncryptionBinding(accountId, key.key_id, BigInt(key.generation));
   try {
-    keyring.unlock_vault_with_account_encryption_key(
+    return keyring.unlock_vault_with_account_encryption_key(
       binding, vaultId, BigInt(keyEpoch), fromBase64Url(key.public_key), key.public_key_mac,
-      key.wrapped_private_key, wrapped,
+      key.wrapped_private_key, wrapped, JSON.stringify(registry), JSON.stringify(pin),
     );
-    return true;
   } finally {
     binding.free();
   }

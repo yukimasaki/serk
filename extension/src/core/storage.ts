@@ -10,7 +10,7 @@
  * Master Key とマスターパスワードは、どちらにも置かない。どちらの保存場所も、書く前に
  * `setAccessLevel` で `TRUSTED_CONTEXTS`（拡張のページと service worker）に絞る。
  */
-import { isAccountEncryptionState, type AccountEncryptionState, type KdfParams, type MasterKdf } from "@web/api/client";
+import { isAccountEncryptionState, type AccountEncryptionState, type CreatorRegistry, type KdfParams, type MasterKdf } from "@web/api/client";
 
 /** `chrome.storage` の保存場所のうち、使う操作だけ（テストでは差し替える）。 */
 export type StorageArea = {
@@ -59,6 +59,7 @@ export type StoredAccount = {
   accountId?: string | null;
   /** 通常セッションで取得した公開鍵と封印済み秘密鍵。スコープ付きセッションの再解錠で使う。 */
   accountEncryption?: AccountEncryptionState;
+  creatorRegistry?: CreatorRegistry;
   /**
    * 解錠のときに見た今の Account Key の ID と、作り直し（ADR 0019）の保留の Account Key の ID（鍵の階層の版 2）。
    * 次に見た状態で使われなくなっていたら、`retiredAccountKeyIds` に移す。

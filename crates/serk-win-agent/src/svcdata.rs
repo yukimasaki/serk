@@ -127,7 +127,9 @@ pub const READ_LIKE: u32 = 0x0000_0001 | 0x1000_0000 | 0x8000_0000;
 /// どちらも利用者には復号できないが、ADR 0011 の 5 は、DPAPI の暗号文に利用者が触れられないことを
 /// 守りに置く。
 pub fn is_secret_file(name: &str) -> bool {
-    name == UNLOCK_KEY_FILE || name == SEALED_FILE
+    name == UNLOCK_KEY_FILE
+        || name == SEALED_FILE
+        || (name.starts_with("creator-") && name.ends_with(".dpapi"))
 }
 
 /// フォルダを作るときの SDDL（所有者は作るプロセスのもの。インストーラーは BA で作る）。

@@ -117,6 +117,10 @@ pub enum Command {
     /// Windows のエージェントの状態を見る・ポリシーを承認する。
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// 信頼済み端末から受け取った署名鍵一覧の確認値を取り込む。
+    TrustCreatorCheckpoint { file: std::path::PathBuf },
+    /// 確認済みの署名鍵一覧の版を出力する。
+    ShowCreatorCheckpoint,
     /// この端末のローカルキャッシュ・設定・セッションと、保存した鍵を消去する。
     Purge(PurgeArgs),
     /// アカウント（マスターパスワード・メールアドレス・削除）
@@ -174,6 +178,14 @@ pub enum AccountCommand {
     },
     /// アカウントとすべてのデータを削除
     Delete,
+    /// Windows 常駐サービスの署名公開鍵を登録
+    RegisterCreatorKey {
+        /// 最初の署名鍵一覧を作成
+        #[arg(long)]
+        initialize: bool,
+    },
+    /// 署名鍵を失効
+    RevokeCreatorKey { signer_id: String },
     /// Account Key を作り直す
     RotateKey {
         /// 途中の作り直しを取りやめる
@@ -556,6 +568,8 @@ fn describe(cmd: &Command) -> String {
         }
         Command::Inject(_) => "inject".to_owned(),
         Command::Check(_) => "check".to_owned(),
+        Command::ShowCreatorCheckpoint => "show-creator-checkpoint".to_owned(),
+        Command::TrustCreatorCheckpoint { .. } => "trust-creator-checkpoint".to_owned(),
         Command::Apply(a) => format!("apply {}", a.target),
         Command::Agent(AgentCommand::Migrate { .. }) => "agent migrate".to_owned(),
         Command::Agent(_) => "agent".to_owned(),
@@ -563,6 +577,12 @@ fn describe(cmd: &Command) -> String {
         Command::Account(AccountCommand::Password) => "account password".to_owned(),
         Command::Account(AccountCommand::Email { .. }) => "account email".to_owned(),
         Command::Account(AccountCommand::Delete) => "account delete".to_owned(),
+        Command::Account(AccountCommand::RegisterCreatorKey { .. }) => {
+            "account register-creator-key".to_owned()
+        }
+        Command::Account(AccountCommand::RevokeCreatorKey { .. }) => {
+            "account revoke-creator-key".to_owned()
+        }
         Command::Account(AccountCommand::RotateKey { .. }) => "account rotate-key".to_owned(),
     };
     let s = format!("serk {s}");
@@ -597,11 +617,19 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             account::email(&ctx, &new_email)?;
         }
         Command::Account(AccountCommand::Delete) => account::delete(&ctx)?,
+        Command::Account(AccountCommand::RegisterCreatorKey { initialize }) => {
+            account::register_creator(&ctx, initialize)?
+        }
+        Command::Account(AccountCommand::RevokeCreatorKey { signer_id }) => {
+            account::revoke_creator(&ctx, &signer_id)?
+        }
         Command::Account(AccountCommand::RotateKey { abort }) => account::rotate_key(&ctx, abort)?,
         Command::Login(o) => session::login(&ctx, login(o))?,
         Command::Logout => session::logout(&ctx)?,
         Command::Unlock(a) => session::unlock(&ctx, a.timeout, a.rekey)?,
         Command::Lock => session::lock(&ctx)?,
+        Command::ShowCreatorCheckpoint => session::show_creator_checkpoint(&ctx)?,
+        Command::TrustCreatorCheckpoint { file } => session::trust_creator_checkpoint(&ctx, &file)?,
         Command::Sync => session::sync_command(&ctx)?,
         Command::Status(a) => session::status(&ctx, a.json)?,
         Command::Vault(VaultCommand::List(a)) => items::vault_list(&ctx, a.json)?,

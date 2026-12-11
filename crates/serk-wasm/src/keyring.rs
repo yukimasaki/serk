@@ -745,15 +745,73 @@ impl Keyring {
         public_key_mac: &str,
         wrapped_private_key: &str,
         wrapped_vault_key: &str,
-    ) -> Result<(), JsError> {
+        creator_registry: &str,
+        creator_pin: &str,
+    ) -> Result<String, JsError> {
+        use serk_core::creator::{CreatorRegistry, CreatorRegistryPin, SignedVaultWrap};
+
+        let registry: CreatorRegistry = serde_json::from_str(creator_registry)
+            .map_err(|_| JsError::new("署名鍵一覧の形式が不正です"))?;
+        let pin: CreatorRegistryPin = serde_json::from_str(creator_pin)
+            .map_err(|_| JsError::new("署名鍵一覧の確認済みの版が不正です"))?;
+        let (account_key_id, account) = self.account_key()?;
+        let vault_binding = binding.for_vault(vault_id, key_epoch);
+        let verified = registry
+            .verify(
+                account,
+                vault_binding.recipient.account_id,
+                account_key_id,
+                &pin,
+            )
+            .map_err(to_js_error)?;
+        let signed = SignedVaultWrap::parse(wrapped_vault_key).map_err(to_js_error)?;
+        verified
+            .verify_vault_wrap(account_key_id, &vault_binding, &signed)
+            .map_err(to_js_error)?;
+
         let public_key =
             self.verified_account_encryption_public_key(binding, public_key, public_key_mac)?;
         let secret = self.open_account_encryption_key(binding, &public_key, wrapped_private_key)?;
         let vault_key = secret
-            .open_vault_key(wrapped_vault_key, &binding.for_vault(vault_id, key_epoch))
+            .open_vault_key(signed.wrapped, &vault_binding)
             .map_err(to_js_error)?;
+        let new_pin = serde_json::to_string(&verified.pin)
+            .map_err(|_| JsError::new("署名鍵一覧の版を保存できません"))?;
         self.vaults.insert(vault_id.to_owned(), vault_key);
-        Ok(())
+        Ok(new_pin)
+    }
+
+    /// 一覧の版だけを検証する。個別の署名鍵の失効で Vault が開けなくても、確認済みの版を保持できる。
+    pub fn verify_creator_registry(
+        &self,
+        account_id: &str,
+        registry: &str,
+        pin: &str,
+    ) -> Result<String, JsError> {
+        let registry: serk_core::creator::CreatorRegistry = serde_json::from_str(registry)
+            .map_err(|_| JsError::new("署名鍵一覧の形式が不正です"))?;
+        let pin: serk_core::creator::CreatorRegistryPin = serde_json::from_str(pin)
+            .map_err(|_| JsError::new("署名鍵一覧の確認済みの版が不正です"))?;
+        let (id, account) = self.account_key()?;
+        let verified = registry
+            .verify(account, account_id, id, &pin)
+            .map_err(to_js_error)?;
+        serde_json::to_string(&verified.pin)
+            .map_err(|_| JsError::new("署名鍵一覧の版を保存できません"))
+    }
+
+    /// 解錠済みの鍵束で、利用者が信頼済みの経路で確かめた署名公開鍵一覧に MAC を付ける。
+    /// 秘密の Account Key は WASM の外に出さない。
+    pub fn authenticate_creator_registry(&self, draft: &str) -> Result<String, JsError> {
+        let mut registry: serk_core::creator::CreatorRegistry =
+            serde_json::from_str(draft).map_err(|_| JsError::new("署名鍵一覧の形式が不正です"))?;
+        let (id, account) = self.account_key()?;
+        if registry.account_key_id != *id {
+            return Err(to_js_error(serk_core::Error::Decryption));
+        }
+        let pin = registry.authenticate(account).map_err(to_js_error)?;
+        serde_json::to_string(&(registry, pin))
+            .map_err(|_| JsError::new("署名鍵一覧を保存できません"))
     }
 
     /// Account Key でラップした Vault Key を取り出し、鍵束に入れる（鍵の階層の版 2）。

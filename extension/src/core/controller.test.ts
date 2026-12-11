@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, ApiError } from "@web/api/client";
 import { FakeServer } from "@web/test/fakeServer";
 import { upgradeAccountToV2 } from "@web/test/keyHierarchy";
+import { creatorPinPrefix } from "@web/wasm/creatorPin";
 import { addPublicVaultWrap } from "@web/test/publicVault";
 import { FakeArea, fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { loginPayload, seedAccount, type Seeded } from "../test/seed";
@@ -272,7 +273,10 @@ describe("公開鍵ラップの Vault", () => {
     server.keyHierarchyV2 = true;
     server.kdfTarget = server.kdf;
     await upgradeAccountToV2(EMAIL, PASSWORD, seeded.secretKey, BASE);
-    return addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
+    const state = await addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    await platform.local.set({ [creatorPinPrefix(pin.account_id, pin.account_key_id)]: JSON.stringify(pin) });
+    return state;
   }
 
   it("通常セッションで開き、スコープ付きセッションでもロック解除できる", async () => {

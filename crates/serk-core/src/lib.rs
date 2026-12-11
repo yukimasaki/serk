@@ -17,6 +17,7 @@
 
 pub mod account_encryption;
 pub mod account_key;
+pub mod creator;
 pub mod envelope;
 pub mod error;
 mod hpke;

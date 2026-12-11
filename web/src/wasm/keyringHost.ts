@@ -7,6 +7,7 @@
  * ゼロで埋める。
  */
 import { KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, loadWasm } from "./index";
+import type { CreatorRegistry, CreatorRegistryPin } from "../api/client";
 import { openPublicVault, type PublicVaultRecipient } from "./publicVaultWrap";
 
 export type KeyringRequest = { id: number; op: string; handle?: number; args: unknown[] };
@@ -173,12 +174,9 @@ export class KeyringHost {
         // 鍵の階層の版 2（Account Key を開いた鍵束）では Account Key で、版 1 では Master Key で開く。
         // Account Key の作り直しのあいだは、Vault ごとの `account_key_id` で、今か保留の Account Key を
         // 選ぶ（ADR 0019 の 5）。どちらの ID でもない Vault は開かない（取りやめた保留の鍵の Vault など）。
-        const [vaultId, keyEpoch, wrapped, accountKeyId, recipient] = args as [
-          string, number, string, string | null | undefined, PublicVaultRecipient | undefined,
-        ];
+        const [vaultId, keyEpoch, wrapped, accountKeyId] = args as [string, number, string, string | null | undefined];
         keyring.close_vault(vaultId);
         try {
-          if (recipient) return openPublicVault(keyring, vaultId, keyEpoch, wrapped, recipient);
           const next = keyring.next_account_key_id();
           const current = keyring.account_key_id();
           if (next !== undefined && accountKeyId === next) {
@@ -192,6 +190,25 @@ export class KeyringHost {
           return true;
         } catch {
           return false;
+        }
+      }
+      case "verify_creator_registry": {
+        const [accountId, registry, pin] = args as [string, CreatorRegistry, CreatorRegistryPin];
+        try {
+          return keyring.verify_creator_registry(accountId, JSON.stringify(registry), JSON.stringify(pin));
+        } catch {
+          return null;
+        }
+      }
+      case "open_public_vault": {
+        const [vaultId, epoch, wrapped, recipient, registry, pin] = args as [
+          string, number, string, PublicVaultRecipient, CreatorRegistry, CreatorRegistryPin,
+        ];
+        keyring.close_vault(vaultId);
+        try {
+          return openPublicVault(keyring, vaultId, epoch, wrapped, recipient, registry, pin);
+        } catch {
+          return null;
         }
       }
       case "close_vault":

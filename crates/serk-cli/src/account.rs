@@ -93,6 +93,120 @@ fn current_keys(
     }
 }
 
+/// サービスの署名公開鍵を登録する。登録する公開鍵は信頼済みのローカル IPC から取得する。
+pub fn register_creator(ctx: &Ctx, initialize: bool) -> anyhow::Result<()> {
+    update_creator_registry(ctx, Some(initialize), None)
+}
+
+/// 一覧を更新して署名鍵を失効させる。
+pub fn revoke_creator(ctx: &Ctx, signer_id: &str) -> anyhow::Result<()> {
+    update_creator_registry(ctx, None, Some(signer_id))
+}
+
+fn update_creator_registry(
+    ctx: &Ctx,
+    initialize: Option<bool>,
+    revoke: Option<&str>,
+) -> anyhow::Result<()> {
+    use serk_core::creator::{CreatorRegistry, CreatorSigner, verify_enrollment_proof};
+
+    ensure_online(ctx)?;
+    let home = &ctx.home;
+    track_account_id(home, false)?;
+    let initial = home.account()?;
+    initial.ensure_logged_in()?;
+    let (first, masters, _, _) = current_keys(ctx, &initial, home.load_cache()?)?;
+    let current = home.account()?;
+    let account_id = current
+        .account_id
+        .as_deref()
+        .context("アカウント ID を確認できません")?;
+    let Some(WrapKey::Account { id, key }) = masters.wrap_key(current.newest_known().generation)?
+    else {
+        anyhow::bail!("アカウントの鍵を確認できません");
+    };
+    let remote = session::with_api(home, &current, |api| api.creator_registry())?;
+    let mut registry = match remote {
+        Some(registry) => {
+            anyhow::ensure!(initialize != Some(true), "署名鍵一覧は登録済みです");
+            let pin = home
+                .creator_pin()?
+                .context("署名鍵一覧の確認値をインポートしてください")?;
+            registry.verify(key, account_id, id, &pin)?;
+            registry
+        }
+        None => {
+            let old = home.creator_pin()?;
+            anyhow::ensure!(
+                initialize == Some(true)
+                    && old
+                        .as_ref()
+                        .is_none_or(|pin| pin.account_id == account_id && pin.account_key_id != id),
+                "署名鍵一覧が見つかりません"
+            );
+            CreatorRegistry {
+                account_id: account_id.to_owned(),
+                account_key_id: id.to_owned(),
+                version: 0,
+                signers: Vec::new(),
+                mac: String::new(),
+            }
+        }
+    };
+    if let Some(signer_id) = revoke {
+        let signer = registry
+            .signers
+            .iter_mut()
+            .find(|entry| entry.signer_id == signer_id)
+            .context("署名鍵が見つかりません")?;
+        signer.revoked = true;
+    } else {
+        anyhow::ensure!(
+            current.mode == Mode::Agent,
+            "署名鍵の登録は Windows 常駐サービスで行います"
+        );
+        let mut link = session::link_for(ctx, &current)?;
+        let mut nonce = [0; 32];
+        getrandom::getrandom(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("乱数の取得に失敗しました"))?;
+        let enrolled = link.creator_enrollment(account_id, &nonce)?;
+        verify_enrollment_proof(account_id, &nonce, &enrolled.public_key, &enrolled.proof)?;
+        let signer = CreatorSigner {
+            signer_id: enrolled.signer_id,
+            service_id: enrolled.service_id,
+            public_key: enrolled.public_key,
+            revoked: false,
+        };
+        match registry
+            .signers
+            .iter()
+            .find(|entry| entry.signer_id == signer.signer_id)
+        {
+            Some(current) => {
+                anyhow::ensure!(current == &signer, "署名鍵を登録できません");
+            }
+            None => registry.signers.push(signer),
+        }
+        registry
+            .signers
+            .sort_by(|a, b| a.signer_id.cmp(&b.signer_id));
+    }
+
+    registry.version = registry
+        .version
+        .checked_add(1)
+        .context("署名鍵一覧の版が上限に達しました")?;
+    let pin = registry.authenticate(key)?;
+    let auth = session::auth_key_b64(&first)?;
+    let confirmed = session::with_api(home, &current, |api| {
+        api.put_creator_registry(&registry, &auth)
+    })?;
+    anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
+    home.save_creator_pin(&pin, initialize == Some(true))?;
+    println!("{}", serde_json::to_string(&pin)?);
+    Ok(())
+}
+
 /// 今のマスターパスワードから作った Auth Key（メールアドレスの変更と削除。照らすのはサーバ）。
 fn current_auth_key(ctx: &Ctx, account: &Account) -> anyhow::Result<Zeroizing<String>> {
     let first = match account.mode {

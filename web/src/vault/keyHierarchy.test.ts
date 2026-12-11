@@ -93,6 +93,17 @@ describe("鍵の階層の版 2", () => {
     }
   });
 
+  it("署名の無い公開鍵ラップを採用しない", async () => {
+    server.accountApi = true;
+    const { secretKey, vaultId, itemId } = await v2Account();
+    await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId);
+    const vault = server.vaults.get(vaultId)!;
+    vault.wrapped_key = vault.wrapped_key.split(":").slice(5).join(":");
+    const session = await login(secretKey);
+    expect(session.item(vaultId, itemId)?.payload).toBeNull();
+    await session.logout();
+  });
+
   it("公開鍵レコード取得が一時的に失敗したページを次の同期で再試行する", async () => {
     server.accountApi = true;
     const { secretKey, vaultId, itemId } = await v2Account();

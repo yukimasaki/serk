@@ -93,10 +93,29 @@ pub enum Approval {
     Denied(DenyReason),
 }
 
+#[derive(serde::Serialize)]
+pub struct CreatorEnrollment {
+    pub signer_id: String,
+    pub service_id: String,
+    pub public_key: String,
+    pub proof: String,
+}
+
 /// OS ごとの処理。
 pub trait Platform: Send + Sync {
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を取り出す（初回は作って保護する）。
     fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError>;
+    fn creator_enrollment(
+        &self,
+        _account_id: &str,
+        _nonce: &[u8; 32],
+    ) -> Result<CreatorEnrollment, PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "署名鍵の登録はサービスモードで行います",
+        ))
+    }
+
     /// 承認ダイアログを出す。時間付き許可を提示するとき（`prompt.timed` がある）は、
     /// 本人確認の前に、今回のみ・時間付き・拒否を利用者に選ばせる。
     fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError>;
@@ -192,6 +211,7 @@ pub struct Service<P> {
     /// ロック中に `keys.json` を書き換えるあいだと、解錠が `keys.json` を読んでから
     /// メモリに載せ終えるまでを排他にする。`prompt_lock` を持ったまま取ってよいが、逆はしない。
     sealed_lock: Mutex<()>,
+    creator_lock: Mutex<()>,
     /// 起動時に読んだ `policy.json` の中身（無ければ `None`）。MAC の対象。
     policy_bytes: Option<Vec<u8>>,
     platform: P,
@@ -270,6 +290,7 @@ impl<P: Platform> Service<P> {
             core: Mutex::new(AgentCore::new(config)),
             prompt_lock: Mutex::new(()),
             sealed_lock: Mutex::new(()),
+            creator_lock: Mutex::new(()),
             policy_bytes,
             platform,
             clock,
@@ -513,6 +534,9 @@ impl<P: Platform> Service<P> {
                     "pipe_client_pid": conn.pipe_client_pid,
                 }),
             ),
+            Command::CreatorEnrollment { account_id, nonce } => {
+                self.creator_enrollment(id, &account_id, &nonce)
+            }
             Command::Status => self.status(id),
             Command::Unlock => self.unlock(id, proof),
             Command::Lock => {
@@ -1377,6 +1401,29 @@ impl<P: Platform> Service<P> {
         self.core()
             .key_lookup(self.now(), key_id)
             .map_err(|e| engine_err(id, &e))
+    }
+
+    fn creator_enrollment(&self, id: Option<u64>, account_id: &str, nonce: &[u8; 32]) -> Response {
+        if self.signed().is_none() {
+            return Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "署名鍵の登録はサービスモードで行います",
+            );
+        }
+        let _guard = lock_ignoring_poison(&self.creator_lock);
+        let generation = match self.core().generation(self.now()) {
+            Ok(generation) => generation,
+            Err(err) => return engine_err(id, &err),
+        };
+        let result = self.platform.creator_enrollment(account_id, nonce);
+        if self.core().generation(self.now()).ok() != Some(generation) {
+            return engine_err(id, &EngineError::SessionChanged);
+        }
+        match result {
+            Ok(enrollment) => Response::ok(id, json!(enrollment)),
+            Err(err) => platform_err(id, err),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

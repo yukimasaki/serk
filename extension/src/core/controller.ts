@@ -20,6 +20,8 @@ import {
   ApiClient,
   ApiError,
   type AccountEncryptionState,
+  type CreatorRegistry,
+  type CreatorRegistryPin,
   type KdfParams,
   type LoginResult,
   type PendingLogin,
@@ -49,6 +51,7 @@ import { KnownRevisions } from "@web/vault/knownRevisions";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
 import { isSymmetricVaultWrap, openPublicVault, publicVaultRecipient, publicVaultWrapMarker } from "@web/wasm/publicVaultWrap";
+import { creatorPinPrefix, parseCreatorPin, sameCreatorPin } from "@web/wasm/creatorPin";
 import { TransferKeypair, match_item } from "@web/wasm/pkg/serk_wasm.js";
 import { AgentError, AgentLink, type AgentStatus, type AgentVaultRef, type NativePort } from "./agentLink";
 import { Autofill, type FillableItem, type ItemSource, type Pages } from "./autofill/autofill";
@@ -504,6 +507,9 @@ export class Controller {
           break;
         case "logout":
           await this.logout();
+          break;
+        case "trustCreatorCheckpoint":
+          await this.enqueue(() => this.importCreatorCheckpoint(req.contents));
           break;
         case "setAutoLock":
           await this.setAutoLock(req.minutes);
@@ -1110,10 +1116,22 @@ export class Controller {
       const recipientState = encryption !== null && encryption.last_generation >= (same?.accountEncryption?.last_generation ?? 0)
         ? encryption
         : null;
+      const creatorRegistry = recipientState?.key ? await api.creatorRegistry() : null;
+      let creatorTrust = creatorRegistry
+        ? await this.creatorTrust(creatorRegistry, account.accountId, recipientState?.key?.account_key_id)
+        : null;
+      this.check(epoch);
+      if (creatorTrust && !await this.verifyCreatorTrust(keyring, creatorTrust)) {
+        creatorTrust = null;
+      }
       for (const v of vaults) {
-        const opened = openVault(keyring, known, v, account.accountId, recipientState);
+        const opened = openVault(keyring, known, v, account.accountId, recipientState, creatorTrust);
         if (opened && !isSymmetricVaultWrap(v) && recipientState) account.accountEncryption = recipientState;
         candidates.push({ id: v.id, label: opened ? decryptLabel(keyring, v) : null, server: v, opened });
+      }
+      if (creatorTrust && account.accountEncryption) {
+        await this.saveCreatorPin(creatorTrust.pin);
+        account.creatorRegistry = creatorTrust.registry;
       }
       this.check(epoch);
       const opened = new Set(candidates.filter((c) => c.opened).map((c) => c.id));
@@ -1354,7 +1372,10 @@ export class Controller {
       sessionId: issued.session_id,
       vaultIds: ids,
     };
-    if (!ids.some((id) => !isSymmetricVaultWrap(byId.get(id)!.server))) delete account.accountEncryption;
+    if (!ids.some((id) => !isSymmetricVaultWrap(byId.get(id)!.server))) {
+      delete account.accountEncryption;
+      delete account.creatorRegistry;
+    }
     const tokens = { accessToken: issued.access_token, refreshToken: issued.refresh_token };
     const switched = !same && prev !== null;
 
@@ -1471,6 +1492,14 @@ export class Controller {
       // 版 2：今の世代の Master Key で包んだ Account Key を開く。ロックの解除ではサーバに Auth Key を
       // 送らないので、開けなければパスワードか Secret Key が違う。
       if (!openAccountKey(temp, master)) throw new UserError(WRONG_PASSWORD);
+      const creatorTrust = account.creatorRegistry
+        ? await this.creatorTrust(account.creatorRegistry, account.accountId, account.accountEncryption?.key?.account_key_id)
+        : null;
+      if (creatorTrust && (!sameCreatorPin(creatorTrust.pin, await api.creatorCheckpoint())
+        || !await this.verifyCreatorTrust(temp, creatorTrust))) {
+        throw new UserError("ログインし直してください。");
+      }
+      this.check(epoch);
       const known = await this.openKnown(account);
       const states = new Map<string, VaultView["state"]>();
       const names = new Map<string, VaultLabel | null>();
@@ -1494,7 +1523,7 @@ export class Controller {
           states.set(id, "rollback");
           continue;
         }
-        if (!openVault(temp, known, v, account.accountId, account.accountEncryption)) {
+        if (!openVault(temp, known, v, account.accountId, account.accountEncryption, creatorTrust)) {
           failed += 1;
           if (!isSymmetricVaultWrap(v)) failedPublicWrap = true;
           states.set(id, "needsUnlock");
@@ -1511,6 +1540,7 @@ export class Controller {
       if (epochs.size === 0 && failed > 0) throw new UserError(WRONG_PASSWORD);
       // パスワードを確かめられる Vault が 1 つも無い（どれも削除されたか、巻き戻されている）。
       if (epochs.size === 0) throw new UserError(NO_VAULT);
+      if (creatorTrust) await this.saveCreatorPin(creatorTrust.pin);
       temp.drop_master();
       this.check(epoch);
 
@@ -1537,6 +1567,59 @@ export class Controller {
     await this.syncNow(this.epoch);
   }
 
+  private async importCreatorCheckpoint(contents: string): Promise<void> {
+    const pin = contents.length <= 4096 ? parseCreatorPin(contents) : null;
+    if (!pin) throw new UserError("署名鍵の確認値の形式が不正です。");
+    const key = creatorPinPrefix(pin.account_id, pin.account_key_id);
+    const stored = (await this.platform.local.get([key]))[key];
+    const previous = typeof stored === "string" ? parseCreatorPin(stored) : null;
+    if (previous && (previous.version > pin.version || (previous.version === pin.version && !sameCreatorPin(previous, pin)))) {
+      throw new UserError("署名鍵の確認値を更新できません。");
+    }
+    await this.platform.local.set({ [key]: JSON.stringify(pin) });
+  }
+
+  private async creatorTrust(
+    registry: CreatorRegistry,
+    accountId: string | null | undefined,
+    accountKeyId: string | null | undefined,
+  ): Promise<CreatorTrust | null> {
+    if (!accountId || !accountKeyId || registry.account_id !== accountId || registry.account_key_id !== accountKeyId) {
+      return null;
+    }
+    const key = creatorPinPrefix(accountId, accountKeyId);
+    const stored = (await this.platform.local.get([key]))[key];
+    const pin = typeof stored === "string" ? parseCreatorPin(stored) : null;
+    if (!pin || pin.account_id !== accountId || pin.account_key_id !== accountKeyId) return null;
+    return { registry, pin };
+  }
+
+  private async verifyCreatorTrust(keyring: Keyring, trust: CreatorTrust): Promise<boolean> {
+    let pin: CreatorRegistryPin | null;
+    try {
+      pin = parseCreatorPin(keyring.verify_creator_registry(
+        trust.pin.account_id, JSON.stringify(trust.registry), JSON.stringify(trust.pin),
+      ));
+    } catch {
+      return false;
+    }
+    if (!pin) return false;
+    await this.saveCreatorPin(pin);
+    trust.pin = pin;
+    return true;
+  }
+
+  private async saveCreatorPin(pin: CreatorRegistryPin): Promise<void> {
+    const key = creatorPinPrefix(pin.account_id, pin.account_key_id);
+    const stored = (await this.platform.local.get([key]))[key];
+    const previous = typeof stored === "string" ? parseCreatorPin(stored) : null;
+    if (!previous || previous.account_id !== pin.account_id || previous.account_key_id !== pin.account_key_id
+      || previous.version > pin.version || (previous.version === pin.version && !sameCreatorPin(previous, pin))) {
+      throw new UserError("ログインし直してください。");
+    }
+    await this.platform.local.set({ [key]: JSON.stringify(pin) });
+  }
+
   // ---- 同期 ----
 
   /**
@@ -1547,6 +1630,18 @@ export class Controller {
     const account = this.account;
     const api = this.api;
     if (!account || !api || !this.keyring || epoch !== this.epoch) return;
+    if (this.publicWraps.size > 0 && !account.agent) {
+      const trust = account.creatorRegistry
+        ? await this.creatorTrust(account.creatorRegistry, account.accountId, account.accountEncryption?.key?.account_key_id)
+        : null;
+      const current = trust ? await api.creatorCheckpoint() : null;
+      this.check(epoch);
+      if (!trust || !sameCreatorPin(trust.pin, current)) {
+        for (const id of [...this.publicWraps.keys()]) this.dropVault(id, "needsUnlock", this.items);
+        await this.persistKeys(epoch);
+        this.addNotice("ログインし直してください。");
+      }
+    }
     // 前に届かなかった失効の要求を、同期の前に送り直す（待たない。届かない宛先で同期を止めない）。
     void this.retryRevocations();
     let since = this.cursor;
@@ -2072,15 +2167,22 @@ function openAccountKey(keyring: Keyring, master: MasterState): boolean {
  * は開かない。確認済みの鍵の世代より古ければ開かない。開けたら（AAD の検証を通ったら）、その世代を
  * 確認済みの基準に足す。
  */
+type CreatorTrust = { registry: CreatorRegistry; pin: CreatorRegistryPin };
+
 function openVault(
   keyring: Keyring, known: KnownRevisions, v: ServerVault, accountId: string | null | undefined,
   state: AccountEncryptionState | null | undefined,
+  creator: CreatorTrust | null,
 ): boolean {
   if (isKeyRollback(known, v)) return false;
   try {
     if (!isSymmetricVaultWrap(v)) {
       const recipient = publicVaultRecipient(v, accountId, state);
-      if (recipient === null || !openPublicVault(keyring, v.id, v.key_epoch, v.wrapped_key, recipient)) return false;
+      if (recipient === null || creator === null) return false;
+      const encoded = openPublicVault(keyring, v.id, v.key_epoch, v.wrapped_key, recipient, creator.registry, creator.pin);
+      const verified = parseCreatorPin(encoded);
+      if (!verified) return false;
+      creator.pin = verified;
     } else {
       const next = keyring.next_account_key_id();
       const current = keyring.account_key_id();

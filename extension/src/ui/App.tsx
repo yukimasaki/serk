@@ -248,6 +248,24 @@ export function App({ bridge }: { bridge: Bridge }) {
         </p>
       )}
       {body}
+      {view.agent === null && !busy && (
+        <details className="mt-3 text-sm">
+          <summary>署名鍵の確認値をインポート</summary>
+          <label className="block">
+            信頼済みの端末から受け取ったファイル
+            <input
+              className="block"
+              type="file"
+              accept=".json,application/json"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file) void file.slice(0, 4097).text().then((contents) => send({ type: "trustCreatorCheckpoint", contents }));
+              }}
+            />
+          </label>
+        </details>
+      )}
     </Shell>
   );
 }

@@ -231,6 +231,8 @@ pub enum Command {
     Ping,
     /// ロック状態と、解錠の残り時間を返す。
     Status,
+    /// サービス内の署名公開鍵と、登録専用チャレンジへの署名を返す。
+    CreatorEnrollment { account_id: String, nonce: [u8; 32] },
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を DPAPI から取り出して解錠する。
     Unlock,
     /// ロックし、メモリ上の鍵とグラントをゼロ化する。
@@ -442,6 +444,8 @@ struct RawRequest<'a> {
     #[serde(default)]
     id: Option<IgnoredValue>,
     cmd: String,
+    #[serde(default)]
+    account_id: Option<String>,
     #[serde(default)]
     vault_id: Option<String>,
     #[serde(default)]
@@ -988,6 +992,23 @@ impl Command {
         Ok(match r.cmd.as_str() {
             "ping" => Command::Ping,
             "status" => Command::Status,
+            "creator_enrollment" => {
+                use base64::Engine as _;
+                let text = required(r.request_nonce, "request_nonce")?;
+                let mut nonce = [0; 32];
+                if text.len() != 43
+                    || base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode_slice(&text, &mut nonce)
+                        != Ok(32)
+                {
+                    return Err("invalid creator enrollment nonce".into());
+                }
+                Command::CreatorEnrollment {
+                    account_id: required(r.account_id, "account_id")?,
+                    nonce,
+                }
+            }
+
             "unlock" => Command::Unlock,
             "lock" => Command::Lock,
             "approve_policy" => Command::ApprovePolicy {
@@ -1069,6 +1090,18 @@ impl Command {
             | Command::Lock
             | Command::Shutdown
             | Command::ExtensionStatus => Ok(()),
+            Command::CreatorEnrollment { account_id, .. } => {
+                if !account_id.is_empty()
+                    && account_id.len() <= 128
+                    && account_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    Ok(())
+                } else {
+                    Err("invalid creator enrollment account ID".into())
+                }
+            }
             Command::ExtensionUnlock {
                 request_nonce,
                 vaults,
