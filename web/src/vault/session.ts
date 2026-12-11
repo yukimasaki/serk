@@ -1,6 +1,6 @@
 import { localCheckpointTransport } from "../lib/creatorCheckpointTransfer";
 import {
-  clearLegacyLocalPairing, legacyLocalPairing, readLocalPairing, readLocalPairingDraft, saveLocalPairing, saveLocalPairingDraft,
+  clearLegacyLocalPairing, legacyLocalPairing, readLocalPairing, readLocalPairingDraft, saveLocalPairing, saveLocalPairingDraft, readLocalPairingReplacement, saveLocalPairingReplacement,
   type LocalTransferOffer, type LocalTransferScope,
 } from "./localTransfer";
 /**
@@ -1471,11 +1471,15 @@ export class VaultSession {
 
   // ---- アカウントの操作（ADR 0016 の 2・3・5） ----
 
-  async prepareLocalPairing(): Promise<{ code: string; sealed: string }> {
+  async prepareLocalPairing(replace = false): Promise<{ code: string; sealed: string }> {
     const { keyring, accountId, accountKeyId } = this.localTransferAccount();
     const origin = window.location.origin;
-    let sealed = (await this.currentLocalPairing(keyring, accountId, accountKeyId)) ?? readLocalPairingDraft(accountId, accountKeyId);
-    if (sealed === null) {
+    const replacement = readLocalPairingReplacement(accountId, accountKeyId);
+    let sealed = replacement;
+    if (sealed === null && !replace) {
+      sealed = (await this.currentLocalPairing(keyring, accountId, accountKeyId)) ?? readLocalPairingDraft(accountId, accountKeyId);
+    }
+    if (sealed === null && !replace) {
       const legacyDraft = legacyLocalPairing(accountId, true);
       if (legacyDraft && await keyring.checkLocalPairingEnvelope(origin, accountId, legacyDraft)) {
         sealed = legacyDraft;
@@ -1485,8 +1489,12 @@ export class VaultSession {
       ? await keyring.prepareLocalPairing(origin, accountId)
       : { code: await keyring.resumeLocalPairing(origin, accountId, sealed), sealed };
     if (keyring !== this.keyring) throw new UserError("登録中にロックされました。");
-    saveLocalPairingDraft(accountId, accountKeyId, draft.sealed);
-    clearLegacyLocalPairing(accountId, true);
+    if (replace || replacement) {
+      saveLocalPairingReplacement(accountId, accountKeyId, draft.sealed);
+    } else {
+      saveLocalPairingDraft(accountId, accountKeyId, draft.sealed);
+      clearLegacyLocalPairing(accountId, true);
+    }
     return draft;
   }
 

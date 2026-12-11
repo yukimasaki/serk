@@ -116,7 +116,14 @@ impl<P: Platform> Service<P> {
             return bad(id, "invalid pairing scope");
         };
         match self.platform.load_web_pairing(&slot) {
-            Ok(Some(current)) if current.verify_receipt(origin, account_id, &receipt).is_ok() => {}
+            Ok(Some(current)) if current.verify_receipt(origin, account_id, &receipt).is_ok() => {
+                if replace {
+                    return bad(
+                        id,
+                        "登録済みの鍵です。登録を確認するには --replace を外してください",
+                    );
+                }
+            }
             Ok(Some(_)) if !replace => return bad(id, "WebUI のペアリングは登録済みです"),
             Ok(_) => {
                 if let Err(err) = self.platform.save_web_pairing(&slot, &pairing) {

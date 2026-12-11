@@ -35,8 +35,11 @@ export function CreatorCheckpointSetup({
         setError(err instanceof Error ? err.message : "署名鍵の確認値を登録できませんでした。");
       }
     } finally {
-      setBusy(false);
-      await session?.logout();
+      try {
+        await session?.logout();
+      } finally {
+        setBusy(false);
+      }
     }
   }, [api, registration]);
 

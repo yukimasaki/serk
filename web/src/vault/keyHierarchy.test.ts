@@ -184,6 +184,9 @@ describe("鍵の階層の版 2", () => {
       signer_id: signerId, service_id: "ab".repeat(16), public_key: signingKey, revoked: false,
     }]);
     expect(sendMessage).toHaveBeenCalledTimes(1);
+    const replacement = await session.prepareLocalPairing(true);
+    expect(replacement.code).not.toBe(code);
+    await expect(session.prepareLocalPairing()).resolves.toEqual(replacement);
     await session.logout();
   });
 

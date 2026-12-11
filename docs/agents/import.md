@@ -38,12 +38,12 @@ serk login --server https://serk.example.com --email dev@example.com    # 利用
 
 新しい通常 Vault が必要な Windows 端末では、移行前にパスキーで WebUI を解錠でき、Chrome 拡張と Windows サービスのペアリングが済んでいることを確かめます。Vault 作成用の登録が初回なら、エージェントが `serk account register-vault-creator --initialize` を実行します。署名鍵一覧がすでにあるアカウントでは、信頼済みの確認値を用意し、エージェントが `serk account register-vault-creator` を実行します。CLI が WebUI を開き、利用者はパスキー認証と Windows Hello の承認を行います。 Account Key を作り直した端末は、[再生成後の手順](account-key-rotation.md#4-終わったあと)で WebUI のペアリングを更新します。
 
-移行先の Vault を新しく作るときは、エージェントが `serk vault create <名前> --require-windows-hello` を実行し、利用者が Windows Hello で承認します。この経路には公開鍵ラップによる作成が有効なサーバが必要です。登録不足やサーバ未対応の場合は、移行を止めて準備の状況を伝えます。
+Windows Hello を使う構成で移行先を新しく作るときは、エージェントが `serk vault create <名前> --require-windows-hello` を実行し、利用者が Windows Hello で承認します。この経路には公開鍵ラップによる作成が有効なサーバが必要です。登録不足やサーバ未対応の場合は、移行を止めて準備の状況を伝えます。Linux など Windows Hello を使わない構成では、従来の `serk vault create <名前>` を実行します。
 
 ## 2. 聞くこと（この順に、1 つずつ）
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
-2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、`serk vault create <名前> --require-windows-hello` を流す
+2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、この節の直前にある構成別のコマンドを流す
 
 ## 3. 1Password から移す
 
@@ -92,7 +92,7 @@ serk import 1password ~/serk-import/<ファイル>.1pux --list --json    # 1PUX 
 3. 2 つの一覧を利用者に見せ、選んでもらう
    - 1Password の保管庫は、名前（`name`）、アイテム数（`items`）、取り込める数（`importable`）、取り込めない種類とその数（`unsupported`。クレジットカード・個人情報など）、アーカイブしたアイテムの数（`archived`。1PUX のときだけ）を表にする
    - 保管庫ごとに、入れる先の serk の Vault か「取り込まない」を選んでもらう。選ばなかった保管庫は取り込まない。全部をまとめて取り込む既定は無い
-   - 新しい Vault が要るなら、利用者の了承を得て `serk vault create <名前> --require-windows-hello` を流し、`serk vault list --json` で `id` を確かめる
+   - 新しい Vault が要るなら、利用者の了承を得て構成別の作成コマンドを流し、`serk vault list --json` で `id` を確かめる
 4. 取り込む。保管庫ごとに `--map "<1Password の保管庫>=<serk の Vault の ID>"` を付ける。Vault は名前が重なることがあるので ID で指す。1Password の保管庫は名前で指し、同じ名前の保管庫が 2 つあれば一覧の `id` を使う。`--ref-map` には、所有者だけが読めるフォルダの、まだ無いファイルのパスを渡す
    - `--map` は最後の `=` で左右に分け、それぞれの前後の空白を削る。左は一覧の `id` と比べ、合うものが無ければ `name` と比べる。どちらも 1 文字も違わずに同じときだけ合う（大文字と小文字を区別し、Unicode の正規化はしない）。一覧の `name` をそのまま写す
 

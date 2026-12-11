@@ -51,7 +51,8 @@ pub async fn status(
     let requires_webui: bool = sqlx::query_scalar(
         "SELECT u.pending_public_wrap_rotation OR EXISTS (
             SELECT 1 FROM vaults WHERE user_id = u.id AND key_wrap_kind = 'hpke'
-         ) FROM users u WHERE u.id = ?",
+         ) OR EXISTS (SELECT 1 FROM creator_registries WHERE user_id = u.id)
+         FROM users u WHERE u.id = ?",
     )
     .bind(user.user_id)
     .fetch_one(&state.pool)
@@ -162,13 +163,15 @@ pub async fn begin(
     if current.master_key_generation != req.expected_generation {
         return Err(ApiError::Conflict("master_key_changed"));
     }
-    let public_wrap: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM vaults WHERE user_id = ? AND key_wrap_kind = 'hpke')",
+    let requires_encryption: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM vaults WHERE user_id = ? AND key_wrap_kind = 'hpke')
+             OR EXISTS (SELECT 1 FROM creator_registries WHERE user_id = ?)",
     )
+    .bind(user.user_id)
     .bind(user.user_id)
     .fetch_one(&mut *tx)
     .await?;
-    if public_wrap && !req.migrate_public_wraps {
+    if requires_encryption && !req.migrate_public_wraps {
         return Err(ApiError::Conflict(
             "account_encryption_rotation_unsupported",
         ));
@@ -195,7 +198,7 @@ pub async fn begin(
     )
     .bind(&req.pending_account_key_id)
     .bind(&req.pending_wrapped_account_key)
-    .bind(public_wrap)
+    .bind(requires_encryption)
     .bind(user.user_id)
     .execute(&mut *tx)
     .await?;

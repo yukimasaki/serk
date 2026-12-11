@@ -43,7 +43,8 @@ pub(crate) fn pair_web(ctx: &Ctx, replace: bool) -> anyhow::Result<()> {
     let id = account_id(&account, &origin)?;
     let mut link = service(ctx, &account)?;
     eprintln!("WebUI でペアリングコードを生成してください");
-    eprintln!("{origin}/?pair-local=1");
+    let mode = if replace { "replace" } else { "1" };
+    eprintln!("{origin}/?pair-local={mode}");
     let code = ctx.prompter.hidden("WebUI のペアリングコード: ")?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(32));
     anyhow::ensure!(code.trim().len() == 43, "ペアリングコードの形式が不正です");

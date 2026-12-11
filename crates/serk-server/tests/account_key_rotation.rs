@@ -1630,6 +1630,56 @@ async fn create_signed_vault(
 }
 
 #[tokio::test]
+async fn creator_registration_without_vaults_requires_a_staged_replacement() {
+    use serk_core::creator::CreatorRegistry;
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "registration@example.com", &[]).await;
+    let response = app
+        .call(Method::GET, ENCRYPTION_KEY, Some(&a.token), None, None)
+        .await;
+    let account_id = response.body["account_id"].as_str().unwrap();
+    let mut registry = CreatorRegistry {
+        account_id: account_id.into(),
+        account_key_id: a.account_key_id.clone(),
+        version: 1,
+        signers: Vec::new(),
+        mac: String::new(),
+    };
+    registry.authenticate(&a.account_key).unwrap();
+    let registered = app
+        .call(
+            Method::PUT,
+            CREATOR_KEYS,
+            Some(&a.token),
+            None,
+            Some(json!({
+                "registry": registry, "current_auth_key": a.c.auth_key_b64,
+            })),
+        )
+        .await;
+    assert_eq!(registered.status, StatusCode::OK, "{}", registered.raw);
+    let status = app
+        .call(Method::GET, ROTATION, Some(&a.token), None, None)
+        .await;
+    assert_eq!(status.body["requires_webui"], true);
+    let pending = Pending::new();
+    let mut body = begin_body(&a, &pending, 2, &[]);
+    let rejected = app.post(&a.token, ROTATION, body.clone()).await;
+    assert_eq!(
+        rejected.body["error"],
+        "account_encryption_rotation_unsupported"
+    );
+    body["migrate_public_wraps"] = json!(true);
+    let token = begin(&app, &a.token, body).await;
+    let rejected = finalize(&app, &token, &pending, 2).await;
+    assert_eq!(
+        rejected.body["error"],
+        "account_encryption_rotation_unsupported"
+    );
+}
+
+#[tokio::test]
 async fn signed_vault_rotation_publishes_new_encryption_key_and_registry_atomically() {
     use serk_core::creator::CreatorRegistry;
     let pool = db::connect_in_memory().await.unwrap();

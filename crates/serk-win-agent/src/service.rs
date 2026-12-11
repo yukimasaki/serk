@@ -3442,6 +3442,11 @@ mod tests {
             true
         );
         assert_eq!(
+            code(&service.approved(&replacement, key(), CHOICE_ONCE)),
+            "bad_request"
+        );
+        assert_eq!(service.approved(&plain, key(), CHOICE_ONCE)["ok"], true);
+        assert_eq!(
             service
                 .mock
                 .st()

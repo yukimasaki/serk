@@ -32,6 +32,25 @@ describe("確認値の登録画面", () => {
     expect(logout).toHaveBeenCalledTimes(1);
   });
 
+  it("前のログアウトが終わるまで登録を再試行できない", async () => {
+    const offer = { request: {
+      request_id: requestId,
+      scope: { origin: window.location.origin, subject: { purpose: "creator_registration" } },
+    } };
+    vi.stubGlobal("chrome", { runtime: { sendMessage: async () => ({ ok: true, result: { offer } }) } });
+    let completeLogout!: () => void;
+    const logout = new Promise<void>((resolve) => { completeLogout = resolve; });
+    vi.spyOn(VaultSession, "loginWithPasskey").mockResolvedValue({
+      registerLocalCreator: async () => { throw new Error("登録に失敗"); },
+      logout: () => logout,
+    } as unknown as VaultSession);
+    render(<CreatorCheckpointSetup registration requestId={requestId} />);
+    expect(await screen.findByText("登録に失敗")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "パスキーで再試行" })).toBeNull();
+    completeLogout();
+    expect(await screen.findByRole("button", { name: "パスキーで再試行" })).toBeInTheDocument();
+  });
+
   it("Windows サービスの要求を確認できなければ、パスキー認証を始めない", async () => {
     vi.stubGlobal("chrome", { runtime: { sendMessage: async () => ({ ok: true, result: {} }) } });
     const login = vi.spyOn(VaultSession, "loginWithPasskey");
