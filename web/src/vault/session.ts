@@ -88,6 +88,7 @@ import {
   WEB_MARKERS_KEY,
   checkAccount,
   forgetAccount,
+  forgetChangedPair,
   pairedAccountId,
   recordAccount,
   renameAccount,
@@ -896,9 +897,10 @@ async function resolveAccount(api: ApiClient, email: string): Promise<ResolvedAc
 }
 
 /**
- * `changed` で止めたアカウントの、このブラウザの記録を消す（［この端末から削除］）。止めたときの前の
- * `account_id`（`previousId`）の印と確認済みの基準を消し、このメールアドレスで保存した Secret Key も消す。
- * 消したあとのログインは、印の無いアカウントとして（`newAccount` か `first`）始まる。
+ * `changed` で止めたアカウントの、このブラウザの記録を消す（［この端末から削除］）。このメールアドレスと止めたときの
+ * 前の `account_id`（`previousId`）の組を外し、その ID をほかのメールアドレスで使っていなければ、ID の印と確認済みの
+ * 基準も消す（`forgetChangedPair`）。このメールアドレスで保存した Secret Key も消す。消したあとのログインは、
+ * 印の無いアカウントとして（`newAccount` か `first`）始まる。途中で失敗したら `failed`。もう一度呼ぶと続きから消す。
  *
  * 止めたあとに、ほかのタブでこのメールアドレスが別のアカウントと組になっていたら（前の記録を消して新しい
  * アカウントでログインし直した）、新しいアカウントの記録と保存は消さない（`stale`）。
@@ -908,8 +910,7 @@ export async function forgetChangedAccount(email: string, previousId: string): P
   try {
     const store = records();
     paired = pairedAccountId(store, WEB_MARKERS_KEY, email);
-    // 前の ID の記録だけを消す（ほかの ID の印と基準には触れない）。
-    forgetAccount(store, WEB_MARKERS_KEY, previousId, webRevisionsKey(previousId));
+    forgetChangedPair(store, WEB_MARKERS_KEY, email, previousId, webRevisionsKey(previousId));
   } catch {
     return "failed";
   }

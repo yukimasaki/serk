@@ -202,4 +202,37 @@ describe("前と違うアカウント（ADR 0016 の 3-3、#226）", () => {
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("button", { name: "新規 Vault" });
   });
+
+  it("削除が途中で失敗したら、対象と［この端末から削除］を残してエラーを出し、押し直せる", async () => {
+    const secretKey = await register();
+    await act(async () => {
+      const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+      await session.logout();
+      await saveDeviceAccount(EMAIL, secretKey);
+    });
+    server.user(EMAIL).accountId = "acct-recreated";
+    render(<App />);
+    type("マスターパスワード", PASSWORD);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    await screen.findByText(ACCOUNT_CHANGED);
+    // 保存した Secret Key の削除だけが失敗する（組と基準は消えたあと）。
+    const real = Storage.prototype.removeItem;
+    let failOnce = true;
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, key: string) {
+      if (key === "serk.deviceAccount" && failOnce) {
+        failOnce = false;
+        throw new DOMException("denied", "SecurityError");
+      }
+      real.call(this, key);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    expect(await screen.findByText("この端末から削除できませんでした。")).toBeInTheDocument();
+    expect(screen.getByText(ACCOUNT_CHANGED)).toBeInTheDocument();
+    expect(localStorage.getItem("serk.deviceAccount")).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    expect(await screen.findByLabelText("メールアドレス")).toHaveValue(EMAIL);
+    expect(screen.queryByText("この端末から削除できませんでした。")).not.toBeInTheDocument();
+    expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
+  });
 });

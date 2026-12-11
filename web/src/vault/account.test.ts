@@ -152,6 +152,22 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
     expect(localStorage.getItem(WEB_MARKERS_KEY)).not.toContain('"a"');
   });
 
+  it("前の ID をほかのメールアドレスで使い続けていれば、このメールアドレスの組だけを外し、基準は残す", async () => {
+    await loadWasm();
+    // ほかの端末でメールアドレスを old から new に変え、この端末でも new でログインした。そのあと old で別のアカウントを作った。
+    recordAccount(localStorage, WEB_MARKERS_KEY, "old@example.com", "x");
+    recordAccount(localStorage, WEB_MARKERS_KEY, "new@example.com", "x");
+    localStorage.setItem(webRevisionsKey("x"), JSON.stringify({ v: 1, items: { "v/i": [3, 0] } }));
+    expect(await forgetChangedAccount("old@example.com", "x")).toBe("removed");
+    const markers = JSON.parse(localStorage.getItem(WEB_MARKERS_KEY)!) as { ids: string[]; pairs: Record<string, string> };
+    expect(markers.pairs).toEqual({ "new@example.com": "x" });
+    expect(markers.ids).toContain("x");
+    expect(localStorage.getItem(webRevisionsKey("x"))).not.toBeNull();
+    // 同じことをもう一度しても変わらない。
+    expect(await forgetChangedAccount("old@example.com", "x")).toBe("removed");
+    expect(localStorage.getItem(webRevisionsKey("x"))).not.toBeNull();
+  });
+
   it("止めたあとにほかのタブで新しいアカウントと組になっていたら、新しいアカウントの記録と保存を消さない", async () => {
     await loadWasm();
     // 古いタブが止めたときの組は "a"。そのあと、ほかのタブで前の記録を消し、新しいアカウント "b" でログインし直した。

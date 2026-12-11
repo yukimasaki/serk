@@ -14,6 +14,7 @@ import {
   AGENT_SLOW,
   AGENT_POLICY_CHANGED,
   Controller,
+  FORGET_CHANGED_FAILED,
   LOCKED_AGENT,
   KEY_ROTATED,
   LOCKED_DEVICE,
@@ -1257,6 +1258,55 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     expect(retried.view.accountChanged).toBeNull();
     expect(platform.local.read(`known:${BASE}|${oldId}`)).toBeUndefined();
     expect(platform.local.read("account")).toBeUndefined();
+  });
+
+  it("ログアウトの途中で保存領域の削除に失敗しても、押し直すと保存したアカウントを消し切ってから成功にする", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const oldId = stored().account.accountId as string;
+    server.user(EMAIL).accountId = "acct-recreated";
+    await call(c, loginRequest());
+    const remove = platform.local.remove.bind(platform.local);
+    let failOnce = true;
+    platform.local.remove = async (keys: string[]) => {
+      if (failOnce && keys.includes("account")) {
+        failOnce = false;
+        throw new Error("quota");
+      }
+      return remove(keys);
+    };
+    const failed = await call(c, { type: "forgetChangedAccount" });
+    expect(failed).toMatchObject({ ok: false, error: FORGET_CHANGED_FAILED });
+    expect(failed.view.accountChanged).toEqual({ email: EMAIL });
+    expect(stored().account.accountId).toBe(oldId);
+
+    const retried = await call(c, { type: "forgetChangedAccount" });
+    expect(retried.ok).toBe(true);
+    expect(retried.view.accountChanged).toBeNull();
+    expect(platform.local.read("account")).toBeUndefined();
+    // 起動し直しても、前のアカウントは読み込まれない。
+    const restarted = new Controller(fakePlatform(platform.local, platform.session));
+    expect((await call(restarted, { type: "getState" })).view.email).toBeNull();
+  });
+
+  it("前の ID をほかのメールアドレスで使い続けていれば、このメールアドレスの組だけを外し、基準は残す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const id = stored().account.accountId as string;
+    // ほかの端末でメールアドレスを変え、この拡張でも新しいメールアドレスでその ID を確かめた（組が 2 つ）。
+    const markersKey = `accounts:${BASE}`;
+    const markers = JSON.parse(String(platform.local.read(markersKey))) as { ids: string[]; pairs: Record<string, string> };
+    markers.pairs["new@example.com"] = id;
+    await platform.local.set({ [markersKey]: JSON.stringify(markers) });
+    // 空いた前のメールアドレスで、別のアカウントが作られた。
+    server.user(EMAIL).accountId = "acct-other";
+    await call(c, loginRequest());
+    const res = await call(c, { type: "forgetChangedAccount" });
+    expect(res.ok).toBe(true);
+    const after = JSON.parse(String(platform.local.read(markersKey))) as { ids: string[]; pairs: Record<string, string> };
+    expect(after.pairs).toEqual({ "new@example.com": id });
+    expect(after.ids).toContain(id);
+    expect(platform.local.read(`known:${BASE}|${id}`)).toBeDefined();
   });
 
   it("2 段階認証を終えたあとに前と違うアカウントと分かったら、知らせを重ねずに止める", async () => {

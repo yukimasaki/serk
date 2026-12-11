@@ -35,7 +35,7 @@ import {
   ACCOUNT_CHANGED,
   SERVER_OUTDATED,
   checkAccount,
-  forgetAccount,
+  forgetChangedPair,
   pairedAccountId,
   recordAccount,
 } from "@web/vault/accountRecords";
@@ -199,6 +199,9 @@ export const AGENT_SLOW = "常駐エージェントの応答を待てません�
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
 /** この版より前にログインし、サーバが `account_id` を返す版になった（ADR 0016 の 3-3）。 */
 export const RELOGIN_FOR_ACCOUNT_ID = "ログインし直してください。";
+
+/** ［この端末から削除］で、記録を消し切れなかった（WebUI の `FORGET_FAILED` と同じ文）。 */
+export const FORGET_CHANGED_FAILED = "この端末から削除できませんでした。";
 
 /**
  * このメールアドレスで前にログインしたアカウントと違う `account_id` が返った（ADR 0016 の 3-3 の `changed`）。
@@ -1194,33 +1197,60 @@ export class Controller {
   }
 
   /**
-   * ［この端末から削除］：`changed` で止めたアカウントの、この拡張の記録を消す。止めたときの前の `account_id` の
-   * 印と確認済みの基準を消し、置いているアカウントがその ID なら、ログアウトして消す（Secret Key・Vault の選択・
-   * セッション）。消したあとのログインは、印の無いアカウントとして始まる。
+   * ［この端末から削除］：`changed` で止めたアカウントの、この拡張の記録を消す。このメールアドレスと止めたときの
+   * 前の `account_id` の組を外し、その ID をほかのメールアドレスで使っていなければ、ID の印と確認済みの基準も消す
+   * （`forgetChangedPair`）。置いているアカウント（保存領域の `account`）がその ID なら、ログアウトして消す
+   * （Secret Key・Vault の選択・セッション）。消したあとのログインは、印の無いアカウントとして始まる。
    *
-   * どの書き込みも、失敗したら例外にして `accountChanged` を残す（もう一度押すと、同じ ID でやり直す）。
-   * どの手順も、前の ID だけを対象にするので、やり直しても新しいアカウントの記録には触れない。
+   * 保存領域を読み直して、対象が残っていないことを確かめてから成功にする。途中で失敗したら `accountChanged` を
+   * 残す（もう一度押すと、同じ ID で続きから消す）。どの手順も前の ID だけを対象にするので、やり直しても新しい
+   * アカウントの記録には触れない。
    */
   private async forgetChangedAccount(): Promise<void> {
     const changed = this.accountChanged;
     if (!changed) return;
-    const { serverUrl, previousId } = changed;
+    const { serverUrl, email, previousId } = changed;
     const markersKey = accountMarkersKey(serverUrl);
     const knownKeyName = accountKnownKey(serverUrl, previousId);
-    const got = await this.platform.local.get([markersKey]);
-    // 印の計算は手元の写しで行い、書き込みは待って失敗を確かめる（`ChromeKnownStorage` は失敗を返さない）。
-    const values = new Map<string, string>();
-    if (typeof got[markersKey] === "string") values.set(markersKey, got[markersKey]);
-    forgetAccount(
-      { getItem: (k) => values.get(k) ?? null, setItem: (k, v) => void values.set(k, v), removeItem: (k) => void values.delete(k) },
-      markersKey,
-      previousId,
-      knownKeyName,
-    );
-    await this.platform.local.set({ [markersKey]: values.get(markersKey)! });
-    await this.platform.local.remove([knownKeyName]);
-    const account = this.account;
-    if (account && account.serverUrl === serverUrl && account.accountId === previousId) await this.logout();
+    const isTarget = (a: StoredAccount | null) => !!a && a.serverUrl === serverUrl && a.accountId === previousId;
+    try {
+      const got = await this.platform.local.get([markersKey]);
+      // 印の計算は手元の写しで行い、書き込みは待って失敗を確かめる（`ChromeKnownStorage` は失敗を返さない）。
+      const values = new Map<string, string>();
+      const removed = new Set<string>();
+      if (typeof got[markersKey] === "string") values.set(markersKey, got[markersKey]);
+      forgetChangedPair(
+        {
+          getItem: (k) => values.get(k) ?? null,
+          setItem: (k, v) => void values.set(k, v),
+          removeItem: (k) => void removed.add(k),
+        },
+        markersKey,
+        email,
+        previousId,
+        knownKeyName,
+      );
+      const markers = values.get(markersKey);
+      if (markers !== undefined) await this.platform.local.set({ [markersKey]: markers });
+      // 基準は、ほかのメールアドレスがこの ID を指していないときだけ消す（`forgetChangedPair` が消すと決めた）。
+      if (removed.has(knownKeyName)) await this.platform.local.remove([knownKeyName]);
+      if (isTarget(this.account)) {
+        await this.logout();
+      } else {
+        // メモリに無くても（前の試みでログアウトの途中に失敗した）、保存領域に残っていれば消す。
+        const stored = parseAccount((await this.platform.local.get([LOCAL_ACCOUNT]))[LOCAL_ACCOUNT]);
+        if (isTarget(stored)) {
+          await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS]);
+          await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
+        }
+      }
+      const after = await this.platform.local.get([LOCAL_ACCOUNT, markersKey]);
+      if (isTarget(parseAccount(after[LOCAL_ACCOUNT]))) throw new Error("account remains");
+      const afterStore = { getItem: (k: string) => (typeof after[k] === "string" ? (after[k] as string) : null), setItem: () => undefined };
+      if (pairedAccountId(afterStore, markersKey, email) === previousId) throw new Error("pair remains");
+    } catch {
+      throw new UserError(FORGET_CHANGED_FAILED);
+    }
     if (this.accountChanged === changed) this.accountChanged = null;
   }
 

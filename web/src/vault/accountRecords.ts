@@ -158,6 +158,27 @@ export function forgetAccount(store: RecordStorage, markersKey: string, accountI
   else store.setItem(revisionsKey, "");
 }
 
+/**
+ * ［この端末から削除］（`changed`）：このメールアドレスと `accountId` の組の印を外す。ほかのメールアドレスの組が
+ * まだこの ID を指していれば（メールアドレスを変えたアカウントを、新しいメールアドレスで使い続けている）、
+ * ID の一覧と確認済みの基準は残す。指していなければ、一覧から外し、確認済みの基準も消す。何度呼んでも同じ結果になる。
+ */
+export function forgetChangedPair(
+  store: RecordStorage,
+  markersKey: string,
+  email: string,
+  accountId: string,
+  revisionsKey: string,
+): void {
+  const markers = readMarkers(store, markersKey);
+  if (markers.pairs[emailKey(email)] === accountId) {
+    delete markers.pairs[emailKey(email)];
+    writeMarkers(store, markersKey, markers);
+  }
+  if (Object.values(markers.pairs).includes(accountId)) return;
+  forgetAccount(store, markersKey, accountId, revisionsKey);
+}
+
 // ---- WebUI の置き場所（localStorage。配信元と同じ origin のサーバにつなぐので、サーバごとに分かれる） ----
 
 /** WebUI の印の置き場所。 */

@@ -381,8 +381,9 @@ function LoginForm({
   const forgetChanged = async () => {
     if (changed === null) return;
     const target = changed;
+    setError(null);
     if ((await forgetChangedAccount(target.email, target.previousId)) === "failed") {
-      setChanged(null);
+      // 対象と［この端末から削除］を残し、押し直せるようにする。
       setError(FORGET_FAILED);
       return;
     }
