@@ -1807,3 +1807,21 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
             .is_err()
     );
 }
+
+#[wasm_bindgen_test]
+fn vault_creation_receipt_golden_vector() {
+    use serk_core::test_vectors::vault_creation as v;
+    use serk_core::vault_creation::{VaultReceiptKey, VaultReceiptVerifier};
+
+    let draft = serde_json::from_str(v::DRAFT).unwrap();
+    let key = VaultReceiptKey::derive(&v::SERVER_SECRET).unwrap();
+    assert_eq!(key.public_key(), v::PUBLIC_KEY);
+    assert_eq!(
+        key.issue(v::ACCOUNT_ID, v::GENERATION, &draft).unwrap(),
+        v::RECEIPT
+    );
+    let verifier = VaultReceiptVerifier::parse(v::PUBLIC_KEY).unwrap();
+    verifier
+        .verify(v::ACCOUNT_ID, v::GENERATION, &draft, v::RECEIPT)
+        .unwrap();
+}

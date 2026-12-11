@@ -162,3 +162,29 @@ fn receipt_message(
         .map_err(|_| crate::error::Error::MalformedPayload)?;
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_vectors::vault_creation as v;
+
+    #[test]
+    fn vault_creation_receipt_matches_golden_vector() {
+        let draft = serde_json::from_str(v::DRAFT).unwrap();
+        let key = VaultReceiptKey::derive(&v::SERVER_SECRET).unwrap();
+        assert_eq!(key.public_key(), v::PUBLIC_KEY);
+        assert_eq!(
+            key.issue(v::ACCOUNT_ID, v::GENERATION, &draft).unwrap(),
+            v::RECEIPT
+        );
+        let verifier = VaultReceiptVerifier::parse(v::PUBLIC_KEY).unwrap();
+        verifier
+            .verify(v::ACCOUNT_ID, v::GENERATION, &draft, v::RECEIPT)
+            .unwrap();
+        assert!(
+            verifier
+                .verify(v::ACCOUNT_ID, v::GENERATION + 1, &draft, v::RECEIPT)
+                .is_err()
+        );
+    }
+}
