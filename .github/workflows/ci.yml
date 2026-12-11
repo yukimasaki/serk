@@ -201,7 +201,7 @@ jobs:
         working-directory: extension
         run: bun run typecheck
       - name: Chrome 拡張の lint
-        if: ${{ !cancelled() && steps.extension-deps.outcome == 'success' && steps.web-deps.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.extension-deps.outcome == 'success' }}
         working-directory: extension
         run: bun run lint
       - name: Chrome 拡張のテスト（golden vector を含む）
