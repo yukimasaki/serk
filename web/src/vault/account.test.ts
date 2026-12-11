@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
-import { getDeviceAccount, saveDeviceAccount } from "../lib/deviceAccount";
+import { getDeviceAccount, saveDeviceAccount, savedSecretKey } from "../lib/deviceAccount";
 import { FakeServer } from "../test/fakeServer";
 import { loadWasm } from "../wasm";
 import {
@@ -13,17 +13,17 @@ import {
   checkAccount,
   recordAccount,
   webRevisionsKey,
-  type AccountConfirmation,
 } from "./accountRecords";
 import { storageKey } from "./knownRevisions";
 import {
+  AccountChangedError,
   OutcomeUnknownError,
   PASSWORD_OUTCOME_UNKNOWN,
   UserError,
   VaultSession,
   newSecretKey,
   registerAccount,
-  type ConfirmAccount,
+  forgetChangedAccount,
   type StepUp,
 } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
@@ -55,13 +55,12 @@ function payload(title: string): ItemPayload {
   };
 }
 
-const accept: ConfirmAccount = async () => true;
 
-async function signUp(confirm: ConfirmAccount = accept) {
+async function signUp() {
   const api = new ApiClient();
   const secretKey = newSecretKey();
   await registerAccount(api, EMAIL, PASSWORD, secretKey);
-  const session = await VaultSession.login(api, EMAIL, PASSWORD, secretKey, undefined, undefined, undefined, confirm);
+  const session = await VaultSession.login(api, EMAIL, PASSWORD, secretKey);
   return { session, secretKey, api };
 }
 
@@ -76,7 +75,7 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
     expect(checkAccount(localStorage, WEB_MARKERS_KEY, "new@example.com", info("a"), "none").kind).toBe("known");
   });
 
-  it("メールアドレスの鍵の古い記録があれば作り直すと確かめ、知らない ID は初めてのアカウントとして確かめる", () => {
+  it("メールアドレスの鍵の古い記録があれば作り直しとし、知らない ID は初めてのアカウントとする", () => {
     expect(checkAccount(localStorage, WEB_MARKERS_KEY, EMAIL, info("a"), "this").kind).toBe("rebuild");
     expect(checkAccount(localStorage, WEB_MARKERS_KEY, EMAIL, info("a"), "other").kind).toBe("newAccount");
     recordAccount(localStorage, WEB_MARKERS_KEY, "other@example.com", "b");
@@ -91,14 +90,9 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
     expect(checkAccount(localStorage, WEB_MARKERS_KEY, EMAIL, null, "this").kind).toBe("legacy");
   });
 
-  it("ログインで account_id を鍵に基準を置き、メールアドレスの鍵の古い記録は写さずに残す", async () => {
+  it("前の版の記録から作り直すときは確かめずに始め、account_id を鍵に基準を置き、メールアドレスの鍵の古い記録は写さずに残す", async () => {
     localStorage.setItem(storageKey(EMAIL), JSON.stringify({ v: 1, items: { "x/y": [9, 9] } }));
-    const asked: AccountConfirmation[] = [];
-    const { session } = await signUp(async (kind) => {
-      asked.push(kind);
-      return true;
-    });
-    expect(asked).toEqual(["rebuild"]);
+    const { session } = await signUp();
     const vaultId = await session.createVault("v");
     await session.createItem(vaultId, payload("a"));
     const accountId = server.user(EMAIL).accountId;
@@ -107,28 +101,105 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
     expect(localStorage.getItem(webRevisionsKey(accountId))).not.toContain("x/y");
   });
 
-  it("確かめに答えたあとに初回の同期が失敗したら、印を残さず、次のログインでも確かめる", async () => {
+  it("このブラウザで初めてのアカウントは確かめずに始める", async () => {
+    recordAccount(localStorage, WEB_MARKERS_KEY, "other@example.com", "b");
+    const { session } = await signUp();
+    expect(session.accountId).toBe(server.user(EMAIL).accountId);
+    expect(localStorage.getItem(WEB_MARKERS_KEY)).toContain(server.user(EMAIL).accountId);
+  });
+
+  it("初回の同期が失敗したら、印を残さない", async () => {
     localStorage.setItem(storageKey(EMAIL), JSON.stringify({ v: 1, items: {} }));
     const api = new ApiClient();
     const secretKey = newSecretKey();
     await registerAccount(api, EMAIL, PASSWORD, secretKey);
-    const asked: AccountConfirmation[] = [];
-    const confirm: ConfirmAccount = async (kind) => {
-      asked.push(kind);
-      return true;
-    };
     server.failNext((m, p) => m === "GET" && p.endsWith("/sync"), "server");
-    await expect(VaultSession.login(api, EMAIL, PASSWORD, secretKey, undefined, undefined, undefined, confirm)).rejects.toBeTruthy();
+    await expect(VaultSession.login(api, EMAIL, PASSWORD, secretKey)).rejects.toBeTruthy();
     expect(localStorage.getItem(WEB_MARKERS_KEY)).toBeNull();
-    await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, undefined, undefined, undefined, confirm);
-    expect(asked).toEqual(["rebuild", "rebuild"]);
+    await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
     expect(localStorage.getItem(WEB_MARKERS_KEY)).toContain(server.user(EMAIL).accountId);
   });
 
-  it("確かめを断ったら、ログインせずにセッションを失効させる", async () => {
-    localStorage.setItem(storageKey(EMAIL), JSON.stringify({ v: 1, items: {} }));
-    await expect(signUp(async () => false)).rejects.toBeInstanceOf(UserError);
+  it("前と違うアカウントなら同期せずに止め、［この端末から削除］のあとはログインし直せる", async () => {
+    const { session, secretKey } = await signUp();
+    const before = server.user(EMAIL).accountId;
+    await session.createVault("v");
+    await saveDeviceAccount(EMAIL, secretKey);
+    await session.logout();
+    // アカウントを消して、同じメールアドレスで作り直したことにする（account_id が変わる）。
+    server.user(EMAIL).accountId = "acct-recreated";
+    const syncs = server.requests.filter((r) => r.path.endsWith("/sync")).length;
+    const err = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AccountChangedError);
+    expect(err).toMatchObject({ email: EMAIL, previousId: before });
+    expect(server.requests.filter((r) => r.path.endsWith("/sync"))).toHaveLength(syncs);
     expect([...server.sessions.values()].every((s) => s.revoked)).toBe(true);
+
+    expect(await forgetChangedAccount(EMAIL, before)).toBe("removed");
+    expect(localStorage.getItem(webRevisionsKey(before))).toBeNull();
+    expect(localStorage.getItem(WEB_MARKERS_KEY)).not.toContain(before);
+    expect(getDeviceAccount()).toBeNull();
+    const again = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
+    expect(again.accountId).toBe("acct-recreated");
+  });
+
+  it("［この端末から削除］は、ほかのメールアドレスで保存した Secret Key を消さない", async () => {
+    await loadWasm();
+    recordAccount(localStorage, WEB_MARKERS_KEY, EMAIL, "a");
+    await saveDeviceAccount("other@example.com", newSecretKey());
+    expect(await forgetChangedAccount(EMAIL, "a")).toBe("removed");
+    expect(getDeviceAccount()?.email).toBe("other@example.com");
+    expect(localStorage.getItem(WEB_MARKERS_KEY)).not.toContain('"a"');
+  });
+
+  it("前の ID をほかのメールアドレスで使い続けていれば、このメールアドレスの組だけを外し、基準は残す", async () => {
+    await loadWasm();
+    // ほかの端末でメールアドレスを old から new に変え、この端末でも new でログインした。そのあと old で別のアカウントを作った。
+    recordAccount(localStorage, WEB_MARKERS_KEY, "old@example.com", "x");
+    recordAccount(localStorage, WEB_MARKERS_KEY, "new@example.com", "x");
+    localStorage.setItem(webRevisionsKey("x"), JSON.stringify({ v: 1, items: { "v/i": [3, 0] } }));
+    expect(await forgetChangedAccount("old@example.com", "x")).toBe("removed");
+    const markers = JSON.parse(localStorage.getItem(WEB_MARKERS_KEY)!) as { ids: string[]; pairs: Record<string, string> };
+    expect(markers.pairs).toEqual({ "new@example.com": "x" });
+    expect(markers.ids).toContain("x");
+    expect(localStorage.getItem(webRevisionsKey("x"))).not.toBeNull();
+    // 同じことをもう一度しても変わらない。
+    expect(await forgetChangedAccount("old@example.com", "x")).toBe("removed");
+    expect(localStorage.getItem(webRevisionsKey("x"))).not.toBeNull();
+  });
+
+  it("保存のロックを待つあいだにほかのタブが新しいアカウントの Secret Key を保存したら、その保存を消さない", async () => {
+    await loadWasm();
+    recordAccount(localStorage, WEB_MARKERS_KEY, EMAIL, "a");
+    await saveDeviceAccount(EMAIL, newSecretKey());
+    const fresh = newSecretKey();
+    // ロックを取る前に、ほかのタブが同じメールアドレスで新しいアカウント "b" にログインし、保存し直した。
+    vi.stubGlobal("navigator", {
+      ...navigator,
+      locks: {
+        request: async (_name: string, fn: () => unknown) => {
+          recordAccount(localStorage, WEB_MARKERS_KEY, EMAIL, "b");
+          vi.unstubAllGlobals();
+          await saveDeviceAccount(EMAIL, fresh);
+          return fn();
+        },
+      },
+    });
+    expect(await forgetChangedAccount(EMAIL, "a")).toBe("stale");
+    expect(getDeviceAccount()?.email).toBe(EMAIL);
+    expect(savedSecretKey(EMAIL)).toBe(fresh);
+  });
+
+  it("止めたあとにほかのタブで新しいアカウントと組になっていたら、新しいアカウントの記録と保存を消さない", async () => {
+    await loadWasm();
+    // 古いタブが止めたときの組は "a"。そのあと、ほかのタブで前の記録を消し、新しいアカウント "b" でログインし直した。
+    recordAccount(localStorage, WEB_MARKERS_KEY, EMAIL, "b");
+    localStorage.setItem(webRevisionsKey("b"), JSON.stringify({ v: 1, items: {} }));
+    await saveDeviceAccount(EMAIL, newSecretKey());
+    expect(await forgetChangedAccount(EMAIL, "a")).toBe("stale");
+    expect(localStorage.getItem(WEB_MARKERS_KEY)).toContain('"b"');
+    expect(localStorage.getItem(webRevisionsKey("b"))).not.toBeNull();
+    expect(getDeviceAccount()?.email).toBe(EMAIL);
   });
 
   it("移した印のあるサーバが GET /account を返さなければ、同期せずに止める", async () => {
@@ -172,7 +243,7 @@ describe("マスターパスワードの変更（ADR 0016 の 2）", () => {
     await session.unlock(NEW_PASSWORD, secretKey);
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
 
-    const other = await VaultSession.login(new ApiClient(), EMAIL, NEW_PASSWORD, secretKey, undefined, undefined, undefined, accept);
+    const other = await VaultSession.login(new ApiClient(), EMAIL, NEW_PASSWORD, secretKey);
     expect(other.getSnapshot().items.map((i) => i.payload?.title).sort()).toEqual(["GitHub", "after"]);
     await expect(VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey)).rejects.toMatchObject({ status: 401 });
   });
@@ -257,7 +328,7 @@ describe("マスターパスワードの変更（ADR 0016 の 2）", () => {
     expect(session.abandonedReason).toBe(PASSWORD_OUTCOME_UNKNOWN);
     expect(api.signedIn).toBe(false);
     // サーバでは確定していたので、新しいパスワードで入れる。
-    await VaultSession.login(new ApiClient(), EMAIL, NEW_PASSWORD, secretKey, undefined, undefined, undefined, accept);
+    await VaultSession.login(new ApiClient(), EMAIL, NEW_PASSWORD, secretKey);
   });
 
   it("パスキーのあるアカウントは step-up してから送る", async () => {
@@ -291,10 +362,8 @@ describe("メールアドレスの変更（ADR 0016 の 3）", () => {
     expect(email).toBe("new@example.com");
     expect(session.email).toBe("new@example.com");
     expect(getDeviceAccount()?.email).toBe("new@example.com");
-    // 新しいメールアドレスでログインすると、同じ account_id の基準をそのまま使う（確かめない）。
-    const asked = vi.fn(async () => true);
-    const other = await VaultSession.login(new ApiClient(), "new@example.com", PASSWORD, secretKey, undefined, undefined, undefined, asked);
-    expect(asked).not.toHaveBeenCalled();
+    // 新しいメールアドレスでログインすると、同じ account_id の基準をそのまま使う。
+    const other = await VaultSession.login(new ApiClient(), "new@example.com", PASSWORD, secretKey);
     expect(other.getSnapshot().vaults.map((v) => v.id)).toEqual([vaultId]);
   });
 

@@ -61,7 +61,9 @@ use serde::{Deserialize, Serialize};
 use crate::AppState;
 use crate::api::auth::{AuthUser, new_token, token_hash};
 use crate::api::items::{ITEM_COLUMNS, Item};
-use crate::api::page::{Candidate, ROW_OVERHEAD, merge_sources, plan_page, row_budget};
+use crate::api::page::{
+    Candidate, ROW_OVERHEAD, VAULT_ROW_OVERHEAD, merge_sources, plan_page, row_budget,
+};
 use crate::api::validate_id;
 use crate::api::vaults::{VAULT_COLUMNS, Vault};
 use crate::db;
@@ -202,15 +204,27 @@ pub struct SyncResponse {
 /// どれも `ROW_OVERHEAD`・`user_id`・`since`・件数の上限を順に受け取る。
 ///
 /// Vault で絞るときは、[`FILTERED_VAULT_QUERIES`] などを使う。
-const BOUNDARY_QUERIES: [&str; 4] = [
-    "SELECT sync_cursor AS seq, data_bytes + ? AS size FROM vaults
+const BOUNDARY_QUERIES: [(&str, i64); 4] = [
+    (
+        "SELECT sync_cursor AS seq, data_bytes + ? AS size FROM vaults
          WHERE user_id = ? AND sync_cursor > ? ORDER BY sync_cursor LIMIT ?",
-    "SELECT generation AS seq, data_bytes + ? AS size FROM vaults
+        VAULT_ROW_OVERHEAD,
+    ),
+    (
+        "SELECT generation AS seq, data_bytes + ? AS size FROM vaults
          WHERE user_id = ? AND generation > ? ORDER BY generation LIMIT ?",
-    "SELECT version AS seq, payload_bytes + ? AS size FROM items
+        VAULT_ROW_OVERHEAD,
+    ),
+    (
+        "SELECT version AS seq, payload_bytes + ? AS size FROM items
          WHERE user_id = ? AND version > ? ORDER BY version LIMIT ?",
-    "SELECT change_seq AS seq, ? AS size FROM tombstones
+        ROW_OVERHEAD,
+    ),
+    (
+        "SELECT change_seq AS seq, ? AS size FROM tombstones
          WHERE user_id = ? AND change_seq > ? ORDER BY change_seq LIMIT ?",
+        ROW_OVERHEAD,
+    ),
 ];
 
 /// Vault で絞った、ページの境目を決めるクエリ。
@@ -328,9 +342,9 @@ pub async fn sync(
     let mut sources = Vec::new();
     match &resolved {
         None => {
-            for sql in BOUNDARY_QUERIES {
+            for (sql, overhead) in BOUNDARY_QUERIES {
                 let rows: Vec<Candidate> = sqlx::query_as(sql)
-                    .bind(ROW_OVERHEAD)
+                    .bind(overhead)
                     .bind(user.user_id)
                     .bind(q.since)
                     .bind(limit_i64)
@@ -341,9 +355,13 @@ pub async fn sync(
         }
         Some(r) => {
             for pk in &r.vault_pks {
-                for sql in FILTERED_VAULT_QUERIES.iter().chain([&FILTERED_ITEM_QUERY]) {
-                    let rows: Vec<Candidate> = sqlx::query_as(*sql)
-                        .bind(ROW_OVERHEAD)
+                let sources_with_overhead = FILTERED_VAULT_QUERIES
+                    .map(|sql| (sql, VAULT_ROW_OVERHEAD))
+                    .into_iter()
+                    .chain([(FILTERED_ITEM_QUERY, ROW_OVERHEAD)]);
+                for (sql, overhead) in sources_with_overhead {
+                    let rows: Vec<Candidate> = sqlx::query_as(sql)
+                        .bind(overhead)
                         .bind(pk)
                         .bind(q.since)
                         .bind(limit_i64)
@@ -616,7 +634,7 @@ mod tests {
     #[tokio::test]
     async fn boundary_queries_read_only_covering_indexes() {
         let pool = crate::db::connect_in_memory().await.unwrap();
-        for sql in BOUNDARY_QUERIES {
+        for (sql, _) in BOUNDARY_QUERIES {
             let plan: Vec<(i64, i64, i64, String)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                     .bind(ROW_OVERHEAD)
