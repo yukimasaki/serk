@@ -2537,6 +2537,7 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
     let found = store
         .item(&store.vault(Some("dev")).unwrap(), "app", false)
         .unwrap();
+    assert!(found.payload.tags.is_empty());
     assert!(
         found
             .payload
@@ -2671,22 +2672,25 @@ fn bitwarden_import_creates_items_once() {
 
     // サーバの上限を超えるアイテムは飛ばし、後ろのアイテムは取り込む。
     let big = "x".repeat(2 * 1024 * 1024);
+    let long_folder = "長".repeat(crate::import::MAX_TAG_LENGTH + 1);
     let json = format!(
-        r#"{{"encrypted": false, "items": [
+        r#"{{"encrypted": false, "folders": [{{"id": "f2", "name": "{long_folder}"}}], "items": [
           {{"type": 2, "name": "huge", "notes": "{big}"}},
-          {{"type": 2, "name": "after-huge", "notes": "small"}}]}}"#
+          {{"type": 2, "name": "after-huge", "folderId": "f2", "notes": "small"}}]}}"#
     );
-    std::fs::write(&path, json).unwrap();
-    crate::import::bitwarden(
-        &ctx,
-        &path,
-        Some("dev"),
-        crate::import::DefaultMatch::Domain,
-    )
-    .unwrap();
-    let names: Vec<String> = titles().into_iter().map(|(_, p)| p.title.clone()).collect();
-    assert!(names.contains(&"after-huge".to_owned()), "{names:?}");
-    assert!(!names.contains(&"huge".to_owned()), "{names:?}");
+    let plan = crate::import::plan(json.as_bytes(), crate::import::DefaultMatch::Domain).unwrap();
+    let outcome = crate::import::run(&ctx, plan, Some("dev"), None).unwrap();
+    assert!(outcome.warnings.iter().any(|note| {
+        note.name.as_str() == "after-huge"
+            && note.reason == "80 文字を超えるタグ 1 件を取り込みませんでした"
+    }));
+    let imported = titles();
+    let after = imported
+        .iter()
+        .find(|(_, p)| p.title == "after-huge")
+        .unwrap();
+    assert!(after.1.tags.is_empty());
+    assert!(!imported.iter().any(|(_, p)| p.title == "huge"));
 
     // 暗号化された書き出しは、サーバに触れる前に断る。
     std::fs::write(&path, r#"{"encrypted": true, "data": "2.x"}"#).unwrap();
@@ -2778,7 +2782,19 @@ fn onepassword_import_maps_vaults() {
     let work = f.create_vault("work");
     f.unlock_keyring();
     let ctx = f.ctx(Scripted::new(&[]));
-    let op = fake::sample();
+    let mut op = fake::sample();
+    let at_limit = "境".repeat(crate::import::MAX_TAG_LENGTH);
+    let long_tag = "長".repeat(crate::import::MAX_TAG_LENGTH + 1);
+    let login = op
+        .outputs
+        .get_mut("item get i-login --vault vp1 --format json")
+        .unwrap()
+        .as_mut()
+        .unwrap();
+    *login = login.replace(
+        r#""tags":["web","dev/ops"]"#,
+        &format!(r#""tags":["web","dev/ops","{at_limit}","{long_tag}"]"#),
+    );
     let source = Source::Op(&op);
     let map = |from: &str, to: &str| VaultMap {
         from: from.to_owned(),
@@ -2838,7 +2854,11 @@ fn onepassword_import_maps_vaults() {
     let p = decrypt(&personal);
     let titles: Vec<&str> = p.iter().map(|i| i.title.as_str()).collect();
     assert_eq!(titles, ["Example-Site", "deploy-key"]);
-    assert_eq!(p[0].tags, ["web", "dev/ops", "Private"]);
+    assert_eq!(p[0].tags, ["web", "dev/ops", &at_limit, "Private"]);
+    assert!(report.groups[0].outcome.warnings.iter().any(|note| {
+        note.name.as_str() == "Example Site"
+            && note.reason == "80 文字を超えるタグ 1 件を取り込みませんでした"
+    }));
     assert_eq!(
         crate::store::find_field(&p[0], "password").unwrap().value,
         "dummy-pass-1"
