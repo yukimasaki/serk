@@ -47,6 +47,28 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         if: ${{ !cancelled() && steps.stable.outcome == 'success' }}
+      # Cargo が lockfile を更新する可能性のある検査より先に、コミット済みの依存のライセンスを確認する。
+      - uses: taiki-e/install-action@v2
+        id: cargo-about
+        if: ${{ !cancelled() && steps.checks.outputs.licenses == 'true' && steps.stable.outcome == 'success' }}
+        with:
+          tool: cargo-about@0.9.3
+      - uses: oven-sh/setup-bun@v2
+        id: bun
+        if: ${{ !cancelled() && steps.checks.outputs.licenses == 'true' }}
+      - name: Bun の依存をインストール（web）
+        id: web-deps
+        if: ${{ !cancelled() && steps.bun.outcome == 'success' }}
+        working-directory: web
+        run: bun install --frozen-lockfile
+      - name: Bun の依存をインストール（extension）
+        id: extension-deps
+        if: ${{ !cancelled() && steps.bun.outcome == 'success' }}
+        working-directory: extension
+        run: bun install --frozen-lockfile
+      - name: 第三者ライセンスの検査
+        if: ${{ !cancelled() && steps.cargo-about.outcome == 'success' && steps.web-deps.outcome == 'success' && steps.extension-deps.outcome == 'success' }}
+        run: bun third-party/generate.mjs --check
       - name: cargo fmt --check
         if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' && steps.stable.outcome == 'success' }}
         run: cargo fmt --all --check
@@ -79,27 +101,6 @@ jobs:
         run: cargo test -p serk-wasm --target wasm32-unknown-unknown
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-      - uses: taiki-e/install-action@v2
-        id: cargo-about
-        if: ${{ !cancelled() && steps.checks.outputs.licenses == 'true' && steps.stable.outcome == 'success' }}
-        with:
-          tool: cargo-about@0.9.3
-      - uses: oven-sh/setup-bun@v2
-        id: bun
-        if: ${{ !cancelled() && steps.checks.outputs.licenses == 'true' }}
-      - name: Bun の依存をインストール（web）
-        id: web-deps
-        if: ${{ !cancelled() && steps.bun.outcome == 'success' }}
-        working-directory: web
-        run: bun install --frozen-lockfile
-      - name: Bun の依存をインストール（extension）
-        id: extension-deps
-        if: ${{ !cancelled() && steps.bun.outcome == 'success' }}
-        working-directory: extension
-        run: bun install --frozen-lockfile
-      - name: 第三者ライセンスの検査
-        if: ${{ !cancelled() && steps.cargo-about.outcome == 'success' && steps.web-deps.outcome == 'success' && steps.extension-deps.outcome == 'success' }}
-        run: bun third-party/generate.mjs --check
       # 安定版を使う検査の後に、既定の toolchain を切り替える。
       - uses: dtolnay/rust-toolchain@master
         id: rust-187
@@ -169,6 +170,20 @@ jobs:
         if: ${{ !cancelled() && steps.checks.outputs.extension == 'true' && steps.bun.outcome == 'success' }}
         working-directory: extension
         run: bun install --frozen-lockfile
+      # WASM のビルドが Cargo.lock を更新する前に、両配布物のライセンス一覧を作る。
+      - uses: taiki-e/install-action@v2
+        id: cargo-about
+        if: ${{ !cancelled() && (steps.checks.outputs.web == 'true' || steps.checks.outputs.extension == 'true') && steps.stable.outcome == 'success' }}
+        with:
+          tool: cargo-about@0.9.3
+      - name: WebUI の第三者ライセンス一覧を生成
+        id: web-notices
+        if: ${{ !cancelled() && steps.checks.outputs.web == 'true' && steps.cargo-about.outcome == 'success' && steps.web-deps.outcome == 'success' }}
+        run: bun third-party/generate.mjs --profile server --out web/public/THIRD-PARTY-NOTICES.txt
+      - name: Chrome 拡張の第三者ライセンス一覧を生成
+        id: extension-notices
+        if: ${{ !cancelled() && steps.cargo-about.outcome == 'success' && steps.web-deps.outcome == 'success' && steps.extension-deps.outcome == 'success' }}
+        run: bun third-party/generate.mjs --profile extension --out extension/public/THIRD-PARTY-NOTICES.txt
       - name: WebUI の型チェック
         if: ${{ !cancelled() && steps.checks.outputs.web == 'true' && steps.web-deps.outcome == 'success' && steps.wasm-bindgen.outcome == 'success' }}
         working-directory: web
@@ -193,15 +208,6 @@ jobs:
         if: ${{ !cancelled() && steps.extension-deps.outcome == 'success' && steps.web-deps.outcome == 'success' && steps.wasm-bindgen.outcome == 'success' }}
         working-directory: extension
         run: bun run test
-      - uses: taiki-e/install-action@v2
-        id: cargo-about
-        if: ${{ !cancelled() && (steps.checks.outputs.web == 'true' || steps.checks.outputs.extension == 'true') && steps.stable.outcome == 'success' }}
-        with:
-          tool: cargo-about@0.9.3
-      - name: WebUI の第三者ライセンス一覧を生成
-        id: web-notices
-        if: ${{ !cancelled() && steps.checks.outputs.web == 'true' && steps.cargo-about.outcome == 'success' && steps.web-deps.outcome == 'success' }}
-        run: bun third-party/generate.mjs --profile server --out web/public/THIRD-PARTY-NOTICES.txt
       - name: WebUI のビルド
         id: web-build
         if: ${{ !cancelled() && steps.web-notices.outcome == 'success' && steps.wasm-bindgen.outcome == 'success' }}
@@ -241,10 +247,6 @@ jobs:
           done
           curl -fsS "http://127.0.0.1:$port/api/v1/health" | grep '"status":"ok"' >/dev/null
           curl -fsS "http://127.0.0.1:$port/" | grep '<div id="root">' >/dev/null
-      - name: Chrome 拡張の第三者ライセンス一覧を生成
-        id: extension-notices
-        if: ${{ !cancelled() && steps.cargo-about.outcome == 'success' && steps.web-deps.outcome == 'success' && steps.extension-deps.outcome == 'success' }}
-        run: bun third-party/generate.mjs --profile extension --out extension/public/THIRD-PARTY-NOTICES.txt
       - name: Chrome 拡張のビルド
         id: extension-build
         if: ${{ !cancelled() && steps.extension-notices.outcome == 'success' && steps.wasm-bindgen.outcome == 'success' }}
