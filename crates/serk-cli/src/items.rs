@@ -340,7 +340,7 @@ pub(crate) fn after_write(ctx: &Ctx, account: &Account) {
     }
 }
 
-fn format_time(ms: i64) -> String {
+pub(crate) fn format_time(ms: i64) -> String {
     // 外部のクレートを使わずに UTC の日時を書く。
     let secs = ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);
