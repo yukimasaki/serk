@@ -596,8 +596,10 @@ describe("ロックとの競合・ログアウト・アカウントの切り替�
     await signIn(c);
     await call(c, loginRequest({ secretKey: null }));
     const release = server.hold((m, p) => m === "POST" && p === "/api/v1/auth/extension-sessions", true);
+    const issued = () => server.requests.filter((r) => r.path === "/api/v1/auth/extension-sessions").length;
+    const before = issued();
     const selecting = call(c, { type: "select", vaultIds: [secretVault().id] });
-    await vi.waitFor(() => expect(server.requests.some((r) => r.path === "/api/v1/auth/extension-sessions")).toBe(true));
+    await vi.waitFor(() => expect(issued()).toBe(before + 1));
     await call(c, { type: "cancelSelect" });
     release();
     await selecting;
@@ -1274,31 +1276,119 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
 describe("復旧キーでの再設定（ADR 0018 の 6）", () => {
   const AT = 1_767_323_045_000;
 
-  it("ログインのあとに 1 回だけ知らせ、ほかのアカウントの控えでは止めない", async () => {
+  it("ポップアップや worker を閉じても通知を保持し、既読にした同じ時刻は再表示しない", async () => {
     server.accountApi = true;
     const user = server.user(EMAIL);
     user.recoveryUsedAt = AT;
     user.recoveryUsedDevice = "laptop";
-    await platform.local.set({ [`recoveryNotice:${BASE}|another-account`]: AT + 1 });
-    const c = new Controller(platform);
-    const res = await signIn(c);
-    expect(res.view.notices).toEqual([recoveryNotice({ at: AT, device: "laptop" })]);
-    expect(res.view.notices[0]).toContain(" laptop から、復旧キーでマスターパスワードが再設定されました。");
-    expect(platform.local.read(`recoveryNotice:${BASE}|${user.accountId}`)).toBe(AT);
-    expect(platform.local.read(`recoveryNotice:${BASE}|another-account`)).toBe(AT + 1);
+    const key = `recoveryNotice:${BASE}|${user.accountId}`;
+    const otherKey = `recoveryNotice:${BASE}|another-account`;
+    const other = { at: AT + 1, device: null, acknowledged: true };
+    // 旧版では表示しただけで数値を保存していた。
+    await platform.local.set({ [key]: AT, [otherKey]: other });
+    const login = await signIn(new Controller(platform));
+    const notice = login.view.recoveryNotice!;
+    expect(notice.text).toBe(recoveryNotice({ at: AT, device: "laptop" }));
+    expect(platform.local.read(key)).toEqual({ at: AT, device: "laptop", acknowledged: false });
+    expect(platform.local.read(otherKey)).toEqual(other);
 
-    // 同じ時刻は、ログインし直しても知らせない。
-    await call(c, { type: "logout" });
-    const again = await signIn(new Controller(platform));
-    expect(again.view.notices).toEqual([]);
+    const restarted = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    expect((await call(restarted, { type: "getState" })).view.recoveryNotice).toEqual(notice);
+    expect((await call(restarted, { type: "lock" })).view.recoveryNotice).toEqual(notice);
+    const ack = { type: "acknowledgeRecoveryNotice", id: notice.id } as const;
+    expect(await call(restarted, ack)).toMatchObject({ ok: true, acknowledgedRecoveryNotice: true, view: { recoveryNotice: null } });
+    expect(platform.local.read(key)).toEqual({ at: AT, device: null, acknowledged: true });
 
-    // 新しく再設定されたら、また知らせる（端末の名前が無ければ省く）。
+    const reopened = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    expect((await call(reopened, { type: "getState" })).view.recoveryNotice).toBeNull();
+    await call(reopened, { type: "logout" });
+    const relogged = new Controller(platform);
+    expect((await signIn(relogged)).view.recoveryNotice).toBeNull();
+
     user.recoveryUsedAt = AT + 60_000;
     user.recoveryUsedDevice = null;
-    await call(c, { type: "logout" });
-    const next = await signIn(new Controller(platform));
-    expect(next.view.notices).toEqual([recoveryNotice({ at: AT + 60_000, device: null })]);
-    expect(next.view.notices[0]).toMatch(/ に、復旧キーでマスターパスワードが再設定されました。$/);
+    await call(relogged, { type: "logout" });
+    const c = new Controller(platform);
+    const next = (await signIn(c)).view.recoveryNotice!;
+    expect(next.id).not.toBe(notice.id);
+    expect(next.text).toBe(recoveryNotice({ at: AT + 60_000, device: null }));
+    expect((await call(c, ack)).view.recoveryNotice).toEqual(next);
+  });
+
+  it("旧版が時刻だけを保存した通知も、ログインし直さずに既読にできる", async () => {
+    server.accountApi = true;
+    const user = server.user(EMAIL);
+    await signIn(new Controller(platform));
+    const key = `recoveryNotice:${BASE}|${user.accountId}`;
+    await platform.local.set({ [key]: AT });
+
+    const c = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    const notice = (await call(c, { type: "getState" })).view.recoveryNotice!;
+    expect(notice.text).toBe(recoveryNotice({ at: AT, device: null }));
+    expect((await call(c, { type: "acknowledgeRecoveryNotice", id: notice.id })).view.recoveryNotice).toBeNull();
+    expect(platform.local.read(key)).toEqual({ at: AT, device: null, acknowledged: true });
+  });
+
+  it("セッション発行に失敗したあとで古い通知を既読にしても、新しい通知を保存したままにする", async () => {
+    server.accountApi = true;
+    const user = server.user(EMAIL);
+    user.recoveryUsedAt = AT;
+    const c = new Controller(platform);
+    const old = (await signIn(c)).view.recoveryNotice!;
+
+    user.recoveryUsedAt = AT + 60_000;
+    server.failNext((method, path) => method === "POST" && path === "/api/v1/auth/extension-sessions", "server");
+    expect((await call(c, loginRequest())).ok).toBe(true);
+    expect((await call(c, { type: "select", vaultIds: [loginVault().id] })).ok).toBe(false);
+
+    const res = await call(c, { type: "acknowledgeRecoveryNotice", id: old.id });
+    expect(res).toMatchObject({ ok: true, acknowledgedRecoveryNotice: false });
+    const newer = res.view.recoveryNotice!;
+    expect(newer.id).not.toBe(old.id);
+    expect(newer.text).toBe(recoveryNotice({ at: AT + 60_000, device: null }));
+    const restarted = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    expect((await call(restarted, { type: "getState" })).view.recoveryNotice).toEqual(newer);
+  });
+
+  it("通知を保存できなくてもログインし、次に開いたとき未読の保存を再試行する", async () => {
+    server.accountApi = true;
+    const user = server.user(EMAIL);
+    user.recoveryUsedAt = AT;
+    const key = `recoveryNotice:${BASE}|${user.accountId}`;
+    const saved = platform.local.set.bind(platform.local);
+    const rejected = vi.spyOn(platform.local, "set").mockImplementation(async (values) => {
+      if (key in values) throw new Error("storage write failed");
+      return saved(values);
+    });
+    const c = new Controller(platform);
+    const login = await signIn(c);
+    expect(login.ok).toBe(true);
+    const notice = login.view.recoveryNotice!;
+    expect(notice.text).toBe(recoveryNotice({ at: AT, device: null }));
+    expect(platform.local.read(key)).toBeUndefined();
+    rejected.mockRestore();
+
+    expect((await call(c, { type: "getState" })).view.recoveryNotice).toEqual(notice);
+    await vi.waitFor(() => expect(platform.local.read(key)).toEqual({ at: AT, device: null, acknowledged: false }));
+    expect(await call(c, { type: "acknowledgeRecoveryNotice", id: notice.id })).toMatchObject({
+      ok: true, acknowledgedRecoveryNotice: true, view: { recoveryNotice: null },
+    });
+  });
+
+  it("既読の保存に失敗しても通知を残す", async () => {
+    server.accountApi = true;
+    server.user(EMAIL).recoveryUsedAt = AT;
+    const c = new Controller(platform);
+    const notice = (await signIn(c)).view.recoveryNotice!;
+    const saved = platform.local.set.bind(platform.local);
+    const rejected = vi.spyOn(platform.local, "set").mockImplementation(async (values) => {
+      if (Object.keys(values).some((key) => key.startsWith("recoveryNotice:"))) throw new Error("storage write failed");
+      return saved(values);
+    });
+    const res = await call(c, { type: "acknowledgeRecoveryNotice", id: notice.id });
+    rejected.mockRestore();
+    expect(res.ok).toBe(false);
+    expect(res.view.recoveryNotice).toEqual(notice);
   });
 
   it("拡張用のセッションが復旧で失効したら、理由を出してロックする", async () => {
@@ -1342,8 +1432,10 @@ describe("復旧キーでの再設定（1 回目のレビューの指摘）", ()
     const c = new Controller(platform);
     const login = await call(c, loginRequest({ reselect: false }));
     expect(login.view.status).toBe("locked");
-    expect(login.view.notices).toEqual([recoveryNotice({ at: AT, device: null })]);
-    expect(platform.local.read(`recoveryNotice:${BASE}|${server.user(EMAIL).accountId}`)).toBe(AT);
+    expect(login.view.recoveryNotice?.text).toBe(recoveryNotice({ at: AT, device: null }));
+    expect(platform.local.read(`recoveryNotice:${BASE}|${server.user(EMAIL).accountId}`)).toEqual({
+      at: AT, device: null, acknowledged: false,
+    });
   });
 
   it("裏で受け取った失効の理由は、service worker が止まっても次に開いたときに出し、ログインし直したら消す", async () => {
