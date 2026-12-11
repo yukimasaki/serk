@@ -11,6 +11,7 @@ use serk_core::account_encryption::{
 };
 use serk_core::envelope::NONCE_LEN;
 use serk_core::keys::KEY_LEN;
+use serk_core::transfer::is_usable_recipient;
 use sqlx::{Sqlite, Transaction};
 use zeroize::Zeroizing;
 
@@ -62,7 +63,7 @@ impl AccountEncryptionKey {
             .wrapped_private_key
             .strip_prefix(PRIVATE_KEY_PREFIX)
             .and_then(|fields| fields.split_once(':'));
-        if !encoded::<PUBLIC_KEY_LEN>(&self.public_key)
+        if !usable_x25519_public_key(&self.public_key)
             || !private_envelope.is_some_and(|(nonce, ciphertext)| {
                 encoded::<NONCE_LEN>(nonce) && encoded::<{ KEY_LEN + AEAD_TAG_LEN }>(ciphertext)
             })
@@ -77,9 +78,23 @@ impl AccountEncryptionKey {
     }
 }
 
+fn decode_fixed<const N: usize>(field: &str) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    if base64::encoded_len(N, false) == Some(field.len())
+        && URL_SAFE_NO_PAD.decode_slice(field, &mut bytes) == Ok(N)
+    {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
 fn encoded<const N: usize>(field: &str) -> bool {
-    base64::encoded_len(N, false) == Some(field.len())
-        && URL_SAFE_NO_PAD.decode_slice(field, &mut [0; N]) == Ok(N)
+    decode_fixed::<N>(field).is_some()
+}
+
+fn usable_x25519_public_key(field: &str) -> bool {
+    decode_fixed::<PUBLIC_KEY_LEN>(field).is_some_and(|key| is_usable_recipient(&key))
 }
 
 fn validate_recipient(key_id: &str, generation: i64) -> ApiResult<()> {
@@ -225,7 +240,7 @@ pub(crate) fn validate_vault_wrap(wrapped: &str, key_id: &str, generation: i64) 
         .and_then(|fields| fields.split_once(':'))
         .and_then(|(id, rest)| rest.split_once(':').map(|(enc, ct)| (id, enc, ct)));
     if !parts.is_some_and(|(id, enc, ct)| {
-        id == key_id && encoded::<PUBLIC_KEY_LEN>(enc) && encoded::<{ KEY_LEN + AEAD_TAG_LEN }>(ct)
+        id == key_id && usable_x25519_public_key(enc) && encoded::<{ KEY_LEN + AEAD_TAG_LEN }>(ct)
     }) {
         return Err(ApiError::BadRequest("invalid_envelope"));
     }

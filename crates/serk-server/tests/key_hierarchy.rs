@@ -1203,6 +1203,11 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
 
     for (field, value, error) in [
         (
+            "public_key",
+            json!(URL_SAFE_NO_PAD.encode([0; 32])),
+            "invalid_account_encryption_key",
+        ),
+        (
             "wrapped_private_key",
             json!(URL_SAFE_NO_PAD.encode([7; 32])),
             "invalid_account_encryption_key",
@@ -1301,7 +1306,12 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
     assert_eq!(res.status, StatusCode::CONFLICT);
     assert_eq!(res.body["error"], "recipient_key_unregistered");
 
+    let (header_and_enc, ciphertext) = wrapped.rsplit_once(':').unwrap();
+    let (header_and_id, _) = header_and_enc.rsplit_once(':').unwrap();
+    let low_order_enc = URL_SAFE_NO_PAD.encode([0; 32]);
+    let invalid_enc = format!("{header_and_id}:{low_order_enc}:{ciphertext}");
     for (field, value, expected) in [
+        ("wrapped_key", json!(invalid_enc), "invalid_envelope"),
         (
             "recipient_key_id",
             json!(generate_key_id().unwrap()),
