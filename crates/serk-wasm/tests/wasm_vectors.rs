@@ -1664,8 +1664,39 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
             &fresh.public_key_mac(),
         )
         .unwrap();
+    // 解錠中でも別の公開鍵、受取先鍵 ID、世代には MAC を流用できない。
+    let wrong_generation =
+        AccountEncryptionBinding::new(v::ACCOUNT_ID.into(), v::KEY_ID.into(), v::GENERATION + 1);
+    let wrong_id = AccountEncryptionBinding::new(
+        v::ACCOUNT_ID.into(),
+        "fedcba9876543210fedcba9876543210".into(),
+        v::GENERATION,
+    );
+    for (target, recipient) in [
+        (&binding, &fresh_public),
+        (&wrong_generation, &public_key),
+        (&wrong_id, &public_key),
+    ] {
+        assert!(
+            keyring
+                .wrap_vault_key_for_account(
+                    target,
+                    v::VAULT_ID,
+                    v::KEY_EPOCH,
+                    recipient,
+                    v::PUBLIC_MAC,
+                )
+                .is_err()
+        );
+    }
     let wrapped = keyring
-        .wrap_vault_key_for_account(&fresh_binding, v::VAULT_ID, v::KEY_EPOCH, &fresh_public)
+        .wrap_vault_key_for_account(
+            &fresh_binding,
+            v::VAULT_ID,
+            v::KEY_EPOCH,
+            &fresh_public,
+            &fresh.public_key_mac(),
+        )
         .unwrap();
     keyring.close_vault(v::VAULT_ID);
     assert!(!keyring.has_vault(v::VAULT_ID));

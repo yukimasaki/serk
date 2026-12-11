@@ -700,10 +700,8 @@ impl Keyring {
         public_key: &Uint8Array,
         mac: &str,
     ) -> Result<(), JsError> {
-        let (_, account) = self.account_key()?;
-        let public_key = public_key_from_js(public_key)?;
-        account_encryption::verify_public_key(account, &binding.as_core(), &public_key, mac)
-            .map_err(to_js_error)
+        self.verified_account_encryption_public_key(binding, public_key, mac)?;
+        Ok(())
     }
 
     /// 秘密鍵の封印を開き、レコードの公開鍵と一致することを確認する。秘密鍵は WASM 内で破棄する。
@@ -717,15 +715,16 @@ impl Keyring {
         Ok(())
     }
 
-    /// 開いてある Vault Key を登録済みまたは検証済みの公開鍵でラップする。
+    /// Account Key で受取先の公開鍵と識別情報を検証し、開いてある Vault Key をラップする。
     pub fn wrap_vault_key_for_account(
         &self,
         binding: &AccountEncryptionBinding,
         vault_id: &str,
         key_epoch: u64,
         public_key: &Uint8Array,
+        mac: &str,
     ) -> Result<String, JsError> {
-        let public_key = public_key_from_js(public_key)?;
+        let public_key = self.verified_account_encryption_public_key(binding, public_key, mac)?;
         account_encryption::wrap_vault_key(
             &public_key,
             self.vault_key(vault_id)?,
@@ -991,6 +990,19 @@ impl Keyring {
             }
         }
         .map_err(to_js_error)
+    }
+
+    fn verified_account_encryption_public_key(
+        &self,
+        binding: &AccountEncryptionBinding,
+        public_key: &Uint8Array,
+        mac: &str,
+    ) -> Result<[u8; account_encryption::PUBLIC_KEY_LEN], JsError> {
+        let (_, account) = self.account_key()?;
+        let public_key = public_key_from_js(public_key)?;
+        account_encryption::verify_public_key(account, &binding.as_core(), &public_key, mac)
+            .map_err(to_js_error)?;
+        Ok(public_key)
     }
 
     fn open_account_encryption_key(
