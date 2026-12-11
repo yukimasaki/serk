@@ -475,7 +475,7 @@ fn large_switches_are_staged_in_batches() {
     for id in &ids {
         crate::keys::open_vault_key_any(None, &masters, &cache.vaults[id]).unwrap();
     }
-    session::keyring_unlock(&f.account, &masters, &f.sk, 300).unwrap();
+    session::keyring_unlock(&f.home, &f.account, &masters, &f.sk, 300).unwrap();
     assert_eq!(read_title(&ctx, "v3", &iid).unwrap(), "api");
 }
 

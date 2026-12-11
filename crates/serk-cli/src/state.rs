@@ -265,6 +265,17 @@ impl Home {
     pub fn purge(&self) -> (Vec<&'static str>, Vec<String>) {
         let mut removed = Vec::new();
         let mut failed = Vec::new();
+        let keyring_guard = if self.path(KEYRING_LOCK).exists() {
+            match self.lock_keyring() {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    failed.push(format!("{e:#}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         for name in [
             CACHE,
             KNOWN,
@@ -280,9 +291,61 @@ impl Home {
                 Err(e) => failed.push(format!("{e:#}")),
             }
         }
+        if let Some(_guard) = keyring_guard {
+            match self.remove(KEYRING_LOCK) {
+                Ok(true) => removed.push(KEYRING_LOCK),
+                Ok(false) => {}
+                Err(e) => failed.push(format!("{e:#}")),
+            }
+        }
         // 空になったフォルダは消す（ほかのファイルを利用者が置いていれば残す）。
         let _ = std::fs::remove_dir(&self.0);
         (removed, failed)
+    }
+
+    /// ファイル出力のディレクトリロックと独立に、鍵束の操作を直列化する。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn lock_keyring(&self) -> anyhow::Result<DirLock> {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+        let path = self.path(KEYRING_LOCK);
+        loop {
+            // 既存ファイルは、ファイルシステムが読み取り専用でも flock を取得できる。
+            let guard = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&path)
+            {
+                Ok(file) => {
+                    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+                        .context("鍵束のロックを取得できません")?;
+                    DirLock(Some(file))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.lock_file(KEYRING_LOCK)?
+                }
+                Err(e) => return Err(e).context("鍵束のロックファイルを開けません"),
+            };
+            let locked = guard
+                .0
+                .as_ref()
+                .context("鍵束のロックがありません")?
+                .metadata()?;
+            match std::fs::symlink_metadata(&path) {
+                Ok(current) if current.ino() == locked.ino() && current.dev() == locked.dev() => {
+                    return Ok(guard);
+                }
+                // 消去中に古いファイルを開いて待っていた場合は、現在のファイルを開き直す。
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context("鍵束のロックファイルを確認できません"),
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn lock_keyring(&self) -> anyhow::Result<DirLock> {
+        Ok(DirLock(None))
     }
 
     /// プロセス間のロック（`flock`）を取る。戻り値を捨てると外れる。
@@ -294,8 +357,13 @@ impl Home {
     /// いつも `cache.lock` を先に取る（逆の順で取る処理は無い）。
     #[cfg(target_os = "linux")]
     fn lock(&self, name: &str) -> anyhow::Result<DirLock> {
-        use std::os::unix::fs::OpenOptionsExt as _;
         self.ensure_dir()?;
+        self.lock_file(name)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lock_file(&self, name: &str) -> anyhow::Result<DirLock> {
+        use std::os::unix::fs::OpenOptionsExt as _;
         let path = self.path(name);
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -417,6 +485,7 @@ const KNOWN: &str = "known-revisions.json";
 const SESSION_LOCK: &str = "session.lock";
 const CACHE_LOCK: &str = "cache.lock";
 const ACCOUNT_LOCK: &str = "account.lock";
+const KEYRING_LOCK: &str = "keyring.lock";
 
 /// 解錠の方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

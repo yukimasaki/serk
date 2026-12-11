@@ -539,6 +539,7 @@ impl Fixture {
     /// Linux の鍵束に Master Key と Secret Key を置く（解錠した状態）。
     pub fn unlock_keyring(&self) {
         crate::session::keyring_unlock(
+            &self.home,
             &self.account,
             &crate::masterkdf::Masters::single(0, self.master.clone()),
             &self.sk,
@@ -590,9 +591,7 @@ pub struct V2Keys {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for what in ["master-key", "secret-key"] {
-            let _ = crate::keyring::remove(&crate::keyring::name(&self.account.tag, what));
-        }
+        let _ = crate::keyring::remove_account(&self.home, &self.account.tag);
     }
 }
 

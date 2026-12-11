@@ -1,16 +1,18 @@
 //! Linux ネイティブで鍵を置く場所：カーネルの鍵束（user keyring）。
 //!
 //! エージェントの無い環境では、`serk unlock` で導出した Master Key を、ディスクではなく
-//! カーネルのメモリにある利用者の鍵束（`@u`）に、期限付き（既定 15 分）で置く。同じ利用者の
+//! 利用者の鍵束（`@u`）にリンクしたアカウント専用の子鍵束に、期限付き（既定 15 分）で置く。同じ利用者の
 //! ほかの `serk` の実行から読め、期限が来るか `serk lock` で消える。再起動でも消える。
 //!
-//! Secret Key も同じ鍵束に置く（期限なし。`serk lock` では消さず、`logout` と `purge` で消す）。
+//! Secret Key は利用者の鍵束に直接置く（期限なし。`serk lock` では消さず、`logout` と `purge` で消す）。
 //! 解錠のたびに 26 文字を打ち直さなくてよいようにするため。ディスクには書かない。
 //!
 //! 鍵には、所有者の利用者とその鍵を持つプロセスだけに権限を与える。同じ利用者の権限で動く
 //! コードからは読める（エージェントの方式と同じく、ADR 0004 の守らない相手）。
 
 use zeroize::Zeroizing;
+
+use crate::state::Home;
 
 /// 鍵束の失敗。鍵の中身は含めない。
 #[derive(Debug, thiserror::Error)]
@@ -26,23 +28,36 @@ pub fn name(tag: &str, what: &str) -> String {
 pub fn put(name: &str, secret: &[u8], timeout_secs: Option<u64>) -> Result<(), KeyringError> {
     imp::put(name, secret, timeout_secs)?;
     #[cfg(all(test, target_os = "linux"))]
-    test_cleanup::placed(name);
+    test_cleanup::placed(test_cleanup::PlacedKey::Direct(name.to_owned()));
     Ok(())
 }
 
-// テストスレッドが生きているあいだの使用量を抑える。プロセスごと終了したときは
+// テストスレッドが終了するたびに鍵を片付け、テスト中の使用量を抑える。プロセスごと終了したときは
 // カーネルがテスト用の鍵束（`@p`）を回収する。
 #[cfg(all(test, target_os = "linux"))]
 mod test_cleanup {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
 
-    struct Placed(RefCell<BTreeSet<String>>);
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum PlacedKey {
+        Direct(String),
+        Master(String),
+    }
+
+    struct Placed(RefCell<BTreeSet<PlacedKey>>);
 
     impl Drop for Placed {
         fn drop(&mut self) {
-            for name in self.0.take() {
-                let _ = super::imp::remove(&name);
+            for key in self.0.take() {
+                match key {
+                    PlacedKey::Direct(name) => {
+                        let _ = super::imp::remove(&name);
+                    }
+                    PlacedKey::Master(tag) => {
+                        let _ = super::imp::remove_master(&tag);
+                    }
+                }
             }
         }
     }
@@ -51,8 +66,8 @@ mod test_cleanup {
         static PLACED: Placed = const { Placed(RefCell::new(BTreeSet::new())) };
     }
 
-    pub(super) fn placed(name: &str) {
-        let _ = PLACED.try_with(|p| p.0.borrow_mut().insert(name.to_owned()));
+    pub(super) fn placed(key: PlacedKey) {
+        let _ = PLACED.try_with(|p| p.0.borrow_mut().insert(key));
     }
 }
 
@@ -80,14 +95,85 @@ pub fn remove(name: &str) -> Result<bool, KeyringError> {
     imp::remove(name)
 }
 
+/// 解錠時の 2 本の格納を、同じアカウントへのロック・ログアウトと直列化する。
+pub fn unlock(
+    home: &Home,
+    tag: &str,
+    secret_key: &[u8],
+    master: &[u8],
+    timeout: u64,
+) -> anyhow::Result<()> {
+    check_timeout(Some(timeout))?;
+    let _lock = home.lock_keyring()?;
+    put(&name(tag, "secret-key"), secret_key, None)?;
+    imp::put_master(tag, master, timeout)?;
+    Ok(())
+}
+
+pub fn put_master(home: &Home, tag: &str, secret: &[u8], timeout: u64) -> anyhow::Result<()> {
+    let _lock = home.lock_keyring()?;
+    Ok(imp::put_master(tag, secret, timeout)?)
+}
+
+pub fn get_master(home: &Home, tag: &str) -> anyhow::Result<Option<Zeroizing<Vec<u8>>>> {
+    let _lock = existing_keyring_lock(home)?;
+    Ok(imp::get_master(tag)?)
+}
+
+pub fn remove_master(home: &Home, tag: &str) -> anyhow::Result<()> {
+    let _lock = existing_keyring_lock(home)?;
+    Ok(imp::remove_master(tag)?)
+}
+
+pub fn remove_account(home: &Home, tag: &str) -> anyhow::Result<()> {
+    let _lock = existing_keyring_lock(home)?;
+    let master = imp::remove_master(tag);
+    let secret = remove(&name(tag, "secret-key"));
+    master?;
+    secret?;
+    Ok(())
+}
+
+fn existing_keyring_lock(home: &Home) -> anyhow::Result<Option<crate::state::DirLock>> {
+    use std::io::{Error, ErrorKind};
+
+    match home.lock_keyring() {
+        Ok(guard) => Ok(Some(guard)),
+        // 旧版から移行する前にロックファイルを作れない場合も、鍵は読める期限内に
+        // 使え、ロックで無効化できる。鍵を新しく格納する経路ではロック取得が必須。
+        Err(e)
+            if e.chain().any(|cause| {
+                cause.downcast_ref::<Error>().is_some_and(|cause| {
+                    matches!(
+                        cause.kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                    )
+                })
+            }) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use linux_keyutils::{
-        Key, KeyError, KeyPermissionsBuilder, KeyRing, KeyRingIdentifier, Permission,
+        Key, KeyError, KeyPermissionsBuilder, KeyRing, KeyRingIdentifier, KeySerialId, Permission,
     };
     use zeroize::Zeroizing;
 
+    use keyutils_raw::{KEY_SPEC_THREAD_KEYRING, KeyringSerial};
+    use rustix::io::Errno;
+
     use super::KeyringError;
+
+    const MASTER: &str = "master-key";
+    #[cfg(not(test))]
+    const PARENT: KeyRingIdentifier = KeyRingIdentifier::User;
+    #[cfg(test)]
+    const PARENT: KeyRingIdentifier = KeyRingIdentifier::Process;
 
     fn err(e: KeyError) -> KeyringError {
         let hint = match e {
@@ -112,11 +198,7 @@ mod imp {
     }
 
     pub(super) fn ring() -> Result<KeyRing, KeyringError> {
-        #[cfg(not(test))]
-        let id = KeyRingIdentifier::User;
-        #[cfg(test)]
-        let id = KeyRingIdentifier::Process;
-        KeyRing::from_special_id(id, true).map_err(err)
+        KeyRing::from_special_id(PARENT, true).map_err(err)
     }
 
     fn missing(e: &KeyError) -> bool {
@@ -137,23 +219,25 @@ mod imp {
         secret: &[u8],
         secs: Option<usize>,
     ) -> Result<(), KeyringError> {
-        put_with(destination, name, secret, |key| {
-            let perms = KeyPermissionsBuilder::builder()
-                .posessor(Permission::ALL)
-                .user(
-                    Permission::VIEW
-                        | Permission::READ
-                        | Permission::WRITE
-                        | Permission::SEARCH
-                        | Permission::SETATTR,
-                )
-                .build();
-            key.set_perms(perms).map_err(err)?;
-            if let Some(secs) = secs {
-                key.set_timeout(secs).map_err(err)?;
-            }
-            Ok(())
-        })
+        put_with(destination, name, secret, |key| configure(key, secs))
+    }
+
+    fn configure(key: &Key, secs: Option<usize>) -> Result<(), KeyringError> {
+        let perms = KeyPermissionsBuilder::builder()
+            .posessor(Permission::ALL)
+            .user(
+                Permission::VIEW
+                    | Permission::READ
+                    | Permission::WRITE
+                    | Permission::SEARCH
+                    | Permission::SETATTR,
+            )
+            .build();
+        key.set_perms(perms).map_err(err)?;
+        if let Some(secs) = secs {
+            key.set_timeout(secs).map_err(err)?;
+        }
+        Ok(())
     }
 
     // 鍵を作るスレッドが必ず所持している鍵束（`@t`）で、権限と期限を設定する。
@@ -198,11 +282,22 @@ mod imp {
     }
 
     pub fn get(name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError> {
-        let key = match ring()?.search(name) {
+        get_from(ring()?, name)
+    }
+
+    fn get_from(
+        destination: KeyRing,
+        name: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError> {
+        let key = match destination.search(name) {
             Ok(k) => k,
             Err(e) if missing(&e) => return Ok(None),
             Err(e) => return Err(err(e)),
         };
+        read_key(key)
+    }
+
+    fn read_key(key: Key) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError> {
         // 鍵は小さい（32 バイト程度）。ゼロ化されるバッファへ直接読む。
         let mut buf = Zeroizing::new(vec![0u8; 256]);
         let len = match key.read(buf.as_mut_slice()) {
@@ -241,6 +336,189 @@ mod imp {
             Err(e) => Err(err(e)),
         }
     }
+    // 子鍵束を作る操作と、その ID を指定する操作は、keyutils-raw の安全なラッパーを使う。
+    fn raw_error(code: i32) -> KeyError {
+        match Errno::from_raw_os_error(code) {
+            Errno::NOKEY => KeyError::KeyDoesNotExist,
+            Errno::KEYEXPIRED => KeyError::KeyExpired,
+            Errno::KEYREVOKED => KeyError::KeyRevoked,
+            Errno::NOENT => KeyError::MissingFileOrDirectory,
+            Errno::ACCESS => KeyError::AccessDenied,
+            Errno::PERM => KeyError::PermissionDenied,
+            Errno::DQUOT => KeyError::QuotaExceeded,
+            Errno::NOTSUP => KeyError::OperationNotSupported,
+            _ => KeyError::Unknown(code),
+        }
+    }
+
+    fn search(
+        ring: KeyringSerial,
+        kind: &str,
+        name: &str,
+    ) -> Result<Option<KeyringSerial>, KeyringError> {
+        if name.contains('\0') {
+            return Err(err(KeyError::InvalidDescription));
+        }
+        match keyutils_raw::keyctl_search(ring, kind, name, None) {
+            Ok(id) => Ok(Some(id)),
+            Err(e) if missing(&raw_error(e.0)) => Ok(None),
+            Err(e) => Err(err(raw_error(e.0))),
+        }
+    }
+
+    fn key(id: KeyringSerial) -> Key {
+        Key::from_id(KeySerialId(id.get()))
+    }
+
+    fn child_name(tag: &str) -> String {
+        super::name(tag, "unlock-v2")
+    }
+
+    fn child(parent: KeyringSerial, name: &str) -> Result<Option<KeyringSerial>, KeyringError> {
+        let Some(id) = search(parent, "keyring", name)? else {
+            return Ok(None);
+        };
+        let metadata = key(id).metadata().map_err(err)?;
+        if metadata.get_uid() != rustix::process::geteuid().as_raw() {
+            return Err(KeyringError("解錠用の鍵束の所有者が一致しません".into()));
+        }
+        Ok(Some(id))
+    }
+
+    pub(super) fn put_master(tag: &str, secret: &[u8], timeout: u64) -> Result<(), KeyringError> {
+        MasterRing::open(PARENT)?.put(tag, secret, timeout)?;
+        #[cfg(test)]
+        super::test_cleanup::placed(super::test_cleanup::PlacedKey::Master(tag.to_owned()));
+        Ok(())
+    }
+
+    pub(super) fn get_master(tag: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError> {
+        MasterRing::open(PARENT)?.get(tag)
+    }
+
+    pub(super) fn remove_master(tag: &str) -> Result<(), KeyringError> {
+        MasterRing::open(PARENT)?.remove(tag)
+    }
+
+    pub(super) struct MasterRing {
+        ring: KeyRing,
+        id: KeyringSerial,
+    }
+
+    // 呼び出し元が状態ディレクトリのロックを持つ。
+    impl MasterRing {
+        pub(super) fn open(id: KeyRingIdentifier) -> Result<Self, KeyringError> {
+            Ok(Self {
+                ring: KeyRing::from_special_id(id, true).map_err(err)?,
+                id: KeyringSerial::new(id as i32)
+                    .ok_or_else(|| err(KeyError::InvalidIdentifier))?,
+            })
+        }
+
+        pub(super) fn put(
+            &self,
+            tag: &str,
+            secret: &[u8],
+            timeout: u64,
+        ) -> Result<(), KeyringError> {
+            let secs = super::check_timeout(Some(timeout))?;
+            let description = child_name(tag);
+            let current = child(self.id, &description)?;
+            let previous = if let Some(current) = current {
+                let previous = search(current, "user", MASTER)?;
+                if previous.is_none() {
+                    // GC 後に残ったリンクの使用量を、新しい鍵の割り当てより先に戻す。
+                    keyutils_raw::keyctl_clear(current).map_err(|e| err(raw_error(e.0)))?;
+                }
+                previous
+            } else {
+                None
+            };
+            let staging = keyutils_raw::keyctl_get_keyring_id(KEY_SPEC_THREAD_KEYRING, true)
+                .map_err(|e| err(raw_error(e.0)))?;
+            let new = keyutils_raw::add_key("user", MASTER, secret, staging)
+                .map_err(|e| err(raw_error(e.0)))?;
+            let stored = configure(&key(new), secs).and_then(|()| match current {
+                Some(current) => {
+                    keyutils_raw::keyctl_link(new, current).map_err(|e| err(raw_error(e.0)))
+                }
+                None => self.publish_child(&description, staging, new),
+            });
+            let _ = keyutils_raw::keyctl_unlink(new, staging);
+            if let Err(e) = stored {
+                let _ = key(new).invalidate();
+                return Err(e);
+            }
+            if let Some(previous) = previous {
+                let _ = key(previous).invalidate();
+            }
+            // 古い版の有効な鍵は、新しい鍵の格納が済むまで読める状態で残す。
+            let _ = remove_from(self.ring, &super::name(tag, MASTER));
+            Ok(())
+        }
+
+        fn publish_child(
+            &self,
+            description: &str,
+            staging: KeyringSerial,
+            master: KeyringSerial,
+        ) -> Result<(), KeyringError> {
+            let child = keyutils_raw::add_key("keyring", description, &[], staging)
+                .map_err(|e| err(raw_error(e.0)))?;
+            let stored = (|| {
+                // @u を所持していない同じ利用者のセッションからも子鍵束を操作できる。
+                let perms = KeyPermissionsBuilder::builder()
+                    .posessor(Permission::ALL)
+                    .user(Permission::VIEW | Permission::SEARCH | Permission::WRITE)
+                    .build();
+                key(child).set_perms(perms).map_err(err)?;
+                keyutils_raw::keyctl_link(master, child).map_err(|e| err(raw_error(e.0)))?;
+                keyutils_raw::keyctl_link(child, self.id).map_err(|e| err(raw_error(e.0)))
+            })();
+            let _ = keyutils_raw::keyctl_unlink(child, staging);
+            stored
+        }
+
+        pub(super) fn get(&self, tag: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError> {
+            let Some(child) = child(self.id, &child_name(tag))? else {
+                return get_from(self.ring, &super::name(tag, MASTER));
+            };
+            match search(child, "user", MASTER)? {
+                Some(id) => read_key(key(id)),
+                None => Ok(None),
+            }
+        }
+
+        pub(super) fn remove(&self, tag: &str) -> Result<(), KeyringError> {
+            let legacy = remove_from(self.ring, &super::name(tag, MASTER));
+            if let Some(id) = child(self.id, &child_name(tag))? {
+                // 旧版の鍵の削除に失敗した場合は、空の子鍵束を残してフォールバックを防ぐ。
+                if legacy.is_ok() {
+                    let _ = keyutils_raw::keyctl_unlink(id, self.id);
+                }
+                retire(id)?;
+            }
+            legacy.map(|_| ())
+        }
+    }
+
+    fn retire(id: KeyringSerial) -> Result<(), KeyringError> {
+        let active = search(id, "user", MASTER)?;
+        // GC が期限切れの鍵をすでに回収していても、clear はリンク使用量を 0 にする。
+        let cleared = keyutils_raw::keyctl_clear(id);
+        if let Some(active) = active {
+            match key(active).invalidate() {
+                Ok(()) => {}
+                Err(e) if missing(&e) => {}
+                Err(e) => return Err(err(e)),
+            }
+        }
+        match cleared {
+            Ok(()) => Ok(()),
+            Err(e) if missing(&raw_error(e.0)) => Ok(()),
+            Err(e) => Err(err(raw_error(e.0))),
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -262,6 +540,18 @@ mod imp {
     }
 
     pub fn remove(_: &str) -> Result<bool, KeyringError> {
+        Err(unsupported())
+    }
+
+    pub(super) fn put_master(_: &str, _: &[u8], _: u64) -> Result<(), KeyringError> {
+        Err(unsupported())
+    }
+
+    pub(super) fn get_master(_: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError> {
+        Err(unsupported())
+    }
+
+    pub(super) fn remove_master(_: &str) -> Result<(), KeyringError> {
         Err(unsupported())
     }
 }
@@ -391,7 +681,86 @@ mod tests {
     }
 
     #[test]
-    fn user_keyring_unlinks_every_lock() {
+    fn new_unlock_replaces_the_legacy_key_for_this_account() {
+        if keyring_unavailable() {
+            return;
+        }
+        let temp = crate::testing::TempDir::new();
+        let home = Home::new(temp.path());
+        let tag = "test-migrate";
+        let legacy = name(tag, "master-key");
+        let other = name("test-unrelated", "master-key");
+        put(&legacy, b"old", Some(60)).unwrap();
+        put(&other, b"unrelated", Some(60)).unwrap();
+        assert_eq!(
+            get_master(&home, tag)
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(&b"old"[..])
+        );
+
+        unlock(&home, tag, b"secret", b"new", 60).unwrap();
+        assert!(get(&legacy).unwrap().is_none());
+        assert_eq!(
+            get_master(&home, tag)
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(&b"new"[..])
+        );
+
+        // 移行時の中断で旧版の鍵が残っても、新しい鍵が期限切れならロック済みと扱う。
+        put_master(&home, tag, b"new", 1).unwrap();
+        put(&legacy, b"old", Some(60)).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(get_master(&home, tag).unwrap().is_none());
+        assert!(get(&legacy).unwrap().is_some());
+        remove_master(&home, tag).unwrap();
+        assert!(get_master(&home, tag).unwrap().is_none());
+        assert!(get(&legacy).unwrap().is_none());
+        assert!(get(&name(tag, "secret-key")).unwrap().is_some());
+        assert!(get(&other).unwrap().is_some());
+        remove_account(&home, tag).unwrap();
+        assert!(get(&name(tag, "secret-key")).unwrap().is_none());
+    }
+
+    #[test]
+    fn keyring_operation_can_run_while_the_state_directory_is_locked_for_output() {
+        let temp = crate::testing::TempDir::new();
+        let home = Home::new(temp.path());
+        let output = crate::output::SecretFile::lock(&temp.path().join("ref-map.json")).unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| sent.send(home.lock_keyring().is_ok()).unwrap());
+            let acquired = received.recv_timeout(std::time::Duration::from_secs(2));
+            drop(output);
+            assert_eq!(acquired, Ok(true));
+        });
+    }
+
+    #[test]
+    fn read_only_home_can_still_lock_a_legacy_key() {
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if keyring_unavailable() || rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = crate::testing::TempDir::new();
+        let home = Home::new(temp.path());
+        let tag = "test-read-only";
+        put(&name(tag, "master-key"), b"old", Some(60)).unwrap();
+        set_permissions(temp.path(), Permissions::from_mode(0o500)).unwrap();
+        let result = remove_master(&home, tag);
+        set_permissions(temp.path(), Permissions::from_mode(0o700)).unwrap();
+
+        result.unwrap();
+        assert!(get_master(&home, tag).unwrap().is_none());
+    }
+
+    #[test]
+    fn user_keyring_recovers_links_after_lock_and_expiry() {
         use linux_keyutils::{KeyError, KeyRing, KeyRingIdentifier};
 
         if keyring_unavailable() {
@@ -400,16 +769,20 @@ mod tests {
         let ring = KeyRing::from_special_id(KeyRingIdentifier::User, true).unwrap();
         let mut nonce = [0_u8; 16];
         getrandom::getrandom(&mut nonce).unwrap();
-        let name = name(&format!("{:032x}", u128::from_ne_bytes(nonce)), "test-lock");
+        let tag = format!("{:032x}", u128::from_ne_bytes(nonce));
+        let name = name(&tag, "test-lock");
         assert!(matches!(ring.search(&name), Err(KeyError::KeyDoesNotExist)));
 
-        struct Cleanup(KeyRing, String);
+        let master_ring = imp::MasterRing::open(KeyRingIdentifier::User).unwrap();
+        assert!(master_ring.get(&tag).unwrap().is_none());
+        struct Cleanup(KeyRing, String, imp::MasterRing, String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 let _ = imp::remove_from(self.0, &self.1);
+                let _ = self.2.remove(&self.3);
             }
         }
-        let cleanup = Cleanup(ring, name);
+        let cleanup = Cleanup(ring, name, master_ring, tag);
         imp::put_in(ring, &cleanup.1, b"before-replacement", Some(60)).unwrap();
         let previous = ring.search(&cleanup.1).unwrap();
         for _ in 0..100 {
@@ -425,6 +798,26 @@ mod tests {
                 ring.search(&cleanup.1),
                 Err(KeyError::KeyDoesNotExist)
             ));
+        }
+
+        for _ in 0..100 {
+            cleanup.2.put(&cleanup.3, b"test", 60).unwrap();
+            assert!(cleanup.2.get(&cleanup.3).unwrap().is_some());
+            cleanup.2.remove(&cleanup.3).unwrap();
+            assert!(cleanup.2.get(&cleanup.3).unwrap().is_none());
+        }
+
+        // 期限を迎えたあと、直接ロックするときと、再解錠してからロックするときを両方通す。
+        for replace in [false, true] {
+            cleanup.2.put(&cleanup.3, b"test", 1).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            assert!(cleanup.2.get(&cleanup.3).unwrap().is_none());
+            if replace {
+                cleanup.2.put(&cleanup.3, b"replacement", 60).unwrap();
+                assert!(cleanup.2.get(&cleanup.3).unwrap().is_some());
+            }
+            cleanup.2.remove(&cleanup.3).unwrap();
+            assert!(cleanup.2.get(&cleanup.3).unwrap().is_none());
         }
     }
 }

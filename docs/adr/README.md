@@ -23,3 +23,4 @@
 | [0017](0017-passkey-prf-unlock-and-account-key.md) | パスキーの PRF 拡張で、マスターパスワードなしにデータを開く（Account Key を足す） | 決定 | 2026-12-10 |
 | [0018](0018-recovery-key.md) | マスターパスワードを忘れたときの復旧キー（Account Key に復旧キーのラップを足す） | 決定 | 2026-12-10 |
 | [0019](0019-account-key-rotation.md) | Account Key の作り直し（全 Vault のローテーションと合わせた段階式の切り替え） | 決定 | 2026-12-10 |
+| [0020](0020-linux-unlock-keyring.md) | 期限付きの解錠鍵をアカウント専用の鍵束に置く | 決定 | 2026-12-11 |

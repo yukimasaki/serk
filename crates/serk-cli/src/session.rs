@@ -49,7 +49,6 @@ pub struct Ctx {
     pub prompter: Box<dyn Prompter>,
 }
 
-pub(crate) const MASTER: &str = "master-key";
 pub(crate) const SECRET: &str = "secret-key";
 
 pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
@@ -272,7 +271,7 @@ fn take_new_generation(
         // 確かめる鍵を渡されていなければ、解錠してある鍵束の Master Key で確かめる。
         let disk = home.account()?;
         let keyring = match verify {
-            None if disk.mode == Mode::Keyring => keyring_masters(&disk).ok(),
+            None if disk.mode == Mode::Keyring => keyring_masters(home, &disk).ok(),
             _ => None,
         };
         let from_keyring = keyring.as_ref().map(|m| m.verifier(&disk));
@@ -449,7 +448,7 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
                 .load_account()?
                 .filter(|d| d.tag == account.tag)
                 .unwrap_or_else(|| account.clone());
-            let masters = keyring_masters(&disk)?;
+            let masters = keyring_masters(&ctx.home, &disk)?;
             let newest = disk.newest_known();
             let stale = masters.get(newest.generation).is_none();
             Ok(Keys::Local(
@@ -494,8 +493,8 @@ pub(crate) fn read_secret_key(ctx: &Ctx) -> anyhow::Result<SecretKey> {
 
 /// 鍵束の Master Key（世代ごと）と、`account` の `kdf_known` に控えた版 2 の世代の Account Key
 /// （ADR 0017 の 1。鍵束には Account Key を置かず、控えから開き直す）。
-fn keyring_masters(account: &Account) -> anyhow::Result<Masters> {
-    let raw = keyring::get(&keyring::name(&account.tag, MASTER))?
+fn keyring_masters(home: &Home, account: &Account) -> anyhow::Result<Masters> {
+    let raw = keyring::get_master(home, &account.tag)?
         .context("ロックされています。`serk unlock` を実行してください")?;
     Masters::decode(&raw)?.with_account_keys(account)
 }
@@ -884,7 +883,7 @@ pub(crate) fn finish_login(
     drop(first);
     let mut account = ctx.home.account()?;
     match link {
-        None => keyring_unlock(&account, &masters, &sk, args.timeout)?,
+        None => keyring_unlock(&ctx.home, &account, &masters, &sk, args.timeout)?,
         Some(mut link) => {
             deposit_keys(
                 &ctx.home,
@@ -1424,19 +1423,19 @@ fn verify_master(home: &Home, masters: &Masters, cache: &Cache) -> anyhow::Resul
 
 /// 鍵束に Secret Key（期限なし）と、世代ごとの Master Key（期限付き）を置く。
 pub(crate) fn keyring_unlock(
+    home: &Home,
     account: &Account,
     masters: &Masters,
     sk: &SecretKey,
     timeout: u64,
 ) -> anyhow::Result<()> {
-    keyring::check_timeout(Some(timeout))?;
-    keyring::put(&keyring::name(&account.tag, SECRET), sk.as_bytes(), None)?;
-    keyring::put(
-        &keyring::name(&account.tag, MASTER),
+    keyring::unlock(
+        home,
+        &account.tag,
+        sk.as_bytes(),
         &masters.encode(),
-        Some(timeout),
-    )?;
-    Ok(())
+        timeout,
+    )
 }
 
 /// 初めてのログインで、ポリシーの承認を求める（`serk agent approve-policy` と同じ要求。#64）。
@@ -1695,7 +1694,7 @@ pub fn master_key(
     let disk = ctx.home.account()?;
     let generation = disk.newest_known().generation;
     let masters = match account.mode {
-        Mode::Keyring => keyring_masters(&disk)?,
+        Mode::Keyring => keyring_masters(&ctx.home, &disk)?,
         Mode::Agent => {
             let mut link = link_for(ctx, account)?;
             agent_master(ctx, &mut link, account, cache.clone(), false)?.1
@@ -1806,7 +1805,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             }
             let (masters, _) = upgrade_after_password(ctx, &first, state, cache, masters);
             drop(first);
-            keyring_unlock(&account, &masters, &sk, timeout)?;
+            keyring_unlock(&ctx.home, &account, &masters, &sk, timeout)?;
             println!(
                 "解錠しました（{} 分で自動的にロックします）。",
                 timeout.max(1).div_ceil(60)
@@ -2110,7 +2109,7 @@ pub fn lock(ctx: &Ctx) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
     match account.mode {
         Mode::Keyring => {
-            keyring::remove(&keyring::name(&account.tag, MASTER))?;
+            keyring::remove_master(&ctx.home, &account.tag)?;
         }
         Mode::Agent => {
             let problems = lock_agents(ctx, &account);
@@ -2708,11 +2707,9 @@ fn forgotten_message(f: &agent::Forgotten) -> String {
 /// 鍵束の鍵を消し、エージェントをロックする。できなかったことを返す。
 fn lock_all(ctx: &Ctx, account: &Account) -> Vec<String> {
     let mut problems = Vec::new();
-    for what in [MASTER, SECRET] {
-        if let Err(e) = keyring::remove(&keyring::name(&account.tag, what)) {
-            if account.mode == Mode::Keyring {
-                problems.push(format!("鍵束の鍵を消せませんでした: {e}"));
-            }
+    if let Err(e) = keyring::remove_account(&ctx.home, &account.tag) {
+        if account.mode == Mode::Keyring {
+            problems.push(format!("鍵束の鍵を消せませんでした: {e}"));
         }
     }
     if account.mode == Mode::Agent {
@@ -2838,7 +2835,7 @@ pub(crate) fn status_view(ctx: &Ctx, json: bool) -> anyhow::Result<Option<Status
     let session = ctx.home.load_session()?.is_some();
     let unlock = match account.mode {
         Mode::Keyring => UnlockState::Keyring {
-            unlocked: keyring::get(&keyring::name(&account.tag, MASTER))?.is_some(),
+            unlocked: keyring::get_master(&ctx.home, &account.tag)?.is_some(),
         },
         Mode::Agent => UnlockState::Agent(match link_for(ctx, &account) {
             Ok(mut link) => link.status().map_err(|e| e.to_string()),

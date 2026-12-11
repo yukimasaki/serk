@@ -310,10 +310,11 @@ fn finish_password(
     // 変わらないので、預け直さない。
     let put = |masters: &Masters| -> anyhow::Result<()> {
         if account.mode == Mode::Keyring {
-            keyring::put(
-                &keyring::name(&account.tag, session::MASTER),
+            keyring::put_master(
+                home,
+                &account.tag,
                 &masters.encode(),
-                Some(session::DEFAULT_UNLOCK_SECS),
+                session::DEFAULT_UNLOCK_SECS,
             )?;
         }
         Ok(())
@@ -694,10 +695,11 @@ fn finish_rotation(ctx: &Ctx, first: &FirstStage) -> anyhow::Result<()> {
     let mut account = home.account()?;
     let masters = Masters::derive(first, &account)?;
     match account.mode {
-        Mode::Keyring => keyring::put(
-            &keyring::name(&account.tag, session::MASTER),
+        Mode::Keyring => keyring::put_master(
+            home,
+            &account.tag,
             &masters.encode(),
-            Some(session::DEFAULT_UNLOCK_SECS),
+            session::DEFAULT_UNLOCK_SECS,
         )?,
         Mode::Agent => session::deposit_vault_keys(ctx, &mut account, &masters, &cache)?,
     }

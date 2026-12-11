@@ -32,6 +32,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs", "termios", "process"] }
 linux-keyutils = { version = "0.2.6", features = ["std"] }
+keyutils-raw = "0.4.0"
 
 [dev-dependencies]
 # テストの中で実際のサーバ（インメモリ DB）を起動する。
