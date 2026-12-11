@@ -1,4 +1,6 @@
 //! 照合済みの Windows サービスと WebUI の間の登録を開始する。
+use std::time::Duration;
+
 use anyhow::Context as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -7,7 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::agent::Link;
 use crate::session::{self, Ctx};
-use crate::state::{Account, Mode};
+use crate::state::{Account, Mode, StoredVault};
 
 fn service(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
     account.ensure_logged_in()?;
@@ -131,4 +133,134 @@ pub(crate) fn trust_local_creator_checkpoint(ctx: &Ctx) -> anyhow::Result<()> {
         session::pause(Duration::from_secs(1));
     }
     anyhow::bail!("署名鍵一覧の確認値の登録がタイムアウトしました")
+}
+
+pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
+    let account = ctx.home.account()?;
+    let origin = account_origin(&account)?;
+    let id = account_id(&account, &origin)?;
+    let config = account
+        .agent
+        .as_ref()
+        .context("エージェントの設定を確認できません")?;
+    anyhow::ensure!(
+        config.sealed_by_service
+            || (config.stored.is_empty()
+                && config.sealed_secret_key.is_none()
+                && config.sealed_vault_names.is_none()),
+        "先に `serk agent migrate` でエージェントの鍵をサービスへ移行してください"
+    );
+    let mut link = service(ctx, &account)?;
+    let state = session::with_api(&ctx.home, &account, |api| api.master_kdf())?;
+    anyhow::ensure!(
+        state.pending_account_key_id.is_none(),
+        "Account Key のローテーションを完了してください"
+    );
+    let account_key_id = state
+        .account_key_id
+        .context("鍵階層を版 2 に切り替えてください")?;
+    let (cache, _) = session::sync_now(&ctx.home, &account)?;
+    let vault = cache
+        .vaults
+        .get(vault_id)
+        .context("指定した Vault がありません")?;
+    anyhow::ensure!(
+        vault.wrapping.is_symmetric()
+            && vault.account_key_id.as_deref() == Some(account_key_id.as_str())
+            && vault.wrapped_key.parse::<serk_core::Envelope>().is_ok(),
+        "この Vault の鍵は WebUI から預けられません"
+    );
+    let scope = Scope {
+        origin: origin.clone(),
+        account_id: id.to_owned(),
+        account_key_id,
+        subject: Subject::VaultKey {
+            vault_id: vault.id.clone(),
+            generation: u64::try_from(vault.generation)?,
+            key_epoch: u64::try_from(vault.key_epoch)?,
+        },
+    };
+    link.unlock()?;
+    let offer = link
+        .begin_local_vault_deposit(&scope, &account.tag)
+        .map_err(|e| match e {
+            crate::agent::AgentError::KeyNotFound => anyhow::Error::new(e)
+                .context("先に `serk agent pair-web` で WebUI を登録してください"),
+            other => other.into(),
+        })?;
+    anyhow::ensure!(
+        offer.request.scope == scope,
+        "サービスの預託要求が一致しません"
+    );
+    let request = &offer.request;
+    request.validate(crate::api::now_ms().max(0) as u64)?;
+    session::with_api(&ctx.home, &account, |api| api.relay_transfer(&offer))?;
+    let request_id = &request.request_id;
+    eprintln!("WebUI で Vault の鍵の預託を承認してください");
+    eprintln!("{origin}/?local-transfer={request_id}");
+
+    let result = (|| {
+        let reply = loop {
+            anyhow::ensure!(
+                (crate::api::now_ms().max(0) as u64) < request.expires_at_ms,
+                "預託の有効期限が切れました"
+            );
+            if let Some(reply) = session::with_api(&ctx.home, &account, |api| {
+                api.poll_local_transfer(request_id)
+            })? {
+                break reply;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        };
+        link.local_transfer_finish(&reply)?;
+        let (latest, _) = session::sync_now(&ctx.home, &account)?;
+        let latest_vault = latest
+            .vaults
+            .get(vault_id)
+            .context("預託中に Vault が削除されました")?;
+        anyhow::ensure!(
+            latest_vault.generation == vault.generation
+                && latest_vault.key_epoch == vault.key_epoch
+                && latest_vault.wrapping.is_symmetric()
+                && latest_vault.account_key_id == vault.account_key_id,
+            "預託中に Vault の鍵が変わりました。もう一度実行してください"
+        );
+        let latest_state = session::with_api(&ctx.home, &account, |api| api.master_kdf())?;
+        anyhow::ensure!(
+            latest_state.pending_account_key_id.is_none()
+                && latest_state.account_key_id.as_deref() == Some(scope.account_key_id.as_str()),
+            "預託中に Account Key が変わりました。もう一度実行してください"
+        );
+        link.local_transfer_commit(request_id)?;
+        ctx.home
+            .update_account(|current| {
+                anyhow::ensure!(
+                    current.tag == account.tag && current.account_id == account.account_id,
+                    "預託中にこの端末のアカウントが変わりました"
+                );
+                current.ensure_logged_in()?;
+                let config = current
+                    .agent
+                    .as_mut()
+                    .context("エージェントの設定を確認できません")?;
+                config.sealed_by_service = true;
+                let mut stored = config
+                    .stored
+                    .get(vault_id)
+                    .filter(|stored| stored.has_confirmed_metadata(latest_vault))
+                    .cloned()
+                    .unwrap_or_else(|| StoredVault::without_verified_metadata(latest_vault));
+                stored.web_deposited = true;
+                config.stored.insert(vault_id.to_owned(), stored);
+                Ok(())
+            })?
+            .context("預託中にこの端末の設定が消えました")?;
+        Ok(())
+    })();
+    let _ = session::with_api(&ctx.home, &account, |api| {
+        api.remove_local_transfer(request_id)
+    });
+    result?;
+    println!("Vault の鍵を預けました。");
+    Ok(())
 }

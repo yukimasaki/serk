@@ -258,10 +258,14 @@ pub enum Command {
     LocalTransferBegin {
         scope: serk_core::local_transfer::Scope,
         account_tag: String,
+        vault_deposit: bool,
     },
     LocalTransferFinish {
         reply: serk_core::local_transfer::Reply,
         checkpoint_origin: Option<String>,
+    },
+    LocalTransferCommit {
+        request_id: String,
     },
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を DPAPI から取り出して解錠する。
     Unlock,
@@ -1065,9 +1069,10 @@ impl Command {
                 account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
                 material: secret_from_raw(required(r.material, "material")?, "material")?,
             },
-            "local_transfer_begin" => Command::LocalTransferBegin {
+            "local_transfer_begin" | "local_vault_deposit_begin" => Command::LocalTransferBegin {
                 scope: required(r.transfer_scope, "transfer_scope")?,
                 account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
+                vault_deposit: r.cmd == "local_vault_deposit_begin",
             },
             "local_transfer_finish" => Command::LocalTransferFinish {
                 reply: required(r.transfer_reply, "transfer_reply")?,
@@ -1079,6 +1084,9 @@ impl Command {
             },
             "check_keys" => Command::CheckKeys {
                 key_ids: required(r.key_ids, "key_ids")?,
+            },
+            "local_transfer_commit" => Command::LocalTransferCommit {
+                request_id: required(r.request_nonce, "request_nonce")?,
             },
             "unlock" => Command::Unlock,
             "lock" => Command::Lock,
@@ -1208,11 +1216,14 @@ impl Command {
                 }
                 Ok(())
             }
-            Command::LocalTransferBegin { scope, account_tag } => {
+            Command::LocalTransferBegin {
+                scope, account_tag, ..
+            } => {
                 scope.validate().map_err(|_| "invalid transfer scope")?;
                 check_transfer_tag(account_tag)?;
                 Ok(())
             }
+            Command::LocalTransferCommit { request_id } => check_id("request_nonce", request_id),
             Command::LocalTransferFinish {
                 reply,
                 checkpoint_origin,

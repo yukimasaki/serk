@@ -391,6 +391,12 @@ impl Reply {
     }
 }
 
+/// WebUI の預託鍵はブラウザ拡張の解錠用 ID から分ける。
+pub fn web_vault_key_id(tag: &str, vault_id: &str, generation: i64, key_epoch: i64) -> String {
+    let original = vault_key_id(tag, vault_id, generation, key_epoch);
+    original.replacen(":v:", ":w:", 1)
+}
+
 /// Vault の鍵を CLI とサービスで同じ ID に格納する。
 pub fn vault_key_id(tag: &str, vault_id: &str, generation: i64, key_epoch: i64) -> String {
     let digest = Sha256::new()
@@ -467,6 +473,30 @@ mod tests {
                 key_epoch: 3,
             },
         }
+    }
+
+    /// X25519 と XChaCha20-Poly1305 の公開テストベクタ。libsodium で照合した同じ応答を
+    /// ネイティブと WASM で認証・復号する。
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn local_transfer_vector() {
+        #[derive(Deserialize)]
+        struct Vector {
+            offer: Offer,
+            reply: Reply,
+        }
+        let vector: Vector =
+            serde_json::from_str(include_str!("../data/local-transfer-vector.json")).unwrap();
+        let pairing = PairingKey::from_slice(&[3; 32]).unwrap();
+        vector.offer.verify(&pairing, &scope(), 11).unwrap();
+        let pending = Pending {
+            offer: vector.offer,
+            recipient: TransferSecret::from_bytes([7; 32]),
+        };
+        assert_eq!(
+            &*pending.receive(&pairing, &vector.reply, 12).unwrap(),
+            &[42; 32]
+        );
     }
 
     #[test]

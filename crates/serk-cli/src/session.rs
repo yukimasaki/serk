@@ -3467,7 +3467,7 @@ pub fn agent_set_policy_from_marks(
     let unknown = vaults.iter().filter(|(_, _, m)| m.is_none()).count();
     anyhow::ensure!(
         unknown == 0,
-        "高機密の印が分からない Vault が {unknown} 個あります。`serk unlock` で読み直してから、もう一度実行してください"
+        "高機密の印を確認できない Vault が {unknown} 個あります。`serk unlock --rekey` で印を確認してから、もう一度実行してください"
     );
     let marks: Vec<(String, bool)> = vaults
         .iter()

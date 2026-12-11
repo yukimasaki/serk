@@ -10,7 +10,7 @@
 //! アイテムと Vault メタデータは `serk-core` の型（`ItemPayload`・`VaultMetadata`）で形を確かめてから
 //! 暗号化する。ネイティブ（CLI）と同じ JSON の形になり、互いに読める。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use js_sys::Uint8Array;
 use serk_core::account_encryption::{self, AccountEncryptionSecret};
@@ -33,6 +33,7 @@ pub struct Keyring {
     master: Option<MasterKey>,
     auth: Option<AuthKey>,
     vaults: BTreeMap<String, SymmetricKey>,
+    public_vaults: BTreeSet<String>,
     /// ローテーション中の新しい Vault Key（ローテーションの `handle` ごとに、Vault の ID・
     /// 鍵の世代と一緒に持つ。ADR 0013）。
     rotations: BTreeMap<String, (String, u64, SymmetricKey, Wrap)>,
@@ -204,6 +205,7 @@ impl Keyring {
             master: Some(master_key),
             auth: Some(auth_key),
             vaults: BTreeMap::new(),
+            public_vaults: BTreeSet::new(),
             rotations: BTreeMap::new(),
             vault_only: false,
             account: None,
@@ -218,6 +220,7 @@ impl Keyring {
             master: Some(master_key),
             auth: None,
             vaults: BTreeMap::new(),
+            public_vaults: BTreeSet::new(),
             rotations: BTreeMap::new(),
             vault_only: false,
             account: None,
@@ -348,6 +351,48 @@ impl Keyring {
             .map_err(|_| JsError::new("Windows サービスの登録確認コードが一致しません"))
     }
 
+    /// 現在の Vault Key を、認証したサービスの要求に応じて封じる。
+    pub fn seal_local_vault(
+        &self,
+        offer_json: &str,
+        expected_json: &str,
+        sealed_pairing: &str,
+        wrapped_vault_key: &str,
+        now_ms: u64,
+    ) -> Result<String, JsError> {
+        let offer: Offer = serde_json::from_str(offer_json)
+            .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
+        let scope: Scope = serde_json::from_str(expected_json)
+            .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
+        let Subject::VaultKey {
+            vault_id,
+            key_epoch,
+            ..
+        } = &scope.subject
+        else {
+            return Err(JsError::new("Vault の預託要求が必要です"));
+        };
+        if self.public_vaults.contains(vault_id) {
+            return Err(JsError::new(
+                "公開鍵でラップされた Vault Key は預けられません",
+            ));
+        }
+        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
+        // ローカルへの預託は対称ラップの Vault に限定する。一般の鍵束の状態から鍵は取り出さない。
+        let envelope = parse_envelope(wrapped_vault_key)?;
+        let (_, account) = self.account_key()?;
+        let key =
+            serk_core::unwrap_vault_key_with_account_key(account, vault_id, *key_epoch, &envelope)
+                .map_err(to_js_error)?;
+        if self.vault_key(vault_id)? != &key {
+            return Err(JsError::new("現在の Vault Key と一致しません"));
+        }
+        let reply = offer
+            .respond(&pairing, &scope, now_ms, key.as_bytes())
+            .map_err(to_js_error)?;
+        serde_json::to_string(&reply).map_err(|_| to_js_error(serk_core::Error::MalformedPayload))
+    }
+
     /// WebUI が検証済みの確認値を、確認値専用の要求に応じて封じる。
     pub fn seal_local_checkpoint(
         &self,
@@ -393,6 +438,7 @@ impl Keyring {
             master: None,
             auth: None,
             vaults: BTreeMap::new(),
+            public_vaults: BTreeSet::new(),
             rotations: BTreeMap::new(),
             vault_only: true,
             account: None,
@@ -470,6 +516,7 @@ impl Keyring {
             master: None,
             auth: None,
             vaults: BTreeMap::new(),
+            public_vaults: BTreeSet::new(),
             rotations: BTreeMap::new(),
             vault_only: false,
             account: None,
@@ -888,6 +935,7 @@ impl Keyring {
         let new_pin = serde_json::to_string(&verified.pin)
             .map_err(|_| JsError::new("署名鍵一覧の版を保存できません"))?;
         self.vaults.insert(vault_id.to_owned(), vault_key);
+        self.public_vaults.insert(vault_id.to_owned());
         Ok(new_pin)
     }
 

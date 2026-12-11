@@ -20,6 +20,22 @@ use crate::agent::{AgentError, Kind, Link};
 use crate::masterkdf::{Masters, WrapKey};
 use crate::state::{AgentConfig, CachedVault, Home, StoredVault};
 
+pub fn deposited_vault_key_id(
+    tag: &str,
+    vault: &CachedVault,
+    stored: Option<&StoredVault>,
+) -> String {
+    if stored.is_some_and(|stored| stored.web_deposited && stored.same_key(vault)) {
+        return serk_core::local_transfer::web_vault_key_id(
+            tag,
+            &vault.id,
+            vault.generation,
+            vault.key_epoch,
+        );
+    }
+    vault_key_id(tag, vault)
+}
+
 /// エージェントの端末鍵の `key_id`。
 pub fn device_key_id(tag: &str) -> String {
     format!("{tag}:local")
@@ -566,7 +582,13 @@ impl AgentKeys {
             );
         }
         anyhow::ensure!(
-            self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)),
+            self.stored
+                .get(&vault.id)
+                .is_some_and(|s| if s.web_deposited {
+                    s.same_key(vault) && vault.wrapping.is_symmetric()
+                } else {
+                    s.matches(vault)
+                }),
             "エージェントに預けた Vault {} の鍵が古いか、まだ預けていません（作り直されたか、鍵が変わりました）。\
              `serk unlock` で預け直してから、もう一度実行してください",
             vault.id
@@ -576,7 +598,11 @@ impl AgentKeys {
 
     /// 預けたときから世代・版が変わっていない Vault の名前。
     fn current_name(&mut self, vault: &CachedVault) -> anyhow::Result<Option<String>> {
-        if !self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)) {
+        if !self
+            .stored
+            .get(&vault.id)
+            .is_some_and(|s| s.has_confirmed_metadata(vault))
+        {
             return Ok(None);
         }
         Ok(self.names()?.get(&vault.id).cloned())
@@ -585,7 +611,11 @@ impl AgentKeys {
     /// 預けたときから世代・版が変わっていない Vault の高機密の印。分からなければ `None`
     /// （名前を控えたあとに Vault が変わった、印を足す前の CLI が控えた）。
     fn current_sensitive(&mut self, vault: &CachedVault) -> anyhow::Result<Option<bool>> {
-        if !self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)) {
+        if !self
+            .stored
+            .get(&vault.id)
+            .is_some_and(|s| s.has_confirmed_metadata(vault))
+        {
             return Ok(None);
         }
         Ok(self
@@ -734,7 +764,7 @@ impl Keys {
                 let pt = a
                     .link
                     .decrypt(
-                        &vault_key_id(&a.tag, vault),
+                        &deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id)),
                         item_id,
                         Kind::Item(revision),
                         envelope,
@@ -769,7 +799,7 @@ impl Keys {
             Keys::Agent(a) => {
                 a.ensure_current_key(vault)?;
                 Ok(a.link.encrypt(
-                    &vault_key_id(&a.tag, vault),
+                    &deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id)),
                     item_id,
                     Kind::Item(revision),
                     &payload_json(payload)?,
@@ -797,7 +827,7 @@ impl Keys {
             Keys::Agent(a) => {
                 a.ensure_current_key(vault)?;
                 Ok(a.link.encrypt(
-                    &vault_key_id(&a.tag, vault),
+                    &deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id)),
                     item_id,
                     Kind::History(revision),
                     &payload_json(payload)?,
@@ -828,7 +858,7 @@ impl Keys {
             Keys::Agent(a) => {
                 a.ensure_same_key(vault)?;
                 let pt = a.link.decrypt(
-                    &vault_key_id(&a.tag, vault),
+                    &deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id)),
                     item_id,
                     Kind::History(revision),
                     envelope,
@@ -922,6 +952,8 @@ mod tests {
                 key_epoch: 1,
                 version: 1,
                 metadata: None,
+                metadata_unverified: false,
+                web_deposited: false,
                 public_wrap: None,
                 creator_checkpoint: None,
             },
@@ -962,6 +994,8 @@ mod tests {
                 key_epoch: 1,
                 version: 1,
                 metadata: None,
+                metadata_unverified: false,
+                web_deposited: false,
                 public_wrap: None,
                 creator_checkpoint: None,
             },

@@ -14,8 +14,7 @@ use crate::api::ApprovedCliLogin;
 pub(super) const LOGIN_AGAIN: &str =
     "サーバのセッションが切れました。`serk login --approval` でログインし直してください";
 pub(crate) const USE_WEBUI: &str = "WebUI でパスキーによる本人確認を行い、操作を完了してください";
-const DEPOSIT_KEYS: &str =
-    "`serk unlock --rekey` で、マスターパスワードと Secret Key を使って Vault の鍵を預けてください";
+const DEPOSIT_KEYS: &str = "`serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください。パスワードで預ける場合は `serk unlock --rekey` を使ってください";
 
 pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -203,16 +202,30 @@ pub(super) fn unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
     account.ensure_logged_in()?;
     let config = account.agent.as_ref().context(DEPOSIT_KEYS)?;
-    anyhow::ensure!(config.stale_vaults(&cache).is_empty(), "{DEPOSIT_KEYS}");
+    let mut key_ids: Vec<_> = cache
+        .vaults
+        .values()
+        .filter(|v| {
+            config
+                .stored
+                .get(&v.id)
+                .is_some_and(|stored| stored.same_key(v))
+        })
+        .map(|vault| {
+            crate::keys::deposited_vault_key_id(&account.tag, vault, config.stored.get(&vault.id))
+        })
+        .collect();
+    anyhow::ensure!(
+        cache.vaults.is_empty() || !key_ids.is_empty(),
+        "{DEPOSIT_KEYS}"
+    );
+    if key_ids.len() < cache.vaults.len() {
+        eprintln!("{DEPOSIT_KEYS}");
+    }
 
     let mut link = open_deposited_keys(ctx, &account, config)?;
     let unlocked = link.unlock()?;
     policy_notice(unlocked.policy_trusted);
-    let mut key_ids: Vec<_> = cache
-        .vaults
-        .values()
-        .map(|vault| crate::keys::vault_key_id(&account.tag, vault))
-        .collect();
     if config.sealed_vault_names.is_some() {
         key_ids.push(crate::keys::device_key_id(&account.tag));
     }

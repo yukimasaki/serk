@@ -1,0 +1,29 @@
+{
+  "offer": {
+    "request": {
+      "scope": {
+        "origin": "https://example.com",
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "account_key_id": "abababababababababababababababab",
+        "subject": {
+          "purpose": "vault_key",
+          "vault_id": "v1",
+          "generation": 2,
+          "key_epoch": 3
+        }
+      },
+      "service_id": "lK4Cscyn2Ur6vZl5hsgXxYRIbMewEPcCeNqpVMiUPVU",
+      "request_id": "BQUFBQUFBQUFBQUFBQUFBQ",
+      "expires_at_ms": 180010,
+      "recipient": "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20"
+    },
+    "authentication": "tg62yt1JqB0txZ5XKNl6bFsXipjdH9TmMai-ng88zK8"
+  },
+  "reply": {
+    "request_id": "BQUFBQUFBQUFBQUFBQUFBQ",
+    "sender": "V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CE",
+    "nonce": "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsL",
+    "ciphertext": "h3UPpJOugJpVEkH2og_xEq9EwQJUz-Zl7KBhk9WALHG2RDfJsoKYVdFc7oXP7csj",
+    "authentication": "qJM-vKtoPg4O0-VaPJhRDrUHoHzvJ7i_bbXc0sSPURI"
+  }
+}

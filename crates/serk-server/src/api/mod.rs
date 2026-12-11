@@ -8,6 +8,7 @@ mod cli_approval;
 mod creator_registry;
 pub mod invites;
 pub mod items;
+pub(crate) mod local_transfer;
 pub mod login;
 mod page;
 pub mod passkeys;
@@ -33,6 +34,15 @@ use crate::error::{ApiError, ApiResult};
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
+        .route("/local-transfer", post(local_transfer::start))
+        .route(
+            "/local-transfer/{id}",
+            get(local_transfer::offer).delete(local_transfer::remove),
+        )
+        .route(
+            "/local-transfer/{id}/reply",
+            get(local_transfer::poll).post(local_transfer::submit),
+        )
         .route("/auth/register", post(auth::register))
         .route("/auth/kdf-params", post(auth::kdf_params))
         .route(

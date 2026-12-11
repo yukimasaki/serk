@@ -55,7 +55,9 @@ jobs:
         with:
           tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
       - name: cargo test（wasm32、Node.js 上で golden vector を実行）
-        run: cargo test -p serk-wasm --target wasm32-unknown-unknown
+        run: |
+          cargo test -p serk-wasm --target wasm32-unknown-unknown
+          cargo test -p serk-core --target wasm32-unknown-unknown local_transfer_vector
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 

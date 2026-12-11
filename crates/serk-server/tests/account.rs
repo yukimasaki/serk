@@ -1205,3 +1205,105 @@ async fn admin_connection_neither_creates_nor_migrates() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn local_transfer_relay_limits_access_to_the_account_and_initiating_session() {
+    use serk_core::local_transfer::{PairingKey, Pending, Scope, Subject};
+
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let alice = Client::new("alice@example.com");
+    let bob = Client::new("bob@example.com");
+    register(&app, &alice, None).await;
+    register(&app, &bob, None).await;
+    let cli = login(&app, &alice).await;
+    let web = login(&app, &alice).await;
+    let outsider = login(&app, &bob).await;
+    let account = app
+        .call(Method::GET, "/api/v1/account", Some(&cli), None)
+        .await;
+    let scope = Scope {
+        origin: "https://example.com".into(),
+        account_id: account.body["account_id"].as_str().unwrap().to_owned(),
+        account_key_id: "34".repeat(16),
+        subject: Subject::VaultKey {
+            vault_id: "vault".into(),
+            generation: 1,
+            key_epoch: 1,
+        },
+    };
+    let pairing = PairingKey::generate().unwrap();
+    let now = db::now_ms() as u64;
+    let pending = Pending::begin(scope.clone(), &pairing, now).unwrap();
+    let offer = pending.offer();
+    let id = &offer.request.request_id;
+    let url = format!("/api/v1/local-transfer/{id}");
+    let reply_url = format!("{url}/reply");
+    assert_eq!(
+        app.call(
+            Method::POST,
+            "/api/v1/local-transfer",
+            Some(&outsider),
+            Some(json!(offer))
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.call(
+            Method::POST,
+            "/api/v1/local-transfer",
+            Some(&cli),
+            Some(json!(offer))
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        app.call(Method::GET, &url, Some(&outsider), None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.call(Method::GET, &url, Some(&web), None).await.body,
+        json!(offer)
+    );
+    assert_eq!(
+        app.call(Method::GET, &reply_url, Some(&cli), None)
+            .await
+            .status,
+        StatusCode::ACCEPTED
+    );
+    let reply = offer.respond(&pairing, &scope, now, &[42; 32]).unwrap();
+    assert_eq!(
+        app.call(Method::POST, &reply_url, Some(&web), Some(json!(reply)))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.call(Method::GET, &reply_url, Some(&web), None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.call(Method::GET, &reply_url, Some(&cli), None)
+            .await
+            .body,
+        json!(reply)
+    );
+    assert_eq!(
+        app.call(Method::DELETE, &url, Some(&cli), None)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.call(Method::GET, &url, Some(&web), None).await.status,
+        StatusCode::NOT_FOUND
+    );
+}

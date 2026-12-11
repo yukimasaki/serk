@@ -606,13 +606,18 @@ impl<P: Platform> Service<P> {
                 account_tag,
                 material,
             } => self.local_pair(id, &origin, &account_id, &account_tag, &material, proof),
-            Command::LocalTransferBegin { scope, account_tag } => {
-                self.local_transfer_begin(id, scope, account_tag)
-            }
+            Command::LocalTransferBegin {
+                scope,
+                account_tag,
+                vault_deposit,
+            } => self.local_transfer_begin(id, scope, account_tag, vault_deposit),
             Command::LocalTransferFinish {
                 reply,
                 checkpoint_origin,
             } => self.local_transfer_finish(id, &reply, proof, checkpoint_origin.as_deref()),
+            Command::LocalTransferCommit { request_id } => {
+                self.local_transfer_commit(id, &request_id)
+            }
             Command::Unlock => self.unlock(id, proof),
             Command::Lock => {
                 // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
@@ -3338,6 +3343,96 @@ mod tests {
         assert_eq!(
             code(&service.send(&begin(&scope, local_tag))),
             "unsupported"
+        );
+    }
+
+    #[test]
+    fn local_transfer_requires_the_paired_browser_and_one_time_windows_approval() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use serk_core::local_transfer::{Offer, PairingKey, Scope, Subject, web_vault_key_id};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let service = Signed::new();
+        let origin = "https://example.com";
+        let account_id = URL_SAFE_NO_PAD.encode([1; 16]);
+        let local_tag = "a1a2a3a4a5a6";
+        let pairing = PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": origin,
+            "transfer_account_id": account_id, "transfer_account_tag": local_tag,
+            "material": B64.encode(pairing.as_bytes()),
+        })
+        .to_string();
+        assert_eq!(service.challenge(&pair).choices, [CHOICE_ONCE]);
+        assert!(service.mock.st().web_pairs.is_empty());
+        let confirmed = service.approved(&pair, key(), CHOICE_ONCE);
+        let receipt = confirmed["result"]["receipt"].as_str().unwrap();
+        pairing
+            .verify_receipt(origin, &account_id, receipt)
+            .unwrap();
+        let mut replacement: Value = serde_json::from_str(&pair).unwrap();
+        let other = PairingKey::generate().unwrap();
+        replacement["material"] = json!(B64.encode(other.as_bytes()));
+        assert_eq!(
+            code(&service.approved(&replacement.to_string(), key(), CHOICE_ONCE)),
+            "bad_request"
+        );
+        assert_eq!(
+            service.approved(&pair, key(), CHOICE_ONCE)["result"]["receipt"],
+            receipt
+        );
+
+        service.unlock();
+        let scope = Scope {
+            origin: origin.to_owned(),
+            account_id,
+            account_key_id: "a1".repeat(16),
+            subject: Subject::VaultKey {
+                vault_id: "prod".into(),
+                generation: 1,
+                key_epoch: 2,
+            },
+        };
+        let mut begin = json!({
+            "v": 2, "cmd": "local_vault_deposit_begin", "transfer_scope": scope,
+            "transfer_account_tag": "a1a2a3a4a5aa",
+        });
+        assert_eq!(code(&service.send(&begin.to_string())), "not_found");
+        begin["transfer_account_tag"] = json!(local_tag);
+        let offered = service.send(&begin.to_string());
+        let offer: Offer = serde_json::from_value(offered["result"]["offer"].clone()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let reply = offer.respond(&pairing, &scope, now, &[42; 32]).unwrap();
+        let finish =
+            json!({"v": 2, "cmd": "local_transfer_finish", "transfer_reply": reply}).to_string();
+        let mut forged: Value = serde_json::from_str(&finish).unwrap();
+        forged["transfer_reply"]["authentication"] = json!(URL_SAFE_NO_PAD.encode([0; 32]));
+        assert_eq!(code(&service.send(&forged.to_string())), "denied");
+        assert!(service.mock.st().sealed.is_none());
+        let challenge = service.challenge(&finish);
+        assert_eq!(request_of(&challenge)["subject"]["kind"], "local_transfer");
+        let approved = with_proof(&finish, &challenge, key(), CHOICE_ONCE);
+        assert_eq!(service.send(&approved)["result"]["approved"], true);
+        assert!(service.mock.st().sealed.is_none());
+        assert_eq!(code(&service.send(&approved)), "not_found");
+        let commit =
+            json!({"v": 2, "cmd": "local_transfer_commit", "request_nonce": reply.request_id})
+                .to_string();
+        assert_eq!(service.send(&commit)["result"]["stored"], true);
+        assert_eq!(code(&service.send(&commit)), "not_found");
+        let key_id = web_vault_key_id(local_tag, "prod", 1, 2);
+        assert!(
+            service
+                .mock
+                .st()
+                .sealed
+                .as_ref()
+                .unwrap()
+                .keys
+                .contains_key(&key_id)
         );
     }
 
