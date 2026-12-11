@@ -231,6 +231,21 @@ export type ApprovalLookup = {
   options: ServerRequestOptions;
 };
 
+/** このアカウントで有効なログインセッション。 */
+export type SessionInfo = {
+  id: string;
+  device_name: string;
+  kind: string;
+  login_method: string;
+  last_used_at: number;
+  current: boolean;
+};
+
+export type CliApprovalConfirmation = {
+  user_code: string;
+  confirmed_device_name: string;
+};
+
 /** 今のトークン（`onTokens` に渡す）。 */
 /** `GET /account` の応答（ADR 0016 の 3-3）。 */
 export type AccountInfo = {
@@ -674,6 +689,40 @@ export class ApiClient {
       body: { approval_token: approvalToken },
       anonymous: true,
     });
+  }
+
+  cliApprovalLookup(userCode: string): Promise<ApprovalLookup> {
+    return this.request("POST", "/auth/cli-approval/lookup", {
+      body: { user_code: userCode }, anonymous: true,
+    });
+  }
+
+  async cliApprovalOptions(approvalToken: string): Promise<ServerRequestOptions> {
+    const res = await this.request<{ options: ServerRequestOptions }>("POST", "/auth/cli-approval/options", {
+      body: { approval_token: approvalToken }, anonymous: true,
+    });
+    return res.options;
+  }
+
+  approveCli(approvalToken: string, credential: CredentialBody, confirmation: CliApprovalConfirmation): Promise<void> {
+    return this.request("POST", "/auth/cli-approval/approve", {
+      body: { approval_token: approvalToken, credential, ...confirmation }, anonymous: true,
+    });
+  }
+
+  denyCli(approvalToken: string): Promise<void> {
+    return this.request("POST", "/auth/cli-approval/deny", {
+      body: { approval_token: approvalToken }, anonymous: true,
+    });
+  }
+
+  async sessions(): Promise<SessionInfo[]> {
+    const response = await this.request<{ sessions: SessionInfo[] }>("GET", "/auth/sessions");
+    return response.sessions;
+  }
+
+  revokeSession(id: string): Promise<void> {
+    return this.request("DELETE", `/auth/sessions/${encodeURIComponent(id)}`);
   }
 
   // ---- パスキー（ADR 0015 の 6） ----

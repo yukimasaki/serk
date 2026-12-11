@@ -2363,3 +2363,306 @@ async fn passkey_unlock_stays_off_until_every_server_is_upgraded() {
     assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.raw);
     assert_eq!(res.body["error"], "passkey_unlock_disabled");
 }
+
+async fn cli_approval_app() -> TestApp {
+    app_with(Settings {
+        key_hierarchy_v2: true,
+        pending_login_poll_interval: Duration::ZERO,
+        ..Settings::for_tests()
+    })
+    .await
+}
+
+async fn start_cli_approval(app: &TestApp, email: &str) -> Value {
+    let res = anon(
+        app,
+        "/api/v1/auth/cli-approval/start",
+        json!({"email": email, "device_name": " test CLI "}),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["device_name"], "test CLI");
+    let uri = res.body["verification_uri_complete"].as_str().unwrap();
+    assert!(uri.contains("/login/approve?flow=cli#code="), "{uri}");
+    res.body
+}
+
+async fn cli_approval_proof(
+    app: &TestApp,
+    pending: &Value,
+    key: &mut SoftPasskey,
+    credential_id: i64,
+) -> Value {
+    let found = anon(
+        app,
+        "/api/v1/auth/cli-approval/lookup",
+        json!({"user_code": pending["user_code"]}),
+    )
+    .await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.raw);
+    assert_eq!(found.body["device_name"], "test CLI");
+    assert_eq!(
+        found.body["options"]["publicKey"]["userVerification"],
+        "required"
+    );
+    let assertion = assert_discoverable(app, &found.body["options"], key, credential_id).await;
+    json!({
+        "approval_token": found.body["approval_token"],
+        "credential": assertion,
+        "user_code": pending["user_code"],
+        "confirmed_device_name": found.body["device_name"],
+    })
+}
+
+#[tokio::test]
+async fn cli_approval_issues_one_session_after_endpoint_confirmation_and_passkey() {
+    let app = cli_approval_app().await;
+    let (owner, web, mut key, credential) = prf_account(&app, "cli@example.com").await;
+    let pending = start_cli_approval(&app, &owner.email).await;
+    let poll_path = "/api/v1/auth/cli-approval/poll";
+    assert_eq!(
+        anon(&app, poll_path, pending_ref(&pending)).await.status,
+        StatusCode::ACCEPTED,
+    );
+    let body = cli_approval_proof(&app, &pending, &mut key, credential).await;
+    let approve_path = "/api/v1/auth/cli-approval/approve";
+    for (field, wrong) in [
+        ("user_code", json!("1234")),
+        ("confirmed_device_name", json!("other CLI")),
+    ] {
+        let mut mismatched = body.clone();
+        mismatched[field] = wrong;
+        let res = anon(&app, approve_path, mismatched).await;
+        assert_eq!(
+            res.body["error"], "cli_approval_confirmation_mismatch",
+            "{}",
+            res.raw
+        );
+    }
+
+    assert_eq!(
+        anon(&app, approve_path, body.clone()).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        anon(&app, approve_path, body).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let mut wrong_poller = pending_ref(&pending);
+    wrong_poller["poll_secret"] = json!("different");
+    assert_eq!(
+        anon(&app, poll_path, wrong_poller).await.status,
+        StatusCode::GONE
+    );
+    let issued = anon(&app, poll_path, pending_ref(&pending)).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.raw);
+    assert_eq!(issued.body["email"], owner.email);
+    assert!(issued.body.get("wrapped_account_key").is_none());
+    assert!(issued.body.get("prf_wrapped_account_key").is_none());
+    assert!(issued.body.get("secret_key").is_none());
+    assert_eq!(
+        anon(&app, poll_path, pending_ref(&pending)).await.status,
+        StatusCode::GONE
+    );
+
+    let id = issued.body["session_id"].as_str().unwrap();
+    let token = issued.body["access_token"].as_str().unwrap();
+    let row: (String, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT login_method, login_credential_id, second_factor_at FROM sessions WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("cli_approval".to_owned(), Some(credential), None));
+    let sessions = app.get("/api/v1/auth/sessions", &web).await;
+    let listed = sessions.body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap();
+    assert_eq!(listed["login_method"], "cli_approval");
+    assert_eq!(listed["device_name"], "test CLI");
+
+    for (what, (status, raw)) in destructive(&app, token).await {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {raw}");
+        assert!(raw.contains("step_up_required"), "{what}: {raw}");
+    }
+    let enrollment = app
+        .post(
+            "/api/v1/account/passkeys/registration/options",
+            token,
+            json!({"auth_key": owner.auth_key_b64}),
+        )
+        .await;
+    assert_eq!(
+        enrollment.body["error"], "step_up_required",
+        "{}",
+        enrollment.raw
+    );
+    let auth_body = json!({"current_auth_key": owner.auth_key_b64});
+    for path in [
+        "/api/v1/account".to_owned(),
+        format!("/api/v1/account/passkeys/{credential}"),
+    ] {
+        let res = app
+            .call(Method::DELETE, &path, Some(token), Some(auth_body.clone()))
+            .await;
+        assert_eq!(res.body["error"], "step_up_required", "{}", res.raw);
+    }
+    let password = app.post("/api/v1/account/password", token, json!({
+        "current_auth_key": owner.auth_key_b64,
+        "new_auth_key": URL_SAFE_NO_PAD.encode([5u8; 32]),
+        "expected_generation": 0,
+        "key_hierarchy": 2,
+        "account_key_id": AK_ID,
+        "wrapped_account_key": PRF_WRAP,
+        "master_kdf": {"memory_kib": 8, "iterations": 1, "parallelism": 1, "salt":"AAAAAAAAAAAAAAAAAAAAAA"},
+    })).await;
+    assert_eq!(
+        password.body["error"], "step_up_required",
+        "{}",
+        password.raw
+    );
+    let written = app
+        .post(
+            "/api/v1/vaults",
+            token,
+            json!({
+                "id":"cli-written", "encrypted_metadata":PRF_WRAP, "wrapped_key":PRF_WRAP,
+                "key_hierarchy":2, "account_key_id":AK_ID,
+            }),
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::CREATED, "{}", written.raw);
+    // ソフトデリートは step-up を求めず、対象の有無を確認する段まで進む。
+    let (status, raw) = send_raw(
+        &app,
+        token,
+        Method::DELETE,
+        "/api/v1/vaults/v-missing/items/i-missing",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{raw}");
+
+    assert_eq!(
+        step_up(&app, token, &mut key).await.status,
+        StatusCode::NO_CONTENT
+    );
+    for (what, (status, raw)) in destructive(&app, token).await {
+        if what == "rotation begin" {
+            // 版 1 のラップを送ったテスト要求は、step-up のあとで鍵階層の検査に進む。
+            assert_eq!(status, StatusCode::CONFLICT, "{what}: {raw}");
+            assert!(raw.contains("key_hierarchy_changed"), "{what}: {raw}");
+        } else {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{what}: {raw}");
+        }
+    }
+    let refreshed = anon(
+        &app,
+        "/api/v1/auth/refresh",
+        json!({
+            "refresh_token": issued.body["refresh_token"],
+        }),
+    )
+    .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.raw);
+    let refreshed_access = refreshed.body["access_token"].as_str().unwrap();
+    let sessions = app.get("/api/v1/auth/sessions", refreshed_access).await;
+    assert!(
+        sessions.body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id && s["login_method"] == "cli_approval" && s["current"] == true)
+    );
+    let revoke = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/auth/sessions/{id}"),
+            Some(&web),
+            None,
+        )
+        .await;
+    assert_eq!(revoke.status, StatusCode::NO_CONTENT, "{}", revoke.raw);
+    assert_eq!(
+        app.get("/api/v1/account", refreshed_access).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let retry = anon(
+        &app,
+        "/api/v1/auth/refresh",
+        json!({
+            "refresh_token": refreshed.body["refresh_token"],
+        }),
+    )
+    .await;
+    assert_eq!(retry.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cli_approval_deny_and_passkey_removal_prevent_session_issue() {
+    let app = cli_approval_app().await;
+    let (owner, web, mut key, credential) = prf_account(&app, "cli-cancel@example.com").await;
+    let poll = "/api/v1/auth/cli-approval/poll";
+
+    let pending = start_cli_approval(&app, &owner.email).await;
+    let proof = cli_approval_proof(&app, &pending, &mut key, credential).await;
+    let denied = anon(
+        &app,
+        "/api/v1/auth/cli-approval/deny",
+        json!({"approval_token": proof["approval_token"]}),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        anon(&app, poll, pending_ref(&pending)).await.status,
+        StatusCode::GONE
+    );
+
+    let pending = start_cli_approval(&app, &owner.email).await;
+    let proof = cli_approval_proof(&app, &pending, &mut key, credential).await;
+    let approved = anon(&app, "/api/v1/auth/cli-approval/approve", proof).await;
+    assert_eq!(approved.status, StatusCode::NO_CONTENT, "{}", approved.raw);
+    assert_eq!(
+        step_up(&app, &web, &mut key).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let removed = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/account/passkeys/{credential}"),
+            Some(&web),
+            None,
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.raw);
+    assert_eq!(
+        anon(&app, poll, pending_ref(&pending)).await.status,
+        StatusCode::GONE
+    );
+}
+
+#[tokio::test]
+async fn cli_approval_never_issues_a_session_for_a_different_email() {
+    let app = cli_approval_app().await;
+    let (_owner, _web, mut key, credential) = prf_account(&app, "second@example.com").await;
+    let pending = start_cli_approval(&app, "first@example.com").await;
+    let proof = cli_approval_proof(&app, &pending, &mut key, credential).await;
+    assert_eq!(
+        anon(&app, "/api/v1/auth/cli-approval/approve", proof)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED,
+    );
+    let poll = anon(
+        &app,
+        "/api/v1/auth/cli-approval/poll",
+        pending_ref(&pending),
+    )
+    .await;
+    assert_eq!(poll.status, StatusCode::ACCEPTED);
+    assert!(poll.body.get("access_token").is_none());
+}

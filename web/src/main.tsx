@@ -15,11 +15,12 @@ if (!root) {
 // コードはレンダリングの前に一度だけフラグメントから読み、URL から消す。
 const approval = window.location.pathname === LOGIN_APPROVAL_PATH;
 const initialCode = approval ? takeCodeFromFragment() : "";
+const cli = new URLSearchParams(window.location.search).get("flow") === "cli";
 
 const forgot = window.location.pathname === FORGOT_PASSWORD_PATH;
 
 createRoot(root).render(
   <StrictMode>
-    {approval ? <LoginApproval initialCode={initialCode} /> : <App forgot={forgot} />}
+    {approval ? <LoginApproval initialCode={initialCode} cli={cli} /> : <App forgot={forgot} />}
   </StrictMode>,
 );

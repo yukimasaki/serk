@@ -543,11 +543,13 @@ pub struct AuthUser {
     pub session_id: String,
     /// 拡張用のセッションの範囲。普通のセッションなら `None`。
     pub scope: Option<Vec<ScopedVault>>,
+    pub cli_approval: bool,
 }
 
 /// セッションの種類（`sessions.kind`）。
 pub(crate) const KIND_FULL: &str = "full";
 pub(crate) const KIND_EXTENSION: &str = "extension";
+pub(crate) const KIND_CLI_APPROVAL: &str = "cli_approval";
 
 #[derive(sqlx::FromRow)]
 struct AccessSession {
@@ -601,7 +603,7 @@ where
             return Err(ApiError::Unauthorized);
         }
         let scope = match kind.as_str() {
-            KIND_FULL => None,
+            KIND_FULL | KIND_CLI_APPROVAL => None,
             KIND_EXTENSION => {
                 let scope: Vec<ScopedVault> = sqlx::query_as(
                     "SELECT vault_id, generation FROM session_vault_scopes
@@ -620,6 +622,7 @@ where
             user_id,
             session_id,
             scope,
+            cli_approval: kind == KIND_CLI_APPROVAL,
         })
     }
 }
@@ -1081,6 +1084,14 @@ impl LoginInfo {
         }
     }
 
+    /// WebUI のパスキー承認で始めた CLI のセッション。
+    pub(crate) fn cli_approval(credential_id: i64) -> Self {
+        Self {
+            method: KIND_CLI_APPROVAL,
+            credential_id: Some(credential_id),
+        }
+    }
+
     /// PRF のパスキーだけで始めた。
     pub(crate) fn passkey_prf(credential_id: i64) -> Self {
         Self {
@@ -1107,8 +1118,8 @@ where
     sqlx::query(
         "INSERT INTO sessions (id, user_id, device_name, access_token_hash, access_expires_at,
                                refresh_token_hash, refresh_expires_at, created_at, last_used_at,
-                               second_factor_at, login_method, login_credential_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               second_factor_at, login_method, login_credential_id, kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(user_id)
@@ -1122,6 +1133,11 @@ where
     .bind(second_factor_at)
     .bind(login.method)
     .bind(login.credential_id)
+    .bind(if login.method == KIND_CLI_APPROVAL {
+        KIND_CLI_APPROVAL
+    } else {
+        KIND_FULL
+    })
     .execute(executor)
     .await
     .map_err(second_factor_refused)?;
@@ -1280,7 +1296,7 @@ pub async fn issue_extension_session(
     user: AuthUser,
     ApiJson(req): ApiJson<ExtensionSessionRequest>,
 ) -> ApiResult<(StatusCode, SecretJsonResponse<TokenResponse>)> {
-    if user.scope.is_some() {
+    if user.scope.is_some() || user.cli_approval {
         return Err(ApiError::Forbidden("out_of_scope"));
     }
     let mut vault_ids = req.vault_ids;
@@ -1556,6 +1572,7 @@ mod tests {
             user_id: 7,
             session_id: tokens.session_id.clone(),
             scope: None,
+            cli_approval: false,
         };
 
         // 照らしたときの世代のままなら通り、変わっていれば渡したエラーで断る。

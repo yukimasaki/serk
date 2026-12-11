@@ -121,6 +121,34 @@ describe("LoginApproval", () => {
     expect(screen.getByLabelText("コード")).toBeInTheDocument();
   });
 
+  it("CLI の端末名とコードを入力するまでパスキーの承認を開始しない", async () => {
+    const api = {
+      cliApprovalLookup: vi.fn(async () => lookup),
+      approveCli: vi.fn(async () => undefined),
+    };
+    render(<LoginApproval api={api as unknown as ApiClient} initialCode="ABCD-EFGH" cli />);
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    const approve = await screen.findByRole("button", { name: "パスキーで承認" });
+    const name = screen.getByLabelText("CLI に表示された端末名");
+    const code = screen.getByLabelText("CLI に表示されたコード");
+    expect(name).toHaveValue("");
+    expect(code).toHaveValue("");
+    expect(approve).toBeDisabled();
+    fireEvent.change(code, { target: { value: "ABCD-EFGH" } });
+    fireEvent.change(name, { target: { value: "another laptop" } });
+    expect(approve).toBeDisabled();
+    expect(get).not.toHaveBeenCalled();
+    fireEvent.change(name, { target: { value: "work laptop (cli)" } });
+    expect(approve).toBeEnabled();
+    fireEvent.click(approve);
+    expect(await screen.findByRole("heading", { name: "承認しました" })).toBeInTheDocument();
+    expect(api.approveCli).toHaveBeenCalledWith(
+      "serk_ap_token",
+      expect.any(Object),
+      { user_code: "ABCD-EFGH", confirmed_device_name: "work laptop (cli)" },
+    );
+  });
+
   it("拒否する", async () => {
     const api = fakeApi();
     open(api);

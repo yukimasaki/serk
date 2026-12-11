@@ -85,7 +85,7 @@ pub(crate) async fn reauthenticate_passkey_session(
     user: &AuthUser,
     current_auth_key: Option<&Zeroizing<String>>,
 ) -> ApiResult<Option<i64>> {
-    if !is_passkey_session(state, user).await? {
+    if !user.cli_approval && !is_passkey_session(state, user).await? {
         return Ok(None);
     }
     let key = current_auth_key.ok_or(ApiError::Forbidden("reauthentication_required"))?;

@@ -50,7 +50,7 @@ fn ttl_ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
-fn user_code_hash(normalized: &str) -> Vec<u8> {
+pub(crate) fn user_code_hash(normalized: &str) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(b"serk-user-code-v1\0");
     hasher.update(normalized.as_bytes());
@@ -945,14 +945,20 @@ pub async fn purge_expired(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> 
     // どれも 1 分の窓）。
     sqlx::query(
         "DELETE FROM rate_limits
-         WHERE (key = ? OR key LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\') AND window_start <= ?",
+         WHERE (key = ? OR key LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\'
+                OR key LIKE ? ESCAPE '\\') AND window_start <= ?",
     )
     .bind(LOOKUP_RATE_KEY)
     .bind("approval\\_lookup:%")
     .bind("passkey\\_unlock%")
+    .bind("cli\\_approval:%")
     .bind(now.saturating_sub(LOOKUP_WINDOW_MS))
     .execute(pool)
     .await?;
+    sqlx::query("DELETE FROM cli_approval_requests WHERE expires_at <= ?")
+        .bind(now)
+        .execute(pool)
+        .await?;
     Ok(
         sqlx::query("DELETE FROM pending_logins WHERE expires_at <= ?")
             .bind(now)
