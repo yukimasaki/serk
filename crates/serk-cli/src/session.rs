@@ -180,13 +180,13 @@ pub(crate) fn take_local_creator_checkpoint(
     else {
         return Ok(());
     };
-    let scope = serk_core::local_transfer::Scope {
+    let scope = Scope {
         origin: url::Url::parse(&account.server)?
             .origin()
             .ascii_serialization(),
         account_id: account_id.clone(),
         account_key_id: account_key_id.clone(),
-        subject: serk_core::local_transfer::Subject::CreatorCheckpoint,
+        subject: Subject::CreatorCheckpoint,
     };
     scope.validate()?;
     let Some(pin) = link.creator_checkpoint(&scope, None)? else {
@@ -205,88 +205,6 @@ pub(crate) fn take_local_creator_checkpoint(
         return Ok(());
     }
     home.save_creator_pin(&pin, true)
-}
-
-/// 承認ログイン済みの端末でも、照合済みの WebUI から確認値を登録できる。
-pub fn trust_local_creator_checkpoint(ctx: &Ctx) -> anyhow::Result<()> {
-    use std::time::{Duration, Instant};
-
-    let account = ctx.home.account()?;
-    account.ensure_logged_in()?;
-    anyhow::ensure!(
-        account.mode == Mode::Agent,
-        "Windows の常駐サービスが必要です"
-    );
-    let account_id = account
-        .account_id
-        .as_deref()
-        .context("アカウント ID を確認できません")?;
-    let origin = url::Url::parse(&account.server)?
-        .origin()
-        .ascii_serialization();
-    // 承認ログイン直後の端末は Account Key ID をまだ控えていない。WebUI が解錠済みの鍵と
-    // 照合できた場合だけサービスが登録するため、サーバ上の値は申告として要求に使える。
-    let account_key_id = match account.newest_known().account_key_id {
-        Some(id) => id,
-        None => {
-            let state = with_api(&ctx.home, &account, |api| api.account_encryption())?;
-            anyhow::ensure!(
-                state.account_id == account_id,
-                "アカウント ID が一致しません"
-            );
-            state
-                .key
-                .context("アカウントの公開鍵を用意してください")?
-                .account_key_id
-        }
-    };
-    let scope = Scope {
-        origin,
-        account_id: account_id.into(),
-        account_key_id,
-        subject: Subject::CreatorCheckpoint,
-    };
-    scope.validate()?;
-    let mut link = link_for(ctx, &account)?.pin_service_mode();
-    anyhow::ensure!(link.is_service(), "Windows の常駐サービスが必要です");
-    link.unlock()?;
-    let offer = link.begin_creator_checkpoint(&scope, &account.tag)?;
-    let now = u64::try_from(crate::api::now_ms())?;
-    offer.request.validate(now)?;
-    anyhow::ensure!(
-        offer.request.scope == scope,
-        "Windows サービスの要求が一致しません"
-    );
-    let id = &offer.request.request_id;
-    let page = format!("{}/setup/creator-checkpoint#request={id}", scope.origin);
-    eprintln!("WebUI で署名鍵の確認値を登録してください。");
-    eprintln!("{page}");
-    #[cfg(not(test))]
-    {
-        // Windows のブラウザで開き、登録した Chrome 拡張と同じ端末からサービスへ接続する。
-        if std::process::Command::new("explorer.exe")
-            .arg(&page)
-            .spawn()
-            .is_err()
-        {
-            open_browser(&page);
-        }
-    }
-    let deadline = Instant::now() + Duration::from_millis(offer.request.expires_at_ms - now);
-    while Instant::now() < deadline {
-        if let Some(pin) = link.creator_checkpoint(&scope, Some(id))? {
-            pin.validate()?;
-            anyhow::ensure!(
-                pin.account_id == scope.account_id && pin.account_key_id == scope.account_key_id,
-                "署名鍵一覧の確認値のアカウントが一致しません"
-            );
-            ctx.home.save_creator_pin(&pin, true)?;
-            println!("署名鍵一覧の確認値を登録しました。");
-            return Ok(());
-        }
-        pause(Duration::from_secs(1));
-    }
-    anyhow::bail!("署名鍵一覧の確認値の登録がタイムアウトしました")
 }
 
 pub fn show_creator_checkpoint(ctx: &Ctx) -> anyhow::Result<()> {
@@ -2447,7 +2365,7 @@ fn second_factor_error(e: ApiError) -> anyhow::Error {
 
 /// 問い合わせのあいだ待つ（テストでは差し替える）。
 #[cfg(not(test))]
-fn pause(d: std::time::Duration) {
+pub(crate) fn pause(d: std::time::Duration) {
     std::thread::sleep(d);
 }
 
@@ -2459,13 +2377,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn pause(d: std::time::Duration) {
+pub(crate) fn pause(d: std::time::Duration) {
     PAUSE.with(|p| (p.borrow_mut())(d));
 }
 
 /// 承認の画面をブラウザで開く（開けなければ何もしない。URL は表示してある）。
 #[cfg(not(test))]
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     use std::process::{Command, Stdio};
     let mut cmd = if cfg!(target_os = "macos") {
         Command::new("open")
@@ -2484,7 +2402,7 @@ fn open_browser(url: &str) {
 }
 
 #[cfg(test)]
-fn open_browser(_url: &str) {}
+pub(crate) fn open_browser(_url: &str) {}
 
 /// サーバにログインし直して資格を確かめ、新しいセッションに入れ替える。
 fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyhow::Result<()> {

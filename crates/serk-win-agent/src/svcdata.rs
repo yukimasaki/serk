@@ -129,7 +129,8 @@ pub const READ_LIKE: u32 = 0x0000_0001 | 0x1000_0000 | 0x8000_0000;
 pub fn is_secret_file(name: &str) -> bool {
     name == UNLOCK_KEY_FILE
         || name == SEALED_FILE
-        || (name.starts_with("creator-") && name.ends_with(".dpapi"))
+        || ((name.starts_with("creator-") || name.starts_with("web-pairing-"))
+            && name.ends_with(".dpapi"))
 }
 
 /// フォルダを作るときの SDDL（所有者は作るプロセスのもの。インストーラーは BA で作る）。

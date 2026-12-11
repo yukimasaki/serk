@@ -642,7 +642,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             file: Some(file), ..
         } => session::trust_creator_checkpoint(&ctx, &file)?,
         Command::TrustCreatorCheckpoint { file: None, .. } => {
-            session::trust_local_creator_checkpoint(&ctx)?
+            local_transfer::trust_local_creator_checkpoint(&ctx)?
         }
         Command::Sync => session::sync_command(&ctx)?,
         Command::Status(a) => session::status(&ctx, a.json)?,

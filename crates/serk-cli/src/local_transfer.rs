@@ -2,7 +2,7 @@
 use anyhow::Context as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use serk_core::local_transfer::{PairingKey, pairing_slot};
+use serk_core::local_transfer::{PairingKey, Scope, Subject, pairing_slot};
 use zeroize::Zeroizing;
 
 use crate::agent::Link;
@@ -49,4 +49,80 @@ pub(crate) fn pair_web(ctx: &Ctx) -> anyhow::Result<()> {
     link.local_pair(&account.server, id, &account.tag, &pairing)?;
     println!("Windows サービスに WebUI を登録しました。");
     Ok(())
+}
+
+/// 承認ログイン済みの端末でも、照合済みの WebUI から確認値を登録できる。
+pub(crate) fn trust_local_creator_checkpoint(ctx: &Ctx) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let account = ctx.home.account()?;
+    let mut link = service(ctx, &account)?;
+    let account_id = account
+        .account_id
+        .as_deref()
+        .context("アカウント ID を確認できません")?;
+    let origin = url::Url::parse(&account.server)?
+        .origin()
+        .ascii_serialization();
+    // 承認ログイン直後の端末は Account Key ID をまだ控えていない。WebUI が解錠済みの鍵と
+    // 照合できた場合だけサービスが登録するため、サーバ上の値は申告として要求に使える。
+    let account_key_id = match account.newest_known().account_key_id {
+        Some(id) => id,
+        None => {
+            let state = session::with_api(&ctx.home, &account, |api| api.account_encryption())?;
+            anyhow::ensure!(
+                state.account_id == account_id,
+                "アカウント ID が一致しません"
+            );
+            state
+                .key
+                .context("アカウントの公開鍵を用意してください")?
+                .account_key_id
+        }
+    };
+    let scope = Scope {
+        origin,
+        account_id: account_id.into(),
+        account_key_id,
+        subject: Subject::CreatorCheckpoint,
+    };
+    scope.validate()?;
+    link.unlock()?;
+    let offer = link.begin_creator_checkpoint(&scope, &account.tag)?;
+    let now = u64::try_from(crate::api::now_ms())?;
+    offer.request.validate(now)?;
+    anyhow::ensure!(
+        offer.request.scope == scope,
+        "Windows サービスの要求が一致しません"
+    );
+    let id = &offer.request.request_id;
+    let page = format!("{}/setup/creator-checkpoint#request={id}", scope.origin);
+    eprintln!("WebUI で署名鍵の確認値を登録してください。");
+    eprintln!("{page}");
+    #[cfg(not(test))]
+    {
+        // Windows のブラウザで開き、登録した Chrome 拡張と同じ端末からサービスへ接続する。
+        if std::process::Command::new("explorer.exe")
+            .arg(&page)
+            .spawn()
+            .is_err()
+        {
+            session::open_browser(&page);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(offer.request.expires_at_ms - now);
+    while Instant::now() < deadline {
+        if let Some(pin) = link.creator_checkpoint(&scope, Some(id))? {
+            pin.validate()?;
+            anyhow::ensure!(
+                pin.account_id == scope.account_id && pin.account_key_id == scope.account_key_id,
+                "署名鍵一覧の確認値のアカウントが一致しません"
+            );
+            ctx.home.save_creator_pin(&pin, true)?;
+            println!("署名鍵一覧の確認値を登録しました。");
+            return Ok(());
+        }
+        session::pause(Duration::from_secs(1));
+    }
+    anyhow::bail!("署名鍵一覧の確認値の登録がタイムアウトしました")
 }

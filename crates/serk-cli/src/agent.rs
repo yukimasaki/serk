@@ -283,8 +283,6 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_scope: Option<&'a serk_core::local_transfer::Scope>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    transfer_account_tag: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     request_nonce: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_id: Option<&'a str>,
@@ -362,7 +360,6 @@ impl<'a> Req<'a> {
             account_id: None,
             checkpoint_scope: None,
             transfer_scope: None,
-            transfer_account_tag: None,
             request_nonce: None,
             key_id: None,
             vault_id: None,
