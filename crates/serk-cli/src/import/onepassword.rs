@@ -53,7 +53,7 @@
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use anyhow::Context as _;
 use serde::Deserialize;
@@ -436,6 +436,11 @@ pub(crate) trait Op {
     fn flavor(&self) -> OpFlavor {
         OpFlavor::Plain
     }
+
+    /// `--op` で指定したプログラム。
+    fn specified(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// 呼んだ `op` の種類。
@@ -453,10 +458,7 @@ impl OpFlavor {
     fn of(program: &Path, wsl: bool) -> Self {
         if !wsl {
             Self::Plain
-        } else if program
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        {
+        } else if is_exe(program) {
             Self::WslWindows
         } else {
             Self::WslLinux
@@ -510,31 +512,22 @@ impl Op for OpCli {
         self.flavor.get()
     }
 
+    fn specified(&self) -> Option<&Path> {
+        self.program.as_deref()
+    }
+
     fn run(&self, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, OpError> {
-        let mut child = None;
-        for program in self.candidates() {
-            match Command::new(program)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                // `op` の診断は出さない（何をすればよいかは serk が出す）。
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(c) => {
-                    self.flavor.set(OpFlavor::of(program, self.wsl));
-                    child = Some(c);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(OpError::Io(e)),
+        let (mut child, program) = match spawn_first(&self.candidates(), args) {
+            Ok(found) => found,
+            Err(OpError::Missing) => {
+                return Err(match &self.program {
+                    Some(p) => OpError::MissingAt(p.clone()),
+                    None => OpError::Missing,
+                });
             }
-        }
-        let mut child = match (child, &self.program) {
-            (Some(c), _) => c,
-            (None, Some(p)) => return Err(OpError::MissingAt(p.clone())),
-            (None, None) => return Err(OpError::Missing),
+            Err(e) => return Err(e),
         };
+        self.flavor.set(OpFlavor::of(program, self.wsl));
         let read = match child.stdout.take() {
             Some(mut out) => read_limited(&mut out, MAX_EXPORT),
             None => Err(OpError::Io(std::io::Error::other("標準出力を読めません"))),
@@ -549,6 +542,36 @@ impl Op for OpCli {
         }
         Ok(out)
     }
+}
+
+/// 候補を順に起動し、起動できたものを返す。
+///
+/// 次の候補へ進むのは、見つからないときと、後ろに候補がある `.exe` の起動が拒否されたとき
+/// （Windows のドライブが `noexec`、interop が無効など。この場合も Linux の `op` は使える）。
+fn spawn_first<'a>(candidates: &[&'a Path], args: &[&str]) -> Result<(Child, &'a Path), OpError> {
+    let mut refused = None;
+    for (i, &program) in candidates.iter().enumerate() {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            // `op` の診断は出さない（何をすればよいかは serk が出す）。
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => return Ok((child, program)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if i + 1 < candidates.len() && is_exe(program) => refused = Some(e),
+            Err(e) => return Err(OpError::Io(e)),
+        }
+    }
+    Err(refused.map_or(OpError::Missing, OpError::Io))
+}
+
+fn is_exe(program: &Path) -> bool {
+    program
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
 }
 
 /// 大きさの分からない入力を、ゼロ化する領域へ読む。領域を広げるときは、新しい領域へ写してから
@@ -590,10 +613,21 @@ const OP_WSL_HELLO: &str = "。Windows Hello（Windows の 1Password アプリ�
 const OP_WINDOWS: &str = "op.exe（Windows の 1Password CLI）で保管庫を読めません。1Password アプリの 設定 → 開発者 で「1Password CLI と連携」をオンにし、承認の画面で承認してから、もう一度実行してください。WSL の `op` に手でサインインして使うなら、`--op \"$(command -v op)\"`（fish は `--op (command -v op)`）を付けてください";
 
 /// 保管庫の一覧を読めなかったとき（多くはサインインしていない）の文。
-fn signin_message(flavor: OpFlavor) -> String {
+fn signin_message(flavor: OpFlavor, specified: Option<&Path>) -> String {
+    // `--op` で指定したプログラムは PATH に無いことがあるので、そのパスでサインインしてもらう。
+    let signin = match specified {
+        Some(path) => {
+            let quoted = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+            format!(
+                "{} にサインインしてから、もう一度実行してください（bash・zsh：`eval $({quoted} signin)`、fish：`eval ({quoted} signin)`）",
+                path.display()
+            )
+        }
+        None => OP_SIGNIN.to_owned(),
+    };
     match flavor {
-        OpFlavor::Plain => OP_SIGNIN.to_owned(),
-        OpFlavor::WslLinux => format!("{OP_SIGNIN}{OP_WSL_HELLO}"),
+        OpFlavor::Plain => signin,
+        OpFlavor::WslLinux => format!("{signin}{OP_WSL_HELLO}"),
         OpFlavor::WslWindows => OP_WINDOWS.to_owned(),
     }
 }
@@ -812,7 +846,7 @@ fn op_vaults(op: &dyn Op) -> anyhow::Result<Vec<SourceVault>> {
     let out = op
         .run(&["vault", "list", "--format", "json"])
         .map_err(|e| match e {
-            OpError::Failed(_) => anyhow::anyhow!(signin_message(op.flavor())),
+            OpError::Failed(_) => anyhow::anyhow!(signin_message(op.flavor(), op.specified())),
             other => op_error("op vault list", other),
         })?;
     let C(list): C<Vec<C<CliVault>>> = op_json(&out, "op vault list")?;
@@ -1961,12 +1995,17 @@ pub(crate) mod fake {
         pub outputs: HashMap<String, Result<String, i32>>,
         pub missing: bool,
         pub flavor: Option<OpFlavor>,
+        pub specified: Option<std::path::PathBuf>,
         pub calls: std::cell::RefCell<Vec<String>>,
     }
 
     impl Op for FakeOp {
         fn flavor(&self) -> OpFlavor {
             self.flavor.unwrap_or(OpFlavor::Plain)
+        }
+
+        fn specified(&self) -> Option<&Path> {
+            self.specified.as_deref()
         }
 
         fn run(&self, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, OpError> {
@@ -2159,6 +2198,47 @@ mod tests {
         let out = op.run(&["vault", "list"]).unwrap();
         assert_eq!(out.as_slice(), b"vault list\n");
         assert_eq!(op.flavor(), OpFlavor::WslLinux);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_op_exe_falls_back_to_the_next() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testing::TempDir::new();
+        let refused = dir.path().join("op.exe");
+        std::fs::write(&refused, "").unwrap();
+        std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let echo = Path::new("/bin/echo");
+
+        let (mut child, program) = spawn_first(&[&refused, echo], &[]).unwrap();
+        child.wait().unwrap();
+        assert_eq!(program, echo);
+
+        // 後ろに候補が無ければ（`--op` で指定したときを含む）、起動できない理由を返す。
+        let denied = |c: &[&Path]| {
+            matches!(spawn_first(c, &[]),
+                Err(OpError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        };
+        assert!(denied(&[&refused]));
+        assert!(denied(&[&refused, &dir.path().join("no-such-op")]));
+    }
+
+    #[test]
+    fn signin_stop_message_names_the_specified_op() {
+        let op = FakeOp {
+            specified: Some("/opt/example dir/op".into()),
+            ..FakeOp::default()
+        };
+        let message = list(&Source::Op(&op)).unwrap_err().to_string();
+        assert!(
+            message.contains("eval $('/opt/example dir/op' signin)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("eval ('/opt/example dir/op' signin)"),
+            "{message}"
+        );
+        assert!(!message.contains("$(op signin)"), "{message}");
     }
 
     #[test]
