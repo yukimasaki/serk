@@ -240,6 +240,7 @@ export function App({ bridge }: { bridge: Bridge }) {
       {view.accountChanged && (
         // パスワードでも、パスキーの承認や復旧コードでも、ログインのあとに止めたら出す（ADR 0016 の 3-3）。
         <div className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800" role="alert">
+          <p className="mb-1 font-semibold">{view.accountChanged.email}</p>
           <p className="mb-2">{ACCOUNT_CHANGED}</p>
           <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "forgetChangedAccount" })}>
             この端末から削除

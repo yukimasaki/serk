@@ -25,9 +25,9 @@ type Step =
   | { kind: "password"; ref: RecoveryAttempt; material: RecoveryMaterial; opened: OpenedRecovery }
   /**
    * 再設定のあと、ログインの画面に戻す。`changed` は、前と違うアカウントなので同期せずに止めた（ADR 0016 の 3-3）。
-   * そのメールアドレス。［この端末から削除］を出す。
+   * そのメールアドレスと前の `account_id`（［この端末から削除］で消すのは、この ID の記録だけ）。
    */
-  | { kind: "relogin"; completed: boolean; changed?: { email: string } };
+  | { kind: "relogin"; completed: boolean; changed?: { email: string; previousId: string } };
 
 const ATTEMPT_MS = 10 * 60_000;
 const formClass = "flex flex-col gap-4";
@@ -194,7 +194,7 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
       if (err instanceof AccountChangedError) {
         discard();
         clearFields();
-        setStep({ kind: "relogin", completed: true, changed: { email: err.email } });
+        setStep({ kind: "relogin", completed: true, changed: { email: err.email, previousId: err.previousId } });
         setError(null);
         setBusy(false);
       } else if (err instanceof RecoverySignInError || (err instanceof Error && err.message === RECOVERY_OUTCOME_UNKNOWN)) {
@@ -218,10 +218,10 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
   };
 
   /** ［この端末から削除］：前と違うアカウントの、このブラウザの記録を消す。失敗したら、押し直せるように残す。 */
-  const forgetChanged = async (changed: { email: string }) => {
+  const forgetChanged = async (changed: { email: string; previousId: string }) => {
     setBusy(true);
     setError(null);
-    if ((await forgetChangedAccount(changed.email)) === "failed") setError(FORGET_FAILED);
+    if ((await forgetChangedAccount(changed.email, changed.previousId)) === "failed") setError(FORGET_FAILED);
     else setStep({ kind: "relogin", completed: true });
     setBusy(false);
   };

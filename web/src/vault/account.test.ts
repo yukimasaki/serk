@@ -129,11 +129,13 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
     // アカウントを消して、同じメールアドレスで作り直したことにする（account_id が変わる）。
     server.user(EMAIL).accountId = "acct-recreated";
     const syncs = server.requests.filter((r) => r.path.endsWith("/sync")).length;
-    await expect(VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey)).rejects.toBeInstanceOf(AccountChangedError);
+    const err = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AccountChangedError);
+    expect(err).toMatchObject({ email: EMAIL, previousId: before });
     expect(server.requests.filter((r) => r.path.endsWith("/sync"))).toHaveLength(syncs);
     expect([...server.sessions.values()].every((s) => s.revoked)).toBe(true);
 
-    expect(await forgetChangedAccount(EMAIL)).toBe("removed");
+    expect(await forgetChangedAccount(EMAIL, before)).toBe("removed");
     expect(localStorage.getItem(webRevisionsKey(before))).toBeNull();
     expect(localStorage.getItem(WEB_MARKERS_KEY)).not.toContain(before);
     expect(getDeviceAccount()).toBeNull();
@@ -145,9 +147,21 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
     await loadWasm();
     recordAccount(localStorage, WEB_MARKERS_KEY, EMAIL, "a");
     await saveDeviceAccount("other@example.com", newSecretKey());
-    expect(await forgetChangedAccount(EMAIL)).toBe("removed");
+    expect(await forgetChangedAccount(EMAIL, "a")).toBe("removed");
     expect(getDeviceAccount()?.email).toBe("other@example.com");
     expect(localStorage.getItem(WEB_MARKERS_KEY)).not.toContain('"a"');
+  });
+
+  it("止めたあとにほかのタブで新しいアカウントと組になっていたら、新しいアカウントの記録と保存を消さない", async () => {
+    await loadWasm();
+    // 古いタブが止めたときの組は "a"。そのあと、ほかのタブで前の記録を消し、新しいアカウント "b" でログインし直した。
+    recordAccount(localStorage, WEB_MARKERS_KEY, EMAIL, "b");
+    localStorage.setItem(webRevisionsKey("b"), JSON.stringify({ v: 1, items: {} }));
+    await saveDeviceAccount(EMAIL, newSecretKey());
+    expect(await forgetChangedAccount(EMAIL, "a")).toBe("stale");
+    expect(localStorage.getItem(WEB_MARKERS_KEY)).toContain('"b"');
+    expect(localStorage.getItem(webRevisionsKey("b"))).not.toBeNull();
+    expect(getDeviceAccount()?.email).toBe(EMAIL);
   });
 
   it("移した印のあるサーバが GET /account を返さなければ、同期せずに止める", async () => {

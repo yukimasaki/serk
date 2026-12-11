@@ -1230,6 +1230,35 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     expect(stored().account.sessionId).not.toBe(before.sessionId);
   });
 
+  it("［この端末から削除］が途中で失敗しても、もう一度押すと前のアカウントの記録を消し切る", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const oldId = stored().account.accountId as string;
+    server.user(EMAIL).accountId = "acct-recreated";
+    expect((await call(c, loginRequest())).view.accountChanged).toEqual({ email: EMAIL });
+    // 印を書いたあと、基準を消すところで失敗する。
+    const remove = platform.local.remove.bind(platform.local);
+    let failOnce = true;
+    platform.local.remove = async (keys: string[]) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("quota");
+      }
+      return remove(keys);
+    };
+    const failed = await call(c, { type: "forgetChangedAccount" });
+    expect(failed.ok).toBe(false);
+    expect(failed.view.accountChanged).toEqual({ email: EMAIL });
+    expect(String(platform.local.read(`accounts:${BASE}`))).not.toContain(oldId);
+    expect(stored().account.accountId).toBe(oldId);
+
+    const retried = await call(c, { type: "forgetChangedAccount" });
+    expect(retried.ok).toBe(true);
+    expect(retried.view.accountChanged).toBeNull();
+    expect(platform.local.read(`known:${BASE}|${oldId}`)).toBeUndefined();
+    expect(platform.local.read("account")).toBeUndefined();
+  });
+
   it("2 段階認証を終えたあとに前と違うアカウントと分かったら、知らせを重ねずに止める", async () => {
     const c = new Controller(platform);
     await signIn(c);

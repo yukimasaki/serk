@@ -750,7 +750,11 @@ function refuseSecondFactor(): Promise<void> {
  * 同期を始めずにログインを止める。`forgetChangedAccount` で前のアカウントの記録を消すと、ログインし直せる。
  */
 export class AccountChangedError extends UserError {
-  constructor(readonly email: string) {
+  /** `previousId` は、止めたときにこのメールアドレスと組だった前の `account_id`。 */
+  constructor(
+    readonly email: string,
+    readonly previousId: string,
+  ) {
     super(ACCOUNT_CHANGED);
     this.name = "AccountChangedError";
   }
@@ -870,7 +874,7 @@ async function resolveAccount(api: ApiClient, email: string): Promise<ResolvedAc
     case "outdated":
       throw new UserError(SERVER_OUTDATED);
     case "changed":
-      throw new AccountChangedError(email);
+      throw new AccountChangedError(email, pairedAccountId(storage, WEB_MARKERS_KEY, email)!);
     // 前の版の記録から作り直す・このブラウザで初めてのアカウントは、確かめずに空の基準で始める（ADR 0016 の
     // 3-3。最初の同期で 1 回だけ巻き戻しを見逃しうる）。
     case "rebuild":
@@ -892,19 +896,25 @@ async function resolveAccount(api: ApiClient, email: string): Promise<ResolvedAc
 }
 
 /**
- * `changed` で止めたアカウントの、このブラウザの記録を消す（［この端末から削除］）。このメールアドレスで前に
- * 確かめたアカウントの印と確認済みの基準、このメールアドレスで保存した Secret Key を消す。消したあとの
- * ログインは、印の無いアカウントとして（`newAccount` か `first`）始まる。
+ * `changed` で止めたアカウントの、このブラウザの記録を消す（［この端末から削除］）。止めたときの前の
+ * `account_id`（`previousId`）の印と確認済みの基準を消し、このメールアドレスで保存した Secret Key も消す。
+ * 消したあとのログインは、印の無いアカウントとして（`newAccount` か `first`）始まる。
+ *
+ * 止めたあとに、ほかのタブでこのメールアドレスが別のアカウントと組になっていたら（前の記録を消して新しい
+ * アカウントでログインし直した）、新しいアカウントの記録と保存は消さない（`stale`）。
  */
-export async function forgetChangedAccount(email: string): Promise<"removed" | "failed"> {
+export async function forgetChangedAccount(email: string, previousId: string): Promise<"removed" | "stale" | "failed"> {
+  let paired: string | null;
   try {
     const store = records();
-    const accountId = pairedAccountId(store, WEB_MARKERS_KEY, email);
-    if (accountId !== null) forgetAccount(store, WEB_MARKERS_KEY, accountId, webRevisionsKey(accountId));
+    paired = pairedAccountId(store, WEB_MARKERS_KEY, email);
+    // 前の ID の記録だけを消す（ほかの ID の印と基準には触れない）。
+    forgetAccount(store, WEB_MARKERS_KEY, previousId, webRevisionsKey(previousId));
   } catch {
     return "failed";
   }
-  // 保存しているのが別のアカウント（`changed`）なら、そのまま残す。
+  if (paired !== null && paired !== previousId) return "stale";
+  // 保存しているのが別のメールアドレスのアカウントなら、そのまま残す。
   return (await forgetDeviceAccount(email)) === "failed" ? "failed" : "removed";
 }
 

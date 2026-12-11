@@ -330,10 +330,11 @@ export class Controller {
   private api: ApiClient | null = null;
   private known: KnownRevisions | null = null;
   /**
-   * 前にログインしたアカウントと違うので止めたログイン（ADR 0016 の 3-3 の `changed`）。サーバとメールアドレス。
-   * ［この端末から削除］（`forgetChangedAccount`）で、前のアカウントの記録を消す。
+   * 前にログインしたアカウントと違うので止めたログイン（ADR 0016 の 3-3 の `changed`）。サーバとメールアドレスと、
+   * 止めたときにこのメールアドレスと組だった前の `account_id`。［この端末から削除］（`forgetChangedAccount`）で、
+   * この ID の記録を消す。消し終えるまで持ち、途中で失敗したらやり直せるようにする。
    */
-  private accountChanged: { serverUrl: string; email: string } | null = null;
+  private accountChanged: { serverUrl: string; email: string; previousId: string } | null = null;
   /** ログインで確かめた、まだ印に残していないアカウント（初回の同期が済んだら残す。ADR 0016 の 3-3）。 */
   private pendingRecord: { serverUrl: string; email: string; accountId: string; recovery?: RecoveryEvent } | null = null;
   private knownStore: ChromeKnownStorage | null = null;
@@ -568,6 +569,7 @@ export class Controller {
           await this.enqueue(() => this.syncNow(this.epoch));
           break;
         case "logout":
+          this.accountChanged = null;
           await this.logout();
           break;
         case "setAutoLock":
@@ -866,7 +868,7 @@ export class Controller {
       case "outdated":
         throw new UserError(SERVER_OUTDATED);
       case "changed":
-        this.accountChanged = { serverUrl, email };
+        this.accountChanged = { serverUrl, email, previousId: pairedAccountId(store, markersKey, email)! };
         throw new AccountChanged();
       // 前の版の記録から作り直す・この拡張で初めてのアカウントは、確かめずに空の基準で始める（ADR 0016 の
       // 3-3。最初の同期で 1 回だけ巻き戻しを見逃しうる）。
@@ -1192,25 +1194,34 @@ export class Controller {
   }
 
   /**
-   * ［この端末から削除］：`changed` で止めたアカウントの、この拡張の記録を消す。このメールアドレスで前に確かめた
-   * アカウントの印と確認済みの基準を消し、置いているアカウントがそのアカウントなら、ログアウトして消す（Secret Key・
-   * Vault の選択・セッション）。消したあとのログインは、印の無いアカウントとして始まる。
+   * ［この端末から削除］：`changed` で止めたアカウントの、この拡張の記録を消す。止めたときの前の `account_id` の
+   * 印と確認済みの基準を消し、置いているアカウントがその ID なら、ログアウトして消す（Secret Key・Vault の選択・
+   * セッション）。消したあとのログインは、印の無いアカウントとして始まる。
+   *
+   * どの書き込みも、失敗したら例外にして `accountChanged` を残す（もう一度押すと、同じ ID でやり直す）。
+   * どの手順も、前の ID だけを対象にするので、やり直しても新しいアカウントの記録には触れない。
    */
   private async forgetChangedAccount(): Promise<void> {
     const changed = this.accountChanged;
     if (!changed) return;
-    const markersKey = accountMarkersKey(changed.serverUrl);
-    const store = await ChromeKnownStorage.open(this.platform.local, markersKey);
-    const accountId = pairedAccountId(store, markersKey, changed.email);
-    if (accountId !== null) {
-      const knownKeyName = accountKnownKey(changed.serverUrl, accountId);
-      forgetAccount(store, markersKey, accountId, knownKeyName);
-      await store.flush();
-      await this.platform.local.remove([knownKeyName]);
-    }
+    const { serverUrl, previousId } = changed;
+    const markersKey = accountMarkersKey(serverUrl);
+    const knownKeyName = accountKnownKey(serverUrl, previousId);
+    const got = await this.platform.local.get([markersKey]);
+    // 印の計算は手元の写しで行い、書き込みは待って失敗を確かめる（`ChromeKnownStorage` は失敗を返さない）。
+    const values = new Map<string, string>();
+    if (typeof got[markersKey] === "string") values.set(markersKey, got[markersKey]);
+    forgetAccount(
+      { getItem: (k) => values.get(k) ?? null, setItem: (k, v) => void values.set(k, v), removeItem: (k) => void values.delete(k) },
+      markersKey,
+      previousId,
+      knownKeyName,
+    );
+    await this.platform.local.set({ [markersKey]: values.get(markersKey)! });
+    await this.platform.local.remove([knownKeyName]);
     const account = this.account;
-    if (account && account.serverUrl === changed.serverUrl && account.accountId === accountId) await this.logout();
-    this.accountChanged = null;
+    if (account && account.serverUrl === serverUrl && account.accountId === previousId) await this.logout();
+    if (this.accountChanged === changed) this.accountChanged = null;
   }
 
   // ---- 2 段階認証の承認（ADR 0015 の 3-2） ----
@@ -1738,7 +1749,6 @@ export class Controller {
   private async logout(): Promise<void> {
     const api = this.api;
     const account = this.account;
-    this.accountChanged = null;
     await this.lock(null);
     // 先に手元から外す（このあとのトークンの書き込み・期限切れの処理が、アカウントを書き戻さないように）。
     this.api = null;

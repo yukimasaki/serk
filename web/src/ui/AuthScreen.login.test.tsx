@@ -75,6 +75,8 @@ describe("ログインの画面（#227）", () => {
     expect(screen.getByRole("heading", { name: "ログイン" })).toBeInTheDocument();
     expect(screen.queryByLabelText("マスターパスワード")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "パスキーでログイン" })).toBeInTheDocument();
+    // 忘れた場合の案内は、メールアドレスを入れずに開ける（枠の下）。
+    expect(screen.getByRole("link", { name: "マスターパスワードを忘れた場合" })).toBeInTheDocument();
     // メールアドレスが空なら進まない。
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
     expect(screen.queryByLabelText("マスターパスワード")).not.toBeInTheDocument();
@@ -119,8 +121,12 @@ describe("ログインの画面（#227）", () => {
     expect(screen.queryByLabelText("Secret Key")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "パスキーでログイン" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "アカウントのメニュー" }));
-    expect(screen.getByRole("menuitem", { name: "別のアカウントでログイン" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "この端末から削除" })).toBeInTheDocument();
+    const first = await screen.findByRole("menuitem", { name: "別のアカウントでログイン" });
+    const second = screen.getByRole("menuitem", { name: "この端末から削除" });
+    // 矢印キーで項目を移る。
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    await vi.waitFor(() => expect(second).toHaveFocus());
   });
 
   it("ロック解除が無効なパスキーなら、［マスターパスワードでログイン］でメールアドレスの欄に移る", async () => {
@@ -180,12 +186,14 @@ describe("前と違うアカウント（ADR 0016 の 3-3、#226）", () => {
     render(<App />);
     type("マスターパスワード", PASSWORD);
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
-    expect(await screen.findByText(ACCOUNT_CHANGED)).toBeInTheDocument();
+    const alert = (await screen.findByText(ACCOUNT_CHANGED)).closest('[role="alert"]') as HTMLElement;
+    // 削除の対象のメールアドレスを、文と一緒に出す。
+    expect(alert).toHaveTextContent(EMAIL);
     expect(screen.queryByRole("button", { name: "新規 Vault" })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
     expect(await screen.findByLabelText("メールアドレス")).toHaveValue(EMAIL);
-    expect(screen.queryByText(ACCOUNT_CHANGED)).not.toBeInTheDocument();
+    expect(screen.queryByText(ACCOUNT_CHANGED, { exact: false })).not.toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));

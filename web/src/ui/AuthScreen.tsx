@@ -1,6 +1,4 @@
 import {
-  createContext,
-  useContext,
   useEffect,
   useId,
   useRef,
@@ -9,6 +7,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { Menu } from "@base-ui/react/menu";
 import { Alert } from "@/components/m3e/alert";
 import { Button } from "@/components/m3e/button";
 import { Card } from "@/components/m3e/card";
@@ -256,8 +255,11 @@ function LoginForm({
   const [error, setError] = useState<string | null>(null);
   /** ［パスキーでログイン］で、ロック解除を有効にしていないパスキーが選ばれた（`prf_not_enabled`）。 */
   const [prfDisabled, setPrfDisabled] = useState(false);
-  /** 前にログインしたアカウントと違うので止めた（ADR 0016 の 3-3 の `changed`）。そのメールアドレス。 */
-  const [changed, setChanged] = useState<string | null>(null);
+  /**
+   * 前にログインしたアカウントと違うので止めた（ADR 0016 の 3-3 の `changed`）。そのメールアドレスと、止めたときに
+   * このメールアドレスと組だった前の `account_id`（［この端末から削除］で消すのは、この ID の記録だけ）。
+   */
+  const [changed, setChanged] = useState<{ email: string; previousId: string } | null>(null);
   const [factor, setFactor] = useState<PendingFactor | null>(null);
   /** パスキーだけのログインで、この端末に保存していない Secret Key を聞いている（ADR 0017 の 4）。 */
   const [askingKey, setAskingKey] = useState<PendingSecretKey | null>(null);
@@ -274,7 +276,7 @@ function LoginForm({
   };
 
   const fail = (err: unknown) => {
-    if (err instanceof AccountChangedError) setChanged(err.email);
+    if (err instanceof AccountChangedError) setChanged({ email: err.email, previousId: err.previousId });
     else if (err instanceof ApiError && err.code === "prf_not_enabled") setPrfDisabled(true);
     else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
   };
@@ -379,13 +381,13 @@ function LoginForm({
   const forgetChanged = async () => {
     if (changed === null) return;
     const target = changed;
-    if ((await forgetChangedAccount(target)) === "failed") {
+    if ((await forgetChangedAccount(target.email, target.previousId)) === "failed") {
       setChanged(null);
       setError(FORGET_FAILED);
       return;
     }
     switchAccount();
-    onEmailChange(target);
+    onEmailChange(target.email);
   };
 
   const backToSaved = () => {
@@ -444,6 +446,7 @@ function LoginForm({
       )}
       {changed !== null && (
         <ErrorWithAction action="この端末から削除" onAction={() => void forgetChanged()}>
+          <span className="block font-medium">{changed.email}</span>
           {ACCOUNT_CHANGED}
         </ErrorWithAction>
       )}
@@ -471,7 +474,20 @@ function LoginForm({
 
   if (step === "email") {
     return (
-      <AuthLayout below={below}>
+      <AuthLayout
+        below={
+          <>
+            {below}
+            <a
+              href={FORGOT_PASSWORD_PATH}
+              className="inline-flex h-10 items-center px-3 text-label-large text-primary"
+              aria-disabled={busy || undefined}
+            >
+              マスターパスワードを忘れた場合
+            </a>
+          </>
+        }
+      >
         <form className={formClass} onSubmit={next} aria-labelledby={titleId}>
           <FormTitle id={titleId}>ログイン</FormTitle>
           {alerts}
@@ -612,81 +628,39 @@ export function AccountBadge({ email, menu }: { email: string; menu?: ReactNode 
   );
 }
 
-const MenuContext = createContext<() => void>(() => undefined);
-
-/** アカウントの表示の「⋮」と、そのメニュー。外を押す・Esc・項目を選ぶと閉じる。 */
+/** アカウントの表示の「⋮」と、そのメニュー（Base UI のメニュー。矢印キーでの移動と、閉じたあとのフォーカスの戻りを含む）。 */
 function AccountMenu({ disabled = false, children }: { disabled?: boolean; children: ReactNode }) {
-  const [opened, setOpen] = useState(false);
-  // ログインの処理中は閉じる（項目を選ばせない）。
-  const open = opened && !disabled;
-  const root = useRef<HTMLDivElement>(null);
-  const button = useRef<HTMLButtonElement>(null);
-  const menuId = useId();
-
-  useEffect(() => {
-    if (!open) return;
-    root.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
-    const onPointer = (e: PointerEvent) => {
-      if (!root.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      setOpen(false);
-      button.current?.focus();
-    };
-    document.addEventListener("pointerdown", onPointer);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onPointer);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
   return (
-    <div ref={root} className="shrink-0">
-      <Button
-        ref={button}
-        type="button"
-        variant="text"
-        size="icon"
-        aria-label="アカウントのメニュー"
-        aria-haspopup="menu"
-        aria-expanded={open}
-        aria-controls={open ? menuId : undefined}
+    <Menu.Root>
+      <Menu.Trigger
         disabled={disabled}
-        onClick={() => setOpen((v) => !v)}
+        render={<Button type="button" variant="text" size="icon" aria-label="アカウントのメニュー" className="shrink-0" />}
       >
         <MoreIcon />
-      </Button>
-      {open && (
-        <div
-          id={menuId}
-          role="menu"
-          aria-label="アカウントのメニュー"
-          className="absolute top-11 right-0 z-10 min-w-[232px] rounded-sm bg-surface-container py-2 shadow-elevation-2"
-        >
-          <MenuContext value={() => setOpen(false)}>{children}</MenuContext>
-        </div>
-      )}
-    </div>
+      </Menu.Trigger>
+      <Menu.Portal>
+        <Menu.Positioner side="bottom" align="end" sideOffset={4} className="z-50">
+          <Menu.Popup
+            aria-label="アカウントのメニュー"
+            className="min-w-[232px] rounded-sm bg-surface-container py-2 shadow-elevation-2 outline-none"
+          >
+            {children}
+          </Menu.Popup>
+        </Menu.Positioner>
+      </Menu.Portal>
+    </Menu.Root>
   );
 }
 
 function MenuItem({ icon, onSelect, children }: { icon: ReactNode; onSelect: () => void; children: ReactNode }) {
-  const close = useContext(MenuContext);
   return (
-    <button
-      type="button"
-      role="menuitem"
-      className="flex h-12 w-full items-center gap-3 px-3 text-left text-body-large text-on-surface outline-none hover:bg-on-surface/8 focus-visible:bg-on-surface/12 [&_svg]:size-6 [&_svg]:text-on-surface-variant"
-      onClick={() => {
-        close();
-        onSelect();
-      }}
+    <Menu.Item
+      onClick={onSelect}
+      className="flex h-12 w-full cursor-pointer items-center gap-3 px-3 text-left text-body-large text-on-surface outline-none select-none data-highlighted:bg-on-surface/8 [&_svg]:size-6 [&_svg]:text-on-surface-variant"
     >
       {icon}
       {children}
-    </button>
+    </Menu.Item>
   );
 }
 
