@@ -4,7 +4,8 @@
 //!
 //! - 1Password CLI（`op`）：サインイン済みの `op` を子プロセスで呼び（`op vault list`・`op item list`・
 //!   `op item get --format json`）、標準出力をゼロ化する領域へ読む。値をコマンドの引数や一時ファイルに
-//!   出さない。WSL で `op.exe` だけがあるときは `op.exe` を呼ぶ
+//!   出さない。呼ぶのは `--op` で指定したプログラム。指定が無ければ `op`、無ければ `op.exe`。WSL では、
+//!   Windows の 1Password アプリと連携できる（Windows Hello でサインインできる）`op.exe` を先に呼ぶ
 //! - 1Password の書き出し（1PUX）：zip の中の `export.data` だけを、ゼロ化する領域へ展開して読む
 //!
 //! 作り方・タイトルの決め方・重複を作らない仕組み・上限の検査は、Bitwarden の取り込み（#151）と同じ
@@ -50,7 +51,8 @@
 //!   フィールドに対応させる
 //! - 対応表は `serk import rewrite-refs`（[`super::rewrite`]）が読む
 
-use std::path::Path;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::Context as _;
@@ -429,12 +431,45 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
 pub(crate) trait Op {
     /// `op <args>` を実行し、標準出力を返す。
     fn run(&self, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, OpError>;
+
+    /// 直前に呼んだプログラムの種類（止まるときの文を選ぶのに使う）。
+    fn flavor(&self) -> OpFlavor {
+        OpFlavor::Plain
+    }
+}
+
+/// 呼んだ `op` の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpFlavor {
+    /// WSL ではない。
+    Plain,
+    /// WSL で Linux の `op` を呼んだ。
+    WslLinux,
+    /// WSL で Windows の `op.exe` を呼んだ。
+    WslWindows,
+}
+
+impl OpFlavor {
+    fn of(program: &Path, wsl: bool) -> Self {
+        if !wsl {
+            Self::Plain
+        } else if program
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            Self::WslWindows
+        } else {
+            Self::WslLinux
+        }
+    }
 }
 
 #[derive(Debug)]
 pub(crate) enum OpError {
     /// `op` が見つからない。
     Missing,
+    /// `--op` で指定したプログラムが見つからない。
+    MissingAt(PathBuf),
     /// `op` が 0 以外で終わった。
     Failed(Option<i32>),
     /// 出力が上限を超えた。
@@ -443,13 +478,41 @@ pub(crate) enum OpError {
 }
 
 /// 実際の `op`。
-pub(crate) struct OpCli;
+pub(crate) struct OpCli {
+    /// `--op` で指定したプログラム。指定したら、ほかは呼ばない。
+    program: Option<PathBuf>,
+    wsl: bool,
+    flavor: Cell<OpFlavor>,
+}
+
+impl OpCli {
+    pub(crate) fn new(program: Option<&Path>, wsl: bool) -> Self {
+        Self {
+            program: program.map(Path::to_path_buf),
+            wsl,
+            flavor: Cell::new(OpFlavor::Plain),
+        }
+    }
+
+    /// 呼ぶプログラムの候補。先にあるものから試す。
+    fn candidates(&self) -> Vec<&Path> {
+        match &self.program {
+            Some(p) => vec![p],
+            // WSL では、Windows の 1Password アプリと連携できる `op.exe` を先にする。
+            None if self.wsl => vec![Path::new("op.exe"), Path::new("op")],
+            None => vec![Path::new("op"), Path::new("op.exe")],
+        }
+    }
+}
 
 impl Op for OpCli {
+    fn flavor(&self) -> OpFlavor {
+        self.flavor.get()
+    }
+
     fn run(&self, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, OpError> {
-        // WSL では、Windows の 1Password と連携する `op.exe` だけを入れていることがある。
         let mut child = None;
-        for program in ["op", "op.exe"] {
+        for program in self.candidates() {
             match Command::new(program)
                 .args(args)
                 .stdin(Stdio::null())
@@ -459,6 +522,7 @@ impl Op for OpCli {
                 .spawn()
             {
                 Ok(c) => {
+                    self.flavor.set(OpFlavor::of(program, self.wsl));
                     child = Some(c);
                     break;
                 }
@@ -466,7 +530,11 @@ impl Op for OpCli {
                 Err(e) => return Err(OpError::Io(e)),
             }
         }
-        let mut child = child.ok_or(OpError::Missing)?;
+        let mut child = match (child, &self.program) {
+            (Some(c), _) => c,
+            (None, Some(p)) => return Err(OpError::MissingAt(p.clone())),
+            (None, None) => return Err(OpError::Missing),
+        };
         let read = match child.stdout.take() {
             Some(mut out) => read_limited(&mut out, MAX_EXPORT),
             None => Err(OpError::Io(std::io::Error::other("標準出力を読めません"))),
@@ -516,6 +584,23 @@ const OP_MISSING: &str = "1Password CLI（op）が見つかりません。1Passw
 /// 流しているシェルと、利用者がサインインするシェルは違うことがある（エージェントは bash、利用者は fish など）ので、
 /// シェルを見て出し分けず、両方の書き方を出す。
 const OP_SIGNIN: &str = "1Password CLI（op）にサインインしてから、もう一度実行してください（bash・zsh：`eval $(op signin)`、fish：`eval (op signin)`）";
+/// WSL で Linux の `op` がサインインしていないときに、[`OP_SIGNIN`] に添える。
+const OP_WSL_HELLO: &str = "。Windows Hello（Windows の 1Password アプリとの連携）でサインインするなら、`--op` に Windows の op.exe のパスを渡してください（例：`--op '/mnt/c/Users/<ユーザー名>/AppData/Local/Microsoft/WinGet/Packages/AgileBits.1Password.CLI_<…>/op.exe'`）";
+/// WSL から呼んだ `op.exe` が失敗したとき。`op signin` を案内しても `op.exe` には効かないことがある。
+const OP_WINDOWS: &str = "op.exe（Windows の 1Password CLI）で保管庫を読めません。1Password アプリの 設定 → 開発者 で「1Password CLI と連携」をオンにし、承認の画面で承認してから、もう一度実行してください。WSL の `op` に手でサインインして使うなら、`--op \"$(command -v op)\"`（fish は `--op (command -v op)`）を付けてください";
+
+/// 保管庫の一覧を読めなかったとき（多くはサインインしていない）の文。
+fn signin_message(flavor: OpFlavor) -> String {
+    match flavor {
+        OpFlavor::Plain => OP_SIGNIN.to_owned(),
+        OpFlavor::WslLinux => format!("{OP_SIGNIN}{OP_WSL_HELLO}"),
+        OpFlavor::WslWindows => OP_WINDOWS.to_owned(),
+    }
+}
+
+fn missing_at(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!("--op で指定した {} がありません", path.display())
+}
 
 fn op_json<'a, T: Deserialize<'a>>(out: &'a [u8], what: &str) -> anyhow::Result<T> {
     serde_json::from_slice(out).map_err(|e| {
@@ -727,8 +812,7 @@ fn op_vaults(op: &dyn Op) -> anyhow::Result<Vec<SourceVault>> {
     let out = op
         .run(&["vault", "list", "--format", "json"])
         .map_err(|e| match e {
-            OpError::Missing => anyhow::anyhow!(OP_MISSING),
-            OpError::Failed(_) => anyhow::anyhow!(OP_SIGNIN),
+            OpError::Failed(_) => anyhow::anyhow!(signin_message(op.flavor())),
             other => op_error("op vault list", other),
         })?;
     let C(list): C<Vec<C<CliVault>>> = op_json(&out, "op vault list")?;
@@ -767,6 +851,7 @@ fn op_vaults(op: &dyn Op) -> anyhow::Result<Vec<SourceVault>> {
 fn op_error(what: &str, e: OpError) -> anyhow::Error {
     match e {
         OpError::Missing => anyhow::anyhow!(OP_MISSING),
+        OpError::MissingAt(path) => missing_at(&path),
         OpError::Failed(code) => match code {
             Some(c) => anyhow::anyhow!("{what} が失敗しました（終了コード {c}）"),
             None => anyhow::anyhow!("{what} が失敗しました"),
@@ -1789,12 +1874,13 @@ pub(crate) fn report_json(report: &Report, ref_map: Option<&Path>) -> serde_json
 pub fn onepassword(
     ctx: &Ctx,
     file: Option<&Path>,
+    op_program: Option<&Path>,
     list_only: bool,
     maps: &[VaultMap],
     ref_map: Option<&Path>,
     json: bool,
 ) -> anyhow::Result<()> {
-    let op = OpCli;
+    let op = OpCli::new(op_program, crate::agent::is_wsl());
     let source = match file {
         Some(path) => Source::File(path),
         None => Source::Op(&op),
@@ -1874,10 +1960,15 @@ pub(crate) mod fake {
     pub(crate) struct FakeOp {
         pub outputs: HashMap<String, Result<String, i32>>,
         pub missing: bool,
+        pub flavor: Option<OpFlavor>,
         pub calls: std::cell::RefCell<Vec<String>>,
     }
 
     impl Op for FakeOp {
+        fn flavor(&self) -> OpFlavor {
+            self.flavor.unwrap_or(OpFlavor::Plain)
+        }
+
         fn run(&self, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, OpError> {
             if self.missing {
                 return Err(OpError::Missing);
@@ -2032,6 +2123,72 @@ mod tests {
             }
         }
         plan
+    }
+
+    #[test]
+    fn wsl_prefers_op_exe() {
+        let (wsl, other) = (OpCli::new(None, true), OpCli::new(None, false));
+        assert_eq!(wsl.candidates(), [Path::new("op.exe"), Path::new("op")]);
+        assert_eq!(other.candidates(), [Path::new("op"), Path::new("op.exe")]);
+    }
+
+    #[test]
+    fn op_option_calls_only_that_program() {
+        let path = Path::new("/opt/example/op.exe");
+        for wsl in [true, false] {
+            assert_eq!(OpCli::new(Some(path), wsl).candidates(), [path]);
+        }
+    }
+
+    #[test]
+    fn missing_op_option_names_the_path() {
+        let dir = crate::testing::TempDir::new();
+        let path = dir.path().join("no-such-op");
+        let op = OpCli::new(Some(&path), false);
+        let err = list(&Source::Op(&op)).unwrap_err().to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("--op"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn op_option_runs_that_program() {
+        // 書き出した直後のスクリプトは、並列のテストでは実行できないことがある（ETXTBSY）ので、
+        // 引数をそのまま出す既存のプログラムを呼ぶ。
+        let op = OpCli::new(Some(Path::new("/bin/echo")), true);
+        let out = op.run(&["vault", "list"]).unwrap();
+        assert_eq!(out.as_slice(), b"vault list\n");
+        assert_eq!(op.flavor(), OpFlavor::WslLinux);
+    }
+
+    #[test]
+    fn flavor_follows_wsl_and_extension() {
+        let of = |p: &str, wsl| OpFlavor::of(Path::new(p), wsl);
+        assert_eq!(of("op", false), OpFlavor::Plain);
+        assert_eq!(of("op.exe", false), OpFlavor::Plain);
+        assert_eq!(of("op", true), OpFlavor::WslLinux);
+        assert_eq!(of("/mnt/c/example/OP.EXE", true), OpFlavor::WslWindows);
+    }
+
+    #[test]
+    fn signin_stop_message_depends_on_the_op() {
+        let message = |flavor| {
+            let op = FakeOp {
+                flavor: Some(flavor),
+                ..FakeOp::default()
+            };
+            list(&Source::Op(&op)).unwrap_err().to_string()
+        };
+        let plain = message(OpFlavor::Plain);
+        assert!(plain.contains("eval $(op signin)"), "{plain}");
+        assert!(!plain.contains("--op"), "{plain}");
+        let linux = message(OpFlavor::WslLinux);
+        assert!(linux.contains("eval (op signin)"), "{linux}");
+        assert!(linux.contains("Windows Hello"), "{linux}");
+        assert!(linux.contains("--op"), "{linux}");
+        let windows = message(OpFlavor::WslWindows);
+        assert!(windows.contains("1Password CLI と連携"), "{windows}");
+        assert!(!windows.contains("eval"), "{windows}");
     }
 
     #[test]

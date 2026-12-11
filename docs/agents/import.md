@@ -64,18 +64,27 @@ serk import rewrite-refs <ファイル>… --ref-map ~/serk-import/op-refs.tsv -
 mkdir -p -m 700 ~/serk-import && chmod 700 ~/serk-import
 ```
 
-   - 利用者が 1Password CLI（`op`）を使っているなら、`op` から直接読む。書き出しのファイルを作らずに済む。serk は `op` を探し、無ければ `op.exe` を呼ぶ（WSL で Windows の `op.exe` だけを入れているとき）
+   - 利用者が 1Password CLI（`op`）を使っているなら、`op` から直接読む。書き出しのファイルを作らずに済む。serk は PATH の `op`、無ければ `op.exe` を呼ぶ。WSL では `op.exe` を先に呼ぶ。`--op <パス>` を付けると、そのプログラムだけを呼ぶ
+   - **WSL のときは、先に利用者に聞く**：「Windows Hello（Windows の 1Password アプリとの連携）でサインインするか、手でサインインするか」
+     - **Windows Hello**：Windows の `op.exe` を使う。WSL の `op` はこの連携を使えない。利用者に、1Password アプリの 設定 → 開発者 →「1Password CLI と連携」がオンであることを確かめる。`op.exe` は次の順で探し、下の 2・4 のコマンドに `--op "<見つけたパス>"` を付ける。見つからなければ、Windows に 1Password CLI を入れてもらう
+
+       ```sh
+       command -v op.exe
+       ls /mnt/c/Users/*/AppData/Local/Microsoft/WinGet/Packages/AgileBits.1Password.CLI_*/op.exe   # PATH に無いとき（WinGet で入れた場合）
+       ```
+
+     - **手でサインイン**：WSL の `op` を使う。`op.exe` が PATH にあると serk はそちらを先に呼ぶので、下の 1 行の `serk import 1password` に `--op "$(command -v op)"`（fish は `--op (command -v op)`）を付ける
    - `op` のサインインは利用者が自分の端末で行う。エージェントは `op signin` を流さず、サインインのコマンドを代わりに入力しない。エージェントのシェルで `op` が使えるかは、サインインのしかたで決まる（1Password の文書「1Password app integration security」「Sign in manually」による）
-     - **1Password のデスクトップアプリと連携しているとき**（アプリの設定の「開発者」で「1Password CLI と連携」をオンにしている）：エージェントのシェルから `op` を呼ぶと、利用者の画面に承認（指紋、Windows Hello、OS のパスワード）が出る。承認は端末のセッションごとで、使わずに 10 分たつと切れる（長くても 12 時間）。下の 2 を流す前に、承認が出たら確かめて承認するよう利用者に伝える。Windows では、別のプロセスから流したコマンドは別に承認が要ると 1Password の文書にある。WSL から `op.exe` を呼んだときに、`op item get` のたびに承認が出るかは確かめていない。何度も出るようなら、1PUX に切り替える
+     - **1Password のデスクトップアプリと連携しているとき**（アプリの設定の「開発者」で「1Password CLI と連携」をオンにしている。WSL では上の Windows Hello）：エージェントのシェルから `op`（WSL では `op.exe`）を呼ぶと、利用者の画面に承認（指紋、Windows Hello、OS のパスワード）が出る。承認は端末のセッションごとで、使わずに 10 分たつと切れる（長くても 12 時間）。下の 2 を流す前に、承認が出たら確かめて承認するよう利用者に伝える。Windows では、別のプロセスから流したコマンドは別に承認が要ると 1Password の文書にある。WSL から `op.exe` を呼んだときに、`op item get` のたびに承認が出るかは確かめていない。何度も出るようなら、1PUX に切り替える
      - **`op signin` で手でサインインしているとき**：セッションは利用者のシェルの環境変数（`OP_SESSION` で始まるもの）にあり、エージェントのシェルには引き継がれない。下の 2 は「サインインしてから」と出て止まる。そのときは、サインインと下の 2・4 のコマンドをつないだ 1 行を組み立てて利用者に見せ、自分の端末で流して、出た JSON を貼ってもらう（値は出ない）。または 1PUX を使う
        - サインインの書き方はシェルで違う。利用者のログインシェル（`getent passwd "$USER" | cut -d: -f7`。エージェントのシェルとは違うことがある）を見て、合う方の 1 行だけを見せる。分からなければ両方を見せる
        - 4 の 1 行は、3 で決めた `--map` と `--ref-map` を埋めてから見せる。利用者にコマンドを書き足させない
 
 ```sh
-# bash・zsh
+# bash・zsh（WSL で op.exe が PATH にあるときは、`serk import 1password` に --op "$(command -v op)" を付ける）
 eval $(op signin) && serk import 1password --list --json
 eval $(op signin) && serk import 1password --map "Private=<Vault の ID>" --ref-map ~/serk-import/op-refs.tsv --json
-# fish
+# fish（同じく、--op (command -v op) を付ける）
 eval (op signin) && serk import 1password --list --json
 eval (op signin) && serk import 1password --map "Private=<Vault の ID>" --ref-map ~/serk-import/op-refs.tsv --json
 ```
