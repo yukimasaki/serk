@@ -599,7 +599,7 @@ pub async fn unlock(
     .bind(found.user_id)
     .fetch_one(&mut *tx)
     .await?;
-    let public_id = public_id.ok_or(ApiError::internal("public_id がありません"))?;
+    let public_id = public_id.ok_or_else(|| ApiError::internal("public_id がありません"))?;
     tx.commit().await?;
     Ok(SecretJsonResponse(UnlockResponse {
         tokens,

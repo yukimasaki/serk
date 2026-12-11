@@ -75,6 +75,7 @@ import {
   recoveryNoticeKey,
   parseAccount,
   parseItemOptions,
+  parseRecoveryNotice,
   parseRevocations,
   parseRevoked,
   parseSettings,
@@ -83,6 +84,7 @@ import {
   type ItemOptions,
   type RestrictableArea,
   type StoredAccount,
+  type StoredRecoveryNotice,
   type StoredSettings,
   type StoredUnlock,
   type PendingRevocation,
@@ -172,7 +174,12 @@ export function recoveryNotice(event: RecoveryEvent): string {
   return `${new Date(event.at).toLocaleString("ja-JP")} に${device}、復旧キーでマスターパスワードが再設定されました。`;
 }
 
-type RecoveryEvent = { at: number; device: string | null };
+type RecoveryEvent = Pick<StoredRecoveryNotice, "at" | "device">;
+type AccountRecoveryNotice = { key: string; event: StoredRecoveryNotice; pendingSave?: true };
+
+function recoveryId(notice: AccountRecoveryNotice): string {
+  return JSON.stringify([notice.key, notice.event.at]);
+}
 
 /** `GET /account` の `recovery_used_at`・`recovery_used_device`（WebUI と同じ確かめ）。 */
 function recoveryEventOf(info: AccountInfo | null): RecoveryEvent | undefined {
@@ -368,6 +375,8 @@ export class Controller {
   private selecting: Selecting | null = null;
   private approving: Approving | null = null;
   private notices: string[] = [];
+  private recovery: AccountRecoveryNotice | null = null;
+  private recoveryRetry: Promise<void> | null = null;
   /** ロック・ログアウト・選び直しのたびに進める。途中の処理は、進んでいたら結果を捨てる。 */
   private epoch = 0;
   private queue: Promise<unknown> = Promise.resolve();
@@ -433,6 +442,7 @@ export class Controller {
     // つなぐ形なら、ホストを起こしておく（Port を開いておくと、service worker が止められない。状態は後で届く）
     if (this.account?.agent) void this.agentLink()?.open();
     if (this.account) {
+      this.recovery = await this.loadRecoveryNotice(this.account);
       await this.openKnown(this.account);
       this.api = this.makeApi(this.account);
     }
@@ -534,6 +544,7 @@ export class Controller {
     try {
       switch (req.type) {
         case "getState":
+          this.retryRecoveryNotice();
           if (this.keyring && this.pendingSyncs === 0 && this.platform.now() - this.lastSyncAt >= SYNC_INTERVAL_MS) {
             this.requestSync();
           } else if (this.status() === "locked" && this.pendingSyncs === 0) {
@@ -541,6 +552,10 @@ export class Controller {
             await this.checkSession();
           }
           break;
+        case "acknowledgeRecoveryNotice": {
+          const acknowledgedRecoveryNotice = await this.enqueue(() => this.acknowledgeRecoveryNotice(req.id));
+          return { ok: true, view: this.view(), acknowledgedRecoveryNotice };
+        }
         case "login":
           await this.enqueue(() => this.login(req));
           break;
@@ -698,6 +713,8 @@ export class Controller {
     this.check(epoch);
     const ids = status.extensionVaults.filter((id) => onServer.has(id)).slice(0, MAX_SCOPE_VAULTS);
     if (ids.length === 0) throw new UserError(AGENT_NO_VAULT);
+    const recovery = await this.loadRecoveryNotice(base, this.recoveryForLogin(base));
+    this.check(epoch);
     const issued = await api.issueExtensionSession(ids, this.platform.deviceName, same ? same.sessionId : null);
     void this.discardSession(base.serverUrl, api, fullTokens.current, false);
     const account: StoredAccount = {
@@ -715,8 +732,7 @@ export class Controller {
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
     this.notices = [];
-    this.adoptAccount(account, known, { accessToken: issued.access_token, refreshToken: issued.refresh_token });
-    await this.noticeRecovery(account);
+    this.adoptAccount(account, known, { accessToken: issued.access_token, refreshToken: issued.refresh_token }, recovery);
     if (!same && prev !== null) {
       await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
     }
@@ -984,6 +1000,7 @@ export class Controller {
           }))
         : [];
     const approving = this.approving;
+    const recovery = this.currentRecoveryNotice();
     return {
       status: this.status(),
       approval: approving
@@ -1003,6 +1020,7 @@ export class Controller {
       vaults,
       items,
       notices: [...this.notices],
+      recoveryNotice: recovery ? { id: recoveryId(recovery), text: recoveryNotice(recovery.event) } : null,
       syncing: this.pendingSyncs > 0,
       matches: this.keyring ? this.autofill.matches() : [],
       agent: account?.agent ? (this.link?.connected ? "connected" : "disconnected") : null,
@@ -1456,6 +1474,8 @@ export class Controller {
     const same = sameAccount(prev, sel.account);
     // 同じアカウントの古い拡張用のセッションは、発行と同じトランザクションでサーバが失効させる。
     // 201 が返るまで、新しい範囲の鍵を使い始めない。
+    const recovery = await this.loadRecoveryNotice(sel.account, this.recoveryForLogin(sel.account));
+    if (this.selecting !== sel || epoch !== this.epoch) return;
     const issued = await sel.api.issueExtensionSession(ids, this.platform.deviceName, same ? same.sessionId : null);
     // 普通のセッションは、すぐにログアウトして捨てる。
     void this.discardSession(sel.account.serverUrl, sel.api, sel.fullTokens.current, false);
@@ -1479,7 +1499,7 @@ export class Controller {
         this.platform.clearLockSchedule();
         await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
       }
-      this.adoptAccount(account, sel.known, tokens);
+      this.adoptAccount(account, sel.known, tokens, recovery);
       await this.saveAccount();
       if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
       return;
@@ -1502,8 +1522,7 @@ export class Controller {
       this.vaultStates.set(id, "ok");
     }
     this.notices = [];
-    this.adoptAccount(account, sel.known, tokens);
-    await this.noticeRecovery(account);
+    this.adoptAccount(account, sel.known, tokens, recovery);
     // 別のアカウントに切り替えた。古いアカウントの拡張用のセッションは、そのアカウントで失効させる。
     if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
 
@@ -1515,8 +1534,9 @@ export class Controller {
   }
 
   /** アカウント・その基準・拡張用のセッションのクライアントを入れ替える（await を挟まない）。 */
-  private adoptAccount(account: StoredAccount, known: OpenedKnown, tokens: SessionTokens): void {
+  private adoptAccount(account: StoredAccount, known: OpenedKnown, tokens: SessionTokens, recovery: AccountRecoveryNotice | null): void {
     this.account = account;
+    this.recovery = recovery;
     void this.platform.local.remove([LOCAL_REVOKED]);
     if (known.key !== this.knownKeyName) {
       this.known = known.known;
@@ -1819,6 +1839,7 @@ export class Controller {
     // 先に手元から外す（このあとのトークンの書き込み・期限切れの処理が、アカウントを書き戻さないように）。
     this.api = null;
     this.account = null;
+    this.recovery = null;
     api?.clearTokens();
     await this.persisting.catch(() => undefined);
     const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
@@ -2061,21 +2082,66 @@ export class Controller {
     return run.catch(() => undefined);
   }
 
-  /**
-   * ログインを終えたときに、まだこの拡張で知らせていない、復旧キーでの再設定を知らせる（ADR 0018 の 6）。
-   * 常駐エージェントにつなぐ形でも、解錠を待たずにここで知らせる。
-   */
-  private async noticeRecovery(account: StoredAccount): Promise<void> {
+  private recoveryForLogin(account: Pick<StoredAccount, "serverUrl" | "accountId">): RecoveryEvent | undefined {
     const pending = this.pendingRecord;
-    const event = pending?.recovery;
-    if (!pending || !event || pending.serverUrl !== account.serverUrl || pending.accountId !== account.accountId) return;
-    pending.recovery = undefined;
-    const key = recoveryNoticeKey(pending.serverUrl, pending.accountId);
-    const got = await this.platform.local.get([key]);
-    const seen = got[key];
-    if (typeof seen === "number" && seen >= event.at) return;
-    this.addNotice(recoveryNotice(event));
-    await this.platform.local.set({ [key]: event.at });
+    if (pending?.serverUrl === account.serverUrl && pending.accountId === account.accountId) return pending.recovery;
+  }
+
+  /** 新しいセッションを保存する前に通知を保存し、途中で worker が止まっても持ち越す。 */
+  private async loadRecoveryNotice(account: Pick<StoredAccount, "serverUrl" | "accountId">, event?: RecoveryEvent): Promise<AccountRecoveryNotice | null> {
+    if (!account.accountId) return null;
+    const key = recoveryNoticeKey(account.serverUrl, account.accountId);
+    const pending = this.currentRecoveryNotice();
+    const candidate = pending?.pendingSave && pending.key === key && (!event || event.at < pending.event.at)
+      ? pending.event
+      : event;
+    const got = await this.platform.local.get([key]).catch(() => null);
+    const saved = got?.[key];
+    const previous = parseRecoveryNotice(saved);
+    if (candidate && (!previous || previous.at < candidate.at || (typeof saved === "number" && saved === candidate.at))) {
+      const unread = { ...candidate, acknowledged: false };
+      // 通知だけを保存できなくてもログインは続け、未読のまま保持する。
+      const persisted = got !== null && (await this.platform.local.set({ [key]: unread }).then(() => true, () => false));
+      return persisted ? { key, event: unread } : { key, event: unread, pendingSave: true };
+    }
+    return previous && !previous.acknowledged ? { key, event: previous } : null;
+  }
+
+  private retryRecoveryNotice(): void {
+    if (!this.currentRecoveryNotice()?.pendingSave || this.recoveryRetry) return;
+    this.recoveryRetry = this.enqueue(async () => {
+      const account = this.account;
+      const pending = this.currentRecoveryNotice();
+      if (!account || !pending?.pendingSave) return;
+      const saved = await this.loadRecoveryNotice(account, pending.event);
+      if (this.currentRecoveryNotice() === pending) this.recovery = saved;
+    }).catch(() => undefined).finally(() => { this.recoveryRetry = null; });
+  }
+
+  private currentRecoveryNotice(): AccountRecoveryNotice | null {
+    const { account, recovery } = this;
+    return account?.accountId && recovery?.key === recoveryNoticeKey(account.serverUrl, account.accountId)
+      ? recovery : null;
+  }
+
+  private async acknowledgeRecoveryNotice(id: string): Promise<boolean> {
+    const notice = this.currentRecoveryNotice();
+    // 古いポップアップから届いても、別のアカウントや次の通知を既読にしない。
+    if (!notice || recoveryId(notice) !== id) return false;
+    // ログイン途中で止まった場合、メモリの通知より保存済みの通知が新しいことがある。
+    const got = await this.platform.local.get([notice.key]);
+    const saved = parseRecoveryNotice(got[notice.key]);
+    if (this.currentRecoveryNotice() !== notice) return false;
+    if (saved && (saved.at > notice.event.at || (saved.at === notice.event.at && saved.acknowledged))) {
+      this.recovery = saved.acknowledged ? null : { key: notice.key, event: saved };
+      return saved.at === notice.event.at;
+    }
+    if (!notice.pendingSave && saved?.at !== notice.event.at) return false;
+    await this.platform.local.set({
+      [notice.key]: { at: notice.event.at, device: null, acknowledged: true } satisfies StoredRecoveryNotice,
+    });
+    if (this.recovery === notice) this.recovery = null;
+    return true;
   }
 
   private addNotice(text: string): void {

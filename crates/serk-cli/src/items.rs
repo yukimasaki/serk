@@ -15,6 +15,7 @@ use serk_core::{Field, FieldType, ItemPayload, Section};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::api::ItemDto;
+use crate::keys::{AgentKeys, Keys};
 use crate::session::{self, Ctx};
 use crate::state::{Account, CachedVault, Verified};
 use crate::store::{Found, Store, find_field};
@@ -543,38 +544,88 @@ pub fn vault_edit(
     if let Some(n) = new_name {
         ensure_vault_name_free(&store, n, Some(&v.id))?;
     }
-    // エージェントの方式では、Vault への書き込みとして承認させる（拒否されたら送らない）。
-    store.keys().authorize_new_vault(&v.id)?;
-    let cache = store.cache.clone();
-    drop(store);
-    let current = session::master_key(ctx, &mut account, &cache)?;
-    let key = crate::keys::open_vault_key_any(Some(&ctx.home), &current.masters, &v)?;
-    let mut meta = crate::keys::decrypt_vault_meta(&key, &v)?;
+    enum EditKey {
+        Local(serk_core::SymmetricKey),
+        Agent(Box<AgentKeys>),
+    }
+    let mut key = if account.mode == crate::state::Mode::Keyring {
+        let cache = store.cache.clone();
+        drop(store);
+        let current = session::master_key(ctx, &mut account, &cache)?;
+        EditKey::Local(crate::keys::open_vault_key_any(
+            Some(&ctx.home),
+            &current.masters,
+            &v,
+        )?)
+    } else {
+        let Keys::Agent(agent) = store.into_keys() else {
+            anyhow::bail!("エージェントの鍵を取り出せません");
+        };
+        EditKey::Agent(agent)
+    };
+    let mut meta = match &mut key {
+        EditKey::Local(key) => crate::keys::decrypt_vault_meta(key, &v)?,
+        EditKey::Agent(agent) => agent.decrypt_vault_metadata(&v)?,
+    };
     let mark_changed = sensitive.is_some_and(|s| s != meta.sensitive);
-    if new_name.is_none_or(|n| n == meta.name) && !mark_changed {
+    let changed = new_name.is_some_and(|n| n != meta.name) || mark_changed;
+    let updated = if changed {
+        if let Some(n) = new_name {
+            n.clone_into(&mut meta.name);
+        }
+        if let Some(s) = sensitive {
+            meta.sensitive = s;
+        }
+        // エージェントによる暗号化の時点で、対象 Vault への書き込みの承認を求める。
+        let env = match &mut key {
+            EditKey::Local(key) => serk_core::encrypt_vault_metadata(key, &v.id, &meta)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .to_string(),
+            EditKey::Agent(agent) => agent.encrypt_vault_metadata(&v, &meta)?,
+        };
+        let updated = CachedVault::from(session::with_api(&ctx.home, &account, |api| {
+            api.update_vault(&v.id, v.version, &env, v.key_epoch)
+        })
+        .context("Vault を更新できません（ほかの端末で変更されていれば、`serk sync` のあとにやり直してください）")?);
+        if matches!(key, EditKey::Agent(_)) {
+            anyhow::ensure!(
+                updated.id == v.id
+                    && updated.generation == v.generation
+                    && updated.key_epoch == v.key_epoch
+                    && updated.version > v.version
+                    && updated.encrypted_metadata == env,
+                "Vault の更新結果を確認できませんでした。`serk sync` で確かめてください"
+            );
+        }
+        after_write(ctx, &account);
+        updated
+    } else {
+        v
+    };
+    // サーバ側は更新できても端末の控えは保存できないことがある。同じ編集を ID でやり直せば
+    // サーバへの書き込みは繰り返さず、控えだけを更新できる。
+    if let EditKey::Agent(agent) = &mut key {
+        let remembered = agent
+            .remember_vault_metadata(&ctx.home, &account, &updated, &meta)
+            .with_context(|| {
+                format!(
+                    "サーバには変更が反映されていますが、この端末に名前と高機密の印を保存できませんでした。Vault ID {} で同じ編集をやり直してください",
+                    updated.id
+                )
+            });
+        if remembered.is_err() && mark_changed {
+            policy_hint();
+        }
+        remembered?;
+    }
+    if !changed {
         println!("変更はありません。");
         return Ok(());
     }
-    if let Some(n) = new_name {
-        n.clone_into(&mut meta.name);
-    }
-    if let Some(s) = sensitive {
-        meta.sensitive = s;
-    }
-    let env = serk_core::encrypt_vault_metadata(&key, &v.id, &meta)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    session::with_api(&ctx.home, &account, |api| {
-        api.update_vault(&v.id, v.version, &env.to_string(), v.key_epoch)
-    })
-    .context("Vault を更新できません（ほかの端末で変更されていれば、`serk sync` のあとにやり直してください）")?;
-    after_write(ctx, &account);
-    // エージェントの方式では、名前の一覧と印を控え直す（変えた Vault の名前と印を出せるように）。
-    let cache = ctx.home.load_cache()?;
-    session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)?;
     println!(
         "Vault を更新しました: {}（{}）{}",
         meta.name,
-        v.id,
+        updated.id,
         if meta.sensitive { "。高機密" } else { "" }
     );
     if mark_changed {

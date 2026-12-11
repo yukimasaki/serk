@@ -16,6 +16,9 @@ import { TextField } from "@/components/m3e/text-field";
 import { FIELD_TYPES, ITEM_KINDS, isUntouched, sectionsForKind, type Field, type ItemPayload } from "../vault/types";
 import { CloseIcon, PlusIcon, TrashIcon } from "./icons";
 
+// CLI のインポート（MAX_TAG_LENGTH）と同じく、Unicode のコードポイントで数える。
+const MAX_TAG_LENGTH = 80;
+
 /** 入力中のタグを足す（空や重複は足さない）。 */
 function withTag(tags: string[], input: string): string[] {
   const tag = input.trim();
@@ -91,6 +94,8 @@ export function ItemEditor({
   const sections = useFieldArray({ control, name: "sections" });
   // タグは 1 つずつ扱う（区切り文字で分割しないので、カンマを含むタグもそのまま残る）。
   const [tagInput, setTagInput] = useState("");
+  const tagTooLong = [...tagInput.trim()].length > MAX_TAG_LENGTH;
+  const tagInputRef = useRef<HTMLInputElement>(null);
   const headingId = useId();
   const tagsId = useId();
   const tags = useWatch({ control, name: "tags" });
@@ -135,7 +140,19 @@ export function ItemEditor({
   });
 
   return (
-    <form className="@container flex min-h-full flex-col" onSubmit={submit} noValidate aria-labelledby={headingId}>
+    <form
+      className="@container flex min-h-full flex-col"
+      onSubmit={(e) => {
+        if (tagTooLong) {
+          e.preventDefault();
+          tagInputRef.current?.focus();
+          return;
+        }
+        void submit(e);
+      }}
+      noValidate
+      aria-labelledby={headingId}
+    >
       <div className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 bg-surface px-3">
         <h2 id={headingId} className="min-w-0 flex-1 truncate px-1 text-title-large">
           {title}
@@ -253,9 +270,11 @@ export function ItemEditor({
               {tags.map((tag) => (
                 <li
                   key={tag}
-                  className="flex h-8 items-center gap-1 rounded-sm bg-secondary-container pr-1 pl-3 text-label-large text-on-secondary-container"
+                  className="flex h-8 max-w-full items-center gap-1 rounded-sm bg-secondary-container pr-1 pl-3 text-label-large text-on-secondary-container"
                 >
-                  {tag}
+                  <span className="truncate" title={tag}>
+                    {tag}
+                  </span>
                   <Button
                     type="button"
                     variant="ghost"
@@ -275,16 +294,20 @@ export function ItemEditor({
             </ul>
           )}
           <TextField
+            ref={tagInputRef}
             id={tagsId}
             label="タグ"
             placeholder="Enter で追加"
+            error={tagTooLong}
+            errorText={`タグは ${MAX_TAG_LENGTH} 文字以内で入力してください`}
             autoComplete="off"
             spellCheck={false}
             value={tagInput}
             onChange={(e) => setTagInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+              if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
               e.preventDefault();
+              if (tagTooLong) return;
               setValue("tags", withTag(getValues("tags"), tagInput));
               setTagInput("");
             }}
