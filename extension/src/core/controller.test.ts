@@ -291,7 +291,7 @@ describe("公開鍵ラップの Vault", () => {
     await c.lock(null);
     server.vaults.get(loginVault().id)!.recipient_key_generation = 2;
     const rejected = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
-    expect(rejected.ok).toBe(false);
+    expect(rejected).toMatchObject({ ok: false, error: "ログインし直してください。" });
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
   });
 

@@ -259,8 +259,10 @@ fn open_public_wrapped_vault(
         verify_public_key,
     };
 
-    let state = masters
-        .account_encryption()
+    let state = vault
+        .account_encryption
+        .as_deref()
+        .filter(|state| masters.account_id() == Some(state.account_id.as_str()))
         .context("公開鍵レコードを確認できません")?;
     let recipient = state
         .recipient_for(vault)
@@ -794,6 +796,7 @@ mod tests {
                 sync_cursor: 1,
                 account_key_id: None,
                 wrapping: Default::default(),
+                account_encryption: None,
             },
             vk,
         )
@@ -811,6 +814,7 @@ mod tests {
             sync_cursor: 1,
             account_key_id: None,
             wrapping: Default::default(),
+            account_encryption: None,
         };
         let long = "x".repeat(128);
         let a = vault_key_id("0123456789ab", &cv(&long, 1, 1));

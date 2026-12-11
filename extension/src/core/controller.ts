@@ -1477,6 +1477,7 @@ export class Controller {
       const epochs = new Map<string, number>();
       const publicWraps = new Map<string, string>();
       let failed = 0;
+      let failedPublicWrap = false;
       for (const id of account.vaultIds) {
         let v: ServerVault;
         try {
@@ -1495,6 +1496,7 @@ export class Controller {
         }
         if (!openVault(temp, known, v, account.accountId, account.accountEncryption)) {
           failed += 1;
+          if (!isSymmetricVaultWrap(v)) failedPublicWrap = true;
           states.set(id, "needsUnlock");
           continue;
         }
@@ -1505,6 +1507,7 @@ export class Controller {
         names.set(id, decryptLabel(temp, v));
       }
       // すべての Vault の鍵が開けなかった（どれも同じ Master Key、版 2 では同じ Account Key で包んである）。
+      if (epochs.size === 0 && failedPublicWrap) throw new UserError("ログインし直してください。");
       if (epochs.size === 0 && failed > 0) throw new UserError(WRONG_PASSWORD);
       // パスワードを確かめられる Vault が 1 つも無い（どれも削除されたか、巻き戻されている）。
       if (epochs.size === 0) throw new UserError(NO_VAULT);

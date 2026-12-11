@@ -1958,6 +1958,14 @@ export class VaultSession {
    * なるように、Vault Key の開き直しと復号を Worker で済ませてから、当てる関数を返す。
    */
   private async preparePage(keyring: RemoteKeyring, page: SyncPage): Promise<Prepared> {
+    let encryptionRequest: Promise<AccountEncryptionState> | undefined;
+    const loadEncryption = () => encryptionRequest ??= this.api.accountEncryptionKey();
+    // 取得に失敗したページは、Vault やカーソルを変える前に止めて次の同期で再試行する。
+    if (page.vaults.some((v) => v.key_wrap_kind === "hpke"
+      && publicVaultRecipient(v, this.accountId, this.accountEncryption) === null)) {
+      await loadEncryption();
+      if (this.keyring !== keyring) return () => undefined;
+    }
     const deletedVaults = new Set(page.deleted.filter((d) => d.item_id === null).map((d) => d.vault_id));
     const deletedItems = new Set(
       page.deleted.filter((d) => d.item_id !== null).map((d) => itemKey(d.vault_id, d.item_id!)),
@@ -1992,8 +2000,6 @@ export class VaultSession {
     const redecrypt = new Set<string>();
     // このページで照らす Vault と、削除された Vault（鍵は上で捨てた）は、あとの `revokeStale` で照らさない。
     const inPageVaults = new Set([...page.vaults.map((v) => v.id), ...deletedVaults]);
-    let encryptionRequest: Promise<AccountEncryptionState> | undefined;
-    const loadEncryption = () => encryptionRequest ??= this.api.accountEncryptionKey();
     for (const v of page.vaults) {
       const prev = prevVault(v.id);
       if (prev && prev.server.sync_cursor > v.sync_cursor) continue;
@@ -2188,14 +2194,12 @@ export class VaultSession {
     let state = this.accountEncryption;
     let recipient = publicVaultRecipient(v, this.accountId, state);
     if (!isSymmetricVaultWrap(v) && recipient === null) {
-      try {
+      if (v.key_wrap_kind === "hpke") {
         state = await loadEncryption();
         if (this.accountEncryption !== null && state.last_generation < this.accountEncryption.last_generation) {
           state = null;
         }
         recipient = publicVaultRecipient(v, this.accountId, state);
-      } catch {
-        state = null;
       }
       if (this.keyring !== keyring) return false;
       if (recipient === null) {

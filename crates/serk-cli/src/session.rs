@@ -32,7 +32,7 @@ use crate::state::{
     Account, AgentConfig, Cache, Home, KdfCandidate, KdfDto, KnownMasterKdf, MasterKdfDto, Mode,
     StoredVault,
 };
-use crate::sync::{SyncOutcome, sync};
+use crate::sync::SyncOutcome;
 
 /// 解錠の既定の有効時間（秒）。
 pub const DEFAULT_UNLOCK_SECS: u64 = 15 * 60;
@@ -174,24 +174,17 @@ fn sync_locked(
     let mut cache = home.load_cache()?;
     let mut known = home.load_known()?;
     note_legacy_agent_digests(home, &cache);
-    let outcome = match budget {
-        None => with_api(home, account, |api| sync(api, &mut cache, &mut known))?,
-        Some(budget) => {
-            let deadline = std::time::Instant::now() + budget;
-            with_api_on(
-                home,
-                &Client::with_timeout(&account.server, budget),
-                |api| crate::sync::sync_until(api, &mut cache, &mut known, Some(deadline)),
-            )?
-        }
-    };
+    let deadline = budget.map(|limit| std::time::Instant::now() + limit);
+    let outcome = with_sync_budget(home, account, deadline, |api| {
+        crate::sync::sync_until(api, &mut cache, &mut known, deadline)
+    })?;
     // 新しい世代のラップを含むキャッシュは、その世代のパラメータを `account.json` に残してから
     // 保存する（取れなければ前のキャッシュのまま残し、開けなくならないようにする）。
     if let Some(generation) = outcome.master_key_generation {
         take_new_generation(home, account, generation, verify)?;
     }
     take_new_account_keys(home, account, &cache)?;
-    take_account_encryption_key(home, account, &cache)?;
+    take_account_encryption_key(home, account, &mut cache, deadline)?;
     home.save_known(&known)?;
     home.save_cache(&cache)?;
     if let Some(generation) = outcome.master_key_generation {
@@ -338,11 +331,29 @@ fn take_new_account_keys(home: &Home, account: &Account, cache: &Cache) -> anyho
     Ok(())
 }
 
-/// 公開鍵で包んだ Vault と、復号に要る封印済みの鍵レコードを同じ同期で取り込む。
+/// 同期の残り時間で API を呼ぶ。時間制限の無い同期は従来のクライアントを使う。
+fn with_sync_budget<T>(
+    home: &Home,
+    account: &Account,
+    deadline: Option<std::time::Instant>,
+    f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
+) -> anyhow::Result<T> {
+    let Some(deadline) = deadline else {
+        return with_api(home, account, f);
+    };
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(ApiError::Deadline)?;
+    with_api_on(home, &Client::with_timeout(&account.server, remaining), f)
+}
+
+/// 公開鍵で包んだ Vault と、復号に要る封印済みの鍵レコードを同じキャッシュで保存する。
 fn take_account_encryption_key(
     home: &Home,
     account: &Account,
-    cache: &Cache,
+    cache: &mut Cache,
+    deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<()> {
     let mut vaults = cache
         .vaults
@@ -350,30 +361,41 @@ fn take_account_encryption_key(
         .filter(|v| !v.wrapping.is_symmetric())
         .peekable();
     if vaults.peek().is_none() {
+        cache.account_encryption = None;
         return Ok(());
     }
     let disk = home.account()?;
-    if disk.account_id.is_none() {
-        crate::account::track_account_id(home, false)?;
-    }
-    let disk = home.account()?;
-    let account_id = disk
-        .account_id
-        .as_deref()
-        .context("アカウント ID を確認できません")?;
-    let matches = |state: &crate::state::AccountEncryptionState| {
-        state.account_id == account_id && vaults.clone().all(|v| state.recipient_for(v).is_some())
+    anyhow::ensure!(
+        disk.tag == account.tag && disk.server == account.server,
+        "アカウントが切り替わりました"
+    );
+    let account_id = match disk.account_id {
+        Some(id) => id,
+        None => {
+            let info = with_sync_budget(home, account, deadline, |api| api.account())?;
+            home.update_master_kdf(|current| {
+                anyhow::ensure!(
+                    current.tag == account.tag
+                        && current.server == account.server
+                        && current
+                            .account_id
+                            .as_ref()
+                            .is_none_or(|id| id == &info.account_id),
+                    "アカウントが切り替わりました"
+                );
+                current.account_id = Some(info.account_id.clone());
+                Ok(())
+            })?;
+            info.account_id
+        }
     };
-    let state = with_api(home, account, |api| api.account_encryption())?;
-    anyhow::ensure!(matches(&state), "公開鍵ラップの受取先を確認できません");
-    home.update_master_kdf(|current| {
-        anyhow::ensure!(
-            current.account_id.as_deref() == Some(account_id),
-            "アカウント ID が変わりました"
-        );
-        current.account_encryption = Some(state);
-        Ok(())
-    })?;
+    let state = with_sync_budget(home, account, deadline, |api| api.account_encryption())?;
+    anyhow::ensure!(
+        state.account_id == account_id && vaults.all(|v| state.recipient_for(v).is_some()),
+        "公開鍵ラップの受取先を確認できません"
+    );
+    cache.account_encryption = Some(state);
+    cache.attach_account_encryption();
     Ok(())
 }
 
@@ -861,7 +883,6 @@ pub(crate) fn finish_login(
         kdf_candidate: None,
         policy_marks: None,
         account_id: None,
-        account_encryption: None,
         finalizing_account_key_id: None,
         discarded_account_key_ids: Default::default(),
     };

@@ -128,6 +128,7 @@ impl From<VaultDto> for CachedVault {
             sync_cursor: v.sync_cursor,
             account_key_id: v.account_key_id,
             wrapping: v.wrapping,
+            account_encryption: None,
         }
     }
 }

@@ -145,9 +145,6 @@ impl Home {
                 if account.account_id.is_none() {
                     account.account_id.clone_from(&disk.account_id);
                 }
-                if disk.account_id == account.account_id {
-                    account.account_encryption = disk.account_encryption;
-                }
                 // 作り直しの確定の控えは、[`Home::update_master_kdf`] でだけ変える。
                 account.finalizing_account_key_id = disk.finalizing_account_key_id;
                 // 捨てた Account Key の ID は、手元の写しが古くても消さない。
@@ -181,7 +178,9 @@ impl Home {
     }
 
     pub fn load_cache(&self) -> anyhow::Result<Cache> {
-        Ok(self.read(CACHE)?.unwrap_or_default())
+        let mut cache: Cache = self.read(CACHE)?.unwrap_or_default();
+        cache.attach_account_encryption();
+        Ok(cache)
     }
 
     pub fn save_cache(&self, cache: &Cache) -> anyhow::Result<()> {
@@ -609,9 +608,6 @@ pub struct Account {
     /// したときに控え、違う ID が返ったら同期を止める。`GET /account` の無いサーバでは `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
-    /// 公開鍵と封印済み秘密鍵。同期した Vault をオフラインでも開くために控える。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_encryption: Option<AccountEncryptionState>,
     /// Account Key の作り直し（ADR 0019）で、確定を送った保留の Account Key の ID。確定の応答も、その
     /// あとの状態の取り直しも届かなかったとき、次の実行でこの ID が今の Account Key なら、作り直しを
     /// 始め直さずに、同期と手元の鍵の更新だけを済ませる。
@@ -984,6 +980,8 @@ pub struct CachedVault {
     pub account_key_id: Option<String>,
     #[serde(flatten)]
     pub wrapping: VaultWrapping,
+    #[serde(skip)]
+    pub(crate) account_encryption: Option<std::sync::Arc<AccountEncryptionState>>,
 }
 
 /// Vault Key の公開鍵ラップの識別情報。従来のサーバとキャッシュにはこの欄が無い。
@@ -1060,6 +1058,9 @@ pub struct Cache {
     /// 同期を終えた時刻（ミリ秒）。
     #[serde(default)]
     pub synced_at: Option<i64>,
+    /// 公開鍵レコードは Vault・カーソルと同じファイルに保存する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_encryption: Option<AccountEncryptionState>,
     pub vaults: BTreeMap<String, CachedVault>,
     /// Vault の ID ごとのアイテム。
     pub items: BTreeMap<String, BTreeMap<String, CachedItem>>,
@@ -1170,6 +1171,17 @@ impl KnownRevisions {
 }
 
 impl Cache {
+    pub(crate) fn attach_account_encryption(&mut self) {
+        let record = self.account_encryption.clone().map(std::sync::Arc::new);
+        for vault in self.vaults.values_mut() {
+            vault.account_encryption = if vault.wrapping.is_symmetric() {
+                None
+            } else {
+                record.clone()
+            };
+        }
+    }
+
     pub fn item(&self, vault_id: &str, item_id: &str) -> Option<&CachedItem> {
         self.items.get(vault_id)?.get(item_id)
     }
@@ -1271,6 +1283,7 @@ mod tests {
             sync_cursor: version,
             account_key_id: None,
             wrapping: Default::default(),
+            account_encryption: None,
         };
         let mut cache = Cache::default();
         for x in [

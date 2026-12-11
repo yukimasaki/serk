@@ -93,6 +93,28 @@ describe("鍵の階層の版 2", () => {
     }
   });
 
+  it("公開鍵レコード取得が一時的に失敗したページを次の同期で再試行する", async () => {
+    server.accountApi = true;
+    const { secretKey, vaultId, itemId } = await v2Account();
+    const api = new ApiClient();
+    const session = await VaultSession.login(api, EMAIL, PASSWORD, secretKey);
+    await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId);
+    const vault = server.vaults.get(vaultId)!;
+    vault.sync_cursor = ++server.seq;
+    const newCursor = vault.sync_cursor;
+    const read = vi.spyOn(api, "accountEncryptionKey").mockRejectedValueOnce(new Error("temporary"));
+    await expect(session.sync()).rejects.toThrow("temporary");
+    await session.sync();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    const syncRequests = server.requests.filter((r) => r.path.startsWith("/api/v1/sync?"));
+    // 鍵レコードの再試行だけでなく、まだ適用していないページから同期する。
+    expect(syncRequests.at(-1)?.path).toBe(syncRequests.at(-2)?.path);
+    const retryUrl = new URL(syncRequests.at(-1)!.path, "https://example.com");
+    expect(retryUrl.searchParams.get("since")).not.toBe(String(newCursor));
+    await session.logout();
+  });
+
   it("Vault の作成とローテーションの開始に、版 2 と Account Key の ID を付け、世代は付けない", async () => {
     const { secretKey, vaultId, itemId, accountKeyId } = await v2Account();
     const session = await login(secretKey);

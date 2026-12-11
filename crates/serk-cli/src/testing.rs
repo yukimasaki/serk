@@ -332,7 +332,6 @@ impl Fixture {
             kdf_candidate: None,
             policy_marks: None,
             account_id: None,
-            account_encryption: None,
             finalizing_account_key_id: None,
             discarded_account_key_ids: Default::default(),
         };

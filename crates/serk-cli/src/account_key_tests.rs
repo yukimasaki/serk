@@ -1167,10 +1167,11 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
     assert!(local.vault_name(&stale).is_err());
     assert!(!crate::state::StoredVault::of(vault).same_key(&stale));
 
-    let mut wrong = synced.clone();
+    let mut wrong = cache.clone();
     wrong.account_encryption.as_mut().unwrap().account_id = "other-account".to_owned();
-    assert!(crate::keys::open_vault_key_any(None, &load(&wrong), vault).is_err());
-    let mut wrong = synced.clone();
+    wrong.attach_account_encryption();
+    assert!(crate::keys::open_vault_key_any(None, &load(&synced), &wrong.vaults[&public]).is_err());
+    let mut wrong = cache.clone();
     wrong
         .account_encryption
         .as_mut()
@@ -1179,7 +1180,8 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
         .as_mut()
         .unwrap()
         .public_key_mac = "wrong-mac".into();
-    assert!(crate::keys::open_vault_key_any(None, &load(&wrong), vault).is_err());
+    wrong.attach_account_encryption();
+    assert!(crate::keys::open_vault_key_any(None, &load(&synced), &wrong.vaults[&public]).is_err());
 
     f.server.exec(
         "UPDATE vaults SET recipient_key_generation = 2, sync_cursor = (SELECT sync_seq + 1 FROM users)
