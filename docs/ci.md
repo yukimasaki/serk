@@ -20,7 +20,17 @@ runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || from
 - fork からの PR のジョブを self-hosted の runner で動かさない守りの本体は、リポジトリの設定にある。非公開のあいだは、Settings → Actions → General の「Fork pull request workflows in private repositories」の「Run workflows from fork pull requests」を無効のままにする（2026-12-10 に無効であることを確かめた。`gh api repos/{owner}/{repo}/actions/permissions/fork-pr-workflows-private-repos` の `run_workflows_from_fork_pull_requests` が `false`）。無効なら、fork からの PR ではワークフローが動かない。この設定を有効にするなら、先に hosted に戻す
 - fork からの PR を hosted に回す式は、PR の側でワークフローを書き換えれば外せる。runner を登録する仕組みも fork の run をきっかけに runner を登録しないが、登録した runner に GitHub がどのジョブを渡すかは選べない。どちらも、上の設定の代わりにはならない
 - self-hosted の runner には sudo が無い。Rust の toolchain（rustup）、Bun、Playwright の Chromium の本体はジョブが毎回入れる。C のツール（`build-essential`・`pkg-config`）、Node.js（`wasm-bindgen-test-runner` が WASM のテストを Node.js で動かす）、Git、Chromium が要るシステムのライブラリは runner の側に入れてある。runner を用意し直すときも、これらを入れる。ジョブに新しいシステムのパッケージが要るときは、runner の側に足してもらう
-- self-hosted の runner は 1 度に 1 本のジョブしか動かさない。1 回の CI の 9 本のジョブは順に動くので、hosted より結果が出るまでが長い
+- self-hosted の runner は 1 台につき同時に 1 ジョブを実行する。空いている runner があれば、CI の 2 ジョブは並行して実行できる
+
+## CI のジョブと差分判定
+
+- **Rust（fmt・clippy・test・wasm32・MSRV・ライセンス）**では、安定版 Rust、サポートする最低 Rust バージョン、第三者ライセンスを検査する。
+- **WebUI・Chrome 拡張・統合確認**では、各クライアントを検査し、WebUI を埋め込んだサーバの release ビルドと HTTP 応答を確認する。
+- **Rust・WebUI・Chrome 拡張の依存を監査**では、Cargo.lock と WebUI・Chrome 拡張それぞれの bun.lock を検査する。依存関連の変更、毎日の定期実行、手動実行で動く。
+
+各 CI ジョブは PR の変更パスを [差分判定スクリプト](../.github/ci-checks.py) に渡し、必要な検査を選ぶ。文書だけの PR で検査対象がなければ、両ジョブは検査ステップをスキップして成功を返す。main への push、手動実行、PR の差分を取得できないときは全検査を実行する。共通のマニフェスト、lockfile、ツールチェーン、CI の設定、分類外の変更でも全検査を実行する。
+
+暗号コア、WASM、WebUI、Chrome 拡張のいずれかに変更があれば、ネイティブと WASM、および両クライアントの golden vector を検査する。各ジョブでは前の検査が失敗しても、準備が済んだ独立の検査を続ける。失敗はステップとジョブの結果に反映される。
 
 ## hosted に戻す
 
