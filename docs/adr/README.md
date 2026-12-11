@@ -24,4 +24,4 @@
 | [0018](0018-recovery-key.md) | マスターパスワードを忘れたときの復旧キー（Account Key に復旧キーのラップを足す） | 決定 | 2026-12-10 |
 | [0019](0019-account-key-rotation.md) | Account Key の作り直し（全 Vault のローテーションと合わせた段階式の切り替え） | 決定 | 2026-12-10 |
 | [0020](0020-vault-creation-with-windows-agent.md) | Windows 常駐エージェントを使う環境での Vault の作成 | 決定 | 2026-12-11 |
-| [0021](0021-cli-login-and-unlock-by-approval.md) | WebUI の承認で CLI にログインし、Windows Hello で Vault を解錠する | 提案 | 2026-12-11 |
+| [0021](0021-cli-login-and-unlock-by-approval.md) | WebUI の承認で CLI にログインし、Windows Hello で Vault を解錠する | 決定 | 2026-12-11 |
