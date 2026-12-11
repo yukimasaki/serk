@@ -817,7 +817,32 @@ fn shown_revisions_match_history_and_restore() {
     }
     let f = Fixture::new(Mode::Keyring);
     let vid = f.create_vault("dev");
-    let (iid, _) = f.create_item(&vid, "db");
+    let (iid, _) = f.create_item_with_fields(
+        &vid,
+        "db",
+        vec![
+            ("username", "dummy-private-text", serk_core::FieldType::Text),
+            (
+                "endpoint",
+                "https://example.com/dummy-private-path",
+                serk_core::FieldType::Url,
+            ),
+            (
+                "password",
+                "dummy-private-password",
+                serk_core::FieldType::Hidden,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, value, field_type)| serk_core::Field {
+            name: name.into(),
+            value: value.into(),
+            field_type,
+            protected: false,
+            extra: Default::default(),
+        })
+        .collect(),
+    );
     f.unlock_keyring();
     let ctx = f.ctx(Scripted::new(&[]));
     for t in ["db2", "db3"] {
@@ -835,6 +860,7 @@ fn shown_revisions_match_history_and_restore() {
 
     let mut out = Vec::new();
     let opts = items::GetOptions {
+        field_names: false,
         field: None,
         reveal: false,
         include_deleted: false,
@@ -843,6 +869,15 @@ fn shown_revisions_match_history_and_restore() {
     items::item_get_to(&mut out, &ctx, Some(&vid), &iid, &opts).unwrap();
     let shown = String::from_utf8(out).unwrap();
     assert!(shown.contains("版:        3\n"), "{shown}");
+
+    let mut out = Vec::new();
+    let opts = items::GetOptions {
+        field_names: true,
+        ..opts
+    };
+    items::item_get_to(&mut out, &ctx, Some(&vid), &iid, &opts).unwrap();
+    let shown = String::from_utf8(out).unwrap();
+    assert_eq!(shown, "フィールド: username, endpoint, password\n");
 
     let mut out = Vec::new();
     items::item_history_to(&mut out, &ctx, Some(&vid), &iid).unwrap();
@@ -912,6 +947,7 @@ fn rotate_key_reencrypts_items_and_other_devices_follow() {
     assert!(history.contains("タイトル: b"), "{history}");
     let mut out = Vec::new();
     let get = items::GetOptions {
+        field_names: false,
         field: None,
         reveal: false,
         include_deleted: false,
@@ -1333,6 +1369,7 @@ fn cached_vault_key_older_than_the_verified_epoch_is_not_used() {
     let mut ctx = f.ctx(Scripted::new(&[]));
     ctx.no_sync = true;
     let opts = items::GetOptions {
+        field_names: false,
         field: None,
         reveal: true,
         include_deleted: false,
@@ -1512,6 +1549,7 @@ fn decrypting_an_item_alone_does_not_record_the_key_epoch() {
         .unwrap();
     let ctx = f.ctx(Scripted::new(&[]));
     let opts = items::GetOptions {
+        field_names: false,
         field: None,
         reveal: true,
         include_deleted: false,
@@ -2267,6 +2305,7 @@ fn item_get_otp_prints_only_the_current_code() {
     let ctx = f.ctx(Scripted::new(&[]));
     let get = |item: &str, field: Option<&str>| {
         let opts = items::GetOptions {
+            field_names: false,
             field: field.map(str::to_owned),
             reveal: false,
             include_deleted: false,
@@ -2295,6 +2334,7 @@ fn item_get_otp_prints_only_the_current_code() {
     // 表示では、コードの出し方を案内する。セットアップキーは伏せたまま。
     let mut out = Vec::new();
     let opts = items::GetOptions {
+        field_names: false,
         field: None,
         reveal: false,
         include_deleted: false,
@@ -2787,7 +2827,7 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
     .unwrap();
 
     let count = || f.server_state().items.get(&vid).map_or(0, |m| m.len());
-    items::import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap();
+    items::import_env(&ctx, Some("dev"), "app", Some(&env), &[]).unwrap();
     assert_eq!(count(), 1);
 
     let (_, store) = items::open_store(&ctx).unwrap();
@@ -2835,7 +2875,7 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
 
     // 読めない行があれば、行の番号と理由だけを出し、何も作らない。
     std::fs::write(&env, "A=1\nB=\"SECRETVALUE\n").unwrap();
-    let err = items::import_env(&ctx, Some("dev"), "app2", Some(&env)).unwrap_err();
+    let err = items::import_env(&ctx, Some("dev"), "app2", Some(&env), &[]).unwrap_err();
     let shown = format!("{err:#}");
     assert!(shown.contains("2 行目"), "{shown}");
     assert!(!shown.contains("SECRETVALUE"), "{shown}");
@@ -2843,15 +2883,26 @@ fn import_env_creates_one_item_readable_by_read_and_run() {
 
     // 暗号文がサーバの上限を超えるなら、送らずに止める（入力は 1 MiB の上限の内側）。
     std::fs::write(&env, format!("BIG={}\n", "\\".repeat(700 * 1024))).unwrap();
-    let err = items::import_env(&ctx, Some("dev"), "big", Some(&env)).unwrap_err();
+    let err = items::import_env(&ctx, Some("dev"), "big", Some(&env), &[]).unwrap_err();
     assert!(err.to_string().contains("大きすぎます"), "{err:#}");
     assert_eq!(count(), 1);
 
     // 同じタイトルのアイテムがあれば作らない。
     std::fs::write(&env, "A=1\n").unwrap();
-    let err = items::import_env(&ctx, Some("dev"), "app", Some(&env)).unwrap_err();
+    let err = items::import_env(&ctx, Some("dev"), "app", Some(&env), &[]).unwrap_err();
     assert!(err.to_string().contains("同じタイトル"), "{err:#}");
     assert_eq!(count(), 1);
+
+    std::fs::write(&env, "KEEP=retained\nBAD=ambiguous#private\n").unwrap();
+    let skip = [std::num::NonZeroUsize::new(2).unwrap()];
+    items::import_env(&ctx, Some("dev"), "app2", Some(&env), &skip).unwrap();
+    assert_eq!(count(), 2);
+    let (_, store) = items::open_store(&ctx).unwrap();
+    let found = store
+        .item(&store.vault(Some("dev")).unwrap(), "app2", false)
+        .unwrap();
+    assert_eq!(found.payload.sections[0].fields.len(), 1);
+    assert_eq!(found.payload.sections[0].fields[0].name, "KEEP");
 }
 
 /// #151：Bitwarden の書き出しから取り込み、同じファイルを 2 回流しても重複を作らない。
@@ -3243,7 +3294,8 @@ fn onepassword_import_maps_vaults() {
         std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     let results =
-        crate::import::rewrite::rewrite_files(std::slice::from_ref(&env), &refs, false).unwrap();
+        crate::import::rewrite::rewrite_files(std::slice::from_ref(&env), Some(&refs), &[], false)
+            .unwrap();
     assert_eq!(results[0].counts.replaced, 2);
     assert_eq!(results[0].counts.remaining, [3]);
     let rewritten = std::fs::read_to_string(&env).unwrap();
