@@ -34,6 +34,7 @@ pub mod state;
 pub mod store;
 pub mod sync;
 pub mod uri;
+mod vault_creation;
 
 #[cfg(test)]
 mod account_key_tests;
@@ -187,6 +188,12 @@ pub enum AccountCommand {
     Delete,
     /// Windows 常駐サービスの署名公開鍵を登録
     RegisterCreatorKey {
+        /// 最初の署名鍵一覧を作成
+        #[arg(long)]
+        initialize: bool,
+    },
+    /// Windows サービスへ Vault 作成用の受取先公開鍵と署名鍵を登録
+    RegisterVaultCreator {
         /// 最初の署名鍵一覧を作成
         #[arg(long)]
         initialize: bool,
@@ -589,6 +596,9 @@ fn describe(cmd: &Command) -> String {
         Command::Account(AccountCommand::RegisterCreatorKey { .. }) => {
             "account register-creator-key".to_owned()
         }
+        Command::Account(AccountCommand::RegisterVaultCreator { .. }) => {
+            "account register-vault-creator".to_owned()
+        }
         Command::Account(AccountCommand::RevokeCreatorKey { .. }) => {
             "account revoke-creator-key".to_owned()
         }
@@ -628,6 +638,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Account(AccountCommand::Delete) => account::delete(&ctx)?,
         Command::Account(AccountCommand::RegisterCreatorKey { initialize }) => {
             account::register_creator(&ctx, initialize)?
+        }
+        Command::Account(AccountCommand::RegisterVaultCreator { initialize }) => {
+            account::register_vault_creator(&ctx, initialize)?
         }
         Command::Account(AccountCommand::RevokeCreatorKey { signer_id }) => {
             account::revoke_creator(&ctx, &signer_id)?

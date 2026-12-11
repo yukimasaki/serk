@@ -1013,6 +1013,30 @@ impl<'a> Authed<'a> {
         Self::json(&res, "vault")
     }
 
+    pub(crate) fn create_signed_vault(
+        &mut self,
+        vault: &serk_core::vault_creation::CreatedVault,
+    ) -> ApiResult<VaultDto> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": vault.id,
+            "encrypted_metadata": vault.encrypted_metadata,
+            "wrapped_key": vault.wrapped_key,
+            "key_hierarchy": 2,
+            "account_key_id": vault.account_key_id,
+            "key_wrap_kind": "hpke",
+            "recipient_key_id": vault.key_id,
+            "recipient_key_generation": vault.recipient_generation,
+        }))
+        .map_err(|_| ApiError::Malformed("vault"))?;
+        let (_, res, _) = self.send(Method::Post, "/vaults", None, Some(&body))?;
+        Self::json(&res, "vault")
+    }
+
+    pub(crate) fn get_vault(&mut self, id: &str) -> ApiResult<VaultDto> {
+        let (_, body, _) = self.send(Method::Get, &format!("/vaults/{id}"), None, None)?;
+        Self::json(&body, "vault")
+    }
+
     /// Vault のメタデータ（名前・説明・高機密の印の暗号文）を差し替える。`version` は変更を始めた
     /// 時点の Vault の版（`If-Match`。進んでいれば 409）、`key_epoch` は暗号化に使った鍵の世代。
     pub fn update_vault(

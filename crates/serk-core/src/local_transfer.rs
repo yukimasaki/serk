@@ -393,6 +393,21 @@ impl Reply {
 
 /// Vault の鍵を CLI とサービスで同じ ID に格納する。
 pub fn vault_key_id(tag: &str, vault_id: &str, generation: i64, key_epoch: i64) -> String {
+    agent_vault_key_id(tag, "v", vault_id, generation, key_epoch)
+}
+
+/// 公開鍵で包んだ Vault は拡張に渡す鍵と名前空間を分ける。
+pub fn created_vault_key_id(tag: &str, vault_id: &str, generation: i64, key_epoch: i64) -> String {
+    agent_vault_key_id(tag, "c", vault_id, generation, key_epoch)
+}
+
+fn agent_vault_key_id(
+    tag: &str,
+    kind: &str,
+    vault_id: &str,
+    generation: i64,
+    key_epoch: i64,
+) -> String {
     let digest = Sha256::new()
         .chain_update(b"serk/v2/agent-vault-key-id")
         .chain_update((vault_id.len() as u64).to_be_bytes())
@@ -401,7 +416,7 @@ pub fn vault_key_id(tag: &str, vault_id: &str, generation: i64, key_epoch: i64) 
         .chain_update(key_epoch.to_be_bytes())
         .finalize();
     let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{tag}:v:{hex}")
+    format!("{tag}:{kind}:{hex}")
 }
 
 fn checked_payload_len(len: usize) -> Result<()> {
