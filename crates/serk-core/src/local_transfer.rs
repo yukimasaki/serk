@@ -16,6 +16,9 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 use crate::error::{Error, Result};
 use crate::transfer::TransferSecret;
 
+#[doc(hidden)]
+pub mod test_vector;
+
 pub const MAX_REQUEST_AGE_MS: u64 = 180_000;
 const MAX_PAYLOAD: usize = 4096;
 const CLOCK_SKEW_MS: u64 = 10_000;
@@ -437,6 +440,21 @@ fn response_bytes(sender: &[u8; 32], nonce: &[u8; NONCE_LEN], ciphertext: &[u8])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_wire_format_matches_golden_vector() {
+        use super::test_vector as v;
+        let pending = v::pending().unwrap();
+        let pairing = PairingKey::from_slice(&v::PAIRING).unwrap();
+        let reply = serde_json::from_str(v::REPLY).unwrap();
+        assert_eq!(
+            pending
+                .receive(&pairing, &reply, v::NOW)
+                .unwrap()
+                .as_slice(),
+            v::PIN.as_bytes()
+        );
+    }
 
     fn scope() -> Scope {
         Scope {

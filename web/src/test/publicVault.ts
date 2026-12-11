@@ -8,6 +8,7 @@ import type { FakeServer } from "./fakeServer";
 /** 版 2 の Vault の鍵を保ったまま、テストサーバへ公開鍵ラップを置く。 */
 export async function addPublicVaultWrap(
   server: FakeServer, baseUrl: string, email: string, password: string, secretKey: string, vaultId: string,
+  revocations?: CreatorRegistry[],
 ): Promise<AccountEncryptionState> {
   const api = new ApiClient({ baseUrl, credentials: "omit" });
   const params = await api.kdfParams(email);
@@ -56,6 +57,11 @@ export async function addPublicVaultWrap(
           signers: [{ signer_id: signerId, service_id: generate_key_id(), public_key: pub, revoked: false }],
         };
         const [registry, pin] = JSON.parse(ring.authenticate_creator_registry(JSON.stringify(draft))) as [CreatorRegistry, CreatorRegistryPin];
+        if (revocations) {
+          const revoked = { ...draft, version: 2, signers: draft.signers.map((signer) => ({ ...signer, revoked: true })) };
+          const [updated] = JSON.parse(ring.authenticate_creator_registry(JSON.stringify(revoked))) as [CreatorRegistry, CreatorRegistryPin];
+          revocations.push(updated);
+        }
         const hpke = ring.wrap_vault_key_for_account(binding, vault.id, BigInt(vault.key_epoch), record.public_key, record.public_key_mac);
         const prefix = "v1:creator-signed:ed25519:";
         const num = (value: number) => {

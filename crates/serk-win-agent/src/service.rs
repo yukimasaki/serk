@@ -3237,75 +3237,78 @@ mod tests {
     }
 
     #[test]
-    fn local_transfer_requires_the_paired_browser_and_one_time_windows_approval() {
+    fn initial_pairing_keeps_the_existing_key_and_rejects_vault_key_transfers() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use serk_core::local_transfer::{Offer, PairingKey, Scope, Subject, vault_key_id};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
+        use serk_core::local_transfer::{PairingKey, Scope, Subject};
         let service = Signed::new();
         let origin = "https://example.com";
         let account_id = URL_SAFE_NO_PAD.encode([1; 16]);
         let local_tag = "a1a2a3a4a5a6";
-        let pairing = PairingKey::generate().unwrap();
-        let pair = json!({
-            "v": 2, "cmd": "local_pair", "transfer_origin": origin,
-            "transfer_account_id": account_id, "transfer_account_tag": local_tag,
-            "material": B64.encode(pairing.as_bytes()),
-        })
-        .to_string();
-        assert_eq!(service.challenge(&pair).choices, [CHOICE_ONCE]);
-        assert!(service.mock.st().web_pairs.is_empty());
-        let confirmed = service.approved(&pair, key(), CHOICE_ONCE);
-        let receipt = confirmed["result"]["receipt"].as_str().unwrap();
-        pairing
-            .verify_receipt(origin, &account_id, receipt)
-            .unwrap();
-
-        service.unlock();
-        let scope = Scope {
-            origin: origin.to_owned(),
-            account_id,
-            account_key_id: "a1".repeat(16),
-            subject: Subject::VaultKey {
-                vault_id: "prod".into(),
-                generation: 1,
-                key_epoch: 2,
-            },
+        let first_key = PairingKey::generate().unwrap();
+        let pair = |key: &PairingKey| {
+            json!({
+                "v": 2, "cmd": "local_pair", "transfer_origin": origin,
+                "transfer_account_id": account_id, "transfer_account_tag": local_tag,
+                "material": B64.encode(key.as_bytes()),
+            })
+            .to_string()
         };
-        let mut begin = json!({
-            "v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope,
-            "transfer_account_tag": "a1a2a3a4a5aa",
-        });
-        assert_eq!(code(&service.send(&begin.to_string())), "not_found");
-        begin["transfer_account_tag"] = json!(local_tag);
-        let offered = service.send(&begin.to_string());
-        let offer: Offer = serde_json::from_value(offered["result"]["offer"].clone()).unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let reply = offer.respond(&pairing, &scope, now, &[42; 32]).unwrap();
-        let finish =
-            json!({"v": 2, "cmd": "local_transfer_finish", "transfer_reply": reply}).to_string();
-        let mut forged: Value = serde_json::from_str(&finish).unwrap();
-        forged["transfer_reply"]["authentication"] = json!(URL_SAFE_NO_PAD.encode([0; 32]));
-        assert_eq!(code(&service.send(&forged.to_string())), "denied");
-        assert!(service.mock.st().sealed.is_none());
-        let challenge = service.challenge(&finish);
-        assert_eq!(request_of(&challenge)["subject"]["kind"], "local_transfer");
-        let approved = with_proof(&finish, &challenge, key(), CHOICE_ONCE);
-        assert_eq!(service.send(&approved)["result"]["stored"], true);
-        assert_eq!(code(&service.send(&approved)), "not_found");
-        let key_id = vault_key_id(local_tag, "prod", 1, 2);
+        assert_eq!(service.challenge(&pair(&first_key)).choices, [CHOICE_ONCE]);
+        assert!(service.mock.st().web_pairs.is_empty());
+        let registered = service.approved(&pair(&first_key), key(), CHOICE_ONCE);
+        first_key
+            .verify_receipt(
+                origin,
+                &account_id,
+                registered["result"]["receipt"].as_str().unwrap(),
+            )
+            .unwrap();
         assert!(
+            service.approved(&pair(&first_key), key(), CHOICE_ONCE)["ok"]
+                .as_bool()
+                .unwrap()
+        );
+        assert_eq!(
+            code(&service.approved(&pair(&PairingKey::generate().unwrap()), key(), CHOICE_ONCE)),
+            "bad_request",
+        );
+        assert_eq!(
             service
                 .mock
                 .st()
-                .sealed
-                .as_ref()
+                .web_pairs
+                .values()
+                .next()
                 .unwrap()
-                .keys
-                .contains_key(&key_id)
+                .as_bytes(),
+            first_key.as_bytes()
+        );
+
+        let mut scope = Scope {
+            origin: origin.to_owned(),
+            account_id,
+            account_key_id: "a1".repeat(16),
+            subject: Subject::CreatorCheckpoint,
+        };
+        service.unlock();
+        let begin = |scope: &Scope, tag: &str| {
+            json!({
+            "v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope, "transfer_account_tag": tag,
+        }).to_string()
+        };
+        assert_eq!(
+            code(&service.send(&begin(&scope, "a1a2a3a4a5aa"))),
+            "not_found"
+        );
+        assert_eq!(service.send(&begin(&scope, local_tag))["ok"], true);
+        scope.subject = Subject::VaultKey {
+            vault_id: "prod".into(),
+            generation: 1,
+            key_epoch: 2,
+        };
+        assert_eq!(
+            code(&service.send(&begin(&scope, local_tag))),
+            "unsupported"
         );
     }
 
@@ -3368,6 +3371,9 @@ mod tests {
         });
         assert_eq!(code(&signed.send(&finish.to_string())), "bad_request");
         finish["transfer_origin"] = json!(scope.origin);
+        let mut forged = finish.clone();
+        forged["transfer_reply"]["authentication"] = json!("A".repeat(43));
+        assert_eq!(code(&signed.send(&forged.to_string())), "denied");
         let line = finish.to_string();
         assert_eq!(code(&signed.send(&line)), "approval_required");
         assert_eq!(

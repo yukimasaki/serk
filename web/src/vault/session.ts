@@ -1874,6 +1874,10 @@ export class VaultSession {
       throw new UserError("署名鍵の確認値を更新できません。");
     }
     if (!saveBrowserCreatorPin(pin)) throw new UserError("署名鍵の確認値を更新できません。");
+    await this.refreshCreatorVaults();
+  }
+
+  private async refreshCreatorVaults(): Promise<void> {
     await this.exclusive(this.epoch, (keyring) => this.revokeStale(keyring, new Set()));
     await this.syncing?.catch(() => undefined);
     this.creatorRegistry = null;
@@ -1925,6 +1929,7 @@ export class VaultSession {
         || !saveBrowserCreatorPin(next)) {
       throw new UserError("署名鍵の確認値を検証できません。");
     }
+    if (!sameCreatorPin(pin, next)) await this.refreshCreatorVaults();
     return next;
   }
 

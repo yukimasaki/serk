@@ -776,6 +776,60 @@ fn key_transfer_golden_vector() {
 }
 
 #[wasm_bindgen_test]
+fn local_checkpoint_golden_vector() {
+    use serk_core::local_transfer::{PairingKey, Reply, pairing_slot, test_vector as v};
+    use serk_core::test_vectors::account_key_vectors as a;
+
+    let m = KDF_V2_VECTOR.master_params();
+    let mut ring = first_stage()
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    ring.unlock_account_key_with_master(a::ACCOUNT_KEY_ID, a::MASTER_WRAP)
+        .unwrap();
+    let aad = serk_core::Aad::new(
+        pairing_slot("https://example.com", v::ACCOUNT_ID).unwrap(),
+        a::ACCOUNT_KEY_ID,
+        serk_core::RecordKind::WebPairing,
+    );
+    let bytes: [u8; 32] = decode_hex(a::ACCOUNT_KEY_HEX).try_into().unwrap();
+    let sealed = serk_core::encrypt(&SymmetricKey::from_bytes(bytes), &v::PAIRING, &aad)
+        .unwrap()
+        .to_string();
+    let pending = v::pending().unwrap();
+    let expected = serde_json::to_string(&pending.offer().request.scope).unwrap();
+    ring.verify_local_offer(v::OFFER, &expected, &sealed, v::NOW)
+        .unwrap();
+    let reply: Reply = serde_json::from_str(
+        &ring
+            .seal_local_checkpoint(v::OFFER, &expected, &sealed, v::PIN, v::NOW)
+            .unwrap(),
+    )
+    .unwrap();
+    let pairing = PairingKey::from_slice(&v::PAIRING).unwrap();
+    assert_eq!(
+        pending
+            .receive(&pairing, &reply, v::NOW)
+            .unwrap()
+            .as_slice(),
+        v::PIN.as_bytes()
+    );
+    let fixed = serde_json::from_str(v::REPLY).unwrap();
+    assert_eq!(
+        v::pending()
+            .unwrap()
+            .receive(&pairing, &fixed, v::NOW)
+            .unwrap()
+            .as_slice(),
+        v::PIN.as_bytes()
+    );
+}
+
+#[wasm_bindgen_test]
 fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
     use serk_core::transfer::{TransferBinding, wrap_for_recipient};
     let vk = serk_core::generate_vault_key().unwrap();

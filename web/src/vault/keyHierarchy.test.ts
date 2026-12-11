@@ -3,7 +3,7 @@
  * 欄を付けること。版 2 への切り替えは別の端末（`upgradeAccountToV2`）が行う。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiClient, ApiError, type MasterKdf } from "../api/client";
+import { ApiClient, ApiError, type CreatorRegistry, type MasterKdf } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
 import { upgradeAccountToV2 } from "../test/keyHierarchy";
 import { addPublicVaultWrap } from "../test/publicVault";
@@ -110,6 +110,19 @@ describe("鍵の階層の版 2", () => {
     await expect(session.verifiedCreatorCheckpoint()).resolves.toEqual(pin);
     server.creatorRegistries.get(EMAIL)!.mac = "invalid";
     await expect(session.verifiedCreatorCheckpoint()).rejects.toThrow("検証できません");
+    await session.logout();
+  });
+
+  it("確認値のエクスポートで署名鍵の失効を確認したら、Vault の平文を破棄する", async () => {
+    server.accountApi = true;
+    const { secretKey, vaultId, itemId } = await v2Account();
+    const revocations: CreatorRegistry[] = [];
+    await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId, revocations);
+    const session = await login(secretKey);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    server.creatorRegistries.set(EMAIL, revocations[0]!);
+    await expect(session.verifiedCreatorCheckpoint()).resolves.toMatchObject({ version: 2 });
+    expect(session.item(vaultId, itemId)?.payload).toBeNull();
     await session.logout();
   });
 
