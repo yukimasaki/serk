@@ -43,14 +43,14 @@ use crate::approver::MAX_REQUEST_LEN;
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ForgetRequest, Forgotten, PromptText, StoredKey,
-    UnlockMaterial, is_device_vault,
+    UnlockMaterial, extension_line, is_device_vault, sanitize_for_prompt,
 };
 use crate::policy::PolicyConfig;
 use crate::protocol::{
-    CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, KeySelector, MAX_LINE_BYTES,
-    MAX_PLAINTEXT_LEN, MAX_POLICY_VERSION, Operation, PROTOCOL_VERSION, RecordKind, Request,
-    Response, SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN, base64_len,
-    is_valid_id, parse_request_version,
+    CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, ExtensionVaultRef,
+    KeySelector, MAX_LINE_BYTES, MAX_PLAINTEXT_LEN, MAX_POLICY_LEN, MAX_POLICY_VERSION, Operation,
+    PROTOCOL_VERSION, RecordKind, Request, Response, SERVICE_PROTOCOL_VERSION, SealedNames,
+    SecretString, VAULT_KEY_LEN, base64_len, is_valid_id, parse_request_version,
 };
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
@@ -507,6 +507,7 @@ impl<P: Platform> Service<P> {
                     // 受け付ける平文と 1 行の上限（古いエージェントには無い）
                     "max_plaintext_bytes": MAX_PLAINTEXT_LEN,
                     "max_line_bytes": MAX_LINE_BYTES,
+                    "vault_metadata": true,
                     "agent_pid": self.agent_pid,
                     // パイプの相手（WSL から使うときは Windows 側のブリッジ）の PID。
                     // WSL 側で要求を出したプロセスの PID ではない
@@ -544,6 +545,17 @@ impl<P: Platform> Service<P> {
                     id,
                     ErrorCode::Unsupported,
                     "user モードではブラウザ拡張につなげません（サービスモードだけ）",
+                ),
+            },
+            Command::SetPolicyFromMarks {
+                account_tag,
+                vaults,
+            } => match self.signed() {
+                Some(s) => self.set_policy_from_marks(s, id, &account_tag, &vaults, proof),
+                None => Response::err(
+                    id,
+                    ErrorCode::Unsupported,
+                    "高機密の印の反映にはサービスモードが必要です",
                 ),
             },
             Command::SetPolicy { policy, version } => match self.signed() {
@@ -1109,29 +1121,159 @@ impl<P: Platform> Service<P> {
         ) {
             return resp;
         }
-        if let Err(e) = self.platform.save_policy(new_version, bytes) {
-            // 版番号のファイルだけを書けたかもしれないので、版番号は進めたものとして扱う（ディスクの
-            // 版番号より小さい版を、あとで受け付けないため）。ポリシーは差し替えない
-            *current = new_version;
-            return platform_err(id, e);
+        match self.commit_policy(
+            s,
+            &mut current,
+            &mut self.core(),
+            new_version,
+            bytes,
+            config,
+        ) {
+            Ok(()) => Response::ok(id, json!({"applied": true, "policy_version": new_version})),
+            Err(e) => platform_err(id, e),
         }
+    }
+
+    /// 預託済みの対象 Vault だけを、サービスで都度承認にする。
+    fn set_policy_from_marks(
+        &self,
+        s: &Signed,
+        id: Option<u64>,
+        account_tag: &str,
+        vaults: &[ExtensionVaultRef],
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        // set_policy と同じ順にロックする。署名を待つ間は保持しない。
+        let mut current = lock_ignoring_poison(&s.policy_version);
+        let mut core = self.core();
+        let (generation, targets) = match core.policy_mark_keys(self.now(), account_tag, vaults) {
+            Ok(verified) => verified,
+            Err(EngineError::KeyConflict) => {
+                return bad(
+                    id,
+                    "同じ ID の Vault の鍵が別のアカウントにもあるため、変更できません",
+                );
+            }
+            Err(e) => return engine_err(id, &e),
+        };
+        let base = *current;
+        let mut config = core.config().clone();
+        let mut summary = String::from("serk: 高機密の印を承認ポリシーに反映しますか");
+        let mut changed = false;
+        for vault in vaults {
+            let before = config.vault(&vault.vault_id);
+            if before.require_prompt_every_time && !before.allow_timed_grant {
+                continue;
+            }
+            changed = true;
+            let label = before.display_name.as_ref().map_or_else(
+                || vault.vault_id.clone(),
+                |name| format!("{}（{}）", sanitize_for_prompt(name, 64), vault.vault_id),
+            );
+            let timed = if before.allow_timed_grant {
+                "、時間付きの許可を無効にする"
+            } else {
+                ""
+            };
+            let extension = if before.expose_to_extension && !before.require_prompt_every_time {
+                "、ブラウザ拡張への公開を無効にする"
+            } else {
+                ""
+            };
+            use std::fmt::Write as _;
+            let _ = write!(
+                summary,
+                "\nVault: {label} — 毎回の承認を必須にする{timed}{extension}"
+            );
+            let mut after = before.clone();
+            after.require_prompt_every_time = true;
+            after.allow_timed_grant = false;
+            config.vaults.insert(vault.vault_id.clone(), after);
+        }
+        let inherited: Vec<_> = vaults
+            .iter()
+            .map(|v| v.vault_id.as_str())
+            .filter(|id| !config.vaults.contains_key(*id))
+            .collect();
+        let result = |applied, version| {
+            Response::ok(
+                id,
+                json!({
+                    "applied": applied,
+                    "previous_policy_version": base,
+                    "policy_version": version,
+                    "inherited_vaults": inherited,
+                }),
+            )
+        };
+        if !changed {
+            if proof.is_some() {
+                return bad(id, "承認の対象が変わりました。もう一度実行してください");
+            }
+            return result(false, base);
+        }
+        let extension = match extension_line(&config) {
+            Ok(line) => line,
+            Err(message) => return bad(id, &message),
+        };
+        summary.push('\n');
+        summary.push_str(&extension);
+        let Some(next) = base.checked_add(1).filter(|v| *v <= MAX_POLICY_VERSION) else {
+            return bad(id, "ポリシーの版番号を上げられません");
+        };
+        let Ok(bytes) = config.to_json() else {
+            return Response::err(id, ErrorCode::Internal, "ポリシーを書き出せません");
+        };
+        if bytes.len() > MAX_POLICY_LEN {
+            return bad(id, "変更後のポリシーがサイズの上限を超えます");
+        }
+        // 署名つきの送り直しでも、元の版と預託済みの鍵を照合して同じ変更だけを保存する。
+        if let Err(resp) = self.signed_gate(
+            s,
+            id,
+            Subject::policy_from_marks(&bytes, base, next, &targets),
+            &PromptText::policy(summary).confirm_text(),
+            None,
+            core.lock_epoch(),
+            Some(generation),
+            proof,
+        ) {
+            return resp;
+        }
+        match self.commit_policy(s, &mut current, &mut core, next, &bytes, config) {
+            Ok(()) => result(true, next),
+            Err(e) => platform_err(id, e),
+        }
+    }
+
+    /// 版番号のロックを呼び出し側で保持したまま保存・反映する。
+    fn commit_policy(
+        &self,
+        s: &Signed,
+        current: &mut u64,
+        core: &mut AgentCore,
+        new_version: u64,
+        bytes: &[u8],
+        config: PolicyConfig,
+    ) -> Result<(), PlatformError> {
+        let saved = self.platform.save_policy(new_version, bytes);
+        // 本文の保存が失敗しても、版番号だけを書けたかもしれないので戻さない。
         *current = new_version;
+        saved?;
         s.policy_present
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.core().replace_config(self.now(), config);
+        core.replace_config(self.now(), config);
         // 前のポリシーで作った承認の要求（時間付きの許可を提示したものなど）は使わせない
-        {
-            let mut pending = lock_ignoring_poison(&s.pending);
-            for kind in [
-                ApprovalKind::Access,
-                ApprovalKind::Forget,
-                ApprovalKind::Policy,
-                ApprovalKind::ExtensionUnlock,
-            ] {
-                pending.discard_kind(kind);
-            }
+        let mut pending = lock_ignoring_poison(&s.pending);
+        for kind in [
+            ApprovalKind::Access,
+            ApprovalKind::Forget,
+            ApprovalKind::Policy,
+            ApprovalKind::ExtensionUnlock,
+        ] {
+            pending.discard_kind(kind);
         }
-        Response::ok(id, json!({"applied": true, "policy_version": new_version}))
+        Ok(())
     }
 
     /// ポリシーに従って許可を決める。必要なら承認ダイアログを出す。
@@ -1481,6 +1623,9 @@ impl<P: Platform> Service<P> {
             (Some(v), g) => (v, g),
             (None, _) => return Err(engine_err(id, &EngineError::NotFound)),
         };
+        if kind == RecordKind::VaultMetadata && vault_id.contains(':') {
+            return Err(bad(id, "vault_metadata requires a Vault key"));
+        }
         let action = match operation {
             Operation::Read => Action::Decrypt,
             Operation::Write => Action::Encrypt,
@@ -1488,7 +1633,7 @@ impl<P: Platform> Service<P> {
         let req = access(
             action,
             vault_id,
-            Some(item_id),
+            (kind != RecordKind::VaultMetadata).then_some(item_id),
             Some(key_id),
             Some(kind),
             operation,
@@ -1552,11 +1697,12 @@ impl<P: Platform> Service<P> {
             Ok(p) => p,
             Err(e) => return engine_err(id, &e),
         };
-        if plaintext.as_bytes().len() > MAX_PLAINTEXT_LEN {
+        let max = kind.max_plaintext_len();
+        if plaintext.as_bytes().len() > max {
             return Response::err(
                 id,
                 ErrorCode::BadRequest,
-                format!("平文が {MAX_PLAINTEXT_LEN} バイトを超えるので返せません"),
+                format!("平文が {max} バイトを超えるので返せません"),
             );
         }
         let mut b64 = Zeroizing::new(String::with_capacity(base64_len(
@@ -1588,11 +1734,11 @@ impl<P: Platform> Service<P> {
         ctx: CallerContext,
         proof: Option<&ApprovalProof>,
     ) -> Response {
-        let Some(pt) = decode_secret(plaintext.expose()).filter(|p| p.len() <= MAX_PLAINTEXT_LEN)
-        else {
+        let max = kind.max_plaintext_len();
+        let Some(pt) = decode_secret(plaintext.expose()).filter(|p| p.len() <= max) else {
             return bad(
                 id,
-                &format!("plaintext must be base64 of at most {MAX_PLAINTEXT_LEN} bytes"),
+                &format!("plaintext must be base64 of at most {max} bytes"),
             );
         };
         drop(plaintext);
@@ -2255,6 +2401,61 @@ mod tests {
             r#"{{"v":1,"cmd":"decrypt","key_id":"none","item_id":"i","revision":1,"envelope":"{env}"}}"#
         );
         assert_eq!(code(&f.call(&line)), "not_found");
+    }
+
+    #[test]
+    fn vault_metadata_uses_existing_envelopes_and_the_vault_policy() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        f.approve(APPROVE_ONCE);
+        f.store("vault", "prod", false);
+        f.store("device", "serk:account", false);
+
+        let key = SymmetricKey::from_bytes([1; 32]);
+        let meta = serk_core::VaultMetadata {
+            name: "production".into(),
+            description: "x".repeat(MAX_PLAINTEXT_LEN + 1024),
+            sensitive: true,
+            extra: Default::default(),
+        };
+        let envelope = serk_core::encrypt_vault_metadata(&key, "prod", &meta).unwrap();
+        let envelope = envelope.to_string();
+        assert!(envelope.len() > crate::protocol::MAX_ENVELOPE_LEN);
+        let item_result = f.call(&format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"vault","item_id":"item","revision":1,"envelope":"{envelope}"}}"#
+        ));
+        assert_eq!(code(&item_result), "bad_request");
+        let decrypt = |key, item, revision| {
+            f.call(&format!(
+                r#"{{"v":1,"cmd":"decrypt","key_id":"{key}","item_id":"{item}","revision":{revision},"record_kind":"vault_metadata","envelope":"{envelope}"}}"#
+            ))
+        };
+        assert_eq!(code(&decrypt("device", "", 0)), "bad_request");
+        assert_eq!(code(&decrypt("vault", "item", 0)), "bad_request");
+        assert_eq!(code(&decrypt("vault", "", 1)), "bad_request");
+        assert_eq!(code(&decrypt("vault", "", 0)), "denied");
+        f.approve(APPROVE_ONCE);
+        let response = decrypt("vault", "", 0);
+        let plaintext = response["result"]["plaintext"].as_str().unwrap();
+        let decoded: serk_core::VaultMetadata =
+            serde_json::from_slice(&B64.decode(plaintext).unwrap()).unwrap();
+        assert_eq!(decoded, meta);
+
+        let request = format!(
+            r#"{{"v":1,"cmd":"encrypt","key_id":"vault","item_id":"","revision":0,"record_kind":"vault_metadata","plaintext":"{plaintext}"}}"#
+        );
+        assert_eq!(code(&f.call(&request)), "denied");
+        f.approve(APPROVE_ONCE);
+        let result = f.call(&request);
+        let envelope: Envelope = result["result"]["envelope"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            serk_core::decrypt_vault_metadata(&key, "prod", &envelope).unwrap(),
+            meta,
+        );
     }
 
     #[test]
@@ -3301,6 +3502,277 @@ mod tests {
             let v = self.approved(&set_policy_line(body, None), key(), CHOICE_ONCE);
             assert_eq!(v["result"]["applied"], true, "{v}");
         }
+    }
+
+    const MARK_ACCOUNT: &str = "aabbccddeeff";
+    const OTHER_MARK_ACCOUNT: &str = "112233445566";
+    const INITIAL_MARK_POLICY: &str = r#"{
+        "unlock_timeout_secs":600, "max_grant_secs":180,
+        "default_vault":{"require_prompt_every_time":true,"allow_timed_grant":true,"display_name":"既定"},
+        "vaults":{
+            "prod":{"require_prompt_every_time":true,"allow_timed_grant":true,"expose_to_extension":true,"display_name":"本番"},
+            "other":{"expose_to_extension":true,"display_name":"別アカウント"},
+            "browser":{"expose_to_extension":true,"display_name":"ブラウザ用"}
+        }
+    }"#;
+
+    fn signed_with_mark_policy() -> Signed {
+        let mock = Mock::new();
+        mock.st().policy = Some((0, INITIAL_MARK_POLICY.as_bytes().to_vec()));
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let n = now.clone();
+        let svc = Service::with_clock(
+            PolicyConfig::from_json(INITIAL_MARK_POLICY.as_bytes()).unwrap(),
+            Some(INITIAL_MARK_POLICY.as_bytes().to_vec()),
+            mock.clone(),
+            Box::new(move || *n.lock().unwrap()),
+        )
+        .into_signed(key().public(), SID.to_string(), 0, true)
+        .unwrap();
+        Signed { svc, mock, now }
+    }
+
+    fn store_mark_key(f: &Signed, tag: &str, vault: &str, generation: u64, epoch: u64) {
+        let suffix = crate::engine::extension_key_suffix(vault, generation, epoch);
+        let line = json!({
+            "v": 2, "cmd": "store_key", "key_id": format!("{tag}{suffix}"), "vault_id": vault,
+            "material": KEY_B64, "persist": true,
+        })
+        .to_string();
+        let initial = f.send(&line);
+        let result = if code(&initial) == "approval_required" {
+            f.send(&with_proof(
+                &line,
+                &challenge_of(&initial),
+                key(),
+                CHOICE_ONCE,
+            ))
+        } else {
+            initial
+        };
+        assert_eq!(result["result"]["stored"], true, "{result}");
+    }
+
+    fn mark_policy_line(vaults: &[(&str, u64, u64)]) -> String {
+        json!({
+            "v": 2, "cmd": "set_policy_from_marks", "account_tag": MARK_ACCOUNT,
+            "vaults": vaults.iter().map(|(id, generation, key_epoch)| {
+                json!({"vault_id":id,"generation":generation,"key_epoch":key_epoch})
+            }).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn policy_marks_preserve_version_zero_policy_and_require_each_approval() {
+        let f = signed_with_mark_policy();
+        f.unlock();
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        store_mark_key(&f, MARK_ACCOUNT, "fresh", 2, 1);
+        store_mark_key(&f, MARK_ACCOUNT, "browser", 4, 1);
+        store_mark_key(&f, OTHER_MARK_ACCOUNT, "other", 3, 1);
+
+        let read =
+            r#"{"v":2,"cmd":"authorize","vault_id":"prod","operation":"read","grant_secs":60}"#;
+        let write =
+            r#"{"v":2,"cmd":"authorize","vault_id":"prod","operation":"write","grant_secs":60}"#;
+        assert_eq!(
+            f.approved(read, key(), "grant:60")["result"]["grant_expires_in_secs"],
+            60
+        );
+        let pending_write = f.challenge(write);
+
+        let line = mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1), ("browser", 4, 1)]);
+        let c = f.challenge(&line);
+        let req = request_of(&c);
+        let summary = req["prompt"]["body"].as_str().unwrap();
+        assert!(
+            summary.contains("本番（prod） — 毎回の承認を必須にする、時間付きの許可を無効にする")
+        );
+        assert!(
+            summary.contains("既定（fresh） — 毎回の承認を必須にする、時間付きの許可を無効にする")
+        );
+        assert!(summary.contains(
+            "ブラウザ用（browser） — 毎回の承認を必須にする、ブラウザ拡張への公開を無効にする"
+        ));
+        assert!(summary.contains("ブラウザ拡張に出す Vault（全 1 件）: other（別アカウント）"));
+        assert_eq!(req["subject"]["policy_base_version"], 0);
+        assert_eq!(c.choices, [CHOICE_ONCE]);
+        // 別の署名鍵や、ガードを緩和する既存の全体置換へ承認を流用できない。
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &c, other_key(), CHOICE_ONCE))),
+            "denied"
+        );
+        assert_eq!(f.policy_version(), 0);
+        assert_eq!(f.send(read)["result"]["via"], "grant");
+        let c = f.challenge(&line);
+        let full_update = with_proof(&set_policy_line(OPEN_PROD, None), &c, key(), CHOICE_ONCE);
+        assert_eq!(f.send(&full_update)["ok"], false);
+        assert_eq!(f.policy_version(), 0);
+
+        let c = f.challenge(&line);
+        let signed = with_proof(&line, &c, key(), CHOICE_ONCE);
+        let response = f.send(&signed);
+        assert_eq!(
+            response["result"],
+            json!({"applied":true,"previous_policy_version":0,"policy_version":1,"inherited_vaults":[]})
+        );
+        let before = PolicyConfig::from_json(INITIAL_MARK_POLICY.as_bytes()).unwrap();
+        let after = PolicyConfig::from_json(&f.mock.st().policy.as_ref().unwrap().1).unwrap();
+        assert_eq!(after.default_vault, before.default_vault);
+        assert_eq!(after.vault("other"), before.vault("other"));
+        assert_eq!(after.unlock_timeout, before.unlock_timeout);
+        assert_eq!(after.max_grant, before.max_grant);
+        assert_eq!(after.unlock_method, before.unlock_method);
+        assert!(after.vault("prod").require_prompt_every_time);
+        assert!(!after.vault("prod").allow_timed_grant);
+        assert!(after.vault("prod").expose_to_extension);
+        assert_eq!(
+            after.vault("prod").display_name,
+            before.vault("prod").display_name
+        );
+        let mut fresh = before.default_vault.clone();
+        fresh.allow_timed_grant = false;
+        assert_eq!(after.vault("fresh"), &fresh);
+        assert_eq!(after.extension_vaults(), ["other"]);
+
+        // 新しい版で古いグラント・保留中の承認を使えず、読み書きは 1 回ずつ承認になる。
+        assert_eq!(
+            code(&f.send(&with_proof(write, &pending_write, key(), CHOICE_ONCE))),
+            "denied"
+        );
+        for operation in [read, write] {
+            assert_eq!(f.challenge(operation).choices, [CHOICE_ONCE]);
+            let approved = f.approved(operation, key(), CHOICE_ONCE);
+            assert_eq!(
+                approved["result"]["via"],
+                crate::engine::Via::Prompt.as_str()
+            );
+            assert!(approved["result"]["grant_expires_in_secs"].is_null());
+            assert_eq!(f.challenge(operation).choices, [CHOICE_ONCE]);
+        }
+        assert_eq!(
+            f.send(&line)["result"],
+            json!({"applied":false,"previous_policy_version":1,"policy_version":1,"inherited_vaults":[]})
+        );
+        assert_eq!(f.send(&signed)["ok"], false);
+        assert_eq!(f.policy_version(), 1);
+    }
+
+    #[test]
+    fn policy_marks_report_inherited_policy_without_creating_an_override() {
+        let f = Signed::new();
+        f.unlock();
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        store_mark_key(&f, MARK_ACCOUNT, "fresh", 2, 1);
+        f.set_policy(r#"{"default_vault":{"require_prompt_every_time":true},"vaults":{"prod":{"require_prompt_every_time":true}}}"#);
+
+        let result = f.send(&mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1)]));
+        assert_eq!(
+            result["result"],
+            json!({"applied":false,"previous_policy_version":1,"policy_version":1,"inherited_vaults":["fresh"]})
+        );
+        assert!(!f.svc.core().config().vaults.contains_key("fresh"));
+    }
+
+    #[test]
+    fn policy_marks_reject_unstored_ambiguous_and_changed_keys() {
+        let f = signed_with_mark_policy();
+        f.unlock();
+        let line = mark_policy_line(&[("prod", 1, 1)]);
+        assert_eq!(code(&f.send(&line)), "not_found");
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        assert_eq!(
+            code(&f.send(&mark_policy_line(&[("prod", 1, 2)]))),
+            "not_found"
+        );
+        assert_eq!(
+            code(&f.send(&mark_policy_line(&[("prod", 2, 1)]))),
+            "not_found"
+        );
+        let c = f.challenge(&line);
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 2);
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &c, key(), CHOICE_ONCE))),
+            "bad_request"
+        );
+        // 別のアカウントの鍵は世代が異なっていても、Vault ID はポリシーの上では同じになる。
+        store_mark_key(&f, OTHER_MARK_ACCOUNT, "prod", 5, 4);
+        assert_eq!(code(&f.send(&line)), "bad_request");
+        assert_eq!(f.policy_version(), 0);
+    }
+
+    #[test]
+    fn policy_marks_accept_matching_key_profiles_but_reject_a_distinct_key() {
+        let f = signed_with_mark_policy();
+        f.unlock();
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        store_mark_key(&f, OTHER_MARK_ACCOUNT, "prod", 1, 1);
+        let line = mark_policy_line(&[("prod", 1, 1)]);
+        assert_eq!(
+            f.approved(&line, key(), CHOICE_ONCE)["result"]["applied"],
+            true
+        );
+
+        let suffix = crate::engine::extension_key_suffix("prod", 1, 1);
+        let other = json!({
+            "v": 2, "cmd": "store_key", "key_id": format!("001122334455{suffix}"),
+            "vault_id": "prod", "material": B64.encode([2; 32]), "persist": true,
+        })
+        .to_string();
+        assert_eq!(
+            f.approved(&other, key(), CHOICE_ONCE)["result"]["stored"],
+            true
+        );
+        assert_eq!(code(&f.send(&line)), "bad_request");
+        assert_eq!(f.policy_version(), 1);
+    }
+
+    #[test]
+    fn policy_marks_require_fresh_approval_after_concurrent_change_or_save_failure() {
+        let f = signed_with_mark_policy();
+        f.unlock();
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        let line = mark_policy_line(&[("prod", 1, 1)]);
+        let first = f.challenge(&line);
+        f.set_policy(r#"{"default_vault":{"require_prompt_every_time":false},"vaults":{"prod":{"allow_timed_grant":true},"other":{"require_prompt_every_time":true}}}"#);
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &first, key(), CHOICE_ONCE))),
+            "denied"
+        );
+        assert_eq!(f.policy_version(), 1);
+
+        let next = f.challenge(&line);
+        let approved = with_proof(&line, &next, key(), CHOICE_ONCE);
+        f.mock.st().fail_policy_save = true;
+        assert_eq!(code(&f.send(&approved)), "internal");
+        assert_eq!(f.policy_version(), 2);
+        assert_eq!(f.mock.st().policy.as_ref().unwrap().0, 1);
+        assert!(
+            !f.svc
+                .core()
+                .config()
+                .vault("prod")
+                .require_prompt_every_time
+        );
+        f.mock.st().fail_policy_save = false;
+        assert_eq!(f.send(&approved)["ok"], false);
+        let response = f.approved(&line, key(), CHOICE_ONCE);
+        assert_eq!(response["result"]["policy_version"], 3);
+        assert!(
+            f.svc
+                .core()
+                .config()
+                .vault("prod")
+                .require_prompt_every_time
+        );
+        assert!(
+            f.svc
+                .core()
+                .config()
+                .vault("other")
+                .require_prompt_every_time
+        );
     }
 
     /// #45：`status` の `policy_present` は、policy.json が無ければ `false`、`set_policy` で適用したら `true`。

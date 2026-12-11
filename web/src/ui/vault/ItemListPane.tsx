@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Button } from "@/components/m3e/button";
 import { cn } from "@/lib/m3e/cn";
 import { isEditable } from "../../lib/dom";
 import { useMediaQuery } from "../../lib/useMediaQuery";
 import type { ItemEntry } from "../../vault/session";
+import { kindLabel } from "../../vault/types";
 import { ChevronDownIcon, CopyIcon, ImportIcon, KindIcon, PlusIcon, SearchIcon, SyncIcon } from "../icons";
 import { ONE_PANE_QUERY, useShellNav } from "../shell/AppShell";
 import { VirtualList } from "../VirtualList";
@@ -13,6 +14,14 @@ import { formatShortTime, itemSubtitle, primaryCopyField } from "./itemSummary";
 /** 一覧の行の間隔（行の高さ＋すき間 2px）。1 ペインの幅では、指で押しやすい高さにする。 */
 const ROW_PITCH = 42;
 const ROW_PITCH_TOUCH = 54;
+
+const columns = {
+  row: "flex min-w-0 flex-1 items-center gap-3 pr-2 pl-4",
+  kind: "w-8 shrink-0",
+  vault: "w-36 shrink-0 @max-[899px]:hidden",
+  tags: "w-44 shrink-0 @max-[899px]:hidden",
+  date: "w-20 shrink-0 text-right",
+};
 
 /**
  * アイテムの一覧のペイン。上に Vault の切り替え（1100px 未満）・検索・同期・新規アイテム、1100px 未満ではタグのチップ、
@@ -244,7 +253,7 @@ export function ItemListPane({
 
       {header}
 
-      <div ref={listRef} className="min-h-0 flex-1">
+      <div ref={listRef} className="flex min-h-0 flex-1 flex-col">
         {items.length === 0 ? (
           query.trim() === "" && onImport ? (
             <div className="flex flex-col items-start gap-4 px-6 py-6">
@@ -260,34 +269,49 @@ export function ItemListPane({
             </p>
           )
         ) : (
-          <VirtualList
-            label={title}
-            className="relative h-full overflow-y-auto pb-2"
-            items={items}
-            rowHeight={pitch}
-            getKey={keyOf}
-            scrollRequest={scrollRequest}
-            pinIndex={current}
-            renderRow={(item, index) => (
-              <ItemRow
-                item={item}
-                index={index}
-                first={index === 0}
-                last={index === items.length - 1}
-                active={keyOf(item) === activeKey}
-                tabbable={index === current}
-                vaultName={showVault ? vaultNames.get(item.vaultId) : undefined}
-                vaultSensitive={sensitiveVaults?.has(item.vaultId) ?? false}
-                copyable={!inTrash}
-                onOpen={() => {
-                  setCursor(index);
-                  onOpen(item);
-                }}
-                onCopy={() => onCopy(item)}
-                onKeyDown={(e) => onRowKey(e, index, item)}
-              />
-            )}
-          />
+          <>
+            <div role="group" aria-label="列の見出し" className="shrink-0 overflow-hidden [scrollbar-gutter:stable]">
+              <div className="flex items-center px-2 py-1.5 text-label-medium text-on-surface-variant">
+                <div className={columns.row}>
+                  <span className={columns.kind}>種類</span>
+                  <span className="min-w-0 flex-1">タイトル</span>
+                  {showVault && <span className={columns.vault}>Vault</span>}
+                  <span className={columns.tags}>タグ</span>
+                  <span className={columns.date}>更新日</span>
+                </div>
+                <span className="w-11 shrink-0" />
+              </div>
+            </div>
+            <VirtualList
+              label={title}
+              className="relative min-h-0 flex-1 overflow-y-auto pb-2 [scrollbar-gutter:stable]"
+              items={items}
+              rowHeight={pitch}
+              getKey={keyOf}
+              scrollRequest={scrollRequest}
+              pinIndex={current}
+              renderRow={(item, index) => (
+                <ItemRow
+                  item={item}
+                  index={index}
+                  first={index === 0}
+                  last={index === items.length - 1}
+                  active={keyOf(item) === activeKey}
+                  tabbable={index === current}
+                  showVault={showVault}
+                  vaultName={showVault ? vaultNames.get(item.vaultId) : undefined}
+                  vaultSensitive={sensitiveVaults?.has(item.vaultId) ?? false}
+                  copyable={!inTrash}
+                  onOpen={() => {
+                    setCursor(index);
+                    onOpen(item);
+                  }}
+                  onCopy={() => onCopy(item)}
+                  onKeyDown={(e) => onRowKey(e, index, item)}
+                />
+              )}
+            />
+          </>
         )}
       </div>
     </section>
@@ -319,6 +343,7 @@ function ItemRow({
   last,
   active,
   tabbable,
+  showVault,
   vaultName,
   vaultSensitive,
   copyable,
@@ -333,6 +358,7 @@ function ItemRow({
   active: boolean;
   /** Tab で一覧に入ったときにフォーカスする行（roving tabindex） */
   tabbable: boolean;
+  showVault: boolean;
   vaultName?: string;
   /** 行の Vault が高機密（Vault 名を出すときに印を添える） */
   vaultSensitive: boolean;
@@ -348,7 +374,7 @@ function ItemRow({
   const time = formatShortTime(item.server.updated_at);
   const field = p && copyable ? primaryCopyField(p) : null;
   const vaultLabel = vaultName !== undefined && vaultSensitive ? `${vaultName}（高機密）` : vaultName;
-  const description = [sub, vaultLabel, p && p.tags.length > 0 ? p.tags.join("、") : "", `更新 ${time}`]
+  const description = [p && kindLabel(p.kind), sub, vaultLabel, p?.tags.join("、"), `更新 ${time}`]
     .filter(Boolean)
     .join("・");
 
@@ -373,12 +399,14 @@ function ItemRow({
           aria-describedby={descId}
           onClick={onOpen}
           onKeyDown={onKeyDown}
-          className="state-layer flex h-full min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-[inherit] pr-2 pl-4 text-left focus-ring-inset"
+          className={cn(columns.row, "state-layer h-full cursor-pointer rounded-[inherit] text-left focus-ring-inset")}
         >
-          <KindIcon
-            kind={p?.kind}
-            className="size-5 shrink-0 text-on-surface-variant group-data-row-active/row:text-current"
-          />
+          <span className={columns.kind} title={p ? kindLabel(p.kind) : undefined}>
+            <KindIcon
+              kind={p?.kind}
+              className="size-5 text-on-surface-variant group-data-row-active/row:text-current"
+            />
+          </span>
           <span className="flex min-w-0 flex-1 items-baseline gap-3">
             <span className="min-w-0 shrink truncate text-body-large-emphasized">{title}</span>
             {sub && (
@@ -390,28 +418,21 @@ function ItemRow({
               </span>
             )}
           </span>
-          {vaultName !== undefined && (
+          {showVault && (
             <span
               aria-hidden="true"
-              className="flex w-36 shrink-0 items-center gap-1.5 text-body-medium text-on-surface-variant @max-[899px]:hidden"
+              className={cn(columns.vault, "flex items-center gap-1.5 text-body-medium text-on-surface-variant")}
             >
               {vaultSensitive && <SensitiveMark variant="icon" />}
               <span className="min-w-0 truncate">{vaultName}</span>
             </span>
           )}
-          <span aria-hidden="true" className="flex w-44 shrink-0 gap-1 overflow-hidden @max-[899px]:hidden">
-            {p?.tags.map((t) => (
-              <span
-                key={t}
-                className="rounded-xs bg-surface-container-highest px-1.5 text-label-medium text-on-surface-variant"
-              >
-                {t}
-              </span>
-            ))}
+          <span aria-hidden="true" className={columns.tags}>
+            {p && p.tags.length > 0 && <ItemTags tags={p.tags} />}
           </span>
           <span
             aria-hidden="true"
-            className="shrink-0 pl-1 text-right font-mono text-body-small tabular-nums text-on-surface-variant"
+            className={cn(columns.date, "font-mono text-body-small tabular-nums text-on-surface-variant")}
           >
             {time}
           </span>
@@ -436,5 +457,88 @@ function ItemRow({
         )}
       </div>
     </div>
+  );
+}
+
+const tagChip = "rounded-sm bg-surface-container-highest px-1.5 py-0.5 text-label-medium text-on-surface-variant";
+const tagSegmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter() : null;
+
+function tagLabel(tag: string): string {
+  if (!tagSegmenter) return tag;
+  let count = 0;
+  for (const { index } of tagSegmenter.segment(tag)) {
+    if (count === 16) return `${tag.slice(0, index)}…`;
+    count++;
+  }
+  return tag;
+}
+
+function ItemTags({ tags }: { tags: string[] }) {
+  const cell = useRef<HTMLSpanElement>(null);
+  const labels = useRef<HTMLSpanElement>(null);
+  const counter = useRef<HTMLSpanElement>(null);
+  const [overflow, setOverflow] = useState<{ shown: number; offset: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const box = cell.current;
+    const strip = labels.current;
+    const probe = counter.current;
+    if (!box || !strip || !probe) return;
+    const measure = () => {
+      const width = box.getBoundingClientRect().width;
+      const { width: fullWidth, left } = strip.getBoundingClientRect();
+      if (width === 0 || fullWidth <= width) {
+        setOverflow(null);
+        return;
+      }
+
+      // 件数欄は最大桁数で測る。次のチップの位置に置けば、チップと同じ間隔を保てる。
+      const available = width - probe.getBoundingClientRect().width;
+      let shown = 0;
+      let offset = 0;
+      for (let i = 1; i < strip.children.length; i++) {
+        const start = strip.children[i]!.getBoundingClientRect().left - left;
+        if (start > available) break;
+        offset = start;
+        shown = i;
+      }
+      setOverflow({ shown, offset });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(box);
+    observer.observe(strip);
+    observer.observe(probe);
+    return () => observer.disconnect();
+  }, [tags]);
+
+  const badge = cn(tagChip, "font-mono tabular-nums");
+  return (
+    <span ref={cell} className="relative block overflow-hidden">
+      <span ref={labels} className="flex w-max gap-1">
+        {tags.map((tag, index) => (
+          <span
+            key={index}
+            title={tag}
+            className={cn(tagChip, "max-w-28 truncate", overflow && index >= overflow.shown && "invisible")}
+          >
+            {tagLabel(tag)}
+          </span>
+        ))}
+      </span>
+      <span ref={counter} className={cn(badge, "invisible absolute top-0 left-0")}>
+        +{tags.length}
+      </span>
+      {overflow && (
+        <span
+          className={cn(badge, "absolute top-0")}
+          style={{ left: overflow.offset }}
+          title={tags.slice(overflow.shown).join("\n")}
+        >
+          +{tags.length - overflow.shown}
+        </span>
+      )}
+    </span>
   );
 }

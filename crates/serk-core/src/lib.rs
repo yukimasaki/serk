@@ -15,13 +15,16 @@
 //! このクレートはネイティブ（CLI / Windows エージェント）と WASM（WebUI）の両方でビルドされる。
 //! [`test_vectors`] の golden vector を両環境のテストで共有する。
 
+pub mod account_encryption;
 pub mod account_key;
 pub mod envelope;
 pub mod error;
+mod hpke;
 pub mod item;
 pub mod json;
 pub mod kdf;
 pub mod keys;
+mod random;
 pub mod secret_key;
 pub mod test_vectors;
 pub mod totp;
