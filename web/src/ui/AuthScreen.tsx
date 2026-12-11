@@ -187,7 +187,7 @@ function FormActions({ children, alt }: { children: ReactNode; alt?: ReactNode }
 }
 
 /** 「または」の区切り。塗りのボタンと、ほかの入り方のボタンのあいだに置く。 */
-function OrDivider() {
+export function OrDivider() {
   return (
     <div className="flex items-center gap-3 text-body-small text-on-surface-variant" role="separator">
       <span className="h-px flex-1 bg-outline-variant" />
