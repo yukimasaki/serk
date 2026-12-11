@@ -12,14 +12,16 @@ use serk_core::account_encryption::{
 use serk_core::envelope::NONCE_LEN;
 use serk_core::keys::KEY_LEN;
 use sqlx::{Sqlite, Transaction};
+use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::api::ApiJson;
+use crate::api::SecretJson;
 use crate::api::account::{
-    account_identity, ensure_step_up_if_passkeys, master_row, require_full_session,
-    validate_account_key_id,
+    account_identity, master_row, require_full_session, validate_account_key_id,
 };
-use crate::api::auth::AuthUser;
+use crate::api::auth::{AuthUser, verify_auth_key};
+use crate::api::passkeys::{ensure_session, optional_secret, passkey_count};
+use crate::api::prf::ensure_reauthenticated;
 use crate::error::{ApiError, ApiResult};
 
 const AEAD_TAG_LEN: usize = 16;
@@ -33,6 +35,15 @@ pub struct AccountEncryptionKey {
     pub public_key: String,
     pub wrapped_private_key: String,
     pub public_key_mac: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutAccountEncryptionKey {
+    pub key: AccountEncryptionKey,
+    /// パスキーのないアカウントの本人確認に使う、既存の認証用 Auth Key。保存しない。
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub current_auth_key: Option<Zeroizing<String>>,
 }
 
 #[derive(Serialize)]
@@ -121,10 +132,15 @@ pub async fn get(
 pub async fn put(
     State(state): State<AppState>,
     user: AuthUser,
-    ApiJson(proposed): ApiJson<AccountEncryptionKey>,
+    SecretJson(request): SecretJson<PutAccountEncryptionKey, 4096>,
 ) -> ApiResult<Json<AccountEncryptionState>> {
     require_full_session(&user)?;
+    let proposed = request.key;
     proposed.validate()?;
+    let auth_epoch = match request.current_auth_key {
+        Some(auth_key) => Some(verify_auth_key(&state, user.user_id, &auth_key).await?),
+        None => None,
+    };
     let (account_id, _, _) = account_identity(&state, user.user_id).await?;
     let mut tx = user.begin_write(&state).await?;
     let account_key_id = active_account_key_id(&mut tx, user.user_id).await?;
@@ -147,7 +163,12 @@ pub async fn put(
     if last_generation.checked_add(1) != Some(proposed.generation) {
         return Err(ApiError::Conflict("recipient_key_changed"));
     }
-    ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
+    if passkey_count(&mut *tx, user.user_id).await? > 0 {
+        ensure_session(&state, &mut *tx, &user, true).await?;
+    } else if auth_epoch.is_none() {
+        return Err(ApiError::Forbidden("reauthentication_required"));
+    }
+    ensure_reauthenticated(&mut *tx, &user, auth_epoch).await?;
     // 古い版のサーバが Account Key を切り替えていた場合も、前のレコードは引き継がない。
     sqlx::query("DELETE FROM account_encryption_keys WHERE user_id = ? AND account_key_id <> ?")
         .bind(user.user_id)

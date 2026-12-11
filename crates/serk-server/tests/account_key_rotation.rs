@@ -1942,7 +1942,7 @@ async fn account_key_rotation_discards_the_recipient_key_without_rolling_back_it
             KEY_ROUTE,
             Some(&a.token),
             None,
-            Some(old.clone()),
+            Some(json!({"key": old.clone(), "current_auth_key": a.c.auth_key_b64})),
         )
         .await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
@@ -1961,7 +1961,7 @@ async fn account_key_rotation_discards_the_recipient_key_without_rolling_back_it
             KEY_ROUTE,
             Some(&token),
             None,
-            Some(next.clone()),
+            Some(json!({"key": next.clone(), "current_auth_key": a.c.auth_key_b64})),
         )
         .await;
     assert_eq!(res.status, StatusCode::CONFLICT);
@@ -1981,17 +1981,37 @@ async fn account_key_rotation_discards_the_recipient_key_without_rolling_back_it
 
     let stale = record(&new_id, 1, &p.id, &p.account_key);
     let res = app
-        .call(Method::PUT, KEY_ROUTE, Some(&token), None, Some(stale))
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&token),
+            None,
+            Some(json!({"key": stale, "current_auth_key": a.c.auth_key_b64})),
+        )
         .await;
     assert_eq!(res.status, StatusCode::CONFLICT);
     assert_eq!(res.body["error"], "recipient_key_changed");
+
+    insert_passkey(&pool, &a.c.email).await;
     let res = app
         .call(
             Method::PUT,
             KEY_ROUTE,
             Some(&token),
             None,
-            Some(next.clone()),
+            Some(json!({"key": next})),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.body["error"], "step_up_required");
+    pass_step_up(&pool).await;
+    let res = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&token),
+            None,
+            Some(json!({"key": next})),
         )
         .await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);

@@ -62,9 +62,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/account/encryption-key",
-            get(account_encryption::get)
-                .put(account_encryption::put)
-                .layer(DefaultBodyLimit::max(4096)),
+            get(account_encryption::get).put(account_encryption::put),
         )
         .route(
             "/account/account-key/rotation",

@@ -1228,25 +1228,55 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
                 KEY_ROUTE,
                 Some(&alice.token),
                 None,
-                Some(invalid),
+                Some(json!({"key": invalid, "current_auth_key": alice.c.auth_key_b64})),
             )
             .await;
         assert_eq!(res.body["error"], error, "{}", res.raw);
     }
-    for _ in 0..2 {
+    for (request, error) in [
+        (json!({"key": record}), "reauthentication_required"),
+        (
+            json!({"key": record, "current_auth_key": bob.c.auth_key_b64}),
+            "reauthentication_failed",
+        ),
+    ] {
         let res = app
             .call(
                 Method::PUT,
                 KEY_ROUTE,
                 Some(&alice.token),
                 None,
-                Some(record.clone()),
+                Some(request),
             )
             .await;
-        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
-        assert_eq!(res.body["key"], record);
-        assert_eq!(res.body["last_generation"], 1);
+        assert_eq!(res.status, StatusCode::FORBIDDEN);
+        assert_eq!(res.body["error"], error, "{}", res.raw);
     }
+    let fresh = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&alice.token),
+            None,
+            Some(json!({
+                "key": record, "current_auth_key": alice.c.auth_key_b64,
+            })),
+        )
+        .await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.raw);
+    assert_eq!(fresh.body["key"], record);
+    assert_eq!(fresh.body["last_generation"], 1);
+    let retry = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&alice.token),
+            None,
+            Some(json!({"key": record})),
+        )
+        .await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.raw);
+    assert_eq!(fresh.body, retry.body);
     let mut replacement = record.clone();
     replacement["key_id"] = json!(generate_key_id().unwrap());
     let res = app
@@ -1255,7 +1285,7 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
             KEY_ROUTE,
             Some(&alice.token),
             None,
-            Some(replacement),
+            Some(json!({"key": replacement})),
         )
         .await;
     assert_eq!(res.status, StatusCode::CONFLICT);
@@ -1379,7 +1409,7 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
                 KEY_ROUTE,
                 Some(scoped_token),
                 None,
-                Some(record.clone()),
+                Some(json!({"key": record})),
             )
             .await;
         assert_eq!(res.status, StatusCode::FORBIDDEN);
