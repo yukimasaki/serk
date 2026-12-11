@@ -460,9 +460,7 @@ pub type Vars = Vec<(String, Zeroizing<String>)>;
 /// 選択された元の行番号の代入は読み飛ばす。複数行の代入の一部だけの除外は受け付けない。
 /// 行の区切り（引用符の閉じ忘れなど）の誤りを先に調べ、無ければ最初の誤った代入を返す。
 pub fn parse_skipping(text: &str, skip: &BTreeSet<usize>) -> Result<Vars, ParseError> {
-    if let Some(&line) = skip.last()
-        && line > text.lines().count()
-    {
+    if let Some(&line) = skip.last().filter(|&&line| line > text.lines().count()) {
         return Err(ParseError {
             line,
             problem: Problem::MissingLine,
