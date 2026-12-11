@@ -838,7 +838,11 @@ impl Link {
         account_id: &str,
         tag: &str,
         key: &serk_core::local_transfer::PairingKey,
-    ) -> Result<(), AgentError> {
+    ) -> Result<String, AgentError> {
+        #[derive(Deserialize)]
+        struct Paired {
+            receipt: String,
+        }
         let mut material = Zeroizing::new(String::with_capacity(44));
         B64.encode_string(key.as_bytes(), &mut material);
         let mut req = Req::new("local_pair");
@@ -846,7 +850,7 @@ impl Link {
         req.transfer_account_id = Some(account_id);
         req.transfer_account_tag = Some(tag);
         req.material = Some(&material);
-        self.roundtrip(req).map(drop)
+        self.typed::<Paired>(req).map(|paired| paired.receipt)
     }
 
     /// 解錠中のエージェントが、指定した Vault Key のすべてを保持しているか確認する。

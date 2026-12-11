@@ -216,6 +216,10 @@ export class RemoteKeyring {
     return this.call("prepare_local_pairing", [origin, accountId]);
   }
 
+  verifyLocalPairing(origin: string, accountId: string, sealed: string, receipt: string): Promise<void> {
+    return this.call("verify_local_pairing", [origin, accountId, sealed, receipt]);
+  }
+
   verifyLocalOffer(offer: string, expected: string, sealed: string): Promise<void> {
     return this.call("verify_local_offer", [offer, expected, sealed, Date.now()]);
   }

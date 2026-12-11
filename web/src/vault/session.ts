@@ -1468,8 +1468,10 @@ export class VaultSession {
     return keyring.prepareLocalPairing(window.location.origin, accountId);
   }
 
-  saveLocalPairing(sealed: string): void {
-    const { accountId } = this.localTransferAccount();
+  async saveLocalPairing(sealed: string, receipt: string): Promise<void> {
+    const { keyring, accountId } = this.localTransferAccount();
+    await keyring.verifyLocalPairing(window.location.origin, accountId, sealed, receipt.trim());
+    if (keyring !== this.keyring) throw new UserError("登録中にロックされました。");
     saveLocalPairing(accountId, sealed);
   }
 

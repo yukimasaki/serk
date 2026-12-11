@@ -18,11 +18,13 @@ use crate::transfer::TransferSecret;
 
 pub const MAX_REQUEST_AGE_MS: u64 = 180_000;
 const MAX_PAYLOAD: usize = 4096;
+const CLOCK_SKEW_MS: u64 = 10_000;
 const PAIRING_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 
 const SERVICE_DOMAIN: &[u8] = b"serk/v1/web-local-service\0";
+const PAIRED_DOMAIN: &[u8] = b"serk/v1/web-local-paired\0";
 const REQUEST_DOMAIN: &[u8] = b"serk/v1/web-local-request\0";
 const RESPONSE_DOMAIN: &[u8] = b"serk/v1/web-local-response\0";
 const CIPHER_DOMAIN: &[u8] = b"serk/v1/web-local-payload\0";
@@ -51,13 +53,24 @@ impl PairingKey {
 
     /// 利用者が WebUI から初回セットアップへ渡すコード。
     pub fn code(&self) -> Zeroizing<String> {
-        Zeroizing::new(B64.encode(self.0))
+        Zeroizing::new(B64.encode(self.as_bytes()))
     }
 
     pub fn service_id(&self, origin: &str, account_id: &str) -> Result<String> {
         let scope =
             serde_json::to_vec(&(origin, account_id)).map_err(|_| Error::MalformedPayload)?;
         self.tag(SERVICE_DOMAIN, &scope, &[])
+    }
+
+    /// 登録を保存したサービスから WebUI へ渡す公開の確認値。
+    pub fn receipt(&self, origin: &str, account_id: &str) -> Result<String> {
+        let slot = pairing_slot(origin, account_id)?;
+        self.tag(PAIRED_DOMAIN, slot.as_bytes(), &[])
+    }
+
+    pub fn verify_receipt(&self, origin: &str, account_id: &str, receipt: &str) -> Result<()> {
+        let slot = pairing_slot(origin, account_id)?;
+        self.verify(PAIRED_DOMAIN, slot.as_bytes(), &[], receipt)
     }
 
     fn mac(&self, domain: &[u8], request: &[u8], payload: &[u8]) -> Result<Hmac<Sha256>> {
@@ -214,7 +227,7 @@ impl Request {
         decode::<16>(&self.request_id)?;
         decode::<32>(&self.recipient)?;
         if self.expires_at_ms <= now_ms
-            || self.expires_at_ms.saturating_sub(now_ms) > MAX_REQUEST_AGE_MS
+            || self.expires_at_ms.saturating_sub(now_ms) > MAX_REQUEST_AGE_MS + CLOCK_SKEW_MS
         {
             return Err(Error::MalformedPayload);
         }
@@ -448,6 +461,27 @@ mod tests {
         let reply = offer.respond(&pairing, &scope, 11, &[42; 32]).unwrap();
         let plaintext = pending.receive(&pairing, &reply, 12).unwrap();
         assert_eq!(&*plaintext, &[42; 32]);
+    }
+
+    #[test]
+    fn a_small_clock_difference_does_not_extend_the_actual_deadline() {
+        let pairing = PairingKey::generate().unwrap();
+        let scope = scope();
+        let pending = Pending::begin(scope.clone(), &pairing, CLOCK_SKEW_MS * 2).unwrap();
+        assert!(
+            pending
+                .offer()
+                .verify(&pairing, &scope, CLOCK_SKEW_MS)
+                .is_ok()
+        );
+        assert!(
+            pending
+                .offer()
+                .verify(&pairing, &scope, CLOCK_SKEW_MS - 1)
+                .is_err()
+        );
+        let expires = pending.offer().request.expires_at_ms;
+        assert!(pending.offer().verify(&pairing, &scope, expires).is_err());
     }
 
     #[test]

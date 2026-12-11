@@ -163,17 +163,29 @@ impl Keyring {
         self.master.as_ref().ok_or_else(locked)
     }
 
-    fn web_pairing(&self, expected: &Scope, wrapped: &str) -> Result<PairingKey, JsError> {
+    fn web_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+        wrapped: &str,
+    ) -> Result<PairingKey, JsError> {
         let (id, key) = self.account.as_ref().ok_or_else(locked)?;
-        if id != &expected.account_key_id || self.next_account.is_some() {
+        if self.next_account.is_some() {
             return Err(JsError::new("Account Key を確認できません"));
         }
-        let slot = pairing_slot(&expected.origin, &expected.account_id).map_err(to_js_error)?;
+        let slot = pairing_slot(origin, account_id).map_err(to_js_error)?;
         let aad = serk_core::Aad::new(slot, id, serk_core::RecordKind::WebPairing);
         let plaintext =
             serk_core::decrypt(&key.as_symmetric_key(), &parse_envelope(wrapped)?, &aad)
                 .map_err(to_js_error)?;
         PairingKey::from_slice(plaintext.as_bytes()).map_err(to_js_error)
+    }
+
+    fn local_transfer_pairing(&self, scope: &Scope, wrapped: &str) -> Result<PairingKey, JsError> {
+        if self.account.as_ref().map(|(id, _)| id) != Some(&scope.account_key_id) {
+            return Err(JsError::new("Account Key を確認できません"));
+        }
+        self.web_pairing(&scope.origin, &scope.account_id, wrapped)
     }
 
     fn vault_key(&self, vault_id: &str) -> Result<&SymmetricKey, JsError> {
@@ -313,6 +325,18 @@ impl Keyring {
         Ok(Uint8Array::from(bytes.as_slice()))
     }
 
+    pub fn verify_local_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+        sealed: &str,
+        receipt: &str,
+    ) -> Result<(), JsError> {
+        self.web_pairing(origin, account_id, sealed)?
+            .verify_receipt(origin, account_id, receipt)
+            .map_err(|_| JsError::new("Windows サービスの登録確認コードが一致しません"))
+    }
+
     /// 現在の Vault Key を、認証したサービスの要求に応じて封じる。
     pub fn seal_local_vault(
         &self,
@@ -328,7 +352,7 @@ impl Keyring {
         let Subject::VaultKey { vault_id, .. } = &scope.subject else {
             return Err(JsError::new("Vault の預託要求が必要です"));
         };
-        let pairing = self.web_pairing(&scope, sealed_pairing)?;
+        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
         let key = self.vault_key(vault_id)?;
         let reply = offer
             .respond(&pairing, &scope, now_ms, key.as_bytes())
@@ -352,7 +376,7 @@ impl Keyring {
         if scope.subject != Subject::CreatorCheckpoint {
             return Err(JsError::new("確認値の登録要求が必要です"));
         }
-        let pairing = self.web_pairing(&scope, sealed_pairing)?;
+        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
         let reply = offer
             .respond(&pairing, &scope, now_ms, checkpoint.as_bytes())
             .map_err(to_js_error)?;
@@ -371,7 +395,7 @@ impl Keyring {
             .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
         let scope: Scope = serde_json::from_str(expected_json)
             .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
-        let pairing = self.web_pairing(&scope, sealed_pairing)?;
+        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
         offer.verify(&pairing, &scope, now_ms).map_err(to_js_error)
     }
 

@@ -93,8 +93,11 @@ impl<P: Platform> Service<P> {
         if self.core().lock_epoch() != epoch {
             return Response::err(id, ErrorCode::Locked, "承認中にロックされました");
         }
+        let Ok(receipt) = pairing.receipt(origin, account_id) else {
+            return bad(id, "invalid pairing scope");
+        };
         match self.platform.save_web_pairing(&slot, &pairing) {
-            Ok(()) => Response::ok(id, serde_json::json!({"paired": true})),
+            Ok(()) => Response::ok(id, serde_json::json!({"receipt": receipt})),
             Err(e) => platform_err(id, e),
         }
     }

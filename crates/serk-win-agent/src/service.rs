@@ -3255,10 +3255,11 @@ mod tests {
         .to_string();
         assert_eq!(service.challenge(&pair).choices, [CHOICE_ONCE]);
         assert!(service.mock.st().web_pairs.is_empty());
-        assert_eq!(
-            service.approved(&pair, key(), CHOICE_ONCE)["result"]["paired"],
-            true
-        );
+        let confirmed = service.approved(&pair, key(), CHOICE_ONCE);
+        let receipt = confirmed["result"]["receipt"].as_str().unwrap();
+        pairing
+            .verify_receipt(origin, &account_id, receipt)
+            .unwrap();
 
         service.unlock();
         let scope = Scope {

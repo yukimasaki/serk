@@ -52,8 +52,10 @@ pub(crate) fn pair_web(ctx: &Ctx) -> anyhow::Result<()> {
     let pairing = PairingKey::from_slice(&bytes)?;
     drop(bytes);
     drop(code);
-    link.local_pair(&origin, id, &account.tag, &pairing)?;
-    println!("Windows サービスに WebUI を登録しました。");
+    let receipt = link.local_pair(&origin, id, &account.tag, &pairing)?;
+    pairing.verify_receipt(&origin, id, &receipt)?;
+    println!("WebUI に次の登録確認コードを入力してください。");
+    println!("{receipt}");
     Ok(())
 }
 
