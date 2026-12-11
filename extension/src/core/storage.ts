@@ -5,7 +5,7 @@
  *   アクセストークン、ロックの期限（最後に操作した時刻）
  * - `chrome.storage.local`（ディスク）：サーバの URL・メールアドレス・鍵導出のパラメータ（秘密ではない）、
  *   Secret Key（利用者が「置かない」を選ばなければ）、拡張用のセッションのリフレッシュトークンと ID、
- *   選んだ Vault の ID、確認済みの基準、設定
+ *   選んだ Vault の ID、確認済みの基準、復旧通知、設定
  *
  * Master Key とマスターパスワードは、どちらにも置かない。どちらの保存場所も、書く前に
  * `setAccessLevel` で `TRUSTED_CONTEXTS`（拡張のページと service worker）に絞る。
@@ -159,9 +159,26 @@ export function accountKnownKey(serverUrl: string, accountId: string): string {
   return `known:${serverUrl}|${accountId}`;
 }
 
-/** この拡張で知らせた、復旧キーでの再設定の時刻（`GET /account` の `recovery_used_at`）を置くキー（ADR 0018 の 6）。 */
+/** 復旧キーでの再設定の通知を、サーバとアカウントごとに保存するキー。 */
 export function recoveryNoticeKey(serverUrl: string, accountId: string): string {
   return `recoveryNotice:${serverUrl}|${accountId}`;
+}
+
+export type StoredRecoveryNotice = {
+  at: number;
+  device: string | null;
+  acknowledged: boolean;
+};
+
+export function parseRecoveryNotice(value: unknown): StoredRecoveryNotice | null {
+  // 旧版が「表示した時刻」として保存した数値は、既読操作がないので再表示する。
+  const saved = typeof value === "number" ? { at: value, device: null, acknowledged: false } : value;
+  if (!isObject(saved)) return null;
+  const { at, device, acknowledged } = saved;
+  if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0 || at > 8_640_000_000_000_000) return null;
+  if (device !== null && typeof device !== "string") return null;
+  if (typeof acknowledged !== "boolean") return null;
+  return { at, device, acknowledged };
 }
 
 /** アカウントの印（`account_id` の一覧と、メールアドレスごとの `account_id`）を置くキー（サーバごと）。 */

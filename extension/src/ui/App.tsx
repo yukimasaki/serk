@@ -22,6 +22,7 @@ export function App({ bridge }: { bridge: Bridge }) {
   // 承認を待つあいだの読み直しを続けてよいか。応答が返ったら、表示を変える前に同じ処理の中で偽にし、
   // あとから届いた読み直しの古い応答（ロック中・指紋あり）で上書きしない（#135）
   const pollingAgent = useRef(false);
+  const [acknowledgedRecovery, setAcknowledgedRecovery] = useState<ReadonlySet<string>>(() => new Set());
   const sendFull = useCallback(
     async (req: Request): Promise<Response | null> => {
       setBusy(true);
@@ -30,6 +31,9 @@ export function App({ bridge }: { bridge: Bridge }) {
       try {
         const res = await bridge.send(req);
         if (req.type === "unlockAgent") pollingAgent.current = false;
+        if (res.ok && res.acknowledgedRecoveryNotice && req.type === "acknowledgeRecoveryNotice") {
+          setAcknowledgedRecovery((ids) => new Set(ids).add(req.id));
+        }
         setView(res.view);
         if (!res.ok) setError(res.error);
         else if (res.message) setMessage(res.message);
@@ -230,8 +234,22 @@ export function App({ bridge }: { bridge: Bridge }) {
     );
   }
 
+  const recovery = view.recoveryNotice;
   return (
     <Shell>
+      {recovery && !acknowledgedRecovery.has(recovery.id) && (
+        <div className="mb-2 rounded bg-amber-50 p-2 text-sm text-amber-900">
+          <p role="status">{recovery.text}</p>
+          <button
+            type="button"
+            className={`${subtle} mt-2`}
+            disabled={busy}
+            onClick={() => void send({ type: "acknowledgeRecoveryNotice", id: recovery.id })}
+          >
+            既読にする
+          </button>
+        </div>
+      )}
       {view.notices.map((n) => (
         <p key={n} className="mb-2 rounded bg-amber-50 p-2 text-sm text-amber-900" role="status">
           {n}
