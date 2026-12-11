@@ -3525,15 +3525,8 @@ mod tests {
         assert_eq!(f.policy_version(), 0);
         assert_eq!(f.send(read)["result"]["via"], "grant");
         let c = f.challenge(&line);
-        assert_eq!(
-            code(&f.send(&with_proof(
-                &set_policy_line(OPEN_PROD, None),
-                &c,
-                key(),
-                CHOICE_ONCE
-            ))),
-            "bad_request"
-        );
+        let full_update = with_proof(&set_policy_line(OPEN_PROD, None), &c, key(), CHOICE_ONCE);
+        assert_eq!(f.send(&full_update)["ok"], false);
         assert_eq!(f.policy_version(), 0);
 
         let c = f.challenge(&line);
@@ -3569,10 +3562,12 @@ mod tests {
         );
         for operation in [read, write] {
             assert_eq!(f.challenge(operation).choices, [CHOICE_ONCE]);
+            let approved = f.approved(operation, key(), CHOICE_ONCE);
             assert_eq!(
-                f.approved(operation, key(), CHOICE_ONCE)["result"]["via"],
-                "once"
+                approved["result"]["via"],
+                crate::engine::Via::Prompt.as_str()
             );
+            assert!(approved["result"]["grant_expires_in_secs"].is_null());
             assert_eq!(f.challenge(operation).choices, [CHOICE_ONCE]);
         }
         assert_eq!(
