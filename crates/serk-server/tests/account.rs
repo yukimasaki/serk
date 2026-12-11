@@ -6,6 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -23,6 +26,8 @@ use serk_server::config::{Argon2Cost, Settings};
 use serk_server::{AppState, db, router};
 use sqlx::SqlitePool;
 use tower::ServiceExt as _;
+use tracing::instrument::WithSubscriber as _;
+use tracing_subscriber::prelude::*;
 
 /// テストの目標（テスト用の範囲に収まる小さなコスト）。
 const TARGET: Argon2Cost = Argon2Cost {
@@ -673,6 +678,37 @@ async fn get_account_returns_a_stable_account_id() {
 }
 
 #[tokio::test]
+async fn get_account_does_not_log_an_error_on_success() {
+    struct CaptureError(Arc<AtomicBool>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureError {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let client = Client::new("account@example.com");
+    register(&app, &client, None).await;
+    let token = login(&app, &client).await;
+    let logged_error = Arc::new(AtomicBool::new(false));
+    let subscriber = tracing_subscriber::registry().with(CaptureError(logged_error.clone()));
+    let response = app
+        .call(Method::GET, "/api/v1/account", Some(&token), None)
+        .with_subscriber(subscriber)
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(!logged_error.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
 async fn user_ids_are_not_reused_after_deletion() {
     let pool = db::connect_in_memory().await.unwrap();
     let app = start(&pool, None).await;
@@ -863,6 +899,7 @@ fn owned_rows(table: &str) -> Option<&'static str> {
         "users" => "id = ?",
         "sessions"
         | "vaults"
+        | "account_encryption_keys"
         | "items"
         | "tombstones"
         | "master_kdf_staged_vaults"
@@ -903,6 +940,9 @@ async fn seed_every_table(pool: &SqlitePool, email: &str, base: i64) {
             .unwrap();
     let (vault_pk, item_pk) = (base + 1, base + 2);
     let statements = [
+        "INSERT INTO account_encryption_keys
+            (user_id, account_key_id, key_id, generation, public_key, wrapped_private_key, public_key_mac)
+         VALUES (?1, 'a', '0123456789abcdef0123456789abcdef', 1, 'p', 'w', 'm')",
         "INSERT INTO vaults (pk, user_id, id, encrypted_metadata, wrapped_key, generation, version,
                              sync_cursor, data_bytes, created_at, updated_at, key_epoch)
          VALUES (?2, ?1, 'v', 'm', 'w', 1, 1, 1, 2, 0, 0, 1)",
