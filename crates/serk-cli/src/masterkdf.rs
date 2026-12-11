@@ -222,7 +222,7 @@ pub struct Masters {
     keys: Vec<Entry>,
     /// 導出に使った `kdf_known` と候補（[`Masters::derive`] で作ったときだけ）。
     source: Option<Box<(Vec<KnownMasterKdf>, Option<KdfCandidate>)>>,
-    account_encryption: Option<crate::state::AccountEncryptionState>,
+    account_encryption: Option<Box<crate::state::AccountEncryptionState>>,
 }
 
 /// 鍵束に置く形の先頭の印（古い版は Master Key の 32 バイトだけを置いていた）。
@@ -308,7 +308,7 @@ impl Masters {
     /// `account` の `kdf_known` と候補から導出したものか（同じなら導出し直さなくてよい）。
     pub fn derived_from(&self, account: &Account) -> bool {
         self.source.as_deref() == Some(&source_of(account))
-            && self.account_encryption.as_ref()
+            && self.account_encryption.as_deref()
                 == account
                     .account_encryption
                     .as_ref()
@@ -381,7 +381,7 @@ impl Masters {
     }
 
     pub fn account_encryption(&self) -> Option<&crate::state::AccountEncryptionState> {
-        self.account_encryption.as_ref()
+        self.account_encryption.as_deref()
     }
 
     /// その世代で Vault Key を包む鍵（今の Account Key か Master Key。候補は含めない）。その世代が
@@ -498,12 +498,13 @@ impl Masters {
     }
 }
 
-fn account_encryption_for(account: &Account) -> Option<crate::state::AccountEncryptionState> {
+fn account_encryption_for(account: &Account) -> Option<Box<crate::state::AccountEncryptionState>> {
     account
         .account_encryption
         .as_ref()
         .filter(|state| account.account_id.as_deref() == Some(state.account_id.as_str()))
         .cloned()
+        .map(Box::new)
 }
 
 /// `known` が版 2 の世代なら、控えた Account Key をその世代の Master Key で開く。開けなければ

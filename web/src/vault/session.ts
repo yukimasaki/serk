@@ -284,8 +284,14 @@ function itemKey(vaultId: string, itemId: string): string {
  * Vault Key を開き直すか。ラップ済み鍵が変わったときに加え、鍵の世代だけが変わったときも開き直す。
  * 世代はラップ済み鍵の AAD に入っているので、開き直して確かめてから確認済みとして残す（ADR 0013）。
  */
+function sameVaultKey(a: ServerVault, b: ServerVault): boolean {
+  return a.generation === b.generation && a.key_epoch === b.key_epoch && a.wrapped_key === b.wrapped_key
+    && a.account_key_id === b.account_key_id && a.key_wrap_kind === b.key_wrap_kind
+    && a.recipient_key_id === b.recipient_key_id && a.recipient_key_generation === b.recipient_key_generation;
+}
+
 function keyChangedFrom(prev: { server: ServerVault } | undefined, v: ServerVault): boolean {
-  return !prev || prev.server.wrapped_key !== v.wrapped_key || prev.server.key_epoch !== v.key_epoch;
+  return !prev || !sameVaultKey(prev.server, v);
 }
 
 function isRollback(known: Known | undefined, next: ServerItem): boolean {
@@ -1986,12 +1992,14 @@ export class VaultSession {
     const redecrypt = new Set<string>();
     // このページで照らす Vault と、削除された Vault（鍵は上で捨てた）は、あとの `revokeStale` で照らさない。
     const inPageVaults = new Set([...page.vaults.map((v) => v.id), ...deletedVaults]);
+    let encryptionRequest: Promise<AccountEncryptionState> | undefined;
+    const loadEncryption = () => encryptionRequest ??= this.api.accountEncryptionKey();
     for (const v of page.vaults) {
       const prev = prevVault(v.id);
       if (prev && prev.server.sync_cursor > v.sync_cursor) continue;
       // 鍵が変わっていなくても照らす（ほかのタブが確かめた世代が上がっているかもしれない）。
       const reused = !!prev && !keyChangedFrom(prev, v) && this.openVaults.has(v.id);
-      const opened = await this.gateVault(keyring, v, "open");
+      const opened = await this.gateVault(keyring, v, "open", loadEncryption);
       const keyChanged = !reused || !opened;
       let meta = prev?.meta ?? null;
       if (keyChanged || prev?.server.encrypted_metadata !== v.encrypted_metadata) {
@@ -2151,7 +2159,10 @@ export class VaultSession {
    * 同期・変更の API の応答・暗号化と復号・ローテーションのどの経路も、Vault Key を使う前に
    * これを通す。経路ごとに照合を書くと、照合の漏れる経路が出るため。
    */
-  private async gateVault(keyring: RemoteKeyring, v: ServerVault, mode: "open" | "use"): Promise<boolean> {
+  private async gateVault(
+    keyring: RemoteKeyring, v: ServerVault, mode: "open" | "use",
+    loadEncryption = () => this.api.accountEncryptionKey(),
+  ): Promise<boolean> {
     this.knownRevisions.refresh();
     const known = this.knownRevisions.getVault(v.id);
     if (known && v.key_epoch < known.revision) {
@@ -2164,10 +2175,7 @@ export class VaultSession {
       return false;
     }
     const held = this.openedAs.get(v.id);
-    if (held && held.generation === v.generation && held.key_epoch === v.key_epoch
-      && held.wrapped_key === v.wrapped_key && held.account_key_id === v.account_key_id
-      && held.key_wrap_kind === v.key_wrap_kind && held.recipient_key_id === v.recipient_key_id
-      && held.recipient_key_generation === v.recipient_key_generation) return true;
+    if (held && sameVaultKey(held, v)) return true;
     if (mode === "use") {
       if (held && (!isSymmetricVaultWrap(held) || !isSymmetricVaultWrap(v))) {
         await keyring.closeVault(v.id);
@@ -2181,7 +2189,7 @@ export class VaultSession {
     let recipient = publicVaultRecipient(v, this.accountId, state);
     if (!isSymmetricVaultWrap(v) && recipient === null) {
       try {
-        state = await this.api.accountEncryptionKey();
+        state = await loadEncryption();
         if (this.accountEncryption !== null && state.last_generation < this.accountEncryption.last_generation) {
           state = null;
         }
