@@ -760,9 +760,12 @@ mod tests {
     }
 
     #[test]
-    fn user_keyring_recovers_links_after_lock_and_expiry() {
+    fn user_keyring_removes_links_on_lock() {
+        use keyutils_raw::{KEY_SPEC_USER_KEYRING, KeyringSerial, keyctl_search};
         use linux_keyutils::{KeyError, KeyRing, KeyRingIdentifier};
+        use rustix::io::Errno;
 
+        // UID 全体でクォータを共有するため、利用者の鍵束に対する確認は 1 回ずつに絞る。
         if keyring_unavailable() {
             return;
         }
@@ -770,8 +773,11 @@ mod tests {
         let mut nonce = [0_u8; 16];
         getrandom::getrandom(&mut nonce).unwrap();
         let tag = format!("{:032x}", u128::from_ne_bytes(nonce));
-        let name = name(&tag, "test-lock");
-        assert!(matches!(ring.search(&name), Err(KeyError::KeyDoesNotExist)));
+        let direct_name = name(&tag, "test-lock");
+        assert!(matches!(
+            ring.search(&direct_name),
+            Err(KeyError::KeyDoesNotExist)
+        ));
 
         let master_ring = imp::MasterRing::open(KeyRingIdentifier::User).unwrap();
         assert!(master_ring.get(&tag).unwrap().is_none());
@@ -782,42 +788,57 @@ mod tests {
                 let _ = self.2.remove(&self.3);
             }
         }
-        let cleanup = Cleanup(ring, name, master_ring, tag);
+        let cleanup = Cleanup(ring, direct_name, master_ring, tag);
         imp::put_in(ring, &cleanup.1, b"before-replacement", Some(60)).unwrap();
         let previous = ring.search(&cleanup.1).unwrap();
-        for _ in 0..100 {
-            imp::put_in(ring, &cleanup.1, b"test", Some(60)).unwrap();
-            let key = ring.search(&cleanup.1).unwrap();
-            assert_ne!(key.get_id(), previous.get_id());
-            assert!(imp::remove_from(ring, &cleanup.1).unwrap());
-            assert!(matches!(
-                ring.unlink_key(key),
-                Err(KeyError::KeyDoesNotExist | KeyError::MissingFileOrDirectory)
-            ));
-            assert!(matches!(
-                ring.search(&cleanup.1),
-                Err(KeyError::KeyDoesNotExist)
-            ));
-        }
+        imp::put_in(ring, &cleanup.1, b"test", Some(60)).unwrap();
+        let key = ring.search(&cleanup.1).unwrap();
+        assert_ne!(key.get_id(), previous.get_id());
+        assert!(imp::remove_from(ring, &cleanup.1).unwrap());
+        assert!(matches!(
+            ring.unlink_key(key),
+            Err(KeyError::KeyDoesNotExist | KeyError::MissingFileOrDirectory)
+        ));
+        assert!(matches!(
+            ring.search(&cleanup.1),
+            Err(KeyError::KeyDoesNotExist)
+        ));
 
-        for _ in 0..100 {
-            cleanup.2.put(&cleanup.3, b"test", 60).unwrap();
-            assert!(cleanup.2.get(&cleanup.3).unwrap().is_some());
-            cleanup.2.remove(&cleanup.3).unwrap();
-            assert!(cleanup.2.get(&cleanup.3).unwrap().is_none());
+        let parent = KeyringSerial::new(KEY_SPEC_USER_KEYRING).unwrap();
+        let child_name = name(&cleanup.3, "unlock-v2");
+        cleanup.2.put(&cleanup.3, b"test", 1).unwrap();
+        assert!(keyctl_search(parent, "keyring", &child_name, None).is_ok());
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(cleanup.2.get(&cleanup.3).unwrap().is_none());
+        cleanup.2.remove(&cleanup.3).unwrap();
+        assert_eq!(
+            keyctl_search(parent, "keyring", &child_name, None)
+                .unwrap_err()
+                .0,
+            Errno::NOKEY.raw_os_error()
+        );
+    }
+
+    #[test]
+    fn expired_master_key_can_be_locked_or_replaced() {
+        if keyring_unavailable() {
+            return;
         }
+        let temp = crate::testing::TempDir::new();
+        let home = Home::new(temp.path());
+        let tag = "test-expired-master";
 
         // 期限を迎えたあと、直接ロックするときと、再解錠してからロックするときを両方通す。
         for replace in [false, true] {
-            cleanup.2.put(&cleanup.3, b"test", 1).unwrap();
+            put_master(&home, tag, b"test", 1).unwrap();
             std::thread::sleep(std::time::Duration::from_secs(2));
-            assert!(cleanup.2.get(&cleanup.3).unwrap().is_none());
+            assert!(get_master(&home, tag).unwrap().is_none());
             if replace {
-                cleanup.2.put(&cleanup.3, b"replacement", 60).unwrap();
-                assert!(cleanup.2.get(&cleanup.3).unwrap().is_some());
+                put_master(&home, tag, b"replacement", 60).unwrap();
+                assert!(get_master(&home, tag).unwrap().is_some());
             }
-            cleanup.2.remove(&cleanup.3).unwrap();
-            assert!(cleanup.2.get(&cleanup.3).unwrap().is_none());
+            remove_master(&home, tag).unwrap();
+            assert!(get_master(&home, tag).unwrap().is_none());
         }
     }
 }
