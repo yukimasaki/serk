@@ -16,6 +16,18 @@ const MAX_PENDING_TRANSFERS: usize = 16;
 #[derive(Default)]
 pub(super) struct LocalTransfers(HashMap<String, Transfer>, HashMap<String, (Scope, u64)>);
 
+impl LocalTransfers {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn purge(&mut self) {
+        let now = now_ms();
+        self.0
+            .retain(|_, transfer| transfer.pending.offer().request.expires_at_ms > now);
+    }
+}
+
 struct Transfer {
     pending: Pending,
     account_tag: String,
@@ -29,19 +41,25 @@ fn now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
+fn pairing_slot(origin: &str, account_id: &str, tag: &str) -> serk_core::Result<String> {
+    let scope = serk_core::local_transfer::pairing_slot(origin, account_id)?;
+    Ok(format!("{scope}-{tag}"))
+}
+
 impl<P: Platform> Service<P> {
     pub(super) fn local_pair(
         &self,
         id: Option<u64>,
         origin: &str,
         account_id: &str,
+        account_tag: &str,
         material: &SecretString,
         proof: Option<&ApprovalProof>,
     ) -> Response {
         let Some(signed) = self.signed() else {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
         };
-        let Ok(slot) = serk_core::local_transfer::pairing_slot(origin, account_id) else {
+        let Ok(slot) = pairing_slot(origin, account_id, account_tag) else {
             return bad(id, "invalid pairing scope");
         };
         let Some(pairing) =
@@ -62,7 +80,7 @@ impl<P: Platform> Service<P> {
         if let Err(response) = self.signed_gate(
             signed,
             id,
-            Subject::local_transfer("pair_webui", service_id.as_bytes()),
+            Subject::local_transfer("pair_webui", format!("{slot}:{service_id}").as_bytes()),
             &prompt,
             None,
             epoch,
@@ -90,8 +108,7 @@ impl<P: Platform> Service<P> {
         let Some(signed) = self.signed() else {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
         };
-        let Ok(slot) = serk_core::local_transfer::pairing_slot(&scope.origin, &scope.account_id)
-        else {
+        let Ok(slot) = pairing_slot(&scope.origin, &scope.account_id, &account_tag) else {
             return bad(id, "invalid pairing scope");
         };
         let (generation, lock_epoch) = {

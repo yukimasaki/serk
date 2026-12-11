@@ -248,6 +248,7 @@ pub enum Command {
     LocalPair {
         origin: String,
         account_id: String,
+        account_tag: String,
         material: SecretString,
     },
     LocalTransferBegin {
@@ -1057,6 +1058,7 @@ impl Command {
             "local_pair" => Command::LocalPair {
                 origin: required(r.transfer_origin, "transfer_origin")?,
                 account_id: required(r.transfer_account_id, "transfer_account_id")?,
+                account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
                 material: secret_from_raw(required(r.material, "material")?, "material")?,
             },
             "local_transfer_begin" => Command::LocalTransferBegin {
@@ -1187,8 +1189,10 @@ impl Command {
             Command::LocalPair {
                 origin,
                 account_id,
+                account_tag,
                 material,
             } => {
+                check_transfer_tag(account_tag)?;
                 serk_core::local_transfer::pairing_slot(origin, account_id)
                     .map_err(|_| "invalid pairing scope")?;
                 if material.expose().len() != base64_len(VAULT_KEY_LEN) {
@@ -1198,18 +1202,7 @@ impl Command {
             }
             Command::LocalTransferBegin { scope, account_tag } => {
                 scope.validate().map_err(|_| "invalid transfer scope")?;
-                if scope.subject == serk_core::local_transfer::Subject::CreatorCheckpoint
-                    && account_tag.is_empty()
-                {
-                    return Ok(());
-                }
-                if account_tag.len() != 12
-                    || !account_tag
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    return Err("invalid local account tag".into());
-                }
+                check_transfer_tag(account_tag)?;
                 Ok(())
             }
             Command::LocalTransferFinish {
@@ -1394,6 +1387,17 @@ pub fn is_valid_id(s: &str) -> bool {
         && s.len() <= MAX_ID_LEN
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+fn check_transfer_tag(tag: &str) -> Result<(), String> {
+    if tag.len() == 12
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Ok(());
+    }
+    Err("invalid local account tag".into())
 }
 
 fn check_id(field: &'static str, s: &str) -> Result<(), String> {

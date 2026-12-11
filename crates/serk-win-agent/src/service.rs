@@ -389,6 +389,7 @@ impl<P: Platform> Service<P> {
     fn drop_pending(&self) {
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).clear();
+            lock_ignoring_poison(&s.local_transfers).clear();
         }
     }
 
@@ -530,6 +531,12 @@ impl<P: Platform> Service<P> {
         let locked = self.core().tick(now);
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).purge(now);
+            let mut transfers = lock_ignoring_poison(&s.local_transfers);
+            if locked {
+                transfers.clear();
+            } else {
+                transfers.purge();
+            }
         }
         locked
     }
@@ -592,8 +599,9 @@ impl<P: Platform> Service<P> {
             Command::LocalPair {
                 origin,
                 account_id,
+                account_tag,
                 material,
-            } => self.local_pair(id, &origin, &account_id, &material, proof),
+            } => self.local_pair(id, &origin, &account_id, &account_tag, &material, proof),
             Command::LocalTransferBegin { scope, account_tag } => {
                 self.local_transfer_begin(id, scope, account_tag)
             }
@@ -605,6 +613,9 @@ impl<P: Platform> Service<P> {
             Command::Lock => {
                 // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
                 let was = self.core().lock();
+                if let Some(signed) = self.signed() {
+                    lock_ignoring_poison(&signed.local_transfers).clear();
+                }
                 Response::ok(id, json!({"locked": true, "was_unlocked": was}))
             }
             Command::ApprovePolicy { .. } if self.signed().is_some() => Response::err(
@@ -1968,6 +1979,7 @@ mod tests {
         /// `save_policy` で書いた版番号と本文。
         policy: Option<(u64, Vec<u8>)>,
         fail_policy_save: bool,
+        web_pairs: std::collections::BTreeMap<String, serk_core::local_transfer::PairingKey>,
     }
 
     #[derive(Clone)]
@@ -2097,6 +2109,27 @@ mod tests {
             st.saves += 1;
             Ok(())
         }
+        fn load_web_pairing(
+            &self,
+            slot: &str,
+        ) -> Result<Option<serk_core::local_transfer::PairingKey>, PlatformError> {
+            Ok(self.st().web_pairs.get(slot).map(|key| {
+                serk_core::local_transfer::PairingKey::from_slice(key.as_bytes()).unwrap()
+            }))
+        }
+
+        fn save_web_pairing(
+            &self,
+            slot: &str,
+            key: &serk_core::local_transfer::PairingKey,
+        ) -> Result<(), PlatformError> {
+            self.st().web_pairs.insert(
+                slot.to_owned(),
+                serk_core::local_transfer::PairingKey::from_slice(key.as_bytes()).unwrap(),
+            );
+            Ok(())
+        }
+
         fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError> {
             Ok(self.st().policy_mac.clone())
         }
@@ -3222,6 +3255,78 @@ mod tests {
 
     fn request_of(c: &ApprovalChallenge) -> Value {
         serde_json::from_str(&c.request).unwrap()
+    }
+
+    #[test]
+    fn local_transfer_requires_the_paired_browser_and_one_time_windows_approval() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use serk_core::local_transfer::{Offer, PairingKey, Scope, Subject, vault_key_id};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let service = Signed::new();
+        let origin = "https://example.com";
+        let account_id = URL_SAFE_NO_PAD.encode([1; 16]);
+        let local_tag = "a1a2a3a4a5a6";
+        let pairing = PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": origin,
+            "transfer_account_id": account_id, "transfer_account_tag": local_tag,
+            "material": B64.encode(pairing.as_bytes()),
+        })
+        .to_string();
+        assert_eq!(service.challenge(&pair).choices, [CHOICE_ONCE]);
+        assert!(service.mock.st().web_pairs.is_empty());
+        assert_eq!(
+            service.approved(&pair, key(), CHOICE_ONCE)["result"]["paired"],
+            true
+        );
+
+        service.unlock();
+        let scope = Scope {
+            origin: origin.to_owned(),
+            account_id,
+            account_key_id: "a1".repeat(16),
+            subject: Subject::VaultKey {
+                vault_id: "prod".into(),
+                generation: 1,
+                key_epoch: 2,
+            },
+        };
+        let mut begin = json!({
+            "v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope,
+            "transfer_account_tag": "a1a2a3a4a5aa",
+        });
+        assert_eq!(code(&service.send(&begin.to_string())), "not_found");
+        begin["transfer_account_tag"] = json!(local_tag);
+        let offered = service.send(&begin.to_string());
+        let offer: Offer = serde_json::from_value(offered["result"]["offer"].clone()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let reply = offer.respond(&pairing, &scope, now, &[42; 32]).unwrap();
+        let finish =
+            json!({"v": 2, "cmd": "local_transfer_finish", "transfer_reply": reply}).to_string();
+        let mut forged: Value = serde_json::from_str(&finish).unwrap();
+        forged["transfer_reply"]["authentication"] = json!(URL_SAFE_NO_PAD.encode([0; 32]));
+        assert_eq!(code(&service.send(&forged.to_string())), "denied");
+        assert!(service.mock.st().sealed.is_none());
+        let challenge = service.challenge(&finish);
+        assert_eq!(request_of(&challenge)["subject"]["kind"], "local_transfer");
+        let approved = with_proof(&finish, &challenge, key(), CHOICE_ONCE);
+        assert_eq!(service.send(&approved)["result"]["stored"], true);
+        assert_eq!(code(&service.send(&approved)), "not_found");
+        let key_id = vault_key_id(local_tag, "prod", 1, 2);
+        assert!(
+            service
+                .mock
+                .st()
+                .sealed
+                .as_ref()
+                .unwrap()
+                .keys
+                .contains_key(&key_id)
+        );
     }
 
     const STORE_PROD: &str = r#"{"v":2,"cmd":"store_key","key_id":"p","vault_id":"prod","material":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","persist":true,"grant_secs":300}"#;
