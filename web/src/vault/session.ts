@@ -950,6 +950,7 @@ export class VaultSession {
   /** 作り直しを進めている（このセッションで 1 つずつにする）。 */
   private accountKeyRotating = false;
   private accountKeyStarting = false;
+  private startingCreatorPin: CreatorRegistryPin | null = null;
   private creatorRegistrationAuth: string | undefined;
   /** Vault Key を開けた Vault（Worker の鍵束の中身と同じになるように保つ）。 */
   private openVaults = new Set<string>();
@@ -2248,8 +2249,20 @@ export class VaultSession {
     const accountId = this.accountId;
     const accountKeyId = this.master.account?.id;
     if (candidate && accountId && accountKeyId) {
-      const pin = browserCreatorPin(accountId, accountKeyId);
-      if (pin) {
+      const known = browserCreatorPin(accountId, accountKeyId);
+      const pending = this.master.pending?.id;
+      let pin = this.accountKeyStarting ? this.startingCreatorPin : known;
+      if (pending) {
+        const storageKey = this.rotationCreatorPinKey(accountId, pending);
+        const frozen = localStorage.getItem(storageKey);
+        if (frozen !== null) {
+          pin = parseCreatorPin(frozen);
+        } else if (known) {
+          localStorage.setItem(storageKey, JSON.stringify(known));
+          pin = known;
+        }
+      }
+      if (pin?.account_key_id === accountKeyId && pin.account_id === accountId) {
         const next = parseCreatorPin(await keyring.verifyCreatorRegistry(accountId, candidate, pin));
         if (this.keyring !== keyring) return () => undefined;
         if (next && (!(this.master.pending || this.accountKeyStarting) || sameCreatorPin(pin, next))
@@ -3709,12 +3722,19 @@ export class VaultSession {
     stepUp: StepUp = noStepUp,
   ): Promise<{ passkeys: number }> {
     if (this.accountKeyStarting) throw new UserError(ACCOUNT_KEY_ROTATION_IN_PROGRESS);
+    const current = this.master.account?.id;
+    this.startingCreatorPin = this.accountId && current ? browserCreatorPin(this.accountId, current) : null;
     this.accountKeyStarting = true;
     try {
       return await this.startAccountKeyRotation(password, secretKey, removePasskeys, stepUp);
     } finally {
       this.accountKeyStarting = false;
+      this.startingCreatorPin = null;
     }
+  }
+
+  private rotationCreatorPinKey(accountId: string, pending: string): string {
+    return `serk/creation-rotation/${accountId}/${pending}`;
   }
 
   private async startAccountKeyRotation(
@@ -3759,6 +3779,9 @@ export class VaultSession {
     if (pending === null || epoch !== this.epoch) {
       await prepared.keyring?.discardNextAccountKey().catch(() => undefined);
       throw new UserError("ロックされています。");
+    }
+    if (this.accountId && this.startingCreatorPin) {
+      localStorage.setItem(this.rotationCreatorPinKey(this.accountId, pending.id), JSON.stringify(this.startingCreatorPin));
     }
     let started: { pendingAccountKeyId: string; passkeys: number };
     try {
