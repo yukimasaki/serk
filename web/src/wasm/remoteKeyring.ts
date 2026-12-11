@@ -228,10 +228,6 @@ export class RemoteKeyring {
     return this.call("verify_local_offer", [offer, expected, sealed, Date.now()]);
   }
 
-  sealLocalVault(offer: string, expected: string, sealed: string): Promise<string> {
-    return this.call("seal_local_vault", [offer, expected, sealed, Date.now()]);
-  }
-
   sealLocalCheckpoint(offer: string, expected: string, sealed: string, checkpoint: string): Promise<string> {
     return this.call("seal_local_checkpoint", [offer, expected, sealed, checkpoint, Date.now()]);
   }

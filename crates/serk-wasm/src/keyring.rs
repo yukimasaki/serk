@@ -348,29 +348,6 @@ impl Keyring {
             .map_err(|_| JsError::new("Windows サービスの登録確認コードが一致しません"))
     }
 
-    /// 現在の Vault Key を、認証したサービスの要求に応じて封じる。
-    pub fn seal_local_vault(
-        &self,
-        offer_json: &str,
-        expected_json: &str,
-        sealed_pairing: &str,
-        now_ms: u64,
-    ) -> Result<String, JsError> {
-        let offer: Offer = serde_json::from_str(offer_json)
-            .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
-        let scope: Scope = serde_json::from_str(expected_json)
-            .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
-        let Subject::VaultKey { vault_id, .. } = &scope.subject else {
-            return Err(JsError::new("Vault の預託要求が必要です"));
-        };
-        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
-        let key = self.vault_key(vault_id)?;
-        let reply = offer
-            .respond(&pairing, &scope, now_ms, key.as_bytes())
-            .map_err(to_js_error)?;
-        serde_json::to_string(&reply).map_err(|_| to_js_error(serk_core::Error::MalformedPayload))
-    }
-
     /// WebUI が検証済みの確認値を、確認値専用の要求に応じて封じる。
     pub fn seal_local_checkpoint(
         &self,

@@ -189,10 +189,6 @@ export class KeyringHost {
         const [offer, expected, sealed, now] = args as [string, string, string, number];
         return this.keyring(handle).verify_local_offer(offer, expected, sealed, BigInt(now));
       }
-      case "seal_local_vault": {
-        const [offer, expected, sealed, now] = args as [string, string, string, number];
-        return this.keyring(handle).seal_local_vault(offer, expected, sealed, BigInt(now));
-      }
       case "seal_local_checkpoint": {
         const [offer, expected, sealed, checkpoint, now] = args as [string, string, string, string, number];
         return this.keyring(handle).seal_local_checkpoint(offer, expected, sealed, checkpoint, BigInt(now));
