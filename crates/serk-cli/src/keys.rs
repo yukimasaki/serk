@@ -49,7 +49,14 @@ pub fn vault_key_id(tag: &str, vault: &CachedVault) -> String {
         .chain_update(vault.key_epoch.to_be_bytes())
         .finalize();
     let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{tag}:v:{hex}")
+    // 拡張のサービス IPC は対称ラップ用の :v: だけを渡す。公開鍵ラップは作成者を再検証できる
+    // クライアントに限定し、サーバが同期応答のラップ種別を書き換えても拡張に渡らない名前にする。
+    let kind = if vault.wrapping.is_symmetric() {
+        "v"
+    } else {
+        "c"
+    };
+    format!("{tag}:{kind}:{hex}")
 }
 
 /// 端末鍵で暗号化するものの `item_id`。エージェントは承認画面の文面とポリシーの要約に、この値と

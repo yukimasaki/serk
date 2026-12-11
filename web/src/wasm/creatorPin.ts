@@ -48,17 +48,25 @@ export function latestCreatorPin(
 }
 
 export function browserCreatorPin(accountId: string, accountKeyId: string): CreatorRegistryPin | null {
-  const prefix = creatorPinPrefix(accountId, accountKeyId);
-  const records: [string, unknown][] = [];
-  for (let i = 0; i < localStorage.length; i += 1) {
-    const key = localStorage.key(i);
-    if (key?.startsWith(prefix)) records.push([key, localStorage.getItem(key)]);
+  try {
+    const prefix = creatorPinPrefix(accountId, accountKeyId);
+    const records: [string, unknown][] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(prefix)) records.push([key, localStorage.getItem(key)]);
+    }
+    return latestCreatorPin(records, accountId, accountKeyId);
+  } catch {
+    return null;
   }
-  return latestCreatorPin(records, accountId, accountKeyId);
 }
 
 /** 版は追記する。別タブの保存で古い版に戻さない。 */
 export function saveBrowserCreatorPin(pin: CreatorRegistryPin): boolean {
-  localStorage.setItem(creatorPinStorageKey(pin), JSON.stringify(pin));
-  return sameCreatorPin(browserCreatorPin(pin.account_id, pin.account_key_id), pin);
+  try {
+    localStorage.setItem(creatorPinStorageKey(pin), JSON.stringify(pin));
+    return sameCreatorPin(browserCreatorPin(pin.account_id, pin.account_key_id), pin);
+  } catch {
+    return false;
+  }
 }

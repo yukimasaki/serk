@@ -104,6 +104,20 @@ describe("鍵の階層の版 2", () => {
     await session.logout();
   });
 
+  it("新しい確認値のインポート後、同期が失敗しても旧一覧の平文を破棄する", async () => {
+    server.accountApi = true;
+    const { secretKey, vaultId, itemId } = await v2Account();
+    await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId);
+    const api = new ApiClient();
+    const session = await VaultSession.login(api, EMAIL, PASSWORD, secretKey);
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    vi.spyOn(api, "creatorRegistry").mockRejectedValueOnce(new Error("temporary"));
+    await expect(session.importCreatorCheckpoint(JSON.stringify({ ...pin, version: 2 }))).rejects.toThrow("temporary");
+    expect(session.item(vaultId, itemId)?.payload).toBeNull();
+    await session.logout();
+  });
+
   it("公開鍵レコード取得が一時的に失敗したページを次の同期で再試行する", async () => {
     server.accountApi = true;
     const { secretKey, vaultId, itemId } = await v2Account();

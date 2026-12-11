@@ -436,13 +436,8 @@ fn take_account_encryption_key(
         anyhow::ensure!(matches(&state), "公開鍵ラップの受取先を確認できません");
         cache.account_encryption = Some(state);
     }
-    let registry = with_sync_budget(home, account, deadline, |api| api.creator_registry())?
-        .context("署名鍵一覧が登録されていません")?;
-    anyhow::ensure!(
-        registry.account_id == account_id,
-        "署名鍵一覧のアカウントが一致しません"
-    );
-    cache.creator_registry = Some(registry);
+    let registry = with_sync_budget(home, account, deadline, |api| api.creator_registry())?;
+    cache.creator_registry = registry.filter(|registry| registry.account_id == account_id);
     cache.attach_account_encryption();
     Ok(())
 }
@@ -1523,15 +1518,23 @@ fn verify_derived(
 ///
 /// 取り出しは [`keys::open_vault_key`] を通す（確認済みの鍵の世代と照らし、取り出せたら残す）。
 fn verify_master(home: &Home, masters: &Masters, cache: &Cache) -> anyhow::Result<()> {
-    if let Some(v) = cache.vaults.values().next() {
-        // 鍵の世代が古いときは、その理由のまま返す（パスワードの誤りと取り違えない）。
+    if let Some(v) = cache
+        .vaults
+        .values()
+        .find(|vault| vault.wrapping.is_symmetric())
+    {
         keys::check_vault_epoch(Some(home), v)?;
-        let opened = keys::open_vault_key_any(Some(home), masters, v);
-        if v.wrapping.is_symmetric() {
-            opened.map_err(|_| anyhow::anyhow!("マスターパスワードか Secret Key が違います"))?;
-        } else {
-            opened?;
+        keys::open_vault_key_any(Some(home), masters, v)
+            .map_err(|_| anyhow::anyhow!("マスターパスワードか Secret Key が違います"))?;
+    } else if !cache.vaults.is_empty() {
+        let mut failure = None;
+        for vault in cache.vaults.values() {
+            match keys::open_vault_key_any(Some(home), masters, vault) {
+                Ok(_) => return Ok(()),
+                Err(err) => failure = Some(err),
+            }
         }
+        return Err(failure.unwrap_or_else(|| anyhow::anyhow!("Vault の鍵を確認できません")));
     }
     Ok(())
 }
@@ -1598,18 +1601,18 @@ fn upcoming_vaults(
     masters: &Masters,
     cache: &Cache,
 ) -> anyhow::Result<Vec<agent::UpcomingVault>> {
-    cache
-        .vaults
-        .values()
-        .map(|v| {
-            let vk = keys::open_vault_key_any(Some(home), masters, v)?;
-            let name = Zeroizing::new(keys::decrypt_vault_name(&vk, v)?);
-            Ok(agent::UpcomingVault {
-                id: v.id.clone(),
-                name: Some(truncate_name(&name)),
-            })
-        })
-        .collect()
+    let mut upcoming = Vec::new();
+    for vault in cache.vaults.values() {
+        let Some(key) = vault_key_for_deposit(home, masters, vault)? else {
+            continue;
+        };
+        let name = Zeroizing::new(keys::decrypt_vault_name(&key, vault)?);
+        upcoming.push(agent::UpcomingVault {
+            id: vault.id.clone(),
+            name: Some(truncate_name(&name)),
+        });
+    }
+    Ok(upcoming)
 }
 
 /// 承認の要求に添える名前の長さの上限（文字数）。エージェントは名前を 1024 バイトまで受け付け、要約には
@@ -1627,6 +1630,25 @@ fn policy_notice(trusted: Option<bool>) {
              （すべての Vault で毎回承認、時間付きの許可なし）で動いています。ポリシーを確かめて \
              `serk agent approve-policy` を実行すると、ポリシーどおりに動きます。"
         );
+    }
+}
+
+fn vault_key_for_deposit(
+    home: &Home,
+    masters: &Masters,
+    vault: &crate::state::CachedVault,
+) -> anyhow::Result<Option<serk_core::SymmetricKey>> {
+    match keys::open_vault_key_any(Some(home), masters, vault) {
+        Ok(key) => Ok(Some(key)),
+        Err(err) if !vault.wrapping.is_symmetric() => {
+            eprintln!(
+                "警告: Vault {} の署名を確認できないため、鍵を預けませんでした（{}）",
+                vault.id,
+                err.root_cause()
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1650,7 +1672,9 @@ fn deposit_keys(
     for v in cache.vaults.values() {
         // 確認済みの鍵の世代と照らしてから取り出し、取り出せた世代を残す（アイテムが空の
         // Vault でも、このあとの同期で古い世代の鍵を断れるように）。古い鍵は預けない。
-        let vk = keys::open_vault_key_any(Some(home), masters, v)?;
+        let Some(vk) = vault_key_for_deposit(home, masters, v)? else {
+            continue;
+        };
         let meta = keys::decrypt_vault_meta(&vk, v)?;
         opened.push((v, vk, meta.name.clone(), meta.sensitive));
     }

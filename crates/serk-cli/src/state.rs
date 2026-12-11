@@ -200,11 +200,15 @@ impl Home {
     ) -> anyhow::Result<()> {
         let _guard = self.lock(CREATOR_PIN_LOCK)?;
         if let Some(pending) = self.creator_pending()? {
+            if pending == *pin {
+                return Ok(());
+            }
             anyhow::ensure!(
-                pending == *pin,
+                pending.account_id == pin.account_id
+                    && pending.account_key_id != pin.account_key_id,
                 "先に保留中の署名鍵一覧の登録を確認してください"
             );
-            return Ok(());
+            // 呼び出し元は更新先の Account Key を開いたうえで、サーバの現在の鍵を確認している。
         }
         self.write(CREATOR_PENDING, pin)
     }

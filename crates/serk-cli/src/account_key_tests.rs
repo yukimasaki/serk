@@ -1268,4 +1268,24 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
     assert!(!crate::state::StoredVault::of(vault).same_key(&revoked.vaults[&public]));
     assert_eq!(f.home.creator_pin().unwrap().unwrap().version, 2);
     assert!(crate::keys::open_vault_key_any(Some(&f.home), &load(&synced), vault).is_err());
+
+    f.server.exec("DELETE FROM creator_registries", &[]);
+    let (without_registry, _) = session::sync_now(&f.home, &synced).unwrap();
+    assert!(without_registry.creator_registry.is_none());
+    assert!(
+        crate::keys::open_vault_key_any(
+            Some(&f.home),
+            &load(&synced),
+            &without_registry.vaults[&public]
+        )
+        .is_err()
+    );
+    assert!(
+        crate::keys::open_vault_key_any(
+            Some(&f.home),
+            &load(&synced),
+            &without_registry.vaults[&legacy]
+        )
+        .is_ok()
+    );
 }

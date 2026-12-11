@@ -879,6 +879,22 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     return res;
   }
 
+  it("署名を検証できない公開鍵ラップを常駐エージェントの範囲に入れない", async () => {
+    server.accountApi = true;
+    server.keyHierarchyV2 = true;
+    server.kdfTarget = server.kdf;
+    await upgradeAccountToV2(EMAIL, PASSWORD, seeded.secretKey, BASE);
+    await addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
+    agentFor([loginVault().id, secretVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    expect(stored().account.vaultIds).toEqual([secretVault().id]);
+    const opened = await call(c, { type: "unlockAgent" });
+    expect(opened.ok).toBe(true);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+  });
+
   it("選ぶ画面を出さずに、ポリシーの Vault で拡張用のセッションを発行し、受け取った鍵だけで解錠する", async () => {
     const agent = agentFor([loginVault().id]);
     const c = new Controller(platform);

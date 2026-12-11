@@ -2290,6 +2290,41 @@ mod tests {
     }
 
     #[test]
+    fn extension_does_not_export_creator_authenticated_vault_keys() {
+        let now = Instant::now();
+        let mut core = AgentCore::new(config());
+        core.unlock(now, 0, material(false)).unwrap();
+        let generation = core.generation(now).unwrap();
+        let suffix = extension_key_suffix("dev", 1, 2).replacen(":v:", ":c:", 1);
+        core.store_key(
+            now,
+            generation,
+            &format!("acc{suffix}"),
+            "dev",
+            vkey(3),
+            false,
+            &mut no_save,
+        )
+        .unwrap();
+        let recipient = serk_core::transfer::TransferSecret::generate().unwrap();
+        let refs = [crate::protocol::ExtensionVaultRef {
+            vault_id: "dev".into(),
+            generation: 1,
+            key_epoch: 2,
+        }];
+        let wraps = core
+            .wrap_for_extension(
+                now,
+                generation,
+                &recipient.public_key(),
+                "fixture-nonce",
+                &refs,
+            )
+            .unwrap();
+        assert_eq!(wraps, vec![None]);
+    }
+
+    #[test]
     fn policy_summary_lists_every_skipped_vault_or_refuses() {
         let mut cfg = config();
         for i in 0..MAX_POLICY_SUMMARY_VAULTS {

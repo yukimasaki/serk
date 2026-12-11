@@ -632,7 +632,8 @@ export class Controller {
     const prev = this.account;
     const prevApi = this.api;
     const same = sameAccount(prev, base);
-    const onServer = new Set((await listVaults(api)).map((v) => v.id));
+    // 常駐エージェントの連携では Account Key を持たないため、公開鍵ラップの署名は検証できない。
+    const onServer = new Set((await listVaults(api)).filter(isSymmetricVaultWrap).map((v) => v.id));
     this.check(epoch);
     const ids = status.extensionVaults.filter((id) => onServer.has(id)).slice(0, MAX_SCOPE_VAULTS);
     if (ids.length === 0) throw new UserError(AGENT_NO_VAULT);
@@ -706,6 +707,10 @@ export class Controller {
         throw err;
       }
       this.check(epoch);
+      if (!isSymmetricVaultWrap(v)) {
+        states.set(id, "needsUnlock");
+        continue;
+      }
       if (isKeyRollback(known, v)) {
         states.set(id, "rollback");
         continue;
@@ -1735,6 +1740,10 @@ export class Controller {
 
     for (const v of page.vaults) {
       if (!inScope.has(v.id)) continue;
+      if (account.agent && !isSymmetricVaultWrap(v)) {
+        keysChanged = this.dropVault(v.id, "needsUnlock", items) || keysChanged;
+        continue;
+      }
       if (isKeyRollback(known, v)) {
         keysChanged = this.dropVault(v.id, "rollback", items) || keysChanged;
         this.addNotice(ROLLBACK);
