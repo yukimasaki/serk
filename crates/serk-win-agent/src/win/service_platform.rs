@@ -86,6 +86,7 @@ impl Platform for ServicePlatform {
         &self,
         account_id: &str,
         nonce: &[u8; 32],
+        create: bool,
     ) -> Result<CreatorEnrollment, PlatformError> {
         const MAGIC: &[u8; 8] = b"SERKCSK1";
         const MAX_KEYS: usize = 64;
@@ -107,6 +108,12 @@ impl Platform for ServicePlatform {
                 service_id.copy_from_slice(&bytes[..16]);
                 CreatorSigningKey::from_slice(&bytes[16..])
                     .map_err(|err| internal(err.to_string()))?
+            }
+            None if !create => {
+                return Err(PlatformError::new(
+                    ErrorCode::NotFound,
+                    "署名鍵がありません",
+                ));
             }
             None => {
                 let mut count = 0;

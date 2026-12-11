@@ -1710,11 +1710,21 @@ pub(crate) fn agent_master(
     ask_secret_key: bool,
 ) -> anyhow::Result<(FirstStage, Masters, SecretKey, Cache)> {
     let password = read_password(ctx, false)?;
+    let sk = agent_secret_key(ctx, link, account, ask_secret_key)?;
+    masters_from(ctx, account, cache, password, sk)
+}
+
+pub(crate) fn agent_secret_key(
+    ctx: &Ctx,
+    link: &mut Link,
+    account: &Account,
+    ask_secret_key: bool,
+) -> anyhow::Result<SecretKey> {
     let sealed = account
         .agent
         .as_ref()
         .and_then(|a| a.sealed_secret_key.clone());
-    let sk = match sealed.filter(|_| !ask_secret_key) {
+    Ok(match sealed.filter(|_| !ask_secret_key) {
         Some(sealed) => match keys::unseal(link, &account.tag, keys::SEALED_SECRET_KEY, &sealed) {
             Ok(pt) => SecretKey::from_slice(pt.as_bytes())
                 .map_err(|_| anyhow::anyhow!("保存した Secret Key の形式が不正です"))?,
@@ -1722,8 +1732,7 @@ pub(crate) fn agent_master(
             Err(e) => return Err(e),
         },
         None => read_secret_key(ctx)?,
-    };
-    masters_from(ctx, account, cache, password, sk)
+    })
 }
 
 /// マスターパスワードと Secret Key から Master Key を作り、キャッシュの鍵で確かめる。

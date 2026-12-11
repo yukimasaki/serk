@@ -115,8 +115,23 @@ fn update_creator_registry(
     track_account_id(home, false)?;
     let initial = home.account()?;
     initial.ensure_logged_in()?;
-    let (first, masters, _, _) = current_keys(ctx, &initial, home.load_cache()?)?;
+    // 失効済みの Vault を復号せず、Account Key の認証付きラップを解く。
+    let password = session::read_password(ctx, false)?;
+    let sk = match initial.mode {
+        Mode::Agent => {
+            let mut link = session::link_for(ctx, &initial)?;
+            link.unlock()?;
+            session::agent_secret_key(ctx, &mut link, &initial, false)?
+        }
+        Mode::Keyring => secret_key(ctx, &initial)?,
+    };
+    let first = session::first_stage(&initial.kdf_params()?, &password, &sk)?;
+    drop(password);
+    drop(sk);
+    let verify = masterkdf::verify_with_first(&first);
+    session::refresh_master_kdf_with(home, Some(&verify))?;
     let current = home.account()?;
+    let masters = Masters::derive(&first, &current)?;
     let account_id = current
         .account_id
         .as_deref()
@@ -128,7 +143,20 @@ fn update_creator_registry(
     let remote = session::with_api(home, &current, |api| api.creator_registry())?;
     let mut registry = match remote {
         Some(registry) => {
-            anyhow::ensure!(initialize != Some(true), "署名鍵一覧は登録済みです");
+            if initialize == Some(true) {
+                let pending = home
+                    .creator_pending()?
+                    .context("署名鍵一覧は登録済みです")?;
+                anyhow::ensure!(
+                    registry.checkpoint()? == pending,
+                    "保留中の署名鍵一覧が一致しません"
+                );
+                registry.verify(key, account_id, id, &pending)?;
+                home.save_creator_pin(&pending, true)?;
+                home.clear_creator_pending(&pending)?;
+                println!("{}", serde_json::to_string(&pending)?);
+                return Ok(());
+            }
             let pin = home
                 .creator_pin()?
                 .context("署名鍵一覧の確認値をインポートしてください")?;
@@ -198,11 +226,17 @@ fn update_creator_registry(
         .context("署名鍵一覧の版が上限に達しました")?;
     let pin = registry.authenticate(key)?;
     let auth = session::auth_key_b64(&first)?;
+    if initialize == Some(true) {
+        home.save_creator_pending(&pin)?;
+    }
     let confirmed = session::with_api(home, &current, |api| {
         api.put_creator_registry(&registry, &auth)
     })?;
     anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
     home.save_creator_pin(&pin, initialize == Some(true))?;
+    if initialize == Some(true) {
+        home.clear_creator_pending(&pin)?;
+    }
     println!("{}", serde_json::to_string(&pin)?);
     Ok(())
 }

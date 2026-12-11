@@ -206,6 +206,7 @@ type Selecting = {
   fullTokens: { current: SessionTokens | null };
   keyring: Keyring;
   account: StoredAccount;
+  creatorPin: CreatorRegistryPin | null;
   candidates: { id: string; label: VaultLabel | null; server: ServerVault; opened: boolean }[];
   preselected: Set<string>;
   /** ログインしたアカウントの確認済みの基準（確定するまで、今のアカウントの基準とは別に持つ）。 */
@@ -320,6 +321,7 @@ export class Controller {
   /** 鍵束に入っている Vault Key の世代。 */
   private keyEpochs = new Map<string, number>();
   private publicWraps = new Map<string, string>();
+  private unlockedCreatorPin: CreatorRegistryPin | null = null;
   private vaultStates = new Map<string, VaultView["state"]>();
   /** 復号した Vault の名前と高機密の印。復号できなければ `null`。 */
   private vaultNames = new Map<string, VaultLabel | null>();
@@ -417,9 +419,15 @@ export class Controller {
       await this.lock(LOCKED_IDLE);
       return;
     }
+    const trust = account.creatorRegistry
+      ? await this.creatorTrust(account.creatorRegistry, account.accountId, account.accountEncryption?.key?.account_key_id)
+      : null;
+    this.unlockedCreatorPin = sameCreatorPin(unlock.creatorPin ?? null, trust?.pin ?? null)
+      ? trust!.pin
+      : null;
     const keyring = Keyring.vault_only();
     for (const [id, entry] of Object.entries(unlock.vaultKeys)) {
-      if (!account.vaultIds.includes(id)) continue;
+      if (!account.vaultIds.includes(id) || (entry.publicWrap !== undefined && !this.unlockedCreatorPin)) continue;
       const key = Uint8Array.from(entry.key);
       try {
         keyring.import_vault_key(id, key);
@@ -1141,6 +1149,7 @@ export class Controller {
         keyring,
         account,
         candidates,
+        creatorPin: creatorTrust?.pin ?? null,
         preselected: new Set(account.vaultIds.filter((id) => opened.has(id))),
         known: knownState,
         timer: setTimeout(() => void this.cancelSelecting(), SELECTING_TIMEOUT_MS),
@@ -1406,6 +1415,7 @@ export class Controller {
     this.epoch += 1;
     const mine = this.epoch;
     this.keyring = sel.keyring;
+    this.unlockedCreatorPin = account.creatorRegistry ? sel.creatorPin : null;
     for (const id of ids) {
       const c = byId.get(id)!;
       this.keyEpochs.set(id, c.server.key_epoch);
@@ -1550,6 +1560,7 @@ export class Controller {
       temp = null;
       this.keyEpochs = epochs;
       this.publicWraps = publicWraps;
+      this.unlockedCreatorPin = publicWraps.size > 0 ? creatorTrust?.pin ?? null : null;
       this.vaultStates = states;
       this.vaultNames = names;
       this.notices = noticesFor(states);
@@ -1577,6 +1588,17 @@ export class Controller {
       throw new UserError("署名鍵の確認値を更新できません。");
     }
     await this.platform.local.set({ [key]: JSON.stringify(pin) });
+    const unlocked = this.unlockedCreatorPin;
+    if (unlocked && unlocked.account_id === pin.account_id && unlocked.account_key_id === pin.account_key_id
+      && !sameCreatorPin(unlocked, pin)) {
+      for (const id of [...this.publicWraps.keys()]) this.dropVault(id, "needsUnlock", this.items);
+      this.unlockedCreatorPin = null;
+      await this.persistKeys(this.epoch);
+      this.addNotice("ログインし直してください。");
+    }
+    const selecting = this.selecting?.creatorPin;
+    if (selecting && selecting.account_id === pin.account_id && selecting.account_key_id === pin.account_key_id
+      && !sameCreatorPin(selecting, pin)) await this.cancelSelecting();
   }
 
   private async creatorTrust(
@@ -1636,7 +1658,7 @@ export class Controller {
         : null;
       const current = trust ? await api.creatorCheckpoint() : null;
       this.check(epoch);
-      if (!trust || !sameCreatorPin(trust.pin, current)) {
+      if (!trust || !sameCreatorPin(trust.pin, current) || !sameCreatorPin(this.unlockedCreatorPin, trust.pin)) {
         for (const id of [...this.publicWraps.keys()]) this.dropVault(id, "needsUnlock", this.items);
         await this.persistKeys(epoch);
         this.addNotice("ログインし直してください。");
@@ -1799,6 +1821,7 @@ export class Controller {
     this.agentSession = null;
     this.keyEpochs = new Map();
     this.publicWraps = new Map();
+    this.unlockedCreatorPin = null;
     this.vaultStates = new Map();
     this.vaultNames = new Map();
     this.items = new Map();
@@ -1924,7 +1947,10 @@ export class Controller {
     if (!keyring || epoch !== this.epoch) return;
     // つなぐ形では、受け取った鍵を保存場所に置かない（同期で鍵の世代が替わったときも。ADR 0014 の 5）
     if (this.account?.agent) return;
-    const record: StoredUnlock = { mode: "standalone", vaultKeys: {} };
+    const record: StoredUnlock = {
+      mode: "standalone", vaultKeys: {},
+      ...(this.unlockedCreatorPin && { creatorPin: this.unlockedCreatorPin }),
+    };
     for (const [id, keyEpoch] of this.keyEpochs) {
       const key = keyring.export_vault_key(id);
       const publicWrap = this.publicWraps.get(id);

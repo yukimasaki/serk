@@ -256,11 +256,19 @@ export function App({ bridge }: { bridge: Bridge }) {
             <input
               className="block"
               type="file"
+              spellCheck={false}
               accept=".json,application/json"
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 event.target.value = "";
-                if (file) void file.slice(0, 4097).text().then((contents) => send({ type: "trustCreatorCheckpoint", contents }));
+                if (!file) return;
+                if (file.size > 4096) {
+                  setError("確認値のファイルが大きすぎます。");
+                  return;
+                }
+                void file.text()
+                  .then((contents) => send({ type: "trustCreatorCheckpoint", contents }))
+                  .catch(() => setError("インポートに失敗しました。"));
               }}
             />
           </label>

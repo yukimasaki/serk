@@ -1265,6 +1265,7 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
         crate::keys::open_vault_key_any(Some(&f.home), &load(&synced), &revoked.vaults[&public])
             .is_err()
     );
+    assert!(!crate::state::StoredVault::of(vault).same_key(&revoked.vaults[&public]));
     assert_eq!(f.home.creator_pin().unwrap().unwrap().version, 2);
     assert!(crate::keys::open_vault_key_any(Some(&f.home), &load(&synced), vault).is_err());
 }

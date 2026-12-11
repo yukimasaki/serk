@@ -109,6 +109,7 @@ pub trait Platform: Send + Sync {
         &self,
         _account_id: &str,
         _nonce: &[u8; 32],
+        _create: bool,
     ) -> Result<CreatorEnrollment, PlatformError> {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
@@ -535,7 +536,7 @@ impl<P: Platform> Service<P> {
                 }),
             ),
             Command::CreatorEnrollment { account_id, nonce } => {
-                self.creator_enrollment(id, &account_id, &nonce)
+                self.creator_enrollment(id, &account_id, &nonce, proof)
             }
             Command::Status => self.status(id),
             Command::Unlock => self.unlock(id, proof),
@@ -1151,6 +1152,7 @@ impl<P: Platform> Service<P> {
                 ApprovalKind::Forget,
                 ApprovalKind::Policy,
                 ApprovalKind::ExtensionUnlock,
+                ApprovalKind::CreatorEnrollment,
             ] {
                 pending.discard_kind(kind);
             }
@@ -1403,20 +1405,56 @@ impl<P: Platform> Service<P> {
             .map_err(|e| engine_err(id, &e))
     }
 
-    fn creator_enrollment(&self, id: Option<u64>, account_id: &str, nonce: &[u8; 32]) -> Response {
-        if self.signed().is_none() {
+    fn creator_enrollment(
+        &self,
+        id: Option<u64>,
+        account_id: &str,
+        nonce: &[u8; 32],
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        let Some(signed) = self.signed() else {
             return Response::err(
                 id,
                 ErrorCode::Unsupported,
                 "署名鍵の登録はサービスモードで行います",
             );
-        }
-        let _guard = lock_ignoring_poison(&self.creator_lock);
-        let generation = match self.core().generation(self.now()) {
-            Ok(generation) => generation,
-            Err(err) => return engine_err(id, &err),
         };
-        let result = self.platform.creator_enrollment(account_id, nonce);
+        let _guard = lock_ignoring_poison(&self.creator_lock);
+        let (epoch, generation) = {
+            let mut core = self.core();
+            match core.generation(self.now()) {
+                Ok(generation) => (core.lock_epoch(), generation),
+                Err(err) => return engine_err(id, &err),
+            }
+        };
+        let result = match self.platform.creator_enrollment(account_id, nonce, false) {
+            Err(err) if err.code == ErrorCode::NotFound => {
+                let prompt = ConfirmText {
+                    heading: "署名鍵の登録".into(),
+                    body: format!("アカウント ID {account_id}"),
+                    approve_label: "登録".into(),
+                    timed_label: None,
+                };
+                if let Err(response) = self.signed_gate(
+                    signed,
+                    id,
+                    Subject::creator_enrollment(account_id, nonce),
+                    &prompt,
+                    None,
+                    epoch,
+                    Some(generation),
+                    proof,
+                ) {
+                    return response;
+                }
+                let mut core = self.core();
+                if core.generation(self.now()).ok() != Some(generation) {
+                    return engine_err(id, &EngineError::SessionChanged);
+                }
+                self.platform.creator_enrollment(account_id, nonce, true)
+            }
+            existing => existing,
+        };
         if self.core().generation(self.now()).ok() != Some(generation) {
             return engine_err(id, &EngineError::SessionChanged);
         }
@@ -1787,6 +1825,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockState {
+        creators: std::collections::BTreeMap<String, serk_core::creator::CreatorSigningKey>,
         approvals: Vec<Approval>,
         prompts: Vec<PromptText>,
         unlock_calls: usize,
@@ -1831,6 +1870,30 @@ mod tests {
                 h();
             }
             Ok(self.luk.clone())
+        }
+        fn creator_enrollment(
+            &self,
+            account_id: &str,
+            nonce: &[u8; 32],
+            create: bool,
+        ) -> Result<CreatorEnrollment, PlatformError> {
+            let mut state = self.st();
+            if create {
+                state
+                    .creators
+                    .entry(account_id.into())
+                    .or_insert_with(|| serk_core::creator::CreatorSigningKey::generate().unwrap());
+            }
+            let key = state
+                .creators
+                .get(account_id)
+                .ok_or_else(|| PlatformError::new(ErrorCode::NotFound, "署名鍵がありません"))?;
+            Ok(CreatorEnrollment {
+                signer_id: key.signer_id(),
+                service_id: "0123456789abcdef0123456789abcdef".into(),
+                public_key: key.public_key(),
+                proof: key.prove_possession(account_id, nonce).unwrap(),
+            })
         }
         fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
             let hook = self.st().on_approve.take();
@@ -3001,6 +3064,43 @@ mod tests {
         serk_core::encrypt(&k, pt, &Aad::item("prod", item, 1))
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn creator_enrollment_requires_once_approval_for_the_same_account_before_creating() {
+        let f = Signed::new();
+        let nonce = [42; 32];
+        let request = |account_id: &str| {
+            json!({
+                "v": 2, "cmd": "creator_enrollment", "account_id": account_id,
+                "request_nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce),
+            })
+            .to_string()
+        };
+        let line = request("account-A");
+        assert_eq!(code(&f.send(&line)), "locked");
+        f.unlock();
+        let challenge = f.challenge(&line);
+        assert!(f.mock.st().creators.is_empty());
+        let wrong = f.send(&with_proof(
+            &request("account-B"),
+            &challenge,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&wrong), "bad_request");
+        assert!(f.mock.st().creators.is_empty());
+        let response = f.approved(&line, key(), CHOICE_ONCE);
+        let result = &response["result"];
+        assert_eq!(f.mock.st().creators.len(), 1);
+        serk_core::creator::verify_enrollment_proof(
+            "account-A",
+            &nonce,
+            result["public_key"].as_str().unwrap(),
+            result["proof"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f.send(&line)["result"]["public_key"], result["public_key"]);
     }
 
     #[test]

@@ -188,6 +188,38 @@ impl Home {
     }
 
     /// 検証済みの版を記録する。初回の控えは信頼済みの経路から取り込む。
+    pub fn creator_pending(
+        &self,
+    ) -> anyhow::Result<Option<serk_core::creator::CreatorRegistryPin>> {
+        self.read(CREATOR_PENDING)
+    }
+
+    pub fn save_creator_pending(
+        &self,
+        pin: &serk_core::creator::CreatorRegistryPin,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock(CREATOR_PIN_LOCK)?;
+        if let Some(pending) = self.creator_pending()? {
+            anyhow::ensure!(
+                pending == *pin,
+                "先に保留中の署名鍵一覧の登録を確認してください"
+            );
+            return Ok(());
+        }
+        self.write(CREATOR_PENDING, pin)
+    }
+
+    pub fn clear_creator_pending(
+        &self,
+        pin: &serk_core::creator::CreatorRegistryPin,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock(CREATOR_PIN_LOCK)?;
+        if self.creator_pending()?.as_ref() == Some(pin) {
+            self.remove(CREATOR_PENDING)?;
+        }
+        Ok(())
+    }
+
     pub fn save_creator_pin(
         &self,
         pin: &serk_core::creator::CreatorRegistryPin,
@@ -304,6 +336,7 @@ impl Home {
             CACHE_LOCK,
             ACCOUNT_LOCK,
             CREATOR_PIN,
+            CREATOR_PENDING,
             CREATOR_PIN_LOCK,
         ] {
             match self.remove(name) {
@@ -447,6 +480,7 @@ const SESSION: &str = "session.json";
 const CACHE: &str = "cache.json";
 const KNOWN: &str = "known-revisions.json";
 const CREATOR_PIN: &str = "creator-registry-pin.json";
+const CREATOR_PENDING: &str = "creator-registry-pending.json";
 const CREATOR_PIN_LOCK: &str = "creator-registry-pin.lock";
 const SESSION_LOCK: &str = "session.lock";
 const CACHE_LOCK: &str = "cache.lock";
@@ -523,6 +557,8 @@ pub struct StoredVault {
     /// 預託時に検証した公開鍵ラップの識別情報と暗号文のダイジェスト。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_wrap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_checkpoint: Option<serk_core::creator::CreatorRegistryPin>,
 }
 
 /// `encrypted_metadata` のダイジェスト（[`StoredVault::metadata`]）。
@@ -572,6 +608,10 @@ impl StoredVault {
             version: v.version,
             metadata: Some(metadata_digest(&v.encrypted_metadata)),
             public_wrap: public_wrap_digest(v),
+            creator_checkpoint: v
+                .creator_registry
+                .as_ref()
+                .and_then(|registry| registry.checkpoint().ok()),
         }
     }
 
@@ -580,6 +620,10 @@ impl StoredVault {
         self.generation == v.generation
             && self.key_epoch == v.key_epoch
             && self.public_wrap == public_wrap_digest(v)
+            && self.creator_checkpoint
+                == v.creator_registry
+                    .as_ref()
+                    .and_then(|registry| registry.checkpoint().ok())
     }
 
     /// 預けた鍵と名前が、この Vault の今のものか（作り直されておらず、鍵も名前も変わっていない）。
@@ -1344,6 +1388,7 @@ mod tests {
                     version,
                     metadata: None,
                     public_wrap: None,
+                    creator_checkpoint: None,
                 },
             );
         }

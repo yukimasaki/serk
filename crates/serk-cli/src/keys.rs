@@ -320,11 +320,35 @@ fn open_public_wrapped_vault(
 }
 
 fn has_current_creator_registry(home: Option<&Home>, vault: &CachedVault) -> anyhow::Result<bool> {
+    use serk_core::account_encryption::{AccountEncryptionBinding, PublicVaultKeyBinding};
+    use serk_core::creator::SignedVaultWrap;
+
     let Some(home) = home else { return Ok(false) };
     let Some(registry) = vault.creator_registry.as_deref() else {
         return Ok(false);
     };
-    Ok(home.creator_pin()?.as_ref() == Some(&registry.checkpoint()?))
+    let Some(state) = vault.account_encryption.as_deref() else {
+        return Ok(false);
+    };
+    let Some(recipient) = state.recipient_for(vault) else {
+        return Ok(false);
+    };
+    if home.creator_pin()?.as_ref() != Some(&registry.checkpoint()?) {
+        return Ok(false);
+    }
+    let signed = SignedVaultWrap::parse(&vault.wrapped_key)?;
+    let binding = PublicVaultKeyBinding {
+        recipient: AccountEncryptionBinding {
+            account_id: &state.account_id,
+            key_id: &recipient.key_id,
+            generation: recipient.generation,
+        },
+        vault_id: &vault.id,
+        key_epoch: u64::try_from(vault.key_epoch).context("鍵の世代が不正です")?,
+    };
+    Ok(registry
+        .validate_vault_signature(&recipient.account_key_id, &binding, &signed)
+        .is_ok())
 }
 
 /// [`open_vault_key`] の照合だけを行う（エージェントに預けた鍵を使う前。鍵を取り出さない）。
@@ -892,6 +916,7 @@ mod tests {
                 version: 1,
                 metadata: None,
                 public_wrap: None,
+                creator_checkpoint: None,
             },
         );
         let link = Link::new(
@@ -931,6 +956,7 @@ mod tests {
                 version: 1,
                 metadata: None,
                 public_wrap: None,
+                creator_checkpoint: None,
             },
         );
         // 名前の一覧を引きに行けば、ブリッジが無いので起動に失敗する。

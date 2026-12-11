@@ -300,6 +300,20 @@ describe("公開鍵ラップの Vault", () => {
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
   });
 
+  it("新しい確認値を取り込んだら、旧一覧で開いた公開鍵ラップを閉じる", async () => {
+    await preparePublicVault();
+    const c = new Controller(platform);
+    expect((await signIn(c)).ok).toBe(true);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+    const next = { ...server.creatorCheckpoints.get(EMAIL)!, version: 2 };
+    server.creatorCheckpoints.set(EMAIL, next);
+    const result = await call(c, { type: "trustCreatorCheckpoint", contents: JSON.stringify(next) });
+    expect(result.ok).toBe(true);
+    await call(c, { type: "sync" });
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(c.view().items).toEqual([]);
+  });
+
   it("鍵レコードの取得に失敗したログインでは選択に進まず、再ログインで開ける", async () => {
     await preparePublicVault();
     const read = vi.spyOn(ApiClient.prototype, "accountEncryptionKey")

@@ -217,6 +217,7 @@ function CreatorCheckpointRow({ session }: { session: VaultSession }) {
     <SettingsRow label="署名鍵の確認値" labelId={label} note="信頼済みの端末から受け取ったファイルを指定してください。">
       <input
         type="file"
+        spellCheck={false}
         accept=".json,application/json"
         aria-labelledby={label}
         disabled={busy}

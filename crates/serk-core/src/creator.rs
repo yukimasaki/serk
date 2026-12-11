@@ -412,6 +412,16 @@ mod tests {
     };
 
     #[test]
+    fn enrollment_proof_is_bound_to_account_and_nonce() {
+        let key = CreatorSigningKey::from_slice(&[42; 32]).unwrap();
+        let pubkey = key.public_key();
+        let proof = key.prove_possession(v::ACCOUNT_ID, &[2; 32]).unwrap();
+        verify_enrollment_proof(v::ACCOUNT_ID, &[2; 32], &pubkey, &proof).unwrap();
+        assert!(verify_enrollment_proof(v::ACCOUNT_ID, &[3; 32], &pubkey, &proof).is_err());
+        assert!(verify_enrollment_proof("another-account", &[2; 32], &pubkey, &proof).is_err());
+    }
+
+    #[test]
     fn matches_independently_generated_creator_vector() {
         let account =
             AccountKey::from_slice(&decode_hex(account_key_vectors::ACCOUNT_KEY_HEX)).unwrap();
