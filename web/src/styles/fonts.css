@@ -1,0 +1,5 @@
+@theme {
+  --font-sans: "Segoe UI Variable", "Segoe UI", "Yu Gothic UI", system-ui, "Hiragino Sans", sans-serif;
+  --font-heading: var(--font-sans);
+  --font-mono: Consolas, ui-monospace, "SF Mono", Menlo, monospace;
+}
