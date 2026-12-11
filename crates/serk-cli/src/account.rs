@@ -225,8 +225,15 @@ fn update_creator_registry(
             .iter()
             .find(|entry| entry.signer_id == signer.signer_id)
         {
-            Some(current) => {
-                anyhow::ensure!(current == &signer, "署名鍵を登録できません");
+            Some(existing) => {
+                anyhow::ensure!(existing == &signer, "署名鍵を登録できません");
+                if configure_vault_creation {
+                    let pin = registry.checkpoint()?;
+                    home.save_creator_pin(&pin, false)?;
+                    crate::vault_creation::register(ctx, &current, key, &registry)?;
+                    println!("{}", serde_json::to_string(&pin)?);
+                    return Ok(());
+                }
             }
             None => registry.signers.push(signer),
         }

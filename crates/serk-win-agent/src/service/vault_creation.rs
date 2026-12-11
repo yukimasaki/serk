@@ -87,12 +87,13 @@ impl<P: Platform> Service<P> {
         let prompt = ConfirmText {
             heading: "Vault 作成用の公開鍵を登録しますか".into(),
             body: format!(
-                "サーバ\n{}\n\nアカウント ID\n{}\n\n公開鍵 ID\n{}\n\n世代\n{}\n\n公開鍵\n{}",
+                "サーバ\n{}\n\nアカウント ID\n{}\n\n公開鍵 ID\n{}\n\n世代\n{}\n\n公開鍵\n{}\n\nサーバの検証鍵\n{}",
                 setup.scope.origin,
                 setup.scope.account_id,
                 setup.recipient.key_id,
                 setup.recipient.generation,
-                setup.recipient.public_key
+                setup.recipient.public_key,
+                setup.receipt_public_key,
             ),
             approve_label: "登録".into(),
             timed_label: None,
