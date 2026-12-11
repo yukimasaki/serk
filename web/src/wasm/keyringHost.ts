@@ -7,7 +7,7 @@
  * ゼロで埋める。
  */
 import { AccountEncryptionBinding, generate_key_id, KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, loadWasm } from "./index";
-import { fromBase64Url, toBase64Url } from "../lib/encoding";
+import { fromBase64Url, readJsonAndWipe, toBase64Url } from "../lib/encoding";
 import type { AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin } from "../api/client";
 import { openPublicVault, type PublicVaultRecipient } from "./publicVaultWrap";
 
@@ -169,7 +169,7 @@ export class KeyringHost {
     switch (op) {
       case "prepare_local_pairing": {
         const [origin, accountId] = args as [string, string];
-        const [code, sealed] = JSON.parse(this.keyring(handle).prepare_local_pairing(origin, accountId)) as [string, string];
+        const [code, sealed] = readJsonAndWipe<[string, string]>(this.keyring(handle).prepare_local_pairing(origin, accountId));
         return { code, sealed };
       }
       case "verify_local_offer": {

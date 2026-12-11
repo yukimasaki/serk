@@ -30,7 +30,12 @@ export default defineConfig({
     optional_host_permissions: ["https://*/*", "http://localhost/*", "http://127.0.0.1/*", "http://[::1]/*"],
     // WebUI の確認値専用。送信元の origin に任意ホスト権限があることも受信側で照合する。
     externally_connectable: {
-      matches: ["https://*/setup/creator-checkpoint", "http://localhost/setup/creator-checkpoint", "http://127.0.0.1/setup/creator-checkpoint"],
+      matches: [
+        "https://*/setup/creator-checkpoint",
+        "http://localhost/setup/creator-checkpoint",
+        "http://127.0.0.1/setup/creator-checkpoint",
+        "http://[::1]/setup/creator-checkpoint",
+      ],
     },
     content_security_policy: {
       extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",

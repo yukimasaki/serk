@@ -22,22 +22,28 @@ fn service(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
     Ok(pinned)
 }
 
-fn account_id(account: &Account) -> anyhow::Result<&str> {
+fn account_origin(account: &Account) -> anyhow::Result<String> {
+    Ok(url::Url::parse(&account.server)?
+        .origin()
+        .ascii_serialization())
+}
+
+fn account_id<'a>(account: &'a Account, origin: &str) -> anyhow::Result<&'a str> {
     let id = account
         .account_id
         .as_deref()
         .context("この端末で `serk login` を実行してください")?;
-    pairing_slot(&account.server, id)
-        .context("WebUI と同じサーバのオリジンでログインしてください")?;
+    pairing_slot(origin, id).context("WebUI と同じサーバのオリジンでログインしてください")?;
     Ok(id)
 }
 
 pub(crate) fn pair_web(ctx: &Ctx) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
-    let id = account_id(&account)?;
+    let origin = account_origin(&account)?;
+    let id = account_id(&account, &origin)?;
     let mut link = service(ctx, &account)?;
     eprintln!("WebUI でペアリングコードを生成してください");
-    eprintln!("{}/?pair-local=1", account.server);
+    eprintln!("{origin}/?pair-local=1");
     let code = ctx.prompter.hidden("WebUI のペアリングコード: ")?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(32));
     anyhow::ensure!(code.trim().len() == 43, "ペアリングコードの形式が不正です");
@@ -46,7 +52,7 @@ pub(crate) fn pair_web(ctx: &Ctx) -> anyhow::Result<()> {
     let pairing = PairingKey::from_slice(&bytes)?;
     drop(bytes);
     drop(code);
-    link.local_pair(&account.server, id, &account.tag, &pairing)?;
+    link.local_pair(&origin, id, &account.tag, &pairing)?;
     println!("Windows サービスに WebUI を登録しました。");
     Ok(())
 }
@@ -61,9 +67,7 @@ pub(crate) fn trust_local_creator_checkpoint(ctx: &Ctx) -> anyhow::Result<()> {
         .account_id
         .as_deref()
         .context("アカウント ID を確認できません")?;
-    let origin = url::Url::parse(&account.server)?
-        .origin()
-        .ascii_serialization();
+    let origin = account_origin(&account)?;
     // 承認ログイン直後の端末は Account Key ID をまだ控えていない。WebUI が解錠済みの鍵と
     // 照合できた場合だけサービスが登録するため、サーバ上の値は申告として要求に使える。
     let account_key_id = match account.newest_known().account_key_id {

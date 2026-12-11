@@ -290,9 +290,12 @@ impl Keyring {
         Ok(())
     }
 
-    /// Vault Key だけを持つ、空の鍵束を作る（ブラウザ拡張の service worker が起きたとき、
     /// 初回の登録に使うコードと、このブラウザに保存する封印済みの控え。
-    pub fn prepare_local_pairing(&self, origin: &str, account_id: &str) -> Result<String, JsError> {
+    pub fn prepare_local_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+    ) -> Result<Uint8Array, JsError> {
         let (id, key) = self.account.as_ref().ok_or_else(locked)?;
         if self.next_account.is_some() {
             return Err(JsError::new(
@@ -305,8 +308,9 @@ impl Keyring {
         let sealed = serk_core::encrypt(&key.as_symmetric_key(), pairing.as_bytes(), &aad)
             .map_err(to_js_error)?;
         let code = pairing.code();
-        serde_json::to_string(&(code.as_str(), sealed.to_string()))
-            .map_err(|_| JsError::new("ペアリングコードを準備できません"))
+        let bytes = serk_core::json::to_vec_zeroizing(&(code.as_str(), sealed.to_string()))
+            .map_err(|_| JsError::new("ペアリングコードを準備できません"))?;
+        Ok(Uint8Array::from(bytes.as_slice()))
     }
 
     /// 現在の Vault Key を、認証したサービスの要求に応じて封じる。
