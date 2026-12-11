@@ -1,0 +1,278 @@
+//! サービス側のペアリング・一時受取要求・Windows Hello での単発承認。
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serk_core::local_transfer::{PairingKey, Pending, Reply, Scope, Subject as TransferSubject};
+
+use super::{
+    ApprovalProof, ConfirmText, ErrorCode, Platform, Response, Service, Subject, SymmetricKey, bad,
+    decode_secret, engine_err, lock_ignoring_poison, platform_err,
+};
+use crate::protocol::SecretString;
+use crate::sealed::SealedFile;
+
+const MAX_PENDING_TRANSFERS: usize = 16;
+
+#[derive(Default)]
+pub(super) struct LocalTransfers(HashMap<String, Transfer>);
+
+struct Transfer {
+    pending: Pending,
+    account_tag: String,
+    generation: u64,
+    lock_epoch: u64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+impl<P: Platform> Service<P> {
+    pub(super) fn local_pair(
+        &self,
+        id: Option<u64>,
+        origin: &str,
+        account_id: &str,
+        material: &SecretString,
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        };
+        let Ok(slot) = serk_core::local_transfer::pairing_slot(origin, account_id) else {
+            return bad(id, "invalid pairing scope");
+        };
+        let Some(pairing) =
+            decode_secret(material.expose()).and_then(|bytes| PairingKey::from_slice(&bytes).ok())
+        else {
+            return bad(id, "invalid pairing key");
+        };
+        let Ok(service_id) = pairing.service_id(origin, account_id) else {
+            return bad(id, "invalid pairing key");
+        };
+        let prompt = ConfirmText {
+            heading: "WebUI をこの端末に登録しますか".to_owned(),
+            body: format!("サーバ\n{origin}\n\nアカウント ID\n{account_id}"),
+            approve_label: "登録".to_owned(),
+            timed_label: None,
+        };
+        let epoch = self.core().lock_epoch();
+        if let Err(response) = self.signed_gate(
+            signed,
+            id,
+            Subject::local_transfer("pair_webui", service_id.as_bytes()),
+            &prompt,
+            None,
+            epoch,
+            None,
+            proof,
+        ) {
+            return response;
+        }
+        let _operation = lock_ignoring_poison(&signed.local_transfers);
+        if self.core().lock_epoch() != epoch {
+            return Response::err(id, ErrorCode::Locked, "承認中にロックされました");
+        }
+        match self.platform.save_web_pairing(&slot, &pairing) {
+            Ok(()) => Response::ok(id, serde_json::json!({"paired": true})),
+            Err(e) => platform_err(id, e),
+        }
+    }
+
+    pub(super) fn local_transfer_begin(
+        &self,
+        id: Option<u64>,
+        scope: Scope,
+        account_tag: String,
+    ) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        };
+        if !matches!(scope.subject, TransferSubject::VaultKey { .. }) {
+            return Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "この登録の用途には対応していません",
+            );
+        }
+        let Ok(slot) = serk_core::local_transfer::pairing_slot(&scope.origin, &scope.account_id)
+        else {
+            return bad(id, "invalid pairing scope");
+        };
+        let (generation, lock_epoch) = {
+            let mut core = self.core();
+            match core.generation(self.now()) {
+                Ok(generation) => (generation, core.lock_epoch()),
+                Err(e) => return engine_err(id, &e),
+            }
+        };
+        let mut transfers = lock_ignoring_poison(&signed.local_transfers);
+        let now = now_ms();
+        transfers.0.retain(|_, v| {
+            v.lock_epoch == lock_epoch && v.pending.offer().request.expires_at_ms > now
+        });
+        if transfers.0.len() >= MAX_PENDING_TRANSFERS {
+            return bad(id, "too many transfer requests");
+        }
+        let pairing = match self.platform.load_web_pairing(&slot) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                return Response::err(
+                    id,
+                    ErrorCode::NotFound,
+                    "WebUI をこのサービスに登録してください",
+                );
+            }
+            Err(e) => return platform_err(id, e),
+        };
+        let pending = match Pending::begin(scope, &pairing, now) {
+            Ok(pending) => pending,
+            Err(_) => return bad(id, "could not start a local transfer"),
+        };
+        let offer = pending.offer().clone();
+        transfers.0.insert(
+            offer.request.request_id.clone(),
+            Transfer {
+                pending,
+                account_tag,
+                generation,
+                lock_epoch,
+            },
+        );
+        Response::ok(id, serde_json::json!({"offer": offer}))
+    }
+
+    pub(super) fn local_transfer_finish(
+        &self,
+        id: Option<u64>,
+        reply: &Reply,
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        };
+        let mut transfers = lock_ignoring_poison(&signed.local_transfers);
+        let now = now_ms();
+        let lock_epoch = self.core().lock_epoch();
+        transfers.0.retain(|_, v| {
+            v.lock_epoch == lock_epoch && v.pending.offer().request.expires_at_ms > now
+        });
+        let Some(transfer) = transfers.0.get(&reply.request_id) else {
+            return Response::err(id, ErrorCode::NotFound, "預託の要求がありません");
+        };
+        let request = &transfer.pending.offer().request;
+        let Ok(slot) = serk_core::local_transfer::pairing_slot(
+            &request.scope.origin,
+            &request.scope.account_id,
+        ) else {
+            return bad(id, "invalid pairing scope");
+        };
+        let pairing = match self.platform.load_web_pairing(&slot) {
+            Ok(Some(key)) => key,
+            Ok(None) => return Response::err(id, ErrorCode::NotFound, "WebUI の登録がありません"),
+            Err(e) => return platform_err(id, e),
+        };
+        if transfer.pending.authenticate(&pairing, reply, now).is_err() {
+            return Response::err(id, ErrorCode::Denied, "WebUI の応答を確認できません");
+        }
+        let Ok(binding) = serde_json::to_vec(&(request, reply, &transfer.account_tag)) else {
+            return bad(id, "invalid transfer");
+        };
+        let prompt = match &request.scope.subject {
+            TransferSubject::VaultKey {
+                vault_id,
+                key_epoch,
+                ..
+            } => ConfirmText {
+                heading: "Vault の鍵をこの端末に預けますか".to_owned(),
+                body: format!(
+                    "サーバ\n{}\n\nアカウント ID\n{}\n\nVault ID\n{vault_id}\n\n鍵の世代\n{key_epoch}",
+                    request.scope.origin, request.scope.account_id
+                ),
+                approve_label: "鍵を預ける".to_owned(),
+                timed_label: None,
+            },
+            TransferSubject::CreatorCheckpoint => {
+                return Response::err(
+                    id,
+                    ErrorCode::Unsupported,
+                    "この登録の用途には対応していません",
+                );
+            }
+        };
+        if let Err(response) = self.signed_gate(
+            signed,
+            id,
+            Subject::local_transfer("local_transfer_finish", &binding),
+            &prompt,
+            None,
+            transfer.lock_epoch,
+            Some(transfer.generation),
+            proof,
+        ) {
+            return response;
+        }
+        let Some(transfer) = transfers.0.remove(&reply.request_id) else {
+            return bad(id, "transfer already used");
+        };
+        let scope = transfer.pending.offer().request.scope.clone();
+        let plaintext = match transfer.pending.receive(&pairing, reply, now_ms()) {
+            Ok(plaintext) => plaintext,
+            Err(_) => return Response::err(id, ErrorCode::Denied, "WebUI の応答を確認できません"),
+        };
+        self.install_local_transfer(
+            id,
+            &scope,
+            &transfer.account_tag,
+            transfer.generation,
+            &plaintext,
+        )
+    }
+
+    // #234 の確認値はこの時点で独立した用途として登録する。
+    fn install_local_transfer(
+        &self,
+        id: Option<u64>,
+        scope: &Scope,
+        account_tag: &str,
+        session_generation: u64,
+        plaintext: &[u8],
+    ) -> Response {
+        let TransferSubject::VaultKey {
+            vault_id,
+            generation,
+            key_epoch,
+        } = &scope.subject
+        else {
+            return Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "この登録の用途には対応していません",
+            );
+        };
+        let Ok(key) = SymmetricKey::from_slice(plaintext) else {
+            return bad(id, "invalid Vault Key");
+        };
+        let key_id = serk_core::local_transfer::vault_key_id(
+            account_tag,
+            vault_id,
+            *generation as i64,
+            *key_epoch as i64,
+        );
+        let mut save = |f: &SealedFile| self.platform.save_sealed(f).map_err(|e| e.message);
+        match self.core().store_key(
+            self.now(),
+            session_generation,
+            &key_id,
+            vault_id,
+            key,
+            true,
+            &mut save,
+        ) {
+            Ok(()) => Response::ok(id, serde_json::json!({"stored": true})),
+            Err(e) => engine_err(id, &e),
+        }
+    }
+}

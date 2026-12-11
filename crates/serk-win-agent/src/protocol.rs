@@ -237,6 +237,18 @@ pub enum Command {
     CreatorCheckpoint {
         scope: serk_core::local_transfer::Scope,
     },
+    LocalPair {
+        origin: String,
+        account_id: String,
+        material: SecretString,
+    },
+    LocalTransferBegin {
+        scope: serk_core::local_transfer::Scope,
+        account_tag: String,
+    },
+    LocalTransferFinish {
+        reply: serk_core::local_transfer::Reply,
+    },
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を DPAPI から取り出して解錠する。
     Unlock,
     /// ロックし、メモリ上の鍵とグラントをゼロ化する。
@@ -495,6 +507,16 @@ struct RawRequest<'a> {
     recipient: Option<String>,
     #[serde(default)]
     request_nonce: Option<String>,
+    #[serde(default)]
+    transfer_origin: Option<String>,
+    #[serde(default)]
+    transfer_account_id: Option<String>,
+    #[serde(default)]
+    transfer_scope: Option<serk_core::local_transfer::Scope>,
+    #[serde(default)]
+    transfer_reply: Option<serk_core::local_transfer::Reply>,
+    #[serde(default)]
+    transfer_account_tag: Option<String>,
     #[serde(default)]
     vaults: Option<Vec<ExtensionVaultRef>>,
 }
@@ -1018,6 +1040,18 @@ impl Command {
                 }
             }
 
+            "local_pair" => Command::LocalPair {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                account_id: required(r.transfer_account_id, "transfer_account_id")?,
+                material: secret_from_raw(required(r.material, "material")?, "material")?,
+            },
+            "local_transfer_begin" => Command::LocalTransferBegin {
+                scope: required(r.transfer_scope, "transfer_scope")?,
+                account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
+            },
+            "local_transfer_finish" => Command::LocalTransferFinish {
+                reply: required(r.transfer_reply, "transfer_reply")?,
+            },
             "unlock" => Command::Unlock,
             "lock" => Command::Lock,
             "approve_policy" => Command::ApprovePolicy {
@@ -1118,6 +1152,41 @@ impl Command {
                 } else {
                     Err("invalid creator enrollment account ID".into())
                 }
+            }
+            Command::LocalPair {
+                origin,
+                account_id,
+                material,
+            } => {
+                serk_core::local_transfer::pairing_slot(origin, account_id)
+                    .map_err(|_| "invalid pairing scope")?;
+                if material.expose().len() != base64_len(VAULT_KEY_LEN) {
+                    return Err("invalid pairing key length".into());
+                }
+                Ok(())
+            }
+            Command::LocalTransferBegin { scope, account_tag } => {
+                scope.validate().map_err(|_| "invalid transfer scope")?;
+                if account_tag.len() != 12
+                    || !account_tag
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err("invalid local account tag".into());
+                }
+                Ok(())
+            }
+            Command::LocalTransferFinish { reply } => {
+                check_id("request_id", &reply.request_id)?;
+                if reply.request_id.len() != 22
+                    || reply.ciphertext.len() > 6000
+                    || reply.sender.len() != 43
+                    || reply.nonce.len() != 32
+                    || reply.authentication.len() != 43
+                {
+                    return Err("invalid transfer reply".into());
+                }
+                Ok(())
             }
             Command::ExtensionUnlock {
                 request_nonce,

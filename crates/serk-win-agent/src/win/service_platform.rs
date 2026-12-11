@@ -204,6 +204,28 @@ impl Platform for ServicePlatform {
         self.write(SEALED_FILE, &file.to_json())
     }
 
+    fn load_web_pairing(
+        &self,
+        slot: &str,
+    ) -> Result<Option<serk_core::local_transfer::PairingKey>, PlatformError> {
+        let Some(blob) = self.read(&format!("web-pairing-{slot}.dpapi"))? else {
+            return Ok(None);
+        };
+        let plain = dpapi::unprotect(&blob, Some(slot.as_bytes())).map_err(internal)?;
+        serk_core::local_transfer::PairingKey::from_slice(&plain)
+            .map(Some)
+            .map_err(|e| internal(e.to_string()))
+    }
+
+    fn save_web_pairing(
+        &self,
+        slot: &str,
+        key: &serk_core::local_transfer::PairingKey,
+    ) -> Result<(), PlatformError> {
+        let blob = dpapi::protect(key.as_bytes(), Some(slot.as_bytes())).map_err(internal)?;
+        self.write(&format!("web-pairing-{slot}.dpapi"), &blob)
+    }
+
     /// サービスモードはポリシーの MAC を使わない。
     fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError> {
         Ok(None)

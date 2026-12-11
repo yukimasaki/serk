@@ -97,17 +97,27 @@ pub struct Scope {
     pub subject: Subject,
 }
 
+/// スコープのローカル保存先を導く。ペアリング鍵は識別子に含めない。
+pub fn pairing_slot(origin: &str, account_id: &str) -> Result<String> {
+    let parsed = url::Url::parse(origin).map_err(|_| Error::MalformedPayload)?;
+    let allowed_scheme = parsed.scheme() == "https"
+        || (parsed.scheme() == "http"
+            && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
+    if !allowed_scheme
+        || parsed.origin().ascii_serialization() != origin
+        || origin.len() > 512
+        || decode::<16>(account_id).is_err()
+    {
+        return Err(Error::MalformedPayload);
+    }
+    let data = serde_json::to_vec(&(origin, account_id)).map_err(|_| Error::MalformedPayload)?;
+    Ok(B64.encode(Sha256::digest(data)))
+}
+
 impl Scope {
     pub fn validate(&self) -> Result<()> {
-        let origin = url::Url::parse(&self.origin).map_err(|_| Error::MalformedPayload)?;
-        let allowed_scheme = origin.scheme() == "https"
-            || (origin.scheme() == "http"
-                && matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
-        if !allowed_scheme
-            || origin.origin().ascii_serialization() != self.origin
-            || self.origin.len() > 512
-            || decode::<16>(&self.account_id).is_err()
-            || self.account_key_id.len() != 32
+        pairing_slot(&self.origin, &self.account_id)?;
+        if self.account_key_id.len() != 32
             || !self
                 .account_key_id
                 .bytes()
@@ -297,6 +307,18 @@ impl Pending {
         &self.offer
     }
 
+    /// Windows Hello の承認前に、応答元と要求の対応を確かめる。
+    pub fn authenticate(&self, pairing: &PairingKey, reply: &Reply, now_ms: u64) -> Result<()> {
+        self.offer
+            .verify(pairing, &self.offer.request.scope, now_ms)?;
+        pairing.verify(
+            RESPONSE_DOMAIN,
+            &self.offer.request.bytes()?,
+            &reply.authenticated_bytes(&self.offer.request.request_id)?,
+            &reply.authentication,
+        )
+    }
+
     /// 認証・復号には手元に保持した要求を使う。中継先から要求の差し替えを受け付けない。
     pub fn receive(
         self,
@@ -304,26 +326,9 @@ impl Pending {
         reply: &Reply,
         now_ms: u64,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        self.offer
-            .verify(pairing, &self.offer.request.scope, now_ms)?;
-        if reply.request_id != self.offer.request.request_id
-            || reply.ciphertext.len() > ((MAX_PAYLOAD + TAG_LEN) * 4).div_ceil(3)
-        {
-            return Err(Error::Decryption);
-        }
-        let sender = decode::<32>(&reply.sender)?;
-        let nonce = decode::<NONCE_LEN>(&reply.nonce)?;
-        let ciphertext = B64
-            .decode(&reply.ciphertext)
-            .map_err(|_| Error::MalformedPayload)?;
-        checked_payload_len(ciphertext.len().saturating_sub(TAG_LEN))?;
+        self.authenticate(pairing, reply, now_ms)?;
+        let (sender, nonce, ciphertext) = reply.decode()?;
         let request = self.offer.request.bytes()?;
-        pairing.verify(
-            RESPONSE_DOMAIN,
-            &request,
-            &response_bytes(&sender, &nonce, &ciphertext),
-            &reply.authentication,
-        )?;
         let shared = self.recipient.agree(&sender)?;
         let aad = cipher_binding(&request, &sender, &self.recipient.public_key());
         let key = derive_key(&shared, &aad)?;
@@ -338,6 +343,44 @@ impl Pending {
             .map(Zeroizing::new)
             .map_err(|_| Error::Decryption)
     }
+}
+
+impl Reply {
+    fn decode(&self) -> Result<([u8; 32], [u8; NONCE_LEN], Vec<u8>)> {
+        if self.ciphertext.len() > ((MAX_PAYLOAD + TAG_LEN) * 4).div_ceil(3) {
+            return Err(Error::MalformedPayload);
+        }
+        let ciphertext = B64
+            .decode(&self.ciphertext)
+            .map_err(|_| Error::MalformedPayload)?;
+        checked_payload_len(ciphertext.len().saturating_sub(TAG_LEN))?;
+        Ok((
+            decode::<32>(&self.sender)?,
+            decode::<NONCE_LEN>(&self.nonce)?,
+            ciphertext,
+        ))
+    }
+
+    fn authenticated_bytes(&self, request_id: &str) -> Result<Vec<u8>> {
+        if self.request_id != request_id {
+            return Err(Error::Decryption);
+        }
+        let (sender, nonce, ciphertext) = self.decode()?;
+        Ok(response_bytes(&sender, &nonce, &ciphertext))
+    }
+}
+
+/// Vault の鍵を CLI とサービスで同じ ID に格納する。
+pub fn vault_key_id(tag: &str, vault_id: &str, generation: i64, key_epoch: i64) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"serk/v2/agent-vault-key-id")
+        .chain_update((vault_id.len() as u64).to_be_bytes())
+        .chain_update(vault_id.as_bytes())
+        .chain_update(generation.to_be_bytes())
+        .chain_update(key_epoch.to_be_bytes())
+        .finalize();
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{tag}:v:{hex}")
 }
 
 fn checked_payload_len(len: usize) -> Result<()> {

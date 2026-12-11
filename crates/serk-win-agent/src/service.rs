@@ -24,6 +24,8 @@
 //!   高機密の Vault には、ポリシーでその Vault に `allow_timed_grant` を許したときだけ時間付きの許可を
 //!   提示し、ほかは今回のみの許可だけを提示する（ADR 0011 の 3）
 
+mod local_transfer;
+
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
@@ -150,6 +152,24 @@ pub trait Platform: Send + Sync {
     fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError>;
     /// ポリシーの MAC のファイルを書く（置き換える）。
     fn save_policy_mac(&self, file: &[u8]) -> Result<(), PlatformError>;
+    fn load_web_pairing(
+        &self,
+        _slot: &str,
+    ) -> Result<Option<serk_core::local_transfer::PairingKey>, PlatformError> {
+        Ok(None)
+    }
+
+    fn save_web_pairing(
+        &self,
+        _slot: &str,
+        _key: &serk_core::local_transfer::PairingKey,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "サービスモードが必要です",
+        ))
+    }
+
     /// 署名を確かめたポリシーの本文と版番号を書く（サービスモードの `set_policy`）。版番号を先に書く。
     fn save_policy(&self, _version: u64, _body: &[u8]) -> Result<(), PlatformError> {
         Err(PlatformError::new(
@@ -184,6 +204,7 @@ struct Signed {
     /// サービスの起動ごとの乱数（承認の要求に入れる）。
     instance: String,
     pending: Mutex<PendingTable>,
+    local_transfers: Mutex<local_transfer::LocalTransfers>,
     /// 今のポリシーの版番号（`policy.version`）。`set_policy` は、確かめてから適用するまでこれを押さえる。
     /// `core` を持ったまま取らない（`set_policy` はこれを持ったまま `core` を取る）。
     policy_version: Mutex<u64>,
@@ -339,6 +360,7 @@ impl<P: Platform> Service<P> {
             user_sid,
             instance: new_instance_id()?,
             pending: Mutex::new(PendingTable::default()),
+            local_transfers: Mutex::default(),
             policy_version: Mutex::new(policy_version),
             policy_present: std::sync::atomic::AtomicBool::new(policy_present),
         }));
@@ -562,6 +584,15 @@ impl<P: Platform> Service<P> {
             }
             Command::CreatorCheckpoint { scope } => self.creator_checkpoint(id, &scope),
             Command::Status => self.status(id),
+            Command::LocalPair {
+                origin,
+                account_id,
+                material,
+            } => self.local_pair(id, &origin, &account_id, &material, proof),
+            Command::LocalTransferBegin { scope, account_tag } => {
+                self.local_transfer_begin(id, scope, account_tag)
+            }
+            Command::LocalTransferFinish { reply } => self.local_transfer_finish(id, &reply, proof),
             Command::Unlock => self.unlock(id, proof),
             Command::Lock => {
                 // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
