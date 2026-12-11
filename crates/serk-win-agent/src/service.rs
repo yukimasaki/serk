@@ -3643,6 +3643,32 @@ mod tests {
     }
 
     #[test]
+    fn policy_marks_accept_matching_key_profiles_but_reject_a_distinct_key() {
+        let f = signed_with_mark_policy();
+        f.unlock();
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        store_mark_key(&f, OTHER_MARK_ACCOUNT, "prod", 1, 1);
+        let line = mark_policy_line(&[("prod", 1, 1)]);
+        assert_eq!(
+            f.approved(&line, key(), CHOICE_ONCE)["result"]["applied"],
+            true
+        );
+
+        let suffix = crate::engine::extension_key_suffix("prod", 1, 1);
+        let other = json!({
+            "v": 2, "cmd": "store_key", "key_id": format!("001122334455{suffix}"),
+            "vault_id": "prod", "material": B64.encode([2; 32]), "persist": true,
+        })
+        .to_string();
+        assert_eq!(
+            f.approved(&other, key(), CHOICE_ONCE)["result"]["stored"],
+            true
+        );
+        assert_eq!(code(&f.send(&line)), "bad_request");
+        assert_eq!(f.policy_version(), 1);
+    }
+
+    #[test]
     fn policy_marks_require_fresh_approval_after_concurrent_change_or_save_failure() {
         let f = signed_with_mark_policy();
         f.unlock();

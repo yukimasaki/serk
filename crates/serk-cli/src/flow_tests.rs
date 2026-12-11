@@ -2484,6 +2484,13 @@ fn service_applies_only_selected_marks_without_a_policy_file() {
         crate::policy_marks::drift(Some(&record), 3, &marks).as_slice(),
         [crate::policy_marks::Drift::PolicyChanged { .. }]
     ));
+    let mut account = f.home.account().unwrap();
+    account.mode = Mode::Keyring;
+    f.home.save_account(&account).unwrap();
+    fake.clear_log();
+    let error = session::agent_apply_policy_marks(&ctx, &only_prod).unwrap_err();
+    assert!(format!("{error:#}").contains("常駐エージェント方式でログイン"));
+    assert!(fake.log().is_empty());
     assert!(prompt.asked.borrow().is_empty());
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
@@ -2537,6 +2544,14 @@ fn service_batches_marks_and_remembers_inherited_approval() {
         crate::policy_marks::drift(Some(&record), 4, &[(inherited.clone(), Some(false))])
             .is_empty()
     );
+    // 後続バッチの元の版が前回の結果と異なれば、先行バッチの確認結果を引き継がない。
+    std::fs::remove_file(fake.dir.join("inherited-mark-policy-vaults")).unwrap();
+    std::fs::write(fake.dir.join("skip-mark-version-at"), "5").unwrap();
+    let error = session::agent_apply_policy_marks(&ctx, &[]).unwrap_err();
+    assert!(format!("{error:#}").contains("別の承認ポリシーが適用されました"));
+    let record = f.home.account().unwrap().policy_marks.unwrap();
+    assert_eq!(record.version, 7);
+    assert_eq!(record.prompt.len(), 1);
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
 

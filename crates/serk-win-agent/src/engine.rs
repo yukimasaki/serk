@@ -17,7 +17,7 @@
 //! 文面を返す。呼び出し側はロックを外してダイアログを出し、承認されたら
 //! [`AgentCore::complete_prompt`] を呼ぶ。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serk_core::{Envelope, Plaintext, SymmetricKey};
@@ -601,20 +601,29 @@ impl AgentCore {
         vaults: &[crate::protocol::ExtensionVaultRef],
     ) -> Result<(u64, Vec<String>), EngineError> {
         let session = self.active(now).ok_or(EngineError::Locked)?;
-        let prefix = format!("{account_tag}:v:");
+        use subtle::ConstantTimeEq as _;
+
         let mut targets = Vec::new();
         for vault in vaults {
-            let expected = format!(
-                "{account_tag}{}",
-                extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch),
-            );
-            if session
+            let suffix = extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
+            let expected = format!("{account_tag}{suffix}");
+            let key = session
                 .keys
                 .get(&expected)
-                .is_none_or(|key| key.vault_id != vault.vault_id)
-            {
-                return Err(EngineError::NotFound);
-            }
+                .filter(|key| key.vault_id == vault.vault_id)
+                .ok_or(EngineError::NotFound)?;
+            // 識別子は状態ディレクトリごとに異なる。現行の Vault Key と同じ世代・同じ鍵を
+            // 預かっている識別子は、同じ Vault の別プロファイルとして扱う。
+            let profiles: BTreeSet<_> = session
+                .keys
+                .iter()
+                .filter_map(|(id, candidate)| {
+                    let tag = id.strip_suffix(&suffix)?;
+                    (candidate.vault_id == vault.vault_id
+                        && bool::from(candidate.key.as_bytes().ct_eq(key.key.as_bytes())))
+                    .then_some(tag)
+                })
+                .collect();
             targets.push(expected);
             for (id, vault_id) in session
                 .keys
@@ -628,7 +637,10 @@ impl AgentCore {
                 )
             {
                 if vault_id == &vault.vault_id {
-                    if !id.starts_with(&prefix) {
+                    if !id
+                        .split_once(":v:")
+                        .is_some_and(|(tag, _)| profiles.contains(tag))
+                    {
                         return Err(EngineError::KeyConflict);
                     }
                     targets.push(id.clone());

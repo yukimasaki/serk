@@ -3136,10 +3136,17 @@ pub fn agent_set_policy_from_marks(
 
 /// ファイルや版を受け取らず、対象 Vault の毎回の承認をサービスで有効にする。
 pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Result<()> {
+    let account = ctx.home.account()?;
+    anyhow::ensure!(
+        account.mode == Mode::Agent,
+        "高機密の印を反映するには、常駐エージェント方式でログインしてください"
+    );
     let mut link = agent::open_link(ctx.caller.clone(), None, || {
         Err(AgentError::ServiceModeOnly("高機密の印の反映").into())
     })?;
-    let (account, store) = crate::items::open_for_write(ctx)?;
+    let (cache, _) = sync_now(&ctx.home, &account)?;
+    let store =
+        crate::store::Store::new(cache, open_keys(ctx, &account)?).with_home(ctx.home.clone());
     let vaults = if selected.is_empty() {
         store.cache.vaults.values().cloned().collect::<Vec<_>>()
     } else {
@@ -3185,16 +3192,17 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
     }
     let targets: Vec<_> = targets.into_values().collect();
     let mut changed = false;
+    let mut confirmed_version = None;
     for (i, batch) in targets.chunks(agent::MAX_POLICY_MARK_VAULTS).enumerate() {
         let applied = link
             .set_policy_from_marks(&account.tag, batch)
-            .with_context(|| {
-                format!(
-                    "高機密の印を反映できませんでした（確認済み {} 件）",
-                    i * agent::MAX_POLICY_MARK_VAULTS
-                )
-            })?;
+            .with_context(|| format!("高機密の印を反映できませんでした（{} 回目の反映）", i + 1))?;
         remember_policy_marks(ctx, &account, batch, &applied)?;
+        anyhow::ensure!(
+            confirmed_version.is_none_or(|v| v == applied.previous_policy_version),
+            "処理中に別の承認ポリシーが適用されました。取り込み前に同じコマンドで全対象を確認してください"
+        );
+        confirmed_version = Some(applied.policy_version);
         changed |= applied.applied;
     }
     if changed {
@@ -3217,7 +3225,8 @@ fn remember_policy_marks(
     let saved = ctx.home.update_account(|disk| {
         disk.ensure_logged_in()?;
         anyhow::ensure!(
-            disk.tag == account.tag
+            disk.mode == Mode::Agent
+                && disk.tag == account.tag
                 && (account.account_id.is_none() || disk.account_id == account.account_id),
             "ログイン先が変わりました"
         );
