@@ -3403,7 +3403,7 @@ mod tests {
 
         let mut scope = Scope {
             origin: origin.to_owned(),
-            account_id,
+            account_id: account_id.clone(),
             account_key_id: "a1".repeat(16),
             subject: Subject::CreatorCheckpoint,
         };

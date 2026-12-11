@@ -29,12 +29,16 @@ function pairingStorageKey(accountId: string, accountKeyId: string): string {
   return `serk.webPairing.v2.${accountId}.${accountKeyId}`;
 }
 
-export function legacyLocalPairing(accountId: string): string | null {
-  return localStorage.getItem("serk.webPairing." + accountId);
+function legacyStorageKey(accountId: string, draft: boolean): string {
+  return "serk.webPairing." + accountId + (draft ? ".draft" : "");
 }
 
-export function clearLegacyLocalPairing(accountId: string): void {
-  localStorage.removeItem("serk.webPairing." + accountId);
+export function legacyLocalPairing(accountId: string, draft = false): string | null {
+  return localStorage.getItem(legacyStorageKey(accountId, draft));
+}
+
+export function clearLegacyLocalPairing(accountId: string, draft = false): void {
+  localStorage.removeItem(legacyStorageKey(accountId, draft));
 }
 
 export function readLocalPairing(accountId: string, accountKeyId: string): string | null {

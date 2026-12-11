@@ -1474,12 +1474,19 @@ export class VaultSession {
   async prepareLocalPairing(): Promise<{ code: string; sealed: string }> {
     const { keyring, accountId, accountKeyId } = this.localTransferAccount();
     const origin = window.location.origin;
-    const sealed = (await this.currentLocalPairing(keyring, accountId, accountKeyId)) ?? readLocalPairingDraft(accountId, accountKeyId);
+    let sealed = (await this.currentLocalPairing(keyring, accountId, accountKeyId)) ?? readLocalPairingDraft(accountId, accountKeyId);
+    if (sealed === null) {
+      const legacyDraft = legacyLocalPairing(accountId, true);
+      if (legacyDraft && await keyring.checkLocalPairingEnvelope(origin, accountId, legacyDraft)) {
+        sealed = legacyDraft;
+      }
+    }
     const draft = sealed === null
       ? await keyring.prepareLocalPairing(origin, accountId)
       : { code: await keyring.resumeLocalPairing(origin, accountId, sealed), sealed };
     if (keyring !== this.keyring) throw new UserError("登録中にロックされました。");
     saveLocalPairingDraft(accountId, accountKeyId, draft.sealed);
+    clearLegacyLocalPairing(accountId, true);
     return draft;
   }
 
