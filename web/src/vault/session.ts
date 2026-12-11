@@ -1,5 +1,5 @@
 import { localCheckpointTransport } from "../lib/creatorCheckpointTransfer";
-import { readLocalPairing, type LocalTransferOffer, type LocalTransferScope } from "./localTransfer";
+import { readLocalPairing, saveLocalPairing, type LocalTransferOffer, type LocalTransferScope } from "./localTransfer";
 /**
  * ログインしているあいだの、鍵・同期・暗号化・編集をまとめるセッション。
  *
@@ -1462,6 +1462,25 @@ export class VaultSession {
   }
 
   // ---- アカウントの操作（ADR 0016 の 2・3・5） ----
+
+  async prepareLocalPairing(): Promise<{ code: string; sealed: string }> {
+    const { keyring, accountId } = this.localTransferAccount();
+    return keyring.prepareLocalPairing(window.location.origin, accountId);
+  }
+
+  saveLocalPairing(sealed: string): void {
+    const { accountId } = this.localTransferAccount();
+    saveLocalPairing(accountId, sealed);
+  }
+
+  private localTransferAccount(): { keyring: RemoteKeyring; accountId: string; accountKeyId: string } {
+    this.ensureAccountOperation();
+    const accountKeyId = this.master.account?.id;
+    if (!this.accountId || !accountKeyId || this.master.pending) {
+      throw new UserError("鍵階層を版 2 にして Account Key のローテーションを完了してください。");
+    }
+    return { keyring: this.requireKeyring(), accountId: this.accountId, accountKeyId };
+  }
 
   /** アカウントの操作を始めてよいかを確かめる。 */
   private ensureAccountOperation(): void {

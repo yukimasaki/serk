@@ -307,6 +307,12 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     plaintext: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_origin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_account_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_account_tag: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     key_prefix: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     declared_caller: Option<DeclaredCaller>,
@@ -368,6 +374,9 @@ impl<'a> Req<'a> {
             persist: None,
             envelope: None,
             plaintext: None,
+            transfer_origin: None,
+            transfer_account_id: None,
+            transfer_account_tag: None,
             key_prefix: None,
             declared_caller: None,
             intent: None,
@@ -826,6 +835,24 @@ impl Link {
         self.roundtrip(req).map(drop)
     }
 
+    pub(crate) fn local_pair(
+        &mut self,
+        origin: &str,
+        account_id: &str,
+        tag: &str,
+        key: &serk_core::local_transfer::PairingKey,
+    ) -> Result<(), AgentError> {
+        let mut material = Zeroizing::new(String::with_capacity(44));
+        B64.encode_string(key.as_bytes(), &mut material);
+        let mut req = Req::new("local_pair");
+        req.transfer_origin = Some(origin);
+        req.transfer_account_id = Some(account_id);
+        req.transfer_account_tag = Some(tag);
+        req.material = Some(&material);
+        self.roundtrip(req).map(drop)
+    }
+
+    /// 解錠中のエージェントが、指定した Vault Key のすべてを保持しているか確認する。
     /// `prefix`（`<識別子>:`）で始まる鍵を、エージェントのメモリと保存ファイル（`keys.json`）から
     /// 消させる。解錠中で高機密の Vault の鍵を含むときは、エージェントが承認を求める。
     pub fn forget_keys(&mut self, prefix: &str) -> Result<Forgotten, AgentError> {

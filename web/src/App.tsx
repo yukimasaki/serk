@@ -6,6 +6,7 @@ import { useSettings } from "./lib/settings";
 import { AuthScreen, UnlockScreen } from "./ui/AuthScreen";
 import { ClipboardNotice } from "./ui/ClipboardNotice";
 import { discardEmergencyKits } from "./ui/EmergencyKit";
+import { LocalPairingScreen } from "./ui/LocalPairingScreen";
 import { VaultScreen } from "./ui/VaultScreen";
 import { ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, type VaultSession } from "./vault/session";
 
@@ -155,6 +156,9 @@ function SignedIn({
   );
   if (snapshot.locked) {
     return <UnlockScreen session={session} onLogout={logout} />;
+  }
+  if (new URLSearchParams(window.location.search).has("pair-local")) {
+    return <LocalPairingScreen session={session} />;
   }
   return (
     <VaultScreen
