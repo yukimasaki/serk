@@ -235,6 +235,7 @@ async fn compute_verifier(
     auth_key: Zeroizing<Vec<u8>>,
     salt: Vec<u8>,
     hold: Option<SourceGuard>,
+    registration_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> ApiResult<Zeroizing<[u8; VERIFIER_LEN]>> {
     let permit = state
         .kdf_slots
@@ -244,6 +245,7 @@ async fn compute_verifier(
     let layers = state.verifier_layers.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _registration_permit = registration_permit;
         // 送り元の同時の数も、確かめ終わるまで戻さない（接続を切られても、枠を使い続けているため。#190）。
         let _hold = hold;
         crate::verifier::compute(&auth_key, &salt, &layers)
@@ -289,6 +291,7 @@ pub(crate) async fn new_verifier(
     state: &AppState,
     auth_key: Zeroizing<Vec<u8>>,
     hold: Option<SourceGuard>,
+    registration_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> ApiResult<NewVerifier> {
     let verifier_salt = random_bytes::<VERIFIER_SALT_LEN>()?.to_vec();
     let (cost, added_layers) = match state.verifier_layers.split_first() {
@@ -298,13 +301,35 @@ pub(crate) async fn new_verifier(
         ),
         None => return Err(ApiError::internal("検証子の層の並びが空です")),
     };
-    let verifier = compute_verifier(state, auth_key, verifier_salt.clone(), hold).await?;
+    let verifier = compute_verifier(
+        state,
+        auth_key,
+        verifier_salt.clone(),
+        hold,
+        registration_permit,
+    )
+    .await?;
     Ok(NewVerifier {
         verifier,
         verifier_salt,
         cost,
         added_layers,
     })
+}
+
+pub(crate) fn reserve_registration_slot(
+    state: &AppState,
+) -> ApiResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+    state
+        .registration_slots
+        .as_ref()
+        .map(|slots| {
+            slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ApiError::Busy)
+        })
+        .transpose()
 }
 
 /// base64url の Auth Key を、先に確保したゼロ化されるバッファへ直接デコードする。
@@ -353,7 +378,7 @@ pub(crate) async fn verify_auth_key(
             retry_after_secs: left.as_secs() + 1,
         });
     }
-    let actual = compute_verifier(state, auth_key, salt, None).await?;
+    let actual = compute_verifier(state, auth_key, salt, None, None).await?;
     if bool::from(actual.as_slice().ct_eq(&expected)) {
         state.login_limiter.reset(&email);
         Ok(auth_epoch)
@@ -524,6 +549,16 @@ pub struct AuthUser {
 pub(crate) const KIND_FULL: &str = "full";
 pub(crate) const KIND_EXTENSION: &str = "extension";
 
+#[derive(sqlx::FromRow)]
+struct AccessSession {
+    id: String,
+    user_id: i64,
+    kind: String,
+    access_expires_at: i64,
+    revoked_at: Option<i64>,
+    revoked_reason: Option<String>,
+}
+
 impl<S> FromRequestParts<S> for AuthUser
 where
     AppState: FromRef<S>,
@@ -541,15 +576,30 @@ where
             .map(str::trim)
             .filter(|t| t.starts_with(ACCESS_TOKEN_PREFIX))
             .ok_or(ApiError::Unauthorized)?;
-        let row: Option<(String, i64, String)> = sqlx::query_as(
-            "SELECT id, user_id, kind FROM sessions
-             WHERE access_token_hash = ? AND revoked_at IS NULL AND access_expires_at > ?",
+        let row: Option<AccessSession> = sqlx::query_as(
+            "SELECT id, user_id, kind, access_expires_at, revoked_at, revoked_reason FROM sessions
+             WHERE access_token_hash = ?",
         )
         .bind(token_hash(token))
-        .bind(now_ms())
         .fetch_optional(&state.pool)
         .await?;
-        let (session_id, user_id, kind) = row.ok_or(ApiError::Unauthorized)?;
+        let AccessSession {
+            id: session_id,
+            user_id,
+            kind,
+            access_expires_at,
+            revoked_at,
+            revoked_reason,
+        } = row.ok_or(ApiError::Unauthorized)?;
+        if let Some(at) = revoked_at {
+            return Err(match revoked_reason {
+                Some(reason) => ApiError::SessionRevoked { reason, at },
+                None => ApiError::Unauthorized,
+            });
+        }
+        if access_expires_at <= now_ms() {
+            return Err(ApiError::Unauthorized);
+        }
         let scope = match kind.as_str() {
             KIND_FULL => None,
             KIND_EXTENSION => {
@@ -690,22 +740,13 @@ pub async fn register(
         None
     };
     // 登録が同時に使える計算の枠（ログインのための枠を空けておく。ADR 0016 の 1-2）。空きが無ければ 503。
-    let registration_permit = match &state.registration_slots {
-        Some(slots) => Some(
-            slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| ApiError::Busy)?,
-        ),
-        None => None,
-    };
+    let registration_permit = reserve_registration_slot(&state)?;
     let NewVerifier {
         verifier,
         verifier_salt,
         cost,
         added_layers,
-    } = new_verifier(&state, auth_key, Some(source_guard)).await?;
-    drop(registration_permit);
+    } = new_verifier(&state, auth_key, Some(source_guard), registration_permit).await?;
     // アカウントを外に示す ID（ADR 0016 の 3-3）。登録で作り、変えない。
     let public_id = random_bytes::<{ db::PUBLIC_ID_LEN }>()?;
 
@@ -936,7 +977,7 @@ pub async fn login(
         }
         None => (None, vec![0u8; VERIFIER_LEN], dummy_salt(&state, &email), 0),
     };
-    let actual = compute_verifier(&state, auth_key, salt, Some(source_guard.clone())).await?;
+    let actual = compute_verifier(&state, auth_key, salt, Some(source_guard.clone()), None).await?;
     let matches: bool = actual.as_slice().ct_eq(&expected).into();
 
     let Some(user_id) = user_id.filter(|_| matches) else {
@@ -1020,6 +1061,13 @@ pub(crate) struct LoginInfo {
 }
 
 impl LoginInfo {
+    pub(crate) fn recovery_key(credential_id: Option<i64>) -> Self {
+        Self {
+            method: "recovery_key",
+            credential_id,
+        }
+    }
+
     pub(crate) const AUTH_KEY: Self = Self {
         method: "auth_key",
         credential_id: None,
@@ -1140,6 +1188,20 @@ pub async fn refresh(
     .await?;
 
     let Some((session_id, presented_expires_at)) = current else {
+        let revoked: Option<(String, i64)> = sqlx::query_as(
+            "SELECT revoked_reason, revoked_at FROM sessions
+             WHERE revoked_reason IS NOT NULL AND revoked_at IS NOT NULL
+               AND (refresh_token_hash = ? OR id = (
+                 SELECT session_id FROM used_refresh_tokens WHERE token_hash = ? AND expires_at > ?))",
+        )
+        .bind(&presented)
+        .bind(&presented)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((reason, at)) = revoked {
+            return Err(ApiError::SessionRevoked { reason, at });
+        }
         // ローテーション済みのトークン（何世代前でも、有効期限内なら記録がある）。
         let reused = sqlx::query(
             "UPDATE sessions SET revoked_at = ?

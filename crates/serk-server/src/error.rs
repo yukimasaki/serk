@@ -11,6 +11,10 @@ use axum::response::{IntoResponse, Response};
 pub enum ApiError {
     BadRequest(&'static str),
     Unauthorized,
+    SessionRevoked {
+        reason: String,
+        at: i64,
+    },
     /// 認証はできたが、このセッションには許していない操作（拡張用のセッションの範囲の外など）。
     Forbidden(&'static str),
     NotFound,
@@ -97,6 +101,10 @@ impl IntoResponse for ApiError {
             Self::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({ "error": "unauthorized" }),
+            ),
+            Self::SessionRevoked { reason, at } => (
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "session_revoked", "reason": reason, "at": at }),
             ),
             Self::Forbidden(code) => (StatusCode::FORBIDDEN, serde_json::json!({ "error": code })),
             Self::NotFound => (

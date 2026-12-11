@@ -145,7 +145,7 @@ pub(crate) struct Hierarchy<'a> {
 
 impl Hierarchy<'_> {
     /// 形を確かめる（ID は 32 文字の小文字の 16 進、ラップはエンベロープ）。
-    fn validate(&self) -> ApiResult<()> {
+    pub(crate) fn validate(&self) -> ApiResult<()> {
         if let Some(v) = self.key_hierarchy
             && v != 1
             && v != 2
@@ -698,7 +698,7 @@ pub async fn switch_master_kdf(
 // 照合に要る値（用途・世代・パラメータ・ラップ・版）をそのまま受ける。まとめた型を作ると、3 つの
 // 呼び出し元がそれぞれ組み立てるだけになる。
 #[allow(clippy::too_many_arguments)]
-async fn replace_master_key(
+pub(crate) async fn replace_master_key(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     user_id: i64,
@@ -967,12 +967,7 @@ pub async fn change_password(
     // 本人の確かめは、重いラップの検査より前に、トランザクションの外で行う（Argon2id のあいだ
     // 書き込みのロックを持たない）。
     let auth_epoch = verify_auth_key(&state, user.user_id, &req.current_auth_key).await?;
-    let NewVerifier {
-        verifier,
-        verifier_salt,
-        cost,
-        added_layers,
-    } = new_verifier(&state, new_auth_key, None).await?;
+    let verifier = new_verifier(&state, new_auth_key, None, None).await?;
 
     let mut tx = user.begin_write(&state).await?;
     ensure_auth_epoch(
@@ -994,36 +989,13 @@ pub async fn change_password(
         &req.hierarchy(),
     )
     .await?;
-    // 検証子の層の並びは、`replace_master_key` の照合（`ensure_layers_current`）で、計算に使った
-    // ものと同じだと確かめてある。
-    sqlx::query(
-        "UPDATE users
-         SET verifier = ?, verifier_salt = ?, verifier_memory_kib = ?, verifier_iterations = ?,
-             verifier_parallelism = ?, verifier_layers = ?, auth_epoch = auth_epoch + 1
-         WHERE id = ?",
-    )
-    .bind(verifier.as_slice())
-    .bind(&verifier_salt)
-    .bind(cost.memory_kib)
-    .bind(cost.iterations)
-    .bind(cost.parallelism)
-    .bind(added_layers)
-    .bind(user.user_id)
-    .execute(&mut *tx)
-    .await?;
-
     let (device_name, second_factor_at): (String, Option<i64>) =
         sqlx::query_as("SELECT device_name, second_factor_at FROM sessions WHERE id = ?")
             .bind(&user.session_id)
             .fetch_one(&mut *tx)
             .await?;
-    sqlx::query("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
-        .bind(now_ms())
-        .bind(user.user_id)
-        .execute(&mut *tx)
-        .await?;
-    // 古いパスワードを知った人が始めたログインを、変えたあとで承認させない。
-    sqlx::query("DELETE FROM pending_logins WHERE user_id = ?")
+    replace_password_verifier(&mut tx, user.user_id, verifier, "password_changed").await?;
+    sqlx::query("DELETE FROM recovery_attempts WHERE user_id = ?")
         .bind(user.user_id)
         .execute(&mut *tx)
         .await?;
@@ -1041,6 +1013,50 @@ pub async fn change_password(
         master_key_generation: generation,
         session,
     }))
+}
+
+/// 検証子を入れ替え、古い認証の世代のセッションと保留中のログインを失効させる。
+/// 呼ぶ前に、同じトランザクションで `replace_master_key` が検証子の層を照合する。
+pub(crate) async fn replace_password_verifier(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: i64,
+    new: NewVerifier,
+    reason: &'static str,
+) -> ApiResult<()> {
+    let NewVerifier {
+        verifier,
+        verifier_salt,
+        cost,
+        added_layers,
+    } = new;
+    sqlx::query(
+        "UPDATE users
+         SET verifier = ?, verifier_salt = ?, verifier_memory_kib = ?, verifier_iterations = ?,
+             verifier_parallelism = ?, verifier_layers = ?, auth_epoch = auth_epoch + 1
+         WHERE id = ?",
+    )
+    .bind(verifier.as_slice())
+    .bind(&verifier_salt)
+    .bind(cost.memory_kib)
+    .bind(cost.iterations)
+    .bind(cost.parallelism)
+    .bind(added_layers)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
+
+    sqlx::query("UPDATE sessions SET revoked_at = ?, revoked_reason = ? WHERE user_id = ? AND revoked_at IS NULL")
+        .bind(now_ms())
+        .bind(reason)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    // 古いパスワードを知った人が始めたログインを、変えたあとで承認させない。
+    sqlx::query("DELETE FROM pending_logins WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// パスキーを登録したアカウントなら、このセッションの step-up を確かめる（書き込みのトランザクションの
@@ -1061,7 +1077,7 @@ pub(crate) async fn ensure_step_up_if_passkeys(
 /// 書き込みのトランザクションを始め、照らしたあとにパスワードが変わっていないこと（409
 /// `credentials_changed`）と、パスキーがあれば step-up（403 `step_up_required`）を確かめる
 /// （ADR 0016 の 2-5。メールアドレスの変更と削除の本人の確かめ）。
-async fn begin_reauthenticated(
+pub(crate) async fn begin_reauthenticated(
     state: &AppState,
     user: &AuthUser,
     current_auth_key: &str,
@@ -1192,6 +1208,8 @@ pub struct AccountInfo {
     pub master_key_generation: i64,
     /// 登録したパスキーの数。
     pub passkeys: i64,
+    pub recovery_used_at: Option<i64>,
+    pub recovery_used_device: Option<String>,
 }
 
 /// `GET /account`：アカウントの ID・メールアドレス・Master Key の世代・パスキーの数を返す。
@@ -1205,11 +1223,19 @@ pub async fn get_account(
     require_full_session(&user)?;
     let (account_id, email, generation) = account_identity(&state, user.user_id).await?;
     let passkeys = passkey_count(&state.pool, user.user_id).await?;
+    let (recovery_used_at, recovery_used_device) =
+        sqlx::query_as("SELECT recovery_used_at, recovery_used_device FROM users WHERE id = ?")
+            .bind(user.user_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or(ApiError::Unauthorized)?;
     Ok(Json(AccountInfo {
         account_id,
         email,
         master_key_generation: generation,
         passkeys,
+        recovery_used_at,
+        recovery_used_device,
     }))
 }
 

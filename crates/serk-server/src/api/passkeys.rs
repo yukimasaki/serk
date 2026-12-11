@@ -37,7 +37,7 @@ pub const RECOVERY_CODE_COUNT: usize = 10;
 /// 復旧コードの乱数の長さ（バイト）。80 ビット。
 const RECOVERY_CODE_BYTES: usize = 10;
 /// 復旧コードの文字数（Crockford の base32、区切りを除く）。
-const RECOVERY_CODE_LEN: usize = 16;
+pub(crate) const RECOVERY_CODE_LEN: usize = 16;
 /// Crockford の base32 の文字。
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// パスキーの名前の上限（文字数）。

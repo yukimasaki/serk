@@ -870,6 +870,7 @@ fn owned_rows(table: &str) -> Option<&'static str> {
         | "recovery_codes"
         | "second_factor_failures"
         | "webauthn_challenges"
+        | "recovery_attempts"
         | "pending_logins" => "user_id = ?",
         "used_refresh_tokens" | "sync_continuations" | "session_vault_scopes" => BY_SESSION,
         "item_revisions" => "item_pk IN (SELECT pk FROM items WHERE user_id = ?)",
@@ -939,6 +940,10 @@ async fn seed_every_table(pool: &SqlitePool, email: &str, base: i64) {
         "INSERT INTO pending_logins (id, user_id, poll_secret_hash, user_code_hash, created_at,
                                      expires_at)
          VALUES (hex(randomblob(8)), ?1, randomblob(32), randomblob(32), 0, 9999999999999)",
+        "INSERT INTO recovery_attempts (id, user_id, secret_hash, recovery_key_id, account_key_id,
+                                         auth_epoch, second_factor_required, device_name,
+                                         created_at, expires_at)
+         VALUES (hex(randomblob(16)), ?1, randomblob(32), 'r', 'a', 0, 1, 'test', 0, 9999999999999)",
         "INSERT INTO rate_limits (key, window_start, count) VALUES ('test-' || ?1, 0, 1)",
         "INSERT INTO invites (code_hash, email, created_at, expires_at)
          SELECT randomblob(32), email, 0, 9999999999999 FROM users WHERE id = ?1",

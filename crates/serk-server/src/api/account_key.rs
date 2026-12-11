@@ -169,8 +169,6 @@ pub async fn begin(
     // 古い Account Key を包むラップを、確定を待たずに消す（ADR 0019 の 2 の 4）。
     // - PRF のラップ（ADR 0017 の 6）。PRF の解錠は、作り直したあとに有効にし直す。そのパスキーで始めた
     //   セッションは、下でほかのセッションとまとめて失効させる
-    // - 復旧キーの列と保留の列（ADR 0018 の 3 の `users.recovery_*`・`recovery_pending_*`）：復旧キーの
-    //   サーバ（ADR 0018 の段取り）を入れるときに、ここで NULL にする。列はまだ無い
     sqlx::query(
         "UPDATE webauthn_credentials
          SET prf_wrapped_account_key = NULL, prf_account_key_id = NULL, prf_enabled_at = NULL
@@ -179,6 +177,7 @@ pub async fn begin(
     .bind(user.user_id)
     .execute(&mut *tx)
     .await?;
+    super::recovery::clear_key(&mut tx, user.user_id).await?;
     for id in &req.remove_passkeys {
         let removed = sqlx::query("DELETE FROM webauthn_credentials WHERE id = ? AND user_id = ?")
             .bind(id)
@@ -222,7 +221,6 @@ pub async fn begin(
         .bind(user.user_id)
         .execute(&mut *tx)
         .await?;
-    // 復旧の試み（ADR 0018 の `recovery_attempts`）も、そのテーブルを入れるときに、ここで消す。
     let session = insert_session(
         &state,
         &mut *tx,
