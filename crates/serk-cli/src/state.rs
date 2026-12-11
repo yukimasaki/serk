@@ -598,6 +598,9 @@ pub struct PolicyMarks {
     /// 対象 Vault の強化だけを確認した控え。ほかの Vault のポリシーは分からない。
     #[serde(default)]
     pub partial: bool,
+    /// 個別設定を持たず、既定の都度承認を継承していることをサービスが確認した Vault。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inherited_prompt: BTreeSet<String>,
     /// サービスが適用した版番号。
     pub version: u64,
     /// このアカウントの Vault のうち、ポリシーの `vaults` で毎回の承認（`require_prompt_every_time: true`）に

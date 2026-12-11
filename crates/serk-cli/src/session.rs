@@ -3184,10 +3184,43 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
         return Ok(());
     }
     let targets: Vec<_> = targets.into_values().collect();
-    let applied = link.set_policy_from_marks(&account.tag, &targets)?;
+    let mut changed = false;
+    for (i, batch) in targets.chunks(agent::MAX_POLICY_MARK_VAULTS).enumerate() {
+        let applied = link
+            .set_policy_from_marks(&account.tag, batch)
+            .with_context(|| {
+                format!(
+                    "高機密の印を反映できませんでした（確認済み {} 件）",
+                    i * agent::MAX_POLICY_MARK_VAULTS
+                )
+            })?;
+        remember_policy_marks(ctx, &account, batch, &applied)?;
+        changed |= applied.applied;
+    }
+    if changed {
+        println!(
+            "対象の Vault で毎回の承認を確認しました（{} 件）。",
+            targets.len()
+        );
+    } else {
+        println!("対象の Vault はすべて毎回の承認になっています。");
+    }
+    Ok(())
+}
+
+fn remember_policy_marks(
+    ctx: &Ctx,
+    account: &Account,
+    targets: &[agent::PolicyMarkVault],
+    applied: &agent::AppliedPolicyMarks,
+) -> anyhow::Result<()> {
     let saved = ctx.home.update_account(|disk| {
         disk.ensure_logged_in()?;
-        anyhow::ensure!(disk.tag == account.tag, "ログイン先が変わりました");
+        anyhow::ensure!(
+            disk.tag == account.tag
+                && (account.account_id.is_none() || disk.account_id == account.account_id),
+            "ログイン先が変わりました"
+        );
         if disk
             .policy_marks
             .as_ref()
@@ -3204,27 +3237,27 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
             .unwrap_or_else(|| crate::state::PolicyMarks {
                 version: applied.policy_version,
                 partial: true,
+                inherited_prompt: Default::default(),
                 prompt: Default::default(),
                 no_prompt: Default::default(),
                 default_prompt: false,
             });
         record.version = applied.policy_version;
-        for target in &targets {
-            record.no_prompt.remove(&target.vault_id);
-            record.prompt.insert(target.vault_id.clone());
+        for target in targets {
+            let id = &target.vault_id;
+            record.no_prompt.remove(id);
+            if applied.inherited_vaults.contains(id) {
+                record.prompt.remove(id);
+                record.inherited_prompt.insert(id.clone());
+            } else {
+                record.inherited_prompt.remove(id);
+                record.prompt.insert(id.clone());
+            }
         }
         disk.policy_marks = Some(record);
         Ok(())
     })?;
     anyhow::ensure!(saved.is_some(), "ログイン先が変わりました");
-    if applied.applied {
-        println!(
-            "高機密の印をポリシーに反映しました（{} 件）。",
-            targets.len()
-        );
-    } else {
-        println!("対象の Vault はすべて毎回の承認になっています。");
-    }
     Ok(())
 }
 

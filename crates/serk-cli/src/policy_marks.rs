@@ -125,6 +125,7 @@ pub fn apply_marks(base: &str, marks: &[(String, bool)]) -> anyhow::Result<Marke
         record: PolicyMarks {
             version: 0,
             partial: false,
+            inherited_prompt: BTreeSet::new(),
             prompt,
             no_prompt,
             default_prompt,
@@ -173,8 +174,9 @@ pub fn drift(
             let mut strong = Vec::new();
             let mut unverified = Vec::new();
             for (id, mark) in marks {
-                let prompted =
-                    r.prompt.contains(id) || (r.default_prompt && !r.no_prompt.contains(id));
+                let prompted = r.prompt.contains(id)
+                    || r.inherited_prompt.contains(id)
+                    || (r.default_prompt && !r.no_prompt.contains(id));
                 match mark {
                     Some(true) if !prompted && r.partial => unverified.push(id.clone()),
                     Some(true) if !prompted => weak.push(id.clone()),
@@ -285,6 +287,7 @@ mod tests {
     fn drift_reports_each_kind() {
         let record = PolicyMarks {
             partial: false,
+            inherited_prompt: BTreeSet::new(),
             version: 3,
             prompt: BTreeSet::from(["prod".into(), "old".into()]),
             no_prompt: BTreeSet::from(["dev".into()]),

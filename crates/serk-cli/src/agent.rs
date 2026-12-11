@@ -318,11 +318,15 @@ pub struct PolicyMarkVault {
     pub key_epoch: u64,
 }
 
+/// サービスが 1 回の承認画面に出す Vault の数の上限。
+pub const MAX_POLICY_MARK_VAULTS: usize = 20;
+
 #[derive(Deserialize)]
 pub struct AppliedPolicyMarks {
     pub applied: bool,
     pub previous_policy_version: u64,
     pub policy_version: u64,
+    pub inherited_vaults: std::collections::BTreeSet<String>,
 }
 
 /// `approve_policy` に添える、このあと預ける Vault（エージェントは申告として要約に出す。#64）。

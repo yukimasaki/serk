@@ -1378,7 +1378,7 @@ fn timed_grant_lines(c: &PolicyConfig) -> Result<Vec<String>, String> {
 ///
 /// 拡張に鍵が渡る範囲を決める設定なので、[`timed_grant_lines`] と同じく省略せずに全件出す。
 /// [`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
-fn extension_line(c: &PolicyConfig) -> Result<String, String> {
+pub(crate) fn extension_line(c: &PolicyConfig) -> Result<String, String> {
     let listed: Vec<String> = c
         .extension_vaults()
         .into_iter()

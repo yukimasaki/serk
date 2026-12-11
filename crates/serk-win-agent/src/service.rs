@@ -43,7 +43,7 @@ use crate::approver::MAX_REQUEST_LEN;
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ForgetRequest, Forgotten, PromptText, StoredKey,
-    UnlockMaterial, is_device_vault, sanitize_for_prompt,
+    UnlockMaterial, extension_line, is_device_vault, sanitize_for_prompt,
 };
 use crate::policy::PolicyConfig;
 use crate::protocol::{
@@ -1174,26 +1174,49 @@ impl<P: Platform> Service<P> {
             } else {
                 ""
             };
+            let extension = if before.expose_to_extension && !before.require_prompt_every_time {
+                "、ブラウザ拡張への公開を無効にする"
+            } else {
+                ""
+            };
             use std::fmt::Write as _;
-            let _ = write!(summary, "\nVault: {label} — 毎回の承認を必須にする{timed}");
+            let _ = write!(
+                summary,
+                "\nVault: {label} — 毎回の承認を必須にする{timed}{extension}"
+            );
             let mut after = before.clone();
             after.require_prompt_every_time = true;
             after.allow_timed_grant = false;
             config.vaults.insert(vault.vault_id.clone(), after);
         }
+        let inherited: Vec<_> = vaults
+            .iter()
+            .map(|v| v.vault_id.as_str())
+            .filter(|id| !config.vaults.contains_key(*id))
+            .collect();
+        let result = |applied, version| {
+            Response::ok(
+                id,
+                json!({
+                    "applied": applied,
+                    "previous_policy_version": base,
+                    "policy_version": version,
+                    "inherited_vaults": inherited,
+                }),
+            )
+        };
         if !changed {
             if proof.is_some() {
                 return bad(id, "承認の対象が変わりました。もう一度実行してください");
             }
-            return Response::ok(
-                id,
-                json!({
-                    "applied": false,
-                    "previous_policy_version": base,
-                    "policy_version": base,
-                }),
-            );
+            return result(false, base);
         }
+        let extension = match extension_line(&config) {
+            Ok(line) => line,
+            Err(message) => return bad(id, &message),
+        };
+        summary.push('\n');
+        summary.push_str(&extension);
         let Some(next) = base.checked_add(1).filter(|v| *v <= MAX_POLICY_VERSION) else {
             return bad(id, "ポリシーの版番号を上げられません");
         };
@@ -1217,14 +1240,7 @@ impl<P: Platform> Service<P> {
             return resp;
         }
         match self.commit_policy(s, &mut current, &mut core, next, &bytes, config) {
-            Ok(()) => Response::ok(
-                id,
-                json!({
-                    "applied": true,
-                    "previous_policy_version": base,
-                    "policy_version": next,
-                }),
-            ),
+            Ok(()) => result(true, next),
             Err(e) => platform_err(id, e),
         }
     }
@@ -3435,7 +3451,8 @@ mod tests {
         "default_vault":{"require_prompt_every_time":true,"allow_timed_grant":true,"display_name":"既定"},
         "vaults":{
             "prod":{"require_prompt_every_time":true,"allow_timed_grant":true,"expose_to_extension":true,"display_name":"本番"},
-            "other":{"expose_to_extension":true,"display_name":"別アカウント"}
+            "other":{"expose_to_extension":true,"display_name":"別アカウント"},
+            "browser":{"expose_to_extension":true,"display_name":"ブラウザ用"}
         }
     }"#;
 
@@ -3492,6 +3509,7 @@ mod tests {
         f.unlock();
         store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
         store_mark_key(&f, MARK_ACCOUNT, "fresh", 2, 1);
+        store_mark_key(&f, MARK_ACCOUNT, "browser", 4, 1);
         store_mark_key(&f, OTHER_MARK_ACCOUNT, "other", 3, 1);
 
         let read =
@@ -3504,7 +3522,7 @@ mod tests {
         );
         let pending_write = f.challenge(write);
 
-        let line = mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1)]);
+        let line = mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1), ("browser", 4, 1)]);
         let c = f.challenge(&line);
         let req = request_of(&c);
         let summary = req["prompt"]["body"].as_str().unwrap();
@@ -3514,7 +3532,10 @@ mod tests {
         assert!(
             summary.contains("既定（fresh） — 毎回の承認を必須にする、時間付きの許可を無効にする")
         );
-        assert!(!summary.contains("別アカウント"));
+        assert!(summary.contains(
+            "ブラウザ用（browser） — 毎回の承認を必須にする、ブラウザ拡張への公開を無効にする"
+        ));
+        assert!(summary.contains("ブラウザ拡張に出す Vault（全 1 件）: other（別アカウント）"));
         assert_eq!(req["subject"]["policy_base_version"], 0);
         assert_eq!(c.choices, [CHOICE_ONCE]);
         // 別の署名鍵や、ガードを緩和する既存の全体置換へ承認を流用できない。
@@ -3534,7 +3555,7 @@ mod tests {
         let response = f.send(&signed);
         assert_eq!(
             response["result"],
-            json!({"applied":true,"previous_policy_version":0,"policy_version":1})
+            json!({"applied":true,"previous_policy_version":0,"policy_version":1,"inherited_vaults":[]})
         );
         let before = PolicyConfig::from_json(INITIAL_MARK_POLICY.as_bytes()).unwrap();
         let after = PolicyConfig::from_json(&f.mock.st().policy.as_ref().unwrap().1).unwrap();
@@ -3572,10 +3593,26 @@ mod tests {
         }
         assert_eq!(
             f.send(&line)["result"],
-            json!({"applied":false,"previous_policy_version":1,"policy_version":1})
+            json!({"applied":false,"previous_policy_version":1,"policy_version":1,"inherited_vaults":[]})
         );
         assert_eq!(f.send(&signed)["ok"], false);
         assert_eq!(f.policy_version(), 1);
+    }
+
+    #[test]
+    fn policy_marks_report_inherited_policy_without_creating_an_override() {
+        let f = Signed::new();
+        f.unlock();
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        store_mark_key(&f, MARK_ACCOUNT, "fresh", 2, 1);
+        f.set_policy(r#"{"default_vault":{"require_prompt_every_time":true},"vaults":{"prod":{"require_prompt_every_time":true}}}"#);
+
+        let result = f.send(&mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1)]));
+        assert_eq!(
+            result["result"],
+            json!({"applied":false,"previous_policy_version":1,"policy_version":1,"inherited_vaults":["fresh"]})
+        );
+        assert!(!f.svc.core().config().vaults.contains_key("fresh"));
     }
 
     #[test]

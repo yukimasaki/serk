@@ -711,7 +711,11 @@ while IFS= read -r line; do
       if [ -f '{d}/old' ]; then
         printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
       else
-        printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"previous_policy_version":1,"policy_version":2}}}}\n' "$id"
+        printf '%s\n' "$line" >> '{d}/mark-policy-requests'
+        prev=$(wc -l < '{d}/mark-policy-requests')
+        inherited='[]'
+        [ -f '{d}/inherited-mark-policy-vaults' ] && inherited=$(cat '{d}/inherited-mark-policy-vaults')
+        printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"previous_policy_version":%s,"policy_version":%s,"inherited_vaults":%s}}}}\n' "$id" "$prev" "$((prev + 1))" "$inherited"
       fi ;;
     set_policy)
       printf '%s\n' "$line" > '{d}/set-policy-req'

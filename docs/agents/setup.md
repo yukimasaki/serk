@@ -136,7 +136,7 @@ serk vault list --json    # "vaults" に "name":"dev" があること
 serk agent set-policy --from-marks --vault <VaultのID>
 ```
 
-利用者は対象の Vault と外れる時間付きの許可を承認画面で確認し、Windows Hello で承認します。エージェントは、適用されたか、すでに毎回の承認になっていることを確認してから、高機密の Vault への取り込みを始めます。反映に失敗した場合や、利用者が承認しなかった場合は、その Vault への取り込みを保留します。 [ADR 0004 の 6](../adr/0004-windows-hello-wsl-ipc-and-approval.md#6-高機密の印からポリシーを作る125)
+利用者は対象の Vault、外れる時間付きの許可、ブラウザ拡張への公開範囲を承認画面で確認し、Windows Hello で承認します。複数の対象をまとめて指定した場合は、最大 20 件ずつ承認画面が開きます。エージェントは、適用されたか、すでに毎回の承認になっていることを確認してから、高機密の Vault への取り込みを始めます。反映に失敗した場合や、利用者が承認しなかった場合は、その Vault への取り込みを保留します。 [ADR 0004 の 6](../adr/0004-windows-hello-wsl-ipc-and-approval.md#6-高機密の印からポリシーを作る125)
 
 ## 8. 移行する
 

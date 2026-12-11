@@ -2488,6 +2488,58 @@ fn service_applies_only_selected_marks_without_a_policy_file() {
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
 
+#[test]
+fn service_batches_marks_and_remembers_inherited_approval() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let vaults: Vec<_> = (0..=crate::agent::MAX_POLICY_MARK_VAULTS)
+        .map(|i| f.create_vault(&format!("vault-{i}")))
+        .collect();
+    let fake = f.use_fake_agent();
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    let mut account = f.home.account().unwrap();
+    account.agent.as_mut().unwrap().sealed_vault_names = Some("sealed".into());
+    f.home.save_account(&account).unwrap();
+    fake.set_plaintext(
+        crate::keys::SEALED_VAULT_NAMES,
+        &serde_json::to_vec(&serde_json::json!({
+            (crate::keys::SEALED_MARKS_KEY): vaults.join(","),
+        }))
+        .unwrap(),
+    );
+    // 各バッチの応答に含める既定の都度承認は、要求した ID だけになるようにする。
+    // 既定の控えの確認は最後の 1 件で実行する。
+    let ctx = f.ctx(Scripted::new(&[]));
+    session::agent_apply_policy_marks(&ctx, &[]).unwrap();
+    let requests = std::fs::read_to_string(fake.dir.join("mark-policy-requests")).unwrap();
+    let batches = requests
+        .lines()
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            v["vaults"].as_array().unwrap().len()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(batches, [crate::agent::MAX_POLICY_MARK_VAULTS, 1]);
+
+    let inherited = &vaults[0];
+    std::fs::write(
+        fake.dir.join("inherited-mark-policy-vaults"),
+        serde_json::to_vec(&[inherited]).unwrap(),
+    )
+    .unwrap();
+    session::agent_apply_policy_marks(&ctx, std::slice::from_ref(inherited)).unwrap();
+    let record = f.home.account().unwrap().policy_marks.unwrap();
+    assert_eq!(record.version, 4);
+    assert_eq!(record.prompt.len(), vaults.len() - 1);
+    assert!(record.inherited_prompt.contains(inherited));
+    assert!(
+        crate::policy_marks::drift(Some(&record), 4, &[(inherited.clone(), Some(false))])
+            .is_empty()
+    );
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
 /// #125：`serk agent set-policy --from-marks` は、元のファイルのこのアカウントの Vault の毎回の承認だけを
 /// 印から作って送り、適用した版を控える。`--dry-run` では送らない。控えとサービスの版と印を照らして、
 /// ずれを知らせる。
