@@ -118,7 +118,13 @@ pub enum Command {
     #[command(subcommand)]
     Agent(AgentCommand),
     /// 信頼済み端末から受け取った署名鍵一覧の確認値を取り込む。
-    TrustCreatorCheckpoint { file: std::path::PathBuf },
+    TrustCreatorCheckpoint {
+        #[arg(required_unless_present = "local", conflicts_with = "local")]
+        file: Option<std::path::PathBuf>,
+        /// この端末の WebUI から Windows サービス経由で取り込む。
+        #[arg(long)]
+        local: bool,
+    },
     /// 確認済みの署名鍵一覧の版を出力する。
     ShowCreatorCheckpoint,
     /// この端末のローカルキャッシュ・設定・セッションと、保存した鍵を消去する。
@@ -629,7 +635,12 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Unlock(a) => session::unlock(&ctx, a.timeout, a.rekey)?,
         Command::Lock => session::lock(&ctx)?,
         Command::ShowCreatorCheckpoint => session::show_creator_checkpoint(&ctx)?,
-        Command::TrustCreatorCheckpoint { file } => session::trust_creator_checkpoint(&ctx, &file)?,
+        Command::TrustCreatorCheckpoint {
+            file: Some(file), ..
+        } => session::trust_creator_checkpoint(&ctx, &file)?,
+        Command::TrustCreatorCheckpoint { file: None, .. } => {
+            session::trust_local_creator_checkpoint(&ctx)?
+        }
         Command::Sync => session::sync_command(&ctx)?,
         Command::Status(a) => session::status(&ctx, a.json)?,
         Command::Vault(VaultCommand::List(a)) => items::vault_list(&ctx, a.json)?,

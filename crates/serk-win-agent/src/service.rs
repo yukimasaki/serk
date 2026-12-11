@@ -3353,6 +3353,10 @@ mod tests {
             version: 1,
             digest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
         };
+        let read = json!({
+            "v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope, "request_nonce": offer.request.request_id,
+        }).to_string();
+        assert_eq!(signed.send(&read)["result"], Value::Null);
         let now = offer.request.expires_at_ms - 1;
         let body = serde_json::to_vec(&pin).unwrap();
         let bad_pairing = PairingKey::generate().unwrap();
@@ -3370,6 +3374,7 @@ mod tests {
             true
         );
         assert_eq!(code(&signed.send(&line)), "not_found");
+        assert_eq!(signed.send(&read)["result"], json!(pin));
         let stored = signed.send(
             &json!({
                 "v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope,

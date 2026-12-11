@@ -1,3 +1,5 @@
+import { localCheckpointTransport } from "../lib/creatorCheckpointTransfer";
+import { readLocalPairing, type LocalTransferOffer, type LocalTransferScope } from "./localTransfer";
 /**
  * ログインしているあいだの、鍵・同期・暗号化・編集をまとめるセッション。
  *
@@ -1864,6 +1866,31 @@ export class VaultSession {
       : null;
     if (!pin) throw new UserError("信頼済みの端末から署名鍵の確認値をインポートしてください。");
     return this.verifyCreatorCheckpoint(pin);
+  }
+
+  async sendCreatorCheckpoint(requestId: string): Promise<void> {
+    const keyring = this.requireKeyring();
+    const epoch = this.epoch;
+    const pin = await this.verifiedCreatorCheckpoint();
+    const pairing = readLocalPairing(pin.account_id);
+    if (!pairing) throw new UserError("WebUI を Windows サービスに登録してください。");
+    const expected: LocalTransferScope = {
+      origin: window.location.origin,
+      account_id: pin.account_id,
+      account_key_id: pin.account_key_id,
+      subject: { purpose: "creator_checkpoint" },
+    };
+    const transport = localCheckpointTransport();
+    const offer = await transport.offer(requestId) as LocalTransferOffer;
+    if (offer.request?.request_id !== requestId) throw new UserError("Windows サービスの要求が一致しません。");
+    const reply = await keyring.sealLocalCheckpoint(
+      JSON.stringify(offer), JSON.stringify(expected), pairing, JSON.stringify(pin),
+    );
+    if (epoch !== this.epoch || keyring !== this.keyring || this.master.account?.id !== pin.account_key_id
+        || this.master.pending || !sameCreatorPin(pin, browserCreatorPin(pin.account_id, pin.account_key_id))) {
+      throw new UserError(KEY_SETTINGS_CHANGED);
+    }
+    await transport.finish(JSON.parse(reply) as unknown);
   }
 
   private async verifyCreatorCheckpoint(pin: CreatorRegistryPin): Promise<CreatorRegistryPin> {

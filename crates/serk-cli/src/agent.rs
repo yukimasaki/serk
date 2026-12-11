@@ -281,6 +281,10 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint_scope: Option<&'a serk_core::local_transfer::Scope>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_scope: Option<&'a serk_core::local_transfer::Scope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_account_tag: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_nonce: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_id: Option<&'a str>,
@@ -351,6 +355,8 @@ impl<'a> Req<'a> {
             cmd,
             account_id: None,
             checkpoint_scope: None,
+            transfer_scope: None,
+            transfer_account_tag: None,
             request_nonce: None,
             key_id: None,
             vault_id: None,
@@ -701,13 +707,33 @@ impl Link {
     pub fn creator_checkpoint(
         &mut self,
         scope: &serk_core::local_transfer::Scope,
+        request_id: Option<&str>,
     ) -> Result<Option<serk_core::creator::CreatorRegistryPin>, AgentError> {
         if !self.service {
             return Err(AgentError::NotEnrolled);
         }
         let mut req = Req::new("creator_checkpoint");
         req.checkpoint_scope = Some(scope);
+        req.request_nonce = request_id;
         self.typed(req)
+    }
+
+    pub fn begin_creator_checkpoint(
+        &mut self,
+        scope: &serk_core::local_transfer::Scope,
+        account_tag: &str,
+    ) -> Result<serk_core::local_transfer::Offer, AgentError> {
+        if !self.service {
+            return Err(AgentError::NotEnrolled);
+        }
+        #[derive(Deserialize)]
+        struct ResultBody {
+            offer: serk_core::local_transfer::Offer,
+        }
+        let mut req = Req::new("local_transfer_begin");
+        req.transfer_scope = Some(scope);
+        req.transfer_account_tag = Some(account_tag);
+        self.typed::<ResultBody>(req).map(|body| body.offer)
     }
 
     pub fn status(&mut self) -> Result<Status, AgentError> {
