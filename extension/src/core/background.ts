@@ -2,6 +2,7 @@
  * service worker の入口の中身（`chrome` の API と `Controller` をつなぐ）。WXT の入口から呼ぶ。
  */
 import { NATIVE_HOST } from "./agentLink";
+import { checkpointRequest, forwardCheckpoint } from "./checkpointTransfer";
 import { Controller } from "./controller";
 import { isTrustedSender, parseRequest, type Response } from "./messages";
 import { hostPermission } from "./serverUrl";
@@ -61,6 +62,17 @@ export function startBackground(): void {
     const req = parseRequest(message);
     if (!req) return false;
     void controller.handle(req).then(sendResponse);
+    return true;
+  });
+
+  chrome.runtime.onMessageExternal.addListener((message: unknown, sender, sendResponse) => {
+    const request = checkpointRequest(message, sender);
+    if (!request || !sender.origin) return false;
+    void forwardCheckpoint(sender.origin, request)
+      .then(sendResponse)
+      .catch((err: unknown) => sendResponse({
+        ok: false, error: { message: err instanceof Error ? err.message : "Windows サービスに接続できません。" },
+      }));
     return true;
   });
 

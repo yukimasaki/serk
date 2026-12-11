@@ -14,7 +14,7 @@ use crate::sealed::SealedFile;
 const MAX_PENDING_TRANSFERS: usize = 16;
 
 #[derive(Default)]
-pub(super) struct LocalTransfers(HashMap<String, Transfer>);
+pub(super) struct LocalTransfers(HashMap<String, Transfer>, HashMap<String, (Scope, u64)>);
 
 struct Transfer {
     pending: Pending,
@@ -90,13 +90,6 @@ impl<P: Platform> Service<P> {
         let Some(signed) = self.signed() else {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
         };
-        if !matches!(scope.subject, TransferSubject::VaultKey { .. }) {
-            return Response::err(
-                id,
-                ErrorCode::Unsupported,
-                "この登録の用途には対応していません",
-            );
-        }
         let Ok(slot) = serk_core::local_transfer::pairing_slot(&scope.origin, &scope.account_id)
         else {
             return bad(id, "invalid pairing scope");
@@ -113,7 +106,8 @@ impl<P: Platform> Service<P> {
         transfers.0.retain(|_, v| {
             v.lock_epoch == lock_epoch && v.pending.offer().request.expires_at_ms > now
         });
-        if transfers.0.len() >= MAX_PENDING_TRANSFERS {
+        transfers.1.retain(|_, (_, expiry)| *expiry > now);
+        if transfers.0.len() + transfers.1.len() >= MAX_PENDING_TRANSFERS {
             return bad(id, "too many transfer requests");
         }
         let pairing = match self.platform.load_web_pairing(&slot) {
@@ -144,11 +138,46 @@ impl<P: Platform> Service<P> {
         Response::ok(id, serde_json::json!({"offer": offer}))
     }
 
+    pub(super) fn local_checkpoint_offer(
+        &self,
+        id: Option<u64>,
+        origin: &str,
+        request_id: &str,
+    ) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        };
+        let transfers = lock_ignoring_poison(&signed.local_transfers);
+        let Some(transfer) = transfers.0.get(request_id) else {
+            return Response::err(id, ErrorCode::NotFound, "署名鍵の確認値の要求がありません");
+        };
+        let offer = transfer.pending.offer();
+        if offer.request.scope.origin != origin
+            || offer.request.scope.subject != TransferSubject::CreatorCheckpoint
+            || offer.request.expires_at_ms <= now_ms()
+            || transfer.lock_epoch != self.core().lock_epoch()
+        {
+            return Response::err(id, ErrorCode::NotFound, "署名鍵の確認値の要求がありません");
+        }
+        Response::ok(id, serde_json::json!({"offer": offer}))
+    }
+
+    pub(super) fn checkpoint_completed(&self, scope: &Scope, request_id: &str) -> bool {
+        self.signed().is_some_and(|signed| {
+            let transfers = lock_ignoring_poison(&signed.local_transfers);
+            transfers
+                .1
+                .get(request_id)
+                .is_some_and(|(completed, expiry)| completed == scope && *expiry > now_ms())
+        })
+    }
+
     pub(super) fn local_transfer_finish(
         &self,
         id: Option<u64>,
         reply: &Reply,
         proof: Option<&ApprovalProof>,
+        checkpoint_origin: Option<&str>,
     ) -> Response {
         let Some(signed) = self.signed() else {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
@@ -163,6 +192,13 @@ impl<P: Platform> Service<P> {
             return Response::err(id, ErrorCode::NotFound, "預託の要求がありません");
         };
         let request = &transfer.pending.offer().request;
+        if let Some(origin) = checkpoint_origin {
+            if request.scope.origin != origin
+                || request.scope.subject != TransferSubject::CreatorCheckpoint
+            {
+                return bad(id, "invalid checkpoint request");
+            }
+        }
         let Ok(slot) = serk_core::local_transfer::pairing_slot(
             &request.scope.origin,
             &request.scope.account_id,
@@ -194,13 +230,15 @@ impl<P: Platform> Service<P> {
                 approve_label: "鍵を預ける".to_owned(),
                 timed_label: None,
             },
-            TransferSubject::CreatorCheckpoint => {
-                return Response::err(
-                    id,
-                    ErrorCode::Unsupported,
-                    "この登録の用途には対応していません",
-                );
-            }
+            TransferSubject::CreatorCheckpoint => ConfirmText {
+                heading: "署名鍵の確認値をこの端末に登録しますか".into(),
+                body: format!(
+                    "サーバ\n{}\n\nアカウント ID\n{}",
+                    request.scope.origin, request.scope.account_id
+                ),
+                approve_label: "登録".into(),
+                timed_label: None,
+            },
         };
         if let Err(response) = self.signed_gate(
             signed,
@@ -217,21 +255,28 @@ impl<P: Platform> Service<P> {
         let Some(transfer) = transfers.0.remove(&reply.request_id) else {
             return bad(id, "transfer already used");
         };
-        let scope = transfer.pending.offer().request.scope.clone();
+        let request = &transfer.pending.offer().request;
+        let scope = request.scope.clone();
+        let expiry = request.expires_at_ms;
         let plaintext = match transfer.pending.receive(&pairing, reply, now_ms()) {
             Ok(plaintext) => plaintext,
             Err(_) => return Response::err(id, ErrorCode::Denied, "WebUI の応答を確認できません"),
         };
-        self.install_local_transfer(
+        let result = self.install_local_transfer(
             id,
             &scope,
             &transfer.account_tag,
             transfer.generation,
             &plaintext,
-        )
+        );
+        if result.body.is_ok() && scope.subject == TransferSubject::CreatorCheckpoint {
+            transfers
+                .1
+                .insert(reply.request_id.clone(), (scope, expiry));
+        }
+        result
     }
 
-    // #234 の確認値はこの時点で独立した用途として登録する。
     fn install_local_transfer(
         &self,
         id: Option<u64>,
@@ -240,6 +285,12 @@ impl<P: Platform> Service<P> {
         session_generation: u64,
         plaintext: &[u8],
     ) -> Response {
+        if scope.subject == TransferSubject::CreatorCheckpoint {
+            return match self.accept_creator_checkpoint(scope, session_generation, plaintext) {
+                Ok(()) => Response::ok(id, serde_json::json!({"stored": true})),
+                Err(err) => platform_err(id, err),
+            };
+        }
         let TransferSubject::VaultKey {
             vault_id,
             generation,

@@ -72,6 +72,12 @@ pub enum ExtensionRequest {
         request_nonce: String,
         vaults: Vec<ExtensionVaultRef>,
     },
+    /// WebUI の確認値の受取要求（Vault Key の預託には使えない）。
+    CheckpointOffer { origin: String, request_id: String },
+    CheckpointFinish {
+        origin: String,
+        reply: serk_core::local_transfer::Reply,
+    },
     /// 常駐エージェントをロックする（拡張の利用者がロックしたとき）。
     Lock,
 }
@@ -88,17 +94,40 @@ struct RawRequest {
     request_nonce: Option<String>,
     #[serde(default)]
     vaults: Option<Vec<ExtensionVaultRef>>,
+    #[serde(default)]
+    checkpoint_request_id: Option<String>,
+    #[serde(default)]
+    checkpoint_reply: Option<serk_core::local_transfer::Reply>,
+    #[serde(default)]
+    checkpoint_origin: Option<String>,
 }
 
 /// 拡張からのメッセージを解釈する。`id` と要求を返す。知らない種類・余計なフィールドは断る。
 pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
     let r: RawRequest =
         serde_json::from_slice(body).map_err(|_| "拡張からのメッセージを解釈できません")?;
-    let none_extra = r.recipient.is_none() && r.request_nonce.is_none() && r.vaults.is_none();
+    let unlock_fields = r.recipient.is_some() || r.request_nonce.is_some() || r.vaults.is_some();
+    let checkpoint_fields = r.checkpoint_request_id.is_some()
+        || r.checkpoint_reply.is_some()
+        || r.checkpoint_origin.is_some();
     let req = match r.kind.as_str() {
-        "status" if none_extra => ExtensionRequest::Status,
-        "lock" if none_extra => ExtensionRequest::Lock,
-        "unlock" => ExtensionRequest::Unlock {
+        "status" if !unlock_fields && !checkpoint_fields => ExtensionRequest::Status,
+        "lock" if !unlock_fields && !checkpoint_fields => ExtensionRequest::Lock,
+        "checkpoint_offer" if !unlock_fields && r.checkpoint_reply.is_none() => {
+            ExtensionRequest::CheckpointOffer {
+                origin: r.checkpoint_origin.ok_or("確認値の送信元がありません")?,
+                request_id: r
+                    .checkpoint_request_id
+                    .ok_or("確認値の要求 ID がありません")?,
+            }
+        }
+        "checkpoint_finish" if !unlock_fields && r.checkpoint_request_id.is_none() => {
+            ExtensionRequest::CheckpointFinish {
+                origin: r.checkpoint_origin.ok_or("確認値の送信元がありません")?,
+                reply: r.checkpoint_reply.ok_or("確認値の応答がありません")?,
+            }
+        }
+        "unlock" if !checkpoint_fields => ExtensionRequest::Unlock {
             recipient: r.recipient.ok_or("recipient がありません")?,
             request_nonce: r
                 .request_nonce
@@ -125,6 +154,12 @@ pub fn agent_line(req: &ExtensionRequest, id: u64) -> Vec<u8> {
     let body = match req {
         ExtensionRequest::Status => json!({"v": v, "id": id, "cmd": "extension_status"}),
         ExtensionRequest::Lock => json!({"v": v, "id": id, "cmd": "lock"}),
+        ExtensionRequest::CheckpointOffer { origin, request_id } => json!({
+            "v": v, "id": id, "cmd": "local_checkpoint_offer", "transfer_origin": origin, "request_nonce": request_id,
+        }),
+        ExtensionRequest::CheckpointFinish { origin, reply } => json!({
+            "v": v, "id": id, "cmd": "local_checkpoint_finish", "transfer_origin": origin, "transfer_reply": reply,
+        }),
         ExtensionRequest::Unlock {
             recipient,
             request_nonce,

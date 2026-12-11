@@ -232,10 +232,18 @@ pub enum Command {
     /// ロック状態と、解錠の残り時間を返す。
     Status,
     /// サービス内の署名公開鍵と、登録専用チャレンジへの署名を返す。
-    CreatorEnrollment { account_id: String, nonce: [u8; 32] },
+    CreatorEnrollment {
+        account_id: String,
+        nonce: [u8; 32],
+    },
     /// サービスが登録した署名鍵一覧の確認値を読む。
     CreatorCheckpoint {
         scope: serk_core::local_transfer::Scope,
+        request_id: Option<String>,
+    },
+    LocalCheckpointOffer {
+        origin: String,
+        request_id: String,
     },
     LocalPair {
         origin: String,
@@ -248,6 +256,7 @@ pub enum Command {
     },
     LocalTransferFinish {
         reply: serk_core::local_transfer::Reply,
+        checkpoint_origin: Option<String>,
     },
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を DPAPI から取り出して解錠する。
     Unlock,
@@ -1022,6 +1031,11 @@ impl Command {
             "status" => Command::Status,
             "creator_checkpoint" => Command::CreatorCheckpoint {
                 scope: required(r.checkpoint_scope, "checkpoint_scope")?,
+                request_id: r.request_nonce,
+            },
+            "local_checkpoint_offer" => Command::LocalCheckpointOffer {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                request_id: required(r.request_nonce, "request_nonce")?,
             },
             "creator_enrollment" => {
                 use base64::Engine as _;
@@ -1051,6 +1065,11 @@ impl Command {
             },
             "local_transfer_finish" => Command::LocalTransferFinish {
                 reply: required(r.transfer_reply, "transfer_reply")?,
+                checkpoint_origin: None,
+            },
+            "local_checkpoint_finish" => Command::LocalTransferFinish {
+                reply: required(r.transfer_reply, "transfer_reply")?,
+                checkpoint_origin: Some(required(r.transfer_origin, "transfer_origin")?),
             },
             "unlock" => Command::Unlock,
             "lock" => Command::Lock,
@@ -1133,7 +1152,19 @@ impl Command {
             | Command::Lock
             | Command::Shutdown
             | Command::ExtensionStatus => Ok(()),
-            Command::CreatorCheckpoint { scope } => {
+            Command::LocalCheckpointOffer { origin, request_id } => {
+                if origin.len() > 512 || request_id.len() != 22 {
+                    return Err("invalid checkpoint request".into());
+                }
+                check_id("request_id", request_id)
+            }
+            Command::CreatorCheckpoint { scope, request_id } => {
+                if let Some(request_id) = request_id {
+                    check_id("request_id", request_id)?;
+                    if request_id.len() != 22 {
+                        return Err("invalid checkpoint request".into());
+                    }
+                }
                 if scope.subject != serk_core::local_transfer::Subject::CreatorCheckpoint {
                     return Err("invalid checkpoint purpose".into());
                 }
@@ -1167,6 +1198,11 @@ impl Command {
             }
             Command::LocalTransferBegin { scope, account_tag } => {
                 scope.validate().map_err(|_| "invalid transfer scope")?;
+                if scope.subject == serk_core::local_transfer::Subject::CreatorCheckpoint
+                    && account_tag.is_empty()
+                {
+                    return Ok(());
+                }
                 if account_tag.len() != 12
                     || !account_tag
                         .bytes()
@@ -1176,7 +1212,16 @@ impl Command {
                 }
                 Ok(())
             }
-            Command::LocalTransferFinish { reply } => {
+            Command::LocalTransferFinish {
+                reply,
+                checkpoint_origin,
+            } => {
+                if checkpoint_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.len() > 512)
+                {
+                    return Err("invalid checkpoint origin".into());
+                }
                 check_id("request_id", &reply.request_id)?;
                 if reply.request_id.len() != 22
                     || reply.ciphertext.len() > 6000
