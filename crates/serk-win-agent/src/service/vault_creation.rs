@@ -28,6 +28,7 @@ pub(super) struct PendingVault {
     key: Option<SymmetricKey>,
     committed_generation: Option<i64>,
     generation: u64,
+    peer_pid: u32,
     until: Instant,
 }
 
@@ -123,6 +124,7 @@ impl<P: Platform> Service<P> {
         id: Option<u64>,
         req: &VaultCreationRequest,
         resume_existing: bool,
+        conn: &ConnectionInfo,
         proof: Option<&ApprovalProof>,
     ) -> Response {
         let Some(signed) = self.signed() else {
@@ -131,7 +133,8 @@ impl<P: Platform> Service<P> {
         let Some(public) = recipient(&req.setup) else {
             return bad(id, "invalid creator setup");
         };
-        if !valid_vault_id(&req.id)
+        if conn.pipe_client_pid == 0
+            || !valid_vault_id(&req.id)
             || req.name.trim().is_empty()
             || req.name.len() > 128
             || req.name.chars().any(char::is_control)
@@ -155,22 +158,31 @@ impl<P: Platform> Service<P> {
             Err(err) => return engine_err(id, &err),
         };
         drafts.retain(|_, entry| entry.until > now && entry.generation == generation);
-        if let Some(old) = drafts.get(&req.id) {
-            return if old.request_digest == digest {
-                Response::ok(id, json!(old.draft))
-            } else {
-                bad(id, "Vault ID は別の作成要求に使用されています")
-            };
-        }
-        if resume_existing {
-            return Response::err(id, ErrorCode::NotFound, "保留中の Vault の鍵がありません");
-        }
-        if drafts.len() >= MAX_DRAFTS {
-            return bad(id, "保留中の Vault の作成が上限に達しました");
+        let at_capacity = drafts.len() >= MAX_DRAFTS;
+        let existing = drafts.get_mut(&req.id);
+        if let Some(old) = existing.as_ref() {
+            if old.request_digest != digest {
+                return bad(id, "Vault ID は別の作成要求に使用されています");
+            }
+            if old.peer_pid == conn.pipe_client_pid {
+                return Response::ok(id, json!(old.draft));
+            }
+        } else {
+            if resume_existing {
+                return Response::err(id, ErrorCode::NotFound, "保留中の Vault の鍵がありません");
+            }
+            if at_capacity {
+                return bad(id, "保留中の Vault の作成が上限に達しました");
+            }
         }
 
         let prompt = ConfirmText {
-            heading: "Vault を作成しますか".into(),
+            heading: if existing.is_some() {
+                "Vault の作成を再開しますか"
+            } else {
+                "Vault を作成しますか"
+            }
+            .into(),
             body: format!(
                 "サーバ\n{}\n\nアカウント ID\n{}\n\nVault\n{}\n\nVault ID\n{}\n\n公開鍵 ID\n{}",
                 req.setup.scope.origin,
@@ -185,7 +197,10 @@ impl<P: Platform> Service<P> {
         let generation = match self.approve_vault_creation(
             signed,
             id,
-            Subject::vault_creation("create-vault", &body),
+            Subject::vault_creation(
+                "create-vault",
+                format!("{digest}/{}", conn.pipe_client_pid).as_bytes(),
+            ),
             &prompt,
             proof,
         ) {
@@ -196,10 +211,15 @@ impl<P: Platform> Service<P> {
         if core.generation(self.now()).ok() != Some(generation) {
             return engine_err(id, &EngineError::SessionChanged);
         }
-        let pending = match self.build_vault_draft(req, &public, digest, generation) {
-            Ok(pending) => pending,
-            Err(err) => return platform_err(id, err),
-        };
+        if let Some(old) = existing {
+            old.peer_pid = conn.pipe_client_pid;
+            return Response::ok(id, json!(old.draft));
+        }
+        let pending =
+            match self.build_vault_draft(req, &public, digest, generation, conn.pipe_client_pid) {
+                Ok(pending) => pending,
+                Err(err) => return platform_err(id, err),
+            };
         let response = Response::ok(id, json!(pending.draft));
         drafts.insert(req.id.clone(), pending);
         response
@@ -211,6 +231,7 @@ impl<P: Platform> Service<P> {
         public: &[u8; 32],
         request_digest: String,
         generation: u64,
+        peer_pid: u32,
     ) -> Result<PendingVault, PlatformError> {
         let setup = &req.setup;
         let (signer, _) = self.platform.creator_signing_key(&setup.scope.account_id)?;
@@ -262,6 +283,7 @@ impl<P: Platform> Service<P> {
             key: Some(key),
             committed_generation: None,
             generation,
+            peer_pid,
             until: self.now() + DRAFT_TTL,
         })
     }
@@ -272,6 +294,7 @@ impl<P: Platform> Service<P> {
         account: &CreatorServiceAccount,
         draft: &CreatedVault,
         server_generation: i64,
+        conn: &ConnectionInfo,
     ) -> Response {
         let _serial = lock_ignoring_poison(&self.creator_lock);
         let mut drafts = lock_ignoring_poison(&self.vault_drafts);
@@ -279,7 +302,9 @@ impl<P: Platform> Service<P> {
         let Some(pending) = drafts.get_mut(&draft.id).filter(|entry| entry.until > now) else {
             return Response::err(id, ErrorCode::NotFound, "保留中の Vault の鍵がありません");
         };
-        if server_generation <= 0
+        if conn.pipe_client_pid == 0
+            || pending.peer_pid != conn.pipe_client_pid
+            || server_generation <= 0
             || pending.draft != *draft
             || pending.setup.service_account() != *account
         {

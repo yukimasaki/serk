@@ -625,12 +625,12 @@ impl<P: Platform> Service<P> {
             Command::BeginVaultCreation {
                 request,
                 resume_existing,
-            } => self.begin_vault_creation(id, &request, resume_existing, proof),
+            } => self.begin_vault_creation(id, &request, resume_existing, conn, proof),
             Command::CommitVaultCreation {
                 account,
                 draft,
                 server_generation,
-            } => self.commit_vault_creation(id, &account, &draft, server_generation),
+            } => self.commit_vault_creation(id, &account, &draft, server_generation, conn),
             Command::CreatedVaultMetadata { key_id, envelope } => {
                 self.created_vault_metadata(id, &key_id, &envelope)
             }
@@ -3659,6 +3659,17 @@ mod tests {
         let mut substituted = commit.clone();
         substituted["created_vault"]["wrapped_key"] = json!("different");
         assert_eq!(code(&signed.send(&substituted.to_string())), "bad_request");
+        let by_other_peer = |value: &Value| {
+            let (response, _) = signed.svc.handle_line(
+                value.to_string().as_bytes(),
+                &ConnectionInfo {
+                    pipe_client_pid: 11,
+                },
+            );
+            serde_json::from_slice::<Value>(&response.to_line_version(2)).unwrap()
+        };
+        assert_eq!(code(&by_other_peer(&commit)), "bad_request");
+        assert_eq!(code(&by_other_peer(&begin)), "approval_required");
         assert_eq!(code(&signed.send(&query.to_string())), "not_found");
         assert_eq!(signed.send(&commit.to_string())["result"]["stored"], true);
         assert_eq!(signed.send(&commit.to_string())["result"]["stored"], true);
