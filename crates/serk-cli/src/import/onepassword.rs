@@ -394,7 +394,16 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
     if let Some(n) = &notes {
         payload.notes = n.as_str().to_owned();
     }
-    payload.tags = tags.iter().map(|t| t.as_str().to_owned()).collect();
+    payload.tags = tags
+        .iter()
+        .map(|tag| tag.as_str())
+        .filter(|tag| super::tag_fits(tag))
+        .map(str::to_owned)
+        .collect();
+    let omitted_tags = tags.len() - payload.tags.len();
+    if omitted_tags != 0 {
+        item_warnings.push(super::tag_limit_warning(omitted_tags));
+    }
     if !default_fields.is_empty() {
         payload.sections.push(Section {
             name: String::new(),

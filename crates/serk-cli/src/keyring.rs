@@ -761,7 +761,7 @@ mod tests {
 
     #[test]
     fn user_keyring_removes_links_on_lock() {
-        use keyutils_raw::{KEY_SPEC_USER_KEYRING, KeyringSerial, keyctl_search};
+        use keyutils_raw::{KEY_SPEC_USER_KEYRING, keyctl_search};
         use linux_keyutils::{KeyError, KeyRing, KeyRingIdentifier};
         use rustix::io::Errno;
 
@@ -804,7 +804,7 @@ mod tests {
             Err(KeyError::KeyDoesNotExist)
         ));
 
-        let parent = KeyringSerial::new(KEY_SPEC_USER_KEYRING).unwrap();
+        let parent = KEY_SPEC_USER_KEYRING;
         let child_name = name(&cleanup.3, "unlock-v2");
         cleanup.2.put(&cleanup.3, b"test", 1).unwrap();
         assert!(keyctl_search(parent, "keyring", &child_name, None).is_ok());
