@@ -2491,6 +2491,171 @@ fn agent_keys_read_marks_from_the_sealed_names() {
     assert_eq!(read(serde_json::json!(names)), (Some(false), Some(false)));
 }
 
+#[test]
+fn service_applies_only_selected_marks_without_a_policy_file() {
+    use clap::Parser as _;
+
+    for args in [
+        &["serk", "agent", "set-policy", "--from-marks"][..],
+        &[
+            "serk",
+            "agent",
+            "set-policy",
+            "--from-marks",
+            "--vault",
+            "prod",
+        ][..],
+        &["serk", "agent", "set-policy", "policy.json", "--from-marks"][..],
+    ] {
+        assert!(
+            crate::Cli::try_parse_from(args.iter().copied()).is_ok(),
+            "{args:?}"
+        );
+    }
+    assert!(crate::Cli::try_parse_from(["serk", "agent", "set-policy"]).is_err());
+    let mut f = Fixture::new(Mode::Keyring);
+    let prod = f.create_vault("prod");
+    let also_marked = f.create_vault("second");
+    let unknown = f.create_vault("unknown");
+    let fake = f.use_fake_agent();
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    let mut account = f.home.account().unwrap();
+    let config = account.agent.as_mut().unwrap();
+    config.stored.remove(&unknown);
+    config.sealed_vault_names = Some("sealed".into());
+    f.home.save_account(&account).unwrap();
+    fake.set_plaintext(
+        crate::keys::SEALED_VAULT_NAMES,
+        &serde_json::to_vec(&serde_json::json!({
+            (&prod): "prod",
+            (&also_marked): "second",
+            (crate::keys::SEALED_MARKS_KEY): format!("{prod},{also_marked}"),
+        }))
+        .unwrap(),
+    );
+    let prompt = Scripted::new(&[]);
+    let ctx = f.ctx(prompt.clone());
+    let only_prod = ["prod".to_owned()];
+    let request = fake.dir.join("mark-policy-req");
+    assert!(session::agent_apply_policy_marks(&ctx, &[unknown]).is_err());
+    assert!(!request.exists());
+
+    fake.flag("old", true);
+    let err = session::agent_apply_policy_marks(&ctx, &only_prod).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<crate::agent::AgentError>(),
+        Some(crate::agent::AgentError::Unsupported("高機密の印の反映"))
+    ));
+    assert!(f.home.account().unwrap().policy_marks.is_none());
+    fake.flag("old", false);
+
+    fake.fail("svc", "set_policy_from_marks", Some("denied"));
+    assert!(session::agent_apply_policy_marks(&ctx, &only_prod).is_err());
+    assert!(f.home.account().unwrap().policy_marks.is_none());
+    fake.fail("svc", "set_policy_from_marks", None);
+
+    session::agent_apply_policy_marks(&ctx, &only_prod).unwrap();
+    let req: serde_json::Value = serde_json::from_slice(&std::fs::read(request).unwrap()).unwrap();
+    let vault = f.home.load_cache().unwrap().vaults[&prod].clone();
+    assert_eq!(req["account_tag"], account.tag);
+    assert!(req.get("policy").is_none());
+    assert!(req.get("policy_version").is_none());
+    assert_eq!(
+        req["vaults"],
+        serde_json::json!([{
+            "vault_id":&prod, "generation":vault.generation, "key_epoch":vault.key_epoch,
+        }])
+    );
+
+    let record = f.home.account().unwrap().policy_marks.unwrap();
+    assert!(record.partial);
+    assert_eq!(record.version, 2);
+    assert_eq!(
+        record.prompt,
+        std::collections::BTreeSet::from([prod.clone()])
+    );
+    let marks = [(prod, Some(true)), (also_marked.clone(), Some(true))];
+    assert_eq!(
+        crate::policy_marks::drift(Some(&record), 2, &marks),
+        [crate::policy_marks::Drift::Unverified(vec![also_marked])]
+    );
+    assert!(matches!(
+        crate::policy_marks::drift(Some(&record), 3, &marks).as_slice(),
+        [crate::policy_marks::Drift::PolicyChanged { .. }]
+    ));
+    let mut account = f.home.account().unwrap();
+    account.mode = Mode::Keyring;
+    f.home.save_account(&account).unwrap();
+    fake.clear_log();
+    let error = session::agent_apply_policy_marks(&ctx, &only_prod).unwrap_err();
+    assert!(format!("{error:#}").contains("常駐エージェント方式でログイン"));
+    assert!(fake.log().is_empty());
+    assert!(prompt.asked.borrow().is_empty());
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+#[test]
+fn service_batches_marks_and_remembers_inherited_approval() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let vaults: Vec<_> = (0..=crate::agent::MAX_POLICY_MARK_VAULTS)
+        .map(|i| f.create_vault(&format!("vault-{i}")))
+        .collect();
+    let fake = f.use_fake_agent();
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    let mut account = f.home.account().unwrap();
+    account.agent.as_mut().unwrap().sealed_vault_names = Some("sealed".into());
+    f.home.save_account(&account).unwrap();
+    fake.set_plaintext(
+        crate::keys::SEALED_VAULT_NAMES,
+        &serde_json::to_vec(&serde_json::json!({
+            (crate::keys::SEALED_MARKS_KEY): vaults.join(","),
+        }))
+        .unwrap(),
+    );
+    // 各バッチの応答に含める既定の都度承認は、要求した ID だけになるようにする。
+    // 既定の控えの確認は最後の 1 件で実行する。
+    let ctx = f.ctx(Scripted::new(&[]));
+    session::agent_apply_policy_marks(&ctx, &[]).unwrap();
+    let requests = std::fs::read_to_string(fake.dir.join("mark-policy-requests")).unwrap();
+    let batches = requests
+        .lines()
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            v["vaults"].as_array().unwrap().len()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(batches, [crate::agent::MAX_POLICY_MARK_VAULTS, 1]);
+
+    let inherited = &vaults[0];
+    std::fs::write(
+        fake.dir.join("inherited-mark-policy-vaults"),
+        serde_json::to_vec(&[inherited]).unwrap(),
+    )
+    .unwrap();
+    session::agent_apply_policy_marks(&ctx, std::slice::from_ref(inherited)).unwrap();
+    let record = f.home.account().unwrap().policy_marks.unwrap();
+    assert_eq!(record.version, 4);
+    assert_eq!(record.prompt.len(), vaults.len() - 1);
+    assert!(record.inherited_prompt.contains(inherited));
+    assert!(
+        crate::policy_marks::drift(Some(&record), 4, &[(inherited.clone(), Some(false))])
+            .is_empty()
+    );
+    // 後続バッチの元の版が前回の結果と異なれば、先行バッチの確認結果を引き継がない。
+    std::fs::remove_file(fake.dir.join("inherited-mark-policy-vaults")).unwrap();
+    std::fs::write(fake.dir.join("skip-mark-version-at"), "5").unwrap();
+    let error = session::agent_apply_policy_marks(&ctx, &[]).unwrap_err();
+    assert!(format!("{error:#}").contains("別の承認ポリシーが適用されました"));
+    let record = f.home.account().unwrap().policy_marks.unwrap();
+    assert_eq!(record.version, 7);
+    assert_eq!(record.prompt.len(), 1);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
 /// #125：`serk agent set-policy --from-marks` は、元のファイルのこのアカウントの Vault の毎回の承認だけを
 /// 印から作って送り、適用した版を控える。`--dry-run` では送らない。控えとサービスの版と印を照らして、
 /// ずれを知らせる。

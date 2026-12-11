@@ -156,6 +156,8 @@ WSL2 の serk ─stdin/stdout─▶ serk-wsl-bridge.exe（利用者）─Named P
 - 今の `policy.mac`（アンロック鍵で作る MAC）は、ファイルを利用者が書けなくなるので要らなくなる。多層防御として残すかは実装の段で決める
 - 承認ダイアログには、ポリシーの要約を今と同じ規則（承認を省く Vault を全件、20 件まで）で出す。あわせて、時間付きの許可を許した高機密の Vault（`allow_timed_grant: true`）を全件出す。利用者が、偽の画面に応じたときに漏れる範囲を広げる設定であることを、承認の画面で確かめられるようにするため
 
+- 高機密の印の反映（`set_policy_from_marks`、#236）は、サービスが現行ポリシーから対象 Vault の都度承認を有効にし、時間付きの許可を無効にする。元の版、次の版、変更後の本文のダイジェスト、対象の預託状態を署名に結び付け、承認時にも同じ条件であることを確かめる。応答には適用結果と版番号を返す。
+
 ### 5. 鍵の保管（G1・G2）
 
 - アンロック鍵は、サービスのアカウントの DPAPI（`CryptProtectData`、`CRYPTPROTECT_LOCAL_MACHINE` を付けない）で守り、サービスのフォルダに置く。`CRYPTPROTECT_LOCAL_MACHINE` を付けると同じ端末のどのユーザーでも復号できるので使わない。仮想アカウントで `CryptProtectData` と `CryptUnprotectData` が使えることは、#39 の実機で確かめた（サービスのプロファイルは `%SystemRoot%\ServiceProfiles\<サービス名>`）

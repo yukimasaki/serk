@@ -309,6 +309,28 @@ struct Req<'a> {
     policy: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_tag: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vaults: Option<&'a [PolicyMarkVault]>,
+}
+
+#[derive(Serialize)]
+pub struct PolicyMarkVault {
+    pub vault_id: String,
+    pub generation: u64,
+    pub key_epoch: u64,
+}
+
+/// サービスが 1 回の承認画面に出す Vault の数の上限。
+pub const MAX_POLICY_MARK_VAULTS: usize = 20;
+
+#[derive(Deserialize)]
+pub struct AppliedPolicyMarks {
+    pub applied: bool,
+    pub previous_policy_version: u64,
+    pub policy_version: u64,
+    pub inherited_vaults: std::collections::BTreeSet<String>,
 }
 
 /// `approve_policy` に添える、このあと預ける Vault（エージェントは申告として要約に出す。#64）。
@@ -357,6 +379,8 @@ impl<'a> Req<'a> {
             upcoming_vaults: None,
             policy: None,
             policy_version: None,
+            account_tag: None,
+            vaults: None,
         }
     }
 
@@ -762,6 +786,25 @@ impl Link {
         Ok(r.policy_version)
     }
 
+    /// ポリシー本文を受け取らず、サービス内で指定 Vault の都度承認を有効にする。
+    pub fn set_policy_from_marks(
+        &mut self,
+        account_tag: &str,
+        vaults: &[PolicyMarkVault],
+    ) -> Result<AppliedPolicyMarks, AgentError> {
+        const CMD: &str = "set_policy_from_marks";
+        if !self.service {
+            return Err(AgentError::ServiceModeOnly("高機密の印の反映"));
+        }
+        let mut req = Req::new(CMD);
+        req.account_tag = Some(account_tag);
+        req.vaults = Some(vaults);
+        let raw = self
+            .roundtrip_once(&mut req)
+            .map_err(|e| unsupported(e, CMD))?;
+        serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
+    }
+
     /// Vault Key を預ける。`persist` なら、エージェントのアンロック鍵で封印して保存させる。
     pub fn store_key(
         &mut self,
@@ -983,6 +1026,7 @@ fn unsupported(e: AgentError, cmd: &str) -> AgentError {
             ref message,
         } if code == "bad_request" && message.contains("unknown command") => match cmd {
             "forget_keys" => AgentError::Unsupported("預けた鍵の削除"),
+            "set_policy_from_marks" => AgentError::Unsupported("高機密の印の反映"),
             _ => AgentError::Unsupported("この要求"),
         },
         e => e,
