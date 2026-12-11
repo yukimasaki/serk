@@ -152,6 +152,42 @@ describe("ItemEditor の必須と任意（#94）", () => {
   });
 });
 
+describe("ItemEditor のタグ名の上限", () => {
+  it("81 文字のタグは Enter でも保存でも追加せず、80 文字なら追加できる", async () => {
+    const onSave = vi.fn();
+    renderEditor(onSave);
+    fireEvent.change(screen.getByLabelText("タイトル"), { target: { value: "T" } });
+    const tag = screen.getByLabelText("タグ");
+    const limit = "🔖".repeat(80);
+    fireEvent.change(tag, { target: { value: `${limit}追` } });
+    expect(tag).toBeInvalid();
+    expect(tag).toHaveAccessibleDescription("タグは 80 文字以内で入力してください");
+    fireEvent.keyDown(tag, { key: "Enter" });
+    expect(screen.queryByRole("list", { name: "タグの一覧" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(tag).toHaveFocus());
+    expect(onSave).not.toHaveBeenCalled();
+
+    fireEvent.change(tag, { target: { value: ` ${limit} ` } });
+    expect(tag).toBeValid();
+    fireEvent.keyDown(tag, { key: "Enter" });
+    expect(tag).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ tags: [limit] }), "v1"));
+  });
+
+  it("保存済みの上限を超えたタグを保持して別のフィールドを編集できる", async () => {
+    const onSave = vi.fn();
+    const existing = "既".repeat(81);
+    renderEditor(onSave, "edit", { ...emptyPayload(), title: "T", tags: [existing] });
+    fireEvent.change(screen.getByLabelText("タイトル"), { target: { value: "T2" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() =>
+      expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ title: "T2", tags: [existing] }), "v1"),
+    );
+  });
+});
+
 describe("ItemEditor の削除のあとのフォーカス", () => {
   it("フィールドを削除すると、隣の行の名前の欄へ、最後の 1 つなら［フィールドを追加］へフォーカスを移す", async () => {
     renderEditor(vi.fn());
