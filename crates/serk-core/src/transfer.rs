@@ -254,7 +254,7 @@ pub fn unwrap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::random::OsRng;
+    use crate::random::X25519KeySource;
     use crate::test_vectors::key_transfer as tv;
 
     fn binding() -> TransferBinding<'static> {
@@ -304,7 +304,7 @@ mod tests {
         let a = TransferSecret::generate().unwrap().public_key();
         let b = TransferSecret::generate().unwrap().public_key();
         assert_ne!(a, b);
-        let mut rng = OsRng::default();
+        let mut rng = X25519KeySource::default();
         let mut buf = [0u8; 64];
         rand_core::TryRng::try_fill_bytes(&mut rng, &mut buf).unwrap();
         assert!(!rng.failed);
