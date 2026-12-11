@@ -3,7 +3,6 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { FORGOT_PASSWORD_PATH } from "./lib/forgotPassword";
 import { LOGIN_APPROVAL_PATH, takeCodeFromFragment } from "./lib/loginApproval";
-import { ForgotPassword } from "./ui/ForgotPassword";
 import { LoginApproval } from "./ui/LoginApproval";
 import "./styles/app.css";
 
@@ -21,6 +20,6 @@ const forgot = window.location.pathname === FORGOT_PASSWORD_PATH;
 
 createRoot(root).render(
   <StrictMode>
-    {approval ? <LoginApproval initialCode={initialCode} /> : forgot ? <ForgotPassword /> : <App />}
+    {approval ? <LoginApproval initialCode={initialCode} /> : <App forgot={forgot} />}
   </StrictMode>,
 );

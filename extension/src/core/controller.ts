@@ -19,10 +19,12 @@
 import {
   ApiClient,
   ApiError,
+  type AccountInfo,
   type KdfParams,
   type LoginResult,
   type PendingLogin,
   type ServerVault,
+  type SessionRevocation,
   type SessionTokens,
   type SyncPage,
 } from "@web/api/client";
@@ -59,6 +61,7 @@ import {
   LOCAL_ACCOUNT,
   LOCAL_ITEM_OPTIONS,
   LOCAL_REVOCATIONS,
+  LOCAL_REVOKED,
   LOCAL_SETTINGS,
   SESSION_ACCESS_TOKEN,
   SESSION_LAST_ACTIVE,
@@ -66,9 +69,11 @@ import {
   accountMarkersKey,
   knownKey,
   knownKeyOf,
+  recoveryNoticeKey,
   parseAccount,
   parseItemOptions,
   parseRevocations,
+  parseRevoked,
   parseSettings,
   parseUnlock,
   restrictAccess,
@@ -137,6 +142,10 @@ export const APPROVAL_WAIT_MS = 15 * 60 * 1000;
  * MV3 が止める 30 秒より短くする。
  */
 const MAX_APPROVAL_INTERVAL_SECS = 25;
+/** ロック中にポップアップを開いたとき、セッションの確かめを繰り返さない間隔（ポップアップの読み直しのため）。 */
+const SESSION_CHECK_INTERVAL_MS = 10_000;
+/** パスワードの入力欄を出す前に、セッションの確かめを待つ時間。 */
+const SESSION_CHECK_WAIT_MS = 3_000;
 /** サーバの間隔が読めないときの間隔（秒。RFC 8628 の既定）。 */
 const DEFAULT_APPROVAL_INTERVAL_SECS = 5;
 /**
@@ -145,6 +154,29 @@ const DEFAULT_APPROVAL_INTERVAL_SECS = 5;
  */
 const SESSION_APPROVAL = "approvalSince";
 export const SESSION_EXPIRED = "セッションの期限が切れました。ログインし直してください。";
+
+/** サーバがセッションを失効させた理由の案内（401 `session_revoked`。WebUI と同じ文言）。 */
+export function revokedNotice(revocation: SessionRevocation): string {
+  const at = new Date(revocation.at).toLocaleString("ja-JP");
+  return revocation.reason === "recovery"
+    ? `${at} に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。`
+    : `${at} に、マスターパスワードが変更されました。ログインし直してください。`;
+}
+
+/** ログインのあとの、復旧キーで再設定されたことの知らせ（WebUI と同じ文言）。 */
+export function recoveryNotice(event: RecoveryEvent): string {
+  const device = event.device ? ` ${event.device} から` : "";
+  return `${new Date(event.at).toLocaleString("ja-JP")} に${device}、復旧キーでマスターパスワードが再設定されました。`;
+}
+
+type RecoveryEvent = { at: number; device: string | null };
+
+/** `GET /account` の `recovery_used_at`・`recovery_used_device`（WebUI と同じ確かめ）。 */
+function recoveryEventOf(info: AccountInfo | null): RecoveryEvent | undefined {
+  const at = info?.recovery_used_at;
+  if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0 || at > 8_640_000_000_000_000) return undefined;
+  return { at, device: typeof info?.recovery_used_device === "string" ? info.recovery_used_device : null };
+}
 export const WRONG_PASSWORD = "マスターパスワードか Secret Key が正しくありません。";
 /** ログインは通ったが、Account Key を開けなかった（サーバの値が壊れているか、ほかの端末の変更と行き違った）。 */
 export const ACCOUNT_KEY_UNOPENED = "鍵を開けませんでした。もう一度お試しください。";
@@ -306,7 +338,7 @@ export class Controller {
    */
   private accountConfirm: { signIn: SignIn; kind: AccountConfirmation } | null = null;
   /** ログインで確かめた、まだ印に残していないアカウント（初回の同期が済んだら残す。ADR 0016 の 3-3）。 */
-  private pendingRecord: { serverUrl: string; email: string; accountId: string } | null = null;
+  private pendingRecord: { serverUrl: string; email: string; accountId: string; recovery?: RecoveryEvent } | null = null;
   private knownStore: ChromeKnownStorage | null = null;
   private knownKeyName: string | null = null;
 
@@ -321,6 +353,8 @@ export class Controller {
   private items = new Map<string, ItemEntry>();
   private cursor = 0;
   private lastSyncAt = 0;
+  /** ロック中にセッションを最後に確かめた時刻（`checkSession`）。 */
+  private lastSessionCheck = Number.NEGATIVE_INFINITY;
   /** 裏で走らせた同期のうち、終わっていない数。 */
   private pendingSyncs = 0;
 
@@ -380,10 +414,15 @@ export class Controller {
     const { local, session } = this.platform;
     await restrictAccess(local, session);
     await this.platform.loadWasm();
-    const got = await local.get([LOCAL_ACCOUNT, LOCAL_SETTINGS, LOCAL_ITEM_OPTIONS]);
+    const got = await local.get([LOCAL_ACCOUNT, LOCAL_SETTINGS, LOCAL_ITEM_OPTIONS, LOCAL_REVOKED]);
     this.settings = parseSettings(got[LOCAL_SETTINGS]);
     this.itemOptions = parseItemOptions(got[LOCAL_ITEM_OPTIONS]);
     this.account = parseAccount(got[LOCAL_ACCOUNT]);
+    // 失効の理由を受け取ってから、まだログインし直していない。
+    const revoked = parseRevoked(got[LOCAL_REVOKED]);
+    if (revoked && this.account?.refreshToken === null && revoked.serverUrl === this.account.serverUrl) {
+      this.addNotice(revokedNotice(revoked));
+    }
     // つなぐ形なら、ホストを起こしておく（Port を開いておくと、service worker が止められない。状態は後で届く）
     if (this.account?.agent) void this.agentLink()?.open();
     if (this.account) {
@@ -432,6 +471,36 @@ export class Controller {
     this.requestSync();
   }
 
+  /**
+   * ロック中に、パスワードを聞く前に拡張用のセッションが生きているかを確かめる（鍵は開かない）。失効していれば、
+   * `onExpired` が理由を出してログインし直しにする（ADR 0018 の 6）。`SESSION_CHECK_WAIT_MS` を過ぎたら待たずに
+   * 返し（確かめは続け、終わるまで `view().syncing` を `true` にする）、ポップアップの読み直しで結果を出す。
+   */
+  private async checkSession(): Promise<void> {
+    const now = this.platform.now();
+    if (now - this.lastSessionCheck < SESSION_CHECK_INTERVAL_MS) return;
+    this.lastSessionCheck = now;
+    this.pendingSyncs += 1;
+    const run = this.enqueue(async () => {
+      const account = this.account;
+      const api = this.api;
+      if (!account || !api || account.refreshToken === null || this.keyring) return;
+      if (!api.signedIn) {
+        const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
+        const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
+        api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
+      }
+      await api.masterKdf();
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        this.pendingSyncs -= 1;
+      });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([run, new Promise((r) => (timer = setTimeout(r, SESSION_CHECK_WAIT_MS)))]);
+    clearTimeout(timer);
+  }
+
   /** 裏で同期する。終わるまで `view().syncing` を `true` にする（ポップアップが読み直すため）。 */
   private requestSync(): void {
     this.pendingSyncs += 1;
@@ -460,6 +529,9 @@ export class Controller {
         case "getState":
           if (this.keyring && this.pendingSyncs === 0 && this.platform.now() - this.lastSyncAt >= SYNC_INTERVAL_MS) {
             this.requestSync();
+          } else if (this.status() === "locked" && this.pendingSyncs === 0) {
+            // パスワードの入力欄を出す前に、決まった時間まで確かめを待つ。
+            await this.checkSession();
           }
           break;
         case "login":
@@ -636,6 +708,7 @@ export class Controller {
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
     this.notices = [];
     this.adoptAccount(account, known, { accessToken: issued.access_token, refreshToken: issued.refresh_token });
+    await this.noticeRecovery(account);
     if (!same && prev !== null) {
       await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
     }
@@ -807,7 +880,7 @@ export class Controller {
     }
     // 印は、このアカウントの初回の同期が済んでから残す（`syncNow` の終わり）。確かめに答えたあとにログインが
     // 失敗したら残さず、次のログインでも確かめる。
-    this.pendingRecord = { serverUrl, email: info!.email, accountId: check.accountId };
+    this.pendingRecord = { serverUrl, email: info!.email, accountId: check.accountId, recovery: recoveryEventOf(info) };
     return { accountId: check.accountId, email: info!.email };
   }
 
@@ -1379,6 +1452,7 @@ export class Controller {
     }
     this.notices = [];
     this.adoptAccount(account, sel.known, tokens);
+    await this.noticeRecovery(account);
     // 別のアカウントに切り替えた。古いアカウントの拡張用のセッションは、そのアカウントで失効させる。
     if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
 
@@ -1392,6 +1466,7 @@ export class Controller {
   /** アカウント・その基準・拡張用のセッションのクライアントを入れ替える（await を挟まない）。 */
   private adoptAccount(account: StoredAccount, known: OpenedKnown, tokens: SessionTokens): void {
     this.account = account;
+    void this.platform.local.remove([LOCAL_REVOKED]);
     if (known.key !== this.knownKeyName) {
       this.known = known.known;
       this.knownStore = known.store;
@@ -1704,7 +1779,7 @@ export class Controller {
       : null;
     this.itemOptions = new Map();
     this.link?.close();
-    await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS]);
+    await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS, LOCAL_REVOKED]);
     await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
     if (pending) await this.sendOne(pending);
   }
@@ -1768,7 +1843,7 @@ export class Controller {
       credentials: "omit",
       onTokens: (tokens) => this.persistTokens(api, tokens),
     });
-    api.setExpiredHandler(() => void this.onExpired(api));
+    api.setExpiredHandler((revocation) => void this.onExpired(api, revocation));
     return api;
   }
 
@@ -1785,12 +1860,17 @@ export class Controller {
       });
   }
 
-  /** 拡張用のセッションが失効した（リフレッシュにも失敗した）。ロックして、ログインし直してもらう。 */
-  private async onExpired(api: ApiClient): Promise<void> {
+  /**
+   * 拡張用のセッションが失効した（リフレッシュにも失敗した）。ロックして、ログインし直してもらう。サーバが失効の
+   * 理由を返したら、パスワードを聞く前に案内する（ADR 0018 の 6）。
+   */
+  private async onExpired(api: ApiClient, revocation?: SessionRevocation): Promise<void> {
     if (api !== this.api || !this.account) return;
     this.account = { ...this.account, refreshToken: null };
     await this.saveAccount();
-    await this.lock(SESSION_EXPIRED);
+    // service worker が止まっても、次にポップアップを開いたときに出せるように残す（ログインし直すまで）。
+    if (revocation) await this.platform.local.set({ [LOCAL_REVOKED]: { serverUrl: this.account.serverUrl, ...revocation } });
+    await this.lock(revocation ? revokedNotice(revocation) : SESSION_EXPIRED);
   }
 
   private async saveAccount(): Promise<void> {
@@ -1929,6 +2009,23 @@ export class Controller {
       });
     this.revoking = run;
     return run.catch(() => undefined);
+  }
+
+  /**
+   * ログインを終えたときに、まだこの拡張で知らせていない、復旧キーでの再設定を知らせる（ADR 0018 の 6）。
+   * 常駐エージェントにつなぐ形でも、解錠を待たずにここで知らせる。
+   */
+  private async noticeRecovery(account: StoredAccount): Promise<void> {
+    const pending = this.pendingRecord;
+    const event = pending?.recovery;
+    if (!pending || !event || pending.serverUrl !== account.serverUrl || pending.accountId !== account.accountId) return;
+    pending.recovery = undefined;
+    const key = recoveryNoticeKey(pending.serverUrl, pending.accountId);
+    const got = await this.platform.local.get([key]);
+    const seen = got[key];
+    if (typeof seen === "number" && seen >= event.at) return;
+    this.addNotice(recoveryNotice(event));
+    await this.platform.local.set({ [key]: event.at });
   }
 
   private addNotice(text: string): void {
