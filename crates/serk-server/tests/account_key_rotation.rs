@@ -1784,7 +1784,13 @@ async fn session_migrations_preserve_existing_sessions_and_their_children() {
     .execute(&pool)
     .await
     .unwrap();
-    migrate_up_to(&pool, 16).await;
+    migrate_up_to(&pool, 17).await;
+    // セッションの再作成を含む CLI 承認の migration まで適用できたことを確認する。
+    let requests: i64 = sqlx::query_scalar("SELECT count(*) FROM cli_approval_requests")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(requests, 0);
     for statement in [
         "SELECT count(*) FROM sessions WHERE id = 's' AND kind = 'full' AND login_method = 'auth_key' AND revoked_reason = 'password_changed' AND revoked_at = 1",
         "SELECT count(*) FROM used_refresh_tokens WHERE session_id = 's'",
