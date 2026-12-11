@@ -543,8 +543,8 @@ pub async fn unlock(
         return Err(ApiError::Unauthorized);
     }
     // パスキーは確かめられた（失敗ではない）。
-    release_lookup(&state, &credential_key, credential_window).await?;
-    release_lookup(&state, UNLOCK_FAILURES_KEY, global_window).await?;
+    release_lookup(&state.pool, &credential_key, credential_window).await?;
+    release_lookup(&state.pool, UNLOCK_FAILURES_KEY, global_window).await?;
     let (Some(prf_wrapped), Some(prf_key_id), Some(prf_enabled_at)) = (
         found.prf_wrapped_account_key,
         found.prf_account_key_id,

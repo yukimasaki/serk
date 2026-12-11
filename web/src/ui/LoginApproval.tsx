@@ -113,7 +113,7 @@ export function LoginApproval({
       } else if (cli && (err instanceof PasskeyCancelledError || err instanceof PasskeyUnsupportedError)) {
         setError("パスキーが表示されない場合は、CLI でパスワードを使ってログインしてください。");
       } else if (cli && err instanceof ApiError && err.status === 401) {
-        setError("パスキーを確認できませんでした。");
+        setError("パスキーを確認できませんでした。CLI でパスワードを使ってログインしてください。");
       } else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
     } finally {
       setBusy(false);

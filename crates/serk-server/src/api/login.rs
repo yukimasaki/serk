@@ -693,8 +693,8 @@ pub(crate) async fn reserve_window(
 }
 
 /// 見つかった照会の枠を返す。枠を取った窓がまだ続いているときだけ減らす（次の窓の失敗を減らさない）。
-pub(crate) async fn release_lookup(
-    state: &AppState,
+pub(crate) async fn release_lookup<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     key: &str,
     window_start: i64,
 ) -> ApiResult<()> {
@@ -703,7 +703,7 @@ pub(crate) async fn release_lookup(
     )
     .bind(key)
     .bind(window_start)
-    .execute(&state.pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -750,7 +750,7 @@ async fn pending_for_lookup(
         Err(err) => {
             // サーバ全体の枠で断った。照会していないので、送り元の枠は返す。
             if let (Some(key), Some(w)) = (&per_source, source_window) {
-                release_lookup(state, key, w).await?;
+                release_lookup(&state.pool, key, w).await?;
             }
             return Err(err);
         }
@@ -758,9 +758,9 @@ async fn pending_for_lookup(
     let pending = pending_by_code(&state.pool, code)
         .await?
         .ok_or(ApiError::NotFound)?;
-    release_lookup(state, LOOKUP_RATE_KEY, window).await?;
+    release_lookup(&state.pool, LOOKUP_RATE_KEY, window).await?;
     if let (Some(key), Some(w)) = (&per_source, source_window) {
-        release_lookup(state, key, w).await?;
+        release_lookup(&state.pool, key, w).await?;
     }
     Ok(pending)
 }

@@ -2492,6 +2492,32 @@ async fn cli_approval_issues_one_session_after_endpoint_confirmation_and_passkey
     assert_eq!(listed["login_method"], "cli_approval");
     assert_eq!(listed["device_name"], "test CLI");
 
+    let browser_id = sessions.body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["current"] == true)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let denied_revoke = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/auth/sessions/{browser_id}"),
+            Some(token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        denied_revoke.body["error"], "step_up_required",
+        "{}",
+        denied_revoke.raw
+    );
+    assert_eq!(
+        app.get("/api/v1/account", &web).await.status,
+        StatusCode::OK
+    );
+
     for (what, (status, raw)) in destructive(&app, token).await {
         assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {raw}");
         assert!(raw.contains("step_up_required"), "{what}: {raw}");
@@ -2723,4 +2749,57 @@ async fn cli_approval_prf_disable_removes_an_already_approved_request() {
     )
     .await;
     assert_eq!(rejected.status, StatusCode::GONE, "{}", rejected.raw);
+}
+
+#[tokio::test]
+async fn cli_approval_success_returns_the_shared_failure_budget() {
+    let mut app = app_with(Settings {
+        key_hierarchy_v2: true,
+        pending_login_poll_interval: Duration::ZERO,
+        passkey_unlock_failures_per_minute: 1,
+        approval_lookup_failures_per_source: 1,
+        ..Settings::for_tests()
+    })
+    .await;
+    let addr: std::net::SocketAddr = "192.0.2.4:5000".parse().unwrap();
+    app.router = app
+        .router
+        .layer(axum::Extension(axum::extract::ConnectInfo(addr)));
+    let (owner, web, mut key, credential_id) = prf_account(&app, "shared-cli@example.com").await;
+    for _ in 0..2 {
+        let pending = start_cli_approval(&app, &owner.email).await;
+        let proof = cli_approval_proof(&app, &pending, &mut key, credential_id).await;
+        let res = anon(&app, "/api/v1/auth/cli-approval/approve", proof).await;
+        assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+        let issued = anon(
+            &app,
+            "/api/v1/auth/cli-approval/poll",
+            pending_ref(&pending),
+        )
+        .await;
+        assert_eq!(issued.status, StatusCode::OK, "{}", issued.raw);
+        let token = issued.body["access_token"].as_str().unwrap();
+        let logged_out = app.post("/api/v1/auth/logout", token, json!({})).await;
+        assert_eq!(
+            logged_out.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            logged_out.raw
+        );
+        assert_eq!(
+            app.get("/api/v1/account", token).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let counts: Vec<i64> = sqlx::query_scalar(
+        "SELECT count FROM rate_limits WHERE key = 'cli_approval:approve' OR key LIKE 'cli_approval:approve:%'",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, [0, 0]);
+    assert_eq!(
+        app.get("/api/v1/account", &web).await.status,
+        StatusCode::OK
+    );
 }

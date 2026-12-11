@@ -1407,7 +1407,7 @@ pub async fn issue_extension_session(
 
 /// いま使っている端末のセッションを失効させる。
 pub async fn logout(State(state): State<AppState>, user: AuthUser) -> ApiResult<StatusCode> {
-    revoke(&state, user.user_id, &user.session_id).await?;
+    revoke(&state.pool, user.user_id, &user.session_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1454,21 +1454,29 @@ pub async fn revoke_session(
     user: AuthUser,
     Path(session_id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if revoke(&state, user.user_id, &session_id).await? {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::NotFound)
+    let mut tx = user.begin_write(&state).await?;
+    if user.cli_approval && user.session_id != session_id {
+        crate::api::passkeys::ensure_session(&state, &mut *tx, &user, true).await?;
     }
+    if !revoke(&mut *tx, user.user_id, &session_id).await? {
+        return Err(ApiError::NotFound);
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-async fn revoke(state: &AppState, user_id: i64, session_id: &str) -> ApiResult<bool> {
+async fn revoke<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    user_id: i64,
+    session_id: &str,
+) -> ApiResult<bool> {
     let res = sqlx::query(
         "UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
     )
     .bind(now_ms())
     .bind(session_id)
     .bind(user_id)
-    .execute(&state.pool)
+    .execute(executor)
     .await?;
     Ok(res.rows_affected() > 0)
 }

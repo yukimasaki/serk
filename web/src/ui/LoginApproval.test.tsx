@@ -149,12 +149,13 @@ describe("LoginApproval", () => {
     );
   });
 
-  it("検出可能なパスキーを使えない場合は CLI でのパスワードログインを案内する", async () => {
+  it.each(["browser", "server"] as const)("CLI の承認に失敗するとパスワードログインを案内する (%s)", async (failure) => {
     const api = {
       cliApprovalLookup: vi.fn(async () => lookup),
       approveCli: vi.fn(async () => undefined),
     };
-    get.mockRejectedValueOnce(new DOMException("No credential", "NotAllowedError"));
+    if (failure === "browser") get.mockRejectedValueOnce(new DOMException("No credential", "NotAllowedError"));
+    else api.approveCli.mockRejectedValueOnce(new ApiError(401, { error: "unauthorized" }));
     render(<LoginApproval api={api as unknown as ApiClient} initialCode="ABCD-EFGH" cli />);
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
     const approve = await screen.findByRole("button", { name: "パスキーで承認" });
@@ -162,7 +163,7 @@ describe("LoginApproval", () => {
     fireEvent.change(screen.getByLabelText("CLI に表示されたコード"), { target: { value: "ABCD-EFGH" } });
     fireEvent.click(approve);
     expect(await screen.findByText(/CLI でパスワードを使ってログイン/)).toBeInTheDocument();
-    expect(api.approveCli).not.toHaveBeenCalled();
+    expect(api.approveCli).toHaveBeenCalledTimes(failure === "browser" ? 0 : 1);
   });
 
   it("拒否する", async () => {

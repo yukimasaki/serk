@@ -19,8 +19,8 @@ use crate::api::auth::{
     token_hash,
 };
 use crate::api::login::{
-    ApprovalOptionsRequest, DenyRequest, OptionsResponse, PendingRef, reserve_window,
-    user_code_hash,
+    ApprovalOptionsRequest, DenyRequest, OptionsResponse, PendingRef, release_lookup,
+    reserve_window, user_code_hash,
 };
 use crate::api::passkeys::{
     display_code, encode_crockford, ensure_second_factor_not_locked, normalize_code,
@@ -40,18 +40,41 @@ fn ttl_ms(duration: std::time::Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
+struct Reservation {
+    global: (String, i64),
+    source: Option<(String, i64)>,
+}
+
+impl Reservation {
+    async fn release(self, tx: &mut sqlx::SqliteConnection) -> ApiResult<()> {
+        release_lookup(&mut *tx, &self.global.0, self.global.1).await?;
+        if let Some((key, window)) = self.source {
+            release_lookup(tx, &key, window).await?;
+        }
+        Ok(())
+    }
+}
+
 async fn reserve(
     tx: &mut sqlx::SqliteConnection,
     operation: &str,
     source: &ClientSource,
     global_limit: u32,
     source_limit: u32,
-) -> ApiResult<()> {
-    reserve_window(tx, &format!("cli_approval:{operation}"), global_limit).await?;
-    if let Some(s) = &source.0 {
-        reserve_window(tx, &format!("cli_approval:{operation}:{s}"), source_limit).await?;
-    }
-    Ok(())
+) -> ApiResult<Reservation> {
+    let global_key = format!("cli_approval:{operation}");
+    let window = reserve_window(tx, &global_key, global_limit).await?;
+    let source = if let Some(s) = &source.0 {
+        let key = format!("cli_approval:{operation}:{s}");
+        let window = reserve_window(tx, &key, source_limit).await?;
+        Some((key, window))
+    } else {
+        None
+    };
+    Ok(Reservation {
+        global: (global_key, window),
+        source,
+    })
 }
 
 #[derive(Deserialize)]
@@ -180,7 +203,7 @@ pub async fn lookup(
     SecretJson(req): SecretJson<LookupRequest>,
 ) -> ApiResult<SecretJsonResponse<Lookup>> {
     let mut tx = db::begin_write(&state.pool).await?;
-    reserve(
+    let reservation = reserve(
         &mut tx,
         "lookup",
         &source,
@@ -188,13 +211,14 @@ pub async fn lookup(
         state.settings.approval_lookup_failures_per_source,
     )
     .await?;
-    // 不正なコードも照会の枠を使う。
-    tx.commit().await?;
-    let code = normalize_code(&req.user_code, CODE_LEN).ok_or(ApiError::NotFound)?;
+    let Some(code) = normalize_code(&req.user_code, CODE_LEN) else {
+        tx.commit().await?;
+        return Err(ApiError::NotFound);
+    };
     let token = new_token("serk_cl_approve_")?;
     let (options, auth) = challenge(&state)?;
     let now = now_ms();
-    let (device_name, created_at, expires_at) = sqlx::query_as(
+    let found = sqlx::query_as(
         "UPDATE cli_approval_requests
          SET approval_token_hash = ?, challenge_state = ?, challenge_expires_at = ?
          WHERE user_code_hash = ? AND expires_at > ? AND user_id IS NULL
@@ -205,9 +229,14 @@ pub async fn lookup(
     .bind(now.saturating_add(ttl_ms(state.settings.webauthn_challenge_ttl)))
     .bind(user_code_hash(&code))
     .bind(now)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(ApiError::NotFound)?;
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((device_name, created_at, expires_at)) = found else {
+        tx.commit().await?;
+        return Err(ApiError::NotFound);
+    };
+    reservation.release(&mut tx).await?;
+    tx.commit().await?;
     Ok(SecretJsonResponse(Lookup {
         approval_token: token,
         device_name,
@@ -350,12 +379,12 @@ pub async fn approve(
         )
         .await;
     };
-    reserve(
+    let failures = reserve(
         &mut tx,
         "approve",
         &source,
         state.settings.passkey_unlock_failures_per_minute,
-        state.settings.passkey_unlock_failures_per_credential,
+        state.settings.approval_lookup_failures_per_source,
     )
     .await?;
     let id = pending.id;
@@ -424,6 +453,8 @@ pub async fn approve(
         return Err(ApiError::Gone("login_expired"));
     }
     reset_second_factor_failures(&mut *tx, found.user_id).await?;
+    // 正常な承認では、共有の送信元とサーバ全体の失敗枠を消費しない。
+    failures.release(&mut tx).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
