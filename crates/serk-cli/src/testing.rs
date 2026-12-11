@@ -723,6 +723,20 @@ while IFS= read -r line; do
         fi
       fi
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"envelope":"%s"}}}}\n' "$id" "$envelope" ;;
+    set_policy_from_marks)
+      printf '%s\n' "$line" > '{d}/mark-policy-req'
+      if [ -f '{d}/old' ]; then
+        printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
+      else
+        printf '%s\n' "$line" >> '{d}/mark-policy-requests'
+        prev=$(wc -l < '{d}/mark-policy-requests')
+        if [ -f '{d}/skip-mark-version-at' ] && [ "$prev" = "$(cat '{d}/skip-mark-version-at')" ]; then
+          prev=$((prev + 1))
+        fi
+        inherited='[]'
+        [ -f '{d}/inherited-mark-policy-vaults' ] && inherited=$(cat '{d}/inherited-mark-policy-vaults')
+        printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"previous_policy_version":%s,"policy_version":%s,"inherited_vaults":%s}}}}\n' "$id" "$prev" "$((prev + 1))" "$inherited"
+      fi ;;
     set_policy)
       printf '%s\n' "$line" > '{d}/set-policy-req'
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"policy_version":2}}}}\n' "$id" ;;
