@@ -1428,6 +1428,20 @@ impl<'a> Authed<'a> {
 
     /// Account Key の作り直しを始める（`POST /account/account-key/rotation`、ADR 0019 の 2）。この要求の
     /// セッションはサーバが失効させるので、応答の新しいセッションに入れ替える。
+    pub(crate) fn account_key_rotation_requires_webui(&mut self) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct Status {
+            requires_webui: bool,
+        }
+        match self.send(Method::Get, "/account/account-key/rotation", None, None) {
+            Ok((_, body, _)) => {
+                Ok(Self::json::<Status>(&body, "account key rotation status")?.requires_webui)
+            }
+            Err(err) if matches!(err.status(), Some(404 | 405)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn begin_account_key_rotation(
         &mut self,
         current_auth_key: &str,

@@ -103,9 +103,12 @@ describe("鍵の階層の版 2", () => {
 
   it("公開鍵ラップの Vault を新しい Account Key に移し、受取先と署名鍵一覧を切り替える", async () => {
     server.accountApi = true;
-    const { secretKey, vaultId, itemId, accountKeyId } = await v2Account();
+    const accountId = "AAAAAAAAAAAAAAAAAAAAAA";
+    const { secretKey, vaultId, itemId, accountKeyId } = await v2Account(accountId);
     await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId);
     const session = await login(secretKey);
+    const oldPairing = await session.prepareLocalPairing();
+    localStorage.setItem("serk.webPairing." + accountId, oldPairing.sealed);
     await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
     await session.continueAccountKeyRotation();
     const vault = server.vaults.get(vaultId)!;
@@ -120,6 +123,7 @@ describe("鍵の階層の版 2", () => {
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
     await expect(session.prepareAccountEncryptionKey()).resolves.toMatchObject({ generation: 2 });
     await expect(session.verifiedCreatorCheckpoint()).resolves.toMatchObject({ version: 1 });
+    expect((await session.prepareLocalPairing()).code).not.toBe(oldPairing.code);
     await session.logout();
   });
 

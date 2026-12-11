@@ -37,7 +37,7 @@ fn account_id<'a>(account: &'a Account, origin: &str) -> anyhow::Result<&'a str>
     Ok(id)
 }
 
-pub(crate) fn pair_web(ctx: &Ctx) -> anyhow::Result<()> {
+pub(crate) fn pair_web(ctx: &Ctx, replace: bool) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
     let origin = account_origin(&account)?;
     let id = account_id(&account, &origin)?;
@@ -52,7 +52,7 @@ pub(crate) fn pair_web(ctx: &Ctx) -> anyhow::Result<()> {
     let pairing = PairingKey::from_slice(&bytes)?;
     drop(bytes);
     drop(code);
-    let receipt = link.local_pair(&origin, id, &account.tag, &pairing)?;
+    let receipt = link.local_pair(&origin, id, &account.tag, &pairing, replace)?;
     pairing.verify_receipt(&origin, id, &receipt)?;
     println!("WebUI に次の登録確認コードを入力してください。");
     println!("{receipt}");

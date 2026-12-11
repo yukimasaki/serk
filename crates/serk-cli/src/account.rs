@@ -639,6 +639,15 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
         let info = session::with_api(home, &account, |api| api.account())?;
         anyhow::ensure!(info.passkeys == 0, USE_WEBUI);
     }
+    if !finished {
+        let webui = session::with_api(home, &account, |api| {
+            api.account_key_rotation_requires_webui()
+        })?;
+        anyhow::ensure!(
+            !webui,
+            "WebUI の［アカウントの鍵］から作り直しを開始・再開してください"
+        );
+    }
     let (first, _, _, _) = current_keys(ctx, &account, home.load_cache()?)?;
     let verify = masterkdf::verify_with_first(&first);
     let state = session::refresh_master_kdf_with(home, Some(&verify))?;
@@ -762,6 +771,10 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
                 done = Some(s.master_key_generation);
                 break;
             }
+            Err(e) if matches!(status_code(&e), Some((409, c)) if c == "account_encryption_rotation_unsupported") =>
+            {
+                anyhow::bail!("WebUI の［アカウントの鍵］から作り直しを再開してください");
+            }
             Err(e) => return Err(e),
         }
     }
@@ -814,6 +827,9 @@ fn begin_rotation(
         api.begin_account_key_rotation(&auth, current, generation, &pending)
     })
     .map_err(|e| match status_code(&e) {
+        Some((409, code)) if code == "account_encryption_rotation_unsupported" => anyhow::anyhow!(
+            "公開鍵ラップを確認できる WebUI の［アカウントの鍵］から作り直しを開始してください"
+        ),
         Some((409, code)) if code == "rotation_pending" => anyhow::anyhow!(
             "Vault の鍵のローテーションが途中です。`serk vault rotate-key <vault>` で終えるか `--abort` で取りやめてから、もう一度実行してください"
         ),

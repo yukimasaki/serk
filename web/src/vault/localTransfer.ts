@@ -25,44 +25,32 @@ export type LocalTransferOffer = {
   authentication: string;
 };
 
-export function pairingStorageKey(accountId: string): string {
-  return "serk.webPairing." + accountId;
+function pairingStorageKey(accountId: string, accountKeyId: string): string {
+  return `serk.webPairing.v2.${accountId}.${accountKeyId}`;
 }
 
-export function readLocalPairing(accountId: string, accountKeyId?: string): string | null {
-  const staged = accountKeyId ? localStorage.getItem(rotatedPairingKey(accountId, accountKeyId)) : null;
-  return staged ?? localStorage.getItem(pairingStorageKey(accountId));
+export function legacyLocalPairing(accountId: string): string | null {
+  return localStorage.getItem("serk.webPairing." + accountId);
 }
 
-function rotatedPairingKey(accountId: string, accountKeyId: string): string {
-  return `${pairingStorageKey(accountId)}.rotation.${accountKeyId}`;
+export function clearLegacyLocalPairing(accountId: string): void {
+  localStorage.removeItem("serk.webPairing." + accountId);
 }
 
-export function stageRotatedPairing(accountId: string, next: string, sealed: string): void {
-  localStorage.setItem(rotatedPairingKey(accountId, next), sealed);
+export function readLocalPairing(accountId: string, accountKeyId: string): string | null {
+  return localStorage.getItem(pairingStorageKey(accountId, accountKeyId));
 }
 
-export function promoteRotatedPairing(accountId: string, next: string): void {
-  const stored = localStorage.getItem(rotatedPairingKey(accountId, next));
-  if (stored) {
-    saveLocalPairing(accountId, stored);
-    localStorage.removeItem(rotatedPairingKey(accountId, next));
-  }
+export function saveLocalPairing(accountId: string, accountKeyId: string, sealed: string): void {
+  const key = pairingStorageKey(accountId, accountKeyId);
+  localStorage.setItem(key, sealed);
+  localStorage.removeItem(key + ".draft");
 }
 
-export function saveLocalPairing(accountId: string, sealed: string): void {
-  localStorage.setItem(pairingStorageKey(accountId), sealed);
-  clearLocalPairingDraft(accountId);
+export function readLocalPairingDraft(accountId: string, accountKeyId: string): string | null {
+  return localStorage.getItem(pairingStorageKey(accountId, accountKeyId) + ".draft");
 }
 
-export function readLocalPairingDraft(accountId: string): string | null {
-  return localStorage.getItem(pairingStorageKey(accountId) + ".draft");
-}
-
-export function saveLocalPairingDraft(accountId: string, sealed: string): void {
-  localStorage.setItem(pairingStorageKey(accountId) + ".draft", sealed);
-}
-
-export function clearLocalPairingDraft(accountId: string): void {
-  localStorage.removeItem(pairingStorageKey(accountId) + ".draft");
+export function saveLocalPairingDraft(accountId: string, accountKeyId: string, sealed: string): void {
+  localStorage.setItem(pairingStorageKey(accountId, accountKeyId) + ".draft", sealed);
 }

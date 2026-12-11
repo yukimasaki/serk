@@ -255,7 +255,11 @@ pub enum VaultCommand {
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
     /// この Windows サービスに WebUI を登録する。
-    PairWeb,
+    PairWeb {
+        /// 古い WebUI の接続を解除して登録し直す。
+        #[arg(long)]
+        replace: bool,
+    },
     /// エージェントが動いているかを確かめる。
     Ping,
     /// エージェントの状態を表示する。
@@ -732,7 +736,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         )?,
         Command::Check(a) => exec::check(&ctx, &a)?,
         Command::Apply(a) => exec::apply(&ctx, &a.config, &a.target, a.only.as_deref(), a.dry_run)?,
-        Command::Agent(AgentCommand::PairWeb) => local_transfer::pair_web(&ctx)?,
+        Command::Agent(AgentCommand::PairWeb { replace }) => {
+            local_transfer::pair_web(&ctx, replace)?
+        }
         Command::Agent(AgentCommand::Forget { tag, user_mode }) => {
             session::agent_forget(&ctx, tag.as_deref(), user_mode)?
         }
@@ -755,7 +761,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Agent(a) => session::agent_command(
             &ctx,
             match a {
-                AgentCommand::PairWeb => "pair-web",
+                AgentCommand::PairWeb { .. } => "pair-web",
                 AgentCommand::Ping => "ping",
                 AgentCommand::Status => "status",
                 AgentCommand::ApprovePolicy => "approve-policy",

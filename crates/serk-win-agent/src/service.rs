@@ -660,7 +660,16 @@ impl<P: Platform> Service<P> {
                 account_id,
                 account_tag,
                 material,
-            } => self.local_pair(id, &origin, &account_id, &account_tag, &material, proof),
+                replace,
+            } => self.local_pair(
+                id,
+                &origin,
+                &account_id,
+                &account_tag,
+                &material,
+                replace,
+                proof,
+            ),
             Command::LocalTransferBegin { scope, account_tag } => {
                 self.local_transfer_begin(id, scope, account_tag)
             }
@@ -3417,6 +3426,31 @@ mod tests {
         assert_eq!(
             code(&service.send(&begin(&scope, local_tag))),
             "unsupported"
+        );
+        let new_key = PairingKey::generate().unwrap();
+        let plain = pair(&new_key);
+        let challenge = service.challenge(&plain);
+        let mut replacement: Value = serde_json::from_str(&plain).unwrap();
+        replacement["replace_web_pairing"] = json!(true);
+        let replacement = replacement.to_string();
+        assert_ne!(
+            service.send(&with_proof(&replacement, &challenge, key(), CHOICE_ONCE))["ok"],
+            true
+        );
+        assert_eq!(
+            service.approved(&replacement, key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        assert_eq!(
+            service
+                .mock
+                .st()
+                .web_pairs
+                .values()
+                .next()
+                .unwrap()
+                .as_bytes(),
+            new_key.as_bytes()
         );
     }
 

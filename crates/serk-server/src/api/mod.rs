@@ -75,7 +75,9 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/account/account-key/rotation",
-            post(account_key::begin).delete(account_key::abort),
+            get(account_key::status)
+                .post(account_key::begin)
+                .delete(account_key::abort),
         )
         .route(
             "/account/account-key/rotation/finalize",

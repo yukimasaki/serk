@@ -1662,6 +1662,10 @@ async fn signed_vault_rotation_publishes_new_encryption_key_and_registry_atomica
         rotated
     );
 
+    let status = app
+        .call(Method::GET, ROTATION, Some(&token), None, None)
+        .await;
+    assert_eq!(status.body["requires_webui"], true);
     let rejected = finalize(&app, &token, &pending, 2).await;
     assert_eq!(
         rejected.body["error"],
@@ -1699,6 +1703,10 @@ async fn signed_vault_rotation_publishes_new_encryption_key_and_registry_atomica
     let state = app
         .call(Method::GET, CREATOR_KEYS, Some(&token), None, None)
         .await;
+    let status = app
+        .call(Method::GET, ROTATION, Some(&token), None, None)
+        .await;
+    assert_eq!(status.body["requires_webui"], false);
     let published: CreatorRegistry = serde_json::from_value(state.body).unwrap();
     assert!(
         published

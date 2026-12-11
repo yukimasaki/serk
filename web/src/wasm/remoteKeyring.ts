@@ -216,8 +216,8 @@ export class RemoteKeyring {
     return this.call("prepare_local_pairing", [origin, accountId]);
   }
 
-  rewrapLocalPairingForRotation(origin: string, accountId: string, sealed: string, next: string): Promise<string> {
-    return this.call("rewrap_local_pairing_for_rotation", [origin, accountId, sealed, next]);
+  checkLocalPairingEnvelope(origin: string, accountId: string, sealed: string): Promise<boolean> {
+    return this.call("check_local_pairing_envelope", [origin, accountId, sealed]);
   }
 
   resumeLocalPairing(origin: string, accountId: string, sealed: string): Promise<string> {

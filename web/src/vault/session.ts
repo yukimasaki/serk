@@ -1,6 +1,6 @@
 import { localCheckpointTransport } from "../lib/creatorCheckpointTransfer";
 import {
-  readLocalPairing, readLocalPairingDraft, saveLocalPairing, saveLocalPairingDraft, stageRotatedPairing, promoteRotatedPairing,
+  clearLegacyLocalPairing, legacyLocalPairing, readLocalPairing, readLocalPairingDraft, saveLocalPairing, saveLocalPairingDraft,
   type LocalTransferOffer, type LocalTransferScope,
 } from "./localTransfer";
 /**
@@ -1474,20 +1474,34 @@ export class VaultSession {
   async prepareLocalPairing(): Promise<{ code: string; sealed: string }> {
     const { keyring, accountId, accountKeyId } = this.localTransferAccount();
     const origin = window.location.origin;
-    const sealed = readLocalPairing(accountId, accountKeyId) ?? readLocalPairingDraft(accountId);
+    const sealed = (await this.currentLocalPairing(keyring, accountId, accountKeyId)) ?? readLocalPairingDraft(accountId, accountKeyId);
     const draft = sealed === null
       ? await keyring.prepareLocalPairing(origin, accountId)
       : { code: await keyring.resumeLocalPairing(origin, accountId, sealed), sealed };
     if (keyring !== this.keyring) throw new UserError("登録中にロックされました。");
-    saveLocalPairingDraft(accountId, draft.sealed);
+    saveLocalPairingDraft(accountId, accountKeyId, draft.sealed);
     return draft;
   }
 
   async saveLocalPairing(sealed: string, receipt: string): Promise<void> {
-    const { keyring, accountId } = this.localTransferAccount();
+    const { keyring, accountId, accountKeyId } = this.localTransferAccount();
     await keyring.verifyLocalPairing(window.location.origin, accountId, sealed, receipt.trim());
     if (keyring !== this.keyring) throw new UserError("登録中にロックされました。");
-    saveLocalPairing(accountId, sealed);
+    saveLocalPairing(accountId, accountKeyId, sealed);
+  }
+
+  private async currentLocalPairing(keyring: RemoteKeyring, accountId: string, accountKeyId: string): Promise<string | null> {
+    const current = readLocalPairing(accountId, accountKeyId);
+    if (current) return current;
+    // 旧形式の封印は、現行 Account Key で開けた場合だけその ID の保存先へ移す。
+    const legacy = legacyLocalPairing(accountId);
+    if (!legacy || !(await keyring.checkLocalPairingEnvelope(window.location.origin, accountId, legacy))) return null;
+    if (keyring !== this.keyring || this.master.account?.id !== accountKeyId) {
+      throw new UserError(KEY_SETTINGS_CHANGED);
+    }
+    saveLocalPairing(accountId, accountKeyId, legacy);
+    clearLegacyLocalPairing(accountId);
+    return legacy;
   }
 
   private localTransferAccount(): { keyring: RemoteKeyring; accountId: string; accountKeyId: string } {
@@ -1915,7 +1929,7 @@ export class VaultSession {
     const expected: LocalTransferScope = {
       origin: window.location.origin, account_id: accountId, account_key_id: accountKeyId, subject,
     };
-    const pairing = readLocalPairing(accountId, accountKeyId);
+    const pairing = await this.currentLocalPairing(keyring, accountId, accountKeyId);
     if (!pairing) throw new UserError("WebUI を Windows サービスに登録してください。");
     const offerJson = JSON.stringify(offer);
     const scopeJson = JSON.stringify(expected);
@@ -1971,7 +1985,7 @@ export class VaultSession {
     const keyring = this.requireKeyring();
     const epoch = this.epoch;
     const pin = await this.verifiedCreatorCheckpoint();
-    const pairing = readLocalPairing(pin.account_id, pin.account_key_id);
+    const pairing = await this.currentLocalPairing(keyring, pin.account_id, pin.account_key_id);
     if (!pairing) throw new UserError("WebUI を Windows サービスに登録してください。");
     const expected: LocalTransferScope = {
       origin: window.location.origin,
@@ -3946,14 +3960,7 @@ export class VaultSession {
   private async prepareRotatedEncryption(nextId: string): Promise<{ key: AccountEncryptionKey; registry: CreatorRegistry } | undefined> {
     const accountId = this.accountId;
     if (!accountId) return undefined;
-    const currentId = this.master.account?.id;
     const keyring = this.requireKeyring();
-    const pairing = currentId && readLocalPairing(accountId, currentId);
-    if (pairing) {
-      const sealed = await keyring.rewrapLocalPairingForRotation(window.location.origin, accountId, pairing, nextId);
-      if (keyring !== this.keyring) throw new UserError(KEY_SETTINGS_CHANGED);
-      stageRotatedPairing(accountId, nextId, sealed);
-    }
     let state: AccountEncryptionState;
     try {
       state = await this.api.accountEncryptionKey();
@@ -4006,7 +4013,6 @@ export class VaultSession {
       return () => {
         this.retireAccountKeys(this.master, next);
         this.master = next;
-        if (this.accountId) promoteRotatedPairing(this.accountId, account.id);
       };
     });
     return accepted;

@@ -326,29 +326,13 @@ impl Keyring {
     }
 
     /// 途中で閉じた初回登録を、同じペアリングコードで再開する。
-    pub fn rewrap_local_pairing_for_rotation(
+    pub fn check_local_pairing_envelope(
         &self,
         origin: &str,
         account_id: &str,
-        wrapped: &str,
-        expected: &str,
-    ) -> Result<String, JsError> {
-        let (current_id, current) = self.account_key()?;
-        let (next_id, next) = self
-            .next_account
-            .as_ref()
-            .filter(|(id, _)| id == expected)
-            .ok_or_else(locked)?;
-        let slot = pairing_slot(origin, account_id).map_err(to_js_error)?;
-        let aad = serk_core::Aad::new(&slot, current_id, serk_core::RecordKind::WebPairing);
-        let payload =
-            serk_core::decrypt(&current.as_symmetric_key(), &parse_envelope(wrapped)?, &aad)
-                .map_err(to_js_error)?;
-        let pairing = PairingKey::from_slice(payload.as_bytes()).map_err(to_js_error)?;
-        let aad = serk_core::Aad::new(slot, next_id, serk_core::RecordKind::WebPairing);
-        serk_core::encrypt(&next.as_symmetric_key(), pairing.as_bytes(), &aad)
-            .map(|sealed| sealed.to_string())
-            .map_err(to_js_error)
+        sealed: &str,
+    ) -> bool {
+        self.web_pairing(origin, account_id, sealed).is_ok()
     }
 
     pub fn resume_local_pairing(

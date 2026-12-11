@@ -42,6 +42,25 @@ use crate::error::{ApiError, ApiResult};
 // POST /account/account-key/rotation（ADR 0019 の 2）
 // ---------------------------------------------------------------------------
 
+/// 公開鍵ラップがある場合と、その移行途中は WebUI の検証経路で扱う。
+pub async fn status(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_full_session(&user)?;
+    let requires_webui: bool = sqlx::query_scalar(
+        "SELECT u.pending_public_wrap_rotation OR EXISTS (
+            SELECT 1 FROM vaults WHERE user_id = u.id AND key_wrap_kind = 'hpke'
+         ) FROM users u WHERE u.id = ?",
+    )
+    .bind(user.user_id)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(Json(
+        serde_json::json!({ "requires_webui": requires_webui }),
+    ))
+}
+
 #[derive(Deserialize)]
 pub struct BeginAccountKeyRotation {
     /// 今のパスワードから作った Auth Key（base64url）。照らし直す（ADR 0016 の 2-5）。PRF でログインした

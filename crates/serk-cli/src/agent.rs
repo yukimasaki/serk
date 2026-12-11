@@ -325,6 +325,8 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_origin: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    replace_web_pairing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     transfer_account_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_account_tag: Option<&'a str>,
@@ -396,6 +398,7 @@ impl<'a> Req<'a> {
             envelope: None,
             plaintext: None,
             transfer_origin: None,
+            replace_web_pairing: None,
             transfer_account_id: None,
             transfer_account_tag: None,
             key_prefix: None,
@@ -908,6 +911,7 @@ impl Link {
         account_id: &str,
         tag: &str,
         key: &serk_core::local_transfer::PairingKey,
+        replace: bool,
     ) -> Result<String, AgentError> {
         #[derive(Deserialize)]
         struct Paired {
@@ -917,6 +921,7 @@ impl Link {
         B64.encode_string(key.as_bytes(), &mut material);
         let mut req = Req::new("local_pair");
         req.transfer_origin = Some(origin);
+        req.replace_web_pairing = replace.then_some(true);
         req.transfer_account_id = Some(account_id);
         req.transfer_account_tag = Some(tag);
         req.material = Some(&material);
