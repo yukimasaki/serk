@@ -32,7 +32,7 @@ export type Request =
   | { type: "cancelApproval" }
   | { type: "cancelSelect" }
   /** 前と違うアカウントで止めたとき（`View.accountChanged`）、前のアカウントの記録をこの拡張から消す。 */
-  | { type: "forgetChangedAccount" }
+  | { type: "forgetChangedAccount"; previousId: string }
   | { type: "unlock"; password: string; secretKey: string | null }
   /** 常駐エージェント（Windows Hello）でロックを解除する（ADR 0014 の 6）。 */
   | { type: "unlockAgent" }
@@ -121,9 +121,10 @@ export type View = {
   agentFingerprint: string | null;
   /**
    * 前にログインしたアカウントと違うので、ログインを止めた（ADR 0016 の 3-3 の `changed`）。そのメールアドレス。
-   * ポップアップは文と［この端末から削除］（`forgetChangedAccount`）を出す。
+   * `previousId` は削除の対象の前の `account_id`。ポップアップは文と［この端末から削除］（`forgetChangedAccount`）を
+   * 出し、押したときにこの ID を付けて送る（ほかのポップアップで対象が変わっていたら、service worker は消さない）。
    */
-  accountChanged: { email: string } | null;
+  accountChanged: { email: string; previousId: string } | null;
 };
 
 export type Response =
@@ -157,8 +158,10 @@ export function parseRequest(value: unknown): Request | null {
     case "lock":
     case "sync":
     case "logout":
-    case "forgetChangedAccount":
       return { type: r.type };
+    case "forgetChangedAccount":
+      if (!str(r.previousId)) return null;
+      return { type: "forgetChangedAccount", previousId: r.previousId as string };
     case "login":
       if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
       if (typeof r.storeSecretKey !== "boolean" || typeof r.reselect !== "boolean") return null;

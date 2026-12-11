@@ -51,14 +51,14 @@ describe("App", () => {
     let changed = true;
     const b = bridge((req) => {
       if (req.type === "forgetChangedAccount") changed = false;
-      return { ok: true, view: view({ accountChanged: changed ? { email: "user@example.com" } : null }) };
+      return { ok: true, view: view({ accountChanged: changed ? { email: "user@example.com", previousId: "acct-1" } : null }) };
     });
     render(<App bridge={b} />);
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(ACCOUNT_CHANGED);
     fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
-    expect(b.sent.map((r) => r.type)).toContain("forgetChangedAccount");
+    expect(b.sent).toContainEqual({ type: "forgetChangedAccount", previousId: "acct-1" });
     expect(screen.getByLabelText("メールアドレス")).toBeInTheDocument();
   });
 

@@ -242,7 +242,7 @@ export function App({ bridge }: { bridge: Bridge }) {
         <div className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800" role="alert">
           <p className="mb-1 font-semibold">{view.accountChanged.email}</p>
           <p className="mb-2">{ACCOUNT_CHANGED}</p>
-          <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "forgetChangedAccount" })}>
+          <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "forgetChangedAccount", previousId: view.accountChanged!.previousId })}>
             この端末から削除
           </button>
         </div>

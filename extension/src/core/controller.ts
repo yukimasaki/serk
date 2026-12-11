@@ -337,7 +337,13 @@ export class Controller {
    * 止めたときにこのメールアドレスと組だった前の `account_id`。［この端末から削除］（`forgetChangedAccount`）で、
    * この ID の記録を消す。消し終えるまで持ち、途中で失敗したらやり直せるようにする。
    */
-  private accountChanged: { serverUrl: string; email: string; previousId: string } | null = null;
+  private accountChanged: {
+    serverUrl: string;
+    email: string;
+    previousId: string;
+    /** 対象のアカウントを置いていた。セッションの領域のアクセストークンも消し切るまで、やり直しで消す。 */
+    clearSession?: boolean;
+  } | null = null;
   /** ログインで確かめた、まだ印に残していないアカウント（初回の同期が済んだら残す。ADR 0016 の 3-3）。 */
   private pendingRecord: { serverUrl: string; email: string; accountId: string; recovery?: RecoveryEvent } | null = null;
   private knownStore: ChromeKnownStorage | null = null;
@@ -554,7 +560,7 @@ export class Controller {
           await this.cancelSelecting();
           break;
         case "forgetChangedAccount":
-          await this.enqueue(() => this.forgetChangedAccount());
+          await this.enqueue(() => this.forgetChangedAccount(req.previousId));
           break;
         case "unlock":
           await this.enqueue(() => this.unlock(req.password, req.secretKey));
@@ -1001,7 +1007,9 @@ export class Controller {
       matches: this.keyring ? this.autofill.matches() : [],
       agent: account?.agent ? (this.link?.connected ? "connected" : "disconnected") : null,
       agentFingerprint: this.agentFingerprint,
-      accountChanged: this.accountChanged ? { email: this.accountChanged.email } : null,
+      accountChanged: this.accountChanged
+        ? { email: this.accountChanged.email, previousId: this.accountChanged.previousId }
+        : null,
     };
   }
 
@@ -1206,15 +1214,17 @@ export class Controller {
    * 残す（もう一度押すと、同じ ID で続きから消す）。どの手順も前の ID だけを対象にするので、やり直しても新しい
    * アカウントの記録には触れない。
    */
-  private async forgetChangedAccount(): Promise<void> {
+  private async forgetChangedAccount(target: string): Promise<void> {
     const changed = this.accountChanged;
-    if (!changed) return;
+    // 押したポップアップが出していた対象と、今の対象が違えば消さない（ほかのポップアップで別のログインが止まった）。
+    if (!changed || changed.previousId !== target) return;
     const { serverUrl, email, previousId } = changed;
     const markersKey = accountMarkersKey(serverUrl);
     const knownKeyName = accountKnownKey(serverUrl, previousId);
     const isTarget = (a: StoredAccount | null) => !!a && a.serverUrl === serverUrl && a.accountId === previousId;
+    let pending: Revocation | null = null;
     try {
-      const got = await this.platform.local.get([markersKey]);
+      const got = await this.platform.local.get([markersKey, LOCAL_ACCOUNT]);
       // 印の計算は手元の写しで行い、書き込みは待って失敗を確かめる（`ChromeKnownStorage` は失敗を返さない）。
       const values = new Map<string, string>();
       const removed = new Set<string>();
@@ -1234,24 +1244,50 @@ export class Controller {
       if (markers !== undefined) await this.platform.local.set({ [markersKey]: markers });
       // 基準は、ほかのメールアドレスがこの ID を指していないときだけ消す（`forgetChangedPair` が消すと決めた）。
       if (removed.has(knownKeyName)) await this.platform.local.remove([knownKeyName]);
-      if (isTarget(this.account)) {
-        await this.logout();
-      } else {
-        // メモリに無くても（前の試みでログアウトの途中に失敗した）、保存領域に残っていれば消す。
-        const stored = parseAccount((await this.platform.local.get([LOCAL_ACCOUNT]))[LOCAL_ACCOUNT]);
-        if (isTarget(stored)) {
-          await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS]);
-          await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
+
+      // 置いているアカウントがその ID なら、ログアウトと同じ形で消す。メモリに無くても（前の試みの途中で失敗した）、
+      // 保存領域に残っていれば消す。失効の要求を記録してから、アカウントを消す（あいだで止まってもトークンを失わない）。
+      const inMemory = isTarget(this.account);
+      const stored = parseAccount(got[LOCAL_ACCOUNT]);
+      const account = inMemory ? this.account : isTarget(stored) ? stored : null;
+      if (account) {
+        changed.clearSession = true;
+        if (inMemory) {
+          const api = this.api;
+          await this.lock(null);
+          this.api = null;
+          this.account = null;
+          api?.clearTokens();
+          await this.persisting.catch(() => undefined);
+          this.itemOptions = new Map();
+          this.link?.close();
         }
+        const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
+        const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
+        if (account.refreshToken) {
+          const token = account.refreshToken;
+          pending = await this.addRevocation(account.serverUrl, { accessToken: access, refreshToken: token }, true);
+          // `updateRevocations` は書き込みの失敗を返さないので、読み直して記録できたかを確かめてから消す。
+          const recorded = parseRevocations((await this.platform.local.get([LOCAL_REVOCATIONS]))[LOCAL_REVOCATIONS]);
+          if (!recorded.some((r) => r.refreshToken === token)) throw new Error("revocation not recorded");
+        }
+        await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS, LOCAL_REVOKED]);
       }
+      if (changed.clearSession) await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
+
+      // 読み直して、対象が残っていないことを確かめる。
       const after = await this.platform.local.get([LOCAL_ACCOUNT, markersKey]);
       if (isTarget(parseAccount(after[LOCAL_ACCOUNT]))) throw new Error("account remains");
       const afterStore = { getItem: (k: string) => (typeof after[k] === "string" ? (after[k] as string) : null), setItem: () => undefined };
       if (pairedAccountId(afterStore, markersKey, email) === previousId) throw new Error("pair remains");
+      if (changed.clearSession && (await this.platform.session.get([SESSION_ACCESS_TOKEN]))[SESSION_ACCESS_TOKEN] !== undefined) {
+        throw new Error("session remains");
+      }
     } catch {
       throw new UserError(FORGET_CHANGED_FAILED);
     }
     if (this.accountChanged === changed) this.accountChanged = null;
+    if (pending) await this.sendOne(pending).catch(() => undefined);
   }
 
   // ---- 2 段階認証の承認（ADR 0015 の 3-2） ----

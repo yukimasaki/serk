@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
-import { getDeviceAccount, saveDeviceAccount } from "../lib/deviceAccount";
+import { getDeviceAccount, saveDeviceAccount, savedSecretKey } from "../lib/deviceAccount";
 import { FakeServer } from "../test/fakeServer";
 import { loadWasm } from "../wasm";
 import {
@@ -166,6 +166,28 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
     // 同じことをもう一度しても変わらない。
     expect(await forgetChangedAccount("old@example.com", "x")).toBe("removed");
     expect(localStorage.getItem(webRevisionsKey("x"))).not.toBeNull();
+  });
+
+  it("保存のロックを待つあいだにほかのタブが新しいアカウントの Secret Key を保存したら、その保存を消さない", async () => {
+    await loadWasm();
+    recordAccount(localStorage, WEB_MARKERS_KEY, EMAIL, "a");
+    await saveDeviceAccount(EMAIL, newSecretKey());
+    const fresh = newSecretKey();
+    // ロックを取る前に、ほかのタブが同じメールアドレスで新しいアカウント "b" にログインし、保存し直した。
+    vi.stubGlobal("navigator", {
+      ...navigator,
+      locks: {
+        request: async (_name: string, fn: () => unknown) => {
+          recordAccount(localStorage, WEB_MARKERS_KEY, EMAIL, "b");
+          vi.unstubAllGlobals();
+          await saveDeviceAccount(EMAIL, fresh);
+          return fn();
+        },
+      },
+    });
+    expect(await forgetChangedAccount(EMAIL, "a")).toBe("stale");
+    expect(getDeviceAccount()?.email).toBe(EMAIL);
+    expect(savedSecretKey(EMAIL)).toBe(fresh);
   });
 
   it("止めたあとにほかのタブで新しいアカウントと組になっていたら、新しいアカウントの記録と保存を消さない", async () => {

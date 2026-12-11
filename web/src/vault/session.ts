@@ -35,7 +35,7 @@ import {
 } from "../api/client";
 import { completeRecovery, recoveryParams, stageRecoveryKey, type RecoveryAttempt, type RecoveryMaterial } from "../api/recovery";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBase64Url, utf8 } from "../lib/encoding";
-import { forgetDeviceAccount, renameDeviceAccount, savedSecretKey } from "../lib/deviceAccount";
+import { forgetDeviceAccount, forgetDeviceAccountIf, renameDeviceAccount, savedSecretKey } from "../lib/deviceAccount";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
 import {
   PasskeyCancelledError,
@@ -915,8 +915,14 @@ export async function forgetChangedAccount(email: string, previousId: string): P
     return "failed";
   }
   if (paired !== null && paired !== previousId) return "stale";
-  // 保存しているのが別のメールアドレスのアカウントなら、そのまま残す。
-  return (await forgetDeviceAccount(email)) === "failed" ? "failed" : "removed";
+  // 保存した Secret Key は、保存のロックを取ったあとに組を照らし直してから消す（照らしてから消すまでに、ほかの
+  // タブが同じメールアドレスで新しいアカウントにログインして保存したら、その保存は消さない。新しいアカウントの
+  // 組は、保存より前の初回の同期のあとに残る）。保存しているのが別のメールアドレスのアカウントなら、そのまま残す。
+  const result = await forgetDeviceAccountIf(email, () => {
+    const now = pairedAccountId(records(), WEB_MARKERS_KEY, email);
+    return now === null || now === previousId;
+  });
+  return result === "failed" ? "failed" : result === "skipped" ? "stale" : "removed";
 }
 
 /**
