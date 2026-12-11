@@ -1104,7 +1104,7 @@ export class Controller {
       const candidates: Selecting["candidates"] = [];
       const vaults = await listVaults(api);
       const encryption = vaults.some((v) => !isSymmetricVaultWrap(v))
-        ? await api.accountEncryptionKey().catch(() => null)
+        ? await api.accountEncryptionKey()
         : null;
       this.check(epoch);
       const recipientState = encryption !== null && encryption.last_generation >= (same?.accountEncryption?.last_generation ?? 0)

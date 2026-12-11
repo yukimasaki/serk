@@ -1192,4 +1192,17 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
         .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
     assert!(session::sync_now(&f.home, &synced).is_err());
     assert_eq!(f.home.load_cache().unwrap(), cache);
+
+    // Vault 側の受取先が同じなら、公開鍵レコードを取得できないときにも、手元の控えで同期できる。
+    f.server.exec(
+        "UPDATE vaults SET recipient_key_generation = 1 WHERE id = ?",
+        &[&public],
+    );
+    f.server.exec("DELETE FROM account_encryption_keys", &[]);
+    let (updated, _) = session::sync_now(&f.home, &synced).unwrap();
+    assert_eq!(updated.account_encryption, cache.account_encryption);
+    assert_eq!(
+        crate::keys::open_vault_key_any(None, &load(&synced), &updated.vaults[&public]).unwrap(),
+        vault_key
+    );
 }

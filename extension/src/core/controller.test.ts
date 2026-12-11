@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiClient, ApiError } from "@web/api/client";
 import { FakeServer } from "@web/test/fakeServer";
 import { upgradeAccountToV2 } from "@web/test/keyHierarchy";
 import { addPublicVaultWrap } from "@web/test/publicVault";
@@ -293,6 +294,22 @@ describe("公開鍵ラップの Vault", () => {
     const rejected = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
     expect(rejected).toMatchObject({ ok: false, error: "ログインし直してください。" });
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+  });
+
+  it("鍵レコードの取得に失敗したログインでは選択に進まず、再ログインで開ける", async () => {
+    await preparePublicVault();
+    const read = vi.spyOn(ApiClient.prototype, "accountEncryptionKey")
+      .mockRejectedValueOnce(new ApiError(503, { error: "unavailable" }));
+    try {
+      const c = new Controller(platform);
+      const failed = await call(c, loginRequest());
+      expect(failed.ok).toBe(false);
+      expect(failed.view.status).not.toBe("selecting");
+      const selected = await signIn(c);
+      expect(selected.view.items.map((item) => item.title)).toEqual(["Example"]);
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it("別アカウントの公開鍵レコードを拒否し、対称ラップの Vault は開く", async () => {

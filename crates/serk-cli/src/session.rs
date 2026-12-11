@@ -389,12 +389,14 @@ fn take_account_encryption_key(
             info.account_id
         }
     };
-    let state = with_sync_budget(home, account, deadline, |api| api.account_encryption())?;
-    anyhow::ensure!(
-        state.account_id == account_id && vaults.all(|v| state.recipient_for(v).is_some()),
-        "公開鍵ラップの受取先を確認できません"
-    );
-    cache.account_encryption = Some(state);
+    let matches = |state: &crate::state::AccountEncryptionState| {
+        state.account_id == account_id && vaults.clone().all(|v| state.recipient_for(v).is_some())
+    };
+    if !cache.account_encryption.as_ref().is_some_and(matches) {
+        let state = with_sync_budget(home, account, deadline, |api| api.account_encryption())?;
+        anyhow::ensure!(matches(&state), "公開鍵ラップの受取先を確認できません");
+        cache.account_encryption = Some(state);
+    }
     cache.attach_account_encryption();
     Ok(())
 }

@@ -143,7 +143,7 @@ impl Home {
                 account.kdf_candidate = disk.kdf_candidate;
                 // 控えたアカウントの ID も、手元の写しが古くて持っていなければ残す。
                 if account.account_id.is_none() {
-                    account.account_id.clone_from(&disk.account_id);
+                    account.account_id = disk.account_id;
                 }
                 // 作り直しの確定の控えは、[`Home::update_master_kdf`] でだけ変える。
                 account.finalizing_account_key_id = disk.finalizing_account_key_id;
