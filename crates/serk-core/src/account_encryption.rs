@@ -14,21 +14,17 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
-use hmac_zeroize::{Hmac, KeyInit as MacKeyInit, Mac};
-use hpke::aead::{AeadTag, ChaCha20Poly1305};
-use hpke::inout::InOutBuf;
-use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
-use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
-use sha2_zeroize::Sha256;
-use zeroize::{Zeroize, Zeroizing};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag, XChaCha20Poly1305, XNonce};
+use subtle::ConstantTimeEq;
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 use crate::account_key::KEY_ID_BYTES;
 use crate::envelope::NONCE_LEN;
 use crate::error::{Error, Result};
+use crate::hpke::{hmac_sha256, recipient_message_key, sender_message_key};
 use crate::keys::{AccountKey, KEY_LEN, SymmetricKey};
-use crate::random::OsRng;
+use crate::random::x25519_secret;
 
 pub const PRIVATE_KEY_PREFIX: &str = "v1:account-private-key:xchacha20poly1305:";
 pub const VAULT_KEY_PREFIX: &str = "v1:vault-key:hpke-x25519-hkdf-sha256-chacha20poly1305:";
@@ -38,11 +34,6 @@ const TAG_LEN: usize = 16;
 const HPKE_INFO: &[u8] = b"serk/v1/vault-key/hpke";
 const PRIVATE_KEY_LABEL: &[u8] = b"serk/v1/account-private-key/wrap-key";
 const PUBLIC_KEY_MAC_LABEL: &[u8] = b"serk/v1/account-public-key/mac-key";
-
-type HpkeKem = X25519HkdfSha256;
-type HpkePublicKey = <HpkeKem as Kem>::PublicKey;
-type HpkePrivateKey = <HpkeKem as Kem>::PrivateKey;
-type HpkeEncappedKey = <HpkeKem as Kem>::EncappedKey;
 
 /// アカウントと暗号化鍵の識別情報。鍵 ID は `generate_key_id` で生成し、世代は 1 から始める。
 #[derive(Debug, Clone, Copy)]
@@ -120,8 +111,8 @@ fn strip_prefix<'a>(wrapped: &'a str, prefix: &str) -> Result<&'a str> {
         .ok_or(Error::UnsupportedEnvelope("version or algorithm"))
 }
 
-/// X25519 の秘密鍵。HPKE の秘密鍵型がドロップ時にゼロ化する。
-pub struct AccountEncryptionSecret(HpkePrivateKey);
+/// X25519 の秘密鍵。ドロップ時にゼロ化される。
+pub struct AccountEncryptionSecret(StaticSecret);
 
 impl core::fmt::Debug for AccountEncryptionSecret {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -132,13 +123,11 @@ impl core::fmt::Debug for AccountEncryptionSecret {
 impl AccountEncryptionSecret {
     /// 新しい X25519 の鍵ペアを生成する。
     pub fn generate() -> Result<Self> {
-        let mut seed = Zeroizing::new([0; KEY_LEN]);
-        getrandom::getrandom(seed.as_mut()).map_err(|_| Error::Random)?;
-        Ok(Self(HpkeKem::derive_keypair(seed.as_ref()).0))
+        Ok(Self(x25519_secret()?))
     }
 
     pub fn public_key(&self) -> [u8; PUBLIC_KEY_LEN] {
-        HpkeKem::sk_to_pk(&self.0).to_bytes().into()
+        PublicKey::from(&self.0).to_bytes()
     }
 
     /// Account Key から導出した専用鍵で秘密鍵を包む。
@@ -159,11 +148,14 @@ impl AccountEncryptionSecret {
         nonce: &[u8; NONCE_LEN],
     ) -> Result<String> {
         let aad = binding.aad(PRIVATE_KEY_PREFIX)?;
-        let key = derive_subkey(account_key, PRIVATE_KEY_LABEL)?;
+        let key = derive_subkey(account_key, PRIVATE_KEY_LABEL);
         let cipher = XChaCha20Poly1305::new(key.as_ref().into());
         let mut ciphertext = Zeroizing::new([0u8; KEY_LEN + TAG_LEN]);
         let (body, tag_bytes) = ciphertext.split_at_mut(KEY_LEN);
-        self.0.write_exact(body);
+        body.copy_from_slice(self.0.as_bytes());
+        // RFC 9180 §7.1.3 の SerializePrivateKey。
+        body[0] &= 248;
+        body[31] = (body[31] & 127) | 64;
         let tag = cipher
             .encrypt_in_place_detached(XNonce::from_slice(nonce), &aad, body)
             .map_err(|_| Error::Encryption)?;
@@ -189,11 +181,13 @@ impl AccountEncryptionSecret {
         let nonce: [u8; NONCE_LEN] = decode_fixed(nonce)?;
         let mut plaintext = Zeroizing::new(decode_fixed::<{ KEY_LEN + TAG_LEN }>(ciphertext)?);
         let (body, tag) = plaintext.split_at_mut(KEY_LEN);
-        let key = derive_subkey(account_key, PRIVATE_KEY_LABEL)?;
+        let key = derive_subkey(account_key, PRIVATE_KEY_LABEL);
         XChaCha20Poly1305::new(key.as_ref().into())
             .decrypt_in_place_detached(XNonce::from_slice(&nonce), &aad, body, Tag::from_slice(tag))
             .map_err(|_| Error::Decryption)?;
-        let secret = Self(HpkePrivateKey::from_bytes(body).map_err(|_| Error::Decryption)?);
+        let mut scalar = Zeroizing::new([0; KEY_LEN]);
+        scalar.copy_from_slice(body);
+        let secret = Self(StaticSecret::from(*scalar));
         if secret.public_key() != *public_key {
             return Err(Error::Decryption);
         }
@@ -206,12 +200,10 @@ impl AccountEncryptionSecret {
         account_key: &AccountKey,
         binding: &AccountEncryptionBinding<'_>,
     ) -> Result<String> {
-        let tag = public_key_mac(account_key, binding, &self.public_key())?
-            .finalize()
-            .into_bytes();
+        let tag = public_key_mac(account_key, binding, &self.public_key())?;
         Ok(format!(
             "{PUBLIC_KEY_MAC_PREFIX}{}",
-            URL_SAFE_NO_PAD.encode(tag)
+            URL_SAFE_NO_PAD.encode(tag.as_ref())
         ))
     }
 
@@ -231,51 +223,37 @@ impl AccountEncryptionSecret {
         if key_id != binding.recipient.key_id {
             return Err(Error::Decryption);
         }
-        let enc = HpkeEncappedKey::from_bytes(&decode_fixed::<PUBLIC_KEY_LEN>(enc)?)
-            .map_err(|_| Error::Decryption)?;
+        let enc = PublicKey::from(decode_fixed::<PUBLIC_KEY_LEN>(enc)?);
+        let material = recipient_message_key(&self.0, &enc, HPKE_INFO).ok_or(Error::Decryption)?;
         let mut plaintext = Zeroizing::new(decode_fixed::<{ KEY_LEN + TAG_LEN }>(ciphertext)?);
         let (body, tag) = plaintext.split_at_mut(KEY_LEN);
-        let tag = AeadTag::<ChaCha20Poly1305>::from_bytes(tag).map_err(|_| Error::Decryption)?;
-        hpke::single_shot_open_inout_detached::<ChaCha20Poly1305, HkdfSha256, HpkeKem>(
-            &OpModeR::Base,
-            &self.0,
-            &enc,
-            HPKE_INFO,
-            InOutBuf::from(&mut *body),
-            &aad,
-            &tag,
-        )
-        .map_err(|_| Error::Decryption)?;
+        ChaCha20Poly1305::new(material.key.as_ref().into())
+            .decrypt_in_place_detached(
+                Nonce::from_slice(material.nonce.as_ref()),
+                &aad,
+                body,
+                Tag::from_slice(tag),
+            )
+            .map_err(|_| Error::Decryption)?;
         SymmetricKey::from_slice(body)
     }
 }
 
 // 一様な 32 バイトの Account Key を PRK とする 1 ブロックの HKDF-Expand（RFC 5869 §2.3）。
 // HMAC の内部状態と出力の両方をドロップ時にゼロ化する。
-fn derive_subkey(account_key: &AccountKey, label: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-    let mut mac = <Hmac<Sha256> as MacKeyInit>::new_from_slice(account_key.as_bytes())
-        .map_err(|_| Error::KeyDerivation)?;
-    mac.update(label);
-    mac.update(&[1]);
-    let mut bytes = mac.finalize().into_bytes();
-    let mut subkey = Zeroizing::new([0; KEY_LEN]);
-    subkey.copy_from_slice(&bytes);
-    bytes.as_mut_slice().zeroize();
-    Ok(subkey)
+fn derive_subkey(account_key: &AccountKey, label: &[u8]) -> Zeroizing<[u8; KEY_LEN]> {
+    hmac_sha256(account_key.as_bytes(), &[label, &[1]])
 }
 
 fn public_key_mac(
     account_key: &AccountKey,
     binding: &AccountEncryptionBinding<'_>,
     public_key: &[u8; PUBLIC_KEY_LEN],
-) -> Result<Hmac<Sha256>> {
+) -> Result<Zeroizing<[u8; 32]>> {
     let mut input = binding.aad(PUBLIC_KEY_MAC_PREFIX)?;
     append_field(&mut input, public_key);
-    let key = derive_subkey(account_key, PUBLIC_KEY_MAC_LABEL)?;
-    let mut mac = <Hmac<Sha256> as MacKeyInit>::new_from_slice(key.as_ref())
-        .map_err(|_| Error::KeyDerivation)?;
-    mac.update(&input);
-    Ok(mac)
+    let key = derive_subkey(account_key, PUBLIC_KEY_MAC_LABEL);
+    Ok(hmac_sha256(&key, &[&input]))
 }
 
 /// 公開鍵と識別情報の MAC を検証する。サーバが返す世代の新しさは呼び出し側で照合する。
@@ -286,9 +264,11 @@ pub fn verify_public_key(
     mac: &str,
 ) -> Result<()> {
     let tag = decode_fixed::<32>(strip_prefix(mac, PUBLIC_KEY_MAC_PREFIX)?)?;
-    public_key_mac(account_key, binding, public_key)?
-        .verify_slice(&tag)
-        .map_err(|_| Error::Decryption)
+    let expected = public_key_mac(account_key, binding, public_key)?;
+    if !bool::from(expected.as_ref().ct_eq(&tag)) {
+        return Err(Error::Decryption);
+    }
+    Ok(())
 }
 
 /// 検証済みのアカウント公開鍵で、Vault Key を同期用の形式にラップする。
@@ -297,43 +277,30 @@ pub fn wrap_vault_key(
     vault_key: &SymmetricKey,
     binding: &PublicVaultKeyBinding<'_>,
 ) -> Result<String> {
-    let mut rng = OsRng::default();
-    let result = setup_sender(public_key, &mut rand_core::UnwrapErr(&mut rng));
-    if rng.failed {
-        return Err(Error::Random);
-    }
-    seal_vault_key(result?, vault_key, binding)
-}
-
-type HpkeSender = hpke::aead::AeadCtxS<ChaCha20Poly1305, HkdfSha256, HpkeKem>;
-
-fn setup_sender(
-    public_key: &[u8; PUBLIC_KEY_LEN],
-    rng: &mut impl rand_core::CryptoRng,
-) -> Result<(HpkeEncappedKey, HpkeSender)> {
-    let public_key = HpkePublicKey::from_bytes(public_key).map_err(|_| Error::Encryption)?;
-    hpke::setup_sender_with_rng::<ChaCha20Poly1305, HkdfSha256, HpkeKem>(
-        &OpModeS::Base,
-        &public_key,
-        HPKE_INFO,
-        rng,
+    seal_vault_key(
+        &x25519_secret()?,
+        &PublicKey::from(*public_key),
+        vault_key,
+        binding,
     )
-    .map_err(|_| Error::Encryption)
 }
 
 fn seal_vault_key(
-    (enc, mut sender): (HpkeEncappedKey, HpkeSender),
+    ephemeral: &StaticSecret,
+    recipient: &PublicKey,
     vault_key: &SymmetricKey,
     binding: &PublicVaultKeyBinding<'_>,
 ) -> Result<String> {
     let aad = binding.aad()?;
+    let (enc, material) =
+        sender_message_key(ephemeral, recipient, HPKE_INFO).ok_or(Error::Encryption)?;
     let mut ciphertext = Zeroizing::new([0u8; KEY_LEN + TAG_LEN]);
     let (body, tag_bytes) = ciphertext.split_at_mut(KEY_LEN);
     body.copy_from_slice(vault_key.as_bytes());
-    let tag = sender
-        .seal_inout_detached(InOutBuf::from(body), &aad)
+    let tag = ChaCha20Poly1305::new(material.key.as_ref().into())
+        .encrypt_in_place_detached(Nonce::from_slice(material.nonce.as_ref()), &aad, body)
         .map_err(|_| Error::Encryption)?;
-    tag_bytes.copy_from_slice(&tag.to_bytes());
+    tag_bytes.copy_from_slice(&tag);
     Ok(format!(
         "{VAULT_KEY_PREFIX}{}:{}:{}",
         binding.recipient.key_id,
@@ -346,27 +313,6 @@ fn seal_vault_key(
 mod tests {
     use super::*;
     use crate::test_vectors::{account_encryption as v, account_key_vectors as old, decode_hex};
-
-    struct SeedRng;
-
-    impl rand_core::TryRng for SeedRng {
-        type Error = core::convert::Infallible;
-
-        fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
-            Ok(0xa5a5a5a5)
-        }
-
-        fn try_next_u64(&mut self) -> core::result::Result<u64, Self::Error> {
-            Ok(0xa5a5a5a5a5a5a5a5)
-        }
-
-        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Self::Error> {
-            dst.fill(0xa5);
-            Ok(())
-        }
-    }
-
-    impl rand_core::TryCryptoRng for SeedRng {}
 
     fn account_key() -> AccountKey {
         AccountKey::from_slice(&decode_hex(old::ACCOUNT_KEY_HEX)).unwrap()
@@ -389,7 +335,9 @@ mod tests {
     #[test]
     fn matches_independent_golden_vectors() {
         let account = account_key();
-        let secret = AccountEncryptionSecret(HpkeKem::derive_keypair(&[0x52; 32]).0);
+        let recipient_bytes: [u8; KEY_LEN] =
+            decode_hex(v::RECIPIENT_SECRET_HEX).try_into().unwrap();
+        let secret = AccountEncryptionSecret(StaticSecret::from(recipient_bytes));
         let public = secret.public_key();
         assert_eq!(public, public_key());
         let nonce = core::array::from_fn(|i| i as u8);
@@ -406,10 +354,12 @@ mod tests {
             v::PUBLIC_MAC
         );
         verify_public_key(&account, &v::RECIPIENT, &public, v::PUBLIC_MAC).unwrap();
-        let sender = setup_sender(&public, &mut rand_core::UnwrapErr(SeedRng)).unwrap();
+        let ephemeral_bytes: [u8; KEY_LEN] =
+            decode_hex(v::EPHEMERAL_SECRET_HEX).try_into().unwrap();
+        let sender = StaticSecret::from(ephemeral_bytes);
         let vault_key = SymmetricKey::from_bytes(v::VAULT_KEY);
         assert_eq!(
-            seal_vault_key(sender, &vault_key, &v::VAULT).unwrap(),
+            seal_vault_key(&sender, &PublicKey::from(public), &vault_key, &v::VAULT).unwrap(),
             v::VAULT_WRAP
         );
         assert_eq!(

@@ -32,3 +32,13 @@ impl rand_core::TryRng for OsRng {
 }
 
 impl rand_core::TryCryptoRng for OsRng {}
+
+/// X25519 の秘密鍵を乱数で生成する。失敗した場合は、ドロップ時に鍵をゼロ化して捨てる。
+pub(crate) fn x25519_secret() -> crate::Result<x25519_dalek::StaticSecret> {
+    let mut rng = OsRng::default();
+    let secret = x25519_dalek::StaticSecret::random_from_rng(&mut rng);
+    if rng.failed {
+        return Err(crate::Error::Random);
+    }
+    Ok(secret)
+}

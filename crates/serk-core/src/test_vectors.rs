@@ -1291,6 +1291,10 @@ pub mod account_encryption {
     pub const PUBLIC_KEY_HEX: &str =
         "2a082bd0a097bda77158deadbecf043d15e5d09845bf8cfcd2d294d0b0a4ed04";
 
+    pub const RECIPIENT_SECRET_HEX: &str =
+        "30a4471575ede40d4d915f39d8a5fb27a8d6c794b7c6d4527c8910aa18a2c162";
+    pub const EPHEMERAL_SECRET_HEX: &str =
+        "6816982a157269a2c1daa45175b63726569da765d719bc66809fe36e3cca9244";
     pub const RECIPIENT: AccountEncryptionBinding<'static> = AccountEncryptionBinding {
         account_id: ACCOUNT_ID,
         key_id: KEY_ID,

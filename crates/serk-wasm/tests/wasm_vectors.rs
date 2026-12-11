@@ -1575,6 +1575,25 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
     use serk_core::test_vectors::{account_encryption as v, account_key_vectors as old};
     use serk_wasm::AccountEncryptionBinding;
 
+    let metadata_json = r#"{"name":"Golden Vault","description":""}"#;
+    let metadata: serk_core::VaultMetadata = serde_json::from_str(metadata_json).unwrap();
+    let envelope = serk_core::encrypt_vault_metadata(
+        &SymmetricKey::from_bytes(v::VAULT_KEY),
+        v::VAULT_ID,
+        &metadata,
+    )
+    .unwrap()
+    .to_string();
+    let assert_vault_key = |keyring: &serk_wasm::Keyring| {
+        assert_eq!(
+            keyring
+                .decrypt_vault_metadata(v::VAULT_ID, &envelope)
+                .unwrap()
+                .to_vec(),
+            metadata_json.as_bytes()
+        );
+    };
+
     let m = KDF_V2_VECTOR.master_params();
     let mut keyring = first_stage()
         .keyring_v2(
@@ -1606,10 +1625,7 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
             v::VAULT_WRAP,
         )
         .unwrap();
-    assert_eq!(
-        keyring.export_vault_key(v::VAULT_ID).unwrap().to_vec(),
-        v::VAULT_KEY
-    );
+    assert_vault_key(&keyring);
 
     for (vault_id, epoch, wrapped) in [
         (v::VAULT_ID, v::KEY_EPOCH + 1, v::VAULT_WRAP),
@@ -1629,23 +1645,33 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
                 .is_err()
         );
     }
-    assert!(keyring.export_vault_key("other").is_err());
-    assert_eq!(
-        keyring.export_vault_key(v::VAULT_ID).unwrap().to_vec(),
-        v::VAULT_KEY
-    );
+    assert!(!keyring.has_vault("other"));
+    assert_vault_key(&keyring);
 
-    let fresh = keyring.create_account_encryption_key(&binding).unwrap();
+    let fresh_binding = AccountEncryptionBinding::new(
+        v::ACCOUNT_ID.into(),
+        serk_wasm::generate_key_id().unwrap(),
+        v::GENERATION + 1,
+    );
+    let fresh = keyring
+        .create_account_encryption_key(&fresh_binding)
+        .unwrap();
     let fresh_public = fresh.public_key();
     keyring
-        .verify_account_encryption_public_key(&binding, &fresh_public, &fresh.public_key_mac())
+        .verify_account_encryption_public_key(
+            &fresh_binding,
+            &fresh_public,
+            &fresh.public_key_mac(),
+        )
         .unwrap();
     let wrapped = keyring
-        .wrap_vault_key_for_account(&binding, v::VAULT_ID, v::KEY_EPOCH, &fresh_public)
+        .wrap_vault_key_for_account(&fresh_binding, v::VAULT_ID, v::KEY_EPOCH, &fresh_public)
         .unwrap();
+    keyring.close_vault(v::VAULT_ID);
+    assert!(!keyring.has_vault(v::VAULT_ID));
     keyring
         .unlock_vault_with_account_encryption_key(
-            &binding,
+            &fresh_binding,
             v::VAULT_ID,
             v::KEY_EPOCH,
             &fresh_public,
@@ -1653,10 +1679,7 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
             &wrapped,
         )
         .unwrap();
-    assert_eq!(
-        keyring.export_vault_key(v::VAULT_ID).unwrap().to_vec(),
-        v::VAULT_KEY
-    );
+    assert_vault_key(&keyring);
     assert!(
         keyring
             .verify_account_encryption_keypair(&binding, &fresh_public, v::PRIVATE_WRAP)
