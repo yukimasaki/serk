@@ -39,7 +39,7 @@ serk login --server https://serk.example.com --email dev@example.com    # 利用
 ## 2. 聞くこと（この順に、1 つずつ）
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
-2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、`serk vault create <名前>` を流す
+2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、`serk vault create <名前>` を流す（常駐エージェントの方式では、[3 の 3](#新しい-vault-を作る) のとおり利用者に流してもらう）
 
 ## 3. 1Password から移す
 
@@ -109,7 +109,12 @@ serk import 1password ~/serk-import/<ファイル>.1pux --list --json    # 1PUX 
 3. 2 つの一覧を利用者に見せ、選んでもらう
    - 1Password の保管庫は、名前（`name`）、アイテム数（`items`）、取り込める数（`importable`）、取り込めない種類とその数（`unsupported`。クレジットカード・個人情報など）、アーカイブしたアイテムの数（`archived`。1PUX のときだけ）を表にする
    - 保管庫ごとに、入れる先の serk の Vault か「取り込まない」を選んでもらう。選ばなかった保管庫は取り込まない。全部をまとめて取り込む既定は無い
-   - 新しい Vault が要るなら、利用者の了承を得て `serk vault create <名前>` を流し、`serk vault list --json` で `id` を確かめる
+   - <a id="新しい-vault-を作る"></a>新しい Vault が要るなら、利用者の了承を得て `serk vault create <名前>` を流し、`serk vault list --json` で `id` を確かめる
+     - **常駐エージェントの方式**（1 の `serk status --json` の `unlock_method` が `agent`）では、`serk vault create` がマスターパスワードを聞くので、エージェントは流さない。利用者に次の 1 行を自分の端末で流してもらい、出た JSON を貼ってもらう（[#234](https://github.com/yukimasaki/serk/issues/234) を直すまでの案内）
+
+       ```sh
+       serk vault create <名前> && serk vault list --json
+       ```
 4. 取り込む。保管庫ごとに `--map "<1Password の保管庫>=<serk の Vault の ID>"` を付ける。Vault は名前が重なることがあるので ID で指す。1Password の保管庫は名前で指し、同じ名前の保管庫が 2 つあれば一覧の `id` を使う。`--ref-map` には、所有者だけが読めるフォルダの、まだ無いファイルのパスを渡す
    - `--map` は最後の `=` で左右に分け、それぞれの前後の空白を削る。左は一覧の `id` と比べ、合うものが無ければ `name` と比べる。どちらも 1 文字も違わずに同じときだけ合う（大文字と小文字を区別し、Unicode の正規化はしない）。一覧の `name` をそのまま写す
 
