@@ -16,7 +16,7 @@ use axum::response::Response;
 /// - `script-src 'wasm-unsafe-eval'`：`serk-wasm` を `WebAssembly.instantiateStreaming` で読む。
 ///   鍵を持つ Web Worker（`keyring.worker`）も同じ応答のヘッダーで動くので、静的ファイルにも付ける
 /// - `img-src`：ビルドの出力は data URI の画像を使わないので、`'self'` だけ
-/// - `style-src`・`font-src` は `'self'` だけ（`'unsafe-inline'` は入れない）。書体は `/assets/*.woff2` で配る
+/// - `style-src`・`font-src` は `'self'` だけ（`'unsafe-inline'` は入れない）
 /// - `form-action 'none'`：WebUI のフォームは JavaScript で送り、ブラウザの送信を使わない
 pub const WEB_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
     style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; \
