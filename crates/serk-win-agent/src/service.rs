@@ -3677,6 +3677,21 @@ mod tests {
             signed.send(&query.to_string())["result"]["name"],
             "Development"
         );
+        let item = signed.send(
+            &json!({
+                "v":2, "cmd":"encrypt", "key_id":stored_key, "item_id":"new-item", "revision":1,
+                "plaintext": B64.encode(b"imported data")
+            })
+            .to_string(),
+        );
+        let envelope = item["result"]["envelope"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let opened =
+            serk_core::decrypt(&plain, &envelope, &Aad::item("new-vault", "new-item", 1)).unwrap();
+        assert_eq!(opened.as_bytes(), b"imported data");
         assert!(
             signed
                 .mock
