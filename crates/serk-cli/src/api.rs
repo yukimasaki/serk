@@ -14,7 +14,9 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::state::{CachedItem, CachedVault, KdfDto, MasterKdfDto, Session};
+use crate::state::{
+    AccountEncryptionState, CachedItem, CachedVault, KdfDto, MasterKdfDto, Session, VaultWrapping,
+};
 
 /// 応答の本文の上限（暗号文の上限 1.5 MiB を何件も含む同期のページのため、大きめに取る）。
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
@@ -110,6 +112,8 @@ pub struct VaultDto {
     /// 版 2：Vault Key をラップした Account Key の ID（ADR 0019 の 1）。版 1 と、この欄を知らないサーバは返さない。
     #[serde(default)]
     pub account_key_id: Option<String>,
+    #[serde(flatten)]
+    pub wrapping: VaultWrapping,
 }
 
 impl From<VaultDto> for CachedVault {
@@ -123,6 +127,7 @@ impl From<VaultDto> for CachedVault {
             version: v.version,
             sync_cursor: v.sync_cursor,
             account_key_id: v.account_key_id,
+            wrapping: v.wrapping,
         }
     }
 }
@@ -1466,6 +1471,12 @@ impl<'a> Authed<'a> {
     pub fn account(&mut self) -> ApiResult<AccountInfo> {
         let (_, body, _) = self.send(Method::Get, "/account", None, None)?;
         Self::json(&body, "account")
+    }
+
+    /// 公開鍵と封印済み秘密鍵（`GET /account/encryption-key`）。
+    pub fn account_encryption(&mut self) -> ApiResult<AccountEncryptionState> {
+        let (_, body, _) = self.send(Method::Get, "/account/encryption-key", None, None)?;
+        Self::json(&body, "account encryption key")
     }
 
     /// マスターパスワードを変える（`POST /account/password`、ADR 0016 の 2-4）。`vaults` は、同じ

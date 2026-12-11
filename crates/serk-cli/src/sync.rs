@@ -179,6 +179,7 @@ mod tests {
             version: seq,
             sync_cursor: seq,
             account_key_id: None,
+            wrapping: Default::default(),
         }
     }
 

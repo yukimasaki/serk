@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, type MasterKdf } from "../api/client";
 import { FakeServer } from "../test/fakeServer";
 import { upgradeAccountToV2 } from "../test/keyHierarchy";
+import { addPublicVaultWrap } from "../test/publicVault";
 import { HIERARCHY_UNSUPPORTED, KEY_SETTINGS_ROLLED_BACK } from "./kdfState";
 import { KEY_SETTINGS_CHANGED, UserError, VaultSession, newSecretKey, registerAccount } from "./session";
 import { emptyPayload, type ItemPayload } from "./types";
@@ -64,6 +65,32 @@ describe("鍵の階層の版 2", () => {
     const all = JSON.stringify(server.requests.map((r) => r.body));
     expect(all).not.toContain(PASSWORD);
     expect(all).not.toContain("ghp_xxx");
+  });
+
+  it("差分同期の公開鍵ラップを開き、別アカウント・別世代・不正な MAC は拒否する", async () => {
+    server.accountApi = true;
+    const { secretKey, vaultId, itemId } = await v2Account();
+    const state = await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId);
+    const valid = await login(secretKey);
+    expect(valid.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    await valid.logout();
+
+    const vault = server.vaults.get(vaultId)!;
+    vault.recipient_key_generation = 2;
+    const wrongGeneration = await login(secretKey);
+    expect(wrongGeneration.item(vaultId, itemId)?.payload).toBeNull();
+    await wrongGeneration.logout();
+    vault.recipient_key_generation = 1;
+
+    for (const wrong of [
+      { ...state, account_id: "other-account" },
+      { ...state, key: { ...state.key!, public_key_mac: "wrong-mac" } },
+    ]) {
+      server.accountEncryption.set(EMAIL, wrong);
+      const rejected = await login(secretKey);
+      expect(rejected.item(vaultId, itemId)?.payload).toBeNull();
+      await rejected.logout();
+    }
   });
 
   it("Vault の作成とローテーションの開始に、版 2 と Account Key の ID を付け、世代は付けない", async () => {

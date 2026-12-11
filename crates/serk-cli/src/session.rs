@@ -191,6 +191,7 @@ fn sync_locked(
         take_new_generation(home, account, generation, verify)?;
     }
     take_new_account_keys(home, account, &cache)?;
+    take_account_encryption_key(home, account, &cache)?;
     home.save_known(&known)?;
     home.save_cache(&cache)?;
     if let Some(generation) = outcome.master_key_generation {
@@ -334,6 +335,45 @@ fn take_new_account_keys(home: &Home, account: &Account, cache: &Cache) -> anyho
         !missing(home),
         "同期したキャッシュの Vault を開く Account Key が手元に無いので、キャッシュを更新しませんでした。もう一度実行してください"
     );
+    Ok(())
+}
+
+/// 公開鍵で包んだ Vault と、復号に要る封印済みの鍵レコードを同じ同期で取り込む。
+fn take_account_encryption_key(
+    home: &Home,
+    account: &Account,
+    cache: &Cache,
+) -> anyhow::Result<()> {
+    let mut vaults = cache
+        .vaults
+        .values()
+        .filter(|v| !v.wrapping.is_symmetric())
+        .peekable();
+    if vaults.peek().is_none() {
+        return Ok(());
+    }
+    let disk = home.account()?;
+    if disk.account_id.is_none() {
+        crate::account::track_account_id(home, false)?;
+    }
+    let disk = home.account()?;
+    let account_id = disk
+        .account_id
+        .as_deref()
+        .context("アカウント ID を確認できません")?;
+    let matches = |state: &crate::state::AccountEncryptionState| {
+        state.account_id == account_id && vaults.clone().all(|v| state.recipient_for(v).is_some())
+    };
+    let state = with_api(home, account, |api| api.account_encryption())?;
+    anyhow::ensure!(matches(&state), "公開鍵ラップの受取先を確認できません");
+    home.update_master_kdf(|current| {
+        anyhow::ensure!(
+            current.account_id.as_deref() == Some(account_id),
+            "アカウント ID が変わりました"
+        );
+        current.account_encryption = Some(state);
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -821,6 +861,7 @@ pub(crate) fn finish_login(
         kdf_candidate: None,
         policy_marks: None,
         account_id: None,
+        account_encryption: None,
         finalizing_account_key_id: None,
         discarded_account_key_ids: Default::default(),
     };
@@ -1416,8 +1457,12 @@ fn verify_master(home: &Home, masters: &Masters, cache: &Cache) -> anyhow::Resul
     if let Some(v) = cache.vaults.values().next() {
         // 鍵の世代が古いときは、その理由のまま返す（パスワードの誤りと取り違えない）。
         keys::check_vault_epoch(Some(home), v)?;
-        keys::open_vault_key_any(Some(home), masters, v)
-            .map_err(|_| anyhow::anyhow!("マスターパスワードか Secret Key が違います"))?;
+        let opened = keys::open_vault_key_any(Some(home), masters, v);
+        if v.wrapping.is_symmetric() {
+            opened.map_err(|_| anyhow::anyhow!("マスターパスワードか Secret Key が違います"))?;
+        } else {
+            opened?;
+        }
     }
     Ok(())
 }

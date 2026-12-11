@@ -222,6 +222,7 @@ pub struct Masters {
     keys: Vec<Entry>,
     /// 導出に使った `kdf_known` と候補（[`Masters::derive`] で作ったときだけ）。
     source: Option<Box<(Vec<KnownMasterKdf>, Option<KdfCandidate>)>>,
+    account_encryption: Option<crate::state::AccountEncryptionState>,
 }
 
 /// 鍵束に置く形の先頭の印（古い版は Master Key の 32 バイトだけを置いていた）。
@@ -239,6 +240,7 @@ impl Masters {
                 retired: Vec::new(),
             }],
             source: None,
+            account_encryption: None,
         }
     }
 
@@ -274,6 +276,7 @@ impl Masters {
         Ok(Self {
             keys,
             source: Some(Box::new(source_of(account))),
+            account_encryption: account_encryption_for(account),
         })
     }
 
@@ -298,12 +301,18 @@ impl Masters {
                 None => (AccountSlot::None, None, Vec::new()),
             };
         }
+        self.account_encryption = account_encryption_for(account);
         Ok(self)
     }
 
     /// `account` の `kdf_known` と候補から導出したものか（同じなら導出し直さなくてよい）。
     pub fn derived_from(&self, account: &Account) -> bool {
         self.source.as_deref() == Some(&source_of(account))
+            && self.account_encryption.as_ref()
+                == account
+                    .account_encryption
+                    .as_ref()
+                    .filter(|s| account.account_id.as_deref() == Some(s.account_id.as_str()))
     }
 
     /// 新しい世代の鍵を先頭に足す（パスワードの変更で、古い世代は古いパスワードから、新しい世代は
@@ -369,6 +378,10 @@ impl Masters {
             (WrapKey::Account { id, .. }, Some(want)) => *id == want,
             _ => true,
         })
+    }
+
+    pub fn account_encryption(&self) -> Option<&crate::state::AccountEncryptionState> {
+        self.account_encryption.as_ref()
     }
 
     /// その世代で Vault Key を包む鍵（今の Account Key か Master Key。候補は含めない）。その世代が
@@ -477,8 +490,20 @@ impl Masters {
                 retired: Vec::new(),
             });
         }
-        Ok(Self { keys, source: None })
+        Ok(Self {
+            keys,
+            source: None,
+            account_encryption: None,
+        })
     }
+}
+
+fn account_encryption_for(account: &Account) -> Option<crate::state::AccountEncryptionState> {
+    account
+        .account_encryption
+        .as_ref()
+        .filter(|state| account.account_id.as_deref() == Some(state.account_id.as_str()))
+        .cloned()
 }
 
 /// `known` が版 2 の世代なら、控えた Account Key をその世代の Master Key で開く。開けなければ
@@ -910,6 +935,7 @@ mod tests {
         let m = Masters {
             keys: vec![entry(Some(3), 3), entry(Some(2), 2), entry(None, 9)],
             source: None,
+            account_encryption: None,
         };
         let back = Masters::decode(&m.encode()).unwrap();
         assert_eq!(back.keys.len(), 3);

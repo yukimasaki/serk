@@ -19,6 +19,7 @@
 import {
   ApiClient,
   ApiError,
+  type AccountEncryptionState,
   type KdfParams,
   type LoginResult,
   type PendingLogin,
@@ -47,6 +48,7 @@ import { trackAccountKeys } from "./accountKeys";
 import { KnownRevisions } from "@web/vault/knownRevisions";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
+import { isSymmetricVaultWrap, openPublicVault, publicVaultRecipient, publicVaultWrapMarker } from "@web/wasm/publicVaultWrap";
 import { TransferKeypair, match_item } from "@web/wasm/pkg/serk_wasm.js";
 import { AgentError, AgentLink, type AgentStatus, type AgentVaultRef, type NativePort } from "./agentLink";
 import { Autofill, type FillableItem, type ItemSource, type Pages } from "./autofill/autofill";
@@ -314,6 +316,7 @@ export class Controller {
   private keyring: Keyring | null = null;
   /** 鍵束に入っている Vault Key の世代。 */
   private keyEpochs = new Map<string, number>();
+  private publicWraps = new Map<string, string>();
   private vaultStates = new Map<string, VaultView["state"]>();
   /** 復号した Vault の名前と高機密の印。復号できなければ `null`。 */
   private vaultNames = new Map<string, VaultLabel | null>();
@@ -418,6 +421,7 @@ export class Controller {
       try {
         keyring.import_vault_key(id, key);
         this.keyEpochs.set(id, entry.keyEpoch);
+        if (entry.publicWrap !== undefined) this.publicWraps.set(id, entry.publicWrap);
         this.vaultStates.set(id, "ok");
       } finally {
         key.fill(0);
@@ -1098,8 +1102,17 @@ export class Controller {
       const knownState = await this.knownOf(account);
       const known = knownState.known;
       const candidates: Selecting["candidates"] = [];
-      for (const v of await listVaults(api)) {
-        const opened = openVault(keyring, known, v);
+      const vaults = await listVaults(api);
+      const encryption = vaults.some((v) => !isSymmetricVaultWrap(v))
+        ? await api.accountEncryptionKey().catch(() => null)
+        : null;
+      this.check(epoch);
+      const recipientState = encryption !== null && encryption.last_generation >= (same?.accountEncryption?.last_generation ?? 0)
+        ? encryption
+        : null;
+      for (const v of vaults) {
+        const opened = openVault(keyring, known, v, account.accountId, recipientState);
+        if (opened && !isSymmetricVaultWrap(v) && recipientState) account.accountEncryption = recipientState;
         candidates.push({ id: v.id, label: opened ? decryptLabel(keyring, v) : null, server: v, opened });
       }
       this.check(epoch);
@@ -1341,6 +1354,7 @@ export class Controller {
       sessionId: issued.session_id,
       vaultIds: ids,
     };
+    if (!ids.some((id) => !isSymmetricVaultWrap(byId.get(id)!.server))) delete account.accountEncryption;
     const tokens = { accessToken: issued.access_token, refreshToken: issued.refresh_token };
     const switched = !same && prev !== null;
 
@@ -1374,6 +1388,8 @@ export class Controller {
     for (const id of ids) {
       const c = byId.get(id)!;
       this.keyEpochs.set(id, c.server.key_epoch);
+      const marker = publicVaultWrapMarker(c.server);
+      if (marker !== null) this.publicWraps.set(id, marker);
       this.vaultNames.set(id, c.label);
       this.vaultStates.set(id, "ok");
     }
@@ -1459,6 +1475,7 @@ export class Controller {
       const states = new Map<string, VaultView["state"]>();
       const names = new Map<string, VaultLabel | null>();
       const epochs = new Map<string, number>();
+      const publicWraps = new Map<string, string>();
       let failed = 0;
       for (const id of account.vaultIds) {
         let v: ServerVault;
@@ -1476,13 +1493,15 @@ export class Controller {
           states.set(id, "rollback");
           continue;
         }
-        if (!openVault(temp, known, v)) {
+        if (!openVault(temp, known, v, account.accountId, account.accountEncryption)) {
           failed += 1;
           states.set(id, "needsUnlock");
           continue;
         }
         states.set(id, "ok");
         epochs.set(id, v.key_epoch);
+        const marker = publicVaultWrapMarker(v);
+        if (marker !== null) publicWraps.set(id, marker);
         names.set(id, decryptLabel(temp, v));
       }
       // すべての Vault の鍵が開けなかった（どれも同じ Master Key、版 2 では同じ Account Key で包んである）。
@@ -1497,6 +1516,7 @@ export class Controller {
       this.keyring = temp;
       temp = null;
       this.keyEpochs = epochs;
+      this.publicWraps = publicWraps;
       this.vaultStates = states;
       this.vaultNames = names;
       this.notices = noticesFor(states);
@@ -1605,7 +1625,7 @@ export class Controller {
         if (this.vaultStates.get(v.id) === "missing") this.vaultStates.set(v.id, "needsUnlock");
         continue;
       }
-      if (held !== v.key_epoch) {
+      if (held !== v.key_epoch || (!account.agent && (this.publicWraps.get(v.id) ?? null) !== publicVaultWrapMarker(v))) {
         // 鍵が替わった（ADR 0013）。古い鍵と、その Vault から復号した平文をすぐに捨てる。拡張は
         // Master Key を持たないので、新しいラップ済み鍵は解錠し直して開く。
         keysChanged = this.dropVault(v.id, "needsUnlock", items) || keysChanged;
@@ -1647,6 +1667,7 @@ export class Controller {
     const held = this.keyEpochs.has(id);
     this.keyring?.forget_vault(id);
     this.keyEpochs.delete(id);
+    this.publicWraps.delete(id);
     this.vaultStates.set(id, state);
     this.vaultNames.set(id, null);
     for (const [key, item] of items) if (item.vaultId === id) items.delete(key);
@@ -1679,6 +1700,7 @@ export class Controller {
     }
     this.agentSession = null;
     this.keyEpochs = new Map();
+    this.publicWraps = new Map();
     this.vaultStates = new Map();
     this.vaultNames = new Map();
     this.items = new Map();
@@ -1807,7 +1829,8 @@ export class Controller {
     const record: StoredUnlock = { mode: "standalone", vaultKeys: {} };
     for (const [id, keyEpoch] of this.keyEpochs) {
       const key = keyring.export_vault_key(id);
-      record.vaultKeys[id] = { key: Array.from(key), keyEpoch };
+      const publicWrap = this.publicWraps.get(id);
+      record.vaultKeys[id] = { key: Array.from(key), keyEpoch, ...(publicWrap !== undefined && { publicWrap }) };
       key.fill(0);
     }
     try {
@@ -2046,18 +2069,26 @@ function openAccountKey(keyring: Keyring, master: MasterState): boolean {
  * は開かない。確認済みの鍵の世代より古ければ開かない。開けたら（AAD の検証を通ったら）、その世代を
  * 確認済みの基準に足す。
  */
-function openVault(keyring: Keyring, known: KnownRevisions, v: ServerVault): boolean {
+function openVault(
+  keyring: Keyring, known: KnownRevisions, v: ServerVault, accountId: string | null | undefined,
+  state: AccountEncryptionState | null | undefined,
+): boolean {
   if (isKeyRollback(known, v)) return false;
   try {
-    const next = keyring.next_account_key_id();
-    const current = keyring.account_key_id();
-    if (next !== undefined && v.account_key_id === next) {
-      keyring.unlock_vault_with_next_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
-    } else if (current !== undefined) {
-      if (v.account_key_id != null && v.account_key_id !== current) return false;
-      keyring.unlock_vault_with_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
+    if (!isSymmetricVaultWrap(v)) {
+      const recipient = publicVaultRecipient(v, accountId, state);
+      if (recipient === null || !openPublicVault(keyring, v.id, v.key_epoch, v.wrapped_key, recipient)) return false;
     } else {
-      keyring.unlock_vault(v.id, BigInt(v.key_epoch), v.wrapped_key);
+      const next = keyring.next_account_key_id();
+      const current = keyring.account_key_id();
+      if (next !== undefined && v.account_key_id === next) {
+        keyring.unlock_vault_with_next_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
+      } else if (current !== undefined) {
+        if (v.account_key_id != null && v.account_key_id !== current) return false;
+        keyring.unlock_vault_with_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
+      } else {
+        keyring.unlock_vault(v.id, BigInt(v.key_epoch), v.wrapped_key);
+      }
     }
   } catch {
     return false;

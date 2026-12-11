@@ -4,6 +4,7 @@
  * 鍵は `Keyring` の中（WASM メモリ）にだけ置き、JavaScript には渡さない。
  */
 import init, {
+  AccountEncryptionBinding,
   KdfFirstStage,
   Keyring,
   check_base_kdf_cost,
@@ -18,6 +19,7 @@ import init, {
 } from "./pkg/serk_wasm.js";
 
 export {
+  AccountEncryptionBinding,
   KdfFirstStage,
   Keyring,
   check_base_kdf_cost,
