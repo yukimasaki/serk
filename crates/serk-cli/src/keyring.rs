@@ -24,7 +24,45 @@ pub fn name(tag: &str, what: &str) -> String {
 
 /// 鍵を置く。`timeout_secs` が `Some` なら、その秒数で消える。
 pub fn put(name: &str, secret: &[u8], timeout_secs: Option<u64>) -> Result<(), KeyringError> {
+    #[cfg(test)]
+    let timeout_secs = test_cleanup::placed(name, timeout_secs);
     imp::put(name, secret, timeout_secs)
+}
+
+/// テストで置いた鍵を、テストが終わったら消す。
+///
+/// テストは利用者の本物の鍵束（`@u`）を使う。消さずに終わると、CI のランナーのように
+/// カーネルがジョブをまたいで残る環境では、鍵が溜まって上限（`maxkeys`）に達する。
+/// テストはそれぞれ自分のスレッドで動くので、置いた鍵の名前をスレッドごとに覚え、
+/// スレッドが終わるとき（テストが失敗・panic したときも）に消す。
+/// プロセスごと止められたときのために、期限の無い鍵にもテストのときだけ期限を付ける。
+#[cfg(test)]
+mod test_cleanup {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    /// テストのときに、期限の無い鍵に付ける期限（秒）。
+    const TEST_TIMEOUT_SECS: u64 = 3600;
+
+    struct Placed(RefCell<BTreeSet<String>>);
+
+    impl Drop for Placed {
+        fn drop(&mut self) {
+            for name in self.0.take() {
+                let _ = super::imp::remove(&name);
+            }
+        }
+    }
+
+    thread_local! {
+        static PLACED: Placed = const { Placed(RefCell::new(BTreeSet::new())) };
+    }
+
+    /// 置く鍵の名前を覚え、付ける期限を返す。
+    pub(super) fn placed(name: &str, timeout: Option<u64>) -> Option<u64> {
+        let _ = PLACED.try_with(|p| p.0.borrow_mut().insert(name.to_owned()));
+        timeout.or(Some(TEST_TIMEOUT_SECS))
+    }
 }
 
 /// 期限の秒数を確かめる。カーネルの期限は 32 ビットの秒数なので、0 と `u32::MAX` を超える値は断る。
