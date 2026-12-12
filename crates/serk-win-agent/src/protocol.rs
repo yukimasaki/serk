@@ -2,7 +2,7 @@
 //!
 //! # フレーミング
 //!
-//! NDJSON（1 行 = 1 つの JSON）。1 行の上限は [`MAX_LINE_BYTES`]（1.5 MiB + 16 KiB）。上限を超えた行は
+//! NDJSON（1 行 = 1 つの JSON）。1 行の上限は [`MAX_LINE_BYTES`]（2 MiB + 16 KiB）。上限を超えた行は
 //! 改行まで読み捨て、その行にだけ `bad_request` を 1 回返す（[`crate::framing`]）。
 //!
 //! # 版
@@ -48,6 +48,9 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
+use serk_core::envelope::MAX_VAULT_METADATA_ENVELOPE_LEN;
+pub use serk_core::envelope::{envelope_len, max_plaintext_for_envelope};
+
 use crate::approval::{
     ApprovalChallenge, ApprovalProof, MAX_CHOICE_LEN, MAX_SIGNATURE_LEN, NONCE_LEN,
 };
@@ -67,7 +70,8 @@ pub const LINE_OVERHEAD: usize = 16 * 1024;
 ///
 /// 最大のエンベロープ（`decrypt` の要求と `encrypt` の応答）と、最大の平文の base64
 /// （`encrypt` の要求と `decrypt` の応答。エンベロープより短い）が 1 行に収まる大きさ。
-pub const MAX_LINE_BYTES: usize = MAX_ENVELOPE_LEN + LINE_OVERHEAD;
+pub const MAX_LINE_BYTES: usize = MAX_VAULT_METADATA_ENVELOPE_LEN + LINE_OVERHEAD;
+const MAX_ITEM_LINE_BYTES: usize = MAX_ENVELOPE_LEN + LINE_OVERHEAD;
 /// `vault_id`・`key_id` の上限（バイト）。
 pub const MAX_ID_LEN: usize = 128;
 /// `item_id` の上限（バイト）。
@@ -85,21 +89,6 @@ pub const MAX_FORGET_KEY_IDS: usize = 1024;
 /// base64（パディングあり）にしたときの長さ。
 pub const fn base64_len(n: usize) -> usize {
     n.div_ceil(3) * 4
-}
-
-/// エンベロープの、暗号文以外の部分の長さ（`v1:xchacha20poly1305:` と nonce の base64 と `:`）。
-const ENVELOPE_FIXED_LEN: usize = "v1:xchacha20poly1305:".len() + (24usize * 4).div_ceil(3) + 1;
-/// Poly1305 の認証タグの長さ。
-const TAG_LEN: usize = 16;
-
-/// 平文 `n` バイトを暗号化したエンベロープの長さ（暗号文は URL セーフ・パディングなしの base64）。
-pub const fn envelope_len(n: usize) -> usize {
-    ENVELOPE_FIXED_LEN + ((n + TAG_LEN) * 4).div_ceil(3)
-}
-
-/// エンベロープが `max` バイトに収まる、最大の平文の長さ。
-pub const fn max_plaintext_for_envelope(max: usize) -> usize {
-    (max - ENVELOPE_FIXED_LEN) * 3 / 4 - TAG_LEN
 }
 
 /// 承認を求める操作の種別。承認ダイアログに表示する。
@@ -129,15 +118,28 @@ pub enum RecordKind {
     #[default]
     Item,
     History,
+    VaultMetadata,
 }
 
 impl RecordKind {
+    pub const fn max_envelope_len(self) -> usize {
+        match self {
+            Self::VaultMetadata => MAX_VAULT_METADATA_ENVELOPE_LEN,
+            Self::Item | Self::History => MAX_ENVELOPE_LEN,
+        }
+    }
+
+    pub const fn max_plaintext_len(self) -> usize {
+        max_plaintext_for_envelope(self.max_envelope_len())
+    }
+
     /// 暗号化と復号に使う AAD。現行のアイテムも履歴も版番号を含める
     /// （ADR 0006 / 0008、serk-core の `Aad::item` / `Aad::revision`）。
     pub fn aad(self, vault_id: &str, item_id: &str, revision: u64) -> serk_core::Aad {
         match self {
             RecordKind::Item => serk_core::Aad::item(vault_id, item_id, revision),
             RecordKind::History => serk_core::Aad::revision(vault_id, item_id, revision),
+            RecordKind::VaultMetadata => serk_core::Aad::vault_metadata(vault_id),
         }
     }
 
@@ -145,6 +147,7 @@ impl RecordKind {
         match self {
             RecordKind::Item => "アイテム",
             RecordKind::History => "アイテムの履歴",
+            RecordKind::VaultMetadata => "メタデータ",
         }
     }
 }
@@ -304,6 +307,11 @@ pub enum Command {
         policy: String,
         version: Option<u64>,
     },
+    /// 指定された Vault を、現在のポリシーの上で都度承認にする（サービスモードだけ）。
+    SetPolicyFromMarks {
+        account_tag: String,
+        vaults: Vec<ExtensionVaultRef>,
+    },
     /// ブラウザ拡張のための状態（サービスモードだけ。ADR 0014 の 6）：ロックしているか、ロックと解錠の
     /// 世代、ポリシーの版、拡張に出す Vault の ID。承認は求めない（秘密の値を含まない）。
     ExtensionStatus,
@@ -339,6 +347,8 @@ pub struct ExtensionVaultRef {
 
 /// `set_policy` の本文の上限（バイト）。
 pub const MAX_POLICY_LEN: usize = 64 * 1024;
+/// 1 回の承認画面で全件を表示できる Vault 数。
+pub const MAX_POLICY_MARK_VAULTS: usize = 20;
 /// `set_policy` の版番号の上限（JSON の数として、どの実装でも正確に読める範囲）。
 pub const MAX_POLICY_VERSION: u64 = (1 << 53) - 1;
 
@@ -485,6 +495,8 @@ struct RawRequest<'a> {
     policy: Option<String>,
     #[serde(default)]
     policy_version: Option<u64>,
+    #[serde(default)]
+    account_tag: Option<String>,
     #[serde(default)]
     recipient: Option<String>,
     #[serde(default)]
@@ -958,6 +970,20 @@ pub fn parse_request_version(line: &[u8], version: u32) -> Result<Request, Respo
         ),
     };
     let command = Command::from_raw(raw).map_err(|m| bad(id, &format!("invalid request: {m}")))?;
+    if text.len() > MAX_ITEM_LINE_BYTES
+        && !matches!(
+            command,
+            Command::Encrypt {
+                record_kind: RecordKind::VaultMetadata,
+                ..
+            } | Command::Decrypt {
+                record_kind: RecordKind::VaultMetadata,
+                ..
+            }
+        )
+    {
+        return Err(bad(id, "line too long"));
+    }
     command
         .validate()
         .map_err(|m| bad(id, &format!("invalid request: {m}")))?;
@@ -1034,6 +1060,10 @@ impl Command {
                         })?
                 },
                 request_nonce: required(r.request_nonce, "request_nonce")?,
+                vaults: required(r.vaults, "vaults")?,
+            },
+            "set_policy_from_marks" => Command::SetPolicyFromMarks {
+                account_tag: required(r.account_tag, "account_tag")?,
                 vaults: required(r.vaults, "vaults")?,
             },
             "set_policy" => Command::SetPolicy {
@@ -1140,6 +1170,41 @@ impl Command {
                 }
                 Ok(())
             }
+            Command::SetPolicyFromMarks {
+                account_tag,
+                vaults,
+            } => {
+                if account_tag.len() != 12
+                    || !account_tag
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err("account_tag must be 12 lowercase hex digits".into());
+                }
+                if vaults.is_empty() || vaults.len() > MAX_POLICY_MARK_VAULTS {
+                    return Err(format!(
+                        "vaults must have 1-{MAX_POLICY_MARK_VAULTS} entries"
+                    ));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for v in vaults {
+                    check_id("vaults.vault_id", &v.vault_id)?;
+                    if !v
+                        .vault_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    {
+                        return Err("invalid server vault_id".into());
+                    }
+                    if !(1..=MAX_POLICY_VERSION).contains(&v.generation)
+                        || !(1..=MAX_POLICY_VERSION).contains(&v.key_epoch)
+                        || !seen.insert(v.vault_id.as_str())
+                    {
+                        return Err("vaults must have unique IDs and valid generations".into());
+                    }
+                }
+                Ok(())
+            }
             Command::SetPolicy { policy, version } => {
                 if policy.is_empty() || policy.len() > MAX_POLICY_LEN {
                     return Err(format!("policy must be 1-{MAX_POLICY_LEN} bytes"));
@@ -1226,30 +1291,32 @@ impl Command {
             Command::Decrypt {
                 key_id,
                 item_id,
+                record_kind,
+                revision,
                 envelope,
                 ctx,
-                ..
             } => {
                 check_id("key_id", key_id)?;
-                check_item_id(item_id)?;
-                if envelope.is_empty() || envelope.len() > MAX_ENVELOPE_LEN {
-                    return Err(format!("envelope must be 1-{MAX_ENVELOPE_LEN} bytes"));
+                check_crypto_target(*record_kind, item_id, *revision)?;
+                let max = record_kind.max_envelope_len();
+                if envelope.is_empty() || envelope.len() > max {
+                    return Err(format!("envelope must be 1-{max} bytes"));
                 }
                 check_ctx(ctx)
             }
             Command::Encrypt {
                 key_id,
                 item_id,
+                record_kind,
+                revision,
                 plaintext,
                 ctx,
-                ..
             } => {
                 check_id("key_id", key_id)?;
-                check_item_id(item_id)?;
-                if plaintext.expose().len() > base64_len(MAX_PLAINTEXT_LEN) {
-                    return Err(format!(
-                        "plaintext must be base64 of at most {MAX_PLAINTEXT_LEN} bytes"
-                    ));
+                check_crypto_target(*record_kind, item_id, *revision)?;
+                let max = record_kind.max_plaintext_len();
+                if plaintext.expose().len() > base64_len(max) {
+                    return Err(format!("plaintext must be base64 of at most {max} bytes"));
                 }
                 check_ctx(ctx)
             }
@@ -1300,6 +1367,18 @@ fn check_item_id(s: &str) -> Result<(), String> {
         ))
     } else {
         Ok(())
+    }
+}
+
+fn check_crypto_target(kind: RecordKind, item_id: &str, revision: u64) -> Result<(), String> {
+    if kind == RecordKind::VaultMetadata {
+        if item_id.is_empty() && revision == 0 {
+            Ok(())
+        } else {
+            Err("vault_metadata requires an empty item_id and revision 0".to_owned())
+        }
+    } else {
+        check_item_id(item_id)
     }
 }
 

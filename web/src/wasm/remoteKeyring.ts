@@ -260,6 +260,17 @@ export class RemoteKeyring {
     return this.call("wrap_account_key_with_prf", [prf, secretKey, credentialId], [prf.buffer, secretKey.buffer]);
   }
 
+  unlockAccountKeyWithRecovery(recoveryKey: Uint8Array, secretKey: Uint8Array,
+    recoveryKeyId: string, accountKeyId: string, wrapped: string): Promise<void> {
+    return this.call("unlock_account_key_with_recovery",
+      [recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped], [recoveryKey.buffer, secretKey.buffer]);
+  }
+
+  wrapAccountKeyWithRecovery(recoveryKey: Uint8Array, secretKey: Uint8Array, recoveryKeyId: string): Promise<string> {
+    return this.call("wrap_account_key_with_recovery",
+      [recoveryKey, secretKey, recoveryKeyId], [recoveryKey.buffer, secretKey.buffer]);
+  }
+
   /** 開いてある Account Key の ID（版 1 の鍵束では `null`）。 */
   accountKeyId(): Promise<string | null> {
     return this.call("account_key_id");

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { AccountConfirmation } from "@web/vault/accountRecords";
+import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
 import type { LoginRequest, MatchView, Request, Response, View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
@@ -22,6 +22,7 @@ export function App({ bridge }: { bridge: Bridge }) {
   // 承認を待つあいだの読み直しを続けてよいか。応答が返ったら、表示を変える前に同じ処理の中で偽にし、
   // あとから届いた読み直しの古い応答（ロック中・指紋あり）で上書きしない（#135）
   const pollingAgent = useRef(false);
+  const [acknowledgedRecovery, setAcknowledgedRecovery] = useState<ReadonlySet<string>>(() => new Set());
   const sendFull = useCallback(
     async (req: Request): Promise<Response | null> => {
       setBusy(true);
@@ -30,6 +31,9 @@ export function App({ bridge }: { bridge: Bridge }) {
       try {
         const res = await bridge.send(req);
         if (req.type === "unlockAgent") pollingAgent.current = false;
+        if (res.ok && res.acknowledgedRecoveryNotice && req.type === "acknowledgeRecoveryNotice") {
+          setAcknowledgedRecovery((ids) => new Set(ids).add(req.id));
+        }
         setView(res.view);
         if (!res.ok) setError(res.error);
         else if (res.message) setMessage(res.message);
@@ -156,17 +160,7 @@ export function App({ bridge }: { bridge: Bridge }) {
   };
 
   let body: ReactNode;
-  if (view.accountConfirm) {
-    // パスワードでも、パスキーの承認や復旧コードでも、ログインのあとに確かめを待つ（答えは service worker が受ける）。
-    body = (
-      <AccountConfirm
-        title={view.accountConfirm.title}
-        kind={view.accountConfirm.kind}
-        busy={busy}
-        onAnswer={(answer) => void send({ type: "confirmAccount", answer })}
-      />
-    );
-  } else if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
+  if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
     body = (
       <LoginForm
         view={view}
@@ -230,8 +224,22 @@ export function App({ bridge }: { bridge: Bridge }) {
     );
   }
 
+  const recovery = view.recoveryNotice;
   return (
     <Shell>
+      {recovery && !acknowledgedRecovery.has(recovery.id) && (
+        <div className="mb-2 rounded bg-amber-50 p-2 text-sm text-amber-900">
+          <p role="status">{recovery.text}</p>
+          <button
+            type="button"
+            className={`${subtle} mt-2`}
+            disabled={busy}
+            onClick={() => void send({ type: "acknowledgeRecoveryNotice", id: recovery.id })}
+          >
+            既読にする
+          </button>
+        </div>
+      )}
       {view.notices.map((n) => (
         <p key={n} className="mb-2 rounded bg-amber-50 p-2 text-sm text-amber-900" role="status">
           {n}
@@ -246,6 +254,16 @@ export function App({ bridge }: { bridge: Bridge }) {
         <p className="mb-2 rounded bg-amber-50 p-2 text-sm text-amber-900" role="status">
           {message}
         </p>
+      )}
+      {view.accountChanged && (
+        // パスワードでも、パスキーの承認や復旧コードでも、ログインのあとに止めたら出す（ADR 0016 の 3-3）。
+        <div className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800" role="alert">
+          <p className="mb-1 font-semibold">{view.accountChanged.email}</p>
+          <p className="mb-2">{ACCOUNT_CHANGED}</p>
+          <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "forgetChangedAccount", previousId: view.accountChanged!.previousId })}>
+            この端末から削除
+          </button>
+        </div>
       )}
       {body}
       {view.agent === null && !busy && (
@@ -275,29 +293,6 @@ export function App({ bridge }: { bridge: Bridge }) {
         </details>
       )}
     </Shell>
-  );
-}
-
-/** 確かめで続けるボタンの名前（WebUI と同じ）。 */
-const CONFIRM_ACTIONS: Record<AccountConfirmation, string> = {
-  rebuild: "続ける",
-  newAccount: "続ける",
-  changed: "別のアカウントとして使う",
-};
-
-function AccountConfirm(props: { title: string; kind: AccountConfirmation; busy: boolean; onAnswer: (ok: boolean) => void }) {
-  return (
-    <div role="alertdialog" aria-label={props.title}>
-      <p className="mb-3 text-sm font-semibold">{props.title}</p>
-      <div className="flex gap-2">
-        <button type="button" className={button} disabled={props.busy} onClick={() => props.onAnswer(true)}>
-          {CONFIRM_ACTIONS[props.kind]}
-        </button>
-        <button type="button" className={subtle} disabled={props.busy} onClick={() => props.onAnswer(false)}>
-          キャンセル
-        </button>
-      </div>
-    </div>
   );
 }
 

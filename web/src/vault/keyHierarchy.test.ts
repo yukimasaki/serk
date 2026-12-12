@@ -314,8 +314,7 @@ describe("鍵の階層の版 2 のパスワードの変更", () => {
   it("Vault のラップを送らず、新しい Master Key で包んだ Account Key を送り、新しいパスワードで開ける", async () => {
     const { secretKey, vaultId, itemId, accountKeyId } = await v2Account();
     server.accountApi = true;
-    const accept = async () => true;
-    const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, undefined, undefined, undefined, accept);
+    const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
     const before = server.vaults.get(vaultId)!.wrapped_key;
     await session.changePassword(PASSWORD, secretKey, NEW_PASSWORD);
     const sent = posts("/account/password");
@@ -337,7 +336,7 @@ describe("鍵の階層の版 2 のパスワードの変更", () => {
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
     // 別の端末も新しいパスワードで開ける
     await session.logout();
-    const other = await VaultSession.login(new ApiClient(), EMAIL, NEW_PASSWORD, secretKey, undefined, undefined, undefined, accept);
+    const other = await VaultSession.login(new ApiClient(), EMAIL, NEW_PASSWORD, secretKey);
     expect(other.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
 });

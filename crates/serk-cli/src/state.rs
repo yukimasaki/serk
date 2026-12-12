@@ -152,6 +152,11 @@ impl Home {
                     .discarded_account_key_ids
                     .extend(disk.discarded_account_key_ids);
             }
+            // 知らせた時刻はアカウントの ID ごとなので、ほかのアカウントでログインし直しても残す。
+            for (id, at) in disk.recovery_notified {
+                let mine = account.recovery_notified.entry(id).or_insert(at);
+                *mine = (*mine).max(at);
+            }
         }
         self.write(ACCOUNT, &account)
     }
@@ -514,7 +519,7 @@ fn default_true() -> bool {
 }
 
 /// エージェント連携の設定。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConfig {
     /// NTFS 上に置いたブリッジ（`serk-wsl-bridge.exe`）の、WSL から見たパス。
     pub bridge: PathBuf,
@@ -698,6 +703,10 @@ pub struct Account {
     /// 消さない。ID は秘密ではない。
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub discarded_account_key_ids: BTreeSet<String>,
+    /// この端末で知らせた、復旧キーでの再設定の時刻（`GET /account` の `recovery_used_at`、ADR 0018 の 6）。
+    /// アカウントの ID ごと。同じ知らせを繰り返さない。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recovery_notified: BTreeMap<String, i64>,
 }
 
 /// [`Account::discarded_account_key_ids`] の数の上限。作り直し 1 回で多くて 2 つ増える。超えるときは古いものを
@@ -710,6 +719,12 @@ pub const MAX_DISCARDED_ACCOUNT_KEYS: usize = 4096;
 /// 毎回の承認になる、このアカウントの Vault を控えておき、サービスの版番号と今の印に照らす。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyMarks {
+    /// 対象 Vault の強化だけを確認した控え。ほかの Vault のポリシーは分からない。
+    #[serde(default)]
+    pub partial: bool,
+    /// 個別設定を持たず、既定の都度承認を継承していることをサービスが確認した Vault。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inherited_prompt: BTreeSet<String>,
     /// サービスが適用した版番号。
     pub version: u64,
     /// このアカウントの Vault のうち、ポリシーの `vaults` で毎回の承認（`require_prompt_every_time: true`）に

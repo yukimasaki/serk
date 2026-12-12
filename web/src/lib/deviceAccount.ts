@@ -168,6 +168,25 @@ export function forgetDeviceAccount(email: string): Promise<"removed" | "changed
   return exclusive(() => forgetNow(email), "failed");
 }
 
+/**
+ * `still()` が真のときだけ、この端末の保存を消す（`forgetDeviceAccount` と同じ）。`still()` はロックを取ったあとに
+ * 呼ぶので、照らしてから消すまでのあいだに、ほかのタブが保存し直すことは無い。偽なら消さずに `skipped`。
+ */
+export function forgetDeviceAccountIf(
+  email: string,
+  still: () => boolean,
+): Promise<"removed" | "changed" | "skipped" | "failed"> {
+  return exclusive(() => {
+    let ok: boolean;
+    try {
+      ok = still();
+    } catch {
+      return "failed" as const;
+    }
+    return ok ? forgetNow(email) : ("skipped" as const);
+  }, "failed");
+}
+
 function forgetNow(email: string): "removed" | "changed" | "failed" {
   try {
     const s = storage();
