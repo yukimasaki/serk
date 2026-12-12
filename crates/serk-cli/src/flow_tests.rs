@@ -1642,7 +1642,7 @@ fn unlock_falls_back_to_the_cache_when_offline() {
     f.home.save_account(&account).unwrap();
     f.reload();
     // ロックした状態から（鍵束の Master Key だけを消す。Secret Key は残す）。
-    crate::keyring::remove(&crate::keyring::name(&f.account.tag, "master-key")).unwrap();
+    crate::keyring::remove_master(&f.home, &f.account.tag).unwrap();
     let ctx = f.ctx(Scripted::new(&[PASSWORD]));
     session::unlock(&ctx, 300, false).unwrap();
     let mut offline = f.ctx(Scripted::new(&[]));
@@ -1723,7 +1723,7 @@ fn unlock_gives_up_a_hanging_sync_within_the_budget() {
     account.server = url;
     f.home.save_account(&account).unwrap();
     f.reload();
-    crate::keyring::remove(&crate::keyring::name(&f.account.tag, "master-key")).unwrap();
+    crate::keyring::remove_master(&f.home, &f.account.tag).unwrap();
 
     let started = std::time::Instant::now();
     session::unlock(&f.ctx(Scripted::new(&[PASSWORD])), 300, false).unwrap();
