@@ -8,6 +8,7 @@ import { ClipboardNotice } from "./ui/ClipboardNotice";
 import { discardEmergencyKits } from "./ui/EmergencyKit";
 import { ForgotPassword } from "./ui/ForgotPassword";
 import { LocalPairingScreen } from "./ui/LocalPairingScreen";
+import { LocalTransferScreen } from "./ui/LocalTransferScreen";
 import { RecoveryFlow } from "./ui/RecoveryFlow";
 import { VaultScreen } from "./ui/VaultScreen";
 import { ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, type VaultSession } from "./vault/session";
@@ -154,6 +155,13 @@ function SignedIn({
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const { autoLockMinutes } = useSettings();
   const [pairing, setPairing] = useState(() => new URLSearchParams(window.location.search).has("pair-local"));
+  const [vaultDeposit, setVaultDeposit] = useState(() => new URLSearchParams(window.location.search).get("local-transfer"));
+  const closeVaultDeposit = () => {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("local-transfer");
+    window.history.replaceState(window.history.state, "", url);
+    setVaultDeposit(null);
+  };
   const closePairing = () => {
     const url = new URL(window.location.href);
     url.searchParams.delete("pair-local");
@@ -203,6 +211,9 @@ function SignedIn({
   }
   if (pairing) {
     return <LocalPairingScreen session={session} onClose={closePairing} replace={new URLSearchParams(window.location.search).get("pair-local") === "replace"} />;
+  }
+  if (vaultDeposit !== null) {
+    return <LocalTransferScreen session={session} requestId={vaultDeposit} onClose={closeVaultDeposit} />;
   }
   return (
     <VaultScreen

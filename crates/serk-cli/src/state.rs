@@ -691,6 +691,12 @@ pub struct StoredVault {
     /// `version` で比べる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<String>,
+    /// 鍵を預けた時点の名前と高機密の印を封印済みの一覧で確認できない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metadata_unverified: bool,
+    /// WebUI から預けた鍵は Chrome 拡張の解錠用の名前空間と分ける。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web_deposited: bool,
     /// 預託時に検証した公開鍵ラップの識別情報と暗号文のダイジェスト。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_wrap: Option<String>,
@@ -744,12 +750,26 @@ impl StoredVault {
             key_epoch: v.key_epoch,
             version: v.version,
             metadata: Some(metadata_digest(&v.encrypted_metadata)),
+            metadata_unverified: false,
+            web_deposited: false,
             public_wrap: public_wrap_digest(v),
             creator_checkpoint: v
                 .creator_registry
                 .as_ref()
                 .and_then(|registry| registry.checkpoint().ok()),
         }
+    }
+
+    pub fn without_verified_metadata(v: &CachedVault) -> Self {
+        Self {
+            metadata_unverified: true,
+            web_deposited: true,
+            ..Self::of(v)
+        }
+    }
+
+    pub fn has_confirmed_metadata(&self, v: &CachedVault) -> bool {
+        !self.metadata_unverified && self.matches(v)
     }
 
     /// 預けた鍵が、この Vault の今の鍵か（作り直されておらず、ローテーションもされていない）。
@@ -1537,6 +1557,8 @@ mod tests {
                     key_epoch: 1,
                     version,
                     metadata: None,
+                    metadata_unverified: false,
+                    web_deposited: false,
                     public_wrap: None,
                     creator_checkpoint: None,
                 },

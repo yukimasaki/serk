@@ -189,6 +189,22 @@ WSL2 から使うとき、鍵を預ける Windows の常駐エージェントを
 
 管理者が MSI だけを入れる場合は、`msiexec /i serk-<版>-x64.msi` のあとで、各利用者が自分のアカウントのまま管理者として `"C:\Program Files\serk\serk-win-agent.exe" enroll` を流します（UAC がもう 1 回出ます）。
 
+### WebUI から Vault の鍵を預ける
+
+WSL2 で Windows サービスを使い、WebUI と CLI で同じサーバ・版 2 のアカウントに
+ログインしておきます。CLI のログインには `serk login --approval` を使えます。
+
+1. 初回だけ `serk agent pair-web` を実行します。表示されたサーバの WebUI を解錠し、
+   そこで生成したペアリングコードを CLI の入力欄に貼り付けます。Windows Hello で登録を
+   承認したあと、CLI に表示された登録確認コードを WebUI に入力して［登録を保存］を押します。
+2. `serk agent deposit-vault <Vault ID>` を実行し、表示された WebUI で対象を確認して
+   ［鍵を預ける］を押します。Windows Hello で承認すると、その Vault を CLI で使えます。
+
+ペアリングコードは初回登録に使います。登録画面を閉じた場合は、同じブラウザから同じ
+コードで再開できます。サービスはすでに登録されたペアリングを維持します。
+各 Vault の預託では、サーバが認証済みの要求と対象サービスに封じた応答を一時的に中継します。
+対称ラップの Vault Key を対象とし、WebUI から預けた鍵は CLI で使えます。
+
 ### 上げる
 
 新しい版の `serk-setup-<版>.exe` を流します。サービスを止めて実行ファイルを置き換え、起動し直します。登録と預けた鍵は残ります。

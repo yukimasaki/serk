@@ -1,3 +1,4 @@
+import { createHash, createHmac, generateKeyPairSync } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { utf8 } from "../lib/encoding";
 import { KdfUnavailableError, generate_secret_key } from "./index";
@@ -82,6 +83,62 @@ describe("KeyringClient", () => {
 
     keyring.free();
     await expect(keyring.openVault("v1", 1, wrapped)).rejects.toThrow();
+  });
+
+  it("同じ Windows サービスに登録した鍵束だけが Vault Key を封じられる", async () => {
+    const client = new KeyringClient(inProcessTransport());
+    const keyring = await client.derive(utf8("pw"), generate_secret_key(), KDF, new Uint8Array(16));
+    const accountKeyId = await keyring.createAccountKey();
+    await keyring.commitAccountKey(accountKeyId);
+    const { wrapped } = await keyring.createVaultKey("v1");
+    const origin = "https://example.com";
+    const accountId = Buffer.alloc(16, 17).toString("base64url");
+    const { code, sealed } = await keyring.prepareLocalPairing(origin, accountId);
+    expect(await keyring.resumeLocalPairing(origin, accountId, sealed)).toBe(code);
+    const shared = Buffer.from(code, "base64url");
+    const authenticate = (domain: string, body: unknown) => {
+      const content = Buffer.from(JSON.stringify(body));
+      const length = Buffer.alloc(8);
+      length.writeBigUInt64BE(BigInt(content.length));
+      return createHmac("sha256", shared).update(domain).update(length).update(content).digest("base64url");
+    };
+    try {
+      const pairingSlot = createHash("sha256").update(JSON.stringify([origin, accountId])).digest("base64url");
+      const receipt = authenticate("serk/v1/web-local-paired\0", pairingSlot);
+      // 確認値は slot の JSON 表記ではなく、サービスと共通の base64url のバイト列を認証する。
+      const bytes = Buffer.from(pairingSlot);
+      const length = Buffer.alloc(8);
+      length.writeBigUInt64BE(BigInt(bytes.length));
+      const confirmed = createHmac("sha256", shared).update("serk/v1/web-local-paired\0").update(length).update(bytes).digest("base64url");
+      await expect(keyring.verifyLocalPairing(origin, accountId, sealed, receipt)).rejects.toThrow();
+      await expect(keyring.verifyLocalPairing(origin, accountId, sealed, confirmed)).resolves.toBeUndefined();
+      const scope = {
+        origin, account_id: accountId, account_key_id: accountKeyId,
+        subject: { purpose: "vault_key", vault_id: "v1", generation: 1, key_epoch: 1 },
+      };
+      const { publicKey } = generateKeyPairSync("x25519");
+      const request = {
+        scope,
+        service_id: authenticate("serk/v1/web-local-service\0", [origin, accountId]),
+        request_id: Buffer.alloc(16, 23).toString("base64url"),
+        expires_at_ms: Date.now() + 60_000,
+        recipient: publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("base64url"),
+      };
+      const offer = JSON.stringify({ request, authentication: authenticate("serk/v1/web-local-request\0", request) });
+      const expected = JSON.stringify(scope);
+
+      await expect(keyring.verifyLocalOffer(offer, expected, sealed)).resolves.toBeUndefined();
+      const reply = JSON.parse(await keyring.sealLocalVault(offer, expected, sealed, wrapped)) as { ciphertext: string; authentication: string };
+      expect(reply.ciphertext).toHaveLength(64);
+      expect(reply.authentication).toHaveLength(43);
+      await expect(keyring.sealLocalVault(offer, expected, sealed, "v1:hpke:opaque")).rejects.toThrow();
+      await expect(keyring.sealLocalCheckpoint(offer, expected, sealed, "{}")).rejects.toThrow();
+      const wrongPair = await keyring.prepareLocalPairing(origin, accountId);
+      await expect(keyring.sealLocalVault(offer, expected, wrongPair.sealed, wrapped)).rejects.toThrow();
+    } finally {
+      shared.fill(0);
+      keyring.free();
+    }
   });
 
   it("Worker を使える環境では、鍵束を Worker の中に置く", async () => {

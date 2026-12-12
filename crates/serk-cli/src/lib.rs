@@ -272,6 +272,11 @@ pub enum AgentCommand {
         #[arg(long)]
         replace: bool,
     },
+    /// WebUI で開いた Vault の鍵をこの Windows サービスに預ける。
+    DepositVault {
+        /// WebUI で預ける Vault の ID。
+        vault_id: String,
+    },
     /// エージェントが動いているかを確かめる。
     Ping,
     /// エージェントの状態を表示する。
@@ -795,6 +800,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Agent(AgentCommand::PairWeb { replace }) => {
             local_transfer::pair_web(&ctx, replace)?
         }
+        Command::Agent(AgentCommand::DepositVault { vault_id }) => {
+            local_transfer::deposit_vault(&ctx, &vault_id)?
+        }
         Command::Agent(AgentCommand::Forget { tag, user_mode }) => {
             session::agent_forget(&ctx, tag.as_deref(), user_mode)?
         }
@@ -833,6 +841,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             &ctx,
             match a {
                 AgentCommand::PairWeb { .. } => "pair-web",
+                AgentCommand::DepositVault { .. } => "deposit-vault",
                 AgentCommand::Ping => "ping",
                 AgentCommand::Status => "status",
                 AgentCommand::ApprovePolicy => "approve-policy",

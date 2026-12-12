@@ -2683,6 +2683,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "url",
+ "wasm-bindgen-test",
  "x25519-dalek",
  "zeroize",
 ]

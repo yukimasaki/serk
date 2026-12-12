@@ -3,27 +3,44 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serk_core::local_transfer::{PairingKey, Pending, Reply, Scope, Subject as TransferSubject};
+use zeroize::Zeroizing;
 
 use super::{
-    ApprovalProof, ConfirmText, ErrorCode, Platform, Response, Service, Subject, bad,
+    ApprovalProof, ConfirmText, ErrorCode, Platform, Response, Service, Subject, SymmetricKey, bad,
     decode_secret, engine_err, lock_ignoring_poison, platform_err,
 };
 use crate::protocol::SecretString;
+use crate::sealed::SealedFile;
 
 const MAX_PENDING_TRANSFERS: usize = 16;
 
 #[derive(Default)]
-pub(super) struct LocalTransfers(HashMap<String, Transfer>, HashMap<String, (Scope, u64)>);
+pub(super) struct LocalTransfers {
+    pending: HashMap<String, Transfer>,
+    completed_checkpoints: HashMap<String, (Scope, u64)>,
+    approved_vaults: HashMap<String, ApprovedDeposit>,
+}
+struct ApprovedDeposit {
+    tag: String,
+    scope: Scope,
+    generation: u64,
+    lock_epoch: u64,
+    expires_at_ms: u64,
+    plaintext: Zeroizing<Vec<u8>>,
+}
 
 impl LocalTransfers {
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.pending.clear();
+        self.approved_vaults.clear();
     }
 
     pub(super) fn purge(&mut self) {
         let now = now_ms();
-        self.0
+        self.pending
             .retain(|_, transfer| transfer.pending.offer().request.expires_at_ms > now);
+        self.approved_vaults
+            .retain(|_, transfer| transfer.expires_at_ms > now);
     }
 }
 
@@ -129,7 +146,12 @@ impl<P: Platform> Service<P> {
                 if let Err(err) = self.platform.save_web_pairing(&slot, &pairing) {
                     return platform_err(id, err);
                 }
-                transfers.0.retain(|_, transfer| {
+                transfers.approved_vaults.retain(|_, transfer| {
+                    transfer.scope.origin != origin
+                        || transfer.scope.account_id != account_id
+                        || transfer.tag != account_tag
+                });
+                transfers.pending.retain(|_, transfer| {
                     let scope = &transfer.pending.offer().request.scope;
                     scope.origin != origin
                         || scope.account_id != account_id
@@ -146,11 +168,17 @@ impl<P: Platform> Service<P> {
         id: Option<u64>,
         scope: Scope,
         account_tag: String,
+        vault_deposit: bool,
     ) -> Response {
         let Some(signed) = self.signed() else {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
         };
-        if !scope.subject.is_creator_transfer() {
+        let supported = if vault_deposit {
+            matches!(scope.subject, TransferSubject::VaultKey { .. })
+        } else {
+            scope.subject.is_creator_transfer()
+        };
+        if !supported {
             return Response::err(
                 id,
                 ErrorCode::Unsupported,
@@ -189,11 +217,20 @@ impl<P: Platform> Service<P> {
         };
         let mut transfers = lock_ignoring_poison(&signed.local_transfers);
         let now = now_ms();
-        transfers.0.retain(|_, v| {
+        transfers.pending.retain(|_, v| {
             v.lock_epoch == lock_epoch && v.pending.offer().request.expires_at_ms > now
         });
-        transfers.1.retain(|_, (_, expiry)| *expiry > now);
-        if transfers.0.len() + transfers.1.len() >= MAX_PENDING_TRANSFERS {
+        transfers
+            .completed_checkpoints
+            .retain(|_, (_, expiry)| *expiry > now);
+        transfers.approved_vaults.retain(|_, transfer| {
+            transfer.expires_at_ms > now && transfer.lock_epoch == lock_epoch
+        });
+        if transfers.pending.len()
+            + transfers.completed_checkpoints.len()
+            + transfers.approved_vaults.len()
+            >= MAX_PENDING_TRANSFERS
+        {
             return bad(id, "too many transfer requests");
         }
         let pairing = match self.platform.load_web_pairing(&slot) {
@@ -212,7 +249,7 @@ impl<P: Platform> Service<P> {
             Err(_) => return bad(id, "could not start a local transfer"),
         };
         let offer = pending.offer().clone();
-        transfers.0.insert(
+        transfers.pending.insert(
             offer.request.request_id.clone(),
             Transfer {
                 pending,
@@ -234,7 +271,7 @@ impl<P: Platform> Service<P> {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
         };
         let transfers = lock_ignoring_poison(&signed.local_transfers);
-        let Some(transfer) = transfers.0.get(request_id) else {
+        let Some(transfer) = transfers.pending.get(request_id) else {
             return Response::err(id, ErrorCode::NotFound, "署名鍵の確認値の要求がありません");
         };
         let offer = transfer.pending.offer();
@@ -252,7 +289,7 @@ impl<P: Platform> Service<P> {
         self.signed().is_some_and(|signed| {
             let transfers = lock_ignoring_poison(&signed.local_transfers);
             transfers
-                .1
+                .completed_checkpoints
                 .get(request_id)
                 .is_some_and(|(completed, expiry)| completed == scope && *expiry > now_ms())
         })
@@ -271,10 +308,10 @@ impl<P: Platform> Service<P> {
         let mut transfers = lock_ignoring_poison(&signed.local_transfers);
         let now = now_ms();
         let lock_epoch = self.core().lock_epoch();
-        transfers.0.retain(|_, v| {
+        transfers.pending.retain(|_, v| {
             v.lock_epoch == lock_epoch && v.pending.offer().request.expires_at_ms > now
         });
-        let Some(transfer) = transfers.0.get(&reply.request_id) else {
+        let Some(transfer) = transfers.pending.get(&reply.request_id) else {
             return Response::err(id, ErrorCode::NotFound, "預託の要求がありません");
         };
         let request = &transfer.pending.offer().request;
@@ -301,22 +338,39 @@ impl<P: Platform> Service<P> {
         let Ok(binding) = serde_json::to_vec(&(request, reply, &transfer.account_tag)) else {
             return bad(id, "invalid transfer");
         };
-        let prompt = ConfirmText {
-            heading: if matches!(
-                request.scope.subject,
-                TransferSubject::CreatorRegistration { .. }
-            ) {
-                "Vault 作成用の公開鍵を登録しますか"
-            } else {
-                "署名鍵の確認値をこの端末に登録しますか"
+        let prompt = match &request.scope.subject {
+            TransferSubject::VaultKey {
+                vault_id,
+                key_epoch,
+                ..
+            } => ConfirmText {
+                heading: "Vault の鍵をこの端末に預けますか".to_owned(),
+                body: format!(
+                    "サーバ\n{}\n\nアカウント ID\n{}\n\nVault ID\n{vault_id}\n\n鍵の世代\n{key_epoch}",
+                    request.scope.origin, request.scope.account_id
+                ),
+                approve_label: "鍵を預ける".to_owned(),
+                timed_label: None,
+            },
+            TransferSubject::CreatorCheckpoint | TransferSubject::CreatorRegistration { .. } => {
+                ConfirmText {
+                    heading: if matches!(
+                        request.scope.subject,
+                        TransferSubject::CreatorRegistration { .. }
+                    ) {
+                        "Vault 作成用の公開鍵を登録しますか"
+                    } else {
+                        "署名鍵の確認値をこの端末に登録しますか"
+                    }
+                    .into(),
+                    body: format!(
+                        "サーバ\n{}\n\nアカウント ID\n{}",
+                        request.scope.origin, request.scope.account_id
+                    ),
+                    approve_label: "登録".into(),
+                    timed_label: None,
+                }
             }
-            .into(),
-            body: format!(
-                "サーバ\n{}\n\nアカウント ID\n{}",
-                request.scope.origin, request.scope.account_id
-            ),
-            approve_label: "登録".into(),
-            timed_label: None,
         };
         if let Err(response) = self.signed_gate(
             signed,
@@ -330,7 +384,7 @@ impl<P: Platform> Service<P> {
         ) {
             return response;
         }
-        let Some(transfer) = transfers.0.remove(&reply.request_id) else {
+        let Some(transfer) = transfers.pending.remove(&reply.request_id) else {
             return bad(id, "transfer already used");
         };
         let request = &transfer.pending.offer().request;
@@ -340,10 +394,24 @@ impl<P: Platform> Service<P> {
             Ok(plaintext) => plaintext,
             Err(_) => return Response::err(id, ErrorCode::Denied, "WebUI の応答を確認できません"),
         };
+        if matches!(scope.subject, TransferSubject::VaultKey { .. }) {
+            transfers.approved_vaults.insert(
+                reply.request_id.clone(),
+                ApprovedDeposit {
+                    tag: transfer.account_tag,
+                    scope,
+                    generation: transfer.generation,
+                    lock_epoch: transfer.lock_epoch,
+                    expires_at_ms: expiry,
+                    plaintext,
+                },
+            );
+            return Response::ok(id, serde_json::json!({"approved": true}));
+        }
         let result = self.install_local_transfer(id, &scope, transfer.generation, &plaintext);
         if result.body.is_ok() && scope.subject.is_creator_transfer() {
             transfers
-                .1
+                .completed_checkpoints
                 .insert(reply.request_id.clone(), (scope, expiry));
         }
         result
@@ -381,6 +449,73 @@ impl<P: Platform> Service<P> {
         match self.accept_creator_checkpoint(scope, session_generation, plaintext) {
             Ok(()) => Response::ok(id, serde_json::json!({"stored": true})),
             Err(err) => platform_err(id, err),
+        }
+    }
+    pub(super) fn local_transfer_commit(&self, id: Option<u64>, request_id: &str) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        };
+        let mut transfers = lock_ignoring_poison(&signed.local_transfers);
+        let Some(transfer) = transfers.approved_vaults.remove(request_id) else {
+            return Response::err(id, ErrorCode::NotFound, "承認済みの預託要求がありません");
+        };
+        if transfer.expires_at_ms <= now_ms() || self.core().lock_epoch() != transfer.lock_epoch {
+            return Response::err(
+                id,
+                ErrorCode::Denied,
+                "預託の承認が期限切れか、常駐エージェントがロックされました",
+            );
+        }
+        self.store_approved_vault_deposit(
+            id,
+            &transfer.scope,
+            &transfer.tag,
+            transfer.generation,
+            &transfer.plaintext,
+        )
+    }
+
+    fn store_approved_vault_deposit(
+        &self,
+        id: Option<u64>,
+        scope: &Scope,
+        account_tag: &str,
+        session_generation: u64,
+        plaintext: &[u8],
+    ) -> Response {
+        let TransferSubject::VaultKey {
+            vault_id,
+            generation,
+            key_epoch,
+        } = &scope.subject
+        else {
+            return Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "この登録の用途には対応していません",
+            );
+        };
+        let Ok(key) = SymmetricKey::from_slice(plaintext) else {
+            return bad(id, "invalid Vault Key");
+        };
+        let key_id = serk_core::local_transfer::web_vault_key_id(
+            account_tag,
+            vault_id,
+            *generation as i64,
+            *key_epoch as i64,
+        );
+        let mut save = |f: &SealedFile| self.platform.save_sealed(f).map_err(|e| e.message);
+        match self.core().store_key(
+            self.now(),
+            session_generation,
+            &key_id,
+            vault_id,
+            key,
+            true,
+            &mut save,
+        ) {
+            Ok(()) => Response::ok(id, serde_json::json!({"stored": true})),
+            Err(e) => engine_err(id, &e),
         }
     }
 }

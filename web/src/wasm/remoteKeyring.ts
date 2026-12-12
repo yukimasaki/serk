@@ -232,6 +232,10 @@ export class RemoteKeyring {
     return this.call("verify_local_offer", [offer, expected, sealed, Date.now()]);
   }
 
+  sealLocalVault(offer: string, expected: string, sealed: string, wrapped: string): Promise<string> {
+    return this.call("seal_local_vault", [offer, expected, sealed, wrapped, Date.now()]);
+  }
+
   prepareLocalCreatorRegistry(offer: string, scope: string, pairing: string, registry?: string, pin?: string): Promise<string> {
     return this.call("prepare_local_creator_registry", [offer, scope, pairing, registry, pin, Date.now()]);
   }

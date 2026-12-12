@@ -234,6 +234,10 @@ pub enum Command {
     Ping,
     /// ロック状態と、解錠の残り時間を返す。
     Status,
+    /// 解錠中に指定した鍵をすべて保持しているか返す。鍵や Vault のメタデータは返さない。
+    CheckKeys {
+        key_ids: Vec<String>,
+    },
     CreatorSetup {
         account: serk_core::vault_creation::CreatorServiceAccount,
     },
@@ -279,14 +283,14 @@ pub enum Command {
     LocalTransferBegin {
         scope: serk_core::local_transfer::Scope,
         account_tag: String,
+        vault_deposit: bool,
     },
     LocalTransferFinish {
         reply: serk_core::local_transfer::Reply,
         checkpoint_origin: Option<String>,
     },
-    /// 解錠中に指定した鍵をすべて保持しているか返す。鍵や Vault のメタデータは返さない。
-    CheckKeys {
-        key_ids: Vec<String>,
+    LocalTransferCommit {
+        request_id: String,
     },
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を DPAPI から取り出して解錠する。
     Unlock,
@@ -1152,9 +1156,10 @@ impl Command {
                 material: secret_from_raw(required(r.material, "material")?, "material")?,
                 replace: r.replace_web_pairing.unwrap_or(false),
             },
-            "local_transfer_begin" => Command::LocalTransferBegin {
+            "local_transfer_begin" | "local_vault_deposit_begin" => Command::LocalTransferBegin {
                 scope: required(r.transfer_scope, "transfer_scope")?,
                 account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
+                vault_deposit: r.cmd == "local_vault_deposit_begin",
             },
             "local_transfer_finish" => Command::LocalTransferFinish {
                 reply: required(r.transfer_reply, "transfer_reply")?,
@@ -1166,6 +1171,9 @@ impl Command {
             },
             "check_keys" => Command::CheckKeys {
                 key_ids: required(r.key_ids, "key_ids")?,
+            },
+            "local_transfer_commit" => Command::LocalTransferCommit {
+                request_id: required(r.request_nonce, "request_nonce")?,
             },
             "unlock" => Command::Unlock,
             "lock" => Command::Lock,
@@ -1252,6 +1260,7 @@ impl Command {
             | Command::Lock
             | Command::Shutdown
             | Command::ExtensionStatus => Ok(()),
+            Command::CheckKeys { key_ids } => check_key_ids(key_ids),
             Command::LocalCheckpointOffer { origin, request_id } => {
                 if origin.len() > 512 || request_id.len() != 22 {
                     return Err("invalid checkpoint request".into());
@@ -1315,11 +1324,14 @@ impl Command {
                 }
                 Ok(())
             }
-            Command::LocalTransferBegin { scope, account_tag } => {
+            Command::LocalTransferBegin {
+                scope, account_tag, ..
+            } => {
                 scope.validate().map_err(|_| "invalid transfer scope")?;
                 check_transfer_tag(account_tag)?;
                 Ok(())
             }
+            Command::LocalTransferCommit { request_id } => check_id("request_nonce", request_id),
             Command::LocalTransferFinish {
                 reply,
                 checkpoint_origin,
@@ -1341,7 +1353,6 @@ impl Command {
                 }
                 Ok(())
             }
-            Command::CheckKeys { key_ids } => check_key_ids(key_ids),
             Command::ExtensionUnlock {
                 request_nonce,
                 vaults,

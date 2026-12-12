@@ -305,6 +305,8 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_scope: Option<&'a serk_core::local_transfer::Scope>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_reply: Option<&'a serk_core::local_transfer::Reply>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_nonce: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_id: Option<&'a str>,
@@ -414,6 +416,7 @@ impl<'a> Req<'a> {
             vault_receipt: None,
             checkpoint_scope: None,
             transfer_scope: None,
+            transfer_reply: None,
             request_nonce: None,
             key_id: None,
             vault_id: None,
@@ -854,6 +857,23 @@ impl Link {
         scope: &serk_core::local_transfer::Scope,
         account_tag: &str,
     ) -> Result<serk_core::local_transfer::Offer, AgentError> {
+        self.begin_local_transfer("local_transfer_begin", scope, account_tag)
+    }
+
+    pub(crate) fn begin_local_vault_deposit(
+        &mut self,
+        scope: &serk_core::local_transfer::Scope,
+        account_tag: &str,
+    ) -> Result<serk_core::local_transfer::Offer, AgentError> {
+        self.begin_local_transfer("local_vault_deposit_begin", scope, account_tag)
+    }
+
+    fn begin_local_transfer(
+        &mut self,
+        command: &str,
+        scope: &serk_core::local_transfer::Scope,
+        account_tag: &str,
+    ) -> Result<serk_core::local_transfer::Offer, AgentError> {
         if !self.service {
             return Err(AgentError::NotEnrolled);
         }
@@ -861,7 +881,7 @@ impl Link {
         struct ResultBody {
             offer: serk_core::local_transfer::Offer,
         }
-        let mut req = Req::new("local_transfer_begin");
+        let mut req = Req::new(command);
         req.transfer_scope = Some(scope);
         req.transfer_account_tag = Some(account_tag);
         self.typed::<ResultBody>(req).map(|body| body.offer)
@@ -997,6 +1017,21 @@ impl Link {
         req.transfer_account_tag = Some(tag);
         req.material = Some(&material);
         self.typed::<Paired>(req).map(|paired| paired.receipt)
+    }
+
+    pub(crate) fn local_transfer_finish(
+        &mut self,
+        reply: &serk_core::local_transfer::Reply,
+    ) -> Result<(), AgentError> {
+        let mut req = Req::new("local_transfer_finish");
+        req.transfer_reply = Some(reply);
+        self.roundtrip(req).map(drop)
+    }
+
+    pub(crate) fn local_transfer_commit(&mut self, request_id: &str) -> Result<(), AgentError> {
+        let mut req = Req::new("local_transfer_commit");
+        req.request_nonce = Some(request_id);
+        self.roundtrip(req).map(drop)
     }
 
     /// 解錠中のエージェントが、指定した Vault Key のすべてを保持しているか確認する。

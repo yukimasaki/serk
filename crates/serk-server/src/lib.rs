@@ -44,6 +44,7 @@ pub struct AppState {
     pub verifier_layers: Arc<Vec<Argon2Cost>>,
     /// パスキーの RP（ADR 0015）。設定が無ければ `None`（パスキーを登録できない）。
     pub webauthn: Option<Arc<webauthn_rs::Webauthn>>,
+    pub(crate) local_transfer: Arc<api::local_transfer::Relay>,
 }
 
 impl AppState {
@@ -115,6 +116,7 @@ impl AppState {
             register_limiter: Arc::new(source::SourceLimiter::default()),
             verifier_layers: Arc::new(layers),
             webauthn,
+            local_transfer: Arc::default(),
         })
     }
 }

@@ -1,7 +1,7 @@
 import { localCheckpointTransport } from "../lib/creatorCheckpointTransfer";
 import {
   clearLegacyLocalPairing, legacyLocalPairing, readLocalPairing, readLocalPairingDraft, saveLocalPairing, saveLocalPairingDraft, readLocalPairingReplacement, saveLocalPairingReplacement,
-  type LocalTransferOffer, type LocalTransferScope,
+  type LocalTransferOffer, type LocalTransferScope, type LocalTransferSubject,
 } from "./localTransfer";
 /**
  * ログインしているあいだの、鍵・同期・暗号化・編集をまとめるセッション。
@@ -1803,6 +1803,66 @@ export class VaultSession {
       throw new UserError("鍵階層を版 2 にして Account Key のローテーションを完了してください。");
     }
     return { keyring: this.requireKeyring(), accountId: this.accountId, accountKeyId };
+  }
+
+  private async localTransferContext(subject: LocalTransferSubject): Promise<{
+    keyring: RemoteKeyring;
+    expected: LocalTransferScope;
+    sealed: string;
+  }> {
+    const { keyring, accountId, accountKeyId } = this.localTransferAccount();
+    const sealed = await this.currentLocalPairing(keyring, accountId, accountKeyId);
+    if (!sealed) throw new UserError("このブラウザを Windows サービスに登録してください。");
+    const expected = { origin: window.location.origin, account_id: accountId, account_key_id: accountKeyId, subject };
+    return { keyring, expected, sealed };
+  }
+
+  private async inspectLocalVaultTransfer(offer: LocalTransferOffer): Promise<{
+    keyring: RemoteKeyring;
+    expected: LocalTransferScope;
+    sealed: string;
+    vaultName: string;
+    wrapped: string;
+  }> {
+    const requested = offer.request.scope.subject;
+    if (requested.purpose !== "vault_key") throw new UserError("Vault の預託要求が必要です。");
+    const entry = this.vaults.get(requested.vault_id);
+    if (!entry?.meta) throw new UserError("指定した Vault を解錠してください。");
+    const vault = entry.server;
+    const subject = { purpose: "vault_key" as const, vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch };
+    const { keyring, expected, sealed } = await this.localTransferContext(subject);
+    if (vault.key_wrap_kind === "hpke" || vault.account_key_id !== expected.account_key_id || !vault.wrapped_key.startsWith("v1:xchacha20poly1305:")) {
+      throw new UserError("この Vault の鍵は WebUI から預けられません。");
+    }
+    if ((await this.useVault(vault.id)) !== keyring) throw new UserError("登録中に解錠状態か Vault が変更されました。");
+    await keyring.verifyLocalOffer(JSON.stringify(offer), JSON.stringify(expected), sealed);
+    if (keyring !== this.keyring || this.vaults.get(vault.id)?.server !== vault) throw new UserError("登録中に解錠状態か Vault が変更されました。");
+    return { keyring, expected, sealed, vaultName: entry.meta.name, wrapped: vault.wrapped_key };
+  }
+
+  async localVaultOffer(id: string): Promise<{ offer: LocalTransferOffer; vaultName: string }> {
+    if (!/^[A-Za-z0-9_-]{22}$/.test(id)) throw new UserError("預託要求が不正です。");
+    await this.sync();
+    if (this.getSnapshot().syncFailed) throw new UserError("同期に失敗しました。");
+    const offer = await this.api.request<LocalTransferOffer>("GET", `/local-transfer/${id}`);
+    if (offer.request.request_id !== id) throw new UserError("預託要求が一致しません。");
+    const { vaultName } = await this.inspectLocalVaultTransfer(offer);
+    return { offer, vaultName };
+  }
+
+  async submitLocalVault(offer: LocalTransferOffer): Promise<void> {
+    await this.sync();
+    if (this.getSnapshot().syncFailed) throw new UserError("同期に失敗しました。");
+    const { keyring, expected, sealed, wrapped } = await this.inspectLocalVaultTransfer(offer);
+    const reply = await keyring.sealLocalVault(JSON.stringify(offer), JSON.stringify(expected), sealed, wrapped);
+    if (keyring !== this.keyring) throw new UserError("登録中に解錠状態か Vault が変更されました。");
+    if (expected.subject.purpose !== "vault_key") throw new UserError("登録中に解錠状態か Vault が変更されました。");
+    const vault = this.vaults.get(expected.subject.vault_id)?.server;
+    if (!vault || vault.generation !== expected.subject.generation || vault.key_epoch !== expected.subject.key_epoch) {
+      throw new UserError("預託中に Vault の鍵が変更されました。");
+    }
+    const id = encodeURIComponent(offer.request.request_id);
+    await this.api.request<void>("POST", `/local-transfer/${id}/reply`, { body: JSON.parse(reply) as unknown });
   }
 
   /** アカウントの操作を始めてよいかを確かめる。 */

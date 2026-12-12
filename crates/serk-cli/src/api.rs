@@ -1113,6 +1113,36 @@ impl<'a> Authed<'a> {
         serde_json::from_slice(body).map_err(|_| ApiError::Malformed(what))
     }
 
+    pub(crate) fn relay_transfer(
+        &mut self,
+        offer: &serk_core::local_transfer::Offer,
+    ) -> ApiResult<()> {
+        let body = serde_json::to_vec(offer).map_err(|_| ApiError::Malformed("local transfer"))?;
+        self.send(Method::Post, "/local-transfer", None, Some(&body))
+            .map(drop)
+    }
+
+    pub(crate) fn poll_local_transfer(
+        &mut self,
+        id: &str,
+    ) -> ApiResult<Option<serk_core::local_transfer::Reply>> {
+        let (status, body, _) = self.send(
+            Method::Get,
+            &format!("/local-transfer/{id}/reply"),
+            None,
+            None,
+        )?;
+        if status == 202 {
+            return Ok(None);
+        }
+        Self::json(&body, "local transfer").map(Some)
+    }
+
+    pub(crate) fn remove_local_transfer(&mut self, id: &str) -> ApiResult<()> {
+        self.send(Method::Delete, &format!("/local-transfer/{id}"), None, None)
+            .map(drop)
+    }
+
     pub fn logout(&mut self) -> ApiResult<()> {
         self.send(Method::Post, "/auth/logout", None, None)?;
         Ok(())
