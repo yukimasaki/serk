@@ -3,10 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
-    # 文書だけの変更では流さない（runner を長く占めないため。#207）
-    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
   # 手で流す（self-hosted の runner の確かめなど）
   workflow_dispatch:
 
@@ -26,262 +23,258 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# !cancelled() で独立した検査を続け、必要な準備だけを outcome で確認する。
+# 検査の失敗はそのままジョブの結果に反映する。
 jobs:
   rust:
-    name: Rust（fmt・clippy・test・wasm32）
+    name: Rust（fmt・clippy・test・wasm32・MSRV・ライセンス）
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+      - name: 変更ファイルから検査を選ぶ
+        id: checks
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/ci-checks.py
       - uses: dtolnay/rust-toolchain@stable
+        id: stable
+        if: ${{ steps.checks.outputs.rust == 'true' || steps.checks.outputs.vectors == 'true' || steps.checks.outputs.licenses == 'true' }}
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !cancelled() && steps.stable.outcome == 'success' }}
+      # Cargo が lockfile を更新する可能性のある検査より先に、コミット済みの依存のライセンスを確認する。
+      - uses: taiki-e/install-action@v2
+        id: cargo-about
+        if: ${{ !cancelled() && steps.checks.outputs.licenses == 'true' && steps.stable.outcome == 'success' }}
+        with:
+          tool: cargo-about@0.9.3
+      - uses: oven-sh/setup-bun@v2
+        id: bun
+        if: ${{ !cancelled() && steps.checks.outputs.licenses == 'true' }}
+      - name: Bun の依存をインストール（web）
+        id: web-deps
+        if: ${{ !cancelled() && steps.bun.outcome == 'success' }}
+        working-directory: web
+        run: bun install --frozen-lockfile
+      - name: Bun の依存をインストール（extension）
+        id: extension-deps
+        if: ${{ !cancelled() && steps.bun.outcome == 'success' }}
+        working-directory: extension
+        run: bun install --frozen-lockfile
+      - name: 第三者ライセンスの検査
+        if: ${{ !cancelled() && steps.cargo-about.outcome == 'success' && steps.web-deps.outcome == 'success' && steps.extension-deps.outcome == 'success' }}
+        run: bun third-party/generate.mjs --check
       - name: cargo fmt --check
+        if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' && steps.stable.outcome == 'success' }}
         run: cargo fmt --all --check
       - name: cargo clippy
+        if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' && steps.stable.outcome == 'success' }}
         run: cargo clippy --all-targets -- -D warnings
-      - name: cargo test
+      - name: cargo test（workspace、ネイティブの golden vector を含む）
+        if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' && steps.stable.outcome == 'success' }}
         run: cargo test --workspace
+      - name: cargo test（serk-core、ネイティブの golden vector）
+        if: ${{ !cancelled() && steps.checks.outputs.vectors == 'true' && steps.stable.outcome == 'success' && steps.checks.outputs.rust != 'true' }}
+        run: cargo test -p serk-core
       - name: cargo check（wasm32）
+        if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' && steps.stable.outcome == 'success' }}
         run: cargo check -p serk-wasm --target wasm32-unknown-unknown
       - name: Cargo.lock の wasm-bindgen のバージョンを読む
-        id: wasm-bindgen
+        id: wasm-bindgen-version
+        if: ${{ !cancelled() && (steps.checks.outputs.rust == 'true' || steps.checks.outputs.vectors == 'true') && steps.stable.outcome == 'success' }}
         run: |
           version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: taiki-e/install-action@v2
+        id: wasm-bindgen
+        if: ${{ !cancelled() && steps.wasm-bindgen-version.outcome == 'success' }}
         with:
-          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
+          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen-version.outputs.version }}
       - name: cargo test（wasm32、Node.js 上で golden vector を実行）
+        if: ${{ !cancelled() && steps.wasm-bindgen.outcome == 'success' }}
         run: |
           cargo test -p serk-wasm --target wasm32-unknown-unknown
           cargo test -p serk-core --target wasm32-unknown-unknown local_transfer_vector
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-
-  msrv:
-    name: 最低 Rust バージョン（rust-version = 1.87、serk-server は 1.94）でのビルド
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
-    steps:
-      - uses: actions/checkout@v4
+      # 安定版を使う検査の後に、既定の toolchain を切り替える。
       - uses: dtolnay/rust-toolchain@master
+        id: rust-187
+        if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' }}
         with:
-          # Cargo.toml の workspace.package.rust-version と合わせる（rsa 0.10 が 1.87 以上を求める）
+          # Cargo.toml の workspace.package.rust-version と合わせる
           toolchain: "1.87"
       - uses: dtolnay/rust-toolchain@master
+        id: rust-194
+        if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' }}
         with:
-          # crates/serk-server/Cargo.toml の rust-version と合わせる（sqlx 0.9 が 1.94 以上を求める。
-          # サーバは Docker のイメージで配り、ビルドの道具をこちらで選べるため、サーバだけ上げた）
+          # crates/serk-server/Cargo.toml の rust-version と合わせる
           toolchain: "1.94"
-      - uses: Swatinem/rust-cache@v2
-      # serk-cli のテストは serk-server と sqlx を dev-dependency で使うので、1.87 では serk-cli のライブラリと
-      # 実行ファイルだけを見て、テストは 1.94 で見る
+      # serk-cli のテストは serk-server と sqlx を dev-dependency で使うので、1.87 ではライブラリと実行ファイルだけを見る
       - name: cargo check（1.87、serk-server と serk-cli のテストを除く）
-        run: |
-          cargo +1.87 check --workspace --all-targets --exclude serk-server --exclude serk-cli
-          cargo +1.87 check -p serk-cli --lib --bins
+        if: ${{ !cancelled() && steps.rust-187.outcome == 'success' }}
+        run: cargo +1.87 check --workspace --all-targets --exclude serk-server --exclude serk-cli
+      - name: cargo check（1.87、serk-cli のライブラリと実行ファイル）
+        if: ${{ !cancelled() && steps.rust-187.outcome == 'success' }}
+        run: cargo +1.87 check -p serk-cli --lib --bins
       - name: cargo check（1.94、serk-server と serk-cli のテスト）
+        if: ${{ !cancelled() && steps.rust-194.outcome == 'success' }}
         run: cargo +1.94 check -p serk-server -p serk-cli --all-targets
 
   web:
-    name: WebUI（typecheck・lint・test・build）
+    name: WebUI・Chrome 拡張・統合確認
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v4
-      # WebUI は serk-wasm をビルドして使う（web/scripts/build-wasm.sh）
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - name: Cargo.lock の wasm-bindgen のバージョンを読む
-        id: wasm-bindgen
-        working-directory: .
-        run: |
-          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
-      - uses: oven-sh/setup-bun@v2
-      - name: bun install
-        run: bun install --frozen-lockfile
-      - name: tsc --noEmit
-        run: bun run typecheck
-      - name: lint
-        run: bun run lint
-      - name: test
-        run: bun run test
-      # 第三者ライセンスの一覧を、WebUI の配信物（dist/THIRD-PARTY-NOTICES.txt）に入れる（#120）
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-about@0.9.3
-      - name: 第三者ライセンスの一覧を作る
-        working-directory: .
-        run: bun third-party/generate.mjs --profile server --out web/public/THIRD-PARTY-NOTICES.txt
-      - name: build
-        run: bun run build
-      - name: 一覧が dist に入ったか
-        run: test -s dist/THIRD-PARTY-NOTICES.txt
-      # 承認と解錠の画面（#67）。serk-win-agent の feature webview-ui が埋め込む
-      - name: build:approval
-        run: bun run build:approval
-      # 埋め込みが壊れていないか（build.rs が web/dist-approval/ を埋め込む。#67）
-      - name: cargo test（serk-win-agent、feature webview-ui）
-        working-directory: .
-        run: cargo test --locked -p serk-win-agent --lib --features webview-ui
-      # serk-server が埋め込んだ WebUI を配るとき、Worker のスクリプトにも CSP と JavaScript の型が付くか（#191）
-      - name: cargo test（serk-server、埋め込んだ WebUI の配信）
-        working-directory: .
-        run: SERK_REQUIRE_WEB_DIST=1 cargo test --locked -p serk-server --test http built_
-      - uses: actions/upload-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
-          if-no-files-found: error
-          retention-days: 1
-
-  extension:
-    name: Chrome 拡張（typecheck・lint・test・build・e2e）
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
-    defaults:
-      run:
-        working-directory: extension
     steps:
       - uses: actions/checkout@v4
         with:
-          # e2e を走らせるかを、変わったファイルで決めるため
-          fetch-depth: 0
-      # 拡張は serk-wasm（web/scripts/build-wasm.sh）と、WebUI の共有コード（web/src）を使う
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - name: Cargo.lock の wasm-bindgen のバージョンを読む
-        id: wasm-bindgen
-        working-directory: .
-        run: |
-          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
-      - uses: oven-sh/setup-bun@v2
-      - name: bun install
-        run: bun install --frozen-lockfile
-      - name: tsc --noEmit
-        run: bun run typecheck
-      - name: lint
-        run: bun run lint
-      - name: test
-        run: bun run test
-      # 第三者ライセンスの一覧を、拡張の配布物（.output/chrome-mv3/THIRD-PARTY-NOTICES.txt）に入れる（#120）
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-about@0.9.3
-      # 拡張のバンドルには、WebUI と共有するコード（web/src）の依存も入りうるので、web の npm のパッケージも数える
-      - name: bun install（web。一覧のため）
-        working-directory: web
-        run: bun install --frozen-lockfile
-      - name: 第三者ライセンスの一覧を作る
-        working-directory: .
-        run: bun third-party/generate.mjs --profile extension --out extension/public/THIRD-PARTY-NOTICES.txt
-      - name: build
-        run: bun run build
-      - name: 一覧が拡張に入ったか
-        run: test -s .output/chrome-mv3/THIRD-PARTY-NOTICES.txt
-      # e2e：ビルドした拡張を Chromium に読み込ませ、手元の serk-server に対して通す。
-      # 拡張・共有する WebUI のコード・serk-wasm・serk-core・serk-server を変えたときだけ走らせる
-      # （それらのビルドに効く Cargo.lock・Cargo.toml・rust-toolchain.toml・WASM のビルドのスクリプトと、
-      # このワークフローを変えたときも走らせる）。決められなければ走らせる。
-      - name: e2e が要るかを決める
-        id: e2e
-        working-directory: .
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+      - name: 変更ファイルから検査を選ぶ
+        id: checks
         env:
-          BASE_REF: ${{ github.base_ref }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          if [ -n "$BASE_REF" ]; then
-            base=$(git merge-base "origin/$BASE_REF" HEAD) || { echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; }
-          elif [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            base="$BEFORE"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if git diff --name-only "$base" HEAD | grep -qE '^(extension/|web/src/|crates/serk-wasm/|crates/serk-core/|crates/serk-server/|Cargo\.lock$|Cargo\.toml$|rust-toolchain\.toml$|web/scripts/build-wasm\.sh$|\.github/workflows/ci\.yml$)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-      # 2 段階認証の e2e は、serk-server が配る WebUI の承認の画面（/login/approve）で承認する（ADR 0015 の 3-2）
-      - name: WebUI をビルドする（承認の画面のため）
-        if: steps.e2e.outputs.run == 'true'
-        working-directory: web
-        run: bunx vite build
-      - name: cargo build -p serk-server
-        if: steps.e2e.outputs.run == 'true'
-        working-directory: .
-        run: cargo build -p serk-server
-      # self-hosted の runner には sudo が無く、Chromium が要るシステムのライブラリは runner の側で入れてある
-      - name: Playwright の Chromium を入れる
-        if: steps.e2e.outputs.run == 'true'
-        run: bunx playwright install ${{ runner.environment == 'github-hosted' && '--with-deps' || '' }} chromium
-      - name: e2e
-        if: steps.e2e.outputs.run == 'true'
-        run: bun run e2e
-
-  server-with-web:
-    name: 統合確認（WebUI を埋め込んだ serk-server のビルド）
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
-    needs: [web]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/ci-checks.py
       - uses: dtolnay/rust-toolchain@stable
+        id: stable
+        if: ${{ steps.checks.outputs.web_tests == 'true' }}
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !cancelled() && steps.stable.outcome == 'success' }}
+      - name: Cargo.lock の wasm-bindgen のバージョンを読む
+        id: wasm-bindgen-version
+        if: ${{ !cancelled() && steps.stable.outcome == 'success' }}
+        run: |
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        id: wasm-bindgen
+        if: ${{ !cancelled() && steps.wasm-bindgen-version.outcome == 'success' }}
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen-version.outputs.version }}
+      - uses: oven-sh/setup-bun@v2
+        id: bun
+        if: ${{ !cancelled() && steps.checks.outputs.web_tests == 'true' }}
+      - name: Bun の依存をインストール（web）
+        id: web-deps
+        if: ${{ !cancelled() && steps.bun.outcome == 'success' }}
+        working-directory: web
+        run: bun install --frozen-lockfile
+      - name: Bun の依存をインストール（extension）
+        id: extension-deps
+        if: ${{ !cancelled() && steps.checks.outputs.extension == 'true' && steps.bun.outcome == 'success' }}
+        working-directory: extension
+        run: bun install --frozen-lockfile
+      # WASM のビルドが Cargo.lock を更新する前に、両配布物のライセンス一覧を作る。
+      - uses: taiki-e/install-action@v2
+        id: cargo-about
+        if: ${{ !cancelled() && (steps.checks.outputs.web == 'true' || steps.checks.outputs.extension == 'true') && steps.stable.outcome == 'success' }}
+        with:
+          tool: cargo-about@0.9.3
+      - name: WebUI の第三者ライセンス一覧を生成
+        id: web-notices
+        if: ${{ !cancelled() && steps.checks.outputs.web == 'true' && steps.cargo-about.outcome == 'success' && steps.web-deps.outcome == 'success' }}
+        run: bun third-party/generate.mjs --profile server --out web/public/THIRD-PARTY-NOTICES.txt
+      - name: Chrome 拡張の第三者ライセンス一覧を生成
+        id: extension-notices
+        if: ${{ !cancelled() && steps.cargo-about.outcome == 'success' && steps.web-deps.outcome == 'success' && steps.extension-deps.outcome == 'success' }}
+        run: bun third-party/generate.mjs --profile extension --out extension/public/THIRD-PARTY-NOTICES.txt
+      - name: WebUI の型チェック
+        if: ${{ !cancelled() && steps.checks.outputs.web == 'true' && steps.web-deps.outcome == 'success' && steps.wasm-bindgen.outcome == 'success' }}
+        working-directory: web
+        run: bun run typecheck
+      - name: WebUI の lint
+        if: ${{ !cancelled() && steps.checks.outputs.web == 'true' && steps.web-deps.outcome == 'success' }}
+        working-directory: web
+        run: bun run lint
+      - name: WebUI のテスト（golden vector を含む）
+        if: ${{ !cancelled() && steps.checks.outputs.web_tests == 'true' && steps.web-deps.outcome == 'success' && steps.wasm-bindgen.outcome == 'success' }}
+        working-directory: web
+        run: bun run test
+      - name: Chrome 拡張の型チェック
+        if: ${{ !cancelled() && steps.extension-deps.outcome == 'success' && steps.web-deps.outcome == 'success' && steps.wasm-bindgen.outcome == 'success' }}
+        working-directory: extension
+        run: bun run typecheck
+      - name: Chrome 拡張の lint
+        if: ${{ !cancelled() && steps.extension-deps.outcome == 'success' }}
+        working-directory: extension
+        run: bun run lint
+      - name: Chrome 拡張のテスト（golden vector を含む）
+        if: ${{ !cancelled() && steps.extension-deps.outcome == 'success' && steps.web-deps.outcome == 'success' && steps.wasm-bindgen.outcome == 'success' }}
+        working-directory: extension
+        run: bun run test
+      - name: WebUI のビルド
+        id: web-build
+        if: ${{ !cancelled() && steps.web-notices.outcome == 'success' && steps.wasm-bindgen.outcome == 'success' }}
+        working-directory: web
+        run: bun run build
+      - name: WebUI の配布物に第三者ライセンス一覧があることを確認
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
+        working-directory: web
+        run: test -s dist/THIRD-PARTY-NOTICES.txt
+      - name: 承認と解錠の画面のビルド
+        id: approval-build
+        if: ${{ !cancelled() && steps.checks.outputs.web == 'true' && steps.web-deps.outcome == 'success' }}
+        working-directory: web
+        run: bun run build:approval
+      - name: cargo test（serk-win-agent、feature webview-ui）
+        if: ${{ !cancelled() && steps.stable.outcome == 'success' && steps.approval-build.outcome == 'success' }}
+        run: cargo test --locked -p serk-win-agent --lib --features webview-ui
+      - name: cargo test（serk-server、埋め込んだ WebUI の配信）
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
+        run: SERK_REQUIRE_WEB_DIST=1 cargo test --locked -p serk-server --test http built_
       - name: cargo build --release -p serk-server
+        id: release-build
+        if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
         run: cargo build --release -p serk-server
+      # self-hosted runner 上でポートが競合しないよう、空いているポートを選ぶ。
       - name: 埋め込んだ WebUI と health を確かめる
-        # 決まったポートは、self-hosted の runner のマシンでほかのものが使っていることがあるので、空いているポートを選ぶ
+        if: ${{ !cancelled() && steps.release-build.outcome == 'success' }}
         run: |
           port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
           SERK_BIND=127.0.0.1:$port SERK_DATABASE_URL="sqlite://${RUNNER_TEMP}/ci.db?mode=rwc" ./target/release/serk-server &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
           for _ in $(seq 1 50); do
-            kill -0 %1
+            kill -0 "$server_pid"
             curl -fsS "http://127.0.0.1:$port/api/v1/health" && break
             sleep 0.2
           done
-          curl -fsS "http://127.0.0.1:$port/api/v1/health" | grep -q '"status":"ok"'
-          curl -fsS "http://127.0.0.1:$port/" | grep -q '<div id="root">'
-          kill %1
-
-  third-party:
-    name: 第三者ライセンス（許していないライセンスの検査）
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-about@0.9.3
-      - uses: oven-sh/setup-bun@v2
-      - name: bun install（web・extension）
-        run: |
-          (cd web && bun install --frozen-lockfile)
-          (cd extension && bun install --frozen-lockfile)
-      # 配布物ごとの一覧を作れること。third-party/about.toml の accepted に無いライセンスの部品が入っていたら落ちる
-      - name: 一覧の検査
-        run: bun third-party/generate.mjs --check
+          curl -fsS "http://127.0.0.1:$port/api/v1/health" | grep '"status":"ok"' >/dev/null
+          curl -fsS "http://127.0.0.1:$port/" | grep '<div id="root">' >/dev/null
+      - name: Chrome 拡張のビルド
+        id: extension-build
+        if: ${{ !cancelled() && steps.extension-notices.outcome == 'success' && steps.wasm-bindgen.outcome == 'success' }}
+        working-directory: extension
+        run: bun run build
+      - name: Chrome 拡張の配布物に第三者ライセンス一覧があることを確認
+        if: ${{ !cancelled() && steps.extension-build.outcome == 'success' }}
+        working-directory: extension
+        run: test -s .output/chrome-mv3/THIRD-PARTY-NOTICES.txt
+      # E2E の承認画面は WebUI の配布物を再利用する。必要な場合は Vite でビルドする（ADR 0015）。
+      - name: E2E 用の WebUI をビルド
+        id: e2e-web
+        if: ${{ !cancelled() && steps.web-deps.outcome == 'success' && steps.extension-build.outcome == 'success' && steps.web-build.outcome != 'success' }}
+        working-directory: web
+        run: bunx vite build
+      - name: E2E 用の serk-server をビルド
+        id: e2e-server
+        if: ${{ !cancelled() && steps.extension-build.outcome == 'success' && (steps.web-build.outcome == 'success' || steps.e2e-web.outcome == 'success') }}
+        run: cargo build -p serk-server
+      # self-hosted の runner には sudo が無く、Chromium のシステムライブラリは runner の側で入れてある。
+      - name: Playwright の Chromium を入れる
+        id: chromium
+        if: ${{ !cancelled() && steps.extension-deps.outcome == 'success' }}
+        working-directory: extension
+        run: bunx playwright install ${{ runner.environment == 'github-hosted' && '--with-deps' || '' }} chromium
+      - name: Chrome 拡張の E2E
+        if: ${{ !cancelled() && steps.e2e-server.outcome == 'success' && steps.chromium.outcome == 'success' }}
+        working-directory: extension
+        run: bun run e2e

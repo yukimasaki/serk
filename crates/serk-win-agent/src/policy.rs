@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::protocol::is_valid_id;
@@ -36,7 +36,7 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 pub const MAX_EXTENSION_VAULTS: usize = 100;
 
 /// 解錠のときに Windows Hello をどう使うか。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnlockMethod {
     /// `KeyCredentialManager` の鍵で固定のチャレンジに署名させ、署名から作った値を
@@ -59,26 +59,26 @@ impl UnlockMethod {
 }
 
 /// 1 つの Vault のポリシー。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultPolicy {
     /// 真なら、解錠中でも操作のたびに Windows Hello の承認を求める（高機密 Vault）。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_prompt_every_time: bool,
     /// 承認ダイアログに出す名前。省略すると `vault_id` を出す。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// サービスモードで、高機密の Vault にも時間付きの許可（［N 分間承認］）を提示するか（ADR 0011 の 3）。
     ///
     /// 既定は偽で、サービスモードの高機密の Vault には今回のみの許可だけを提示する。user モードは
     /// 見ない（`max_grant_secs` の範囲で、高機密の Vault にも時間付きの許可を提示する）。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_timed_grant: bool,
     /// サービスモードで、この Vault の鍵をブラウザ拡張に渡してよいか（ADR 0014 の 6）。
     ///
     /// 既定は偽。高機密の Vault（`require_prompt_every_time`）では、真でも渡さない。`default_vault` には
     /// 書けない（拡張に出す Vault は、ID で 1 つずつ書く）。user モードは見ない（拡張につながない）。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expose_to_extension: bool,
 }
 
@@ -127,7 +127,7 @@ pub enum PolicyError {
     TooManyExtensionVaults,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
     #[serde(default)]
@@ -194,6 +194,17 @@ impl PolicyConfig {
             return Err(PolicyError::TooManyExtensionVaults);
         }
         Ok(config)
+    }
+
+    /// サービスで変更した有効設定を、起動時にも読めるポリシーの形式にする。
+    pub fn to_json(&self) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&PolicyFile {
+            unlock_timeout_secs: Some(self.unlock_timeout.as_secs()),
+            max_grant_secs: Some(self.max_grant.as_secs()),
+            unlock_method: Some(self.unlock_method),
+            default_vault: Some(self.default_vault.clone()),
+            vaults: self.vaults.clone(),
+        })
     }
 
     /// ブラウザ拡張に鍵を渡してよい Vault の ID（`expose_to_extension` が真で、高機密でないもの）。

@@ -238,4 +238,5 @@ pub fn router(state: AppState) -> Router {
         .fallback(web::serve)
         .with_state(state)
         .layer(axum::middleware::from_fn(security_headers::add))
+        .layer(axum::middleware::from_fn(error::trace_request))
 }

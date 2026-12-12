@@ -1,8 +1,7 @@
 /*
  * 承認と解錠の画面の CSS（#67）。WebUI（#93）と同じ M3E の色・形・動きのトークンと部品を使う。
  *
- * - 書体のファイルは読み込まない（設計書の 5-1、5-3 の CSP で外の書体は読めない）。書体は下の
- *   `--serk-approval-font` の 1 か所で決める
+ * - WebUI と同じシステムフォントを使う。書体のファイルは読み込まない（設計書の 5-1、5-3）
  * - クラスを探すのは、承認の画面と、使う M3E の部品だけ（WebUI の画面のクラスを出さない）
  * - インラインのスタイル・data: の埋め込みを出さない（CSP の style-src 'self'・img-src）
  */
@@ -14,21 +13,9 @@
 @source not "./**/*.test.{ts,tsx}";
 @import "../styles/m3e.css";
 
-:root {
-  /* 承認の画面の書体。Windows の UI の書体（設計書の 5-1）。差し替えるときはここだけを変える */
-  --serk-approval-font: "Segoe UI Variable", "Segoe UI", "Yu Gothic UI", system-ui, sans-serif;
-}
-
-@theme inline {
-  --font-sans: var(--serk-approval-font);
-  --font-heading: var(--serk-approval-font);
-  --font-mono: var(--serk-approval-font);
-}
-
 @layer base {
   html {
     color-scheme: light dark;
-    font-family: var(--serk-approval-font);
     -webkit-font-smoothing: antialiased;
     /* 窓が作業領域に収まるよう小さくされたときも、下端のボタンまでスクロールで届くように */
     overflow-y: auto;
@@ -304,7 +291,7 @@
   }
 
   .approval-mono {
-    font-family: Consolas, var(--serk-approval-font);
+    font-family: var(--font-mono);
   }
 
   /* 受取先の指紋は、下の帯（ボタンの列の上）に置き、高さを縮めない */

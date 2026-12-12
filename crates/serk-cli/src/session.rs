@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 use crate::agent::{self, AgentError, Caller, Link};
 use crate::api::{
     AccountKeyRewrap, ApiError, Authed, Client, LoginOutcome, MasterKdfState, PollOutcome,
-    VaultRewrap, normalize_server,
+    RevokedReason, VaultRewrap, normalize_server,
 };
 use crate::keyring;
 use crate::keys::{self, Keys, LocalKeys};
@@ -145,8 +145,21 @@ fn with_api_on<T>(
     let used = session.session_id.clone();
     // トークンの取り替えは、状態のフォルダのロックの中で行い、そこで保存される。
     let mut authed = Authed::with_store(client, session, home);
-    let result = f(&mut authed);
+    let mut result = f(&mut authed);
+    // 手元で期限が切れた・理由の無い 401 でも、サーバが失効の理由を保持していれば、それを出す。
     if matches!(result, Err(ApiError::SessionExpired)) {
+        if let Some((reason, at)) = authed.revocation() {
+            result = Err(ApiError::SessionRevoked { reason, at });
+        }
+    }
+    if let Err(ApiError::SessionRevoked { reason, at }) = &result {
+        // パスワードを聞く前に、なぜログインし直しになったかを出す（ADR 0018 の 6）。
+        notify(&revoked_notice(*reason, *at));
+    }
+    if matches!(
+        result,
+        Err(ApiError::SessionExpired | ApiError::SessionRevoked { .. })
+    ) {
         // 失敗した要求に使ったセッションが、ディスクの今のセッションのときだけ消す。同じフォルダで
         // 別のコマンドがパスワードを変え、新しいセッションを先に保存していれば、それを消さない
         // （ADR 0016 の 2-4 の 6）。
@@ -232,6 +245,51 @@ pub fn show_creator_checkpoint(ctx: &Ctx) -> anyhow::Result<()> {
     );
     println!("{}", serde_json::to_string(&pin)?);
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テストだけ：[`notify`] で出した知らせ。
+    pub(crate) static NOTICES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 利用者への知らせを標準エラーに出す（復旧キーでの再設定、セッションの失効の理由）。
+pub(crate) fn notify(text: &str) {
+    eprintln!("{text}");
+    #[cfg(test)]
+    NOTICES.with(|n| n.borrow_mut().push(text.to_owned()));
+}
+
+/// セッションが失効させられた理由の案内（WebUI と同じ文言）。
+pub(crate) fn revoked_notice(reason: RevokedReason, at: i64) -> String {
+    let at = crate::items::format_time(at);
+    match reason {
+        RevokedReason::Recovery => format!(
+            "{at} に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。"
+        ),
+        RevokedReason::PasswordChanged => {
+            format!("{at} に、マスターパスワードが変更されました。")
+        }
+    }
+}
+
+/// ログインでパスワードを聞く前に、同じサーバの前のセッションを確かめる。失効させられていれば、その理由を
+/// 出す（[`with_api`] が出し、セッションを消す）。ほかの失敗は、ログインを止めない。
+fn check_previous_session(home: &Home, server: &str) {
+    if let (Ok(Some(_)), Ok(Some(old))) = (home.load_session(), home.load_account()) {
+        if old.server == server {
+            let _ = with_api(home, &old, |api| api.account());
+        }
+    }
+}
+
+/// サーバがセッションを失効させたと明示したエラーか（通信の失敗とは分けて、解錠を止める）。
+fn is_revoked(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<ApiError>(),
+        Some(ApiError::SessionRevoked { .. })
+    )
 }
 
 /// サーバと同期してキャッシュを保存する。
@@ -549,6 +607,8 @@ fn cache_for_unlock(
     };
     match synced {
         Ok((cache, _)) => Ok((cache, true)),
+        // サーバが失効させたと明示したら、古いキャッシュを開かずにログインし直しにする（ADR 0018 の 6）。
+        Err(e) if is_revoked(&e) => Err(e),
         Err(e) => {
             let offline = matches!(
                 e.downcast_ref::<ApiError>(),
@@ -955,6 +1015,7 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     let params = kdf_from(&dto)?;
     // 範囲の外のコストなら、パスワードを聞く前に止める。
     masterkdf::check_base(&params)?;
+    check_previous_session(&ctx.home, &server);
     let password = read_password(ctx, false)?;
     let sk = read_secret_key(ctx)?;
     let first = first_stage(&params, &password, &sk)?;
@@ -1009,6 +1070,7 @@ pub(crate) fn finish_login(
         account_id: None,
         finalizing_account_key_id: None,
         discarded_account_key_ids: Default::default(),
+        recovery_notified: Default::default(),
     };
     // 第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、同じアカウントなら前の値を残す。
     ctx.home.save_account(&account)?;
@@ -3539,6 +3601,142 @@ pub fn agent_set_policy_from_marks(
     Ok(())
 }
 
+/// ファイルや版を受け取らず、対象 Vault の毎回の承認をサービスで有効にする。
+pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Result<()> {
+    let account = ctx.home.account()?;
+    anyhow::ensure!(
+        account.mode == Mode::Agent,
+        "高機密の印を反映するには、常駐エージェント方式でログインしてください"
+    );
+    let mut link = agent::open_link(ctx.caller.clone(), None, || {
+        Err(AgentError::ServiceModeOnly("高機密の印の反映").into())
+    })?;
+    let (cache, _) = sync_now(&ctx.home, &account)?;
+    let store =
+        crate::store::Store::new(cache, open_keys(ctx, &account)?).with_home(ctx.home.clone());
+    let vaults = if selected.is_empty() {
+        store.cache.vaults.values().cloned().collect::<Vec<_>>()
+    } else {
+        selected
+            .iter()
+            .map(|target| store.vault(Some(target)))
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+    let mut targets = BTreeMap::new();
+    let mut unknown = 0;
+    for vault in vaults {
+        match store.keys().vault_sensitive(&vault)? {
+            Some(true) => {
+                crate::keys::check_vault_epoch(Some(&ctx.home), &vault)?;
+                let target = agent::PolicyMarkVault {
+                    vault_id: vault.id.clone(),
+                    generation: u64::try_from(vault.generation)?,
+                    key_epoch: u64::try_from(vault.key_epoch)?,
+                };
+                targets.insert(vault.id, target);
+            }
+            mark if !selected.is_empty() => {
+                let problem = if mark.is_none() {
+                    "高機密の印を確認できません"
+                } else {
+                    "高機密の印がありません"
+                };
+                anyhow::bail!("Vault {}: {problem}", vault.id);
+            }
+            None => unknown += 1,
+            Some(false) => {}
+        }
+    }
+    if unknown > 0 {
+        eprintln!(
+            "高機密の印を確認できない Vault が {unknown} 件あります。反映の対象から除外しました。"
+        );
+    }
+    if targets.is_empty() {
+        anyhow::ensure!(unknown == 0, "反映できる Vault がありません");
+        println!("高機密の印が付いた Vault はありません。");
+        return Ok(());
+    }
+    let targets: Vec<_> = targets.into_values().collect();
+    let mut changed = false;
+    let mut confirmed_version = None;
+    for (i, batch) in targets.chunks(agent::MAX_POLICY_MARK_VAULTS).enumerate() {
+        let applied = link
+            .set_policy_from_marks(&account.tag, batch)
+            .with_context(|| format!("高機密の印を反映できませんでした（{} 回目の反映）", i + 1))?;
+        remember_policy_marks(ctx, &account, batch, &applied)?;
+        anyhow::ensure!(
+            confirmed_version.is_none_or(|v| v == applied.previous_policy_version),
+            "処理中に別の承認ポリシーが適用されました。取り込み前に同じコマンドで全対象を確認してください"
+        );
+        confirmed_version = Some(applied.policy_version);
+        changed |= applied.applied;
+    }
+    if changed {
+        println!(
+            "対象の Vault で毎回の承認を確認しました（{} 件）。",
+            targets.len()
+        );
+    } else {
+        println!("対象の Vault はすべて毎回の承認になっています。");
+    }
+    Ok(())
+}
+
+fn remember_policy_marks(
+    ctx: &Ctx,
+    account: &Account,
+    targets: &[agent::PolicyMarkVault],
+    applied: &agent::AppliedPolicyMarks,
+) -> anyhow::Result<()> {
+    let saved = ctx.home.update_account(|disk| {
+        disk.ensure_logged_in()?;
+        anyhow::ensure!(
+            disk.mode == Mode::Agent
+                && disk.tag == account.tag
+                && (account.account_id.is_none() || disk.account_id == account.account_id),
+            "ログイン先が変わりました"
+        );
+        if disk
+            .policy_marks
+            .as_ref()
+            .is_some_and(|r| r.version > applied.policy_version)
+        {
+            return Ok(());
+        }
+        let mut record = disk
+            .policy_marks
+            .take()
+            .filter(|r| {
+                r.version == applied.previous_policy_version || r.version == applied.policy_version
+            })
+            .unwrap_or_else(|| crate::state::PolicyMarks {
+                version: applied.policy_version,
+                partial: true,
+                inherited_prompt: Default::default(),
+                prompt: Default::default(),
+                no_prompt: Default::default(),
+                default_prompt: false,
+            });
+        record.version = applied.policy_version;
+        for target in targets {
+            let id = &target.vault_id;
+            record.no_prompt.remove(id);
+            if applied.inherited_vaults.contains(id) {
+                record.prompt.remove(id);
+                record.inherited_prompt.insert(id.clone());
+            } else {
+                record.inherited_prompt.remove(id);
+                record.prompt.insert(id.clone());
+            }
+        }
+        disk.policy_marks = Some(record);
+        Ok(())
+    })?;
+    anyhow::ensure!(saved.is_some(), "ログイン先が変わりました");
+    Ok(())
+}
+
 /// 印とポリシーのずれを、利用者に出す文にする（[`crate::policy_marks::drift`]）。
 fn policy_drift_lines(
     record: Option<&crate::state::PolicyMarks>,
@@ -3559,7 +3757,7 @@ fn policy_drift_lines(
             .collect::<Vec<_>>()
             .join("、")
     };
-    const FIX: &str = "`serk agent set-policy --from-marks <policy.json>` でそろえてください";
+    const FIX: &str = "`serk agent set-policy --from-marks` で反映してください";
     crate::policy_marks::drift(record, current_version, &marks)
         .into_iter()
         .map(|d| match d {
@@ -3569,6 +3767,10 @@ fn policy_drift_lines(
             Drift::PolicyChanged { recorded, current } => format!(
                 "注意: 印からポリシーを作った版 {recorded} のあとに、ポリシーが変わりました（今は版 {current}）。\
                  印とそろっているかは確かめられません。{FIX}"
+            ),
+            Drift::Unverified(ids) => format!(
+                "注意: 高機密の印がある Vault の承認設定を確認できません: {}。{FIX}",
+                names(&ids)
             ),
             Drift::MarkedButNotPrompted(ids) => format!(
                 "注意: 高機密の印があるのに、ポリシーで毎回の承認になっていない Vault があります: {}。{FIX}",

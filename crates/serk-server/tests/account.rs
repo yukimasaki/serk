@@ -6,6 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -23,6 +26,8 @@ use serk_server::config::{Argon2Cost, Settings};
 use serk_server::{AppState, db, router};
 use sqlx::SqlitePool;
 use tower::ServiceExt as _;
+use tracing::instrument::WithSubscriber as _;
+use tracing_subscriber::prelude::*;
 
 /// テストの目標（テスト用の範囲に収まる小さなコスト）。
 const TARGET: Argon2Cost = Argon2Cost {
@@ -670,6 +675,37 @@ async fn get_account_returns_a_stable_account_id() {
         .call(Method::GET, "/api/v1/account", Some(&token), None)
         .await;
     assert_eq!(res.body["account_id"], derived);
+}
+
+#[tokio::test]
+async fn get_account_does_not_log_an_error_on_success() {
+    struct CaptureError(Arc<AtomicBool>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureError {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let client = Client::new("account@example.com");
+    register(&app, &client, None).await;
+    let token = login(&app, &client).await;
+    let logged_error = Arc::new(AtomicBool::new(false));
+    let subscriber = tracing_subscriber::registry().with(CaptureError(logged_error.clone()));
+    let response = app
+        .call(Method::GET, "/api/v1/account", Some(&token), None)
+        .with_subscriber(subscriber)
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(!logged_error.load(Ordering::Relaxed));
 }
 
 #[tokio::test]

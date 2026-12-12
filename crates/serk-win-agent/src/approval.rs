@@ -179,6 +179,9 @@ pub struct Subject {
     /// `set_policy` で適用する版番号。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u64>,
+    /// 高機密の印からの変更で、差分を作った時点のポリシーの版。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_base_version: Option<u64>,
     /// `extension_unlock` の受取先（拡張の使い捨ての X25519 の公開鍵、base64）。署名を確かめたあと、
     /// この公開鍵でだけ包む。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,6 +219,7 @@ impl Subject {
             grant_secs: None,
             policy_sha256: None,
             policy_version: None,
+            policy_base_version: None,
             recipient: None,
             request_nonce: None,
             extension_vaults: None,
@@ -292,6 +296,15 @@ impl Subject {
             policy_sha256: Some(sha256_hex(body)),
             policy_version: Some(version),
             ..Self::empty(ApprovalKind::Policy)
+        }
+    }
+
+    /// 高機密の印からの変更を、本文・元の版・Vault の預託状態に結び付ける。
+    pub fn policy_from_marks(body: &[u8], base: u64, version: u64, targets: &[String]) -> Self {
+        Self {
+            policy_base_version: Some(base),
+            targets_sha256: Some(list_digest("policy-from-marks", targets)),
+            ..Self::policy(body, version)
         }
     }
 

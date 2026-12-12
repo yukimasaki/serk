@@ -19,10 +19,11 @@ function show(resumeEmail: string) {
 }
 
 describe("復旧コードでログインし直す（ADR 0015 の 4）", () => {
-  it("ほかのアカウントを保存していれば、3 つとも入力させ、メールアドレスはログインし直すアカウントにしておく", async () => {
+  it("ほかのアカウントを保存していれば、ログインし直すアカウントで Secret Key も入力させる", async () => {
     await saved("other@example.com");
     show("user@example.com");
-    expect(screen.getByLabelText("メールアドレス")).toHaveValue("user@example.com");
+    expect(screen.getByText("user@example.com")).toBeInTheDocument();
+    expect(screen.getByLabelText("マスターパスワード")).toBeInTheDocument();
     expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
   });
 

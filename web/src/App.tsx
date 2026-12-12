@@ -7,9 +7,9 @@ import { AuthScreen, UnlockScreen } from "./ui/AuthScreen";
 import { ClipboardNotice } from "./ui/ClipboardNotice";
 import { discardEmergencyKits } from "./ui/EmergencyKit";
 import { ForgotPassword } from "./ui/ForgotPassword";
-import { RecoveryFlow } from "./ui/RecoveryFlow";
 import { LocalPairingScreen } from "./ui/LocalPairingScreen";
 import { LocalTransferScreen } from "./ui/LocalTransferScreen";
+import { RecoveryFlow } from "./ui/RecoveryFlow";
 import { VaultScreen } from "./ui/VaultScreen";
 import { ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, type VaultSession } from "./vault/session";
 
