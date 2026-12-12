@@ -56,6 +56,11 @@ const EXTENSION_ROUTES: &[(Method, &str, Rule)] = &[
     (Method::GET, "/vaults/{vault_id}", Rule::VaultInScope),
     (Method::GET, "/sync", Rule::SyncInScope),
     (Method::GET, "/account/master-kdf", Rule::Always),
+    (
+        Method::GET,
+        "/account/creator-keys/checkpoint",
+        Rule::Always,
+    ),
     (Method::POST, "/auth/logout", Rule::Always),
 ];
 

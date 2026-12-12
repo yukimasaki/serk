@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, ApiError } from "@web/api/client";
 import { FakeServer } from "@web/test/fakeServer";
 import { upgradeAccountToV2 } from "@web/test/keyHierarchy";
+import { creatorPinPrefix } from "@web/wasm/creatorPin";
 import { addPublicVaultWrap } from "@web/test/publicVault";
 import { FakeArea, fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { loginPayload, seedAccount, type Seeded } from "../test/seed";
@@ -280,7 +281,10 @@ describe("公開鍵ラップの Vault", () => {
     server.keyHierarchyV2 = true;
     server.kdfTarget = server.kdf;
     await upgradeAccountToV2(EMAIL, PASSWORD, seeded.secretKey, BASE);
-    return addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
+    const state = await addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    await platform.local.set({ [creatorPinPrefix(pin.account_id, pin.account_key_id)]: JSON.stringify(pin) });
+    return state;
   }
 
   it("通常セッションで開き、スコープ付きセッションでもロック解除できる", async () => {
@@ -302,6 +306,20 @@ describe("公開鍵ラップの Vault", () => {
     const rejected = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
     expect(rejected).toMatchObject({ ok: false, error: "ログインし直してください。" });
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+  });
+
+  it("新しい確認値を取り込んだら、旧一覧で開いた公開鍵ラップを閉じる", async () => {
+    await preparePublicVault();
+    const c = new Controller(platform);
+    expect((await signIn(c)).ok).toBe(true);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+    const next = { ...server.creatorCheckpoints.get(EMAIL)!, version: 2 };
+    server.creatorCheckpoints.set(EMAIL, next);
+    const result = await call(c, { type: "trustCreatorCheckpoint", contents: JSON.stringify(next) });
+    expect(result.ok).toBe(true);
+    await call(c, { type: "sync" });
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(c.view().items).toEqual([]);
   });
 
   it("鍵レコードの取得に失敗したログインでは選択に進まず、再ログインで開ける", async () => {
@@ -870,6 +888,22 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(res.ok).toBe(true);
     return res;
   }
+
+  it("署名を検証できない公開鍵ラップを常駐エージェントの範囲に入れない", async () => {
+    server.accountApi = true;
+    server.keyHierarchyV2 = true;
+    server.kdfTarget = server.kdf;
+    await upgradeAccountToV2(EMAIL, PASSWORD, seeded.secretKey, BASE);
+    await addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
+    agentFor([loginVault().id, secretVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    expect(stored().account.vaultIds).toEqual([secretVault().id]);
+    const opened = await call(c, { type: "unlockAgent" });
+    expect(opened.ok).toBe(true);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+  });
 
   it("選ぶ画面を出さずに、ポリシーの Vault で拡張用のセッションを発行し、受け取った鍵だけで解錠する", async () => {
     const agent = agentFor([loginVault().id]);

@@ -7,11 +7,15 @@
 
 use std::path::PathBuf;
 
+use serk_core::creator::CreatorSigningKey;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
 use super::{dpapi, svcdir};
 use crate::engine::PromptText;
 use crate::protocol::ErrorCode;
 use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_slice};
-use crate::service::{Approval, Platform, PlatformError};
+use crate::service::{Approval, CreatorEnrollment, Platform, PlatformError};
 use crate::svcdata::{
     POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE, decode_service_unlock_key,
     encode_policy_version, encode_service_unlock_key,
@@ -76,6 +80,75 @@ impl Platform for ServicePlatform {
                 Ok(key)
             }
         }
+    }
+
+    fn creator_enrollment(
+        &self,
+        account_id: &str,
+        nonce: &[u8; 32],
+        create: bool,
+    ) -> Result<CreatorEnrollment, PlatformError> {
+        const MAGIC: &[u8; 8] = b"SERKCSK1";
+        const MAX_KEYS: usize = 64;
+        let account_hash = Sha256::digest(account_id.as_bytes());
+        let tag: String = account_hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let name = format!("creator-{tag}.dpapi");
+        let entropy = Some(account_hash.as_ref());
+        let mut service_id = [0; 16];
+        let key = match self.read(&name)? {
+            Some(blob) => {
+                let plain = dpapi::unprotect(&blob, entropy).map_err(internal)?;
+                let bytes = plain
+                    .strip_prefix(MAGIC)
+                    .filter(|bytes| bytes.len() == 48)
+                    .ok_or_else(|| internal("署名鍵ファイルの形式が不正です"))?;
+                service_id.copy_from_slice(&bytes[..16]);
+                CreatorSigningKey::from_slice(&bytes[16..])
+                    .map_err(|err| internal(err.to_string()))?
+            }
+            None if !create => {
+                return Err(PlatformError::new(
+                    ErrorCode::NotFound,
+                    "署名鍵がありません",
+                ));
+            }
+            None => {
+                let mut count = 0;
+                for entry in
+                    std::fs::read_dir(&self.dir).map_err(|err| internal(err.to_string()))?
+                {
+                    let entry = entry.map_err(|err| internal(err.to_string()))?;
+                    count +=
+                        usize::from(entry.file_name().to_string_lossy().starts_with("creator-"));
+                    if count >= MAX_KEYS {
+                        return Err(internal("このサービスの署名鍵の上限に達しました"));
+                    }
+                }
+                getrandom::getrandom(&mut service_id).map_err(|err| internal(err.to_string()))?;
+                let key = CreatorSigningKey::generate().map_err(|err| internal(err.to_string()))?;
+                let mut plain = Zeroizing::new([0u8; 56]);
+                plain[..8].copy_from_slice(MAGIC);
+                plain[8..24].copy_from_slice(&service_id);
+                plain[24..].copy_from_slice(key.seed());
+                let blob = dpapi::protect(plain.as_ref(), entropy).map_err(internal)?;
+                self.write(&name, &blob)?;
+                key
+            }
+        };
+        Ok(CreatorEnrollment {
+            signer_id: key.signer_id(),
+            service_id: service_id
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            public_key: key.public_key(),
+            proof: key
+                .prove_possession(account_id, nonce)
+                .map_err(|err| internal(err.to_string()))?,
+        })
     }
 
     fn approve(&self, _prompt: &PromptText) -> Result<Approval, PlatformError> {

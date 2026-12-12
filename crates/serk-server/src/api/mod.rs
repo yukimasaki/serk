@@ -5,6 +5,7 @@ pub(crate) mod account_encryption;
 pub mod account_key;
 pub mod auth;
 mod cli_approval;
+mod creator_registry;
 pub mod invites;
 pub mod items;
 pub mod login;
@@ -60,6 +61,14 @@ pub fn router() -> Router<AppState> {
             post(account::stage_key_hierarchy_vaults)
                 .delete(account::clear_key_hierarchy_staged_vaults)
                 .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
+        )
+        .route(
+            "/account/creator-keys/checkpoint",
+            get(creator_registry::checkpoint),
+        )
+        .route(
+            "/account/creator-keys",
+            get(creator_registry::get).put(creator_registry::put),
         )
         .route(
             "/account/encryption-key",

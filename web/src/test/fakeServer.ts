@@ -22,7 +22,7 @@
  *
  * 暗号文は読めない（実物と同じく、エンベロープ文字列として保存するだけ）。
  */
-import type { AccountEncryptionState } from "../api/client";
+import type { AccountEncryptionState, CreatorRegistry, CreatorRegistryPin } from "../api/client";
 import { vi } from "vitest";
 import {
   CONTINUATION_HEADER,
@@ -136,6 +136,8 @@ export class FakeServer {
   users = new Map<string, User>();
   vaults = new Map<string, ServerVault>();
   accountEncryption = new Map<string, AccountEncryptionState>();
+  creatorRegistries = new Map<string, CreatorRegistry>();
+  creatorCheckpoints = new Map<string, CreatorRegistryPin>();
   items = new Map<string, ServerItem>();
   revisions = new Map<string, ServerRevision[]>();
   tombstones: Deleted[] = [];
@@ -489,7 +491,7 @@ export class FakeServer {
       const one = path.match(/^\/vaults\/([^/]+)$/);
       const ids = url.searchParams.get("vault_ids")?.split(",") ?? null;
       const allowed =
-        (path === "/account/master-kdf" && method === "GET") ||
+        ((path === "/account/master-kdf" || path === "/account/creator-keys/checkpoint") && method === "GET") ||
         (one !== null && method === "GET" && session.scope.includes(decodeURIComponent(one[1]!))) ||
         (path === "/sync" && method === "GET" && ids !== null && ids.every((id) => session.scope!.includes(id)));
       if (!allowed) return json(403, { error: "out_of_scope" });
@@ -507,6 +509,12 @@ export class FakeServer {
       return json(201, this.issueTokens(user.email, null, ids));
     }
 
+    if (path === "/account/creator-keys" && method === "GET") {
+      return json(200, this.creatorRegistries.get(user.email) ?? null);
+    }
+    if (path === "/account/creator-keys/checkpoint" && method === "GET") {
+      return json(200, this.creatorCheckpoints.get(user.email) ?? null);
+    }
     if (path === "/account/encryption-key" && method === "GET") {
       return json(200, this.accountEncryption.get(user.email) ?? {
         account_id: user.accountId, last_generation: 0, key: null,

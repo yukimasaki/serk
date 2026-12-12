@@ -41,6 +41,7 @@ export type Request =
   | { type: "sync" }
   | { type: "logout" }
   | { type: "setAutoLock"; minutes: number }
+  | { type: "trustCreatorCheckpoint"; contents: string }
   /** タブの候補を求める（ポップアップを開いたとき）。 */
   | { type: "candidates"; tabId: number }
   /** 選んだ候補の値を入れる（アイテムの設定によって、送る）。 */
@@ -180,6 +181,9 @@ export function parseRequest(value: unknown): Request | null {
     case "unlock":
       if (!str(r.password) || !strOrNull(r.secretKey)) return null;
       return { type: "unlock", password: r.password as string, secretKey: r.secretKey as string | null };
+    case "trustCreatorCheckpoint":
+      if (typeof r.contents !== "string" || r.contents.length > 4096) return null;
+      return { type: "trustCreatorCheckpoint", contents: r.contents };
     case "setAutoLock":
       if (typeof r.minutes !== "number") return null;
       return { type: "setAutoLock", minutes: r.minutes };

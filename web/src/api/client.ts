@@ -251,6 +251,21 @@ export type CliApprovalConfirmation = {
 
 /** 今のトークン（`onTokens` に渡す）。 */
 /** `GET /account` の応答（ADR 0016 の 3-3）。 */
+export type CreatorRegistryPin = {
+  account_id: string;
+  account_key_id: string;
+  version: number;
+  digest: string;
+};
+
+export type CreatorRegistry = {
+  account_id: string;
+  account_key_id: string;
+  version: number;
+  signers: { signer_id: string; service_id: string; public_key: string; revoked: boolean }[];
+  mac: string;
+};
+
 export type AccountEncryptionKey = {
   account_key_id: string;
   key_id: string;
@@ -1016,6 +1031,14 @@ export class ApiClient {
       throw new MalformedResponseError("account");
     }
     return res as AccountInfo;
+  }
+
+  creatorRegistry(): Promise<CreatorRegistry | null> {
+    return this.request("GET", "/account/creator-keys");
+  }
+
+  creatorCheckpoint(): Promise<CreatorRegistryPin | null> {
+    return this.request("GET", "/account/creator-keys/checkpoint");
   }
 
   async accountEncryptionKey(): Promise<AccountEncryptionState> {

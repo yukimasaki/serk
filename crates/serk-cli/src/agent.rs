@@ -267,11 +267,23 @@ struct DeclaredCaller {
     command: String,
 }
 
+#[derive(Deserialize)]
+pub struct CreatorEnrollment {
+    pub signer_id: String,
+    pub service_id: String,
+    pub public_key: String,
+    pub proof: String,
+}
+
 #[derive(Serialize)]
 struct Req<'a> {
     v: u32,
     id: u64,
     cmd: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_nonce: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -363,6 +375,8 @@ impl<'a> Req<'a> {
             v: 1,
             id: 0,
             cmd,
+            account_id: None,
+            request_nonce: None,
             key_id: None,
             vault_id: None,
             item_id: None,
@@ -715,6 +729,22 @@ impl Link {
             }
         }
         Ok(())
+    }
+
+    pub fn creator_enrollment(
+        &mut self,
+        account_id: &str,
+        nonce: &[u8; 32],
+    ) -> Result<CreatorEnrollment, AgentError> {
+        use base64::Engine as _;
+        if !self.service {
+            return Err(AgentError::NotEnrolled);
+        }
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
+        let mut req = Req::new("creator_enrollment");
+        req.account_id = Some(account_id);
+        req.request_nonce = Some(&encoded);
+        self.typed(req)
     }
 
     pub fn status(&mut self) -> Result<Status, AgentError> {

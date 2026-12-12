@@ -108,6 +108,8 @@ pub enum ApprovalKind {
     Policy,
     /// ブラウザ拡張への鍵の受け渡し（`extension_unlock`。ADR 0014 の 6）。
     ExtensionUnlock,
+    /// アカウントの署名鍵を新規作成。
+    CreatorEnrollment,
 }
 
 impl ApprovalKind {
@@ -192,6 +194,8 @@ pub struct Subject {
     /// `extension_unlock` で、ロック中の常駐エージェントも解錠するか。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unlock_agent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creator_account_id: Option<String>,
 }
 
 impl Subject {
@@ -219,6 +223,7 @@ impl Subject {
             request_nonce: None,
             extension_vaults: None,
             unlock_agent: None,
+            creator_account_id: None,
         }
     }
 
@@ -237,6 +242,15 @@ impl Subject {
             extension_vaults: Some(vaults.to_vec()),
             unlock_agent: Some(unlock_agent),
             ..Self::empty(ApprovalKind::ExtensionUnlock)
+        }
+    }
+
+    pub fn creator_enrollment(account_id: &str, nonce: &[u8; 32]) -> Self {
+        use base64::Engine as _;
+        Self {
+            creator_account_id: Some(account_id.to_owned()),
+            request_nonce: Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce)),
+            ..Self::empty(ApprovalKind::CreatorEnrollment)
         }
     }
 

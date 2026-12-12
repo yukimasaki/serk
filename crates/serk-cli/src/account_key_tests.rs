@@ -1129,6 +1129,43 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
         },
     )
     .unwrap();
+    use serk_core::creator::{CreatorRegistry, CreatorSigner, CreatorSigningKey};
+    let creator = CreatorSigningKey::generate().unwrap();
+    let vault_binding = PublicVaultKeyBinding {
+        recipient: binding,
+        vault_id: &public,
+        key_epoch: 1,
+    };
+    let wrapped_key = creator
+        .sign_vault_wrap(
+            &creator.signer_id(),
+            &keys.account_key_id,
+            &vault_binding,
+            &wrapped_key,
+        )
+        .unwrap();
+    let mut registry = CreatorRegistry {
+        account_id: account_id.into(),
+        account_key_id: keys.account_key_id.clone(),
+        version: 1,
+        signers: vec![CreatorSigner {
+            signer_id: creator.signer_id(),
+            service_id: recipient_id.clone(),
+            public_key: creator.public_key(),
+            revoked: false,
+        }],
+        mac: String::new(),
+    };
+    let pin = registry.authenticate(&keys.account_key).unwrap();
+    f.home.save_creator_pin(&pin, true).unwrap();
+    f.server.exec(
+        "INSERT INTO creator_registries (user_id, account_key_id, version, registry_json)
+         SELECT id, ?, 1, ? FROM users",
+        &[
+            &keys.account_key_id,
+            &serde_json::to_string(&registry).unwrap(),
+        ],
+    );
     f.server.exec(
         "UPDATE vaults SET wrapped_key = ?, key_wrap_kind = 'hpke', recipient_key_id = ?,
             recipient_key_generation = 1, sync_cursor = (SELECT sync_seq + 1 FROM users)
@@ -1142,7 +1179,9 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
     let cache = f.home.load_cache().unwrap();
     let synced = f.home.account().unwrap();
     let load = |a: &Account| Masters::derive(&first_stage(&f, a), a).unwrap();
-    let mut local = crate::keys::Keys::Local(crate::keys::LocalKeys::from_masters(load(&synced)));
+    let mut local = crate::keys::Keys::Local(
+        crate::keys::LocalKeys::from_masters(load(&synced)).with_home(f.home.clone()),
+    );
     assert_eq!(
         local.vault_name(&cache.vaults[&legacy]).unwrap().as_deref(),
         Some("legacy")
@@ -1170,7 +1209,10 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
     let mut wrong = cache.clone();
     wrong.account_encryption.as_mut().unwrap().account_id = "other-account".to_owned();
     wrong.attach_account_encryption();
-    assert!(crate::keys::open_vault_key_any(None, &load(&synced), &wrong.vaults[&public]).is_err());
+    assert!(
+        crate::keys::open_vault_key_any(Some(&f.home), &load(&synced), &wrong.vaults[&public])
+            .is_err()
+    );
     let mut wrong = cache.clone();
     wrong
         .account_encryption
@@ -1181,7 +1223,10 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
         .unwrap()
         .public_key_mac = "wrong-mac".into();
     wrong.attach_account_encryption();
-    assert!(crate::keys::open_vault_key_any(None, &load(&synced), &wrong.vaults[&public]).is_err());
+    assert!(
+        crate::keys::open_vault_key_any(Some(&f.home), &load(&synced), &wrong.vaults[&public])
+            .is_err()
+    );
 
     f.server.exec(
         "UPDATE vaults SET recipient_key_generation = 2, sync_cursor = (SELECT sync_seq + 1 FROM users)
@@ -1202,7 +1247,45 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
     let (updated, _) = session::sync_now(&f.home, &synced).unwrap();
     assert_eq!(updated.account_encryption, cache.account_encryption);
     assert_eq!(
-        crate::keys::open_vault_key_any(None, &load(&synced), &updated.vaults[&public]).unwrap(),
+        crate::keys::open_vault_key_any(Some(&f.home), &load(&synced), &updated.vaults[&public])
+            .unwrap(),
         vault_key
+    );
+
+    // AAD と暗号文が同じでも、失効を検証したあとは旧一覧を使えない。
+    registry.version = 2;
+    registry.signers[0].revoked = true;
+    registry.authenticate(&keys.account_key).unwrap();
+    f.server.exec(
+        "UPDATE creator_registries SET version = 2, registry_json = ?",
+        &[&serde_json::to_string(&registry).unwrap()],
+    );
+    let (revoked, _) = session::sync_now(&f.home, &synced).unwrap();
+    assert!(
+        crate::keys::open_vault_key_any(Some(&f.home), &load(&synced), &revoked.vaults[&public])
+            .is_err()
+    );
+    assert!(!crate::state::StoredVault::of(vault).same_key(&revoked.vaults[&public]));
+    assert_eq!(f.home.creator_pin().unwrap().unwrap().version, 2);
+    assert!(crate::keys::open_vault_key_any(Some(&f.home), &load(&synced), vault).is_err());
+
+    f.server.exec("DELETE FROM creator_registries", &[]);
+    let (without_registry, _) = session::sync_now(&f.home, &synced).unwrap();
+    assert!(without_registry.creator_registry.is_none());
+    assert!(
+        crate::keys::open_vault_key_any(
+            Some(&f.home),
+            &load(&synced),
+            &without_registry.vaults[&public]
+        )
+        .is_err()
+    );
+    assert!(
+        crate::keys::open_vault_key_any(
+            Some(&f.home),
+            &load(&synced),
+            &without_registry.vaults[&legacy]
+        )
+        .is_ok()
     );
 }

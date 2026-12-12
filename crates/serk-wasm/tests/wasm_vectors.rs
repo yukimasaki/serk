@@ -1572,7 +1572,9 @@ fn adopt_master_verified_into_prf_keyring() {
 
 #[wasm_bindgen_test]
 fn public_vault_wrap_golden_vectors_in_keyring() {
-    use serk_core::test_vectors::{account_encryption as v, account_key_vectors as old};
+    use serk_core::test_vectors::{
+        account_encryption as v, account_key_vectors as old, creator as cv,
+    };
     use serk_wasm::AccountEncryptionBinding;
 
     let metadata_json = r#"{"name":"Golden Vault","description":""}"#;
@@ -1615,6 +1617,8 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
     keyring
         .verify_account_encryption_keypair(&binding, &public_key, v::PRIVATE_WRAP)
         .unwrap();
+    let registry = serde_json::to_string(&cv::registry()).unwrap();
+    let pin = serde_json::to_string(&cv::pin()).unwrap();
     keyring
         .unlock_vault_with_account_encryption_key(
             &binding,
@@ -1623,29 +1627,21 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
             &public_key,
             v::PUBLIC_MAC,
             v::PRIVATE_WRAP,
-            v::VAULT_WRAP,
+            cv::SIGNED,
+            &registry,
+            &pin,
         )
         .unwrap();
     assert_vault_key(&keyring);
 
-    assert!(
-        keyring
-            .unlock_vault_with_account_encryption_key(
-                &binding,
-                v::VAULT_ID,
-                v::KEY_EPOCH,
-                &public_key,
-                "wrong-mac",
-                v::PRIVATE_WRAP,
-                v::VAULT_WRAP,
-            )
-            .is_err()
-    );
-
-    for (vault_id, epoch, wrapped) in [
-        (v::VAULT_ID, v::KEY_EPOCH + 1, v::VAULT_WRAP),
-        ("other", v::KEY_EPOCH, v::VAULT_WRAP),
-        (v::VAULT_ID, v::KEY_EPOCH, old::VAULT_WRAP),
+    let mut bad_registry = cv::registry();
+    bad_registry.mac = "invalid-mac".into();
+    let bad_registry = serde_json::to_string(&bad_registry).unwrap();
+    for (vault_id, epoch, wrapped, registry) in [
+        (v::VAULT_ID, v::KEY_EPOCH + 1, cv::SIGNED, registry.as_str()),
+        ("other", v::KEY_EPOCH, cv::SIGNED, registry.as_str()),
+        (v::VAULT_ID, v::KEY_EPOCH, v::VAULT_WRAP, registry.as_str()),
+        (v::VAULT_ID, v::KEY_EPOCH, cv::SIGNED, bad_registry.as_str()),
     ] {
         assert!(
             keyring
@@ -1657,10 +1653,29 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
                     v::PUBLIC_MAC,
                     v::PRIVATE_WRAP,
                     wrapped,
+                    registry,
+                    &pin,
                 )
                 .is_err()
         );
     }
+    let signature_text = cv::SIGNED.splitn(6, ':').nth(4).unwrap();
+    let mismatched_signature = cv::SIGNED.replacen(signature_text, &"A".repeat(86), 1);
+    assert!(
+        keyring
+            .unlock_vault_with_account_encryption_key(
+                &binding,
+                v::VAULT_ID,
+                v::KEY_EPOCH,
+                &public_key,
+                v::PUBLIC_MAC,
+                v::PRIVATE_WRAP,
+                &mismatched_signature,
+                &registry,
+                &pin,
+            )
+            .is_err()
+    );
     assert!(!keyring.has_vault("other"));
     assert_vault_key(&keyring);
 
@@ -1716,18 +1731,22 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
         .unwrap();
     keyring.close_vault(v::VAULT_ID);
     assert!(!keyring.has_vault(v::VAULT_ID));
-    keyring
-        .unlock_vault_with_account_encryption_key(
-            &fresh_binding,
-            v::VAULT_ID,
-            v::KEY_EPOCH,
-            &fresh_public,
-            &fresh.public_key_mac(),
-            &fresh.wrapped_private_key(),
-            &wrapped,
-        )
-        .unwrap();
-    assert_vault_key(&keyring);
+    assert!(
+        keyring
+            .unlock_vault_with_account_encryption_key(
+                &fresh_binding,
+                v::VAULT_ID,
+                v::KEY_EPOCH,
+                &fresh_public,
+                &fresh.public_key_mac(),
+                &fresh.wrapped_private_key(),
+                &wrapped,
+                &registry,
+                &pin,
+            )
+            .is_err()
+    );
+    assert!(!keyring.has_vault(v::VAULT_ID));
     assert!(
         keyring
             .verify_account_encryption_keypair(&binding, &fresh_public, v::PRIVATE_WRAP)

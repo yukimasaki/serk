@@ -31,6 +31,8 @@ import {
   type ServerVault,
   type SyncPage,
   type AccountEncryptionState,
+  type CreatorRegistry,
+  type CreatorRegistryPin,
   type VaultRewrap,
   type WrapBinding,
 } from "../api/client";
@@ -101,6 +103,7 @@ import {
 import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
 import { RotationBatcher } from "./rotationBatch";
 import { searchableText } from "./search";
+import { browserCreatorPin, parseCreatorPin, sameCreatorPin, saveBrowserCreatorPin } from "../wasm/creatorPin";
 import { isSymmetricVaultWrap, publicVaultRecipient } from "../wasm/publicVaultWrap";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "./types";
 
@@ -1069,6 +1072,8 @@ export class VaultSession {
    */
   private openedAs = new Map<string, ServerVault>();
   private accountEncryption: AccountEncryptionState | null = null;
+  private creatorRegistry: CreatorRegistry | null = null;
+  private openedCreator = new Map<string, { snapshot: string; pin: CreatorRegistryPin }>();
   private cursor = 0;
   /** 全件の取り直しの続きのトークン（直近のページの応答のもの）。 */
   private continuation: string | null = null;
@@ -1651,6 +1656,8 @@ export class VaultSession {
     this.openVaults.clear();
     this.openedAs.clear();
     this.accountEncryption = null;
+    this.creatorRegistry = null;
+    this.openedCreator.clear();
     this.cursor = 0;
     this.continuation = null;
     this.syncing = null;
@@ -2038,6 +2045,27 @@ export class VaultSession {
     this.emit();
   }
 
+  get acceptsCreatorCheckpoint(): boolean {
+    return this.accountId !== null && this.master.account !== null;
+  }
+
+  async importCreatorCheckpoint(contents: string): Promise<void> {
+    const pin = contents.length <= 4096 ? parseCreatorPin(contents) : null;
+    const current = this.master.account?.id;
+    if (!pin || pin.account_id !== this.accountId || pin.account_key_id !== current) {
+      throw new UserError("署名鍵の確認値が、このアカウントと一致しません。");
+    }
+    const existing = browserCreatorPin(pin.account_id, pin.account_key_id);
+    if (existing && (existing.version > pin.version || (existing.version === pin.version && !sameCreatorPin(existing, pin)))) {
+      throw new UserError("署名鍵の確認値を更新できません。");
+    }
+    if (!saveBrowserCreatorPin(pin)) throw new UserError("署名鍵の確認値を更新できません。");
+    await this.exclusive(this.epoch, (keyring) => this.revokeStale(keyring, new Set()));
+    await this.syncing?.catch(() => undefined);
+    this.creatorRegistry = null;
+    await this.sync();
+  }
+
   /** サーバのセッションを失効させ、鍵と内容を捨てる。進行中のロック解除は取り消す。 */
   async logout(): Promise<void> {
     this.loggedOut = true;
@@ -2242,6 +2270,23 @@ export class VaultSession {
       await loadEncryption();
       if (this.keyring !== keyring) return () => undefined;
     }
+    const refreshCreator = [...this.vaults.values()].some((entry) => entry.server.key_wrap_kind === "hpke")
+      || page.vaults.some((v) => v.key_wrap_kind === "hpke");
+    const candidate = refreshCreator ? await this.api.creatorRegistry() : null;
+    if (this.keyring !== keyring) return () => undefined;
+    let registry: CreatorRegistry | null = null;
+    const accountId = this.accountId;
+    const accountKeyId = this.master.account?.id;
+    if (candidate && accountId && accountKeyId) {
+      const pin = browserCreatorPin(accountId, accountKeyId);
+      if (pin) {
+        const next = parseCreatorPin(await keyring.verifyCreatorRegistry(accountId, candidate, pin));
+        if (this.keyring !== keyring) return () => undefined;
+        if (next && saveBrowserCreatorPin(next)) registry = candidate;
+      }
+    }
+    const changedCreator = JSON.stringify(registry) !== JSON.stringify(this.creatorRegistry);
+    this.creatorRegistry = registry;
     const deletedVaults = new Set(page.deleted.filter((d) => d.item_id === null).map((d) => d.vault_id));
     const deletedItems = new Set(
       page.deleted.filter((d) => d.item_id !== null).map((d) => itemKey(d.vault_id, d.item_id!)),
@@ -2263,6 +2308,7 @@ export class VaultSession {
     for (const id of deletedVaults) {
       await keyring.forgetVault(id);
       this.openedAs.delete(id);
+      this.openedCreator.delete(id);
     }
     // 削除の記録は、鍵の世代を照らす前に当てる（作り直された Vault を、削除より前の世代と比べない）。
     // 当てるのはサーバの削除の記録なので、このページを当てずに終わっても（ロック）正しい。
@@ -2276,7 +2322,17 @@ export class VaultSession {
     const redecrypt = new Set<string>();
     // このページで照らす Vault と、削除された Vault（鍵は上で捨てた）は、あとの `revokeStale` で照らさない。
     const inPageVaults = new Set([...page.vaults.map((v) => v.id), ...deletedVaults]);
-    for (const v of page.vaults) {
+    const vaults = [...page.vaults];
+    if (changedCreator) {
+      // 一覧の失効・更新だけが届いたときも、既に開いた公開鍵ラップを照合し直す。
+      for (const { server } of this.vaults.values()) {
+        if (server.key_wrap_kind === "hpke" && !inPageVaults.has(server.id)) {
+          vaults.push(server);
+          inPageVaults.add(server.id);
+        }
+      }
+    }
+    for (const v of vaults) {
       const prev = prevVault(v.id);
       if (prev && prev.server.sync_cursor > v.sync_cursor) continue;
       // 鍵が変わっていなくても照らす（ほかのタブが確かめた世代が上がっているかもしれない）。
@@ -2457,15 +2513,21 @@ export class VaultSession {
       return false;
     }
     const held = this.openedAs.get(v.id);
-    if (held && sameVaultKey(held, v)) return true;
+    const creator = this.openedCreator.get(v.id);
+    const creatorCurrent = creator !== undefined && this.creatorRegistry !== null
+      && creator.snapshot === JSON.stringify(this.creatorRegistry)
+      && sameCreatorPin(creator.pin, browserCreatorPin(creator.pin.account_id, creator.pin.account_key_id));
+    if (held && sameVaultKey(held, v) && (isSymmetricVaultWrap(v) || creatorCurrent)) return true;
     if (mode === "use") {
       if (held && (!isSymmetricVaultWrap(held) || !isSymmetricVaultWrap(v))) {
         await keyring.closeVault(v.id);
         this.openedAs.delete(v.id);
+        this.openedCreator.delete(v.id);
       }
       return false;
     }
     this.openedAs.delete(v.id);
+    this.openedCreator.delete(v.id);
 
     let state = this.accountEncryption;
     let recipient = publicVaultRecipient(v, this.accountId, state);
@@ -2483,7 +2545,26 @@ export class VaultSession {
         return false;
       }
     }
-    const opened = await keyring.openVault(v.id, v.key_epoch, v.wrapped_key, v.account_key_id ?? null, recipient ?? undefined);
+    let opened: boolean;
+    if (recipient === null) {
+      opened = await keyring.openVault(v.id, v.key_epoch, v.wrapped_key, v.account_key_id ?? null);
+    } else {
+      const registry = this.creatorRegistry;
+      const pin = browserCreatorPin(recipient.accountId, recipient.key.account_key_id);
+      if (!registry || !pin) {
+        await keyring.closeVault(v.id);
+        return false;
+      }
+      const encoded = await keyring.openPublicVault(v.id, v.key_epoch, v.wrapped_key, recipient, registry, pin);
+      if (this.keyring !== keyring) return false;
+      const verified = parseCreatorPin(encoded);
+      if (!verified || !saveBrowserCreatorPin(verified)) {
+        await keyring.closeVault(v.id);
+        return false;
+      }
+      this.openedCreator.set(v.id, { snapshot: JSON.stringify(registry), pin: verified });
+      opened = true;
+    }
     if (this.keyring !== keyring) return false;
     if (opened) {
       if (recipient !== null) this.accountEncryption = state;

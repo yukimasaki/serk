@@ -215,6 +215,70 @@ impl Home {
         Ok(cache)
     }
 
+    pub fn creator_pin(&self) -> anyhow::Result<Option<serk_core::creator::CreatorRegistryPin>> {
+        self.read(CREATOR_PIN)
+    }
+
+    /// 検証済みの版を記録する。初回の控えは信頼済みの経路から取り込む。
+    pub fn creator_pending(
+        &self,
+    ) -> anyhow::Result<Option<serk_core::creator::CreatorRegistryPin>> {
+        self.read(CREATOR_PENDING)
+    }
+
+    pub fn save_creator_pending(
+        &self,
+        pin: &serk_core::creator::CreatorRegistryPin,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock(CREATOR_PIN_LOCK)?;
+        if let Some(pending) = self.creator_pending()? {
+            if pending == *pin {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                pending.account_id == pin.account_id
+                    && pending.account_key_id != pin.account_key_id,
+                "先に保留中の署名鍵一覧の登録を確認してください"
+            );
+            // 呼び出し元は更新先の Account Key を開いたうえで、サーバの現在の鍵を確認している。
+        }
+        self.write(CREATOR_PENDING, pin)
+    }
+
+    pub fn clear_creator_pending(
+        &self,
+        pin: &serk_core::creator::CreatorRegistryPin,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock(CREATOR_PIN_LOCK)?;
+        if self.creator_pending()?.as_ref() == Some(pin) {
+            self.remove(CREATOR_PENDING)?;
+        }
+        Ok(())
+    }
+
+    pub fn save_creator_pin(
+        &self,
+        pin: &serk_core::creator::CreatorRegistryPin,
+        trusted_import: bool,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock(CREATOR_PIN_LOCK)?;
+        match self.creator_pin()? {
+            Some(old)
+                if old.account_id == pin.account_id && old.account_key_id == pin.account_key_id =>
+            {
+                anyhow::ensure!(
+                    old.version < pin.version || old == *pin,
+                    "署名鍵一覧が以前の版に戻されたか、同じ版で内容が変わりました"
+                );
+                if old == *pin {
+                    return Ok(());
+                }
+            }
+            _ => anyhow::ensure!(trusted_import, "署名鍵一覧の確認済みの版がありません"),
+        }
+        self.write(CREATOR_PIN, pin)
+    }
+
     pub fn save_cache(&self, cache: &Cache) -> anyhow::Result<()> {
         self.write(CACHE, cache)
     }
@@ -307,6 +371,9 @@ impl Home {
             SESSION_LOCK,
             CACHE_LOCK,
             ACCOUNT_LOCK,
+            CREATOR_PIN,
+            CREATOR_PENDING,
+            CREATOR_PIN_LOCK,
         ] {
             match self.remove(name) {
                 Ok(true) => removed.push(name),
@@ -448,6 +515,9 @@ const ACCOUNT: &str = "account.json";
 const SESSION: &str = "session.json";
 const CACHE: &str = "cache.json";
 const KNOWN: &str = "known-revisions.json";
+const CREATOR_PIN: &str = "creator-registry-pin.json";
+const CREATOR_PENDING: &str = "creator-registry-pending.json";
+const CREATOR_PIN_LOCK: &str = "creator-registry-pin.lock";
 const SESSION_LOCK: &str = "session.lock";
 const CACHE_LOCK: &str = "cache.lock";
 const ACCOUNT_LOCK: &str = "account.lock";
@@ -523,6 +593,8 @@ pub struct StoredVault {
     /// 預託時に検証した公開鍵ラップの識別情報と暗号文のダイジェスト。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_wrap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_checkpoint: Option<serk_core::creator::CreatorRegistryPin>,
 }
 
 /// `encrypted_metadata` のダイジェスト（[`StoredVault::metadata`]）。
@@ -572,6 +644,10 @@ impl StoredVault {
             version: v.version,
             metadata: Some(metadata_digest(&v.encrypted_metadata)),
             public_wrap: public_wrap_digest(v),
+            creator_checkpoint: v
+                .creator_registry
+                .as_ref()
+                .and_then(|registry| registry.checkpoint().ok()),
         }
     }
 
@@ -580,6 +656,10 @@ impl StoredVault {
         self.generation == v.generation
             && self.key_epoch == v.key_epoch
             && self.public_wrap == public_wrap_digest(v)
+            && self.creator_checkpoint
+                == v.creator_registry
+                    .as_ref()
+                    .and_then(|registry| registry.checkpoint().ok())
     }
 
     /// 預けた鍵と名前が、この Vault の今のものか（作り直されておらず、鍵も名前も変わっていない）。
@@ -1027,6 +1107,8 @@ pub struct CachedVault {
     pub wrapping: VaultWrapping,
     #[serde(skip)]
     pub(crate) account_encryption: Option<std::sync::Arc<AccountEncryptionState>>,
+    #[serde(skip)]
+    pub(crate) creator_registry: Option<std::sync::Arc<serk_core::creator::CreatorRegistry>>,
 }
 
 /// Vault Key の公開鍵ラップの識別情報。従来のサーバとキャッシュにはこの欄が無い。
@@ -1106,6 +1188,8 @@ pub struct Cache {
     /// 公開鍵レコードは Vault・カーソルと同じファイルに保存する。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_encryption: Option<AccountEncryptionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_registry: Option<serk_core::creator::CreatorRegistry>,
     pub vaults: BTreeMap<String, CachedVault>,
     /// Vault の ID ごとのアイテム。
     pub items: BTreeMap<String, BTreeMap<String, CachedItem>>,
@@ -1218,12 +1302,15 @@ impl KnownRevisions {
 impl Cache {
     pub(crate) fn attach_account_encryption(&mut self) {
         let record = self.account_encryption.clone().map(std::sync::Arc::new);
+        let creator_registry = self.creator_registry.clone().map(std::sync::Arc::new);
         for vault in self.vaults.values_mut() {
-            vault.account_encryption = if vault.wrapping.is_symmetric() {
-                None
+            if vault.wrapping.is_symmetric() {
+                vault.account_encryption = None;
+                vault.creator_registry = None;
             } else {
-                record.clone()
-            };
+                vault.account_encryption = record.clone();
+                vault.creator_registry = creator_registry.clone();
+            }
         }
     }
 
@@ -1329,6 +1416,7 @@ mod tests {
             account_key_id: None,
             wrapping: Default::default(),
             account_encryption: None,
+            creator_registry: None,
         };
         let mut cache = Cache::default();
         for x in [
@@ -1349,6 +1437,7 @@ mod tests {
                     version,
                     metadata: None,
                     public_wrap: None,
+                    creator_checkpoint: None,
                 },
             );
         }

@@ -176,6 +176,7 @@ export function AccountRows({ session }: { session: VaultSession }) {
           </Button>
         </SettingsRow>
       )}
+      {session.acceptsCreatorCheckpoint && <CreatorCheckpointRow session={session} />}
       {form === "password" ? (
         <PasswordForm
           session={session}
@@ -193,6 +194,41 @@ export function AccountRows({ session }: { session: VaultSession }) {
         </SettingsRow>
       )}
     </>
+  );
+}
+
+function CreatorCheckpointRow({ session }: { session: VaultSession }) {
+  const label = useId();
+  const [status, setStatus] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = async (file: File) => {
+    setBusy(true);
+    try {
+      if (file.size > 4096) throw new Error("確認値のファイルが大きすぎます。");
+      await session.importCreatorCheckpoint(await file.text());
+      setStatus("インポートしました。");
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : "インポートに失敗しました。");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <SettingsRow label="署名鍵の確認値" labelId={label} note="信頼済みの端末から受け取ったファイルを指定してください。">
+      <input
+        type="file"
+        spellCheck={false}
+        accept=".json,application/json"
+        aria-labelledby={label}
+        disabled={busy}
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file) void load(file);
+        }}
+      />
+      {status && <span role="status">{status}</span>}
+    </SettingsRow>
   );
 }
 

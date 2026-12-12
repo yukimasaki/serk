@@ -93,10 +93,30 @@ pub enum Approval {
     Denied(DenyReason),
 }
 
+#[derive(serde::Serialize)]
+pub struct CreatorEnrollment {
+    pub signer_id: String,
+    pub service_id: String,
+    pub public_key: String,
+    pub proof: String,
+}
+
 /// OS ごとの処理。
 pub trait Platform: Send + Sync {
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を取り出す（初回は作って保護する）。
     fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError>;
+    fn creator_enrollment(
+        &self,
+        _account_id: &str,
+        _nonce: &[u8; 32],
+        _create: bool,
+    ) -> Result<CreatorEnrollment, PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "署名鍵の登録はサービスモードで行います",
+        ))
+    }
+
     /// 承認ダイアログを出す。時間付き許可を提示するとき（`prompt.timed` がある）は、
     /// 本人確認の前に、今回のみ・時間付き・拒否を利用者に選ばせる。
     fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError>;
@@ -192,6 +212,7 @@ pub struct Service<P> {
     /// ロック中に `keys.json` を書き換えるあいだと、解錠が `keys.json` を読んでから
     /// メモリに載せ終えるまでを排他にする。`prompt_lock` を持ったまま取ってよいが、逆はしない。
     sealed_lock: Mutex<()>,
+    creator_lock: Mutex<()>,
     /// 起動時に読んだ `policy.json` の中身（無ければ `None`）。MAC の対象。
     policy_bytes: Option<Vec<u8>>,
     platform: P,
@@ -270,6 +291,7 @@ impl<P: Platform> Service<P> {
             core: Mutex::new(AgentCore::new(config)),
             prompt_lock: Mutex::new(()),
             sealed_lock: Mutex::new(()),
+            creator_lock: Mutex::new(()),
             policy_bytes,
             platform,
             clock,
@@ -514,6 +536,9 @@ impl<P: Platform> Service<P> {
                     "pipe_client_pid": conn.pipe_client_pid,
                 }),
             ),
+            Command::CreatorEnrollment { account_id, nonce } => {
+                self.creator_enrollment(id, &account_id, &nonce, proof)
+            }
             Command::Status => self.status(id),
             Command::CheckKeys { key_ids } => match self.core().check_keys(self.now(), &key_ids) {
                 Ok(available) => Response::ok(id, json!({"available": available})),
@@ -1268,14 +1293,17 @@ impl<P: Platform> Service<P> {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         core.replace_config(self.now(), config);
         // 前のポリシーで作った承認の要求（時間付きの許可を提示したものなど）は使わせない
-        let mut pending = lock_ignoring_poison(&s.pending);
-        for kind in [
-            ApprovalKind::Access,
-            ApprovalKind::Forget,
-            ApprovalKind::Policy,
-            ApprovalKind::ExtensionUnlock,
-        ] {
-            pending.discard_kind(kind);
+        {
+            let mut pending = lock_ignoring_poison(&s.pending);
+            for kind in [
+                ApprovalKind::Access,
+                ApprovalKind::Forget,
+                ApprovalKind::Policy,
+                ApprovalKind::ExtensionUnlock,
+                ApprovalKind::CreatorEnrollment,
+            ] {
+                pending.discard_kind(kind);
+            }
         }
         Ok(())
     }
@@ -1523,6 +1551,65 @@ impl<P: Platform> Service<P> {
         self.core()
             .key_lookup(self.now(), key_id)
             .map_err(|e| engine_err(id, &e))
+    }
+
+    fn creator_enrollment(
+        &self,
+        id: Option<u64>,
+        account_id: &str,
+        nonce: &[u8; 32],
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "署名鍵の登録はサービスモードで行います",
+            );
+        };
+        let _guard = lock_ignoring_poison(&self.creator_lock);
+        let (epoch, generation) = {
+            let mut core = self.core();
+            match core.generation(self.now()) {
+                Ok(generation) => (core.lock_epoch(), generation),
+                Err(err) => return engine_err(id, &err),
+            }
+        };
+        let result = match self.platform.creator_enrollment(account_id, nonce, false) {
+            Err(err) if err.code == ErrorCode::NotFound => {
+                let prompt = ConfirmText {
+                    heading: "署名鍵の登録".into(),
+                    body: format!("アカウント ID {account_id}"),
+                    approve_label: "登録".into(),
+                    timed_label: None,
+                };
+                if let Err(response) = self.signed_gate(
+                    signed,
+                    id,
+                    Subject::creator_enrollment(account_id, nonce),
+                    &prompt,
+                    None,
+                    epoch,
+                    Some(generation),
+                    proof,
+                ) {
+                    return response;
+                }
+                let mut core = self.core();
+                if core.generation(self.now()).ok() != Some(generation) {
+                    return engine_err(id, &EngineError::SessionChanged);
+                }
+                self.platform.creator_enrollment(account_id, nonce, true)
+            }
+            existing => existing,
+        };
+        if self.core().generation(self.now()).ok() != Some(generation) {
+            return engine_err(id, &EngineError::SessionChanged);
+        }
+        match result {
+            Ok(enrollment) => Response::ok(id, json!(enrollment)),
+            Err(err) => platform_err(id, err),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1890,6 +1977,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockState {
+        creators: std::collections::BTreeMap<String, serk_core::creator::CreatorSigningKey>,
         approvals: Vec<Approval>,
         prompts: Vec<PromptText>,
         unlock_calls: usize,
@@ -1934,6 +2022,30 @@ mod tests {
                 h();
             }
             Ok(self.luk.clone())
+        }
+        fn creator_enrollment(
+            &self,
+            account_id: &str,
+            nonce: &[u8; 32],
+            create: bool,
+        ) -> Result<CreatorEnrollment, PlatformError> {
+            let mut state = self.st();
+            if create {
+                state
+                    .creators
+                    .entry(account_id.into())
+                    .or_insert_with(|| serk_core::creator::CreatorSigningKey::generate().unwrap());
+            }
+            let key = state
+                .creators
+                .get(account_id)
+                .ok_or_else(|| PlatformError::new(ErrorCode::NotFound, "署名鍵がありません"))?;
+            Ok(CreatorEnrollment {
+                signer_id: key.signer_id(),
+                service_id: "0123456789abcdef0123456789abcdef".into(),
+                public_key: key.public_key(),
+                proof: key.prove_possession(account_id, nonce).unwrap(),
+            })
         }
         fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
             let hook = self.st().on_approve.take();
@@ -3184,6 +3296,43 @@ mod tests {
         serk_core::encrypt(&k, pt, &Aad::item("prod", item, 1))
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn creator_enrollment_requires_once_approval_for_the_same_account_before_creating() {
+        let f = Signed::new();
+        let nonce = [42; 32];
+        let request = |account_id: &str| {
+            json!({
+                "v": 2, "cmd": "creator_enrollment", "account_id": account_id,
+                "request_nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce),
+            })
+            .to_string()
+        };
+        let line = request("account-A");
+        assert_eq!(code(&f.send(&line)), "locked");
+        f.unlock();
+        let challenge = f.challenge(&line);
+        assert!(f.mock.st().creators.is_empty());
+        let wrong = f.send(&with_proof(
+            &request("account-B"),
+            &challenge,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&wrong), "bad_request");
+        assert!(f.mock.st().creators.is_empty());
+        let response = f.approved(&line, key(), CHOICE_ONCE);
+        let result = &response["result"];
+        assert_eq!(f.mock.st().creators.len(), 1);
+        serk_core::creator::verify_enrollment_proof(
+            "account-A",
+            &nonce,
+            result["public_key"].as_str().unwrap(),
+            result["proof"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f.send(&line)["result"]["public_key"], result["public_key"]);
     }
 
     #[test]

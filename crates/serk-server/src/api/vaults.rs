@@ -18,6 +18,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
+use serk_core::account_encryption::{AccountEncryptionBinding, PublicVaultKeyBinding};
+use serk_core::creator::SignedVaultWrap;
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
@@ -253,8 +255,10 @@ pub async fn create(
             if req.key_hierarchy != Some(2) {
                 return Err(ApiError::Conflict("key_hierarchy_changed"));
             }
-            validate_vault_wrap(&req.wrapped_key, id, generation)?;
-            Some((id, generation))
+            let signed = SignedVaultWrap::parse(&req.wrapped_key)
+                .map_err(|_| ApiError::BadRequest("invalid_creator_signature"))?;
+            validate_vault_wrap(signed.wrapped, id, generation)?;
+            Some((id, generation, signed))
         }
         _ => return Err(ApiError::BadRequest("invalid_vault_wrap_recipient")),
     };
@@ -262,16 +266,42 @@ pub async fn create(
     // 世代の照合は、書き込みと同じトランザクションの中で行う（切り替えと直列にする）。
     let mut tx = user.begin_write(&state).await?;
     let account_key_id = match recipient {
-        Some((id, generation)) => Some(
-            check_vault_recipient(
+        Some((id, generation, signed)) => {
+            let account_key_id = check_vault_recipient(
                 &mut tx,
                 user.user_id,
                 id,
                 generation,
                 req.account_key_id.as_deref(),
             )
-            .await?,
-        ),
+            .await?;
+            let registry = super::creator_registry::load(&mut *tx, user.user_id)
+                .await?
+                .ok_or(ApiError::Conflict("creator_registry_missing"))?;
+            let account_id: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT public_id FROM users WHERE id = ?")
+                    .bind(user.user_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let account_id =
+                account_id.ok_or_else(|| ApiError::internal("public_id がありません"))?;
+            use base64::Engine as _;
+            let account_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(account_id);
+            let binding = PublicVaultKeyBinding {
+                recipient: AccountEncryptionBinding {
+                    account_id: &account_id,
+                    key_id: id,
+                    generation: u64::try_from(generation)
+                        .map_err(|_| ApiError::BadRequest("invalid_recipient_key_generation"))?,
+                },
+                vault_id: &req.id,
+                key_epoch: 1,
+            };
+            registry
+                .validate_vault_signature(&account_key_id, &binding, &signed)
+                .map_err(|_| ApiError::BadRequest("invalid_creator_signature"))?;
+            Some(account_key_id)
+        }
         None => {
             check_wrapping_key(
                 &mut tx,

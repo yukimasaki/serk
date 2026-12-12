@@ -1169,7 +1169,30 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
     let encrypted_metadata = encrypt_vault_metadata(&vault_key, vault_binding.vault_id, &metadata)
         .unwrap()
         .to_string();
-    let wrapped = wrap_to_public_key(&public, &vault_key, &vault_binding).unwrap();
+    use serk_core::creator::{CreatorRegistry, CreatorSigner, CreatorSigningKey, SignedVaultWrap};
+    let creator = CreatorSigningKey::generate().unwrap();
+    let raw_wrap = wrap_to_public_key(&public, &vault_key, &vault_binding).unwrap();
+    let wrapped = creator
+        .sign_vault_wrap(
+            &creator.signer_id(),
+            &alice.account_key_id,
+            &vault_binding,
+            &raw_wrap,
+        )
+        .unwrap();
+    let mut registry = CreatorRegistry {
+        account_id: account_id.into(),
+        account_key_id: alice.account_key_id.clone(),
+        version: 1,
+        signers: vec![CreatorSigner {
+            signer_id: creator.signer_id(),
+            service_id: key_id.clone(),
+            public_key: creator.public_key(),
+            revoked: false,
+        }],
+        mac: String::new(),
+    };
+    registry.authenticate(&alice.account_key).unwrap();
     let body = json!({
         "id": vault_binding.vault_id,
         "encrypted_metadata": encrypted_metadata,
@@ -1282,6 +1305,16 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
         .await;
     assert_eq!(retry.status, StatusCode::OK, "{}", retry.raw);
     assert_eq!(fresh.body, retry.body);
+    let res = app
+        .call(
+            Method::PUT,
+            "/api/v1/account/creator-keys",
+            Some(&alice.token),
+            None,
+            Some(json!({"registry": registry, "current_auth_key": alice.c.auth_key_b64})),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
     let mut replacement = record.clone();
     replacement["key_id"] = json!(generate_key_id().unwrap());
     let res = app
@@ -1306,12 +1339,21 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
     assert_eq!(res.status, StatusCode::CONFLICT);
     assert_eq!(res.body["error"], "recipient_key_unregistered");
 
-    let (header_and_enc, ciphertext) = wrapped.rsplit_once(':').unwrap();
+    let (header_and_enc, ciphertext) = raw_wrap.rsplit_once(':').unwrap();
     let (header_and_id, _) = header_and_enc.rsplit_once(':').unwrap();
     let low_order_enc = URL_SAFE_NO_PAD.encode([0; 32]);
-    let invalid_enc = format!("{header_and_id}:{low_order_enc}:{ciphertext}");
+    let malformed = format!("{header_and_id}:{low_order_enc}:{ciphertext}");
+    let invalid_enc = creator
+        .sign_vault_wrap(
+            &creator.signer_id(),
+            &alice.account_key_id,
+            &vault_binding,
+            &malformed,
+        )
+        .unwrap();
     for (field, value, expected) in [
         ("wrapped_key", json!(invalid_enc), "invalid_envelope"),
+        ("wrapped_key", json!(raw_wrap), "invalid_creator_signature"),
         (
             "recipient_key_id",
             json!(generate_key_id().unwrap()),
@@ -1325,7 +1367,7 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
         (
             "wrapped_key",
             json!(URL_SAFE_NO_PAD.encode([8; 32])),
-            "invalid_envelope",
+            "invalid_creator_signature",
         ),
         (
             "wrapped_key",
@@ -1339,7 +1381,7 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
                 .unwrap()
                 .to_string()
             ),
-            "invalid_envelope",
+            "invalid_creator_signature",
         ),
         (
             "key_wrap_kind",
@@ -1388,7 +1430,12 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
     assert_eq!(downloaded["recipient_key_generation"], 1);
     assert_eq!(
         secret
-            .open_vault_key(downloaded["wrapped_key"].as_str().unwrap(), &vault_binding)
+            .open_vault_key(
+                SignedVaultWrap::parse(downloaded["wrapped_key"].as_str().unwrap())
+                    .unwrap()
+                    .wrapped,
+                &vault_binding
+            )
             .unwrap(),
         vault_key,
     );

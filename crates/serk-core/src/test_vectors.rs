@@ -1740,3 +1740,40 @@ mod tests {
         );
     }
 }
+
+/// 作成者認証の共通 golden vector。Ed25519 と MAC は Python で独立に計算した。
+pub mod creator {
+    use crate::creator::{CreatorRegistry, CreatorRegistryPin, CreatorSigner};
+
+    pub const ACCOUNT_KEY_ID: &str = "00112233445566778899aabbccddeeff";
+    pub const SIGNER_ID: &str = "abababcdabababcdabababcdabababcd";
+    pub const SERVICE_ID: &str = "ab00abcdab00abcdab00abcdab00abcd";
+    pub const PUBLIC_KEY: &str = "GX9rI-FshTLGq8g4-s1ep4m-DHaykgM0A5v6iz02jWE";
+    pub const REGISTRY_MAC: &str = "z2LcTQHZzG-TqbCTI6-r353N6sPCxZigRT9oT1rTVYg";
+    pub const REGISTRY_DIGEST: &str = "hD_tVPKl5CXoNNdFloIWrrXdNJZ64mlZmXHFEAAH3y8";
+    pub const SIGNED: &str = "v1:creator-signed:ed25519:abababcdabababcdabababcdabababcd:M3G_EqMA31ax5E-mIVioRqxEVOGv4nZAq3INwbWm0GcGznsBlqfkBI68iedKyHX3x3ZacpmdGcIx3YxRgszWBA:v1:vault-key:hpke-x25519-hkdf-sha256-chacha20poly1305:0123456789abcdef0123456789abcdef:CaJkmkt7eYo-MF73qky8PRAJgxhvjQwMHiBT_jEKy2k:XGvmhIRNpqDFptNVt7JARRWV6ZkLOKmrw5rzWvbTSybYfK1tj5zUY0b1XFKLl0wY";
+
+    pub fn registry() -> CreatorRegistry {
+        CreatorRegistry {
+            account_id: super::account_encryption::ACCOUNT_ID.into(),
+            account_key_id: ACCOUNT_KEY_ID.into(),
+            version: 1,
+            signers: vec![CreatorSigner {
+                signer_id: SIGNER_ID.into(),
+                service_id: SERVICE_ID.into(),
+                public_key: PUBLIC_KEY.into(),
+                revoked: false,
+            }],
+            mac: REGISTRY_MAC.into(),
+        }
+    }
+
+    pub fn pin() -> CreatorRegistryPin {
+        CreatorRegistryPin {
+            account_id: super::account_encryption::ACCOUNT_ID.into(),
+            account_key_id: ACCOUNT_KEY_ID.into(),
+            version: 1,
+            digest: REGISTRY_DIGEST.into(),
+        }
+    }
+}

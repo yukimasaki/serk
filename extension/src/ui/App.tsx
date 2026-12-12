@@ -266,6 +266,32 @@ export function App({ bridge }: { bridge: Bridge }) {
         </div>
       )}
       {body}
+      {view.agent === null && !busy && (
+        <details className="mt-3 text-sm">
+          <summary>署名鍵の確認値をインポート</summary>
+          <label className="block">
+            信頼済みの端末から受け取ったファイル
+            <input
+              className="block"
+              type="file"
+              spellCheck={false}
+              accept=".json,application/json"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (!file) return;
+                if (file.size > 4096) {
+                  setError("確認値のファイルが大きすぎます。");
+                  return;
+                }
+                void file.text()
+                  .then((contents) => send({ type: "trustCreatorCheckpoint", contents }))
+                  .catch(() => setError("インポートに失敗しました。"));
+              }}
+            />
+          </label>
+        </details>
+      )}
     </Shell>
   );
 }
