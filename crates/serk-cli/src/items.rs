@@ -1440,6 +1440,11 @@ pub fn item_edit(
 }
 
 pub fn item_delete(ctx: &Ctx, vault: Option<&str>, name: &str, purge: bool) -> anyhow::Result<()> {
+    if purge {
+        let account = ctx.home.account()?;
+        account.ensure_logged_in()?;
+        anyhow::ensure!(!account.approval_login, "{}", session::USE_WEBUI);
+    }
     let (account, store) = open_for_write(ctx)?;
     let v = store.vault(vault)?;
     let found = store.item(&v, name, purge)?;
