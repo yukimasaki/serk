@@ -174,6 +174,33 @@ impl Home {
         Ok((account, out))
     }
 
+    /// 承認したアカウントと現行のローカル設定の照合、セッションの入れ替えを直列に行う。
+    pub(crate) fn save_approval_login(
+        &self,
+        session: &Session,
+        update: impl FnOnce(Option<Account>) -> anyhow::Result<Account>,
+    ) -> anyhow::Result<Option<Session>> {
+        let _session_guard = self.lock(SESSION_LOCK)?;
+        let _account_guard = self.lock(ACCOUNT_LOCK)?;
+        let previous_account = self.load_account()?;
+        let previous_session = self.load_session()?;
+        anyhow::ensure!(
+            previous_account.is_some() || previous_session.is_none(),
+            "この端末のアカウントを確認できません。`serk purge` で端末の設定を消してからログインしてください"
+        );
+        let account = update(previous_account.clone())?;
+        self.write(ACCOUNT, &account)?;
+        if let Err(e) = self.save_session(session) {
+            match previous_account {
+                Some(previous) => self.write(ACCOUNT, &previous),
+                None => self.remove(ACCOUNT).map(drop),
+            }
+            .context("セッションを保存できず、端末の設定も復元できませんでした")?;
+            return Err(e);
+        }
+        Ok(previous_session)
+    }
+
     pub fn load_session(&self) -> anyhow::Result<Option<Session>> {
         self.read(SESSION)
     }
@@ -597,6 +624,9 @@ pub struct Account {
     /// 無く、預けた鍵が残るため、この印で止める）。
     #[serde(default)]
     pub logged_out: bool,
+    /// WebUI でログインを承認した端末。セッションの期限切れ後も解錠でパスワードを求めない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_login: bool,
     /// サーバがコミットした、世代ごとの第 2 段のパラメータ（ADR 0012 の 6-1）。ディスクのキャッシュを
     /// 開くのに要る世代と、サーバの今の世代を含む。空なら、v1（世代 0、第 2 段なし）だけとみなす
     /// （第 2 段を知らない版が書いた `account.json`）。
