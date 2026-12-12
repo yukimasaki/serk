@@ -83,8 +83,8 @@ pub const VAULT_KEY_LEN: usize = 32;
 /// `encrypt` の平文と `decrypt` の結果の上限（バイト）。暗号化したエンベロープが
 /// [`MAX_ENVELOPE_LEN`] に収まる最大の大きさ（1,179,591 バイト、約 1.12 MiB）。
 pub const MAX_PLAINTEXT_LEN: usize = max_plaintext_for_envelope(MAX_ENVELOPE_LEN);
-/// `forget_keys` の `key_ids` の数の上限。
-pub const MAX_FORGET_KEY_IDS: usize = 1024;
+/// 1 回の要求に指定する鍵 ID の数の上限。
+pub const MAX_KEY_IDS: usize = 1024;
 
 /// base64（パディングあり）にしたときの長さ。
 pub const fn base64_len(n: usize) -> usize {
@@ -261,6 +261,10 @@ pub enum Command {
     LocalTransferFinish {
         reply: serk_core::local_transfer::Reply,
         checkpoint_origin: Option<String>,
+    },
+    /// 解錠中に指定した鍵をすべて保持しているか返す。鍵や Vault のメタデータは返さない。
+    CheckKeys {
+        key_ids: Vec<String>,
     },
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を DPAPI から取り出して解錠する。
     Unlock,
@@ -1099,6 +1103,9 @@ impl Command {
                 reply: required(r.transfer_reply, "transfer_reply")?,
                 checkpoint_origin: Some(required(r.transfer_origin, "transfer_origin")?),
             },
+            "check_keys" => Command::CheckKeys {
+                key_ids: required(r.key_ids, "key_ids")?,
+            },
             "unlock" => Command::Unlock,
             "lock" => Command::Lock,
             "approve_policy" => Command::ApprovePolicy {
@@ -1256,6 +1263,7 @@ impl Command {
                 }
                 Ok(())
             }
+            Command::CheckKeys { key_ids } => check_key_ids(key_ids),
             Command::ExtensionUnlock {
                 request_nonce,
                 vaults,
@@ -1365,16 +1373,7 @@ impl Command {
             }
             Command::ForgetKeys { selector, ctx } => {
                 match selector {
-                    KeySelector::Ids(ids) => {
-                        if ids.is_empty() || ids.len() > MAX_FORGET_KEY_IDS {
-                            return Err(format!(
-                                "key_ids must have 1-{MAX_FORGET_KEY_IDS} entries"
-                            ));
-                        }
-                        for id in ids {
-                            check_id("key_ids", id)?;
-                        }
-                    }
+                    KeySelector::Ids(ids) => check_key_ids(ids)?,
                     KeySelector::Prefix(p) => {
                         // 1 文字や空の前置きで、ほかのアカウントの鍵までまとめて消させない
                         if !is_valid_id(p) || p.len() < 2 || !p.ends_with(':') {
@@ -1465,6 +1464,13 @@ fn check_transfer_tag(tag: &str) -> Result<(), String> {
         return Ok(());
     }
     Err("invalid local account tag".into())
+}
+
+fn check_key_ids(ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() || ids.len() > MAX_KEY_IDS {
+        return Err(format!("key_ids must have 1-{MAX_KEY_IDS} entries"));
+    }
+    ids.iter().try_for_each(|id| check_id("key_ids", id))
 }
 
 fn check_id(field: &'static str, s: &str) -> Result<(), String> {
@@ -1958,7 +1964,7 @@ mod tests {
         assert!(sel.matches("a") && !sel.matches("ab"));
         let too_many = format!(
             r#"{{"v":1,"cmd":"forget_keys","key_ids":[{}]}}"#,
-            vec![r#""k""#; MAX_FORGET_KEY_IDS + 1].join(",")
+            vec![r#""k""#; MAX_KEY_IDS + 1].join(",")
         );
         for bad in [
             r#"{"v":1,"cmd":"forget_keys"}"#,
