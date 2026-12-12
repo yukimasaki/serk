@@ -1203,6 +1203,21 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
         "recipient_key_generation": 1,
     });
 
+    let capabilities = disabled
+        .call(
+            Method::GET,
+            "/api/v1/account/vault-creation",
+            Some(&alice.token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(capabilities.body["public_key_wrap"], false);
+    let receipt_path = format!("/api/v1/vaults/{}/creation-receipt", vault_binding.vault_id);
+    let before_create = disabled
+        .call(Method::GET, &receipt_path, Some(&alice.token), None, None)
+        .await;
+    assert_eq!(before_create.status, StatusCode::NOT_FOUND);
     let res = post(&disabled, &alice.token, "/api/v1/vaults", body.clone()).await;
     assert_eq!(res.status, StatusCode::CONFLICT);
     assert_eq!(res.body["error"], "public_vault_wrap_disabled");
@@ -1403,6 +1418,55 @@ async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_lega
     assert_eq!(res.body["wrapped_key"], wrapped);
     assert_eq!(res.body["account_key_id"], alice.account_key_id);
     let version = res.body["version"].as_i64().unwrap();
+    let enabled_capabilities = app
+        .call(
+            Method::GET,
+            "/api/v1/account/vault-creation",
+            Some(&alice.token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(enabled_capabilities.body["public_key_wrap"], true);
+    assert_eq!(
+        capabilities.body["receipt_public_key"],
+        enabled_capabilities.body["receipt_public_key"]
+    );
+    let receipt = app
+        .call(Method::GET, &receipt_path, Some(&alice.token), None, None)
+        .await;
+    assert_eq!(receipt.status, StatusCode::OK, "{}", receipt.raw);
+    let draft = serk_core::vault_creation::CreatedVault {
+        id: vault_binding.vault_id.to_owned(),
+        account_key_id: alice.account_key_id.clone(),
+        key_id: key_id.clone(),
+        recipient_generation: 1,
+        encrypted_metadata: res.body["encrypted_metadata"].as_str().unwrap().to_owned(),
+        wrapped_key: wrapped.clone(),
+    };
+    let verifier = serk_core::vault_creation::VaultReceiptVerifier::parse(
+        capabilities.body["receipt_public_key"].as_str().unwrap(),
+    )
+    .unwrap();
+    verifier
+        .verify(
+            vault_binding.recipient.account_id,
+            version,
+            &draft,
+            receipt.body["signature"].as_str().unwrap(),
+        )
+        .unwrap();
+    assert!(
+        verifier
+            .verify(
+                vault_binding.recipient.account_id,
+                version + 1,
+                &draft,
+                receipt.body["signature"].as_str().unwrap()
+            )
+            .is_err()
+    );
+
     let duplicate = post(&app, &alice.token, "/api/v1/vaults", body).await;
     assert_eq!(duplicate.status, StatusCode::CONFLICT);
     assert_eq!(duplicate.body["error"], "vault_exists");

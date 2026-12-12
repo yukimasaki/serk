@@ -275,6 +275,12 @@ pub struct CreatorEnrollment {
     pub proof: String,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct CreatedVaultMetadata {
+    pub name: String,
+    pub sensitive: bool,
+}
+
 #[derive(Serialize)]
 struct Req<'a> {
     v: u32,
@@ -282,6 +288,18 @@ struct Req<'a> {
     cmd: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     account_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    creator_account: Option<&'a serk_core::vault_creation::CreatorServiceAccount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vault_creation: Option<&'a serk_core::vault_creation::VaultCreationRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_existing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_vault: Option<&'a serk_core::vault_creation::CreatedVault>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_generation: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vault_receipt: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint_scope: Option<&'a serk_core::local_transfer::Scope>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -312,6 +330,8 @@ struct Req<'a> {
     plaintext: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_origin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replace_web_pairing: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_account_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -388,6 +408,12 @@ impl<'a> Req<'a> {
             id: 0,
             cmd,
             account_id: None,
+            creator_account: None,
+            vault_creation: None,
+            resume_existing: None,
+            created_vault: None,
+            server_generation: None,
+            vault_receipt: None,
             checkpoint_scope: None,
             transfer_scope: None,
             transfer_reply: None,
@@ -403,6 +429,7 @@ impl<'a> Req<'a> {
             envelope: None,
             plaintext: None,
             transfer_origin: None,
+            replace_web_pairing: None,
             transfer_account_id: None,
             transfer_account_tag: None,
             key_prefix: None,
@@ -749,6 +776,52 @@ impl Link {
         Ok(())
     }
 
+    pub(crate) fn creator_setup(
+        &mut self,
+        account: &serk_core::vault_creation::CreatorServiceAccount,
+    ) -> Result<Option<serk_core::vault_creation::CreatorSetup>, AgentError> {
+        let mut req = Req::new("creator_setup");
+        req.creator_account = Some(account);
+        self.typed(req)
+    }
+
+    pub(crate) fn begin_vault_creation(
+        &mut self,
+        creation: &serk_core::vault_creation::VaultCreationRequest,
+        resume_existing: bool,
+    ) -> Result<serk_core::vault_creation::CreatedVault, AgentError> {
+        let mut req = Req::new("begin_vault_creation");
+        req.vault_creation = Some(creation);
+        req.resume_existing = resume_existing.then_some(true);
+        self.typed(req)
+    }
+
+    pub(crate) fn commit_vault_creation(
+        &mut self,
+        account: &serk_core::vault_creation::CreatorServiceAccount,
+        draft: &serk_core::vault_creation::CreatedVault,
+        server_generation: i64,
+        receipt: &str,
+    ) -> Result<(), AgentError> {
+        let mut req = Req::new("commit_vault_creation");
+        req.creator_account = Some(account);
+        req.created_vault = Some(draft);
+        req.server_generation = Some(server_generation);
+        req.vault_receipt = Some(receipt);
+        self.roundtrip(req).map(drop)
+    }
+
+    pub(crate) fn created_vault_metadata(
+        &mut self,
+        key_id: &str,
+        envelope: &str,
+    ) -> Result<CreatedVaultMetadata, AgentError> {
+        let mut req = Req::new("created_vault_metadata");
+        req.key_id = Some(key_id);
+        req.envelope = Some(envelope);
+        self.typed(req)
+    }
+
     pub fn creator_enrollment(
         &mut self,
         account_id: &str,
@@ -929,6 +1002,7 @@ impl Link {
         account_id: &str,
         tag: &str,
         key: &serk_core::local_transfer::PairingKey,
+        replace: bool,
     ) -> Result<String, AgentError> {
         #[derive(Deserialize)]
         struct Paired {
@@ -938,6 +1012,7 @@ impl Link {
         B64.encode_string(key.as_bytes(), &mut material);
         let mut req = Req::new("local_pair");
         req.transfer_origin = Some(origin);
+        req.replace_web_pairing = replace.then_some(true);
         req.transfer_account_id = Some(account_id);
         req.transfer_account_tag = Some(tag);
         req.material = Some(&material);

@@ -238,6 +238,27 @@ pub enum Command {
     CheckKeys {
         key_ids: Vec<String>,
     },
+    CreatorSetup {
+        account: serk_core::vault_creation::CreatorServiceAccount,
+    },
+    RegisterVaultCreator {
+        setup: Box<serk_core::vault_creation::CreatorSetup>,
+    },
+    BeginVaultCreation {
+        request: Box<serk_core::vault_creation::VaultCreationRequest>,
+        resume_existing: bool,
+    },
+    CommitVaultCreation {
+        account: serk_core::vault_creation::CreatorServiceAccount,
+        draft: Box<serk_core::vault_creation::CreatedVault>,
+        server_generation: i64,
+        receipt: String,
+    },
+    CreatedVaultMetadata {
+        key_id: String,
+        envelope: String,
+        ctx: CallerContext,
+    },
     /// サービス内の署名公開鍵と、登録専用チャレンジへの署名を返す。
     CreatorEnrollment {
         account_id: String,
@@ -257,6 +278,7 @@ pub enum Command {
         account_id: String,
         account_tag: String,
         material: SecretString,
+        replace: bool,
     },
     LocalTransferBegin {
         scope: serk_core::local_transfer::Scope,
@@ -491,6 +513,20 @@ struct RawRequest<'a> {
     #[serde(default)]
     account_id: Option<String>,
     #[serde(default)]
+    creator_account: Option<serk_core::vault_creation::CreatorServiceAccount>,
+    #[serde(default)]
+    creator_setup: Option<Box<serk_core::vault_creation::CreatorSetup>>,
+    #[serde(default, borrow)]
+    vault_creation: Option<&'a RawValue>,
+    #[serde(default)]
+    resume_existing: bool,
+    #[serde(default)]
+    created_vault: Option<Box<serk_core::vault_creation::CreatedVault>>,
+    #[serde(default)]
+    server_generation: Option<i64>,
+    #[serde(default)]
+    vault_receipt: Option<String>,
+    #[serde(default)]
     checkpoint_scope: Option<serk_core::local_transfer::Scope>,
     #[serde(default)]
     vault_id: Option<String>,
@@ -537,6 +573,8 @@ struct RawRequest<'a> {
     recipient: Option<String>,
     #[serde(default)]
     request_nonce: Option<String>,
+    #[serde(default)]
+    replace_web_pairing: Option<bool>,
     #[serde(default)]
     transfer_origin: Option<String>,
     #[serde(default)]
@@ -1064,6 +1102,28 @@ impl Command {
         Ok(match r.cmd.as_str() {
             "ping" => Command::Ping,
             "status" => Command::Status,
+            "creator_setup" => Command::CreatorSetup {
+                account: required(r.creator_account, "creator_account")?,
+            },
+            "register_vault_creator" => Command::RegisterVaultCreator {
+                setup: required(r.creator_setup, "creator_setup")?,
+            },
+            "begin_vault_creation" => Command::BeginVaultCreation {
+                request: serde_json::from_str(required(r.vault_creation, "vault_creation")?.get())
+                    .map_err(|_| "invalid vault_creation")?,
+                resume_existing: r.resume_existing,
+            },
+            "commit_vault_creation" => Command::CommitVaultCreation {
+                account: required(r.creator_account, "creator_account")?,
+                draft: required(r.created_vault, "created_vault")?,
+                server_generation: required(r.server_generation, "server_generation")?,
+                receipt: required(r.vault_receipt, "vault_receipt")?,
+            },
+            "created_vault_metadata" => Command::CreatedVaultMetadata {
+                key_id: required(r.key_id, "key_id")?,
+                envelope: required(r.envelope, "envelope")?,
+                ctx,
+            },
             "creator_checkpoint" => Command::CreatorCheckpoint {
                 scope: required(r.checkpoint_scope, "checkpoint_scope")?,
                 request_id: r.request_nonce,
@@ -1094,6 +1154,7 @@ impl Command {
                 account_id: required(r.transfer_account_id, "transfer_account_id")?,
                 account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
                 material: secret_from_raw(required(r.material, "material")?, "material")?,
+                replace: r.replace_web_pairing.unwrap_or(false),
             },
             "local_transfer_begin" | "local_vault_deposit_begin" => Command::LocalTransferBegin {
                 scope: required(r.transfer_scope, "transfer_scope")?,
@@ -1206,6 +1267,19 @@ impl Command {
                 }
                 check_id("request_id", request_id)
             }
+            Command::CreatorSetup { .. }
+            | Command::RegisterVaultCreator { .. }
+            | Command::BeginVaultCreation { .. }
+            | Command::CommitVaultCreation { .. } => Ok(()),
+            Command::CreatedVaultMetadata {
+                key_id, envelope, ..
+            } => {
+                check_id("key_id", key_id)?;
+                if envelope.len() > MAX_ENVELOPE_LEN {
+                    return Err("envelope too long".into());
+                }
+                Ok(())
+            }
             Command::CreatorCheckpoint { scope, request_id } => {
                 if let Some(request_id) = request_id {
                     check_id("request_id", request_id)?;
@@ -1213,7 +1287,10 @@ impl Command {
                         return Err("invalid checkpoint request".into());
                     }
                 }
-                if scope.subject != serk_core::local_transfer::Subject::CreatorCheckpoint {
+                if !scope.subject.is_creator_transfer()
+                    || (request_id.is_none()
+                        && scope.subject != serk_core::local_transfer::Subject::CreatorCheckpoint)
+                {
                     return Err("invalid checkpoint purpose".into());
                 }
                 scope
@@ -1237,6 +1314,7 @@ impl Command {
                 account_id,
                 account_tag,
                 material,
+                ..
             } => {
                 check_transfer_tag(account_tag)?;
                 serk_core::local_transfer::pairing_slot(origin, account_id)

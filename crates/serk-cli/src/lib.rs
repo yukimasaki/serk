@@ -34,6 +34,7 @@ pub mod state;
 pub mod store;
 pub mod sync;
 pub mod uri;
+mod vault_creation;
 
 #[cfg(test)]
 mod account_key_tests;
@@ -203,6 +204,12 @@ pub enum AccountCommand {
         #[arg(long)]
         initialize: bool,
     },
+    /// Windows サービスへ Vault 作成用の受取先公開鍵と署名鍵を登録
+    RegisterVaultCreator {
+        /// 最初の署名鍵一覧を作成
+        #[arg(long)]
+        initialize: bool,
+    },
     /// 署名鍵を失効
     RevokeCreatorKey { signer_id: String },
     /// Account Key を作り直す
@@ -227,6 +234,9 @@ pub enum VaultCommand {
         /// 高機密の印を付ける（表示と、`serk agent set-policy --from-marks` でポリシーを作る元）。
         #[arg(long)]
         sensitive: bool,
+        /// Windows Hello による作成が使えなければ終了する。
+        #[arg(long)]
+        require_windows_hello: bool,
     },
     /// Vault の名前と高機密の印を変える。
     Edit {
@@ -257,7 +267,11 @@ pub enum VaultCommand {
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
     /// この Windows サービスに WebUI を登録する。
-    PairWeb,
+    PairWeb {
+        /// 古い WebUI の接続を解除して登録し直す。
+        #[arg(long)]
+        replace: bool,
+    },
     /// WebUI で開いた Vault の鍵をこの Windows サービスに預ける。
     DepositVault {
         /// WebUI で預ける Vault の ID。
@@ -626,6 +640,9 @@ fn describe(cmd: &Command) -> String {
         Command::Account(AccountCommand::RegisterCreatorKey { .. }) => {
             "account register-creator-key".to_owned()
         }
+        Command::Account(AccountCommand::RegisterVaultCreator { .. }) => {
+            "account register-vault-creator".to_owned()
+        }
         Command::Account(AccountCommand::RevokeCreatorKey { .. }) => {
             "account revoke-creator-key".to_owned()
         }
@@ -666,6 +683,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Account(AccountCommand::RegisterCreatorKey { initialize }) => {
             account::register_creator(&ctx, initialize)?
         }
+        Command::Account(AccountCommand::RegisterVaultCreator { initialize }) => {
+            local_transfer::register_vault_creator(&ctx, initialize)?
+        }
         Command::Account(AccountCommand::RevokeCreatorKey { signer_id }) => {
             account::revoke_creator(&ctx, &signer_id)?
         }
@@ -704,8 +724,15 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             name,
             description,
             sensitive,
+            require_windows_hello,
         }) => {
-            items::vault_create(&ctx, &name, &description, sensitive)?;
+            items::vault_create_with_approval(
+                &ctx,
+                &name,
+                &description,
+                sensitive,
+                require_windows_hello,
+            )?;
         }
         Command::Vault(VaultCommand::Edit {
             vault,
@@ -770,7 +797,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         )?,
         Command::Check(a) => exec::check(&ctx, &a)?,
         Command::Apply(a) => exec::apply(&ctx, &a.config, &a.target, a.only.as_deref(), a.dry_run)?,
-        Command::Agent(AgentCommand::PairWeb) => local_transfer::pair_web(&ctx)?,
+        Command::Agent(AgentCommand::PairWeb { replace }) => {
+            local_transfer::pair_web(&ctx, replace)?
+        }
         Command::Agent(AgentCommand::DepositVault { vault_id }) => {
             local_transfer::deposit_vault(&ctx, &vault_id)?
         }
@@ -811,7 +840,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Agent(a) => session::agent_command(
             &ctx,
             match a {
-                AgentCommand::PairWeb => "pair-web",
+                AgentCommand::PairWeb { .. } => "pair-web",
                 AgentCommand::DepositVault { .. } => "deposit-vault",
                 AgentCommand::Ping => "ping",
                 AgentCommand::Status => "status",

@@ -968,6 +968,7 @@ export class ApiClient {
     remove_passkeys: number[];
     pending_account_key_id: string;
     pending_wrapped_account_key: string;
+    migrate_public_wraps?: boolean;
   }): Promise<{ pendingAccountKeyId: string; passkeys: number }> {
     const generation = this.generation;
     const res = await this.request<{
@@ -990,9 +991,9 @@ export class ApiClient {
   }
 
   /** 作り直しを確定する。新しい世代を返す。 */
-  async finalizeAccountKeyRotation(pendingAccountKeyId: string, expectedGeneration: number): Promise<number> {
+  async finalizeAccountKeyRotation(pendingAccountKeyId: string, expectedGeneration: number, encryption?: { key: AccountEncryptionKey; registry: CreatorRegistry }): Promise<number> {
     const res = await this.request<{ master_key_generation: number }>("POST", "/account/account-key/rotation/finalize", {
-      body: { pending_account_key_id: pendingAccountKeyId, expected_generation: expectedGeneration },
+      body: { pending_account_key_id: pendingAccountKeyId, expected_generation: expectedGeneration, encryption },
     });
     if (!Number.isInteger(res?.master_key_generation)) throw new MalformedResponseError("account/account-key/rotation");
     return res.master_key_generation;
@@ -1035,6 +1036,14 @@ export class ApiClient {
 
   creatorRegistry(): Promise<CreatorRegistry | null> {
     return this.request("GET", "/account/creator-keys");
+  }
+
+  putCreatorRegistry(registry: CreatorRegistry, authKey?: string): Promise<CreatorRegistry> {
+    return this.request("PUT", "/account/creator-keys", { body: { registry, current_auth_key: authKey } });
+  }
+
+  vaultCreationCapabilities(): Promise<{ public_key_wrap: boolean; receipt_public_key: string }> {
+    return this.request("GET", "/account/vault-creation");
   }
 
   creatorCheckpoint(): Promise<CreatorRegistryPin | null> {

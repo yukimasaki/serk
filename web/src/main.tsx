@@ -21,7 +21,9 @@ const cli = new URLSearchParams(window.location.search).get("flow") === "cli";
 
 const forgot = window.location.pathname === FORGOT_PASSWORD_PATH;
 const checkpoint = window.location.pathname === CREATOR_CHECKPOINT_PATH;
-const checkpointRequestId = checkpoint ? new URLSearchParams(window.location.hash.slice(1)).get("request") : null;
+const checkpointParams = new URLSearchParams(window.location.hash.slice(1));
+const checkpointRequestId = checkpoint ? checkpointParams.get("request") : null;
+const creatorRegistration = checkpoint && checkpointParams.get("register") === "1";
 if (checkpoint && window.location.hash) {
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
 }
@@ -29,6 +31,6 @@ if (checkpoint && window.location.hash) {
 createRoot(root).render(
   <StrictMode>
     {approval ? <LoginApproval initialCode={initialCode} cli={cli} /> :
-      checkpoint ? <CreatorCheckpointSetup requestId={checkpointRequestId} /> : <App forgot={forgot} />}
+      checkpoint ? <CreatorCheckpointSetup requestId={checkpointRequestId} registration={creatorRegistration} /> : <App forgot={forgot} />}
   </StrictMode>,
 );

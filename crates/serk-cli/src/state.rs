@@ -209,6 +209,25 @@ impl Home {
         self.write(SESSION, session)
     }
 
+    pub(crate) fn lock_vault_creation(&self) -> anyhow::Result<DirLock> {
+        self.lock(VAULT_CREATE_LOCK)
+    }
+
+    pub(crate) fn pending_vault_creation(&self) -> anyhow::Result<Option<PendingVaultCreation>> {
+        self.read(VAULT_CREATE)
+    }
+
+    pub(crate) fn save_pending_vault_creation(
+        &self,
+        pending: &PendingVaultCreation,
+    ) -> anyhow::Result<()> {
+        self.write(VAULT_CREATE, pending)
+    }
+
+    pub(crate) fn clear_pending_vault_creation(&self) -> anyhow::Result<()> {
+        self.remove(VAULT_CREATE).map(drop)
+    }
+
     pub fn load_cache(&self) -> anyhow::Result<Cache> {
         let mut cache: Cache = self.read(CACHE)?.unwrap_or_default();
         cache.attach_account_encryption();
@@ -374,6 +393,8 @@ impl Home {
             CREATOR_PIN,
             CREATOR_PENDING,
             CREATOR_PIN_LOCK,
+            VAULT_CREATE,
+            VAULT_CREATE_LOCK,
         ] {
             match self.remove(name) {
                 Ok(true) => removed.push(name),
@@ -513,6 +534,8 @@ impl crate::api::SessionStore for Home {
 
 const ACCOUNT: &str = "account.json";
 const SESSION: &str = "session.json";
+const VAULT_CREATE: &str = "vault-create.json";
+const VAULT_CREATE_LOCK: &str = "vault-create.lock";
 const CACHE: &str = "cache.json";
 const KNOWN: &str = "known-revisions.json";
 const CREATOR_PIN: &str = "creator-registry-pin.json";
@@ -576,6 +599,15 @@ pub struct AgentConfig {
     /// 封印した一覧なので、`serk unlock` で預け直して印を入れる。
     #[serde(default)]
     pub sealed_marks: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingVaultCreation {
+    pub account: serk_core::vault_creation::CreatorServiceAccount,
+    pub id: String,
+    pub request_digest: String,
+    pub server_generation: Option<i64>,
+    pub draft: Option<serk_core::vault_creation::CreatedVault>,
 }
 
 /// エージェントに鍵を預けたときの Vault の世代（作り直すと変わる）・鍵の世代（ローテーションで

@@ -33,6 +33,7 @@ pub mod totp;
 pub mod transfer;
 pub mod url_match;
 pub mod vault;
+pub mod vault_creation;
 
 pub use account_key::{
     RecoveryKeys, derive_prf_wrap_key, derive_recovery_keys, generate_account_key, generate_key_id,

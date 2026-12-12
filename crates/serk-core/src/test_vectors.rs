@@ -1777,3 +1777,14 @@ pub mod creator {
         }
     }
 }
+
+/// HKDF-SHA256 と libsodium の Ed25519 で独立に生成した Vault 作成証跡。
+pub mod vault_creation {
+    pub const SERVER_SECRET: [u8; 32] = [9; 32];
+    pub const ACCOUNT_ID: &str = "AgICAgICAgICAgICAgICAg";
+    pub const GENERATION: i64 = 42;
+    pub const PUBLIC_KEY: &str = "RfDCzT1j7AYKWW66qyk_ia-GlxtCxZWcEpezwD718Ow";
+    pub const RECEIPT: &str =
+        "Udl7PPKmUwI8KiNFDdroP1bj87m1QMp-zPM-PNDMjMvpZtdBLvcw1DXwys8NzICORc4Ph8Mzjrztz4-TKysMAQ";
+    pub const DRAFT: &str = r#"{"id":"vault-example","account_key_id":"11111111111111111111111111111111","key_id":"22222222222222222222222222222222","recipient_generation":3,"encrypted_metadata":"example-metadata","wrapped_key":"example-wrapped-key"}"#;
+}

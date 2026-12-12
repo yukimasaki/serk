@@ -1179,7 +1179,7 @@ fn prepare_account_encryption_key_on_unlock(ctx: &Ctx, first: &FirstStage, maste
     }
 }
 
-fn prepare_account_encryption_key(
+pub(crate) fn prepare_account_encryption_key(
     home: &Home,
     first: &FirstStage,
     masters: &Masters,
@@ -1249,7 +1249,7 @@ fn prepare_account_encryption_key(
     Ok(())
 }
 
-fn verify_account_encryption_key(
+pub(crate) fn verify_account_encryption_key(
     state: &AccountEncryptionState,
     account_id: &str,
     account_key_id: &str,

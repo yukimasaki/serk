@@ -149,6 +149,12 @@ impl From<VaultDto> for CachedVault {
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct VaultCreationCapabilities {
+    pub public_key_wrap: bool,
+    pub receipt_public_key: String,
+}
+
 /// 保留中の Vault Key のローテーション（ADR 0013）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct RotationDto {
@@ -1171,6 +1177,49 @@ impl<'a> Authed<'a> {
         Self::json(&res, "vault")
     }
 
+    pub(crate) fn vault_creation_capabilities(&mut self) -> ApiResult<VaultCreationCapabilities> {
+        let (_, body, _) = self.send(Method::Get, "/account/vault-creation", None, None)?;
+        Self::json(&body, "vault creation capabilities")
+    }
+
+    pub(crate) fn vault_creation_receipt(&mut self, id: &str) -> ApiResult<String> {
+        #[derive(Deserialize)]
+        struct Receipt {
+            signature: String,
+        }
+        let (_, body, _) = self.send(
+            Method::Get,
+            &format!("/vaults/{id}/creation-receipt"),
+            None,
+            None,
+        )?;
+        Ok(Self::json::<Receipt>(&body, "vault creation receipt")?.signature)
+    }
+
+    pub(crate) fn create_signed_vault(
+        &mut self,
+        vault: &serk_core::vault_creation::CreatedVault,
+    ) -> ApiResult<VaultDto> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": vault.id,
+            "encrypted_metadata": vault.encrypted_metadata,
+            "wrapped_key": vault.wrapped_key,
+            "key_hierarchy": 2,
+            "account_key_id": vault.account_key_id,
+            "key_wrap_kind": "hpke",
+            "recipient_key_id": vault.key_id,
+            "recipient_key_generation": vault.recipient_generation,
+        }))
+        .map_err(|_| ApiError::Malformed("vault"))?;
+        let (_, res, _) = self.send(Method::Post, "/vaults", None, Some(&body))?;
+        Self::json(&res, "vault")
+    }
+
+    pub(crate) fn get_vault(&mut self, id: &str) -> ApiResult<VaultDto> {
+        let (_, body, _) = self.send(Method::Get, &format!("/vaults/{id}"), None, None)?;
+        Self::json(&body, "vault")
+    }
+
     /// Vault のメタデータ（名前・説明・高機密の印の暗号文）を差し替える。`version` は変更を始めた
     /// 時点の Vault の版（`If-Match`。進んでいれば 409）、`key_epoch` は暗号化に使った鍵の世代。
     pub fn update_vault(
@@ -1537,6 +1586,20 @@ impl<'a> Authed<'a> {
 
     /// Account Key の作り直しを始める（`POST /account/account-key/rotation`、ADR 0019 の 2）。この要求の
     /// セッションはサーバが失効させるので、応答の新しいセッションに入れ替える。
+    pub(crate) fn account_key_rotation_requires_webui(&mut self) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct Status {
+            requires_webui: bool,
+        }
+        match self.send(Method::Get, "/account/account-key/rotation", None, None) {
+            Ok((_, body, _)) => {
+                Ok(Self::json::<Status>(&body, "account key rotation status")?.requires_webui)
+            }
+            Err(err) if matches!(err.status(), Some(404 | 405)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn begin_account_key_rotation(
         &mut self,
         current_auth_key: &str,

@@ -55,23 +55,16 @@ pub fn device_vault_id(tag: &str) -> String {
 /// ID にするので、照合した Vault の世代と、エージェントが実際に使う鍵がずれない（解錠と
 /// ローテーションが重なって、古い鍵が新しい世代の ID を上書きすることがない）。
 pub fn vault_key_id(tag: &str, vault: &CachedVault) -> String {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::new()
-        .chain_update(b"serk/v2/agent-vault-key-id")
-        .chain_update((vault.id.len() as u64).to_be_bytes())
-        .chain_update(vault.id.as_bytes())
-        .chain_update(vault.generation.to_be_bytes())
-        .chain_update(vault.key_epoch.to_be_bytes())
-        .finalize();
-    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    // 拡張のサービス IPC は対称ラップ用の :v: だけを渡す。公開鍵ラップは作成者を再検証できる
-    // クライアントに限定し、サーバが同期応答のラップ種別を書き換えても拡張に渡らない名前にする。
-    let kind = if vault.wrapping.is_symmetric() {
-        "v"
+    if vault.wrapping.is_symmetric() {
+        serk_core::local_transfer::vault_key_id(tag, &vault.id, vault.generation, vault.key_epoch)
     } else {
-        "c"
-    };
-    format!("{tag}:{kind}:{hex}")
+        serk_core::local_transfer::created_vault_key_id(
+            tag,
+            &vault.id,
+            vault.generation,
+            vault.key_epoch,
+        )
+    }
 }
 
 /// 端末鍵で暗号化するものの `item_id`。エージェントは承認画面の文面とポリシーの要約に、この値と
@@ -749,7 +742,16 @@ impl AgentKeys {
         {
             return Ok(None);
         }
-        Ok(self.names()?.get(&vault.id).map(|name| name.0.to_string()))
+        let name = self.names()?.get(&vault.id).map(|name| name.0.to_string());
+        if name.is_none() && !vault.wrapping.is_symmetric() {
+            self.ensure_same_key(vault)?;
+            return self
+                .link
+                .created_vault_metadata(&vault_key_id(&self.tag, vault), &vault.encrypted_metadata)
+                .map(|meta| Some(meta.name))
+                .map_err(Into::into);
+        }
+        Ok(name)
     }
 
     /// 預けたときから世代・版が変わっていない Vault の高機密の印。分からなければ `None`
@@ -762,7 +764,16 @@ impl AgentKeys {
         {
             return Ok(None);
         }
-        Ok(sensitive_mark(self.names()?, &vault.id))
+        let names = self.names()?;
+        if !names.contains_key(&vault.id) && !vault.wrapping.is_symmetric() {
+            self.ensure_same_key(vault)?;
+            return self
+                .link
+                .created_vault_metadata(&vault_key_id(&self.tag, vault), &vault.encrypted_metadata)
+                .map(|meta| Some(meta.sensitive))
+                .map_err(Into::into);
+        }
+        Ok(sensitive_mark(names, &vault.id))
     }
 
     fn read_names(&mut self, sealed: Option<&str>) -> anyhow::Result<VaultNames> {

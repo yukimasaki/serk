@@ -1,6 +1,6 @@
 import { localCheckpointTransport } from "../lib/creatorCheckpointTransfer";
 import {
-  readLocalPairing, readLocalPairingDraft, saveLocalPairing, saveLocalPairingDraft,
+  clearLegacyLocalPairing, legacyLocalPairing, readLocalPairing, readLocalPairingDraft, saveLocalPairing, saveLocalPairingDraft, readLocalPairingReplacement, saveLocalPairingReplacement,
   type LocalTransferOffer, type LocalTransferScope, type LocalTransferSubject,
 } from "./localTransfer";
 /**
@@ -1070,6 +1070,9 @@ export class VaultSession {
   private finalizingAccountKey: string | null = null;
   /** 作り直しを進めている（このセッションで 1 つずつにする）。 */
   private accountKeyRotating = false;
+  private accountKeyStarting = false;
+  private startingCreatorPin: CreatorRegistryPin | null = null;
+  private creatorRegistrationAuth: string | undefined;
   /** Vault Key を開けた Vault（Worker の鍵束の中身と同じになるように保つ）。 */
   private openVaults = new Set<string>();
   /**
@@ -1153,6 +1156,7 @@ export class VaultSession {
     deviceName = "WebUI",
     client: KeyringClient = keyringClient(),
     secondFactor: SecondFactor = refuseSecondFactor,
+    creatorRegistration = false,
   ): Promise<VaultSession> {
     const kdf = await api.kdfParams(email);
     const stage = await deriveFirstStage(client, password, secretKey, kdf);
@@ -1208,6 +1212,7 @@ export class VaultSession {
         throw err;
       }
     }
+    if (creatorRegistration) session.creatorRegistrationAuth = authKey;
     return session;
   }
 
@@ -1650,6 +1655,7 @@ export class VaultSession {
   lock(reason: string | null = null): void {
     this.discardRecoverySetup();
     this.lockReason = reason;
+    this.creatorRegistrationAuth = undefined;
     this.kdfNotice = null;
     this.epoch += 1;
     if (this.keyring) {
@@ -1742,23 +1748,52 @@ export class VaultSession {
 
   // ---- アカウントの操作（ADR 0016 の 2・3・5） ----
 
-  async prepareLocalPairing(): Promise<{ code: string; sealed: string }> {
-    const { keyring, accountId } = this.localTransferAccount();
+  async prepareLocalPairing(replace = false): Promise<{ code: string; sealed: string }> {
+    const { keyring, accountId, accountKeyId } = this.localTransferAccount();
     const origin = window.location.origin;
-    const sealed = readLocalPairing(accountId) ?? readLocalPairingDraft(accountId);
+    const replacement = readLocalPairingReplacement(accountId, accountKeyId);
+    let sealed = replacement;
+    if (sealed === null && !replace) {
+      sealed = (await this.currentLocalPairing(keyring, accountId, accountKeyId)) ?? readLocalPairingDraft(accountId, accountKeyId);
+    }
+    if (sealed === null && !replace) {
+      const legacyDraft = legacyLocalPairing(accountId, true);
+      if (legacyDraft && await keyring.checkLocalPairingEnvelope(origin, accountId, legacyDraft)) {
+        sealed = legacyDraft;
+      }
+    }
     const draft = sealed === null
       ? await keyring.prepareLocalPairing(origin, accountId)
       : { code: await keyring.resumeLocalPairing(origin, accountId, sealed), sealed };
     if (keyring !== this.keyring) throw new UserError("登録中にロックされました。");
-    saveLocalPairingDraft(accountId, draft.sealed);
+    if (replace || replacement) {
+      saveLocalPairingReplacement(accountId, accountKeyId, draft.sealed);
+    } else {
+      saveLocalPairingDraft(accountId, accountKeyId, draft.sealed);
+      clearLegacyLocalPairing(accountId, true);
+    }
     return draft;
   }
 
   async saveLocalPairing(sealed: string, receipt: string): Promise<void> {
-    const { keyring, accountId } = this.localTransferAccount();
+    const { keyring, accountId, accountKeyId } = this.localTransferAccount();
     await keyring.verifyLocalPairing(window.location.origin, accountId, sealed, receipt.trim());
     if (keyring !== this.keyring) throw new UserError("登録中にロックされました。");
-    saveLocalPairing(accountId, sealed);
+    saveLocalPairing(accountId, accountKeyId, sealed);
+  }
+
+  private async currentLocalPairing(keyring: RemoteKeyring, accountId: string, accountKeyId: string): Promise<string | null> {
+    const current = readLocalPairing(accountId, accountKeyId);
+    if (current) return current;
+    // 旧形式の封印は、現行 Account Key で開けた場合だけその ID の保存先へ移す。
+    const legacy = legacyLocalPairing(accountId);
+    if (!legacy || !(await keyring.checkLocalPairingEnvelope(window.location.origin, accountId, legacy))) return null;
+    if (keyring !== this.keyring || this.master.account?.id !== accountKeyId) {
+      throw new UserError(KEY_SETTINGS_CHANGED);
+    }
+    saveLocalPairing(accountId, accountKeyId, legacy);
+    clearLegacyLocalPairing(accountId);
+    return legacy;
   }
 
   private localTransferAccount(): { keyring: RemoteKeyring; accountId: string; accountKeyId: string } {
@@ -1770,13 +1805,13 @@ export class VaultSession {
     return { keyring: this.requireKeyring(), accountId: this.accountId, accountKeyId };
   }
 
-  private localTransferContext(subject: LocalTransferSubject): {
+  private async localTransferContext(subject: LocalTransferSubject): Promise<{
     keyring: RemoteKeyring;
     expected: LocalTransferScope;
     sealed: string;
-  } {
+  }> {
     const { keyring, accountId, accountKeyId } = this.localTransferAccount();
-    const sealed = readLocalPairing(accountId);
+    const sealed = await this.currentLocalPairing(keyring, accountId, accountKeyId);
     if (!sealed) throw new UserError("このブラウザを Windows サービスに登録してください。");
     const expected = { origin: window.location.origin, account_id: accountId, account_key_id: accountKeyId, subject };
     return { keyring, expected, sealed };
@@ -1795,7 +1830,7 @@ export class VaultSession {
     if (!entry?.meta) throw new UserError("指定した Vault を解錠してください。");
     const vault = entry.server;
     const subject = { purpose: "vault_key" as const, vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch };
-    const { keyring, expected, sealed } = this.localTransferContext(subject);
+    const { keyring, expected, sealed } = await this.localTransferContext(subject);
     if (vault.key_wrap_kind === "hpke" || vault.account_key_id !== expected.account_key_id || !vault.wrapped_key.startsWith("v1:xchacha20poly1305:")) {
       throw new UserError("この Vault の鍵は WebUI から預けられません。");
     }
@@ -2239,11 +2274,70 @@ export class VaultSession {
     return this.verifyCreatorCheckpoint(pin);
   }
 
+  async registerLocalCreator(offer: LocalTransferOffer): Promise<void> {
+    const { keyring, accountId, accountKeyId } = this.localTransferAccount();
+    const subject = offer.request.scope.subject;
+    if (subject.purpose !== "creator_registration") throw new UserError("Vault 作成用の登録要求がありません。");
+    const expected: LocalTransferScope = {
+      origin: window.location.origin, account_id: accountId, account_key_id: accountKeyId, subject,
+    };
+    const pairing = await this.currentLocalPairing(keyring, accountId, accountKeyId);
+    if (!pairing) throw new UserError("WebUI を Windows サービスに登録してください。");
+    const offerJson = JSON.stringify(offer);
+    const scopeJson = JSON.stringify(expected);
+    await keyring.verifyLocalOffer(offerJson, scopeJson, pairing);
+    const authKey = this.creatorRegistrationAuth;
+    this.creatorRegistrationAuth = undefined;
+    const key = await withStepUp(this.api, () => this.prepareAccountEncryptionKey(authKey));
+    const previous = await this.api.creatorRegistry();
+    const journal = `serk/creator-registration/${accountId}/${accountKeyId}`;
+    let known = browserCreatorPin(accountId, accountKeyId);
+    if (previous && !known) {
+      // 前回 PUT の応答が失われたときは、その PUT に添えた一覧だけを信頼の起点にできる。
+      const pending = parseCreatorPin(localStorage.getItem(journal));
+      if (pending && sameCreatorPin(pending, parseCreatorPin(await keyring.verifyCreatorRegistry(accountId, previous, pending)))) {
+        known = pending;
+      }
+    }
+    if (!previous && (!subject.initialize || known)) {
+      throw new UserError("信頼済みの署名鍵一覧を確認できません。");
+    }
+    const [registry, pin] = JSON.parse(await keyring.prepareLocalCreatorRegistry(
+      offerJson, scopeJson, pairing,
+      previous ? JSON.stringify(previous) : undefined,
+      known ? JSON.stringify(known) : undefined,
+    )) as [CreatorRegistry, CreatorRegistryPin];
+    if (keyring !== this.keyring) throw new UserError(KEY_SETTINGS_CHANGED);
+    localStorage.setItem(journal, JSON.stringify(pin));
+    const confirmed = await withStepUp(this.api, () => this.api.putCreatorRegistry(registry, authKey));
+    if (keyring !== this.keyring
+        || !sameCreatorPin(pin, parseCreatorPin(await keyring.verifyCreatorRegistry(accountId, confirmed, pin)))
+        || !saveBrowserCreatorPin(pin)) {
+      throw new UserError("署名鍵の登録を確認できません。");
+    }
+    localStorage.removeItem(journal);
+    const capabilities = await this.api.vaultCreationCapabilities();
+    if (keyring !== this.keyring) throw new UserError(KEY_SETTINGS_CHANGED);
+    const setup = {
+      scope: { ...expected, subject: { purpose: "creator_checkpoint" } },
+      account_tag: subject.account_tag,
+      recipient: { key_id: key.key_id, generation: key.generation, public_key: key.public_key },
+      checkpoint: pin,
+      signer_id: subject.signer_id,
+      receipt_public_key: capabilities.receipt_public_key,
+    };
+    const reply = await keyring.sealLocalCheckpoint(offerJson, scopeJson, pairing, JSON.stringify(setup));
+    if (keyring !== this.keyring || !sameCreatorPin(pin, browserCreatorPin(accountId, accountKeyId))) {
+      throw new UserError(KEY_SETTINGS_CHANGED);
+    }
+    await localCheckpointTransport(true).finish(JSON.parse(reply) as unknown);
+  }
+
   async sendCreatorCheckpoint(offer: LocalTransferOffer): Promise<void> {
     const keyring = this.requireKeyring();
     const epoch = this.epoch;
     const pin = await this.verifiedCreatorCheckpoint();
-    const pairing = readLocalPairing(pin.account_id);
+    const pairing = await this.currentLocalPairing(keyring, pin.account_id, pin.account_key_id);
     if (!pairing) throw new UserError("WebUI を Windows サービスに登録してください。");
     const expected: LocalTransferScope = {
       origin: window.location.origin,
@@ -2491,11 +2585,24 @@ export class VaultSession {
     const accountId = this.accountId;
     const accountKeyId = this.master.account?.id;
     if (candidate && accountId && accountKeyId) {
-      const pin = browserCreatorPin(accountId, accountKeyId);
-      if (pin) {
+      const known = browserCreatorPin(accountId, accountKeyId);
+      const pending = this.master.pending?.id;
+      let pin = this.accountKeyStarting ? this.startingCreatorPin : known;
+      if (pending) {
+        const storageKey = this.rotationCreatorPinKey(accountId, pending);
+        const frozen = localStorage.getItem(storageKey);
+        if (frozen !== null) {
+          pin = parseCreatorPin(frozen);
+        } else if (known) {
+          localStorage.setItem(storageKey, JSON.stringify(known));
+          pin = known;
+        }
+      }
+      if (pin?.account_key_id === accountKeyId && pin.account_id === accountId) {
         const next = parseCreatorPin(await keyring.verifyCreatorRegistry(accountId, candidate, pin));
         if (this.keyring !== keyring) return () => undefined;
-        if (next && saveBrowserCreatorPin(next)) registry = candidate;
+        if (next && (!(this.master.pending || this.accountKeyStarting) || sameCreatorPin(pin, next))
+            && saveBrowserCreatorPin(next)) registry = candidate;
       }
     }
     const changedCreator = JSON.stringify(registry) !== JSON.stringify(this.creatorRegistry);
@@ -3950,6 +4057,25 @@ export class VaultSession {
     removePasskeys: number[],
     stepUp: StepUp = noStepUp,
   ): Promise<{ passkeys: number }> {
+    if (this.accountKeyStarting) throw new UserError(ACCOUNT_KEY_ROTATION_IN_PROGRESS);
+    const current = this.master.account?.id;
+    this.startingCreatorPin = this.accountId && current ? browserCreatorPin(this.accountId, current) : null;
+    this.accountKeyStarting = true;
+    try {
+      return await this.startAccountKeyRotation(password, secretKey, removePasskeys, stepUp);
+    } finally {
+      this.accountKeyStarting = false;
+      this.startingCreatorPin = null;
+    }
+  }
+
+  private rotationCreatorPinKey(accountId: string, pending: string): string {
+    return `serk/creation-rotation/${accountId}/${pending}`;
+  }
+
+  private async startAccountKeyRotation(
+    password: string, secretKey: string, removePasskeys: number[], stepUp: StepUp,
+  ): Promise<{ passkeys: number }> {
     this.ensureAccountOperation();
     if (this.master.account === null) throw new UserError(HIERARCHY_UNSUPPORTED);
     if (this.master.pending) throw new UserError(ACCOUNT_KEY_ROTATION_IN_PROGRESS);
@@ -3961,6 +4087,11 @@ export class VaultSession {
     const epoch = this.epoch;
     await this.syncing?.catch(() => undefined);
     await this.sync();
+    for (const { server } of this.vaults.values()) {
+      if (server.key_wrap_kind === "hpke" && !this.openVaults.has(server.id)) {
+        throw new UserError("公開鍵ラップの署名を確認できません。");
+      }
+    }
     const state = await readMasterState(this.api);
     if (epoch !== this.epoch) throw new UserError("ロックされています。");
     if (state.pending) throw new UserError(ACCOUNT_KEY_ROTATION_IN_PROGRESS);
@@ -3985,6 +4116,9 @@ export class VaultSession {
       await prepared.keyring?.discardNextAccountKey().catch(() => undefined);
       throw new UserError("ロックされています。");
     }
+    if (this.accountId && this.startingCreatorPin) {
+      localStorage.setItem(this.rotationCreatorPinKey(this.accountId, pending.id), JSON.stringify(this.startingCreatorPin));
+    }
     let started: { pendingAccountKeyId: string; passkeys: number };
     try {
       started = await stepUp(() =>
@@ -3995,6 +4129,7 @@ export class VaultSession {
           remove_passkeys: removePasskeys,
           pending_account_key_id: pending.id,
           pending_wrapped_account_key: pending.wrapped,
+          migrate_public_wraps: true,
         }),
       );
     } catch (err) {
@@ -4164,7 +4299,9 @@ export class VaultSession {
       // 確定を送る前に、確定する ID を覚える（応答も状態の取り直しも届かなかったときに、次に見分ける）。
       this.finalizingAccountKey = pending.id;
       try {
-        await this.api.finalizeAccountKeyRotation(pending.id, state.generation);
+        const encryption = await this.prepareRotatedEncryption(pending.id);
+        if (epoch !== this.epoch) throw new UserError("ロックされています。");
+        await this.api.finalizeAccountKeyRotation(pending.id, state.generation, encryption);
       } catch (err) {
         if (err instanceof ApiError && err.code === "account_key_rotation_incomplete") {
           // 切り替えのあいだに、ほかの端末が Vault を足した・ローテーションを始めた。残りを進める。
@@ -4192,6 +4329,29 @@ export class VaultSession {
       return;
     }
     throw new UserError(ACCOUNT_KEY_CONFLICT);
+  }
+
+  private async prepareRotatedEncryption(nextId: string): Promise<{ key: AccountEncryptionKey; registry: CreatorRegistry } | undefined> {
+    const accountId = this.accountId;
+    if (!accountId) return undefined;
+    const keyring = this.requireKeyring();
+    let state: AccountEncryptionState;
+    try {
+      state = await this.api.accountEncryptionKey();
+      if (state.account_id !== accountId) throw new UserError(KEY_SETTINGS_CHANGED);
+      if (state.last_generation === 0 && (await this.api.creatorRegistry()) === null) return undefined;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return undefined;
+      throw err;
+    }
+    const generation = state.last_generation + 1;
+    if (!Number.isSafeInteger(generation)) throw new UserError(KEY_SETTINGS_CHANGED);
+    const key = await keyring.createAccountEncryptionKey(accountId, nextId, generation, true);
+    const [registry, pin] = JSON.parse(await keyring.initializeNextCreatorRegistry(accountId, nextId)) as [
+      CreatorRegistry, CreatorRegistryPin,
+    ];
+    if (!saveBrowserCreatorPin(pin)) throw new UserError("署名鍵の確認値を更新できません。");
+    return { key, registry };
   }
 
   /** 作り直しの確定のあと：サーバの今の Account Key を確かめて受け付け、同期し直す。 */

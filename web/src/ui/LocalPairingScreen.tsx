@@ -5,7 +5,9 @@ import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
 
 type Draft = { code: string; sealed: string };
 
-export function LocalPairingScreen({ session, onClose }: { session: VaultSession; onClose: () => void }) {
+export function LocalPairingScreen({ session, onClose, replace }: {
+  session: VaultSession; onClose: () => void; replace: boolean;
+}) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
@@ -16,7 +18,7 @@ export function LocalPairingScreen({ session, onClose }: { session: VaultSession
     setBusy(true);
     setError(null);
     try {
-      setDraft(await session.prepareLocalPairing());
+      setDraft(await session.prepareLocalPairing(replace));
     } catch (e) {
       setError(e instanceof Error ? e.message : "登録できませんでした。");
     } finally {
@@ -43,12 +45,12 @@ export function LocalPairingScreen({ session, onClose }: { session: VaultSession
   return (
     <AuthLayout>
       <section className="flex flex-col gap-4" aria-labelledby="local-pairing-title">
-        <FormTitle id="local-pairing-title">Windows サービスの登録</FormTitle>
+        <FormTitle id="local-pairing-title">{replace ? "Windows サービスの登録を更新" : "Windows サービスの登録"}</FormTitle>
         {done ? <div role="status">登録しました。</div> : draft ? (
           <>
             <label htmlFor="pairing-code">ペアリングコード</label>
             <output id="pairing-code" className="break-all font-mono" aria-label="ペアリングコード">{draft.code}</output>
-            <p><code>serk agent pair-web</code> にペアリングコードを入力し、Windows Hello で承認してください。</p>
+            <p><code>{replace ? "serk agent pair-web --replace" : "serk agent pair-web"}</code> にペアリングコードを入力し、Windows Hello で承認してください。</p>
             <label htmlFor="pairing-receipt">登録確認コード</label>
             <input id="pairing-receipt" className="rounded-md border px-3 py-2 font-mono" value={receipt} maxLength={43}
               autoComplete="off" spellCheck={false} onChange={(event) => setReceipt(event.target.value)} />

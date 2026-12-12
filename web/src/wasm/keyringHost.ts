@@ -172,6 +172,10 @@ export class KeyringHost {
         const [code, sealed] = readJsonAndWipe<[string, string]>(this.keyring(handle).prepare_local_pairing(origin, accountId));
         return { code, sealed };
       }
+      case "check_local_pairing_envelope": {
+        const [origin, accountId, sealed] = args as [string, string, string];
+        return this.keyring(handle).check_local_pairing_envelope(origin, accountId, sealed);
+      }
       case "resume_local_pairing": {
         const [origin, accountId, sealed] = args as [string, string, string];
         const value = this.keyring(handle).resume_local_pairing(origin, accountId, sealed);
@@ -192,6 +196,12 @@ export class KeyringHost {
       case "seal_local_vault": {
         const [offer, expected, sealed, wrapped, now] = args as [string, string, string, string, number];
         return this.keyring(handle).seal_local_vault(offer, expected, sealed, wrapped, BigInt(now));
+      }
+      case "prepare_local_creator_registry": {
+        const [offer, scope, pairing, registry, pin, now] = args as [
+          string, string, string, string | undefined, string | undefined, number,
+        ];
+        return this.keyring(handle).prepare_local_creator_registry(offer, scope, pairing, registry, pin, BigInt(now));
       }
       case "seal_local_checkpoint": {
         const [offer, expected, sealed, checkpoint, now] = args as [string, string, string, string, number];
@@ -223,13 +233,15 @@ export class KeyringHost {
           return false;
         }
       }
+      case "initialize_next_creator_registry":
+        return keyring.initialize_next_creator_registry(args[0] as string, args[1] as string);
       case "create_account_encryption_key": {
-        const [accountId, accountKeyId, generation] = args as [string, string, number];
-        if (keyring.account_key_id() !== accountKeyId) throw new Error("Account Key ID が一致しません");
+        const [accountId, accountKeyId, generation, next] = args as [string, string, number, boolean];
+        if (!next && keyring.account_key_id() !== accountKeyId) throw new Error("Account Key ID が一致しません");
         const keyId = generate_key_id();
         const binding = new AccountEncryptionBinding(accountId, keyId, BigInt(generation));
         try {
-          const record = keyring.create_account_encryption_key(binding);
+          const record = next ? keyring.create_next_account_encryption_key(binding, accountKeyId) : keyring.create_account_encryption_key(binding);
           try {
             return {
               account_key_id: accountKeyId,

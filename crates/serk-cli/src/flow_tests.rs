@@ -76,6 +76,15 @@ fn delete_and_restore_require_write_approval_from_the_agent() {
     );
 }
 
+#[test]
+fn requiring_windows_hello_does_not_fall_back_to_a_password_prompt() {
+    let f = Fixture::new(Mode::Keyring);
+    let ctx = f.ctx(Scripted::new(&[]));
+    let err = items::vault_create_with_approval(&ctx, "dev", "", false, true).unwrap_err();
+    assert!(err.to_string().contains("Windows Hello"));
+    assert!(f.server_state().vaults.is_empty());
+}
+
 /// P1：Vault が 1 つも無いアカウントで最初の Vault を作る前に、マスターパスワードを
 /// サーバの認証で確かめる（誤った鍵でラップした Vault を作らない）。
 #[test]

@@ -210,7 +210,7 @@ function SignedIn({
     return <UnlockScreen session={session} onLogout={logout} />;
   }
   if (pairing) {
-    return <LocalPairingScreen session={session} onClose={closePairing} />;
+    return <LocalPairingScreen session={session} onClose={closePairing} replace={new URLSearchParams(window.location.search).get("pair-local") === "replace"} />;
   }
   if (vaultDeposit !== null) {
     return <LocalTransferScreen session={session} requestId={vaultDeposit} onClose={closeVaultDeposit} />;

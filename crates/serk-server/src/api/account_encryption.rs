@@ -27,7 +27,7 @@ use crate::error::{ApiError, ApiResult};
 
 const AEAD_TAG_LEN: usize = 16;
 
-#[derive(Deserialize, Serialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, sqlx::FromRow)]
 #[serde(deny_unknown_fields)]
 pub struct AccountEncryptionKey {
     pub account_key_id: String,
@@ -56,7 +56,7 @@ pub struct AccountEncryptionState {
 }
 
 impl AccountEncryptionKey {
-    fn validate(&self) -> ApiResult<()> {
+    pub(crate) fn validate(&self) -> ApiResult<()> {
         validate_account_key_id(&self.account_key_id)?;
         validate_recipient(&self.key_id, self.generation)?;
         let private_envelope = self
@@ -190,31 +190,40 @@ pub async fn put(
         .bind(&proposed.account_key_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
-        "INSERT INTO account_encryption_keys
-            (user_id, account_key_id, key_id, generation, public_key, wrapped_private_key, public_key_mac)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(user.user_id)
-    .bind(&proposed.account_key_id)
-    .bind(&proposed.key_id)
-    .bind(proposed.generation)
-    .bind(&proposed.public_key)
-    .bind(&proposed.wrapped_private_key)
-    .bind(&proposed.public_key_mac)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("UPDATE users SET account_encryption_generation = ? WHERE id = ?")
-        .bind(proposed.generation)
-        .bind(user.user_id)
-        .execute(&mut *tx)
-        .await?;
+    store_key(&mut tx, user.user_id, &proposed).await?;
     tx.commit().await?;
     Ok(Json(AccountEncryptionState {
         account_id,
         last_generation: proposed.generation,
         key: Some(proposed),
     }))
+}
+
+pub(crate) async fn store_key(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    proposed: &AccountEncryptionKey,
+) -> ApiResult<()> {
+    sqlx::query(
+        "INSERT INTO account_encryption_keys
+            (user_id, account_key_id, key_id, generation, public_key, wrapped_private_key, public_key_mac)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(&proposed.account_key_id)
+    .bind(&proposed.key_id)
+    .bind(proposed.generation)
+    .bind(&proposed.public_key)
+    .bind(&proposed.wrapped_private_key)
+    .bind(&proposed.public_key_mac)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE users SET account_encryption_generation = ? WHERE id = ?")
+        .bind(proposed.generation)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 async fn active_account_key_id(

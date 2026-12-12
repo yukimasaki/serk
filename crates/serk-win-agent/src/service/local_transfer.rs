@@ -63,6 +63,7 @@ fn pairing_slot(origin: &str, account_id: &str, tag: &str) -> serk_core::Result<
 }
 
 impl<P: Platform> Service<P> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn local_pair(
         &self,
         id: Option<u64>,
@@ -70,6 +71,7 @@ impl<P: Platform> Service<P> {
         account_id: &str,
         account_tag: &str,
         material: &SecretString,
+        replace: bool,
         proof: Option<&ApprovalProof>,
     ) -> Response {
         let Some(signed) = self.signed() else {
@@ -87,16 +89,34 @@ impl<P: Platform> Service<P> {
             return bad(id, "invalid pairing key");
         };
         let prompt = ConfirmText {
-            heading: "WebUI をこの端末に登録しますか".to_owned(),
-            body: format!("サーバ\n{origin}\n\nアカウント ID\n{account_id}"),
-            approve_label: "登録".to_owned(),
+            heading: if replace {
+                "WebUI の登録を更新しますか"
+            } else {
+                "WebUI をこの端末に登録しますか"
+            }
+            .into(),
+            body: if replace {
+                format!(
+                    "サーバ\n{origin}\n\nアカウント ID\n{account_id}\n\n登録済みのブラウザとの接続を解除します"
+                )
+            } else {
+                format!("サーバ\n{origin}\n\nアカウント ID\n{account_id}")
+            },
+            approve_label: if replace { "更新" } else { "登録" }.into(),
             timed_label: None,
         };
         let epoch = self.core().lock_epoch();
         if let Err(response) = self.signed_gate(
             signed,
             id,
-            Subject::local_transfer("pair_webui", format!("{slot}:{service_id}").as_bytes()),
+            Subject::local_transfer(
+                if replace {
+                    "replace_webui_pair"
+                } else {
+                    "pair_webui"
+                },
+                format!("{slot}:{service_id}").as_bytes(),
+            ),
             &prompt,
             None,
             epoch,
@@ -105,7 +125,7 @@ impl<P: Platform> Service<P> {
         ) {
             return response;
         }
-        let _operation = lock_ignoring_poison(&signed.local_transfers);
+        let mut transfers = lock_ignoring_poison(&signed.local_transfers);
         if self.core().lock_epoch() != epoch {
             return Response::err(id, ErrorCode::Locked, "承認中にロックされました");
         }
@@ -113,12 +133,30 @@ impl<P: Platform> Service<P> {
             return bad(id, "invalid pairing scope");
         };
         match self.platform.load_web_pairing(&slot) {
-            Ok(Some(current)) if current.verify_receipt(origin, account_id, &receipt).is_ok() => {}
-            Ok(Some(_)) => return bad(id, "WebUI のペアリングは登録済みです"),
-            Ok(None) => {
+            Ok(Some(current)) if current.verify_receipt(origin, account_id, &receipt).is_ok() => {
+                if replace {
+                    return bad(
+                        id,
+                        "登録済みの鍵です。登録を確認するには --replace を外してください",
+                    );
+                }
+            }
+            Ok(Some(_)) if !replace => return bad(id, "WebUI のペアリングは登録済みです"),
+            Ok(_) => {
                 if let Err(err) = self.platform.save_web_pairing(&slot, &pairing) {
                     return platform_err(id, err);
                 }
+                transfers.approved_vaults.retain(|_, transfer| {
+                    transfer.scope.origin != origin
+                        || transfer.scope.account_id != account_id
+                        || transfer.tag != account_tag
+                });
+                transfers.pending.retain(|_, transfer| {
+                    let scope = &transfer.pending.offer().request.scope;
+                    scope.origin != origin
+                        || scope.account_id != account_id
+                        || transfer.account_tag != account_tag
+                });
             }
             Err(err) => return platform_err(id, err),
         }
@@ -135,12 +173,37 @@ impl<P: Platform> Service<P> {
         let Some(signed) = self.signed() else {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
         };
-        if vault_deposit != matches!(scope.subject, TransferSubject::VaultKey { .. }) {
+        let supported = if vault_deposit {
+            matches!(scope.subject, TransferSubject::VaultKey { .. })
+        } else {
+            scope.subject.is_creator_transfer()
+        };
+        if !supported {
             return Response::err(
                 id,
                 ErrorCode::Unsupported,
                 "この登録の用途には対応していません",
             );
+        }
+        if let TransferSubject::CreatorRegistration {
+            account_tag: expected,
+            signer_id,
+            service_id,
+            public_key,
+            ..
+        } = &scope.subject
+        {
+            let (signer, service) = match self.platform.creator_signing_key(&scope.account_id) {
+                Ok(pair) => pair,
+                Err(err) => return platform_err(id, err),
+            };
+            if *expected != account_tag
+                || signer.signer_id() != *signer_id
+                || service != *service_id
+                || signer.public_key() != *public_key
+            {
+                return bad(id, "invalid creator signer");
+            }
         }
         let Ok(slot) = pairing_slot(&scope.origin, &scope.account_id, &account_tag) else {
             return bad(id, "invalid pairing scope");
@@ -213,7 +276,7 @@ impl<P: Platform> Service<P> {
         };
         let offer = transfer.pending.offer();
         if offer.request.scope.origin != origin
-            || offer.request.scope.subject != TransferSubject::CreatorCheckpoint
+            || !offer.request.scope.subject.is_creator_transfer()
             || offer.request.expires_at_ms <= now_ms()
             || transfer.lock_epoch != self.core().lock_epoch()
         {
@@ -253,9 +316,7 @@ impl<P: Platform> Service<P> {
         };
         let request = &transfer.pending.offer().request;
         if let Some(origin) = checkpoint_origin {
-            if request.scope.origin != origin
-                || request.scope.subject != TransferSubject::CreatorCheckpoint
-            {
+            if request.scope.origin != origin || !request.scope.subject.is_creator_transfer() {
                 return bad(id, "invalid checkpoint request");
             }
         }
@@ -291,15 +352,25 @@ impl<P: Platform> Service<P> {
                 approve_label: "鍵を預ける".to_owned(),
                 timed_label: None,
             },
-            TransferSubject::CreatorCheckpoint => ConfirmText {
-                heading: "署名鍵の確認値をこの端末に登録しますか".into(),
-                body: format!(
-                    "サーバ\n{}\n\nアカウント ID\n{}",
-                    request.scope.origin, request.scope.account_id
-                ),
-                approve_label: "登録".into(),
-                timed_label: None,
-            },
+            TransferSubject::CreatorCheckpoint | TransferSubject::CreatorRegistration { .. } => {
+                ConfirmText {
+                    heading: if matches!(
+                        request.scope.subject,
+                        TransferSubject::CreatorRegistration { .. }
+                    ) {
+                        "Vault 作成用の公開鍵を登録しますか"
+                    } else {
+                        "署名鍵の確認値をこの端末に登録しますか"
+                    }
+                    .into(),
+                    body: format!(
+                        "サーバ\n{}\n\nアカウント ID\n{}",
+                        request.scope.origin, request.scope.account_id
+                    ),
+                    approve_label: "登録".into(),
+                    timed_label: None,
+                }
+            }
         };
         if let Err(response) = self.signed_gate(
             signed,
@@ -338,7 +409,7 @@ impl<P: Platform> Service<P> {
             return Response::ok(id, serde_json::json!({"approved": true}));
         }
         let result = self.install_local_transfer(id, &scope, transfer.generation, &plaintext);
-        if result.body.is_ok() && scope.subject == TransferSubject::CreatorCheckpoint {
+        if result.body.is_ok() && scope.subject.is_creator_transfer() {
             transfers
                 .completed_checkpoints
                 .insert(reply.request_id.clone(), (scope, expiry));
@@ -353,6 +424,28 @@ impl<P: Platform> Service<P> {
         session_generation: u64,
         plaintext: &[u8],
     ) -> Response {
+        if let TransferSubject::CreatorRegistration {
+            account_tag,
+            signer_id,
+            ..
+        } = &scope.subject
+        {
+            let Ok(setup) =
+                serde_json::from_slice::<serk_core::vault_creation::CreatorSetup>(plaintext)
+            else {
+                return bad(id, "invalid creator setup");
+            };
+            if setup.account_tag != *account_tag
+                || setup.signer_id != *signer_id
+                || setup.scope.subject != TransferSubject::CreatorCheckpoint
+                || setup.scope.origin != scope.origin
+                || setup.scope.account_id != scope.account_id
+                || setup.scope.account_key_id != scope.account_key_id
+            {
+                return bad(id, "creator setup does not match the approved transfer");
+            }
+            return self.install_verified_creator(id, &setup, session_generation);
+        }
         match self.accept_creator_checkpoint(scope, session_generation, plaintext) {
             Ok(()) => Response::ok(id, serde_json::json!({"stored": true})),
             Err(err) => platform_err(id, err),
