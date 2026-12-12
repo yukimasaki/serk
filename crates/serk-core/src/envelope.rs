@@ -25,6 +25,22 @@ pub const NONCE_LEN: usize = 24;
 /// Poly1305 の認証タグ長（バイト）。
 pub const TAG_LEN: usize = 16;
 
+/// Vault 作成・編集 API の本文に入るメタデータのエンベロープを IPC で扱うための上限。
+pub const MAX_VAULT_METADATA_ENVELOPE_LEN: usize = 2 * 1024 * 1024;
+
+/// エンベロープの、暗号文以外の部分の長さ（`v1:xchacha20poly1305:` と nonce の base64 と `:`）。
+const ENVELOPE_FIXED_LEN: usize = "v1:xchacha20poly1305:".len() + (NONCE_LEN * 4).div_ceil(3) + 1;
+
+/// 平文 `n` バイトを暗号化したエンベロープの長さ（暗号文は URL セーフ・パディングなしの base64）。
+pub const fn envelope_len(n: usize) -> usize {
+    ENVELOPE_FIXED_LEN + ((n + TAG_LEN) * 4).div_ceil(3)
+}
+
+/// エンベロープが `max` バイトに収まる、最大の平文の長さ。
+pub const fn max_plaintext_for_envelope(max: usize) -> usize {
+    (max - ENVELOPE_FIXED_LEN) * 3 / 4 - TAG_LEN
+}
+
 /// AAD の先頭に置くドメイン分離ラベル。
 const AAD_DOMAIN: &[u8] = b"serk/aad";
 
@@ -141,6 +157,11 @@ impl Aad {
             revision: Some(revision),
             ..Self::new(vault_id, item_id, RecordKind::Item)
         }
+    }
+
+    /// Vault のメタデータはアイテム ID も版番号も持たない。
+    pub fn vault_metadata(vault_id: &str) -> Self {
+        Self::new(vault_id, "", RecordKind::VaultMetadata)
     }
 
     /// ラップ済みの Vault Key 用の AAD（`record_kind = vault-key` と鍵の世代 `key_epoch`）。

@@ -422,7 +422,7 @@ pub fn track_account_id(home: &Home, fresh: bool) -> anyhow::Result<()> {
             return Ok(());
         }
     };
-    home.update_master_kdf(|a| {
+    let (_, notify) = home.update_master_kdf(|a| {
         match &a.account_id {
             Some(id) if !fresh && *id != info.account_id => anyhow::bail!(
                 "このサーバのアカウントが、前にログインしたものと違います（アカウントの ID が変わりました）。同期を止めました"
@@ -432,9 +432,37 @@ pub fn track_account_id(home: &Home, fresh: bool) -> anyhow::Result<()> {
         if a.email != info.email {
             a.email.clone_from(&info.email);
         }
-        Ok(())
+        // まだこの端末で知らせていない、復旧キーでの再設定（ADR 0018 の 6）。
+        let at = info
+            .recovery_used_at
+            .filter(|at| (0..=crate::api::MAX_TIME_MS).contains(at))
+            .filter(|at| a.recovery_notified.get(&info.account_id) < Some(at));
+        if let Some(at) = at {
+            a.recovery_notified.insert(info.account_id.clone(), at);
+        }
+        Ok(at)
     })?;
+    if let Some(at) = notify {
+        session::notify(&recovery_notice(at, info.recovery_used_device.as_deref()));
+    }
     Ok(())
+}
+
+/// 復旧キーで再設定されたことの知らせ（WebUI と同じ文言）。端末の名前はサーバが返す値なので、制御文字を
+/// 落として出す。
+fn recovery_notice(at: i64, device: Option<&str>) -> String {
+    let at = crate::items::format_time(at);
+    let device: String = device
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let device = device.trim();
+    if device.is_empty() {
+        format!("{at} に、復旧キーでマスターパスワードが再設定されました。")
+    } else {
+        format!("{at} に {device} から、復旧キーでマスターパスワードが再設定されました。")
+    }
 }
 
 #[cfg(test)]

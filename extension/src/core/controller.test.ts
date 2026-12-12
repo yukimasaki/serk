@@ -14,6 +14,7 @@ import {
   AGENT_SLOW,
   AGENT_POLICY_CHANGED,
   Controller,
+  FORGET_CHANGED_FAILED,
   LOCKED_AGENT,
   KEY_ROTATED,
   LOCKED_DEVICE,
@@ -24,6 +25,8 @@ import {
   SELECTING_TIMEOUT_MS,
   SESSION_EXPIRED,
   WRONG_PASSWORD,
+  recoveryNotice,
+  revokedNotice,
 } from "./controller";
 import type { Request, Response } from "./messages";
 import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_UNLOCK, parseAccount, parseUnlock } from "./storage";
@@ -76,6 +79,11 @@ async function signIn(c: Controller): Promise<Response> {
   const res = await call(c, loginRequest());
   expect(res.ok).toBe(true);
   return call(c, { type: "select", vaultIds: [loginVault().id] });
+}
+
+/** 今の［この端末から削除］の対象を付けて、削除を送る（ポップアップと同じ）。 */
+function forgetChanged(c: Controller): Promise<Response> {
+  return call(c, { type: "forgetChangedAccount", previousId: c.view().accountChanged?.previousId ?? "" });
 }
 
 function stored() {
@@ -594,8 +602,10 @@ describe("ロックとの競合・ログアウト・アカウントの切り替�
     await signIn(c);
     await call(c, loginRequest({ secretKey: null }));
     const release = server.hold((m, p) => m === "POST" && p === "/api/v1/auth/extension-sessions", true);
+    const issued = () => server.requests.filter((r) => r.path === "/api/v1/auth/extension-sessions").length;
+    const before = issued();
     const selecting = call(c, { type: "select", vaultIds: [secretVault().id] });
-    await vi.waitFor(() => expect(server.requests.some((r) => r.path === "/api/v1/auth/extension-sessions")).toBe(true));
+    await vi.waitFor(() => expect(issued()).toBe(before + 1));
     await call(c, { type: "cancelSelect" });
     release();
     await selecting;
@@ -609,7 +619,7 @@ describe("ロックとの競合・ログアウト・アカウントの切り替�
   });
 });
 
-describe("起動の失敗と、届かなかった失効（lead の判断依頼 2）", () => {
+describe("起動の失敗と、届かなかった失効", () => {
   it("起動に失敗していても、端末のロックで chrome.storage.session の鍵を消す", async () => {
     await signIn(new Controller(platform));
     expect(platform.session.read(SESSION_UNLOCK)).toBeDefined();
@@ -1096,17 +1106,15 @@ describe("2 段階認証（ADR 0015 の 3-2）", () => {
     expect(v.notices).toContain(APPROVAL_EXPIRED);
   });
 
-  it("2 段階認証を終えたあとでも、同期を始める前の確かめ（ADR 0016 の 3-3）に答えて続けられる", async () => {
+  it("2 段階認証を終えたあとも、前の版の記録から作り直すときは確かめずに続ける（ADR 0016 の 3-3）", async () => {
     server.accountApi = true;
     await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: {} }) });
     const c = new Controller(platform);
     await startLogin(c);
     const right = await call(c, { type: "recoveryLogin", code: "AAAA-BBBB-CCCC-DDDD" });
     expect(right.ok).toBe(true);
-    expect(right.view.accountConfirm?.kind).toBe("rebuild");
-    const answered = await call(c, { type: "confirmAccount", answer: true });
-    expect(answered.ok).toBe(true);
-    expect(answered.view.status).toBe("selecting");
+    expect(right.view.accountChanged).toBeNull();
+    expect(right.view.status).toBe("selecting");
   });
 
   it("復旧コードでもログインを終えられる", async () => {
@@ -1185,9 +1193,8 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: { "x/y": [9, 9] } }) });
     const c = new Controller(platform);
     const first = await call(c, loginRequest());
-    // 新しい版で最初のログイン：記録を作り直すと確かめてから続ける。
-    expect(first.view.accountConfirm?.kind).toBe("rebuild");
-    expect((await call(c, { type: "confirmAccount", answer: true })).view.status).toBe("selecting");
+    // 新しい版で最初のログイン：確かめずに、空の基準で始める。
+    expect(first.view.status).toBe("selecting");
     await call(c, { type: "select", vaultIds: [loginVault().id] });
     const accountId = server.user(EMAIL).accountId;
     expect(stored().account.accountId).toBe(accountId);
@@ -1195,25 +1202,188 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     expect(known).toContain(loginVault().id);
     expect(known).not.toContain("x/y");
     expect(String(platform.local.read(`known:${BASE}|${EMAIL}`))).toContain("x/y");
-    // 2 回目からは確かめない。
     await call(c, { type: "lock" });
     expect((await call(c, loginRequest())).ok).toBe(true);
   });
 
-  it("同じメールアドレスでも account_id が違えば止め、選んだときだけ別のアカウントとして使い、前の下限と選択を当てない", async () => {
+  it("同じメールアドレスでも account_id が違えば止め、［この端末から削除］のあとは前の下限と選択を当てずにログインし直せる", async () => {
     const c = new Controller(platform);
     await signIn(c);
     const before = stored().account;
+    const oldId = before.accountId as string;
+    expect(platform.local.read(`known:${BASE}|${oldId}`)).toBeDefined();
     // アカウントを消して、同じメールアドレスで作り直したことにする（account_id が変わる）。
     server.user(EMAIL).accountId = "acct-recreated";
     const res = await call(c, loginRequest());
-    expect(res.view.accountConfirm?.kind).toBe("changed");
-    const again = await call(c, { type: "confirmAccount", answer: true });
+    expect(res.ok).toBe(true);
+    expect(res.view.accountChanged).toMatchObject({ email: EMAIL });
+    expect(res.view.status).not.toBe("selecting");
+    // 置いているアカウントは、［この端末から削除］を選ぶまで変えない。
+    expect(stored().account.accountId).toBe(oldId);
+
+    const forgot = await forgetChanged(c);
+    expect(forgot.ok).toBe(true);
+    expect(forgot.view.accountChanged).toBeNull();
+    expect(forgot.view.status).toBe("signedOut");
+    expect(platform.local.read("account")).toBeUndefined();
+    expect(platform.local.read(`known:${BASE}|${oldId}`)).toBeUndefined();
+    expect(String(platform.local.read(`accounts:${BASE}`))).not.toContain(oldId);
+
+    const again = await call(c, loginRequest());
     expect(again.ok).toBe(true);
+    expect(again.view.accountChanged).toBeNull();
     expect(again.view.candidates.every((v) => !v.selected)).toBe(true);
     await call(c, { type: "select", vaultIds: [loginVault().id] });
     expect(stored().account.accountId).toBe("acct-recreated");
     expect(stored().account.sessionId).not.toBe(before.sessionId);
+  });
+
+  it("［この端末から削除］が途中で失敗しても、もう一度押すと前のアカウントの記録を消し切る", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const oldId = stored().account.accountId as string;
+    server.user(EMAIL).accountId = "acct-recreated";
+    expect((await call(c, loginRequest())).view.accountChanged).toMatchObject({ email: EMAIL });
+    // 印を書いたあと、基準を消すところで失敗する。
+    const remove = platform.local.remove.bind(platform.local);
+    let failOnce = true;
+    platform.local.remove = async (keys: string[]) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("quota");
+      }
+      return remove(keys);
+    };
+    const failed = await forgetChanged(c);
+    expect(failed.ok).toBe(false);
+    expect(failed.view.accountChanged).toMatchObject({ email: EMAIL });
+    expect(String(platform.local.read(`accounts:${BASE}`))).not.toContain(oldId);
+    expect(stored().account.accountId).toBe(oldId);
+
+    const retried = await forgetChanged(c);
+    expect(retried.ok).toBe(true);
+    expect(retried.view.accountChanged).toBeNull();
+    expect(platform.local.read(`known:${BASE}|${oldId}`)).toBeUndefined();
+    expect(platform.local.read("account")).toBeUndefined();
+  });
+
+  it("ログアウトの途中で保存領域の削除に失敗しても、押し直すと保存したアカウントを消し切ってから成功にする", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const oldId = stored().account.accountId as string;
+    server.user(EMAIL).accountId = "acct-recreated";
+    await call(c, loginRequest());
+    const remove = platform.local.remove.bind(platform.local);
+    let failOnce = true;
+    platform.local.remove = async (keys: string[]) => {
+      if (failOnce && keys.includes("account")) {
+        failOnce = false;
+        throw new Error("quota");
+      }
+      return remove(keys);
+    };
+    const failed = await forgetChanged(c);
+    expect(failed).toMatchObject({ ok: false, error: FORGET_CHANGED_FAILED });
+    expect(failed.view.accountChanged).toMatchObject({ email: EMAIL });
+    expect(stored().account.accountId).toBe(oldId);
+
+    const retried = await forgetChanged(c);
+    expect(retried.ok).toBe(true);
+    expect(retried.view.accountChanged).toBeNull();
+    expect(platform.local.read("account")).toBeUndefined();
+    // 起動し直しても、前のアカウントは読み込まれない。
+    const restarted = new Controller(fakePlatform(platform.local, platform.session));
+    expect((await call(restarted, { type: "getState" })).view.email).toBeNull();
+  });
+
+  it("前の ID をほかのメールアドレスで使い続けていれば、このメールアドレスの組だけを外し、基準は残す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const id = stored().account.accountId as string;
+    // ほかの端末でメールアドレスを変え、この拡張でも新しいメールアドレスでその ID を確かめた（組が 2 つ）。
+    const markersKey = `accounts:${BASE}`;
+    const markers = JSON.parse(String(platform.local.read(markersKey))) as { ids: string[]; pairs: Record<string, string> };
+    markers.pairs["new@example.com"] = id;
+    await platform.local.set({ [markersKey]: JSON.stringify(markers) });
+    // 空いた前のメールアドレスで、別のアカウントが作られた。
+    server.user(EMAIL).accountId = "acct-other";
+    await call(c, loginRequest());
+    const res = await forgetChanged(c);
+    expect(res.ok).toBe(true);
+    const after = JSON.parse(String(platform.local.read(markersKey))) as { ids: string[]; pairs: Record<string, string> };
+    expect(after.pairs).toEqual({ "new@example.com": id });
+    expect(after.ids).toContain(id);
+    expect(platform.local.read(`known:${BASE}|${id}`)).toBeDefined();
+  });
+
+  it("ポップアップが出していた対象と今の対象が違えば、消さない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const oldId = stored().account.accountId as string;
+    server.user(EMAIL).accountId = "acct-recreated";
+    const res = await call(c, loginRequest());
+    expect(res.view.accountChanged).toEqual({ email: EMAIL, previousId: oldId });
+    const other = await call(c, { type: "forgetChangedAccount", previousId: "acct-someone-else" });
+    expect(other.ok).toBe(true);
+    expect(other.view.accountChanged).toEqual({ email: EMAIL, previousId: oldId });
+    expect(stored().account.accountId).toBe(oldId);
+    expect(String(platform.local.read(`accounts:${BASE}`))).toContain(oldId);
+  });
+
+  it("失効の記録やセッションの領域の削除で失敗しても、押し直すと失効を記録し、アクセストークンまで消し切る", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const refreshToken = stored().account.refreshToken as string;
+    server.user(EMAIL).accountId = "acct-recreated";
+    await call(c, loginRequest());
+    // 1 回目：失効の要求を記録するところで失敗する。
+    const set = platform.local.set.bind(platform.local);
+    let failRevocation = true;
+    platform.local.set = async (items: Record<string, unknown>) => {
+      if (failRevocation && LOCAL_REVOCATIONS in items) {
+        failRevocation = false;
+        throw new Error("quota");
+      }
+      return set(items);
+    };
+    expect((await forgetChanged(c)).ok).toBe(false);
+    expect(platform.local.read("account")).toBeDefined();
+    // 2 回目：アカウントは消えたが、セッションの領域を消すところで失敗する。
+    const removeSession = platform.session.remove.bind(platform.session);
+    let failSession = true;
+    platform.session.remove = async (keys: string[]) => {
+      if (failSession && keys.includes(SESSION_ACCESS_TOKEN)) {
+        failSession = false;
+        throw new Error("quota");
+      }
+      return removeSession(keys);
+    };
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 503 }));
+    const second = await forgetChanged(c);
+    expect(second.ok).toBe(false);
+    expect(platform.local.read("account")).toBeUndefined();
+    expect(JSON.stringify(platform.local.read(LOCAL_REVOCATIONS))).toContain(refreshToken);
+    expect(platform.session.read(SESSION_ACCESS_TOKEN)).toBeDefined();
+    // 3 回目：アクセストークンまで消して成功にする。
+    const third = await forgetChanged(c);
+    expect(third.ok).toBe(true);
+    expect(third.view.accountChanged).toBeNull();
+    expect(platform.session.read(SESSION_ACCESS_TOKEN)).toBeUndefined();
+    vi.unstubAllGlobals();
+  });
+
+  it("2 段階認証を終えたあとに前と違うアカウントと分かったら、知らせを重ねずに止める", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    server.user(EMAIL).accountId = "acct-recreated";
+    server.recoveryCodes.set(EMAIL, new Set(["AAAA-BBBB-CCCC-DDDD"]));
+    await call(c, { type: "lock" });
+    const started = await call(c, loginRequest());
+    expect(started.view.status).toBe("approving");
+    const res = await call(c, { type: "recoveryLogin", code: "AAAA-BBBB-CCCC-DDDD" });
+    expect(res.ok).toBe(true);
+    expect(res.view.accountChanged).toMatchObject({ email: EMAIL });
+    expect(res.view.notices).toEqual([]);
   });
 
   it("この版より前にログインした拡張は、サーバが account_id を返す版なら、ロックの解除でログインし直してもらう", async () => {
@@ -1247,24 +1417,213 @@ describe("account_id による記録の判定（ADR 0016 の 3-3）", () => {
     await platform.local.set({ account: { ...account, accountId: undefined, masterKdf: { memory_kib: 1 << 20, iterations: 9, parallelism: 4, salt: "AAAAAAAAAAAAAAAAAAAAAA" } } });
     server.accountApi = true;
     const c2 = new Controller(platform);
-    expect((await call(c2, loginRequest())).view.accountConfirm?.kind).toBe("rebuild");
-    const res = await call(c2, { type: "confirmAccount", answer: true });
+    const res = await call(c2, loginRequest());
     expect(res.ok).toBe(false);
     expect(res.ok === false && res.error).toMatch(/コスト/);
   });
 
-  it("確かめに答えたあと、初回の同期の前に止まったら、印を残さず次のログインでも確かめる", async () => {
+  it("初回の同期の前に止まったら、印を残さない", async () => {
     await platform.local.set({ [`known:${BASE}|${EMAIL}`]: JSON.stringify({ v: 1, items: {} }) });
     const c = new Controller(platform);
-    expect((await call(c, loginRequest())).view.accountConfirm?.kind).toBe("rebuild");
-    expect((await call(c, { type: "confirmAccount", answer: true })).ok).toBe(true);
+    expect((await call(c, loginRequest())).view.status).toBe("selecting");
     // 選ぶ画面で取りやめた（初回の同期をしていない）。
     await call(c, { type: "cancelSelect" });
     expect(platform.local.read(`accounts:${BASE}`)).toBeUndefined();
-    const again = await call(c, loginRequest());
-    expect(again.view.accountConfirm?.kind).toBe("rebuild");
-    // 断ったら、受け取った普通のセッションを失効させ、確かめを閉じる。
-    const declined = await call(c, { type: "confirmAccount", answer: false });
-    expect(declined.view.accountConfirm).toBeNull();
+  });
+
+});
+
+describe("復旧キーでの再設定（ADR 0018 の 6）", () => {
+  const AT = 1_767_323_045_000;
+
+  it("ポップアップや worker を閉じても通知を保持し、既読にした同じ時刻は再表示しない", async () => {
+    server.accountApi = true;
+    const user = server.user(EMAIL);
+    user.recoveryUsedAt = AT;
+    user.recoveryUsedDevice = "laptop";
+    const key = `recoveryNotice:${BASE}|${user.accountId}`;
+    const otherKey = `recoveryNotice:${BASE}|another-account`;
+    const other = { at: AT + 1, device: null, acknowledged: true };
+    // 旧版では表示しただけで数値を保存していた。
+    await platform.local.set({ [key]: AT, [otherKey]: other });
+    const login = await signIn(new Controller(platform));
+    const notice = login.view.recoveryNotice!;
+    expect(notice.text).toBe(recoveryNotice({ at: AT, device: "laptop" }));
+    expect(platform.local.read(key)).toEqual({ at: AT, device: "laptop", acknowledged: false });
+    expect(platform.local.read(otherKey)).toEqual(other);
+
+    const restarted = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    expect((await call(restarted, { type: "getState" })).view.recoveryNotice).toEqual(notice);
+    expect((await call(restarted, { type: "lock" })).view.recoveryNotice).toEqual(notice);
+    const ack = { type: "acknowledgeRecoveryNotice", id: notice.id } as const;
+    expect(await call(restarted, ack)).toMatchObject({ ok: true, acknowledgedRecoveryNotice: true, view: { recoveryNotice: null } });
+    expect(platform.local.read(key)).toEqual({ at: AT, device: null, acknowledged: true });
+
+    const reopened = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    expect((await call(reopened, { type: "getState" })).view.recoveryNotice).toBeNull();
+    await call(reopened, { type: "logout" });
+    const relogged = new Controller(platform);
+    expect((await signIn(relogged)).view.recoveryNotice).toBeNull();
+
+    user.recoveryUsedAt = AT + 60_000;
+    user.recoveryUsedDevice = null;
+    await call(relogged, { type: "logout" });
+    const c = new Controller(platform);
+    const next = (await signIn(c)).view.recoveryNotice!;
+    expect(next.id).not.toBe(notice.id);
+    expect(next.text).toBe(recoveryNotice({ at: AT + 60_000, device: null }));
+    expect((await call(c, ack)).view.recoveryNotice).toEqual(next);
+  });
+
+  it("旧版が時刻だけを保存した通知も、ログインし直さずに既読にできる", async () => {
+    server.accountApi = true;
+    const user = server.user(EMAIL);
+    await signIn(new Controller(platform));
+    const key = `recoveryNotice:${BASE}|${user.accountId}`;
+    await platform.local.set({ [key]: AT });
+
+    const c = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    const notice = (await call(c, { type: "getState" })).view.recoveryNotice!;
+    expect(notice.text).toBe(recoveryNotice({ at: AT, device: null }));
+    expect((await call(c, { type: "acknowledgeRecoveryNotice", id: notice.id })).view.recoveryNotice).toBeNull();
+    expect(platform.local.read(key)).toEqual({ at: AT, device: null, acknowledged: true });
+  });
+
+  it("セッション発行に失敗したあとで古い通知を既読にしても、新しい通知を保存したままにする", async () => {
+    server.accountApi = true;
+    const user = server.user(EMAIL);
+    user.recoveryUsedAt = AT;
+    const c = new Controller(platform);
+    const old = (await signIn(c)).view.recoveryNotice!;
+
+    user.recoveryUsedAt = AT + 60_000;
+    server.failNext((method, path) => method === "POST" && path === "/api/v1/auth/extension-sessions", "server");
+    expect((await call(c, loginRequest())).ok).toBe(true);
+    expect((await call(c, { type: "select", vaultIds: [loginVault().id] })).ok).toBe(false);
+
+    const res = await call(c, { type: "acknowledgeRecoveryNotice", id: old.id });
+    expect(res).toMatchObject({ ok: true, acknowledgedRecoveryNotice: false });
+    const newer = res.view.recoveryNotice!;
+    expect(newer.id).not.toBe(old.id);
+    expect(newer.text).toBe(recoveryNotice({ at: AT + 60_000, device: null }));
+    const restarted = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    expect((await call(restarted, { type: "getState" })).view.recoveryNotice).toEqual(newer);
+  });
+
+  it("通知を保存できなくてもログインし、次に開いたとき未読の保存を再試行する", async () => {
+    server.accountApi = true;
+    const user = server.user(EMAIL);
+    user.recoveryUsedAt = AT;
+    const key = `recoveryNotice:${BASE}|${user.accountId}`;
+    const saved = platform.local.set.bind(platform.local);
+    const rejected = vi.spyOn(platform.local, "set").mockImplementation(async (values) => {
+      if (key in values) throw new Error("storage write failed");
+      return saved(values);
+    });
+    const c = new Controller(platform);
+    const login = await signIn(c);
+    expect(login.ok).toBe(true);
+    const notice = login.view.recoveryNotice!;
+    expect(notice.text).toBe(recoveryNotice({ at: AT, device: null }));
+    expect(platform.local.read(key)).toBeUndefined();
+    rejected.mockRestore();
+
+    expect((await call(c, { type: "getState" })).view.recoveryNotice).toEqual(notice);
+    await vi.waitFor(() => expect(platform.local.read(key)).toEqual({ at: AT, device: null, acknowledged: false }));
+    expect(await call(c, { type: "acknowledgeRecoveryNotice", id: notice.id })).toMatchObject({
+      ok: true, acknowledgedRecoveryNotice: true, view: { recoveryNotice: null },
+    });
+  });
+
+  it("既読の保存に失敗しても通知を残す", async () => {
+    server.accountApi = true;
+    server.user(EMAIL).recoveryUsedAt = AT;
+    const c = new Controller(platform);
+    const notice = (await signIn(c)).view.recoveryNotice!;
+    const saved = platform.local.set.bind(platform.local);
+    const rejected = vi.spyOn(platform.local, "set").mockImplementation(async (values) => {
+      if (Object.keys(values).some((key) => key.startsWith("recoveryNotice:"))) throw new Error("storage write failed");
+      return saved(values);
+    });
+    const res = await call(c, { type: "acknowledgeRecoveryNotice", id: notice.id });
+    rejected.mockRestore();
+    expect(res.ok).toBe(false);
+    expect(res.view.recoveryNotice).toEqual(notice);
+  });
+
+  it("拡張用のセッションが復旧で失効したら、理由を出してロックする", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "recovery", at: AT };
+    const res = await call(c, { type: "sync" });
+    expect(res.ok).toBe(false);
+    expect(c.status()).toBe("needsLogin");
+    const notice = revokedNotice({ reason: "recovery", at: AT });
+    expect(notice).toMatch(/ に、復旧キーでマスターパスワードが再設定されました。心当たりがない場合はサーバの管理者に連絡してください。$/);
+    expect(c.view().notices).toEqual([notice]);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+  });
+
+  it("リフレッシュトークンの要求でパスワードの変更による失効を受けたら、理由を出してロックする", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "password_changed", at: AT };
+    // アクセストークンは切れている：リフレッシュの 401 から理由を読む。
+    server.access.clear();
+    const res = await call(c, { type: "sync" });
+    expect(res.ok).toBe(false);
+    expect(c.status()).toBe("needsLogin");
+    const notice = revokedNotice({ reason: "password_changed", at: AT });
+    expect(notice).toMatch(/ に、マスターパスワードが変更されました。ログインし直してください。$/);
+    expect(c.view().notices).toEqual([notice]);
+  });
+});
+
+describe("復旧キーでの再設定（1 回目のレビューの指摘）", () => {
+  const AT = 1_767_323_045_000;
+
+  it("常駐エージェントにつなぐ形でも、解錠を待たずにログインのときに知らせる", async () => {
+    server.accountApi = true;
+    server.user(EMAIL).recoveryUsedAt = AT;
+    platform.connectNative = new FakeAgent(
+      { locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [loginVault().id] },
+      seeded.vaultKeys,
+    ).connect;
+    const c = new Controller(platform);
+    const login = await call(c, loginRequest({ reselect: false }));
+    expect(login.view.status).toBe("locked");
+    expect(login.view.recoveryNotice?.text).toBe(recoveryNotice({ at: AT, device: null }));
+    expect(platform.local.read(`recoveryNotice:${BASE}|${server.user(EMAIL).accountId}`)).toEqual({
+      at: AT, device: null, acknowledged: false,
+    });
+  });
+
+  it("裏で受け取った失効の理由は、service worker が止まっても次に開いたときに出し、ログインし直したら消す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "recovery", at: AT };
+    await call(c, { type: "sync" });
+    // 別の service worker（止まって起き直した）。
+    const restarted = new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock));
+    const res = await call(restarted, { type: "getState" });
+    expect(res.view.status).toBe("needsLogin");
+    expect(res.view.notices).toEqual([revokedNotice({ reason: "recovery", at: AT })]);
+
+    const again = await call(restarted, loginRequest({ secretKey: null, reselect: false }));
+    expect(again.view.status).toBe("unlocked");
+    expect(platform.local.read("revoked")).toBeUndefined();
+    const later = await call(new Controller(fakePlatform(platform.local, new FakeArea(), platform.clock)), { type: "getState" });
+    expect(later.view.notices).toEqual([]);
+  });
+
+  it("ロック中にポップアップを開いたら、パスワードを聞く前にセッションの失効を確かめる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    server.sessions.get(stored().account.sessionId!)!.revokedReason = { reason: "password_changed", at: AT };
+    // 確かめを待ってから応答する（パスワードの入力欄を出す前に）。
+    const res = await call(c, { type: "getState" });
+    expect(res.view.status).toBe("needsLogin");
+    expect(res.view.notices).toEqual([revokedNotice({ reason: "password_changed", at: AT })]);
   });
 });

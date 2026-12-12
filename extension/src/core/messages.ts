@@ -7,8 +7,6 @@
  * content script にだけ渡す（`core/autofill`）。
  */
 
-import type { AccountConfirmation } from "@web/vault/accountRecords";
-
 export type LoginRequest = {
   type: "login";
   serverUrl: string;
@@ -24,6 +22,7 @@ export type LoginRequest = {
 
 export type Request =
   | { type: "getState" }
+  | { type: "acknowledgeRecoveryNotice"; id: string }
   | LoginRequest
   | { type: "select"; vaultIds: string[] }
   /** 2 段階認証の承認の画面を、もう一度タブで開く（ADR 0015 の 3-2）。 */
@@ -33,8 +32,8 @@ export type Request =
   /** 承認を待つのをやめる。 */
   | { type: "cancelApproval" }
   | { type: "cancelSelect" }
-  /** 同期を始める前の確かめ（ADR 0016 の 3-3、`View.accountConfirm`）に答える。 */
-  | { type: "confirmAccount"; answer: boolean }
+  /** 前と違うアカウントで止めたとき（`View.accountChanged`）、前のアカウントの記録をこの拡張から消す。 */
+  | { type: "forgetChangedAccount"; previousId: string }
   | { type: "unlock"; password: string; secretKey: string | null }
   /** 常駐エージェント（Windows Hello）でロックを解除する（ADR 0014 の 6）。 */
   | { type: "unlockAgent" }
@@ -109,6 +108,7 @@ export type View = {
   vaults: VaultView[];
   items: ItemView[];
   notices: string[];
+  recoveryNotice: { id: string; text: string } | null;
   syncing: boolean;
   /** 最後に求めたタブの候補。 */
   matches: MatchView[];
@@ -121,12 +121,16 @@ export type View = {
    * 見比べてもらう（#135）。求めていなければ `null`。
    */
   agentFingerprint: string | null;
-  /** 同期を始める前の確かめ（ADR 0016 の 3-3）を待っていれば、その種類と問い。 */
-  accountConfirm: { kind: AccountConfirmation; title: string } | null;
+  /**
+   * 前にログインしたアカウントと違うので、ログインを止めた（ADR 0016 の 3-3 の `changed`）。そのメールアドレス。
+   * `previousId` は削除の対象の前の `account_id`。ポップアップは文と［この端末から削除］（`forgetChangedAccount`）を
+   * 出し、押したときにこの ID を付けて送る（ほかのポップアップで対象が変わっていたら、service worker は消さない）。
+   */
+  accountChanged: { email: string; previousId: string } | null;
 };
 
 export type Response =
-  | { ok: true; view: View; message?: string; done?: boolean }
+  | { ok: true; view: View; message?: string; done?: boolean; acknowledgedRecoveryNotice?: boolean }
   | { ok: false; error: string; view: View };
 
 /** メッセージの送り手が、この拡張のページ（ポップアップ）か。 */
@@ -157,16 +161,19 @@ export function parseRequest(value: unknown): Request | null {
     case "sync":
     case "logout":
       return { type: r.type };
+    case "forgetChangedAccount":
+      if (!str(r.previousId)) return null;
+      return { type: "forgetChangedAccount", previousId: r.previousId as string };
     case "login":
       if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
       if (typeof r.storeSecretKey !== "boolean" || typeof r.reselect !== "boolean") return null;
       return r as unknown as LoginRequest;
+    case "acknowledgeRecoveryNotice":
+      if (typeof r.id !== "string" || r.id.length === 0) return null;
+      return { type: "acknowledgeRecoveryNotice", id: r.id };
     case "recoveryLogin":
       if (!str(r.code)) return null;
       return { type: "recoveryLogin", code: r.code as string };
-    case "confirmAccount":
-      if (typeof r.answer !== "boolean") return null;
-      return { type: "confirmAccount", answer: r.answer };
     case "select":
       if (!Array.isArray(r.vaultIds) || !r.vaultIds.every(str)) return null;
       return { type: "select", vaultIds: r.vaultIds as string[] };

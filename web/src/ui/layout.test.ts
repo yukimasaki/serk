@@ -12,7 +12,7 @@ describe("レイアウト", () => {
     expect(shell).toMatch(/h-dvh/);
     expect(shell).toMatch(/grid-rows-\[auto_minmax\(0,1fr\)\]/);
     expect(listPane).toMatch(/flex h-full min-h-0 flex-col/);
-    expect(listPane).toMatch(/className="relative h-full overflow-y-auto/);
+    expect(listPane).toMatch(/className="relative min-h-0 flex-1 overflow-y-auto/);
   });
 
   it("狭い幅では、列を中身の最小幅で広げず、一覧の上の操作を折り返す", () => {

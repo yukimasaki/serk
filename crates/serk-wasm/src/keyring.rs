@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 
 use js_sys::Uint8Array;
+use serk_core::account_encryption::{self, AccountEncryptionSecret};
 use serk_core::{
     AccountKey, AuthKey, Envelope, ItemPayload, KdfParams, MasterKey, PrfOutput, RecoveryKey,
     SecretKey, SymmetricKey, VaultMetadata,
@@ -20,6 +21,9 @@ use serk_core::{
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
+use crate::account_encryption::{
+    AccountEncryptionBinding, AccountEncryptionKeyRecord, public_key_from_js,
+};
 use crate::{copy_in, to_js_error};
 
 /// セッションのあいだの鍵束。
@@ -672,6 +676,81 @@ impl Keyring {
         self.set_account(account_key_id, key)
     }
 
+    /// 鍵ペアを生成し、確定済みの Account Key で秘密鍵を封印して公開鍵を認証する。
+    pub fn create_account_encryption_key(
+        &self,
+        binding: &AccountEncryptionBinding,
+    ) -> Result<AccountEncryptionKeyRecord, JsError> {
+        let (_, account) = self.account_key()?;
+        let binding = binding.as_core();
+        let secret = AccountEncryptionSecret::generate().map_err(to_js_error)?;
+        Ok(AccountEncryptionKeyRecord {
+            public_key: secret.public_key(),
+            wrapped_private_key: secret.seal(account, &binding).map_err(to_js_error)?,
+            public_key_mac: secret
+                .authenticate_public_key(account, &binding)
+                .map_err(to_js_error)?,
+        })
+    }
+
+    /// 公開鍵の MAC を検証する。受取先鍵の世代は呼び出し側で照合する。
+    pub fn verify_account_encryption_public_key(
+        &self,
+        binding: &AccountEncryptionBinding,
+        public_key: &Uint8Array,
+        mac: &str,
+    ) -> Result<(), JsError> {
+        self.verified_account_encryption_public_key(binding, public_key, mac)?;
+        Ok(())
+    }
+
+    /// 秘密鍵の封印を開き、レコードの公開鍵と一致することを確認する。秘密鍵は WASM 内で破棄する。
+    pub fn verify_account_encryption_keypair(
+        &self,
+        binding: &AccountEncryptionBinding,
+        public_key: &Uint8Array,
+        wrapped_private_key: &str,
+    ) -> Result<(), JsError> {
+        self.open_account_encryption_key(binding, public_key, wrapped_private_key)?;
+        Ok(())
+    }
+
+    /// Account Key で受取先の公開鍵と識別情報を検証し、開いてある Vault Key をラップする。
+    pub fn wrap_vault_key_for_account(
+        &self,
+        binding: &AccountEncryptionBinding,
+        vault_id: &str,
+        key_epoch: u64,
+        public_key: &Uint8Array,
+        mac: &str,
+    ) -> Result<String, JsError> {
+        let public_key = self.verified_account_encryption_public_key(binding, public_key, mac)?;
+        account_encryption::wrap_vault_key(
+            &public_key,
+            self.vault_key(vault_id)?,
+            &binding.for_vault(vault_id, key_epoch),
+        )
+        .map_err(to_js_error)
+    }
+
+    /// Account Key で秘密鍵を開き、公開鍵ラップを検証できた場合にだけ Vault Key を鍵束に入れる。
+    pub fn unlock_vault_with_account_encryption_key(
+        &mut self,
+        binding: &AccountEncryptionBinding,
+        vault_id: &str,
+        key_epoch: u64,
+        public_key: &Uint8Array,
+        wrapped_private_key: &str,
+        wrapped_vault_key: &str,
+    ) -> Result<(), JsError> {
+        let secret = self.open_account_encryption_key(binding, public_key, wrapped_private_key)?;
+        let vault_key = secret
+            .open_vault_key(wrapped_vault_key, &binding.for_vault(vault_id, key_epoch))
+            .map_err(to_js_error)?;
+        self.vaults.insert(vault_id.to_owned(), vault_key);
+        Ok(())
+    }
+
     /// Account Key でラップした Vault Key を取り出し、鍵束に入れる（鍵の階層の版 2）。
     pub fn unlock_vault_with_account_key(
         &mut self,
@@ -910,6 +989,36 @@ impl Keyring {
                 serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, wrapped)
             }
         }
+        .map_err(to_js_error)
+    }
+
+    fn verified_account_encryption_public_key(
+        &self,
+        binding: &AccountEncryptionBinding,
+        public_key: &Uint8Array,
+        mac: &str,
+    ) -> Result<[u8; account_encryption::PUBLIC_KEY_LEN], JsError> {
+        let (_, account) = self.account_key()?;
+        let public_key = public_key_from_js(public_key)?;
+        account_encryption::verify_public_key(account, &binding.as_core(), &public_key, mac)
+            .map_err(to_js_error)?;
+        Ok(public_key)
+    }
+
+    fn open_account_encryption_key(
+        &self,
+        binding: &AccountEncryptionBinding,
+        public_key: &Uint8Array,
+        wrapped_private_key: &str,
+    ) -> Result<AccountEncryptionSecret, JsError> {
+        let (_, account) = self.account_key()?;
+        let public_key = public_key_from_js(public_key)?;
+        AccountEncryptionSecret::open(
+            account,
+            &binding.as_core(),
+            wrapped_private_key,
+            &public_key,
+        )
         .map_err(to_js_error)
     }
 

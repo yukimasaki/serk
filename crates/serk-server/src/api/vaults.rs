@@ -22,12 +22,29 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
 use crate::api::account::{WrapWrite, check_wrapping_key};
+use crate::api::account_encryption::{check_vault_recipient, validate_vault_wrap};
 use crate::api::auth::AuthUser;
-use crate::api::page::{Candidate, ROW_OVERHEAD, plan_page, row_budget};
+use crate::api::page::{Candidate, VAULT_ROW_OVERHEAD, plan_page, row_budget};
 use crate::api::quota;
 use crate::api::{ApiJson, if_match, validate_envelope, validate_id, with_etag};
 use crate::db::{self, now_ms};
 use crate::error::{ApiError, ApiResult};
+
+/// Vault Key のラップ形式（ADR 0020）。
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
+pub enum KeyWrapKind {
+    #[default]
+    Symmetric,
+    Hpke,
+}
+
+impl KeyWrapKind {
+    fn is_symmetric(&self) -> bool {
+        *self == Self::Symmetric
+    }
+}
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Vault {
@@ -43,13 +60,20 @@ pub struct Vault {
     pub sync_cursor: i64,
     pub created_at: i64,
     pub updated_at: i64,
-    /// Vault Key をラップした Account Key の ID（ADR 0019 の 1）。鍵の階層の版 1 のアカウントでは `null`。
-    /// Account Key の作り直しのあいだは、今の ID か保留の ID のどちらか。
+    /// Vault Key をラップした Account Key の ID（ADR 0019 の 1）。公開鍵ラップでは受取先の秘密鍵の
+    /// 封印に使った Account Key の ID。鍵の階層の版 1 では `null`。
     pub account_key_id: Option<String>,
+    /// 従来のレスポンスで省略された場合は対称ラップ。
+    #[serde(skip_serializing_if = "KeyWrapKind::is_symmetric")]
+    pub key_wrap_kind: KeyWrapKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_key_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_key_generation: Option<i64>,
 }
 
 pub(crate) const VAULT_COLUMNS: &str = "id, encrypted_metadata, wrapped_key, generation, key_epoch, version, sync_cursor, created_at, \
-     updated_at, account_key_id";
+     updated_at, account_key_id, key_wrap_kind, recipient_key_id, recipient_key_generation";
 
 /// アカウントあたりの Vault の数の上限。第 2 段の切り替え（ADR 0012 の 5 節）は全 Vault のラップを
 /// 1 つの要求で送るので、その本文の大きさ（`account::SWITCH_BODY_LIMIT`）を決めるために置く。
@@ -131,7 +155,7 @@ pub struct VaultPage {
     pub has_more: bool,
 }
 
-/// 一覧のページの境目を決めるクエリ（`ROW_OVERHEAD`・`user_id`・`after`・件数の上限）。
+/// 一覧のページの境目を決めるクエリ（`VAULT_ROW_OVERHEAD`・`user_id`・`after`・件数の上限）。
 fn list_boundary_query() -> &'static str {
     "SELECT sync_cursor AS seq, data_bytes + ? AS size FROM vaults
      WHERE user_id = ? AND sync_cursor > ? ORDER BY sync_cursor LIMIT ?"
@@ -157,7 +181,7 @@ pub async fn list(
     // 索引（`vaults_user_cursor`）だけからページの終わりを決める。
     let limit = i64::try_from(max_changes.saturating_add(1)).unwrap_or(i64::MAX);
     let candidates: Vec<Candidate> = sqlx::query_as(list_boundary_query())
-        .bind(ROW_OVERHEAD)
+        .bind(VAULT_ROW_OVERHEAD)
         .bind(user.user_id)
         .bind(q.after)
         .bind(limit)
@@ -184,6 +208,7 @@ pub async fn list(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateVault {
     /// クライアントが決める ID（AAD に含めるため）。
     pub id: String,
@@ -199,6 +224,10 @@ pub struct CreateVault {
     /// 版 2：ラップに使った Account Key の ID。
     #[serde(default)]
     pub account_key_id: Option<String>,
+    #[serde(default)]
+    pub key_wrap_kind: KeyWrapKind,
+    pub recipient_key_id: Option<String>,
+    pub recipient_key_generation: Option<i64>,
 }
 
 pub async fn create(
@@ -208,19 +237,53 @@ pub async fn create(
 ) -> ApiResult<Response> {
     validate_id(&req.id)?;
     validate_envelope(&req.encrypted_metadata)?;
-    validate_envelope(&req.wrapped_key)?;
+    let recipient = match (
+        req.key_wrap_kind,
+        req.recipient_key_id.as_deref(),
+        req.recipient_key_generation,
+    ) {
+        (KeyWrapKind::Symmetric, None, None) => {
+            validate_envelope(&req.wrapped_key)?;
+            None
+        }
+        (KeyWrapKind::Hpke, Some(id), Some(generation)) => {
+            if !state.settings.public_vault_wrap {
+                return Err(ApiError::Conflict("public_vault_wrap_disabled"));
+            }
+            if req.key_hierarchy != Some(2) {
+                return Err(ApiError::Conflict("key_hierarchy_changed"));
+            }
+            validate_vault_wrap(&req.wrapped_key, id, generation)?;
+            Some((id, generation))
+        }
+        _ => return Err(ApiError::BadRequest("invalid_vault_wrap_recipient")),
+    };
 
-    // 世代の照合は、書き込みと同じトランザクションの中で行う（切り替えと直列にする。ADR 0012 の 5-1）。
+    // 世代の照合は、書き込みと同じトランザクションの中で行う（切り替えと直列にする）。
     let mut tx = user.begin_write(&state).await?;
-    let account_key_id = check_wrapping_key(
-        &mut tx,
-        user.user_id,
-        WrapWrite::CreateVault,
-        req.master_key_generation,
-        req.key_hierarchy,
-        req.account_key_id.as_deref(),
-    )
-    .await?;
+    let account_key_id = match recipient {
+        Some((id, generation)) => Some(
+            check_vault_recipient(
+                &mut tx,
+                user.user_id,
+                id,
+                generation,
+                req.account_key_id.as_deref(),
+            )
+            .await?,
+        ),
+        None => {
+            check_wrapping_key(
+                &mut tx,
+                user.user_id,
+                WrapWrite::CreateVault,
+                req.master_key_generation,
+                req.key_hierarchy,
+                req.account_key_id.as_deref(),
+            )
+            .await?
+        }
+    };
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM vaults WHERE user_id = ?")
         .bind(user.user_id)
         .fetch_one(&mut *tx)
@@ -233,8 +296,9 @@ pub async fn create(
     let now = now_ms();
     let inserted = sqlx::query(
         "INSERT INTO vaults (user_id, id, encrypted_metadata, wrapped_key, generation, version,
-                             sync_cursor, data_bytes, created_at, updated_at, account_key_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             sync_cursor, data_bytes, created_at, updated_at, account_key_id,
+                             key_wrap_kind, recipient_key_id, recipient_key_generation)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(user.user_id)
     .bind(&req.id)
@@ -247,6 +311,9 @@ pub async fn create(
     .bind(now)
     .bind(now)
     .bind(&account_key_id)
+    .bind(req.key_wrap_kind)
+    .bind(&req.recipient_key_id)
+    .bind(req.recipient_key_generation)
     .execute(&mut *tx)
     .await;
     match inserted {
@@ -343,6 +410,10 @@ pub async fn update(
         });
     }
     check_key_epoch(req.key_epoch, current.key_epoch)?;
+    // 公開鍵ラップを置き換える場合は、新しい Vault Key を使うローテーションを通す。
+    if current.key_wrap_kind == KeyWrapKind::Hpke && req.wrapped_key.is_some() {
+        return Err(ApiError::Conflict("vault_key_rotation_required"));
+    }
     let before = quota::usage(&mut tx, user.user_id).await?;
     let seq = db::next_sync_seq(&mut tx, user.user_id).await?;
     sqlx::query(
@@ -448,7 +519,7 @@ mod tests {
             "EXPLAIN QUERY PLAN {}",
             list_boundary_query()
         )))
-        .bind(ROW_OVERHEAD)
+        .bind(VAULT_ROW_OVERHEAD)
         .bind(1)
         .bind(0)
         .bind(10)

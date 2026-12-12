@@ -31,6 +31,18 @@ function type(label: string | RegExp, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
+/** ログインの 1 画面目でメールアドレスを入れ、［次へ］で 2 画面目に進む。 */
+function enterEmail(email: string) {
+  type("メールアドレス", email);
+  fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+}
+
+/** アカウントの表示の「⋮」を開き、項目を選ぶ。 */
+function chooseMenu(name: string) {
+  fireEvent.click(screen.getByRole("button", { name: "アカウントのメニュー" }));
+  fireEvent.click(screen.getByRole("menuitem", { name }));
+}
+
 async function registerAndLogin(beforeLogin?: () => Promise<void> | void): Promise<string> {
   render(<App />);
   fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
@@ -47,7 +59,8 @@ async function registerAndLogin(beforeLogin?: () => Promise<void> | void): Promi
   fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
   await screen.findByRole("heading", { name: "ログイン" });
 
-  expect(screen.getByLabelText("メールアドレス")).toHaveValue("user@example.com");
+  // 登録したアカウントのメールアドレスで、2 画面目から始める。
+  expect(screen.getByText("user@example.com")).toBeInTheDocument();
   type("マスターパスワード", "correct horse battery");
   type("Secret Key", secretKey);
   fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
@@ -82,7 +95,8 @@ describe("App", () => {
     server.recoveryCodes.set("user@example.com", new Set(["AAAA-BBBB-CCCC-DDDD"]));
     await registerAndLogin(async () => {
       await screen.findByRole("heading", { name: "2 段階認証" });
-      expect(screen.getByRole("button", { name: "パスキーで認証" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "パスキーを使用" })).toBeInTheDocument();
+      expect(screen.getByText("user@example.com")).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "復旧コードを使用" }));
       type("復旧コード", "ZZZZ-ZZZZ-ZZZZ-ZZZZ");
       fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
@@ -198,7 +212,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
 
-    type("メールアドレス", "user@example.com");
+    enterEmail("user@example.com");
     const remember = screen.getByRole("checkbox", { name: "この端末に保存" });
     expect(remember).not.toBeChecked();
     type("マスターパスワード", "correct horse battery");
@@ -258,7 +272,7 @@ describe("App", () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
-    type("メールアドレス", "user@example.com");
+    enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
@@ -268,10 +282,10 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "ログイン" });
     const saved = localStorage.getItem("serk.deviceAccount");
 
-    fireEvent.click(screen.getByRole("button", { name: "別のアカウントでログイン" }));
+    chooseMenu("別のアカウントでログイン");
     expect(screen.getByLabelText("メールアドレス")).toBeInTheDocument();
+    enterEmail("nobody@example.com");
     expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
-    type("メールアドレス", "nobody@example.com");
     type("マスターパスワード", "whatever password");
     type("Secret Key", "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A");
     fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
@@ -286,7 +300,8 @@ describe("App", () => {
     expect(screen.getByText("user@example.com")).toBeInTheDocument();
     expect(screen.queryByLabelText("Secret Key")).not.toBeInTheDocument();
     // もう一度開くと、「この端末に保存」は既定のオフに戻っている。
-    fireEvent.click(screen.getByRole("button", { name: "別のアカウントでログイン" }));
+    chooseMenu("別のアカウントでログイン");
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
     expect(screen.getByRole("checkbox", { name: "この端末に保存" })).not.toBeChecked();
   });
 
@@ -294,7 +309,7 @@ describe("App", () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
-    type("メールアドレス", "user@example.com");
+    enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
@@ -304,11 +319,12 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "ログイン" });
 
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    chooseMenu("この端末から削除");
     expect(await screen.findByLabelText("メールアドレス")).toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
-    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "戻る" })).not.toBeInTheDocument();
+    enterEmail("user@example.com");
+    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
   });
 
   it("表示中のアカウントの保存がほかのタブで消されたら、同じアカウントのまま Secret Key を入力させる", async () => {
@@ -328,7 +344,9 @@ describe("App", () => {
       window.dispatchEvent(new StorageEvent("storage", { key: "serk.deviceAccount" }));
     });
     expect(screen.getByText("user@example.com")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "この端末から削除" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "アカウントのメニュー" }));
+    expect(screen.getByRole("menuitem", { name: "別のアカウントでログイン" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "この端末から削除" })).not.toBeInTheDocument();
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
@@ -344,7 +362,7 @@ describe("App", () => {
       await saveDeviceAccount("other@example.com", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-A");
     });
     // 入力中の画面は、ほかのタブの保存では切り替わらない。
-    type("メールアドレス", "user@example.com");
+    enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
@@ -389,15 +407,16 @@ describe("App", () => {
       window.dispatchEvent(new StorageEvent("storage", { key: "serk.deviceAccount" }));
     });
     expect(screen.getByLabelText("メールアドレス")).toHaveValue("user@example.com");
-    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "戻る" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
   });
 
   it("保存したアカウントがあっても、新規登録の直後は登録したアカウントのログインの入力欄を出す", async () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
-    type("メールアドレス", "user@example.com");
+    enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
@@ -418,7 +437,7 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "アカウントを作成しました" });
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("heading", { name: "ログイン" });
-    expect(screen.getByLabelText("メールアドレス")).toHaveValue("second@example.com");
+    expect(screen.getByText("second@example.com")).toBeInTheDocument();
     expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "戻る" })).toBeInTheDocument();
   });
@@ -430,7 +449,7 @@ describe("App", () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("quota", "QuotaExceededError");
     });
-    type("メールアドレス", "user@example.com");
+    enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
@@ -451,7 +470,7 @@ describe("App", () => {
 
   it("ログインに失敗したらエラーを表示する", async () => {
     render(<App />);
-    type("メールアドレス", "nobody@example.com");
+    enterEmail("nobody@example.com");
     type("マスターパスワード", "whatever password");
     type("Secret Key", "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A");
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));

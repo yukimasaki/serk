@@ -6,7 +6,7 @@
 
 //!
 //! 見積もりは上限を超えない。1 件の JSON のうち暗号文以外の部分（キー名・ID・数値・区切り）は
-//! [`ROW_OVERHEAD`] 以下、応答の外側（`cursor`・`has_more`・`continuation`・配列の括弧）は [`PAGE_OVERHEAD`]
+//! [`ROW_OVERHEAD`] または [`VAULT_ROW_OVERHEAD`] 以下、応答の外側（`cursor`・`has_more`・`continuation`・配列の括弧）は [`PAGE_OVERHEAD`]
 //! 以下で、暗号文（base64url と `:` だけ）は JSON で書き換わらない。どれもテストで確かめている。
 //! 上限を超えるのは、最初の 1 件（同じ番号のまとまり）だけで上限を超えるときに限る。
 
@@ -15,6 +15,8 @@
 /// ID は 128 文字までの英数字・`-`・`_`、数値は `i64`（最長 20 文字）なので、どの行も 400 バイト
 /// 台に収まる（`tests::row_overhead_bounds_every_row`）。
 pub(crate) const ROW_OVERHEAD: i64 = 512;
+/// Vault の行では公開鍵ラップの種別・受取先鍵 ID・世代も返す。
+pub(crate) const VAULT_ROW_OVERHEAD: i64 = 576;
 
 /// 応答の外側（`cursor`・`has_more`・`continuation`・配列のキー名と括弧）に見込む大きさの上限。
 pub(crate) const PAGE_OVERHEAD: i64 = 256;
@@ -96,7 +98,7 @@ mod tests {
 
     use crate::api::items::{Item, ItemPage};
     use crate::api::sync::{Deleted, SyncResponse};
-    use crate::api::vaults::{Vault, VaultPage};
+    use crate::api::vaults::{KeyWrapKind, Vault, VaultPage};
 
     /// ID の最長（128 文字）。
     fn long_id() -> String {
@@ -133,6 +135,9 @@ mod tests {
             created_at: n,
             updated_at: n,
             account_key_id: Some("f".repeat(32)),
+            key_wrap_kind: KeyWrapKind::Hpke,
+            recipient_key_id: Some("e".repeat(32)),
+            recipient_key_generation: Some(i64::MAX),
         };
         let deleted = Deleted {
             vault_id: long_id(),
@@ -140,7 +145,8 @@ mod tests {
             change_seq: n,
             deleted_at: n,
         };
-        for size in [json_len(&item), json_len(&vault), json_len(&deleted)] {
+        assert!(json_len(&vault) < VAULT_ROW_OVERHEAD);
+        for size in [json_len(&item), json_len(&deleted)] {
             assert!(size < ROW_OVERHEAD, "{size}");
         }
     }

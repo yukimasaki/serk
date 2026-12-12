@@ -14,20 +14,13 @@ use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::envelope::{Aad, Envelope, RecordKind, decrypt, encrypt};
+use crate::envelope::{Aad, Envelope, decrypt, encrypt};
 use crate::error::{Error, Result};
 use crate::json::{RawObject, UnknownFields, unescape};
 use crate::keys::{AccountKey, MasterKey, SymmetricKey};
 
-/// Vault Key とメタデータの AAD で `item_id` の位置に置く値（空文字列）。
-const NO_ITEM: &str = "";
-
 fn wrap_aad(vault_id: &str, key_epoch: u64) -> Aad {
     Aad::vault_key(vault_id, key_epoch)
-}
-
-fn metadata_aad(vault_id: &str) -> Aad {
-    Aad::new(vault_id, NO_ITEM, RecordKind::VaultMetadata)
 }
 
 /// CSPRNG で新しい Vault Key を作る。
@@ -172,7 +165,7 @@ pub fn encrypt_vault_metadata(
     metadata: &VaultMetadata,
 ) -> Result<Envelope> {
     let json = crate::json::to_vec_zeroizing(metadata)?;
-    encrypt(vault_key, &json, &metadata_aad(vault_id))
+    encrypt(vault_key, &json, &Aad::vault_metadata(vault_id))
 }
 
 /// Vault のメタデータを復号する。
@@ -181,13 +174,14 @@ pub fn decrypt_vault_metadata(
     vault_id: &str,
     envelope: &Envelope,
 ) -> Result<VaultMetadata> {
-    let plaintext = decrypt(vault_key, envelope, &metadata_aad(vault_id))?;
+    let plaintext = decrypt(vault_key, envelope, &Aad::vault_metadata(vault_id))?;
     serde_json::from_slice(plaintext.as_bytes()).map_err(|_| Error::MalformedPayload)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::RecordKind;
 
     fn master() -> MasterKey {
         MasterKey::from_bytes([3u8; 32])
