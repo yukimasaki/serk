@@ -84,9 +84,24 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// アカウントを作り、Secret Key を表示してログインする。
-    Register(LoginOpts),
-    /// サーバにログインし、この端末で解錠する。
-    Login(LoginOpts),
+    Register {
+        /// サーバの URL（https://。ループバックだけ http:// も可）。
+        #[arg(long)]
+        server: String,
+        #[command(flatten)]
+        options: LoginOpts,
+    },
+    /// サーバにログインする。
+    Login {
+        /// サーバの URL（省略時はこの端末で前に使ったサーバ）。
+        #[arg(long)]
+        server: Option<String>,
+        #[command(flatten)]
+        options: LoginOpts,
+        /// WebUI でログインを承認する（WSL2 の Windows 常駐エージェント方式）。
+        #[arg(long, conflicts_with_all = ["no_agent", "recovery_code"])]
+        approval: bool,
+    },
     /// サーバのセッションを失効させ、この端末をロックする。ログインし直すまで解錠できない。
     Logout,
     /// 解錠する（Linux は鍵束に期限付きで鍵を置く、WSL2 は Windows のエージェントで解錠する）。
@@ -138,9 +153,6 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct LoginOpts {
-    /// サーバの URL（https://。ループバックだけ http:// も可）。
-    #[arg(long)]
-    pub server: String,
     /// メールアドレス（省略時は端末で聞く）。
     #[arg(long)]
     pub email: Option<String>,
@@ -566,8 +578,8 @@ pub fn check_command(
 /// 承認画面に出すコマンドの説明（秘密の値は入らない。参照と名前だけ）。
 fn describe(cmd: &Command) -> String {
     let s = match cmd {
-        Command::Register(_) => "register".to_owned(),
-        Command::Login(_) => "login".to_owned(),
+        Command::Register { .. } => "register".to_owned(),
+        Command::Login { .. } => "login".to_owned(),
         Command::Logout => "logout".to_owned(),
         Command::Unlock(_) => "unlock".to_owned(),
         Command::Lock => "lock".to_owned(),
@@ -641,8 +653,8 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         no_sync: cli.no_sync,
         prompter: Box::new(prompt::Tty),
     };
-    let login = |o: LoginOpts| LoginArgs {
-        server: o.server,
+    let login = |server, o: LoginOpts| LoginArgs {
+        server,
         email: o.email,
         device_name: o.device_name,
         no_agent: o.no_agent,
@@ -650,7 +662,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         recovery_code: o.recovery_code,
     };
     match cli.command {
-        Command::Register(o) => session::register(&ctx, login(o))?,
+        Command::Register { server, options } => session::register(&ctx, login(server, options))?,
         Command::Account(AccountCommand::Password) => account::password(&ctx)?,
         Command::Account(AccountCommand::Email { new_email }) => {
             account::email(&ctx, &new_email)?;
@@ -666,7 +678,23 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             account::revoke_creator(&ctx, &signer_id)?
         }
         Command::Account(AccountCommand::RotateKey { abort }) => account::rotate_key(&ctx, abort)?,
-        Command::Login(o) => session::login(&ctx, login(o))?,
+        Command::Login {
+            server,
+            options,
+            approval,
+        } => {
+            let server = match server {
+                Some(url) => url,
+                None => ctx.home.load_account()?.map(|a| a.server).ok_or_else(|| {
+                    anyhow::anyhow!("初回は --server にサーバの URL を指定してください")
+                })?,
+            };
+            if approval {
+                session::login_with_approval(&ctx, login(server, options))?;
+            } else {
+                session::login(&ctx, login(server, options))?;
+            }
+        }
         Command::Logout => session::logout(&ctx)?,
         Command::Unlock(a) => session::unlock(&ctx, a.timeout, a.rekey)?,
         Command::Lock => session::lock(&ctx)?,
