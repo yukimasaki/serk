@@ -39,8 +39,8 @@ pub const BRIDGE_EXE: &str = "serk-wsl-bridge.exe";
 pub const SERVICE_NAME: &str = "serk-agent";
 /// エンベロープの上限（サーバがアイテムの暗号文に受け付ける 1.5 MiB。エージェントも同じ）。
 pub const MAX_ENVELOPE: usize = 1536 * 1024;
-/// 1 行の上限（エージェントと同じ。エンベロープの上限 + 16 KiB）。
-const MAX_LINE: usize = MAX_ENVELOPE + 16 * 1024;
+/// 1 行の上限（エージェントと同じ。Vault メタデータのエンベロープの上限 + 16 KiB）。
+const MAX_LINE: usize = serk_core::envelope::MAX_VAULT_METADATA_ENVELOPE_LEN + 16 * 1024;
 /// `encrypt` で送れる平文の上限（エージェントの上限）。暗号化したエンベロープが
 /// [`MAX_ENVELOPE`] に収まる最大の大きさ。
 pub const MAX_PLAINTEXT: usize = 1_179_591;
@@ -110,6 +110,8 @@ pub enum AgentError {
     Malformed,
     #[error("暗号化する中身が大きすぎます（エージェント経由では {MAX_PLAINTEXT} バイトまで）")]
     TooLarge,
+    #[error("Vault のメタデータがエージェントのサイズ上限を超えています")]
+    VaultMetadataTooLarge,
     #[error(
         "要求がエージェントの 1 行の上限を超えました。Windows のエージェント（serk-win-agent.exe）か\
          ブリッジ（serk-wsl-bridge.exe）が古い可能性があります。serk と同じ版に入れ替えてください"
@@ -255,6 +257,8 @@ pub enum Kind {
     Item(u64),
     /// 履歴（`revision_number`）。
     History(u64),
+    /// Vault のメタデータ（アイテム ID と版番号は持たない）。
+    VaultMetadata,
 }
 
 #[derive(Serialize)]
@@ -327,6 +331,28 @@ struct Req<'a> {
     policy: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_tag: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vaults: Option<&'a [PolicyMarkVault]>,
+}
+
+#[derive(Serialize)]
+pub struct PolicyMarkVault {
+    pub vault_id: String,
+    pub generation: u64,
+    pub key_epoch: u64,
+}
+
+/// サービスが 1 回の承認画面に出す Vault の数の上限。
+pub const MAX_POLICY_MARK_VAULTS: usize = 20;
+
+#[derive(Deserialize)]
+pub struct AppliedPolicyMarks {
+    pub applied: bool,
+    pub previous_policy_version: u64,
+    pub policy_version: u64,
+    pub inherited_vaults: std::collections::BTreeSet<String>,
 }
 
 /// `approve_policy` に添える、このあと預ける Vault（エージェントは申告として要約に出す。#64）。
@@ -382,6 +408,8 @@ impl<'a> Req<'a> {
             upcoming_vaults: None,
             policy: None,
             policy_version: None,
+            account_tag: None,
+            vaults: None,
         }
     }
 
@@ -389,6 +417,7 @@ impl<'a> Req<'a> {
         let (record_kind, revision) = match kind {
             Kind::Item(rev) => ("item", rev),
             Kind::History(rev) => ("history", rev),
+            Kind::VaultMetadata => ("vault_metadata", 0),
         };
         self.record_kind = Some(record_kind);
         self.revision = Some(revision);
@@ -410,6 +439,7 @@ pub struct Link {
     service: bool,
     /// サービスが `not_enrolled` を返したときに、user モードに切り替えてよいか（[`Link::pin_service_mode`]）。
     user_fallback: bool,
+    vault_metadata: bool,
 }
 
 struct Proc {
@@ -439,6 +469,7 @@ impl Link {
             version: 1,
             service: false,
             user_fallback: true,
+            vault_metadata: false,
         }
     }
 
@@ -481,6 +512,7 @@ impl Link {
         self.proc = None;
         self.service = false;
         self.version = 1;
+        self.vault_metadata = false;
         eprintln!(
             "注意: Windows のサービス（serk-agent）に、この Windows ユーザーの承認の鍵が登録されていないので、\
              user モードのエージェント（同じユーザーのコードからは守られていません）を使います"
@@ -683,13 +715,30 @@ impl Link {
     /// 疎通を確かめる。サービスモードで、サービスが `enrolled: false`（この利用者は登録されていない）と
     /// 答えたら、user モードに切り替えて確かめ直す（ADR 0011 の 7）。
     pub fn ping(&mut self) -> Result<(), AgentError> {
-        let pong = self.roundtrip(Req::new("ping"))?;
+        let mut pong = self.roundtrip(Req::new("ping"))?;
         if self.service && not_enrolled_pong(&pong) {
             if !self.user_fallback {
                 return Err(AgentError::NotEnrolled);
             }
             self.leave_service_mode();
-            self.roundtrip(Req::new("ping"))?;
+            pong = self.roundtrip(Req::new("ping"))?;
+        }
+        #[derive(Deserialize)]
+        struct Capabilities {
+            #[serde(default)]
+            vault_metadata: bool,
+        }
+        self.vault_metadata =
+            serde_json::from_slice::<Capabilities>(&pong).is_ok_and(|r| r.vault_metadata);
+        Ok(())
+    }
+
+    fn require_vault_metadata(&mut self, kind: Kind) -> Result<(), AgentError> {
+        if kind == Kind::VaultMetadata && !self.vault_metadata {
+            self.ping()?;
+            if !self.vault_metadata {
+                return Err(AgentError::Unsupported("Vault の編集"));
+            }
         }
         Ok(())
     }
@@ -814,6 +863,25 @@ impl Link {
         Ok(r.policy_version)
     }
 
+    /// ポリシー本文を受け取らず、サービス内で指定 Vault の都度承認を有効にする。
+    pub fn set_policy_from_marks(
+        &mut self,
+        account_tag: &str,
+        vaults: &[PolicyMarkVault],
+    ) -> Result<AppliedPolicyMarks, AgentError> {
+        const CMD: &str = "set_policy_from_marks";
+        if !self.service {
+            return Err(AgentError::ServiceModeOnly("高機密の印の反映"));
+        }
+        let mut req = Req::new(CMD);
+        req.account_tag = Some(account_tag);
+        req.vaults = Some(vaults);
+        let raw = self
+            .roundtrip_once(&mut req)
+            .map_err(|e| unsupported(e, CMD))?;
+        serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
+    }
+
     /// Vault Key を預ける。`persist` なら、エージェントのアンロック鍵で封印して保存させる。
     pub fn store_key(
         &mut self,
@@ -875,6 +943,7 @@ impl Link {
             #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
             plaintext: Zeroizing<String>,
         }
+        self.require_vault_metadata(kind)?;
         let mut req = Req::new("decrypt").kind(kind);
         req.key_id = Some(key_id);
         req.item_id = Some(item_id);
@@ -898,7 +967,15 @@ impl Link {
         struct R {
             envelope: String,
         }
-        if plaintext.len() > MAX_PLAINTEXT {
+        self.require_vault_metadata(kind)?;
+        if kind == Kind::VaultMetadata {
+            let max = serk_core::envelope::max_plaintext_for_envelope(
+                serk_core::envelope::MAX_VAULT_METADATA_ENVELOPE_LEN,
+            );
+            if plaintext.len() > max {
+                return Err(AgentError::VaultMetadataTooLarge);
+            }
+        } else if plaintext.len() > MAX_PLAINTEXT {
             return Err(AgentError::TooLarge);
         }
         let mut b64 = Zeroizing::new(String::with_capacity(plaintext.len().div_ceil(3) * 4));
@@ -1048,6 +1125,7 @@ fn unsupported(e: AgentError, cmd: &str) -> AgentError {
             ref message,
         } if code == "bad_request" && message.contains("unknown command") => match cmd {
             "forget_keys" => AgentError::Unsupported("預けた鍵の削除"),
+            "set_policy_from_marks" => AgentError::Unsupported("高機密の印の反映"),
             _ => AgentError::Unsupported("この要求"),
         },
         e => e,

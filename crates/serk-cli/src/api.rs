@@ -40,6 +40,9 @@ pub enum ApiError {
     Malformed(&'static str),
     #[error("セッションが切れました。`serk login` でログインし直してください")]
     SessionExpired,
+    /// サーバがセッションを失効させた理由と時刻（401 `session_revoked`、ADR 0018 の 6）。
+    #[error("セッションが切れました。`serk login` でログインし直してください")]
+    SessionRevoked { reason: RevokedReason, at: i64 },
     #[error("この端末のセッションのファイルを更新できません: {0}")]
     Local(String),
     #[error(
@@ -98,6 +101,18 @@ impl ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+/// セッションを失効させた理由（401 `session_revoked` の `reason`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokedReason {
+    /// 復旧キーでマスターパスワードが再設定された（ADR 0018 の 5）。
+    Recovery,
+    /// マスターパスワードが変更された（ADR 0016 の 2-4）。
+    PasswordChanged,
+}
+
+/// 時刻（ミリ秒）として受け付ける上限（JavaScript の `Date` の範囲。WebUI と同じ）。
+pub(crate) const MAX_TIME_MS: i64 = 8_640_000_000_000_000;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct VaultDto {
@@ -395,6 +410,12 @@ pub struct AccountInfo {
     pub master_key_generation: i64,
     /// 登録したパスキーの数。
     pub passkeys: i64,
+    /// 最後に復旧キーでマスターパスワードを再設定した時刻（ミリ秒）と端末の名前（ADR 0018 の 6）。
+    /// 復旧キーを知らないサーバは返さない。
+    #[serde(default)]
+    pub recovery_used_at: Option<i64>,
+    #[serde(default)]
+    pub recovery_used_device: Option<String>,
 }
 
 /// `POST /account/account-key/rotation` の応答。`session` は、この端末の新しいセッション（ほかの
@@ -438,6 +459,27 @@ struct ErrorBody {
     error: Option<String>,
     #[serde(default)]
     current_version: Option<i64>,
+    /// 401 `session_revoked` の理由と時刻。
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    at: Option<i64>,
+}
+
+impl ErrorBody {
+    /// 401 `session_revoked` なら、理由と時刻。知らない理由や範囲の外の時刻は、ただの 401 として扱う。
+    fn revoked(&self) -> Option<(RevokedReason, i64)> {
+        if self.error.as_deref() != Some("session_revoked") {
+            return None;
+        }
+        let reason = match self.reason.as_deref()? {
+            "recovery" => RevokedReason::Recovery,
+            "password_changed" => RevokedReason::PasswordChanged,
+            _ => return None,
+        };
+        let at = self.at.filter(|at| (0..=MAX_TIME_MS).contains(at))?;
+        Some((reason, at))
+    }
 }
 
 /// サーバのアドレスを確かめ、末尾の `/` を落とす。
@@ -543,6 +585,13 @@ impl Client {
             return Ok((status, body));
         }
         let parsed: Option<ErrorBody> = serde_json::from_slice(&body).ok();
+        if let Some((reason, at)) = parsed
+            .as_ref()
+            .filter(|_| status == 401)
+            .and_then(ErrorBody::revoked)
+        {
+            return Err(ApiError::SessionRevoked { reason, at });
+        }
         Err(ApiError::Status {
             status,
             code: parsed
@@ -725,6 +774,22 @@ impl Client {
         .map_err(|_| ApiError::Malformed("recovery"))?;
         let (_, res) = self.post_json("/auth/login/recovery", &body)?;
         serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("recovery"))
+    }
+
+    /// アクセストークンのセッションを、サーバが理由を付けて失効させたか（ADR 0018 の 6）。サーバは失効から
+    /// 30 日間、トークンの期限を過ぎても理由を返す。トークンを取り替えない要求（`GET /account`）で確かめる。
+    /// 理由が無い・通信できないときは `None`。
+    pub fn revocation_of(&self, access_token: &str) -> Option<(RevokedReason, i64)> {
+        let auth = Zeroizing::new(format!("Bearer {access_token}"));
+        let res = self
+            .agent
+            .get(self.url("/account"))
+            .header("Authorization", auth.as_str())
+            .call();
+        match self.finish(res) {
+            Err(ApiError::SessionRevoked { reason, at }) => Some((reason, at)),
+            _ => None,
+        }
     }
 
     fn refresh(&self, session: &Session) -> ApiResult<Session> {
@@ -947,6 +1012,11 @@ impl<'a> Authed<'a> {
             Err(ApiError::Status { status: 401, .. }) => Err(ApiError::SessionExpired),
             other => other,
         }
+    }
+
+    /// このセッションを、サーバが理由を付けて失効させたか（[`Client::revocation_of`]）。
+    pub fn revocation(&self) -> Option<(RevokedReason, i64)> {
+        self.client.revocation_of(&self.session.access_token)
     }
 
     fn refresh(&mut self) -> ApiResult<()> {

@@ -1,6 +1,7 @@
+import type { ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { EmergencyKitSheet } from "./EmergencyKitSheet";
+import { EmergencyKitSheet, RecoveryKitSheet } from "./EmergencyKitSheet";
 
 /** 緊急キットに載せるもの。マスターパスワードは載せない（手で書く欄だけを置く）。 */
 export type EmergencyKitData = {
@@ -56,27 +57,20 @@ export class PrintCancelledError extends Error {
 /** 印刷の画面を出す処理（テストで差し替える）。 */
 export const printer = { print: (frame: Window) => frame.print() };
 
-/**
- * 緊急キットを印刷する（ブラウザの印刷の画面から、紙にも PDF にもできる）。
- *
- * 紙面は WebUI の中で組み、サーバには送らない（ADR 0016 の 4-1）。紙面は印刷専用の見えない iframe の
- * 中に置き、元のページの DOM には入れない（ブラウザのメニューからふつうに印刷しても、Secret Key が
- * 入らない）。印刷の画面を閉じたら iframe ごと取り除く。
- */
-export async function printEmergencyKit(
-  data: EmergencyKitData,
-  {
-    win = window,
-    cancelled = () => false,
-    signal,
-  }: {
-    win?: Window;
-    /** 準備のあいだに取り消された（キャンセル・画面を離れた・ロック）か。紙面を描く前と印刷の前に見る。 */
-    cancelled?: () => boolean;
-    /** 取り消しの合図。来たら、待っている読み込みを打ち切り、紙面をその場で取り除く。 */
-    signal?: AbortSignal;
-  } = {},
-): Promise<void> {
+type PrintOptions = { win?: Window; cancelled?: () => boolean; signal?: AbortSignal };
+
+export type RecoveryKitData = Omit<EmergencyKitData, "secretKey"> & { recoveryKey: string };
+
+export function printEmergencyKit(data: EmergencyKitData, options?: PrintOptions): Promise<void> {
+  return printKit("serk 緊急キット", <EmergencyKitSheet data={data} />, options);
+}
+
+export function printRecoveryKit(data: RecoveryKitData, options?: PrintOptions): Promise<void> {
+  return printKit("serk 復旧キット", <RecoveryKitSheet data={data} />, options);
+}
+
+/** キットは印刷専用の iframe に描画し、印刷後に取り除く。 */
+async function printKit(title: string, sheet: ReactNode, { win = window, cancelled = () => false, signal }: PrintOptions = {}): Promise<void> {
   const doc = win.document;
   // 前の印刷で片付かずに残った紙面があれば、先に取り除く。片付けの関数を通して、リスナー・タイマー・
   // React の root も一緒に片付ける（iframe だけを消すと、それらが最長 FALLBACK_MS 残る）。
@@ -134,9 +128,10 @@ export async function printEmergencyKit(
   try {
     fdoc.open();
     fdoc.write(
-      '<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>serk 緊急キット</title></head><body></body></html>',
+      '<!doctype html><html lang="ja"><head><meta charset="utf-8"></head><body></body></html>',
     );
     fdoc.close();
+    fdoc.title = title;
     // 画面と同じ書体にするため、元のページのスタイルを写す。読み込みを待ってから描く（上限つき）。
     // `<link>` は要素を写し（同じ origin のファイルなので CSP に止められない）、`<style>` は中身を構築した
     // スタイルシートにして渡す（`<style>` の要素は CSP に止められる）。
@@ -176,7 +171,7 @@ export async function printEmergencyKit(
     fdoc.body.append(container);
     const r = createRoot(container);
     root = r;
-    flushSync(() => r.render(<EmergencyKitSheet data={data} />));
+    flushSync(() => r.render(sheet));
     await wait(fdoc.fonts?.ready ?? Promise.resolve());
     if (done) return;
     if (stop()) throw new PrintCancelledError();

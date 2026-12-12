@@ -10,7 +10,7 @@
  * - `ids`：このサーバでこの端末が知っている `account_id` の一覧（サーバごとの印）
  * - `pairs`：メールアドレス → そのメールアドレスで移した `account_id`（サーバとメールアドレスの組ごとの印）
  *
- * 印とログインのときの応答から、同期を始めてよいか、利用者に確かめるかを決める（`checkAccount`）。
+ * 印とログインのときの応答から、同期を始めてよいか、止めるかを決める（`checkAccount`）。
  * WebUI と Chrome 拡張で同じ判定を使う。置くのは ID とメールアドレスだけで、鍵や平文は置かない。
  *
  * メールアドレスの鍵の古い記録は、`account_id` の記録へ写さず、消さずに残す（ADR 0016 の 3-3「古い記録は
@@ -38,17 +38,21 @@ export type AccountCheck =
   | { kind: "known"; accountId: string }
   /** このサーバで初めてログインする端末。確かめずに空の基準で始める。 */
   | { kind: "first"; accountId: string }
-  /** 新しい版で最初のログイン（メールアドレスの鍵の古い記録がある）。記録を作り直すと確かめてから始める。 */
+  /** 新しい版で最初のログイン（メールアドレスの鍵の古い記録がある）。確かめずに、空の基準で始める。 */
   | { kind: "rebuild"; accountId: string }
-  /** このサーバで知らない `account_id`。初めてのアカウントだと確かめてから始める。 */
+  /** このサーバで知らない `account_id`。確かめずに、空の基準で始める。 */
   | { kind: "newAccount"; accountId: string }
-  /** このメールアドレスで前にログインしたアカウントと違う。別のアカウントとして使うと選んだときだけ始める。 */
+  /**
+   * このメールアドレスで前にログインしたアカウントと違う。同期を止める。利用者が［この端末から削除］で
+   * 前のアカウントの記録を消したら、次のログインは `newAccount` か `first` になる。
+   */
   | { kind: "changed"; accountId: string };
 
-/** 利用者に確かめる場合。 */
-export type AccountConfirmation = Extract<AccountCheck, { kind: "rebuild" | "newAccount" | "changed" }>["kind"];
-
 export const SERVER_OUTDATED = "サーバの版が古くなっています。管理者に確かめてください。";
+
+/** `changed` で同期を止めたときに出す文（ADR 0016 の 3-3、#226）。 */
+export const ACCOUNT_CHANGED =
+  "このメールアドレスのアカウントが、前回このブラウザで使ったものと違います。アカウントを作り直した場合は［この端末から削除］のあとにログインし直してください。心当たりがなければ、サーバの管理者に連絡してください。";
 
 function emptyMarkers(): Markers {
   return { v: 1, ids: [], pairs: Object.create(null) as Record<string, string> };
@@ -152,6 +156,27 @@ export function forgetAccount(store: RecordStorage, markersKey: string, accountI
   writeMarkers(store, markersKey, markers);
   if (store.removeItem) store.removeItem(revisionsKey);
   else store.setItem(revisionsKey, "");
+}
+
+/**
+ * ［この端末から削除］（`changed`）：このメールアドレスと `accountId` の組の印を外す。ほかのメールアドレスの組が
+ * まだこの ID を指していれば（メールアドレスを変えたアカウントを、新しいメールアドレスで使い続けている）、
+ * ID の一覧と確認済みの基準は残す。指していなければ、一覧から外し、確認済みの基準も消す。何度呼んでも同じ結果になる。
+ */
+export function forgetChangedPair(
+  store: RecordStorage,
+  markersKey: string,
+  email: string,
+  accountId: string,
+  revisionsKey: string,
+): void {
+  const markers = readMarkers(store, markersKey);
+  if (markers.pairs[emailKey(email)] === accountId) {
+    delete markers.pairs[emailKey(email)];
+    writeMarkers(store, markersKey, markers);
+  }
+  if (Object.values(markers.pairs).includes(accountId)) return;
+  forgetAccount(store, markersKey, accountId, revisionsKey);
 }
 
 // ---- WebUI の置き場所（localStorage。配信元と同じ origin のサーバにつなぐので、サーバごとに分かれる） ----

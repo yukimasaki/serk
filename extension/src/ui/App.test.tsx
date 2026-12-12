@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
 import type { Request, Response, View } from "../core/messages";
 import { App } from "./App";
 import type { Bridge } from "./bridge";
@@ -9,7 +10,7 @@ function view(patch: Partial<View>): View {
   return {
     status: "signedOut",
     approval: null,
-    accountConfirm: null,
+    accountChanged: null,
     serverUrl: null,
     email: null,
     secretKeyStored: false,
@@ -18,6 +19,7 @@ function view(patch: Partial<View>): View {
     vaults: [],
     items: [],
     notices: [],
+    recoveryNotice: null,
     syncing: false,
     matches: [],
     agent: null,
@@ -46,6 +48,52 @@ function bridge(responses: (req: Request) => Response): Bridge & { sent: Request
 }
 
 describe("App", () => {
+  it("前と違うアカウントで止めたら、文と［この端末から削除］を出し、押すと消してログインの画面に戻る", async () => {
+    let changed = true;
+    const b = bridge((req) => {
+      if (req.type === "forgetChangedAccount") changed = false;
+      return { ok: true, view: view({ accountChanged: changed ? { email: "user@example.com", previousId: "acct-1" } : null }) };
+    });
+    render(<App bridge={b} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(ACCOUNT_CHANGED);
+    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(b.sent).toContainEqual({ type: "forgetChangedAccount", previousId: "acct-1" });
+    expect(screen.getByLabelText("メールアドレス")).toBeInTheDocument();
+  });
+
+  it("復旧通知を既読にする操作でだけ、通知の ID を送って表示を消す", async () => {
+    const recoveryNotice = { id: "recovery-event", text: "復旧キーでマスターパスワードが再設定されました。" };
+    const b = bridge((req) => ({
+      ok: true,
+      acknowledgedRecoveryNotice: req.type === "acknowledgeRecoveryNotice",
+      view: view({ status: "locked", recoveryNotice: req.type === "acknowledgeRecoveryNotice" ? null : recoveryNotice }),
+    }));
+    render(<App bridge={b} />);
+    const ack = await screen.findByRole("button", { name: "既読にする" });
+    expect(screen.getByText(recoveryNotice.text)).toBeInTheDocument();
+    expect(b.sent).toEqual([{ type: "getState" }]);
+
+    fireEvent.click(ack);
+    await waitFor(() => expect(screen.queryByText(recoveryNotice.text)).not.toBeInTheDocument());
+    expect(b.sent.at(-1)).toEqual({ type: "acknowledgeRecoveryNotice", id: recoveryNotice.id });
+  });
+
+  it("既読を保存しなかった成功応答では未読の通知を消さない", async () => {
+    const recoveryNotice = { id: "recovery-event", text: "復旧キーでマスターパスワードが再設定されました。" };
+    const b = bridge(() => ({
+      ok: true,
+      acknowledgedRecoveryNotice: false,
+      view: view({ status: "locked", recoveryNotice }),
+    }));
+    render(<App bridge={b} />);
+    const ack = await screen.findByRole("button", { name: "既読にする" });
+    fireEvent.click(ack);
+    await waitFor(() => expect(ack).toBeEnabled());
+    expect(screen.getByText(recoveryNotice.text)).toBeInTheDocument();
+  });
+
   it("ログインの前に、サーバの origin へのアクセスを求める", async () => {
     const b = bridge((req) => ({ ok: true, view: view(req.type === "login" ? { status: "selecting", candidates: [{ id: "v1", name: "ログイン情報", sensitive: false, selected: false }] } : {}) }));
     render(<App bridge={b} />);

@@ -255,11 +255,15 @@ pub enum AgentCommand {
     /// サービスモードのエージェントのポリシーを、指定した policy.json に変える（承認の画面で要約を確かめ、
     /// Windows Hello で承認する）。
     ///
-    /// `--from-marks` を付けると、指定したファイルを元に、このアカウントの Vault の毎回の承認
-    /// （`require_prompt_every_time`）を高機密の印から作って送る。ファイルは書き換えない。
+    /// `--from-marks` だけなら、サービスの現行ポリシーで高機密の Vault を毎回の承認にする。
+    /// ファイルも指定した場合は、そのファイルを元にポリシー全体を作り直す。
     SetPolicy {
         /// 新しいポリシー（policy.json）のパス。64 KiB まで。`--from-marks` では元にするファイル。
-        path: std::path::PathBuf,
+        #[arg(required_unless_present = "from_marks")]
+        path: Option<std::path::PathBuf>,
+        /// 現行ポリシーに反映する Vault の名前または ID。複数指定できる。
+        #[arg(long, requires = "from_marks", conflicts_with = "path")]
+        vault: Vec<String>,
         /// 新しい版番号。省略すると、いまの版 + 1。
         #[arg(long)]
         version: Option<u64>,
@@ -308,6 +312,9 @@ pub enum ItemCommand {
         /// 隠したフィールドの値も表示する。
         #[arg(long)]
         reveal: bool,
+        /// フィールド名だけを出力する。
+        #[arg(long, conflicts_with_all = ["field", "reveal", "otp"])]
+        field_names: bool,
         /// ワンタイムパスワード（totp）のフィールドの、今のコードだけを出力する（フィールドが複数あれば --field で選ぶ）。
         #[arg(long, conflicts_with = "reveal")]
         otp: bool,
@@ -379,6 +386,9 @@ pub enum ImportCommand {
         /// 取り込む先の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
         #[arg(long)]
         vault: Option<String>,
+        /// 取り込まない元ファイルの行番号（1 から。繰り返し指定できる）。
+        #[arg(long, value_name = "行番号")]
+        skip_line: Vec<std::num::NonZeroUsize>,
     },
     /// Bitwarden の書き出し（暗号化なしの .json。`bw export --format json`）から取り込む。
     Bitwarden {
@@ -396,6 +406,9 @@ pub enum ImportCommand {
     OnePassword {
         /// 1Password の書き出し（.1pux）。省略すると `op`（1Password CLI）から読む。
         file: Option<PathBuf>,
+        /// 呼ぶ 1Password CLI。省略すると PATH の `op`、`op.exe`（WSL では `op.exe` が先）。
+        #[arg(long, value_name = "パス", conflicts_with = "file")]
+        op: Option<PathBuf>,
         /// 保管庫ごとのアイテム数と、取り込めない種類の数を出す（取り込まない）。
         #[arg(long, conflicts_with_all = ["map", "ref_map"])]
         list: bool,
@@ -412,7 +425,7 @@ pub enum ImportCommand {
     /// ファイルの `op://` の参照を、対応表（`--ref-map`）の `serk://` の参照に置き換える。
     ///
     /// `.env` の値と、テンプレートの `{{ op://… }}` のうち、対応表と同じ参照だけを置き換える。
-    /// 出すのは件数と、`op://` が残っている行の番号だけ。
+    /// JSON では、残った行の番号と置き換え候補の参照も出す。
     #[command(name = "rewrite-refs")]
     RewriteRefs {
         /// 書き換えるファイル（`.env`、テンプレートなど）。
@@ -420,7 +433,14 @@ pub enum ImportCommand {
         files: Vec<PathBuf>,
         /// 対応表（`serk import 1password --ref-map` で書き出したファイル）。
         #[arg(long, value_name = "ファイル")]
-        ref_map: PathBuf,
+        ref_map: Option<PathBuf>,
+        /// 対応表に足す参照の組（繰り返し指定できる）。
+        #[arg(
+            long,
+            value_name = "op://…=serk://…",
+            required_unless_present_any = ["ref_map", "dry_run"]
+        )]
+        replace: Vec<String>,
         /// 書き換えずに、件数と残る行だけを出す。
         #[arg(long)]
         dry_run: bool,
@@ -671,8 +691,13 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             items::vault_rotate_key(&ctx, &vault, abort)?;
         }
         Command::Item(c) => item(&ctx, c)?,
-        Command::Import(ImportCommand::Env { file, title, vault }) => {
-            items::import_env(&ctx, vault.as_deref(), &title, file.as_deref())?;
+        Command::Import(ImportCommand::Env {
+            file,
+            title,
+            vault,
+            skip_line,
+        }) => {
+            items::import_env(&ctx, vault.as_deref(), &title, file.as_deref(), &skip_line)?;
         }
         Command::Import(ImportCommand::Bitwarden {
             file,
@@ -681,6 +706,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }) => import::bitwarden(&ctx, &file, vault.as_deref(), default_match)?,
         Command::Import(ImportCommand::OnePassword {
             file,
+            op,
             list,
             map,
             ref_map,
@@ -688,6 +714,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }) => import::onepassword::onepassword(
             &ctx,
             file.as_deref(),
+            op.as_deref(),
             list,
             &map,
             ref_map.as_deref(),
@@ -696,9 +723,10 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Import(ImportCommand::RewriteRefs {
             files,
             ref_map,
+            replace,
             dry_run,
             json,
-        }) => import::rewrite::rewrite_refs(&files, &ref_map, dry_run, json)?,
+        }) => import::rewrite::rewrite_refs(&files, ref_map.as_deref(), &replace, dry_run, json)?,
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
         Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
         Command::Inject(a) => exec::inject(
@@ -717,18 +745,33 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session::agent_migrate(&ctx, policy.as_deref(), no_policy)?
         }
         Command::Agent(AgentCommand::SetPolicy {
-            path,
+            path: Some(path),
             version,
             from_marks: false,
             ..
         }) => session::agent_set_policy(&ctx, &path, version)?,
         Command::Agent(AgentCommand::SetPolicy {
-            path,
+            path: Some(path),
             version,
             from_marks: true,
             dry_run,
             allow_downgrade,
+            ..
         }) => session::agent_set_policy_from_marks(&ctx, &path, version, dry_run, allow_downgrade)?,
+        Command::Agent(AgentCommand::SetPolicy {
+            path: None,
+            from_marks: true,
+            vault,
+            version,
+            dry_run,
+            allow_downgrade,
+        }) => {
+            anyhow::ensure!(
+                version.is_none() && !dry_run && !allow_downgrade,
+                "--version・--dry-run・--allow-downgrade を使うにはポリシーのファイルを指定してください"
+            );
+            session::agent_apply_policy_marks(&ctx, &vault)?;
+        }
         Command::Agent(a) => session::agent_command(
             &ctx,
             match a {
@@ -760,6 +803,7 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
             target,
             field,
             reveal,
+            field_names,
             otp,
             include_deleted,
         } => items::item_get(
@@ -769,6 +813,7 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
             &GetOptions {
                 field,
                 reveal,
+                field_names,
                 include_deleted,
                 otp,
             },
@@ -902,9 +947,72 @@ mod tests {
     }
 
     #[test]
+    fn import_cli_accepts_multiple_replacements_and_skip_lines() {
+        let cli = Cli::try_parse_from([
+            "serk",
+            "import",
+            "rewrite-refs",
+            ".env",
+            "--replace",
+            "op://v/i/f=serk://v/i/f",
+            "--replace",
+            "op://v/i/g=serk://v/i/g",
+        ])
+        .unwrap();
+        let Command::Import(ImportCommand::RewriteRefs {
+            ref_map, replace, ..
+        }) = cli.command
+        else {
+            panic!("rewrite-refs として解釈されていません");
+        };
+        assert!(ref_map.is_none());
+        assert_eq!(replace.len(), 2);
+        assert!(
+            Cli::try_parse_from(["serk", "import", "rewrite-refs", ".env", "--dry-run"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["serk", "import", "rewrite-refs", ".env"]).is_err());
+        let cli = Cli::try_parse_from([
+            "serk",
+            "import",
+            "env",
+            ".env",
+            "--title",
+            "app",
+            "--skip-line",
+            "4",
+            "--skip-line",
+            "7",
+        ])
+        .unwrap();
+        let Command::Import(ImportCommand::Env { skip_line, .. }) = cli.command else {
+            panic!("import env として解釈されていません");
+        };
+        assert_eq!(
+            skip_line.iter().map(|line| line.get()).collect::<Vec<_>>(),
+            [4, 7]
+        );
+        assert!(
+            Cli::try_parse_from([
+                "serk",
+                "import",
+                "env",
+                ".env",
+                "--title",
+                "app",
+                "--skip-line",
+                "0"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn import_env_takes_a_file_or_stdin() {
         let cli = Cli::try_parse_from(["serk", "import", "env", ".env", "--title", "app"]).unwrap();
-        let Command::Import(ImportCommand::Env { file, title, vault }) = cli.command else {
+        let Command::Import(ImportCommand::Env {
+            file, title, vault, ..
+        }) = cli.command
+        else {
             panic!("import env として解釈されていません");
         };
         assert_eq!(file.as_deref(), Some(std::path::Path::new(".env")));
@@ -927,6 +1035,15 @@ mod tests {
         assert!(otp);
         assert_eq!(field.as_deref(), Some("otp"));
         assert!(Cli::try_parse_from(["serk", "item", "get", "site", "--otp", "--reveal"]).is_err());
+    }
+
+    #[test]
+    fn item_get_field_names_conflicts_with_value_output() {
+        let args = ["serk", "item", "get", "example", "--field-names"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        for extra in [&["--reveal"][..], &["--otp"], &["--field", "username"]] {
+            assert!(Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).is_err());
+        }
     }
 
     #[test]
