@@ -24,6 +24,8 @@
 //!   高機密の Vault には、ポリシーでその Vault に `allow_timed_grant` を許したときだけ時間付きの許可を
 //!   提示し、ほかは今回のみの許可だけを提示する（ADR 0011 の 3）
 
+mod local_transfer;
+
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
@@ -32,6 +34,8 @@ use std::time::Instant;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
+use serk_core::creator::CreatorRegistryPin;
+use serk_core::local_transfer::{Scope, Subject as TransferSubject};
 use serk_core::{Envelope, SymmetricKey};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -117,6 +121,26 @@ pub trait Platform: Send + Sync {
         ))
     }
 
+    fn load_creator_checkpoint(
+        &self,
+        _scope: &Scope,
+    ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "確認値の登録はサービスモードで行います",
+        ))
+    }
+    fn save_creator_checkpoint(
+        &self,
+        _scope: &Scope,
+        _pin: &CreatorRegistryPin,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "確認値の登録はサービスモードで行います",
+        ))
+    }
+
     /// 承認ダイアログを出す。時間付き許可を提示するとき（`prompt.timed` がある）は、
     /// 本人確認の前に、今回のみ・時間付き・拒否を利用者に選ばせる。
     fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError>;
@@ -128,6 +152,24 @@ pub trait Platform: Send + Sync {
     fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError>;
     /// ポリシーの MAC のファイルを書く（置き換える）。
     fn save_policy_mac(&self, file: &[u8]) -> Result<(), PlatformError>;
+    fn load_web_pairing(
+        &self,
+        _slot: &str,
+    ) -> Result<Option<serk_core::local_transfer::PairingKey>, PlatformError> {
+        Ok(None)
+    }
+
+    fn save_web_pairing(
+        &self,
+        _slot: &str,
+        _key: &serk_core::local_transfer::PairingKey,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "サービスモードが必要です",
+        ))
+    }
+
     /// 署名を確かめたポリシーの本文と版番号を書く（サービスモードの `set_policy`）。版番号を先に書く。
     fn save_policy(&self, _version: u64, _body: &[u8]) -> Result<(), PlatformError> {
         Err(PlatformError::new(
@@ -162,6 +204,7 @@ struct Signed {
     /// サービスの起動ごとの乱数（承認の要求に入れる）。
     instance: String,
     pending: Mutex<PendingTable>,
+    local_transfers: Mutex<local_transfer::LocalTransfers>,
     /// 今のポリシーの版番号（`policy.version`）。`set_policy` は、確かめてから適用するまでこれを押さえる。
     /// `core` を持ったまま取らない（`set_policy` はこれを持ったまま `core` を取る）。
     policy_version: Mutex<u64>,
@@ -317,6 +360,7 @@ impl<P: Platform> Service<P> {
             user_sid,
             instance: new_instance_id()?,
             pending: Mutex::new(PendingTable::default()),
+            local_transfers: Mutex::default(),
             policy_version: Mutex::new(policy_version),
             policy_present: std::sync::atomic::AtomicBool::new(policy_present),
         }));
@@ -345,6 +389,7 @@ impl<P: Platform> Service<P> {
     fn drop_pending(&self) {
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).clear();
+            lock_ignoring_poison(&s.local_transfers).clear();
         }
     }
 
@@ -486,6 +531,12 @@ impl<P: Platform> Service<P> {
         let locked = self.core().tick(now);
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).purge(now);
+            let mut transfers = lock_ignoring_poison(&s.local_transfers);
+            if locked {
+                transfers.clear();
+            } else {
+                transfers.purge();
+            }
         }
         locked
     }
@@ -539,7 +590,26 @@ impl<P: Platform> Service<P> {
             Command::CreatorEnrollment { account_id, nonce } => {
                 self.creator_enrollment(id, &account_id, &nonce, proof)
             }
+            Command::CreatorCheckpoint { scope, request_id } => {
+                self.creator_checkpoint(id, &scope, request_id.as_deref())
+            }
+            Command::LocalCheckpointOffer { origin, request_id } => {
+                self.local_checkpoint_offer(id, &origin, &request_id)
+            }
             Command::Status => self.status(id),
+            Command::LocalPair {
+                origin,
+                account_id,
+                account_tag,
+                material,
+            } => self.local_pair(id, &origin, &account_id, &account_tag, &material, proof),
+            Command::LocalTransferBegin { scope, account_tag } => {
+                self.local_transfer_begin(id, scope, account_tag)
+            }
+            Command::LocalTransferFinish {
+                reply,
+                checkpoint_origin,
+            } => self.local_transfer_finish(id, &reply, proof, checkpoint_origin.as_deref()),
             Command::CheckKeys { key_ids } => match self.core().check_keys(self.now(), &key_ids) {
                 Ok(available) => Response::ok(id, json!({"available": available})),
                 Err(e) => engine_err(id, &e),
@@ -548,6 +618,9 @@ impl<P: Platform> Service<P> {
             Command::Lock => {
                 // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
                 let was = self.core().lock();
+                if let Some(signed) = self.signed() {
+                    lock_ignoring_poison(&signed.local_transfers).clear();
+                }
                 Response::ok(id, json!({"locked": true, "was_unlocked": was}))
             }
             Command::ApprovePolicy { .. } if self.signed().is_some() => Response::err(
@@ -1553,6 +1626,71 @@ impl<P: Platform> Service<P> {
             .map_err(|e| engine_err(id, &e))
     }
 
+    fn creator_checkpoint(
+        &self,
+        id: Option<u64>,
+        scope: &Scope,
+        request_id: Option<&str>,
+    ) -> Response {
+        if self.signed().is_none() {
+            return Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "サービスモードで確認値を取得してください",
+            );
+        }
+        if request_id.is_some_and(|request_id| !self.checkpoint_completed(scope, request_id)) {
+            return Response::ok(id, Value::Null);
+        }
+        match self.platform.load_creator_checkpoint(scope) {
+            Ok(pin) => Response::ok(id, json!(pin)),
+            Err(err) => platform_err(id, err),
+        }
+    }
+
+    /// 呼び出し元は、専用の要求を Windows Hello で承認し、応答を認証して使い切る。
+    fn accept_creator_checkpoint(
+        &self,
+        scope: &Scope,
+        session_generation: u64,
+        payload: &[u8],
+    ) -> Result<(), PlatformError> {
+        let invalid = || PlatformError::new(ErrorCode::BadRequest, "署名鍵一覧の確認値が不正です");
+        if self.signed().is_none()
+            || scope.subject != TransferSubject::CreatorCheckpoint
+            || scope.validate().is_err()
+        {
+            return Err(invalid());
+        }
+        let pin: CreatorRegistryPin = serde_json::from_slice(payload).map_err(|_| invalid())?;
+        if pin.validate().is_err()
+            || pin.account_id != scope.account_id
+            || pin.account_key_id != scope.account_key_id
+        {
+            return Err(invalid());
+        }
+        let _guard = lock_ignoring_poison(&self.creator_lock);
+        let mut core = self.core();
+        if core.generation(self.now()).ok() != Some(session_generation) {
+            return Err(PlatformError::new(
+                ErrorCode::Locked,
+                "承認中にロックされました",
+            ));
+        }
+        if let Some(old) = self.platform.load_creator_checkpoint(scope)? {
+            if old == pin {
+                return Ok(());
+            }
+            if old.version >= pin.version {
+                return Err(PlatformError::new(
+                    ErrorCode::BadRequest,
+                    "署名鍵一覧の確認値が巻き戻されています",
+                ));
+            }
+        }
+        self.platform.save_creator_checkpoint(scope, &pin)
+    }
+
     fn creator_enrollment(
         &self,
         id: Option<u64>,
@@ -1978,6 +2116,7 @@ mod tests {
     #[derive(Default)]
     struct MockState {
         creators: std::collections::BTreeMap<String, serk_core::creator::CreatorSigningKey>,
+        checkpoints: std::collections::BTreeMap<(String, String, String), CreatorRegistryPin>,
         approvals: Vec<Approval>,
         prompts: Vec<PromptText>,
         unlock_calls: usize,
@@ -1991,6 +2130,7 @@ mod tests {
         /// `save_policy` で書いた版番号と本文。
         policy: Option<(u64, Vec<u8>)>,
         fail_policy_save: bool,
+        web_pairs: std::collections::BTreeMap<String, serk_core::local_transfer::PairingKey>,
     }
 
     #[derive(Clone)]
@@ -2047,6 +2187,30 @@ mod tests {
                 proof: key.prove_possession(account_id, nonce).unwrap(),
             })
         }
+        fn load_creator_checkpoint(
+            &self,
+            scope: &Scope,
+        ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
+            let identity = (
+                scope.origin.clone(),
+                scope.account_id.clone(),
+                scope.account_key_id.clone(),
+            );
+            Ok(self.st().checkpoints.get(&identity).cloned())
+        }
+        fn save_creator_checkpoint(
+            &self,
+            scope: &Scope,
+            pin: &CreatorRegistryPin,
+        ) -> Result<(), PlatformError> {
+            let identity = (
+                scope.origin.clone(),
+                scope.account_id.clone(),
+                scope.account_key_id.clone(),
+            );
+            self.st().checkpoints.insert(identity, pin.clone());
+            Ok(())
+        }
         fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
             let hook = self.st().on_approve.take();
             if let Some(h) = hook {
@@ -2076,6 +2240,27 @@ mod tests {
             st.saves += 1;
             Ok(())
         }
+        fn load_web_pairing(
+            &self,
+            slot: &str,
+        ) -> Result<Option<serk_core::local_transfer::PairingKey>, PlatformError> {
+            Ok(self.st().web_pairs.get(slot).map(|key| {
+                serk_core::local_transfer::PairingKey::from_slice(key.as_bytes()).unwrap()
+            }))
+        }
+
+        fn save_web_pairing(
+            &self,
+            slot: &str,
+            key: &serk_core::local_transfer::PairingKey,
+        ) -> Result<(), PlatformError> {
+            self.st().web_pairs.insert(
+                slot.to_owned(),
+                serk_core::local_transfer::PairingKey::from_slice(key.as_bytes()).unwrap(),
+            );
+            Ok(())
+        }
+
         fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError> {
             Ok(self.st().policy_mac.clone())
         }
@@ -3283,6 +3468,82 @@ mod tests {
         serde_json::from_str(&c.request).unwrap()
     }
 
+    #[test]
+    fn initial_pairing_keeps_the_existing_key_and_rejects_vault_key_transfers() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use serk_core::local_transfer::{PairingKey, Scope, Subject};
+        let service = Signed::new();
+        let origin = "https://example.com";
+        let account_id = URL_SAFE_NO_PAD.encode([1; 16]);
+        let local_tag = "a1a2a3a4a5a6";
+        let first_key = PairingKey::generate().unwrap();
+        let pair = |key: &PairingKey| {
+            json!({
+                "v": 2, "cmd": "local_pair", "transfer_origin": origin,
+                "transfer_account_id": account_id, "transfer_account_tag": local_tag,
+                "material": B64.encode(key.as_bytes()),
+            })
+            .to_string()
+        };
+        assert_eq!(service.challenge(&pair(&first_key)).choices, [CHOICE_ONCE]);
+        assert!(service.mock.st().web_pairs.is_empty());
+        let registered = service.approved(&pair(&first_key), key(), CHOICE_ONCE);
+        first_key
+            .verify_receipt(
+                origin,
+                &account_id,
+                registered["result"]["receipt"].as_str().unwrap(),
+            )
+            .unwrap();
+        assert!(
+            service.approved(&pair(&first_key), key(), CHOICE_ONCE)["ok"]
+                .as_bool()
+                .unwrap()
+        );
+        assert_eq!(
+            code(&service.approved(&pair(&PairingKey::generate().unwrap()), key(), CHOICE_ONCE)),
+            "bad_request",
+        );
+        assert_eq!(
+            service
+                .mock
+                .st()
+                .web_pairs
+                .values()
+                .next()
+                .unwrap()
+                .as_bytes(),
+            first_key.as_bytes()
+        );
+
+        let mut scope = Scope {
+            origin: origin.to_owned(),
+            account_id,
+            account_key_id: "a1".repeat(16),
+            subject: Subject::CreatorCheckpoint,
+        };
+        service.unlock();
+        let begin = |scope: &Scope, tag: &str| {
+            json!({
+            "v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope, "transfer_account_tag": tag,
+        }).to_string()
+        };
+        assert_eq!(
+            code(&service.send(&begin(&scope, "a1a2a3a4a5aa"))),
+            "not_found"
+        );
+        assert_eq!(service.send(&begin(&scope, local_tag))["ok"], true);
+        scope.subject = Subject::VaultKey {
+            vault_id: "prod".into(),
+            generation: 1,
+            key_epoch: 2,
+        };
+        assert_eq!(
+            code(&service.send(&begin(&scope, local_tag))),
+            "unsupported"
+        );
+    }
+
     const STORE_PROD: &str = r#"{"v":2,"cmd":"store_key","key_id":"p","vault_id":"prod","material":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","persist":true,"grant_secs":300}"#;
 
     fn prod_decrypt_line(env: &str) -> String {
@@ -3296,6 +3557,134 @@ mod tests {
         serk_core::encrypt(&k, pt, &Aad::item("prod", item, 1))
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn checkpoint_transfer_needs_paired_browser_and_one_hello_approval() {
+        use serk_core::local_transfer::{Offer, PairingKey};
+        let signed = Signed::new();
+        let account_id = "AAAAAAAAAAAAAAAAAAAAAA";
+        let scope = Scope {
+            origin: "https://example.com".into(),
+            account_id: account_id.into(),
+            account_key_id: "0123456789abcdef0123456789abcdef".into(),
+            subject: TransferSubject::CreatorCheckpoint,
+        };
+        signed.unlock();
+        use base64::Engine as _;
+        let pairing = PairingKey::generate().unwrap();
+        let pair = json!({"v": 2, "cmd": "local_pair", "transfer_origin": scope.origin,
+            "transfer_account_id": account_id, "transfer_account_tag": "001122334455", "material": base64::engine::general_purpose::STANDARD.encode(pairing.as_bytes())
+        });
+        assert_eq!(
+            signed.approved(&pair.to_string(), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let start = json!({"v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope, "transfer_account_tag": "001122334455"});
+        let result = signed.send(&start.to_string());
+        let offer: Offer = serde_json::from_value(result["result"]["offer"].clone()).unwrap();
+        let pin = CreatorRegistryPin {
+            account_id: account_id.into(),
+            account_key_id: scope.account_key_id.clone(),
+            version: 1,
+            digest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        };
+        let read = json!({
+            "v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope, "request_nonce": offer.request.request_id,
+        }).to_string();
+        assert_eq!(signed.send(&read)["result"], Value::Null);
+        let now = offer.request.expires_at_ms - 1;
+        let body = serde_json::to_vec(&pin).unwrap();
+        let bad_pairing = PairingKey::generate().unwrap();
+        assert!(offer.respond(&bad_pairing, &scope, now, &body).is_err());
+        let reply = offer.respond(&pairing, &scope, now, &body).unwrap();
+        let mut finish = json!({"v": 2, "cmd": "local_checkpoint_finish",
+            "transfer_origin": "https://other.example.com", "transfer_reply": reply
+        });
+        assert_eq!(code(&signed.send(&finish.to_string())), "bad_request");
+        finish["transfer_origin"] = json!(scope.origin);
+        let mut forged = finish.clone();
+        forged["transfer_reply"]["authentication"] = json!("A".repeat(43));
+        assert_eq!(code(&signed.send(&forged.to_string())), "denied");
+        let line = finish.to_string();
+        assert_eq!(code(&signed.send(&line)), "approval_required");
+        assert_eq!(
+            signed.approved(&line, key(), CHOICE_ONCE)["result"]["stored"],
+            true
+        );
+        assert_eq!(code(&signed.send(&line)), "not_found");
+        assert_eq!(signed.send(&read)["result"], json!(pin));
+        let stored = signed.send(
+            &json!({
+                "v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope,
+            })
+            .to_string(),
+        );
+        assert_eq!(stored["result"], json!(pin));
+    }
+
+    #[test]
+    fn keeps_checkpoint_version_for_each_server_and_account_key() {
+        let signed = Signed::new();
+        signed.unlock();
+        let generation = signed.svc.core().generation(signed.svc.now()).unwrap();
+        let scope = Scope {
+            origin: "https://example.com".into(),
+            account_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+            account_key_id: "0123456789abcdef0123456789abcdef".into(),
+            subject: TransferSubject::CreatorCheckpoint,
+        };
+        let mut pin = CreatorRegistryPin {
+            account_id: scope.account_id.clone(),
+            account_key_id: scope.account_key_id.clone(),
+            version: 2,
+            digest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        };
+        let load = |scope: &Scope| {
+            signed.send(
+                &json!({
+                    "v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope,
+                })
+                .to_string(),
+            )["result"]
+                .clone()
+        };
+        assert_eq!(load(&scope), Value::Null);
+        let install = |scope: &Scope, pin: &CreatorRegistryPin| {
+            signed.svc.accept_creator_checkpoint(
+                scope,
+                generation,
+                &serde_json::to_vec(pin).unwrap(),
+            )
+        };
+        install(&scope, &pin).unwrap();
+        install(&scope, &pin).unwrap();
+        assert_eq!(load(&scope), json!(pin));
+        assert_eq!(
+            load(&Scope {
+                origin: "https://other.example.com".into(),
+                ..scope.clone()
+            }),
+            Value::Null
+        );
+        assert_eq!(
+            load(&Scope {
+                account_key_id: "11111111111111111111111111111111".into(),
+                ..scope.clone()
+            }),
+            Value::Null
+        );
+
+        pin.digest.replace_range(..1, "B");
+        assert!(install(&scope, &pin).is_err());
+        pin.version = 1;
+        assert!(install(&scope, &pin).is_err());
+        pin.version = 3;
+        pin.account_id = "AQAAAAAAAAAAAAAAAAAAAA".into();
+        assert!(install(&scope, &pin).is_err());
+        pin.account_id = scope.account_id.clone();
+        install(&scope, &pin).unwrap();
+        assert_eq!(load(&scope), json!(pin));
     }
 
     #[test]

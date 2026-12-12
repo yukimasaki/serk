@@ -521,6 +521,19 @@ export class FakeServer {
       });
     }
 
+    if (path === "/account/encryption-key" && method === "PUT") {
+      const key = b.key as NonNullable<AccountEncryptionState["key"]>;
+      if (key.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
+      const current = this.accountEncryption.get(user.email);
+      if (current?.key) return json(409, { error: "account_encryption_key_exists" });
+      if (key.generation !== (current?.last_generation ?? 0) + 1) {
+        return json(409, { error: "recipient_key_changed" });
+      }
+      const state = { account_id: user.accountId, last_generation: key.generation, key };
+      this.accountEncryption.set(user.email, state);
+      return json(200, state);
+    }
+
     // ---- アカウント（ADR 0016） ----
     if (this.accountApi && (path === "/account" || path.startsWith("/account/password") || path === "/account/email")) {
       if (path === "/account" && method === "GET") {

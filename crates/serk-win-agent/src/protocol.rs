@@ -235,9 +235,37 @@ pub enum Command {
     /// ロック状態と、解錠の残り時間を返す。
     Status,
     /// サービス内の署名公開鍵と、登録専用チャレンジへの署名を返す。
-    CreatorEnrollment { account_id: String, nonce: [u8; 32] },
+    CreatorEnrollment {
+        account_id: String,
+        nonce: [u8; 32],
+    },
+    /// サービスが登録した署名鍵一覧の確認値を読む。
+    CreatorCheckpoint {
+        scope: serk_core::local_transfer::Scope,
+        request_id: Option<String>,
+    },
+    LocalCheckpointOffer {
+        origin: String,
+        request_id: String,
+    },
+    LocalPair {
+        origin: String,
+        account_id: String,
+        account_tag: String,
+        material: SecretString,
+    },
+    LocalTransferBegin {
+        scope: serk_core::local_transfer::Scope,
+        account_tag: String,
+    },
+    LocalTransferFinish {
+        reply: serk_core::local_transfer::Reply,
+        checkpoint_origin: Option<String>,
+    },
     /// 解錠中に指定した鍵をすべて保持しているか返す。鍵や Vault のメタデータは返さない。
-    CheckKeys { key_ids: Vec<String> },
+    CheckKeys {
+        key_ids: Vec<String>,
+    },
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を DPAPI から取り出して解錠する。
     Unlock,
     /// ロックし、メモリ上の鍵とグラントをゼロ化する。
@@ -459,6 +487,8 @@ struct RawRequest<'a> {
     #[serde(default)]
     account_id: Option<String>,
     #[serde(default)]
+    checkpoint_scope: Option<serk_core::local_transfer::Scope>,
+    #[serde(default)]
     vault_id: Option<String>,
     #[serde(default)]
     key_id: Option<String>,
@@ -503,6 +533,16 @@ struct RawRequest<'a> {
     recipient: Option<String>,
     #[serde(default)]
     request_nonce: Option<String>,
+    #[serde(default)]
+    transfer_origin: Option<String>,
+    #[serde(default)]
+    transfer_account_id: Option<String>,
+    #[serde(default)]
+    transfer_scope: Option<serk_core::local_transfer::Scope>,
+    #[serde(default)]
+    transfer_reply: Option<serk_core::local_transfer::Reply>,
+    #[serde(default)]
+    transfer_account_tag: Option<String>,
     #[serde(default)]
     vaults: Option<Vec<ExtensionVaultRef>>,
 }
@@ -1020,6 +1060,14 @@ impl Command {
         Ok(match r.cmd.as_str() {
             "ping" => Command::Ping,
             "status" => Command::Status,
+            "creator_checkpoint" => Command::CreatorCheckpoint {
+                scope: required(r.checkpoint_scope, "checkpoint_scope")?,
+                request_id: r.request_nonce,
+            },
+            "local_checkpoint_offer" => Command::LocalCheckpointOffer {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                request_id: required(r.request_nonce, "request_nonce")?,
+            },
             "creator_enrollment" => {
                 use base64::Engine as _;
                 let text = required(r.request_nonce, "request_nonce")?;
@@ -1037,6 +1085,24 @@ impl Command {
                 }
             }
 
+            "local_pair" => Command::LocalPair {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                account_id: required(r.transfer_account_id, "transfer_account_id")?,
+                account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
+                material: secret_from_raw(required(r.material, "material")?, "material")?,
+            },
+            "local_transfer_begin" => Command::LocalTransferBegin {
+                scope: required(r.transfer_scope, "transfer_scope")?,
+                account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
+            },
+            "local_transfer_finish" => Command::LocalTransferFinish {
+                reply: required(r.transfer_reply, "transfer_reply")?,
+                checkpoint_origin: None,
+            },
+            "local_checkpoint_finish" => Command::LocalTransferFinish {
+                reply: required(r.transfer_reply, "transfer_reply")?,
+                checkpoint_origin: Some(required(r.transfer_origin, "transfer_origin")?),
+            },
             "check_keys" => Command::CheckKeys {
                 key_ids: required(r.key_ids, "key_ids")?,
             },
@@ -1125,6 +1191,26 @@ impl Command {
             | Command::Lock
             | Command::Shutdown
             | Command::ExtensionStatus => Ok(()),
+            Command::LocalCheckpointOffer { origin, request_id } => {
+                if origin.len() > 512 || request_id.len() != 22 {
+                    return Err("invalid checkpoint request".into());
+                }
+                check_id("request_id", request_id)
+            }
+            Command::CreatorCheckpoint { scope, request_id } => {
+                if let Some(request_id) = request_id {
+                    check_id("request_id", request_id)?;
+                    if request_id.len() != 22 {
+                        return Err("invalid checkpoint request".into());
+                    }
+                }
+                if scope.subject != serk_core::local_transfer::Subject::CreatorCheckpoint {
+                    return Err("invalid checkpoint purpose".into());
+                }
+                scope
+                    .validate()
+                    .map_err(|_| "invalid checkpoint scope".into())
+            }
             Command::CreatorEnrollment { account_id, .. } => {
                 if !account_id.is_empty()
                     && account_id.len() <= 128
@@ -1136,6 +1222,46 @@ impl Command {
                 } else {
                     Err("invalid creator enrollment account ID".into())
                 }
+            }
+            Command::LocalPair {
+                origin,
+                account_id,
+                account_tag,
+                material,
+            } => {
+                check_transfer_tag(account_tag)?;
+                serk_core::local_transfer::pairing_slot(origin, account_id)
+                    .map_err(|_| "invalid pairing scope")?;
+                if material.expose().len() != base64_len(VAULT_KEY_LEN) {
+                    return Err("invalid pairing key length".into());
+                }
+                Ok(())
+            }
+            Command::LocalTransferBegin { scope, account_tag } => {
+                scope.validate().map_err(|_| "invalid transfer scope")?;
+                check_transfer_tag(account_tag)?;
+                Ok(())
+            }
+            Command::LocalTransferFinish {
+                reply,
+                checkpoint_origin,
+            } => {
+                if checkpoint_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.len() > 512)
+                {
+                    return Err("invalid checkpoint origin".into());
+                }
+                check_id("request_id", &reply.request_id)?;
+                if reply.request_id.len() != 22
+                    || reply.ciphertext.len() > 6000
+                    || reply.sender.len() != 43
+                    || reply.nonce.len() != 32
+                    || reply.authentication.len() != 43
+                {
+                    return Err("invalid transfer reply".into());
+                }
+                Ok(())
             }
             Command::CheckKeys { key_ids } => check_key_ids(key_ids),
             Command::ExtensionUnlock {
@@ -1327,6 +1453,17 @@ pub fn is_valid_id(s: &str) -> bool {
         && s.len() <= MAX_ID_LEN
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+fn check_transfer_tag(tag: &str) -> Result<(), String> {
+    if tag.len() == 12
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Ok(());
+    }
+    Err("invalid local account tag".into())
 }
 
 fn check_key_ids(ids: &[String]) -> Result<(), String> {

@@ -283,6 +283,10 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     account_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_scope: Option<&'a serk_core::local_transfer::Scope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_scope: Option<&'a serk_core::local_transfer::Scope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_nonce: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_id: Option<&'a str>,
@@ -304,6 +308,12 @@ struct Req<'a> {
     envelope: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plaintext: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_origin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_account_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_account_tag: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_prefix: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -376,6 +386,8 @@ impl<'a> Req<'a> {
             id: 0,
             cmd,
             account_id: None,
+            checkpoint_scope: None,
+            transfer_scope: None,
             request_nonce: None,
             key_id: None,
             vault_id: None,
@@ -387,6 +399,9 @@ impl<'a> Req<'a> {
             persist: None,
             envelope: None,
             plaintext: None,
+            transfer_origin: None,
+            transfer_account_id: None,
+            transfer_account_tag: None,
             key_prefix: None,
             key_ids: None,
             declared_caller: None,
@@ -747,6 +762,38 @@ impl Link {
         self.typed(req)
     }
 
+    pub fn creator_checkpoint(
+        &mut self,
+        scope: &serk_core::local_transfer::Scope,
+        request_id: Option<&str>,
+    ) -> Result<Option<serk_core::creator::CreatorRegistryPin>, AgentError> {
+        if !self.service {
+            return Err(AgentError::NotEnrolled);
+        }
+        let mut req = Req::new("creator_checkpoint");
+        req.checkpoint_scope = Some(scope);
+        req.request_nonce = request_id;
+        self.typed(req)
+    }
+
+    pub fn begin_creator_checkpoint(
+        &mut self,
+        scope: &serk_core::local_transfer::Scope,
+        account_tag: &str,
+    ) -> Result<serk_core::local_transfer::Offer, AgentError> {
+        if !self.service {
+            return Err(AgentError::NotEnrolled);
+        }
+        #[derive(Deserialize)]
+        struct ResultBody {
+            offer: serk_core::local_transfer::Offer,
+        }
+        let mut req = Req::new("local_transfer_begin");
+        req.transfer_scope = Some(scope);
+        req.transfer_account_tag = Some(account_tag);
+        self.typed::<ResultBody>(req).map(|body| body.offer)
+    }
+
     pub fn status(&mut self) -> Result<Status, AgentError> {
         self.typed(Req::new("status"))
     }
@@ -854,6 +901,27 @@ impl Link {
         req.material = Some(&material);
         req.persist = Some(persist);
         self.roundtrip(req).map(drop)
+    }
+
+    pub(crate) fn local_pair(
+        &mut self,
+        origin: &str,
+        account_id: &str,
+        tag: &str,
+        key: &serk_core::local_transfer::PairingKey,
+    ) -> Result<String, AgentError> {
+        #[derive(Deserialize)]
+        struct Paired {
+            receipt: String,
+        }
+        let mut material = Zeroizing::new(String::with_capacity(44));
+        B64.encode_string(key.as_bytes(), &mut material);
+        let mut req = Req::new("local_pair");
+        req.transfer_origin = Some(origin);
+        req.transfer_account_id = Some(account_id);
+        req.transfer_account_tag = Some(tag);
+        req.material = Some(&material);
+        self.typed::<Paired>(req).map(|paired| paired.receipt)
     }
 
     /// 解錠中のエージェントが、指定した Vault Key のすべてを保持しているか確認する。

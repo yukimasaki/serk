@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 use js_sys::Uint8Array;
 use serk_core::account_encryption::{self, AccountEncryptionSecret};
+use serk_core::local_transfer::{Offer, PairingKey, Scope, Subject, pairing_slot};
 use serk_core::{
     AccountKey, AuthKey, Envelope, ItemPayload, KdfParams, MasterKey, PrfOutput, RecoveryKey,
     SecretKey, SymmetricKey, VaultMetadata,
@@ -162,6 +163,31 @@ impl Keyring {
         self.master.as_ref().ok_or_else(locked)
     }
 
+    fn web_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+        wrapped: &str,
+    ) -> Result<PairingKey, JsError> {
+        let (id, key) = self.account.as_ref().ok_or_else(locked)?;
+        if self.next_account.is_some() {
+            return Err(JsError::new("Account Key を確認できません"));
+        }
+        let slot = pairing_slot(origin, account_id).map_err(to_js_error)?;
+        let aad = serk_core::Aad::new(slot, id, serk_core::RecordKind::WebPairing);
+        let plaintext =
+            serk_core::decrypt(&key.as_symmetric_key(), &parse_envelope(wrapped)?, &aad)
+                .map_err(to_js_error)?;
+        PairingKey::from_slice(plaintext.as_bytes()).map_err(to_js_error)
+    }
+
+    fn local_transfer_pairing(&self, scope: &Scope, wrapped: &str) -> Result<PairingKey, JsError> {
+        if self.account.as_ref().map(|(id, _)| id) != Some(&scope.account_key_id) {
+            return Err(JsError::new("Account Key を確認できません"));
+        }
+        self.web_pairing(&scope.origin, &scope.account_id, wrapped)
+    }
+
     fn vault_key(&self, vault_id: &str) -> Result<&SymmetricKey, JsError> {
         if self.master.is_none() && self.account.is_none() && !self.vault_only {
             return Err(locked());
@@ -276,7 +302,91 @@ impl Keyring {
         Ok(())
     }
 
-    /// Vault Key だけを持つ、空の鍵束を作る（ブラウザ拡張の service worker が起きたとき、
+    /// 初回の登録に使うコードと、このブラウザに保存する封印済みの控え。
+    pub fn prepare_local_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+    ) -> Result<Uint8Array, JsError> {
+        let (id, key) = self.account.as_ref().ok_or_else(locked)?;
+        if self.next_account.is_some() {
+            return Err(JsError::new(
+                "Account Key のローテーションを完了してください",
+            ));
+        }
+        let slot = pairing_slot(origin, account_id).map_err(to_js_error)?;
+        let pairing = PairingKey::generate().map_err(to_js_error)?;
+        let aad = serk_core::Aad::new(slot, id, serk_core::RecordKind::WebPairing);
+        let sealed = serk_core::encrypt(&key.as_symmetric_key(), pairing.as_bytes(), &aad)
+            .map_err(to_js_error)?;
+        let code = pairing.code();
+        let bytes = serk_core::json::to_vec_zeroizing(&(code.as_str(), sealed.to_string()))
+            .map_err(|_| JsError::new("ペアリングコードを準備できません"))?;
+        Ok(Uint8Array::from(bytes.as_slice()))
+    }
+
+    /// 途中で閉じた初回登録を、同じペアリングコードで再開する。
+    pub fn resume_local_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+        sealed: &str,
+    ) -> Result<Uint8Array, JsError> {
+        let code = self.web_pairing(origin, account_id, sealed)?.code();
+        Ok(Uint8Array::from(code.as_bytes()))
+    }
+
+    pub fn verify_local_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+        sealed: &str,
+        receipt: &str,
+    ) -> Result<(), JsError> {
+        self.web_pairing(origin, account_id, sealed)?
+            .verify_receipt(origin, account_id, receipt)
+            .map_err(|_| JsError::new("Windows サービスの登録確認コードが一致しません"))
+    }
+
+    /// WebUI が検証済みの確認値を、確認値専用の要求に応じて封じる。
+    pub fn seal_local_checkpoint(
+        &self,
+        offer_json: &str,
+        expected_json: &str,
+        sealed_pairing: &str,
+        checkpoint: &str,
+        now_ms: u64,
+    ) -> Result<String, JsError> {
+        let offer: Offer = serde_json::from_str(offer_json)
+            .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
+        let scope: Scope = serde_json::from_str(expected_json)
+            .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
+        if scope.subject != Subject::CreatorCheckpoint {
+            return Err(JsError::new("確認値の登録要求が必要です"));
+        }
+        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
+        let reply = offer
+            .respond(&pairing, &scope, now_ms, checkpoint.as_bytes())
+            .map_err(to_js_error)?;
+        serde_json::to_string(&reply).map_err(|_| to_js_error(serk_core::Error::MalformedPayload))
+    }
+
+    /// 要求の出所を確認してから WebUI に対象を表示する。
+    pub fn verify_local_offer(
+        &self,
+        offer_json: &str,
+        expected_json: &str,
+        sealed_pairing: &str,
+        now_ms: u64,
+    ) -> Result<(), JsError> {
+        let offer: Offer = serde_json::from_str(offer_json)
+            .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
+        let scope: Scope = serde_json::from_str(expected_json)
+            .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
+        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
+        offer.verify(&pairing, &scope, now_ms).map_err(to_js_error)
+    }
+
     /// `chrome.storage.session` の鍵を [`Keyring::import_vault_key`] で戻すため。ADR 0014 の 5）。
     pub fn vault_only() -> Keyring {
         Self {

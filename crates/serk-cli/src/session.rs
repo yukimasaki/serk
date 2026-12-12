@@ -20,6 +20,10 @@ use std::io::IsTerminal as _;
 use anyhow::Context as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serk_core::account_encryption::{
+    AccountEncryptionBinding, AccountEncryptionSecret, verify_public_key,
+};
+use serk_core::local_transfer::{Scope, Subject};
 use serk_core::{FirstStage, MasterKdfParams, MasterKey, SecretKey, SymmetricKey};
 use zeroize::Zeroizing;
 
@@ -34,8 +38,8 @@ use crate::masterkdf::{self, Masters, WrapKey};
 use crate::prompt::Prompter;
 use crate::secret_key;
 use crate::state::{
-    Account, AgentConfig, Cache, Home, KdfCandidate, KdfDto, KnownMasterKdf, MasterKdfDto, Mode,
-    StoredVault,
+    Account, AccountEncryptionKey, AccountEncryptionState, AgentConfig, Cache, Home, KdfCandidate,
+    KdfDto, KnownMasterKdf, MasterKdfDto, Mode, StoredVault,
 };
 use crate::sync::SyncOutcome;
 
@@ -187,6 +191,44 @@ pub fn trust_creator_checkpoint(ctx: &Ctx, file: &std::path::Path) -> anyhow::Re
         "署名鍵一覧の確認値のアカウントが一致しません"
     );
     ctx.home.save_creator_pin(&pin, true)
+}
+
+/// 照合済みのローカルサービスから、サーバ・アカウント・Account Key の一致する控えを取得する。
+pub(crate) fn take_local_creator_checkpoint(
+    home: &Home,
+    account: &Account,
+    link: &mut Link,
+) -> anyhow::Result<()> {
+    let current = account.newest_known();
+    let (Some(account_id), Some(account_key_id)) = (&account.account_id, &current.account_key_id)
+    else {
+        return Ok(());
+    };
+    let scope = Scope {
+        origin: url::Url::parse(&account.server)?
+            .origin()
+            .ascii_serialization(),
+        account_id: account_id.clone(),
+        account_key_id: account_key_id.clone(),
+        subject: Subject::CreatorCheckpoint,
+    };
+    scope.validate()?;
+    let Some(pin) = link.creator_checkpoint(&scope, None)? else {
+        return Ok(());
+    };
+    pin.validate()?;
+    anyhow::ensure!(
+        pin.account_id == scope.account_id && pin.account_key_id == scope.account_key_id,
+        "署名鍵一覧の確認値のアカウントが一致しません"
+    );
+    if home.creator_pin()?.is_some_and(|old| {
+        old.account_id == pin.account_id
+            && old.account_key_id == pin.account_key_id
+            && old.version > pin.version
+    }) {
+        return Ok(());
+    }
+    home.save_creator_pin(&pin, true)
 }
 
 pub fn show_creator_checkpoint(ctx: &Ctx) -> anyhow::Result<()> {
@@ -990,7 +1032,7 @@ pub(crate) fn finish_login(
     kdf: KdfDto,
     first: FirstStage,
     sk: SecretKey,
-    agent: Option<(AgentConfig, Link)>,
+    mut agent: Option<(AgentConfig, Link)>,
     args: &LoginArgs,
 ) -> anyhow::Result<()> {
     let device = device_name(args.device_name.clone());
@@ -1061,6 +1103,10 @@ pub(crate) fn finish_login(
     // （`known-revisions.json`、巻き戻しを比べる基準）は残す。別のアカウントでログインするには
     // `serk purge` が要り、そのときに消える（ADR 0006 の 2.1）。
     ctx.home.save_cache(&Cache::default())?;
+    if let Some((_, link)) = agent.as_mut().filter(|(_, link)| link.is_service()) {
+        let current = ctx.home.account()?;
+        let _ = take_local_creator_checkpoint(&ctx.home, &current, link);
+    }
     let (cache, outcome) = sync_now_with(&ctx.home, &account, Some(&verify))?;
     drop(verify);
     let masters = Masters::derive(&first, &ctx.home.account()?)?;
@@ -1069,6 +1115,7 @@ pub(crate) fn finish_login(
     // 鍵導出のコストの切り替え（同期し直すことがある）を先に済ませ、承認の要約に出す Vault と、
     // 実際に鍵を預ける Vault を、同じキャッシュから取る。
     let (masters, cache) = upgrade_after_password(ctx, &first, state, cache, masters);
+    prepare_account_encryption_key_on_unlock(ctx, &first, &masters);
     let link = match agent {
         Some((_, mut link)) => {
             let un = link.unlock()?;
@@ -1113,6 +1160,124 @@ pub(crate) fn finish_login(
         cache.vaults.len(),
         outcome.changed_items
     );
+    Ok(())
+}
+
+fn prepare_account_encryption_key_on_unlock(ctx: &Ctx, first: &FirstStage, masters: &Masters) {
+    if ctx.no_sync {
+        return;
+    }
+    if let Err(err) = prepare_account_encryption_key(&ctx.home, first, masters) {
+        if err
+            .downcast_ref::<ApiError>()
+            .is_some_and(|err| err.status() == Some(404))
+        {
+            return;
+        }
+        // 従来の Vault の解錠を維持する。公開鍵の登録・利用では別途検証が必要。
+        eprintln!("警告: アカウントの公開鍵を確認できませんでした。");
+    }
+}
+
+fn prepare_account_encryption_key(
+    home: &Home,
+    first: &FirstStage,
+    masters: &Masters,
+) -> anyhow::Result<()> {
+    let account = home.account()?;
+    let current = account.newest_known();
+    if current.pending_account_key()?.is_some() {
+        return Ok(());
+    }
+    let (Some(account_id), Some(WrapKey::Account { id, key })) = (
+        account.account_id.as_deref(),
+        masters.wrap_key(current.generation)?,
+    ) else {
+        return Ok(());
+    };
+    with_api(home, &account, |api| {
+        let mut state = api.account_encryption()?;
+        if state.account_id != account_id {
+            return Err(ApiError::Malformed("account encryption identity"));
+        }
+        if state.key.is_none() {
+            let generation = state
+                .last_generation
+                .checked_add(1)
+                .filter(|generation| i64::try_from(*generation).is_ok())
+                .ok_or(ApiError::Malformed("account encryption generation"))?;
+            let key_id = serk_core::generate_key_id()
+                .map_err(|_| ApiError::Malformed("recipient key ID"))?;
+            let binding = AccountEncryptionBinding {
+                account_id,
+                key_id: &key_id,
+                generation,
+            };
+            let secret = AccountEncryptionSecret::generate()
+                .map_err(|_| ApiError::Malformed("account encryption key"))?;
+            let proposed = AccountEncryptionKey {
+                account_key_id: id.to_owned(),
+                key_id: key_id.clone(),
+                generation,
+                public_key: URL_SAFE_NO_PAD.encode(secret.public_key()),
+                wrapped_private_key: secret
+                    .seal(key, &binding)
+                    .map_err(|_| ApiError::Malformed("account encryption key"))?,
+                public_key_mac: secret
+                    .authenticate_public_key(key, &binding)
+                    .map_err(|_| ApiError::Malformed("account encryption key"))?,
+            };
+            drop(secret);
+            let auth_key = auth_key_b64(first).map_err(|_| ApiError::Malformed("auth key"))?;
+            state = match api.put_account_encryption(&proposed, &auth_key) {
+                Ok(result) if result.key.as_ref() == Some(&proposed) => result,
+                Ok(_) => return Err(ApiError::Malformed("account encryption key")),
+                Err(err)
+                    if err.status() == Some(409)
+                        && err.code() == Some("account_encryption_key_exists") =>
+                {
+                    api.account_encryption()?
+                }
+                Err(err) => return Err(err),
+            };
+            if state.last_generation != generation {
+                return Err(ApiError::Malformed("account encryption generation"));
+            }
+        }
+        verify_account_encryption_key(&state, account_id, id, key)
+    })?;
+    Ok(())
+}
+
+fn verify_account_encryption_key(
+    state: &AccountEncryptionState,
+    account_id: &str,
+    account_key_id: &str,
+    account_key: &serk_core::AccountKey,
+) -> Result<(), ApiError> {
+    let invalid = || ApiError::Malformed("account encryption key");
+    let key = state
+        .key
+        .as_ref()
+        .filter(|key| {
+            key.account_key_id == account_key_id && key.generation == state.last_generation
+        })
+        .filter(|_| state.account_id == account_id)
+        .ok_or_else(invalid)?;
+    let binding = AccountEncryptionBinding {
+        account_id,
+        key_id: &key.key_id,
+        generation: key.generation,
+    };
+    let public = URL_SAFE_NO_PAD
+        .decode(&key.public_key)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(invalid)?;
+    verify_public_key(account_key, &binding, &public, &key.public_key_mac)
+        .map_err(|_| invalid())?;
+    AccountEncryptionSecret::open(account_key, &binding, &key.wrapped_private_key, &public)
+        .map_err(|_| invalid())?;
     Ok(())
 }
 
@@ -2070,6 +2235,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                 take_deferred(ctx, &first, state.as_ref())?;
             }
             let (masters, _) = upgrade_after_password(ctx, &first, state, cache, masters);
+            prepare_account_encryption_key_on_unlock(ctx, &first, &masters);
             drop(first);
             keyring_unlock(&account, &masters, &sk, timeout)?;
             println!(
@@ -2129,7 +2295,10 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                         (Masters::derive(&first, &latest)?, ctx.home.load_cache()?)
                     }
                 } else {
-                    upgrade_after_password(ctx, &first, state, cache, masters)
+                    let (masters, cache) =
+                        upgrade_after_password(ctx, &first, state, cache, masters);
+                    prepare_account_encryption_key_on_unlock(ctx, &first, &masters);
+                    (masters, cache)
                 };
                 drop(first);
                 let mut account = ctx.home.account()?;
@@ -2336,7 +2505,7 @@ fn second_factor_error(e: ApiError) -> anyhow::Error {
 
 /// 問い合わせのあいだ待つ（テストでは差し替える）。
 #[cfg(not(test))]
-fn pause(d: std::time::Duration) {
+pub(crate) fn pause(d: std::time::Duration) {
     std::thread::sleep(d);
 }
 
@@ -2348,13 +2517,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn pause(d: std::time::Duration) {
+pub(crate) fn pause(d: std::time::Duration) {
     PAUSE.with(|p| (p.borrow_mut())(d));
 }
 
 /// 承認の画面をブラウザで開く（開けなければ何もしない。URL は表示してある）。
 #[cfg(not(test))]
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     use std::process::{Command, Stdio};
     let mut cmd = if cfg!(target_os = "macos") {
         Command::new("open")
@@ -2373,7 +2542,7 @@ fn open_browser(url: &str) {
 }
 
 #[cfg(test)]
-fn open_browser(_url: &str) {}
+pub(crate) fn open_browser(_url: &str) {}
 
 /// サーバにログインし直して資格を確かめ、新しいセッションに入れ替える。
 fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyhow::Result<()> {

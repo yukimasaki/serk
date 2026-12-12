@@ -110,6 +110,7 @@ pub enum ApprovalKind {
     ExtensionUnlock,
     /// アカウントの署名鍵を新規作成。
     CreatorEnrollment,
+    LocalTransfer,
 }
 
 impl ApprovalKind {
@@ -224,6 +225,13 @@ impl Subject {
             extension_vaults: None,
             unlock_agent: None,
             creator_account_id: None,
+        }
+    }
+
+    pub fn local_transfer(kind: &str, binding: &[u8]) -> Self {
+        Self {
+            payload_sha256: Some(payload_digest(kind, binding)),
+            ..Self::empty(ApprovalKind::LocalTransfer)
         }
     }
 

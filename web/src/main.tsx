@@ -1,6 +1,8 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { CREATOR_CHECKPOINT_PATH } from "./lib/creatorCheckpointTransfer";
+import { CreatorCheckpointSetup } from "./ui/CreatorCheckpointSetup";
 import { FORGOT_PASSWORD_PATH } from "./lib/forgotPassword";
 import { LOGIN_APPROVAL_PATH, takeCodeFromFragment } from "./lib/loginApproval";
 import { LoginApproval } from "./ui/LoginApproval";
@@ -18,9 +20,15 @@ const initialCode = approval ? takeCodeFromFragment() : "";
 const cli = new URLSearchParams(window.location.search).get("flow") === "cli";
 
 const forgot = window.location.pathname === FORGOT_PASSWORD_PATH;
+const checkpoint = window.location.pathname === CREATOR_CHECKPOINT_PATH;
+const checkpointRequestId = checkpoint ? new URLSearchParams(window.location.hash.slice(1)).get("request") : null;
+if (checkpoint && window.location.hash) {
+  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+}
 
 createRoot(root).render(
   <StrictMode>
-    {approval ? <LoginApproval initialCode={initialCode} cli={cli} /> : <App forgot={forgot} />}
+    {approval ? <LoginApproval initialCode={initialCode} cli={cli} /> :
+      checkpoint ? <CreatorCheckpointSetup requestId={checkpointRequestId} /> : <App forgot={forgot} />}
   </StrictMode>,
 );

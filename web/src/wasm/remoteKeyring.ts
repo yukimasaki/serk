@@ -1,4 +1,4 @@
-import type { CreatorRegistry, CreatorRegistryPin } from "../api/client";
+import type { AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin } from "../api/client";
 import type { PublicVaultRecipient } from "./publicVaultWrap";
 /**
  * 鍵束（`Keyring`）を Web Worker の中に置き、画面のスレッドからは呼び出しを送るだけにする。
@@ -212,6 +212,26 @@ export class RemoteKeyring {
     void this.client.call("free", this.handle, []).catch(() => undefined);
   }
 
+  prepareLocalPairing(origin: string, accountId: string): Promise<{ code: string; sealed: string }> {
+    return this.call("prepare_local_pairing", [origin, accountId]);
+  }
+
+  resumeLocalPairing(origin: string, accountId: string, sealed: string): Promise<string> {
+    return this.call("resume_local_pairing", [origin, accountId, sealed]);
+  }
+
+  verifyLocalPairing(origin: string, accountId: string, sealed: string, receipt: string): Promise<void> {
+    return this.call("verify_local_pairing", [origin, accountId, sealed, receipt]);
+  }
+
+  verifyLocalOffer(offer: string, expected: string, sealed: string): Promise<void> {
+    return this.call("verify_local_offer", [offer, expected, sealed, Date.now()]);
+  }
+
+  sealLocalCheckpoint(offer: string, expected: string, sealed: string, checkpoint: string): Promise<string> {
+    return this.call("seal_local_checkpoint", [offer, expected, sealed, checkpoint, Date.now()]);
+  }
+
   /** Auth Key を一度だけ取り出す。 */
   takeAuthKey(): Promise<Uint8Array> {
     return this.call("take_auth_key");
@@ -328,6 +348,14 @@ export class RemoteKeyring {
     vaultId: string, keyEpoch: number, wrappedKey: string, accountKeyId: string | null = null,
   ): Promise<boolean> {
     return this.call("open_vault", [vaultId, keyEpoch, wrappedKey, accountKeyId]);
+  }
+
+  createAccountEncryptionKey(accountId: string, accountKeyId: string, generation: number): Promise<AccountEncryptionKey> {
+    return this.call("create_account_encryption_key", [accountId, accountKeyId, generation]);
+  }
+
+  verifyAccountEncryptionKey(accountId: string, key: AccountEncryptionKey): Promise<boolean> {
+    return this.call("verify_account_encryption_key", [accountId, key]);
   }
 
   verifyCreatorRegistry(accountId: string, registry: CreatorRegistry, pin: CreatorRegistryPin): Promise<string | null> {

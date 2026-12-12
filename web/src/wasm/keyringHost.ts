@@ -6,8 +6,9 @@
  * Vault Key を開けたかどうかだけ。受け取ったパスワード・Secret Key・平文のバイト列は、使い終わったら
  * ゼロで埋める。
  */
-import { KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, loadWasm } from "./index";
-import type { CreatorRegistry, CreatorRegistryPin } from "../api/client";
+import { AccountEncryptionBinding, generate_key_id, KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, loadWasm } from "./index";
+import { fromBase64Url, readJsonAndWipe, toBase64Url } from "../lib/encoding";
+import type { AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin } from "../api/client";
 import { openPublicVault, type PublicVaultRecipient } from "./publicVaultWrap";
 
 export type KeyringRequest = { id: number; op: string; handle?: number; args: unknown[] };
@@ -166,6 +167,32 @@ export class KeyringHost {
 
     const keyring = this.keyring(handle);
     switch (op) {
+      case "prepare_local_pairing": {
+        const [origin, accountId] = args as [string, string];
+        const [code, sealed] = readJsonAndWipe<[string, string]>(this.keyring(handle).prepare_local_pairing(origin, accountId));
+        return { code, sealed };
+      }
+      case "resume_local_pairing": {
+        const [origin, accountId, sealed] = args as [string, string, string];
+        const value = this.keyring(handle).resume_local_pairing(origin, accountId, sealed);
+        try {
+          return new TextDecoder().decode(value);
+        } finally {
+          value.fill(0);
+        }
+      }
+      case "verify_local_pairing": {
+        const [origin, accountId, sealed, receipt] = args as [string, string, string, string];
+        return this.keyring(handle).verify_local_pairing(origin, accountId, sealed, receipt);
+      }
+      case "verify_local_offer": {
+        const [offer, expected, sealed, now] = args as [string, string, string, number];
+        return this.keyring(handle).verify_local_offer(offer, expected, sealed, BigInt(now));
+      }
+      case "seal_local_checkpoint": {
+        const [offer, expected, sealed, checkpoint, now] = args as [string, string, string, string, number];
+        return this.keyring(handle).seal_local_checkpoint(offer, expected, sealed, checkpoint, BigInt(now));
+      }
       case "take_auth_key":
         return keyring.take_auth_key();
       case "open_vault": {
@@ -190,6 +217,44 @@ export class KeyringHost {
           return true;
         } catch {
           return false;
+        }
+      }
+      case "create_account_encryption_key": {
+        const [accountId, accountKeyId, generation] = args as [string, string, number];
+        if (keyring.account_key_id() !== accountKeyId) throw new Error("Account Key ID が一致しません");
+        const keyId = generate_key_id();
+        const binding = new AccountEncryptionBinding(accountId, keyId, BigInt(generation));
+        try {
+          const record = keyring.create_account_encryption_key(binding);
+          try {
+            return {
+              account_key_id: accountKeyId,
+              key_id: keyId,
+              generation,
+              public_key: toBase64Url(record.public_key),
+              wrapped_private_key: record.wrapped_private_key,
+              public_key_mac: record.public_key_mac,
+            } satisfies AccountEncryptionKey;
+          } finally {
+            record.free();
+          }
+        } finally {
+          binding.free();
+        }
+      }
+      case "verify_account_encryption_key": {
+        const [accountId, key] = args as [string, AccountEncryptionKey];
+        if (keyring.account_key_id() !== key.account_key_id) return false;
+        const binding = new AccountEncryptionBinding(accountId, key.key_id, BigInt(key.generation));
+        try {
+          const publicKey = fromBase64Url(key.public_key);
+          keyring.verify_account_encryption_public_key(binding, publicKey, key.public_key_mac);
+          keyring.verify_account_encryption_keypair(binding, publicKey, key.wrapped_private_key);
+          return true;
+        } catch {
+          return false;
+        } finally {
+          binding.free();
         }
       }
       case "verify_creator_registry": {
