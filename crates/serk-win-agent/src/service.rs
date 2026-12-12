@@ -25,6 +25,7 @@
 //!   提示し、ほかは今回のみの許可だけを提示する（ADR 0011 の 3）
 
 mod local_transfer;
+mod vault_creation;
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -35,7 +36,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 use serk_core::creator::CreatorRegistryPin;
+use serk_core::creator::CreatorSigningKey;
 use serk_core::local_transfer::{Scope, Subject as TransferSubject};
+use serk_core::vault_creation::{CreatorServiceAccount, CreatorSetup};
 use serk_core::{Envelope, SymmetricKey};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -118,6 +121,31 @@ pub trait Platform: Send + Sync {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
             "署名鍵の登録はサービスモードで行います",
+        ))
+    }
+
+    fn creator_signing_key(
+        &self,
+        _account_id: &str,
+    ) -> Result<(CreatorSigningKey, String), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "署名鍵はサービスモードで使います",
+        ))
+    }
+    fn load_creator_setup(
+        &self,
+        _account: &CreatorServiceAccount,
+    ) -> Result<Option<CreatorSetup>, PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "Vault の作成にはサービスモードが必要です",
+        ))
+    }
+    fn save_creator_setup(&self, _setup: &CreatorSetup) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "Vault の作成にはサービスモードが必要です",
         ))
     }
 
@@ -256,6 +284,7 @@ pub struct Service<P> {
     /// メモリに載せ終えるまでを排他にする。`prompt_lock` を持ったまま取ってよいが、逆はしない。
     sealed_lock: Mutex<()>,
     creator_lock: Mutex<()>,
+    vault_drafts: Mutex<vault_creation::Drafts>,
     /// 起動時に読んだ `policy.json` の中身（無ければ `None`）。MAC の対象。
     policy_bytes: Option<Vec<u8>>,
     platform: P,
@@ -335,6 +364,7 @@ impl<P: Platform> Service<P> {
             prompt_lock: Mutex::new(()),
             sealed_lock: Mutex::new(()),
             creator_lock: Mutex::new(()),
+            vault_drafts: Mutex::default(),
             policy_bytes,
             platform,
             clock,
@@ -387,6 +417,7 @@ impl<P: Platform> Service<P> {
     /// `lock` では捨てない。ロックの世代番号が変わるので、保留中の要求に付けた署名は `locked` で
     /// 断られる（捨てると、理由の分からない `denied` になる）。
     fn drop_pending(&self) {
+        lock_ignoring_poison(&self.vault_drafts).clear();
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).clear();
             lock_ignoring_poison(&s.local_transfers).clear();
@@ -528,7 +559,11 @@ impl<P: Platform> Service<P> {
     /// 期限を過ぎていればロックしてゼロ化する。定期的に呼ぶ。いまロックしたなら真。
     pub fn tick(&self) -> bool {
         let now = self.now();
-        let locked = self.core().tick(now);
+        let (locked, generation) = {
+            let mut core = self.core();
+            (core.tick(now), core.generation(now).ok())
+        };
+        self.expire_vault_drafts(now, generation);
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).purge(now);
             let mut transfers = lock_ignoring_poison(&s.local_transfers);
@@ -559,6 +594,9 @@ impl<P: Platform> Service<P> {
     pub fn handle(&self, req: Request, conn: &ConnectionInfo) -> (Response, Control) {
         let id = req.id;
         let proof = req.approval.as_ref();
+        let now = self.now();
+        let generation = self.core().generation(now).ok();
+        self.expire_vault_drafts(now, generation);
         if proof.is_some() && self.signed().is_none() {
             // user モードは署名での承認を受け付けない（v1 の解釈でも断っている）
             return (
@@ -587,6 +625,27 @@ impl<P: Platform> Service<P> {
                     "pipe_client_pid": conn.pipe_client_pid,
                 }),
             ),
+            Command::CreatorSetup { account } => self.creator_setup(id, &account),
+            Command::RegisterVaultCreator { setup } => {
+                self.register_vault_creator(id, &setup, proof)
+            }
+            Command::BeginVaultCreation {
+                request,
+                resume_existing,
+            } => self.begin_vault_creation(id, &request, resume_existing, conn, proof),
+            Command::CommitVaultCreation {
+                account,
+                draft,
+                server_generation,
+                receipt,
+            } => {
+                self.commit_vault_creation(id, &account, &draft, server_generation, &receipt, conn)
+            }
+            Command::CreatedVaultMetadata {
+                key_id,
+                envelope,
+                ctx,
+            } => self.read_created_vault_metadata(id, conn, key_id, &envelope, ctx, proof),
             Command::CreatorEnrollment { account_id, nonce } => {
                 self.creator_enrollment(id, &account_id, &nonce, proof)
             }
@@ -618,6 +677,7 @@ impl<P: Platform> Service<P> {
             Command::Lock => {
                 // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
                 let was = self.core().lock();
+                lock_ignoring_poison(&self.vault_drafts).clear();
                 if let Some(signed) = self.signed() {
                     lock_ignoring_poison(&signed.local_transfers).clear();
                 }
@@ -1374,6 +1434,7 @@ impl<P: Platform> Service<P> {
                 ApprovalKind::Policy,
                 ApprovalKind::ExtensionUnlock,
                 ApprovalKind::CreatorEnrollment,
+                ApprovalKind::VaultCreation,
             ] {
                 pending.discard_kind(kind);
             }
@@ -2116,6 +2177,7 @@ mod tests {
     #[derive(Default)]
     struct MockState {
         creators: std::collections::BTreeMap<String, serk_core::creator::CreatorSigningKey>,
+        creator_setups: Vec<CreatorSetup>,
         checkpoints: std::collections::BTreeMap<(String, String, String), CreatorRegistryPin>,
         approvals: Vec<Approval>,
         prompts: Vec<PromptText>,
@@ -2163,6 +2225,41 @@ mod tests {
             }
             Ok(self.luk.clone())
         }
+        fn creator_signing_key(
+            &self,
+            account_id: &str,
+        ) -> Result<(CreatorSigningKey, String), PlatformError> {
+            let state = self.st();
+            let key = state
+                .creators
+                .get(account_id)
+                .ok_or_else(|| PlatformError::new(ErrorCode::NotFound, "署名鍵がありません"))?;
+            Ok((
+                CreatorSigningKey::from_slice(key.seed()).unwrap(),
+                "0123456789abcdef0123456789abcdef".into(),
+            ))
+        }
+
+        fn load_creator_setup(
+            &self,
+            account: &CreatorServiceAccount,
+        ) -> Result<Option<CreatorSetup>, PlatformError> {
+            Ok(self
+                .st()
+                .creator_setups
+                .iter()
+                .find(|setup| setup.service_account() == *account)
+                .cloned())
+        }
+
+        fn save_creator_setup(&self, setup: &CreatorSetup) -> Result<(), PlatformError> {
+            self.st()
+                .creator_setups
+                .retain(|old| old.service_account() != setup.service_account());
+            self.st().creator_setups.push(setup.clone());
+            Ok(())
+        }
+
         fn creator_enrollment(
             &self,
             account_id: &str,
@@ -3685,6 +3782,204 @@ mod tests {
         pin.account_id = scope.account_id.clone();
         install(&scope, &pin).unwrap();
         assert_eq!(load(&scope), json!(pin));
+    }
+
+    #[test]
+    fn vault_creation_requires_single_approval_and_keeps_the_key_pending_until_commit() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use serk_core::account_encryption::{
+            AccountEncryptionBinding, AccountEncryptionSecret, PublicVaultKeyBinding,
+        };
+        use serk_core::creator::{CreatorRegistry, CreatorSigner, SignedVaultWrap};
+        use serk_core::vault_creation::{CreatedVault, VaultReceiptKey, VaultRecipient};
+        let signed = Signed::with_unlock_timeout(60);
+        signed.unlock();
+        let account_id = URL_SAFE_NO_PAD.encode([2; 16]);
+        let account_key_id = "11".repeat(16);
+        let key_id = "22".repeat(16);
+        let account_key = serk_core::AccountKey::from_bytes([3; 32]);
+        let enrolled = signed
+            .mock
+            .creator_enrollment(&account_id, &[0; 32], true)
+            .unwrap();
+        let mut registry = CreatorRegistry {
+            account_id: account_id.clone(),
+            account_key_id: account_key_id.clone(),
+            version: 1,
+            signers: vec![CreatorSigner {
+                service_id: enrolled.service_id,
+                signer_id: enrolled.signer_id.clone(),
+                public_key: enrolled.public_key,
+                revoked: false,
+            }],
+            mac: String::new(),
+        };
+        let checkpoint = registry.authenticate(&account_key).unwrap();
+        let recipient = AccountEncryptionSecret::generate().unwrap();
+        let server_key = VaultReceiptKey::derive(&[9; 32]).unwrap();
+        let setup = CreatorSetup {
+            scope: Scope {
+                origin: "https://example.com".into(),
+                account_id: account_id.clone(),
+                account_key_id: account_key_id.clone(),
+                subject: TransferSubject::CreatorCheckpoint,
+            },
+            account_tag: "001122334455".into(),
+            recipient: VaultRecipient {
+                key_id: key_id.clone(),
+                generation: 2,
+                public_key: URL_SAFE_NO_PAD.encode(recipient.public_key()),
+            },
+            checkpoint: checkpoint.clone(),
+            signer_id: enrolled.signer_id,
+            receipt_public_key: server_key.public_key(),
+        };
+        let register =
+            json!({"v": 2, "cmd": "register_vault_creator", "creator_setup": setup}).to_string();
+        assert_eq!(signed.challenge(&register).choices, [CHOICE_ONCE]);
+        assert_eq!(
+            signed.approved(&register, key(), CHOICE_ONCE)["result"]["registered"],
+            true
+        );
+        let mut old = setup.clone();
+        old.recipient.generation = 1;
+        assert_eq!(
+            code(&signed.send(
+                &json!({"v":2, "cmd":"register_vault_creator", "creator_setup": old}).to_string()
+            )),
+            "bad_request"
+        );
+
+        let begin = json!({"v":2, "cmd":"begin_vault_creation", "vault_creation":{
+            "setup":setup, "id":"new-vault", "name":"Development", "description":"private description"
+        }});
+        let challenge = signed.challenge(&begin.to_string());
+        assert_eq!(challenge.choices, [CHOICE_ONCE]);
+        let mut changed = begin.clone();
+        changed["vault_creation"]["name"] = json!("Replacement");
+        assert_ne!(
+            signed.send(&with_proof(
+                &changed.to_string(),
+                &challenge,
+                key(),
+                CHOICE_ONCE
+            ))["ok"],
+            true
+        );
+        let response = signed.approved(&begin.to_string(), key(), CHOICE_ONCE);
+        assert!(!response.to_string().contains("private description"));
+        let draft: CreatedVault = serde_json::from_value(response["result"].clone()).unwrap();
+        assert_eq!(
+            signed.send(&begin.to_string())["result"],
+            response["result"]
+        );
+        let vault_binding = PublicVaultKeyBinding {
+            recipient: AccountEncryptionBinding {
+                account_id: &account_id,
+                key_id: &key_id,
+                generation: 2,
+            },
+            vault_id: "new-vault",
+            key_epoch: 1,
+        };
+        let wrapped = SignedVaultWrap::parse(&draft.wrapped_key).unwrap();
+        registry
+            .verify(&account_key, &account_id, &account_key_id, &checkpoint)
+            .unwrap()
+            .verify_vault_wrap(&account_key_id, &vault_binding, &wrapped)
+            .unwrap();
+        let plain = recipient
+            .open_vault_key(wrapped.wrapped, &vault_binding)
+            .unwrap();
+        assert!(
+            !response
+                .to_string()
+                .contains(&URL_SAFE_NO_PAD.encode(plain.as_bytes()))
+        );
+        let stored_key =
+            serk_core::local_transfer::created_vault_key_id(&setup.account_tag, "new-vault", 42, 1);
+        let query = json!({"v":2, "cmd":"created_vault_metadata", "key_id":stored_key, "envelope":draft.encrypted_metadata});
+        assert_eq!(code(&signed.send(&query.to_string())), "not_found");
+        let receipt = server_key.issue(&account_id, 42, &draft).unwrap();
+        let commit = json!({"v":2, "cmd":"commit_vault_creation", "creator_account":setup.service_account(), "created_vault":draft, "server_generation":42, "vault_receipt":receipt});
+        let mut forged = commit.clone();
+        forged["vault_receipt"] = json!(
+            VaultReceiptKey::derive(&[7; 32])
+                .unwrap()
+                .issue(&account_id, 42, &draft)
+                .unwrap()
+        );
+        assert_eq!(code(&signed.send(&forged.to_string())), "bad_request");
+        assert_eq!(code(&signed.send(&query.to_string())), "not_found");
+        let mut substituted = commit.clone();
+        substituted["created_vault"]["wrapped_key"] = json!("different");
+        assert_eq!(code(&signed.send(&substituted.to_string())), "bad_request");
+        let by_other_peer = |value: &Value| {
+            let (response, _) = signed.svc.handle_line(
+                value.to_string().as_bytes(),
+                &ConnectionInfo {
+                    pipe_client_pid: 11,
+                },
+            );
+            serde_json::from_slice::<Value>(&response.to_line_version(2)).unwrap()
+        };
+        assert_eq!(code(&by_other_peer(&commit)), "bad_request");
+        assert_eq!(code(&by_other_peer(&begin)), "approval_required");
+        assert_eq!(code(&signed.send(&query.to_string())), "not_found");
+        assert_eq!(signed.send(&commit.to_string())["result"]["stored"], true);
+        assert_eq!(signed.send(&commit.to_string())["result"]["stored"], true);
+        assert_eq!(
+            signed.send(&query.to_string())["result"]["name"],
+            "Development"
+        );
+        let item = signed.send(
+            &json!({
+                "v":2, "cmd":"encrypt", "key_id":stored_key, "item_id":"new-item", "revision":1,
+                "plaintext": B64.encode(b"imported data")
+            })
+            .to_string(),
+        );
+        let envelope = item["result"]["envelope"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let opened =
+            serk_core::decrypt(&plain, &envelope, &Aad::item("new-vault", "new-item", 1)).unwrap();
+        assert_eq!(opened.as_bytes(), b"imported data");
+        let mut restricted = PolicyConfig::default();
+        restricted.default_vault.require_prompt_every_time = true;
+        signed
+            .svc
+            .core()
+            .replace_config(signed.svc.now(), restricted);
+        assert_eq!(signed.challenge(&query.to_string()).choices, [CHOICE_ONCE]);
+        assert_eq!(
+            signed.approved(&query.to_string(), key(), CHOICE_ONCE)["result"]["name"],
+            "Development"
+        );
+        assert!(
+            signed
+                .mock
+                .st()
+                .sealed
+                .as_ref()
+                .unwrap()
+                .keys
+                .contains_key(&stored_key)
+        );
+        let mut next = begin;
+        next["vault_creation"]["id"] = json!("another-vault");
+        assert_eq!(
+            signed.approved(&next.to_string(), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        assert!(lock_ignoring_poison(&signed.svc.vault_drafts).contains_key("another-vault"));
+        signed.advance(61);
+        // ほかの要求が先に期限切れを検出しても、定期処理は保留鍵を捨てる。
+        assert!(signed.svc.core().generation(signed.svc.now()).is_err());
+        assert!(!signed.svc.tick());
+        assert!(lock_ignoring_poison(&signed.svc.vault_drafts).is_empty());
     }
 
     #[test]

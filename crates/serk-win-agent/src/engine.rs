@@ -989,6 +989,21 @@ impl AgentCore {
         self.forget(now, generation, &KeySelector::Ids(ids.to_vec()), save)
     }
 
+    /// 作成済みの Vault のメタデータを、Vault 専用の AAD で開く。
+    pub fn created_vault_metadata(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        vault_id: &str,
+        envelope: &str,
+    ) -> Result<serk_core::VaultMetadata, EngineError> {
+        let entry = self.key_in(now, generation, key_id, vault_id)?;
+        let envelope: Envelope = envelope.parse().map_err(|_| EngineError::Crypto)?;
+        serk_core::decrypt_vault_metadata(&entry.key, &entry.vault_id, &envelope)
+            .map_err(|_| EngineError::Crypto)
+    }
+
     /// 預かった Vault 鍵で 1 つのエンベロープを復号する（承認は済んでいること）。
     #[allow(clippy::too_many_arguments)]
     pub fn decrypt(

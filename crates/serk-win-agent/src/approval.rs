@@ -111,6 +111,7 @@ pub enum ApprovalKind {
     /// アカウントの署名鍵を新規作成。
     CreatorEnrollment,
     LocalTransfer,
+    VaultCreation,
 }
 
 impl ApprovalKind {
@@ -225,6 +226,13 @@ impl Subject {
             extension_vaults: None,
             unlock_agent: None,
             creator_account_id: None,
+        }
+    }
+
+    pub fn vault_creation(operation: &str, binding: &[u8]) -> Self {
+        Self {
+            payload_sha256: Some(payload_digest(operation, binding)),
+            ..Self::empty(ApprovalKind::VaultCreation)
         }
     }
 

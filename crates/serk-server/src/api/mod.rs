@@ -175,7 +175,15 @@ pub fn router() -> Router<AppState> {
             "/auth/sessions/{session_id}",
             axum::routing::delete(auth::revoke_session),
         )
+        .route(
+            "/account/vault-creation",
+            get(vaults::creation_capabilities),
+        )
         .route("/vaults", get(vaults::list).post(vaults::create))
+        .route(
+            "/vaults/{vault_id}/creation-receipt",
+            get(vaults::creation_receipt),
+        )
         .route(
             "/vaults/{vault_id}",
             get(vaults::get_one)

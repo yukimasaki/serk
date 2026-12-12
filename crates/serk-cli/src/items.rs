@@ -444,7 +444,11 @@ pub fn vault_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
 }
 
 /// Vault の名前が、ほかの Vault（`except` を除く）と重ならないか。
-fn ensure_vault_name_free(store: &Store, name: &str, except: Option<&str>) -> anyhow::Result<()> {
+pub(crate) fn ensure_vault_name_free(
+    store: &Store,
+    name: &str,
+    except: Option<&str>,
+) -> anyhow::Result<()> {
     for v in store.cache.vaults.values() {
         if Some(v.id.as_str()) == except {
             continue;
@@ -466,6 +470,16 @@ pub fn vault_create(
 ) -> anyhow::Result<()> {
     crate::uri::validate_segment(crate::uri::Segment::Vault, name)
         .map_err(|e| anyhow::anyhow!("Vault の名前: {e}"))?;
+    let _creation_guard = ctx.home.lock_vault_creation()?;
+    if crate::vault_creation::create_if_supported(
+        ctx,
+        &ctx.home.account()?,
+        name,
+        description,
+        sensitive,
+    )? {
+        return Ok(());
+    }
     let (mut account, store) = open_for_write(ctx)?;
     ensure_vault_name_free(&store, name, None)?;
     let id = new_id()?;
