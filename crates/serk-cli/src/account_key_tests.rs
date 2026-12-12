@@ -1078,3 +1078,131 @@ fn unlock_and_login_fetch_the_master_kdf_once() {
     session::login(&b, args(&f.server.url)).unwrap();
     assert_eq!(calls() - before, 1, "ログイン");
 }
+
+#[test]
+fn cli_sync_and_offline_open_validate_public_vault_wraps() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serk_core::account_encryption::{
+        AccountEncryptionBinding, AccountEncryptionSecret, PublicVaultKeyBinding, wrap_vault_key,
+    };
+
+    let mut f = Fixture::new(Mode::Keyring);
+    let legacy = f.create_vault("legacy");
+    let public = f.create_vault("public");
+    let (item_id, _) = f.create_item(&public, "public item");
+    let before = f.home.load_cache().unwrap();
+    let vault_key =
+        crate::keys::unwrap_vault_key_unchecked(&f.master, &before.vaults[&public]).unwrap();
+    f.enable_key_hierarchy_v2(TARGET);
+    let keys = f.switch_to_v2(TARGET);
+    account::track_account_id(&f.home, false).unwrap();
+    let account = f.home.account().unwrap();
+    let account_id = account.account_id.as_deref().unwrap();
+    let recipient_id = serk_core::generate_key_id().unwrap();
+    let binding = AccountEncryptionBinding {
+        account_id,
+        key_id: &recipient_id,
+        generation: 1,
+    };
+    let secret = AccountEncryptionSecret::generate().unwrap();
+    let public_key = secret.public_key();
+    let sealed = secret.seal(&keys.account_key, &binding).unwrap();
+    let mac = secret
+        .authenticate_public_key(&keys.account_key, &binding)
+        .unwrap();
+    f.server
+        .exec("UPDATE users SET account_encryption_generation = 1", &[]);
+    f.server.exec(
+        "INSERT INTO account_encryption_keys
+         (user_id, account_key_id, key_id, generation, public_key, wrapped_private_key, public_key_mac)
+         SELECT id, ?, ?, 1, ?, ?, ? FROM users",
+        &[&keys.account_key_id, &recipient_id, &URL_SAFE_NO_PAD.encode(public_key), &sealed, &mac],
+    );
+    let wrapped_key = wrap_vault_key(
+        &public_key,
+        &vault_key,
+        &PublicVaultKeyBinding {
+            recipient: binding,
+            vault_id: &public,
+            key_epoch: 1,
+        },
+    )
+    .unwrap();
+    f.server.exec(
+        "UPDATE vaults SET wrapped_key = ?, key_wrap_kind = 'hpke', recipient_key_id = ?,
+            recipient_key_generation = 1, sync_cursor = (SELECT sync_seq + 1 FROM users)
+         WHERE id = ?",
+        &[&wrapped_key, &recipient_id, &public],
+    );
+    f.server
+        .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+
+    session::sync_now(&f.home, &account).unwrap();
+    let cache = f.home.load_cache().unwrap();
+    let synced = f.home.account().unwrap();
+    let load = |a: &Account| Masters::derive(&first_stage(&f, a), a).unwrap();
+    let mut local = crate::keys::Keys::Local(crate::keys::LocalKeys::from_masters(load(&synced)));
+    assert_eq!(
+        local.vault_name(&cache.vaults[&legacy]).unwrap().as_deref(),
+        Some("legacy")
+    );
+    let vault = &cache.vaults[&public];
+    let item = cache.item(&public, &item_id).unwrap();
+    assert_eq!(
+        local
+            .decrypt_item(
+                vault,
+                &item_id,
+                u64::try_from(item.revision).unwrap(),
+                &item.encrypted_payload
+            )
+            .unwrap()
+            .title,
+        "public item"
+    );
+
+    let mut stale = vault.clone();
+    stale.wrapping.recipient_key_generation = Some(2);
+    assert!(local.vault_name(&stale).is_err());
+    assert!(!crate::state::StoredVault::of(vault).same_key(&stale));
+
+    let mut wrong = cache.clone();
+    wrong.account_encryption.as_mut().unwrap().account_id = "other-account".to_owned();
+    wrong.attach_account_encryption();
+    assert!(crate::keys::open_vault_key_any(None, &load(&synced), &wrong.vaults[&public]).is_err());
+    let mut wrong = cache.clone();
+    wrong
+        .account_encryption
+        .as_mut()
+        .unwrap()
+        .key
+        .as_mut()
+        .unwrap()
+        .public_key_mac = "wrong-mac".into();
+    wrong.attach_account_encryption();
+    assert!(crate::keys::open_vault_key_any(None, &load(&synced), &wrong.vaults[&public]).is_err());
+
+    f.server.exec(
+        "UPDATE vaults SET recipient_key_generation = 2, sync_cursor = (SELECT sync_seq + 1 FROM users)
+         WHERE id = ?",
+        &[&public],
+    );
+    f.server
+        .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+    assert!(session::sync_now(&f.home, &synced).is_err());
+    assert_eq!(f.home.load_cache().unwrap(), cache);
+
+    // Vault 側の受取先が同じなら、公開鍵レコードを取得できないときにも、手元の控えで同期できる。
+    f.server.exec(
+        "UPDATE vaults SET recipient_key_generation = 1 WHERE id = ?",
+        &[&public],
+    );
+    f.server.exec("DELETE FROM account_encryption_keys", &[]);
+    let (updated, _) = session::sync_now(&f.home, &synced).unwrap();
+    assert_eq!(updated.account_encryption, cache.account_encryption);
+    assert_eq!(
+        crate::keys::open_vault_key_any(None, &load(&synced), &updated.vaults[&public]).unwrap(),
+        vault_key
+    );
+}

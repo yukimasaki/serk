@@ -30,6 +30,7 @@ import {
   type ServerItem,
   type ServerVault,
   type SyncPage,
+  type AccountEncryptionState,
   type VaultRewrap,
   type WrapBinding,
 } from "../api/client";
@@ -100,6 +101,7 @@ import {
 import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
 import { RotationBatcher } from "./rotationBatch";
 import { searchableText } from "./search";
+import { isSymmetricVaultWrap, publicVaultRecipient } from "../wasm/publicVaultWrap";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "./types";
 
 export type VaultEntry = {
@@ -290,8 +292,14 @@ function itemKey(vaultId: string, itemId: string): string {
  * Vault Key を開き直すか。ラップ済み鍵が変わったときに加え、鍵の世代だけが変わったときも開き直す。
  * 世代はラップ済み鍵の AAD に入っているので、開き直して確かめてから確認済みとして残す（ADR 0013）。
  */
+function sameVaultKey(a: ServerVault, b: ServerVault): boolean {
+  return a.generation === b.generation && a.key_epoch === b.key_epoch && a.wrapped_key === b.wrapped_key
+    && a.account_key_id === b.account_key_id && a.key_wrap_kind === b.key_wrap_kind
+    && a.recipient_key_id === b.recipient_key_id && a.recipient_key_generation === b.recipient_key_generation;
+}
+
 function keyChangedFrom(prev: { server: ServerVault } | undefined, v: ServerVault): boolean {
-  return !prev || prev.server.wrapped_key !== v.wrapped_key || prev.server.key_epoch !== v.key_epoch;
+  return !prev || !sameVaultKey(prev.server, v);
 }
 
 function isRollback(known: Known | undefined, next: ServerItem): boolean {
@@ -1059,7 +1067,8 @@ export class VaultSession {
    * Worker の鍵束が今持っている Vault Key の、ラップ済み鍵と鍵の世代（`gateVault` だけが書き換える）。
    * 開いてある鍵を使い回すのは、これと同じラップ済み鍵・世代のときだけ。
    */
-  private openedAs = new Map<string, { keyEpoch: number; wrappedKey: string }>();
+  private openedAs = new Map<string, ServerVault>();
+  private accountEncryption: AccountEncryptionState | null = null;
   private cursor = 0;
   /** 全件の取り直しの続きのトークン（直近のページの応答のもの）。 */
   private continuation: string | null = null;
@@ -1641,6 +1650,7 @@ export class VaultSession {
     this.items.clear();
     this.openVaults.clear();
     this.openedAs.clear();
+    this.accountEncryption = null;
     this.cursor = 0;
     this.continuation = null;
     this.syncing = null;
@@ -2224,6 +2234,14 @@ export class VaultSession {
    * なるように、Vault Key の開き直しと復号を Worker で済ませてから、当てる関数を返す。
    */
   private async preparePage(keyring: RemoteKeyring, page: SyncPage): Promise<Prepared> {
+    let encryptionRequest: Promise<AccountEncryptionState> | undefined;
+    const loadEncryption = () => encryptionRequest ??= this.api.accountEncryptionKey();
+    // 取得に失敗したページは、Vault やカーソルを変える前に止めて次の同期で再試行する。
+    if (page.vaults.some((v) => v.key_wrap_kind === "hpke"
+      && publicVaultRecipient(v, this.accountId, this.accountEncryption) === null)) {
+      await loadEncryption();
+      if (this.keyring !== keyring) return () => undefined;
+    }
     const deletedVaults = new Set(page.deleted.filter((d) => d.item_id === null).map((d) => d.vault_id));
     const deletedItems = new Set(
       page.deleted.filter((d) => d.item_id !== null).map((d) => itemKey(d.vault_id, d.item_id!)),
@@ -2263,7 +2281,7 @@ export class VaultSession {
       if (prev && prev.server.sync_cursor > v.sync_cursor) continue;
       // 鍵が変わっていなくても照らす（ほかのタブが確かめた世代が上がっているかもしれない）。
       const reused = !!prev && !keyChangedFrom(prev, v) && this.openVaults.has(v.id);
-      const opened = await this.gateVault(keyring, v, "open");
+      const opened = await this.gateVault(keyring, v, "open", loadEncryption);
       const keyChanged = !reused || !opened;
       let meta = prev?.meta ?? null;
       if (keyChanged || prev?.server.encrypted_metadata !== v.encrypted_metadata) {
@@ -2423,7 +2441,10 @@ export class VaultSession {
    * 同期・変更の API の応答・暗号化と復号・ローテーションのどの経路も、Vault Key を使う前に
    * これを通す。経路ごとに照合を書くと、照合の漏れる経路が出るため。
    */
-  private async gateVault(keyring: RemoteKeyring, v: ServerVault, mode: "open" | "use"): Promise<boolean> {
+  private async gateVault(
+    keyring: RemoteKeyring, v: ServerVault, mode: "open" | "use",
+    loadEncryption = () => this.api.accountEncryptionKey(),
+  ): Promise<boolean> {
     this.knownRevisions.refresh();
     const known = this.knownRevisions.getVault(v.id);
     if (known && v.key_epoch < known.revision) {
@@ -2436,14 +2457,37 @@ export class VaultSession {
       return false;
     }
     const held = this.openedAs.get(v.id);
-    if (held && held.keyEpoch === v.key_epoch && held.wrappedKey === v.wrapped_key) return true;
-    if (mode === "use") return false;
+    if (held && sameVaultKey(held, v)) return true;
+    if (mode === "use") {
+      if (held && (!isSymmetricVaultWrap(held) || !isSymmetricVaultWrap(v))) {
+        await keyring.closeVault(v.id);
+        this.openedAs.delete(v.id);
+      }
+      return false;
+    }
     this.openedAs.delete(v.id);
-    const opened = await keyring.openVault(v.id, v.key_epoch, v.wrapped_key, v.account_key_id ?? null);
-    // 開くのを待つあいだにロックされた（鍵束を捨てた）。
+
+    let state = this.accountEncryption;
+    let recipient = publicVaultRecipient(v, this.accountId, state);
+    if (!isSymmetricVaultWrap(v) && recipient === null) {
+      if (v.key_wrap_kind === "hpke") {
+        state = await loadEncryption();
+        if (this.accountEncryption !== null && state.last_generation < this.accountEncryption.last_generation) {
+          state = null;
+        }
+        recipient = publicVaultRecipient(v, this.accountId, state);
+      }
+      if (this.keyring !== keyring) return false;
+      if (recipient === null) {
+        await keyring.closeVault(v.id);
+        return false;
+      }
+    }
+    const opened = await keyring.openVault(v.id, v.key_epoch, v.wrapped_key, v.account_key_id ?? null, recipient ?? undefined);
     if (this.keyring !== keyring) return false;
     if (opened) {
-      this.openedAs.set(v.id, { keyEpoch: v.key_epoch, wrappedKey: v.wrapped_key });
+      if (recipient !== null) this.accountEncryption = state;
+      this.openedAs.set(v.id, { ...v });
       this.knownRevisions.noteVault(v.id, v.key_epoch, v.version);
     }
     return opened;

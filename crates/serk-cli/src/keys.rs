@@ -127,6 +127,8 @@ struct OpenedAs {
     generation: i64,
     key_epoch: i64,
     wrapped_key: String,
+    account_key_id: Option<String>,
+    wrapping: crate::state::VaultWrapping,
 }
 
 impl OpenedAs {
@@ -135,6 +137,8 @@ impl OpenedAs {
             generation: v.generation,
             key_epoch: v.key_epoch,
             wrapped_key: v.wrapped_key.clone(),
+            account_key_id: v.account_key_id.clone(),
+            wrapping: v.wrapping.clone(),
         }
     }
 }
@@ -231,6 +235,11 @@ pub fn open_vault_key_any(
     vault: &CachedVault,
 ) -> anyhow::Result<SymmetricKey> {
     check_vault_epoch(home, vault)?;
+    if !vault.wrapping.is_symmetric() {
+        let key = open_public_wrapped_vault(masters, vault)?;
+        note_vault_epoch(home, vault);
+        return Ok(key);
+    }
     let mut last = None;
     for wrap in masters.wrap_keys_for(vault.account_key_id.as_deref()) {
         match unwrap_vault_key(wrap, vault) {
@@ -242,6 +251,55 @@ pub fn open_vault_key_any(
         }
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("Master Key がありません")))
+}
+
+fn open_public_wrapped_vault(
+    masters: &Masters,
+    vault: &CachedVault,
+) -> anyhow::Result<SymmetricKey> {
+    use base64::Engine as _;
+    use serk_core::account_encryption::{
+        AccountEncryptionBinding, AccountEncryptionSecret, PUBLIC_KEY_LEN, PublicVaultKeyBinding,
+        verify_public_key,
+    };
+
+    let state = vault
+        .account_encryption
+        .as_deref()
+        .filter(|state| masters.account_id() == Some(state.account_id.as_str()))
+        .context("公開鍵レコードを確認できません")?;
+    let recipient = state
+        .recipient_for(vault)
+        .context("公開鍵ラップの受取先を確認できません")?;
+    let public_key: [u8; PUBLIC_KEY_LEN] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&recipient.public_key)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("公開鍵の長さが不正です"))?;
+    let binding = AccountEncryptionBinding {
+        account_id: &state.account_id,
+        key_id: &recipient.key_id,
+        generation: recipient.generation,
+    };
+    let account = masters
+        .wrap_keys_for(Some(&recipient.account_key_id))
+        .find_map(|wrap| match wrap {
+            WrapKey::Account { key, .. } => Some(key),
+            WrapKey::Master { .. } => None,
+        })
+        .context("公開鍵ラップを開く Account Key を確認できません")?;
+    verify_public_key(account, &binding, &public_key, &recipient.public_key_mac)?;
+    let private = AccountEncryptionSecret::open(
+        account,
+        &binding,
+        &recipient.wrapped_private_key,
+        &public_key,
+    )?;
+    let vault_binding = PublicVaultKeyBinding {
+        recipient: binding,
+        vault_id: &vault.id,
+        key_epoch: u64::try_from(vault.key_epoch).context("鍵の世代が不正です")?,
+    };
+    Ok(private.open_vault_key(&vault.wrapped_key, &vault_binding)?)
 }
 
 /// [`open_vault_key`] の照合だけを行う（エージェントに預けた鍵を使う前。鍵を取り出さない）。
@@ -312,6 +370,10 @@ fn note_vault_epoch(home: Option<&Home>, vault: &CachedVault) {
 
 /// Vault Key を包む鍵で Vault Key を取り出す（照合と記録は [`open_vault_key`] が行う）。
 fn unwrap_vault_key(wrap: WrapKey<'_>, vault: &CachedVault) -> anyhow::Result<SymmetricKey> {
+    anyhow::ensure!(
+        vault.wrapping.is_symmetric(),
+        "Vault のラップ済みの鍵の形式が不正です"
+    );
     let wrapped: Envelope = vault
         .wrapped_key
         .parse()
@@ -440,6 +502,11 @@ impl AgentKeys {
                 stored.same_key(vault),
                 "Vault {} の鍵が替わりました（ローテーションか作り直し）。\
                  `serk unlock` でエージェントに預け直してから、もう一度実行してください",
+                vault.id
+            );
+        } else if !vault.wrapping.is_symmetric() {
+            anyhow::bail!(
+                "Vault {} の鍵を確認できません。`serk unlock` で解錠してください",
                 vault.id
             );
         }
@@ -873,6 +940,8 @@ mod tests {
                 version: 1,
                 sync_cursor: 1,
                 account_key_id: None,
+                wrapping: Default::default(),
+                account_encryption: None,
             },
             vk,
         )
@@ -889,6 +958,8 @@ mod tests {
             version: 1,
             sync_cursor: 1,
             account_key_id: None,
+            wrapping: Default::default(),
+            account_encryption: None,
         };
         let long = "x".repeat(128);
         let a = vault_key_id("0123456789ab", &cv(&long, 1, 1));
@@ -922,6 +993,7 @@ mod tests {
                 key_epoch: 1,
                 version: 1,
                 metadata: None,
+                public_wrap: None,
             },
         );
         let link = Link::new(
@@ -960,6 +1032,7 @@ mod tests {
                 key_epoch: 1,
                 version: 1,
                 metadata: None,
+                public_wrap: None,
             },
         );
         // 名前の一覧を引きに行けば、ブリッジが無いので起動に失敗する。

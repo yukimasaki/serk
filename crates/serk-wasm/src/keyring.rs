@@ -711,7 +711,8 @@ impl Keyring {
         public_key: &Uint8Array,
         wrapped_private_key: &str,
     ) -> Result<(), JsError> {
-        self.open_account_encryption_key(binding, public_key, wrapped_private_key)?;
+        let public_key = public_key_from_js(public_key)?;
+        self.open_account_encryption_key(binding, &public_key, wrapped_private_key)?;
         Ok(())
     }
 
@@ -734,16 +735,20 @@ impl Keyring {
     }
 
     /// Account Key で秘密鍵を開き、公開鍵ラップを検証できた場合にだけ Vault Key を鍵束に入れる。
+    #[allow(clippy::too_many_arguments)]
     pub fn unlock_vault_with_account_encryption_key(
         &mut self,
         binding: &AccountEncryptionBinding,
         vault_id: &str,
         key_epoch: u64,
         public_key: &Uint8Array,
+        public_key_mac: &str,
         wrapped_private_key: &str,
         wrapped_vault_key: &str,
     ) -> Result<(), JsError> {
-        let secret = self.open_account_encryption_key(binding, public_key, wrapped_private_key)?;
+        let public_key =
+            self.verified_account_encryption_public_key(binding, public_key, public_key_mac)?;
+        let secret = self.open_account_encryption_key(binding, &public_key, wrapped_private_key)?;
         let vault_key = secret
             .open_vault_key(wrapped_vault_key, &binding.for_vault(vault_id, key_epoch))
             .map_err(to_js_error)?;
@@ -1008,18 +1013,12 @@ impl Keyring {
     fn open_account_encryption_key(
         &self,
         binding: &AccountEncryptionBinding,
-        public_key: &Uint8Array,
+        public_key: &[u8; account_encryption::PUBLIC_KEY_LEN],
         wrapped_private_key: &str,
     ) -> Result<AccountEncryptionSecret, JsError> {
         let (_, account) = self.account_key()?;
-        let public_key = public_key_from_js(public_key)?;
-        AccountEncryptionSecret::open(
-            account,
-            &binding.as_core(),
-            wrapped_private_key,
-            &public_key,
-        )
-        .map_err(to_js_error)
+        AccountEncryptionSecret::open(account, &binding.as_core(), wrapped_private_key, public_key)
+            .map_err(to_js_error)
     }
 
     fn pending_account_key(&self) -> Result<&(String, AccountKey), JsError> {

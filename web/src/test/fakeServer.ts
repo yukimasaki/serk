@@ -22,6 +22,7 @@
  *
  * 暗号文は読めない（実物と同じく、エンベロープ文字列として保存するだけ）。
  */
+import type { AccountEncryptionState } from "../api/client";
 import { vi } from "vitest";
 import {
   CONTINUATION_HEADER,
@@ -134,6 +135,7 @@ export class FakeServer {
   }
   users = new Map<string, User>();
   vaults = new Map<string, ServerVault>();
+  accountEncryption = new Map<string, AccountEncryptionState>();
   items = new Map<string, ServerItem>();
   revisions = new Map<string, ServerRevision[]>();
   tombstones: Deleted[] = [];
@@ -503,6 +505,12 @@ export class FakeServer {
         old.revoked = true;
       }
       return json(201, this.issueTokens(user.email, null, ids));
+    }
+
+    if (path === "/account/encryption-key" && method === "GET") {
+      return json(200, this.accountEncryption.get(user.email) ?? {
+        account_id: user.accountId, last_generation: 0, key: null,
+      });
     }
 
     // ---- アカウント（ADR 0016） ----

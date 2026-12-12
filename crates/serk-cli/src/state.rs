@@ -183,7 +183,9 @@ impl Home {
     }
 
     pub fn load_cache(&self) -> anyhow::Result<Cache> {
-        Ok(self.read(CACHE)?.unwrap_or_default())
+        let mut cache: Cache = self.read(CACHE)?.unwrap_or_default();
+        cache.attach_account_encryption();
+        Ok(cache)
     }
 
     pub fn save_cache(&self, cache: &Cache) -> anyhow::Result<()> {
@@ -491,6 +493,9 @@ pub struct StoredVault {
     /// `version` で比べる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<String>,
+    /// 預託時に検証した公開鍵ラップの識別情報と暗号文のダイジェスト。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_wrap: Option<String>,
 }
 
 /// `encrypted_metadata` のダイジェスト（[`StoredVault::metadata`]）。
@@ -505,6 +510,33 @@ fn metadata_digest(encrypted_metadata: &str) -> String {
         .collect()
 }
 
+fn public_wrap_digest(v: &CachedVault) -> Option<String> {
+    use sha2::Digest as _;
+
+    if v.wrapping.is_symmetric() {
+        return None;
+    }
+    let mut hash = sha2::Sha256::new();
+    for field in [
+        v.wrapping.key_wrap_kind.as_deref(),
+        v.account_key_id.as_deref(),
+        v.wrapping.recipient_key_id.as_deref(),
+        Some(v.wrapped_key.as_str()),
+    ] {
+        hash.update([u8::from(field.is_some())]);
+        let bytes = field.unwrap_or_default().as_bytes();
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    hash.update(
+        v.wrapping
+            .recipient_key_generation
+            .unwrap_or_default()
+            .to_be_bytes(),
+    );
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 impl StoredVault {
     pub fn of(v: &CachedVault) -> Self {
         Self {
@@ -512,12 +544,15 @@ impl StoredVault {
             key_epoch: v.key_epoch,
             version: v.version,
             metadata: Some(metadata_digest(&v.encrypted_metadata)),
+            public_wrap: public_wrap_digest(v),
         }
     }
 
     /// 預けた鍵が、この Vault の今の鍵か（作り直されておらず、ローテーションもされていない）。
     pub fn same_key(&self, v: &CachedVault) -> bool {
-        self.generation == v.generation && self.key_epoch == v.key_epoch
+        self.generation == v.generation
+            && self.key_epoch == v.key_epoch
+            && self.public_wrap == public_wrap_digest(v)
     }
 
     /// 預けた鍵と名前が、この Vault の今のものか（作り直されておらず、鍵も名前も変わっていない）。
@@ -958,6 +993,59 @@ pub struct CachedVault {
     /// 今か保留の Account Key のどちらでラップしたかを、この ID で選ぶ。版 1 なら `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_key_id: Option<String>,
+    #[serde(flatten)]
+    pub wrapping: VaultWrapping,
+    #[serde(skip)]
+    pub(crate) account_encryption: Option<std::sync::Arc<AccountEncryptionState>>,
+}
+
+/// Vault Key の公開鍵ラップの識別情報。従来のサーバとキャッシュにはこの欄が無い。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultWrapping {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_wrap_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_key_generation: Option<u64>,
+}
+
+impl VaultWrapping {
+    pub fn is_symmetric(&self) -> bool {
+        matches!(self.key_wrap_kind.as_deref(), None | Some("symmetric"))
+            && self.recipient_key_id.is_none()
+            && self.recipient_key_generation.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountEncryptionState {
+    pub account_id: String,
+    pub last_generation: u64,
+    pub key: Option<AccountEncryptionKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountEncryptionKey {
+    pub account_key_id: String,
+    pub key_id: String,
+    pub generation: u64,
+    pub public_key: String,
+    pub wrapped_private_key: String,
+    pub public_key_mac: String,
+}
+
+impl AccountEncryptionState {
+    pub fn recipient_for(&self, vault: &CachedVault) -> Option<&AccountEncryptionKey> {
+        let key = self.key.as_ref()?;
+        (vault.wrapping.key_wrap_kind.as_deref() == Some("hpke")
+            && vault.account_key_id.as_deref() == Some(key.account_key_id.as_str())
+            && vault.wrapping.recipient_key_id.as_deref() == Some(key.key_id.as_str())
+            && key.generation > 0
+            && vault.wrapping.recipient_key_generation == Some(key.generation)
+            && self.last_generation == key.generation)
+            .then_some(key)
+    }
 }
 
 /// キャッシュしたアイテム（暗号文のまま）。
@@ -985,6 +1073,9 @@ pub struct Cache {
     /// 同期を終えた時刻（ミリ秒）。
     #[serde(default)]
     pub synced_at: Option<i64>,
+    /// 公開鍵レコードは Vault・カーソルと同じファイルに保存する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_encryption: Option<AccountEncryptionState>,
     pub vaults: BTreeMap<String, CachedVault>,
     /// Vault の ID ごとのアイテム。
     pub items: BTreeMap<String, BTreeMap<String, CachedItem>>,
@@ -1095,6 +1186,17 @@ impl KnownRevisions {
 }
 
 impl Cache {
+    pub(crate) fn attach_account_encryption(&mut self) {
+        let record = self.account_encryption.clone().map(std::sync::Arc::new);
+        for vault in self.vaults.values_mut() {
+            vault.account_encryption = if vault.wrapping.is_symmetric() {
+                None
+            } else {
+                record.clone()
+            };
+        }
+    }
+
     pub fn item(&self, vault_id: &str, item_id: &str) -> Option<&CachedItem> {
         self.items.get(vault_id)?.get(item_id)
     }
@@ -1195,6 +1297,8 @@ mod tests {
             version,
             sync_cursor: version,
             account_key_id: None,
+            wrapping: Default::default(),
+            account_encryption: None,
         };
         let mut cache = Cache::default();
         for x in [
@@ -1214,6 +1318,7 @@ mod tests {
                     key_epoch: 1,
                     version,
                     metadata: None,
+                    public_wrap: None,
                 },
             );
         }

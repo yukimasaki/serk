@@ -1,3 +1,4 @@
+import type { PublicVaultRecipient } from "./publicVaultWrap";
 /**
  * 鍵束（`Keyring`）を Web Worker の中に置き、画面のスレッドからは呼び出しを送るだけにする。
  *
@@ -322,8 +323,11 @@ export class RemoteKeyring {
    * その Vault の Vault Key をラップした Account Key の ID（サーバの `account_key_id`。版 1 と古いサーバは
    * `null`）。作り直しのあいだは、これで今か保留の Account Key を選ぶ（ADR 0019 の 5）。
    */
-  openVault(vaultId: string, keyEpoch: number, wrappedKey: string, accountKeyId: string | null = null): Promise<boolean> {
-    return this.call("open_vault", [vaultId, keyEpoch, wrappedKey, accountKeyId]);
+  openVault(
+    vaultId: string, keyEpoch: number, wrappedKey: string, accountKeyId: string | null = null,
+    recipient?: PublicVaultRecipient,
+  ): Promise<boolean> {
+    return this.call("open_vault", [vaultId, keyEpoch, wrappedKey, accountKeyId, recipient]);
   }
 
   // ---- 版 2 への切り替え（ADR 0017 の 1） ----

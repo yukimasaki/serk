@@ -1621,11 +1621,26 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
             v::VAULT_ID,
             v::KEY_EPOCH,
             &public_key,
+            v::PUBLIC_MAC,
             v::PRIVATE_WRAP,
             v::VAULT_WRAP,
         )
         .unwrap();
     assert_vault_key(&keyring);
+
+    assert!(
+        keyring
+            .unlock_vault_with_account_encryption_key(
+                &binding,
+                v::VAULT_ID,
+                v::KEY_EPOCH,
+                &public_key,
+                "wrong-mac",
+                v::PRIVATE_WRAP,
+                v::VAULT_WRAP,
+            )
+            .is_err()
+    );
 
     for (vault_id, epoch, wrapped) in [
         (v::VAULT_ID, v::KEY_EPOCH + 1, v::VAULT_WRAP),
@@ -1639,6 +1654,7 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
                     vault_id,
                     epoch,
                     &public_key,
+                    v::PUBLIC_MAC,
                     v::PRIVATE_WRAP,
                     wrapped,
                 )
@@ -1706,6 +1722,7 @@ fn public_vault_wrap_golden_vectors_in_keyring() {
             v::VAULT_ID,
             v::KEY_EPOCH,
             &fresh_public,
+            &fresh.public_key_mac(),
             &fresh.wrapped_private_key(),
             &wrapped,
         )

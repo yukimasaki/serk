@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiClient, ApiError } from "@web/api/client";
 import { FakeServer } from "@web/test/fakeServer";
+import { upgradeAccountToV2 } from "@web/test/keyHierarchy";
+import { addPublicVaultWrap } from "@web/test/publicVault";
 import { FakeArea, fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { loginPayload, seedAccount, type Seeded } from "../test/seed";
 import { FakeAgent, type FakeAgentState } from "../test/fakeAgent";
@@ -268,6 +271,63 @@ describe("鍵の置き場と、service worker の再起動", () => {
     const unlocked = await call(restarted, { type: "unlock", password: PASSWORD, secretKey: null });
     expect(unlocked.view.status).toBe("unlocked");
     expect(unlocked.view.items.map((i) => i.title)).toEqual(["Example"]);
+  });
+});
+
+describe("公開鍵ラップの Vault", () => {
+  async function preparePublicVault() {
+    server.accountApi = true;
+    server.keyHierarchyV2 = true;
+    server.kdfTarget = server.kdf;
+    await upgradeAccountToV2(EMAIL, PASSWORD, seeded.secretKey, BASE);
+    return addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
+  }
+
+  it("通常セッションで開き、スコープ付きセッションでもロック解除できる", async () => {
+    await preparePublicVault();
+    const c = new Controller(platform);
+    const selected = await signIn(c);
+    expect(selected.view.items.map((item) => item.title)).toEqual(["Example"]);
+    expect(stored().account.accountEncryption?.key?.wrapped_private_key).toEqual(expect.any(String));
+    const reads = () => server.requests.filter((r) => r.path.endsWith("/account/encryption-key")).length;
+    expect(reads()).toBe(1);
+    await c.lock(null);
+    const unlocked = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(unlocked.ok).toBe(true);
+    expect(unlocked.view.items.map((item) => item.title)).toEqual(["Example"]);
+    expect(reads()).toBe(1);
+
+    await c.lock(null);
+    server.vaults.get(loginVault().id)!.recipient_key_generation = 2;
+    const rejected = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(rejected).toMatchObject({ ok: false, error: "ログインし直してください。" });
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+  });
+
+  it("鍵レコードの取得に失敗したログインでは選択に進まず、再ログインで開ける", async () => {
+    await preparePublicVault();
+    const read = vi.spyOn(ApiClient.prototype, "accountEncryptionKey")
+      .mockRejectedValueOnce(new ApiError(503, { error: "unavailable" }));
+    try {
+      const c = new Controller(platform);
+      const failed = await call(c, loginRequest());
+      expect(failed.ok).toBe(false);
+      expect(failed.view.status).not.toBe("selecting");
+      const selected = await signIn(c);
+      expect(selected.view.items.map((item) => item.title)).toEqual(["Example"]);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it("別アカウントの公開鍵レコードを拒否し、対称ラップの Vault は開く", async () => {
+    const state = await preparePublicVault();
+    server.accountEncryption.set(EMAIL, { ...state, account_id: "other-account" });
+    const c = new Controller(platform);
+    const login = await call(c, loginRequest());
+    expect(login.view.candidates.find((v) => v.id === loginVault().id)).toBeUndefined();
+    expect(login.view.candidates.find((v) => v.id === secretVault().id)?.name).toBe("本番の API キー");
+    expect((await call(c, { type: "select", vaultIds: [loginVault().id] })).ok).toBe(false);
   });
 });
 

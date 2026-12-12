@@ -32,7 +32,7 @@ use crate::state::{
     Account, AgentConfig, Cache, Home, KdfCandidate, KdfDto, KnownMasterKdf, MasterKdfDto, Mode,
     StoredVault,
 };
-use crate::sync::{SyncOutcome, sync};
+use crate::sync::SyncOutcome;
 
 /// 解錠の既定の有効時間（秒）。
 pub const DEFAULT_UNLOCK_SECS: u64 = 15 * 60;
@@ -232,23 +232,17 @@ fn sync_locked(
     let mut cache = home.load_cache()?;
     let mut known = home.load_known()?;
     note_legacy_agent_digests(home, &cache);
-    let outcome = match budget {
-        None => with_api(home, account, |api| sync(api, &mut cache, &mut known))?,
-        Some(budget) => {
-            let deadline = std::time::Instant::now() + budget;
-            with_api_on(
-                home,
-                &Client::with_timeout(&account.server, budget),
-                |api| crate::sync::sync_until(api, &mut cache, &mut known, Some(deadline)),
-            )?
-        }
-    };
+    let deadline = budget.map(|limit| std::time::Instant::now() + limit);
+    let outcome = with_sync_budget(home, account, deadline, |api| {
+        crate::sync::sync_until(api, &mut cache, &mut known, deadline)
+    })?;
     // 新しい世代のラップを含むキャッシュは、その世代のパラメータを `account.json` に残してから
     // 保存する（取れなければ前のキャッシュのまま残し、開けなくならないようにする）。
     if let Some(generation) = outcome.master_key_generation {
         take_new_generation(home, account, generation, verify)?;
     }
     take_new_account_keys(home, account, &cache)?;
+    take_account_encryption_key(home, account, &mut cache, deadline)?;
     home.save_known(&known)?;
     home.save_cache(&cache)?;
     if let Some(generation) = outcome.master_key_generation {
@@ -392,6 +386,76 @@ fn take_new_account_keys(home: &Home, account: &Account, cache: &Cache) -> anyho
         !missing(home),
         "同期したキャッシュの Vault を開く Account Key が手元に無いので、キャッシュを更新しませんでした。もう一度実行してください"
     );
+    Ok(())
+}
+
+/// 同期の残り時間で API を呼ぶ。時間制限の無い同期は従来のクライアントを使う。
+fn with_sync_budget<T>(
+    home: &Home,
+    account: &Account,
+    deadline: Option<std::time::Instant>,
+    f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
+) -> anyhow::Result<T> {
+    let Some(deadline) = deadline else {
+        return with_api(home, account, f);
+    };
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(ApiError::Deadline)?;
+    with_api_on(home, &Client::with_timeout(&account.server, remaining), f)
+}
+
+/// 公開鍵で包んだ Vault と、復号に要る封印済みの鍵レコードを同じキャッシュで保存する。
+fn take_account_encryption_key(
+    home: &Home,
+    account: &Account,
+    cache: &mut Cache,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<()> {
+    let mut vaults = cache
+        .vaults
+        .values()
+        .filter(|v| !v.wrapping.is_symmetric())
+        .peekable();
+    if vaults.peek().is_none() {
+        cache.account_encryption = None;
+        return Ok(());
+    }
+    let disk = home.account()?;
+    anyhow::ensure!(
+        disk.tag == account.tag && disk.server == account.server,
+        "アカウントが切り替わりました"
+    );
+    let account_id = match disk.account_id {
+        Some(id) => id,
+        None => {
+            let info = with_sync_budget(home, account, deadline, |api| api.account())?;
+            home.update_master_kdf(|current| {
+                anyhow::ensure!(
+                    current.tag == account.tag
+                        && current.server == account.server
+                        && current
+                            .account_id
+                            .as_ref()
+                            .is_none_or(|id| id == &info.account_id),
+                    "アカウントが切り替わりました"
+                );
+                current.account_id = Some(info.account_id.clone());
+                Ok(())
+            })?;
+            info.account_id
+        }
+    };
+    let matches = |state: &crate::state::AccountEncryptionState| {
+        state.account_id == account_id && vaults.clone().all(|v| state.recipient_for(v).is_some())
+    };
+    if !cache.account_encryption.as_ref().is_some_and(matches) {
+        let state = with_sync_budget(home, account, deadline, |api| api.account_encryption())?;
+        anyhow::ensure!(matches(&state), "公開鍵ラップの受取先を確認できません");
+        cache.account_encryption = Some(state);
+    }
+    cache.attach_account_encryption();
     Ok(())
 }
 
@@ -1478,8 +1542,12 @@ fn verify_master(home: &Home, masters: &Masters, cache: &Cache) -> anyhow::Resul
     if let Some(v) = cache.vaults.values().next() {
         // 鍵の世代が古いときは、その理由のまま返す（パスワードの誤りと取り違えない）。
         keys::check_vault_epoch(Some(home), v)?;
-        keys::open_vault_key_any(Some(home), masters, v)
-            .map_err(|_| anyhow::anyhow!("マスターパスワードか Secret Key が違います"))?;
+        let opened = keys::open_vault_key_any(Some(home), masters, v);
+        if v.wrapping.is_symmetric() {
+            opened.map_err(|_| anyhow::anyhow!("マスターパスワードか Secret Key が違います"))?;
+        } else {
+            opened?;
+        }
     }
     Ok(())
 }

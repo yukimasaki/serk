@@ -103,6 +103,9 @@ export type ServerVault = {
    * 列を返さない古いサーバでは無い。
    */
   account_key_id?: string | null;
+  key_wrap_kind?: "symmetric" | "hpke";
+  recipient_key_id?: string;
+  recipient_key_generation?: number;
 };
 
 export type ServerItem = {
@@ -248,6 +251,35 @@ export type CliApprovalConfirmation = {
 
 /** 今のトークン（`onTokens` に渡す）。 */
 /** `GET /account` の応答（ADR 0016 の 3-3）。 */
+export type AccountEncryptionKey = {
+  account_key_id: string;
+  key_id: string;
+  generation: number;
+  public_key: string;
+  wrapped_private_key: string;
+  public_key_mac: string;
+};
+
+export type AccountEncryptionState = {
+  account_id: string;
+  last_generation: number;
+  key: AccountEncryptionKey | null;
+};
+
+export function isAccountEncryptionState(value: unknown): value is AccountEncryptionState {
+  if (typeof value !== "object" || value === null) return false;
+  const state = value as AccountEncryptionState;
+  if (typeof state.account_id !== "string" || state.account_id === ""
+      || !Number.isSafeInteger(state.last_generation) || state.last_generation < 0) return false;
+  const key = state.key;
+  if (key === null) return true;
+  return typeof key === "object" && key !== null
+    && typeof key.account_key_id === "string" && typeof key.key_id === "string"
+    && key.generation === state.last_generation && key.generation > 0
+    && typeof key.public_key === "string" && typeof key.wrapped_private_key === "string"
+    && typeof key.public_key_mac === "string";
+}
+
 export type AccountInfo = {
   /** アカウントを外に示す ID（16 バイトの base64url）。登録で作り、変えない。 */
   account_id: string;
@@ -984,6 +1016,12 @@ export class ApiClient {
       throw new MalformedResponseError("account");
     }
     return res as AccountInfo;
+  }
+
+  async accountEncryptionKey(): Promise<AccountEncryptionState> {
+    const result = await this.request<unknown>("GET", "/account/encryption-key");
+    if (!isAccountEncryptionState(result)) throw new MalformedResponseError("account encryption key");
+    return result;
   }
 
   /** パスワードを変える。サーバはこのセッションも失効させるので、返ったトークンに入れ替える。 */
