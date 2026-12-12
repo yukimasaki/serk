@@ -95,23 +95,18 @@ fn current_keys(
 
 /// サービスの署名公開鍵を登録する。登録する公開鍵は信頼済みのローカル IPC から取得する。
 pub fn register_creator(ctx: &Ctx, initialize: bool) -> anyhow::Result<()> {
-    update_creator_registry(ctx, Some(initialize), None, false)
-}
-
-pub(crate) fn register_vault_creator(ctx: &Ctx, initialize: bool) -> anyhow::Result<()> {
-    update_creator_registry(ctx, Some(initialize), None, true)
+    update_creator_registry(ctx, Some(initialize), None)
 }
 
 /// 一覧を更新して署名鍵を失効させる。
 pub fn revoke_creator(ctx: &Ctx, signer_id: &str) -> anyhow::Result<()> {
-    update_creator_registry(ctx, None, Some(signer_id), false)
+    update_creator_registry(ctx, None, Some(signer_id))
 }
 
 fn update_creator_registry(
     ctx: &Ctx,
     initialize: Option<bool>,
     revoke: Option<&str>,
-    configure_vault_creation: bool,
 ) -> anyhow::Result<()> {
     use serk_core::creator::{CreatorRegistry, CreatorSigner, verify_enrollment_proof};
 
@@ -137,13 +132,6 @@ fn update_creator_registry(
     session::refresh_master_kdf_with(home, Some(&verify))?;
     let current = home.account()?;
     let masters = Masters::derive(&first, &current)?;
-    if configure_vault_creation {
-        anyhow::ensure!(
-            current.newest_known().pending_account_key()?.is_none(),
-            "Account Key の作り直しを完了してください"
-        );
-        session::prepare_account_encryption_key(home, &first, &masters)?;
-    }
     let account_id = current
         .account_id
         .as_deref()
@@ -165,9 +153,6 @@ fn update_creator_registry(
                 );
                 registry.verify(key, account_id, id, &pending)?;
                 home.save_creator_pin(&pending, true)?;
-                if configure_vault_creation {
-                    crate::vault_creation::register(ctx, &current, key, &registry)?;
-                }
                 home.clear_creator_pending(&pending)?;
                 println!("{}", serde_json::to_string(&pending)?);
                 return Ok(());
@@ -227,13 +212,6 @@ fn update_creator_registry(
         {
             Some(existing) => {
                 anyhow::ensure!(existing == &signer, "署名鍵を登録できません");
-                if configure_vault_creation {
-                    let pin = registry.checkpoint()?;
-                    home.save_creator_pin(&pin, false)?;
-                    crate::vault_creation::register(ctx, &current, key, &registry)?;
-                    println!("{}", serde_json::to_string(&pin)?);
-                    return Ok(());
-                }
             }
             None => registry.signers.push(signer),
         }
@@ -256,9 +234,6 @@ fn update_creator_registry(
     })?;
     anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
     home.save_creator_pin(&pin, initialize == Some(true))?;
-    if configure_vault_creation {
-        crate::vault_creation::register(ctx, &current, key, &confirmed)?;
-    }
     if initialize == Some(true) {
         home.clear_creator_pending(&pin)?;
     }
@@ -696,6 +671,15 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
         let info = session::with_api(home, &account, |api| api.account())?;
         anyhow::ensure!(info.passkeys == 0, USE_WEBUI);
     }
+    if !finished {
+        let webui = session::with_api(home, &account, |api| {
+            api.account_key_rotation_requires_webui()
+        })?;
+        anyhow::ensure!(
+            !webui,
+            "WebUI の［アカウントの鍵］から作り直しを開始・再開してください"
+        );
+    }
     let (first, _, _, _) = current_keys(ctx, &account, home.load_cache()?)?;
     let verify = masterkdf::verify_with_first(&first);
     let state = session::refresh_master_kdf_with(home, Some(&verify))?;
@@ -819,6 +803,10 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
                 done = Some(s.master_key_generation);
                 break;
             }
+            Err(e) if matches!(status_code(&e), Some((409, c)) if c == "account_encryption_rotation_unsupported") =>
+            {
+                anyhow::bail!("WebUI の［アカウントの鍵］から作り直しを再開してください");
+            }
             Err(e) => return Err(e),
         }
     }
@@ -871,6 +859,9 @@ fn begin_rotation(
         api.begin_account_key_rotation(&auth, current, generation, &pending)
     })
     .map_err(|e| match status_code(&e) {
+        Some((409, code)) if code == "account_encryption_rotation_unsupported" => anyhow::anyhow!(
+            "公開鍵ラップを確認できる WebUI の［アカウントの鍵］から作り直しを開始してください"
+        ),
         Some((409, code)) if code == "rotation_pending" => anyhow::anyhow!(
             "Vault の鍵のローテーションが途中です。`serk vault rotate-key <vault>` で終えるか `--abort` で取りやめてから、もう一度実行してください"
         ),

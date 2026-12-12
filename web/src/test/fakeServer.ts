@@ -512,6 +512,15 @@ export class FakeServer {
     if (path === "/account/creator-keys" && method === "GET") {
       return json(200, this.creatorRegistries.get(user.email) ?? null);
     }
+    if (path === "/account/creator-keys" && method === "PUT") {
+      if (b.current_auth_key !== user.authKey) return json(403, { error: "reauthentication_required" });
+      const registry = b.registry as CreatorRegistry;
+      this.creatorRegistries.set(user.email, registry);
+      return json(200, registry);
+    }
+    if (path === "/account/vault-creation" && method === "GET") {
+      return json(200, { public_key_wrap: true, receipt_public_key: "A".repeat(43) });
+    }
     if (path === "/account/creator-keys/checkpoint" && method === "GET") {
       return json(200, this.creatorCheckpoints.get(user.email) ?? null);
     }
@@ -738,6 +747,11 @@ export class FakeServer {
       user.pendingAccountKeyId = null;
       user.pendingWrappedAccountKey = null;
       user.masterGeneration += 1;
+      if (b.encryption) {
+        const { key, registry } = b.encryption as { key: NonNullable<AccountEncryptionState["key"]>; registry: CreatorRegistry };
+        this.accountEncryption.set(user.email, { account_id: user.accountId, last_generation: key.generation, key });
+        this.creatorRegistries.set(user.email, registry);
+      }
       return json(200, { master_key_generation: user.masterGeneration, account_key_id: user.accountKeyId });
     }
     if (path === "/account/account-key/rotation" && method === "DELETE") {
@@ -1048,6 +1062,9 @@ export class FakeServer {
           version: seq,
           sync_cursor: seq,
           account_key_id: r.account_key_id ?? vault.account_key_id ?? null,
+          key_wrap_kind: "symmetric",
+          recipient_key_id: undefined,
+          recipient_key_generation: undefined,
         });
         this.rotations.delete(vaultId);
         return json(200, vault);

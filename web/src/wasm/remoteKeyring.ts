@@ -216,6 +216,10 @@ export class RemoteKeyring {
     return this.call("prepare_local_pairing", [origin, accountId]);
   }
 
+  checkLocalPairingEnvelope(origin: string, accountId: string, sealed: string): Promise<boolean> {
+    return this.call("check_local_pairing_envelope", [origin, accountId, sealed]);
+  }
+
   resumeLocalPairing(origin: string, accountId: string, sealed: string): Promise<string> {
     return this.call("resume_local_pairing", [origin, accountId, sealed]);
   }
@@ -226,6 +230,10 @@ export class RemoteKeyring {
 
   verifyLocalOffer(offer: string, expected: string, sealed: string): Promise<void> {
     return this.call("verify_local_offer", [offer, expected, sealed, Date.now()]);
+  }
+
+  prepareLocalCreatorRegistry(offer: string, scope: string, pairing: string, registry?: string, pin?: string): Promise<string> {
+    return this.call("prepare_local_creator_registry", [offer, scope, pairing, registry, pin, Date.now()]);
   }
 
   sealLocalCheckpoint(offer: string, expected: string, sealed: string, checkpoint: string): Promise<string> {
@@ -350,8 +358,12 @@ export class RemoteKeyring {
     return this.call("open_vault", [vaultId, keyEpoch, wrappedKey, accountKeyId]);
   }
 
-  createAccountEncryptionKey(accountId: string, accountKeyId: string, generation: number): Promise<AccountEncryptionKey> {
-    return this.call("create_account_encryption_key", [accountId, accountKeyId, generation]);
+  createAccountEncryptionKey(accountId: string, accountKeyId: string, generation: number, next = false): Promise<AccountEncryptionKey> {
+    return this.call("create_account_encryption_key", [accountId, accountKeyId, generation, next]);
+  }
+
+  initializeNextCreatorRegistry(accountId: string, next: string): Promise<string> {
+    return this.call("initialize_next_creator_registry", [accountId, next]);
   }
 
   verifyAccountEncryptionKey(accountId: string, key: AccountEncryptionKey): Promise<boolean> {

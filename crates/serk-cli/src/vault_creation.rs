@@ -1,9 +1,7 @@
 //! Windows サービスで作った Vault Key を、作成 API の確定応答と照合する。
 use anyhow::Context as _;
-use serk_core::AccountKey;
 use serk_core::account_encryption::{AccountEncryptionBinding, PublicVaultKeyBinding};
-use serk_core::creator::{CreatorRegistry, SignedVaultWrap, verify_enrollment_proof};
-use serk_core::local_transfer::{Scope, Subject};
+use serk_core::creator::{CreatorRegistry, SignedVaultWrap};
 use serk_core::vault_creation::{
     CreatedVault, CreatorServiceAccount, CreatorSetup, VaultCreationRequest, VaultReceiptVerifier,
     VaultRecipient, valid_vault_text,
@@ -37,67 +35,6 @@ fn recipient(key: &AccountEncryptionKey) -> VaultRecipient {
         generation: key.generation,
         public_key: key.public_key.clone(),
     }
-}
-
-/// Account Key を実際に開いた CLI だけが、サービスに登録する公開鍵を選ぶ。
-pub(crate) fn register(
-    ctx: &Ctx,
-    account: &Account,
-    key: &AccountKey,
-    registry: &CreatorRegistry,
-) -> anyhow::Result<()> {
-    let identity = service_account(account)?;
-    let state = session::with_api(&ctx.home, account, |api| api.account_encryption())?;
-    session::verify_account_encryption_key(
-        &state,
-        &identity.account_id,
-        &registry.account_key_id,
-        key,
-    )?;
-    let public = state.key.context("アカウントの公開鍵を用意してください")?;
-    let mut link = session::link_for(ctx, account)?.pin_service_mode();
-    anyhow::ensure!(link.is_service(), "Windows の常駐サービスが必要です");
-    let mut nonce = [0; 32];
-    getrandom::getrandom(&mut nonce).map_err(|_| anyhow::anyhow!("乱数の取得に失敗しました"))?;
-    let enrolled = link.creator_enrollment(&identity.account_id, &nonce)?;
-    verify_enrollment_proof(
-        &identity.account_id,
-        &nonce,
-        &enrolled.public_key,
-        &enrolled.proof,
-    )?;
-    anyhow::ensure!(
-        registry.signers.iter().any(|signer| !signer.revoked
-            && signer.signer_id == enrolled.signer_id
-            && signer.service_id == enrolled.service_id
-            && signer.public_key == enrolled.public_key),
-        "Windows サービスの署名鍵を確認できません",
-    );
-    let checkpoint = registry.checkpoint()?;
-    registry.verify(
-        key,
-        &identity.account_id,
-        &public.account_key_id,
-        &checkpoint,
-    )?;
-    let capabilities =
-        session::with_api(&ctx.home, account, |api| api.vault_creation_capabilities())?;
-    VaultReceiptVerifier::parse(&capabilities.receipt_public_key)?;
-    let setup = CreatorSetup {
-        scope: Scope {
-            origin: identity.origin,
-            account_id: identity.account_id,
-            account_key_id: public.account_key_id.clone(),
-            subject: Subject::CreatorCheckpoint,
-        },
-        account_tag: identity.account_tag,
-        recipient: recipient(&public),
-        checkpoint,
-        signer_id: enrolled.signer_id,
-        receipt_public_key: capabilities.receipt_public_key,
-    };
-    link.register_vault_creator(&setup)?;
-    Ok(())
 }
 
 /// 版 2 のサービスモードで通常 Vault を作る。準備済みの鍵が使えない場合は停止する。

@@ -468,6 +468,16 @@ pub fn vault_create(
     description: &str,
     sensitive: bool,
 ) -> anyhow::Result<()> {
+    vault_create_with_approval(ctx, name, description, sensitive, false)
+}
+
+pub(crate) fn vault_create_with_approval(
+    ctx: &Ctx,
+    name: &str,
+    description: &str,
+    sensitive: bool,
+    require_windows_hello: bool,
+) -> anyhow::Result<()> {
     crate::uri::validate_segment(crate::uri::Segment::Vault, name)
         .map_err(|e| anyhow::anyhow!("Vault の名前: {e}"))?;
     let _creation_guard = ctx.home.lock_vault_creation()?;
@@ -480,6 +490,10 @@ pub fn vault_create(
     )? {
         return Ok(());
     }
+    anyhow::ensure!(
+        !require_windows_hello,
+        "Windows Hello による Vault の作成を利用できません"
+    );
     let (mut account, store) = open_for_write(ctx)?;
     ensure_vault_name_free(&store, name, None)?;
     let id = new_id()?;

@@ -141,6 +141,8 @@ serk vault create dev
 serk vault list --json    # "vaults" に "name":"dev" があること
 ```
 
+移行のために Windows Hello だけで通常 Vault を作る場合は、[移行手順の初回登録](import.md)を済ませ、`serk vault create dev --require-windows-hello` を実行します。
+
 本番の値を入れる Vault には `--sensitive` を付けます。Windows の常駐サービスで毎回の承認を有効にするには、エージェントが対象を指定して次のコマンドを実行します。
 
 ```sh

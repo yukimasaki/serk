@@ -8,7 +8,7 @@ type Runtime = {
   sendMessage: (extensionId: string, message: unknown) => Promise<unknown>;
 };
 
-export function localCheckpointTransport(): {
+export function localCheckpointTransport(registration = false): {
   offer: (requestId: string) => Promise<LocalTransferOffer>;
   finish: (reply: unknown) => Promise<void>;
 } {
@@ -29,7 +29,7 @@ export function localCheckpointTransport(): {
       const result = await exchange({ type: "checkpoint_offer", requestId });
       if (result?.offer?.request?.request_id !== requestId
           || result.offer.request.scope?.origin !== window.location.origin
-          || result.offer.request.scope?.subject?.purpose !== "creator_checkpoint") {
+          || result.offer.request.scope?.subject?.purpose !== (registration ? "creator_registration" : "creator_checkpoint")) {
         throw new Error("Windows サービスの要求を確認できません。");
       }
       return result.offer;

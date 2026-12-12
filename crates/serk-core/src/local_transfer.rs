@@ -107,6 +107,22 @@ pub enum Subject {
         key_epoch: u64,
     },
     CreatorCheckpoint,
+    CreatorRegistration {
+        account_tag: String,
+        signer_id: String,
+        service_id: String,
+        public_key: String,
+        initialize: bool,
+    },
+}
+
+impl Subject {
+    pub fn is_creator_transfer(&self) -> bool {
+        matches!(
+            self,
+            Self::CreatorCheckpoint | Self::CreatorRegistration { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +161,28 @@ impl Scope {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
             return Err(Error::MalformedPayload);
+        }
+        if let Subject::CreatorRegistration {
+            account_tag,
+            signer_id,
+            service_id,
+            public_key,
+            ..
+        } = &self.subject
+        {
+            let hex = |text: &str, len| {
+                text.len() == len
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            if !hex(account_tag, 12)
+                || !hex(signer_id, 32)
+                || !hex(service_id, 32)
+                || decode::<32>(public_key).is_err()
+            {
+                return Err(Error::MalformedPayload);
+            }
         }
         if let Subject::VaultKey {
             vault_id,

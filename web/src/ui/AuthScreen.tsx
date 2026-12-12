@@ -54,6 +54,7 @@ export function AuthScreen({
   notice,
   info = null,
   preferRecovery = false,
+  creatorRegistration = false,
   resumeEmail = null,
   onLogin,
 }: {
@@ -65,6 +66,7 @@ export function AuthScreen({
   info?: string | null;
   /** 2 つ目の要素の画面を、復旧コードの入力から始める（削除のために復旧コードでログインし直す）。 */
   preferRecovery?: boolean;
+  creatorRegistration?: boolean;
   /**
    * `afterLogin` はログインの直後に Vault の画面で出すエラー。`openPasskeys` は、復旧コードで
    * ログインしたので、ログインの直後に設定のパスキーの節を開く（ADR 0015 の 5）。
@@ -83,6 +85,7 @@ export function AuthScreen({
         onEmailChange={setEmail}
         onLogin={onLogin}
         preferRecovery={preferRecovery}
+        creatorRegistration={creatorRegistration}
         showForm={registered}
         onSwitch={() => {
           setRegistered(false);
@@ -213,6 +216,7 @@ function LoginForm({
   onEmailChange,
   onLogin,
   preferRecovery = false,
+  creatorRegistration = false,
   showForm,
   onSwitch,
   messages,
@@ -222,6 +226,7 @@ function LoginForm({
   onEmailChange: (email: string) => void;
   onLogin: (session: VaultSession, afterLogin?: string, openPasskeys?: boolean) => void;
   preferRecovery?: boolean;
+  creatorRegistration?: boolean;
   /** 保存したアカウントがあっても、登録したアカウントのメールアドレスで入力させる（登録の直後）。 */
   showForm: boolean;
   onSwitch: () => void;
@@ -335,7 +340,16 @@ function LoginForm({
       const key = keySaved ? savedSecretKey(pinned) : secretKey;
       if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
-      const session = await VaultSession.login(api, loginEmail, password, key, undefined, undefined, secondFactor);
+      const session = await VaultSession.login(
+        api,
+        loginEmail,
+        password,
+        key,
+        undefined,
+        undefined,
+        secondFactor,
+        creatorRegistration,
+      );
       const stored = !quick && remember ? await saveDeviceAccount(loginEmail, key, expected) : "saved";
       setPassword("");
       setSecretKey("");

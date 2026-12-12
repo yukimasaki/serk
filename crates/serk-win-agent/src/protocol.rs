@@ -274,6 +274,7 @@ pub enum Command {
         account_id: String,
         account_tag: String,
         material: SecretString,
+        replace: bool,
     },
     LocalTransferBegin {
         scope: serk_core::local_transfer::Scope,
@@ -568,6 +569,8 @@ struct RawRequest<'a> {
     recipient: Option<String>,
     #[serde(default)]
     request_nonce: Option<String>,
+    #[serde(default)]
+    replace_web_pairing: Option<bool>,
     #[serde(default)]
     transfer_origin: Option<String>,
     #[serde(default)]
@@ -1147,6 +1150,7 @@ impl Command {
                 account_id: required(r.transfer_account_id, "transfer_account_id")?,
                 account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
                 material: secret_from_raw(required(r.material, "material")?, "material")?,
+                replace: r.replace_web_pairing.unwrap_or(false),
             },
             "local_transfer_begin" => Command::LocalTransferBegin {
                 scope: required(r.transfer_scope, "transfer_scope")?,
@@ -1274,7 +1278,10 @@ impl Command {
                         return Err("invalid checkpoint request".into());
                     }
                 }
-                if scope.subject != serk_core::local_transfer::Subject::CreatorCheckpoint {
+                if !scope.subject.is_creator_transfer()
+                    || (request_id.is_none()
+                        && scope.subject != serk_core::local_transfer::Subject::CreatorCheckpoint)
+                {
                     return Err("invalid checkpoint purpose".into());
                 }
                 scope
@@ -1298,6 +1305,7 @@ impl Command {
                 account_id,
                 account_tag,
                 material,
+                ..
             } => {
                 check_transfer_tag(account_tag)?;
                 serk_core::local_transfer::pairing_slot(origin, account_id)

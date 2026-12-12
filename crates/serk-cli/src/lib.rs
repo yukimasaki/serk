@@ -234,6 +234,9 @@ pub enum VaultCommand {
         /// 高機密の印を付ける（表示と、`serk agent set-policy --from-marks` でポリシーを作る元）。
         #[arg(long)]
         sensitive: bool,
+        /// Windows Hello による作成が使えなければ終了する。
+        #[arg(long)]
+        require_windows_hello: bool,
     },
     /// Vault の名前と高機密の印を変える。
     Edit {
@@ -264,7 +267,11 @@ pub enum VaultCommand {
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
     /// この Windows サービスに WebUI を登録する。
-    PairWeb,
+    PairWeb {
+        /// 古い WebUI の接続を解除して登録し直す。
+        #[arg(long)]
+        replace: bool,
+    },
     /// エージェントが動いているかを確かめる。
     Ping,
     /// エージェントの状態を表示する。
@@ -672,7 +679,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             account::register_creator(&ctx, initialize)?
         }
         Command::Account(AccountCommand::RegisterVaultCreator { initialize }) => {
-            account::register_vault_creator(&ctx, initialize)?
+            local_transfer::register_vault_creator(&ctx, initialize)?
         }
         Command::Account(AccountCommand::RevokeCreatorKey { signer_id }) => {
             account::revoke_creator(&ctx, &signer_id)?
@@ -712,8 +719,15 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             name,
             description,
             sensitive,
+            require_windows_hello,
         }) => {
-            items::vault_create(&ctx, &name, &description, sensitive)?;
+            items::vault_create_with_approval(
+                &ctx,
+                &name,
+                &description,
+                sensitive,
+                require_windows_hello,
+            )?;
         }
         Command::Vault(VaultCommand::Edit {
             vault,
@@ -778,7 +792,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         )?,
         Command::Check(a) => exec::check(&ctx, &a)?,
         Command::Apply(a) => exec::apply(&ctx, &a.config, &a.target, a.only.as_deref(), a.dry_run)?,
-        Command::Agent(AgentCommand::PairWeb) => local_transfer::pair_web(&ctx)?,
+        Command::Agent(AgentCommand::PairWeb { replace }) => {
+            local_transfer::pair_web(&ctx, replace)?
+        }
         Command::Agent(AgentCommand::Forget { tag, user_mode }) => {
             session::agent_forget(&ctx, tag.as_deref(), user_mode)?
         }
@@ -816,7 +832,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Agent(a) => session::agent_command(
             &ctx,
             match a {
-                AgentCommand::PairWeb => "pair-web",
+                AgentCommand::PairWeb { .. } => "pair-web",
                 AgentCommand::Ping => "ping",
                 AgentCommand::Status => "status",
                 AgentCommand::ApprovePolicy => "approve-policy",
