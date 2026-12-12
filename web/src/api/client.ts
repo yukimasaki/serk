@@ -103,6 +103,9 @@ export type ServerVault = {
    * 列を返さない古いサーバでは無い。
    */
   account_key_id?: string | null;
+  key_wrap_kind?: "symmetric" | "hpke";
+  recipient_key_id?: string;
+  recipient_key_generation?: number;
 };
 
 export type ServerItem = {
@@ -231,8 +234,67 @@ export type ApprovalLookup = {
   options: ServerRequestOptions;
 };
 
+/** このアカウントで有効なログインセッション。 */
+export type SessionInfo = {
+  id: string;
+  device_name: string;
+  kind: string;
+  login_method: string;
+  last_used_at: number;
+  current: boolean;
+};
+
+export type CliApprovalConfirmation = {
+  user_code: string;
+  confirmed_device_name: string;
+};
+
 /** 今のトークン（`onTokens` に渡す）。 */
 /** `GET /account` の応答（ADR 0016 の 3-3）。 */
+export type CreatorRegistryPin = {
+  account_id: string;
+  account_key_id: string;
+  version: number;
+  digest: string;
+};
+
+export type CreatorRegistry = {
+  account_id: string;
+  account_key_id: string;
+  version: number;
+  signers: { signer_id: string; service_id: string; public_key: string; revoked: boolean }[];
+  mac: string;
+};
+
+export type AccountEncryptionKey = {
+  account_key_id: string;
+  key_id: string;
+  generation: number;
+  public_key: string;
+  wrapped_private_key: string;
+  public_key_mac: string;
+};
+
+export type AccountEncryptionState = {
+  account_id: string;
+  last_generation: number;
+  key: AccountEncryptionKey | null;
+};
+
+export function isAccountEncryptionState(value: unknown): value is AccountEncryptionState {
+  if (typeof value !== "object" || value === null) return false;
+  const state = value as AccountEncryptionState;
+  if (typeof state.account_id !== "string" || state.account_id === ""
+      || !Number.isSafeInteger(state.last_generation) || state.last_generation < 0) return false;
+  const key = state.key;
+  if (key === null) return true;
+  return typeof key === "object" && key !== null
+    && typeof key.account_key_id === "string" && typeof key.key_id === "string"
+    && key.generation === state.last_generation && key.generation > 0
+    && typeof key.public_key === "string" && typeof key.wrapped_private_key === "string"
+    && typeof key.public_key_mac === "string";
+}
+
 export type AccountInfo = {
   /** アカウントを外に示す ID（16 バイトの base64url）。登録で作り、変えない。 */
   account_id: string;
@@ -676,6 +738,40 @@ export class ApiClient {
     });
   }
 
+  cliApprovalLookup(userCode: string): Promise<ApprovalLookup> {
+    return this.request("POST", "/auth/cli-approval/lookup", {
+      body: { user_code: userCode }, anonymous: true,
+    });
+  }
+
+  async cliApprovalOptions(approvalToken: string): Promise<ServerRequestOptions> {
+    const res = await this.request<{ options: ServerRequestOptions }>("POST", "/auth/cli-approval/options", {
+      body: { approval_token: approvalToken }, anonymous: true,
+    });
+    return res.options;
+  }
+
+  approveCli(approvalToken: string, credential: CredentialBody, confirmation: CliApprovalConfirmation): Promise<void> {
+    return this.request("POST", "/auth/cli-approval/approve", {
+      body: { approval_token: approvalToken, credential, ...confirmation }, anonymous: true,
+    });
+  }
+
+  denyCli(approvalToken: string): Promise<void> {
+    return this.request("POST", "/auth/cli-approval/deny", {
+      body: { approval_token: approvalToken }, anonymous: true,
+    });
+  }
+
+  async sessions(): Promise<SessionInfo[]> {
+    const response = await this.request<{ sessions: SessionInfo[] }>("GET", "/auth/sessions");
+    return response.sessions;
+  }
+
+  revokeSession(id: string): Promise<void> {
+    return this.request("DELETE", `/auth/sessions/${encodeURIComponent(id)}`);
+  }
+
   // ---- パスキー（ADR 0015 の 6） ----
 
   async passkeys(): Promise<PasskeyInfo[]> {
@@ -872,6 +968,7 @@ export class ApiClient {
     remove_passkeys: number[];
     pending_account_key_id: string;
     pending_wrapped_account_key: string;
+    migrate_public_wraps?: boolean;
   }): Promise<{ pendingAccountKeyId: string; passkeys: number }> {
     const generation = this.generation;
     const res = await this.request<{
@@ -894,9 +991,9 @@ export class ApiClient {
   }
 
   /** 作り直しを確定する。新しい世代を返す。 */
-  async finalizeAccountKeyRotation(pendingAccountKeyId: string, expectedGeneration: number): Promise<number> {
+  async finalizeAccountKeyRotation(pendingAccountKeyId: string, expectedGeneration: number, encryption?: { key: AccountEncryptionKey; registry: CreatorRegistry }): Promise<number> {
     const res = await this.request<{ master_key_generation: number }>("POST", "/account/account-key/rotation/finalize", {
-      body: { pending_account_key_id: pendingAccountKeyId, expected_generation: expectedGeneration },
+      body: { pending_account_key_id: pendingAccountKeyId, expected_generation: expectedGeneration, encryption },
     });
     if (!Number.isInteger(res?.master_key_generation)) throw new MalformedResponseError("account/account-key/rotation");
     return res.master_key_generation;
@@ -935,6 +1032,36 @@ export class ApiClient {
       throw new MalformedResponseError("account");
     }
     return res as AccountInfo;
+  }
+
+  creatorRegistry(): Promise<CreatorRegistry | null> {
+    return this.request("GET", "/account/creator-keys");
+  }
+
+  putCreatorRegistry(registry: CreatorRegistry, authKey?: string): Promise<CreatorRegistry> {
+    return this.request("PUT", "/account/creator-keys", { body: { registry, current_auth_key: authKey } });
+  }
+
+  vaultCreationCapabilities(): Promise<{ public_key_wrap: boolean; receipt_public_key: string }> {
+    return this.request("GET", "/account/vault-creation");
+  }
+
+  creatorCheckpoint(): Promise<CreatorRegistryPin | null> {
+    return this.request("GET", "/account/creator-keys/checkpoint");
+  }
+
+  async accountEncryptionKey(): Promise<AccountEncryptionState> {
+    const result = await this.request<unknown>("GET", "/account/encryption-key");
+    if (!isAccountEncryptionState(result)) throw new MalformedResponseError("account encryption key");
+    return result;
+  }
+
+  async putAccountEncryptionKey(key: AccountEncryptionKey, authKey?: string): Promise<AccountEncryptionState> {
+    const result = await this.request<unknown>("PUT", "/account/encryption-key", {
+      body: { key, current_auth_key: authKey },
+    });
+    if (!isAccountEncryptionState(result)) throw new MalformedResponseError("account encryption key");
+    return result;
   }
 
   /** パスワードを変える。サーバはこのセッションも失効させるので、返ったトークンに入れ替える。 */

@@ -899,6 +899,8 @@ fn owned_rows(table: &str) -> Option<&'static str> {
         "users" => "id = ?",
         "sessions"
         | "vaults"
+        | "account_encryption_keys"
+        | "creator_registries"
         | "items"
         | "tombstones"
         | "master_kdf_staged_vaults"
@@ -907,7 +909,8 @@ fn owned_rows(table: &str) -> Option<&'static str> {
         | "second_factor_failures"
         | "webauthn_challenges"
         | "recovery_attempts"
-        | "pending_logins" => "user_id = ?",
+        | "pending_logins"
+        | "cli_approval_requests" => "user_id = ?",
         "used_refresh_tokens" | "sync_continuations" | "session_vault_scopes" => BY_SESSION,
         "item_revisions" => "item_pk IN (SELECT pk FROM items WHERE user_id = ?)",
         // そのメールアドレスに宛てた未使用の招待（`users` を参照しないので、削除で消す。ADR 0016 の 5-1）。
@@ -938,6 +941,11 @@ async fn seed_every_table(pool: &SqlitePool, email: &str, base: i64) {
             .unwrap();
     let (vault_pk, item_pk) = (base + 1, base + 2);
     let statements = [
+        "INSERT INTO creator_registries (user_id, account_key_id, version, registry_json)
+         VALUES (?1, 'a', 1, '{}')",
+        "INSERT INTO account_encryption_keys
+            (user_id, account_key_id, key_id, generation, public_key, wrapped_private_key, public_key_mac)
+         VALUES (?1, 'a', '0123456789abcdef0123456789abcdef', 1, 'p', 'w', 'm')",
         "INSERT INTO vaults (pk, user_id, id, encrypted_metadata, wrapped_key, generation, version,
                              sync_cursor, data_bytes, created_at, updated_at, key_epoch)
          VALUES (?2, ?1, 'v', 'm', 'w', 1, 1, 1, 2, 0, 0, 1)",
@@ -976,6 +984,12 @@ async fn seed_every_table(pool: &SqlitePool, email: &str, base: i64) {
         "INSERT INTO pending_logins (id, user_id, poll_secret_hash, user_code_hash, created_at,
                                      expires_at)
          VALUES (hex(randomblob(8)), ?1, randomblob(32), randomblob(32), 0, 9999999999999)",
+        "INSERT INTO cli_approval_requests
+             (id, user_id, credential_id, auth_epoch, poll_secret_hash, user_code_hash,
+              expected_email_hash, device_name, created_at, expires_at)
+         SELECT hex(randomblob(8)), user_id, id, 0, randomblob(32), randomblob(32),
+                randomblob(32), 'test CLI', 0, 9999999999999
+         FROM webauthn_credentials WHERE user_id = ?1",
         "INSERT INTO recovery_attempts (id, user_id, secret_hash, recovery_key_id, account_key_id,
                                          auth_epoch, second_factor_required, device_name,
                                          created_at, expires_at)

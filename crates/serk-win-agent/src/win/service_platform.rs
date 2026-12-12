@@ -7,15 +7,22 @@
 
 use std::path::PathBuf;
 
+use serk_core::creator::CreatorSigningKey;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
 use super::{dpapi, svcdir};
 use crate::engine::PromptText;
 use crate::protocol::ErrorCode;
 use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_slice};
-use crate::service::{Approval, Platform, PlatformError};
+use crate::service::{Approval, CreatorEnrollment, Platform, PlatformError};
 use crate::svcdata::{
     POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE, decode_service_unlock_key,
     encode_policy_version, encode_service_unlock_key,
 };
+use serk_core::creator::CreatorRegistryPin;
+use serk_core::local_transfer::Scope;
+use serk_core::vault_creation::{CreatorServiceAccount, CreatorSetup};
 
 fn internal(m: impl Into<String>) -> PlatformError {
     PlatformError::new(ErrorCode::Internal, m)
@@ -40,9 +47,128 @@ impl ServicePlatform {
     fn write(&self, name: &str, data: &[u8]) -> Result<(), PlatformError> {
         svcdir::write_file(&self.dir, name, data, &self.service_sid).map_err(internal)
     }
+    fn load_creator_signer(
+        &self,
+        account_id: &str,
+        create: bool,
+    ) -> Result<(CreatorSigningKey, String), PlatformError> {
+        const MAGIC: &[u8; 8] = b"SERKCSK1";
+        const MAX_KEYS: usize = 64;
+        let account_hash = Sha256::digest(account_id.as_bytes());
+        let tag: String = account_hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let name = format!("creator-{tag}.dpapi");
+        let entropy = Some(account_hash.as_ref());
+        let mut service_id = [0; 16];
+        let key = match self.read(&name)? {
+            Some(blob) => {
+                let plain = dpapi::unprotect(&blob, entropy).map_err(internal)?;
+                let bytes = plain
+                    .strip_prefix(MAGIC)
+                    .filter(|bytes| bytes.len() == 48)
+                    .ok_or_else(|| internal("署名鍵ファイルの形式が不正です"))?;
+                service_id.copy_from_slice(&bytes[..16]);
+                CreatorSigningKey::from_slice(&bytes[16..])
+                    .map_err(|err| internal(err.to_string()))?
+            }
+            None if !create => {
+                return Err(PlatformError::new(
+                    ErrorCode::NotFound,
+                    "署名鍵がありません",
+                ));
+            }
+            None => {
+                let mut count = 0;
+                for entry in
+                    std::fs::read_dir(&self.dir).map_err(|err| internal(err.to_string()))?
+                {
+                    let entry = entry.map_err(|err| internal(err.to_string()))?;
+                    count +=
+                        usize::from(entry.file_name().to_string_lossy().starts_with("creator-"));
+                    if count >= MAX_KEYS {
+                        return Err(internal("このサービスの署名鍵の上限に達しました"));
+                    }
+                }
+                getrandom::getrandom(&mut service_id).map_err(|err| internal(err.to_string()))?;
+                let key = CreatorSigningKey::generate().map_err(|err| internal(err.to_string()))?;
+                let mut plain = Zeroizing::new([0u8; 56]);
+                plain[..8].copy_from_slice(MAGIC);
+                plain[8..24].copy_from_slice(&service_id);
+                plain[24..].copy_from_slice(key.seed());
+                let blob = dpapi::protect(plain.as_ref(), entropy).map_err(internal)?;
+                self.write(&name, &blob)?;
+                key
+            }
+        };
+        let service_id = service_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok((key, service_id))
+    }
+}
+
+fn checkpoint_file(scope: &Scope) -> Result<String, PlatformError> {
+    let identity = serde_json::to_vec(&(&scope.origin, &scope.account_id, &scope.account_key_id))
+        .map_err(|err| internal(err.to_string()))?;
+    Ok(format!("checkpoint-{:x}.json", Sha256::digest(identity)))
+}
+
+fn creator_setup_file(account: &CreatorServiceAccount) -> Result<String, PlatformError> {
+    let identity = serde_json::to_vec(account).map_err(|err| internal(err.to_string()))?;
+    Ok(format!("create-vault-{:x}.json", Sha256::digest(identity)))
 }
 
 impl Platform for ServicePlatform {
+    fn load_creator_setup(
+        &self,
+        account: &CreatorServiceAccount,
+    ) -> Result<Option<CreatorSetup>, PlatformError> {
+        let Some(bytes) = self.read(&creator_setup_file(account)?)? else {
+            return Ok(None);
+        };
+        let setup: CreatorSetup = serde_json::from_slice(&bytes)
+            .map_err(|_| internal("Vault 作成用の登録を読めません"))?;
+        if setup.service_account() != *account {
+            return Err(internal("Vault 作成用の登録が一致しません"));
+        }
+        Ok(Some(setup))
+    }
+
+    fn save_creator_setup(&self, setup: &CreatorSetup) -> Result<(), PlatformError> {
+        let bytes = serde_json::to_vec(setup).map_err(|err| internal(err.to_string()))?;
+        self.write(&creator_setup_file(&setup.service_account())?, &bytes)
+    }
+
+    fn load_creator_checkpoint(
+        &self,
+        scope: &Scope,
+    ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
+        let Some(bytes) = self.read(&checkpoint_file(scope)?)? else {
+            return Ok(None);
+        };
+        let corrupt = || internal("署名鍵一覧の確認値を読み込めません");
+        let pin: CreatorRegistryPin = serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
+        if pin.validate().is_err()
+            || pin.account_id != scope.account_id
+            || pin.account_key_id != scope.account_key_id
+        {
+            return Err(corrupt());
+        }
+        Ok(Some(pin))
+    }
+
+    fn save_creator_checkpoint(
+        &self,
+        scope: &Scope,
+        pin: &CreatorRegistryPin,
+    ) -> Result<(), PlatformError> {
+        let body = serde_json::to_vec(pin).map_err(|err| internal(err.to_string()))?;
+        self.write(&checkpoint_file(scope)?, &body)
+    }
+
     /// 署名を確かめたあとに呼ばれる。画面は出さない。
     fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError> {
         let unavailable = |m: &str| {
@@ -78,6 +204,30 @@ impl Platform for ServicePlatform {
         }
     }
 
+    fn creator_enrollment(
+        &self,
+        account_id: &str,
+        nonce: &[u8; 32],
+        create: bool,
+    ) -> Result<CreatorEnrollment, PlatformError> {
+        let (key, service_id) = self.load_creator_signer(account_id, create)?;
+        Ok(CreatorEnrollment {
+            signer_id: key.signer_id(),
+            service_id,
+            public_key: key.public_key(),
+            proof: key
+                .prove_possession(account_id, nonce)
+                .map_err(|err| internal(err.to_string()))?,
+        })
+    }
+
+    fn creator_signing_key(
+        &self,
+        account_id: &str,
+    ) -> Result<(CreatorSigningKey, String), PlatformError> {
+        self.load_creator_signer(account_id, false)
+    }
+
     fn approve(&self, _prompt: &PromptText) -> Result<Approval, PlatformError> {
         // サービスモードの Service は署名で承認を確かめ、これを呼ばない
         Err(internal("サービスモードでは画面で承認を取りません"))
@@ -94,6 +244,28 @@ impl Platform for ServicePlatform {
 
     fn save_sealed(&self, file: &SealedFile) -> Result<(), PlatformError> {
         self.write(SEALED_FILE, &file.to_json())
+    }
+
+    fn load_web_pairing(
+        &self,
+        slot: &str,
+    ) -> Result<Option<serk_core::local_transfer::PairingKey>, PlatformError> {
+        let Some(blob) = self.read(&format!("web-pairing-{slot}.dpapi"))? else {
+            return Ok(None);
+        };
+        let plain = dpapi::unprotect(&blob, Some(slot.as_bytes())).map_err(internal)?;
+        serk_core::local_transfer::PairingKey::from_slice(&plain)
+            .map(Some)
+            .map_err(|e| internal(e.to_string()))
+    }
+
+    fn save_web_pairing(
+        &self,
+        slot: &str,
+        key: &serk_core::local_transfer::PairingKey,
+    ) -> Result<(), PlatformError> {
+        let blob = dpapi::protect(key.as_bytes(), Some(slot.as_bytes())).map_err(internal)?;
+        self.write(&format!("web-pairing-{slot}.dpapi"), &blob)
     }
 
     /// サービスモードはポリシーの MAC を使わない。

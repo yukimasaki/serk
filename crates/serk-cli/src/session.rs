@@ -9,19 +9,28 @@
 //!
 //! どちらの方式でも、平文の鍵と Secret Key はディスクに書かない。
 
+mod approval;
+
+pub(crate) use approval::USE_WEBUI;
+pub use approval::login as login_with_approval;
+
 use std::collections::BTreeMap;
 use std::io::IsTerminal as _;
 
 use anyhow::Context as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serk_core::account_encryption::{
+    AccountEncryptionBinding, AccountEncryptionSecret, verify_public_key,
+};
+use serk_core::local_transfer::{Scope, Subject};
 use serk_core::{FirstStage, MasterKdfParams, MasterKey, SecretKey, SymmetricKey};
 use zeroize::Zeroizing;
 
 use crate::agent::{self, AgentError, Caller, Link};
 use crate::api::{
-    AccountKeyRewrap, ApiError, Authed, Client, LoginOutcome, MasterKdfState, PendingLogin,
-    PollOutcome, RevokedReason, VaultRewrap, normalize_server,
+    AccountKeyRewrap, ApiError, Authed, Client, LoginOutcome, MasterKdfState, PollOutcome,
+    RevokedReason, VaultRewrap, normalize_server,
 };
 use crate::keyring;
 use crate::keys::{self, Keys, LocalKeys};
@@ -29,10 +38,10 @@ use crate::masterkdf::{self, Masters, WrapKey};
 use crate::prompt::Prompter;
 use crate::secret_key;
 use crate::state::{
-    Account, AgentConfig, Cache, Home, KdfCandidate, KdfDto, KnownMasterKdf, MasterKdfDto, Mode,
-    StoredVault,
+    Account, AccountEncryptionKey, AccountEncryptionState, AgentConfig, Cache, Home, KdfCandidate,
+    KdfDto, KnownMasterKdf, MasterKdfDto, Mode, StoredVault,
 };
-use crate::sync::{SyncOutcome, sync};
+use crate::sync::SyncOutcome;
 
 /// 解錠の既定の有効時間（秒）。
 pub const DEFAULT_UNLOCK_SECS: u64 = 15 * 60;
@@ -91,9 +100,7 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
             "一時保存の容量が上限に達しました。途中の鍵のローテーションを `serk vault rotate-key` で、パスワードの変更を `serk account password` で完了するか、`serk vault rotate-key --abort` でキャンセルしてください",
         ),
         (Some(413), _) => Some("アイテムが大きすぎます"),
-        (Some(403), Some("step_up_required")) => {
-            Some("この操作には、パスキーでの確認が要ります。WebUI で行ってください")
-        }
+        (Some(403), Some("step_up_required")) => Some(USE_WEBUI),
         _ => None,
     };
     match hint {
@@ -126,9 +133,14 @@ fn with_api_on<T>(
     client: &Client,
     f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
 ) -> anyhow::Result<T> {
-    let session = home
-        .load_session()?
-        .context("サーバのセッションがありません。`serk login` でログインしてください")?;
+    let approval_login = home.load_account()?.is_some_and(|a| a.approval_login);
+    let session = home.load_session()?.ok_or_else(|| {
+        if approval_login {
+            anyhow::Error::new(ApiError::SessionExpired).context(approval::LOGIN_AGAIN)
+        } else {
+            anyhow::anyhow!("サーバのセッションがありません。`serk login` でログインしてください")
+        }
+    })?;
     let used = session.session_id.clone();
     // トークンの取り替えは、状態のフォルダのロックの中で行い、そこで保存される。
     let mut authed = Authed::with_store(client, session, home);
@@ -151,8 +163,87 @@ fn with_api_on<T>(
         // 別のコマンドがパスワードを変え、新しいセッションを先に保存していれば、それを消さない
         // （ADR 0016 の 2-4 の 6）。
         home.remove_session_if(&used)?;
+        if approval_login {
+            return result.context(approval::LOGIN_AGAIN);
+        }
     }
     result.map_err(api_error)
+}
+
+pub fn trust_creator_checkpoint(ctx: &Ctx, file: &std::path::Path) -> anyhow::Result<()> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)?
+        .take(4097)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= 4096, "署名鍵一覧の確認値が大きすぎます");
+    let pin: serk_core::creator::CreatorRegistryPin =
+        serde_json::from_slice(&bytes).context("署名鍵一覧の確認値の形式が不正です")?;
+    pin.validate()?;
+    let account = ctx.home.account()?;
+    account.ensure_logged_in()?;
+    anyhow::ensure!(
+        account.account_id.as_deref() == Some(pin.account_id.as_str())
+            && account.newest_known().account_key_id.as_deref()
+                == Some(pin.account_key_id.as_str()),
+        "署名鍵一覧の確認値のアカウントが一致しません"
+    );
+    ctx.home.save_creator_pin(&pin, true)
+}
+
+/// 照合済みのローカルサービスから、サーバ・アカウント・Account Key の一致する控えを取得する。
+pub(crate) fn take_local_creator_checkpoint(
+    home: &Home,
+    account: &Account,
+    link: &mut Link,
+) -> anyhow::Result<()> {
+    let current = account.newest_known();
+    let (Some(account_id), Some(account_key_id)) = (&account.account_id, &current.account_key_id)
+    else {
+        return Ok(());
+    };
+    let scope = Scope {
+        origin: url::Url::parse(&account.server)?
+            .origin()
+            .ascii_serialization(),
+        account_id: account_id.clone(),
+        account_key_id: account_key_id.clone(),
+        subject: Subject::CreatorCheckpoint,
+    };
+    scope.validate()?;
+    let Some(pin) = link.creator_checkpoint(&scope, None)? else {
+        return Ok(());
+    };
+    pin.validate()?;
+    anyhow::ensure!(
+        pin.account_id == scope.account_id && pin.account_key_id == scope.account_key_id,
+        "署名鍵一覧の確認値のアカウントが一致しません"
+    );
+    if home.creator_pin()?.is_some_and(|old| {
+        old.account_id == pin.account_id
+            && old.account_key_id == pin.account_key_id
+            && old.version > pin.version
+    }) {
+        return Ok(());
+    }
+    home.save_creator_pin(&pin, true)
+}
+
+pub fn show_creator_checkpoint(ctx: &Ctx) -> anyhow::Result<()> {
+    let account = ctx.home.account()?;
+    let pin = ctx
+        .home
+        .creator_pin()?
+        .context("署名鍵一覧の確認値がありません")?;
+    anyhow::ensure!(
+        account.account_id.as_deref() == Some(pin.account_id.as_str())
+            && account.newest_known().account_key_id.as_deref()
+                == Some(pin.account_key_id.as_str()),
+        "署名鍵一覧の確認値のアカウントが一致しません"
+    );
+    println!("{}", serde_json::to_string(&pin)?);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -231,23 +322,17 @@ fn sync_locked(
     let mut cache = home.load_cache()?;
     let mut known = home.load_known()?;
     note_legacy_agent_digests(home, &cache);
-    let outcome = match budget {
-        None => with_api(home, account, |api| sync(api, &mut cache, &mut known))?,
-        Some(budget) => {
-            let deadline = std::time::Instant::now() + budget;
-            with_api_on(
-                home,
-                &Client::with_timeout(&account.server, budget),
-                |api| crate::sync::sync_until(api, &mut cache, &mut known, Some(deadline)),
-            )?
-        }
-    };
+    let deadline = budget.map(|limit| std::time::Instant::now() + limit);
+    let outcome = with_sync_budget(home, account, deadline, |api| {
+        crate::sync::sync_until(api, &mut cache, &mut known, deadline)
+    })?;
     // 新しい世代のラップを含むキャッシュは、その世代のパラメータを `account.json` に残してから
     // 保存する（取れなければ前のキャッシュのまま残し、開けなくならないようにする）。
     if let Some(generation) = outcome.master_key_generation {
         take_new_generation(home, account, generation, verify)?;
     }
     take_new_account_keys(home, account, &cache)?;
+    take_account_encryption_key(home, account, &mut cache, deadline)?;
     home.save_known(&known)?;
     home.save_cache(&cache)?;
     if let Some(generation) = outcome.master_key_generation {
@@ -394,6 +479,79 @@ fn take_new_account_keys(home: &Home, account: &Account, cache: &Cache) -> anyho
     Ok(())
 }
 
+/// 同期の残り時間で API を呼ぶ。時間制限の無い同期は従来のクライアントを使う。
+fn with_sync_budget<T>(
+    home: &Home,
+    account: &Account,
+    deadline: Option<std::time::Instant>,
+    f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
+) -> anyhow::Result<T> {
+    let Some(deadline) = deadline else {
+        return with_api(home, account, f);
+    };
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(ApiError::Deadline)?;
+    with_api_on(home, &Client::with_timeout(&account.server, remaining), f)
+}
+
+/// 公開鍵で包んだ Vault と、復号に要る封印済みの鍵レコードを同じキャッシュで保存する。
+fn take_account_encryption_key(
+    home: &Home,
+    account: &Account,
+    cache: &mut Cache,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<()> {
+    let mut vaults = cache
+        .vaults
+        .values()
+        .filter(|v| !v.wrapping.is_symmetric())
+        .peekable();
+    if vaults.peek().is_none() {
+        cache.account_encryption = None;
+        cache.creator_registry = None;
+        return Ok(());
+    }
+    let disk = home.account()?;
+    anyhow::ensure!(
+        disk.tag == account.tag && disk.server == account.server,
+        "アカウントが切り替わりました"
+    );
+    let account_id = match disk.account_id {
+        Some(id) => id,
+        None => {
+            let info = with_sync_budget(home, account, deadline, |api| api.account())?;
+            home.update_master_kdf(|current| {
+                anyhow::ensure!(
+                    current.tag == account.tag
+                        && current.server == account.server
+                        && current
+                            .account_id
+                            .as_ref()
+                            .is_none_or(|id| id == &info.account_id),
+                    "アカウントが切り替わりました"
+                );
+                current.account_id = Some(info.account_id.clone());
+                Ok(())
+            })?;
+            info.account_id
+        }
+    };
+    let matches = |state: &crate::state::AccountEncryptionState| {
+        state.account_id == account_id && vaults.clone().all(|v| state.recipient_for(v).is_some())
+    };
+    if !cache.account_encryption.as_ref().is_some_and(matches) {
+        let state = with_sync_budget(home, account, deadline, |api| api.account_encryption())?;
+        anyhow::ensure!(matches(&state), "公開鍵ラップの受取先を確認できません");
+        cache.account_encryption = Some(state);
+    }
+    let registry = with_sync_budget(home, account, deadline, |api| api.creator_registry())?;
+    cache.creator_registry = registry.filter(|registry| registry.account_id == account_id);
+    cache.attach_account_encryption();
+    Ok(())
+}
+
 /// キャッシュを保存したあとで、最後のページの世代が最も新しい世代と同じなら、旧い世代を消す
 /// （ADR 0012 の 6-1）。同期そのものは済んでいるので、失敗は警告にとどめる（旧い世代は残る）。
 fn prune_generations(home: &Home, account: &Account, generation: i64) {
@@ -427,7 +585,11 @@ const UNLOCK_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(3
 /// 解錠の前のキャッシュ。読み取りと違い、キャッシュが新しくても同期する（ほかの端末で足した Vault に
 /// 気づき、エージェントに鍵を預け直すため。#70）。同期できなければ、今までどおりキャッシュで解錠し、
 /// 同期できなかったことを案内する。2 つ目は同期できたか。
-fn cache_for_unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<(Cache, bool)> {
+fn cache_for_unlock(
+    ctx: &Ctx,
+    account: &Account,
+    strict_sync: bool,
+) -> anyhow::Result<(Cache, bool)> {
     let hint = "ほかの端末で足した Vault や変更は、まだ取り込んでいません。オンラインで `serk sync` のあと `serk unlock` してください";
     if ctx.no_sync {
         eprintln!("注意: 同期せずに（--no-sync）、ローカルのキャッシュで解錠します。{hint}");
@@ -437,19 +599,29 @@ fn cache_for_unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<(Cache, bool
     // パスワードの入力を長く待たせない）。
     let synced = match ctx.home.lock_cache_within(UNLOCK_LOCK_WAIT)? {
         Some(guard) => sync_locked(&ctx.home, account, guard, Some(UNLOCK_SYNC_BUDGET), None),
-        None => Err(anyhow::anyhow!(
+        None => Err(anyhow::Error::new(ApiError::Deadline).context(format!(
             "ほかの serk の同期が {} 秒で終わりませんでした",
             UNLOCK_LOCK_WAIT.as_secs()
-        )),
+        ))),
     };
     match synced {
         Ok((cache, _)) => Ok((cache, true)),
         // サーバが失効させたと明示したら、古いキャッシュを開かずにログインし直しにする（ADR 0018 の 6）。
         Err(e) if is_revoked(&e) => Err(e),
         Err(e) => {
+            let offline = matches!(
+                e.downcast_ref::<ApiError>(),
+                Some(ApiError::Connect { .. } | ApiError::SessionExpired | ApiError::Deadline)
+                    | Some(ApiError::Status {
+                        status: 500..=599,
+                        ..
+                    })
+            );
+            if strict_sync && !offline {
+                return Err(e);
+            }
             eprintln!(
-                "警告: 同期できなかったので、ローカルのキャッシュで解錠します（{}）。{hint}",
-                e.root_cause()
+                "警告: 同期できなかったので、ローカルのキャッシュで解錠します（{e}）。{hint}"
             );
             Ok((ctx.home.load_cache()?, false))
         }
@@ -470,7 +642,7 @@ pub fn cache_for_read(ctx: &Ctx, account: &Account) -> anyhow::Result<Cache> {
         Err(e) => {
             eprintln!(
                 "警告: 同期できなかったので、ローカルのキャッシュを使います（{}）",
-                e.root_cause()
+                e
             );
             Ok(cache)
         }
@@ -481,10 +653,7 @@ pub(crate) fn link_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
     let cfg = account.agent.as_ref().context(
         "account.json にエージェントの設定がありません。`serk login` をやり直してください",
     )?;
-    let pipe = std::env::var("SERK_AGENT_PIPE")
-        .ok()
-        .filter(|p| !p.is_empty())
-        .or_else(|| cfg.pipe.clone());
+    let pipe = agent_pipe(Some(cfg));
     // サービスが登録されていれば、account.json のブリッジは使わない（ADR 0011 の 2）。
     // サービスを外した（ロールバックした）端末では、ログインのときに記録したサービスのフォルダの
     // ブリッジが無くなっているので、user モードのブリッジを置き直す
@@ -526,9 +695,13 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
                 .and_then(|d| d.agent.clone())
                 .or_else(|| account.agent.clone())
                 .unwrap_or_default();
+            let link = if account.approval_login {
+                approval::open_deposited_keys(ctx, account, &cfg)?
+            } else {
+                link_for(ctx, account)?
+            };
             Ok(Keys::Agent(Box::new(
-                keys::AgentKeys::new(link_for(ctx, account)?, account.tag.clone(), &cfg)
-                    .with_home(ctx.home.clone()),
+                keys::AgentKeys::new(link, account.tag.clone(), &cfg).with_home(ctx.home.clone()),
             )))
         }
     }
@@ -621,15 +794,27 @@ fn choose_mode(no_agent: bool) -> Mode {
     }
 }
 
+fn agent_pipe(saved: Option<&AgentConfig>) -> Option<String> {
+    std::env::var("SERK_AGENT_PIPE")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .or_else(|| saved.and_then(|config| config.pipe.clone()))
+}
+
 /// エージェントの方式なら、ブリッジを置いて疎通を確かめる（パスワードを聞く前に）。
-fn prepare_agent(ctx: &Ctx, mode: Mode) -> anyhow::Result<Option<(AgentConfig, Link)>> {
+fn prepare_agent(
+    ctx: &Ctx,
+    mode: Mode,
+    saved: Option<&AgentConfig>,
+) -> anyhow::Result<Option<(AgentConfig, Link)>> {
     if mode != Mode::Agent {
         return Ok(None);
     }
-    let pipe = std::env::var("SERK_AGENT_PIPE")
-        .ok()
-        .filter(|p| !p.is_empty());
+    let pipe = agent_pipe(saved);
     let mut link = agent::open_link(ctx.caller.clone(), pipe.clone(), || {
+        if let Some(config) = saved.filter(|a| a.bridge.is_file()) {
+            return Ok(config.bridge.clone());
+        }
         agent::install_bridge().context(
             "エージェントのブリッジを用意できません（エージェントを使わないときは --no-agent を付けてください）",
         )
@@ -714,7 +899,7 @@ pub fn register(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
         Err(e) => return Err(api_error(e)),
     };
     let mode = choose_mode(args.no_agent);
-    let agent = prepare_agent(ctx, mode)?;
+    let agent = prepare_agent(ctx, mode, None)?;
     let password = read_password(ctx, true)?;
     let sk = SecretKey::generate().map_err(|e| anyhow::anyhow!("{e}"))?;
     show_and_confirm_secret_key(ctx, &sk)?;
@@ -823,7 +1008,7 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     let email = read_email(ctx, args.email.clone())?;
     check_other_account(&ctx.home, &server, &email)?;
     let mode = choose_mode(args.no_agent);
-    let agent = prepare_agent(ctx, mode)?;
+    let agent = prepare_agent(ctx, mode, None)?;
     let client = Client::new(&server);
     let dto = client.kdf_params(&email).map_err(api_error)?;
     let params = kdf_from(&dto)?;
@@ -846,7 +1031,7 @@ pub(crate) fn finish_login(
     kdf: KdfDto,
     first: FirstStage,
     sk: SecretKey,
-    agent: Option<(AgentConfig, Link)>,
+    mut agent: Option<(AgentConfig, Link)>,
     args: &LoginArgs,
 ) -> anyhow::Result<()> {
     let device = device_name(args.device_name.clone());
@@ -877,6 +1062,7 @@ pub(crate) fn finish_login(
         mode,
         agent: agent.as_ref().map(|(cfg, _)| cfg.clone()),
         logged_out: false,
+        approval_login: false,
         kdf_known: Vec::new(),
         kdf_candidate: None,
         policy_marks: None,
@@ -916,6 +1102,10 @@ pub(crate) fn finish_login(
     // （`known-revisions.json`、巻き戻しを比べる基準）は残す。別のアカウントでログインするには
     // `serk purge` が要り、そのときに消える（ADR 0006 の 2.1）。
     ctx.home.save_cache(&Cache::default())?;
+    if let Some((_, link)) = agent.as_mut().filter(|(_, link)| link.is_service()) {
+        let current = ctx.home.account()?;
+        let _ = take_local_creator_checkpoint(&ctx.home, &current, link);
+    }
     let (cache, outcome) = sync_now_with(&ctx.home, &account, Some(&verify))?;
     drop(verify);
     let masters = Masters::derive(&first, &ctx.home.account()?)?;
@@ -924,6 +1114,7 @@ pub(crate) fn finish_login(
     // 鍵導出のコストの切り替え（同期し直すことがある）を先に済ませ、承認の要約に出す Vault と、
     // 実際に鍵を預ける Vault を、同じキャッシュから取る。
     let (masters, cache) = upgrade_after_password(ctx, &first, state, cache, masters);
+    prepare_account_encryption_key_on_unlock(ctx, &first, &masters);
     let link = match agent {
         Some((_, mut link)) => {
             let un = link.unlock()?;
@@ -968,6 +1159,124 @@ pub(crate) fn finish_login(
         cache.vaults.len(),
         outcome.changed_items
     );
+    Ok(())
+}
+
+fn prepare_account_encryption_key_on_unlock(ctx: &Ctx, first: &FirstStage, masters: &Masters) {
+    if ctx.no_sync {
+        return;
+    }
+    if let Err(err) = prepare_account_encryption_key(&ctx.home, first, masters) {
+        if err
+            .downcast_ref::<ApiError>()
+            .is_some_and(|err| err.status() == Some(404))
+        {
+            return;
+        }
+        // 従来の Vault の解錠を維持する。公開鍵の登録・利用では別途検証が必要。
+        eprintln!("警告: アカウントの公開鍵を確認できませんでした。");
+    }
+}
+
+pub(crate) fn prepare_account_encryption_key(
+    home: &Home,
+    first: &FirstStage,
+    masters: &Masters,
+) -> anyhow::Result<()> {
+    let account = home.account()?;
+    let current = account.newest_known();
+    if current.pending_account_key()?.is_some() {
+        return Ok(());
+    }
+    let (Some(account_id), Some(WrapKey::Account { id, key })) = (
+        account.account_id.as_deref(),
+        masters.wrap_key(current.generation)?,
+    ) else {
+        return Ok(());
+    };
+    with_api(home, &account, |api| {
+        let mut state = api.account_encryption()?;
+        if state.account_id != account_id {
+            return Err(ApiError::Malformed("account encryption identity"));
+        }
+        if state.key.is_none() {
+            let generation = state
+                .last_generation
+                .checked_add(1)
+                .filter(|generation| i64::try_from(*generation).is_ok())
+                .ok_or(ApiError::Malformed("account encryption generation"))?;
+            let key_id = serk_core::generate_key_id()
+                .map_err(|_| ApiError::Malformed("recipient key ID"))?;
+            let binding = AccountEncryptionBinding {
+                account_id,
+                key_id: &key_id,
+                generation,
+            };
+            let secret = AccountEncryptionSecret::generate()
+                .map_err(|_| ApiError::Malformed("account encryption key"))?;
+            let proposed = AccountEncryptionKey {
+                account_key_id: id.to_owned(),
+                key_id: key_id.clone(),
+                generation,
+                public_key: URL_SAFE_NO_PAD.encode(secret.public_key()),
+                wrapped_private_key: secret
+                    .seal(key, &binding)
+                    .map_err(|_| ApiError::Malformed("account encryption key"))?,
+                public_key_mac: secret
+                    .authenticate_public_key(key, &binding)
+                    .map_err(|_| ApiError::Malformed("account encryption key"))?,
+            };
+            drop(secret);
+            let auth_key = auth_key_b64(first).map_err(|_| ApiError::Malformed("auth key"))?;
+            state = match api.put_account_encryption(&proposed, &auth_key) {
+                Ok(result) if result.key.as_ref() == Some(&proposed) => result,
+                Ok(_) => return Err(ApiError::Malformed("account encryption key")),
+                Err(err)
+                    if err.status() == Some(409)
+                        && err.code() == Some("account_encryption_key_exists") =>
+                {
+                    api.account_encryption()?
+                }
+                Err(err) => return Err(err),
+            };
+            if state.last_generation != generation {
+                return Err(ApiError::Malformed("account encryption generation"));
+            }
+        }
+        verify_account_encryption_key(&state, account_id, id, key)
+    })?;
+    Ok(())
+}
+
+pub(crate) fn verify_account_encryption_key(
+    state: &AccountEncryptionState,
+    account_id: &str,
+    account_key_id: &str,
+    account_key: &serk_core::AccountKey,
+) -> Result<(), ApiError> {
+    let invalid = || ApiError::Malformed("account encryption key");
+    let key = state
+        .key
+        .as_ref()
+        .filter(|key| {
+            key.account_key_id == account_key_id && key.generation == state.last_generation
+        })
+        .filter(|_| state.account_id == account_id)
+        .ok_or_else(invalid)?;
+    let binding = AccountEncryptionBinding {
+        account_id,
+        key_id: &key.key_id,
+        generation: key.generation,
+    };
+    let public = URL_SAFE_NO_PAD
+        .decode(&key.public_key)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(invalid)?;
+    verify_public_key(account_key, &binding, &public, &key.public_key_mac)
+        .map_err(|_| invalid())?;
+    AccountEncryptionSecret::open(account_key, &binding, &key.wrapped_private_key, &public)
+        .map_err(|_| invalid())?;
     Ok(())
 }
 
@@ -1463,22 +1772,44 @@ fn verify_derived(
     masters: &Masters,
     cache: &Cache,
 ) -> anyhow::Result<()> {
-    if cache.vaults.is_empty() {
-        relogin(ctx, account, first)
-    } else {
-        verify_master(&ctx.home, masters, cache)
+    if !cache.vaults.is_empty() {
+        return verify_master(&ctx.home, masters, cache);
     }
+    if account.approval_login {
+        // 版 2 の Account Key のラップで確かめ、承認で取得したサーバセッションを維持する。
+        anyhow::ensure!(
+            matches!(
+                masters.wrap_key(account.newest_known().generation)?,
+                Some(WrapKey::Account { .. })
+            ),
+            "サーバに接続して `serk sync` を実行してから、もう一度解錠してください"
+        );
+        return Ok(());
+    }
+    relogin(ctx, account, first)
 }
 
 /// キャッシュの Vault の鍵を 1 つ取り出して、Master Key が正しいかを確かめる。
 ///
 /// 取り出しは [`keys::open_vault_key`] を通す（確認済みの鍵の世代と照らし、取り出せたら残す）。
 fn verify_master(home: &Home, masters: &Masters, cache: &Cache) -> anyhow::Result<()> {
-    if let Some(v) = cache.vaults.values().next() {
-        // 鍵の世代が古いときは、その理由のまま返す（パスワードの誤りと取り違えない）。
+    if let Some(v) = cache
+        .vaults
+        .values()
+        .find(|vault| vault.wrapping.is_symmetric())
+    {
         keys::check_vault_epoch(Some(home), v)?;
         keys::open_vault_key_any(Some(home), masters, v)
             .map_err(|_| anyhow::anyhow!("マスターパスワードか Secret Key が違います"))?;
+    } else if !cache.vaults.is_empty() {
+        let mut failure = None;
+        for vault in cache.vaults.values() {
+            match keys::open_vault_key_any(Some(home), masters, vault) {
+                Ok(_) => return Ok(()),
+                Err(err) => failure = Some(err),
+            }
+        }
+        return Err(failure.unwrap_or_else(|| anyhow::anyhow!("Vault の鍵を確認できません")));
     }
     Ok(())
 }
@@ -1545,18 +1876,18 @@ fn upcoming_vaults(
     masters: &Masters,
     cache: &Cache,
 ) -> anyhow::Result<Vec<agent::UpcomingVault>> {
-    cache
-        .vaults
-        .values()
-        .map(|v| {
-            let vk = keys::open_vault_key_any(Some(home), masters, v)?;
-            let name = Zeroizing::new(keys::decrypt_vault_name(&vk, v)?);
-            Ok(agent::UpcomingVault {
-                id: v.id.clone(),
-                name: Some(truncate_name(&name)),
-            })
-        })
-        .collect()
+    let mut upcoming = Vec::new();
+    for vault in cache.vaults.values() {
+        let Some(key) = vault_key_for_deposit(home, masters, vault)? else {
+            continue;
+        };
+        let name = Zeroizing::new(keys::decrypt_vault_name(&key, vault)?);
+        upcoming.push(agent::UpcomingVault {
+            id: vault.id.clone(),
+            name: Some(truncate_name(&name)),
+        });
+    }
+    Ok(upcoming)
 }
 
 /// 承認の要求に添える名前の長さの上限（文字数）。エージェントは名前を 1024 バイトまで受け付け、要約には
@@ -1574,6 +1905,25 @@ fn policy_notice(trusted: Option<bool>) {
              （すべての Vault で毎回承認、時間付きの許可なし）で動いています。ポリシーを確かめて \
              `serk agent approve-policy` を実行すると、ポリシーどおりに動きます。"
         );
+    }
+}
+
+fn vault_key_for_deposit(
+    home: &Home,
+    masters: &Masters,
+    vault: &crate::state::CachedVault,
+) -> anyhow::Result<Option<serk_core::SymmetricKey>> {
+    match keys::open_vault_key_any(Some(home), masters, vault) {
+        Ok(key) => Ok(Some(key)),
+        Err(err) if !vault.wrapping.is_symmetric() => {
+            eprintln!(
+                "警告: Vault {} の署名を確認できないため、鍵を預けませんでした（{}）",
+                vault.id,
+                err.root_cause()
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1597,7 +1947,9 @@ fn deposit_keys(
     for v in cache.vaults.values() {
         // 確認済みの鍵の世代と照らしてから取り出し、取り出せた世代を残す（アイテムが空の
         // Vault でも、このあとの同期で古い世代の鍵を断れるように）。古い鍵は預けない。
-        let vk = keys::open_vault_key_any(Some(home), masters, v)?;
+        let Some(vk) = vault_key_for_deposit(home, masters, v)? else {
+            continue;
+        };
         let meta = keys::decrypt_vault_meta(&vk, v)?;
         opened.push((v, vk, meta.name.clone(), meta.sensitive));
     }
@@ -1657,11 +2009,21 @@ pub(crate) fn agent_master(
     ask_secret_key: bool,
 ) -> anyhow::Result<(FirstStage, Masters, SecretKey, Cache)> {
     let password = read_password(ctx, false)?;
+    let sk = agent_secret_key(ctx, link, account, ask_secret_key)?;
+    masters_from(ctx, account, cache, password, sk)
+}
+
+pub(crate) fn agent_secret_key(
+    ctx: &Ctx,
+    link: &mut Link,
+    account: &Account,
+    ask_secret_key: bool,
+) -> anyhow::Result<SecretKey> {
     let sealed = account
         .agent
         .as_ref()
         .and_then(|a| a.sealed_secret_key.clone());
-    let sk = match sealed.filter(|_| !ask_secret_key) {
+    Ok(match sealed.filter(|_| !ask_secret_key) {
         Some(sealed) => match keys::unseal(link, &account.tag, keys::SEALED_SECRET_KEY, &sealed) {
             Ok(pt) => SecretKey::from_slice(pt.as_bytes())
                 .map_err(|_| anyhow::anyhow!("保存した Secret Key の形式が不正です"))?,
@@ -1669,8 +2031,7 @@ pub(crate) fn agent_master(
             Err(e) => return Err(e),
         },
         None => read_secret_key(ctx)?,
-    };
-    masters_from(ctx, account, cache, password, sk)
+    })
 }
 
 /// マスターパスワードと Secret Key から Master Key を作り、キャッシュの鍵で確かめる。
@@ -1751,6 +2112,10 @@ pub fn master_key(
     account: &mut Account,
     cache: &Cache,
 ) -> anyhow::Result<CurrentMaster> {
+    anyhow::ensure!(
+        !account.approval_login,
+        "この Vault の操作は WebUI で行ってください。CLI で続けるにはパスワードで `serk login` してください"
+    );
     account.ensure_logged_in()?;
     // 同期で取り込んだ世代を含める（ディスクを読み直す）。
     let disk = ctx.home.account()?;
@@ -1790,6 +2155,9 @@ pub fn deposit_vault_keys(
 pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
     account.ensure_logged_in()?;
+    if account.approval_login && !rekey {
+        return approval::unlock(ctx, &account);
+    }
     if account.mode == Mode::Keyring {
         // パスワードを聞く前に、解錠の時間を確かめる。
         keyring::check_timeout(Some(timeout))?;
@@ -1797,7 +2165,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     // 範囲の外のコストなら、パスワードを聞く前に止める。
     masterkdf::check_base(&account.kdf_params()?)?;
     // キャッシュの古さにかかわらず同期する（ほかの端末で足した Vault に気づき、その鍵を預けるため）。
-    let (cache, synced) = cache_for_unlock(ctx, &account)?;
+    let (cache, synced) = cache_for_unlock(ctx, &account, false)?;
     // 第 2 段の今の値（オフラインなら、控えた値のまま開く）。同期だけが失敗しても取りに行く
     // （候補を確かめて片付けるため。ADR 0012 の 6 節）。
     // ほかの端末が作り直した Account Key は、パスワードを入れたあとに確かめてから取り込む。
@@ -1866,6 +2234,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                 take_deferred(ctx, &first, state.as_ref())?;
             }
             let (masters, _) = upgrade_after_password(ctx, &first, state, cache, masters);
+            prepare_account_encryption_key_on_unlock(ctx, &first, &masters);
             drop(first);
             keyring_unlock(&ctx.home, &account, &masters, &sk, timeout)?;
             println!(
@@ -1917,7 +2286,19 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                 if deferred {
                     take_deferred(ctx, &first, state.as_ref())?;
                 }
-                let (masters, cache) = upgrade_after_password(ctx, &first, state, cache, masters);
+                let (masters, cache) = if account.approval_login {
+                    let latest = ctx.home.account()?;
+                    if masters.derived_from(&latest) {
+                        (masters, cache)
+                    } else {
+                        (Masters::derive(&first, &latest)?, ctx.home.load_cache()?)
+                    }
+                } else {
+                    let (masters, cache) =
+                        upgrade_after_password(ctx, &first, state, cache, masters);
+                    prepare_account_encryption_key_on_unlock(ctx, &first, &masters);
+                    (masters, cache)
+                };
                 drop(first);
                 let mut account = ctx.home.account()?;
                 // 切り替えだけが理由で、預けた記録がキャッシュと一致していれば、預け直さない
@@ -2018,7 +2399,9 @@ fn sign_in(
         open_browser(complete);
     }
     eprintln!("承認を待っています…");
-    wait_for_approval(client, &pending)
+    wait_for_approval(pending.interval, LOGIN_EXPIRED, || {
+        client.poll_login(&pending)
+    })
 }
 
 /// `url` が、ログイン先のサーバ（`normalize_server` を通したもの）と同じオリジンの承認の画面か。
@@ -2034,9 +2417,13 @@ fn approval_page(server: &str, url: &str) -> bool {
     }) else {
         return false;
     };
-    let Some((scheme, host)) = server.split_once("://") else {
+    let Some((scheme, server_location)) = server.split_once("://") else {
         return false;
     };
+    let host = server_location.split('/').next().unwrap_or_default();
+    let default_port = if scheme == "https" { ":443" } else { ":80" };
+    let host = host.strip_suffix(default_port).unwrap_or(host);
+    let page_host = origin.1.strip_suffix(default_port).unwrap_or(origin.1);
     let loopback = |h: &str| {
         let (name, port) = h
             .rsplit_once(':')
@@ -2044,9 +2431,11 @@ fn approval_page(server: &str, url: &str) -> bool {
             .unwrap_or((h, ""));
         matches!(name, "localhost" | "127.0.0.1" | "[::1]").then_some(port.to_owned())
     };
-    let same_host = origin.1.eq_ignore_ascii_case(host)
-        || loopback(origin.1).is_some_and(|p| loopback(host) == Some(p));
-    origin.0.eq_ignore_ascii_case(scheme) && same_host && path.starts_with("/login/approve")
+    let same_host = page_host.eq_ignore_ascii_case(host)
+        || loopback(page_host).is_some_and(|p| loopback(host) == Some(p));
+    origin.0.eq_ignore_ascii_case(scheme)
+        && same_host
+        && path.split(['?', '#']).next() == Some("/login/approve")
 }
 
 #[cfg(test)]
@@ -2074,19 +2463,21 @@ const MAX_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60
 /// 承認されるまで、サーバの間隔を守って問い合わせる。`slow_down` なら間隔を 5 秒延ばす（RFC 8628 の
 /// 3.5）。拒否・期限切れ（410）なら止める。通信の失敗とサーバの 5xx は、待つ時間の上限まで問い合わせ
 /// 直す。Ctrl+C で止めたら、保留中のログインはサーバで期限切れになる。
-fn wait_for_approval(
-    client: &Client,
-    pending: &PendingLogin,
-) -> anyhow::Result<crate::state::Session> {
+fn wait_for_approval<T>(
+    poll_interval: u64,
+    expired: &'static str,
+    mut poll: impl FnMut() -> Result<PollOutcome<T>, ApiError>,
+) -> anyhow::Result<T> {
     use std::time::{Duration, Instant};
     let started = Instant::now();
     let mut interval =
-        Duration::from_secs(pending.interval).clamp(Duration::from_secs(1), MAX_POLL_INTERVAL);
+        Duration::from_secs(poll_interval).clamp(Duration::from_secs(1), MAX_POLL_INTERVAL);
     loop {
         let waited = started.elapsed();
-        anyhow::ensure!(waited < APPROVAL_WAIT_LIMIT, LOGIN_EXPIRED);
+        anyhow::ensure!(waited < APPROVAL_WAIT_LIMIT, "{expired}");
         pause(interval.min(APPROVAL_WAIT_LIMIT - waited));
-        match client.poll_login(pending) {
+        anyhow::ensure!(started.elapsed() < APPROVAL_WAIT_LIMIT, "{expired}");
+        match poll() {
             Ok(PollOutcome::Pending) => {}
             Ok(PollOutcome::SlowDown) => {
                 interval = (interval + Duration::from_secs(5)).min(MAX_POLL_INTERVAL);
@@ -2094,6 +2485,7 @@ fn wait_for_approval(
             Ok(PollOutcome::Approved(session)) => return Ok(session),
             Err(ApiError::Connect { .. }) => {}
             Err(ApiError::Status { status, .. }) if status >= 500 => {}
+            Err(e) if e.status() == Some(410) => return Err(anyhow::Error::new(e).context(expired)),
             Err(e) => return Err(second_factor_error(e)),
         }
     }
@@ -2112,7 +2504,7 @@ fn second_factor_error(e: ApiError) -> anyhow::Error {
 
 /// 問い合わせのあいだ待つ（テストでは差し替える）。
 #[cfg(not(test))]
-fn pause(d: std::time::Duration) {
+pub(crate) fn pause(d: std::time::Duration) {
     std::thread::sleep(d);
 }
 
@@ -2124,13 +2516,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn pause(d: std::time::Duration) {
+pub(crate) fn pause(d: std::time::Duration) {
     PAUSE.with(|p| (p.borrow_mut())(d));
 }
 
 /// 承認の画面をブラウザで開く（開けなければ何もしない。URL は表示してある）。
 #[cfg(not(test))]
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     use std::process::{Command, Stdio};
     let mut cmd = if cfg!(target_os = "macos") {
         Command::new("open")
@@ -2149,7 +2541,7 @@ fn open_browser(url: &str) {
 }
 
 #[cfg(test)]
-fn open_browser(_url: &str) {}
+pub(crate) fn open_browser(_url: &str) {}
 
 /// サーバにログインし直して資格を確かめ、新しいセッションに入れ替える。
 fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyhow::Result<()> {
@@ -2525,7 +2917,7 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
     }
 
     // 3. 鍵を作り直す（サービスにはまだ鍵を送らない）
-    let (cache, _) = cache_for_unlock(ctx, &account)?;
+    let (cache, _) = cache_for_unlock(ctx, &account, false)?;
     let account = same_account(ctx, &tag)?;
     let password = read_password(ctx, false)?;
     let sk = match user_mode_secret_key(&mut old, &account) {
@@ -2894,16 +3286,27 @@ pub(crate) fn status_view(ctx: &Ctx, json: bool) -> anyhow::Result<Option<Status
         return Ok(None);
     }
     let cache = ctx.home.load_cache()?;
-    let session = ctx.home.load_session()?.is_some();
+    let session = ctx
+        .home
+        .load_session()?
+        .is_some_and(|s| !account.approval_login || s.refresh_expires_at > crate::api::now_ms());
     let unlock = match account.mode {
         Mode::Keyring => UnlockState::Keyring {
             unlocked: keyring::get_master(&ctx.home, &account.tag)?.is_some(),
         },
-        Mode::Agent => UnlockState::Agent(match link_for(ctx, &account) {
-            Ok(mut link) => link.status().map_err(|e| e.to_string()),
-            Err(e) if json => Err(format!("{e:#}")),
-            Err(e) => return Err(e),
-        }),
+        Mode::Agent => {
+            let link = match &account.agent {
+                Some(config) if account.approval_login => {
+                    approval::open_deposited_keys(ctx, &account, config)
+                }
+                _ => link_for(ctx, &account),
+            };
+            UnlockState::Agent(match link {
+                Ok(mut link) => link.status().map_err(|e| e.to_string()),
+                Err(e) if json => Err(format!("{e:#}")),
+                Err(e) => return Err(e),
+            })
+        }
     };
     Ok(Some(StatusView {
         session,
@@ -2967,6 +3370,8 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         "セッション:   {}",
         if view.session {
             "あり"
+        } else if view.account.approval_login {
+            "なし（`serk login --approval`）"
         } else {
             "なし（`serk login`）"
         }
@@ -3193,6 +3598,142 @@ pub fn agent_set_policy_from_marks(
     Ok(())
 }
 
+/// ファイルや版を受け取らず、対象 Vault の毎回の承認をサービスで有効にする。
+pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Result<()> {
+    let account = ctx.home.account()?;
+    anyhow::ensure!(
+        account.mode == Mode::Agent,
+        "高機密の印を反映するには、常駐エージェント方式でログインしてください"
+    );
+    let mut link = agent::open_link(ctx.caller.clone(), None, || {
+        Err(AgentError::ServiceModeOnly("高機密の印の反映").into())
+    })?;
+    let (cache, _) = sync_now(&ctx.home, &account)?;
+    let store =
+        crate::store::Store::new(cache, open_keys(ctx, &account)?).with_home(ctx.home.clone());
+    let vaults = if selected.is_empty() {
+        store.cache.vaults.values().cloned().collect::<Vec<_>>()
+    } else {
+        selected
+            .iter()
+            .map(|target| store.vault(Some(target)))
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+    let mut targets = BTreeMap::new();
+    let mut unknown = 0;
+    for vault in vaults {
+        match store.keys().vault_sensitive(&vault)? {
+            Some(true) => {
+                crate::keys::check_vault_epoch(Some(&ctx.home), &vault)?;
+                let target = agent::PolicyMarkVault {
+                    vault_id: vault.id.clone(),
+                    generation: u64::try_from(vault.generation)?,
+                    key_epoch: u64::try_from(vault.key_epoch)?,
+                };
+                targets.insert(vault.id, target);
+            }
+            mark if !selected.is_empty() => {
+                let problem = if mark.is_none() {
+                    "高機密の印を確認できません"
+                } else {
+                    "高機密の印がありません"
+                };
+                anyhow::bail!("Vault {}: {problem}", vault.id);
+            }
+            None => unknown += 1,
+            Some(false) => {}
+        }
+    }
+    if unknown > 0 {
+        eprintln!(
+            "高機密の印を確認できない Vault が {unknown} 件あります。反映の対象から除外しました。"
+        );
+    }
+    if targets.is_empty() {
+        anyhow::ensure!(unknown == 0, "反映できる Vault がありません");
+        println!("高機密の印が付いた Vault はありません。");
+        return Ok(());
+    }
+    let targets: Vec<_> = targets.into_values().collect();
+    let mut changed = false;
+    let mut confirmed_version = None;
+    for (i, batch) in targets.chunks(agent::MAX_POLICY_MARK_VAULTS).enumerate() {
+        let applied = link
+            .set_policy_from_marks(&account.tag, batch)
+            .with_context(|| format!("高機密の印を反映できませんでした（{} 回目の反映）", i + 1))?;
+        remember_policy_marks(ctx, &account, batch, &applied)?;
+        anyhow::ensure!(
+            confirmed_version.is_none_or(|v| v == applied.previous_policy_version),
+            "処理中に別の承認ポリシーが適用されました。取り込み前に同じコマンドで全対象を確認してください"
+        );
+        confirmed_version = Some(applied.policy_version);
+        changed |= applied.applied;
+    }
+    if changed {
+        println!(
+            "対象の Vault で毎回の承認を確認しました（{} 件）。",
+            targets.len()
+        );
+    } else {
+        println!("対象の Vault はすべて毎回の承認になっています。");
+    }
+    Ok(())
+}
+
+fn remember_policy_marks(
+    ctx: &Ctx,
+    account: &Account,
+    targets: &[agent::PolicyMarkVault],
+    applied: &agent::AppliedPolicyMarks,
+) -> anyhow::Result<()> {
+    let saved = ctx.home.update_account(|disk| {
+        disk.ensure_logged_in()?;
+        anyhow::ensure!(
+            disk.mode == Mode::Agent
+                && disk.tag == account.tag
+                && (account.account_id.is_none() || disk.account_id == account.account_id),
+            "ログイン先が変わりました"
+        );
+        if disk
+            .policy_marks
+            .as_ref()
+            .is_some_and(|r| r.version > applied.policy_version)
+        {
+            return Ok(());
+        }
+        let mut record = disk
+            .policy_marks
+            .take()
+            .filter(|r| {
+                r.version == applied.previous_policy_version || r.version == applied.policy_version
+            })
+            .unwrap_or_else(|| crate::state::PolicyMarks {
+                version: applied.policy_version,
+                partial: true,
+                inherited_prompt: Default::default(),
+                prompt: Default::default(),
+                no_prompt: Default::default(),
+                default_prompt: false,
+            });
+        record.version = applied.policy_version;
+        for target in targets {
+            let id = &target.vault_id;
+            record.no_prompt.remove(id);
+            if applied.inherited_vaults.contains(id) {
+                record.prompt.remove(id);
+                record.inherited_prompt.insert(id.clone());
+            } else {
+                record.inherited_prompt.remove(id);
+                record.prompt.insert(id.clone());
+            }
+        }
+        disk.policy_marks = Some(record);
+        Ok(())
+    })?;
+    anyhow::ensure!(saved.is_some(), "ログイン先が変わりました");
+    Ok(())
+}
+
 /// 印とポリシーのずれを、利用者に出す文にする（[`crate::policy_marks::drift`]）。
 fn policy_drift_lines(
     record: Option<&crate::state::PolicyMarks>,
@@ -3213,7 +3754,7 @@ fn policy_drift_lines(
             .collect::<Vec<_>>()
             .join("、")
     };
-    const FIX: &str = "`serk agent set-policy --from-marks <policy.json>` でそろえてください";
+    const FIX: &str = "`serk agent set-policy --from-marks` で反映してください";
     crate::policy_marks::drift(record, current_version, &marks)
         .into_iter()
         .map(|d| match d {
@@ -3223,6 +3764,10 @@ fn policy_drift_lines(
             Drift::PolicyChanged { recorded, current } => format!(
                 "注意: 印からポリシーを作った版 {recorded} のあとに、ポリシーが変わりました（今は版 {current}）。\
                  印とそろっているかは確かめられません。{FIX}"
+            ),
+            Drift::Unverified(ids) => format!(
+                "注意: 高機密の印がある Vault の承認設定を確認できません: {}。{FIX}",
+                names(&ids)
             ),
             Drift::MarkedButNotPrompted(ids) => format!(
                 "注意: 高機密の印があるのに、ポリシーで毎回の承認になっていない Vault があります: {}。{FIX}",

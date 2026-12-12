@@ -1,3 +1,5 @@
+import type { AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin } from "../api/client";
+import type { PublicVaultRecipient } from "./publicVaultWrap";
 /**
  * 鍵束（`Keyring`）を Web Worker の中に置き、画面のスレッドからは呼び出しを送るだけにする。
  *
@@ -210,6 +212,34 @@ export class RemoteKeyring {
     void this.client.call("free", this.handle, []).catch(() => undefined);
   }
 
+  prepareLocalPairing(origin: string, accountId: string): Promise<{ code: string; sealed: string }> {
+    return this.call("prepare_local_pairing", [origin, accountId]);
+  }
+
+  checkLocalPairingEnvelope(origin: string, accountId: string, sealed: string): Promise<boolean> {
+    return this.call("check_local_pairing_envelope", [origin, accountId, sealed]);
+  }
+
+  resumeLocalPairing(origin: string, accountId: string, sealed: string): Promise<string> {
+    return this.call("resume_local_pairing", [origin, accountId, sealed]);
+  }
+
+  verifyLocalPairing(origin: string, accountId: string, sealed: string, receipt: string): Promise<void> {
+    return this.call("verify_local_pairing", [origin, accountId, sealed, receipt]);
+  }
+
+  verifyLocalOffer(offer: string, expected: string, sealed: string): Promise<void> {
+    return this.call("verify_local_offer", [offer, expected, sealed, Date.now()]);
+  }
+
+  prepareLocalCreatorRegistry(offer: string, scope: string, pairing: string, registry?: string, pin?: string): Promise<string> {
+    return this.call("prepare_local_creator_registry", [offer, scope, pairing, registry, pin, Date.now()]);
+  }
+
+  sealLocalCheckpoint(offer: string, expected: string, sealed: string, checkpoint: string): Promise<string> {
+    return this.call("seal_local_checkpoint", [offer, expected, sealed, checkpoint, Date.now()]);
+  }
+
   /** Auth Key を一度だけ取り出す。 */
   takeAuthKey(): Promise<Uint8Array> {
     return this.call("take_auth_key");
@@ -322,8 +352,33 @@ export class RemoteKeyring {
    * その Vault の Vault Key をラップした Account Key の ID（サーバの `account_key_id`。版 1 と古いサーバは
    * `null`）。作り直しのあいだは、これで今か保留の Account Key を選ぶ（ADR 0019 の 5）。
    */
-  openVault(vaultId: string, keyEpoch: number, wrappedKey: string, accountKeyId: string | null = null): Promise<boolean> {
+  openVault(
+    vaultId: string, keyEpoch: number, wrappedKey: string, accountKeyId: string | null = null,
+  ): Promise<boolean> {
     return this.call("open_vault", [vaultId, keyEpoch, wrappedKey, accountKeyId]);
+  }
+
+  createAccountEncryptionKey(accountId: string, accountKeyId: string, generation: number, next = false): Promise<AccountEncryptionKey> {
+    return this.call("create_account_encryption_key", [accountId, accountKeyId, generation, next]);
+  }
+
+  initializeNextCreatorRegistry(accountId: string, next: string): Promise<string> {
+    return this.call("initialize_next_creator_registry", [accountId, next]);
+  }
+
+  verifyAccountEncryptionKey(accountId: string, key: AccountEncryptionKey): Promise<boolean> {
+    return this.call("verify_account_encryption_key", [accountId, key]);
+  }
+
+  verifyCreatorRegistry(accountId: string, registry: CreatorRegistry, pin: CreatorRegistryPin): Promise<string | null> {
+    return this.call("verify_creator_registry", [accountId, registry, pin]);
+  }
+
+  openPublicVault(
+    vaultId: string, epoch: number, wrapped: string, recipient: PublicVaultRecipient,
+    registry: CreatorRegistry, pin: CreatorRegistryPin,
+  ): Promise<string | null> {
+    return this.call("open_public_vault", [vaultId, epoch, wrapped, recipient, registry, pin]);
   }
 
   // ---- 版 2 への切り替え（ADR 0017 の 1） ----

@@ -1069,7 +1069,7 @@ pub(crate) async fn ensure_step_up_if_passkeys(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     user: &AuthUser,
 ) -> ApiResult<()> {
-    let step_up = passkey_count(&mut **tx, user.user_id).await? > 0;
+    let step_up = user.cli_approval || passkey_count(&mut **tx, user.user_id).await? > 0;
     ensure_session(state, &mut **tx, user, step_up).await
 }
 

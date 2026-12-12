@@ -137,11 +137,23 @@ impl TestServer {
     /// 同じ DB で、設定を変えたサーバを起動し直す（管理者が `SERK_KDF_TARGET` を上げて起動し直した）。
     /// 前のサーバは古いプロセスとして残る。`url` は新しいサーバを指す。
     pub fn restart_with(&mut self, settings: serk_server::config::Settings) {
+        self.restart(settings, false);
+    }
+
+    pub fn restart_with_local_webauthn(&mut self, settings: serk_server::config::Settings) {
+        self.restart(settings, true);
+    }
+
+    fn restart(&mut self, mut settings: serk_server::config::Settings, local_webauthn: bool) {
         let pool = self.pool.clone();
         self.url = self.rt.block_on(async move {
-            let state = serk_server::AppState::new(pool, settings).await.unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            if local_webauthn {
+                settings.webauthn.as_mut().unwrap().origin =
+                    format!("http://localhost:{}", addr.port()).parse().unwrap();
+            }
+            let state = serk_server::AppState::new(pool, settings).await.unwrap();
             tokio::spawn(async move {
                 axum::serve(listener, serk_server::router(state))
                     .await
@@ -328,6 +340,7 @@ impl Fixture {
             mode,
             agent: None,
             logged_out: false,
+            approval_login: false,
             kdf_known: Vec::new(),
             kdf_candidate: None,
             policy_marks: None,
@@ -668,9 +681,22 @@ while IFS= read -r line; do
       n=0; [ -f "{d}/stored-$mode" ] && n=$(wc -l < "{d}/stored-$mode")
       pv=0; [ -f '{d}/policy-version' ] && pv=$(cat '{d}/policy-version')
       pp=false; [ -f '{d}/policy-present' ] && pp=$(cat '{d}/policy-present')
-      printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"key_count":%s,"policy_version":%s,"policy_present":%s}}}}\n' "$id" "$n" "$pv" "$pp" ;;
+      unrestored=0; [ ! -f '{d}/unrestored' ] || unrestored=1
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"key_count":%s,"policy_version":%s,"policy_present":%s,"unrestored_keys":%s}}}}\n' "$id" "$n" "$pv" "$pp" "$unrestored" ;;
+    check_keys)
+      available=true
+      for missing in '{d}'/missing-*; do
+        [ -f "$missing" ] || continue
+        key_to_check=${{missing##*/missing-}}
+        case "$line" in *"\"$key_to_check\""*) available=false ;; esac
+      done
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"available":%s}}}}\n' "$id" "$available" ;;
     unlock)
-      if [ -f '{d}/untrusted' ]; then
+      if [ -f '{d}/already-unlocked' ]; then
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"already_unlocked":true}}}}\n' "$id"
+      elif [ -f '{d}/unrestored' ]; then
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"unrestored_keys":1}}}}\n' "$id"
+      elif [ -f '{d}/untrusted' ]; then
         upcoming=true; [ -f '{d}/old-policy' ] && upcoming=false
         printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"policy_trusted":false,"policy_summary_upcoming":%s}}}}\n' "$id" "$upcoming"
       else
@@ -708,6 +734,7 @@ while IFS= read -r line; do
       fi ;;
     encrypt)
       envelope=sealed
+      [ ! -f '{d}/envelope' ] || envelope=$(cat '{d}/envelope')
       if [ -f '{d}/vault-edit-envelope' ]; then
         plaintext=$(printf '%s' "$line" | sed -n 's/.*"plaintext":"\([^"]*\)".*/\1/p')
         if [ "$item" = vault-names ]; then
@@ -722,6 +749,20 @@ while IFS= read -r line; do
         fi
       fi
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"envelope":"%s"}}}}\n' "$id" "$envelope" ;;
+    set_policy_from_marks)
+      printf '%s\n' "$line" > '{d}/mark-policy-req'
+      if [ -f '{d}/old' ]; then
+        printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
+      else
+        printf '%s\n' "$line" >> '{d}/mark-policy-requests'
+        prev=$(wc -l < '{d}/mark-policy-requests')
+        if [ -f '{d}/skip-mark-version-at' ] && [ "$prev" = "$(cat '{d}/skip-mark-version-at')" ]; then
+          prev=$((prev + 1))
+        fi
+        inherited='[]'
+        [ -f '{d}/inherited-mark-policy-vaults' ] && inherited=$(cat '{d}/inherited-mark-policy-vaults')
+        printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"previous_policy_version":%s,"policy_version":%s,"inherited_vaults":%s}}}}\n' "$id" "$prev" "$((prev + 1))" "$inherited"
+      fi ;;
     set_policy)
       printf '%s\n' "$line" > '{d}/set-policy-req'
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"policy_version":2}}}}\n' "$id" ;;
@@ -768,6 +809,10 @@ done
 
     pub fn set_item(&self, item_id: &str, payload: &ItemPayload) {
         self.set_plaintext(item_id, &serde_json::to_vec(payload).unwrap());
+    }
+
+    pub fn set_envelope(&self, envelope: &str) {
+        std::fs::write(self.dir.join("envelope"), envelope).unwrap();
     }
 
     /// 印のファイル（`deny`・`old`・`down`）を置く・消す。

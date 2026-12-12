@@ -17,7 +17,7 @@
 //! 文面を返す。呼び出し側はロックを外してダイアログを出し、承認されたら
 //! [`AgentCore::complete_prompt`] を呼ぶ。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serk_core::{Envelope, Plaintext, SymmetricKey};
@@ -578,6 +578,12 @@ impl AgentCore {
             .ok_or(EngineError::Locked)
     }
 
+    /// 指定した鍵のすべてが現在の解錠セッションにあるか確認する。
+    pub fn check_keys(&mut self, now: Instant, key_ids: &[String]) -> Result<bool, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        Ok(key_ids.iter().all(|id| session.keys.contains_key(id)))
+    }
+
     /// 鍵の所属（無ければ `None`）と、確かめた時点の解錠の世代を返す。
     /// 復元できなかった鍵と同じ ID なら `KeyConflict`。
     pub fn key_lookup(
@@ -590,6 +596,64 @@ impl AgentCore {
             return Err(EngineError::KeyConflict);
         }
         Ok((s.keys.get(key_id).map(|k| k.vault_id.clone()), s.generation))
+    }
+
+    /// 現行の Vault Key が預託済みかを確かめ、承認に結び付ける鍵 ID を返す。
+    /// ポリシーは Vault ID 単位なので、別のアカウントと ID が重複していれば断る。
+    pub fn policy_mark_keys(
+        &mut self,
+        now: Instant,
+        account_tag: &str,
+        vaults: &[crate::protocol::ExtensionVaultRef],
+    ) -> Result<(u64, Vec<String>), EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        use subtle::ConstantTimeEq as _;
+
+        let mut targets = Vec::new();
+        for vault in vaults {
+            let suffix = extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
+            let expected = format!("{account_tag}{suffix}");
+            let key = session
+                .keys
+                .get(&expected)
+                .filter(|key| key.vault_id == vault.vault_id)
+                .ok_or(EngineError::NotFound)?;
+            // 識別子は状態ディレクトリごとに異なる。現行の Vault Key と同じ世代・同じ鍵を
+            // 預かっている識別子は、同じ Vault の別プロファイルとして扱う。
+            let profiles: BTreeSet<_> = session
+                .keys
+                .iter()
+                .filter_map(|(id, candidate)| {
+                    let tag = id.strip_suffix(&suffix)?;
+                    (candidate.vault_id == vault.vault_id
+                        && bool::from(candidate.key.as_bytes().ct_eq(key.key.as_bytes())))
+                    .then_some(tag)
+                })
+                .collect();
+            targets.push(expected);
+            for (id, vault_id) in session
+                .keys
+                .iter()
+                .map(|(id, key)| (id, &key.vault_id))
+                .chain(
+                    session
+                        .unrestored
+                        .iter()
+                        .map(|(id, key)| (id, &key.vault_id)),
+                )
+            {
+                if vault_id == &vault.vault_id {
+                    if !id
+                        .split_once(":v:")
+                        .is_some_and(|(tag, _)| profiles.contains(tag))
+                    {
+                        return Err(EngineError::KeyConflict);
+                    }
+                    targets.push(id.clone());
+                }
+            }
+        }
+        Ok((session.generation, targets))
     }
 
     /// 操作を許可するか、承認ダイアログが要るかを決める。
@@ -923,6 +987,21 @@ impl AgentCore {
             }
         }
         self.forget(now, generation, &KeySelector::Ids(ids.to_vec()), save)
+    }
+
+    /// 作成済みの Vault のメタデータを、Vault 専用の AAD で開く。
+    pub fn created_vault_metadata(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        vault_id: &str,
+        envelope: &str,
+    ) -> Result<serk_core::VaultMetadata, EngineError> {
+        let entry = self.key_in(now, generation, key_id, vault_id)?;
+        let envelope: Envelope = envelope.parse().map_err(|_| EngineError::Crypto)?;
+        serk_core::decrypt_vault_metadata(&entry.key, &entry.vault_id, &envelope)
+            .map_err(|_| EngineError::Crypto)
     }
 
     /// 預かった Vault 鍵で 1 つのエンベロープを復号する（承認は済んでいること）。
@@ -1332,7 +1411,7 @@ fn timed_grant_lines(c: &PolicyConfig) -> Result<Vec<String>, String> {
 ///
 /// 拡張に鍵が渡る範囲を決める設定なので、[`timed_grant_lines`] と同じく省略せずに全件出す。
 /// [`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
-fn extension_line(c: &PolicyConfig) -> Result<String, String> {
+pub(crate) fn extension_line(c: &PolicyConfig) -> Result<String, String> {
     let listed: Vec<String> = c
         .extension_vaults()
         .into_iter()
@@ -2287,6 +2366,41 @@ mod tests {
             extension_key_suffix("vault-a", 1, 2),
             extension_key_suffix("vault-a", 2, 1)
         );
+    }
+
+    #[test]
+    fn extension_does_not_export_creator_authenticated_vault_keys() {
+        let now = Instant::now();
+        let mut core = AgentCore::new(config());
+        core.unlock(now, 0, material(false)).unwrap();
+        let generation = core.generation(now).unwrap();
+        let suffix = extension_key_suffix("dev", 1, 2).replacen(":v:", ":c:", 1);
+        core.store_key(
+            now,
+            generation,
+            &format!("acc{suffix}"),
+            "dev",
+            vkey(3),
+            false,
+            &mut no_save,
+        )
+        .unwrap();
+        let recipient = serk_core::transfer::TransferSecret::generate().unwrap();
+        let refs = [crate::protocol::ExtensionVaultRef {
+            vault_id: "dev".into(),
+            generation: 1,
+            key_epoch: 2,
+        }];
+        let wraps = core
+            .wrap_for_extension(
+                now,
+                generation,
+                &recipient.public_key(),
+                "fixture-nonce",
+                &refs,
+            )
+            .unwrap();
+        assert_eq!(wraps, vec![None]);
     }
 
     #[test]

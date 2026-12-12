@@ -24,6 +24,9 @@
 //!   高機密の Vault には、ポリシーでその Vault に `allow_timed_grant` を許したときだけ時間付きの許可を
 //!   提示し、ほかは今回のみの許可だけを提示する（ADR 0011 の 3）
 
+mod local_transfer;
+mod vault_creation;
+
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
@@ -32,6 +35,10 @@ use std::time::Instant;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
+use serk_core::creator::CreatorRegistryPin;
+use serk_core::creator::CreatorSigningKey;
+use serk_core::local_transfer::{Scope, Subject as TransferSubject};
+use serk_core::vault_creation::{CreatorServiceAccount, CreatorSetup};
 use serk_core::{Envelope, SymmetricKey};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -43,14 +50,14 @@ use crate::approver::MAX_REQUEST_LEN;
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ForgetRequest, Forgotten, PromptText, StoredKey,
-    UnlockMaterial, is_device_vault,
+    UnlockMaterial, extension_line, is_device_vault, sanitize_for_prompt,
 };
 use crate::policy::PolicyConfig;
 use crate::protocol::{
-    CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, KeySelector, MAX_LINE_BYTES,
-    MAX_PLAINTEXT_LEN, MAX_POLICY_VERSION, Operation, PROTOCOL_VERSION, RecordKind, Request,
-    Response, SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN, base64_len,
-    is_valid_id, parse_request_version,
+    CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, ExtensionVaultRef,
+    KeySelector, MAX_LINE_BYTES, MAX_PLAINTEXT_LEN, MAX_POLICY_LEN, MAX_POLICY_VERSION, Operation,
+    PROTOCOL_VERSION, RecordKind, Request, Response, SERVICE_PROTOCOL_VERSION, SealedNames,
+    SecretString, VAULT_KEY_LEN, base64_len, is_valid_id, parse_request_version,
 };
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
@@ -93,10 +100,75 @@ pub enum Approval {
     Denied(DenyReason),
 }
 
+#[derive(serde::Serialize)]
+pub struct CreatorEnrollment {
+    pub signer_id: String,
+    pub service_id: String,
+    pub public_key: String,
+    pub proof: String,
+}
+
 /// OS ごとの処理。
 pub trait Platform: Send + Sync {
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を取り出す（初回は作って保護する）。
     fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError>;
+    fn creator_enrollment(
+        &self,
+        _account_id: &str,
+        _nonce: &[u8; 32],
+        _create: bool,
+    ) -> Result<CreatorEnrollment, PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "署名鍵の登録はサービスモードで行います",
+        ))
+    }
+
+    fn creator_signing_key(
+        &self,
+        _account_id: &str,
+    ) -> Result<(CreatorSigningKey, String), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "署名鍵はサービスモードで使います",
+        ))
+    }
+    fn load_creator_setup(
+        &self,
+        _account: &CreatorServiceAccount,
+    ) -> Result<Option<CreatorSetup>, PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "Vault の作成にはサービスモードが必要です",
+        ))
+    }
+    fn save_creator_setup(&self, _setup: &CreatorSetup) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "Vault の作成にはサービスモードが必要です",
+        ))
+    }
+
+    fn load_creator_checkpoint(
+        &self,
+        _scope: &Scope,
+    ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "確認値の登録はサービスモードで行います",
+        ))
+    }
+    fn save_creator_checkpoint(
+        &self,
+        _scope: &Scope,
+        _pin: &CreatorRegistryPin,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "確認値の登録はサービスモードで行います",
+        ))
+    }
+
     /// 承認ダイアログを出す。時間付き許可を提示するとき（`prompt.timed` がある）は、
     /// 本人確認の前に、今回のみ・時間付き・拒否を利用者に選ばせる。
     fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError>;
@@ -108,6 +180,24 @@ pub trait Platform: Send + Sync {
     fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError>;
     /// ポリシーの MAC のファイルを書く（置き換える）。
     fn save_policy_mac(&self, file: &[u8]) -> Result<(), PlatformError>;
+    fn load_web_pairing(
+        &self,
+        _slot: &str,
+    ) -> Result<Option<serk_core::local_transfer::PairingKey>, PlatformError> {
+        Ok(None)
+    }
+
+    fn save_web_pairing(
+        &self,
+        _slot: &str,
+        _key: &serk_core::local_transfer::PairingKey,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "サービスモードが必要です",
+        ))
+    }
+
     /// 署名を確かめたポリシーの本文と版番号を書く（サービスモードの `set_policy`）。版番号を先に書く。
     fn save_policy(&self, _version: u64, _body: &[u8]) -> Result<(), PlatformError> {
         Err(PlatformError::new(
@@ -142,6 +232,7 @@ struct Signed {
     /// サービスの起動ごとの乱数（承認の要求に入れる）。
     instance: String,
     pending: Mutex<PendingTable>,
+    local_transfers: Mutex<local_transfer::LocalTransfers>,
     /// 今のポリシーの版番号（`policy.version`）。`set_policy` は、確かめてから適用するまでこれを押さえる。
     /// `core` を持ったまま取らない（`set_policy` はこれを持ったまま `core` を取る）。
     policy_version: Mutex<u64>,
@@ -192,6 +283,8 @@ pub struct Service<P> {
     /// ロック中に `keys.json` を書き換えるあいだと、解錠が `keys.json` を読んでから
     /// メモリに載せ終えるまでを排他にする。`prompt_lock` を持ったまま取ってよいが、逆はしない。
     sealed_lock: Mutex<()>,
+    creator_lock: Mutex<()>,
+    vault_drafts: Mutex<vault_creation::Drafts>,
     /// 起動時に読んだ `policy.json` の中身（無ければ `None`）。MAC の対象。
     policy_bytes: Option<Vec<u8>>,
     platform: P,
@@ -270,6 +363,8 @@ impl<P: Platform> Service<P> {
             core: Mutex::new(AgentCore::new(config)),
             prompt_lock: Mutex::new(()),
             sealed_lock: Mutex::new(()),
+            creator_lock: Mutex::new(()),
+            vault_drafts: Mutex::default(),
             policy_bytes,
             platform,
             clock,
@@ -295,6 +390,7 @@ impl<P: Platform> Service<P> {
             user_sid,
             instance: new_instance_id()?,
             pending: Mutex::new(PendingTable::default()),
+            local_transfers: Mutex::default(),
             policy_version: Mutex::new(policy_version),
             policy_present: std::sync::atomic::AtomicBool::new(policy_present),
         }));
@@ -321,8 +417,10 @@ impl<P: Platform> Service<P> {
     /// `lock` では捨てない。ロックの世代番号が変わるので、保留中の要求に付けた署名は `locked` で
     /// 断られる（捨てると、理由の分からない `denied` になる）。
     fn drop_pending(&self) {
+        lock_ignoring_poison(&self.vault_drafts).clear();
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).clear();
+            lock_ignoring_poison(&s.local_transfers).clear();
         }
     }
 
@@ -461,9 +559,19 @@ impl<P: Platform> Service<P> {
     /// 期限を過ぎていればロックしてゼロ化する。定期的に呼ぶ。いまロックしたなら真。
     pub fn tick(&self) -> bool {
         let now = self.now();
-        let locked = self.core().tick(now);
+        let (locked, generation) = {
+            let mut core = self.core();
+            (core.tick(now), core.generation(now).ok())
+        };
+        self.expire_vault_drafts(now, generation);
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).purge(now);
+            let mut transfers = lock_ignoring_poison(&s.local_transfers);
+            if locked {
+                transfers.clear();
+            } else {
+                transfers.purge();
+            }
         }
         locked
     }
@@ -486,6 +594,9 @@ impl<P: Platform> Service<P> {
     pub fn handle(&self, req: Request, conn: &ConnectionInfo) -> (Response, Control) {
         let id = req.id;
         let proof = req.approval.as_ref();
+        let now = self.now();
+        let generation = self.core().generation(now).ok();
+        self.expire_vault_drafts(now, generation);
         if proof.is_some() && self.signed().is_none() {
             // user モードは署名での承認を受け付けない（v1 の解釈でも断っている）
             return (
@@ -514,11 +625,71 @@ impl<P: Platform> Service<P> {
                     "pipe_client_pid": conn.pipe_client_pid,
                 }),
             ),
+            Command::CreatorSetup { account } => self.creator_setup(id, &account),
+            Command::RegisterVaultCreator { setup } => {
+                self.register_vault_creator(id, &setup, proof)
+            }
+            Command::BeginVaultCreation {
+                request,
+                resume_existing,
+            } => self.begin_vault_creation(id, &request, resume_existing, conn, proof),
+            Command::CommitVaultCreation {
+                account,
+                draft,
+                server_generation,
+                receipt,
+            } => {
+                self.commit_vault_creation(id, &account, &draft, server_generation, &receipt, conn)
+            }
+            Command::CreatedVaultMetadata {
+                key_id,
+                envelope,
+                ctx,
+            } => self.read_created_vault_metadata(id, conn, key_id, &envelope, ctx, proof),
+            Command::CreatorEnrollment { account_id, nonce } => {
+                self.creator_enrollment(id, &account_id, &nonce, proof)
+            }
+            Command::CreatorCheckpoint { scope, request_id } => {
+                self.creator_checkpoint(id, &scope, request_id.as_deref())
+            }
+            Command::LocalCheckpointOffer { origin, request_id } => {
+                self.local_checkpoint_offer(id, &origin, &request_id)
+            }
             Command::Status => self.status(id),
+            Command::LocalPair {
+                origin,
+                account_id,
+                account_tag,
+                material,
+                replace,
+            } => self.local_pair(
+                id,
+                &origin,
+                &account_id,
+                &account_tag,
+                &material,
+                replace,
+                proof,
+            ),
+            Command::LocalTransferBegin { scope, account_tag } => {
+                self.local_transfer_begin(id, scope, account_tag)
+            }
+            Command::LocalTransferFinish {
+                reply,
+                checkpoint_origin,
+            } => self.local_transfer_finish(id, &reply, proof, checkpoint_origin.as_deref()),
+            Command::CheckKeys { key_ids } => match self.core().check_keys(self.now(), &key_ids) {
+                Ok(available) => Response::ok(id, json!({"available": available})),
+                Err(e) => engine_err(id, &e),
+            },
             Command::Unlock => self.unlock(id, proof),
             Command::Lock => {
                 // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
                 let was = self.core().lock();
+                lock_ignoring_poison(&self.vault_drafts).clear();
+                if let Some(signed) = self.signed() {
+                    lock_ignoring_poison(&signed.local_transfers).clear();
+                }
                 Response::ok(id, json!({"locked": true, "was_unlocked": was}))
             }
             Command::ApprovePolicy { .. } if self.signed().is_some() => Response::err(
@@ -545,6 +716,17 @@ impl<P: Platform> Service<P> {
                     id,
                     ErrorCode::Unsupported,
                     "user モードではブラウザ拡張につなげません（サービスモードだけ）",
+                ),
+            },
+            Command::SetPolicyFromMarks {
+                account_tag,
+                vaults,
+            } => match self.signed() {
+                Some(s) => self.set_policy_from_marks(s, id, &account_tag, &vaults, proof),
+                None => Response::err(
+                    id,
+                    ErrorCode::Unsupported,
+                    "高機密の印の反映にはサービスモードが必要です",
                 ),
             },
             Command::SetPolicy { policy, version } => match self.signed() {
@@ -1110,16 +1292,148 @@ impl<P: Platform> Service<P> {
         ) {
             return resp;
         }
-        if let Err(e) = self.platform.save_policy(new_version, bytes) {
-            // 版番号のファイルだけを書けたかもしれないので、版番号は進めたものとして扱う（ディスクの
-            // 版番号より小さい版を、あとで受け付けないため）。ポリシーは差し替えない
-            *current = new_version;
-            return platform_err(id, e);
+        match self.commit_policy(
+            s,
+            &mut current,
+            &mut self.core(),
+            new_version,
+            bytes,
+            config,
+        ) {
+            Ok(()) => Response::ok(id, json!({"applied": true, "policy_version": new_version})),
+            Err(e) => platform_err(id, e),
         }
+    }
+
+    /// 預託済みの対象 Vault だけを、サービスで都度承認にする。
+    fn set_policy_from_marks(
+        &self,
+        s: &Signed,
+        id: Option<u64>,
+        account_tag: &str,
+        vaults: &[ExtensionVaultRef],
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        // set_policy と同じ順にロックする。署名を待つ間は保持しない。
+        let mut current = lock_ignoring_poison(&s.policy_version);
+        let mut core = self.core();
+        let (generation, targets) = match core.policy_mark_keys(self.now(), account_tag, vaults) {
+            Ok(verified) => verified,
+            Err(EngineError::KeyConflict) => {
+                return bad(
+                    id,
+                    "同じ ID の Vault の鍵が別のアカウントにもあるため、変更できません",
+                );
+            }
+            Err(e) => return engine_err(id, &e),
+        };
+        let base = *current;
+        let mut config = core.config().clone();
+        let mut summary = String::from("serk: 高機密の印を承認ポリシーに反映しますか");
+        let mut changed = false;
+        for vault in vaults {
+            let before = config.vault(&vault.vault_id);
+            if before.require_prompt_every_time && !before.allow_timed_grant {
+                continue;
+            }
+            changed = true;
+            let label = before.display_name.as_ref().map_or_else(
+                || vault.vault_id.clone(),
+                |name| format!("{}（{}）", sanitize_for_prompt(name, 64), vault.vault_id),
+            );
+            let timed = if before.allow_timed_grant {
+                "、時間付きの許可を無効にする"
+            } else {
+                ""
+            };
+            let extension = if before.expose_to_extension && !before.require_prompt_every_time {
+                "、ブラウザ拡張への公開を無効にする"
+            } else {
+                ""
+            };
+            use std::fmt::Write as _;
+            let _ = write!(
+                summary,
+                "\nVault: {label} — 毎回の承認を必須にする{timed}{extension}"
+            );
+            let mut after = before.clone();
+            after.require_prompt_every_time = true;
+            after.allow_timed_grant = false;
+            config.vaults.insert(vault.vault_id.clone(), after);
+        }
+        let inherited: Vec<_> = vaults
+            .iter()
+            .map(|v| v.vault_id.as_str())
+            .filter(|id| !config.vaults.contains_key(*id))
+            .collect();
+        let result = |applied, version| {
+            Response::ok(
+                id,
+                json!({
+                    "applied": applied,
+                    "previous_policy_version": base,
+                    "policy_version": version,
+                    "inherited_vaults": inherited,
+                }),
+            )
+        };
+        if !changed {
+            if proof.is_some() {
+                return bad(id, "承認の対象が変わりました。もう一度実行してください");
+            }
+            return result(false, base);
+        }
+        let extension = match extension_line(&config) {
+            Ok(line) => line,
+            Err(message) => return bad(id, &message),
+        };
+        summary.push('\n');
+        summary.push_str(&extension);
+        let Some(next) = base.checked_add(1).filter(|v| *v <= MAX_POLICY_VERSION) else {
+            return bad(id, "ポリシーの版番号を上げられません");
+        };
+        let Ok(bytes) = config.to_json() else {
+            return Response::err(id, ErrorCode::Internal, "ポリシーを書き出せません");
+        };
+        if bytes.len() > MAX_POLICY_LEN {
+            return bad(id, "変更後のポリシーがサイズの上限を超えます");
+        }
+        // 署名つきの送り直しでも、元の版と預託済みの鍵を照合して同じ変更だけを保存する。
+        if let Err(resp) = self.signed_gate(
+            s,
+            id,
+            Subject::policy_from_marks(&bytes, base, next, &targets),
+            &PromptText::policy(summary).confirm_text(),
+            None,
+            core.lock_epoch(),
+            Some(generation),
+            proof,
+        ) {
+            return resp;
+        }
+        match self.commit_policy(s, &mut current, &mut core, next, &bytes, config) {
+            Ok(()) => result(true, next),
+            Err(e) => platform_err(id, e),
+        }
+    }
+
+    /// 版番号のロックを呼び出し側で保持したまま保存・反映する。
+    fn commit_policy(
+        &self,
+        s: &Signed,
+        current: &mut u64,
+        core: &mut AgentCore,
+        new_version: u64,
+        bytes: &[u8],
+        config: PolicyConfig,
+    ) -> Result<(), PlatformError> {
+        let saved = self.platform.save_policy(new_version, bytes);
+        // 本文の保存が失敗しても、版番号だけを書けたかもしれないので戻さない。
         *current = new_version;
+        saved?;
         s.policy_present
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.core().replace_config(self.now(), config);
+        core.replace_config(self.now(), config);
         // 前のポリシーで作った承認の要求（時間付きの許可を提示したものなど）は使わせない
         {
             let mut pending = lock_ignoring_poison(&s.pending);
@@ -1128,11 +1442,13 @@ impl<P: Platform> Service<P> {
                 ApprovalKind::Forget,
                 ApprovalKind::Policy,
                 ApprovalKind::ExtensionUnlock,
+                ApprovalKind::CreatorEnrollment,
+                ApprovalKind::VaultCreation,
             ] {
                 pending.discard_kind(kind);
             }
         }
-        Response::ok(id, json!({"applied": true, "policy_version": new_version}))
+        Ok(())
     }
 
     /// ポリシーに従って許可を決める。必要なら承認ダイアログを出す。
@@ -1378,6 +1694,141 @@ impl<P: Platform> Service<P> {
         self.core()
             .key_lookup(self.now(), key_id)
             .map_err(|e| engine_err(id, &e))
+    }
+
+    fn creator_checkpoint(
+        &self,
+        id: Option<u64>,
+        scope: &Scope,
+        request_id: Option<&str>,
+    ) -> Response {
+        if self.signed().is_none() {
+            return Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "サービスモードで確認値を取得してください",
+            );
+        }
+        if request_id.is_some_and(|request_id| !self.checkpoint_completed(scope, request_id)) {
+            return Response::ok(id, Value::Null);
+        }
+        let mut checkpoint_scope = scope.clone();
+        checkpoint_scope.subject = TransferSubject::CreatorCheckpoint;
+        match self.platform.load_creator_checkpoint(&checkpoint_scope) {
+            Ok(pin) => Response::ok(id, json!(pin)),
+            Err(err) => platform_err(id, err),
+        }
+    }
+
+    /// 呼び出し元は、専用の要求を Windows Hello で承認し、応答を認証して使い切る。
+    fn accept_creator_checkpoint(
+        &self,
+        scope: &Scope,
+        session_generation: u64,
+        payload: &[u8],
+    ) -> Result<(), PlatformError> {
+        let invalid = || PlatformError::new(ErrorCode::BadRequest, "署名鍵一覧の確認値が不正です");
+        if self.signed().is_none()
+            || scope.subject != TransferSubject::CreatorCheckpoint
+            || scope.validate().is_err()
+        {
+            return Err(invalid());
+        }
+        let pin: CreatorRegistryPin = serde_json::from_slice(payload).map_err(|_| invalid())?;
+        if pin.validate().is_err()
+            || pin.account_id != scope.account_id
+            || pin.account_key_id != scope.account_key_id
+        {
+            return Err(invalid());
+        }
+        let _guard = lock_ignoring_poison(&self.creator_lock);
+        self.accept_creator_checkpoint_locked(scope, session_generation, &pin)
+    }
+
+    fn accept_creator_checkpoint_locked(
+        &self,
+        scope: &Scope,
+        session_generation: u64,
+        pin: &CreatorRegistryPin,
+    ) -> Result<(), PlatformError> {
+        let mut core = self.core();
+        if core.generation(self.now()).ok() != Some(session_generation) {
+            return Err(PlatformError::new(
+                ErrorCode::Locked,
+                "承認中にロックされました",
+            ));
+        }
+        if let Some(old) = self.platform.load_creator_checkpoint(scope)? {
+            if old == *pin {
+                return Ok(());
+            }
+            if old.version >= pin.version {
+                return Err(PlatformError::new(
+                    ErrorCode::BadRequest,
+                    "署名鍵一覧の確認値が巻き戻されています",
+                ));
+            }
+        }
+        self.platform.save_creator_checkpoint(scope, pin)
+    }
+
+    fn creator_enrollment(
+        &self,
+        id: Option<u64>,
+        account_id: &str,
+        nonce: &[u8; 32],
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "署名鍵の登録はサービスモードで行います",
+            );
+        };
+        let _guard = lock_ignoring_poison(&self.creator_lock);
+        let (epoch, generation) = {
+            let mut core = self.core();
+            match core.generation(self.now()) {
+                Ok(generation) => (core.lock_epoch(), generation),
+                Err(err) => return engine_err(id, &err),
+            }
+        };
+        let result = match self.platform.creator_enrollment(account_id, nonce, false) {
+            Err(err) if err.code == ErrorCode::NotFound => {
+                let prompt = ConfirmText {
+                    heading: "署名鍵の登録".into(),
+                    body: format!("アカウント ID {account_id}"),
+                    approve_label: "登録".into(),
+                    timed_label: None,
+                };
+                if let Err(response) = self.signed_gate(
+                    signed,
+                    id,
+                    Subject::creator_enrollment(account_id, nonce),
+                    &prompt,
+                    None,
+                    epoch,
+                    Some(generation),
+                    proof,
+                ) {
+                    return response;
+                }
+                let mut core = self.core();
+                if core.generation(self.now()).ok() != Some(generation) {
+                    return engine_err(id, &EngineError::SessionChanged);
+                }
+                self.platform.creator_enrollment(account_id, nonce, true)
+            }
+            existing => existing,
+        };
+        if self.core().generation(self.now()).ok() != Some(generation) {
+            return engine_err(id, &EngineError::SessionChanged);
+        }
+        match result {
+            Ok(enrollment) => Response::ok(id, json!(enrollment)),
+            Err(err) => platform_err(id, err),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1745,6 +2196,9 @@ mod tests {
 
     #[derive(Default)]
     struct MockState {
+        creators: std::collections::BTreeMap<String, serk_core::creator::CreatorSigningKey>,
+        creator_setups: Vec<CreatorSetup>,
+        checkpoints: std::collections::BTreeMap<(String, String, String), CreatorRegistryPin>,
         approvals: Vec<Approval>,
         prompts: Vec<PromptText>,
         unlock_calls: usize,
@@ -1758,6 +2212,7 @@ mod tests {
         /// `save_policy` で書いた版番号と本文。
         policy: Option<(u64, Vec<u8>)>,
         fail_policy_save: bool,
+        web_pairs: std::collections::BTreeMap<String, serk_core::local_transfer::PairingKey>,
     }
 
     #[derive(Clone)]
@@ -1790,6 +2245,89 @@ mod tests {
             }
             Ok(self.luk.clone())
         }
+        fn creator_signing_key(
+            &self,
+            account_id: &str,
+        ) -> Result<(CreatorSigningKey, String), PlatformError> {
+            let state = self.st();
+            let key = state
+                .creators
+                .get(account_id)
+                .ok_or_else(|| PlatformError::new(ErrorCode::NotFound, "署名鍵がありません"))?;
+            Ok((
+                CreatorSigningKey::from_slice(key.seed()).unwrap(),
+                "0123456789abcdef0123456789abcdef".into(),
+            ))
+        }
+
+        fn load_creator_setup(
+            &self,
+            account: &CreatorServiceAccount,
+        ) -> Result<Option<CreatorSetup>, PlatformError> {
+            Ok(self
+                .st()
+                .creator_setups
+                .iter()
+                .find(|setup| setup.service_account() == *account)
+                .cloned())
+        }
+
+        fn save_creator_setup(&self, setup: &CreatorSetup) -> Result<(), PlatformError> {
+            self.st()
+                .creator_setups
+                .retain(|old| old.service_account() != setup.service_account());
+            self.st().creator_setups.push(setup.clone());
+            Ok(())
+        }
+
+        fn creator_enrollment(
+            &self,
+            account_id: &str,
+            nonce: &[u8; 32],
+            create: bool,
+        ) -> Result<CreatorEnrollment, PlatformError> {
+            let mut state = self.st();
+            if create {
+                state
+                    .creators
+                    .entry(account_id.into())
+                    .or_insert_with(|| serk_core::creator::CreatorSigningKey::generate().unwrap());
+            }
+            let key = state
+                .creators
+                .get(account_id)
+                .ok_or_else(|| PlatformError::new(ErrorCode::NotFound, "署名鍵がありません"))?;
+            Ok(CreatorEnrollment {
+                signer_id: key.signer_id(),
+                service_id: "0123456789abcdef0123456789abcdef".into(),
+                public_key: key.public_key(),
+                proof: key.prove_possession(account_id, nonce).unwrap(),
+            })
+        }
+        fn load_creator_checkpoint(
+            &self,
+            scope: &Scope,
+        ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
+            let identity = (
+                scope.origin.clone(),
+                scope.account_id.clone(),
+                scope.account_key_id.clone(),
+            );
+            Ok(self.st().checkpoints.get(&identity).cloned())
+        }
+        fn save_creator_checkpoint(
+            &self,
+            scope: &Scope,
+            pin: &CreatorRegistryPin,
+        ) -> Result<(), PlatformError> {
+            let identity = (
+                scope.origin.clone(),
+                scope.account_id.clone(),
+                scope.account_key_id.clone(),
+            );
+            self.st().checkpoints.insert(identity, pin.clone());
+            Ok(())
+        }
         fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
             let hook = self.st().on_approve.take();
             if let Some(h) = hook {
@@ -1819,6 +2357,27 @@ mod tests {
             st.saves += 1;
             Ok(())
         }
+        fn load_web_pairing(
+            &self,
+            slot: &str,
+        ) -> Result<Option<serk_core::local_transfer::PairingKey>, PlatformError> {
+            Ok(self.st().web_pairs.get(slot).map(|key| {
+                serk_core::local_transfer::PairingKey::from_slice(key.as_bytes()).unwrap()
+            }))
+        }
+
+        fn save_web_pairing(
+            &self,
+            slot: &str,
+            key: &serk_core::local_transfer::PairingKey,
+        ) -> Result<(), PlatformError> {
+            self.st().web_pairs.insert(
+                slot.to_owned(),
+                serk_core::local_transfer::PairingKey::from_slice(key.as_bytes()).unwrap(),
+            );
+            Ok(())
+        }
+
         fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError> {
             Ok(self.st().policy_mac.clone())
         }
@@ -2133,6 +2692,31 @@ mod tests {
             r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"db","revision":1,"envelope":"{env}"}}"#
         ));
         assert_eq!(v["ok"], true);
+    }
+
+    #[test]
+    fn check_keys_reports_only_whether_the_requested_keys_are_available() {
+        let f = Fixture::new();
+        let query = r#"{"v":1,"cmd":"check_keys","key_ids":["account:dev-key"]}"#;
+        assert_eq!(code(&f.call(query)), "locked");
+
+        let other = generate_unlock_key().unwrap();
+        let mut file = SealedFile::default();
+        file.keys.insert(
+            "other:dev-key".into(),
+            seal(&other, "other:dev-key", "dev", &[1u8; 32]).unwrap(),
+        );
+        f.mock.st().sealed = Some(file);
+        let unlocked = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(unlocked["result"]["unrestored_keys"], 1);
+        assert_eq!(f.call(query)["result"], json!({"available": false}));
+        assert_eq!(f.store("account:dev-key", "dev", false)["ok"], true);
+        assert_eq!(f.call(query)["result"], json!({"available": true}));
+
+        let both =
+            f.call(r#"{"v":1,"cmd":"check_keys","key_ids":["account:dev-key","other:dev-key"]}"#);
+        assert_eq!(both["result"], json!({"available": false}));
+        assert!(f.prompts().is_empty());
     }
 
     #[test]
@@ -3001,6 +3585,112 @@ mod tests {
         serde_json::from_str(&c.request).unwrap()
     }
 
+    #[test]
+    fn initial_pairing_keeps_the_existing_key_and_rejects_vault_key_transfers() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use serk_core::local_transfer::{PairingKey, Scope, Subject};
+        let service = Signed::new();
+        let origin = "https://example.com";
+        let account_id = URL_SAFE_NO_PAD.encode([1; 16]);
+        let local_tag = "a1a2a3a4a5a6";
+        let first_key = PairingKey::generate().unwrap();
+        let pair = |key: &PairingKey| {
+            json!({
+                "v": 2, "cmd": "local_pair", "transfer_origin": origin,
+                "transfer_account_id": account_id, "transfer_account_tag": local_tag,
+                "material": B64.encode(key.as_bytes()),
+            })
+            .to_string()
+        };
+        assert_eq!(service.challenge(&pair(&first_key)).choices, [CHOICE_ONCE]);
+        assert!(service.mock.st().web_pairs.is_empty());
+        let registered = service.approved(&pair(&first_key), key(), CHOICE_ONCE);
+        first_key
+            .verify_receipt(
+                origin,
+                &account_id,
+                registered["result"]["receipt"].as_str().unwrap(),
+            )
+            .unwrap();
+        assert!(
+            service.approved(&pair(&first_key), key(), CHOICE_ONCE)["ok"]
+                .as_bool()
+                .unwrap()
+        );
+        assert_eq!(
+            code(&service.approved(&pair(&PairingKey::generate().unwrap()), key(), CHOICE_ONCE)),
+            "bad_request",
+        );
+        assert_eq!(
+            service
+                .mock
+                .st()
+                .web_pairs
+                .values()
+                .next()
+                .unwrap()
+                .as_bytes(),
+            first_key.as_bytes()
+        );
+
+        let mut scope = Scope {
+            origin: origin.to_owned(),
+            account_id: account_id.clone(),
+            account_key_id: "a1".repeat(16),
+            subject: Subject::CreatorCheckpoint,
+        };
+        service.unlock();
+        let begin = |scope: &Scope, tag: &str| {
+            json!({
+            "v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope, "transfer_account_tag": tag,
+        }).to_string()
+        };
+        assert_eq!(
+            code(&service.send(&begin(&scope, "a1a2a3a4a5aa"))),
+            "not_found"
+        );
+        assert_eq!(service.send(&begin(&scope, local_tag))["ok"], true);
+        scope.subject = Subject::VaultKey {
+            vault_id: "prod".into(),
+            generation: 1,
+            key_epoch: 2,
+        };
+        assert_eq!(
+            code(&service.send(&begin(&scope, local_tag))),
+            "unsupported"
+        );
+        let new_key = PairingKey::generate().unwrap();
+        let plain = pair(&new_key);
+        let challenge = service.challenge(&plain);
+        let mut replacement: Value = serde_json::from_str(&plain).unwrap();
+        replacement["replace_web_pairing"] = json!(true);
+        let replacement = replacement.to_string();
+        assert_ne!(
+            service.send(&with_proof(&replacement, &challenge, key(), CHOICE_ONCE))["ok"],
+            true
+        );
+        assert_eq!(
+            service.approved(&replacement, key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        assert_eq!(
+            code(&service.approved(&replacement, key(), CHOICE_ONCE)),
+            "bad_request"
+        );
+        assert_eq!(service.approved(&plain, key(), CHOICE_ONCE)["ok"], true);
+        assert_eq!(
+            service
+                .mock
+                .st()
+                .web_pairs
+                .values()
+                .next()
+                .unwrap()
+                .as_bytes(),
+            new_key.as_bytes()
+        );
+    }
+
     const STORE_PROD: &str = r#"{"v":2,"cmd":"store_key","key_id":"p","vault_id":"prod","material":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","persist":true,"grant_secs":300}"#;
 
     fn prod_decrypt_line(env: &str) -> String {
@@ -3014,6 +3704,469 @@ mod tests {
         serk_core::encrypt(&k, pt, &Aad::item("prod", item, 1))
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn checkpoint_transfer_needs_paired_browser_and_one_hello_approval() {
+        use serk_core::local_transfer::{Offer, PairingKey};
+        let signed = Signed::new();
+        let account_id = "AAAAAAAAAAAAAAAAAAAAAA";
+        let scope = Scope {
+            origin: "https://example.com".into(),
+            account_id: account_id.into(),
+            account_key_id: "0123456789abcdef0123456789abcdef".into(),
+            subject: TransferSubject::CreatorCheckpoint,
+        };
+        signed.unlock();
+        use base64::Engine as _;
+        let pairing = PairingKey::generate().unwrap();
+        let pair = json!({"v": 2, "cmd": "local_pair", "transfer_origin": scope.origin,
+            "transfer_account_id": account_id, "transfer_account_tag": "001122334455", "material": base64::engine::general_purpose::STANDARD.encode(pairing.as_bytes())
+        });
+        assert_eq!(
+            signed.approved(&pair.to_string(), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let start = json!({"v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope, "transfer_account_tag": "001122334455"});
+        let result = signed.send(&start.to_string());
+        let offer: Offer = serde_json::from_value(result["result"]["offer"].clone()).unwrap();
+        let pin = CreatorRegistryPin {
+            account_id: account_id.into(),
+            account_key_id: scope.account_key_id.clone(),
+            version: 1,
+            digest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        };
+        let read = json!({
+            "v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope, "request_nonce": offer.request.request_id,
+        }).to_string();
+        assert_eq!(signed.send(&read)["result"], Value::Null);
+        let now = offer.request.expires_at_ms - 1;
+        let body = serde_json::to_vec(&pin).unwrap();
+        let bad_pairing = PairingKey::generate().unwrap();
+        assert!(offer.respond(&bad_pairing, &scope, now, &body).is_err());
+        let reply = offer.respond(&pairing, &scope, now, &body).unwrap();
+        let mut finish = json!({"v": 2, "cmd": "local_checkpoint_finish",
+            "transfer_origin": "https://other.example.com", "transfer_reply": reply
+        });
+        assert_eq!(code(&signed.send(&finish.to_string())), "bad_request");
+        finish["transfer_origin"] = json!(scope.origin);
+        let mut forged = finish.clone();
+        forged["transfer_reply"]["authentication"] = json!("A".repeat(43));
+        assert_eq!(code(&signed.send(&forged.to_string())), "denied");
+        let line = finish.to_string();
+        assert_eq!(code(&signed.send(&line)), "approval_required");
+        assert_eq!(
+            signed.approved(&line, key(), CHOICE_ONCE)["result"]["stored"],
+            true
+        );
+        assert_eq!(code(&signed.send(&line)), "not_found");
+        assert_eq!(signed.send(&read)["result"], json!(pin));
+        let stored = signed.send(
+            &json!({
+                "v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope,
+            })
+            .to_string(),
+        );
+        assert_eq!(stored["result"], json!(pin));
+    }
+
+    #[test]
+    fn keeps_checkpoint_version_for_each_server_and_account_key() {
+        let signed = Signed::new();
+        signed.unlock();
+        let generation = signed.svc.core().generation(signed.svc.now()).unwrap();
+        let scope = Scope {
+            origin: "https://example.com".into(),
+            account_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+            account_key_id: "0123456789abcdef0123456789abcdef".into(),
+            subject: TransferSubject::CreatorCheckpoint,
+        };
+        let mut pin = CreatorRegistryPin {
+            account_id: scope.account_id.clone(),
+            account_key_id: scope.account_key_id.clone(),
+            version: 2,
+            digest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        };
+        let load = |scope: &Scope| {
+            signed.send(
+                &json!({
+                    "v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope,
+                })
+                .to_string(),
+            )["result"]
+                .clone()
+        };
+        assert_eq!(load(&scope), Value::Null);
+        let install = |scope: &Scope, pin: &CreatorRegistryPin| {
+            signed.svc.accept_creator_checkpoint(
+                scope,
+                generation,
+                &serde_json::to_vec(pin).unwrap(),
+            )
+        };
+        install(&scope, &pin).unwrap();
+        install(&scope, &pin).unwrap();
+        assert_eq!(load(&scope), json!(pin));
+        assert_eq!(
+            load(&Scope {
+                origin: "https://other.example.com".into(),
+                ..scope.clone()
+            }),
+            Value::Null
+        );
+        assert_eq!(
+            load(&Scope {
+                account_key_id: "11111111111111111111111111111111".into(),
+                ..scope.clone()
+            }),
+            Value::Null
+        );
+
+        pin.digest.replace_range(..1, "B");
+        assert!(install(&scope, &pin).is_err());
+        pin.version = 1;
+        assert!(install(&scope, &pin).is_err());
+        pin.version = 3;
+        pin.account_id = "AQAAAAAAAAAAAAAAAAAAAA".into();
+        assert!(install(&scope, &pin).is_err());
+        pin.account_id = scope.account_id.clone();
+        install(&scope, &pin).unwrap();
+        assert_eq!(load(&scope), json!(pin));
+    }
+
+    #[test]
+    fn creator_registration_requires_paired_browser_and_registers_exact_signer() {
+        use serk_core::account_encryption::AccountEncryptionSecret;
+        use serk_core::local_transfer::{Offer, PairingKey};
+        use serk_core::vault_creation::{VaultReceiptKey, VaultRecipient};
+
+        let signed = Signed::new();
+        signed.unlock();
+        let account_id = "AAAAAAAAAAAAAAAAAAAAAA";
+        let tag = "001122334455";
+        let origin = "https://example.com";
+        let enrolled = signed
+            .mock
+            .creator_enrollment(account_id, &[3; 32], true)
+            .unwrap();
+        let pairing = PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": origin, "transfer_account_id": account_id,
+            "transfer_account_tag": tag, "material": B64.encode(pairing.as_bytes()),
+        });
+        assert_eq!(
+            signed.approved(&pair.to_string(), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let scope = Scope {
+            origin: origin.into(),
+            account_id: account_id.into(),
+            account_key_id: "11".repeat(16),
+            subject: TransferSubject::CreatorRegistration {
+                account_tag: tag.into(),
+                signer_id: enrolled.signer_id.clone(),
+                service_id: enrolled.service_id.clone(),
+                public_key: enrolled.public_key.clone(),
+                initialize: true,
+            },
+        };
+        let request = json!({"v": 2, "cmd": "local_transfer_begin", "transfer_scope": scope, "transfer_account_tag": tag});
+        let response = signed.send(&request.to_string());
+        let offer: Offer = serde_json::from_value(response["result"]["offer"].clone()).unwrap();
+        let recipient = AccountEncryptionSecret::generate().unwrap();
+        let pin = CreatorRegistryPin {
+            account_id: account_id.into(),
+            account_key_id: scope.account_key_id.clone(),
+            version: 1,
+            digest: "A".repeat(43),
+        };
+        let setup = CreatorSetup {
+            scope: Scope {
+                subject: TransferSubject::CreatorCheckpoint,
+                ..scope.clone()
+            },
+            account_tag: tag.into(),
+            checkpoint: pin.clone(),
+            signer_id: enrolled.signer_id,
+            recipient: VaultRecipient {
+                key_id: "22".repeat(16),
+                generation: 1,
+                public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(recipient.public_key()),
+            },
+            receipt_public_key: VaultReceiptKey::derive(&[4; 32]).unwrap().public_key(),
+        };
+        let finish = |setup: &CreatorSetup| {
+            let reply = offer
+                .respond(
+                    &pairing,
+                    &scope,
+                    offer.request.expires_at_ms - 1,
+                    &serde_json::to_vec(setup).unwrap(),
+                )
+                .unwrap();
+            json!({"v": 2, "cmd": "local_checkpoint_finish", "transfer_origin": origin, "transfer_reply": reply}).to_string()
+        };
+        let good = finish(&setup);
+        assert_eq!(code(&signed.send(&good)), "approval_required");
+        assert!(
+            signed
+                .mock
+                .load_creator_setup(&setup.service_account())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            signed.approved(&good, key(), CHOICE_ONCE)["result"]["stored"],
+            true
+        );
+        assert_eq!(
+            signed
+                .mock
+                .load_creator_setup(&setup.service_account())
+                .unwrap()
+                .unwrap(),
+            setup
+        );
+        let receipt = json!({"v": 2, "cmd": "creator_checkpoint", "checkpoint_scope": scope,
+            "request_nonce": offer.request.request_id});
+        assert_eq!(signed.send(&receipt.to_string())["result"], json!(pin));
+        assert_eq!(code(&signed.send(&good)), "not_found");
+    }
+
+    #[test]
+    fn vault_creation_requires_single_approval_and_keeps_the_key_pending_until_commit() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use serk_core::account_encryption::{
+            AccountEncryptionBinding, AccountEncryptionSecret, PublicVaultKeyBinding,
+        };
+        use serk_core::creator::{CreatorRegistry, CreatorSigner, SignedVaultWrap};
+        use serk_core::vault_creation::{CreatedVault, VaultReceiptKey, VaultRecipient};
+        let signed = Signed::with_unlock_timeout(60);
+        signed.unlock();
+        let account_id = URL_SAFE_NO_PAD.encode([2; 16]);
+        let account_key_id = "11".repeat(16);
+        let key_id = "22".repeat(16);
+        let account_key = serk_core::AccountKey::from_bytes([3; 32]);
+        let enrolled = signed
+            .mock
+            .creator_enrollment(&account_id, &[0; 32], true)
+            .unwrap();
+        let mut registry = CreatorRegistry {
+            account_id: account_id.clone(),
+            account_key_id: account_key_id.clone(),
+            version: 1,
+            signers: vec![CreatorSigner {
+                service_id: enrolled.service_id,
+                signer_id: enrolled.signer_id.clone(),
+                public_key: enrolled.public_key,
+                revoked: false,
+            }],
+            mac: String::new(),
+        };
+        let checkpoint = registry.authenticate(&account_key).unwrap();
+        let recipient = AccountEncryptionSecret::generate().unwrap();
+        let server_key = VaultReceiptKey::derive(&[9; 32]).unwrap();
+        let setup = CreatorSetup {
+            scope: Scope {
+                origin: "https://example.com".into(),
+                account_id: account_id.clone(),
+                account_key_id: account_key_id.clone(),
+                subject: TransferSubject::CreatorCheckpoint,
+            },
+            account_tag: "001122334455".into(),
+            recipient: VaultRecipient {
+                key_id: key_id.clone(),
+                generation: 2,
+                public_key: URL_SAFE_NO_PAD.encode(recipient.public_key()),
+            },
+            checkpoint: checkpoint.clone(),
+            signer_id: enrolled.signer_id,
+            receipt_public_key: server_key.public_key(),
+        };
+        let register =
+            json!({"v": 2, "cmd": "register_vault_creator", "creator_setup": setup}).to_string();
+        assert_eq!(signed.challenge(&register).choices, [CHOICE_ONCE]);
+        assert_eq!(
+            signed.approved(&register, key(), CHOICE_ONCE)["result"]["registered"],
+            true
+        );
+        let mut old = setup.clone();
+        old.recipient.generation = 1;
+        assert_eq!(
+            code(&signed.send(
+                &json!({"v":2, "cmd":"register_vault_creator", "creator_setup": old}).to_string()
+            )),
+            "bad_request"
+        );
+
+        let begin = json!({"v":2, "cmd":"begin_vault_creation", "vault_creation":{
+            "setup":setup, "id":"new-vault", "name":"Development", "description":"private description"
+        }});
+        let challenge = signed.challenge(&begin.to_string());
+        assert_eq!(challenge.choices, [CHOICE_ONCE]);
+        let mut changed = begin.clone();
+        changed["vault_creation"]["name"] = json!("Replacement");
+        assert_ne!(
+            signed.send(&with_proof(
+                &changed.to_string(),
+                &challenge,
+                key(),
+                CHOICE_ONCE
+            ))["ok"],
+            true
+        );
+        let response = signed.approved(&begin.to_string(), key(), CHOICE_ONCE);
+        assert!(!response.to_string().contains("private description"));
+        let draft: CreatedVault = serde_json::from_value(response["result"].clone()).unwrap();
+        assert_eq!(
+            signed.send(&begin.to_string())["result"],
+            response["result"]
+        );
+        let vault_binding = PublicVaultKeyBinding {
+            recipient: AccountEncryptionBinding {
+                account_id: &account_id,
+                key_id: &key_id,
+                generation: 2,
+            },
+            vault_id: "new-vault",
+            key_epoch: 1,
+        };
+        let wrapped = SignedVaultWrap::parse(&draft.wrapped_key).unwrap();
+        registry
+            .verify(&account_key, &account_id, &account_key_id, &checkpoint)
+            .unwrap()
+            .verify_vault_wrap(&account_key_id, &vault_binding, &wrapped)
+            .unwrap();
+        let plain = recipient
+            .open_vault_key(wrapped.wrapped, &vault_binding)
+            .unwrap();
+        assert!(
+            !response
+                .to_string()
+                .contains(&URL_SAFE_NO_PAD.encode(plain.as_bytes()))
+        );
+        let stored_key =
+            serk_core::local_transfer::created_vault_key_id(&setup.account_tag, "new-vault", 42, 1);
+        let query = json!({"v":2, "cmd":"created_vault_metadata", "key_id":stored_key, "envelope":draft.encrypted_metadata});
+        assert_eq!(code(&signed.send(&query.to_string())), "not_found");
+        let receipt = server_key.issue(&account_id, 42, &draft).unwrap();
+        let commit = json!({"v":2, "cmd":"commit_vault_creation", "creator_account":setup.service_account(), "created_vault":draft, "server_generation":42, "vault_receipt":receipt});
+        let mut forged = commit.clone();
+        forged["vault_receipt"] = json!(
+            VaultReceiptKey::derive(&[7; 32])
+                .unwrap()
+                .issue(&account_id, 42, &draft)
+                .unwrap()
+        );
+        assert_eq!(code(&signed.send(&forged.to_string())), "bad_request");
+        assert_eq!(code(&signed.send(&query.to_string())), "not_found");
+        let mut substituted = commit.clone();
+        substituted["created_vault"]["wrapped_key"] = json!("different");
+        assert_eq!(code(&signed.send(&substituted.to_string())), "bad_request");
+        let by_other_peer = |value: &Value| {
+            let (response, _) = signed.svc.handle_line(
+                value.to_string().as_bytes(),
+                &ConnectionInfo {
+                    pipe_client_pid: 11,
+                },
+            );
+            serde_json::from_slice::<Value>(&response.to_line_version(2)).unwrap()
+        };
+        assert_eq!(code(&by_other_peer(&commit)), "bad_request");
+        assert_eq!(code(&by_other_peer(&begin)), "approval_required");
+        assert_eq!(code(&signed.send(&query.to_string())), "not_found");
+        assert_eq!(signed.send(&commit.to_string())["result"]["stored"], true);
+        assert_eq!(signed.send(&commit.to_string())["result"]["stored"], true);
+        assert_eq!(
+            signed.send(&query.to_string())["result"]["name"],
+            "Development"
+        );
+        let item = signed.send(
+            &json!({
+                "v":2, "cmd":"encrypt", "key_id":stored_key, "item_id":"new-item", "revision":1,
+                "plaintext": B64.encode(b"imported data")
+            })
+            .to_string(),
+        );
+        let envelope = item["result"]["envelope"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let opened =
+            serk_core::decrypt(&plain, &envelope, &Aad::item("new-vault", "new-item", 1)).unwrap();
+        assert_eq!(opened.as_bytes(), b"imported data");
+        let mut restricted = PolicyConfig::default();
+        restricted.default_vault.require_prompt_every_time = true;
+        signed
+            .svc
+            .core()
+            .replace_config(signed.svc.now(), restricted);
+        assert_eq!(signed.challenge(&query.to_string()).choices, [CHOICE_ONCE]);
+        assert_eq!(
+            signed.approved(&query.to_string(), key(), CHOICE_ONCE)["result"]["name"],
+            "Development"
+        );
+        assert!(
+            signed
+                .mock
+                .st()
+                .sealed
+                .as_ref()
+                .unwrap()
+                .keys
+                .contains_key(&stored_key)
+        );
+        let mut next = begin;
+        next["vault_creation"]["id"] = json!("another-vault");
+        assert_eq!(
+            signed.approved(&next.to_string(), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        assert!(lock_ignoring_poison(&signed.svc.vault_drafts).contains_key("another-vault"));
+        signed.advance(61);
+        // ほかの要求が先に期限切れを検出しても、定期処理は保留鍵を捨てる。
+        assert!(signed.svc.core().generation(signed.svc.now()).is_err());
+        assert!(!signed.svc.tick());
+        assert!(lock_ignoring_poison(&signed.svc.vault_drafts).is_empty());
+    }
+
+    #[test]
+    fn creator_enrollment_requires_once_approval_for_the_same_account_before_creating() {
+        let f = Signed::new();
+        let nonce = [42; 32];
+        let request = |account_id: &str| {
+            json!({
+                "v": 2, "cmd": "creator_enrollment", "account_id": account_id,
+                "request_nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce),
+            })
+            .to_string()
+        };
+        let line = request("account-A");
+        assert_eq!(code(&f.send(&line)), "locked");
+        f.unlock();
+        let challenge = f.challenge(&line);
+        assert!(f.mock.st().creators.is_empty());
+        let wrong = f.send(&with_proof(
+            &request("account-B"),
+            &challenge,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&wrong), "bad_request");
+        assert!(f.mock.st().creators.is_empty());
+        let response = f.approved(&line, key(), CHOICE_ONCE);
+        let result = &response["result"];
+        assert_eq!(f.mock.st().creators.len(), 1);
+        serk_core::creator::verify_enrollment_proof(
+            "account-A",
+            &nonce,
+            result["public_key"].as_str().unwrap(),
+            result["proof"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f.send(&line)["result"]["public_key"], result["public_key"]);
     }
 
     #[test]
@@ -3361,6 +4514,277 @@ mod tests {
             let v = self.approved(&set_policy_line(body, None), key(), CHOICE_ONCE);
             assert_eq!(v["result"]["applied"], true, "{v}");
         }
+    }
+
+    const MARK_ACCOUNT: &str = "aabbccddeeff";
+    const OTHER_MARK_ACCOUNT: &str = "112233445566";
+    const INITIAL_MARK_POLICY: &str = r#"{
+        "unlock_timeout_secs":600, "max_grant_secs":180,
+        "default_vault":{"require_prompt_every_time":true,"allow_timed_grant":true,"display_name":"既定"},
+        "vaults":{
+            "prod":{"require_prompt_every_time":true,"allow_timed_grant":true,"expose_to_extension":true,"display_name":"本番"},
+            "other":{"expose_to_extension":true,"display_name":"別アカウント"},
+            "browser":{"expose_to_extension":true,"display_name":"ブラウザ用"}
+        }
+    }"#;
+
+    fn signed_with_mark_policy() -> Signed {
+        let mock = Mock::new();
+        mock.st().policy = Some((0, INITIAL_MARK_POLICY.as_bytes().to_vec()));
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let n = now.clone();
+        let svc = Service::with_clock(
+            PolicyConfig::from_json(INITIAL_MARK_POLICY.as_bytes()).unwrap(),
+            Some(INITIAL_MARK_POLICY.as_bytes().to_vec()),
+            mock.clone(),
+            Box::new(move || *n.lock().unwrap()),
+        )
+        .into_signed(key().public(), SID.to_string(), 0, true)
+        .unwrap();
+        Signed { svc, mock, now }
+    }
+
+    fn store_mark_key(f: &Signed, tag: &str, vault: &str, generation: u64, epoch: u64) {
+        let suffix = crate::engine::extension_key_suffix(vault, generation, epoch);
+        let line = json!({
+            "v": 2, "cmd": "store_key", "key_id": format!("{tag}{suffix}"), "vault_id": vault,
+            "material": KEY_B64, "persist": true,
+        })
+        .to_string();
+        let initial = f.send(&line);
+        let result = if code(&initial) == "approval_required" {
+            f.send(&with_proof(
+                &line,
+                &challenge_of(&initial),
+                key(),
+                CHOICE_ONCE,
+            ))
+        } else {
+            initial
+        };
+        assert_eq!(result["result"]["stored"], true, "{result}");
+    }
+
+    fn mark_policy_line(vaults: &[(&str, u64, u64)]) -> String {
+        json!({
+            "v": 2, "cmd": "set_policy_from_marks", "account_tag": MARK_ACCOUNT,
+            "vaults": vaults.iter().map(|(id, generation, key_epoch)| {
+                json!({"vault_id":id,"generation":generation,"key_epoch":key_epoch})
+            }).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn policy_marks_preserve_version_zero_policy_and_require_each_approval() {
+        let f = signed_with_mark_policy();
+        f.unlock();
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        store_mark_key(&f, MARK_ACCOUNT, "fresh", 2, 1);
+        store_mark_key(&f, MARK_ACCOUNT, "browser", 4, 1);
+        store_mark_key(&f, OTHER_MARK_ACCOUNT, "other", 3, 1);
+
+        let read =
+            r#"{"v":2,"cmd":"authorize","vault_id":"prod","operation":"read","grant_secs":60}"#;
+        let write =
+            r#"{"v":2,"cmd":"authorize","vault_id":"prod","operation":"write","grant_secs":60}"#;
+        assert_eq!(
+            f.approved(read, key(), "grant:60")["result"]["grant_expires_in_secs"],
+            60
+        );
+        let pending_write = f.challenge(write);
+
+        let line = mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1), ("browser", 4, 1)]);
+        let c = f.challenge(&line);
+        let req = request_of(&c);
+        let summary = req["prompt"]["body"].as_str().unwrap();
+        assert!(
+            summary.contains("本番（prod） — 毎回の承認を必須にする、時間付きの許可を無効にする")
+        );
+        assert!(
+            summary.contains("既定（fresh） — 毎回の承認を必須にする、時間付きの許可を無効にする")
+        );
+        assert!(summary.contains(
+            "ブラウザ用（browser） — 毎回の承認を必須にする、ブラウザ拡張への公開を無効にする"
+        ));
+        assert!(summary.contains("ブラウザ拡張に出す Vault（全 1 件）: other（別アカウント）"));
+        assert_eq!(req["subject"]["policy_base_version"], 0);
+        assert_eq!(c.choices, [CHOICE_ONCE]);
+        // 別の署名鍵や、ガードを緩和する既存の全体置換へ承認を流用できない。
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &c, other_key(), CHOICE_ONCE))),
+            "denied"
+        );
+        assert_eq!(f.policy_version(), 0);
+        assert_eq!(f.send(read)["result"]["via"], "grant");
+        let c = f.challenge(&line);
+        let full_update = with_proof(&set_policy_line(OPEN_PROD, None), &c, key(), CHOICE_ONCE);
+        assert_eq!(f.send(&full_update)["ok"], false);
+        assert_eq!(f.policy_version(), 0);
+
+        let c = f.challenge(&line);
+        let signed = with_proof(&line, &c, key(), CHOICE_ONCE);
+        let response = f.send(&signed);
+        assert_eq!(
+            response["result"],
+            json!({"applied":true,"previous_policy_version":0,"policy_version":1,"inherited_vaults":[]})
+        );
+        let before = PolicyConfig::from_json(INITIAL_MARK_POLICY.as_bytes()).unwrap();
+        let after = PolicyConfig::from_json(&f.mock.st().policy.as_ref().unwrap().1).unwrap();
+        assert_eq!(after.default_vault, before.default_vault);
+        assert_eq!(after.vault("other"), before.vault("other"));
+        assert_eq!(after.unlock_timeout, before.unlock_timeout);
+        assert_eq!(after.max_grant, before.max_grant);
+        assert_eq!(after.unlock_method, before.unlock_method);
+        assert!(after.vault("prod").require_prompt_every_time);
+        assert!(!after.vault("prod").allow_timed_grant);
+        assert!(after.vault("prod").expose_to_extension);
+        assert_eq!(
+            after.vault("prod").display_name,
+            before.vault("prod").display_name
+        );
+        let mut fresh = before.default_vault.clone();
+        fresh.allow_timed_grant = false;
+        assert_eq!(after.vault("fresh"), &fresh);
+        assert_eq!(after.extension_vaults(), ["other"]);
+
+        // 新しい版で古いグラント・保留中の承認を使えず、読み書きは 1 回ずつ承認になる。
+        assert_eq!(
+            code(&f.send(&with_proof(write, &pending_write, key(), CHOICE_ONCE))),
+            "denied"
+        );
+        for operation in [read, write] {
+            assert_eq!(f.challenge(operation).choices, [CHOICE_ONCE]);
+            let approved = f.approved(operation, key(), CHOICE_ONCE);
+            assert_eq!(
+                approved["result"]["via"],
+                crate::engine::Via::Prompt.as_str()
+            );
+            assert!(approved["result"]["grant_expires_in_secs"].is_null());
+            assert_eq!(f.challenge(operation).choices, [CHOICE_ONCE]);
+        }
+        assert_eq!(
+            f.send(&line)["result"],
+            json!({"applied":false,"previous_policy_version":1,"policy_version":1,"inherited_vaults":[]})
+        );
+        assert_eq!(f.send(&signed)["ok"], false);
+        assert_eq!(f.policy_version(), 1);
+    }
+
+    #[test]
+    fn policy_marks_report_inherited_policy_without_creating_an_override() {
+        let f = Signed::new();
+        f.unlock();
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        store_mark_key(&f, MARK_ACCOUNT, "fresh", 2, 1);
+        f.set_policy(r#"{"default_vault":{"require_prompt_every_time":true},"vaults":{"prod":{"require_prompt_every_time":true}}}"#);
+
+        let result = f.send(&mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1)]));
+        assert_eq!(
+            result["result"],
+            json!({"applied":false,"previous_policy_version":1,"policy_version":1,"inherited_vaults":["fresh"]})
+        );
+        assert!(!f.svc.core().config().vaults.contains_key("fresh"));
+    }
+
+    #[test]
+    fn policy_marks_reject_unstored_ambiguous_and_changed_keys() {
+        let f = signed_with_mark_policy();
+        f.unlock();
+        let line = mark_policy_line(&[("prod", 1, 1)]);
+        assert_eq!(code(&f.send(&line)), "not_found");
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        assert_eq!(
+            code(&f.send(&mark_policy_line(&[("prod", 1, 2)]))),
+            "not_found"
+        );
+        assert_eq!(
+            code(&f.send(&mark_policy_line(&[("prod", 2, 1)]))),
+            "not_found"
+        );
+        let c = f.challenge(&line);
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 2);
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &c, key(), CHOICE_ONCE))),
+            "bad_request"
+        );
+        // 別のアカウントの鍵は世代が異なっていても、Vault ID はポリシーの上では同じになる。
+        store_mark_key(&f, OTHER_MARK_ACCOUNT, "prod", 5, 4);
+        assert_eq!(code(&f.send(&line)), "bad_request");
+        assert_eq!(f.policy_version(), 0);
+    }
+
+    #[test]
+    fn policy_marks_accept_matching_key_profiles_but_reject_a_distinct_key() {
+        let f = signed_with_mark_policy();
+        f.unlock();
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        store_mark_key(&f, OTHER_MARK_ACCOUNT, "prod", 1, 1);
+        let line = mark_policy_line(&[("prod", 1, 1)]);
+        assert_eq!(
+            f.approved(&line, key(), CHOICE_ONCE)["result"]["applied"],
+            true
+        );
+
+        let suffix = crate::engine::extension_key_suffix("prod", 1, 1);
+        let other = json!({
+            "v": 2, "cmd": "store_key", "key_id": format!("001122334455{suffix}"),
+            "vault_id": "prod", "material": B64.encode([2; 32]), "persist": true,
+        })
+        .to_string();
+        assert_eq!(
+            f.approved(&other, key(), CHOICE_ONCE)["result"]["stored"],
+            true
+        );
+        assert_eq!(code(&f.send(&line)), "bad_request");
+        assert_eq!(f.policy_version(), 1);
+    }
+
+    #[test]
+    fn policy_marks_require_fresh_approval_after_concurrent_change_or_save_failure() {
+        let f = signed_with_mark_policy();
+        f.unlock();
+        store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
+        let line = mark_policy_line(&[("prod", 1, 1)]);
+        let first = f.challenge(&line);
+        f.set_policy(r#"{"default_vault":{"require_prompt_every_time":false},"vaults":{"prod":{"allow_timed_grant":true},"other":{"require_prompt_every_time":true}}}"#);
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &first, key(), CHOICE_ONCE))),
+            "denied"
+        );
+        assert_eq!(f.policy_version(), 1);
+
+        let next = f.challenge(&line);
+        let approved = with_proof(&line, &next, key(), CHOICE_ONCE);
+        f.mock.st().fail_policy_save = true;
+        assert_eq!(code(&f.send(&approved)), "internal");
+        assert_eq!(f.policy_version(), 2);
+        assert_eq!(f.mock.st().policy.as_ref().unwrap().0, 1);
+        assert!(
+            !f.svc
+                .core()
+                .config()
+                .vault("prod")
+                .require_prompt_every_time
+        );
+        f.mock.st().fail_policy_save = false;
+        assert_eq!(f.send(&approved)["ok"], false);
+        let response = f.approved(&line, key(), CHOICE_ONCE);
+        assert_eq!(response["result"]["policy_version"], 3);
+        assert!(
+            f.svc
+                .core()
+                .config()
+                .vault("prod")
+                .require_prompt_every_time
+        );
+        assert!(
+            f.svc
+                .core()
+                .config()
+                .vault("other")
+                .require_prompt_every_time
+        );
     }
 
     /// #45：`status` の `policy_present` は、policy.json が無ければ `false`、`set_policy` で適用したら `true`。

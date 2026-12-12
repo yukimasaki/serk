@@ -1497,11 +1497,288 @@ fn recovery_completion(a: &V2, attempt: &Value) -> (Value, MasterKey) {
     (body, master)
 }
 
+const ENCRYPTION_KEY: &str = "/api/v1/account/encryption-key";
+const CREATOR_KEYS: &str = "/api/v1/account/creator-keys";
+
+fn encryption_record(
+    account: &str,
+    id: &str,
+    account_key: &AccountKey,
+    generation: u64,
+) -> (
+    Value,
+    serk_core::account_encryption::AccountEncryptionSecret,
+) {
+    use serk_core::account_encryption::{AccountEncryptionBinding, AccountEncryptionSecret};
+    let key_id = generate_key_id().unwrap();
+    let binding = AccountEncryptionBinding {
+        account_id: account,
+        key_id: &key_id,
+        generation,
+    };
+    let key = AccountEncryptionSecret::generate().unwrap();
+    (
+        json!({
+            "account_key_id": id, "key_id": key_id, "generation": generation,
+            "public_key": URL_SAFE_NO_PAD.encode(key.public_key()),
+            "wrapped_private_key": key.seal(account_key, &binding).unwrap(),
+            "public_key_mac": key.authenticate_public_key(account_key, &binding).unwrap(),
+        }),
+        key,
+    )
+}
+
+async fn hpke_test_app(pool: &SqlitePool) -> TestApp {
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            kdf_target: Some(TARGET),
+            key_hierarchy_v2: true,
+            public_vault_wrap: true,
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    TestApp {
+        router: router(state),
+    }
+}
+
+async fn create_signed_vault(
+    app: &TestApp,
+    a: &V2,
+) -> (
+    Value,
+    Value,
+    serk_core::creator::CreatorRegistryPin,
+    SymmetricKey,
+) {
+    use serk_core::account_encryption::{
+        AccountEncryptionBinding, PublicVaultKeyBinding, wrap_vault_key,
+    };
+    use serk_core::creator::{CreatorRegistry, CreatorSigner, CreatorSigningKey};
+    let state = app
+        .call(Method::GET, ENCRYPTION_KEY, Some(&a.token), None, None)
+        .await;
+    let account_id = state.body["account_id"].as_str().unwrap();
+    let (record, recipient) = encryption_record(account_id, &a.account_key_id, &a.account_key, 1);
+    let registered = app
+        .call(
+            Method::PUT,
+            ENCRYPTION_KEY,
+            Some(&a.token),
+            None,
+            Some(json!({
+                "key": record, "current_auth_key": a.c.auth_key_b64,
+            })),
+        )
+        .await;
+    assert_eq!(registered.status, StatusCode::OK, "{}", registered.raw);
+
+    let signer = CreatorSigningKey::generate().unwrap();
+    let signer_id = signer.signer_id();
+    let mut registry = CreatorRegistry {
+        account_id: account_id.into(),
+        account_key_id: a.account_key_id.clone(),
+        version: 1,
+        signers: vec![CreatorSigner {
+            signer_id: signer_id.clone(),
+            public_key: signer.public_key(),
+            service_id: generate_key_id().unwrap(),
+            revoked: false,
+        }],
+        mac: String::new(),
+    };
+    let pin = registry.authenticate(&a.account_key).unwrap();
+    let registered = app
+        .call(
+            Method::PUT,
+            CREATOR_KEYS,
+            Some(&a.token),
+            None,
+            Some(json!({
+                "registry": registry, "current_auth_key": a.c.auth_key_b64,
+            })),
+        )
+        .await;
+    assert_eq!(registered.status, StatusCode::OK, "{}", registered.raw);
+
+    let key_id = record["key_id"].as_str().unwrap();
+    let binding = PublicVaultKeyBinding {
+        recipient: AccountEncryptionBinding {
+            account_id,
+            key_id,
+            generation: 1,
+        },
+        vault_id: "signed-vault",
+        key_epoch: 1,
+    };
+    let vault_key = generate_vault_key().unwrap();
+    let wrap = wrap_vault_key(&recipient.public_key(), &vault_key, &binding).unwrap();
+    let signed = signer
+        .sign_vault_wrap(&signer_id, &a.account_key_id, &binding, &wrap)
+        .unwrap();
+    let response = app.post(&a.token, "/api/v1/vaults", json!({
+        "id": binding.vault_id, "key_hierarchy": 2, "account_key_id": a.account_key_id,
+        "key_wrap_kind": "hpke", "recipient_key_id": key_id, "recipient_key_generation": 1,
+        "encrypted_metadata": encrypt_vault_metadata(&vault_key, binding.vault_id, &metadata(binding.vault_id)).unwrap().to_string(),
+        "wrapped_key": signed,
+    })).await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.raw);
+    (response.body, record, pin, vault_key)
+}
+
+#[tokio::test]
+async fn creator_registration_without_vaults_requires_a_staged_replacement() {
+    use serk_core::creator::CreatorRegistry;
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "registration@example.com", &[]).await;
+    let response = app
+        .call(Method::GET, ENCRYPTION_KEY, Some(&a.token), None, None)
+        .await;
+    let account_id = response.body["account_id"].as_str().unwrap();
+    let mut registry = CreatorRegistry {
+        account_id: account_id.into(),
+        account_key_id: a.account_key_id.clone(),
+        version: 1,
+        signers: Vec::new(),
+        mac: String::new(),
+    };
+    registry.authenticate(&a.account_key).unwrap();
+    let registered = app
+        .call(
+            Method::PUT,
+            CREATOR_KEYS,
+            Some(&a.token),
+            None,
+            Some(json!({
+                "registry": registry, "current_auth_key": a.c.auth_key_b64,
+            })),
+        )
+        .await;
+    assert_eq!(registered.status, StatusCode::OK, "{}", registered.raw);
+    let status = app
+        .call(Method::GET, ROTATION, Some(&a.token), None, None)
+        .await;
+    assert_eq!(status.body["requires_webui"], true);
+    let pending = Pending::new();
+    let mut body = begin_body(&a, &pending, 2, &[]);
+    let rejected = app.post(&a.token, ROTATION, body.clone()).await;
+    assert_eq!(
+        rejected.body["error"],
+        "account_encryption_rotation_unsupported"
+    );
+    body["migrate_public_wraps"] = json!(true);
+    let token = begin(&app, &a.token, body).await;
+    let rejected = finalize(&app, &token, &pending, 2).await;
+    assert_eq!(
+        rejected.body["error"],
+        "account_encryption_rotation_unsupported"
+    );
+}
+
+#[tokio::test]
+async fn signed_vault_rotation_publishes_new_encryption_key_and_registry_atomically() {
+    use serk_core::creator::CreatorRegistry;
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = hpke_test_app(&pool).await;
+    let a = v2_account(&app, "rotation-public@example.com", &[]).await;
+    let (_, _, old_pin, _) = create_signed_vault(&app, &a).await;
+    let pending = Pending::new();
+    let mut request = begin_body(&a, &pending, 2, &[]);
+    let legacy = app.post(&a.token, ROTATION, request.clone()).await;
+    assert_eq!(
+        legacy.body["error"],
+        "account_encryption_rotation_unsupported"
+    );
+    request["migrate_public_wraps"] = json!(true);
+    let token = begin(&app, &a.token, request).await;
+    let rotated = rotate_vault(
+        &app,
+        &token,
+        "signed-vault",
+        &pending.account_key,
+        &pending.id,
+    )
+    .await;
+    let vault = vault_row(&app, &token, "signed-vault").await;
+    assert!(vault["recipient_key_id"].is_null());
+    let envelope = vault["wrapped_key"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        unwrap_vault_key_with_account_key(&pending.account_key, "signed-vault", 2, &envelope)
+            .unwrap(),
+        rotated
+    );
+
+    let status = app
+        .call(Method::GET, ROTATION, Some(&token), None, None)
+        .await;
+    assert_eq!(status.body["requires_webui"], true);
+    let rejected = finalize(&app, &token, &pending, 2).await;
+    assert_eq!(
+        rejected.body["error"],
+        "account_encryption_rotation_unsupported"
+    );
+    let (next, _) = encryption_record(&old_pin.account_id, &pending.id, &pending.account_key, 2);
+    let mut registry = CreatorRegistry {
+        account_id: old_pin.account_id,
+        account_key_id: pending.id.clone(),
+        version: 1,
+        signers: Vec::new(),
+        mac: String::new(),
+    };
+    let pin = registry.authenticate(&pending.account_key).unwrap();
+    let good = json!({
+        "pending_account_key_id": pending.id, "expected_generation": 2,
+        "encryption": { "key": next, "registry": registry }
+    });
+    let mut stale = good.clone();
+    stale["encryption"]["key"]["generation"] = json!(1);
+    assert_eq!(
+        app.post(&token, FINALIZE, stale).await.body["error"],
+        "invalid_account_encryption_transition"
+    );
+    let old = app
+        .call(Method::GET, ENCRYPTION_KEY, Some(&token), None, None)
+        .await;
+    assert_eq!(old.body["key"]["generation"], 1);
+    let finalized = app.post(&token, FINALIZE, good).await;
+    assert_eq!(finalized.status, StatusCode::OK, "{}", finalized.raw);
+    let state = app
+        .call(Method::GET, ENCRYPTION_KEY, Some(&token), None, None)
+        .await;
+    assert_eq!(state.body["key"], next);
+    let state = app
+        .call(Method::GET, CREATOR_KEYS, Some(&token), None, None)
+        .await;
+    let status = app
+        .call(Method::GET, ROTATION, Some(&token), None, None)
+        .await;
+    assert_eq!(status.body["requires_webui"], true);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM users WHERE pending_public_wrap_rotation != 0"
+        )
+        .await,
+        0
+    );
+    let published: CreatorRegistry = serde_json::from_value(state.body).unwrap();
+    assert!(
+        published
+            .verify(&pending.account_key, &pin.account_id, &pending.id, &pin)
+            .is_ok()
+    );
+}
+
 #[tokio::test]
 async fn recovery_keeps_the_vault_and_consumes_the_key_and_old_sessions() {
     let pool = db::connect_in_memory().await.unwrap();
-    let app = start(&pool, Some(TARGET)).await;
+    let app = hpke_test_app(&pool).await;
     let a = v2_account(&app, "recovery@example.com", &["v"]).await;
+    let (signed, recipient, pin, expected_vault) = create_signed_vault(&app, &a).await;
     let (key_body, key) = setup_recovery_key(&app, &a).await;
     let status = app
         .call(Method::GET, RECOVERY_KEY, Some(&a.token), None, None)
@@ -1570,6 +1847,52 @@ async fn recovery_keeps_the_vault_and_consumes_the_key_and_old_sessions() {
     assert_eq!(
         unwrap_vault_key_with_account_key(&opened, "v", epoch_of(&v), &stored).unwrap(),
         a.vault_keys[0].1
+    );
+    use serk_core::account_encryption::{
+        AccountEncryptionBinding, AccountEncryptionSecret, PublicVaultKeyBinding,
+    };
+    use serk_core::creator::{CreatorRegistry, SignedVaultWrap};
+    let public = app
+        .call(Method::GET, ENCRYPTION_KEY, Some(recovered), None, None)
+        .await;
+    assert_eq!(public.body["key"], recipient);
+    let registry = app
+        .call(Method::GET, CREATOR_KEYS, Some(recovered), None, None)
+        .await;
+    let registry: CreatorRegistry = serde_json::from_value(registry.body).unwrap();
+    let verified = registry
+        .verify(&opened, &pin.account_id, &pin.account_key_id, &pin)
+        .unwrap();
+    let vault = vault_row(&app, recovered, "signed-vault").await;
+    assert_eq!(vault["wrapped_key"], signed["wrapped_key"]);
+    let wrap = SignedVaultWrap::parse(vault["wrapped_key"].as_str().unwrap()).unwrap();
+    let binding = PublicVaultKeyBinding {
+        recipient: AccountEncryptionBinding {
+            account_id: &pin.account_id,
+            key_id: recipient["key_id"].as_str().unwrap(),
+            generation: 1,
+        },
+        vault_id: "signed-vault",
+        key_epoch: 1,
+    };
+    verified
+        .verify_vault_wrap(&pin.account_key_id, &binding, &wrap)
+        .unwrap();
+    let public = URL_SAFE_NO_PAD
+        .decode(recipient["public_key"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let recipient = AccountEncryptionSecret::open(
+        &opened,
+        &binding.recipient,
+        recipient["wrapped_private_key"].as_str().unwrap(),
+        &public,
+    )
+    .unwrap();
+    assert_eq!(
+        recipient.open_vault_key(wrap.wrapped, &binding).unwrap(),
+        expected_vault
     );
     let info = app
         .call(Method::GET, "/api/v1/account", Some(recovered), None, None)
@@ -1711,7 +2034,7 @@ async fn recovery_requires_passkey_or_code_and_consumes_code_only_at_completion(
 }
 
 #[tokio::test]
-async fn recovery_migration_preserves_existing_sessions_and_their_children() {
+async fn session_migrations_preserve_existing_sessions_and_their_children() {
     let pool = empty_pool().await;
     migrate_up_to(&pool, 14).await;
     let user_id = insert_user(&pool, "existing@example.com").await;
@@ -1777,6 +2100,36 @@ async fn recovery_migration_preserves_existing_sessions_and_their_children() {
             .to_string()
             .contains("second_factor_required")
     );
+
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = 1, revoked_reason = 'password_changed' WHERE id = 's'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    migrate_up_to(&pool, 17).await;
+    // セッションの再作成を含む CLI 承認の migration まで適用できたことを確認する。
+    let requests: i64 = sqlx::query_scalar("SELECT count(*) FROM cli_approval_requests")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(requests, 0);
+    for statement in [
+        "SELECT count(*) FROM sessions WHERE id = 's' AND kind = 'full' AND login_method = 'auth_key' AND revoked_reason = 'password_changed' AND revoked_at = 1",
+        "SELECT count(*) FROM used_refresh_tokens WHERE session_id = 's'",
+        "SELECT count(*) FROM sync_continuations WHERE session_id = 's'",
+        "SELECT count(*) FROM session_vault_scopes WHERE session_id = 's'",
+        "SELECT count(*) FROM webauthn_challenges WHERE session_id = 's'",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(statement))
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "{statement}",
+        );
+    }
 }
 
 #[tokio::test]
@@ -1899,4 +2252,122 @@ async fn recovery_revocation_notice_outlives_the_original_token_expiry() {
     let purged = recovery_request(&app, "/api/v1/auth/refresh", refresh).await;
     assert_eq!(purged.status, StatusCode::UNAUTHORIZED);
     assert_eq!(purged.body, json!({"error": "unauthorized"}));
+}
+
+#[tokio::test]
+async fn account_key_rotation_discards_the_recipient_key_without_rolling_back_its_generation() {
+    use serk_core::account_encryption::{AccountEncryptionBinding, AccountEncryptionSecret};
+
+    const KEY_ROUTE: &str = "/api/v1/account/encryption-key";
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let a = v2_account(&app, "recipient@example.com", &[]).await;
+    let res = app
+        .call(Method::GET, KEY_ROUTE, Some(&a.token), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let account_id = res.body["account_id"].as_str().unwrap();
+    let record = |key_id: &str, generation: u64, account_key_id: &str, account_key: &AccountKey| {
+        let binding = AccountEncryptionBinding {
+            account_id,
+            key_id,
+            generation,
+        };
+        let key = AccountEncryptionSecret::generate().unwrap();
+        json!({
+            "account_key_id": account_key_id,
+            "generation": generation,
+            "key_id": key_id,
+            "public_key": URL_SAFE_NO_PAD.encode(key.public_key()),
+            "wrapped_private_key": key.seal(account_key, &binding).unwrap(),
+            "public_key_mac": key.authenticate_public_key(account_key, &binding).unwrap(),
+        })
+    };
+    let old = record(
+        &generate_key_id().unwrap(),
+        1,
+        &a.account_key_id,
+        &a.account_key,
+    );
+    let res = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&a.token),
+            None,
+            Some(json!({"key": old.clone(), "current_auth_key": a.c.auth_key_b64})),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    let p = Pending::new();
+    let token = begin(&app, &a.token, begin_body(&a, &p, 2, &[])).await;
+    let res = app
+        .call(Method::GET, KEY_ROUTE, Some(&token), None, None)
+        .await;
+    assert_eq!(res.body["key"], old);
+    let new_id = generate_key_id().unwrap();
+    let next = record(&new_id, 2, &p.id, &p.account_key);
+    let res = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&token),
+            None,
+            Some(json!({"key": next.clone(), "current_auth_key": a.c.auth_key_b64})),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "account_key_rotation_pending");
+
+    let res = finalize(&app, &token, &p, 2).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let res = app
+        .call(Method::GET, KEY_ROUTE, Some(&token), None, None)
+        .await;
+    assert!(res.body["key"].is_null());
+    assert_eq!(res.body["last_generation"], 1);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM account_encryption_keys").await,
+        0
+    );
+
+    let stale = record(&new_id, 1, &p.id, &p.account_key);
+    let res = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&token),
+            None,
+            Some(json!({"key": stale, "current_auth_key": a.c.auth_key_b64})),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "recipient_key_changed");
+
+    insert_passkey(&pool, &a.c.email).await;
+    let res = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&token),
+            None,
+            Some(json!({"key": next})),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.body["error"], "step_up_required");
+    pass_step_up(&pool).await;
+    let res = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&token),
+            None,
+            Some(json!({"key": next})),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["last_generation"], 2);
+    assert_eq!(res.body["key"], next);
 }

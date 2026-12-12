@@ -14,7 +14,9 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::state::{CachedItem, CachedVault, KdfDto, MasterKdfDto, Session};
+use crate::state::{
+    AccountEncryptionState, CachedItem, CachedVault, KdfDto, MasterKdfDto, Session, VaultWrapping,
+};
 
 /// 応答の本文の上限（暗号文の上限 1.5 MiB を何件も含む同期のページのため、大きめに取る）。
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
@@ -125,6 +127,8 @@ pub struct VaultDto {
     /// 版 2：Vault Key をラップした Account Key の ID（ADR 0019 の 1）。版 1 と、この欄を知らないサーバは返さない。
     #[serde(default)]
     pub account_key_id: Option<String>,
+    #[serde(flatten)]
+    pub wrapping: VaultWrapping,
 }
 
 impl From<VaultDto> for CachedVault {
@@ -138,8 +142,17 @@ impl From<VaultDto> for CachedVault {
             version: v.version,
             sync_cursor: v.sync_cursor,
             account_key_id: v.account_key_id,
+            wrapping: v.wrapping,
+            account_encryption: None,
+            creator_registry: None,
         }
     }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct VaultCreationCapabilities {
+    pub public_key_wrap: bool,
+    pub receipt_public_key: String,
 }
 
 /// 保留中の Vault Key のローテーション（ADR 0013）。
@@ -747,6 +760,58 @@ impl Client {
         }
     }
 
+    pub(crate) fn start_cli_approval(
+        &self,
+        email: &str,
+        device_name: &str,
+    ) -> ApiResult<(PendingLogin, String)> {
+        #[derive(Deserialize)]
+        struct Device {
+            device_name: String,
+        }
+
+        let body = serde_json::json!({ "email": email, "device_name": device_name });
+        let (_, res) = self.post_json("/auth/cli-approval/start", body.to_string().as_bytes())?;
+        let pending =
+            serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("cli-approval/start"))?;
+        let device: Device =
+            serde_json::from_slice(&res).map_err(|_| ApiError::Malformed("cli-approval/start"))?;
+        Ok((pending, device.device_name))
+    }
+
+    pub(crate) fn poll_cli_approval(
+        &self,
+        pending: &PendingLogin,
+    ) -> ApiResult<PollOutcome<ApprovedCliLogin>> {
+        #[derive(Deserialize)]
+        struct Identity {
+            account_id: String,
+            email: String,
+        }
+
+        let body = pending.reference("cli-approval/poll")?;
+        match self.post_json("/auth/cli-approval/poll", &body) {
+            Ok((202, _)) => Ok(PollOutcome::Pending),
+            Ok((200, res)) => {
+                // トークンは Session に直接読み込み、serde の中間表現に平文で保持しない。
+                let session = serde_json::from_slice(&res)
+                    .map_err(|_| ApiError::Malformed("cli-approval/poll"))?;
+                let identity: Identity = serde_json::from_slice(&res)
+                    .map_err(|_| ApiError::Malformed("cli-approval/poll"))?;
+                Ok(PollOutcome::Approved(ApprovedCliLogin {
+                    session,
+                    account_id: identity.account_id,
+                    email: identity.email,
+                }))
+            }
+            Ok(_) => Err(ApiError::Malformed("cli-approval/poll")),
+            Err(e) if e.status() == Some(429) && e.code() == Some("slow_down") => {
+                Ok(PollOutcome::SlowDown)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// 復旧コードで保留中のログインを終える（`POST /auth/login/recovery`）。
     pub fn recovery_login(
         &self,
@@ -862,12 +927,18 @@ impl std::fmt::Debug for PendingLogin {
 }
 
 /// 承認の問い合わせの結果。
-pub enum PollOutcome {
+pub enum PollOutcome<T = Session> {
     /// まだ承認されていない。
     Pending,
     /// 間隔より早く問い合わせた（`slow_down`）。間隔を延ばす。
     SlowDown,
-    Approved(Session),
+    Approved(T),
+}
+
+pub(crate) struct ApprovedCliLogin {
+    pub session: Session,
+    pub account_id: String,
+    pub email: String,
 }
 
 /// HTTP のメソッド。
@@ -1074,6 +1145,49 @@ impl<'a> Authed<'a> {
         let body = serde_json::to_vec(&body).map_err(|_| ApiError::Malformed("vault"))?;
         let (_, res, _) = self.send(Method::Post, "/vaults", None, Some(&body))?;
         Self::json(&res, "vault")
+    }
+
+    pub(crate) fn vault_creation_capabilities(&mut self) -> ApiResult<VaultCreationCapabilities> {
+        let (_, body, _) = self.send(Method::Get, "/account/vault-creation", None, None)?;
+        Self::json(&body, "vault creation capabilities")
+    }
+
+    pub(crate) fn vault_creation_receipt(&mut self, id: &str) -> ApiResult<String> {
+        #[derive(Deserialize)]
+        struct Receipt {
+            signature: String,
+        }
+        let (_, body, _) = self.send(
+            Method::Get,
+            &format!("/vaults/{id}/creation-receipt"),
+            None,
+            None,
+        )?;
+        Ok(Self::json::<Receipt>(&body, "vault creation receipt")?.signature)
+    }
+
+    pub(crate) fn create_signed_vault(
+        &mut self,
+        vault: &serk_core::vault_creation::CreatedVault,
+    ) -> ApiResult<VaultDto> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": vault.id,
+            "encrypted_metadata": vault.encrypted_metadata,
+            "wrapped_key": vault.wrapped_key,
+            "key_hierarchy": 2,
+            "account_key_id": vault.account_key_id,
+            "key_wrap_kind": "hpke",
+            "recipient_key_id": vault.key_id,
+            "recipient_key_generation": vault.recipient_generation,
+        }))
+        .map_err(|_| ApiError::Malformed("vault"))?;
+        let (_, res, _) = self.send(Method::Post, "/vaults", None, Some(&body))?;
+        Self::json(&res, "vault")
+    }
+
+    pub(crate) fn get_vault(&mut self, id: &str) -> ApiResult<VaultDto> {
+        let (_, body, _) = self.send(Method::Get, &format!("/vaults/{id}"), None, None)?;
+        Self::json(&body, "vault")
     }
 
     /// Vault のメタデータ（名前・説明・高機密の印の暗号文）を差し替える。`version` は変更を始めた
@@ -1442,6 +1556,20 @@ impl<'a> Authed<'a> {
 
     /// Account Key の作り直しを始める（`POST /account/account-key/rotation`、ADR 0019 の 2）。この要求の
     /// セッションはサーバが失効させるので、応答の新しいセッションに入れ替える。
+    pub(crate) fn account_key_rotation_requires_webui(&mut self) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct Status {
+            requires_webui: bool,
+        }
+        match self.send(Method::Get, "/account/account-key/rotation", None, None) {
+            Ok((_, body, _)) => {
+                Ok(Self::json::<Status>(&body, "account key rotation status")?.requires_webui)
+            }
+            Err(err) if matches!(err.status(), Some(404 | 405)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn begin_account_key_rotation(
         &mut self,
         current_auth_key: &str,
@@ -1536,6 +1664,57 @@ impl<'a> Authed<'a> {
     pub fn account(&mut self) -> ApiResult<AccountInfo> {
         let (_, body, _) = self.send(Method::Get, "/account", None, None)?;
         Self::json(&body, "account")
+    }
+
+    /// 公開鍵と封印済み秘密鍵（`GET /account/encryption-key`）。
+    pub fn account_encryption(&mut self) -> ApiResult<AccountEncryptionState> {
+        let (_, body, _) = self.send(Method::Get, "/account/encryption-key", None, None)?;
+        Self::json(&body, "account encryption key")
+    }
+
+    pub fn put_account_encryption(
+        &mut self,
+        key: &crate::state::AccountEncryptionKey,
+        current_auth_key: &str,
+    ) -> ApiResult<AccountEncryptionState> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            key: &'a crate::state::AccountEncryptionKey,
+            current_auth_key: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Request {
+            key,
+            current_auth_key,
+        })
+        .map_err(|_| ApiError::Malformed("account encryption key"))?;
+        let (_, response, _) =
+            self.send(Method::Put, "/account/encryption-key", None, Some(&body))?;
+        Self::json(&response, "account encryption key")
+    }
+
+    pub fn creator_registry(&mut self) -> ApiResult<Option<serk_core::creator::CreatorRegistry>> {
+        let (_, body, _) = self.send(Method::Get, "/account/creator-keys", None, None)?;
+        Self::json(&body, "creator registry")
+    }
+
+    pub fn put_creator_registry(
+        &mut self,
+        registry: &serk_core::creator::CreatorRegistry,
+        current_auth_key: &str,
+    ) -> ApiResult<serk_core::creator::CreatorRegistry> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            registry: &'a serk_core::creator::CreatorRegistry,
+            current_auth_key: &'a str,
+        }
+        let body = serk_core::json::to_vec_zeroizing(&Request {
+            registry,
+            current_auth_key,
+        })
+        .map_err(|_| ApiError::Malformed("creator registry"))?;
+        let (_, response, _) =
+            self.send(Method::Put, "/account/creator-keys", None, Some(&body))?;
+        Self::json(&response, "creator registry")
     }
 
     /// マスターパスワードを変える（`POST /account/password`、ADR 0016 の 2-4）。`vaults` は、同じ

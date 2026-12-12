@@ -267,11 +267,45 @@ struct DeclaredCaller {
     command: String,
 }
 
+#[derive(Deserialize)]
+pub struct CreatorEnrollment {
+    pub signer_id: String,
+    pub service_id: String,
+    pub public_key: String,
+    pub proof: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreatedVaultMetadata {
+    pub name: String,
+    pub sensitive: bool,
+}
+
 #[derive(Serialize)]
 struct Req<'a> {
     v: u32,
     id: u64,
     cmd: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    creator_account: Option<&'a serk_core::vault_creation::CreatorServiceAccount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vault_creation: Option<&'a serk_core::vault_creation::VaultCreationRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_existing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_vault: Option<&'a serk_core::vault_creation::CreatedVault>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_generation: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vault_receipt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_scope: Option<&'a serk_core::local_transfer::Scope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_scope: Option<&'a serk_core::local_transfer::Scope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_nonce: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -293,7 +327,17 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     plaintext: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_origin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replace_web_pairing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_account_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_account_tag: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     key_prefix: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_ids: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     declared_caller: Option<DeclaredCaller>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -309,6 +353,28 @@ struct Req<'a> {
     policy: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_tag: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vaults: Option<&'a [PolicyMarkVault]>,
+}
+
+#[derive(Serialize)]
+pub struct PolicyMarkVault {
+    pub vault_id: String,
+    pub generation: u64,
+    pub key_epoch: u64,
+}
+
+/// サービスが 1 回の承認画面に出す Vault の数の上限。
+pub const MAX_POLICY_MARK_VAULTS: usize = 20;
+
+#[derive(Deserialize)]
+pub struct AppliedPolicyMarks {
+    pub applied: bool,
+    pub previous_policy_version: u64,
+    pub policy_version: u64,
+    pub inherited_vaults: std::collections::BTreeSet<String>,
 }
 
 /// `approve_policy` に添える、このあと預ける Vault（エージェントは申告として要約に出す。#64）。
@@ -339,6 +405,16 @@ impl<'a> Req<'a> {
             v: 1,
             id: 0,
             cmd,
+            account_id: None,
+            creator_account: None,
+            vault_creation: None,
+            resume_existing: None,
+            created_vault: None,
+            server_generation: None,
+            vault_receipt: None,
+            checkpoint_scope: None,
+            transfer_scope: None,
+            request_nonce: None,
             key_id: None,
             vault_id: None,
             item_id: None,
@@ -349,7 +425,12 @@ impl<'a> Req<'a> {
             persist: None,
             envelope: None,
             plaintext: None,
+            transfer_origin: None,
+            replace_web_pairing: None,
+            transfer_account_id: None,
+            transfer_account_tag: None,
             key_prefix: None,
+            key_ids: None,
             declared_caller: None,
             intent: None,
             grant_secs: None,
@@ -357,6 +438,8 @@ impl<'a> Req<'a> {
             upcoming_vaults: None,
             policy: None,
             policy_version: None,
+            account_tag: None,
+            vaults: None,
         }
     }
 
@@ -690,6 +773,100 @@ impl Link {
         Ok(())
     }
 
+    pub(crate) fn creator_setup(
+        &mut self,
+        account: &serk_core::vault_creation::CreatorServiceAccount,
+    ) -> Result<Option<serk_core::vault_creation::CreatorSetup>, AgentError> {
+        let mut req = Req::new("creator_setup");
+        req.creator_account = Some(account);
+        self.typed(req)
+    }
+
+    pub(crate) fn begin_vault_creation(
+        &mut self,
+        creation: &serk_core::vault_creation::VaultCreationRequest,
+        resume_existing: bool,
+    ) -> Result<serk_core::vault_creation::CreatedVault, AgentError> {
+        let mut req = Req::new("begin_vault_creation");
+        req.vault_creation = Some(creation);
+        req.resume_existing = resume_existing.then_some(true);
+        self.typed(req)
+    }
+
+    pub(crate) fn commit_vault_creation(
+        &mut self,
+        account: &serk_core::vault_creation::CreatorServiceAccount,
+        draft: &serk_core::vault_creation::CreatedVault,
+        server_generation: i64,
+        receipt: &str,
+    ) -> Result<(), AgentError> {
+        let mut req = Req::new("commit_vault_creation");
+        req.creator_account = Some(account);
+        req.created_vault = Some(draft);
+        req.server_generation = Some(server_generation);
+        req.vault_receipt = Some(receipt);
+        self.roundtrip(req).map(drop)
+    }
+
+    pub(crate) fn created_vault_metadata(
+        &mut self,
+        key_id: &str,
+        envelope: &str,
+    ) -> Result<CreatedVaultMetadata, AgentError> {
+        let mut req = Req::new("created_vault_metadata");
+        req.key_id = Some(key_id);
+        req.envelope = Some(envelope);
+        self.typed(req)
+    }
+
+    pub fn creator_enrollment(
+        &mut self,
+        account_id: &str,
+        nonce: &[u8; 32],
+    ) -> Result<CreatorEnrollment, AgentError> {
+        use base64::Engine as _;
+        if !self.service {
+            return Err(AgentError::NotEnrolled);
+        }
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
+        let mut req = Req::new("creator_enrollment");
+        req.account_id = Some(account_id);
+        req.request_nonce = Some(&encoded);
+        self.typed(req)
+    }
+
+    pub fn creator_checkpoint(
+        &mut self,
+        scope: &serk_core::local_transfer::Scope,
+        request_id: Option<&str>,
+    ) -> Result<Option<serk_core::creator::CreatorRegistryPin>, AgentError> {
+        if !self.service {
+            return Err(AgentError::NotEnrolled);
+        }
+        let mut req = Req::new("creator_checkpoint");
+        req.checkpoint_scope = Some(scope);
+        req.request_nonce = request_id;
+        self.typed(req)
+    }
+
+    pub fn begin_creator_checkpoint(
+        &mut self,
+        scope: &serk_core::local_transfer::Scope,
+        account_tag: &str,
+    ) -> Result<serk_core::local_transfer::Offer, AgentError> {
+        if !self.service {
+            return Err(AgentError::NotEnrolled);
+        }
+        #[derive(Deserialize)]
+        struct ResultBody {
+            offer: serk_core::local_transfer::Offer,
+        }
+        let mut req = Req::new("local_transfer_begin");
+        req.transfer_scope = Some(scope);
+        req.transfer_account_tag = Some(account_tag);
+        self.typed::<ResultBody>(req).map(|body| body.offer)
+    }
+
     pub fn status(&mut self) -> Result<Status, AgentError> {
         self.typed(Req::new("status"))
     }
@@ -762,6 +939,25 @@ impl Link {
         Ok(r.policy_version)
     }
 
+    /// ポリシー本文を受け取らず、サービス内で指定 Vault の都度承認を有効にする。
+    pub fn set_policy_from_marks(
+        &mut self,
+        account_tag: &str,
+        vaults: &[PolicyMarkVault],
+    ) -> Result<AppliedPolicyMarks, AgentError> {
+        const CMD: &str = "set_policy_from_marks";
+        if !self.service {
+            return Err(AgentError::ServiceModeOnly("高機密の印の反映"));
+        }
+        let mut req = Req::new(CMD);
+        req.account_tag = Some(account_tag);
+        req.vaults = Some(vaults);
+        let raw = self
+            .roundtrip_once(&mut req)
+            .map_err(|e| unsupported(e, CMD))?;
+        serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
+    }
+
     /// Vault Key を預ける。`persist` なら、エージェントのアンロック鍵で封印して保存させる。
     pub fn store_key(
         &mut self,
@@ -778,6 +974,40 @@ impl Link {
         req.material = Some(&material);
         req.persist = Some(persist);
         self.roundtrip(req).map(drop)
+    }
+
+    pub(crate) fn local_pair(
+        &mut self,
+        origin: &str,
+        account_id: &str,
+        tag: &str,
+        key: &serk_core::local_transfer::PairingKey,
+        replace: bool,
+    ) -> Result<String, AgentError> {
+        #[derive(Deserialize)]
+        struct Paired {
+            receipt: String,
+        }
+        let mut material = Zeroizing::new(String::with_capacity(44));
+        B64.encode_string(key.as_bytes(), &mut material);
+        let mut req = Req::new("local_pair");
+        req.transfer_origin = Some(origin);
+        req.replace_web_pairing = replace.then_some(true);
+        req.transfer_account_id = Some(account_id);
+        req.transfer_account_tag = Some(tag);
+        req.material = Some(&material);
+        self.typed::<Paired>(req).map(|paired| paired.receipt)
+    }
+
+    /// 解錠中のエージェントが、指定した Vault Key のすべてを保持しているか確認する。
+    pub(crate) fn check_keys(&mut self, key_ids: &[String]) -> Result<bool, AgentError> {
+        #[derive(Deserialize)]
+        struct Checked {
+            available: bool,
+        }
+        let mut req = Req::new("check_keys");
+        req.key_ids = Some(key_ids);
+        self.typed::<Checked>(req).map(|checked| checked.available)
     }
 
     /// `prefix`（`<識別子>:`）で始まる鍵を、エージェントのメモリと保存ファイル（`keys.json`）から
@@ -983,6 +1213,8 @@ fn unsupported(e: AgentError, cmd: &str) -> AgentError {
             ref message,
         } if code == "bad_request" && message.contains("unknown command") => match cmd {
             "forget_keys" => AgentError::Unsupported("預けた鍵の削除"),
+            "check_keys" => AgentError::Unsupported("預けた鍵の確認"),
+            "set_policy_from_marks" => AgentError::Unsupported("高機密の印の反映"),
             _ => AgentError::Unsupported("この要求"),
         },
         e => e,

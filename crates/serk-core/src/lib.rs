@@ -15,19 +15,25 @@
 //! このクレートはネイティブ（CLI / Windows エージェント）と WASM（WebUI）の両方でビルドされる。
 //! [`test_vectors`] の golden vector を両環境のテストで共有する。
 
+pub mod account_encryption;
 pub mod account_key;
+pub mod creator;
 pub mod envelope;
 pub mod error;
+mod hpke;
 pub mod item;
 pub mod json;
 pub mod kdf;
 pub mod keys;
+pub mod local_transfer;
+mod random;
 pub mod secret_key;
 pub mod test_vectors;
 pub mod totp;
 pub mod transfer;
 pub mod url_match;
 pub mod vault;
+pub mod vault_creation;
 
 pub use account_key::{
     RecoveryKeys, derive_prf_wrap_key, derive_recovery_keys, generate_account_key, generate_key_id,

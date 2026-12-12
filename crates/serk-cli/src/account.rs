@@ -93,6 +93,154 @@ fn current_keys(
     }
 }
 
+/// サービスの署名公開鍵を登録する。登録する公開鍵は信頼済みのローカル IPC から取得する。
+pub fn register_creator(ctx: &Ctx, initialize: bool) -> anyhow::Result<()> {
+    update_creator_registry(ctx, Some(initialize), None)
+}
+
+/// 一覧を更新して署名鍵を失効させる。
+pub fn revoke_creator(ctx: &Ctx, signer_id: &str) -> anyhow::Result<()> {
+    update_creator_registry(ctx, None, Some(signer_id))
+}
+
+fn update_creator_registry(
+    ctx: &Ctx,
+    initialize: Option<bool>,
+    revoke: Option<&str>,
+) -> anyhow::Result<()> {
+    use serk_core::creator::{CreatorRegistry, CreatorSigner, verify_enrollment_proof};
+
+    ensure_online(ctx)?;
+    let home = &ctx.home;
+    track_account_id(home, false)?;
+    let initial = home.account()?;
+    initial.ensure_logged_in()?;
+    // 失効済みの Vault を復号せず、Account Key の認証付きラップを解く。
+    let password = session::read_password(ctx, false)?;
+    let sk = match initial.mode {
+        Mode::Agent => {
+            let mut link = session::link_for(ctx, &initial)?;
+            link.unlock()?;
+            session::agent_secret_key(ctx, &mut link, &initial, false)?
+        }
+        Mode::Keyring => secret_key(ctx, &initial)?,
+    };
+    let first = session::first_stage(&initial.kdf_params()?, &password, &sk)?;
+    drop(password);
+    drop(sk);
+    let verify = masterkdf::verify_with_first(&first);
+    session::refresh_master_kdf_with(home, Some(&verify))?;
+    let current = home.account()?;
+    let masters = Masters::derive(&first, &current)?;
+    let account_id = current
+        .account_id
+        .as_deref()
+        .context("アカウント ID を確認できません")?;
+    let Some(WrapKey::Account { id, key }) = masters.wrap_key(current.newest_known().generation)?
+    else {
+        anyhow::bail!("アカウントの鍵を確認できません");
+    };
+    let remote = session::with_api(home, &current, |api| api.creator_registry())?;
+    let mut registry = match remote {
+        Some(registry) => {
+            if initialize == Some(true) {
+                let pending = home
+                    .creator_pending()?
+                    .context("署名鍵一覧は登録済みです")?;
+                anyhow::ensure!(
+                    registry.checkpoint()? == pending,
+                    "保留中の署名鍵一覧が一致しません"
+                );
+                registry.verify(key, account_id, id, &pending)?;
+                home.save_creator_pin(&pending, true)?;
+                home.clear_creator_pending(&pending)?;
+                println!("{}", serde_json::to_string(&pending)?);
+                return Ok(());
+            }
+            let pin = home
+                .creator_pin()?
+                .context("署名鍵一覧の確認値をインポートしてください")?;
+            registry.verify(key, account_id, id, &pin)?;
+            registry
+        }
+        None => {
+            let old = home.creator_pin()?;
+            anyhow::ensure!(
+                initialize == Some(true)
+                    && old
+                        .as_ref()
+                        .is_none_or(|pin| pin.account_id == account_id && pin.account_key_id != id),
+                "署名鍵一覧が見つかりません"
+            );
+            CreatorRegistry {
+                account_id: account_id.to_owned(),
+                account_key_id: id.to_owned(),
+                version: 0,
+                signers: Vec::new(),
+                mac: String::new(),
+            }
+        }
+    };
+    if let Some(signer_id) = revoke {
+        let signer = registry
+            .signers
+            .iter_mut()
+            .find(|entry| entry.signer_id == signer_id)
+            .context("署名鍵が見つかりません")?;
+        signer.revoked = true;
+    } else {
+        anyhow::ensure!(
+            current.mode == Mode::Agent,
+            "署名鍵の登録は Windows 常駐サービスで行います"
+        );
+        let mut link = session::link_for(ctx, &current)?;
+        let mut nonce = [0; 32];
+        getrandom::getrandom(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("乱数の取得に失敗しました"))?;
+        let enrolled = link.creator_enrollment(account_id, &nonce)?;
+        verify_enrollment_proof(account_id, &nonce, &enrolled.public_key, &enrolled.proof)?;
+        let signer = CreatorSigner {
+            signer_id: enrolled.signer_id,
+            service_id: enrolled.service_id,
+            public_key: enrolled.public_key,
+            revoked: false,
+        };
+        match registry
+            .signers
+            .iter()
+            .find(|entry| entry.signer_id == signer.signer_id)
+        {
+            Some(existing) => {
+                anyhow::ensure!(existing == &signer, "署名鍵を登録できません");
+            }
+            None => registry.signers.push(signer),
+        }
+        registry
+            .signers
+            .sort_by(|a, b| a.signer_id.cmp(&b.signer_id));
+    }
+
+    registry.version = registry
+        .version
+        .checked_add(1)
+        .context("署名鍵一覧の版が上限に達しました")?;
+    let pin = registry.authenticate(key)?;
+    let auth = session::auth_key_b64(&first)?;
+    if initialize == Some(true) {
+        home.save_creator_pending(&pin)?;
+    }
+    let confirmed = session::with_api(home, &current, |api| {
+        api.put_creator_registry(&registry, &auth)
+    })?;
+    anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
+    home.save_creator_pin(&pin, initialize == Some(true))?;
+    if initialize == Some(true) {
+        home.clear_creator_pending(&pin)?;
+    }
+    println!("{}", serde_json::to_string(&pin)?);
+    Ok(())
+}
+
 /// 今のマスターパスワードから作った Auth Key（メールアドレスの変更と削除。照らすのはサーバ）。
 fn current_auth_key(ctx: &Ctx, account: &Account) -> anyhow::Result<Zeroizing<String>> {
     let first = match account.mode {
@@ -168,6 +316,7 @@ pub fn password(ctx: &Ctx) -> anyhow::Result<()> {
     let home = &ctx.home;
     let account = home.account()?;
     account.ensure_logged_in()?;
+    anyhow::ensure!(!account.approval_login, "{}", session::USE_WEBUI);
     masterkdf::check_base(&account.kdf_params()?)?;
     let mut state = session::refresh_master_kdf(home)?;
     let (cache, _) = session::sync_now(home, &home.account()?)?;
@@ -345,6 +494,7 @@ pub fn email(ctx: &Ctx, new_email: &str) -> anyhow::Result<()> {
     let home = &ctx.home;
     let account = home.account()?;
     account.ensure_logged_in()?;
+    anyhow::ensure!(!account.approval_login, "{}", session::USE_WEBUI);
     let auth = current_auth_key(ctx, &account)?;
     let email = session::with_api(home, &account, |api| api.change_email(&auth, new_email))
         .map_err(reauthentication_error)?;
@@ -366,6 +516,7 @@ pub fn delete(ctx: &Ctx) -> anyhow::Result<()> {
     let home = &ctx.home;
     let account = home.account()?;
     account.ensure_logged_in()?;
+    anyhow::ensure!(!account.approval_login, "{}", session::USE_WEBUI);
     eprintln!(
         "アカウント {} と、すべての Vault・アイテム・履歴を削除します。元に戻せません。",
         account.email
@@ -486,6 +637,7 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
     let home = &ctx.home;
     let account = home.account()?;
     account.ensure_logged_in()?;
+    anyhow::ensure!(abort || !account.approval_login, "{}", session::USE_WEBUI);
     masterkdf::check_base(&account.kdf_params()?)?;
     // ほかの端末が作り直した Account Key は、パスワードから導出した鍵で確かめてから取り込むので、ここでは
     // サーバの状態を読むだけにする。
@@ -519,6 +671,15 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
     if !finished && state.pending_account_key_id.is_none() {
         let info = session::with_api(home, &account, |api| api.account())?;
         anyhow::ensure!(info.passkeys == 0, USE_WEBUI);
+    }
+    if !finished {
+        let webui = session::with_api(home, &account, |api| {
+            api.account_key_rotation_requires_webui()
+        })?;
+        anyhow::ensure!(
+            !webui,
+            "WebUI の［アカウントの鍵］から作り直しを開始・再開してください"
+        );
     }
     let (first, _, _, _) = current_keys(ctx, &account, home.load_cache()?)?;
     let verify = masterkdf::verify_with_first(&first);
@@ -643,6 +804,10 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
                 done = Some(s.master_key_generation);
                 break;
             }
+            Err(e) if matches!(status_code(&e), Some((409, c)) if c == "account_encryption_rotation_unsupported") =>
+            {
+                anyhow::bail!("WebUI の［アカウントの鍵］から作り直しを再開してください");
+            }
             Err(e) => return Err(e),
         }
     }
@@ -695,6 +860,9 @@ fn begin_rotation(
         api.begin_account_key_rotation(&auth, current, generation, &pending)
     })
     .map_err(|e| match status_code(&e) {
+        Some((409, code)) if code == "account_encryption_rotation_unsupported" => anyhow::anyhow!(
+            "公開鍵ラップを確認できる WebUI の［アカウントの鍵］から作り直しを開始してください"
+        ),
         Some((409, code)) if code == "rotation_pending" => anyhow::anyhow!(
             "Vault の鍵のローテーションが途中です。`serk vault rotate-key <vault>` で終えるか `--abort` で取りやめてから、もう一度実行してください"
         ),

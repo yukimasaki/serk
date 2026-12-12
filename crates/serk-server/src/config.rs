@@ -172,6 +172,11 @@ impl Config {
                 format!("SERK_KEY_HIERARCHY_V2 の値が不正です（true か false）: {value}")
             })?;
         }
+        if let Some(value) = get("SERK_PUBLIC_VAULT_WRAP") {
+            settings.public_vault_wrap = parse_bool(&value).with_context(|| {
+                format!("SERK_PUBLIC_VAULT_WRAP の値が不正です（true か false）: {value}")
+            })?;
+        }
         if let Some(target) = get("SERK_KDF_TARGET").filter(|v| !v.trim().is_empty()) {
             settings.kdf_target = Some(parse_cost(&target).with_context(|| {
                 format!(
@@ -391,6 +396,9 @@ pub struct Settings {
     /// `false` なら `POST /account/key-hierarchy` と一時保存を 409 `key_hierarchy_disabled` で断る。
     /// すでに版 2 のアカウントの扱い（照合と置き換え）は、この設定によらず続ける。
     pub key_hierarchy_v2: bool,
+    /// 公開鍵ラップで新規 Vault を作成できるか（`SERK_PUBLIC_VAULT_WRAP`、ADR 0020）。
+    /// 読み手を配布してから有効にする。登録と同期はこの設定によらず受け付ける。
+    pub public_vault_wrap: bool,
     /// パスキーの PRF で開く操作を受け付けるか（`SERK_PASSKEY_UNLOCK`、ADR 0017 の 2・4）。`false` なら、
     /// PRF の有効化を 409 `passkey_unlock_disabled`、解錠のログインを 503 `passkey_unlock_disabled` で断る。
     /// PRF の無効化と、パスキーだけで始めたセッションへの Auth Key の要求は、この設定によらず続ける。
@@ -482,6 +490,7 @@ impl Default for Settings {
             invite_failure_window: Duration::from_secs(15 * 60),
             invite_retention: Duration::from_secs(30 * DAY_SECS),
             key_hierarchy_v2: false,
+            public_vault_wrap: false,
             passkey_unlock: false,
             webauthn: None,
             second_factor_max_failures: 10,

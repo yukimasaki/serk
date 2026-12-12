@@ -174,6 +174,33 @@ impl Home {
         Ok((account, out))
     }
 
+    /// 承認したアカウントと現行のローカル設定の照合、セッションの入れ替えを直列に行う。
+    pub(crate) fn save_approval_login(
+        &self,
+        session: &Session,
+        update: impl FnOnce(Option<Account>) -> anyhow::Result<Account>,
+    ) -> anyhow::Result<Option<Session>> {
+        let _session_guard = self.lock(SESSION_LOCK)?;
+        let _account_guard = self.lock(ACCOUNT_LOCK)?;
+        let previous_account = self.load_account()?;
+        let previous_session = self.load_session()?;
+        anyhow::ensure!(
+            previous_account.is_some() || previous_session.is_none(),
+            "この端末のアカウントを確認できません。`serk purge` で端末の設定を消してからログインしてください"
+        );
+        let account = update(previous_account.clone())?;
+        self.write(ACCOUNT, &account)?;
+        if let Err(e) = self.save_session(session) {
+            match previous_account {
+                Some(previous) => self.write(ACCOUNT, &previous),
+                None => self.remove(ACCOUNT).map(drop),
+            }
+            .context("セッションを保存できず、端末の設定も復元できませんでした")?;
+            return Err(e);
+        }
+        Ok(previous_session)
+    }
+
     pub fn load_session(&self) -> anyhow::Result<Option<Session>> {
         self.read(SESSION)
     }
@@ -182,8 +209,93 @@ impl Home {
         self.write(SESSION, session)
     }
 
+    pub(crate) fn lock_vault_creation(&self) -> anyhow::Result<DirLock> {
+        self.lock(VAULT_CREATE_LOCK)
+    }
+
+    pub(crate) fn pending_vault_creation(&self) -> anyhow::Result<Option<PendingVaultCreation>> {
+        self.read(VAULT_CREATE)
+    }
+
+    pub(crate) fn save_pending_vault_creation(
+        &self,
+        pending: &PendingVaultCreation,
+    ) -> anyhow::Result<()> {
+        self.write(VAULT_CREATE, pending)
+    }
+
+    pub(crate) fn clear_pending_vault_creation(&self) -> anyhow::Result<()> {
+        self.remove(VAULT_CREATE).map(drop)
+    }
+
     pub fn load_cache(&self) -> anyhow::Result<Cache> {
-        Ok(self.read(CACHE)?.unwrap_or_default())
+        let mut cache: Cache = self.read(CACHE)?.unwrap_or_default();
+        cache.attach_account_encryption();
+        Ok(cache)
+    }
+
+    pub fn creator_pin(&self) -> anyhow::Result<Option<serk_core::creator::CreatorRegistryPin>> {
+        self.read(CREATOR_PIN)
+    }
+
+    /// 検証済みの版を記録する。初回の控えは信頼済みの経路から取り込む。
+    pub fn creator_pending(
+        &self,
+    ) -> anyhow::Result<Option<serk_core::creator::CreatorRegistryPin>> {
+        self.read(CREATOR_PENDING)
+    }
+
+    pub fn save_creator_pending(
+        &self,
+        pin: &serk_core::creator::CreatorRegistryPin,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock(CREATOR_PIN_LOCK)?;
+        if let Some(pending) = self.creator_pending()? {
+            if pending == *pin {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                pending.account_id == pin.account_id
+                    && pending.account_key_id != pin.account_key_id,
+                "先に保留中の署名鍵一覧の登録を確認してください"
+            );
+            // 呼び出し元は更新先の Account Key を開いたうえで、サーバの現在の鍵を確認している。
+        }
+        self.write(CREATOR_PENDING, pin)
+    }
+
+    pub fn clear_creator_pending(
+        &self,
+        pin: &serk_core::creator::CreatorRegistryPin,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock(CREATOR_PIN_LOCK)?;
+        if self.creator_pending()?.as_ref() == Some(pin) {
+            self.remove(CREATOR_PENDING)?;
+        }
+        Ok(())
+    }
+
+    pub fn save_creator_pin(
+        &self,
+        pin: &serk_core::creator::CreatorRegistryPin,
+        trusted_import: bool,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock(CREATOR_PIN_LOCK)?;
+        match self.creator_pin()? {
+            Some(old)
+                if old.account_id == pin.account_id && old.account_key_id == pin.account_key_id =>
+            {
+                anyhow::ensure!(
+                    old.version < pin.version || old == *pin,
+                    "署名鍵一覧が以前の版に戻されたか、同じ版で内容が変わりました"
+                );
+                if old == *pin {
+                    return Ok(());
+                }
+            }
+            _ => anyhow::ensure!(trusted_import, "署名鍵一覧の確認済みの版がありません"),
+        }
+        self.write(CREATOR_PIN, pin)
     }
 
     pub fn save_cache(&self, cache: &Cache) -> anyhow::Result<()> {
@@ -289,6 +401,11 @@ impl Home {
             SESSION_LOCK,
             CACHE_LOCK,
             ACCOUNT_LOCK,
+            CREATOR_PIN,
+            CREATOR_PENDING,
+            CREATOR_PIN_LOCK,
+            VAULT_CREATE,
+            VAULT_CREATE_LOCK,
         ] {
             match self.remove(name) {
                 Ok(true) => removed.push(name),
@@ -485,8 +602,13 @@ impl crate::api::SessionStore for Home {
 
 const ACCOUNT: &str = "account.json";
 const SESSION: &str = "session.json";
+const VAULT_CREATE: &str = "vault-create.json";
+const VAULT_CREATE_LOCK: &str = "vault-create.lock";
 const CACHE: &str = "cache.json";
 const KNOWN: &str = "known-revisions.json";
+const CREATOR_PIN: &str = "creator-registry-pin.json";
+const CREATOR_PENDING: &str = "creator-registry-pending.json";
+const CREATOR_PIN_LOCK: &str = "creator-registry-pin.lock";
 const SESSION_LOCK: &str = "session.lock";
 const CACHE_LOCK: &str = "cache.lock";
 const ACCOUNT_LOCK: &str = "account.lock";
@@ -548,6 +670,15 @@ pub struct AgentConfig {
     pub sealed_marks: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingVaultCreation {
+    pub account: serk_core::vault_creation::CreatorServiceAccount,
+    pub id: String,
+    pub request_digest: String,
+    pub server_generation: Option<i64>,
+    pub draft: Option<serk_core::vault_creation::CreatedVault>,
+}
+
 /// エージェントに鍵を預けたときの Vault の世代（作り直すと変わる）・鍵の世代（ローテーションで
 /// 変わる）・版・名前の暗号文のダイジェスト（名前を変えると変わる）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -560,6 +691,11 @@ pub struct StoredVault {
     /// `version` で比べる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<String>,
+    /// 預託時に検証した公開鍵ラップの識別情報と暗号文のダイジェスト。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_wrap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_checkpoint: Option<serk_core::creator::CreatorRegistryPin>,
 }
 
 /// `encrypted_metadata` のダイジェスト（[`StoredVault::metadata`]）。
@@ -574,6 +710,33 @@ fn metadata_digest(encrypted_metadata: &str) -> String {
         .collect()
 }
 
+fn public_wrap_digest(v: &CachedVault) -> Option<String> {
+    use sha2::Digest as _;
+
+    if v.wrapping.is_symmetric() {
+        return None;
+    }
+    let mut hash = sha2::Sha256::new();
+    for field in [
+        v.wrapping.key_wrap_kind.as_deref(),
+        v.account_key_id.as_deref(),
+        v.wrapping.recipient_key_id.as_deref(),
+        Some(v.wrapped_key.as_str()),
+    ] {
+        hash.update([u8::from(field.is_some())]);
+        let bytes = field.unwrap_or_default().as_bytes();
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    hash.update(
+        v.wrapping
+            .recipient_key_generation
+            .unwrap_or_default()
+            .to_be_bytes(),
+    );
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 impl StoredVault {
     pub fn of(v: &CachedVault) -> Self {
         Self {
@@ -581,12 +744,23 @@ impl StoredVault {
             key_epoch: v.key_epoch,
             version: v.version,
             metadata: Some(metadata_digest(&v.encrypted_metadata)),
+            public_wrap: public_wrap_digest(v),
+            creator_checkpoint: v
+                .creator_registry
+                .as_ref()
+                .and_then(|registry| registry.checkpoint().ok()),
         }
     }
 
     /// 預けた鍵が、この Vault の今の鍵か（作り直されておらず、ローテーションもされていない）。
     pub fn same_key(&self, v: &CachedVault) -> bool {
-        self.generation == v.generation && self.key_epoch == v.key_epoch
+        self.generation == v.generation
+            && self.key_epoch == v.key_epoch
+            && self.public_wrap == public_wrap_digest(v)
+            && self.creator_checkpoint
+                == v.creator_registry
+                    .as_ref()
+                    .and_then(|registry| registry.checkpoint().ok())
     }
 
     /// 預けた鍵と名前が、この Vault の今のものか（作り直されておらず、鍵も名前も変わっていない）。
@@ -631,6 +805,9 @@ pub struct Account {
     /// 無く、預けた鍵が残るため、この印で止める）。
     #[serde(default)]
     pub logged_out: bool,
+    /// WebUI でログインを承認した端末。セッションの期限切れ後も解錠でパスワードを求めない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_login: bool,
     /// サーバがコミットした、世代ごとの第 2 段のパラメータ（ADR 0012 の 6-1）。ディスクのキャッシュを
     /// 開くのに要る世代と、サーバの今の世代を含む。空なら、v1（世代 0、第 2 段なし）だけとみなす
     /// （第 2 段を知らない版が書いた `account.json`）。
@@ -673,6 +850,12 @@ pub const MAX_DISCARDED_ACCOUNT_KEYS: usize = 4096;
 /// 毎回の承認になる、このアカウントの Vault を控えておき、サービスの版番号と今の印に照らす。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyMarks {
+    /// 対象 Vault の強化だけを確認した控え。ほかの Vault のポリシーは分からない。
+    #[serde(default)]
+    pub partial: bool,
+    /// 個別設定を持たず、既定の都度承認を継承していることをサービスが確認した Vault。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inherited_prompt: BTreeSet<String>,
     /// サービスが適用した版番号。
     pub version: u64,
     /// このアカウントの Vault のうち、ポリシーの `vaults` で毎回の承認（`require_prompt_every_time: true`）に
@@ -1021,6 +1204,61 @@ pub struct CachedVault {
     /// 今か保留の Account Key のどちらでラップしたかを、この ID で選ぶ。版 1 なら `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_key_id: Option<String>,
+    #[serde(flatten)]
+    pub wrapping: VaultWrapping,
+    #[serde(skip)]
+    pub(crate) account_encryption: Option<std::sync::Arc<AccountEncryptionState>>,
+    #[serde(skip)]
+    pub(crate) creator_registry: Option<std::sync::Arc<serk_core::creator::CreatorRegistry>>,
+}
+
+/// Vault Key の公開鍵ラップの識別情報。従来のサーバとキャッシュにはこの欄が無い。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultWrapping {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_wrap_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_key_generation: Option<u64>,
+}
+
+impl VaultWrapping {
+    pub fn is_symmetric(&self) -> bool {
+        matches!(self.key_wrap_kind.as_deref(), None | Some("symmetric"))
+            && self.recipient_key_id.is_none()
+            && self.recipient_key_generation.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountEncryptionState {
+    pub account_id: String,
+    pub last_generation: u64,
+    pub key: Option<AccountEncryptionKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountEncryptionKey {
+    pub account_key_id: String,
+    pub key_id: String,
+    pub generation: u64,
+    pub public_key: String,
+    pub wrapped_private_key: String,
+    pub public_key_mac: String,
+}
+
+impl AccountEncryptionState {
+    pub fn recipient_for(&self, vault: &CachedVault) -> Option<&AccountEncryptionKey> {
+        let key = self.key.as_ref()?;
+        (vault.wrapping.key_wrap_kind.as_deref() == Some("hpke")
+            && vault.account_key_id.as_deref() == Some(key.account_key_id.as_str())
+            && vault.wrapping.recipient_key_id.as_deref() == Some(key.key_id.as_str())
+            && key.generation > 0
+            && vault.wrapping.recipient_key_generation == Some(key.generation)
+            && self.last_generation == key.generation)
+            .then_some(key)
+    }
 }
 
 /// キャッシュしたアイテム（暗号文のまま）。
@@ -1048,6 +1286,11 @@ pub struct Cache {
     /// 同期を終えた時刻（ミリ秒）。
     #[serde(default)]
     pub synced_at: Option<i64>,
+    /// 公開鍵レコードは Vault・カーソルと同じファイルに保存する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_encryption: Option<AccountEncryptionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_registry: Option<serk_core::creator::CreatorRegistry>,
     pub vaults: BTreeMap<String, CachedVault>,
     /// Vault の ID ごとのアイテム。
     pub items: BTreeMap<String, BTreeMap<String, CachedItem>>,
@@ -1158,6 +1401,20 @@ impl KnownRevisions {
 }
 
 impl Cache {
+    pub(crate) fn attach_account_encryption(&mut self) {
+        let record = self.account_encryption.clone().map(std::sync::Arc::new);
+        let creator_registry = self.creator_registry.clone().map(std::sync::Arc::new);
+        for vault in self.vaults.values_mut() {
+            if vault.wrapping.is_symmetric() {
+                vault.account_encryption = None;
+                vault.creator_registry = None;
+            } else {
+                vault.account_encryption = record.clone();
+                vault.creator_registry = creator_registry.clone();
+            }
+        }
+    }
+
     pub fn item(&self, vault_id: &str, item_id: &str) -> Option<&CachedItem> {
         self.items.get(vault_id)?.get(item_id)
     }
@@ -1258,6 +1515,9 @@ mod tests {
             version,
             sync_cursor: version,
             account_key_id: None,
+            wrapping: Default::default(),
+            account_encryption: None,
+            creator_registry: None,
         };
         let mut cache = Cache::default();
         for x in [
@@ -1277,6 +1537,8 @@ mod tests {
                     key_epoch: 1,
                     version,
                     metadata: None,
+                    public_wrap: None,
+                    creator_checkpoint: None,
                 },
             );
         }

@@ -22,6 +22,7 @@
  *
  * 暗号文は読めない（実物と同じく、エンベロープ文字列として保存するだけ）。
  */
+import type { AccountEncryptionState, CreatorRegistry, CreatorRegistryPin } from "../api/client";
 import { vi } from "vitest";
 import {
   CONTINUATION_HEADER,
@@ -113,6 +114,8 @@ export class FakeServer {
   prfWraps = new Map<string, { credentialId: string; wrapped: string; accountKeyId: string }>();
   /** パスキーだけのログイン（`SERK_PASSKEY_UNLOCK`）を受け付けるか。 */
   passkeyUnlock = true;
+  /** パスキーだけのログインで、ラップの無いパスキー（ロック解除が無効）として 403 `prf_not_enabled` を返す。 */
+  prfNotEnabled = false;
   private pendingLogins = new Map<string, { email: string; secret: string; approved: boolean }>();
   /** 承認の画面の origin（`SERK_PUBLIC_URL`）。 */
   publicUrl = "http://localhost";
@@ -132,6 +135,9 @@ export class FakeServer {
   }
   users = new Map<string, User>();
   vaults = new Map<string, ServerVault>();
+  accountEncryption = new Map<string, AccountEncryptionState>();
+  creatorRegistries = new Map<string, CreatorRegistry>();
+  creatorCheckpoints = new Map<string, CreatorRegistryPin>();
   items = new Map<string, ServerItem>();
   revisions = new Map<string, ServerRevision[]>();
   tombstones: Deleted[] = [];
@@ -383,6 +389,7 @@ export class FakeServer {
       if (!this.passkeyUnlock) return json(503, { error: "passkey_unlock_disabled" });
       const credential = (b.credential ?? {}) as Record<string, unknown>;
       if (JSON.stringify(credential).includes('"prf"')) return json(400, { error: "invalid_json" });
+      if (this.prfNotEnabled) return json(403, { error: "prf_not_enabled" });
       const entry = [...this.prfWraps.entries()].find(([, w]) => w.credentialId === credential.rawId);
       if (!entry) return json(401, { error: "unauthorized" });
       const [email, wrap] = entry;
@@ -484,7 +491,7 @@ export class FakeServer {
       const one = path.match(/^\/vaults\/([^/]+)$/);
       const ids = url.searchParams.get("vault_ids")?.split(",") ?? null;
       const allowed =
-        (path === "/account/master-kdf" && method === "GET") ||
+        ((path === "/account/master-kdf" || path === "/account/creator-keys/checkpoint") && method === "GET") ||
         (one !== null && method === "GET" && session.scope.includes(decodeURIComponent(one[1]!))) ||
         (path === "/sync" && method === "GET" && ids !== null && ids.every((id) => session.scope!.includes(id)));
       if (!allowed) return json(403, { error: "out_of_scope" });
@@ -500,6 +507,40 @@ export class FakeServer {
         old.revoked = true;
       }
       return json(201, this.issueTokens(user.email, null, ids));
+    }
+
+    if (path === "/account/creator-keys" && method === "GET") {
+      return json(200, this.creatorRegistries.get(user.email) ?? null);
+    }
+    if (path === "/account/creator-keys" && method === "PUT") {
+      if (b.current_auth_key !== user.authKey) return json(403, { error: "reauthentication_required" });
+      const registry = b.registry as CreatorRegistry;
+      this.creatorRegistries.set(user.email, registry);
+      return json(200, registry);
+    }
+    if (path === "/account/vault-creation" && method === "GET") {
+      return json(200, { public_key_wrap: true, receipt_public_key: "A".repeat(43) });
+    }
+    if (path === "/account/creator-keys/checkpoint" && method === "GET") {
+      return json(200, this.creatorCheckpoints.get(user.email) ?? null);
+    }
+    if (path === "/account/encryption-key" && method === "GET") {
+      return json(200, this.accountEncryption.get(user.email) ?? {
+        account_id: user.accountId, last_generation: 0, key: null,
+      });
+    }
+
+    if (path === "/account/encryption-key" && method === "PUT") {
+      const key = b.key as NonNullable<AccountEncryptionState["key"]>;
+      if (key.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
+      const current = this.accountEncryption.get(user.email);
+      if (current?.key) return json(409, { error: "account_encryption_key_exists" });
+      if (key.generation !== (current?.last_generation ?? 0) + 1) {
+        return json(409, { error: "recipient_key_changed" });
+      }
+      const state = { account_id: user.accountId, last_generation: key.generation, key };
+      this.accountEncryption.set(user.email, state);
+      return json(200, state);
     }
 
     // ---- アカウント（ADR 0016） ----
@@ -706,6 +747,11 @@ export class FakeServer {
       user.pendingAccountKeyId = null;
       user.pendingWrappedAccountKey = null;
       user.masterGeneration += 1;
+      if (b.encryption) {
+        const { key, registry } = b.encryption as { key: NonNullable<AccountEncryptionState["key"]>; registry: CreatorRegistry };
+        this.accountEncryption.set(user.email, { account_id: user.accountId, last_generation: key.generation, key });
+        this.creatorRegistries.set(user.email, registry);
+      }
       return json(200, { master_key_generation: user.masterGeneration, account_key_id: user.accountKeyId });
     }
     if (path === "/account/account-key/rotation" && method === "DELETE") {
@@ -1016,6 +1062,9 @@ export class FakeServer {
           version: seq,
           sync_cursor: seq,
           account_key_id: r.account_key_id ?? vault.account_key_id ?? null,
+          key_wrap_kind: "symmetric",
+          recipient_key_id: undefined,
+          recipient_key_generation: undefined,
         });
         this.rotations.delete(vaultId);
         return json(200, vault);

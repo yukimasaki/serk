@@ -1109,3 +1109,501 @@ async fn clearing_an_attempt_without_an_id_is_a_json_error() {
         );
     }
 }
+
+#[tokio::test]
+async fn public_vault_wrap_requires_the_registered_recipient_and_syncs_with_legacy_vaults() {
+    use serk_core::account_encryption::{
+        AccountEncryptionBinding, AccountEncryptionSecret, PublicVaultKeyBinding,
+        wrap_vault_key as wrap_to_public_key,
+    };
+
+    const KEY_ROUTE: &str = "/api/v1/account/encryption-key";
+    let pool = db::connect_in_memory().await.unwrap();
+    let disabled = start(&pool, Some(TARGET)).await;
+    let alice = v2_account(&disabled, "alice@example.com").await;
+    let bob = v2_account(&disabled, "bob@example.com").await;
+    let before = sync_all(&disabled, &alice.token).await["cursor"]
+        .as_i64()
+        .unwrap();
+    let unregistered = disabled
+        .call(Method::GET, KEY_ROUTE, Some(&alice.token), None, None)
+        .await;
+    assert_eq!(unregistered.status, StatusCode::OK, "{}", unregistered.raw);
+    assert!(unregistered.body["key"].is_null());
+    assert_eq!(unregistered.body["last_generation"], 0);
+    let identity = disabled
+        .call(
+            Method::GET,
+            "/api/v1/account",
+            Some(&alice.token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(unregistered.body["account_id"], identity.body["account_id"]);
+    let account_id = identity.body["account_id"].as_str().unwrap();
+
+    let key_id = generate_key_id().unwrap();
+    let recipient = AccountEncryptionBinding {
+        account_id,
+        key_id: &key_id,
+        generation: 1,
+    };
+    let secret = AccountEncryptionSecret::generate().unwrap();
+    let public = secret.public_key();
+    let record = json!({
+        "account_key_id": alice.account_key_id,
+        "key_id": key_id,
+        "generation": 1,
+        "public_key": URL_SAFE_NO_PAD.encode(public),
+        "wrapped_private_key": secret.seal(&alice.account_key, &recipient).unwrap(),
+        "public_key_mac": secret.authenticate_public_key(&alice.account_key, &recipient).unwrap(),
+    });
+    let vault_key = generate_vault_key().unwrap();
+    let vault_binding = PublicVaultKeyBinding {
+        recipient,
+        vault_id: "new-vault",
+        key_epoch: 1,
+    };
+    let metadata: VaultMetadata = serde_json::from_str(r#"{"name":"new vault"}"#).unwrap();
+    let encrypted_metadata = encrypt_vault_metadata(&vault_key, vault_binding.vault_id, &metadata)
+        .unwrap()
+        .to_string();
+    use serk_core::creator::{CreatorRegistry, CreatorSigner, CreatorSigningKey, SignedVaultWrap};
+    let creator = CreatorSigningKey::generate().unwrap();
+    let raw_wrap = wrap_to_public_key(&public, &vault_key, &vault_binding).unwrap();
+    let wrapped = creator
+        .sign_vault_wrap(
+            &creator.signer_id(),
+            &alice.account_key_id,
+            &vault_binding,
+            &raw_wrap,
+        )
+        .unwrap();
+    let mut registry = CreatorRegistry {
+        account_id: account_id.into(),
+        account_key_id: alice.account_key_id.clone(),
+        version: 1,
+        signers: vec![CreatorSigner {
+            signer_id: creator.signer_id(),
+            service_id: key_id.clone(),
+            public_key: creator.public_key(),
+            revoked: false,
+        }],
+        mac: String::new(),
+    };
+    registry.authenticate(&alice.account_key).unwrap();
+    let body = json!({
+        "id": vault_binding.vault_id,
+        "encrypted_metadata": encrypted_metadata,
+        "wrapped_key": wrapped,
+        "key_hierarchy": 2,
+        "key_wrap_kind": "hpke",
+        "recipient_key_id": key_id,
+        "recipient_key_generation": 1,
+    });
+
+    let capabilities = disabled
+        .call(
+            Method::GET,
+            "/api/v1/account/vault-creation",
+            Some(&alice.token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(capabilities.body["public_key_wrap"], false);
+    let receipt_path = format!("/api/v1/vaults/{}/creation-receipt", vault_binding.vault_id);
+    let before_create = disabled
+        .call(Method::GET, &receipt_path, Some(&alice.token), None, None)
+        .await;
+    assert_eq!(before_create.status, StatusCode::NOT_FOUND);
+    let res = post(&disabled, &alice.token, "/api/v1/vaults", body.clone()).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "public_vault_wrap_disabled");
+    let app = TestApp {
+        router: router(
+            AppState::new(
+                pool.clone(),
+                Settings {
+                    public_vault_wrap: true,
+                    ..settings(Some(TARGET))
+                },
+            )
+            .await
+            .unwrap(),
+        ),
+        pool,
+    };
+    let res = post(&app, &alice.token, "/api/v1/vaults", body.clone()).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "recipient_key_unregistered");
+
+    for (field, value, error) in [
+        (
+            "public_key",
+            json!(URL_SAFE_NO_PAD.encode([0; 32])),
+            "invalid_account_encryption_key",
+        ),
+        (
+            "wrapped_private_key",
+            json!(URL_SAFE_NO_PAD.encode([7; 32])),
+            "invalid_account_encryption_key",
+        ),
+        (
+            "public_key_mac",
+            json!("not-a-mac"),
+            "invalid_account_encryption_key",
+        ),
+        ("private_key", json!("mock-plaintext"), "invalid_json"),
+        ("generation", json!(2), "recipient_key_changed"),
+        (
+            "account_key_id",
+            json!(bob.account_key_id),
+            "account_key_changed",
+        ),
+    ] {
+        let mut invalid = record.clone();
+        invalid[field] = value;
+        let res = app
+            .call(
+                Method::PUT,
+                KEY_ROUTE,
+                Some(&alice.token),
+                None,
+                Some(json!({"key": invalid, "current_auth_key": alice.c.auth_key_b64})),
+            )
+            .await;
+        assert_eq!(res.body["error"], error, "{}", res.raw);
+    }
+    for (request, error) in [
+        (json!({"key": record}), "reauthentication_required"),
+        (
+            json!({"key": record, "current_auth_key": bob.c.auth_key_b64}),
+            "reauthentication_failed",
+        ),
+    ] {
+        let res = app
+            .call(
+                Method::PUT,
+                KEY_ROUTE,
+                Some(&alice.token),
+                None,
+                Some(request),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN);
+        assert_eq!(res.body["error"], error, "{}", res.raw);
+    }
+    let fresh = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&alice.token),
+            None,
+            Some(json!({
+                "key": record, "current_auth_key": alice.c.auth_key_b64,
+            })),
+        )
+        .await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.raw);
+    assert_eq!(fresh.body["key"], record);
+    assert_eq!(fresh.body["last_generation"], 1);
+    let retry = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&alice.token),
+            None,
+            Some(json!({"key": record})),
+        )
+        .await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.raw);
+    assert_eq!(fresh.body, retry.body);
+    let res = app
+        .call(
+            Method::PUT,
+            "/api/v1/account/creator-keys",
+            Some(&alice.token),
+            None,
+            Some(json!({"registry": registry, "current_auth_key": alice.c.auth_key_b64})),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let mut replacement = record.clone();
+    replacement["key_id"] = json!(generate_key_id().unwrap());
+    let res = app
+        .call(
+            Method::PUT,
+            KEY_ROUTE,
+            Some(&alice.token),
+            None,
+            Some(json!({"key": replacement})),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "account_encryption_key_exists");
+
+    let res = app
+        .call(Method::GET, KEY_ROUTE, Some(&bob.token), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert!(res.body["key"].is_null());
+    assert_ne!(res.body["account_id"], account_id);
+    let res = post(&app, &bob.token, "/api/v1/vaults", body.clone()).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "recipient_key_unregistered");
+
+    let (header_and_enc, ciphertext) = raw_wrap.rsplit_once(':').unwrap();
+    let (header_and_id, _) = header_and_enc.rsplit_once(':').unwrap();
+    let low_order_enc = URL_SAFE_NO_PAD.encode([0; 32]);
+    let malformed = format!("{header_and_id}:{low_order_enc}:{ciphertext}");
+    let invalid_enc = creator
+        .sign_vault_wrap(
+            &creator.signer_id(),
+            &alice.account_key_id,
+            &vault_binding,
+            &malformed,
+        )
+        .unwrap();
+    for (field, value, expected) in [
+        ("wrapped_key", json!(invalid_enc), "invalid_envelope"),
+        ("wrapped_key", json!(raw_wrap), "invalid_creator_signature"),
+        (
+            "recipient_key_id",
+            json!(generate_key_id().unwrap()),
+            "invalid_envelope",
+        ),
+        (
+            "recipient_key_generation",
+            json!(2),
+            "recipient_key_changed",
+        ),
+        (
+            "wrapped_key",
+            json!(URL_SAFE_NO_PAD.encode([8; 32])),
+            "invalid_creator_signature",
+        ),
+        (
+            "wrapped_key",
+            json!(
+                wrap_vault_key_with_account_key(
+                    &alice.account_key,
+                    vault_binding.vault_id,
+                    1,
+                    &vault_key
+                )
+                .unwrap()
+                .to_string()
+            ),
+            "invalid_creator_signature",
+        ),
+        (
+            "key_wrap_kind",
+            json!("symmetric"),
+            "invalid_vault_wrap_recipient",
+        ),
+        ("key_hierarchy", json!(1), "key_hierarchy_changed"),
+    ] {
+        let mut invalid = body.clone();
+        invalid[field] = value;
+        let res = post(&app, &alice.token, "/api/v1/vaults", invalid).await;
+        assert_eq!(res.body["error"], expected, "{}", res.raw);
+    }
+    let res = post(&app, &alice.token, "/api/v1/vaults", body.clone()).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    assert_eq!(res.body["key_wrap_kind"], "hpke");
+    assert_eq!(res.body["recipient_key_id"], key_id);
+    assert_eq!(res.body["recipient_key_generation"], 1);
+    assert_eq!(res.body["wrapped_key"], wrapped);
+    assert_eq!(res.body["account_key_id"], alice.account_key_id);
+    let version = res.body["version"].as_i64().unwrap();
+    let enabled_capabilities = app
+        .call(
+            Method::GET,
+            "/api/v1/account/vault-creation",
+            Some(&alice.token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(enabled_capabilities.body["public_key_wrap"], true);
+    assert_eq!(
+        capabilities.body["receipt_public_key"],
+        enabled_capabilities.body["receipt_public_key"]
+    );
+    let receipt = app
+        .call(Method::GET, &receipt_path, Some(&alice.token), None, None)
+        .await;
+    assert_eq!(receipt.status, StatusCode::OK, "{}", receipt.raw);
+    let draft = serk_core::vault_creation::CreatedVault {
+        id: vault_binding.vault_id.to_owned(),
+        account_key_id: alice.account_key_id.clone(),
+        key_id: key_id.clone(),
+        recipient_generation: 1,
+        encrypted_metadata: res.body["encrypted_metadata"].as_str().unwrap().to_owned(),
+        wrapped_key: wrapped.clone(),
+    };
+    let verifier = serk_core::vault_creation::VaultReceiptVerifier::parse(
+        capabilities.body["receipt_public_key"].as_str().unwrap(),
+    )
+    .unwrap();
+    verifier
+        .verify(
+            vault_binding.recipient.account_id,
+            version,
+            &draft,
+            receipt.body["signature"].as_str().unwrap(),
+        )
+        .unwrap();
+    assert!(
+        verifier
+            .verify(
+                vault_binding.recipient.account_id,
+                version + 1,
+                &draft,
+                receipt.body["signature"].as_str().unwrap()
+            )
+            .is_err()
+    );
+
+    let duplicate = post(&app, &alice.token, "/api/v1/vaults", body).await;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate.body["error"], "vault_exists");
+
+    // 無効な設定で再起動しても、すでに作成したラップを差分同期で読み取れる。
+    let res = disabled
+        .call(
+            Method::GET,
+            &format!("/api/v1/sync?since={before}"),
+            Some(&alice.token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(
+        res.body["vaults"].as_array().unwrap().len(),
+        1,
+        "{}",
+        res.raw
+    );
+    let downloaded = &res.body["vaults"][0];
+    assert_eq!(downloaded["key_wrap_kind"], "hpke");
+    assert_eq!(downloaded["recipient_key_id"], key_id);
+    assert_eq!(downloaded["recipient_key_generation"], 1);
+    assert_eq!(
+        secret
+            .open_vault_key(
+                SignedVaultWrap::parse(downloaded["wrapped_key"].as_str().unwrap())
+                    .unwrap()
+                    .wrapped,
+                &vault_binding
+            )
+            .unwrap(),
+        vault_key,
+    );
+    let full = sync_all(&app, &alice.token).await;
+    let legacy = full["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == "a")
+        .unwrap();
+    assert!(legacy.get("key_wrap_kind").is_none());
+    assert!(legacy.get("recipient_key_id").is_none());
+
+    let scoped = post(
+        &app,
+        &alice.token,
+        "/api/v1/auth/extension-sessions",
+        json!({
+            "vault_ids": [vault_binding.vault_id], "device_name": "test extension",
+        }),
+    )
+    .await;
+    let scoped_token = scoped.body["access_token"].as_str().unwrap();
+    for method in [Method::GET, Method::PUT] {
+        let res = app
+            .call(
+                method,
+                KEY_ROUTE,
+                Some(scoped_token),
+                None,
+                Some(json!({"key": record})),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN);
+    }
+    let res = app
+        .call(
+            Method::GET,
+            "/api/v1/sync?since=0&vault_ids=new-vault",
+            Some(scoped_token),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["vaults"][0]["wrapped_key"], wrapped);
+
+    let downgraded =
+        wrap_vault_key_with_account_key(&alice.account_key, vault_binding.vault_id, 1, &vault_key)
+            .unwrap();
+    let res = app
+        .call(
+            Method::PATCH,
+            "/api/v1/vaults/new-vault",
+            Some(&alice.token),
+            Some(version),
+            Some(json!({
+                "wrapped_key": downgraded.to_string(),
+                "key_epoch": 1,
+                "key_hierarchy": 2,
+                "account_key_id": alice.account_key_id,
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "vault_key_rotation_required");
+
+    let pending_key = generate_account_key().unwrap();
+    let pending_key_id = generate_key_id().unwrap();
+    let res = post(&app, &alice.token, "/api/v1/account/account-key/rotation", json!({
+        "current_auth_key": alice.c.auth_key_b64,
+        "expected_account_key_id": alice.account_key_id,
+        "expected_generation": full["master_key_generation"],
+        "pending_account_key_id": pending_key_id,
+        "pending_wrapped_account_key":
+            wrap_account_key_with_master(&alice.master, &pending_key_id, &pending_key).unwrap().to_string(),
+    })).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert_eq!(res.body["error"], "account_encryption_rotation_unsupported");
+
+    let next_key = generate_vault_key().unwrap();
+    let next_wrap =
+        wrap_vault_key_with_account_key(&alice.account_key, vault_binding.vault_id, 2, &next_key)
+            .unwrap();
+    let next_metadata =
+        encrypt_vault_metadata(&next_key, vault_binding.vault_id, &metadata).unwrap();
+    let res = app.call(Method::POST, "/api/v1/vaults/new-vault/rotation", Some(&alice.token), Some(version), Some(json!({
+        "wrapped_key": next_wrap.to_string(), "encrypted_metadata": next_metadata.to_string(),
+        "key_epoch": 2, "key_hierarchy": 2, "account_key_id": alice.account_key_id,
+    }))).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    let res = app
+        .call(
+            Method::POST,
+            "/api/v1/vaults/new-vault/rotation/commit",
+            Some(&alice.token),
+            Some(version),
+            Some(json!({
+                "rotation_id": res.body["rotation_id"],
+            })),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["wrapped_key"], next_wrap.to_string());
+    assert!(res.body.get("key_wrap_kind").is_none());
+    assert!(res.body.get("recipient_key_id").is_none());
+}

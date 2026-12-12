@@ -1,8 +1,11 @@
 //! `/api/v1` 配下の JSON API。
 
 pub mod account;
+pub(crate) mod account_encryption;
 pub mod account_key;
 pub mod auth;
+mod cli_approval;
+mod creator_registry;
 pub mod invites;
 pub mod items;
 pub mod login;
@@ -60,8 +63,22 @@ pub fn router() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(account::SWITCH_BODY_LIMIT)),
         )
         .route(
+            "/account/creator-keys/checkpoint",
+            get(creator_registry::checkpoint),
+        )
+        .route(
+            "/account/creator-keys",
+            get(creator_registry::get).put(creator_registry::put),
+        )
+        .route(
+            "/account/encryption-key",
+            get(account_encryption::get).put(account_encryption::put),
+        )
+        .route(
             "/account/account-key/rotation",
-            post(account_key::begin).delete(account_key::abort),
+            get(account_key::status)
+                .post(account_key::begin)
+                .delete(account_key::abort),
         )
         .route(
             "/account/account-key/rotation/finalize",
@@ -127,6 +144,12 @@ pub fn router() -> Router<AppState> {
             get(passkeys::recovery_codes_status).post(passkeys::regenerate_recovery_codes),
         )
         .route("/auth/login", post(auth::login))
+        .route("/auth/cli-approval/start", post(cli_approval::start))
+        .route("/auth/cli-approval/lookup", post(cli_approval::lookup))
+        .route("/auth/cli-approval/options", post(cli_approval::options))
+        .route("/auth/cli-approval/approve", post(cli_approval::approve))
+        .route("/auth/cli-approval/deny", post(cli_approval::deny))
+        .route("/auth/cli-approval/poll", post(cli_approval::poll))
         .route("/auth/login/passkey/options", post(login::passkey_options))
         .route("/auth/login/passkey", post(login::passkey_login))
         .route("/auth/login/recovery", post(login::recovery_login))
@@ -154,7 +177,15 @@ pub fn router() -> Router<AppState> {
             "/auth/sessions/{session_id}",
             axum::routing::delete(auth::revoke_session),
         )
+        .route(
+            "/account/vault-creation",
+            get(vaults::creation_capabilities),
+        )
         .route("/vaults", get(vaults::list).post(vaults::create))
+        .route(
+            "/vaults/{vault_id}/creation-receipt",
+            get(vaults::creation_receipt),
+        )
         .route(
             "/vaults/{vault_id}",
             get(vaults::get_one)

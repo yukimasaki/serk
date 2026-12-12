@@ -108,6 +108,10 @@ pub enum ApprovalKind {
     Policy,
     /// ブラウザ拡張への鍵の受け渡し（`extension_unlock`。ADR 0014 の 6）。
     ExtensionUnlock,
+    /// アカウントの署名鍵を新規作成。
+    CreatorEnrollment,
+    LocalTransfer,
+    VaultCreation,
 }
 
 impl ApprovalKind {
@@ -176,6 +180,9 @@ pub struct Subject {
     /// `set_policy` で適用する版番号。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u64>,
+    /// 高機密の印からの変更で、差分を作った時点のポリシーの版。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_base_version: Option<u64>,
     /// `extension_unlock` の受取先（拡張の使い捨ての X25519 の公開鍵、base64）。署名を確かめたあと、
     /// この公開鍵でだけ包む。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,6 +196,8 @@ pub struct Subject {
     /// `extension_unlock` で、ロック中の常駐エージェントも解錠するか。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unlock_agent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creator_account_id: Option<String>,
 }
 
 impl Subject {
@@ -211,10 +220,26 @@ impl Subject {
             grant_secs: None,
             policy_sha256: None,
             policy_version: None,
+            policy_base_version: None,
             recipient: None,
             request_nonce: None,
             extension_vaults: None,
             unlock_agent: None,
+            creator_account_id: None,
+        }
+    }
+
+    pub fn vault_creation(operation: &str, binding: &[u8]) -> Self {
+        Self {
+            payload_sha256: Some(payload_digest(operation, binding)),
+            ..Self::empty(ApprovalKind::VaultCreation)
+        }
+    }
+
+    pub fn local_transfer(kind: &str, binding: &[u8]) -> Self {
+        Self {
+            payload_sha256: Some(payload_digest(kind, binding)),
+            ..Self::empty(ApprovalKind::LocalTransfer)
         }
     }
 
@@ -233,6 +258,15 @@ impl Subject {
             extension_vaults: Some(vaults.to_vec()),
             unlock_agent: Some(unlock_agent),
             ..Self::empty(ApprovalKind::ExtensionUnlock)
+        }
+    }
+
+    pub fn creator_enrollment(account_id: &str, nonce: &[u8; 32]) -> Self {
+        use base64::Engine as _;
+        Self {
+            creator_account_id: Some(account_id.to_owned()),
+            request_nonce: Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce)),
+            ..Self::empty(ApprovalKind::CreatorEnrollment)
         }
     }
 
@@ -270,6 +304,15 @@ impl Subject {
             policy_sha256: Some(sha256_hex(body)),
             policy_version: Some(version),
             ..Self::empty(ApprovalKind::Policy)
+        }
+    }
+
+    /// 高機密の印からの変更を、本文・元の版・Vault の預託状態に結び付ける。
+    pub fn policy_from_marks(body: &[u8], base: u64, version: u64, targets: &[String]) -> Self {
+        Self {
+            policy_base_version: Some(base),
+            targets_sha256: Some(list_digest("policy-from-marks", targets)),
+            ..Self::policy(body, version)
         }
     }
 

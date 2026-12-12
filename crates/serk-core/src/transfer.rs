@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 use crate::envelope::NONCE_LEN;
 use crate::error::{Error, Result};
 use crate::keys::{KEY_LEN, SymmetricKey};
+use crate::random::x25519_secret;
 
 /// 公開鍵の長さ（バイト）。
 pub const PUBLIC_KEY_LEN: usize = 32;
@@ -87,59 +88,23 @@ impl core::fmt::Debug for TransferSecret {
     }
 }
 
-/// `getrandom` を、x25519-dalek が受け取る RNG にする。`StaticSecret::random_from_rng` に渡すと、serk の側で
-/// 名前の付いた一時的な配列（ゼロ化されない写し）を作らずに済む。ライブラリの中の一時的な変数と、値を返す
-/// ときの move の写しは、Rust では防げない。RNG の trait はエラーを返せないので、失敗は印に
-/// 残し、作ったあとに確かめる（失敗したら作った鍵は捨てる。ドロップでゼロ化される）。
-struct OsRng {
-    failed: bool,
-}
-
-impl rand_core::TryRng for OsRng {
-    type Error = core::convert::Infallible;
-
-    fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
-        let mut b = [0u8; 4];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u32::from_le_bytes(b))
-    }
-
-    fn try_next_u64(&mut self) -> core::result::Result<u64, Self::Error> {
-        let mut b = [0u8; 8];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u64::from_le_bytes(b))
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Self::Error> {
-        if getrandom::getrandom(dst).is_err() {
-            self.failed = true;
-            dst.fill(0);
-        }
-        Ok(())
-    }
-}
-
-impl rand_core::TryCryptoRng for OsRng {}
-
-/// 新しい X25519 の秘密鍵（写しを作らない）。
-fn random_secret() -> Result<StaticSecret> {
-    let mut rng = OsRng { failed: false };
-    let s = StaticSecret::random_from_rng(&mut rng);
-    if rng.failed {
-        return Err(Error::Random);
-    }
-    Ok(s)
-}
-
 impl TransferSecret {
     /// 新しい鍵を作る。
     pub fn generate() -> Result<Self> {
-        Ok(Self(random_secret()?))
+        Ok(Self(x25519_secret()?))
     }
 
     /// 決まった値から作る（テストベクタ用）。
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(StaticSecret::from(bytes))
+    }
+
+    pub(crate) fn agree(&self, peer: &[u8; PUBLIC_KEY_LEN]) -> Result<Zeroizing<[u8; 32]>> {
+        let shared = self.0.diffie_hellman(&PublicKey::from(*peer));
+        if !shared.was_contributory() {
+            return Err(Error::Decryption);
+        }
+        Ok(Zeroizing::new(*shared.as_bytes()))
     }
 
     /// 公開鍵。
@@ -179,7 +144,7 @@ pub fn recipient_fingerprint(recipient: &[u8; PUBLIC_KEY_LEN]) -> String {
 
 /// `recipient` が、鍵共有の値が 0 にならない（包める）公開鍵か。承認を求める前に確かめるため。
 pub fn is_usable_recipient(recipient: &[u8; PUBLIC_KEY_LEN]) -> bool {
-    random_secret()
+    x25519_secret()
         .map(|s| {
             s.diffie_hellman(&PublicKey::from(*recipient))
                 .was_contributory()
@@ -195,7 +160,7 @@ pub fn wrap_for_recipient(
 ) -> Result<String> {
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce).map_err(|_| Error::Random)?;
-    wrap_inner(&random_secret()?, &nonce, recipient, key, binding)
+    wrap_inner(&x25519_secret()?, &nonce, recipient, key, binding)
 }
 
 /// 包む側の秘密鍵と nonce を与えて包む（テストベクタ用）。
@@ -297,6 +262,7 @@ pub fn unwrap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::random::X25519KeySource;
     use crate::test_vectors::key_transfer as tv;
 
     fn binding() -> TransferBinding<'static> {
@@ -346,7 +312,7 @@ mod tests {
         let a = TransferSecret::generate().unwrap().public_key();
         let b = TransferSecret::generate().unwrap().public_key();
         assert_ne!(a, b);
-        let mut rng = OsRng { failed: false };
+        let mut rng = X25519KeySource::default();
         let mut buf = [0u8; 64];
         rand_core::TryRng::try_fill_bytes(&mut rng, &mut buf).unwrap();
         assert!(!rng.failed);

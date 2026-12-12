@@ -83,8 +83,8 @@ pub const VAULT_KEY_LEN: usize = 32;
 /// `encrypt` の平文と `decrypt` の結果の上限（バイト）。暗号化したエンベロープが
 /// [`MAX_ENVELOPE_LEN`] に収まる最大の大きさ（1,179,591 バイト、約 1.12 MiB）。
 pub const MAX_PLAINTEXT_LEN: usize = max_plaintext_for_envelope(MAX_ENVELOPE_LEN);
-/// `forget_keys` の `key_ids` の数の上限。
-pub const MAX_FORGET_KEY_IDS: usize = 1024;
+/// 1 回の要求に指定する鍵 ID の数の上限。
+pub const MAX_KEY_IDS: usize = 1024;
 
 /// base64（パディングあり）にしたときの長さ。
 pub const fn base64_len(n: usize) -> usize {
@@ -234,6 +234,60 @@ pub enum Command {
     Ping,
     /// ロック状態と、解錠の残り時間を返す。
     Status,
+    CreatorSetup {
+        account: serk_core::vault_creation::CreatorServiceAccount,
+    },
+    RegisterVaultCreator {
+        setup: Box<serk_core::vault_creation::CreatorSetup>,
+    },
+    BeginVaultCreation {
+        request: Box<serk_core::vault_creation::VaultCreationRequest>,
+        resume_existing: bool,
+    },
+    CommitVaultCreation {
+        account: serk_core::vault_creation::CreatorServiceAccount,
+        draft: Box<serk_core::vault_creation::CreatedVault>,
+        server_generation: i64,
+        receipt: String,
+    },
+    CreatedVaultMetadata {
+        key_id: String,
+        envelope: String,
+        ctx: CallerContext,
+    },
+    /// サービス内の署名公開鍵と、登録専用チャレンジへの署名を返す。
+    CreatorEnrollment {
+        account_id: String,
+        nonce: [u8; 32],
+    },
+    /// サービスが登録した署名鍵一覧の確認値を読む。
+    CreatorCheckpoint {
+        scope: serk_core::local_transfer::Scope,
+        request_id: Option<String>,
+    },
+    LocalCheckpointOffer {
+        origin: String,
+        request_id: String,
+    },
+    LocalPair {
+        origin: String,
+        account_id: String,
+        account_tag: String,
+        material: SecretString,
+        replace: bool,
+    },
+    LocalTransferBegin {
+        scope: serk_core::local_transfer::Scope,
+        account_tag: String,
+    },
+    LocalTransferFinish {
+        reply: serk_core::local_transfer::Reply,
+        checkpoint_origin: Option<String>,
+    },
+    /// 解錠中に指定した鍵をすべて保持しているか返す。鍵や Vault のメタデータは返さない。
+    CheckKeys {
+        key_ids: Vec<String>,
+    },
     /// Windows Hello で本人確認し、ローカルのアンロック鍵を DPAPI から取り出して解錠する。
     Unlock,
     /// ロックし、メモリ上の鍵とグラントをゼロ化する。
@@ -305,6 +359,11 @@ pub enum Command {
         policy: String,
         version: Option<u64>,
     },
+    /// 指定された Vault を、現在のポリシーの上で都度承認にする（サービスモードだけ）。
+    SetPolicyFromMarks {
+        account_tag: String,
+        vaults: Vec<ExtensionVaultRef>,
+    },
     /// ブラウザ拡張のための状態（サービスモードだけ。ADR 0014 の 6）：ロックしているか、ロックと解錠の
     /// 世代、ポリシーの版、拡張に出す Vault の ID。承認は求めない（秘密の値を含まない）。
     ExtensionStatus,
@@ -340,6 +399,8 @@ pub struct ExtensionVaultRef {
 
 /// `set_policy` の本文の上限（バイト）。
 pub const MAX_POLICY_LEN: usize = 64 * 1024;
+/// 1 回の承認画面で全件を表示できる Vault 数。
+pub const MAX_POLICY_MARK_VAULTS: usize = 20;
 /// `set_policy` の版番号の上限（JSON の数として、どの実装でも正確に読める範囲）。
 pub const MAX_POLICY_VERSION: u64 = (1 << 53) - 1;
 
@@ -446,6 +507,24 @@ struct RawRequest<'a> {
     id: Option<IgnoredValue>,
     cmd: String,
     #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    creator_account: Option<serk_core::vault_creation::CreatorServiceAccount>,
+    #[serde(default)]
+    creator_setup: Option<Box<serk_core::vault_creation::CreatorSetup>>,
+    #[serde(default, borrow)]
+    vault_creation: Option<&'a RawValue>,
+    #[serde(default)]
+    resume_existing: bool,
+    #[serde(default)]
+    created_vault: Option<Box<serk_core::vault_creation::CreatedVault>>,
+    #[serde(default)]
+    server_generation: Option<i64>,
+    #[serde(default)]
+    vault_receipt: Option<String>,
+    #[serde(default)]
+    checkpoint_scope: Option<serk_core::local_transfer::Scope>,
+    #[serde(default)]
     vault_id: Option<String>,
     #[serde(default)]
     key_id: Option<String>,
@@ -485,9 +564,23 @@ struct RawRequest<'a> {
     #[serde(default)]
     policy_version: Option<u64>,
     #[serde(default)]
+    account_tag: Option<String>,
+    #[serde(default)]
     recipient: Option<String>,
     #[serde(default)]
     request_nonce: Option<String>,
+    #[serde(default)]
+    replace_web_pairing: Option<bool>,
+    #[serde(default)]
+    transfer_origin: Option<String>,
+    #[serde(default)]
+    transfer_account_id: Option<String>,
+    #[serde(default)]
+    transfer_scope: Option<serk_core::local_transfer::Scope>,
+    #[serde(default)]
+    transfer_reply: Option<serk_core::local_transfer::Reply>,
+    #[serde(default)]
+    transfer_account_tag: Option<String>,
     #[serde(default)]
     vaults: Option<Vec<ExtensionVaultRef>>,
 }
@@ -1005,6 +1098,75 @@ impl Command {
         Ok(match r.cmd.as_str() {
             "ping" => Command::Ping,
             "status" => Command::Status,
+            "creator_setup" => Command::CreatorSetup {
+                account: required(r.creator_account, "creator_account")?,
+            },
+            "register_vault_creator" => Command::RegisterVaultCreator {
+                setup: required(r.creator_setup, "creator_setup")?,
+            },
+            "begin_vault_creation" => Command::BeginVaultCreation {
+                request: serde_json::from_str(required(r.vault_creation, "vault_creation")?.get())
+                    .map_err(|_| "invalid vault_creation")?,
+                resume_existing: r.resume_existing,
+            },
+            "commit_vault_creation" => Command::CommitVaultCreation {
+                account: required(r.creator_account, "creator_account")?,
+                draft: required(r.created_vault, "created_vault")?,
+                server_generation: required(r.server_generation, "server_generation")?,
+                receipt: required(r.vault_receipt, "vault_receipt")?,
+            },
+            "created_vault_metadata" => Command::CreatedVaultMetadata {
+                key_id: required(r.key_id, "key_id")?,
+                envelope: required(r.envelope, "envelope")?,
+                ctx,
+            },
+            "creator_checkpoint" => Command::CreatorCheckpoint {
+                scope: required(r.checkpoint_scope, "checkpoint_scope")?,
+                request_id: r.request_nonce,
+            },
+            "local_checkpoint_offer" => Command::LocalCheckpointOffer {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                request_id: required(r.request_nonce, "request_nonce")?,
+            },
+            "creator_enrollment" => {
+                use base64::Engine as _;
+                let text = required(r.request_nonce, "request_nonce")?;
+                let mut nonce = [0; 32];
+                if text.len() != 43
+                    || base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode_slice(&text, &mut nonce)
+                        != Ok(32)
+                {
+                    return Err("invalid creator enrollment nonce".into());
+                }
+                Command::CreatorEnrollment {
+                    account_id: required(r.account_id, "account_id")?,
+                    nonce,
+                }
+            }
+
+            "local_pair" => Command::LocalPair {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                account_id: required(r.transfer_account_id, "transfer_account_id")?,
+                account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
+                material: secret_from_raw(required(r.material, "material")?, "material")?,
+                replace: r.replace_web_pairing.unwrap_or(false),
+            },
+            "local_transfer_begin" => Command::LocalTransferBegin {
+                scope: required(r.transfer_scope, "transfer_scope")?,
+                account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
+            },
+            "local_transfer_finish" => Command::LocalTransferFinish {
+                reply: required(r.transfer_reply, "transfer_reply")?,
+                checkpoint_origin: None,
+            },
+            "local_checkpoint_finish" => Command::LocalTransferFinish {
+                reply: required(r.transfer_reply, "transfer_reply")?,
+                checkpoint_origin: Some(required(r.transfer_origin, "transfer_origin")?),
+            },
+            "check_keys" => Command::CheckKeys {
+                key_ids: required(r.key_ids, "key_ids")?,
+            },
             "unlock" => Command::Unlock,
             "lock" => Command::Lock,
             "approve_policy" => Command::ApprovePolicy {
@@ -1030,6 +1192,10 @@ impl Command {
                         })?
                 },
                 request_nonce: required(r.request_nonce, "request_nonce")?,
+                vaults: required(r.vaults, "vaults")?,
+            },
+            "set_policy_from_marks" => Command::SetPolicyFromMarks {
+                account_tag: required(r.account_tag, "account_tag")?,
                 vaults: required(r.vaults, "vaults")?,
             },
             "set_policy" => Command::SetPolicy {
@@ -1086,6 +1252,96 @@ impl Command {
             | Command::Lock
             | Command::Shutdown
             | Command::ExtensionStatus => Ok(()),
+            Command::LocalCheckpointOffer { origin, request_id } => {
+                if origin.len() > 512 || request_id.len() != 22 {
+                    return Err("invalid checkpoint request".into());
+                }
+                check_id("request_id", request_id)
+            }
+            Command::CreatorSetup { .. }
+            | Command::RegisterVaultCreator { .. }
+            | Command::BeginVaultCreation { .. }
+            | Command::CommitVaultCreation { .. } => Ok(()),
+            Command::CreatedVaultMetadata {
+                key_id, envelope, ..
+            } => {
+                check_id("key_id", key_id)?;
+                if envelope.len() > MAX_ENVELOPE_LEN {
+                    return Err("envelope too long".into());
+                }
+                Ok(())
+            }
+            Command::CreatorCheckpoint { scope, request_id } => {
+                if let Some(request_id) = request_id {
+                    check_id("request_id", request_id)?;
+                    if request_id.len() != 22 {
+                        return Err("invalid checkpoint request".into());
+                    }
+                }
+                if !scope.subject.is_creator_transfer()
+                    || (request_id.is_none()
+                        && scope.subject != serk_core::local_transfer::Subject::CreatorCheckpoint)
+                {
+                    return Err("invalid checkpoint purpose".into());
+                }
+                scope
+                    .validate()
+                    .map_err(|_| "invalid checkpoint scope".into())
+            }
+            Command::CreatorEnrollment { account_id, .. } => {
+                if !account_id.is_empty()
+                    && account_id.len() <= 128
+                    && account_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    Ok(())
+                } else {
+                    Err("invalid creator enrollment account ID".into())
+                }
+            }
+            Command::LocalPair {
+                origin,
+                account_id,
+                account_tag,
+                material,
+                ..
+            } => {
+                check_transfer_tag(account_tag)?;
+                serk_core::local_transfer::pairing_slot(origin, account_id)
+                    .map_err(|_| "invalid pairing scope")?;
+                if material.expose().len() != base64_len(VAULT_KEY_LEN) {
+                    return Err("invalid pairing key length".into());
+                }
+                Ok(())
+            }
+            Command::LocalTransferBegin { scope, account_tag } => {
+                scope.validate().map_err(|_| "invalid transfer scope")?;
+                check_transfer_tag(account_tag)?;
+                Ok(())
+            }
+            Command::LocalTransferFinish {
+                reply,
+                checkpoint_origin,
+            } => {
+                if checkpoint_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.len() > 512)
+                {
+                    return Err("invalid checkpoint origin".into());
+                }
+                check_id("request_id", &reply.request_id)?;
+                if reply.request_id.len() != 22
+                    || reply.ciphertext.len() > 6000
+                    || reply.sender.len() != 43
+                    || reply.nonce.len() != 32
+                    || reply.authentication.len() != 43
+                {
+                    return Err("invalid transfer reply".into());
+                }
+                Ok(())
+            }
+            Command::CheckKeys { key_ids } => check_key_ids(key_ids),
             Command::ExtensionUnlock {
                 request_nonce,
                 vaults,
@@ -1120,6 +1376,41 @@ impl Command {
                     }
                     if !seen.insert(v.vault_id.as_str()) {
                         return Err("vaults must not repeat a vault_id".into());
+                    }
+                }
+                Ok(())
+            }
+            Command::SetPolicyFromMarks {
+                account_tag,
+                vaults,
+            } => {
+                if account_tag.len() != 12
+                    || !account_tag
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err("account_tag must be 12 lowercase hex digits".into());
+                }
+                if vaults.is_empty() || vaults.len() > MAX_POLICY_MARK_VAULTS {
+                    return Err(format!(
+                        "vaults must have 1-{MAX_POLICY_MARK_VAULTS} entries"
+                    ));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for v in vaults {
+                    check_id("vaults.vault_id", &v.vault_id)?;
+                    if !v
+                        .vault_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    {
+                        return Err("invalid server vault_id".into());
+                    }
+                    if !(1..=MAX_POLICY_VERSION).contains(&v.generation)
+                        || !(1..=MAX_POLICY_VERSION).contains(&v.key_epoch)
+                        || !seen.insert(v.vault_id.as_str())
+                    {
+                        return Err("vaults must have unique IDs and valid generations".into());
                     }
                 }
                 Ok(())
@@ -1160,16 +1451,7 @@ impl Command {
             }
             Command::ForgetKeys { selector, ctx } => {
                 match selector {
-                    KeySelector::Ids(ids) => {
-                        if ids.is_empty() || ids.len() > MAX_FORGET_KEY_IDS {
-                            return Err(format!(
-                                "key_ids must have 1-{MAX_FORGET_KEY_IDS} entries"
-                            ));
-                        }
-                        for id in ids {
-                            check_id("key_ids", id)?;
-                        }
-                    }
+                    KeySelector::Ids(ids) => check_key_ids(ids)?,
                     KeySelector::Prefix(p) => {
                         // 1 文字や空の前置きで、ほかのアカウントの鍵までまとめて消させない
                         if !is_valid_id(p) || p.len() < 2 || !p.ends_with(':') {
@@ -1249,6 +1531,24 @@ pub fn is_valid_id(s: &str) -> bool {
         && s.len() <= MAX_ID_LEN
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+fn check_transfer_tag(tag: &str) -> Result<(), String> {
+    if tag.len() == 12
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Ok(());
+    }
+    Err("invalid local account tag".into())
+}
+
+fn check_key_ids(ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() || ids.len() > MAX_KEY_IDS {
+        return Err(format!("key_ids must have 1-{MAX_KEY_IDS} entries"));
+    }
+    ids.iter().try_for_each(|id| check_id("key_ids", id))
 }
 
 fn check_id(field: &'static str, s: &str) -> Result<(), String> {
@@ -1742,7 +2042,7 @@ mod tests {
         assert!(sel.matches("a") && !sel.matches("ab"));
         let too_many = format!(
             r#"{{"v":1,"cmd":"forget_keys","key_ids":[{}]}}"#,
-            vec![r#""k""#; MAX_FORGET_KEY_IDS + 1].join(",")
+            vec![r#""k""#; MAX_KEY_IDS + 1].join(",")
         );
         for bad in [
             r#"{"v":1,"cmd":"forget_keys"}"#,

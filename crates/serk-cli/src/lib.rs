@@ -21,6 +21,7 @@ pub mod json;
 pub mod key_hierarchy;
 pub mod keyring;
 pub mod keys;
+mod local_transfer;
 pub mod manifest;
 pub mod masterkdf;
 pub mod output;
@@ -33,6 +34,7 @@ pub mod state;
 pub mod store;
 pub mod sync;
 pub mod uri;
+mod vault_creation;
 
 #[cfg(test)]
 mod account_key_tests;
@@ -82,9 +84,24 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// アカウントを作り、Secret Key を表示してログインする。
-    Register(LoginOpts),
-    /// サーバにログインし、この端末で解錠する。
-    Login(LoginOpts),
+    Register {
+        /// サーバの URL（https://。ループバックだけ http:// も可）。
+        #[arg(long)]
+        server: String,
+        #[command(flatten)]
+        options: LoginOpts,
+    },
+    /// サーバにログインする。
+    Login {
+        /// サーバの URL（省略時はこの端末で前に使ったサーバ）。
+        #[arg(long)]
+        server: Option<String>,
+        #[command(flatten)]
+        options: LoginOpts,
+        /// WebUI でログインを承認する（WSL2 の Windows 常駐エージェント方式）。
+        #[arg(long, conflicts_with_all = ["no_agent", "recovery_code"])]
+        approval: bool,
+    },
     /// サーバのセッションを失効させ、この端末をロックする。ログインし直すまで解錠できない。
     Logout,
     /// 解錠する（Linux は鍵束に期限付きで鍵を置く、WSL2 は Windows のエージェントで解錠する）。
@@ -117,6 +134,16 @@ pub enum Command {
     /// Windows のエージェントの状態を見る・ポリシーを承認する。
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// 信頼済み端末から受け取った署名鍵一覧の確認値を取り込む。
+    TrustCreatorCheckpoint {
+        #[arg(required_unless_present = "local", conflicts_with = "local")]
+        file: Option<std::path::PathBuf>,
+        /// この端末の WebUI から Windows サービス経由で取り込む。
+        #[arg(long)]
+        local: bool,
+    },
+    /// 確認済みの署名鍵一覧の版を出力する。
+    ShowCreatorCheckpoint,
     /// この端末のローカルキャッシュ・設定・セッションと、保存した鍵を消去する。
     Purge(PurgeArgs),
     /// アカウント（マスターパスワード・メールアドレス・削除）
@@ -126,9 +153,6 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct LoginOpts {
-    /// サーバの URL（https://。ループバックだけ http:// も可）。
-    #[arg(long)]
-    pub server: String,
     /// メールアドレス（省略時は端末で聞く）。
     #[arg(long)]
     pub email: Option<String>,
@@ -174,6 +198,20 @@ pub enum AccountCommand {
     },
     /// アカウントとすべてのデータを削除
     Delete,
+    /// Windows 常駐サービスの署名公開鍵を登録
+    RegisterCreatorKey {
+        /// 最初の署名鍵一覧を作成
+        #[arg(long)]
+        initialize: bool,
+    },
+    /// Windows サービスへ Vault 作成用の受取先公開鍵と署名鍵を登録
+    RegisterVaultCreator {
+        /// 最初の署名鍵一覧を作成
+        #[arg(long)]
+        initialize: bool,
+    },
+    /// 署名鍵を失効
+    RevokeCreatorKey { signer_id: String },
     /// Account Key を作り直す
     RotateKey {
         /// 途中の作り直しを取りやめる
@@ -196,6 +234,9 @@ pub enum VaultCommand {
         /// 高機密の印を付ける（表示と、`serk agent set-policy --from-marks` でポリシーを作る元）。
         #[arg(long)]
         sensitive: bool,
+        /// Windows Hello による作成が使えなければ終了する。
+        #[arg(long)]
+        require_windows_hello: bool,
     },
     /// Vault の名前と高機密の印を変える。
     Edit {
@@ -225,6 +266,12 @@ pub enum VaultCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
+    /// この Windows サービスに WebUI を登録する。
+    PairWeb {
+        /// 古い WebUI の接続を解除して登録し直す。
+        #[arg(long)]
+        replace: bool,
+    },
     /// エージェントが動いているかを確かめる。
     Ping,
     /// エージェントの状態を表示する。
@@ -234,11 +281,15 @@ pub enum AgentCommand {
     /// サービスモードのエージェントのポリシーを、指定した policy.json に変える（承認の画面で要約を確かめ、
     /// Windows Hello で承認する）。
     ///
-    /// `--from-marks` を付けると、指定したファイルを元に、このアカウントの Vault の毎回の承認
-    /// （`require_prompt_every_time`）を高機密の印から作って送る。ファイルは書き換えない。
+    /// `--from-marks` だけなら、サービスの現行ポリシーで高機密の Vault を毎回の承認にする。
+    /// ファイルも指定した場合は、そのファイルを元にポリシー全体を作り直す。
     SetPolicy {
         /// 新しいポリシー（policy.json）のパス。64 KiB まで。`--from-marks` では元にするファイル。
-        path: std::path::PathBuf,
+        #[arg(required_unless_present = "from_marks")]
+        path: Option<std::path::PathBuf>,
+        /// 現行ポリシーに反映する Vault の名前または ID。複数指定できる。
+        #[arg(long, requires = "from_marks", conflicts_with = "path")]
+        vault: Vec<String>,
         /// 新しい版番号。省略すると、いまの版 + 1。
         #[arg(long)]
         version: Option<u64>,
@@ -287,6 +338,9 @@ pub enum ItemCommand {
         /// 隠したフィールドの値も表示する。
         #[arg(long)]
         reveal: bool,
+        /// フィールド名だけを出力する。
+        #[arg(long, conflicts_with_all = ["field", "reveal", "otp"])]
+        field_names: bool,
         /// ワンタイムパスワード（totp）のフィールドの、今のコードだけを出力する（フィールドが複数あれば --field で選ぶ）。
         #[arg(long, conflicts_with = "reveal")]
         otp: bool,
@@ -358,6 +412,9 @@ pub enum ImportCommand {
         /// 取り込む先の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
         #[arg(long)]
         vault: Option<String>,
+        /// 取り込まない元ファイルの行番号（1 から。繰り返し指定できる）。
+        #[arg(long, value_name = "行番号")]
+        skip_line: Vec<std::num::NonZeroUsize>,
     },
     /// Bitwarden の書き出し（暗号化なしの .json。`bw export --format json`）から取り込む。
     Bitwarden {
@@ -394,7 +451,7 @@ pub enum ImportCommand {
     /// ファイルの `op://` の参照を、対応表（`--ref-map`）の `serk://` の参照に置き換える。
     ///
     /// `.env` の値と、テンプレートの `{{ op://… }}` のうち、対応表と同じ参照だけを置き換える。
-    /// 出すのは件数と、`op://` が残っている行の番号だけ。
+    /// JSON では、残った行の番号と置き換え候補の参照も出す。
     #[command(name = "rewrite-refs")]
     RewriteRefs {
         /// 書き換えるファイル（`.env`、テンプレートなど）。
@@ -402,7 +459,14 @@ pub enum ImportCommand {
         files: Vec<PathBuf>,
         /// 対応表（`serk import 1password --ref-map` で書き出したファイル）。
         #[arg(long, value_name = "ファイル")]
-        ref_map: PathBuf,
+        ref_map: Option<PathBuf>,
+        /// 対応表に足す参照の組（繰り返し指定できる）。
+        #[arg(
+            long,
+            value_name = "op://…=serk://…",
+            required_unless_present_any = ["ref_map", "dry_run"]
+        )]
+        replace: Vec<String>,
         /// 書き換えずに、件数と残る行だけを出す。
         #[arg(long)]
         dry_run: bool,
@@ -521,8 +585,8 @@ pub fn check_command(
 /// 承認画面に出すコマンドの説明（秘密の値は入らない。参照と名前だけ）。
 fn describe(cmd: &Command) -> String {
     let s = match cmd {
-        Command::Register(_) => "register".to_owned(),
-        Command::Login(_) => "login".to_owned(),
+        Command::Register { .. } => "register".to_owned(),
+        Command::Login { .. } => "login".to_owned(),
         Command::Logout => "logout".to_owned(),
         Command::Unlock(_) => "unlock".to_owned(),
         Command::Lock => "lock".to_owned(),
@@ -559,6 +623,8 @@ fn describe(cmd: &Command) -> String {
         }
         Command::Inject(_) => "inject".to_owned(),
         Command::Check(_) => "check".to_owned(),
+        Command::ShowCreatorCheckpoint => "show-creator-checkpoint".to_owned(),
+        Command::TrustCreatorCheckpoint { .. } => "trust-creator-checkpoint".to_owned(),
         Command::Apply(a) => format!("apply {}", a.target),
         Command::Agent(AgentCommand::Migrate { .. }) => "agent migrate".to_owned(),
         Command::Agent(_) => "agent".to_owned(),
@@ -566,6 +632,15 @@ fn describe(cmd: &Command) -> String {
         Command::Account(AccountCommand::Password) => "account password".to_owned(),
         Command::Account(AccountCommand::Email { .. }) => "account email".to_owned(),
         Command::Account(AccountCommand::Delete) => "account delete".to_owned(),
+        Command::Account(AccountCommand::RegisterCreatorKey { .. }) => {
+            "account register-creator-key".to_owned()
+        }
+        Command::Account(AccountCommand::RegisterVaultCreator { .. }) => {
+            "account register-vault-creator".to_owned()
+        }
+        Command::Account(AccountCommand::RevokeCreatorKey { .. }) => {
+            "account revoke-creator-key".to_owned()
+        }
         Command::Account(AccountCommand::RotateKey { .. }) => "account rotate-key".to_owned(),
     };
     let s = format!("serk {s}");
@@ -585,8 +660,8 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         no_sync: cli.no_sync,
         prompter: Box::new(prompt::Tty),
     };
-    let login = |o: LoginOpts| LoginArgs {
-        server: o.server,
+    let login = |server, o: LoginOpts| LoginArgs {
+        server,
         email: o.email,
         device_name: o.device_name,
         no_agent: o.no_agent,
@@ -594,17 +669,49 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         recovery_code: o.recovery_code,
     };
     match cli.command {
-        Command::Register(o) => session::register(&ctx, login(o))?,
+        Command::Register { server, options } => session::register(&ctx, login(server, options))?,
         Command::Account(AccountCommand::Password) => account::password(&ctx)?,
         Command::Account(AccountCommand::Email { new_email }) => {
             account::email(&ctx, &new_email)?;
         }
         Command::Account(AccountCommand::Delete) => account::delete(&ctx)?,
+        Command::Account(AccountCommand::RegisterCreatorKey { initialize }) => {
+            account::register_creator(&ctx, initialize)?
+        }
+        Command::Account(AccountCommand::RegisterVaultCreator { initialize }) => {
+            local_transfer::register_vault_creator(&ctx, initialize)?
+        }
+        Command::Account(AccountCommand::RevokeCreatorKey { signer_id }) => {
+            account::revoke_creator(&ctx, &signer_id)?
+        }
         Command::Account(AccountCommand::RotateKey { abort }) => account::rotate_key(&ctx, abort)?,
-        Command::Login(o) => session::login(&ctx, login(o))?,
+        Command::Login {
+            server,
+            options,
+            approval,
+        } => {
+            let server = match server {
+                Some(url) => url,
+                None => ctx.home.load_account()?.map(|a| a.server).ok_or_else(|| {
+                    anyhow::anyhow!("初回は --server にサーバの URL を指定してください")
+                })?,
+            };
+            if approval {
+                session::login_with_approval(&ctx, login(server, options))?;
+            } else {
+                session::login(&ctx, login(server, options))?;
+            }
+        }
         Command::Logout => session::logout(&ctx)?,
         Command::Unlock(a) => session::unlock(&ctx, a.timeout, a.rekey)?,
         Command::Lock => session::lock(&ctx)?,
+        Command::ShowCreatorCheckpoint => session::show_creator_checkpoint(&ctx)?,
+        Command::TrustCreatorCheckpoint {
+            file: Some(file), ..
+        } => session::trust_creator_checkpoint(&ctx, &file)?,
+        Command::TrustCreatorCheckpoint { file: None, .. } => {
+            local_transfer::trust_local_creator_checkpoint(&ctx)?
+        }
         Command::Sync => session::sync_command(&ctx)?,
         Command::Status(a) => session::status(&ctx, a.json)?,
         Command::Vault(VaultCommand::List(a)) => items::vault_list(&ctx, a.json)?,
@@ -612,8 +719,15 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             name,
             description,
             sensitive,
+            require_windows_hello,
         }) => {
-            items::vault_create(&ctx, &name, &description, sensitive)?;
+            items::vault_create_with_approval(
+                &ctx,
+                &name,
+                &description,
+                sensitive,
+                require_windows_hello,
+            )?;
         }
         Command::Vault(VaultCommand::Edit {
             vault,
@@ -632,8 +746,13 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             items::vault_rotate_key(&ctx, &vault, abort)?;
         }
         Command::Item(c) => item(&ctx, c)?,
-        Command::Import(ImportCommand::Env { file, title, vault }) => {
-            items::import_env(&ctx, vault.as_deref(), &title, file.as_deref())?;
+        Command::Import(ImportCommand::Env {
+            file,
+            title,
+            vault,
+            skip_line,
+        }) => {
+            items::import_env(&ctx, vault.as_deref(), &title, file.as_deref(), &skip_line)?;
         }
         Command::Import(ImportCommand::Bitwarden {
             file,
@@ -659,9 +778,10 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Import(ImportCommand::RewriteRefs {
             files,
             ref_map,
+            replace,
             dry_run,
             json,
-        }) => import::rewrite::rewrite_refs(&files, &ref_map, dry_run, json)?,
+        }) => import::rewrite::rewrite_refs(&files, ref_map.as_deref(), &replace, dry_run, json)?,
         Command::Read(a) => exec::read(&ctx, &a.reference, a.no_newline)?,
         Command::Run(a) => return exec::run(&ctx, a.env_file.as_deref(), &a.command),
         Command::Inject(a) => exec::inject(
@@ -672,6 +792,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         )?,
         Command::Check(a) => exec::check(&ctx, &a)?,
         Command::Apply(a) => exec::apply(&ctx, &a.config, &a.target, a.only.as_deref(), a.dry_run)?,
+        Command::Agent(AgentCommand::PairWeb { replace }) => {
+            local_transfer::pair_web(&ctx, replace)?
+        }
         Command::Agent(AgentCommand::Forget { tag, user_mode }) => {
             session::agent_forget(&ctx, tag.as_deref(), user_mode)?
         }
@@ -679,21 +802,37 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session::agent_migrate(&ctx, policy.as_deref(), no_policy)?
         }
         Command::Agent(AgentCommand::SetPolicy {
-            path,
+            path: Some(path),
             version,
             from_marks: false,
             ..
         }) => session::agent_set_policy(&ctx, &path, version)?,
         Command::Agent(AgentCommand::SetPolicy {
-            path,
+            path: Some(path),
             version,
             from_marks: true,
             dry_run,
             allow_downgrade,
+            ..
         }) => session::agent_set_policy_from_marks(&ctx, &path, version, dry_run, allow_downgrade)?,
+        Command::Agent(AgentCommand::SetPolicy {
+            path: None,
+            from_marks: true,
+            vault,
+            version,
+            dry_run,
+            allow_downgrade,
+        }) => {
+            anyhow::ensure!(
+                version.is_none() && !dry_run && !allow_downgrade,
+                "--version・--dry-run・--allow-downgrade を使うにはポリシーのファイルを指定してください"
+            );
+            session::agent_apply_policy_marks(&ctx, &vault)?;
+        }
         Command::Agent(a) => session::agent_command(
             &ctx,
             match a {
+                AgentCommand::PairWeb { .. } => "pair-web",
                 AgentCommand::Ping => "ping",
                 AgentCommand::Status => "status",
                 AgentCommand::ApprovePolicy => "approve-policy",
@@ -721,6 +860,7 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
             target,
             field,
             reveal,
+            field_names,
             otp,
             include_deleted,
         } => items::item_get(
@@ -730,6 +870,7 @@ fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
             &GetOptions {
                 field,
                 reveal,
+                field_names,
                 include_deleted,
                 otp,
             },
@@ -863,9 +1004,72 @@ mod tests {
     }
 
     #[test]
+    fn import_cli_accepts_multiple_replacements_and_skip_lines() {
+        let cli = Cli::try_parse_from([
+            "serk",
+            "import",
+            "rewrite-refs",
+            ".env",
+            "--replace",
+            "op://v/i/f=serk://v/i/f",
+            "--replace",
+            "op://v/i/g=serk://v/i/g",
+        ])
+        .unwrap();
+        let Command::Import(ImportCommand::RewriteRefs {
+            ref_map, replace, ..
+        }) = cli.command
+        else {
+            panic!("rewrite-refs として解釈されていません");
+        };
+        assert!(ref_map.is_none());
+        assert_eq!(replace.len(), 2);
+        assert!(
+            Cli::try_parse_from(["serk", "import", "rewrite-refs", ".env", "--dry-run"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["serk", "import", "rewrite-refs", ".env"]).is_err());
+        let cli = Cli::try_parse_from([
+            "serk",
+            "import",
+            "env",
+            ".env",
+            "--title",
+            "app",
+            "--skip-line",
+            "4",
+            "--skip-line",
+            "7",
+        ])
+        .unwrap();
+        let Command::Import(ImportCommand::Env { skip_line, .. }) = cli.command else {
+            panic!("import env として解釈されていません");
+        };
+        assert_eq!(
+            skip_line.iter().map(|line| line.get()).collect::<Vec<_>>(),
+            [4, 7]
+        );
+        assert!(
+            Cli::try_parse_from([
+                "serk",
+                "import",
+                "env",
+                ".env",
+                "--title",
+                "app",
+                "--skip-line",
+                "0"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn import_env_takes_a_file_or_stdin() {
         let cli = Cli::try_parse_from(["serk", "import", "env", ".env", "--title", "app"]).unwrap();
-        let Command::Import(ImportCommand::Env { file, title, vault }) = cli.command else {
+        let Command::Import(ImportCommand::Env {
+            file, title, vault, ..
+        }) = cli.command
+        else {
             panic!("import env として解釈されていません");
         };
         assert_eq!(file.as_deref(), Some(std::path::Path::new(".env")));
@@ -888,6 +1092,15 @@ mod tests {
         assert!(otp);
         assert_eq!(field.as_deref(), Some("otp"));
         assert!(Cli::try_parse_from(["serk", "item", "get", "site", "--otp", "--reveal"]).is_err());
+    }
+
+    #[test]
+    fn item_get_field_names_conflicts_with_value_output() {
+        let args = ["serk", "item", "get", "example", "--field-names"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        for extra in [&["--reveal"][..], &["--otp"], &["--field", "username"]] {
+            assert!(Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).is_err());
+        }
     }
 
     #[test]

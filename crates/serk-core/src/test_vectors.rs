@@ -1274,6 +1274,39 @@ pub const TOTP_REJECTED: &[(&str, &str)] = &[
     ),
 ];
 
+/// ADR 0020 の公開鍵ラップ。RFC 9180 の手順を Python と libsodium で別に実行して照合した値。
+pub mod account_encryption {
+    use crate::account_encryption::{AccountEncryptionBinding, PublicVaultKeyBinding};
+
+    pub const ACCOUNT_ID: &str = "42";
+    pub const KEY_ID: &str = "0123456789abcdef0123456789abcdef";
+    pub const GENERATION: u64 = 3;
+    pub const VAULT_ID: &str = "vault-α";
+    pub const KEY_EPOCH: u64 = 7;
+    pub const VAULT_KEY: [u8; 32] = [0x56; 32];
+    pub const PRIVATE_WRAP: &str = "v1:account-private-key:xchacha20poly1305:AAECAwQFBgcICQoLDA0ODxAREhMUFRYX:k1G15eY9a1Jzd9ULLaLdxKlcGXDnJ8XQKmaFhDXJa_aFk0pvfMHPaSHknzVf005k";
+    pub const PUBLIC_MAC: &str =
+        "v1:account-public-key:hmac-sha256:lMC5peD8p9ywM-zzXjCQ6j4pacH5kqDOuYE1V097oO8";
+    pub const VAULT_WRAP: &str = "v1:vault-key:hpke-x25519-hkdf-sha256-chacha20poly1305:0123456789abcdef0123456789abcdef:CaJkmkt7eYo-MF73qky8PRAJgxhvjQwMHiBT_jEKy2k:XGvmhIRNpqDFptNVt7JARRWV6ZkLOKmrw5rzWvbTSybYfK1tj5zUY0b1XFKLl0wY";
+    pub const PUBLIC_KEY_HEX: &str =
+        "2a082bd0a097bda77158deadbecf043d15e5d09845bf8cfcd2d294d0b0a4ed04";
+
+    pub const RECIPIENT_SECRET_HEX: &str =
+        "30a4471575ede40d4d915f39d8a5fb27a8d6c794b7c6d4527c8910aa18a2c162";
+    pub const EPHEMERAL_SECRET_HEX: &str =
+        "6816982a157269a2c1daa45175b63726569da765d719bc66809fe36e3cca9244";
+    pub const RECIPIENT: AccountEncryptionBinding<'static> = AccountEncryptionBinding {
+        account_id: ACCOUNT_ID,
+        key_id: KEY_ID,
+        generation: GENERATION,
+    };
+    pub const VAULT: PublicVaultKeyBinding<'static> = PublicVaultKeyBinding {
+        recipient: RECIPIENT,
+        vault_id: VAULT_ID,
+        key_epoch: KEY_EPOCH,
+    };
+}
+
 /// 常駐エージェントから拡張へ Vault Key を渡すときの包み方（[`crate::transfer`]。ADR 0014 の 6）。
 /// ネイティブ（常駐エージェント）と WASM（拡張）で同じ値になることを確かめる。
 pub mod key_transfer {
@@ -1706,4 +1739,52 @@ mod tests {
             Err(crate::error::Error::MalformedRecoveryKey)
         );
     }
+}
+
+/// 作成者認証の共通 golden vector。Ed25519 と MAC は Python で独立に計算した。
+pub mod creator {
+    use crate::creator::{CreatorRegistry, CreatorRegistryPin, CreatorSigner};
+
+    pub const ACCOUNT_KEY_ID: &str = "00112233445566778899aabbccddeeff";
+    pub const SIGNER_ID: &str = "abababcdabababcdabababcdabababcd";
+    pub const SERVICE_ID: &str = "ab00abcdab00abcdab00abcdab00abcd";
+    pub const PUBLIC_KEY: &str = "GX9rI-FshTLGq8g4-s1ep4m-DHaykgM0A5v6iz02jWE";
+    pub const REGISTRY_MAC: &str = "z2LcTQHZzG-TqbCTI6-r353N6sPCxZigRT9oT1rTVYg";
+    pub const REGISTRY_DIGEST: &str = "hD_tVPKl5CXoNNdFloIWrrXdNJZ64mlZmXHFEAAH3y8";
+    pub const SIGNED: &str = "v1:creator-signed:ed25519:abababcdabababcdabababcdabababcd:M3G_EqMA31ax5E-mIVioRqxEVOGv4nZAq3INwbWm0GcGznsBlqfkBI68iedKyHX3x3ZacpmdGcIx3YxRgszWBA:v1:vault-key:hpke-x25519-hkdf-sha256-chacha20poly1305:0123456789abcdef0123456789abcdef:CaJkmkt7eYo-MF73qky8PRAJgxhvjQwMHiBT_jEKy2k:XGvmhIRNpqDFptNVt7JARRWV6ZkLOKmrw5rzWvbTSybYfK1tj5zUY0b1XFKLl0wY";
+
+    pub fn registry() -> CreatorRegistry {
+        CreatorRegistry {
+            account_id: super::account_encryption::ACCOUNT_ID.into(),
+            account_key_id: ACCOUNT_KEY_ID.into(),
+            version: 1,
+            signers: vec![CreatorSigner {
+                signer_id: SIGNER_ID.into(),
+                service_id: SERVICE_ID.into(),
+                public_key: PUBLIC_KEY.into(),
+                revoked: false,
+            }],
+            mac: REGISTRY_MAC.into(),
+        }
+    }
+
+    pub fn pin() -> CreatorRegistryPin {
+        CreatorRegistryPin {
+            account_id: super::account_encryption::ACCOUNT_ID.into(),
+            account_key_id: ACCOUNT_KEY_ID.into(),
+            version: 1,
+            digest: REGISTRY_DIGEST.into(),
+        }
+    }
+}
+
+/// HKDF-SHA256 と libsodium の Ed25519 で独立に生成した Vault 作成証跡。
+pub mod vault_creation {
+    pub const SERVER_SECRET: [u8; 32] = [9; 32];
+    pub const ACCOUNT_ID: &str = "AgICAgICAgICAgICAgICAg";
+    pub const GENERATION: i64 = 42;
+    pub const PUBLIC_KEY: &str = "RfDCzT1j7AYKWW66qyk_ia-GlxtCxZWcEpezwD718Ow";
+    pub const RECEIPT: &str =
+        "Udl7PPKmUwI8KiNFDdroP1bj87m1QMp-zPM-PNDMjMvpZtdBLvcw1DXwys8NzICORc4Ph8Mzjrztz4-TKysMAQ";
+    pub const DRAFT: &str = r#"{"id":"vault-example","account_key_id":"11111111111111111111111111111111","key_id":"22222222222222222222222222222222","recipient_generation":3,"encrypted_metadata":"example-metadata","wrapped_key":"example-wrapped-key"}"#;
 }

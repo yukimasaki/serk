@@ -444,7 +444,11 @@ pub fn vault_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
 }
 
 /// Vault の名前が、ほかの Vault（`except` を除く）と重ならないか。
-fn ensure_vault_name_free(store: &Store, name: &str, except: Option<&str>) -> anyhow::Result<()> {
+pub(crate) fn ensure_vault_name_free(
+    store: &Store,
+    name: &str,
+    except: Option<&str>,
+) -> anyhow::Result<()> {
     for v in store.cache.vaults.values() {
         if Some(v.id.as_str()) == except {
             continue;
@@ -464,8 +468,32 @@ pub fn vault_create(
     description: &str,
     sensitive: bool,
 ) -> anyhow::Result<()> {
+    vault_create_with_approval(ctx, name, description, sensitive, false)
+}
+
+pub(crate) fn vault_create_with_approval(
+    ctx: &Ctx,
+    name: &str,
+    description: &str,
+    sensitive: bool,
+    require_windows_hello: bool,
+) -> anyhow::Result<()> {
     crate::uri::validate_segment(crate::uri::Segment::Vault, name)
         .map_err(|e| anyhow::anyhow!("Vault の名前: {e}"))?;
+    let _creation_guard = ctx.home.lock_vault_creation()?;
+    if crate::vault_creation::create_if_supported(
+        ctx,
+        &ctx.home.account()?,
+        name,
+        description,
+        sensitive,
+    )? {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !require_windows_hello,
+        "Windows Hello による Vault の作成を利用できません"
+    );
     let (mut account, store) = open_for_write(ctx)?;
     ensure_vault_name_free(&store, name, None)?;
     let id = new_id()?;
@@ -941,6 +969,7 @@ pub(crate) fn stage_items(
 pub struct GetOptions {
     pub field: Option<String>,
     pub reveal: bool,
+    pub field_names: bool,
     pub include_deleted: bool,
     /// ワンタイムパスワード（型 `totp`）のフィールドの、今のコードだけを出力する。
     pub otp: bool,
@@ -1013,6 +1042,10 @@ pub(crate) fn item_get_to(
     let (_, store) = open_store(ctx)?;
     let v = store.vault(vault)?;
     let found = store.item(&v, name, opts.include_deleted)?;
+    if opts.field_names {
+        writeln!(out, "{}", field_names(&found.payload))?;
+        return Ok(());
+    }
     if opts.otp {
         let code = otp_code(&found.payload, opts.field.as_deref(), unix_now()?)?;
         out.write_all(code.code().as_bytes())?;
@@ -1248,7 +1281,12 @@ pub fn import_env(
     vault: Option<&str>,
     title: &str,
     source: Option<&Path>,
+    skip_line: &[std::num::NonZeroUsize],
 ) -> anyhow::Result<()> {
+    let skipped = skip_line
+        .iter()
+        .map(|line| line.get())
+        .collect::<std::collections::BTreeSet<_>>();
     crate::uri::validate_segment(crate::uri::Segment::Item, title)
         .map_err(|e| anyhow::anyhow!("アイテムのタイトル: {e}"))?;
     // 元の内容は、同期や承認を待つ前にゼロ化して捨てる。
@@ -1256,7 +1294,8 @@ pub fn import_env(
         let bytes = read_env_source(source)?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| anyhow::anyhow!("内容が UTF-8 ではありません"))?;
-        crate::dotenv::parse(text).map_err(|e| anyhow::anyhow!("{e}。何も保存していません"))?
+        crate::dotenv::parse_skipping(text, &skipped)
+            .map_err(|e| anyhow::anyhow!("{e}。何も保存していません"))?
     };
     anyhow::ensure!(!vars.is_empty(), "変数がありません。何も保存していません");
     let (account, store) = open_for_write(ctx)?;
@@ -1282,6 +1321,14 @@ pub fn import_env(
     let created = send_new_item(ctx, &account, &store, &v, &payload)?;
     println!("アイテムを作りました: {title}（{}）", created.id);
     println!("{}", field_names(&payload));
+    if !skipped.is_empty() {
+        let lines = skipped
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("取り込まなかった行: {lines}");
+    }
     let path = source
         .filter(|p| *p != Path::new("-"))
         .map(|p| format!("（{}）", p.display()))
@@ -1393,6 +1440,11 @@ pub fn item_edit(
 }
 
 pub fn item_delete(ctx: &Ctx, vault: Option<&str>, name: &str, purge: bool) -> anyhow::Result<()> {
+    if purge {
+        let account = ctx.home.account()?;
+        account.ensure_logged_in()?;
+        anyhow::ensure!(!account.approval_login, "{}", session::USE_WEBUI);
+    }
     let (account, store) = open_for_write(ctx)?;
     let v = store.vault(vault)?;
     let found = store.item(&v, name, purge)?;

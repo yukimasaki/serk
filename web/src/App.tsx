@@ -7,6 +7,7 @@ import { AuthScreen, UnlockScreen } from "./ui/AuthScreen";
 import { ClipboardNotice } from "./ui/ClipboardNotice";
 import { discardEmergencyKits } from "./ui/EmergencyKit";
 import { ForgotPassword } from "./ui/ForgotPassword";
+import { LocalPairingScreen } from "./ui/LocalPairingScreen";
 import { RecoveryFlow } from "./ui/RecoveryFlow";
 import { VaultScreen } from "./ui/VaultScreen";
 import { ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, type VaultSession } from "./vault/session";
@@ -152,6 +153,14 @@ function SignedIn({
 }) {
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const { autoLockMinutes } = useSettings();
+  const [pairing, setPairing] = useState(() => new URLSearchParams(window.location.search).has("pair-local"));
+  const closePairing = () => {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("pair-local");
+    window.history.replaceState(window.history.state, "", url);
+    setPairing(false);
+  };
+
 
   // 操作が無いまま設定の時間がたったらロックする。
   useEffect(() => {
@@ -191,6 +200,9 @@ function SignedIn({
   );
   if (snapshot.locked) {
     return <UnlockScreen session={session} onLogout={logout} />;
+  }
+  if (pairing) {
+    return <LocalPairingScreen session={session} onClose={closePairing} replace={new URLSearchParams(window.location.search).get("pair-local") === "replace"} />;
   }
   return (
     <VaultScreen

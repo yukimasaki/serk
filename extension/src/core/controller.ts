@@ -19,7 +19,10 @@
 import {
   ApiClient,
   ApiError,
+  type AccountEncryptionState,
   type AccountInfo,
+  type CreatorRegistry,
+  type CreatorRegistryPin,
   type KdfParams,
   type LoginResult,
   type PendingLogin,
@@ -32,10 +35,12 @@ import { fromBase64Url, readJsonAndWipe, toBase64Url, utf8 } from "@web/lib/enco
 import { linkableUrl } from "@web/lib/url";
 import { atLeast, costChecks } from "@web/vault/kdfPolicy";
 import {
+  ACCOUNT_CHANGED,
   SERVER_OUTDATED,
   checkAccount,
+  forgetChangedPair,
+  pairedAccountId,
   recordAccount,
-  type AccountConfirmation,
 } from "@web/vault/accountRecords";
 import {
   COST_LOWERED,
@@ -49,6 +54,8 @@ import { trackAccountKeys } from "./accountKeys";
 import { KnownRevisions } from "@web/vault/knownRevisions";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
+import { isSymmetricVaultWrap, openPublicVault, publicVaultRecipient, publicVaultWrapMarker } from "@web/wasm/publicVaultWrap";
+import { creatorPinPrefix, parseCreatorPin, sameCreatorPin } from "@web/wasm/creatorPin";
 import { TransferKeypair, match_item } from "@web/wasm/pkg/serk_wasm.js";
 import { AgentError, AgentLink, type AgentStatus, type AgentVaultRef, type NativePort } from "./agentLink";
 import { Autofill, type FillableItem, type ItemSource, type Pages } from "./autofill/autofill";
@@ -66,6 +73,7 @@ import {
   SESSION_ACCESS_TOKEN,
   SESSION_LAST_ACTIVE,
   SESSION_UNLOCK,
+  accountKnownKey,
   accountMarkersKey,
   knownKey,
   knownKeyOf,
@@ -204,18 +212,17 @@ export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張�
 /** この版より前にログインし、サーバが `account_id` を返す版になった（ADR 0016 の 3-3）。 */
 export const RELOGIN_FOR_ACCOUNT_ID = "ログインし直してください。";
 
-/** 同期を始める前の確かめの題（WebUI と同じ。ADR 0016 の 3-3）。 */
-export const ACCOUNT_CONFIRM_TITLES: Record<AccountConfirmation, string> = {
-  rebuild: "今回の同期では、サーバのデータが古い状態に戻されていても検出できません。続けますか？",
-  newAccount: "この拡張で初めてのアカウントです。続けますか？",
-  changed: "前にログインしたアカウントと違います。別のアカウントとして使いますか？",
-};
+/** ［この端末から削除］で、記録を消し切れなかった（WebUI の `FORGET_FAILED` と同じ文）。 */
+export const FORGET_CHANGED_FAILED = "この端末から削除できませんでした。";
 
-/** ログインを続ける前に、利用者に確かめる（ポップアップは答えを付けて送り直す）。 */
-class AccountConfirmRequired extends UserError {
-  constructor(readonly kind: AccountConfirmation) {
-    super(ACCOUNT_CONFIRM_TITLES[kind]);
-    this.name = "AccountConfirmRequired";
+/**
+ * このメールアドレスで前にログインしたアカウントと違う `account_id` が返った（ADR 0016 の 3-3 の `changed`）。
+ * 同期を始めずにログインを止め、ポップアップに文と［この端末から削除］を出す（`View.accountChanged`）。
+ */
+class AccountChanged extends UserError {
+  constructor() {
+    super(ACCOUNT_CHANGED);
+    this.name = "AccountChanged";
   }
 }
 
@@ -240,6 +247,7 @@ type Selecting = {
   fullTokens: { current: SessionTokens | null };
   keyring: Keyring;
   account: StoredAccount;
+  creatorPin: CreatorRegistryPin | null;
   candidates: { id: string; label: VaultLabel | null; server: ServerVault; opened: boolean }[];
   preselected: Set<string>;
   /** ログインしたアカウントの確認済みの基準（確定するまで、今のアカウントの基準とは別に持つ）。 */
@@ -263,8 +271,6 @@ type SignIn = {
   storeSecretKey: boolean;
   reselect: boolean;
   epoch: number;
-  /** 同期を始める前の確かめ（ADR 0016 の 3-3）に、利用者が答えたもの。 */
-  confirmAccount?: AccountConfirmation;
 };
 
 /** 2 段階認証の承認を待っているログイン（ADR 0015 の 3-2）。service worker のメモリにだけ持つ。 */
@@ -340,10 +346,17 @@ export class Controller {
   private api: ApiClient | null = null;
   private known: KnownRevisions | null = null;
   /**
-   * 同期を始める前の確かめ（ADR 0016 の 3-3）を待っているログイン。認証は済んでいるので、普通のセッションと
-   * 導出した鍵をメモリに持ち、答え（`confirmAccount`）で続けるか捨てる。
+   * 前にログインしたアカウントと違うので止めたログイン（ADR 0016 の 3-3 の `changed`）。サーバとメールアドレスと、
+   * 止めたときにこのメールアドレスと組だった前の `account_id`。［この端末から削除］（`forgetChangedAccount`）で、
+   * この ID の記録を消す。消し終えるまで持ち、途中で失敗したらやり直せるようにする。
    */
-  private accountConfirm: { signIn: SignIn; kind: AccountConfirmation } | null = null;
+  private accountChanged: {
+    serverUrl: string;
+    email: string;
+    previousId: string;
+    /** 対象のアカウントを置いていた。セッションの領域のアクセストークンも消し切るまで、やり直しで消す。 */
+    clearSession?: boolean;
+  } | null = null;
   /** ログインで確かめた、まだ印に残していないアカウント（初回の同期が済んだら残す。ADR 0016 の 3-3）。 */
   private pendingRecord: { serverUrl: string; email: string; accountId: string; recovery?: RecoveryEvent } | null = null;
   private knownStore: ChromeKnownStorage | null = null;
@@ -353,6 +366,8 @@ export class Controller {
   private keyring: Keyring | null = null;
   /** 鍵束に入っている Vault Key の世代。 */
   private keyEpochs = new Map<string, number>();
+  private publicWraps = new Map<string, string>();
+  private unlockedCreatorPin: CreatorRegistryPin | null = null;
   private vaultStates = new Map<string, VaultView["state"]>();
   /** 復号した Vault の名前と高機密の印。復号できなければ `null`。 */
   private vaultNames = new Map<string, VaultLabel | null>();
@@ -460,13 +475,20 @@ export class Controller {
       await this.lock(LOCKED_IDLE);
       return;
     }
+    const trust = account.creatorRegistry
+      ? await this.creatorTrust(account.creatorRegistry, account.accountId, account.accountEncryption?.key?.account_key_id)
+      : null;
+    this.unlockedCreatorPin = sameCreatorPin(unlock.creatorPin ?? null, trust?.pin ?? null)
+      ? trust!.pin
+      : null;
     const keyring = Keyring.vault_only();
     for (const [id, entry] of Object.entries(unlock.vaultKeys)) {
-      if (!account.vaultIds.includes(id)) continue;
+      if (!account.vaultIds.includes(id) || (entry.publicWrap !== undefined && !this.unlockedCreatorPin)) continue;
       const key = Uint8Array.from(entry.key);
       try {
         keyring.import_vault_key(id, key);
         this.keyEpochs.set(id, entry.keyEpoch);
+        if (entry.publicWrap !== undefined) this.publicWraps.set(id, entry.publicWrap);
         this.vaultStates.set(id, "ok");
       } finally {
         key.fill(0);
@@ -567,8 +589,8 @@ export class Controller {
         case "cancelSelect":
           await this.cancelSelecting();
           break;
-        case "confirmAccount":
-          await this.enqueue(() => this.answerAccountConfirm(req.answer));
+        case "forgetChangedAccount":
+          await this.enqueue(() => this.forgetChangedAccount(req.previousId));
           break;
         case "unlock":
           await this.enqueue(() => this.unlock(req.password, req.secretKey));
@@ -586,7 +608,11 @@ export class Controller {
           await this.enqueue(() => this.syncNow(this.epoch));
           break;
         case "logout":
+          this.accountChanged = null;
           await this.logout();
+          break;
+        case "trustCreatorCheckpoint":
+          await this.enqueue(() => this.importCreatorCheckpoint(req.contents));
           break;
         case "setAutoLock":
           await this.setAutoLock(req.minutes);
@@ -606,8 +632,8 @@ export class Controller {
       }
       return { ok: true, view: this.view() };
     } catch (err) {
-      // 確かめを待つ状態にした（`view().accountConfirm`）。失敗ではない。
-      if (err instanceof AccountConfirmRequired) return { ok: true, view: this.view() };
+      // 止めた理由と次の操作は、ポップアップが `view().accountChanged` で出す。
+      if (err instanceof AccountChanged) return { ok: true, view: this.view() };
       const context = req.type === "login" || req.type === "recoveryLogin" ? "login" : "other";
       return { ok: false, error: describeError(err, context), view: this.view() };
     }
@@ -701,7 +727,8 @@ export class Controller {
     const prev = this.account;
     const prevApi = this.api;
     const same = sameAccount(prev, base);
-    const onServer = new Set((await listVaults(api)).map((v) => v.id));
+    // 常駐エージェントの連携では Account Key を持たないため、公開鍵ラップの署名は検証できない。
+    const onServer = new Set((await listVaults(api)).filter(isSymmetricVaultWrap).map((v) => v.id));
     this.check(epoch);
     const ids = status.extensionVaults.filter((id) => onServer.has(id)).slice(0, MAX_SCOPE_VAULTS);
     if (ids.length === 0) throw new UserError(AGENT_NO_VAULT);
@@ -777,6 +804,10 @@ export class Controller {
         throw err;
       }
       this.check(epoch);
+      if (!isSymmetricVaultWrap(v)) {
+        states.set(id, "needsUnlock");
+        continue;
+      }
       if (isKeyRollback(known, v)) {
         states.set(id, "rollback");
         continue;
@@ -858,13 +889,12 @@ export class Controller {
 
   /**
    * 認証のあと（普通のセッションで）`GET /account` を呼び、確認済みの基準をどのアカウントの記録で引くかを決める
-   * （ADR 0016 の 3-3）。確かめが要り、利用者がまだ答えていなければ `AccountConfirmRequired`。
+   * （ADR 0016 の 3-3）。前にログインしたアカウントと違えば `AccountChanged`。
    */
   private async resolveAccount(
     api: ApiClient,
     serverUrl: string,
     email: string,
-    answered: AccountConfirmation | undefined,
     prev: StoredAccount | null,
   ): Promise<{ accountId: string | null; email: string }> {
     const info = await api.account();
@@ -885,17 +915,19 @@ export class Controller {
         return { accountId: null, email };
       case "outdated":
         throw new UserError(SERVER_OUTDATED);
+      case "changed":
+        this.accountChanged = { serverUrl, email, previousId: pairedAccountId(store, markersKey, email)! };
+        throw new AccountChanged();
+      // 前の版の記録から作り直す・この拡張で初めてのアカウントは、確かめずに空の基準で始める（ADR 0016 の
+      // 3-3。最初の同期で 1 回だけ巻き戻しを見逃しうる）。
       case "rebuild":
       case "newAccount":
-      case "changed":
-        if (answered !== check.kind) throw new AccountConfirmRequired(check.kind);
-        break;
       case "known":
       case "first":
         break;
     }
-    // 印は、このアカウントの初回の同期が済んでから残す（`syncNow` の終わり）。確かめに答えたあとにログインが
-    // 失敗したら残さず、次のログインでも確かめる。
+    // 印は、このアカウントの初回の同期が済んでから残す（`syncNow` の終わり）。初回の同期の前にログインが
+    // 失敗したら残さない。
     this.pendingRecord = { serverUrl, email: info!.email, accountId: check.accountId, recovery: recoveryEventOf(info) };
     return { accountId: check.accountId, email: info!.email };
   }
@@ -1016,8 +1048,8 @@ export class Controller {
       matches: this.keyring ? this.autofill.matches() : [],
       agent: account?.agent ? (this.link?.connected ? "connected" : "disconnected") : null,
       agentFingerprint: this.agentFingerprint,
-      accountConfirm: this.accountConfirm
-        ? { kind: this.accountConfirm.kind, title: ACCOUNT_CONFIRM_TITLES[this.accountConfirm.kind] }
+      accountChanged: this.accountChanged
+        ? { email: this.accountChanged.email, previousId: this.accountChanged.previousId }
         : null,
     };
   }
@@ -1072,7 +1104,7 @@ export class Controller {
     const sameLogin = !!prev && prev.serverUrl === serverUrl && prev.email.toLowerCase() === email.toLowerCase();
     const secretKey = this.secretKeyFrom(req.secretKey, sameLogin ? prev : null);
     await this.cancelSelecting();
-    await this.dropAccountConfirm();
+    this.accountChanged = null;
     const epoch = this.epoch;
 
     const fullTokens: Selecting["fullTokens"] = { current: null };
@@ -1119,7 +1151,7 @@ export class Controller {
       }
       await this.afterSignIn(signIn);
     } finally {
-      if (!handedOver && (stage === null || this.accountConfirm?.signIn.stage !== stage)) {
+      if (!handedOver) {
         stage?.clear();
         stage?.free();
         secretKey.fill(0);
@@ -1135,16 +1167,7 @@ export class Controller {
     const { api, fullTokens, stage, secretKey, serverUrl, email, kdf, same: sameLogin, prev, epoch } = signIn;
     let keyring: Keyring | null = null;
     try {
-      let resolved: { accountId: string | null; email: string };
-      try {
-        resolved = await this.resolveAccount(api, serverUrl, email, signIn.confirmAccount, prev);
-      } catch (err) {
-        if (err instanceof AccountConfirmRequired) {
-          // 答えを待つ。セッションと鍵は、答えるか取りやめるまで持つ（呼び出し元は鍵を消さない）。
-          this.accountConfirm = { signIn, kind: err.kind };
-        }
-        throw err;
-      }
+      const resolved = await this.resolveAccount(api, serverUrl, email, prev);
       this.check(epoch);
       const identity = { serverUrl, email: resolved.email, accountId: resolved.accountId };
       const same = sameAccount(prev, identity);
@@ -1189,9 +1212,30 @@ export class Controller {
       const knownState = await this.knownOf(account);
       const known = knownState.known;
       const candidates: Selecting["candidates"] = [];
-      for (const v of await listVaults(api)) {
-        const opened = openVault(keyring, known, v);
+      const vaults = await listVaults(api);
+      const encryption = vaults.some((v) => !isSymmetricVaultWrap(v))
+        ? await api.accountEncryptionKey()
+        : null;
+      this.check(epoch);
+      const recipientState = encryption !== null && encryption.last_generation >= (same?.accountEncryption?.last_generation ?? 0)
+        ? encryption
+        : null;
+      const creatorRegistry = recipientState?.key ? await api.creatorRegistry() : null;
+      let creatorTrust = creatorRegistry
+        ? await this.creatorTrust(creatorRegistry, account.accountId, recipientState?.key?.account_key_id)
+        : null;
+      this.check(epoch);
+      if (creatorTrust && !await this.verifyCreatorTrust(keyring, creatorTrust)) {
+        creatorTrust = null;
+      }
+      for (const v of vaults) {
+        const opened = openVault(keyring, known, v, account.accountId, recipientState, creatorTrust);
+        if (opened && !isSymmetricVaultWrap(v) && recipientState) account.accountEncryption = recipientState;
         candidates.push({ id: v.id, label: opened ? decryptLabel(keyring, v) : null, server: v, opened });
+      }
+      if (creatorTrust && account.accountEncryption) {
+        await this.saveCreatorPin(creatorTrust.pin);
+        account.creatorRegistry = creatorTrust.registry;
       }
       this.check(epoch);
       const opened = new Set(candidates.filter((c) => c.opened).map((c) => c.id));
@@ -1201,6 +1245,7 @@ export class Controller {
         keyring,
         account,
         candidates,
+        creatorPin: creatorTrust?.pin ?? null,
         preselected: new Set(account.vaultIds.filter((id) => opened.has(id))),
         known: knownState,
         timer: setTimeout(() => void this.cancelSelecting(), SELECTING_TIMEOUT_MS),
@@ -1215,45 +1260,97 @@ export class Controller {
     } catch (err) {
       keyring?.clear();
       keyring?.free();
-      if (this.selecting?.api !== api && this.accountConfirm?.signIn.api !== api) {
+      if (this.selecting?.api !== api) {
         await this.discardSession(serverUrl, api, fullTokens.current, false);
       }
       throw err;
     }
   }
 
-  /** 確かめに答えた。続けるなら、答えを付けてログインの続きを行う。 */
-  private async answerAccountConfirm(answer: boolean): Promise<void> {
-    const pending = this.accountConfirm;
-    if (!pending) throw new UserError("ログインし直してください。");
-    this.accountConfirm = null;
-    if (!answer) {
-      await this.releaseSignIn(pending.signIn, true);
-      return;
-    }
+  /**
+   * ［この端末から削除］：`changed` で止めたアカウントの、この拡張の記録を消す。このメールアドレスと止めたときの
+   * 前の `account_id` の組を外し、その ID をほかのメールアドレスで使っていなければ、ID の印と確認済みの基準も消す
+   * （`forgetChangedPair`）。置いているアカウント（保存領域の `account`）がその ID なら、ログアウトして消す
+   * （Secret Key・Vault の選択・セッション）。消したあとのログインは、印の無いアカウントとして始まる。
+   *
+   * 保存領域を読み直して、対象が残っていないことを確かめてから成功にする。途中で失敗したら `accountChanged` を
+   * 残す（もう一度押すと、同じ ID で続きから消す）。どの手順も前の ID だけを対象にするので、やり直しても新しい
+   * アカウントの記録には触れない。
+   */
+  private async forgetChangedAccount(target: string): Promise<void> {
+    const changed = this.accountChanged;
+    // 押したポップアップが出していた対象と、今の対象が違えば消さない（ほかのポップアップで別のログインが止まった）。
+    if (!changed || changed.previousId !== target) return;
+    const { serverUrl, email, previousId } = changed;
+    const markersKey = accountMarkersKey(serverUrl);
+    const knownKeyName = accountKnownKey(serverUrl, previousId);
+    const isTarget = (a: StoredAccount | null) => !!a && a.serverUrl === serverUrl && a.accountId === previousId;
+    let pending: Revocation | null = null;
     try {
-      await this.afterSignIn({ ...pending.signIn, confirmAccount: pending.kind, epoch: this.epoch });
-    } finally {
-      // 続けた結果、また確かめを待つことになったら（ほかの種類）、鍵はそのまま持つ。
-      const again = this.accountConfirm as { signIn: SignIn } | null;
-      if (again?.signIn.stage !== pending.signIn.stage) await this.releaseSignIn(pending.signIn, false);
+      const got = await this.platform.local.get([markersKey, LOCAL_ACCOUNT]);
+      // 印の計算は手元の写しで行い、書き込みは待って失敗を確かめる（`ChromeKnownStorage` は失敗を返さない）。
+      const values = new Map<string, string>();
+      const removed = new Set<string>();
+      if (typeof got[markersKey] === "string") values.set(markersKey, got[markersKey]);
+      forgetChangedPair(
+        {
+          getItem: (k) => values.get(k) ?? null,
+          setItem: (k, v) => void values.set(k, v),
+          removeItem: (k) => void removed.add(k),
+        },
+        markersKey,
+        email,
+        previousId,
+        knownKeyName,
+      );
+      const markers = values.get(markersKey);
+      if (markers !== undefined) await this.platform.local.set({ [markersKey]: markers });
+      // 基準は、ほかのメールアドレスがこの ID を指していないときだけ消す（`forgetChangedPair` が消すと決めた）。
+      if (removed.has(knownKeyName)) await this.platform.local.remove([knownKeyName]);
+
+      // 置いているアカウントがその ID なら、ログアウトと同じ形で消す。メモリに無くても（前の試みの途中で失敗した）、
+      // 保存領域に残っていれば消す。失効の要求を記録してから、アカウントを消す（あいだで止まってもトークンを失わない）。
+      const inMemory = isTarget(this.account);
+      const stored = parseAccount(got[LOCAL_ACCOUNT]);
+      const account = inMemory ? this.account : isTarget(stored) ? stored : null;
+      if (account) {
+        changed.clearSession = true;
+        if (inMemory) {
+          const api = this.api;
+          await this.lock(null);
+          this.api = null;
+          this.account = null;
+          api?.clearTokens();
+          await this.persisting.catch(() => undefined);
+          this.itemOptions = new Map();
+          this.link?.close();
+        }
+        const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
+        const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
+        if (account.refreshToken) {
+          const token = account.refreshToken;
+          pending = await this.addRevocation(account.serverUrl, { accessToken: access, refreshToken: token }, true);
+          // `updateRevocations` は書き込みの失敗を返さないので、読み直して記録できたかを確かめてから消す。
+          const recorded = parseRevocations((await this.platform.local.get([LOCAL_REVOCATIONS]))[LOCAL_REVOCATIONS]);
+          if (!recorded.some((r) => r.refreshToken === token)) throw new Error("revocation not recorded");
+        }
+        await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS, LOCAL_REVOKED]);
+      }
+      if (changed.clearSession) await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
+
+      // 読み直して、対象が残っていないことを確かめる。
+      const after = await this.platform.local.get([LOCAL_ACCOUNT, markersKey]);
+      if (isTarget(parseAccount(after[LOCAL_ACCOUNT]))) throw new Error("account remains");
+      const afterStore = { getItem: (k: string) => (typeof after[k] === "string" ? (after[k] as string) : null), setItem: () => undefined };
+      if (pairedAccountId(afterStore, markersKey, email) === previousId) throw new Error("pair remains");
+      if (changed.clearSession && (await this.platform.session.get([SESSION_ACCESS_TOKEN]))[SESSION_ACCESS_TOKEN] !== undefined) {
+        throw new Error("session remains");
+      }
+    } catch {
+      throw new UserError(FORGET_CHANGED_FAILED);
     }
-  }
-
-  /** 確かめを待っているログインを捨てる（ロック・新しいログイン）。 */
-  private async dropAccountConfirm(): Promise<void> {
-    const pending = this.accountConfirm;
-    if (!pending) return;
-    this.accountConfirm = null;
-    await this.releaseSignIn(pending.signIn, true);
-  }
-
-  /** ログインの途中の鍵を消す。`discard` なら、受け取った普通のセッションも失効させる。 */
-  private async releaseSignIn(signIn: SignIn, discard: boolean): Promise<void> {
-    signIn.stage.clear();
-    signIn.stage.free();
-    signIn.secretKey.fill(0);
-    if (discard) await this.discardSession(signIn.serverUrl, signIn.api, signIn.fullTokens.current, false);
+    if (this.accountChanged === changed) this.accountChanged = null;
+    if (pending) await this.sendOne(pending).catch(() => undefined);
   }
 
   // ---- 2 段階認証の承認（ADR 0015 の 3-2） ----
@@ -1324,7 +1421,8 @@ export class Controller {
       }
       await this.enqueue(() => this.completeApproval(approving)).catch((err: unknown) => {
         // 利用者が取りやめた・ロックした（`Cancelled`）なら、知らせは出さない。
-        if (!(err instanceof Cancelled)) this.addNotice(describeError(err, "login"));
+        // `changed` は、ポップアップが文と［この端末から削除］を出す（`view().accountChanged`）。
+        if (!(err instanceof Cancelled) && !(err instanceof AccountChanged)) this.addNotice(describeError(err, "login"));
       });
       return;
     }
@@ -1350,11 +1448,9 @@ export class Controller {
       await this.afterSignIn({ ...signIn, epoch: this.epoch });
     } finally {
       if (this.approving === approving) this.approving = null;
-      if (this.accountConfirm?.signIn.stage !== signIn.stage) {
-        signIn.stage.clear();
-        signIn.stage.free();
-        signIn.secretKey.fill(0);
-      }
+      signIn.stage.clear();
+      signIn.stage.free();
+      signIn.secretKey.fill(0);
       await this.platform.session.remove([SESSION_APPROVAL]).catch(() => undefined);
     }
   }
@@ -1434,6 +1530,10 @@ export class Controller {
       sessionId: issued.session_id,
       vaultIds: ids,
     };
+    if (!ids.some((id) => !isSymmetricVaultWrap(byId.get(id)!.server))) {
+      delete account.accountEncryption;
+      delete account.creatorRegistry;
+    }
     const tokens = { accessToken: issued.access_token, refreshToken: issued.refresh_token };
     const switched = !same && prev !== null;
 
@@ -1464,9 +1564,12 @@ export class Controller {
     this.epoch += 1;
     const mine = this.epoch;
     this.keyring = sel.keyring;
+    this.unlockedCreatorPin = account.creatorRegistry ? sel.creatorPin : null;
     for (const id of ids) {
       const c = byId.get(id)!;
       this.keyEpochs.set(id, c.server.key_epoch);
+      const marker = publicVaultWrapMarker(c.server);
+      if (marker !== null) this.publicWraps.set(id, marker);
       this.vaultNames.set(id, c.label);
       this.vaultStates.set(id, "ok");
     }
@@ -1550,11 +1653,21 @@ export class Controller {
       // 版 2：今の世代の Master Key で包んだ Account Key を開く。ロックの解除ではサーバに Auth Key を
       // 送らないので、開けなければパスワードか Secret Key が違う。
       if (!openAccountKey(temp, master)) throw new UserError(WRONG_PASSWORD);
+      const creatorTrust = account.creatorRegistry
+        ? await this.creatorTrust(account.creatorRegistry, account.accountId, account.accountEncryption?.key?.account_key_id)
+        : null;
+      if (creatorTrust && (!sameCreatorPin(creatorTrust.pin, await api.creatorCheckpoint())
+        || !await this.verifyCreatorTrust(temp, creatorTrust))) {
+        throw new UserError("ログインし直してください。");
+      }
+      this.check(epoch);
       const known = await this.openKnown(account);
       const states = new Map<string, VaultView["state"]>();
       const names = new Map<string, VaultLabel | null>();
       const epochs = new Map<string, number>();
+      const publicWraps = new Map<string, string>();
       let failed = 0;
+      let failedPublicWrap = false;
       for (const id of account.vaultIds) {
         let v: ServerVault;
         try {
@@ -1571,19 +1684,24 @@ export class Controller {
           states.set(id, "rollback");
           continue;
         }
-        if (!openVault(temp, known, v)) {
+        if (!openVault(temp, known, v, account.accountId, account.accountEncryption, creatorTrust)) {
           failed += 1;
+          if (!isSymmetricVaultWrap(v)) failedPublicWrap = true;
           states.set(id, "needsUnlock");
           continue;
         }
         states.set(id, "ok");
         epochs.set(id, v.key_epoch);
+        const marker = publicVaultWrapMarker(v);
+        if (marker !== null) publicWraps.set(id, marker);
         names.set(id, decryptLabel(temp, v));
       }
       // すべての Vault の鍵が開けなかった（どれも同じ Master Key、版 2 では同じ Account Key で包んである）。
+      if (epochs.size === 0 && failedPublicWrap) throw new UserError("ログインし直してください。");
       if (epochs.size === 0 && failed > 0) throw new UserError(WRONG_PASSWORD);
       // パスワードを確かめられる Vault が 1 つも無い（どれも削除されたか、巻き戻されている）。
       if (epochs.size === 0) throw new UserError(NO_VAULT);
+      if (creatorTrust) await this.saveCreatorPin(creatorTrust.pin);
       temp.drop_master();
       this.check(epoch);
 
@@ -1592,6 +1710,8 @@ export class Controller {
       this.keyring = temp;
       temp = null;
       this.keyEpochs = epochs;
+      this.publicWraps = publicWraps;
+      this.unlockedCreatorPin = publicWraps.size > 0 ? creatorTrust?.pin ?? null : null;
       this.vaultStates = states;
       this.vaultNames = names;
       this.notices = noticesFor(states);
@@ -1609,6 +1729,70 @@ export class Controller {
     await this.syncNow(this.epoch);
   }
 
+  private async importCreatorCheckpoint(contents: string): Promise<void> {
+    const pin = contents.length <= 4096 ? parseCreatorPin(contents) : null;
+    if (!pin) throw new UserError("署名鍵の確認値の形式が不正です。");
+    const key = creatorPinPrefix(pin.account_id, pin.account_key_id);
+    const stored = (await this.platform.local.get([key]))[key];
+    const previous = typeof stored === "string" ? parseCreatorPin(stored) : null;
+    if (previous && (previous.version > pin.version || (previous.version === pin.version && !sameCreatorPin(previous, pin)))) {
+      throw new UserError("署名鍵の確認値を更新できません。");
+    }
+    await this.platform.local.set({ [key]: JSON.stringify(pin) });
+    const unlocked = this.unlockedCreatorPin;
+    if (unlocked && unlocked.account_id === pin.account_id && unlocked.account_key_id === pin.account_key_id
+      && !sameCreatorPin(unlocked, pin)) {
+      for (const id of [...this.publicWraps.keys()]) this.dropVault(id, "needsUnlock", this.items);
+      this.unlockedCreatorPin = null;
+      await this.persistKeys(this.epoch);
+      this.addNotice("ログインし直してください。");
+    }
+    const selecting = this.selecting?.creatorPin;
+    if (selecting && selecting.account_id === pin.account_id && selecting.account_key_id === pin.account_key_id
+      && !sameCreatorPin(selecting, pin)) await this.cancelSelecting();
+  }
+
+  private async creatorTrust(
+    registry: CreatorRegistry,
+    accountId: string | null | undefined,
+    accountKeyId: string | null | undefined,
+  ): Promise<CreatorTrust | null> {
+    if (!accountId || !accountKeyId || registry.account_id !== accountId || registry.account_key_id !== accountKeyId) {
+      return null;
+    }
+    const key = creatorPinPrefix(accountId, accountKeyId);
+    const stored = (await this.platform.local.get([key]))[key];
+    const pin = typeof stored === "string" ? parseCreatorPin(stored) : null;
+    if (!pin || pin.account_id !== accountId || pin.account_key_id !== accountKeyId) return null;
+    return { registry, pin };
+  }
+
+  private async verifyCreatorTrust(keyring: Keyring, trust: CreatorTrust): Promise<boolean> {
+    let pin: CreatorRegistryPin | null;
+    try {
+      pin = parseCreatorPin(keyring.verify_creator_registry(
+        trust.pin.account_id, JSON.stringify(trust.registry), JSON.stringify(trust.pin),
+      ));
+    } catch {
+      return false;
+    }
+    if (!pin) return false;
+    await this.saveCreatorPin(pin);
+    trust.pin = pin;
+    return true;
+  }
+
+  private async saveCreatorPin(pin: CreatorRegistryPin): Promise<void> {
+    const key = creatorPinPrefix(pin.account_id, pin.account_key_id);
+    const stored = (await this.platform.local.get([key]))[key];
+    const previous = typeof stored === "string" ? parseCreatorPin(stored) : null;
+    if (!previous || previous.account_id !== pin.account_id || previous.account_key_id !== pin.account_key_id
+      || previous.version > pin.version || (previous.version === pin.version && !sameCreatorPin(previous, pin))) {
+      throw new UserError("ログインし直してください。");
+    }
+    await this.platform.local.set({ [key]: JSON.stringify(pin) });
+  }
+
   // ---- 同期 ----
 
   /**
@@ -1619,6 +1803,18 @@ export class Controller {
     const account = this.account;
     const api = this.api;
     if (!account || !api || !this.keyring || epoch !== this.epoch) return;
+    if (this.publicWraps.size > 0 && !account.agent) {
+      const trust = account.creatorRegistry
+        ? await this.creatorTrust(account.creatorRegistry, account.accountId, account.accountEncryption?.key?.account_key_id)
+        : null;
+      const current = trust ? await api.creatorCheckpoint() : null;
+      this.check(epoch);
+      if (!trust || !sameCreatorPin(trust.pin, current) || !sameCreatorPin(this.unlockedCreatorPin, trust.pin)) {
+        for (const id of [...this.publicWraps.keys()]) this.dropVault(id, "needsUnlock", this.items);
+        await this.persistKeys(epoch);
+        this.addNotice("ログインし直してください。");
+      }
+    }
     // 前に届かなかった失効の要求を、同期の前に送り直す（待たない。届かない宛先で同期を止めない）。
     void this.retryRevocations();
     let since = this.cursor;
@@ -1690,6 +1886,10 @@ export class Controller {
 
     for (const v of page.vaults) {
       if (!inScope.has(v.id)) continue;
+      if (account.agent && !isSymmetricVaultWrap(v)) {
+        keysChanged = this.dropVault(v.id, "needsUnlock", items) || keysChanged;
+        continue;
+      }
       if (isKeyRollback(known, v)) {
         keysChanged = this.dropVault(v.id, "rollback", items) || keysChanged;
         this.addNotice(ROLLBACK);
@@ -1700,7 +1900,7 @@ export class Controller {
         if (this.vaultStates.get(v.id) === "missing") this.vaultStates.set(v.id, "needsUnlock");
         continue;
       }
-      if (held !== v.key_epoch) {
+      if (held !== v.key_epoch || (!account.agent && (this.publicWraps.get(v.id) ?? null) !== publicVaultWrapMarker(v))) {
         // 鍵が替わった（ADR 0013）。古い鍵と、その Vault から復号した平文をすぐに捨てる。拡張は
         // Master Key を持たないので、新しいラップ済み鍵は解錠し直して開く。
         keysChanged = this.dropVault(v.id, "needsUnlock", items) || keysChanged;
@@ -1742,6 +1942,7 @@ export class Controller {
     const held = this.keyEpochs.has(id);
     this.keyring?.forget_vault(id);
     this.keyEpochs.delete(id);
+    this.publicWraps.delete(id);
     this.vaultStates.set(id, state);
     this.vaultNames.set(id, null);
     for (const [key, item] of items) if (item.vaultId === id) items.delete(key);
@@ -1759,7 +1960,6 @@ export class Controller {
     void this.cancelSelecting();
     // 承認を待っているログインも取りやめ、導出した鍵を消す。
     this.endApproval(null);
-    void this.dropAccountConfirm();
     this.notices = reason ? [reason] : [];
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
@@ -1774,6 +1974,8 @@ export class Controller {
     }
     this.agentSession = null;
     this.keyEpochs = new Map();
+    this.publicWraps = new Map();
+    this.unlockedCreatorPin = null;
     this.vaultStates = new Map();
     this.vaultNames = new Map();
     this.items = new Map();
@@ -1905,10 +2107,14 @@ export class Controller {
     if (!keyring || epoch !== this.epoch) return;
     // つなぐ形では、受け取った鍵を保存場所に置かない（同期で鍵の世代が替わったときも。ADR 0014 の 5）
     if (this.account?.agent) return;
-    const record: StoredUnlock = { mode: "standalone", vaultKeys: {} };
+    const record: StoredUnlock = {
+      mode: "standalone", vaultKeys: {},
+      ...(this.unlockedCreatorPin && { creatorPin: this.unlockedCreatorPin }),
+    };
     for (const [id, keyEpoch] of this.keyEpochs) {
       const key = keyring.export_vault_key(id);
-      record.vaultKeys[id] = { key: Array.from(key), keyEpoch };
+      const publicWrap = this.publicWraps.get(id);
+      record.vaultKeys[id] = { key: Array.from(key), keyEpoch, ...(publicWrap !== undefined && { publicWrap }) };
       key.fill(0);
     }
     try {
@@ -2209,18 +2415,33 @@ function openAccountKey(keyring: Keyring, master: MasterState): boolean {
  * は開かない。確認済みの鍵の世代より古ければ開かない。開けたら（AAD の検証を通ったら）、その世代を
  * 確認済みの基準に足す。
  */
-function openVault(keyring: Keyring, known: KnownRevisions, v: ServerVault): boolean {
+type CreatorTrust = { registry: CreatorRegistry; pin: CreatorRegistryPin };
+
+function openVault(
+  keyring: Keyring, known: KnownRevisions, v: ServerVault, accountId: string | null | undefined,
+  state: AccountEncryptionState | null | undefined,
+  creator: CreatorTrust | null,
+): boolean {
   if (isKeyRollback(known, v)) return false;
   try {
-    const next = keyring.next_account_key_id();
-    const current = keyring.account_key_id();
-    if (next !== undefined && v.account_key_id === next) {
-      keyring.unlock_vault_with_next_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
-    } else if (current !== undefined) {
-      if (v.account_key_id != null && v.account_key_id !== current) return false;
-      keyring.unlock_vault_with_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
+    if (!isSymmetricVaultWrap(v)) {
+      const recipient = publicVaultRecipient(v, accountId, state);
+      if (recipient === null || creator === null) return false;
+      const encoded = openPublicVault(keyring, v.id, v.key_epoch, v.wrapped_key, recipient, creator.registry, creator.pin);
+      const verified = parseCreatorPin(encoded);
+      if (!verified) return false;
+      creator.pin = verified;
     } else {
-      keyring.unlock_vault(v.id, BigInt(v.key_epoch), v.wrapped_key);
+      const next = keyring.next_account_key_id();
+      const current = keyring.account_key_id();
+      if (next !== undefined && v.account_key_id === next) {
+        keyring.unlock_vault_with_next_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
+      } else if (current !== undefined) {
+        if (v.account_key_id != null && v.account_key_id !== current) return false;
+        keyring.unlock_vault_with_account_key(v.id, BigInt(v.key_epoch), v.wrapped_key);
+      } else {
+        keyring.unlock_vault(v.id, BigInt(v.key_epoch), v.wrapped_key);
+      }
     }
   } catch {
     return false;

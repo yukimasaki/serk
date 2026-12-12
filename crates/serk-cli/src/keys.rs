@@ -39,16 +39,16 @@ pub fn device_vault_id(tag: &str) -> String {
 /// ID にするので、照合した Vault の世代と、エージェントが実際に使う鍵がずれない（解錠と
 /// ローテーションが重なって、古い鍵が新しい世代の ID を上書きすることがない）。
 pub fn vault_key_id(tag: &str, vault: &CachedVault) -> String {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::new()
-        .chain_update(b"serk/v2/agent-vault-key-id")
-        .chain_update((vault.id.len() as u64).to_be_bytes())
-        .chain_update(vault.id.as_bytes())
-        .chain_update(vault.generation.to_be_bytes())
-        .chain_update(vault.key_epoch.to_be_bytes())
-        .finalize();
-    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{tag}:v:{hex}")
+    if vault.wrapping.is_symmetric() {
+        serk_core::local_transfer::vault_key_id(tag, &vault.id, vault.generation, vault.key_epoch)
+    } else {
+        serk_core::local_transfer::created_vault_key_id(
+            tag,
+            &vault.id,
+            vault.generation,
+            vault.key_epoch,
+        )
+    }
 }
 
 /// 端末鍵で暗号化するものの `item_id`。エージェントは承認画面の文面とポリシーの要約に、この値と
@@ -127,6 +127,9 @@ struct OpenedAs {
     generation: i64,
     key_epoch: i64,
     wrapped_key: String,
+    account_key_id: Option<String>,
+    wrapping: crate::state::VaultWrapping,
+    creator_registry: Option<std::sync::Arc<serk_core::creator::CreatorRegistry>>,
 }
 
 impl OpenedAs {
@@ -135,6 +138,9 @@ impl OpenedAs {
             generation: v.generation,
             key_epoch: v.key_epoch,
             wrapped_key: v.wrapped_key.clone(),
+            account_key_id: v.account_key_id.clone(),
+            wrapping: v.wrapping.clone(),
+            creator_registry: v.creator_registry.clone(),
         }
     }
 }
@@ -176,6 +182,11 @@ impl LocalKeys {
         // 同じラップ済み鍵を [`open_vault_key`] で確かめたものだけを使い回す。違うもの
         // （同期で替わった、作り直された）は、取り出しからやり直す。
         let opened = OpenedAs::of(vault);
+        if !vault.wrapping.is_symmetric()
+            && !has_current_creator_registry(self.home.as_ref(), vault)?
+        {
+            self.vault_keys.remove(&vault.id);
+        }
         if self.vault_keys.get(&vault.id).map(|(o, _)| o) != Some(&opened) {
             let key = match open_vault_key_any(self.home.as_ref(), &self.masters, vault) {
                 Ok(key) => key,
@@ -231,6 +242,11 @@ pub fn open_vault_key_any(
     vault: &CachedVault,
 ) -> anyhow::Result<SymmetricKey> {
     check_vault_epoch(home, vault)?;
+    if !vault.wrapping.is_symmetric() {
+        let key = open_public_wrapped_vault(home, masters, vault)?;
+        note_vault_epoch(home, vault);
+        return Ok(key);
+    }
     let mut last = None;
     for wrap in masters.wrap_keys_for(vault.account_key_id.as_deref()) {
         match unwrap_vault_key(wrap, vault) {
@@ -242,6 +258,101 @@ pub fn open_vault_key_any(
         }
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("Master Key がありません")))
+}
+
+fn open_public_wrapped_vault(
+    home: Option<&Home>,
+    masters: &Masters,
+    vault: &CachedVault,
+) -> anyhow::Result<SymmetricKey> {
+    use base64::Engine as _;
+    use serk_core::account_encryption::{
+        AccountEncryptionBinding, AccountEncryptionSecret, PUBLIC_KEY_LEN, PublicVaultKeyBinding,
+        verify_public_key,
+    };
+
+    let state = vault
+        .account_encryption
+        .as_deref()
+        .filter(|state| masters.account_id() == Some(state.account_id.as_str()))
+        .context("公開鍵レコードを確認できません")?;
+    let recipient = state
+        .recipient_for(vault)
+        .context("公開鍵ラップの受取先を確認できません")?;
+    let public_key: [u8; PUBLIC_KEY_LEN] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&recipient.public_key)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("公開鍵の長さが不正です"))?;
+    let binding = AccountEncryptionBinding {
+        account_id: &state.account_id,
+        key_id: &recipient.key_id,
+        generation: recipient.generation,
+    };
+    let account = masters
+        .wrap_keys_for(Some(&recipient.account_key_id))
+        .find_map(|wrap| match wrap {
+            WrapKey::Account { key, .. } => Some(key),
+            WrapKey::Master { .. } => None,
+        })
+        .context("公開鍵ラップを開く Account Key を確認できません")?;
+    let home = home.context("署名鍵一覧の確認済みの版がありません")?;
+    let pin = home
+        .creator_pin()?
+        .context("署名鍵一覧の確認済みの版がありません")?;
+    let registry = vault
+        .creator_registry
+        .as_deref()
+        .context("署名鍵一覧がありません")?;
+    let verified = registry.verify(account, &state.account_id, &recipient.account_key_id, &pin)?;
+    // 一覧の MAC が有効なら、個々の署名が失効していても版の巻き戻しを防ぐ。
+    home.save_creator_pin(&verified.pin, false)?;
+    let signed = serk_core::creator::SignedVaultWrap::parse(&vault.wrapped_key)?;
+    let vault_binding = PublicVaultKeyBinding {
+        recipient: binding,
+        vault_id: &vault.id,
+        key_epoch: u64::try_from(vault.key_epoch).context("鍵の世代が不正です")?,
+    };
+    verified.verify_vault_wrap(&recipient.account_key_id, &vault_binding, &signed)?;
+    verify_public_key(account, &binding, &public_key, &recipient.public_key_mac)?;
+    let private = AccountEncryptionSecret::open(
+        account,
+        &binding,
+        &recipient.wrapped_private_key,
+        &public_key,
+    )?;
+    Ok(private.open_vault_key(signed.wrapped, &vault_binding)?)
+}
+
+fn has_current_creator_registry(home: Option<&Home>, vault: &CachedVault) -> anyhow::Result<bool> {
+    use serk_core::account_encryption::{AccountEncryptionBinding, PublicVaultKeyBinding};
+    use serk_core::creator::SignedVaultWrap;
+
+    let Some(home) = home else { return Ok(false) };
+    let Some(registry) = vault.creator_registry.as_deref() else {
+        return Ok(false);
+    };
+    let Some(state) = vault.account_encryption.as_deref() else {
+        return Ok(false);
+    };
+    let Some(recipient) = state.recipient_for(vault) else {
+        return Ok(false);
+    };
+    if home.creator_pin()?.as_ref() != Some(&registry.checkpoint()?) {
+        return Ok(false);
+    }
+    let signed = SignedVaultWrap::parse(&vault.wrapped_key)?;
+    let binding = PublicVaultKeyBinding {
+        recipient: AccountEncryptionBinding {
+            account_id: &state.account_id,
+            key_id: &recipient.key_id,
+            generation: recipient.generation,
+        },
+        vault_id: &vault.id,
+        key_epoch: u64::try_from(vault.key_epoch).context("鍵の世代が不正です")?,
+    };
+    Ok(registry
+        .validate_vault_signature(&recipient.account_key_id, &binding, &signed)
+        .is_ok())
 }
 
 /// [`open_vault_key`] の照合だけを行う（エージェントに預けた鍵を使う前。鍵を取り出さない）。
@@ -312,6 +423,10 @@ fn note_vault_epoch(home: Option<&Home>, vault: &CachedVault) {
 
 /// Vault Key を包む鍵で Vault Key を取り出す（照合と記録は [`open_vault_key`] が行う）。
 fn unwrap_vault_key(wrap: WrapKey<'_>, vault: &CachedVault) -> anyhow::Result<SymmetricKey> {
+    anyhow::ensure!(
+        vault.wrapping.is_symmetric(),
+        "Vault のラップ済みの鍵の形式が不正です"
+    );
     let wrapped: Envelope = vault
         .wrapped_key
         .parse()
@@ -435,11 +550,22 @@ impl AgentKeys {
     /// 復号の前：鍵が替わっていれば、預けた鍵では読めない（預けた記録の無い古い設定は通す）。
     fn ensure_same_key(&mut self, vault: &CachedVault) -> anyhow::Result<()> {
         self.check_epoch(vault)?;
+        if !vault.wrapping.is_symmetric() {
+            anyhow::ensure!(
+                has_current_creator_registry(self.home.as_ref(), vault)?,
+                "署名鍵一覧が変わりました。`serk unlock` で解錠してください"
+            );
+        }
         if let Some(stored) = self.stored.get(&vault.id) {
             anyhow::ensure!(
                 stored.same_key(vault),
                 "Vault {} の鍵が替わりました（ローテーションか作り直し）。\
                  `serk unlock` でエージェントに預け直してから、もう一度実行してください",
+                vault.id
+            );
+        } else if !vault.wrapping.is_symmetric() {
+            anyhow::bail!(
+                "Vault {} の鍵を確認できません。`serk unlock` で解錠してください",
                 vault.id
             );
         }
@@ -450,6 +576,12 @@ impl AgentKeys {
     /// （作り直された Vault の鍵ではない）ので、その鍵で暗号化しない。
     fn ensure_current_key(&mut self, vault: &CachedVault) -> anyhow::Result<()> {
         self.check_epoch(vault)?;
+        if !vault.wrapping.is_symmetric() {
+            anyhow::ensure!(
+                has_current_creator_registry(self.home.as_ref(), vault)?,
+                "署名鍵一覧が変わりました。`serk unlock` で解錠してください"
+            );
+        }
         anyhow::ensure!(
             self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)),
             "エージェントに預けた Vault {} の鍵が古いか、まだ預けていません（作り直されたか、鍵が変わりました）。\
@@ -584,7 +716,16 @@ impl AgentKeys {
         if !self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)) {
             return Ok(None);
         }
-        Ok(self.names()?.get(&vault.id).map(|name| name.0.to_string()))
+        let name = self.names()?.get(&vault.id).map(|name| name.0.to_string());
+        if name.is_none() && !vault.wrapping.is_symmetric() {
+            self.ensure_same_key(vault)?;
+            return self
+                .link
+                .created_vault_metadata(&vault_key_id(&self.tag, vault), &vault.encrypted_metadata)
+                .map(|meta| Some(meta.name))
+                .map_err(Into::into);
+        }
+        Ok(name)
     }
 
     /// 預けたときから世代・版が変わっていない Vault の高機密の印。分からなければ `None`
@@ -593,7 +734,16 @@ impl AgentKeys {
         if !self.stored.get(&vault.id).is_some_and(|s| s.matches(vault)) {
             return Ok(None);
         }
-        Ok(sensitive_mark(self.names()?, &vault.id))
+        let names = self.names()?;
+        if !names.contains_key(&vault.id) && !vault.wrapping.is_symmetric() {
+            self.ensure_same_key(vault)?;
+            return self
+                .link
+                .created_vault_metadata(&vault_key_id(&self.tag, vault), &vault.encrypted_metadata)
+                .map(|meta| Some(meta.sensitive))
+                .map_err(Into::into);
+        }
+        Ok(sensitive_mark(names, &vault.id))
     }
 
     fn read_names(&mut self, sealed: Option<&str>) -> anyhow::Result<VaultNames> {
@@ -873,6 +1023,9 @@ mod tests {
                 version: 1,
                 sync_cursor: 1,
                 account_key_id: None,
+                wrapping: Default::default(),
+                account_encryption: None,
+                creator_registry: None,
             },
             vk,
         )
@@ -889,6 +1042,9 @@ mod tests {
             version: 1,
             sync_cursor: 1,
             account_key_id: None,
+            wrapping: Default::default(),
+            account_encryption: None,
+            creator_registry: None,
         };
         let long = "x".repeat(128);
         let a = vault_key_id("0123456789ab", &cv(&long, 1, 1));
@@ -922,6 +1078,8 @@ mod tests {
                 key_epoch: 1,
                 version: 1,
                 metadata: None,
+                public_wrap: None,
+                creator_checkpoint: None,
             },
         );
         let link = Link::new(
@@ -960,6 +1118,8 @@ mod tests {
                 key_epoch: 1,
                 version: 1,
                 metadata: None,
+                public_wrap: None,
+                creator_checkpoint: None,
             },
         );
         // 名前の一覧を引きに行けば、ブリッジが無いので起動に失敗する。

@@ -10,7 +10,7 @@
  * Master Key とマスターパスワードは、どちらにも置かない。どちらの保存場所も、書く前に
  * `setAccessLevel` で `TRUSTED_CONTEXTS`（拡張のページと service worker）に絞る。
  */
-import type { KdfParams, MasterKdf } from "@web/api/client";
+import { isAccountEncryptionState, type AccountEncryptionState, type CreatorRegistry, type CreatorRegistryPin, type KdfParams, type MasterKdf } from "@web/api/client";
 
 /** `chrome.storage` の保存場所のうち、使う操作だけ（テストでは差し替える）。 */
 export type StorageArea = {
@@ -57,6 +57,9 @@ export type StoredAccount = {
    * ログインした）まだ移していない。
    */
   accountId?: string | null;
+  /** 通常セッションで取得した公開鍵と封印済み秘密鍵。スコープ付きセッションの再解錠で使う。 */
+  accountEncryption?: AccountEncryptionState;
+  creatorRegistry?: CreatorRegistry;
   /**
    * 解錠のときに見た今の Account Key の ID と、作り直し（ADR 0019）の保留の Account Key の ID（鍵の階層の版 2）。
    * 次に見た状態で使われなくなっていたら、`retiredAccountKeyIds` に移す。
@@ -73,8 +76,9 @@ export type StoredAccount = {
 /** `chrome.storage.session` の `unlock`（拡張だけで解錠した形）。 */
 export type StoredUnlock = {
   mode: "standalone";
+  creatorPin?: CreatorRegistryPin;
   /** Vault の ID → Vault Key（32 バイトを数の配列で）と、その鍵の世代。 */
-  vaultKeys: Record<string, { key: number[]; keyEpoch: number }>;
+  vaultKeys: Record<string, { key: number[]; keyEpoch: number; publicWrap?: string }>;
 };
 
 export type StoredSettings = {
@@ -227,6 +231,7 @@ export function parseAccount(value: unknown): StoredAccount | null {
     return null;
   }
   if (a.accountId !== undefined && a.accountId !== null && (typeof a.accountId !== "string" || a.accountId === "")) return null;
+  if (a.accountEncryption !== undefined && !isAccountEncryptionState(a.accountEncryption)) return null;
   for (const key of ["accountKeyId", "pendingAccountKeyId"] as const) {
     if (a[key] !== undefined && a[key] !== null && typeof a[key] !== "string") return null;
   }
@@ -243,6 +248,7 @@ export function parseUnlock(value: unknown): StoredUnlock | null {
   if (!isObject(value) || value.mode !== "standalone" || !isObject(value.vaultKeys)) return null;
   for (const entry of Object.values(value.vaultKeys)) {
     if (!isObject(entry) || !isByteArray(entry.key, 32) || !Number.isSafeInteger(entry.keyEpoch)) return null;
+    if (entry.publicWrap !== undefined && typeof entry.publicWrap !== "string") return null;
   }
   return value as unknown as StoredUnlock;
 }

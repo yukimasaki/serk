@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
-import { WEB_MARKERS_KEY } from "../vault/accountRecords";
+import { ACCOUNT_CHANGED, WEB_MARKERS_KEY } from "../vault/accountRecords";
 import { generate_key_id, KdfFirstStage, parse_recovery_key, parse_secret_key } from "../wasm";
 import { RecoveryFlow } from "./RecoveryFlow";
 
@@ -91,10 +91,8 @@ function enterPassword() {
   fireEvent.click(screen.getByRole("button", { name: "再設定" }));
 }
 
-it("確定後にログインをキャンセルしても、再設定済みと表示する", async () => {
-  const fixture = recoveryFixture();
-  localStorage.setItem(WEB_MARKERS_KEY, JSON.stringify({ v: 1, ids: ["different-account"], pairs: {} }));
-  const fetchMock = vi.fn(async (path: string) => {
+function recoveryFetch(fixture: ReturnType<typeof recoveryFixture>) {
+  return vi.fn(async (path: string) => {
     if (path.endsWith("/start")) return Response.json(fixture);
     if (path.endsWith("/complete")) {
       return Response.json({ master_key_generation: 3, session: { access_token: "access", refresh_token: "refresh" } });
@@ -104,6 +102,28 @@ it("確定後にログインをキャンセルしても、再設定済みと表�
     }
     return new Response(null, { status: 204 });
   });
+}
+
+it("再設定のあと、このブラウザで初めてのアカウントは確かめずに続ける", async () => {
+  const fixture = recoveryFixture();
+  localStorage.setItem(WEB_MARKERS_KEY, JSON.stringify({ v: 1, ids: ["different-account"], pairs: {} }));
+  const fetchMock = recoveryFetch(fixture);
+  vi.stubGlobal("fetch", fetchMock);
+  render(<RecoveryFlow api={new ApiClient()} onBack={vi.fn()} onRecovered={vi.fn()} />);
+  enterKeys();
+  fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+  await screen.findByRole("heading", { name: "マスターパスワードを再設定" });
+  enterPassword();
+  await screen.findByRole("heading", { name: "マスターパスワードを再設定しました" });
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  // 確かめで止まらず、アカウントの鍵の状態を読みに進んだ。
+  expect(fetchMock.mock.calls.some(([path]) => path.includes("/account/master-kdf"))).toBe(true);
+});
+
+it("再設定のあと、前と違うアカウントなら同期せずに止め、［この端末から削除］を出す", async () => {
+  const fixture = recoveryFixture();
+  localStorage.setItem(WEB_MARKERS_KEY, JSON.stringify({ v: 1, ids: ["previous"], pairs: { "recovery@example.com": "previous" } }));
+  const fetchMock = recoveryFetch(fixture);
   vi.stubGlobal("fetch", fetchMock);
   const api = new ApiClient();
   render(<RecoveryFlow api={api} onBack={vi.fn()} onRecovered={vi.fn()} />);
@@ -112,14 +132,16 @@ it("確定後にログインをキャンセルしても、再設定済みと表�
   await screen.findByRole("heading", { name: "マスターパスワードを再設定" });
   enterPassword();
 
-  expect(await screen.findByRole("alertdialog")).toHaveAccessibleName(
-    "マスターパスワードを再設定しました。このブラウザで初めてのアカウントです。続けますか？",
-  );
-  expect(screen.getByRole("button", { name: "ログインして同期" })).toBeEnabled();
-  fireEvent.click(screen.getByRole("button", { name: "ログインをキャンセル" }));
   await screen.findByRole("heading", { name: "マスターパスワードを再設定しました" });
+  const alert = screen.getByText(ACCOUNT_CHANGED).closest('[role="alert"]') as HTMLElement;
+  expect(alert).toHaveTextContent("recovery@example.com");
   expect(api.signedIn).toBe(false);
   expect(fetchMock.mock.calls.some(([path]) => path.includes("/sync"))).toBe(false);
+
+  fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+  await vi.waitFor(() => expect(screen.queryByText(ACCOUNT_CHANGED)).not.toBeInTheDocument());
+  expect(localStorage.getItem(WEB_MARKERS_KEY)).not.toContain("previous");
+  expect(screen.getByRole("button", { name: "ログインに戻る" })).toBeEnabled();
 });
 
 it("確定時に復旧コードが無効になったら、復旧キーの入力からやり直す", async () => {

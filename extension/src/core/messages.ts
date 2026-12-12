@@ -7,8 +7,6 @@
  * content script にだけ渡す（`core/autofill`）。
  */
 
-import type { AccountConfirmation } from "@web/vault/accountRecords";
-
 export type LoginRequest = {
   type: "login";
   serverUrl: string;
@@ -34,8 +32,8 @@ export type Request =
   /** 承認を待つのをやめる。 */
   | { type: "cancelApproval" }
   | { type: "cancelSelect" }
-  /** 同期を始める前の確かめ（ADR 0016 の 3-3、`View.accountConfirm`）に答える。 */
-  | { type: "confirmAccount"; answer: boolean }
+  /** 前と違うアカウントで止めたとき（`View.accountChanged`）、前のアカウントの記録をこの拡張から消す。 */
+  | { type: "forgetChangedAccount"; previousId: string }
   | { type: "unlock"; password: string; secretKey: string | null }
   /** 常駐エージェント（Windows Hello）でロックを解除する（ADR 0014 の 6）。 */
   | { type: "unlockAgent" }
@@ -43,6 +41,7 @@ export type Request =
   | { type: "sync" }
   | { type: "logout" }
   | { type: "setAutoLock"; minutes: number }
+  | { type: "trustCreatorCheckpoint"; contents: string }
   /** タブの候補を求める（ポップアップを開いたとき）。 */
   | { type: "candidates"; tabId: number }
   /** 選んだ候補の値を入れる（アイテムの設定によって、送る）。 */
@@ -123,8 +122,12 @@ export type View = {
    * 見比べてもらう（#135）。求めていなければ `null`。
    */
   agentFingerprint: string | null;
-  /** 同期を始める前の確かめ（ADR 0016 の 3-3）を待っていれば、その種類と問い。 */
-  accountConfirm: { kind: AccountConfirmation; title: string } | null;
+  /**
+   * 前にログインしたアカウントと違うので、ログインを止めた（ADR 0016 の 3-3 の `changed`）。そのメールアドレス。
+   * `previousId` は削除の対象の前の `account_id`。ポップアップは文と［この端末から削除］（`forgetChangedAccount`）を
+   * 出し、押したときにこの ID を付けて送る（ほかのポップアップで対象が変わっていたら、service worker は消さない）。
+   */
+  accountChanged: { email: string; previousId: string } | null;
 };
 
 export type Response =
@@ -159,6 +162,9 @@ export function parseRequest(value: unknown): Request | null {
     case "sync":
     case "logout":
       return { type: r.type };
+    case "forgetChangedAccount":
+      if (!str(r.previousId)) return null;
+      return { type: "forgetChangedAccount", previousId: r.previousId as string };
     case "login":
       if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
       if (typeof r.storeSecretKey !== "boolean" || typeof r.reselect !== "boolean") return null;
@@ -169,15 +175,15 @@ export function parseRequest(value: unknown): Request | null {
     case "recoveryLogin":
       if (!str(r.code)) return null;
       return { type: "recoveryLogin", code: r.code as string };
-    case "confirmAccount":
-      if (typeof r.answer !== "boolean") return null;
-      return { type: "confirmAccount", answer: r.answer };
     case "select":
       if (!Array.isArray(r.vaultIds) || !r.vaultIds.every(str)) return null;
       return { type: "select", vaultIds: r.vaultIds as string[] };
     case "unlock":
       if (!str(r.password) || !strOrNull(r.secretKey)) return null;
       return { type: "unlock", password: r.password as string, secretKey: r.secretKey as string | null };
+    case "trustCreatorCheckpoint":
+      if (typeof r.contents !== "string" || r.contents.length > 4096) return null;
+      return { type: "trustCreatorCheckpoint", contents: r.contents };
     case "setAutoLock":
       if (typeof r.minutes !== "number") return null;
       return { type: "setAutoLock", minutes: r.minutes };

@@ -300,6 +300,9 @@ mod tests {
                     version: 1,
                     sync_cursor: 1,
                     account_key_id: None,
+                    wrapping: Default::default(),
+                    account_encryption: None,
+                    creator_registry: None,
                 },
             );
         }

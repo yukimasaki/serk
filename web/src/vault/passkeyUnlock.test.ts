@@ -88,19 +88,25 @@ const posts = (path: string) => server.requests.filter((r) => r.method === "POST
 
 describe("パスキーの PRF で開く", () => {
   it("有効にしたパスキーだけでログインし、Vault を開く。PRF の値はサーバに送らず、使ったら 0 で埋める", async () => {
+    server.accountApi = true;
     const { secretKey, session, vaultId, itemId } = await v2Session();
     expect(session.hasAccountKey).toBe(true);
     await session.enablePasskeyUnlock(1, secretKey, null);
-    const put = server.requests.find((r) => r.method === "PUT")!.body as Record<string, unknown>;
+    const put = server.requests.find((r) => r.method === "PUT" && r.path.endsWith("/prf"))!.body as Record<string, unknown>;
     expect(put.account_key_id).toBe(server.user(EMAIL).accountKeyId);
     expect(server.prfWraps.get(EMAIL)?.credentialId).toBe(toBase64Url(CREDENTIAL_ID));
     await session.logout();
+    server.accountEncryption.delete(EMAIL);
 
     const ask = vi.fn(async () => secretKey);
     const unlocked = await VaultSession.loginWithPasskey(new ApiClient(), ask);
     expect(ask).toHaveBeenCalledWith(EMAIL);
     expect(unlocked.isPasskeySession).toBe(true);
     expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
+    const key = server.accountEncryption.get(EMAIL)?.key;
+    expect(key).toMatchObject({ account_key_id: server.user(EMAIL).accountKeyId, generation: 1 });
+    const keyPut = server.requests.filter((r) => r.method === "PUT" && r.path.endsWith("/account/encryption-key")).at(-1);
+    expect(keyPut?.body).toEqual({ key });
 
     // PRF の値（0x09 の並び）も PRF を表す鍵も、どの本文にも入らない。
     const prfText = toBase64Url(new Uint8Array(32).fill(9));

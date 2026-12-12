@@ -9,6 +9,7 @@
  *   state       state-layer, focus-ring
  */
 @import "./m3e.generated.css";
+@import "./fonts.css";
 
 /* ---------- shape ---------- */
 
@@ -119,12 +120,6 @@
 /* ---------- Tailwind theme ---------- */
 
 @theme inline {
-  /* serk：本文は M PLUS 1、値（トークン・ホスト名・日付）は M PLUS Code Latin（どちらも同梱、SIL OFL 1.1） */
-  --font-sans: "M PLUS 1 Variable", system-ui, sans-serif;
-  --font-heading: var(--font-sans);
-  --font-mono:
-    "M PLUS Code Latin Variable", "M PLUS 1 Variable", ui-monospace, monospace;
-
   /* serk：高機密の Vault の印と警告（琥珀の固定の色） */
   --color-sensitive-container: var(--serk-color-sensitive-container);
   --color-on-sensitive-container: var(--serk-color-on-sensitive-container);
