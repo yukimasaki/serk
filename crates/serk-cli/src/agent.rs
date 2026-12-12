@@ -307,6 +307,8 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     key_prefix: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    key_ids: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     declared_caller: Option<DeclaredCaller>,
     #[serde(skip_serializing_if = "Option::is_none")]
     intent: Option<String>,
@@ -386,6 +388,7 @@ impl<'a> Req<'a> {
             envelope: None,
             plaintext: None,
             key_prefix: None,
+            key_ids: None,
             declared_caller: None,
             intent: None,
             grant_secs: None,
@@ -853,6 +856,17 @@ impl Link {
         self.roundtrip(req).map(drop)
     }
 
+    /// 解錠中のエージェントが、指定した Vault Key のすべてを保持しているか確認する。
+    pub(crate) fn check_keys(&mut self, key_ids: &[String]) -> Result<bool, AgentError> {
+        #[derive(Deserialize)]
+        struct Checked {
+            available: bool,
+        }
+        let mut req = Req::new("check_keys");
+        req.key_ids = Some(key_ids);
+        self.typed::<Checked>(req).map(|checked| checked.available)
+    }
+
     /// `prefix`（`<識別子>:`）で始まる鍵を、エージェントのメモリと保存ファイル（`keys.json`）から
     /// 消させる。解錠中で高機密の Vault の鍵を含むときは、エージェントが承認を求める。
     pub fn forget_keys(&mut self, prefix: &str) -> Result<Forgotten, AgentError> {
@@ -1056,6 +1070,7 @@ fn unsupported(e: AgentError, cmd: &str) -> AgentError {
             ref message,
         } if code == "bad_request" && message.contains("unknown command") => match cmd {
             "forget_keys" => AgentError::Unsupported("預けた鍵の削除"),
+            "check_keys" => AgentError::Unsupported("預けた鍵の確認"),
             "set_policy_from_marks" => AgentError::Unsupported("高機密の印の反映"),
             _ => AgentError::Unsupported("この要求"),
         },

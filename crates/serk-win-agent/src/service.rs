@@ -540,6 +540,10 @@ impl<P: Platform> Service<P> {
                 self.creator_enrollment(id, &account_id, &nonce, proof)
             }
             Command::Status => self.status(id),
+            Command::CheckKeys { key_ids } => match self.core().check_keys(self.now(), &key_ids) {
+                Ok(available) => Response::ok(id, json!({"available": available})),
+                Err(e) => engine_err(id, &e),
+            },
             Command::Unlock => self.unlock(id, proof),
             Command::Lock => {
                 // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
@@ -2386,6 +2390,31 @@ mod tests {
             r#"{{"v":1,"cmd":"decrypt","key_id":"dev-key","item_id":"db","revision":1,"envelope":"{env}"}}"#
         ));
         assert_eq!(v["ok"], true);
+    }
+
+    #[test]
+    fn check_keys_reports_only_whether_the_requested_keys_are_available() {
+        let f = Fixture::new();
+        let query = r#"{"v":1,"cmd":"check_keys","key_ids":["account:dev-key"]}"#;
+        assert_eq!(code(&f.call(query)), "locked");
+
+        let other = generate_unlock_key().unwrap();
+        let mut file = SealedFile::default();
+        file.keys.insert(
+            "other:dev-key".into(),
+            seal(&other, "other:dev-key", "dev", &[1u8; 32]).unwrap(),
+        );
+        f.mock.st().sealed = Some(file);
+        let unlocked = f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        assert_eq!(unlocked["result"]["unrestored_keys"], 1);
+        assert_eq!(f.call(query)["result"], json!({"available": false}));
+        assert_eq!(f.store("account:dev-key", "dev", false)["ok"], true);
+        assert_eq!(f.call(query)["result"], json!({"available": true}));
+
+        let both =
+            f.call(r#"{"v":1,"cmd":"check_keys","key_ids":["account:dev-key","other:dev-key"]}"#);
+        assert_eq!(both["result"], json!({"available": false}));
+        assert!(f.prompts().is_empty());
     }
 
     #[test]

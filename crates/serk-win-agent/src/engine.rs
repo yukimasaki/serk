@@ -578,6 +578,12 @@ impl AgentCore {
             .ok_or(EngineError::Locked)
     }
 
+    /// 指定した鍵のすべてが現在の解錠セッションにあるか確認する。
+    pub fn check_keys(&mut self, now: Instant, key_ids: &[String]) -> Result<bool, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        Ok(key_ids.iter().all(|id| session.keys.contains_key(id)))
+    }
+
     /// 鍵の所属（無ければ `None`）と、確かめた時点の解錠の世代を返す。
     /// 復元できなかった鍵と同じ ID なら `KeyConflict`。
     pub fn key_lookup(
