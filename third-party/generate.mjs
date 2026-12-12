@@ -6,7 +6,6 @@
 // プロファイルは、配布物ごとに入る部品の組を表す（下の PROFILES）。
 // - Rust の crate：cargo-about（third-party/about.toml）に、配る exe ごとの依存を数えさせる
 // - npm のパッケージ：本番の依存（dependencies）だけをたどる。devDependencies は入れない
-// - 書体：@fontsource-variable/* が npm の依存なので、OFL の告知も npm のほうに入る
 // - 配布物に同梱する Microsoft のバイナリなど、手で書く告知：third-party/static/
 //
 // 許すライセンスは third-party/about.toml の accepted。一覧に無いライセンスの部品が入ると、非ゼロで終わる。
@@ -321,7 +320,7 @@ function build(profileName, accepted, problems) {
     parts.push(RULE, "", readFileSync(join(ROOT, "third-party/static", name), "utf8").trimEnd(), "");
   }
   if (rust.length > 0) parts.push("", renderSection("Rust crates", rust));
-  if (npm.length > 0) parts.push("", renderSection("npm packages (including fonts)", npm));
+  if (npm.length > 0) parts.push("", renderSection("npm packages", npm));
   return `${parts.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd()}\n`;
 }
 

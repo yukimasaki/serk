@@ -678,7 +678,7 @@ pub async fn register(
     if first != challenge.first {
         return Err(ApiError::Conflict("registration_state_changed"));
     }
-    ensure_session(&state, &mut *tx, &user, !first).await?;
+    ensure_session(&state, &mut *tx, &user, !first || user.cli_approval).await?;
     // 照らし直したあとにパスワードが変わっていれば、古いパスワードで照らした結果のまま確定しない
     // （ADR 0016 の 2-3）。最初の登録で、この版より前に始めた challenge（世代を持たない）も、やり直させる。
     // パスキーだけで始めたセッションの 2 つ目からの登録も、始めたときに照らした世代と照らす（ADR 0017 の 4）。
@@ -852,6 +852,11 @@ pub(crate) async fn revoke_sessions_of_credential(
     .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM pending_logins WHERE user_id = ? AND approved_credential_id = ?")
+        .bind(user_id)
+        .bind(credential_row_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM cli_approval_requests WHERE user_id = ? AND credential_id = ?")
         .bind(user_id)
         .bind(credential_row_id)
         .execute(&mut *tx)

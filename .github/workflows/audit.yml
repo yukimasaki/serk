@@ -48,31 +48,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust:
-    name: Rust の依存（cargo audit）
+  audit:
+    name: Rust・WebUI・Chrome 拡張の依存を監査
     runs-on: ${{ (github.event_name == 'schedule' || github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
     steps:
       - uses: actions/checkout@v4
+        id: checkout
       - uses: taiki-e/install-action@v2
+        id: cargo-audit
         with:
           tool: cargo-audit@0.23.0
-      # 既知の脆弱性（vulnerability）は失敗にする。保守されていない（unmaintained）などの警告は一覧に出すだけ
-      # self-hosted の runner には cargo が無いので、cargo のサブコマンドとしてではなく実行ファイルを直接呼ぶ
-      # （--file で Cargo.lock を読むだけなので、Rust の toolchain は要らない）
-      - name: cargo audit
+      # Cargo.lock を直接読むため、Rust の toolchain は要らない。
+      - name: Rust の依存（cargo audit）
+        if: ${{ !cancelled() && steps.cargo-audit.outcome == 'success' }}
         run: cargo-audit audit --file Cargo.lock
-
-  npm:
-    name: npm の依存（bun audit・${{ matrix.dir }}）
-    runs-on: ${{ (github.event_name == 'schedule' || github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        dir: [web, extension]
-    steps:
-      - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      # bun audit は bun.lock を読むので、bun install は要らない
-      - name: bun audit
-        run: bun scripts/bun-audit.mjs "${{ matrix.dir }}"
+        id: bun
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+      # bun audit は bun.lock を読むので、bun install は要らない。
+      - name: WebUI の依存（bun audit）
+        if: ${{ !cancelled() && steps.bun.outcome == 'success' }}
+        timeout-minutes: 15
+        run: bun scripts/bun-audit.mjs web
+      - name: Chrome 拡張の依存（bun audit）
+        if: ${{ !cancelled() && steps.bun.outcome == 'success' }}
+        timeout-minutes: 15
+        run: bun scripts/bun-audit.mjs extension

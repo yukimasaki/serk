@@ -5,7 +5,7 @@
  *   アクセストークン、ロックの期限（最後に操作した時刻）
  * - `chrome.storage.local`（ディスク）：サーバの URL・メールアドレス・鍵導出のパラメータ（秘密ではない）、
  *   Secret Key（利用者が「置かない」を選ばなければ）、拡張用のセッションのリフレッシュトークンと ID、
- *   選んだ Vault の ID、確認済みの基準、設定
+ *   選んだ Vault の ID、確認済みの基準、復旧通知、設定
  *
  * Master Key とマスターパスワードは、どちらにも置かない。どちらの保存場所も、書く前に
  * `setAccessLevel` で `TRUSTED_CONTEXTS`（拡張のページと service worker）に絞る。
@@ -129,6 +129,20 @@ export function parseRevocations(value: unknown): PendingRevocation[] {
       typeof r.addedAt === "number",
   );
 }
+/** サーバが拡張用のセッションを失効させた理由（401 `session_revoked`）。ログインし直すまで残す（ADR 0018 の 6）。 */
+export const LOCAL_REVOKED = "revoked";
+
+export type StoredRevoked = { serverUrl: string; reason: "recovery" | "password_changed"; at: number };
+
+export function parseRevoked(value: unknown): StoredRevoked | null {
+  if (typeof value !== "object" || value === null) return null;
+  const v = value as Record<string, unknown>;
+  if (typeof v.serverUrl !== "string") return null;
+  if (v.reason !== "recovery" && v.reason !== "password_changed") return null;
+  if (typeof v.at !== "number" || !Number.isSafeInteger(v.at) || v.at < 0 || v.at > 8_640_000_000_000_000) return null;
+  return { serverUrl: v.serverUrl, reason: v.reason, at: v.at };
+}
+
 export const SESSION_UNLOCK = "unlock";
 export const SESSION_ACCESS_TOKEN = "accessToken";
 /** 最後に操作した時刻（ミリ秒）。ロックの期限は、これと設定の分数で決める。 */
@@ -145,6 +159,28 @@ export function knownKey(serverUrl: string, email: string): string {
 /** 確認済みの基準を置くキー（サーバと `account_id` ごと。`account_id` は base64url なので `@` を含まない）。 */
 export function accountKnownKey(serverUrl: string, accountId: string): string {
   return `known:${serverUrl}|${accountId}`;
+}
+
+/** 復旧キーでの再設定の通知を、サーバとアカウントごとに保存するキー。 */
+export function recoveryNoticeKey(serverUrl: string, accountId: string): string {
+  return `recoveryNotice:${serverUrl}|${accountId}`;
+}
+
+export type StoredRecoveryNotice = {
+  at: number;
+  device: string | null;
+  acknowledged: boolean;
+};
+
+export function parseRecoveryNotice(value: unknown): StoredRecoveryNotice | null {
+  // 旧版が「表示した時刻」として保存した数値は、既読操作がないので再表示する。
+  const saved = typeof value === "number" ? { at: value, device: null, acknowledged: false } : value;
+  if (!isObject(saved)) return null;
+  const { at, device, acknowledged } = saved;
+  if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0 || at > 8_640_000_000_000_000) return null;
+  if (device !== null && typeof device !== "string") return null;
+  if (typeof acknowledged !== "boolean") return null;
+  return { at, device, acknowledged };
 }
 
 /** アカウントの印（`account_id` の一覧と、メールアドレスごとの `account_id`）を置くキー（サーバごと）。 */

@@ -11,8 +11,6 @@
 @source not "../**/*.test.{ts,tsx}";
 @source not "../test";
 @source not "../approval";
-@import "@fontsource-variable/m-plus-1";
-@import "@fontsource-variable/m-plus-code-latin";
 @import "./m3e.css";
 
 @layer base {

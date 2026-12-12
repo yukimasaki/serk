@@ -21,8 +21,6 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
-    // 書体のファイルは小さくても CSS に埋め込まない。埋め込むと、その字を使わない画面でも毎回 CSS と一緒に読み込む
-    assetsInlineLimit: (file) => (/\.woff2?$/.test(file) ? false : undefined),
   },
   test: {
     environment: "jsdom",

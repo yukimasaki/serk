@@ -6,6 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -23,6 +26,8 @@ use serk_server::config::{Argon2Cost, Settings};
 use serk_server::{AppState, db, router};
 use sqlx::SqlitePool;
 use tower::ServiceExt as _;
+use tracing::instrument::WithSubscriber as _;
+use tracing_subscriber::prelude::*;
 
 /// テストの目標（テスト用の範囲に収まる小さなコスト）。
 const TARGET: Argon2Cost = Argon2Cost {
@@ -673,6 +678,37 @@ async fn get_account_returns_a_stable_account_id() {
 }
 
 #[tokio::test]
+async fn get_account_does_not_log_an_error_on_success() {
+    struct CaptureError(Arc<AtomicBool>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureError {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, None).await;
+    let client = Client::new("account@example.com");
+    register(&app, &client, None).await;
+    let token = login(&app, &client).await;
+    let logged_error = Arc::new(AtomicBool::new(false));
+    let subscriber = tracing_subscriber::registry().with(CaptureError(logged_error.clone()));
+    let response = app
+        .call(Method::GET, "/api/v1/account", Some(&token), None)
+        .with_subscriber(subscriber)
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(!logged_error.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
 async fn user_ids_are_not_reused_after_deletion() {
     let pool = db::connect_in_memory().await.unwrap();
     let app = start(&pool, None).await;
@@ -872,7 +908,8 @@ fn owned_rows(table: &str) -> Option<&'static str> {
         | "second_factor_failures"
         | "webauthn_challenges"
         | "recovery_attempts"
-        | "pending_logins" => "user_id = ?",
+        | "pending_logins"
+        | "cli_approval_requests" => "user_id = ?",
         "used_refresh_tokens" | "sync_continuations" | "session_vault_scopes" => BY_SESSION,
         "item_revisions" => "item_pk IN (SELECT pk FROM items WHERE user_id = ?)",
         // そのメールアドレスに宛てた未使用の招待（`users` を参照しないので、削除で消す。ADR 0016 の 5-1）。
@@ -944,6 +981,12 @@ async fn seed_every_table(pool: &SqlitePool, email: &str, base: i64) {
         "INSERT INTO pending_logins (id, user_id, poll_secret_hash, user_code_hash, created_at,
                                      expires_at)
          VALUES (hex(randomblob(8)), ?1, randomblob(32), randomblob(32), 0, 9999999999999)",
+        "INSERT INTO cli_approval_requests
+             (id, user_id, credential_id, auth_epoch, poll_secret_hash, user_code_hash,
+              expected_email_hash, device_name, created_at, expires_at)
+         SELECT hex(randomblob(8)), user_id, id, 0, randomblob(32), randomblob(32),
+                randomblob(32), 'test CLI', 0, 9999999999999
+         FROM webauthn_credentials WHERE user_id = ?1",
         "INSERT INTO recovery_attempts (id, user_id, secret_hash, recovery_key_id, account_key_id,
                                          auth_epoch, second_factor_required, device_name,
                                          created_at, expires_at)

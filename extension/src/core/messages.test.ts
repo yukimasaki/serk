@@ -23,6 +23,7 @@ describe("isTrustedSender", () => {
 describe("parseRequest", () => {
   it("形の違う要求は断る", () => {
     expect(parseRequest(null)).toBeNull();
+    expect(parseRequest({ type: "acknowledgeRecoveryNotice", id: 1 })).toBeNull();
     expect(parseRequest({ type: "unknown" })).toBeNull();
     expect(parseRequest({ type: "select", vaultIds: [1] })).toBeNull();
     expect(parseRequest({ type: "unlock", password: 1, secretKey: null })).toBeNull();
@@ -32,6 +33,8 @@ describe("parseRequest", () => {
 
   it("要求の形を保つ（余計なフィールドは落とす）", () => {
     expect(parseRequest({ type: "lock", extra: 1 })).toEqual({ type: "lock" });
+    expect(parseRequest({ type: "acknowledgeRecoveryNotice", id: "event", extra: true }))
+      .toEqual({ type: "acknowledgeRecoveryNotice", id: "event" });
     expect(parseRequest({ type: "select", vaultIds: ["a"] })).toEqual({ type: "select", vaultIds: ["a"] });
     expect(parseRequest({ type: "unlock", password: "p", secretKey: null })).toEqual({ type: "unlock", password: "p", secretKey: null });
   });
