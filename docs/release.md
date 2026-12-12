@@ -10,7 +10,7 @@
 |---|---|---|---|
 | MSI・`serk-setup.exe` | `windows` | インストール先（`Program Files\serk\THIRD-PARTY-NOTICES.txt`） | `serk-win-agent`（feature `webview-ui`）と `serk-win-setup` の crate（Windows の target）、承認の画面の npm のパッケージ、WebView2 SDK（`third-party/static/webview2.txt`） |
 | WSL の CLI（tar.gz） | `linux-cli` | tar.gz の中 | `serk-cli`（Linux）と、同梱する `serk-wsl-bridge.exe` の crate |
-| `serk-server` に埋め込む WebUI | `server` | `/THIRD-PARTY-NOTICES.txt`（設定の「第三者ライセンス」から開く） | `serk-server` の crate、`serk-wasm`、`web` の npm のパッケージ（書体を含む） |
+| `serk-server` に埋め込む WebUI | `server` | `/THIRD-PARTY-NOTICES.txt`（設定の「第三者ライセンス」から開く） | `serk-server` の crate、`serk-wasm`、`web` の npm のパッケージ |
 | Chrome 拡張 | `extension` | 拡張のフォルダ・zip の直下 | `serk-wasm`、`extension` と `web` の npm のパッケージ |
 
 - Rust の crate は `cargo-about`（`third-party/about.toml`）で数える。開発用・ビルド用の依存と、配布物の target に入らない依存は数えない

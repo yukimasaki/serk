@@ -9,9 +9,11 @@ import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
 import { AccountKeyRow } from "./AccountKeyRotation";
 import { AccountRows, DeleteAccountRow } from "./AccountSettings";
 import { printAccountKit } from "./accountKit";
+import { RecoveryKeySettings } from "./RecoveryKeySettings";
 import { PrintCancelledError } from "./EmergencyKit";
 import { PaneTopBar } from "./ItemDetail";
 import { PasskeySettings } from "./PasskeySettings";
+import { SessionSettings } from "./SessionSettings";
 
 function minutesLabel(m: number): string {
   return m % 60 === 0 ? `${m / 60} 時間` : `${m} 分`;
@@ -65,6 +67,8 @@ export function SettingsPanel({
   onRelogin,
   focusPasskeys = false,
   focusDelete = false,
+  focusRecovery = false,
+  onRecoveryFocused,
   accountExit,
 }: {
   session: VaultSession;
@@ -75,6 +79,8 @@ export function SettingsPanel({
   focusPasskeys?: boolean;
   /** アカウントの削除を開いて送る（削除のために復旧コードでログインし直した直後）。 */
   focusDelete?: boolean;
+  focusRecovery?: boolean;
+  onRecoveryFocused?: () => void;
   accountExit?: AccountExit;
 }) {
   const settings = useSettings();
@@ -147,6 +153,13 @@ export function SettingsPanel({
           onPasskeyStepChange={setPasskeyStep}
         />
         <EmergencyKitRow session={session} />
+        <RecoveryKeySettings
+          session={session}
+          refresh={passkeysVersion}
+          focus={focusRecovery}
+          onFocused={onRecoveryFocused}
+          onRelogin={onRelogin}
+        />
         <DeviceAccountRow />
         {!passkeyStep && (
           <PasskeySettings
@@ -157,6 +170,7 @@ export function SettingsPanel({
             focus={focusPasskeys}
           />
         )}
+        <SessionSettings api={session.api} />
         <SettingsRow label="ライセンス">
           {/* ビルドのときに third-party/generate.mjs が public/ に作る（無いビルドでは開けない） */}
           <a

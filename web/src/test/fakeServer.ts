@@ -54,6 +54,9 @@ type User = {
   /** Account Key の作り直し（ADR 0019）の保留の Account Key（作り直しの途中でなければ `null`）。 */
   pendingAccountKeyId?: string | null;
   pendingWrappedAccountKey?: string | null;
+  /** `GET /account` の `recovery_used_at`・`recovery_used_device`（ADR 0018 の 6）。 */
+  recoveryUsedAt?: number | null;
+  recoveryUsedDevice?: string | null;
 };
 
 const sameCost = (a: KdfCost | null, b: KdfCost | null) =>
@@ -111,6 +114,8 @@ export class FakeServer {
   prfWraps = new Map<string, { credentialId: string; wrapped: string; accountKeyId: string }>();
   /** パスキーだけのログイン（`SERK_PASSKEY_UNLOCK`）を受け付けるか。 */
   passkeyUnlock = true;
+  /** パスキーだけのログインで、ラップの無いパスキー（ロック解除が無効）として 403 `prf_not_enabled` を返す。 */
+  prfNotEnabled = false;
   private pendingLogins = new Map<string, { email: string; secret: string; approved: boolean }>();
   /** 承認の画面の origin（`SERK_PUBLIC_URL`）。 */
   publicUrl = "http://localhost";
@@ -166,7 +171,16 @@ export class FakeServer {
   requests: { method: string; path: string; headers: Record<string, string>; body: unknown }[] = [];
   private tokenCounter = 0;
   /** セッション（ID ごと）。`scope` は拡張用のセッションの範囲の Vault の ID（普通のセッションは `null`）。 */
-  sessions = new Map<string, { email: string; scope: string[] | null; revoked: boolean }>();
+  sessions = new Map<
+    string,
+    {
+      email: string;
+      scope: string[] | null;
+      revoked: boolean;
+      /** 理由を付けた失効（401 `session_revoked` を返す。ADR 0018 の 6）。 */
+      revokedReason?: { reason: "recovery" | "password_changed"; at: number };
+    }
+  >();
   /** トークン → セッションの ID。 */
   private tokenSession = new Map<string, string>();
   private sessionCounter = 0;
@@ -375,6 +389,7 @@ export class FakeServer {
       if (!this.passkeyUnlock) return json(503, { error: "passkey_unlock_disabled" });
       const credential = (b.credential ?? {}) as Record<string, unknown>;
       if (JSON.stringify(credential).includes('"prf"')) return json(400, { error: "invalid_json" });
+      if (this.prfNotEnabled) return json(403, { error: "prf_not_enabled" });
       const entry = [...this.prfWraps.entries()].find(([, w]) => w.credentialId === credential.rawId);
       if (!entry) return json(401, { error: "unauthorized" });
       const [email, wrap] = entry;
@@ -411,7 +426,9 @@ export class FakeServer {
       }
       if (this.refresh.get(token) !== true) return json(401, { error: "unauthorized" });
       const sessionId = this.tokenSession.get(token)!;
-      if (this.sessions.get(sessionId)?.revoked) return json(401, { error: "unauthorized" });
+      const refreshed = this.sessions.get(sessionId);
+      if (refreshed?.revokedReason) return json(401, { error: "session_revoked", ...refreshed.revokedReason });
+      if (refreshed?.revoked) return json(401, { error: "unauthorized" });
       this.refresh.set(token, false);
       this.access.clear();
       // リフレッシュでは同じセッションの行を更新するので、範囲は変わらない。
@@ -421,6 +438,7 @@ export class FakeServer {
     const auth = headers.Authorization?.replace(/^Bearer /, "");
     if (!auth || !this.access.has(auth)) return json(401, { error: "unauthorized" });
     const session = this.sessions.get(this.tokenSession.get(auth)!)!;
+    if (session.revokedReason) return json(401, { error: "session_revoked", ...session.revokedReason });
     if (session.revoked) return json(401, { error: "unauthorized" });
     const user = this.user(this.tokenOwner.get(auth)!);
 
@@ -533,6 +551,8 @@ export class FakeServer {
           email: user.email,
           master_key_generation: user.masterGeneration,
           passkeys: this.recoveryCodes.has(user.email) ? 1 : 0,
+          recovery_used_at: user.recoveryUsedAt ?? null,
+          recovery_used_device: user.recoveryUsedDevice ?? null,
         });
       }
       const sessionId = this.tokenSession.get(auth)!;

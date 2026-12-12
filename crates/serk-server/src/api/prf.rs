@@ -85,7 +85,7 @@ pub(crate) async fn reauthenticate_passkey_session(
     user: &AuthUser,
     current_auth_key: Option<&Zeroizing<String>>,
 ) -> ApiResult<Option<i64>> {
-    if !is_passkey_session(state, user).await? {
+    if !user.cli_approval && !is_passkey_session(state, user).await? {
         return Ok(None);
     }
     let key = current_auth_key.ok_or(ApiError::Forbidden("reauthentication_required"))?;
@@ -543,8 +543,8 @@ pub async fn unlock(
         return Err(ApiError::Unauthorized);
     }
     // パスキーは確かめられた（失敗ではない）。
-    release_lookup(&state, &credential_key, credential_window).await?;
-    release_lookup(&state, UNLOCK_FAILURES_KEY, global_window).await?;
+    release_lookup(&state.pool, &credential_key, credential_window).await?;
+    release_lookup(&state.pool, UNLOCK_FAILURES_KEY, global_window).await?;
     let (Some(prf_wrapped), Some(prf_key_id), Some(prf_enabled_at)) = (
         found.prf_wrapped_account_key,
         found.prf_account_key_id,
@@ -599,7 +599,7 @@ pub async fn unlock(
     .bind(found.user_id)
     .fetch_one(&mut *tx)
     .await?;
-    let public_id = public_id.ok_or(ApiError::internal("public_id がありません"))?;
+    let public_id = public_id.ok_or_else(|| ApiError::internal("public_id がありません"))?;
     tx.commit().await?;
     Ok(SecretJsonResponse(UnlockResponse {
         tokens,

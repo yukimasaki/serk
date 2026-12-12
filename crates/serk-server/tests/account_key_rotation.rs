@@ -2034,7 +2034,7 @@ async fn recovery_requires_passkey_or_code_and_consumes_code_only_at_completion(
 }
 
 #[tokio::test]
-async fn recovery_migration_preserves_existing_sessions_and_their_children() {
+async fn session_migrations_preserve_existing_sessions_and_their_children() {
     let pool = empty_pool().await;
     migrate_up_to(&pool, 14).await;
     let user_id = insert_user(&pool, "existing@example.com").await;
@@ -2100,6 +2100,36 @@ async fn recovery_migration_preserves_existing_sessions_and_their_children() {
             .to_string()
             .contains("second_factor_required")
     );
+
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = 1, revoked_reason = 'password_changed' WHERE id = 's'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    migrate_up_to(&pool, 17).await;
+    // セッションの再作成を含む CLI 承認の migration まで適用できたことを確認する。
+    let requests: i64 = sqlx::query_scalar("SELECT count(*) FROM cli_approval_requests")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(requests, 0);
+    for statement in [
+        "SELECT count(*) FROM sessions WHERE id = 's' AND kind = 'full' AND login_method = 'auth_key' AND revoked_reason = 'password_changed' AND revoked_at = 1",
+        "SELECT count(*) FROM used_refresh_tokens WHERE session_id = 's'",
+        "SELECT count(*) FROM sync_continuations WHERE session_id = 's'",
+        "SELECT count(*) FROM session_vault_scopes WHERE session_id = 's'",
+        "SELECT count(*) FROM webauthn_challenges WHERE session_id = 's'",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(statement))
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "{statement}",
+        );
+    }
 }
 
 #[tokio::test]

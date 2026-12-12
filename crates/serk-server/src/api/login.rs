@@ -50,7 +50,7 @@ fn ttl_ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
-fn user_code_hash(normalized: &str) -> Vec<u8> {
+pub(crate) fn user_code_hash(normalized: &str) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(b"serk-user-code-v1\0");
     hasher.update(normalized.as_bytes());
@@ -693,8 +693,8 @@ pub(crate) async fn reserve_window(
 }
 
 /// 見つかった照会の枠を返す。枠を取った窓がまだ続いているときだけ減らす（次の窓の失敗を減らさない）。
-pub(crate) async fn release_lookup(
-    state: &AppState,
+pub(crate) async fn release_lookup<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     key: &str,
     window_start: i64,
 ) -> ApiResult<()> {
@@ -703,7 +703,7 @@ pub(crate) async fn release_lookup(
     )
     .bind(key)
     .bind(window_start)
-    .execute(&state.pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -750,7 +750,7 @@ async fn pending_for_lookup(
         Err(err) => {
             // サーバ全体の枠で断った。照会していないので、送り元の枠は返す。
             if let (Some(key), Some(w)) = (&per_source, source_window) {
-                release_lookup(state, key, w).await?;
+                release_lookup(&state.pool, key, w).await?;
             }
             return Err(err);
         }
@@ -758,9 +758,9 @@ async fn pending_for_lookup(
     let pending = pending_by_code(&state.pool, code)
         .await?
         .ok_or(ApiError::NotFound)?;
-    release_lookup(state, LOOKUP_RATE_KEY, window).await?;
+    release_lookup(&state.pool, LOOKUP_RATE_KEY, window).await?;
     if let (Some(key), Some(w)) = (&per_source, source_window) {
-        release_lookup(state, key, w).await?;
+        release_lookup(&state.pool, key, w).await?;
     }
     Ok(pending)
 }
@@ -945,14 +945,20 @@ pub async fn purge_expired(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> 
     // どれも 1 分の窓）。
     sqlx::query(
         "DELETE FROM rate_limits
-         WHERE (key = ? OR key LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\') AND window_start <= ?",
+         WHERE (key = ? OR key LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\'
+                OR key LIKE ? ESCAPE '\\') AND window_start <= ?",
     )
     .bind(LOOKUP_RATE_KEY)
     .bind("approval\\_lookup:%")
     .bind("passkey\\_unlock%")
+    .bind("cli\\_approval:%")
     .bind(now.saturating_sub(LOOKUP_WINDOW_MS))
     .execute(pool)
     .await?;
+    sqlx::query("DELETE FROM cli_approval_requests WHERE expires_at <= ?")
+        .bind(now)
+        .execute(pool)
+        .await?;
     Ok(
         sqlx::query("DELETE FROM pending_logins WHERE expires_at <= ?")
             .bind(now)

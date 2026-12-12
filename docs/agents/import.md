@@ -8,7 +8,7 @@ WebUI の［インポート］からこの文書に来たときも、ここか�
 [setup.md の「最初に守ること」](setup.md#最初に守ること) と同じです。特に次の 2 つを守ってください。
 
 - 取り込み元のファイル（書き出したファイル、`.env`）と、参照を書き換えるファイルの中身を読まない。パスを `serk import` に渡すだけにする
-- 取り込み元のツールのパスワードを聞くコマンド（`bw export` など）は、利用者に自分の端末で流してもらう
+- 取り込み元のマスターパスワードを会話で聞かない。エクスポート時にアプリが本人確認を求めたら、利用者がその画面で応じる
 
 ## 1. 前提を確かめる
 
@@ -24,6 +24,7 @@ command -v serk && serk status --json
 
 - `serk` が無い、`logged_in` が `false`（ログアウトしたあとも `false`）→ [setup.md](setup.md) から進める
 - `serk status --json` が `--json` を知らないと言って失敗する → `--json` に対応する前の CLI なので、新しいリリースに上げるか、このリポジトリからビルドし直してから流し直す（[setup.md](setup.md)）
+- ログインと解錠は [#235](https://github.com/yukimasaki/serk/issues/235) を直すまで、以下の手順で利用者に依頼する
 - `session` が `false` → サーバのセッションが切れている。取り込みの書き込みが失敗するので、利用者に、自分の端末で同じサーバとメールアドレスの `serk login` を流してもらう
 - `unlocked` が `false` → 利用者に、自分の端末で `serk unlock` を流してもらう。`unlocked` が `null` なら Windows のエージェントにつながっていないので、`agent_error` を利用者に見せる
 - `server` と `email` を利用者に見せ、取り込みたい先と同じかを確かめる。WebUI の［インポート］から来たときは、1 行の指示に入っているサーバの URL と比べる。同じサーバでも、WebUI と CLI で別のアカウントにログインしていることがある
@@ -44,6 +45,8 @@ Windows Hello を使う構成で移行先を新しく作るときは、エージ
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
 2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、この節の直前にある構成別のコマンドを流す
+
+Windows の常駐サービスを使って高機密の Vault に取り込むときは、取り込み前に `serk agent set-policy --from-marks --vault <VaultのID>` を実行します。利用者が Windows Hello で承認し、CLI でポリシーの反映を確認してから取り込みます。利用者が承認しなかった場合や反映に失敗した場合は、その Vault への取り込みを保留します。 [高機密の印をポリシーに反映する手順](setup.md#7-vault-を作る)
 
 ## 3. 1Password から移す
 
@@ -68,12 +71,28 @@ serk import rewrite-refs <ファイル>… --ref-map ~/serk-import/op-refs.tsv -
 mkdir -p -m 700 ~/serk-import && chmod 700 ~/serk-import
 ```
 
-   - 利用者が 1Password CLI（`op`）を使っているなら、`op` から直接読む。書き出しのファイルを作らずに済む。serk は `op` を探し、無ければ `op.exe` を呼ぶ（WSL で Windows の `op.exe` だけを入れているとき）
-   - `op` のサインインは利用者が自分の端末で行う。エージェントは `op signin` を流さず、サインインのコマンドを代わりに入力しない。エージェントのシェルで `op` が使えるかは、サインインのしかたで決まる（1Password の文書「1Password app integration security」「Sign in manually」による）
-     - **1Password のデスクトップアプリと連携しているとき**（アプリの設定の「開発者」で「1Password CLI と連携」をオンにしている）：エージェントのシェルから `op` を呼ぶと、利用者の画面に承認（指紋、Windows Hello、OS のパスワード）が出る。承認は端末のセッションごとで、使わずに 10 分たつと切れる（長くても 12 時間）。下の 2 を流す前に、承認が出たら確かめて承認するよう利用者に伝える。Windows では、別のプロセスから流したコマンドは別に承認が要ると 1Password の文書にある。WSL から `op.exe` を呼んだときに、`op item get` のたびに承認が出るかは確かめていない。何度も出るようなら、1PUX に切り替える
-     - **`eval $(op signin)` で手でサインインしているとき**：セッションは利用者のシェルの環境変数（`OP_SESSION` で始まるもの）にあり、エージェントのシェルには引き継がれない。下の 2 は「サインインしてから」と出て止まる。そのときは、利用者に、下の 2 と 4 のコマンドを自分の端末（サインインしたシェル）で流し、出た JSON を貼ってもらう（値は出ない）。または 1PUX を使う
-     - サインインできているかは、エージェントが下の 2 を流して確かめる。止まったら、出た文を利用者に伝える
-   - `op` を使っていなければ、1Password の「データをエクスポート」で 1PUX（`.1pux`）を書き出してもらい、Bitwarden と同じく `~/serk-import` に置く（下の 4 の 2 と同じ扱い。暗号化されていない）。このときは、下のコマンドの `1password` のあとに `~/serk-import/<ファイル>.1pux` を付ける
+   - **WSL では Windows Hello を使う。** 利用者に、Windows の 1Password の設定 → 開発者 →「1Password CLI と連携」がオンになっていることを確かめてもらう。エージェントは `op.exe` を次の順で探し、下の 2・4 のコマンドに `--op "<見つけたパス>"` を付ける。見つからない場合は 1PUX に進む
+
+       ```sh
+       command -v op.exe
+       ls /mnt/c/Users/*/AppData/Local/Microsoft/WinGet/Packages/AgileBits.1Password.CLI_*/op.exe
+       ```
+
+   - WSL 以外で 1Password CLI とデスクトップアプリを連携済みなら、エージェントが下の 2・4 を流す。WSL でも同様にエージェントが実行し、承認画面が出たら利用者が内容を確認して承認する。Windows ではプロセスごとに承認が必要になる場合がある。承認が何度も出る場合は 1PUX に進む
+   - **手動サインインが必要な場合や、CLI とアプリを連携できない場合は 1PUX を使う。** 利用者が 1Password アプリの「データをエクスポート」で 1PUX（`.1pux`）を選んで保存し、保存先を伝える。エージェントが利用者の了承を得て、[4 の 2](#4-bitwardenvaultwarden-から移す) と同じ手順で `~/serk-import` に移す。2・4 のコマンドでは、`1password` の直後に移動先のファイルのパスを渡す
+   - **1PUX を使えず、利用者が手動サインインを選んだ場合**は、サインインと 2・4 の各コマンドをつないだ 1 行を作り、利用者が自分の端末で実行する。利用者から受け取るのは結果の JSON だけ。エージェントは `op signin` を実行せず、`OP_SESSION` の値も受け取らない
+     - 利用者のログインシェル（`getent passwd "$USER" | cut -d: -f7`）に合うコマンドを渡す。4 のコマンドは、3 で決めた `--map` と `--ref-map` を埋める。WSL で手動サインインする場合は、Linux 版の `op` を `--op` で指定する
+     - サインインが失敗したときに取り込みが始まらないよう、サインインの終了コードを確認する次の形を使う
+
+```sh
+# bash・zsh（WSL では各 serk コマンドに --op "$(command -v op)" を付ける）
+signin=$(op signin) && eval "$signin" && serk import 1password --list --json
+signin=$(op signin) && eval "$signin" && serk import 1password --map "Private=<Vault の ID>" --ref-map ~/serk-import/op-refs.tsv --json
+# fish（WSL では各 serk コマンドに --op (command -v op) を付ける）
+set signin (op signin) && eval $signin && serk import 1password --list --json
+set signin (op signin) && eval $signin && serk import 1password --map "Private=<Vault の ID>" --ref-map ~/serk-import/op-refs.tsv --json
+```
+
 1. serk の Vault を確かめる。`{"vaults":[{"id":…,"name":…,"items":<件数>,"sensitive":…}]}` の形で出る。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す
 
 ```sh
@@ -123,16 +142,24 @@ serk import 1password --map "Private=<Vault の ID>" --map "Engineering=<Vault �
    serk import rewrite-refs .env config.tpl --ref-map ~/serk-import/op-refs.tsv --dry-run --json
    ```
 
-   出力は次の形の JSON です（値・参照・行の中身は出ない）。`replaced` は置き換える件数、`remaining_lines` は置き換えたあとも `op://` が残る行の番号です。
+   `replaced` は置き換える件数です。`remaining_lines` は `op://` が残る行の番号です。`remaining_details` には行番号（`line`）、置き換え候補の参照（`references`）、残った理由（`reason`）が出ます。参照は保管庫、アイテム、フィールドなどの名前か ID です。
 
    ```json
-   {"dry_run":true,"files":[{"error":null,"path":".env","remaining":1,"remaining_lines":[4],"replaced":2,"written":false},{"error":null,"path":"config.tpl","remaining":0,"remaining_lines":[],"replaced":1,"written":false}],"remaining":1,"replaced":3}
+   {"dry_run":true,"files":[{"error":null,"path":".env","remaining":1,"remaining_lines":[4],"remaining_details":[{"line":4,"references":["op://Private/Database/password"],"reason":"対応表に無い参照がある"}],"replaced":2,"written":false}],"remaining":1,"replaced":2}
    ```
 
-   4. 件数と残る行の番号を利用者に見せ、了承を得てから `--dry-run` を外して流す。`written` が `true` のファイルを書き換えた
-   5. 置き換えるのは 2 か所だけ：`.env` の値（`KEY=op://…`、`export KEY=…`、`"…"`・`'…'` で囲んだ値。`serk run --env-file` と同じく、値は行の終わりまで）と、テンプレートの `{{ op://… }}`（`{{ serk://… }}` になる）。対応表の左の列と 1 文字も違わずに同じ参照だけを置き換える（大文字と小文字も区別する）。`.env` の行は `serk run --env-file` と同じ読み方で読み、`serk run` が読めない行（`export` のあとがタブ、変数名が数字で始まるなど）は置き換えずに残す。値のあとにコメント（` # …`）がある行も、`serk run` がコメントまで値として読むので残す
-   6. `remaining_lines` が残っていたら、ファイルと行の番号を利用者に伝え、利用者に自分のエディタで直してもらう。エージェントはその行を開かない。残る主な理由：対応表に無い参照（保管庫やアイテムを ID で書いていた、上の `ambiguous`・`dropped`、取り込まなかったアイテム）、大文字と小文字が対応表と違う、`?attribute=…` などを付けた参照、値のあとのコメント（利用者がコメントを別の行に移せば、流し直して置き換わる）、コメント行や URL の中の `op://`。どの serk のアイテムに当たるかは `serk item list --vault <Vault の ID> --json` の `title` で利用者と確かめる
-   7. 終了コードは、すべて置き換わったときだけ 0。`op://` が残っている、または書き換えられなかったファイルがあると 0 以外で、理由は `error` に出る。シンボリックリンクはリンク先のパスを渡す。ほかのユーザーのファイル、ハードリンクのあるファイル、所有者以外に権限のあるファイル（`0644` など。秘密の値が残っていることがあるため）は、`--dry-run` でも断る。権限のファイルは、利用者の了承を得て `chmod 600 <ファイル>` してから流し直す。権限は元のファイルのまま
+   4. 件数と残る行の番号を利用者に見せる。置き換え候補が残った場合は 6 で対応を決める。実際の書き換えは、利用者の了承を得てから `--dry-run` を外して実行する。`written` が `true` のファイルを書き換えた
+   5. CLI は `.env` の値と、テンプレートの `{{ op://… }}` の中で、対応表の左の列と完全に一致する参照を置き換える。大文字と小文字も区別する。`.env` は `serk run --env-file` と同じ規則で読むため、値の後ろにコメントがある行は理由を出して残す
+   6. エージェントはファイルを開かず、`remaining_details` の参照と `serk item list --vault <Vault の ID> --json` の候補を利用者に見せる。フィールドの名前は、必要に応じて フィールド名だけを表示する `serk item get <タイトル> --vault <Vault の ID> --field-names` で確かめる。利用者が会話で選んだ置き換えを `--replace` で追加し、同じファイルと対応表でプレビューし直す。指定は参照ごとに繰り返せる。対応表が無い場合は `--dry-run --json` で候補を確認し、選んだ `--replace` だけで置き換えられる
+
+      ```sh
+      serk import rewrite-refs .env --ref-map ~/serk-import/op-refs.tsv \
+        --replace 'op://Private/Database/password=serk://dev/Database/password' --dry-run --json
+      ```
+
+      値の後ろにコメントがある行など、置き換え候補が出ない場合は、ファイル名・行番号・理由を伝える。該当ファイルを使うコマンドの切り替えは保留する。
+
+   7. 終了コードは、すべて置き換わったときだけ 0。`op://` が残っている、または書き換えられなかったファイルがあると 0 以外で、ファイルを処理できなかった理由は `error` に、残った参照の情報は `remaining_details` に出る。シンボリックリンクはリンク先のパスを渡す。ほかのユーザーのファイル、ハードリンクのあるファイル、所有者以外に権限のあるファイル（`0644` など。秘密の値が残っていることがあるため）は、`--dry-run` でも断る。権限のファイルは、利用者の了承を得て `chmod 600 <ファイル>` してから流し直す。権限は元のファイルのまま
    8. `op run --env-file` を `serk run --env-file` に、`op inject` を `serk inject` に替えるのは、そのファイルを `--dry-run` なしの `serk import rewrite-refs` に渡し、終了コードが 0 で、そのファイルの `error` が `null`、`remaining` が 0 になってから。書き換えられなかったファイルは、`op://` が残っていても `remaining` が 0 で出るので、`remaining` だけで判断しない。`op://…` が残ったまま替えると、`serk run` はその参照を文字のままアプリに渡し、`serk inject` は展開しない
    9. `serk inject` は `{{ }}` で囲んだ `serk://…` だけを展開する。囲まずに書いた参照は文字のまま出力に残る
 7. 1PUX を使ったときは、4 の 8 と同じく、利用者の了承を得て書き出したファイルを削除する。書き換えが済んだら、対応表も削除する
@@ -147,10 +174,10 @@ serk import 1password --map "Private=<Vault の ID>" --map "Engineering=<Vault �
 mkdir -p -m 700 ~/serk-import && chmod 700 ~/serk-import
 ```
 
-2. 利用者に、暗号化なしの JSON で書き出してもらう。どちらかの方法で書き出す
-   - Bitwarden CLI を使っているなら、利用者の端末で `(umask 077; bw export --format json --output ~/serk-import/)`（マスターパスワードを聞かれる）
-   - Bitwarden のウェブ保管庫かデスクトップアプリの「保管庫をエクスポート」で、形式に「.json」を選ぶ（「.json (Encrypted)」は読めない）。WSL で Windows の側に保存したときは、利用者の了承を得て、すぐに `~/serk-import` へ移す（`mv "$(wslpath -u '<Windows のパス>')" ~/serk-import/ && chmod 600 ~/serk-import/*.json`）
-3. 書き出したファイルのパスを確かめる（`ls ~/serk-import`）
+2. 利用者が Bitwarden・Vaultwarden のウェブ保管庫かアプリで「保管庫をエクスポート」を開き、形式に「.json」を選んで保存する。「.json (Encrypted)」は取り込めない。アプリが本人確認を求めたら利用者が画面で応じ、保存先のパスをエージェントに伝える
+   - エージェントは利用者の了承を得て、ファイルの中身を表示せずに `~/serk-import` へ移す。Windows のパスは `wslpath -u` で変換する。同名ファイルとの衝突を避けるため、`~/serk-import` に所有者だけがアクセスできる一時ディレクトリを `mktemp -d` で作り、その中に移してファイルの権限を `chmod 600` で設定する
+   - エージェントのシェルですでに `bw` にサインインして解錠している場合は、代わりに `(umask 077; bw export --format json --output ~/serk-import/)` で書き出せる。パスワードの入力を求められたら中止し、アプリからのエクスポートに戻る
+3. エージェントがエクスポート先のファイルのパスを確かめる（中身は開かない）
 4. 利用者に、Bitwarden の設定の「既定の URI 一致検出」を「ドメイン」から変えたかを聞く。変えていたら、次のコマンドに `--default-match other` を付ける
 5. 取り込む
 
@@ -183,9 +210,15 @@ find . -maxdepth 3 -name '.env*' -not -path '*/node_modules/*'
 serk import env .env --vault <Vault> --title <タイトル>
 ```
 
-   読み手（Next.js・Bun・Node.js）で解釈が割れる行が 1 つでもあると、行の番号と理由だけを出して、アイテムを作りません。その行を利用者に直してもらってから流し直します
+   読み手（Next.js・Bun・Node.js）で解釈が割れる行が 1 つでもあると、行の番号と理由だけを出して、アイテムを作りません。行番号と理由を見せ、取り込みから除外してよいかを利用者に聞いてください。利用者が了承した元ファイルの行番号を、`--skip-line` で 1 行ずつ指定して流し直します。次のエラーが出た場合も、了承済みの指定を残し、追加で除外してよいかを確かめます。
 
-4. 値の代わりに参照を書いたファイル（例：`.env.serk`）を作る。変数の名前は `serk item get <タイトル> --vault <Vault>` で確かめる（`--reveal` を付けなければ値は出ません）
+   ```sh
+   serk import env .env --vault <Vault> --title <タイトル> --skip-line 4 --skip-line 7
+   ```
+
+   取り込みが成功すると、除外した行番号が出ます。複数行にわたる値の一部だけを除外すると CLI は停止します。読み手によって改行の位置が変わるファイルも停止します。行の範囲や除外後にアプリが動くかを利用者が判断できなければ、そのファイルの切り替えを保留してください
+
+4. 値の代わりに参照を書いたファイル（例：`.env.serk`）を作る。変数の名前は、取り込み結果の「フィールド」か `serk item get <タイトル> --vault <Vault> --field-names` で確かめる
 
 ```sh
 # .env.serk（値は書かない。参照だけ）
@@ -193,7 +226,7 @@ DATABASE_URL=serk://dev/app/DATABASE_URL
 API_TOKEN=serk://dev/app/API_TOKEN
 ```
 
-5. 取り込んだ変数の名前（`serk item get` の「フィールド」）が、すべて `.env.serk` にあるかを照合する
+5. 取り込んだ変数の名前（`--field-names` の「フィールド」）が、すべて `.env.serk` にあるかを照合する
 6. 利用者の了承を得て、元の `.env` を Next.js や Bun が読まない、まだ無い名前に退避する。`.env.local`・`.env.development` など、アプリが読むほかの `.env` のファイルがあれば、そのファイルにしか無い変数や、環境ごとに上書きしている値があるかもしれない。ファイルごとに 3〜5 と同じように取り込み（タイトルは `app-local` など）、参照のファイルを作ってから退避し、そのファイルを使う環境でも動くことを確かめる（変数の名前だけを見る：`grep -o '^[A-Za-z_][A-Za-z0-9_]*=' .env.local`）。親のシェルで同じ変数を `export` していないかも確かめる。元のファイルが残っていると、`.env.serk` に変数が抜けていてもアプリがそちらから読むので、移行できたように見えてしまう
 
 ```sh

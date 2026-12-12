@@ -2731,6 +2731,7 @@ dependencies = [
  "serk-core",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.21",
  "webview2-com",
  "windows 0.101.0",
