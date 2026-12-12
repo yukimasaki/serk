@@ -150,6 +150,7 @@ fn install_session(
                     policy_marks: None,
                     finalizing_account_key_id: None,
                     discarded_account_key_ids: Default::default(),
+                    recovery_notified: Default::default(),
                 },
             };
             if let Some(agent) = account.agent.as_mut() {
@@ -377,7 +378,7 @@ mod tests {
         fake.set_envelope(&existing.encrypted_payload);
         let source = f.home.dir().join("import.env");
         std::fs::write(&source, "EXAMPLE=fixture\n").unwrap();
-        crate::items::import_env(&ctx, Some(&vault), "imported", Some(&source)).unwrap();
+        crate::items::import_env(&ctx, Some(&vault), "imported", Some(&source), &[]).unwrap();
         assert_eq!(f.server.scalar("SELECT COUNT(*) FROM items"), 2);
         assert!(prompts.asked.borrow().is_empty());
         test_mode::set(AgentMode::User);
