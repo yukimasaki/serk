@@ -17,7 +17,7 @@
 //! 文面を返す。呼び出し側はロックを外してダイアログを出し、承認されたら
 //! [`AgentCore::complete_prompt`] を呼ぶ。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serk_core::{Envelope, Plaintext, SymmetricKey};
@@ -590,6 +590,64 @@ impl AgentCore {
             return Err(EngineError::KeyConflict);
         }
         Ok((s.keys.get(key_id).map(|k| k.vault_id.clone()), s.generation))
+    }
+
+    /// 現行の Vault Key が預託済みかを確かめ、承認に結び付ける鍵 ID を返す。
+    /// ポリシーは Vault ID 単位なので、別のアカウントと ID が重複していれば断る。
+    pub fn policy_mark_keys(
+        &mut self,
+        now: Instant,
+        account_tag: &str,
+        vaults: &[crate::protocol::ExtensionVaultRef],
+    ) -> Result<(u64, Vec<String>), EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        use subtle::ConstantTimeEq as _;
+
+        let mut targets = Vec::new();
+        for vault in vaults {
+            let suffix = extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
+            let expected = format!("{account_tag}{suffix}");
+            let key = session
+                .keys
+                .get(&expected)
+                .filter(|key| key.vault_id == vault.vault_id)
+                .ok_or(EngineError::NotFound)?;
+            // 識別子は状態ディレクトリごとに異なる。現行の Vault Key と同じ世代・同じ鍵を
+            // 預かっている識別子は、同じ Vault の別プロファイルとして扱う。
+            let profiles: BTreeSet<_> = session
+                .keys
+                .iter()
+                .filter_map(|(id, candidate)| {
+                    let tag = id.strip_suffix(&suffix)?;
+                    (candidate.vault_id == vault.vault_id
+                        && bool::from(candidate.key.as_bytes().ct_eq(key.key.as_bytes())))
+                    .then_some(tag)
+                })
+                .collect();
+            targets.push(expected);
+            for (id, vault_id) in session
+                .keys
+                .iter()
+                .map(|(id, key)| (id, &key.vault_id))
+                .chain(
+                    session
+                        .unrestored
+                        .iter()
+                        .map(|(id, key)| (id, &key.vault_id)),
+                )
+            {
+                if vault_id == &vault.vault_id {
+                    if !id
+                        .split_once(":v:")
+                        .is_some_and(|(tag, _)| profiles.contains(tag))
+                    {
+                        return Err(EngineError::KeyConflict);
+                    }
+                    targets.push(id.clone());
+                }
+            }
+        }
+        Ok((session.generation, targets))
     }
 
     /// 操作を許可するか、承認ダイアログが要るかを決める。
@@ -1347,7 +1405,7 @@ fn timed_grant_lines(c: &PolicyConfig) -> Result<Vec<String>, String> {
 ///
 /// 拡張に鍵が渡る範囲を決める設定なので、[`timed_grant_lines`] と同じく省略せずに全件出す。
 /// [`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
-fn extension_line(c: &PolicyConfig) -> Result<String, String> {
+pub(crate) fn extension_line(c: &PolicyConfig) -> Result<String, String> {
     let listed: Vec<String> = c
         .extension_vaults()
         .into_iter()

@@ -372,6 +372,24 @@ export class KeyringHost {
       }
       case "account_key_id":
         return keyring.account_key_id() ?? null;
+      case "unlock_account_key_with_recovery": {
+        const [recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped] =
+          args as [Uint8Array, Uint8Array, string, string, string];
+        try {
+          keyring.unlock_account_key_with_recovery(recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped);
+          return;
+        } finally {
+          wipe(recoveryKey, secretKey);
+        }
+      }
+      case "wrap_account_key_with_recovery": {
+        const [recoveryKey, secretKey, recoveryKeyId] = args as [Uint8Array, Uint8Array, string];
+        try {
+          return keyring.wrap_account_key_with_recovery(recoveryKey, secretKey, recoveryKeyId);
+        } finally {
+          wipe(recoveryKey, secretKey);
+        }
+      }
       case "unlock_account_key_with_prf": {
         // PRF の値と Secret Key で、PRF のラップを開いて Account Key を入れる（ADR 0017 の 4・5）。
         // PRF の値と Secret Key は、成功しても失敗しても 0 で埋める。
