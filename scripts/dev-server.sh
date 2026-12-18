@@ -17,7 +17,8 @@
 #   SERK_DEV_TAILSCALE    0 なら Tailscale を使わない（http://localhost:<ポート> だけで開く）
 #   SERK_KEY_HIERARCHY_V2 1 なら、serk-server で鍵の階層の版 2 への切り替えを受け付ける（既定 0）
 #   SERK_PASSKEY_UNLOCK   1 なら、serk-server でパスキーの PRF で開く操作を受け付ける（既定 0）
-#                         この 2 つは serk-server と同じ名前で、動いているサーバと違えば up が止まる
+#   SERK_PUBLIC_VAULT_WRAP 1 なら、serk-server で公開鍵ラップによる Vault の作成を受け付ける（既定 0）
+#                         この 3 つは serk-server と同じ名前で、動いているサーバと違えば up が止まる
 #
 # funnel は使わない（インターネットには出さない）。既存の serve の設定は変えない。
 set -euo pipefail
@@ -32,7 +33,7 @@ port="${SERK_DEV_PORT:-8185}"
 https_port="${SERK_DEV_HTTPS_PORT:-9185}"
 use_tailscale="${SERK_DEV_TAILSCALE:-1}"
 # serk-server に渡す機能の設定。値は 1 か 0 にそろえる。
-server_flags=(SERK_KEY_HIERARCHY_V2 SERK_PASSKEY_UNLOCK)
+server_flags=(SERK_KEY_HIERARCHY_V2 SERK_PASSKEY_UNLOCK SERK_PUBLIC_VAULT_WRAP)
 
 # 試す用のアカウント。値はダミーで、開発用のサーバだけで使う。
 dev_email="dev@example.com"
