@@ -153,6 +153,68 @@ export class KeyringClient {
     );
     return new RemoteFirstStage(this, handle);
   }
+
+  /**
+   * WebUI と Windows サービスのペアリングを始める（#277）。`servicePublic` は URL の `#` の後ろで
+   * 受け取ったサービスの公開鍵 B。状態は Worker の中だけに置き、K は JavaScript に返さない。
+   */
+  async webuiPairing(
+    requestId: string, origin: string, accountId: string, servicePublic: Uint8Array, replace: boolean,
+  ): Promise<RemoteWebuiPairing> {
+    const handle = await this.call<number>(
+      "webui_pairing_begin",
+      undefined,
+      [requestId, origin, accountId, servicePublic, replace],
+    );
+    return new RemoteWebuiPairing(this, handle);
+  }
+}
+
+/** `webui_pairing_respond` の結果。K は封じた文字列 (`sealed`) にだけ入る。 */
+export type WebuiPairingResponse = {
+  browser_public: Uint8Array;
+  browser_random: Uint8Array;
+  code: string;
+  sealed: string;
+};
+
+/** Worker の中の、WebUI のペアリングの途中の状態（#277）。 */
+export class RemoteWebuiPairing {
+  private readonly client: KeyringClient;
+  private readonly handle: number;
+  private cleared = false;
+
+  constructor(client: KeyringClient, handle: number) {
+    this.client = client;
+    this.handle = handle;
+  }
+
+  /** サービスへ送る C（約束の値）。 */
+  commit(): Promise<Uint8Array> {
+    if (this.cleared) return Promise.reject(new Error("ペアリングの状態は破棄済みです"));
+    return this.client.call<Uint8Array>("webui_pairing_commit", this.handle, []);
+  }
+
+  /**
+   * サービスの返事を受け、A・rA・6 桁のコードと、K を Account Key で封じた文字列を返す。
+   * 状態は使い切る（成否によらず、以後このオブジェクトは使えない）。
+   */
+  respond(keyring: RemoteKeyring, replyJson: string): Promise<WebuiPairingResponse> {
+    if (this.cleared) return Promise.reject(new Error("ペアリングの状態は破棄済みです"));
+    this.cleared = true;
+    return this.client.call<WebuiPairingResponse>(
+      "webui_pairing_respond",
+      this.handle,
+      [keyring.handleForWorker(), replyJson],
+    );
+  }
+
+  /** 状態を捨てる（ロック・取りやめ）。返事は待たない。 */
+  clear(): void {
+    if (this.cleared) return;
+    this.cleared = true;
+    void this.client.call("webui_pairing_clear", this.handle, []).catch(() => undefined);
+  }
 }
 
 /** Worker の中の、鍵導出の第 1 段の結果を指す。 */
