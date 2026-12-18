@@ -30,6 +30,7 @@ pub mod connwatch;
 pub mod engine;
 pub mod framing;
 pub mod installer;
+pub mod key_records;
 pub mod native_host;
 pub mod pipe;
 pub mod policy;
