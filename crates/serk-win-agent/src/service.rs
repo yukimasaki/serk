@@ -1895,6 +1895,10 @@ impl<P: Platform> Service<P> {
         ctx: CallerContext,
         proof: Option<&ApprovalProof>,
     ) -> Response {
+        // WebUI から預けた Vault の鍵（key_id に :w: が入る）は、store_key では預からない（ADR 0014 の 9-1）
+        if key_id.contains(":w:") {
+            return bad(id, "WebUI-deposited keys cannot be stored with store_key");
+        }
         let key = match decode_secret(material.expose())
             .filter(|m| m.len() == VAULT_KEY_LEN)
             .and_then(|m| SymmetricKey::from_slice(&m).ok())
@@ -2896,6 +2900,21 @@ mod tests {
             r#"{{"v":1,"cmd":"decrypt","key_id":"none","item_id":"i","revision":1,"envelope":"{env}"}}"#
         );
         assert_eq!(code(&f.call(&line)), "not_found");
+    }
+
+    #[test]
+    fn store_key_rejects_web_deposited_key_id() {
+        // ADR 0014 の 9-5 の 2
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        let web = "acc:w:30c1c98baa933200a56a97112e6e23a5";
+        assert_eq!(code(&f.store(web, "dev", false)), "bad_request");
+        assert_eq!(code(&f.store(web, "dev", true)), "bad_request");
+        assert!(f.prompts().is_empty());
+        assert_eq!(
+            f.store("acc:v:30c1c98baa933200a56a97112e6e23a5", "dev", false)["ok"],
+            true
+        );
     }
 
     #[test]
