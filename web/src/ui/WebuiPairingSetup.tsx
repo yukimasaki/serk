@@ -148,25 +148,35 @@ export function WebuiPairingSetup({ requestId, servicePublic, replace }: {
     }
   };
 
+  // receipt が届いたあとは、Windows の画面は閉じていて、サービスの側は登録済み（`--replace` でやり直す）。
+  const abort = () => {
+    stop(
+      "cancelled",
+      receipt === null
+        ? "登録を中止しました。Windows の画面で［拒否］を選択してください。"
+        : "登録を中止しました。エージェントに登録の更新を頼んでください。",
+    );
+  };
+
   const choose = (option: string) => {
     if (chosen !== null || finished.current) return;
     if (option === code) {
       setChosen(true);
     } else {
       setChosen(false);
-      stop("cancelled", "登録を中止しました。Windows の画面で［拒否］を選択してください。");
+      abort();
     }
   };
 
   const noSameCode = () => {
     if (chosen !== null || finished.current) return;
     setChosen(false);
-    stop("cancelled", "登録を中止しました。Windows の画面で［拒否］を選択してください。");
+    abort();
   };
 
   const cancel = () => {
     if (phase === "pairing") {
-      stop("cancelled", "登録を中止しました。Windows の画面で［拒否］を選択してください。");
+      abort();
     } else if (!finished.current) {
       finished.current = true;
       setPhase("cancelled");
