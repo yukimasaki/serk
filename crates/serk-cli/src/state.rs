@@ -205,6 +205,41 @@ impl Home {
         self.read(SESSION)
     }
 
+    /// ログインし直して作ったセッションに入れ替え、入れ替える前のセッションを返す。
+    ///
+    /// `expected` は、ログインし直す前のセッションの ID。承認を待つあいだに、ログアウトした・別のセッションに
+    /// 変わったなら、保存せずに断る（ログアウトを取り消さない、新しいセッションを上書きしない）。
+    pub(crate) fn replace_session(
+        &self,
+        tag: &str,
+        expected: Option<&str>,
+        session: &Session,
+    ) -> anyhow::Result<Option<Session>> {
+        let _session_guard = self.lock(SESSION_LOCK)?;
+        let previous = self.unchanged_session(tag, expected)?;
+        self.save_session(session)?;
+        Ok(previous)
+    }
+
+    /// 承認を待つ前（アカウントの `tag` とセッションの ID）から、端末のログインの状態が変わっていないことを
+    /// 確かめ、今のセッションを返す。
+    pub(crate) fn unchanged_session(
+        &self,
+        tag: &str,
+        expected: Option<&str>,
+    ) -> anyhow::Result<Option<Session>> {
+        let account = self.account()?;
+        // 読めない（壊れた）セッションは、無いものとして扱う。
+        let previous = self.load_session().ok().flatten();
+        anyhow::ensure!(
+            account.tag == tag
+                && !account.logged_out
+                && previous.as_ref().map(|s| s.session_id.as_str()) == expected,
+            "承認を待つあいだに、この端末のログインの状態が変わりました。もう一度実行してください"
+        );
+        Ok(previous)
+    }
+
     pub fn save_session(&self, session: &Session) -> anyhow::Result<()> {
         self.write(SESSION, session)
     }

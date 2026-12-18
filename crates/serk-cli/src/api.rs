@@ -1731,15 +1731,20 @@ impl<'a> Authed<'a> {
         &mut self,
         registry: &serk_core::creator::CreatorRegistry,
         current_auth_key: &str,
+        acknowledged_vaults: &[String],
     ) -> ApiResult<serk_core::creator::CreatorRegistry> {
         #[derive(Serialize)]
         struct Request<'a> {
             registry: &'a serk_core::creator::CreatorRegistry,
             current_auth_key: &'a str,
+            // この欄を知らないサーバは、欄があると断る。要るときだけ送る。
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            acknowledged_vaults: &'a [String],
         }
         let body = serk_core::json::to_vec_zeroizing(&Request {
             registry,
             current_auth_key,
+            acknowledged_vaults,
         })
         .map_err(|_| ApiError::Malformed("creator registry"))?;
         let (_, response, _) =

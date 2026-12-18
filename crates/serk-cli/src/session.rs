@@ -2371,15 +2371,24 @@ fn sign_in(
         LoginOutcome::Signed(session) => return Ok(session),
         LoginOutcome::SecondFactor(pending) => pending,
     };
-    let page = match &pending.verification_uri {
-        Some(uri) if !recovery_code => uri.as_str(),
+    match &pending.verification_uri {
+        Some(page) if !recovery_code => approve_in_browser(client, &pending, page, LOGIN_EXPIRED),
         _ => {
             let code = ctx.prompter.hidden("復旧コード: ")?;
-            return client
+            client
                 .recovery_login(&pending, code.trim())
-                .map_err(second_factor_error);
+                .map_err(second_factor_error)
         }
-    };
+    }
+}
+
+/// 承認の画面 `page` を案内し、保留中のログインが承認されるまで待ってセッションを返す。
+fn approve_in_browser(
+    client: &Client,
+    pending: &crate::api::PendingLogin,
+    page: &str,
+    expired: &'static str,
+) -> anyhow::Result<crate::state::Session> {
     // サーバが返した値は、決まった形のときだけ表示する（端末の表示を書き換える文字を出さない）。
     // ブラウザで開くのは、ログイン先のサーバと同じオリジンの承認の画面だけ（偽のサーバに、任意の
     // URL やプログラムを開かせない）。
@@ -2399,9 +2408,7 @@ fn sign_in(
         open_browser(complete);
     }
     eprintln!("承認を待っています…");
-    wait_for_approval(pending.interval, LOGIN_EXPIRED, || {
-        client.poll_login(&pending)
-    })
+    wait_for_approval(pending.interval, expired, || client.poll_login(pending))
 }
 
 /// `url` が、ログイン先のサーバ（`normalize_server` を通したもの）と同じオリジンの承認の画面か。
@@ -2543,19 +2550,114 @@ pub(crate) fn open_browser(url: &str) {
 #[cfg(test)]
 pub(crate) fn open_browser(_url: &str) {}
 
+/// `sign_in` で新しいセッションを作り、今のセッションと入れ替える。
+///
+/// 新しいセッションを保存してから、前のセッションを失効させる。入れ替えられなければ、新しいセッションを
+/// 失効させて止まる（[`Home::replace_session`]）。
+fn swap_session(
+    home: &Home,
+    client: &Client,
+    account: &Account,
+    sign_in: impl FnOnce() -> anyhow::Result<crate::state::Session>,
+) -> anyhow::Result<()> {
+    let before = home.load_session().ok().flatten().map(|s| s.session_id);
+    let session = sign_in()?;
+    match home.replace_session(&account.tag, before.as_deref(), &session) {
+        Ok(previous) => {
+            if let Some(previous) = previous {
+                let _ = Authed::new(client, previous).logout();
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = Authed::new(client, session).logout();
+            Err(e)
+        }
+    }
+}
+
 /// サーバにログインし直して資格を確かめ、新しいセッションに入れ替える。
-fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyhow::Result<()> {
+pub(crate) fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyhow::Result<()> {
     let client = Client::new(&account.server);
-    let session = sign_in(
-        ctx,
-        &client,
-        &account.email,
-        &auth_key_b64(first)?,
-        &account.device_name,
-        false,
-    )?;
-    let _ = with_api(&ctx.home, account, |api| api.logout());
-    ctx.home.save_session(&session)
+    let auth_key = auth_key_b64(first)?;
+    swap_session(&ctx.home, &client, account, || {
+        sign_in(
+            ctx,
+            &client,
+            &account.email,
+            &auth_key,
+            &account.device_name,
+            false,
+        )
+    })
+}
+
+/// 承認を新しく求めて作った、1 つの操作にだけ使うセッション。端末には保存せず、ドロップで失効させる。
+///
+/// 端末のセッションは変えない。`serk login --approval` の制限付きのセッションを、通常のものに広げない
+/// （ADR 0021）。新しい承認の時刻が付いたセッションも、操作のあとに残さない。
+pub(crate) struct OneTimeSession {
+    client: Client,
+    /// 失効させるときに取り出す（トークンを複製しない）。
+    session: Option<crate::state::Session>,
+}
+
+impl OneTimeSession {
+    pub(crate) fn call<T>(
+        &mut self,
+        f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
+    ) -> anyhow::Result<T> {
+        let session = self.session.take().context("承認は使用済みです")?;
+        let mut api = Authed::new(&self.client, session);
+        let result = f(&mut api);
+        // トークンを取り替えていれば、失効には新しいほうを使う。
+        self.session = Some(api.session);
+        result.map_err(api_error)
+    }
+}
+
+impl Drop for OneTimeSession {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = Authed::new(&self.client, session).logout();
+        }
+    }
+}
+
+/// パスキーの承認を新しく求め、その操作にだけ使うセッションを返す。
+///
+/// サーバの step-up は、直前の承認を決まった時間だけ使い回せる。取り消せない操作の前には、今のセッションの
+/// 承認の時刻によらず、ここで新しい承認を求める。承認なしでログインできた・サーバにパスキーの設定が無い・
+/// 待つあいだに端末のログインの状態が変わったなら断る（復旧コードでは代えない）。
+pub(crate) fn approve_with_passkey(
+    ctx: &Ctx,
+    account: &Account,
+    first: &FirstStage,
+) -> anyhow::Result<OneTimeSession> {
+    const EXPIRED: &str = "承認が拒否されたか、有効期限が切れました。もう一度実行してください";
+    let home = &ctx.home;
+    let before = home.load_session().ok().flatten().map(|s| s.session_id);
+    let client = Client::new(&account.server);
+    let outcome = client
+        .login(&account.email, &auth_key_b64(first)?, &account.device_name)
+        .map_err(api_error)?;
+    let (session, approved) = match outcome {
+        LoginOutcome::SecondFactor(pending) => {
+            let page = pending
+                .verification_uri
+                .as_deref()
+                .context("このサーバではパスキーによる承認を利用できません")?;
+            (approve_in_browser(&client, &pending, page, EXPIRED)?, true)
+        }
+        LoginOutcome::Signed(session) => (session, false),
+    };
+    let session = OneTimeSession {
+        client,
+        session: Some(session),
+    };
+    anyhow::ensure!(approved, "パスキーの承認を確認できません");
+    home.unchanged_session(&account.tag, before.as_deref())?;
+    Ok(session)
 }
 
 /// `serk lock`。

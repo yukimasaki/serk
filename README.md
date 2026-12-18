@@ -279,6 +279,7 @@ bun run typecheck && bun run lint && bun run test && bun run build
 - [移行の手順（エージェント向け）](docs/agents/import.md)
 - [アカウントの鍵の再生成（漏えいを疑ったときの手順）](docs/help/account-key-rotation.md)
 - [アカウントの鍵の再生成の手順（エージェント向け）](docs/agents/account-key-rotation.md)
+- [署名鍵の交換と失効の手順（エージェント向け）](docs/agents/creator-key-revocation.md)
 - [serk を開発するときの規約](AGENTS.md)
 
 ## ライセンス
