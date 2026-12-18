@@ -17,12 +17,12 @@
 | [0011](0011-isolate-win-agent-from-same-user-code.md) | Windows 常駐エージェントを、同じユーザーの権限で動くコードから隔離する | 決定 | 2026-12-09 |
 | [0012](0012-kdf-cost-upgrade-on-login.md) | 既存のアカウントの KDF のコストを、ログインのときに上げる（2 段の鍵導出） | 決定 | 2026-12-09 |
 | [0013](0013-vault-key-rotation.md) | Vault Key のローテーション | 決定 | 2026-12-09 |
-| [0014](0014-browser-extension-scope-and-threat-model.md) | ブラウザ拡張（Chrome）の守る範囲：拡張の中で復号し、ログイン情報の Vault だけを出す | 決定（一部未決） | 2026-12-09 |
+| [0014](0014-browser-extension-scope-and-threat-model.md) | ブラウザ拡張（Chrome）の守る範囲：拡張の中で復号し、ログイン情報の Vault だけを出す | 決定（一部未決、2026-12-18 追記） | 2026-12-09 |
 | [0015](0015-passkey-second-factor.md) | ログインの 2 つ目の要素にパスキー（WebAuthn）を足す | 決定 | 2026-12-10 |
 | [0016](0016-account-lifecycle.md) | アカウントの基本機能（登録の事前の確認と招待、マスターパスワードとメールアドレスの変更、忘れたときの道、削除） | 決定 | 2026-12-10 |
 | [0017](0017-passkey-prf-unlock-and-account-key.md) | パスキーの PRF 拡張で、マスターパスワードなしにデータを開く（Account Key を足す） | 決定 | 2026-12-10 |
 | [0018](0018-recovery-key.md) | マスターパスワードを忘れたときの復旧キー（Account Key に復旧キーのラップを足す） | 決定 | 2026-12-10 |
 | [0019](0019-account-key-rotation.md) | Account Key の作り直し（全 Vault のローテーションと合わせた段階式の切り替え） | 決定 | 2026-12-10 |
-| [0020](0020-vault-creation-with-windows-agent.md) | Windows 常駐エージェントを使う環境での Vault の作成 | 決定 | 2026-12-11 |
+| [0020](0020-vault-creation-with-windows-agent.md) | Windows 常駐エージェントを使う環境での Vault の作成 | 決定（2026-12-18 追記） | 2026-12-11 |
 | [0021](0021-cli-login-and-unlock-by-approval.md) | WebUI の承認で CLI にログインし、Windows Hello で Vault を解錠する | 決定 | 2026-12-11 |
 | [0022](0022-linux-unlock-keyring.md) | 期限付きの解錠鍵をアカウント専用の鍵束に置く | 決定 | 2026-12-11 |
