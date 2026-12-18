@@ -170,15 +170,9 @@ impl Scope {
             ..
         } = &self.subject
         {
-            let hex = |text: &str, len| {
-                text.len() == len
-                    && text
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            };
-            if !hex(account_tag, 12)
-                || !hex(signer_id, 32)
-                || !hex(service_id, 32)
+            if !hex_id(account_tag, 12)
+                || !hex_id(signer_id, 32)
+                || !hex_id(service_id, 32)
                 || decode::<32>(public_key).is_err()
             {
                 return Err(Error::MalformedPayload);
@@ -241,13 +235,21 @@ pub struct Pending {
     recipient: TransferSecret,
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = Zeroizing::new([0; N]);
     getrandom::getrandom(bytes.as_mut()).map_err(|_| Error::Random)?;
     Ok(*bytes)
 }
 
-fn decode<const N: usize>(text: &str) -> Result<[u8; N]> {
+/// 16 進の識別子（小文字だけ）が、決まった長さか。WebUI のペアリングでも同じ規則を使う。
+pub(crate) fn hex_id(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn decode<const N: usize>(text: &str) -> Result<[u8; N]> {
     if text.len() != (N * 4).div_ceil(3) {
         return Err(Error::MalformedPayload);
     }
