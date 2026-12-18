@@ -8,7 +8,9 @@
 //! - `.env` の値：`KEY=op://…`、`export KEY=op://…`、引用符で囲んだ値（`"op://…"`・`'op://…'`）。
 //!   行は `serk run --env-file` と同じ関数（[`crate::exec::env_line`]）で読み、`serk run` が読めない行は
 //!   置き換えない。値は行の終わりまでなので、行末にコメントのある行も置き換えずに残す
-//! - テンプレートの `{{ op://… }}`（中の前後の空白は残す）
+//! - テンプレートの `{{ op://… }}`（中の前後の空白は残す）。`.env.tpl`・`.env.template`・
+//!   `.env.example` のように、名前がテンプレートを表すファイルは、`.env.` で始まっていても
+//!   テンプレートとして読む（`.env` の値の厳しい読み方はしない）
 //!
 //! その場所の参照が、対応表の左の列と 1 文字も違わずに同じときだけ置き換える（大文字と小文字も
 //! 区別する。Unicode の正規化はしない）。ほかの場所の `op://` は置き換えない。
@@ -454,6 +456,24 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// テンプレートとして読む名前の末尾（1Password の `op inject` の `.env.tpl` など）。
+const TEMPLATE_SUFFIXES: &[&str] = &[".tpl", ".template", ".example"];
+
+/// `.env` の値として読むファイルか（名前が `.env` か `.env.<…>`）。
+///
+/// `.env.tpl`・`.env.template`・`.env.example` のように、名前がテンプレートを表すファイルは、
+/// `{{ op://… }}` が構文なので、`.env.` で始まっていてもテンプレートとして読む。
+fn is_env_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            (name.ends_with(".env") || name.starts_with(".env."))
+                && !TEMPLATE_SUFFIXES
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        })
+}
+
 fn rewrite_file(
     path: &Path,
     map: &HashMap<&[u8], &[u8]>,
@@ -468,10 +488,7 @@ fn rewrite_file(
         );
         Ok(())
     };
-    let is_env_file = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".env") || name.starts_with(".env."));
+    let is_env_file = is_env_file(path);
     // 読む前に大きさを確かめる（`--dry-run` でも同じ）。
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         too_large(meta.len())?;
@@ -1005,5 +1022,171 @@ mod tests {
         assert!(json.contains("op://Dev/Other/x"), "{json}");
         assert!(!json.contains("serk://"), "{json}");
         assert!(!json.contains("dummy"), "{json}");
+    }
+
+    #[test]
+    fn env_template_names_are_not_read_as_env_files() {
+        for name in [
+            ".env.tpl",
+            ".env.template",
+            ".env.example",
+            ".env.example.tpl",
+        ] {
+            assert!(!is_env_file(Path::new(name)), "{name}");
+        }
+        for name in [".env", ".env.local", ".env.production", ".env.test.local"] {
+            assert!(is_env_file(Path::new(name)), "{name}");
+        }
+    }
+
+    /// `.env.tpl` のようなテンプレートの名前のファイルでも、`{{ op://… }}` を参照として出し、
+    /// `--replace` で置き換える。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn env_template_files_report_and_replace_template_references() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testing::TempDir::new();
+        let options = [
+            "op://Dev/Db/password=serk://dev/Db/password",
+            "op://Dev/Stripe/secret key=serk://dev/Stripe/secret-key",
+        ]
+        .map(str::to_owned);
+        for name in [".env.tpl", ".env.template", ".env.example"] {
+            let file = dir.path().join(name);
+            std::fs::write(
+                &file,
+                "A={{ op://Dev/Db/password }}\nB=\"{{ op://Dev/Stripe/secret key }}\"\nC=op://Dev/Db/password\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let results = rewrite_files(std::slice::from_ref(&file), None, &[], true).unwrap();
+            assert_eq!(results[0].counts.replaced, 0, "{name}");
+            let references: Vec<_> = results[0]
+                .counts
+                .details
+                .iter()
+                .map(|detail| detail.references.clone())
+                .collect();
+            assert_eq!(
+                references,
+                [
+                    ["op://Dev/Db/password"],
+                    ["op://Dev/Stripe/secret key"],
+                    ["op://Dev/Db/password"],
+                ],
+                "{name}"
+            );
+            assert!(
+                results[0]
+                    .counts
+                    .details
+                    .iter()
+                    .all(|detail| detail.reason == "対応表に無い参照がある"),
+                "{name}"
+            );
+
+            let results =
+                rewrite_files(std::slice::from_ref(&file), None, &options, false).unwrap();
+            assert!(results[0].written, "{name}");
+            assert_eq!(results[0].counts.replaced, 3, "{name}");
+            assert!(results[0].counts.remaining.is_empty(), "{name}");
+            assert_eq!(
+                dir.read(name),
+                "A={{ serk://dev/Db/password }}\nB=\"{{ serk://dev/Stripe/secret-key }}\"\nC=serk://dev/Db/password\n",
+                "{name}"
+            );
+        }
+    }
+
+    /// テンプレートの名前のファイルでも、複数行の値の途中・コメント・閉じていない引用符では
+    /// 候補を出さない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn env_template_files_keep_ambiguous_lines_hidden() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testing::TempDir::new();
+        for name in [".env.tpl", ".env.template", ".env.example"] {
+            let file = dir.path().join(name);
+            std::fs::write(
+                &file,
+                concat!(
+                    "OK={{ op://Dev/Db/password }}\n",
+                    "TEXT='opening\n",
+                    "{{ op://Private/Multiline/field }}\n",
+                    "closing'\n",
+                    "# {{ op://Private/Comment/field }}\n",
+                    "UNCLOSED=\"{{ op://Private/Unclosed/field }}\n",
+                    "AFTER=op://Private/After/field\n",
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let results = rewrite_files(std::slice::from_ref(&file), None, &[], true).unwrap();
+            let details = &results[0].counts.details;
+            assert_eq!(details[0].line, 1, "{name}");
+            assert_eq!(details[0].references, ["op://Dev/Db/password"], "{name}");
+            for detail in &details[1..] {
+                assert!(detail.references.is_empty(), "{name}: {detail:?}");
+            }
+            let reason = |line: usize| {
+                details
+                    .iter()
+                    .find(|detail| detail.line == line)
+                    .map(|detail| detail.reason)
+            };
+            assert_eq!(reason(3), Some("値の境界を確定できない"), "{name}");
+            assert_eq!(
+                reason(5),
+                Some("置き換え対象の位置または参照の形式に該当しない"),
+                "{name}"
+            );
+            assert_eq!(reason(6), Some("値の境界を確定できない"), "{name}");
+            assert_eq!(reason(7), Some("値の境界を確定できない"), "{name}");
+        }
+    }
+
+    /// 単独の `{{ op://… }}` の行があっても、テンプレートのファイルでは次の行の候補を隠さない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn standalone_template_lines_do_not_hide_later_candidates() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testing::TempDir::new();
+        let file = dir.path().join(".env.tpl");
+        std::fs::write(
+            &file,
+            "{{ op://Dev/Db/password }}\nNEXT=op://Dev/Db/password\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let results = rewrite_files(std::slice::from_ref(&file), None, &[], true).unwrap();
+        let details = &results[0].counts.details;
+        assert_eq!(details.len(), 2, "{details:?}");
+        for detail in details {
+            assert_eq!(detail.references, ["op://Dev/Db/password"], "{detail:?}");
+        }
+    }
+
+    /// 普通の `.env` は今までどおり厳しく読む（単独の `{{ … }}` の行のあとは候補を出さない）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plain_env_files_keep_the_strict_boundary() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testing::TempDir::new();
+        let file = dir.path().join(".env");
+        std::fs::write(
+            &file,
+            "{{ op://Dev/Db/password }}\nNEXT=op://Dev/Db/password\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let results = rewrite_files(std::slice::from_ref(&file), None, &[], true).unwrap();
+        let details = &results[0].counts.details;
+        assert_eq!(details.len(), 2, "{details:?}");
+        assert!(
+            details.iter().all(|detail| detail.references.is_empty()),
+            "{details:?}"
+        );
+        assert_eq!(details[1].reason, "値の境界を確定できない");
     }
 }
