@@ -41,6 +41,8 @@ mod account_key_tests;
 #[cfg(test)]
 mod account_tests;
 #[cfg(test)]
+mod creator_key_tests;
+#[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
 mod kdf_tests;
@@ -213,7 +215,12 @@ pub enum AccountCommand {
         initialize: bool,
     },
     /// 署名鍵を失効
-    RevokeCreatorKey { signer_id: String },
+    RevokeCreatorKey {
+        signer_id: String,
+        /// 鍵が漏れたときだけ使用：この鍵で作成した Vault が残っていても失効（その Vault は開けなくなる）
+        #[arg(long)]
+        force: bool,
+    },
     /// Account Key を作り直す
     RotateKey {
         /// 途中の作り直しを取りやめる
@@ -699,8 +706,8 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Account(AccountCommand::RegisterVaultCreator { initialize }) => {
             local_transfer::register_vault_creator(&ctx, initialize)?
         }
-        Command::Account(AccountCommand::RevokeCreatorKey { signer_id }) => {
-            account::revoke_creator(&ctx, &signer_id)?
+        Command::Account(AccountCommand::RevokeCreatorKey { signer_id, force }) => {
+            account::revoke_creator(&ctx, &signer_id, force)?
         }
         Command::Account(AccountCommand::RotateKey { abort }) => account::rotate_key(&ctx, abort)?,
         Command::Login {

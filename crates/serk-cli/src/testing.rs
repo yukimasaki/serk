@@ -670,6 +670,8 @@ while IFS= read -r line; do
   key=$(printf '%s' "$line" | sed -n 's/.*"key_id":"\([^"]*\)".*/\1/p')
   [ -n "$key" ] && echo "$cmd $key" >> '{d}/keylog'
   echo "$mode $cmd $key" >> '{d}/modelog'
+  # ロックのあとの解錠だけを断る（Windows Hello の承認を取りやめた、の代わり）
+  [ "$cmd" = lock ] && [ -f '{d}/deny-after-lock' ] && printf denied > "{d}/err-$mode-unlock"
   if [ -f "{d}/err-$mode-$cmd" ]; then
     printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"%s","message":"x"}}}}\n' "$id" "$(cat "{d}/err-$mode-$cmd")"
     continue

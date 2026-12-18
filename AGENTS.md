@@ -2,7 +2,7 @@
 
 `serk` リポジトリで作業するエージェントおよび開発者向けの規約。
 
-serk を使う側の手順（利用者に頼まれてセットアップや移行を進める）は、この文書ではなく [docs/agents/setup.md](docs/agents/setup.md)、[docs/agents/import.md](docs/agents/import.md)、[docs/agents/account-key-rotation.md](docs/agents/account-key-rotation.md) にある。
+serk を使う側の手順（利用者に頼まれてセットアップや移行を進める）は、この文書ではなく [docs/agents/setup.md](docs/agents/setup.md)、[docs/agents/import.md](docs/agents/import.md)、[docs/agents/account-key-rotation.md](docs/agents/account-key-rotation.md)、[docs/agents/creator-key-revocation.md](docs/agents/creator-key-revocation.md) にある。
 
 ## 最重要：公開前提の情報管理（厳守）
 
@@ -34,12 +34,15 @@ serk を使う側の手順（利用者に頼まれてセットアップや移行
 - [ADR 0011](docs/adr/0011-isolate-win-agent-from-same-user-code.md)：Windows 常駐エージェントを仮想アカウントの Windows サービスにし、同じユーザーの権限で動くコードから隔離する
 - [ADR 0012](docs/adr/0012-kdf-cost-upgrade-on-login.md)：既存のアカウントの KDF のコストをログインのときに上げる（2 段の鍵導出）
 - [ADR 0013](docs/adr/0013-vault-key-rotation.md)：Vault Key のローテーション（鍵の世代 `key_epoch` をラップの AAD に入れる、サーバで一時保存してから一度に切り替える）
-- [ADR 0014](docs/adr/0014-browser-extension-scope-and-threat-model.md)：ブラウザ拡張（Chrome）の守る範囲（拡張の中で `serk-wasm` で復号し、選んだログイン情報の Vault の鍵だけを持つ、URL の照合、ネイティブメッセージングのなりすまし）
+- [ADR 0014](docs/adr/0014-browser-extension-scope-and-threat-model.md)：ブラウザ拡張（Chrome）の守る範囲（拡張の中で `serk-wasm` で復号し、選んだログイン情報の Vault の鍵だけを持つ、URL の照合、ネイティブメッセージングのなりすまし、Windows Hello で作った Vault と WebUI から預けた Vault の受け渡し、パスキーの承認でのログインと範囲の変更）
 - [ADR 0015](docs/adr/0015-passkey-second-factor.md)：ログインの 2 つ目の要素にパスキー（WebAuthn）を足す（認証だけに使い鍵の導出には使わない、CLI と拡張は WebUI の承認の画面に回す、使い捨ての復旧コード 10 個）
 - [ADR 0016](docs/adr/0016-account-lifecycle.md)：アカウントの基本機能。登録できるかを Secret Key を作る前に確かめる・招待コード、マスターパスワードの変更（Vault Key はそのまま全 Vault をラップし直す）、メールアドレスの変更（鍵の導出に関わらない）、忘れたときの道（緊急キットと、消して作り直す道）、アカウントの削除
 - [ADR 0017](docs/adr/0017-passkey-prf-unlock-and-account-key.md)：パスキーの PRF 拡張で、マスターパスワードなしにデータを開く。#163 と共通の土台として Account Key を足し、PRF の値（と Secret Key）から作った鍵で Account Key を包む
 - [ADR 0018](docs/adr/0018-recovery-key.md)：マスターパスワードを忘れたときの復旧キー。復旧キーと Secret Key から作った鍵で ADR 0017 の Account Key を包み、使ったら作り直す
 - [ADR 0019](docs/adr/0019-account-key-rotation.md)：Account Key の作り直し。保留の Account Key を置き、Vault ごとのローテーション（ADR 0013）で新しい Vault Key を保留の Account Key でラップし、全 Vault がそろったら確定する
+- [ADR 0020](docs/adr/0020-vault-creation-with-windows-agent.md)：Windows 常駐エージェントを使う環境での Vault の作成。アカウントの公開鍵で新しい Vault Key をラップし、作成者を常駐サービスの署名で確かめる。拡張への検証結果の引き渡し
+- [ADR 0021](docs/adr/0021-cli-login-and-unlock-by-approval.md)：WebUI のパスキーの承認で CLI にログインし、Windows Hello で Vault を解錠する。WebUI からの Vault Key の預託
+- [ADR 0022](docs/adr/0022-linux-unlock-keyring.md)：Linux の期限付きの解錠鍵を、アカウント専用の鍵束に置く
 
 ## セキュリティ・暗号実装の原則
 

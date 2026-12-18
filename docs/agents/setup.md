@@ -6,9 +6,11 @@ serk が何かを説明するときは、[README](../../README.md) の冒頭を�
 ## 最初に守ること
 
 1. **秘密の値を会話に出さない。** マスターパスワード、Secret Key、取り込むシークレットの値を、利用者に貼らせない・聞かない。コマンドの引数、環境変数、ファイルにも書かない
-2. **ログインと解錠は [#235](https://github.com/yukimasaki/serk/issues/235) を直すまで、利用者に実行してもらう。** `serk register`・`serk login`・`serk unlock` は、制御端末（`/dev/tty`）から直接読みます。エージェントのシェルには端末が無いので、`端末（/dev/tty）を開けません` で止まります。利用者に、自分の端末でコマンドを流すよう頼んでください。`script`・`expect` などで端末を作り、代わりに入力しないでください
-   - パスキーを登録したアカウントでは、`serk login` が承認の URL とコードを出して待ちます。利用者に、ブラウザの承認の画面でコードを確かめてパスキーで承認してもらってください。パスキーが手元に無ければ、`--recovery-code` を付けて流し直してもらい、復旧コードを入れてもらいます
-3. **解錠のあとは、エージェントが流してよい。** 利用者が解錠すると（Linux と `--no-agent` の WSL は、カーネルの鍵束に 15 分）、同じ OS のユーザーで動くエージェントのシェルから、`serk status`・`serk vault ...`・`serk import ...`・`serk item list` を流せます。切れたら、利用者に `serk unlock` を頼みます
+2. **ログインと解錠は、エージェントのシェルから流せるものと、利用者の端末が要るものを分ける。** エージェントのシェルには制御端末（`/dev/tty`）が無いので、パスワードや Secret Key を聞くコマンドは流せません（`端末（/dev/tty）を開けません`）。`script`・`expect` などで端末を作り、代わりに入力しないでください
+   - **Windows Hello を使う WSL（5 で常駐エージェントを入れた WSL）**：エージェントが `serk login --approval --server <URL> --email <メール>` と `serk unlock` を流せます。ログインは WebUI の承認（パスキー）、解錠は Windows Hello です。利用者には、CLI が出した URL の画面で、端末名とコードを CLI の表示と照らして承認してもらいます
+   - **Linux と、`--no-agent` を付ける WSL**：`serk register`・`serk login`・`serk unlock` は制御端末から読むので、利用者に自分の端末で流してもらいます。パスキーを登録したアカウントでは、`serk login` が承認の URL とコードを出して待つので、利用者にブラウザで承認してもらいます（パスキーが手元に無ければ `--recovery-code` を付けて流し直してもらい、復旧コードを入れてもらいます）
+   - `serk login --approval` は `--no-agent` と一緒に使えません（引数のエラーになる）。承認にはパスキーが要るので、無いアカウントでは WebUI の設定で登録してもらうか、パスワードでのログインに切り替えます
+3. **解錠のあとは、エージェントが流してよい。** 解錠すると（Linux と `--no-agent` の WSL は、カーネルの鍵束に 15 分。WSL の常駐エージェントの方式は、預けた鍵を Windows Hello で使う）、同じ OS のユーザーで動くエージェントのシェルから、`serk status`・`serk vault ...`・`serk import ...`・`serk item list` を流せます。切れたら、WSL の常駐エージェントの方式はエージェントが `serk unlock`、Linux と `--no-agent` の WSL は利用者に `serk unlock` を頼みます
 4. **取り込み元のファイルの中身を読まない。** Bitwarden の書き出しや `.env` を `cat`・`head`・エディタで開かず、パスを CLI に渡すだけにします
 5. **利用者には、決めることだけを 1 つずつ聞く。** 調べれば分かること（OS、入っているコマンド）は聞きません
 
@@ -99,38 +101,61 @@ command -v serk && serk --version
 
 Releases に `serk-setup-<版>.exe` が無いときは、利用者にそう伝え、`--no-agent`（カーネルの鍵束で解錠する）で進めます。あとから常駐エージェントに切り替えるときは、`serk logout` のあとで `--no-agent` を付けずに `serk login` し直します。
 
-## 6. アカウントを作り、ログインする（利用者の端末で）
+## 6. アカウントを作り、ログインする
 
-[#235](https://github.com/yukimasaki/serk/issues/235) を直すまで、利用者に次のコマンドを自分の端末で流すよう頼みます。URL とメールアドレスは、2 で決めた値に置き換えて渡します。
+### 6-a. まだアカウントが無いとき
 
-```sh
-# Linux と、Windows Hello を使わない WSL
-serk register --server https://serk.example.com --email dev@example.com --no-agent
+利用者のターミナルを使わずに済ませるなら、WebUI の［アカウントを作成］で作ってもらいます（サーバの URL をブラウザで開く）。Secret Key は登録の画面に出るので、利用者が控えます。
 
-# Windows Hello を使う WSL（5 で常駐エージェントを入れたあと。--no-agent を付けない）
-serk register --server https://serk.example.com --email dev@example.com
-```
-
-利用者に、先に次のことを伝えます。
-
-- マスターパスワード（12 文字以上）を 2 回聞かれる
-- Secret Key が表示される。パスワードとは別の安全な場所に控え、確認のためにもう一度入力する。**Secret Key は、あとから表示できず、会話にも貼らない**
-- 終わると、そのままログインと解錠が済む
-
-`このメールアドレスは登録済みです` で止まったときや、すでにアカウントがあるときは、`serk register` の代わりに `serk login`（引数は同じ）を頼みます。WebUI（サーバの URL をブラウザで開き［新規登録］）で作ってから `serk login` してもかまいません。macOS と WSL の無い Windows では、WebUI で登録して終わりです。
+`serk register --server https://serk.example.com --email dev@example.com` は、マスターパスワード（12 文字以上、2 回）と、表示した Secret Key の確認を制御端末から読むので、利用者の端末でだけ流します。Secret Key はあとから表示できず、会話にも貼りません。
 
 `このサーバはアカウントの登録を受け付けていません` で止まったら、そのサーバは登録を閉じています。サーバの管理者に開けてもらうよう、利用者に伝えます。
 
-利用者が終わったと言ったら、エージェントが確かめます。
+macOS と WSL の無い Windows では、WebUI で登録して終わりです（CLI はまだ使えません）。
+
+### 6-b. ログインと解錠
+
+2 で決めたサーバとメールアドレスを、次のコマンドに埋めます。
+
+**Windows Hello を使う WSL（常駐エージェントの方式）**
+
+エージェントがログインし、利用者は出た画面で承認します。
 
 ```sh
-serk status --json   # "logged_in":true で、"server" と "email" が利用者の言ったものと同じこと
-serk agent status    # Windows Hello を使う WSL だけ。サービスモードになっていること
+serk login --approval --server https://serk.example.com --email dev@example.com
 ```
 
-`serk status --json` が `--json` を知らないと言って失敗したら、`--json` に対応する前の CLI です。新しいリリースに上げるか、このリポジトリからビルドし直します。
+- CLI が、WebUI の承認の URL・端末名・コードを出して待ちます。利用者に、URL をブラウザで開いてもらい、端末名とコードが CLI の表示と同じことを確かめて、パスキーで承認してもらいます（ログインしていない WebUI でも承認できます）
+- 承認にはパスキーが要ります。無ければ、先に WebUI の設定のパスキーの節で登録してもらうか、パスワードでの `serk login` に切り替えます
+- WebUI と Windows サービスがまだペアリングしていないときは、初回だけ [6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl) を行います。エージェントが `serk agent pair-web` を流し、利用者が WebUI と Windows Hello で承認します。Vault の鍵の預託と、Vault 作成用の公開鍵の登録は、このペアリングのあとに行えます
+- そのあと、エージェントが `serk unlock` を流します。Windows Hello の承認だけで解錠されます
+- 預けるよう案内された Vault は、`serk vault list --json` の ID を使って 1 つずつ預けてもらい、もう一度 `serk unlock` を流します
 
-### 6-b. Windows サービスと WebUI をペアリングする（Windows Hello を使う WSL）
+  ```sh
+  serk agent deposit-vault <Vault ID>
+  serk unlock
+  ```
+
+  WebUI にログインして解錠した状態で、対象を確かめて［鍵を預ける］を押し、Windows Hello で承認します。1 つも預けていないと `serk unlock` は止まり、一部だけなら警告を出して残りの Vault は使わずに続きます
+- サーバの設定：パスキーの承認には、サーバに WebAuthn のオリジンが要ります（`SERK_PUBLIC_URL`。ループバックで試すときは既定の `http://localhost:<port>`）。版 2 への切り替えには `SERK_KEY_HIERARCHY_V2` が要ります。無効のサーバでは承認が通らないので、サーバの管理者に頼むか、パスワードでの `serk login` に切り替えます
+
+**Linux と、`--no-agent` の WSL（カーネルの鍵束の方式）**
+
+利用者が、自分の端末で流します。エージェントは代わりに入力しません。
+
+```sh
+# アカウントがまだ無いとき（6-a の代わりに登録から）
+serk register --server https://serk.example.com --email dev@example.com --no-agent
+
+# アカウントがあるとき
+serk login --server https://serk.example.com --email dev@example.com --no-agent
+```
+
+- `--no-agent` は、Windows Hello を使わないときだけ付けます（Linux では付けなくても同じ動きです）
+- マスターパスワードと Secret Key を聞かれます。解錠は 15 分で切れるので、切れたら利用者に `serk unlock` を端末で流してもらいます
+- `このメールアドレスは登録済みです` で止まったら、`serk register` の代わりに `serk login`（引数は同じ）を頼みます
+
+### 6-c. Windows サービスと WebUI をペアリングする（Windows Hello を使う WSL）
 
 Vault の鍵を WebUI から預ける前に、WebUI と Windows サービスをペアリングします（#277）。Chrome 拡張を入れた同じ端末で行います。
 
@@ -143,20 +168,37 @@ Vault の鍵を WebUI から預ける前に、WebUI と Windows サービスを�
 - Chrome 拡張を使えないときだけ、`serk agent pair-web --manual` を使います。WebUI の `?pair-local=` の画面でコードを作り、CLI に打ち込む今までの形です
 - エージェントが `serk agent pair-web --json` で流すと、最後に `{"paired":true}` だけが標準出力に出ます（URL と案内は標準エラー）
 
+### 6-d. 確かめる
+
+```sh
+serk status --json   # "logged_in":true で、"server" と "email" が決めた値と同じこと
+serk agent status    # Windows Hello を使う WSL だけ。サービスモードになっていること
+```
+
+`serk status --json` が `--json` を知らないと言って失敗したら、`--json` に対応する前の CLI です。新しいリリースに上げるか、このリポジトリからビルドし直します。
+
 ## 7. Vault を作る
 
 利用者に Vault の名前を聞き（例：`dev`、`personal`）、エージェントが作ります。名前は `serk://<Vault>/<アイテム>/<フィールド>` の参照に使うので、文字・数字・`-`・`_`・`.` だけにします（空白や `/` は使えない。`serk vault create` はほかの文字があると作らずに止まる）。同じ名前の Vault は作れません。
 
-Windows Hello を使う WSL（常駐エージェントの方式）では、`serk vault create` がマスターパスワードを聞くので、エージェントは流しません。利用者に `serk vault create <名前> && serk vault list --json` を自分の端末で流してもらい、出た JSON を貼ってもらいます（[#234](https://github.com/yukimasaki/serk/issues/234) を直すまでの案内）。
+**Windows Hello を使う WSL（常駐エージェントの方式）**
 
 ```sh
-serk vault create dev
+serk vault create dev --require-windows-hello
 serk vault list --json    # "vaults" に "name":"dev" があること
 ```
 
-移行のために Windows Hello だけで通常 Vault を作る場合は、[移行手順の初回登録](import.md)を済ませ、`serk vault create dev --require-windows-hello` を実行します。
+- 常駐サービスが作れるときは、作成のたびに Windows Hello で承認します。マスターパスワードは聞きません
+- この道には、サーバの `SERK_PUBLIC_VAULT_WRAP=true`（既定は無効）、Vault 作成用の公開鍵の登録（`serk account register-vault-creator`。初回は `--initialize`）、版 2 のアカウントが要ります。登録のコマンドはエージェントが流し、利用者は WebUI の画面でパスキーと Windows Hello の承認を行います
+- `--require-windows-hello` は必ず付けます。付けないと、この道が使えないときにマスターパスワードを聞く道へ進みます
+- `サーバの公開鍵ラップによる Vault 作成が無効です` か `Windows Hello による Vault の作成を利用できません` で止まったら、利用者に WebUI の［新規 Vault］で作ってもらいます。続けて、エージェントが `serk vault list --json` で ID を確かめ、`serk agent deposit-vault <Vault ID>` を流します。利用者は WebUI と Windows Hello で承認します（6-b の預け方と同じ）
+- 高機密の Vault は、常駐サービスでは作れません（`--sensitive` を付けた作成も同じです）。WebUI の［新規 Vault］で高機密にして作ってもらいます。ただし、下のポリシーの設定は、パスワードでのログインか解錠で預けた鍵にだけ使えます。`serk agent deposit-vault` で預けた Vault では失敗するので、その高機密の Vault への取り込みは保留し、利用者に伝えます
 
-本番の値を入れる Vault には `--sensitive` を付けます。Windows の常駐サービスで毎回の承認を有効にするには、エージェントが対象を指定して次のコマンドを実行します。
+**Linux と、`--no-agent` の WSL（カーネルの鍵束の方式）**
+
+鍵束が解錠していれば、エージェントが `serk vault create dev` を流せます。ロックされていれば、利用者に端末で `serk unlock` を頼みます（`serk unlock` はパスワードを聞くので、エージェントは流せません）。高機密は `serk vault create dev --sensitive` で作れます。
+
+本番の値を入れる Vault は高機密にします（WebUI で作るときは高機密のチェック、Linux の CLI は `--sensitive`）。Windows の常駐サービスで毎回の承認を有効にするには、エージェントが対象を指定して次のコマンドを実行します。
 
 ```sh
 serk agent set-policy --from-marks --vault <VaultのID>
@@ -175,22 +217,32 @@ serk agent set-policy --from-marks --vault <VaultのID>
 - 値を 1 つ読む：`serk read serk://<Vault>/<アイテム>/<フィールド>`
 - 値をファイルに書かずにアプリへ渡す：`serk run --env-file .env.serk -- <コマンド>`（`.env.serk` には `API_TOKEN=serk://dev/api/token` のように参照だけを書く）
 - テンプレートに差し込む：`serk inject -i config.tpl -o config.yaml`
-- 解錠は 15 分で切れる。切れたら `serk unlock`
+- 解錠は時間がたつと切れる（Linux と `--no-agent` の WSL の鍵束は 15 分）。切れたら `serk unlock`（WSL の常駐エージェントの方式はエージェントが流せ、Windows Hello で解錠する）
+- サーバのセッションが切れたら、WSL の常駐エージェントの方式は `serk login --approval`、それ以外は利用者の端末で `serk login`
 - WebUI は、サーバの URL をブラウザで開く
 
 ## 困ったとき
 
 | 出たもの | 原因と対処 |
 |---|---|
-| `端末（/dev/tty）を開けません` | エージェントのシェルで、パスワードを聞くコマンドを流した。利用者に自分の端末で流してもらう |
+| `端末（/dev/tty）を開けません` | エージェントのシェルで、パスワードや Secret Key を聞くコマンドを流した。WSL の常駐エージェントの方式なら `serk login --approval`・`serk unlock` に切り替える。ほかは利用者の端末で流してもらう |
+| `承認ログインには WSL2 の Windows 常駐エージェントが必要です` | `--no-agent` を付けたか、WSL でない（Linux）。パスワードでの `serk login` を利用者の端末で流してもらう |
+| `このサーバでは承認ログインを利用できません` | サーバがパスキーの承認に対応していない（`SERK_PUBLIC_URL` が未設定など）。パスワードでの `serk login` を利用者の端末で流してもらう |
+| 承認の画面でパスキーが出ない・承認が通らない | そのアカウントにパスキーが無い、版 2 でない、Account Key の作り直しが途中、のどれか。WebUI の設定でパスキーを登録してもらう。直らなければパスワードでの `serk login` を利用者の端末で流してもらう |
+| `エージェントに接続できません` | 常駐エージェントが入っていない・動いていない。5 を済ませる |
+| `先に serk agent pair-web で WebUI を登録してください` | WebUI と Windows サービスがペアリングしていない。エージェントが `serk agent pair-web` を流し、利用者が WebUI と Windows Hello で承認する（[6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)） |
+| `serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください | エージェントに鍵が未預託。`serk agent deposit-vault <Vault ID>` を流し、WebUI で承認してもらう。パスワードで預けるなら、利用者の端末で `serk unlock --rekey` |
+| `サーバの公開鍵ラップによる Vault 作成が無効です`・`Windows Hello による Vault の作成を利用できません` | サーバの `SERK_PUBLIC_VAULT_WRAP` が無効（既定）か、作成用の公開鍵の登録が無い。[7](#7-vault-を作る) のとおり、WebUI で作ってから鍵を預ける。サーバの管理者が設定を有効にすれば CLI から作れる |
+| `この Vault の操作は WebUI で行ってください` | 承認ログインのセッションで、マスターパスワードが要る操作（Vault の作成・編集・鍵のローテーションなど）を CLI で流した。WebUI で行う |
+| `Vault 作成用の公開鍵を serk account register-vault-creator で登録してください` | 7 の登録を行う（WebUI で承認） |
+| `ロックされています。serk unlock を実行してください` | 解錠が切れた。WSL の常駐エージェントはエージェントが `serk unlock`、Linux と `--no-agent` の WSL は利用者の端末で `serk unlock` を流してもらう |
 | `カーネルの鍵束を使えません（この OS には対応していません）` | macOS か、WSL の無い Windows で CLI を流した。CLI はまだ使えない |
 | `このサーバはアカウントの登録を受け付けていません` | サーバが登録を閉じている。サーバの管理者に頼む |
-| ``ロックされています。`serk unlock` を実行してください`` | 解錠が切れた。利用者に自分の端末で `serk unlock` を流してもらう |
 | `Windows の serk を更新してください` | Windows のサービス（serk-win-agent.exe）がペアリングの新しい形を知らない版。利用者に `serk-setup-<版>.exe` で入れ直してもらう |
 | `ペアリングが中止されたか、期限が切れました。もう一度実行してください` | WebUI で取りやめたか、要求の期限（5 分）が切れた。もう一度 `serk agent pair-web` を流す |
 | WebUI に `Chrome 拡張をインストールしてください` | Chrome 拡張が無い（またはこのページからつながらない）。入れてもらう |
 | WebUI に `Chrome 拡張を更新してください` | Chrome 拡張が古い。更新してもらう |
-| WebUI に `このサーバを Chrome 拡張に登録してください` | 拡張がこのサーバの origin の権限を持っていない。WebUI のログインのときに許可してもらう |
+| WebUI に `このサーバを Chrome 拡張に登録してください` | 拡張がこのサーバの origin の権限を持っていない。Chrome 拡張でこのサーバにログインする（ログインのときに許可を求められる） |
 | `WebUI のペアリングは登録済みです` | もう登録済み。`serk agent pair-web --replace` で更新する |
 | `ペアリングの試行が多すぎます` | `pair_commit` の回数の上限（10 分に 5 回）。10 分ほど待ってからやり直す |
 | サーバに届かない | `curl -fsS <URL>/api/v1/health` で確かめる。http の URL は、ループバックのときしか使えない |

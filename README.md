@@ -26,7 +26,7 @@ AI エージェントと一緒にコードを書いていて、平文の `.env` 
 
 ## 始め方
 
-**エージェントに頼む**：このリポジトリの URL をエージェントに渡し、「docs/agents/setup.md に沿って serk をセットアップして」と頼みます。エージェントは環境を調べ、サーバの置き方・メールアドレス・移行元を 1 つずつ聞きながら進めます。マスターパスワードと Secret Key は、エージェントに伝えず、自分の端末で `serk` に直接入力します。
+**エージェントに頼む**：このリポジトリの URL をエージェントに渡し、「docs/agents/setup.md に沿って serk をセットアップして」と頼みます。エージェントは環境を調べ、サーバの置き方・メールアドレス・移行元を 1 つずつ聞きながら進めます。マスターパスワードと Secret Key は、エージェントに伝えません。WSL で Windows Hello を使う構成では、エージェントが CLI を動かし、利用者は WebUI の承認（パスキー）と Windows Hello で応じます。パスワードが要る操作は、利用者が自分の端末で行います。
 
 **手で進める**：手元で試すなら、下の「試してみる」に沿って進めます。常設するときの手順は [docs/agents/setup.md](docs/agents/setup.md) を、エージェントに頼まずにそのまま読んで進めてください。
 
@@ -280,6 +280,7 @@ bun run typecheck && bun run lint && bun run test && bun run build
 - [移行の手順（エージェント向け）](docs/agents/import.md)
 - [アカウントの鍵の再生成（漏えいを疑ったときの手順）](docs/help/account-key-rotation.md)
 - [アカウントの鍵の再生成の手順（エージェント向け）](docs/agents/account-key-rotation.md)
+- [署名鍵の交換と失効の手順（エージェント向け）](docs/agents/creator-key-revocation.md)
 - [serk を開発するときの規約](AGENTS.md)
 
 ## ライセンス

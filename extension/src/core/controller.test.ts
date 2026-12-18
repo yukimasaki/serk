@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiClient, ApiError } from "@web/api/client";
+import { ApiClient, ApiError, type CreatorRegistry } from "@web/api/client";
 import { FakeServer } from "@web/test/fakeServer";
 import { upgradeAccountToV2 } from "@web/test/keyHierarchy";
 import { creatorPinPrefix } from "@web/wasm/creatorPin";
@@ -95,6 +95,21 @@ function stored() {
     account: parseAccount(platform.local.read(LOCAL_ACCOUNT))!,
     unlock: parseUnlock(platform.session.read(SESSION_UNLOCK)),
   };
+}
+
+type Sent = { documentId: string; message: { serk: string; password?: string; submit?: boolean } };
+function withPages(): Sent[] {
+  const sent: Sent[] = [];
+  platform.pages = {
+    getAllFrames: async () => [{ frameId: 0, parentFrameId: -1, url: "https://example.com/login", documentId: "d0", documentLifecycle: "active" }],
+    send: async (_tab, _frame, documentId, message) => {
+      sent.push({ documentId, message: { ...message } });
+      if (message.serk === "scan") return { origin: "https://example.com", field: { token: "t", destination: "https://example.com/session", explicit: true } };
+      if (message.serk === "destination") return { found: true, destination: "https://example.com/session", explicit: true };
+      return { result: message.submit ? "submitted" : "filled" };
+    },
+  };
+  return sent;
 }
 
 describe("ログインと Vault の選択", () => {
@@ -276,12 +291,12 @@ describe("鍵の置き場と、service worker の再起動", () => {
 });
 
 describe("公開鍵ラップの Vault", () => {
-  async function preparePublicVault() {
+  async function preparePublicVault(revocations?: CreatorRegistry[]) {
     server.accountApi = true;
     server.keyHierarchyV2 = true;
     server.kdfTarget = server.kdf;
     await upgradeAccountToV2(EMAIL, PASSWORD, seeded.secretKey, BASE);
-    const state = await addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
+    const state = await addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id, revocations);
     const pin = server.creatorCheckpoints.get(EMAIL)!;
     await platform.local.set({ [creatorPinPrefix(pin.account_id, pin.account_key_id)]: JSON.stringify(pin) });
     return state;
@@ -336,6 +351,56 @@ describe("公開鍵ラップの Vault", () => {
     } finally {
       read.mockRestore();
     }
+  });
+
+  /** 両方の Vault を選んで開き、拒否した Vault の中身がどこにも出ないことを確かめる。 */
+  async function expectRejected(): Promise<void> {
+    const c = new Controller(platform);
+    const login = await call(c, loginRequest());
+    expect(login.view.candidates.map((v) => v.id)).toEqual([secretVault().id]);
+    expect((await call(c, { type: "select", vaultIds: [loginVault().id] })).ok).toBe(false);
+    const selected = await call(c, { type: "select", vaultIds: [secretVault().id] });
+    expect(selected.view.items.map((item) => item.title)).toEqual(["Prod key"]);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    const matches = (await call(c, { type: "candidates", tabId: 1 })).view.matches;
+    expect(matches.map((m) => m.title)).toEqual(["Prod key"]);
+    expect(JSON.stringify(c.view())).not.toContain("Example");
+    await call(c, { type: "logout" });
+  }
+
+  it("確認値の無い新しいブラウザでは公開鍵ラップの Vault を開かず、取り込むと開く", async () => {
+    await preparePublicVault();
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    await platform.local.remove([creatorPinPrefix(pin.account_id, pin.account_key_id)]);
+    withPages();
+    await expectRejected();
+
+    const c = new Controller(platform);
+    expect((await call(c, { type: "trustCreatorCheckpoint", contents: JSON.stringify(pin) })).ok).toBe(true);
+    const opened = await signIn(c);
+    expect(opened.view.items.map((item) => item.title)).toEqual(["Example"]);
+    const matches = (await call(c, { type: "candidates", tabId: 1 })).view.matches;
+    expect(matches.map((m) => m.title)).toEqual(["Example"]);
+  });
+
+  it("失効した署名鍵と、合わない署名の Vault は、復号も入力の候補の表示もしない", async () => {
+    const revocations: CreatorRegistry[] = [];
+    await preparePublicVault(revocations);
+    withPages();
+    const registry = server.creatorRegistries.get(EMAIL)!;
+    const vault = server.vaults.get(loginVault().id)!;
+    const signed = vault.wrapped_key;
+    const parts = signed.split(":");
+    parts[4] = "A".repeat(parts[4]!.length);
+    vault.wrapped_key = parts.join(":");
+    await expectRejected();
+
+    vault.wrapped_key = signed;
+    server.creatorRegistries.set(EMAIL, revocations[0]!);
+    await expectRejected();
+    // 失効を確かめたあとは、前の一覧を返されても開かない。
+    server.creatorRegistries.set(EMAIL, registry);
+    await expectRejected();
   });
 
   it("別アカウントの公開鍵レコードを拒否し、対称ラップの Vault は開く", async () => {
@@ -809,21 +874,6 @@ describe("起動の失敗と、届かなかった失効", () => {
 });
 
 describe("候補と入力（ADR 0014 の 4）", () => {
-  type Sent = { documentId: string; message: { serk: string; password?: string; submit?: boolean } };
-  function withPages(): Sent[] {
-    const sent: Sent[] = [];
-    platform.pages = {
-      getAllFrames: async () => [{ frameId: 0, parentFrameId: -1, url: "https://example.com/login", documentId: "d0", documentLifecycle: "active" }],
-      send: async (_tab, _frame, documentId, message) => {
-        sent.push({ documentId, message: { ...message } });
-        if (message.serk === "scan") return { origin: "https://example.com", field: { token: "t", destination: "https://example.com/session", explicit: true } };
-        if (message.serk === "destination") return { found: true, destination: "https://example.com/session", explicit: true };
-        return { result: message.submit ? "submitted" : "filled" };
-      },
-    };
-    return sent;
-  }
-
   it("選んだ Vault のログイン情報だけを候補にし、選ぶと値を content script に渡す。応答には値を入れない", async () => {
     const sent = withPages();
     const c = new Controller(platform);

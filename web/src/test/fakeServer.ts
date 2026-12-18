@@ -116,6 +116,8 @@ export class FakeServer {
   passkeyUnlock = true;
   /** パスキーだけのログインで、ラップの無いパスキー（ロック解除が無効）として 403 `prf_not_enabled` を返す。 */
   prfNotEnabled = false;
+  /** 復旧キー（メールアドレスごと、ADR 0018）。確認（`/confirm`）の段は省き、預けたものをすぐ使えるとみなす。 */
+  recoveryKeys = new Map<string, { id: string; wrapped: string; accountKeyId: string; authKey: string }>();
   private pendingLogins = new Map<string, { email: string; secret: string; approved: boolean }>();
   /** 承認の画面の origin（`SERK_PUBLIC_URL`）。 */
   publicUrl = "http://localhost";
@@ -304,6 +306,36 @@ export class FakeServer {
     if (path === "/auth/kdf-params" && method === "POST") {
       const user = this.users.get(String(b.email));
       return json(200, user?.kdf ?? { ...this.kdf, salt: "AAAAAAAAAAAAAAAAAAAAAA" });
+    }
+    // 復旧キーでの復旧（ADR 0018）。2 つ目の要素の無いアカウントだけをまねる。
+    if (path === "/auth/recovery/start" && method === "POST") {
+      const user = this.users.get(String(b.email));
+      const key = this.recoveryKeys.get(String(b.email));
+      if (!user || !key || key.authKey !== b.recovery_auth_key) return json(401, { error: "invalid_credentials" });
+      return json(200, {
+        recovery_id: key.id,
+        recovery_secret: user.email,
+        second_factor_required: false,
+        recovery_key_id: key.id,
+        account_key_id: key.accountKeyId,
+        recovery_wrapped_account_key: key.wrapped,
+        kdf: user.kdf,
+        master_key_generation: user.masterGeneration,
+        master_kdf_target: this.kdfTarget,
+        master_kdf_cost: user.masterKdf,
+      });
+    }
+    if (path === "/auth/recovery/complete" && method === "POST") {
+      const user = this.user(String(b.recovery_secret));
+      if (!this.recoveryKeys.delete(user.email)) return json(401, { error: "invalid_credentials" });
+      if (b.expected_generation !== user.masterGeneration) return json(409, { error: "master_key_changed" });
+      if (b.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
+      user.wrappedAccountKey = String(b.wrapped_account_key);
+      user.masterKdf = b.master_kdf as MasterKdf;
+      user.masterGeneration += 1;
+      user.authKey = String(b.new_auth_key);
+      for (const s of this.sessions.values()) if (s.email === user.email) s.revoked = true;
+      return json(200, { master_key_generation: user.masterGeneration, session: this.issueTokens(user.email) });
     }
     // 実物と同じく、登録を閉じていれば（`SERK_SIGNUPS_ALLOWED=false`）どちらも 403 で断る。
     if ((path === "/auth/registration-params" || path === "/auth/register") && !this.signupsAllowed) {
@@ -699,6 +731,18 @@ export class FakeServer {
     }
     if (path === "/account/key-hierarchy/staged-vaults" && method === "DELETE") {
       this.stagedKeyHierarchy.delete(url.searchParams.get("account_key_id") ?? "");
+      return new Response(null, { status: 204 });
+    }
+
+    if (path === "/account/recovery-key" && method === "PUT") {
+      if (b.current_auth_key !== user.authKey) return json(403, { error: "reauthentication_failed" });
+      if (b.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
+      this.recoveryKeys.set(user.email, {
+        id: String(b.recovery_key_id),
+        wrapped: String(b.recovery_wrapped_account_key),
+        accountKeyId: String(b.account_key_id),
+        authKey: String(b.recovery_auth_key),
+      });
       return new Response(null, { status: 204 });
     }
 

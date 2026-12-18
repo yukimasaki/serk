@@ -35,4 +35,4 @@
 
 - ほかの端末はログアウトしています。利用者に、各端末でログインし直してもらいます
 - パスキーでのロック解除と復旧キーは、設定し直してもらいます
-- Windows サービスを使う場合は、WebUI のペアリング（`serk agent pair-web --replace`）を新しい Account Key で更新し、Vault 作成用の公開鍵の登録（`serk account register-vault-creator`）を行います。ペアリングの更新は、移行を始める前に済ませます。エージェントが `serk agent pair-web --replace` を流し、利用者が WebUI の［更新を開始］と Windows Hello の承認を行います（[セットアップ](setup.md)の 6-b）
+- Windows サービスを使う場合は、WebUI のペアリング（`serk agent pair-web --replace`）を新しい Account Key で更新し、Vault 作成用の公開鍵の登録（`serk account register-vault-creator`）を行います。ペアリングの更新は、移行を始める前に済ませます。エージェントが `serk agent pair-web --replace` を流し、利用者が WebUI の［更新を開始］と Windows Hello の承認を行います（[セットアップ](setup.md#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)）
