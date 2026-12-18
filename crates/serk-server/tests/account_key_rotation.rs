@@ -1681,6 +1681,64 @@ async fn stored_registry(app: &TestApp, a: &V2) -> serk_core::creator::CreatorRe
     serde_json::from_value(res.body).unwrap()
 }
 
+/// 一覧の更新は、版を 1 つ進める失効と追加だけを受ける。
+#[tokio::test]
+async fn creator_registry_accepts_only_forward_revocation() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = hpke_test_app(&pool).await;
+    let a = v2_account(&app, "registry@example.com", &[]).await;
+    let first = register_creator(&app, &a).await.registry;
+    let other = serk_core::creator::CreatorSigningKey::generate().unwrap();
+
+    let transition = (
+        StatusCode::BAD_REQUEST,
+        "invalid_creator_registry_transition",
+    );
+    let refuse = async |next: &serk_core::creator::CreatorRegistry,
+                        expected: (StatusCode, &str),
+                        current: &serk_core::creator::CreatorRegistry| {
+        let res = put_registry(&app, &a, next, &[]).await;
+        assert_eq!(res.status, expected.0, "{}", res.raw);
+        assert_eq!(res.body["error"], expected.1);
+        assert_eq!(&stored_registry(&app, &a).await, current);
+    };
+    // 行の削除と、公開鍵・サービスの差し替え。
+    refuse(
+        &next_registry(&a, &first, |r| r.signers.clear()),
+        transition,
+        &first,
+    )
+    .await;
+    let replaced = next_registry(&a, &first, |r| {
+        r.signers[0].signer_id = other.signer_id();
+        r.signers[0].public_key = other.public_key();
+    });
+    refuse(&replaced, transition, &first).await;
+    let service = generate_key_id().unwrap();
+    let moved = next_registry(&a, &first, |r| r.signers[0].service_id = service);
+    refuse(&moved, transition, &first).await;
+    // 版の飛び・据え置き。
+    let changed = (StatusCode::CONFLICT, "creator_registry_changed");
+    for version in [1, 3] {
+        let skipped = next_registry(&a, &first, |r| {
+            r.version = version;
+            r.signers[0].revoked = true;
+        });
+        refuse(&skipped, changed, &first).await;
+    }
+
+    let revoked = next_registry(&a, &first, |r| r.signers[0].revoked = true);
+    let res = put_registry(&app, &a, &revoked, &[]).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(stored_registry(&app, &a).await, revoked);
+
+    // 失効の取り消し。
+    let restored = next_registry(&a, &revoked, |r| r.signers[0].revoked = false);
+    refuse(&restored, transition, &revoked).await;
+    // 前の版への巻き戻し。
+    refuse(&first, changed, &revoked).await;
+}
+
 /// 失効する署名鍵に依存する Vault があれば、利用者が確かめた Vault だけのときに限って失効を受ける。
 /// CLI の確認のあとに別の端末が作った Vault も、ここで止まる。
 #[tokio::test]
@@ -1709,6 +1767,31 @@ async fn revoking_a_creator_key_in_use_needs_every_vault_acknowledged() {
     let res = app.post(&a.token, "/api/v1/vaults", body).await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
     assert_eq!(res.body["error"], "invalid_creator_signature");
+}
+
+/// Account Key の作り直しのあいだは、公開鍵ラップの Vault を作れない。
+#[tokio::test]
+async fn account_key_rotation_refuses_new_public_wrapped_vaults() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = hpke_test_app(&pool).await;
+    let a = v2_account(&app, "no-create@example.com", &[]).await;
+    let creator = register_creator(&app, &a).await;
+    let pending = Pending::new();
+    let mut request = begin_body(&a, &pending, 2, &[]);
+    request["migrate_public_wraps"] = json!(true);
+    let token = begin(&app, &a.token, request).await;
+
+    let (body, _) = creator.vault_body(&a, "during-rotation");
+    let res = app.post(&token, "/api/v1/vaults", body.clone()).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "account_key_rotation_pending");
+    assert_eq!(count(&pool, "SELECT count(*) FROM vaults").await, 0);
+
+    // 取りやめれば、同じ要求で作れる。
+    let res = abort(&app, &token, &pending.id).await;
+    assert!(res.status.is_success(), "{}", res.raw);
+    let res = app.post(&token, "/api/v1/vaults", body).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
 }
 
 #[tokio::test]
