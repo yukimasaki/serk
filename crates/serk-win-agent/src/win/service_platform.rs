@@ -13,12 +13,13 @@ use zeroize::Zeroizing;
 
 use super::{dpapi, svcdir};
 use crate::engine::PromptText;
+use crate::key_records::SealedRecords;
 use crate::protocol::ErrorCode;
 use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_slice};
 use crate::service::{Approval, CreatorEnrollment, Platform, PlatformError};
 use crate::svcdata::{
-    POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE, decode_service_unlock_key,
-    encode_policy_version, encode_service_unlock_key,
+    KEY_RECORDS_FILE, POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE,
+    decode_service_unlock_key, encode_policy_version, encode_service_unlock_key,
 };
 use serk_core::creator::CreatorRegistryPin;
 use serk_core::local_transfer::Scope;
@@ -175,7 +176,7 @@ impl Platform for ServicePlatform {
             PlatformError::new(
                 ErrorCode::UnlockKeyUnavailable,
                 format!(
-                    "{m}。管理者が {UNLOCK_KEY_FILE} をバックアップから戻すか、{UNLOCK_KEY_FILE} と {SEALED_FILE} を退避すると、次の解錠で作り直します（預けた鍵は預け直しが要ります）"
+                    "{m}。管理者が {UNLOCK_KEY_FILE} をバックアップから戻すか、{UNLOCK_KEY_FILE} と {SEALED_FILE} と {KEY_RECORDS_FILE} を退避すると、次の解錠で作り直します（預けた鍵は預け直しが要ります）"
                 ),
             )
         };
@@ -244,6 +245,22 @@ impl Platform for ServicePlatform {
 
     fn save_sealed(&self, file: &SealedFile) -> Result<(), PlatformError> {
         self.write(SEALED_FILE, &file.to_json())
+    }
+
+    fn load_key_records(&self) -> Result<Option<SealedRecords>, PlatformError> {
+        match self.read(KEY_RECORDS_FILE)? {
+            Some(bytes) => SealedRecords::from_json(&bytes)
+                .map(Some)
+                .map_err(|e| internal(format!("{KEY_RECORDS_FILE}: {e}"))),
+            None => Ok(None),
+        }
+    }
+
+    fn save_key_records(&self, records: &SealedRecords) -> Result<(), PlatformError> {
+        let bytes = records
+            .to_json()
+            .map_err(|e| internal(format!("{KEY_RECORDS_FILE}: {e}")))?;
+        self.write(KEY_RECORDS_FILE, &bytes)
     }
 
     fn load_web_pairing(

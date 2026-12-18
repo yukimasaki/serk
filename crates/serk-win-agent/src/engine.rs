@@ -24,6 +24,7 @@ use serk_core::{Envelope, Plaintext, SymmetricKey};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::key_records::{KeyRecord, KeyRecords, RecordRoute, SealedRecords, record_mac};
 use crate::policy::{PolicyConfig, VaultPolicy};
 use crate::protocol::{
     DeclaredCaller, KeySelector, Operation, RecordKind, is_hidden_char, is_valid_id,
@@ -786,6 +787,59 @@ impl AgentCore {
             },
         );
         Ok(())
+    }
+
+    /// 鍵の記録を足した、封印済みの記録を作る（ADR 0020 の「保存の順」。保存は呼び出し側が、鍵より先に行う）。
+    ///
+    /// `current` が開けなければエラーを返し、空のもので上書きしない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn records_with(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        mut record: KeyRecord,
+        key: &SymmetricKey,
+        current: Option<&SealedRecords>,
+    ) -> Result<SealedRecords, EngineError> {
+        use base64::Engine as _;
+        let session = self.session_for(now, generation)?;
+        let mut records = match current {
+            Some(sealed) => sealed.open(&session.unlock_key)?,
+            None => KeyRecords::default(),
+        };
+        record.mac = base64::engine::general_purpose::STANDARD.encode(record_mac(
+            &session.unlock_key,
+            key_id,
+            &record.vault_id,
+            key.as_bytes(),
+        ));
+        records.records.insert(key_id.to_string(), record);
+        Ok(records.seal(&session.unlock_key)?)
+    }
+
+    /// 鍵が無くなった `:w:`（`WebDeposit`）の記録を消した、封印済みの記録を作る。消すものが無ければ `None`。
+    ///
+    /// 復元できなかった鍵（`unrestored`）がある `key_id` の記録は残す。`current` が開けなければエラー
+    /// （呼び出し側は、書き換えずに諦める）。
+    pub fn records_without_orphans(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        current: &SealedRecords,
+    ) -> Result<Option<SealedRecords>, EngineError> {
+        let session = self.session_for(now, generation)?;
+        let mut records = current.open(&session.unlock_key)?;
+        let before = records.records.len();
+        records.records.retain(|id, r| {
+            r.route != RecordRoute::WebDeposit
+                || session.keys.contains_key(id)
+                || session.unrestored.contains_key(id)
+        });
+        if records.records.len() == before {
+            return Ok(None);
+        }
+        Ok(Some(records.seal(&session.unlock_key)?))
     }
 
     fn key_in(

@@ -20,6 +20,8 @@ use crate::sealed::{NONCE_LEN, SealError, UnlockKey};
 
 /// 記録のファイルの書式の版。
 pub const KEY_RECORDS_VERSION: u32 = 1;
+/// やり直しの番号の控えが無いペアリングは、最初の番号とみなす（ADR 0020）。
+pub const FIRST_PAIRING_NUMBER: u64 = 0;
 /// 記録の MAC の長さ。
 pub const KEY_RECORD_MAC_LEN: usize = 32;
 

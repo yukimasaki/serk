@@ -52,6 +52,7 @@ use crate::engine::{
     DEVICE_SEALED_REVISION, Decision, EngineError, ForgetRequest, Forgotten, PromptText, StoredKey,
     UnlockMaterial, extension_line, is_device_vault, sanitize_for_prompt,
 };
+use crate::key_records::SealedRecords;
 use crate::policy::PolicyConfig;
 use crate::protocol::{
     CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, ExtensionVaultRef,
@@ -176,6 +177,17 @@ pub trait Platform: Send + Sync {
     fn load_sealed(&self) -> Result<Option<SealedFile>, PlatformError>;
     /// 封印した鍵のファイルを書く（置き換える）。
     fn save_sealed(&self, file: &SealedFile) -> Result<(), PlatformError>;
+    /// 預かった鍵の記録のファイルを読む。無ければ `None`。
+    fn load_key_records(&self) -> Result<Option<SealedRecords>, PlatformError> {
+        Ok(None)
+    }
+    /// 預かった鍵の記録のファイルを書く（置き換える）。
+    fn save_key_records(&self, _records: &SealedRecords) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "サービスモードが必要です",
+        ))
+    }
     /// ポリシーの MAC のファイルを読む。無ければ `None`。
     fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError>;
     /// ポリシーの MAC のファイルを書く（置き換える）。
@@ -1068,6 +1080,7 @@ impl<P: Platform> Service<P> {
         };
         let unlocked = self.core().unlock(self.now(), epoch, material);
         if unlocked.is_ok() {
+            self.prune_web_key_records();
             if let Some(s) = self.signed() {
                 // 残りの解錠の要求を捨てる。期限でのロックはロックの世代番号を変えないので、
                 // 残すと、この解錠が期限で切れたあとに古い署名で解錠し直せてしまう。ロック中に作った
@@ -1597,7 +1610,13 @@ impl<P: Platform> Service<P> {
                     None => continue,
                 },
                 Err(e) => return engine_err(id, &e),
-                Ok(plan) => self.forget_unlocked(id, &req, plan, proof),
+                Ok(plan) => {
+                    let result = self.forget_unlocked(id, &req, plan, proof);
+                    if matches!(&result, Ok((_, false, _))) {
+                        self.prune_web_key_records();
+                    }
+                    result
+                }
             };
             return match outcome {
                 Ok((f, was_locked, via)) => Response::ok(
@@ -2259,10 +2278,15 @@ mod tests {
         prompts: Vec<PromptText>,
         unlock_calls: usize,
         sealed: Option<SealedFile>,
+        key_records: Option<SealedRecords>,
         policy_mac: Option<Vec<u8>>,
         saves: usize,
         fail_save: bool,
         fail_load: bool,
+        fail_records_save: bool,
+        fail_records_load: bool,
+        /// 保存に成功した順（`"keys"`・`"records"`）。
+        save_log: Vec<&'static str>,
         on_unlock: Option<Hook>,
         on_approve: Option<Hook>,
         /// `save_policy` で書いた版番号と本文。
@@ -2411,6 +2435,26 @@ mod tests {
             }
             st.sealed = Some(file.clone());
             st.saves += 1;
+            st.save_log.push("keys");
+            Ok(())
+        }
+        fn load_key_records(&self) -> Result<Option<SealedRecords>, PlatformError> {
+            let st = self.st();
+            if st.fail_records_load {
+                return Err(PlatformError::new(
+                    ErrorCode::Internal,
+                    "key-records.json: broken",
+                ));
+            }
+            Ok(st.key_records.clone())
+        }
+        fn save_key_records(&self, records: &SealedRecords) -> Result<(), PlatformError> {
+            let mut st = self.st();
+            if st.fail_records_save {
+                return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+            }
+            st.key_records = Some(records.clone());
+            st.save_log.push("records");
             Ok(())
         }
         fn load_web_pairing(
@@ -3976,6 +4020,252 @@ mod tests {
                 .keys
                 .contains_key(&key_id)
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // WebUI から預けた鍵の記録（#271。ADR 0020 の「記録の守り方」「保存の順」「記録を消す時」）
+    // ---------------------------------------------------------------------
+
+    const DEP_TAG: &str = "a1a2a3a4a5a6";
+
+    /// WebUI とのペアリングを済ませ、ペアリングの鍵とアカウント ID を返す（`unlock` はしない）。
+    fn web_pair(f: &Signed) -> (serk_core::local_transfer::PairingKey, String) {
+        use serk_core::local_transfer::PairingKey;
+        let account_id = URL_SAFE_NO_PAD.encode([1; 16]);
+        let pairing = PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": PAIR_ORIGIN,
+            "transfer_account_id": account_id, "transfer_account_tag": DEP_TAG,
+            "material": B64.encode(pairing.as_bytes()),
+        })
+        .to_string();
+        assert_eq!(f.approved(&pair, key(), CHOICE_ONCE)["ok"], true);
+        (pairing, account_id)
+    }
+
+    /// 預託を承認まで進め、`local_transfer_commit` の応答を返す。
+    #[allow(clippy::too_many_arguments)]
+    fn web_deposit(
+        f: &Signed,
+        pairing: &serk_core::local_transfer::PairingKey,
+        account_id: &str,
+        vault: &str,
+        generation: u64,
+        key_epoch: u64,
+        key_bytes: u8,
+    ) -> Value {
+        use serk_core::local_transfer::{Offer, Scope, Subject};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let scope = Scope {
+            origin: PAIR_ORIGIN.to_owned(),
+            account_id: account_id.to_owned(),
+            account_key_id: "a1".repeat(16),
+            subject: Subject::VaultKey {
+                vault_id: vault.into(),
+                generation,
+                key_epoch,
+            },
+        };
+        let begin = json!({
+            "v": 2, "cmd": "local_vault_deposit_begin", "transfer_scope": scope,
+            "transfer_account_tag": DEP_TAG,
+        });
+        let offered = f.send(&begin.to_string());
+        let offer: Offer = serde_json::from_value(offered["result"]["offer"].clone()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let reply = offer
+            .respond(pairing, &scope, now, &[key_bytes; 32])
+            .unwrap();
+        let finish =
+            json!({"v": 2, "cmd": "local_transfer_finish", "transfer_reply": reply}).to_string();
+        assert_eq!(
+            f.approved(&finish, key(), CHOICE_ONCE)["result"]["approved"],
+            true
+        );
+        f.send(
+            &json!({"v": 2, "cmd": "local_transfer_commit", "request_nonce": reply.request_id})
+                .to_string(),
+        )
+    }
+
+    fn open_records(f: &Signed) -> crate::key_records::KeyRecords {
+        let sealed = f.mock.st().key_records.clone().unwrap();
+        sealed.open(&f.mock.luk).unwrap()
+    }
+
+    fn deposit_key_id(vault: &str, generation: i64, key_epoch: i64) -> String {
+        serk_core::local_transfer::web_vault_key_id(DEP_TAG, vault, generation, key_epoch)
+    }
+
+    #[test]
+    fn web_deposit_saves_a_record_before_the_key() {
+        // ADR 0020 の「記録の中身」「保存の順」
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        let v = web_deposit(&f, &pairing, &account_id, "dev", 3, 4, 42);
+        assert_eq!(v["result"]["stored"], true, "{v}");
+        let key_id = deposit_key_id("dev", 3, 4);
+        let records = open_records(&f);
+        assert_eq!(records.records.len(), 1);
+        let r = &records.records[&key_id];
+        assert_eq!(r.origin, PAIR_ORIGIN);
+        assert_eq!(r.account_id, account_id);
+        assert_eq!(r.account_tag, DEP_TAG);
+        assert_eq!(r.vault_id, "dev");
+        assert_eq!((r.generation, r.key_epoch), (3, 4));
+        assert_eq!(r.route, crate::key_records::RecordRoute::WebDeposit);
+        assert!(r.verify_mac(&f.mock.luk, &key_id, &[42; 32]));
+        assert!(!r.verify_mac(&f.mock.luk, &key_id, &[43; 32]));
+        let log = f.mock.st().save_log.clone();
+        let rec = log.iter().position(|s| *s == "records").unwrap();
+        let keys = log.iter().position(|s| *s == "keys").unwrap();
+        assert!(rec < keys, "{log:?}");
+    }
+
+    #[test]
+    fn web_deposit_stores_no_key_when_the_record_cannot_be_saved() {
+        // ADR 0020 の 35（記録が先。保存できなければ鍵を預からない）
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        f.mock.st().fail_records_save = true;
+        let v = web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        assert_ne!(v["ok"], true, "{v}");
+        assert!(f.mock.st().sealed.is_none());
+        assert!(f.mock.st().save_log.is_empty());
+    }
+
+    #[test]
+    fn web_deposit_leaves_only_the_record_when_the_key_cannot_be_saved() {
+        // ADR 0020 の「保存の順」（鍵の保存に失敗しても、記録だけが残る。鍵が無いので拡張へは渡らない）
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        f.mock.st().fail_save = true;
+        let v = web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        assert_ne!(v["ok"], true, "{v}");
+        assert!(f.mock.st().sealed.is_none());
+        assert_eq!(open_records(&f).records.len(), 1);
+    }
+
+    #[test]
+    fn web_deposit_does_not_overwrite_records_it_cannot_read() {
+        // ADR 0020 の 41（読めない記録を、空のもので上書きしない）
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        f.mock.st().fail_records_load = true;
+        let v = web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        assert_ne!(v["ok"], true, "{v}");
+        assert!(f.mock.st().key_records.is_none());
+        assert!(f.mock.st().sealed.is_none());
+        f.mock.st().fail_records_load = false;
+        // 別のアンロック鍵で封印した記録
+        let other = crate::sealed::generate_unlock_key().unwrap();
+        let foreign = crate::key_records::KeyRecords::default()
+            .seal(&other)
+            .unwrap();
+        f.mock.st().key_records = Some(foreign.clone());
+        let v = web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        assert_ne!(v["ok"], true, "{v}");
+        assert_eq!(f.mock.st().key_records, Some(foreign));
+        assert!(f.mock.st().sealed.is_none());
+    }
+
+    #[test]
+    fn web_deposit_keeps_the_records_of_other_vaults() {
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        assert_eq!(
+            web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42)["result"]["stored"],
+            true
+        );
+        assert_eq!(
+            web_deposit(&f, &pairing, &account_id, "dev2", 1, 1, 43)["result"]["stored"],
+            true
+        );
+        let records = open_records(&f);
+        assert!(records.records.contains_key(&deposit_key_id("dev", 1, 1)));
+        assert!(records.records.contains_key(&deposit_key_id("dev2", 1, 1)));
+    }
+
+    #[test]
+    fn store_key_does_not_write_records() {
+        let f = Signed::new();
+        f.unlock();
+        let line = STORE_PROD.replace("prod", "dev");
+        assert_eq!(f.send(&line)["ok"], true);
+        assert!(f.mock.st().key_records.is_none());
+        assert_eq!(f.mock.st().save_log, ["keys"]);
+    }
+
+    #[test]
+    fn forgetting_a_web_deposited_key_removes_its_record() {
+        // ADR 0020 の「記録を消す時」（解錠中の削除）
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        web_deposit(&f, &pairing, &account_id, "dev2", 1, 1, 43);
+        let id = deposit_key_id("dev", 1, 1);
+        let v = f.send(&json!({"v": 2, "cmd": "forget_keys", "key_ids": [id]}).to_string());
+        assert_eq!(v["result"]["forgotten"], 1, "{v}");
+        let records = open_records(&f);
+        assert!(!records.records.contains_key(&id));
+        assert!(records.records.contains_key(&deposit_key_id("dev2", 1, 1)));
+    }
+
+    #[test]
+    fn a_record_whose_key_was_forgotten_while_locked_is_removed_at_unlock() {
+        // ADR 0020 の「記録を消す時」（ロック中の削除では消せないので、次の解錠で消す）
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        let id = deposit_key_id("dev", 1, 1);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let v = f.send(&json!({"v": 2, "cmd": "forget_keys", "key_ids": [id]}).to_string());
+        assert_eq!(v["result"]["was_locked"], true, "{v}");
+        assert_eq!(open_records(&f).records.len(), 1);
+        let saves = f.mock.st().save_log.len();
+        f.unlock();
+        assert!(open_records(&f).records.is_empty());
+        assert_eq!(f.mock.st().save_log.len(), saves + 1);
+        // 消すものが無ければ、書かない
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        f.unlock();
+        assert_eq!(f.mock.st().save_log.len(), saves + 1);
+    }
+
+    #[test]
+    fn a_record_of_a_key_that_could_not_be_restored_is_kept() {
+        // 復元できなかった鍵がある key_id の記録は消さない
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        let id = deposit_key_id("dev", 1, 1);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        f.mock
+            .st()
+            .sealed
+            .as_mut()
+            .unwrap()
+            .keys
+            .get_mut(&id)
+            .unwrap()
+            .ciphertext = B64.encode([0u8; 48]);
+        f.unlock();
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["unrestored_keys"],
+            1
+        );
+        assert!(open_records(&f).records.contains_key(&id));
     }
 
     const STORE_PROD: &str = r#"{"v":2,"cmd":"store_key","key_id":"p","vault_id":"prod","material":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","persist":true,"grant_secs":300}"#;

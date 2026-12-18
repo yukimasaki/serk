@@ -12,6 +12,7 @@ use super::{
     ApprovalProof, ConfirmText, ErrorCode, Platform, Response, Service, Subject, SymmetricKey, bad,
     decode_secret, engine_err, lock_ignoring_poison, platform_err,
 };
+use crate::key_records::{FIRST_PAIRING_NUMBER, KeyRecord, RecordRoute};
 use crate::protocol::SecretString;
 use crate::sealed::SealedFile;
 
@@ -32,6 +33,8 @@ struct ApprovedDeposit {
     generation: u64,
     lock_epoch: u64,
     expires_at_ms: u64,
+    /// 応答の認証に使ったペアリングの ID（`ServicePairing` の `service_id`）。
+    pairing_id: String,
     plaintext: Zeroizing<Vec<u8>>,
 }
 
@@ -882,6 +885,9 @@ impl<P: Platform> Service<P> {
             Err(_) => return Response::err(id, ErrorCode::Denied, "WebUI の応答を確認できません"),
         };
         if matches!(scope.subject, TransferSubject::VaultKey { .. }) {
+            let Ok(pairing_id) = pairing.service_id(&scope.origin, &scope.account_id) else {
+                return bad(id, "invalid pairing scope");
+            };
             transfers.approved_vaults.insert(
                 reply.request_id.clone(),
                 ApprovedDeposit {
@@ -890,6 +896,7 @@ impl<P: Platform> Service<P> {
                     generation: transfer.generation,
                     lock_epoch: transfer.lock_epoch,
                     expires_at_ms: expiry,
+                    pairing_id,
                     plaintext,
                 },
             );
@@ -958,8 +965,27 @@ impl<P: Platform> Service<P> {
             &transfer.scope,
             &transfer.tag,
             transfer.generation,
+            &transfer.pairing_id,
             &transfer.plaintext,
         )
+    }
+
+    /// 鍵が無くなった `:w:` の記録を消す（解錠したときと、解錠中の削除のあと。ADR 0020 の「記録を消す時」）。
+    ///
+    /// ロック中の削除ではアンロック鍵が無く記録を書き換えられないので、次の解錠で消す。消すものがあるときだけ
+    /// 書く。失敗しても、解錠も削除も失敗にしない（記録が残っても、鍵が無ければ拡張へは渡らない）。
+    pub(super) fn prune_web_key_records(&self) {
+        let mut core = self.core();
+        let now = self.now();
+        let Ok(generation) = core.generation(now) else {
+            return;
+        };
+        let Ok(Some(current)) = self.platform.load_key_records() else {
+            return;
+        };
+        if let Ok(Some(pruned)) = core.records_without_orphans(now, generation, &current) {
+            let _ = self.platform.save_key_records(&pruned);
+        }
     }
 
     fn store_approved_vault_deposit(
@@ -968,6 +994,7 @@ impl<P: Platform> Service<P> {
         scope: &Scope,
         account_tag: &str,
         session_generation: u64,
+        pairing_id: &str,
         plaintext: &[u8],
     ) -> Response {
         let TransferSubject::VaultKey {
@@ -991,9 +1018,43 @@ impl<P: Platform> Service<P> {
             *generation as i64,
             *key_epoch as i64,
         );
+        let record = KeyRecord {
+            origin: scope.origin.clone(),
+            account_id: scope.account_id.clone(),
+            account_tag: account_tag.to_owned(),
+            vault_id: vault_id.clone(),
+            generation: *generation,
+            key_epoch: *key_epoch,
+            route: RecordRoute::WebDeposit,
+            pairing_id: pairing_id.to_owned(),
+            pairing_number: FIRST_PAIRING_NUMBER,
+            mac: String::new(),
+        };
+        // 記録のファイルを読む → 記録を足して保存 → 鍵を保存、を同じロックの中で続ける
+        // （2 つの預託が同時に来ても、片方の記録が消えないように）。保存の順は、記録が先、鍵があと
+        let mut core = self.core();
+        let current = match self.platform.load_key_records() {
+            Ok(current) => current,
+            Err(e) => return platform_err(id, e),
+        };
+        let now = self.now();
+        let sealed = match core.records_with(
+            now,
+            session_generation,
+            &key_id,
+            record,
+            &key,
+            current.as_ref(),
+        ) {
+            Ok(sealed) => sealed,
+            Err(e) => return engine_err(id, &e),
+        };
+        if let Err(e) = self.platform.save_key_records(&sealed) {
+            return platform_err(id, e);
+        }
         let mut save = |f: &SealedFile| self.platform.save_sealed(f).map_err(|e| e.message);
-        match self.core().store_key(
-            self.now(),
+        match core.store_key(
+            now,
             session_generation,
             &key_id,
             vault_id,
