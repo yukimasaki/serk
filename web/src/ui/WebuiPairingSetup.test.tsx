@@ -80,6 +80,13 @@ async function open(session: FakeSession, waitForCode = true) {
   return screen.findByRole("group", { name: "確認コードの候補" });
 }
 
+/** 解錠して［登録を開始］を押し、Windows の登録（receipt）が届くまで待つ。 */
+async function openWithReceipt(session: FakeSession) {
+  const group = (await open(session))!;
+  expect(await screen.findByText("同じコードを選択してください")).toBeInTheDocument();
+  return group;
+}
+
 function wrongOption(group: HTMLElement): HTMLElement {
   return within(group)
     .getAllByRole("button")
@@ -123,7 +130,8 @@ describe("ペアリングの画面", () => {
   });
 
   it("違うコードを選んだら保存せず、取り消しを送る", async () => {
-    const sent = stubChrome();
+    // receipt をまだ届かせず、取りやめの文が［拒否］を案内する側であることを固定する。
+    const sent = stubChrome({ reveal: deferred<unknown>().promise });
     const session = fakeSession();
     const group = (await open(session))!;
     fireEvent.click(wrongOption(group));
@@ -131,6 +139,47 @@ describe("ペアリングの画面", () => {
     expect(session.saveLocalPairing).not.toHaveBeenCalled();
     expect(session.clearWebuiPairing).toHaveBeenCalled();
     expect(sent.filter((m) => m.type === "pair_cancel")).toHaveLength(1);
+  });
+
+  it("receipt が届いたあとに違うコードを選んだら、［拒否］ではなく登録の更新を案内する", async () => {
+    const sent = stubChrome();
+    const session = fakeSession();
+    const group = await openWithReceipt(session);
+    fireEvent.click(wrongOption(group));
+    expect(await screen.findByText("登録を中止しました。エージェントに登録の更新を頼んでください。")).toBeInTheDocument();
+    expect(screen.queryByText(/［拒否］/)).toBeNull();
+    expect(session.saveLocalPairing).not.toHaveBeenCalled();
+    expect(session.clearWebuiPairing).toHaveBeenCalled();
+    expect(sent.filter((m) => m.type === "pair_cancel")).toHaveLength(1);
+  });
+
+  it("receipt が届いたあとに［同じコードがない］を選んだら、［拒否］ではなく登録の更新を案内する", async () => {
+    stubChrome();
+    const session = fakeSession();
+    await openWithReceipt(session);
+    fireEvent.click(screen.getByRole("button", { name: "同じコードがない" }));
+    expect(await screen.findByText("登録を中止しました。エージェントに登録の更新を頼んでください。")).toBeInTheDocument();
+    expect(screen.queryByText(/［拒否］/)).toBeNull();
+    expect(session.saveLocalPairing).not.toHaveBeenCalled();
+  });
+
+  it("receipt が届いたあとに［キャンセル］を選んだら、［拒否］ではなく登録の更新を案内する", async () => {
+    stubChrome();
+    const session = fakeSession();
+    await openWithReceipt(session);
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    expect(await screen.findByText("登録を中止しました。エージェントに登録の更新を頼んでください。")).toBeInTheDocument();
+    expect(screen.queryByText(/［拒否］/)).toBeNull();
+    expect(session.saveLocalPairing).not.toHaveBeenCalled();
+  });
+
+  it("receipt がまだ届いていなければ、［キャンセル］の取りやめの文は今までどおり［拒否］を案内する", async () => {
+    stubChrome({ reveal: deferred<unknown>().promise });
+    const session = fakeSession();
+    await open(session);
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    expect(await screen.findByText("登録を中止しました。Windows の画面で［拒否］を選択してください。")).toBeInTheDocument();
+    expect(session.saveLocalPairing).not.toHaveBeenCalled();
   });
 
   it("［同じコードがない］でも保存せず、取り消しを送る", async () => {
