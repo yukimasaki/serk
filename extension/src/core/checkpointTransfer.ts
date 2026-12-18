@@ -2,14 +2,29 @@ import { CREATOR_CHECKPOINT_PATH } from "@web/lib/creatorCheckpointTransfer";
 import { NATIVE_HOST } from "./agentLink";
 import { hostPermission } from "./serverUrl";
 
-export function checkpointRequest(message: unknown, sender: chrome.runtime.MessageSender): object | null {
+const ID_SHAPE = /^[A-Za-z0-9_-]{22}$/;
+const VALUE_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+
+/** メッセージが `keys` だけを持つか（ほかのフィールドは中継しない）。 */
+function onlyKeys(value: object, keys: string[]): boolean {
+  return Object.keys(value).every((key) => keys.includes(key));
+}
+
+/**
+ * WebUI の専用ページから届いた要求を、ホストへ送るメッセージにする。受け付けなければ `null`。
+ *
+ * 送信元の検査（拡張自身でない・最上位のフレーム・URL と origin の一致・専用のパス）は、種類によらず
+ * ここ 1 か所で行う。origin はページの申告ではなく、ブラウザが検証した `sender.origin` を使う。
+ * 長さと形を検査し、決まったフィールドだけを送る。
+ */
+export function externalRequest(message: unknown, sender: chrome.runtime.MessageSender): object | null {
   if (sender.id || sender.frameId !== 0 || !sender.url || !sender.origin
       || !message || typeof message !== "object") return null;
   const url = new URL(sender.url);
   if (url.origin !== sender.origin || url.pathname !== CREATOR_CHECKPOINT_PATH) return null;
-  const request = message as { type?: string; requestId?: unknown; reply?: unknown };
+  const request = message as { type?: string; requestId?: unknown; reply?: unknown; commitment?: unknown; browserPublic?: unknown; browserRandom?: unknown };
   if (request.type === "checkpoint_offer") {
-    if (typeof request.requestId !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(request.requestId)) return null;
+    if (typeof request.requestId !== "string" || !ID_SHAPE.test(request.requestId)) return null;
     return {
       id: 1,
       type: request.type,
@@ -19,7 +34,7 @@ export function checkpointRequest(message: unknown, sender: chrome.runtime.Messa
   }
   if (request.type === "checkpoint_finish") {
     const reply = request.reply as Record<string, unknown> | undefined;
-    if (!reply || typeof reply.request_id !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(reply.request_id)
+    if (!reply || typeof reply.request_id !== "string" || !ID_SHAPE.test(reply.request_id)
         || typeof reply.sender !== "string" || reply.sender.length !== 43
         || typeof reply.nonce !== "string" || reply.nonce.length !== 32
         || typeof reply.ciphertext !== "string" || reply.ciphertext.length > 6000
@@ -37,10 +52,46 @@ export function checkpointRequest(message: unknown, sender: chrome.runtime.Messa
       },
     };
   }
+  if (request.type === "pair_commit") {
+    if (!onlyKeys(request, ["type", "requestId", "commitment"])) return null;
+    if (typeof request.requestId !== "string" || !ID_SHAPE.test(request.requestId)
+        || typeof request.commitment !== "string" || !VALUE_SHAPE.test(request.commitment)) return null;
+    return {
+      id: 1,
+      type: request.type,
+      pair_origin: sender.origin,
+      pair_request_id: request.requestId,
+      pair_commitment: request.commitment,
+    };
+  }
+  if (request.type === "pair_reveal") {
+    if (!onlyKeys(request, ["type", "requestId", "browserPublic", "browserRandom"])) return null;
+    if (typeof request.requestId !== "string" || !ID_SHAPE.test(request.requestId)
+        || typeof request.browserPublic !== "string" || !VALUE_SHAPE.test(request.browserPublic)
+        || typeof request.browserRandom !== "string" || !VALUE_SHAPE.test(request.browserRandom)) return null;
+    return {
+      id: 1,
+      type: request.type,
+      pair_origin: sender.origin,
+      pair_request_id: request.requestId,
+      pair_public: request.browserPublic,
+      pair_random: request.browserRandom,
+    };
+  }
+  if (request.type === "pair_cancel") {
+    if (!onlyKeys(request, ["type", "requestId"])) return null;
+    if (typeof request.requestId !== "string" || !ID_SHAPE.test(request.requestId)) return null;
+    return {
+      id: 1,
+      type: request.type,
+      pair_origin: sender.origin,
+      pair_request_id: request.requestId,
+    };
+  }
   return null;
 }
 
-export async function forwardCheckpoint(origin: string, message: object): Promise<unknown> {
+export async function forwardToHost(origin: string, message: object): Promise<unknown> {
   if (!(await chrome.permissions.contains({ origins: [hostPermission(origin)] }))) {
     throw new Error("このサーバを Chrome 拡張に登録してください。");
   }

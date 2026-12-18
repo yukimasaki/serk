@@ -273,6 +273,33 @@ pub fn agent_line(req: &ExtensionRequest, id: u64) -> Vec<u8> {
     body.to_string().into_bytes()
 }
 
+/// 承認ヘルパーの結果が拒否・失敗・時間切れだったときに、サービスへ送る `pair_cancel` の行（#277）。
+///
+/// 承認を待っていたのがペアリングの明かし（`pair_reveal`）で、まだ署名を送り直していないときだけ作る。
+/// 承認された（`approved`）ときと、ほかの要求（解錠・確認値）では `None`。
+pub fn pair_cancel_after_approval(
+    request: &ExtensionRequest,
+    id: u64,
+    approved: bool,
+) -> Option<Vec<u8>> {
+    let ExtensionRequest::PairReveal {
+        origin, request_id, ..
+    } = request
+    else {
+        return None;
+    };
+    if approved {
+        return None;
+    }
+    Some(agent_line(
+        &ExtensionRequest::PairCancel {
+            origin: origin.clone(),
+            request_id: request_id.clone(),
+        },
+        id,
+    ))
+}
+
 /// ブリッジと同じく承認ヘルパーの署名を添えた `approval_required` の応答（[`crate::approver::reply_with_outcome`]）
 /// から、同じ要求に `approval` を付けた送り直しの行を作る。署名が無い応答（拒否・失敗）なら `None`。
 pub fn resend_with_proof(request: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
@@ -528,6 +555,49 @@ mod tests {
                 }
                 (_, other) => panic!("unexpected {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn only_a_refused_pairing_reveal_is_cancelled() {
+        let reveal = ExtensionRequest::PairReveal {
+            origin: "https://example.com".into(),
+            request_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+            browser_public: "A".repeat(43),
+            browser_random: "A".repeat(43),
+        };
+        // 拒否・失敗・時間切れ（承認されなかった）は取り消す。
+        let line = pair_cancel_after_approval(&reveal, 7, false).unwrap();
+        let v: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(v["v"], 2);
+        assert_eq!(v["id"], 7);
+        assert_eq!(v["cmd"], "pair_cancel");
+        assert_eq!(v["transfer_origin"], "https://example.com");
+        assert_eq!(v["pair_request_id"], "AAAAAAAAAAAAAAAAAAAAAA");
+        // サービスがそのまま解釈できる。
+        assert!(matches!(
+            crate::protocol::parse_request_version(&line, 2)
+                .unwrap()
+                .command,
+            crate::protocol::Command::PairCancel { .. }
+        ));
+        // 承認されたときは取り消さない（署名を送り直す）。
+        assert!(pair_cancel_after_approval(&reveal, 7, true).is_none());
+        // ペアリングの明かし以外の要求も取り消さない（解錠・確認値の動きは変えない）。
+        for other in [
+            ExtensionRequest::Status,
+            ExtensionRequest::Lock,
+            ExtensionRequest::PairCommit {
+                origin: "https://example.com".into(),
+                request_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                commitment: "A".repeat(43),
+            },
+            ExtensionRequest::PairCancel {
+                origin: "https://example.com".into(),
+                request_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+            },
+        ] {
+            assert!(pair_cancel_after_approval(&other, 7, false).is_none());
         }
     }
 

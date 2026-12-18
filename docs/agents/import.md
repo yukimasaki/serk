@@ -41,7 +41,7 @@ serk login --server https://serk.example.com --email dev@example.com --no-agent
 
   `--no-agent` は、Windows Hello を使わない（Linux、または Windows Hello を使わないと決めた WSL）ときだけ付ける。`--approval` とは一緒に使えない。Windows Hello を使う WSL で `--no-agent` を付けると、鍵が Windows のサービスではなく Linux の鍵束に置かれ、高機密の Vault の承認も効かない
 
-新しい通常 Vault が必要な Windows 端末では、移行前にパスキーで WebUI を解錠でき、Chrome 拡張と Windows サービスのペアリングが済んでいることを確かめます。Vault 作成用の登録が初回なら、エージェントが `serk account register-vault-creator --initialize` を実行します。署名鍵一覧がすでにあるアカウントでは、信頼済みの確認値を用意し、エージェントが `serk account register-vault-creator` を実行します。CLI が WebUI を開き、利用者はパスキー認証と Windows Hello の承認を行います。 Account Key を作り直した端末は、[再生成後の手順](account-key-rotation.md#4-終わったあと)で WebUI のペアリングを更新します。
+新しい通常 Vault が必要な Windows 端末では、移行前にパスキーで WebUI を解錠でき、Chrome 拡張と Windows サービスのペアリングが済んでいることを確かめます。ペアリングがまだなら、エージェントが `serk agent pair-web` を流し、利用者が WebUI の［登録を開始］と Windows Hello の承認を行います（[セットアップ](setup.md#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)）。Vault 作成用の登録が初回なら、エージェントが `serk account register-vault-creator --initialize` を実行します。署名鍵一覧がすでにあるアカウントでは、信頼済みの確認値を用意し、エージェントが `serk account register-vault-creator` を実行します。CLI が WebUI を開き、利用者はパスキー認証と Windows Hello の承認を行います。 Account Key を作り直した端末は、[再生成後の手順](account-key-rotation.md#4-終わったあと)で WebUI のペアリングを更新します。
 
 Windows Hello を使う構成で移行先を新しく作るときは、エージェントが `serk vault create <名前> --require-windows-hello` を実行し、利用者が Windows Hello で承認します。この経路には公開鍵ラップによる作成が有効なサーバが必要です。登録が足りなければ上の登録を済ませます。サーバが対応していなければ、WebUI で Vault を作って鍵を預けます（[setup.md の 7](setup.md#7-vault-を作る)）。Linux など Windows Hello を使わない構成では、従来の `serk vault create <名前>` を実行します。
 

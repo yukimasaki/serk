@@ -6,7 +6,7 @@
  * Vault Key を開けたかどうかだけ。受け取ったパスワード・Secret Key・平文のバイト列は、使い終わったら
  * ゼロで埋める。
  */
-import { AccountEncryptionBinding, generate_key_id, KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, loadWasm } from "./index";
+import { AccountEncryptionBinding, generate_key_id, KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, WebuiPairing, loadWasm } from "./index";
 import { fromBase64Url, readJsonAndWipe, toBase64Url } from "../lib/encoding";
 import type { AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin } from "../api/client";
 import { openPublicVault, type PublicVaultRecipient } from "./publicVaultWrap";
@@ -47,6 +47,8 @@ function wipe(...values: unknown[]): void {
 
 export class KeyringHost {
   private keyrings = new Map<number, Keyring>();
+  /** WebUI のペアリングの途中の状態（#277。K は JavaScript に返さず、Account Key で封じる）。 */
+  private pairings = new Map<number, WebuiPairing>();
   /** 鍵導出の第 1 段の結果（パスワードは持たない。ADR 0012）。ハンドルは鍵束と同じ数の並び。 */
   private stages = new Map<number, KdfFirstStage>();
   private nextHandle = 1;
@@ -89,6 +91,12 @@ export class KeyringHost {
     const h = this.nextHandle++;
     this.keyrings.set(h, keyring);
     return h;
+  }
+
+  private pairing(handle: number | undefined): WebuiPairing {
+    const pairing = handle === undefined ? undefined : this.pairings.get(handle);
+    if (!pairing) throw new Error("ペアリングの状態は破棄済みです");
+    return pairing;
   }
 
   private async run({ op, handle, args }: KeyringRequest): Promise<unknown> {
@@ -153,6 +161,38 @@ export class KeyringHost {
         // 鍵を何も持たない鍵束（パスキーの PRF で Account Key だけを開く。ADR 0017 の 4）。
         await loadWasm();
         return this.add(Keyring.empty());
+      }
+      case "webui_pairing_begin": {
+        // ペアリングの状態を作る（#277）。K は作った時点では無く、`respond` のあとも外に出さない。
+        await loadWasm();
+        const [requestId, origin, accountId, servicePublic, replace] = args as [
+          string, string, string, Uint8Array, boolean,
+        ];
+        const pairing = WebuiPairing.begin(requestId, origin, accountId, servicePublic, replace);
+        const h = this.nextHandle++;
+        this.pairings.set(h, pairing);
+        return h;
+      }
+      case "webui_pairing_commit":
+        return this.pairing(handle).commit();
+      case "webui_pairing_respond": {
+        // 返事を読んで K を作り、Account Key で封じる。鍵束は呼び出しの引数で渡す。
+        const [keyringHandle, replyJson] = args as [number, string];
+        const pairing = this.pairing(handle);
+        try {
+          return pairing.respond(this.keyring(keyringHandle), replyJson);
+        } finally {
+          // 返事を読んだら状態は使い切っている（成否によらず、秘密はゼロ化して捨てる）。
+          this.pairings.delete(handle!);
+          pairing.free();
+        }
+      }
+      case "webui_pairing_clear": {
+        const pairing = this.pairing(handle);
+        pairing.clear();
+        this.pairings.delete(handle!);
+        pairing.free();
+        return undefined;
       }
       case "free": {
         const keyring = handle === undefined ? undefined : this.keyrings.get(handle);

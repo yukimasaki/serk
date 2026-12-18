@@ -32,8 +32,8 @@ use crate::approver::{HelperOutcome, ReplyChallenge, challenge_in_reply, reply_w
 use crate::framing::{LineRead, ZeroizingReader, read_bounded_line, zero_and_clear};
 use crate::native_host::{
     AgentStatus, EXTENSION_ID, ExtensionRequest, POLL_SECS, StatusTracker, agent_line,
-    decode_length, encode_message, error_message, origin_allowed, parse_request, request_id,
-    resend_with_proof, to_extension,
+    decode_length, encode_message, error_message, origin_allowed, pair_cancel_after_approval,
+    parse_request, request_id, resend_with_proof, to_extension,
 };
 use crate::pipe::SERVICE_ACCOUNT;
 use crate::protocol::MAX_LINE_BYTES;
@@ -160,14 +160,32 @@ fn run() -> Result<(), String> {
             Ok(Event::Approver(outcome)) => {
                 if let Some(w) = waiting.take() {
                     let rewritten = reply_with_outcome(&w.challenge, outcome);
-                    let reply = match resend_with_proof(&w.line, &rewritten) {
+                    let resend = resend_with_proof(&w.line, &rewritten);
+                    if let Some(cancel) =
+                        pair_cancel_after_approval(&w.request, w.service_id, resend.is_some())
+                    {
+                        // 拒否・失敗・時間切れ：ペアリングの要求なら、鍵をサービスのメモリに残さないよう
+                        // 取り消す。取り消しの失敗は、拡張への応答を変えない（#277）。
+                        let _ = agent.exchange(&cancel);
+                    }
+                    let reply = match resend {
                         Some(resend) => agent.exchange(&resend)?,
                         None => rewritten,
                     };
                     send(&mut stdout, &to_extension(w.id, &reply))?;
                 }
             }
-            Ok(Event::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Event::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // つなぎが閉じた。承認を待っているペアリングの要求は、終わる前に取り消す（#277）。
+                if let Some(w) = waiting.take() {
+                    if let Some(cancel) =
+                        pair_cancel_after_approval(&w.request, w.service_id, false)
+                    {
+                        let _ = agent.exchange(&cancel);
+                    }
+                }
+                return Ok(());
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         poll(&mut agent, &mut tracker, &mut stdout)?;
@@ -183,13 +201,17 @@ enum Event {
     Approver(Result<HelperOutcome, String>),
 }
 
-/// 承認ヘルパーの結果を待っている解錠。
+/// 承認ヘルパーの結果を待っている要求。
 struct Waiting {
     /// 拡張の要求の ID。
     id: u64,
     /// サービスに送った行（署名を付けて送り直す）。
     line: Vec<u8>,
     challenge: ReplyChallenge,
+    /// 承認を待っている要求（取り消しを決めるのに使う）。
+    request: ExtensionRequest,
+    /// サービスへの要求の ID（取り消しの行にも同じ ID を使う）。
+    service_id: u64,
 }
 
 enum Handled {
@@ -235,7 +257,8 @@ fn handle(
             "ほかの解錠の承認を待っています",
         ))));
     }
-    let line = agent_line(&req, agent.id());
+    let service_id = agent.id();
+    let line = agent_line(&req, service_id);
     let reply = agent.exchange(&line)?;
     let Some(challenge) = challenge_in_reply(&reply) else {
         return Ok(Some(Handled::Reply(to_extension(id, &reply))));
@@ -265,6 +288,8 @@ fn handle(
         id,
         line,
         challenge,
+        request: req,
+        service_id,
     })))
 }
 

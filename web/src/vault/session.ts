@@ -72,7 +72,7 @@ import {
   prf_unlock_input,
 } from "../wasm";
 import type { MasterKdfArgs } from "../wasm/keyringHost";
-import { keyringClient, type KeyringClient, type RemoteFirstStage, type RemoteKeyring } from "../wasm/remoteKeyring";
+import { keyringClient, type KeyringClient, type RemoteFirstStage, type RemoteKeyring, type RemoteWebuiPairing } from "../wasm/remoteKeyring";
 import { atLeast, costChecks, sameCost } from "./kdfPolicy";
 import {
   COST_LOWERED,
@@ -1013,6 +1013,11 @@ export class VaultSession {
   readonly accountId: string | null;
   private keyring: RemoteKeyring | null;
   /**
+   * 進行中の WebUI のペアリング（#277）。ロック・ログアウトで捨てる（使い捨ての秘密鍵と rA は
+   * WASM の中でゼロ化される）。
+   */
+  private webuiPairing: RemoteWebuiPairing | null;
+  /**
    * 鍵導出の第 1 段の結果（Worker の中。パスワードは持たない）。ログインとロック解除の処理のあいだ
    * （初回の同期と第 2 段の切り替えまで）だけ持ち、終わったらゼロ化して捨てる（ADR 0012 の 6-2）。
    * そのあとでほかの端末の切り替えに気づいたら、ロックしてパスワードを聞き直す。
@@ -1128,6 +1133,7 @@ export class VaultSession {
     this.client = client;
     this.stage = stage;
     this.keyring = keyring;
+    this.webuiPairing = null;
     this.master = master;
     this.authDigest = authDigest;
     this.passkey = passkey;
@@ -1658,6 +1664,9 @@ export class VaultSession {
     this.creatorRegistrationAuth = undefined;
     this.kdfNotice = null;
     this.epoch += 1;
+    // ペアリングの途中の状態（使い捨ての秘密鍵と rA）も捨てる。
+    this.webuiPairing?.clear();
+    this.webuiPairing = null;
     if (this.keyring) {
       this.keyring.free();
       this.keyring = null;
@@ -1780,6 +1789,58 @@ export class VaultSession {
     await keyring.verifyLocalPairing(window.location.origin, accountId, sealed, receipt.trim());
     if (keyring !== this.keyring) throw new UserError("登録中にロックされました。");
     saveLocalPairing(accountId, accountKeyId, sealed);
+  }
+
+  // ---- WebUI と Windows サービスのペアリング（#277） ----
+
+  /**
+   * ペアリングを始め、サービスへ送る C（約束の値）を base64url で返す。`servicePublic` は URL の
+   * `#` の後ろで受け取ったサービスの公開鍵 B。状態は WASM（Worker）の中にだけ置き、K は外に出さない。
+   */
+  async beginWebuiPairing(requestId: string, servicePublic: Uint8Array, replace: boolean): Promise<string> {
+    const { keyring, accountId } = this.localTransferAccount();
+    const epoch = this.epoch;
+    this.clearWebuiPairing();
+    const pairing = await this.client.webuiPairing(requestId, window.location.origin, accountId, servicePublic, replace);
+    if (epoch !== this.epoch || keyring !== this.keyring) {
+      pairing.clear();
+      throw new UserError("登録中にロックされました。");
+    }
+    this.webuiPairing = pairing;
+    try {
+      return toBase64Url(await pairing.commit());
+    } catch (err) {
+      this.clearWebuiPairing();
+      throw err;
+    }
+  }
+
+  /**
+   * サービスの返事を読み、A・rA・確認コードと、K を Account Key で封じた値を返す。ペアリングの
+   * 状態は使い切る（成否によらず）。
+   */
+  async respondWebuiPairing(reply: unknown): Promise<{ code: string; browserPublic: string; browserRandom: string; sealed: string }> {
+    const pairing = this.webuiPairing;
+    if (!pairing) throw new UserError("ペアリングの状態がありません。");
+    const { keyring, accountKeyId } = this.localTransferAccount();
+    const epoch = this.epoch;
+    this.webuiPairing = null;
+    const response = await pairing.respond(keyring, JSON.stringify(reply));
+    if (epoch !== this.epoch || keyring !== this.keyring || this.master.account?.id !== accountKeyId) {
+      throw new UserError("登録中にロックされました。");
+    }
+    return {
+      code: response.code,
+      browserPublic: toBase64Url(response.browser_public),
+      browserRandom: toBase64Url(response.browser_random),
+      sealed: response.sealed,
+    };
+  }
+
+  /** 進行中のペアリングの状態を捨てる（取りやめ・ページを離れるとき）。 */
+  clearWebuiPairing(): void {
+    this.webuiPairing?.clear();
+    this.webuiPairing = null;
   }
 
   private async currentLocalPairing(keyring: RemoteKeyring, accountId: string, accountKeyId: string): Promise<string | null> {
