@@ -98,15 +98,155 @@ pub fn register_creator(ctx: &Ctx, initialize: bool) -> anyhow::Result<()> {
     update_creator_registry(ctx, Some(initialize), None)
 }
 
+/// 失効させる署名鍵と、依存する Vault があっても進めるか。
+#[derive(Clone, Copy)]
+struct Revoke<'a> {
+    signer_id: &'a str,
+    force: bool,
+}
+
 /// 一覧を更新して署名鍵を失効させる。
-pub fn revoke_creator(ctx: &Ctx, signer_id: &str) -> anyhow::Result<()> {
-    update_creator_registry(ctx, None, Some(signer_id))
+///
+/// その鍵で作成した Vault が残っていれば、Vault を示して止まる。`force`（鍵が漏れたとき）なら、開けなく
+/// なる Vault を示したうえで、本人の承認を新しく求めてから失効させる（ADR 0020）。
+pub fn revoke_creator(ctx: &Ctx, signer_id: &str, force: bool) -> anyhow::Result<()> {
+    update_creator_registry(ctx, None, Some(Revoke { signer_id, force }))
+}
+
+/// 利用者への注意（標準エラー）。
+fn notice(text: &str) {
+    eprintln!("{text}");
+    #[cfg(test)]
+    NOTICES.with(|n| n.borrow_mut().push(text.to_owned()));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`notice`] が出した文。
+    pub(crate) static NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 署名鍵 `signer_id` の署名に依存する Vault（ID と、表示する名前）。名前を読めなければ ID を使う。
+///
+/// 同期した直後のキャッシュを渡す。
+fn vaults_signed_by(
+    home: &Home,
+    masters: &Masters,
+    cache: &Cache,
+    signer_id: &str,
+) -> Vec<(String, String)> {
+    cache
+        .vaults
+        .values()
+        .filter(|v| {
+            serk_core::creator::SignedVaultWrap::parse(&v.wrapped_key)
+                .is_ok_and(|signed| signed.signer_id == signer_id)
+        })
+        .map(|v| {
+            let name = crate::keys::open_vault_key_any(Some(home), masters, v)
+                .and_then(|key| crate::keys::decrypt_vault_name(&key, v))
+                .map(|name| name.chars().filter(|c| !c.is_control()).collect::<String>())
+                .ok()
+                .filter(|name| !name.trim().is_empty());
+            let label = match name {
+                Some(name) => format!("{name}（{}）", v.id),
+                None => v.id.clone(),
+            };
+            (v.id.clone(), label)
+        })
+        .collect()
+}
+
+/// 失効の前の確認。失効を進めてよければ、開けなくなることを利用者が確かめた Vault の ID と、パスキーの
+/// 承認で作ったセッション（パスキーのあるアカウント）を返す。
+fn confirm_revocation(
+    ctx: &Ctx,
+    account: &Account,
+    first: &FirstStage,
+    sk: &SecretKey,
+    masters: &Masters,
+    revoke: Revoke<'_>,
+) -> anyhow::Result<(Vec<String>, Option<session::OneTimeSession>)> {
+    let home = &ctx.home;
+    let verify = masterkdf::verify_with_first(first);
+    let (cache, _) = session::sync_now_with(home, account, Some(&verify))
+        .context("同期できないため、署名鍵を失効していません")?;
+    let vaults = vaults_signed_by(home, masters, &cache, revoke.signer_id);
+    let list: String = vaults
+        .iter()
+        .map(|(_, label)| format!("\n  - {label}"))
+        .collect();
+    if !revoke.force {
+        // 承認でログインした端末では、CLI からローテーションできない。
+        let rotate = if account.approval_login {
+            "WebUI"
+        } else {
+            "`serk vault rotate-key <Vault>`"
+        };
+        anyhow::ensure!(
+            vaults.is_empty(),
+            "この署名鍵で作成した Vault が {} 個あります。失効すると開けなくなります。{list}\n\
+             先に {rotate} で各 Vault の鍵をローテーションしてから、もう一度実行してください。\n\
+             `--force` は、署名鍵が漏れたときだけ使用してください",
+            vaults.len()
+        );
+    }
+    // パスキーのあるアカウントでは、サーバも承認を求める。前の承認は使い回さない。
+    let passkeys = session::with_api(home, account, |api| api.account())?.passkeys;
+    if vaults.is_empty() && passkeys == 0 {
+        return Ok((Vec::new(), None));
+    }
+    if !vaults.is_empty() {
+        notice(&format!(
+            "警告: 署名鍵を失効すると、次の Vault が開けなくなります。{list}"
+        ));
+    }
+    const NOT_APPROVED: &str = "承認を完了できなかったため、署名鍵を失効していません";
+    if !vaults.is_empty() && account.mode == Mode::Agent {
+        // 解錠中のエージェントは承認を求めない。ロックしてから解錠し、Windows Hello の承認を出す。
+        notice("失効を続けるには、Windows Hello で承認してください。");
+        let mut link = session::link_for(ctx, account)?;
+        link.lock().context(NOT_APPROVED)?;
+        let unlocked = link.unlock().context(
+            "承認を完了できなかったため、署名鍵を失効していません。\
+             エージェントはロックされています。`serk unlock` で解錠してください",
+        )?;
+        anyhow::ensure!(!unlocked.already_unlocked, NOT_APPROVED);
+    }
+    let mut approved = None;
+    if passkeys > 0 {
+        notice("失効を続けるには、承認の画面でパスキーを使って承認してください。");
+        approved = Some(session::approve_with_passkey(ctx, account, first).context(NOT_APPROVED)?);
+    } else if account.mode == Mode::Keyring {
+        notice("失効を続けるには、マスターパスワードをもう一度入力してください。");
+        let password = session::read_password(ctx, false).context(NOT_APPROVED)?;
+        let again = session::first_stage(&account.kdf_params()?, &password, sk)?;
+        anyhow::ensure!(
+            *session::auth_key_b64(&again)? == *session::auth_key_b64(first)?,
+            "マスターパスワードが違うため、署名鍵を失効していません"
+        );
+    }
+    Ok((vaults.into_iter().map(|(id, _)| id).collect(), approved))
+}
+
+/// 一覧の更新を断られたときの文。`forced` は、開けなくなる Vault を確かめたうえでの失効か。
+pub(crate) fn registry_update_error(e: anyhow::Error, forced: bool) -> anyhow::Error {
+    match status_code(&e) {
+        Some((409, code)) if code == "creator_key_in_use" => e.context(
+            "確認のあとに、この署名鍵で Vault が作成されました。署名鍵を失効していません。もう一度実行してください",
+        ),
+        // `acknowledged_vaults` を知らない古いサーバ。
+        Some((400, code)) if forced && code == "invalid_json" => e.context(
+            "このサーバは `--force` に対応していません。署名鍵を失効していません。サーバを更新してから実行してください",
+        ),
+        _ => e,
+    }
 }
 
 fn update_creator_registry(
     ctx: &Ctx,
     initialize: Option<bool>,
-    revoke: Option<&str>,
+    revoke: Option<Revoke<'_>>,
 ) -> anyhow::Result<()> {
     use serk_core::creator::{CreatorRegistry, CreatorSigner, verify_enrollment_proof};
 
@@ -127,7 +267,6 @@ fn update_creator_registry(
     };
     let first = session::first_stage(&initial.kdf_params()?, &password, &sk)?;
     drop(password);
-    drop(sk);
     let verify = masterkdf::verify_with_first(&first);
     session::refresh_master_kdf_with(home, Some(&verify))?;
     let current = home.account()?;
@@ -160,7 +299,9 @@ fn update_creator_registry(
             let pin = home
                 .creator_pin()?
                 .context("署名鍵一覧の確認値をインポートしてください")?;
-            registry.verify(key, account_id, id, &pin)?;
+            // このあと止まっても、確かめた版は残す（前の一覧に戻されたことに気づけるように）。
+            let verified = registry.verify(key, account_id, id, &pin)?.pin;
+            home.save_creator_pin(&verified, false)?;
             registry
         }
         None => {
@@ -181,12 +322,25 @@ fn update_creator_registry(
             }
         }
     };
-    if let Some(signer_id) = revoke {
+    let mut acknowledged = Vec::new();
+    let mut approved = None;
+    if let Some(revoke) = revoke {
+        let known: String = registry
+            .signers
+            .iter()
+            .map(|s| {
+                let state = if s.revoked { "（失効済み）" } else { "" };
+                format!("\n  - {}{state}", s.signer_id)
+            })
+            .collect();
         let signer = registry
             .signers
             .iter_mut()
-            .find(|entry| entry.signer_id == signer_id)
-            .context("署名鍵が見つかりません")?;
+            .find(|entry| entry.signer_id == revoke.signer_id)
+            .with_context(|| format!("署名鍵が見つかりません。登録済みの署名鍵:{known}"))?;
+        anyhow::ensure!(!signer.revoked, "この署名鍵は失効済みです");
+        (acknowledged, approved) =
+            confirm_revocation(ctx, &current, &first, &sk, &masters, revoke)?;
         signer.revoked = true;
     } else {
         anyhow::ensure!(
@@ -229,9 +383,16 @@ fn update_creator_registry(
     if initialize == Some(true) {
         home.save_creator_pending(&pin)?;
     }
-    let confirmed = session::with_api(home, &current, |api| {
-        api.put_creator_registry(&registry, &auth)
-    })?;
+    let put = |api: &mut crate::api::Authed<'_>| {
+        api.put_creator_registry(&registry, &auth, &acknowledged)
+    };
+    let confirmed = match approved.as_mut() {
+        Some(session) => session.call(put),
+        None => session::with_api(home, &current, put),
+    }
+    .map_err(|e| registry_update_error(e, !acknowledged.is_empty()))?;
+    // 承認で作ったセッションは、更新を終えたらすぐに失効させる。
+    drop(approved);
     anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
     home.save_creator_pin(&pin, initialize == Some(true))?;
     if initialize == Some(true) {

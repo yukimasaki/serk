@@ -4,7 +4,7 @@
 use axum::Json;
 use axum::extract::State;
 use serde::Deserialize;
-use serk_core::creator::CreatorRegistry;
+use serk_core::creator::{CreatorRegistry, SignedVaultWrap};
 use sqlx::Sqlite;
 use zeroize::Zeroizing;
 
@@ -64,6 +64,48 @@ pub struct UpdateRegistry {
     registry: CreatorRegistry,
     #[serde(default, deserialize_with = "optional_secret")]
     current_auth_key: Option<Zeroizing<String>>,
+    /// 失効すると開けなくなることを、利用者が確かめた Vault の ID。ここに無い Vault が、失効する鍵の
+    /// 署名に依存していれば断る。
+    #[serde(default)]
+    acknowledged_vaults: Vec<String>,
+}
+
+/// 今回の更新で失効する署名鍵に依存し、`acknowledged` に無い Vault があるか。
+///
+/// Vault の作成も、同じ書き込みのトランザクションの順番待ちの中で一覧を照合する。ここで見たあとに、
+/// 失効した鍵で Vault が作られることは無い。
+async fn revokes_key_in_use(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    user_id: i64,
+    previous: &CreatorRegistry,
+    next: &CreatorRegistry,
+    acknowledged: &[String],
+) -> ApiResult<bool> {
+    let revoked: Vec<&str> = previous
+        .signers
+        .iter()
+        .filter(|old| !old.revoked)
+        .filter(|old| {
+            next.signers
+                .iter()
+                .any(|new| new.signer_id == old.signer_id && new.revoked)
+        })
+        .map(|old| old.signer_id.as_str())
+        .collect();
+    if revoked.is_empty() {
+        return Ok(false);
+    }
+    let vaults: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, wrapped_key FROM vaults WHERE user_id = ? AND key_wrap_kind = 'hpke'",
+    )
+    .bind(user_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(vaults.iter().any(|(id, wrapped)| {
+        !acknowledged.contains(id)
+            && SignedVaultWrap::parse(wrapped)
+                .is_ok_and(|signed| revoked.contains(&signed.signer_id))
+    }))
 }
 
 pub async fn put(
@@ -118,6 +160,18 @@ pub async fn put(
         })
     {
         return Err(ApiError::BadRequest("invalid_creator_registry_transition"));
+    }
+    if let Some(previous) = &previous
+        && revokes_key_in_use(
+            &mut tx,
+            user.user_id,
+            previous,
+            &registry,
+            &req.acknowledged_vaults,
+        )
+        .await?
+    {
+        return Err(ApiError::Conflict("creator_key_in_use"));
     }
     if passkey_count(&mut *tx, user.user_id).await? > 0 {
         ensure_session(&state, &mut *tx, &user, true).await?;

@@ -1545,18 +1545,62 @@ async fn hpke_test_app(pool: &SqlitePool) -> TestApp {
     }
 }
 
-async fn create_signed_vault(
+/// 受取先の公開鍵と署名鍵を登録したアカウント。
+struct Creator {
+    signer: serk_core::creator::CreatorSigningKey,
+    registry: serk_core::creator::CreatorRegistry,
+    pin: serk_core::creator::CreatorRegistryPin,
+    record: Value,
+    recipient: serk_core::account_encryption::AccountEncryptionSecret,
+}
+
+impl Creator {
+    /// 署名鍵で署名した公開鍵ラップの Vault を作る要求と、その Vault Key。
+    fn vault_body(&self, a: &V2, vault_id: &str) -> (Value, SymmetricKey) {
+        use serk_core::account_encryption::{
+            AccountEncryptionBinding, PublicVaultKeyBinding, wrap_vault_key,
+        };
+        let key_id = self.record["key_id"].as_str().unwrap();
+        let binding = PublicVaultKeyBinding {
+            recipient: AccountEncryptionBinding {
+                account_id: &self.registry.account_id,
+                key_id,
+                generation: 1,
+            },
+            vault_id,
+            key_epoch: 1,
+        };
+        let vault_key = generate_vault_key().unwrap();
+        let wrap = wrap_vault_key(&self.recipient.public_key(), &vault_key, &binding).unwrap();
+        let signed = self
+            .signer
+            .sign_vault_wrap(&self.signer.signer_id(), &a.account_key_id, &binding, &wrap)
+            .unwrap();
+        let metadata = encrypt_vault_metadata(&vault_key, vault_id, &metadata(vault_id)).unwrap();
+        let body = json!({
+            "id": vault_id, "key_hierarchy": 2, "account_key_id": a.account_key_id,
+            "key_wrap_kind": "hpke", "recipient_key_id": key_id, "recipient_key_generation": 1,
+            "encrypted_metadata": metadata.to_string(), "wrapped_key": signed,
+        });
+        (body, vault_key)
+    }
+}
+
+async fn put_registry(
     app: &TestApp,
     a: &V2,
-) -> (
-    Value,
-    Value,
-    serk_core::creator::CreatorRegistryPin,
-    SymmetricKey,
-) {
-    use serk_core::account_encryption::{
-        AccountEncryptionBinding, PublicVaultKeyBinding, wrap_vault_key,
-    };
+    registry: &serk_core::creator::CreatorRegistry,
+    acknowledged: &[&str],
+) -> Res {
+    let mut body = json!({ "registry": registry, "current_auth_key": a.c.auth_key_b64 });
+    if !acknowledged.is_empty() {
+        body["acknowledged_vaults"] = json!(acknowledged);
+    }
+    app.call(Method::PUT, CREATOR_KEYS, Some(&a.token), None, Some(body))
+        .await
+}
+
+async fn register_creator(app: &TestApp, a: &V2) -> Creator {
     use serk_core::creator::{CreatorRegistry, CreatorSigner, CreatorSigningKey};
     let state = app
         .call(Method::GET, ENCRYPTION_KEY, Some(&a.token), None, None)
@@ -1577,13 +1621,12 @@ async fn create_signed_vault(
     assert_eq!(registered.status, StatusCode::OK, "{}", registered.raw);
 
     let signer = CreatorSigningKey::generate().unwrap();
-    let signer_id = signer.signer_id();
     let mut registry = CreatorRegistry {
         account_id: account_id.into(),
         account_key_id: a.account_key_id.clone(),
         version: 1,
         signers: vec![CreatorSigner {
-            signer_id: signer_id.clone(),
+            signer_id: signer.signer_id(),
             public_key: signer.public_key(),
             service_id: generate_key_id().unwrap(),
             revoked: false,
@@ -1591,42 +1634,164 @@ async fn create_signed_vault(
         mac: String::new(),
     };
     let pin = registry.authenticate(&a.account_key).unwrap();
-    let registered = app
-        .call(
-            Method::PUT,
-            CREATOR_KEYS,
-            Some(&a.token),
-            None,
-            Some(json!({
-                "registry": registry, "current_auth_key": a.c.auth_key_b64,
-            })),
-        )
-        .await;
+    let registered = put_registry(app, a, &registry, &[]).await;
     assert_eq!(registered.status, StatusCode::OK, "{}", registered.raw);
+    Creator {
+        signer,
+        registry,
+        pin,
+        record,
+        recipient,
+    }
+}
 
-    let key_id = record["key_id"].as_str().unwrap();
-    let binding = PublicVaultKeyBinding {
-        recipient: AccountEncryptionBinding {
-            account_id,
-            key_id,
-            generation: 1,
-        },
-        vault_id: "signed-vault",
-        key_epoch: 1,
-    };
-    let vault_key = generate_vault_key().unwrap();
-    let wrap = wrap_vault_key(&recipient.public_key(), &vault_key, &binding).unwrap();
-    let signed = signer
-        .sign_vault_wrap(&signer_id, &a.account_key_id, &binding, &wrap)
-        .unwrap();
-    let response = app.post(&a.token, "/api/v1/vaults", json!({
-        "id": binding.vault_id, "key_hierarchy": 2, "account_key_id": a.account_key_id,
-        "key_wrap_kind": "hpke", "recipient_key_id": key_id, "recipient_key_generation": 1,
-        "encrypted_metadata": encrypt_vault_metadata(&vault_key, binding.vault_id, &metadata(binding.vault_id)).unwrap().to_string(),
-        "wrapped_key": signed,
-    })).await;
+async fn create_signed_vault(
+    app: &TestApp,
+    a: &V2,
+) -> (
+    Value,
+    Value,
+    serk_core::creator::CreatorRegistryPin,
+    SymmetricKey,
+) {
+    let creator = register_creator(app, a).await;
+    let (body, vault_key) = creator.vault_body(a, "signed-vault");
+    let response = app.post(&a.token, "/api/v1/vaults", body).await;
     assert_eq!(response.status, StatusCode::CREATED, "{}", response.raw);
-    (response.body, record, pin, vault_key)
+    (response.body, creator.record, creator.pin, vault_key)
+}
+
+/// `registry` の次の版を、`change` で変えて作る。
+fn next_registry(
+    a: &V2,
+    registry: &serk_core::creator::CreatorRegistry,
+    change: impl FnOnce(&mut serk_core::creator::CreatorRegistry),
+) -> serk_core::creator::CreatorRegistry {
+    let mut next = registry.clone();
+    next.version += 1;
+    change(&mut next);
+    next.authenticate(&a.account_key).unwrap();
+    next
+}
+
+async fn stored_registry(app: &TestApp, a: &V2) -> serk_core::creator::CreatorRegistry {
+    let res = app
+        .call(Method::GET, CREATOR_KEYS, Some(&a.token), None, None)
+        .await;
+    serde_json::from_value(res.body).unwrap()
+}
+
+/// 一覧の更新は、版を 1 つ進める失効と追加だけを受ける。
+#[tokio::test]
+async fn creator_registry_accepts_only_forward_revocation() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = hpke_test_app(&pool).await;
+    let a = v2_account(&app, "registry@example.com", &[]).await;
+    let first = register_creator(&app, &a).await.registry;
+    let other = serk_core::creator::CreatorSigningKey::generate().unwrap();
+
+    let transition = (
+        StatusCode::BAD_REQUEST,
+        "invalid_creator_registry_transition",
+    );
+    let refuse = async |next: &serk_core::creator::CreatorRegistry,
+                        expected: (StatusCode, &str),
+                        current: &serk_core::creator::CreatorRegistry| {
+        let res = put_registry(&app, &a, next, &[]).await;
+        assert_eq!(res.status, expected.0, "{}", res.raw);
+        assert_eq!(res.body["error"], expected.1);
+        assert_eq!(&stored_registry(&app, &a).await, current);
+    };
+    // 行の削除と、公開鍵・サービスの差し替え。
+    refuse(
+        &next_registry(&a, &first, |r| r.signers.clear()),
+        transition,
+        &first,
+    )
+    .await;
+    let replaced = next_registry(&a, &first, |r| {
+        r.signers[0].signer_id = other.signer_id();
+        r.signers[0].public_key = other.public_key();
+    });
+    refuse(&replaced, transition, &first).await;
+    let service = generate_key_id().unwrap();
+    let moved = next_registry(&a, &first, |r| r.signers[0].service_id = service);
+    refuse(&moved, transition, &first).await;
+    // 版の飛び・据え置き。
+    let changed = (StatusCode::CONFLICT, "creator_registry_changed");
+    for version in [1, 3] {
+        let skipped = next_registry(&a, &first, |r| {
+            r.version = version;
+            r.signers[0].revoked = true;
+        });
+        refuse(&skipped, changed, &first).await;
+    }
+
+    let revoked = next_registry(&a, &first, |r| r.signers[0].revoked = true);
+    let res = put_registry(&app, &a, &revoked, &[]).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(stored_registry(&app, &a).await, revoked);
+
+    // 失効の取り消し。
+    let restored = next_registry(&a, &revoked, |r| r.signers[0].revoked = false);
+    refuse(&restored, transition, &revoked).await;
+    // 前の版への巻き戻し。
+    refuse(&first, changed, &revoked).await;
+}
+
+/// 失効する署名鍵に依存する Vault があれば、利用者が確かめた Vault だけのときに限って失効を受ける。
+/// CLI の確認のあとに別の端末が作った Vault も、ここで止まる。
+#[tokio::test]
+async fn revoking_a_creator_key_in_use_needs_every_vault_acknowledged() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = hpke_test_app(&pool).await;
+    let a = v2_account(&app, "in-use@example.com", &["legacy"]).await;
+    let creator = register_creator(&app, &a).await;
+    for id in ["one", "two"] {
+        let (body, _) = creator.vault_body(&a, id);
+        let res = app.post(&a.token, "/api/v1/vaults", body).await;
+        assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    }
+    let revoked = next_registry(&a, &creator.registry, |r| r.signers[0].revoked = true);
+    for acknowledged in [&[][..], &["one"], &["one", "legacy"]] {
+        let res = put_registry(&app, &a, &revoked, acknowledged).await;
+        assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+        assert_eq!(res.body["error"], "creator_key_in_use");
+        assert_eq!(stored_registry(&app, &a).await, creator.registry);
+    }
+    let res = put_registry(&app, &a, &revoked, &["two", "one"]).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    // 失効のあとは、その鍵で Vault を作れない。
+    let (body, _) = creator.vault_body(&a, "late");
+    let res = app.post(&a.token, "/api/v1/vaults", body).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    assert_eq!(res.body["error"], "invalid_creator_signature");
+}
+
+/// Account Key の作り直しのあいだは、公開鍵ラップの Vault を作れない。
+#[tokio::test]
+async fn account_key_rotation_refuses_new_public_wrapped_vaults() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = hpke_test_app(&pool).await;
+    let a = v2_account(&app, "no-create@example.com", &[]).await;
+    let creator = register_creator(&app, &a).await;
+    let pending = Pending::new();
+    let mut request = begin_body(&a, &pending, 2, &[]);
+    request["migrate_public_wraps"] = json!(true);
+    let token = begin(&app, &a.token, request).await;
+
+    let (body, _) = creator.vault_body(&a, "during-rotation");
+    let res = app.post(&token, "/api/v1/vaults", body.clone()).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.raw);
+    assert_eq!(res.body["error"], "account_key_rotation_pending");
+    assert_eq!(count(&pool, "SELECT count(*) FROM vaults").await, 0);
+
+    // 取りやめれば、同じ要求で作れる。
+    let res = abort(&app, &token, &pending.id).await;
+    assert!(res.status.is_success(), "{}", res.raw);
+    let res = app.post(&token, "/api/v1/vaults", body).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
 }
 
 #[tokio::test]
