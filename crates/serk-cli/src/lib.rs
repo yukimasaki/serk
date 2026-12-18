@@ -1113,7 +1113,7 @@ mod tests {
         };
         assert_eq!(default_match, None);
         assert!(parse(&["import", "1password", "--list", "--default-match", "domain"]).is_err());
-        // 1PUX のファイルとは一緒に使える（付けたら、実行するときに断る）。
+        // 1PUX のファイルと一緒でも引数の解釈は通る（実行するときに断る）。
         assert!(
             parse(&[
                 "import",
