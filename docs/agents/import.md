@@ -24,27 +24,31 @@ command -v serk && serk status --json
 
 - `serk` が無い、`logged_in` が `false`（ログアウトしたあとも `false`）→ [setup.md](setup.md) から進める
 - `serk status --json` が `--json` を知らないと言って失敗する → `--json` に対応する前の CLI なので、新しいリリースに上げるか、このリポジトリからビルドし直してから流し直す（[setup.md](setup.md)）
-- ログインと解錠は [#235](https://github.com/yukimasaki/serk/issues/235) を直すまで、以下の手順で利用者に依頼する
-- `session` が `false` → サーバのセッションが切れている。取り込みの書き込みが失敗するので、利用者に、自分の端末で同じサーバとメールアドレスの `serk login` を流してもらう
-- `unlocked` が `false` → 利用者に、自分の端末で `serk unlock` を流してもらう。`unlocked` が `null` なら Windows のエージェントにつながっていないので、`agent_error` を利用者に見せる
+- `session` が `false` → サーバのセッションが切れている。取り込みの書き込みが失敗するので、WSL の常駐エージェントの方式なら、エージェントが `serk login --approval --server <URL> --email <メール>` を流し、利用者が WebUI の承認の画面でパスキーにより承認する。Linux と `--no-agent` の WSL なら、利用者が自分の端末で同じサーバとメールアドレスの `serk login` を流す
+- `unlocked` が `false` → WSL の常駐エージェントの方式なら、エージェントが `serk unlock` を流す（Windows Hello）。未預託の Vault があれば、`serk agent deposit-vault <Vault ID>` で 1 つずつ預けてもらう（WebUI で承認）。Linux と `--no-agent` の WSL なら、利用者に自分の端末で `serk unlock` を流してもらう。`unlocked` が `null` なら Windows のエージェントにつながっていないので、`agent_error` を利用者に見せる
 - `server` と `email` を利用者に見せ、取り込みたい先と同じかを確かめる。WebUI の［インポート］から来たときは、1 行の指示に入っているサーバの URL と比べる。同じサーバでも、WebUI と CLI で別のアカウントにログインしていることがある
-- 違っていたら、今の CLI の状態を消さずに、別の状態のディレクトリでログインしてもらう。以下のコマンドは、すべて同じ `SERK_HOME` を付けて流す
+- 違っていたら、今の CLI の状態を消さずに、別の状態のディレクトリでログインする。以下のコマンドは、すべて同じ `SERK_HOME` を付けて流す
 
 ```sh
-export SERK_HOME="$HOME/.config/serk-import"    # 利用者の端末とエージェントのシェルの両方で流す
-serk login --server https://serk.example.com --email dev@example.com    # 利用者の端末で
+export SERK_HOME="$HOME/.config/serk-import"    # コマンドを流すシェル（利用者の端末でログインするなら、その端末にも）に入れる
+
+# WSL の常駐エージェントの方式（エージェントが流し、利用者が WebUI で承認する）
+serk login --approval --server https://serk.example.com --email dev@example.com
+
+# Linux と --no-agent の WSL（利用者の端末で流す）
+serk login --server https://serk.example.com --email dev@example.com --no-agent
 ```
 
-  `--no-agent` は、Windows Hello を使わない（Linux、または Windows Hello を使わないと決めた WSL）ときだけ付ける。Windows Hello を使う WSL で付けると、鍵が Windows のサービスではなく Linux の鍵束に置かれ、高機密の Vault の承認も効かない
+  `--no-agent` は、Windows Hello を使わない（Linux、または Windows Hello を使わないと決めた WSL）ときだけ付ける。`--approval` とは一緒に使えない。Windows Hello を使う WSL で `--no-agent` を付けると、鍵が Windows のサービスではなく Linux の鍵束に置かれ、高機密の Vault の承認も効かない
 
 新しい通常 Vault が必要な Windows 端末では、移行前にパスキーで WebUI を解錠でき、Chrome 拡張と Windows サービスのペアリングが済んでいることを確かめます。Vault 作成用の登録が初回なら、エージェントが `serk account register-vault-creator --initialize` を実行します。署名鍵一覧がすでにあるアカウントでは、信頼済みの確認値を用意し、エージェントが `serk account register-vault-creator` を実行します。CLI が WebUI を開き、利用者はパスキー認証と Windows Hello の承認を行います。 Account Key を作り直した端末は、[再生成後の手順](account-key-rotation.md#4-終わったあと)で WebUI のペアリングを更新します。
 
-Windows Hello を使う構成で移行先を新しく作るときは、エージェントが `serk vault create <名前> --require-windows-hello` を実行し、利用者が Windows Hello で承認します。この経路には公開鍵ラップによる作成が有効なサーバが必要です。登録不足やサーバ未対応の場合は、移行を止めて準備の状況を伝えます。Linux など Windows Hello を使わない構成では、従来の `serk vault create <名前>` を実行します。
+Windows Hello を使う構成で移行先を新しく作るときは、エージェントが `serk vault create <名前> --require-windows-hello` を実行し、利用者が Windows Hello で承認します。この経路には公開鍵ラップによる作成が有効なサーバが必要です。登録が足りなければ上の登録を済ませます。サーバが対応していなければ、WebUI で Vault を作って鍵を預けます（[setup.md の 7](setup.md#7-vault-を作る)）。Linux など Windows Hello を使わない構成では、従来の `serk vault create <名前>` を実行します。
 
 ## 2. 聞くこと（この順に、1 つずつ）
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
-2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、この節の直前にある構成別のコマンドを流す
+2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、[setup.md の 7](setup.md#7-vault-を作る) の手順で作る
 
 Windows の常駐サービスを使って高機密の Vault に取り込むときは、取り込み前に `serk agent set-policy --from-marks --vault <VaultのID>` を実行します。利用者が Windows Hello で承認し、CLI でポリシーの反映を確認してから取り込みます。利用者が承認しなかった場合や反映に失敗した場合は、その Vault への取り込みを保留します。 [高機密の印をポリシーに反映する手順](setup.md#7-vault-を作る)
 
@@ -114,6 +118,10 @@ serk import 1password ~/serk-import/<ファイル>.1pux --list --json    # 1PUX 
    - 新しい Vault が要るなら、利用者の了承を得て構成別の作成コマンドを流し、`serk vault list --json` で `id` を確かめる
 4. 取り込む。保管庫ごとに `--map "<1Password の保管庫>=<serk の Vault の ID>"` を付ける。Vault は名前が重なることがあるので ID で指す。1Password の保管庫は名前で指し、同じ名前の保管庫が 2 つあれば一覧の `id` を使う。`--ref-map` には、所有者だけが読めるフォルダの、まだ無いファイルのパスを渡す
    - `--map` は最後の `=` で左右に分け、それぞれの前後の空白を削る。左は一覧の `id` と比べ、合うものが無ければ `name` と比べる。どちらも 1 文字も違わずに同じときだけ合う（大文字と小文字を区別し、Unicode の正規化はしない）。一覧の `name` をそのまま写す
+   - `op` から読むときは、取り込む前に利用者へ 1 回だけ聞く：「1Password で、ウェブサイトの自動入力の照合の設定を変えたことがありますか」
+     - 「いいえ」なら `--default-match domain` を付ける。ウェブサイトの URL が自動入力の候補になる
+     - 「はい」「分からない」なら付けない。`op` の出力には URL ごとの照合方式が無いので、URL は text のフィールドで入り、自動入力の候補にならない。このことを利用者に伝える（一部の URL だけ変えていた場合も `op` からは分からないので、「はい」と同じ扱いにする）
+   - `--default-match` は `op` から読むときだけ使える。1PUX には URL ごとの照合方式が入っているので、付けると断られる。`--list` とも一緒に使えない
 
 ```sh
 serk import 1password --map "Private=<Vault の ID>" --map "Engineering=<Vault の ID>" \
@@ -124,7 +132,7 @@ serk import 1password --map "Private=<Vault の ID>" --map "Engineering=<Vault �
    - Vault ごとに、作った件数（`created`）、タイトルを変えたアイテム（`renamed`）、取り込めなかったアイテム（`skipped`）、注意（`warnings`）が並ぶ
    - 取り込んだタイトルがあるかは、`serk item list --vault <Vault の ID> --json` の `items` の `title` で確かめる（フィールドの値は入らない）。一覧には前からあったアイテムも入るので、件数は取り込みの結果の `created` で伝える
    - `error` があるか、`unread`（中身を読めなかったアイテムの数）が 1 以上か、終了コードが 0 でなければ、途中までしか取り込めていない。原因を直して同じコマンドを流し直す（作ったアイテムは飛ばす）。流し直すときは `--ref-map` に別のファイル名を渡す（対応表には、その回に作ったアイテムだけが載る。既にあるファイルを渡すと、何も書き込まずに止まる）
-   - 「取り込めなかったアイテム」と「注意」を、4 の 7 と同じく 1 件ずつ利用者に確かめる。1Password の添付ファイル、パスキー、アーカイブしたアイテム、ほかのアイテムへのリンクは移らない。`op` から読んだウェブサイトの URL は、自動入力の候補にしない text のフィールドで入る
+   - 「取り込めなかったアイテム」と「注意」を、4 の 7 と同じく 1 件ずつ利用者に確かめる。1Password の添付ファイル、パスキー、アーカイブしたアイテム、ほかのアイテムへのリンクは移らない。`op` から読んだウェブサイトの URL は、自動入力の候補にしない text のフィールドで入る（4 で `--default-match domain` を付けたときは、候補になる url のフィールドで入る）
    - 対応表の結果は `ref_map` に出る。`count`（載せた参照の数）、`ambiguous`（同じ `op://…` が 2 つ以上のアイテムを指すので載せなかった数）、`dropped`（ほかの理由で載せなかった参照の理由 `reason` と数 `count`）、`vault_ids`（`serk://` の参照に Vault の名前ではなく ID を使った Vault と理由。名前に空白や記号がある、同じ名前の Vault がある）、`ssh_plain`（SSH 鍵の、形式を指定しない `op://…` の参照も載せた数）。`dropped` と `vault_ids` があれば、件数と理由を利用者に伝える
    - `dropped` の主な理由：1PUX から読んだときに、保管庫・アイテム・セクション・フィールドの名前に 1Password の参照に書けない文字（英数字・空白・`-`・`_`・`.` 以外。`/` や日本語）があるか、名前の前後に空白がある。1Password ではそうした参照を ID で書くので、1PUX の名前からは作らない。`op` から読めば、`op` が返す参照（ID を含む）がそのまま載る
    - SSH 鍵は OpenSSH の形式で取り込む。対応表には `?ssh-format=openssh` の付いた参照と、付いていない参照の両方を載せる。付いていない参照で読んでいたアプリには、置き換えたあと OpenSSH の形式の鍵が渡る。`ssh_plain` が 1 以上なら、そのことを利用者に伝える
@@ -149,7 +157,7 @@ serk import 1password --map "Private=<Vault の ID>" --map "Engineering=<Vault �
    ```
 
    4. 件数と残る行の番号を利用者に見せる。置き換え候補が残った場合は 6 で対応を決める。実際の書き換えは、利用者の了承を得てから `--dry-run` を外して実行する。`written` が `true` のファイルを書き換えた
-   5. CLI は `.env` の値と、テンプレートの `{{ op://… }}` の中で、対応表の左の列と完全に一致する参照を置き換える。大文字と小文字も区別する。`.env` は `serk run --env-file` と同じ規則で読むため、値の後ろにコメントがある行は理由を出して残す
+   5. CLI は `.env` の値と、テンプレートの `{{ op://… }}` の中で、対応表の左の列と完全に一致する参照を置き換える。大文字と小文字も区別する。`.env` は `serk run --env-file` と同じ規則で読むため、値の後ろにコメントがある行は理由を出して残す。`.env.tpl`・`.env.template`・`.env.example` は、`.env` ではなくテンプレートとして読み、`{{ op://… }}` も候補に出す
    6. エージェントはファイルを開かず、`remaining_details` の参照と `serk item list --vault <Vault の ID> --json` の候補を利用者に見せる。フィールドの名前は、必要に応じて フィールド名だけを表示する `serk item get <タイトル> --vault <Vault の ID> --field-names` で確かめる。利用者が会話で選んだ置き換えを `--replace` で追加し、同じファイルと対応表でプレビューし直す。指定は参照ごとに繰り返せる。対応表が無い場合は `--dry-run --json` で候補を確認し、選んだ `--replace` だけで置き換えられる
 
       ```sh

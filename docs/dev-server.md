@@ -43,13 +43,14 @@ DB・CLI の状態・ログ・Secret Key は、リポジトリの外の `${XDG_S
 | `SERK_DEV_TAILSCALE` | `1` | `0` なら Tailscale を使わず、`http://localhost:<ポート>` だけで開く |
 | `SERK_KEY_HIERARCHY_V2` | `0` | `1` なら、serk-server で鍵の階層の版 2 への切り替えを受け付ける（ADR 0017 の 1） |
 | `SERK_PASSKEY_UNLOCK` | `0` | `1` なら、serk-server でパスキーの PRF で開く操作を受け付ける（ADR 0017 の 2・4）。`SERK_KEY_HIERARCHY_V2` も要る |
+| `SERK_PUBLIC_VAULT_WRAP` | `0` | `1` なら、serk-server で公開鍵ラップによる Vault の作成を受け付ける（ADR 0020）。`SERK_KEY_HIERARCHY_V2` も要る |
 
 - `SERK_PUBLIC_URL`（パスキーのオリジン、ADR 0015 の 2-1）には、Tailscale の HTTPS の URL を入れて起動する。
   パスキーは、この URL で開いたときだけ使える（`http://127.0.0.1:8185` で開くとオリジンが合わない）
 - `tailscale serve` は、HTTPS のポートが空いているときだけ足す。既存の serve の設定は変えない。
   ほかのものが使っていれば止まるので、`SERK_DEV_HTTPS_PORT` で別のポートを選ぶ
 - `down` は、このスクリプトが足した serve（同じポートで同じ転送先のもの）だけを外す
-- `SERK_KEY_HIERARCHY_V2` と `SERK_PASSKEY_UNLOCK` は serk-server と同じ名前で、`up` が `1` か `0` にそろえて serk-server に渡す。`status` に、動いているサーバの値が出る。動いているサーバと違う値で `up` すると止まるので、変えるときは `down` してから `up` する（例 `SERK_KEY_HIERARCHY_V2=1 SERK_PASSKEY_UNLOCK=1 scripts/dev-server.sh up`）
+- `SERK_KEY_HIERARCHY_V2`・`SERK_PASSKEY_UNLOCK`・`SERK_PUBLIC_VAULT_WRAP` は serk-server と同じ名前で、`up` が `1` か `0` にそろえて serk-server に渡す。`status` に、動いているサーバの値が出る。動いているサーバと違う値で `up` すると止まるので、変えるときは `down` してから `up` する（例 `SERK_KEY_HIERARCHY_V2=1 SERK_PASSKEY_UNLOCK=1 scripts/dev-server.sh up`）
 - 同じ開発用の場所に、複数の作業ツリーから同時に `up`・`down`・`reset` しない（排他していないので、pid の記録が失われることがある）
 - サーバが `down` を経ずに止まったときは、`SERK_DEV_HTTPS_PORT` を変える前に `down` する（変えて `up` すると、前のポートの serve が記録から外れ、`down` で外せなくなる。残ったら `tailscale serve --https=<ポート> off` で外す）
 

@@ -12,9 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use js_sys::Uint8Array;
+use js_sys::{JsString, Object, Reflect, Uint8Array};
 use serk_core::account_encryption::{self, AccountEncryptionSecret};
 use serk_core::local_transfer::{Offer, PairingKey, Scope, Subject, pairing_slot};
+use serk_core::webui_pairing::{BrowserPairing, CommitReply};
 use serk_core::{
     AccountKey, AuthKey, Envelope, ItemPayload, KdfParams, MasterKey, PrfOutput, RecoveryKey,
     SecretKey, SymmetricKey, VaultMetadata,
@@ -79,6 +80,16 @@ fn parse_envelope(value: &str) -> Result<Envelope, JsError> {
 fn secret_key_from(bytes: &Uint8Array) -> Result<SecretKey, JsError> {
     let bytes = copy_in(bytes);
     SecretKey::from_slice(&bytes).map_err(to_js_error)
+}
+
+/// JavaScript の `Uint8Array` から、32 バイトの公開鍵を読む。
+fn copy_public(bytes: &Uint8Array) -> Result<[u8; 32], JsError> {
+    if bytes.length() as usize != 32 {
+        return Err(JsError::new("公開鍵の長さが不正です"));
+    }
+    let mut out = [0; 32];
+    bytes.copy_to(&mut out);
+    Ok(out)
 }
 
 /// PRF の出力・Secret Key・クレデンシャル ID から PRF Wrap Key を作る。写しはドロップ時にゼロ化する。
@@ -187,6 +198,26 @@ impl Keyring {
             return Err(JsError::new("Account Key を確認できません"));
         }
         self.web_pairing(&scope.origin, &scope.account_id, wrapped)
+    }
+
+    /// ペアリング鍵を Account Key で封じる。AAD は origin とアカウント ID の slot（保存の形は変えない）。
+    fn seal_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+        pairing: &PairingKey,
+    ) -> Result<String, JsError> {
+        let (id, key) = self.account.as_ref().ok_or_else(locked)?;
+        if self.next_account.is_some() {
+            return Err(JsError::new(
+                "Account Key のローテーションを完了してください",
+            ));
+        }
+        let slot = pairing_slot(origin, account_id).map_err(to_js_error)?;
+        let aad = serk_core::Aad::new(slot, id, serk_core::RecordKind::WebPairing);
+        let sealed = serk_core::encrypt(&key.as_symmetric_key(), pairing.as_bytes(), &aad)
+            .map_err(to_js_error)?;
+        Ok(sealed.to_string())
     }
 
     fn vault_key(&self, vault_id: &str) -> Result<&SymmetricKey, JsError> {
@@ -311,19 +342,10 @@ impl Keyring {
         origin: &str,
         account_id: &str,
     ) -> Result<Uint8Array, JsError> {
-        let (id, key) = self.account.as_ref().ok_or_else(locked)?;
-        if self.next_account.is_some() {
-            return Err(JsError::new(
-                "Account Key のローテーションを完了してください",
-            ));
-        }
-        let slot = pairing_slot(origin, account_id).map_err(to_js_error)?;
         let pairing = PairingKey::generate().map_err(to_js_error)?;
-        let aad = serk_core::Aad::new(slot, id, serk_core::RecordKind::WebPairing);
-        let sealed = serk_core::encrypt(&key.as_symmetric_key(), pairing.as_bytes(), &aad)
-            .map_err(to_js_error)?;
+        let sealed = self.seal_pairing(origin, account_id, &pairing)?;
         let code = pairing.code();
-        let bytes = serk_core::json::to_vec_zeroizing(&(code.as_str(), sealed.to_string()))
+        let bytes = serk_core::json::to_vec_zeroizing(&(code.as_str(), sealed))
             .map_err(|_| JsError::new("ペアリングコードを準備できません"))?;
         Ok(Uint8Array::from(bytes.as_slice()))
     }
@@ -1659,6 +1681,79 @@ impl Keyring {
         )
         .map_err(to_js_error)?;
         item_json(&payload)
+    }
+}
+
+/// WebUI 側のペアリングの途中の状態（#277）。鍵 K は JavaScript に返さず、Account Key で封じる。
+///
+/// ロック・取りやめのときは JavaScript が [`Self::clear`] を呼ぶ（中の鍵と乱数はドロップでゼロ化される）。
+#[wasm_bindgen]
+pub struct WebuiPairing {
+    inner: Option<BrowserPairing>,
+}
+
+#[wasm_bindgen]
+impl WebuiPairing {
+    /// 始める。要求の ID と、URL の `#` の後ろで受け取ったサービスの公開鍵（B）から状態を作り、C を返す。
+    pub fn begin(
+        request_id: &str,
+        origin: &str,
+        account_id: &str,
+        service_public: &Uint8Array,
+        replace: bool,
+    ) -> Result<WebuiPairing, JsError> {
+        let service_public = copy_public(service_public)?;
+        let inner = BrowserPairing::begin(request_id, origin, account_id, &service_public, replace)
+            .map_err(to_js_error)?;
+        Ok(Self { inner: Some(inner) })
+    }
+
+    /// サービスへ送る C。
+    pub fn commit(&self) -> Result<Uint8Array, JsError> {
+        Ok(Uint8Array::from(self.inner()?.commitment().as_slice()))
+    }
+
+    /// サービスの返事を受け、A・rA・6 桁のコードと、K を Account Key で封じた文字列を返す。
+    ///
+    /// 返事が期待する B と違う・replace が違うなどで失敗したときも、この状態は捨てる。
+    pub fn respond(&mut self, keyring: &Keyring, reply_json: &str) -> Result<Object, JsError> {
+        let pairing = self
+            .inner
+            .take()
+            .ok_or_else(|| JsError::new("ペアリングの状態がありません"))?;
+        let origin = pairing.origin().to_owned();
+        let account_id = pairing.account_id().to_owned();
+        let reply: CommitReply = serde_json::from_str(reply_json)
+            .map_err(|_| to_js_error(serk_core::Error::MalformedPayload))?;
+        let response = pairing.respond(&reply).map_err(to_js_error)?;
+        let sealed = keyring.seal_pairing(&origin, &account_id, response.pairing_key())?;
+        let out = Object::new();
+        let set = |key: &str, value: JsValue| Reflect::set(&out, &JsValue::from_str(key), &value);
+        set(
+            "browser_public",
+            Uint8Array::from(response.browser_public().as_slice()).into(),
+        )
+        .and_then(|_| {
+            set(
+                "browser_random",
+                Uint8Array::from(response.browser_random().as_slice()).into(),
+            )
+        })
+        .and_then(|_| set("code", JsString::from(response.code()).into()))
+        .and_then(|_| set("sealed", JsString::from(sealed).into()))
+        .map_err(|_| JsError::new("ペアリングの結果を返せませんでした"))?;
+        Ok(out)
+    }
+
+    /// 状態を捨てる（ロック・取りやめ）。以後このオブジェクトは使えない。
+    pub fn clear(&mut self) {
+        self.inner = None;
+    }
+
+    fn inner(&self) -> Result<&BrowserPairing, JsError> {
+        self.inner
+            .as_ref()
+            .ok_or_else(|| JsError::new("ペアリングの状態がありません"))
     }
 }
 
