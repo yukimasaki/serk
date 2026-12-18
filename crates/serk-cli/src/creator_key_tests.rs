@@ -323,7 +323,7 @@ fn forced_revocation_needs_a_new_passkey_approval() {
     p.step_up_now();
     on_approval_wait(&p, "DELETE FROM pending_logins");
     let err = format!("{:#}", p.revoke(&[PASSWORD, PASSWORD], true).unwrap_err());
-    assert!(err.contains("承認されなかったため"), "{err}");
+    assert!(err.contains("承認を完了できなかったため"), "{err}");
     p.assert_warned();
     p.assert_not_revoked();
 
@@ -356,7 +356,7 @@ fn forced_revocation_needs_a_new_windows_hello_approval() {
     ] {
         break_approval(&fake, Some("denied"));
         let err = format!("{:#}", p.revoke(&[PASSWORD], true).unwrap_err());
-        assert!(err.contains("承認されなかったため"), "{err}");
+        assert!(err.contains("承認を完了できなかったため"), "{err}");
         p.assert_warned();
         p.assert_not_revoked();
         break_approval(&fake, None);
@@ -370,6 +370,220 @@ fn forced_revocation_needs_a_new_windows_hello_approval() {
         log[lock..].iter().any(|l| l.starts_with("unlock")),
         "{log:?}"
     );
+}
+
+/// Windows Hello の承認を断ったら失効せず、エージェントがロックされたことを案内する。
+#[test]
+fn denied_windows_hello_explains_the_locked_agent() {
+    let Some(mut p) = Public::new() else { return };
+    let fake = p.agent();
+    fake.flag("deny-after-lock", true);
+    let err = format!("{:#}", p.revoke(&[PASSWORD], true).unwrap_err());
+    assert!(err.contains("エージェントはロックされています"), "{err}");
+    assert!(err.contains("serk unlock"), "{err}");
+    p.assert_not_revoked();
+}
+
+impl Public {
+    fn active_sessions(&self) -> i64 {
+        self.f
+            .server
+            .scalar("SELECT count(*) FROM sessions WHERE revoked_at IS NULL")
+    }
+
+    fn registry_version(&self) -> i64 {
+        self.f
+            .server
+            .scalar("SELECT version FROM creator_registries")
+    }
+
+    /// 承認を待つあいだに `change` を行ってから承認し、ログインし直しと `--force` の失効が止まることを
+    /// 確かめる。`check` には、止まったあとの状態を渡す。
+    fn changed_while_waiting(
+        change: fn(&crate::state::Home),
+        check: fn(&Public, Option<crate::state::Session>),
+    ) {
+        for revoke in [false, true] {
+            let Some(p) = Public::new() else { return };
+            p.with_passkey();
+            let home = p.f.home.clone();
+            let before = home.load_session().unwrap();
+            assert_eq!(p.active_sessions(), 1);
+            let db = p.f.server.db();
+            let waiting = home.clone();
+            session::PAUSE.with(|pause| {
+                *pause.borrow_mut() = Box::new(move |_| {
+                    change(&waiting);
+                    db.exec(APPROVE);
+                });
+            });
+            if revoke {
+                p.revoke(&[PASSWORD], true).unwrap_err();
+            } else {
+                let account = home.account().unwrap();
+                let first = session::first_stage(&account.kdf_params().unwrap(), PASSWORD, &p.f.sk);
+                session::relogin(&p.ctx(&[]), &account, &first.unwrap()).unwrap_err();
+            }
+            // 承認は済み、保留中のログインは残っていない。
+            assert_eq!(p.f.server.scalar("SELECT count(*) FROM pending_logins"), 0);
+            assert_eq!(p.registry_version(), 1);
+            check(&p, before);
+        }
+    }
+}
+
+/// 承認を待つあいだにログアウトしたら、新しいセッションを端末にもサーバにも残さない。
+#[test]
+fn logout_while_waiting_for_approval_is_kept() {
+    Public::changed_while_waiting(
+        |home| {
+            let ctx = Ctx {
+                home: home.clone(),
+                caller: Default::default(),
+                no_sync: false,
+                prompter: Box::new(Scripted::new(&[])),
+            };
+            session::logout(&ctx).unwrap();
+        },
+        |p, _| {
+            assert_eq!(p.active_sessions(), 0);
+            assert!(p.f.home.load_session().unwrap().is_none());
+            assert!(p.f.home.account().unwrap().logged_out);
+        },
+    );
+}
+
+/// 承認を待つあいだに別のセッションに変わったら、それを上書きしない。
+#[test]
+fn another_session_saved_while_waiting_is_kept() {
+    const OTHER: &str = "another-session";
+    Public::changed_while_waiting(
+        |home| {
+            let mut other = home.load_session().unwrap().unwrap();
+            other.session_id = OTHER.to_owned();
+            home.save_session(&other).unwrap();
+        },
+        |p, _| {
+            // サーバに残るのは、待つ前のセッションだけ。
+            assert_eq!(p.active_sessions(), 1);
+            let now = p.f.home.load_session().unwrap().unwrap();
+            assert_eq!(now.session_id, OTHER);
+        },
+    );
+}
+
+/// 新しいセッションを保存できなければ、前のセッションのまま使い続けられる。
+#[test]
+fn previous_session_survives_a_failed_save() {
+    Public::changed_while_waiting(
+        |home| {
+            // 置き換えの残りのファイルを消す処理を、ディレクトリで失敗させる。
+            std::fs::create_dir(home.dir().join(".session.json.serk-tmp-1")).unwrap();
+        },
+        |p, before| {
+            assert_eq!(p.active_sessions(), 1);
+            let now = p.f.home.load_session().unwrap().unwrap();
+            assert_eq!(now.session_id, before.unwrap().session_id);
+            p.assert_not_revoked();
+        },
+    );
+}
+
+/// 入れ替えられたら、前のセッションだけを失効させる。
+#[test]
+fn approved_revocation_leaves_only_the_new_session() {
+    let Some(p) = Public::new() else { return };
+    p.with_passkey();
+    let before = p.f.home.load_session().unwrap().unwrap().session_id;
+    on_approval_wait(&p, APPROVE);
+    p.revoke(&[PASSWORD], true).unwrap();
+    p.assert_revoked();
+    assert_eq!(p.active_sessions(), 1);
+    let now = p.f.home.load_session().unwrap().unwrap().session_id;
+    assert_ne!(now, before);
+}
+
+/// サーバにパスキーの設定が無ければ、復旧コードを聞かずに止まる。
+#[test]
+fn recovery_code_does_not_replace_the_passkey_approval() {
+    let Some(mut p) = Public::new() else { return };
+    p.with_passkey();
+    let mut settings = serk_server::config::Settings::for_tests();
+    settings.kdf_target = Some(TARGET);
+    settings.key_hierarchy_v2 = true;
+    settings.webauthn = None;
+    p.f.server.restart_with(settings);
+    let mut account = p.f.home.account().unwrap();
+    account.server = p.f.server.url.clone();
+    p.f.home.save_account(&account).unwrap();
+    let prompter = Scripted::new(&[PASSWORD, "1234-5678-90AB-CDEF"]);
+    let ctx = p.f.ctx(prompter.clone());
+    let err = account::revoke_creator(&ctx, &p.creator.signer_id(), true).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("パスキーによる承認を利用できません"),
+        "{err:#}"
+    );
+    assert_eq!(prompter.asked.borrow().len(), 1);
+    p.assert_not_revoked();
+}
+
+/// 失効済みの鍵を指定して止まっても、確かめた一覧の版は残す。
+#[test]
+fn already_revoked_key_still_advances_the_checkpoint() {
+    let Some(p) = Public::new() else { return };
+    let mut registry = p.registry();
+    registry.version = 2;
+    registry.signers[0].revoked = true;
+    registry.authenticate(&p.keys.account_key).unwrap();
+    p.f.server.exec(
+        "UPDATE creator_registries SET version = 2, registry_json = ?",
+        &[&serde_json::to_string(&registry).unwrap()],
+    );
+    assert_eq!(p.f.home.creator_pin().unwrap().unwrap().version, 1);
+    let err = p.revoke(&[PASSWORD], false).unwrap_err();
+    assert!(err.to_string().contains("失効済み"), "{err:#}");
+    assert_eq!(p.f.home.creator_pin().unwrap().unwrap().version, 2);
+}
+
+/// 一覧の更新を断られた理由を、次にすることと一緒に出す。
+#[test]
+fn registry_update_errors_explain_the_next_step() {
+    let error = |status, code: &str| {
+        anyhow::Error::new(crate::api::ApiError::Status {
+            status,
+            code: code.into(),
+            current_version: None,
+        })
+    };
+    let text = |status, code, forced| {
+        account::registry_update_error(error(status, code), forced).to_string()
+    };
+    assert!(text(400, "invalid_json", true).contains("サーバを更新してから"));
+    assert!(!text(400, "invalid_json", false).contains("サーバを更新してから"));
+    assert!(text(409, "creator_key_in_use", false).contains("Vault が作成されました"));
+}
+
+/// 承認でログインした端末（`serk login --approval`）でも、パスワードとパスキーで失効できる。
+#[test]
+fn approval_login_device_can_revoke() {
+    let Some(p) = Public::new() else { return };
+    p.with_passkey();
+    p.f.server.exec(
+        "UPDATE sessions SET kind = 'cli_approval', login_method = 'cli_approval',
+                 login_credential_id = (SELECT id FROM webauthn_credentials)",
+        &[],
+    );
+    p.f.home
+        .update_account(|a| {
+            a.approval_login = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(p.revoke(&[PASSWORD], false).is_err());
+    p.assert_not_revoked();
+    on_approval_wait(&p, APPROVE);
+    p.revoke(&[PASSWORD], true).unwrap();
+    p.assert_revoked();
 }
 
 /// 同期できなければ、依存する Vault が無いとはみなさない。

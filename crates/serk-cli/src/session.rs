@@ -2371,25 +2371,24 @@ fn sign_in(
         LoginOutcome::Signed(session) => return Ok(session),
         LoginOutcome::SecondFactor(pending) => pending,
     };
-    finish_second_factor(ctx, client, &pending, recovery_code)
-}
-
-/// 保留中のログインの 2 つ目の要素を終え、セッションを返す（[`sign_in`]）。
-fn finish_second_factor(
-    ctx: &Ctx,
-    client: &Client,
-    pending: &crate::api::PendingLogin,
-    recovery_code: bool,
-) -> anyhow::Result<crate::state::Session> {
-    let page = match &pending.verification_uri {
-        Some(uri) if !recovery_code => uri.as_str(),
+    match &pending.verification_uri {
+        Some(page) if !recovery_code => approve_in_browser(client, &pending, page, LOGIN_EXPIRED),
         _ => {
             let code = ctx.prompter.hidden("復旧コード: ")?;
-            return client
-                .recovery_login(pending, code.trim())
-                .map_err(second_factor_error);
+            client
+                .recovery_login(&pending, code.trim())
+                .map_err(second_factor_error)
         }
-    };
+    }
+}
+
+/// 承認の画面 `page` を案内し、保留中のログインが承認されるまで待ってセッションを返す。
+fn approve_in_browser(
+    client: &Client,
+    pending: &crate::api::PendingLogin,
+    page: &str,
+    expired: &'static str,
+) -> anyhow::Result<crate::state::Session> {
     // サーバが返した値は、決まった形のときだけ表示する（端末の表示を書き換える文字を出さない）。
     // ブラウザで開くのは、ログイン先のサーバと同じオリジンの承認の画面だけ（偽のサーバに、任意の
     // URL やプログラムを開かせない）。
@@ -2409,9 +2408,7 @@ fn finish_second_factor(
         open_browser(complete);
     }
     eprintln!("承認を待っています…");
-    wait_for_approval(pending.interval, LOGIN_EXPIRED, || {
-        client.poll_login(pending)
-    })
+    wait_for_approval(pending.interval, expired, || client.poll_login(pending))
 }
 
 /// `url` が、ログイン先のサーバ（`normalize_server` を通したもの）と同じオリジンの承認の画面か。
@@ -2553,40 +2550,79 @@ pub(crate) fn open_browser(url: &str) {
 #[cfg(test)]
 pub(crate) fn open_browser(_url: &str) {}
 
+/// `sign_in` で新しいセッションを作り、今のセッションと入れ替える。
+///
+/// 新しいセッションを保存してから、前のセッションを失効させる。入れ替えられなければ、新しいセッションを
+/// 失効させて止まる（[`Home::replace_session`]）。
+fn swap_session(
+    home: &Home,
+    client: &Client,
+    account: &Account,
+    sign_in: impl FnOnce() -> anyhow::Result<crate::state::Session>,
+) -> anyhow::Result<()> {
+    let before = home.load_session().ok().flatten().map(|s| s.session_id);
+    let session = sign_in()?;
+    match home.replace_session(&account.tag, before.as_deref(), &session) {
+        Ok(previous) => {
+            if let Some(previous) = previous {
+                let _ = Authed::new(client, previous).logout();
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = Authed::new(client, session).logout();
+            Err(e)
+        }
+    }
+}
+
 /// サーバにログインし直して資格を確かめ、新しいセッションに入れ替える。
-fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyhow::Result<()> {
+pub(crate) fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyhow::Result<()> {
     let client = Client::new(&account.server);
-    let session = sign_in(
-        ctx,
-        &client,
-        &account.email,
-        &auth_key_b64(first)?,
-        &account.device_name,
-        false,
-    )?;
-    let _ = with_api(&ctx.home, account, |api| api.logout());
-    ctx.home.save_session(&session)
+    let auth_key = auth_key_b64(first)?;
+    swap_session(&ctx.home, &client, account, || {
+        sign_in(
+            ctx,
+            &client,
+            &account.email,
+            &auth_key,
+            &account.device_name,
+            false,
+        )
+    })
 }
 
 /// パスキーの承認を新しく求め、承認で作ったセッションに入れ替える。
 ///
 /// サーバの step-up は、直前の承認を決まった時間だけ使い回せる。取り消せない操作の前には、今のセッションの
-/// 承認の時刻によらず、ここで新しい承認を求める。承認なしでログインできたら断る。
+/// 承認の時刻によらず、ここで新しい承認を求める。承認なしでログインできた・サーバにパスキーの設定が無い
+/// なら断る（復旧コードでは代えない）。
 pub(crate) fn approve_with_passkey(
     ctx: &Ctx,
     account: &Account,
     first: &FirstStage,
 ) -> anyhow::Result<()> {
+    const EXPIRED: &str = "承認が拒否されたか、有効期限が切れました。もう一度実行してください";
     let client = Client::new(&account.server);
-    let outcome = client
-        .login(&account.email, &auth_key_b64(first)?, &account.device_name)
-        .map_err(api_error)?;
-    let LoginOutcome::SecondFactor(pending) = outcome else {
-        anyhow::bail!("パスキーの承認を確認できません");
-    };
-    let session = finish_second_factor(ctx, &client, &pending, false)?;
-    let _ = with_api(&ctx.home, account, |api| api.logout());
-    ctx.home.save_session(&session)
+    let auth_key = auth_key_b64(first)?;
+    swap_session(&ctx.home, &client, account, || {
+        match client
+            .login(&account.email, &auth_key, &account.device_name)
+            .map_err(api_error)?
+        {
+            LoginOutcome::SecondFactor(pending) => {
+                let page = pending
+                    .verification_uri
+                    .as_deref()
+                    .context("このサーバではパスキーによる承認を利用できません")?;
+                approve_in_browser(&client, &pending, page, EXPIRED)
+            }
+            LoginOutcome::Signed(session) => {
+                let _ = Authed::new(&client, session).logout();
+                anyhow::bail!("パスキーの承認を確認できません")
+            }
+        }
+    })
 }
 
 /// `serk lock`。

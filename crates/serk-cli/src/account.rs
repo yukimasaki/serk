@@ -194,13 +194,16 @@ fn confirm_revocation(
             "警告: 署名鍵を失効すると、次の Vault が開けなくなります。{list}"
         ));
     }
-    const NOT_APPROVED: &str = "承認されなかったため、署名鍵を失効していません";
+    const NOT_APPROVED: &str = "承認を完了できなかったため、署名鍵を失効していません";
     if !vaults.is_empty() && account.mode == Mode::Agent {
         // 解錠中のエージェントは承認を求めない。ロックしてから解錠し、Windows Hello の承認を出す。
         notice("失効を続けるには、Windows Hello で承認してください。");
         let mut link = session::link_for(ctx, account)?;
         link.lock().context(NOT_APPROVED)?;
-        let unlocked = link.unlock().context(NOT_APPROVED)?;
+        let unlocked = link.unlock().context(
+            "承認を完了できなかったため、署名鍵を失効していません。\
+             エージェントはロックされています。`serk unlock` で解錠してください",
+        )?;
         anyhow::ensure!(!unlocked.already_unlocked, NOT_APPROVED);
     }
     if passkeys > 0 {
@@ -216,6 +219,20 @@ fn confirm_revocation(
         );
     }
     Ok(vaults.into_iter().map(|(id, _)| id).collect())
+}
+
+/// 一覧の更新を断られたときの文。`forced` は、開けなくなる Vault を確かめたうえでの失効か。
+pub(crate) fn registry_update_error(e: anyhow::Error, forced: bool) -> anyhow::Error {
+    match status_code(&e) {
+        Some((409, code)) if code == "creator_key_in_use" => e.context(
+            "確認のあとに、この署名鍵で Vault が作成されました。署名鍵を失効していません。もう一度実行してください",
+        ),
+        // `acknowledged_vaults` を知らない古いサーバ。
+        Some((400, code)) if forced && code == "invalid_json" => e.context(
+            "このサーバは `--force` に対応していません。署名鍵を失効していません。サーバを更新してから実行してください",
+        ),
+        _ => e,
+    }
 }
 
 fn update_creator_registry(
@@ -274,7 +291,9 @@ fn update_creator_registry(
             let pin = home
                 .creator_pin()?
                 .context("署名鍵一覧の確認値をインポートしてください")?;
-            registry.verify(key, account_id, id, &pin)?;
+            // このあと止まっても、確かめた版は残す（前の一覧に戻されたことに気づけるように）。
+            let verified = registry.verify(key, account_id, id, &pin)?.pin;
+            home.save_creator_pin(&verified, false)?;
             registry
         }
         None => {
@@ -357,12 +376,7 @@ fn update_creator_registry(
     let confirmed = session::with_api(home, &current, |api| {
         api.put_creator_registry(&registry, &auth, &acknowledged)
     })
-    .map_err(|e| match status_code(&e) {
-        Some((409, code)) if code == "creator_key_in_use" => e.context(
-            "確認のあとに、この署名鍵で Vault が作成されました。署名鍵を失効していません。もう一度実行してください",
-        ),
-        _ => e,
-    })?;
+    .map_err(|e| registry_update_error(e, !acknowledged.is_empty()))?;
     anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
     home.save_creator_pin(&pin, initialize == Some(true))?;
     if initialize == Some(true) {
