@@ -53,6 +53,7 @@ use crate::engine::{
     UnlockMaterial, extension_line, is_device_vault, sanitize_for_prompt,
 };
 use crate::key_records::SealedRecords;
+use crate::pairing_numbers::PairingNumbers;
 use crate::policy::PolicyConfig;
 use crate::protocol::{
     CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, ExtensionVaultRef,
@@ -208,6 +209,25 @@ pub trait Platform: Send + Sync {
             ErrorCode::Unsupported,
             "サービスモードが必要です",
         ))
+    }
+
+    /// ペアリングのやり直しの番号を読む。無ければ空（すべて最初の番号）。読めなければエラー
+    /// （最初の番号とみなさない）。
+    fn load_pairing_numbers(&self) -> Result<PairingNumbers, PlatformError> {
+        Ok(PairingNumbers::default())
+    }
+
+    /// ペアリングのやり直しの番号を書く（置き換える）。
+    fn save_pairing_numbers(&self, _numbers: &PairingNumbers) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "サービスモードが必要です",
+        ))
+    }
+
+    /// `scope`（origin とアカウント ID の組）のペアリングの `slot` を、ファイルから列挙する。
+    fn list_web_pairing_slots(&self, _scope: &str) -> Result<Vec<String>, PlatformError> {
+        Ok(Vec::new())
     }
 
     /// 署名を確かめたポリシーの本文と版番号を書く（サービスモードの `set_policy`）。版番号を先に書く。
@@ -2279,6 +2299,12 @@ mod tests {
         unlock_calls: usize,
         sealed: Option<SealedFile>,
         key_records: Option<SealedRecords>,
+        pairing_numbers: PairingNumbers,
+        fail_numbers_load: bool,
+        fail_numbers_save: bool,
+        fail_pairing_save: bool,
+        /// `save_web_pairing`・`save_pairing_numbers` が成功した順（`"pairing"`・`"numbers"`）。
+        pair_log: Vec<&'static str>,
         policy_mac: Option<Vec<u8>>,
         saves: usize,
         fail_save: bool,
@@ -2471,11 +2497,45 @@ mod tests {
             slot: &str,
             key: &serk_core::local_transfer::PairingKey,
         ) -> Result<(), PlatformError> {
-            self.st().web_pairs.insert(
+            let mut st = self.st();
+            if st.fail_pairing_save {
+                return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+            }
+            st.web_pairs.insert(
                 slot.to_owned(),
                 serk_core::local_transfer::PairingKey::from_slice(key.as_bytes()).unwrap(),
             );
+            st.pair_log.push("pairing");
             Ok(())
+        }
+
+        fn load_pairing_numbers(&self) -> Result<PairingNumbers, PlatformError> {
+            let st = self.st();
+            if st.fail_numbers_load {
+                return Err(PlatformError::new(ErrorCode::Internal, "numbers: broken"));
+            }
+            Ok(st.pairing_numbers.clone())
+        }
+
+        fn save_pairing_numbers(&self, numbers: &PairingNumbers) -> Result<(), PlatformError> {
+            let mut st = self.st();
+            if st.fail_numbers_save {
+                return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+            }
+            st.pairing_numbers = numbers.clone();
+            st.pair_log.push("numbers");
+            Ok(())
+        }
+
+        fn list_web_pairing_slots(&self, scope: &str) -> Result<Vec<String>, PlatformError> {
+            let prefix = format!("{scope}-");
+            Ok(self
+                .st()
+                .web_pairs
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect())
         }
 
         fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError> {
@@ -4128,7 +4188,7 @@ mod tests {
 
     #[test]
     fn web_deposit_stores_no_key_when_the_record_cannot_be_saved() {
-        // ADR 0020 の 35（記録が先。保存できなければ鍵を預からない）
+        // ADR 0020 の「保存の順」（記録が先。保存できなければ鍵を預からない）
         let f = Signed::new();
         let (pairing, account_id) = web_pair(&f);
         f.unlock();

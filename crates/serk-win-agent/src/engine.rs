@@ -528,6 +528,15 @@ impl AgentCore {
         Ok(timeout)
     }
 
+    /// 解錠中なら、解錠の世代を進める（世代を結んだ承認と、拡張に渡した鍵を無効にする）。
+    pub fn advance_generation(&mut self) {
+        let next = self.next_generation;
+        if let Some(s) = self.session.as_mut() {
+            s.generation = next;
+            self.next_generation += 1;
+        }
+    }
+
     fn discard(&mut self) -> bool {
         match self.session.take() {
             Some(mut s) => {

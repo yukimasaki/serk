@@ -32,6 +32,7 @@ pub mod framing;
 pub mod installer;
 pub mod key_records;
 pub mod native_host;
+pub mod pairing_numbers;
 pub mod pipe;
 pub mod policy;
 pub mod protocol;
