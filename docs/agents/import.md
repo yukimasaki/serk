@@ -43,12 +43,12 @@ serk login --server https://serk.example.com --email dev@example.com --no-agent
 
 新しい通常 Vault が必要な Windows 端末では、移行前にパスキーで WebUI を解錠でき、Chrome 拡張と Windows サービスのペアリングが済んでいることを確かめます。Vault 作成用の登録が初回なら、エージェントが `serk account register-vault-creator --initialize` を実行します。署名鍵一覧がすでにあるアカウントでは、信頼済みの確認値を用意し、エージェントが `serk account register-vault-creator` を実行します。CLI が WebUI を開き、利用者はパスキー認証と Windows Hello の承認を行います。 Account Key を作り直した端末は、[再生成後の手順](account-key-rotation.md#4-終わったあと)で WebUI のペアリングを更新します。
 
-Windows Hello を使う構成で移行先を新しく作るときは、エージェントが `serk vault create <名前> --require-windows-hello` を実行し、利用者が Windows Hello で承認します。この経路には公開鍵ラップによる作成が有効なサーバが必要です。登録不足やサーバ未対応の場合は、移行を止めて準備の状況を伝えます。Linux など Windows Hello を使わない構成では、従来の `serk vault create <名前>` を実行します。
+Windows Hello を使う構成で移行先を新しく作るときは、エージェントが `serk vault create <名前> --require-windows-hello` を実行し、利用者が Windows Hello で承認します。この経路には公開鍵ラップによる作成が有効なサーバが必要です。登録が足りなければ上の登録を済ませます。サーバが対応していなければ、WebUI で Vault を作って鍵を預けます（[setup.md の 7](setup.md#7-vault-を作る)）。Linux など Windows Hello を使わない構成では、従来の `serk vault create <名前>` を実行します。
 
 ## 2. 聞くこと（この順に、1 つずつ）
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
-2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、[setup.md の 7](setup.md#7-vault-を作る) の手順で作る（WSL の常駐エージェントは `serk vault create` か WebUI、Linux と `--no-agent` の WSL は解錠した鍵束で `serk vault create`）
+2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、[setup.md の 7](setup.md#7-vault-を作る) の手順で作る
 
 Windows の常駐サービスを使って高機密の Vault に取り込むときは、取り込み前に `serk agent set-policy --from-marks --vault <VaultのID>` を実行します。利用者が Windows Hello で承認し、CLI でポリシーの反映を確認してから取り込みます。利用者が承認しなかった場合や反映に失敗した場合は、その Vault への取り込みを保留します。 [高機密の印をポリシーに反映する手順](setup.md#7-vault-を作る)
 
