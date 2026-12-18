@@ -539,6 +539,11 @@ impl<P: Platform> Service<P> {
         let now_ms_after = now_ms();
         let mut state = lock_ignoring_poison(&signed.webui_pairing);
         state.purge(now, now_ms_after);
+        // ロックは、本体をロックしてから保留を捨てる。そのあいだに割り込んだ登録を通さない
+        if self.core().lock_epoch() != epoch {
+            state.pending = None;
+            return Response::err(id, ErrorCode::Locked, "承認中にロックされました");
+        }
         let Some(pending) = state.pending.take() else {
             return pair_not_found(id);
         };

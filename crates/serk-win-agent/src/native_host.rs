@@ -453,8 +453,6 @@ mod tests {
             br#"{"id":1,"type":"checkpoint_offer","checkpoint_origin":"https://example.com","checkpoint_request_id":"AAAAAAAAAAAAAAAAAAAAAA","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
             br#"{"id":1,"type":"pair_commit","pair_origin":"https://example.com","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
             br#"{"id":1,"type":"pair_cancel","pair_origin":"https://example.com","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA","pair_commitment":"x"}"#,
-            // 長さの違うペアリングの値は、サービスに送る前に拡張の側でも断るわけではないが、
-            // ホストはフィールドの形をそのまま中継する（長さはサービスが断る）。ここでは余分なフィールドを見る
             b"not json",
             // サービスだけが使うコマンドは、拡張から送れない
             br#"{"id":1,"type":"local_pair_begin","transfer_origin":"https://example.com"}"#,
