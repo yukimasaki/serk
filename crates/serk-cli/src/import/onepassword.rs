@@ -63,7 +63,8 @@ use serk_core::{FieldType, ItemPayload, Section};
 use zeroize::Zeroizing;
 
 use super::{
-    C, MAX_EXPORT, Namer, Note, Outcome, Plan, Planned, RefDrop, RefTable, S, Secret, opt_secret,
+    C, DefaultMatch, MAX_EXPORT, Namer, Note, Outcome, Plan, Planned, RefDrop, RefTable, S, Secret,
+    opt_secret,
 };
 use crate::items::KIND_LOGIN;
 use crate::session::Ctx;
@@ -746,7 +747,10 @@ fn non_empty(v: Option<Secret>) -> Option<Secret> {
 }
 
 /// `op item get --format json` の出力を、読み元に依らない形にする。
-fn from_cli(item: CliItem) -> OpItem {
+///
+/// `default_match` は、URL ごとの照合方式を持たない `op` の URL を、ドメインで照合するか
+/// （利用者が 1Password の既定の照合方式を変えていないと確かめたときだけ）。
+fn from_cli(item: CliItem, default_match: DefaultMatch) -> OpItem {
     let category = item
         .category
         .as_deref()
@@ -766,9 +770,9 @@ fn from_cli(item: CliItem) -> OpItem {
         .unwrap_or_default()
         .into_iter()
         .filter_map(|C(u)| non_empty(u.href))
-        // `op` の出力には URL の照合方式が無い。1Password で狭めていたかもしれないので、自動入力の
-        // 候補にしない（照合方式をドメインとみなすと、許していなかったホストにも候補が出る）。
-        .map(|u| (u, false))
+        // `op` の出力には URL ごとの照合方式が無い。既定がドメインのままなら候補にし、変えていた
+        // （か分からない）なら候補にしない（1Password で狭めていた URL を、ほかのホストに出さないため）。
+        .map(|u| (u, default_match == DefaultMatch::Domain))
         .collect();
     if item.files.as_ref().is_some_and(|C(f)| !f.is_empty()) {
         out.warnings
@@ -920,7 +924,7 @@ fn op_error(what: &str, e: OpError) -> anyhow::Error {
 }
 
 /// 選んだ保管庫のアイテムの中身を `op item get` で読む。取り込まない種類は読まない。
-fn op_fill(op: &dyn Op, vault: &mut SourceVault, progress: bool) {
+fn op_fill(op: &dyn Op, vault: &mut SourceVault, progress: bool, default_match: DefaultMatch) {
     let total = vault.heads.len();
     for (i, head) in vault.heads.iter().enumerate() {
         if head.category.kind().is_none() {
@@ -944,7 +948,7 @@ fn op_fill(op: &dyn Op, vault: &mut SourceVault, progress: bool) {
             .map_err(|e| op_error("op item get", e))
             .and_then(|out| {
                 let C(item): C<CliItem> = op_json(&out, "op item get")?;
-                Ok(from_cli(item))
+                Ok(from_cli(item, default_match))
             });
         match read {
             Ok(item) => vault.items.push(item),
@@ -1754,6 +1758,7 @@ pub(crate) fn import(
     maps: &[VaultMap],
     ref_map: Option<&Path>,
     progress: bool,
+    default_match: DefaultMatch,
 ) -> anyhow::Result<Report> {
     anyhow::ensure!(
         !maps.is_empty(),
@@ -1825,7 +1830,7 @@ pub(crate) fn import(
         let mut from = Vec::new();
         for i in members {
             if let Source::Op(op) = source {
-                op_fill(*op, &mut vaults[i], progress);
+                op_fill(*op, &mut vaults[i], progress, default_match);
             }
             let vault = &mut vaults[i];
             let folder = plan.folders.len();
@@ -1925,7 +1930,13 @@ pub(crate) fn report_json(report: &Report, ref_map: Option<&Path>) -> serde_json
     })
 }
 
-/// `serk import 1password [<1PUX>] (--list | --map <保管庫>=<Vault>…) [--ref-map <ファイル>] [--json]`。
+/// `op` から読む URL の照合方式。指定が無ければ `other`（今までの動きを変えない）。
+fn op_match(default_match: Option<DefaultMatch>) -> DefaultMatch {
+    default_match.unwrap_or(DefaultMatch::Other)
+}
+
+/// `serk import 1password [<1PUX>] (--list | --map <保管庫>=<Vault>…) [--ref-map <ファイル>] [--default-match <domain|other>] [--json]`。
+#[allow(clippy::too_many_arguments)]
 pub fn onepassword(
     ctx: &Ctx,
     file: Option<&Path>,
@@ -1933,8 +1944,14 @@ pub fn onepassword(
     list_only: bool,
     maps: &[VaultMap],
     ref_map: Option<&Path>,
+    default_match: Option<DefaultMatch>,
     json: bool,
 ) -> anyhow::Result<()> {
+    // 1PUX には URL ごとの照合方式が入っているので、まとめての指定は使わせない。
+    anyhow::ensure!(
+        file.is_none() || default_match.is_none(),
+        "--default-match は 1PUX には使えません（1PUX には URL ごとの照合方式が入っているので、そのまま使います）"
+    );
     let op = OpCli::new(op_program, crate::agent::is_wsl());
     let source = match file {
         Some(path) => Source::File(path),
@@ -1949,7 +1966,7 @@ pub fn onepassword(
         }
         return Ok(());
     }
-    let mut report = import(ctx, &source, maps, ref_map, !json)?;
+    let mut report = import(ctx, &source, maps, ref_map, !json, op_match(default_match))?;
     if json {
         println!("{}", report_json(&report, ref_map));
     } else {
@@ -2355,7 +2372,7 @@ mod tests {
             reserved: Vec::new(),
         };
         for v in &mut vaults {
-            op_fill(&op, v, false);
+            op_fill(&op, v, false, DefaultMatch::Other);
         }
         // クレジットカードは中身を読まない。
         assert!(!op.calls.borrow().iter().any(|c| c.contains("i-card")));
@@ -2463,6 +2480,71 @@ mod tests {
         // 値は、取り込めなかった理由や注意に出ない。
         let shown = format!("{:?}{:?}", plan.skipped, plan.warnings);
         assert!(!shown.contains("dummy"), "{shown}");
+    }
+
+    /// #272：`op` から読むログインの URL は、`--default-match` で決める。既定（指定しない）と
+    /// other は text にして自動入力の候補に使わない（注意を出す）。domain は url にする。
+    /// ログインのカスタムフィールドの URL は、どちらでも text のまま。
+    #[test]
+    fn op_urls_follow_default_match() {
+        let item = || -> CliItem {
+            serde_json::from_str(
+                r#"{"title":"Site","category":"LOGIN","urls":[{"href":"https://example.com/login"}],
+                   "fields":[{"id":"u","purpose":"USERNAME","label":"username","value":"alice"},
+                             {"id":"web","type":"URL","label":"help","value":"https://help.example.com"}]}"#,
+            )
+            .unwrap()
+        };
+        let run = |m: Option<DefaultMatch>| {
+            let mut plan = plan_of(Vec::new());
+            plan_item(from_cli(item(), op_match(m)), 0, &mut plan);
+            let p = &plan.items[0].payload;
+            (
+                get(p, "url").field_type.clone(),
+                get(p, "help").field_type.clone(),
+                plan.warnings.iter().any(|w| w.reason.contains("照合方式")),
+            )
+        };
+        // 既定（指定しない）と other は、今までの動きのまま。
+        assert_eq!(run(None), (FieldType::Text, FieldType::Text, true));
+        assert_eq!(
+            run(Some(DefaultMatch::Other)),
+            (FieldType::Text, FieldType::Text, true)
+        );
+        assert_eq!(
+            run(Some(DefaultMatch::Domain)),
+            (FieldType::Url, FieldType::Text, false)
+        );
+    }
+
+    /// #272：1PUX には URL ごとの照合方式が入っているので、`--default-match` を付けたら、読み元を
+    /// 読む前・書き込む前に断る（状態のフォルダにも触らない）。
+    #[test]
+    fn default_match_is_refused_for_1pux() {
+        let dir = crate::testing::TempDir::new();
+        let path = dir.path().join("export.1pux");
+        let zip = super::super::zip::build(&[("export.data", PUX.as_bytes())], false);
+        std::fs::write(&path, zip).unwrap();
+        let home = dir.path().join("home");
+        let ctx = Ctx {
+            home: crate::state::Home::new(&home),
+            caller: crate::agent::Caller::default(),
+            no_sync: false,
+            prompter: Box::new(crate::testing::Scripted::new(&[])),
+        };
+        for m in [DefaultMatch::Domain, DefaultMatch::Other] {
+            let err =
+                onepassword(&ctx, Some(&path), None, false, &[], None, Some(m), false).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("1PUX") && text.contains("--default-match"),
+                "{text}"
+            );
+        }
+        assert!(!home.exists(), "書き込みの前に断る");
+        // 指定しなければ、断らずに先へ進む（この場合は --map の検査で止まる）。
+        let err = onepassword(&ctx, Some(&path), None, false, &[], None, None, false).unwrap_err();
+        assert!(format!("{err:#}").contains("--map"), "{err:#}");
     }
 
     #[test]
@@ -2783,7 +2865,7 @@ mod tests {
         let op = sample();
         let mut vaults = op_vaults(&op).unwrap();
         for v in &mut vaults {
-            op_fill(&op, v, false);
+            op_fill(&op, v, false, DefaultMatch::Other);
         }
         let plan = plan_of(vaults);
         let ssh = plan
@@ -2821,7 +2903,7 @@ mod tests {
         let op = sample();
         let mut vaults = op_vaults(&op).unwrap();
         for v in &mut vaults {
-            op_fill(&op, v, false);
+            op_fill(&op, v, false, DefaultMatch::Other);
         }
         let plan = plan_of(vaults);
         let ssh = plan
