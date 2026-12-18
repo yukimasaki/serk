@@ -2592,37 +2592,72 @@ pub(crate) fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyho
     })
 }
 
-/// パスキーの承認を新しく求め、承認で作ったセッションに入れ替える。
+/// 承認を新しく求めて作った、1 つの操作にだけ使うセッション。端末には保存せず、ドロップで失効させる。
+///
+/// 端末のセッションは変えない。`serk login --approval` の制限付きのセッションを、通常のものに広げない
+/// （ADR 0021）。新しい承認の時刻が付いたセッションも、操作のあとに残さない。
+pub(crate) struct OneTimeSession {
+    client: Client,
+    /// 失効させるときに取り出す（トークンを複製しない）。
+    session: Option<crate::state::Session>,
+}
+
+impl OneTimeSession {
+    pub(crate) fn call<T>(
+        &mut self,
+        f: impl FnOnce(&mut Authed<'_>) -> Result<T, ApiError>,
+    ) -> anyhow::Result<T> {
+        let session = self.session.take().context("承認は使用済みです")?;
+        let mut api = Authed::new(&self.client, session);
+        let result = f(&mut api);
+        // トークンを取り替えていれば、失効には新しいほうを使う。
+        self.session = Some(api.session);
+        result.map_err(api_error)
+    }
+}
+
+impl Drop for OneTimeSession {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = Authed::new(&self.client, session).logout();
+        }
+    }
+}
+
+/// パスキーの承認を新しく求め、その操作にだけ使うセッションを返す。
 ///
 /// サーバの step-up は、直前の承認を決まった時間だけ使い回せる。取り消せない操作の前には、今のセッションの
-/// 承認の時刻によらず、ここで新しい承認を求める。承認なしでログインできた・サーバにパスキーの設定が無い
-/// なら断る（復旧コードでは代えない）。
+/// 承認の時刻によらず、ここで新しい承認を求める。承認なしでログインできた・サーバにパスキーの設定が無い・
+/// 待つあいだに端末のログインの状態が変わったなら断る（復旧コードでは代えない）。
 pub(crate) fn approve_with_passkey(
     ctx: &Ctx,
     account: &Account,
     first: &FirstStage,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<OneTimeSession> {
     const EXPIRED: &str = "承認が拒否されたか、有効期限が切れました。もう一度実行してください";
+    let home = &ctx.home;
+    let before = home.load_session().ok().flatten().map(|s| s.session_id);
     let client = Client::new(&account.server);
-    let auth_key = auth_key_b64(first)?;
-    swap_session(&ctx.home, &client, account, || {
-        match client
-            .login(&account.email, &auth_key, &account.device_name)
-            .map_err(api_error)?
-        {
-            LoginOutcome::SecondFactor(pending) => {
-                let page = pending
-                    .verification_uri
-                    .as_deref()
-                    .context("このサーバではパスキーによる承認を利用できません")?;
-                approve_in_browser(&client, &pending, page, EXPIRED)
-            }
-            LoginOutcome::Signed(session) => {
-                let _ = Authed::new(&client, session).logout();
-                anyhow::bail!("パスキーの承認を確認できません")
-            }
+    let outcome = client
+        .login(&account.email, &auth_key_b64(first)?, &account.device_name)
+        .map_err(api_error)?;
+    let (session, approved) = match outcome {
+        LoginOutcome::SecondFactor(pending) => {
+            let page = pending
+                .verification_uri
+                .as_deref()
+                .context("このサーバではパスキーによる承認を利用できません")?;
+            (approve_in_browser(&client, &pending, page, EXPIRED)?, true)
         }
-    })
+        LoginOutcome::Signed(session) => (session, false),
+    };
+    let session = OneTimeSession {
+        client,
+        session: Some(session),
+    };
+    anyhow::ensure!(approved, "パスキーの承認を確認できません");
+    home.unchanged_session(&account.tag, before.as_deref())?;
+    Ok(session)
 }
 
 /// `serk lock`。

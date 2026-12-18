@@ -157,7 +157,8 @@ fn vaults_signed_by(
         .collect()
 }
 
-/// 失効の前の確認。失効を進めてよければ、開けなくなることを利用者が確かめた Vault の ID を返す。
+/// 失効の前の確認。失効を進めてよければ、開けなくなることを利用者が確かめた Vault の ID と、パスキーの
+/// 承認で作ったセッション（パスキーのあるアカウント）を返す。
 fn confirm_revocation(
     ctx: &Ctx,
     account: &Account,
@@ -165,7 +166,7 @@ fn confirm_revocation(
     sk: &SecretKey,
     masters: &Masters,
     revoke: Revoke<'_>,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<(Vec<String>, Option<session::OneTimeSession>)> {
     let home = &ctx.home;
     let verify = masterkdf::verify_with_first(first);
     let (cache, _) = session::sync_now_with(home, account, Some(&verify))
@@ -176,10 +177,16 @@ fn confirm_revocation(
         .map(|(_, label)| format!("\n  - {label}"))
         .collect();
     if !revoke.force {
+        // 承認でログインした端末では、CLI からローテーションできない。
+        let rotate = if account.approval_login {
+            "WebUI"
+        } else {
+            "`serk vault rotate-key <Vault>`"
+        };
         anyhow::ensure!(
             vaults.is_empty(),
             "この署名鍵で作成した Vault が {} 個あります。失効すると開けなくなります。{list}\n\
-             先に `serk vault rotate-key <Vault>` で各 Vault の鍵をローテーションしてから、もう一度実行してください。\n\
+             先に {rotate} で各 Vault の鍵をローテーションしてから、もう一度実行してください。\n\
              `--force` は、署名鍵が漏れたときだけ使用してください",
             vaults.len()
         );
@@ -187,7 +194,7 @@ fn confirm_revocation(
     // パスキーのあるアカウントでは、サーバも承認を求める。前の承認は使い回さない。
     let passkeys = session::with_api(home, account, |api| api.account())?.passkeys;
     if vaults.is_empty() && passkeys == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     if !vaults.is_empty() {
         notice(&format!(
@@ -206,9 +213,10 @@ fn confirm_revocation(
         )?;
         anyhow::ensure!(!unlocked.already_unlocked, NOT_APPROVED);
     }
+    let mut approved = None;
     if passkeys > 0 {
         notice("失効を続けるには、承認の画面でパスキーを使って承認してください。");
-        session::approve_with_passkey(ctx, account, first).context(NOT_APPROVED)?;
+        approved = Some(session::approve_with_passkey(ctx, account, first).context(NOT_APPROVED)?);
     } else if account.mode == Mode::Keyring {
         notice("失効を続けるには、マスターパスワードをもう一度入力してください。");
         let password = session::read_password(ctx, false).context(NOT_APPROVED)?;
@@ -218,7 +226,7 @@ fn confirm_revocation(
             "マスターパスワードが違うため、署名鍵を失効していません"
         );
     }
-    Ok(vaults.into_iter().map(|(id, _)| id).collect())
+    Ok((vaults.into_iter().map(|(id, _)| id).collect(), approved))
 }
 
 /// 一覧の更新を断られたときの文。`forced` は、開けなくなる Vault を確かめたうえでの失効か。
@@ -315,6 +323,7 @@ fn update_creator_registry(
         }
     };
     let mut acknowledged = Vec::new();
+    let mut approved = None;
     if let Some(revoke) = revoke {
         let known: String = registry
             .signers
@@ -330,7 +339,8 @@ fn update_creator_registry(
             .find(|entry| entry.signer_id == revoke.signer_id)
             .with_context(|| format!("署名鍵が見つかりません。登録済みの署名鍵:{known}"))?;
         anyhow::ensure!(!signer.revoked, "この署名鍵は失効済みです");
-        acknowledged = confirm_revocation(ctx, &current, &first, &sk, &masters, revoke)?;
+        (acknowledged, approved) =
+            confirm_revocation(ctx, &current, &first, &sk, &masters, revoke)?;
         signer.revoked = true;
     } else {
         anyhow::ensure!(
@@ -373,10 +383,16 @@ fn update_creator_registry(
     if initialize == Some(true) {
         home.save_creator_pending(&pin)?;
     }
-    let confirmed = session::with_api(home, &current, |api| {
+    let put = |api: &mut crate::api::Authed<'_>| {
         api.put_creator_registry(&registry, &auth, &acknowledged)
-    })
+    };
+    let confirmed = match approved.as_mut() {
+        Some(session) => session.call(put),
+        None => session::with_api(home, &current, put),
+    }
     .map_err(|e| registry_update_error(e, !acknowledged.is_empty()))?;
+    // 承認で作ったセッションは、更新を終えたらすぐに失効させる。
+    drop(approved);
     anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
     home.save_creator_pin(&pin, initialize == Some(true))?;
     if initialize == Some(true) {

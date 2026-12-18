@@ -391,19 +391,24 @@ impl Public {
             .scalar("SELECT count(*) FROM sessions WHERE revoked_at IS NULL")
     }
 
+    fn session_id(&self) -> String {
+        self.f.home.load_session().unwrap().unwrap().session_id
+    }
+
     fn registry_version(&self) -> i64 {
         self.f
             .server
             .scalar("SELECT version FROM creator_registries")
     }
 
-    /// 承認を待つあいだに `change` を行ってから承認し、ログインし直しと `--force` の失効が止まることを
-    /// 確かめる。`check` には、止まったあとの状態を渡す。
+    /// 承認を待つあいだに `change` を行ってから承認し、ログインし直し（`false`）と `--force` の失効
+    /// （`true`）が止まることを確かめる。`check` には、止まったあとの状態を渡す。
     fn changed_while_waiting(
+        operations: &[bool],
         change: fn(&crate::state::Home),
         check: fn(&Public, Option<crate::state::Session>),
     ) {
-        for revoke in [false, true] {
+        for &revoke in operations {
             let Some(p) = Public::new() else { return };
             p.with_passkey();
             let home = p.f.home.clone();
@@ -436,6 +441,7 @@ impl Public {
 #[test]
 fn logout_while_waiting_for_approval_is_kept() {
     Public::changed_while_waiting(
+        &[false, true],
         |home| {
             let ctx = Ctx {
                 home: home.clone(),
@@ -458,6 +464,7 @@ fn logout_while_waiting_for_approval_is_kept() {
 fn another_session_saved_while_waiting_is_kept() {
     const OTHER: &str = "another-session";
     Public::changed_while_waiting(
+        &[false, true],
         |home| {
             let mut other = home.load_session().unwrap().unwrap();
             other.session_id = OTHER.to_owned();
@@ -476,6 +483,7 @@ fn another_session_saved_while_waiting_is_kept() {
 #[test]
 fn previous_session_survives_a_failed_save() {
     Public::changed_while_waiting(
+        &[false],
         |home| {
             // 置き換えの残りのファイルを消す処理を、ディレクトリで失敗させる。
             std::fs::create_dir(home.dir().join(".session.json.serk-tmp-1")).unwrap();
@@ -489,18 +497,18 @@ fn previous_session_survives_a_failed_save() {
     );
 }
 
-/// 入れ替えられたら、前のセッションだけを失効させる。
+/// ログインし直したら、新しいセッションだけを残す。
 #[test]
-fn approved_revocation_leaves_only_the_new_session() {
+fn relogin_leaves_only_the_new_session() {
     let Some(p) = Public::new() else { return };
     p.with_passkey();
-    let before = p.f.home.load_session().unwrap().unwrap().session_id;
+    let before = p.session_id();
     on_approval_wait(&p, APPROVE);
-    p.revoke(&[PASSWORD], true).unwrap();
-    p.assert_revoked();
+    let account = p.f.home.account().unwrap();
+    let first = session::first_stage(&account.kdf_params().unwrap(), PASSWORD, &p.f.sk).unwrap();
+    session::relogin(&p.ctx(&[]), &account, &first).unwrap();
     assert_eq!(p.active_sessions(), 1);
-    let now = p.f.home.load_session().unwrap().unwrap().session_id;
-    assert_ne!(now, before);
+    assert_ne!(p.session_id(), before);
 }
 
 /// サーバにパスキーの設定が無ければ、復旧コードを聞かずに止まる。
@@ -563,7 +571,27 @@ fn registry_update_errors_explain_the_next_step() {
     assert!(text(409, "creator_key_in_use", false).contains("Vault が作成されました"));
 }
 
-/// 承認でログインした端末（`serk login --approval`）でも、パスワードとパスキーで失効できる。
+/// 失効のために作ったセッションは使い切る。端末のセッションは変わらず、直前の承認も付かない。
+#[test]
+fn revocation_uses_a_session_of_its_own() {
+    let Some(p) = Public::new() else { return };
+    p.with_passkey();
+    let before = p.session_id();
+    on_approval_wait(&p, APPROVE);
+    p.revoke(&[PASSWORD], true).unwrap();
+    p.assert_revoked();
+    assert_eq!(p.session_id(), before);
+    assert_eq!(p.active_sessions(), 1);
+    assert_eq!(
+        p.f.server.scalar(
+            "SELECT count(*) FROM sessions WHERE revoked_at IS NULL AND second_factor_at IS NOT NULL"
+        ),
+        0
+    );
+}
+
+/// 承認でログインした端末（`serk login --approval`）でも、パスワードとパスキーで失効できる。成功しても
+/// 断られても、端末のセッションは制限付きのままにする（ADR 0021）。
 #[test]
 fn approval_login_device_can_revoke() {
     let Some(p) = Public::new() else { return };
@@ -579,11 +607,58 @@ fn approval_login_device_can_revoke() {
             Ok(())
         })
         .unwrap();
-    assert!(p.revoke(&[PASSWORD], false).is_err());
+    let before = p.session_id();
+    let still_limited = || {
+        assert_eq!(p.session_id(), before);
+        assert_eq!(p.active_sessions(), 1);
+        let account = p.f.home.account().unwrap();
+        assert!(account.approval_login);
+        let cache = p.f.home.load_cache().unwrap();
+        let item = cache.items[&p.id].values().next().unwrap();
+        let err = session::with_api(&p.f.home, &account, |api| {
+            api.delete_item(&p.id, &item.id, item.version, true)
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), session::USE_WEBUI);
+    };
+    still_limited();
+
+    // CLI ではローテーションできないので、WebUI を案内する。
+    let err = p.revoke(&[PASSWORD], false).unwrap_err().to_string();
+    assert!(err.contains("先に WebUI で"), "{err}");
+    assert!(!err.contains("rotate-key"), "{err}");
     p.assert_not_revoked();
+    still_limited();
+
+    // 確認のあとに、同じ署名鍵の Vault が増えた（409）。
+    let db = p.f.server.db();
+    session::PAUSE.with(|pause| {
+        *pause.borrow_mut() = Box::new(move |_| {
+            db.exec(
+                "UPDATE vaults SET (wrapped_key, recipient_key_id, recipient_key_generation, key_wrap_kind) =
+                     (SELECT wrapped_key, recipient_key_id, recipient_key_generation, key_wrap_kind
+                      FROM vaults WHERE key_wrap_kind = 'hpke')
+                 WHERE key_wrap_kind = 'symmetric'",
+            );
+            db.exec(APPROVE);
+        });
+    });
+    let err = format!("{:#}", p.revoke(&[PASSWORD], true).unwrap_err());
+    assert!(err.contains("確認のあとに"), "{err}");
+    p.assert_not_revoked();
+    still_limited();
+
+    // 増えた Vault も同期で見えるようにして、失効する。
+    p.f.server.exec(
+        "UPDATE vaults SET sync_cursor = (SELECT sync_seq + 1 FROM users)",
+        &[],
+    );
+    p.f.server
+        .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
     on_approval_wait(&p, APPROVE);
     p.revoke(&[PASSWORD], true).unwrap();
     p.assert_revoked();
+    still_limited();
 }
 
 /// 同期できなければ、依存する Vault が無いとはみなさない。

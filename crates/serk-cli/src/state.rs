@@ -216,7 +216,18 @@ impl Home {
         session: &Session,
     ) -> anyhow::Result<Option<Session>> {
         let _session_guard = self.lock(SESSION_LOCK)?;
-        let _account_guard = self.lock(ACCOUNT_LOCK)?;
+        let previous = self.unchanged_session(tag, expected)?;
+        self.save_session(session)?;
+        Ok(previous)
+    }
+
+    /// 承認を待つ前（アカウントの `tag` とセッションの ID）から、端末のログインの状態が変わっていないことを
+    /// 確かめ、今のセッションを返す。
+    pub(crate) fn unchanged_session(
+        &self,
+        tag: &str,
+        expected: Option<&str>,
+    ) -> anyhow::Result<Option<Session>> {
         let account = self.account()?;
         // 読めない（壊れた）セッションは、無いものとして扱う。
         let previous = self.load_session().ok().flatten();
@@ -226,7 +237,6 @@ impl Home {
                 && previous.as_ref().map(|s| s.session_id.as_str()) == expected,
             "承認を待つあいだに、この端末のログインの状態が変わりました。もう一度実行してください"
         );
-        self.save_session(session)?;
         Ok(previous)
     }
 
