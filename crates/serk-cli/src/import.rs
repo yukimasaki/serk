@@ -189,10 +189,10 @@ struct SshKey {
     key_fingerprint: Option<Secret>,
 }
 
-/// 照合方式を指定していない（Bitwarden の既定に従う）URL の扱い。
+/// 照合方式を指定していない URL の扱い（取り込み元の既定の照合方式）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DefaultMatch {
-    /// Bitwarden の既定の照合方式がドメイン（ベースドメイン）のまま。型 url にする
+    /// 取り込み元の既定の照合方式がドメイン（ベースドメイン）のまま。型 url にする
     #[default]
     Domain,
     /// 既定の照合方式をドメイン以外に変えていた。text にし、自動入力の候補に使わない

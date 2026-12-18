@@ -3147,9 +3147,16 @@ fn onepassword_import_maps_vaults() {
     };
 
     // 保管庫を選ばなければ、何も読まずに止まる。
-    let err = crate::import::onepassword::import(&ctx, &source, &[], None, false)
-        .err()
-        .unwrap();
+    let err = crate::import::onepassword::import(
+        &ctx,
+        &source,
+        &[],
+        None,
+        false,
+        crate::import::DefaultMatch::Other,
+    )
+    .err()
+    .unwrap();
     assert!(format!("{err:#}").contains("--map"), "{err:#}");
     // 入れる先の Vault が無ければ、書き込む前に止まる。
     let err = crate::import::onepassword::import(
@@ -3158,6 +3165,7 @@ fn onepassword_import_maps_vaults() {
         &[map("Private", "personal"), map("Work", "nothing")],
         None,
         false,
+        crate::import::DefaultMatch::Other,
     )
     .err()
     .unwrap();
@@ -3171,6 +3179,7 @@ fn onepassword_import_maps_vaults() {
         &[map("Private", "personal"), map("vw1", "work")],
         Some(&refs),
         false,
+        crate::import::DefaultMatch::Other,
     )
     .unwrap();
     assert_eq!(report.groups.len(), 2);
@@ -3233,6 +3242,7 @@ fn onepassword_import_maps_vaults() {
         &[map("Private", "personal"), map("Work", "work")],
         None,
         false,
+        crate::import::DefaultMatch::Other,
     )
     .unwrap();
     assert_eq!(report.groups[0].outcome.created, 0);
@@ -3258,6 +3268,7 @@ fn onepassword_import_maps_vaults() {
             &[map("Private", "work")],
             Some(&path),
             false,
+            crate::import::DefaultMatch::Other,
         )
         .err()
         .unwrap();
@@ -3274,6 +3285,7 @@ fn onepassword_import_maps_vaults() {
         &[map("Private", "work"), map("Work", &work)],
         Some(&again),
         false,
+        crate::import::DefaultMatch::Other,
     )
     .unwrap();
     assert_eq!(report.groups.len(), 1);
@@ -3338,6 +3350,7 @@ fn onepassword_import_maps_vaults() {
         &[map("Work", &spaced)],
         Some(&third),
         false,
+        crate::import::DefaultMatch::Other,
     )
     .unwrap();
     assert_eq!(report.ref_vault_ids.len(), 1, "{:?}", report.ref_vault_ids);
