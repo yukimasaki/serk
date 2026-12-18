@@ -655,6 +655,17 @@ while IFS= read -r line; do
   cmd=$(printf '%s' "$line" | sed -n 's/^{{"v":[12],"id":[0-9]*,"cmd":"\([a-z_]*\)".*/\1/p')
   item=$(printf '%s' "$line" | sed -n 's/.*"item_id":"\([^"]*\)".*/\1/p')
   prefix=$(printf '%s' "$line" | sed -n 's/.*"key_prefix":"\([^"]*\)".*/\1/p')
+  # 要求に入っている項目の名前（値は見ない）。
+  keys=$(printf '%s' "$line" | grep -o '"[a-z_]*":' | tr -d '":' | sort -u | tr '\n' ' ')
+  allowed_only() {{
+    for k in $keys; do
+      case " $1 " in *" $k "*) ;; *) return 1 ;; esac
+    done
+    return 0
+  }}
+  has_key() {{
+    case " $keys " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+  }}
   echo "$cmd $item$prefix" >> '{d}/log'
   key=$(printf '%s' "$line" | sed -n 's/.*"key_id":"\([^"]*\)".*/\1/p')
   [ -n "$key" ] && echo "$cmd $key" >> '{d}/keylog'
@@ -768,6 +779,10 @@ while IFS= read -r line; do
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"policy_version":2}}}}\n' "$id" ;;
     local_pair_begin)
       printf '%s\n' "$line" > '{d}/pair-begin-req'
+      if ! has_key transfer_origin || ! has_key transfer_account_id || ! has_key transfer_account_tag || ! allowed_only "v id cmd declared_caller intent grant_secs pid command transfer_origin transfer_account_id transfer_account_tag replace_web_pairing"; then
+        printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid pairing fields"}}}}\n' "$id"
+        continue
+      fi
       if [ -f '{d}/pair-error' ]; then
         printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"%s"}}}}\n' "$id" "$(cat '{d}/pair-error')"
       elif [ -f '{d}/old' ]; then
@@ -776,6 +791,10 @@ while IFS= read -r line; do
         printf '{{"v":2,"id":%s,"ok":true,"result":{{"request_id":"AAAAAAAAAAAAAAAAAAAAAA","service_public":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","expires_at_ms":%s}}}}\n' "$id" "$(( $(date +%s) * 1000 + 300000 ))"
       fi ;;
     local_pair_status)
+      if ! has_key pair_request_id || ! allowed_only "v id cmd declared_caller intent grant_secs pid command pair_request_id"; then
+        printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid pairing fields"}}}}\n' "$id"
+        continue
+      fi
       n=0; [ -f '{d}/pair-status-count' ] && n=$(cat '{d}/pair-status-count')
       n=$((n + 1)); printf '%s' "$n" > '{d}/pair-status-count'
       status=paired

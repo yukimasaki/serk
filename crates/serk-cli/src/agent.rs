@@ -356,6 +356,9 @@ struct Req<'a> {
     transfer_account_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_account_tag: Option<&'a str>,
+    /// ペアリングの要求の ID（#277。`local_pair_status`・`pair_commit`・`pair_reveal`・`pair_cancel`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pair_request_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_prefix: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -452,6 +455,7 @@ impl<'a> Req<'a> {
             replace_web_pairing: None,
             transfer_account_id: None,
             transfer_account_tag: None,
+            pair_request_id: None,
             key_prefix: None,
             key_ids: None,
             declared_caller: None,
@@ -1065,7 +1069,7 @@ impl Link {
             status: String,
         }
         let mut req = Req::new("local_pair_status");
-        req.request_nonce = Some(request_id);
+        req.pair_request_id = Some(request_id);
         let status: Status = self.typed(req)?;
         match status.status.as_str() {
             "pending" => Ok(LocalPairStatus::Pending),

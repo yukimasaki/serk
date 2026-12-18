@@ -12,8 +12,6 @@ type Runtime = {
 export const EXTENSION_MISSING = "Chrome 拡張をインストールしてください。";
 /** 拡張はあるが、この要求を知らない版。 */
 export const EXTENSION_OUTDATED = "Chrome 拡張を更新してください。";
-/** 拡張はあるが、このサーバの origin の権限が無い。 */
-export const EXTENSION_NO_PERMISSION = "このサーバを Chrome 拡張に登録してください。";
 
 type ExchangeError = { message?: string };
 
@@ -28,13 +26,18 @@ async function exchange(message: unknown): Promise<unknown> {
   let response: unknown;
   try {
     response = await runtime.sendMessage(EXTENSION_ID, message);
-  } catch {
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    // 拡張はあるが、応答せずに port が閉じた（古い拡張は知らない要求に応えない）。
+    if (detail.toLowerCase().includes("message port closed")) {
+      throw new Error(EXTENSION_OUTDATED, { cause: err });
+    }
     // 受け取る拡張が無い（インストールしていない・このページを許可していない）。
-    throw new Error(EXTENSION_MISSING);
+    throw new Error(EXTENSION_MISSING, { cause: err });
   }
   if (response === undefined) throw new Error(EXTENSION_OUTDATED);
   const result = response as { ok?: boolean; result?: unknown; error?: ExchangeError } | null;
-  if (result?.ok !== true) throw new Error(result?.error?.message || EXTENSION_NO_PERMISSION);
+  if (result?.ok !== true) throw new Error(result?.error?.message || "Windows サービスに接続できません。");
   return result.result;
 }
 
