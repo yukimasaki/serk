@@ -275,6 +275,26 @@ pub struct CreatorEnrollment {
     pub proof: String,
 }
 
+/// `local_pair_begin` の結果（#277）。どれも公開の値。
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct LocalPairOffer {
+    pub request_id: String,
+    /// サービスの使い捨て公開鍵（B、base64url）。WebUI の URL の `#` の後ろで渡す。
+    pub service_public: String,
+    pub expires_at_ms: u64,
+}
+
+/// `local_pair_status` の結果（#277）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalPairStatus {
+    /// WebUI がまだ登録を終えていない。
+    Pending,
+    /// WebUI の登録が済んだ。
+    Paired,
+    /// 要求が無い（取り消された・期限切れ・サービスが再起動した）。
+    Gone,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct CreatedVaultMetadata {
     pub name: String,
@@ -1017,6 +1037,42 @@ impl Link {
         req.transfer_account_tag = Some(tag);
         req.material = Some(&material);
         self.typed::<Paired>(req).map(|paired| paired.receipt)
+    }
+
+    /// WebUI とのペアリングを始める（#277）。要求の ID・サービスの公開鍵 B・期限を受け取る。
+    pub(crate) fn local_pair_begin(
+        &mut self,
+        origin: &str,
+        account_id: &str,
+        tag: &str,
+        replace: bool,
+    ) -> Result<LocalPairOffer, AgentError> {
+        let mut req = Req::new("local_pair_begin");
+        req.transfer_origin = Some(origin);
+        req.transfer_account_id = Some(account_id);
+        req.transfer_account_tag = Some(tag);
+        req.replace_web_pairing = replace.then_some(true);
+        self.typed(req)
+    }
+
+    /// ペアリングの要求の状態を照会する（#277）。
+    pub(crate) fn local_pair_status(
+        &mut self,
+        request_id: &str,
+    ) -> Result<LocalPairStatus, AgentError> {
+        #[derive(Deserialize)]
+        struct Status {
+            status: String,
+        }
+        let mut req = Req::new("local_pair_status");
+        req.request_nonce = Some(request_id);
+        let status: Status = self.typed(req)?;
+        match status.status.as_str() {
+            "pending" => Ok(LocalPairStatus::Pending),
+            "paired" => Ok(LocalPairStatus::Paired),
+            "gone" => Ok(LocalPairStatus::Gone),
+            _ => Err(AgentError::Malformed),
+        }
     }
 
     pub(crate) fn local_transfer_finish(

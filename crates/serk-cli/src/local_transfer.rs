@@ -7,7 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serk_core::local_transfer::{PairingKey, Scope, Subject, pairing_slot};
 use zeroize::Zeroizing;
 
-use crate::agent::Link;
+use crate::agent::{AgentError, Link, LocalPairStatus};
 use crate::session::{self, Ctx};
 use crate::state::{Account, Mode, StoredVault};
 
@@ -39,7 +39,70 @@ fn account_id<'a>(account: &'a Account, origin: &str) -> anyhow::Result<&'a str>
     Ok(id)
 }
 
-pub(crate) fn pair_web(ctx: &Ctx, replace: bool) -> anyhow::Result<()> {
+pub(crate) fn pair_web(ctx: &Ctx, replace: bool, json: bool, manual: bool) -> anyhow::Result<()> {
+    if manual {
+        return pair_web_manual(ctx, replace);
+    }
+    println!("{}", pair_web_automatic(ctx, replace, json)?);
+    Ok(())
+}
+
+/// 新しい形：CLI が要求を始め、WebUI を開き、登録が済むまで状態を照会する（#277）。
+///
+/// 端末（`/dev/tty`）は開かない。標準出力に出すのは最後の 1 行だけで、URL と案内は標準エラーに出す。
+/// 返すのは、標準出力に書く 1 行。
+pub(crate) fn pair_web_automatic(
+    ctx: &Ctx,
+    replace: bool,
+    json: bool,
+) -> anyhow::Result<&'static str> {
+    let account = ctx.home.account()?;
+    let origin = account_origin(&account)?;
+    let id = account_id(&account, &origin)?;
+    let mut link = service(ctx, &account)?;
+    let offer = link
+        .local_pair_begin(&origin, id, &account.tag, replace)
+        .map_err(|e| match e {
+            // 古いサービスは `local_pair_begin` を知らず、`bad_request` で断る（ping の版は変わらない）。
+            // `typed` がそれを `Unsupported` に写すので、どちらも同じ案内にする。
+            AgentError::Other {
+                ref code,
+                ref message,
+            } if code == "bad_request" && message.contains("unknown command") => {
+                anyhow::Error::new(e).context("Windows の serk を更新してください")
+            }
+            AgentError::Unsupported(_) => {
+                anyhow::Error::new(e).context("Windows の serk を更新してください")
+            }
+            other => other.into(),
+        })?;
+    let page = pair_page(&origin, &offer.request_id, &offer.service_public, replace);
+    eprintln!("WebUI でペアリングを承認してください。");
+    eprintln!("{page}");
+    open_page(&page);
+    loop {
+        match link.local_pair_status(&offer.request_id)? {
+            LocalPairStatus::Paired => break,
+            LocalPairStatus::Gone => anyhow::bail!(
+                "ペアリングが中止されたか、期限が切れました。もう一度実行してください"
+            ),
+            LocalPairStatus::Pending => {}
+        }
+        let now = u64::try_from(crate::api::now_ms()).unwrap_or(0);
+        if now >= offer.expires_at_ms {
+            anyhow::bail!("ペアリングが中止されたか、期限が切れました。もう一度実行してください");
+        }
+        session::pause(Duration::from_secs(1));
+    }
+    Ok(if json {
+        r#"{"paired":true}"#
+    } else {
+        "WebUI を登録しました。"
+    })
+}
+
+/// 今の形：WebUI が作ったペアリングコードを打ち、登録確認コードを WebUI に入力してもらう。
+fn pair_web_manual(ctx: &Ctx, replace: bool) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
     let origin = account_origin(&account)?;
     let id = account_id(&account, &origin)?;
@@ -60,6 +123,38 @@ pub(crate) fn pair_web(ctx: &Ctx, replace: bool) -> anyhow::Result<()> {
     println!("WebUI に次の登録確認コードを入力してください。");
     println!("{receipt}");
     Ok(())
+}
+
+/// WebUI のペアリングの画面の URL（#277）。`#` の後ろはサーバに送られず、どちらも公開の値。
+pub(crate) fn pair_page(
+    origin: &str,
+    request_id: &str,
+    service_public: &str,
+    replace: bool,
+) -> String {
+    let mut page =
+        format!("{origin}/setup/creator-checkpoint#pair={request_id}&service={service_public}");
+    if replace {
+        page.push_str("&replace=1");
+    }
+    page
+}
+
+/// 承認の画面をブラウザで開く（開けなければ何もしない。URL は表示してある）。
+fn open_page(page: &str) {
+    #[cfg(not(test))]
+    {
+        // Windows のブラウザで開き、登録した Chrome 拡張と同じ端末からサービスへ接続する。
+        if std::process::Command::new("explorer.exe")
+            .arg(page)
+            .spawn()
+            .is_err()
+        {
+            session::open_browser(page);
+        }
+    }
+    #[cfg(test)]
+    let _ = page;
 }
 
 /// 承認ログイン済みの端末でも、照合済みの WebUI から確認値を登録できる。
@@ -139,17 +234,7 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
     );
     eprintln!("WebUI で署名鍵の確認値を登録してください。");
     eprintln!("{page}");
-    #[cfg(not(test))]
-    {
-        // Windows のブラウザで開き、登録した Chrome 拡張と同じ端末からサービスへ接続する。
-        if std::process::Command::new("explorer.exe")
-            .arg(&page)
-            .spawn()
-            .is_err()
-        {
-            session::open_browser(&page);
-        }
-    }
+    open_page(&page);
     let deadline = Instant::now() + Duration::from_millis(offer.request.expires_at_ms - now);
     while Instant::now() < deadline {
         if let Some(pin) = link.creator_checkpoint(&scope, Some(id))? {

@@ -47,6 +47,8 @@ mod kdf_tests;
 #[cfg(test)]
 mod key_hierarchy_tests;
 #[cfg(test)]
+mod local_transfer_tests;
+#[cfg(test)]
 mod second_factor_tests;
 #[cfg(test)]
 mod testing;
@@ -267,10 +269,18 @@ pub enum VaultCommand {
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
     /// この Windows サービスに WebUI を登録する。
+    ///
+    /// 既定では WebUI をブラウザで開き、WebUI と Windows Hello の承認だけで終える。
     PairWeb {
         /// 古い WebUI の接続を解除して登録し直す。
         #[arg(long)]
         replace: bool,
+        /// 結果を JSON（`{"paired":true}`）で標準出力に出す。URL と案内は標準エラーに出す。
+        #[arg(long, conflicts_with = "manual")]
+        json: bool,
+        /// ペアリングコードを打つ今の形で行う（Chrome 拡張を使えないとき）。
+        #[arg(long, conflicts_with = "json")]
+        manual: bool,
     },
     /// WebUI で開いた Vault の鍵をこの Windows サービスに預ける。
     DepositVault {
@@ -802,9 +812,11 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         )?,
         Command::Check(a) => exec::check(&ctx, &a)?,
         Command::Apply(a) => exec::apply(&ctx, &a.config, &a.target, a.only.as_deref(), a.dry_run)?,
-        Command::Agent(AgentCommand::PairWeb { replace }) => {
-            local_transfer::pair_web(&ctx, replace)?
-        }
+        Command::Agent(AgentCommand::PairWeb {
+            replace,
+            json,
+            manual,
+        }) => local_transfer::pair_web(&ctx, replace, json, manual)?,
         Command::Agent(AgentCommand::DepositVault { vault_id }) => {
             local_transfer::deposit_vault(&ctx, &vault_id)?
         }

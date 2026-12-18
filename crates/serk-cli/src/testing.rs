@@ -766,6 +766,27 @@ while IFS= read -r line; do
     set_policy)
       printf '%s\n' "$line" > '{d}/set-policy-req'
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"policy_version":2}}}}\n' "$id" ;;
+    local_pair_begin)
+      printf '%s\n' "$line" > '{d}/pair-begin-req'
+      if [ -f '{d}/pair-error' ]; then
+        printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"%s"}}}}\n' "$id" "$(cat '{d}/pair-error')"
+      elif [ -f '{d}/old' ]; then
+        printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
+      else
+        printf '{{"v":2,"id":%s,"ok":true,"result":{{"request_id":"AAAAAAAAAAAAAAAAAAAAAA","service_public":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","expires_at_ms":%s}}}}\n' "$id" "$(( $(date +%s) * 1000 + 300000 ))"
+      fi ;;
+    local_pair_status)
+      n=0; [ -f '{d}/pair-status-count' ] && n=$(cat '{d}/pair-status-count')
+      n=$((n + 1)); printf '%s' "$n" > '{d}/pair-status-count'
+      status=paired
+      if [ -f '{d}/pair-gone' ]; then
+        status=gone
+      elif [ -f '{d}/pair-pending' ] && [ "$n" -le "$(cat '{d}/pair-pending')" ]; then
+        status=pending
+      fi
+      printf '{{"v":2,"id":%s,"ok":true,"result":{{"status":"%s"}}}}\n' "$id" "$status" ;;
+    pair_cancel|pair_commit|pair_reveal)
+      printf '{{"v":2,"id":%s,"ok":true,"result":{{"cancelled":true}}}}\n' "$id" ;;
     *)
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id" ;;
   esac
