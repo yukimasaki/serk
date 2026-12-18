@@ -233,6 +233,10 @@ struct Signed {
     instance: String,
     pending: Mutex<PendingTable>,
     local_transfers: Mutex<local_transfer::LocalTransfers>,
+    /// WebUI とのペアリングの要求（利用者ごとに 1 つ）と、登録できた要求の控え（#277）。
+    webui_pairing: Mutex<local_transfer::WebuiPairing>,
+    /// `pair_commit` で rB を返した回数（10 分に 5 回まで）。ロックでは消さない（#277）。
+    pair_commits: Mutex<local_transfer::PairCommitLimit>,
     /// 今のポリシーの版番号（`policy.version`）。`set_policy` は、確かめてから適用するまでこれを押さえる。
     /// `core` を持ったまま取らない（`set_policy` はこれを持ったまま `core` を取る）。
     policy_version: Mutex<u64>,
@@ -391,6 +395,8 @@ impl<P: Platform> Service<P> {
             instance: new_instance_id()?,
             pending: Mutex::new(PendingTable::default()),
             local_transfers: Mutex::default(),
+            webui_pairing: Mutex::default(),
+            pair_commits: Mutex::default(),
             policy_version: Mutex::new(policy_version),
             policy_present: std::sync::atomic::AtomicBool::new(policy_present),
         }));
@@ -421,6 +427,7 @@ impl<P: Platform> Service<P> {
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).clear();
             lock_ignoring_poison(&s.local_transfers).clear();
+            lock_ignoring_poison(&s.webui_pairing).clear_pending();
         }
     }
 
@@ -572,6 +579,13 @@ impl<P: Platform> Service<P> {
             } else {
                 transfers.purge();
             }
+            drop(transfers);
+            let mut pairing = lock_ignoring_poison(&s.webui_pairing);
+            if locked {
+                pairing.clear_pending();
+            } else {
+                pairing.purge(now, local_transfer::now_ms());
+            }
         }
         locked
     }
@@ -687,6 +701,34 @@ impl<P: Platform> Service<P> {
             Command::LocalTransferCommit { request_id } => {
                 self.local_transfer_commit(id, &request_id)
             }
+            Command::LocalPairBegin {
+                origin,
+                account_id,
+                account_tag,
+                replace,
+            } => self.local_pair_begin(id, &origin, &account_id, &account_tag, replace),
+            Command::PairCommit {
+                origin,
+                request_id,
+                commitment,
+            } => self.pair_commit(id, &origin, &request_id, &commitment),
+            Command::PairReveal {
+                origin,
+                request_id,
+                browser_public,
+                browser_random,
+            } => self.pair_reveal(
+                id,
+                &origin,
+                &request_id,
+                &browser_public,
+                &browser_random,
+                proof,
+            ),
+            Command::PairCancel { origin, request_id } => {
+                self.pair_cancel(id, &origin, &request_id)
+            }
+            Command::LocalPairStatus { request_id } => self.local_pair_status(id, &request_id),
             Command::Unlock => self.unlock(id, proof),
             Command::Lock => {
                 // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
@@ -694,6 +736,8 @@ impl<P: Platform> Service<P> {
                 lock_ignoring_poison(&self.vault_drafts).clear();
                 if let Some(signed) = self.signed() {
                     lock_ignoring_poison(&signed.local_transfers).clear();
+                    // ペアリングの途中の鍵と K も捨てる（#277）
+                    lock_ignoring_poison(&signed.webui_pairing).clear_pending();
                 }
                 Response::ok(id, json!({"locked": true, "was_unlocked": was}))
             }
@@ -819,6 +863,9 @@ impl<P: Platform> Service<P> {
             Command::Shutdown if self.signed().is_some() => {
                 // サービスはほかの利用者のものでもあるので止めない。この利用者の状態だけをロックする
                 let was = self.core().lock();
+                if let Some(signed) = self.signed() {
+                    lock_ignoring_poison(&signed.webui_pairing).clear_pending();
+                }
                 Response::ok(
                     id,
                     json!({"shutting_down": false, "locked": true, "was_unlocked": was}),
@@ -3590,6 +3637,132 @@ mod tests {
         serde_json::from_str(&c.request).unwrap()
     }
 
+    // ---------------------------------------------------------------------
+    // WebUI とのペアリング（#277）
+    // ---------------------------------------------------------------------
+
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serk_core::webui_pairing::{BrowserPairing, BrowserResponse, CommitReply};
+
+    const PAIR_ORIGIN: &str = "https://example.com";
+    const PAIR_ACCOUNT: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
+    const PAIR_TAG: &str = "001122334455";
+    const PAIR_REQUEST_ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+
+    fn b64url(bytes: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn pair_begin_line(origin: &str, account_id: &str, tag: &str, replace: bool) -> String {
+        json!({
+            "v": 2, "cmd": "local_pair_begin", "transfer_origin": origin,
+            "transfer_account_id": account_id, "transfer_account_tag": tag,
+            "replace_web_pairing": replace,
+        })
+        .to_string()
+    }
+
+    fn pair_commit_line(origin: &str, request_id: &str, commitment: &str) -> String {
+        json!({
+            "v": 2, "cmd": "pair_commit", "transfer_origin": origin,
+            "pair_request_id": request_id, "pair_commitment": commitment,
+        })
+        .to_string()
+    }
+
+    fn pair_reveal_line(origin: &str, request_id: &str, public: &str, random: &str) -> String {
+        json!({
+            "v": 2, "cmd": "pair_reveal", "transfer_origin": origin,
+            "pair_request_id": request_id, "pair_public": public, "pair_random": random,
+        })
+        .to_string()
+    }
+
+    fn pair_cancel_line(origin: &str, request_id: &str) -> String {
+        json!({
+            "v": 2, "cmd": "pair_cancel", "transfer_origin": origin,
+            "pair_request_id": request_id,
+        })
+        .to_string()
+    }
+
+    fn pair_status_line(request_id: &str) -> String {
+        json!({"v": 2, "cmd": "local_pair_status", "pair_request_id": request_id}).to_string()
+    }
+
+    fn pair_begin(
+        f: &Signed,
+        origin: &str,
+        account_id: &str,
+        tag: &str,
+        replace: bool,
+    ) -> (String, [u8; 32]) {
+        let v = f.send(&pair_begin_line(origin, account_id, tag, replace));
+        assert_eq!(v["ok"], true, "{v}");
+        let request_id = v["result"]["request_id"].as_str().unwrap().to_string();
+        assert_eq!(request_id.len(), 22);
+        assert!(v["result"]["expires_at_ms"].as_u64().unwrap() > 0);
+        let mut service_public = [0u8; 32];
+        URL_SAFE_NO_PAD
+            .decode_slice(
+                v["result"]["service_public"].as_str().unwrap(),
+                &mut service_public,
+            )
+            .unwrap();
+        (request_id, service_public)
+    }
+
+    /// WebUI の側を作り、commit まで進める。
+    struct Pairing {
+        request_id: String,
+        commit: CommitReply,
+        response: BrowserResponse,
+    }
+
+    impl Pairing {
+        fn reveal_line(&self, origin: &str) -> String {
+            pair_reveal_line(
+                origin,
+                &self.request_id,
+                &b64url(self.response.browser_public()),
+                &b64url(self.response.browser_random()),
+            )
+        }
+
+        fn receipt(&self, origin: &str, account_id: &str) -> String {
+            self.response
+                .pairing_key()
+                .receipt(origin, account_id)
+                .unwrap()
+        }
+    }
+
+    fn pair_up_to_reveal(
+        f: &Signed,
+        origin: &str,
+        account_id: &str,
+        tag: &str,
+        replace: bool,
+    ) -> Pairing {
+        let (request_id, service_public) = pair_begin(f, origin, account_id, tag, replace);
+        let browser =
+            BrowserPairing::begin(&request_id, origin, account_id, &service_public, replace)
+                .unwrap();
+        let v = f.send(&pair_commit_line(
+            origin,
+            &request_id,
+            &b64url(browser.commitment()),
+        ));
+        assert_eq!(v["ok"], true, "{v}");
+        let commit: CommitReply = serde_json::from_value(v["result"].clone()).unwrap();
+        let response = browser.respond(&commit).unwrap();
+        Pairing {
+            request_id,
+            commit,
+            response,
+        }
+    }
+
     #[test]
     fn initial_pairing_keeps_the_existing_key_and_rejects_vault_key_transfers() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -5801,5 +5974,414 @@ mod tests {
         // 偽の署名を付けた、承認の要らない要求は断る
         let fake = r#"{"v":2,"cmd":"authorize","vault_id":"dev","operation":"read","approval":{"nonce":"00000000000000000000000000000000","choice":"once","signature":"AAAA"}}"#;
         assert_eq!(code(&f.send(fake)), "denied");
+    }
+
+    // ---------------------------------------------------------------------
+    // WebUI とのペアリング（#277）
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn pairing_begin_is_replaced_and_status_tracks_it() {
+        let f = Signed::new();
+        let first = pair_begin(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false).0;
+        assert_eq!(
+            f.send(&pair_status_line(&first))["result"]["status"],
+            "pending"
+        );
+        let second = pair_begin(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false).0;
+        assert_ne!(first, second);
+        // 保留は利用者ごとに 1 つ。古い要求は捨てる
+        assert_eq!(
+            f.send(&pair_status_line(&first))["result"]["status"],
+            "gone"
+        );
+        assert_eq!(
+            f.send(&pair_status_line(&second))["result"]["status"],
+            "pending"
+        );
+        assert_eq!(
+            code(&f.send(&pair_commit_line(PAIR_ORIGIN, &first, &"A".repeat(43)))),
+            "not_found"
+        );
+        // 取り消すと消える
+        assert_eq!(
+            f.send(&pair_cancel_line(PAIR_ORIGIN, &second))["result"]["cancelled"],
+            true
+        );
+        assert_eq!(
+            f.send(&pair_status_line(&second))["result"]["status"],
+            "gone"
+        );
+        assert_eq!(
+            code(&f.send(&pair_cancel_line(PAIR_ORIGIN, &second))),
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn pairing_commit_is_limited_to_five_per_ten_minutes_per_user() {
+        let f = Signed::new();
+        let value = "A".repeat(43);
+        let commit = |f: &Signed, origin: &str, account: &str, tag: &str, replace: bool| {
+            let (request_id, _) = pair_begin(f, origin, account, tag, replace);
+            f.send(&pair_commit_line(origin, &request_id, &value))
+        };
+        for _ in 0..2 {
+            assert!(
+                commit(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false)["result"]["service_random"]
+                    .is_string()
+            );
+        }
+        f.advance(500);
+        for _ in 0..3 {
+            assert!(
+                commit(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false)["result"]["service_random"]
+                    .is_string()
+            );
+        }
+        // 6 回目は断り、rB を返さない
+        let v = commit(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        assert_eq!(code(&v), "denied", "{v}");
+        assert!(v["result"].is_null(), "{v}");
+        // ロックと解錠をはさんでも、アカウント・origin・replace を変えても戻らない
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        f.unlock();
+        let v = commit(
+            &f,
+            "https://other.example",
+            "EBESExQVFhcYGRobHB0eHw",
+            "aabbccddeeff",
+            true,
+        );
+        assert_eq!(code(&v), "denied", "{v}");
+        // 10 分たつと、古い分だけ戻る（最初の 2 回は 601 秒前、次の 3 回は 101 秒前）
+        f.advance(101);
+        assert!(
+            commit(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false)["result"]["service_random"]
+                .is_string()
+        );
+        assert!(
+            commit(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false)["result"]["service_random"]
+                .is_string()
+        );
+        assert_eq!(
+            code(&commit(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false)),
+            "denied"
+        );
+    }
+
+    /// 要求が無いときと origin が違うときで、断り方を変えない。
+    #[test]
+    fn pairing_requests_are_bound_to_their_origin() {
+        let f = Signed::new();
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        let value = "A".repeat(43);
+        let unknown = f.send(&pair_commit_line(PAIR_ORIGIN, PAIR_REQUEST_ID, &value));
+        let wrong = f.send(&pair_commit_line(
+            "https://other.example",
+            &p.request_id,
+            &value,
+        ));
+        assert_eq!(code(&unknown), "not_found");
+        assert_eq!(unknown["error"], wrong["error"]);
+
+        let public = b64url(p.response.browser_public());
+        let random = b64url(p.response.browser_random());
+        let unknown = f.send(&pair_reveal_line(
+            PAIR_ORIGIN,
+            PAIR_REQUEST_ID,
+            &public,
+            &random,
+        ));
+        let wrong = f.send(&pair_reveal_line(
+            "https://other.example",
+            &p.request_id,
+            &public,
+            &random,
+        ));
+        assert_eq!(unknown["error"], wrong["error"]);
+
+        let unknown = f.send(&pair_cancel_line(PAIR_ORIGIN, PAIR_REQUEST_ID));
+        let wrong = f.send(&pair_cancel_line("https://other.example", &p.request_id));
+        assert_eq!(unknown["error"], wrong["error"]);
+    }
+
+    #[test]
+    fn pairing_reveal_shows_one_approval_with_the_code_and_then_registers() {
+        let f = Signed::new();
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        let receipt = p.receipt(PAIR_ORIGIN, PAIR_ACCOUNT);
+        // commit の返事にも receipt は無い
+        assert!(!serde_json::to_string(&p.commit).unwrap().contains(&receipt));
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let v = f.send(&line);
+        assert_eq!(code(&v), "approval_required", "{v}");
+        assert!(!v.to_string().contains(&receipt), "{v}");
+        let challenge = challenge_of(&v);
+        let request = request_of(&challenge);
+        assert_eq!(request["subject"]["kind"], "local_transfer");
+        assert_eq!(
+            request["prompt"]["heading"],
+            "WebUI をこの端末に登録しますか"
+        );
+        assert_eq!(request["prompt"]["approve_label"], "登録");
+        let shown = p.response.code();
+        let body = request["prompt"]["body"].as_str().unwrap();
+        assert!(
+            body.starts_with(&format!(
+                "確認コード\n{} {}\n\nブラウザに同じコードがなければ［拒否］\n\nサーバ\n{PAIR_ORIGIN}\n\nアカウント ID\n{PAIR_ACCOUNT}",
+                &shown[..3],
+                &shown[3..]
+            )),
+            "{body}"
+        );
+        // 承認の画面は 1 つの要求に 1 回だけ
+        assert_eq!(code(&f.send(&line)), "bad_request");
+        // 署名つきなら、承認を確かめてから登録する
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["paired"], true, "{v}");
+        assert_eq!(v["result"]["receipt"], receipt);
+        assert_eq!(
+            f.mock
+                .st()
+                .web_pairs
+                .values()
+                .next()
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+            p.response.pairing_key().as_bytes().to_vec()
+        );
+        // 登録できた要求はしばらく paired で、そのあと gone
+        assert_eq!(
+            f.send(&pair_status_line(&p.request_id))["result"]["status"],
+            "paired"
+        );
+        f.advance(301);
+        assert_eq!(
+            f.send(&pair_status_line(&p.request_id))["result"]["status"],
+            "gone"
+        );
+        // 同じ署名は送り直せない
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_ne!(v["ok"], true);
+    }
+
+    #[test]
+    fn pairing_replace_shows_the_replacement_lines() {
+        let f = Signed::new();
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, true);
+        let challenge = f.challenge(&p.reveal_line(PAIR_ORIGIN));
+        let request = request_of(&challenge);
+        assert_eq!(request["prompt"]["heading"], "WebUI の登録を更新しますか");
+        assert_eq!(request["prompt"]["approve_label"], "更新");
+        assert!(
+            request["prompt"]["body"]
+                .as_str()
+                .unwrap()
+                .ends_with("登録済みのブラウザとの接続を解除します")
+        );
+    }
+
+    #[test]
+    fn pairing_reveal_refuses_different_values_and_drops_the_request() {
+        let f = Signed::new();
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        let other = b64url(&[7u8; 32]);
+        let v = f.send(&pair_reveal_line(
+            PAIR_ORIGIN,
+            &p.request_id,
+            &other,
+            &other,
+        ));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        // 要求は捨てられ、K も残らない
+        assert_eq!(
+            f.send(&pair_status_line(&p.request_id))["result"]["status"],
+            "gone"
+        );
+        assert_eq!(code(&f.send(&p.reveal_line(PAIR_ORIGIN))), "not_found");
+    }
+
+    #[test]
+    fn pairing_approval_signature_is_not_reusable() {
+        let f = Signed::new();
+        let first = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        let challenge = f.challenge(&first.reveal_line(PAIR_ORIGIN));
+        // 別の要求（replace が違う）に流用できない
+        let second = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, true);
+        let v = f.send(&with_proof(
+            &second.reveal_line(PAIR_ORIGIN),
+            &challenge,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        // 今の local_pair にも流用できない
+        let pairing_key = serk_core::local_transfer::PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": PAIR_ORIGIN,
+            "transfer_account_id": PAIR_ACCOUNT, "transfer_account_tag": PAIR_TAG,
+            "material": B64.encode(pairing_key.as_bytes()),
+        })
+        .to_string();
+        let v = f.send(&with_proof(&pair, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert!(f.mock.st().web_pairs.is_empty());
+        // 逆：local_pair の承認を pair_reveal に流用できない
+        let pair_challenge = f.challenge(&pair);
+        let third = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        let v = f.send(&with_proof(
+            &third.reveal_line(PAIR_ORIGIN),
+            &pair_challenge,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&v), "bad_request", "{v}");
+    }
+
+    #[test]
+    fn pairing_receipt_is_not_returned_before_the_approval() {
+        let f = Signed::new();
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        let receipt = p.receipt(PAIR_ORIGIN, PAIR_ACCOUNT);
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let challenge = f.challenge(&line);
+        assert!(!challenge.request.contains(&receipt));
+        // 別の鍵の署名では承認されない。応答に receipt を入れない
+        let v = f.send(&with_proof(&line, &challenge, other_key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "denied", "{v}");
+        assert!(!v.to_string().contains(&receipt));
+        // 拒否されたら K を捨てる
+        assert_eq!(
+            f.send(&pair_status_line(&p.request_id))["result"]["status"],
+            "gone"
+        );
+    }
+
+    #[test]
+    fn pairing_begin_refuses_a_registered_webui_without_replace() {
+        let f = Signed::new();
+        let pairing = serk_core::local_transfer::PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": PAIR_ORIGIN,
+            "transfer_account_id": PAIR_ACCOUNT, "transfer_account_tag": PAIR_TAG,
+            "material": B64.encode(pairing.as_bytes()),
+        })
+        .to_string();
+        assert_eq!(f.approved(&pair, key(), CHOICE_ONCE)["ok"], true);
+        // 登録済みで replace が無ければ、承認の要求を出す前に断る
+        let v = f.send(&pair_begin_line(PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        // replace なら始まる
+        assert_eq!(
+            f.send(&pair_begin_line(PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, true))["ok"],
+            true
+        );
+    }
+
+    #[test]
+    fn pairing_rechecks_the_registration_after_the_approval() {
+        let f = Signed::new();
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let challenge = f.challenge(&line);
+        // 承認の要求を出したあと、別の接続が先に登録した
+        let pairing = serk_core::local_transfer::PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": PAIR_ORIGIN,
+            "transfer_account_id": PAIR_ACCOUNT, "transfer_account_tag": PAIR_TAG,
+            "material": B64.encode(pairing.as_bytes()),
+        })
+        .to_string();
+        assert_eq!(f.approved(&pair, key(), CHOICE_ONCE)["ok"], true);
+        // 承認は正しいが、保存の直前に登録済みだと分かるので保存しない
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert_eq!(
+            f.mock
+                .st()
+                .web_pairs
+                .values()
+                .next()
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+            pairing.as_bytes().to_vec()
+        );
+    }
+
+    #[test]
+    fn lock_drops_the_pairing_request_and_voids_the_approval() {
+        let f = Signed::new();
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let challenge = f.challenge(&line);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        assert_eq!(
+            f.send(&pair_status_line(&p.request_id))["result"]["status"],
+            "gone"
+        );
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        // ロックで要求ごと捨てたので、署名は使えない（登録もしない）
+        assert_eq!(code(&v), "not_found", "{v}");
+        assert!(f.mock.st().web_pairs.is_empty());
+    }
+
+    #[test]
+    fn pairing_registration_drops_pending_transfers_of_the_account() {
+        let f = Signed::new();
+        f.unlock();
+        let pairing = serk_core::local_transfer::PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": PAIR_ORIGIN,
+            "transfer_account_id": PAIR_ACCOUNT, "transfer_account_tag": PAIR_TAG,
+            "material": B64.encode(pairing.as_bytes()),
+        })
+        .to_string();
+        assert_eq!(f.approved(&pair, key(), CHOICE_ONCE)["ok"], true);
+        let scope = json!({
+            "origin": PAIR_ORIGIN, "account_id": PAIR_ACCOUNT,
+            "account_key_id": "ab".repeat(16), "subject": {"purpose": "creator_checkpoint"},
+        });
+        let begin = json!({
+            "v": 2, "cmd": "local_transfer_begin",
+            "transfer_scope": scope, "transfer_account_tag": PAIR_TAG,
+        })
+        .to_string();
+        let v = f.send(&begin);
+        let request_id = v["result"]["offer"]["request"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // 新しいペアリングで登録し直す
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, true);
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let challenge = f.challenge(&line);
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["paired"], true, "{v}");
+        // そのアカウントの古い保留は捨てられた
+        let offer = json!({
+            "v": 2, "cmd": "local_checkpoint_offer",
+            "transfer_origin": PAIR_ORIGIN, "request_nonce": request_id,
+        })
+        .to_string();
+        assert_eq!(code(&f.send(&offer)), "not_found");
+    }
+
+    #[test]
+    fn pairing_commands_are_service_mode_only() {
+        let f = Fixture::new();
+        let value = "A".repeat(43);
+        for line in [
+            pair_begin_line(PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false),
+            pair_commit_line(PAIR_ORIGIN, PAIR_REQUEST_ID, &value),
+            pair_reveal_line(PAIR_ORIGIN, PAIR_REQUEST_ID, &value, &value),
+            pair_cancel_line(PAIR_ORIGIN, PAIR_REQUEST_ID),
+            pair_status_line(PAIR_REQUEST_ID),
+        ] {
+            let line = line.replace(r#""v":2"#, r#""v":1"#);
+            assert_eq!(code(&f.call(&line)), "unsupported", "{line}");
+        }
     }
 }

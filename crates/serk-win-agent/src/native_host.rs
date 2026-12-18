@@ -7,7 +7,8 @@
 //! ```
 //!
 //! - ホストは中継にとどめ、鍵の判断はサービスがする。拡張から受け付けるのは [`ExtensionRequest`] の
-//!   3 つ（状態・解錠・ロック）だけで、ほかのコマンド（`decrypt` など）はサービスに送らない
+//!   決まった種類（状態・解錠・ロック・確認値の引き継ぎ・ペアリング）だけで、ほかのコマンド
+//!   （`decrypt` やペアリングの開始 `local_pair_begin` など）はサービスに送らない
 //! - 拡張とのあいだは、ネイティブメッセージングの枠（4 バイトのリトルエンディアンの長さ + UTF-8 の
 //!   JSON。[`encode_message`]・[`decode_length`]）
 //! - 解錠では、サービスが返した承認の要求を承認ヘルパーに渡し、署名を付けて送り直す
@@ -78,6 +79,21 @@ pub enum ExtensionRequest {
         origin: String,
         reply: serk_core::local_transfer::Reply,
     },
+    /// ペアリングの C をサービスへ送る（#277）。
+    PairCommit {
+        origin: String,
+        request_id: String,
+        commitment: String,
+    },
+    /// ペアリングの A と rA をサービスへ送る（#277）。
+    PairReveal {
+        origin: String,
+        request_id: String,
+        browser_public: String,
+        browser_random: String,
+    },
+    /// ペアリングの要求を取り消す（#277）。
+    PairCancel { origin: String, request_id: String },
     /// 常駐エージェントをロックする（拡張の利用者がロックしたとき）。
     Lock,
 }
@@ -100,6 +116,16 @@ struct RawRequest {
     checkpoint_reply: Option<serk_core::local_transfer::Reply>,
     #[serde(default)]
     checkpoint_origin: Option<String>,
+    #[serde(default)]
+    pair_origin: Option<String>,
+    #[serde(default)]
+    pair_request_id: Option<String>,
+    #[serde(default)]
+    pair_commitment: Option<String>,
+    #[serde(default)]
+    pair_public: Option<String>,
+    #[serde(default)]
+    pair_random: Option<String>,
 }
 
 /// 拡張からのメッセージを解釈する。`id` と要求を返す。知らない種類・余計なフィールドは断る。
@@ -110,10 +136,17 @@ pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
     let checkpoint_fields = r.checkpoint_request_id.is_some()
         || r.checkpoint_reply.is_some()
         || r.checkpoint_origin.is_some();
+    let pair_fields = r.pair_origin.is_some()
+        || r.pair_request_id.is_some()
+        || r.pair_commitment.is_some()
+        || r.pair_public.is_some()
+        || r.pair_random.is_some();
     let req = match r.kind.as_str() {
-        "status" if !unlock_fields && !checkpoint_fields => ExtensionRequest::Status,
-        "lock" if !unlock_fields && !checkpoint_fields => ExtensionRequest::Lock,
-        "checkpoint_offer" if !unlock_fields && r.checkpoint_reply.is_none() => {
+        "status" if !unlock_fields && !checkpoint_fields && !pair_fields => {
+            ExtensionRequest::Status
+        }
+        "lock" if !unlock_fields && !checkpoint_fields && !pair_fields => ExtensionRequest::Lock,
+        "checkpoint_offer" if !unlock_fields && !pair_fields && r.checkpoint_reply.is_none() => {
             ExtensionRequest::CheckpointOffer {
                 origin: r.checkpoint_origin.ok_or("確認値の送信元がありません")?,
                 request_id: r
@@ -121,13 +154,55 @@ pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
                     .ok_or("確認値の要求 ID がありません")?,
             }
         }
-        "checkpoint_finish" if !unlock_fields && r.checkpoint_request_id.is_none() => {
+        "checkpoint_finish"
+            if !unlock_fields && !pair_fields && r.checkpoint_request_id.is_none() =>
+        {
             ExtensionRequest::CheckpointFinish {
                 origin: r.checkpoint_origin.ok_or("確認値の送信元がありません")?,
                 reply: r.checkpoint_reply.ok_or("確認値の応答がありません")?,
             }
         }
-        "unlock" if !checkpoint_fields => ExtensionRequest::Unlock {
+        "pair_commit"
+            if !unlock_fields
+                && !checkpoint_fields
+                && r.pair_public.is_none()
+                && r.pair_random.is_none() =>
+        {
+            ExtensionRequest::PairCommit {
+                origin: r.pair_origin.ok_or("ペアリングの送信元がありません")?,
+                request_id: r
+                    .pair_request_id
+                    .ok_or("ペアリングの要求 ID がありません")?,
+                commitment: r
+                    .pair_commitment
+                    .ok_or("ペアリングの約束の値がありません")?,
+            }
+        }
+        "pair_reveal" if !unlock_fields && !checkpoint_fields && r.pair_commitment.is_none() => {
+            ExtensionRequest::PairReveal {
+                origin: r.pair_origin.ok_or("ペアリングの送信元がありません")?,
+                request_id: r
+                    .pair_request_id
+                    .ok_or("ペアリングの要求 ID がありません")?,
+                browser_public: r.pair_public.ok_or("ペアリングの公開鍵がありません")?,
+                browser_random: r.pair_random.ok_or("ペアリングの乱数がありません")?,
+            }
+        }
+        "pair_cancel"
+            if !unlock_fields
+                && !checkpoint_fields
+                && r.pair_commitment.is_none()
+                && r.pair_public.is_none()
+                && r.pair_random.is_none() =>
+        {
+            ExtensionRequest::PairCancel {
+                origin: r.pair_origin.ok_or("ペアリングの送信元がありません")?,
+                request_id: r
+                    .pair_request_id
+                    .ok_or("ペアリングの要求 ID がありません")?,
+            }
+        }
+        "unlock" if !checkpoint_fields && !pair_fields => ExtensionRequest::Unlock {
             recipient: r.recipient.ok_or("recipient がありません")?,
             request_nonce: r
                 .request_nonce
@@ -159,6 +234,28 @@ pub fn agent_line(req: &ExtensionRequest, id: u64) -> Vec<u8> {
         }),
         ExtensionRequest::CheckpointFinish { origin, reply } => json!({
             "v": v, "id": id, "cmd": "local_checkpoint_finish", "transfer_origin": origin, "transfer_reply": reply,
+        }),
+        ExtensionRequest::PairCommit {
+            origin,
+            request_id,
+            commitment,
+        } => json!({
+            "v": v, "id": id, "cmd": "pair_commit",
+            "transfer_origin": origin, "pair_request_id": request_id, "pair_commitment": commitment,
+        }),
+        ExtensionRequest::PairReveal {
+            origin,
+            request_id,
+            browser_public,
+            browser_random,
+        } => json!({
+            "v": v, "id": id, "cmd": "pair_reveal",
+            "transfer_origin": origin, "pair_request_id": request_id,
+            "pair_public": browser_public, "pair_random": browser_random,
+        }),
+        ExtensionRequest::PairCancel { origin, request_id } => json!({
+            "v": v, "id": id, "cmd": "pair_cancel",
+            "transfer_origin": origin, "pair_request_id": request_id,
         }),
         ExtensionRequest::Unlock {
             recipient,
@@ -300,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn only_three_requests_are_accepted() {
+    fn only_the_allowed_requests_are_accepted() {
         assert_eq!(
             parse_request(br#"{"id":1,"type":"status"}"#),
             Ok((1, ExtensionRequest::Status))
@@ -315,6 +412,34 @@ mod tests {
         .unwrap();
         assert_eq!(id, 3);
         assert!(matches!(req, ExtensionRequest::Unlock { .. }));
+        let value = "A".repeat(43);
+        for (line, want) in [
+            (
+                format!(
+                    r#"{{"id":4,"type":"pair_commit","pair_origin":"https://example.com","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA","pair_commitment":"{value}"}}"#
+                ),
+                "pair_commit",
+            ),
+            (
+                format!(
+                    r#"{{"id":5,"type":"pair_reveal","pair_origin":"https://example.com","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA","pair_public":"{value}","pair_random":"{value}"}}"#
+                ),
+                "pair_reveal",
+            ),
+            (
+                r#"{"id":6,"type":"pair_cancel","pair_origin":"https://example.com","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#.to_string(),
+                "pair_cancel",
+            ),
+        ] {
+            let (id, req) = parse_request(line.as_bytes()).unwrap();
+            let (expected_id, kind) = match req {
+                ExtensionRequest::PairCommit { .. } => (4, "pair_commit"),
+                ExtensionRequest::PairReveal { .. } => (5, "pair_reveal"),
+                ExtensionRequest::PairCancel { .. } => (6, "pair_cancel"),
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!((id, kind), (expected_id, want));
+        }
         for bad in [
             br#"{"id":1,"type":"decrypt"}"#.as_slice(),
             br#"{"id":1,"type":"status","cmd":"decrypt"}"#,
@@ -322,7 +447,19 @@ mod tests {
             br#"{"type":"status"}"#,
             br#"{"id":1,"type":"unlock","recipient":"AA==","request_nonce":"00","vaults":[]}"#,
             br#"{"id":1,"type":"unlock","request_nonce":"00112233445566778899aabbccddeeff","vaults":[]}"#,
+            // ペアリングのフィールドを、ほかの要求や別のペアリングの要求に混ぜる
+            br#"{"id":1,"type":"status","pair_origin":"https://example.com"}"#,
+            br#"{"id":1,"type":"unlock","recipient":"AA==","request_nonce":"00112233445566778899aabbccddeeff","vaults":[],"pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
+            br#"{"id":1,"type":"checkpoint_offer","checkpoint_origin":"https://example.com","checkpoint_request_id":"AAAAAAAAAAAAAAAAAAAAAA","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
+            br#"{"id":1,"type":"pair_commit","pair_origin":"https://example.com","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
+            br#"{"id":1,"type":"pair_cancel","pair_origin":"https://example.com","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA","pair_commitment":"x"}"#,
+            // 長さの違うペアリングの値は、サービスに送る前に拡張の側でも断るわけではないが、
+            // ホストはフィールドの形をそのまま中継する（長さはサービスが断る）。ここでは余分なフィールドを見る
             b"not json",
+            // サービスだけが使うコマンドは、拡張から送れない
+            br#"{"id":1,"type":"local_pair_begin","transfer_origin":"https://example.com"}"#,
+            br#"{"id":1,"type":"local_pair_status","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
+            br#"{"id":1,"type":"local_pair","transfer_origin":"https://example.com"}"#,
         ] {
             assert!(parse_request(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
@@ -356,6 +493,44 @@ mod tests {
             parsed.command,
             crate::protocol::Command::ExtensionUnlock { .. }
         ));
+        let value = "A".repeat(43);
+        for (req, matches) in [
+            (
+                ExtensionRequest::PairCommit {
+                    origin: "https://example.com".into(),
+                    request_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                    commitment: value.clone(),
+                },
+                0,
+            ),
+            (
+                ExtensionRequest::PairReveal {
+                    origin: "https://example.com".into(),
+                    request_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                    browser_public: value.clone(),
+                    browser_random: value.clone(),
+                },
+                1,
+            ),
+            (
+                ExtensionRequest::PairCancel {
+                    origin: "https://example.com".into(),
+                    request_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                },
+                2,
+            ),
+        ] {
+            let line = agent_line(&req, 7);
+            let parsed = crate::protocol::parse_request_version(&line, 2).unwrap();
+            match (matches, parsed.command) {
+                (0, crate::protocol::Command::PairCommit { origin, .. })
+                | (1, crate::protocol::Command::PairReveal { origin, .. })
+                | (2, crate::protocol::Command::PairCancel { origin, .. }) => {
+                    assert_eq!(origin, "https://example.com");
+                }
+                (_, other) => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]
