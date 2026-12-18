@@ -10,6 +10,7 @@
 //! - [`url_match`]：ブラウザ拡張が候補を出すときの URL の照合と公開サフィックス一覧（ADR 0014 の 3）
 //! - [`totp`]：ワンタイムパスワード（TOTP、RFC 6238）のコードを作る
 //! - [`transfer`]：常駐エージェントからブラウザ拡張へ Vault Key を渡すときの包み方（X25519 + HKDF + XChaCha20-Poly1305。ADR 0014 の 6）
+//! - [`webui_pairing`]：WebUI と Windows サービスの初回のペアリング（X25519 + HKDF、6 桁の確認コード。ADR 0020）
 //! - [`json`]：ゼロ化できない一時コピーを作らない JSON の読み書き
 //!
 //! このクレートはネイティブ（CLI / Windows エージェント）と WASM（WebUI）の両方でビルドされる。
@@ -34,6 +35,7 @@ pub mod transfer;
 pub mod url_match;
 pub mod vault;
 pub mod vault_creation;
+pub mod webui_pairing;
 
 pub use account_key::{
     RecoveryKeys, derive_prf_wrap_key, derive_recovery_keys, generate_account_key, generate_key_id,

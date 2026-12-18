@@ -29,7 +29,7 @@ pub use account_key::{
 };
 pub use first_stage::KdfFirstStage;
 pub use kdf::{check_base_kdf_cost, check_master_kdf_cost, generate_master_kdf_salt};
-pub use keyring::Keyring;
+pub use keyring::{Keyring, WebuiPairing};
 pub use secret_key::{
     format_secret_key, generate_secret_key, is_recovery_key_text, parse_secret_key,
 };
