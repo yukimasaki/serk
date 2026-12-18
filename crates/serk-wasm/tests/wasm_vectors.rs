@@ -829,6 +829,156 @@ fn local_checkpoint_golden_vector() {
     );
 }
 
+/// #277：固定の vector の値で作った確認値（封じた K と receipt）を、WASM の鍵束が今までどおり扱える。
+#[wasm_bindgen_test]
+fn webui_pairing_golden_vector() {
+    use serk_core::test_vectors::account_key_vectors as a;
+    use serk_core::webui_pairing::test_vector as v;
+
+    let m = KDF_V2_VECTOR.master_params();
+    let mut ring = first_stage()
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    ring.unlock_account_key_with_master(a::ACCOUNT_KEY_ID, a::MASTER_WRAP)
+        .unwrap();
+
+    // ネイティブのテストと同じ vector：WebUI 側の文脈と、サービスの返事
+    let response = v::browser().unwrap().respond(&v::reply()).unwrap();
+    assert_eq!(response.code(), v::CODE);
+
+    // K を今までと同じ形で封じ、WASM の鍵束で receipt を確かめる
+    let ak = serk_core::AccountKey::from_slice(&decode_hex(a::ACCOUNT_KEY_HEX)).unwrap();
+    let slot = serk_core::local_transfer::pairing_slot(v::ORIGIN, v::ACCOUNT_ID).unwrap();
+    let aad = serk_core::Aad::new(slot, a::ACCOUNT_KEY_ID, serk_core::RecordKind::WebPairing);
+    let sealed = serk_core::encrypt(
+        &ak.as_symmetric_key(),
+        response.pairing_key().as_bytes(),
+        &aad,
+    )
+    .unwrap()
+    .to_string();
+    ring.verify_local_pairing(v::ORIGIN, v::ACCOUNT_ID, &sealed, v::RECEIPT)
+        .unwrap();
+    assert!(
+        ring.verify_local_pairing(v::ORIGIN, v::ACCOUNT_ID, &sealed, &"A".repeat(43))
+            .is_err()
+    );
+}
+
+/// #277：WebuiPairing の入口（WASM）。K は JavaScript に返らず、Account Key で封じた中にだけある。
+/// 鍵は毎回作るので、固定の vector ではなく、両側の値が一致することで確かめる。
+#[wasm_bindgen_test]
+fn webui_pairing_round_trip_through_wasm() {
+    use js_sys::Reflect;
+    use serk_core::test_vectors::account_key_vectors as a;
+    use serk_core::webui_pairing::test_vector as v;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::JsValue;
+
+    let m = KDF_V2_VECTOR.master_params();
+    let mut ring = first_stage()
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    ring.unlock_account_key_with_master(a::ACCOUNT_KEY_ID, a::MASTER_WRAP)
+        .unwrap();
+
+    let mut service = v::service().unwrap();
+    let service_public = *service.service_public();
+    let mut pairing = serk_wasm::WebuiPairing::begin(
+        v::REQUEST_ID,
+        v::ORIGIN,
+        v::ACCOUNT_ID,
+        &Uint8Array::from(service_public.as_slice()),
+        v::REPLACE,
+    )
+    .unwrap();
+    let commitment: [u8; 32] = pairing.commit().unwrap().to_vec().try_into().unwrap();
+    let reply = service.commit(&commitment, v::NOW_MS).unwrap();
+    let out = pairing
+        .respond(&ring, &serde_json::to_string(&reply).unwrap())
+        .unwrap();
+    let get = |key: &str| Reflect::get(&out, &JsValue::from_str(key)).unwrap();
+    let code = get("code").as_string().unwrap();
+    assert_eq!(code.len(), 6);
+    let browser_public: [u8; 32] = get("browser_public")
+        .dyn_into::<Uint8Array>()
+        .unwrap()
+        .to_vec()
+        .try_into()
+        .unwrap();
+    let browser_random: [u8; 32] = get("browser_random")
+        .dyn_into::<Uint8Array>()
+        .unwrap()
+        .to_vec()
+        .try_into()
+        .unwrap();
+    let sealed = get("sealed").as_string().unwrap();
+
+    // サービス側は同じ T・K・コードになる
+    let verified = service
+        .reveal(&browser_public, &browser_random, v::NOW_MS)
+        .unwrap();
+    assert_eq!(verified.code(), code);
+
+    // 封じた K を開くと、サービス側の K と同じ。その receipt が WASM で確かめられる。
+    let ak = serk_core::AccountKey::from_slice(&decode_hex(a::ACCOUNT_KEY_HEX)).unwrap();
+    let slot = serk_core::local_transfer::pairing_slot(v::ORIGIN, v::ACCOUNT_ID).unwrap();
+    let aad = serk_core::Aad::new(slot, a::ACCOUNT_KEY_ID, serk_core::RecordKind::WebPairing);
+    let envelope = sealed.parse::<Envelope>().unwrap();
+    let key = serk_core::decrypt(&ak.as_symmetric_key(), &envelope, &aad).unwrap();
+    assert_eq!(key.as_bytes(), verified.pairing_key().as_bytes());
+    ring.verify_local_pairing(
+        v::ORIGIN,
+        v::ACCOUNT_ID,
+        &sealed,
+        &verified
+            .pairing_key()
+            .receipt(v::ORIGIN, v::ACCOUNT_ID)
+            .unwrap(),
+    )
+    .unwrap();
+
+    // 期待する B と違う返事は断り、そのあとは使えない（何も保存しない）。
+    let mut again = serk_wasm::WebuiPairing::begin(
+        v::REQUEST_ID,
+        v::ORIGIN,
+        v::ACCOUNT_ID,
+        &Uint8Array::from(service_public.as_slice()),
+        v::REPLACE,
+    )
+    .unwrap();
+    let mut wrong = reply;
+    wrong.service_public = format!("A{}", &wrong.service_public[1..]);
+    assert!(
+        again
+            .respond(&ring, &serde_json::to_string(&wrong).unwrap())
+            .is_err()
+    );
+    assert!(again.commit().is_err());
+
+    // 取りやめると捨てる。
+    let mut discarded = serk_wasm::WebuiPairing::begin(
+        v::REQUEST_ID,
+        v::ORIGIN,
+        v::ACCOUNT_ID,
+        &Uint8Array::from(service_public.as_slice()),
+        v::REPLACE,
+    )
+    .unwrap();
+    discarded.clear();
+    assert!(discarded.commit().is_err());
+}
+
 #[wasm_bindgen_test]
 fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
     use serk_core::transfer::{TransferBinding, wrap_for_recipient};
