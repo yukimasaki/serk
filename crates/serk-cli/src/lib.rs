@@ -441,7 +441,7 @@ pub enum ImportCommand {
         #[arg(long, value_name = "パス", conflicts_with = "file")]
         op: Option<PathBuf>,
         /// 保管庫ごとのアイテム数と、取り込めない種類の数を出す（取り込まない）。
-        #[arg(long, conflicts_with_all = ["map", "ref_map"])]
+        #[arg(long, conflicts_with_all = ["map", "ref_map", "default_match"])]
         list: bool,
         /// 取り込む保管庫と入れる先の Vault（`<1Password の保管庫>=<serk の Vault>`、名前か ID）。繰り返せる。
         #[arg(long, value_name = "保管庫=VAULT")]
@@ -449,6 +449,9 @@ pub enum ImportCommand {
         /// `op://` の参照と `serk://` の参照の対応表を書き出すファイル。
         #[arg(long, value_name = "ファイル")]
         ref_map: Option<PathBuf>,
+        /// `op` から読む URL の照合方式（1Password の設定で既定を変えていたら other）。1PUX には URL ごとの照合方式が入っているので使えない。
+        #[arg(long, value_enum)]
+        default_match: Option<import::DefaultMatch>,
         /// 結果を JSON で出す。
         #[arg(long)]
         json: bool,
@@ -770,6 +773,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             list,
             map,
             ref_map,
+            default_match,
             json,
         }) => import::onepassword::onepassword(
             &ctx,
@@ -778,6 +782,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             list,
             &map,
             ref_map.as_deref(),
+            default_match,
             json,
         )?,
         Command::Import(ImportCommand::RewriteRefs {
@@ -1089,6 +1094,43 @@ mod tests {
             Command::Import(ImportCommand::Env { file: None, .. })
         ));
         assert!(Cli::try_parse_from(["serk", "import", "env", ".env"]).is_err());
+    }
+
+    #[test]
+    fn onepassword_default_match_parses_and_conflicts() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("serk").chain(args.iter().copied()))
+        };
+        let cli = parse(&["import", "1password", "--default-match", "domain"]).unwrap();
+        let Command::Import(ImportCommand::OnePassword { default_match, .. }) = cli.command else {
+            panic!("import 1password として解釈されていません");
+        };
+        assert_eq!(default_match, Some(import::DefaultMatch::Domain));
+        // 指定しなければなし（op から読むときは other と同じ扱い）。
+        let cli = parse(&["import", "1password"]).unwrap();
+        let Command::Import(ImportCommand::OnePassword { default_match, .. }) = cli.command else {
+            panic!("import 1password として解釈されていません");
+        };
+        assert_eq!(default_match, None);
+        assert!(parse(&["import", "1password", "--list", "--default-match", "domain"]).is_err());
+        // 1PUX のファイルと一緒でも引数の解釈は通る（実行するときに断る）。
+        assert!(
+            parse(&[
+                "import",
+                "1password",
+                "export.1pux",
+                "--default-match",
+                "other"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["import", "1password", "--default-match", "exact"]).is_err());
+        // Bitwarden の既定は domain のまま。
+        let cli = parse(&["import", "bitwarden", "bw.json"]).unwrap();
+        let Command::Import(ImportCommand::Bitwarden { default_match, .. }) = cli.command else {
+            panic!("import bitwarden として解釈されていません");
+        };
+        assert_eq!(default_match, import::DefaultMatch::Domain);
     }
 
     #[test]
