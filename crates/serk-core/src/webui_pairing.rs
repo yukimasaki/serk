@@ -167,7 +167,7 @@ fn confirmation_code(transcript: &[u8; VALUE_LEN]) -> String {
     format!("{:06}", u64::from_be_bytes(head) % 1_000_000)
 }
 
-/// サービスの側が WebUI へ返す commit の返事（⑤）。`deny_unknown_fields` で読む。
+/// サービスの側が WebUI へ返す commit の返事。`deny_unknown_fields` で読む。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitReply {
@@ -491,7 +491,7 @@ impl BrowserPairing {
         &self.commitment
     }
 
-    /// サービスの返事を受け取る。B が URL で受け取った値と違い、replace も違えば断る。
+    /// サービスの返事を受け取る。B が URL で受け取った値と違うか、replace が違えば断る。
     /// 合えば A・rA・確認コード・K を返す。
     pub fn respond(self, reply: &CommitReply) -> Result<BrowserResponse> {
         let service_public = decode::<VALUE_LEN>(&reply.service_public)?;
