@@ -390,3 +390,188 @@ fn revoke_stops_when_the_vaults_cannot_be_synced() {
         p.assert_not_revoked();
     }
 }
+
+/// 確認値の無い新しい端末では、公開鍵ラップの Vault だけを開かない。確認値を取り込むと開く。
+#[test]
+fn new_device_without_a_checkpoint_does_not_open_public_vaults() {
+    let Some(p) = Public::new() else { return };
+    let home = crate::state::Home::new(p.f.dir.path().join("new-device"));
+    let ctx = |answers: &[&str]| Ctx {
+        home: home.clone(),
+        caller: Default::default(),
+        no_sync: false,
+        prompter: Box::new(Scripted::new(answers)),
+    };
+    let args = session::LoginArgs {
+        server: p.f.server.url.clone(),
+        email: Some(crate::testing::EMAIL.into()),
+        device_name: None,
+        no_agent: true,
+        timeout: 300,
+        recovery_code: false,
+    };
+    session::login(&ctx(&[PASSWORD, &p.f.sk_text()]), args).unwrap();
+    assert!(home.creator_pin().unwrap().is_none());
+    let read = |vault: &str| {
+        let (_, store) = items::open_store(&ctx(&[]))?;
+        let v = store.cache.vaults[vault].clone();
+        let name = store.vault_label(&v)?;
+        let tags = match store.item(&v, "api", false) {
+            Ok(item) => item.payload.tags.clone(),
+            Err(_) => Vec::new(),
+        };
+        anyhow::Ok((name, tags))
+    };
+    let legacy =
+        p.f.home
+            .load_cache()
+            .unwrap()
+            .vaults
+            .into_keys()
+            .find(|id| *id != p.id)
+            .unwrap();
+    let err = format!("{:#}", read(&p.id).unwrap_err());
+    assert!(err.contains("確認済みの版がありません"), "{err}");
+    assert_eq!(read(&legacy).unwrap().0, "legacy");
+    // 同期で受け取った一覧を、信頼の起点にしない。
+    assert!(home.creator_pin().unwrap().is_none());
+
+    let pin = p.f.home.creator_pin().unwrap().unwrap();
+    home.save_creator_pin(&pin, true).unwrap();
+    assert_eq!(
+        read(&p.id).unwrap(),
+        ("public".to_owned(), vec!["first".to_owned()])
+    );
+    let _ = keyring::remove_account(&home, &home.account().unwrap().tag);
+}
+
+/// 読み手が拒否した Vault には、アイテムも Vault の名前も書けない。
+#[test]
+fn rejected_public_vault_refuses_writes() {
+    let Some(p) = Public::new() else { return };
+    let pin =
+        p.f.dir
+            .path()
+            .join("home")
+            .join("creator-registry-pin.json");
+    let saved = std::fs::read(&pin).unwrap();
+    let wrapped = p.f.home.load_cache().unwrap().vaults[&p.id]
+        .wrapped_key
+        .clone();
+    let rewrap = |wrapped: &str| {
+        p.f.server.exec(
+            "UPDATE vaults SET wrapped_key = ?, sync_cursor = (SELECT sync_seq + 1 FROM users) WHERE id = ?",
+            &[wrapped, &p.id],
+        );
+        p.f.server
+            .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+    };
+    let refused = || {
+        let before =
+            p.f.server
+                .scalar("SELECT count(*) + sum(revision) FROM items");
+        let vaults = p.f.server.scalar("SELECT sum(version) FROM vaults");
+        let target = Some(p.id.as_str());
+        assert!(items::item_create(&p.ctx(&[]), target, "new", &tagged("x")).is_err());
+        assert!(items::item_edit(&p.ctx(&[]), target, "api", &tagged("x")).is_err());
+        assert!(items::vault_edit(&p.ctx(&[PASSWORD]), &p.id, Some("renamed"), None).is_err());
+        assert!(items::vault_rotate_key(&p.ctx(&[PASSWORD]), &p.id, false).is_err());
+        assert_eq!(
+            p.f.server
+                .scalar("SELECT count(*) + sum(revision) FROM items"),
+            before
+        );
+        assert_eq!(p.f.server.scalar("SELECT sum(version) FROM vaults"), vaults);
+    };
+    // 確認値が無い。
+    std::fs::remove_file(&pin).unwrap();
+    refused();
+    std::fs::write(&pin, saved).unwrap();
+    // 署名が合わない（別の Vault の鍵で作り直したラップに、前の署名を付ける）。
+    let other = p.create_public("other").unwrap();
+    let other = p.f.home.load_cache().unwrap().vaults[&other]
+        .wrapped_key
+        .clone();
+    rewrap(&other);
+    refused();
+    rewrap(&wrapped);
+    // 対照：条件を満たせば書ける。
+    items::item_edit(&p.ctx(&[]), Some("public"), "api", &tagged("second")).unwrap();
+    // 失効済み。
+    let registry = {
+        let mut r = p.registry();
+        r.version = 2;
+        r.signers[0].revoked = true;
+        r.authenticate(&p.keys.account_key).unwrap();
+        serde_json::to_string(&r).unwrap()
+    };
+    p.f.server.exec(
+        "UPDATE creator_registries SET version = 2, registry_json = ?",
+        &[&registry],
+    );
+    refused();
+}
+
+/// 公開鍵ラップの条件を満たさない Vault を、対称ラップとして開かない。
+#[test]
+fn rejected_public_wrap_is_not_tried_as_a_symmetric_wrap() {
+    let Some(p) = Public::new() else { return };
+    let account = p.f.home.account().unwrap();
+    let first = session::first_stage(&account.kdf_params().unwrap(), PASSWORD, &p.f.sk).unwrap();
+    let masters = crate::masterkdf::Masters::derive(&first, &account).unwrap();
+    let vault = p.f.home.load_cache().unwrap().vaults[&p.id].clone();
+    let open = |v: &crate::state::CachedVault| {
+        crate::keys::open_vault_key_any(Some(&p.f.home), &masters, v)
+    };
+    let key = open(&vault).unwrap();
+
+    // 今の Account Key で開ける対称ラップを、公開鍵ラップとして返す。
+    let mut disguised = vault.clone();
+    disguised.wrapped_key =
+        serk_core::wrap_vault_key_with_account_key(&p.keys.account_key, &p.id, 1, &key)
+            .unwrap()
+            .to_string();
+    assert!(open(&disguised).is_err());
+    // 種別だけ、受取先だけが欠けても、対称ラップとは扱わない。
+    for strip in [
+        (|w| w.key_wrap_kind = None) as fn(&mut crate::state::VaultWrapping),
+        |w| w.key_wrap_kind = Some("symmetric".into()),
+        |w| w.recipient_key_id = None,
+        |w| w.key_wrap_kind = Some("unknown".into()),
+    ] {
+        let mut partial = disguised.clone();
+        strip(&mut partial.wrapping);
+        assert!(open(&partial).is_err(), "{:?}", partial.wrapping);
+    }
+    // 公開鍵ラップを、対称ラップと偽って返す。
+    let mut relabeled = vault;
+    relabeled.wrapping = Default::default();
+    assert!(open(&relabeled).is_err());
+    // 対照：種別も対称なら、同じラップを開ける。
+    disguised.wrapping = Default::default();
+    assert!(open(&disguised).unwrap() == key);
+}
+
+/// 公開鍵ラップの作成を無効に戻しても、既にある Vault は読み書きもローテーションもできる。
+#[test]
+fn existing_public_vault_works_after_the_server_disables_creation() {
+    let Some(mut p) = Public::new() else { return };
+    p.restart(false);
+    let err = format!("{:#}", p.create_public("blocked").unwrap_err());
+    assert!(err.contains("public_vault_wrap_disabled"), "{err}");
+
+    let vault = p.f.server_state().vaults[&p.id].clone();
+    assert!(!vault.wrapping.is_symmetric());
+    assert_eq!(p.tags("api").unwrap(), ["first"]);
+    items::item_edit(&p.ctx(&[]), Some("public"), "api", &tagged("second")).unwrap();
+    items::item_create(&p.ctx(&[]), Some("public"), "added", &tagged("new")).unwrap();
+    assert_eq!(p.tags("api").unwrap(), ["second"]);
+    assert_eq!(p.tags("added").unwrap(), ["new"]);
+
+    items::vault_rotate_key(&p.ctx(&[PASSWORD]), "public", false).unwrap();
+    let vault = p.f.server_state().vaults[&p.id].clone();
+    assert!(vault.wrapping.is_symmetric());
+    assert_eq!(vault.key_epoch, 2);
+    assert_eq!(p.tags("api").unwrap(), ["second"]);
+    assert_eq!(p.tags("added").unwrap(), ["new"]);
+}
