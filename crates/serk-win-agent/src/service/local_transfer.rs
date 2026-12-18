@@ -1,8 +1,11 @@
 //! サービス側のペアリング・一時受取要求・Windows Hello での単発承認。
-use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serk_core::local_transfer::{PairingKey, Pending, Reply, Scope, Subject as TransferSubject};
+use serk_core::webui_pairing::{PAIRING_LIFETIME_MS, ServicePairing, Verified};
 use zeroize::Zeroizing;
 
 use super::{
@@ -13,6 +16,9 @@ use crate::protocol::SecretString;
 use crate::sealed::SealedFile;
 
 const MAX_PENDING_TRANSFERS: usize = 16;
+/// `pair_commit` で rB を返してよい回数と、数える期間（10 分に 5 回。#277）。
+const PAIR_COMMIT_MAX: usize = 5;
+const PAIR_COMMIT_WINDOW: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub(super) struct LocalTransfers {
@@ -51,7 +57,83 @@ struct Transfer {
     lock_epoch: u64,
 }
 
-fn now_ms() -> u64 {
+/// WebUI とのペアリングの要求（利用者ごとに 1 つ）と、登録できた要求の控え（#277）。
+#[derive(Default)]
+pub(super) struct WebuiPairing {
+    pending: Option<PendingPairing>,
+    /// 登録できた要求の ID と、控えを残す期限。CLI の `local_pair_status` が `paired` を返すため。
+    completed: HashMap<String, Instant>,
+}
+
+struct PendingPairing {
+    origin: String,
+    account_id: String,
+    account_tag: String,
+    slot: String,
+    request_id: String,
+    replace: bool,
+    expires_at_ms: u64,
+    state: PairState,
+}
+
+/// ペアリングの途中の状態。K は承認を待つあいだだけ持ち、ドロップでゼロ化される型に入れる。
+enum PairState {
+    /// B を返し、C を待っている。
+    Begun(ServicePairing),
+    /// A と rA を C と照らし、承認の署名を待っている。
+    AwaitingApproval {
+        browser_public: [u8; 32],
+        browser_random: Zeroizing<[u8; 32]>,
+        verified: Verified,
+    },
+}
+
+impl WebuiPairing {
+    pub(super) fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    /// 期限を過ぎた要求と控えを捨てる（秘密はドロップでゼロ化される）。
+    pub(super) fn purge(&mut self, now: Instant, now_ms: u64) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.expires_at_ms <= now_ms)
+        {
+            self.pending = None;
+        }
+        self.completed.retain(|_, expires| *expires > now);
+    }
+}
+
+/// `pair_commit` で rB を返した時刻（利用者ごと）。10 分に 5 回まで（#277）。
+///
+/// ロック・解錠・要求の作り直し・アカウントや origin の違いで消したり分けたりしないので、
+/// ロックで消える `LocalTransfers` ではなく `Signed` に置く。
+#[derive(Default)]
+pub(super) struct PairCommitLimit {
+    times: VecDeque<Instant>,
+}
+
+impl PairCommitLimit {
+    /// 上限に達しているか。10 分より古い記録は捨てる（古い分だけ戻る）。
+    fn reached(&mut self, now: Instant) -> bool {
+        while self
+            .times
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= PAIR_COMMIT_WINDOW)
+        {
+            self.times.pop_front();
+        }
+        self.times.len() >= PAIR_COMMIT_MAX
+    }
+
+    fn record(&mut self, now: Instant) {
+        self.times.push_back(now);
+    }
+}
+
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
@@ -60,6 +142,73 @@ fn now_ms() -> u64 {
 fn pairing_slot(origin: &str, account_id: &str, tag: &str) -> serk_core::Result<String> {
     let scope = serk_core::local_transfer::pairing_slot(origin, account_id)?;
     Ok(format!("{scope}-{tag}"))
+}
+
+/// ペアリングの要求が無いときの応答。要求が無い・origin が違う・期限切れを区別させない。
+fn pair_not_found(id: Option<u64>) -> Response {
+    Response::err(id, ErrorCode::NotFound, "ペアリングの要求がありません")
+}
+
+/// 32 バイトの値を base64url（パディングなし）で解く。
+fn decode_pair_value(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    (text.len() == 43 && URL_SAFE_NO_PAD.decode_slice(text, &mut out) == Ok(32)).then_some(out)
+}
+
+/// 確認コードを 3 桁ずつに分けて画面に出す（例：482 915）。
+fn formatted_code(code: &str) -> String {
+    if code.len() == 6 {
+        format!("{} {}", &code[..3], &code[3..])
+    } else {
+        code.to_owned()
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// 承認の画面の文面（#277）。コードは 3 桁ずつに分け、拒否のボタンの語は承認ヘルパーと同じ［拒否］。
+fn pair_prompt(code: &str, origin: &str, account_id: &str, replace: bool) -> ConfirmText {
+    let mut body = format!(
+        "確認コード\n{}\n\nブラウザに同じコードがなければ［拒否］\n\nサーバ\n{origin}\n\nアカウント ID\n{account_id}",
+        formatted_code(code)
+    );
+    if replace {
+        body.push_str("\n\n登録済みのブラウザとの接続を解除します");
+    }
+    ConfirmText {
+        heading: if replace {
+            "WebUI の登録を更新しますか"
+        } else {
+            "WebUI をこの端末に登録しますか"
+        }
+        .into(),
+        body,
+        approve_label: if replace { "更新" } else { "登録" }.into(),
+        timed_label: None,
+    }
+}
+
+/// 承認の対象。T・保存先・replace を結び付け、今の `local_pair`（pair_webui・replace_webui_pair）と
+/// 種類の名前を分ける（#277）。
+fn pair_subject(slot: &str, request_id: &str, replace: bool, transcript: &[u8]) -> Subject {
+    let kind = if replace {
+        "replace_webui_pair_confirm"
+    } else {
+        "pair_webui_confirm"
+    };
+    let binding = format!(
+        "{slot}:{request_id}:{}:{}",
+        u8::from(replace),
+        hex(transcript)
+    );
+    Subject::local_transfer(kind, binding.as_bytes())
 }
 
 impl<P: Platform> Service<P> {
@@ -161,6 +310,344 @@ impl<P: Platform> Service<P> {
             Err(err) => return platform_err(id, err),
         }
         Response::ok(id, serde_json::json!({"paired": true, "receipt": receipt}))
+    }
+
+    /// ペアリングを始める（#277。CLI だけが送れ、ホストは受け付けない）。コードを打つ今の
+    /// `local_pair` はそのまま残す。要求の ID・サービスの公開鍵 B・期限を返す。
+    pub(super) fn local_pair_begin(
+        &self,
+        id: Option<u64>,
+        origin: &str,
+        account_id: &str,
+        account_tag: &str,
+        replace: bool,
+    ) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        };
+        let Ok(slot) = pairing_slot(origin, account_id, account_tag) else {
+            return bad(id, "invalid pairing scope");
+        };
+        // 登録済みで replace が無ければ、承認の画面に進む前に断る（今の local_pair と同じ規則）。
+        match self.platform.load_web_pairing(&slot) {
+            Ok(Some(_)) if !replace => {
+                return bad(id, "WebUI のペアリングは登録済みです");
+            }
+            Ok(_) => {}
+            Err(err) => return platform_err(id, err),
+        }
+        let now_ms = now_ms();
+        let pairing = match ServicePairing::begin(origin, account_id, account_tag, replace, now_ms)
+        {
+            Ok(pairing) => pairing,
+            Err(_) => return bad(id, "could not start a pairing request"),
+        };
+        let request_id = pairing.request_id().to_owned();
+        let expires_at_ms = pairing.expires_at_ms();
+        let reply = serde_json::json!({
+            "request_id": request_id,
+            "service_public": URL_SAFE_NO_PAD.encode(pairing.service_public()),
+            "expires_at_ms": expires_at_ms,
+        });
+        let mut state = lock_ignoring_poison(&signed.webui_pairing);
+        state.purge(self.now(), now_ms);
+        // 保留は利用者ごとに 1 つ。古い要求は捨てる（秘密はドロップでゼロ化される）。
+        state.pending = Some(PendingPairing {
+            origin: origin.to_owned(),
+            account_id: account_id.to_owned(),
+            account_tag: account_tag.to_owned(),
+            slot,
+            request_id,
+            replace,
+            expires_at_ms,
+            state: PairState::Begun(pairing),
+        });
+        Response::ok(id, reply)
+    }
+
+    /// C を受け取り rB を返す（#277）。rB を返した回数を利用者ごとに数え、10 分に 5 回で断る。
+    /// 断るときは rB を作らない。
+    pub(super) fn pair_commit(
+        &self,
+        id: Option<u64>,
+        origin: &str,
+        request_id: &str,
+        commitment: &str,
+    ) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        };
+        let Some(commitment) = decode_pair_value(commitment) else {
+            return bad(id, "invalid pairing commitment");
+        };
+        let now = self.now();
+        let now_ms = now_ms();
+        let mut state = lock_ignoring_poison(&signed.webui_pairing);
+        state.purge(now, now_ms);
+        let Some(pending) = state.pending.as_mut() else {
+            return pair_not_found(id);
+        };
+        if pending.origin != origin || pending.request_id != request_id {
+            return pair_not_found(id);
+        }
+        let PairState::Begun(pairing) = &mut pending.state else {
+            return bad(id, "提出は 1 回だけです");
+        };
+        let mut limit = lock_ignoring_poison(&signed.pair_commits);
+        if limit.reached(now) {
+            return Response::err(
+                id,
+                ErrorCode::Denied,
+                "ペアリングの試行が多すぎます。10 分ほど待ってからやり直してください",
+            );
+        }
+        match pairing.commit(&commitment, now_ms) {
+            Ok(reply) => {
+                limit.record(now);
+                Response::ok(
+                    id,
+                    serde_json::json!({
+                        "service_public": reply.service_public,
+                        "service_random": reply.service_random,
+                        "account_tag": reply.account_tag,
+                        "replace": reply.replace,
+                        "expires_at_ms": reply.expires_at_ms,
+                    }),
+                )
+            }
+            Err(e) => Response::err(id, ErrorCode::BadRequest, e.to_string()),
+        }
+    }
+
+    /// A と rA を明かす（#277）。証明なしなら C と照らして確認コード入りの承認の要求を返し、
+    /// 承認の署名つきなら確かめてペアリング鍵を登録する。承認の画面は 1 つの要求に 1 回だけ。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pair_reveal(
+        &self,
+        id: Option<u64>,
+        origin: &str,
+        request_id: &str,
+        browser_public: &str,
+        browser_random: &str,
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        };
+        let Some(public) = decode_pair_value(browser_public) else {
+            return bad(id, "invalid pairing values");
+        };
+        let Some(random) = decode_pair_value(browser_random) else {
+            return bad(id, "invalid pairing values");
+        };
+        let random = Zeroizing::new(random);
+        let now = self.now();
+        let request_now_ms = now_ms();
+        // 保留の状態を短く持つ。承認を待つあいだは持たない（ほかの要求を通すため）。
+        let (prompt, subject) = {
+            let mut state = lock_ignoring_poison(&signed.webui_pairing);
+            state.purge(now, request_now_ms);
+            let Some(mut pending) = state.pending.take() else {
+                return pair_not_found(id);
+            };
+            if pending.origin != origin || pending.request_id != request_id {
+                state.pending = Some(pending);
+                return pair_not_found(id);
+            }
+            match proof {
+                None => {
+                    let PairState::Begun(pairing) = pending.state else {
+                        state.pending = Some(pending);
+                        return bad(id, "承認の要求は 1 回だけです");
+                    };
+                    let Ok(verified) = pairing.reveal(&public, &random, request_now_ms) else {
+                        // C と合わない・期限切れ。秘密は捨てる（ドロップでゼロ化される）
+                        return bad(id, "ペアリングの確認値が合いません");
+                    };
+                    let prompt = pair_prompt(
+                        verified.code(),
+                        &pending.origin,
+                        &pending.account_id,
+                        pending.replace,
+                    );
+                    let subject = pair_subject(
+                        &pending.slot,
+                        &pending.request_id,
+                        pending.replace,
+                        verified.transcript(),
+                    );
+                    pending.state = PairState::AwaitingApproval {
+                        browser_public: public,
+                        browser_random: random,
+                        verified,
+                    };
+                    state.pending = Some(pending);
+                    (prompt, subject)
+                }
+                Some(_) => {
+                    let PairState::AwaitingApproval {
+                        browser_public,
+                        browser_random,
+                        verified,
+                    } = &pending.state
+                    else {
+                        state.pending = Some(pending);
+                        return bad(id, "先に確認コードの承認を求めてください");
+                    };
+                    if *browser_public != public || **browser_random != *random {
+                        return bad(id, "ペアリングの確認値が合いません");
+                    }
+                    let prompt = pair_prompt(
+                        verified.code(),
+                        &pending.origin,
+                        &pending.account_id,
+                        pending.replace,
+                    );
+                    let subject = pair_subject(
+                        &pending.slot,
+                        &pending.request_id,
+                        pending.replace,
+                        verified.transcript(),
+                    );
+                    state.pending = Some(pending);
+                    (prompt, subject)
+                }
+            }
+        };
+        let epoch = self.core().lock_epoch();
+        if let Err(response) =
+            self.signed_gate(signed, id, subject, &prompt, None, epoch, None, proof)
+        {
+            if proof.is_some() {
+                // 承認が通らなかった（拒否・期限切れ・ロック）。K を捨てる
+                let mut state = lock_ignoring_poison(&signed.webui_pairing);
+                if state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == request_id)
+                {
+                    state.pending = None;
+                }
+            }
+            return response;
+        }
+        if proof.is_none() {
+            // 証明なしで signed_gate が成功することはない（承認の要求を返す）
+            return bad(id, "invalid pairing state");
+        }
+        let now = self.now();
+        let now_ms_after = now_ms();
+        let mut state = lock_ignoring_poison(&signed.webui_pairing);
+        state.purge(now, now_ms_after);
+        // ロックは、本体をロックしてから保留を捨てる。そのあいだに割り込んだ登録を通さない
+        if self.core().lock_epoch() != epoch {
+            state.pending = None;
+            return Response::err(id, ErrorCode::Locked, "承認中にロックされました");
+        }
+        let Some(pending) = state.pending.take() else {
+            return pair_not_found(id);
+        };
+        let PairState::AwaitingApproval { verified, .. } = pending.state else {
+            state.pending = Some(pending);
+            return bad(id, "invalid pairing state");
+        };
+        if pending.request_id != request_id || pending.expires_at_ms <= now_ms_after {
+            return pair_not_found(id);
+        }
+        let Ok(receipt) = verified
+            .pairing_key()
+            .receipt(&pending.origin, &pending.account_id)
+        else {
+            return bad(id, "invalid pairing scope");
+        };
+        match self.platform.load_web_pairing(&pending.slot) {
+            Ok(Some(current))
+                if current
+                    .verify_receipt(&pending.origin, &pending.account_id, &receipt)
+                    .is_ok() =>
+            {
+                if pending.replace {
+                    return bad(
+                        id,
+                        "登録済みの鍵です。登録を確認するには replace を外してください",
+                    );
+                }
+                state.completed.insert(
+                    pending.request_id.clone(),
+                    now + Duration::from_millis(PAIRING_LIFETIME_MS),
+                );
+            }
+            Ok(Some(_)) if !pending.replace => {
+                return bad(id, "WebUI のペアリングは登録済みです");
+            }
+            Ok(_) => {
+                if let Err(err) = self
+                    .platform
+                    .save_web_pairing(&pending.slot, verified.pairing_key())
+                {
+                    return platform_err(id, err);
+                }
+                state.completed.insert(
+                    pending.request_id.clone(),
+                    now + Duration::from_millis(PAIRING_LIFETIME_MS),
+                );
+            }
+            Err(err) => return platform_err(id, err),
+        }
+        drop(state);
+        // 今の local_pair と同じく、そのアカウントの古い保留と承認済みの預け入れを捨てる
+        let mut transfers = lock_ignoring_poison(&signed.local_transfers);
+        transfers.approved_vaults.retain(|_, transfer| {
+            transfer.scope.origin != pending.origin
+                || transfer.scope.account_id != pending.account_id
+                || transfer.tag != pending.account_tag
+        });
+        transfers.pending.retain(|_, transfer| {
+            let scope = &transfer.pending.offer().request.scope;
+            scope.origin != pending.origin
+                || scope.account_id != pending.account_id
+                || transfer.account_tag != pending.account_tag
+        });
+        Response::ok(id, serde_json::json!({"paired": true, "receipt": receipt}))
+    }
+
+    /// ペアリングの要求を取り消す（#277）。
+    pub(super) fn pair_cancel(&self, id: Option<u64>, origin: &str, request_id: &str) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        };
+        let now = self.now();
+        let mut state = lock_ignoring_poison(&signed.webui_pairing);
+        state.purge(now, now_ms());
+        let Some(pending) = state.pending.as_ref() else {
+            return pair_not_found(id);
+        };
+        if pending.origin != origin || pending.request_id != request_id {
+            return pair_not_found(id);
+        }
+        state.pending = None;
+        Response::ok(id, serde_json::json!({"cancelled": true}))
+    }
+
+    /// ペアリングの要求の状態（`pending`・`paired`・`gone`）を返す（#277。CLI だけ）。
+    pub(super) fn local_pair_status(&self, id: Option<u64>, request_id: &str) -> Response {
+        let Some(signed) = self.signed() else {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        };
+        let mut state = lock_ignoring_poison(&signed.webui_pairing);
+        state.purge(self.now(), now_ms());
+        let status = if state
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.request_id == request_id)
+        {
+            "pending"
+        } else if state.completed.contains_key(request_id) {
+            "paired"
+        } else {
+            "gone"
+        };
+        Response::ok(id, serde_json::json!({"status": status}))
     }
 
     pub(super) fn local_transfer_begin(

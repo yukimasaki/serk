@@ -280,6 +280,37 @@ pub enum Command {
         material: SecretString,
         replace: bool,
     },
+    /// WebUI とサービスのペアリングを始める（#277。CLI だけが送れ、ホストは受け付けない）。
+    /// 要求の ID・サービスの使い捨て公開鍵 B・期限を返す。
+    LocalPairBegin {
+        origin: String,
+        account_id: String,
+        account_tag: String,
+        replace: bool,
+    },
+    /// ペアリングの C（WebUI の A と rA への約束）を受け取り、rB を返す（#277。ホスト経由の WebUI だけ）。
+    PairCommit {
+        origin: String,
+        request_id: String,
+        commitment: String,
+    },
+    /// ペアリングの A と rA を明かす（#277）。証明なしなら確認コードを入れた承認の要求を返し、
+    /// 承認の署名つきなら確かめて WebUI のペアリング鍵を登録する。
+    PairReveal {
+        origin: String,
+        request_id: String,
+        browser_public: String,
+        browser_random: String,
+    },
+    /// ペアリングの要求を取り消す（#277）。
+    PairCancel {
+        origin: String,
+        request_id: String,
+    },
+    /// ペアリングの要求の状態（`pending`・`paired`・`gone`）を返す（#277。CLI だけ）。
+    LocalPairStatus {
+        request_id: String,
+    },
     LocalTransferBegin {
         scope: serk_core::local_transfer::Scope,
         account_tag: String,
@@ -575,6 +606,14 @@ struct RawRequest<'a> {
     request_nonce: Option<String>,
     #[serde(default)]
     replace_web_pairing: Option<bool>,
+    #[serde(default)]
+    pair_request_id: Option<String>,
+    #[serde(default)]
+    pair_commitment: Option<String>,
+    #[serde(default)]
+    pair_public: Option<String>,
+    #[serde(default)]
+    pair_random: Option<String>,
     #[serde(default)]
     transfer_origin: Option<String>,
     #[serde(default)]
@@ -1156,6 +1195,30 @@ impl Command {
                 material: secret_from_raw(required(r.material, "material")?, "material")?,
                 replace: r.replace_web_pairing.unwrap_or(false),
             },
+            "local_pair_begin" => Command::LocalPairBegin {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                account_id: required(r.transfer_account_id, "transfer_account_id")?,
+                account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
+                replace: r.replace_web_pairing.unwrap_or(false),
+            },
+            "pair_commit" => Command::PairCommit {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                request_id: required(r.pair_request_id, "pair_request_id")?,
+                commitment: required(r.pair_commitment, "pair_commitment")?,
+            },
+            "pair_reveal" => Command::PairReveal {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                request_id: required(r.pair_request_id, "pair_request_id")?,
+                browser_public: required(r.pair_public, "pair_public")?,
+                browser_random: required(r.pair_random, "pair_random")?,
+            },
+            "pair_cancel" => Command::PairCancel {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                request_id: required(r.pair_request_id, "pair_request_id")?,
+            },
+            "local_pair_status" => Command::LocalPairStatus {
+                request_id: required(r.pair_request_id, "pair_request_id")?,
+            },
             "local_transfer_begin" | "local_vault_deposit_begin" => Command::LocalTransferBegin {
                 scope: required(r.transfer_scope, "transfer_scope")?,
                 account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
@@ -1324,6 +1387,42 @@ impl Command {
                 }
                 Ok(())
             }
+            Command::LocalPairBegin {
+                origin,
+                account_id,
+                account_tag,
+                ..
+            } => {
+                check_transfer_tag(account_tag)?;
+                serk_core::local_transfer::pairing_slot(origin, account_id)
+                    .map_err(|_| "invalid pairing scope")?;
+                Ok(())
+            }
+            Command::PairCommit {
+                origin,
+                request_id,
+                commitment,
+            } => {
+                check_pair_origin(origin)?;
+                check_pair_request_id(request_id)?;
+                check_fixed_b64("pair_commitment", commitment, 32)
+            }
+            Command::PairReveal {
+                origin,
+                request_id,
+                browser_public,
+                browser_random,
+            } => {
+                check_pair_origin(origin)?;
+                check_pair_request_id(request_id)?;
+                check_fixed_b64("pair_public", browser_public, 32)?;
+                check_fixed_b64("pair_random", browser_random, 32)
+            }
+            Command::PairCancel { origin, request_id } => {
+                check_pair_origin(origin)?;
+                check_pair_request_id(request_id)
+            }
+            Command::LocalPairStatus { request_id } => check_pair_request_id(request_id),
             Command::LocalTransferBegin {
                 scope, account_tag, ..
             } => {
@@ -1553,6 +1652,37 @@ fn check_transfer_tag(tag: &str) -> Result<(), String> {
         return Ok(());
     }
     Err("invalid local account tag".into())
+}
+
+/// ペアリングの要求の送信元。形は要求を作ったときに `pairing_slot` で確かめるので、ここでは長さだけ見る。
+fn check_pair_origin(origin: &str) -> Result<(), String> {
+    if origin.is_empty() || origin.len() > 512 {
+        return Err("invalid pairing origin".into());
+    }
+    Ok(())
+}
+
+/// ペアリングの要求の ID（16 バイトの base64url で 22 文字）。
+fn check_pair_request_id(request_id: &str) -> Result<(), String> {
+    if request_id.len() != 22 {
+        return Err("invalid pairing request ID".into());
+    }
+    check_id("pair_request_id", request_id)
+}
+
+/// 決まった長さの値を base64url（パディングなし）で受け取ったか。中身の値は error に書かない。
+fn check_fixed_b64(field: &'static str, text: &str, len: usize) -> Result<(), String> {
+    use base64::Engine as _;
+    let expected = (len * 4).div_ceil(3);
+    let ok = text.len() == expected
+        && base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .is_ok_and(|bytes| bytes.len() == len);
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{field} must be base64url of {len} bytes"))
+    }
 }
 
 fn check_key_ids(ids: &[String]) -> Result<(), String> {
@@ -2068,6 +2198,101 @@ mod tests {
         ] {
             let e = parse_request(bad.as_bytes()).unwrap_err();
             assert_eq!(e.error_code(), Some(ErrorCode::BadRequest), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_the_webui_pairing_commands() {
+        let v = SERVICE_PROTOCOL_VERSION;
+        let account = "AQEBAQEBAQEBAQEBAQEBAQ";
+        let value = "A".repeat(43);
+        let begin = parse_request_version(
+            format!(
+                r#"{{"v":2,"cmd":"local_pair_begin","transfer_origin":"https://example.com","transfer_account_id":"{account}","transfer_account_tag":"001122334455","replace_web_pairing":true}}"#
+            )
+            .as_bytes(),
+            v,
+        )
+        .unwrap();
+        assert_eq!(
+            begin.command,
+            Command::LocalPairBegin {
+                origin: "https://example.com".into(),
+                account_id: account.into(),
+                account_tag: "001122334455".into(),
+                replace: true,
+            }
+        );
+        let request_id = "AAAAAAAAAAAAAAAAAAAAAA";
+        let commit = parse_request_version(
+            format!(
+                r#"{{"v":2,"cmd":"pair_commit","transfer_origin":"https://example.com","pair_request_id":"{request_id}","pair_commitment":"{value}"}}"#
+            )
+            .as_bytes(),
+            v,
+        )
+        .unwrap();
+        assert_eq!(
+            commit.command,
+            Command::PairCommit {
+                origin: "https://example.com".into(),
+                request_id: request_id.into(),
+                commitment: value.clone(),
+            }
+        );
+        let reveal = parse_request_version(
+            format!(
+                r#"{{"v":2,"cmd":"pair_reveal","transfer_origin":"https://example.com","pair_request_id":"{request_id}","pair_public":"{value}","pair_random":"{value}"}}"#
+            )
+            .as_bytes(),
+            v,
+        )
+        .unwrap();
+        assert!(matches!(reveal.command, Command::PairReveal { .. }));
+        let cancel = parse_request_version(
+            format!(
+                r#"{{"v":2,"cmd":"pair_cancel","transfer_origin":"https://example.com","pair_request_id":"{request_id}"}}"#
+            )
+            .as_bytes(),
+            v,
+        )
+        .unwrap();
+        assert!(matches!(cancel.command, Command::PairCancel { .. }));
+        let status = parse_request_version(
+            format!(r#"{{"v":2,"cmd":"local_pair_status","pair_request_id":"{request_id}"}}"#)
+                .as_bytes(),
+            v,
+        )
+        .unwrap();
+        assert_eq!(
+            status.command,
+            Command::LocalPairStatus {
+                request_id: request_id.into()
+            }
+        );
+
+        // 値の長さ・形・ID の長さが違えば断る。
+        for line in [
+            format!(
+                r#"{{"v":2,"cmd":"local_pair_begin","transfer_origin":"http://example.com","transfer_account_id":"{account}","transfer_account_tag":"001122334455"}}"#
+            ),
+            r#"{"v":2,"cmd":"local_pair_begin","transfer_origin":"https://example.com","transfer_account_id":"short","transfer_account_tag":"001122334455"}"#.to_string(),
+            format!(
+                r#"{{"v":2,"cmd":"local_pair_begin","transfer_origin":"https://example.com","transfer_account_id":"{account}","transfer_account_tag":"00112233445"}}"#
+            ),
+            format!(
+                r#"{{"v":2,"cmd":"pair_commit","transfer_origin":"https://example.com","pair_request_id":"{request_id}","pair_commitment":"{}"}}"#,
+                "A".repeat(42)
+            ),
+            format!(
+                r#"{{"v":2,"cmd":"pair_commit","transfer_origin":"https://example.com","pair_request_id":"short","pair_commitment":"{value}"}}"#
+            ),
+            format!(
+                r#"{{"v":2,"cmd":"pair_reveal","transfer_origin":"https://example.com","pair_request_id":"{request_id}","pair_public":"{value}","pair_random":"!"}}"#
+            ),
+        ] {
+            let e = parse_request_version(line.as_bytes(), v).unwrap_err();
+            assert_eq!(e.error_code(), Some(ErrorCode::BadRequest), "{line}");
         }
     }
 
