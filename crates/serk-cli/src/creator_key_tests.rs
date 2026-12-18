@@ -1,0 +1,392 @@
+//! 公開鍵ラップの Vault と、署名鍵の失効（ADR 0020）の通しのテスト。
+//!
+//! Vault は、Windows 常駐サービスの代わりにテストの署名鍵で作り、`SERK_PUBLIC_VAULT_WRAP` を有効にした
+//! 実際のサーバ（インメモリ DB）の作成 API に送る。
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serk_core::account_encryption::{
+    AccountEncryptionBinding, PublicVaultKeyBinding, wrap_vault_key,
+};
+use serk_core::creator::{CreatorRegistry, CreatorSigner, CreatorSigningKey};
+use serk_server::config::Argon2Cost;
+
+use crate::items::{self, EditOptions};
+use crate::session::{self, Ctx};
+use crate::state::Mode;
+use crate::testing::{FakeAgent, Fixture, PASSWORD, Scripted, V2Keys};
+use crate::{account, keyring};
+
+const TARGET: Argon2Cost = Argon2Cost {
+    memory_kib: 128,
+    iterations: 1,
+    parallelism: 1,
+};
+
+/// 対称ラップの Vault `legacy` と、公開鍵ラップの Vault `public`（アイテム `api` つき）を持つ端末。
+struct Public {
+    f: Fixture,
+    keys: V2Keys,
+    creator: CreatorSigningKey,
+    id: String,
+}
+
+fn no_edit() -> EditOptions {
+    EditOptions {
+        fields: vec![],
+        generate: vec![],
+        remove: vec![],
+        title: None,
+        kind: None,
+        tags: None,
+    }
+}
+
+fn tagged(tag: &str) -> EditOptions {
+    EditOptions {
+        tags: Some(vec![tag.to_owned()]),
+        ..no_edit()
+    }
+}
+
+impl Public {
+    fn new() -> Option<Self> {
+        if keyring::keyring_unavailable() {
+            return None;
+        }
+        let mut f = Fixture::new(Mode::Keyring);
+        f.create_vault("legacy");
+        f.enable_key_hierarchy_v2(TARGET);
+        let keys = f.switch_to_v2(TARGET);
+        f.unlock_keyring();
+        let mut this = Self {
+            f,
+            keys,
+            creator: CreatorSigningKey::generate().unwrap(),
+            id: String::new(),
+        };
+        this.restart(true);
+        // 解錠のときに、受取先の公開鍵を登録する。
+        this.unlock();
+        let account = this.f.home.account().unwrap();
+        let mut registry = CreatorRegistry {
+            account_id: account.account_id.clone().unwrap(),
+            account_key_id: this.keys.account_key_id.clone(),
+            version: 1,
+            signers: vec![CreatorSigner {
+                signer_id: this.creator.signer_id(),
+                service_id: serk_core::generate_key_id().unwrap(),
+                public_key: this.creator.public_key(),
+                revoked: false,
+            }],
+            mac: String::new(),
+        };
+        let pin = registry.authenticate(&this.keys.account_key).unwrap();
+        let auth = this.auth();
+        session::with_api(&this.f.home, &account, |api| {
+            api.put_creator_registry(&registry, &auth, &[])
+        })
+        .unwrap();
+        this.f.home.save_creator_pin(&pin, true).unwrap();
+        this.id = this.create_public("public").unwrap();
+        items::item_create(&this.ctx(&[]), Some("public"), "api", &tagged("first")).unwrap();
+        Some(this)
+    }
+
+    /// 公開鍵ラップの作成の設定を変えて、サーバを起動し直す。
+    fn restart(&mut self, public_vault_wrap: bool) {
+        let mut settings = serk_server::config::Settings::for_tests();
+        settings.kdf_target = Some(TARGET);
+        settings.key_hierarchy_v2 = true;
+        settings.public_vault_wrap = public_vault_wrap;
+        self.f.server.restart_with(settings);
+        let mut account = self.f.home.account().unwrap();
+        account.server = self.f.server.url.clone();
+        self.f.home.save_account(&account).unwrap();
+        self.f.account = account;
+    }
+
+    fn ctx(&self, answers: &[&str]) -> Ctx {
+        self.f.ctx(Scripted::new(answers))
+    }
+
+    fn unlock(&self) {
+        session::unlock(&self.ctx(&[PASSWORD]), 300, false).unwrap();
+    }
+
+    fn auth(&self) -> zeroize::Zeroizing<String> {
+        let account = self.f.home.account().unwrap();
+        let first = session::first_stage(&account.kdf_params().unwrap(), PASSWORD, &self.f.sk);
+        session::auth_key_b64(&first.unwrap()).unwrap()
+    }
+
+    /// テストの署名鍵で公開鍵ラップの Vault を作る。
+    fn create_public(&self, name: &str) -> anyhow::Result<String> {
+        let account = self.f.home.account().unwrap();
+        let state = session::with_api(&self.f.home, &account, |api| api.account_encryption())?;
+        let recipient = state.key.unwrap();
+        let id = format!("v{}", &serk_core::generate_key_id().unwrap()[..12]);
+        let id = id.replace(['-', '_'], "0");
+        let key = serk_core::generate_vault_key().unwrap();
+        let binding = PublicVaultKeyBinding {
+            recipient: AccountEncryptionBinding {
+                account_id: &state.account_id,
+                key_id: &recipient.key_id,
+                generation: recipient.generation,
+            },
+            vault_id: &id,
+            key_epoch: 1,
+        };
+        let public_key = URL_SAFE_NO_PAD
+            .decode(&recipient.public_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let wrapped = wrap_vault_key(&public_key, &key, &binding).unwrap();
+        let signed = self
+            .creator
+            .sign_vault_wrap(
+                &self.creator.signer_id(),
+                &self.keys.account_key_id,
+                &binding,
+                &wrapped,
+            )
+            .unwrap();
+        let meta = serk_core::VaultMetadata {
+            name: name.to_owned(),
+            description: String::new(),
+            sensitive: false,
+            extra: Default::default(),
+        };
+        let created = serk_core::vault_creation::CreatedVault {
+            id: id.clone(),
+            account_key_id: self.keys.account_key_id.clone(),
+            key_id: recipient.key_id.clone(),
+            recipient_generation: recipient.generation,
+            encrypted_metadata: serk_core::encrypt_vault_metadata(&key, &id, &meta)
+                .unwrap()
+                .to_string(),
+            wrapped_key: signed,
+        };
+        session::with_api(&self.f.home, &account, |api| {
+            api.create_signed_vault(&created)
+        })?;
+        session::sync_now(&self.f.home, &account)?;
+        Ok(id)
+    }
+
+    /// `public` のアイテムのタグを読む。
+    fn tags(&self, title: &str) -> anyhow::Result<Vec<String>> {
+        let (_, store) = items::open_store(&self.ctx(&[]))?;
+        let v = store.vault(Some(&self.id))?;
+        Ok(store.item(&v, title, false)?.payload.tags.clone())
+    }
+
+    fn revoke(&self, answers: &[&str], force: bool) -> anyhow::Result<()> {
+        account::NOTICES.with(|n| n.borrow_mut().clear());
+        account::revoke_creator(&self.ctx(answers), &self.creator.signer_id(), force)
+    }
+
+    fn registry(&self) -> CreatorRegistry {
+        let account = self.f.home.account().unwrap();
+        session::with_api(&self.f.home, &account, |api| api.creator_registry())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// 失効していない（一覧の版も進んでいない）。
+    fn assert_not_revoked(&self) {
+        let registry = self.registry();
+        assert_eq!(registry.version, 1);
+        assert!(!registry.signers[0].revoked);
+        assert_eq!(self.f.home.creator_pin().unwrap().unwrap().version, 1);
+    }
+
+    fn assert_revoked(&self) {
+        let registry = self.registry();
+        assert_eq!(registry.version, 2);
+        assert!(registry.signers[0].revoked);
+        assert_eq!(self.f.home.creator_pin().unwrap().unwrap().version, 2);
+    }
+
+    /// 開けなくなる Vault の名前を警告に出した。
+    fn assert_warned(&self) {
+        let notices = account::NOTICES.with(|n| n.borrow().join("\n"));
+        assert!(
+            notices.contains("public") && notices.contains(&self.id),
+            "{notices}"
+        );
+        assert!(!notices.contains("legacy"), "{notices}");
+    }
+
+    fn with_passkey(&self) {
+        self.f.server.exec(
+            "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
+             SELECT id, x'01', '{}', 'k', 0 FROM users",
+            &[],
+        );
+    }
+
+    /// 今のセッションを、たった今パスキーで承認した状態にする。
+    fn step_up_now(&self) {
+        self.f.server.exec(
+            "UPDATE sessions SET second_factor_at =
+                 CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
+            &[],
+        );
+    }
+
+    /// 方式を偽のエージェントに変える。
+    fn agent(&mut self) -> FakeAgent {
+        self.f.reload();
+        self.f.use_fake_agent()
+    }
+}
+
+/// 承認を待つあいだに `sql` を流す。
+fn on_approval_wait(p: &Public, sql: &'static str) {
+    let db = p.f.server.db();
+    session::PAUSE.with(|pause| *pause.borrow_mut() = Box::new(move |_| db.exec(sql)));
+}
+
+const APPROVE: &str = "UPDATE pending_logins SET status = 'approved', last_poll_at = NULL,
+     approved_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+
+#[test]
+fn revoke_stops_and_names_the_vaults_that_would_become_unreadable() {
+    let Some(p) = Public::new() else { return };
+    let err = p.revoke(&[PASSWORD], false).unwrap_err().to_string();
+    assert!(err.contains("public") && err.contains(&p.id), "{err}");
+    assert!(!err.contains("legacy"), "{err}");
+    assert!(err.contains("serk vault rotate-key"), "{err}");
+    assert!(err.contains("漏れたときだけ"), "{err}");
+    p.assert_not_revoked();
+    assert_eq!(p.tags("api").unwrap(), ["first"]);
+}
+
+/// ID が違えば、登録済みの署名鍵の ID を示して止まる。
+#[test]
+fn unknown_signer_lists_the_registered_keys() {
+    let Some(p) = Public::new() else { return };
+    let err = account::revoke_creator(&p.ctx(&[PASSWORD]), "unknown", true).unwrap_err();
+    assert!(err.to_string().contains(&p.creator.signer_id()), "{err:#}");
+    p.assert_not_revoked();
+}
+
+/// 案内のとおりにローテーションすると対称ラップに移り、失効のあとも中身を読める。
+#[test]
+fn rotated_vault_stays_readable_after_revocation() {
+    let Some(p) = Public::new() else { return };
+    items::item_edit(&p.ctx(&[]), Some("public"), "api", &tagged("second")).unwrap();
+    items::vault_rotate_key(&p.ctx(&[PASSWORD]), "public", false).unwrap();
+    let vault = p.f.home.load_cache().unwrap().vaults[&p.id].clone();
+    assert!(vault.wrapping.is_symmetric());
+    assert_eq!(vault.key_epoch, 2);
+
+    p.revoke(&[PASSWORD], false).unwrap();
+    p.assert_revoked();
+    p.f.server_state();
+    p.unlock();
+    assert_eq!(p.tags("api").unwrap(), ["second"]);
+    items::item_create(&p.ctx(&[]), Some("public"), "after", &tagged("new")).unwrap();
+    assert_eq!(p.tags("after").unwrap(), ["new"]);
+    // 失効した鍵では、もう作れない。
+    assert!(p.create_public("late").is_err());
+}
+
+#[test]
+fn forced_revocation_needs_the_password_again_and_closes_the_vault() {
+    let Some(p) = Public::new() else { return };
+    // 一覧を確かめるための 1 回目の入力だけでは、失効しない。
+    for answers in [&[PASSWORD][..], &[PASSWORD, "wrong password"]] {
+        p.revoke(answers, true).unwrap_err();
+        p.assert_warned();
+        p.assert_not_revoked();
+    }
+    assert_eq!(p.tags("api").unwrap(), ["first"]);
+
+    p.revoke(&[PASSWORD, PASSWORD], true).unwrap();
+    p.assert_warned();
+    p.assert_revoked();
+    p.f.server_state();
+    p.unlock();
+    assert!(p.tags("api").is_err());
+    // 失効した鍵の Vault はローテーションもできない。
+    assert!(items::vault_rotate_key(&p.ctx(&[PASSWORD]), "public", false).is_err());
+}
+
+/// サーバの step-up の時間の中でも、前のパスキーの承認は使い回さない。
+#[test]
+fn forced_revocation_needs_a_new_passkey_approval() {
+    let Some(p) = Public::new() else { return };
+    p.with_passkey();
+    p.step_up_now();
+    on_approval_wait(&p, "DELETE FROM pending_logins");
+    let err = format!("{:#}", p.revoke(&[PASSWORD, PASSWORD], true).unwrap_err());
+    assert!(err.contains("承認されなかったため"), "{err}");
+    p.assert_warned();
+    p.assert_not_revoked();
+
+    // 今のセッションの承認が古くても、新しく承認すれば失効できる。
+    p.f.server
+        .exec("UPDATE sessions SET second_factor_at = 1", &[]);
+    on_approval_wait(&p, APPROVE);
+    p.revoke(&[PASSWORD], true).unwrap();
+    p.assert_revoked();
+}
+
+/// サーバがパスキーの承認を求めずにログインさせたら、承認とみなさない。
+#[test]
+fn login_without_a_second_factor_is_not_an_approval() {
+    let Some(p) = Public::new() else { return };
+    let account = p.f.home.account().unwrap();
+    let first = session::first_stage(&account.kdf_params().unwrap(), PASSWORD, &p.f.sk).unwrap();
+    assert!(session::approve_with_passkey(&p.ctx(&[]), &account, &first).is_err());
+}
+
+/// 常駐エージェントの形では、解錠中でもロックし直して Windows Hello の承認を求める。
+#[test]
+fn forced_revocation_needs_a_new_windows_hello_approval() {
+    let Some(mut p) = Public::new() else { return };
+    let fake = p.agent();
+    // ロックに失敗した、ロックのあとも解錠済みだった（ほかの承認で解錠された）。
+    for break_approval in [
+        (|fake: &FakeAgent, on| fake.fail("user", "lock", on)) as fn(&FakeAgent, Option<&str>),
+        |fake, on| fake.flag("already-unlocked", on.is_some()),
+    ] {
+        break_approval(&fake, Some("denied"));
+        let err = format!("{:#}", p.revoke(&[PASSWORD], true).unwrap_err());
+        assert!(err.contains("承認されなかったため"), "{err}");
+        p.assert_warned();
+        p.assert_not_revoked();
+        break_approval(&fake, None);
+    }
+    fake.clear_log();
+    p.revoke(&[PASSWORD], true).unwrap();
+    p.assert_revoked();
+    let log = fake.log();
+    let lock = log.iter().position(|l| l.starts_with("lock")).unwrap();
+    assert!(
+        log[lock..].iter().any(|l| l.starts_with("unlock")),
+        "{log:?}"
+    );
+}
+
+/// 同期できなければ、依存する Vault が無いとはみなさない。
+#[test]
+fn revoke_stops_when_the_vaults_cannot_be_synced() {
+    let Some(p) = Public::new() else { return };
+    items::vault_rotate_key(&p.ctx(&[PASSWORD]), "public", false).unwrap();
+    // 確認済みの鍵の世代より古い Vault を返すサーバ。同期は止まる。
+    p.f.server.exec(
+        "UPDATE vaults SET key_epoch = 1, sync_cursor = (SELECT sync_seq + 1 FROM users) WHERE id = ?",
+        &[&p.id],
+    );
+    p.f.server
+        .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+    for force in [false, true] {
+        let err = format!("{:#}", p.revoke(&[PASSWORD, PASSWORD], force).unwrap_err());
+        assert!(err.contains("同期できない"), "{err}");
+        p.assert_not_revoked();
+    }
+}

@@ -2371,12 +2371,22 @@ fn sign_in(
         LoginOutcome::Signed(session) => return Ok(session),
         LoginOutcome::SecondFactor(pending) => pending,
     };
+    finish_second_factor(ctx, client, &pending, recovery_code)
+}
+
+/// 保留中のログインの 2 つ目の要素を終え、セッションを返す（[`sign_in`]）。
+fn finish_second_factor(
+    ctx: &Ctx,
+    client: &Client,
+    pending: &crate::api::PendingLogin,
+    recovery_code: bool,
+) -> anyhow::Result<crate::state::Session> {
     let page = match &pending.verification_uri {
         Some(uri) if !recovery_code => uri.as_str(),
         _ => {
             let code = ctx.prompter.hidden("復旧コード: ")?;
             return client
-                .recovery_login(&pending, code.trim())
+                .recovery_login(pending, code.trim())
                 .map_err(second_factor_error);
         }
     };
@@ -2400,7 +2410,7 @@ fn sign_in(
     }
     eprintln!("承認を待っています…");
     wait_for_approval(pending.interval, LOGIN_EXPIRED, || {
-        client.poll_login(&pending)
+        client.poll_login(pending)
     })
 }
 
@@ -2554,6 +2564,27 @@ fn relogin(ctx: &Ctx, account: &Account, first: &FirstStage) -> anyhow::Result<(
         &account.device_name,
         false,
     )?;
+    let _ = with_api(&ctx.home, account, |api| api.logout());
+    ctx.home.save_session(&session)
+}
+
+/// パスキーの承認を新しく求め、承認で作ったセッションに入れ替える。
+///
+/// サーバの step-up は、直前の承認を決まった時間だけ使い回せる。取り消せない操作の前には、今のセッションの
+/// 承認の時刻によらず、ここで新しい承認を求める。承認なしでログインできたら断る。
+pub(crate) fn approve_with_passkey(
+    ctx: &Ctx,
+    account: &Account,
+    first: &FirstStage,
+) -> anyhow::Result<()> {
+    let client = Client::new(&account.server);
+    let outcome = client
+        .login(&account.email, &auth_key_b64(first)?, &account.device_name)
+        .map_err(api_error)?;
+    let LoginOutcome::SecondFactor(pending) = outcome else {
+        anyhow::bail!("パスキーの承認を確認できません");
+    };
+    let session = finish_second_factor(ctx, &client, &pending, false)?;
     let _ = with_api(&ctx.home, account, |api| api.logout());
     ctx.home.save_session(&session)
 }
