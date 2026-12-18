@@ -40,6 +40,9 @@ serk を使う側の手順（利用者に頼まれてセットアップや移行
 - [ADR 0017](docs/adr/0017-passkey-prf-unlock-and-account-key.md)：パスキーの PRF 拡張で、マスターパスワードなしにデータを開く。#163 と共通の土台として Account Key を足し、PRF の値（と Secret Key）から作った鍵で Account Key を包む
 - [ADR 0018](docs/adr/0018-recovery-key.md)：マスターパスワードを忘れたときの復旧キー。復旧キーと Secret Key から作った鍵で ADR 0017 の Account Key を包み、使ったら作り直す
 - [ADR 0019](docs/adr/0019-account-key-rotation.md)：Account Key の作り直し。保留の Account Key を置き、Vault ごとのローテーション（ADR 0013）で新しい Vault Key を保留の Account Key でラップし、全 Vault がそろったら確定する
+- [ADR 0020](docs/adr/0020-vault-creation-with-windows-agent.md)：Windows 常駐エージェントを使う環境での Vault の作成。アカウントの公開鍵で新しい Vault Key をラップし、作成者を常駐サービスの署名で確かめる。拡張への検証結果の引き渡し
+- [ADR 0021](docs/adr/0021-cli-login-and-unlock-by-approval.md)：WebUI のパスキーの承認で CLI にログインし、Windows Hello で Vault を解錠する。WebUI からの Vault Key の預託
+- [ADR 0022](docs/adr/0022-linux-unlock-keyring.md)：Linux の期限付きの解錠鍵を、アカウント専用の鍵束に置く
 
 ## セキュリティ・暗号実装の原則
 
