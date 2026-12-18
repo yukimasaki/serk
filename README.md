@@ -194,14 +194,15 @@ WSL2 から使うとき、鍵を預ける Windows の常駐エージェントを
 WSL2 で Windows サービスを使い、WebUI と CLI で同じサーバ・版 2 のアカウントに
 ログインしておきます。CLI のログインには `serk login --approval` を使えます。
 
-1. 初回だけ `serk agent pair-web` を実行します。表示されたサーバの WebUI を解錠し、
-   そこで生成したペアリングコードを CLI の入力欄に貼り付けます。Windows Hello で登録を
-   承認したあと、CLI に表示された登録確認コードを WebUI に入力して［登録を保存］を押します。
+1. 初回だけ `serk agent pair-web` を実行します。Windows のブラウザで WebUI の登録の画面が開くので、
+   パスキーで解錠し、［登録を開始］を押します。Windows の承認の画面に出た 6 桁のコードを、
+   WebUI の 3 つの候補から選び、Windows Hello で承認します。Chrome 拡張を使えないときだけ、
+   `serk agent pair-web --manual` で、WebUI の `?pair-local=` の画面のコードを CLI に打ち込みます。
 2. `serk agent deposit-vault <Vault ID>` を実行し、表示された WebUI で対象を確認して
    ［鍵を預ける］を押します。Windows Hello で承認すると、その Vault を CLI で使えます。
 
-ペアリングコードは初回登録に使います。登録画面を閉じた場合は、同じブラウザから同じ
-コードで再開できます。サービスはすでに登録されたペアリングを維持します。
+登録を更新するときは `serk agent pair-web --replace` を使います（アカウントの鍵を作り直したあとなど）。
+`--manual` のペアリングコードは、その画面を閉じても、同じブラウザから同じコードで再開できます。
 各 Vault の預託では、サーバが認証済みの要求と対象サービスに封じた応答を一時的に中継します。
 対称ラップの Vault Key を対象とし、WebUI から預けた鍵は CLI で使えます。
 

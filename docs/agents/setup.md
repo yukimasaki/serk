@@ -130,6 +130,19 @@ serk agent status    # Windows Hello を使う WSL だけ。サービスモー�
 
 `serk status --json` が `--json` を知らないと言って失敗したら、`--json` に対応する前の CLI です。新しいリリースに上げるか、このリポジトリからビルドし直します。
 
+### 6-b. Windows サービスと WebUI をペアリングする（Windows Hello を使う WSL）
+
+Vault の鍵を WebUI から預ける前に、WebUI と Windows サービスをペアリングします（#277）。Chrome 拡張を入れた同じ端末で行います。
+
+1. エージェントが `serk agent pair-web` を流します（登録を更新するときは `--replace`）。端末の入力は要りません
+2. Windows のブラウザで WebUI の「Windows サービスの登録」の画面が開きます。ロック中なら、利用者にパスキーで解錠してもらいます
+3. 利用者が［登録を開始］を押すと、Windows の承認の画面に 6 桁の確認コードが出ます。同じコードを、WebUI の 3 つの候補から選んでもらいます
+4. 利用者が Windows の承認の画面で［登録］を押し、Windows Hello に応じます。WebUI に「登録しました。」と出れば終わりです。CLI も登録を確かめて終わります
+
+- コードが合わない、または［同じコードがない］のときは、登録を中止します。利用者に、Windows の承認の画面で［拒否］を押してもらいます
+- Chrome 拡張を使えないときだけ、`serk agent pair-web --manual` を使います。WebUI の `?pair-local=` の画面でコードを作り、CLI に打ち込む今までの形です
+- エージェントが `serk agent pair-web --json` で流すと、最後に `{"paired":true}` だけが標準出力に出ます（URL と案内は標準エラー）
+
 ## 7. Vault を作る
 
 利用者に Vault の名前を聞き（例：`dev`、`personal`）、エージェントが作ります。名前は `serk://<Vault>/<アイテム>/<フィールド>` の参照に使うので、文字・数字・`-`・`_`・`.` だけにします（空白や `/` は使えない。`serk vault create` はほかの文字があると作らずに止まる）。同じ名前の Vault は作れません。
@@ -173,4 +186,11 @@ serk agent set-policy --from-marks --vault <VaultのID>
 | `カーネルの鍵束を使えません（この OS には対応していません）` | macOS か、WSL の無い Windows で CLI を流した。CLI はまだ使えない |
 | `このサーバはアカウントの登録を受け付けていません` | サーバが登録を閉じている。サーバの管理者に頼む |
 | ``ロックされています。`serk unlock` を実行してください`` | 解錠が切れた。利用者に自分の端末で `serk unlock` を流してもらう |
+| `Windows の serk を更新してください` | Windows のサービス（serk-win-agent.exe）がペアリングの新しい形を知らない版。利用者に `serk-setup-<版>.exe` で入れ直してもらう |
+| `ペアリングが中止されたか、期限が切れました。もう一度実行してください` | WebUI で取りやめたか、要求の期限（5 分）が切れた。もう一度 `serk agent pair-web` を流す |
+| WebUI に `Chrome 拡張をインストールしてください` | Chrome 拡張が無い（またはこのページからつながらない）。入れてもらう |
+| WebUI に `Chrome 拡張を更新してください` | Chrome 拡張が古い。更新してもらう |
+| WebUI に `このサーバを Chrome 拡張に登録してください` | 拡張がこのサーバの origin の権限を持っていない。WebUI のログインのときに許可してもらう |
+| `WebUI のペアリングは登録済みです` | もう登録済み。`serk agent pair-web --replace` で更新する |
+| `ペアリングの試行が多すぎます` | `pair_commit` の回数の上限（10 分に 5 回）。10 分ほど待ってからやり直す |
 | サーバに届かない | `curl -fsS <URL>/api/v1/health` で確かめる。http の URL は、ループバックのときしか使えない |
