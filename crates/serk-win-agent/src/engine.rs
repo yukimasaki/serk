@@ -2730,6 +2730,7 @@ mod tests {
             route: RecordRoute::WebDeposit,
             pairing_id: "pair-1".into(),
             pairing_number: 1,
+            creator: None,
             mac: base64::engine::general_purpose::STANDARD.encode(record_mac(
                 unlock_key,
                 key_id,

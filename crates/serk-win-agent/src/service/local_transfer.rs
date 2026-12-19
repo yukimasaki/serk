@@ -1274,6 +1274,7 @@ impl<P: Platform> Service<P> {
             route: RecordRoute::WebDeposit,
             pairing_id: pairing_id.to_owned(),
             pairing_number,
+            creator: None,
             mac: String::new(),
         };
         // 記録のファイルを読む → 記録を足して保存 → 鍵を保存、を同じロックの中で続ける
