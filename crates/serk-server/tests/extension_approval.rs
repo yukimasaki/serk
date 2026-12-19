@@ -859,3 +859,48 @@ async fn cli_approval_requests_cannot_be_reused_for_extension_approvals() {
     let res = anon(&app, CLI_POLL, pending_ref(&ext)).await;
     assert_eq!(res.status, StatusCode::GONE, "{}", res.raw);
 }
+
+/// 発行は 1 回だけ（発行したセッションを消してもやり直せない）で、応答に復旧キーの使用記録が入る。
+#[tokio::test]
+async fn an_issued_request_cannot_be_reissued_and_reports_recovery_use() {
+    let app = app().await;
+    let (owner, web, mut key, credential) = account_with_passkey(&app, "reissue@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    let pending = start_login(&app, &owner.email, &["vault-a"]).await;
+    let approved = approve(&app, &mut key, credential, &pending["user_code"]).await;
+    assert_eq!(approved.status, StatusCode::NO_CONTENT, "{}", approved.raw);
+
+    // 復旧キーを使った記録（users のカラム）は、ポーリングの応答に入る（P2-4）。
+    sqlx::query(
+        "UPDATE users SET recovery_used_at = 1234, recovery_used_device = 'laptop' WHERE email = ?",
+    )
+    .bind(&owner.email)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let issued = poll(&app, &pending).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.raw);
+    assert_eq!(issued.body["recovery_used_at"], 1234);
+    assert_eq!(issued.body["recovery_used_device"], "laptop");
+    let session_id = issued.body["session_id"].as_str().unwrap().to_owned();
+
+    // 発行したセッションを消すと issued_session_id は ON DELETE SET NULL で NULL に戻る。
+    sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind(&session_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let issued_session: Option<String> = sqlx::query_scalar(
+        "SELECT issued_session_id FROM extension_approval_requests WHERE id = ?",
+    )
+    .bind(pending["pending_login_id"].as_str().unwrap())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(issued_session, None);
+
+    // それでも 2 回目は発行しない（issued_at で 1 回限りを守る。P2-2）。
+    let again = poll(&app, &pending).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.raw);
+    assert_eq!(again.body["error"], "already_issued");
+}

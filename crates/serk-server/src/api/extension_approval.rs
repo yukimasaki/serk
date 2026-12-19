@@ -356,7 +356,8 @@ async fn insert_request(
     Ok((id, poll_secret, display_code(&code)))
 }
 
-/// 期限の切れた要求を消す（定期処理がこのテーブルを掃除しないので、要求を作るときに消す）。
+/// 期限の切れた要求を消す（要求を作るときにも消す。定期処理の `api::login::purge_expired` も
+/// 同じ条件で消す）。
 async fn purge_expired(tx: &mut sqlx::SqliteConnection, now: i64) -> ApiResult<()> {
     sqlx::query("DELETE FROM extension_approval_requests WHERE expires_at <= ?")
         .bind(now)
@@ -1036,6 +1037,7 @@ struct PendingPoll {
     credential_id: Option<i64>,
     auth_epoch: Option<i64>,
     issued_session_id: Option<String>,
+    issued_at: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -1047,6 +1049,10 @@ struct Issued {
     /// 発行したセッションの範囲。
     vault_ids: Vec<String>,
     missing_vault_ids: Vec<String>,
+    /// 復旧キーを使った記録（`users.recovery_used_at`・`users.recovery_used_device`。ADR 0018 の 6）。
+    /// `GET /account` の `AccountInfo` と同じカラム。
+    recovery_used_at: Option<i64>,
+    recovery_used_device: Option<String>,
 }
 
 /// 発行するセッションのトークンを作る（`api::auth` の `issue_tokens` と同じ形。あちらは非公開）。
@@ -1076,7 +1082,7 @@ pub async fn poll(
     let now = now_ms();
     let pending: PendingPoll = sqlx::query_as(
         "SELECT id, kind, device_name, requested_vault_ids, missing_vault_ids, source_session_id,
-                last_poll_at, user_id, credential_id, auth_epoch, issued_session_id
+                last_poll_at, user_id, credential_id, auth_epoch, issued_session_id, issued_at
          FROM extension_approval_requests
          WHERE id = ? AND poll_secret_hash = ? AND expires_at > ?",
     )
@@ -1086,7 +1092,8 @@ pub async fn poll(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::Gone("login_expired"))?;
-    if pending.issued_session_id.is_some() {
+    // 発行済みかは issued_at で決める（issued_session_id はセッションを消すと NULL に戻るため）。
+    if pending.issued_at.is_some() || pending.issued_session_id.is_some() {
         return Err(ApiError::Conflict("already_issued"));
     }
     let interval = state.settings.pending_login_poll_interval;
@@ -1150,12 +1157,19 @@ pub async fn poll(
     ensure_second_factor_not_locked(&mut tx, user).await?;
     let scope = decode_entries(&pending.requested_vault_ids)?;
     verify_scope(&mut tx, user, &scope).await?;
-    let (public_id, email): (Vec<u8>, String) =
-        sqlx::query_as("SELECT public_id, email FROM users WHERE id = ? AND public_id IS NOT NULL")
-            .bind(user)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(ApiError::Gone("login_expired"))?;
+    let (public_id, email, recovery_used_at, recovery_used_device): (
+        Vec<u8>,
+        String,
+        Option<i64>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT public_id, email, recovery_used_at, recovery_used_device
+         FROM users WHERE id = ? AND public_id IS NOT NULL",
+    )
+    .bind(user)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::Gone("login_expired"))?;
 
     let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
     let tokens = issue_tokens(&state, session_id.clone())?;
@@ -1191,10 +1205,11 @@ pub async fn poll(
         .await?;
     }
     let issued = sqlx::query(
-        "UPDATE extension_approval_requests SET issued_session_id = ?
-         WHERE id = ? AND issued_session_id IS NULL",
+        "UPDATE extension_approval_requests SET issued_session_id = ?, issued_at = ?
+         WHERE id = ? AND issued_at IS NULL",
     )
     .bind(&session_id)
+    .bind(now)
     .bind(&pending.id)
     .execute(&mut *tx)
     .await?;
@@ -1208,6 +1223,8 @@ pub async fn poll(
         email,
         vault_ids: scope.into_iter().map(|entry| entry.vault_id).collect(),
         missing_vault_ids: decode_missing(pending.missing_vault_ids.as_deref())?,
+        recovery_used_at,
+        recovery_used_device,
     })
     .into_response())
 }

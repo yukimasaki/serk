@@ -62,6 +62,8 @@ DROP TABLE extension_approval_migration_challenges;
 -- 拡張のログイン・範囲変更の承認の要求。承認前はアカウントを持たない。コード・問い合わせ用の
 -- 秘密・承認用トークンはハッシュだけを保存する。承認のあとのパスキーは（user_id, credential_id）で、
 -- 発行したセッションは issued_session_id で覚え、パスキーを消したらセッションも失効させる（ADR 0017 の 4）。
+-- 発行した時刻は issued_at に別に残す（セッションが消えて issued_session_id が NULL になっても、
+-- 1 回限りの発行を崩さないため）。
 CREATE TABLE extension_approval_requests (
     id TEXT PRIMARY KEY NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('login', 'scope_change')),
@@ -83,6 +85,7 @@ CREATE TABLE extension_approval_requests (
     credential_id INTEGER,
     auth_epoch INTEGER,
     issued_session_id TEXT REFERENCES sessions (id) ON DELETE SET NULL,
+    issued_at INTEGER,
     missing_vault_ids TEXT,
     CHECK (kind <> 'login' OR (expected_email_hash IS NOT NULL AND source_session_id IS NULL)),
     CHECK (kind <> 'scope_change' OR (source_session_id IS NOT NULL AND expected_email_hash IS NULL)),
