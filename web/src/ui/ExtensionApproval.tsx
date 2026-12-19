@@ -1,0 +1,164 @@
+import { useId, useMemo, useState, type FormEvent } from "react";
+import { Button } from "@/components/m3e/button";
+import { TextField } from "@/components/m3e/text-field";
+import { ApiClient, ApiError, type ExtensionApprovalLookup } from "../api/client";
+import { normalizeDeviceName } from "../lib/deviceName";
+import { formatTime } from "../lib/format";
+import { PasskeyCancelledError, getPasskey, type ServerRequestOptions } from "../lib/webauthn";
+import { describeAuthError } from "../vault/session";
+import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
+
+type Step =
+  | { kind: "code" }
+  | { kind: "confirm"; lookup: ExtensionApprovalLookup; options: ServerRequestOptions | null }
+  | { kind: "approved" }
+  | { kind: "denied" };
+
+/**
+ * 拡張のログインと範囲の変更を、パスキーで承認する画面（ADR 0014 の 9-4）。ログインしていなくても開ける。
+ * コードで照会し、要求の内容を出してから、パスキーで承認するか拒否する。
+ */
+export function ExtensionApproval({ api: given, initialCode = "" }: { api?: ApiClient; initialCode?: string }) {
+  const api = useMemo(() => given ?? new ApiClient(), [given]);
+  const [code, setCode] = useState(initialCode);
+  const [step, setStep] = useState<Step>({ kind: "code" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const titleId = useId();
+
+  const lookup = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const found = await api.extensionApprovalLookup(code.trim());
+      setStep({ kind: "confirm", lookup: found, options: found.options });
+    } catch (err) {
+      setError(describeAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (step.kind === "approved" || step.kind === "denied") {
+    return (
+      <AuthLayout>
+        <div className="flex flex-col gap-4" role="status" aria-labelledby={titleId}>
+          <FormTitle id={titleId}>{step.kind === "approved" ? "承認しました" : "拒否しました"}</FormTitle>
+        </div>
+      </AuthLayout>
+    );
+  }
+
+  if (step.kind === "code") {
+    return (
+      <AuthLayout>
+        <form className="flex flex-col gap-4" onSubmit={lookup} aria-labelledby={titleId}>
+          <FormTitle id={titleId}>拡張の承認</FormTitle>
+          <TextField
+            label="コード"
+            required
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="XXXX-XXXX"
+            className="font-mono"
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+          />
+          {error && <ErrorMessage>{error}</ErrorMessage>}
+          <Button type="submit" className="mt-2 w-full" disabled={busy}>
+            {busy ? "確認中…" : "確認"}
+          </Button>
+        </form>
+      </AuthLayout>
+    );
+  }
+
+  const found = step.lookup;
+  const scopeChange = found.kind === "scope_change";
+  /** 要求が切れた・消えた・承認済みになった。コードの入力に戻す。 */
+  const expired = (err: unknown) =>
+    err instanceof ApiError && (err.status === 404 || err.status === 410 || err.code === "login_not_pending");
+  const restart = () => {
+    setStep({ kind: "code" });
+    setError("承認の有効期限が切れました。拡張でもう一度やり直してください。");
+  };
+  const approve = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      // 前の確かめに失敗していたら、同じ操作用のトークンで challenge を取り直す。
+      const options = step.options ?? (await api.extensionApprovalOptions(found.approval_token));
+      setStep({ ...step, options });
+      const credential = await getPasskey(options);
+      setStep({ ...step, options: null });
+      await api.extensionApprovalApprove(found.approval_token, credential);
+      setStep({ kind: "approved" });
+    } catch (err) {
+      if (expired(err)) restart();
+      else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const deny = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.extensionApprovalDeny(found.approval_token);
+      setStep({ kind: "denied" });
+    } catch (err) {
+      if (expired(err)) restart();
+      else setError(describeAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthLayout>
+      <div className="flex flex-col gap-4" role="group" aria-labelledby={titleId}>
+        <FormTitle id={titleId}>{scopeChange ? "拡張の範囲を変更" : "拡張のログインを承認"}</FormTitle>
+        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-body-large">
+          <dt className="text-on-surface-variant">端末名（申告）</dt>
+          <dd className="min-w-0 break-words">{normalizeDeviceName(found.device_name)}</dd>
+          <dt className="text-on-surface-variant">拡張 ID（申告）</dt>
+          <dd className="min-w-0 break-all font-mono">{found.extension_id}</dd>
+          <dt className="text-on-surface-variant">要求日時</dt>
+          <dd>{formatTime(found.created_at)}</dd>
+          <dt className="text-on-surface-variant">対象 Vault</dt>
+          <dd className="min-w-0"><VaultIds ids={found.vault_ids} /></dd>
+          {scopeChange && found.current_vault_ids && <>
+            <dt className="text-on-surface-variant">現在の範囲</dt>
+            <dd className="min-w-0"><VaultIds ids={found.current_vault_ids} /></dd>
+          </>}
+          {scopeChange && found.missing_vault_ids && found.missing_vault_ids.length > 0 && <>
+            <dt className="text-on-surface-variant">見つからない Vault</dt>
+            <dd className="min-w-0"><VaultIds ids={found.missing_vault_ids} /></dd>
+          </>}
+        </dl>
+        {error && <ErrorMessage>{error}</ErrorMessage>}
+        <div className="mt-2 flex flex-col gap-3">
+          <Button className="w-full" disabled={busy} onClick={approve}>
+            {busy ? "承認中…" : "承認"}
+          </Button>
+          <Button variant="outlined" className="w-full" disabled={busy} onClick={deny}>
+            拒否
+          </Button>
+        </div>
+      </div>
+    </AuthLayout>
+  );
+}
+
+/** Vault の ID の一覧。空なら「なし」。 */
+function VaultIds({ ids }: { ids: readonly string[] }) {
+  if (ids.length === 0) return <span className="text-on-surface-variant">なし</span>;
+  return (
+    <ul className="flex flex-col gap-1 font-mono">
+      {ids.map((id) => (
+        <li key={id} className="break-all">{id}</li>
+      ))}
+    </ul>
+  );
+}

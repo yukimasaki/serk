@@ -6,6 +6,7 @@ import { CreatorCheckpointSetup } from "./ui/CreatorCheckpointSetup";
 import { WebuiPairingSetup } from "./ui/WebuiPairingSetup";
 import { FORGOT_PASSWORD_PATH } from "./lib/forgotPassword";
 import { LOGIN_APPROVAL_PATH, takeCodeFromFragment } from "./lib/loginApproval";
+import { ExtensionApproval } from "./ui/ExtensionApproval";
 import { LoginApproval } from "./ui/LoginApproval";
 import "./styles/app.css";
 
@@ -18,7 +19,8 @@ if (!root) {
 // コードはレンダリングの前に一度だけフラグメントから読み、URL から消す。
 const approval = window.location.pathname === LOGIN_APPROVAL_PATH;
 const initialCode = approval ? takeCodeFromFragment() : "";
-const cli = new URLSearchParams(window.location.search).get("flow") === "cli";
+const flow = new URLSearchParams(window.location.search).get("flow");
+const cli = flow === "cli";
 
 const forgot = window.location.pathname === FORGOT_PASSWORD_PATH;
 const checkpoint = window.location.pathname === CREATOR_CHECKPOINT_PATH;
@@ -29,7 +31,9 @@ if (checkpoint) clearFragment();
 
 createRoot(root).render(
   <StrictMode>
-    {approval ? <LoginApproval initialCode={initialCode} cli={cli} /> :
+    {approval ? (flow === "extension"
+      ? <ExtensionApproval initialCode={initialCode} />
+      : <LoginApproval initialCode={initialCode} cli={cli} />) :
       checkpoint ? (fragment?.pair
         ? <WebuiPairingSetup {...fragment.pair} />
         : <CreatorCheckpointSetup requestId={fragment?.requestId ?? null} registration={fragment?.registration ?? false} />) : <App forgot={forgot} />}

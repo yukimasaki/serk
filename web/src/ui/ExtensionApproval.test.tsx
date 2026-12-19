@@ -1,0 +1,110 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type ApiClient, type ExtensionApprovalLookup } from "../api/client";
+import type { CredentialBody } from "../lib/webauthn";
+import { ExtensionApproval } from "./ExtensionApproval";
+
+const options = { publicKey: { challenge: "AQID", rpId: "localhost", allowCredentials: [] } };
+
+const lookup: ExtensionApprovalLookup = {
+  approval_token: "serk_ap_token",
+  kind: "login",
+  device_name: "work laptop (extension)",
+  extension_id: "abcdefghijklmnopqrstuvwxyzabcdef",
+  created_at: Date.UTC(2026, 11, 10, 3, 0),
+  expires_at: Date.UTC(2026, 11, 10, 3, 10),
+  vault_ids: ["vlt_personal", "vlt_work"],
+  options,
+};
+
+function fakeApi() {
+  return {
+    extensionApprovalLookup: vi.fn<(code: string) => Promise<ExtensionApprovalLookup>>(async () => lookup),
+    extensionApprovalOptions: vi.fn<(token: string) => Promise<typeof options>>(async () => options),
+    extensionApprovalApprove: vi.fn<(token: string, credential: CredentialBody) => Promise<void>>(async () => undefined),
+    extensionApprovalDeny: vi.fn<(token: string) => Promise<void>>(async () => undefined),
+  };
+}
+
+const get = vi.fn();
+
+beforeEach(() => {
+  vi.stubGlobal("PublicKeyCredential", function PublicKeyCredential() {});
+  get.mockReset();
+  get.mockResolvedValue({
+    id: "AQI",
+    rawId: new Uint8Array([1, 2]).buffer,
+    type: "public-key",
+    response: {
+      clientDataJSON: new Uint8Array([3]).buffer,
+      authenticatorData: new Uint8Array([4]).buffer,
+      signature: new Uint8Array([5]).buffer,
+      userHandle: null,
+    },
+    getClientExtensionResults: () => ({}),
+  });
+  Object.defineProperty(navigator, "credentials", { value: { get }, configurable: true });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+function open(api: ReturnType<typeof fakeApi>, code = "ABCD-EFGH") {
+  render(<ExtensionApproval api={api as unknown as ApiClient} initialCode={code} />);
+}
+
+describe("ExtensionApproval", () => {
+  it("コードで照会し、端末名（申告）・拡張 ID（申告）・Vault を出す", async () => {
+    const api = fakeApi();
+    open(api);
+    expect(screen.getByLabelText("コード")).toHaveValue("ABCD-EFGH");
+    fireEvent.click(screen.getByRole("button", { name: "確認" }));
+    expect(await screen.findByRole("heading", { name: "拡張のログインを承認" })).toBeInTheDocument();
+    expect(api.extensionApprovalLookup).toHaveBeenCalledWith("ABCD-EFGH");
+    expect(screen.getByText("work laptop (extension)")).toBeInTheDocument();
+    expect(screen.getByText("abcdefghijklmnopqrstuvwxyzabcdef")).toBeInTheDocument();
+    expect(screen.getByText("vlt_personal")).toBeInTheDocument();
+    expect(screen.getByText("vlt_work")).toBeInTheDocument();
+  });
+
+  it("承認でパスキーを確かめ、extensionApprovalApprove を呼ぶ", async () => {
+    const api = fakeApi();
+    open(api);
+    fireEvent.click(screen.getByRole("button", { name: "確認" }));
+    fireEvent.click(await screen.findByRole("button", { name: "承認" }));
+    expect(await screen.findByRole("heading", { name: "承認しました" })).toBeInTheDocument();
+    expect(get).toHaveBeenCalled();
+    const [token, body] = api.extensionApprovalApprove.mock.calls[0]!;
+    expect(token).toBe("serk_ap_token");
+    expect(body.id).toBe("AQI");
+  });
+
+  it("拒否する", async () => {
+    const api = fakeApi();
+    open(api);
+    fireEvent.click(screen.getByRole("button", { name: "確認" }));
+    fireEvent.click(await screen.findByRole("button", { name: "拒否" }));
+    expect(await screen.findByRole("heading", { name: "拒否しました" })).toBeInTheDocument();
+    expect(api.extensionApprovalDeny).toHaveBeenCalledWith("serk_ap_token");
+    expect(api.extensionApprovalApprove).not.toHaveBeenCalled();
+  });
+
+  it("範囲の変更では、現在の範囲と変更後の範囲の両方を出す", async () => {
+    const api = fakeApi();
+    api.extensionApprovalLookup.mockResolvedValueOnce({
+      ...lookup,
+      kind: "scope_change",
+      vault_ids: ["vlt_new"],
+      current_vault_ids: ["vlt_old"],
+      missing_vault_ids: ["vlt_missing"],
+    });
+    open(api);
+    fireEvent.click(screen.getByRole("button", { name: "確認" }));
+    expect(await screen.findByRole("heading", { name: "拡張の範囲を変更" })).toBeInTheDocument();
+    expect(screen.getByText("現在の範囲")).toBeInTheDocument();
+    expect(screen.getByText("vlt_old")).toBeInTheDocument();
+    expect(screen.getByText("vlt_new")).toBeInTheDocument();
+    expect(screen.getByText("vlt_missing")).toBeInTheDocument();
+  });
+});
