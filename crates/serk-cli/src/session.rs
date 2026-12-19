@@ -2527,20 +2527,59 @@ pub(crate) fn pause(d: std::time::Duration) {
     PAUSE.with(|p| (p.borrow_mut())(d));
 }
 
+/// ブラウザで開いてよい URL か。https と、ループバック（`localhost`・`127.0.0.1`・`[::1]`）の
+/// http だけを許し、制御文字と空白は含めない。
+///
+/// URL をシェルや URL ハンドラに渡す前に絞るためのもの。`file://`・`javascript:` のような
+/// 別のスキームを開かせず、端末の表示を書き換える文字も渡さない。
+pub(crate) fn is_safe_browser_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if host.is_empty() {
+        return false;
+    }
+    if scheme.eq_ignore_ascii_case("https") {
+        return true;
+    }
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    // ループバックだけを開く（開発中の WebUI）。ポートはあってもなくてもよい。
+    let (name, _port) = host
+        .rsplit_once(':')
+        .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or((host, ""));
+    matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+}
+
 /// 承認の画面をブラウザで開く（開けなければ何もしない。URL は表示してある）。
 #[cfg(not(test))]
 pub(crate) fn open_browser(url: &str) {
     use std::process::{Command, Stdio};
+    if !is_safe_browser_url(url) {
+        return;
+    }
     let mut cmd = if cfg!(target_os = "macos") {
-        Command::new("open")
+        let mut cmd = Command::new("open");
+        cmd.arg(url);
+        cmd
     } else if cfg!(windows) {
-        // URL は `approval_page` で確かめた https（ループバックなら http）のものだけを渡す。
-        Command::new("explorer.exe")
+        // `explorer.exe` は `#` や `&` で URL を切ってドキュメントフォルダを開く。シェルを経ない
+        // `rundll32` の URL ハンドラに、URL を 1 つの引数として渡す（#290）。
+        let mut cmd = Command::new("rundll32.exe");
+        cmd.args(["url.dll,FileProtocolHandler", url]);
+        cmd
     } else {
-        Command::new("xdg-open")
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(url);
+        cmd
     };
     let _ = cmd
-        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3969,4 +4008,48 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
         _ => anyhow::bail!("不明な操作です"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_browser_url;
+
+    #[test]
+    fn safe_browser_url_allows_https_and_loopback_http() {
+        // `#` と `&` を含む URL も、ブラウザで開ける。
+        assert!(is_safe_browser_url(
+            "https://example.com/setup/creator-checkpoint#pair=abc&service=def"
+        ));
+        assert!(is_safe_browser_url(
+            "http://127.0.0.1:8185/setup/creator-checkpoint#request=abc&register=1"
+        ));
+        assert!(is_safe_browser_url(
+            "http://localhost:8185/login/approve#code=ABCD-EFGH"
+        ));
+        assert!(is_safe_browser_url("http://[::1]:8185/login/approve"));
+        // ポートが無くてもよい。
+        assert!(is_safe_browser_url("http://127.0.0.1/"));
+        assert!(is_safe_browser_url("HTTPS://example.com/"));
+    }
+
+    #[test]
+    fn safe_browser_url_rejects_other_schemes_hosts_and_characters() {
+        // http はループバックだけ。
+        assert!(!is_safe_browser_url("http://example.com/setup"));
+        assert!(!is_safe_browser_url("http://127.0.0.1.evil.example/setup"));
+        assert!(!is_safe_browser_url("http://localhost@evil.example/setup"));
+        // 別のスキーム。
+        assert!(!is_safe_browser_url("file:///C:/evil.exe"));
+        assert!(!is_safe_browser_url("javascript:alert(1)"));
+        // 制御文字・空白。
+        assert!(!is_safe_browser_url("https://example.com/setup#pair=a b"));
+        assert!(!is_safe_browser_url("https://example.com/setup\x1b[2J"));
+        assert!(!is_safe_browser_url(
+            "http://127.0.0.1:8185/setup\n#pair=abc"
+        ));
+        // 空やホスト無し。
+        assert!(!is_safe_browser_url(""));
+        assert!(!is_safe_browser_url("https://"));
+        assert!(!is_safe_browser_url("example.com/setup"));
+    }
 }

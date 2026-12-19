@@ -154,12 +154,19 @@ pub(crate) fn pair_page(
 fn open_page(page: &str) {
     #[cfg(not(test))]
     {
+        if !session::is_safe_browser_url(page) {
+            return;
+        }
         // Windows のブラウザで開き、登録した Chrome 拡張と同じ端末からサービスへ接続する。
-        if std::process::Command::new("explorer.exe")
-            .arg(page)
+        // `explorer.exe` は `#` や `&` で URL を切るので、シェルを経ない `rundll32` に渡す（#290）。
+        let spawned = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", page])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
-            .is_err()
-        {
+            .is_ok();
+        if !spawned {
             session::open_browser(page);
         }
     }
