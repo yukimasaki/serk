@@ -977,14 +977,19 @@ fn parse_month_year(value: &str) -> Option<(i64, u32)> {
         let (a, b): (i64, i64) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
         // 4 桁のほうを年にする（`YYYY/MM` と `MM/YYYY` の両方）。
         return if a >= 1000 {
-            split_month_year(a * 100 + b)
+            join_month_year(a, b).and_then(split_month_year)
         } else if b >= 1000 {
-            split_month_year(b * 100 + a)
+            join_month_year(b, a).and_then(split_month_year)
         } else {
             None
         };
     }
     split_month_year(value.parse().ok()?)
+}
+
+/// 年と月を `YYYYMM` の数にする。i64 の範囲を超えるなら `None`（掛けてから確かめない）。
+fn join_month_year(year: i64, month: i64) -> Option<i64> {
+    year.checked_mul(100)?.checked_add(month)
 }
 
 /// `YYYYMM` を (年, 月) に分ける。月が 1〜12 でなければ `None`。
@@ -3038,6 +3043,23 @@ mod tests {
         assert_eq!(parse_month_year("202913"), None);
         assert_eq!(parse_month_year("abc"), None);
         assert_eq!(parse_month_year(""), None);
+    }
+
+    /// #297 のレビュー（P3-1）：`YYYY/MM` を組み立てる掛け算が i64 の範囲を超えても、panic せずに
+    /// 分けない（デバッグビルドでも確かめる）。
+    #[test]
+    fn month_year_boundaries_do_not_overflow() {
+        let max = i64::MAX;
+        for value in [
+            format!("{max}/01"),
+            format!("01/{max}"),
+            format!("2029/{max}"),
+        ] {
+            assert_eq!(parse_month_year(&value), None, "{value}");
+        }
+        // 範囲の中の境目は読む。
+        assert_eq!(parse_month_year("9999/12"), Some((9999, 12)));
+        assert_eq!(parse_month_year("999912"), Some((9999, 12)));
     }
 
     #[test]
