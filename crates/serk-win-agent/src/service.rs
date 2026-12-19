@@ -795,8 +795,17 @@ impl<P: Platform> Service<P> {
                 recipient,
                 request_nonce,
                 vaults,
+                v2_vault_ids,
             } => match self.signed() {
-                Some(s) => self.extension_unlock(s, id, &recipient, &request_nonce, &vaults, proof),
+                Some(s) => self.extension_unlock(
+                    s,
+                    id,
+                    &recipient,
+                    &request_nonce,
+                    &vaults,
+                    &v2_vault_ids,
+                    proof,
+                ),
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
@@ -1141,6 +1150,8 @@ impl<P: Platform> Service<P> {
                 "unlock_generation": generation,
                 "policy_version": policy_version,
                 "extension_vaults": core.config().extension_vaults(),
+                // 対応している受け渡しの形（ADR 0014 の 9-2）。拡張はこれを見てから形 2 を求める
+                "transfer_formats": [1, 2],
             }),
         )
     }
@@ -1151,6 +1162,11 @@ impl<P: Platform> Service<P> {
     /// 承認の要求（[`crate::approval::EXTENSION_REQUEST_FORMAT`]）を返す。署名つきの送り直しでは、署名を
     /// 確かめ、ロック中なら解錠してから、署名の対象に書かれた公開鍵で、ポリシーで拡張に出す Vault の鍵
     /// だけを包んで返す。拡張に出さない Vault を 1 つでも含む要求は断る（承認の画面も出さない）。
+    ///
+    /// `v2_vault_ids` に入れた Vault は形 2（ADR 0014 の 9-2）で包み、署名の鍵の一覧の版とダイジェストも
+    /// 返す。入っていない Vault は形 1 で包む。求めた形と鍵の種別が合わなければ `wrapped` を `null` に
+    /// する（形 2 の Vault を形 1 で渡すことはしない）。
+    #[allow(clippy::too_many_arguments)]
     fn extension_unlock(
         &self,
         s: &Signed,
@@ -1158,6 +1174,7 @@ impl<P: Platform> Service<P> {
         recipient: &[u8; crate::protocol::EXTENSION_RECIPIENT_LEN],
         request_nonce: &str,
         vaults: &[crate::protocol::ExtensionVaultRef],
+        v2_vault_ids: &[String],
         proof: Option<&ApprovalProof>,
     ) -> Response {
         let refuse = |core: &AgentCore| -> Option<Response> {
@@ -1285,18 +1302,74 @@ impl<P: Platform> Service<P> {
                     == Some(record.pairing_id.as_str())
                 && numbers.current(&scope) == record.pairing_number
         };
-        let wrapped = match core.wrap_for_extension_with_records(
+        // 形 2 で求める Vault は、形 1 の包みから外す（求めた形と違う形では渡さない）
+        let wants_v2 = |v: &crate::protocol::ExtensionVaultRef| {
+            v2_vault_ids.iter().any(|id| id == &v.vault_id)
+        };
+        let v1_vaults: Vec<crate::protocol::ExtensionVaultRef> =
+            vaults.iter().filter(|v| !wants_v2(v)).cloned().collect();
+        let mut v1_wrapped = match core.wrap_for_extension_with_records(
             self.now(),
             generation,
             recipient,
             request_nonce,
-            vaults,
+            &v1_vaults,
             &records,
             is_current_pairing,
         ) {
-            Ok(w) => w,
+            Ok(w) => w.into_iter(),
             Err(e) => return engine_err(id, &e),
         };
+        let mut items = Vec::with_capacity(vaults.len());
+        for v in vaults {
+            let mut item = json!({
+                "vault_id": v.vault_id,
+                "generation": v.generation,
+                "key_epoch": v.key_epoch,
+            });
+            if !wants_v2(v) {
+                item["wrapped"] = json!(v1_wrapped.next().flatten());
+                item["transfer_format"] = json!(1);
+                items.push(item);
+                continue;
+            }
+            // 形 2（ADR 0014 の 9-2）。求めた形が 2 なら、合わなくても形 1 で渡さない
+            item["transfer_format"] = json!(2);
+            let Some((registry_version, registry_digest)) =
+                self.creator_registry(&mut core, &records, v)
+            else {
+                item["wrapped"] = Value::Null;
+                items.push(item);
+                continue;
+            };
+            match core.wrap_creator_for_extension(
+                self.now(),
+                generation,
+                recipient,
+                request_nonce,
+                v,
+                &records,
+                registry_version,
+                &registry_digest,
+            ) {
+                Ok(Some(wrapped)) => {
+                    item["wrapped"] = json!(wrapped.wrapped);
+                    item["origin"] = json!(wrapped.record.origin);
+                    item["account_id"] = json!(wrapped.record.account_id);
+                    item["account_key_id"] = json!(wrapped.creator.account_key_id);
+                    item["recipient_key_id"] = json!(wrapped.creator.recipient_key_id);
+                    item["recipient_key_epoch"] = json!(wrapped.creator.recipient_key_epoch);
+                    item["signing_key_id"] = json!(wrapped.creator.signing_key_id);
+                    item["wrapped_key_sha256"] =
+                        json!(B64.encode(wrapped.creator.wrapped_key_sha256));
+                    item["registry_version"] = json!(registry_version);
+                    item["registry_digest"] = json!(B64.encode(registry_digest));
+                }
+                Ok(None) => item["wrapped"] = Value::Null,
+                Err(e) => return engine_err(id, &e),
+            }
+            items.push(item);
+        }
         Response::ok(
             id,
             json!({
@@ -1304,14 +1377,62 @@ impl<P: Platform> Service<P> {
                 "lock_epoch": core.lock_epoch(),
                 "unlock_generation": generation,
                 "policy_version": policy_version,
-                "vaults": vaults.iter().zip(wrapped).map(|(v, w)| json!({
-                    "vault_id": v.vault_id,
-                    "generation": v.generation,
-                    "key_epoch": v.key_epoch,
-                    "wrapped": w,
-                })).collect::<Vec<_>>(),
+                "vaults": items,
             }),
         )
+    }
+
+    /// 形 2 で包む Vault について、署名の鍵の一覧の版とダイジェストを、常駐サービスが最後に確認した
+    /// 控え（[`CreatorRegistryPin`]）から読む（ADR 0014 の 9-2）。
+    ///
+    /// 控えの所在は、解錠中に残っている `:c:` の鍵の記録の origin・アカウント ID・Account Key の ID で
+    /// 決まる。控えが無い・読めないときは `None`（呼び出し側は形 2 で包まず、`wrapped` を `null` にする）。
+    fn creator_registry(
+        &self,
+        core: &mut AgentCore,
+        records: &KeyRecords,
+        vault: &ExtensionVaultRef,
+    ) -> Option<(u64, [u8; 32])> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let hex =
+            crate::engine::extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
+        let suffix = format!(":c:{}", hex.strip_prefix(":v:")?);
+        let now = self.now();
+        // 解錠中に残っている鍵の記録だけを使う（鍵の無くなった古い記録は選ばれない）
+        let live: Vec<&KeyRecord> = records
+            .records
+            .iter()
+            .filter(|(key_id, record)| {
+                key_id.ends_with(&suffix)
+                    && record.vault_id == vault.vault_id
+                    && record.generation == vault.generation
+                    && record.key_epoch == vault.key_epoch
+                    && record.creator.is_some()
+                    && matches!(
+                        core.key_lookup(now, key_id.as_str()),
+                        Ok((Some(vault_id), _)) if vault_id == vault.vault_id
+                    )
+            })
+            .map(|(_, record)| record)
+            .collect();
+        // 鍵が 2 つ以上あれば、エンジンも鍵を選ばない
+        let [record] = live.as_slice() else {
+            return None;
+        };
+        let creator = record.creator.as_ref()?;
+        let scope = Scope {
+            origin: record.origin.clone(),
+            account_id: record.account_id.clone(),
+            account_key_id: creator.account_key_id.clone(),
+            subject: TransferSubject::CreatorCheckpoint,
+        };
+        let pin = self
+            .platform
+            .load_creator_checkpoint(&scope)
+            .ok()
+            .flatten()?;
+        let digest: [u8; 32] = URL_SAFE_NO_PAD.decode(&pin.digest).ok()?.try_into().ok()?;
+        Some((pin.version, digest))
     }
 
     fn approve_policy(
@@ -5853,6 +5974,14 @@ mod tests {
         )
     }
 
+    /// 形 2（ADR 0014 の 9-2）で求める Vault の ID を添えた `extension_unlock`。
+    fn ext_line_v2(recipient: &[u8; 32], vaults: &str, v2_vault_ids: &str) -> String {
+        format!(
+            r#"{{"v":2,"cmd":"extension_unlock","recipient":"{}","request_nonce":"00112233445566778899aabbccddeeff","vaults":{vaults},"v2_vault_ids":{v2_vault_ids}}}"#,
+            b64(recipient)
+        )
+    }
+
     const WEB_REF: &str = r#"[{"vault_id":"web","generation":1,"key_epoch":2}]"#;
 
     fn open_web(secret: &serk_core::transfer::TransferSecret, wrapped: &str) -> [u8; 32] {
@@ -5877,6 +6006,8 @@ mod tests {
         let a = st();
         assert_eq!(a["locked"], false, "{a}");
         assert_eq!(a["policy_version"], 1);
+        // 対応している受け渡しの形（ADR 0014 の 9-2）。形 1 と形 2 の両方
+        assert_eq!(a["transfer_formats"], json!([1, 2]), "{a}");
         // 高機密の prod は、expose_to_extension でも出さない
         assert_eq!(a["extension_vaults"], json!(["web", "web2"]));
         f.send(r#"{"v":2,"cmd":"lock"}"#);
@@ -6183,6 +6314,148 @@ mod tests {
                 .contains("預けた鍵の記録を読めません"),
             "{v}"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // 公開鍵ラップ（`:c:`）の鍵を形 2 で渡す（#271。ADR 0014 の 9-2）
+    // ---------------------------------------------------------------------
+
+    const CREATOR_ORIGIN: &str = "https://example.com";
+    const CREATOR_ACCOUNT: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
+    const CREATOR_ACCOUNT_KEY: &str = "0123456789abcdef0123456789abcdef";
+    const CREATOR_KEY: [u8; 32] = [7u8; 32];
+    const REGISTRY_VERSION: u64 = 5;
+    const REGISTRY_DIGEST: [u8; 32] = [9u8; 32];
+
+    /// 形 2 で渡す `:c:` の鍵を預け、検証済みの記録と署名鍵一覧の確認値を置いたサービス。
+    fn creator_ext_service() -> Signed {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_POLICY);
+        let key_id = format!(
+            "acc:c:{}",
+            crate::engine::extension_key_suffix("web", 1, 2)
+                .strip_prefix(":v:")
+                .unwrap()
+        );
+        let line = json!({
+            "v": 2, "cmd": "store_key", "key_id": key_id, "vault_id": "web",
+            "material": b64(&CREATOR_KEY), "persist": true,
+        })
+        .to_string();
+        let mut v = f.send(&line);
+        if code(&v) == "approval_required" {
+            v = f.approved(&line, key(), CHOICE_ONCE);
+        }
+        assert_eq!(v["ok"], true, "{v}");
+        let creator = crate::key_records::CreatorMetadata {
+            account_key_id: CREATOR_ACCOUNT_KEY.into(),
+            recipient_key_id: "recipient-1".into(),
+            recipient_key_epoch: 4,
+            signing_key_id: "signing-key-1".into(),
+            wrapped_key_sha256: [7u8; 32],
+            registry_version: 9,
+            registry_digest: [8u8; 32],
+            state: crate::key_records::CreatorState::Verified,
+        };
+        let record = crate::key_records::KeyRecord {
+            origin: CREATOR_ORIGIN.into(),
+            account_id: CREATOR_ACCOUNT.into(),
+            account_tag: "acc".into(),
+            vault_id: "web".into(),
+            generation: 1,
+            key_epoch: 2,
+            route: crate::key_records::RecordRoute::CreatorVerified,
+            pairing_id: "pair-1".into(),
+            pairing_number: 1,
+            mac: b64(&crate::key_records::record_mac(
+                &f.mock.luk,
+                &key_id,
+                "web",
+                &CREATOR_KEY,
+            )),
+            creator: Some(creator),
+        };
+        let mut records = crate::key_records::KeyRecords::default();
+        records.records.insert(key_id, record);
+        f.mock.st().key_records = Some(records.seal(&f.mock.luk).unwrap());
+        let pin = serk_core::creator::CreatorRegistryPin {
+            account_id: CREATOR_ACCOUNT.into(),
+            account_key_id: CREATOR_ACCOUNT_KEY.into(),
+            version: REGISTRY_VERSION,
+            digest: URL_SAFE_NO_PAD.encode(REGISTRY_DIGEST),
+        };
+        f.mock.st().checkpoints.insert(
+            (
+                CREATOR_ORIGIN.into(),
+                CREATOR_ACCOUNT.into(),
+                CREATOR_ACCOUNT_KEY.into(),
+            ),
+            pin,
+        );
+        f
+    }
+
+    /// 形 2 で求めた Vault だけ、`:c:` の鍵を形 2 で渡す（ADR 0014 の 9-2）。
+    #[test]
+    fn extension_unlock_returns_creator_key_in_v2_format_only_when_requested() {
+        use serk_core::transfer::{TransferBindingV2, TransferSecret};
+        let f = creator_ext_service();
+        let r = TransferSecret::generate().unwrap();
+
+        // 形 2 の指定が無ければ、`:c:` の鍵は渡さない（形 1 のまま）
+        let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
+        assert_eq!(v["ok"], true, "{v}");
+        let item = &v["result"]["vaults"][0];
+        assert_eq!(item["transfer_format"], 1, "{v}");
+        assert!(item["wrapped"].is_null(), "{v}");
+
+        // 形 2 の指定があれば、包んで、拡張が照合する値を添えて渡す
+        let line = ext_line_v2(&r.public_key(), WEB_REF, r#"["web"]"#);
+        let v = f.approved(&line, key(), CHOICE_ONCE);
+        assert_eq!(v["ok"], true, "{v}");
+        let item = &v["result"]["vaults"][0];
+        assert_eq!(item["transfer_format"], 2, "{v}");
+        assert_eq!(item["origin"], CREATOR_ORIGIN, "{v}");
+        assert_eq!(item["account_id"], CREATOR_ACCOUNT, "{v}");
+        assert_eq!(item["account_key_id"], CREATOR_ACCOUNT_KEY, "{v}");
+        assert_eq!(item["recipient_key_id"], "recipient-1", "{v}");
+        assert_eq!(item["recipient_key_epoch"], 4, "{v}");
+        assert_eq!(item["signing_key_id"], "signing-key-1", "{v}");
+        assert_eq!(item["wrapped_key_sha256"], b64(&[7u8; 32]), "{v}");
+        assert_eq!(item["registry_version"], REGISTRY_VERSION, "{v}");
+        assert_eq!(item["registry_digest"], b64(&REGISTRY_DIGEST), "{v}");
+        let binding = TransferBindingV2 {
+            vault_id: "web",
+            generation: 1,
+            key_epoch: 2,
+            request_nonce: "00112233445566778899aabbccddeeff",
+            origin: CREATOR_ORIGIN,
+            account_id: CREATOR_ACCOUNT,
+            account_key_id: CREATOR_ACCOUNT_KEY,
+            recipient_key_id: "recipient-1",
+            recipient_key_epoch: 4,
+            signing_key_id: "signing-key-1",
+            wrapped_key_sha256: &[7u8; 32],
+            registry_version: REGISTRY_VERSION,
+            registry_digest: &REGISTRY_DIGEST,
+        };
+        let opened = r
+            .unwrap_v2(item["wrapped"].as_str().unwrap(), &binding)
+            .unwrap();
+        assert_eq!(opened.as_bytes(), &CREATOR_KEY);
+
+        // `:v:` の鍵を形 2 で求めても渡さない（形 1 に切り替えない）
+        let g = ext_service();
+        let v = g.approved(
+            &ext_line_v2(&r.public_key(), WEB_REF, r#"["web"]"#),
+            key(),
+            CHOICE_ONCE,
+        );
+        assert_eq!(v["ok"], true, "{v}");
+        let item = &v["result"]["vaults"][0];
+        assert_eq!(item["transfer_format"], 2, "{v}");
+        assert!(item["wrapped"].is_null(), "{v}");
     }
 
     #[test]

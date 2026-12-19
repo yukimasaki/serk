@@ -383,14 +383,19 @@ impl AgentStatus {
 
     /// 拡張への知らせ。
     pub fn event(&self) -> Value {
-        json!({
+        let mut event = json!({
             "type": "status",
             "locked": self.locked,
             "lock_epoch": self.lock_epoch,
             "unlock_generation": self.unlock_generation,
             "policy_version": self.policy_version,
             "extension_vaults": self.extension_vaults,
-        })
+        });
+        // 対応している受け渡しの形は、あるときだけ伝える（古いサービスとの組み合わせで拡張が判断する）
+        if !self.transfer_formats.is_empty() {
+            event["transfer_formats"] = json!(self.transfer_formats);
+        }
+        event
     }
 }
 
@@ -731,12 +736,16 @@ mod tests {
             "policy_version": 3, "extension_vaults": ["w"], "transfer_formats": [1, 2],
         }));
         assert_eq!(with_formats.transfer_formats, vec![1, 2]);
+        // 拡張への知らせにも載せる
+        assert_eq!(with_formats.event()["transfer_formats"], json!([1, 2]));
         // このフィールドを知らない古いサービス（形 1 だけ）の応答
         let without_formats = status(json!({
             "locked": false, "lock_epoch": 1, "unlock_generation": 2,
             "policy_version": 3, "extension_vaults": ["w"],
         }));
         assert!(without_formats.transfer_formats.is_empty());
+        // 空なら知らせに載せない
+        assert!(without_formats.event().get("transfer_formats").is_none());
         // 変化の判定にも含まれる（形だけが変わったときも知らせる）
         let mut t = StatusTracker::default();
         assert!(t.observe(without_formats).is_some());
