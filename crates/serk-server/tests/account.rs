@@ -911,7 +911,8 @@ fn owned_rows(table: &str) -> Option<&'static str> {
         | "webauthn_challenges"
         | "recovery_attempts"
         | "pending_logins"
-        | "cli_approval_requests" => "user_id = ?",
+        | "cli_approval_requests"
+        | "extension_approval_requests" => "user_id = ?",
         "used_refresh_tokens" | "sync_continuations" | "session_vault_scopes" => BY_SESSION,
         "item_revisions" => "item_pk IN (SELECT pk FROM items WHERE user_id = ?)",
         // そのメールアドレスに宛てた未使用の招待（`users` を参照しないので、削除で消す。ADR 0016 の 5-1）。
@@ -993,6 +994,13 @@ async fn seed_every_table(pool: &SqlitePool, email: &str, base: i64) {
          SELECT hex(randomblob(8)), user_id, id, 0, randomblob(32), randomblob(32),
                 randomblob(32), 'test CLI', 0, 9999999999999
          FROM webauthn_credentials WHERE user_id = ?1",
+        "INSERT INTO extension_approval_requests
+             (id, kind, poll_secret_hash, user_code_hash, expected_email_hash, device_name,
+              extension_id, requested_vault_ids, created_at, expires_at, user_id, credential_id,
+              auth_epoch)
+         VALUES (hex(randomblob(8)), 'login', randomblob(32), randomblob(32), randomblob(32),
+                 'test extension', '0123456789abcdef0123456789abcdef', '[]', 0, 9999999999999,
+                 ?1, 0, 0)",
         "INSERT INTO recovery_attempts (id, user_id, secret_hash, recovery_key_id, account_key_id,
                                          auth_epoch, second_factor_required, device_name,
                                          created_at, expires_at)

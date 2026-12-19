@@ -959,6 +959,10 @@ pub async fn purge_expired(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> 
         .bind(now)
         .execute(pool)
         .await?;
+    sqlx::query("DELETE FROM extension_approval_requests WHERE expires_at <= ?")
+        .bind(now)
+        .execute(pool)
+        .await?;
     Ok(
         sqlx::query("DELETE FROM pending_logins WHERE expires_at <= ?")
             .bind(now)
