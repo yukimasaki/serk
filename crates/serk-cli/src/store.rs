@@ -158,6 +158,26 @@ impl Store {
         Ok(payload)
     }
 
+    /// アイテムを復号するが、復号した中身を Store に残さない（まとめて処理するときに、平文を
+    /// 全部メモリに置かない）。復号できた版番号は、ドロップのときに確認済みとして残す。
+    pub fn decrypt_once(
+        &self,
+        vault: &CachedVault,
+        item: &CachedItem,
+    ) -> anyhow::Result<ItemPayload> {
+        let revision = u64::try_from(item.revision).unwrap_or(0);
+        let payload =
+            self.keys()
+                .decrypt_item(vault, &item.id, revision, &item.encrypted_payload)?;
+        self.verified.entries.borrow_mut().push(Verified {
+            vault_id: vault.id.clone(),
+            item_id: item.id.clone(),
+            revision: item.revision,
+            seq: item.version,
+        });
+        Ok(payload)
+    }
+
     /// Vault のアイテムを ID かタイトルで探して復号する。
     pub fn item(
         &self,
