@@ -410,6 +410,9 @@ pub enum Command {
         recipient: [u8; EXTENSION_RECIPIENT_LEN],
         request_nonce: String,
         vaults: Vec<ExtensionVaultRef>,
+        /// 形 2（ADR 0014 の 9-2）で渡す Vault の ID。承認の署名の対象には入れない
+        /// （中継の途中で書き換えられても、`:c:` の鍵が渡らないか、拡張が開けないかのどちらかになる）。
+        v2_vault_ids: Vec<String>,
     },
 }
 
@@ -626,6 +629,9 @@ struct RawRequest<'a> {
     transfer_account_tag: Option<String>,
     #[serde(default)]
     vaults: Option<Vec<ExtensionVaultRef>>,
+    /// 形 2 で渡す Vault の ID（ADR 0014 の 9-2）。
+    #[serde(default)]
+    v2_vault_ids: Option<Vec<String>>,
 }
 
 /// `v` と `id` を、型を問わずに受ける（符号なし整数だけを使う）。文字列なら中身を持たない。
@@ -1264,6 +1270,7 @@ impl Command {
                 },
                 request_nonce: required(r.request_nonce, "request_nonce")?,
                 vaults: required(r.vaults, "vaults")?,
+                v2_vault_ids: r.v2_vault_ids.unwrap_or_default(),
             },
             "set_policy_from_marks" => Command::SetPolicyFromMarks {
                 account_tag: required(r.account_tag, "account_tag")?,
@@ -1455,6 +1462,7 @@ impl Command {
             Command::ExtensionUnlock {
                 request_nonce,
                 vaults,
+                v2_vault_ids,
                 ..
             } => {
                 if request_nonce.len() != EXTENSION_NONCE_HEX_LEN
@@ -1488,6 +1496,15 @@ impl Command {
                         return Err("vaults must not repeat a vault_id".into());
                     }
                 }
+                // 形 2 で渡す Vault の ID（ADR 0014 の 9-2）。vaults と同じ上限と形を求める。
+                if v2_vault_ids.len() > MAX_EXTENSION_UNLOCK_VAULTS {
+                    return Err(format!(
+                        "v2_vault_ids must have at most {MAX_EXTENSION_UNLOCK_VAULTS} entries"
+                    ));
+                }
+                v2_vault_ids
+                    .iter()
+                    .try_for_each(|id| check_id("v2_vault_ids", id))?;
                 Ok(())
             }
             Command::SetPolicyFromMarks {
@@ -1888,6 +1905,49 @@ mod tests {
             let line = format!(r#"{{"v":1,"cmd":"{cmd}"}}"#);
             assert_eq!(parse_request(line.as_bytes()).unwrap().command, want);
         }
+    }
+
+    /// 形 2 で渡す Vault の ID は、承認の署名の対象（`vaults`）と別に受ける（ADR 0014 の 9-2）。
+    #[test]
+    fn parses_extension_unlock_with_v2_vault_ids_and_checks_them() {
+        let line = |ids: &str| {
+            format!(
+                r#"{{"v":2,"cmd":"extension_unlock","recipient":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{{"vault_id":"w","generation":1,"key_epoch":2}}],"v2_vault_ids":{ids}}}"#
+            )
+        };
+        let parse = |line: String| {
+            parse_request_version(line.as_bytes(), SERVICE_PROTOCOL_VERSION).map(|r| r.command)
+        };
+        match parse(line(r#"["w","other"]"#)).unwrap() {
+            Command::ExtensionUnlock {
+                vaults,
+                v2_vault_ids,
+                ..
+            } => {
+                // 承認の署名の対象は形 1 のまま
+                assert_eq!(vaults.len(), 1);
+                assert_eq!(v2_vault_ids, vec!["w", "other"]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // 省略すると空
+        match parse(line("[]").replace(r#","v2_vault_ids":[]"#, "")).unwrap() {
+            Command::ExtensionUnlock { v2_vault_ids, .. } => assert!(v2_vault_ids.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
+        // 空の ID と、vaults の上限を超える件数は断る
+        assert_eq!(
+            parse(line(r#"[""]"#)).unwrap_err().error_code(),
+            Some(ErrorCode::BadRequest)
+        );
+        let too_many = format!(
+            r#"["{}"]"#,
+            vec!["v"; MAX_EXTENSION_UNLOCK_VAULTS + 1].join(",")
+        );
+        assert_eq!(
+            parse(line(&too_many)).unwrap_err().error_code(),
+            Some(ErrorCode::BadRequest)
+        );
     }
 
     #[test]

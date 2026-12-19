@@ -24,7 +24,9 @@ use serk_core::{Envelope, Plaintext, SymmetricKey};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::key_records::{KeyRecord, KeyRecords, RecordRoute, SealedRecords, record_mac};
+use crate::key_records::{
+    CreatorMetadata, CreatorState, KeyRecord, KeyRecords, RecordRoute, SealedRecords, record_mac,
+};
 use crate::policy::{PolicyConfig, VaultPolicy};
 use crate::protocol::{
     DeclaredCaller, ExtensionVaultRef, KeySelector, Operation, RecordKind, is_hidden_char,
@@ -830,8 +832,10 @@ impl AgentCore {
 
     /// 鍵が無くなった `:w:`（`WebDeposit`）の記録を消した、封印済みの記録を作る。消すものが無ければ `None`。
     ///
-    /// 復元できなかった鍵（`unrestored`）がある `key_id` の記録は残す。`current` が開けなければエラー
-    /// （呼び出し側は、書き換えずに諦める）。
+    /// 復元できなかった鍵（`unrestored`）がある `key_id` の記録は残す。`:c:` の記録
+    /// （[`KeyRecord::is_creator`]。経路が `WebDeposit` でも作成者の記録を持つものを含む）は、
+    /// 鍵が無くても必ず残す（ADR 0020 の「記録を消す時」。消すと、同じ鍵を `:v:` の名前で
+    /// 預ける抜け道が開くため）。`current` が開けなければエラー（呼び出し側は、書き換えずに諦める）。
     pub fn records_without_orphans(
         &mut self,
         now: Instant,
@@ -842,7 +846,8 @@ impl AgentCore {
         let mut records = current.open(&session.unlock_key)?;
         let before = records.records.len();
         records.records.retain(|id, r| {
-            r.route != RecordRoute::WebDeposit
+            r.is_creator()
+                || r.route != RecordRoute::WebDeposit
                 || session.keys.contains_key(id)
                 || session.unrestored.contains_key(id)
         });
@@ -956,6 +961,69 @@ impl AgentCore {
                 .map_err(|_| EngineError::Crypto)
             })
             .collect()
+    }
+
+    /// 公開鍵ラップ（`:c:`）の Vault の鍵を、作成者の記録を確かめてから形 2 で包む
+    /// （ADR 0014 の 9-2。承認は済んでいること）。
+    ///
+    /// 鍵と記録は [`select_creator_extension_key`] で選ぶ。選ばれなければ `None`。
+    /// `registry_version`・`registry_digest` は、常駐サービスが最後に確認した署名の鍵の
+    /// 一覧の版とダイジェストで、記録の値と照合したうえで AAD
+    /// （[`serk_core::transfer::TransferBindingV2`]）に入れる。
+    /// `is_current_pairing` は、記録が今のペアリングで作られたものかを返す
+    /// （[`CurrentPairingCheck::is_current`] など）。
+    /// 解錠の世代が `generation` と違えば `SessionChanged`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_creator_for_extension(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        recipient: &[u8; 32],
+        request_nonce: &str,
+        target: &ExtensionVaultRef,
+        records: &KeyRecords,
+        registry_version: u64,
+        registry_digest: &[u8; 32],
+        is_current_pairing: impl Fn(&KeyRecord) -> bool,
+    ) -> Result<Option<WrappedCreatorVault>, EngineError> {
+        let session = self.session_for(now, generation)?;
+        let Some(selected) = select_creator_extension_key(
+            &session.keys,
+            &session.unrestored,
+            &session.unlock_key,
+            records,
+            target,
+            registry_version,
+            registry_digest,
+            is_current_pairing,
+        ) else {
+            return Ok(None);
+        };
+        let wrapped = serk_core::transfer::wrap_for_recipient_v2(
+            recipient,
+            &selected.key.key,
+            &serk_core::transfer::TransferBindingV2 {
+                vault_id: &target.vault_id,
+                generation: target.generation,
+                key_epoch: target.key_epoch,
+                request_nonce,
+                origin: &selected.record.origin,
+                account_id: &selected.record.account_id,
+                account_key_id: &selected.creator.account_key_id,
+                recipient_key_id: &selected.creator.recipient_key_id,
+                recipient_key_epoch: selected.creator.recipient_key_epoch,
+                signing_key_id: &selected.creator.signing_key_id,
+                wrapped_key_sha256: &selected.creator.wrapped_key_sha256,
+                registry_version,
+                registry_digest,
+            },
+        )
+        .map_err(|_| EngineError::Crypto)?;
+        Ok(Some(WrappedCreatorVault {
+            wrapped,
+            record: selected.record.clone(),
+            creator: selected.creator.clone(),
+        }))
     }
 
     /// 解錠中に鍵を消す前に、対象の数と、承認ダイアログが要るか（都度承認の Vault・端末鍵の鍵を
@@ -1628,6 +1696,127 @@ pub fn select_extension_key<'a>(
     candidates.first().map(|(_, _, key)| *key)
 }
 
+/// [`select_creator_extension_key`] が選んだ `:c:` の鍵と、その記録。
+pub struct SelectedCreatorKey<'a> {
+    /// 選んだ鍵の `key_id`。
+    pub key_id: &'a str,
+    /// メモリにある Vault 鍵。
+    pub key: &'a StoredKey,
+    /// `key_id` の記録。
+    pub record: &'a KeyRecord,
+    /// 記録の作成者の情報（検証済み）。
+    pub creator: &'a CreatorMetadata,
+}
+
+/// 拡張に渡す公開鍵ラップ（`:c:`）の Vault の鍵を選ぶ（ADR 0014 の 9-1・9-2）。
+///
+/// 1. `target` の Vault の ID・作成世代・鍵の世代に合う鍵が復元できなかった（`unrestored`）なら `None`
+/// 2. 同じ Vault・世代の `:c:` の鍵がちょうど 1 つであること（0 件でも 2 件以上でも `None`。
+///    違うアカウントの識別子で 2 つ以上ある場合も `None`）
+/// 3. その `key_id` の記録があり、経路が [`RecordRoute::CreatorVerified`] で、作成者の記録が
+///    [`CreatorState::Verified`] であること（`Revoked`・`Unverified` は `None`）
+/// 4. 記録の MAC が合うこと（`key_id`・Vault の ID・鍵の値を縛る）
+/// 5. 記録の Vault の ID・作成世代・鍵の世代が `target` と同じであること
+/// 6. 記録の origin・アカウント ID と、作成者の Account Key・受取先の鍵・署名の鍵の ID が
+///    空でないこと（形 2 の AAD に入れる値）
+/// 7. 記録の一覧の版・ダイジェストが、確かめたときの控え（`registry_version`・`registry_digest`）
+///    と同じであること（ADR 0020 の「失効と、一覧の版の巻き戻し」）
+/// 8. 記録が今のペアリングで作られたこと（`is_current_pairing`。ADR 0020 の
+///    「ペアリングをやり直したとき」）
+#[allow(clippy::too_many_arguments)]
+pub fn select_creator_extension_key<'a>(
+    keys: &'a BTreeMap<String, StoredKey>,
+    unrestored: &BTreeMap<String, SealedEntry>,
+    unlock_key: &UnlockKey,
+    records: &'a KeyRecords,
+    target: &ExtensionVaultRef,
+    registry_version: u64,
+    registry_digest: &[u8; 32],
+    is_current_pairing: impl Fn(&KeyRecord) -> bool,
+) -> Option<SelectedCreatorKey<'a>> {
+    let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
+    let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+
+    // 1. 復元できなかった鍵がある Vault は、値を比べられないので渡さない。
+    if unrestored.iter().any(|(id, entry)| {
+        entry.vault_id == target.vault_id && extension_key_kind(id, hex).is_some()
+    }) {
+        return None;
+    }
+
+    // 2. 同じ Vault・世代の `:c:` の鍵がちょうど 1 つ。
+    let mut creators = keys.iter().filter(|(id, key)| {
+        key.vault_id == target.vault_id
+            && extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
+    });
+    let (key_id, key) = creators.next()?;
+    if creators.next().is_some() {
+        return None;
+    }
+
+    // 3. 記録があり、経路も状態も検証済み。
+    let record = records.records.get(key_id)?;
+    if record.route != RecordRoute::CreatorVerified {
+        return None;
+    }
+    let creator = record.creator.as_ref()?;
+    if creator.state != CreatorState::Verified {
+        return None;
+    }
+
+    // 4. 記録が、この key_id・Vault・鍵の値のものか。
+    if !record.verify_mac(unlock_key, key_id, key.key.as_bytes()) {
+        return None;
+    }
+
+    // 5. 記録の Vault・世代が、拡張の求めたものと同じか。
+    if record.vault_id != target.vault_id
+        || record.generation != target.generation
+        || record.key_epoch != target.key_epoch
+    {
+        return None;
+    }
+
+    // 6. 形 2 の AAD に入れる値がそろっているか。
+    if record.origin.is_empty()
+        || record.account_id.is_empty()
+        || creator.account_key_id.is_empty()
+        || creator.recipient_key_id.is_empty()
+        || creator.signing_key_id.is_empty()
+    {
+        return None;
+    }
+
+    // 7. 一覧の版・ダイジェストが、記録を確かめたときの控えと同じか（巻き戻しを渡さない）。
+    if creator.registry_version != registry_version || creator.registry_digest != *registry_digest {
+        return None;
+    }
+
+    // 8. 記録が今のペアリングで作られたものか（やり直す前のペアリングの記録は渡さない）。
+    if !is_current_pairing(record) {
+        return None;
+    }
+
+    Some(SelectedCreatorKey {
+        key_id: key_id.as_str(),
+        key,
+        record,
+        creator,
+    })
+}
+
+/// 公開鍵ラップ（`:c:`）の Vault の鍵を形 2 で包んだ結果（[`AgentCore::wrap_creator_for_extension`]）。
+///
+/// 記録と作成者の情報は、返したあとに解錠の状態が変わっても使えるよう、値として持つ。
+pub struct WrappedCreatorVault {
+    /// 形 2（[`serk_core::transfer::TransferBindingV2`]）で包んだ Vault Key。
+    pub wrapped: String,
+    /// 包むのに使った `:c:` の記録。
+    pub record: KeyRecord,
+    /// 記録の作成者の情報（拡張が照合に使う項目）。
+    pub creator: CreatorMetadata,
+}
+
 /// サービスモードで、時間付きの許可を許した高機密の Vault（`require_prompt_every_time` と
 /// `allow_timed_grant` の両方が真）の行（ADR 0011 の 4）。
 ///
@@ -1978,13 +2167,17 @@ mod tests {
         }
     }
 
-    fn material(trusted: bool) -> UnlockMaterial {
+    fn material_with_key(unlock_key: UnlockKey, trusted: bool) -> UnlockMaterial {
         UnlockMaterial {
-            unlock_key: generate_unlock_key().unwrap(),
+            unlock_key,
             keys: BTreeMap::new(),
             unrestored: BTreeMap::new(),
             policy_trusted: trusted,
         }
+    }
+
+    fn material(trusted: bool) -> UnlockMaterial {
+        material_with_key(generate_unlock_key().unwrap(), trusted)
     }
 
     fn unlocked_with(cfg: PolicyConfig, now: Instant) -> AgentCore {
@@ -2730,6 +2923,7 @@ mod tests {
             route: RecordRoute::WebDeposit,
             pairing_id: "pair-1".into(),
             pairing_number: 1,
+            creator: None,
             mac: base64::engine::general_purpose::STANDARD.encode(record_mac(
                 unlock_key,
                 key_id,
@@ -2743,6 +2937,52 @@ mod tests {
         let mut records = KeyRecords::default();
         records.records.insert(id.into(), record);
         records
+    }
+
+    fn creator_meta(state: CreatorState) -> CreatorMetadata {
+        CreatorMetadata {
+            account_key_id: "acct-key-1".into(),
+            recipient_key_id: "recipient-1".into(),
+            recipient_key_epoch: 4,
+            signing_key_id: "signing-key-1".into(),
+            wrapped_key_sha256: [7u8; 32],
+            registry_version: 9,
+            registry_digest: [8u8; 32],
+            state,
+        }
+    }
+
+    /// `:c:` の記録。MAC は `unlock_key` と `key_id`・Vault・`key` の値で作る。
+    #[allow(clippy::too_many_arguments)]
+    fn creator_record(
+        unlock_key: &UnlockKey,
+        key_id: &str,
+        vault: &str,
+        generation: u64,
+        key_epoch: u64,
+        key: &SymmetricKey,
+        route: RecordRoute,
+        creator: Option<CreatorMetadata>,
+    ) -> KeyRecord {
+        use base64::Engine as _;
+        KeyRecord {
+            origin: "https://example.com".into(),
+            account_id: "acct".into(),
+            account_tag: extension_key_account_tag(key_id).unwrap().into(),
+            vault_id: vault.into(),
+            generation,
+            key_epoch,
+            route,
+            pairing_id: "pair-1".into(),
+            pairing_number: 1,
+            mac: base64::engine::general_purpose::STANDARD.encode(record_mac(
+                unlock_key,
+                key_id,
+                vault,
+                key.as_bytes(),
+            )),
+            creator,
+        }
     }
 
     /// テスト用の 1 発の選択（記録のペアリングの判定は `current`）。
@@ -3006,6 +3246,348 @@ mod tests {
         let opened =
             serk_core::transfer::unwrap(&recipient, wraps[0].as_ref().unwrap(), &binding).unwrap();
         assert_eq!(opened.as_bytes(), vkey(7).as_bytes());
+    }
+
+    #[test]
+    fn creator_selects_verified_record_and_wraps_v2() {
+        let now = Instant::now();
+        let unlock = generate_unlock_key().unwrap();
+        let mut core = AgentCore::new(config());
+        core.unlock(now, 0, material_with_key(unlock.clone(), true))
+            .unwrap();
+        let generation = core.generation(now).unwrap();
+        let (_, _, c_id) = ext_ids("dev", 1, 2, "acc");
+        store(&mut core, now, &c_id, "dev", 7);
+        let records = with_record(
+            &c_id,
+            creator_record(
+                &unlock,
+                &c_id,
+                "dev",
+                1,
+                2,
+                &vkey(7),
+                RecordRoute::CreatorVerified,
+                Some(creator_meta(CreatorState::Verified)),
+            ),
+        );
+        let recipient = serk_core::transfer::TransferSecret::generate().unwrap();
+        let registry_digest = [8u8; 32];
+        let wrapped = core
+            .wrap_creator_for_extension(
+                now,
+                generation,
+                &recipient.public_key(),
+                "fixture-nonce",
+                &ext_target("dev", 1, 2),
+                &records,
+                9,
+                &registry_digest,
+                |_| true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(wrapped.record.vault_id, "dev");
+        assert_eq!(wrapped.creator.state, CreatorState::Verified);
+        let binding = serk_core::transfer::TransferBindingV2 {
+            vault_id: "dev",
+            generation: 1,
+            key_epoch: 2,
+            request_nonce: "fixture-nonce",
+            origin: "https://example.com",
+            account_id: "acct",
+            account_key_id: "acct-key-1",
+            recipient_key_id: "recipient-1",
+            recipient_key_epoch: 4,
+            signing_key_id: "signing-key-1",
+            wrapped_key_sha256: &[7u8; 32],
+            registry_version: 9,
+            registry_digest: &registry_digest,
+        };
+        let opened = recipient.unwrap_v2(&wrapped.wrapped, &binding).unwrap();
+        assert_eq!(opened.as_bytes(), vkey(7).as_bytes());
+        // 一覧のダイジェストが 1 つ違えば開けない（拡張が照合する値）。
+        let other = [4u8; 32];
+        assert!(
+            recipient
+                .unwrap_v2(
+                    &wrapped.wrapped,
+                    &serk_core::transfer::TransferBindingV2 {
+                        registry_digest: &other,
+                        ..binding
+                    }
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn creator_rejects_missing_revoked_unverified_and_bad_mac() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (_, _, c_id) = ext_ids("vault-a", 1, 2, "acc");
+        let mut keys = BTreeMap::new();
+        keys.insert(c_id.clone(), stored("vault-a", 1));
+        let select = |records: &KeyRecords| {
+            select_creator_extension_key(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                records,
+                &target,
+                9,
+                &[8u8; 32],
+                |_| true,
+            )
+            .map(|s| s.key_id.to_string())
+        };
+
+        // 記録なし
+        assert_eq!(select(&KeyRecords::default()), None);
+        // 失効・未確認
+        for state in [CreatorState::Revoked, CreatorState::Unverified] {
+            let records = with_record(
+                &c_id,
+                creator_record(
+                    &unlock,
+                    &c_id,
+                    "vault-a",
+                    1,
+                    2,
+                    &vkey(1),
+                    RecordRoute::CreatorVerified,
+                    Some(creator_meta(state)),
+                ),
+            );
+            assert_eq!(select(&records), None, "{state:?}");
+        }
+        // MAC 不正（別の鍵の値で作った記録）
+        let records = with_record(
+            &c_id,
+            creator_record(
+                &unlock,
+                &c_id,
+                "vault-a",
+                1,
+                2,
+                &vkey(2),
+                RecordRoute::CreatorVerified,
+                Some(creator_meta(CreatorState::Verified)),
+            ),
+        );
+        assert_eq!(select(&records), None);
+        // 経路が `:c:` の検証ではない
+        let records = with_record(
+            &c_id,
+            creator_record(
+                &unlock,
+                &c_id,
+                "vault-a",
+                1,
+                2,
+                &vkey(1),
+                RecordRoute::WebDeposit,
+                Some(creator_meta(CreatorState::Verified)),
+            ),
+        );
+        assert_eq!(select(&records), None);
+        // 対照：正しい記録なら選ばれる
+        let records = with_record(
+            &c_id,
+            creator_record(
+                &unlock,
+                &c_id,
+                "vault-a",
+                1,
+                2,
+                &vkey(1),
+                RecordRoute::CreatorVerified,
+                Some(creator_meta(CreatorState::Verified)),
+            ),
+        );
+        assert_eq!(select(&records), Some(c_id.clone()));
+    }
+
+    #[test]
+    fn creator_rejects_multiple_creator_keys_and_unrestored() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (_, _, c1) = ext_ids("vault-a", 1, 2, "acc-1");
+        let (_, _, c2) = ext_ids("vault-a", 1, 2, "acc-2");
+        let records = with_record(
+            &c1,
+            creator_record(
+                &unlock,
+                &c1,
+                "vault-a",
+                1,
+                2,
+                &vkey(1),
+                RecordRoute::CreatorVerified,
+                Some(creator_meta(CreatorState::Verified)),
+            ),
+        );
+        let mut keys = BTreeMap::new();
+        keys.insert(c1.clone(), stored("vault-a", 1));
+        assert!(
+            select_creator_extension_key(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &records,
+                &target,
+                9,
+                &[8u8; 32],
+                |_| true,
+            )
+            .is_some()
+        );
+
+        // 別のアカウントの識別子の `:c:` がもう 1 つ
+        keys.insert(c2.clone(), stored("vault-a", 1));
+        assert!(
+            select_creator_extension_key(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &records,
+                &target,
+                9,
+                &[8u8; 32],
+                |_| true,
+            )
+            .is_none()
+        );
+
+        // 復元できなかった鍵がある
+        keys.remove(&c2);
+        let mut unrestored = BTreeMap::new();
+        unrestored.insert(c2, sealed_entry("vault-a"));
+        assert!(
+            select_creator_extension_key(
+                &keys,
+                &unrestored,
+                &unlock,
+                &records,
+                &target,
+                9,
+                &[8u8; 32],
+                |_| true,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn creator_rejects_registry_mismatch_and_old_pairing() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (_, _, c_id) = ext_ids("vault-a", 1, 2, "acc");
+        let records = with_record(
+            &c_id,
+            creator_record(
+                &unlock,
+                &c_id,
+                "vault-a",
+                1,
+                2,
+                &vkey(1),
+                RecordRoute::CreatorVerified,
+                Some(creator_meta(CreatorState::Verified)),
+            ),
+        );
+        let mut keys = BTreeMap::new();
+        keys.insert(c_id.clone(), stored("vault-a", 1));
+        let select = |version: u64, digest: [u8; 32], current: bool| {
+            select_creator_extension_key(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &records,
+                &target,
+                version,
+                &digest,
+                |_| current,
+            )
+            .map(|s| s.key_id.to_string())
+        };
+        // 対照：控えと記録が一致し、今のペアリングなら選ばれる
+        assert_eq!(select(9, [8u8; 32], true), Some(c_id.clone()));
+        // 一覧の版が違う
+        assert_eq!(select(10, [8u8; 32], true), None);
+        // 一覧のダイジェストが違う
+        assert_eq!(select(9, [9u8; 32], true), None);
+        // 今のペアリングの記録ではない（`--replace` のあと）
+        assert_eq!(select(9, [8u8; 32], false), None);
+    }
+
+    #[test]
+    fn records_without_orphans_keeps_creator_records() {
+        let now = Instant::now();
+        let unlock = generate_unlock_key().unwrap();
+        let mut core = AgentCore::new(config());
+        core.unlock(now, 0, material_with_key(unlock.clone(), true))
+            .unwrap();
+        let generation = core.generation(now).unwrap();
+        let (_, w_id, c_id) = ext_ids("vault-a", 1, 2, "acc");
+        let (_, orphan_w, _) = ext_ids("vault-b", 3, 4, "acc");
+        let mut records = KeyRecords::default();
+        // 鍵の無い `:w:` の記録（消える）
+        records.records.insert(
+            w_id.clone(),
+            web_record(&unlock, &w_id, "vault-a", 1, 2, &vkey(1)),
+        );
+        records.records.insert(
+            orphan_w.clone(),
+            web_record(&unlock, &orphan_w, "vault-b", 3, 4, &vkey(2)),
+        );
+        // 鍵の無い `:c:` の記録（経路が WebDeposit でも creator を持てば残す）
+        records.records.insert(
+            c_id.clone(),
+            creator_record(
+                &unlock,
+                &c_id,
+                "vault-a",
+                1,
+                2,
+                &vkey(1),
+                RecordRoute::WebDeposit,
+                Some(creator_meta(CreatorState::Revoked)),
+            ),
+        );
+        // 鍵の無い `:c:` の記録（経路が CreatorVerified なら creator が無くても残す）
+        let (_, _, c2_id) = ext_ids("vault-c", 5, 6, "acc");
+        records.records.insert(
+            c2_id.clone(),
+            creator_record(
+                &unlock,
+                &c2_id,
+                "vault-c",
+                5,
+                6,
+                &vkey(3),
+                RecordRoute::CreatorVerified,
+                None,
+            ),
+        );
+        let sealed = records.seal(&unlock).unwrap();
+        let pruned = core
+            .records_without_orphans(now, generation, &sealed)
+            .unwrap()
+            .unwrap()
+            .open(&unlock)
+            .unwrap();
+        assert!(pruned.records.contains_key(&c_id));
+        assert!(pruned.records.contains_key(&c2_id));
+        assert!(!pruned.records.contains_key(&w_id));
+        assert!(!pruned.records.contains_key(&orphan_w));
+        // 消すものが無ければ None
+        let sealed = pruned.seal(&unlock).unwrap();
+        assert_eq!(
+            core.records_without_orphans(now, generation, &sealed)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

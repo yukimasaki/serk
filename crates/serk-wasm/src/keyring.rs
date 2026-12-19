@@ -92,6 +92,20 @@ fn copy_public(bytes: &Uint8Array) -> Result<[u8; 32], JsError> {
     Ok(out)
 }
 
+/// 32 バイトのダイジェストを読む。長さが違えば、何の値か（`what`）を返す。
+///
+/// `JsError` は wasm32 以外では作れないので、`Uint8Array` から読む側（`copy_digest`）で
+/// メッセージにする。ここはユニットテストできるように純 Rust にする。
+fn digest32(bytes: &[u8], what: &'static str) -> Result<[u8; 32], &'static str> {
+    bytes.try_into().map_err(|_| what)
+}
+
+/// JavaScript の `Uint8Array` から、32 バイトのダイジェストを読む。
+fn copy_digest(bytes: &Uint8Array, what: &'static str) -> Result<[u8; 32], JsError> {
+    let bytes = copy_in(bytes);
+    digest32(&bytes, what).map_err(|what| JsError::new(&format!("{what}の長さが不正です")))
+}
+
 /// PRF の出力・Secret Key・クレデンシャル ID から PRF Wrap Key を作る。写しはドロップ時にゼロ化する。
 fn prf_wrap_key(
     prf_output: &Uint8Array,
@@ -610,6 +624,61 @@ impl Keyring {
             },
         )
         .map_err(to_js_error)?;
+        self.vaults.insert(vault_id.to_owned(), key);
+        Ok(())
+    }
+
+    /// 形 2（`:c:` の公開鍵でラップした Vault Key）の受け渡しを開き、鍵束に入れる
+    /// （ADR 0014 の 9-2）。
+    ///
+    /// Master Key を持たない鍵束でだけ使える。形 1 の項目（`vault_id`・`generation`・`key_epoch`・
+    /// `request_nonce`）に加えて、サーバの origin・アカウントと各鍵の ID・ラップと署名の鍵の一覧の
+    /// ダイジェストも照合する。1 つでも包んだときと違えば開けない。開いた鍵は JavaScript に渡さない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_transferred_v2(
+        &mut self,
+        recipient: &crate::TransferKeypair,
+        vault_id: &str,
+        generation: u64,
+        key_epoch: u64,
+        request_nonce: &str,
+        origin: &str,
+        account_id: &str,
+        account_key_id: &str,
+        recipient_key_id: &str,
+        recipient_key_epoch: u64,
+        signing_key_id: &str,
+        wrapped_key_sha256: &Uint8Array,
+        registry_version: u64,
+        registry_digest: &Uint8Array,
+        wrapped: &str,
+    ) -> Result<(), JsError> {
+        if !self.vault_only {
+            return Err(JsError::new("この鍵束には Vault Key を戻せません"));
+        }
+        let wrapped_key_sha256 = copy_digest(wrapped_key_sha256, "ラップした鍵のダイジェスト")?;
+        let registry_digest = copy_digest(registry_digest, "署名の鍵の一覧のダイジェスト")?;
+        let key = recipient
+            .secret()?
+            .unwrap_v2(
+                wrapped,
+                &serk_core::transfer::TransferBindingV2 {
+                    vault_id,
+                    generation,
+                    key_epoch,
+                    request_nonce,
+                    origin,
+                    account_id,
+                    account_key_id,
+                    recipient_key_id,
+                    recipient_key_epoch,
+                    signing_key_id,
+                    wrapped_key_sha256: &wrapped_key_sha256,
+                    registry_version,
+                    registry_digest: &registry_digest,
+                },
+            )
+            .map_err(to_js_error)?;
         self.vaults.insert(vault_id.to_owned(), key);
         Ok(())
     }
@@ -1811,6 +1880,68 @@ mod tests {
         assert!(kr.is_vault_only());
         assert!(!kr.is_unlocked());
         assert!(!kr.has_vault("v1"));
+    }
+
+    fn binding_v2<'a>(
+        wrapped_key_sha256: &'a [u8; 32],
+        registry_digest: &'a [u8; 32],
+    ) -> serk_core::transfer::TransferBindingV2<'a> {
+        serk_core::transfer::TransferBindingV2 {
+            vault_id: "vault-1",
+            generation: 1,
+            key_epoch: 1,
+            request_nonce: "nonce",
+            origin: "https://vault.example.com",
+            account_id: "account",
+            account_key_id: "account-key",
+            recipient_key_id: "recipient-key",
+            recipient_key_epoch: 1,
+            signing_key_id: "signing-key",
+            wrapped_key_sha256,
+            registry_version: 3,
+            registry_digest,
+        }
+    }
+
+    #[test]
+    fn digest32_accepts_only_32_bytes() {
+        assert_eq!(digest32(&[7u8; 32], "ラップした鍵"), Ok([7u8; 32]));
+        assert_eq!(
+            digest32(&[7u8; 31], "署名の鍵の一覧"),
+            Err("署名の鍵の一覧")
+        );
+        assert_eq!(digest32(&[], "空"), Err("空"));
+    }
+
+    #[test]
+    fn transfer_v2_round_trip_and_binding_mismatch() {
+        let recipient = serk_core::transfer::TransferSecret::generate().unwrap();
+        let vault_key = serk_core::generate_vault_key().unwrap();
+        let sha256 = [9u8; 32];
+        let digest = [4u8; 32];
+        let binding = binding_v2(&sha256, &digest);
+        let wrapped = serk_core::transfer::wrap_for_recipient_v2(
+            &recipient.public_key(),
+            &vault_key,
+            &binding,
+        )
+        .unwrap();
+        assert_eq!(recipient.unwrap_v2(&wrapped, &binding).unwrap(), vault_key);
+
+        // AAD の項目が 1 つでも違えば開けない。
+        let other_sha256 = [8u8; 32];
+        for changed in [
+            serk_core::transfer::TransferBindingV2 {
+                origin: "https://other.example.com",
+                ..binding
+            },
+            serk_core::transfer::TransferBindingV2 {
+                wrapped_key_sha256: &other_sha256,
+                ..binding
+            },
+        ] {
+            assert!(recipient.unwrap_v2(&wrapped, &changed).is_err());
+        }
     }
 
     impl Keyring {

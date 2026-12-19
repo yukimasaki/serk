@@ -38,6 +38,31 @@ const MAC_LABEL: &[u8] = b"serk-win-agent/v1/key-record";
 pub enum RecordRoute {
     /// ペアリング済みの WebUI からの預託。
     WebDeposit,
+    /// 作成者の検証を済ませた公開鍵ラップ（`:c:`）。
+    CreatorVerified,
+}
+
+/// 公開鍵ラップの記録の検証の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreatorState {
+    Verified,
+    Revoked,
+    Unverified,
+}
+
+/// 公開鍵ラップ（`:c:`）を検証したときの記録。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatorMetadata {
+    pub account_key_id: String,
+    pub recipient_key_id: String,
+    pub recipient_key_epoch: u64,
+    pub signing_key_id: String,
+    pub wrapped_key_sha256: [u8; 32],
+    pub registry_version: u64,
+    pub registry_digest: [u8; 32],
+    pub state: CreatorState,
 }
 
 /// 1 つの鍵の記録。
@@ -60,6 +85,9 @@ pub struct KeyRecord {
     pub pairing_number: u64,
     /// 上の MAC（base64）。
     pub mac: String,
+    /// 公開鍵ラップ（`:c:`）を検証した記録。`:w:` の記録には無い。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<CreatorMetadata>,
 }
 
 impl KeyRecord {
@@ -78,6 +106,11 @@ impl KeyRecord {
             .zip(want.iter())
             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
             == 0
+    }
+
+    /// 公開鍵ラップ（`:c:`）の記録か。経路か、検証の記録のどちらかがあればそうみなす。
+    pub fn is_creator(&self) -> bool {
+        self.route == RecordRoute::CreatorVerified || self.creator.is_some()
     }
 }
 
@@ -220,6 +253,7 @@ mod tests {
             pairing_id: "pair-1".into(),
             pairing_number: 1,
             mac,
+            creator: None,
         }
     }
 
@@ -299,5 +333,82 @@ mod tests {
             record_mac(&k, "abcd", "ef", key),
             record_mac(&k, "abc", "def", key)
         );
+    }
+
+    #[test]
+    fn legacy_web_deposit_record_without_creator_deserializes() {
+        // creator を足す前の `:w:` の記録の JSON。
+        let json = br#"{
+            "origin": "https://example.com",
+            "account_id": "acct-1",
+            "account_tag": "tag-1",
+            "vault_id": "vault-1",
+            "generation": 3,
+            "key_epoch": 2,
+            "route": "web_deposit",
+            "pairing_id": "pair-1",
+            "pairing_number": 1,
+            "mac": ""
+        }"#;
+        let r: KeyRecord = serde_json::from_slice(json).unwrap();
+        assert_eq!(r.route, RecordRoute::WebDeposit);
+        assert_eq!(r.creator, None);
+        assert!(!r.is_creator());
+        // creator の記録があるだけでも `:c:` とみなす。
+        let mut with_creator = r.clone();
+        with_creator.creator = Some(CreatorMetadata {
+            account_key_id: "acct-key-1".into(),
+            recipient_key_id: "recipient-1".into(),
+            recipient_key_epoch: 4,
+            signing_key_id: "signing-key-1".into(),
+            wrapped_key_sha256: [7u8; 32],
+            registry_version: 9,
+            registry_digest: [8u8; 32],
+            state: CreatorState::Verified,
+        });
+        assert!(with_creator.is_creator());
+        // creator を付けた記録も JSON を往復できる。
+        let back: KeyRecord =
+            serde_json::from_slice(&serde_json::to_vec(&with_creator).unwrap()).unwrap();
+        assert_eq!(back, with_creator);
+    }
+
+    #[test]
+    fn creator_record_round_trips_through_seal() {
+        let k = generate_unlock_key().unwrap();
+        for state in [
+            CreatorState::Verified,
+            CreatorState::Revoked,
+            CreatorState::Unverified,
+        ] {
+            let mut r = record("vault-1", String::new());
+            r.route = RecordRoute::CreatorVerified;
+            r.creator = Some(CreatorMetadata {
+                account_key_id: "acct-key-1".into(),
+                recipient_key_id: "recipient-1".into(),
+                recipient_key_epoch: 4,
+                signing_key_id: "signing-key-1".into(),
+                wrapped_key_sha256: [7u8; 32],
+                registry_version: 9,
+                registry_digest: [8u8; 32],
+                state,
+            });
+            assert!(r.is_creator());
+            let mut records = KeyRecords::default();
+            records.records.insert("tag-1:c:key-1".into(), r);
+            let sealed = records.seal(&k).unwrap();
+            assert_eq!(sealed.open(&k).unwrap(), records);
+            // 封印の外側の JSON に、作成者の記録の中身が平文で出ない。
+            let json = String::from_utf8(sealed.to_json().unwrap()).unwrap();
+            for leaked in [
+                "signing_key_id",
+                "signing-key-1",
+                "recipient-1",
+                "acct-key-1",
+                "creator",
+            ] {
+                assert!(!json.contains(leaked), "{leaked} が漏れている");
+            }
+        }
     }
 }
