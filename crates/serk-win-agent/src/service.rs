@@ -52,7 +52,7 @@ use crate::engine::{
     DEVICE_SEALED_REVISION, Decision, EngineError, ForgetRequest, Forgotten, PromptText, StoredKey,
     UnlockMaterial, extension_line, is_device_vault, sanitize_for_prompt,
 };
-use crate::key_records::SealedRecords;
+use crate::key_records::{KeyRecord, KeyRecords, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
 use crate::policy::PolicyConfig;
 use crate::protocol::{
@@ -1235,12 +1235,64 @@ impl<P: Platform> Service<P> {
         if let Some(r) = refuse(&core) {
             return r;
         }
-        let wrapped =
-            match core.wrap_for_extension(self.now(), generation, recipient, request_nonce, vaults)
-            {
-                Ok(w) => w,
-                Err(e) => return engine_err(id, &e),
+        // 渡す鍵の種別は、預けた鍵の記録で決める（ADR 0014 の 9-1）。記録のファイルがあるのに
+        // 読めないときは、`:v:` を含めて 1 つも渡さない（`:c:` の記録の有無を確かめられないため）
+        let records_unreadable = || {
+            Response::err(
+                id,
+                ErrorCode::Internal,
+                "預けた鍵の記録を読めません。CLI と WebUI で預け直してください",
+            )
+        };
+        let records = match self.platform.load_key_records() {
+            Ok(None) => KeyRecords::default(),
+            Ok(Some(sealed)) => {
+                let unlock_key = match self.platform.obtain_unlock_key() {
+                    Ok(unlock_key) => unlock_key,
+                    Err(_) => return records_unreadable(),
+                };
+                match sealed.open(&unlock_key) {
+                    Ok(records) => records,
+                    Err(_) => return records_unreadable(),
+                }
+            }
+            Err(_) => return records_unreadable(),
+        };
+        // 記録が今のペアリングで作られたものか（ADR 0020 の「ペアリングをやり直したとき」）。
+        // ペアリングをやり直すと番号が上がるので、前のペアリングの記録は無いものとして扱う
+        let is_current_pairing = |record: &KeyRecord| -> bool {
+            let Ok(scope) =
+                serk_core::local_transfer::pairing_slot(&record.origin, &record.account_id)
+            else {
+                return false;
             };
+            let slot = format!("{scope}-{}", record.account_tag);
+            let (Ok(Some(pairing)), Ok(numbers)) = (
+                self.platform.load_web_pairing(&slot),
+                self.platform.load_pairing_numbers(),
+            ) else {
+                return false;
+            };
+            numbers.is_current(&scope, &slot)
+                && pairing
+                    .service_id(&record.origin, &record.account_id)
+                    .ok()
+                    .as_deref()
+                    == Some(record.pairing_id.as_str())
+                && numbers.current(&scope) == record.pairing_number
+        };
+        let wrapped = match core.wrap_for_extension_with_records(
+            self.now(),
+            generation,
+            recipient,
+            request_nonce,
+            vaults,
+            &records,
+            is_current_pairing,
+        ) {
+            Ok(w) => w,
+            Err(e) => return engine_err(id, &e),
+        };
         Response::ok(
             id,
             json!({
@@ -6069,6 +6121,64 @@ mod tests {
         let f = ext_service();
         let v = f.send(&ext_line(&[0u8; 32], WEB_REF));
         assert_eq!(code(&v), "bad_request", "{v}");
+    }
+
+    /// WebUI から預けた `:w:` の鍵は、記録と今のペアリングが合うときだけ渡す（ADR 0014 の 9-1）。
+    #[test]
+    fn extension_unlock_returns_web_deposited_key_when_record_and_pairing_match() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_POLICY);
+        let (pairing, account_id) = web_pair(&f);
+        let deposit = web_deposit(&f, &pairing, &account_id, "web", 1, 2, 9);
+        assert_eq!(deposit["result"]["stored"], true, "{deposit}");
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
+        assert_eq!(v["ok"], true, "{v}");
+        let wrapped = v["result"]["vaults"][0]["wrapped"].as_str().unwrap();
+        assert_eq!(open_web(&r, wrapped), WEB_KEY);
+    }
+
+    /// ペアリングをやり直したら、前のペアリングで預けた `:w:` の鍵は渡さない（ADR 0020 の
+    /// 「ペアリングをやり直したとき」）。
+    #[test]
+    fn extension_unlock_refuses_web_deposited_key_after_pairing_replace() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_POLICY);
+        let (pairing, account_id) = web_pair(&f);
+        let deposit = web_deposit(&f, &pairing, &account_id, "web", 1, 2, 9);
+        assert_eq!(deposit["result"]["stored"], true, "{deposit}");
+        // 同じ識別子のまま、別の鍵でペアリングをやり直す（やり直しの番号が上がる）
+        let replacement = serk_core::local_transfer::PairingKey::generate().unwrap();
+        let v = f.approved(
+            &local_pair_line(DEP_TAG, &replacement, true),
+            key(),
+            CHOICE_ONCE,
+        );
+        assert_eq!(v["ok"], true, "{v}");
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["result"]["vaults"][0]["wrapped"].is_null(), "{v}");
+    }
+
+    /// 記録のファイルがあるのに読めないときは、`:v:` の鍵も含めて 1 つも渡さない（ADR 0014 の 9-1）。
+    #[test]
+    fn extension_unlock_refuses_all_keys_when_records_cannot_be_read() {
+        let f = ext_service();
+        f.mock.st().fail_records_load = true;
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
+        assert_eq!(code(&v), "internal", "{v}");
+        assert!(v["result"].is_null(), "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("預けた鍵の記録を読めません"),
+            "{v}"
+        );
     }
 
     #[test]
