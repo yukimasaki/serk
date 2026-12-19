@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use crate::items::{after_write, check_revision, open_for_write};
 use crate::session::{self, Ctx};
@@ -187,7 +188,17 @@ fn is_fatal(e: &anyhow::Error) -> bool {
         || e.chain()
             .any(|c| matches!(c.downcast_ref::<crate::api::ApiError>(), Some(crate::api::ApiError::SessionRevoked { .. })))
         // 鍵の世代・Vault の世代が合わない（同期し直せば直る）も、全件同じになる。
-        || matches!(api_code(e), Some("vault_generation_mismatch" | "key_epoch_mismatch"))
+        || matches!(api_code(e), Some("vault_generation_mismatch" | "vault_key_changed"))
+}
+
+/// 中身を比べるためのダイジェスト。平文は残さず、同じか違うかだけを後で比べられるようにする。
+fn payload_digest(payload: &serk_core::ItemPayload) -> anyhow::Result<[u8; 32]> {
+    let json = serk_core::json::to_vec_zeroizing(payload)
+        .map_err(|_| anyhow::anyhow!("アイテムを書き出せません"))?;
+    let digest = Sha256::digest(&json);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
 }
 
 fn flush(home: &crate::state::Home, verified: &mut Vec<Verified>) -> anyhow::Result<()> {
@@ -246,11 +257,14 @@ pub fn vault_transfer(
         .collect();
     let target_items: Vec<CachedItem> = store.cache.items_in(&to_v.id, false).cloned().collect();
     let mut target_titles: BTreeMap<String, String> = BTreeMap::new();
+    // 移行先の現行アイテムの中身のダイジェスト（同じ ID のコピーが今の元と同じかを比べる）。
+    let mut target_digests: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     for item in &target_items {
         let payload = store.decrypt_once(&to_v, item)?;
         target_titles
             .entry(payload.title.clone())
             .or_insert(item.id.clone());
+        target_digests.insert(item.id.clone(), payload_digest(&payload)?);
     }
 
     let mut summary = TransferSummary {
@@ -275,6 +289,8 @@ pub fn vault_transfer(
     let mut planned_titles: BTreeSet<String> = BTreeSet::new();
     // 移行先にあるはずの ID（作ったものと、移し済みだったもの）。最後に確かめる。
     let mut expected: BTreeSet<String> = BTreeSet::new();
+    // 最終同期で、移行先に現行としてあると確かめられた ID（move で元をゴミ箱へ移してよいもの）。
+    let mut confirmed: BTreeSet<String> = BTreeSet::new();
     let mut wrote = false;
 
     for item in live.iter().chain(trash.iter()) {
@@ -294,6 +310,37 @@ pub fn vault_transfer(
                         .to_owned(),
                 });
                 continue;
+            }
+            // move は、移行先のコピーが今の元の中身と同じと確かめられたものだけ「移し済み」に
+            // する（古いコピーを残したまま元をゴミ箱へ移さない）。
+            if moving && !in_trash {
+                match store.decrypt_once(&from_v, item) {
+                    Ok(payload) => {
+                        let same = payload_digest(&payload)
+                            .is_ok_and(|d| target_digests.get(&item.id) == Some(&d));
+                        if !same {
+                            summary.failed.push(TransferNote {
+                                id: item.id.clone(),
+                                title: Some(payload.title.clone()),
+                                reason: "移行先のコピーが古いか、中身を確かめられません（元の Vault に残します）"
+                                    .to_owned(),
+                            });
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        summary.failed.push(TransferNote {
+                            id: item.id.clone(),
+                            title: None,
+                            reason: format!("復号できません（{e:#}）"),
+                        });
+                        if is_fatal(&e) {
+                            summary.failure = Some(e);
+                            break;
+                        }
+                        continue;
+                    }
+                }
             }
             expected.insert(item.id.clone());
             summary.skipped.push(TransferNote {
@@ -344,6 +391,12 @@ pub fn vault_transfer(
         }
         // タイトルは秘密の値ではない（`serk item list` も出す）ので、平文を捨てる前に控える。
         let title = payload.title.clone();
+        // move のあとに、移行先のコピーが同じ中身かを比べられるように、ダイジェストも控える。
+        let digest = if moving {
+            payload_digest(&payload).ok()
+        } else {
+            None
+        };
         let env = match store.keys().encrypt_item(&to_v, &item.id, 1, &payload) {
             Ok(env) => env,
             Err(e) => {
@@ -379,6 +432,25 @@ pub fn vault_transfer(
         let created = match created {
             Ok(c) => c,
             Err(e) if api_code(&e) == Some("item_exists") => {
+                // move は、移行先の同じ ID が現行で、中身も同じと確かめられたときだけ
+                // 「移し済み」にする（確かめられないまま元をゴミ箱へ移さない）。
+                if moving {
+                    let live = store
+                        .cache
+                        .item(&to_v.id, &item.id)
+                        .is_some_and(|i| i.deleted_at.is_none());
+                    let same =
+                        live && digest.is_some_and(|d| target_digests.get(&item.id) == Some(&d));
+                    if !same {
+                        summary.failed.push(TransferNote {
+                            id: item.id.clone(),
+                            title: Some(title),
+                            reason: "移行先に同じ ID のアイテムがありますが、現行か中身を確かめられないので、元の Vault に残します"
+                                .to_owned(),
+                        });
+                        continue;
+                    }
+                }
                 summary.skipped.push(TransferNote {
                     id: item.id.clone(),
                     title: None,
@@ -470,7 +542,10 @@ pub fn vault_transfer(
                         None => false,
                     };
                     if ok {
-                        present.insert(item.id.clone());
+                        // 元が現行で、移行先でも現行と確かめられたものだけ、元をゴミ箱へ移してよい。
+                        if item.deleted_at.is_none() {
+                            confirmed.insert(item.id.clone());
+                        }
                     } else {
                         missing.push(item.id.clone());
                     }
@@ -491,11 +566,11 @@ pub fn vault_transfer(
         }
     }
 
-    // move：移行先にあることを確かめられたアイテムだけ、元をゴミ箱へ移す（完全削除はしない）。
+    // move：移行先に現行としてあると最終確認できた ID だけ、元をゴミ箱へ移す（完全削除はしない）。
     // 移せなかったアイテムは元の Vault に残す。
     if moving && !opts.dry_run && summary.failure.is_none() {
         for item in &live {
-            if !present.contains(&item.id) {
+            if !confirmed.contains(&item.id) {
                 continue;
             }
             if let Err(e) = store.keys().authorize_write(&from_v, &item.id) {
@@ -673,6 +748,70 @@ mod tests {
         assert!(state.item(&from, &a).unwrap().deleted_at.is_none());
         assert!(state.item(&from, &b).unwrap().deleted_at.is_some());
         assert!(state.item(&to, &a).is_none());
+    }
+
+    #[test]
+    fn move_does_not_trash_the_source_when_the_target_copy_is_in_trash() {
+        let Some(f) = fixture() else { return };
+        let from = f.create_vault("old");
+        let to = f.create_vault("new");
+        let (a, _) = f.create_item(&from, "api");
+        let ctx = f.ctx(Scripted::new(&[]));
+        // 先にコピーして、移行先のコピーだけをゴミ箱へ入れる。
+        vault_transfer(&ctx, "old", "new", opts(false, false), false).unwrap();
+        crate::items::item_delete(&ctx, Some(&to), &a, false).unwrap();
+
+        let s = vault_transfer(&ctx, "old", "new", opts(false, false), true).unwrap();
+        assert_eq!(s.copied, 0);
+        assert_eq!(s.trashed, 0, "{s:?}");
+        assert!(
+            s.skipped
+                .iter()
+                .any(|n| n.id == a && n.reason.contains("ゴミ箱")),
+            "{:?}",
+            s.skipped
+        );
+        let state = f.server_state();
+        assert!(state.item(&from, &a).unwrap().deleted_at.is_none());
+        assert!(state.item(&to, &a).unwrap().deleted_at.is_some());
+    }
+
+    #[test]
+    fn move_does_not_trash_the_source_when_the_target_copy_is_stale() {
+        let Some(f) = fixture() else { return };
+        let from = f.create_vault("old");
+        let to = f.create_vault("new");
+        let (a, _) = f.create_item(&from, "api");
+        let ctx = f.ctx(Scripted::new(&[]));
+        vault_transfer(&ctx, "old", "new", opts(false, false), false).unwrap();
+        // 元だけを変える（移行先のコピーは前の中身のまま）。
+        crate::items::item_edit(
+            &ctx,
+            Some(&from),
+            &a,
+            &crate::items::EditOptions {
+                fields: vec![],
+                generate: vec![],
+                remove: vec![],
+                title: Some("api2".into()),
+                kind: None,
+                tags: None,
+            },
+        )
+        .unwrap();
+
+        let s = vault_transfer(&ctx, "old", "new", opts(false, false), true).unwrap();
+        assert_eq!(s.trashed, 0, "{s:?}");
+        assert!(
+            s.failed
+                .iter()
+                .any(|n| n.id == a && n.reason.contains("古い")),
+            "{:?}",
+            s.failed
+        );
+        let state = f.server_state();
+        assert!(state.item(&from, &a).unwrap().deleted_at.is_none());
+        assert!(state.item(&to, &a).unwrap().deleted_at.is_none());
     }
 
     #[test]

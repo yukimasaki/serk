@@ -666,7 +666,7 @@ fn describe(cmd: &Command) -> String {
             format!("vault copy-items {from} {to}")
         }
         Command::Vault(VaultCommand::MoveItems { from, to, .. }) => {
-            format!("vault move-items {from} {to}")
+            format!("vault move-items {from} {to}（元をゴミ箱へ）")
         }
         Command::Item(c) => match c {
             ItemCommand::Get { target, .. } => format!("item get {}", target.item),
