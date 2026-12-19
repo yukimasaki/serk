@@ -217,6 +217,14 @@ export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault �
 export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してください。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
+/** 形 2 に対応しない常駐サービスと `:c:` の Vault がある（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
+export const AGENT_UPDATE_REQUIRED = "常駐エージェントを更新してください。";
+/** 署名の鍵の一覧の確認値が取れない・合わない（ADR 0014 の 9-2）。 */
+export const CREATOR_PIN_REREGISTER = "署名鍵の確認値を登録し直してください。";
+/** Vault の鍵情報（Account Key・受取先の鍵・署名の鍵・ラップのダイジェスト）が合わない（ADR 0014 の 9-2）。 */
+export const VAULT_KEY_REWRAP = "Vault の鍵を預け直してください。";
+/** アカウントかサーバの origin が合わない（ADR 0014 の 9-2）。 */
+export const ACCOUNT_MISMATCH = "アカウントの登録を確かめてください。";
 /** この版より前にログインし、サーバが `account_id` を返す版になった（ADR 0016 の 3-3）。 */
 export const RELOGIN_FOR_ACCOUNT_ID = "ログインし直してください。";
 
@@ -749,8 +757,12 @@ export class Controller {
     const prev = this.account;
     const prevApi = this.api;
     const same = sameAccount(prev, base);
-    // 常駐エージェントの連携では Account Key を持たないため、公開鍵ラップの署名は検証できない。
-    const onServer = new Set((await listVaults(api)).filter(isSymmetricVaultWrap).map((v) => v.id));
+    // 常駐エージェントの連携では Account Key を持たないため、公開鍵ラップの署名は拡張では検証できない。
+    // 常駐サービスが形 2 に対応していれば、署名の確認は常駐サービスが行い、拡張は応答の値を照合する
+    // （ADR 0014 の 9-2）ので、公開鍵ラップの Vault も範囲に入れる。対応していなければ入れない
+    // （古いホストは形 2 の指定を知らない要求を断る。9-5 #10）。
+    const v2Supported = supportsTransferV2(status);
+    const onServer = new Set((await listVaults(api)).filter((v) => v2Supported || isSymmetricVaultWrap(v)).map((v) => v.id));
     this.check(epoch);
     const ids = status.extensionVaults.filter((id) => onServer.has(id)).slice(0, MAX_SCOPE_VAULTS);
     if (ids.length === 0) throw new UserError(AGENT_NO_VAULT);
@@ -816,12 +828,18 @@ export class Controller {
     const known = await this.openKnown(account);
     const states = new Map<string, VaultView["state"]>();
     const servers = new Map<string, ServerVault>();
+    // 照合に外れたときの利用者への案内（ADR 0014 の 9-2）。同じ案内は 1 回だけ積む。
+    const guidance: string[] = [];
+    const guide = (text: string) => {
+      if (!guidance.includes(text)) guidance.push(text);
+    };
     let refs: AgentVaultRef[] = [];
     // 形 2（ADR 0014 の 9-2）は、常駐サービスが対応していて、アカウントの ID を控えているときだけ求める。
     // ID が無ければ照合ができないので、`:c:` の鍵は求めない。
     const origin = serverOrigin(account.serverUrl);
     const accountId = typeof account.accountId === "string" ? account.accountId : null;
-    const allowV2 = supportsTransferV2(status) && origin !== null && accountId !== null;
+    const v2Supported = supportsTransferV2(status);
+    const allowV2 = v2Supported && origin !== null && accountId !== null;
     const v2VaultIds: string[] = [];
     for (const id of account.vaultIds) {
       let v: ServerVault;
@@ -839,6 +857,8 @@ export class Controller {
       const publicWrap = !isSymmetricVaultWrap(v);
       if (publicWrap && !allowV2) {
         states.set(id, "needsUnlock");
+        // 形 2 に対応しない常駐サービスなら更新を、対応していても origin かアカウントの ID が無ければ登録の確認を案内する
+        guide(v2Supported ? ACCOUNT_MISMATCH : AGENT_UPDATE_REQUIRED);
         continue;
       }
       if (isKeyRollback(known, v)) {
@@ -861,6 +881,8 @@ export class Controller {
       this.check(epoch);
       if (checkpoint && checkpoint.account_id !== accountId) checkpoint = null;
       if (checkpoint === null) {
+        // 確認値が取れない・別のアカウントのもの：登録し直してもらう（ADR 0014 の 9-2）
+        guide(CREATOR_PIN_REREGISTER);
         const skipped = new Set(v2VaultIds);
         for (const id of skipped) {
           states.set(id, "needsUnlock");
@@ -870,7 +892,10 @@ export class Controller {
         refs = refs.filter((r) => !skipped.has(r.vaultId));
       }
     }
-    if (refs.length === 0) throw new UserError(NO_VAULT);
+    if (refs.length === 0) {
+      this.notices = [...noticesFor(states), ...guidance];
+      throw new UserError(NO_VAULT);
+    }
     const pair = new TransferKeypair();
     let temp: Keyring | null = Keyring.vault_only();
     try {
@@ -901,14 +926,14 @@ export class Controller {
         let name: VaultLabel | null = null;
         if (r.transferFormat === 2) {
           // 形 2 で求めた Vault だけを、9-2 の照合がすべて合うときだけ開く（形 1 では開かない。9-5 #18）。
-          if (
-            !r.v2 ||
-            !v2VaultIds.includes(r.vaultId) ||
-            checkpoint === null ||
-            origin === null ||
-            accountId === null ||
-            !(await v2Matches(v, r.v2, checkpoint, origin, accountId))
-          ) {
+          if (!r.v2 || !v2VaultIds.includes(r.vaultId) || checkpoint === null || origin === null || accountId === null) {
+            states.set(r.vaultId, "needsUnlock");
+            continue;
+          }
+          const match = await v2Matches(v, r.v2, checkpoint, origin, accountId);
+          if (match !== "ok") {
+            // どの項目が違ったかで、利用者にすることが変わる（ADR 0014 の 9-2）
+            guide(v2MatchNotice(match));
             states.set(r.vaultId, "needsUnlock");
             continue;
           }
@@ -957,7 +982,12 @@ export class Controller {
         epochs.set(r.vaultId, r.keyEpoch);
         names.set(r.vaultId, name);
       }
-      if (epochs.size === 0) throw new UserError(stale ? AGENT_KEY_STALE : NO_VAULT);
+      if (epochs.size === 0) {
+        // 1 つも開けなくても、何をすればよいかの案内は返す
+        this.notices = [...noticesFor(states), ...guidance];
+        if (stale) this.notices.push(AGENT_KEY_STALE);
+        throw new UserError(stale ? AGENT_KEY_STALE : NO_VAULT);
+      }
 
       this.resetUnlocked();
       this.epoch += 1;
@@ -972,7 +1002,7 @@ export class Controller {
         unlockGeneration: result.unlockGeneration,
         policyVersion: result.policyVersion,
       };
-      this.notices = noticesFor(states);
+      this.notices = [...noticesFor(states), ...guidance];
       if (stale) this.notices.push(AGENT_KEY_STALE);
       await this.touch();
     } finally {
@@ -2536,6 +2566,13 @@ async function wrappedKeySha256(wrappedKey: string): Promise<string> {
 }
 
 /**
+ * 形 2 の照合の結果（ADR 0014 の 9-2）。`ok` 以外は、どの項目が違ったかの分類で、利用者への案内を分けるのに使う。
+ * `accountMismatch` は origin かアカウント ID、`vaultMismatch` は Vault の鍵情報、`checkpointMismatch` は
+ * 署名の鍵の一覧の確認値。
+ */
+type V2Match = "ok" | "accountMismatch" | "vaultMismatch" | "checkpointMismatch";
+
+/**
  * 形 2 の応答のメタデータが、サーバの行・ログイン中のアカウント・署名の鍵の一覧の確認値とすべて合うか
  * （ADR 0014 の 9-2）。1 つでも違えば鍵を開けない。
  */
@@ -2545,13 +2582,21 @@ async function v2Matches(
   checkpoint: CreatorRegistryPin,
   origin: string,
   accountId: string,
-): Promise<boolean> {
-  if (meta.origin !== origin || meta.accountId !== accountId) return false;
-  if (meta.accountKeyId !== v.account_key_id) return false;
-  if (meta.recipientKeyId !== v.recipient_key_id || meta.recipientKeyEpoch !== v.recipient_key_generation) return false;
-  if (meta.signingKeyId !== signingKeyIdOf(v.wrapped_key)) return false;
-  if (meta.wrappedKeySha256 !== (await wrappedKeySha256(v.wrapped_key))) return false;
-  return meta.registryVersion === checkpoint.version && meta.registryDigest === checkpoint.digest;
+): Promise<V2Match> {
+  if (meta.origin !== origin || meta.accountId !== accountId) return "accountMismatch";
+  if (meta.accountKeyId !== v.account_key_id) return "vaultMismatch";
+  if (meta.recipientKeyId !== v.recipient_key_id || meta.recipientKeyEpoch !== v.recipient_key_generation) return "vaultMismatch";
+  if (meta.signingKeyId !== signingKeyIdOf(v.wrapped_key)) return "vaultMismatch";
+  if (meta.wrappedKeySha256 !== (await wrappedKeySha256(v.wrapped_key))) return "vaultMismatch";
+  if (meta.registryVersion !== checkpoint.version || meta.registryDigest !== checkpoint.digest) return "checkpointMismatch";
+  return "ok";
+}
+
+/** 照合に外れた分類を、利用者への案内にする（ADR 0014 の 9-2）。 */
+function v2MatchNotice(match: Exclude<V2Match, "ok">): string {
+  if (match === "accountMismatch") return ACCOUNT_MISMATCH;
+  if (match === "vaultMismatch") return VAULT_KEY_REWRAP;
+  return CREATOR_PIN_REREGISTER;
 }
 
 /**

@@ -13,12 +13,15 @@ import type { AgentV2Meta } from "./agentLink";
 import {
   APPROVAL_EXPIRED,
   APPROVAL_INTERRUPTED,
+  ACCOUNT_MISMATCH,
   AGENT_DISCONNECTED,
+  AGENT_UPDATE_REQUIRED,
   AGENT_HELLO_ONLY,
   AGENT_KEY_STALE,
   AGENT_SLOW,
   AGENT_POLICY_CHANGED,
   Controller,
+  CREATOR_PIN_REREGISTER,
   FORGET_CHANGED_FAILED,
   LOCKED_AGENT,
   KEY_ROTATED,
@@ -29,6 +32,7 @@ import {
   ROLLBACK,
   SELECTING_TIMEOUT_MS,
   SESSION_EXPIRED,
+  VAULT_KEY_REWRAP,
   WRONG_PASSWORD,
   recoveryNotice,
   revokedNotice,
@@ -1187,12 +1191,14 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     return res;
   }
 
-  it("署名を検証できない公開鍵ラップを常駐エージェントの範囲に入れない", async () => {
+  it("公開鍵ラップの Vault の範囲は、常駐サービスが形 2 に対応しているかで分ける", async () => {
     server.accountApi = true;
     server.keyHierarchyV2 = true;
     server.kdfTarget = server.kdf;
     await upgradeAccountToV2(EMAIL, PASSWORD, seeded.secretKey, BASE);
     await addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
+
+    // 形 1 だけの古い常駐サービス：署名を拡張では検証できない :c: の Vault は範囲に入れない
     agentFor([loginVault().id, secretVault().id]);
     const c = new Controller(platform);
     await agentLogin(c);
@@ -1201,6 +1207,17 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(opened.ok).toBe(true);
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
     expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+
+    // 形 2 に対応する常駐サービス：署名を常駐サービスが確かめ、拡張は応答を照合するので、:c: も範囲に入れて開く
+    const agent = agentForV2([loginVault().id, secretVault().id]);
+    const c2 = new Controller(platform);
+    await agentLogin(c2);
+    expect(stored().account.vaultIds.sort()).toEqual([loginVault().id, secretVault().id].sort());
+    const v2Opened = await call(c2, { type: "unlockAgent" });
+    expect(v2Opened.ok).toBe(true);
+    expect(agent.received.filter((m) => m.type === "unlock").at(-1)!.v2_vault_ids).toEqual([loginVault().id]);
+    expect(c2.holdsVaultKey(loginVault().id)).toBe(true);
+    expect(c2.holdsVaultKey(secretVault().id)).toBe(true);
   });
 
   it("選ぶ画面を出さずに、ポリシーの Vault で拡張用のセッションを発行し、受け取った鍵だけで解錠する", async () => {
@@ -1424,7 +1441,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect((await call(c2, loginRequest())).view.status).toBe("selecting");
   });
 
-  it("形 2 に対応しない常駐サービスには、公開鍵ラップの Vault の指定を送らない（9-5 #10）", async () => {
+  it("形 2 に対応しない常駐サービスには、公開鍵ラップの Vault の指定を送らず、更新を案内する（9-5 #10）", async () => {
     server.accountApi = true;
     const agent = agentFor([loginVault().id, secretVault().id]);
     const c = new Controller(platform);
@@ -1437,6 +1454,8 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(res.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
     expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+    // 形 2 の指定を送れないので、常駐エージェントの更新を案内する（ADR 0014 の 9-2 の版の組み合わせ）
+    expect(res.view.notices).toContain(AGENT_UPDATE_REQUIRED);
   });
 
   it("形 2 に対応する常駐サービスには :c: の Vault を形 2 で求め、9-2 の照合が 1 つでも外れたら開かない", async () => {
@@ -1454,17 +1473,60 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(res.view.items.map((i) => i.title).sort()).toEqual(["Example", "Prod key"]);
 
     // 応答の値だけを 1 つずつ変える（包みは正しいので、照合が無ければ開けてしまう）。
+    // 外れた項目の分類で、利用者への案内が変わる（ADR 0014 の 9-2）。
+    const notice: Record<keyof AgentV2Meta, string> = {
+      origin: ACCOUNT_MISMATCH,
+      accountId: ACCOUNT_MISMATCH,
+      accountKeyId: VAULT_KEY_REWRAP,
+      recipientKeyId: VAULT_KEY_REWRAP,
+      recipientKeyEpoch: VAULT_KEY_REWRAP,
+      signingKeyId: VAULT_KEY_REWRAP,
+      wrappedKeySha256: VAULT_KEY_REWRAP,
+      registryVersion: CREATOR_PIN_REREGISTER,
+      registryDigest: CREATOR_PIN_REREGISTER,
+    };
     for (const [key] of V2_REPLY_FIELDS) {
       agent.tamper = key;
       const rejected = await call(c, { type: "unlockAgent" });
       expect(rejected.ok, key).toBe(true);
       expect(c.holdsVaultKey(loginVault().id), key).toBe(false);
       expect(rejected.view.vaults.find((v) => v.id === loginVault().id)?.state, key).toBe("needsUnlock");
+      expect(rejected.view.notices, key).toContain(notice[key]);
       expect(c.holdsVaultKey(secretVault().id), key).toBe(true);
     }
     agent.tamper = null;
     expect((await call(c, { type: "unlockAgent" })).ok).toBe(true);
     expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+  });
+
+  it("署名の鍵の一覧の確認値が取れなければ、形 2 の鍵を求めず、確認値の登録し直しを案内する", async () => {
+    server.accountApi = true;
+    const agent = agentForV2([loginVault().id, secretVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(loginVault().id);
+    server.creatorCheckpoints.delete(EMAIL);
+    const res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(true);
+    // 照合できない鍵は求めない
+    expect(agent.received.filter((m) => m.type === "unlock").at(-1)!.v2_vault_ids).toBeUndefined();
+    expect(res.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
+    expect(res.view.notices).toContain(CREATOR_PIN_REREGISTER);
+    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+  });
+
+  it("形 2 の照合に外れた Vault しか無くても、何をすればよいかの案内を返す", async () => {
+    server.accountApi = true;
+    const agent = agentForV2([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(loginVault().id);
+    agent.tamper = "recipientKeyId";
+    const res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toBe(NO_VAULT);
+    expect(res.view.notices).toContain(VAULT_KEY_REWRAP);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
   });
 
   it("形 2 で受け取った Vault は、同期で行の値や種別が変わったら鍵と平文を捨てる（9-5 #19）", async () => {
