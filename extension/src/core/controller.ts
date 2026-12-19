@@ -57,7 +57,15 @@ import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
 import { isSymmetricVaultWrap, openPublicVault, publicVaultRecipient, publicVaultWrapMarker } from "@web/wasm/publicVaultWrap";
 import { creatorPinPrefix, parseCreatorPin, sameCreatorPin } from "@web/wasm/creatorPin";
 import { TransferKeypair, match_item } from "@web/wasm/pkg/serk_wasm.js";
-import { AgentError, AgentLink, type AgentStatus, type AgentVaultRef, type NativePort } from "./agentLink";
+import {
+  AgentError,
+  AgentLink,
+  supportsTransferV2,
+  type AgentStatus,
+  type AgentV2Meta,
+  type AgentVaultRef,
+  type NativePort,
+} from "./agentLink";
 import { Autofill, type FillableItem, type ItemSource, type Pages } from "./autofill/autofill";
 import { loginValues } from "./autofill/match";
 import { ChromeKnownStorage } from "./knownStore";
@@ -298,6 +306,18 @@ type OpenedKnown = { key: string; store: ChromeKnownStorage; known: KnownRevisio
 
 type ItemEntry = { vaultId: string; id: string; payload: ItemPayload; trashed: boolean };
 
+/**
+ * 形 2（`:c:` の公開鍵でラップした Vault Key）で受け取った Vault の控え（ADR 0014 の 9-2）。
+ * 渡したあとも種別と値を決め直さず、同期で届いた行が 1 つでも違えば鍵と平文を捨てる。
+ */
+type AgentV2Entry = {
+  meta: AgentV2Meta;
+  /** 受け取ったときの `publicVaultWrapMarker`。 */
+  marker: string | null;
+  generation: number;
+  keyEpoch: number;
+};
+
 /** 処理の途中でロックやログアウトがあった。結果は使わない。 */
 class Cancelled extends Error {
   constructor() {
@@ -367,6 +387,8 @@ export class Controller {
   /** 鍵束に入っている Vault Key の世代。 */
   private keyEpochs = new Map<string, number>();
   private publicWraps = new Map<string, string>();
+  /** 形 2 で受け取った Vault の控え（ADR 0014 の 9-2。メモリの中だけ）。 */
+  private agentV2Vaults = new Map<string, AgentV2Entry>();
   private unlockedCreatorPin: CreatorRegistryPin | null = null;
   private vaultStates = new Map<string, VaultView["state"]>();
   /** 復号した Vault の名前と高機密の印。復号できなければ `null`。 */
@@ -764,6 +786,9 @@ export class Controller {
    * 使い捨ての X25519 の鍵の組を WASM の中で作り、公開鍵・要求のノンス・Vault の ID と世代を送る。包んだ鍵は
    * 鍵束の中で開き、保存場所には置かない。受け取った鍵は、確認済みの基準と照らし、Vault の名前を復号できた
    * （その Vault の鍵だと確かめられた）ものだけを使う。
+   *
+   * サーバの行が公開鍵ラップの Vault は、常駐サービスが形 2 に対応していれば形 2 で求める（ADR 0014 の 9-2）。
+   * 形 2 の応答は、サーバの行・ログイン中のアカウント・署名の鍵の一覧の確認値と 9 項目をすべて照合してから開く。
    */
   private async unlockAgent(): Promise<void> {
     const account = this.account;
@@ -791,7 +816,13 @@ export class Controller {
     const known = await this.openKnown(account);
     const states = new Map<string, VaultView["state"]>();
     const servers = new Map<string, ServerVault>();
-    const refs: AgentVaultRef[] = [];
+    let refs: AgentVaultRef[] = [];
+    // 形 2（ADR 0014 の 9-2）は、常駐サービスが対応していて、アカウントの ID を控えているときだけ求める。
+    // ID が無ければ照合ができないので、`:c:` の鍵は求めない。
+    const origin = serverOrigin(account.serverUrl);
+    const accountId = typeof account.accountId === "string" ? account.accountId : null;
+    const allowV2 = supportsTransferV2(status) && origin !== null && accountId !== null;
+    const v2VaultIds: string[] = [];
     for (const id of account.vaultIds) {
       let v: ServerVault;
       try {
@@ -804,7 +835,9 @@ export class Controller {
         throw err;
       }
       this.check(epoch);
-      if (!isSymmetricVaultWrap(v)) {
+      // 公開鍵ラップの Vault は形 2 でだけ求める。対応していない常駐サービスには指定を送らない（9-5 #10）
+      const publicWrap = !isSymmetricVaultWrap(v);
+      if (publicWrap && !allowV2) {
         states.set(id, "needsUnlock");
         continue;
       }
@@ -812,8 +845,30 @@ export class Controller {
         states.set(id, "rollback");
         continue;
       }
+      if (publicWrap) v2VaultIds.push(id);
       servers.set(id, v);
       refs.push({ vaultId: id, generation: v.generation, keyEpoch: v.key_epoch });
+    }
+    // 形 2 の照合に使う、署名の鍵の一覧の版とダイジェスト。取得できない・アカウントに合わないなら、
+    // 形 2 の Vault は求めない（照合できない鍵を開かない）
+    let checkpoint: CreatorRegistryPin | null = null;
+    if (v2VaultIds.length > 0) {
+      try {
+        checkpoint = parseCreatorPin(JSON.stringify(await api.creatorCheckpoint()));
+      } catch {
+        checkpoint = null;
+      }
+      this.check(epoch);
+      if (checkpoint && checkpoint.account_id !== accountId) checkpoint = null;
+      if (checkpoint === null) {
+        const skipped = new Set(v2VaultIds);
+        for (const id of skipped) {
+          states.set(id, "needsUnlock");
+          servers.delete(id);
+        }
+        v2VaultIds.length = 0;
+        refs = refs.filter((r) => !skipped.has(r.vaultId));
+      }
     }
     if (refs.length === 0) throw new UserError(NO_VAULT);
     const pair = new TransferKeypair();
@@ -825,7 +880,7 @@ export class Controller {
       const recipient = pair.public_key();
       let result;
       try {
-        result = await link.unlock(recipient, nonce, refs);
+        result = await link.unlock(recipient, nonce, refs, v2VaultIds.length > 0 ? v2VaultIds : undefined);
       } catch (err) {
         throw err instanceof AgentError ? new UserError(describeAgentError(err)) : err;
       } finally {
@@ -834,6 +889,7 @@ export class Controller {
       this.check(epoch);
       const epochs = new Map<string, number>();
       const names = new Map<string, VaultLabel | null>();
+      const v2Vaults = new Map<string, AgentV2Entry>();
       let stale = false;
       for (const r of result.vaults) {
         const v = servers.get(r.vaultId)!;
@@ -843,11 +899,52 @@ export class Controller {
           continue;
         }
         let name: VaultLabel | null = null;
-        try {
-          temp.import_transferred(pair, r.vaultId, BigInt(r.generation), BigInt(r.keyEpoch), nonce, r.wrapped);
-          name = decryptLabel(temp, v);
-        } catch {
-          name = null;
+        if (r.transferFormat === 2) {
+          // 形 2 で求めた Vault だけを、9-2 の照合がすべて合うときだけ開く（形 1 では開かない。9-5 #18）。
+          if (
+            !r.v2 ||
+            !v2VaultIds.includes(r.vaultId) ||
+            checkpoint === null ||
+            origin === null ||
+            accountId === null ||
+            !(await v2Matches(v, r.v2, checkpoint, origin, accountId))
+          ) {
+            states.set(r.vaultId, "needsUnlock");
+            continue;
+          }
+          try {
+            temp.import_transferred_v2(
+              pair,
+              r.vaultId,
+              BigInt(r.generation),
+              BigInt(r.keyEpoch),
+              nonce,
+              origin,
+              accountId,
+              v.account_key_id!,
+              r.v2.recipientKeyId,
+              BigInt(r.v2.recipientKeyEpoch),
+              r.v2.signingKeyId,
+              fromBase64Url(r.v2.wrappedKeySha256),
+              BigInt(r.v2.registryVersion),
+              fromBase64Url(r.v2.registryDigest),
+              r.wrapped,
+            );
+            name = decryptLabel(temp, v);
+          } catch {
+            name = null;
+          }
+          // 開けたら、受け取ったときの値を控える（同期で行が変わっていないか見る）
+          if (name !== null) {
+            v2Vaults.set(r.vaultId, { meta: r.v2, marker: publicVaultWrapMarker(v), generation: r.generation, keyEpoch: r.keyEpoch });
+          }
+        } else {
+          try {
+            temp.import_transferred(pair, r.vaultId, BigInt(r.generation), BigInt(r.keyEpoch), nonce, r.wrapped);
+            name = decryptLabel(temp, v);
+          } catch {
+            name = null;
+          }
         }
         if (name === null) {
           // 開けない・その Vault の鍵ではない（名前を復号できない）
@@ -869,6 +966,7 @@ export class Controller {
       this.keyEpochs = epochs;
       this.vaultStates = states;
       this.vaultNames = names;
+      this.agentV2Vaults = v2Vaults;
       this.agentSession = {
         lockEpoch: result.lockEpoch,
         unlockGeneration: result.unlockGeneration,
@@ -1886,9 +1984,14 @@ export class Controller {
 
     for (const v of page.vaults) {
       if (!inScope.has(v.id)) continue;
-      if (account.agent && !isSymmetricVaultWrap(v)) {
-        keysChanged = this.dropVault(v.id, "needsUnlock", items) || keysChanged;
-        continue;
+      if (account.agent) {
+        // 形 2 で受け取った Vault は、受け取ったときの値のままなら捨てない。1 つでも違えば（行が対称に
+        // 変わったときも）鍵と平文を捨てる（ADR 0014 の 9-2・9-5 #19）。
+        const v2 = this.agentV2Vaults.get(v.id);
+        if (v2 ? await this.agentV2Changed(v, v2) : !isSymmetricVaultWrap(v)) {
+          keysChanged = this.dropVault(v.id, "needsUnlock", items) || keysChanged;
+          continue;
+        }
       }
       if (isKeyRollback(known, v)) {
         keysChanged = this.dropVault(v.id, "rollback", items) || keysChanged;
@@ -1943,11 +2046,27 @@ export class Controller {
     this.keyring?.forget_vault(id);
     this.keyEpochs.delete(id);
     this.publicWraps.delete(id);
+    this.agentV2Vaults.delete(id);
     this.vaultStates.set(id, state);
     this.vaultNames.set(id, null);
     for (const [key, item] of items) if (item.vaultId === id) items.delete(key);
     for (const [key, item] of this.items) if (item.vaultId === id) this.items.delete(key);
     return held;
+  }
+
+  /**
+   * 形 2 で受け取った Vault の行が、受け取ったときの値から変わったか（ADR 0014 の 9-2・9-5 #19）。
+   * 行が対称に変わったときも `true`（形 2 の鍵を対称の Vault として使い続けない）。
+   */
+  private async agentV2Changed(v: ServerVault, entry: AgentV2Entry): Promise<boolean> {
+    if (isSymmetricVaultWrap(v)) return true;
+    if (v.generation !== entry.generation || v.key_epoch !== entry.keyEpoch) return true;
+    if (v.account_key_id !== entry.meta.accountKeyId) return true;
+    if (v.recipient_key_id !== entry.meta.recipientKeyId) return true;
+    if (v.recipient_key_generation !== entry.meta.recipientKeyEpoch) return true;
+    if (signingKeyIdOf(v.wrapped_key) !== entry.meta.signingKeyId) return true;
+    if ((await wrappedKeySha256(v.wrapped_key)) !== entry.meta.wrappedKeySha256) return true;
+    return publicVaultWrapMarker(v) !== entry.marker;
   }
 
   // ---- ロックとログアウト ----
@@ -1975,6 +2094,7 @@ export class Controller {
     this.agentSession = null;
     this.keyEpochs = new Map();
     this.publicWraps = new Map();
+    this.agentV2Vaults = new Map();
     this.unlockedCreatorPin = null;
     this.vaultStates = new Map();
     this.vaultNames = new Map();
@@ -2391,6 +2511,47 @@ async function listVaults(api: ApiClient): Promise<ServerVault[]> {
 function isKeyRollback(known: KnownRevisions, v: ServerVault): boolean {
   const base = known.getVault(v.id);
   return base !== undefined && v.key_epoch < base.revision;
+}
+
+/** 保存したサーバの URL を origin に正規化する（末尾のスラッシュを落とす）。読めなければ `null`。 */
+function serverOrigin(serverUrl: string): string | null {
+  try {
+    return new URL(serverUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+/** 作成者の署名つきのラップ（`v1:creator-signed:ed25519:<署名鍵の ID>:<署名>:<HPKE>`）から署名鍵の ID を取る。 */
+function signingKeyIdOf(wrappedKey: string): string | null {
+  const prefix = "v1:creator-signed:ed25519:";
+  if (!wrappedKey.startsWith(prefix)) return null;
+  return wrappedKey.slice(prefix.length).split(":", 1)[0] ?? null;
+}
+
+/** ラップの全文（署名を含む）の SHA-256 を、base64url（パディング無し）で返す。 */
+async function wrappedKeySha256(wrappedKey: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", utf8(wrappedKey) as Uint8Array<ArrayBuffer>);
+  return toBase64Url(new Uint8Array(digest));
+}
+
+/**
+ * 形 2 の応答のメタデータが、サーバの行・ログイン中のアカウント・署名の鍵の一覧の確認値とすべて合うか
+ * （ADR 0014 の 9-2）。1 つでも違えば鍵を開けない。
+ */
+async function v2Matches(
+  v: ServerVault,
+  meta: AgentV2Meta,
+  checkpoint: CreatorRegistryPin,
+  origin: string,
+  accountId: string,
+): Promise<boolean> {
+  if (meta.origin !== origin || meta.accountId !== accountId) return false;
+  if (meta.accountKeyId !== v.account_key_id) return false;
+  if (meta.recipientKeyId !== v.recipient_key_id || meta.recipientKeyEpoch !== v.recipient_key_generation) return false;
+  if (meta.signingKeyId !== signingKeyIdOf(v.wrapped_key)) return false;
+  if (meta.wrappedKeySha256 !== (await wrappedKeySha256(v.wrapped_key))) return false;
+  return meta.registryVersion === checkpoint.version && meta.registryDigest === checkpoint.digest;
 }
 
 /**
