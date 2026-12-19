@@ -269,6 +269,9 @@ struct Signed {
     webui_pairing: Mutex<local_transfer::WebuiPairing>,
     /// `pair_commit` で rB を返した回数（10 分に 5 回まで）。ロックでは消さない（#277）。
     pair_commits: Mutex<local_transfer::PairCommitLimit>,
+    /// やり直しの番号のファイルの、読み込みから保存までを直列化する（失われた更新と、
+    /// 一時ファイル名の衝突を防ぐ。#277 のレビュー P2）。ほかのロックを持ったまま取ってよい。
+    pairing_numbers_lock: Mutex<()>,
     /// 今のポリシーの版番号（`policy.version`）。`set_policy` は、確かめてから適用するまでこれを押さえる。
     /// `core` を持ったまま取らない（`set_policy` はこれを持ったまま `core` を取る）。
     policy_version: Mutex<u64>,
@@ -429,6 +432,7 @@ impl<P: Platform> Service<P> {
             local_transfers: Mutex::default(),
             webui_pairing: Mutex::default(),
             pair_commits: Mutex::default(),
+            pairing_numbers_lock: Mutex::default(),
             policy_version: Mutex::new(policy_version),
             policy_present: std::sync::atomic::AtomicBool::new(policy_present),
         }));
@@ -7063,13 +7067,9 @@ mod tests {
             true
         );
         f.mock.st().fail_numbers_load = true;
-        // 読めない番号のファイルを、最初の番号とみなさない
+        // 読めない番号のファイルを、最初の番号とみなさない（承認の要求も出さない）
         let other = PairingKey::generate().unwrap();
-        let v = f.approved(
-            &local_pair_line(PAIR_TAG, &other, false),
-            key(),
-            CHOICE_ONCE,
-        );
+        let v = f.send(&local_pair_line(PAIR_TAG, &other, false));
         assert_ne!(v["ok"], true, "{v}");
         let v = f.send(&pair_begin_line(PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false));
         assert_ne!(v["ok"], true, "{v}");
@@ -7104,5 +7104,119 @@ mod tests {
             body.contains("登録済みのブラウザ（ほか 1 件）との接続をすべて解除します"),
             "{body}"
         );
+    }
+
+    #[test]
+    fn pairing_approved_before_replace_is_refused_after_replace() {
+        let f = Signed::new();
+        let first = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &first, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        // 別タグの非 replace で、承認のチャレンジと署名だけ先に取る（確定はしない）
+        let candidate = PairingKey::generate().unwrap();
+        let line = local_pair_line(OTHER_TAG, &candidate, false);
+        let challenge = f.challenge(&line);
+        // 確定の前に、別の経路で --replace が完了する
+        let replacement = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &replacement, true),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        // 承認の時点の番号と今の番号が違うので、元の署名では確定できない
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request", "{v}");
+    }
+
+    #[test]
+    fn pairing_reveal_approval_is_dropped_by_replace() {
+        let f = Signed::new();
+        let first = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &first, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, OTHER_TAG, false);
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let challenge = f.challenge(&line);
+        let replacement = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &replacement, true),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        // --replace が同じアカウントの保留の要求を捨てたので、元の署名は使えない
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "not_found", "{v}");
+    }
+
+    #[test]
+    fn pairing_registration_refuses_a_number_changed_after_the_approval() {
+        let f = Signed::new();
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let challenge = f.challenge(&line);
+        // 承認のあと、確定の前に番号が変わった（別の接続の --replace と同じ）
+        let scope = pair_scope(PAIR_ORIGIN, PAIR_ACCOUNT);
+        {
+            let mut st = f.mock.st();
+            st.pairing_numbers.bump(&scope);
+        }
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("やり直しの番号が変わりました"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn pairing_non_replace_prompt_shows_other_pairings_notice() {
+        let f = Signed::new();
+        let first = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &first, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let notice = "このアカウントには、ほかの登録があります（ほか 1 件）";
+        // コードを打つ形の承認画面
+        let second = PairingKey::generate().unwrap();
+        let challenge = f.challenge(&local_pair_line(OTHER_TAG, &second, false));
+        let body = request_of(&challenge)["prompt"]["body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(body.ends_with(notice), "{body}");
+        // ブラウザの要求（pair_reveal）の承認画面
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, OTHER_TAG, false);
+        let challenge = f.challenge(&p.reveal_line(PAIR_ORIGIN));
+        let body = request_of(&challenge)["prompt"]["body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(body.ends_with(notice), "{body}");
     }
 }
