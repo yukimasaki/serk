@@ -165,6 +165,7 @@ export function App({ bridge }: { bridge: Bridge }) {
       <LoginForm
         view={view}
         busy={busy}
+        bridge={bridge}
         reselect={reselect || view.status === "signedOut"}
         onCancel={reselect ? () => setReselect(false) : null}
         onSubmit={async (req) => {
@@ -381,6 +382,7 @@ function ApprovalWait(props: {
 function LoginForm(props: {
   view: View;
   busy: boolean;
+  bridge: Bridge;
   reselect: boolean;
   onCancel: (() => void) | null;
   onSubmit: (req: Extract<Request, { type: "login" }>) => Promise<void>;
@@ -391,8 +393,37 @@ function LoginForm(props: {
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [storeSecretKey, setStoreSecretKey] = useState(true);
+  // 許可の状態は、それが分かった URL と一緒に持つ（URL を変えたら前の表示を使わない）。
+  const [host, setHost] = useState<{ origin: string; state: "granted" | "denied" } | null>(null);
   const origin = normalizeServerUrl(serverUrl);
+  const hostState = origin !== null && host?.origin === origin ? host.state : "unknown";
   const sameAccount = view.secretKeyStored && origin === view.serverUrl && email.trim().toLowerCase() === view.email?.toLowerCase();
+
+  // 入力したサーバを、もう許可してあるかを示す（求めはしない）。
+  useEffect(() => {
+    if (!origin) return;
+    let active = true;
+    props.bridge.hasHost(origin).then(
+      (granted) => {
+        if (!active) return;
+        // 遅れて届いた「無い」で、同じ URL の「許可済み」（または断られた表示）を消さない。
+        setHost((prev) => (granted ? { origin, state: "granted" } : prev?.origin === origin ? prev : null));
+      },
+      () => {
+        if (active) setHost((prev) => (prev?.origin === origin ? prev : null));
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [origin, props.bridge]);
+
+  // サーバとの通信の許可だけを求める（ログインもしないし、鍵も読まない）。
+  const allowHost = async () => {
+    if (!origin) return;
+    const granted = await props.bridge.requestHost(origin).catch(() => false);
+    setHost({ origin, state: granted ? "granted" : "denied" });
+  };
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -417,6 +448,14 @@ function LoginForm(props: {
         <input className={input} spellCheck={false} value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} autoComplete="url" required />
       </Field>
       {serverUrl !== "" && !origin && <p className="mb-2 text-xs text-red-800">https の URL を入力してください（http は localhost だけ）。</p>}
+      <div className="mb-3 flex items-center gap-2 text-sm">
+        <button type="button" className={subtle} disabled={props.busy || !origin || hostState === "granted"} onClick={() => void allowHost()}>
+          このサーバを許可
+        </button>
+        <span role="status" className={hostState === "denied" ? "text-red-800" : "text-gray-600"}>
+          {hostState === "granted" ? "許可済み" : hostState === "denied" ? "許可されませんでした" : ""}
+        </span>
+      </div>
       <Field label="メールアドレス">
         <input className={input} spellCheck={false} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" required />
       </Field>

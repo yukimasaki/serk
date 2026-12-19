@@ -42,6 +42,7 @@ function bridge(responses: (req: Request) => Response): Bridge & { sent: Request
       hosts.push(origin);
       return true;
     }),
+    hasHost: vi.fn(async () => false),
     activeTab: vi.fn(async () => 7),
     close: vi.fn(),
   };
@@ -107,6 +108,66 @@ describe("App", () => {
     expect(b.sent.find((r) => r.type === "login")).toMatchObject({ serverUrl: "https://serk.example.com", reselect: true });
     // 高機密の Vault を選ばないよう示す。
     expect(screen.getByText(/ログイン情報の Vault だけを選択/)).toBeInTheDocument();
+  });
+
+  it("サーバを許可する操作は、通信の許可だけを求め、ログインのメッセージを送らない", async () => {
+    const b = bridge(() => ({ ok: true, view: view({}) }));
+    render(<App bridge={b} />);
+    fireEvent.change(await screen.findByLabelText("サーバの URL"), { target: { value: "https://serk.example.com/x" } });
+    fireEvent.click(screen.getByRole("button", { name: "このサーバを許可" }));
+    await waitFor(() => expect(b.hosts).toEqual(["https://serk.example.com"]));
+    // service worker へは、開いたときの状態の要求だけ。ログインはしない。
+    expect(b.sent).toEqual([{ type: "getState" }]);
+    expect(await screen.findByText("許可済み")).toBeInTheDocument();
+  });
+
+  it("すでに許可済みなら、許可済みと示す", async () => {
+    const b = bridge(() => ({ ok: true, view: view({}) }));
+    b.hasHost = vi.fn(async () => true);
+    render(<App bridge={b} />);
+    // URL が未入力（https:// だけ）のあいだは押せない。
+    expect(await screen.findByRole("button", { name: "このサーバを許可" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("サーバの URL"), { target: { value: "https://serk.example.com" } });
+    expect(await screen.findByText("許可済み")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "このサーバを許可" })).toBeDisabled();
+    expect(b.hosts).toEqual([]);
+  });
+
+  it("許可されなかったら、そのことを示す", async () => {
+    const b = bridge(() => ({ ok: true, view: view({}) }));
+    b.requestHost = vi.fn(async () => false);
+    render(<App bridge={b} />);
+    fireEvent.change(await screen.findByLabelText("サーバの URL"), { target: { value: "https://serk.example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "このサーバを許可" }));
+    expect(await screen.findByText("許可されませんでした")).toBeInTheDocument();
+  });
+
+  it("遅れて届いた未許可の応答で、同じ URL の許可済みの表示を消さない", async () => {
+    let resolveHost!: (granted: boolean) => void;
+    const answer = new Promise<boolean>((r) => (resolveHost = r));
+    const b = bridge(() => ({ ok: true, view: view({}) }));
+    b.hasHost = vi.fn(() => answer);
+    render(<App bridge={b} />);
+    fireEvent.change(await screen.findByLabelText("サーバの URL"), { target: { value: "https://serk.example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "このサーバを許可" }));
+    expect(await screen.findByText("許可済み")).toBeInTheDocument();
+    // 許可を求める前の「無い」の応答が、許可のあとに届く。
+    resolveHost(false);
+    await answer;
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByText("許可済み")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "このサーバを許可" })).toBeDisabled();
+  });
+
+  it("許可したあとに URL を変えたら、前のサーバの表示を消す", async () => {
+    const b = bridge(() => ({ ok: true, view: view({}) }));
+    render(<App bridge={b} />);
+    fireEvent.change(await screen.findByLabelText("サーバの URL"), { target: { value: "https://serk.example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "このサーバを許可" }));
+    expect(await screen.findByText("許可済み")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("サーバの URL"), { target: { value: "https://other.example.com" } });
+    expect(screen.queryByText("許可済み")).toBeNull();
+    expect(screen.getByRole("button", { name: "このサーバを許可" })).toBeEnabled();
   });
 
   it("2 段階認証の承認を待つあいだ、コードを出し、承認の画面を開き直せ、復旧コードでも通れる", async () => {
@@ -279,6 +340,7 @@ describe("App", () => {
         return { ok: true as const, view: locked };
       }),
       requestHost: vi.fn(async () => true),
+      hasHost: vi.fn(async () => false),
       activeTab: vi.fn(async () => 7),
       close: vi.fn(),
     };
@@ -309,6 +371,7 @@ describe("App", () => {
         return { ok: true as const, view: unlocking ? view({ status: "unlocked", agent: "connected" }) : locked };
       }),
       requestHost: vi.fn(async () => true),
+      hasHost: vi.fn(async () => false),
       activeTab: vi.fn(async () => 7),
       close: vi.fn(),
     };
@@ -335,6 +398,7 @@ describe("App", () => {
           : { ok: true as const, view: view({ status: "unlocked", agent: "connected" }) };
       }),
       requestHost: vi.fn(async () => true),
+      hasHost: vi.fn(async () => false),
       activeTab: vi.fn(async () => 7),
       close: vi.fn(),
     };

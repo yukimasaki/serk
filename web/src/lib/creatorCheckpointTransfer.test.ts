@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { webuiPairingTransport } from "./creatorCheckpointTransfer";
+import { ExtensionHostPermissionError, webuiPairingTransport } from "./creatorCheckpointTransfer";
 
 const requestId = "A".repeat(22);
 const commitment = "C".repeat(43);
@@ -45,6 +45,12 @@ describe("ペアリングの要求の受け渡し", () => {
     stubSend(async () => ({ ok: false, error: { message: "このサーバを Chrome 拡張に登録してください。" } }));
     await expect(webuiPairingTransport().commit(requestId, commitment))
       .rejects.toThrow("このサーバを Chrome 拡張に登録してください。");
+  });
+
+  it("通信の許可が無いときは、見分けられるエラーで返す", async () => {
+    stubSend(async () => ({ ok: false, error: { message: "このサーバを Chrome 拡張に登録してください。" } }));
+    await expect(webuiPairingTransport().commit(requestId, commitment))
+      .rejects.toBeInstanceOf(ExtensionHostPermissionError);
   });
 
   it("成功したら result を返す", async () => {

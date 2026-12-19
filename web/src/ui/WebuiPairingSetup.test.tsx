@@ -200,6 +200,17 @@ describe("ペアリングの画面", () => {
     expect(sent.filter((m) => m.type === "pair_cancel")).toHaveLength(1);
   });
 
+  it("拡張にサーバの許可が無いときは、拡張で許可する操作を示し、開始の前に戻す", async () => {
+    stubChrome({ commit: { ok: false, error: { message: "このサーバを Chrome 拡張に登録してください。" } } });
+    const session = fakeSession();
+    await open(session, false);
+    expect(await screen.findByText("Chrome 拡張のアイコンを開き、ログイン画面で［このサーバを許可］を押してください。")).toBeInTheDocument();
+    // やり直せるよう、［登録を開始］が残る。
+    expect(screen.getByRole("button", { name: "登録を開始" })).toBeInTheDocument();
+    expect(session.clearWebuiPairing).toHaveBeenCalled();
+    expect(session.saveLocalPairing).not.toHaveBeenCalled();
+  });
+
   it("承認の画面で拒否されたら、保存せずに取り消しを送る", async () => {
     const sent = stubChrome({ reveal: { ok: false, error: { message: "denied" } } });
     const session = fakeSession();

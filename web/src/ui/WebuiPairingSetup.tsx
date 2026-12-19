@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/m3e/button";
 import { ApiClient } from "../api/client";
-import { webuiPairingTransport } from "../lib/creatorCheckpointTransfer";
+import { ExtensionHostPermissionError, webuiPairingTransport } from "../lib/creatorCheckpointTransfer";
 import { fromBase64Url } from "../lib/encoding";
 import { codeOptions, formattedCode } from "../lib/pairingCode";
 import { PasskeyCancelledError } from "../lib/webauthn";
@@ -81,9 +81,22 @@ export function WebuiPairingSetup({ requestId, servicePublic, replace }: {
   }, [session, transport, requestId]);
 
   const fail = useCallback((err: unknown) => {
+    if (err instanceof ExtensionHostPermissionError) {
+      // 許可が無いだけなので、途中の状態を捨てて、開始の前に戻す（許可してからやり直せる）。
+      session?.clearWebuiPairing();
+      // サービスの側に途中の登録が残っていれば取り消す（許可が無ければ届かないだけ）。
+      if (begun.current) void transport.cancel(requestId).catch(() => undefined);
+      begun.current = false;
+      setOptions([]);
+      setCode(null);
+      setSealed(null);
+      setPhase("ready");
+      setError("Chrome 拡張のアイコンを開き、ログイン画面で［このサーバを許可］を押してください。");
+      return;
+    }
     const detail = err instanceof Error ? err.message : "";
     stop("failed", `登録できませんでした。もう一度エージェントに頼んでください。${detail ? `（${detail}）` : ""}`);
-  }, [stop]);
+  }, [session, stop, transport, requestId]);
 
   // ロックされたら、途中の状態を捨てて終わる。
   useEffect(() => {
