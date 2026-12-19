@@ -6753,4 +6753,246 @@ mod tests {
             assert_eq!(code(&f.call(&line)), "unsupported", "{line}");
         }
     }
+
+    // ---------------------------------------------------------------------
+    // ペアリングのやり直しの番号と `--replace`（ADR 0020）
+    // ---------------------------------------------------------------------
+
+    use crate::key_records::FIRST_PAIRING_NUMBER;
+    use serk_core::local_transfer::PairingKey;
+
+    /// 今の `local_pair`（コードを打つ形）の 1 行。
+    fn local_pair_line(tag: &str, pairing: &PairingKey, replace: bool) -> String {
+        json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": PAIR_ORIGIN,
+            "transfer_account_id": PAIR_ACCOUNT, "transfer_account_tag": tag,
+            "material": B64.encode(pairing.as_bytes()),
+            "replace_web_pairing": replace,
+        })
+        .to_string()
+    }
+
+    /// やり直しの番号の組の名前（origin とアカウント ID の組）。
+    fn pair_scope(origin: &str, account_id: &str) -> String {
+        serk_core::local_transfer::pairing_slot(origin, account_id).unwrap()
+    }
+
+    /// やり直しで無効になる、別の識別子のタグ（12 桁の小文字の 16 進数）。
+    const OTHER_TAG: &str = "ffffffffffff";
+
+    #[test]
+    fn pairing_replace_bumps_number_and_invalidates_other_tags() {
+        let f = Signed::new();
+        let (_, account_id) = web_pair(&f);
+        let other = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(OTHER_TAG, &other, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let scope = pair_scope(PAIR_ORIGIN, &account_id);
+        let replacement = PairingKey::generate().unwrap();
+        let logged = f.mock.st().pair_log.len();
+        let v = f.approved(
+            &local_pair_line(DEP_TAG, &replacement, true),
+            key(),
+            CHOICE_ONCE,
+        );
+        assert_eq!(v["ok"], true, "{v}");
+        {
+            let st = f.mock.st();
+            assert_eq!(st.pairing_numbers.current(&scope), FIRST_PAIRING_NUMBER + 1);
+            // 番号を上げて保存してから、ペアリングの鍵を保存する（途中で止まっても古い鍵は使えない）
+            let log = &st.pair_log[logged..];
+            let numbers = log.iter().position(|s| *s == "numbers").unwrap();
+            let pairing = log.iter().position(|s| *s == "pairing").unwrap();
+            assert!(numbers < pairing, "{log:?}");
+        }
+        // 番号の違うペアリングは無いものとして扱うので、replace なしで始められる
+        let v = f.send(&pair_begin_line(PAIR_ORIGIN, &account_id, OTHER_TAG, false));
+        assert_eq!(v["ok"], true, "{v}");
+        // 新しく預けた記録には、上げた番号が入る
+        f.unlock();
+        let v = web_deposit(&f, &replacement, &account_id, "dev", 1, 1, 42);
+        assert_eq!(v["result"]["stored"], true, "{v}");
+        let records = open_records(&f);
+        assert_eq!(
+            records.records[&deposit_key_id("dev", 1, 1)].pairing_number,
+            FIRST_PAIRING_NUMBER + 1
+        );
+    }
+
+    #[test]
+    fn pairing_replace_via_pair_reveal_shows_other_count_and_bumps_number() {
+        let f = Signed::new();
+        let pairing = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &pairing, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let other = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(OTHER_TAG, &other, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, true);
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let challenge = f.challenge(&line);
+        let request = request_of(&challenge);
+        let body = request["prompt"]["body"].as_str().unwrap();
+        assert!(
+            body.contains("登録済みのブラウザ（ほか 1 件）との接続をすべて解除します"),
+            "{body}"
+        );
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["paired"], true, "{v}");
+        let scope = pair_scope(PAIR_ORIGIN, PAIR_ACCOUNT);
+        let st = f.mock.st();
+        assert_eq!(st.pairing_numbers.current(&scope), FIRST_PAIRING_NUMBER + 1);
+        assert!(
+            !st.pairing_numbers
+                .is_current(&scope, &format!("{scope}-{OTHER_TAG}"))
+        );
+    }
+
+    #[test]
+    fn pairing_replace_works_while_locked_and_advances_generation_when_unlocked() {
+        let f = Signed::new();
+        let first = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &first, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        // ロック中でも、番号を上げて登録し直せる（アンロック鍵で封印しない）
+        let second = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &second, true),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        f.unlock();
+        let now = *f.now.lock().unwrap();
+        let before = {
+            let mut core = f.svc.core();
+            core.generation(now).unwrap()
+        };
+        let third = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(&local_pair_line(PAIR_TAG, &third, true), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let after = {
+            let mut core = f.svc.core();
+            core.generation(now).unwrap()
+        };
+        // 解錠中なら、やり直しで世代が進む（拡張に渡した鍵を無効にする）
+        assert!(after > before, "generation {before} -> {after}");
+    }
+
+    #[test]
+    fn pairing_replace_failing_after_number_bump_keeps_old_pair_invalid() {
+        let f = Signed::new();
+        let original = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &original, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        f.mock.st().fail_pairing_save = true;
+        let replacement = PairingKey::generate().unwrap();
+        let v = f.approved(
+            &local_pair_line(PAIR_TAG, &replacement, true),
+            key(),
+            CHOICE_ONCE,
+        );
+        assert_ne!(v["ok"], true, "{v}");
+        f.mock.st().fail_pairing_save = false;
+        let scope = pair_scope(PAIR_ORIGIN, PAIR_ACCOUNT);
+        let slot = format!("{scope}-{PAIR_TAG}");
+        {
+            let st = f.mock.st();
+            assert_eq!(st.pairing_numbers.registered(&slot), FIRST_PAIRING_NUMBER);
+            assert_eq!(st.pairing_numbers.current(&scope), FIRST_PAIRING_NUMBER + 1);
+        }
+        // 番号を上げたままなので、元のペアリングは無いものとして扱われる
+        let v = f.send(&pair_begin_line(PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false));
+        assert_eq!(v["ok"], true, "{v}");
+    }
+
+    #[test]
+    fn pairing_fails_when_numbers_file_cannot_be_read() {
+        let f = Signed::new();
+        let pairing = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &pairing, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        f.mock.st().fail_numbers_load = true;
+        // 読めない番号のファイルを、最初の番号とみなさない
+        let other = PairingKey::generate().unwrap();
+        let v = f.approved(
+            &local_pair_line(PAIR_TAG, &other, false),
+            key(),
+            CHOICE_ONCE,
+        );
+        assert_ne!(v["ok"], true, "{v}");
+        let v = f.send(&pair_begin_line(PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false));
+        assert_ne!(v["ok"], true, "{v}");
+    }
+
+    #[test]
+    fn pairing_replace_prompt_for_local_pair_shows_other_count() {
+        let f = Signed::new();
+        let first = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &first, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let second = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(OTHER_TAG, &second, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let replacement = PairingKey::generate().unwrap();
+        let challenge = f.challenge(&local_pair_line(PAIR_TAG, &replacement, true));
+        let request = request_of(&challenge);
+        let body = request["prompt"]["body"].as_str().unwrap();
+        assert!(
+            body.contains("登録済みのブラウザ（ほか 1 件）との接続をすべて解除します"),
+            "{body}"
+        );
+    }
 }
