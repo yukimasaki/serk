@@ -72,6 +72,8 @@ pub enum ExtensionRequest {
         recipient: String,
         request_nonce: String,
         vaults: Vec<ExtensionVaultRef>,
+        /// 形 2（ADR 0014 の 9-2）で求める Vault の ID 一覧。承認の署名の対象（`vaults`）には入れない。
+        v2_vault_ids: Vec<String>,
     },
     /// WebUI の確認値の受取要求（Vault Key の預託には使えない）。
     CheckpointOffer { origin: String, request_id: String },
@@ -111,6 +113,8 @@ struct RawRequest {
     #[serde(default)]
     vaults: Option<Vec<ExtensionVaultRef>>,
     #[serde(default)]
+    v2_vault_ids: Option<Vec<String>>,
+    #[serde(default)]
     checkpoint_request_id: Option<String>,
     #[serde(default)]
     checkpoint_reply: Option<serk_core::local_transfer::Reply>,
@@ -132,7 +136,10 @@ struct RawRequest {
 pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
     let r: RawRequest =
         serde_json::from_slice(body).map_err(|_| "拡張からのメッセージを解釈できません")?;
-    let unlock_fields = r.recipient.is_some() || r.request_nonce.is_some() || r.vaults.is_some();
+    let unlock_fields = r.recipient.is_some()
+        || r.request_nonce.is_some()
+        || r.vaults.is_some()
+        || r.v2_vault_ids.is_some();
     let checkpoint_fields = r.checkpoint_request_id.is_some()
         || r.checkpoint_reply.is_some()
         || r.checkpoint_origin.is_some();
@@ -209,6 +216,7 @@ pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
                 .filter(|n| n.len() == EXTENSION_NONCE_HEX_LEN)
                 .ok_or("request_nonce の形が違います")?,
             vaults: r.vaults.ok_or("vaults がありません")?,
+            v2_vault_ids: r.v2_vault_ids.unwrap_or_default(),
         },
         _ => return Err("知らない種類の要求です".into()),
     };
@@ -261,14 +269,22 @@ pub fn agent_line(req: &ExtensionRequest, id: u64) -> Vec<u8> {
             recipient,
             request_nonce,
             vaults,
-        } => json!({
-            "v": v,
-            "id": id,
-            "cmd": "extension_unlock",
-            "recipient": recipient,
-            "request_nonce": request_nonce,
-            "vaults": vaults,
-        }),
+            v2_vault_ids,
+        } => {
+            let mut line = json!({
+                "v": v,
+                "id": id,
+                "cmd": "extension_unlock",
+                "recipient": recipient,
+                "request_nonce": request_nonce,
+                "vaults": vaults,
+            });
+            // 形 1 の JSON と完全一致させるため、空のときは付けない。
+            if !v2_vault_ids.is_empty() {
+                line["v2_vault_ids"] = json!(v2_vault_ids);
+            }
+            line
+        }
     };
     body.to_string().into_bytes()
 }
@@ -350,6 +366,9 @@ pub struct AgentStatus {
     pub unlock_generation: Option<u64>,
     pub policy_version: u64,
     pub extension_vaults: Vec<String>,
+    /// 常駐サービスが対応している受け渡しの形（`1` / `2`）。古いサービスが省いたときは空（形 1 のみとみなす）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfer_formats: Vec<u32>,
 }
 
 impl AgentStatus {
@@ -510,6 +529,7 @@ mod tests {
                 generation: 1,
                 key_epoch: 2,
             }],
+            v2_vault_ids: vec![],
         };
         let line = agent_line(&req, 6);
         // サービスがそのまま解釈できる
@@ -556,6 +576,40 @@ mod tests {
                 (_, other) => panic!("unexpected {other:?}"),
             }
         }
+    }
+
+    /// 形 2 の指定が無い要求では、ホストは形 1 のままの JSON をサービスに送る（ADR 0014 の 9-2）。
+    #[test]
+    fn unlock_request_without_v2_vault_ids_keeps_v1_agent_line() {
+        let body = br#"{"id":6,"type":"unlock","recipient":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{"vault_id":"w","generation":1,"key_epoch":2}]}"#;
+        let (id, req) = parse_request(body).unwrap();
+        let line: Value = serde_json::from_slice(&agent_line(&req, id)).unwrap();
+        assert_eq!(
+            line,
+            json!({
+                "v": SERVICE_PROTOCOL_VERSION,
+                "id": 6,
+                "cmd": "extension_unlock",
+                "recipient": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "request_nonce": "00112233445566778899aabbccddeeff",
+                "vaults": [{"vault_id": "w", "generation": 1, "key_epoch": 2}],
+            })
+        );
+        assert!(line.get("v2_vault_ids").is_none());
+    }
+
+    /// 形 2 で求める Vault は別のフィールドで送り、承認の署名の対象（`vaults`）は変えない（ADR 0014 の 9-2）。
+    #[test]
+    fn unlock_request_with_v2_vault_ids_forwards_separate_field() {
+        let body = br#"{"id":7,"type":"unlock","recipient":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{"vault_id":"w","generation":1,"key_epoch":2}],"v2_vault_ids":["vault-c"]}"#;
+        let (id, req) = parse_request(body).unwrap();
+        let line: Value = serde_json::from_slice(&agent_line(&req, id)).unwrap();
+        assert_eq!(line["v2_vault_ids"], json!(["vault-c"]));
+        // 承認の署名の対象は形 1 のまま（形 2 の Vault を vaults に混ぜない）。
+        assert_eq!(
+            line["vaults"],
+            json!([{"vault_id": "w", "generation": 1, "key_epoch": 2}])
+        );
     }
 
     #[test]
@@ -659,6 +713,35 @@ mod tests {
             AgentStatus::from_reply(br#"{"v":2,"ok":false,"error":{"code":"not_enrolled"}}"#)
                 .is_none()
         );
+    }
+
+    /// 受け渡しの形は状態として写し、古いサービスが省いた応答では空にする（ADR 0014 の 9-2 の「版の組み合わせ」）。
+    #[test]
+    fn status_preserves_transfer_formats_and_defaults_empty() {
+        let status = |result: Value| {
+            AgentStatus::from_reply(
+                json!({"v": 2, "id": 1, "ok": true, "result": result})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap()
+        };
+        let with_formats = status(json!({
+            "locked": false, "lock_epoch": 1, "unlock_generation": 2,
+            "policy_version": 3, "extension_vaults": ["w"], "transfer_formats": [1, 2],
+        }));
+        assert_eq!(with_formats.transfer_formats, vec![1, 2]);
+        // このフィールドを知らない古いサービス（形 1 だけ）の応答
+        let without_formats = status(json!({
+            "locked": false, "lock_epoch": 1, "unlock_generation": 2,
+            "policy_version": 3, "extension_vaults": ["w"],
+        }));
+        assert!(without_formats.transfer_formats.is_empty());
+        // 変化の判定にも含まれる（形だけが変わったときも知らせる）
+        let mut t = StatusTracker::default();
+        assert!(t.observe(without_formats).is_some());
+        assert!(t.observe(with_formats.clone()).is_some());
+        assert!(t.observe(with_formats).is_none());
     }
 
     /// MSI が置くマニフェスト（`installer/native-messaging/serk-native-host.json`）が、ホストの名前・
