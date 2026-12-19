@@ -25,7 +25,7 @@ use webauthn_authenticator_rs::WebauthnAuthenticator as _;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse, Url};
 
-const EXTENSION_ID: &str = "abcdefghijklmnopabcdefghijklmnop";
+const EXTENSION_ID: &str = Settings::DEFAULT_EXTENSION_ID;
 const AK_ID: &str = "0123456789abcdef0123456789abcdef";
 const PRF_WRAP: &str =
     "v1:xchacha20poly1305:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA";
@@ -903,4 +903,42 @@ async fn an_issued_request_cannot_be_reissued_and_reports_recovery_use() {
     let again = poll(&app, &pending).await;
     assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.raw);
     assert_eq!(again.body["error"], "already_issued");
+}
+
+/// serk の拡張として知らない ID の要求は断る（ADR 0014 の 9-5 の 27）。
+#[tokio::test]
+async fn unknown_extension_id_is_refused() {
+    let app = app().await;
+    // 文字としては正しいが、許可の一覧に無い ID。
+    let unknown = "ponmlkjihgfedcbaponmlkjihgfedcba";
+
+    // 新しい拡張のログイン。
+    let res = anon(
+        &app,
+        START,
+        json!({
+            "email": "unknown@example.com",
+            "device_name": "extension",
+            "extension_id": unknown,
+            "vault_ids": ["vault-a"],
+        }),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    assert_eq!(res.body["error"], "unknown_extension_id");
+
+    // 範囲の変更（拡張用のセッションが要る）。
+    let (_owner, web, _key, _credential) = account_with_passkey(&app, "unknown@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let ext_token = ext["access_token"].as_str().unwrap();
+    let res = app
+        .post(
+            SCOPE_CHANGE,
+            ext_token,
+            json!({ "extension_id": unknown, "vault_ids": ["vault-a"] }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    assert_eq!(res.body["error"], "unknown_extension_id");
 }

@@ -79,6 +79,8 @@ impl Config {
     ///   `http://localhost:<ポート>` にし、TLS 終端プロキシの背後ではパスキーを使えなくする
     /// - `SERK_WEBAUTHN_RP_ID`：パスキーの RP ID（任意）。既定は `SERK_PUBLIC_URL` のホスト名。
     ///   親のドメイン（`example.com`）を指定できる
+    /// - `SERK_ALLOWED_EXTENSION_IDS`：承認を受け付ける拡張の ID（カンマ区切り）。既定は serk の
+    ///   拡張の ID（`hnfmbjiopnedcjldcldgicgjefldoilo`）
     pub fn from_env() -> anyhow::Result<Self> {
         // UTF-8 として読めない値は、未設定とみなさず、不正な値として起動を断る
         // （`SERK_SIGNUPS_ALLOWED` が読めずに、登録を開いたまま起動しないように）。
@@ -176,6 +178,18 @@ impl Config {
             settings.public_vault_wrap = parse_bool(&value).with_context(|| {
                 format!("SERK_PUBLIC_VAULT_WRAP の値が不正です（true か false）: {value}")
             })?;
+        }
+        if let Some(value) = get("SERK_ALLOWED_EXTENSION_IDS") {
+            let ids: Vec<String> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect();
+            // 未設定・空なら既定（serk の拡張の ID）のまま。
+            if !ids.is_empty() {
+                settings.allowed_extension_ids = ids;
+            }
         }
         if let Some(target) = get("SERK_KDF_TARGET").filter(|v| !v.trim().is_empty()) {
             settings.kdf_target = Some(parse_cost(&target).with_context(|| {
@@ -409,6 +423,10 @@ pub struct Settings {
     pub page_max_bytes: usize,
     /// パスキーの RP の設定（ADR 0015 の 2-1）。`None` ならパスキーを登録できない。
     pub webauthn: Option<WebauthnSettings>,
+    /// 承認を受け付ける拡張の ID（`SERK_ALLOWED_EXTENSION_IDS`、カンマ区切り）。既定は serk の
+    /// 拡張の ID（[`Settings::DEFAULT_EXTENSION_ID`]）。知らない ID の要求は 400 `unknown_extension_id` で断る
+    /// （ADR 0014 の 9-5 の 27）。申告を裏付ける手段が無いので、取り違えを早く断るためで、守りには数えない。
+    pub allowed_extension_ids: Vec<String>,
     /// 2 つ目の要素（パスキー・復旧コード）の失敗を、アカウントごとに数える上限（ADR 0015 の 4）。
     pub second_factor_max_failures: u32,
     /// 上の上限を超えたときに断る時間。
@@ -493,6 +511,7 @@ impl Default for Settings {
             public_vault_wrap: false,
             passkey_unlock: false,
             webauthn: None,
+            allowed_extension_ids: vec![Self::DEFAULT_EXTENSION_ID.to_owned()],
             second_factor_max_failures: 10,
             second_factor_lockout: Duration::from_secs(15 * 60),
             step_up_window: Duration::from_secs(5 * 60),
@@ -525,6 +544,10 @@ const TEST_COST_MIN: KdfCost = KdfCost {
 };
 
 impl Settings {
+    /// 既定で承認を受け付ける拡張の ID（Chrome の拡張）。`extension/wxt.config.ts` の `key` で
+    /// この ID に固定している（ADR 0014 の 6）。
+    pub const DEFAULT_EXTENSION_ID: &str = "hnfmbjiopnedcjldcldgicgjefldoilo";
+
     /// 送り元ごとの制限（#190）。
     pub fn source_limits(&self) -> crate::source::SourceLimits {
         crate::source::SourceLimits {
@@ -577,6 +600,7 @@ impl Settings {
                 ..MASTER_COST_RANGE
             },
             webauthn: Some(WebauthnSettings::for_tests()),
+            allowed_extension_ids: vec![Self::DEFAULT_EXTENSION_ID.to_owned()],
             ..Self::default()
         }
     }
@@ -704,6 +728,31 @@ mod tests {
                 "{key}={bad}"
             );
         }
+    }
+
+    #[test]
+    fn reads_allowed_extension_ids() {
+        let config = Config::from_lookup(lookup(&[])).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            config.settings.allowed_extension_ids,
+            vec![Settings::DEFAULT_EXTENSION_ID.to_owned()]
+        );
+        let config = Config::from_lookup(lookup(&[(
+            "SERK_ALLOWED_EXTENSION_IDS",
+            " hnfmbjiopnedcjldcldgicgjefldoilo , abc ,, ",
+        )]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            config.settings.allowed_extension_ids,
+            vec![Settings::DEFAULT_EXTENSION_ID.to_owned(), "abc".to_owned()]
+        );
+        // 空なら既定のまま。
+        let config = Config::from_lookup(lookup(&[("SERK_ALLOWED_EXTENSION_IDS", " , ")]))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            config.settings.allowed_extension_ids,
+            vec![Settings::DEFAULT_EXTENSION_ID.to_owned()]
+        );
     }
 
     #[test]
