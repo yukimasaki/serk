@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createCipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, ApiError, type CreatorRegistry } from "@web/api/client";
 import { FakeServer } from "@web/test/fakeServer";
@@ -8,16 +8,20 @@ import { addPublicVaultWrap } from "@web/test/publicVault";
 import { FakeArea, fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { loginPayload, seedAccount, type Seeded } from "../test/seed";
 import { FakeAgent, type FakeAgentState } from "../test/fakeAgent";
-import { jsonBytes } from "@web/lib/encoding";
+import { fromBase64Url, jsonBytes, toBase64Url } from "@web/lib/encoding";
+import type { AgentV2Meta } from "./agentLink";
 import {
   APPROVAL_EXPIRED,
   APPROVAL_INTERRUPTED,
+  ACCOUNT_MISMATCH,
   AGENT_DISCONNECTED,
+  AGENT_UPDATE_REQUIRED,
   AGENT_HELLO_ONLY,
   AGENT_KEY_STALE,
   AGENT_SLOW,
   AGENT_POLICY_CHANGED,
   Controller,
+  CREATOR_PIN_REREGISTER,
   FORGET_CHANGED_FAILED,
   LOCKED_AGENT,
   KEY_ROTATED,
@@ -28,6 +32,7 @@ import {
   ROLLBACK,
   SELECTING_TIMEOUT_MS,
   SESSION_EXPIRED,
+  VAULT_KEY_REWRAP,
   WRONG_PASSWORD,
   recoveryNotice,
   revokedNotice,
@@ -921,6 +926,199 @@ describe("候補と入力（ADR 0014 の 4）", () => {
   });
 });
 
+// ---- 形 2（ADR 0014 の 9-2）の包みをテストで作る ----
+//
+// `serk-core` の `transfer::wrap_for_recipient_v2` と同じ手順（X25519 + HKDF-SHA256 + XChaCha20-Poly1305）。
+// Node には XChaCha20 が無いので、HChaCha20 で鍵を導いてから ChaCha20-Poly1305（IETF）で暗号化する
+// （`fakeAgent.ts` の形 1 と同じ）。
+
+const PREFIX_V2 = "v2:x25519-xchacha20poly1305:";
+const AAD_DOMAIN_V2 = new TextEncoder().encode("serk/v2/extension-key-transfer\0");
+const HKDF_INFO_V2 = new TextEncoder().encode("serk/v2/extension-key-transfer/key");
+const PKCS8_X25519 = Buffer.from("302e020100300506032b656e04220420", "hex");
+const SPKI_X25519 = Buffer.from("302a300506032b656e032100", "hex");
+
+function be64(n: number): Buffer {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64BE(BigInt(n));
+  return b;
+}
+
+function lengthPrefixed(s: string): Buffer {
+  const bytes = Buffer.from(s);
+  return Buffer.concat([be64(bytes.length), bytes]);
+}
+
+function rotl(v: number, c: number): number {
+  return ((v << c) | (v >>> (32 - c))) >>> 0;
+}
+
+function hchacha20(key: Uint8Array, nonce16: Uint8Array): Uint8Array {
+  const s = new Uint32Array(16);
+  s.set([0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
+  const k = new DataView(key.buffer, key.byteOffset, 32);
+  const n = new DataView(nonce16.buffer, nonce16.byteOffset, 16);
+  for (let i = 0; i < 8; i++) s[4 + i] = k.getUint32(i * 4, true);
+  for (let i = 0; i < 4; i++) s[12 + i] = n.getUint32(i * 4, true);
+  const qr = (a: number, b: number, c: number, d: number) => {
+    s[a] = (s[a]! + s[b]!) >>> 0;
+    s[d] = rotl(s[d]! ^ s[a]!, 16);
+    s[c] = (s[c]! + s[d]!) >>> 0;
+    s[b] = rotl(s[b]! ^ s[c]!, 12);
+    s[a] = (s[a]! + s[b]!) >>> 0;
+    s[d] = rotl(s[d]! ^ s[a]!, 8);
+    s[c] = (s[c]! + s[d]!) >>> 0;
+    s[b] = rotl(s[b]! ^ s[c]!, 7);
+  };
+  for (let i = 0; i < 10; i++) {
+    qr(0, 4, 8, 12);
+    qr(1, 5, 9, 13);
+    qr(2, 6, 10, 14);
+    qr(3, 7, 11, 15);
+    qr(0, 5, 10, 15);
+    qr(1, 6, 11, 12);
+    qr(2, 7, 8, 13);
+    qr(3, 4, 9, 14);
+  }
+  const out = new Uint8Array(32);
+  const o = new DataView(out.buffer);
+  [0, 1, 2, 3, 12, 13, 14, 15].forEach((w, i) => o.setUint32(i * 4, s[w]!, true));
+  return out;
+}
+
+function sealXChaCha(key: Uint8Array, nonce24: Uint8Array, msg: Uint8Array, aad: Uint8Array): Uint8Array {
+  const sub = hchacha20(key, nonce24.subarray(0, 16));
+  const n12 = new Uint8Array(12);
+  n12.set(nonce24.subarray(16), 4);
+  const c = createCipheriv("chacha20-poly1305", sub, n12, { authTagLength: 16 });
+  c.setAAD(aad, { plaintextLength: msg.length });
+  return Buffer.concat([c.update(msg), c.final(), c.getAuthTag()]);
+}
+
+type V2Binding = {
+  vaultId: string;
+  generation: number;
+  keyEpoch: number;
+  requestNonce: string;
+  origin: string;
+  accountId: string;
+  accountKeyId: string;
+  recipientKeyId: string;
+  recipientKeyEpoch: number;
+  signingKeyId: string;
+  wrappedKeySha256: Uint8Array;
+  registryVersion: number;
+  registryDigest: Uint8Array;
+};
+
+function wrapV2(recipient: Uint8Array, key: Uint8Array, b: V2Binding): string {
+  const priv = createPrivateKey({ key: Buffer.concat([PKCS8_X25519, randomBytes(32)]), format: "der", type: "pkcs8" });
+  const senderPub = new Uint8Array(createPublicKey(priv).export({ format: "der", type: "spki" }).subarray(-32));
+  const pub = createPublicKey({ key: Buffer.concat([SPKI_X25519, recipient]), format: "der", type: "spki" });
+  const shared = diffieHellman({ privateKey: priv, publicKey: pub });
+  const k = new Uint8Array(hkdfSync("sha256", shared, Buffer.concat([senderPub, recipient]), HKDF_INFO_V2, 32));
+  const nonce = randomBytes(24);
+  const aad = Buffer.concat([
+    AAD_DOMAIN_V2,
+    lengthPrefixed(b.vaultId),
+    be64(b.generation),
+    be64(b.keyEpoch),
+    lengthPrefixed(b.requestNonce),
+    lengthPrefixed(b.origin),
+    lengthPrefixed(b.accountId),
+    lengthPrefixed(b.accountKeyId),
+    lengthPrefixed(b.recipientKeyId),
+    be64(b.recipientKeyEpoch),
+    lengthPrefixed(b.signingKeyId),
+    b.wrappedKeySha256,
+    be64(b.registryVersion),
+    b.registryDigest,
+    recipient,
+    senderPub,
+  ]);
+  const ct = sealXChaCha(k, nonce, key, aad);
+  return `${PREFIX_V2}${Buffer.from(senderPub).toString("base64url")}:${nonce.toString("base64url")}:${Buffer.from(ct).toString("base64url")}`;
+}
+
+/** 形 2 の応答の項目（`AgentV2Meta` のキーと、ホストが JSON に書く名前）。 */
+const V2_REPLY_FIELDS: [keyof AgentV2Meta, string][] = [
+  ["origin", "origin"],
+  ["accountId", "account_id"],
+  ["accountKeyId", "account_key_id"],
+  ["recipientKeyId", "recipient_key_id"],
+  ["recipientKeyEpoch", "recipient_key_epoch"],
+  ["signingKeyId", "signing_key_id"],
+  ["wrappedKeySha256", "wrapped_key_sha256"],
+  ["registryVersion", "registry_version"],
+  ["registryDigest", "registry_digest"],
+];
+
+/**
+ * 常駐サービスの形 2 の応答 1 つ分を作る。値はサーバの行と署名鍵の確認値から組み立て、`wrapped` は
+ * 本物と同じ形 2 で包む。`tamper` に項目を渡すと、包みは正しいまま応答の値だけを 1 つ変える
+ * （照合が無ければ開けてしまう応答）。
+ */
+function v2Reply(
+  reply: Record<string, unknown>,
+  vaultKey: Uint8Array,
+  recipient: Uint8Array,
+  requestNonce: string,
+  tamper: keyof AgentV2Meta | null,
+): Record<string, unknown> {
+  const vault = server.vaults.get(reply.vault_id as string)!;
+  const pin = server.creatorCheckpoints.get(EMAIL)!;
+  const meta: AgentV2Meta = {
+    origin: new URL(BASE).origin,
+    accountId: server.user(EMAIL).accountId,
+    accountKeyId: vault.account_key_id!,
+    recipientKeyId: vault.recipient_key_id!,
+    recipientKeyEpoch: vault.recipient_key_generation!,
+    signingKeyId: vault.wrapped_key.split(":")[3]!,
+    wrappedKeySha256: createHash("sha256").update(vault.wrapped_key).digest("base64url"),
+    registryVersion: pin.version,
+    registryDigest: pin.digest,
+  };
+  const wrapped = wrapV2(recipient, vaultKey, {
+    vaultId: reply.vault_id as string,
+    generation: reply.generation as number,
+    keyEpoch: reply.key_epoch as number,
+    requestNonce,
+    origin: meta.origin,
+    accountId: meta.accountId,
+    accountKeyId: meta.accountKeyId,
+    recipientKeyId: meta.recipientKeyId,
+    recipientKeyEpoch: meta.recipientKeyEpoch,
+    signingKeyId: meta.signingKeyId,
+    wrappedKeySha256: fromBase64Url(meta.wrappedKeySha256),
+    registryVersion: meta.registryVersion,
+    registryDigest: fromBase64Url(meta.registryDigest),
+  });
+  const out: Record<string, unknown> = { ...reply, transfer_format: 2, wrapped };
+  for (const [key, field] of V2_REPLY_FIELDS) out[field] = meta[key];
+  if (tamper) {
+    const field = V2_REPLY_FIELDS.find(([key]) => key === tamper)![1];
+    const value = out[field];
+    out[field] = typeof value === "number" ? value + 1 : `${String(value)}x`;
+  }
+  return out;
+}
+
+/** サーバの行を公開鍵ラップに変える（形 2 の照合の材料を作る）。 */
+function makePublicWrap(vaultId: string): void {
+  const vault = server.vaults.get(vaultId)!;
+  vault.key_wrap_kind = "hpke";
+  vault.account_key_id = "a".repeat(32);
+  vault.recipient_key_id = "c".repeat(32);
+  vault.recipient_key_generation = 1;
+  vault.wrapped_key = `v1:creator-signed:ed25519:${"b".repeat(32)}:${"s".repeat(86)}:v1:vault-key:hpke-x25519-hkdf-sha256-chacha20poly1305:0123456789abcdef0123456789abcdef:${"x".repeat(43)}:${"y".repeat(43)}`;
+  server.creatorCheckpoints.set(EMAIL, {
+    account_id: server.user(EMAIL).accountId,
+    account_key_id: vault.account_key_id,
+    version: 1,
+    digest: toBase64Url(randomBytes(32)),
+  });
+}
+
 describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
   const flush = () => new Promise((r) => setTimeout(r, 0));
 
@@ -933,18 +1131,74 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     return agent;
   }
 
+  /**
+   * 形 2（ADR 0014 の 9-2）に対応した常駐サービスとホストのふり。`FakeAgent` の応答を、要求された
+   * Vault だけ形 2 に組み直す。`tamper` に項目を渡すと、応答の値だけを 1 つ変える。
+   */
+  function agentForV2(vaultIds: string[], formats = [1, 2]): FakeAgent & { tamper: keyof AgentV2Meta | null } {
+    const agent = agentFor(vaultIds);
+    const requests = new Map<number, Record<string, unknown>>();
+    let tamper: keyof AgentV2Meta | null = null;
+    platform.connectNative = () => {
+      const port = agent.connect();
+      return {
+        postMessage: (m: unknown) => {
+          const msg = m as Record<string, unknown>;
+          if (msg.type === "unlock" && typeof msg.id === "number") requests.set(msg.id, msg);
+          port.postMessage(m);
+        },
+        onMessage: (listener) =>
+          port.onMessage((m) => {
+            const msg = m as Record<string, unknown>;
+            if (msg.type === "status") {
+              listener({ ...msg, transfer_formats: formats });
+              return;
+            }
+            const req = msg.type === "result" && typeof msg.id === "number" ? requests.get(msg.id) : undefined;
+            const result = msg.result as { vaults?: Record<string, unknown>[] } | undefined;
+            if (msg.ok !== true || !req || !result?.vaults) {
+              listener(m);
+              return;
+            }
+            const v2Ids = (req.v2_vault_ids as string[] | undefined) ?? [];
+            const recipient = new Uint8Array(Buffer.from(req.recipient as string, "base64"));
+            const nonce = req.request_nonce as string;
+            const vaults = result.vaults.map((v) => {
+              const key = agent.keys.get(v.vault_id as string)?.get(v.key_epoch as number);
+              return v2Ids.includes(v.vault_id as string) && v.wrapped !== null && key
+                ? v2Reply(v, key, recipient, nonce, tamper)
+                : v;
+            });
+            listener({ ...msg, result: { ...result, vaults } });
+          }),
+        onDisconnect: (l) => port.onDisconnect(l),
+        disconnect: () => port.disconnect(),
+      };
+    };
+    Object.defineProperty(agent, "tamper", {
+      get: () => tamper,
+      set: (t: keyof AgentV2Meta | null) => {
+        tamper = t;
+      },
+      configurable: true,
+    });
+    return agent as FakeAgent & { tamper: keyof AgentV2Meta | null };
+  }
+
   async function agentLogin(c: Controller): Promise<Response> {
     const res = await call(c, loginRequest({ reselect: false }));
     expect(res.ok).toBe(true);
     return res;
   }
 
-  it("署名を検証できない公開鍵ラップを常駐エージェントの範囲に入れない", async () => {
+  it("公開鍵ラップの Vault の範囲は、常駐サービスが形 2 に対応しているかで分ける", async () => {
     server.accountApi = true;
     server.keyHierarchyV2 = true;
     server.kdfTarget = server.kdf;
     await upgradeAccountToV2(EMAIL, PASSWORD, seeded.secretKey, BASE);
     await addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
+
+    // 形 1 だけの古い常駐サービス：署名を拡張では検証できない :c: の Vault は範囲に入れない
     agentFor([loginVault().id, secretVault().id]);
     const c = new Controller(platform);
     await agentLogin(c);
@@ -953,6 +1207,17 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(opened.ok).toBe(true);
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
     expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+
+    // 形 2 に対応する常駐サービス：署名を常駐サービスが確かめ、拡張は応答を照合するので、:c: も範囲に入れて開く
+    const agent = agentForV2([loginVault().id, secretVault().id]);
+    const c2 = new Controller(platform);
+    await agentLogin(c2);
+    expect(stored().account.vaultIds.sort()).toEqual([loginVault().id, secretVault().id].sort());
+    const v2Opened = await call(c2, { type: "unlockAgent" });
+    expect(v2Opened.ok).toBe(true);
+    expect(agent.received.filter((m) => m.type === "unlock").at(-1)!.v2_vault_ids).toEqual([loginVault().id]);
+    expect(c2.holdsVaultKey(loginVault().id)).toBe(true);
+    expect(c2.holdsVaultKey(secretVault().id)).toBe(true);
   });
 
   it("選ぶ画面を出さずに、ポリシーの Vault で拡張用のセッションを発行し、受け取った鍵だけで解錠する", async () => {
@@ -1174,6 +1439,132 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     const c2 = new Controller(fakePlatform());
     c2["platform"].connectNative = agent.connect;
     expect((await call(c2, loginRequest())).view.status).toBe("selecting");
+  });
+
+  it("形 2 に対応しない常駐サービスには、公開鍵ラップの Vault の指定を送らず、更新を案内する（9-5 #10）", async () => {
+    server.accountApi = true;
+    const agent = agentFor([loginVault().id, secretVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    // ログインのあとで、サーバの行が公開鍵ラップになった（範囲と常駐サービスはそのまま）。
+    makePublicWrap(loginVault().id);
+    const res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(true);
+    expect(agent.received.filter((m) => m.type === "unlock").at(-1)!.v2_vault_ids).toBeUndefined();
+    expect(res.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+    // 形 2 の指定を送れないので、常駐エージェントの更新を案内する（ADR 0014 の 9-2 の版の組み合わせ）
+    expect(res.view.notices).toContain(AGENT_UPDATE_REQUIRED);
+  });
+
+  it("形 2 に対応する常駐サービスには :c: の Vault を形 2 で求め、9-2 の照合が 1 つでも外れたら開かない", async () => {
+    server.accountApi = true;
+    const agent = agentForV2([loginVault().id, secretVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(loginVault().id);
+
+    const res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(true);
+    expect(agent.received.filter((m) => m.type === "unlock").at(-1)!.v2_vault_ids).toEqual([loginVault().id]);
+    expect(res.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("ok");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+    expect(res.view.items.map((i) => i.title).sort()).toEqual(["Example", "Prod key"]);
+
+    // 応答の値だけを 1 つずつ変える（包みは正しいので、照合が無ければ開けてしまう）。
+    // 外れた項目の分類で、利用者への案内が変わる（ADR 0014 の 9-2）。
+    const notice: Record<keyof AgentV2Meta, string> = {
+      origin: ACCOUNT_MISMATCH,
+      accountId: ACCOUNT_MISMATCH,
+      accountKeyId: VAULT_KEY_REWRAP,
+      recipientKeyId: VAULT_KEY_REWRAP,
+      recipientKeyEpoch: VAULT_KEY_REWRAP,
+      signingKeyId: VAULT_KEY_REWRAP,
+      wrappedKeySha256: VAULT_KEY_REWRAP,
+      registryVersion: CREATOR_PIN_REREGISTER,
+      registryDigest: CREATOR_PIN_REREGISTER,
+    };
+    for (const [key] of V2_REPLY_FIELDS) {
+      agent.tamper = key;
+      const rejected = await call(c, { type: "unlockAgent" });
+      expect(rejected.ok, key).toBe(true);
+      expect(c.holdsVaultKey(loginVault().id), key).toBe(false);
+      expect(rejected.view.vaults.find((v) => v.id === loginVault().id)?.state, key).toBe("needsUnlock");
+      expect(rejected.view.notices, key).toContain(notice[key]);
+      expect(c.holdsVaultKey(secretVault().id), key).toBe(true);
+    }
+    agent.tamper = null;
+    expect((await call(c, { type: "unlockAgent" })).ok).toBe(true);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+  });
+
+  it("署名の鍵の一覧の確認値が取れなければ、形 2 の鍵を求めず、確認値の登録し直しを案内する", async () => {
+    server.accountApi = true;
+    const agent = agentForV2([loginVault().id, secretVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(loginVault().id);
+    server.creatorCheckpoints.delete(EMAIL);
+    const res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(true);
+    // 照合できない鍵は求めない
+    expect(agent.received.filter((m) => m.type === "unlock").at(-1)!.v2_vault_ids).toBeUndefined();
+    expect(res.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
+    expect(res.view.notices).toContain(CREATOR_PIN_REREGISTER);
+    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+  });
+
+  it("形 2 の照合に外れた Vault しか無くても、何をすればよいかの案内を返す", async () => {
+    server.accountApi = true;
+    const agent = agentForV2([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(loginVault().id);
+    agent.tamper = "recipientKeyId";
+    const res = await call(c, { type: "unlockAgent" });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toBe(NO_VAULT);
+    expect(res.view.notices).toContain(VAULT_KEY_REWRAP);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+  });
+
+  it("形 2 で受け取った Vault は、同期で行の値や種別が変わったら鍵と平文を捨てる（9-5 #19）", async () => {
+    server.accountApi = true;
+    agentForV2([loginVault().id, secretVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(loginVault().id);
+    expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+    expect(c.view().items.map((i) => i.title)).toContain("Example");
+
+    // 鍵の世代は同じまま、ラップ（署名）だけが変わった。
+    const vault = server.vaults.get(loginVault().id)!;
+    const parts = vault.wrapped_key.split(":");
+    parts[4] = "A".repeat(parts[4]!.length);
+    vault.wrapped_key = parts.join(":");
+    vault.version = ++server.seq;
+    vault.sync_cursor = vault.version;
+    const changed = await call(c, { type: "sync" });
+    expect(changed.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(changed.view.items.filter((i) => i.vaultId === loginVault().id)).toEqual([]);
+    // ほかの Vault の鍵は残す。
+    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+
+    // 開き直してから、行が対称のラップに変わった。
+    expect((await call(c, { type: "unlockAgent" })).ok).toBe(true);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+    delete vault.key_wrap_kind;
+    delete vault.recipient_key_id;
+    delete vault.recipient_key_generation;
+    vault.version = ++server.seq;
+    vault.sync_cursor = vault.version;
+    const flipped = await call(c, { type: "sync" });
+    expect(flipped.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(flipped.view.items.filter((i) => i.vaultId === loginVault().id)).toEqual([]);
   });
 });
 
