@@ -1739,6 +1739,70 @@ async fn creator_registry_accepts_only_forward_revocation() {
     refuse(&first, changed, &revoked).await;
 }
 
+const CREATOR_SIGNERS: &str = "/api/v1/account/creator-keys/signers";
+
+/// 署名鍵の一覧（表示用）は、自分のアカウントの鍵だけを、端末の名前・日時・Vault の数と一緒に返す。
+#[tokio::test]
+async fn creator_signers_lists_own_keys_with_metadata() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = hpke_test_app(&pool).await;
+    let a = v2_account(&app, "signers@example.com", &[]).await;
+
+    let empty = app
+        .call(Method::GET, CREATOR_SIGNERS, Some(&a.token), None, None)
+        .await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.raw);
+    assert_eq!(empty.body, json!({ "signers": [] }));
+
+    let creator = register_creator(&app, &a).await;
+    let list = app
+        .call(Method::GET, CREATOR_SIGNERS, Some(&a.token), None, None)
+        .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.raw);
+    let signers = list.body["signers"].as_array().unwrap();
+    assert_eq!(signers.len(), 1);
+    assert_eq!(signers[0]["signer_id"], creator.signer.signer_id());
+    assert_eq!(
+        signers[0]["service_id"],
+        creator.registry.signers[0].service_id
+    );
+    assert_eq!(signers[0]["public_key"], creator.signer.public_key());
+    assert_eq!(signers[0]["revoked"], false);
+    // 登録したセッションの端末の名前（テストのログインは端末名を送らないので既定の名前）。
+    assert_eq!(signers[0]["device_name"], "不明な端末");
+    assert!(signers[0]["registered_at"].as_i64().unwrap() > 0);
+    assert_eq!(signers[0]["revoked_at"], Value::Null);
+    assert_eq!(signers[0]["vault_count"], 0);
+
+    // その鍵で作った Vault を数える。
+    let (body, _key) = creator.vault_body(&a, "signed-vault");
+    let created = app.post(&a.token, "/api/v1/vaults", body).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.raw);
+    let list = app
+        .call(Method::GET, CREATOR_SIGNERS, Some(&a.token), None, None)
+        .await;
+    assert_eq!(list.body["signers"][0]["vault_count"], 1);
+
+    // 失効すると失効日時が入る。Vault はまだその鍵の署名なので、数は残る。
+    let revoked = next_registry(&a, &creator.registry, |r| r.signers[0].revoked = true);
+    let res = put_registry(&app, &a, &revoked, &["signed-vault"]).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    let list = app
+        .call(Method::GET, CREATOR_SIGNERS, Some(&a.token), None, None)
+        .await;
+    assert_eq!(list.body["signers"][0]["revoked"], true);
+    assert!(list.body["signers"][0]["revoked_at"].as_i64().unwrap() > 0);
+    assert_eq!(list.body["signers"][0]["vault_count"], 1);
+
+    // 別のアカウントの署名鍵は返らない。
+    let b = v2_account(&app, "other-signers@example.com", &[]).await;
+    let other = app
+        .call(Method::GET, CREATOR_SIGNERS, Some(&b.token), None, None)
+        .await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.raw);
+    assert_eq!(other.body, json!({ "signers": [] }));
+}
+
 /// 失効する署名鍵に依存する Vault があれば、利用者が確かめた Vault だけのときに限って失効を受ける。
 /// CLI の確認のあとに別の端末が作った Vault も、ここで止まる。
 #[tokio::test]

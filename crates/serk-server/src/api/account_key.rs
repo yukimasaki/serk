@@ -391,6 +391,11 @@ pub async fn finalize(
         .bind(user.user_id)
         .execute(&mut *tx)
         .await?;
+    // 表示用のメタデータも、前の Account Key の署名鍵の分は残さない。
+    sqlx::query("DELETE FROM creator_signer_meta WHERE user_id = ?")
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await?;
     if let (Some(account_id), Some(encryption)) = (account_id, req.encryption) {
         let next = &req.pending_account_key_id;
         encryption.key.validate()?;

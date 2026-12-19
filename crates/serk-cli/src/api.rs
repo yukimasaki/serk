@@ -433,6 +433,29 @@ pub struct AccountKeyRotationStarted {
     pub session: Session,
 }
 
+/// `GET /account/creator-keys/signers` の署名鍵 1 件（表示用）。
+///
+/// 公開鍵・ID・状態は MAC で認証する一覧の内容で、端末の名前・日時・Vault の数はサーバの記録。
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct CreatorSignerInfo {
+    pub signer_id: String,
+    pub service_id: String,
+    pub public_key: String,
+    pub revoked: bool,
+    /// 一覧を更新したセッションの端末の名前（古い署名鍵は空）。
+    pub device_name: String,
+    /// この一覧の機能より前の署名鍵は無い（null）。
+    pub registered_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    /// この署名鍵で作った公開鍵ラップの Vault の数。
+    pub vault_count: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct CreatorSignerList {
+    pub signers: Vec<CreatorSignerInfo>,
+}
+
 /// `POST /account/password` の応答。`session` は、この端末の新しいセッション（元のセッションは
 /// サーバが失効させた）。
 #[derive(Deserialize)]
@@ -1725,6 +1748,12 @@ impl<'a> Authed<'a> {
     pub fn creator_registry(&mut self) -> ApiResult<Option<serk_core::creator::CreatorRegistry>> {
         let (_, body, _) = self.send(Method::Get, "/account/creator-keys", None, None)?;
         Self::json(&body, "creator registry")
+    }
+
+    /// 登録済みの署名鍵の一覧（表示用。端末の名前・日時・その鍵で作った Vault の数）。
+    pub fn creator_signers(&mut self) -> ApiResult<CreatorSignerList> {
+        let (_, body, _) = self.send(Method::Get, "/account/creator-keys/signers", None, None)?;
+        Self::json(&body, "creator signers")
     }
 
     pub fn put_creator_registry(

@@ -77,6 +77,10 @@ pub fn router() -> Router<AppState> {
             get(creator_registry::checkpoint),
         )
         .route(
+            "/account/creator-keys/signers",
+            get(creator_registry::signers),
+        )
+        .route(
             "/account/creator-keys",
             get(creator_registry::get).put(creator_registry::put),
         )

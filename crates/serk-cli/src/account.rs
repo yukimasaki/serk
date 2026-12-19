@@ -402,6 +402,75 @@ fn update_creator_registry(
     Ok(())
 }
 
+/// `serk account list-vault-creators`：登録済みの署名鍵を、端末の名前・日時・Vault の数と一緒に出す。
+///
+/// 一覧そのもの（MAC で認証する JSON）は、ローカルの確認値と版・ダイジェストを比べて巻き戻しを
+/// 断る。MAC の検証には Account Key が要るので、そちらは失効のコマンドで行う。
+pub fn list_creator_keys(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
+    let rows = creator_signer_rows(ctx)?;
+    if json {
+        let list = crate::api::CreatorSignerList { signers: rows };
+        println!("{}", serde_json::to_string(&list)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        eprintln!("署名鍵は登録されていません。");
+        return Ok(());
+    }
+    for s in &rows {
+        let name = if s.device_name.is_empty() {
+            "不明"
+        } else {
+            s.device_name.as_str()
+        };
+        let registered = s
+            .registered_at
+            .map_or_else(|| "不明".to_owned(), crate::items::format_time);
+        let state = match (s.revoked, s.revoked_at) {
+            (false, _) => "有効".to_owned(),
+            (true, Some(at)) => format!("失効済み（{}）", crate::items::format_time(at)),
+            (true, None) => "失効済み".to_owned(),
+        };
+        println!(
+            "{}\t{}\t{}\t{}\tVault {} 件",
+            s.signer_id, name, registered, state, s.vault_count
+        );
+    }
+    Ok(())
+}
+
+/// 一覧の取り寄せ。サーバの一覧を、ローカルの確認値と版・ダイジェストで照らしてから返す。
+pub(crate) fn creator_signer_rows(ctx: &Ctx) -> anyhow::Result<Vec<crate::api::CreatorSignerInfo>> {
+    ensure_online(ctx)?;
+    let home = &ctx.home;
+    let account = home.account()?;
+    account.ensure_logged_in()?;
+    let registry = session::with_api(home, &account, |api| api.creator_registry())?;
+    if let (Some(registry), Some(pin)) = (&registry, home.creator_pin()?) {
+        anyhow::ensure!(
+            registry.version >= pin.version,
+            "署名鍵一覧が、この端末の確認値（版 {}）より古い版（{}）です。一覧を使わずに、失効のコマンドで確かめてください",
+            pin.version,
+            registry.version
+        );
+        if registry.version == pin.version {
+            anyhow::ensure!(
+                registry.checkpoint()?.digest == pin.digest,
+                "署名鍵一覧の内容が、この端末の確認値と一致しません。登録や失効をしないでください"
+            );
+        }
+    }
+    let list = session::with_api(home, &account, |api| api.creator_signers()).map_err(|e| {
+        match status_code(&e) {
+            Some((404, _)) => anyhow::anyhow!(
+                "このサーバは署名鍵の一覧に対応していません。サーバを更新してください"
+            ),
+            _ => e,
+        }
+    })?;
+    Ok(list.signers)
+}
+
 /// 今のマスターパスワードから作った Auth Key（メールアドレスの変更と削除。照らすのはサーバ）。
 fn current_auth_key(ctx: &Ctx, account: &Account) -> anyhow::Result<Zeroizing<String>> {
     let first = match account.mode {

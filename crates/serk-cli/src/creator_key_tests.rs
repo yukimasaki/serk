@@ -273,6 +273,29 @@ fn unknown_signer_lists_the_registered_keys() {
     p.assert_not_revoked();
 }
 
+/// 一覧のコマンドは、登録した端末の名前・日時と、その鍵で作った Vault の数を返す（#281）。
+#[test]
+fn list_vault_creators_shows_device_time_and_vault_count() {
+    let Some(p) = Public::new() else { return };
+    let rows = account::creator_signer_rows(&p.ctx(&[])).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].signer_id, p.creator.signer_id());
+    // テストのログインは端末の名前を「test」で登録している。
+    assert_eq!(rows[0].device_name, "test");
+    assert!(rows[0].registered_at.is_some());
+    assert!(!rows[0].revoked);
+    assert!(rows[0].revoked_at.is_none());
+    assert_eq!(rows[0].vault_count, 1);
+
+    // 失効すると状態と失効日時が変わる。
+    p.revoke(&[PASSWORD], false).unwrap_err();
+    items::vault_rotate_key(&p.ctx(&[PASSWORD]), "public", false).unwrap();
+    p.revoke(&[PASSWORD], false).unwrap();
+    let rows = account::creator_signer_rows(&p.ctx(&[])).unwrap();
+    assert!(rows[0].revoked);
+    assert!(rows[0].revoked_at.is_some());
+}
+
 /// 案内のとおりにローテーションすると対称ラップに移り、失効のあとも中身を読める。
 #[test]
 fn rotated_vault_stays_readable_after_revocation() {
