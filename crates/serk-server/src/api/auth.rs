@@ -544,6 +544,9 @@ pub struct AuthUser {
     /// 拡張用のセッションの範囲。普通のセッションなら `None`。
     pub scope: Option<Vec<ScopedVault>>,
     pub cli_approval: bool,
+    /// 拡張のログインや範囲の変更を、WebUI のパスキーの承認で始めたセッションか
+    /// （`sessions.login_method = extension_approval`。ADR 0014 の 9-4）。
+    pub extension_approval: bool,
 }
 
 /// セッションの種類（`sessions.kind`）。
@@ -551,11 +554,16 @@ pub(crate) const KIND_FULL: &str = "full";
 pub(crate) const KIND_EXTENSION: &str = "extension";
 pub(crate) const KIND_CLI_APPROVAL: &str = "cli_approval";
 
+/// 拡張のログインや範囲の変更を、WebUI のパスキーの承認で始めたセッション
+/// （`sessions.login_method`。ADR 0014 の 9-4）。
+pub(crate) const LOGIN_METHOD_EXTENSION_APPROVAL: &str = "extension_approval";
+
 #[derive(sqlx::FromRow)]
 struct AccessSession {
     id: String,
     user_id: i64,
     kind: String,
+    login_method: String,
     access_expires_at: i64,
     revoked_at: Option<i64>,
     revoked_reason: Option<String>,
@@ -579,8 +587,8 @@ where
             .filter(|t| t.starts_with(ACCESS_TOKEN_PREFIX))
             .ok_or(ApiError::Unauthorized)?;
         let row: Option<AccessSession> = sqlx::query_as(
-            "SELECT id, user_id, kind, access_expires_at, revoked_at, revoked_reason FROM sessions
-             WHERE access_token_hash = ?",
+            "SELECT id, user_id, kind, login_method, access_expires_at, revoked_at, revoked_reason
+             FROM sessions WHERE access_token_hash = ?",
         )
         .bind(token_hash(token))
         .fetch_optional(&state.pool)
@@ -589,6 +597,7 @@ where
             id: session_id,
             user_id,
             kind,
+            login_method,
             access_expires_at,
             revoked_at,
             revoked_reason,
@@ -602,6 +611,7 @@ where
         if access_expires_at <= now_ms() {
             return Err(ApiError::Unauthorized);
         }
+        let extension_approval = login_method == LOGIN_METHOD_EXTENSION_APPROVAL;
         let scope = match kind.as_str() {
             KIND_FULL | KIND_CLI_APPROVAL => None,
             KIND_EXTENSION => {
@@ -612,7 +622,7 @@ where
                 .bind(&session_id)
                 .fetch_all(&state.pool)
                 .await?;
-                scope::authorize(parts, &state.pool, user_id, &scope).await?;
+                scope::authorize(parts, &state.pool, user_id, &scope, extension_approval).await?;
                 Some(scope)
             }
             // 知らない種類のセッションは、何にも使わせない。
@@ -623,6 +633,7 @@ where
             session_id,
             scope,
             cli_approval: kind == KIND_CLI_APPROVAL,
+            extension_approval,
         })
     }
 }
@@ -1581,6 +1592,7 @@ mod tests {
             session_id: tokens.session_id.clone(),
             scope: None,
             cli_approval: false,
+            extension_approval: false,
         };
 
         // 照らしたときの世代のままなら通り、変わっていれば渡したエラーで断る。

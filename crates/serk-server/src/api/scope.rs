@@ -12,7 +12,9 @@
 //!   Master Key で包んだ Account Key（暗号文）と Account Key の ID も含む。開くには Master Key（マスター
 //!   パスワードと Secret Key）が要る。拡張だけで解錠するときは、解錠のあいだだけ Master Key と Account Key を
 //!   持ち、範囲の Vault Key を開いたら捨てる（ADR 0014 の 2）。範囲の外の Vault のラップは、拡張用の
-//!   セッションでは取れない
+//!   セッションでは取れない。ただし、パスキーの承認で発行したセッション（`login_method =
+//!   extension_approval`）では断る（ADR 0014 の 9-4）
+//! - 範囲の変更の要求の開始（`POST /auth/extension-approvals/scope-change`。ADR 0014 の 9-4）
 //! - 自分のログアウト（`POST /auth/logout`）。リフレッシュは `AuthUser` を使わず、
 //!   リフレッシュトークンで同じセッションの行を更新するので、範囲はそのまま引き継がれる
 
@@ -42,6 +44,9 @@ pub struct ScopedVault {
 enum Rule {
     /// 範囲に関係なく通す（秘密を含まない読み取りと、自分のログアウト）。
     Always,
+    /// マスターパスワード由来のセッションだけ通す。パスキーの承認で発行したセッション
+    /// （`login_method = extension_approval`）は断る（ADR 0014 の 9-4）。
+    MasterKdf,
     /// パスの `{vault_id}` が範囲の Vault で、同じ `generation` のときだけ通す。
     VaultInScope,
     /// クエリの `vault_ids` があり、どれも範囲の Vault のときだけ通す。
@@ -55,10 +60,15 @@ enum Rule {
 const EXTENSION_ROUTES: &[(Method, &str, Rule)] = &[
     (Method::GET, "/vaults/{vault_id}", Rule::VaultInScope),
     (Method::GET, "/sync", Rule::SyncInScope),
-    (Method::GET, "/account/master-kdf", Rule::Always),
+    (Method::GET, "/account/master-kdf", Rule::MasterKdf),
     (
         Method::GET,
         "/account/creator-keys/checkpoint",
+        Rule::Always,
+    ),
+    (
+        Method::POST,
+        "/auth/extension-approvals/scope-change",
         Rule::Always,
     ),
     (Method::POST, "/auth/logout", Rule::Always),
@@ -72,12 +82,22 @@ fn rule_for(method: &Method, matched: &str) -> Option<Rule> {
         .map(|(_, _, rule)| *rule)
 }
 
+/// 一覧のルールのうち、セッションの種類だけで決まる判定（範囲の Vault を見ないもの）。
+fn check_rule(rule: Rule, extension_approval: bool) -> ApiResult<()> {
+    match rule {
+        // マスターパスワード由来のセッションだけが、Master Key を作る値を取れる（ADR 0014 の 9-4）。
+        Rule::MasterKdf if extension_approval => Err(ApiError::Forbidden("out_of_scope")),
+        _ => Ok(()),
+    }
+}
+
 /// 拡張用のセッションでこの要求を通してよいかを確かめる。だめなら 403 `out_of_scope`。
 pub(crate) async fn authorize(
     parts: &mut Parts,
     pool: &SqlitePool,
     user_id: i64,
     scope: &[ScopedVault],
+    extension_approval: bool,
 ) -> ApiResult<()> {
     let forbidden = ApiError::Forbidden("out_of_scope");
     let matched = parts
@@ -87,8 +107,9 @@ pub(crate) async fn authorize(
     let Some(rule) = matched.and_then(|m| rule_for(&parts.method, &m)) else {
         return Err(forbidden);
     };
+    check_rule(rule, extension_approval)?;
     match rule {
-        Rule::Always => Ok(()),
+        Rule::Always | Rule::MasterKdf => Ok(()),
         Rule::VaultInScope => {
             let params = RawPathParams::from_request_parts(parts, &())
                 .await
@@ -159,5 +180,29 @@ mod tests {
         ] {
             assert_eq!(rule_for(&method, path), None, "{method} {path}");
         }
+    }
+
+    #[test]
+    fn scope_change_is_allowed_for_extension_sessions() {
+        assert_eq!(
+            rule_for(
+                &Method::POST,
+                "/api/v1/auth/extension-approvals/scope-change"
+            ),
+            Some(Rule::Always)
+        );
+    }
+
+    #[test]
+    fn master_kdf_is_denied_for_extension_approval_sessions() {
+        let rule = rule_for(&Method::GET, "/api/v1/account/master-kdf").unwrap();
+        assert_eq!(rule, Rule::MasterKdf);
+        // パスキーの承認で発行したセッションは、Master Key を作る値を取れない（ADR 0014 の 9-4）。
+        assert!(matches!(
+            check_rule(rule, true),
+            Err(ApiError::Forbidden("out_of_scope"))
+        ));
+        // マスターパスワードで始めた拡張のセッションは、これまでどおり通す。
+        check_rule(rule, false).unwrap();
     }
 }
