@@ -405,10 +405,12 @@ function LoginForm(props: {
     let active = true;
     props.bridge.hasHost(origin).then(
       (granted) => {
-        if (active) setHost(granted ? { origin, state: "granted" } : null);
+        if (!active) return;
+        // 遅れて届いた「無い」で、同じ URL の「許可済み」（または断られた表示）を消さない。
+        setHost((prev) => (granted ? { origin, state: "granted" } : prev?.origin === origin ? prev : null));
       },
       () => {
-        if (active) setHost(null);
+        if (active) setHost((prev) => (prev?.origin === origin ? prev : null));
       },
     );
     return () => {

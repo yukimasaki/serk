@@ -204,7 +204,7 @@ describe("ペアリングの画面", () => {
     stubChrome({ commit: { ok: false, error: { message: "このサーバを Chrome 拡張に登録してください。" } } });
     const session = fakeSession();
     await open(session, false);
-    expect(await screen.findByText("Chrome 拡張のアイコンを開き、［このサーバを許可］を押してください。")).toBeInTheDocument();
+    expect(await screen.findByText("Chrome 拡張のアイコンを開き、ログイン画面で［このサーバを許可］を押してください。")).toBeInTheDocument();
     // やり直せるよう、［登録を開始］が残る。
     expect(screen.getByRole("button", { name: "登録を開始" })).toBeInTheDocument();
     expect(session.clearWebuiPairing).toHaveBeenCalled();

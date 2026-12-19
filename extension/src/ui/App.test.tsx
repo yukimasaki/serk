@@ -142,6 +142,34 @@ describe("App", () => {
     expect(await screen.findByText("許可されませんでした")).toBeInTheDocument();
   });
 
+  it("遅れて届いた未許可の応答で、同じ URL の許可済みの表示を消さない", async () => {
+    let resolveHost!: (granted: boolean) => void;
+    const answer = new Promise<boolean>((r) => (resolveHost = r));
+    const b = bridge(() => ({ ok: true, view: view({}) }));
+    b.hasHost = vi.fn(() => answer);
+    render(<App bridge={b} />);
+    fireEvent.change(await screen.findByLabelText("サーバの URL"), { target: { value: "https://serk.example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "このサーバを許可" }));
+    expect(await screen.findByText("許可済み")).toBeInTheDocument();
+    // 許可を求める前の「無い」の応答が、許可のあとに届く。
+    resolveHost(false);
+    await answer;
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByText("許可済み")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "このサーバを許可" })).toBeDisabled();
+  });
+
+  it("許可したあとに URL を変えたら、前のサーバの表示を消す", async () => {
+    const b = bridge(() => ({ ok: true, view: view({}) }));
+    render(<App bridge={b} />);
+    fireEvent.change(await screen.findByLabelText("サーバの URL"), { target: { value: "https://serk.example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "このサーバを許可" }));
+    expect(await screen.findByText("許可済み")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("サーバの URL"), { target: { value: "https://other.example.com" } });
+    expect(screen.queryByText("許可済み")).toBeNull();
+    expect(screen.getByRole("button", { name: "このサーバを許可" })).toBeEnabled();
+  });
+
   it("2 段階認証の承認を待つあいだ、コードを出し、承認の画面を開き直せ、復旧コードでも通れる", async () => {
     const approving = view({ status: "approving", approval: { userCode: "ABCD-EFGH", canOpen: true, pageUrl: "https://serk.example.com/login/approve" } });
     const b = bridge((req) =>

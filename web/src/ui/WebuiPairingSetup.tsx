@@ -91,7 +91,7 @@ export function WebuiPairingSetup({ requestId, servicePublic, replace }: {
       setCode(null);
       setSealed(null);
       setPhase("ready");
-      setError("Chrome 拡張のアイコンを開き、［このサーバを許可］を押してください。");
+      setError("Chrome 拡張のアイコンを開き、ログイン画面で［このサーバを許可］を押してください。");
       return;
     }
     const detail = err instanceof Error ? err.message : "";
