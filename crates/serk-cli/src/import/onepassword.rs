@@ -27,7 +27,8 @@
 //! | セキュアメモ | 種類 `secret_bundle`。本文はメモ |
 //! | SSH 鍵 | 種類 `ssh_key`。`private_key`（ssh_key、OpenSSH の形式）・`public_key`・`fingerprint`・`key_type`（text） |
 //! | データベース・サーバー | 種類 `secret_bundle` |
-//! | ほかの種類（クレジットカード・個人情報など） | 取り込まない（serk に種類が無い） |
+//! | クレジットカード | 取り込まない（1Password のクレジットカードの取り込みは未対応。serk のカードの種類は WebUI と Bitwarden の取り込みで作れる） |
+//! | ほかの種類（個人情報など） | 取り込まない（serk に種類が無い） |
 //! | セクション | セクション（名前は参照に使える形にする） |
 //! | フィールド | 秘密（concealed）は hidden、ワンタイムパスワードは totp、SSH 鍵は ssh_key、ほかは text |
 //! | タグ | タグ |
@@ -288,7 +289,13 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
         return;
     }
     let Some(kind) = category.kind() else {
+        // serk はカードの種類を持てる（WebUI と Bitwarden の取り込み）。1Password のカードは
+        // まだ取り込まないので、種類そのものが無いと言わない（利用者が元の保管庫を消してよいか
+        // 誤らないように）。
         let reason = match category.unsupported() {
+            Some(("CREDIT_CARD", _)) => {
+                "1Password のクレジットカードの取り込みは未対応です".to_owned()
+            }
             Some((_, label)) if category != Category::Unknown => {
                 format!("{label}は serk のアイテムの種類にありません")
             }
@@ -2458,10 +2465,18 @@ mod tests {
             .iter()
             .map(|n| (n.name.as_str(), n.reason.as_str()))
             .collect();
+        // カードは serk に種類があるので、「種類にありません」ではなく「未対応」と出す。
         assert!(
-            skipped
+            skipped.iter().any(|(n, r)| *n == "My Card"
+                && r.contains("クレジットカード")
+                && r.contains("未対応")),
+            "{skipped:?}"
+        );
+        assert!(
+            !skipped
                 .iter()
-                .any(|(n, r)| *n == "My Card" && r.contains("クレジットカード"))
+                .any(|(_, r)| r.contains("クレジットカード") && r.contains("種類にありません")),
+            "{skipped:?}"
         );
         assert!(
             skipped
@@ -2646,8 +2661,17 @@ mod tests {
             skipped.iter().any(|r| r.contains("アーカイブ")),
             "{skipped:?}"
         );
+        // カードは serk に種類があるので、「種類にありません」ではなく「未対応」と出す。
         assert!(
-            skipped.iter().any(|r| r.contains("クレジットカード")),
+            skipped
+                .iter()
+                .any(|r| r.contains("クレジットカード") && r.contains("未対応")),
+            "{skipped:?}"
+        );
+        assert!(
+            !skipped
+                .iter()
+                .any(|r| r.contains("クレジットカード") && r.contains("種類にありません")),
             "{skipped:?}"
         );
         let warnings: Vec<&str> = plan.warnings.iter().map(|n| n.reason.as_str()).collect();
