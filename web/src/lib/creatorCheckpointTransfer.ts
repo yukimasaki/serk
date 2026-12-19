@@ -13,6 +13,17 @@ export const EXTENSION_MISSING = "Chrome 拡張をインストールしてくだ
 /** 拡張はあるが、この要求を知らない版。 */
 export const EXTENSION_OUTDATED = "Chrome 拡張を更新してください。";
 
+/** 拡張が、このサーバへの通信の許可を持っていない。 */
+export const EXTENSION_HOST_PERMISSION = "このサーバを Chrome 拡張に登録してください。";
+
+/** 拡張に、このサーバへの通信の許可が無い（拡張のポップアップで許可する）。 */
+export class ExtensionHostPermissionError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ExtensionHostPermissionError";
+  }
+}
+
 type ExchangeError = { message?: string };
 
 /**
@@ -37,7 +48,11 @@ async function exchange(message: unknown): Promise<unknown> {
   }
   if (response === undefined) throw new Error(EXTENSION_OUTDATED);
   const result = response as { ok?: boolean; result?: unknown; error?: ExchangeError } | null;
-  if (result?.ok !== true) throw new Error(result?.error?.message || "Windows サービスに接続できません。");
+  if (result?.ok !== true) {
+    const message = result?.error?.message || "Windows サービスに接続できません。";
+    if (message === EXTENSION_HOST_PERMISSION) throw new ExtensionHostPermissionError(message);
+    throw new Error(message);
+  }
   return result.result;
 }
 
