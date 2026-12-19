@@ -11,6 +11,7 @@
 //! - [`pipe`]：Named Pipe の名前と DACL（SDDL）
 //! - [`connwatch`]：サービスモードの接続の上限と、行を待つ期限の見張り
 //! - [`approval`]：サービスモードの承認の要求・保留・署名の検証（ADR 0011）
+//! - [`approval_chrome`]：承認の窓のタイトルバーの配色とアイコンの画素（#289）
 //! - [`users`]：サービスモードで、Windows の利用者（SID）ごとに状態を分ける表
 //! - [`svcdata`]：サービスモードのデータのフォルダの規則（所有者・DACL）と、そこに置くファイルの形式
 //! - [`installer`]：インストーラーの規則（仮想アカウントの SID の計算、配置先の中身、`enroll` の状態の扱い）
@@ -25,6 +26,7 @@
 //! （サービスモードの承認ヘルパー。確認のウィンドウを出し、Windows Hello で承認の要求に署名する）。
 
 pub mod approval;
+pub mod approval_chrome;
 pub mod approver;
 pub mod connwatch;
 pub mod engine;
