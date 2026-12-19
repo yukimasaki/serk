@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { wrapWith } from "../test/fakeAgent";
-import { AgentError, AgentLink, parseStatus, parseUnlockResult, type NativePort } from "./agentLink";
+import { AgentError, AgentLink, parseStatus, parseUnlockResult, supportsTransferV2, type NativePort } from "./agentLink";
 
 /** 手で動かす Port。 */
 function manualPort() {
@@ -41,21 +41,99 @@ describe("包み方（serk-core の transfer と同じ）", () => {
 
 describe("状態と応答の形", () => {
   it("状態の形が合わなければ読まない", () => {
-    expect(parseStatus(STATUS)).toEqual({ locked: false, lockEpoch: 1, unlockGeneration: 2, policyVersion: 3, extensionVaults: ["w"] });
+    expect(parseStatus(STATUS)).toEqual({ locked: false, lockEpoch: 1, unlockGeneration: 2, policyVersion: 3, extensionVaults: ["w"], transferFormats: [1] });
     expect(parseStatus({ ...STATUS, locked: true })).toBeNull(); // ロック中なのに解錠の世代がある
     expect(parseStatus({ ...STATUS, lock_epoch: -1 })).toBeNull();
     expect(parseStatus({ ...STATUS, extension_vaults: [1] })).toBeNull();
     expect(parseStatus({ ...STATUS, locked: true, unlock_generation: null })).not.toBeNull();
   });
 
+  it("対応している受け渡しの形は、古いサービスなら形 1 だけとみなす", () => {
+    // 古いサービスは transfer_formats を省く（形 1 だけ）
+    const v1 = parseStatus(STATUS)!;
+    expect(v1.transferFormats).toEqual([1]);
+    expect(supportsTransferV2(v1)).toBe(false);
+    const v2 = parseStatus({ ...STATUS, transfer_formats: [1, 2] })!;
+    expect(v2.transferFormats).toEqual([1, 2]);
+    expect(supportsTransferV2(v2)).toBe(true);
+    // 形の番号は 1 以上の整数だけ
+    expect(parseStatus({ ...STATUS, transfer_formats: [] })).toEqual(expect.objectContaining({ transferFormats: [] }));
+    expect(parseStatus({ ...STATUS, transfer_formats: [0] })).toBeNull();
+    expect(parseStatus({ ...STATUS, transfer_formats: [1, "2"] })).toBeNull();
+    expect(parseStatus({ ...STATUS, transfer_formats: [1.5] })).toBeNull();
+    expect(parseStatus({ ...STATUS, transfer_formats: "1" })).toBeNull();
+    expect(parseStatus({ ...STATUS, transfer_formats: null })).toBeNull();
+  });
+
   it("求めた Vault と同じ順・同じ世代の応答だけを読む", () => {
     const asked = [{ vaultId: "w", generation: 1, keyEpoch: 2 }];
     const ok = { agent_unlocked: false, lock_epoch: 1, unlock_generation: 2, policy_version: 3, vaults: [{ vault_id: "w", generation: 1, key_epoch: 2, wrapped: "x" }] };
     expect(parseUnlockResult(ok, asked)?.vaults[0]?.wrapped).toBe("x");
+    // 古いサービスは transfer_format を省く（形 1 とみなす）
+    expect(parseUnlockResult(ok, asked)?.vaults[0]?.transferFormat).toBe(1);
     expect(parseUnlockResult({ ...ok, vaults: [{ ...ok.vaults[0], key_epoch: 1 }] }, asked)).toBeNull();
     expect(parseUnlockResult({ ...ok, vaults: [{ ...ok.vaults[0], vault_id: "z" }] }, asked)).toBeNull();
     expect(parseUnlockResult({ ...ok, vaults: [] }, asked)).toBeNull();
     expect(parseUnlockResult({ ...ok, vaults: [{ ...ok.vaults[0], wrapped: null }] }, asked)?.vaults[0]?.wrapped).toBeNull();
+    expect(parseUnlockResult({ ...ok, vaults: [{ ...ok.vaults[0], transfer_format: 3 }] }, asked)).toBeNull();
+  });
+
+  it("形 2 の応答はメタデータの全 9 項目を読む", () => {
+    const asked = [{ vaultId: "c", generation: 1, keyEpoch: 2 }];
+    const item = {
+      vault_id: "c",
+      generation: 1,
+      key_epoch: 2,
+      wrapped: "x",
+      transfer_format: 2,
+      origin: "https://serk.example",
+      account_id: "account",
+      account_key_id: "account-key",
+      recipient_key_id: "recipient-key",
+      recipient_key_epoch: 4,
+      signing_key_id: "signing-key",
+      wrapped_key_sha256: "digest-of-wrap",
+      registry_version: 7,
+      registry_digest: "digest-of-registry",
+    };
+    const ok = { agent_unlocked: false, lock_epoch: 1, unlock_generation: 2, policy_version: 3, vaults: [item] };
+    expect(parseUnlockResult(ok, asked, ["c"])?.vaults[0]).toEqual({
+      vaultId: "c",
+      generation: 1,
+      keyEpoch: 2,
+      wrapped: "x",
+      transferFormat: 2,
+      v2: {
+        origin: "https://serk.example",
+        accountId: "account",
+        accountKeyId: "account-key",
+        recipientKeyId: "recipient-key",
+        recipientKeyEpoch: 4,
+        signingKeyId: "signing-key",
+        wrappedKeySha256: "digest-of-wrap",
+        registryVersion: 7,
+        registryDigest: "digest-of-registry",
+      },
+    });
+    // 形 2 でも鍵を渡していない（wrapped が null）ときはメタデータを付けない
+    const empty = parseUnlockResult({ ...ok, vaults: [{ ...item, wrapped: null }] }, asked, ["c"])?.vaults[0];
+    expect(empty).toMatchObject({ wrapped: null, transferFormat: 2 });
+    expect(empty?.v2).toBeUndefined();
+    // 9 項目のどれかが欠ける・型が違えば読まない
+    expect(parseUnlockResult({ ...ok, vaults: [{ ...item, signing_key_id: undefined }] }, asked, ["c"])).toBeNull();
+    expect(parseUnlockResult({ ...ok, vaults: [{ ...item, recipient_key_epoch: "4" }] }, asked, ["c"])).toBeNull();
+    expect(parseUnlockResult({ ...ok, vaults: [{ ...item, registry_version: -1 }] }, asked, ["c"])).toBeNull();
+  });
+
+  it("求めた形と違う形の応答は、開かずに捨てる（ADR 0014 の 9-5 #18）", () => {
+    const asked = [{ vaultId: "w", generation: 1, keyEpoch: 2 }];
+    const base = { agent_unlocked: false, lock_epoch: 1, unlock_generation: 2, policy_version: 3 };
+    const v1 = { vault_id: "w", generation: 1, key_epoch: 2, wrapped: "x", transfer_format: 1 };
+    const v2 = { ...v1, transfer_format: 2 };
+    // 形 1 で求めた Vault に形 2 が返った
+    expect(parseUnlockResult({ ...base, vaults: [v2] }, asked)).toBeNull();
+    // 形 2 で求めた Vault に形 1 が返った
+    expect(parseUnlockResult({ ...base, vaults: [v1] }, asked, ["w"])).toBeNull();
   });
 });
 
@@ -96,6 +174,48 @@ describe("AgentLink", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("形 2 で求める Vault があるときだけ v2_vault_ids を送る", async () => {
+    const p = manualPort();
+    const link = new AgentLink(() => p.port, { onStatus: vi.fn(), onDisconnect: vi.fn() });
+    const opened = link.open();
+    p.emit(STATUS);
+    await opened;
+    const asked = [{ vaultId: "w", generation: 1, keyEpoch: 2 }];
+    const result = { agent_unlocked: false, lock_epoch: 1, unlock_generation: 2, policy_version: 3, vaults: [{ vault_id: "w", generation: 1, key_epoch: 2, wrapped: "x" }] };
+
+    const omitted = link.unlock(new Uint8Array(32).fill(1), "ab".repeat(16), asked);
+    expect(p.sent[0]).not.toHaveProperty("v2_vault_ids");
+    p.emit({ type: "result", id: (p.sent[0] as { id: number }).id, ok: true, result });
+    await omitted;
+
+    const empty = link.unlock(new Uint8Array(32).fill(1), "cd".repeat(16), asked, []);
+    expect(p.sent[1]).not.toHaveProperty("v2_vault_ids");
+    p.emit({ type: "result", id: (p.sent[1] as { id: number }).id, ok: true, result });
+    await empty;
+
+    const v2Item = {
+      vault_id: "w",
+      generation: 1,
+      key_epoch: 2,
+      wrapped: "x",
+      transfer_format: 2,
+      origin: "https://serk.example",
+      account_id: "account",
+      account_key_id: "account-key",
+      recipient_key_id: "recipient-key",
+      recipient_key_epoch: 4,
+      signing_key_id: "signing-key",
+      wrapped_key_sha256: "digest-of-wrap",
+      registry_version: 7,
+      registry_digest: "digest-of-registry",
+    };
+    const specified = link.unlock(new Uint8Array(32).fill(1), "ef".repeat(16), asked, ["w"]);
+    expect(p.sent[2]).toMatchObject({ type: "unlock", v2_vault_ids: ["w"] });
+    p.emit({ type: "result", id: (p.sent[2] as { id: number }).id, ok: true, result: { ...result, vaults: [v2Item] } });
+    const got = await specified;
+    expect(got.vaults[0]).toMatchObject({ vaultId: "w", transferFormat: 2, v2: { registryVersion: 7, signingKeyId: "signing-key" } });
   });
 
   it("解錠の要求と応答を ID で対応づけ、つなぎが切れたら待っている要求を断る", async () => {
