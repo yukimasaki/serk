@@ -6,6 +6,7 @@ pub mod account_key;
 pub mod auth;
 mod cli_approval;
 mod creator_registry;
+mod extension_approval;
 pub mod invites;
 pub mod items;
 pub(crate) mod local_transfer;
@@ -164,6 +165,38 @@ pub fn router() -> Router<AppState> {
         .route("/auth/cli-approval/approve", post(cli_approval::approve))
         .route("/auth/cli-approval/deny", post(cli_approval::deny))
         .route("/auth/cli-approval/poll", post(cli_approval::poll))
+        .route(
+            "/auth/extension-approvals/start",
+            post(extension_approval::start),
+        )
+        .route(
+            "/auth/extension-approvals/scope-change",
+            post(extension_approval::scope_change),
+        )
+        .route(
+            "/auth/extension-approvals/lookup",
+            post(extension_approval::lookup),
+        )
+        .route(
+            "/auth/extension-approvals/options",
+            post(extension_approval::options),
+        )
+        .route(
+            "/auth/extension-approvals/approve",
+            post(extension_approval::approve),
+        )
+        .route(
+            "/auth/extension-approvals/deny",
+            post(extension_approval::deny),
+        )
+        .route(
+            "/auth/extension-approvals/poll",
+            post(extension_approval::poll),
+        )
+        .route(
+            "/auth/extension-approvals/cancel",
+            post(extension_approval::cancel),
+        )
         .route("/auth/login/passkey/options", post(login::passkey_options))
         .route("/auth/login/passkey", post(login::passkey_login))
         .route("/auth/login/recovery", post(login::recovery_login))
