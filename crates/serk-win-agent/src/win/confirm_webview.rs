@@ -18,11 +18,14 @@
 //! - 画面に送る文面（Vault などの名前を含む）は、`Zeroizing` のバッファに、先に容量を取ってから書き、
 //!   渡し終えたら消す（6-1）
 //! - 窓を閉じたあとに、WebView2 のクラッシュダンプのフォルダの中身を消す（13）
+//! - タイトルバーの配色とアイコンは、承認の画面の見た目に合わせる（#289。[`approval_chrome`]）。
+//!   DWM の属性が使えない OS では既定のまま（失敗しても窓の作成は止めない）
 
 use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,21 +34,28 @@ use serde::Serialize;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 use webview2_com::WebMessageReceivedEventHandler;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowRect, HWND_NOTOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WA_ACTIVE, WA_CLICKACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_SETFOCUS, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
+    CW_USEDEFAULT, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GetMessageW, GetWindowRect, HICON, HWND_NOTOPMOST, ICONINFO, IDC_ARROW,
+    KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, WA_ACTIVE, WA_CLICKACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_KEYDOWN, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 use windows_wv::core::PCWSTR as WvPcwstr;
 use zeroize::Zeroizing;
 
@@ -55,6 +65,7 @@ use super::webview::{
     close_controller, create_controller, create_environment, e, failure_report_folder,
     fit_controller, runtime_version, uri_of, wv_err,
 };
+use crate::approval_chrome;
 use crate::engine::ConfirmText;
 use crate::webview::{APPROVAL_ASSETS, ENTRY_URL, ORIGIN, user_data_folder};
 
@@ -280,10 +291,14 @@ fn create_window() -> Result<HWND, String> {
     // SAFETY: 自分の実行ファイルのモジュール
     let instance = unsafe { GetModuleHandleW(None) }
         .map_err(|e| super::sys::win_err("GetModuleHandleW", &e))?;
+    // タイトルバーとタスクバーのアイコン（作れなくても窓は作る）
+    let (icon, icon_sm) = class_icons();
     let class = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(window_proc),
         hInstance: instance.into(),
+        hIcon: icon,
+        hIconSm: icon_sm,
         // SAFETY: システムの共有のカーソルを読むだけ
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
         lpszClassName: CLASS,
@@ -311,6 +326,8 @@ fn create_window() -> Result<HWND, String> {
         )
     }
     .map_err(|e| super::sys::win_err("CreateWindowExW", &e))?;
+    // タイトルバーの配色を承認の画面に合わせる（#289）
+    apply_caption_theme(hwnd);
     // 表示先のモニターの DPI に合わせる（作った時点の大きさは 96 dpi のときのもの）。モニターをまたいだ
     // ときは WM_DPICHANGED で合わせ直す
     // SAFETY: hwnd は今作った窓
@@ -328,6 +345,149 @@ fn create_window() -> Result<HWND, String> {
         },
     );
     Ok(hwnd)
+}
+
+/// 窓のクラスのアイコン（大・小）。
+///
+/// クラスは登録したままプロセスの終わりまで残り、そのあいだハンドルを参照するので、一度だけ作って
+/// 生かしておく（作れなければ既定のアイコン）。
+fn class_icons() -> (HICON, HICON) {
+    static ICONS: OnceLock<(usize, usize)> = OnceLock::new();
+    let (big, small) = ICONS.get_or_init(|| {
+        (
+            make_icon(approval_chrome::ICON_SIZES[0]).map_or(0, |h| h.0 as usize),
+            make_icon(approval_chrome::ICON_SIZES[1]).map_or(0, |h| h.0 as usize),
+        )
+    });
+    (
+        HICON(*big as *mut core::ffi::c_void),
+        HICON(*small as *mut core::ffi::c_void),
+    )
+}
+
+/// `size` × `size` のアイコンを作る（作れなければ `None`。窓は既定のアイコンで作る）。
+fn make_icon(size: u32) -> Option<HICON> {
+    let pixels = approval_chrome::icon_bgra(size);
+    let mask = approval_chrome::icon_mask(size);
+    if pixels.len() != (size * size * 4) as usize || mask.is_empty() {
+        return None;
+    }
+    // SAFETY: ヘッダーと画素のバッファは呼び出しのあいだ生きている。作ったビットマップは、アイコンに
+    // 写したあと（または失敗したとき）に消す
+    unsafe {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size as i32,
+                // 負にすると行は上から下（icon_bgra の並びのまま写せる）
+                biHeight: -(size as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(color) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(color.into());
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+        let mask_bitmap = CreateBitmap(size as i32, size as i32, 1, 1, Some(mask.as_ptr().cast()));
+        if mask_bitmap.is_invalid() {
+            let _ = DeleteObject(color.into());
+            return None;
+        }
+        let icon_info = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bitmap,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&icon_info);
+        // アイコンはビットマップを写して持つので、どちらも消す
+        let _ = DeleteObject(mask_bitmap.into());
+        let _ = DeleteObject(color.into());
+        icon.ok()
+    }
+}
+
+/// タイトルバーの配色を承認の画面に合わせる（#289）。
+///
+/// DWM の属性は OS の版で対応が違い、対応していない属性は失敗するだけ。失敗は捨てて、窓の作成や
+/// 既存の動作には影響させない。
+fn apply_caption_theme(hwnd: HWND) {
+    let dark = prefers_dark();
+    // DWMWA_USE_IMMERSIVE_DARK_MODE は BOOL（i32）、色の属性は COLORREF（u32）
+    let dark_mode: i32 = if dark { 1 } else { 0 };
+    let caption = approval_chrome::caption_color(dark);
+    let text = approval_chrome::text_color(dark);
+    let border = approval_chrome::border_color(dark);
+    // SAFETY: hwnd はこのスレッドの窓。渡す値は呼び出しのあいだ生きている
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const i32 as *const core::ffi::c_void,
+            size_of::<i32>() as u32,
+        );
+        for (attribute, color) in [
+            (DWMWA_CAPTION_COLOR, caption),
+            (DWMWA_TEXT_COLOR, text),
+            (DWMWA_BORDER_COLOR, border),
+        ] {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                &color as *const u32 as *const core::ffi::c_void,
+                size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+/// アプリの配色が暗いか（Windows の設定。読めなければ明るいとする）。
+fn prefers_dark() -> bool {
+    const PERSONALIZE: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let mut light = 1u32;
+    let mut len = size_of::<u32>() as u32;
+    // SAFETY: light は 4 バイト。len はその長さ。値の名前は固定の NUL 終端の文字列
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PERSONALIZE,
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut light as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut len),
+        )
+    };
+    rc.is_ok() && light == 0
+}
+
+/// `WM_SETTINGCHANGE` の `lparam` が指す節の名前が `name` か（NUL 終端の UTF-16 を、`name` の長さまで読む）。
+fn setting_section_is(lparam: LPARAM, name: &str) -> bool {
+    if lparam.0 == 0 {
+        return false;
+    }
+    let ptr = lparam.0 as *const u16;
+    let mut i = 0;
+    for expected in name.encode_utf16() {
+        // SAFETY: WM_SETTINGCHANGE の lparam は NUL 終端の文字列を指す（メッセージの仕様）。
+        // i 文字目までは、前の回で NUL でないことを確かめている
+        if unsafe { *ptr.add(i) } != expected {
+            return false;
+        }
+        i += 1;
+    }
+    // SAFETY: 同上。name と同じ長さの位置まで、NUL でないことを確かめてきた
+    unsafe { *ptr.add(i) == 0 }
 }
 
 /// 環境とコントローラーを作り、設定とハンドラーを付けて、承認の画面を開く。
@@ -761,6 +921,13 @@ unsafe extern "system" fn window_proc(
         }
         WM_TIMER if wparam.0 == TICK_TIMER => {
             tick(raw);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            // アプリの明暗のテーマが変わったら、タイトルバーの色を付け直す
+            if setting_section_is(lparam, "ImmersiveColorSet") {
+                apply_caption_theme(hwnd);
+            }
             LRESULT(0)
         }
         WM_ACTIVATE => {
